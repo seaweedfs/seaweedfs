@@ -1,9 +1,11 @@
 package iceberg
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -130,5 +132,42 @@ func TestLosingCreateRemovesItsFileUnderDefaultRetention(t *testing.T) {
 		if path.Base(p) == "metadata" && p != path.Dir(wonPath) {
 			t.Errorf("the losing create left %s", p)
 		}
+	}
+}
+
+// A lock put on a staged file after the catalog wrote it keeps the file, also in a
+// bucket whose default retention it has.
+func TestRefusedFileWithALaterLockIsKept(t *testing.T) {
+	const bucket = "warehouse"
+	later := strconv.FormatInt(time.Now().AddDate(1, 0, 0).Unix(), 10)
+	for name, tc := range map[string]struct {
+		set  map[string]string
+		kept bool
+	}{
+		"default only":     {nil, false},
+		"longer retention": {map[string]string{s3_constants.ExtRetentionUntilDateKey: later}, true},
+		"legal hold":       {map[string]string{s3_constants.ExtLegalHoldKey: s3_constants.LegalHoldOn}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fc := newRetentionFiler(bucket)
+			s := NewServer(fc, nil)
+			file, _, token, err := s.stageOwnedMetadata(t.Context(), bucket, "ns/t", "s3://"+bucket+"/ns/t", "v2.metadata.json", []byte(`{}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := path.Join(metadataDirPath(bucket, "ns/t"), file)
+			if !retainedFor30Days(fc.entries[p]) {
+				t.Fatal("the staged file has no default retention")
+			}
+			for key, value := range tc.set {
+				fc.entries[p].Extended[key] = []byte(value)
+			}
+			if err := s.deleteStagedMetadataFile(t.Context(), bucket, "ns/t", file, token); tc.kept != errors.Is(err, errStagedFileKept) || !tc.kept && err != nil {
+				t.Errorf("deleteStagedMetadataFile: %v", err)
+			}
+			if kept := fc.entries[p] != nil; kept != tc.kept {
+				t.Errorf("kept = %v, want %v", kept, tc.kept)
+			}
+		})
 	}
 }

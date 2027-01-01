@@ -140,6 +140,9 @@ func (s *Server) saveMetadataBlob(ctx context.Context, bucketName, tablePath, me
 			if err := s3tables.ApplyDefaultRetention(opCtx, client, metadataDir, entry); err != nil {
 				return err
 			}
+			if retention := retentionOf(attrs); retention != "" && len(attrs[stageTokenKey]) > 0 {
+				attrs[stageRetentionKey] = []byte(retention)
+			}
 		}
 		resp, err := client.CreateEntry(opCtx, &filer_pb.CreateEntryRequest{
 			Directory: metadataDir,
@@ -159,6 +162,18 @@ func (s *Server) saveMetadataBlob(ctx context.Context, bucketName, tablePath, me
 	})
 }
 
+// stageRetentionKey keeps the default retention a staged file was created with,
+// which tells it from one that was put on the file since.
+const stageRetentionKey = "x-seaweedfs-iceberg-stage-retention"
+
+// retentionOf returns the retention in the attributes of a file, or "".
+func retentionOf(extended map[string][]byte) string {
+	if len(extended[s3_constants.ExtRetentionUntilDateKey]) == 0 {
+		return ""
+	}
+	return string(extended[s3_constants.ExtObjectLockModeKey]) + "/" + string(extended[s3_constants.ExtRetentionUntilDateKey])
+}
+
 // errStagedFileKept reports that the entry at a staged file's path no longer
 // carries the token it was staged with, so it is another writer's file, or that
 // it is under Object Lock.
@@ -169,7 +184,8 @@ var errStagedFileKept = errors.New("staged metadata file was replaced or locked"
 // the path lock the delete runs under, so a file that took the path since —
 // the table was dropped and another create staged the same name — is refused
 // with errStagedFileKept instead of deleted, and so is one put under Object
-// Lock. A path that holds nothing is not an error.
+// Lock. The default retention it was created with does not keep it, as the catalog
+// refused it. A path that holds nothing is not an error.
 func (s *Server) deleteStagedMetadataFile(ctx context.Context, bucketName, tablePath, metadataFileName, token string) error {
 	if token == "" {
 		return fmt.Errorf("%w: %s has no stage token", errStagedFileKept, metadataFileName)
@@ -179,13 +195,29 @@ func (s *Server) deleteStagedMetadataFile(ctx context.Context, bucketName, table
 
 	metadataDir := metadataDirPath(bucketName, tablePath)
 	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		_, err := filer_pb.DoRemoveRequest(opCtx, client, &filer_pb.DeleteEntryRequest{
+		resp, err := filer_pb.LookupEntry(opCtx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: metadataDir, Name: metadataFileName})
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		expected := map[string][]byte{stageTokenKey: []byte(token)}
+		extended := resp.Entry.Extended
+		asCreated := len(extended[stageRetentionKey]) > 0 && string(extended[stageRetentionKey]) == retentionOf(extended) &&
+			string(extended[s3_constants.ExtLegalHoldKey]) != s3_constants.LegalHoldOn
+		if asCreated {
+			for _, key := range []string{s3_constants.ExtObjectLockModeKey, s3_constants.ExtRetentionUntilDateKey, s3_constants.ExtLegalHoldKey} {
+				expected[key] = extended[key]
+			}
+		}
+		_, err = filer_pb.DoRemoveRequest(opCtx, client, &filer_pb.DeleteEntryRequest{
 			Directory:            metadataDir,
 			Name:                 metadataFileName,
 			IsDeleteData:         true,
 			IgnoreRecursiveError: true,
-			ExpectedExtended:     map[string][]byte{stageTokenKey: []byte(token)},
-			RefuseObjectLocked:   true,
+			ExpectedExtended:     expected,
+			RefuseObjectLocked:   !asCreated,
 		})
 		if status.Code(err) == codes.FailedPrecondition {
 			return fmt.Errorf("%w: %s/%s: %v", errStagedFileKept, metadataDir, metadataFileName, err)
