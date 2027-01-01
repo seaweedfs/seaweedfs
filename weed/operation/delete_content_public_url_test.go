@@ -74,6 +74,7 @@ func TestDeleteFileIdsAtThePublicUrl(t *testing.T) {
 	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
 
 	const fileId = "97301,01637037d6"
+	t.Cleanup(func() { InvalidateVolumeIdLocationCache("97301") })
 	for _, usePublicUrl := range []bool{true, false} {
 		results := DeleteFileIds(masterFn, usePublicUrl, dialOption, []string{fileId})
 		if len(results) != 1 {
