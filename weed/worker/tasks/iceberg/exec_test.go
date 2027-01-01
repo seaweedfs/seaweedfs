@@ -2966,7 +2966,9 @@ func TestMetadataXattrLeavesOutLargeMetadata(t *testing.T) {
 		data = append(data, bytes.Repeat([]byte("x"), size-len(data)-2)...)
 		return append(data, `"}`...)
 	}
-	for _, stored := range []string{`{"metadataVersion":1}`, `{"metadataVersion":1,"metadata":{"iceberg":{"schema":{"fields":[{"name":"a","type":"int"}]}},"fullMetadata":{}}}`} {
+	for _, stored := range []string{`{"metadataVersion":1}`, `{"metadataVersion":1,"metadata":{"iceberg":{"schema":{"fields":[{"name":"a","type":"int"}]}},"fullMetadata":{}}}`,
+		`{"metadataVersion":1,"metadata":{"iceberg":{"tableUuid":"00000000-0000-0000-0000-000000000002","schema":{"fields":[{"name":"a","type":"int"}]}},"fullMetadata":{"table-uuid":"` + tableUUID + `"}}}`,
+	} {
 		for _, size := range []int{s3tables.MaxRequestBodySize, s3tables.MaxRequestBodySize + 1} {
 			entry := &filer_pb.Entry{Name: "tbl", Extended: map[string][]byte{
 				s3tables.ExtendedKeyMetadata: []byte(stored),
