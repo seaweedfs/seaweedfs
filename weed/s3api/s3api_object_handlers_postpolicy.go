@@ -61,17 +61,21 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		s3err.WriteErrorResponse(w, r, s3err.ErrPOSTFileRequired)
 		return
 	}
+	if _, sent := formValues["Key"]; !sent {
+		s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidRequest, "Bucket POST must contain a field named 'key'. If it is specified, please check the order of the fields.")
+		return
+	}
 	fileName := filePart.FileName()
 
 	formValues.Set("Bucket", bucket)
 
-	if fileName != "" && strings.Contains(formValues.Get("Key"), "${filename}") {
-		formValues.Set("Key", strings.Replace(formValues.Get("Key"), "${filename}", fileName, -1))
-	}
-	rawObject := formValues.Get("Key")
-	if _, sent := formValues["Key"]; !sent {
-		s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidRequest, "Bucket POST must contain a field named 'key'. If it is specified, please check the order of the fields.")
+	rawObject, fits := postObjectKey(formValues.Get("Key"), fileName)
+	if !fits {
+		s3err.WriteErrorResponse(w, r, s3err.ErrKeyTooLongError)
 		return
+	}
+	if rawObject != formValues.Get("Key") {
+		formValues.Set("Key", rawObject)
 	}
 	if rawObject == "" || !s3_constants.IsValidObjectKey(rawObject) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
@@ -521,6 +525,23 @@ const (
 	// to a temp file.
 	postFileMemory = int64(5 * humanize.MiByte)
 )
+
+// postObjectKey puts fileName in the place of each ${filename} in key, unless
+// that makes the key longer than one can be.
+func postObjectKey(key, fileName string) (object string, fits bool) {
+	const variable = "${filename}"
+	size := int64(len(key))
+	if fileName != "" {
+		size += int64(strings.Count(key, variable)) * int64(len(fileName)-len(variable))
+	}
+	if size > s3_constants.MaxS3ObjectKeyLength {
+		return "", false
+	}
+	if fileName != "" {
+		key = strings.ReplaceAll(key, variable, fileName)
+	}
+	return key, true
+}
 
 // isFormUpload tells a form upload by what its route matches.
 func isFormUpload(r *http.Request) bool {

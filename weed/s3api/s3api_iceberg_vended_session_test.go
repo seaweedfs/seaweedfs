@@ -338,3 +338,69 @@ func TestVendingFollowsTheConditionsOfTheTrustPolicy(t *testing.T) {
 		assert.Equal(t, tt.outside, vendTo("198.51.100.1") == nil, "%s %s %s, from outside", tt.operator, tt.key, tt.value)
 	}
 }
+
+// A vended session is one of the role it was issued for, like those of AssumeRole: it ends
+// when the role is deleted, and is not one of a role made later under the name.
+func TestVendedSessionEndsWithItsRole(t *testing.T) {
+	ctx := context.Background()
+	s3a := vendingServer(t)
+	mgr := s3a.iam.iamManager()
+	role, err := mgr.GetRole(ctx, "IcebergTableAccess")
+	require.NoError(t, err)
+	require.NoError(t, mgr.CreatePolicy(ctx, "", "tables", &policy.PolicyDocument{
+		Version:   "2012-10-17",
+		Statement: []policy.Statement{{Effect: "Allow", Action: []string{"s3:*"}, Resource: []string{"arn:aws:s3:::warehouse/*"}}},
+	}))
+	role.AttachedPolicies = []string{"tables"}
+	require.NoError(t, mgr.CreateRole(ctx, "", role.RoleName, role))
+
+	session := vend(t, s3a, "shared-user", sharedKeyA, sharedSecretA)
+	assert.Equal(t, role.RoleId, sessionInfo(t, s3a, session).RoleId)
+	allowed := func(creds *VendedCredentials) bool {
+		ok, _ := mgr.IsActionAllowed(ctx, &integration.ActionRequest{
+			Principal:    sessionInfo(t, s3a, creds).Principal,
+			Action:       "s3:GetObject",
+			Resource:     "arn:aws:s3:::warehouse/ns/t/data/f.parquet",
+			SessionToken: creds.SessionToken,
+		})
+		return ok
+	}
+	require.True(t, allowed(session))
+
+	require.NoError(t, mgr.DeleteRole(ctx, role.RoleName))
+	assert.False(t, allowed(session), "the role is deleted")
+
+	role.RoleId = ""
+	require.NoError(t, mgr.CreateRole(ctx, "", role.RoleName, role))
+	assert.False(t, allowed(session), "the role is another one of the same name")
+	assert.True(t, allowed(vend(t, s3a, "shared-user", sharedKeyA, sharedSecretA)))
+}
+
+func TestVendedSessionFollowsTheMaxSessionDurationOfTheRole(t *testing.T) {
+	s3a := vendingServer(t)
+	s3a.SetIcebergCredentialRole("arn:aws:iam::role/IcebergTableAccess", 7200)
+	require.Equal(t, int64(7200), vendLifetime(t, s3a, 0), "the role has no limit")
+
+	require.NoError(t, s3a.iam.iamManager().UpdateRole(context.Background(), "IcebergTableAccess", func(role *integration.RoleDefinition) (*integration.RoleDefinition, error) {
+		role.MaxSessionDuration = 3600
+		return role, nil
+	}))
+	assert.Equal(t, int64(3600), vendLifetime(t, s3a, 0), "configured")
+	assert.Equal(t, int64(3600), vendLifetime(t, s3a, 5400), "requested")
+	assert.Equal(t, int64(1200), vendLifetime(t, s3a, 1200), "shorter")
+
+	// The trust policy sees what was asked for, as with AssumeRole.
+	require.NoError(t, s3a.iam.iamManager().UpdateRole(context.Background(), "IcebergTableAccess", func(role *integration.RoleDefinition) (*integration.RoleDefinition, error) {
+		role.TrustPolicy.Statement[0].Condition = map[string]map[string]interface{}{"NumericEquals": {"sts:DurationSeconds": "7200"}}
+		return role, nil
+	}))
+	assert.Equal(t, int64(3600), vendLifetime(t, s3a, 0), "a condition on the duration")
+	require.NoError(t, s3a.iam.iamManager().UpdateRole(context.Background(), "IcebergTableAccess", func(role *integration.RoleDefinition) (*integration.RoleDefinition, error) {
+		role.TrustPolicy.Statement[0].Condition = nil
+		return role, nil
+	}))
+
+	s3a.SetIcebergCredentialRole("arn:aws:iam::role/IcebergTableAccess", 0)
+	s3a.stsService().Config.TokenDuration = sts.FlexibleDuration{Duration: 2 * time.Hour}
+	assert.Equal(t, int64(3600), vendLifetime(t, s3a, 0), "default")
+}

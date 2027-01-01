@@ -474,7 +474,5 @@ func (fs *FilerServer) maybeGetVolumeJwtAuthorizationToken(fileId string, isWrit
 	if len(key) == 0 {
 		return ""
 	}
-	// Claim the base fid: the volume server strips a _N delta suffix before
-	// comparing, so a token claiming the suffixed form never matches.
-	return string(security.GenJwtForVolumeServer(key, expiresAfterSec, baseFileId(fileId)))
+	return string(security.GenJwtForVolumeServer(key, expiresAfterSec, fileId))
 }

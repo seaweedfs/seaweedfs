@@ -875,7 +875,7 @@ func TestLostNamesWaitForAHandover(t *testing.T) {
 func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 	classified := map[string]map[string]string{
 		"FileHandle": {
-			"fh": "crosses", "counter": "crosses", "fhs": "crosses", "holds": "dropped", "joining": "dropped", "entry": "crosses", "entryLock": "rebuilt",
+			"fh": "crosses", "counter": "crosses", "fhs": "crosses", "holds": "dropped", "appendLost": "crosses", "joining": "dropped", "entry": "crosses", "entryLock": "rebuilt",
 			"entryChunkGroup": "rebuilt", "former": "dropped", "formerEnd": "dropped", "kernelSize": "dropped", "kernelSizeSince": "dropped", "kernelSizeReply": "dropped", "inode": "crosses", "wfs": "rebuilt", "pendingAppend": "crosses",
 			"pendingAppendOffset": "crosses", "writebackContentError": "rebuilt", "dirtyMetadata": "crosses",
 			"sseStage": "empty", "sseWriteErr": "empty", "sseCreate": "empty",
@@ -1314,6 +1314,28 @@ func TestHandoverRecordWithoutAppendWordTakesOrdinaryFlush(t *testing.T) {
 	}
 	if !fh.takenOver[7] {
 		t.Fatal("a restored open is not marked as taken over")
+	}
+}
+
+// A close or an fsync after the handover still reports an append that gave bytes up before it.
+func TestHandoverOfAnAppendGivenUp(t *testing.T) {
+	src := newHandoverWFS(t)
+	inode := src.inodeToPath.Lookup("/dir/file", time.Now().Unix(), false, false, 0, true)
+	fh, id, _, _ := src.fhMap.AcquireFileHandle(src, inode, appendBaseEntry(), 4000, 0, true)
+	_, reader, _, _ := src.fhMap.AcquireFileHandle(src, inode, nil, 0, 0, false)
+	fh.RememberPath("/dir/file")
+	fh.setAuthoritativeBase(appendBaseEntry())
+	src.fhMap.giveUpAppend(fh)
+
+	dst := newHandoverWFS(t)
+	if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	fsync := func(open FileHandleId) fuse.Status {
+		return dst.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: inode}, Fh: uint64(open)})
+	}
+	if r, first, second := fsync(reader), fsync(id), fsync(id); r != fuse.OK || first != fuse.EIO || second != fuse.OK {
+		t.Fatalf("fsync of the reader = %v, of the writer = %v and %v, want OK, EIO and OK", r, first, second)
 	}
 }
 
