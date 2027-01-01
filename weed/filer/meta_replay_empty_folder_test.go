@@ -23,6 +23,7 @@ import (
 // others when a test delivers them.
 type peerFiler struct {
 	*Filer
+	store     *stubFilerStore
 	t         *testing.T
 	addr      pb.ServerAddress
 	logged    []*filer_pb.SubscribeMetadataResponse
@@ -32,7 +33,9 @@ type peerFiler struct {
 
 func newPeerFilers(t *testing.T, addrs ...pb.ServerAddress) (peers []*peerFiler) {
 	for i, addr := range addrs {
-		f := newTestFiler(t, newStubFilerStore(), nil)
+		store := newStubFilerStore()
+		store.deleteErrByPath = map[string]error{}
+		f := newTestFiler(t, store, nil)
 		f.EntryLockTable = util.NewLockTable[util.FullPath]()
 		f.DirBucketsPath = "/buckets"
 		f.Signature = int32(i + 1)
@@ -43,7 +46,7 @@ func newPeerFilers(t *testing.T, addrs ...pb.ServerAddress) (peers []*peerFiler)
 				f.MetaAggregator.TrackPeerForTesting(other)
 			}
 		}
-		peers = append(peers, &peerFiler{Filer: f, t: t, addr: addr, delivered: map[*peerFiler]int{}})
+		peers = append(peers, &peerFiler{Filer: f, store: store, t: t, addr: addr, delivered: map[*peerFiler]int{}})
 	}
 	return peers
 }
@@ -262,6 +265,32 @@ func TestFoldersKeptForAFileDeletedEarlierGo(t *testing.T) {
 				t.Errorf("%s still has %s", p.addr, path)
 			}
 		}
+	}
+}
+
+// An event whose replay failed between the folders is replayed again as a whole.
+func TestKeptFoldersGoAfterAFailureBetweenThem(t *testing.T) {
+	peers := newPeerFilers(t, "filer-a:8888", "filer-b:8888", "filer-c:8888")
+	a, b, c := peers[0], peers[1], peers[2]
+	a.create(folderMarker("/dir"))
+	a.create(folderMarker("/dir/sub"))
+	a.create(fileWithData("/dir/sub/k"))
+	followEachOther(peers...)
+	c.remove("/dir/sub/k")
+	a.follow(c)
+	a.remove("/dir/sub")
+	a.remove("/dir")
+	b.follow(a)
+
+	b.store.deleteErrByPath["/dir"] = errors.New("the store is busy")
+	events := c.events()
+	deleteOfFile := events[len(events)-1]
+	if err := b.replay(c.addr, deleteOfFile, nil); err == nil || b.stored("/dir/sub") != nil {
+		t.Fatalf("replay: %v, folder %v, want a failure after the first folder", err, b.stored("/dir/sub"))
+	}
+	delete(b.store.deleteErrByPath, "/dir")
+	if err := b.replay(c.addr, deleteOfFile, nil); err != nil || b.stored("/dir") != nil {
+		t.Errorf("replay again: %v, folder %v", err, b.stored("/dir"))
 	}
 }
 

@@ -260,7 +260,8 @@ func (f *Filer) dropKeptFolder(ctx context.Context, dir util.FullPath, keptTsNs 
 	defer f.lockReplayPaths(dir, "")()
 	folder, err := f.Store.FindEntry(ctx, dir)
 	if errors.Is(err, filer_pb.ErrNotFound) {
-		return false, nil
+		// dropped by an attempt that failed further up
+		return true, nil
 	}
 	if err != nil || !folder.IsDirectory() || folder.CommitTsNs != keptTsNs {
 		return false, err
