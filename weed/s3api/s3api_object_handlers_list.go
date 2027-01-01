@@ -1320,6 +1320,12 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 		}
 		return lerr == nil, lerr
 	}
+	// isVersionFile reports whether e is a version of a key: only ListObjectVersions lists
+	// those, but a prefix or marker can lead this walk into their folder.
+	isVersionFile := func(e *filer_pb.Entry) bool {
+		return len(e.Extended[s3_constants.ExtVersionIdKey]) > 0 &&
+			s3a.isVersionFileKey(strings.TrimPrefix(dir+"/"+e.Name, s3a.bucketPrefix(bucket)), e.Extended)
+	}
 	emitDir := func(e *filer_pb.Entry, matchedPrefixDir bool) error {
 		blockKey := e.Name + "/"
 		var subMarker string
@@ -1466,7 +1472,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 						return "", fmt.Errorf("lookup marker candidate %s/%s: %w", dir, candidate, lookupErr)
 					}
 					entry := resp.Entry
-					if cursor.descends(entry) {
+					if cursor.descends(entry) && !isVersionFile(entry) {
 						matchedPrefixDir := cursor.prefixEndsOnDelimiter && entry.Name == prefix
 						queueDir(pendingDir{e: entry, matchedPrefixDir: matchedPrefixDir})
 					}
@@ -1553,6 +1559,10 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 				} else if entry.Name <= marker {
 					continue
 				}
+			}
+			// Before the quota check, as IsTruncated would tell of it too.
+			if isVersionFile(entry) {
+				continue
 			}
 
 			// The .versions sibling of the key just emitted still decides that key's
