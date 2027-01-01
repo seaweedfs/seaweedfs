@@ -275,6 +275,32 @@ func (cm *CredentialManager) CreatePolicy(ctx context.Context, name string, docu
 	return cm.Store.PutPolicy(ctx, name, document)
 }
 
+// CreatePolicyWithDetails creates a policy that has a description or tags. A store that does not
+// keep these creates it without them.
+func (cm *CredentialManager) CreatePolicyWithDetails(ctx context.Context, name string, document policy_engine.PolicyDocument, details PolicyDetails) error {
+	if store, ok := cm.Store.(PolicyDetailsStore); ok {
+		return store.CreatePolicyWithDetails(ctx, name, document, details)
+	}
+	return cm.CreatePolicy(ctx, name, document)
+}
+
+// GetPolicyDetails returns the description and the tags of a policy, none if the store does not
+// keep them.
+func (cm *CredentialManager) GetPolicyDetails(ctx context.Context, name string) (PolicyDetails, error) {
+	if store, ok := cm.Store.(PolicyDetailsStore); ok {
+		return store.GetPolicyDetails(ctx, name)
+	}
+	return PolicyDetails{}, nil
+}
+
+// ChangePolicyDetails saves what change makes of the description and the tags of a policy.
+func (cm *CredentialManager) ChangePolicyDetails(ctx context.Context, name string, change func(details *PolicyDetails) error) error {
+	if store, ok := cm.Store.(PolicyDetailsStore); ok {
+		return store.ChangePolicyDetails(ctx, name, change)
+	}
+	return ErrPolicyDetailsNotKept
+}
+
 // UpdatePolicy updates an existing policy (if supported by the store)
 func (cm *CredentialManager) UpdatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
 	// Check if the store implements PolicyManager interface with UpdatePolicy

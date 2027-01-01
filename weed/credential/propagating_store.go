@@ -472,6 +472,39 @@ func (s *PropagatingCredentialStore) CreatePolicy(ctx context.Context, name stri
 	return nil
 }
 
+func (s *PropagatingCredentialStore) CreatePolicyWithDetails(ctx context.Context, name string, document policy_engine.PolicyDocument, details PolicyDetails) error {
+	store, ok := s.CredentialStore.(PolicyDetailsStore)
+	if !ok {
+		return s.CreatePolicy(ctx, name, document)
+	}
+	if err := store.CreatePolicyWithDetails(ctx, name, document, details); err != nil {
+		return err
+	}
+	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
+		content, err := json.Marshal(document)
+		if err != nil {
+			return err
+		}
+		_, err = client.PutPolicy(tx, &iam_pb.PutPolicyRequest{Name: name, Content: string(content)})
+		return err
+	})
+	return nil
+}
+
+func (s *PropagatingCredentialStore) GetPolicyDetails(ctx context.Context, name string) (PolicyDetails, error) {
+	if store, ok := s.CredentialStore.(PolicyDetailsStore); ok {
+		return store.GetPolicyDetails(ctx, name)
+	}
+	return PolicyDetails{}, nil
+}
+
+func (s *PropagatingCredentialStore) ChangePolicyDetails(ctx context.Context, name string, change func(details *PolicyDetails) error) error {
+	if store, ok := s.CredentialStore.(PolicyDetailsStore); ok {
+		return store.ChangePolicyDetails(ctx, name, change)
+	}
+	return ErrPolicyDetailsNotKept
+}
+
 func (s *PropagatingCredentialStore) UpdatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
 	if pm, ok := s.CredentialStore.(PolicyManager); ok {
 		if err := pm.UpdatePolicy(ctx, name, document); err != nil {

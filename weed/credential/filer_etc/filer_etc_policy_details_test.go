@@ -1,0 +1,142 @@
+package filer_etc
+
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/credential"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func addTag(key string) func(details *credential.PolicyDetails) error {
+	return func(details *credential.PolicyDetails) error {
+		details.Tags = append(details.Tags, &iam_pb.UserTag{Key: key, Value: "v"})
+		return nil
+	}
+}
+
+func tagKeys(details credential.PolicyDetails) (keys []string) {
+	for _, tag := range details.Tags {
+		keys = append(keys, tag.Key)
+	}
+	return keys
+}
+
+// A policy keeps its description and its tags when its document is replaced, and loses them when
+// it is deleted.
+func TestPolicyDetails(t *testing.T) {
+	ctx := context.Background()
+	store := newPolicyTestStore(t)
+	read, write := testPolicyDocument("s3:GetObject", "arn:aws:s3:::b/*"), testPolicyDocument("s3:PutObject", "arn:aws:s3:::b/*")
+	check := func(document policy_engine.PolicyDocument, description string, tags ...string) {
+		t.Helper()
+		stored, err := store.GetPolicy(ctx, "p")
+		require.NoError(t, err)
+		assert.Equal(t, &document, stored)
+		details, err := store.GetPolicyDetails(ctx, "p")
+		require.NoError(t, err)
+		assert.Equal(t, description, details.Description)
+		assert.Equal(t, tags, tagKeys(details))
+	}
+
+	_, err := store.GetPolicyDetails(ctx, "p")
+	assert.ErrorIs(t, err, credential.ErrPolicyNotFound)
+	assert.ErrorIs(t, store.ChangePolicyDetails(ctx, "p", addTag("a")), credential.ErrPolicyNotFound)
+	names, err := store.ListPolicyNames(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, names, "a tag makes no policy")
+
+	require.NoError(t, store.CreatePolicyWithDetails(ctx, "p", read, credential.PolicyDetails{
+		Description: "reads", Tags: []*iam_pb.UserTag{{Key: "a", Value: "1"}},
+	}))
+	check(read, "reads", "a")
+	require.NoError(t, store.ChangePolicyDetails(ctx, "p", addTag("b")))
+	check(read, "reads", "a", "b")
+	require.NoError(t, store.PutPolicy(ctx, "p", write))
+	check(write, "reads", "a", "b")
+
+	require.NoError(t, store.DeletePolicy(ctx, "p"))
+	_, err = store.GetPolicyDetails(ctx, "p")
+	assert.ErrorIs(t, err, credential.ErrPolicyNotFound)
+	require.NoError(t, store.PutPolicy(ctx, "p", read))
+	check(read, "")
+}
+
+// A policy from before the policies had files of their own gets one with its first tag.
+func TestPolicyDetailsOfAPolicyInTheOldFile(t *testing.T) {
+	ctx := context.Background()
+	store, server := newPolicyTestStoreWithServer(t)
+	document := testPolicyDocument("s3:GetObject", "arn:aws:s3:::b/*")
+	policies := newPoliciesCollection()
+	policies.Policies["old"] = document
+	require.NoError(t, store.saveLegacyPoliciesCollection(ctx, policies))
+
+	details, err := store.GetPolicyDetails(ctx, "old")
+	require.NoError(t, err)
+	assert.Empty(t, details)
+	require.NoError(t, store.ChangePolicyDetails(ctx, "old", addTag("a")))
+
+	details, err = store.GetPolicyDetails(ctx, "old")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a"}, tagKeys(details))
+	stored, err := store.GetPolicy(ctx, "old")
+	require.NoError(t, err)
+	assert.Equal(t, &document, stored)
+	server.mu.RLock()
+	defer server.mu.RUnlock()
+	assert.Contains(t, server.entries, filerEntryKey(filer.IamConfigDirectory+"/"+IamPoliciesDirectory, "old.json"))
+}
+
+// Another server changes a policy after this one has read it and before this one writes it.
+func TestPolicyDetailsNextToChangesOfAnotherServer(t *testing.T) {
+	ctx := context.Background()
+	read, write := testPolicyDocument("s3:GetObject", "arn:aws:s3:::b/*"), testPolicyDocument("s3:PutObject", "arn:aws:s3:::b/*")
+	tag := func(key string) func(store *FilerEtcStore) error {
+		return func(store *FilerEtcStore) error { return store.ChangePolicyDetails(ctx, "p", addTag(key)) }
+	}
+	replace := func(store *FilerEtcStore) error { return store.PutPolicy(ctx, "p", write) }
+	for _, tt := range []struct {
+		name            string
+		change, another func(store *FilerEtcStore) error
+		document        *policy_engine.PolicyDocument
+		tags            []string
+	}{
+		{"two tags", tag("b"), tag("c"), &read, []string{"a", "c", "b"}},
+		{"a document and a tag", replace, tag("c"), &write, []string{"a", "c"}},
+		{"a tag and a document", tag("b"), replace, &write, []string{"a", "b"}},
+		{"a tag and a deletion", tag("b"), func(store *FilerEtcStore) error { return store.DeletePolicy(ctx, "p") }, nil, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store, server := newPolicyTestStoreWithServer(t)
+			another := &FilerEtcStore{filerAddressFunc: store.filerAddressFunc, grpcDialOption: store.grpcDialOption}
+			require.NoError(t, store.CreatePolicyWithDetails(ctx, "p", read, credential.PolicyDetails{Tags: []*iam_pb.UserTag{{Key: "a"}}}))
+			var changed atomic.Bool
+			server.mu.Lock()
+			server.beforeCreate = func(string, string) error {
+				if changed.CompareAndSwap(false, true) {
+					assert.NoError(t, tt.another(another))
+				}
+				return nil
+			}
+			server.mu.Unlock()
+
+			err := tt.change(store)
+			stored, getErr := store.GetPolicy(ctx, "p")
+			require.NoError(t, getErr)
+			assert.Equal(t, tt.document, stored)
+			if tt.document == nil {
+				assert.ErrorIs(t, err, credential.ErrPolicyNotFound)
+				return
+			}
+			require.NoError(t, err)
+			details, err := store.GetPolicyDetails(ctx, "p")
+			require.NoError(t, err)
+			assert.Equal(t, tt.tags, tagKeys(details))
+		})
+	}
+}

@@ -247,6 +247,22 @@ func TestFilerPolicyStoreStorePolicyWritesCanonicalFileAndRemovesLegacyTwin(t *t
 	assert.Equal(t, "s3:GetObject", document.Statement[0].Action[0])
 }
 
+// The credential store keeps the description and the tags of a policy with its file.
+func TestFilerPolicyStoreStorePolicyKeepsExtendedAttributes(t *testing.T) {
+	store, server := newTestFilerPolicyStore(t)
+	server.putPolicyFile(t, store.basePath, "tagged.json", testPolicyDocument("s3:PutObject", "arn:aws:s3:::tagged/*"))
+	key := policyStoreTestEntryKey(store.basePath, "tagged.json")
+	extended := map[string][]byte{"Seaweed-Iam-Policy-Details": []byte(`{"description":"writes"}`)}
+	server.entries[key].Extended = extended
+
+	require.NoError(t, store.StorePolicy(context.Background(), "", "tagged", testPolicyDocument("s3:GetObject", "arn:aws:s3:::tagged/*")))
+
+	server.mu.RLock()
+	defer server.mu.RUnlock()
+	assert.Contains(t, string(server.entries[key].Content), "s3:GetObject")
+	assert.Equal(t, extended, server.entries[key].Extended)
+}
+
 func TestFilerPolicyStoreStorePolicyUpdatesExistingCanonicalFile(t *testing.T) {
 	ctx := context.Background()
 	store, server := newTestFilerPolicyStore(t)

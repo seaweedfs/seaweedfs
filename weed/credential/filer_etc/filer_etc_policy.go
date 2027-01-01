@@ -212,15 +212,8 @@ func (store *FilerEtcStore) loadPoliciesFromMultiFile(ctx context.Context, polic
 }
 
 func (store *FilerEtcStore) savePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
-	if err := validatePolicyName(name); err != nil {
-		return err
-	}
-	return store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
-		data, err := json.Marshal(document)
-		if err != nil {
-			return err
-		}
-		return filer.SaveInsideFiler(context.Background(), client, filer.IamConfigDirectory+"/"+IamPoliciesDirectory, name+".json", data)
+	return store.changePolicyFile(ctx, name, func(entry *filer_pb.Entry) error {
+		return setPolicyDocument(entry, document)
 	})
 }
 

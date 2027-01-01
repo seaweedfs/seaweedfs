@@ -177,7 +177,7 @@ func (s *policyTestFilerServer) CreateEntry(_ context.Context, req *filer_pb.Cre
 		return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrEntryAlreadyExists.Error(), ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
 	}
 	for _, c := range req.GetCondition().GetClauses() {
-		if c.Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL {
+		if c.Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL && c.Kind != filer_pb.WriteCondition_IF_NOT_EXISTS {
 			return nil, status.Errorf(codes.Unimplemented, "condition %v", c.Kind)
 		}
 		if !proto.Equal(current, c.ExpectedEntry) {

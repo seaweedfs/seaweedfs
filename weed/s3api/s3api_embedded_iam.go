@@ -340,6 +340,7 @@ const (
 	MaxManagedPoliciesPerUser = 10   // Maximum managed policies attached to a user
 	MaxUserTags               = 50   // Maximum tags per user
 	MaxTagsPerRole            = 50   // Maximum tags per role
+	MaxTagsPerPolicy          = 50   // Maximum tags per managed policy
 	MaxUserTagKeyLength       = 128  // Maximum tag key length
 	MaxUserTagValueLength     = 256  // Maximum tag value length
 )
@@ -917,7 +918,11 @@ func (e *EmbeddedIamApi) CreatePolicy(ctx context.Context, values url.Values) (*
 	if existing != nil {
 		return resp, &iamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("policy %s already exists", policyName)}
 	}
-	if err := e.credentialManager.CreatePolicy(ctx, policyName, policyDocument); err != nil {
+	details, iamErr := newPolicyDetails(policyName, values)
+	if iamErr != nil {
+		return resp, iamErr
+	}
+	if err := e.credentialManager.CreatePolicyWithDetails(ctx, policyName, policyDocument, details); err != nil {
 		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 	}
 
@@ -932,6 +937,7 @@ func (e *EmbeddedIamApi) CreatePolicy(ctx context.Context, values url.Values) (*
 	resp.CreatePolicyResult.Policy.Path = &path
 	resp.CreatePolicyResult.Policy.DefaultVersionId = &defaultVersionId
 	resp.CreatePolicyResult.Policy.IsAttachable = &isAttachable
+	resp.CreatePolicyResult.Policy.Tags = userTags(details.Tags)
 	return resp, nil
 }
 
@@ -1156,13 +1162,18 @@ func (e *EmbeddedIamApi) GetPolicy(ctx context.Context, values url.Values) (*iam
 		return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("policy %s not found", policyName)}
 	}
 
+	details, err := e.credentialManager.GetPolicyDetails(ctx, policyName)
+	if err != nil {
+		return resp, &iamError{Code: policyErrCode(err), Error: err}
+	}
+
 	policyNameCopy := policyName
 	policyArnCopy := iamPolicyArn(policyName)
 	policyId := iamHash(&policyNameCopy)
 	path := "/"
 	defaultVersionId := "v1"
 	isAttachable := true
-	resp.GetPolicyResult.Policy = iam.Policy{
+	resp.GetPolicyResult.Policy.Policy = iam.Policy{
 		PolicyName:       &policyNameCopy,
 		Arn:              &policyArnCopy,
 		PolicyId:         &policyId,
@@ -1170,6 +1181,10 @@ func (e *EmbeddedIamApi) GetPolicy(ctx context.Context, values url.Values) (*iam
 		DefaultVersionId: &defaultVersionId,
 		IsAttachable:     &isAttachable,
 	}
+	if details.Description != "" {
+		resp.GetPolicyResult.Policy.Description = &details.Description
+	}
+	resp.GetPolicyResult.Policy.Tags = userTags(details.Tags)
 	return resp, nil
 }
 
@@ -3104,7 +3119,12 @@ func iamActionResources(action, targetUserName string, form url.Values) []string
 	case "CreatePolicy":
 		kind, names = "policy/", []string{form.Get("PolicyName")}
 	case "GetPolicy", "DeletePolicy", "ListEntitiesForPolicy",
-		"CreatePolicyVersion", "GetPolicyVersion", "DeletePolicyVersion", "ListPolicyVersions":
+		"CreatePolicyVersion", "GetPolicyVersion", "DeletePolicyVersion", "ListPolicyVersions",
+		"TagPolicy", "UntagPolicy", "ListPolicyTags":
+		if action == "TagPolicy" && form.Get("PolicyArn") == "" { // asked for CreatePolicy with tags
+			kind, names = "policy/", []string{form.Get("PolicyName")}
+			break
+		}
 		// weed iam goes by the whole name after policy/, the S3 gateway leaves
 		// out a path before it
 		_, name, _ := strings.Cut(form.Get("PolicyArn"), ":policy/")
@@ -3138,9 +3158,9 @@ func withIamRequestTagConditions(r *http.Request, action string) *http.Request {
 	var tags []*iam_pb.UserTag
 	var tagKeys []string
 	switch action {
-	case "CreateUser", "TagUser", actionCreateRole, actionTagRole:
+	case "CreateUser", "TagUser", actionCreateRole, actionTagRole, "CreatePolicy", "TagPolicy":
 		tags, _ = parseTagListParams(r.PostForm)
-	case "UntagUser", actionUntagRole:
+	case "UntagUser", actionUntagRole, "UntagPolicy":
 		tagKeys, _ = parseTagKeysParams(r.PostForm)
 	}
 	if len(tags) == 0 && len(tagKeys) == 0 {
@@ -3190,8 +3210,9 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 		return s3err.ErrAccessDenied
 	}
 	r = withIamRequestTagConditions(r, action)
-	// AWS also requires iam:TagUser to create a user with tags, and iam:TagRole for a role.
-	if tagAction := map[string]string{"CreateUser": "TagUser", actionCreateRole: actionTagRole}[action]; tagAction != "" && iamRequestNamesTags(r.PostForm) {
+	// AWS also requires iam:TagUser to create a user with tags, iam:TagRole for a role, and
+	// iam:TagPolicy for a policy.
+	if tagAction := map[string]string{"CreateUser": "TagUser", actionCreateRole: actionTagRole, "CreatePolicy": "TagPolicy"}[action]; tagAction != "" && iamRequestNamesTags(r.PostForm) {
 		if errCode := iam.AuthorizeIamAction(r, identity, tagAction, targetUserName); errCode != s3err.ErrNone {
 			return errCode
 		}
@@ -3337,7 +3358,7 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		switch action {
 		case "ListUsers", "ListAccessKeys", "GetAccessKeyLastUsed", "GetUser", "GetUserPolicy", "ListUserPolicies", "ListAttachedUserPolicies", "ListPolicies", "GetPolicy", "ListEntitiesForPolicy", "ListPolicyVersions", "GetPolicyVersion", "ListServiceAccounts", "GetServiceAccount",
 			"GetGroup", "ListGroups", "ListAttachedGroupPolicies", "GetGroupPolicy", "ListGroupPolicies", "ListGroupsForUser",
-			"ListUserTags",
+			"ListUserTags", "ListPolicyTags",
 			actionListOpenIDConnectProviders, actionGetOpenIDConnectProvider,
 			actionGetRole, actionListRoles, actionListAttachedRolePolicies, actionListRolePolicies, actionGetRolePolicy, actionListRoleTags, actionListInstanceProfilesForRole:
 			// Allowed read-only actions
@@ -3618,6 +3639,27 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 	case "GetPolicy":
 		var iamErr *iamError
 		response, iamErr = e.GetPolicy(ctx, values)
+		if iamErr != nil {
+			return nil, iamErr
+		}
+		changed = false
+	case "TagPolicy":
+		var iamErr *iamError
+		response, iamErr = e.TagPolicy(ctx, values)
+		if iamErr != nil {
+			return nil, iamErr
+		}
+		changed = false
+	case "UntagPolicy":
+		var iamErr *iamError
+		response, iamErr = e.UntagPolicy(ctx, values)
+		if iamErr != nil {
+			return nil, iamErr
+		}
+		changed = false
+	case "ListPolicyTags":
+		var iamErr *iamError
+		response, iamErr = e.ListPolicyTags(ctx, values)
 		if iamErr != nil {
 			return nil, iamErr
 		}

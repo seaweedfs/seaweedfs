@@ -507,6 +507,13 @@ func (s *FilerPolicyStore) savePolicyFile(ctx context.Context, client filer_pb.S
 		},
 		Content: content,
 	}
+	// The credential store keeps the description and the tags of a policy with its file.
+	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: s.basePath, Name: fileName})
+	if err == nil {
+		entry.Extended = resp.Entry.Extended
+	} else if !isNotFoundPolicyStoreError(err) {
+		return err
+	}
 
 	createRequest := &filer_pb.CreateEntryRequest{
 		Directory: s.basePath,
