@@ -167,6 +167,11 @@ You can control access based on object tags using `s3:ExistingObjectTag/<tag-key
 
 This allows anonymous access only to objects that have a tag `status=public`.
 
+Requests without credentials are allowed by `"Principal": "*"` only. A `Deny` can name them as well: by the ARN that
+the IAM API has for the anonymous identity, `arn:aws:iam::000000000000:user/anonymous`, or with a condition on
+`aws:username` (`anonymous`) or `aws:PrincipalType` (`Anonymous`). An `Allow` can leave them out in the same way, with
+`NotPrincipal` or `StringNotEquals`.
+
 **Deny access to confidential objects:**
 
 ```json

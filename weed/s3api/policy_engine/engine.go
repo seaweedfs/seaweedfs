@@ -284,11 +284,11 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 	// Check NotPrincipal (statement applies to everyone EXCEPT these principals).
 	// As in AWS, it has to name the session: the role of it alone does not except it.
 	if len(stmt.NotPrincipalPatterns) > 0 || len(stmt.DynamicNotPrincipalPatterns) > 0 {
-		matchedNotPrincipal := engine.matchesPatterns(stmt.NotPrincipalPatterns, args.Principal)
-		if !matchedNotPrincipal {
-			matchedNotPrincipal = engine.matchesDynamicPatterns(stmt.DynamicNotPrincipalPatterns, args.Principal, args)
+		matches := func(principal string) bool {
+			return engine.matchesPatterns(stmt.NotPrincipalPatterns, principal) ||
+				engine.matchesDynamicPatterns(stmt.DynamicNotPrincipalPatterns, principal, args)
 		}
-		if matchedNotPrincipal {
+		if args.exceptedIn(stmt.Statement.Effect, matches) {
 			return false
 		}
 	}
@@ -302,10 +302,17 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 		if args.ObjectTagUse != nil && HasExistingObjectTagKey(stmt.Statement.Condition) {
 			args.ObjectTagUse()
 		}
-		match := evaluateConditions(stmt.Statement.Condition, args.Conditions, args.ObjectEntry, args.Claims, nil, stmt.Statement.Effect)
+		conditions := stmt.Statement.Condition
+		if args.Principal == AnonymousPrincipal {
+			var satisfied bool
+			if conditions, satisfied = args.anonymousConditions(conditions, stmt.Statement.Effect); !satisfied {
+				return false
+			}
+		}
+		match := evaluateConditions(conditions, args.Conditions, args.ObjectEntry, args.Claims, nil, stmt.Statement.Effect)
 		// Preserve positive string denies on the original complete list; allows, negative conditions, and variables remain canonical.
 		if !match && stmt.Statement.Effect == PolicyEffectDeny && len(args.OriginalGrantConditions) != 0 {
-			match = evaluateConditions(stmt.Statement.Condition, args.Conditions, args.ObjectEntry, args.Claims, args.OriginalGrantConditions, stmt.Statement.Effect)
+			match = evaluateConditions(conditions, args.Conditions, args.ObjectEntry, args.Claims, args.OriginalGrantConditions, stmt.Statement.Effect)
 		}
 		if !match {
 			return false
