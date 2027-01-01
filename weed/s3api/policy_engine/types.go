@@ -533,7 +533,7 @@ type CompiledPolicy struct {
 // CompiledStatement represents a compiled policy statement
 type CompiledStatement struct {
 	Statement         *PolicyStatement
-	ActionMatchers    []*wildcard.WildcardMatcher
+	ActionMatchers    []*wildcard.WildcardMatcher // in lower case, as ActionPatterns
 	ResourceMatchers  []*wildcard.WildcardMatcher
 	PrincipalMatchers []*wildcard.WildcardMatcher
 	// Keep regex patterns for backward compatibility
@@ -711,6 +711,8 @@ func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 			continue
 		}
 
+		// As in AWS, the service and the name of an action match in any case.
+		action = strings.ToLower(action)
 		pattern, err := compilePattern(action)
 		if err != nil {
 			return nil, fmt.Errorf("failed to compile action pattern %s: %v", action, err)
@@ -887,13 +889,14 @@ func GetBucketFromResource(resource string) string {
 // since multipart upload is an implementation detail of putting objects.
 func (cs *CompiledStatement) MatchesAction(action string) bool {
 	var matchedAction, hasPutObjectPermission bool
+	lowerAction := strings.ToLower(action)
 
 	// Scan all matchers to check for both direct action match and s3:PutObject grant
 	for _, matcher := range cs.ActionMatchers {
-		if matcher.Match(action) {
+		if matcher.Match(lowerAction) {
 			matchedAction = true
 		}
-		if !hasPutObjectPermission && matcher.Match("s3:PutObject") {
+		if !hasPutObjectPermission && matcher.Match("s3:putobject") {
 			hasPutObjectPermission = true
 		}
 	}

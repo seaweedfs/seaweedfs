@@ -20,6 +20,28 @@ func TestValidatePolicyDocumentRejectsVectorServiceInAnyCase(t *testing.T) {
 	}
 }
 
+// A rule applies in whatever case its action is written.
+func TestActionsMatchInAnyCase(t *testing.T) {
+	for _, tt := range []struct {
+		written, requested string
+		matches            bool
+	}{
+		{"s3tables:DeleteTable", "s3tables:DeleteTable", true},
+		{"s3tables:deletetable", "s3tables:DeleteTable", true},
+		{"S3Tables:DELETE*", "s3tables:DeleteTable", true},
+		{"S3TABLES:*", "s3tables:GetTable", true},
+		{"s3vectors:putvectors", "s3vectors:PutVectors", true},
+		{"s3tables:delete*", "s3tables:GetTable", false},
+		{"S3Vectors:*", "s3tables:GetTable", false},
+	} {
+		for _, spec := range []interface{}{tt.written, []interface{}{"s3tables:none", tt.written}} {
+			if got := matchesAction(spec, tt.requested); got != tt.matches {
+				t.Errorf("%v for %s: got %v, want %v", spec, tt.requested, got, tt.matches)
+			}
+		}
+	}
+}
+
 // An element that a statement does not hold would be dropped, and the rule
 // would allow more than its author wrote.
 func TestValidatePolicyDocumentRejectsUnknownElements(t *testing.T) {

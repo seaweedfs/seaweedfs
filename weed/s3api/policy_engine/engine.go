@@ -202,6 +202,17 @@ func (engine *PolicyEngine) matchesDynamicPatterns(patterns []string, value stri
 	return false
 }
 
+// matchesAction reports whether a statement names an action, in whatever case.
+func (engine *PolicyEngine) matchesAction(stmt *CompiledStatement, action string, args *PolicyEvaluationArgs) bool {
+	if engine.matchesPatterns(stmt.ActionPatterns, strings.ToLower(action)) {
+		return true
+	}
+	expand := func(v string) string { return SubstituteVariables(v, args.Conditions, args.Claims) }
+	return slices.ContainsFunc(stmt.DynamicActionPatterns, func(pattern string) bool {
+		return wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, action, true)
+	})
+}
+
 // hasUnresolvedVariable reports whether a pattern names a variable the request
 // does not supply.
 func hasUnresolvedVariable(patterns []string, args *PolicyEvaluationArgs) bool {
@@ -218,19 +229,13 @@ func hasUnresolvedVariable(patterns []string, args *PolicyEvaluationArgs) bool {
 // evaluateStatement evaluates a single policy statement
 func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *PolicyEvaluationArgs) bool {
 	// Check if action matches
-	matchedAction := engine.matchesPatterns(stmt.ActionPatterns, args.Action)
-	if !matchedAction {
-		matchedAction = engine.matchesDynamicPatterns(stmt.DynamicActionPatterns, args.Action, args)
-	}
+	matchedAction := engine.matchesAction(stmt, args.Action, args)
 	// Multipart upload actions (CreateMultipartUpload, UploadPart, CompleteMultipartUpload, etc.)
 	// are implicitly allowed by s3:PutObject, since multipart upload is an implementation
 	// detail of putting objects. Check if this is a multipart action and the statement
 	// grants s3:PutObject.
 	if !matchedAction && multipartActionSet[args.Action] {
-		matchedAction = engine.matchesPatterns(stmt.ActionPatterns, "s3:PutObject")
-		if !matchedAction {
-			matchedAction = engine.matchesDynamicPatterns(stmt.DynamicActionPatterns, "s3:PutObject", args)
-		}
+		matchedAction = engine.matchesAction(stmt, "s3:PutObject", args)
 	}
 	if !matchedAction {
 		return false
