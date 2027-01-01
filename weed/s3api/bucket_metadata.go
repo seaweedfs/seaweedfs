@@ -100,8 +100,10 @@ func bucketOwnerAccountId(accountManager AccountManager, entry *filer_pb.Entry) 
 }
 
 func buildBucketMetadata(accountManager AccountManager, entry *filer_pb.Entry) *BucketMetaData {
-	entryJson, _ := json.Marshal(filer_pb.ScrubCipherKeys(entry))
-	glog.V(3).Infof("build bucket metadata,entry=%s", entryJson)
+	if glog.V(3) {
+		entryJson, _ := json.Marshal(filer_pb.ScrubCipherKeys(entry))
+		glog.V(3).Infof("build bucket metadata,entry=%s", entryJson)
+	}
 	bucketMetadata := &BucketMetaData{
 		Name:          entry.Name,
 		IsTableBucket: s3tables.IsTableBucketEntry(entry),
@@ -141,12 +143,9 @@ func buildBucketMetadata(accountManager AccountManager, entry *filer_pb.Entry) *
 		//grants
 		acpGrantsBytes, ok := entry.Extended[s3_constants.ExtAmzAclKey]
 		if ok && len(acpGrantsBytes) > 0 {
-			var grants []*s3.Grant
-			err := json.Unmarshal(acpGrantsBytes, &grants)
-			if err == nil {
-				bucketMetadata.Acl = grants
-			} else {
-				glog.Warningf("Unmarshal ACP grants: %s(%v), bucket: %s", string(acpGrantsBytes), err, bucketMetadata.Name)
+			bucketMetadata.Acl = parseAclGrants(acpGrantsBytes)
+			if bucketMetadata.Acl == nil {
+				glog.Warningf("bucket %s: an ACL of %d bytes cannot be read, or has more than %d grants", bucketMetadata.Name, len(acpGrantsBytes), maxAclGrants)
 			}
 		}
 	}

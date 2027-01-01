@@ -15,6 +15,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
 // maxVerifiedTokens is how many session tokens a TokenGenerator knows as verified.
@@ -39,6 +40,12 @@ func NewTokenGenerator(signingKey []byte, issuer string) *TokenGenerator {
 	}
 }
 
+// CredentialGenerator returns the generator for the credentials of the sessions
+// that t signs.
+func (t *TokenGenerator) CredentialGenerator() *CredentialGenerator {
+	return NewCredentialGenerator(t.signingKey)
+}
+
 // GenerateSessionToken creates a signed JWT session token (legacy method for compatibility)
 func (t *TokenGenerator) GenerateSessionToken(sessionId string, expiresAt time.Time) (string, error) {
 	claims := NewSTSSessionClaims(sessionId, t.issuer, expiresAt)
@@ -58,8 +65,11 @@ func (t *TokenGenerator) GenerateJWTWithClaims(claims *STSSessionClaims) (string
 
 	// SECURITY: Use deterministic signing results for troubleshooting if needed,
 	// but standard HS256 with common secret is usually sufficient.
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return token.SignedString(t.signingKey)
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(t.signingKey)
+	if err == nil && len(token) > security.MaxTokenLength {
+		return "", fmt.Errorf("the session token would have %d bytes, and can have %d", len(token), security.MaxTokenLength)
+	}
+	return token, err
 }
 
 // ValidateSessionToken validates and extracts claims from a session token

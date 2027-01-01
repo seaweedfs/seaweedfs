@@ -204,6 +204,7 @@ func (s *Server) authEnabled() bool {
 // signing key, and the catalog is read on its behalf by the trusted manager.
 func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		handler := s3tables.AbortWhenIdentityGone(s.authenticator, handler)
 		r = r.WithContext(s3tables.WithCaller(r.Context(), r))
 		if s.hasClusterToken(r) {
 			r = r.WithContext(withTrustedCaller(r.Context()))

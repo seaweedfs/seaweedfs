@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -117,6 +118,20 @@ func computePackedPolicySize(policyJSON string) *int64 {
 	return &pct
 }
 
+// stsRequestBodyLimit leaves room for all parameters at their longest, URL-encoded.
+const stsRequestBodyLimit = 256 << 10
+
+// stsParameterLimits has the longest values that AWS takes, and a bound for those
+// that AWS does not have. The limits of Policy, Name and RoleSessionName are checked
+// with the rest of their format.
+var stsParameterLimits = map[string]int{
+	"WebIdentityToken": 20000,
+	"RoleArn":          2048,
+	"ExternalId":       1224,
+	"LDAPUsername":     4096,
+	"LDAPPassword":     4096,
+}
+
 // parseDurationSecondsWithBounds parses and validates the DurationSeconds parameter
 // against the given min and max bounds. Returns nil if the parameter is not provided.
 func parseDurationSecondsWithBounds(r *http.Request, minSec, maxSec int64) (*int64, STSErrorCode, error) {
@@ -148,6 +163,34 @@ func (h *STSHandlers) parseDurationSeconds(r *http.Request) (*int64, STSErrorCod
 		}
 	}
 	return parseDurationSecondsWithBounds(r, minDurationSeconds, maxSec)
+}
+
+// federationLimit is the longest session that GetFederationToken issues: that of
+// AWS, or the configured maxSessionLength if it is shorter.
+func (h *STSHandlers) federationLimit() time.Duration {
+	limit := time.Duration(maxFederationDurationSeconds) * time.Second
+	if h.stsService != nil && h.stsService.Config != nil {
+		if configured, ok := h.stsService.Config.ConfiguredMaxSessionLength(); ok {
+			limit = min(limit, configured)
+		}
+	}
+	return limit
+}
+
+// sessionExpiration is the end of a session that starts now. It is not later than
+// that of the key that the request is signed with, which is returned as well. For a
+// session, that is the key it goes back to: it can get a next one that ends later.
+func sessionExpiration(ctx context.Context, duration time.Duration) (expiration, keyEnd time.Time) {
+	if caller := sts.CallerSession(ctx); caller != nil {
+		keyEnd = caller.KeyExpiresAt
+	} else if expiresAt := s3_constants.CredentialExpirationFromContext(ctx); expiresAt > 0 {
+		keyEnd = time.Unix(expiresAt, 0)
+	}
+	expiration = time.Now().Add(duration)
+	if !keyEnd.IsZero() && keyEnd.Before(expiration) {
+		expiration = keyEnd
+	}
+	return expiration, keyEnd
 }
 
 // Removed generateSecureCredentials - now using STS service's JWT token generation
@@ -228,10 +271,11 @@ func (h *STSHandlers) assumeRoleWithWebIdentity(ctx context.Context, request *st
 // HandleSTSRequest is the main entry point for STS requests
 // It routes requests based on the Action parameter
 func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
+	r = s3_constants.EnsureIdentityHolder(r) // for the end of the key
 	// The STS routes have no Auth wrapper that does this.
 	scrubInternalHeaders(r)
 	r, _ = request_id.Ensure(r)
-	body, err := readRequestBody(r, iamRequestBodyLimit)
+	body, err := readRequestBody(r, stsRequestBodyLimit)
 	if err != nil {
 		h.writeSTSErrorResponse(w, r, STSErrInvalidParameterValue, err)
 		return
@@ -242,6 +286,12 @@ func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
+	for name, limit := range stsParameterLimits {
+		if utf8.RuneCountInString(r.Form.Get(name)) > limit {
+			h.writeSTSErrorResponse(w, r, STSErrInvalidParameterValue, fmt.Errorf("%s must not be longer than %d characters", name, limit))
+			return
+		}
+	}
 
 	// Validate API version
 	version := r.Form.Get(stsVersion)
@@ -878,8 +928,12 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// Parse and validate DurationSeconds (GetFederationToken allows up to 36 hours)
-	durationSeconds, errCode, err := parseDurationSecondsWithBounds(r, minDurationSeconds, maxFederationDurationSeconds)
+	// Parse and validate DurationSeconds (up to 36 hours if maxSessionLength allows it)
+	maxSec, limit := maxFederationDurationSeconds, h.federationLimit()
+	if limitSec := int64(limit / time.Second); limitSec >= minDurationSeconds {
+		maxSec = limitSec
+	}
+	durationSeconds, errCode, err := parseDurationSecondsWithBounds(r, minDurationSeconds, maxSec)
 	if err != nil {
 		h.writeSTSErrorResponse(w, r, errCode, err)
 		return
@@ -959,6 +1013,7 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 	if durationSeconds != nil {
 		duration = time.Duration(*durationSeconds) * time.Second
 	}
+	duration = min(duration, limit)
 
 	// Generate session ID
 	sessionId, err := sts.GenerateSessionId()
@@ -968,14 +1023,15 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	expiration := time.Now().Add(duration)
+	expiration, keyEnd := sessionExpiration(r.Context(), duration)
 	federatedUserId := fmt.Sprintf("%s:%s", accountID, name)
 
 	// Create session claims — use the caller's principal ARN as the RoleArn
 	// so that policy evaluation resolves the caller's attached policies
 	claims := sts.NewSTSSessionClaims(sessionId, h.stsService.Config.Issuer, expiration).
 		WithSessionName(name).
-		WithRoleInfo(identity.PrincipalArn, federatedUserId, federatedUserArn)
+		WithRoleInfo(identity.PrincipalArn, federatedUserId, federatedUserArn).
+		WithKeyExpiration(keyEnd)
 	h.bindToAccessKey(claims, cred)
 
 	// Embed the caller's effective policies into the token.
@@ -1029,7 +1085,8 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 	}
 
 	// Generate JWT session token
-	sessionToken, err := h.stsService.GetTokenGenerator().GenerateJWTWithClaims(claims)
+	generator := h.stsService.GetTokenGenerator()
+	sessionToken, err := generator.GenerateJWTWithClaims(claims)
 	if err != nil {
 		h.writeSTSErrorResponse(w, r, STSErrInternalError,
 			fmt.Errorf("failed to generate session token: %w", err))
@@ -1037,8 +1094,7 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 	}
 
 	// Generate temporary credentials
-	stsCredGen := h.stsService.GetCredentialGenerator()
-	stsCredsDet, err := stsCredGen.GenerateTemporaryCredentials(sessionId, expiration)
+	stsCredsDet, err := generator.CredentialGenerator().GenerateTemporaryCredentials(sessionId, expiration)
 	if err != nil {
 		h.writeSTSErrorResponse(w, r, STSErrInternalError,
 			fmt.Errorf("failed to generate temporary credentials: %w", err))
@@ -1068,7 +1124,8 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 // bindToAccessKey makes a session with the caller's own rights end with the key
 // that the caller signed the request with.
 func (h *STSHandlers) bindToAccessKey(claims *sts.STSSessionClaims, cred *Credential) {
-	claims.WithBoundAccessKey(cred.AccessKey, s3_constants.StoredCredentialFingerprint(h.iam.stsSigningKey(), cred.AccessKey, cred.SecretKey))
+	signingKey, _ := h.iam.stsSigningKeys()
+	claims.WithBoundAccessKey(cred.AccessKey, s3_constants.StoredCredentialFingerprint(signingKey, cred.AccessKey, cred.SecretKey))
 }
 
 // prepareSTSCredentials extracts common shared logic for credential generation
@@ -1132,7 +1189,7 @@ func (h *STSHandlers) prepareSTSCredentials(ctx context.Context, roleArn, princi
 		return STSCredentials{}, nil, fmt.Errorf("failed to generate session ID: %w", err)
 	}
 
-	expiration := time.Now().Add(duration)
+	expiration, keyEnd := sessionExpiration(ctx, duration)
 
 	// Extract role name from ARN for proper response formatting
 	roleName := utils.ExtractRoleNameFromPrincipal(roleArn)
@@ -1165,7 +1222,8 @@ func (h *STSHandlers) prepareSTSCredentials(ctx context.Context, roleArn, princi
 	claims := sts.NewSTSSessionClaims(sessionId, h.stsService.Config.Issuer, expiration).
 		WithSessionName(roleSessionName).
 		WithRoleInfo(effectiveRoleArn, fmt.Sprintf("%s:%s", roleName, roleSessionName), assumedRoleArn).
-		WithRoleId(roleID)
+		WithRoleId(roleID).
+		WithKeyExpiration(keyEnd)
 
 	// The names of the role's attached policies are for gateways of earlier versions. This
 	// one reads them from the role for each request.
@@ -1207,14 +1265,14 @@ func (h *STSHandlers) prepareSTSCredentials(ctx context.Context, roleArn, princi
 	}
 
 	// Generate JWT session token
-	sessionToken, err := h.stsService.GetTokenGenerator().GenerateJWTWithClaims(claims)
+	generator := h.stsService.GetTokenGenerator()
+	sessionToken, err := generator.GenerateJWTWithClaims(claims)
 	if err != nil {
 		return STSCredentials{}, nil, fmt.Errorf("failed to generate session token: %w", err)
 	}
 
 	// Generate temporary credentials (deterministic based on sessionId)
-	stsCredGen := h.stsService.GetCredentialGenerator()
-	stsCredsDet, err := stsCredGen.GenerateTemporaryCredentials(sessionId, expiration)
+	stsCredsDet, err := generator.CredentialGenerator().GenerateTemporaryCredentials(sessionId, expiration)
 	if err != nil {
 		return STSCredentials{}, nil, fmt.Errorf("failed to generate temporary credentials: %w", err)
 	}

@@ -270,7 +270,7 @@ func isDirectoryMarkerEntry(entry *filer_pb.Entry) bool {
 // and reports whether the object it is about is gone.
 func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object string, expiration *s3_lifecycle_pb.LifecycleDeleteRequest, check func() (gone bool, code s3err.ErrorCode)) s3err.ErrorCode {
 	governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, object)
-	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
+	objectLockEnabled, err := s3a.isObjectLockEnabledOnFiler(bucket)
 	if err != nil {
 		glog.Errorf("deleteDirectoryMarker: cannot read the object lock of %s: %v", bucket, err)
 		return s3err.ErrInternalError
@@ -589,11 +589,8 @@ func (s3a *S3ApiServer) removableHistory(r *http.Request, bucket, object string,
 				continue
 			}
 			if err := s3a.enforceObjectLockProtections(r, bucket, key, string(versionId), governanceBypassAllowed); err != nil {
-				if !isObjectLocked(err) {
-					return nil, false, s3err.ErrInternalError
-				}
-				glog.V(2).Infof("deleteDirectoryMarker: version %s of %s/%s is locked: %v", versionId, bucket, key, err)
-				return nil, false, s3err.ErrAccessDenied
+				glog.V(2).Infof("deleteDirectoryMarker: object lock check failed for %s/%s version %s: %v", bucket, key, versionId, err)
+				return nil, false, objectLockErrorCode(err)
 			}
 		}
 		if isLast || len(entries) == 0 {

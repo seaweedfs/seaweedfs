@@ -65,6 +65,7 @@ type Server struct {
 	credentialVendor    CredentialVendor
 	s3Endpoint          string // http(s):// URL advertised in LoadTable FileIO config
 	s3Region            string // region advertised beside s3Endpoint; empty means us-east-1
+	cipher              bool   // encrypt what goes to volume servers even if the filer does not
 }
 
 // NewServer creates a new Iceberg REST Catalog server.
@@ -120,6 +121,12 @@ func (s *Server) SetS3Endpoint(endpoint string) {
 // SetS3Region configures the region advertised beside the S3 endpoint.
 func (s *Server) SetS3Region(region string) {
 	s.s3Region = region
+}
+
+// SetCipher has the metadata files on volume servers encrypted, as the S3
+// gateway encrypts its objects.
+func (s *Server) SetCipher(cipher bool) {
+	s.cipher = cipher
 }
 
 // RegisterRoutes registers Iceberg REST API routes on the provided router.
@@ -276,6 +283,8 @@ type responseWriter struct {
 	statusCode int
 }
 
+func (w *responseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *responseWriter) WriteHeader(code int) {
 	w.statusCode = code
 	w.ResponseWriter.WriteHeader(code)
@@ -289,6 +298,7 @@ func (s *Server) authEnabled() bool {
 
 func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		handler := s3tables.AbortWhenIdentityGone(s.authenticator, handler)
 		r = r.WithContext(s3tables.WithCaller(r.Context(), r))
 		if r.Body != nil {
 			r.Body = http.MaxBytesReader(w, r.Body, s3tables.MaxRequestBodySize)

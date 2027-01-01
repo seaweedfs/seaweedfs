@@ -366,6 +366,7 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                                 <small class="form-text text-muted">Hold Ctrl/Cmd to select multiple buckets</small>
                             </div>
                         </div>
+                        <div class="alert alert-warning small" id="editPoliciesNote" style="display: none;"></div>
                         <div class="mb-3" id="editUnshownActionsGroup" style="display: none;">
                             <label class="form-label">Other Bucket Permissions</label>
                             <small class="form-text text-muted d-block mb-2">Grants the permission and bucket pickers above cannot show. Uncheck a grant to remove it.</small>
@@ -935,6 +936,7 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                     toggleBucketList('edit');
                     document.getElementById('editUsername').value = username;
                     document.getElementById('editEmail').value = user.email || '';
+                    showPoliciesNote(user);
 
                     // Clear selected actions
                     const actionsSelect = document.getElementById('editActions');
@@ -1126,17 +1128,19 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
             groupSelect.innerHTML = '<option value="">Add to group...</option>';
 
             try {
-                // Fetch all groups
-                const groupsResp = await fetch(basePath('/api/groups'));
-                if (!groupsResp.ok) return;
-                const groupsData = await groupsResp.json();
-                const allGroups = groupsData.groups || [];
-
                 // Fetch user details to get current groups
                 const userResp = await fetch(basePath(`/api/users/${encodeURIComponent(username)}`));
                 if (!userResp.ok) return;
                 const user = await userResp.json();
                 const userGroups = user.groups || [];
+                // The policies of a group come and go with it
+                showPoliciesNote(user);
+
+                // Fetch all groups
+                const groupsResp = await fetch(basePath('/api/groups'));
+                if (!groupsResp.ok) return;
+                const groupsData = await groupsResp.json();
+                const allGroups = groupsData.groups || [];
 
                 // Show current group badges with remove button
                 if (userGroups.length > 0) {
@@ -1255,12 +1259,15 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                 });
 
                 if (response.ok) {
-                    showSuccessMessage('User updated successfully');
+                    const result = await response.json();
 
                     // Close modal and refresh page
                     const modal = bootstrap.Modal.getInstance(document.getElementById('editUserModal'));
                     modal.hide();
-                    setTimeout(() => window.location.reload(), 1000);
+                    if (!showAccessLeft(result.user)) {
+                        showSuccessMessage('User updated successfully');
+                        setTimeout(() => window.location.reload(), 1000);
+                    }
                 } else {
                     const error = await response.json();
                         showAlert('Failed to update user: ' + (error.error || 'Unknown error'), 'error');
@@ -1271,6 +1278,51 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
             }
         }
 
+
+        // What the permissions of a user do not tell, or an empty text
+        function policiesNote(user) {
+            const notes = [];
+            if (user.policies_decide) {
+                const policies = [
+                    ...(user.policy_names || []).map(name => 'policy ' + name),
+                    ...(user.inline_policy_names || []).map(name => 'inline policy ' + name),
+                    ...(user.group_policies || []),
+                ];
+                notes.push('Policies decide what this user can do with S3 buckets: ' + policies.join(', ') +
+                    '. Next to them, the only S3 permission that counts is Admin for all buckets.');
+            }
+            if (user.policies_error) {
+                notes.push('Some policies of this user cannot be shown: ' + user.policies_error);
+            }
+            return notes.join(' ');
+        }
+
+        function showPoliciesNote(user) {
+            const note = document.getElementById('editPoliciesNote');
+            note.textContent = policiesNote(user);
+            note.style.display = note.textContent ? '' : 'none';
+        }
+
+        // Tells what a change of permissions left open, or returns false
+        function showAccessLeft(user) {
+            const left = user?.access_left || [];
+            if (left.length === 0 && !user?.access_left_error) {
+                return false;
+            }
+            let message = '<p>The permissions are saved.</p>';
+            if (left.length > 0) {
+                message += '<p>The user can still have access through these:</p><ul class="text-break">' + left.map(source => {
+                    const buckets = source.buckets.includes('*') ? 'buckets' : source.buckets.slice(0, 20).join(', ') + (source.buckets.length > 20 ? ', ...' : '');
+                    return '<li><strong>' + escapeHtml(source.source) + '</strong> allows ' + escapeHtml(source.actions.join(', ')) + ' on ' + escapeHtml(buckets) + '</li>';
+                }).join('') + '</ul>';
+            }
+            if (user.access_left_error) {
+                message += '<p>Not everything that can give access could be checked: ' + escapeHtml(user.access_left_error) + '</p>';
+            }
+            showAlert(message, { type: 'warning', isHtml: true });
+            document.getElementById('globalAlertModal')?.addEventListener('hidden.bs.modal', () => window.location.reload(), { once: true });
+            return true;
+        }
 
         // Create user details content
         function createUserDetailsContent(user) {
@@ -1310,6 +1362,18 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                       return '<span class="badge bg-secondary me-1">' + escapeHtml(policy) + '</span>';
                   }).join('');
                   detailsHtml += '</div>';
+              }
+              if (user.group_policies && user.group_policies.length > 0) {
+                  detailsHtml += '<h6 class="text-muted">Policies of Groups</h6>';
+                  detailsHtml += '<div class="mb-3">';
+                  detailsHtml += user.group_policies.map(function(policy) {
+                      return '<span class="badge bg-secondary me-1">' + escapeHtml(policy) + '</span>';
+                  }).join('');
+                  detailsHtml += '</div>';
+              }
+              const note = policiesNote(user);
+              if (note) {
+                  detailsHtml += '<div class="alert alert-warning small">' + escapeHtml(note) + '</div>';
               }
               detailsHtml += '<h6 class="text-muted">Groups</h6>';
               detailsHtml += '<div class="mb-3">';

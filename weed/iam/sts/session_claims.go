@@ -111,6 +111,10 @@ type STSSessionClaims struct {
 	AssumedAt   time.Time `json:"assumed_at"`        // when role was assumed
 	MaxDuration int64     `json:"max_dur,omitempty"` // maximum session duration in seconds
 
+	// KeyExpiresAt is when the access key ends that the first of a chain of
+	// sessions was requested with, if it does. No session of the chain is longer.
+	KeyExpiresAt *jwt.NumericDate `json:"key_exp,omitempty"`
+
 	// ParentUser is a stable hash of (sub, iss) for tokens minted from an OIDC
 	// identity. It survives token rotation since only the (sub, iss) tuple is
 	// guaranteed stable per OpenID Connect Core 1.0. Empty for non-federated
@@ -162,6 +166,10 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 	if c.ExpiresAt != nil {
 		expiresAt = c.ExpiresAt.Time
 	}
+	var keyExpiresAt time.Time
+	if c.KeyExpiresAt != nil {
+		keyExpiresAt = c.KeyExpiresAt.Time
+	}
 
 	var credentials *Credentials
 	if credGen != nil {
@@ -196,6 +204,7 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 		RequestContext:   c.RequestContext,
 		IssuedContext:    c.issuedContext,
 		ParentUser:       c.ParentUser,
+		KeyExpiresAt:     keyExpiresAt,
 		// The access key the session was minted for, if recorded
 		SourceAccessKeyId: c.SourceAccessKeyId,
 		// The stored credential the session is bound to, if any
@@ -215,7 +224,7 @@ func (c *STSSessionClaims) clone() *STSSessionClaims {
 	copied.Policies = slices.Clone(c.Policies)
 	copied.RequestContext, _ = policy.CloneValue(c.RequestContext).(map[string]interface{})
 	copied.issuedContext, _ = policy.CloneValue(c.issuedContext).(map[string]interface{})
-	for _, date := range []**jwt.NumericDate{&copied.ExpiresAt, &copied.NotBefore, &copied.IssuedAt} {
+	for _, date := range []**jwt.NumericDate{&copied.ExpiresAt, &copied.NotBefore, &copied.IssuedAt, &copied.KeyExpiresAt} {
 		if *date != nil {
 			*date = &jwt.NumericDate{Time: (*date).Time}
 		}
@@ -333,6 +342,14 @@ func (c *STSSessionClaims) WithUser(name, parentUser string) *STSSessionClaims {
 // WithMaxDuration sets the maximum session duration
 func (c *STSSessionClaims) WithMaxDuration(duration time.Duration) *STSSessionClaims {
 	c.MaxDuration = int64(duration.Seconds())
+	return c
+}
+
+// WithKeyExpiration records the end of the access key that the session goes back to.
+func (c *STSSessionClaims) WithKeyExpiration(end time.Time) *STSSessionClaims {
+	if !end.IsZero() {
+		c.KeyExpiresAt = jwt.NewNumericDate(end)
+	}
 	return c
 }
 
