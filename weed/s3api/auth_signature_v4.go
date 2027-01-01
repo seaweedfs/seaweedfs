@@ -577,8 +577,10 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	}
 	// A federation token, or a session a user assumed for itself, has the user
 	// where others have a role. It has the tags the user has now.
-	if user := iam.lookupByIdentityName(utils.ExtractUserNameFromPrincipal(sessionInfo.RoleArn)); user != nil {
-		maps.Copy(claims, principalTags(user.Claims))
+	if userName := utils.ExtractUserNameFromPrincipal(sessionInfo.RoleArn); userName != "" {
+		if user := iam.lookupByIdentityName(userName); user != nil {
+			maps.Copy(claims, principalTags(user.Claims))
+		}
 	}
 
 	// Key the principal on the OIDC subject so a session resolves to the same

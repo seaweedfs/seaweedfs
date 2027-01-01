@@ -172,6 +172,7 @@ func TestUserTagsInTrustPolicy(t *testing.T) {
 	manager := newTestSTSIntegrationManager(t)
 	manager.SetUserStore(&mockUserStore{})
 	iam := newTaggedUsersIAM(t, manager, false)
+	iam.nameToIdentity[""] = &Identity{Claims: userTagClaims([]*iam_pb.UserTag{{Key: "team", Value: "green"}})} // a config file can have a user without a name
 	require.NoError(t, manager.CreateRole(context.Background(), "", "Staff", &integration.RoleDefinition{
 		RoleName: "Staff",
 		TrustPolicy: &policy.PolicyDocument{
