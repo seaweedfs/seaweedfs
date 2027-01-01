@@ -559,11 +559,10 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 	// null object hidden behind a prior version or delete marker in .versions.
 	// Finish removing the upload against that committed object's chunks (even
 	// if a late same-ETag UploadPart landed) before retiring the stale pointer.
-	if owner := s3a.objectWriteOwner(*input.Bucket, *input.Key); owner != "" {
-		if versioningState, vErr := s3a.getVersioningState(*input.Bucket); vErr == nil && versioningState == s3_constants.VersioningSuspended {
-			if state, res, code, handled := s3a.resumePendingSuspendedUpload(r, input, owner, dirName, entryName, entries); handled {
-				return state, res, code
-			}
+	if versioningState, vErr := s3a.getVersioningState(*input.Bucket); vErr == nil && versioningState == s3_constants.VersioningSuspended {
+		owner := s3a.objectWriteOwner(*input.Bucket, *input.Key)
+		if state, res, code, handled := s3a.resumePendingSuspendedUpload(r, input, owner, dirName, entryName, entries); handled {
+			return state, res, code
 		}
 	}
 
@@ -572,6 +571,12 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 	partEntries := make(map[int][]*filer_pb.Entry, len(entries))
 	entityTooSmall := false
 	entityWithTtl := false
+	// The client decides how many attempts are stored and how many ETags it lists:
+	// an entry takes one lookup, and no line of the log at the usual levels.
+	requested := make(map[completedPartAttempt]bool, len(parts.Parts))
+	for _, part := range parts.Parts {
+		requested[completedPartAttempt{part.PartNumber, normalizeCompletePartETag(part.ETag)}] = true
+	}
 	for _, entry := range entries {
 		foundEntry := false
 		glog.V(4).Infof("completeMultipartUpload part entries %s", entry.Name)
@@ -581,37 +586,28 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 		partNumber, parseErr := filer.ParseMultipartPartNumber(entry.Name)
 		if parseErr != nil {
 			stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedPartNumber).Inc()
-			glog.Errorf("completeMultipartUpload failed to parse partNumber %s:%s", entry.Name, parseErr)
+			glog.V(3).Infof("completeMultipartUpload failed to parse partNumber %s:%s", entry.Name, parseErr)
 			continue
 		}
-		completedPartsByNumber, ok := completedPartMap[partNumber]
-		if !ok {
+		if _, ok := completedPartMap[partNumber]; !ok {
 			unrequestedParts = append(unrequestedParts, entry)
 			continue
 		}
-		for _, partETag := range completedPartsByNumber {
-			match, invalid, normalizedPartETag, normalizedEntryETag := validateCompletePartETag(partETag, entry)
-			if invalid {
-				glog.Warningf("invalid complete etag %s, storedEtag %s", normalizedPartETag, normalizedEntryETag)
-				stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedEtagInvalid).Inc()
-				continue
-			}
-			if !match {
-				glog.Errorf("completeMultipartUpload %s ETag mismatch stored: %s part: %s", entry.Name, normalizedEntryETag, normalizedPartETag)
-				stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedEtagMismatch).Inc()
-				continue
-			}
-			if filer.FileSize(entry) == 0 && partNumber != maxPartNo {
-				glog.Warningf("completeMultipartUpload %s empty part", entry.Name)
-				stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedPartEmpty).Inc()
-				continue
-			}
+		stored := completedPartAttempt{partNumber, normalizeCompletePartETag(getEtagFromEntry(entry))}
+		switch {
+		case stored.etag == "":
+			glog.V(3).Infof("completeMultipartUpload %s has no ETag", entry.Name)
+			stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedEtagInvalid).Inc()
+		case !requested[stored]:
+			glog.V(3).Infof("completeMultipartUpload %s ETag %s is not listed", entry.Name, stored.etag)
+			stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedEtagMismatch).Inc()
+		case filer.FileSize(entry) == 0 && partNumber != maxPartNo:
+			glog.V(3).Infof("completeMultipartUpload %s empty part", entry.Name)
+			stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedPartEmpty).Inc()
+		default:
 			partEntries[partNumber] = append(partEntries[partNumber], entry)
 			foundEntry = true
-			if len(completedPartsByNumber) > 1 {
-				delete(unmatched, completedPartAttempt{partNumber, normalizedPartETag})
-			}
-			break
+			delete(unmatched, stored)
 		}
 		if foundEntry {
 			if !entityWithTtl && entry.Attributes != nil && entry.Attributes.TtlSec > 0 {
@@ -619,7 +615,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 			}
 			if len(completedPartNumbers) > 1 && partNumber != completedPartNumbers[len(completedPartNumbers)-1] &&
 				entry.Attributes.FileSize < multiPartMinSize {
-				glog.Warningf("completeMultipartUpload %s part file size less 5mb", entry.Name)
+				glog.V(3).Infof("completeMultipartUpload %s part file size less 5mb", entry.Name)
 				entityTooSmall = true
 			}
 		} else {
@@ -627,6 +623,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 		}
 	}
 	if len(unmatched) != 0 {
+		glog.Errorf("completeMultipartUpload %s %s: %d listed parts have no entry with their ETag", *input.Bucket, *input.UploadId, len(unmatched))
 		return nil, nil, s3err.ErrInvalidPartOrder
 	}
 	if entityTooSmall {
@@ -651,7 +648,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 	for _, partNumber := range completedPartNumbers {
 		partEntriesByNumber, ok := partEntries[partNumber]
 		if !ok {
-			glog.Errorf("part %d has no entry", partNumber)
+			glog.Errorf("completeMultipartUpload %s %s: part %d has no entry with a listed ETag", *input.Bucket, *input.UploadId, partNumber)
 			stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedPartNotFound).Inc()
 			return nil, nil, s3err.ErrInvalidPart
 		}
@@ -760,17 +757,21 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 		}
 		checksumType = resolvedType
 
-		provided := make(map[int]string, len(parts.Parts))
+		provided := make(map[int]ChecksumResult, len(parts.Parts))
 		for _, part := range parts.Parts {
-			provided[part.PartNumber] = part.GetChecksum(checksumHeaderName)
+			provided[part.PartNumber] = part.ChecksumResult
 		}
 		for _, partNumber := range completedPartNumbers {
-			providedChecksum := provided[partNumber]
+			partChecksums := provided[partNumber]
+			providedChecksum := partChecksums.GetChecksum(checksumHeaderName)
 			if providedChecksum == "" {
 				// COMPOSITE uploads must carry every part checksum in the
 				// request; FULL_OBJECT uploads instead carry the whole-object
 				// checksum in a request header.
 				if checksumType == s3_constants.ChecksumTypeComposite {
+					if partChecksums != (ChecksumResult{}) {
+						return nil, nil, s3err.ErrBadDigest
+					}
 					return nil, nil, s3err.ErrInvalidRequest
 				}
 				continue
@@ -796,6 +797,10 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 			return nil, nil, s3err.ErrInvalidPart
 		}
 		if objectChecksum := lookupHeaderOrQuery(r, query, checksumHeaderName); objectChecksum != "" && !matchesObjectChecksum(objectChecksum, checksumValue) {
+			return nil, nil, s3err.ErrBadDigest
+		}
+		// S3 answers the value of another algorithm as one that does not match.
+		if hasOtherChecksumValue(r, query, algo) {
 			return nil, nil, s3err.ErrBadDigest
 		}
 	} else if hasUndeclaredChecksum(r, parseRequestQuery(r)) {
@@ -945,6 +950,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 		// Completion creates the object, so the default in force now counts,
 		// unless the upload names a retention.
 		upload := completionState.pentry
+		if errCode := s3a.mayStoreGrants(*input.Bucket, GetAcpGrants(upload.Extended)); errCode != s3err.ErrNone {
+			return errCode
+		}
 		if len(upload.Extended[s3_constants.ExtMultipartDefaultRetention]) > 0 {
 			delete(upload.Extended, s3_constants.ExtObjectLockModeKey)
 			delete(upload.Extended, s3_constants.ExtRetentionUntilDateKey)
@@ -1117,6 +1125,11 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			if owner != "" {
 				finalize = s3a.suspendedNullFinalize(*input.Bucket, normalizedKey)
 			}
+			displacedVersion, err := s3a.latestVersionFileName(*input.Bucket, normalizedKey)
+			if err != nil {
+				glog.Errorf("completeMultipartUpload %s/%s: read the latest version pointer: %v", *input.Bucket, normalizedKey, err)
+				return s3err.ErrInternalError
+			}
 			logTsNs, err := s3a.writeMultipartObject(owner, routeKey, dirName, entryName, completionState.finalParts, func(entry *filer_pb.Entry) {
 				if entry.Extended == nil {
 					entry.Extended = make(map[string][]byte)
@@ -1140,6 +1153,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 					if !isUploadOnlyKey(k) {
 						entry.Extended[k] = v
 					}
+				}
+				if displacedVersion != "" {
+					entry.Extended[s3_constants.ExtMultipartDisplacedVersionKey] = []byte(displacedVersion)
 				}
 
 				// Preserve ALL SSE metadata from the first part (if any)
@@ -1176,6 +1192,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				}
 				if errors.Is(err, filer_pb.ErrEntryNameTooLong) {
 					return s3err.ErrKeyTooLongError
+				}
+				if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
+					return s3err.ErrExistingObjectIsDirectory
 				}
 				// The object may be stored, and reference the manifests, unless
 				// the request was never sent. Another filer may not know it yet.
@@ -1281,6 +1300,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			}
 			if errors.Is(err, filer_pb.ErrEntryNameTooLong) {
 				return s3err.ErrKeyTooLongError
+			}
+			if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
+				return s3err.ErrExistingObjectIsDirectory
 			}
 			// The object may be stored, and reference the manifests, unless
 			// the request was never sent. Another filer may not know it yet.
@@ -1598,6 +1620,12 @@ func (s3a *S3ApiServer) resumePendingSuspendedUpload(r *http.Request, input *s3.
 	if current == nil || string(current.Extended[s3_constants.SeaweedFSUploadId]) != *input.UploadId || string(current.Extended[s3_constants.ExtVersionIdKey]) != "null" {
 		return nil, nil, s3err.ErrNone, false
 	}
+	if code := s3a.checkSuspendedCommitCurrent(input, current); code != s3err.ErrNone {
+		return nil, nil, code, true
+	}
+	if owner == "" {
+		return nil, nil, s3err.ErrNone, false // the caller writes the object again from its parts
+	}
 	parentCtx, cancel := context.WithTimeout(context.Background(), createLookupTimeout)
 	parentErr := s3a.ensureObjectParent(parentCtx, *input.Bucket, dirName)
 	cancel()
@@ -1643,8 +1671,8 @@ func (s3a *S3ApiServer) resumePendingSuspendedUpload(r *http.Request, input *s3.
 // regular path when the upload directory is gone or empty. Suspended versioning
 // can leave such an entry hidden behind a delete marker or prior version the
 // finalize failed to retire, so re-running it repairs the key and lets the
-// retry succeed. Any other versioning state means a newer write owns the key
-// and the marker must not be demoted.
+// retry succeed. Under any other versioning state, or with a version that is not
+// the one the commit displaced, a newer write owns the key and must not be demoted.
 func (s3a *S3ApiServer) resumeCommittedObject(r *http.Request, input *s3.CompleteMultipartUploadInput, dirName, entryName string, uploadExists bool) (*CompleteMultipartUploadResult, s3err.ErrorCode) {
 	entry, err := s3a.getEntry(dirName, entryName)
 	if err != nil {
@@ -1663,6 +1691,9 @@ func (s3a *S3ApiServer) resumeCommittedObject(r *http.Request, input *s3.Complet
 	if state != s3_constants.VersioningSuspended {
 		return nil, s3err.ErrNoSuchUpload
 	}
+	if code := s3a.checkSuspendedCommitCurrent(input, entry); code != s3err.ErrNone {
+		return nil, code
+	}
 	owner := s3a.objectWriteOwner(*input.Bucket, *input.Key)
 	if uploadExists && owner != "" {
 		// Remove the surviving empty upload directory before publishing the object.
@@ -1679,6 +1710,43 @@ func (s3a *S3ApiServer) resumeCommittedObject(r *http.Request, input *s3.Complet
 		return nil, s3err.ErrInternalError
 	}
 	return s3a.completeMultipartResult(r, input, getEtagFromEntry(entry), entry), s3err.ErrNone
+}
+
+// checkSuspendedCommitCurrent answers ErrNoSuchUpload when a later write or
+// delete owns the key. The upload id stays on the null object for good, so it
+// does not tell a completion to resume from one that was superseded since.
+func (s3a *S3ApiServer) checkSuspendedCommitCurrent(input *s3.CompleteMultipartUploadInput, entry *filer_pb.Entry) s3err.ErrorCode {
+	// A delete of a key with others below it leaves the directory and its attributes.
+	if isBareDirectory(entry) {
+		return s3err.ErrNoSuchUpload
+	}
+	latest, err := s3a.latestVersionFileName(*input.Bucket, s3_constants.NormalizeObjectKey(*input.Key))
+	if err != nil {
+		glog.Errorf("completeMultipartUpload %s/%s: read the latest version pointer: %v", *input.Bucket, *input.Key, err)
+		return s3err.ErrInternalError
+	}
+	switch latest {
+	case "", string(entry.Extended[s3_constants.ExtMultipartDisplacedVersionKey]):
+		return s3err.ErrNone
+	case s3a.getVersionFileName("null"):
+		// A suspended delete removes the null object before it writes this
+		// marker, so an object that is still there was stored after it.
+		return s3err.ErrNone
+	}
+	return s3err.ErrNoSuchUpload
+}
+
+// latestVersionFileName returns the version file the latest pointer of an
+// object names, or "" without a pointer.
+func (s3a *S3ApiServer) latestVersionFileName(bucket, normalizedKey string) (string, error) {
+	versionsEntry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, normalizedKey, s3a.bucketDir(bucket), normalizedKey+s3_constants.VersionsFolder)
+	if err != nil {
+		if isObjectEntryMiss(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	return string(versionsEntry.GetExtended()[s3_constants.ExtLatestVersionFileNameKey]), nil
 }
 
 // Metadata-only: the version file's chunks are the still-registered parts'
@@ -2772,20 +2840,6 @@ func getEtagFromEntry(entry *filer_pb.Entry) string {
 
 func normalizeCompletePartETag(partETag string) string {
 	return strings.Trim(strings.TrimSpace(partETag), `"`)
-}
-
-func validateCompletePartETag(partETag string, entry *filer_pb.Entry) (match bool, invalid bool, normalizedPartETag string, normalizedEntryETag string) {
-	normalizedPartETag = normalizeCompletePartETag(partETag)
-	if normalizedPartETag == "" {
-		return false, true, normalizedPartETag, ""
-	}
-
-	normalizedEntryETag = strings.Trim(getEtagFromEntry(entry), `"`)
-	if normalizedEntryETag == "" {
-		return false, true, normalizedPartETag, normalizedEntryETag
-	}
-
-	return normalizedPartETag == normalizedEntryETag, false, normalizedPartETag, normalizedEntryETag
 }
 
 type checksumTypeSupport struct {

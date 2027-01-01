@@ -3,11 +3,14 @@ package shell
 import (
 	"context"
 	"io"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	s3_constants "github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -104,5 +107,44 @@ func TestVersionsAuditHealKeepsAMarker(t *testing.T) {
 				t.Errorf("removed = %v, want %v", got, tc.removed)
 			}
 		})
+	}
+}
+
+// failingAuditFiler fails the first listing of unreadable.versions, and does not remove
+// refused.versions.
+type failingAuditFiler struct {
+	*fsDuTestFilerServer
+	listings, removals atomic.Int32
+}
+
+func (f *failingAuditFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	if req.Directory == "/buckets/b/unreadable.versions" && f.listings.Add(1) == 1 {
+		return status.Error(codes.Unavailable, "store is away")
+	}
+	return f.fsDuTestFilerServer.ListEntries(req, stream)
+}
+
+func (f *failingAuditFiler) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	if req.LockKey == "/buckets/b/refused.versions" {
+		return nil, status.Error(codes.Unavailable, "store is away")
+	}
+	f.removals.Add(1)
+	return &filer_pb.ObjectTransactionResponse{}, nil
+}
+
+// What could not be looked at or healed is an error, once the other folders are done.
+func TestVersionsAuditFailsWhenAFolderIsLeftOut(t *testing.T) {
+	filer := &failingAuditFiler{fsDuTestFilerServer: newFsDuTestFilerServer()}
+	for _, name := range []string{"refused", "unreadable", "z"} {
+		filer.addDir("/buckets/b/" + name + ".versions")
+	}
+	commandEnv, cleanup := newFsTestCommandEnv(t, filer)
+	defer cleanup()
+	err := (&commandS3VersionsAudit{}).Do([]string{"-prefix", "/buckets/b", "-heal"}, commandEnv, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "failed to list 1 and to heal 1") {
+		t.Errorf("error = %v, want both folders counted", err)
+	}
+	if got := filer.removals.Load(); got != 1 {
+		t.Errorf("removed %d folders, want the third", got)
 	}
 }

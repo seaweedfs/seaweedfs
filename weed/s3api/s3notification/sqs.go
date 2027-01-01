@@ -2,13 +2,16 @@ package s3notification
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/aws/credentials"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/sqs"
@@ -22,6 +25,8 @@ const (
 	// sqsBatchBytes the most body bytes: AWS takes 1 MiB, other services less.
 	sqsBatchMessages = 10
 	sqsBatchBytes    = 256 * 1024
+	// sqsMessageBytes is the most that AWS takes in one message.
+	sqsMessageBytes = 1 << 20
 )
 
 // sqsDestination sends each record as its own message, the {"Records":[...]}
@@ -46,6 +51,9 @@ func (s *sqsDestination) Send(ctx context.Context, records []*schema_pb.RecordVa
 	}
 	entries := make([]*sqs.SendMessageBatchRequestEntry, len(bodies))
 	for i, body := range bodies {
+		if len(body) > sqsMessageBytes {
+			return oversized(fmt.Errorf("a message of %d bytes", len(body)))
+		}
 		entries[i] = &sqs.SendMessageBatchRequestEntry{
 			Id:          aws.String(strconv.Itoa(i)),
 			MessageBody: aws.String(string(body)),
@@ -65,18 +73,44 @@ func (s *sqsDestination) Send(ctx context.Context, records []*schema_pb.RecordVa
 		entries = entries[n:]
 		out, err := client.SendMessageBatchWithContext(ctx, &sqs.SendMessageBatchInput{QueueUrl: queueURL, Entries: batch})
 		if err != nil {
-			return fmt.Errorf("send to sqs queue %s: %w", s.target.SqsQueueName, err)
+			return sqsRefusal(err, fmt.Errorf("send to sqs queue %s: %w", s.target.SqsQueueName, err))
 		}
 		if len(out.Successful) != len(batch) {
 			err := fmt.Errorf("sqs queue %s took %d of %d messages", s.target.SqsQueueName, len(out.Successful), len(batch))
 			if len(out.Failed) > 0 {
-				refused := out.Failed[0]
-				err = fmt.Errorf("%w, the first refused with %s: %s", err, aws.StringValue(refused.Code), aws.StringValue(refused.Message))
+				first := out.Failed[0]
+				err = fmt.Errorf("%w, the first refused with %s: %s", err, aws.StringValue(first.Code), aws.StringValue(first.Message))
+			}
+			for _, f := range out.Failed {
+				if refusal := sqsRefusal(awserr.New(aws.StringValue(f.Code), "", nil), err); refusal != err {
+					return refusal
+				}
 			}
 			return err
 		}
 	}
 	return nil
+}
+
+// sqsRefusal returns err as a *refusedError if cause is about the messages sent,
+// and not about the queue or the access to it.
+func sqsRefusal(cause, err error) error {
+	var response awserr.RequestFailure
+	if errors.As(cause, &response) && response.StatusCode() == http.StatusRequestEntityTooLarge {
+		return oversized(err)
+	}
+	var coded awserr.Error
+	if !errors.As(cause, &coded) {
+		return err
+	}
+	switch strings.TrimPrefix(coded.Code(), "AWS.SimpleQueueService.") {
+	case "BatchRequestTooLong":
+		return oversized(err)
+	case "InvalidMessageContents", "InvalidParameterValue":
+		// SQS answers the second to a message over the size limit of the queue
+		return refused(err)
+	}
+	return err
 }
 
 // queue looks the queue up on first use, so a service that is down, or a queue

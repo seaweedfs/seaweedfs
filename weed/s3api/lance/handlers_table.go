@@ -1,6 +1,9 @@
 package lance
 
 import (
+	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -50,7 +53,11 @@ func (s *Server) handleListTables(w http.ResponseWriter, r *http.Request) {
 // handleListAllTables lists every Lance table the caller can see, across every
 // table bucket.
 func (s *Server) handleListAllTables(w http.ResponseWriter, r *http.Request) {
-	delimiter := requestDelimiter(r)
+	delimiter, err := requestDelimiter(r)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, codeInvalidInput, err.Error())
+		return
+	}
 
 	var buckets s3tables.ListTableBucketsResponse
 	if err := s.execute(r, "ListTableBuckets", &s3tables.ListTableBucketsRequest{MaxBuckets: pageSize(r)}, &buckets); err != nil {
@@ -58,9 +65,12 @@ func (s *Server) handleListAllTables(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The spec marks `tables` required, so an empty catalog answers with an
-	// empty list rather than null.
-	all := []string{}
+	// Written bucket by bucket, so that only one page is held at a time. The
+	// spec marks `tables` required: an empty catalog answers with an empty list.
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	io.WriteString(w, `{"tables":[`)
+	separator := ""
 	for _, bucket := range buckets.TableBuckets {
 		var tables s3tables.ListTablesResponse
 		req := &s3tables.ListTablesRequest{TableBucketARN: bucketARN(bucket.Name), MaxTables: pageSize(r)}
@@ -70,9 +80,21 @@ func (s *Server) handleListAllTables(w http.ResponseWriter, r *http.Request) {
 			glog.V(2).Infof("lance: skipping bucket %s in ListAllTables: %v", bucket.Name, err)
 			continue
 		}
-		all = append(all, s.lanceTableIDs(r, bucket.Name, tables.Tables, delimiter, true)...)
+		ids := s.lanceTableIDs(r, bucket.Name, tables.Tables, delimiter, true)
+		if len(ids) == 0 {
+			continue
+		}
+		page, err := json.Marshal(ids)
+		if err == nil {
+			_, err = fmt.Fprintf(w, "%s%s", separator, page[1:len(page)-1])
+		}
+		if err != nil {
+			glog.V(1).Infof("lance: failed to write the list of tables: %v", err)
+			return
+		}
+		separator = ","
 	}
-	writeJSON(w, http.StatusOK, ListTablesResponse{Tables: all})
+	io.WriteString(w, "]}\n")
 }
 
 // lanceTableIDs keeps the Lance tables out of a listing that also carries

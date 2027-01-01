@@ -109,12 +109,12 @@ func TestIamApiCreateAccessKeyTargeted(t *testing.T) {
 	assert.Equal(t, *out.CreateAccessKeyResult.AccessKey.AccessKeyId, ident.Credentials[0].AccessKey)
 }
 
-// CreateAccessKey for a user the store does not know still needs the full save:
-// the handler creates the identity in the config, so there is no existing
-// record to write a key into.
-func TestIamApiCreateAccessKeyUnknownUserFallsBack(t *testing.T) {
-	srv, cm, counter, _ := targetedIamApiServer()
+// CreateAccessKey creates a user the store does not know, which gets nothing of an
+// earlier user of that name.
+func TestIamApiCreateAccessKeyCreatesAnUnknownUser(t *testing.T) {
+	srv, cm, counter, rec := targetedIamApiServer()
 	ctx := context.Background()
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"ghost"}}))
 
 	req, _ := iam.New(session.New()).CreateAccessKeyRequest(&iam.CreateAccessKeyInput{UserName: aws.String("ghost")})
 	_ = req.Build()
@@ -123,10 +123,72 @@ func TestIamApiCreateAccessKeyUnknownUserFallsBack(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.Code)
 
-	assert.Equal(t, 1, counter.putCalled)
+	assert.Equal(t, 0, counter.putCalled)
+	assert.Equal(t, 0, rec.saves)
 	ident, err := cm.GetUser(ctx, "ghost")
 	require.NoError(t, err)
 	assert.Len(t, ident.Credentials, 1)
+	g, err := cm.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	assert.Empty(t, g.Members)
+}
+
+// The admin UI and the shell do not list a service account with its parent.
+func TestIamApiDeleteUserRefusedWithServiceAccounts(t *testing.T) {
+	srv, cm, _, rec := targetedIamApiServer()
+	ctx := context.Background()
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	require.NoError(t, cm.CreateServiceAccount(ctx, &iam_pb.ServiceAccount{Id: "sa:alice:1", ParentUser: "alice"}))
+
+	req, _ := iam.New(session.New()).DeleteUserRequest(&iam.DeleteUserInput{UserName: aws.String("alice")})
+	_ = req.Build()
+	resp, err := executeRequestWith(srv, req.HTTPRequest, nil)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusConflict, resp.Code)
+	assert.Equal(t, 0, rec.deleteUsers)
+	_, err = cm.GetUser(ctx, "alice")
+	require.NoError(t, err)
+}
+
+func TestIamApiDeleteUserFinishesAnEarlierDelete(t *testing.T) {
+	srv, cm, _, _ := targetedIamApiServer()
+	ctx := context.Background()
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice", "bob"}}))
+
+	for _, want := range []int{http.StatusOK, http.StatusNotFound} {
+		req, _ := iam.New(session.New()).DeleteUserRequest(&iam.DeleteUserInput{UserName: aws.String("alice")})
+		_ = req.Build()
+		resp, err := executeRequestWith(srv, req.HTTPRequest, nil)
+		require.NoError(t, err)
+		require.Equal(t, want, resp.Code)
+		g, err := cm.GetGroup(ctx, "devs")
+		require.NoError(t, err)
+		require.Equal(t, []string{"bob"}, g.Members)
+	}
+}
+
+func TestIamApiRenamedUserInheritsNothing(t *testing.T) {
+	srv, cm, _, _ := targetedIamApiServer()
+	ctx := context.Background()
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice"}}))
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "ops", Members: []string{"carol"}}))
+	require.NoError(t, cm.CreateServiceAccount(ctx, &iam_pb.ServiceAccount{Id: "sa:carol:1", ParentUser: "carol"}))
+
+	req, _ := iam.New(session.New()).UpdateUserRequest(&iam.UpdateUserInput{UserName: aws.String("alice"), NewUserName: aws.String("carol")})
+	_ = req.Build()
+	out := UpdateUserResponse{}
+	resp, err := executeRequestWith(srv, req.HTTPRequest, &out)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body)
+
+	for group, members := range map[string][]string{"devs": {"carol"}, "ops": {}} {
+		g, err := cm.GetGroup(ctx, group)
+		require.NoError(t, err)
+		assert.ElementsMatch(t, members, g.Members, group)
+	}
+	_, err = cm.GetServiceAccount(ctx, "sa:carol:1")
+	require.ErrorIs(t, err, credential.ErrServiceAccountNotFound)
 }
 
 func TestIamApiDeleteAccessKeyTargeted(t *testing.T) {
@@ -561,6 +623,75 @@ func TestIamApiUpdateUserRenameTargeted(t *testing.T) {
 	g, err := cm.GetGroup(ctx, "devs")
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"alice-renamed", "bob"}, g.Members)
+}
+
+func TestIamApiUserRenameAgainAfterAFailure(t *testing.T) {
+	ctx := context.Background()
+	srv, cm, _ := iamApiServerWithCredentialManager()
+	srv.s3ApiConfig = &IamS3ApiConfigure{option: &IamServerOption{}, credentialManager: cm}
+	store := &halfDeleteStore{MemoryStore: cm.Store.(*memory.MemoryStore), failing: "UpdateUser"}
+	cm.Store = store
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	var doc policy_engine.PolicyDocument
+	require.NoError(t, json.Unmarshal([]byte(targetedTestPolicy), &doc))
+	require.NoError(t, cm.PutUserInlinePolicy(ctx, "alice", "p", doc))
+
+	for _, step := range []struct {
+		code  int
+		owner string
+	}{{http.StatusInternalServerError, "alice"}, {http.StatusOK, "bob"}} {
+		form := url.Values{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bob"}}
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		srv.DoActions(rr, req)
+		require.Equal(t, step.code, rr.Code, rr.Body.String())
+		names, err := cm.ListUserInlinePolicies(ctx, step.owner)
+		require.NoError(t, err)
+		require.Equal(t, []string{"p"}, names, step.owner)
+	}
+}
+
+// takenNameStore refuses a rename because another server has just given the new name to somebody.
+type takenNameStore struct {
+	*memory.MemoryStore
+	otherServer func()
+}
+
+func (s *takenNameStore) UpdateUser(context.Context, string, *iam_pb.Identity) error {
+	s.otherServer()
+	return credential.ErrUserAlreadyExists
+}
+
+func TestIamApiRefusedRenameLeavesThePoliciesOfOthers(t *testing.T) {
+	ctx := context.Background()
+	srv, cm, _ := iamApiServerWithCredentialManager()
+	srv.s3ApiConfig = &IamS3ApiConfigure{option: &IamServerOption{}, credentialManager: cm}
+	var doc, newer policy_engine.PolicyDocument
+	require.NoError(t, json.Unmarshal([]byte(targetedTestPolicy), &doc))
+	require.NoError(t, json.Unmarshal([]byte(strings.Replace(targetedTestPolicy, "GetObject", "PutObject", 1)), &newer))
+	cm.Store = &takenNameStore{MemoryStore: cm.Store.(*memory.MemoryStore), otherServer: func() {
+		require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "bob"}))
+		require.NoError(t, cm.PutUserInlinePolicy(ctx, "bob", "ofBob", doc))
+		require.NoError(t, cm.PutUserInlinePolicy(ctx, "alice", "added", doc))
+		require.NoError(t, cm.PutUserInlinePolicy(ctx, "alice", "changed", newer))
+	}}
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	for _, name := range []string{"kept", "changed"} {
+		require.NoError(t, cm.PutUserInlinePolicy(ctx, "alice", name, doc))
+	}
+
+	form := url.Values{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bob"}}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr := httptest.NewRecorder()
+	srv.DoActions(rr, req)
+	require.Equal(t, http.StatusConflict, rr.Code, rr.Body.String())
+
+	stored, err := cm.LoadAllInlinePolicies(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]policy_engine.PolicyDocument{"kept": doc, "added": doc, "changed": newer}, stored["alice"])
+	assert.Equal(t, map[string]policy_engine.PolicyDocument{"ofBob": doc}, stored["bob"])
 }
 
 func TestIamApiDeleteUserTargeted(t *testing.T) {

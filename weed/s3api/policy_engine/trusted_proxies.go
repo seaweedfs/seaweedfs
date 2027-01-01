@@ -42,6 +42,12 @@ func NewTrustedProxies(whiteList []string) *TrustedProxies {
 	return tp
 }
 
+// parseAddress reads the address of a host, also one followed by a zone, such as fe80::1%eth0.
+func parseAddress(host string) net.IP {
+	address, _, _ := strings.Cut(host, "%")
+	return net.ParseIP(address)
+}
+
 // IsTrustedPeer reports whether the direct TCP peer of the request is in the
 // allowlist. Use it to decide whether forwarding headers a proxy may have
 // added (X-Forwarded-*, X-Real-*) can be honored for this request.
@@ -60,12 +66,12 @@ func (tp *TrustedProxies) IsTrusted(ipStr string) bool {
 	if tp == nil {
 		return false
 	}
-	if _, ok := tp.ips[ipStr]; ok {
-		return true
-	}
-	ip := net.ParseIP(ipStr)
+	ip := parseAddress(ipStr)
 	if ip == nil {
 		return false
+	}
+	if _, ok := tp.ips[ip.String()]; ok {
+		return true
 	}
 	for _, cidrnet := range tp.cidrs {
 		if cidrnet.Contains(ip) {
@@ -94,7 +100,7 @@ func (tp *TrustedProxies) ExtractSourceIP(r *http.Request) string {
 	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
 		host = h
 	}
-	remoteIP := net.ParseIP(host)
+	remoteIP := parseAddress(host)
 	if remoteIP == nil {
 		return ""
 	}
@@ -107,7 +113,7 @@ func (tp *TrustedProxies) ExtractSourceIP(r *http.Request) string {
 				if candidate == "" {
 					continue
 				}
-				ip := net.ParseIP(candidate)
+				ip := parseAddress(candidate)
 				if ip == nil {
 					malformed = true
 					break
@@ -120,14 +126,14 @@ func (tp *TrustedProxies) ExtractSourceIP(r *http.Request) string {
 			if !malformed {
 				for _, candidate := range entries {
 					candidate = strings.TrimSpace(candidate)
-					if ip := net.ParseIP(candidate); ip != nil {
+					if ip := parseAddress(candidate); ip != nil {
 						return ip.String()
 					}
 				}
 			}
 		}
 		if xRealIP := strings.TrimSpace(r.Header.Get("X-Real-Ip")); xRealIP != "" {
-			if ip := net.ParseIP(xRealIP); ip != nil {
+			if ip := parseAddress(xRealIP); ip != nil {
 				return ip.String()
 			}
 		}

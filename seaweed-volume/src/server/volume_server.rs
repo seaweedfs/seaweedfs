@@ -23,7 +23,7 @@ use axum::{
 };
 
 use crate::config::ReadMode;
-use crate::security::Guard;
+use crate::security::{Guard, remote_host};
 use crate::storage::store::Store;
 
 use super::grpc_client::OutgoingGrpcTlsConfig;
@@ -172,6 +172,86 @@ pub struct VolumeServerState {
 }
 
 impl VolumeServerState {
+    /// Apply the whitelist and the JWT keys of security.toml as it is now, on a
+    /// SIGHUP. Mirrors Go's `VolumeServer.Reload`.
+    pub fn reload_security_config(&self) {
+        use crate::security::SigningKey;
+
+        tracing::info!("Reloading security config...");
+        let sec = crate::config::parse_security_config(&self.security_file);
+        if !sec.file_read {
+            tracing::warn!(
+                "SIGHUP: security config cannot be read, keeping the whitelist and the keys in effect"
+            );
+            return;
+        }
+        if let Some(key) = sec.invalid_settings.iter().find(|s| s.starts_with("jwt.")) {
+            tracing::error!(
+                "SIGHUP: {key} is not text, keeping the whitelist and the keys in effect"
+            );
+            return;
+        }
+        let mut guard = self.guard.write().unwrap();
+        if sec.invalid_settings.contains(&"guard.white_list") {
+            tracing::error!(
+                "SIGHUP: guard.white_list is not a list of text, keeping the whitelist in effect"
+            );
+        // An empty whitelist admits every host, so a guard.white_list that is
+        // gone does not end the list in effect; one that is set to "" does.
+        } else if self.cli_white_list.is_empty() && sec.guard_white_list.is_none() {
+            if guard.has_whitelist() {
+                tracing::warn!(
+                    "SIGHUP: guard.white_list is not set, keeping the whitelist in effect"
+                );
+            }
+        } else {
+            let mut whitelist = self.cli_white_list.clone();
+            whitelist.extend(sec.guard_white_list.into_iter().flatten());
+            guard.update_whitelist(&whitelist);
+        }
+        // Nor does a current key that is gone turn the check off.
+        let is_set = |setting: &str| sec.jwt_settings.contains(&setting);
+        let key = |setting: &str, new: Vec<u8>, current: &SigningKey| {
+            if is_set(setting) {
+                SigningKey(new)
+            } else {
+                current.clone()
+            }
+        };
+        // Without a key there may be no expiry in effect yet.
+        let expires = |setting: &str, new: i64, current: i64| {
+            if is_set(setting) || current == 0 {
+                new
+            } else {
+                current
+            }
+        };
+        let signing_key = key("jwt.signing.key", sec.jwt_signing_key, &guard.signing_key);
+        let signing_expires = expires(
+            "jwt.signing.expires_after_seconds",
+            sec.jwt_signing_expires,
+            guard.expires_after_sec,
+        );
+        let read_signing_key = key(
+            "jwt.signing.read.key",
+            sec.jwt_read_signing_key,
+            &guard.read_signing_key,
+        );
+        let read_signing_expires = expires(
+            "jwt.signing.read.expires_after_seconds",
+            sec.jwt_read_signing_expires,
+            guard.read_expires_after_sec,
+        );
+        guard.update_signing_keys(
+            signing_key,
+            signing_expires,
+            read_signing_key,
+            read_signing_expires,
+            SigningKey(sec.jwt_previous_signing_key),
+            SigningKey(sec.jwt_previous_read_signing_key),
+        );
+    }
+
     /// Return the per-vid EC lifecycle lock, creating it on first use. Entries
     /// are never reaped.
     pub fn ec_lifecycle_lock(
@@ -321,14 +401,14 @@ fn request_remote_addr(request: &Request) -> Option<SocketAddr> {
         .map(|info| info.0)
 }
 
-fn request_is_whitelisted(state: &VolumeServerState, request: &Request) -> bool {
+pub(crate) fn request_is_whitelisted(state: &VolumeServerState, request: &Request) -> bool {
     request_remote_addr(request)
         .map(|remote_addr| {
             state
                 .guard
                 .read()
                 .unwrap()
-                .check_whitelist(&remote_addr.to_string())
+                .check_whitelist(&remote_host(&remote_addr))
         })
         .unwrap_or(true)
 }
@@ -366,13 +446,27 @@ async fn common_headers_middleware(request: Request, next: Next) -> Response {
     response
 }
 
+/// The metric label of an HTTP method. A client can send any word as the method,
+/// and every value of a label is kept in memory.
+fn method_label(method: &Method) -> &str {
+    match *method {
+        Method::GET
+        | Method::HEAD
+        | Method::PUT
+        | Method::POST
+        | Method::DELETE
+        | Method::OPTIONS => method.as_str(),
+        _ => "INVALID",
+    }
+}
+
 /// Admin store handler — dispatches based on HTTP method.
 /// Matches Go's privateStoreHandler: GET/HEAD → read, POST/PUT → write,
 /// DELETE → delete, OPTIONS → CORS headers, anything else → 400.
 async fn admin_store_handler(state: State<Arc<VolumeServerState>>, request: Request) -> Response {
     let start = std::time::Instant::now();
     let method = request.method().clone();
-    let mut method_str = method.as_str().to_string();
+    let method_str = method_label(&method);
     let request_bytes = request
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -382,7 +476,7 @@ async fn admin_store_handler(state: State<Arc<VolumeServerState>>, request: Requ
         .unwrap_or(0);
     super::server_stats::record_request_open();
     crate::metrics::INFLIGHT_REQUESTS_GAUGE
-        .with_label_values(&[&method_str])
+        .with_label_values(&[method_str])
         .inc();
     let whitelist_rejected = matches!(method, Method::POST | Method::PUT | Method::DELETE)
         && !request_is_whitelisted(&state, &request);
@@ -410,7 +504,6 @@ async fn admin_store_handler(state: State<Arc<VolumeServerState>>, request: Requ
         _ => {
             let method_name = request.method().to_string();
             let query = request.uri().query().map(|q| q.to_string());
-            method_str = "INVALID".to_string();
             handlers::json_error_with_query(
                 StatusCode::BAD_REQUEST,
                 format!("unsupported method {}", method_name),
@@ -430,13 +523,13 @@ async fn admin_store_handler(state: State<Arc<VolumeServerState>>, request: Requ
     }
     super::server_stats::record_request_close();
     crate::metrics::INFLIGHT_REQUESTS_GAUGE
-        .with_label_values(&[&method_str])
+        .with_label_values(&[method_str])
         .dec();
     crate::metrics::REQUEST_COUNTER
-        .with_label_values(&[&method_str, response.status().as_str()])
+        .with_label_values(&[method_str, response.status().as_str()])
         .inc();
     crate::metrics::REQUEST_DURATION
-        .with_label_values(&[&method_str])
+        .with_label_values(&[method_str])
         .observe(start.elapsed().as_secs_f64());
     response
 }
@@ -447,10 +540,10 @@ async fn admin_store_handler(state: State<Arc<VolumeServerState>>, request: Requ
 async fn public_store_handler(state: State<Arc<VolumeServerState>>, request: Request) -> Response {
     let start = std::time::Instant::now();
     let method = request.method().clone();
-    let method_str = method.as_str().to_string();
+    let method_str = method_label(&method);
     super::server_stats::record_request_open();
     crate::metrics::INFLIGHT_REQUESTS_GAUGE
-        .with_label_values(&[&method_str])
+        .with_label_values(&[method_str])
         .inc();
     let response = match method.clone() {
         Method::GET | Method::HEAD => {
@@ -475,13 +568,13 @@ async fn public_store_handler(state: State<Arc<VolumeServerState>>, request: Req
     }
     super::server_stats::record_request_close();
     crate::metrics::INFLIGHT_REQUESTS_GAUGE
-        .with_label_values(&[&method_str])
+        .with_label_values(&[method_str])
         .dec();
     crate::metrics::REQUEST_COUNTER
-        .with_label_values(&[&method_str, response.status().as_str()])
+        .with_label_values(&[method_str, response.status().as_str()])
         .inc();
     crate::metrics::REQUEST_DURATION
-        .with_label_values(&[&method_str])
+        .with_label_values(&[method_str])
         .observe(start.elapsed().as_secs_f64());
     response
 }

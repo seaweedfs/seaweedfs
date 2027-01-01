@@ -425,8 +425,16 @@ func TestCheckPostPolicy_TaggingAndContentLanguageFields(t *testing.T) {
 }
 
 // Every form field the upload applies needs a policy condition; fields the
-// upload ignores (a submit button, redirect) and the bucket the handler sets do not.
+// upload ignores (a submit button, redirect) do not.
 func TestCheckPostPolicy_ObjectFieldsNeedCondition(t *testing.T) {
+	form := http.Header{}
+	form.Set("Bucket", "mybucket")
+	form.Set("Key", "a")
+	err := CheckPostPolicy(form, buildParsedPolicy(t, `["eq","$key","a"]`))
+	if err == nil || !strings.Contains(err.Error(), "Extra input fields: Bucket") {
+		t.Fatalf("expected 'Extra input fields: Bucket' error, got: %v", err)
+	}
+
 	for _, field := range []string{"Key", "Content-Type", "Cache-Control", "Content-Disposition", "Content-Encoding", "Content-Language", "Expires", "Success_action_redirect", "Success_action_status"} {
 		t.Run(field, func(t *testing.T) {
 			form := http.Header{}
@@ -441,6 +449,39 @@ func TestCheckPostPolicy_ObjectFieldsNeedCondition(t *testing.T) {
 			condition := fmt.Sprintf(`["eq","$bucket","mybucket"],["eq","$%s","201"]`, strings.ToLower(field))
 			if err := CheckPostPolicy(form, buildParsedPolicy(t, condition)); err != nil {
 				t.Fatalf("expected an eq condition to cover %s, got: %v", field, err)
+			}
+		})
+	}
+}
+
+// A Content-Type with commas is a list, and starts-with has to hold for every type in it.
+func TestCheckPostPolicy_ContentTypeList(t *testing.T) {
+	for _, tc := range []struct {
+		condition, value string
+		wantErr          bool
+	}{
+		{`["starts-with","$Content-Type","image/"]`, "image/jpg,image/png, image/gif", false},
+		{`["starts-with","$Content-Type","video/"]`, "video/mp4,text/html", true},
+		{`["starts-with","$Content-Type","video/"]`, "video/mp4, \ttext/html", true},
+		{`["starts-with","$Content-Type","video/"]`, "video/mp4,,text/html;charset=utf-8", true},
+		{`["starts-with","$Content-Type","video/"]`, `video/mp4;a=",text/html`, true},
+		{`["starts-with","$Content-Type","video/"]`, "text/html,video/mp4", true},
+		{`["starts-with","$Content-Type","video/"]`, `video/mp4; codecs="avc1.42E01E, mp4a.40.2"`, false},
+		{`["starts-with","$Content-Type","video/"]`, "video/webm;codecs=vp8,opus", false},
+		{`["starts-with","$Content-Type","video/webm;codecs=vp8,opus"]`, "video/webm;codecs=vp8,opus", false},
+		{`["starts-with","$Content-Type",""]`, "video/mp4,text/html", false},
+		{`["eq","$Content-Type","video/mp4,text/html"]`, "video/mp4,text/html", false},
+		{`["starts-with","$Cache-Control","max-age"]`, "max-age=1, text/html", false},
+	} {
+		t.Run(tc.condition+" "+tc.value, func(t *testing.T) {
+			form := http.Header{}
+			if strings.Contains(tc.condition, "Content-Type") {
+				form.Set("Content-Type", tc.value)
+			} else {
+				form.Set("Cache-Control", tc.value)
+			}
+			if err := CheckPostPolicy(form, buildParsedPolicy(t, tc.condition)); (err != nil) != tc.wantErr {
+				t.Fatalf("CheckPostPolicy error = %v, wantErr %v", err, tc.wantErr)
 			}
 		})
 	}

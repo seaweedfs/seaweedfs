@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 )
 
@@ -46,27 +47,15 @@ func (c *commandS3GroupCreate) Do(args []string, commandEnv *CommandEnv, writer 
 	}
 
 	return commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
-		resp, err := client.GetConfiguration(ctx, &iam_pb.GetConfigurationRequest{})
+		err := credential.ChangeGroupOfFiler(ctx, client, *name, func(stored *iam_pb.Group) (*iam_pb.Group, error) {
+			if stored != nil {
+				return nil, fmt.Errorf("group %s already exists", *name)
+			}
+			return &iam_pb.Group{Name: *name}, nil
+		})
 		if err != nil {
 			return err
 		}
-		cfg := resp.GetConfiguration()
-		if cfg == nil {
-			return fmt.Errorf("no IAM configuration found")
-		}
-
-		for _, g := range cfg.Groups {
-			if g.Name == *name {
-				return fmt.Errorf("group %s already exists", *name)
-			}
-		}
-
-		cfg.Groups = append(cfg.Groups, &iam_pb.Group{Name: *name})
-
-		if _, err := client.PutConfiguration(ctx, &iam_pb.PutConfigurationRequest{Configuration: cfg}); err != nil {
-			return err
-		}
-
 		return json.NewEncoder(writer).Encode(map[string]string{"group": *name})
 	})
 }

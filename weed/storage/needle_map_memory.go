@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"fmt"
 	"os"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -17,21 +18,24 @@ type NeedleMap struct {
 	indexReadOnly bool // indexFile takes no appends
 }
 
-func NewCompactNeedleMap(file *os.File) *NeedleMap {
+func NewCompactNeedleMap(file *os.File) (*NeedleMap, error) {
 	nm := &NeedleMap{
 		m: needle_map.NewCompactMap(),
 	}
 	nm.indexFile = file
 	stat, err := file.Stat()
 	if err != nil {
-		glog.Fatalf("stat file %s: %v", file.Name(), err)
+		return nil, fmt.Errorf("stat %s: %w", file.Name(), err)
 	}
 	nm.indexFileOffset = stat.Size()
-	return nm
+	return nm, nil
 }
 
 func LoadCompactNeedleMap(file *os.File, version needle.Version) (*NeedleMap, error) {
-	nm := NewCompactNeedleMap(file)
+	nm, err := NewCompactNeedleMap(file)
+	if err != nil {
+		return nil, err
+	}
 	return doLoading(file, nm, version)
 }
 
@@ -121,8 +125,7 @@ func (nm *NeedleMap) UpdateNeedleMap(v *Volume, indexFile *os.File, opts *opt.Op
 	nm.indexFile = indexFile
 	stat, err := indexFile.Stat()
 	if err != nil {
-		glog.Fatalf("stat file %s: %v", indexFile.Name(), err)
-		return err
+		return fmt.Errorf("stat %s: %w", indexFile.Name(), err)
 	}
 	nm.indexFileOffset = stat.Size()
 	v.nm = nm

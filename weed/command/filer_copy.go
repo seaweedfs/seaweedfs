@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -285,7 +286,11 @@ func (worker *FileCopyWorker) doEachCopy(task FileCopyTask) error {
 		}
 	}
 
-	f, err := os.Open(task.sourceLocation)
+	flag := os.O_RDONLY
+	if task.fileMode&os.ModeNamedPipe != 0 {
+		flag |= syscall.O_NONBLOCK // else the open waits for a writer
+	}
+	f, err := os.OpenFile(task.sourceLocation, flag, 0)
 	if err != nil {
 		return err
 	}

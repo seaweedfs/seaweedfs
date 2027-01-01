@@ -372,8 +372,7 @@ func TestProxyWriteBypassesReadSemaphore(t *testing.T) {
 	volume.requireReached(t)
 }
 
-// The volume server strips a _N delta suffix before comparing the fid claim, so
-// a token minted for the suffixed form would never validate.
+// A token minted for a fid with a _N delta suffix holds for that file id.
 func TestProxyReadTokenMatchesDeltaFid(t *testing.T) {
 	const deltaFileId = proxyTestFileId + "_1"
 

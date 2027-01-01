@@ -3,10 +3,8 @@ package s3api
 import (
 	"encoding/base64"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -203,7 +201,7 @@ func (s3a *S3ApiServer) CompleteMultipartUploadHandler(w http.ResponseWriter, r 
 	}
 
 	parts := &CompleteMultipartUpload{}
-	if err := xmlDecoder(r.Body, parts, r.ContentLength); err != nil {
+	if err := readXMLBody(r, s3_constants.GetRequestBodyLimitFromContext(r, iamRequestBodyLimit), parts); err != nil {
 		s3err.WriteErrorResponse(w, r, requestBodyErrorCode(err, s3err.ErrMalformedXML))
 		return
 	}
@@ -220,6 +218,10 @@ func (s3a *S3ApiServer) CompleteMultipartUploadHandler(w http.ResponseWriter, r 
 	// This implements AWS S3 behavior where conditional headers apply to CompleteMultipartUpload
 	if errCode := s3a.checkConditionalHeaders(r, bucket, object); errCode != s3err.ErrNone {
 		glog.V(3).Infof("CompleteMultipartUploadHandler: Conditional header check failed for %s/%s", bucket, object)
+		// The answer tells what is stored now, so the policy is asked about that first.
+		if code := s3a.recheckTagConditionedPolicyWithLookup(r, bucket, object, "", string(s3_constants.ACTION_WRITE), "CompleteMultipartUploadHandler"); code != s3err.ErrNone {
+			errCode = code
+		}
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
@@ -490,7 +492,7 @@ func (s3a *S3ApiServer) PutObjectPartHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if errCode := checkPartCustomerKey(r, uploadEntry); errCode != s3err.ErrNone {
+	if errCode := checkPartEncryption(r, uploadEntry); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
@@ -755,20 +757,6 @@ func getObjectResources(values url.Values) (uploadID string, partNumberMarker, m
 		errCode = encodingErr
 	}
 	return
-}
-
-func xmlDecoder(body io.Reader, v interface{}, size int64) error {
-	var lbody io.Reader
-	if size > 0 {
-		lbody = io.LimitReader(body, size)
-	} else {
-		lbody = body
-	}
-	d := xml.NewDecoder(lbody)
-	d.CharsetReader = func(label string, input io.Reader) (io.Reader, error) {
-		return input, nil
-	}
-	return d.Decode(v)
 }
 
 type CompleteMultipartUpload struct {

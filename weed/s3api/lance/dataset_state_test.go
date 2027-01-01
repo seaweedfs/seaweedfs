@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -138,6 +139,37 @@ func TestListTablesDelimiterAndPaging(t *testing.T) {
 	slices.Sort(all)
 	if want := []string{declaredOnly, withData}; !slices.Equal(all, want) {
 		t.Errorf("tables across pages = %v, want %v", all, want)
+	}
+}
+
+func TestDelimiterLength(t *testing.T) {
+	h := newTestHarness(t)
+	h.createBucket(t, "analytics", s3tables.FormatLance)
+	h.createBucket(t, "metrics", s3tables.FormatLance)
+	h.createBucket(t, "empty", s3tables.FormatLance)
+	seedTableStates(t, h, "analytics", "sales")
+	seedTableStates(t, h, "metrics", "ops")
+
+	longest := strings.Repeat("~", maxDelimiterLength)
+	replace := func(ids ...string) []string {
+		for i := range ids {
+			ids[i] = strings.ReplaceAll(ids[i], "$", longest)
+		}
+		return ids
+	}
+	sales := replace("analytics$sales$declared_only", "analytics$sales$with_data")
+	all := append(sales, replace("metrics$ops$declared_only", "metrics$ops$with_data")...)
+	for target, want := range map[string][]string{
+		"/v1/namespace/analytics/table/list": sales[:2],
+		"/v1/table":                          all,
+	} {
+		if got := listedTables(t, h, target+"?delimiter="+longest); !slices.Equal(got, want) {
+			t.Errorf("%s = %v, want %v", target, got, want)
+		}
+		refused := decode[errorResponse](t, h.mustDo(t, http.MethodGet, target+"?delimiter="+longest+"~", "", http.StatusBadRequest))
+		if refused.Code != codeInvalidInput {
+			t.Errorf("%s with a longer delimiter: code %d, want %d", target, refused.Code, codeInvalidInput)
+		}
 	}
 }
 

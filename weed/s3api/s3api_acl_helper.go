@@ -3,7 +3,7 @@ package s3api
 import (
 	"bytes"
 	"encoding/json"
-	"encoding/xml"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -68,7 +68,7 @@ func ExtractAcl(r *http.Request, accountManager AccountManager, ownership, bucke
 			return nil, requestBodyErrorCode(err, s3err.ErrInvalidRequest)
 		}
 		var acp s3.AccessControlPolicy
-		err = xmlutil.UnmarshalXML(&acp, xml.NewDecoder(bytes.NewReader(body)), "")
+		err = xmlutil.UnmarshalXML(&acp, newXMLDecoder(body, maxAclGrants), "")
 		if err != nil || acp.Owner == nil || acp.Owner.ID == nil {
 			return nil, s3err.ErrInvalidRequest
 		}
@@ -404,16 +404,33 @@ func GetAcpGrants(entryExtended map[string][]byte) []*s3.Grant {
 }
 
 // parseAclGrants reads a stored ACL. One that cannot be read grants nothing,
-// and neither does a null in it.
+// and neither does a null in it, nor an ACL with more than maxAclGrants grants,
+// which an earlier version stored: it is read on each request, so only up to there.
 func parseAclGrants(acpBytes []byte) []*s3.Grant {
 	if len(acpBytes) == 0 {
 		return nil
 	}
-	var grants []*s3.Grant
-	if err := json.Unmarshal(acpBytes, &grants); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(acpBytes))
+	if start, err := decoder.Token(); err != nil || start != json.Delim('[') {
 		return nil
 	}
-	return slices.DeleteFunc(grants, func(grant *s3.Grant) bool { return grant == nil })
+	grants := []*s3.Grant{}
+	for read := 0; decoder.More(); read++ {
+		var grant *s3.Grant
+		if read == maxAclGrants || decoder.Decode(&grant) != nil {
+			return nil
+		}
+		if grant != nil {
+			grants = append(grants, grant)
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil
+	}
+	return grants
 }
 
 // AssembleEntryWithAcp fill entry with owner and grants

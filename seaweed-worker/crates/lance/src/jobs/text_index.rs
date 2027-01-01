@@ -15,7 +15,7 @@ use seaweed_worker_core::pb::{
 use seaweed_worker_core::{DetectionSender, ExecutionSender, JobHandler};
 use tracing::warn;
 
-use crate::admin_cluster::AdminCluster;
+use crate::admin_cluster::{AdminCluster, filer_group};
 use crate::catalog::parse_id;
 use crate::dataset;
 use crate::jobs::metadata_index::{Action, has_nulls, run_in, string_param};
@@ -163,12 +163,12 @@ pub async fn run(
 pub struct TextIndexHandler {
     cluster: Arc<AdminCluster>,
     metrics: Option<crate::metrics::LanceMetrics>,
-    /// When each table column was first seen with uncovered rows, and its
-    /// segment count then.
-    waiting: Mutex<HashMap<String, (usize, Instant)>>,
-    /// The table and field a capped detection pass stopped at, where the
+    /// By filer group, when each table column was first seen with uncovered
+    /// rows, and its segment count then.
+    waiting: Mutex<HashMap<String, HashMap<String, (usize, Instant)>>>,
+    /// By filer group, the table and field a capped detection pass stopped at, where the
     /// next starts, so work proposed on every pass cannot keep the rest out.
-    resume: Mutex<Option<(String, String)>>,
+    resume: Mutex<HashMap<String, (String, String)>>,
 }
 
 impl TextIndexHandler {
@@ -186,10 +186,11 @@ impl TextIndexHandler {
         self
     }
 
-    fn waited(&self, table: &str, column: &str, segments: Option<usize>) -> Duration {
+    fn waited(&self, group: &str, table: &str, column: &str, segments: Option<usize>) -> Duration {
         let Ok(mut waiting) = self.waiting.lock() else {
             return Duration::ZERO;
         };
+        let waiting = waiting.entry(group.to_string()).or_default();
         let key = format!("{table}/{column}");
         let Some(segments) = segments else {
             waiting.remove(&key);
@@ -206,11 +207,19 @@ impl TextIndexHandler {
 
     /// Forgets the waits of columns a full pass did not see, keeping those
     /// of the tables in `unread` (each `table/`), which it could not read.
-    fn forget_unseen(&self, seen: &std::collections::HashSet<String>, unread: &[String]) {
+    fn forget_unseen(
+        &self,
+        group: &str,
+        seen: &std::collections::HashSet<String>,
+        unread: &[String],
+    ) {
         if let Ok(mut waiting) = self.waiting.lock() {
-            waiting.retain(|key, _| {
-                seen.contains(key) || unread.iter().any(|table| key.starts_with(table))
-            });
+            waiting
+                .entry(group.to_string())
+                .or_default()
+                .retain(|key, _| {
+                    seen.contains(key) || unread.iter().any(|table| key.starts_with(table))
+                });
         }
     }
 }
@@ -342,8 +351,9 @@ impl JobHandler for TextIndexHandler {
     ) -> Result<()> {
         let (_, thresholds) = settings(&request.worker_config_values);
         let max_results = usize::try_from(request.max_results).unwrap_or(0);
-        let client = self.cluster.client()?;
-        let storage = self.cluster.storage()?;
+        let cluster = self.cluster.of(request.cluster_context.as_ref());
+        let client = cluster.client()?;
+        let storage = cluster.storage()?;
         let mut pass = Pass {
             max: max_results,
             ..Default::default()
@@ -351,7 +361,12 @@ impl JobHandler for TextIndexHandler {
         let seen = Mutex::new(std::collections::HashSet::new());
         let mut unread = Vec::new();
         let tables = client.list_all_tables().await?;
-        let resume = self.resume.lock().ok().and_then(|r| r.clone());
+        let group = filer_group(request.cluster_context.as_ref());
+        let resume = self
+            .resume
+            .lock()
+            .ok()
+            .and_then(|resume| resume.get(&group).cloned());
         let resume_table = resume.as_ref().map(|(table, _)| table.as_str());
         'tables: for encoded in scan_order(&tables, resume_table) {
             let id = parse_id(encoded);
@@ -376,7 +391,7 @@ impl JobHandler for TextIndexHandler {
                 if let Ok(mut seen) = seen.lock() {
                     seen.insert(format!("{encoded}/{column}"));
                 }
-                self.waited(encoded, column, segments)
+                self.waited(&group, encoded, column, segments)
             };
             // A sort that stopped after its overwrite left its text-search
             // fields to request again.
@@ -405,12 +420,15 @@ impl JobHandler for TextIndexHandler {
         } = pass;
         let has_more = stopped.is_some();
         if let Ok(mut resume) = self.resume.lock() {
-            *resume = stopped;
+            match stopped {
+                Some(stopped) => resume.insert(group.clone(), stopped),
+                None => resume.remove(&group),
+            };
         }
         // A pass that saw every table forgets the columns it did not see:
         // tables and fields removed since.
         if !has_more && let Ok(seen) = seen.lock() {
-            self.forget_unseen(&seen, &unread);
+            self.forget_unseen(&group, &seen, &unread);
         }
         let total = proposals.len() as i32;
         sender.send_proposals(DetectionProposals {
@@ -460,8 +478,9 @@ impl JobHandler for TextIndexHandler {
             stage: format!("{} {key}", action.as_str()),
             ..Default::default()
         })?;
-        let client = self.cluster.client()?;
-        let storage = self.cluster.storage()?;
+        let cluster = self.cluster.of(request.cluster_context.as_ref());
+        let client = cluster.client()?;
+        let storage = cluster.storage()?;
         let mut table = dataset::open(&client, &id, &storage).await?;
         let summary = run(&mut table.dataset, &key, action, segment_rows, RACE_GRACE).await?;
         sender.send_completed(JobCompleted {
@@ -1030,11 +1049,39 @@ mod tests {
             .waiting
             .lock()
             .unwrap()
+            .entry(String::new())
+            .or_default()
             .insert("t/c".to_string(), (1, long_ago));
-        assert!(handler.waited("t", "c", Some(1)) >= Duration::from_secs(700));
-        assert!(handler.waited("t", "c", Some(2)) < Duration::from_secs(700));
-        assert_eq!(handler.waited("t", "c", None), Duration::ZERO);
-        assert!(handler.waiting.lock().unwrap().is_empty());
+        assert!(handler.waited("", "t", "c", Some(1)) >= Duration::from_secs(700));
+        assert!(handler.waited("", "t", "c", Some(2)) < Duration::from_secs(700));
+        assert_eq!(handler.waited("", "t", "c", None), Duration::ZERO);
+        assert!(handler.waiting.lock().unwrap()[""].is_empty());
+    }
+
+    /// Tables of the same name in two filer groups are different tables.
+    #[test]
+    fn a_filer_group_keeps_its_waits_when_another_drops_its_own() {
+        let handler = TextIndexHandler::new(Arc::new(AdminCluster::default()));
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_secs(700))
+            .unwrap();
+        for group in ["g1", "g2"] {
+            let waits = HashMap::from([("t/c".to_string(), (1, long_ago))]);
+            handler
+                .waiting
+                .lock()
+                .unwrap()
+                .insert(group.to_string(), waits);
+        }
+        let g2_waited = || handler.waited("g2", "t", "c", Some(1)) >= Duration::from_secs(700);
+
+        assert!(handler.waited("g1", "t", "c", Some(2)) < Duration::from_secs(700));
+        assert!(g2_waited());
+        handler.forget_unseen("g1", &Default::default(), &[]);
+        assert!(handler.waiting.lock().unwrap()["g1"].is_empty());
+        assert!(g2_waited());
+        handler.waited("g1", "t", "c", None);
+        assert!(g2_waited());
     }
 
     #[test]
@@ -1045,11 +1092,16 @@ mod tests {
                 .waiting
                 .lock()
                 .unwrap()
+                .entry(String::new())
+                .or_default()
                 .insert(key.to_string(), (1, Instant::now()));
         }
         let seen = ["t/a#1".to_string()].into_iter().collect();
-        handler.forget_unseen(&seen, &["u/".to_string()]);
-        let mut kept: Vec<String> = handler.waiting.lock().unwrap().keys().cloned().collect();
+        handler.forget_unseen("", &seen, &["u/".to_string()]);
+        let mut kept: Vec<String> = handler.waiting.lock().unwrap()[""]
+            .keys()
+            .cloned()
+            .collect();
         kept.sort();
         assert_eq!(kept, ["t/a#1", "u/c#3"]);
     }
