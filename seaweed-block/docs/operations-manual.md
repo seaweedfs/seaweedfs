@@ -797,7 +797,8 @@ until `sudo systemctl restart sw-blockmaster`.
    If it prints nothing, stop here.
 
    - **iscsid and the initiator name.** `iscsid` starts on first use, and it creates `/etc/iscsi/initiatorname.iscsi`
-     then. You don't need to enable or configure either.
+     then. You don't need to enable or configure either. Hosts that were cloned from one image can have the same name:
+     give each host its own, because a login to a volume ends the session that the same name has there.
    - **Boot.** Discovery records the target with `node.startup = automatic`, so the initiator logs in again at boot,
      possibly before the volume serves. To log in yourself once the volume serves, set it to manual:
      `sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -p 127.0.0.1:3260 --op update -n node.startup -v manual`.

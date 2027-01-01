@@ -102,6 +102,12 @@ type Session struct {
 	// counted, as in tests that build a session alone).
 	normalLive *atomic.Int64
 
+	// ports has the sessions of the target by initiator port, and end ends
+	// this one. A Normal login takes its port; serve leaves it at the end.
+	ports     *initiatorPorts
+	end       func()
+	leavePort func()
+
 	// pending holds non-Data-Out PDUs read while collectWriteData is
 	// waiting for R2T-solicited Data-Out. The main loop drains this
 	// before reading the socket again, preserving serial command
@@ -138,6 +144,11 @@ func newSession(conn net.Conn, provider frontend.Provider, probeProvider ProbeBa
 
 // serve runs the session until the connection closes.
 func (s *Session) serve(ctx context.Context) error {
+	defer func() {
+		if s.leavePort != nil {
+			s.leavePort()
+		}
+	}()
 	defer s.close()
 	// Phase 1: login negotiation. No backend opened yet.
 	if err := s.loginPhase(); err != nil {
@@ -223,6 +234,17 @@ func (s *Session) loginPhase() error {
 		resp := neg.HandleLoginPDU(pdu, s.resolver)
 		if resp.LoginStatusClass() == LoginStatusSuccess {
 			s.setCmdWindow(resp)
+		}
+		if neg.Done() && neg.Result().SessionType == SessionTypeNormal {
+			free := true
+			if s.ports != nil {
+				r := neg.Result()
+				s.leavePort, free = s.ports.take(initiatorPort{r.InitiatorName, r.ISID}, s.end)
+			}
+			if !free {
+				// The initiator tries again.
+				setLoginReject(resp, LoginStatusTargetErr, LoginDetailServiceUnavailable)
+			}
 		}
 		if err := WritePDU(s.conn, resp); err != nil {
 			return err
