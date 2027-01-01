@@ -80,7 +80,36 @@ const (
 	// into a listing storm. It is added to delivery latency, so it stays well
 	// under the claim interval that already bounds it.
 	heldWakeFloor = 20 * time.Millisecond
+
+	// eventGroupInterval is how often a subscriber of a filer without peers is
+	// woken at most while events keep coming. To wake its reader, its sender and
+	// its connection for one event costs the filer several times what the event
+	// itself does, and there can be hundreds of subscribers. An event after a
+	// pause goes out at once.
+	eventGroupInterval = 5 * time.Millisecond
 )
+
+// eventPacer spaces the reads of a subscriber that events keep coming for, so that
+// it takes them in groups.
+type eventPacer struct {
+	lastWait time.Time
+}
+
+// wait is called before the subscriber waits for the next event. False: the context
+// ended.
+func (p *eventPacer) wait(ctx context.Context) bool {
+	if early := eventGroupInterval - time.Since(p.lastWait); early > 0 {
+		timer := time.NewTimer(early)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+		}
+	}
+	p.lastWait = time.Now()
+	return true
+}
 
 // metadataStreamSender is satisfied by both gRPC stream types and pipelinedSender.
 type metadataStreamSender interface {
@@ -1377,6 +1406,7 @@ func (fs *FilerServer) subscribeLocalMetadata(req *filer_pb.SubscribeMetadataReq
 	sentRefs := make(map[string]sentRefState)
 
 	var upgradedToAggregation bool
+	var pacer eventPacer
 
 	localBuffer := fs.filer.LocalMetaLogBuffer
 	gaps := &gapPass{
@@ -1487,7 +1517,9 @@ func (fs *FilerServer) subscribeLocalMetadata(req *filer_pb.SubscribeMetadataReq
 			}
 			lastHeartbeatNs = fs.maybeSendIdleHeartbeat(req, sender, fs.filer.LocalMetaLogBuffer, lastReadTime.Time.UnixNano(), lastSeenTsNs, lastHeartbeatNs)
 			lastFlushReportNs = fs.maybeSendFlushReport(req, sender, lastFlushReportNs)
-			return true
+			// The aggregators of peers get each event at once: the subscribers of all
+			// filers wait for them.
+			return upgradeOnRemotePeer == nil || pacer.wait(ctx)
 		}, eachLogEntryFn)
 		if upgradedToAggregation {
 			glog.V(0).Infof("remote peer discovered after local subscribe %s started: ending stream so the client reconnects to the aggregated stream", clientName)
