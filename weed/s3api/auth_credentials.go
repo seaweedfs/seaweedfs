@@ -135,6 +135,9 @@ type IdentityAccessManagement struct {
 	filePolicies      map[string]*iam_pb.Policy
 	iamConfigPolicies map[string]*iam_pb.Policy
 
+	// sharedConfigFile is set when -config and -iam.config are the same file
+	sharedConfigFile bool
+
 	// shadowedPolicyNames are the stored policies reported as unused, because a
 	// config file has their name
 	shadowedPolicyNames map[string]bool
@@ -484,6 +487,7 @@ func NewIdentityAccessManagementWithStore(option *S3ApiServerOption, filerClient
 	if startConfigFile == "" {
 		startConfigFile = option.IamConfig
 	}
+	iam.sharedConfigFile = isSameFile(option.Config, option.IamConfig)
 
 	if startConfigFile != "" {
 		glog.V(3).Infof("loading static config file %s", startConfigFile)
@@ -1360,7 +1364,11 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 		for _, policy := range config.Policies {
 			filePolicies[policy.Name] = policy
 		}
-		iam.setStaticPoliciesLocked(filePolicies, iam.iamConfigPolicies)
+		iamConfigPolicies := iam.iamConfigPolicies
+		if iam.sharedConfigFile {
+			iamConfigPolicies = withoutRemovedPolicies(iamConfigPolicies, iam.filePolicies, filePolicies)
+		}
+		iam.setStaticPoliciesLocked(filePolicies, iamConfigPolicies)
 	}
 	// full snapshot: drop dynamic policies the store no longer has
 	if isFullState {
@@ -3813,6 +3821,26 @@ func (iam *IdentityAccessManagement) setStaticPoliciesLocked(filePolicies, iamCo
 			iam.staticPolicies[name] = policy
 		}
 	}
+}
+
+// withoutRemovedPolicies returns iamConfigPolicies with an empty document for each
+// policy that the file had before and has no longer. Its name stays taken until a
+// restart: the policy store may hold the copy that was written at startup.
+func withoutRemovedPolicies(iamConfigPolicies, before, now map[string]*iam_pb.Policy) map[string]*iam_pb.Policy {
+	remaining := maps.Clone(iamConfigPolicies)
+	for name := range before {
+		if now[name] == nil && remaining[name] != nil {
+			glog.V(0).Infof("IAM policy %q is no longer in the config file, its name can be used again after a restart", name)
+			remaining[name] = &iam_pb.Policy{Name: name}
+		}
+	}
+	return remaining
+}
+
+func isSameFile(a, b string) bool {
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
 }
 
 // reportShadowedPoliciesLocked warns once about each stored policy that a config

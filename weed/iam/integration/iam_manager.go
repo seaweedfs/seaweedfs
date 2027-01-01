@@ -715,8 +715,8 @@ func (m *IAMManager) SyncRuntimePolicies(ctx context.Context, policies []*iam_pb
 			desiredPolicies[runtimePolicy.Name] = &document
 		}
 	}
-	m.policyEngine.SetStaticPolicies(staticPolicies)
 	if !inMemory {
+		m.policyEngine.SetStaticPolicies(staticPolicies)
 		return nil
 	}
 
@@ -724,22 +724,30 @@ func (m *IAMManager) SyncRuntimePolicies(ctx context.Context, policies []*iam_pb
 	defer m.runtimePolicyMu.Unlock()
 
 	filerAddress := m.getFilerAddress()
-	for policyName := range m.runtimePolicyNames {
-		if _, keep := desiredPolicies[policyName]; keep {
-			continue
-		}
-		if err := m.policyEngine.DeletePolicy(ctx, filerAddress, policyName); err != nil {
-			return fmt.Errorf("failed to delete runtime policy %q: %w", policyName, err)
-		}
-	}
-
+	// A policy that changes between static and stored is in one of them all the time,
+	// so the stored one goes only after it has left both.
 	for policyName, document := range desiredPolicies {
 		if err := m.policyEngine.AddPolicy(filerAddress, policyName, document); err != nil {
 			return fmt.Errorf("failed to sync runtime policy %q: %w", policyName, err)
 		}
 	}
 
-	m.runtimePolicyNames = make(map[string]struct{}, len(desiredPolicies))
+	m.policyEngine.SetStaticPolicies(staticPolicies)
+	for policyName := range m.runtimePolicyNames {
+		_, isDesired := desiredPolicies[policyName]
+		_, isStatic := staticPolicies[policyName]
+		if isDesired || isStatic {
+			continue
+		}
+		if err := m.policyEngine.DeletePolicy(ctx, filerAddress, policyName); err != nil {
+			return fmt.Errorf("failed to delete runtime policy %q: %w", policyName, err)
+		}
+		delete(m.runtimePolicyNames, policyName)
+	}
+
+	if m.runtimePolicyNames == nil {
+		m.runtimePolicyNames = make(map[string]struct{}, len(desiredPolicies))
+	}
 	for policyName := range desiredPolicies {
 		m.runtimePolicyNames[policyName] = struct{}{}
 	}

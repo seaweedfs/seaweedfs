@@ -35,7 +35,7 @@ type configPolicyTest struct {
 }
 
 // newConfigPolicyTest starts a gateway's IAM with the given -config and
-// -iam.config contents. Equal contents are one file passed as both.
+// -iam.config contents. Equal contents are one file with two names.
 func newConfigPolicyTest(t *testing.T, config, iamConfig string) *configPolicyTest {
 	t.Helper()
 	resetMemoryStore()
@@ -46,7 +46,8 @@ func newConfigPolicyTest(t *testing.T, config, iamConfig string) *configPolicyTe
 		option.Config = writeTempIamConfig(t, config)
 	}
 	if iamConfig == config {
-		option.IamConfig = option.Config
+		option.IamConfig = option.Config + ".link"
+		require.NoError(t, os.Link(option.Config, option.IamConfig))
 	} else if iamConfig != "" {
 		option.IamConfig = writeTempIamConfig(t, iamConfig)
 	}
@@ -189,6 +190,66 @@ func TestReloadedConfigFilePolicies(t *testing.T) {
 
 	s.reload(withPolicy)
 	s.requireReads(true, false, "added again")
+}
+
+// A policy removed from a file that is both -config and -iam.config does not come
+// back with the document it had at startup.
+func TestReloadedSharedConfigFile(t *testing.T) {
+	const before = `{` + configSTS + `,` + configIdentities + `,`
+	s := newConfigPolicyTest(t, before+configPolicies+`}`, before+configPolicies+`}`)
+
+	s.readAgain(before + `"policies":[{"name":"file-policy","document":` + readPicsDocument + `}]}`)
+	s.requireReads(false, true, "edited")
+	s.readAgain(before + `"policies":[]}`)
+	s.requireReads(false, false, "removed")
+	s.store(readDocsDocument)
+	s.requireReads(false, false, "the copy of the startup in the store")
+	s.reload(before + `"policies":[]}`)
+	s.requireReads(false, false, "read once more")
+	s.reload(before + configPolicies + `}`)
+	s.requireReads(true, false, "added again")
+}
+
+// A policy that is only in a separate -iam.config file outlasts a change of -config.
+func TestReloadedConfigKeepsPolicyOnlyInIamConfig(t *testing.T) {
+	s := newConfigPolicyTest(t, `{`+configIdentities+`}`, `{`+configSTS+`,`+configPolicies+`}`)
+	s.reload(`{` + configIdentities + `,"policies":[{"name":"other","document":` + readPicsDocument + `}]}`)
+	s.requireReads(true, false, "added another")
+	s.reload(`{` + configIdentities + `}`)
+	s.requireReads(true, false, "removed it")
+}
+
+// Until the store is loaded, a Deny that left the file holds without a gap.
+func TestReloadedConfigHasNoGapForDeny(t *testing.T) {
+	const allow = `{"name":"allow","document":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}}`
+	const deny = `{"name":"deny","document":{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:*","Resource":"*"}]}}`
+	s := newConfigPolicyTest(t, `{`+configIdentities+`,"policies":[`+allow+`,`+deny+`]}`, `{`+configSTS+`}`)
+
+	stop, result := make(chan struct{}), make(chan bool)
+	go func() {
+		gap := false
+		for {
+			select {
+			case <-stop:
+				result <- gap
+				return
+			default:
+			}
+			allowed, err := s.mgr.IsActionAllowed(context.Background(), &integration.ActionRequest{
+				Principal:   "arn:aws:iam::111122223333:user/test",
+				Action:      "s3:GetObject",
+				Resource:    "arn:aws:s3:::docs/key",
+				PolicyNames: []string{"allow", "deny"},
+			})
+			gap = gap || allowed || err != nil
+		}
+	}()
+	for range 300 {
+		s.readAgain(`{` + configIdentities + `,"policies":[` + allow + `]}`)
+		s.readAgain(`{` + configIdentities + `,"policies":[` + allow + `,` + deny + `]}`)
+	}
+	close(stop)
+	require.False(t, <-result)
 }
 
 // -iam.config is read once, so its policies outlast a change of -config.
