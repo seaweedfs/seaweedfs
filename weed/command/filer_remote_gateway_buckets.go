@@ -443,7 +443,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(dest), writeErr)
 				return nil
 			}
-			if errors.Is(writeErr, errSourceGone) {
+			if errors.Is(writeErr, errNotUploadable) {
 				// logged and counted by retriedWriteFile; nothing can upload it
 				return nil
 			}
@@ -574,7 +574,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 						glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(newDest), writeErr)
 						return nil
 					}
-					if errors.Is(writeErr, errSourceGone) {
+					if errors.Is(writeErr, errNotUploadable) {
 						// logged and counted by retriedWriteFile; nothing can upload it
 						return nil
 					}
@@ -657,7 +657,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					return client.WriteDirectory(newDest, message.NewEntry)
 				}
 				remoteEntry, writeErr := retriedWriteFile(client, filerSource, message.NewParentPath, message.NewEntry, newDest)
-				if errors.Is(writeErr, errSourceGone) {
+				if errors.Is(writeErr, errNotUploadable) {
 					// logged and counted by retriedWriteFile; nothing can
 					// upload it, and the old object stays
 					if deleteOldFile != nil {

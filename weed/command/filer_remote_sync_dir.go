@@ -767,7 +767,7 @@ func processCreateEvent(
 		}
 		return nil
 	}
-	if errors.Is(writeErr, errSourceGone) {
+	if errors.Is(writeErr, errNotUploadable) {
 		// logged and counted by retriedWriteFile; nothing can upload it
 		return nil
 	}
@@ -1116,7 +1116,7 @@ func processUpdateEvent(
 		}
 		return nil
 	}
-	if errors.Is(writeErr, errSourceGone) {
+	if errors.Is(writeErr, errNotUploadable) {
 		// logged and counted by retriedWriteFile; nothing can upload it
 		if renamed {
 			glog.Errorf("source data gone: keeping %s (renamed to %s)", remote_storage.FormatLocation(oldDest), remote_storage.FormatLocation(dest))
@@ -1360,7 +1360,7 @@ func uploadCurrentEntry(filerClient filer_pb.FilerClient, filerSource filer_pb.F
 		glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(dest), writeErr)
 		return oldKeyDelete, nil
 	}
-	if errors.Is(writeErr, errSourceGone) {
+	if errors.Is(writeErr, errNotUploadable) {
 		// logged and counted by retriedWriteFile; nothing can upload it
 		return oldKeyKeep, nil
 	}
@@ -1421,7 +1421,7 @@ func recoverSupersededCreate(
 		glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(dest), writeErr)
 		return nil
 	}
-	if errors.Is(writeErr, errSourceGone) {
+	if errors.Is(writeErr, errNotUploadable) {
 		// logged and counted by retriedWriteFile; nothing can upload it
 		return nil
 	}
@@ -1596,8 +1596,16 @@ func isSuperseded(filerClient filer_pb.FilerClient, dir string, entry *filer_pb.
 	if len(entry.Content) > 0 || len(current.Content) > 0 {
 		return !bytes.Equal(entry.Content, current.Content), nil
 	}
+	if sizeByFiler(entry) != sizeByFiler(current) {
+		return true, nil
+	}
 	return len(filer.DoMinusChunks(entry.GetChunks(), current.GetChunks())) > 0 ||
 		len(filer.DoMinusChunks(current.GetChunks(), entry.GetChunks())) > 0, nil
+}
+
+// sizeByFiler leaves out the size that a stamp of the remote can add.
+func sizeByFiler(entry *filer_pb.Entry) uint64 {
+	return max(filer.TotalSize(entry.GetChunks()), entry.GetAttributes().GetFileSize())
 }
 
 // remoteUploadChunkCache is one per process, so uploads share its budget.
@@ -1616,6 +1624,9 @@ func remoteUploadReader(filerClient filer_pb.FilerClient, entry *filer_pb.Entry)
 		return bytes.NewReader(entry.Content), nil, nil
 	}
 	size := int64(filer.FileSize(entry))
+	if size < 0 {
+		return nil, nil, fmt.Errorf("%w: %d bytes", remote_storage.ErrFileTooLarge, uint64(size))
+	}
 	lookupFileIdFn := filer.LookupFn(filerClient)
 	chunkViews, err := filer.ViewFromChunks(context.Background(), lookupFileIdFn, entry.GetChunks(), 0, math.MaxInt64)
 	if err != nil {
@@ -1648,6 +1659,7 @@ var errLookupUnanswered = errors.New("supersession lookup unanswered")
 // An entry the filer still holds whose chunk the volume servers answer 404 for
 // ends in errSourceGone once that has held for sourceGoneGrace: the caller
 // treats the event as handled, and the path is logged with the chunk's fid.
+// The same goes for a file that is too large for the remote.
 func retriedWriteFile(client remote_storage.RemoteStorageClient, filerSource filer_pb.FilerClient, dir string, newEntry *filer_pb.Entry, dest *remote_pb.RemoteStorageLocation) (remoteEntry *filer_pb.RemoteEntry, err error) {
 	path := string(util.NewFullPath(dir, newEntry.Name))
 	if superseded, lookupErr := isSuperseded(filerSource, dir, newEntry); lookupErr != nil {
@@ -1670,6 +1682,11 @@ func retriedWriteFile(client remote_storage.RemoteStorageClient, filerSource fil
 		if superseded {
 			return fmt.Errorf("%s %w: %w", path, errSuperseded, attemptErr)
 		}
+		if errors.Is(attemptErr, remote_storage.ErrFileTooLarge) {
+			sourceGone.forget(path)
+			glog.Errorf("%s is not written back to %s: %v", path, remote_storage.FormatLocation(dest), attemptErr)
+			return fmt.Errorf("%s %w: %w", path, errNotUploadable, attemptErr)
+		}
 		if !isSourceGone(sourceErr) {
 			sourceGone.forget(path)
 			return attemptErr
@@ -1686,7 +1703,7 @@ func retriedWriteFile(client remote_storage.RemoteStorageClient, filerSource fil
 		return fmt.Errorf("%s (fid %s): %w", path, fid, errSourceGone)
 	}
 	err = util.RetryOnError("writeFile", func(err error) bool {
-		return !errors.Is(err, errSuperseded) && !errors.Is(err, errLookupUnanswered) && !errors.Is(err, errSourceGone) && util.IsTransientError(err)
+		return !errors.Is(err, errSuperseded) && !errors.Is(err, errLookupUnanswered) && !errors.Is(err, errNotUploadable) && util.IsTransientError(err)
 	}, func() error {
 		reader, closeFn, readerErr := remoteUploadReader(filerSource, newEntry)
 		if readerErr != nil {
@@ -1704,7 +1721,7 @@ func retriedWriteFile(client remote_storage.RemoteStorageClient, filerSource fil
 		}
 		return nil
 	})
-	if errors.Is(err, errSourceGone) {
+	if errors.Is(err, errNotUploadable) {
 		return nil, err
 	}
 	if err == nil || errors.Is(err, errSuperseded) {
