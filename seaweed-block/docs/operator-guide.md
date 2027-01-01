@@ -675,7 +675,7 @@ longer than `--ctrl-loss-tmo` less those 50 s can fail guest I/O. Raise `--ctrl-
 through longer outages; I/O waits that long.
 
 **After a failover the guest must connect to the new primary.** These options retry the configured address; they
-never redirect it. A standalone volume's NVMe/TCP target binds loopback only (`--nvme-listen`; a non-loopback bind
+never redirect it (over iSCSI, the [portal](#iscsi-portal) does). A standalone volume's NVMe/TCP target binds loopback only (`--nvme-listen`; a non-loopback bind
 needs `--allow-external-nvme-bind`, unauthenticated, for test gates only), so a guest reaches only the target on its
 own host. Each replica's target reports itself optimized only while it is the healthy primary, but no guest is
 connected to the other replicas' targets. A replicated `sync-quorum` volume gets its new primary on another host
@@ -691,6 +691,23 @@ and the kernel defaults, and then (NVMe/TCP only) a pod whose holder does not co
 off or unreachable (derived as above): its reads and writes block (processes in uninterruptible sleep, probes that
 touch the volume time out), then fail. Recovery is by recreating the pod, which stages the volume again on the
 current primary ([operations](operations-v1.md)). The CSI node passing the settings above is planned for a later release.
+
+### iSCSI portal
+
+`blockmaster --iscsi-portal-listen 0.0.0.0:3259` opens one iSCSI address for every volume, so that an initiator needs no
+new address after a failover. Configure the initiator with this address instead of the one of a replica. The portal
+answers its login with "target moved temporarily" and the address of the volume's primary, and the initiator logs in
+there: no I/O passes through blockmaster. When that session ends, the initiator logs in at the portal again and is sent
+to the primary of that time. open-iscsi and libiscsi (QEMU's `iscsi://`) do so without a setting. The Helm chart opens it
+with `blockmaster.iscsiPortalPort`.
+- Take a port that no target on that host uses. The targets that the launcher generates take 3260 and up on each node.
+- The volume id has to be what follows the last colon of the target name, as in every name that blockmaster renders.
+- The targets have to listen on addresses that the initiators and blockmaster reach.
+- While a volume has no primary, or the primary takes no connection from blockmaster, the login gets "service
+  unavailable" and the initiator comes again.
+- The portal asks for no secret: whoever reaches it and knows the name of a volume learns the address of its primary.
+  The target there asks for CHAP. Discovery is not served.
+- While blockmaster is down no login is sent on. Open sessions stay.
 
 ## A volume waiting for blockmaster
 

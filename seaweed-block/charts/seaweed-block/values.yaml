@@ -35,6 +35,12 @@ blockmaster:
   failbackRuntimeRPC: false
   frontendPublicationRuntimeHTTP: false
   frontendPublicationRuntimePort: 9334
+  # One iSCSI address for every volume, on blockmaster's node: for hosts that
+  # attach volumes themselves, such as hypervisors. It leads them to the
+  # primary of that time (docs/operator-guide.md, "iSCSI portal"). 0 opens
+  # none. Take 3259: the volumes' ports start at ports.iscsiBase. It requires
+  # network.externalISCSI.
+  iscsiPortalPort: 0
   authorityStore: /var/lib/sw-block/authority
   lifecycleStore: /var/lib/sw-block/lifecycle
   durableRoot: /var/lib/sw-block
