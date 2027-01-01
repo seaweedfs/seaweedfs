@@ -144,7 +144,7 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 			// stored the last of the data. Clients take the full offset for a
 			// finished upload, so make the file before telling them.
 			if session.Offset == session.Size && session.Concat == "" {
-				if !fs.lockTusUpload(uploadID) {
+				if !fs.lockFinishedTusUpload(ctx, uploadID) {
 					http.Error(w, "Upload is locked by another request", http.StatusLocked)
 					return
 				}
@@ -186,6 +186,21 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 func (fs *FilerServer) lockTusUpload(uploadID string) bool {
 	_, loaded := fs.tusActiveUploads.LoadOrStore(uploadID, struct{}{})
 	return !loaded
+}
+
+// lockFinishedTusUpload waits for a PATCH that is making the file. Its session
+// is gone afterwards, and a client that is then told 404 uploads everything again.
+func (fs *FilerServer) lockFinishedTusUpload(ctx context.Context, uploadID string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for !fs.lockTusUpload(uploadID) {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	return true
 }
 
 func (fs *FilerServer) unlockTusUpload(uploadID string) {

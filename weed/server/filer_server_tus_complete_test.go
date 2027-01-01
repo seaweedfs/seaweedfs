@@ -185,6 +185,36 @@ func TestFilerServer_tusHeadHandler_KeepsLaterFile(t *testing.T) {
 	}
 }
 
+// A HEAD sent while the last PATCH makes the file waits for it. The session is
+// gone then, and 404 would make the client upload everything again.
+func TestFilerServer_tusHeadHandler_WaitsForCompletion(t *testing.T) {
+	fs, store := newTusTestServer(t, nil)
+	targetPath := "/docs/slow.bin"
+	seedTusSession(t, fs, store, TusSession{ID: tusTestUploadID, TargetPath: targetPath, Size: 12})
+	seedTusChunk(t, fs, store, tusTestUploadID, 0, 12, "3,01637037d6")
+	session, err := fs.getTusSession(context.Background(), tusTestUploadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fs.lockTusUpload(tusTestUploadID)
+	completed := make(chan error, 1)
+	time.AfterFunc(200*time.Millisecond, func() {
+		defer fs.unlockTusUpload(tusTestUploadID)
+		completed <- fs.completeTusUpload(context.Background(), session)
+	})
+	rec := httptest.NewRecorder()
+	fs.tusHandler(rec, tusRequest(http.MethodHead, "/.tus/.uploads/"+tusTestUploadID, map[string]string{
+		"Authorization": "Bearer " + signFilerToken(t, tusTestReadKey, nil, nil),
+	}, ""))
+	if err := <-completed; err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK || rec.Header().Get("Upload-Offset") != "12" {
+		t.Errorf("HEAD = %d, Upload-Offset %q, want 200 and 12", rec.Code, rec.Header().Get("Upload-Offset"))
+	}
+}
+
 // TestFilerServer_completeTusUpload_GapRejected verifies records that do not
 // cover the full size still fail completion.
 func TestFilerServer_completeTusUpload_GapRejected(t *testing.T) {
