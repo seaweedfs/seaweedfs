@@ -132,12 +132,6 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Check conditional headers
-	if errCode := s3a.checkConditionalHeaders(r, bucket, object); errCode != s3err.ErrNone {
-		s3err.WriteErrorResponse(w, r, errCode)
-		return
-	}
-
 	if errCode := s3a.checkVersionFileWrite(bucket, object, "PutObjectHandler"); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -158,6 +152,15 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
+	}
+
+	if errCode := s3a.checkConditionalHeaders(r, bucket, object); errCode != s3err.ErrNone {
+		// The answer tells what is stored now, so the policy is asked about that, too.
+		if code := s3a.recheckTagConditionedPolicyWithLookup(r, bucket, object, "", string(s3_constants.ACTION_WRITE), "PutObjectHandler"); code != s3err.ErrNone {
+			errCode = code
+		}
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
 	}
 
 	if errCode := ValidateRequestEncryption(r.Header); errCode != s3err.ErrNone {
