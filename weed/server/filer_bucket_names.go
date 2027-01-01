@@ -21,6 +21,15 @@ import (
 // bucketNameTimeout is enough for the masters to elect another leader.
 const bucketNameTimeout = 10 * time.Second
 
+// unusedBucketNameAge is longer than making a bucket takes, or deleting the
+// collection of one.
+const unusedBucketNameAge = time.Minute
+
+type claimedBucketName struct {
+	name *master_pb.BucketName
+	at   time.Time
+}
+
 // askBucketNames asks until the leader answers. A master of an earlier version
 // keeps no bucket names, so all are free.
 func (fs *FilerServer) askBucketNames(ctx context.Context, ask func(context.Context, master_pb.SeaweedClient) error) error {
@@ -54,6 +63,11 @@ func (fs *FilerServer) claimBucketNames(ctx context.Context, buckets ...string) 
 		names = resp.GetNames()
 		return err
 	})
+	for _, name := range names {
+		if name.FilerGroup == fs.option.FilerGroup {
+			fs.claimedBucketNames.Store(name.Bucket, claimedBucketName{name: name, at: time.Now()})
+		}
+	}
 	return names, err
 }
 
@@ -95,6 +109,9 @@ func (fs *FilerServer) keepBucketNames(ctx context.Context) {
 		if err := fs.claimNamesOfBuckets(ctx, reported); err != nil && ctx.Err() == nil {
 			glog.V(1).Infof("claim the names of the buckets: %v", err)
 		}
+		if err := fs.releaseUnusedBucketNames(ctx, time.Now().Add(-unusedBucketNameAge)); err != nil && ctx.Err() == nil {
+			glog.V(1).Infof("release the names without a bucket: %v", err)
+		}
 		select {
 		case <-ctx.Done():
 		case <-time.After(time.Minute):
@@ -133,9 +150,6 @@ func (fs *FilerServer) claimNamesOfBuckets(ctx context.Context, reported map[str
 				return err
 			}
 			names = append(names, claimed...)
-			if err = fs.releaseDeletedBuckets(ctx, claimed); err != nil {
-				return err
-			}
 		}
 		for _, name := range names {
 			if name.FilerGroup != fs.option.FilerGroup && reported[name.Bucket] != name.FilerGroup {
@@ -147,26 +161,48 @@ func (fs *FilerServer) claimNamesOfBuckets(ctx context.Context, reported map[str
 	return nil
 }
 
-// releaseDeletedBuckets gives back names of buckets that were deleted after they
-// were listed, when there was no name to release yet.
-func (fs *FilerServer) releaseDeletedBuckets(ctx context.Context, claimed []*master_pb.BucketName) error {
-	var gone []*master_pb.BucketName
-	for _, name := range claimed {
-		_, err := fs.filer.FindEntry(ctx, util.FullPath(fs.filer.DirBucketsPath).Child(name.Bucket))
-		if errors.Is(err, filer_pb.ErrNotFound) && name.FilerGroup == fs.option.FilerGroup {
-			gone = append(gone, name)
+// releaseUnusedBucketNames gives back names claimed before a time that have no
+// bucket: it could not be stored, or was deleted while its name was claimed. A
+// name claimed again since then has another version and stays.
+func (fs *FilerServer) releaseUnusedBucketNames(ctx context.Context, before time.Time) (err error) {
+	var unused []*master_pb.BucketName
+	fs.claimedBucketNames.Range(func(bucket, value any) bool {
+		claimed := value.(claimedBucketName)
+		if claimed.at.After(before) {
+			return true
+		}
+		_, findErr := fs.filer.FindEntry(ctx, util.FullPath(fs.filer.DirBucketsPath).Child(claimed.name.Bucket))
+		switch {
+		case findErr == nil:
+			fs.claimedBucketNames.CompareAndDelete(bucket, value)
+		case errors.Is(findErr, filer_pb.ErrNotFound):
+			unused = append(unused, claimed.name)
+		default:
+			err = findErr
+		}
+		return ctx.Err() == nil
+	})
+	if len(unused) == 0 {
+		return err
+	}
+	if err := fs.releaseBucketNames(ctx, unused); err != nil {
+		return err
+	}
+	for _, name := range unused {
+		if value, found := fs.claimedBucketNames.Load(name.Bucket); found && value.(claimedBucketName).name == name {
+			fs.claimedBucketNames.CompareAndDelete(name.Bucket, value)
 		}
 	}
-	if len(gone) == 0 {
-		return nil
-	}
-	return fs.releaseBucketNames(ctx, gone)
+	return err
 }
 
 func (fs *FilerServer) holdBucketName(ctx context.Context, bucket string) (release func(context.Context)) {
 	held, err := fs.listBucketNames(ctx, bucket)
 	if err != nil {
 		glog.Warningf("look up the name of bucket %s before its deletion, it stays with filer group %q: %v", bucket, fs.option.FilerGroup, err)
+	}
+	if len(held) > 0 {
+		fs.claimedBucketNames.Delete(bucket) // it is up to the deletion now
 	}
 	return func(ctx context.Context) {
 		if len(held) == 0 || held[0].FilerGroup != fs.option.FilerGroup {
