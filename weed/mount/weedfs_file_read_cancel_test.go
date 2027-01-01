@@ -108,3 +108,46 @@ func TestReadFailureWithoutInterruptReturnsEIO(t *testing.T) {
 		t.Fatal("failed read never returned")
 	}
 }
+
+// A copy reads a source that is only on the remote through the same download.
+func TestCopyInterruptedInRemoteDownloadReturnsEINTR(t *testing.T) {
+	endInterrupted(t, 0)
+	fake := &remoteReadFiler{stalled: true, started: make(chan struct{})}
+	wfs := newInvalidateTestWFS(t)
+	wfs.copyBufferPool.New = func() any { return make([]byte, 1024) }
+	startFakeFiler(t, wfs, fake)
+
+	wfs.inodeToPath.MarkChildrenCached(util.FullPath("/"))
+	open := func(name string, remote *filer_pb.RemoteEntry) uint64 {
+		inode := wfs.inodeToPath.Lookup(util.FullPath("/"+name), time.Now().Unix(), false, false, 0, false)
+		fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{
+			Name:        name,
+			Attributes:  &filer_pb.FuseAttributes{FileSize: uint64(remote.GetRemoteSize()), Inode: inode},
+			RemoteEntry: remote,
+		}, 0, 0)
+		return uint64(fh.fh)
+	}
+	in := &fuse.CopyFileRangeIn{FhIn: open("src", &filer_pb.RemoteEntry{RemoteSize: 4096}), FhOut: open("dst", nil), Len: 4096}
+
+	cancel := make(chan struct{})
+	done := make(chan fuse.Status, 1)
+	go func() {
+		_, code := wfs.CopyFileRange(cancel, in)
+		done <- code
+	}()
+	select {
+	case <-fake.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("copy never reached the filer")
+	}
+	close(cancel)
+
+	select {
+	case code := <-done:
+		if code != fuse.EINTR {
+			t.Fatalf("interrupted copy returned %v, want EINTR", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("copy still blocked after the FUSE request was interrupted")
+	}
+}

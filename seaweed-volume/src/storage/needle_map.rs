@@ -28,6 +28,7 @@ use redb::{
 };
 
 use crate::storage::idx;
+use crate::storage::io_error::is_full_disk;
 use crate::storage::needle::needle::get_actual_size;
 use crate::storage::types::*;
 
@@ -379,6 +380,10 @@ impl CompactNeedleMap {
             if let Err(te) = idx_file.truncate_to(self.idx_file_offset) {
                 self.idx_torn = true;
                 tracing::warn!("failed to trim torn .idx row: {}", te);
+                if is_full_disk(&e) {
+                    // That error says that the index is as it was.
+                    return Err(io::Error::other(e));
+                }
             }
             return Err(e);
         }
@@ -1263,6 +1268,10 @@ impl RedbNeedleMap {
             if let Err(te) = idx_file.truncate_to(self.idx_file_offset) {
                 self.idx_torn = true;
                 tracing::warn!("failed to trim torn .idx row: {}", te);
+                if is_full_disk(&e) {
+                    // That error says that the index is as it was.
+                    return Err(io::Error::other(e));
+                }
             }
             return Err(e);
         }

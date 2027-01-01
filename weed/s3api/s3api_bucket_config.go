@@ -62,7 +62,6 @@ type BucketConfig struct {
 	Tags                       map[string]string              // parsed from entry content
 	Encryption                 *s3_pb.EncryptionConfiguration // parsed from entry content
 	DeclaredEncryption         *s3_pb.EncryptionConfiguration // declared by a table bucket's record
-	KMSKeyCache                *BucketKMSCache                // Per-bucket KMS key cache for SSE-KMS operations
 	LastModified               time.Time
 	PublicAccessBlock          *PublicAccessBlockConfiguration
 	// NotificationXML is the stored notification configuration as served by
@@ -263,7 +262,7 @@ func (s3a *S3ApiServer) getBucketConfig(bucket string) (*BucketConfig, s3err.Err
 	// Try to get from filer
 	var c *bucketCopy
 	var config *BucketConfig
-	backfill := false
+	backfill := s3a.bucketPolicyIAMManager() != nil
 	err := s3a.loadBucket(bucket, func(newest *bucketCopy) {
 		c = newest
 		if c == nil {
@@ -271,7 +270,7 @@ func (s3a *S3ApiServer) getBucketConfig(bucket string) (*BucketConfig, s3err.Err
 			return
 		}
 		config = s3a.newBucketConfigFromEntry(bucket, c.entry)
-		if backfill = config.BucketPolicy != nil && s3a.bucketPolicyIAMManager() != nil; !backfill {
+		if !backfill {
 			s3a.bucketConfigCache.Set(bucket, config)
 		}
 	})
@@ -291,7 +290,10 @@ func (s3a *S3ApiServer) getBucketConfig(bucket string) (*BucketConfig, s3err.Err
 	// evaluating the mirror, so the backfill has to land first - a one-time
 	// cost on the load that discovers the policy.
 	if backfill {
-		s3a.ensureBucketPolicyInIAM(bucket, c)
+		if !s3a.ensureBucketPolicyInIAM(bucket, c) && config.BucketPolicy == nil {
+			// The policy of a former bucket may be left. The next request tries again.
+			return config, s3err.ErrNone
+		}
 		config = s3a.cacheBackfilledBucketConfig(bucket, c, config)
 	}
 
@@ -739,6 +741,29 @@ func (s3a *S3ApiServer) isObjectLockEnabled(bucket string) (bool, error) {
 	}
 
 	return config.ObjectLockConfig != nil, nil
+}
+
+// isObjectLockEnabledOnFiler is isObjectLockEnabled for a caller that removes or
+// replaces data for good. The cache learns of changes from events, which can be
+// far behind, so the filer has to confirm that the bucket has no Object Lock.
+func (s3a *S3ApiServer) isObjectLockEnabledOnFiler(bucket string) (bool, error) {
+	enabled, err := s3a.isObjectLockEnabled(bucket)
+	if enabled || err != nil {
+		return enabled, err
+	}
+	s3a.bucketCopies.init()
+	if _, ok := s3a.bucketCopies.unlocked.Get(bucket); ok { // Contains counts expired ones, too
+		return false, nil
+	}
+	entry, err := s3a.readBucketEntry(bucket)
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return false, fmt.Errorf("read bucket %s: %w", bucket, err)
+	}
+	if _, enabled = LoadObjectLockConfigurationFromExtended(entry); !enabled {
+		s3a.bucketCopies.unlocked.Add(bucket, struct{}{})
+		return false, nil
+	}
+	return true, s3a.loadBucket(bucket, nil)
 }
 
 // getVersioningState returns the detailed versioning state for a bucket

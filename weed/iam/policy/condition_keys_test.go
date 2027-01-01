@@ -193,6 +193,8 @@ func TestCopySourceHeaderCanRefuseACopy(t *testing.T) {
 		{"Deny", "Null", "true", "src/x", false},
 		{"Allow", "StringLike", "*/src/public/*", "other/src/public/x", true},
 		{"Allow", "StringLike", "*/src/public/*", "/src/public/x", false},
+		{"Allow", "StringEquals", "src/x?versionId=v", "src/x%3FversionId=v", false},
+		{"Allow", "StringEquals", "src/x?versionId=v", "src/x?versionId=v", true},
 		{"Allow", "StringNotLike", "*versionId=*", "src/x?versionId=v", false},
 		{"Allow", "StringNotLike", "*versionId=*", "src/x", true},
 		{"Allow", "StringNotLike", "src/secret/*", "/src/secret/x", false},
@@ -208,6 +210,14 @@ func TestCopySourceHeaderCanRefuseACopy(t *testing.T) {
 		evalCtx := &EvaluationContext{Action: "s3:PutObject", Resource: "arn:aws:s3:::b/key", RequestContext: requestContext}
 		if got := NewPolicyEngine().statementMatches(statement, evalCtx); got != c.want {
 			t.Errorf("%s %s %s, a copy of %s: %v, want %v", c.effect, c.operator, c.pattern, c.source, got, c.want)
+		}
+		// beside a null, the pattern is read in the same way, if the null does not decide
+		if c.operator == "Null" || policy_engine.UnusableValueDecides(c.operator, c.effect == "Deny") {
+			continue
+		}
+		statement.Condition[c.operator][policy_engine.CopySourceKey] = []interface{}{nil, c.pattern}
+		if got := NewPolicyEngine().statementMatches(statement, evalCtx); got != c.want {
+			t.Errorf("%s %s [null, %s], a copy of %s: %v, want %v", c.effect, c.operator, c.pattern, c.source, got, c.want)
 		}
 	}
 }
