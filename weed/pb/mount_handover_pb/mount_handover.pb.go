@@ -349,7 +349,9 @@ type Identity struct {
 	MetaResumeIsStreamPosition bool `protobuf:"varint,9,opt,name=meta_resume_is_stream_position,json=metaResumeIsStreamPosition,proto3" json:"meta_resume_is_stream_position,omitempty"`
 	// the access ACL set for the mount's root, as the last chmod left it; the
 	// root's permission bits go with it. Empty if there is none.
-	RootAcl       []byte `protobuf:"bytes,10,opt,name=root_acl,json=rootAcl,proto3" json:"root_acl,omitempty"`
+	RootAcl []byte `protobuf:"bytes,10,opt,name=root_acl,json=rootAcl,proto3" json:"root_acl,omitempty"`
+	// the last round of renewals of its routed locks: the next one is later
+	PosixRound    int64 `protobuf:"varint,11,opt,name=posix_round,json=posixRound,proto3" json:"posix_round,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -452,6 +454,13 @@ func (x *Identity) GetRootAcl() []byte {
 		return x.RootAcl
 	}
 	return nil
+}
+
+func (x *Identity) GetPosixRound() int64 {
+	if x != nil {
+		return x.PosixRound
+	}
+	return 0
 }
 
 type Inode struct {
@@ -1988,7 +1997,7 @@ const file_mount_handover_proto_rawDesc = "" +
 	"removedDir\x12F\n" +
 	"\rcontent_error\x18\x0f \x01(\v2\x1f.mount_handover_pb.ContentErrorH\x00R\fcontentError\x12*\n" +
 	"\x03end\x18d \x01(\v2\x16.mount_handover_pb.EndH\x00R\x03endB\x06\n" +
-	"\x04body\"\xeb\x02\n" +
+	"\x04body\"\x8c\x03\n" +
 	"\bIdentity\x12\x1d\n" +
 	"\n" +
 	"mount_root\x18\x01 \x01(\tR\tmountRoot\x12\x1c\n" +
@@ -2002,7 +2011,9 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\tnfs_owner\x18\b \x01(\rR\bnfsOwner\x12B\n" +
 	"\x1emeta_resume_is_stream_position\x18\t \x01(\bR\x1ametaResumeIsStreamPosition\x12\x19\n" +
 	"\broot_acl\x18\n" +
-	" \x01(\fR\arootAcl\"\xeb\x01\n" +
+	" \x01(\fR\arootAcl\x12\x1f\n" +
+	"\vposix_round\x18\v \x01(\x03R\n" +
+	"posixRound\"\xeb\x01\n" +
 	"\x05Inode\x12\x14\n" +
 	"\x05inode\x18\x01 \x01(\x04R\x05inode\x12\x18\n" +
 	"\anlookup\x18\x02 \x01(\x04R\anlookup\x12\x12\n" +

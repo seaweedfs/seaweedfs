@@ -895,3 +895,14 @@ func TestCloseGivesUpAFlockFromAnEarlierRelease(t *testing.T) {
 	b.close(8)
 	wantLocksOn(t, "after the close", fake, b)
 }
+
+// A filer takes a round that is not later for the one before.
+func TestRoundsIncreaseWhenTheClockIsSetBack(t *testing.T) {
+	_, a, _ := openLockTestFile(t)
+	last := time.Now().Add(time.Hour).UnixNano()
+	a.posixRound.Store(last)
+	a.renewPosixLeases()
+	if round := a.posixRound.Load(); round <= last {
+		t.Errorf("round %d after %d", round, last)
+	}
+}

@@ -160,6 +160,7 @@ func populateForHandover(t *testing.T, wfs *WFS) handoverFixture {
 	wfs.importRoutedLock(fx.file, "s3.fuse.lock:/before", posixlock.Range{Start: 5, End: 8, Type: 2, Sid: 777, Owner: 9, Pid: 3})
 	wfs.posixKeys.add(lockHolder{inode: fx.file, owner: 9}, "s3.fuse.lock:/unanswered", uint64(openA))
 	wfs.posixUnsettled.Store(keyOfHolder{lockHolder{inode: fx.file, owner: 9}, "s3.fuse.lock:/unanswered"}, struct{}{})
+	wfs.posixRound.Store(5555)
 
 	// Overlays.
 	wfs.setAtime(fx.file, time.Unix(1700000000, 123))
@@ -334,8 +335,8 @@ func TestHandoverRoundTrip(t *testing.T) {
 		t.Fatalf("routed lock mirror: %v", dst.posixOwn.Snapshot())
 	}
 
-	if _, ok := dst.posixUnsettled.Load(keyOfHolder{lockHolder{inode: fx.file, owner: 9}, "s3.fuse.lock:/unanswered"}); !ok {
-		t.Fatal("the unlock to try again is missing")
+	if _, ok := dst.posixUnsettled.Load(keyOfHolder{lockHolder{inode: fx.file, owner: 9}, "s3.fuse.lock:/unanswered"}); !ok || dst.posixRound.Load() != 5555 {
+		t.Fatalf("the unlock to try again: %v, round %d", ok, dst.posixRound.Load())
 	}
 
 	// Identities.

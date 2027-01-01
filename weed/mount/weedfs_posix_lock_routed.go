@@ -515,7 +515,8 @@ func (wfs *WFS) settlePosixLocks() {
 }
 
 func (wfs *WFS) renewPosixLeases() {
-	wfs.posixRound.Store(time.Now().UnixNano())
+	// Later than the last one, also when the clock was set back.
+	wfs.posixRound.Store(max(wfs.posixRound.Load()+1, time.Now().UnixNano()))
 	held := wfs.posixOwn.Snapshot()
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, posixKeepaliveConcurrency)

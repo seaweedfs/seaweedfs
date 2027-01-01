@@ -60,6 +60,8 @@ message Identity {
     // the access ACL set for the mount's root, as the last chmod left it; the
     // root's permission bits go with it. Empty if there is none.
     bytes root_acl = 10;
+    // the last round of renewals of its routed locks: the next one is later
+    int64 posix_round = 11;
 }
 
 message Inode {
