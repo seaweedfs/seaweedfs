@@ -504,6 +504,8 @@ func startAdminServer(ctx context.Context, options AdminOptions, enableUI bool, 
 		Secure:   cookieSecure, // Set based on actual TLS configuration
 		SameSite: http.SameSiteLaxMode,
 	}
+	// Options.MaxAge alone is only for the browser.
+	store.MaxAge(store.Options.MaxAge)
 
 	// Static files - pre-gzipped and embedded in the binary
 	r.Handle("/static", http.RedirectHandler("/static/", http.StatusMovedPermanently))
