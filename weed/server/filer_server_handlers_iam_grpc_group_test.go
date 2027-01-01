@@ -18,14 +18,19 @@ import (
 type fullSaveStore struct {
 	*memory.MemoryStore
 	policyErr error
-	deleteErr error
 	loadErr   error
 	legacy    []*iam_pb.Group // groups of the legacy file, which only a full load returns
-	afterLoad func()
+	onCall    func(call string)
 	saved     map[string][]string
 }
 
+func (s *fullSaveStore) LoadGroupInlinePolicies(ctx context.Context) (map[string]map[string]policy_engine.PolicyDocument, error) {
+	s.onCall("load policies")
+	return s.MemoryStore.LoadGroupInlinePolicies(ctx)
+}
+
 func (s *fullSaveStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiConfiguration, error) {
+	s.onCall("load")
 	if s.loadErr != nil {
 		return nil, s.loadErr
 	}
@@ -34,17 +39,15 @@ func (s *fullSaveStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiCon
 		return nil, err
 	}
 	config.Groups = append(config.Groups, s.legacy...)
-	if s.afterLoad != nil {
-		s.afterLoad()
-	}
 	return config, nil
 }
 
 func (s *fullSaveStore) SaveConfiguration(ctx context.Context, config *iam_pb.S3ApiConfiguration) error {
+	s.onCall("save")
 	kept := map[string]bool{}
 	for _, g := range config.Groups {
 		kept[g.Name] = true
-		err := s.UpdateGroup(ctx, g)
+		err := s.MemoryStore.UpdateGroup(ctx, g)
 		if errors.Is(err, credential.ErrGroupNotFound) {
 			err = s.CreateGroup(ctx, g)
 		}
@@ -69,14 +72,13 @@ func (s *fullSaveStore) SaveConfiguration(ctx context.Context, config *iam_pb.S3
 	return s.MemoryStore.SaveConfiguration(ctx, config)
 }
 
-func (s *fullSaveStore) DeleteGroup(ctx context.Context, groupName string) error {
-	if s.deleteErr != nil {
-		return s.deleteErr
-	}
-	return s.MemoryStore.DeleteGroup(ctx, groupName)
+func (s *fullSaveStore) UpdateGroup(ctx context.Context, group *iam_pb.Group) error {
+	s.onCall("update group")
+	return s.MemoryStore.UpdateGroup(ctx, group)
 }
 
 func (s *fullSaveStore) DeleteGroupInlinePolicy(ctx context.Context, groupName, policyName string) error {
+	s.onCall("delete policy")
 	if s.policyErr != nil {
 		return s.policyErr
 	}
@@ -95,22 +97,26 @@ func (s *fullSaveStore) inline(t *testing.T, groupName string) []string {
 	return names
 }
 
-// newFullSaveTest returns a store, and a function that saves a configuration with the groups.
-func newFullSaveTest(t *testing.T) (*fullSaveStore, func(groups ...*iam_pb.Group) error) {
+func iamAdminTestContext() context.Context {
+	return ctxWithBearer(string(security.GenJwtForFilerAdmin(security.SigningKey(testIamSigningKey), 60)))
+}
+
+// newFullSaveTest returns a server, its store, and a function that saves a configuration with the
+// groups.
+func newFullSaveTest(t *testing.T) (*IamGrpcServer, *fullSaveStore, func(groups ...*iam_pb.Group) error) {
 	t.Helper()
-	store := &fullSaveStore{MemoryStore: &memory.MemoryStore{}, saved: map[string][]string{}}
+	store := &fullSaveStore{MemoryStore: &memory.MemoryStore{}, onCall: func(string) {}, saved: map[string][]string{}}
 	require.NoError(t, store.Initialize(nil, ""))
 	s := newTestIamGrpcServer(t)
 	s.credentialManager = &credential.CredentialManager{Store: store}
-	ctx := ctxWithBearer(string(security.GenJwtForFilerAdmin(security.SigningKey(testIamSigningKey), 60)))
-	return store, func(groups ...*iam_pb.Group) error {
-		_, err := s.PutConfiguration(ctx, &iam_pb.PutConfigurationRequest{Configuration: &iam_pb.S3ApiConfiguration{Groups: groups}})
+	return s, store, func(groups ...*iam_pb.Group) error {
+		_, err := s.PutConfiguration(iamAdminTestContext(), &iam_pb.PutConfigurationRequest{Configuration: &iam_pb.S3ApiConfiguration{Groups: groups}})
 		return err
 	}
 }
 
 func TestIamGrpc_PutConfigurationNewGroupStartsWithoutInlinePolicies(t *testing.T) {
-	store, put := newFullSaveTest(t)
+	_, store, put := newFullSaveTest(t)
 	devs, ops := &iam_pb.Group{Name: "devs", Members: []string{"alice"}}, &iam_pb.Group{Name: "ops"}
 	require.NoError(t, put(devs, ops))
 	store.addPolicy(t, "devs", "rw")
@@ -130,51 +136,54 @@ func TestIamGrpc_PutConfigurationNewGroupStartsWithoutInlinePolicies(t *testing.
 
 	store.policyErr = nil
 	require.NoError(t, put(devs, ops))
-	require.Empty(t, store.saved["devs"], "the S3 servers are told of the members when they are saved")
+	require.Empty(t, store.saved["devs"], "the S3 servers are told of the group when it is saved")
 	require.Empty(t, store.inline(t, "devs"))
 	require.Equal(t, []string{"rw"}, store.inline(t, "ops"))
-	group, err := store.GetGroup(context.Background(), "devs")
-	require.NoError(t, err)
-	require.Equal(t, []string{"alice"}, group.Members)
 
-	// The filer store drops the spaces around a name.
+	// The filer store drops the spaces around a name, and a save takes a name with a colon.
 	store.addPolicy(t, "eng", "old")
-	require.NoError(t, put(devs, ops, &iam_pb.Group{Name: "eng "}))
-	require.Empty(t, store.inline(t, "eng"))
-
-	// A save still takes a name with a colon, for example from an older backup.
 	store.addPolicy(t, "team:a", "old")
-	require.NoError(t, put(devs, ops, &iam_pb.Group{Name: "team:a"}))
+	require.NoError(t, put(devs, ops, &iam_pb.Group{Name: "eng "}, &iam_pb.Group{Name: "team:a"}))
+	require.Empty(t, store.inline(t, "eng"))
 	require.Empty(t, store.inline(t, "team:a"))
 }
 
-func TestIamGrpc_PutConfigurationKeepsInlinePoliciesOfAGroupThatMayExist(t *testing.T) {
-	devs := &iam_pb.Group{Name: "devs"}
+func TestIamGrpc_PutConfigurationKeepsInlinePoliciesOfALegacyGroup(t *testing.T) {
+	_, store, put := newFullSaveTest(t)
+	store.addPolicy(t, "devs", "rw")
+	store.legacy = []*iam_pb.Group{{Name: "devs"}}
+	require.NoError(t, put(&iam_pb.Group{Name: "devs"}))
+	require.Equal(t, []string{"rw"}, store.inline(t, "devs"))
+}
 
-	t.Run("created by an overlapping save", func(t *testing.T) {
-		store, put := newFullSaveTest(t)
-		store.addPolicy(t, "devs", "old")
-		store.afterLoad = func() {
-			store.afterLoad = nil
-			require.NoError(t, put(devs))
-			require.Empty(t, store.inline(t, "devs"))
-			store.addPolicy(t, "devs", "new")
-			store.addPolicy(t, "devs", "old")
+// The check of which groups are new, the cleanup and the save are one step for the other RPCs
+// that write groups.
+func TestIamGrpc_GroupWritesHoldTheLock(t *testing.T) {
+	s, store, put := newFullSaveTest(t)
+	var calls []string
+	store.onCall = func(call string) {
+		if s.groupMu.TryLock() {
+			s.groupMu.Unlock()
+			t.Errorf("%s without the lock", call)
 		}
-		require.NoError(t, put(devs))
-		require.ElementsMatch(t, []string{"new", "old"}, store.inline(t, "devs"))
-	})
-	t.Run("still in the legacy file", func(t *testing.T) {
-		store, put := newFullSaveTest(t)
-		store.addPolicy(t, "devs", "rw")
-		store.legacy = []*iam_pb.Group{{Name: "devs"}}
-		require.NoError(t, put(devs))
-		require.Equal(t, []string{"rw"}, store.inline(t, "devs"))
-	})
+		calls = append(calls, call)
+	}
+	store.addPolicy(t, "devs", "old")
+	require.NoError(t, put(&iam_pb.Group{Name: "devs", Members: []string{"alice"}}))
+	require.Equal(t, []string{"load policies", "load", "delete policy", "save"}, calls)
+
+	calls = nil
+	ctx := iamAdminTestContext()
+	require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	_, err := s.DeleteUser(ctx, &iam_pb.DeleteUserRequest{Username: "alice"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"update group"}, calls)
+
+	require.True(t, s.groupMu.TryLock(), "the lock is released")
 }
 
 func TestIamGrpc_PutConfigurationWhenStoredGroupsCannotBeRead(t *testing.T) {
-	store, put := newFullSaveTest(t)
+	_, store, put := newFullSaveTest(t)
 	devs, ops := &iam_pb.Group{Name: "devs"}, &iam_pb.Group{Name: "ops"}
 	require.NoError(t, put(ops))
 	store.addPolicy(t, "ops", "rw")
@@ -192,30 +201,4 @@ func TestIamGrpc_PutConfigurationWhenStoredGroupsCannotBeRead(t *testing.T) {
 	_, err = store.GetGroup(context.Background(), "eng")
 	require.NoError(t, err)
 	require.Equal(t, []string{"rw"}, store.inline(t, "ops"))
-}
-
-func TestIamGrpc_PutConfigurationReportsAGroupThatStaysUncleared(t *testing.T) {
-	store, put := newFullSaveTest(t)
-	devs := &iam_pb.Group{Name: "devs", Members: []string{"alice"}}
-	store.addPolicy(t, "devs", "old")
-	store.policyErr, store.deleteErr = errors.New("write refused"), errors.New("delete refused")
-
-	err := put(devs)
-	require.ErrorIs(t, err, store.policyErr)
-	require.ErrorIs(t, err, store.deleteErr)
-	require.ErrorContains(t, err, "delete group devs before the name is used")
-
-	// Deleting the group, as the error says, lets the next save finish.
-	store.policyErr, store.deleteErr = nil, nil
-	require.NoError(t, put())
-	require.NoError(t, put(devs))
-	require.Empty(t, store.inline(t, "devs"))
-
-	// A group that is gone already needs no further cleanup.
-	require.NoError(t, put())
-	store.addPolicy(t, "devs", "old")
-	store.policyErr, store.deleteErr = errors.New("write refused"), credential.ErrGroupNotFound
-	err = put(devs)
-	require.ErrorIs(t, err, store.policyErr)
-	require.NotErrorIs(t, err, store.deleteErr)
 }
