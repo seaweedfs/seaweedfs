@@ -206,6 +206,7 @@ func TestVolumeCheckDiskSyncsDeletionsToEveryReplica(t *testing.T) {
 		undeletable uint64   // on the first replica
 	}{
 		"the first two are skipped": {held: [][]uint64{{1, 2, 3, 4, 5}, {1, 2, 3, 4, 6}, {1, 2, 3, 4, 6}}, deleted: []uint64{6}},
+		"one delete fails":          {held: [][]uint64{{1, 2, 3, 4, 5, 6}, {1, 2, 3, 4, 5, 6}, {1, 2, 3, 4, 5, 6}}, deleted: []uint64{5, 6}, undeletable: 6},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var replicas []*storage.Volume

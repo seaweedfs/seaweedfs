@@ -807,17 +807,20 @@ func (vcd *volumeCheckDisk) doVolumeCheckDisk(minuend, subtrahend *needle_map.Me
 			pb.NewServerAddressFromDataNode(target.location.dataNode),
 			vcd.grpcDialOption(), fidList, false, false)
 
-		// Check for errors in results
+		// one needle that fails does not stop the others from being deleted
 		for _, deleteResult := range deleteResults {
 			if deleteResult.Error != "" && deleteResult.Error != "not found" {
-				return hasChanges, fmt.Errorf("delete file %s: %v", deleteResult.FileId, deleteResult.Error)
+				if err == nil {
+					err = fmt.Errorf("delete file %s: %v", deleteResult.FileId, deleteResult.Error)
+				}
+				continue
 			}
 			if deleteResult.Status == http.StatusAccepted && deleteResult.Size > 0 {
 				hasChanges = true
 			}
 		}
 	}
-	return hasChanges, nil
+	return hasChanges, err
 }
 
 func (vcd *volumeCheckDisk) readSourceNeedleBlob(sourceVolumeServer pb.ServerAddress, volumeId uint32, needleValue needle_map.NeedleValue) (needleBlob []byte, err error) {
