@@ -510,9 +510,8 @@ const vectorPolicyKey = s3tables.ExtendedKeyVectorPolicy
 // 404 the same way the catalog maps a missing resource policy.
 var errNoVectorPolicy = errors.New("vector bucket policy not found")
 
-// validateVectorPolicy rejects a document the evaluator cannot honor: the
-// shared Statement shape has no negated fields, so a rule relying on one would
-// silently lose its exclusion; a condition on a key the vector evaluation does
+// validateVectorPolicy rejects a document the evaluator cannot honor: a
+// negated field is not supported; a condition on a key the vector evaluation does
 // not supply, or with an operator it does not know, never matches; and a rule
 // naming another service is a dead rule the writer believes is enforced. The
 // document must decode into the same typed form the evaluator uses.
@@ -551,6 +550,9 @@ func validateVectorPolicy(raw string) error {
 		return fmt.Errorf("invalid policy document: %w", err)
 	}
 	for _, stmt := range typed.Statement {
+		if err := stmt.CheckApplies(); err != nil {
+			return err
+		}
 		if stmt.SplitCondition() {
 			return fmt.Errorf("invalid policy document: a statement's Condition must be under one key")
 		}

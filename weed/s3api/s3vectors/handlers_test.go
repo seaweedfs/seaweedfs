@@ -815,6 +815,10 @@ func TestValidateVectorPolicy(t *testing.T) {
 	if err := validateVectorPolicy(misspelt); err == nil || !strings.Contains(err.Error(), "Conditions") {
 		t.Fatalf("a misspelt Condition should be rejected, got %v", err)
 	}
+	neverApplies := `{"Version":"2012-10-17","Statement":[{"Effect":"deny","Principal":"*","Action":"s3vectors:GetVectors","Resource":"*"}]}`
+	if err := validateVectorPolicy(neverApplies); err == nil || !strings.Contains(err.Error(), "Effect") {
+		t.Fatalf("an Effect other than Allow or Deny should be rejected, got %v", err)
+	}
 	for _, field := range []string{"NotAction", "NotResource", "NotPrincipal"} {
 		bad := fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","%s":"s3vectors:GetIndex","Action":"s3vectors:PutVectors","Resource":"*"}]}`, field)
 		if err := validateVectorPolicy(bad); err == nil {
