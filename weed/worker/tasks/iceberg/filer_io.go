@@ -232,15 +232,6 @@ func isFilerNotFound(err error) bool {
 	return errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound
 }
 
-// resolveFilerPath returns the filer path that actually holds a referenced
-// file: the verbatim spelling first, then the percent-decoded one. Writers
-// may record a path with escaped segments while the S3 layer decoded the key
-// before storing the object.
-func resolveFilerPath(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, dataPath, icebergPath string) (string, error) {
-	_, fullPath, err := lookupResolvedEntry(ctx, client, bucketName, dataPath, icebergPath)
-	return fullPath, err
-}
-
 // lookupResolvedEntry returns the entry and filer path holding an
 // Iceberg-style reference under the verbatim-first rule.
 func lookupResolvedEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, dataPath, icebergPath string) (*filer_pb.Entry, string, error) {
