@@ -49,12 +49,12 @@ func extractAs(t *testing.T, s3a *S3ApiServer, userPolicy string, members map[st
 // and policies are about that key.
 func TestExtractMemberIsAuthorizedUnderTheStoredKey(t *testing.T) {
 	const allow = `{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/*"}`
-	members := map[string]string{"caf\xff.txt": "new", "caf\xffs/": "", "plain.txt": "new"}
+	members := map[string]string{"name\xff.txt": "new", "name\xffs/": "", "plain.txt": "new"}
 	for _, tc := range []struct {
 		name, userPolicy, bucketPolicy string
 		tags                           map[string][]byte
 	}{
-		{name: "user policy", userPolicy: allow + `,{"Effect":"Deny","Action":"s3:PutObject","Resource":["arn:aws:s3:::b/caf` + "\uFFFD" + `.txt","arn:aws:s3:::b/caf` + "\uFFFD" + `s/"]}`},
+		{name: "user policy", userPolicy: allow + `,{"Effect":"Deny","Action":"s3:PutObject","Resource":["arn:aws:s3:::b/name` + "\uFFFD" + `.txt","arn:aws:s3:::b/name` + "\uFFFD" + `s/"]}`},
 		{name: "tags of the stored objects", userPolicy: allow,
 			bucketPolicy: `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/keep":"true"}}}]}`,
 			tags:         map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "keep": []byte("true")}},
@@ -67,15 +67,15 @@ func TestExtractMemberIsAuthorizedUnderTheStoredKey(t *testing.T) {
 			if tc.bucketPolicy != "" {
 				require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy("b", tc.bucketPolicy))
 			}
-			object := &filer_pb.Entry{Name: "caf\uFFFD.txt", Content: []byte("old"), Attributes: &filer_pb.FuseAttributes{}, Extended: tc.tags}
-			marker := &filer_pb.Entry{Name: "caf\uFFFDs", IsDirectory: true, Content: []byte("old"),
+			object := &filer_pb.Entry{Name: "name\uFFFD.txt", Content: []byte("old"), Attributes: &filer_pb.FuseAttributes{}, Extended: tc.tags}
+			marker := &filer_pb.Entry{Name: "name\uFFFDs", IsDirectory: true, Content: []byte("old"),
 				Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}, Extended: tc.tags}
 			filerImpl.entries["/buckets/b/"+object.Name] = object
 			filerImpl.entries["/buckets/b/"+marker.Name] = marker
 
 			result := extractAs(t, s3a, tc.userPolicy, members, nil)
 
-			require.ElementsMatch(t, []string{"caf\uFFFD.txt: AccessDenied", "caf\uFFFDs: AccessDenied"}, result.Errors)
+			require.ElementsMatch(t, []string{"name\uFFFD.txt: AccessDenied", "name\uFFFDs: AccessDenied"}, result.Errors)
 			require.Equal(t, "old", string(filerImpl.entries["/buckets/b/"+object.Name].Content))
 			require.Equal(t, "old", string(filerImpl.entries["/buckets/b/"+marker.Name].Content))
 			require.NotNil(t, filerImpl.entries["/buckets/b/plain.txt"])

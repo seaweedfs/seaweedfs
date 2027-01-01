@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -801,5 +802,44 @@ func TestS3StoresKey(t *testing.T) {
 		stored, err := client.StoresKey(&remote_pb.RemoteStorageLocation{Name: "test", Bucket: "bucket", Path: path})
 		require.NoError(t, err)
 		require.Equal(t, want, stored, path)
+	}
+}
+
+func TestS3PartSizeHoldsTheWholeFile(t *testing.T) {
+	const gib, tib = 1 << 30, 1 << 40
+	for _, size := range []uint64{0, 1, 8 * gib, 9 * gib, 3 * tib, 5 * tib, 48 * tib, 10000 * 5 * gib} {
+		partSize, err := uploadPartSize(size)
+		require.NoError(t, err, size)
+		require.LessOrEqual(t, partSize, int64(5*gib), size)
+		require.LessOrEqual(t, size, uint64(partSize)*10000, size)
+	}
+	for _, size := range []uint64{10000*5*gib + 1, 1 << 62, math.MaxInt64, math.MaxUint64} {
+		_, err := uploadPartSize(size)
+		require.ErrorIs(t, err, remote_storage.ErrFileTooLarge, size)
+	}
+}
+
+// tooLargeRoundTripper refuses the size of every upload.
+type tooLargeRoundTripper struct{}
+
+func (tooLargeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		_, _ = io.Copy(io.Discard, req.Body)
+		_ = req.Body.Close()
+	}
+	status, body := http.StatusBadRequest, "<Error><Code>EntityTooLarge</Code></Error>"
+	if req.Method == http.MethodPost && req.URL.Query().Has("uploads") {
+		status, body = http.StatusOK, "<InitiateMultipartUploadResult><UploadId>1</UploadId></InitiateMultipartUploadResult>"
+	}
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}, Request: req}, nil
+}
+
+func TestS3WriteFileTooLargeForTheRemote(t *testing.T) {
+	client := newS3ClientWithTransport(t, tooLargeRoundTripper{}, false)
+	loc := &remote_pb.RemoteStorageLocation{Name: "test", Bucket: "bucket", Path: "/a"}
+	for _, size := range []int{1, 9 << 20} {
+		entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileSize: uint64(size)}}
+		_, err := client.WriteFile(loc, entry, bytes.NewReader(make([]byte, size)))
+		require.ErrorIs(t, err, remote_storage.ErrFileTooLarge, size)
 	}
 }

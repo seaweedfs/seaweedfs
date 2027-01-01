@@ -1093,7 +1093,8 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, effect string, ev
 	if principalMap, ok := principal.(map[string]interface{}); ok {
 		// It is for each principal that it names, whatever the type (Federated, AWS,
 		// Service, etc.): a caller is only one of them. A "*" beside another type is for
-		// the callers of its own type, unless every type matches.
+		// the callers of its own type, unless every type matches. A Deny takes the "*" of
+		// AWS as AWS does, for everybody.
 		matchesAll := len(principalMap) > 0
 		for principalType, principalValue := range principalMap {
 			// Get the context key for this principal type
@@ -1104,9 +1105,20 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, effect string, ev
 			if _, ofType := evalCtx.RequestContext[contextKey]; matches && ofType {
 				return true
 			}
+			if effect == "Deny" && principalType == "AWS" && principalHasName(principalValue, "*") {
+				return true
+			}
 			matchesAll = matchesAll && matches
 		}
 		return matchesAll
+	}
+
+	// A list without a type is refused by now. One that is stored denies those it names.
+	if principals, ok := principal.([]interface{}); ok && effect == "Deny" {
+		return slices.ContainsFunc(principals, func(principal interface{}) bool {
+			return e.matchesPrincipal(principal, effect, evalCtx) ||
+				e.matchesPrincipal(map[string]interface{}{"Federated": principal}, effect, evalCtx)
+		})
 	}
 
 	// Unknown principal format

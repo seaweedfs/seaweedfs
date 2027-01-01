@@ -745,6 +745,41 @@ type DeleteObjectsResponse struct {
 	Errors []DeleteError `xml:"Error,omitempty"`
 }
 
+// authorizeBatchDeleteKey authorizes one key of a DeleteObjects body.
+func (s3a *S3ApiServer) authorizeBatchDeleteKey(r *http.Request, identity *Identity, bucket, key, versionId string) s3err.ErrorCode {
+	errCode := s3a.iam.AuthorizeObjectDelete(r, identity, bucket, key, versionId)
+	// Defer to the recheck, mirroring the copy-source fallback: a
+	// tag-conditioned Allow may still grant what phase one denied.
+	if errCode == s3err.ErrAccessDenied {
+		errCode = recheckedErrorCode(errCode, s3a.recheckPolicyForKeyWithLookup(r, http.MethodDelete, bucket, key, versionId, string(s3_constants.ACTION_WRITE), "DeleteMultipleObjectsHandler"))
+	}
+	return errCode
+}
+
+// authorizeBatchDelete authorizes a DeleteObjects request as a whole: the caller
+// may write to the bucket, or delete at least one of the objects. Keys that name
+// no object do not count.
+func (s3a *S3ApiServer) authorizeBatchDelete(r *http.Request, identity *Identity, bucket string, objects []ObjectIdentifier) s3err.ErrorCode {
+	denial := s3a.iam.VerifyActionPermission(r, identity, s3_constants.ACTION_WRITE, bucket, "")
+	if denial == s3err.ErrNone {
+		return s3err.ErrNone
+	}
+	for _, object := range objects {
+		key := s3_constants.NormalizeObjectKey(object.Key)
+		if key == "" || validateDeleteObjectIdentifier(object) != s3err.ErrNone {
+			continue
+		}
+		switch errCode := s3a.authorizeBatchDeleteKey(requestWithIfMatch(r, object.ETag), identity, bucket, key, object.VersionId); errCode {
+		case s3err.ErrNone:
+			return s3err.ErrNone
+		case s3err.ErrAccessDenied:
+		default:
+			denial = errCode // not decided, such as by a filer that does not answer
+		}
+	}
+	return denial
+}
+
 // DeleteMultipleObjectsHandler - Delete multiple objects
 func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *http.Request) {
 
@@ -779,12 +814,39 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 		return
 	}
 
+	// Per-key authorization: keys arrive in the body, so the route Auth middleware
+	// only authenticated. Authorize each key via AuthorizeObjectDelete below.
+	var identity *Identity
+	if id := s3_constants.GetIdentityFromContext(r); id != nil {
+		identity, _ = id.(*Identity)
+	}
+
+	// The keys below each drive their own bounded filer retries, and the client
+	// picks how many keys there are, so the whole batch shares one allowance.
+	r = r.WithContext(withFilerRetryBudget(r.Context(), filerRetryRequestBudget))
+
+	// The answers below tell whether the bucket exists. An anonymous caller only
+	// gets them with a grant on the bucket.
+	if s3a.iam.isEnabled() && (identity == nil || isAnonymousIdentity(identity)) {
+		if errCode := s3a.authorizeBatchDelete(r, identity, bucket, deleteObjects.Objects); errCode != s3err.ErrNone {
+			s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, errCode))
+			return
+		}
+	}
+
 	var deletedObjects []ObjectIdentifier
 	var deleteErrors []DeleteError
 	var auditLog *s3err.AccessLog
 
 	if s3err.Logger != nil {
 		auditLog = s3err.GetAccessLog(r, http.StatusNoContent, s3err.ErrNone)
+	}
+
+	release, errCode := s3a.LimitBucketOnly(r, bucket, s3_constants.ACTION_WRITE)
+	defer release()
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
 	}
 
 	// Get detailed versioning state for proper handling of suspended vs enabled versioning
@@ -801,19 +863,9 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 
 	versioningConfigured := (versioningState != "")
 
-	// Per-key authorization: keys arrive in the body, so the route Auth middleware
-	// only authenticated. Authorize each key via AuthorizeObjectDelete below.
-	var identity *Identity
-	if id := s3_constants.GetIdentityFromContext(r); id != nil {
-		identity, _ = id.(*Identity)
-	}
-
-	// The keys below each drive their own bounded filer retries, and the client
-	// picks how many keys there are, so the whole batch shares one allowance.
-	r = r.WithContext(withFilerRetryBudget(r.Context(), filerRetryRequestBudget))
-
 	outcomes := make([]deleteKeyOutcome, len(deleteObjects.Objects))
 	err = s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		r := objectKeyPolicyRequest(r, r.Method, bucket, "", "")
 		// delete file entries
 		deleteKey := func(object ObjectIdentifier) (outcome deleteKeyOutcome) {
 			if outcome.code = validateDeleteObjectIdentifier(object); outcome.code != s3err.ErrNone {
@@ -839,16 +891,8 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 				return outcome
 			}
 			keyReq := requestWithIfMatch(r, object.ETag)
-			if authErr := s3a.iam.AuthorizeObjectDelete(keyReq, identity, bucket, key, object.VersionId); authErr != s3err.ErrNone {
-				// Defer to the recheck, mirroring the copy-source fallback: a
-				// tag-conditioned Allow may still grant what phase one denied.
-				if authErr == s3err.ErrAccessDenied {
-					authErr = recheckedErrorCode(authErr, s3a.recheckPolicyForKeyWithLookup(keyReq, http.MethodDelete, bucket, key, object.VersionId, string(s3_constants.ACTION_WRITE), "DeleteMultipleObjectsHandler"))
-				}
-				if authErr != s3err.ErrNone {
-					outcome.code = authErr
-					return outcome
-				}
+			if outcome.code = s3a.authorizeBatchDeleteKey(keyReq, identity, bucket, key, object.VersionId); outcome.code != s3err.ErrNone {
+				return outcome
 			}
 			if outcome.code = s3a.checkVersionIdConfigured(bucket, object.VersionId); outcome.code != s3err.ErrNone {
 				return outcome

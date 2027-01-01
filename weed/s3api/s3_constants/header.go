@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/gorilla/mux"
 )
@@ -38,6 +39,10 @@ const (
 // S3 object key limits
 const (
 	MaxS3ObjectKeyLength = 1024
+
+	// MaxBucketNameLength is the default limit of the filer for a name, as a bucket
+	// that was not created through S3 can have more than the 63 bytes of S3.
+	MaxBucketNameLength = 255
 )
 
 // Standard S3 HTTP request constants
@@ -312,13 +317,14 @@ func IsValidBucketName(bucket string) bool {
 }
 
 // IsValidPathSegment reports whether value is safe to use as one filer path
-// component. It intentionally does not enforce any application-specific
-// format; callers can layer stricter checks on top.
+// component, which has to be valid UTF-8 for gRPC. It intentionally does not
+// enforce any application-specific format; callers can layer stricter checks on
+// top.
 func IsValidPathSegment(value string) bool {
 	if value == "" || value == "." || value == ".." {
 		return false
 	}
-	return !strings.ContainsAny(value, "/\\\x00")
+	return !strings.ContainsAny(value, "/\\\x00") && utf8.ValidString(value)
 }
 
 // NormalizeObjectKey normalizes object keys by removing duplicate slashes and converting backslashes.
@@ -437,7 +443,9 @@ type identityHolder struct {
 	identityClaim    atomic.Pointer[string]
 	accessKeyId      atomic.Pointer[string]
 	storedCredential atomic.Pointer[storedCredential]
+	unsignedIdentity atomic.Pointer[unsignedIdentity]
 	credentialExpiry atomic.Int64
+	tokenExpiry      atomic.Int64
 	unsignedBody     atomic.Bool
 }
 
@@ -447,6 +455,13 @@ type identityHolder struct {
 type storedCredential struct {
 	accessKeyId string
 	secretKey   string
+}
+
+// unsignedIdentity is the identity of a request without a key or token, and the entry
+// that its client certificate matched, which is empty for the anonymous identity.
+type unsignedIdentity struct {
+	name        string
+	certificate string
 }
 
 // StoredCredentialFingerprint identifies one credential instance. The key id
@@ -669,6 +684,26 @@ func AccessKeyIdFromContext(ctx context.Context) string {
 	return ""
 }
 
+// RecordUnsignedIdentity stores the identity that a request without a key or token has,
+// and the entry its client certificate matched, so a credential vendor can bind what it
+// mints to them. A no-op without a holder.
+func RecordUnsignedIdentity(ctx context.Context, name, certificate string) {
+	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
+		h.unsignedIdentity.Store(&unsignedIdentity{name: name, certificate: certificate})
+	}
+}
+
+// UnsignedIdentityFromContext returns what RecordUnsignedIdentity stored, or "" for any
+// other request.
+func UnsignedIdentityFromContext(ctx context.Context) (name, certificate string) {
+	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
+		if identity := h.unsignedIdentity.Load(); identity != nil {
+			return identity.name, identity.certificate
+		}
+	}
+	return "", ""
+}
+
 // RecordCredentialExpiration stores when the credential a verifier just
 // matched expires (Unix seconds), so a credential vendor never mints a session
 // that outlives it. A no-op without a holder or without an expiry.
@@ -679,6 +714,23 @@ func RecordCredentialExpiration(ctx context.Context, expiresAtUnix int64) {
 	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
 		h.credentialExpiry.Store(expiresAtUnix)
 	}
+}
+
+// RecordCatalogTokenExpiration stores when the OAuth token of a table catalog
+// that the request came with expires (Unix seconds). A no-op without a holder.
+func RecordCatalogTokenExpiration(ctx context.Context, expiresAtUnix int64) {
+	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
+		h.tokenExpiry.Store(expiresAtUnix)
+	}
+}
+
+// CatalogTokenExpirationFromContext returns what RecordCatalogTokenExpiration
+// stored, or 0 for a request without such a token.
+func CatalogTokenExpirationFromContext(ctx context.Context) int64 {
+	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
+		return h.tokenExpiry.Load()
+	}
+	return 0
 }
 
 // RecordUnsignedBody notes that the request's signature does not cover its body.

@@ -2,6 +2,7 @@ package images
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/gif"
 	"image/jpeg"
@@ -15,12 +16,13 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
-func Resized(ext string, read io.ReadSeeker, width, height int, mode string) (resized io.ReadSeeker, w int, h int) {
+func Resized(ctx context.Context, ext string, read io.ReadSeeker, width, height int, mode string) (resized io.ReadSeeker, w int, h int) {
 	if width == 0 && height == 0 {
 		return read, 0, 0
 	}
-	srcImage, err := decodeImage(read)
+	srcImage, done, err := decodeImage(ctx, read)
 	if err == nil {
+		defer done()
 		bounds := srcImage.Bounds()
 		var dstImage *image.NRGBA
 		if bounds.Dx() > width && width != 0 || bounds.Dy() > height && height != 0 {

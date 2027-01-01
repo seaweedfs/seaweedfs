@@ -126,7 +126,8 @@ the original unit. A disabled-but-retained quota returns a positive
 
 Quota is stored on the bucket's filer entry (positive = enabled, negative =
 disabled but retained, zero = no quota), matching the existing admin REST API
-behavior. When quota is cleared, the bucket's read-only flag is also lifted.
+behavior. When quota is cleared, the bucket's read-only flag is also lifted,
+unless it was set with `fs.configure -readOnly`.
 
 **Authentication** uses the existing S3 SigV4 flow — no new global secret is
 needed. The CloudStack service credential (the `accesskey`/`secretkey` on the

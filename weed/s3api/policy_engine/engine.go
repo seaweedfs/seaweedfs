@@ -382,7 +382,9 @@ func policyVariableLookup(context map[string][]string, claims map[string]interfa
 			// Try prefixed key first (e.g., "ldap:username"), then unprefixed
 			var claimValue interface{}
 			var ok bool
-			if claimValue, ok = claims[variable]; !ok {
+			if CanonicalConditionKey(variable) == LDAPUsernameKey {
+				claimValue, ok = claims[LDAPUsernameKey] // a claim username can be one of OIDC
+			} else if claimValue, ok = claims[variable]; !ok {
 				claimValue, ok = claims[claimName]
 			}
 			if ok {
@@ -481,6 +483,14 @@ type requestTimeKey struct{}
 // when it was admitted.
 func WithRequestTime(ctx context.Context, t time.Time) context.Context {
 	return context.WithValue(ctx, requestTimeKey{}, t)
+}
+
+// RequestTime is the time that r is judged at: now, unless WithRequestTime set another.
+func RequestTime(r *http.Request) time.Time {
+	if t, ok := r.Context().Value(requestTimeKey{}).(time.Time); ok {
+		return t
+	}
+	return time.Now()
 }
 
 type existingObjectTagsKey struct{}
@@ -587,10 +597,7 @@ func RequestVersionId(r *http.Request) string {
 func RequestConditionValues(r *http.Request) map[string][]string {
 	values := make(map[string][]string)
 
-	now := time.Now()
-	if t, ok := r.Context().Value(requestTimeKey{}).(time.Time); ok {
-		now = t
-	}
+	now := RequestTime(r)
 	// AWS condition keys
 	values["aws:SecureTransport"] = []string{fmt.Sprintf("%t", r.TLS != nil)}
 	// Use AWS standard condition key for current time

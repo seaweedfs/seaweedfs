@@ -1830,7 +1830,7 @@ impl CompactionJob {
             }
             Ok::<(), std::convert::Infallible>(())
         });
-        entries.sort_by_key(|(_, offset, _)| *offset);
+        entries.sort_by_key(|(_, offset, _)| offset.to_actual_offset());
         Ok((entries, live))
     }
 }
@@ -16597,6 +16597,29 @@ mod tests {
         // A short write.
         assert!(check(tally(4, 400), none, none, 300).is_err());
         assert!(check(none, tally(2, 300), tally(2, 300), 8).is_err());
+    }
+
+    /// Needles are copied in the order they have in the .dat, also once their
+    /// stored offsets take more than one byte.
+    #[test]
+    fn test_vacuum_copies_in_dat_order() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut v = Volume::new(
+            dir,
+            dir,
+            VolumeId(1),
+            NeedleMapKind::InMemory,
+            &VolumeSpec::default(),
+        )
+        .unwrap();
+        for id in (1..=100).rev() {
+            write_test_needle(&mut v, id, b"data");
+        }
+        let job = v.begin_compact_by_index(0).unwrap().unwrap();
+        let (entries, _) = job.live_entries().unwrap();
+        let ids: Vec<u64> = entries.iter().map(|(id, _, _)| id.0).collect();
+        assert_eq!(ids, (1..=100).rev().collect::<Vec<u64>>());
     }
 
     /// Empty needles before and after one with data stay readable through a

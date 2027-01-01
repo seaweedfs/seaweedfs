@@ -205,3 +205,46 @@ func TestCreationWithoutARemoteClientIsTriedAgainInFull(t *testing.T) {
 	require.NoError(t, process(folderEvent("/buckets", "gold")))
 	require.Nil(t, option.mountOf("/buckets/gold"), "the remote bucket has objects")
 }
+
+// fullBuckets deletes a bucket only when it is empty.
+type fullBuckets struct{ keptBuckets }
+
+func (r fullBuckets) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, error) {
+	return r, nil
+}
+func (r fullBuckets) DeleteBucket(name string) error {
+	if r.objects[name] > 0 {
+		return fmt.Errorf("delete bucket %s: %w", name, remote_storage.ErrBucketNotEmpty)
+	}
+	return r.keptBuckets.DeleteBucket(name)
+}
+
+// A remote bucket that is not empty stays, and the changes of the other buckets go on.
+func TestRemoteBucketThatIsNotEmptyStays(t *testing.T) {
+	gold := &filer_pb.Entry{Name: "gold", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+	silver := &filer_pb.Entry{Name: "silver", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+	for _, tc := range []struct {
+		name    string
+		message *filer_pb.EventNotification
+		mounted bool
+	}{
+		{"deleted", &filer_pb.EventNotification{OldEntry: gold}, false},
+		// its files are renamed in events of their own, from the old mount
+		{"renamed", &filer_pb.EventNotification{OldEntry: gold, NewEntry: silver, NewParentPath: "/buckets"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{
+				"/buckets/gold": {Name: tableStorage, Bucket: "gold", Path: "/"},
+			})
+			remote := fullBuckets{keptBuckets{objects: map[string]int{"gold": 1}}}
+			remote_storage.RemoteStorageClientMakers[tableStorage] = remote
+			require.NoError(t, process(&filer_pb.SubscribeMetadataResponse{Directory: "/buckets", TsNs: 1, EventNotification: tc.message}))
+			require.Equal(t, 1, remote.objects["gold"])
+			require.Equal(t, tc.mounted, option.mountOf("/buckets/gold") != nil)
+			require.Equal(t, tc.mounted, option.mountOf("/buckets/silver") != nil)
+			table, err := filer.UnmarshalRemoteStorageMappings(fake.table)
+			require.NoError(t, err)
+			require.Equal(t, tc.mounted, table.Mappings["/buckets/gold"] != nil)
+		})
+	}
+}
