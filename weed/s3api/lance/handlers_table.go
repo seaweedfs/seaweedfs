@@ -148,7 +148,7 @@ func (s *Server) handleDeclareTable(w http.ResponseWriter, r *http.Request) {
 	if isNotFound(lookupErr) {
 		writable = s.mayWriteNamespace(r, bucket, ns)
 	} else {
-		writable = s.mayUpdateTable(r, bucket, ns, name)
+		writable = s.mayUpdateTable(r, bucket, ns, name, location)
 	}
 	if writable {
 		if err := s.writeMarker(r, location, reservedMarker); err != nil {
@@ -218,7 +218,7 @@ func (s *Server) describeTable(r *http.Request, parts []string, internal bool) (
 	if deregistered {
 		return "", nil, &s3tables.S3TablesError{Type: s3tables.ErrCodeNoSuchTable, Message: "table is deregistered"}
 	}
-	options, err := s.storageOptions(r, bucket, location, !internal, func() bool { return s.mayUpdateTable(r, bucket, ns, name) })
+	options, err := s.storageOptions(r, bucket, location, !internal, func() bool { return s.mayUpdateTable(r, bucket, ns, name, location) })
 	return location, options, err
 }
 
@@ -268,7 +268,7 @@ func (s *Server) handleDescribeTable(w http.ResponseWriter, r *http.Request) {
 	}
 
 	options, err := s.storageOptions(r, bucket, location, wantsCredentials(r, req.VendCredentials), func() bool {
-		return s.mayUpdateTable(r, bucket, ns, name)
+		return s.mayUpdateTable(r, bucket, ns, name, location)
 	})
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, codeInternal, err.Error())
@@ -399,7 +399,7 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 			writeStorageError(w, r, err)
 			return
 		}
-		if err := s.authorizeUpdateTable(r, bucket, ns, name); err != nil {
+		if err := s.authorizeUpdateTable(r, bucket, ns, name, existing.location); err != nil {
 			writeStorageError(w, r, err)
 			return
 		}
@@ -451,7 +451,7 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 			glog.V(1).Infof("lance: could not check %s for %s: %v", deregisteredMarker, location, stateErr)
 		}
 		if deregistered {
-			if err := s.authorizeUpdateTable(r, bucket, ns, name); err != nil {
+			if err := s.authorizeUpdateTable(r, bucket, ns, name, location); err != nil {
 				writeStorageError(w, r, err)
 				return
 			}
@@ -504,7 +504,7 @@ func (s *Server) handleDeregisterTable(w http.ResponseWriter, r *http.Request) {
 		writeStorageError(w, r, err)
 		return
 	}
-	if err := s.authorizeUpdateTable(r, bucket, ns, name); err != nil {
+	if err := s.authorizeUpdateTable(r, bucket, ns, name, table.location); err != nil {
 		writeStorageError(w, r, err)
 		return
 	}

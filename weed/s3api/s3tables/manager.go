@@ -215,16 +215,18 @@ func (m *Manager) AuthorizeCreateTable(ctx context.Context, filerClient FilerCli
 
 // AuthorizeUpdateTable checks that identity may update the table the request
 // describes, without updating anything. Credential vending gates on the same
-// permission a commit needs.
-func (m *Manager) AuthorizeUpdateTable(ctx context.Context, filerClient FilerClient, req *UpdateTableRequest, identity string) error {
+// permission a commit needs. location is where the caller's earlier read of the
+// name put the table's files: a table elsewhere took the name since, and the
+// answer is a conflict.
+func (m *Manager) AuthorizeUpdateTable(ctx context.Context, filerClient FilerClient, req *UpdateTableRequest, location, identity string) error {
 	httpReq, err := newManagerRequest(ctx, "UpdateTable", nil, identity)
 	if err != nil {
 		return err
 	}
 	recorder := httptest.NewRecorder()
-	_, authErr := m.handler.authorizeUpdateTable(recorder, httpReq, filerClient, req, "UpdateTable")
+	target, authErr := m.handler.authorizeUpdateTable(recorder, httpReq, filerClient, req, "UpdateTable")
 	if authErr == nil {
-		return nil
+		return target.metadata.requireLocation(location, target.bucketName, target.namespaceName, target.tableName)
 	}
 	if decoded := decodeS3TablesHTTPResponse(recorder, nil); decoded != nil {
 		return decoded
@@ -257,16 +259,16 @@ func (m *Manager) AuthorizeCreateView(ctx context.Context, filerClient FilerClie
 }
 
 // AuthorizeUpdateView checks that identity may update the view the request
-// describes, without updating anything.
-func (m *Manager) AuthorizeUpdateView(ctx context.Context, filerClient FilerClient, req *UpdateViewRequest, identity string) error {
+// describes, without updating anything. location is as for AuthorizeUpdateTable.
+func (m *Manager) AuthorizeUpdateView(ctx context.Context, filerClient FilerClient, req *UpdateViewRequest, location, identity string) error {
 	httpReq, err := newManagerRequest(ctx, "UpdateView", nil, identity)
 	if err != nil {
 		return err
 	}
 	recorder := httptest.NewRecorder()
-	_, authErr := m.handler.authorizeUpdateView(recorder, httpReq, filerClient, req)
+	target, authErr := m.handler.authorizeUpdateView(recorder, httpReq, filerClient, req)
 	if authErr == nil {
-		return nil
+		return target.metadata.requireLocation(location, target.bucketName, target.namespaceName, target.viewName)
 	}
 	if decoded := decodeS3TablesHTTPResponse(recorder, nil); decoded != nil {
 		return decoded
