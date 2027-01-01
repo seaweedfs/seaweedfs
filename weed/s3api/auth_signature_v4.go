@@ -700,6 +700,7 @@ func calculateAndVerifySignature(secretKey, method, urlPath, queryStr string, ex
 		stringToSign = getStringToSign(canonicalRequest, authInfo.Date, authInfo.Scope)
 		newSignature = getSignature(signingKey, stringToSign)
 		if compareSignatureV4(newSignature, authInfo.Signature) {
+			keepSignedValues(extractedSignedHeaders, trim)
 			return newSignature, s3err.ErrNone
 		}
 	}
@@ -1167,7 +1168,7 @@ func applyPresignedQueryHeaders(r *http.Request) s3err.ErrorCode {
 			return s3err.ErrInvalidRequest
 		}
 	}
-	if !validHeaderValues(headers) {
+	if settleHeaderLines(headers) != "" || !validHeaderValues(headers) {
 		return s3err.ErrInvalidRequest
 	}
 	maps.Copy(r.Header, headers)
@@ -1202,7 +1203,7 @@ func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPres
 		}
 		if isPresigned {
 			// A header repeating a signed query value adds nothing.
-			if values, ok := queryHeaders[name]; ok && slices.Equal(values, slices.Sorted(slices.Values(r.Header[name]))) {
+			if values, ok := queryHeaders[name]; ok && sameHeaderValues(name, values, r.Header[name]) {
 				continue
 			}
 			if _, exempt := presignedSigV4ProtocolHeaders[lower]; exempt {
@@ -1216,6 +1217,16 @@ func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPres
 		return s3err.ErrSignatureDoesNotMatch
 	}
 	return s3err.ErrNone
+}
+
+// sameHeaderValues compares a header with the query values of that name, which are
+// signed in sorted order only. The lines of a list are joined already.
+func sameHeaderValues(name string, queryValues, sent []string) bool {
+	if len(queryValues) > 1 && isListHeader(name) {
+		queryValues = strings.Split(strings.Join(queryValues, ","), ",")
+		sent = strings.Split(strings.Join(sent, ","), ",")
+	}
+	return slices.Equal(slices.Sorted(slices.Values(queryValues)), slices.Sorted(slices.Values(sent)))
 }
 
 // Verify if extracted signed headers are not properly signed.
@@ -1538,7 +1549,7 @@ func getCanonicalHeaders(signedHeaders http.Header, trim func(string) string) st
 			if idx > 0 {
 				buf.WriteByte(',')
 			}
-			buf.WriteString(trim(v))
+			buf.WriteString(canonicalHeaderValue(k, v, trim))
 		}
 		buf.WriteByte('\n')
 	}

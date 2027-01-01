@@ -210,3 +210,15 @@ func TestImplicitUserNameUsesVerifiedIdentity(t *testing.T) {
 	assert.Contains(t, string(body), "AKIATESTFAKEADMIN0001")
 	assert.Contains(t, string(body), "<Status>Active</Status>")
 }
+
+func TestIamManagementRefusesRepeatedHeader(t *testing.T) {
+	server := newAuthzTestServer(t)
+
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/", strings.NewReader("Action=ListUsers&Version=2010-05-08"))
+	require.NoError(t, err)
+	req.Header["X-Amz-Security-Token"] = []string{"one", "two"}
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+}
