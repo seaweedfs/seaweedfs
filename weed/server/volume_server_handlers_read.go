@@ -444,7 +444,10 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 		_, _, _, shouldResize := shouldResizeImages(ext, r)
 		_, _, _, _, shouldCrop := shouldCropImages(ext, r)
 		if shouldResize || shouldCrop {
-			if data, err := util.DecompressData(n.Data); err != nil {
+			if data, err := util.DecompressData(n.Data); errors.Is(err, util.ErrOverSizeLimit) {
+				writeJsonError(w, r, http.StatusRequestEntityTooLarge, err)
+				return
+			} else if err != nil {
 				glog.V(0).Infoln("ungzip error:", err, r.URL.Path)
 			} else {
 				n.Data = data
@@ -456,7 +459,10 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 			w.Header().Set("Content-Encoding", "gzip")
 		} else {
 			// data that does not decompress is served as stored
-			if data, err := util.DecompressData(n.Data); err != nil {
+			if data, err := util.DecompressData(n.Data); errors.Is(err, util.ErrOverSizeLimit) {
+				writeJsonError(w, r, http.StatusRequestEntityTooLarge, err)
+				return
+			} else if err != nil {
 				glog.V(0).Infoln("uncompress error:", err, r.URL.Path)
 			} else {
 				n.Data = data

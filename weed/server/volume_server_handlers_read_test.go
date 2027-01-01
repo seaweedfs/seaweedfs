@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
@@ -886,4 +887,39 @@ func TestGetOrHeadHandlerLocal404Headers(t *testing.T) {
 			t.Errorf("a local-mode server not holding the volume: X-Volume-Not-Local = %q, want %q", got, "true")
 		}
 	})
+}
+
+// Data that expands past what the server holds in memory is refused, and a
+// client that takes gzip gets it as it is stored.
+func TestReadOfDataThatExpandsTooMuch(t *testing.T) {
+	vs := newUploadLimitVolumeServer(0, 0, 0)
+	vs.store = newTraversalTestStore(t.TempDir())
+	t.Cleanup(vs.store.Close)
+	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+	require.NoError(t, err)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+
+	member, err := util.GzipData(make([]byte, 64<<20))
+	require.NoError(t, err)
+	data := bytes.Repeat(member, 33)
+	for _, manifest := range []bool{false, true} {
+		n := &needle.Needle{Id: 1, Cookie: 1, Data: data, Checksum: needle.NewCRC(data)}
+		n.SetIsCompressed()
+		if manifest {
+			n.SetIsChunkManifest()
+		}
+		_, err = vs.store.WriteVolumeNeedle(1, n, true, false)
+		require.NoError(t, err)
+
+		r := httptest.NewRequest(http.MethodGet, "/1,0100000001", nil)
+		w := httptest.NewRecorder()
+		vs.GetOrHeadHandler(w, r)
+		require.Equal(t, http.StatusRequestEntityTooLarge, w.Code, "manifest %v", manifest)
+
+		r.Header.Set("Accept-Encoding", "gzip")
+		w = httptest.NewRecorder()
+		vs.GetOrHeadHandler(w, r)
+		require.Equal(t, http.StatusOK, w.Code, "manifest %v", manifest)
+		require.True(t, bytes.Equal(data, w.Body.Bytes()), "manifest %v", manifest)
+	}
 }
