@@ -363,7 +363,9 @@ func (h *S3TablesHandler) handleListViews(w http.ResponseWriter, r *http.Request
 
 	var views []ViewSummary
 	var paginationToken string
+	targetAbsent := false
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		targetAbsent = false
 		namespacePath := GetNamespacePath(bucketName, namespaceName)
 		bucketPath := GetTableBucketPath(bucketName)
 		var nsMeta namespaceMetadata
@@ -376,9 +378,7 @@ func (h *S3TablesHandler) handleListViews(w http.ResponseWriter, r *http.Request
 			if !errors.Is(err, filer_pb.ErrNotFound) && !errors.Is(err, ErrAttributeNotFound) {
 				return err
 			}
-			if !h.authorizeAbsentTarget(r, &singleClient{client}, "ListViews", bucketName, namespaceName, "", "", nil) {
-				return ErrAccessDenied
-			}
+			targetAbsent = true
 			return filer_pb.ErrNotFound
 		}
 		if err := json.Unmarshal(data, &nsMeta); err != nil {
@@ -386,10 +386,8 @@ func (h *S3TablesHandler) handleListViews(w http.ResponseWriter, r *http.Request
 		}
 
 		auth, err := h.loadAuthContext(r, &singleClient{client}, namespace, bucketPath)
-		if errors.Is(err, filer_pb.ErrNotFound) && !h.authorizeAbsentTarget(r, &singleClient{client}, "ListViews", bucketName, namespaceName, "", "", nil) {
-			return ErrAccessDenied
-		}
 		if err != nil {
+			targetAbsent = errors.Is(err, filer_pb.ErrNotFound)
 			return err
 		}
 		bucketARN := h.generateTableBucketARN(auth.bucketMetadata.OwnerAccountID, bucketName)
@@ -400,6 +398,9 @@ func (h *S3TablesHandler) handleListViews(w http.ResponseWriter, r *http.Request
 		views, paginationToken, err = h.listViewsInNamespace(r, client, bucketName, namespaceName, req.Prefix, req.ContinuationToken, maxViews)
 		return err
 	})
+	if targetAbsent && !h.authorizeAbsentTarget(r, filerClient, "ListViews", bucketName, namespaceName, "", "", nil) {
+		err = ErrAccessDenied
+	}
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			views = []ViewSummary{}

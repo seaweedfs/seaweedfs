@@ -669,9 +669,11 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 
 	var tables []TableSummary
 	var paginationToken string
+	targetAbsent := false
 
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		var err error
+		targetAbsent = false
 		accountID := h.getAccountID(r)
 
 		if len(req.Namespace) > 0 {
@@ -684,7 +686,6 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 			bucketTags := map[string]string{}
 
 			// Fetch namespace metadata and policy
-			targetAbsent := false
 			namespace, err := h.lookupEntry(r.Context(), client, namespacePath)
 			var data []byte
 			if err == nil {
@@ -723,9 +724,6 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 			}
 
 			if targetAbsent {
-				if !h.authorizeAbsentTarget(r, &singleClient{client}, "ListTables", bucketName, namespaceName, "", "", nil) {
-					return ErrAccessDenied
-				}
 				return filer_pb.ErrNotFound
 			}
 
@@ -771,9 +769,7 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 				if !errors.Is(err, filer_pb.ErrNotFound) && !errors.Is(err, ErrAttributeNotFound) {
 					return fmt.Errorf("failed to fetch bucket metadata: %w", err)
 				}
-				if !h.authorizeAbsentTarget(r, &singleClient{client}, "ListTables", bucketName, "", "", "", nil) {
-					return ErrAccessDenied
-				}
+				targetAbsent = true
 				return filer_pb.ErrNotFound
 			}
 			if err := json.Unmarshal(data, &bucketMeta); err != nil {
@@ -814,6 +810,9 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 		return err
 	})
 
+	if targetAbsent && !h.authorizeAbsentTarget(r, filerClient, "ListTables", bucketName, namespaceName, "", "", nil) {
+		err = ErrAccessDenied
+	}
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			// If the bucket or namespace directory is not found, return an empty result

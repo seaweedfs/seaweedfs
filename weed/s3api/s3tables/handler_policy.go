@@ -837,9 +837,6 @@ func (h *S3TablesHandler) handleTagResource(w http.ResponseWriter, r *http.Reque
 			data, err = resourceMetadata(entry, rType)
 		}
 		if err != nil {
-			if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrAttributeNotFound) {
-				return h.absentTagTargetError(r, client, "TagResource", "not authorized to tag resource", req.ResourceARN, rType)
-			}
 			return err
 		}
 
@@ -911,6 +908,9 @@ func (h *S3TablesHandler) handleTagResource(w http.ResponseWriter, r *http.Reque
 		return nil
 	})
 
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		err = h.absentTagTargetError(r, filerClient, "TagResource", "not authorized to tag resource", req.ResourceARN, rType)
+	}
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			errorCode := ErrCodeNoSuchBucket
@@ -1005,9 +1005,6 @@ func (h *S3TablesHandler) handleListTagsForResource(w http.ResponseWriter, r *ht
 			data, err = resourceMetadata(entry, rType)
 		}
 		if err != nil {
-			if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrAttributeNotFound) {
-				return h.absentTagTargetError(r, client, "ListTagsForResource", "not authorized to list tags for resource", req.ResourceARN, rType)
-			}
 			return err
 		}
 
@@ -1075,6 +1072,9 @@ func (h *S3TablesHandler) handleListTagsForResource(w http.ResponseWriter, r *ht
 		return nil
 	})
 
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		err = h.absentTagTargetError(r, filerClient, "ListTagsForResource", "not authorized to list tags for resource", req.ResourceARN, rType)
+	}
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			errorCode := ErrCodeNoSuchBucket
@@ -1137,9 +1137,6 @@ func (h *S3TablesHandler) handleUntagResource(w http.ResponseWriter, r *http.Req
 			data, err = resourceMetadata(entry, rType)
 		}
 		if err != nil {
-			if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrAttributeNotFound) {
-				return h.absentTagTargetError(r, client, "UntagResource", "not authorized to untag resource", req.ResourceARN, rType)
-			}
 			return err
 		}
 
@@ -1209,6 +1206,9 @@ func (h *S3TablesHandler) handleUntagResource(w http.ResponseWriter, r *http.Req
 		return nil
 	})
 
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		err = h.absentTagTargetError(r, filerClient, "UntagResource", "not authorized to untag resource", req.ResourceARN, rType)
+	}
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			errorCode := ErrCodeNoSuchBucket
@@ -1264,15 +1264,16 @@ func (h *S3TablesHandler) handleUntagResource(w http.ResponseWriter, r *http.Req
 
 // absentTagTargetError resolves a tag operation when the resource's catalog
 // metadata did not load: a caller the operation would refuse gets its denial,
-// everyone else the same not-found an absent name gets.
-func (h *S3TablesHandler) absentTagTargetError(r *http.Request, client filer_pb.SeaweedFilerClient, operation, deniedMessage, resourceARN string, rType ResourceType) error {
+// everyone else the same not-found an absent name gets. It runs outside the
+// lookup's filer callback, where a denial would count as a failure of the filer.
+func (h *S3TablesHandler) absentTagTargetError(r *http.Request, filerClient FilerClient, operation, deniedMessage, resourceARN string, rType ResourceType) error {
 	var bucketName, namespace, name string
 	if rType == ResourceTypeTable {
 		bucketName, namespace, name, _ = parseTableFromARN(resourceARN)
 	} else {
 		bucketName, _ = parseBucketNameFromARN(resourceARN)
 	}
-	if !h.authorizeAbsentTarget(r, &singleClient{client}, operation, bucketName, namespace, name, resourceARN, nil) {
+	if !h.authorizeAbsentTarget(r, filerClient, operation, bucketName, namespace, name, resourceARN, nil) {
 		return NewAuthError(operation, h.getAccountID(r), deniedMessage)
 	}
 	return filer_pb.ErrNotFound
@@ -1285,7 +1286,7 @@ func resourceMetadata(entry *filer_pb.Entry, rType ResourceType) ([]byte, error)
 	if rType == ResourceTypeTable {
 		return tableMetadata(entry)
 	}
-	return extendedAttr(entry, ExtendedKeyMetadata)
+	return bucketMetadataAttr(entry)
 }
 
 // resourceBucket returns the bucket of a tagging target whose entry was read
