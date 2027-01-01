@@ -348,6 +348,11 @@ points and are not interchangeable:
   that `roleMapping` names is refused, though, when the mapping does not give it to the
   token.
 
+A rule's `value` is compared with the claim case-sensitively, like `StringLike` in a trust
+policy; `*` and `?` are wildcards. Write it in the spelling the provider puts into the
+token. When a claim differs from a rule only in letter case, the gateway logs a warning,
+once per rule.
+
 Providers defined in the IAM config file are changed there, followed by a restart. The
 IAM API lists them, but refuses to change or delete them.
 
