@@ -2,9 +2,9 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -80,11 +80,9 @@ func TestCheckDownloadLimitLocalReadModeWaitsInsteadOfProxying(t *testing.T) {
 // answer, the read waits here like one of a volume without replicas: this server
 // has the file.
 func TestCheckDownloadLimitWaitsWhenNoReplicaAnswers(t *testing.T) {
-	down := newProxyTestHTTPServer(t, http.NotFoundHandler())
-	down.Close()
 	for name, replicas := range map[string][]*master_pb.Location{
 		"no replica left":   {{Url: "localhost:8080"}},
-		"a replica is down": {{Url: "localhost:8080"}, {Url: strings.TrimPrefix(down.URL, "http://")}},
+		"a replica is down": {{Url: "localhost:8080"}, {Url: fmt.Sprintf("127.0.0.1:%d", refusedPort)}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			vs := newDownloadLimitedServer(t)
