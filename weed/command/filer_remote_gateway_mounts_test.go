@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"strconv"
 	"sync"
 	"testing"
@@ -505,4 +506,46 @@ func TestTableOfTheDeletedBucketDoesNotBringTheNewMount(t *testing.T) {
 	require.NoError(t, process(tableChange(first, first, 31)))
 	require.NoError(t, process(tableChange(first, nil, 32)))
 	require.Equal(t, int64(30), option.mountOf("/buckets/gold").GetMountedAtNs())
+}
+
+// Jobs run side by side, but not those on the two sides of an unmount: what was
+// deleted before it is deleted on the remote, what the unmount purges is not.
+func TestGatewayKeepsTheOrderAroundAnUnmount(t *testing.T) {
+	var mu sync.Mutex
+	var done []int64
+	processor := newWriteBackProcessor(func(resp *filer_pb.SubscribeMetadataResponse) error {
+		for range 100 {
+			runtime.Gosched() // lets the jobs beside it overtake
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		done = append(done, resp.TsNs)
+		return nil
+	}, 0)
+	gold := map[string]*remote_pb.RemoteStorageLocation{"/buckets/gold": {Name: tableStorage, Bucket: "gold", Path: "/"}}
+	admit := admitAroundUnmounts(processor)
+	for i := range int64(50) {
+		require.NoError(t, admit(fileEvent(1+i, "/buckets/gold", strconv.FormatInt(i, 10), true)))
+	}
+	require.NoError(t, admit(mountTableEvent(t, 100, gold, map[string]*remote_pb.RemoteStorageLocation{})))
+	for i := range int64(50) {
+		require.NoError(t, admit(fileEvent(101+i, "/buckets/gold", strconv.FormatInt(i, 10), true)))
+	}
+	processor.Drain()
+	require.Len(t, done, 101)
+	require.Equal(t, int64(100), done[50])
+}
+
+func TestTablesThatEndAMount(t *testing.T) {
+	at := func(bucket string) map[string]*remote_pb.RemoteStorageLocation {
+		return map[string]*remote_pb.RemoteStorageLocation{"/buckets/gold": {Name: tableStorage, Bucket: bucket, Path: "/"}}
+	}
+	both := at("gold")
+	both["/buckets/silver"] = &remote_pb.RemoteStorageLocation{Name: tableStorage, Bucket: "silver", Path: "/"}
+	require.True(t, endsAMount(mountTableEvent(t, 1, both, at("gold"))))
+	require.True(t, endsAMount(mountTableEvent(t, 1, at("gold"), at("other"))))
+	require.True(t, endsAMount(mountTableEvent(t, 1, at("gold"), nil)), "the table is deleted")
+	require.False(t, endsAMount(mountTableEvent(t, 1, at("gold"), both)))
+	require.False(t, endsAMount(mountTableEvent(t, 1, nil, both)))
+	require.False(t, endsAMount(folderEvent("/buckets", "gold")))
 }
