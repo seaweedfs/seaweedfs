@@ -854,12 +854,21 @@ func TestAdvisedCollectionFlagNamesTheCollection(t *testing.T) {
 		"logs":       "-collection=logs",
 		"logs(2024)": "-collection=logs(2024)",
 		"logs(2024":  `-collection='logs\(2024'`,
+		"logs 2024":  `-collection='logs\x202024'`,
+		" logs":      `-collection='\x20logs'`,
+		"logs,2024":  `-collection='logs\x2c2024'`,
+		"logs;2024":  `-collection='logs\x3b2024'`,
+		`o'logs"`:    `-collection='o\x27logs\x22'`,
 	} {
 		flag := collectionFlag(collection)
 		if flag != want {
 			t.Errorf("collection %q: got %s, want %s", collection, flag, want)
 		}
 		_, args, _ := SplitScriptCommand("volume.fsck " + flag)
+		if len(args) != 1 {
+			t.Errorf("%s is %d arguments", flag, len(args))
+			continue
+		}
 		matcher, err := wildcard.CompileCollectionMatcher(strings.TrimPrefix(args[0], "-collection="))
 		if err != nil || !matcher.Names(collection) {
 			t.Errorf("%s does not name collection %q: %v", flag, collection, err)

@@ -785,13 +785,23 @@ func whyNotPurge(collection string, named, inUse, groupMissing bool, metaLogs, r
 	return ""
 }
 
-// collectionFlag is the -collection to type for a collection. A name that would
-// not compile as a regex is escaped, in the quotes that keep the backslash.
+// collectionFlag is the -collection to type for a collection. A name that the
+// shell or the filter would take apart, or that would not compile as a regex, is
+// escaped, in the quotes that keep the backslash.
 func collectionFlag(collection string) string {
-	if matcher, err := wildcard.CompileCollectionMatcher(collection); err == nil && matcher.Names(collection) {
+	const separators = " \t\r\n,;'\""
+	if matcher, err := wildcard.CompileCollectionMatcher(collection); err == nil && matcher.Names(collection) && !strings.ContainsAny(collection, separators) {
 		return "-collection=" + collection
 	}
-	return "-collection='" + regexp.QuoteMeta(collection) + "'"
+	var escaped strings.Builder
+	for _, c := range regexp.QuoteMeta(collection) {
+		if strings.ContainsRune(separators, c) {
+			fmt.Fprintf(&escaped, `\x%02x`, c)
+		} else {
+			escaped.WriteRune(c)
+		}
+	}
+	return "-collection='" + escaped.String() + "'"
 }
 
 // unreadFilerGroup tells whether a collection is of a filer group that was not
