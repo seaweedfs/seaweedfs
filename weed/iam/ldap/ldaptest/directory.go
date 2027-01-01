@@ -11,8 +11,9 @@ import (
 )
 
 // StartDirectory runs a directory that accepts every bind and answers every
-// search with the entry uid=alice, as a loose matching rule does.
-func StartDirectory(t *testing.T) string {
+// search with the entry uid=alice, as a loose matching rule does. onSearch
+// gets the name that the connection of a search is bound as, "" for none.
+func StartDirectory(t *testing.T, onSearch ...func(boundAs string)) string {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { listener.Close() })
@@ -41,6 +42,7 @@ func StartDirectory(t *testing.T) string {
 			return asn1.RawValue{Class: asn1.ClassApplication, Tag: tag, IsCompound: true,
 				Bytes: []byte{0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00}}
 		}
+		boundAs := ""
 		var pending []byte
 		buf := make([]byte, 4096)
 		for {
@@ -57,9 +59,18 @@ func StartDirectory(t *testing.T) string {
 			pending = rest
 			switch request.Op.Tag {
 			case ldap.ApplicationSearchRequest:
+				for _, f := range onSearch {
+					f(boundAs)
+				}
 				reply(request.ID, asn1.RawValue{FullBytes: entry})
 				reply(request.ID, success(ldap.ApplicationSearchResultDone))
 			case ldap.ApplicationBindRequest:
+				var version int
+				var name []byte
+				if rest, err := asn1.Unmarshal(request.Op.Bytes, &version); err == nil {
+					asn1.Unmarshal(rest, &name)
+				}
+				boundAs = string(name)
 				reply(request.ID, success(ldap.ApplicationBindResponse))
 			}
 		}
