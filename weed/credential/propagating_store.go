@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -433,16 +434,17 @@ func (s *PropagatingCredentialStore) PutGroupInlinePolicy(ctx context.Context, g
 // propagateGroup tells the S3 servers of a group whose inline policies have changed: they read
 // those when they get the group. Only with a filer store they see such a change by themselves.
 func (s *PropagatingCredentialStore) propagateGroup(ctx context.Context, groupName string) {
-	group, err := s.CredentialStore.GetGroup(ctx, groupName)
-	if err != nil {
-		// The policies of a deleted group go after it.
-		if !errors.Is(err, ErrGroupNotFound) {
-			glog.Warningf("failed to get group %s after changing its inline policies: %v", groupName, err)
-		}
-		return
-	}
 	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		_, err := client.PutGroup(tx, &iam_pb.PutGroupRequest{Group: group})
+		// Read only now: listing the S3 servers can take a while, and another server may have
+		// changed the group meanwhile.
+		group, err := s.CredentialStore.GetGroup(ctx, groupName)
+		if errors.Is(err, ErrGroupNotFound) {
+			return nil // the policies of a deleted group go after it
+		}
+		if err != nil {
+			return fmt.Errorf("get group %s after changing its inline policies: %w", groupName, err)
+		}
+		_, err = client.PutGroup(tx, &iam_pb.PutGroupRequest{Group: group})
 		return err
 	})
 }

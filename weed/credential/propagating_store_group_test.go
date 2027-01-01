@@ -27,10 +27,11 @@ import (
 type s3Cluster struct {
 	master_pb.UnimplementedSeaweedServer
 	s3_pb.UnimplementedSeaweedS3IamCacheServer
-	address string
-	store   *memory.MemoryStore
-	mu      sync.Mutex
-	told    []string
+	address   string
+	store     *memory.MemoryStore
+	onListing func() // what happens while the S3 servers are listed
+	mu        sync.Mutex
+	told      []string
 }
 
 func (c *s3Cluster) note(what string) {
@@ -51,6 +52,9 @@ func (c *s3Cluster) KeepConnected(stream master_pb.Seaweed_KeepConnectedServer) 
 }
 
 func (c *s3Cluster) ListClusterNodes(context.Context, *master_pb.ListClusterNodesRequest) (*master_pb.ListClusterNodesResponse, error) {
+	if c.onListing != nil {
+		c.onListing()
+	}
 	return &master_pb.ListClusterNodesResponse{ClusterNodes: []*master_pb.ListClusterNodesResponse_ClusterNode{{Address: c.address}}}, nil
 }
 
@@ -58,6 +62,9 @@ func (c *s3Cluster) PutGroup(ctx context.Context, req *iam_pb.PutGroupRequest) (
 	// as the S3 server does
 	policies, err := c.store.ListGroupInlinePolicies(ctx, req.Group.Name)
 	told := req.Group.Name + ":"
+	if req.Group.Disabled {
+		told = req.Group.Name + " (disabled):"
+	}
 	for _, name := range policies {
 		told += " " + name
 	}
@@ -70,10 +77,8 @@ func (c *s3Cluster) RemoveGroup(_ context.Context, req *iam_pb.RemoveGroupReques
 	return &iam_pb.RemoveGroupResponse{}, nil
 }
 
-// An S3 server whose credential store is not a filer learns of the inline policies of a group
-// only when it is told of the group.
-func TestInlinePoliciesOfAGroupReachTheS3Servers(t *testing.T) {
-	ctx := context.Background()
+// startS3Cluster returns the cluster and a store that tells it of changes.
+func startS3Cluster(t *testing.T) (*s3Cluster, *credential.PropagatingCredentialStore) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	_, port, err := net.SplitHostPort(listener.Addr().String())
@@ -89,15 +94,21 @@ func TestInlinePoliciesOfAGroupReachTheS3Servers(t *testing.T) {
 	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
 	masterClient := wdclient.NewMasterClient(dialOption, "", cluster.S3Type, "localhost:0", "", "",
 		*pb.NewServiceDiscoveryFromMap(map[string]pb.ServerAddress{"m": pb.ServerAddress("127.0.0.1:0." + port)}))
-	connecting, stop := context.WithCancel(ctx)
+	connecting, stop := context.WithCancel(context.Background())
 	t.Cleanup(stop)
 	go masterClient.KeepConnectedToMaster(connecting)
-	waiting, cancel := context.WithTimeout(ctx, 20*time.Second)
+	waiting, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	masterClient.WaitUntilConnected(waiting)
 	require.NoError(t, waiting.Err())
+	return servers, credential.NewPropagatingCredentialStore(servers.store, masterClient, dialOption)
+}
 
-	store := credential.NewPropagatingCredentialStore(servers.store, masterClient, dialOption)
+// An S3 server whose credential store is not a filer learns of the inline policies of a group
+// only when it is told of the group.
+func TestInlinePoliciesOfAGroupReachTheS3Servers(t *testing.T) {
+	ctx := context.Background()
+	servers, store := startS3Cluster(t)
 	document := policy_engine.PolicyDocument{Version: "2012-10-17"}
 	require.NoError(t, store.CreateGroup(ctx, &iam_pb.Group{Name: "ops"}))
 	require.NoError(t, store.PutGroupInlinePolicy(ctx, "ops", "read", document))
@@ -108,6 +119,20 @@ func TestInlinePoliciesOfAGroupReachTheS3Servers(t *testing.T) {
 	servers.mu.Lock()
 	defer servers.mu.Unlock()
 	assert.Equal(t, []string{"ops:", "ops: read", "ops:", "ops: write", "ops is gone"}, servers.told)
+}
+
+// Another server disables the group while this one looks for the S3 servers.
+func TestInlinePoliciesOfAGroupDoNotEnableItAgain(t *testing.T) {
+	ctx := context.Background()
+	servers, store := startS3Cluster(t)
+	require.NoError(t, store.CreateGroup(ctx, &iam_pb.Group{Name: "ops"}))
+	servers.onListing = func() {
+		assert.NoError(t, servers.store.UpdateGroup(ctx, &iam_pb.Group{Name: "ops", Disabled: true}))
+	}
+	require.NoError(t, store.PutGroupInlinePolicy(ctx, "ops", "read", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+	servers.mu.Lock()
+	defer servers.mu.Unlock()
+	assert.Equal(t, []string{"ops:", "ops (disabled): read"}, servers.told)
 }
 
 // The IAM API changes the inline policies of a group with its lock held and without a deadline.
