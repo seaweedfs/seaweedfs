@@ -155,8 +155,10 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 	}
 	remoteLocation.IfMatchEtag = entry.Remote.RemoteETag
 
-	// detect storage option
-	so, err := fs.detectStorageOption(ctx, string(lockPath), "", "", 0, "", "", "", "")
+	// The fill serves a read: a rule that makes the objects of this very folder
+	// read-only does not stop it.
+	placementCtx := context.WithValue(ctx, pastQuotaKey{}, strings.TrimSuffix(req.Directory, "/")+"/")
+	so, err := fs.detectStorageOption(placementCtx, string(lockPath), "", "", 0, "", "", "", "")
 	if err != nil {
 		return resp, err
 	}
