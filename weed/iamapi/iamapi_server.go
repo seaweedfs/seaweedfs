@@ -110,12 +110,7 @@ func NewIamApiServerWithStore(router *mux.Router, option *IamServerOption, expli
 		masterClient:    masterClient,
 	}
 
-	// Keep attempting to load configuration from filer now that we have a client
-	go func() {
-		if err := iam.LoadS3ApiConfigurationFromCredentialManager(); err != nil {
-			glog.Warningf("Failed to load IAM config from credential manager after client update: %v", err)
-		}
-	}()
+	go iam.FollowIamConfigChanges(shutdownCtx, &s3Option)
 
 	iamApiServer.registerRouter(router)
 
