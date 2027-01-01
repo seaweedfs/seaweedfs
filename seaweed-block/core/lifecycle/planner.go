@@ -94,7 +94,7 @@ func PlanPlacement(volume VolumeRecord, nodes []NodeRegistration) PlacementPlan 
 		plan.Conflicts = append(plan.Conflicts, PlacementConflict{
 			VolumeID: spec.VolumeID,
 			ServerID: node.ServerID,
-			Reason:   "no matching replica and no pool with enough free capacity",
+			Reason:   fmt.Sprintf("no pool with %d bytes free (the largest has %d)", spec.SizeBytes, largestPoolFree(node.Pools)),
 		})
 	}
 	if len(plan.Candidates) > spec.ReplicationFactor {
@@ -117,6 +117,14 @@ func matchingReplica(volumeID string, replicas []ReplicaInventory) (ReplicaInven
 		}
 	}
 	return ReplicaInventory{}, false
+}
+
+func largestPoolFree(pools []StoragePool) uint64 {
+	var free uint64
+	for _, pool := range pools {
+		free = max(free, pool.FreeBytes)
+	}
+	return free
 }
 
 func firstPoolWithCapacity(sizeBytes uint64, pools []StoragePool) (StoragePool, bool) {

@@ -195,10 +195,16 @@ func (vcd *volumeCheckDisk) checkWritableVolumes(volumeReplicas map[uint32][]*Vo
 		if passes == 2 {
 			passes = 1 // a single pair is already synced until nothing changes
 		}
+		// A pair that failed may be repaired by a later pass: the last one counts.
+		var failed error
 		for pass := 1; pass <= passes; pass++ {
-			if modified := vcd.syncWritableReplicas(slices.Clone(writableReplicas), pass == 1); !modified {
+			var modified bool
+			if modified, failed = vcd.syncWritableReplicas(slices.Clone(writableReplicas), pass == 1); !modified {
 				break
 			}
+		}
+		if failed != nil {
+			vcd.ewg.AddErrorf("%w", failed)
 		}
 	}
 
@@ -206,8 +212,10 @@ func (vcd *volumeCheckDisk) checkWritableVolumes(volumeReplicas map[uint32][]*Vo
 }
 
 // syncWritableReplicas syncs the replicas of a volume, sorted by file count, pair by pair. It returns whether one
-// was modified. Once one was, the file counts no longer tell which pairs may be skipped.
-func (vcd *volumeCheckDisk) syncWritableReplicas(replicas []*VolumeReplica, maySkip bool) (modified bool) {
+// was modified, and the pairs that failed. Once one was modified, the file counts no longer tell which pairs may be
+// skipped.
+func (vcd *volumeCheckDisk) syncWritableReplicas(replicas []*VolumeReplica, maySkip bool) (modified bool, err error) {
+	var errs []error
 	for len(replicas) >= 2 {
 		a, b := replicas[0], replicas[1]
 		if maySkip && !modified {
@@ -225,7 +233,9 @@ func (vcd *volumeCheckDisk) syncWritableReplicas(replicas []*VolumeReplica, mayS
 		synced, err := vcd.syncTwoReplicas(a, b, true)
 		modified = modified || synced
 		if err != nil {
-			vcd.write("failed to sync volumes %d on %s and %s: %v", a.info.Id, a.location.dataNode.Id, b.location.dataNode.Id, err)
+			err = fmt.Errorf("failed to sync volumes %d on %s and %s: %w", a.info.Id, a.location.dataNode.Id, b.location.dataNode.Id, err)
+			vcd.write("%v", err)
+			errs = append(errs, err)
 		} else if synced {
 			vcd.write("synced %s and %s for volume %d", a.location.dataNode.Id, b.location.dataNode.Id, a.info.Id)
 		}
@@ -237,47 +247,38 @@ func (vcd *volumeCheckDisk) syncWritableReplicas(replicas []*VolumeReplica, mayS
 			replicas = replicas[1:]
 		}
 	}
-	return modified
+	return modified, errors.Join(errs...)
 }
 
-// makeVolumeWritable flags a volume as writable, by volume ID.
-func (vcd *volumeCheckDisk) makeVolumeWritable(vid uint32, vr *VolumeReplica) error {
+// makeVolumeWritable flags a volume replica as writable. putBack returns it to the read-only mark it had.
+func (vcd *volumeCheckDisk) makeVolumeWritable(vid uint32, vr *VolumeReplica) (putBack func() error, err error) {
 	if !vcd.applyChanges {
-		return nil
+		return func() error { return nil }, nil
 	}
 
-	err := operation.WithVolumeServerClient(false, pb.NewServerAddressFromDataNode(vr.location.dataNode), vcd.grpcDialOption(), func(volumeServerClient volume_server_pb.VolumeServerClient) error {
-		_, vsErr := volumeServerClient.VolumeMarkWritable(context.Background(), &volume_server_pb.VolumeMarkWritableRequest{
-			VolumeId: vid,
-		})
-		return vsErr
-	})
+	mark, err := volumeServerNeedles{vcd.grpcDialOption()}.makeWritable(&restoreReplica{vinfo: VInfo{
+		server:    pb.NewServerAddressFromDataNode(vr.location.dataNode),
+		canDelete: vr.info.ReadOnlyCanDelete,
+	}}, vid)
+	putBack = func() error {
+		if mark == nil {
+			return nil
+		}
+		if err := mark(); err != nil {
+			return err
+		}
+		vcd.write("volume %d on %s is now read-only", vid, vr.location.dataNode.Id)
+		return nil
+	}
+	if errors.Is(err, errDiskSpaceLow) {
+		return putBack, nil // it has no mark to lift
+	}
 	if err != nil {
-		return err
+		return nil, errors.Join(err, putBack())
 	}
 
 	vcd.write("volume %d on %s is now writable", vid, vr.location.dataNode.Id)
-	return nil
-}
-
-// makeVolumeReadOnly flags a volume as read-only, by volume ID.
-func (vcd *volumeCheckDisk) makeVolumeReadonly(vid uint32, vr *VolumeReplica) error {
-	if !vcd.applyChanges {
-		return nil
-	}
-
-	err := operation.WithVolumeServerClient(false, pb.NewServerAddressFromDataNode(vr.location.dataNode), vcd.grpcDialOption(), func(volumeServerClient volume_server_pb.VolumeServerClient) error {
-		_, vsErr := volumeServerClient.VolumeMarkReadonly(context.Background(), &volume_server_pb.VolumeMarkReadonlyRequest{
-			VolumeId: vid,
-		})
-		return vsErr
-	})
-	if err != nil {
-		return err
-	}
-
-	vcd.write("volume %d on %s is now read-only", vid, vr.location.dataNode.Id)
-	return nil
+	return putBack, nil
 }
 
 func (vcd *volumeCheckDisk) checkReadOnlyVolumes(volumeReplicas map[uint32][]*VolumeReplica) {
@@ -322,8 +323,9 @@ func (vcd *volumeCheckDisk) checkReadOnlyVolumes(volumeReplicas map[uint32][]*Vo
 
 			vcd.ewg.Add(func() error {
 				// make volume writable...
-				if err := vcd.makeVolumeWritable(vid, r); err != nil {
-					return err
+				putBack, err := vcd.makeVolumeWritable(vid, r)
+				if err != nil {
+					return fmt.Errorf("make volume %d on %s writable: %w", vid, r.location.dataNode.Id, err)
 				}
 
 				// ...try to fix it...
@@ -332,7 +334,7 @@ func (vcd *volumeCheckDisk) checkReadOnlyVolumes(volumeReplicas map[uint32][]*Vo
 				if err != nil {
 					vcd.write("sync read-only volume %d on %s from %s: %v", vid, r.location.dataNode.Id, source.location.dataNode.Id, err)
 
-					if roErr := vcd.makeVolumeReadonly(vid, r); roErr != nil {
+					if roErr := putBack(); roErr != nil {
 						return fmt.Errorf("failed to revert volume %d on %s to readonly after: %v: %v", vid, r.location.dataNode.Id, err, roErr)
 					}
 					return err
@@ -341,7 +343,7 @@ func (vcd *volumeCheckDisk) checkReadOnlyVolumes(volumeReplicas map[uint32][]*Vo
 						vcd.write("volume %d on %s is now synced to %d and writable", vid, r.location.dataNode.Id, source.location.dataNode.Id)
 					} else {
 						// ...or restore back to read-only, if no changes were made.
-						if err := vcd.makeVolumeReadonly(vid, r); err != nil {
+						if err := putBack(); err != nil {
 							return fmt.Errorf("failed to revert volume %d on %s to readonly: %v", vid, r.location.dataNode.Id, err)
 						}
 					}

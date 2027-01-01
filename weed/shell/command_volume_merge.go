@@ -57,7 +57,7 @@ This command:
 	3) merges replicas in append timestamp order, skipping duplicates
 	4) verifies the merged copy is not short before touching the replicas
 	5) replaces the original replicas with the merged volume
-	6) restores writable state if it was writable before
+	6) restores writable state if it was writable before, or the read-only mark set with volume.mark
 
 A version 1 volume is refused, since its records have no timestamps.
 A version 2 volume is refused if it holds deletes or empty files, since those
@@ -106,6 +106,15 @@ func (c *commandVolumeMerge) Do(args []string, commandEnv *CommandEnv, writer io
 	for _, replica := range replicas {
 		if needle.Version(replica.info.Version) == needle.Version1 {
 			return fmt.Errorf("volume %d on %s is version 1, whose records have no timestamps to merge by", volumeId, replica.location.dataNode.Id)
+		}
+	}
+
+	// the merged copy replaces the files that the read-only marks are saved in
+	saved := make([]*volume_server_pb.VolumeInfo, len(replicas))
+	for i, replica := range replicas {
+		server := pb.NewServerAddressFromDataNode(replica.location.dataNode)
+		if saved[i], err = savedVolumeInfo(commandEnv, volumeId, server); err != nil {
+			return fmt.Errorf("read volume %d status on %s: %w", volumeId, server, err)
 		}
 	}
 
@@ -191,10 +200,30 @@ func (c *commandVolumeMerge) Do(args []string, commandEnv *CommandEnv, writer io
 	// replica is rebuilt from it so a mid-loop failure can still be finished.
 	cleanupTarget = false
 
+	// A re-run no longer finds these marks: name them whatever else fails.
+	var leftWritable []error
+	defer func() {
+		err = errors.Join(append([]error{err}, leftWritable...)...)
+	}()
 	for i, replica := range replicas {
 		sourceServer := pb.NewServerAddressFromDataNode(replica.location.dataNode)
+		mark := "-readonly"
+		if saved[i].GetReadOnlyCanDelete() {
+			mark = "-readonlyCanDelete"
+		}
 		if _, err = copyVolume(context.Background(), commandEnv.option.GrpcDialOption, writer, volumeId, targetServer, sourceServer, "", 0, false); err != nil {
+			if saved[i].GetReadOnly() {
+				leftWritable = append(leftWritable, fmt.Errorf("volume %d was marked %s on %s, mark it again once it is rebuilt", volumeId, mark, replica.location.dataNode.Id))
+			}
 			return fmt.Errorf("rebuild replica %d/%d on %s from merged volume %d: %w; merged copy kept on %s, re-run to finish", i+1, len(replicas), sourceServer, volumeId, err, targetServer)
+		}
+		if saved[i].GetReadOnly() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			markErr := markVolumeState(ctx, commandEnv.option.GrpcDialOption, volumeId, sourceServer, false, saved[i].GetReadOnlyCanDelete(), true)
+			cancel()
+			if markErr != nil {
+				leftWritable = append(leftWritable, fmt.Errorf("volume %d was marked %s on %s and is not marked so again: %w", volumeId, mark, replica.location.dataNode.Id, markErr))
+			}
 		}
 	}
 

@@ -465,6 +465,7 @@ pub(crate) mod tests {
             security_file: String::new(),
             security_file_name: String::new(),
             jwt_keys: Vec::new(),
+            invalid_settings: vec![],
             fips_setting: Ok(seaweed_common::fips::Setting {
                 mode: Default::default(),
                 source: None,

@@ -271,7 +271,7 @@ func (s3a *S3ApiServer) openSSES3SourcePlaintextReader(
 	srcEntry *filer_pb.Entry,
 	startOffset, sliceLen int64,
 ) (io.ReadCloser, error) {
-	if hasOwnSSEKey(srcEntry.GetChunks(), filer_pb.SSEType_SSE_S3) {
+	if s3_sse.HasOwnKey(srcEntry.GetChunks(), filer_pb.SSEType_SSE_S3) {
 		decReader, err := s3a.createMultipartSSES3DecryptedReaderDirect(ctx, nil, srcEntry, startOffset, sliceLen)
 		if err != nil {
 			return nil, fmt.Errorf("build SSE-S3 source reader: %w", err)
@@ -318,7 +318,7 @@ func (s3a *S3ApiServer) openSSEKMSSourcePlaintextReader(
 	srcEntry *filer_pb.Entry,
 	startOffset, sliceLen int64,
 ) (io.ReadCloser, error) {
-	if hasOwnSSEKey(srcEntry.GetChunks(), filer_pb.SSEType_SSE_KMS) {
+	if s3_sse.HasOwnKey(srcEntry.GetChunks(), filer_pb.SSEType_SSE_KMS) {
 		if slices.ContainsFunc(srcEntry.GetChunks(), func(c *filer_pb.FileChunk) bool {
 			return c.GetSseType() != filer_pb.SSEType_SSE_KMS && c.GetSseType() != filer_pb.SSEType_NONE
 		}) {
@@ -368,7 +368,7 @@ func (s3a *S3ApiServer) openSSECSourcePlaintextReader(
 		return nil, fmt.Errorf("SSE-C source without its customer key")
 	}
 
-	if hasOwnSSEKey(srcEntry.GetChunks(), filer_pb.SSEType_SSE_C) {
+	if s3_sse.HasOwnKey(srcEntry.GetChunks(), filer_pb.SSEType_SSE_C) {
 		decReader, err := s3a.createMultipartSSECDecryptedReaderDirect(ctx, nil, customerKey, srcEntry, startOffset, sliceLen)
 		if err != nil {
 			return nil, fmt.Errorf("build SSE-C source reader: %w", err)
@@ -514,6 +514,19 @@ func fakeContentRequest(orig *http.Request, body io.ReadCloser, contentLength in
 	return cloned
 }
 
+// wholeChunkReads returns how much a read of the range can hold at a time of chunks
+// that the volume servers store encrypted.
+func wholeChunkReads(entry *filer_pb.Entry, startOffset, endOffset int64) int64 {
+	var total, largest int64
+	for _, chunk := range entry.GetChunks() {
+		if len(chunk.CipherKey) > 0 && chunk.Offset <= endOffset && chunk.Offset+int64(chunk.Size) > startOffset {
+			total += int64(chunk.Size)
+			largest = max(largest, int64(chunk.Size))
+		}
+	}
+	return min(total, encryptedStreamPrefetch*largest)
+}
+
 // copyObjectPartViaReencryption is the UploadPartCopy slow path: it re-streams the
 // source range through putToFiler so the destination's SSE re-encryption and/or
 // requested checksum are produced on write. A raw chunk copy can't: it would leave
@@ -535,6 +548,19 @@ func (s3a *S3ApiServer) copyObjectPartViaReencryption(
 	sliceLen := int64(0)
 	if endOffset >= startOffset {
 		sliceLen = endOffset - startOffset + 1
+	}
+
+	// The part is stored as an upload, in chunk buffers. Chunks that the volume
+	// servers store encrypted are read whole, several at a time.
+	limit := s3a.option.ConcurrentUploadLimit
+	charged := util.GatewayUploadCharge(sliceLen, int64(s3a.uploadChunkSize()), limit)
+	release, err := s3a.holdCopyBuffer(r.Context(), charged+wholeChunkReads(srcEntry, startOffset, endOffset))
+	defer release()
+	if err != nil {
+		return "", SSEResponseMetadata{}, s3a.mapCopyErrorToS3Error(err)
+	}
+	if limit > 0 {
+		r = r.WithContext(util.WithUploadCharge(r.Context(), charged))
 	}
 
 	srcReader, err := s3a.openSourcePlaintextReader(r.Context(), srcEntry, r.Header, startOffset, endOffset)

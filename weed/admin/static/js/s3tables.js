@@ -596,11 +596,20 @@ async function deleteS3TablesBucket() {
             alert(data.error || 'Failed to delete bucket');
             return;
         }
-        alert('Bucket deleted');
-        location.reload();
+        s3tBucketDeleted(s3tablesBucketDeleteModal, data);
     } catch (error) {
         alert('Failed to delete bucket: ' + error.message);
     }
+}
+
+// Shows what the server answered to the delete, then reloads the page
+function s3tBucketDeleted(modal, data) {
+    modal.hide();
+    if (data.users_with_permissions?.length) {
+        offerToRemoveBucketPermissions(data.bucket, data.users_with_permissions);
+        return;
+    }
+    showAlertThenReload(data.warning ? `${data.message}. ${data.warning}` : data.message, data.warning ? 'warning' : 'success');
 }
 
 // Shared visual policy editor (weed/admin/static/js/policy_editor.js),

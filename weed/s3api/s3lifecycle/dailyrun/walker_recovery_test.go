@@ -3,12 +3,15 @@ package dailyrun
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/bootstrap"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/reader"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/scheduler"
@@ -233,30 +236,31 @@ func TestRunShard_NilWalkerOnRecoveryIsNoop(t *testing.T) {
 func TestRunShard_WalkerErrorPropagates(t *testing.T) {
 	// A walker failure must surface as the runShard error so the daily
 	// run treats the shard as interrupted, and must NOT advance the
-	// cursor (the seeded cursor stays).
+	// cursor (the seeded cursor stays). The same for an object that the
+	// walk left behind, or no later pass would look for it.
 	snap := snapshotWithRule(t, 30)
-	p := newMemPersister()
 	var stale [32]byte
 	for i := range stale {
 		stale[i] = 0xCC
 	}
-	require.NoError(t, p.Save(context.Background(), 7, Cursor{TsNs: 42, RuleSetHash: stale}))
+	for _, walkErr := range []error{errors.New("walker boom"), bootstrap.ErrUnresolved} {
+		p := newMemPersister()
+		require.NoError(t, p.Save(context.Background(), 7, Cursor{TsNs: 42, RuleSetHash: stale}))
 
-	cfg := Config{
-		Persister: p,
-		Walker: func(_ context.Context, _ *engine.Snapshot, _ []int) (time.Time, error) {
-			return time.Time{}, errors.New("walker boom")
-		},
+		cfg := Config{
+			Persister: p,
+			Walker: func(_ context.Context, _ *engine.Snapshot, _ []int) (time.Time, error) {
+				return time.Time{}, walkErr
+			},
+		}
+		runNow := time.Unix(1_700_000_000, 0).UTC()
+		require.ErrorIs(t, runShard(context.Background(), cfg, snap, runNow, 7, nil, nil), walkErr)
+
+		// Cursor untouched.
+		got, _, _ := p.Load(context.Background(), 7)
+		assert.Equal(t, int64(42), got.TsNs, "walker failure must leave cursor unchanged")
+		assert.Equal(t, stale, got.RuleSetHash)
 	}
-	runNow := time.Unix(1_700_000_000, 0).UTC()
-	err := runShard(context.Background(), cfg, snap, runNow, 7, nil, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "walker boom")
-
-	// Cursor untouched.
-	got, _, _ := p.Load(context.Background(), 7)
-	assert.Equal(t, int64(42), got.TsNs, "walker failure must leave cursor unchanged")
-	assert.Equal(t, stale, got.RuleSetHash)
 }
 
 // The "matching cursor doesn't invoke walker" case is implicit: the
@@ -264,3 +268,38 @@ func TestRunShard_WalkerErrorPropagates(t *testing.T) {
 // can't be reached otherwise. Exercising it end-to-end requires the
 // full filer + lister + client harness; covered by the integration
 // tests once Phase 4b is wired into the handler.
+
+// failingLookups cannot look up the versions of "a".
+type failingLookups struct{ stubSiblingLister }
+
+func (failingLookups) LookupVersion(_ context.Context, _, objectKey, versionID string) (*filer_pb.Entry, error) {
+	if objectKey == "a" {
+		return nil, errors.New("filer is gone")
+	}
+	return fileWithExt("v_"+versionID, time.Now().Add(-72*time.Hour), 1, nil), nil
+}
+
+// The version that the event displaced is looked for again in the next pass,
+// and does not hold up the other objects.
+func TestDrainShardEvents_FailedLookupHoldsTheCursor(t *testing.T) {
+	now := time.Now().UTC()
+	snap := snapshotForBucketRules(t, "b1", true,
+		&s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, NoncurrentVersionExpirationDays: 1})
+	ts := now.Add(-48 * time.Hour)
+	events := make(chan *reader.Event, 2)
+	for i, key := range []string{"a", "b"} {
+		name := key + s3_constants.VersionsFolder
+		newEntry := versionsDir(name, "v2")
+		newEntry.Extended[s3_constants.ExtLatestVersionMtimeKey] = []byte(strconv.FormatInt(ts.Unix(), 10))
+		events <- &reader.Event{TsNs: ts.UnixNano() + int64(i), Bucket: "b1", Key: name, OldEntry: versionsDir(name, "v1"), NewEntry: newEntry}
+	}
+	close(events)
+
+	start := ts.Add(-time.Hour).UnixNano()
+	client := &recordingClient{}
+	cursor, halted, err := drainShardEvents(context.Background(), Config{Lister: failingLookups{}, Client: client}, now, 0, snap, start, events)
+	assert.ErrorContains(t, err, "filer is gone")
+	assert.True(t, halted)
+	assert.Equal(t, start, cursor)
+	assert.Equal(t, []string{"b"}, client.seenObjects())
+}

@@ -108,3 +108,56 @@ func TestExpandCollectionFilter(t *testing.T) {
 		}
 	}
 }
+
+func TestCollectionMatcherNames(t *testing.T) {
+	for filter, want := range map[string]bool{
+		"_meta":                        true,
+		"photos, _meta":                true,
+		"":                             false,
+		"*":                            false,
+		"_m*":                          false,
+		"_default":                     false,
+		"^(_meta|logs,_meta,archive)$": false,
+	} {
+		matcher, err := CompileCollectionMatcher(filter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := matcher.Names("_meta"); got != want {
+			t.Errorf("filter %q names _meta: %v, want %v", filter, got, want)
+		}
+		if got := matcher.Names(""); got != (filter == "_default") {
+			t.Errorf("filter %q names the default collection: %v", filter, got)
+		}
+	}
+
+	matcher, err := CompileCollectionMatcher("west_logs(2024)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !matcher.Names("west_logs(2024)") {
+		t.Error("a name with regex syntax is not taken as a name")
+	}
+	if matcher.Names("west_logs2024") {
+		t.Error("a match of the regex is taken as its name")
+	}
+
+	for filter, want := range map[string]bool{
+		`logs\(2024`:            true,
+		`photos, ^logs\(2024$`:  true,
+		`logs\(2024|logs\(2025`: false,
+		`logs\(\d+`:             false,
+		`(?i)logs\(2024`:        false,
+		`^logs\(2024`:           false,
+		`logs\(2024$`:           false,
+		`logs\(202`:             false,
+	} {
+		matcher, err := CompileCollectionMatcher(filter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := matcher.Names("logs(2024"); got != want {
+			t.Errorf("filter %q names logs(2024: %v, want %v", filter, got, want)
+		}
+	}
+}

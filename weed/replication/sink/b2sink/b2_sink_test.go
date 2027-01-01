@@ -2,6 +2,7 @@ package B2Sink
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/kurin/blazer/b2"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
@@ -62,5 +64,17 @@ func TestCreateEntryFinalization(t *testing.T) {
 	entry = &filer_pb.Entry{RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 4}}
 	if err := sink.CreateEntry("file", entry, nil); err != nil || uploads.Load() != 2 {
 		t.Fatalf("uncached remote-only file: got %v, upload attempts %d", err, uploads.Load())
+	}
+}
+
+// The store is not asked for a key that it cannot hold.
+func TestB2SinkRefusesTooLongKeys(t *testing.T) {
+	key := strings.Repeat("\u00e9", sink.MaxObjectKeyLength/2) + "k"
+	s := new(B2Sink)
+	if err := s.CreateEntry(key, &filer_pb.Entry{Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}}, nil); !errors.Is(err, filer_pb.ErrEntryNameTooLong) {
+		t.Errorf("CreateEntry = %v, want %v", err, filer_pb.ErrEntryNameTooLong)
+	}
+	if err := s.DeleteEntry(key, false, true, nil); err != nil {
+		t.Errorf("DeleteEntry = %v", err)
 	}
 }

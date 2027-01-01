@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
@@ -1241,8 +1242,9 @@ func (s *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csipb.NodeUnp
 	}
 	// Only the empty directory of the mount. Files in it are the volume's: it was
 	// mounted here twice, or just after the check above.
-	if err := os.Remove(req.GetTargetPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, status.Errorf(codes.Internal, "remove the target path: %v", err)
+	// Rmdir and not os.Remove, which also deletes a file or a link at the path.
+	if err := syscall.Rmdir(req.GetTargetPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, status.Errorf(codes.Internal, "remove the target path %s: %v", req.GetTargetPath(), err)
 	}
 	return &csipb.NodeUnpublishVolumeResponse{}, nil
 }

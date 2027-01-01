@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go/private/protocol/xml/xmlutil"
 	"github.com/gorilla/mux"
@@ -158,13 +159,30 @@ func drainRequestBody(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(io.Discard, body)
 }
 
+// maxErrorText is enough for the longest path to an object: a bucket name of
+// 63 bytes and a key of 1024.
+const maxErrorText = 1100
+
+// ErrorText returns text for an error response, which anyone can get, cut if it
+// is longer than the name of an object can be.
+func ErrorText(text string) string {
+	if len(text) <= maxErrorText {
+		return text
+	}
+	cut := maxErrorText
+	for cut > maxErrorText-utf8.UTFMax && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut] + "..."
+}
+
 func getRESTErrorResponse(err APIError, resource string, bucket, object, requestID string) RESTErrorResponse {
 	return RESTErrorResponse{
 		Code:       err.Code,
-		BucketName: bucket,
-		Key:        object,
+		BucketName: ErrorText(bucket),
+		Key:        ErrorText(object),
 		Message:    err.Description,
-		Resource:   resource,
+		Resource:   ErrorText(resource),
 		RequestID:  requestID,
 	}
 }
