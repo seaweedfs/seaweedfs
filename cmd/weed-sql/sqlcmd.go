@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"strings"
 	"time"
 
@@ -232,7 +231,10 @@ func runInteractiveShell(ctx *SQLContext) bool {
 	})
 
 	// Load command history.
-	historyPath := path.Join(os.TempDir(), "weed-sql-history")
+	historyPath, historyErr := util.HistoryFile("weed-sql-history")
+	if historyErr != nil {
+		fmt.Fprintf(os.Stderr, "No command history: %v\n", historyErr)
+	}
 	if f, err := os.Open(historyPath); err == nil {
 		line.ReadHistory(f)
 		f.Close()
@@ -240,6 +242,9 @@ func runInteractiveShell(ctx *SQLContext) bool {
 
 	// Save history on exit.
 	defer func() {
+		if historyErr != nil {
+			return
+		}
 		if f, err := os.Create(historyPath); err == nil {
 			line.WriteHistory(f)
 			f.Close()

@@ -42,13 +42,10 @@ func (option *RemoteGatewayOptions) followBucketUpdatesAndUploadToRemote(filerSo
 	if err != nil {
 		return err
 	}
-	processor := NewMetadataProcessor(eachEntryFunc, 128, lastOffsetTs.UnixNano())
+	processor := newWriteBackProcessor(eachEntryFunc, lastOffsetTs.UnixNano())
 
 	var lastLogTsNs = time.Now().UnixNano()
-	processEventFnWithOffset := pb.AddOffsetFunc(func(resp *filer_pb.SubscribeMetadataResponse) error {
-		processor.AddSyncJob(resp)
-		return nil
-	}, 3*time.Second, func(counter int64, lastTsNs int64) error {
+	processEventFnWithOffset := pb.AddOffsetFunc(admitAroundUnmounts(processor), 3*time.Second, func(counter int64, lastTsNs int64) error {
 		offsetTsNs := processor.processedTsWatermark.Load()
 		if offsetTsNs == 0 {
 			return nil
@@ -82,6 +79,42 @@ func (option *RemoteGatewayOptions) followBucketUpdatesAndUploadToRemote(filerSo
 	err = pb.FollowMetadata(pb.ServerAddress(*option.filerAddress), option.grpcDialOption, metadataFollowOption, processEventFnWithOffset)
 	option.resumeTsNs = saveResumeOffset(option.grpcDialOption, pb.ServerAddress(*option.filerAddress), option.bucketsDir, processor, option.filerTokenSource)
 	return err
+}
+
+// admitAroundUnmounts keeps the log order around a mount table that ends a mount:
+// what was deleted before is deleted on the remote too, and what comes after stays.
+func admitAroundUnmounts(processor *MetadataProcessor) pb.ProcessMetadataFunc {
+	return func(resp *filer_pb.SubscribeMetadataResponse) error {
+		unmounts := endsAMount(resp)
+		if unmounts {
+			processor.Drain()
+		}
+		processor.AddSyncJob(resp)
+		if unmounts {
+			processor.Drain()
+		}
+		return nil
+	}
+}
+
+// endsAMount reports whether a mount of the table that an event replaced or
+// deleted is not in the new one.
+func endsAMount(resp *filer_pb.SubscribeMetadataResponse) bool {
+	message := resp.GetEventNotification()
+	if !isMountTable(resp.Directory, message.GetOldEntry()) {
+		return false
+	}
+	var kept *remote_pb.RemoteStorageMapping
+	if isMountTable(filer_pb.MetadataEventTargetDirectory(resp), message.NewEntry) {
+		kept, _ = filer.UnmarshalRemoteStorageMappings(message.NewEntry.Content)
+	}
+	replaced, _ := filer.UnmarshalRemoteStorageMappings(message.OldEntry.Content)
+	for dir, location := range replaced.Mappings {
+		if !filer.IsSameRemoteLocation(kept.GetMappings()[dir], location) {
+			return true
+		}
+	}
+	return false
 }
 
 // noteStart notes the time by the clock of the filer, which stamps the changes
@@ -194,13 +227,16 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 
 		option.mountTableLock.Lock()
 		defer option.mountTableLock.Unlock()
-		if err := filer.DeleteMountMapping(option, string(bucketPath)); err != nil {
+		removed, err := filer.DeleteMountMapping(option, string(bucketPath), remoteStorageMountLocation)
+		if err != nil {
 			// Mounted again for the next try, unless the table without it has come
 			// or the stream has started again.
 			option.dropOwnMount(string(bucketPath), unmounted, remoteStorageMountLocation)
-			return err
+		} else if !removed {
+			// somebody else has written the table that will come
+			option.dropOwnMount(string(bucketPath), unmounted, nil)
 		}
-		return nil
+		return err
 	}
 
 	handleEtcRemoteChanges := func(resp *filer_pb.SubscribeMetadataResponse) error {
@@ -338,6 +374,11 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				glog.V(0).Infof("mkdir  %s", remote_storage.FormatLocation(dest))
 				return client.WriteDirectory(dest, message.NewEntry)
 			}
+			if isRewrittenVersion {
+				if locked, err := nullVersionLocked(option, message.NewParentPath); locked || err != nil {
+					return err
+				}
+			}
 			glog.V(0).Infof("create %s", remote_storage.FormatLocation(dest))
 			remoteEntry, writeErr := retriedWriteFile(client, filerSource, message.NewParentPath, message.NewEntry, dest)
 			if errors.Is(writeErr, errSuperseded) {
@@ -351,10 +392,10 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			if writeErr != nil {
 				return writeErr
 			}
-			// Skip updateLocalEntry for versioned rewrites: the logical
-			// object (e.g. file.xml) has no filer entry in versioned
-			// buckets, and stamping the internal v_* entry with a
-			// RemoteEntry for the logical key is semantically wrong.
+			// Skip updateLocalEntry for versioned rewrites: an entry at
+			// the logical key (e.g. file.xml) is another version, and
+			// stamping the internal v_* entry with a RemoteEntry for
+			// the logical key is semantically wrong.
 			// Replay is safe because S3 PutObject is idempotent.
 			if isRewrittenVersion {
 				return nil
@@ -421,6 +462,9 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					return err
 				}
 				if resp.Directory == message.NewParentPath && message.OldEntry.Name == message.NewEntry.Name {
+					if filer.RemovesPrefixObject(message) {
+						return deleteEntryObject(option, client, string(oldBucket), oldRemoteStorageMountLocation, resp)
+					}
 					// update the same entry; the sync-stamp check holds only
 					// for updates in place: a rename keeps the mtime, so a
 					// synced or pending-stamped rename must still run
@@ -437,7 +481,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 						oldDest := toRemoteStorageLocation(oldBucket, util.NewFullPath(resp.Directory, message.OldEntry.Name), oldRemoteStorageMountLocation)
 						updated, err := client.UpdateFileMetadata(oldDest, message.OldEntry, message.NewEntry)
 						if err != nil {
-							return err
+							return unlessObjectDeleted(option, message, err)
 						}
 						remoteEntry := message.NewEntry.RemoteEntry
 						if remoteEntry == nil {
@@ -586,7 +630,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 
 		return nil
 	}
-	return eachEntryFunc, nil
+	return retryKeptVersion(option, eachEntryFunc), nil
 }
 
 // gatewaySupersededRename settles the renamed-from object of a rename the

@@ -59,7 +59,7 @@ func TestSubmittedOperatorsAreApplied(t *testing.T) {
 				operator := prefix + tc.operator + suffix
 				t.Run(operator, func(t *testing.T) {
 					var submitted policy_engine.SubmittedPolicy
-					text := fmt.Sprintf(`{"Version":"2012-10-17","Statement":{"Effect":"Deny","Action":"s3:*","Resource":"*","Condition":{%q:{"aws:test":%q}}}}`, operator, tc.value)
+					text := fmt.Sprintf(`{"Version":"2012-10-17","Statement":{"Effect":"Allow","Action":"s3:*","Resource":"*","Condition":{%q:{"aws:test":%q}}}}`, operator, tc.value)
 					accepted := json.Unmarshal([]byte(text), &submitted) == nil
 					single := len(prefix) <= len("ForAllValues:")
 					assert.Equal(t, single && (tc.accepted == yes || tc.accepted == plain && suffix == ""), accepted, "accepted")
@@ -68,9 +68,9 @@ func TestSubmittedOperatorsAreApplied(t *testing.T) {
 					require.NoError(t, json.Unmarshal([]byte(text), &stored))
 					result, err := engine.EvaluatePolicyDocument(context.Background(), &EvaluationContext{
 						Action: "s3:GetObject", Resource: "arn:aws:s3:::b/k", RequestContext: map[string]interface{}{"aws:test": []string{tc.sent}},
-					}, "p", &stored, EffectAllow)
+					}, "p", &stored, EffectDeny)
 					require.NoError(t, err)
-					assert.Equal(t, accepted, result.Effect == EffectDeny, "applied")
+					assert.Equal(t, accepted, result.Effect == EffectAllow, "applied")
 				})
 			}
 		}

@@ -393,6 +393,8 @@ func TestOIDCProviderAuthentication(t *testing.T) {
 			"custom_number":      42,                                        // Non-string claim
 			"custom_avg":         98.6,                                      // Non-string claim
 			"custom_object":      map[string]interface{}{"nested": "value"}, // Nested object claim
+			"aws:PrincipalTag/a": "b",                                       // Not where tags come from
+			"AWS:principaltag/a": "b",
 		})
 
 		identity, err := provider.Authenticate(context.Background(), token)
@@ -425,7 +427,7 @@ func TestOIDCProviderAuthentication(t *testing.T) {
 		assert.Contains(t, val, "\"nested\":\"value\"")
 
 		// Verify structural JWT claims are excluded from attributes
-		excludedClaims := []string{"iss", "aud", "exp", "iat"}
+		excludedClaims := []string{"iss", "aud", "exp", "iat", "aws:PrincipalTag/a", "AWS:principaltag/a"}
 		for _, claim := range excludedClaims {
 			_, exists := identity.Attributes[claim]
 			assert.False(t, exists, "standard claim %s should not be in attributes", claim)

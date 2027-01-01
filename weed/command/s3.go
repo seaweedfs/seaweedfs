@@ -918,6 +918,7 @@ func (s3opt *S3Options) startIcebergServer(s3ApiServer *s3api.S3ApiServer, liste
 	// warehouse/parent query values may legally contain ';', which Go's
 	// url.ParseQuery would otherwise drop
 	icebergRouter.Use(util_http.EscapeSemicolonsInQuery)
+	icebergRouter.Use(s3api.OneValuePerHeader)
 	icebergRouter.Use(s3ApiServer.WithTrustConditions)
 
 	// Create Iceberg server using the S3ApiServer as filer client
@@ -1013,6 +1014,7 @@ func (s3opt *S3Options) listenLance(listenOnLocalhost bool) (lanceListener, lanc
 func (s3opt *S3Options) startLanceServer(s3ApiServer *s3api.S3ApiServer, lanceListener, lanceLocalListener net.Listener, tlsConfig *tls.Config) *http.Server {
 	lanceRouter := mux.NewRouter().SkipClean(true)
 	lanceRouter.Use(util_http.EscapeSemicolonsInQuery)
+	lanceRouter.Use(s3api.OneValuePerHeader)
 	lanceRouter.Use(s3ApiServer.WithTrustConditions)
 	s3opt.lanceServer.RegisterRoutes(lanceRouter)
 
@@ -1057,6 +1059,7 @@ func (s3opt *S3Options) vectorsRouter(s3ApiServer *s3api.S3ApiServer, grpcDialOp
 		return s3opt.lanceServer.DescribeTableInternal(r, id)
 	}
 	vectorsRouter := mux.NewRouter().SkipClean(true)
+	vectorsRouter.Use(s3api.OneValuePerHeader)
 
 	vectorsServer := s3vectors.NewServer(s3ApiServer, s3ApiServer, backend)
 	vectorsServer.SetRegion(s3tables.DefaultRegion)

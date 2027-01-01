@@ -279,7 +279,7 @@ func TestRowIngestionRename(t *testing.T) {
 	}()
 	require.NoError(t, client.RenameTable(bucketARN, []string{"ns"}, "events", "ns", "renamed", ""))
 	<-done
-	renamed := rowsTable{bucket: tbl.bucket, arn: bucketARN + "/table/ns/renamed", path: path.Join(path.Dir(tbl.path), "renamed")}
+	renamed := rowsTable{bucket: tbl.bucket, arn: bucketARN + "/table/ns/renamed", path: path.Join(path.Dir(tbl.path), "renamed"), warehouse: tbl.warehouse}
 	status := rowsStatus(t, f, renamed)
 	assert.True(t, status.Enabled)
 	assert.Equal(t, ch, status.Table, "the rename keeps the incarnation, lock and channel")

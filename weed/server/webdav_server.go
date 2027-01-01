@@ -445,7 +445,14 @@ func (f contentTypeFS) OpenFile(ctx context.Context, name string, flag int, perm
 	}
 	served := servedFile{WebDavFile: wf, fi: toFileInfo(util.FullPath(wf.name), entry)}
 	if !served.fi.IsDir() {
-		f.header.Set("Content-Type", served.fi.contentType())
+		contentType := served.fi.contentType()
+		f.header.Set("Content-Type", contentType)
+		f.header.Set("X-Content-Type-Options", "nosniff")
+		// A browser runs no script of a stored page. A PDF cannot script the
+		// page, so its viewer gets no sandbox.
+		if mediaType, _, err := mime.ParseMediaType(contentType); err != nil || mediaType != "application/pdf" {
+			f.header.Set("Content-Security-Policy", "sandbox")
+		}
 	}
 	return served, nil
 }
@@ -805,8 +812,14 @@ func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
 	cacheUniqueId := util.Md5String([]byte("webdav" + string(option.Filer) + version.Version()))[0:8]
 	cacheDir := path.Join(option.CacheDir, cacheUniqueId)
 
-	os.MkdirAll(cacheDir, os.FileMode(0755))
-	chunkCache := chunk_cache.NewTieredChunkCache(256<<20, cacheDir, option.CacheSizeMB, 1024*1024, nil)
+	cacheSizeMB := option.CacheSizeMB
+	if err := util.EnsurePrivateDir(cacheDir); err != nil {
+		if cacheSizeMB > 0 {
+			glog.Warningf("webdav: no cache on disk: %v; remove it or choose another cache directory", err)
+		}
+		cacheDir, cacheSizeMB = "", 0
+	}
+	chunkCache := chunk_cache.NewTieredChunkCache(256<<20, cacheDir, cacheSizeMB, 1024*1024, nil)
 	t := &WebDavFileSystem{
 		option:     option,
 		chunkCache: chunkCache,
@@ -1175,6 +1188,8 @@ func (fs *WebDavFileSystem) removeAll(ctx context.Context, fullFilePath string, 
 			IsRecursive:      recursive,
 			Signatures:       []int32{fs.signature},
 			ExpectedExtended: s3_objectlock.ObjectLockState(entry),
+			// an object can be stored behind the check above
+			RefuseObjectLocked: true,
 		})
 		return err
 	})
@@ -1238,6 +1253,7 @@ func (fs *WebDavFileSystem) rename(ctx context.Context, oldName, newName string,
 			NewDirectory:       newDir,
 			NewName:            newBaseName,
 			FailIfTargetExists: failIfExists,
+			RefuseObjectLocked: true,
 		}
 
 		_, err := client.AtomicRenameEntry(ctx, request)

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -26,6 +27,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/security/user"
 	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -422,6 +424,9 @@ func (fs *SftpServer) renameEntry(absPath, absTarget string, replace bool) error
 	if err := fs.checkFilePermission(targetDir, "write"); err != nil {
 		return err
 	}
+	if err := fs.checkBackslashRule(absTarget, "write", false); err != nil {
+		return err
+	}
 	srcEntry, err := fs.checkedEntry(absPath, "rename")
 	if err != nil {
 		return err
@@ -458,6 +463,7 @@ func (fs *SftpServer) renameEntry(absPath, absTarget string, replace bool) error
 			// delete, stays absent: the filer checks it under the rename
 			// locks, where a create cannot slip in.
 			FailIfTargetExists: !replace || requireAbsentTarget,
+			RefuseObjectLocked: true,
 		})
 		return err
 	})
@@ -522,7 +528,9 @@ func matchingAclPrefix(principal user.Principal, p string) string {
 // where ACLs grant the user read, list, write, or delete access the source
 // side lacked. It compares the moved root and every configured ACL path under
 // either the source or the target (mapped back to the source) so both
-// inherited restrictions and deeper destination grants are caught.
+// inherited restrictions and deeper destination grants are caught. Entries with
+// a backslash in their old or new path can follow a rule that is not on that
+// path, so below a moved directory each of them is compared.
 func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 	principal := fs.currentPrincipal()
 	if principal == nil {
@@ -531,18 +539,45 @@ func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 	if principal.Superuser() {
 		return nil
 	}
-	type aclPair struct {
-		src, dst string
-		isDir    bool
+	allowed := func(p, perm string, isDir bool) bool {
+		return principal.Allowed(p, perm, isDir) && backslashRuleAllows(principal, p, perm, isDir)
+	}
+	check := func(src string, srcIsDir bool) error {
+		dst := path.Join(absTarget, strings.TrimPrefix(src, absPath))
+		// A moved directory carries file children whose ACLs resolve with
+		// isDirectory=false, where list no longer counts as read. Comparing
+		// only the directory shape would miss children gaining read, so a
+		// directory is checked in the file shape too.
+		shapes := []bool{srcIsDir}
+		if srcIsDir {
+			shapes = append(shapes, false)
+		}
+		for _, isDir := range shapes {
+			for _, perm := range []string{PermRead, PermList, PermWrite, PermDelete} {
+				if !allowed(src, perm, isDir) && allowed(dst, perm, isDir) {
+					glog.V(0).Infof("permission denied for user %s: rename of %s to %s would drop the ACL on %s", principal.Name(), absPath, absTarget, src)
+					return errPermissionDenied
+				}
+			}
+		}
+		return nil
 	}
 	srcEntry, err := fs.getEntry(absPath)
 	if err != nil {
 		return err
 	}
-	pairs := []aclPair{{absPath, absTarget, srcEntry.IsDirectory}}
+	if err := check(absPath, srcEntry.IsDirectory); err != nil {
+		return err
+	}
+	ruleBelow := false
 	seen := map[string]bool{absPath: true}
 	for _, p := range principal.PermissionPaths() {
 		cleaned := path.Clean(p)
+		for _, dir := range []string{absPath, absTarget} {
+			if cleaned != dir && pathWithin(slashPath(dir), slashPath(cleaned)) {
+				ruleBelow = true
+			}
+		}
 		var src string
 		switch {
 		case pathWithin(absPath, cleaned):
@@ -566,28 +601,21 @@ func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 			}
 			return err
 		}
-		relocated := path.Join(absTarget, strings.TrimPrefix(src, absPath))
-		pairs = append(pairs, aclPair{src, relocated, entry.IsDirectory})
-	}
-	for _, pair := range pairs {
-		// A moved directory carries file children whose ACLs resolve with
-		// isDirectory=false, where list no longer counts as read. Comparing
-		// only the directory shape would miss children gaining read, so a
-		// directory is checked in the file shape too.
-		shapes := []bool{pair.isDir}
-		if pair.isDir {
-			shapes = append(shapes, false)
+		if err := check(src, entry.IsDirectory); err != nil {
+			return err
 		}
-		for _, isDir := range shapes {
-			for _, perm := range []string{PermRead, PermList, PermWrite, PermDelete} {
-				if !principal.Allowed(pair.src, perm, isDir) && principal.Allowed(pair.dst, perm, isDir) {
-					glog.V(0).Infof("permission denied for user %s: rename of %s to %s would drop the ACL on %s", principal.Name(), absPath, absTarget, pair.src)
-					return errPermissionDenied
-				}
+	}
+	if !srcEntry.IsDirectory || !ruleBelow {
+		return nil
+	}
+	return fs.withTimeoutContext(func(ctx context.Context) error {
+		return filer_pb.TraverseBfs(ctx, fs, util.FullPath(absPath), func(dir util.FullPath, entry *filer_pb.Entry) error {
+			if child := string(dir.Child(entry.Name)); strings.Contains(absTarget+child, `\`) {
+				return check(child, entry.IsDirectory)
 			}
-		}
-	}
-	return nil
+			return nil
+		})
+	})
 }
 
 func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attrs *sftp.FileStat) error {
@@ -956,9 +984,8 @@ func (fs *SftpServer) requireEntry(absPath string, isDir bool) error {
 // putFile uploads the file, then sets the owner to user and applies stats,
 // the attributes a client set while the upload buffered.
 func (fs *SftpServer) putFile(filepath string, reader io.Reader, principal user.Principal, mode os.FileMode, stats []fileStat) error {
-	dir, filename := util.FullPath(filepath).DirAndName()
 	// Escape the path so a "?" in the filename cannot inject filer query commands like cp.from/mv.from.
-	query := url.Values{"mode": {strconv.FormatUint(uint64(mode.Perm()), 8)}}
+	query := url.Values{"mode": {strconv.FormatUint(uint64(mode.Perm()), 8)}, "refuseObjectLocked": {"true"}}
 	uploadUrl := (&url.URL{Scheme: "http", Host: fs.filerAddr.ToHttpAddress(), Path: filepath, RawQuery: query.Encode()}).String()
 	// Let the global HTTP client normalize the scheme to https:// when TLS is configured
 	normalizedUrl, err := util_http.NormalizeUrl(uploadUrl)
@@ -981,6 +1008,12 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, principal user.
 		return err
 	}
 
+	uploadId := uuid.NewString()
+	setsStat := principal != nil || len(stats) > 0
+	if setsStat {
+		req.Header.Set(extUploadIdKey, uploadId)
+	}
+
 	if jwt := util_http.JwtForFilerServer(true); jwt != "" {
 		req.Header.Set("Authorization", security.BearerPrefix+jwt)
 	}
@@ -996,6 +1029,10 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, principal user.
 		return fmt.Errorf("read response: %w", err)
 	}
 
+	if resp.StatusCode == http.StatusForbidden {
+		glog.V(0).Infof("permission denied for user %s: the filer refuses to overwrite %s: %s", fs.principalName(), filepath, respBody)
+		return errPermissionDenied
+	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return fmt.Errorf("upload failed with status %d: %s", resp.StatusCode, string(respBody))
 	}
@@ -1007,38 +1044,8 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, principal user.
 	if result.Error != "" {
 		return fmt.Errorf("filer error: %s", result.Error)
 	}
-	if principal != nil || len(stats) > 0 {
-		err := fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-			// Look up the file to get its current entry
-			lookupResp, err := client.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{
-				Directory: dir,
-				Name:      filename,
-			})
-			if err != nil {
-				return fmt.Errorf("lookup file for attribute update: %w", err)
-			}
-
-			if lookupResp.Entry == nil {
-				return fmt.Errorf("file not found after upload: %s/%s", dir, filename)
-			}
-
-			entry := lookupResp.Entry
-			if principal != nil {
-				entry.Attributes.Uid = principal.Uid()
-				entry.Attributes.Gid = principal.Gid()
-			}
-			for _, st := range stats {
-				applyFileStat(entry, st.flags, st.attrs)
-			}
-
-			// Update the entry in the filer
-			_, err = client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
-				Directory: dir,
-				Entry:     entry,
-			})
-			return err
-		})
-
+	if setsStat {
+		err := fs.setUploadedStat(filepath, uploadId, principal, stats)
 		if err != nil && len(stats) > 0 {
 			return fmt.Errorf("set attributes of %s: %w", filepath, err)
 		}
@@ -1049,6 +1056,81 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, principal user.
 	}
 
 	return nil
+}
+
+const setUploadedStatAttempts = 10
+
+// extUploadIdKey marks the entry of an upload until its attributes are set. The
+// filer stores headers that start with Seaweed-; one with ExtAmzPrefix would
+// make the file an S3 object, whose TTL counts from its mtime.
+const extUploadIdKey = needle.PairNamePrefix + "X-Sftp-Upload-Id"
+
+// setUploadedStat sets the owner and the attributes of the upload uploadId that
+// the filer has stored. The entry is written back whole, so it is read again if
+// it changed since the read, by a legal hold for one. A file that replaced the
+// upload is left alone; a filer that does not show the upload yet is asked again.
+func (fs *SftpServer) setUploadedStat(absPath, uploadId string, principal user.Principal, stats []fileStat) error {
+	dir, _ := util.FullPath(absPath).DirAndName()
+	for attempt := 1; ; attempt++ {
+		entry, err := fs.getEntry(absPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err != nil || string(entry.Extended[extUploadIdKey]) != uploadId {
+			stored, askErr := fs.ownerHoldsUpload(absPath, uploadId)
+			if askErr != nil {
+				return askErr
+			}
+			if !stored {
+				return err
+			}
+			err = errUploadNotShown
+		} else {
+			read := proto.Clone(entry).(*filer_pb.Entry)
+			delete(entry.Extended, extUploadIdKey)
+			if principal != nil {
+				entry.Attributes.Uid = principal.Uid()
+				entry.Attributes.Gid = principal.Gid()
+			}
+			for _, st := range stats {
+				applyFileStat(entry, st.flags, st.attrs)
+			}
+			if err = fs.updateEntry(dir, entry, read); !errors.Is(err, errEntryChanged) {
+				return err
+			}
+		}
+		if attempt == setUploadedStatAttempts {
+			return err
+		}
+		time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
+	}
+}
+
+var errUploadNotShown = errors.New("the filer does not show the upload yet")
+
+// ownerHoldsUpload asks the filer that owns the writes of absPath whether the
+// path still holds the upload. Another filer may not have replayed it yet.
+func (fs *SftpServer) ownerHoldsUpload(absPath, uploadId string) (held bool, err error) {
+	err = fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
+			LockKey:  absPath,
+			RouteKey: s3_constants.ObjectWriteRouteKeyPrefix + absPath,
+			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+				Kind:     filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL,
+				ExtKey:   extUploadIdKey,
+				ExtValue: uploadId,
+			}}},
+		})
+		if err != nil {
+			return err
+		}
+		held = resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED
+		if resp.Error != "" && !held {
+			return errors.New(resp.Error)
+		}
+		return nil
+	})
+	return held, err
 }
 
 // applyBucketDefaultRetention gives a new object its bucket's default Object

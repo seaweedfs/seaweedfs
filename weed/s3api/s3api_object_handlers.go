@@ -744,9 +744,10 @@ func (s3a *S3ApiServer) decryptDirectoryContent(r *http.Request, entry *filer_pb
 	return content, s3err.ErrNone
 }
 
-// checkDirectorySSEAccess runs the request-level checks a HEAD of an encrypted
-// marker or object needs: SSE-C requires the customer key to parse and to match
-// the key it was written with; SSE-KMS and SSE-S3 need nothing from the caller.
+// checkDirectorySSEAccess runs the request-level checks an answer about an
+// encrypted marker or object needs: SSE-C requires the customer key to parse and
+// to match the key it was written with, as the stored checksum is one of the
+// plaintext; SSE-KMS and SSE-S3 need nothing from the caller.
 func (s3a *S3ApiServer) checkDirectorySSEAccess(r *http.Request, entry *filer_pb.Entry, sseType string) s3err.ErrorCode {
 	if sseType != s3_constants.SSETypeC {
 		return s3err.ErrNone
@@ -771,6 +772,10 @@ func (s3a *S3ApiServer) handleDirectoryObjectRequest(w http.ResponseWriter, r *h
 		// Versioned directory keys must authorize and serve the selected version,
 		// rather than an unrelated directory marker at the regular filer path.
 		versioned, err := s3a.isVersioningConfigured(bucket)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchBucket)
+			return true
+		}
 		if err != nil {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 			return true
@@ -917,6 +922,11 @@ func (s3a *S3ApiServer) processConditionalHeaders(w http.ResponseWriter, r *http
 	}
 	if result.ErrorCode != s3err.ErrNone {
 		glog.V(3).Infof("%s: Conditional header check failed for %s/%s with error %v", handlerName, bucket, object, result.ErrorCode)
+
+		if code := s3a.checkDirectorySSEAccess(r, result.Entry, s3a.detectPrimarySSEType(result.Entry)); code != s3err.ErrNone {
+			s3err.WriteErrorResponse(w, r, code)
+			return result, true
+		}
 
 		// For 304 Not Modified responses, include the ETag header
 		if result.ErrorCode == s3err.ErrNotModified && result.ETag != "" {
@@ -1374,6 +1384,14 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 					if (cachedEntry != nil || cacheErr != nil) && !weed_server.IsPermanentCacheError(cacheErr) {
 						generation = entry.GetRemoteEntry()
 					}
+					// A version can have taken the object of the null one for good.
+					versioned := false
+					if generation == nil {
+						var err error
+						if versioned, err = s3a.hasVersions(r.Context(), bucket, object); versioned || err != nil {
+							generation = entry.GetRemoteEntry()
+						}
+					}
 					served, streamErr := s3a.serveObjectFromRemoteMount(w, r, entry, generation, bucket, object, offset, size, isRangeRequest, totalSize, t0)
 					if served {
 						if streamErr != nil {
@@ -1381,7 +1399,7 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 						}
 						return nil
 					}
-					if errors.Is(streamErr, remote_storage.ErrRemoteObjectNotFound) {
+					if errors.Is(streamErr, remote_storage.ErrRemoteObjectNotFound) || versioned && errors.Is(streamErr, remote_storage.ErrRemoteObjectChanged) {
 						return respondObjectGone(w, r, bucket, object, streamErr)
 					}
 				}
@@ -2389,12 +2407,17 @@ func (s3a *S3ApiServer) fetchChunkData(ctx context.Context, fileId string, ciphe
 		if err != nil || len(urlStrings) == 0 {
 			return nil, fmt.Errorf("failed to lookup chunk %s: %w", fileId, err)
 		}
-		buffer := make([]byte, size)
-		n, err := util_http.RetriedFetchChunkData(ctx, buffer, urlStrings, cipherKey, isCompressed, isFullChunk, offset, fileId, nil)
+		if size < 0 || size > util_http.MaxChunkBuffer {
+			return nil, fmt.Errorf("failed to fetch chunk %s: invalid size %d", fileId, size)
+		}
+		buffer, err := util_http.ReadChunkInSteps(make([]byte, min(size, util_http.ChunkBufferAhead)), int(size), func(part []byte, at int) error {
+			_, err := util_http.RetriedFetchChunkData(ctx, part, urlStrings, cipherKey, isCompressed, isFullChunk && int64(len(part)) == size, offset+int64(at), fileId, nil)
+			return err
+		})
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch chunk %s: %w", fileId, err)
 		}
-		return io.NopCloser(bytes.NewReader(buffer[:n])), nil
+		return io.NopCloser(bytes.NewReader(buffer)), nil
 	}
 	return s3a.readChunkRange(ctx, fileId, offset, size, isFullChunk)
 }
@@ -3764,6 +3787,16 @@ func (s3a *S3ApiServer) findMountedRemoteMapping(ctx context.Context, dir string
 		return findErr
 	})
 	return localMountedDir, mountedLocation, err
+}
+
+// hasVersions reports whether the filer holds a version of the object.
+func (s3a *S3ApiServer) hasVersions(ctx context.Context, bucket, object string) (versioned bool, err error) {
+	dir, name := s3a.buildRemoteObjectPath(bucket, object)
+	err = s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		versioned, err = filer.HasVersions(ctx, client, util.NewFullPath(dir, name))
+		return err
+	})
+	return versioned, err
 }
 
 // openRemoteStream opens a ranged read of a remote-only object straight from

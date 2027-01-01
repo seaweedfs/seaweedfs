@@ -370,10 +370,10 @@ func TestPatternMatching(t *testing.T) {
 func TestExtractConditionValuesFromRequest(t *testing.T) {
 	// Create a test request
 	req := &http.Request{
-		Method: "GET",
+		Method: "PUT",
 		URL: &url.URL{
 			Path:     "/test-bucket/test-object",
-			RawQuery: "prefix=test&delimiter=/",
+			RawQuery: "prefix=test&delimiter=/&max-keys=5",
 		},
 		Header: map[string][]string{
 			"User-Agent":        {"test-agent"},
@@ -393,16 +393,14 @@ func TestExtractConditionValuesFromRequest(t *testing.T) {
 		t.Errorf("Expected UserAgent to be test-agent, got %v", values["aws:UserAgent"])
 	}
 
-	if len(values["s3:prefix"]) != 1 || values["s3:prefix"][0] != "test" {
-		t.Errorf("Expected prefix to be test, got %v", values["s3:prefix"])
+	for _, key := range []string{"s3:prefix", "s3:delimiter", "s3:max-keys"} {
+		if got, ok := values[key]; ok {
+			t.Errorf("Expected no %s, which the caller adds for a listing, got %v", key, got)
+		}
 	}
 
-	if len(values["s3:delimiter"]) != 1 || values["s3:delimiter"][0] != "/" {
-		t.Errorf("Expected delimiter to be /, got %v", values["s3:delimiter"])
-	}
-
-	if len(values["s3:RequestMethod"]) != 1 || values["s3:RequestMethod"][0] != "GET" {
-		t.Errorf("Expected RequestMethod to be GET, got %v", values["s3:RequestMethod"])
+	if len(values["s3:RequestMethod"]) != 1 || values["s3:RequestMethod"][0] != "PUT" {
+		t.Errorf("Expected RequestMethod to be PUT, got %v", values["s3:RequestMethod"])
 	}
 
 	if len(values["s3:x-amz-copy-source"]) != 1 || values["s3:x-amz-copy-source"][0] != "source-bucket/source-object" {
@@ -417,22 +415,6 @@ func TestExtractConditionValuesFromRequest(t *testing.T) {
 	// Check that aws:RequestTime is still available for backward compatibility
 	if len(values["aws:RequestTime"]) != 1 {
 		t.Errorf("Expected aws:RequestTime to be set for backward compatibility, got %v", values["aws:RequestTime"])
-	}
-}
-
-func TestExtractConditionValuesFromRequestMaxKeys(t *testing.T) {
-	for _, tt := range []struct {
-		query string
-		want  []string
-	}{
-		{"list-type=2&max-keys=5", []string{"5"}},
-		{"versions&max-keys=5", []string{"5"}},
-		{"uploads&max-uploads=1000&max-keys=5", nil},
-	} {
-		req := &http.Request{Method: "GET", URL: &url.URL{Path: "/test-bucket", RawQuery: tt.query}, RemoteAddr: "10.0.0.5:54321"}
-		if got := NewPolicyEngine().ExtractConditionValuesFromRequest(req)["s3:max-keys"]; !slices.Equal(got, tt.want) {
-			t.Errorf("%s: s3:max-keys = %v, want %v", tt.query, got, tt.want)
-		}
 	}
 }
 

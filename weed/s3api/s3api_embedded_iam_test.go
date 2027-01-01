@@ -768,7 +768,7 @@ func TestEmbeddedIamDeleteOfWhatIsNotThere(t *testing.T) {
 		Groups: []*iam_pb.Group{{Name: "group"}},
 	}
 	document := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:Get*","Resource":"arn:aws:s3:::b/*"}]}`
-	_, iamErr := api.PutUserPolicy(config, url.Values{"UserName": {"with-policy"}, "PolicyName": {"p"}, "PolicyDocument": {document}})
+	_, iamErr := api.PutUserPolicy(config, url.Values{"UserName": {"with-policy"}, "PolicyName": {"p"}, "PolicyDocument": {document}}, func() error { return nil })
 	require.Nil(t, iamErr)
 	_, iamErr = api.PutGroupPolicy(config, url.Values{"GroupName": {"group"}, "PolicyName": {"p"}, "PolicyDocument": {document}})
 	require.Nil(t, iamErr)
@@ -2104,7 +2104,7 @@ func TestEmbeddedIamPutGetUserPolicyRoundTrip(t *testing.T) {
 		"UserName":       []string{"steward"},
 		"PolicyName":     []string{"steward_policy"},
 		"PolicyDocument": []string{policyJSON},
-	})
+	}, func() error { return nil })
 	assert.Nil(t, iamErr)
 
 	// GetUserPolicy should return the exact document
@@ -2168,7 +2168,7 @@ func TestEmbeddedIamGetUserPolicyMissingName(t *testing.T) {
 		"UserName":       []string{"steward"},
 		"PolicyName":     []string{"read"},
 		"PolicyDocument": []string{`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}`},
-	})
+	}, func() error { return nil })
 	require.Nil(t, iamErr)
 
 	_, iamErr = api.GetUserPolicy(s3cfg, url.Values{
@@ -2192,7 +2192,7 @@ func TestEmbeddedIamGetUserPolicyStoreError(t *testing.T) {
 		"UserName":       []string{"steward"},
 		"PolicyName":     []string{"read"},
 		"PolicyDocument": []string{`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}`},
-	})
+	}, func() error { return nil })
 	require.Nil(t, iamErr)
 
 	api.credentialManager = &credential.CredentialManager{Store: &memory.MemoryStore{}}
@@ -2326,8 +2326,8 @@ func TestEmbeddedIamGetActionsFromPolicy(t *testing.T) {
 	policy, err := api.GetPolicyDocument(&policyDoc)
 	assert.NoError(t, err)
 
-	actions, err := api.getActions(&policy)
-	assert.NoError(t, err)
+	actions, complete := api.getActions(&policy)
+	assert.True(t, complete)
 	assert.NotEmpty(t, actions)
 	// Should have Read and Write actions for the bucket
 	// arn:aws:s3:::mybucket/* means all objects in mybucket, represented as "Action:mybucket"
@@ -2354,8 +2354,8 @@ func TestEmbeddedIamGetActionsPrefixScopedResource(t *testing.T) {
 	policy, err := api.GetPolicyDocument(&policyDoc)
 	require.NoError(t, err)
 
-	actions, err := api.getActions(&policy)
-	require.NoError(t, err)
+	actions, complete := api.getActions(&policy)
+	require.True(t, complete)
 	assert.Contains(t, actions, "Read:mcp-upload/mcp/TMS/api_keys/example/*")
 	assert.Contains(t, actions, "Write:mcp-upload/mcp/TMS/api_keys/example/*")
 
@@ -2403,8 +2403,8 @@ func TestEmbeddedIamGetActionsMultipartListing(t *testing.T) {
 			policy, err := api.GetPolicyDocument(&policyDoc)
 			require.NoError(t, err)
 
-			actions, err := api.getActions(&policy)
-			require.NoError(t, err)
+			actions, complete := api.getActions(&policy)
+			require.True(t, complete)
 			require.NotEmpty(t, actions)
 			for _, a := range actions {
 				assert.Equal(t, tc.grant, a,
@@ -2502,8 +2502,8 @@ func TestEmbeddedIamPutUserPolicyAllResourceWildcard(t *testing.T) {
 	policy, err := api.GetPolicyDocument(&policyDoc)
 	require.NoError(t, err)
 
-	actions, err := api.getActions(&policy)
-	require.NoError(t, err, "getActions must accept bare \"*\" resource")
+	actions, complete := api.getActions(&policy)
+	require.True(t, complete, "getActions must accept bare \"*\" resource")
 	assert.Contains(t, actions, ACTION_ADMIN, "s3:* should map to admin action")
 }
 
@@ -2516,8 +2516,8 @@ func TestEmbeddedIamGetActionsColonInResourcePath(t *testing.T) {
 		policy, err := api.GetPolicyDocument(&policyDoc)
 		require.NoError(t, err)
 
-		actions, err := api.getActions(&policy)
-		require.NoError(t, err, path)
+		actions, complete := api.getActions(&policy)
+		require.True(t, complete, path)
 		assert.Equal(t, []string{"Read:" + path}, actions)
 	}
 }

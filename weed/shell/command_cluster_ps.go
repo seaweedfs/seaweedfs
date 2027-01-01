@@ -179,13 +179,15 @@ func (c *commandClusterPs) Do(args []string, commandEnv *CommandEnv, writer io.W
 		for _, r := range dc.RackInfos {
 			fmt.Fprintf(writer, "    * rack: %s\n", r.Id)
 			for _, dn := range r.DataNodeInfos {
-				pb.WithVolumeServerClient(false, pb.NewServerAddressFromDataNode(dn), commandEnv.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+				if err := pb.WithVolumeServerClient(false, pb.NewServerAddressFromDataNode(dn), commandEnv.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
 					resp, err := client.VolumeServerStatus(context.Background(), &volume_server_pb.VolumeServerStatusRequest{})
 					if err == nil {
 						fmt.Fprintf(writer, "      * %s (%v)\n", dn.Id, resp.Version)
 					}
 					return err
-				})
+				}); err != nil {
+					fmt.Fprintf(writer, "      * %s\n          failed to connect: %v\n", dn.Id, err)
+				}
 			}
 		}
 	}

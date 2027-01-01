@@ -1,12 +1,16 @@
 package shell
 
 import (
+	"io"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 func buildTestTopologyWithRemoteVolumes() *master_pb.TopologyInfo {
@@ -310,6 +314,35 @@ func TestCollectVolumeTierCompactLocations(t *testing.T) {
 	assert.Equal(t, 0, len(local))
 }
 
+func TestTierCompactRefusesWhileAReplicaIsAway(t *testing.T) {
+	c := newTierDownloadCluster(t, tierReplicaRemote, tierReplicaRemote)
+	c.placement = 1
+	c.garbage = map[pb.ServerAddress]float64{c.servers[0]: 0.5}
+	c.hide(0, c.servers[1])
+	topo, err := c.readTopology()
+	assert.NoError(t, err)
+
+	env := &CommandEnv{option: &ShellOptions{GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())}}
+	rv := remoteVolumeInfo{vid: 7, collection: "c", remoteStorageName: "s3.default"}
+	assert.Error(t, doVolumeTierCompact(env, io.Discard, topo, rv, 0.3, 0))
+	assert.Empty(t, c.dangling, "replicas whose remote object is deleted")
+}
+
+func TestTierCompactCountsATwinOnOneServerOnce(t *testing.T) {
+	c := newTierDownloadCluster(t, tierReplicaRemote, tierReplicaRemote)
+	c.placement = 1
+	c.garbage = map[pb.ServerAddress]float64{c.servers[0]: 0.5}
+	c.staleTwin[c.servers[0]] = true
+	c.hide(0, c.servers[1])
+	topo, err := c.readTopology()
+	assert.NoError(t, err)
+
+	env := &CommandEnv{option: &ShellOptions{GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())}}
+	rv := remoteVolumeInfo{vid: 7, collection: "c", remoteStorageName: "s3.default"}
+	assert.ErrorContains(t, doVolumeTierCompact(env, io.Discard, topo, rv, 0.3, 0), "only 1 of 2 replicas")
+	assert.Equal(t, 0, c.downloads, "the compaction started")
+}
+
 func TestPlanTierCompactResync(t *testing.T) {
 	loc := func(url string) wdclient.Location {
 		return wdclient.Location{Url: url, GrpcPort: 1}
@@ -339,4 +372,52 @@ func TestPlanTierCompactResync(t *testing.T) {
 		[]wdclient.Location{loc("d")})
 	assert.Equal(t, []string{"b", "d"}, urls(order))
 	assert.Equal(t, []string{"c"}, urls(deleter))
+}
+
+func TestTierCompactRerunTakesReplicaNotCompactedYet(t *testing.T) {
+	// an interrupted run compacted the first replica only
+	c := newTierDownloadCluster(t, tierReplicaRemote, tierReplicaRemote)
+	c.garbage = map[pb.ServerAddress]float64{c.servers[1]: 0.5}
+	topo, err := c.readTopology()
+	assert.NoError(t, err)
+
+	env := &CommandEnv{option: &ShellOptions{GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())}}
+	rv := remoteVolumeInfo{vid: 7, collection: "c", remoteStorageName: "s3.default"}
+	// the fake servers cannot compact, so the run ends after the download
+	doVolumeTierCompact(env, io.Discard, topo, rv, 0.3, 0)
+	assert.Equal(t, tierReplicaLocal, c.replicas[c.servers[1]], "the replica with garbage is not downloaded")
+}
+
+func TestTierCompactErrorNamesTheRerunThatResumes(t *testing.T) {
+	// every replica is compacted, and the run stopped before it released them
+	c := newTierDownloadCluster(t, tierReplicaRemote, tierReplicaRemote)
+	topo, err := c.readTopology()
+	assert.NoError(t, err)
+
+	env := &CommandEnv{option: &ShellOptions{GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())}}
+	rv := remoteVolumeInfo{vid: 7, collection: "c", remoteStorageName: "s3.default"}
+	assert.NoError(t, doVolumeTierCompact(env, io.Discard, topo, rv, 0.3, 0))
+	assert.Equal(t, 0, c.downloads, "a volume without garbage is left alone")
+
+	err = doVolumeTierCompact(env, io.Discard, topo, rv, 0, 0)
+	assert.ErrorContains(t, err, "volume.tier.compact -volumeId=7 -garbageThreshold=0")
+	assert.Equal(t, 1, c.downloads, "the named command does not skip")
+}
+
+func TestTierCompactErrorNamesTheUploadOfTheOnlyReplica(t *testing.T) {
+	c := newTierDownloadCluster(t, tierReplicaRemote)
+	topo, err := c.readTopology()
+	assert.NoError(t, err)
+
+	env := &CommandEnv{option: &ShellOptions{GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())}}
+	rv := remoteVolumeInfo{vid: 7, collection: "c", remoteStorageName: "s3.default"}
+	// the fake server can neither compact nor upload, so the volume stays local
+	err = doVolumeTierCompact(env, io.Discard, topo, rv, 0, 0)
+	assert.ErrorContains(t, err, "run volume.tier.upload -volumeId=7 -dest=s3.default to resume")
+
+	topo, err = c.readTopology()
+	assert.NoError(t, err)
+	_, found, err := findRemoteVolumeInTopology(topo, 7, "")
+	assert.NoError(t, err)
+	assert.False(t, found, "a rerun finds the volume")
 }

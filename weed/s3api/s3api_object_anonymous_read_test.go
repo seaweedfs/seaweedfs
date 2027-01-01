@@ -140,6 +140,59 @@ func TestAnonymousObjectACLRead(t *testing.T) {
 	}
 }
 
+// An object ACL without grants is an ACL: the one of the bucket does not apply in its place.
+func TestPutObjectAclWithoutGrants(t *testing.T) {
+	owner := []byte(AccountAdmin.Id)
+	admin := &Identity{Name: "admin", Account: &AccountAdmin, Actions: []Action{s3_constants.ACTION_ADMIN}}
+	for stored, acl := range map[string][]byte{
+		"private":     []byte(`[{"Grantee":{"ID":"admin","Type":"CanonicalUser"},"Permission":"FULL_CONTROL"}]`),
+		"public read": anonymousReadGrant("READ"),
+		"no ACL":      nil,
+	} {
+		for list, xml := range map[string]string{"empty list": `<AccessControlList/>`, "no list": ``} {
+			t.Run(stored+"/"+list, func(t *testing.T) {
+				filer := newStampingFiler(t)
+				filer.entries["/buckets/b"] = &filer_pb.Entry{Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtAmzOwnerKey:  owner,
+					s3_constants.ExtOwnershipKey: []byte(s3_constants.OwnershipObjectWriter),
+					s3_constants.ExtAmzAclKey:    anonymousReadGrant("READ"),
+				}}
+				entry := anonymousReadEntry(acl)
+				entry.Extended[s3_constants.ExtAmzOwnerKey] = owner
+				filer.entries["/buckets/b/o"] = entry
+
+				s3a := newPutTestServer(t, startFakeFiler(t, filer))
+				s3a.bucketConfigCache.Remove("b")
+				s3a.iam = &IdentityAccessManagement{isAuthEnabled: true}
+				s3a.policyEngine = NewBucketPolicyEngine()
+				s3a.iam.policyEngine = s3a.policyEngine
+				s3a.bucketRegistry = NewBucketRegistry(s3a)
+
+				send := func(handler http.HandlerFunc, method, body string) *httptest.ResponseRecorder {
+					r := httptest.NewRequest(method, "/b/o?acl", strings.NewReader(body))
+					r = mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "o"})
+					r = r.WithContext(s3_constants.SetIdentityInContext(r.Context(), admin))
+					r.Header.Set(s3_constants.AmzAccountId, AccountAdmin.Id)
+					rr := httptest.NewRecorder()
+					handler(rr, r)
+					return rr
+				}
+				rr := send(s3a.PutObjectAclHandler, http.MethodPut, `<AccessControlPolicy><Owner><ID>admin</ID></Owner>`+xml+`</AccessControlPolicy>`)
+				require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+				for _, method := range []string{http.MethodGet, http.MethodHead} {
+					rr = serveAnonymousRead(s3a, method, "o", "", nil)
+					require.Equal(t, http.StatusForbidden, rr.Code, "%s: %s", method, rr.Body.String())
+				}
+				rr = send(s3a.GetObjectAclHandler, http.MethodGet, "")
+				require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+				require.Contains(t, rr.Body.String(), "FULL_CONTROL")
+				require.NotContains(t, rr.Body.String(), "AllUsers")
+			})
+		}
+	}
+}
+
 func TestAnonymousObjectACLRangeConditionalAndRevocation(t *testing.T) {
 	s3a, f := newAnonymousReadTestServer(t)
 	f.entries["/buckets/b/o"] = anonymousReadEntry(anonymousReadGrant("READ"))
@@ -314,13 +367,17 @@ func TestSignedReadOfWhatIsPublic(t *testing.T) {
 	}
 
 	t.Run("object", func(t *testing.T) {
-		_, _, send := newServer(t, false)
+		_, identity, send := newServer(t, false)
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
 			require.Equal(t, 200, send(method, "/public", nil).Code, method)
 			require.Equal(t, 403, send(method, "/private", nil).Code, method)
 			require.Equal(t, 403, send(method, "/missing", nil).Code, method)
 		}
 		require.Equal(t, "hello world", send(http.MethodGet, "/public", nil).Body.String())
+		require.Equal(t, 403, send(http.MethodGet, "/private?versionId=x", nil).Code)
+		identity.Account, identity.Actions = &AccountAdmin, []Action{"Read:" + bucket}
+		require.Equal(t, 400, send(http.MethodGet, "/private?versionId=x", nil).Code)
+		identity.Actions = []Action{"Read:another-bucket"}
 		for _, target := range []string{"/public?acl", "/public?tagging", "/public?attributes", "/", "/?list-type=2"} {
 			require.Equal(t, 403, send(http.MethodGet, target, nil).Code, target)
 		}
@@ -455,7 +512,53 @@ func TestWriteToVersionFileKey(t *testing.T) {
 		require.Equal(t, s3err.ErrNone, s3a.checkVersionFileWrite("b", "o.versions/v_v2", "t"), state)
 		require.Equal(t, s3err.ErrNone, s3a.checkVersionFileWrite("b", "u.versions/v_literal", "t"), state)
 		require.Equal(t, s3err.ErrNone, s3a.checkVersionFileWrite("b", "o", "t"), state)
+
+		for _, key := range []string{"o.versions/v_v1/x", "o.versions/v_v1/d/", "o.versions/v_v1/d/x.versions/v_v2", "o.versions/v_null/x", "u.versions/v_null/"} {
+			require.Equal(t, s3err.ErrAccessDenied, s3a.checkVersionFileWrite("b", key, "t"), "%s %s", state, key)
+			_, code := s3a.deleteVersionedObject(httptest.NewRequest(http.MethodDelete, "/b/"+key, nil), "b", key, "", state, nil)
+			require.Equal(t, s3err.ErrAccessDenied, code, "%s %s", state, key)
+		}
+		for _, key := range []string{"o.versions/v_v2/x", "u.versions/v_literal/x", "o.versions/x/y", "o.versions/v_nullable/x"} {
+			require.Equal(t, s3err.ErrNone, s3a.checkVersionFileWrite("b", key, "t"), "%s %s", state, key)
+		}
 	}
+}
+
+func TestMarkNotVersion(t *testing.T) {
+	s3a, _ := newAnonymousReadTestServer(t)
+	const id = "400000000000000100000000000000ab"
+	for _, tc := range []struct{ key, stamped, want string }{
+		{"o.versions/v_" + id, "", "null"},
+		{"d/.versions/v_" + id, "", "null"},
+		{"o.versions/v_" + id, id, id},
+		{"o.versions/v_literal", "", ""},
+		{"o.versions/v_null", "", ""},
+		{"o/v_" + id, "", ""},
+		{"o", "", ""},
+	} {
+		entry := &filer_pb.Entry{}
+		if tc.stamped != "" {
+			entry.Extended = map[string][]byte{s3_constants.ExtVersionIdKey: []byte(tc.stamped)}
+		}
+		s3a.markNotVersion(tc.key, entry)
+		require.Equal(t, tc.want, string(entry.Extended[s3_constants.ExtVersionIdKey]), tc.key)
+	}
+}
+
+func TestClearedMarkerKeepsTheLatestVersionPointer(t *testing.T) {
+	entry := &filer_pb.Entry{Name: "o.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: "text/plain"}, Extended: map[string][]byte{
+		s3_constants.ExtETagKey:                  []byte("etag"),
+		s3_constants.ExtVersionIdKey:             []byte("null"),
+		s3_constants.ExtLatestVersionIdKey:       []byte("v1"),
+		s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
+		s3_constants.ExtNullVersionIsLatestKey:   []byte("true"),
+	}}
+	entry.ClearDirectoryKeyObject()
+	require.Equal(t, map[string][]byte{
+		s3_constants.ExtLatestVersionIdKey:       []byte("v1"),
+		s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
+		s3_constants.ExtNullVersionIsLatestKey:   []byte("true"),
+	}, entry.Extended)
 }
 
 func TestWriteToVersionFileKeyReadsLogicalOwner(t *testing.T) {

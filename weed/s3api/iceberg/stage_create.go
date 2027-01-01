@@ -85,10 +85,9 @@ func (s *Server) pruneExpiredStageCreateMarkers(ctx context.Context, bucketName 
 				continue
 			}
 
-			for _, name := range []string{resp.Entry.Name, strings.TrimSuffix(resp.Entry.Name, ".json")} {
-				if err := filer_pb.DoRemove(opCtx, client, markerDir, name, true, true, true, false, nil); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-					return err
-				}
+			// The marker stays with files under Object Lock, for a later try.
+			if err := removeStageCreate(opCtx, client, markerDir, strings.TrimSuffix(resp.Entry.Name, ".json")); err != nil && !errors.Is(err, s3tables.ErrObjectLocked) {
+				return err
 			}
 		}
 	})
@@ -160,11 +159,11 @@ func (s *Server) loadLatestStageCreateMarker(ctx context.Context, bucketName str
 	return latestMarker, nil
 }
 
-func (s *Server) writeStageCreateMarker(ctx context.Context, bucketName string, namespace []string, tableName string, tableUUID uuid.UUID, location string, stagedMetadataLocation string, holdUntil time.Time) error {
+func (s *Server) writeStageCreateMarker(ctx context.Context, bucketName string, namespace []string, tableName string, tableUUID uuid.UUID, location string, stagedMetadataLocation string, stagedAt, holdUntil time.Time) error {
 	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	now := time.Now().UTC()
+	now := stagedAt.UTC()
 	expiresAt := now.Add(stageCreateMarkerTTL)
 	if holdUntil.After(expiresAt) {
 		expiresAt = holdUntil.UTC()
@@ -262,20 +261,26 @@ func (s *Server) writeStageCreateMarker(ctx context.Context, bucketName string, 
 	})
 }
 
-// deleteStageCreate removes one stage: its marker and its staged metadata.
+// deleteStageCreate removes one stage: its staged metadata and its marker.
 func (s *Server) deleteStageCreate(ctx context.Context, bucketName string, namespace []string, tableName string, tableUUID uuid.UUID) error {
 	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	markerDir := stageCreateMarkerDir(bucketName, namespace, tableName)
 	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		for _, name := range []string{tableUUID.String() + ".json", tableUUID.String()} {
-			if err := filer_pb.DoRemove(opCtx, client, markerDir, name, true, true, true, false, nil); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-				return err
-			}
-		}
-		return nil
+		return removeStageCreate(opCtx, client, markerDir, tableUUID.String())
 	})
+}
+
+// removeStageCreate removes the staged metadata of a stage and then its marker,
+// without which nothing would find what is left.
+func removeStageCreate(ctx context.Context, client filer_pb.SeaweedFilerClient, markerDir, stage string) error {
+	for _, name := range []string{stage, stage + ".json"} {
+		if err := s3tables.RemoveUnlocked(ctx, client, path.Join(markerDir, name)); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			return err
+		}
+	}
+	return nil
 }
 
 // deleteStageCreateMarkers removes the stages of the table that its record at

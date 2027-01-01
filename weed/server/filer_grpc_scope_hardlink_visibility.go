@@ -24,9 +24,9 @@ func scopeWritesSharedHardLink(stored, requested *filer_pb.Entry) error {
 }
 
 // checkScopeHardLinkWrite rechecks the stored count under the handler's path
-// lock. It does not change the shared registry's existing concurrency model.
+// lock, for gRPC and for the HTTP writes that keep the link. It does not change the shared registry's existing concurrency model.
 func checkScopeHardLinkWrite(ctx context.Context, stored *filer.Entry, requested *filer_pb.Entry) error {
-	if !scopeKeepOnly(ctx) || stored == nil {
+	if !isPathScoped(ctx) || stored == nil {
 		return nil
 	}
 	if err := scopeWritesSharedHardLink(stored.ToProtoEntry(), requested); err != nil {

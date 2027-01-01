@@ -33,7 +33,7 @@ func newSTSTestServer(t *testing.T) (*IamGrpcServer, context.Context, *integrati
 		Action:   policy_engine.NewStringOrStringSlice("s3:GetObject"),
 		Resource: policy_engine.NewStringOrStringSlicePtr("arn:aws:s3:::bucket/*"),
 	}}}
-	require.NoError(t, s.credentialManager.CreatePolicy(context.Background(), "read-bucket", doc))
+	require.NoError(t, s.credentialManager.PutPolicy(context.Background(), "read-bucket", doc))
 	ctx := ctxWithBearer(string(security.GenJwtForFilerAdmin(security.SigningKey(testIamSigningKey), 60)))
 	return s, ctx, providers, roles
 }

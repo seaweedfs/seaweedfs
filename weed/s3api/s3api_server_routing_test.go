@@ -665,3 +665,20 @@ func TestRouting_BucketCorsAndVersioningWritesNeedTheirActions(t *testing.T) {
 		assert.Equal(t, policyAction, "s3:"+iamMapToIdentitiesAction(identityAction), identityAction)
 	}
 }
+
+// A configuration that cannot be loaded is an error of the server, not a denial.
+func TestRouting_IAMOwnerLookupFails(t *testing.T) {
+	router := mux.NewRouter()
+	s3a := setupRoutingTestServer(t)
+	s3a.iam.credentialManager = &credential.CredentialManager{Store: &configStore{}}
+	s3a.registerRouter(router)
+
+	body := "Action=GetAccessKeyLastUsed&AccessKeyId=key"
+	req, _ := http.NewRequest("POST", "http://localhost/", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	signRoutingTestRequest(t, req, body, "iam")
+
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusInternalServerError, rr.Code, rr.Body.String())
+}

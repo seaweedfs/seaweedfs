@@ -21,9 +21,7 @@ Two mounts for SeaweedFS written in Rust, on one client library:
   the files that lost some fail.
 - **`crates/sw-fuse`**: the FUSE mount.
 - **`kernel/`**: the module, and the protocol of its device in `swvfs_proto.h`.
-  It is developed in
-  [seaweedvfs-kmod](https://github.com/seaweedfs/seaweedvfs-kmod); this is a
-  copy. Linux 6.1 and later.
+  This is the source of the module: change it here. Linux 6.1 and later.
 - **`packaging/`**: deb and rpm packages with DKMS, systemd units, the helper of
   `mount -t seaweedvfs`, and Kubernetes and Talos manifests.
 

@@ -18,7 +18,7 @@ func TestNewGzipReaderAfterOthers(t *testing.T) {
 	}
 	first, second := strings.Repeat("first ", 10000), strings.Repeat("second", 20000)
 
-	r, err := NewGzipReader(bytes.NewReader(zip(first)))
+	r, err := NewGzipReader(bytes.NewReader(zip(first)), 1<<20)
 	require.NoError(t, err)
 	head := make([]byte, 100)
 	_, err = io.ReadFull(r, head)
@@ -26,7 +26,7 @@ func TestNewGzipReaderAfterOthers(t *testing.T) {
 	require.NoError(t, r.Close())
 	require.NoError(t, r.Close(), "closed twice, given back once")
 
-	_, err = NewGzipReader(strings.NewReader("this is not compressed"))
+	_, err = NewGzipReader(strings.NewReader("this is not compressed"), 1<<20)
 	require.Error(t, err)
 
 	var wg sync.WaitGroup
@@ -39,7 +39,7 @@ func TestNewGzipReaderAfterOthers(t *testing.T) {
 				want = second
 			}
 			for range 20 {
-				r, err := NewGzipReader(bytes.NewReader(zip(want)))
+				r, err := NewGzipReader(bytes.NewReader(zip(want)), int64(len(want)))
 				if err != nil {
 					t.Error(err)
 					return
@@ -53,4 +53,23 @@ func TestNewGzipReaderAfterOthers(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestSizeLimitOfGzipReader(t *testing.T) {
+	plain := bytes.Repeat([]byte("plain"), 100000)
+	zipped, err := GzipData(plain)
+	require.NoError(t, err)
+
+	for _, over := range []int{0, 1, len(plain)} {
+		r, err := NewGzipReader(bytes.NewReader(zipped), int64(len(plain)-over))
+		require.NoError(t, err)
+		got, err := io.ReadAll(r)
+		if over == 0 {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, ErrOverSizeLimit)
+		}
+		require.True(t, bytes.Equal(plain[:len(plain)-over], got), "%d bytes", len(got))
+		require.NoError(t, r.Close())
+	}
 }

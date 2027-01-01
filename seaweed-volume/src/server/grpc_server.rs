@@ -270,7 +270,22 @@ fn save_state_file(
     }
     use prost::Message;
     let buf = state.encode_to_vec();
-    std::fs::write(path, buf)
+    // Written beside it first: a write in place that is cut short loses the state.
+    let tmp = format!("{}.tmp", path);
+    let saved = std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            std::io::Write::write_all(&mut f, &buf)?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = saved {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = crate::storage::volume::fsync_dir(path) {
+        tracing::warn!("store state in {}: {}", path, e);
+    }
+    Ok(())
 }
 
 /// Load VolumeServerState from a state.pb file (matches Go's State.Load).
@@ -1083,11 +1098,25 @@ impl VolumeGrpcService {
     }
 }
 
+/// The .dat of a tier-down until it is renamed into place. Dropping removes what
+/// a failed download left.
+struct StagedDat(String);
+
+impl Drop for StagedDat {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.0)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("could not remove the incomplete download {}: {}", self.0, e);
+        }
+    }
+}
+
 /// Keeps `vid` in `tier_moves_in_flight` for one tier move, including the
 /// transfer the handler spawns. Dropping releases the claim; the handlers drop
 /// it before sending the result, which can wait on a slow reader. A copy of
 /// the volume refuses while the claim is held, and the claim refuses while a
-/// copy is in flight: a failed tier-down removes the .dat a copy would own.
+/// copy is in flight: a tier-down replaces the .dat a copy would own.
 struct TierMoveClaim {
     state: Arc<VolumeServerState>,
     vid: VolumeId,
@@ -5399,7 +5428,7 @@ impl VolumeServer for VolumeGrpcService {
         let claim = TierMoveClaim::try_new(&self.state, vid)?;
 
         // Validate volume and get remote storage info
-        let (dat_path, storage_name, storage_key, remote_modified_secs) = {
+        let (dat_path, storage_name, storage_key, remote_modified_secs, remote_size) = {
             let store = self.state.store.read().unwrap();
             let (_, vol) = store
                 .find_volume(vid)
@@ -5420,23 +5449,30 @@ impl VolumeServer for VolumeGrpcService {
                 )));
             }
 
-            // Check if the dat file already exists locally (matches Go's DataBackend DiskFile check)
-            let dat_path = vol.dat_path();
-            if std::path::Path::new(&dat_path).exists() {
+            // A .dat file beside a tiered volume is not its data: a crash or
+            // the upload left it there.
+            if vol.remote_dat_file().is_none() && vol.has_data_backend() {
                 return Err(Status::failed_precondition(format!(
                     "volume {} is already on local disk",
                     vid
                 )));
             }
 
-            let remote_modified_secs = vol
+            let dat_path = vol.dat_path();
+            let (remote_modified_secs, remote_size) = vol
                 .volume_info()
                 .files
                 .first()
-                .map(|f| f.modified_time)
-                .unwrap_or(0);
+                .map(|f| (f.modified_time, f.file_size))
+                .unwrap_or((0, 0));
 
-            (dat_path, storage_name, storage_key, remote_modified_secs)
+            (
+                dat_path,
+                storage_name,
+                storage_key,
+                remote_modified_secs,
+                remote_size,
+            )
         };
 
         // Look up the S3 tier backend
@@ -5462,8 +5498,7 @@ impl VolumeServer for VolumeGrpcService {
         tokio::spawn(async move {
             let result: Result<(), Status> = async {
                 // Nothing below is worth doing for a caller that has already
-                // gone, and the download would overwrite a .dat path the volume
-                // still reports as absent.
+                // gone.
                 if tx.is_closed() {
                     return Err(Status::cancelled(format!(
                         "volume {} tier move from remote cancelled by caller",
@@ -5471,12 +5506,14 @@ impl VolumeServer for VolumeGrpcService {
                     )));
                 }
 
-                // Download the .dat file from S3 with progress
+                // Download beside the .dat: a file left by a crash or kept by the
+                // upload is only replaced by a complete one.
+                let staged = StagedDat(format!("{dat_path}.tmp"));
                 let tx_progress = tx.clone();
                 let mut last_report = std::time::Instant::now();
                 let storage_name_clone = storage_name.clone();
-                let _size = backend
-                    .download_file(&dat_path, &storage_key, move |processed, percentage| {
+                let size = backend
+                    .download_file(&staged.0, &storage_key, move |processed, percentage| {
                         // Checked on every part, not only where progress is
                         // reported: the report is rate-limited to one a second,
                         // so its result alone would miss a caller that left in
@@ -5511,42 +5548,32 @@ impl VolumeServer for VolumeGrpcService {
                     })
                     .await
                     .map_err(|e| {
-                        // download_file pre-allocates the destination to the
-                        // object's full size, so an aborted download leaves a
-                        // .dat that is the right length and the wrong content.
-                        // It has to go: this handler refuses to run at all when
-                        // a local .dat exists, so leaving one wedges every
-                        // retry on "already on local disk", and a restart would
-                        // load the sparse file as the volume's data.
-                        if let Err(rm) = std::fs::remove_file(&dat_path)
-                            && rm.kind() != std::io::ErrorKind::NotFound
-                        {
-                            tracing::warn!(
-                                "volume {} could not remove the incomplete download {}: {}",
-                                vid,
-                                dat_path,
-                                rm
-                            );
-                        }
                         crate::server::status_with_context(
                             &format!("backend {} copy file {}", storage_name_clone, dat_path),
                             e.into(),
                         )
                     })?;
 
+                if remote_size > 0 && size != remote_size {
+                    return Err(Status::failed_precondition(format!(
+                        "volume {}: {} on {} has {} bytes, the volume has {}",
+                        vid, storage_key, storage_name, size, remote_size
+                    )));
+                }
+
                 // Restore the .dat mtime so a reload computes TTL from real data age,
                 // not download time (matches Go VolumeTierMoveDatFromRemote).
                 if remote_modified_secs > 0 {
                     let modified_ts_ns =
                         (remote_modified_secs as i64).saturating_mul(1_000_000_000);
-                    if let Err(e) = set_file_mtime(&dat_path, modified_ts_ns) {
+                    if let Err(e) = set_file_mtime(&staged.0, modified_ts_ns) {
                         tracing::warn!(
                             "volume {} restore data file {} modified time: {}",
                             vid,
                             dat_path,
                             e
                         );
-                    } else if let Ok(dat_file) = tokio::fs::File::open(&dat_path).await {
+                    } else if let Ok(dat_file) = tokio::fs::File::open(&staged.0).await {
                         // Persist the restored mtime past the download's content fsync;
                         // best-effort, only TTL accuracy depends on it surviving a crash.
                         if let Err(e) = dat_file.sync_all().await {
@@ -5558,15 +5585,6 @@ impl VolumeServer for VolumeGrpcService {
                             );
                         }
                     }
-                }
-
-                // fsync the directory so the freshly downloaded .dat is durably linked
-                // before we rewrite the .vif and (later) delete the shared remote object.
-                if let Err(e) = crate::storage::volume::fsync_dir(&dat_path) {
-                    return Err(Status::internal(format!(
-                        "volume {} fsync dir for {}: {}",
-                        vid, dat_path, e
-                    )));
                 }
 
                 // Trim the remote reference, persist the .vif, and swap to the local
@@ -5617,6 +5635,18 @@ impl VolumeServer for VolumeGrpcService {
                             vid
                         )));
                     }
+
+                    // Put the .dat in place and fsync the directory, so that it is
+                    // durably linked before we rewrite the .vif and (later) delete
+                    // the shared remote object.
+                    std::fs::rename(&staged.0, &dat_path)
+                        .and_then(|()| crate::storage::volume::fsync_dir(&dat_path))
+                        .map_err(|e| {
+                            Status::internal(format!(
+                                "volume {} put {} in place: {}",
+                                vid, dat_path, e
+                            ))
+                        })?;
 
                     // Snapshot the remote reference before dropping it: the
                     // refresh it triggers can fail, and a half-applied transition
@@ -5802,13 +5832,16 @@ impl VolumeServer for VolumeGrpcService {
                 .ok_or_else(|| Status::not_found(format!("not found volume id {}", vid)))?;
         }
 
-        if req.offset < 0
-            || req.size <= 0
-            || req.size > crate::storage::needle::needle::MAX_NEEDLE_DATA_SIZE as i64
-        {
+        // The data is held in memory. Mirrors Go's FetchAndWriteNeedle.
+        let size_limit = self
+            .state
+            .file_size_limit_bytes
+            .max(MAX_REMOTE_CACHE_CHUNK_SIZE)
+            .min(crate::storage::needle::needle::MAX_NEEDLE_DATA_SIZE as i64);
+        if req.offset < 0 || req.size <= 0 || req.size > size_limit {
             return Err(Status::invalid_argument(format!(
-                "invalid read range: offset {} size {}",
-                req.offset, req.size
+                "invalid read range: offset {} size {}, limit {}",
+                req.offset, req.size, size_limit
             )));
         }
         let remote_location = req
@@ -9486,6 +9519,10 @@ impl EcDecodeJob {
     }
 }
 
+/// The largest chunk that the filer caches a remote object in. Mirrors Go's
+/// maxRemoteCacheChunkSize.
+const MAX_REMOTE_CACHE_CHUNK_SIZE: i64 = 256 << 20;
+
 /// The base bound on one `fetch_and_write_needle` replica write, from connect to
 /// the response status. Mirrors the Go volume server's fetchAndWriteReplicaTimeout.
 const FETCH_AND_WRITE_REPLICA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -9605,6 +9642,15 @@ impl CompactionPause {
         }
     }
 
+    /// How long a pause that starts at `now` may last.
+    fn bound(&self, now: std::time::Instant) -> std::time::Duration {
+        let remaining = self.remaining.get();
+        match self.caller_deadline {
+            Some(deadline) => remaining.min(deadline.saturating_duration_since(now) / 2),
+            None => remaining,
+        }
+    }
+
     /// Blocks the compaction thread while the container is near its memory
     /// limit, until the allowance is spent. It returns false only when
     /// `cancelled` reports that the caller went away first. Go's
@@ -9617,19 +9663,13 @@ impl CompactionPause {
         if !pressure.refusing() {
             return true;
         }
-        let remaining = self.remaining.get();
-        let wait = match self.caller_deadline {
-            Some(deadline) => {
-                remaining.min(deadline.saturating_duration_since(std::time::Instant::now()) / 2)
-            }
-            None => remaining,
-        };
+        let start = std::time::Instant::now();
+        let wait = self.bound(start);
         if wait.is_zero() {
             return true;
         }
         crate::memory_pressure::MemoryPressure::refused(crate::memory_pressure::KIND_COMPACT);
         tracing::info!("compaction paused: container memory is near its limit");
-        let start = std::time::Instant::now();
         let deadline = start + wait;
         let resumed = loop {
             if !pressure.refusing() {
@@ -9647,7 +9687,7 @@ impl CompactionPause {
             std::thread::sleep(self.poll.min(deadline - now));
         };
         self.remaining
-            .set(remaining.saturating_sub(start.elapsed()));
+            .set(self.remaining.get().saturating_sub(start.elapsed()));
         resumed
     }
 }
@@ -10305,6 +10345,75 @@ mod tests {
                 assert!(read.is_err(), "size {size} left a local write");
             }
         }
+        http.abort();
+    }
+
+    /// A chunk over the limit is refused before the remote is asked for it, and
+    /// a store that answers with more than the range is not read to the end.
+    #[tokio::test]
+    async fn fetch_and_write_needle_bounds_what_it_reads() {
+        use crate::pb::remote_pb::{RemoteConf, RemoteStorageLocation};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const PART: usize = 64 * 1024;
+        const PARTS: usize = 4096;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let (asked, parts_sent) = (requests.clone(), sent.clone());
+        let http = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                let parts_sent = parts_sent.clone();
+                async move {
+                    axum::body::Body::from_stream(futures::stream::iter((0..PARTS).map(
+                        move |_| {
+                            parts_sent.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, std::io::Error>(bytes::Bytes::from_static(&[0u8; PART]))
+                        },
+                    )))
+                }
+            });
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let fetch = async |size: i64| {
+            service
+                .fetch_and_write_needle(Request::new(
+                    volume_server_pb::FetchAndWriteNeedleRequest {
+                        volume_id: 1,
+                        needle_id: 777,
+                        cookie: 0xaa,
+                        size,
+                        remote_conf: Some(RemoteConf {
+                            r#type: "s3".into(),
+                            name: "bounded".into(),
+                            s3_endpoint: endpoint.clone(),
+                            s3_force_path_style: true,
+                            s3_access_key: "fixture".into(),
+                            s3_secret_key: "fixture".into(),
+                            ..Default::default()
+                        }),
+                        remote_location: Some(RemoteStorageLocation {
+                            bucket: "bucket".into(),
+                            path: "object".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .unwrap_err()
+        };
+
+        let err = fetch(MAX_REMOTE_CACHE_CHUNK_SIZE + 1).await;
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+        assert_eq!(requests.load(Ordering::SeqCst), 0, "the remote was asked");
+
+        let err = fetch(10).await;
+        assert!(err.message().contains("bytes, want 10"), "{err}");
+        let sent = sent.load(Ordering::SeqCst);
+        assert!(sent < PARTS, "all {sent} parts were read");
         http.abort();
     }
 
@@ -11132,8 +11241,11 @@ mod tests {
             .remove("s3.tier_down_delete");
     }
 
-    /// An S3 endpoint that answers every request 404 with no body.
-    fn spawn_s3_not_found_server() -> (String, tokio::sync::oneshot::Sender<()>) {
+    /// An S3 endpoint that answers every request 404 with no body, except a HEAD
+    /// when `head_size` is the size to report.
+    fn spawn_s3_not_found_server(
+        head_size: Option<usize>,
+    ) -> (String, tokio::sync::oneshot::Sender<()>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -11145,9 +11257,19 @@ mod tests {
                 .build()
                 .unwrap();
             runtime.block_on(async move {
-                let app = axum::Router::new().fallback(axum::routing::any(|| async {
-                    axum::http::StatusCode::NOT_FOUND
-                }));
+                use axum::response::IntoResponse;
+                let app = axum::Router::new().fallback(axum::routing::any(
+                    move |method: axum::http::Method| async move {
+                        match head_size {
+                            Some(size) if method == axum::http::Method::HEAD => (
+                                axum::http::StatusCode::OK,
+                                [(axum::http::header::CONTENT_LENGTH, size.to_string())],
+                            )
+                                .into_response(),
+                            _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+                        }
+                    },
+                ));
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 let _ = ready_tx.send(());
                 axum::serve(listener, app)
@@ -11166,7 +11288,7 @@ mod tests {
     async fn test_tier_move_from_remote_missing_object_is_not_found() {
         let (service, tmp, shutdown_tx, _dat_bytes, _super_block_size, _delete_count) =
             make_remote_only_service("tier_down_missing");
-        let (endpoint, missing_shutdown_tx) = spawn_s3_not_found_server();
+        let (endpoint, missing_shutdown_tx) = spawn_s3_not_found_server(None);
         global_s3_tier_registry().write().unwrap().register(
             "s3.tier_down_missing".to_string(),
             S3TierBackend::new(&S3TierConfig {
@@ -11248,12 +11370,8 @@ mod tests {
             .remove("s3.tier_progress_abort");
     }
 
-    // An abandoned tier-down must leave the volume exactly as it found it. The
-    // partial .dat matters most: download_file pre-allocates the destination to
-    // the object's full size, this handler refuses to run while a local .dat
-    // exists, and a restart would load that file as the volume's data -- so a
-    // leftover wedges every retry on "already on local disk" and corrupts the
-    // volume on the way.
+    // An abandoned tier-down must leave the volume exactly as it found it,
+    // without the partial download.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_tier_move_from_remote_cancelled_leaves_the_volume_untouched() {
         let (service, tmp, shutdown_tx, _dat_bytes, _super_block_size, delete_count) =
@@ -11283,6 +11401,7 @@ mod tests {
                 "abandoned tier-down left a local .dat behind"
             );
         }
+        assert!(!std::path::Path::new(&format!("{dat_path}.tmp")).exists());
 
         {
             let store = service.state.store.read().unwrap();
@@ -11304,6 +11423,168 @@ mod tests {
             .write()
             .unwrap()
             .remove("s3.tier_down_cancel");
+    }
+
+    // A crash during a tier-down, or an upload that kept the local file, leaves
+    // a .dat beside a volume that still reads the remote object.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_tier_move_from_remote_replaces_a_leftover_dat() {
+        let (service, tmp, shutdown_tx, dat_bytes, _super_block_size, delete_count) =
+            make_remote_only_service("tier_down_leftover");
+        let dat_path = format!("{}/1.dat", tmp.path().to_str().unwrap());
+        // as long as the object, with a hole where the last parts belong
+        let mut partial = vec![0u8; dat_bytes.len()];
+        partial[..8].copy_from_slice(&dat_bytes[..8]);
+        std::fs::write(&dat_path, &partial).unwrap();
+
+        let mut stream = service
+            .volume_tier_move_dat_from_remote(Request::new(
+                volume_server_pb::VolumeTierMoveDatFromRemoteRequest {
+                    volume_id: 1,
+                    collection: String::new(),
+                    keep_remote_dat_file: true,
+                },
+            ))
+            .await
+            .expect("a leftover .dat must not pass for the downloaded volume")
+            .into_inner();
+        while let Some(message) = stream.next().await {
+            message.unwrap();
+        }
+
+        assert_eq!(std::fs::read(&dat_path).unwrap(), dat_bytes);
+        assert!(!std::path::Path::new(&format!("{dat_path}.tmp")).exists());
+        {
+            let store = service.state.store.read().unwrap();
+            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            assert!(!vol.has_remote_file());
+        }
+        assert_eq!(delete_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // now it is local, and a second download is refused
+        let err = service
+            .volume_tier_move_dat_from_remote(Request::new(
+                volume_server_pb::VolumeTierMoveDatFromRemoteRequest {
+                    volume_id: 1,
+                    collection: String::new(),
+                    keep_remote_dat_file: true,
+                },
+            ))
+            .await
+            .err()
+            .expect("a local volume was downloaded again");
+        assert!(err.message().contains("already on local disk"), "{err:?}");
+
+        let _ = shutdown_tx.send(());
+        global_s3_tier_registry()
+            .write()
+            .unwrap()
+            .remove("s3.tier_down_leftover");
+    }
+
+    // Another object took the key: it is shorter than what was uploaded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_tier_move_from_remote_refuses_an_object_of_another_size() {
+        let (service, tmp, shutdown_tx, dat_bytes, _super_block_size, _delete_count) =
+            make_remote_only_service("tier_down_shorter");
+        let (endpoint, short_shutdown_tx, delete_count) =
+            spawn_fake_s3_server(dat_bytes[..dat_bytes.len() - 8].to_vec());
+        global_s3_tier_registry().write().unwrap().register(
+            "s3.tier_down_shorter".to_string(),
+            S3TierBackend::new(&S3TierConfig {
+                access_key: "access".to_string(),
+                secret_key: "secret".to_string(),
+                region: "us-east-1".to_string(),
+                bucket: "bucket-a".to_string(),
+                endpoint,
+                storage_class: "STANDARD".to_string(),
+                force_path_style: true,
+            }),
+        );
+        let dat_path = format!("{}/1.dat", tmp.path().to_str().unwrap());
+        std::fs::write(&dat_path, &dat_bytes).unwrap();
+
+        let mut stream = service
+            .volume_tier_move_dat_from_remote(Request::new(
+                volume_server_pb::VolumeTierMoveDatFromRemoteRequest {
+                    volume_id: 1,
+                    collection: String::new(),
+                    keep_remote_dat_file: false,
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let err = stream
+            .next()
+            .await
+            .expect("the stream must carry the failure")
+            .expect_err("an object of another size must fail the tier-down");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+        assert_eq!(std::fs::read(&dat_path).unwrap(), dat_bytes);
+        assert!(!std::path::Path::new(&format!("{dat_path}.tmp")).exists());
+        {
+            let store = service.state.store.read().unwrap();
+            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            assert!(vol.has_remote_file());
+        }
+        assert_eq!(delete_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let _ = shutdown_tx.send(());
+        let _ = short_shutdown_tx.send(());
+        global_s3_tier_registry()
+            .write()
+            .unwrap()
+            .remove("s3.tier_down_shorter");
+    }
+
+    // The file that an upload kept can be the last good copy when the object is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_failed_tier_move_from_remote_keeps_a_leftover_dat() {
+        let (service, tmp, shutdown_tx, dat_bytes, _super_block_size, _delete_count) =
+            make_remote_only_service("tier_down_kept");
+        let (endpoint, missing_shutdown_tx) = spawn_s3_not_found_server(Some(dat_bytes.len()));
+        global_s3_tier_registry().write().unwrap().register(
+            "s3.tier_down_kept".to_string(),
+            S3TierBackend::new(&S3TierConfig {
+                access_key: "access".to_string(),
+                secret_key: "secret".to_string(),
+                region: "us-east-1".to_string(),
+                bucket: "bucket-a".to_string(),
+                endpoint,
+                storage_class: "STANDARD".to_string(),
+                force_path_style: true,
+            }),
+        );
+        let dat_path = format!("{}/1.dat", tmp.path().to_str().unwrap());
+        std::fs::write(&dat_path, &dat_bytes).unwrap();
+
+        let mut stream = service
+            .volume_tier_move_dat_from_remote(Request::new(
+                volume_server_pb::VolumeTierMoveDatFromRemoteRequest {
+                    volume_id: 1,
+                    collection: String::new(),
+                    keep_remote_dat_file: false,
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let err = stream
+            .next()
+            .await
+            .expect("the stream must carry the failure")
+            .expect_err("a failed GET must fail the tier-down");
+        assert!(err.message().contains("failed to get object"), "{err:?}");
+        assert_eq!(std::fs::read(&dat_path).unwrap(), dat_bytes);
+        assert!(!std::path::Path::new(&format!("{dat_path}.tmp")).exists());
+
+        let _ = shutdown_tx.send(());
+        let _ = missing_shutdown_tx.send(());
+        global_s3_tier_registry()
+            .write()
+            .unwrap()
+            .remove("s3.tier_down_kept");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -16936,19 +17217,35 @@ mod tests {
         use std::time::{Duration, Instant};
         let poll = Duration::from_millis(5);
         let never = || false;
+        let minute = Duration::from_secs(60);
         let fresh = move |pause| CompactionPause::new(pause, poll, None);
+        // No upper bound on a measured time: a busy machine exceeds any.
+        let pause_briefly = |pause: &CompactionPause| {
+            let pressure = Arc::new(crate::memory_pressure::MemoryPressure::default());
+            let lift = crate::memory_pressure::under_memory_pressure(&pressure);
+            let lift = std::cell::Cell::new(Some(lift));
+            let polls = std::cell::Cell::new(0);
+            let start = Instant::now();
+            assert!(pause.wait_out(&pressure, || {
+                if polls.replace(polls.get() + 1) == 10 {
+                    lift.take().unwrap()();
+                }
+                false
+            }));
+            start.elapsed()
+        };
 
         // No pressure does not wait.
         let pressure = Arc::new(crate::memory_pressure::MemoryPressure::default());
-        let start = Instant::now();
-        assert!(fresh(Duration::from_secs(60)).wait_out(&pressure, never));
-        assert!(start.elapsed() < Duration::from_millis(50));
+        let pause = fresh(minute);
+        assert!(pause.wait_out(&pressure, never));
+        assert_eq!(pause.remaining.get(), minute, "waited without pressure");
 
         // Waits until memory falls.
         let lift = crate::memory_pressure::under_memory_pressure(&pressure);
         let waiter = {
             let pressure = pressure.clone();
-            std::thread::spawn(move || fresh(Duration::from_secs(60)).wait_out(&pressure, never))
+            std::thread::spawn(move || fresh(minute).wait_out(&pressure, never))
         };
         std::thread::sleep(Duration::from_millis(60));
         assert!(
@@ -16966,104 +17263,58 @@ mod tests {
         let start = Instant::now();
         assert!(pause.wait_out(&pressure, never));
         assert!(start.elapsed() >= Duration::from_millis(40));
-        let start = Instant::now();
-        for _ in 0..10 {
-            assert!(pause.wait_out(&pressure, never));
-        }
         assert!(
-            start.elapsed() < Duration::from_millis(20),
-            "a later needle paused again"
+            pause.bound(Instant::now()).is_zero(),
+            "a later needle pauses again"
         );
+        assert!(pause.wait_out(&pressure, never));
 
         // Stops when the caller goes away.
         let deadline = Instant::now() + Duration::from_millis(30);
-        assert!(!fresh(Duration::from_secs(60)).wait_out(&pressure, || Instant::now() >= deadline));
+        assert!(!fresh(minute).wait_out(&pressure, || Instant::now() >= deadline));
 
         // A caller with a deadline shorter than twice the allowance (the
         // master and the vacuum worker give a small volume three minutes)
         // gets half its time left as the allowance, so the compaction goes
         // on and can finish before the caller gives up on it.
-        let caller_deadline = Instant::now() + Duration::from_millis(400);
-        let pause = CompactionPause::new(Duration::from_secs(60), poll, Some(caller_deadline));
-        let start = Instant::now();
+        let now = Instant::now();
+        let pause = CompactionPause::new(minute, poll, Some(now + Duration::from_millis(400)));
+        assert_eq!(pause.bound(now), Duration::from_millis(200));
         assert!(pause.wait_out(&pressure, never));
-        let waited = start.elapsed();
-        assert!(waited >= Duration::from_millis(150), "{waited:?}");
-        assert!(waited < Duration::from_millis(300), "{waited:?}");
-        assert!(
-            Instant::now() < caller_deadline,
-            "no time was left for the compaction"
-        );
+        assert!(now.elapsed() >= Duration::from_millis(200), "did not pause");
+        // That pause reached its bound under pressure that did not lift: the
+        // copy gets the rest of the time, not half of it again.
+        assert!(pause.bound(now).is_zero());
 
         // The bound holds at every pause, not only the first: a compaction
         // that paused briefly and then copied for most of the caller's time
         // still leaves half of what is left to the copy at its second pause.
-        let pressure = Arc::new(crate::memory_pressure::MemoryPressure::default());
-        let caller_deadline = Instant::now() + Duration::from_millis(600);
-        let pause = CompactionPause::new(Duration::from_secs(60), poll, Some(caller_deadline));
-        let lift = crate::memory_pressure::under_memory_pressure(&pressure);
-        let lifter = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            lift();
-        });
-        assert!(pause.wait_out(&pressure, never));
-        lifter.join().unwrap();
-        std::thread::sleep(Duration::from_millis(300)); // copying, under no pressure
-        let _lift = crate::memory_pressure::under_memory_pressure(&pressure);
-        let left = caller_deadline.saturating_duration_since(Instant::now());
-        let start = Instant::now();
-        assert!(pause.wait_out(&pressure, never));
-        let waited = start.elapsed();
-        assert!(
-            waited + Duration::from_millis(20) >= left / 2,
-            "{waited:?} of {left:?}"
-        );
-        assert!(
-            waited < left / 2 + Duration::from_millis(60),
-            "the second pause took more than half the time left: {waited:?} of {left:?}"
-        );
-        assert!(
-            Instant::now() < caller_deadline,
-            "no time was left for the compaction"
-        );
-        // That pause reached its bound under pressure that did not lift: the
-        // copy gets the rest of the time, not half of it again.
-        let start = Instant::now();
-        assert!(pause.wait_out(&pressure, never));
-        assert!(
-            start.elapsed() < Duration::from_millis(20),
-            "a pause after one that reached its bound"
-        );
+        let caller_deadline = Instant::now() + minute;
+        let pause = CompactionPause::new(minute, poll, Some(caller_deadline));
+        pause_briefly(&pause);
+        let later = caller_deadline - Duration::from_secs(20);
+        assert_eq!(pause.bound(later), Duration::from_secs(10));
 
-        // Only time spent paused counts: a compaction that copied for longer
-        // than the allowance between two pauses can still pause again.
-        let pressure = Arc::new(crate::memory_pressure::MemoryPressure::default());
-        let pause = fresh(Duration::from_millis(200));
-        let lift = crate::memory_pressure::under_memory_pressure(&pressure);
-        let lifter = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            lift();
-        });
-        assert!(pause.wait_out(&pressure, never));
-        lifter.join().unwrap();
+        // Only time spent paused counts: what a compaction copies between two
+        // pauses is not charged to the allowance.
+        let pause = fresh(minute);
+        let mut waited = pause_briefly(&pause);
         std::thread::sleep(Duration::from_millis(250)); // copying, under no pressure
-        let _lift = crate::memory_pressure::under_memory_pressure(&pressure);
-        let start = Instant::now();
-        assert!(pause.wait_out(&pressure, never));
-        let waited = start.elapsed();
+        waited += pause_briefly(&pause);
+        let charged = minute - pause.bound(Instant::now());
         assert!(
-            waited >= Duration::from_millis(100),
-            "the copying time was charged to the allowance: {waited:?}"
+            charged <= waited,
+            "the copying time was charged to the allowance: {charged:?} of {waited:?}"
         );
         assert!(
-            waited < Duration::from_millis(190),
-            "the first pause was not charged: {waited:?}"
+            charged >= 20 * poll,
+            "a pause was not charged: {charged:?}"
         );
     }
 
     /// The pause is bounded by the caller's `grpc-timeout`, as Go bounds it by
     /// the stream context's deadline: under pressure that does not lift, a
-    /// compaction whose caller allows it 600 ms pauses for about half of that
+    /// compaction whose caller allows it 4 seconds pauses for about half of that
     /// and then completes, rather than for the 5-minute allowance.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_vacuum_compact_pause_follows_the_caller_deadline() {
@@ -17091,14 +17342,14 @@ mod tests {
         });
         request
             .metadata_mut()
-            .insert("grpc-timeout", "600m".parse().unwrap());
+            .insert("grpc-timeout", "4S".parse().unwrap());
         let start = std::time::Instant::now();
         let mut stream = service
             .vacuum_volume_compact(request)
             .await
             .unwrap()
             .into_inner();
-        let finished = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while let Some(message) = stream.next().await {
                 message.expect("the compaction must succeed");
             }
@@ -17110,11 +17361,11 @@ mod tests {
         );
         let elapsed = start.elapsed();
         assert!(
-            elapsed >= std::time::Duration::from_millis(250),
+            elapsed >= std::time::Duration::from_millis(1900),
             "the compaction did not pause: {elapsed:?}"
         );
         assert!(
-            elapsed < std::time::Duration::from_millis(600),
+            elapsed < std::time::Duration::from_secs(4),
             "the compaction ran past the caller's deadline: {elapsed:?}"
         );
     }
@@ -19977,30 +20228,62 @@ mod tests {
         assert_eq!(state.state_version.load(Ordering::Relaxed), 0);
         std::fs::remove_dir(&path).unwrap();
 
-        // Opening a FIFO to write waits for a reader, as a slow disk would.
-        let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // Opening a FIFO to write waits for a reader, as a slow disk would. It
+        // cannot be synced, so this save then fails.
+        let tmp_path = tmp.path().join("state.pb.tmp");
+        let fifo = std::ffi::CString::new(tmp_path.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
         let (finish, finished) = std::sync::mpsc::channel::<()>();
         let disk = std::thread::spawn(move || {
             let held = finished.recv_timeout(std::time::Duration::from_secs(10));
-            std::fs::read(&path).unwrap();
+            std::fs::read(&tmp_path).unwrap();
             held.is_ok()
         });
-        let saving = tokio::spawn(async move { service.set_state(enter()).await });
+        let service = Arc::new(service);
+        let saver = service.clone();
+        let saving = tokio::spawn(async move { saver.set_state(enter()).await });
         let mut published_early = false;
         for _ in 0..100 {
             published_early |= state.maintenance.load(Ordering::Relaxed);
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
         let _ = finish.send(());
-        let saved = saving.await.unwrap().unwrap().into_inner().state.unwrap();
+        saving.await.unwrap().unwrap_err();
         assert!(disk.join().unwrap(), "the save held the runtime worker");
         assert!(
-            !published_early,
+            !published_early && !state.maintenance.load(Ordering::Relaxed),
             "in maintenance before the state was saved"
         );
+        assert!(!path.exists() && !tmp.path().join("state.pb.tmp").exists());
+
+        let saved = service.set_state(enter()).await.unwrap();
+        let saved = saved.into_inner().state.unwrap();
+        assert_eq!(load_state_file(path.to_str().unwrap()), Some(saved.clone()));
         assert!(saved.maintenance && state.maintenance.load(Ordering::Relaxed));
         assert_eq!(state.state_version.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_save_replaces_the_state_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.pb");
+        let path = path.to_str().unwrap();
+        let old = volume_server_pb::VolumeServerState {
+            maintenance: true,
+            version: 1,
+        };
+        let new = volume_server_pb::VolumeServerState {
+            maintenance: false,
+            version: 2,
+        };
+        save_state_file(path, &old).unwrap();
+        let before = tmp.path().join("before");
+        std::fs::hard_link(path, &before).unwrap();
+        save_state_file(path, &new).unwrap();
+
+        assert_eq!(load_state_file(before.to_str().unwrap()), Some(old));
+        assert_eq!(load_state_file(path), Some(new));
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
     }
 
     /// A shard that fails to mount stops the batch, but the shards mounted

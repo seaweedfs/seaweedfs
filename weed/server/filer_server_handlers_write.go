@@ -21,6 +21,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var (
@@ -114,9 +116,14 @@ func (fs *FilerServer) PostHandler(w http.ResponseWriter, r *http.Request, conte
 		query.Get("dataNode"),
 		query.Get("saveInside"),
 	)
+	if err == nil {
+		err = fs.checkDestinationCollection(ctx, r.URL.Path, so)
+	}
 	if err != nil {
 		if errors.Is(err, ErrReadOnly) {
 			writeJsonError(w, r, http.StatusInsufficientStorage, err)
+		} else if status.Code(err) == codes.PermissionDenied {
+			writeJsonError(w, r, http.StatusForbidden, err)
 		} else if errors.Is(err, errInvalidTTL) {
 			writeJsonError(w, r, http.StatusBadRequest, err)
 		} else {
@@ -239,6 +246,9 @@ func (fs *FilerServer) move(ctx context.Context, w http.ResponseWriter, r *http.
 		if filer_pb.IsLockUnsettled(err) {
 			failedStatus = http.StatusServiceUnavailable
 		}
+		if status.Code(err) == codes.PermissionDenied {
+			failedStatus = http.StatusForbidden
+		}
 		err = fmt.Errorf("failed to move entry from '%s' to '%s', err: %s", src, dst, err)
 		writeJsonError(w, r, failedStatus, err)
 		return
@@ -289,7 +299,12 @@ func (fs *FilerServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = fs.filer.DeleteEntryMetaAndData(context.Background(), fullPath, isRecursive, ignoreRecursiveError, !skipChunkDeletion, false, nil, time.Time{})
+	deleteCtx := context.Background()
+	if !fullPath.IsClean() {
+		// Its event would name an entry with the clean path to everyone else.
+		deleteCtx = filer.WithSuppressedMetadataEvents(deleteCtx)
+	}
+	err = fs.filer.DeleteEntryMetaAndData(deleteCtx, fullPath, isRecursive, ignoreRecursiveError, !skipChunkDeletion, false, nil, time.Time{})
 	if err != nil && err != filer_pb.ErrNotFound {
 		glog.V(1).Infoln("deleting", objectPath, ":", err.Error())
 		writeJsonError(w, r, http.StatusInternalServerError, err)
@@ -322,6 +337,26 @@ func filerTTLSeconds(value string) (int32, error) {
 	return seconds, nil
 }
 
+// pathCollection returns the collection of a write to path that names none.
+func (fs *FilerServer) pathCollection(rule *filer_pb.FilerConf_PathConf, path string) string {
+	// required by buckets folder; direct writes keep path-rule precedence.
+	// S3 copy assigns the grouped bucket collection explicitly.
+	return util.Nvl(rule.Collection, fs.bucketDefaultCollection(path), fs.option.Collection)
+}
+
+// checkDestinationCollection refuses a write to path whose storage option is that
+// of another destination, if the caller is limited to paths and it would go to
+// another collection for that.
+func (fs *FilerServer) checkDestinationCollection(ctx context.Context, path string, so *operation.StorageOption) error {
+	if !isPathScoped(ctx) {
+		return nil
+	}
+	if own := fs.pathCollection(fs.filer.FilerConf.MatchStorageRule(path), path); so.Collection != own {
+		return status.Errorf(codes.PermissionDenied, "filer: collection %q is not %q of %s", so.Collection, own, path)
+	}
+	return nil
+}
+
 func (fs *FilerServer) detectStorageOption(ctx context.Context, requestURI, qCollection, qReplication string, ttlSeconds int32, diskType, dataCenter, rack, dataNode string) (*operation.StorageOption, error) {
 
 	rules := fs.filer.FilerConf.Snapshot()
@@ -344,10 +379,6 @@ func (fs *FilerServer) detectStorageOption(ctx context.Context, requestURI, qCol
 		maxFileNameLength = fs.filer.MaxFilenameLength
 	}
 
-	// required by buckets folder; direct writes keep path-rule precedence.
-	// S3 copy assigns the grouped bucket collection explicitly.
-	bucketDefaultCollection := fs.bucketDefaultCollection(requestURI)
-
 	if ttlSeconds == 0 {
 		var err error
 		ttlSeconds, err = filerTTLSeconds(rule.GetTtl())
@@ -356,7 +387,18 @@ func (fs *FilerServer) detectStorageOption(ctx context.Context, requestURI, qCol
 		}
 	}
 
-	collection := util.Nvl(qCollection, rule.Collection, bucketDefaultCollection, fs.option.Collection)
+	pathCollection := fs.pathCollection(rule, requestURI)
+	if qCollection != "" && isPathScoped(ctx) {
+		// It writes into the collection of its path, never another's.
+		if qCollection != pathCollection {
+			return nil, status.Errorf(codes.PermissionDenied, "filer: collection %q is not %q of %s", qCollection, pathCollection, requestURI)
+		}
+		qCollection = ""
+	}
+	collection := util.Nvl(qCollection, pathCollection)
+	if err := fs.filer.NoteNamedCollection(ctx, util.FullPath(requestURI), qCollection); err != nil {
+		return nil, err
+	}
 
 	// A placement overlay steers a bound collection's new volumes onto a tier.
 	// It sits between the explicit request and the filer.conf rule: it overrides

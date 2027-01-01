@@ -17,7 +17,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
-	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -114,7 +113,7 @@ func followMountedDir(option *RemoteSyncOptions, filerSource *source.FilerSource
 	if err != nil {
 		return err
 	}
-	processor := NewMetadataProcessor(eachEntryFunc, 128, lastOffsetTs.UnixNano())
+	processor := newWriteBackProcessor(eachEntryFunc, lastOffsetTs.UnixNano())
 
 	// Only the stream goroutine reads or writes mountEnded.
 	var mountEnded bool
@@ -330,7 +329,7 @@ func (option *RemoteSyncOptions) resumeFor(dir, mountKey string, mountLoc *remot
 	}
 	loc := dirRemoteLocation(mountKey, dir, mountLoc)
 	switch {
-	case !sameMountLocation(option.resumeLoc, loc):
+	case !filer.IsSameRemoteLocation(option.resumeLoc, loc):
 		glog.V(0).Infof("%s: mounted at %+v now, not %+v where it stopped: not resuming from %d", dir, loc, option.resumeLoc, option.resumeTsNs)
 		option.clearResume()
 	case storedNs != option.resumeStoredNs && storedNs != option.resumeTsNs:
@@ -441,7 +440,7 @@ func mountTableEnds(mountedDir, mountKey string, loc *remote_pb.RemoteStorageLoc
 		if readErr != nil {
 			return false, nil, fmt.Errorf("unmarshal mappings: %w", readErr)
 		}
-		if key == mountKey && sameMountLocation(newLoc, loc) {
+		if key == mountKey && filer.IsSameRemoteLocation(newLoc, loc) {
 			return false, nil, nil
 		}
 		moved = newLoc
@@ -485,10 +484,6 @@ func mountOf(table *filer_pb.Entry, dir string) (string, *remote_pb.RemoteStorag
 // renamed away, deleted, or written anywhere else no longer counts.
 func isMountTable(dir string, entry *filer_pb.Entry) bool {
 	return entry != nil && dir == filer.DirectoryEtcRemote && entry.Name == filer.REMOTE_STORAGE_MOUNT_FILE
-}
-
-func sameMountLocation(a, b *remote_pb.RemoteStorageLocation) bool {
-	return a != nil && b != nil && a.Name == b.Name && a.Bucket == b.Bucket && a.Path == b.Path
 }
 
 func (option *RemoteSyncOptions) makeEventProcessor(remoteStorage *remote_pb.RemoteConf, mountedDir string, remoteStorageMountLocation *remote_pb.RemoteStorageLocation, filerSource *source.FilerSource) (pb.ProcessMetadataFunc, error) {
@@ -562,7 +557,7 @@ func (option *RemoteSyncOptions) makeEventProcessor(remoteStorage *remote_pb.Rem
 
 		return nil
 	}
-	return recoverJob(mountedDir, eachEntryFunc), nil
+	return recoverJob(mountedDir, retryKeptVersion(option, eachEntryFunc)), nil
 }
 
 // recoverJob turns a panic in one directory's job into that job's error: the
@@ -759,6 +754,11 @@ func processCreateEvent(
 		glog.V(0).Infof("mkdir  %s", remote_storage.FormatLocation(dest))
 		return client.WriteDirectory(dest, remoteWriteEntry(message.NewEntry, storageClass))
 	}
+	if isRewrittenVersion {
+		if locked, err := nullVersionLocked(filerClient, message.NewParentPath); locked || err != nil {
+			return err
+		}
+	}
 	remoteEntry, writeErr := retriedWriteFile(client, filerSource, message.NewParentPath, remoteWriteEntry(message.NewEntry, storageClass), dest)
 	if errors.Is(writeErr, errSuperseded) {
 		glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(dest), writeErr)
@@ -774,10 +774,10 @@ func processCreateEvent(
 	if writeErr != nil {
 		return writeErr
 	}
-	// Skip updateLocalEntry for versioned rewrites: the logical
-	// object (e.g. file.xml) has no filer entry in versioned
-	// buckets, and stamping the internal v_* entry with a
-	// RemoteEntry for the logical key is semantically wrong.
+	// Skip updateLocalEntry for versioned rewrites: an entry at
+	// the logical key (e.g. file.xml) is another version, and
+	// stamping the internal v_* entry with a RemoteEntry for
+	// the logical key is semantically wrong.
 	// Replay is safe because S3 PutObject is idempotent.
 	if isRewrittenVersion {
 		return nil
@@ -825,27 +825,43 @@ func processDeleteEvent(
 		return nil
 	}
 	glog.V(2).Infof("delete: %s/%s ts_ns=%d", resp.Directory, message.GetOldEntry().GetName(), resp.TsNs)
-	dest := toRemoteStorageLocation(util.FullPath(mountedDir), util.NewFullPath(resp.Directory, message.OldEntry.Name), remoteStorageMountLocation)
-	if !message.OldEntry.IsDirectory {
-		// a deleted entry whose rename copy was still pending read its
-		// content from the source its marker names, which nothing else
-		// releases
-		if err := releasePendingSource(filerSource, client, mountedDir, remoteStorageMountLocation, message.OldEntry); err != nil {
-			return err
-		}
-		current, err := currentEntry(filerSource, resp.Directory, message.OldEntry.Name)
-		if err != nil {
-			return err
-		}
-		if isRemoteOnly(current) {
-			glog.V(0).Infof("keep %s: a remote-only entry has taken its path since", remote_storage.FormatLocation(dest))
-			recentUploads.forget(dest)
-			return nil
-		}
+	if !message.OldEntry.IsDirectory || filer.KeepsRemoteFolder(message.OldEntry) {
+		return deleteEntryObject(filerSource, client, mountedDir, remoteStorageMountLocation, resp)
 	}
-	if message.OldEntry.IsDirectory {
-		glog.V(0).Infof("rmdir  %s", remote_storage.FormatLocation(dest))
-		return client.RemoveDirectory(dest)
+	dest := toRemoteStorageLocation(util.FullPath(mountedDir), util.NewFullPath(resp.Directory, message.OldEntry.Name), remoteStorageMountLocation)
+	glog.V(0).Infof("rmdir  %s", remote_storage.FormatLocation(dest))
+	return client.RemoveDirectory(dest)
+}
+
+// deleteEntryObject deletes the remote object at the key of the event's old entry:
+// a file, or a directory that was also an object. What is below a directory stays.
+func deleteEntryObject(
+	filerSource filer_pb.FilerClient,
+	client remote_storage.RemoteStorageClient,
+	mountedDir string,
+	remoteStorageMountLocation *remote_pb.RemoteStorageLocation,
+	resp *filer_pb.SubscribeMetadataResponse,
+) error {
+	message := resp.EventNotification
+	oldPath := util.NewFullPath(resp.Directory, message.OldEntry.Name)
+	if string(oldPath) == strings.TrimSuffix(mountedDir, "/") {
+		return nil // no key of the remote
+	}
+	dest := toRemoteStorageLocation(util.FullPath(mountedDir), oldPath, remoteStorageMountLocation)
+	// a deleted entry whose rename copy was still pending read its
+	// content from the source its marker names, which nothing else
+	// releases
+	if err := releasePendingSource(filerSource, client, mountedDir, remoteStorageMountLocation, message.OldEntry); err != nil {
+		return err
+	}
+	current, err := currentEntry(filerSource, resp.Directory, message.OldEntry.Name)
+	if err != nil {
+		return err
+	}
+	if isRemoteOnly(current) {
+		glog.V(0).Infof("keep %s: a remote-only entry has taken its path since", remote_storage.FormatLocation(dest))
+		recentUploads.forget(dest)
+		return nil
 	}
 	// The object at the key may have been replaced since the delete: a rename
 	// copies another entry's content onto it, a rewrite uploads over it, and a
@@ -961,6 +977,9 @@ func processUpdateEvent(
 		}
 		return fallback
 	}
+	if proto.Equal(oldDest, dest) && filer.RemovesPrefixObject(message) {
+		return deleteEntryObject(filerSource, client, mountedDir, remoteStorageMountLocation, resp)
+	}
 	if proto.Equal(oldDest, dest) && !shouldSendToRemote(message.NewEntry) {
 		glog.V(2).Infof("skipping updating: %s/%s ts_ns=%d", filer_pb.MetadataEventTargetDirectory(resp), message.GetNewEntry().GetName(), resp.TsNs)
 		return nil
@@ -981,7 +1000,7 @@ func processUpdateEvent(
 			glog.V(2).Infof("update meta: %s/%s ts_ns=%d", filer_pb.MetadataEventTargetDirectory(resp), message.GetNewEntry().GetName(), resp.TsNs)
 			updated, err := client.UpdateFileMetadata(dest, message.OldEntry, remoteWriteEntry(message.NewEntry, storageClass))
 			if err != nil {
-				return err
+				return unlessObjectDeleted(filerSource, message, err)
 			}
 			// a metadata write can rewrite the object (S3 copies it in place
 			// for a Content-Encoding change, minting a new ETag): restamp from
@@ -1848,7 +1867,24 @@ func liveRemoteEntry(filerClient filer_pb.FilerClient, dir string, entry *filer_
 	if err != nil {
 		return nil, err
 	}
+	if current.IsDirectory && !filer.HoldsPrefixObject(current) {
+		return nil, filer_pb.ErrNotFound
+	}
 	return current.RemoteEntry, nil
+}
+
+// unlessObjectDeleted is updateErr, of a metadata update on the remote, or nil when
+// the filer has deleted the object since and there is nothing left to update.
+func unlessObjectDeleted(filerSource filer_pb.FilerClient, message *filer_pb.EventNotification, updateErr error) error {
+	current, err := currentEntry(filerSource, message.NewParentPath, message.NewEntry.Name)
+	if err != nil {
+		return updateErr
+	}
+	if current == nil || current.IsDirectory && !filer.HoldsPrefixObject(current) {
+		glog.V(0).Infof("skipping update of %s, deleted since: %v", util.NewFullPath(message.NewParentPath, message.NewEntry.Name), updateErr)
+		return nil
+	}
+	return updateErr
 }
 
 func shouldSendToRemote(entry *filer_pb.Entry) bool {
@@ -1946,7 +1982,7 @@ func updateLocalEntry(filerClient filer_pb.FilerClient, dir string, entry *filer
 		if readErr != nil {
 			return readErr
 		}
-		if mountDir, loc, _ := filer.FindMountedRemoteMapping(mappings, dir); loc == nil || !sameMountLocation(toRemoteStorageLocation(util.FullPath(mountDir), util.NewFullPath(dir, entry.Name), loc), dest) {
+		if mountDir, loc, _ := filer.FindMountedRemoteMapping(mappings, dir); loc == nil || !filer.IsSameRemoteLocation(toRemoteStorageLocation(util.FullPath(mountDir), util.NewFullPath(dir, entry.Name), loc), dest) {
 			glog.V(0).Infof("keep %s: its mount ended before the entry was deleted", remote_storage.FormatLocation(dest))
 			return nil
 		}
@@ -2060,6 +2096,12 @@ func syncDeleteMarker(
 	}); err != nil {
 		return err
 	}
+	if !locked {
+		var err error
+		if locked, err = nullVersionLocked(filerClient, message.NewParentPath); err != nil {
+			return err
+		}
+	}
 	if locked {
 		glog.V(0).Infof("keep %s: a version under the delete marker is locked", remote_storage.FormatLocation(dest))
 		return nil
@@ -2072,6 +2114,92 @@ func syncDeleteMarker(
 		StorageName: dest.Name,
 		RemoteMtime: message.NewEntry.Attributes.GetMtime(),
 	}, nil, nil)
+}
+
+// nullVersionLocked reports whether the null version of the key that versionsDir
+// belongs to holds a legal hold or retention. It is the entry at the key itself,
+// and its only copy can be the remote object that every version is written to.
+func nullVersionLocked(filerClient filer_pb.FilerClient, versionsDir string) (locked bool, err error) {
+	dir, name := util.FullPath(strings.TrimSuffix(versionsDir, s3_constants.VersionsFolder)).DirAndName()
+	err = filerClient.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
+		ctx, cancel := lookupContext()
+		defer cancel()
+		// a fetch would import the remote object as the null version
+		resp, err := filer_pb.LookupEntry(ctx, c, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name, SkipRemoteFetch: true})
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		locked = s3_objectlock.EntryHasActiveLock(resp.Entry, time.Now())
+		return nil
+	})
+	if locked {
+		glog.V(0).Infof("not writing back %s: the null version is locked", versionsDir)
+	}
+	return locked, err
+}
+
+// retryKeptVersion wraps process: after an update or delete that releases the
+// lock of a null version, it also processes the latest version of the key, which
+// nullVersionLocked kept from the remote. A directory entry can hold the null
+// version of "dir" and of "dir/", with their versions in "dir.versions" and
+// "dir/.versions".
+func retryKeptVersion(filerClient filer_pb.FilerClient, process pb.ProcessMetadataFunc) pb.ProcessMetadataFunc {
+	return func(resp *filer_pb.SubscribeMetadataResponse) error {
+		if err := process(resp); err != nil {
+			return err
+		}
+		message := resp.EventNotification
+		if !releasesVersionLock(message.GetOldEntry(), message.GetNewEntry()) || filer.IsMetadataOnlyDelete(message.OldEntry) {
+			return nil
+		}
+		if message.NewEntry != nil && (message.NewParentPath != resp.Directory || message.NewEntry.Name != message.OldEntry.Name || isStampOnlyUpdate(message)) {
+			return nil
+		}
+		key := string(util.NewFullPath(resp.Directory, message.OldEntry.Name))
+		if err := processLatestVersion(filerClient, process, resp, key+s3_constants.VersionsFolder); err != nil || !message.OldEntry.IsDirectory {
+			return err
+		}
+		return processLatestVersion(filerClient, process, resp, key+"/"+s3_constants.VersionsFolder)
+	}
+}
+
+// processLatestVersion processes the latest version in versionsDir, if it is newer
+// than the null version whose change resp is.
+func processLatestVersion(filerClient filer_pb.FilerClient, process pb.ProcessMetadataFunc, resp *filer_pb.SubscribeMetadataResponse, versionsDir string) error {
+	message := resp.EventNotification
+	dir, versionsFolder := util.FullPath(versionsDir).DirAndName()
+	versions, err := currentEntry(filerClient, dir, versionsFolder)
+	if err != nil || versions == nil {
+		return err
+	}
+	if message.NewEntry != nil && string(versions.Extended[s3_constants.ExtNullVersionIsLatestKey]) == "true" {
+		return nil
+	}
+	// A kept version can be stored before the folder names it as the latest:
+	// the files tell.
+	ctx, cancel := lookupContext()
+	defer cancel()
+	latestName, err := latestVersionFileName(ctx, filerClient, util.FullPath(versionsDir))
+	if err != nil || latestName == "" {
+		return err
+	}
+	latest, err := currentEntry(filerClient, versionsDir, latestName)
+	if err != nil || latest == nil || isDeleteMarker(latest) && latest.RemoteEntry != nil {
+		return err
+	}
+	if message.NewEntry != nil && s3_constants.LatestVersionFileName(versions.Extended) == "" &&
+		message.NewEntry.GetAttributes().GetMtime() > latest.GetAttributes().GetMtime() {
+		return nil // the null version is the latest
+	}
+	return process(&filer_pb.SubscribeMetadataResponse{
+		Directory:         versionsDir,
+		EventNotification: &filer_pb.EventNotification{NewEntry: latest, NewParentPath: versionsDir, Signatures: message.Signatures},
+		TsNs:              resp.TsNs,
+		MutationTsNs:      resp.MutationTsNs,
+	})
 }
 
 // syncKeptDeleteMarker retries the delete of the latest delete marker in
@@ -2087,7 +2215,7 @@ func syncKeptDeleteMarker(
 	if err != nil || versionsEntry == nil {
 		return err
 	}
-	markerName := string(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey])
+	markerName := s3_constants.LatestVersionFileName(versionsEntry.Extended)
 	if string(versionsEntry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]) != "true" || markerName == "" {
 		return nil
 	}
@@ -2101,7 +2229,7 @@ func syncKeptDeleteMarker(
 // releasesVersionLock reports an update or delete of a version that carried a
 // legal hold or retention and holds no active lock afterwards.
 func releasesVersionLock(oldEntry, newEntry *filer_pb.Entry) bool {
-	if oldEntry == nil || oldEntry.IsDirectory || isDeleteMarker(oldEntry) {
+	if oldEntry == nil || isDeleteMarker(oldEntry) {
 		return false
 	}
 	hold := strings.TrimSpace(strings.ToUpper(string(oldEntry.Extended[s3_constants.ExtLegalHoldKey])))
@@ -2112,10 +2240,9 @@ func releasesVersionLock(oldEntry, newEntry *filer_pb.Entry) bool {
 }
 
 // isVersionFile reports whether entry, in a .versions folder, is a version the
-// S3 gateway stored. "k.versions/v_1" can also be an object of its own. Only the
-// stamped id tells, since a client can choose a name that looks generated.
+// S3 gateway stored.
 func isVersionFile(entry *filer_pb.Entry) bool {
-	return len(entry.Extended[s3_constants.ExtVersionIdKey]) > 0 && s3lifecycle.VersionIDOfFile(entry.Name, entry.Extended) != ""
+	return filer.IsVersionFile(entry.Name, entry.Extended)
 }
 
 // isVersionedPath returns true if the entry in dir is an internal

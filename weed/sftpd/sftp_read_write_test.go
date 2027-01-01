@@ -79,7 +79,8 @@ func newRWTest(t *testing.T, perms ...string) *rwTest {
 		rw.bodies = append(rw.bodies, string(body))
 		rw.mu.Unlock()
 		fake.mu.Lock()
-		fake.entries[r.URL.Path] = &filer_pb.Entry{Name: path.Base(r.URL.Path), Content: body, Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, FileSize: uint64(len(body))}}
+		fake.entries[r.URL.Path] = &filer_pb.Entry{Name: path.Base(r.URL.Path), Content: body, Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, FileSize: uint64(len(body))},
+			Extended: map[string][]byte{extUploadIdKey: []byte(r.Header.Get(extUploadIdKey))}}
 		fake.mu.Unlock()
 		_, _ = w.Write([]byte(`{}`))
 	}))

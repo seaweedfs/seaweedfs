@@ -1,10 +1,13 @@
 package command
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -57,7 +60,7 @@ func (f *tableFiler) ListEntries(*filer_pb.ListEntriesRequest, grpc.ServerStream
 	return nil
 }
 
-func (f *tableFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+func (f *tableFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.full {
@@ -66,11 +69,14 @@ func (f *tableFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryReq
 		}
 		return nil, errors.New("no space left on device")
 	}
+	if !bytes.Equal(f.table, req.Condition.GetClauses()[0].ExpectedEntry.Content) {
+		return &filer_pb.CreateEntryResponse{Error: "changed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+	}
 	f.table = req.Entry.Content
 	if f.lost {
 		return nil, errors.New("connection reset by peer")
 	}
-	return &filer_pb.UpdateEntryResponse{}, nil
+	return &filer_pb.CreateEntryResponse{}, nil
 }
 
 type bucketRemote struct{ *recordingRemote }
@@ -501,4 +507,48 @@ func TestTableOfTheDeletedBucketDoesNotBringTheNewMount(t *testing.T) {
 	require.NoError(t, process(tableChange(first, first, 31)))
 	require.NoError(t, process(tableChange(first, nil, 32)))
 	require.Equal(t, int64(30), option.mountOf("/buckets/gold").GetMountedAtNs())
+}
+
+// Jobs run side by side, but not those on the two sides of an unmount: what was
+// deleted before it is deleted on the remote, what the unmount purges is not.
+func TestGatewayKeepsTheOrderAroundAnUnmount(t *testing.T) {
+	var mu sync.Mutex
+	var done []int64
+	processor := newWriteBackProcessor(func(resp *filer_pb.SubscribeMetadataResponse) error {
+		for range 100 {
+			runtime.Gosched() // lets the jobs beside it overtake
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		done = append(done, resp.TsNs)
+		return nil
+	}, 0)
+	gold := map[string]*remote_pb.RemoteStorageLocation{"/buckets/gold": {Name: tableStorage, Bucket: "gold", Path: "/"}}
+	admit := admitAroundUnmounts(processor)
+	for i := range int64(50) {
+		require.NoError(t, admit(fileEvent(1+i, "/buckets/gold", strconv.FormatInt(i, 10), true)))
+	}
+	require.NoError(t, admit(mountTableEvent(t, 100, gold, map[string]*remote_pb.RemoteStorageLocation{})))
+	for i := range int64(50) {
+		require.NoError(t, admit(fileEvent(101+i, "/buckets/gold", strconv.FormatInt(i, 10), true)))
+	}
+	processor.Drain()
+	require.Len(t, done, 101)
+	require.Equal(t, int64(100), done[50])
+	require.Less(t, slices.Max(done[:50]), int64(100), "the changes before the unmount")
+	require.Greater(t, slices.Min(done[51:]), int64(100), "the changes after it")
+}
+
+func TestTablesThatEndAMount(t *testing.T) {
+	at := func(bucket string) map[string]*remote_pb.RemoteStorageLocation {
+		return map[string]*remote_pb.RemoteStorageLocation{"/buckets/gold": {Name: tableStorage, Bucket: bucket, Path: "/"}}
+	}
+	both := at("gold")
+	both["/buckets/silver"] = &remote_pb.RemoteStorageLocation{Name: tableStorage, Bucket: "silver", Path: "/"}
+	require.True(t, endsAMount(mountTableEvent(t, 1, both, at("gold"))))
+	require.True(t, endsAMount(mountTableEvent(t, 1, at("gold"), at("other"))))
+	require.True(t, endsAMount(mountTableEvent(t, 1, at("gold"), nil)), "the table is deleted")
+	require.False(t, endsAMount(mountTableEvent(t, 1, at("gold"), both)))
+	require.False(t, endsAMount(mountTableEvent(t, 1, nil, both)))
+	require.False(t, endsAMount(folderEvent("/buckets", "gold")))
 }

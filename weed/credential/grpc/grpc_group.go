@@ -85,3 +85,15 @@ func (store *IamGrpcStore) UpdateGroup(ctx context.Context, group *iam_pb.Group)
 	}
 	return credential.ErrGroupNotFound
 }
+
+// ChangeGroup implements credential.RecordChanger, with the note above.
+func (store *IamGrpcStore) ChangeGroup(ctx context.Context, groupName string, change func(group *iam_pb.Group) error) error {
+	group, err := store.GetGroup(ctx, groupName)
+	if err != nil {
+		return err
+	}
+	if err := change(group); err != nil {
+		return err
+	}
+	return store.UpdateGroup(ctx, group)
+}

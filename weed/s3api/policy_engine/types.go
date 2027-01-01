@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam"
 	s3const "github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
@@ -395,9 +396,6 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// iamOnlyOperators are applied by the IAM integration only, and not with IfExists.
-var iamOnlyOperators = strings.NewReplacer("StringLikeIgnoreCase", "StringLike", "StringNotLikeIgnoreCase", "StringNotLike")
-
 // refuseNeverMatching is not a part of ValidatePolicy: that is for stored policies
 // too, which would be left out with their other statements.
 func refuseNeverMatching(stmt *PolicyStatement) error {
@@ -414,12 +412,8 @@ func refuseNeverMatching(stmt *PolicyStatement) error {
 		}
 	}
 	for operator := range stmt.Condition {
-		base, ifExists := CutIfExists(operator)
-		if !ifExists {
-			base = iamOnlyOperators.Replace(base)
-		}
-		if _, err := GetConditionEvaluator(base); err != nil {
-			return fmt.Errorf("unsupported condition operator: %s", operator)
+		if err := CheckOperator(operator); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -497,11 +491,20 @@ type PolicyEvaluationArgs struct {
 }
 
 // namedIn reports whether a statement with the effect is for the principal: by its
-// own name, by that of one whose session it is, or for a Deny by that of its account.
+// own name, by that of one whose session it is, or for a Deny by that of its account or
+// by the ARN of the anonymous identity.
 // matches tells whether the statement has a name.
 func (args *PolicyEvaluationArgs) namedIn(effect PolicyEffect, matches func(name string) bool) bool {
 	return matches(args.Principal) || slices.ContainsFunc(args.SessionOwners, matches) ||
-		effect == PolicyEffectDeny && slices.ContainsFunc(args.Accounts, matches)
+		effect == PolicyEffectDeny && (slices.ContainsFunc(args.Accounts, matches) ||
+			args.Principal == AnonymousPrincipal && matches(AnonymousArn))
+}
+
+// exceptedIn reports whether the NotPrincipal of a statement with the effect excepts the
+// principal. matches tells whether it has a name.
+func (args *PolicyEvaluationArgs) exceptedIn(effect PolicyEffect, matches func(name string) bool) bool {
+	return matches(args.Principal) ||
+		effect == PolicyEffectAllow && args.Principal == AnonymousPrincipal && matches(AnonymousArn)
 }
 
 // hasObjectTags reports whether the object was read and has tags.
@@ -654,6 +657,29 @@ func CanonicalIAMResource(resource string) string {
 		return "arn:aws:iam:::" + name
 	}
 	return resource
+}
+
+// MatchesResourceARN reports whether a policy names the resource, for the matcher of a
+// Resource or NotResource. The ARN of a user, role or federated user with its account is
+// also named without one or with the placeholder for it. Another account is another resource.
+func MatchesResourceARN(resource string, match func(string) bool) bool {
+	if match(resource) {
+		return true
+	}
+	isIAM := strings.HasPrefix(resource, "arn:aws:iam::")
+	if !isIAM && !strings.HasPrefix(resource, "arn:aws:sts::") {
+		return false
+	}
+	prefix, rest := resource[:len("arn:aws:iam::")], resource[len("arn:aws:iam::"):]
+	account, name, _ := strings.Cut(rest, ":")
+	named := strings.HasPrefix(name, "federated-user/")
+	if isIAM {
+		named = strings.HasPrefix(name, "user/") || strings.HasPrefix(name, "role/")
+	}
+	if account == "" || !named {
+		return false
+	}
+	return match(prefix+":"+name) || match(prefix+iam.DefaultAccountID+":"+name) || match(prefix+name)
 }
 
 // compileStatement compiles a single policy statement
@@ -984,13 +1010,21 @@ func (cs *CompiledStatement) matchesPrincipalSet(args *PolicyEvaluationArgs, pri
 			return true
 		}
 	}
-	expand := func(v string) string { return SubstituteVariables(v, args.Conditions, args.Claims) }
+	expand := policyVariableLookup(args.Conditions, args.Claims)
 	for _, pattern := range dynamic {
 		if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, principal, false) {
 			return true
 		}
 	}
 	return false
+}
+
+// NamedBy reports whether a statement with the effect and these principals, which can be
+// patterns, is for the caller. It is for policies that are not compiled.
+func (args *PolicyEvaluationArgs) NamedBy(effect PolicyEffect, principals []string) bool {
+	return args.namedIn(effect, func(name string) bool {
+		return slices.ContainsFunc(principals, func(principal string) bool { return FastMatchesWildcard(principal, name) })
+	})
 }
 
 // EvaluateStatement evaluates a compiled statement against the given arguments
@@ -1010,7 +1044,10 @@ func (cs *CompiledStatement) EvaluateStatement(args *PolicyEvaluationArgs) bool 
 	// Principal requires a match, of the principal or of whose session it is. Both
 	// static matchers and dynamic (policy-variable) patterns are honored.
 	if len(cs.NotPrincipalMatchers) > 0 || len(cs.DynamicNotPrincipalPatterns) > 0 {
-		if cs.matchesPrincipalSet(args, args.Principal, cs.NotPrincipalMatchers, cs.DynamicNotPrincipalPatterns) {
+		matches := func(principal string) bool {
+			return cs.matchesPrincipalSet(args, principal, cs.NotPrincipalMatchers, cs.DynamicNotPrincipalPatterns)
+		}
+		if args.exceptedIn(cs.Statement.Effect, matches) {
 			return false
 		}
 	} else if len(cs.PrincipalMatchers) > 0 || len(cs.DynamicPrincipalPatterns) > 0 {
