@@ -336,6 +336,9 @@ func CheckPolicyElements(raw string) error {
 // ARN, an unusable condition is skipped on an Allow and vetoes everything on a
 // Deny, and a null Condition reads as none, so the Allow grants unconditionally.
 func validatePolicyDocument(raw string) error {
+	if len(raw) > policy_engine.MaxBucketPolicySize {
+		return fmt.Errorf("invalid policy document: %d bytes exceeds the %d byte limit", len(raw), policy_engine.MaxBucketPolicySize)
+	}
 	var doc PolicyDocument
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
 		return fmt.Errorf("invalid policy document: %w", err)
@@ -862,6 +865,11 @@ func namesArn(principalSpec interface{}, arn string) bool {
 }
 
 func matchCaller(principalSpec interface{}, principal string, ctx *PolicyContext, forDeny bool) bool {
+	// Unwrapped before matching: the matchers follow AWS keys themselves, so
+	// calling them at every level is quadratic in the depth.
+	if p, ok := principalSpec.(map[string]interface{}); ok {
+		return matchCaller(p["AWS"], principal, ctx, forDeny)
+	}
 	if matchPrincipal(principalSpec, principal, forDeny) {
 		return true
 	}
@@ -876,10 +884,6 @@ func matchCaller(principalSpec interface{}, principal string, ctx *PolicyContext
 			if str, ok := item.(string); ok && matchesLegacyPrincipal(str, principal, ctx) {
 				return true
 			}
-		}
-	case map[string]interface{}:
-		if aws, ok := p["AWS"]; ok {
-			return matchCaller(aws, principal, ctx, forDeny)
 		}
 	}
 	return false
