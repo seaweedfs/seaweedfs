@@ -1266,6 +1266,9 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		if err := s3a.applyBucketDefaultRetention(bucket, entry); err != nil {
 			glog.Errorf("putToFiler: default retention for %s: %v", filePath, err)
 			s3a.deleteOrphanedChunksAfterAnswer(chunkResult.FileChunks)
+			if errors.Is(err, filer_pb.ErrBucketDeleted) {
+				return "", s3err.ErrNoSuchBucket, SSEResponseMetadata{}
+			}
 			return "", s3err.ErrInternalError, SSEResponseMetadata{}
 		}
 	}
@@ -1397,7 +1400,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			// its ring view agrees — exactly what is not guaranteed after an
 			// ambiguous write. The create goes to the owner alone; an
 			// unreachable owner leaves the outcome uncertain.
-			createErr = pb.WithGrpcFilerClient(false, 0, owner, s3a.option.GrpcDialOption, security.FilerAdminToken, create)
+			createErr = s3a.withFiler(owner, false, create)
 			switch status.Code(createErr) {
 			case codes.Unavailable, codes.Canceled, codes.DeadlineExceeded:
 				s3a.markOwnerUnreachable(owner)
@@ -1552,6 +1555,8 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			case resp.ErrorCode == filer_pb.FilerError_READ_ONLY && resp.FailedMutation != nil && *resp.FailedMutation == 0:
 				// The path's rule refuses the first mutation before it stores anything.
 				createCode, routed = s3err.ErrAccessDenied, true
+			case resp.ErrorCode == filer_pb.FilerError_BUCKET_DELETED:
+				createCode, createErr, routed = s3err.ErrNoSuchBucket, filer_pb.ErrBucketDeleted, true
 			case resp.Error != "":
 				// A mutation can store the entry before a later step of the
 				// same mutation fails, so even an error from the first mutation
@@ -1630,9 +1635,10 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			}
 			// The filer forwards a conditional create to its ring owner, which
 			// the lookups may not reach; only a refusal proves it never committed.
-			// The name is refused before anything is stored.
+			// The name is refused before anything is stored, and so is a write
+			// into a deleted bucket.
 			refused := lockCond != nil && errors.Is(createErr, filer_pb.ErrPreconditionFailed) ||
-				!routedAmbiguous && !answerLost && mountCreateRefused(createErr) || errors.Is(createErr, filer_pb.ErrEntryNameTooLong)
+				!routedAmbiguous && !answerLost && mountCreateRefused(createErr) || errors.Is(createErr, filer_pb.ErrEntryNameTooLong) || errors.Is(createErr, filer_pb.ErrBucketDeleted)
 			reclaim := createCond == nil || createErr == nil || refused
 			overMarker := !answerLost && errors.Is(createErr, filer_pb.ErrExistingIsDirectory)
 			if createCode != s3err.ErrNone && (refused || overMarker || absent && reclaim) {
@@ -2365,6 +2371,8 @@ func filerErrorToS3Error(err error) s3err.ErrorCode {
 		return s3err.ErrAccessDenied
 	case errors.Is(err, filer_pb.ErrPreconditionFailed):
 		return s3err.ErrPreconditionFailed
+	case errors.Is(err, filer_pb.ErrBucketDeleted):
+		return s3err.ErrNoSuchBucket
 	}
 
 	// A transport failure leaves the outcome ambiguous — the write may have
@@ -3108,6 +3116,9 @@ func (s3a *S3ApiServer) applyBucketDefaultRetention(bucket string, entry *filer_
 
 	// Get bucket configuration (getBucketConfig handles caching internally)
 	bucketConfig, errCode := s3a.getBucketConfig(bucket)
+	if errCode == s3err.ErrNoSuchBucket {
+		return fmt.Errorf("%w: %s", filer_pb.ErrBucketDeleted, bucket)
+	}
 	if errCode != s3err.ErrNone {
 		return fmt.Errorf("failed to get bucket config: %v", errCode)
 	}

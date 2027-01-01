@@ -86,6 +86,10 @@ type IdentityAccessManagement struct {
 	// grant like every other IAM action. Off by default.
 	selfServiceRequiresGrant bool
 
+	// allowedOrigins are the origins, other than the gateway's own, whose pages
+	// may use the client certificate of a visitor.
+	allowedOrigins []string
+
 	// Serializes resyncs of the policy set into the advanced IAM manager so that
 	// concurrent policy updates can't apply stale views out of order. See
 	// resyncIAMManagerPolicies.
@@ -514,6 +518,7 @@ func NewIdentityAccessManagementWithStore(option *S3ApiServerOption, filerClient
 		filerClient:  filerClient,
 	}
 	iam.selfServiceRequiresGrant = option.IamSelfServiceRequiresGrant
+	iam.allowedOrigins = option.AllowedOrigins
 
 	// Always initialize credential manager with fallback to defaults
 	credentialManager, err := credential.NewCredentialManagerWithDefaults(credential.CredentialStoreTypeName(explicitStore))
@@ -1984,7 +1989,8 @@ func (iam *IdentityAccessManagement) asEveryone(r *http.Request) *Identity {
 }
 
 // lookupByCertificate returns an identity the client certificate the gateway
-// verified matches, and how many identities it matches.
+// verified matches, and how many identities it matches. A certificate that the
+// page of another website had the browser present matches none.
 func (iam *IdentityAccessManagement) lookupByCertificate(r *http.Request) (match *Identity, matches int) {
 	if iam == nil || r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.VerifiedChains[0]) == 0 {
 		return nil, 0
@@ -1998,7 +2004,25 @@ func (iam *IdentityAccessManagement) lookupByCertificate(r *http.Request) (match
 			matches++
 		}
 	}
+	if matches > 0 && !iam.certificateOriginAllowed(r) {
+		glog.V(1).Infof("client certificate refused for origin %q from %s", r.Header.Get("Origin"), r.RemoteAddr)
+		return nil, 0
+	}
 	return match, matches
+}
+
+// certificateOriginAllowed keeps other websites from riding on a certificate
+// that a browser presents by itself. "*" allows none of them, and neither do the
+// CORS rules of a bucket: its owner could have a visitor copy from others.
+func (iam *IdentityAccessManagement) certificateOriginAllowed(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		// A <script> or <img> is loaded without an Origin. A followed link is
+		// too, but the page that has it does not see the answer.
+		site := r.Header.Get("Sec-Fetch-Site")
+		return site != "cross-site" && site != "same-site" || r.Header.Get("Sec-Fetch-Mode") == "navigate"
+	}
+	return strings.EqualFold(origin, "https://"+r.Host) || origin != "*" && slices.Contains(iam.allowedOrigins, origin)
 }
 
 func certificateMatches(m *iam_pb.CertificateMatch, cert *x509.Certificate) bool {

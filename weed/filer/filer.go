@@ -801,7 +801,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	// of reading the path a second time. An entry a caller fetched is not that:
 	// this cannot tell how its lookup read.
 	oldFromStore := false
+	var checkBucket func() error
 	if oldEntry == nil {
+		checkBucket = f.checkExistingBucket(ctx, entry.FullPath)
 		var findErr error
 		// A lazy fetch here would persist outside the transaction and wait on
 		// the lock it holds for a target it just deleted; a non-exclusive
@@ -856,6 +858,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	}()
 
 	if oldEntry == nil {
+		if err := checkBucket(); err != nil {
+			return err
+		}
 		if !skipCreateParentDir {
 			if err := f.checkPathForNewParents(ctx, entry.FullPath); err != nil {
 				return err
@@ -898,6 +903,10 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 				// stores, so a failed write would land on all of them rather than on the
 				// one filer whose next write into that folder repairs it.
 				glog.ErrorfCtx(ctx, "create parent directories of %s: %v", entry.FullPath, err)
+				if errors.Is(err, filer_pb.ErrBucketDeleted) && ctx.Value(storeTransactionKey{}) == nil {
+					// ErrBucketDeleted tells the caller that nothing was stored.
+					return fmt.Errorf("%s was stored while its bucket was deleted", entry.FullPath)
+				}
 				return err
 			}
 		}
@@ -1096,6 +1105,11 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 
 	// no such existing directory
 	if dirEntry == nil {
+		if util.FullPath(dirPath) == f.bucketAbove(entry.FullPath) {
+			if err := f.checkExistingBucket(ctx, entry.FullPath)(); err != nil {
+				return err
+			}
+		}
 		if len(entry.FullPath) > maxPathForNewParents {
 			return filer_pb.ErrEntryNameTooLong
 		}

@@ -27,6 +27,6 @@ data:
         pools:
           - pool_id: {{ default (printf "pool-%d" (add $i 1)) $node.poolID | quote }}
             total_bytes: {{ default 1073741824 $node.totalBytes }}
-            free_bytes: {{ default 1073741824 $node.freeBytes }}
+            free_bytes: {{ if kindIs "invalid" $node.freeBytes }}{{ default 1073741824 $node.totalBytes }}{{ else }}{{ $node.freeBytes }}{{ end }}
             block_size: 4096
 {{- end }}
