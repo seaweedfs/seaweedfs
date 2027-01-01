@@ -304,8 +304,8 @@ func planLocalToRemoteSync(localFiles map[string]*filer_pb.Entry, remoteFiles ma
 	plan := &localToRemoteSyncPlan{}
 
 	for localPath, localEntry := range localFiles {
-		// Skip directories
-		if localEntry.IsDirectory {
+		// Skip directories, and files whose content is only on the remote
+		if localEntry.IsDirectory || !filer.HasData(localEntry) && localEntry.IsInRemoteOnly() {
 			continue
 		}
 
