@@ -1713,9 +1713,16 @@ func (s *Server) handleListVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:ListVectors", arns.bucket, arns.index); err != nil {
+	readsVectors := req.ReturnData || req.ReturnMetadata
+	if _, err := s.authorizeVector(r.Context(), limitAfterLaterCheck(r, readsVectors), "s3vectors:ListVectors", arns.bucket, arns.index); err != nil {
 		catalogErr(w, err)
 		return
+	}
+	if readsVectors {
+		if _, err := s.authorizeVector(r.Context(), r, "s3vectors:GetVectors", arns.bucket, arns.index); err != nil {
+			catalogErr(w, err)
+			return
+		}
 	}
 	if _, err := s.indexRecord(r.Context(), arns.bucket, arns.index); err != nil {
 		catalogErr(w, err)
