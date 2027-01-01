@@ -13,6 +13,7 @@ import (
 	ui "github.com/seaweedfs/seaweedfs/weed/server/volume_server_ui"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 )
 
 // remoteVolumeRow carries the remote key the store no longer keeps per volume,
@@ -48,6 +49,23 @@ func (vs *VolumeServer) uiStatusHandler(w http.ResponseWriter, r *http.Request) 
 		}
 		remoteVolumeInfos = append(remoteVolumeInfos, row)
 	}
+	// Use the same snapshot for the total and details, even if a shard
+	// is unmounted while the template is writing the response.
+	type ecVolumeRow struct {
+		*erasure_coding.EcVolume
+		Size   uint64
+		Shards []*erasure_coding.EcVolumeShard
+	}
+	var ecVolumes []ecVolumeRow
+	for _, ev := range vs.store.EcVolumes() {
+		row := ecVolumeRow{EcVolume: ev, Shards: ev.ShardSnapshot()}
+		for _, shard := range row.Shards {
+			if size := shard.Size(); size > 0 {
+				row.Size += uint64(size)
+			}
+		}
+		ecVolumes = append(ecVolumes, row)
+	}
 	args := struct {
 		Version       string
 		Masters       []pb.ServerAddress
@@ -61,7 +79,7 @@ func (vs *VolumeServer) uiStatusHandler(w http.ResponseWriter, r *http.Request) 
 		version.Version(),
 		vs.SeedMasterNodes,
 		normalVolumeInfos,
-		vs.store.EcVolumes(),
+		ecVolumes,
 		remoteVolumeInfos,
 		ds,
 		infos,

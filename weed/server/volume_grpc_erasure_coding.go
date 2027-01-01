@@ -1863,7 +1863,7 @@ func (vs *VolumeServer) VolumeEcShardsInfo(ctx context.Context, req *volume_serv
 		if primary == nil {
 			primary = ecv
 		}
-		shards := ecv.Shards
+		shards := ecv.ShardSnapshot()
 		if len(shards) > 0 && ecv.EncodeTsNs != 0 {
 			if servedRun == 0 {
 				servedRun = ecv.EncodeTsNs

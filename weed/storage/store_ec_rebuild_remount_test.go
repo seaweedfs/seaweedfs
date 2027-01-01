@@ -2,7 +2,9 @@ package storage
 
 import (
 	"bytes"
+	"errors"
 	"os"
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
@@ -52,7 +54,31 @@ func TestReopenEcShardReadsReplacedFile(t *testing.T) {
 	stale := readShard()
 	require.False(t, bytes.Equal(content, stale), "mounted shard should still read the replaced inode")
 
+	// A reader can still hold the volume after the location lock
+	// is released. Run with -race to check the shard swap itself.
+	ev, found := store.Locations[0].FindEcVolume(vid)
+	require.True(t, found)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 100 {
+			shard, ok := ev.FindEcVolumeShard(0)
+			if !ok {
+				t.Error("shard disappeared during reopen")
+				return
+			}
+			var buf [1]byte
+			n, err := shard.ReadAt(buf[:], 0)
+			if errors.Is(err, os.ErrClosed) {
+				continue // resolved the old shard just before it closed
+			}
+			if err != nil || n != 1 || (buf[0] != 'A' && buf[0] != 'B') {
+				t.Errorf("read during reopen: got %q, %v", buf[:n], err)
+				return
+			}
+		}
+	})
 	reopened, err := store.Locations[0].ReopenEcShard(vid, 0)
+	wg.Wait()
 	require.NoError(t, err)
 	require.True(t, reopened, "shard is mounted; reopen should find it")
 
