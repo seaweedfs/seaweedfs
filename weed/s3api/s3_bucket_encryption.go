@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -150,6 +151,16 @@ func (s3a *S3ApiServer) PutBucketEncryptionHandler(w http.ResponseWriter, r *htt
 		}
 	}
 
+	// With a default that this server cannot do, the bucket would refuse every upload.
+	if !canEncryptWith(rule.ApplyServerSideEncryptionByDefault.SSEAlgorithm) {
+		errCode := s3err.ErrEncryptionNotConfigured
+		if _, bucketErr := s3a.getBucketConfig(bucket); bucketErr != s3err.ErrNone {
+			errCode = bucketErr
+		}
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
 	// Convert XML to protobuf configuration
 	encryptionConfig := encryptionConfigFromXML(&xmlConfig)
 
@@ -161,6 +172,15 @@ func (s3a *S3ApiServer) PutBucketEncryptionHandler(w http.ResponseWriter, r *htt
 	}
 
 	w.WriteHeader(http.StatusOK)
+}
+
+// canEncryptWith reports whether this server has what an algorithm needs: a key for SSE-S3, or
+// a KMS provider.
+func canEncryptWith(sseAlgorithm string) bool {
+	if sseAlgorithm == EncryptionTypeKMS {
+		return kms.IsKMSEnabled()
+	}
+	return GetSSES3KeyManager().IsConfigured()
 }
 
 // DeleteBucketEncryptionHandler handles DELETE bucket encryption requests
