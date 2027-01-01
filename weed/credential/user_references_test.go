@@ -23,7 +23,7 @@ func (s *loadStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiConfigu
 	return s.config, s.err
 }
 
-func TestCreateUserKeepsWhatMayBelongToAUser(t *testing.T) {
+func TestKeepsWhatMayBelongToAUser(t *testing.T) {
 	errLoad := errors.New("cannot load")
 	for name, tc := range map[string]struct {
 		config *iam_pb.S3ApiConfiguration
@@ -38,6 +38,12 @@ func TestCreateUserKeepsWhatMayBelongToAUser(t *testing.T) {
 			require.NoError(t, store.Initialize(nil, ""))
 			require.NoError(t, store.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice"}}))
 			cm := &credential.CredentialManager{Store: &loadStore{MemoryStore: store, config: tc.config, err: tc.err}}
+
+			wantDelete := tc.err
+			if wantDelete == nil {
+				wantDelete = credential.ErrUserNotFound
+			}
+			require.ErrorIs(t, cm.DeleteUser(ctx, "alice"), wantDelete)
 
 			require.ErrorIs(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}), tc.err)
 			require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "bob"}), "a name without leftovers does not need the configuration")

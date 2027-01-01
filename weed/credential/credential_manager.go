@@ -249,6 +249,13 @@ func (cm *CredentialManager) DeleteUser(ctx context.Context, username string) er
 	if cm.IsStaticIdentity(username) {
 		return deleteErr
 	}
+	if deleteErr != nil {
+		if exists, err := cm.isInConfiguration(ctx, username); err != nil {
+			return err
+		} else if exists {
+			return deleteErr
+		}
+	}
 	refs, err := cm.findUserReferences(ctx, username)
 	if err == nil {
 		err = cm.removeUserReferences(ctx, username, refs)

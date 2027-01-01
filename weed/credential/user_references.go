@@ -42,17 +42,22 @@ func (cm *CredentialManager) ClearUserLeftovers(ctx context.Context, username st
 	if refs.empty() {
 		return nil
 	}
-	// Not GetUser: a user can still be in the legacy file.
-	stored, err := cm.Store.LoadConfiguration(ctx)
-	if err != nil {
-		return fmt.Errorf("something is stored for a user %s, and whether the user is new is unknown: %w", username, err)
-	}
-	if slices.ContainsFunc(stored.Identities, func(ident *iam_pb.Identity) bool { return ident.Name == username }) {
-		return nil
+	exists, err := cm.isInConfiguration(ctx, username)
+	if err != nil || exists {
+		return err
 	}
 	glog.V(0).Infof("IAM: remove what an earlier user %s left: groups %q, inline policies %q, service accounts %q",
 		username, refs.groups, refs.inlinePolicies, refs.serviceAccounts)
 	return cm.removeUserReferences(ctx, username, refs)
+}
+
+// isInConfiguration also finds a user that is still in the legacy file, which GetUser does not.
+func (cm *CredentialManager) isInConfiguration(ctx context.Context, username string) (bool, error) {
+	stored, err := cm.Store.LoadConfiguration(ctx)
+	if err != nil {
+		return false, fmt.Errorf("find out whether user %s exists: %w", username, err)
+	}
+	return slices.ContainsFunc(stored.Identities, func(ident *iam_pb.Identity) bool { return ident.Name == username }), nil
 }
 
 func (cm *CredentialManager) serviceAccountsOf(ctx context.Context, username string) ([]string, error) {
