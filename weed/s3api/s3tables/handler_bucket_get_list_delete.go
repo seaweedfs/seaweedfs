@@ -349,7 +349,7 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 		if err != nil {
 			return err
 		}
-		data, err := extendedAttr(bucket, ExtendedKeyMetadata)
+		data, err := bucketMetadataAttr(bucket)
 		if err != nil {
 			return err
 		}
