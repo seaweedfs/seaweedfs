@@ -171,14 +171,22 @@ func TestErrorsRepeatLittleOfTheRequest(t *testing.T) {
 
 	w := httptest.NewRecorder()
 	s.handleOAuthTokens(w, req)
-	if w.Code != http.StatusBadRequest || w.Body.Len() > 200 {
-		t.Errorf("status = %d with %d bytes, want 400 with a short body", w.Code, w.Body.Len())
+	if w.Code != http.StatusBadRequest || w.Body.Len() > 200 || !strings.Contains(w.Body.String(), `"Unsupported grant_type"`) {
+		t.Errorf("status = %d with %d bytes, want 400 with a fixed message", w.Code, w.Body.Len())
 	}
 
-	w = httptest.NewRecorder()
-	writeError(w, req, http.StatusUnauthorized, codeUnauthenticated, "authentication required")
-	if w.Body.Len() > 8<<10 {
-		t.Errorf("the error for a long path has %d bytes", w.Body.Len())
+	for path, want := range map[string]string{"/v1/table/a$b": "/v1/table/a$b", req.URL.Path: req.URL.Path[:1100] + "..."} {
+		w = httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/", nil)
+		r.URL.Path = path
+		writeError(w, r, http.StatusUnauthorized, codeUnauthenticated, "authentication required")
+		var got errorResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Instance != want {
+			t.Errorf("the error for a path of %d bytes has %q, want %q", len(path), got.Instance, want)
+		}
 	}
 }
 
