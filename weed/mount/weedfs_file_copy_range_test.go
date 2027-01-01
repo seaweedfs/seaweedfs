@@ -883,3 +883,44 @@ func waitForBlockedCopyFileRange(t *testing.T, n int) {
 	}
 	t.Fatalf("%d CopyFileRange calls never blocked on a handle lock", n)
 }
+
+// countingDirtyPages counts the bytes it is given and keeps none.
+type countingDirtyPages struct {
+	page_writer.DirtyPages
+	bytes int64
+}
+
+func (p *countingDirtyPages) AddPage(offset int64, data []byte, isSequential bool, tsNs int64) (int, error) {
+	p.bytes += int64(len(data))
+	return len(data), nil
+}
+
+// Asked for 4 GiB or more at once, a copy reports what it has copied.
+func TestStreamingCopyOfMoreThan4GiBReportsWhatIsCopied(t *testing.T) {
+	const size = 5 << 30
+	wfs := newCopyRangeTestWFS()
+	wfs.option.ChunkSizeLimit = 1 << 20
+	wfs.copyBufferPool.New = func() any { return make([]byte, 1<<20) }
+	srcInode := wfs.inodeToPath.Lookup(util.FullPath("/src.txt"), 1, false, false, 0, true)
+	dstInode := wfs.inodeToPath.Lookup(util.FullPath("/dst.txt"), 1, false, false, 0, true)
+	srcHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, srcInode, &filer_pb.Entry{
+		Name:       "src.txt", // a hole from end to end
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, FileSize: size, Inode: srcInode},
+	}, 0, 0)
+	dstHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, dstInode, &filer_pb.Entry{
+		Name:       "dst.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, Inode: dstInode},
+	}, 0, 0)
+	t.Cleanup(dstHandle.dirtyPages.Destroy)
+	pages := &countingDirtyPages{DirtyPages: dstHandle.dirtyPages.randomWriter}
+	dstHandle.dirtyPages.randomWriter = pages
+
+	written, status := wfs.CopyFileRange(make(chan struct{}), &fuse.CopyFileRangeIn{
+		FhIn:  uint64(srcHandle.fh),
+		FhOut: uint64(dstHandle.fh),
+		Len:   size,
+	})
+	if status != fuse.OK || written == 0 || int64(written) != pages.bytes {
+		t.Fatalf("CopyFileRange = %d, %v after copying %d bytes", written, status, pages.bytes)
+	}
+}
