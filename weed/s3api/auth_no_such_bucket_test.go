@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 
@@ -181,6 +182,7 @@ func TestAnonymousDeleteObjectsLearnsNothing(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			env := newDeleteChecksumTestEnv(t, false)
 			env.seed("keep")
+			env.seed("tmp/a")
 			iam := &IdentityAccessManagement{hashes: make(map[string]*sync.Pool), hashCounters: make(map[string]*int32)}
 			require.NoError(t, iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
 				Identities: []*iam_pb.Identity{{Name: s3_constants.AccountAnonymousId, Actions: c.actions}},
@@ -200,6 +202,7 @@ func TestAnonymousDeleteObjectsLearnsNothing(t *testing.T) {
 				assert.Equal(t, want, rec.Code, "%s: %s", bucket, rec.Body.String())
 			}
 			assert.True(t, env.exists("keep"))
+			assert.Equal(t, !slices.Contains(c.keys, "tmp/a"), env.exists("tmp/a"), "only a key the caller may delete goes")
 		})
 	}
 }
