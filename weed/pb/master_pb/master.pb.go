@@ -1430,8 +1430,11 @@ type KeepConnectedResponse struct {
 	VolumeLocation    *VolumeLocation        `protobuf:"bytes,1,opt,name=volume_location,json=volumeLocation,proto3" json:"volume_location,omitempty"`
 	ClusterNodeUpdate *ClusterNodeUpdate     `protobuf:"bytes,2,opt,name=cluster_node_update,json=clusterNodeUpdate,proto3" json:"cluster_node_update,omitempty"`
 	LockRingUpdate    *LockRingUpdate        `protobuf:"bytes,3,opt,name=lock_ring_update,json=lockRingUpdate,proto3" json:"lock_ring_update,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Sent to a master once the leader's warm-up is over and everything it
+	// learned in it was sent before. Older leaders never send it.
+	WarmedUp      bool `protobuf:"varint,4,opt,name=warmed_up,json=warmedUp,proto3" json:"warmed_up,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *KeepConnectedResponse) Reset() {
@@ -1483,6 +1486,13 @@ func (x *KeepConnectedResponse) GetLockRingUpdate() *LockRingUpdate {
 		return x.LockRingUpdate
 	}
 	return nil
+}
+
+func (x *KeepConnectedResponse) GetWarmedUp() bool {
+	if x != nil {
+		return x.WarmedUp
+	}
+	return false
 }
 
 // LockRingUpdate is sent by the master to all filers when the lock ring
@@ -6224,11 +6234,12 @@ const file_master_proto_rawDesc = "" +
 	"\x06is_add\x18\x04 \x01(\bR\x05isAdd\x12\x1f\n" +
 	"\vfiler_group\x18\x05 \x01(\tR\n" +
 	"filerGroup\x12\"\n" +
-	"\rcreated_at_ns\x18\x06 \x01(\x03R\vcreatedAtNs\"\xee\x01\n" +
+	"\rcreated_at_ns\x18\x06 \x01(\x03R\vcreatedAtNs\"\x8b\x02\n" +
 	"\x15KeepConnectedResponse\x12B\n" +
 	"\x0fvolume_location\x18\x01 \x01(\v2\x19.master_pb.VolumeLocationR\x0evolumeLocation\x12L\n" +
 	"\x13cluster_node_update\x18\x02 \x01(\v2\x1c.master_pb.ClusterNodeUpdateR\x11clusterNodeUpdate\x12C\n" +
-	"\x10lock_ring_update\x18\x03 \x01(\v2\x19.master_pb.LockRingUpdateR\x0elockRingUpdate\"e\n" +
+	"\x10lock_ring_update\x18\x03 \x01(\v2\x19.master_pb.LockRingUpdateR\x0elockRingUpdate\x12\x1b\n" +
+	"\twarmed_up\x18\x04 \x01(\bR\bwarmedUp\"e\n" +
 	"\x0eLockRingUpdate\x12\x1f\n" +
 	"\vfiler_group\x18\x01 \x01(\tR\n" +
 	"filerGroup\x12\x18\n" +
