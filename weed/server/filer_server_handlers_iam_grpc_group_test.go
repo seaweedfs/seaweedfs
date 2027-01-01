@@ -158,11 +158,25 @@ func TestIamGrpc_PutConfigurationKeepsInlinePoliciesOfAGroupThatMayExist(t *test
 		require.NoError(t, put(devs))
 		require.Equal(t, []string{"rw"}, store.inline(t, "devs"))
 	})
-	t.Run("stored groups cannot be read", func(t *testing.T) {
-		store, put := newFullSaveTest(t)
-		store.addPolicy(t, "devs", "rw")
-		store.loadErr = errors.New("read refused")
-		require.NoError(t, put(devs))
-		require.Equal(t, []string{"rw"}, store.inline(t, "devs"))
-	})
+}
+
+func TestIamGrpc_PutConfigurationWhenStoredGroupsCannotBeRead(t *testing.T) {
+	store, put := newFullSaveTest(t)
+	devs, ops := &iam_pb.Group{Name: "devs"}, &iam_pb.Group{Name: "ops"}
+	require.NoError(t, put(ops))
+	store.addPolicy(t, "ops", "rw")
+	store.addPolicy(t, "devs", "rw")
+	store.loadErr = errors.New("read refused")
+
+	// Whether devs is new is unknown: it is not saved, and its policies stay.
+	require.ErrorIs(t, put(ops, devs), store.loadErr)
+	_, err := store.GetGroup(context.Background(), "devs")
+	require.ErrorIs(t, err, credential.ErrGroupNotFound)
+	require.Equal(t, []string{"rw"}, store.inline(t, "devs"))
+
+	// Groups that are listed, or have no policies under their name, are saved.
+	require.NoError(t, put(ops, &iam_pb.Group{Name: "eng"}))
+	_, err = store.GetGroup(context.Background(), "eng")
+	require.NoError(t, err)
+	require.Equal(t, []string{"rw"}, store.inline(t, "ops"))
 }

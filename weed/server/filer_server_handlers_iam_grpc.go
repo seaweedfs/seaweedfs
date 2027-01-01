@@ -116,8 +116,8 @@ func (s *IamGrpcServer) PutConfiguration(ctx context.Context, req *iam_pb.PutCon
 }
 
 // clearNewGroups removes the inline policies that earlier groups left under the names of new
-// groups. It runs before the save, which tells the S3 servers of the groups. A group that is or
-// may be there already keeps its policies.
+// groups. It runs before the save, which tells the S3 servers of the groups. A group that is there
+// already keeps its policies. It fails if it cannot tell whether a group with policies is new.
 func (s *IamGrpcServer) clearNewGroups(ctx context.Context, groups []*iam_pb.Group) error {
 	if len(groups) == 0 {
 		return nil
@@ -127,20 +127,27 @@ func (s *IamGrpcServer) clearNewGroups(ctx context.Context, groups []*iam_pb.Gro
 	if err != nil {
 		return fmt.Errorf("load group inline policies: %w", err)
 	}
+	if len(inline) == 0 {
+		return nil
+	}
+	listed, err := s.credentialManager.ListGroups(ctx)
+	if err != nil {
+		return fmt.Errorf("list groups: %w", err)
+	}
 	var names []string
 	for _, g := range groups {
-		if name := strings.TrimSpace(g.GetName()); len(inline[name]) > 0 { // as the filer store saves it
+		name := strings.TrimSpace(g.GetName()) // as the filer store saves it
+		if len(inline[name]) > 0 && !slices.Contains(listed, name) {
 			names = append(names, name)
 		}
 	}
 	if len(names) == 0 {
 		return nil
 	}
-	// Unlike ListGroups, this has the groups that are still in the legacy file.
+	// A group that is not listed can still be in the legacy file.
 	stored, err := s.credentialManager.LoadConfiguration(ctx)
 	if err != nil {
-		glog.Warningf("keep the inline policies of groups %v, as it is unknown which groups are new: %v", names, err)
-		return nil
+		return fmt.Errorf("groups %q have inline policies, and whether they are new is unknown: %w", names, err)
 	}
 	for _, name := range names {
 		if slices.ContainsFunc(stored.Groups, func(g *iam_pb.Group) bool { return strings.TrimSpace(g.Name) == name }) {
