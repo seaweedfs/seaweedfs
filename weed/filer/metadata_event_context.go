@@ -69,16 +69,16 @@ func replacedChunksKept(ctx context.Context) bool {
 
 type takenAwayKey struct{}
 
-// WithTakenAwayNoted has CreateEntry set takenAway if another filer deletes or renames
-// the file that it was about to replace. Chunks of that file which the caller holds are
-// not its to delete then, and the directory can be gone as well.
-func WithTakenAwayNoted(ctx context.Context, takenAway *bool) context.Context {
+// WithTakenAwayNoted has CreateEntry set takenAway to the file that it was about to
+// replace if another filer deletes or renames that meanwhile. Its chunks are not the
+// caller's to delete then, and the directory can be gone as well.
+func WithTakenAwayNoted(ctx context.Context, takenAway **Entry) context.Context {
 	return context.WithValue(ctx, takenAwayKey{}, takenAway)
 }
 
-func noteTakenAway(ctx context.Context) {
-	if takenAway, _ := ctx.Value(takenAwayKey{}).(*bool); takenAway != nil {
-		*takenAway = true
+func noteTakenAway(ctx context.Context, entry *Entry) {
+	if takenAway, _ := ctx.Value(takenAwayKey{}).(**Entry); takenAway != nil {
+		*takenAway = entry
 	}
 }
 

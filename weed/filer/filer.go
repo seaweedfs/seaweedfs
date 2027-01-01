@@ -958,11 +958,11 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		if gone {
 			// Another filer has deleted or renamed the file since it was looked up.
 			// Its chunks belong to the new name, or whoever deleted it sees to them.
-			noteTakenAway(ctx)
+			noteTakenAway(ctx, oldEntry)
 			f.releaseEntryCommitTsNs(entry.CommitTsNs)
 			stamped = false
 			*entry = sent
-			if chunksEqual(oldEntry.GetChunks(), entry.GetChunks()) && bytes.Equal(oldEntry.Content, entry.Content) {
+			if chunksEqual(oldEntry.GetChunks(), entry.GetChunks()) && bytes.Equal(oldEntry.Content, entry.Content) && oldEntry.Size() == entry.Size() {
 				return nil // a change of attributes, and the file is gone
 			}
 			if mayReuseChunks(oldEntry, entry) {

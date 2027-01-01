@@ -542,7 +542,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
 	}
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
-	takenAway := false
+	var takenAway *filer.Entry
 	ctx = filer.WithTakenAwayNoted(ctx, &takenAway)
 	var createErr error
 	if transactional {
@@ -553,8 +553,8 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 
 	if createErr == nil {
 		resp.MetadataEvent = eventSink.Last()
-		if takenAway {
-			garbage = nil // the file can have it under its new name
+		if takenAway != nil {
+			garbage = filer.DoMinusChunks(garbage, takenAway.GetChunks()) // it can have those under its new name
 			if req.SkipCheckParentDirectory && resp.MetadataEvent != nil {
 				directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
 			}

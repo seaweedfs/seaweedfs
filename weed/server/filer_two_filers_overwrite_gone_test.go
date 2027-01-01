@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -35,7 +36,7 @@ func (s *updatingStore) UpdateEntry(ctx context.Context, entry *filer.Entry) err
 // comes later. What goes on with the old chunks is refused: they belong to the renamed
 // file, which keeps them.
 func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
-	const first, second = "3,01637037d6", "4,02637037d6"
+	const first, second, covered = "3,01637037d6", "4,02637037d6", "5,03637037d6"
 	swapNotificationQueue(t, &captureQueue{})
 	ctx := context.Background()
 	rename := func(h *racingFilers) error {
@@ -55,6 +56,7 @@ func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 			name      string
 			chunks    []string
 			appends   bool
+			size      uint64
 			mount     bool // does not ask for the folder
 			stored    bool
 			errorCode filer_pb.FilerError
@@ -62,7 +64,9 @@ func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 			{name: "all new", chunks: []string{second}, stored: true},
 			{name: "all new, by a mount", chunks: []string{second}, mount: true, stored: true},
 			{name: "all new over the old, by a mount", chunks: []string{first, second}, mount: true, stored: true},
+			{name: "all new, and written twice", chunks: []string{covered, second}, stored: true},
 			{name: "an append", chunks: []string{first, second}, appends: true, errorCode: filer_pb.FilerError_PRECONDITION_FAILED},
+			{name: "a larger size", chunks: []string{first}, size: 100, errorCode: filer_pb.FilerError_PRECONDITION_FAILED},
 			{name: "a change of attributes", chunks: []string{first}},
 		} {
 			t.Run(take.name+"/"+tc.name, func(t *testing.T) {
@@ -78,6 +82,7 @@ func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 						}
 					}
 					if expected != nil {
+						req.Entry.Attributes.FileSize = tc.size
 						req.Entry.Chunks[0].ModifiedTsNs = expected.Chunks[0].ModifiedTsNs
 						req.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}}}
 					}
@@ -109,6 +114,9 @@ func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 					t.Errorf("/ckpt/old/f is %v (%v), stored: want %v", written, err, tc.stored)
 				}
 				h.drainDeletions()
+				if slices.Contains(tc.chunks, covered) && !h.deleted[covered] {
+					t.Error("the new chunk that another one covers stays")
+				}
 				if h.deleted[first] == take.renames {
 					t.Errorf("the chunk of the file that was %s is deleted: %v", take.name, h.deleted[first])
 				}
