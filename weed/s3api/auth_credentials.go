@@ -3839,6 +3839,29 @@ func (iam *IdentityAccessManagement) AuthorizeCopySource(r *http.Request, identi
 	return iam.authorizeObjectKeyAction(r, identity, http.MethodGet, s3_constants.ACTION_READ, srcBucket, srcObject, srcVersionId)
 }
 
+// deniesObjectRead reports whether a policy denies the caller to read an object
+// with these attributes, no matter who allows it, or whether that is unknown.
+func (iam *IdentityAccessManagement) deniesObjectRead(r *http.Request, bucket, object string, extended map[string][]byte) bool {
+	const action = s3_constants.ACTION_READ
+	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
+	if identity == nil || !identity.allowsPermissionBoundary(r, action, bucket, object) {
+		return true
+	}
+	extended = readObjectEntry(extended)
+	r = objectKeyPolicyRequest(r, http.MethodGet, bucket, object, "")
+	r = r.WithContext(policy_engine.WithExistingObjectTags(r.Context(), extended))
+	if iam.policyEngine != nil {
+		if iam.loadBucketPolicy(bucket) != s3err.ErrNone {
+			return true
+		}
+		allowed, evaluated, err := iam.policyEngine.EvaluatePolicy(bucket, object, action, buildPrincipalARN(identity, r), r, identity.Claims, extended)
+		if err != nil || evaluated && !allowed {
+			return true
+		}
+	}
+	return iam.decideIdentity(r, identity, action, bucket, object, true) != s3err.ErrNone
+}
+
 // AuthorizeObjectDelete authorizes removing one key the request URL does not
 // name: a key from a DeleteObjects body, or the source of a RenameObject.
 func (iam *IdentityAccessManagement) AuthorizeObjectDelete(r *http.Request, identity *Identity, bucket, objectKey, versionId string) s3err.ErrorCode {
