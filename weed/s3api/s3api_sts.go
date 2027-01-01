@@ -459,7 +459,7 @@ func (h *STSHandlers) handleAssumeRoleWithWebIdentity(w http.ResponseWriter, r *
 				AccessKeyId:     response.Credentials.AccessKeyId,
 				SecretAccessKey: response.Credentials.SecretAccessKey,
 				SessionToken:    response.Credentials.SessionToken,
-				Expiration:      response.Credentials.Expiration.Format(time.RFC3339),
+				Expiration:      response.Credentials.Expiration.UTC().Format(time.RFC3339),
 			},
 			SubjectFromWebIdentityToken: response.AssumedRoleUser.Subject,
 			PackedPolicySize:            computePackedPolicySize(sessionPolicyJSON),
@@ -1073,7 +1073,7 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 				AccessKeyId:     stsCredsDet.AccessKeyId,
 				SecretAccessKey: stsCredsDet.SecretAccessKey,
 				SessionToken:    sessionToken,
-				Expiration:      expiration.Format(time.RFC3339),
+				Expiration:      expiration.UTC().Format(time.RFC3339),
 			},
 			FederatedUser: FederatedUser{
 				FederatedUserId: federatedUserId,
@@ -1247,7 +1247,7 @@ func (h *STSHandlers) prepareSTSCredentials(ctx context.Context, roleArn, princi
 		AccessKeyId:     accessKeyId,
 		SecretAccessKey: secretAccessKey,
 		SessionToken:    sessionToken,
-		Expiration:      expiration.Format(time.RFC3339),
+		Expiration:      expiration.UTC().Format(time.RFC3339),
 	}
 
 	assumedUser := &AssumedRoleUser{
