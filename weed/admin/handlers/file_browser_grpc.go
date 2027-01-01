@@ -263,6 +263,9 @@ func (h *FileBrowserHandlers) lookupFileToRead(ctx context.Context, cleanFilePat
 	if err != nil {
 		return nil, 0, err
 	}
+	if entry.IsDirectory {
+		return nil, 0, fmt.Errorf("path is a directory")
+	}
 	err = h.adminServer.WithFilerClient(func(client filer_pb.SeaweedFilerClient) (cacheErr error) {
 		entry, size, cacheErr = filer.CacheToRead(ctx, client, path.Dir(cleanFilePath), entry, maxCacheSize)
 		return cacheErr
