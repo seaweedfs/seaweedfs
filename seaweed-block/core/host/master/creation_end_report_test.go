@@ -228,14 +228,29 @@ func TestAReportDuringTheProbeBringsItsServer(t *testing.T) {
 
 // A lost primary's slot can still read as acceptable: that freshness is on the
 // sender's clock, which may be ahead. A report that comes during the probe ends
-// the loss. Without one the primary is replaced, however fresh its slot reads.
+// the loss, if the primary answers the probe as ready: the report alone can be
+// one that the replica sent under an older assignment. Otherwise the primary is
+// replaced, however fresh its slot reads.
 func TestOnlyANewReportEndsTheLossOfAnAcceptablePrimary(t *testing.T) {
-	for _, reports := range []bool{true, false} {
-		t.Run(map[bool]string{true: "reports while probed", false: "stays silent"}[reports], func(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		reports, unanswered, unfit bool // unfit: its slot does not read as acceptable
+		rounds                     int
+	}{
+		{name: "reports while probed", reports: true},
+		{name: "stays silent", rounds: 1},
+		{name: "reports while probed and does not answer", reports: true, unanswered: true, rounds: 1},
+		{name: "not acceptable, reports while probed", reports: true, unfit: true},
+		{name: "not acceptable, reports while probed and does not answer", reports: true, unanswered: true, unfit: true, rounds: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			h := newBootGraceMaster(t, Config{})
 			defer closeTestMaster(t, h)
 			p := probeOf(t, h)
 			p.setCurrentReady(true)
+			p.mu.Lock()
+			p.currentUnknown = tc.unanswered
+			p.mu.Unlock()
 			ingestRF3Incarnations(t, h, readySlot("r1-a"), readySlot("r2-a"), readySlot("r3-a"))
 			topology, ok := acceptedTopologyFromPlacementIntents(h.lifecycle.Placements.ListPlacements())
 			if !ok {
@@ -249,6 +264,9 @@ func TestOnlyANewReportEndsTheLossOfAnAcceptablePrimary(t *testing.T) {
 			}
 			h.primaryLoss.lines = map[string]primaryLoss{"vol-rf3": {replica: "r1", epoch: snap.Volumes[0].Authority.Epoch,
 				lost: true, silent: receipts.SlotSilentSince("node-a", "vol-rf3", "r1")}}
+			if tc.unfit {
+				snap.Volumes[0].Slots[0].ReadyForPrimary = false
+			}
 			p.holdNext()
 			gated := make(chan struct{})
 			go func() {
@@ -256,13 +274,13 @@ func TestOnlyANewReportEndsTheLossOfAnAcceptablePrimary(t *testing.T) {
 				close(gated)
 			}()
 			<-p.entered
-			if reports {
+			if tc.reports {
 				ingestRF3Incarnations(t, h, readySlot("r1-a"), silent, silent)
 			}
 			close(p.release)
 			<-gated
-			if n := fenceCallsOf(p); (n == 0) != reports {
-				t.Fatalf("%d fencing rounds", n)
+			if n := fenceCallsOf(p); n != tc.rounds {
+				t.Fatalf("%d fencing rounds, want %d", n, tc.rounds)
 			}
 		})
 	}

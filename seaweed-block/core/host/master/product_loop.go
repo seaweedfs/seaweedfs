@@ -539,8 +539,14 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		// cuts it off from its replicas while it starts.
 		replaceWanted := !currentAcceptable || (result.CurrentKnown && !result.Current.Ready) || lost
 		bootGrace := replaceWanted && !lost && h.primaryBootGraceHoldsNow(vol.VolumeID, vol.Authority.ReplicaID)
-		// Read after the grace, which a ready report ends.
-		if (!currentAcceptable || lost) && !bootGrace && refresh() {
+		// Read after the grace, which a ready report ends. A report does not say
+		// at which epoch its slot was primary, so a loss ends here only when
+		// the primary has answered this probe as ready, too.
+		kept := !currentAcceptable
+		if lost {
+			kept = ok && result.CurrentKnown && result.Current.Ready
+		}
+		if kept && !bootGrace && refresh() {
 			replaceWanted = result.CurrentKnown && !result.Current.Ready
 		}
 		replacing := replaceWanted && !bootGrace
