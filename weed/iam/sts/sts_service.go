@@ -756,8 +756,10 @@ func WebIdentityRequestContext(externalIdentity *providers.ExternalIdentity) map
 		// Surface as aws:userid so policies can reference it directly without
 		// caring about token-rotation churn.
 		requestContext["aws:userid"] = parentUser
+		requestContext["aws:username"] = externalIdentity.UserID
 	} else {
 		delete(requestContext, "aws:userid")
+		delete(requestContext, "aws:username")
 	}
 
 	// Surface principal session tags as aws:PrincipalTag/<key>. The OIDC
