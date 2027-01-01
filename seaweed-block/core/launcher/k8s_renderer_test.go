@@ -80,6 +80,9 @@ func TestK8sRendererLetsOneHostAtATimeHaveTheVolumeOfAPVC(t *testing.T) {
 			if got, want := strings.Contains(string(m.YAML), "- --iscsi-one-host\n"), pvc != ""; got != want {
 				t.Errorf("PVC %q, %s: --iscsi-one-host is there: %v, want %v", pvc, m.Name, got, want)
 			}
+			if pvc == "" && strings.Contains(string(m.YAML), "iscsi-one-host") {
+				t.Errorf("%s: the flag is there in another form, without a PVC", m.Name)
+			}
 		}
 	}
 }
