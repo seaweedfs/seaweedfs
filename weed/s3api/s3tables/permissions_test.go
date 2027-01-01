@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -468,6 +469,45 @@ func TestCheckPermissionLegacyPolicyPrincipalShapes(t *testing.T) {
 	allow := `{"Statement":[{"Effect":"Allow","Principal":["alice-sub"],"Action":"s3tables:GetTable"}]}`
 	if !CheckPermissionWithContext("GetTable", principal, other, allow, "arn", ctx) {
 		t.Error("legacy Allow with array principal must still match the scoped caller")
+	}
+}
+
+func TestMatchCallerNestedPrincipal(t *testing.T) {
+	const issuer = "https://sts.example"
+	const role = "arn:aws:iam::123456789012:role/reader"
+	scoped := sts.ComputeParentUser("alice-sub", issuer)
+	ctx := &PolicyContext{TrustedIssuers: []string{issuer}, CallerArns: []string{role}}
+	nest := func(leaf interface{}) interface{} {
+		for i := 0; i < 20000; i++ {
+			leaf = map[string]interface{}{"AWS": leaf}
+		}
+		return leaf
+	}
+
+	start := time.Now()
+	for _, tc := range []struct {
+		leaf      interface{}
+		principal string
+		forDeny   bool
+		want      bool
+	}{
+		{"nobody", "bob", false, false},
+		{"nobody", "bob", true, false},
+		{"bob", "bob", false, true},
+		{role, "bob", false, true},
+		{[]interface{}{"nobody", role}, "bob", false, true},
+		{[]interface{}{"nobody", "alice-sub"}, scoped, false, true},
+		{"arn:aws:iam::123456789012:user/bob", "bob", false, false},
+		{"arn:aws:iam::123456789012:user/bob", "bob", true, true},
+		{map[string]interface{}{"Service": "*"}, "bob", true, false},
+		{nil, "bob", true, false},
+	} {
+		if got := matchCaller(nest(tc.leaf), tc.principal, ctx, tc.forDeny); got != tc.want {
+			t.Errorf("leaf %v, principal %q, forDeny %v: got %v, want %v", tc.leaf, tc.principal, tc.forDeny, got, tc.want)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("matching took %v, every level walks the ones below it again", elapsed)
 	}
 }
 
