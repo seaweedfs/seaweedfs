@@ -32,6 +32,7 @@ use super::grpc_client::{
     GrpcDialOptions, VolumeServerGrpcClient, connect_channel, connect_channel_guarded,
     filer_client, master_client, volume_server_client,
 };
+use super::handlers::maybe_decompress_gzip;
 use super::store_ec::{ec_journals, journal_delete};
 use super::volume_server::VolumeServerState;
 
@@ -6157,6 +6158,16 @@ impl VolumeServer for VolumeGrpcService {
                 return Ok(Response::new(Box::pin(stream)));
             }
 
+            let compressed = n.is_compressed();
+            let mut data = n.data;
+            // What an upload only says is compressed is stored as it is.
+            if compressed && data.starts_with(&[0x1f, 0x8b]) {
+                data = disk_io::run(None, move || maybe_decompress_gzip(&data))
+                    .await
+                    .map_err(|e| Status::internal(e.to_string()))?
+                    .map_err(|e| Status::internal(format!("decompress fid {fid_str}: {e:?}")))?;
+            }
+
             let input = req.input_serialization.as_ref();
 
             // CSV input: no output (Go does nothing for CSV)
@@ -6168,7 +6179,7 @@ impl VolumeServer for VolumeGrpcService {
             // JSON input: process lines
             if input.is_some_and(|i| i.json_input.is_some()) {
                 let filter = req.filter.as_ref();
-                let data_str = String::from_utf8_lossy(&n.data);
+                let data_str = String::from_utf8_lossy(&data);
                 let mut records: Vec<u8> = Vec::new();
 
                 for line in data_str.lines() {

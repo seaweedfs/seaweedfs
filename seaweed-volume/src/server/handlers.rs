@@ -67,7 +67,7 @@ const MAX_DEFLATE_RATIO: u64 = 1032;
 /// Why `maybe_decompress_gzip` failed, so callers can distinguish a recoverable
 /// "not valid gzip, use the raw bytes" from "the bomb cap was hit, reject it".
 #[derive(Debug)]
-enum GunzipError {
+pub(super) enum GunzipError {
     /// Input was not valid gzip / decode failed — callers may fall back to raw.
     Decode,
     /// Decompressed output would exceed the limit — must be rejected.
@@ -7168,7 +7168,7 @@ fn try_gzip_data(data: &[u8]) -> Option<Vec<u8>> {
     encoder.finish().ok()
 }
 
-fn maybe_decompress_gzip(data: &[u8]) -> Result<Vec<u8>, GunzipError> {
+pub(super) fn maybe_decompress_gzip(data: &[u8]) -> Result<Vec<u8>, GunzipError> {
     let mut decompressed = Vec::new();
     gunzip_to_vec(data, &mut decompressed)?;
     Ok(decompressed)
@@ -10066,6 +10066,47 @@ pub(crate) mod tests {
         drop(places);
         assert_eq!(status(1).await.unwrap().into_inner().cookie, TEST_COOKIE);
         assert!(query(1).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn query_reads_compressed_files() {
+        use crate::pb::volume_server_pb::volume_server_server::VolumeServer;
+        use tokio_stream::StreamExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let plain = b"{\"n\":1}\n{\"n\":2}\n".repeat(100);
+        let gz = try_gzip_data(&plain).unwrap();
+        let service = crate::server::grpc_server::VolumeGrpcService {
+            state: state.clone(),
+        };
+        let query = async |id, data: &[u8], compressed: bool| {
+            let path = put_test_needle_with(&state, id, data, |n| {
+                if compressed {
+                    n.set_is_compressed();
+                }
+            });
+            let request = volume_server_pb::QueryRequest {
+                selections: vec!["n".to_string()],
+                from_file_ids: vec![path.trim_start_matches('/').to_string()],
+                input_serialization: Some(volume_server_pb::query_request::InputSerialization {
+                    json_input: Some(Default::default()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut stripes = service
+                .query(tonic::Request::new(request))
+                .await?
+                .into_inner();
+            stripes.next().await.unwrap().map(|s| s.records)
+        };
+
+        let want = b"{n:1}{n:2}".repeat(100);
+        assert_eq!(query(1, &plain, false).await.unwrap(), want);
+        assert_eq!(query(2, &gz, true).await.unwrap(), want);
+        // flagged by the upload, but plain
+        assert_eq!(query(3, &plain, true).await.unwrap(), want);
+        assert!(query(4, &gz[..gz.len() / 2], true).await.is_err());
     }
 
     /// A delete that does not find the needle looks again once it has cancelled the
