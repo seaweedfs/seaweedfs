@@ -383,7 +383,7 @@ func syncFileToRemote(commandEnv *CommandEnv, remoteStorage remote_storage.Remot
 	return commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		stale, updateErr := updateEntryIfUnchanged(context.Background(), client, string(dir), localEntry, readEntry)
 		if stale {
-			return fmt.Errorf("%s changed after it was listed, the remote may have its older content", dir.Child(localEntry.Name))
+			return fmt.Errorf("%s changed after it was listed, the remote may have its older content: copy it again with -forceUpdate", dir.Child(localEntry.Name))
 		}
 		if updateErr != nil {
 			return fmt.Errorf("failed to update local entry: %w", updateErr)

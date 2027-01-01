@@ -436,6 +436,10 @@ func TestRemoteCopyLocalKeepsWhatIsWrittenMeanwhile(t *testing.T) {
 		if string(entry.Content) != want || (entry.RemoteEntry == nil) != (written != "") || (err == nil) != (written == "") {
 			t.Errorf("written meanwhile %q: content %q, remote %v, error %v", written, entry.Content, entry.RemoteEntry, err)
 		}
+		// the remote has the file by now, so only -forceUpdate copies it again
+		if err != nil && !strings.Contains(err.Error(), "-forceUpdate") {
+			t.Errorf("the error does not say how to copy the file again: %v", err)
+		}
 	}
 }
 
