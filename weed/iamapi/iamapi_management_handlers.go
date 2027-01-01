@@ -502,7 +502,7 @@ func (iama *IamApiServer) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 	// Without the policy it was made of, the Admin action is not bound to S3 and to a
 	// condition any more, so it goes before the policy is replaced.
 	if hadAdmin && !slices.Contains(aggregatedActions, s3_constants.ACTION_ADMIN) {
-		if iamError = iama.storeIdentity(s3cfg, userName); iamError != nil {
+		if iamError = iama.storeIdentity(s3cfg, userName, &policies); iamError != nil {
 			return resp, iamError
 		}
 	}
@@ -512,11 +512,11 @@ func (iama *IamApiServer) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 	return resp, nil
 }
 
-// storeIdentity writes the one identity a handler changed in s3cfg, or all of s3cfg if
-// that is how it is stored.
-func (iama *IamApiServer) storeIdentity(s3cfg *iam_pb.S3ApiConfiguration, userName string) *IamError {
+// storeIdentity writes the actions that policies give the one identity a handler changed in
+// s3cfg, or all of s3cfg if that is how it is stored.
+func (iama *IamApiServer) storeIdentity(s3cfg *iam_pb.S3ApiConfiguration, userName string, policies *Policies) *IamError {
 	if cm := iama.targetedCredentialManager(userName); cm != nil {
-		if err := persistIdentity(context.Background(), cm, s3cfg, userName); err != nil {
+		if err := iama.persistIdentity(context.Background(), cm, s3cfg, userName, policies); err != nil {
 			return &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
 		}
 	} else if err := iama.s3ApiConfig.PutS3ApiConfiguration(s3cfg); err != nil {
@@ -666,7 +666,7 @@ func (iama *IamApiServer) DeleteUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, val
 	// The identity is written before the policy is deleted, so that a delete that fails
 	// half way still finds the policy when it is repeated. DoActions writes it again, for
 	// the S3 servers: they read the policies when they get the identity.
-	if err := iama.storeIdentity(s3cfg, userName); err != nil {
+	if err := iama.storeIdentity(s3cfg, userName, &policies); err != nil {
 		return resp, err
 	}
 	if err := iama.s3ApiConfig.PutPolicies(&policies); err != nil {
@@ -1482,21 +1482,29 @@ func changeError(refused *IamError, err error) *IamError {
 	return refused
 }
 
-// persistIdentity writes the actions that a handler gave a user of s3cfg through the credential
-// manager, which propagates the user. What else the user has stays as it is stored by now.
-func persistIdentity(ctx context.Context, cm *credential.CredentialManager, s3cfg *iam_pb.S3ApiConfiguration, userName string) error {
-	ident := findIdentityByName(s3cfg, userName)
-	if ident == nil {
-		return credential.ErrUserNotFound
-	}
+// persistIdentity writes the actions that policies give a user through the credential manager,
+// which propagates the user. What else the user has stays as it is stored by now. Without
+// policies it takes those that are stored by then, which another server may change too.
+func (iama *IamApiServer) persistIdentity(ctx context.Context, cm *credential.CredentialManager, s3cfg *iam_pb.S3ApiConfiguration, userName string, policies *Policies) error {
 	return cm.ChangeUser(ctx, userName, func(stored *iam_pb.Identity) error {
-		stored.Actions = ident.Actions
+		current := policies
+		if current == nil {
+			current = &Policies{}
+			if err := iama.s3ApiConfig.GetPolicies(current); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+				return err
+			}
+		}
+		actions, err := computeAllActionsForUser(iama, userName, current, stored, s3cfg)
+		if err != nil {
+			return err
+		}
+		stored.Actions = actions
 		return nil
 	})
 }
 
 // persistActions is persistIdentity for the users of a policy that is not theirs alone.
-func (iama *IamApiServer) persistActions(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, userNames []string) error {
+func (iama *IamApiServer) persistActions(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, userNames []string, policies *Policies) error {
 	cm := iama.targetedCredentialManager("")
 	if cm == nil {
 		return iama.s3ApiConfig.PutS3ApiConfiguration(s3cfg)
@@ -1505,7 +1513,7 @@ func (iama *IamApiServer) persistActions(ctx context.Context, s3cfg *iam_pb.S3Ap
 		if cm.IsStaticIdentity(userName) {
 			continue
 		}
-		if err := persistIdentity(ctx, cm, s3cfg, userName); err != nil && !errors.Is(err, credential.ErrUserNotFound) {
+		if err := iama.persistIdentity(ctx, cm, s3cfg, userName, policies); err != nil && !errors.Is(err, credential.ErrUserNotFound) {
 			return err
 		}
 	}
@@ -1750,8 +1758,14 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 				recomputed = append(recomputed, ident.Name)
 			}
 		}
-		if err := iama.persistActions(r.Context(), s3cfg, recomputed); err != nil {
-			return &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
+		if len(recomputed) > 0 {
+			policies := Policies{}
+			if err := iama.s3ApiConfig.GetPolicies(&policies); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+				return &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+			}
+			if err := iama.persistActions(r.Context(), s3cfg, recomputed, &policies); err != nil {
+				return &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
+			}
 		}
 		// The S3 servers read the inline policies of a group when they get the group.
 		if groupName := values.Get("GroupName"); groupName != "" {
@@ -1928,7 +1942,7 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		// The policy document is already stored through PutPolicies; what remains is the
 		// identity's recomputed Actions, written and propagated for that identity alone.
 		if cm := iama.targetedCredentialManager(userName); cm != nil {
-			if err := persistIdentity(r.Context(), cm, s3cfg, userName); err != nil {
+			if err := iama.persistIdentity(r.Context(), cm, s3cfg, userName, nil); err != nil {
 				writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
 				return
 			}
@@ -1957,7 +1971,7 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if cm := iama.targetedCredentialManager(userName); cm != nil {
-			if err := persistIdentity(r.Context(), cm, s3cfg, userName); err != nil {
+			if err := iama.persistIdentity(r.Context(), cm, s3cfg, userName, nil); err != nil {
 				writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
 				return
 			}

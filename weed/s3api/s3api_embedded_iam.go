@@ -161,6 +161,22 @@ func (e *EmbeddedIamApi) persistIdentity(ctx context.Context, s3cfg *iam_pb.S3Ap
 	})
 }
 
+// persistInlineActions writes the actions that the inline policies of a user give by now, or
+// otherwise if it has none. Another server may store or delete one until the user is written.
+func (e *EmbeddedIamApi) persistInlineActions(ctx context.Context, userName string, otherwise []string) error {
+	return e.credentialManager.ChangeUser(ctx, userName, func(stored *iam_pb.Identity) error {
+		actions, err := e.recomputeActions(ctx, userName, "")
+		if err != nil {
+			return err
+		}
+		if actions == nil {
+			actions = otherwise
+		}
+		stored.Actions = actions
+		return nil
+	})
+}
+
 // republishIdentity propagates a user as it is stored by now, which brings the other S3 servers
 // up to date, and reloads this one.
 func (e *EmbeddedIamApi) republishIdentity(ctx context.Context, userName string) error {
@@ -3645,8 +3661,10 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		}
 		// The policy document is already stored; what remains is the identity's recomputed
 		// Actions, written and propagated for that identity alone.
-		if err := persist(); err != nil {
-			return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+		if e.canPersistIdentity(skipPersist, userName) {
+			if err := e.persistInlineActions(ctx, userName, findIdentityByName(s3cfg, userName).Actions); err != nil {
+				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+			}
 		}
 	case "GetUserPolicy":
 		var iamErr *iamError
@@ -3673,8 +3691,10 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 			return nil, iamErr
 		}
 		// Again, now for the other S3 servers: they read the policies when they get the identity.
-		if err := persist(); err != nil {
-			return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+		if e.canPersistIdentity(skipPersist, userName) {
+			if err := e.persistInlineActions(ctx, userName, nil); err != nil {
+				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+			}
 		}
 	case "ListUserPolicies":
 		var iamErr *iamError

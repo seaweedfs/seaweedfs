@@ -208,3 +208,62 @@ func TestChangesKeepThoseOfAnotherServer(t *testing.T) {
 		})
 	}
 }
+
+// Another server changes the policies of a user after a request has read them. The actions of
+// the user are those of the policies that it has in the end.
+func TestActionsOfPoliciesChangedByTwoServers(t *testing.T) {
+	ctx := context.Background()
+	const readAll = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::*"}]}`
+	document := func(action string) policy_engine.PolicyDocument {
+		doc := samplePolicyDocument("arn:aws:s3:::*")
+		doc.Statement[0].Action = policy_engine.NewStringOrStringSlice(action)
+		return doc
+	}
+	for _, tt := range []struct {
+		values  url.Values
+		another func(cm *credential.CredentialManager) error
+		want    []string
+	}{
+		{url.Values{"Action": {"PutUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"new"}, "PolicyDocument": {readAll}},
+			func(cm *credential.CredentialManager) error {
+				return cm.PutUserInlinePolicy(ctx, "alice", "theirs", document("s3:PutObject"))
+			}, []string{"Read", "Write", "Tagging", "List"}},
+		{url.Values{"Action": {"DeleteUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"old"}},
+			func(cm *credential.CredentialManager) error {
+				return cm.DeleteUserInlinePolicy(ctx, "alice", "older")
+			}, []string{"Tagging"}},
+		{url.Values{"Action": {"CreatePolicyVersion"}, "PolicyArn": {policyArnPrefix + "attached"}, "PolicyDocument": {readAll}, "SetAsDefault": {"true"}},
+			func(cm *credential.CredentialManager) error {
+				return cm.ChangeUser(ctx, "alice", func(alice *iam_pb.Identity) error {
+					alice.PolicyNames = append(alice.PolicyNames, "theirs")
+					return nil
+				})
+			}, []string{"Read", "Write", "List"}},
+	} {
+		t.Run(tt.values.Get("Action"), func(t *testing.T) {
+			store := &sharedStore{MemoryStore: &memory.MemoryStore{}}
+			require.NoError(t, store.Initialize(nil, ""))
+			cm := &credential.CredentialManager{Store: store}
+			require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice", PolicyNames: []string{"attached"}}))
+			require.NoError(t, cm.PutPolicy(ctx, "attached", document("s3:PutObjectTagging")))
+			require.NoError(t, cm.PutPolicy(ctx, "theirs", document("s3:PutObject")))
+			require.NoError(t, cm.PutUserInlinePolicy(ctx, "alice", "old", document("s3:GetObject")))
+			require.NoError(t, cm.PutUserInlinePolicy(ctx, "alice", "older", document("s3:ListBucket")))
+			store.changePolicies = func() { assert.NoError(t, tt.another(cm)) }
+
+			iamOfServer := &s3api.IdentityAccessManagement{}
+			iamOfServer.SetCredentialManagerForTest(cm)
+			server := &IamApiServer{s3ApiConfig: &IamS3ApiConfigure{option: &IamServerOption{}, credentialManager: cm}, iam: iamOfServer}
+			request, err := http.NewRequest(http.MethodPost, "http://iam.test/", strings.NewReader(tt.values.Encode()))
+			require.NoError(t, err)
+			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			response, err := executeRequestWith(server, request, nil)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, response.Code, "%s", response.Body)
+
+			alice, err := cm.GetUser(ctx, "alice")
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tt.want, alice.Actions)
+		})
+	}
+}

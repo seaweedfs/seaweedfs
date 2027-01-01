@@ -493,7 +493,7 @@ func (iama *IamApiServer) DeleteGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, va
 	// Recompute actions for all group members, and write them before the policy is
 	// deleted, as DeleteUserPolicy does.
 	recomputeActionsForGroupMembers(iama, s3cfg, targetGroup, &policies)
-	if err := iama.persistActions(context.Background(), s3cfg, targetGroup.Members); err != nil {
+	if err := iama.persistActions(context.Background(), s3cfg, targetGroup.Members, &policies); err != nil {
 		return resp, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
 	}
 	if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {

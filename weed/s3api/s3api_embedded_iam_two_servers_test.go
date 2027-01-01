@@ -170,3 +170,82 @@ func TestIamChangesKeepThoseOfAnotherServer(t *testing.T) {
 		})
 	}
 }
+
+// readPolicyStore is a store that another server changes as soon as a request has read one of the
+// inline policies.
+type readPolicyStore struct {
+	*memory.MemoryStore
+	policyName    string
+	changeByOther func()
+}
+
+func (s *readPolicyStore) GetUserInlinePolicy(ctx context.Context, userName, policyName string) (*policy_engine.PolicyDocument, error) {
+	document, err := s.MemoryStore.GetUserInlinePolicy(ctx, userName, policyName)
+	if change := s.changeByOther; change != nil && policyName == s.policyName {
+		s.changeByOther = nil
+		change()
+	}
+	return document, err
+}
+
+// Two servers change inline policies of the same user. The actions of the user are those of the
+// policies that are left, not of those that one of the servers has read.
+func TestActionsOfInlinePoliciesChangedByTwoServers(t *testing.T) {
+	ctx := context.Background()
+	read := policy_engine.PolicyDocument{Version: "2012-10-17", Statement: []policy_engine.PolicyStatement{{
+		Effect: policy_engine.PolicyEffectAllow, Action: policy_engine.NewStringOrStringSlice("s3:GetObject"), Resource: policy_engine.NewStringOrStringSlicePtr("arn:aws:s3:::*")}}}
+	write := read
+	write.Statement = []policy_engine.PolicyStatement{read.Statement[0]}
+	write.Statement[0].Action = policy_engine.NewStringOrStringSlice("s3:PutObject")
+	const readAll = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::*"}]}`
+
+	setActions := func(cm *credential.CredentialManager, actions ...string) error {
+		return cm.ChangeUser(ctx, "alice", func(alice *iam_pb.Identity) error {
+			alice.Actions = actions
+			return nil
+		})
+	}
+	for _, tt := range []struct {
+		values  url.Values
+		before  map[string]policy_engine.PolicyDocument
+		read    string
+		another func(cm *credential.CredentialManager) error
+		want    []string
+	}{
+		{url.Values{"Action": {"PutUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"new"}, "PolicyDocument": {readAll}},
+			nil, "new",
+			func(cm *credential.CredentialManager) error {
+				if err := cm.PutUserInlinePolicy(ctx, "alice", "theirs", write); err != nil {
+					return err
+				}
+				return setActions(cm, "Read", "Write")
+			}, []string{"Read", "Write"}},
+		{url.Values{"Action": {"DeleteUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"old"}},
+			map[string]policy_engine.PolicyDocument{"old": read, "theirs": write}, "theirs",
+			func(cm *credential.CredentialManager) error {
+				if err := cm.DeleteUserInlinePolicy(ctx, "alice", "theirs"); err != nil {
+					return err
+				}
+				return setActions(cm, "Read")
+			}, nil},
+	} {
+		t.Run(tt.values.Get("Action"), func(t *testing.T) {
+			store := &readPolicyStore{MemoryStore: &memory.MemoryStore{}}
+			require.NoError(t, store.Initialize(nil, ""))
+			cm := &credential.CredentialManager{Store: store}
+			require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+			for name, document := range tt.before {
+				require.NoError(t, cm.PutUserInlinePolicy(ctx, "alice", name, document))
+			}
+			store.policyName, store.changeByOther = tt.read, func() { assert.NoError(t, tt.another(cm)) }
+
+			api := &EmbeddedIamApi{credentialManager: cm, reloadConfigurationFunc: func() error { return nil }}
+			_, iamErr := api.ExecuteAction(ctx, tt.values, false, "")
+			require.Nil(t, iamErr)
+			require.Nil(t, store.changeByOther)
+			alice, err := cm.GetUser(ctx, "alice")
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tt.want, alice.Actions)
+		})
+	}
+}
