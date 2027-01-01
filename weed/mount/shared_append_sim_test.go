@@ -46,8 +46,9 @@ type simProgram struct {
 	// at is where one that fetches the file is in it
 	at int
 	// one that logs has written next lines since its start-th start, and the last of them
-	// are not flushed yet
+	// are not flushed yet. givenUp is that of its handle when it flushed last
 	start, next, unflushed int
+	givenUp                uint64
 }
 
 func simSetting(name string, value int) int {
@@ -370,7 +371,7 @@ func TestLogSim(t *testing.T) {
 		}
 		starts := func(p *simProgram) {
 			if p.starts() {
-				p.start, p.next = p.start+1, 0
+				p.start, p.next, p.givenUp = p.start+1, 0, p.run.handle().givenUp.Load()
 			}
 		}
 		logs := func(p *simProgram, size int) {
@@ -378,13 +379,23 @@ func TestLogSim(t *testing.T) {
 			p.unflushed++
 			p.writes(fmt.Sprintf("%d.%d.%d.%d:%s\n", p.id, p.start, p.next, size, strings.Repeat("x", size)))
 		}
-		flushes := func(p *simProgram, code fuse.Status) {
+		settles := func(p *simProgram, code fuse.Status) {
 			for ; p.unflushed > 0; p.unflushed-- {
-				if code == fuse.OK { // else they may be there, or come with a later flush
+				if code == fuse.OK { // else they may be there
 					flushed[logged{p.id, p.start, p.next - p.unflushed + 1}] = true
 				}
 			}
 		}
+		// A failed fsync keeps the lines for the next one, unless it gives them up.
+		flushes := func(p *simProgram) fuse.Status {
+			fh, code := p.run.handle(), p.fsyncs()
+			if givenUp := fh.givenUp.Load(); code == fuse.OK || givenUp != p.givenUp {
+				p.givenUp = givenUp
+				settles(p, code)
+			}
+			return code
+		}
+		ends := func(p *simProgram) { settles(p, p.ends()) }
 		for range simSetting("STEPS", 100) {
 			switch p, n := s.next(); {
 			case p.run == nil:
@@ -393,26 +404,24 @@ func TestLogSim(t *testing.T) {
 			case n < 75:
 				logs(p, []int{10, 100, 1000, minSamePart}[s.rng.Intn(4)]+s.rng.Intn(100))
 			case n < 95:
-				flushes(p, p.fsyncs())
+				flushes(p)
 			default:
-				flushes(p, p.ends())
+				ends(p)
 			}
 			stored()
 		}
 		s.calms()
 		for _, p := range s.programs {
 			if p.run != nil {
-				code := p.fsyncs()
-				if flushes(p, code); code != fuse.OK { // it can still tell of a fault
-					flushes(p, p.ends())
+				if flushes(p) != fuse.OK { // it can still tell of a fault
+					ends(p)
 				}
 			}
 			if p.run == nil {
 				starts(p)
 			}
 			logs(p, 0)
-			code := p.fsyncs()
-			if flushes(p, code); code != fuse.OK {
+			if code := flushes(p); code != fuse.OK {
 				s.fails("fsync of program %d after the last fault = %v", p.id, code)
 			}
 		}
