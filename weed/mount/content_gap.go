@@ -30,7 +30,7 @@ type contentPublication struct {
 	// mayStore: a send whose answer was lost may have stored the entry.
 	mayStore bool
 	// appends: a periodic flush of a handle whose records the filer is to append.
-	// It does not merge them over those of another client.
+	// It does not merge them over those of another client: see errFilerAppends.
 	appends bool
 }
 

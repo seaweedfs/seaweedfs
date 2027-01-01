@@ -475,7 +475,7 @@ func TestAppendToANewFileWithoutAnAnswer(t *testing.T) {
 }
 
 // As above, and the periodic flush comes before the next one. The handle has the records where
-// the kernel put them, from the start of the file: there they are the other client's.
+// the kernel put them, from the start of the file, and the filer appends them: once.
 func TestPeriodicFlushOfRecordsKeptForANewFile(t *testing.T) {
 	pause := appendResendPause
 	appendResendPause = time.Millisecond
@@ -497,13 +497,14 @@ func TestPeriodicFlushOfRecordsKeptForANewFile(t *testing.T) {
 			if code := flushNewLog(wfs, fh); code != fuse.EIO {
 				t.Fatalf("flush = %v, want EIO", code)
 			}
-			there := fake.entry()
-			_ = wfs.flushFileMetadata(fh) // it may be refused
-			if got := fake.entry(); !proto.Equal(got, there) {
-				t.Errorf("stored %v after the periodic flush, want what was there: %v", got, there)
+			if err := wfs.flushFileMetadata(fh); err != nil {
+				t.Fatal(err)
 			}
+			wantAppendedTo(t, fh, fake, peer, len(ownRecord))
 			writeAtEnd(t, wfs, fh, newLogFlags, laterRecord)
-			_ = wfs.flushFileMetadata(fh)
+			if err := wfs.flushFileMetadata(fh); err != nil {
+				t.Fatal(err)
+			}
 			if code := flushNewLog(wfs, fh); code != fuse.OK {
 				t.Fatalf("the next flush = %v, want OK", code)
 			}

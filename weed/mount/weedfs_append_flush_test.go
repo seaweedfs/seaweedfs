@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -478,8 +479,8 @@ func peerAppendsRecord(fake *appendFiler, fid string, rec []byte) {
 	fake.mu.Unlock()
 }
 
-// The periodic flush comes before the close. It leaves a record alone that the kernel put
-// where the file has a peer's by now, whether the peer's event is here yet or not.
+// The periodic flush comes before the close. It has the filer append a record that the kernel
+// put where the file has a peer's by now, whether the peer's event is here yet or not.
 func TestPeriodicFlushKeepsThePeersRecord(t *testing.T) {
 	for name, tc := range map[string]struct {
 		open  func(t *testing.T) (*WFS, *FileHandle, *appendFiler)
@@ -495,13 +496,54 @@ func TestPeriodicFlushKeepsThePeersRecord(t *testing.T) {
 			if err := fh.dirtyPages.FlushData(); err != nil {
 				t.Fatal(err)
 			}
-			there := fake.entry()
-			_ = wfs.flushFileMetadata(fh) // it may be refused
-			if got := fake.entry(); !proto.Equal(got, there) {
-				t.Fatalf("stored %v after the periodic flush, want what was there: %v", got, there)
+			if err := wfs.flushFileMetadata(fh); err != nil {
+				t.Fatal(err)
 			}
+			wantFileOfThreeRecords(t, fh, fake)
 			if got := flushAppendHandle(wfs, fh); got != fuse.OK {
 				t.Fatalf("close = %v, want OK", got)
+			}
+			wantFileOfThreeRecords(t, fh, fake)
+		})
+	}
+}
+
+// The answer to the periodic flush's append is lost, and the filer does not take it again:
+// the record is given up with nobody to tell. Each O_APPEND open hears of it once, at its
+// next fsync or close. Another open does not, nor one made since.
+func TestPeriodicFlushThatGivesAnAppendUp(t *testing.T) {
+	for _, lookups := range []bool{true, false} {
+		t.Run(fmt.Sprintf("the filer answers lookups: %v", lookups), func(t *testing.T) {
+			wfs, fh, fake := newMovedBaseAppend(t)
+			open := func(appendMode bool) FileHandleId {
+				_, id, _, _ := wfs.fhMap.AcquireFileHandle(wfs, fh.inode, nil, 0, 0, appendMode)
+				t.Cleanup(func() { wfs.ReleaseHandle(id) })
+				return id
+			}
+			fsync := func(id FileHandleId) fuse.Status {
+				return wfs.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: fh.inode}, Fh: uint64(id)})
+			}
+			other, reader := open(true), open(false)
+			if err := fh.dirtyPages.FlushData(); err != nil {
+				t.Fatal(err)
+			}
+			fake.dropAppendReply = true
+			fake.failLookups.Store(!lookups)
+			if err := wfs.flushFileMetadata(fh); err == nil {
+				t.Fatal("the periodic flush reports no error")
+			}
+			fake.dropAppendReply = false
+			fake.failLookups.Store(false)
+			later := open(true)
+			for _, step := range []struct {
+				name string
+				id   FileHandleId
+				want fuse.Status
+			}{{"the reader", reader, fuse.OK}, {"the writer", fh.fh, fuse.EIO}, {"the other writer", other, fuse.EIO},
+				{"the later open", later, fuse.OK}, {"the writer again", fh.fh, fuse.OK}, {"the other writer again", other, fuse.OK}} {
+				if got := fsync(step.id); got != step.want {
+					t.Errorf("fsync of %s = %v, want %v", step.name, got, step.want)
+				}
 			}
 			wantFileOfThreeRecords(t, fh, fake)
 		})

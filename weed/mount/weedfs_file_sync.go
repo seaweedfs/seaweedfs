@@ -991,7 +991,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		// retried request may have stored it already.
 		unfoldedLocal := fold.unfold(local)
 		if publication.appends && unpublishedBelow(unfoldedLocal, base, fold.unfold(stored)) {
-			return resp, nil, err // the next close or fsync has the filer append it
+			return resp, nil, errFilerAppends
 		}
 		if mark.rewrote && mark.storedRewrite(fold.unfold(stored), fold.unfold(sent)) {
 			// Not a peer's change, which the rewrite must not go over, but the
