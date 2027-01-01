@@ -23,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -727,4 +728,26 @@ func TestIamApiCreateGroupDropsPoliciesLeftUnderItsName(t *testing.T) {
 	names, err := cm.ListGroupInlinePolicies(ctx, "devs")
 	require.NoError(t, err)
 	assert.Empty(t, names, "a new group must not get the policies of an earlier one")
+}
+
+// The server reads a user of its configuration from there alone. A key that it "deleted" went on
+// working, and a new one never did.
+func TestIamApiRefusesToChangeStaticUsers(t *testing.T) {
+	srv, cm, counter, _ := targetedIamApiServer()
+	cm.SetStaticIdentities([]*iam_pb.Identity{{Name: "static", Credentials: []*iam_pb.Credential{{AccessKey: "AKSTATIC", SecretKey: "secret"}}}})
+	for _, form := range []url.Values{
+		{"Action": {"CreateAccessKey"}, "UserName": {"static"}},
+		{"Action": {"CreateAccessKey"}}, // for the caller
+		{"Action": {"DeleteAccessKey"}, "UserName": {"static"}, "AccessKeyId": {"AKSTATIC"}},
+		{"Action": {"PutUserPolicy"}, "UserName": {"static"}, "PolicyName": {"p"}, "PolicyDocument": {targetedTestPolicy}},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req = req.WithContext(s3_constants.SetIdentityNameInContext(req.Context(), "static"))
+		rr := httptest.NewRecorder()
+		srv.DoActions(rr, req)
+		assert.Equal(t, http.StatusBadRequest, rr.Code, form.Get("Action"))
+		assert.Contains(t, rr.Body.String(), iam.ErrCodeUnmodifiableEntityException)
+	}
+	assert.Zero(t, counter.putCalled)
 }

@@ -1637,6 +1637,16 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	values := r.PostForm
+	if iama.iam != nil {
+		switch r.Form.Get("Action") {
+		case "CreateAccessKey", "DeleteAccessKey", "UpdateAccessKey":
+			iama.handleImplicitUsername(r, values)
+		}
+		if err := s3api.StaticUserError(iama.iam.GetCredentialManager(), values); err != nil {
+			writeIamErrorResponse(w, r, reqID, &IamError{Code: iam.ErrCodeUnmodifiableEntityException, Error: err})
+			return
+		}
+	}
 	s3cfg := &iam_pb.S3ApiConfiguration{}
 	if err := iama.s3ApiConfig.GetS3ApiConfiguration(s3cfg); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
