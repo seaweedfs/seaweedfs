@@ -102,11 +102,15 @@ func (s *Server) handleCommitTransaction(w http.ResponseWriter, r *http.Request)
 	}
 
 	// Phase 3: flip each table's pointer xattr; on failure roll back prior flips.
-	// A client that leaves in between must not stop it half way.
+	// A client that leaves in between must not stop it half way, and a deadline
+	// that ends a flip must not stop the rollback.
 	ctx := context.WithoutCancel(r.Context())
 	for i := range prepared {
 		pc := &prepared[i]
-		if err := s.flipTablePointer(ctx, bucketARN, identityName, pc); err != nil {
+		flipCtx, cancel := s3tables.WriteContext(r.Context())
+		err := s.flipTablePointer(flipCtx, bucketARN, identityName, pc)
+		cancel()
+		if err != nil {
 			rolledBack := s.rollbackTablePointers(ctx, bucketARN, identityName, prepared[:i])
 			safe := cleanupSafeMetadata(prepared, i, rolledBack)
 			// After any other failure this flip may have landed.
@@ -356,8 +360,10 @@ func (s *Server) flipTablePointer(ctx context.Context, bucketARN, identityName s
 	}
 	if !registrationRefused(err) {
 		// The flip may have landed: no other request names this file.
+		readCtx, cancel := s3tables.WriteContext(context.WithoutCancel(ctx))
+		defer cancel()
 		bucketName, _ := s3tables.ParseBucketNameFromARN(bucketARN)
-		if current, readErr := s.getTable(ctx, bucketName, pc.namespace, pc.tableName, identityName); readErr == nil && current.MetadataLocation == pc.newMetadataLoc {
+		if current, readErr := s.getTable(readCtx, bucketName, pc.namespace, pc.tableName, identityName); readErr == nil && current.MetadataLocation == pc.newMetadataLoc {
 			pc.flippedVersionToken = current.VersionToken
 			return nil
 		}
@@ -383,10 +389,12 @@ func (s *Server) rollbackTablePointers(ctx context.Context, bucketARN, identityN
 		}
 		updateReq := buildTableRestoreRequest(bucketARN, pc)
 		fitUpdateTableRequest(updateReq)
+		writeCtx, cancel := s3tables.WriteContext(ctx)
 		err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 			mgrClient := s3tables.NewManagerClient(client)
-			return s.tablesManager.Execute(ctx, mgrClient, "UpdateTable", updateReq, nil, identityName)
+			return s.tablesManager.Execute(writeCtx, mgrClient, "UpdateTable", updateReq, nil, identityName)
 		})
+		cancel()
 		if err != nil {
 			glog.Errorf("Iceberg: CommitTransaction rollback of %s failed: %v", pc.tableName, err)
 			continue

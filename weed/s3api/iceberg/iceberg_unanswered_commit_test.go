@@ -8,6 +8,7 @@ import (
 	"path"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -27,6 +28,8 @@ type unansweredFiler struct {
 	lostLookups int
 	landed      bool
 	onUpdate    func(path string)
+	// unlimited are the updates that came without a deadline
+	unlimited []string
 }
 
 func (f *unansweredFiler) WithFilerClient(_ bool, fn func(client filer_pb.SeaweedFilerClient) error) error {
@@ -35,6 +38,9 @@ func (f *unansweredFiler) WithFilerClient(_ bool, fn func(client filer_pb.Seawee
 
 func (f *unansweredFiler) UpdateEntry(ctx context.Context, in *filer_pb.UpdateEntryRequest, opts ...grpc.CallOption) (*filer_pb.UpdateEntryResponse, error) {
 	p := path.Join(in.Directory, in.Entry.Name)
+	if _, limited := ctx.Deadline(); !limited {
+		f.unlimited = append(f.unlimited, p)
+	}
 	resp, err := f.memFiler.UpdateEntry(ctx, in, opts...)
 	if f.onUpdate != nil {
 		f.onUpdate(p)
@@ -179,6 +185,9 @@ func TestTransactionFindsAnUnansweredUpdateCommitted(t *testing.T) {
 	if requireRecordFile(t, fc.memFiler, "a") == beforeA || requireRecordFile(t, fc.memFiler, "b") == beforeB {
 		t.Error("the transaction was committed for a part of its tables")
 	}
+	if len(fc.unlimited) != 0 {
+		t.Errorf("updates without a deadline: %v", fc.unlimited)
+	}
 }
 
 // A client that leaves while the first table is committed does not leave half
@@ -200,5 +209,37 @@ func TestTransactionFinishesWithoutItsClient(t *testing.T) {
 	}
 	if requireRecordFile(t, fc.memFiler, "a") == beforeA || requireRecordFile(t, fc.memFiler, "b") == beforeB {
 		t.Error("the transaction was committed for a part of its tables")
+	}
+	if len(fc.unlimited) != 0 {
+		t.Errorf("updates without a deadline: %v", fc.unlimited)
+	}
+}
+
+// endingContext is a request whose deadline a test can let pass.
+type endingContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c *endingContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+// A deadline that ends one table's update does not end the rollback.
+func TestRollbackRunsPastTheDeadlineOfTheRequest(t *testing.T) {
+	fc, s := startUnansweredCatalog(t, "a", "b")
+	beforeA, beforeB := requireRecordFile(t, fc.memFiler, "a"), requireRecordFile(t, fc.memFiler, "b")
+	r := transactionRequest()
+	ctx := &endingContext{r.Context(), time.Now().Add(time.Hour)}
+	landed := false
+	fc.onUpdate = func(string) {
+		landed = true
+		ctx.deadline = time.Unix(1, 0)
+	}
+	w := httptest.NewRecorder()
+	s.handleCommitTransaction(w, r.WithContext(ctx))
+	if !landed || w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "CommitStateUnknownException") {
+		t.Fatalf("status = %d (%s), want an unknown state after a was updated", w.Code, w.Body.String())
+	}
+	if requireRecordFile(t, fc.memFiler, "a") != beforeA || requireRecordFile(t, fc.memFiler, "b") != beforeB {
+		t.Error("the transaction was not rolled back")
 	}
 }
