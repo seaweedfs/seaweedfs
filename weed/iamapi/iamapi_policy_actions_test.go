@@ -247,6 +247,7 @@ type changingStore struct {
 	*memory.MemoryStore
 	meanwhile func()
 	failing   string // the user whose next update fails
+	loadError error  // returned with the configuration
 	updated   []string
 }
 
@@ -256,7 +257,7 @@ func (s *changingStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiCon
 		s.meanwhile()
 		s.meanwhile = nil
 	}
-	return config, err
+	return config, errors.Join(err, s.loadError)
 }
 
 func (s *changingStore) UpdateUser(ctx context.Context, userName string, user *iam_pb.Identity) error {
@@ -306,6 +307,15 @@ func TestRemovingActionsKeepsOtherChanges(t *testing.T) {
 			require.Empty(t, member.Credentials, "the access key was revoked")
 			require.Equal(t, []string{"List"}, member.Actions)
 		})
+		t.Run(name+"/actions given", func(t *testing.T) {
+			s, store := newChangingServer(t, readWriteActions)
+			given := []string{"Read:backups"}
+			store.meanwhile = func() {
+				require.NoError(t, store.MemoryStore.UpdateUser(ctx, "member", &iam_pb.Identity{Name: "member", Actions: given}))
+			}
+			run(s)
+			require.Equal(t, given, s.actions())
+		})
 		t.Run(name+"/user deleted", func(t *testing.T) {
 			s, store := newChangingServer(t, readWriteActions)
 			store.meanwhile = func() { require.NoError(t, store.DeleteUser(ctx, "member")) }
@@ -319,6 +329,28 @@ func TestRemovingActionsKeepsOtherChanges(t *testing.T) {
 			require.Empty(t, store.updated)
 		})
 	}
+}
+
+// The policy went, and the actions that were made of it before go too.
+func TestStartRemovesActionsOfAPolicyTakenMeanwhile(t *testing.T) {
+	s, store := newChangingServer(t, readWriteActions)
+	store.meanwhile = func() {
+		require.NoError(t, store.UpdateGroup(context.Background(), &iam_pb.Group{Name: "uploaders"}))
+	}
+	s.dropStoredPolicyActions(context.Background())
+	require.Empty(t, s.actions())
+}
+
+func TestStartGoesOnWithoutUnreadableUsers(t *testing.T) {
+	ctx := context.Background()
+	s, store := newChangingServer(t, readWriteActions)
+	store.loadError = &credential.UnreadableIdentitiesError{Files: []string{"damaged.json"}, Err: errors.New("damaged.json: not JSON")}
+	require.ErrorContains(t, s.tryDropStoredPolicyActions(ctx, map[string]bool{}), "damaged.json")
+	require.Empty(t, s.actions())
+	require.ElementsMatch(t, []string{"member", "other"}, store.updated)
+
+	store.loadError = errors.New("no filer")
+	require.ErrorContains(t, s.tryDropStoredPolicyActions(ctx, map[string]bool{}), "no filer")
 }
 
 // A group is saved after a change of its policies only for the S3 servers.

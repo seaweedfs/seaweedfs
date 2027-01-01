@@ -2923,8 +2923,8 @@ func (iam *IdentityAccessManagement) resyncIAMManagerPolicies() {
 // configuration. Wildcarded resources and global actions are preserved because
 // they may cover other buckets. Static (read-only) identities are not touched.
 //
-// Updates are applied per-identity via the credential store's UpdateUser path,
-// which rewrites only the affected user record. This avoids a full-config
+// Updates are applied per-identity via the credential store's ChangeUser path,
+// which changes only the actions of the affected user records. This avoids a
 // read-modify-write cycle that could clobber unrelated concurrent IAM edits.
 // Returns true if any identity was updated.
 func (iam *IdentityAccessManagement) PruneBucketFromConfiguration(ctx context.Context, bucket string) (bool, error) {
@@ -2935,6 +2935,7 @@ func (iam *IdentityAccessManagement) PruneBucketFromConfiguration(ctx context.Co
 	if err != nil {
 		return false, err
 	}
+	scoped := func(action string) bool { return actionScopedToBucket(action, bucket) }
 	changed := false
 	var firstErr error
 	for _, username := range usernames {
@@ -2951,23 +2952,13 @@ func (iam *IdentityAccessManagement) PruneBucketFromConfiguration(ctx context.Co
 			}
 			continue
 		}
-		if ident == nil || ident.IsStatic {
+		if ident == nil || ident.IsStatic || !slices.ContainsFunc(ident.Actions, scoped) {
 			continue
 		}
-		kept := ident.Actions[:0]
-		pruned := false
-		for _, a := range ident.Actions {
-			if actionScopedToBucket(a, bucket) {
-				pruned = true
-				continue
-			}
-			kept = append(kept, a)
-		}
-		if !pruned {
-			continue
-		}
-		ident.Actions = kept
-		if err := iam.credentialManager.UpdateUser(ctx, username, ident); err != nil {
+		if err := iam.credentialManager.ChangeUser(ctx, username, func(stored *iam_pb.Identity) error {
+			stored.Actions = slices.DeleteFunc(stored.Actions, scoped)
+			return nil
+		}); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -3647,7 +3638,8 @@ func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionI
 // the object. Read that early, a negated condition on s3:ExistingObjectTag
 // sees no tag and would deny an object whose tag satisfies it, and an Allow
 // with such a condition does not count yet. If that can change the answer, the
-// policy is decided again on the tags the object has. The returned request
+// policy is decided again on the tags the object has, which the caller puts in
+// the request's context if it has read them. The returned request
 // carries those tags to the identity checks, which evaluate the mirrored
 // bucket policy again.
 func (iam *IdentityAccessManagement) evaluateBucketPolicy(bucket, object, action, principal string, r *http.Request, claims map[string]interface{}) (policyReq *http.Request, allowed, evaluated bool, err error) {
@@ -3660,7 +3652,7 @@ func (iam *IdentityAccessManagement) evaluateBucketPolicy(bucket, object, action
 		iam.objectEntryForPolicy == nil || !iam.policyEngine.HasExistingObjectTagCondition(bucket, effect) {
 		return r, allowed, evaluated, err
 	}
-	extended, known := servedObjectEntry(r, bucket, object)
+	extended, known := policy_engine.ExistingObjectTags(r.Context())
 	if !known {
 		extended, known = iam.objectEntryForPolicy(r, bucket, object)
 	}
@@ -3751,10 +3743,7 @@ func (iam *IdentityAccessManagement) decideOnObjectTags(r *http.Request, bucket,
 	if !used() {
 		return errCode
 	}
-	extended, found := servedObjectEntry(r, bucket, object)
-	if !found {
-		extended, found = iam.objectEntryForPolicy(r, bucket, object)
-	}
+	extended, found := iam.objectEntryForPolicy(r, bucket, object)
 	if !found {
 		return errCode
 	}

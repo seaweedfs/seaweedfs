@@ -151,14 +151,14 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 		glog.V(1).Infof("Iceberg: CommitTransaction GetTable error: %v", err)
 		return nil, &icebergRequestError{http.StatusInternalServerError, "InternalServerError", err.Error()}
 	}
-	if reqErr := s.authorizeCommit(ctx, bucketARN, namespace, tableName, identityName); reqErr != nil {
+	location := s3tables.TableLocation(getResp, bucketName, namespace, tableName)
+	if reqErr := s.authorizeCommit(ctx, bucketARN, namespace, tableName, location, identityName); reqErr != nil {
 		return nil, reqErr
 	}
 	if reqErr := refuseCatalogOnlyCommit(getResp, tableName); reqErr != nil {
 		return nil, reqErr
 	}
 
-	location := s3tables.TableLocation(getResp, bucketName, namespace, tableName)
 	locBucket, locPath, locErr := parseS3Location(location)
 	if locErr != nil {
 		return nil, &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Invalid table location: " + locErr.Error()}
