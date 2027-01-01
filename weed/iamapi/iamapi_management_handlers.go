@@ -436,13 +436,25 @@ func (iama *IamApiServer) checkInlinePolicy(document policy_engine.PolicyDocumen
 	if cm != nil && cm.KeepsInlinePolicies() {
 		return nil
 	}
-	if _, err := GetActions(&document); err != nil {
+	actions, err := GetActions(&document)
+	if err != nil {
 		return &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
 	}
-	if cm != nil {
-		if err := cm.CheckInlinePolicy(document); err != nil {
-			return &IamError{Code: iam.ErrCodeInvalidInputException, Error: err}
+	if cm == nil {
+		return nil
+	}
+	if err = cm.CheckInlinePolicy(document); err == nil {
+		// GetActions leaves out what no action stands for.
+		grants := 0
+		for _, statement := range document.Statement {
+			grants += len(statement.Action.Strings()) * (len(statement.Resource.Strings()) + len(statement.NotResource.Strings()))
 		}
+		if len(actions) < grants {
+			err = credential.ErrPolicyNotKept
+		}
+	}
+	if err != nil {
+		return &IamError{Code: iam.ErrCodeInvalidInputException, Error: err}
 	}
 	return nil
 }
