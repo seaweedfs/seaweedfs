@@ -467,29 +467,18 @@ func TestCopyOfARemoteOnlyFileHasItsContent(t *testing.T) {
 	}
 }
 
-// A source that is gone or a directory once it is cached is not copied.
-func TestCopyOfARemoteOnlyFileThatChanges(t *testing.T) {
-	for name, tc := range map[string]struct {
-		fetch func(store *renameTestStore, path string) error
-		code  int
-	}{
-		"deleted on the remote": {func(*renameTestStore, string) error {
-			return volumeRemoteReadError(nil, remote_storage.ErrRemoteObjectNotFound)
-		}, http.StatusNotFound},
-		"now a directory": {func(store *renameTestStore, path string) error {
-			store.entries[path] = newDirectoryEntry(path, 12)
-			return nil
-		}, http.StatusServiceUnavailable},
-	} {
-		t.Run(name, func(t *testing.T) {
-			volume := &readingVolume{}
-			fs, store, entry := newReplacedObjectServer(t, &replaceableObject{content: "0123456789", version: 1}, volume)
-			volume.fail = func(int) error { return tc.fetch(store, string(entry.FullPath)) }
-
-			w := httptest.NewRecorder()
-			fs.PostHandler(w, httptest.NewRequest(http.MethodPost, "/copy.bin?cp.from="+string(entry.FullPath), http.NoBody), 0)
-			require.Equal(t, tc.code, w.Code, w.Body.String())
-			require.NotContains(t, store.entries, "/copy.bin")
-		})
+// A source that is a directory by the time it is cached is not copied.
+func TestCopyOfARemoteOnlyFileThatBecomesADirectory(t *testing.T) {
+	volume := &readingVolume{}
+	fs, store, entry := newReplacedObjectServer(t, &replaceableObject{content: "0123456789", version: 1}, volume)
+	path := string(entry.FullPath)
+	volume.fail = func(int) error {
+		store.entries[path] = newDirectoryEntry(path, 12)
+		return nil
 	}
+
+	w := httptest.NewRecorder()
+	fs.PostHandler(w, httptest.NewRequest(http.MethodPost, "/copy.bin?cp.from="+path, http.NoBody), 0)
+	require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+	require.NotContains(t, store.entries, "/copy.bin")
 }

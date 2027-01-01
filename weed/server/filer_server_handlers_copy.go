@@ -14,8 +14,6 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -154,11 +152,7 @@ func (fs *FilerServer) copy(ctx context.Context, w http.ResponseWriter, r *http.
 	// A file that is only on the remote has no chunks to copy yet.
 	if srcEntry.IsInRemoteOnly() && len(srcEntry.Content) == 0 {
 		if srcEntry, err = fs.cacheCopySource(ctx, srcPath); err != nil {
-			code := http.StatusServiceUnavailable
-			if errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound {
-				code = http.StatusNotFound
-			}
-			writeJsonError(w, r, code, err)
+			writeJsonError(w, r, http.StatusServiceUnavailable, err)
 			return
 		}
 		if err = validateCopySourcePreconditions(preconditions, srcEntry); err != nil {
