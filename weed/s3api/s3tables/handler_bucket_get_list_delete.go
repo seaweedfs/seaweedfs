@@ -530,6 +530,8 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 	if err != nil {
 		if errors.Is(err, errDirNotEmpty) {
 			h.writeError(w, http.StatusConflict, ErrCodeBucketNotEmpty, "table bucket is not empty")
+		} else if errors.Is(err, ErrObjectLocked) {
+			h.writeError(w, http.StatusConflict, ErrCodeBucketNotEmpty, err.Error())
 		} else if errors.Is(err, ErrConcurrentUpdate) {
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, "table bucket changed during delete, retry the request")
 		} else {

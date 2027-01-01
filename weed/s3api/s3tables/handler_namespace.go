@@ -1003,6 +1003,8 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 		releaseClaim()
 		if errors.Is(err, ErrConcurrentUpdate) {
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, "namespace changed during delete, retry the request")
+		} else if errors.Is(err, ErrObjectLocked) {
+			h.writeError(w, http.StatusConflict, ErrCodeNamespaceNotEmpty, err.Error())
 		} else {
 			h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to delete namespace")
 		}

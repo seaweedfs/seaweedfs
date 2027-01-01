@@ -331,3 +331,24 @@ func TestDropPurgeKeepsLocationClaimedDuringScan(t *testing.T) {
 		t.Errorf("the purge deleted the files of a table that claimed the location during the scan")
 	}
 }
+
+func TestDropPurgeKeepsLockedObjects(t *testing.T) {
+	fc := newMemFiler()
+	seedNamespace(fc, ownerTestBucket, "finance", "alice")
+	otherPath := s3tables.GetTablePath(ownerTestBucket, "finance", "other")
+	fc.seed(otherPath, &filer_pb.Entry{Name: "other", IsDirectory: true})
+	fc.seed(otherPath+"/f.versions", &filer_pb.Entry{Name: "f.versions", IsDirectory: true})
+	fc.seed(otherPath+"/f.versions/v_1", &filer_pb.Entry{
+		Name:     "v_1",
+		Extended: map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn)},
+	})
+	s := NewServer(fc, nil)
+
+	err := s.cleanupStaleTableLocation(context.Background(), ownerTestBucket, "finance/other", nil)
+	if !errors.Is(err, s3tables.ErrObjectLocked) {
+		t.Fatalf("err = %v, want %v", err, s3tables.ErrObjectLocked)
+	}
+	if _, ok := fc.entries[otherPath+"/f.versions/v_1"]; !ok {
+		t.Errorf("the purge deleted a version under legal hold")
+	}
+}

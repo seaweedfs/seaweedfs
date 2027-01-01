@@ -1395,7 +1395,7 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, "table changed during delete, retry the request")
 			return err
 		}
-		if errors.Is(err, ErrLocationInUse) {
+		if errors.Is(err, ErrLocationInUse) || errors.Is(err, ErrObjectLocked) {
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, err.Error())
 			return err
 		}
