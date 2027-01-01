@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,8 +66,13 @@ type LDAPAttributes struct {
 	Email       string `json:"email,omitempty"`       // Default: mail
 	DisplayName string `json:"displayName,omitempty"` // Default: cn
 	Groups      string `json:"groups,omitempty"`      // Default: memberOf
-	UID         string `json:"uid,omitempty"`         // Default: uid
+	// UID is the attribute that names the user in policies.
+	// Default: the attribute UserFilter compares with the username, else uid
+	UID string `json:"uid,omitempty"`
 }
+
+// userFilterAttribute finds the attribute of a "(attr=%s)" term in UserFilter
+var userFilterAttribute = regexp.MustCompile(`\(([\w.;-]+)[^=()]*=%(?:\[1\])?s\)`)
 
 // connectionPool manages a pool of LDAP connections for reuse
 type connectionPool struct {
@@ -161,8 +167,18 @@ func (p *LDAPProvider) Initialize(config interface{}) error {
 	if cfg.Attributes.Groups == "" {
 		cfg.Attributes.Groups = "memberOf"
 	}
+	searched := ""
+	if match := userFilterAttribute.FindStringSubmatch(cfg.UserFilter); match != nil {
+		searched = match[1]
+	}
 	if cfg.Attributes.UID == "" {
-		cfg.Attributes.UID = "uid"
+		cfg.Attributes.UID = searched
+		if searched == "" {
+			cfg.Attributes.UID = "uid"
+		}
+	}
+	if !strings.EqualFold(cfg.Attributes.UID, searched) {
+		glog.Warningf("LDAP provider '%s' names users in policies after attribute %q, which is not the first one userFilter %q searches", p.name, cfg.Attributes.UID, cfg.UserFilter)
 	}
 	if cfg.GroupBaseDN == "" {
 		cfg.GroupBaseDN = cfg.BaseDN
@@ -389,16 +405,22 @@ func (p *LDAPProvider) Authenticate(ctx context.Context, credentials string) (*p
 	// Now safe to defer return to pool with clean service account binding
 	defer p.returnConnection(conn)
 
+	userID, err := entryUserID(userEntry, config.Attributes.UID)
+	if err != nil {
+		glog.Warningf("LDAP provider '%s': %v", p.name, err)
+		return nil, err
+	}
+
 	// Build identity from LDAP attributes
 	identity := &providers.ExternalIdentity{
-		UserID:      username,
+		UserID:      userID,
 		Email:       userEntry.GetAttributeValue(config.Attributes.Email),
 		DisplayName: userEntry.GetAttributeValue(config.Attributes.DisplayName),
 		Groups:      userEntry.GetAttributeValues(config.Attributes.Groups),
 		Provider:    p.name,
 		Attributes: map[string]string{
 			"dn":  userDN,
-			"uid": userEntry.GetAttributeValue(config.Attributes.UID),
+			"uid": userID,
 		},
 	}
 
@@ -412,8 +434,31 @@ func (p *LDAPProvider) Authenticate(ctx context.Context, credentials string) (*p
 		}
 	}
 
-	glog.V(2).Infof("LDAP authentication successful for user: %s, groups: %v", username, identity.Groups)
+	glog.V(2).Infof("LDAP authentication successful for user: %s, groups: %v", userID, identity.Groups)
 	return identity, nil
+}
+
+// entryUserID returns the user's name as the entry stores it. A directory matches
+// the typed name loosely (case, spaces, other values), policies compare it exactly.
+func entryUserID(entry *ldap.Entry, attribute string) (string, error) {
+	values := entry.GetEqualFoldAttributeValues(attribute)
+	if len(values) == 1 && values[0] != "" {
+		return values[0], nil
+	}
+	// Values have no order: of several, only the one in the DN is distinguished.
+	if dn, err := ldap.ParseDN(entry.DN); err == nil && len(dn.RDNs) > 0 {
+		for _, rdn := range dn.RDNs[0].Attributes {
+			if !strings.EqualFold(rdn.Type, attribute) {
+				continue
+			}
+			for _, value := range values {
+				if value != "" && strings.EqualFold(value, rdn.Value) {
+					return value, nil
+				}
+			}
+		}
+	}
+	return "", fmt.Errorf("cannot name user %q: attribute %q has %d values, set attributes.uid to one with a single value", entry.DN, attribute, len(values))
 }
 
 // searchUserGroups searches for groups the user belongs to
@@ -501,6 +546,10 @@ func (p *LDAPProvider) GetUserInfo(ctx context.Context, userID string) (*provide
 	}
 
 	userEntry := result.Entries[0]
+	userID, err = entryUserID(userEntry, config.Attributes.UID)
+	if err != nil {
+		return nil, err
+	}
 	identity := &providers.ExternalIdentity{
 		UserID:      userID,
 		Email:       userEntry.GetAttributeValue(config.Attributes.Email),
@@ -509,7 +558,7 @@ func (p *LDAPProvider) GetUserInfo(ctx context.Context, userID string) (*provide
 		Provider:    p.name,
 		Attributes: map[string]string{
 			"dn":  userEntry.DN,
-			"uid": userEntry.GetAttributeValue(config.Attributes.UID),
+			"uid": userID,
 		},
 	}
 
