@@ -166,6 +166,16 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 			if err := policy_engine.CheckOperator(operator); err != nil {
 				return fmt.Errorf("statement %d: %w", i, err)
 			}
+			for key, values := range statement.Condition[operator] {
+				if hasIncomparable(values) {
+					return fmt.Errorf("statement %d: condition %s on %q: a value must be a string, a number or a boolean", i, operator, key)
+				}
+				for _, value := range conditionStrings(values) {
+					if err := policy_engine.CheckConditionValue(operator, value); err != nil {
+						return fmt.Errorf("statement %d: %w", i, err)
+					}
+				}
+			}
 		}
 	}
 	return nil
@@ -333,6 +343,9 @@ func (c *EvaluationContext) withValue(key, value string) *EvaluationContext {
 // withOriginalGrants returns the context with the grants also as the client
 // wrote them.
 func (c *EvaluationContext) withOriginalGrants() *EvaluationContext {
+	if len(c.OriginalGrants) == 0 {
+		return c
+	}
 	both := *c
 	both.RequestContext = maps.Clone(c.RequestContext)
 	for key, values := range c.OriginalGrants {
@@ -827,7 +840,7 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 	if !e.statementApplies(statement, evalCtx) {
 		return false
 	}
-	if statement.Effect == "Deny" && len(evalCtx.OriginalGrants) > 0 {
+	if statement.Effect == "Deny" {
 		deny := *evalCtx
 		deny.denies = true
 		evalCtx = &deny
@@ -1171,6 +1184,9 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 
 // matchesCopySource checks a condition on the object that a request copies.
 func (e *PolicyEngine) matchesCopySource(conditionType string, value interface{}, evalCtx *EvaluationContext, effect string) bool {
+	if hasIncomparable(value) && policy_engine.UnusableValueDecides(conditionType, effect == "Deny") {
+		return e.evaluateConditionBlock(conditionType, map[string]interface{}{policy_engine.CopySourceKey: value}, evalCtx)
+	}
 	version, _ := evalCtx.contextValue(policy_engine.CopySourceVersionKey)
 	patterns := policy_engine.CopySourcePatterns(conditionType, conditionStrings(value), conditionStrings(version), func(v string) string {
 		return expandPolicyVariables(v, evalCtx)
@@ -1210,6 +1226,19 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 		conditionType = strings.TrimPrefix(conditionType, "ForAnyValue:")
 		// ForAnyValue is the default behavior (Any context value matches Any condition value),
 		// so we just strip the prefix
+	}
+
+	for key, value := range block {
+		if !hasIncomparable(value) || !policy_engine.UnusableValueDecides(conditionType, evalCtx.denies) {
+			continue
+		}
+		if contextValue, _ := evalCtx.contextValue(key); conditionType == "Null" || len(conditionStrings(contextValue)) > 0 {
+			if !evalCtx.denies {
+				return false
+			}
+			block = maps.Clone(block)
+			delete(block, key)
+		}
 	}
 
 	for key, value := range block {
@@ -1392,6 +1421,22 @@ func conditionItems(value interface{}) []interface{} {
 	return items
 }
 
+// hasIncomparable reports whether a value of a policy is, or has in its list, a null, an object
+// or another list, which no value of a request can be compared with.
+func hasIncomparable(value interface{}) bool {
+	items, isList := value.([]interface{})
+	if !isList {
+		items = []interface{}{value}
+	}
+	return slices.ContainsFunc(items, func(item interface{}) bool {
+		switch item.(type) {
+		case nil, map[string]interface{}, []interface{}:
+			return true
+		}
+		return false
+	})
+}
+
 // conditionStrings returns the values of conditionItems as strings.
 func conditionStrings(value interface{}) []string {
 	var values []string
@@ -1418,21 +1463,26 @@ func valuesSatisfy[T any](values []T, forAllValues bool, satisfies func(T) bool)
 func (e *PolicyEngine) evaluateIPCondition(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, forAllValues bool) bool {
 	for conditionKey, conditionValue := range block {
 		contextValue, _ := evalCtx.contextValue(conditionKey)
-		ranges := conditionStrings(conditionValue)
+		ranges, unreadable := parseExpected(conditionValue, evalCtx, parseIPRange)
+		if unreadable && shouldMatch == evalCtx.denies {
+			if evalCtx.denies {
+				continue
+			}
+			return false
+		}
 		if !valuesSatisfy(conditionStrings(contextValue), forAllValues, func(value string) bool {
 			ip := net.ParseIP(value)
-			return shouldMatch == (ip != nil && slices.ContainsFunc(ranges, func(ipRange string) bool {
-				if !strings.Contains(ipRange, "/") {
-					return value == ipRange
-				}
-				_, cidr, err := net.ParseCIDR(ipRange)
-				return err == nil && cidr.Contains(ip)
-			}))
+			return shouldMatch == (ip != nil && slices.ContainsFunc(ranges, func(ipRange *net.IPNet) bool { return ipRange.Contains(ip) }))
 		}) {
 			return false
 		}
 	}
 	return true
+}
+
+func parseIPRange(value interface{}) (*net.IPNet, error) {
+	str, _ := value.(string)
+	return policy_engine.ParseIPRange(str)
 }
 
 // EvaluateStringCondition evaluates string-based conditions
@@ -1694,17 +1744,37 @@ func evaluateParsed[T any](block map[string]interface{}, evalCtx *EvaluationCont
 	}
 	for key, expectedValues := range block {
 		contextValue, _ := evalCtx.contextValue(key)
+		expected, unreadable := parseExpected(expectedValues, evalCtx, parse)
+		if unreadable && negated != evalCtx.denies {
+			if evalCtx.denies {
+				continue
+			}
+			return false
+		}
 		if !valuesSatisfy(conditionItems(contextValue), forAllValues, func(item interface{}) bool {
 			value, err := parse(item)
-			return negated != (err == nil && slices.ContainsFunc(conditionItems(expectedValues), func(expected interface{}) bool {
-				expectedValue, err := parse(expected)
-				return err == nil && compare(value, expectedValue, operator)
+			return negated != (err == nil && slices.ContainsFunc(expected, func(expectedValue T) bool {
+				return compare(value, expectedValue, operator)
 			}))
 		}) {
 			return false
 		}
 	}
 	return true
+}
+
+// parseExpected parses the values of a policy, and reports whether one does not parse. Left
+// out, that one would make a Deny apply to less, and an Allow with a negated operator to more.
+func parseExpected[T any](expectedValues interface{}, evalCtx *EvaluationContext, parse func(interface{}) (T, error)) (parsed []T, unreadable bool) {
+	for _, text := range conditionStrings(expectedValues) {
+		value, err := parse(expandPolicyVariables(text, evalCtx))
+		if err != nil {
+			unreadable = true
+			continue
+		}
+		parsed = append(parsed, value)
+	}
+	return parsed, unreadable
 }
 
 // evaluateNullCondition evaluates null conditions
@@ -1715,9 +1785,11 @@ func (e *PolicyEngine) evaluateNullCondition(block map[string]interface{}, evalC
 
 		// As for the other operators, one of the values has to match: "true" a missing
 		// key, "false" one that the request has.
-		if !slices.ContainsFunc(conditionStrings(expectedValues), func(expected string) bool {
-			return strings.EqualFold(expected, "true") != exists
-		}) {
+		expected, unreadable := parseExpected(expectedValues, evalCtx, parseBool)
+		if unreadable && evalCtx.denies {
+			continue
+		}
+		if !slices.Contains(expected, !exists) {
 			return false
 		}
 	}
@@ -1728,20 +1800,11 @@ func (e *PolicyEngine) evaluateNullCondition(block map[string]interface{}, evalC
 
 // parseNumeric parses a value as a float64
 func parseNumeric(value interface{}) (float64, error) {
-	switch v := value.(type) {
-	case float64:
-		return v, nil
-	case float32:
-		return float64(v), nil
-	case int:
-		return float64(v), nil
-	case int64:
-		return float64(v), nil
-	case string:
-		return strconv.ParseFloat(v, 64)
-	default:
+	str, ok := stringifyClaimValue(value)
+	if !ok {
 		return 0, fmt.Errorf("cannot parse %T as numeric", value)
 	}
+	return policy_engine.ParseNumber(str)
 }
 
 // compareNumbers compares two numbers using the given operator
@@ -1766,27 +1829,14 @@ func compareNumbers(a, b float64, operator string) bool {
 
 // parseDateTime parses a value as a time.Time
 func parseDateTime(value interface{}) (time.Time, error) {
-	switch v := value.(type) {
-	case string:
-		// Try common date formats
-		formats := []string{
-			time.RFC3339,
-			"2006-01-02T15:04:05Z",
-			"2006-01-02T15:04:05",
-			"2006-01-02 15:04:05",
-			"2006-01-02",
-		}
-		for _, format := range formats {
-			if t, err := time.Parse(format, v); err == nil {
-				return t, nil
-			}
-		}
-		return time.Time{}, fmt.Errorf("cannot parse date: %s", v)
-	case time.Time:
-		return v, nil
-	default:
+	if t, ok := value.(time.Time); ok {
+		return t, nil
+	}
+	str, ok := stringifyClaimValue(value)
+	if !ok {
 		return time.Time{}, fmt.Errorf("cannot parse %T as date", value)
 	}
+	return policy_engine.ParseDate(str)
 }
 
 // compareDates compares two dates using the given operator
@@ -1815,7 +1865,7 @@ func parseBool(value interface{}) (bool, error) {
 	case bool:
 		return v, nil
 	case string:
-		return strconv.ParseBool(v)
+		return policy_engine.ParseBool(v)
 	default:
 		return false, fmt.Errorf("cannot parse %T as boolean", value)
 	}

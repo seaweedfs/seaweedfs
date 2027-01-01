@@ -94,7 +94,8 @@ var (
 
 // StringOrStringSlice represents a value that can be either a string or []string
 type StringOrStringSlice struct {
-	values []string
+	values  []string
+	hasNull bool // a condition has a null beside them
 }
 
 // UnmarshalJSON implements json.Unmarshaler for StringOrStringSlice
@@ -118,6 +119,13 @@ func (s *StringOrStringSlice) UnmarshalJSON(data []byte) error {
 
 // MarshalJSON implements json.Marshaler for StringOrStringSlice
 func (s StringOrStringSlice) MarshalJSON() ([]byte, error) {
+	if s.hasNull {
+		values := []interface{}{nil}
+		for _, value := range s.values {
+			values = append(values, value)
+		}
+		return json.Marshal(values)
+	}
 	if len(s.values) == 1 {
 		return json.Marshal(s.values[0])
 	}
@@ -144,7 +152,7 @@ func NewStringOrStringSlicePtr(values ...string) *StringOrStringSlice {
 
 // CloneStringOrStringSlice returns a copy with its own backing slice.
 func CloneStringOrStringSlice(value StringOrStringSlice) StringOrStringSlice {
-	return StringOrStringSlice{values: append([]string(nil), value.values...)}
+	return StringOrStringSlice{values: append([]string(nil), value.values...), hasNull: value.hasNull}
 }
 
 // allowedPrincipalKeys is the set of principal-type keys AWS allows inside the
@@ -301,9 +309,12 @@ type conditionValue struct{ StringOrStringSlice }
 
 func (v *conditionValue) UnmarshalJSON(data []byte) error {
 	var items []json.RawMessage
-	if err := json.Unmarshal(data, &items); err != nil {
+	if err := json.Unmarshal(data, &items); err != nil || items == nil {
 		items = []json.RawMessage{data}
 	}
+	count := len(items)
+	items = slices.DeleteFunc(items, func(item json.RawMessage) bool { return string(item) == "null" })
+	v.hasNull = len(items) < count
 	for i, item := range items {
 		// true, false or a number: quote it
 		if len(item) > 0 && strings.IndexByte("tf-0123456789", item[0]) >= 0 {
@@ -440,6 +451,16 @@ func refuseNeverMatching(stmt *PolicyStatement) error {
 	for operator := range stmt.Condition {
 		if err := CheckOperator(operator); err != nil {
 			return err
+		}
+		for key, values := range stmt.Condition[operator] {
+			if values.hasNull {
+				return fmt.Errorf("condition %s on %q: a value must be a string, a number or a boolean", operator, key)
+			}
+			for _, value := range values.Strings() {
+				if err := CheckConditionValue(operator, value); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
@@ -765,7 +786,7 @@ func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 		for k, v := range stmt.Condition {
 			innerMap := make(map[string]StringOrStringSlice)
 			for ik, iv := range v {
-				innerMap[ik] = StringOrStringSlice{values: slices.Clone(iv.values)}
+				innerMap[ik] = CloneStringOrStringSlice(iv)
 			}
 			compiled.Statement.Condition[k] = innerMap
 		}
