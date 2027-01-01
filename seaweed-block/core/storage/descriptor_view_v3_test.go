@@ -216,3 +216,45 @@ func TestDescriptorV3ReadersGetThePublishedMap(t *testing.T) {
 		t.Fatalf("after its publication readers get map %p with generation %d, want %p with %d", v.mapCurrent, v.cur.MapGeneration, next.candidate, d.MapGeneration)
 	}
 }
+
+// beforeLock runs start before the first Lock and rejected at each Unlock.
+type beforeLock struct {
+	sync.Locker
+	start    func()
+	rejected func()
+	once     sync.Once
+}
+
+func (l *beforeLock) Lock()   { l.once.Do(l.start); l.Locker.Lock() }
+func (l *beforeLock) Unlock() { l.Locker.Unlock(); l.rejected() }
+
+// A map publication can begin when a capture has waited for the one before it
+// and does not hold the store lock yet. The capture gets the new map too.
+func TestACaptureWaitsForAMapPublicationThatBeginsBeforeItsLock(t *testing.T) {
+	ctx, cancel := waits.Deadline(t, context.Background(), 30*time.Second)
+	defer cancel()
+	x := newMapPublicationHarnessV3(t, 11)
+	next := x.prepare(t, 12, 110)
+	inFsync := waits.NewGate(t)
+	x.h.afterFsync = inFsync.Arrive
+	published := make(chan error, 1)
+	lock := &beforeLock{Locker: &x.h.storeMu, rejected: inFsync.Release, start: func() {
+		go func() {
+			_, err := x.h.pub.publishMapV3(&x.h.storeMu, nil, next, func(n *descriptorV3) error { n.CheckpointLSN = 110; return nil })
+			published <- err
+		}()
+		if err := inFsync.Arrived(ctx, "the fsync of the map's publication"); err != nil {
+			t.Error(err)
+		}
+	}}
+	x.h.pub.lockSettled(lock)
+	got := x.h.pub.view.Load().mapCurrent
+	x.h.storeMu.Unlock()
+	inFsync.Release()
+	if err, waitErr := waits.Recv(ctx, "the map's publication", published); waitErr != nil || err != nil {
+		t.Fatal(waitErr, err)
+	}
+	if got != next.candidate {
+		t.Fatalf("captured map %p, want the published %p", got, next.candidate)
+	}
+}

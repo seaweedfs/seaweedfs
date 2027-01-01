@@ -85,8 +85,7 @@ func (s *WALStore) prepareMapCheckpointV3(cp uint64, seed bool) (prepared *prepa
 	}()
 
 	v := s.v3
-	v.pub.settled()
-	s.mu.Lock()
+	v.pub.lockSettled(&s.mu)
 	if err := s.stickyIOFault(); err != nil {
 		s.mu.Unlock()
 		return nil, err
