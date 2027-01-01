@@ -200,6 +200,7 @@ func TestVersionedRoutedPutAfterNullDeleteMarker(t *testing.T) {
 				t.Fatalf("latest before PUT = %q, want null", got)
 			}
 			routeToOwner(s3a)
+			f.txnCount = 0 // the delete stamped the version before it
 			r := httptest.NewRequest(http.MethodPut, "/b/k", strings.NewReader("new"))
 			id, _, code, _ := s3a.putVersionedObject(r, "b", "k", r.Body, "")
 			if code != s3err.ErrNone || f.txnCount != 1 {
