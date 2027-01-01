@@ -86,6 +86,7 @@ func TestReadOrientation(t *testing.T) {
 		"offset beyond":     {soi + exif + "MM\x00*\xff\xff\xff\xff\x00\x01" + pad + pad + pad + pad, 0},
 		"another tag count": {soi + exif + bigEndian + "\x01\x1a\x00\x05\xe0\x00\x00\x01\x00\x00\x00\x00" + pad, 0},
 		"no value":          {soi + exif + bigEndian + "\x01\x12\x00\x03\x00\x00\x00\x00\x00\x06\x00\x00" + pad, 0},
+		"values elsewhere":  {soi + exif + bigEndian + "\x01\x12\x00\x03\x00\x00\x00\x03\x00\x06\x00\x00" + pad, 0},
 	} {
 		if got := readOrientation([]byte(tc.data)); got != tc.want {
 			t.Errorf("%s: orientation %d, want %d", name, got, tc.want)

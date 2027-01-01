@@ -89,7 +89,7 @@ func readTiffOrientation(tiff []byte) int {
 	// An entry is a tag, a type, a count and a value of 2, 2, 4 and 4 bytes.
 	entries := tiff[offset+2:]
 	for n := order.Uint16(tiff[offset:]); n > 0 && len(entries) >= 12; n, entries = n-1, entries[12:] {
-		if order.Uint16(entries) != 0x0112 || order.Uint32(entries[4:]) == 0 {
+		if order.Uint16(entries) != 0x0112 || order.Uint32(entries[4:]) != 1 {
 			continue
 		}
 		switch order.Uint16(entries[2:]) {
