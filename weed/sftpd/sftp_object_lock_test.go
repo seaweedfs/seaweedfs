@@ -571,3 +571,36 @@ func TestSetstatRefusesResizeInReadOnlyLocation(t *testing.T) {
 		}
 	}
 }
+
+// The filer refuses an upload over a file that was locked after the check at
+// Close.
+func TestUploadRefusedByTheFiler(t *testing.T) {
+	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+		"/buckets/b":   {Name: "b", IsDirectory: true},
+		"/buckets/b/f": {Name: "f"},
+	})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.URL.Query().Get("refuseObjectLocked") == "true" {
+			w.WriteHeader(http.StatusForbidden)
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(ts.Close)
+	_, grpcPort, _ := net.SplitHostPort(fs.filerAddr.ToGrpcAddress())
+	fs.filerAddr = pb.ServerAddress(strings.TrimPrefix(ts.URL, "http://") + "." + grpcPort)
+
+	w, err := fs.newFileWriter(uploadRequest("/b/f"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := w.WriteAt([]byte("x"), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := w.(io.Closer).Close(); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("close: got %v, want os.ErrPermission", err)
+	}
+	if fake.updates != 0 {
+		t.Fatalf("a refused upload changed the attributes of the file")
+	}
+}

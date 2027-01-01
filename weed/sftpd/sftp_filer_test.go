@@ -53,7 +53,7 @@ func TestPutFileEscapesQueryInjection(t *testing.T) {
 		t.Fatalf("putFile: %v", err)
 	}
 
-	if gotRawQuery != "mode=644" {
+	if gotRawQuery != "mode=644&refuseObjectLocked=true" {
 		t.Errorf("filename leaked into query string: RawQuery=%q", gotRawQuery)
 	}
 	if gotPath != malicious {

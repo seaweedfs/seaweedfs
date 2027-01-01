@@ -983,7 +983,7 @@ func (fs *SftpServer) requireEntry(absPath string, isDir bool) error {
 func (fs *SftpServer) putFile(filepath string, reader io.Reader, principal user.Principal, mode os.FileMode, stats []fileStat) error {
 	dir, filename := util.FullPath(filepath).DirAndName()
 	// Escape the path so a "?" in the filename cannot inject filer query commands like cp.from/mv.from.
-	query := url.Values{"mode": {strconv.FormatUint(uint64(mode.Perm()), 8)}}
+	query := url.Values{"mode": {strconv.FormatUint(uint64(mode.Perm()), 8)}, "refuseObjectLocked": {"true"}}
 	uploadUrl := (&url.URL{Scheme: "http", Host: fs.filerAddr.ToHttpAddress(), Path: filepath, RawQuery: query.Encode()}).String()
 	// Let the global HTTP client normalize the scheme to https:// when TLS is configured
 	normalizedUrl, err := util_http.NormalizeUrl(uploadUrl)
@@ -1021,6 +1021,10 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, principal user.
 		return fmt.Errorf("read response: %w", err)
 	}
 
+	if resp.StatusCode == http.StatusForbidden {
+		glog.V(0).Infof("permission denied for user %s: the filer refuses to overwrite %s: %s", fs.principalName(), filepath, respBody)
+		return errPermissionDenied
+	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return fmt.Errorf("upload failed with status %d: %s", resp.StatusCode, string(respBody))
 	}
