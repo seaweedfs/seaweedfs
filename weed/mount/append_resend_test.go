@@ -94,6 +94,21 @@ func newResendFlush(t *testing.T) (*WFS, *FileHandle, *resendFiler) {
 	return wfs, fh, resend
 }
 
+// The filer has a kept append behind another client's record, whose event is not here. A
+// periodic flush that merges leaves both where they are.
+func TestPeriodicFlushOfAKeptAppendThatIsStored(t *testing.T) {
+	wfs, fh, fake := newResendFlush(t)
+	wfs.option.ConcurrentWriteMerge = true
+	fake.dropReplies = appendResendAttempts
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("close = %v, want EIO", got)
+	}
+	if err := wfs.flushFileMetadata(fh); err != nil {
+		t.Fatal(err)
+	}
+	wantFileOfThreeRecords(t, fh, fake.appendFiler)
+}
+
 // renameStoredChunks rewrites the stored file under new ids, as a peer's merge
 // of a bloated file does.
 func renameStoredChunks(fake *resendFiler) {
