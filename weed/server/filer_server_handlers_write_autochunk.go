@@ -475,6 +475,11 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			if replyerr = checkScopeHardLinkWrite(ctx, existingEntry, existingSnapshot); replyerr != nil {
 				return
 			}
+			if isOffsetWrite && len(fileChunks) == 0 && len(content) == 0 {
+				// Nothing to write: the file stays as it is.
+				filerResult = &FilerPostResult{Name: fileName, Size: int64(existingEntry.Size())}
+				return
+			}
 			entry = cloneEntryForAppend(existingEntry)
 		}
 	}
@@ -588,7 +593,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 
 		if !inlineAppendHandled {
 			entry.Mtime = time.Now()
-			if len(fileChunks) > 0 {
+			if chunkOffset > 0 {
 				entry.ClearContentDigest()
 			}
 			// New request chunks start at offset zero; append them after the
@@ -664,9 +669,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	}()
 	entry.Chunks = mergedChunks
 	if isOffsetWrite {
-		if len(fileChunks) > 0 {
-			entry.ClearContentDigest()
-		}
+		entry.ClearContentDigest()
 		entry.FileSize = entry.Size()
 	}
 

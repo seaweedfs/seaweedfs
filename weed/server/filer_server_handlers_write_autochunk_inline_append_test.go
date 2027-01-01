@@ -693,40 +693,47 @@ func TestFilerChunkAppendEmptyKeepsContentDigests(t *testing.T) {
 
 func TestFilerEmptyOffsetWriteKeepsTheFile(t *testing.T) {
 	ctx := context.Background()
-	const filePath = "/chunked.txt"
-	md5 := util.Md5([]byte("old-"))
-	store := newRenameTestStore()
-	f := newRenameTestFiler(t, store)
-	if err := store.InsertEntry(ctx, &filer.Entry{
-		FullPath: util.FullPath(filePath),
-		Attr:     filer.Attr{Mtime: time.Unix(1, 0), Crtime: time.Unix(1, 0), FileSize: 4, Md5: md5},
-		Chunks:   []*filer_pb.FileChunk{{FileId: "1,00000001", Offset: 0, Size: 4}},
-		Extended: contentDigestKeys(),
-	}); err != nil {
-		t.Fatalf("insert chunk-backed entry: %v", err)
+	const filePath = "/file.txt"
+	// so many small chunks that a write would merge them
+	var chunks []*filer_pb.FileChunk
+	for i := 0; i < 300; i++ {
+		chunks = append(chunks, &filer_pb.FileChunk{FileId: fmt.Sprintf("1,%08x", i+1), Offset: int64(i) * 4, Size: 4})
 	}
+	for name, stored := range map[string]*filer.Entry{
+		"chunks": {Attr: filer.Attr{FileSize: 1200, Md5: util.Md5([]byte("old-"))}, Chunks: chunks},
+		"inline": {Attr: filer.Attr{FileSize: 4, Md5: util.Md5([]byte("old-"))}, Content: []byte("old-")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stored.FullPath = util.FullPath(filePath)
+			stored.Mtime, stored.Crtime = time.Unix(1, 0), time.Unix(1, 0)
+			stored.Extended = contentDigestKeys()
+			store := newRenameTestStore()
+			f := newRenameTestFiler(t, store)
+			if err := store.InsertEntry(ctx, stored); err != nil {
+				t.Fatalf("insert entry: %v", err)
+			}
+			before, err := f.FindEntry(ctx, util.FullPath(filePath))
+			if err != nil {
+				t.Fatalf("find stored entry: %v", err)
+			}
+			want := before.ToProtoEntry()
 
-	fs := &FilerServer{filer: f, option: &FilerOption{MaxMB: 1}}
-	r := httptest.NewRequest(http.MethodPut, filePath+"?offset=2", bytes.NewReader(nil))
-	recorder := httptest.NewRecorder()
-	fs.autoChunk(ctx, recorder, r, 0, &operation.StorageOption{})
-	if recorder.Code != http.StatusCreated {
-		t.Fatalf("PUT status = %d, body %s", recorder.Code, recorder.Body.String())
+			fs := &FilerServer{filer: f, option: &FilerOption{MaxMB: 1}}
+			r := httptest.NewRequest(http.MethodPut, filePath+"?offset=2", bytes.NewReader(nil))
+			recorder := httptest.NewRecorder()
+			fs.autoChunk(ctx, recorder, r, 0, &operation.StorageOption{})
+			if recorder.Code != http.StatusCreated {
+				t.Fatalf("PUT status = %d, body %s", recorder.Code, recorder.Body.String())
+			}
+			after, err := f.FindEntry(ctx, util.FullPath(filePath))
+			if err != nil {
+				t.Fatalf("find entry: %v", err)
+			}
+			if got := after.ToProtoEntry(); !proto.Equal(got, want) {
+				t.Fatalf("an empty write changed the file to %v, want %v", got, want)
+			}
+		})
 	}
-	updated, err := f.FindEntry(ctx, util.FullPath(filePath))
-	if err != nil {
-		t.Fatalf("find updated entry: %v", err)
-	}
-	if updated.FileSize != 4 || len(updated.GetChunks()) != 1 {
-		t.Fatalf("size %d with %d chunks after an empty write, want 4 with 1", updated.FileSize, len(updated.GetChunks()))
-	}
-	if got := updated.GetChunks()[0].GetFileIdString(); got != "1,00000001" {
-		t.Fatalf("the chunk is %s now", got)
-	}
-	if !bytes.Equal(updated.Md5, md5) {
-		t.Fatalf("empty write dropped the MD5: %x", updated.Md5)
-	}
-	requireContentDigestKeys(t, updated)
 }
 
 func TestFilerInlineAppendPromotesAtLimit(t *testing.T) {
