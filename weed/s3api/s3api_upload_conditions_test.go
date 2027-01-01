@@ -43,6 +43,7 @@ func TestPartsAreJudgedByTheHeadersOfTheirUpload(t *testing.T) {
 		{"storage class", `"StringNotEquals":{"s3:x-amz-storage-class":"STANDARD_IA"}`, map[string]string{s3_constants.AmzStorageClass: "STANDARD_IA"}, ""},
 		{"tag", `"StringNotEquals":{"s3:RequestObjectTag/team":"a+b = c"}`, map[string]string{s3_constants.AmzObjectTagging: "team=a%2Bb+%3D+c"}, ""},
 		{"tag keys", `"Null":{"s3:RequestObjectTagKeys":"true"}`, map[string]string{s3_constants.AmzObjectTagging: "team=a"}, ""},
+		{"metadata", `"StringNotEquals":{"s3:x-amz-meta-team":"a"}`, map[string]string{s3_constants.AmzUserMetaPrefix + "Team": "a"}, ""},
 	} {
 		for _, policyOf := range []string{"bucket", "user"} {
 			for _, versioning := range []string{"", s3_constants.VersioningEnabled} {

@@ -92,6 +92,11 @@ func uploadEntryConditions(entry *filer_pb.Entry, uploadID string) map[string][]
 			headers.Set(s3_constants.AmzServerSideEncryption, s3_constants.SSEAlgorithmAES256)
 		}
 	}
+	for key, value := range entry.Extended {
+		if hasPrefixFold(key, s3_constants.AmzUserMetaPrefix) {
+			headers.Set(key, string(value))
+		}
+	}
 	// as of then: what is left of a retention gets less with every day
 	ctx := policy_engine.WithRequestTime(context.Background(), uploadCreationTime(entry, uploadID))
 	creation, err := http.NewRequestWithContext(ctx, http.MethodPost, "/?uploads=", nil)
