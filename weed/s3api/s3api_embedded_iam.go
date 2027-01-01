@@ -3528,8 +3528,17 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		return nil, &iamError{Code: iam.ErrCodeUnmodifiableEntityException, Error: err}
 	}
 
+	s3cfg := &iam_pb.S3ApiConfiguration{}
+	if err := e.GetS3ApiConfiguration(s3cfg); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return nil, &iamError{Code: s3err.GetAPIError(s3err.ErrInternalError).Code, Error: fmt.Errorf("failed to get s3 api configuration: %v", err)}
+	}
+
+	if err := RevokedCallerError(ctx, e.credentialManager, s3cfg); err != nil {
+		return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+	}
+
 	// OIDC provider actions don't operate on S3ApiConfiguration; dispatch
-	// before the unrelated config load + reload churn.
+	// before the unrelated reload churn.
 	if response, iamErr, ok := e.dispatchOIDCProviderAction(ctx, values); ok {
 		if iamErr != nil {
 			return nil, iamErr
@@ -3547,14 +3556,6 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		return response, nil
 	}
 
-	s3cfg := &iam_pb.S3ApiConfiguration{}
-	if err := e.GetS3ApiConfiguration(s3cfg); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-		return nil, &iamError{Code: s3err.GetAPIError(s3err.ErrInternalError).Code, Error: fmt.Errorf("failed to get s3 api configuration: %v", err)}
-	}
-
-	if err := RevokedCallerError(ctx, e.credentialManager, s3cfg); err != nil {
-		return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
-	}
 	if KeyOwnerChanged(s3cfg, action, values) {
 		return nil, &iamError{Code: iam.ErrCodeConcurrentModificationException, Error: errors.New("the user was renamed meanwhile, try again")}
 	}

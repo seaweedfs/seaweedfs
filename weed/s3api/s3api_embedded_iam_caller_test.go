@@ -106,6 +106,20 @@ func TestIamRequestOfAUserThatWasDisabledMeanwhile(t *testing.T) {
 			}
 		}
 	}
+
+	// Roles are stored elsewhere, and who changes them is a user all the same.
+	require.NoError(t, store.SaveConfiguration(ctx, users()))
+	require.NoError(t, h.iam.loadS3ApiConfiguration(users()))
+	form := url.Values{"Action": {actionCreateRole}, "RoleName": {"first"}, "AssumeRolePolicyDocument": {spiffeTrustPolicy}}
+	created := request(t, sessionBossKey, form)
+	require.Equal(t, http.StatusOK, created.Code, created.Body.String())
+	require.NoError(t, cm.ChangeUser(ctx, "boss", func(ident *iam_pb.Identity) error {
+		ident.Disabled = true
+		return nil
+	}))
+	form.Set("RoleName", "second")
+	refused := request(t, sessionBossKey, form)
+	assert.Equal(t, http.StatusForbidden, refused.Code, refused.Body.String())
 }
 
 // The keys of service accounts and of the users in the configuration of the server keep working.
