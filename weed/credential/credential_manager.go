@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -287,6 +288,43 @@ func (cm *CredentialManager) PutPolicy(ctx context.Context, name string, documen
 // DeletePolicy removes a policy
 func (cm *CredentialManager) DeletePolicy(ctx context.Context, name string) error {
 	return cm.Store.DeletePolicy(ctx, name)
+}
+
+// PolicyAttachments returns the users and the groups that have the managed policy attached.
+func (cm *CredentialManager) PolicyAttachments(ctx context.Context, name string) (users, groups []string, err error) {
+	usernames, err := cm.ListUsers(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to list users: %w", err)
+	}
+	for _, username := range usernames {
+		policies, err := cm.ListAttachedUserPolicies(ctx, username)
+		if errors.Is(err, ErrUserNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to list policies for user %s: %w", username, err)
+		}
+		if slices.Contains(policies, name) {
+			users = append(users, username)
+		}
+	}
+	groupNames, err := cm.ListGroups(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to list groups: %w", err)
+	}
+	for _, groupName := range groupNames {
+		group, err := cm.GetGroup(ctx, groupName)
+		if errors.Is(err, ErrGroupNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to get group %s: %w", groupName, err)
+		}
+		if slices.Contains(group.PolicyNames, name) {
+			groups = append(groups, groupName)
+		}
+	}
+	return users, groups, nil
 }
 
 // GetPolicy retrieves a policy by name

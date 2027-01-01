@@ -644,8 +644,18 @@ func (s *IamGrpcServer) DeletePolicy(ctx context.Context, req *iam_pb.DeletePoli
 		return nil, status.Errorf(codes.FailedPrecondition, "credential manager is not configured")
 	}
 
-	// Roles attach policies by name; deleting one still attached would let a
-	// policy created later under that name take effect on the role.
+	// Users, groups and roles attach policies by name; deleting one still attached
+	// would let a policy created later under that name take effect on them.
+	users, groups, err := s.credentialManager.PolicyAttachments(ctx, req.Name)
+	if err != nil {
+		return nil, status.Errorf(codes.Unavailable, "check policy attachments: %v", err)
+	}
+	if len(users) > 0 {
+		return nil, status.Errorf(codes.FailedPrecondition, "policy %s is attached to user %s", req.Name, users[0])
+	}
+	if len(groups) > 0 {
+		return nil, status.Errorf(codes.FailedPrecondition, "policy %s is attached to group %s", req.Name, groups[0])
+	}
 	if s.roleStore != nil {
 		roles, err := integration.RolesAttachingPolicy(ctx, s.roleStore, req.Name)
 		if err != nil {
@@ -656,7 +666,7 @@ func (s *IamGrpcServer) DeletePolicy(ctx context.Context, req *iam_pb.DeletePoli
 		}
 	}
 
-	err := s.credentialManager.DeletePolicy(ctx, req.Name)
+	err = s.credentialManager.DeletePolicy(ctx, req.Name)
 	if err != nil {
 		glog.Errorf("Failed to delete policy %s: %v", req.Name, err)
 		return nil, err

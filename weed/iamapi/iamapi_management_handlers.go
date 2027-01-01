@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	iamlib "github.com/seaweedfs/seaweedfs/weed/iam"
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api"
@@ -812,8 +813,8 @@ func (iama *IamApiServer) GetPolicy(s3cfg *iam_pb.S3ApiConfiguration, values url
 	return resp, nil
 }
 
-// DeletePolicy removes a managed policy. Rejects deletion if the policy is still attached to any user
-// (matching AWS IAM behavior: must detach before deleting).
+// DeletePolicy removes a managed policy. Rejects deletion if the policy is still attached to any user,
+// group or role (matching AWS IAM behavior: must detach before deleting).
 func (iama *IamApiServer) DeletePolicy(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *DeletePolicyResponse, iamError *IamError) {
 	resp = &DeletePolicyResponse{}
 	policyArn := values.Get("PolicyArn")
@@ -848,6 +849,20 @@ func (iama *IamApiServer) DeletePolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 		return resp, &IamError{
 			Code:  iam.ErrCodeDeleteConflictException,
 			Error: fmt.Errorf("policy %s is still attached to group %s", policyName, groupName),
+		}
+	}
+
+	// Reject deletion if the policy is attached to any role
+	if iama.roleStore != nil {
+		roles, err := integration.RolesAttachingPolicy(context.Background(), iama.roleStore, policyName)
+		if err != nil {
+			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		}
+		if len(roles) > 0 {
+			return resp, &IamError{
+				Code:  iam.ErrCodeDeleteConflictException,
+				Error: fmt.Errorf("policy %s is still attached to role %s", policyName, roles[0]),
+			}
 		}
 	}
 
