@@ -902,16 +902,18 @@ func TestReadOfDataThatExpandsTooMuch(t *testing.T) {
 	member, err := util.GzipData(make([]byte, 64<<20))
 	require.NoError(t, err)
 	data := bytes.Repeat(member, 33)
-	for _, manifest := range []bool{false, true} {
-		n := &needle.Needle{Id: 1, Cookie: 1, Data: data, Checksum: needle.NewCRC(data)}
+	for i, manifest := range []bool{false, true} {
+		fid := needle.NewFileId(1, uint64(i+1), 1)
+		n := &needle.Needle{Id: fid.Key, Cookie: fid.Cookie, Data: data, Checksum: needle.NewCRC(data)}
 		n.SetIsCompressed()
 		if manifest {
 			n.SetIsChunkManifest()
 		}
-		_, err = vs.store.WriteVolumeNeedle(1, n, true, false)
+		isUnchanged, err := vs.store.WriteVolumeNeedle(1, n, true, false)
 		require.NoError(t, err)
+		require.False(t, isUnchanged)
 
-		r := httptest.NewRequest(http.MethodGet, "/1,0100000001", nil)
+		r := httptest.NewRequest(http.MethodGet, "/"+fid.String(), nil)
 		w := httptest.NewRecorder()
 		vs.GetOrHeadHandler(w, r)
 		require.Equal(t, http.StatusRequestEntityTooLarge, w.Code, "manifest %v", manifest)
