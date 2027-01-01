@@ -5413,7 +5413,7 @@ impl VolumeServer for VolumeGrpcService {
         let claim = TierMoveClaim::try_new(&self.state, vid)?;
 
         // Validate volume and get remote storage info
-        let (dat_path, storage_name, storage_key, remote_modified_secs) = {
+        let (dat_path, storage_name, storage_key, remote_modified_secs, remote_size) = {
             let store = self.state.store.read().unwrap();
             let (_, vol) = store
                 .find_volume(vid)
@@ -5444,14 +5444,20 @@ impl VolumeServer for VolumeGrpcService {
             }
 
             let dat_path = vol.dat_path();
-            let remote_modified_secs = vol
+            let (remote_modified_secs, remote_size) = vol
                 .volume_info()
                 .files
                 .first()
-                .map(|f| f.modified_time)
-                .unwrap_or(0);
+                .map(|f| (f.modified_time, f.file_size))
+                .unwrap_or((0, 0));
 
-            (dat_path, storage_name, storage_key, remote_modified_secs)
+            (
+                dat_path,
+                storage_name,
+                storage_key,
+                remote_modified_secs,
+                remote_size,
+            )
         };
 
         // Look up the S3 tier backend
@@ -5491,7 +5497,7 @@ impl VolumeServer for VolumeGrpcService {
                 let tx_progress = tx.clone();
                 let mut last_report = std::time::Instant::now();
                 let storage_name_clone = storage_name.clone();
-                let _size = backend
+                let size = backend
                     .download_file(&staged.0, &storage_key, move |processed, percentage| {
                         // Checked on every part, not only where progress is
                         // reported: the report is rate-limited to one a second,
@@ -5532,6 +5538,13 @@ impl VolumeServer for VolumeGrpcService {
                             e.into(),
                         )
                     })?;
+
+                if remote_size > 0 && size != remote_size {
+                    return Err(Status::failed_precondition(format!(
+                        "volume {}: {} on {} has {} bytes, the volume has {}",
+                        vid, storage_key, storage_name, size, remote_size
+                    )));
+                }
 
                 // Restore the .dat mtime so a reload computes TTL from real data age,
                 // not download time (matches Go VolumeTierMoveDatFromRemote).
@@ -11373,6 +11386,62 @@ mod tests {
             .write()
             .unwrap()
             .remove("s3.tier_down_leftover");
+    }
+
+    // Another object took the key: it is shorter than what was uploaded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_tier_move_from_remote_refuses_an_object_of_another_size() {
+        let (service, tmp, shutdown_tx, dat_bytes, _super_block_size, _delete_count) =
+            make_remote_only_service("tier_down_shorter");
+        let (endpoint, short_shutdown_tx, delete_count) =
+            spawn_fake_s3_server(dat_bytes[..dat_bytes.len() - 8].to_vec());
+        global_s3_tier_registry().write().unwrap().register(
+            "s3.tier_down_shorter".to_string(),
+            S3TierBackend::new(&S3TierConfig {
+                access_key: "access".to_string(),
+                secret_key: "secret".to_string(),
+                region: "us-east-1".to_string(),
+                bucket: "bucket-a".to_string(),
+                endpoint,
+                storage_class: "STANDARD".to_string(),
+                force_path_style: true,
+            }),
+        );
+        let dat_path = format!("{}/1.dat", tmp.path().to_str().unwrap());
+        std::fs::write(&dat_path, &dat_bytes).unwrap();
+
+        let mut stream = service
+            .volume_tier_move_dat_from_remote(Request::new(
+                volume_server_pb::VolumeTierMoveDatFromRemoteRequest {
+                    volume_id: 1,
+                    collection: String::new(),
+                    keep_remote_dat_file: false,
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let err = stream
+            .next()
+            .await
+            .expect("the stream must carry the failure")
+            .expect_err("an object of another size must fail the tier-down");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+        assert_eq!(std::fs::read(&dat_path).unwrap(), dat_bytes);
+        assert!(!std::path::Path::new(&format!("{dat_path}.tmp")).exists());
+        {
+            let store = service.state.store.read().unwrap();
+            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            assert!(vol.has_remote_file());
+        }
+        assert_eq!(delete_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let _ = shutdown_tx.send(());
+        let _ = short_shutdown_tx.send(());
+        global_s3_tier_registry()
+            .write()
+            .unwrap()
+            .remove("s3.tier_down_shorter");
     }
 
     // The file that an upload kept can be the last good copy when the object is gone.
