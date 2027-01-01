@@ -49,6 +49,8 @@ func (c *commandVolumeTierCompact) Help() string {
 	The replicas refuse deletes meanwhile, and go on refusing them when the command
 	is interrupted. To finish such a run:
 	volume.tier.compact -volumeId=7 -garbageThreshold=0
+	If it finds no remote volume, the only remote replica is on local disk already:
+	volume.tier.upload -volumeId=7 -dest=s3.default
 
 `
 }
@@ -318,8 +320,9 @@ func doVolumeTierCompact(commandEnv *CommandEnv, writer io.Writer, topoInfo *mas
 	// mid-transition may hold divergent data, and thawing it would expose that.
 	// Re-running volume.tier.compact completes the resync and releases the marks.
 	// The threshold of 0 keeps it from skipping when every replica left is compacted.
+	resume := fmt.Sprintf("rerun volume.tier.compact -volumeId=%d -garbageThreshold=0", rv.vid)
 	stillFrozen := func(stageErr error) error {
-		return fmt.Errorf("%v (volume %d replicas stay readonly; rerun volume.tier.compact -volumeId=%d -garbageThreshold=0 to resume)", stageErr, rv.vid, rv.vid)
+		return fmt.Errorf("%v (volume %d replicas stay readonly; %s to resume)", stageErr, rv.vid, resume)
 	}
 
 	// step 3: download .dat from remote to local; the shared object stays while
@@ -342,6 +345,10 @@ func doVolumeTierCompact(commandEnv *CommandEnv, writer io.Writer, topoInfo *mas
 	fmt.Fprintf(writer, "  uploading volume %d to %s...\n", rv.vid, rv.remoteStorageName)
 	uploadErr := uploadDatToRemoteTier(grpcDialOption, writer, rv.vid, rv.collection, source, rv.remoteStorageName, false, concurrency)
 	if uploadErr != nil {
+		if len(tieredLocations) == 1 {
+			// no remote replica is left for a rerun to find
+			resume = fmt.Sprintf("run volume.tier.upload -volumeId=%d -dest=%s", rv.vid, rv.remoteStorageName)
+		}
 		if compactErr != nil {
 			return stillFrozen(fmt.Errorf("compaction failed (%v) and re-upload also failed (%v), volume %d remains local",
 				compactErr, uploadErr, rv.vid))

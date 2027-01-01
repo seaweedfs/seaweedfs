@@ -374,3 +374,21 @@ func TestTierCompactErrorNamesTheRerunThatResumes(t *testing.T) {
 	assert.ErrorContains(t, err, "volume.tier.compact -volumeId=7 -garbageThreshold=0")
 	assert.Equal(t, 1, c.downloads, "the named command does not skip")
 }
+
+func TestTierCompactErrorNamesTheUploadOfTheOnlyReplica(t *testing.T) {
+	c := newTierDownloadCluster(t, tierReplicaRemote)
+	topo, err := c.readTopology()
+	assert.NoError(t, err)
+
+	env := &CommandEnv{option: &ShellOptions{GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())}}
+	rv := remoteVolumeInfo{vid: 7, collection: "c", remoteStorageName: "s3.default"}
+	// the fake server can neither compact nor upload, so the volume stays local
+	err = doVolumeTierCompact(env, io.Discard, topo, rv, 0, 0)
+	assert.ErrorContains(t, err, "run volume.tier.upload -volumeId=7 -dest=s3.default to resume")
+
+	topo, err = c.readTopology()
+	assert.NoError(t, err)
+	_, found, err := findRemoteVolumeInTopology(topo, 7, "")
+	assert.NoError(t, err)
+	assert.False(t, found, "a rerun finds the volume")
+}
