@@ -5,9 +5,14 @@ on:
     paths:
       - 'weed/server/**'
       - 'weed/filer/**'
+      # not used by this suite
+      - '!weed/server/master_*'
+      - '!weed/server/postgres/**'
+      - '!weed/server/raft_*'
+      - '!weed/server/volume_*'
+      - '!weed/server/webdav_*'
+      - '!weed/**/*_test.go'
       - 'test/tus/**'
-      - 'go.mod'
-      - 'go.sum'
       - '.github/workflows/tus-tests.yml'
 
 concurrency:

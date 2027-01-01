@@ -30,6 +30,18 @@ The Go and Ceph S3 workflows also run after a push to `master`. A run that has s
 there finishes, and only the newest push waits for it, so not every commit gets its own
 run. A failure can come from any commit since that workflow last passed.
 
+## Which paths start a suite
+
+A suite starts only for code that it can exercise. A list that begins with `weed/**`
+names after it, with `!`, the packages that the suite does not use: the FUSE suites
+skip the S3 gateway, IAM, the shell and the workers, and the EC suite skips the mount. A
+new package starts every such suite until someone excludes it. Later lines win, so an
+exception to a `!` line goes below it.
+
+A pull request that changes only versions in `go.mod` and `go.sum` is compiled, with all
+build tags and as a 32-bit build, and runs no suites. They run with the new versions on
+`master`. Add `full-ci` when an update is risky.
+
 ## Moving a suite
 
 A suite belongs in the full set when it starts on most pull requests and does not test

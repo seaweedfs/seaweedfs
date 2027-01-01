@@ -4,7 +4,12 @@ on:
   push:
     branches: [ master ]
     paths:
-      - '**/*.go'
+      - 'weed/**/*.go'
+      - 'telemetry/proto/**'
+      - 'test/plugin_workers/**'
+      - 'test/testutil/**'
+      - 'test/volume_server/framework/**'
+      - 'test/volume_server/matrix/**'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/go-platforms.yml'
@@ -16,7 +21,12 @@ on:
     types: [opened, synchronize, reopened, labeled]
     branches: [ master ]
     paths:
-      - '**/*.go'
+      - 'weed/**/*.go'
+      - 'telemetry/proto/**'
+      - 'test/plugin_workers/**'
+      - 'test/testutil/**'
+      - 'test/volume_server/framework/**'
+      - 'test/volume_server/matrix/**'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/go-platforms.yml'
