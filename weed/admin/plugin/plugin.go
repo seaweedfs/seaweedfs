@@ -410,13 +410,23 @@ func (r *Plugin) Scheduling() (active bool, other string) {
 	return r.scheduling()
 }
 
-// DisconnectWorkers ends the stream of every worker, for them to look for the
-// admin server that schedules the jobs.
+// DisconnectWorkers ends the stream of every worker without a job, for them to
+// look for the admin server that schedules the jobs. A worker cancels its jobs
+// when the stream ends, so the others stay for the next call.
 func (r *Plugin) DisconnectWorkers() {
+	busy := make(map[*streamSession]bool)
+	r.pendingExecutionMu.Lock()
+	for _, pending := range r.pendingExecution {
+		busy[pending.session] = true
+	}
+	r.pendingExecutionMu.Unlock()
+
 	r.sessionsMu.Lock()
 	defer r.sessionsMu.Unlock()
 	for _, session := range r.sessions {
-		session.close()
+		if !busy[session] {
+			session.close()
+		}
 	}
 }
 

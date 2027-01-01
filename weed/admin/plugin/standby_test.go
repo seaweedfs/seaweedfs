@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -70,4 +71,29 @@ func TestRunEndsOnStandby(t *testing.T) {
 	worker.mu.Lock()
 	defer worker.mu.Unlock()
 	require.Len(t, worker.runsByKey, 1)
+}
+
+// A worker cancels its jobs when it is disconnected, so it stays until they end.
+func TestWorkersWithAJobStayOnStandby(t *testing.T) {
+	p, err := New(Options{})
+	require.NoError(t, err)
+	defer p.Shutdown()
+	worker := newOverlapWorker(p, "s3_lifecycle")
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		_, err := p.ExecuteJob(t.Context(), &plugin_pb.JobSpec{JobId: "1", JobType: "s3_lifecycle"}, &plugin_pb.ClusterContext{}, 1)
+		assert.NoError(t, err)
+	}()
+	await(t, "the job", worker.started)
+	p.DisconnectWorkers()
+	select {
+	case <-worker.session.done:
+		t.Fatal("the worker was disconnected with its job")
+	default:
+	}
+	close(worker.finish)
+	await(t, "the end of the job", ended)
+	p.DisconnectWorkers()
+	await(t, "the end of the stream", worker.session.done)
 }
