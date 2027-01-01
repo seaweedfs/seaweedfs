@@ -3656,12 +3656,17 @@ var authQueryParams = []string{
 	"X-Amz-Signature", "X-Amz-SignedHeaders", "X-Amz-Security-Token",
 }
 
+// maxPolicyAuthValueLen is more than the time of a signature takes, which a policy reads.
+// Of the other authQueryParams but the token, it only matters that they are there.
+const maxPolicyAuthValueLen = 256
+
 // objectKeyPolicyRequest synthesizes a <method> /<bucket>/<objectKey> request
 // for policy evaluation against a key the real URL does not name. The query is
 // built from scratch so a param on the real request (delete, uploadId,
 // partNumber, ...) cannot steer ResolveS3Action off the intended action; the
 // versionId and the auth-material params ride along so auth-derived policy
-// conditions (s3:authType) evaluate as they did on the real request.
+// conditions (s3:authType) evaluate as they did on the real request. What checks many
+// keys makes one without a key first, so that the query of the client is read once.
 func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionId string) *http.Request {
 	keyReq := mux.SetURLVars(r.WithContext(policy_engine.WithRequestVersionId(r.Context(), versionId)), map[string]string{"bucket": bucket, "object": objectKey})
 	keyURL := &url.URL{
@@ -3677,7 +3682,11 @@ func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionI
 	for _, key := range authQueryParams {
 		// Only the first value is read, and repeats count against the limit of url.ParseQuery.
 		if query.Has(key) {
-			keyQuery.Set(key, query.Get(key))
+			value := query.Get(key)
+			if key != "X-Amz-Security-Token" {
+				value = value[:min(len(value), maxPolicyAuthValueLen)]
+			}
+			keyQuery.Set(key, value)
 		}
 	}
 	if len(keyQuery) > 0 {
