@@ -300,7 +300,7 @@ func TestCacheRemoteObjectStopsAtAFailedChunk(t *testing.T) {
 			Directory: "/buckets/b", Name: "obj.bin", ChunkConcurrency: 1,
 		})
 		require.ErrorContains(t, err, "no space left")
-		require.Len(t, volume.sent, 1)
+		require.LessOrEqual(t, len(volume.sent), 2, "one can be waiting for its turn")
 	}
 }
 

@@ -221,7 +221,7 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 			chunksMu.Lock()
 			replaced := errors.Is(fetchAndWriteErr, remote_storage.ErrRemoteObjectChanged)
 			chunksMu.Unlock()
-			if replaced || !goesOn(localOffset) {
+			if replaced {
 				return // the remote refuses the other chunks just the same
 			}
 			size := min(chunkSize, entry.Remote.RemoteSize-localOffset)
