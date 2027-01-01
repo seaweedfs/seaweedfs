@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -294,6 +297,38 @@ func TestFilerConfChangedWhileItIsRead(t *testing.T) {
 		f.LoadFilerConf() // as its event does
 	}
 	f.LoadFilerConf()
+	if f.FilerConf.MatchStorageRule("/data/file").GetFsync() {
+		t.Error("the rule of a deleted filer.conf is back")
+	}
+}
+
+// The rules of filer.conf do not come back with chunks that were still being read
+// when the file was deleted.
+func TestFilerConfDeletedWhileItsChunksAreRead(t *testing.T) {
+	content := []byte(`{"locations":[{"locationPrefix":"/data/","fsync":true}]}`)
+	var f *Filer
+	deleted := false
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if deleted {
+			f.LoadFilerConf() // as the event of the delete does; the store has no filer.conf
+		}
+		_, _ = w.Write(content)
+	}))
+	t.Cleanup(volume.Close)
+	f, _ = newFilerWithMaster(t, &lookupOnlyMaster{volumeUrl: strings.TrimPrefix(volume.URL, "http://")})
+	size := uint64(len(content))
+	conf := &filer_pb.Entry{
+		Name:       FilerConfName,
+		Attributes: &filer_pb.FuseAttributes{FileSize: size},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "1,0123456789", Size: size}},
+	}
+
+	f.reloadFilerConfiguration(conf)
+	if !f.FilerConf.MatchStorageRule("/data/file").GetFsync() {
+		t.Fatal("no rule after filer.conf was written")
+	}
+	deleted = true
+	f.reloadFilerConfiguration(conf)
 	if f.FilerConf.MatchStorageRule("/data/file").GetFsync() {
 		t.Error("the rule of a deleted filer.conf is back")
 	}

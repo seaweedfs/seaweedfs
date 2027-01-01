@@ -205,26 +205,44 @@ func (f *Filer) publishFilerConf(fc *FilerConf) {
 	f.FilerConf.rules.Store(fc.rules.Load())
 }
 
+// noteFilerConfUpdate is for what may have changed filer.conf: what another call
+// has read of it before is outdated. It returns the number of this update.
+func (f *Filer) noteFilerConfUpdate() int64 {
+	f.filerConfMu.Lock()
+	defer f.filerConfMu.Unlock()
+	f.filerConfUpdates++
+	return f.filerConfUpdates
+}
+
+// publishIfCurrent publishes what was read of filer.conf after the given update.
+// After a later one it does not, and sets updates to that.
+func (f *Filer) publishIfCurrent(fc *FilerConf, updates *int64) bool {
+	f.filerConfMu.Lock()
+	defer f.filerConfMu.Unlock()
+	if *updates != f.filerConfUpdates {
+		*updates = f.filerConfUpdates
+		return false
+	}
+	f.publishFilerConf(fc)
+	return true
+}
+
 func (f *Filer) reloadFilerConfiguration(entry *filer_pb.Entry) {
+	updates := f.noteFilerConfUpdate()
 	fc := NewFilerConf()
 	err := fc.loadFromChunks(f, entry.Content, entry.GetChunks(), FileSize(entry))
 	if err != nil {
 		glog.Errorf("read filer conf chunks: %v", err)
 		return
 	}
-	f.filerConfMu.Lock()
-	defer f.filerConfMu.Unlock()
-	f.filerConfUpdates++
-	f.publishFilerConf(fc)
+	if !f.publishIfCurrent(fc, &updates) {
+		f.LoadFilerConf()
+	}
 }
 
 func (f *Filer) LoadFilerConf() {
-	// filer.conf may have changed: what another call has read of it can be outdated.
-	f.filerConfMu.Lock()
-	f.filerConfUpdates++
-	updates := f.filerConfUpdates
-	f.filerConfMu.Unlock()
-	for published := false; !published; {
+	updates := f.noteFilerConfUpdate()
+	for {
 		fc := NewFilerConf()
 		err := util.Retry("loadFilerConf", func() error {
 			return fc.loadFromFiler(f)
@@ -233,12 +251,9 @@ func (f *Filer) LoadFilerConf() {
 			glog.Errorf("read filer conf: %v", err)
 			return
 		}
-		f.filerConfMu.Lock()
-		if published = f.filerConfUpdates == updates; published {
-			f.publishFilerConf(fc)
+		if f.publishIfCurrent(fc, &updates) {
+			return
 		}
-		updates = f.filerConfUpdates // else read again
-		f.filerConfMu.Unlock()
 	}
 }
 
