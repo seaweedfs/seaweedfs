@@ -20,6 +20,7 @@ pub mod grpc_tls;
 pub mod jobs;
 pub mod metadata_index;
 pub mod metrics;
+pub mod object_lock;
 pub mod page_lease;
 pub mod preview;
 pub mod security;

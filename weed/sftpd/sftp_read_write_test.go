@@ -74,12 +74,18 @@ func newRWTest(t *testing.T, perms ...string) *rwTest {
 	fs.user.Permissions = map[string][]string{"/buckets": perms}
 	rw := &rwTest{fs: fs, fake: fake}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A gRPC client still redialing an earlier server on this port sends PRI.
+		if r.Method != http.MethodPut {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		rw.mu.Lock()
 		rw.bodies = append(rw.bodies, string(body))
 		rw.mu.Unlock()
 		fake.mu.Lock()
-		fake.entries[r.URL.Path] = &filer_pb.Entry{Name: path.Base(r.URL.Path), Content: body, Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, FileSize: uint64(len(body))}}
+		fake.entries[r.URL.Path] = &filer_pb.Entry{Name: path.Base(r.URL.Path), Content: body, Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, FileSize: uint64(len(body))},
+			Extended: map[string][]byte{extUploadIdKey: []byte(r.Header.Get(extUploadIdKey))}}
 		fake.mu.Unlock()
 		_, _ = w.Write([]byte(`{}`))
 	}))

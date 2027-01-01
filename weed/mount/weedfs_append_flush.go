@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"sync/atomic"
 	"syscall"
@@ -46,6 +47,9 @@ import (
 // as earlier mounts gave theirs, hash(path) + 37 x the creation second
 // (util.FullPath.AsInode), so a file created again that way at the name within
 // the same second as the first gets the same inode and takes the record.
+//
+// The bytes that others have stored as well, where the program has these, are the
+// exception: see appendUnlessThere.
 //
 // The condition this rests on: one filer. AppendToEntry's own store write is
 // not conditional, so across filers a lapse of its cluster lock still goes
@@ -192,6 +196,28 @@ func (wfs *WFS) appendsTo(fh *FileHandle, base *filer_pb.Entry) bool {
 	return m.truncatedTo < 0 && !m.grew && !m.rewrote
 }
 
+// unpublishedBelow reports whether a chunk of entry that base does not list, nor stored
+// at the same offset, starts before the end of stored, the file it is to be appended to. The kernel put it at
+// the end that it knew, before another client's records or that client's file
+// (joinCreatedFile). Published as the handle has it, it would replace them.
+func unpublishedBelow(entry, base, stored *filer_pb.Entry) bool {
+	inBase := filer_pb.ListedFileIds(base.GetChunks())
+	inStored := make(map[string]int64, len(stored.GetChunks()))
+	for _, c := range stored.GetChunks() {
+		inStored[filer_pb.FileIdOf(c)] = c.Offset
+	}
+	end := filer.FileSize(stored)
+	for _, c := range entry.GetChunks() {
+		id := filer_pb.FileIdOf(c)
+		_, acked := inBase[id]
+		at, placed := inStored[id]
+		if !acked && !(placed && at == c.Offset) && uint64(c.Offset) < end {
+			return true
+		}
+	}
+	return false
+}
+
 // joinCreatedFile has fh, a create that was refused over a file which another
 // client has made at the name since the open, go on as an open of that file, and
 // appends what was written to it. handled is false where the refusal stands.
@@ -231,10 +257,14 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 		stored.SSEType() != filer_pb.SSEType_NONE || !wfs.appendsTo(fh, stored) {
 		return false, nil
 	}
+	// Whom an access ACL admits is not looked at below: neither file may have been given one.
+	if stored.Extended[accessACLKey] != nil || fh.markSince(nil).aclSet {
+		return false, nil
+	}
 	filer_pb.AfterEntryDeserialization(stored.Chunks)
 	wfs.mapPbIdFromFilerToLocal(stored)
 	const owners = fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID
-	pending := fh.pendingAttrs
+	pending, mark := fh.pendingAttrs, baseMark{chmod: fh.markSince(nil).chmod}
 	if pending&(owners|pendingMtimeSet) != 0 && opener.Uid != 0 && opener.Uid != stored.Attributes.Uid {
 		return false, nil
 	}
@@ -265,26 +295,42 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 		if pending == 0 {
 			return true, nil
 		}
-		reapplyPendingAttrs(fh, &filer_pb.Entry{}, own, pending)
+		reapplyPendingAttrs(fh, &filer_pb.Entry{}, own, pending, mark)
 		return true, &flushAgainError{refused: refusal}
 	}
 
+	if err := uploadWritten(ctx, fh, commit, publication); err != nil {
+		return true, err
+	}
+	fh.UpdateEntry(func(e *filer_pb.Entry) { own = proto.Clone(e).(*filer_pb.Entry) })
+	since, elsewhere := fh.sinceBase.Load(), fh.stream.elsewhere
+	// The handle may keep them, and its periodic flush publishes its entry as it is: they
+	// are not to lie over what the other client has stored.
+	behind := filer.FileSize(stored)
 	joined := proto.Clone(stored).(*filer_pb.Entry)
-	joined.Chunks = append(joined.Chunks, own.Chunks...)
-	joined.Attributes.FileSize = uint64(max(int64(filer.FileSize(stored)), int64(filer.FileSize(own))))
+	joined.Chunks = append(joined.Chunks, chunksFrom(own.Chunks, int64(behind))...)
+	joined.Attributes.FileSize = behind + filer.FileSize(own)
+	fh.stream.elsewhere = elsewhere || behind > 0
 	fh.rebaseEntry(joined, own)
 	fh.setAuthoritativeBase(stored)
 	fh.advanceEntryVersion(version.tsNs, version.signature)
 	if pending != 0 {
-		reapplyPendingAttrs(fh, &filer_pb.Entry{}, own, pending)
+		reapplyPendingAttrs(fh, &filer_pb.Entry{}, own, pending, mark)
 	}
 	handled, err = wfs.flushAppendToFiler(ctx, fh, dir, name, commit, publication)
+	if publication.overlaid {
+		// The file has them already, and the handle goes on from it.
+		publication.refused = false
+		return true, &flushAgainError{refused: refusal}
+	}
 	if fh.baseEntry.Load() == stored && !fh.appendUnsettled && fh.appendKept == nil {
 		// The filer has none of the records. The handle is a create again, and the next
 		// flush begins anew: with that file as its base, one that is no append would
 		// store them where the kernel put them, over the other client's.
 		fh.rebaseEntry(own, joined)
+		fh.stream.elsewhere = elsewhere
 		fh.setAuthoritativeBase(nil)
+		fh.sinceBase.Store(since)
 		return handled, err
 	}
 	if handled {
@@ -295,10 +341,15 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 
 // flushAppendToFiler publishes fh's appended bytes through AppendToEntry and
 // adopts the entry the filer then holds. handled is false when the flush is
-// not an append through the filer, and the caller flushes as before. The
-// caller holds the handle's and the publication's locks.
+// not an append through the filer, and the caller flushes as before, or
+// publishes what publication.overlaid says. The caller holds the handle's and
+// the publication's locks.
 func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, name string, commit *commitBudget, publication *contentPublication) (handled bool, err error) {
 	path := util.NewFullPath(dir, name)
+	raced := publication.overlaid && publication.refused
+	if publication.overlaid = false; raced {
+		publication.refused = false // over what others have stored since
+	}
 	if fh.appendUnsettled {
 		return wfs.settleAppend(ctx, fh, path, commit)
 	}
@@ -328,31 +379,17 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	// ordinary flush: it stores the handle's chunks at the kernel's offsets,
 	// over another mount's records, with fsync ok. A flush that cannot append
 	// fails, the handle keeping its bytes.
-	//
-	// doFlush uploaded the pages before taking these locks; a write that
-	// landed since is in no chunk yet, or still uploading. With the handle
-	// lock held no write lands from here on: buffered pages are uploaded
-	// here, as the chunk merge does, which also waits for the uploads in
-	// flight. With no write since, an upload in flight is waited for within
-	// the flush's budget (an upload adds its chunk under the entry lock,
-	// which is not held here). Waiting first would wait out the budget on
-	// buffered pages no upload has taken.
-	if fh.pageWrites.Load() != publication.writes {
-		if err := fh.dirtyPages.FlushData(); err != nil {
-			return true, &pageUploadError{err: err}
-		}
-	} else if fh.dirtyPages.HasPendingUploads() {
-		if err := waitForUploads(ctx, fh, commit); err != nil {
-			return true, &appendRefusedError{err: err}
-		}
+	if err := uploadWritten(ctx, fh, commit, publication); err != nil {
+		return true, err
 	}
 	var entry *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { entry = proto.Clone(e).(*filer_pb.Entry) })
-	pending := fh.pendingAttrs
+	pending, mark := fh.pendingAttrs, fh.markSince(base)
 	tail, empty, err := appendedChunks(base, entry)
-	if empty {
+	if empty && !raced {
 		// Nothing past the base: no bytes to place, only attributes, which
 		// the ordinary flush publishes against the base.
+		publication.overlaid = len(fh.unusedChunks) > 0
 		return false, nil
 	}
 	if err != nil {
@@ -365,7 +402,11 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	request := &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name, Chunks: tail,
 		MustExist: true, ExpectedInode: base.GetAttributes().GetInode(),
 		Signatures: []int32{wfs.signature}}
-	resp, kept, err := wfs.appendResending(ctx, fh, path, base, request, commit)
+	resp, kept, there, err := wfs.appendUnlessThere(ctx, fh, path, base, entry, request, raced, commit)
+	if there {
+		publication.overlaid = true
+		return false, nil
+	}
 	if kept {
 		glog.Errorf("append %s fh %d through the filer, kept for the next flush: %v", path, fh.fh, err)
 		return true, &appendRefusedError{err: err}
@@ -402,13 +443,18 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	// them again. The chunks of a record that was never placed are orphans.
 	if err != nil {
 		glog.Errorf("append %s fh %d through the filer, outcome unknown: %v", path, fh.fh, err)
-		fh.givenUp.Add(1)
+		wfs.fhMap.giveUpAppend(fh)
 	} else if request.ExpectedInode != 0 {
 		fh.openedToWrite.CompareAndSwap(opened, 0) // the filer had the file at the name
 	}
 	fh.ResetDirtyPages()
 	wfs.dropKernelFileCache(fh.inode)
 	stored, version, lookupErr := wfs.appendedEntry(ctx, path, base, resp, err == nil, commit)
+	if err == nil && lookupErr == nil {
+		fh.stream.published(tail, stored, resp.GetEntry() != nil)
+	} else {
+		fh.stream = appendStream{}
+	}
 	if lookupErr != nil {
 		if err == nil && pending == 0 && errors.Is(lookupErr, errAppendedFileReplaced) {
 			// The record is placed, in the file the handle opened, which
@@ -454,7 +500,7 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 		// Attribute changes made since the base go out after the record:
 		// the ordinary flush publishes them over the adopted entry, with no
 		// chunk of its own to place.
-		reapplyPendingAttrs(fh, base, entry, pending)
+		reapplyPendingAttrs(fh, base, entry, pending, mark)
 		if err == nil {
 			return false, nil
 		}
@@ -477,12 +523,17 @@ const pendingMtimeSet uint32 = 1 << 30
 // wanted, the handle's entry before the append, onto the adopted entry, and
 // leaves the handle dirty for the ordinary flush that publishes them. Only the
 // extended attributes wanted changed over base are put back, so a peer's
-// changes to the others stay.
-func reapplyPendingAttrs(fh *FileHandle, base, wanted *filer_pb.Entry, pending uint32) {
+// changes to the others stay. mark is what the handle did over base.
+func reapplyPendingAttrs(fh *FileHandle, base, wanted *filer_pb.Entry, pending uint32, mark baseMark) {
 	w := wanted.GetAttributes()
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
-		if pending&fuse.FATTR_MODE != 0 {
-			e.Attributes.FileMode = w.GetFileMode()
+		adopted := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileMode: e.Attributes.FileMode}, Extended: maps.Clone(e.Extended)}
+		if was := base.GetAttributes().GetFileMode(); pending&fuse.FATTR_MODE != 0 {
+			if mark.chmod || !clearsSetID(was, w.GetFileMode()) {
+				e.Attributes.FileMode = w.GetFileMode()
+			} else {
+				e.Attributes.FileMode &^= was &^ w.GetFileMode()
+			}
 		}
 		if pending&fuse.FATTR_UID != 0 {
 			e.Attributes.Uid = w.GetUid()
@@ -513,7 +564,11 @@ func reapplyPendingAttrs(fh *FileHandle, base, wanted *filer_pb.Entry, pending u
 				}
 			}
 		}
+		mergeAccessACL(e, adopted, base, wanted, mark)
 	})
+	if mark.chmod || mark.aclSet || mark.aclRemoved {
+		fh.markBase(func(m *baseMark) { m.chmod, m.aclSet, m.aclRemoved = mark.chmod, mark.aclSet, mark.aclRemoved })
+	}
 	fh.pendingAttrs = pending
 	fh.dirtyMetadata.Store(true)
 }
@@ -534,16 +589,17 @@ func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.Full
 	}
 	var wanted *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { wanted = proto.Clone(e).(*filer_pb.Entry) })
-	pending := fh.pendingAttrs
+	pending, mark := fh.pendingAttrs, fh.markSince(base)
 	wrote := fh.dirtyContent || fh.nonAppendWrite
 	if wrote {
-		fh.givenUp.Add(1)
+		wfs.fhMap.giveUpAppend(fh)
 	}
 	fh.ResetDirtyPages()
+	fh.stream = appendStream{}
 	wfs.dropKernelFileCache(fh.inode)
 	wfs.adoptAppendedEntry(fh, path, stored, version)
 	if pending != 0 {
-		reapplyPendingAttrs(fh, base, wanted, pending)
+		reapplyPendingAttrs(fh, base, wanted, pending, mark)
 	}
 	if wrote {
 		return true, &appendOutcomeError{err: errors.New("bytes written after an append of unknown outcome are given up")}
@@ -657,6 +713,29 @@ func (wfs *WFS) dropKernelFileCache(inode uint64) {
 		wfs.kernelNotifies.pages.Delete(inode)
 		notify(server, inode, 0, -1)
 	})
+}
+
+// uploadWritten has all that was written to fh in chunks of its entry.
+//
+// doFlush uploaded the pages before taking these locks; a write that
+// landed since is in no chunk yet, or still uploading. With the handle
+// lock held no write lands from here on: buffered pages are uploaded
+// here, as the chunk merge does, which also waits for the uploads in
+// flight. With no write since, an upload in flight is waited for within
+// the flush's budget (an upload adds its chunk under the entry lock,
+// which is not held here). Waiting first would wait out the budget on
+// buffered pages no upload has taken.
+func uploadWritten(ctx context.Context, fh *FileHandle, commit *commitBudget, publication *contentPublication) error {
+	if fh.pageWrites.Load() != publication.writes {
+		if err := fh.dirtyPages.FlushData(); err != nil {
+			return &pageUploadError{err: err}
+		}
+	} else if fh.dirtyPages.HasPendingUploads() {
+		if err := waitForUploads(ctx, fh, commit); err != nil {
+			return &appendRefusedError{err: err}
+		}
+	}
+	return nil
 }
 
 // waitForUploads waits, within what is left of the flush's budget, for the

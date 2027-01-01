@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -46,6 +47,8 @@ func TestTemporaryCredentialFormat(t *testing.T) {
 	// AWS temporary access key format: ASIA + 16 hex characters = 20 chars total
 	assert.Equal(t, 20, len(cred.AccessKeyId),
 		"Access key ID should be 20 characters (ASIA + 16 hex chars)")
+
+	assert.True(t, iam.IsTemporaryAccessKeyId(cred.AccessKeyId), "no user can have a key with this id")
 
 	// Verify it starts with ASIA
 	assert.True(t, strings.HasPrefix(cred.AccessKeyId, "ASIA"),

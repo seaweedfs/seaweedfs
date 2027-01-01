@@ -36,6 +36,7 @@ type IamOptions struct {
 	port                     *int
 	idleTimeout              *int
 	selfServiceRequiresGrant *bool
+	s3ConfigFile             *string // of the S3 server in this process
 }
 
 func init() {
@@ -69,6 +70,9 @@ var cmdIam = &Command{
 	To disable the embedded IAM API (if you prefer the old behavior):
 	  weed s3 -iam=false          # Run S3 without IAM
 	  weed iam -port=8111         # Run IAM separately (deprecated)
+
+	Every request has to be signed, also when there are no identities yet. Create the first admin
+	with s3.configure in "weed shell", or set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
 
 	Multiple filer addresses can be specified for high availability, separated by commas.`,
 }
@@ -120,6 +124,11 @@ func (iamopt *IamOptions) startIamServer() bool {
 	glog.V(0).Info("NewIamApiServer created")
 	if iamApiServer_err != nil {
 		glog.Fatalf("IAM API Server startup error: %v", iamApiServer_err)
+	}
+	if iamopt.s3ConfigFile != nil && *iamopt.s3ConfigFile != "" {
+		if err := iamApiServer.LoadStaticAccessKeys(*iamopt.s3ConfigFile); err != nil {
+			glog.Warningf("IAM API Server does not know the access keys of the S3 config file: %v", err)
+		}
 	}
 
 	// Register shutdown handler to prevent goroutine leak

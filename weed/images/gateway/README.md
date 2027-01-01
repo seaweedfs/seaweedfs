@@ -110,6 +110,12 @@ and never forwarded to backends. The gateway does not create administrative
 credentials or signed source URLs for private objects. Use the existing S3 endpoint
 for private images.
 
+S3 gets the address of the client in `X-Forwarded-For`. If the policy of the source
+bucket has conditions on `aws:SourceIp`, list the gateway, and every proxy in front of
+it, in `[s3.trusted_proxies]` in the `security.toml` of the S3 servers. Without this
+such a condition is about the address of the gateway. imgproxy reads the source from
+its own address, which the policy has to allow as well.
+
 Every derived request performs an anonymous source HEAD, including cache hits,
 HEAD, and 304 requests. The encoder uses anonymous GET, so the source must apply
 the same public-read policy to HEAD and GET; SeaweedFS S3 authorizes both as object

@@ -5,8 +5,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strings"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 )
 
@@ -25,6 +28,9 @@ func (c *commandS3BucketDelete) Help() string {
 	return `delete a bucket by a given name
 
 	s3.bucket.delete -name <bucket_name>
+
+	The permissions of users that name the bucket stay. They are listed, as they
+	also apply to a new bucket with this name.
 `
 }
 
@@ -64,6 +70,33 @@ func (c *commandS3BucketDelete) Do(args []string, commandEnv *CommandEnv, writer
 		return err
 	}
 
-	return filer_pb.Remove(ctx, commandEnv, filerBucketsPath, *bucketName, false, true, true, false, nil)
+	err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		_, err := filer_pb.DoRemoveRequest(ctx, client, &filer_pb.DeleteEntryRequest{
+			Directory: filerBucketsPath, Name: *bucketName, IsDeleteData: true, IsRecursive: true, IgnoreRecursiveError: true, RefuseObjectLocked: true,
+		})
+		return err
+	})
+	if err != nil {
+		return err
+	}
 
+	listUsersOfDeletedBucket(commandEnv, writer, *bucketName)
+	return nil
+}
+
+// The bucket is gone by now, so a failure here does not fail the command.
+func listUsersOfDeletedBucket(commandEnv *CommandEnv, writer io.Writer, bucketName string) {
+	err := commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
+		resp, err := client.GetConfiguration(ctx, &iam_pb.GetConfigurationRequest{})
+		if err != nil {
+			return err
+		}
+		for _, user := range credential.UsersOfBucket(resp.Configuration, bucketName) {
+			fmt.Fprintf(writer, "user %s still has permissions that name bucket %s: %s\n", user.Username, bucketName, strings.Join(user.Actions, ","))
+		}
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintf(writer, "cannot tell which users still have permissions that name bucket %s: %v\n", bucketName, err)
+	}
 }

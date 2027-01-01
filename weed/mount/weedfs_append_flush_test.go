@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -476,6 +477,158 @@ func peerAppendsRecord(fake *appendFiler, fid string, rec []byte) {
 	fake.mu.Lock()
 	appendChunks(fake.stored, &filer_pb.FileChunk{FileId: fid, Size: uint64(len(rec)), ModifiedTsNs: 3})
 	fake.mu.Unlock()
+}
+
+// The periodic flush comes before the close. It has the filer append a record that the kernel
+// put where the file has a peer's by now, whether the peer's event is here yet or not.
+func TestPeriodicFlushKeepsThePeersRecord(t *testing.T) {
+	for name, tc := range map[string]struct {
+		open  func(t *testing.T) (*WFS, *FileHandle, *appendFiler)
+		merge bool
+	}{
+		"its event moved the base":       {open: newMovedBaseAppend},
+		"its event is not here":          {open: func(t *testing.T) (*WFS, *FileHandle, *appendFiler) { return newAppendFlush(t, true) }},
+		"its event is not here, merging": {open: func(t *testing.T) (*WFS, *FileHandle, *appendFiler) { return newAppendFlush(t, true) }, merge: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs, fh, fake := tc.open(t)
+			wfs.option.ConcurrentWriteMerge = tc.merge
+			if err := fh.dirtyPages.FlushData(); err != nil {
+				t.Fatal(err)
+			}
+			if err := wfs.flushFileMetadata(fh); err != nil {
+				t.Fatal(err)
+			}
+			wantFileOfThreeRecords(t, fh, fake)
+			if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+				t.Fatalf("close = %v, want OK", got)
+			}
+			wantFileOfThreeRecords(t, fh, fake)
+		})
+	}
+}
+
+// The answer to the periodic flush's append is lost, and the filer does not take it again:
+// the record is given up with nobody to tell. Each O_APPEND open hears of it once, at its
+// next fsync or close. Another open does not, nor one made since.
+func TestPeriodicFlushThatGivesAnAppendUp(t *testing.T) {
+	for _, lookups := range []bool{true, false} {
+		t.Run(fmt.Sprintf("the filer answers lookups: %v", lookups), func(t *testing.T) {
+			wfs, fh, fake := newMovedBaseAppend(t)
+			open := func(appendMode bool) FileHandleId {
+				_, id, _, _ := wfs.fhMap.AcquireFileHandle(wfs, fh.inode, nil, 0, 0, appendMode)
+				t.Cleanup(func() { wfs.ReleaseHandle(id) })
+				return id
+			}
+			fsync := func(id FileHandleId) fuse.Status {
+				return wfs.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: fh.inode}, Fh: uint64(id)})
+			}
+			other, reader := open(true), open(false)
+			if err := fh.dirtyPages.FlushData(); err != nil {
+				t.Fatal(err)
+			}
+			fake.dropAppendReply = true
+			fake.failLookups.Store(!lookups)
+			if err := wfs.flushFileMetadata(fh); err == nil {
+				t.Fatal("the periodic flush reports no error")
+			}
+			fake.dropAppendReply = false
+			fake.failLookups.Store(false)
+			later := open(true)
+			for _, step := range []struct {
+				name string
+				id   FileHandleId
+				want fuse.Status
+			}{{"the reader", reader, fuse.OK}, {"the writer", fh.fh, fuse.EIO}, {"the other writer", other, fuse.EIO},
+				{"the later open", later, fuse.OK}, {"the writer again", fh.fh, fuse.OK}, {"the other writer again", other, fuse.OK}} {
+				if got := fsync(step.id); got != step.want {
+					t.Errorf("fsync of %s = %v, want %v", step.name, got, step.want)
+				}
+			}
+			wantFileOfThreeRecords(t, fh, fake)
+		})
+	}
+}
+
+// An append that gives bytes up while an fsync looks for that fails one fsync, not two.
+func TestAppendGivenUpIsReportedOnce(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
+	fh, open, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, appendBaseEntry(), 4000, 0, true)
+	t.Cleanup(func() { wfs.ReleaseHandle(open) })
+	for round := 0; round < 20000; round++ {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			wfs.fhMap.giveUpAppend(fh)
+		}()
+		reports := 0
+		for last := false; ; {
+			givenUp := fh.givenUp.Load()
+			if wfs.fhMap.takeAppendLost(fh, open, givenUp) {
+				reports++
+			}
+			if last {
+				break
+			}
+			select {
+			case <-done:
+				last = true
+			default:
+			}
+		}
+		if reports != 1 {
+			t.Fatalf("round %d: reported %d times, want once", round, reports)
+		}
+	}
+}
+
+// A record is unpublished only if neither the base nor the stored file has it: a periodic
+// flush may have stored it, its answer lost.
+func TestUnpublishedBelow(t *testing.T) {
+	chunk := func(fid string, offset int64) *filer_pb.FileChunk {
+		return &filer_pb.FileChunk{FileId: fid, Offset: offset, Size: 10}
+	}
+	file := func(chunks ...*filer_pb.FileChunk) *filer_pb.Entry {
+		return &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileSize: uint64(10 * len(chunks))}, Chunks: chunks}
+	}
+	first, own, later, peer := chunk("1,01637037d6", 0), chunk("2,01637037d6", 10), chunk("3,01637037d6", 20), chunk("4,01637037d6", 10)
+	base := file(first)
+	for name, tc := range map[string]struct {
+		entry, stored *filer_pb.Entry
+		want          bool
+	}{
+		"at the end":                 {file(first, own), base, false},
+		"over a peer's":              {file(first, own), file(first, peer), true},
+		"stored already":             {file(first, own), file(first, own), false},
+		"stored already, and more":   {file(first, own, later), file(first, own), false},
+		"appended after a peer's":    {file(first, own), file(first, peer, chunk("2,01637037d6", 20)), true},
+		"stored, then a peer's over": {file(first, own, later), file(first, own, chunk("4,01637037d6", 20)), true},
+	} {
+		if got := unpublishedBelow(tc.entry, base, tc.stored); got != tc.want {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+// Without another client's records the periodic flush publishes an append as before.
+func TestPeriodicFlushPublishesAnAppendAtTheEnd(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	fake := attachAppendFiler(t, wfs)
+	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, appendBaseEntry(), 4000, 0, true)
+	fh.setAuthoritativeBase(appendBaseEntry())
+	t.Cleanup(func() { wfs.ReleaseHandle(fh.fh) })
+	writeOwnRecord(t, fh)
+	if err := fh.dirtyPages.FlushData(); err != nil {
+		t.Fatal(err)
+	}
+	if err := wfs.flushFileMetadata(fh); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.entry(); len(got.Chunks) != 2 || got.Attributes.FileSize != uint64(len(firstRecord)+len(ownRecord)) {
+		t.Fatalf("stored %v after the periodic flush, want both records", got)
+	}
 }
 
 // Two of this mount's records with a peer's between them: the first written

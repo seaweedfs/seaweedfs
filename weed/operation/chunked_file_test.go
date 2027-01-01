@@ -232,6 +232,44 @@ func TestChunkedFileReaderTreatsAShortBodyAsFailed(t *testing.T) {
 	}
 }
 
+func TestChunkedFileReaderRequestsTheParsedFid(t *testing.T) {
+	const vid = "91207"
+	var uris []string
+	replica := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uris = append(uris, r.RequestURI)
+		w.Write([]byte("x"))
+	}))
+	t.Cleanup(replica.Close)
+	vc.Set(vid, []Location{{Url: strings.TrimPrefix(replica.URL, "http://")}}, time.Minute)
+	t.Cleanup(func() { InvalidateVolumeIdLocationCache(vid) })
+
+	for _, tc := range []struct{ suffix, uri string }{
+		{",01637037d6", ",01637037d6?cm=false"},
+		{",00637037d6", ",00637037d6?cm=false"},
+		{",01637037d6_1", ",02637037d6?cm=false"},
+		{",01637037d6.jpg", ",01637037d6?cm=false"},
+		{",01637037d6.?jwt=x#", ",01637037d6?cm=false"},
+		{",01637037d6?jwt=x", ""},
+		{",01637037d6#", ""},
+		{",01637037d6_1?jwt=x", ""},
+		{",01637037d6/../../status", ""},
+		{"?x=,01637037d6", ""},
+	} {
+		uris = nil
+		reader := NewChunkedFileReader([]*ChunkInfo{{Fid: vid + tc.suffix, Size: 1}}, pb.ServerAddress("127.0.0.1:1"), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		_, err := reader.WriteTo(io.Discard)
+		if tc.uri == "" {
+			if err == nil || len(uris) != 0 {
+				t.Errorf("chunk fid %q: err %v, requests %q, want it refused", vid+tc.suffix, err, uris)
+			}
+			continue
+		}
+		if want := "/" + vid + tc.uri; err != nil || len(uris) != 1 || uris[0] != want {
+			t.Errorf("chunk fid %q: err %v, requests %q, want %q", vid+tc.suffix, err, uris, want)
+		}
+	}
+}
+
 type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("client gone") }
@@ -253,5 +291,39 @@ func TestChunkedFileReaderStopsWhenTheClientGoesAway(t *testing.T) {
 	}
 	if _, err := vc.Get(vid); err != nil {
 		t.Fatalf("a client write error dropped the cached locations: %v", err)
+	}
+}
+
+// A reader that has started on a chunk goes back to the exact byte it is asked for.
+func TestChunkedFileReaderSeeksWithinAChunk(t *testing.T) {
+	const vid = "91211"
+	data := testChunkData(200 * 1024)
+	replica := newChunkReplica(t, data, -1)
+	vc.Set(vid, []Location{{Url: replica.host()}}, time.Minute)
+	t.Cleanup(func() { InvalidateVolumeIdLocationCache(vid) })
+
+	chunks := []*ChunkInfo{{Fid: vid + ",01637037d6", Size: int64(len(data))}}
+	reader := NewChunkedFileReader(chunks, pb.ServerAddress("127.0.0.1:1"), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	defer reader.Close()
+	head := make([]byte, 100)
+	if _, err := io.ReadFull(reader, head); err != nil || !bytes.Equal(head, data[:100]) {
+		t.Fatalf("first read: %v", err)
+	}
+	if pos, err := reader.Seek(0, io.SeekCurrent); err != nil || pos != 100 {
+		t.Fatalf("position %d, %v; want 100", pos, err)
+	}
+	for _, start := range []int64{0, 50} {
+		if _, err := reader.Seek(start, io.SeekStart); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := io.ReadAll(reader); err != nil || !bytes.Equal(got, data[start:]) {
+			t.Fatalf("read %d bytes from %d, %v; want %d", len(got), start, err, int64(len(data))-start)
+		}
+	}
+	reader.Seek(0, io.SeekStart)
+	io.ReadFull(reader, head)
+	var rest bytes.Buffer
+	if _, err := reader.WriteTo(&rest); err != nil || !bytes.Equal(rest.Bytes(), data[100:]) {
+		t.Fatalf("copied %d bytes, %v; want the %d after the first 100", rest.Len(), err, len(data)-100)
 	}
 }

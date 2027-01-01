@@ -100,9 +100,10 @@ func (cursor *ListingCursor) descends(entry *filer_pb.Entry) bool {
 
 // isHistoryFolder reports whether a listing takes entry for the versions of a key.
 // In a bucket that never had versioning, "k.versions" is the folder of the keys
-// "k.versions/...", unless it has the pointer that comes with a version.
+// "k.versions/...", unless it has the pointer that comes with a version. An S3
+// Tables namespace can have such a name too.
 func isHistoryFolder(entry *filer_pb.Entry, unversioned bool) bool {
-	return entry.IsDirectory && strings.HasSuffix(entry.Name, s3_constants.VersionsFolder) &&
+	return entry.IsDirectory && strings.HasSuffix(entry.Name, s3_constants.VersionsFolder) && !entry.IsCatalogRecord() &&
 		(!unversioned || len(entry.Extended[s3_constants.ExtLatestVersionIdKey]) > 0 || nullVersionIsLatest(entry))
 }
 

@@ -5,7 +5,9 @@ import (
 	"crypto/fips140"
 	"crypto/md5"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"hash"
 	"hash/crc32"
 	"io"
 	"math"
@@ -80,7 +82,6 @@ type ParsedUpload struct {
 	ModifiedTime     uint64
 	Ttl              *TTL
 	IsChunkedFile    bool
-	UncompressedData []byte
 	ContentMd5       string
 }
 
@@ -90,7 +91,7 @@ func ParseUpload(r *http.Request, sizeLimit int64, bytesBuffer *bytes.Buffer) (p
 	pu = &ParsedUpload{bytesBuffer: bytesBuffer}
 	pu.PairMap = make(map[string]string)
 	for k, v := range r.Header {
-		if len(v) > 0 && strings.HasPrefix(k, PairNamePrefix) {
+		if len(v) > 0 && strings.HasPrefix(k, PairNamePrefix) && !IsFramingPair(k[len(PairNamePrefix):]) {
 			pu.PairMap[k] = v[0]
 		}
 	}
@@ -105,28 +106,25 @@ func ParseUpload(r *http.Request, sizeLimit int64, bytesBuffer *bytes.Buffer) (p
 	pu.ModifiedTime, _ = strconv.ParseUint(r.FormValue("ts"), 10, 64)
 	pu.Ttl, _ = ReadTTL(r.FormValue("ttl"))
 
-	pu.OriginalDataSize = len(pu.Data)
-	pu.UncompressedData = pu.Data
+	expectedMd5 := r.Header.Get("Content-MD5")
+	if expectedMd5 == "" {
+		expectedMd5 = pu.ContentMd5
+	}
 	expectedCrc32c := r.Header.Get(ContentCrc32cHeader)
-	var streamedCrc32c *CRC
+	var crc hash.Hash32
+	var digest hash.Hash
+	if expectedCrc32c != "" {
+		crc = crc32.New(table)
+		digest = crc
+	} else if expectedMd5 != "" && !fips140.Enforced() {
+		digest = md5.New()
+	}
+	if pu.OriginalDataSize, e = digestUpload(pu.Data, pu.IsGzipped, sizeLimit, digest); e != nil {
+		return
+	}
+
 	// println("received data", len(pu.Data), "isGzipped", pu.IsGzipped, "mime", pu.MimeType, "name", pu.FileName)
-	if pu.IsGzipped {
-		// MD5 check needs the uncompressed bytes; otherwise just count
-		// the gunzip stream — see #6541.
-		needMD5 := expectedCrc32c == "" && (r.Header.Get("Content-MD5") != "" || pu.ContentMd5 != "")
-		if needMD5 {
-			if unzipped, err := util.DecompressData(pu.Data); err == nil {
-				pu.OriginalDataSize = len(unzipped)
-				pu.UncompressedData = unzipped
-			}
-		} else {
-			n, crc, err := gunzipCount(pu.Data, expectedCrc32c != "")
-			if err == nil {
-				pu.OriginalDataSize = int(n)
-				streamedCrc32c = crc
-			}
-		}
-	} else if r.FormValue("type") != "replicate" {
+	if !pu.IsGzipped && r.FormValue("type") != "replicate" {
 		// replica writes must keep the source needle's compression state, not re-derive it
 		ext := filepath.Ext(pu.FileName)
 		mimeType := pu.MimeType
@@ -149,52 +147,46 @@ func ParseUpload(r *http.Request, sizeLimit int64, bytesBuffer *bytes.Buffer) (p
 		}
 	}
 
-	// verify Content-MD5
-	expectedChecksum := r.Header.Get("Content-MD5")
-	if expectedChecksum == "" {
-		expectedChecksum = pu.ContentMd5
-	}
-	if expectedChecksum != "" && (fips140.Enforced() || expectedCrc32c != "") {
-		// fips140=only refuses MD5, and the CRC32C check below covers the
-		// same bytes: keep the client's digest unchecked.
-		pu.ContentMd5 = expectedChecksum
-	} else if expectedChecksum != "" {
-		h := md5.New()
-		h.Write(pu.UncompressedData)
-		pu.ContentMd5 = base64.StdEncoding.EncodeToString(h.Sum(nil))
-		if expectedChecksum != pu.ContentMd5 {
-			e = fmt.Errorf("Content-MD5 did not match md5 of file data expected [%s] received [%s] size %d", expectedChecksum, pu.ContentMd5, len(pu.UncompressedData))
-			return
+	if crc != nil {
+		// The CRC32C covers the bytes Content-MD5 does: keep the client's MD5 unchecked.
+		pu.ContentMd5 = expectedMd5
+		e = checkContentCrc32c(expectedCrc32c, CRC(crc.Sum32()), pu.OriginalDataSize)
+	} else if digest != nil {
+		pu.ContentMd5 = base64.StdEncoding.EncodeToString(digest.Sum(nil))
+		if expectedMd5 != pu.ContentMd5 {
+			e = fmt.Errorf("Content-MD5 did not match md5 of file data expected [%s] received [%s] size %d", expectedMd5, pu.ContentMd5, pu.OriginalDataSize)
 		}
-	}
-
-	if expectedCrc32c != "" {
-		var actual CRC
-		if streamedCrc32c != nil {
-			actual = *streamedCrc32c
-		} else {
-			actual = NewCRC(pu.UncompressedData)
-		}
-		e = checkContentCrc32c(expectedCrc32c, actual, pu.OriginalDataSize)
+	} else {
+		// fips140=only refuses MD5: keep the client's unchecked.
+		pu.ContentMd5 = expectedMd5
 	}
 
 	return
 }
 
-// gunzipCount counts the uncompressed bytes of a gzipped upload without
-// holding them, and checksums them on the way when withCrc is set, so a
-// ContentCrc32cHeader check costs no allocation (see #6541).
-func gunzipCount(data []byte, withCrc bool) (n int64, crc *CRC, err error) {
-	if !withCrc {
-		n, err = util.GunzipStream(io.Discard, bytes.NewReader(data))
-		return
+// digestUpload returns the size of an upload's uncompressed bytes and feeds
+// them to digest, if any, without holding them: a small gzipped body can
+// expand to any size, and is refused past sizeLimit. Data that is not valid
+// gzip counts as it is.
+func digestUpload(data []byte, isGzipped bool, sizeLimit int64, digest hash.Hash) (int, error) {
+	var w io.Writer = io.Discard
+	if digest != nil {
+		w = digest
 	}
-	h := crc32.New(table)
-	if n, err = util.GunzipStream(h, bytes.NewReader(data)); err == nil {
-		sum := CRC(h.Sum32())
-		crc = &sum
+	if isGzipped {
+		n, err := util.GunzipStream(w, bytes.NewReader(data), sizeLimit)
+		if err == nil {
+			return int(n), nil
+		}
+		if errors.Is(err, util.ErrOverSizeLimit) {
+			return 0, fmt.Errorf("file over the limited %d bytes", sizeLimit)
+		}
+		if digest != nil {
+			digest.Reset()
+		}
 	}
-	return
+	w.Write(data)
+	return len(data), nil
 }
 
 func parseUpload(r *http.Request, sizeLimit int64, pu *ParsedUpload) (e error) {

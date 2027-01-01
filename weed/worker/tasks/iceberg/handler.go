@@ -36,7 +36,7 @@ type Handler struct {
 	grpcDialOption grpc.DialOption
 
 	// sightings are when this worker first loaded each snapshot of the
-	// topic tables it copies to, by table UUID
+	// topic tables it copies to, by table path and UUID
 	sightingsMu sync.Mutex
 	sightings   map[string]tableSightings
 }
@@ -67,7 +67,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 		DisplayName:       "Iceberg Maintenance",
 		Description:       "Automated maintenance for Iceberg tables: data compaction, delete-file rewrite, snapshot expiration, orphan removal, and manifest rewriting",
 		Icon:              "fas fa-snowflake",
-		DescriptorVersion: 4,
+		DescriptorVersion: 6,
 		AdminConfigForm: &plugin_pb.ConfigForm{
 			FormId:      "iceberg-maintenance-admin",
 			Title:       "Iceberg Maintenance Admin Config",
@@ -250,7 +250,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 						{
 							Name:        "spatial_clustering",
 							Label:       "Spatial Clustering",
-							Description: "Write a format-version 3 table with one geometry column and no declared sort order in the Hilbert order of its geometries, so readers skip files and row groups by location. The table property seaweedfs.compaction.spatial-column names the column when there are several, or opts the table out with none. Off by default.",
+							Description: "Write a format-version 3 table with one geometry column and no declared sort order in the Hilbert order of its geometries, so readers skip files and row groups by location. Files past the target size are sorted together again where six or more overlap and it saves enough reads; one run rewrites at most 1 GB or 8 files of the target size, whichever is more, and never more than Sort Max Input. The table property seaweedfs.compaction.spatial-column names the column when there are several, or opts the table out with none. Off by default.",
 							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_BOOL,
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_TOGGLE,
 						},

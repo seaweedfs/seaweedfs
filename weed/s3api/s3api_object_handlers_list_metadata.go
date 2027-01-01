@@ -1,16 +1,15 @@
 package s3api
 
 import (
-	"context"
 	"encoding/xml"
 	"io"
 	"net/http"
 	"os"
 	"sort"
 	"strings"
-	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
@@ -121,10 +120,10 @@ func isXMLNameTail(s string) bool {
 // another version of the key. An anonymous caller gets none.
 func (s3a *S3ApiServer) listMetadataFor(r *http.Request, bucket string) func(key string, entry *filer_pb.Entry) *ListUserMetadata {
 	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
+	r = objectKeyPolicyRequest(r, http.MethodGet, bucket, "", "")
 	return func(key string, entry *filer_pb.Entry) *ListUserMetadata {
-		listed := r.WithContext(context.WithValue(r.Context(), servedObjectEntriesKey{}, &sync.Map{}))
+		listed := r.WithContext(policy_engine.WithExistingObjectTags(r.Context(), readObjectEntry(entry.GetExtended())))
 		keyReq := objectKeyPolicyRequest(listed, http.MethodGet, bucket, key, "")
-		recordServedObjectEntry(keyReq, bucket, key, entry.GetExtended())
 		if s3a.iam != nil && s3a.iam.isEnabled() &&
 			s3a.iam.authorizeObjectKeyAction(listed, identity, http.MethodGet, s3_constants.ACTION_READ, bucket, key, "") != s3err.ErrNone {
 			return nil

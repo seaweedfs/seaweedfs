@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,8 +36,12 @@ type loginOptions struct {
 	TargetName    string // "" → "iqn.2026-04.example.v3:v1"
 	InitiatorName string // "" → "iqn.2026-04.example.host:test"
 
+	ISID [6]byte // zero → a new one, as an initiator gives each of its sessions
+
 	OmitMaxRecvDataSegmentLength bool // false → 262144 is declared
 }
+
+var lastISID atomic.Uint32
 
 func dialAndLogin(t *testing.T, addr string) *testClient {
 	t.Helper()
@@ -84,6 +89,10 @@ func dialAndRequestLogin(t *testing.T, addr string, opts loginOptions) *testClie
 	if opts.TargetName == "" && opts.SessionType == iscsi.SessionTypeNormal {
 		opts.TargetName = "iqn.2026-04.example.v3:v1"
 	}
+	if opts.ISID == [6]byte{} {
+		opts.ISID = [6]byte{0x02, 0x3d}
+		binary.BigEndian.PutUint32(opts.ISID[2:], lastISID.Add(1))
+	}
 
 	// Single-round login: CSG=LoginOp, NSG=FullFeature, Transit=1.
 	// Carries InitiatorName/SessionType/TargetName + minimal
@@ -94,7 +103,7 @@ func dialAndRequestLogin(t *testing.T, addr string, opts loginOptions) *testClie
 	req.SetImmediate(true)
 	req.SetLoginStages(iscsi.StageLoginOp, iscsi.StageFullFeature)
 	req.SetLoginTransit(true)
-	req.SetISID([6]byte{0x02, 0x3d, 0x00, 0x00, 0x00, 0x01})
+	req.SetISID(opts.ISID)
 	req.SetInitiatorTaskTag(c.itt)
 	c.itt++
 	req.SetCmdSN(c.cmdSN)

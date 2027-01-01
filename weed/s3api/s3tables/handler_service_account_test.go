@@ -89,7 +89,8 @@ func TestServiceAccountBoundaryOnEveryOperation(t *testing.T) {
 		{Name: "root", Account: &testIdentityAccount{Id: s3_constants.AccountAdminId}, Actions: []string{"Admin"}},
 		{Name: "owner", Account: &testIdentityAccount{Id: DefaultAccountID}, Actions: []string{"Read", "Write"}},
 	}
-	outsider := &serviceAccountIdentity{Name: "outsider", Account: &testIdentityAccount{Id: "outsider"}, Actions: []string{"Read"}}
+	outsider := &serviceAccountIdentity{Name: "outsider", Account: &testIdentityAccount{Id: "outsider"}, Actions: []string{"Read"},
+		permissionBoundary: []string{"Read:public-bucket"}}
 
 	for _, parent := range parents {
 		for _, op := range operations {
@@ -109,7 +110,7 @@ func TestServiceAccountBoundaryOnEveryOperation(t *testing.T) {
 				require.NotEqual(t, wantBody, parentBody, "the parent must be allowed what an outsider is not")
 
 				key := parent
-				key.permissionBoundary = []string{"Read:public-bucket"}
+				key.permissionBoundary = outsider.permissionBoundary
 				gotCode, gotBody := serve(&key)
 				assert.Equal(t, wantCode, gotCode)
 				assert.Equal(t, strings.ReplaceAll(wantBody, outsider.Account.Id, parent.Account.Id), gotBody)
@@ -168,7 +169,7 @@ func TestServiceAccountBoundaryCapsIAMGrants(t *testing.T) {
 	client := NewManagerClient(fs.Client)
 	h := NewManager().handler
 	h.SetDefaultAllow(false)
-	h.SetIAMAuthorizer(allowAllAuthorizer{})
+	h.SetIAMAuthorizer(allowAllAuthorizer{}, nil)
 	arn := mustBucketARN(t)
 
 	for _, tc := range []struct {

@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -69,6 +70,39 @@ func TestRecomputeLatestEmitsPointerUpdateEvent(t *testing.T) {
 	}
 	if e.notification.OldEntry != nil && len(e.notification.OldEntry.Extended["latest-vid"]) != 0 {
 		t.Fatalf("event old entry already had pointer: %+v", e.notification.OldEntry)
+	}
+}
+
+// The name of the prior latest version is that of a child of the scanned folder.
+func TestRecomputeLatestDemotesOnlyChildren(t *testing.T) {
+	const dir, other = "/buckets/b/obj.versions", "/buckets/b/other.versions/v_1"
+	const key = s3_constants.ExtLatestVersionFileNameKey
+	store := newRenameTestStore()
+	store.entries[dir] = newDirectoryEntry(dir, 10)
+	store.entries[dir].Extended = map[string][]byte{key: []byte("../other.versions/v_1")}
+	const newest = "v_19000000000000000000000000000001"
+	store.entries[dir+"/"+newest] = newFileEntry(dir+"/"+newest, 11)
+	store.entries[other] = newFileEntry(other, 12)
+	swapNotificationQueue(t, &captureQueue{})
+	server := &FilerServer{filer: newRenameTestFiler(t, store)}
+
+	_, _, err := server.latestVersionedConditionEntry(t.Context(), dir)
+	if !errors.Is(err, errNoLatestVersionPointer) {
+		t.Errorf("latestVersionedConditionEntry: %v, want no pointer", err)
+	}
+	if _, err := server.applyObjectMutation(t.Context(), &filer_pb.ObjectMutation{
+		Type:      filer_pb.ObjectMutation_RECOMPUTE_LATEST,
+		Directory: "/buckets/b",
+		Name:      "obj.versions",
+		Recompute: &filer_pb.Recompute{ScanDir: dir, NameToKey: key, DemoteKey: "noncurrent-since", DemoteValue: []byte("999")},
+	}, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(findTestEntry(t, store, dir).Extended[key]); got != newest {
+		t.Errorf("pointer = %q, want %q", got, newest)
+	}
+	if got := findTestEntry(t, store, other).Extended["noncurrent-since"]; got != nil {
+		t.Errorf("%s was stamped %q", other, got)
 	}
 }
 
@@ -765,6 +799,7 @@ func TestRecomputeLatestPassesOverObjectsOfOtherKeys(t *testing.T) {
 				entry.Extended = map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}
 				store.entries[dir+"/"+name] = entry
 			}
+			store.entries[dir+"/v_bar"] = newFileEntry(dir+"/v_bar", 31)
 			for i, version := range []string{older, latest} {
 				if name := "v_" + version; version == latest || name == tc.kept {
 					entry := newFileEntry(dir+"/"+name, uint64(i+21))

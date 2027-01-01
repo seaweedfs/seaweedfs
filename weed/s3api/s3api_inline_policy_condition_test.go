@@ -84,7 +84,7 @@ func TestUserInlinePolicySourceIpCondition_Denies(t *testing.T) {
 		"UserName":       {"alice"},
 		"PolicyName":     {"OnlyFromTestNet"},
 		"PolicyDocument": {inlineCondPolicyDoc("198.51.100.0/24")},
-	})
+	}, func() error { return nil })
 	require.Nil(t, iamErr, "PutUserPolicy must succeed")
 	require.NoError(t, api.PutS3ApiConfiguration(api.mockConfig))
 	require.NoError(t, api.iam.LoadS3ApiConfigurationFromCredentialManager())
@@ -109,7 +109,7 @@ func TestUserInlinePolicySourceIpCondition_Allows(t *testing.T) {
 		"UserName":       {"alice"},
 		"PolicyName":     {"FromLoopback"},
 		"PolicyDocument": {inlineCondPolicyDoc("127.0.0.0/8")},
-	})
+	}, func() error { return nil })
 	require.Nil(t, iamErr)
 	require.NoError(t, api.PutS3ApiConfiguration(api.mockConfig))
 	require.NoError(t, api.iam.LoadS3ApiConfigurationFromCredentialManager())
@@ -137,7 +137,7 @@ func TestUserInlinePolicySourceIpCondition_IgnoresForwardedHeaders(t *testing.T)
 		"UserName":       {"alice"},
 		"PolicyName":     {"OnlyFromTestNet"},
 		"PolicyDocument": {inlineCondPolicyDoc("198.51.100.0/24")},
-	})
+	}, func() error { return nil })
 	require.Nil(t, iamErr, "PutUserPolicy must succeed")
 	require.NoError(t, api.PutS3ApiConfiguration(api.mockConfig))
 	require.NoError(t, api.iam.LoadS3ApiConfigurationFromCredentialManager())
@@ -246,7 +246,7 @@ func TestUserInlinePolicy_ConditionDiscriminatesAllowVsDeny(t *testing.T) {
 		"UserName":       {"alice"},
 		"PolicyName":     {"P"},
 		"PolicyDocument": {inlineCondPolicyDoc("127.0.0.0/8")},
-	})
+	}, func() error { return nil })
 	require.Nil(t, iamErr)
 	require.NoError(t, api.PutS3ApiConfiguration(api.mockConfig))
 	require.NoError(t, api.iam.LoadS3ApiConfigurationFromCredentialManager())
@@ -263,7 +263,7 @@ func TestUserInlinePolicy_ConditionDiscriminatesAllowVsDeny(t *testing.T) {
 		"UserName":       {"alice"},
 		"PolicyName":     {"P"},
 		"PolicyDocument": {inlineCondPolicyDoc("198.51.100.0/24")},
-	})
+	}, func() error { return nil })
 	require.Nil(t, iamErr)
 	require.NoError(t, api.PutS3ApiConfiguration(api.mockConfig))
 	require.NoError(t, api.iam.LoadS3ApiConfigurationFromCredentialManager())

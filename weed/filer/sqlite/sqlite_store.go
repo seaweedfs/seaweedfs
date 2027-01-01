@@ -89,10 +89,11 @@ func (store *SqliteStore) Initialize(configuration util.Configuration, prefix st
 		meta BLOB,
 		PRIMARY KEY (dirhash, name)
 	) WITHOUT ROWID;`
-	upsertQuery := `INSERT INTO "%s"(dirhash,name,directory,meta)VALUES(?,?,?,?)
+	// The alias is for a bucket named "excluded", which would hide the new row.
+	upsertQuery := `INSERT INTO "%s" AS t(dirhash,name,directory,meta)VALUES(?,?,?,?)
 	ON CONFLICT(dirhash,name) DO UPDATE SET
-		directory=excluded.directory,
-		meta=excluded.meta;
+		meta=excluded.meta
+	WHERE t.directory=excluded.directory;
 	`
 	return store.initialize(
 		dbFile,
@@ -121,6 +122,7 @@ func sqliteDSN(dbFile string) string {
 func (store *SqliteStore) initialize(dbFile, createTable, upsertQuery string) (err error) {
 
 	store.SupportBucketTable = true
+	store.CreateTableInTransaction = true
 	store.SqlGenerator = sqliteSqlGen{&mysql.SqlGenMysql{
 		CreateTableSqlTemplate: createTable,
 		DropTableSqlTemplate:   "drop table if exists `%s`",

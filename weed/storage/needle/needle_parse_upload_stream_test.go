@@ -13,9 +13,8 @@ import (
 	"testing"
 )
 
-// TestParseUpload_GzipStreamCount: gzipped uploads without Content-MD5
-// must take the stream-count path and skip the uncompressed-slice
-// allocation. See #6541.
+// TestParseUpload_GzipStreamCount: a gzipped upload is measured and checked
+// without holding its uncompressed bytes.
 func TestParseUpload_GzipStreamCount(t *testing.T) {
 	const uncompressedSize = 4 * 1024 * 1024 // 4 MiB
 	uncompressed := make([]byte, uncompressedSize)
@@ -26,16 +25,15 @@ func TestParseUpload_GzipStreamCount(t *testing.T) {
 	uncompressedMD5 := base64.StdEncoding.EncodeToString(md5sum(uncompressed))
 
 	cases := []struct {
-		name       string
-		md5OnPart  string
-		md5OnReq   string
-		crcOnReq   string
-		wantStream bool
+		name      string
+		md5OnPart string
+		md5OnReq  string
+		crcOnReq  string
 	}{
-		{name: "no MD5: stream-count", wantStream: true},
-		{name: "CRC32C only: stream-count", crcOnReq: ContentCrc32c(uncompressed), wantStream: true},
-		{name: "MD5 on part: materialize", md5OnPart: uncompressedMD5},
-		{name: "MD5 on request: materialize", md5OnReq: uncompressedMD5},
+		{name: "no checksum"},
+		{name: "CRC32C", crcOnReq: ContentCrc32c(uncompressed)},
+		{name: "MD5 on part", md5OnPart: uncompressedMD5},
+		{name: "MD5 on request", md5OnReq: uncompressedMD5},
 	}
 
 	// Warm the gzip.Reader sync.Pool so per-test alloc is steady-state.
@@ -66,14 +64,8 @@ func TestParseUpload_GzipStreamCount(t *testing.T) {
 				t.Errorf("OriginalDataSize=%d, want %d", pu.OriginalDataSize, uncompressedSize)
 			}
 
-			if c.wantStream {
-				if allocated > uint64(uncompressedSize) {
-					t.Errorf("stream path allocated %d, bound %d", allocated, uncompressedSize)
-				}
-			} else {
-				if allocated < uint64(uncompressedSize) {
-					t.Errorf("materialize path allocated %d, want >= %d", allocated, uncompressedSize)
-				}
+			if allocated > uint64(uncompressedSize) {
+				t.Errorf("allocated %d, bound %d", allocated, uncompressedSize)
 			}
 			t.Logf("allocated=%d bytes (gzipped=%d, uncompressed=%d)",
 				allocated, len(gzipped), uncompressedSize)
@@ -218,6 +210,48 @@ func TestParseUploadRetainsReplicaControls(t *testing.T) {
 				if got := request.FormValue(name); got != want {
 					t.Fatalf("field-first=%v query=%q %s=%q, want %q", fieldFirst, query, name, got, want)
 				}
+			}
+		}
+	}
+}
+
+// A gzipped upload is measured by what it expands to.
+func TestParseUploadLimitsTheUncompressedSize(t *testing.T) {
+	const sizeLimit = 1 << 20
+	for _, tc := range []struct {
+		size    int
+		wantErr string
+	}{
+		{sizeLimit, ""},
+		{sizeLimit + 1, "file over the limited 1048576 bytes"},
+		{64 * sizeLimit, "file over the limited 1048576 bytes"},
+	} {
+		data := make([]byte, tc.size)
+		gzipped := gzipBytes(t, data)
+		dataMd5 := base64.StdEncoding.EncodeToString(md5sum(data))
+		raw := func(header, value string) *http.Request {
+			req := httptest.NewRequest(http.MethodPut, "/3,01637037d6", bytes.NewReader(gzipped))
+			req.Header.Set("Content-Encoding", "gzip")
+			if header != "" {
+				req.Header.Set(header, value)
+			}
+			return req
+		}
+		for name, req := range map[string]*http.Request{
+			"multipart":             buildGzipReq(t, gzipped, "", ""),
+			"multipart, part's md5": buildGzipReq(t, gzipped, dataMd5, ""),
+			"multipart, md5":        buildGzipReq(t, gzipped, "", dataMd5),
+			"raw":                   raw("", ""),
+			"raw, md5":              raw("Content-MD5", dataMd5),
+			"raw, crc32c":           raw(ContentCrc32cHeader, ContentCrc32c(data)),
+		} {
+			pu, err := ParseUpload(req, sizeLimit, &bytes.Buffer{})
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Errorf("%s of %d bytes: %v, want %q", name, tc.size, err, tc.wantErr)
+				}
+			} else if err != nil || pu.OriginalDataSize != tc.size {
+				t.Errorf("%s of %d bytes: size %d, %v", name, tc.size, pu.OriginalDataSize, err)
 			}
 		}
 	}

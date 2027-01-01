@@ -896,16 +896,15 @@ impl std::fmt::Display for FileId {
 }
 
 /// Format NeedleId + Cookie as hex, stripping leading zero bytes from NeedleId only.
-/// Matches Go: strips leading zero bytes up to NeedleIdSize (8), so cookie is always present.
+/// Matches Go: a zero key keeps one byte, or the result would be too short to parse.
 fn format_needle_id_cookie(key: NeedleId, cookie: Cookie) -> String {
     // Encode 12 bytes: 8 for NeedleId + 4 for Cookie
     let mut bytes = [0u8; 12];
     key.to_bytes(&mut bytes[0..8]);
     cookie.to_bytes(&mut bytes[8..12]);
 
-    // Strip leading zero bytes, but only within NeedleId portion (first 8 bytes)
     let mut nonzero_index = 0;
-    while nonzero_index < NEEDLE_ID_SIZE && bytes[nonzero_index] == 0 {
+    while nonzero_index < NEEDLE_ID_SIZE - 1 && bytes[nonzero_index] == 0 {
         nonzero_index += 1;
     }
     hex::encode(&bytes[nonzero_index..])
@@ -1287,6 +1286,13 @@ mod tests {
         let (key, cookie) = parse_needle_id_cookie(&s).unwrap();
         assert_eq!(key, NeedleId(1));
         assert_eq!(cookie, Cookie(0x12345678));
+    }
+
+    #[test]
+    fn test_zero_needle_id_round_trip() {
+        let fid = FileId::new(VolumeId(9), NeedleId(0), Cookie(0x12345678));
+        assert_eq!(fid.to_string(), "9,0012345678");
+        assert_eq!(FileId::parse("9,0012345678").unwrap(), fid);
     }
 
     #[test]

@@ -109,7 +109,7 @@ func TestManifestIsWholeAfterAFailedUpload(t *testing.T) {
 			for i := range filer.SmallChunkManifestBatch {
 				chunks = append(chunks, &filer_pb.FileChunk{FileId: fmt.Sprintf("1,%x00000001", 1000+i), Offset: int64(i * 4), Size: 4, ModifiedTsNs: 1})
 			}
-			folded, err := filer.MaybeManifestize(fs.saveAsChunk(ctx, &operation.StorageOption{}), nil, chunks)
+			folded, err := filer.MaybeManifestize(fs.saveAsChunk(ctx, &operation.StorageOption{}, false), nil, chunks)
 			if tt.wantFlat {
 				if err == nil || len(folded) != len(chunks) {
 					t.Fatalf("err %v and %d chunks, want an error and the %d flat chunks", err, len(folded), len(chunks))

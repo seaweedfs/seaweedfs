@@ -23,6 +23,17 @@ func TestExtractPrincipalVariablesWithPaths(t *testing.T) {
 			},
 		},
 		{
+			name:      "IAM User with a colon in the name",
+			principal: "arn:aws:iam::123456789012:user/alice:x",
+			expected: map[string][]string{
+				"aws:PrincipalArn":     {"arn:aws:iam::123456789012:user/alice:x"},
+				"aws:PrincipalAccount": {"123456789012"},
+				"aws:principaltype":    {"IAMUser"},
+				"aws:username":         {"alice:x"},
+				"aws:userid":           {"alice:x"},
+			},
+		},
+		{
 			name:      "IAM Role with path",
 			principal: "arn:aws:iam::123456789012:role/service-role/MyRole",
 			expected: map[string][]string{

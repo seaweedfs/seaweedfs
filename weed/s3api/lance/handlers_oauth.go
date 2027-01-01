@@ -12,6 +12,7 @@ import (
 
 	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
 // OAuthTokenResponse is the response for POST /oauth/token.
@@ -74,8 +75,7 @@ func (s *Server) handleOAuthTokens(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if grantType := r.PostFormValue("grant_type"); grantType != grantTypeClientCredentials {
-		writeOAuthError(w, http.StatusBadRequest, "unsupported_grant_type",
-			fmt.Sprintf("Unsupported grant_type: %s", grantType))
+		writeOAuthError(w, http.StatusBadRequest, "unsupported_grant_type", "Unsupported grant_type")
 		return
 	}
 
@@ -162,7 +162,7 @@ func (s *Server) authenticateBearerKey(r *http.Request) (string, interface{}, st
 		return "", nil, "", "", false
 	}
 	tokenString := strings.TrimSpace(auth[7:])
-	if tokenString == "" {
+	if tokenString == "" || len(tokenString) > security.MaxTokenLength {
 		return "", nil, "", "", false
 	}
 
@@ -205,6 +205,7 @@ func (s *Server) authenticateBearerKey(r *http.Request) (string, interface{}, st
 
 	// The token's signing key is derived from this access key, so a verified
 	// token was minted from it.
+	recordTokenExpiration(r, claims.ExpiresAt)
 	return identityName, identity, unverified.AccessKey, secretKey, true
 }
 

@@ -52,7 +52,7 @@ func (fs *FilerServer) bucketUnary(ctx context.Context, req any, info *grpc.Unar
 		if errors.Is(err, filer.ErrFollowsLog) {
 			return fmt.Errorf("%w: %w", errHandedOver, err)
 		}
-		if err == nil && changesBucket(req) {
+		if err == nil && filer_pb.ChangesBucket(req) {
 			err = fs.awaitCopied(ctx, target)
 		}
 		return err

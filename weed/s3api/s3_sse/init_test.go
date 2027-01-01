@@ -166,3 +166,31 @@ func TestGatewayKeyManagerDoesNotActivateRejectedS3Key(t *testing.T) {
 		})
 	}
 }
+
+// Loading the key again does not take it from those who decrypt meanwhile.
+func TestKeyStaysWhileItIsLoadedAgain(t *testing.T) {
+	km := freshGlobalKM(t)
+	legacy := &legacyKEKFiler{kek: bytes.Repeat([]byte{7}, 32)}
+	if err := km.InitializeWithFiler(legacy); err != nil {
+		t.Fatal(err)
+	}
+	loaded := make(chan struct{})
+	go func() {
+		defer close(loaded)
+		for range 1000 {
+			if err := km.InitializeWithFiler(legacy); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	for {
+		if !km.IsConfigured() {
+			t.Error("the key is gone while it is loaded")
+		}
+		select {
+		case <-loaded:
+			return
+		default:
+		}
+	}
+}

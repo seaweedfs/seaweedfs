@@ -267,16 +267,20 @@ func (c *TopologyController) PrimaryBootGrace() time.Duration {
 // FreshSlotCandidate returns the replica's own fresh heartbeat slot for
 // the volume, with the reporting server's reachability and eligibility
 // folded in. It reports false when no fresh slot exists, or when more
-// than one fresh server claims the replica.
-func (ss storeSnapshot) FreshSlotCandidate(volumeID, replicaID string) (ReplicaCandidate, bool) {
+// than one fresh server claims the replica. The promotion gate reads
+// several slots of each volume on every tick, so the store is not copied.
+func (st *ObservationStore) FreshSlotCandidate(volumeID, replicaID string) (ReplicaCandidate, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	now := st.now()
 	var out ReplicaCandidate
 	found := false
-	for id, obs := range ss.observations {
-		if ss.serverFreshness[id] != ServerFresh {
+	for _, obs := range st.observations {
+		if now.After(obs.ExpiresAt) {
 			continue
 		}
 		for _, s := range obs.Slots {
-			if s.VolumeID != volumeID || s.ReplicaID != replicaID || slotExpired(s, obs, ss.evaluatedAt) {
+			if s.VolumeID != volumeID || s.ReplicaID != replicaID || slotExpired(s, obs, now) {
 				continue
 			}
 			if found {

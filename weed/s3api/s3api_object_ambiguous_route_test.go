@@ -231,6 +231,13 @@ func (f *fakeVersionedDirFiler) UpdateEntry(ctx context.Context, req *filer_pb.U
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
 
+func (f *fakeVersionedDirFiler) ObjectTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	for _, m := range req.Mutations {
+		f.updates[path.Join(m.Directory, m.Name)] = &filer_pb.Entry{Name: m.Name, Extended: m.SetExtended}
+	}
+	return &filer_pb.ObjectTransactionResponse{}, nil
+}
+
 // A late versioned write keeps the newer latest pointer, but the version it
 // just stored is born noncurrent — without a NoncurrentSinceNs stamp the
 // lifecycle engine never ages it out.

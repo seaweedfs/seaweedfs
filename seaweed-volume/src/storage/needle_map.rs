@@ -28,6 +28,7 @@ use redb::{
 };
 
 use crate::storage::idx;
+use crate::storage::io_error::is_full_disk;
 use crate::storage::needle::needle::get_actual_size;
 use crate::storage::types::*;
 
@@ -379,6 +380,10 @@ impl CompactNeedleMap {
             if let Err(te) = idx_file.truncate_to(self.idx_file_offset) {
                 self.idx_torn = true;
                 tracing::warn!("failed to trim torn .idx row: {}", te);
+                if is_full_disk(&e) {
+                    // That error says that the index is as it was.
+                    return Err(io::Error::other(e));
+                }
             }
             return Err(e);
         }
@@ -430,14 +435,15 @@ impl CompactNeedleMap {
         self.map.set(key, nv.offset, nv.size);
     }
 
-    /// Remove from map during loading (handle deletions in idx walk).
+    /// Mark as deleted during loading (handle deletions in idx walk). As in Go, the entry
+    /// keeps its offset and size for reads of deleted needles.
     /// Matches Go's doLoading else branch: always increments DeletionCounter,
     /// and adds old size bytes to DeletionByteCounter.
     fn delete_from_map(&mut self, key: NeedleId) {
         self.metric.maybe_set_max_file_key(key);
         // Go's CompactMap.Delete returns old size (0 if not found or already deleted).
         // Go's doLoading always does DeletionCounter++ and DeletionByteCounter += uint64(oldSize).
-        let old_size = self.map.get(key).map(|nv| nv.size).unwrap_or(Size(0));
+        let old_size = self.map.delete(key).unwrap_or(Size(0));
         // Go unconditionally increments DeletionCounter
         self.metric.deletion_count.fetch_add(1, Ordering::Relaxed);
         // Go adds uint64(oldSize) which for valid sizes adds the value, for 0/negative adds 0
@@ -446,7 +452,6 @@ impl CompactNeedleMap {
                 .deletion_byte_count
                 .fetch_add(old_size.0 as u64, Ordering::Relaxed);
         }
-        self.map.remove(key);
     }
 
     // ---- Metrics accessors ----
@@ -602,6 +607,43 @@ pub struct RedbNeedleMap {
     idx_torn: bool,
     /// Puts/deletes since the last durable checkpoint.
     writes_since_checkpoint: u32,
+    /// What redb found no room for, if the map could not move to memory then.
+    without_room: Option<String>,
+}
+
+/// redb found no room for a write, and refuses everything until it is opened again. The
+/// kind of this `io::Error` is `Other`: `StorageFull` says that the index is as it was.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct NoRoomForRedb(String);
+
+fn redb_error(what: &str, e: impl Into<redb::Error>) -> io::Error {
+    let e = e.into();
+    let message = format!("redb {what}: {e}");
+    match e {
+        redb::Error::Io(e) if is_full_disk(&e) => io::Error::other(NoRoomForRedb(message)),
+        _ => io::Error::other(message),
+    }
+}
+
+pub(crate) fn is_redb_without_room(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<NoRoomForRedb>())
+}
+
+fn open_redb(db_path: &str, cache_bytes: usize, create: bool) -> io::Result<Database> {
+    let mut builder = Database::builder();
+    builder.set_cache_size(cache_bytes);
+    #[cfg(test)]
+    if let Some(disk) = test_support::failing_disk(db_path, create)? {
+        // Without a cache, every commit writes.
+        let db = builder.set_cache_size(0).create_with_backend(disk);
+        return db.map_err(|e| redb_error("open", e));
+    }
+    if create {
+        builder.create(db_path).map_err(|e| redb_error("create", e))
+    } else {
+        builder.open(db_path).map_err(|e| redb_error("open", e))
+    }
 }
 
 impl RedbNeedleMap {
@@ -610,9 +652,7 @@ impl RedbNeedleMap {
     /// loses at most the writes since the last checkpoint from redb, and
     /// the next load replays them from .idx.
     fn begin_write_no_fsync(db: &Database) -> io::Result<redb::WriteTransaction> {
-        let mut txn = db
-            .begin_write()
-            .map_err(|e| io::Error::other(format!("redb begin_write: {}", e)))?;
+        let mut txn = db.begin_write().map_err(|e| redb_error("begin_write", e))?;
         let _ = txn.set_durability(Durability::None);
         Ok(txn)
     }
@@ -645,8 +685,7 @@ impl RedbNeedleMap {
     /// to avoid a redundant fsync.
     pub fn checkpoint(&mut self, sync_idx: bool) -> io::Result<()> {
         let txn = self.begin_checkpoint(sync_idx, false)?;
-        txn.commit()
-            .map_err(|e| io::Error::other(format!("redb commit: {}", e)))?;
+        txn.commit().map_err(|e| redb_error("commit", e))?;
         self.writes_since_checkpoint = 0;
         Ok(())
     }
@@ -669,25 +708,25 @@ impl RedbNeedleMap {
         let mut txn = self
             .db_or_err()?
             .begin_write()
-            .map_err(|e| io::Error::other(format!("redb begin_write: {}", e)))?;
+            .map_err(|e| redb_error("begin_write", e))?;
         txn.set_quick_repair(true);
         if self.idx_file.is_some() {
             let mut meta = txn
                 .open_table(META_TABLE)
-                .map_err(|e| io::Error::other(format!("redb open meta: {}", e)))?;
+                .map_err(|e| redb_error("open meta", e))?;
             meta.insert(META_IDX_SIZE, self.idx_file_offset)
-                .map_err(|e| io::Error::other(format!("redb insert meta: {}", e)))?;
+                .map_err(|e| redb_error("insert meta", e))?;
             drop(meta);
             if save_metric && !self.idx_torn {
                 let mut saved = txn
                     .open_table(METRIC_TABLE)
-                    .map_err(|e| io::Error::other(format!("redb open metric: {}", e)))?;
+                    .map_err(|e| redb_error("open metric", e))?;
                 saved
                     .insert(
                         METRIC_AT_CLOSE,
                         self.metric.to_snapshot(self.idx_file_offset).as_slice(),
                     )
-                    .map_err(|e| io::Error::other(format!("redb insert metric: {}", e)))?;
+                    .map_err(|e| redb_error("insert metric", e))?;
             }
         }
         Ok(txn)
@@ -697,23 +736,19 @@ impl RedbNeedleMap {
     /// The database file will be created if it does not exist.
     /// `cache_bytes` bounds redb's page cache for this one database.
     pub fn new(db_path: &str, cache_bytes: usize) -> io::Result<Self> {
-        let db = Database::builder()
-            .set_cache_size(cache_bytes)
-            .create(db_path)
-            .map_err(|e| io::Error::other(format!("redb create error: {}", e)))?;
+        let db = open_redb(db_path, cache_bytes, true)?;
 
         // Ensure tables exist
         let txn = Self::begin_write_no_fsync(&db)?;
         {
             let _table = txn
                 .open_table(NEEDLE_TABLE)
-                .map_err(|e| io::Error::other(format!("redb open_table: {}", e)))?;
+                .map_err(|e| redb_error("open_table", e))?;
             let _meta = txn
                 .open_table(META_TABLE)
-                .map_err(|e| io::Error::other(format!("redb open_table meta: {}", e)))?;
+                .map_err(|e| redb_error("open_table meta", e))?;
         }
-        txn.commit()
-            .map_err(|e| io::Error::other(format!("redb commit: {}", e)))?;
+        txn.commit().map_err(|e| redb_error("commit", e))?;
 
         Ok(RedbNeedleMap {
             db: Some(db),
@@ -725,6 +760,7 @@ impl RedbNeedleMap {
             idx_file_offset: 0,
             idx_torn: false,
             writes_since_checkpoint: 0,
+            without_room: None,
         })
     }
 
@@ -735,12 +771,11 @@ impl RedbNeedleMap {
         {
             let mut meta = txn
                 .open_table(META_TABLE)
-                .map_err(|e| io::Error::other(format!("redb open meta: {}", e)))?;
+                .map_err(|e| redb_error("open meta", e))?;
             meta.insert(META_IDX_SIZE, idx_size)
-                .map_err(|e| io::Error::other(format!("redb insert meta: {}", e)))?;
+                .map_err(|e| redb_error("insert meta", e))?;
         }
-        txn.commit()
-            .map_err(|e| io::Error::other(format!("redb commit meta: {}", e)))?;
+        txn.commit().map_err(|e| redb_error("commit meta", e))?;
         Ok(())
     }
 
@@ -749,14 +784,14 @@ impl RedbNeedleMap {
         let txn = self
             .db_or_err()?
             .begin_read()
-            .map_err(|e| io::Error::other(format!("redb begin_read: {}", e)))?;
+            .map_err(|e| redb_error("begin_read", e))?;
         let meta = txn
             .open_table(META_TABLE)
-            .map_err(|e| io::Error::other(format!("redb open meta: {}", e)))?;
+            .map_err(|e| redb_error("open meta", e))?;
         match meta.get(META_IDX_SIZE) {
             Ok(Some(guard)) => Ok(Some(guard.value())),
             Ok(None) => Ok(None),
-            Err(e) => Err(io::Error::other(format!("redb get meta: {}", e))),
+            Err(e) => Err(redb_error("get meta", e)),
         }
     }
 
@@ -766,14 +801,13 @@ impl RedbNeedleMap {
         let saved = {
             let mut table = txn
                 .open_table(METRIC_TABLE)
-                .map_err(|e| io::Error::other(format!("redb open metric: {}", e)))?;
+                .map_err(|e| redb_error("open metric", e))?;
             table
                 .remove(METRIC_AT_CLOSE)
-                .map_err(|e| io::Error::other(format!("redb remove metric: {}", e)))?
+                .map_err(|e| redb_error("remove metric", e))?
                 .and_then(|g| NeedleMapMetric::from_snapshot(g.value(), idx_size))
         };
-        txn.commit()
-            .map_err(|e| io::Error::other(format!("redb commit metric: {}", e)))?;
+        txn.commit().map_err(|e| redb_error("commit metric", e))?;
         Ok(saved)
     }
 
@@ -785,14 +819,14 @@ impl RedbNeedleMap {
         let txn = self
             .db_or_err()?
             .begin_read()
-            .map_err(|e| io::Error::other(format!("redb begin_read: {}", e)))?;
+            .map_err(|e| redb_error("begin_read", e))?;
         let meta = txn
             .open_table(META_TABLE)
-            .map_err(|e| io::Error::other(format!("redb open meta: {}", e)))?;
+            .map_err(|e| redb_error("open meta", e))?;
         match meta.get(META_FLOOR_COMPACT) {
             Ok(Some(guard)) => Ok(Some(guard.value())),
             Ok(None) => Ok(None),
-            Err(e) => Err(io::Error::other(format!("redb get meta: {}", e))),
+            Err(e) => Err(redb_error("get meta", e)),
         }
     }
 
@@ -801,23 +835,18 @@ impl RedbNeedleMap {
         {
             let mut meta = txn
                 .open_table(META_TABLE)
-                .map_err(|e| io::Error::other(format!("redb open meta: {}", e)))?;
+                .map_err(|e| redb_error("open meta", e))?;
             meta.insert(META_FLOOR_COMPACT, 1u64)
-                .map_err(|e| io::Error::other(format!("redb insert meta: {}", e)))?;
+                .map_err(|e| redb_error("insert meta", e))?;
         }
-        txn.commit()
-            .map_err(|e| io::Error::other(format!("redb commit meta: {}", e)))?;
+        txn.commit().map_err(|e| redb_error("commit meta", e))?;
         Ok(())
     }
 
     /// Drop the exclusive lock and open the same file. Does not compact.
     fn reopen_database(&mut self) -> io::Result<()> {
         self.db.take();
-        let db = Database::builder()
-            .set_cache_size(self.cache_bytes)
-            .open(&self.rdb_path)
-            .map_err(|e| io::Error::other(format!("redb reopen after compact: {}", e)))?;
-        self.db = Some(db);
+        self.db = Some(open_redb(&self.rdb_path, self.cache_bytes, false)?);
         Ok(())
     }
 
@@ -865,10 +894,9 @@ impl RedbNeedleMap {
         let mut txn = self
             .db_or_err()?
             .begin_write()
-            .map_err(|e| io::Error::other(format!("redb begin_write: {}", e)))?;
+            .map_err(|e| redb_error("begin_write", e))?;
         txn.set_quick_repair(true);
-        txn.commit()
-            .map_err(|e| io::Error::other(format!("redb commit: {}", e)))?;
+        txn.commit().map_err(|e| redb_error("commit", e))?;
         let compact_result = self
             .db
             .as_mut()
@@ -944,10 +972,7 @@ impl RedbNeedleMap {
         version: Version,
         cache_bytes: usize,
     ) -> io::Result<Self> {
-        let db = Database::builder()
-            .set_cache_size(cache_bytes)
-            .open(db_path)
-            .map_err(|e| io::Error::other(format!("redb open: {}", e)))?;
+        let db = open_redb(db_path, cache_bytes, false)?;
 
         let mut nm = RedbNeedleMap {
             db: Some(db),
@@ -959,6 +984,7 @@ impl RedbNeedleMap {
             idx_file_offset: 0,
             idx_torn: false,
             writes_since_checkpoint: 0,
+            without_room: None,
         };
 
         let stored_idx_size = nm
@@ -973,10 +999,14 @@ impl RedbNeedleMap {
         // Counters come from the whole .idx history, never from the table,
         // so the replay below is free to re-apply rows the table already
         // holds (redb flushes on drop even without a checkpoint).
-        let saved = nm.take_metric_snapshot(idx_size).unwrap_or_else(|e| {
-            tracing::warn!("{}: dropping saved counters: {}", db_path, e);
-            None
-        });
+        let saved = match nm.take_metric_snapshot(idx_size) {
+            Err(e) if is_redb_without_room(&e) => return Err(e),
+            Err(e) => {
+                tracing::warn!("{}: dropping saved counters: {}", db_path, e);
+                None
+            }
+            Ok(saved) => saved,
+        };
         nm.metric = match saved {
             Some(metric) if stored_idx_size == idx_size => metric,
             _ => metrics_from_idx(reader, version)?,
@@ -989,7 +1019,7 @@ impl RedbNeedleMap {
             {
                 let mut table = txn
                     .open_table(NEEDLE_TABLE)
-                    .map_err(|e| io::Error::other(format!("redb open_table: {}", e)))?;
+                    .map_err(|e| redb_error("open_table", e))?;
                 idx::walk_index_file(reader, start_entry, |key, offset, size| {
                     let key_u64: u64 = key.into();
                     if offset.is_zero() || size.is_deleted() {
@@ -1002,19 +1032,18 @@ impl RedbNeedleMap {
                             let packed = pack_needle_value(&deleted_nv);
                             table
                                 .insert(key_u64, packed.as_slice())
-                                .map_err(|e| io::Error::other(format!("redb insert: {}", e)))?;
+                                .map_err(|e| redb_error("insert", e))?;
                         }
                     } else {
                         let packed = pack_needle_value(&NeedleValue { offset, size });
                         table
                             .insert(key_u64, packed.as_slice())
-                            .map_err(|e| io::Error::other(format!("redb insert: {}", e)))?;
+                            .map_err(|e| redb_error("insert", e))?;
                     }
                     Ok(())
                 })?;
             }
-            txn.commit()
-                .map_err(|e| io::Error::other(format!("redb commit: {}", e)))?;
+            txn.commit().map_err(|e| redb_error("commit", e))?;
 
             nm.save_idx_size_meta(idx_size)?;
         }
@@ -1033,7 +1062,7 @@ impl RedbNeedleMap {
         match table.get(key_u64) {
             Ok(Some(guard)) => Ok(packed_to_needle_value(guard.value())),
             Ok(None) => Ok(None),
-            Err(e) => Err(io::Error::other(format!("redb get: {}", e))),
+            Err(e) => Err(redb_error("get", e)),
         }
     }
 
@@ -1095,36 +1124,26 @@ impl RedbNeedleMap {
             {
                 let mut table = txn
                     .open_table(NEEDLE_TABLE)
-                    .map_err(|e| io::Error::other(format!("redb open_table: {}", e)))?;
+                    .map_err(|e| redb_error("open_table", e))?;
                 if !unlinked {
                     table
                         .retain(|_, _| false)
-                        .map_err(|e| io::Error::other(format!("redb retain: {}", e)))?;
+                        .map_err(|e| redb_error("retain", e))?;
                 }
 
                 let mut cursor = table
                     .upper_bound_mut(Bound::<u64>::Unbounded)
-                    .map_err(|e| {
-                        io::Error::new(io::ErrorKind::Other, format!("redb upper_bound_mut: {}", e))
-                    })?;
+                    .map_err(|e| redb_error("upper_bound_mut", e))?;
                 for (key, nv) in &entries {
                     let key_u64: u64 = (*key).into();
                     let packed = pack_needle_value(nv);
                     cursor
                         .insert_before(key_u64, packed.as_slice())
-                        .map_err(|e| {
-                            io::Error::new(
-                                io::ErrorKind::Other,
-                                format!("redb insert_before: {}", e),
-                            )
-                        })?;
+                        .map_err(|e| redb_error("insert_before", e))?;
                 }
-                cursor.close().map_err(|e| {
-                    io::Error::new(io::ErrorKind::Other, format!("redb cursor close: {}", e))
-                })?;
+                cursor.close().map_err(|e| redb_error("cursor close", e))?;
             }
-            txn.commit()
-                .map_err(|e| io::Error::other(format!("redb commit: {}", e)))?;
+            txn.commit().map_err(|e| redb_error("commit", e))?;
 
             nm.save_idx_size_meta(idx_size)?;
             Ok(())
@@ -1189,14 +1208,14 @@ impl RedbNeedleMap {
                     Ok(t) => t,
                     Err(e) => {
                         self.truncate_idx_to_offset();
-                        return Err(io::Error::other(format!("redb open_table: {}", e)));
+                        return Err(redb_error("open_table", e));
                     }
                 };
                 match table.insert(key_u64, packed.as_slice()) {
                     Ok(prev) => prev.and_then(|g| packed_to_needle_value(g.value())),
                     Err(e) => {
                         self.truncate_idx_to_offset();
-                        return Err(io::Error::other(format!("redb insert: {}", e)));
+                        return Err(redb_error("insert", e));
                     }
                 }
             };
@@ -1215,8 +1234,11 @@ impl RedbNeedleMap {
                     // visible and redb refuses further writes. Keep
                     // the .idx row (do NOT truncate) and reopen from
                     // .idx to repair redb's internal state.
-                    let err = io::Error::other(format!("redb commit: {}", e));
-                    if let Err(reopen_err) = self.reopen_from_idx() {
+                    let err = redb_error("commit", e);
+                    if is_redb_without_room(&err) {
+                        // NeedleMap::use_memory gives the database up, and the row comes again.
+                        self.truncate_idx_to_offset();
+                    } else if let Err(reopen_err) = self.reopen_from_idx() {
                         tracing::warn!("redb reopen after put commit error failed: {}", reopen_err);
                     }
                     return Err(err);
@@ -1263,6 +1285,10 @@ impl RedbNeedleMap {
             if let Err(te) = idx_file.truncate_to(self.idx_file_offset) {
                 self.idx_torn = true;
                 tracing::warn!("failed to trim torn .idx row: {}", te);
+                if is_full_disk(&e) {
+                    // That error says that the index is as it was.
+                    return Err(io::Error::other(e));
+                }
             }
             return Err(e);
         }
@@ -1282,14 +1308,14 @@ impl RedbNeedleMap {
         let txn = self
             .db_or_err()?
             .begin_read()
-            .map_err(|e| io::Error::other(format!("redb begin_read: {}", e)))?;
+            .map_err(|e| redb_error("begin_read", e))?;
         let table = txn
             .open_table(NEEDLE_TABLE)
-            .map_err(|e| io::Error::other(format!("redb open_table: {}", e)))?;
+            .map_err(|e| redb_error("open_table", e))?;
         match table.get(key_u64) {
             Ok(Some(guard)) => Ok(packed_to_needle_value(guard.value())),
             Ok(None) => Ok(None),
-            Err(e) => Err(io::Error::other(format!("redb get: {}", e))),
+            Err(e) => Err(redb_error("get", e)),
         }
     }
 
@@ -1299,12 +1325,12 @@ impl RedbNeedleMap {
         let txn = Self::begin_write_no_fsync(self.db_or_err()?)?;
         let mut table = txn
             .open_table(NEEDLE_TABLE)
-            .map_err(|e| io::Error::other(format!("redb open_table: {}", e)))?;
+            .map_err(|e| redb_error("open_table", e))?;
         let old = match table.get(key_u64) {
             Ok(Some(guard)) => packed_to_needle_value(guard.value()),
             Ok(None) => None,
             Err(e) => {
-                return Err(io::Error::other(format!("redb get: {}", e)));
+                return Err(redb_error("get", e));
             }
         };
         let Some(old) = old.filter(|nv| !nv.size.is_deleted()) else {
@@ -1320,7 +1346,7 @@ impl RedbNeedleMap {
         drop(table);
         if let Err(e) = insert_res {
             self.truncate_idx_to_offset();
-            return Err(io::Error::other(format!("redb insert: {}", e)));
+            return Err(redb_error("insert", e));
         }
         match txn.commit() {
             Ok(()) => {}
@@ -1337,8 +1363,10 @@ impl RedbNeedleMap {
                 // and redb refuses further writes. Keep the .idx row
                 // (do NOT truncate) and reopen from .idx to repair
                 // redb's internal state.
-                let err = io::Error::other(format!("redb commit: {}", e));
-                if let Err(reopen_err) = self.reopen_from_idx() {
+                let err = redb_error("commit", e);
+                if is_redb_without_room(&err) {
+                    self.truncate_idx_to_offset();
+                } else if let Err(reopen_err) = self.reopen_from_idx() {
                     tracing::warn!(
                         "redb reopen after delete commit error failed: {}",
                         reopen_err
@@ -1410,6 +1438,36 @@ impl RedbNeedleMap {
         }
     }
 
+    fn idx_path(&self) -> io::Result<String> {
+        self.rdb_path
+            .strip_suffix(".rdb")
+            .map(|base| format!("{base}.idx"))
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "rdb path lacks .rdb suffix, cannot derive .idx path: {}",
+                    self.rdb_path
+                ))
+            })
+    }
+
+    /// Load the .idx up to `idx_file_offset` into a map that takes over its writer, and
+    /// what is still to be trimmed, and remove the database.
+    fn move_to_memory(&mut self) -> io::Result<CompactNeedleMap> {
+        let idx_path = self.idx_path()?;
+        let rows = std::fs::File::open(&idx_path)?.take(self.idx_file_offset);
+        let mut nm = CompactNeedleMap::load_from_idx(&mut io::BufReader::new(rows), self.version)?;
+        if self.idx_file.is_none() || nm.idx_file_offset != self.idx_file_offset {
+            return Err(io::Error::other(format!("{idx_path} may lack rows")));
+        }
+        nm.idx_file = self.idx_file.take();
+        nm.idx_torn = self.idx_torn;
+        self.db = None;
+        if let Err(e) = std::fs::remove_file(&self.rdb_path) {
+            tracing::warn!("remove {}: {}", self.rdb_path, e);
+        }
+        Ok(nm)
+    }
+
     /// Reopen the database from `.idx` after a non-`TransactionPoisoned`
     /// commit error.
     ///
@@ -1425,16 +1483,7 @@ impl RedbNeedleMap {
     /// the on-disk `.idx` size so the preserved row is part of the replay
     /// watermark.
     fn reopen_from_idx(&mut self) -> io::Result<()> {
-        let idx_path = self
-            .rdb_path
-            .strip_suffix(".rdb")
-            .map(|base| format!("{base}.idx"))
-            .ok_or_else(|| {
-                io::Error::other(format!(
-                    "rdb path lacks .rdb suffix, cannot derive .idx path: {}",
-                    self.rdb_path
-                ))
-            })?;
+        let idx_path = self.idx_path()?;
 
         // Close the current database first — redb holds an exclusive file
         // lock, so load_from_idx cannot open the same path until we drop it.
@@ -1467,10 +1516,9 @@ impl RedbNeedleMap {
     /// the recorded .idx size instead of replaying entries the table
     /// already holds, and saves the counters so it skips recounting them.
     pub fn close(&mut self) {
-        let saved = self.begin_checkpoint(true, true).and_then(|txn| {
-            txn.commit()
-                .map_err(|e| io::Error::other(format!("redb commit: {}", e)))
-        });
+        let saved = self
+            .begin_checkpoint(true, true)
+            .and_then(|txn| txn.commit().map_err(|e| redb_error("commit", e)));
         if let Err(e) = saved {
             tracing::warn!("redb checkpoint on close failed: {}", e);
         }
@@ -1495,10 +1543,10 @@ impl RedbNeedleMap {
         let txn = self
             .db_or_err()?
             .begin_read()
-            .map_err(|e| io::Error::other(format!("redb begin_read: {}", e)))?;
+            .map_err(|e| redb_error("begin_read", e))?;
         let table = txn
             .open_table(NEEDLE_TABLE)
-            .map_err(|e| io::Error::other(format!("redb open_table: {}", e)))?;
+            .map_err(|e| redb_error("open_table", e))?;
 
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -1507,13 +1555,10 @@ impl RedbNeedleMap {
             .open(path)?;
 
         // redb iterates in key order (u64 ascending)
-        let iter = table
-            .iter()
-            .map_err(|e| io::Error::other(format!("redb iter: {}", e)))?;
+        let iter = table.iter().map_err(|e| redb_error("iter", e))?;
 
         for entry in iter {
-            let (key_guard, val_guard) =
-                entry.map_err(|e| io::Error::other(format!("redb iter next: {}", e)))?;
+            let (key_guard, val_guard) = entry.map_err(|e| redb_error("iter next", e))?;
             let key_u64: u64 = key_guard.value();
             let bytes: &[u8] = val_guard.value();
             if let Some(nv) = packed_to_needle_value(bytes)
@@ -1560,16 +1605,13 @@ impl RedbNeedleMap {
         let txn: redb::ReadTransaction = self
             .db_or_err()?
             .begin_read()
-            .map_err(|e| io::Error::other(format!("redb begin_read: {e}")))?;
+            .map_err(|e| redb_error("begin_read", e))?;
         let table = txn
             .open_table(NEEDLE_TABLE)
-            .map_err(|e| io::Error::other(format!("redb open_table: {e}")))?;
-        let iter = table
-            .iter()
-            .map_err(|e| io::Error::other(format!("redb iter: {e}")))?;
+            .map_err(|e| redb_error("open_table", e))?;
+        let iter = table.iter().map_err(|e| redb_error("iter", e))?;
         for entry in iter {
-            let (key_guard, val_guard) =
-                entry.map_err(|e| io::Error::other(format!("redb entry: {e}")))?;
+            let (key_guard, val_guard) = entry.map_err(|e| redb_error("entry", e))?;
             let key_u64: u64 = key_guard.value();
             let bytes: &[u8] = val_guard.value();
             if let Some(nv) = packed_to_needle_value(bytes) {
@@ -1595,11 +1637,55 @@ pub enum NeedleMap {
 }
 
 impl NeedleMap {
+    /// Keep the index in memory from here on if `e` says that there was no room for its
+    /// database. The next load builds that again. Other errors come back. Mirrors Go's
+    /// LevelDbNeedleMap.useMemory.
+    fn use_memory(&mut self, e: io::Error) -> io::Result<()> {
+        let NeedleMap::Redb(nm) = self else {
+            return Err(e);
+        };
+        if !is_redb_without_room(&e) {
+            return Err(e);
+        }
+        let in_memory = nm.move_to_memory().map_err(|load_err| {
+            nm.without_room = Some(e.to_string());
+            io::Error::other(format!("{e}; load to memory: {load_err}"))
+        })?;
+        tracing::warn!(
+            "{} has no room, its index is kept in memory until the volume is loaded again: {}",
+            nm.rdb_path,
+            e
+        );
+        *self = NeedleMap::InMemory(in_memory);
+        Ok(())
+    }
+
+    /// Move to memory if that failed when redb found no room. redb refuses lookups since
+    /// then, too, so a write calls this before its first one.
+    pub fn retry_use_memory(&mut self) -> io::Result<()> {
+        match self {
+            NeedleMap::Redb(RedbNeedleMap {
+                without_room: Some(message),
+                ..
+            }) => {
+                let e = io::Error::other(NoRoomForRedb(message.clone()));
+                self.use_memory(e)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Insert or update an entry.
     pub fn put(&mut self, key: NeedleId, offset: Offset, size: Size) -> io::Result<()> {
         match self {
             NeedleMap::InMemory(nm) => nm.put(key, offset, size),
-            NeedleMap::Redb(nm) => nm.put(key, offset, size),
+            NeedleMap::Redb(nm) => match nm.put(key, offset, size) {
+                Err(e) => {
+                    self.use_memory(e)?;
+                    self.put(key, offset, size)
+                }
+                done => done,
+            },
             NeedleMap::SortedFile(nm) => nm.put(key, offset, size),
         }
     }
@@ -1619,7 +1705,13 @@ impl NeedleMap {
     pub fn delete(&mut self, key: NeedleId, offset: Offset) -> io::Result<Option<Size>> {
         match self {
             NeedleMap::InMemory(nm) => nm.delete(key, offset),
-            NeedleMap::Redb(nm) => nm.delete(key, offset),
+            NeedleMap::Redb(nm) => match nm.delete(key, offset) {
+                Err(e) => {
+                    self.use_memory(e)?;
+                    self.delete(key, offset)
+                }
+                done => done,
+            },
             NeedleMap::SortedFile(nm) => nm.delete(key, offset),
         }
     }
@@ -1661,7 +1753,10 @@ impl NeedleMap {
     /// avoid a redundant fsync.
     pub fn checkpoint(&mut self, sync_idx: bool) -> io::Result<()> {
         match self {
-            NeedleMap::Redb(nm) => nm.checkpoint(sync_idx),
+            NeedleMap::Redb(nm) => match nm.checkpoint(sync_idx) {
+                Err(e) => self.use_memory(e),
+                done => done,
+            },
             NeedleMap::InMemory(_) | NeedleMap::SortedFile(_) => Ok(()),
         }
     }
@@ -1832,6 +1927,10 @@ impl NeedleMap {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+    use redb::backends::FileBackend;
+    use redb::{BackendError, StorageBackend};
+    use std::cell::RefCell;
+    use std::sync::{Arc, Mutex};
 
     /// The `.idx` size in the map's META table, read through the live
     /// handle.
@@ -1858,6 +1957,79 @@ pub(crate) mod test_support {
     /// the live one.
     pub(crate) fn live_meta_idx_size(nm: &RedbNeedleMap) -> Option<u64> {
         nm.live_meta_idx_size()
+    }
+
+    type Failure = Arc<Mutex<Option<io::ErrorKind>>>;
+
+    thread_local! {
+        static FAILURE: RefCell<Option<Failure>> = const { RefCell::new(None) };
+    }
+
+    /// The disk of the databases that this thread opens, until this is dropped.
+    pub(crate) struct RedbDisk(Failure);
+
+    impl RedbDisk {
+        pub(crate) fn new() -> Self {
+            let failure = Failure::default();
+            FAILURE.set(Some(failure.clone()));
+            RedbDisk(failure)
+        }
+
+        /// Every write fails with `kind` from here on.
+        pub(crate) fn fail(&self, kind: impl Into<Option<io::ErrorKind>>) {
+            *self.0.lock().unwrap() = kind.into();
+        }
+    }
+
+    impl Drop for RedbDisk {
+        fn drop(&mut self) {
+            FAILURE.set(None);
+        }
+    }
+
+    pub(super) fn failing_disk(db_path: &str, create: bool) -> io::Result<Option<FailingDisk>> {
+        let Some(failure) = FAILURE.with_borrow(Clone::clone) else {
+            return Ok(None);
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .open(db_path)?;
+        let file = FileBackend::new(file);
+        Ok(Some(FailingDisk { file, failure }))
+    }
+
+    #[derive(Debug)]
+    pub(super) struct FailingDisk {
+        file: FileBackend,
+        failure: Failure,
+    }
+
+    impl StorageBackend for FailingDisk {
+        fn len(&self) -> Result<u64, BackendError> {
+            self.file.len()
+        }
+
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+            self.file.read(offset, out)
+        }
+
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
+            self.file.set_len(len)
+        }
+
+        fn sync_data(&self) -> Result<(), BackendError> {
+            self.file.sync_data()
+        }
+
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+            match *self.failure.lock().unwrap() {
+                Some(kind) => Err(io::Error::from(kind).into()),
+                None => self.file.write(offset, data),
+            }
+        }
     }
 }
 
@@ -1969,7 +2141,9 @@ mod tests {
         let nm = CompactNeedleMap::load_from_idx(&mut cursor, Version::current()).unwrap();
 
         assert!(nm.get(NeedleId(1)).is_some());
-        assert!(nm.get(NeedleId(2)).is_none()); // deleted
+        let deleted = nm.get(NeedleId(2)).unwrap();
+        assert_eq!(deleted.offset, Offset::from_actual_offset(128));
+        assert_eq!(deleted.size, Size(-200));
         assert!(nm.get(NeedleId(3)).is_some());
         // Additive-only: put(1)+put(2)+put(3) = 3, delete doesn't decrement
         assert_eq!(nm.file_count(), 3);

@@ -27,6 +27,7 @@ const testEncryptionBody = `<ServerSideEncryptionConfiguration>` +
 
 func writeSubresource(t *testing.T, filer *fakeLookupFiler, method, bucket, body string, handler func(*S3ApiServer) http.HandlerFunc) (int, string) {
 	t.Helper()
+	setSSES3SuperKeyForTest(t, make([]byte, 32)) // PutBucketEncryption needs one
 	s3a := newHeadBucketTestServer(t, filer)
 	req := httptest.NewRequest(method, "/"+bucket, strings.NewReader(body))
 	req = mux.SetURLVars(req, map[string]string{"bucket": bucket})
@@ -122,7 +123,7 @@ func TestBucketSubresourceWritesOnFilerFailureMidRequest(t *testing.T) {
 	})
 
 	t.Run("put bucket encryption", func(t *testing.T) {
-		code, body := writeSubresource(t, &fakeLookupFiler{entry: entry, txnErr: filerError},
+		code, body := writeSubresource(t, &fakeLookupFiler{entry: entry, updateErr: filerError},
 			http.MethodPut, bucket, testEncryptionBody,
 			func(s3a *S3ApiServer) http.HandlerFunc { return s3a.PutBucketEncryptionHandler })
 		if code != http.StatusInternalServerError || !strings.Contains(body, "InternalError") {
@@ -199,5 +200,30 @@ func TestPutBucketPolicyOnExistingBucket(t *testing.T) {
 
 	if code != http.StatusNoContent {
 		t.Fatalf("existing bucket policy put failed: %d %s, want 204", code, body)
+	}
+}
+
+// A bucket that is deleted while its CORS configuration changes is NoSuchBucket,
+// not InternalError.
+func TestBucketCorsWritesOnVanishedBucket(t *testing.T) {
+	const bucket = "vanished-cors-bucket"
+	for method, handler := range map[string]func(*S3ApiServer) http.HandlerFunc{
+		http.MethodPut:    func(s *S3ApiServer) http.HandlerFunc { return s.PutBucketCorsHandler },
+		http.MethodDelete: func(s *S3ApiServer) http.HandlerFunc { return s.DeleteBucketCorsHandler },
+	} {
+		t.Run(method, func(t *testing.T) {
+			s3a := newPutTestServer(t, startFakeFiler(t, &ambiguousPutFiler{
+				entries:       map[string]*filer_pb.Entry{"/buckets/" + bucket: {Name: bucket, IsDirectory: true}},
+				updateErr:     status.Error(codes.NotFound, "not found /buckets/"+bucket),
+				updateFailKey: "/buckets/" + bucket,
+			}))
+			s3a.iam = &IdentityAccessManagement{}
+			rec := httptest.NewRecorder()
+			handler(s3a)(rec, newBucketRequest(method, bucket, "cors",
+				`<CORSConfiguration><CORSRule><AllowedMethod>GET</AllowedMethod><AllowedOrigin>*</AllowedOrigin></CORSRule></CORSConfiguration>`))
+			if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "NoSuchBucket") {
+				t.Fatalf("status=%d body=%s, want 404 NoSuchBucket", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }

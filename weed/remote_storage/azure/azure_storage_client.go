@@ -21,6 +21,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
@@ -31,6 +32,7 @@ import (
 
 const (
 	defaultBlockSize       = 4 * 1024 * 1024
+	maxBlockSize           = 100 * 1024 * 1024 // an upload holds some of them in memory
 	defaultConcurrency     = 16
 	defaultReadConcurrency = 16
 
@@ -258,6 +260,29 @@ func (az *azureRemoteStorageClient) StatFile(loc *remote_pb.RemoteStorageLocatio
 	return remoteEntry, nil
 }
 
+// StoresKey lists with the key as prefix: the key itself sorts first.
+func (az *azureRemoteStorageClient) StoresKey(loc *remote_pb.RemoteStorageLocation) (bool, error) {
+	key := loc.Path[1:]
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultAzureOpTimeout)
+	defer cancel()
+	maxResults := int32(1)
+	pager := az.client.ServiceClient().NewContainerClient(loc.Bucket).NewListBlobsFlatPager(&container.ListBlobsFlatOptions{
+		Prefix:     &key,
+		MaxResults: &maxResults,
+	})
+	// a page may come back empty and still have a successor
+	for pager.More() {
+		resp, err := pager.NextPage(ctx)
+		if err != nil {
+			return false, fmt.Errorf("list azure %s%s: %w", loc.Bucket, loc.Path, err)
+		}
+		if items := resp.Segment.BlobItems; len(items) > 0 {
+			return items[0].Name != nil && *items[0].Name == key, nil
+		}
+	}
+	return false, nil
+}
+
 // blob properties report no Content-Encoding as nil; the remote entry records
 // that authoritatively as empty
 func remoteContentEncoding(encoding *string) *string {
@@ -472,8 +497,21 @@ func (az *azureRemoteStorageClient) RemoveDirectory(loc *remote_pb.RemoteStorage
 	return nil
 }
 
+// uploadBlockSize returns the size of the blocks of an upload, of which a blob
+// can have blockblob.MaxBlocks.
+func uploadBlockSize(fileSize uint64) (int64, error) {
+	if fileSize > blockblob.MaxBlocks*maxBlockSize {
+		return 0, fmt.Errorf("%w: %d bytes", remote_storage.ErrFileTooLarge, fileSize)
+	}
+	return max(defaultBlockSize, int64((fileSize+blockblob.MaxBlocks-1)/blockblob.MaxBlocks)), nil
+}
+
 func (az *azureRemoteStorageClient) WriteFile(loc *remote_pb.RemoteStorageLocation, entry *filer_pb.Entry, reader io.Reader) (remoteEntry *filer_pb.RemoteEntry, err error) {
 
+	blockSize, err := uploadBlockSize(filer.FileSize(entry))
+	if err != nil {
+		return nil, fmt.Errorf("azure upload to %s%s: %w", loc.Bucket, loc.Path, err)
+	}
 	key := loc.Path[1:]
 	blobClient := az.client.ServiceClient().NewContainerClient(loc.Bucket).NewBlockBlobClient(key)
 
@@ -488,7 +526,7 @@ func (az *azureRemoteStorageClient) WriteFile(loc *remote_pb.RemoteStorageLocati
 	}
 
 	_, err = blobClient.UploadStream(context.Background(), reader, &blockblob.UploadStreamOptions{
-		BlockSize:   defaultBlockSize,
+		BlockSize:   blockSize,
 		Concurrency: az.uploadConcurrency(),
 		HTTPHeaders: httpHeaders,
 		Metadata:    metadata,
@@ -694,6 +732,14 @@ func isEmptyContainer(containerClient *container.Client) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+func (az *azureRemoteStorageClient) IsBucketEmpty(name string) (bool, error) {
+	empty, err := isEmptyContainer(az.client.ServiceClient().NewContainerClient(name))
+	if bloberror.HasCode(err, bloberror.ContainerNotFound, bloberror.ContainerBeingDeleted) {
+		return true, nil
+	}
+	return empty, err
 }
 
 func (az *azureRemoteStorageClient) DeleteBucket(name string) (err error) {

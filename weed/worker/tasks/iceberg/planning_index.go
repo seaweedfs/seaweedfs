@@ -18,7 +18,7 @@ import (
 
 // planningIndexVersion goes up when the same table can get another answer than
 // before, so that one cached by an older version is computed again.
-const planningIndexVersion = 3
+const planningIndexVersion = 4
 
 type planningIndex struct {
 	Version           int                            `json:"version,omitempty"`
@@ -48,12 +48,13 @@ type tableMetadataEnvelope struct {
 	// Format is the catalog's own record of what the table is. A native Lance
 	// table has no Iceberg metadata at all, so without this the parse below
 	// fails and the table is skipped as if it were corrupt.
-	Format           string    `json:"format"`
-	MetadataVersion  int       `json:"metadataVersion"`
-	VersionToken     string    `json:"versionToken,omitempty"`
-	MetadataLocation string    `json:"metadataLocation,omitempty"`
-	CreatedAt        time.Time `json:"createdAt"`
-	Metadata         *struct {
+	Format            string    `json:"format"`
+	MetadataVersion   int       `json:"metadataVersion"`
+	VersionToken      string    `json:"versionToken,omitempty"`
+	MetadataLocation  string    `json:"metadataLocation,omitempty"`
+	WarehouseLocation string    `json:"warehouseLocation,omitempty"`
+	CreatedAt         time.Time `json:"createdAt"`
+	Metadata          *struct {
 		FullMetadata json.RawMessage `json:"fullMetadata,omitempty"`
 	} `json:"metadata,omitempty"`
 	PlanningIndex json.RawMessage `json:"planningIndex,omitempty"`
@@ -112,7 +113,7 @@ func parseTableMetadataEnvelope(metadataBytes []byte, bucketName, tablePath stri
 	}
 	var meta table.Metadata
 	if envelope.Metadata != nil && len(envelope.Metadata.FullMetadata) > 0 {
-		parsed, err := table.ParseMetadataBytes(envelope.Metadata.FullMetadata)
+		parsed, err := s3tables.ParseTableMetadata(envelope.Metadata.FullMetadata)
 		if err != nil {
 			return nil, fmt.Errorf("parse iceberg metadata: %w", err)
 		}
@@ -140,7 +141,7 @@ func parseTableMetadataEnvelope(metadataBytes []byte, bucketName, tablePath stri
 		VersionToken:     envelope.VersionToken,
 		MetadataLocation: envelope.MetadataLocation,
 		CreatedAt:        envelope.CreatedAt,
-		DataPath:         tableDataPath(bucketName, tablePath, envelope.MetadataLocation),
+		DataPath:         tableDataPath(bucketName, tablePath, envelope.MetadataLocation, envelope.WarehouseLocation),
 		PlanningIndex:    index,
 	}, nil
 }
@@ -150,10 +151,12 @@ func parseTableMetadataEnvelope(metadataBytes []byte, bucketName, tablePath stri
 // is the catalog path only for tables the catalog placed there itself: a client
 // creating a table through the REST catalog can be handed a location elsewhere
 // in the bucket, e.g. "ns/table-<uuid>" when the catalog path was occupied.
-// Locations outside the table's own bucket fall back to the catalog path.
-func tableDataPath(bucketName, tablePath, metadataLocation string) string {
-	dataDir := s3tables.TableDataDirFromMetadataLocation(metadataLocation)
-	if rel, ok := cutPathPrefix(dataDir, path.Join(s3tables.TablesPath, bucketName)); ok && rel != "" {
+// Without a metadata location inside the table's own bucket it is the warehouse
+// location, as for the catalog, and the catalog path only when there is none.
+func tableDataPath(bucketName, tablePath, metadataLocation, warehouseLocation string) string {
+	bucketPath := s3tables.GetTableBucketPath(bucketName)
+	root := s3tables.CatalogRecordRoot(bucketName, path.Join(bucketPath, tablePath), s3tables.FormatIceberg, metadataLocation, warehouseLocation)
+	if rel, ok := cutPathPrefix(root, bucketPath); ok && rel != "" {
 		return rel
 	}
 	return tablePath
@@ -211,6 +214,9 @@ func compactionPlanningConfigHash(config Config) string {
 	if config.CompactFullBins {
 		hash += "|fullbins"
 	}
+	if config.SpatialClustering {
+		hash += fmt.Sprintf("|tier=%d|tiercap=%d", spatialTierMinFiles, spatialTierMaxInputBytes)
+	}
 	return hash
 }
 
@@ -244,7 +250,7 @@ func mergePlanningIndexSections(index, existing *planningIndex) *planningIndex {
 func buildPlanningIndexFromManifests(
 	ctx context.Context,
 	filerClient filer_pb.SeaweedFilerClient,
-	bucketName, dataPath string,
+	bucketName, tablePath, dataPath string,
 	meta table.Metadata,
 	config Config,
 	ops []string,
@@ -265,7 +271,7 @@ func buildPlanningIndexFromManifests(
 	}
 
 	if operationRequested(ops, "compact") {
-		eligible, release, err := compactionEligibility(ctx, filerClient, bucketName, dataPath, manifests, config, meta, predicate)
+		eligible, release, err := compactionEligibility(ctx, filerClient, bucketName, tablePath, dataPath, manifests, config, meta, predicate)
 		if err != nil {
 			return nil, err
 		}
@@ -355,5 +361,29 @@ func persistPlanningIndex(
 	if err != nil {
 		return fmt.Errorf("update table entry: %w", err)
 	}
+	return nil
+}
+
+// dropCachedCompactionPlan takes the cached compaction answer out of a table's catalog entry, so the next detection plans
+// again although the table has not changed.
+func dropCachedCompactionPlan(entry *filer_pb.Entry) error {
+	raw := entry.Extended[s3tables.ExtendedKeyMetadata]
+	var internalMeta, index map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &internalMeta); err != nil {
+		return fmt.Errorf("unmarshal metadata xattr: %w", err)
+	}
+	if json.Unmarshal(internalMeta["planningIndex"], &index) != nil || index["compaction"] == nil {
+		return nil
+	}
+	delete(index, "compaction")
+	indexJSON, err := json.Marshal(index)
+	if err != nil {
+		return fmt.Errorf("marshal planning index: %w", err)
+	}
+	internalMeta["planningIndex"] = indexJSON
+	if raw, err = json.Marshal(internalMeta); err != nil {
+		return fmt.Errorf("marshal updated metadata xattr: %w", err)
+	}
+	entry.Extended[s3tables.ExtendedKeyMetadata] = raw
 	return nil
 }

@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/admin/dash"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 )
@@ -140,6 +142,23 @@ func TestValidatePolicy(t *testing.T) {
 				t.Fatalf("expected status %d, got %d (body: %s)", tt.wantStatus, w.Code, w.Body.String())
 			}
 		})
+	}
+}
+
+// A policy that the gateways do not load is not stored either.
+func TestPolicyHandlersRefuseUnsupportedVersion(t *testing.T) {
+	handlers := &PolicyHandlers{adminServer: &dash.AdminServer{}}
+	for name, handler := range map[string]http.HandlerFunc{
+		"create":   handlers.CreatePolicy,
+		"update":   handlers.UpdatePolicy,
+		"validate": handlers.ValidatePolicy,
+	} {
+		body := `{"name":"p","document":{"Version":"2008-10-17","Statement":[{"Effect":"Deny","Action":"s3:*","Resource":"*"}]}}`
+		w := httptest.NewRecorder()
+		handler(w, mux.SetURLVars(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)), map[string]string{"name": "p"}))
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "unsupported policy version") {
+			t.Errorf("%s: got %d %s", name, w.Code, w.Body.String())
+		}
 	}
 }
 

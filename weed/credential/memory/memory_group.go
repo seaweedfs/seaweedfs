@@ -6,6 +6,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"google.golang.org/protobuf/proto"
 )
 
 // cloneGroup creates a deep copy of an iam_pb.Group.
@@ -13,19 +14,7 @@ func cloneGroup(g *iam_pb.Group) *iam_pb.Group {
 	if g == nil {
 		return nil
 	}
-	clone := &iam_pb.Group{
-		Name:     g.Name,
-		Disabled: g.Disabled,
-	}
-	if g.Members != nil {
-		clone.Members = make([]string, len(g.Members))
-		copy(clone.Members, g.Members)
-	}
-	if g.PolicyNames != nil {
-		clone.PolicyNames = make([]string, len(g.PolicyNames))
-		copy(clone.PolicyNames, g.PolicyNames)
-	}
-	return clone
+	return proto.Clone(g).(*iam_pb.Group)
 }
 
 func (store *MemoryStore) CreateGroup(ctx context.Context, group *iam_pb.Group) error {

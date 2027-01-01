@@ -37,6 +37,9 @@ func RunsPerFilerGroup(name string, args []string) bool {
 		}
 		return findMissing
 	}
+	if name == "fs.group.rename" {
+		return false // it would give all groups the same name
+	}
 	for _, prefix := range []string{"fs.", "s3.", "s3tables.", "mq.", "remote."} {
 		if strings.HasPrefix(name, prefix) {
 			return true
@@ -167,24 +170,28 @@ func (ce *CommandEnv) filerGroupEnvs(ctx context.Context) ([]*CommandEnv, error)
 	return envs, nil
 }
 
-// otherStoreEnvs returns an environment for every filer whose store none of envs,
-// one per filer group, reads. The filers of a group that have a store each copy
-// all entries from one another, except their own metadata logs. The collections
-// that the filers are set to keep those logs in are returned too.
-func (ce *CommandEnv) otherStoreEnvs(ctx context.Context, envs []*CommandEnv) (others []*CommandEnv, logCollections map[string]bool, err error) {
+// otherFilerEnvs returns an environment for every filer that is not in envs, which
+// has one of each filer group. The filers of a group have the same entries, except
+// for their own metadata logs if they do not share the store of these. The
+// collections that the filers are set to keep those logs in are returned too.
+func (ce *CommandEnv) otherFilerEnvs(ctx context.Context, envs []*CommandEnv) (others []*CommandEnv, logCollections map[string]bool, err error) {
 	nodes, err := ce.listAllFilers(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	type store struct {
-		filerGroup string
-		signature  int32
-	}
-	seen := make(map[store]bool)
-	logCollections = make(map[string]bool)
 	groupEnvs := make(map[string]*CommandEnv)
-	add := func(env *CommandEnv) (isNew bool, err error) {
-		err = env.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	for _, env := range envs {
+		groupEnvs[env.FilerGroup()] = env
+	}
+	for _, node := range nodes {
+		groupEnv, found := groupEnvs[node.FilerGroup]
+		if found && pb.ServerAddress(node.Address) != groupEnv.FilerAddress() {
+			others = append(others, ce.ForFilerGroup(node.FilerGroup, pb.ServerAddress(node.Address)))
+		}
+	}
+	logCollections = make(map[string]bool)
+	for _, env := range slices.Concat(envs, others) {
+		err := env.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 			resp, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 			if err != nil {
 				return err
@@ -195,31 +202,10 @@ func (ce *CommandEnv) otherStoreEnvs(ctx context.Context, envs []*CommandEnv) (o
 			if resp.MetaLogCollection != "" {
 				logCollections[resp.MetaLogCollection] = true
 			}
-			key := store{env.FilerGroup(), resp.Signature}
-			isNew, seen[key] = !seen[key], true
 			return nil
 		})
 		if err != nil {
-			err = fmt.Errorf("filer %s of filer group %q: %w", env.FilerAddress(), env.FilerGroup(), err)
-		}
-		return
-	}
-	for _, env := range envs {
-		groupEnvs[env.FilerGroup()] = env
-		if _, err := add(env); err != nil {
-			return nil, nil, err
-		}
-	}
-	for _, node := range nodes {
-		groupEnv, found := groupEnvs[node.FilerGroup]
-		if !found || pb.ServerAddress(node.Address) == groupEnv.FilerAddress() {
-			continue
-		}
-		env := ce.ForFilerGroup(node.FilerGroup, pb.ServerAddress(node.Address))
-		if isNew, err := add(env); err != nil {
-			return nil, nil, err
-		} else if isNew {
-			others = append(others, env)
+			return nil, nil, fmt.Errorf("filer %s of filer group %q: %w", env.FilerAddress(), env.FilerGroup(), err)
 		}
 	}
 	return others, logCollections, nil
@@ -231,20 +217,29 @@ func filerGroupsHint(nodes []*master_pb.ListClusterNodesResponse_ClusterNode) st
 	const most = 10
 	var names []string
 	for _, node := range nodes {
-		if node.FilerGroup != "" {
-			names = append(names, node.FilerGroup)
-		}
+		names = append(names, node.FilerGroup)
 	}
 	slices.Sort(names)
 	names = slices.Compact(names)
 	if len(names) == 0 {
 		return ""
 	}
+	defaultGroup := names[0] == ""
+	if defaultGroup {
+		names = names[1:]
+	}
+	if len(names) == 0 {
+		return "; start the shell without -filerGroup to use the default group"
+	}
 	more := ""
 	if len(names) > most {
 		names, more = names[:most], fmt.Sprintf(" and %d more", len(names)-most)
 	}
-	return fmt.Sprintf("; start the shell with -filerGroup to use one of %s%s", strings.Join(names, ", "), more)
+	hint := fmt.Sprintf("; start the shell with -filerGroup to use one of %s%s", strings.Join(names, ", "), more)
+	if defaultGroup {
+		hint += ", or without it to use the default group"
+	}
+	return hint
 }
 
 // missingFilerGroup tells whether a collection is named after a filer group that

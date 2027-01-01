@@ -247,6 +247,9 @@ func (vs *VolumeServer) setCurrentMaster(master pb.ServerAddress) {
 }
 
 func (vs *VolumeServer) checkWithMaster() (err error) {
+	if len(vs.SeedMasterNodes) == 0 {
+		return nil // heartbeat warns about it
+	}
 	for {
 		for _, master := range vs.SeedMasterNodes {
 			err = operation.WithMasterServerClient(context.Background(), false, master, vs.grpcDialOption, func(masterClient master_pb.SeaweedClient) error {

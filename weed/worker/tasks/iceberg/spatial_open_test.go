@@ -2,6 +2,7 @@ package iceberg
 
 import (
 	"context"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -213,7 +214,7 @@ func filesByDay(t *testing.T, client filer_pb.SeaweedFilerClient, setup tableSet
 			t.Fatalf("%s: partition %v has no day", df.FilePath(), df.Partition())
 		}
 		all[int32(n)]++
-		if strings.Contains(df.FilePath(), "/compact-") {
+		if isCompacted(path.Base(df.FilePath())) {
 			compacted[int32(n)]++
 		}
 	}
@@ -281,7 +282,7 @@ func TestPlanningIndexHoldsTodayAndRecordsTheRelease(t *testing.T) {
 			}
 			config := spatialHoldConfig(true)
 			config.TargetFileSizeBytes, config.MinInputFiles = 256<<20, 2
-			idx, err := buildPlanningIndexFromManifests(ctx, client, setup.BucketName, state.DataPath, state.Metadata, config, []string{"compact"}, manifests, nil)
+			idx, err := buildPlanningIndexFromManifests(ctx, client, setup.BucketName, setup.tablePath(), state.DataPath, state.Metadata, config, []string{"compact"}, manifests, nil)
 			if err != nil || idx == nil || idx.Compaction == nil {
 				t.Fatalf("index %+v, err %v", idx, err)
 			}
@@ -294,7 +295,7 @@ func TestPlanningIndexHoldsTodayAndRecordsTheRelease(t *testing.T) {
 			}
 			// control: with the hold off, today is eligible and nothing is held
 			config.SpatialHoldOpenPartitions = false
-			idx, err = buildPlanningIndexFromManifests(ctx, client, setup.BucketName, state.DataPath, state.Metadata, config, []string{"compact"}, manifests, nil)
+			idx, err = buildPlanningIndexFromManifests(ctx, client, setup.BucketName, setup.tablePath(), state.DataPath, state.Metadata, config, []string{"compact"}, manifests, nil)
 			if err != nil || !idx.Compaction.Eligible || idx.Compaction.RecheckAfterMs != 0 {
 				t.Errorf("hold off: index %+v, err %v", idx.Compaction, err)
 			}

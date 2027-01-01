@@ -253,6 +253,11 @@ type WalShipper struct {
 	mode   WalShipperMode
 	cursor uint64 // last-emitted LSN (or fromLSN if no emit yet in session)
 
+	// The debt that the timer watches: the cursor of the last tick, and how
+	// many ticks found that cursor below the head.
+	debtAt    uint64
+	debtTicks int
+
 	// Session state — present iff StartSession was called and
 	// EndSession has not run yet. EndSession sets sessionActive=false
 	// and transitions mode to Realtime (NOT Idle). ModeIdle is the
@@ -290,10 +295,10 @@ type WalShipper struct {
 
 	// C2 §6.8 #4 self-driving drain. timerLoop runs as a background
 	// goroutine for the shipper's lifetime; on each `IdleSleep` tick
-	// it wakes and (under shipMu) checks `cursor < head`. If true,
-	// runs one ScanLBAs emit cycle from cursor — pushing backlog
-	// without depending on NotifyAppend arrivals (forbids
-	// primary-idle starvation).
+	// it wakes and (under shipMu) checks `cursor < head`. If that debt
+	// has stood for debtTicksToScan ticks, runs one ScanLBAs emit cycle
+	// from cursor — pushing backlog without depending on NotifyAppend
+	// arrivals (forbids primary-idle starvation).
 	//
 	// nudgeCh is a 1-deep buffered signal: NotifyAppend in Realtime
 	// with `cursor < head` (debt detected) sends a non-blocking nudge
@@ -365,10 +370,10 @@ func (s *WalShipper) Stop() {
 	<-s.timerDone
 }
 
-// timerLoop is the C2 self-driving drain goroutine. On every
-// IdleSleep tick, OR when nudged by NotifyAppend, it attempts one
-// ScanLBAs cycle if `cursor < head` and a session is active or
-// shipper is in Backlog mode.
+// timerLoop is the C2 self-driving drain goroutine. It attempts one
+// ScanLBAs cycle for a debt (`cursor < head`) that no other sender has
+// reduced for debtTicksToScan IdleSleep ticks, OR when nudged by
+// NotifyAppend.
 //
 // §6.8 #4 normative: "MUST implement a periodic ShipOpportunity
 // (timer or shipper-internal loop equivalent) that attempts
@@ -385,7 +390,7 @@ func (s *WalShipper) timerLoop() {
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
-			s.drainOpportunity()
+			s.tick()
 		case <-s.nudgeCh:
 			s.drainOpportunity()
 		}
@@ -408,7 +413,11 @@ type driveInput struct {
 
 // drive is the §6.3 normative single-dispatch entry. It implements:
 //
-//	CASE A — debt (cursor < head):
+//	NEXT ENTRY — in Realtime, input.lsn == cursor+1: emit the input
+//	  directly, also when the store holds later entries. Their own
+//	  calls bring them. An input at or below the cursor was sent.
+//
+//	CASE A — debt (cursor < head) that the input is not the start of:
 //	  Substrate is canonical. Scan from cursor, emit each entry,
 //	  advance cursor; loop until cursor == head OR scan exits with
 //	  no progress. Per §13 alignment, this is the BACKLOG-DRAIN
@@ -489,18 +498,22 @@ func (s *WalShipper) driveLocked(in driveInput) error {
 
 	head := s.head.Head()
 
-	// FAST-PATH tail emit: input arrived for exactly the next LSN
-	// AND substrate has nothing beyond it. "The debt is exactly the
-	// input" — no queue jumping, input bytes are canonical (caller
-	// already persisted to substrate; bytes equal). Preserves
-	// EmitKindLive on the steady-state ship hot path so wire
-	// observability tags Realtime tail emits as Live.
+	// FAST-PATH emit: input arrived for exactly the next LSN — no
+	// queue jumping, input bytes are canonical (caller already
+	// persisted to substrate; bytes equal). Preserves EmitKindLive on
+	// the steady-state ship hot path so wire observability tags
+	// Realtime tail emits as Live.
+	//
+	// With several writes in flight the store holds later entries
+	// already. Each comes with its own call, in LSN order, so the log is
+	// not read for them: a scan starts at the retained tail, whatever
+	// the cursor. In Backlog the drain owns the order, so there the
+	// input must be the entire debt.
 	//
 	// This is NOT a §6.3 violation. §6.3 forbids using input to fill
 	// a GAP (input.lsn > cursor+1, missing intermediate LSNs). Here
-	// input.lsn == cursor+1 AND head == input.lsn, so there is no
-	// gap — input IS the entire next-step debt.
-	if in.has && in.lsn == s.cursor+1 && head <= in.lsn {
+	// input.lsn == cursor+1, so there is no gap.
+	if in.has && in.lsn == s.cursor+1 && (head <= in.lsn || s.mode == ModeRealtime) {
 		sent, err := s.emitTracked(EmitKindLive, in.lba, in.lsn, in.data)
 		if err != nil || !sent {
 			return err
@@ -511,11 +524,18 @@ func (s *WalShipper) driveLocked(in driveInput) error {
 		return nil
 	}
 
+	// Sent already. A debt above it is the later calls', the drain's or the
+	// timer's.
+	if in.has && in.lsn <= s.cursor {
+		return nil
+	}
+
 	// CASE A — debt-first substrate fill. Reaches here when there's
-	// a gap larger than input alone can fill, OR substrate is ahead
-	// of input. Loops internally until cursor catches head OR scan
-	// terminates. Even invoked from NotifyAppend, this is BACKLOG-
-	// CLASS work (consensus §13 alignment): the wire kind tag is
+	// a gap below the input, OR in Backlog when substrate is ahead
+	// of input, OR without an input (the timer, a nudge). Loops
+	// internally until cursor catches head OR scan terminates. Even
+	// invoked from NotifyAppend, this is BACKLOG-CLASS work
+	// (consensus §13 alignment): the wire kind tag is
 	// EmitKindBacklog because we're filling debt from substrate.
 	held, err := s.driveCaseADebtFillLocked(math.MaxUint64)
 	if err != nil {
@@ -664,6 +684,28 @@ func (s *WalShipper) sentLocked(lsn, last uint64) bool {
 // dispatch.
 func (s *WalShipper) drainOpportunity() {
 	_ = s.drive(driveInput{has: false})
+}
+
+// debtTicksToScan is how many ticks in a row must find the same debt before
+// the timer reads the log for it. A live write can wait in its peer's queue
+// behind a durability round, and is then sent from memory.
+const debtTicksToScan = 8
+
+// tick is the timer's opportunity.
+func (s *WalShipper) tick() {
+	s.shipMu.Lock()
+	defer s.shipMu.Unlock()
+	if s.cursor != s.debtAt {
+		s.debtAt, s.debtTicks = s.cursor, 0
+	}
+	if s.cursor >= s.head.Head() {
+		return
+	}
+	if s.debtTicks++; s.debtTicks < debtTicksToScan {
+		return
+	}
+	s.debtTicks = 0
+	_ = s.driveLocked(driveInput{has: false})
 }
 
 // errStopScan is the sentinel returned from ScanLBAs callbacks to
@@ -887,7 +929,9 @@ func (s *WalShipper) endSessionWithHandoff(handoff func()) {
 //
 // Behavior contract (§6.3):
 //
-//   - cursor < head (debt): drive runs CASE A first — substrate
+//   - lsn == cursor+1 in Realtime: the input is sent, whatever the
+//     substrate holds above it. lsn <= cursor: skipped.
+//   - cursor < head (debt) otherwise: drive runs CASE A first — substrate
 //     canonical, scan-and-emit until caught up. The input bytes
 //     are NOT used to fill any LSN gap (§6.9 NEGATIVE-EQUITY ban).
 //     If, after CASE A, input.lsn <= new cursor → idempotent skip

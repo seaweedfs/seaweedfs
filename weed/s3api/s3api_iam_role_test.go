@@ -7,16 +7,25 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/service/iam"
 	iamlib "github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 const spiffeTrustPolicy = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow",` +
@@ -48,6 +57,8 @@ func newRoleTestAPI(t *testing.T) (*EmbeddedIamApiForTest, *integration.IAMManag
 		Action:   policy_engine.NewStringOrStringSlice("s3:GetObject"),
 		Resource: policy_engine.NewStringOrStringSlicePtr("arn:aws:s3:::bucket/*"),
 	}}}
+	// The first load of the configuration replaces what is in the store with mockConfig.
+	require.NoError(t, api.GetS3ApiConfiguration(&iam_pb.S3ApiConfiguration{}))
 	require.NoError(t, api.credentialManager.CreatePolicy(context.Background(), "read-bucket", doc))
 	return api, mgr
 }
@@ -239,7 +250,18 @@ func TestRoleActionsRefuseWhatTheyCannotHonour(t *testing.T) {
 		{"malformed trust policy", map[string]string{"Action": actionCreateRole, "RoleName": "b", "AssumeRolePolicyDocument": "{"}, iam.ErrCodeMalformedPolicyDocumentException},
 		{"trust policy with a misspelt condition", map[string]string{"Action": actionCreateRole, "RoleName": "b", "AssumeRolePolicyDocument": strings.Replace(spiffeTrustPolicy, `"Condition"`, `"Conditions"`, 1)}, iam.ErrCodeMalformedPolicyDocumentException},
 		{"path", map[string]string{"Action": actionCreateRole, "RoleName": "b", "Path": "/team/", "AssumeRolePolicyDocument": spiffeTrustPolicy}, iam.ErrCodeInvalidInputException},
-		{"tags", map[string]string{"Action": actionCreateRole, "RoleName": "b", "Tags.member.1.Key": "k", "Tags.member.1.Value": "v", "AssumeRolePolicyDocument": spiffeTrustPolicy}, iam.ErrCodeInvalidInputException},
+		{"tag without a key", map[string]string{"Action": actionCreateRole, "RoleName": "b", "Tags.member.1.Value": "v", "AssumeRolePolicyDocument": spiffeTrustPolicy}, iam.ErrCodeInvalidInputException},
+		{"tag key twice", map[string]string{"Action": actionTagRole, "RoleName": "app", "Tags.member.1.Key": "k", "Tags.member.2.Key": "k"}, iam.ErrCodeInvalidInputException},
+		{"no tag to add", map[string]string{"Action": actionTagRole, "RoleName": "app"}, iam.ErrCodeInvalidInputException},
+		{"no tag to remove", map[string]string{"Action": actionUntagRole, "RoleName": "app"}, iam.ErrCodeInvalidInputException},
+		{"tag for a missing role", map[string]string{"Action": actionTagRole, "RoleName": "nope", "Tags.member.1.Key": "k"}, iam.ErrCodeNoSuchEntityException},
+		{"untag a missing role", map[string]string{"Action": actionUntagRole, "RoleName": "nope", "TagKeys.member.1": "k"}, iam.ErrCodeNoSuchEntityException},
+		{"tags of a missing role", map[string]string{"Action": actionListRoleTags, "RoleName": "nope"}, iam.ErrCodeNoSuchEntityException},
+		{"new session out of bounds", map[string]string{"Action": actionUpdateRole, "RoleName": "app", "MaxSessionDuration": "43201"}, iam.ErrCodeInvalidInputException},
+		{"new session of no time", map[string]string{"Action": actionUpdateRole, "RoleName": "app", "MaxSessionDuration": "0"}, iam.ErrCodeInvalidInputException},
+		{"long description", map[string]string{"Action": actionUpdateRole, "RoleName": "app", "Description": strings.Repeat("é", MaxDescriptionLength+1)}, "ValidationError"},
+		{"no new description", map[string]string{"Action": actionUpdateRoleDescription, "RoleName": "app"}, iam.ErrCodeInvalidInputException},
+		{"update a missing role", map[string]string{"Action": actionUpdateRole, "RoleName": "nope", "Description": "d"}, iam.ErrCodeNoSuchEntityException},
 		{"session out of bounds", map[string]string{"Action": actionCreateRole, "RoleName": "b", "MaxSessionDuration": "60", "AssumeRolePolicyDocument": spiffeTrustPolicy}, iam.ErrCodeInvalidInputException},
 		{"attach missing policy", map[string]string{"Action": actionAttachRolePolicy, "RoleName": "app", "PolicyArn": "arn:aws:iam:::policy/nope"}, iam.ErrCodeNoSuchEntityException},
 		{"detach unattached", map[string]string{"Action": actionDetachRolePolicy, "RoleName": "app", "PolicyArn": "arn:aws:iam:::policy/read-bucket"}, iam.ErrCodeNoSuchEntityException},
@@ -284,6 +306,10 @@ func TestConfigFileRolesAreUnmodifiable(t *testing.T) {
 		{"Action": actionDetachRolePolicy, "RoleName": "from-file", "PolicyArn": "arn:aws:iam:::policy/read-bucket"},
 		{"Action": actionPutRolePolicy, "RoleName": "from-file", "PolicyName": "p", "PolicyDocument": readBucketDocument},
 		{"Action": actionDeleteRolePolicy, "RoleName": "from-file", "PolicyName": "p"},
+		{"Action": actionUpdateRole, "RoleName": "from-file", "Description": "d"},
+		{"Action": actionUpdateRoleDescription, "RoleName": "from-file", "Description": "d"},
+		{"Action": actionTagRole, "RoleName": "from-file", "Tags.member.1.Key": "k"},
+		{"Action": actionUntagRole, "RoleName": "from-file", "TagKeys.member.1": "k"},
 	} {
 		t.Run(params["Action"], func(t *testing.T) {
 			_, iamErr := roleAction(t, api, params)
@@ -302,11 +328,11 @@ func TestReadOnlyAllowsRoleReadsAndDeniesMutations(t *testing.T) {
 	require.Nil(t, iamErr)
 	api.readOnly = true
 
-	for _, action := range []string{actionGetRole, actionListRoles, actionListAttachedRolePolicies, actionListRolePolicies, actionGetRolePolicy, actionListInstanceProfilesForRole} {
+	for _, action := range []string{actionGetRole, actionListRoles, actionListAttachedRolePolicies, actionListRolePolicies, actionGetRolePolicy, actionListRoleTags, actionListInstanceProfilesForRole} {
 		_, iamErr := roleAction(t, api, map[string]string{"Action": action, "RoleName": "app", "PolicyName": "p"})
 		assert.Nil(t, iamErr, "%s must be allowed in read-only mode", action)
 	}
-	for _, action := range []string{actionCreateRole, actionDeleteRole, actionUpdateAssumeRolePolicy, actionAttachRolePolicy, actionDetachRolePolicy, actionPutRolePolicy, actionDeleteRolePolicy} {
+	for _, action := range []string{actionCreateRole, actionDeleteRole, actionUpdateAssumeRolePolicy, actionAttachRolePolicy, actionDetachRolePolicy, actionPutRolePolicy, actionDeleteRolePolicy, actionUpdateRole, actionUpdateRoleDescription, actionTagRole, actionUntagRole} {
 		_, iamErr := roleAction(t, api, map[string]string{"Action": action, "RoleName": "app", "PolicyName": "p", "PolicyDocument": readBucketDocument})
 		requireIamCode(t, iamErr, "AccessDenied")
 	}
@@ -341,13 +367,6 @@ func TestRoleActionsTreatAnUnreadableStoreAsAFailureNotAnAbsence(t *testing.T) {
 // refused, as for users and groups.
 func TestDeletePolicyAttachedToARoleIsAConflict(t *testing.T) {
 	api, _ := newRoleTestAPI(t)
-	// The test API replaces the credential store with mockConfig on the first
-	// action that loads the configuration, so the policy has to be declared
-	// there too.
-	api.mockConfig.Policies = append(api.mockConfig.Policies, &iam_pb.Policy{
-		Name:    "read-bucket",
-		Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"]}]}`,
-	})
 	_, iamErr := roleAction(t, api, map[string]string{"Action": actionCreateRole, "RoleName": "app", "AssumeRolePolicyDocument": spiffeTrustPolicy})
 	require.Nil(t, iamErr)
 	_, iamErr = roleAction(t, api, map[string]string{"Action": actionAttachRolePolicy, "RoleName": "app", "PolicyArn": "arn:aws:iam:::policy/read-bucket"})
@@ -465,15 +484,100 @@ func TestRoleWithoutACreationTimeOmitsCreateDate(t *testing.T) {
 	assert.NotContains(t, string(out), "CreateDate")
 }
 
-// Roles take no tags, so any tag parameter is refused rather than dropped.
-func TestCreateRoleRefusesEveryTagParameter(t *testing.T) {
-	api, _ := newRoleTestAPI(t)
-	for _, key := range []string{"Tags.member.1.Key", "Tags.member.2.Key", "Tags.member.1.Value"} {
-		_, iamErr := roleAction(t, api, map[string]string{
-			"Action": actionCreateRole, "RoleName": "app", "AssumeRolePolicyDocument": spiffeTrustPolicy, key: "x",
-		})
-		requireIamCode(t, iamErr, iam.ErrCodeInvalidInputException)
+// Terraform creates a role with its tags, and changes them with TagRole and UntagRole.
+func TestRoleTags(t *testing.T) {
+	api, mgr := newRoleTestAPI(t)
+	do := func(action string, params ...string) iamlib.RequestIDSetter {
+		t.Helper()
+		values := map[string]string{"Action": action, "RoleName": "app"}
+		for i := 0; i < len(params); i += 2 {
+			values[params[i]] = params[i+1]
+		}
+		resp, iamErr := roleAction(t, api, values)
+		require.Nil(t, iamErr, "%s", action)
+		return resp
 	}
+	tag := func(key, value string) *iamlib.IAMTag { return &iamlib.IAMTag{Key: key, Value: value} }
+	// The list is sorted by key. GetRole has the order in which the tags were added.
+	expect := func(tags ...*iamlib.IAMTag) {
+		t.Helper()
+		assert.EqualValues(t, tags, do(actionGetRole).(*iamlib.GetRoleResponse).GetRoleResult.Role.Tags)
+		slices.SortFunc(tags, func(a, b *iamlib.IAMTag) int { return strings.Compare(a.Key, b.Key) })
+		assert.Equal(t, tags, do(actionListRoleTags).(*iamlib.ListRoleTagsResponse).ListRoleTagsResult.Tags)
+	}
+
+	created := do(actionCreateRole, "AssumeRolePolicyDocument", spiffeTrustPolicy,
+		"Tags.member.1.Key", "team", "Tags.member.1.Value", "a b", "Tags.member.2.Key", "env", "Tags.member.2.Value", "")
+	assert.Equal(t, iamlib.IAMTags{tag("team", "a b"), tag("env", "")}, created.(*iamlib.CreateRoleResponse).CreateRoleResult.Role.Tags)
+	expect(tag("team", "a b"), tag("env", ""))
+
+	do(actionTagRole, "Tags.member.1.Key", "env", "Tags.member.1.Value", "prod", "Tags.member.2.Key", "owner", "Tags.member.2.Value", "x")
+	do(actionUpdateAssumeRolePolicy, "PolicyDocument", spiffeTrustPolicy)
+	expect(tag("team", "a b"), tag("env", "prod"), tag("owner", "x"))
+
+	do(actionUntagRole, "TagKeys.member.1", "team", "TagKeys.member.2", "not there")
+	expect(tag("env", "prod"), tag("owner", "x"))
+
+	// As in AWS, a list of roles has no tags, and a list of no tags is empty.
+	answer := func(action string) string {
+		t.Helper()
+		text, err := xml.Marshal(do(action))
+		require.NoError(t, err)
+		return string(text)
+	}
+	assert.NotContains(t, answer(actionListRoles), "<Tags>")
+	do(actionUntagRole, "TagKeys.member.1", "env", "TagKeys.member.2", "owner")
+	assert.NotContains(t, answer(actionGetRole), "<Tags>")
+	assert.Contains(t, answer(actionListRoleTags), "<Tags></Tags>")
+	do(actionTagRole, "Tags.member.1.Key", "env", "Tags.member.1.Value", "prod", "Tags.member.2.Key", "owner", "Tags.member.2.Value", "x")
+
+	// The limit counts the tags of the role, not those of the request.
+	for i := range MaxTagsPerRole - 2 {
+		do(actionTagRole, "Tags.member.1.Key", fmt.Sprintf("key%d", i), "Tags.member.1.Value", "v")
+	}
+	_, iamErr := roleAction(t, api, map[string]string{"Action": actionTagRole, "RoleName": "app", "Tags.member.1.Key": "one more", "Tags.member.1.Value": "v"})
+	requireIamCode(t, iamErr, iam.ErrCodeLimitExceededException)
+	do(actionTagRole, "Tags.member.1.Key", "env", "Tags.member.1.Value", "test")
+	role, err := mgr.GetRole(context.Background(), "app")
+	require.NoError(t, err)
+	assert.Len(t, role.Tags, MaxTagsPerRole)
+}
+
+// What a request for a change does not name stays, as in AWS.
+func TestUpdateRole(t *testing.T) {
+	api, mgr := newRoleTestAPI(t)
+	do := func(params map[string]string) iamlib.RequestIDSetter {
+		t.Helper()
+		params["RoleName"] = "app"
+		resp, iamErr := roleAction(t, api, params)
+		require.Nil(t, iamErr, "%v", params)
+		return resp
+	}
+	expect := func(description string, seconds int64) {
+		t.Helper()
+		role := do(map[string]string{"Action": actionGetRole}).(*iamlib.GetRoleResponse).GetRoleResult.Role
+		assert.Equal(t, description, role.Description)
+		assert.Equal(t, seconds, role.MaxSessionDuration)
+		assert.Equal(t, iamlib.IAMTags{{Key: "team", Value: "a"}}, role.Tags)
+	}
+	do(map[string]string{"Action": actionCreateRole, "AssumeRolePolicyDocument": spiffeTrustPolicy, "Description": "first", "MaxSessionDuration": "7200", "Tags.member.1.Key": "team", "Tags.member.1.Value": "a"})
+	before, err := mgr.GetRole(context.Background(), "app")
+	require.NoError(t, err)
+
+	do(map[string]string{"Action": actionUpdateRole, "Description": "second"})
+	expect("second", 7200)
+	do(map[string]string{"Action": actionUpdateRole, "MaxSessionDuration": "3600"})
+	expect("second", 3600)
+	updated := do(map[string]string{"Action": actionUpdateRoleDescription, "Description": "third", "MaxSessionDuration": "7200"})
+	assert.Equal(t, "third", updated.(*iamlib.UpdateRoleDescriptionResponse).UpdateRoleDescriptionResult.Role.Description)
+	expect("third", 3600)
+	do(map[string]string{"Action": actionUpdateRole, "Description": ""})
+	expect("", 3600)
+
+	after, err := mgr.GetRole(context.Background(), "app")
+	require.NoError(t, err)
+	assert.Equal(t, before.RoleId, after.RoleId, "the sessions of the role go on")
+	assert.Equal(t, before.TrustPolicy, after.TrustPolicy)
 }
 
 // unwritableRoleStore fails every write the way an unreachable filer does.
@@ -595,6 +699,66 @@ func TestRoleChangesAreWatchedInTheRoleStoresDirectory(t *testing.T) {
 	require.NoError(t, err)
 	mgr.SetRoleStore(store)
 	assert.Equal(t, "/custom/roles", s3a.roleStoreDir())
+	s3a.option = &S3ApiServerOption{BucketsPath: "/buckets"}
+	assert.Contains(t, s3a.watchedDirectories(), "/custom/roles")
+}
+
+// A provider that another server deletes is not trusted any more, in whichever directory
+// the store keeps its providers.
+func TestOIDCProviderChangesAreWatchedInTheStoresDirectory(t *testing.T) {
+	const issuer = "https://idp.example.com"
+	ctx := context.Background()
+	for name, tc := range map[string]struct{ basePath, dir string }{
+		"default directory": {"", oidcProvidersDir},
+		"own directory":     {"/custom/idp", "/custom/idp"},
+		"trailing slashes":  {"/custom/idp//", "/custom/idp"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, port, _ := strings.Cut(s3tablestest.Start(t).Address, ":")
+			address := pb.ServerAddress("127.0.0.1:1." + port)
+			pb.InvalidateGrpcConnection(address.ToGrpcAddress())
+			// The stores use the connection that the server has to its filer.
+			insecureOption := grpc.WithTransportCredentials(insecure.NewCredentials())
+			require.NoError(t, pb.WithGrpcFilerClient(false, 0, address, insecureOption, nil, func(filer_pb.SeaweedFilerClient) error { return nil }))
+			filerAddress := func() string { return string(address) }
+			newStore := func() *integration.FilerOIDCProviderStore {
+				return integration.NewFilerOIDCProviderStore(map[string]interface{}{"basePath": tc.basePath}, filerAddress)
+			}
+			peer := newStore()
+			record := &integration.OIDCProviderRecord{ARN: "arn:aws:iam::111122223333:oidc-provider/idp.example.com", URL: issuer, ClientIDs: []string{"app"}}
+			require.NoError(t, peer.StoreProvider(ctx, "", record))
+
+			mgr := integration.NewIAMManager()
+			require.NoError(t, mgr.Initialize(&integration.IAMConfig{
+				STS: &sts.STSConfig{
+					TokenDuration:    sts.FlexibleDuration{Duration: time.Hour},
+					MaxSessionLength: sts.FlexibleDuration{Duration: time.Hour},
+					Issuer:           "test-sts",
+					SigningKey:       []byte("test-signing-key-32-characters-long"),
+				},
+				Policy: &policy.PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "memory"},
+				Roles:  &integration.RoleStoreConfig{StoreType: "memory"},
+			}, filerAddress))
+			s3a := &S3ApiServer{
+				iam:    &IdentityAccessManagement{iamIntegration: NewS3IAMIntegration(mgr, "")},
+				option: &S3ApiServerOption{BucketsPath: "/buckets"},
+			}
+			mgr.SetOIDCProviderStore(newStore())
+			require.NoError(t, mgr.RefreshOIDCProvidersFromStore(ctx))
+			trusted := func() bool {
+				_, ok := mgr.GetSTSService().WebIdentityProvider(issuer, "")
+				return ok
+			}
+			require.True(t, trusted())
+
+			assert.Contains(t, s3a.watchedDirectories(), tc.dir)
+			require.NoError(t, peer.DeleteProvider(ctx, "", record.ARN))
+			require.NoError(t, s3a.onOIDCProviderChange(tc.dir+"-other", nil, nil))
+			assert.True(t, trusted(), "a change in another directory")
+			require.NoError(t, s3a.onOIDCProviderChange(tc.dir, nil, nil))
+			assert.False(t, trusted())
+		})
+	}
 }
 
 func TestCreateRoleTakesASingleStatement(t *testing.T) {

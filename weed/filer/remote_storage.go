@@ -184,8 +184,12 @@ func putDirectoryToRemoteStorage(rules ptrie.Trie[*remote_pb.RemoteStorageLocati
 
 // FindMountDirectory returns the mount directory and location for p. When multiple
 // mounts match (e.g. /buckets/b and /buckets/b/prefix), ptrie MatchPrefix visits
-// shorter prefixes first, so the last match is the longest prefix.
+// shorter prefixes first, so the last match is the longest prefix. A path that is
+// not clean, but for a slash at its end, names no remote object.
 func (rs *FilerRemoteStorage) FindMountDirectory(p util.FullPath) (mountDir util.FullPath, remoteLocation *remote_pb.RemoteStorageLocation) {
+	if !util.NormalizePath(string(p)).IsClean() {
+		return "", nil
+	}
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
 	rs.rules.MatchPrefix([]byte(p), func(key []byte, value *remote_pb.RemoteStorageLocation) bool {

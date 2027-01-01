@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"net/url"
 	"testing"
 
@@ -40,7 +41,7 @@ func TestInlinePolicyConditionIsNotDropped(t *testing.T) {
 			}
 
 			for _, document := range []string{conditional, denial} {
-				_, iamErr := e.PutUserPolicy(s3cfg, values(document))
+				_, iamErr := e.PutUserPolicy(s3cfg, values(document), func() error { return nil })
 				require.NotNil(t, iamErr, document)
 				assert.Equal(t, iam.ErrCodeInvalidInputException, iamErr.Code)
 				assert.Empty(t, s3cfg.Identities[0].Actions)
@@ -51,9 +52,38 @@ func TestInlinePolicyConditionIsNotDropped(t *testing.T) {
 			}
 
 			// the actions say all of a policy without either
-			_, iamErr := e.PutUserPolicy(s3cfg, values(plain))
+			_, iamErr := e.PutUserPolicy(s3cfg, values(plain), func() error { return nil })
 			require.Nil(t, iamErr)
 			assert.Equal(t, []string{"Read:bkt"}, s3cfg.Identities[0].Actions)
+
+			// no actions stand in for a policy of a group
+			_, iamErr = e.PutGroupPolicy(s3cfg, values(plain))
+			require.NotNil(t, iamErr)
+			assert.Equal(t, iam.ErrCodeInvalidInputException, iamErr.Code)
 		})
+	}
+}
+
+// No action of an identity stands for other services either, or for many actions of S3.
+func TestInlinePolicyThatActionsCannotSayIsRefused(t *testing.T) {
+	ctx := context.Background()
+	store := &memory.MemoryStore{}
+	require.NoError(t, store.Initialize(nil, ""))
+	require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	e := &EmbeddedIamApi{credentialManager: &credential.CredentialManager{Store: actionsOnlyStore{store}}}
+
+	for _, statement := range []string{
+		`"Action":"*","Resource":"*"`,
+		`"Action":"sts:AssumeRole","Resource":"*"`,
+		`"Action":["s3:GetObject","s3:CreateBucket"],"Resource":"*"`,
+		`"Action":"s3:GetObject","NotResource":"arn:aws:s3:::secrets/*"`,
+	} {
+		_, iamErr := e.ExecuteAction(ctx, url.Values{"Action": {"PutUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"},
+			"PolicyDocument": {`{"Version":"2012-10-17","Statement":[{"Effect":"Allow",` + statement + `}]}`}}, false, "")
+		require.NotNil(t, iamErr, statement)
+		assert.Equal(t, iam.ErrCodeInvalidInputException, iamErr.Code, statement)
+		alice, err := store.GetUser(ctx, "alice")
+		require.NoError(t, err)
+		assert.Empty(t, alice.Actions, statement)
 	}
 }

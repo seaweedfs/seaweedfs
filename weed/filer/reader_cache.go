@@ -123,7 +123,7 @@ func (rc *ReaderCache) MaybeCache(chunkViews *Interval[*ChunkView], count int) {
 			// abort when slots are filled
 			return
 		}
-		if !rc.budget.canFit(int(chunkView.ChunkSize)) || (chunkView.CanRangeFetch() && !chunkView.IsFullChunk()) {
+		if !rc.budget.canFit(chunkView.ChunkSize) || (chunkView.CanRangeFetch() && !chunkView.IsFullChunk()) {
 			// a chunk that cannot fit the budget is only ever range-fetched,
 			// and so is a view clipped to part of the chunk, so prefetching
 			// it whole would download bytes nobody needs; a ciphered or
@@ -639,7 +639,11 @@ func (s *SingleChunkCacher) hasCompletedError() bool {
 func (s *SingleChunkCacher) fetchChunkData(ctx context.Context, urlStrings []string) ([]byte, []string, error) {
 	// Allocate buffer and download without holding the lock.
 	// This allows multiple downloads to proceed in parallel.
-	data := mem.Allocate(s.chunkSize)
+	ahead := s.chunkSize
+	if s.parent.budget == nil && ahead > util_http.ChunkBufferAhead {
+		ahead = util_http.ChunkBufferAhead
+	}
+	data := mem.Allocate(ahead)
 	if s.parent.budget != nil {
 		// the buffers of hedged requests count against the budget too
 		ctx = util_http.WithScratchBudget(ctx, s.parent.budget)
@@ -654,7 +658,10 @@ func (s *SingleChunkCacher) fetchChunkData(ctx context.Context, urlStrings []str
 			return fresh
 		}
 	}
-	_, fetchErr := s.parent.fetchChunkDataFn(ctx, data, urlStrings, s.cipherKey, s.isGzipped, true, 0, s.chunkFileId, refresh)
+	data, fetchErr := util_http.ReadChunkInSteps(data, s.chunkSize, func(part []byte, at int) error {
+		_, err := s.parent.fetchChunkDataFn(ctx, part, urlStrings, s.cipherKey, s.isGzipped, len(part) == s.chunkSize, int64(at), s.chunkFileId, refresh)
+		return err
+	})
 	if fetchErr != nil {
 		mem.Free(data)
 		return nil, urlStrings, fetchErr

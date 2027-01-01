@@ -134,6 +134,31 @@ func (d datHead) ReadAt(p []byte, off int64) (int, error) {
 	return io.NewSectionReader(d.BackendStorageFile, 0, d.size).ReadAt(p, off)
 }
 
+// DamagedNeedle is the error of a scrub for a needle whose record is damaged.
+type DamagedNeedle struct {
+	Id     types.NeedleId
+	Size   types.Size
+	offset types.Offset
+	err    error
+}
+
+func (d *DamagedNeedle) Error() string { return d.err.Error() }
+
+// ReadsRecordOf reports whether a read of the needle gets the damaged record: it was
+// neither deleted nor written again since. An error means that this is not known.
+func (v *Volume) ReadsRecordOf(d *DamagedNeedle) (bool, error) {
+	v.dataFileAccessLock.RLock()
+	defer v.dataFileAccessLock.RUnlock()
+	if err := v.UnavailableError(); err != nil || v.nm == nil {
+		return false, err
+	}
+	nv, found, err := v.lookup(d.Id)
+	if err != nil || !found {
+		return false, err
+	}
+	return !nv.Size.IsDeleted() && nv.Offset == d.offset && nv.Size == d.Size, nil
+}
+
 func (s *volumeScrub) run() (int64, []error) {
 	// full scrubbing means also scrubbing the index
 	var count int64
@@ -160,12 +185,12 @@ func (s *volumeScrub) run() (int64, []error) {
 		readErr := n.ReadData(dat, offset.ToActualOffset(), physicalSize, s.version)
 		cacheDropper.Done(offset.ToActualOffset(), actualSize)
 		if err := readErr; err != nil {
-			errs = append(errs, fmt.Errorf("failed to read needle %d on volume %d: %v", id, s.volumeId, err))
+			errs = append(errs, &DamagedNeedle{id, size, offset, fmt.Errorf("failed to read needle %d on volume %d: %v", id, s.volumeId, err)})
 		} else if n.Id != id {
 			// The data CRC does not cover the header: a damaged needle id still
 			// reads clean while every live-needle lookup on this replica keeps
 			// finding the index key here.
-			errs = append(errs, fmt.Errorf("index key %v does not match needle's Id %v on volume %d", id, n.Id, s.volumeId))
+			errs = append(errs, &DamagedNeedle{id, size, offset, fmt.Errorf("index key %v does not match needle's Id %v on volume %d", id, n.Id, s.volumeId)})
 		}
 
 		totalRead += actualSize

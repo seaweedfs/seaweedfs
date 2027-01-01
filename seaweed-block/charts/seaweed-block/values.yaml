@@ -126,6 +126,7 @@ compat:
   # these false unless the selected image is known to support the flag.
   launcherDurableImplFlag: false
   launcherReplicationAckFlag: false
+  # No effect: blockmaster has no such flag. Kept for values files that set it.
   launcherRejectLoopbackFlag: false
 
 # Refused with storageClass.replicationFactor > 1: unplanned failover may
@@ -302,6 +303,13 @@ csiNode:
   # Host directory for the node's records of staged volumes. It must persist
   # across plugin restarts (a hostPath, never an emptyDir).
   stateDir: /var/lib/sw-block-csi
+  # A node without the plugin mounts no volume, and one that loses it cannot
+  # unmount those of its pods. So it runs on Linux nodes with any taint, and
+  # stays when a node is short of memory or disk. A cluster may allow this
+  # class in kube-system only; "" sets none.
+  tolerations:
+    - operator: Exists
+  priorityClassName: system-node-critical
   # An init container attempts to load iscsi_tcp, nvme_tcp, nvme_rdma,
   # dm_multipath and scsi_dh_alua on each node; a load that fails is ignored,
   # so this does not guarantee that a module is loaded. Turning it off

@@ -1298,7 +1298,7 @@ func TestMountSSES3GoModes(t *testing.T) {
 }
 
 func TestMountSSES3CreateRefusals(t *testing.T) {
-	for _, err := range []error{filer_pb.ErrEntryNameTooLong, filer_pb.ErrReadOnly} {
+	for _, err := range []error{filer_pb.ErrEntryNameTooLong, filer_pb.ErrReadOnly, filer_pb.ErrExistingIsDirectory} {
 		if !mountCreateRefused(fmt.Errorf("create: %w", err)) {
 			t.Errorf("did not reclaim after %v", err)
 		}

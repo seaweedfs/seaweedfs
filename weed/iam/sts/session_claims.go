@@ -3,12 +3,22 @@ package sts
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 )
+
+// UserSessionRoleName is what the session that a user assumes for itself has in its
+// principal where others have the name of their role. No role can have such a name.
+func UserSessionRoleName(userName string) string {
+	return "user~" + userName
+}
 
 // ComputeParentUser returns a stable per-identity hash derived from the OIDC
 // (sub, iss) tuple. Only the (sub, iss) pair is guaranteed stable across token
@@ -87,13 +97,23 @@ type STSSessionClaims struct {
 	IdentityProvider string `json:"idp"`      // identity_provider
 	ExternalUserId   string `json:"ext_uid"`  // external_user_id
 	ProviderIssuer   string `json:"prov_iss"` // provider_issuer
+	// FromLDAP is set for a user of an LDAP provider. The name of a provider does not
+	// tell its kind.
+	FromLDAP bool `json:"ldap,omitempty"`
 
 	// Request context (optional, for policy evaluation)
 	RequestContext map[string]interface{} `json:"req_ctx,omitempty"`
+	// issuedContext is the req_ctx of a validated token, for the next session of
+	// its user.
+	issuedContext map[string]interface{}
 
 	// Session metadata
 	AssumedAt   time.Time `json:"assumed_at"`        // when role was assumed
 	MaxDuration int64     `json:"max_dur,omitempty"` // maximum session duration in seconds
+
+	// KeyExpiresAt is when the access key ends that the first of a chain of
+	// sessions was requested with, if it does. No session of the chain is longer.
+	KeyExpiresAt *jwt.NumericDate `json:"key_exp,omitempty"`
 
 	// ParentUser is a stable hash of (sub, iss) for tokens minted from an OIDC
 	// identity. It survives token rotation since only the (sub, iss) tuple is
@@ -112,6 +132,16 @@ type STSSessionClaims struct {
 	// audit field, never a binding — enforcing those would break them.
 	BoundAccessKeyId          string `json:"bind_ak,omitempty"`
 	BoundAccessKeyFingerprint string `json:"bind_fp,omitempty"`
+
+	// BoundResource is what the session was issued for, as the minting service
+	// writes it. The session ends with it.
+	BoundResource string `json:"bind_res,omitempty"`
+
+	// BoundIdentity is the identity the session was issued for if its request had no
+	// key to bind to, and BoundCertificate the entry that its client certificate
+	// matched. The session ends with them.
+	BoundIdentity    string `json:"bind_id,omitempty"`
+	BoundCertificate string `json:"bind_cert,omitempty"`
 }
 
 // NewSTSSessionClaims creates new STS session claims with all required information
@@ -142,6 +172,10 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 	if c.ExpiresAt != nil {
 		expiresAt = c.ExpiresAt.Time
 	}
+	var keyExpiresAt time.Time
+	if c.KeyExpiresAt != nil {
+		keyExpiresAt = c.KeyExpiresAt.Time
+	}
 
 	var credentials *Credentials
 	if credGen != nil {
@@ -153,30 +187,57 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 		}
 	}
 
+	principal := c.Principal
+	if user := utils.ExtractUserNameFromPrincipal(c.RoleArn); user != "" {
+		// Earlier versions wrote the name of the user as if it was that of a role.
+		principal = strings.Replace(principal, ":assumed-role/"+user+"/", ":assumed-role/"+UserSessionRoleName(user)+"/", 1)
+	}
+
 	return &SessionInfo{
 		SessionId:        c.SessionId,
 		SessionName:      c.SessionName,
 		RoleArn:          c.RoleArn,
 		RoleId:           c.RoleId,
 		AssumedRoleUser:  c.AssumedRole,
-		Principal:        c.Principal,
+		Principal:        principal,
 		Policies:         c.Policies,
 		SessionPolicy:    c.SessionPolicy,
 		ExpiresAt:        expiresAt,
 		IdentityProvider: c.IdentityProvider,
 		ExternalUserId:   c.ExternalUserId,
 		ProviderIssuer:   c.ProviderIssuer,
+		FromLDAP:         c.FromLDAP,
 		RequestContext:   c.RequestContext,
+		IssuedContext:    c.issuedContext,
 		ParentUser:       c.ParentUser,
+		KeyExpiresAt:     keyExpiresAt,
 		// The access key the session was minted for, if recorded
 		SourceAccessKeyId: c.SourceAccessKeyId,
 		// The stored credential the session is bound to, if any
 		BoundAccessKeyId:          c.BoundAccessKeyId,
 		BoundAccessKeyFingerprint: c.BoundAccessKeyFingerprint,
+		BoundResource:             c.BoundResource,
+		BoundIdentity:             c.BoundIdentity,
+		BoundCertificate:          c.BoundCertificate,
 		// Provide the Subject (sub) from registered claims
 		Subject:     c.Subject,
 		Credentials: credentials,
 	}
+}
+
+// clone returns a copy that the caller may change.
+func (c *STSSessionClaims) clone() *STSSessionClaims {
+	copied := *c
+	copied.Audience = slices.Clone(c.Audience)
+	copied.Policies = slices.Clone(c.Policies)
+	copied.RequestContext, _ = policy.CloneValue(c.RequestContext).(map[string]interface{})
+	copied.issuedContext, _ = policy.CloneValue(c.issuedContext).(map[string]interface{})
+	for _, date := range []**jwt.NumericDate{&copied.ExpiresAt, &copied.NotBefore, &copied.IssuedAt, &copied.KeyExpiresAt} {
+		if *date != nil {
+			*date = &jwt.NumericDate{Time: (*date).Time}
+		}
+	}
+	return &copied
 }
 
 // IsValid checks if the session claims are valid (not expired, etc.)
@@ -255,9 +316,56 @@ func (c *STSSessionClaims) WithRequestContext(ctx map[string]interface{}) *STSSe
 	return c
 }
 
+// WithOriginOf makes this the session of whoever the other one was issued to, in
+// the same role, and lets it end with the same access key.
+func (c *STSSessionClaims) WithOriginOf(session *SessionInfo) *STSSessionClaims {
+	if session.RoleId != "" {
+		c.RoleId = session.RoleId
+	}
+	c.FromLDAP = session.FromLDAP
+	return c.WithIdentityProvider(session.IdentityProvider, session.ExternalUserId, session.ProviderIssuer).
+		WithParentUser(session.ParentUser).
+		WithRequestContext(maps.Clone(session.IssuedContext)).
+		WithSourceAccessKeyId(session.SourceAccessKeyId).
+		WithBoundAccessKey(session.BoundAccessKeyId, session.BoundAccessKeyFingerprint).
+		WithBoundResource(session.BoundResource).
+		WithBoundIdentity(session.BoundIdentity, session.BoundCertificate)
+}
+
+// WithBoundResource binds the session to what it is issued for.
+func (c *STSSessionClaims) WithBoundResource(resource string) *STSSessionClaims {
+	c.BoundResource = resource
+	return c
+}
+
+// WithBoundIdentity binds the session to an identity that has no key in the request,
+// and to the entry that its client certificate matched, if it has one.
+func (c *STSSessionClaims) WithBoundIdentity(name, certificate string) *STSSessionClaims {
+	c.BoundIdentity, c.BoundCertificate = name, certificate
+	return c
+}
+
+// WithUser makes this a session of the user that another session or an OIDC token belongs
+// to. parentUser is empty if that is not an OIDC user, whose name is its subject.
+func (c *STSSessionClaims) WithUser(name, parentUser string) *STSSessionClaims {
+	c.ExternalUserId = name
+	if parentUser == "" {
+		return c
+	}
+	return c.WithParentUser(parentUser).WithRequestContext(map[string]interface{}{"sub": name})
+}
+
 // WithMaxDuration sets the maximum session duration
 func (c *STSSessionClaims) WithMaxDuration(duration time.Duration) *STSSessionClaims {
 	c.MaxDuration = int64(duration.Seconds())
+	return c
+}
+
+// WithKeyExpiration records the end of the access key that the session goes back to.
+func (c *STSSessionClaims) WithKeyExpiration(end time.Time) *STSSessionClaims {
+	if !end.IsZero() {
+		c.KeyExpiresAt = jwt.NewNumericDate(end)
+	}
 	return c
 }
 

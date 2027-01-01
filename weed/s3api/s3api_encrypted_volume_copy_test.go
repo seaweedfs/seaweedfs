@@ -3,11 +3,15 @@ package s3api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
 // TestCreateDestinationChunkPreservesEncryption tests that createDestinationChunk preserves CipherKey and IsCompressed
@@ -364,6 +368,7 @@ func TestDecryptChunkVolumeCipher(t *testing.T) {
 		chunk := &filer_pb.FileChunk{
 			CipherKey:    cipherKey,
 			IsCompressed: true,
+			Size:         uint64(len(plainData)),
 		}
 		got, err := s3a.decryptChunkVolumeCipher(encrypted, chunk)
 		if err != nil {
@@ -372,5 +377,50 @@ func TestDecryptChunkVolumeCipher(t *testing.T) {
 		if !bytes.Equal(got, plainData) {
 			t.Fatalf("expected %q, got %q", plainData, got)
 		}
+
+		chunk.Size = 5 // truncated, with the needle left as it was
+		got, err = s3a.decryptChunkVolumeCipher(encrypted, chunk)
+		if err != nil || !bytes.Equal(got, plainData[:5]) {
+			t.Fatalf("truncated chunk: got %q, %v", got, err)
+		}
 	})
+}
+
+func TestDownloadEncryptedChunkWithContentEncoding(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	plainData := bytes.Repeat([]byte("encrypted before it was gzipped "), 100)
+	cipherKey := util.GenCipherKey()
+	encrypted, err := util.Encrypt(plainData, cipherKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zippedCiphertext, err := util.GzipData(encrypted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zeros, err := util.GzipData(make([]byte, 64<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("cm") != "false" {
+			t.Errorf("%s may answer with the chunks of a manifest", r.URL)
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		if r.URL.Path == "/zeros" {
+			w.Write(zeros)
+		} else {
+			w.Write(zippedCiphertext)
+		}
+	}))
+	defer server.Close()
+
+	s3a := &S3ApiServer{}
+	got, err := s3a.downloadChunkData([]string{server.URL + "/chunk"}, "1,01", 0, int64(len(plainData)), cipherKey)
+	if err != nil || !bytes.Equal(got, encrypted) {
+		t.Errorf("got %d of %d encrypted bytes, %v", len(got), len(encrypted), err)
+	}
+	if _, err = s3a.downloadChunkData([]string{server.URL + "/zeros"}, "1,01", 0, 10, cipherKey); !errors.Is(err, util.ErrOverSizeLimit) {
+		t.Errorf("a body that is not encrypted: %v, want %v", err, util.ErrOverSizeLimit)
+	}
 }
