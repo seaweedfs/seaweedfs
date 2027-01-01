@@ -317,13 +317,6 @@ func (s *halfDeleteStore) UpdateUser(ctx context.Context, username string, ident
 	return s.MemoryStore.UpdateUser(ctx, username, identity)
 }
 
-func (s *halfDeleteStore) SaveConfiguration(ctx context.Context, config *iam_pb.S3ApiConfiguration) error {
-	if err := s.fail("SaveConfiguration"); err != nil {
-		return err
-	}
-	return s.MemoryStore.SaveConfiguration(ctx, config)
-}
-
 func (s *halfDeleteStore) PutUserInlinePolicy(ctx context.Context, userName, policyName string, document policy_engine.PolicyDocument) error {
 	if err := s.fail("PutUserInlinePolicy"); err != nil {
 		return err
@@ -357,7 +350,7 @@ func TestIamApiDeletePolicyAgainAfterAFailure(t *testing.T) {
 	for _, tc := range []struct{ kind, name, write string }{
 		{"User", "alice", "UpdateUser"},
 		{"User", "alice", "DeleteUserInlinePolicy"},
-		{"Group", "devs", "SaveConfiguration"},
+		{"Group", "devs", "UpdateUser"},
 		{"Group", "devs", "DeleteGroupInlinePolicy"},
 	} {
 		t.Run(tc.kind+"/"+tc.write, func(t *testing.T) {

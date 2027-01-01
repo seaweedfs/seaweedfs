@@ -206,6 +206,10 @@ func TestCreateUserOverAnUnreadableFile(t *testing.T) {
 	require.Error(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "x"}))
 	_, err := store.GetUser(ctx, "x")
 	require.Error(t, err, "the file was replaced")
+	require.Error(t, store.ChangeUser(ctx, "x", func(*iam_pb.Identity) error {
+		t.Error("changed a user that cannot be read")
+		return nil
+	}))
 	require.NoError(t, store.DeleteUser(ctx, "x"))
 	require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "x"}))
 }
