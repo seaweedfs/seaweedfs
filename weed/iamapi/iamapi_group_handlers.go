@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 
 	"github.com/aws/aws-sdk-go/service/iam"
@@ -14,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 func (iama *IamApiServer) CreateGroup(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (*CreateGroupResponse, *IamError) {
@@ -79,6 +81,11 @@ func (iama *IamApiServer) UpdateGroup(s3cfg *iam_pb.S3ApiConfiguration, values u
 			disabled := values.Get("Disabled")
 			if disabled != "" && disabled != "true" && disabled != "false" {
 				return resp, &IamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("Disabled must be 'true' or 'false'")}
+			}
+			if disabled == "true" {
+				if err := iama.dropPolicyActions(s3cfg, nil, g.Members...); err != nil {
+					return resp, err
+				}
 			}
 			newName := values.Get("NewGroupName")
 			if newName != "" && newName != g.Name {
@@ -180,6 +187,9 @@ func (iama *IamApiServer) RemoveUserFromGroup(s3cfg *iam_pb.S3ApiConfiguration, 
 		if g.Name == groupName {
 			for i, m := range g.Members {
 				if m == userName {
+					if err := iama.dropPolicyActions(s3cfg, nil, userName); err != nil {
+						return resp, err
+					}
 					g.Members = append(g.Members[:i], g.Members[i+1:]...)
 					return resp, nil
 				}
@@ -238,6 +248,9 @@ func (iama *IamApiServer) DetachGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, va
 		if g.Name == groupName {
 			for i, p := range g.PolicyNames {
 				if p == policyName {
+					if err := iama.dropPolicyActions(s3cfg, nil, g.Members...); err != nil {
+						return resp, err
+					}
 					g.PolicyNames = append(g.PolicyNames[:i], g.PolicyNames[i+1:]...)
 					return resp, nil
 				}
@@ -403,14 +416,18 @@ func (iama *IamApiServer) PutGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, value
 	if pErr := iama.s3ApiConfig.GetPolicies(&policies); pErr != nil && !errors.Is(pErr, filer_pb.ErrNotFound) {
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
 	}
+	if iamErr := iama.dropPolicyActions(s3cfg, &policies, targetGroup.Members...); iamErr != nil {
+		return resp, iamErr
+	}
 	groupPolicies := policies.getOrCreateGroupPolicies(groupName)
 	groupPolicies[policyName] = policyDocument
 	if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
 	}
 
-	// Recompute actions for all group members
-	recomputeActionsForGroupMembers(iama, s3cfg, targetGroup, &policies)
+	if iama.iam != nil && iama.iam.GetCredentialManager() != nil && !iama.iam.GetCredentialManager().KeepsGroupInlinePolicies() {
+		saveActionsWithMembers(iama, s3cfg, targetGroup, &policies)
+	}
 
 	return resp, nil
 }
@@ -486,11 +503,12 @@ func (iama *IamApiServer) DeleteGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, va
 	if _, found := policies.GroupInlinePolicies[groupName][policyName]; !found {
 		return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("policy %s not found on group %s", policyName, groupName)}
 	}
+	if iamErr := iama.dropPolicyActions(s3cfg, &policies, targetGroup.Members...); iamErr != nil {
+		return resp, iamErr
+	}
 	delete(policies.GroupInlinePolicies[groupName], policyName)
 
-	// Recompute actions for all group members, and write them before the policy is
-	// deleted, as DeleteUserPolicy does.
-	recomputeActionsForGroupMembers(iama, s3cfg, targetGroup, &policies)
+	// The users and groups are written before the policy is deleted, as in DeleteUserPolicy.
 	if err := iama.s3ApiConfig.PutS3ApiConfiguration(s3cfg); err != nil {
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 	}
@@ -569,22 +587,24 @@ func migrateGroupInlinePolicies(iama *IamApiServer, oldName, newName string) err
 	return nil
 }
 
-// recomputeActionsForGroupMembers recomputes the aggregated actions for all members of a group.
-// Uses an identity index for O(N+M) complexity instead of O(N*M).
-func recomputeActionsForGroupMembers(iama *IamApiServer, s3cfg *iam_pb.S3ApiConfiguration, group *iam_pb.Group, policies *Policies) {
-	// Build name -> identity index for O(1) lookup
-	identIndex := make(map[string]*iam_pb.Identity, len(s3cfg.Identities))
+// saveActionsWithMembers saves with the members of a group what their policies allow. Where the
+// store keeps no inline policies of groups, that is all there is of one. An Admin action made of
+// it would administer IAM too, so there is none.
+func saveActionsWithMembers(iama *IamApiServer, s3cfg *iam_pb.S3ApiConfiguration, group *iam_pb.Group, policies *Policies) {
 	for _, ident := range s3cfg.Identities {
-		identIndex[ident.Name] = ident
-	}
-	for _, memberName := range group.Members {
-		if ident, ok := identIndex[memberName]; ok {
-			aggregatedActions, err := computeAllActionsForUser(iama, memberName, policies, ident, s3cfg)
-			if err != nil {
-				glog.Warningf("Failed to recompute actions for user %s after group policy change: %v", memberName, err)
-			} else {
-				ident.Actions = aggregatedActions
+		if !slices.Contains(group.Members, ident.Name) {
+			continue
+		}
+		actions, err := computeAggregatedActionsForUser(iama, ident.Name, policies)
+		if err != nil {
+			glog.Warningf("Failed to compute the actions of user %s after a change of a group policy: %v", ident.Name, err)
+			continue
+		}
+		for _, action := range sharedPolicyActions(s3cfg, policies, ident) {
+			if action != s3_constants.ACTION_ADMIN && !slices.Contains(actions, action) {
+				actions = append(actions, action)
 			}
 		}
+		ident.Actions = actions
 	}
 }

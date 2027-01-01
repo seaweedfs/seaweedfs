@@ -341,6 +341,9 @@ func TestIamApiDeletePolicyAgainAfterAFailure(t *testing.T) {
 				return alice.Actions
 			}
 			require.Equal(t, http.StatusOK, post("Put"))
+			if tc.kind == "Group" { // as an earlier version saved it
+				require.NoError(t, cm.UpdateUser(ctx, "alice", &iam_pb.Identity{Name: "alice", Actions: []string{"Read:bench/*"}}))
+			}
 			require.NotEmpty(t, actions())
 
 			store.failing = tc.write

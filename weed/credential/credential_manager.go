@@ -353,6 +353,17 @@ func (cm *CredentialManager) PutGroupInlinePolicy(ctx context.Context, groupName
 	return unkeptPolicyError(document)
 }
 
+// KeepsGroupInlinePolicies reports whether the store keeps the inline policies of
+// groups, so that the S3 servers can read them.
+func (cm *CredentialManager) KeepsGroupInlinePolicies() bool {
+	store := cm.Store
+	if propagating, ok := store.(*PropagatingCredentialStore); ok {
+		store = propagating.CredentialStore
+	}
+	_, ok := store.(GroupInlinePolicyStore)
+	return ok
+}
+
 // GetGroupInlinePolicy retrieves a per-group inline policy document.
 func (cm *CredentialManager) GetGroupInlinePolicy(ctx context.Context, groupName, policyName string) (*policy_engine.PolicyDocument, error) {
 	if store, ok := cm.Store.(GroupInlinePolicyStore); ok {

@@ -534,8 +534,7 @@ func TestAttachUserPolicy(t *testing.T) {
 	_, iamErr := iama.AttachUserPolicy(s3cfg, values)
 	assert.Nil(t, iamErr)
 	assert.Contains(t, s3cfg.Identities[0].PolicyNames, "my-policy")
-	// Verify actions were computed from the managed policy
-	assert.Greater(t, len(s3cfg.Identities[0].Actions), 0)
+	assert.Empty(t, s3cfg.Identities[0].Actions, "the S3 servers read the policy themselves")
 
 	// Idempotent re-attach
 	_, iamErr = iama.AttachUserPolicy(s3cfg, values)
@@ -621,84 +620,46 @@ func TestDeleteOfWhatIsNotThere(t *testing.T) {
 	require.NotNil(t, deleteAccessKey("alice", "AKIATESTFAKEKEY00001"))
 }
 
-func TestManagedPolicyActionsPreservedAcrossInlineMutations(t *testing.T) {
-	managedPolicyDoc := policy_engine.PolicyDocument{
-		Version: "2012-10-17",
-		Statement: []policy_engine.PolicyStatement{
-			{
-				Effect:   policy_engine.PolicyEffectAllow,
-				Action:   policy_engine.NewStringOrStringSlice("s3:GetObject"),
-				Resource: policy_engine.NewStringOrStringSlicePtr("arn:aws:s3:::*"),
-			},
-		},
-	}
+// Only the inline policies of a user change its actions. What s3.configure gave it is still
+// there when it gets a managed policy or comes into a group.
+func TestManagedAndGroupPoliciesLeaveActionsAlone(t *testing.T) {
+	const document = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bkt/*"}]}`
 	iama := newTestIamApiServer(Policies{
-		Policies: map[string]policy_engine.PolicyDocument{"my-policy": managedPolicyDoc},
+		Policies: map[string]policy_engine.PolicyDocument{"read": samplePolicyDocument("arn:aws:s3:::bkt/*")},
 	})
-	s3cfg := &iam_pb.S3ApiConfiguration{
-		Identities: []*iam_pb.Identity{{Name: "alice"}},
+	root := &iam_pb.Identity{Name: "root", Actions: []string{"Admin"}}
+	s3cfg := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{root}, Groups: []*iam_pb.Group{{Name: "devs"}}}
+	values := url.Values{"UserName": {"root"}, "GroupName": {"devs"}, "PolicyName": {"p"}, "PolicyDocument": {document},
+		"PolicyArn": {"arn:aws:iam:::policy/read"}, "SetAsDefault": {"true"}}
+
+	for _, step := range []struct {
+		action string
+		do     func() *IamError
+	}{
+		{"AttachUserPolicy", func() *IamError { _, err := iama.AttachUserPolicy(s3cfg, values); return err }},
+		{"AddUserToGroup", func() *IamError { _, err := iama.AddUserToGroup(s3cfg, values); return err }},
+		{"AttachGroupPolicy", func() *IamError { _, err := iama.AttachGroupPolicy(s3cfg, values); return err }},
+		{"PutGroupPolicy", func() *IamError { _, err := iama.PutGroupPolicy(s3cfg, values); return err }},
+		{"CreatePolicyVersion", func() *IamError { _, err := iama.CreatePolicyVersion(s3cfg, values); return err }},
+		{"DeleteGroupPolicy", func() *IamError { _, err := iama.DeleteGroupPolicy(s3cfg, values); return err }},
+		{"DetachGroupPolicy", func() *IamError { _, err := iama.DetachGroupPolicy(s3cfg, values); return err }},
+		{"RemoveUserFromGroup", func() *IamError { _, err := iama.RemoveUserFromGroup(s3cfg, values); return err }},
+		{"DetachUserPolicy", func() *IamError { _, err := iama.DetachUserPolicy(s3cfg, values); return err }},
+	} {
+		require.Nil(t, step.do(), step.action)
+		assert.Equal(t, []string{"Admin"}, root.Actions, step.action)
 	}
 
-	// Attach managed policy
-	_, iamErr := iama.AttachUserPolicy(s3cfg, url.Values{
-		"UserName":  []string{"alice"},
-		"PolicyArn": []string{"arn:aws:iam:::policy/my-policy"},
-	})
-	assert.Nil(t, iamErr)
-	assert.Contains(t, s3cfg.Identities[0].Actions, "Read", "Managed policy should grant Read action")
-
-	// Add an inline policy
-	inlinePolicyJSON := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket-x/*"}]}`
-	_, iamErr = iama.PutUserPolicy(s3cfg, url.Values{
-		"UserName":       []string{"alice"},
-		"PolicyName":     []string{"inline-write"},
-		"PolicyDocument": []string{inlinePolicyJSON},
-	})
-	assert.Nil(t, iamErr)
-
-	// Should have both managed (Read) and inline (Write:bucket-x/*) actions
-	actionSet := make(map[string]bool)
-	for _, a := range s3cfg.Identities[0].Actions {
-		actionSet[a] = true
-	}
-	assert.True(t, actionSet["Read"], "Managed policy Read action should persist after PutUserPolicy")
-	assert.True(t, actionSet["Write:bucket-x/*"], "Inline policy Write action should be present")
-
-	// Delete the inline policy
-	_, iamErr = iama.DeleteUserPolicy(s3cfg, url.Values{
-		"UserName":   []string{"alice"},
-		"PolicyName": []string{"inline-write"},
-	})
-	assert.Nil(t, iamErr)
-
-	// Managed policy actions should still be present
-	assert.Contains(t, s3cfg.Identities[0].PolicyNames, "my-policy", "Managed policy should still be attached")
-	assert.Contains(t, s3cfg.Identities[0].Actions, "Read", "Managed policy Read action should persist after DeleteUserPolicy")
-}
-
-// The Admin action would administer IAM as well, which s3:* does not.
-func TestManagedPolicyMakesNoAdminAction(t *testing.T) {
-	doc := func(resource string) policy_engine.PolicyDocument {
-		return policy_engine.PolicyDocument{Version: "2012-10-17", Statement: []policy_engine.PolicyStatement{{
-			Effect:   policy_engine.PolicyEffectAllow,
-			Action:   policy_engine.NewStringOrStringSlice("s3:*", "s3:GetObject"),
-			Resource: policy_engine.NewStringOrStringSlicePtr(resource),
-		}}}
-	}
-	policies := Policies{
-		Policies:            map[string]policy_engine.PolicyDocument{"all": doc("arn:aws:s3:::*"), "one": doc("arn:aws:s3:::one")},
-		GroupInlinePolicies: map[string]map[string]policy_engine.PolicyDocument{"inline": {"p": doc("arn:aws:s3:::*")}},
-	}
-	s3cfg := &iam_pb.S3ApiConfiguration{Groups: []*iam_pb.Group{
-		{Name: "managed", Members: []string{"bob"}, PolicyNames: []string{"all"}},
-		{Name: "inline", Members: []string{"carol"}},
-	}}
-	iama := newTestIamApiServer(policies)
-	for user, attached := range map[string][]string{"alice": {"all", "one"}, "bob": {"one"}, "carol": {"one"}} {
-		actions, err := computeAllActionsForUser(iama, user, &policies, &iam_pb.Identity{Name: user, PolicyNames: attached}, s3cfg)
-		assert.NoError(t, err)
-		assert.ElementsMatch(t, []string{"Read", "Admin:one", "Read:one"}, actions, user)
-	}
+	_, iamErr := iama.AttachUserPolicy(s3cfg, values)
+	require.Nil(t, iamErr)
+	_, iamErr = iama.PutUserPolicy(s3cfg, url.Values{"UserName": {"root"}, "PolicyName": {"p"},
+		"PolicyDocument": {strings.ReplaceAll(document, "GetObject", "PutObject")}})
+	require.Nil(t, iamErr)
+	assert.Equal(t, []string{"Write:bkt/*"}, root.Actions)
+	_, iamErr = iama.DeleteUserPolicy(s3cfg, values)
+	require.Nil(t, iamErr)
+	assert.Empty(t, root.Actions)
+	assert.Equal(t, []string{"read"}, root.PolicyNames)
 }
 
 func TestDetachUserPolicy(t *testing.T) {

@@ -486,8 +486,8 @@ func (iama *IamApiServer) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 	userPolicies := policies.getOrCreateUserPolicies(userName)
 	userPolicies[policyName] = policyDocument
 
-	// Recompute aggregated actions (inline + managed)
-	aggregatedActions, computeErr := computeAllActionsForUser(iama, userName, &policies, targetIdent, s3cfg)
+	// The S3 servers read the managed policies and those of groups themselves.
+	aggregatedActions, computeErr := computeAggregatedActionsForUser(iama, userName, &policies)
 	if computeErr != nil {
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: computeErr}
 	}
@@ -651,8 +651,8 @@ func (iama *IamApiServer) DeleteUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, val
 	}
 	delete(policies.InlinePolicies[userName], policyName)
 
-	// Recompute aggregated actions from remaining inline + managed policies
-	aggregatedActions, computeErr := computeAllActionsForUser(iama, userName, &policies, targetIdent, s3cfg)
+	// Recompute aggregated actions from remaining inline policies
+	aggregatedActions, computeErr := computeAggregatedActionsForUser(iama, userName, &policies)
 	if computeErr != nil {
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: computeErr}
 	}
@@ -843,15 +843,13 @@ func (iama *IamApiServer) CreatePolicyVersion(s3cfg *iam_pb.S3ApiConfiguration, 
 	if _, exists := policies.Policies[policyName]; !exists {
 		return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("policy %s not found", policyName)}
 	}
+	if iamError = iama.dropPolicyActions(s3cfg, &policies, usersOfManagedPolicy(s3cfg, policyName)...); iamError != nil {
+		return resp, iamError
+	}
 	policies.Policies[policyName] = policyDocument
 	if err = iama.s3ApiConfig.PutPolicies(&policies); err != nil {
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 	}
-
-	// The denormalized Identity.Actions caches were derived from the old
-	// document; refresh every identity that has this managed policy attached
-	// (directly or via group membership) so the new document takes effect.
-	recomputeActionsForManagedPolicy(iama, s3cfg, &policies, policyName)
 
 	versionId := policyDefaultVersionId
 	isDefault := true
@@ -958,46 +956,66 @@ func (iama *IamApiServer) DeletePolicyVersion(s3cfg *iam_pb.S3ApiConfiguration, 
 	return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("policy version %s not found", versionId)}
 }
 
-// recomputeActionsForManagedPolicy refreshes Identity.Actions for every identity
-// affected by a change to the managed policy named policyName: users with the
-// policy attached directly, and members of groups the policy is attached to.
-func recomputeActionsForManagedPolicy(iama *IamApiServer, s3cfg *iam_pb.S3ApiConfiguration, policies *Policies, policyName string) {
-	affected := make(map[string]*iam_pb.Identity)
-	identIndex := make(map[string]*iam_pb.Identity, len(s3cfg.Identities))
+// usersOfManagedPolicy returns the users that the managed policy named policyName is for:
+// those it is attached to directly, and the members of groups it is attached to.
+func usersOfManagedPolicy(s3cfg *iam_pb.S3ApiConfiguration, policyName string) (userNames []string) {
 	for _, ident := range s3cfg.Identities {
-		identIndex[ident.Name] = ident
-		for _, pn := range ident.PolicyNames {
-			if pn == policyName {
-				affected[ident.Name] = ident
-				break
-			}
+		if slices.Contains(ident.PolicyNames, policyName) {
+			userNames = append(userNames, ident.Name)
 		}
 	}
 	for _, g := range s3cfg.Groups {
-		attached := false
-		for _, pn := range g.PolicyNames {
-			if pn == policyName {
-				attached = true
+		if slices.Contains(g.PolicyNames, policyName) {
+			userNames = append(userNames, g.Members...)
+		}
+	}
+	return userNames
+}
+
+// dropPolicyActions takes back the actions that earlier versions saved with users for their
+// managed policies and for the policies of their groups. The S3 servers read these policies
+// themselves, and go by the actions once a user has no policy left, so the actions have to go
+// before a policy does.
+//
+// Earlier versions saved them in place of all others: a user with any action that its policies
+// do not give has its actions from s3.configure, and keeps them. An Admin action next to a policy
+// with s3:* on every bucket stands for that policy, as the S3 servers see it.
+//
+// The policies are read if they are needed and not given.
+func (iama *IamApiServer) dropPolicyActions(s3cfg *iam_pb.S3ApiConfiguration, policies *Policies, userNames ...string) *IamError {
+	for _, ident := range s3cfg.Identities {
+		if len(ident.Actions) == 0 || !slices.Contains(userNames, ident.Name) {
+			continue
+		}
+		if policies == nil {
+			policies = &Policies{}
+			if err := iama.s3ApiConfig.GetPolicies(policies); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+				return &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+			}
+		}
+		own, err := computeAggregatedActionsForUser(iama, ident.Name, policies)
+		if err != nil {
+			return &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		}
+		shared := sharedPolicyActions(s3cfg, policies, ident)
+		saved := false
+		for _, action := range ident.Actions {
+			if slices.Contains(own, action) {
+				continue
+			}
+			if saved = slices.Contains(shared, action); !saved {
 				break
 			}
 		}
-		if !attached {
+		if !saved {
 			continue
 		}
-		for _, member := range g.Members {
-			if ident, ok := identIndex[member]; ok {
-				affected[member] = ident
-			}
+		ident.Actions = own
+		if iamErr := iama.storeIdentity(s3cfg, ident.Name); iamErr != nil {
+			return iamErr
 		}
 	}
-	for name, ident := range affected {
-		aggregatedActions, err := computeAllActionsForUser(iama, name, policies, ident, s3cfg)
-		if err != nil {
-			glog.Warningf("Failed to recompute actions for user %s after managed policy %s change: %v", name, policyName, err)
-			continue
-		}
-		ident.Actions = aggregatedActions
-	}
+	return nil
 }
 
 // AttachUserPolicy attaches a managed policy to a user.
@@ -1030,17 +1048,7 @@ func (iama *IamApiServer) AttachUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, val
 				return resp, nil // Already attached, idempotent
 			}
 		}
-		prevPolicyNames := ident.PolicyNames
 		ident.PolicyNames = append(ident.PolicyNames, policyName)
-
-		// Recompute aggregated actions (inline + managed + group)
-		aggregatedActions, err := computeAllActionsForUser(iama, userName, &policies, ident, s3cfg)
-		if err != nil {
-			// Roll back PolicyNames to keep identity consistent
-			ident.PolicyNames = prevPolicyNames
-			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: fmt.Errorf("failed to compute actions after attaching policy: %w", err)}
-		}
-		ident.Actions = aggregatedActions
 		return resp, nil
 	}
 	return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(USER_DOES_NOT_EXIST, userName)}
@@ -1060,36 +1068,14 @@ func (iama *IamApiServer) DetachUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, val
 		if ident.Name != userName {
 			continue
 		}
-		// Find and remove policy name from the list
-		prevPolicyNames := make([]string, len(ident.PolicyNames))
-		copy(prevPolicyNames, ident.PolicyNames)
-
-		found := false
-		for i, name := range ident.PolicyNames {
-			if name == policyName {
-				ident.PolicyNames = append(ident.PolicyNames[:i], ident.PolicyNames[i+1:]...)
-				found = true
-				break
-			}
-		}
-		if !found {
+		i := slices.Index(ident.PolicyNames, policyName)
+		if i < 0 {
 			return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("policy %s is not attached to user %s", policyName, userName)}
 		}
-
-		// Recompute aggregated actions (inline + managed)
-		policies := Policies{}
-		if err := iama.s3ApiConfig.GetPolicies(&policies); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-			// Roll back PolicyNames on storage error
-			ident.PolicyNames = prevPolicyNames
-			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		if iamError = iama.dropPolicyActions(s3cfg, nil, userName); iamError != nil {
+			return resp, iamError
 		}
-		aggregatedActions, err := computeAllActionsForUser(iama, userName, &policies, ident, s3cfg)
-		if err != nil {
-			// Roll back PolicyNames to keep identity consistent
-			ident.PolicyNames = prevPolicyNames
-			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: fmt.Errorf("failed to compute actions after detaching policy: %w", err)}
-		}
-		ident.Actions = aggregatedActions
+		ident.PolicyNames = slices.Delete(ident.PolicyNames, i, i+1)
 		return resp, nil
 	}
 	return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(USER_DOES_NOT_EXIST, userName)}
@@ -1119,92 +1105,35 @@ func (iama *IamApiServer) ListAttachedUserPolicies(s3cfg *iam_pb.S3ApiConfigurat
 	return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(USER_DOES_NOT_EXIST, userName)}
 }
 
-// computeAllActionsForUser computes the union of actions from user inline policies,
-// user managed policies, group inline policies, and group managed policies.
-// If s3cfg is provided, group memberships are resolved to include group policies.
-func computeAllActionsForUser(iama *IamApiServer, userName string, policies *Policies, ident *iam_pb.Identity, s3cfgs ...*iam_pb.S3ApiConfiguration) ([]string, error) {
-	actionSet := make(map[string]bool)
-	var aggregatedActions []string
-
-	addUniqueActions := func(actions []string) {
-		for _, action := range actions {
-			if !actionSet[action] {
-				actionSet[action] = true
-				aggregatedActions = append(aggregatedActions, action)
+// sharedPolicyActions returns the actions that stand for the managed policies of a user and for
+// the policies of its groups. They are not saved with the user: see dropPolicyActions.
+func sharedPolicyActions(s3cfg *iam_pb.S3ApiConfiguration, policies *Policies, ident *iam_pb.Identity) (actions []string) {
+	add := func(policyName string, document policy_engine.PolicyDocument) {
+		policyActions, err := GetActions(&document)
+		if err != nil {
+			glog.V(1).Infof("no actions stand for the policy '%s' of user %s: %v", policyName, ident.Name, err)
+			return
+		}
+		actions = append(actions, policyActions...)
+	}
+	addManaged := func(policyNames []string) {
+		for _, policyName := range policyNames {
+			if document, exists := policies.Policies[policyName]; exists {
+				add(policyName, document)
 			}
 		}
 	}
-
-	// Include user inline policy actions
-	inlineActions, err := computeAggregatedActionsForUser(iama, userName, policies)
-	if err != nil {
-		return nil, err
-	}
-	addUniqueActions(inlineActions)
-
-	// The S3 servers read managed and group policies themselves. An Admin action
-	// made of one would administer IAM too, and outlive the policy.
-	addPolicyActions := func(actions []string) {
-		addUniqueActions(slices.DeleteFunc(actions, func(action string) bool {
-			return action == s3_constants.ACTION_ADMIN
-		}))
-	}
-
-	// Include user managed policy actions
-	for _, policyName := range ident.PolicyNames {
-		if policyDoc, exists := policies.Policies[policyName]; exists {
-			actions, err := GetActions(&policyDoc)
-			if err != nil {
-				glog.Warningf("Failed to get actions from managed policy '%s' for user %s: %v", policyName, userName, err)
-				continue
-			}
-			addPolicyActions(actions)
+	addManaged(ident.PolicyNames)
+	for _, g := range s3cfg.Groups {
+		if g.Disabled || !slices.Contains(g.Members, ident.Name) {
+			continue
+		}
+		addManaged(g.PolicyNames)
+		for policyName, document := range policies.GroupInlinePolicies[g.Name] {
+			add(policyName, document)
 		}
 	}
-
-	// Include group policies (both inline and managed) if s3cfg is available
-	if len(s3cfgs) > 0 && s3cfgs[0] != nil {
-		s3cfg := s3cfgs[0]
-		for _, g := range s3cfg.Groups {
-			if g.Disabled {
-				continue
-			}
-			isMember := false
-			for _, m := range g.Members {
-				if m == userName {
-					isMember = true
-					break
-				}
-			}
-			if !isMember {
-				continue
-			}
-			// Group managed policies
-			for _, policyName := range g.PolicyNames {
-				if policyDoc, exists := policies.Policies[policyName]; exists {
-					actions, err := GetActions(&policyDoc)
-					if err != nil {
-						glog.Warningf("Failed to get actions from group managed policy '%s' (group %s) for user %s: %v", policyName, g.Name, userName, err)
-						continue
-					}
-					addPolicyActions(actions)
-				}
-			}
-			// Group inline policies
-			if groupPolicies := policies.GroupInlinePolicies[g.Name]; groupPolicies != nil {
-				for policyName, policyDoc := range groupPolicies {
-					actions, err := GetActions(&policyDoc)
-					if err != nil {
-						glog.Warningf("Failed to get actions from group inline policy '%s' (group %s) for user %s: %v", policyName, g.Name, userName, err)
-						continue
-					}
-					addPolicyActions(actions)
-				}
-			}
-		}
-	}
-
-	return aggregatedActions, nil
+	return actions
 }
 
 func GetActions(policy *policy_engine.PolicyDocument) ([]string, error) {
@@ -2055,7 +1984,7 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 			writeIamErrorResponse(w, r, reqID, err)
 			return
 		}
-		// changed = true: PutGroupPolicy recomputes member Identity.Actions
+		// changed = true: the S3 servers read the policies of a group when they get the group
 	case "GetGroupPolicy":
 		var err *IamError
 		response, err = iama.GetGroupPolicy(s3cfg, values)
@@ -2072,7 +2001,7 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 			writeIamErrorResponse(w, r, reqID, err)
 			return
 		}
-		// changed = true: DeleteGroupPolicy recomputes member Identity.Actions
+		// changed = true: as for PutGroupPolicy
 	case "ListGroupPolicies":
 		var err *IamError
 		response, err = iama.ListGroupPolicies(s3cfg, values)
