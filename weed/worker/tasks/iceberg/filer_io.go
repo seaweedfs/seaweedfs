@@ -565,7 +565,7 @@ type saveOptions struct {
 }
 
 // saveFilerFile saves a file to the filer, inline when it is small and as
-// volume chunks when it is not.
+// volume chunks when it is not, under the bucket's default Object Lock retention.
 func saveFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, dir, fileName string, content []byte) error {
 	return saveFilerFileWith(ctx, client, dir, fileName, content, saveOptions{})
 }
@@ -579,6 +579,9 @@ func saveFilerFileWith(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 			FileMode: uint32(0644),
 			FileSize: uint64(len(content)),
 		},
+	}
+	if err := s3tables.ApplyDefaultRetention(ctx, client, dir, entry); err != nil {
+		return fmt.Errorf("create entry %s/%s: %w", dir, fileName, err)
 	}
 	if len(content) <= inlineContentLimit {
 		entry.Content = content
