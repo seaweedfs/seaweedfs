@@ -2755,10 +2755,11 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 	// ?response-cache-control=no-cache&response-content-type=application/json
 	// This allows presigned URLs to control how browsers handle the downloaded content.
 	// AWS requires the request to be signed; anonymous requests must not influence
-	// how the stored object is served.
+	// how the stored object is served. Names match exactly: signature V2 signs
+	// no other spelling of them.
 	if r != nil && getRequestAuthType(r) != authTypeAnonymous {
 		for queryParam, headerValue := range r.URL.Query() {
-			if normalizedHeader, ok := s3_constants.PassThroughHeaders[strings.ToLower(queryParam)]; ok && len(headerValue) > 0 && headerValue[0] != "" {
+			if normalizedHeader, ok := s3_constants.PassThroughHeaders[queryParam]; ok && len(headerValue) > 0 && headerValue[0] != "" {
 				w.Header().Set(normalizedHeader, headerValue[0])
 			}
 		}
