@@ -1697,21 +1697,24 @@ func namesPrincipal(principal interface{}) bool {
 
 // awsIAMMatch performs AWS IAM-compliant pattern matching with case-insensitivity and policy variable support
 func awsIAMMatch(pattern, value string, evalCtx *EvaluationContext) bool {
-	expand := func(v string) string { return expandPolicyVariables(v, evalCtx) }
-	return wildcard.MatchesExpandedWildcard(pattern, policyVariablePattern, expand, value, true)
+	return wildcard.MatchesExpandedWildcard(pattern, policyVariablePattern, policyVariableLookup(evalCtx), value, true)
 }
 
 // awsIAMResourceMatch matches resource ARNs case-sensitively: object keys and
 // identity names that differ only in case name different resources.
 func awsIAMResourceMatch(pattern, value string, evalCtx *EvaluationContext) bool {
-	expand := func(v string) string { return expandPolicyVariables(v, evalCtx) }
-	return wildcard.MatchesExpandedWildcard(pattern, policyVariablePattern, expand, value, false)
+	return wildcard.MatchesExpandedWildcard(pattern, policyVariablePattern, policyVariableLookup(evalCtx), value, false)
 }
 
 // expandPolicyVariables substitutes AWS policy variables in the pattern
 func expandPolicyVariables(pattern string, evalCtx *EvaluationContext) string {
 	// Use pre-compiled regexp for efficient single-pass substitution
-	result := policyVariablePattern.ReplaceAllStringFunc(pattern, func(match string) string {
+	return policyVariablePattern.ReplaceAllStringFunc(pattern, policyVariableLookup(evalCtx))
+}
+
+// policyVariableLookup returns the function that gives the value of one ${variable}.
+func policyVariableLookup(evalCtx *EvaluationContext) func(string) string {
+	return func(match string) string {
 		// Extract variable name from ${variable}
 		variable := policy_engine.CanonicalConditionKey(match[2 : len(match)-1])
 		if policy_engine.IsEscapedCharacter(variable) {
@@ -1736,9 +1739,7 @@ func expandPolicyVariables(pattern string, evalCtx *EvaluationContext) string {
 
 		// Value is a non-scalar (array/object) we can't meaningfully substitute
 		return match
-	})
-
-	return result
+	}
 }
 
 // stringifyClaimValue converts a claim value to its string form for policy
