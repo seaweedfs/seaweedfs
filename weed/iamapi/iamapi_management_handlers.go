@@ -1470,7 +1470,7 @@ func changeIdentity(ctx context.Context, cm *credential.CredentialManager, s3cfg
 	loaded := s3cfg.Identities[i]
 	var refused *IamError
 	err := cm.ChangeUser(ctx, userName, func(stored *iam_pb.Identity) error {
-		if err := s3api.RevokedByChangeError(ctx, loaded, stored); err != nil {
+		if err := s3api.RevokedByChangeError(ctx, s3cfg, loaded, stored); err != nil {
 			return err
 		}
 		s3cfg.Identities[i] = stored

@@ -541,6 +541,7 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	// where others have a role. It has the rights the user has now, and ends
 	// with the user or the key it was requested with.
 	policyNames, userIsAdmin := sessionInfo.Policies, false
+	var sessionUser *Identity
 	owner := utils.ExtractUserNameFromPrincipal(sessionInfo.RoleArn)
 	if owner != "" {
 		user := iam.lookupByIdentityName(owner)
@@ -556,6 +557,7 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 			}
 		}
 		policyNames, userIsAdmin = iam.attachedPolicyNames(user), user.isAdmin()
+		sessionUser = user
 	}
 
 	// Validate required credential fields
@@ -639,6 +641,8 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 		PrincipalArn: sessionInfo.Principal,
 		PolicyNames:  policyNames, // Populate PolicyNames for IAM authorization
 		Claims:       claims,      // Populate Claims for policy variable substitution
+		sessionUser:  sessionUser,
+		sessionKey:   sessionInfo.BoundAccessKeyId,
 	}
 	// ParentUser is set only for OIDC-federated sessions (see
 	// AssumeRoleWithWebIdentity), so it gates the audit identity claim: without

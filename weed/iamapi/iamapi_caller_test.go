@@ -20,6 +20,7 @@ import (
 // and not as it was when the request was authenticated or when the users were loaded.
 func TestRequestOfAUserThatWasDisabledMeanwhile(t *testing.T) {
 	const keyId, secret = "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+	const accountKeyId, accountSecret = "AKIASERVICEACCOUNT00", "service-account-secret-for-tests-only"
 	const reactivate = "Action=UpdateAccessKey&UserName=power_user&Status=Active&AccessKeyId=" + keyId
 	ctx := context.Background()
 	store := &memory.MemoryStore{}
@@ -34,33 +35,47 @@ func TestRequestOfAUserThatWasDisabledMeanwhile(t *testing.T) {
 	server := httptest.NewServer(router)
 	t.Cleanup(server.Close)
 
-	changes := map[string]func() error{
-		"user disabled": func() error {
-			return cm.ChangeUser(ctx, "power_user", func(ident *iam_pb.Identity) error {
-				ident.Disabled = true
-				return nil
-			})
-		},
-		"key deactivated": func() error {
-			return cm.ChangeUser(ctx, "power_user", func(ident *iam_pb.Identity) error {
-				ident.Credentials[0].Status = accessKeyStatusInactive
-				return nil
-			})
-		},
-		"user deleted": func() error { return cm.DeleteUser(ctx, "power_user") },
+	config := &iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{{Name: "power_user", Credentials: []*iam_pb.Credential{{AccessKey: keyId, SecretKey: secret}}}},
+		ServiceAccounts: []*iam_pb.ServiceAccount{{
+			Id: "sa:power_user:1", ParentUser: "power_user", Credential: &iam_pb.Credential{AccessKey: accountKeyId, SecretKey: accountSecret},
+		}},
 	}
-	for what, change := range changes {
+	require.NoError(t, store.CreateServiceAccount(ctx, config.ServiceAccounts[0]))
+	disableUser := func() error {
+		return cm.ChangeUser(ctx, "power_user", func(ident *iam_pb.Identity) error {
+			ident.Disabled = true
+			return nil
+		})
+	}
+	disableKey := func() error {
+		return cm.ChangeUser(ctx, "power_user", func(ident *iam_pb.Identity) error {
+			ident.Credentials[0].Status = accessKeyStatusInactive
+			return nil
+		})
+	}
+	deleteUser := func() error { return cm.DeleteUser(ctx, "power_user") }
+	for _, tt := range []struct {
+		what          string
+		keyId, secret string
+		change        func() error
+		deleted       bool
+	}{
+		{"user disabled", keyId, secret, disableUser, false},
+		{"key deactivated", keyId, secret, disableKey, false},
+		{"user deleted", keyId, secret, deleteUser, true},
+		{"user of the service account disabled", accountKeyId, accountSecret, disableUser, false},
+		{"user of the service account deleted", accountKeyId, accountSecret, deleteUser, true},
+	} {
 		for _, body := range []string{reactivate, "Action=CreateAccessKey&UserName=power_user"} {
 			for _, when := range []string{"before the users are loaded", "after that"} {
-				t.Run(body[:22]+"/"+what+" "+when, func(t *testing.T) {
-					require.NoError(t, store.SaveConfiguration(ctx, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{
-						Name:        "power_user",
-						Credentials: []*iam_pb.Credential{{AccessKey: keyId, SecretKey: secret}},
-					}}}))
-					require.Equal(t, http.StatusOK, postSignedIamAction(t, server.URL, keyId, secret, "", reactivate).StatusCode)
+				t.Run(body[:22]+"/"+tt.what+" "+when, func(t *testing.T) {
+					require.NoError(t, store.SaveConfiguration(ctx, config))
+					require.NoError(t, iam.ReplaceS3ApiConfiguration(config))
+					require.Equal(t, http.StatusOK, postSignedIamAction(t, server.URL, tt.keyId, tt.secret, "", reactivate).StatusCode)
 					var changed *iam_pb.Identity
 					run := func() {
-						assert.NoError(t, change())
+						assert.NoError(t, tt.change())
 						changed, _ = cm.GetUser(ctx, "power_user")
 					}
 					if when == "after that" {
@@ -69,11 +84,11 @@ func TestRequestOfAUserThatWasDisabledMeanwhile(t *testing.T) {
 						run()
 					}
 
-					response := postSignedIamAction(t, server.URL, keyId, secret, "", body)
+					response := postSignedIamAction(t, server.URL, tt.keyId, tt.secret, "", body)
 					answer, err := io.ReadAll(response.Body)
 					require.NoError(t, err)
 					wantStatus, wantCode := http.StatusForbidden, "InvalidClientTokenId"
-					if what == "user deleted" && when == "after that" {
+					if tt.deleted && when == "after that" {
 						wantStatus, wantCode = http.StatusNotFound, "NoSuchEntity"
 					}
 					assert.Equal(t, wantStatus, response.StatusCode, string(answer))

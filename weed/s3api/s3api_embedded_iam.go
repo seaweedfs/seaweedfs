@@ -103,41 +103,48 @@ var errRevokedCaller = errors.New("the access key that signed the request does n
 // by s3cfg. Requests are carried out one after another: an earlier one may have disabled or
 // deleted the caller, and this one must not undo that.
 func RevokedCallerError(ctx context.Context, cm *credential.CredentialManager, s3cfg *iam_pb.S3ApiConfiguration) error {
-	accessKey := s3_constants.StoredAccessKeyIdFromContext(ctx)
-	caller, _ := s3_constants.IdentityFromContext(ctx).(*Identity)
+	caller, accessKey := callerAndKey(ctx)
 	if accessKey == "" || caller == nil || caller.IsStatic || cm != nil && cm.IsStaticIdentity(caller.Name) {
 		return nil
 	}
 	for _, ident := range s3cfg.Identities {
-		if keyWorks(ident, accessKey) {
+		if keyWorks(ident, s3cfg.ServiceAccounts, accessKey) {
 			return nil
-		}
-	}
-	for _, sa := range s3cfg.ServiceAccounts {
-		if sa.Credential.GetAccessKey() == accessKey && !sa.Disabled && sa.Credential.Status != iamAccessKeyStatusInactive {
-			if parent := findIdentityByName(s3cfg, sa.ParentUser); parent != nil && !parent.Disabled {
-				return nil
-			}
 		}
 	}
 	return errRevokedCaller
 }
 
 // RevokedByChangeError is RevokedCallerError for a change of the caller's own user: the access key
-// worked for the user as loaded, and may not for the user as stored by now.
-func RevokedByChangeError(ctx context.Context, loaded, stored *iam_pb.Identity) error {
-	accessKey := s3_constants.StoredAccessKeyIdFromContext(ctx)
-	if accessKey == "" || !keyWorks(loaded, accessKey) || keyWorks(stored, accessKey) {
+// worked for the user as loaded with s3cfg, and may not for the user as stored by now.
+func RevokedByChangeError(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, loaded, stored *iam_pb.Identity) error {
+	_, accessKey := callerAndKey(ctx)
+	if accessKey == "" || !keyWorks(loaded, s3cfg.ServiceAccounts, accessKey) || keyWorks(stored, s3cfg.ServiceAccounts, accessKey) {
 		return nil
 	}
 	return errRevokedCaller
 }
 
-// keyWorks reports whether requests of a user can be signed with an access key.
-func keyWorks(ident *iam_pb.Identity, accessKey string) bool {
-	return !ident.Disabled && slices.ContainsFunc(ident.Credentials, func(cred *iam_pb.Credential) bool {
-		return cred.AccessKey == accessKey && cred.Status != iamAccessKeyStatusInactive
-	})
+// callerAndKey returns the identity that signed a request and the stored access key it did so
+// with. For a session of a user, these are the user and the key it was requested with.
+func callerAndKey(ctx context.Context) (*Identity, string) {
+	caller, _ := s3_constants.IdentityFromContext(ctx).(*Identity)
+	if caller != nil && caller.sessionUser != nil {
+		return caller.sessionUser, caller.sessionKey
+	}
+	return caller, s3_constants.StoredAccessKeyIdFromContext(ctx)
+}
+
+// keyWorks reports whether an access key, of the user or of one of its service accounts, can
+// sign requests.
+func keyWorks(ident *iam_pb.Identity, accounts []*iam_pb.ServiceAccount, accessKey string) bool {
+	works := func(cred *iam_pb.Credential) bool {
+		return cred.GetAccessKey() == accessKey && cred.Status != iamAccessKeyStatusInactive
+	}
+	return !ident.Disabled && (slices.ContainsFunc(ident.Credentials, works) ||
+		slices.ContainsFunc(accounts, func(sa *iam_pb.ServiceAccount) bool {
+			return sa.ParentUser == ident.Name && !sa.Disabled && works(sa.Credential)
+		}))
 }
 
 // groupsWithMember returns the groups in s3cfg that list userName as a member. Taken before a
@@ -177,7 +184,7 @@ func (e *EmbeddedIamApi) changeIdentity(ctx context.Context, s3cfg *iam_pb.S3Api
 	loaded := s3cfg.Identities[i]
 	var refused *iamError
 	err := e.credentialManager.ChangeUser(ctx, userName, func(stored *iam_pb.Identity) error {
-		if err := RevokedByChangeError(ctx, loaded, stored); err != nil {
+		if err := RevokedByChangeError(ctx, s3cfg, loaded, stored); err != nil {
 			return err
 		}
 		s3cfg.Identities[i] = stored

@@ -177,6 +177,10 @@ type Identity struct {
 	IdentityClaim        string                 // Authoritative OIDC identity claim for audit logging (preferred_username/email/sub); empty for non-federated sessions
 	Certificates         []*iam_pb.CertificateMatch
 	formerOwnerID        string // what earlier versions recorded as the owner for an OIDC bearer token: its bare subject
+
+	// The user of a session that has a user instead of a role, and the access key it was requested with.
+	sessionUser *Identity
+	sessionKey  string
 }
 
 const principalTagPrefix = "aws:PrincipalTag/"

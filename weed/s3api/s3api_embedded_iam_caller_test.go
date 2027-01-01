@@ -20,62 +20,86 @@ import (
 // What a user asks for is decided on the user as it is stored when the request is carried out,
 // and not as it was when the request was authenticated or when the users were loaded.
 func TestIamRequestOfAUserThatWasDisabledMeanwhile(t *testing.T) {
-	const keyId, secret = "AKIACALLERALICE00000", "alice-secret-for-loopback-tests-only"
 	ctx := context.Background()
 	store := &memory.MemoryStore{}
 	require.NoError(t, store.Initialize(nil, ""))
 	shared := &sharedStore{MemoryStore: store}
 	cm := &credential.CredentialManager{Store: shared}
-	s3iam := newRevokeIAM(t, revokeIdentity("alice", keyId, secret))
-	s3iam.SetCredentialManagerForTest(cm)
-	api := &EmbeddedIamApi{iam: s3iam, credentialManager: cm}
+	h := newUserSessionSTS(t)
+	h.iam.SetCredentialManagerForTest(cm)
+	api := &EmbeddedIamApi{iam: h.iam, credentialManager: cm}
+	accountKey := STSCredentials{AccessKeyId: "accountkey", SecretAccessKey: "accountsecret"}
+	users := func() *iam_pb.S3ApiConfiguration {
+		return &iam_pb.S3ApiConfiguration{
+			Identities: []*iam_pb.Identity{sessionUserBoss()},
+			ServiceAccounts: []*iam_pb.ServiceAccount{{Id: "sa:boss:1", ParentUser: "boss", Credential: &iam_pb.Credential{
+				AccessKey: accountKey.AccessKeyId, SecretKey: accountKey.SecretAccessKey,
+			}}},
+		}
+	}
+	require.NoError(t, store.CreateServiceAccount(ctx, users().ServiceAccounts[0]))
+	require.NoError(t, h.iam.loadS3ApiConfiguration(users()))
+	session := requestSession(t, h, sessionBossKey, assumeSelf)
 
-	request := func(t *testing.T, form url.Values) *httptest.ResponseRecorder {
+	request := func(t *testing.T, signer STSCredentials, form url.Values) *httptest.ResponseRecorder {
 		t.Helper()
 		req, err := newTestRequest(http.MethodPost, "http://127.0.0.1:8333/", int64(len(form.Encode())), strings.NewReader(form.Encode()))
 		require.NoError(t, err)
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		require.NoError(t, signRequestV4(req, keyId, secret))
+		if signer.SessionToken != "" {
+			req.Header.Set("X-Amz-Security-Token", signer.SessionToken)
+		}
+		require.NoError(t, signRequestV4(req, signer.AccessKeyId, signer.SecretAccessKey))
 		recorder := httptest.NewRecorder()
-		s3iam.AuthIamManagement(api.DoActions)(recorder, req)
+		h.iam.AuthIamManagement(api.DoActions)(recorder, req)
 		return recorder
 	}
-	disable := map[string]func(ident *iam_pb.Identity){
-		"user": func(ident *iam_pb.Identity) { ident.Disabled = true },
-		"key":  func(ident *iam_pb.Identity) { ident.Credentials[0].Status = iamAccessKeyStatusInactive },
-	}
+	disableUser := func(ident *iam_pb.Identity) { ident.Disabled = true }
+	disableKey := func(ident *iam_pb.Identity) { ident.Credentials[0].Status = iamAccessKeyStatusInactive }
 	actions := []url.Values{
-		{"Action": {"UpdateAccessKey"}, "AccessKeyId": {keyId}, "Status": {iamAccessKeyStatusActive}},
+		{"Action": {"UpdateAccessKey"}, "AccessKeyId": {sessionBossKey.AccessKeyId}, "Status": {iamAccessKeyStatusActive}},
 		{"Action": {"CreateAccessKey"}},
 	}
 
-	for what, change := range disable {
+	for _, tt := range []struct {
+		what   string
+		signer STSCredentials
+		change func(ident *iam_pb.Identity)
+	}{
+		{"user", sessionBossKey, disableUser},
+		{"key", sessionBossKey, disableKey},
+		{"user of the service account", accountKey, disableUser},
+		{"user of the session", session, disableUser},
+		{"key of the session", session, disableKey},
+	} {
 		for _, form := range actions {
-			form.Set("UserName", "alice")
+			form.Set("UserName", "boss")
 			for _, when := range []string{"before the users are loaded", "after that"} {
-				t.Run(form.Get("Action")+"/"+what+" "+when, func(t *testing.T) {
-					require.NoError(t, store.SaveConfiguration(ctx, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{revokeIdentity("alice", keyId, secret)}}))
-					require.Equal(t, http.StatusOK, request(t, actions[0]).Code)
+				t.Run(form.Get("Action")+"/"+tt.what+" "+when, func(t *testing.T) {
+					require.NoError(t, store.SaveConfiguration(ctx, users()))
+					require.NoError(t, h.iam.loadS3ApiConfiguration(users()))
+					ok := request(t, tt.signer, actions[0])
+					require.Equal(t, http.StatusOK, ok.Code, ok.Body.String())
 					var disabled *iam_pb.Identity
-					disableUser := func() {
-						require.NoError(t, cm.ChangeUser(ctx, "alice", func(ident *iam_pb.Identity) error {
-							change(ident)
+					disable := func() {
+						require.NoError(t, cm.ChangeUser(ctx, "boss", func(ident *iam_pb.Identity) error {
+							tt.change(ident)
 							return nil
 						}))
 						var err error
-						disabled, err = cm.GetUser(ctx, "alice")
+						disabled, err = cm.GetUser(ctx, "boss")
 						require.NoError(t, err)
 					}
 					if when == "after that" {
-						shared.changeByOther = disableUser
+						shared.changeByOther = disable
 					} else {
-						disableUser()
+						disable()
 					}
 
-					response := request(t, form)
+					response := request(t, tt.signer, form)
 					assert.Equal(t, http.StatusForbidden, response.Code, response.Body.String())
 					assert.Contains(t, response.Body.String(), "InvalidClientTokenId")
-					stored, err := cm.GetUser(ctx, "alice")
+					stored, err := cm.GetUser(ctx, "boss")
 					require.NoError(t, err)
 					assert.Equal(t, disabled.String(), stored.String())
 				})
@@ -105,6 +129,9 @@ func TestRevokedCallerErrorOfOtherKeys(t *testing.T) {
 		{"GONE", &Identity{Name: "alice"}, true},
 		{"STATIC", &Identity{Name: "admin", IsStatic: true}, false},
 		{"", &Identity{Name: "session"}, false},
+		{"", &Identity{Name: "session", sessionUser: &Identity{Name: "alice"}, sessionKey: "ACCOUNT"}, false},
+		{"", &Identity{Name: "session", sessionUser: &Identity{Name: "alice"}, sessionKey: "GONE"}, true},
+		{"", &Identity{Name: "session", sessionUser: &Identity{Name: "admin", IsStatic: true}, sessionKey: "STATIC"}, false},
 	} {
 		ctx := s3_constants.SetIdentityInContext(context.Background(), tt.caller)
 		ctx = s3_constants.SetStoredAccessKeyIdInContext(ctx, tt.key, "secret")
