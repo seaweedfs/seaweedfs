@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"fmt"
 	"os"
 	"syscall"
 	"testing"
@@ -101,6 +102,11 @@ func assertContent(t *testing.T, v *Volume, want ...string) {
 	}
 }
 
+// lastAppends is what a volume notes of its last append and its last write.
+func lastAppends(v *Volume) string {
+	return fmt.Sprint(v.lastAppendAtNs, v.lastWriteAppendAtNs, v.lastWriteNeedleKey, v.lastWriteDeleted, v.lastModifiedTsSeconds)
+}
+
 // What finds no room in the index fails and leaves nothing behind in the .dat. It works
 // once there is room, without a restart.
 func TestVolumeGoesOnAfterAFullIndexDisk(t *testing.T) {
@@ -150,7 +156,7 @@ func TestVolumeGoesOnAfterAFullIndexDisk(t *testing.T) {
 			require.NoError(t, write(1, "one", false, false)(t, v))
 			require.NoError(t, write(2, "two", false, false)(t, v))
 			size, _, _ := v.DataBackend.GetStat()
-			before, expiry := v.appendState(), v.lastModifiedTsSeconds
+			before := lastAppends(v)
 
 			index := v.nm
 			v.nm = &fullIndexDisk{NeedleMapper: index}
@@ -158,8 +164,7 @@ func TestVolumeGoesOnAfterAFullIndexDisk(t *testing.T) {
 			v.nm = index
 			after, _, _ := v.DataBackend.GetStat()
 			assert.Equal(t, size, after, "size of the .dat")
-			assert.Equal(t, before, v.appendState())
-			assert.Equal(t, expiry, v.lastModifiedTsSeconds)
+			assert.Equal(t, before, lastAppends(v))
 			assertContent(t, v, "one", "two", "")
 
 			assert.NoError(t, tt.do(t, v))
@@ -209,6 +214,22 @@ func TestBatchThatFillsTheIndexDisk(t *testing.T) {
 	v = reopenCountingVolume(t, v)
 	assert.False(t, v.IsReadOnly())
 	assertContent(t, v, "", "two", "three", "four")
+}
+
+// A batch leaves the same notes as the requests of it that were done.
+func TestLastAppendsOfABatchThatFillsTheIndexDisk(t *testing.T) {
+	v, _ := newCountingVolume(t)
+	_, _, _, err := v.writeNeedle2(fixedNeedle(1, "one"), true, false, false)
+	require.NoError(t, err)
+	_, _, _, err = v.writeNeedle2(fixedNeedle(2, "two"), true, false, false)
+	require.NoError(t, err)
+	v.nm = &fullIndexDisk{NeedleMapper: v.nm, room: 1}
+	last := fixedNeedle(2, "")
+	v.processBatch([]*needle.AsyncRequest{needle.NewAsyncRequest(last, false), needle.NewAsyncRequest(fixedNeedle(3, "three"), true)})
+	assertContent(t, v, "one", "", "")
+	assert.Equal(t, last.AppendAtNs, v.lastAppendAtNs)
+	assert.True(t, v.lastWriteDeleted)
+	assert.Zero(t, v.lastWriteAppendAtNs)
 }
 
 // A delete that came before the write was done is answered already. Its tombstone stays, for

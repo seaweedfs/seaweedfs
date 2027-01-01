@@ -258,9 +258,10 @@ impl SortedFileNeedleMap {
 
         let mut tail = self.tail.lock().unwrap();
         if let Err(e) = write_at(&file, &buf, tail.offset) {
-            // A load refuses an index that ends in part of a row.
-            if file.metadata()?.len() > tail.offset {
-                file.set_len(tail.offset)?;
+            // A load refuses an index that ends in part of a row. If that
+            // stays, it is no failure that leaves the index as it was.
+            if file.metadata().map_err(io::Error::other)?.len() > tail.offset {
+                file.set_len(tail.offset).map_err(io::Error::other)?;
             }
             return Err(e);
         }

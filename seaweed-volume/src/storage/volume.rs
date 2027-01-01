@@ -2307,30 +2307,12 @@ pub(crate) struct VolumeIo {
     last_compact_revision: u16,
 }
 
-/// What a volume knows of its last appends.
-#[derive(Clone, Copy)]
-struct AppendState {
-    last_append_at_ns: u64,
-    last_write_append_at_ns: u64,
-    last_write_needle_key: NeedleId,
-    last_write_deleted: bool,
-}
-
 impl VolumeIo {
-    fn append_state(&self) -> AppendState {
-        AppendState {
-            last_append_at_ns: self.last_append_at_ns,
-            last_write_append_at_ns: self.last_write_append_at_ns,
-            last_write_needle_key: self.last_write_needle_key,
-            last_write_deleted: self.last_write_deleted,
-        }
-    }
-
-    fn set_append_state(&mut self, s: AppendState) {
-        self.last_append_at_ns = s.last_append_at_ns;
-        self.last_write_append_at_ns = s.last_write_append_at_ns;
-        self.last_write_needle_key = s.last_write_needle_key;
-        self.last_write_deleted = s.last_write_deleted;
+    /// Takes in that a needle was written and indexed.
+    fn note_write(&mut self, id: NeedleId, append_at_ns: u64) {
+        self.last_write_append_at_ns = append_at_ns;
+        self.last_write_needle_key = id;
+        self.last_write_deleted = false;
     }
 }
 
@@ -4357,20 +4339,9 @@ impl Volume {
         {
             let _guard = self.data_file_access_control.write_lock();
             let mut io = self.io.write().unwrap();
-            // The state before each entry, for one that is taken back.
-            let mut states = Vec::with_capacity(run.len());
-            for ((n, _), r) in run.iter().zip(&staged) {
-                states.push(io.append_state());
-                if !matches!(r, Ok(Some(_))) {
-                    continue;
-                }
-                io.last_append_at_ns = n.append_at_ns;
-                if n.append_at_ns > io.last_write_append_at_ns {
-                    io.last_write_append_at_ns = n.append_at_ns;
-                    io.last_write_needle_key = n.id;
-                    io.last_write_deleted = false;
-                }
-            }
+            // The time of the last append before each entry, for take_back.
+            let mut before = io.last_append_at_ns;
+            io.last_append_at_ns = last_append_at_ns;
 
             // An entry that fails to publish for a full disk is taken back
             // with those after it. Another failure of a durable one stops the
@@ -4382,8 +4353,9 @@ impl Volume {
                 if let Some(e) = &refused {
                     *r = Err(self.check_writable().err().unwrap_or_else(|| run_error(e)));
                 } else if let Ok(Some(offset)) = *r {
-                    let before = may_take_back.then_some(states[i]);
-                    if let Err(e) = self.publish_write(&mut io, n, offset, before, *fsync) {
+                    let back_to = may_take_back.then_some(before);
+                    before = n.append_at_ns;
+                    if let Err(e) = self.publish_write(&mut io, n, offset, back_to, *fsync) {
                         if *fsync || matches!(&e, VolumeError::Io(e) if is_full_disk(e)) {
                             refused = Some(run_error(&e));
                         }
@@ -4601,11 +4573,8 @@ impl Volume {
             return Err(VolumeError::Io(e));
         }
 
-        let before = io.append_state();
+        let before = io.last_append_at_ns;
         io.last_append_at_ns = n.append_at_ns;
-        io.last_write_append_at_ns = n.append_at_ns;
-        io.last_write_needle_key = n.id;
-        io.last_write_deleted = false;
 
         self.publish_write(io, n, offset, Some(before), fsync)?;
 
@@ -4755,32 +4724,50 @@ impl Volume {
     /// after there was no room for its row in the index: a map then fails with
     /// `is_full_disk` and has nothing of the row. No reader has resolved them,
     /// so the volume goes on as after an append that found no room in the
-    /// .dat. False if the record stays. Mirrors Go's takeBack.
-    fn take_back(&self, io: &mut VolumeIo, offset: u64, before: AppendState) -> bool {
-        // A delete has no record in a tiered volume.
-        if !self.has_remote_file()
-            && let Err(e) = self.truncate_dat(io, offset)
-        {
-            error!(
-                volume_id = self.id.0,
-                "failed to truncate the .dat back to {}: {}", offset, e
-            );
-            self.set_no_write_flag(NO_WRITE_OR_DELETE, true);
+    /// .dat. `before` is the time of the last append before it, or None if the
+    /// record has to stay: then the volume stops taking writes, as when it
+    /// cannot be cut off. False for that, and for any other error. Mirrors
+    /// Go's takeBack.
+    fn take_back(
+        &self,
+        io: &mut VolumeIo,
+        offset: u64,
+        before: Option<u64>,
+        index_error: &io::Error,
+    ) -> bool {
+        if !is_full_disk(index_error) {
             return false;
         }
-        io.set_append_state(before);
-        true
+        if let Some(before) = before {
+            // A delete has no record in a tiered volume.
+            let cut = if self.has_remote_file() {
+                Ok(())
+            } else {
+                self.truncate_dat(io, offset)
+            };
+            match cut {
+                Ok(()) => {
+                    io.last_append_at_ns = before;
+                    return true;
+                }
+                Err(e) => error!(
+                    volume_id = self.id.0,
+                    "failed to truncate the .dat back to {}: {}", offset, e
+                ),
+            }
+        }
+        self.set_no_write_flag(NO_WRITE_OR_DELETE, true);
+        false
     }
 
-    /// Index an appended needle. `fsync` means its record is already down.
-    /// `before` is the state before the append, or None if the record has to
-    /// stay.
+    /// Index an appended needle. `fsync` means its record is already down,
+    /// `before` is as in take_back.
     fn publish_write(
         &self,
         io: &mut VolumeIo,
         n: &Needle,
         offset: u64,
-        before: Option<AppendState>,
+        before: Option<u64>,
         fsync: bool,
     ) -> Result<(), VolumeError> {
         // Update needle map (uses n.size = full body size, matching Go's nm.Put)
@@ -4815,10 +4802,7 @@ impl Volume {
             };
             if let Err(e) = indexed {
                 self.check_read_only_disk(&e);
-                if let Some(before) = before
-                    && is_full_disk(&e)
-                    && self.take_back(io, offset, before)
-                {
+                if self.take_back(io, offset, before, &e) {
                     return Err(VolumeError::Io(e));
                 }
                 if fsync {
@@ -4837,6 +4821,7 @@ impl Volume {
                 return Err(VolumeError::Io(e));
             }
         }
+        io.note_write(n.id, n.append_at_ns);
         Ok(())
     }
 
@@ -5362,7 +5347,7 @@ impl Volume {
         offset: u64,
         may_take_back: bool,
     ) -> Result<(), VolumeError> {
-        let before = io.append_state();
+        let before = may_take_back.then_some(io.last_append_at_ns);
         io.last_append_at_ns = n.append_at_ns;
 
         // Update index
@@ -5370,7 +5355,7 @@ impl Volume {
             && let Err(e) = nm.delete(n.id, Offset::from_actual_offset(offset as i64))
         {
             self.check_read_only_disk(&e);
-            if may_take_back && is_full_disk(&e) && self.take_back(io, offset, before) {
+            if self.take_back(io, offset, before, &e) {
                 return Err(VolumeError::Io(e));
             }
             // The tombstone is down but may not be indexed. Stop taking writes
@@ -7450,11 +7435,8 @@ impl Volume {
         let landed_at = self.io_errors.mark();
 
         // Update lastAppendAtNs (matches Go L352: v.lastAppendAtNs = appendAtNs)
-        let before = io.append_state();
+        let before = io.last_append_at_ns;
         io.last_append_at_ns = append_at_ns;
-        io.last_write_append_at_ns = append_at_ns;
-        io.last_write_needle_key = needle_id;
-        io.last_write_deleted = false;
 
         // Update needle map index
         let offset = Offset::from_actual_offset(dat_size);
@@ -7462,11 +7444,10 @@ impl Volume {
             && let Err(e) = nm.put(needle_id, offset, size)
         {
             self.check_read_only_disk(&e);
-            if is_full_disk(&e) {
-                self.take_back(&mut io, dat_size as u64, before);
-            }
+            self.take_back(&mut io, dat_size as u64, Some(before), &e);
             return Err(VolumeError::Io(e));
         }
+        io.note_write(needle_id, append_at_ns);
         self.advance_last_modified(append_at_ns);
         if self.maybe_checkpoint_index(&mut io, false) {
             self.io_errors.record_success_at(landed_at);
@@ -12067,7 +12048,7 @@ mod tests {
             }));
             set_index_room(&v, room);
             let results = v.write_pending_needles(
-                &mut [(n, true), (pending_needle(2, b"two"), true)],
+                &mut [(n, true), (pending_needle(2, b"two"), false)],
                 &[Some(pending)],
             );
             if room == 2 {
