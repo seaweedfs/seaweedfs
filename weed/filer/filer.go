@@ -755,6 +755,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 
 	if entry.IsDirectory() {
 		entry.Attr.TtlSec = 0
+		if err := f.takeDirectoryOffLink(ctx, entry); err != nil {
+			return err
+		}
 	}
 
 	if entry.Attr.Atime.IsZero() {
@@ -1119,6 +1122,9 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 			return f.ensureParentDirectoryEntry(ctx, entry, dirParts, level-1, isFromOtherCluster)
 		}
 
+	} else if !dirEntry.IsDirectory() && len(dirEntry.HardLinkId) > 0 {
+		// The file's other names have the same chunks, so this one stays a name of it.
+		glog.V(1).InfofCtx(ctx, "%s is a hard-linked file and stays one above %s", dirPath, entry.FullPath)
 	} else if !dirEntry.IsDirectory() {
 		// S3 allows both "foo/bar" (object) and "foo/bar/xyzzy" (another
 		// object) to coexist because S3 has a flat key space. Promote the
@@ -1272,6 +1278,9 @@ func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 		if !oldEntry.IsDirectory() && entry.IsDirectory() {
 			glog.V(2).InfofCtx(ctx, "existing %s is a file", oldEntry.FullPath)
 			return fmt.Errorf("%s: %w", oldEntry.FullPath, filer_pb.ErrExistingIsFile)
+		}
+		if err := f.takeDirectoryOffLink(ctx, entry); err != nil {
+			return err
 		}
 		// A local write to a remote-backed entry leaves the copy on remote
 		// stale until a sync re-uploads it. Content changes that arrive
