@@ -1241,9 +1241,11 @@ func applyPresignedQueryHeaders(r *http.Request) s3err.ErrorCode {
 // (ACL, tagging, storage class, user metadata, encryption options, object lock)
 // that the server still persists to object metadata.
 func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPresigned bool) s3err.ErrorCode {
+	// The names are compared as extractSignedHeaders does, for what it took from the
+	// request is what is signed. strings.ToLower makes ASCII of some other letters.
 	signedSet := make(map[string]struct{}, len(signedHeaders))
 	for _, h := range signedHeaders {
-		signedSet[strings.ToLower(h)] = struct{}{}
+		signedSet[http.CanonicalHeaderKey(h)] = struct{}{}
 	}
 	var queryHeaders http.Header
 	if isPresigned && takesPresignedQueryHeaders(r) {
@@ -1254,7 +1256,7 @@ func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPres
 		if !strings.HasPrefix(lower, "x-amz-") && lower != s3_constants.SeaweedFSVectorSearchMode && !strings.EqualFold(name, s3_constants.SeaweedFSExtract) {
 			continue
 		}
-		if _, ok := signedSet[lower]; ok {
+		if _, ok := signedSet[name]; ok {
 			continue
 		}
 		if lower == sigV4PayloadHashHeader {
