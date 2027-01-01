@@ -1,6 +1,7 @@
 package iceberg
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -364,11 +365,27 @@ func (s *Server) flipTablePointer(ctx context.Context, bucketARN, identityName s
 		defer cancel()
 		bucketName, _ := s3tables.ParseBucketNameFromARN(bucketARN)
 		if current, readErr := s.getTable(readCtx, bucketName, pc.namespace, pc.tableName, identityName); readErr == nil && current.MetadataLocation == pc.newMetadataLoc {
-			pc.flippedVersionToken = current.VersionToken
+			// Without the token the table is not rolled back, which would
+			// undo what another request has changed since.
+			if recordAsSent(current, updateReq) {
+				pc.flippedVersionToken = current.VersionToken
+			}
 			return nil
 		}
 	}
 	return err
+}
+
+// recordAsSent reports whether the record holds all that the update sent, the
+// stored copy of the metadata included.
+func recordAsSent(record s3tables.GetTableResponse, sent *s3tables.UpdateTableRequest) bool {
+	if record.MetadataLocation != sent.MetadataLocation || record.MetadataVersion != sent.MetadataVersion ||
+		record.Metadata == nil || record.Metadata.Iceberg == nil || record.Metadata.Iceberg.TableUUID != sent.Metadata.Iceberg.TableUUID {
+		return false
+	}
+	stored, storedErr := json.Marshal(record.Metadata.FullMetadata)
+	want, wantErr := json.Marshal(sent.Metadata.FullMetadata)
+	return storedErr == nil && wantErr == nil && bytes.Equal(stored, want)
 }
 
 // rollbackTablePointers restores already-flipped tables to their full prior
@@ -383,8 +400,12 @@ func (s *Server) rollbackTablePointers(ctx context.Context, bucketARN, identityN
 		pc := &flipped[i]
 		// An update cannot clear a metadata location, so such a table keeps
 		// the transaction's metadata and file.
-		if pc.prevMetadataLoc == "" || pc.flippedVersionToken == "" {
+		if pc.prevMetadataLoc == "" {
 			glog.Errorf("Iceberg: CommitTransaction cannot roll back %s: it had no metadata location before the transaction", pc.tableName)
+			continue
+		}
+		if pc.flippedVersionToken == "" {
+			glog.Errorf("Iceberg: CommitTransaction does not roll back %s: another request has changed it since", pc.tableName)
 			continue
 		}
 		updateReq := buildTableRestoreRequest(bucketARN, pc)
