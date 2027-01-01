@@ -280,3 +280,28 @@ func TestFilerUploadChargeCoversExtractedMembers(t *testing.T) {
 		}
 	}
 }
+
+// With a charge capped at half the budget, an archive in its temp file leaves all
+// of it to the chunk buffers, and one in memory leaves what its spool does not take.
+func TestFilerExtractChunkBuffersWithACappedCharge(t *testing.T) {
+	const chunk = 4 << 20
+	fs := newLimitedFiler(64<<20, 0)
+	for _, tc := range []struct {
+		contentLength int64
+		wantBuffers   int
+	}{
+		{1 << 30, 4},
+		{32<<20 + 1, 4},
+		{32 << 20, 1},
+		{24 << 20, 2},
+		{12 << 20, 3},
+		{-1, 1},
+	} {
+		req := httptest.NewRequest(http.MethodPut, "/dir/a.zip?extract=zip&maxMB=4", strings.NewReader("data"))
+		req.ContentLength = tc.contentLength
+		charge := fs.uploadCharge(req)
+		if got := util.ChunkBuffers(fs.withUploadCharge(req, charge).Context(), chunk); got != tc.wantBuffers {
+			t.Errorf("%d bytes, charged %d: %d chunk buffers, want %d", tc.contentLength, charge, got, tc.wantBuffers)
+		}
+	}
+}

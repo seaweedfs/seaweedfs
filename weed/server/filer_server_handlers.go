@@ -203,7 +203,7 @@ func (fs *FilerServer) withUploadCharge(r *http.Request, charged int64) *http.Re
 		return r
 	}
 	if isExtractZip(r) {
-		charged -= filer.ZipSpoolCharge(r.ContentLength)
+		charged = filer.ZipMemberCharge(charged, r.ContentLength)
 	}
 	return r.WithContext(util.WithUploadCharge(r.Context(), charged))
 }

@@ -60,6 +60,16 @@ func ZipExtractUploadCharge(declared, chunk, limit int64) int64 {
 	return charge
 }
 
+// ZipMemberCharge is the part of a ZipExtractUploadCharge left for the chunk
+// buffers of a member. A spool that fits in memory stays there until the last
+// member is written; a longer archive is in its temp file before the first one.
+func ZipMemberCharge(charged, declared int64) int64 {
+	if declared > zipSpoolMemoryLimit {
+		return charged
+	}
+	return charged - ZipSpoolCharge(declared)
+}
+
 // SpoolZipReader buffers r into a seekable source for zip.NewReader: memory for
 // small archives, a temp file otherwise. At most maxArchiveBytes are buffered;
 // a non-positive limit falls back to ZipExtractMaxArchiveBytes. The returned

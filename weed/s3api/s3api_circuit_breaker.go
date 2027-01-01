@@ -138,7 +138,7 @@ func (cb *CircuitBreaker) limitHandler(f func(w http.ResponseWriter, r *http.Req
 			if cb.s3a.option.ConcurrentUploadLimit > 0 {
 				buffers := charged
 				if isExtractZip(r) {
-					buffers -= filer.ZipSpoolCharge(declaredUploadSize(r))
+					buffers = filer.ZipMemberCharge(charged, declaredUploadSize(r))
 				}
 				r = r.WithContext(util.WithUploadCharge(r.Context(), buffers))
 			}

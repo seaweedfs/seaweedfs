@@ -858,19 +858,22 @@ func TestLimitUploadSlotChargesExtractedArchive(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		mark          func(r *http.Request)
+		limit         int64
 		contentLength int64
 		wantCharge    int64
 		wantBuffers   int
 	}{
-		{"query", func(r *http.Request) { r.URL.RawQuery = "extract=zip" }, 1000, 1000 + chunk, 1},
-		{"header", func(r *http.Request) { r.Header.Set(s3_constants.SeaweedFSExtract, "zip") }, 1000, 1000 + chunk, 1},
-		{"snowball", func(r *http.Request) { r.Header.Set(s3_constants.AmzMetaSnowballAutoExtract, "true") }, 1000, 1000 + chunk, 1},
-		{"unknown length", func(r *http.Request) { r.URL.RawQuery = "extract=zip" }, -1, spool + chunk, 1},
-		{"large archive", func(r *http.Request) { r.URL.RawQuery = "extract=zip" }, 1 << 30, spool + 4*chunk, 4},
-		{"not extracted", func(r *http.Request) {}, 1000, 1000, 1},
+		{"query", func(r *http.Request) { r.URL.RawQuery = "extract=zip" }, 1 << 30, 1000, 1000 + chunk, 1},
+		{"header", func(r *http.Request) { r.Header.Set(s3_constants.SeaweedFSExtract, "zip") }, 1 << 30, 1000, 1000 + chunk, 1},
+		{"snowball", func(r *http.Request) { r.Header.Set(s3_constants.AmzMetaSnowballAutoExtract, "true") }, 1 << 30, 1000, 1000 + chunk, 1},
+		{"unknown length", func(r *http.Request) { r.URL.RawQuery = "extract=zip" }, 1 << 30, -1, spool + chunk, 1},
+		{"large archive", func(r *http.Request) { r.URL.RawQuery = "extract=zip" }, 1 << 30, 1 << 30, spool + 4*chunk, 4},
+		{"large archive, capped charge", func(r *http.Request) { r.URL.RawQuery = "extract=zip" }, 64 << 20, 1 << 30, 32 << 20, 4},
+		{"spool in memory, capped charge", func(r *http.Request) { r.URL.RawQuery = "extract=zip" }, 64 << 20, 24 << 20, 32 << 20, 2},
+		{"not extracted", func(r *http.Request) {}, 1 << 30, 1000, 1000, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cb := newUploadLimitedCircuitBreaker(&S3ApiServerOption{ConcurrentUploadLimit: 1 << 30, MaxMB: 4})
+			cb := newUploadLimitedCircuitBreaker(&S3ApiServerOption{ConcurrentUploadLimit: tc.limit, MaxMB: 4})
 			req := putRequest(context.Background(), 1)
 			req.ContentLength = tc.contentLength
 			tc.mark(req)
