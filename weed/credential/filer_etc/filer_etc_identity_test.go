@@ -477,6 +477,37 @@ func TestRenameThatCannotRemoveTheOldRecord(t *testing.T) {
 		assert.Nil(t, storedIdentity(t, server, "bob"))
 	})
 
+	for _, when := range []string{"alice.json", "bob.json"} {
+		t.Run("another user has the new name before the delete of "+when, func(t *testing.T) {
+			server, err := rename(t, func(server *policyTestFilerServer, name string) error {
+				if name == when {
+					setEntry(server, identDir, "bob.json", []byte(`{"name":"bob","actions":["Read:b"]}`))
+				}
+				if name == "alice.json" {
+					return unavailable
+				}
+				return nil
+			})
+			require.Error(t, err)
+			assert.NotNil(t, storedIdentity(t, server, "alice"))
+			assert.Equal(t, []string{"Read:b"}, storedIdentity(t, server, "bob").GetActions())
+		})
+	}
+
+	t.Run("another server saves the same record under the new name", func(t *testing.T) {
+		server, err := rename(t, func(server *policyTestFilerServer, name string) error {
+			if name != "alice.json" {
+				return nil
+			}
+			server.mu.Lock()
+			defer server.mu.Unlock()
+			server.entries[filerEntryKey(identDir, "bob.json")].Attributes.MtimeNs++
+			return unavailable
+		})
+		require.Error(t, err)
+		assert.NotNil(t, storedIdentity(t, server, "bob"))
+	})
+
 	t.Run("the request removed it and its answer was lost", func(t *testing.T) {
 		server, err := rename(t, func(server *policyTestFilerServer, name string) error {
 			remove(server, name)
@@ -494,6 +525,17 @@ func TestRenameThatCannotRemoveTheOldRecord(t *testing.T) {
 		require.ErrorIs(t, store.UpdateUser(ctx, "alice", &iam_pb.Identity{Name: "bob"}), credential.ErrUserNotFound)
 		assert.Nil(t, storedIdentity(t, server, "bob"))
 	})
+}
+
+func TestRenameWhoseCreateLostItsAnswer(t *testing.T) {
+	ctx := context.Background()
+	store, server := newPolicyTestStoreWithServer(t)
+	require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "alice", Actions: []string{"Read:a"}}))
+	server.afterCreate = func(string, string) error { return status.Error(codes.Unavailable, "filer is restarting") }
+
+	require.NoError(t, store.UpdateUser(ctx, "alice", &iam_pb.Identity{Name: "bob", Actions: []string{"Read:a"}}))
+	assert.Nil(t, storedIdentity(t, server, "alice"))
+	assert.Equal(t, []string{"Read:a"}, storedIdentity(t, server, "bob").GetActions())
 }
 
 func TestRenameKeepsAUserOfTheNewName(t *testing.T) {
