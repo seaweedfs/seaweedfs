@@ -94,20 +94,17 @@ func (c *commandS3BucketLifecycleFastpath) Do(args []string, commandEnv *Command
 			return nil
 		}
 
-		if entry.Extended == nil {
-			entry.Extended = make(map[string][]byte)
-		}
 		state := "disabled"
 		if *enable {
-			entry.Extended[s3_constants.ExtLifecycleTtlFastPathKey] = []byte("true")
 			state = "enabled"
-		} else {
-			delete(entry.Extended, s3_constants.ExtLifecycleTtlFastPathKey)
 		}
-
-		if _, err := client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
-			Directory: filerBucketsPath,
-			Entry:     entry,
+		if err := filer_pb.MutateEntry(context.Background(), client, filerBucketsPath, *bucketName, func(entry *filer_pb.Entry) error {
+			if *enable {
+				entry.Extended[s3_constants.ExtLifecycleTtlFastPathKey] = []byte("true")
+			} else {
+				delete(entry.Extended, s3_constants.ExtLifecycleTtlFastPathKey)
+			}
+			return nil
 		}); err != nil {
 			return fmt.Errorf("failed to update bucket: %w", err)
 		}

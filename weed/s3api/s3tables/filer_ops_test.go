@@ -8,6 +8,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -90,6 +91,19 @@ func TestDeleteDirectoryIfMatchesReportsAVanishedEntry(t *testing.T) {
 		&filer_pb.Entry{Extended: map[string][]byte{ExtendedKeyMetadata: []byte("{}")}})
 
 	assert.ErrorIs(t, err, ErrConcurrentUpdate)
+}
+
+// A retry does not get past a write-once file, so it is no concurrent update.
+func TestDeleteDirectoryReportsAWriteOnceFile(t *testing.T) {
+	stub := &deleteEntryStub{SeaweedFilerClient: s3tablestest.Start(t).Client, err: status.Error(codes.FailedPrecondition, constants.ErrMsgHoldsWriteOnce)}
+	for name, err := range map[string]error{
+		"deleteDirectory":          (&S3TablesHandler{}).deleteDirectory(context.Background(), stub, "/buckets/b/ns/t"),
+		"deleteDirectoryIfMatches": (&S3TablesHandler{}).deleteDirectoryIfMatches(context.Background(), stub, "/buckets/b/ns/t", &filer_pb.Entry{}),
+	} {
+		assert.ErrorIs(t, err, ErrObjectLocked, name)
+		assert.NotErrorIs(t, err, ErrConcurrentUpdate, name)
+		assert.ErrorContains(t, err, "write-once", name)
+	}
 }
 
 // A precondition delete the filer refuses inside the response is not a

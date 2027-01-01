@@ -149,3 +149,18 @@ func TestTrustedProxies_ExtractSourceIP_UnixSocket(t *testing.T) {
 		t.Errorf("unix socket: want @, got %s", got)
 	}
 }
+
+// A link-local peer has the name of the interface after its address.
+func TestTrustedProxies_LinkLocalPeer(t *testing.T) {
+	r := newReq("[fe80::1%eth0]:1234", "fe80::2%eth1", "")
+	if got := NewTrustedProxies(nil).ExtractSourceIP(r); got != "fe80::1" {
+		t.Errorf("direct peer: want fe80::1, got %q", got)
+	}
+	tp := NewTrustedProxies([]string{"fe80::1"})
+	if !tp.IsTrustedPeer(r) {
+		t.Error("peer in allowlist should be trusted")
+	}
+	if got := tp.ExtractSourceIP(r); got != "fe80::2" {
+		t.Errorf("forwarded peer: want fe80::2, got %q", got)
+	}
+}

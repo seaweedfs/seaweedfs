@@ -145,8 +145,7 @@ func partCopyAnswersSSEHeaders(r *http.Request, uploadEntry *filer_pb.Entry) boo
 	if uploadEntryHasSSE(uploadEntry) {
 		return true
 	}
-	return r.Header.Get(s3_constants.AmzServerSideEncryption) != "" ||
-		r.Header.Get(s3_constants.AmzServerSideEncryptionCustomerAlgorithm) != "" ||
+	return r.Header.Get(s3_constants.AmzServerSideEncryptionCustomerAlgorithm) != "" ||
 		r.Header.Get(s3_constants.AmzCopySourceServerSideEncryptionCustomerAlgorithm) != ""
 }
 

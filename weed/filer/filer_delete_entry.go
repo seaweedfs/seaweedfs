@@ -61,9 +61,20 @@ func (e *deleteEntryError) Unwrap() error { return e.cause }
 // client cannot plant it on an entry.
 const ExtKeepRemoteObjectKey = "Seaweed-X-Keep-Remote-Object"
 
+// keepsFolderOnly is the value of ExtKeepRemoteObjectKey for a directory that was
+// deleted together with the object it held: that object goes, what the remote has
+// below the directory stays. Releases without it keep both.
+const keepsFolderOnly = "folder"
+
 // IsMetadataOnlyDelete reports a delete event's entry marked by
 // WithKeepRemoteObject.
 func IsMetadataOnlyDelete(oldEntry *filer_pb.Entry) bool {
+	return KeepsRemoteFolder(oldEntry) && string(oldEntry.Extended[ExtKeepRemoteObjectKey]) != keepsFolderOnly
+}
+
+// KeepsRemoteFolder reports a delete event's entry, a directory, below which the
+// remote objects stay, whether or not the one at its own key does.
+func KeepsRemoteFolder(oldEntry *filer_pb.Entry) bool {
 	_, marked := oldEntry.GetExtended()[ExtKeepRemoteObjectKey]
 	return marked
 }
@@ -96,6 +107,7 @@ func IsEmptyFolderDelete(oldEntry *filer_pb.Entry) bool {
 
 // dropEventMarks takes what is set on events only off an entry to store.
 func dropEventMarks(entry *Entry) {
+	delete(entry.Extended, ExtEndedMountKey)
 	delete(entry.Extended, ExtKeepRemoteObjectKey)
 	delete(entry.Extended, ExtReplacedByRenameKey)
 	delete(entry.Extended, ExtEmptyFolderDeleteKey)
@@ -112,7 +124,13 @@ func WithKeepRemoteObject(ctx context.Context) context.Context {
 }
 
 func keepsRemoteObject(ctx context.Context) bool {
-	return ctx.Value(keepRemoteObjectKey{}) != nil
+	return ctx.Value(keepRemoteObjectKey{}) == true
+}
+
+// keepsRemoteFolderOnly reports the delete of a directory that held an object,
+// which is deleted on the remote.
+func keepsRemoteFolderOnly(ctx context.Context) bool {
+	return ctx.Value(keepRemoteObjectKey{}) == keepsFolderOnly
 }
 
 // emptyFolderDeleteContext makes deleting a folder that is empty in the filer
@@ -126,6 +144,15 @@ func (f *Filer) emptyFolderDeleteContext(ctx context.Context, dirPath util.FullP
 	return ctx
 }
 
+// folderDeleteContext is emptyFolderDeleteContext for a folder that can hold an
+// object at its own key, which is deleted on the remote with it.
+func (f *Filer) folderDeleteContext(ctx context.Context, folder *Entry) context.Context {
+	if !keepsRemoteObject(ctx) && f.holdsRemotePrefixObject(folder) {
+		return context.WithValue(ctx, keepRemoteObjectKey{}, keepsFolderOnly)
+	}
+	return f.emptyFolderDeleteContext(ctx, folder.FullPath)
+}
+
 // IsUnderRemoteMount reports whether p is a remote mount directory or lies under one.
 func (f *Filer) IsUnderRemoteMount(p util.FullPath) bool {
 	if f.RemoteStorage == nil {
@@ -137,10 +164,19 @@ func (f *Filer) IsUnderRemoteMount(p util.FullPath) bool {
 }
 
 func deleteEventEntry(ctx context.Context, entry *Entry) *Entry {
+	if keepsRemoteFolderOnly(ctx) {
+		entry = MarkedForEvent(entry, ExtKeepRemoteObjectKey)
+		entry.Extended[ExtKeepRemoteObjectKey] = []byte(keepsFolderOnly)
+		return entry
+	}
 	if !keepsRemoteObject(ctx) {
 		return entry
 	}
-	return MarkedForEvent(entry, ExtKeepRemoteObjectKey)
+	marked := MarkedForEvent(entry, ExtKeepRemoteObjectKey)
+	if ended, ok := ctx.Value(endedMountKey{}).(endedMount); ok && ended.bucket == entry.FullPath {
+		marked.Extended[ExtEndedMountKey] = ended.location
+	}
+	return marked
 }
 
 // MarkedForEvent returns a copy of entry with key set, for an event.
@@ -242,7 +278,7 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 		return nil
 	}
 	if !isRecursive && entry.IsDirectory() {
-		ctx = f.emptyFolderDeleteContext(ctx, p)
+		ctx = f.folderDeleteContext(ctx, entry)
 	}
 	isDeleteCollection := f.IsBucket(entry)
 	collectionName := ""
@@ -252,6 +288,11 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	// A preserved collection outlives the bucket, so its chunks are collected
 	// per entry rather than dropped wholesale with it.
 	dropsCollection := isDeleteCollection && collectionName != ""
+	if isDeleteCollection && isRecursive {
+		if ctx, err = f.endBucketMounts(ctx, p); err != nil {
+			return err
+		}
+	}
 	if entry.IsDirectory() {
 		// delete the folder children, not including the folder itself
 		err = f.doBatchDeleteFolderMetaAndData(ctx, entry, isRecursive, ignoreRecursiveError, shouldDeleteChunks && !dropsCollection, isDeleteCollection && (dropsCollection || !shouldDeleteChunks), isFromOtherCluster, signatures, children)
@@ -549,13 +590,25 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 					// it stays for the next delete, so nobody is told that it is gone
 					continue
 				}
-				if !keepsRemoteObject(ctx) {
+				subCtx := ctx
+				if f.IsBucket(sub) {
+					if subCtx, err = f.endBucketMounts(ctx, sub.FullPath); err != nil {
+						if !ignoreRecursiveError {
+							return err
+						}
+						if leftBelow == nil {
+							leftBelow = err
+						}
+						continue
+					}
+				}
+				if !keepsRemoteObject(subCtx) {
 					f.noteRemoteDeletion(sub.FullPath, sub.IsDirectory(), f.LogFenceTsNs())
 				}
 				if sub.IsDirectory() {
 					subIsDeletingBucket := f.IsBucket(sub)
 					noteIndexed(sub)
-					err = f.doBatchDeleteFolderMetaAndData(ctx, sub, isRecursive, ignoreRecursiveError, shouldDeleteChunks, subIsDeletingBucket, isFromOtherCluster, nil, nil)
+					err = f.doBatchDeleteFolderMetaAndData(subCtx, sub, isRecursive, ignoreRecursiveError, shouldDeleteChunks, subIsDeletingBucket, isFromOtherCluster, nil, nil)
 					if leftBelow == nil {
 						leftBelow = err
 					}
@@ -622,6 +675,13 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 		return leftBelow
 	}
 
+	// A bucket that is not empty stays mounted. Nobody is told of the deletion yet.
+	if !isRecursive && f.IsBucket(entry) {
+		if ctx, err = f.endBucketMounts(ctx, entry.FullPath); err != nil {
+			return err
+		}
+	}
+
 	// a non-recursive delete proved the folder empty above and sweeps only to
 	// free an empty bucket the store keeps apart
 	if isRecursive || dropsWholeBucket {
@@ -634,7 +694,16 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 		f.Store.DropInodeRows(ctx, indexed)
 	}
 
-	if children == nil {
+	var remoteErr error
+	if !isFromOtherCluster && !keepsRemoteObject(ctx) {
+		// a folder below that keeps its entry for this is found by the next delete
+		remoteErr = f.deletePrefixObjectFromRemote(ctx, entry)
+	}
+	if keepsRemoteFolderOnly(ctx) && remoteErr == nil {
+		f.noteRemoteDeletion(entry.FullPath, false, f.LogFenceTsNs())
+	}
+
+	if children == nil && remoteErr == nil {
 		deleted := deleteEventEntry(ctx, entry)
 		if !isRecursive {
 			deleted = MarkedForEvent(deleted, ExtEmptyFolderDeleteKey)
@@ -647,21 +716,23 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 		f.doDeleteChunks(ctx, entry.FullPath, fsyncChunksToDelete, true)
 	}
 
-	return nil
+	return remoteErr
 }
 
 func (f *Filer) doDeleteEntryMetaAndData(ctx context.Context, entry *Entry, shouldDeleteChunks bool, isFromOtherCluster bool, signatures []int32) (err error) {
 
 	glog.V(3).InfofCtx(ctx, "deleting entry %v, delete chunks: %v", entry.FullPath, shouldDeleteChunks)
 
-	if !isFromOtherCluster && !keepsRemoteObject(ctx) {
+	// doBatchDeleteFolderMetaAndData has dealt with the object of a folder.
+	keepsRemote := keepsRemoteObject(ctx) || keepsRemoteFolderOnly(ctx)
+	if !isFromOtherCluster && !keepsRemote {
 		if _, remoteDeletionErr := f.maybeDeleteFromRemote(ctx, entry); remoteDeletionErr != nil {
 			return remoteDeletionErr
 		}
 	}
 
 	// A metadata-only delete owes the remote nothing, so lazy reads stay open.
-	if !keepsRemoteObject(ctx) {
+	if !keepsRemote {
 		f.noteRemoteDeletion(entry.FullPath, entry.IsDirectory(), f.LogFenceTsNs())
 	}
 
@@ -716,8 +787,12 @@ func (f *Filer) keepFolderWrittenTo(ctx context.Context, folder *Entry, shouldDe
 			return nil
 		}
 	}
+	kept := folder.ShallowClone()
+	if keepsRemoteFolderOnly(ctx) {
+		kept.dropRemoteObject()
+	}
 	// no limit on the name: the folder was stored under it
-	err := f.CreateEntry(ctx, folder.ShallowClone(), nil, true, false, nil, false, 0)
+	err := f.CreateEntry(ctx, kept, nil, true, false, nil, false, 0)
 	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
 		// Nothing reads the deleted folder's chunks now, unless another delete
 		// of the same folder has put it back.

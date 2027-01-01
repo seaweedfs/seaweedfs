@@ -670,7 +670,7 @@ func (y *yandexRemoteStorageClient) DeleteBucket(name string) error {
 		return fmt.Errorf("delete yandex bucket %s: %s is not a folder", name, path)
 	}
 	if len(page.items()) > 0 {
-		return fmt.Errorf("delete yandex bucket %s: the folder %s is not empty", name, path)
+		return fmt.Errorf("delete yandex bucket %s: folder %s: %w", name, path, remote_storage.ErrBucketNotEmpty)
 	}
 	err = y.api.remove(ctx, path, y.conf.GetYandexTrash())
 	if err == nil || isNotFound(err) {

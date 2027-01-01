@@ -58,15 +58,7 @@ func (store *MemoryStore) GetPolicy(ctx context.Context, name string) (*policy_e
 
 // CreatePolicy creates a new IAM policy in memory
 func (store *MemoryStore) CreatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-
-	if !store.initialized {
-		return fmt.Errorf("store not initialized")
-	}
-
-	store.policies[name] = document
-	return nil
+	return store.CreatePolicyWithDetails(ctx, name, document, credential.PolicyDetails{})
 }
 
 // UpdatePolicy updates an existing IAM policy in memory
@@ -127,6 +119,9 @@ func (store *MemoryStore) CreatePolicyWithDetails(ctx context.Context, name stri
 		return fmt.Errorf("store not initialized")
 	}
 
+	if _, exists := store.policies[name]; exists {
+		return credential.ErrPolicyAlreadyExists
+	}
 	store.policies[name] = document
 	store.policyDetails[name] = clonePolicyDetails(details)
 	return nil

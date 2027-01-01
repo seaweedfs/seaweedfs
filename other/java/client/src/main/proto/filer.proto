@@ -720,8 +720,9 @@ message DeleteEntryRequest {
     string lock_name = 14; // see UpdateEntryRequest.lock_name
     string lock_token = 15;
     // Fail with FailedPrecondition, before anything is deleted, if the entry or,
-    // in a recursive delete, one below it is under S3 Object Lock. Checked under
-    // the filer's per-path lock.
+    // in a recursive delete, one below it is under S3 Object Lock or, unless
+    // is_from_other_cluster is set, write-once by a rule of filer.conf. Checked
+    // under the filer's per-path lock.
     bool refuse_object_locked = 16;
 }
 
@@ -749,7 +750,7 @@ message AtomicRenameEntryRequest {
     string lock_name = 8; // see UpdateEntryRequest.lock_name
     string lock_token = 9;
     // Fail with FailedPrecondition, before anything moves, if the source, an
-    // entry below it or the target is under S3 Object Lock.
+    // entry below it or the target is under S3 Object Lock or write-once.
     bool refuse_object_locked = 10;
 }
 

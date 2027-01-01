@@ -20,8 +20,7 @@ const (
 	upsertQuerySql = `INSERT INTO "%s"(dirhash,name,directory,meta)VALUES(?,?,?,?) ON CONFLICT(dirhash,name) DO UPDATE SET directory=excluded.directory, meta=excluded.meta;`
 )
 
-// A listing whose callback reads a hard link needs a second connection while it
-// still holds the one its rows are on, and the store allows exactly one.
+// A listing reads the hard links in it, and the store has one connection.
 func TestListDirectoryOverHardLinkDoesNotDeadlock(t *testing.T) {
 	store := &SqliteStore{}
 	if err := store.initialize(filepath.Join(t.TempDir(), "filer.db"), createTableSql, upsertQuerySql); err != nil {
@@ -53,6 +52,41 @@ func TestListDirectoryOverHardLinkDoesNotDeadlock(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatalf("one listing over one hard-linked entry never returned: %+v", store.DB.Stats())
+	}
+}
+
+// A client may ask for the next directory before it has read all of the last
+// one, and the store has one connection for both listings.
+func TestListingInsideAListing(t *testing.T) {
+	store := &SqliteStore{}
+	if err := store.initialize(filepath.Join(t.TempDir(), "filer.db"), createTableSql, upsertQuerySql); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+
+	ctx := context.Background()
+	for _, path := range []util.FullPath{"/buckets/nested/a", "/buckets/nested/a/x", "/buckets/nested/b"} {
+		if err := store.InsertEntry(ctx, &filer.Entry{FullPath: path}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var listed []string
+	var list func(dir util.FullPath) error
+	list = func(dir util.FullPath) error {
+		_, err := store.ListDirectoryEntries(ctx, dir, "", true, 10, func(entry *filer.Entry) (bool, error) {
+			if inUse := store.DB.Stats().InUse; inUse != 0 {
+				t.Fatalf("%s is handed over with %d connections in use", entry.FullPath, inUse)
+			}
+			listed = append(listed, string(entry.FullPath))
+			return true, list(entry.FullPath)
+		})
+		return err
+	}
+	if err := list("/buckets/nested"); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(listed, " "), "/buckets/nested/a /buckets/nested/a/x /buckets/nested/b"; got != want {
+		t.Errorf("listed %s, want %s", got, want)
 	}
 }
 
@@ -211,4 +245,16 @@ func TestOverwriteInBucketNamedExcluded(t *testing.T) {
 			t.Fatalf("found size %d after writing %d", found.FileSize, size)
 		}
 	}
+}
+
+func TestBucketTables(t *testing.T) {
+	store := &SqliteStore{}
+	if err := store.initialize(filepath.Join(t.TempDir(), "filer.db"), createTableSql, upsertQuerySql); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	if _, err := store.DB.Exec("PRAGMA journal_mode=WAL"); err != nil { // for its scan
+		t.Fatal(err)
+	}
+	store_test.TestBucketTables(t, store, store.DB)
 }

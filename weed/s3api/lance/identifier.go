@@ -11,17 +11,25 @@ import (
 // so /v1/namespace/$/list lists the root's children.
 const defaultDelimiter = "$"
 
+// maxDelimiterLength bounds ?delimiter= in bytes: a listing repeats it between
+// all parts of every identifier it returns.
+const maxDelimiterLength = 8
+
 // identifier is a Lance object identifier: zero parts is the root namespace, one
 // part names a table bucket, and the rest are namespace parts with a table name
 // last. The mapping onto storage is bucket / namespace / table, which is the
 // three-level shape Lance clients already use.
 type identifier []string
 
-func requestDelimiter(r *http.Request) string {
-	if d := r.URL.Query().Get("delimiter"); d != "" {
-		return d
+func requestDelimiter(r *http.Request) (string, error) {
+	d := r.URL.Query().Get("delimiter")
+	if d == "" {
+		return defaultDelimiter, nil
 	}
-	return defaultDelimiter
+	if len(d) > maxDelimiterLength {
+		return "", fmt.Errorf("delimiter is longer than %d bytes", maxDelimiterLength)
+	}
+	return d, nil
 }
 
 // parseIdentifier decodes the {id} route variable. Empty parts are rejected

@@ -3,8 +3,10 @@ package util
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"testing"
 )
@@ -75,6 +77,25 @@ func TestDecompressDamagedData(t *testing.T) {
 	} {
 		if _, err := DecompressData(data); err == nil {
 			t.Errorf("%s: no error", name)
+		}
+	}
+}
+
+func TestDecompressIsLimited(t *testing.T) {
+	plain := jsonLines(100 << 10)
+	compressed, err := GzipData(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := int64(len(plain))
+	for _, sizeLimit := range []int64{size, math.MaxInt64} {
+		if got, err := ungzipData(compressed, sizeLimit); err != nil || !bytes.Equal(got, plain) {
+			t.Errorf("limit %d: read %d of %d bytes: %v", sizeLimit, len(got), size, err)
+		}
+	}
+	for _, sizeLimit := range []int64{0, 1000, size - 1} {
+		if got, err := ungzipData(compressed, sizeLimit); !errors.Is(err, ErrOverSizeLimit) || got != nil {
+			t.Errorf("limit %d: read %d bytes: %v", sizeLimit, len(got), err)
 		}
 	}
 }

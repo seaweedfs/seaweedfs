@@ -163,3 +163,13 @@ func TestInsertKeepsRowOfAnotherDirectory(t *testing.T) {
 		})
 	}
 }
+
+func TestBucketTables(t *testing.T) {
+	db := store_test.NewMysqlTestDatabase(t)
+	store := &MysqlStore2{}
+	if err := store.initialize("", "", true, db.User, db.Password, db.Host, db.Port, db.Database, 1, 1, 60, false); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	store_test.TestBucketTables(t, store, store.DB)
+}
