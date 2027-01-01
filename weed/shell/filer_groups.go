@@ -37,6 +37,9 @@ func RunsPerFilerGroup(name string, args []string) bool {
 		}
 		return findMissing
 	}
+	if name == "fs.group.rename" {
+		return false // it would give all groups the same name
+	}
 	for _, prefix := range []string{"fs.", "s3.", "s3tables.", "mq.", "remote."} {
 		if strings.HasPrefix(name, prefix) {
 			return true
