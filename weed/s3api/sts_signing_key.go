@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -21,6 +22,30 @@ const (
 )
 
 var stsSigningKeyRetryInterval = time.Second
+
+// defaultSTSSigningKey returns the key of the sessions when the IAM config has
+// none, and what it is: filerKey, which is jwt.filer_signing.key, else the SSE-S3
+// key, else one that the filer keeps for all gateways. The last is for
+// keepOnFiler, or a filerKey that is too short for sessions.
+func defaultSTSSigningKey(filerKey []byte, filerAddress func() string, keepOnFiler bool) (key []byte, source string, err error) {
+	if len(filerKey) >= sts.MinSigningKeyLength {
+		return filerKey, "jwt.filer_signing.key", nil
+	}
+	if key = GetSSES3KeyManager().GetMasterKey(); len(key) > 0 {
+		return key, "the SSE-S3 key", nil
+	}
+	missing := "no signing key found for STS service"
+	if len(filerKey) > 0 {
+		missing = fmt.Sprintf("jwt.filer_signing.key has %d characters, but STS sessions need a key of at least %d", len(filerKey), sts.MinSigningKeyLength)
+	} else if !keepOnFiler {
+		return nil, "", errors.New(missing + "; please provide 'signingKey' in IAM config, configure 'jwt.filer_signing.key' in security.toml, or ensure SSE-S3 is initialized")
+	}
+	path := stsSigningKeyDir + "/" + stsSigningKeyName
+	if key, err = loadOrCreateSTSSigningKey(filerAddress()); err != nil {
+		return nil, "", fmt.Errorf("%s, and none could be kept on the filer at %s: %w", missing, path, err)
+	}
+	return key, "the key at " + path + " on the filer", nil
+}
 
 // loadOrCreateSTSSigningKey returns the STS signing key kept on the filer,
 // creating it on first use, so every gateway sharing the filer signs and

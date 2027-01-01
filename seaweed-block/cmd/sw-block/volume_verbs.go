@@ -240,7 +240,7 @@ func parseVolumeStart(args []string, stderr io.Writer) (volumeSpec, startOpts, e
 			return bad("--chunk-tls-cert/--chunk-tls-key/--chunk-ca: " + err.Error())
 		}
 	}
-	b, err := parseSize(size)
+	b, err := parseSize("--size", size)
 	if err != nil || b%4096 != 0 {
 		return bad(fmt.Sprintf("--size %q: a positive multiple of 4KiB", size))
 	}

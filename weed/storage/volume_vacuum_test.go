@@ -167,7 +167,8 @@ func testCompactionByIndex(t *testing.T, needleMapKind NeedleMapKind) {
 // When that tombstone is the .dat tail, its .idx entry must carry the real
 // offset, not 0, or the post-commit integrity check can't see the trailing
 // tombstone and wrongly flips the volume read-only — loading a
-// SortedFileNeedleMap instead of the writable LevelDb map.
+// SortedFileNeedleMap instead of the writable LevelDb map. Without the entry
+// the record alone tells that the needle was deleted.
 func TestCommitCompactDeletionTailKeepsWritable(t *testing.T) {
 	dir := t.TempDir()
 
@@ -209,6 +210,15 @@ func TestCommitCompactDeletionTailKeepsWritable(t *testing.T) {
 	if v.noWriteOrDelete {
 		t.Fatal("volume reloaded read-only after a deletion-tail compaction")
 	}
+	v.Close()
+
+	idxName := v.FileName(".idx")
+	if err := os.Truncate(idxName, fileSize(t, idxName)-types.NeedleMapEntrySize); err != nil {
+		t.Fatal(err)
+	}
+	v = newTornTailTestVolume(t, dir)
+	defer v.Close()
+	assertNotReadable(t, v, 3)
 }
 
 func TestCommitCompactKeepsEmptyNeedleWrittenDuringCompaction(t *testing.T) {

@@ -2,7 +2,6 @@ package dash
 
 import (
 	"bytes"
-	"io"
 	"strings"
 	"testing"
 
@@ -42,7 +41,7 @@ func TestIcebergLocationToFilerPath(t *testing.T) {
 	}
 }
 
-func TestFormatParquetRow(t *testing.T) {
+func TestReadParquetPreview(t *testing.T) {
 	type record struct {
 		ID    int64   `parquet:"id"`
 		Name  string  `parquet:"name"`
@@ -64,25 +63,13 @@ func TestFormatParquetRow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pf, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	preview, err := readParquetPreview(t.Context(), bytes.NewReader(buf.Bytes()), int64(buf.Len()), 4)
 	if err != nil {
 		t.Fatal(err)
 	}
-	leafColumns := pf.Schema().Columns()
-	cols := make([]string, len(leafColumns))
-	for i, c := range leafColumns {
-		cols[i] = strings.Join(c, ".")
-	}
-
-	reader := parquet.NewReader(pf)
-	defer reader.Close()
-	rows := make([]parquet.Row, 4)
-	n, err := reader.ReadRows(rows)
-	if err != nil && err != io.EOF {
-		t.Fatal(err)
-	}
-	if n != 2 {
-		t.Fatalf("got %d rows, want 2", n)
+	cols, rows := preview.columns, preview.rows
+	if len(rows) != 2 {
+		t.Fatalf("got %d rows, want 2", len(rows))
 	}
 
 	byName := func(cells []string, name string) string {
@@ -95,7 +82,7 @@ func TestFormatParquetRow(t *testing.T) {
 		return ""
 	}
 
-	first := formatParquetRow(rows[0], len(cols))
+	first := rows[0]
 	if got := byName(first, "id"); got != "1" {
 		t.Errorf("id = %q, want 1", got)
 	}
@@ -112,7 +99,7 @@ func TestFormatParquetRow(t *testing.T) {
 		t.Errorf("note = %q, want hello", got)
 	}
 
-	second := formatParquetRow(rows[1], len(cols))
+	second := rows[1]
 	if got := byName(second, "blob"); got != "text" {
 		t.Errorf("blob = %q, want text", got)
 	}

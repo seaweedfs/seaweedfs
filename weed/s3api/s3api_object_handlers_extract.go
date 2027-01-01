@@ -123,7 +123,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	objectLockEnabled, lockErr := s3a.isObjectLockEnabled(bucket)
+	objectLockEnabled, lockErr := s3a.isObjectLockEnabledOnFiler(bucket)
 	if lockErr != nil && !errors.Is(lockErr, filer_pb.ErrNotFound) {
 		glog.Errorf("extractZipObject: object lock state for bucket %s: %v", bucket, lockErr)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
@@ -137,8 +137,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	// Checksums describing the archive body are verified while it spools, then
-	// scrubbed so members are validated against their own bytes instead.
+	// Checksums describing the archive body are verified while it spools.
 	requestQuery := parseRequestQuery(r)
 	archiveMd5 := r.Header.Get("Content-Md5")
 	var archiveMd5Hash hash.Hash
@@ -164,7 +163,6 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		}
 		expectedArchiveChecksum = lookupHeaderOrQuery(r, requestQuery, archiveChecksumHeader)
 	}
-	scrubArchiveChecksums(r)
 	// Content-Encoding describes the archive body on the wire; the members it
 	// fans out to are stored as-is.
 	r.Header.Del("Content-Encoding")
@@ -197,8 +195,8 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		if err == nil {
 			tarStream, err = filer.OpenTarArchive(r.Context(), ra, size)
 		}
-	} else if zr, err = zip.NewReader(ra, size); err == nil {
-		err = filer.CheckZipLimits(zr)
+	} else {
+		zr, err = filer.OpenZip(ra, size)
 	}
 	if err != nil {
 		glog.V(1).Infof("extractZipObject: archive for %s/%s: %v", bucket, object, err)
@@ -247,7 +245,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 	// authorizeMember applies to a member key the same checks a standalone
 	// PutObject of that key would face: IAM, its ACL, table layout, bucket policy,
 	// object-lock header permissions, and existing-entry protections.
-	authorizeMember := func(r *http.Request, memberKey string) s3err.ErrorCode {
+	authorizeMember := func(r *http.Request, identity *Identity, memberKey string) s3err.ErrorCode {
 		if !s3_constants.IsValidObjectKey(memberKey) {
 			return s3err.ErrInvalidRequest
 		}
@@ -293,7 +291,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		}
 		if !versioningConfigured {
 			if lockErr := s3a.enforceObjectLockProtections(r, bucket, memberKey, "", s3a.evaluateGovernanceBypassRequest(r, bucket, memberKey)); lockErr != nil {
-				return s3err.ErrAccessDenied
+				return objectLockErrorCode(lockErr)
 			}
 		}
 		return s3err.ErrNone
@@ -324,7 +322,11 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 	}
 	writeMember := func(r *http.Request, rel string, memberReader io.Reader, memberSize int64) {
 		memberKey := join(rel)
-		if authCode := authorizeMember(r, memberKey); authCode != s3err.ErrNone {
+		r, identity, authCode := s3a.iam.refreshIdentity(r, identity)
+		if authCode == s3err.ErrNone {
+			authCode = authorizeMember(r, identity, memberKey)
+		}
+		if authCode != s3err.ErrNone {
 			fail(memberKey, authCode)
 			return
 		}
@@ -338,7 +340,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		}
 		// Write helpers read the object from route vars, e.g. for the SSE-KMS
 		// encryption context ARN; point them at the member, not the archive.
-		memberReq := mux.SetURLVars(r, map[string]string{
+		memberReq := mux.SetURLVars(withoutArchiveChecksums(r), map[string]string{
 			"bucket": bucket,
 			"object": memberKey,
 		})
@@ -366,13 +368,17 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		created(s3notification.Event{Key: memberKey, ETag: etag, VersionID: versionId, Size: size, LogTsNs: logTsNs})
 	}
 	mkdirMember := func(memberKey string) {
+		r, identity, authCode := s3a.iam.refreshIdentity(r, identity)
 		// A directory is the marker of its key with a slash, as in PutObject.
 		markerKey := memberKey + "/"
-		if authCode := authorizeMember(r, markerKey); authCode != s3err.ErrNone {
+		if authCode == s3err.ErrNone {
+			authCode = authorizeMember(r, identity, markerKey)
+		}
+		if authCode != s3err.ErrNone {
 			fail(memberKey, authCode)
 			return
 		}
-		memberReq := mux.SetURLVars(r.Clone(r.Context()), map[string]string{
+		memberReq := mux.SetURLVars(withoutArchiveChecksums(r), map[string]string{
 			"bucket": bucket,
 			"object": markerKey,
 		})
@@ -513,9 +519,11 @@ func verifyArchiveChecksums(expectedMd5 string, md5Hash hash.Hash, expectedCheck
 	return s3err.ErrNone
 }
 
-// scrubArchiveChecksums removes request checksums that describe the archive
-// body; members are validated against their own bytes.
-func scrubArchiveChecksums(r *http.Request) {
+// withoutArchiveChecksums is r to write a member with: without the checksums
+// that describe the archive body, as members are validated against their own
+// bytes. Policies have to see the headers that were sent.
+func withoutArchiveChecksums(r *http.Request) *http.Request {
+	r = r.Clone(r.Context())
 	isChecksumHeader := func(k string) bool {
 		k = strings.ToLower(k)
 		return k == "content-md5" || k == "x-amz-trailer" || k == "x-amz-content-sha256" ||
@@ -533,4 +541,5 @@ func scrubArchiveChecksums(r *http.Request) {
 		}
 	}
 	r.URL.RawQuery = query.Encode()
+	return r
 }

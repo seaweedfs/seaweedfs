@@ -49,6 +49,9 @@ func TestResourceAccountInBothEngines(t *testing.T) {
 					if element == "NotResource" && effect == "Allow" && strings.Contains(pattern, "${") {
 						want = false // a variable without a value
 					}
+					if strings.HasPrefix(pattern, "ARN:") {
+						want = effect == "Deny" // refused in a new policy
+					}
 
 					var document PolicyDocument
 					if err := json.Unmarshal([]byte(text), &document); err != nil {

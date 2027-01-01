@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -17,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse/ssetest"
 )
 
 type chunkLookupFiler struct {
@@ -38,13 +41,18 @@ func startChunkSource(t *testing.T, chunks map[string]string) *source.FilerSourc
 		io.WriteString(w, chunks[r.URL.Path[1:]])
 	}))
 	t.Cleanup(volumeServer.Close)
+	return startSource(t, volumeServer.Listener.Addr().String())
+}
 
+// startSource starts a filer whose chunks are all on volumeServer.
+func startSource(t *testing.T, volumeServer string) *source.FilerSource {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	server := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(server, &chunkLookupFiler{volumeServer: volumeServer.Listener.Addr().String()})
+	filer_pb.RegisterSeaweedFilerServer(server, &chunkLookupFiler{volumeServer: volumeServer})
 	go server.Serve(listener)
 	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 
@@ -98,6 +106,39 @@ func TestCopyFromChunkViewsPreservesGaps(t *testing.T) {
 	if got, err := copyEntry(t, filerSource, entry); err != nil || string(got) != "\x00AB\x00\x00CD\x00\x00" {
 		t.Fatalf("got %q, %v", got, err)
 	}
+}
+
+// The copy of an encrypted object is what S3 reads from it: chunks with keys of
+// their own, chunks that are not encrypted, newer chunks over older ones, holes.
+func TestCopyFromChunkViewsDecryptsMixedChunks(t *testing.T) {
+	ssetest.UseKEK(t)
+	volume := ssetest.NewVolume(t)
+	filerSource := startSource(t, volume.Addr())
+	check := func(name string, entry *filer_pb.Entry, want []byte) {
+		t.Helper()
+		if got, err := copyEntry(t, filerSource, entry); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s: %d bytes of %d, equal: %v, %v", name, len(got), len(want), bytes.Equal(got, want), err)
+		}
+	}
+
+	entry, plain := volume.Overlapping(t)
+	check("overlapping", entry, plain)
+	check("overlapping, in a manifest", volume.Manifest(t, entry), plain)
+
+	// Of two parts only one is encrypted.
+	for keyed := range 2 {
+		parts := [][]byte{ssetest.Random(t, 1000), ssetest.Random(t, 700)}
+		entry := volume.Multipart(t, parts, 1000)
+		beside := volume.Plain(entry.Chunks[1-keyed].Offset, parts[1-keyed])
+		entry.Chunks[1-keyed] = beside
+		check(fmt.Sprintf("only part %d encrypted", keyed+1), entry, slices.Concat(parts...))
+	}
+
+	plain = ssetest.Random(t, 1000)
+	entry = volume.SinglePart(t, plain, 1000, false)
+	check("single chunk", entry, plain)
+	entry.Attributes.FileSize = 1500
+	check("single chunk, then a hole", entry, append(plain, make([]byte, 500)...))
 }
 
 func TestCopyFromChunkViewsCachedRemoteFile(t *testing.T) {

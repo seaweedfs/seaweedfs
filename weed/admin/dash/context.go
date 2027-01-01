@@ -2,6 +2,7 @@ package dash
 
 import (
 	"context"
+	"strings"
 
 	"github.com/a-h/templ"
 )
@@ -9,10 +10,11 @@ import (
 type contextKey string
 
 const (
-	contextUsernameKey  contextKey = "admin.username"
-	contextRoleKey      contextKey = "admin.role"
-	contextCSRFKey      contextKey = "admin.csrf"
-	contextURLPrefixKey contextKey = "admin.urlprefix"
+	contextUsernameKey   contextKey = "admin.username"
+	contextRoleKey       contextKey = "admin.role"
+	contextCSRFKey       contextKey = "admin.csrf"
+	contextURLPrefixKey  contextKey = "admin.urlprefix"
+	contextFilerGroupKey contextKey = "admin.filergroup"
 )
 
 // WithAuthContext stores auth metadata on the request context.
@@ -76,6 +78,25 @@ func URLPrefixFromContext(ctx context.Context) string {
 		return value
 	}
 	return ""
+}
+
+// WithFilerGroup marks a request for the pages of one filer group, whose paths
+// go after the URL prefix.
+func WithFilerGroup(ctx context.Context, filerGroup string) context.Context {
+	ctx = WithURLPrefix(ctx, URLPrefixFromContext(ctx)+FilerGroupPath(filerGroup))
+	return context.WithValue(ctx, contextFilerGroupKey, filerGroup)
+}
+
+// FilerGroupFromContext returns the filer group of the page, or "" on the pages
+// of the whole cluster and the default group.
+func FilerGroupFromContext(ctx context.Context) string {
+	value, _ := ctx.Value(contextFilerGroupKey).(string)
+	return value
+}
+
+// ClusterURLPrefixFromContext returns the URL prefix without the filer group.
+func ClusterURLPrefixFromContext(ctx context.Context) string {
+	return strings.TrimSuffix(URLPrefixFromContext(ctx), FilerGroupPath(FilerGroupFromContext(ctx)))
 }
 
 // P returns the URL prefix prepended to the given path.

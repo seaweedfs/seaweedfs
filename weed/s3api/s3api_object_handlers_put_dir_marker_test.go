@@ -215,6 +215,33 @@ func TestPutObjectDirectoryKeyKeepsMarkerUpToLimit(t *testing.T) {
 	}
 }
 
+// An aws-chunked body has an end of its own, so without one the body is missing, as
+// for any other key, and the marker that is there stays.
+func TestPutObjectDirectoryKeyMissingChunkedBodyKeepsMarker(t *testing.T) {
+	for _, tc := range dirKeyBodyRequests {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, filer, _ := newHeaderTestServer(t, "")
+			req, probe := newDirKeyPut(tc.new, []byte("content"))
+			s3a.PutObjectHandler(probe, req)
+			require.Equal(t, http.StatusOK, probe.Code, probe.Body.String())
+
+			req, probe = newDirKeyPut(tc.new, []byte("content"))
+			req.Body, req.ContentLength, req.TransferEncoding = http.NoBody, 0, nil
+			s3a.PutObjectHandler(probe, req)
+
+			want, kept := http.StatusOK, ""
+			if req.Header.Get("Content-Encoding") == "aws-chunked" {
+				want, kept = http.StatusBadRequest, "content"
+				require.Contains(t, probe.Body.String(), "<Code>IncompleteBody</Code>")
+			}
+			require.Equal(t, want, probe.Code, probe.Body.String())
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			require.Equal(t, kept, string(filer.entries["/buckets/b/dir"].Content))
+		})
+	}
+}
+
 // A suspended bucket writes the null version of "dir/" through the unversioned
 // path, which would land on "dir/dir", so a body past what a marker holds is
 // refused there too. Only a versioning-enabled bucket stores it, as a version.

@@ -556,6 +556,9 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 		return err
 	}
 	bucketClaim = ""
+	if h.bucketDeleted != nil {
+		h.bucketDeleted(bucketName)
+	}
 
 	h.writeJSON(w, http.StatusOK, nil)
 	return nil

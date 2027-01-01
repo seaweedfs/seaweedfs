@@ -57,15 +57,38 @@ func deleteOnce(ctx context.Context, client LifecycleClient, req *s3_lifecycle_p
 	return resp, err
 }
 
+func isDeleteTimeout(err error) bool {
+	st, ok := util.ServerStatus(err)
+	return errors.Is(err, errDeleteAttemptTimedOut) || ok && st.Code() == codes.DeadlineExceeded
+}
+
+// maxDeleteTimeoutsInARow is for how many deletes in a row that timed out the
+// object is taken for the reason, and not the server.
+const maxDeleteTimeoutsInARow = 2
+
+// timeoutRun counts the deletes in a row that timed out, each after its
+// retries. A nil one takes every timeout for one of the server.
+type timeoutRun struct{ count int }
+
+// passes reports whether err, the result of a delete, is a timeout after which
+// the next object is still tried.
+func (r *timeoutRun) passes(err error) bool {
+	if r == nil {
+		return false
+	}
+	if !isDeleteTimeout(err) {
+		r.count = 0
+		return false
+	}
+	r.count++
+	return r.count <= maxDeleteTimeoutsInARow
+}
+
 // isRetryableDeleteError reports whether a failed attempt may be resent.
 // Authentication, permission and argument errors fail the same way
 // again, so they surface at once.
 func isRetryableDeleteError(err error) bool {
-	if errors.Is(err, errDeleteAttemptTimedOut) || util.IsTransientError(err) {
-		return true
-	}
-	st, ok := util.ServerStatus(err)
-	return ok && st.Code() == codes.DeadlineExceeded
+	return isDeleteTimeout(err) || util.IsTransientError(err)
 }
 
 // deleteWithRetry sends req, retrying transport failures and attempt

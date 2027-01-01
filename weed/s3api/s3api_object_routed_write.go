@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -56,7 +57,7 @@ func (s3a *S3ApiServer) routedObjectOwner(bucket, object string) (pb.ServerAddre
 	}
 	// An unversioned object-lock delete enforces WORM in the lock path; keep it
 	// on the lock rather than routing past the check.
-	if locked, err := s3a.isObjectLockEnabled(bucket); err != nil || locked {
+	if locked, err := s3a.isObjectLockEnabledOnFiler(bucket); err != nil || locked {
 		return "", false
 	}
 	owner := s3a.routableWriteOwner(bucket, object)
@@ -194,7 +195,7 @@ func (s3a *S3ApiServer) withWriteOwnerFilerClient(owner pb.ServerAddress, fn fun
 		return s3a.WithFilerClient(false, fn)
 	}
 	if s3a.filerClient == nil {
-		return pb.WithGrpcFilerClient(false, 0, owner, s3a.option.GrpcDialOption, security.FilerAdminToken, fn)
+		return s3a.withFiler(owner, false, fn)
 	}
 	preferred := owner
 	if s3a.ownerRecentlyUnreachable(owner) {
@@ -312,6 +313,36 @@ func routedPutError(resp *filer_pb.ObjectTransactionResponse) error {
 		return sentinel
 	}
 	return errors.New(resp.Error)
+}
+
+// transactionError is the error of a transaction that failed for another reason
+// than a condition. It keeps what the filer's code says.
+func transactionError(resp *filer_pb.ObjectTransactionResponse) error {
+	if sentinel := filer_pb.FilerErrorToSentinel(resp.ErrorCode); sentinel != nil {
+		return fmt.Errorf("%w: %s", sentinel, resp.Error)
+	}
+	return errors.New(resp.Error)
+}
+
+// keptByPathRule tells that the filer refused a change because of the rule of the
+// path in filer.conf: it is read-only, or keeps the write-once file there.
+func keptByPathRule(err error) bool {
+	return errors.Is(err, filer_pb.ErrReadOnly) ||
+		status.Code(err) == codes.PermissionDenied && strings.Contains(err.Error(), constants.ErrMsgOperationNotPermitted) ||
+		status.Code(err) == codes.FailedPrecondition && strings.Contains(err.Error(), constants.ErrMsgHoldsWriteOnce)
+}
+
+// mayBeWriteOnce tells that the filer keeps entry if a rule in filer.conf says so.
+func mayBeWriteOnce(entry *filer_pb.Entry) bool {
+	return entry.WormEnforcedAtTsNs != 0 && entry.GetAttributes().GetFileMode()&0222 == 0
+}
+
+// failedChangeCode is what a change that failed with err is answered with.
+func failedChangeCode(err error) s3err.ErrorCode {
+	if keptByPathRule(err) {
+		return s3err.ErrAccessDenied
+	}
+	return s3err.ErrInternalError
 }
 
 // errUploadRemoved is a routed commit rejected because the upload directory's

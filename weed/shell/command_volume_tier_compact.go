@@ -194,8 +194,8 @@ func findRemoteVolumeInTopology(topoInfo *master_pb.TopologyInfo, vid needle.Vol
 						vid:               vid,
 						collection:        v.Collection,
 						remoteStorageName: v.RemoteStorageName,
-						serverAddress:     pb.NewServerAddressWithGrpcPort(dn.Id, int(dn.GrpcPort)),
-						serverUrl:         dn.Id,
+						serverAddress:     pb.NewServerAddressFromDataNode(dn),
+						serverUrl:         dataNodeUrl(dn),
 					}
 					found = true
 					return
@@ -231,8 +231,8 @@ func collectRemoteVolumesWithInfo(topoInfo *master_pb.TopologyInfo, collectionPa
 					vid:               needle.VolumeId(v.Id),
 					collection:        v.Collection,
 					remoteStorageName: v.RemoteStorageName,
-					serverAddress:     pb.NewServerAddressWithGrpcPort(dn.Id, int(dn.GrpcPort)),
-					serverUrl:         dn.Id,
+					serverAddress:     pb.NewServerAddressFromDataNode(dn),
+					serverUrl:         dataNodeUrl(dn),
 				})
 			}
 		}
@@ -253,8 +253,8 @@ func collectVolumeTierCompactLocations(topoInfo *master_pb.TopologyInfo, vid nee
 					continue
 				}
 				loc := wdclient.Location{
-					Url:        dn.Id,
-					PublicUrl:  dn.Id,
+					Url:        dataNodeUrl(dn),
+					PublicUrl:  dataNodeUrl(dn),
 					GrpcPort:   int(dn.GrpcPort),
 					DataCenter: string(dc),
 				}

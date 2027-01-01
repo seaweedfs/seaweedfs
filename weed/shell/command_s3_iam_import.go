@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
+	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -33,7 +35,8 @@ func (c *commandS3IAMImport) Help() string {
 
 	Replaces the entire IAM configuration (users, credentials, policies,
 	service accounts, groups) with the contents of the file. Policies that the
-	file does not have are kept.
+	file does not have are kept. Users of the config file of the filer stay as
+	they are there; those that are in both files are listed.
 
 	Requires -apply to confirm, since this overwrites the current configuration.
 `
@@ -95,6 +98,9 @@ func (c *commandS3IAMImport) Do(args []string, commandEnv *CommandEnv, writer io
 		}
 	}
 
+	for _, identity := range config.Identities {
+		identity.IsStatic = false // of the config file where they were exported
+	}
 	err = commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
 		_, err := client.PutConfiguration(ctx, &iam_pb.PutConfigurationRequest{
 			Configuration: config,
@@ -105,8 +111,26 @@ func (c *commandS3IAMImport) Do(args []string, commandEnv *CommandEnv, writer io
 		return fmt.Errorf("put IAM configuration: %w", err)
 	}
 
+	// The filer leaves out the users of its config file.
+	var skipped []string
+	err = commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
+		resp, err := client.GetConfiguration(ctx, &iam_pb.GetConfigurationRequest{})
+		for _, identity := range config.Identities {
+			if slices.ContainsFunc(resp.GetConfiguration().GetIdentities(), func(i *iam_pb.Identity) bool { return i.IsStatic && i.Name == identity.Name }) {
+				skipped = append(skipped, identity.Name)
+			}
+		}
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("the configuration was imported, but not checked for users of the config file of the filer: %w", err)
+	}
+
 	fmt.Fprintf(writer, "Imported IAM configuration from %s\n", *file)
-	fmt.Fprintf(writer, "  Users:            %d\n", len(config.Identities))
+	fmt.Fprintf(writer, "  Users:            %d\n", len(config.Identities)-len(skipped))
+	if len(skipped) > 0 {
+		fmt.Fprintf(writer, "  Not imported, in the config file of the filer: %s\n", strings.Join(skipped, ", "))
+	}
 	fmt.Fprintf(writer, "  Policies:         %d\n", len(config.Policies))
 	fmt.Fprintf(writer, "  Service Accounts: %d\n", len(config.ServiceAccounts))
 	fmt.Fprintf(writer, "  Groups:           %d\n", len(config.Groups))

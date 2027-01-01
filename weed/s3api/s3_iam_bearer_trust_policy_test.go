@@ -458,6 +458,11 @@ func TestOIDCBearerHasTheTagsAndRolesOfItsSession(t *testing.T) {
 			[]string{"all-but-team-blue", "all-but-role-blue", "all-with-tag-not-allowed", "not-team-blue", "not-role-blue", "team-red", "role-red"},
 		},
 		{
+			"two teams",
+			jwt.MapClaims{oidc.PrincipalTagsClaim: map[string][]string{"team": {"red", "blue"}}},
+			[]string{"all-but-role-blue", "all-with-tag-not-allowed", "not-role-blue", "team-red"},
+		},
+		{
 			"role as a string",
 			jwt.MapClaims{"roles": "blue"},
 			[]string{"all-but-team-blue", "all-with-tag-not-allowed", "not-team-blue"},
@@ -465,7 +470,7 @@ func TestOIDCBearerHasTheTagsAndRolesOfItsSession(t *testing.T) {
 		{
 			"no tags and no roles",
 			jwt.MapClaims{},
-			[]string{"all-but-team-blue", "all-but-role-blue", "all-with-tag-not-allowed", "not-team-blue", "not-role-blue", "mapped-role"},
+			[]string{"all-but-team-blue", "all-but-role-blue", "all-with-tag-not-allowed", "not-team-blue", "not-role-blue"},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
