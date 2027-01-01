@@ -2,6 +2,7 @@ package mount
 
 import (
 	"bytes"
+	"errors"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -246,11 +247,15 @@ func TestCopyFileRangeKeepsToTheQuota(t *testing.T) {
 		offIn       uint64 // past 0, the filer cannot make the copy
 		wantWritten uint32
 		wantNext    fuse.Status
+		refused     bool // by the filer
+		usageRead   bool // while the filer copies
 	}{
-		{"by the filer", 2 * size, 0, size, fuse.OK},
-		{"by the filer, past the quota", 4096, 0, 4096 + 1024, fuse.Status(syscall.ENOSPC)},
-		{"by the mount", 2 * size, 1024, size - 1024, fuse.OK},
-		{"by the mount, past the quota", 4096, 1024, 4096 + 1024, fuse.Status(syscall.ENOSPC)},
+		{"by the filer", 2 * size, 0, size, fuse.OK, false, false},
+		{"by the filer, past the quota", 4096, 0, 4096 + 1024, fuse.Status(syscall.ENOSPC), false, false},
+		{"by the mount", 2 * size, 1024, size - 1024, fuse.OK, false, false},
+		{"by the mount, past the quota", 4096, 1024, 4096 + 1024, fuse.Status(syscall.ENOSPC), false, false},
+		{"refused by the filer", 2 * size, 0, size, fuse.OK, true, false},
+		{"by the filer, usage read meanwhile", 2 * size, 0, size, fuse.OK, false, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			wfs := newCopyRangeTestWFS()
@@ -272,6 +277,12 @@ func TestCopyFileRangeKeepsToTheQuota(t *testing.T) {
 			t.Cleanup(dstHandle.dirtyPages.Destroy)
 			dstHandle.dirtyPages.randomWriter = &acceptingDirtyPages{DirtyPages: dstHandle.dirtyPages.randomWriter}
 			performServerSideWholeFileCopy = func(cancel <-chan struct{}, wfs *WFS, copyRequest wholeFileServerCopyRequest) (*filer_pb.Entry, entryVersion, serverSideWholeFileCopyOutcome, error) {
+				if c.refused {
+					return nil, entryVersion{}, serverSideWholeFileCopyNotCommitted, errors.New("refused")
+				}
+				if c.usageRead {
+					wfs.ResetUncommittedBytes()
+				}
 				copied := proto.Clone(dst).(*filer_pb.Entry)
 				copied.Attributes.FileSize = uint64(copyRequest.sourceSize)
 				return copied, entryVersion{}, serverSideWholeFileCopyCommitted, nil
@@ -282,8 +293,12 @@ func TestCopyFileRangeKeepsToTheQuota(t *testing.T) {
 			if status != fuse.OK || written != c.wantWritten {
 				t.Fatalf("CopyFileRange = %d, %v; want %d", written, status, c.wantWritten)
 			}
-			if counted := wfs.GetUncommittedBytes(); counted != int64(written) {
-				t.Errorf("%d bytes counted against the quota, want %d", counted, written)
+			wantCounted := int64(written)
+			if c.usageRead {
+				wantCounted = 0
+			}
+			if counted := wfs.GetUncommittedBytes(); counted != wantCounted {
+				t.Errorf("%d bytes counted against the quota, want %d", counted, wantCounted)
 			}
 			if _, status := wfs.CopyFileRange(make(chan struct{}), in); status != c.wantNext {
 				t.Errorf("the next copy = %v, want %v", status, c.wantNext)

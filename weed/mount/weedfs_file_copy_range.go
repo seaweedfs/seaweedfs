@@ -323,6 +323,15 @@ func (wfs *WFS) tryServerSideWholeFileCopy(cancel <-chan struct{}, in *fuse.Copy
 
 	glog.V(1).Infof("CopyFileRange server-side copy %s => %s (%d bytes)", copyRequest.srcPath, copyRequest.dstPath, copyRequest.sourceSize)
 
+	// Counted before the filer stores it, as a write is: a usage read meanwhile
+	// may have it already.
+	wfs.AddUncommittedBytes(copyRequest.sourceSize)
+	defer func() {
+		if written == 0 {
+			wfs.SubtractUncommittedBytes(copyRequest.sourceSize)
+		}
+	}()
+
 	entry, entryVersionTsNs, outcome, err := performServerSideWholeFileCopy(cancel, wfs, copyRequest)
 	switch outcome {
 	case serverSideWholeFileCopyCommitted:
@@ -337,7 +346,6 @@ func (wfs *WFS) tryServerSideWholeFileCopy(cancel <-chan struct{}, in *fuse.Copy
 			status := wfs.emptyCopy(fhOut, copyRequest.dstPath)
 			return 0, status != fuse.OK, status
 		}
-		wfs.AddUncommittedBytes(copyRequest.sourceSize)
 		return uint32(copyRequest.sourceSize), true, fuse.OK
 	case serverSideWholeFileCopyAmbiguous:
 		glog.Warningf("CopyFileRange server-side copy %s => %s outcome ambiguous: %v", copyRequest.srcPath, copyRequest.dstPath, err)
