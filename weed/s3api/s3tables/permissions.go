@@ -1093,17 +1093,17 @@ func getConditionContextValues(key string, ctx *PolicyContext) []string {
 	key = policy_engine.CanonicalConditionKey(key)
 	switch key {
 	case "s3tables:namespace":
-		return []string{ctx.Namespace}
+		return valueIfSet(ctx.Namespace)
 	case "s3tables:tableName":
-		return []string{ctx.TableName}
+		return valueIfSet(ctx.TableName)
 	case "s3tables:tableBucketName":
-		return []string{ctx.TableBucketName}
+		return valueIfSet(ctx.TableBucketName)
 	case "s3tables:SSEAlgorithm":
-		return []string{ctx.SSEAlgorithm}
+		return valueIfSet(ctx.SSEAlgorithm)
 	case "s3tables:KMSKeyArn":
-		return []string{ctx.KMSKeyArn}
+		return valueIfSet(ctx.KMSKeyArn)
 	case "s3tables:StorageClass":
-		return []string{ctx.StorageClass}
+		return valueIfSet(ctx.StorageClass)
 	case "aws:TagKeys":
 		return ctx.TagKeys
 	}
@@ -1129,6 +1129,14 @@ func getConditionContextValues(key string, ctx *PolicyContext) []string {
 		}
 	}
 	return nil
+}
+
+// valueIfSet returns no value for an empty one: the request has no such key then.
+func valueIfSet(value string) []string {
+	if value == "" {
+		return nil
+	}
+	return []string{value}
 }
 
 // matchesResource checks if the resource ARN matches the statement's resource specification
