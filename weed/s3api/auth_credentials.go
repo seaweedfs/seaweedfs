@@ -3417,7 +3417,8 @@ func (iam *IdentityAccessManagement) VerifyActionPermission(r *http.Request, ide
 		}
 	case authorizeViaLegacyActions:
 		grants := &Identity{Name: identity.Name, Actions: identity.Actions}
-		if !grants.CanDo(action, bucket, object) {
+		canDo := func(bucket string) bool { return grants.CanDo(action, bucket, object) }
+		if !policy_engine.MatchesResourceARN(bucket, canDo) {
 			// The multipart listing routes are gated on ACTION_READ, but a
 			// grant may name the listing operation itself.
 			listing := multipartListingAction(r, action)

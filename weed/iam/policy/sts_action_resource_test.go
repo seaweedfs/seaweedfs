@@ -100,7 +100,7 @@ func TestSTSActionWithoutRoleMatchesResource(t *testing.T) {
 		not, app, itself bool
 	}{
 		{effect: "Allow", action: federation, resource: app, app: true},
-		{effect: "Allow", action: federation, resource: "arn:aws:sts::111122223333:federated-user/a*", app: true},
+		{effect: "Allow", action: federation, resource: "arn:aws:sts::*:federated-user/a*", app: true},
 		{effect: "Allow", action: federation, resource: "arn:aws:sts::000000000000:federated-user/application"},
 		{effect: "Allow", action: federation, resource: "arn:aws:sts::000000000000:assumed-role/app"},
 		{effect: "Allow", action: federation, resource: app, not: true},

@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
@@ -826,9 +825,8 @@ func (e *PolicyEngine) statementApplies(statement *Statement, evalCtx *Evaluatio
 		return false
 	}
 
-	// A trust policy statement names principals, not resources. Several role
-	// ARN spellings resolve to one role, so a Deny of assuming roles matches
-	// every role. A federated user has one ARN.
+	// A trust policy statement names principals, not resources. A Deny of
+	// assuming roles is for every role, whatever its Resource.
 	stsAction := strings.HasPrefix(evalCtx.Action, "sts:")
 	trustStatement := stsAction && statement.Principal != nil
 	deniesRoles := stsAction && statement.Effect == "Deny" && !strings.EqualFold(evalCtx.Action, "sts:GetFederationToken")
@@ -880,31 +878,12 @@ func (e *PolicyEngine) excludedByNotAction(statement *Statement, evalCtx *Evalua
 
 // excludedByNotResource reports whether NotResource takes the resource out of
 // the statement. An Allow whose NotResource names a variable the request does
-// not supply grants nothing. Several role ARN spellings resolve to one role,
-// so an sts: action on a role compares role names, and a pattern that names no
-// role or an unsupplied variable excludes only an Allow.
+// not supply grants nothing.
 func (e *PolicyEngine) excludedByNotResource(statement *Statement, evalCtx *EvaluationContext) bool {
-	allow := statement.Effect == "Allow"
-	if allow && hasUnresolvedVariable(statement.NotResource, evalCtx) {
+	if statement.Effect == "Allow" && hasUnresolvedVariable(statement.NotResource, evalCtx) {
 		return true
 	}
-	roleName := utils.ExtractRoleNameFromArn(evalCtx.Resource)
-	if !strings.HasPrefix(evalCtx.Action, "sts:") || roleName == "" {
-		return e.matchesResources(statement.NotResource, evalCtx.Resource, evalCtx)
-	}
-	for _, pattern := range statement.NotResource {
-		patternRole := roleNamePattern(pattern)
-		if patternRole == "" || hasUnresolvedVariable([]string{pattern}, evalCtx) {
-			if allow {
-				return true
-			}
-			continue
-		}
-		if awsIAMResourceMatch(patternRole, roleName, evalCtx) {
-			return true
-		}
-	}
-	return false
+	return e.matchesResources(statement.NotResource, evalCtx.Resource, evalCtx)
 }
 
 // hasUnresolvedVariable reports whether a pattern names a variable the request
@@ -918,19 +897,6 @@ func hasUnresolvedVariable(patterns []string, evalCtx *EvaluationContext) bool {
 		}
 	}
 	return false
-}
-
-// roleNamePattern extracts the role name pattern from a role ARN pattern. A
-// colon inside a policy variable such as ${aws:username} does not separate
-// ARN fields. A pattern holding the NUL used as the mask names no role.
-func roleNamePattern(pattern string) string {
-	if strings.Contains(pattern, "\x00") {
-		return ""
-	}
-	masked := policyVariablePattern.ReplaceAllStringFunc(pattern, func(variable string) string {
-		return strings.ReplaceAll(variable, ":", "\x00")
-	})
-	return strings.ReplaceAll(utils.ExtractRoleNameFromArn(masked), "\x00", ":")
 }
 
 // multipartActionSet contains lowercased S3 multipart upload actions that are
@@ -964,31 +930,11 @@ func (e *PolicyEngine) matchesActions(actions []string, requestedAction string, 
 
 // matchesResources checks if any resource in the list matches the requested resource
 func (e *PolicyEngine) matchesResources(resources []string, requestedResource string, evalCtx *EvaluationContext) bool {
-	federatedUser := federatedUserName(requestedResource)
-	for _, resource := range resources {
-		if awsIAMResourceMatch(policy_engine.CanonicalIAMResource(resource), requestedResource, evalCtx) {
-			return true
-		}
-		// An sts: action is authorized against the ARN that its caller has for the role.
-		if strings.HasPrefix(evalCtx.Action, "sts:") && awsIAMResourceMatch(resource, requestedResource, evalCtx) {
-			return true
-		}
-		// The federated users are all of this server, whichever account the policy has.
-		if name := federatedUserName(resource); federatedUser != "" && name != "" && awsIAMResourceMatch(name, federatedUser, evalCtx) {
-			return true
-		}
-	}
-	return false
-}
-
-// federatedUserName returns the name in the ARN, or pattern for the ARN, of a federated user.
-func federatedUserName(arn string) string {
-	rest, _ := strings.CutPrefix(arn, "arn:aws:sts:")
-	if rest == arn {
-		return ""
-	}
-	_, name, _ := strings.Cut(rest, ":federated-user/")
-	return name
+	return policy_engine.MatchesResourceARN(requestedResource, func(requested string) bool {
+		return slices.ContainsFunc(resources, func(resource string) bool {
+			return awsIAMResourceMatch(policy_engine.CanonicalIAMResource(resource), requested, evalCtx)
+		})
+	})
 }
 
 // matchesPrincipal checks if the principal in the statement matches the evaluation context

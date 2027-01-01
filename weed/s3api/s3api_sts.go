@@ -15,7 +15,6 @@ import (
 	"maps"
 	"net/http"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -186,25 +185,28 @@ func (h *STSHandlers) callerPrincipalArn(identity *Identity) string {
 	return fmt.Sprintf("arn:aws:iam::%s:user/%s", h.getAccountID(), identity.Name)
 }
 
-// policiesAllowRole reports whether the policies of the identity allow it to assume
-// the role. They can have any of the ARNs of the role, whichever one the request has.
-func (h *STSHandlers) policiesAllowRole(r *http.Request, identity *Identity, roleArn string) bool {
-	return slices.ContainsFunc(h.stsService.RoleARNs(roleArn), func(arn string) bool {
-		return h.iam.verifyActionBeyondS3(r, identity, Action(sts.ActionAssumeRole), arn) == s3err.ErrNone
-	})
-}
-
-// policiesAllowSelf reports whether the policies of the caller allow it another
-// session for itself. arn is that of the user, or of the role of a session, and the
-// policies can have any of its ARNs.
-func (h *STSHandlers) policiesAllowSelf(r *http.Request, identity *Identity, arn string) bool {
-	arns := h.stsService.RoleARNs(arn)
+// policyARN returns the ARN by which the policies of a caller are asked about a user or a
+// role. It has the account that the role is stored with, or else that of this server,
+// whichever one the request has.
+func (h *STSHandlers) policyARN(ctx context.Context, arn string) (string, error) {
 	if name := utils.ExtractUserNameFromPrincipal(arn); name != "" {
-		arns = []string{arn, "arn:aws:iam:::user/" + name, fmt.Sprintf("arn:aws:iam::%s:user/%s", h.getAccountID(), name)}
+		return fmt.Sprintf("arn:aws:iam::%s:user/%s", h.getAccountID(), name), nil
 	}
-	return slices.ContainsFunc(arns, func(arn string) bool {
-		return h.iam.VerifyActionPermission(r, identity, Action(sts.ActionAssumeRole), arn, "") == s3err.ErrNone
-	})
+	name := utils.ExtractRoleNameFromArn(arn)
+	if name == "" {
+		return arn, nil
+	}
+	account := h.getAccountID()
+	if provider, ok := h.iam.iamIntegration.(IAMManagerProvider); ok && provider.GetIAMManager() != nil {
+		role, err := provider.GetIAMManager().GetRole(ctx, name)
+		if err != nil {
+			return "", err
+		}
+		if stored := utils.ParseRoleARN(role.RoleArn).AccountID; stored != "" && stored != defaultAccountID {
+			account = stored
+		}
+	}
+	return fmt.Sprintf("arn:aws:iam::%s:role/%s", account, name), nil
 }
 
 // assumeRoleWithWebIdentity dispatches the request through the IAMManager
@@ -539,13 +541,20 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 		}
 		callerArn := h.callerPrincipalArn(identity)
 		trustedPrincipal = callerArn
-		r = r.WithContext(sts.WithAccountTrust(r.Context(), sync.OnceValue(func() bool {
-			return h.policiesAllowRole(r, identity, roleArn)
-		})))
-		if err := h.iam.ValidateTrustPolicyForPrincipal(r.Context(), roleArn, callerArn); err != nil {
-			glog.V(2).Infof("AssumeRole: %s not authorized to assume %s: %v", identity.Name, roleArn, err)
+		// The trust policy is that of the role in the request, the policies of the
+		// caller are asked about roleArn.
+		requestedArn := roleArn
+		roleArn, err := h.policyARN(r.Context(), requestedArn)
+		if err == nil {
+			r = r.WithContext(sts.WithAccountTrust(r.Context(), sync.OnceValue(func() bool {
+				return h.iam.verifyActionBeyondS3(r, identity, Action(sts.ActionAssumeRole), roleArn) == s3err.ErrNone
+			})))
+			err = h.iam.ValidateTrustPolicyForPrincipal(r.Context(), requestedArn, callerArn)
+		}
+		if err != nil {
+			glog.V(2).Infof("AssumeRole: %s not authorized to assume %s: %v", identity.Name, requestedArn, err)
 			h.writeSTSErrorResponse(w, r, STSErrAccessDenied,
-				fmt.Errorf("user %s is not authorized to assume role %s", identity.Name, roleArn))
+				fmt.Errorf("user %s is not authorized to assume role %s", identity.Name, requestedArn))
 			return
 		}
 		if !identity.allowsPermissionBoundary(r, Action(sts.ActionAssumeRole), "", "") || h.iam.isActionExplicitlyDeniedByIAM(r, identity, callerArn, sts.ActionAssumeRole, roleArn) {
@@ -574,7 +583,8 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 			// policies that name the role are for it.
 			roleArn = callerSession.RoleArn
 		}
-		if len(identity.permissionBoundary) > 0 || !h.policiesAllowSelf(r, identity, roleArn) {
+		policyArn, err := h.policyARN(r.Context(), roleArn)
+		if err != nil || len(identity.permissionBoundary) > 0 || h.iam.VerifyActionPermission(r, identity, Action(sts.ActionAssumeRole), policyArn, "") != s3err.ErrNone {
 			glog.Warningf("AssumeRole: caller %s attempted to assume role without RoleArn and lacks sts:AssumeRole permission on %s", identity.Name, roleArn)
 			h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("access denied"))
 			return
