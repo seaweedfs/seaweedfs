@@ -101,7 +101,7 @@ func TestIamApiCreateAccessKeyTargeted(t *testing.T) {
 
 	assert.Equal(t, 0, counter.putCalled, "CreateAccessKey must not PutS3ApiConfiguration")
 	assert.Equal(t, 0, rec.saves)
-	assert.Equal(t, 1, rec.createAccessKeys)
+	assert.Equal(t, 1, rec.updateUsers)
 
 	ident, err := cm.GetUser(ctx, "alice")
 	require.NoError(t, err)
@@ -246,7 +246,7 @@ func TestIamApiInlinePolicyKeepsTheDocument(t *testing.T) {
 					require.Equal(t, http.StatusOK, resp.Code, "%s", resp.Body)
 					ident, err := cm.GetUser(ctx, "alice")
 					require.NoError(t, err)
-					assert.Equal(t, i == 0, len(ident.Actions) > 0, "%v", ident.Actions)
+					assert.Equal(t, i == 0 && owner == "user", len(ident.Actions) > 0, "%v", ident.Actions)
 				}
 
 				kept := saver.policies.InlinePolicies["alice"]["p"]
@@ -376,6 +376,10 @@ func TestIamApiDeletePolicyAgainAfterAFailure(t *testing.T) {
 				return alice.Actions
 			}
 			require.Equal(t, http.StatusOK, post("Put"))
+			if tc.kind == "Group" {
+				// as an earlier version stored the user
+				require.NoError(t, cm.UpdateUser(ctx, "alice", &iam_pb.Identity{Name: "alice", Actions: []string{"Read:bench/*"}}))
+			}
 			require.NotEmpty(t, actions())
 
 			store.failing = tc.write
@@ -559,6 +563,75 @@ func TestIamApiUpdateUserRenameTargeted(t *testing.T) {
 	assert.ElementsMatch(t, []string{"alice-renamed", "bob"}, g.Members)
 }
 
+func TestIamApiUserRenameAgainAfterAFailure(t *testing.T) {
+	ctx := context.Background()
+	srv, cm, _ := iamApiServerWithCredentialManager()
+	srv.s3ApiConfig = &IamS3ApiConfigure{option: &IamServerOption{}, credentialManager: cm}
+	store := &halfDeleteStore{MemoryStore: cm.Store.(*memory.MemoryStore), failing: "UpdateUser"}
+	cm.Store = store
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	var doc policy_engine.PolicyDocument
+	require.NoError(t, json.Unmarshal([]byte(targetedTestPolicy), &doc))
+	require.NoError(t, cm.PutUserInlinePolicy(ctx, "alice", "p", doc))
+
+	for _, step := range []struct {
+		code  int
+		owner string
+	}{{http.StatusInternalServerError, "alice"}, {http.StatusOK, "bob"}} {
+		form := url.Values{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bob"}}
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		srv.DoActions(rr, req)
+		require.Equal(t, step.code, rr.Code, rr.Body.String())
+		names, err := cm.ListUserInlinePolicies(ctx, step.owner)
+		require.NoError(t, err)
+		require.Equal(t, []string{"p"}, names, step.owner)
+	}
+}
+
+// takenNameStore refuses a rename because another server has just given the new name to somebody.
+type takenNameStore struct {
+	*memory.MemoryStore
+	otherServer func()
+}
+
+func (s *takenNameStore) UpdateUser(context.Context, string, *iam_pb.Identity) error {
+	s.otherServer()
+	return credential.ErrUserAlreadyExists
+}
+
+func TestIamApiRefusedRenameLeavesThePoliciesOfOthers(t *testing.T) {
+	ctx := context.Background()
+	srv, cm, _ := iamApiServerWithCredentialManager()
+	srv.s3ApiConfig = &IamS3ApiConfigure{option: &IamServerOption{}, credentialManager: cm}
+	var doc, newer policy_engine.PolicyDocument
+	require.NoError(t, json.Unmarshal([]byte(targetedTestPolicy), &doc))
+	require.NoError(t, json.Unmarshal([]byte(strings.Replace(targetedTestPolicy, "GetObject", "PutObject", 1)), &newer))
+	cm.Store = &takenNameStore{MemoryStore: cm.Store.(*memory.MemoryStore), otherServer: func() {
+		require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "bob"}))
+		require.NoError(t, cm.PutUserInlinePolicy(ctx, "bob", "ofBob", doc))
+		require.NoError(t, cm.PutUserInlinePolicy(ctx, "alice", "added", doc))
+		require.NoError(t, cm.PutUserInlinePolicy(ctx, "alice", "changed", newer))
+	}}
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	for _, name := range []string{"kept", "changed"} {
+		require.NoError(t, cm.PutUserInlinePolicy(ctx, "alice", name, doc))
+	}
+
+	form := url.Values{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bob"}}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr := httptest.NewRecorder()
+	srv.DoActions(rr, req)
+	require.Equal(t, http.StatusConflict, rr.Code, rr.Body.String())
+
+	stored, err := cm.LoadAllInlinePolicies(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]policy_engine.PolicyDocument{"kept": doc, "added": doc, "changed": newer}, stored["alice"])
+	assert.Equal(t, map[string]policy_engine.PolicyDocument{"ofBob": doc}, stored["bob"])
+}
+
 func TestIamApiDeleteUserTargeted(t *testing.T) {
 	srv, cm, counter, rec := targetedIamApiServer()
 	ctx := context.Background()
@@ -706,40 +779,40 @@ func renameGroupWithInlinePolicy(t *testing.T, refusePolicy, cancelRequest bool)
 }
 
 func TestIamApiUpdateGroupRenameMovesInlinePolicies(t *testing.T) {
-	resp, cm, counter := renameGroupWithInlinePolicy(t, false, false)
-	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
-	ctx := context.Background()
+	for _, cancelRequest := range []bool{false, true} {
+		resp, cm, counter := renameGroupWithInlinePolicy(t, false, cancelRequest)
+		require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+		ctx := context.Background()
 
-	assert.Equal(t, 0, counter.putCalled, "a group rename must not PutS3ApiConfiguration")
-	g, err := cm.GetGroup(ctx, "admins")
-	require.NoError(t, err)
-	assert.Equal(t, []string{"alice"}, g.Members)
-	_, err = cm.GetGroup(ctx, "devs")
-	require.ErrorIs(t, err, credential.ErrGroupNotFound)
-	names, err := cm.ListGroupInlinePolicies(ctx, "admins")
-	require.NoError(t, err)
-	assert.Equal(t, []string{"guard"}, names)
-	names, err = cm.ListGroupInlinePolicies(ctx, "devs")
-	require.NoError(t, err)
-	assert.Empty(t, names)
+		assert.Equal(t, 0, counter.putCalled, "a group rename must not PutS3ApiConfiguration")
+		g, err := cm.GetGroup(ctx, "admins")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"alice"}, g.Members)
+		_, err = cm.GetGroup(ctx, "devs")
+		require.ErrorIs(t, err, credential.ErrGroupNotFound)
+		names, err := cm.ListGroupInlinePolicies(ctx, "admins")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"guard"}, names)
+		names, err = cm.ListGroupInlinePolicies(ctx, "devs")
+		require.NoError(t, err)
+		assert.Empty(t, names)
+	}
 }
 
 func TestIamApiUpdateGroupFailedRenameKeepsGroup(t *testing.T) {
-	for _, cancelRequest := range []bool{false, true} {
-		resp, cm, counter := renameGroupWithInlinePolicy(t, !cancelRequest, cancelRequest)
-		require.NotEqual(t, http.StatusOK, resp.Code)
-		ctx := context.Background()
+	resp, cm, counter := renameGroupWithInlinePolicy(t, true, false)
+	require.NotEqual(t, http.StatusOK, resp.Code)
+	ctx := context.Background()
 
-		assert.Equal(t, 0, counter.putCalled)
-		g, err := cm.GetGroup(ctx, "devs")
-		require.NoError(t, err)
-		assert.Equal(t, []string{"alice"}, g.Members)
-		names, err := cm.ListGroupInlinePolicies(ctx, "devs")
-		require.NoError(t, err)
-		assert.Equal(t, []string{"guard"}, names)
-		_, err = cm.GetGroup(ctx, "admins")
-		require.ErrorIs(t, err, credential.ErrGroupNotFound, "cancelRequest=%v", cancelRequest)
-	}
+	assert.Equal(t, 0, counter.putCalled)
+	g, err := cm.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alice"}, g.Members)
+	names, err := cm.ListGroupInlinePolicies(ctx, "devs")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"guard"}, names)
+	_, err = cm.GetGroup(ctx, "admins")
+	require.ErrorIs(t, err, credential.ErrGroupNotFound)
 }
 
 func TestIamApiCreateGroupDropsPoliciesLeftUnderItsName(t *testing.T) {

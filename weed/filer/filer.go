@@ -353,6 +353,9 @@ func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAdd
 			return err
 		}
 		return filer_pb.StreamBfs(f.peerCallContext(ctx), client, "/", snapshotTime.UnixNano(), func(parentPath util.FullPath, pbEntry *filer_pb.Entry, entryTsNs int64) error {
+			if !pbEntry.IsCleanlyPlaced(string(parentPath)) {
+				return nil
+			}
 			entry := FromPbEntry(string(parentPath), pbEntry)
 			peerTsNs := entryTsNs
 			if peerTsNs == 0 {
@@ -883,6 +886,10 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		// object it held, not to the directory.
 		if oldEntry.IsDirectory() && entry.IsDirectory() {
 			if _, marked := entry.Extended[s3_constants.SeaweedFSPrefixObject]; marked {
+				// The directory can be an object itself, the marker "dir/".
+				if !isFromOtherCluster && oldEntry.ToProtoEntry().IsDirectoryMarker() {
+					return fmt.Errorf("%s: %w", entry.FullPath, filer_pb.ErrExistingIsDirectory)
+				}
 				entry.Attr.Mode = oldEntry.Attr.Mode
 				entry.Attr.Uid = oldEntry.Attr.Uid
 				entry.Attr.Gid = oldEntry.Attr.Gid
@@ -1300,6 +1307,12 @@ func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 	if entry.Attr.Atime.IsZero() {
 		entry.Attr.Atime = entryInitialAtime(entry.Attr)
 	}
+	if ctx.Value(storeTransactionKey{}) == nil { // its commit can be refused: the caller does this after it
+		if err := f.DeleteRemovedPrefixObject(ctx, oldEntry, entry, isFromOtherCluster); err != nil {
+			return err
+		}
+		f.NoteRemovedPrefixObject(oldEntry, entry, isFromOtherCluster)
+	}
 	if oldFromStore {
 		return f.Store.UpdateEntryReplaces(ctx, entry, oldEntry)
 	}
@@ -1479,7 +1492,7 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 		// A replica page says nothing about the directory being empty.
 		if !hasValidEntries && p != "/" && startFileName == "" && !f.ReadsReplicas(ctx, p+"/") {
 			stopAtPath := util.FullPath(f.DirBucketsPath)
-			f.DeleteEmptyParentDirectories(ctx, p, stopAtPath)
+			f.DeleteEmptyParentDirectories(primaryCtx, p, stopAtPath)
 		}
 	}
 
@@ -1560,7 +1573,7 @@ func (f *Filer) DeleteEmptyParentDirectories(ctx context.Context, dirPath util.F
 	glog.V(2).InfofCtx(ctx, "DeleteEmptyParentDirectories: deleting empty directory %s", dirPath)
 	parentDir, _ := dirPath.DirAndName()
 	if dirEntry, findErr := f.FindEntry(ctx, dirPath); findErr == nil {
-		if !dirEntry.IsDirectory() || dirEntry.IsDirectoryKeyObject() {
+		if !dirEntry.IsDirectory() || dirEntry.IsKeptWhenEmpty() {
 			return
 		}
 		delErr := f.doDeleteEntryMetaAndData(f.emptyFolderDeleteContext(ctx, dirPath), dirEntry, false, false, nil)
@@ -1627,7 +1640,8 @@ func (f *Filer) GetEntryAttributes(ctx context.Context, p util.FullPath) (map[st
 	return entry.Extended, nil
 }
 
-func (f *Filer) IsDirectoryKeyObject(ctx context.Context, p util.FullPath) (bool, error) {
+// IsKeptWhenEmpty reports whether the directory at p stays when it is empty.
+func (f *Filer) IsKeptWhenEmpty(ctx context.Context, p util.FullPath) (bool, error) {
 	entry, err := f.FindEntry(ctx, p)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
@@ -1638,5 +1652,5 @@ func (f *Filer) IsDirectoryKeyObject(ctx context.Context, p util.FullPath) (bool
 	if entry == nil {
 		return false, nil
 	}
-	return entry.IsDirectoryKeyObject(), nil
+	return entry.IsKeptWhenEmpty(), nil
 }

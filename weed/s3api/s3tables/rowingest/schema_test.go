@@ -3,6 +3,7 @@ package rowingest
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -116,6 +117,46 @@ func TestDepthLimit(t *testing.T) {
 	schema, _ = deepSchema(MaxDepth + 1)
 	_, err := NewValidator(schema)
 	wantError(t, err, 0, strings.TrimSuffix(strings.Repeat("f.", MaxDepth+1), "."), "deeper than 32")
+}
+
+// The decoders add slots up as int64 and Arrow reserves many of them at a
+// time, so a schema is held to a width: for one column and for all of them.
+func TestWidthLimit(t *testing.T) {
+	fixed := iceberg.MustFixedTypeOf
+	fields := func(firstID int, types ...iceberg.Type) []iceberg.NestedField {
+		var fs []iceberg.NestedField
+		for i, typ := range types {
+			fs = append(fs, iceberg.NestedField{ID: firstID + i, Name: fmt.Sprintf("c%d", i), Type: typ})
+		}
+		return fs
+	}
+	list := func(id int, elem iceberg.Type) iceberg.Type {
+		return &iceberg.ListType{ElementID: id, Element: elem}
+	}
+	const half = MaxSchemaWidth / 2
+	mustValidator(t, iceberg.NewSchema(0, fields(1, fixed(MaxSchemaWidth))...))
+	mustValidator(t, iceberg.NewSchema(0, fields(1, fixed(half), list(101, fixed(half-offsetBytes)))...))
+
+	cases := []struct {
+		name    string
+		columns []iceberg.Type
+		path    string
+		reason  string
+	}{
+		{"column", []iceberg.Type{fixed(MaxSchemaWidth + 1)}, "c0", "is wider than"},
+		{"columns whose sum wraps", []iceberg.Type{fixed(8), fixed(math.MaxInt), fixed(math.MaxInt), fixed(2)}, "c1", "is wider than"},
+		{"list element", []iceberg.Type{list(101, fixed(math.MaxInt))}, "c0.element", "is wider than"},
+		{"columns", []iceberg.Type{fixed(half), fixed(half + 1)}, "c1", "in total"},
+		{"struct in a list", []iceberg.Type{list(101, &iceberg.StructType{FieldList: fields(102, fixed(half), fixed(half+1))})}, "c0.element.c1", "in total"},
+		{"lists", []iceberg.Type{list(101, fixed(half)), list(102, list(103, fixed(half)))}, "c1", "in total"},
+		{"map", []iceberg.Type{&iceberg.MapType{KeyID: 101, KeyType: fixed(half), ValueID: 102, ValueType: fixed(half)}}, "c0", "in total"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := NewValidator(iceberg.NewSchema(0, fields(1, c.columns...)...))
+			wantError(t, err, 0, c.path, c.reason)
+		})
+	}
 }
 
 func TestTypedDecimalDefault(t *testing.T) {

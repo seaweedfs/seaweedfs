@@ -119,6 +119,7 @@ func (s3a *S3ApiServer) GetObjectLockConfigurationHandler(w http.ResponseWriter,
 	// If no cached Object Lock configuration, reload entry from filer to get the latest extended attributes
 	// This handles cases where the cache might have a stale entry due to timing issues with metadata updates
 	glog.V(3).Infof("GetObjectLockConfigurationHandler: no cached ObjectLockConfig, reloading entry from filer for %s", bucket)
+	since := s3a.bucketCopies.changes.Load()
 	freshEntry, err := s3a.getBucketEntry(bucket)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
@@ -137,10 +138,8 @@ func (s3a *S3ApiServer) GetObjectLockConfigurationHandler(w http.ResponseWriter,
 	if objectLockConfig, found := LoadObjectLockConfigurationFromExtended(freshEntry); found {
 		glog.V(3).Infof("GetObjectLockConfigurationHandler: loaded Object Lock config from fresh entry for %s: %+v", bucket, objectLockConfig)
 
-		// Rebuild the entire cached config from the fresh entry to maintain cache coherence
-		// This ensures all fields (Versioning, Owner, ACL, IsPublicRead, CORS, etc.) are up-to-date,
-		// not just ObjectLockConfig, before resetting the TTL
-		s3a.updateBucketConfigCacheFromEntry(freshEntry)
+		// Refresh what is cached of the bucket, all of it and not just ObjectLockConfig
+		s3a.settleBucketRead(bucket, freshEntry, since, askedOneFiler, nil)
 
 		// Set namespace for S3 compatibility
 		objectLockConfig.XMLNS = s3_constants.S3Namespace

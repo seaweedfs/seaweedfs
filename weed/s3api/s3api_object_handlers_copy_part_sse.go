@@ -141,6 +141,10 @@ func (r *readCloserAdapter) Close() error {
 // after an eviction. The retry of the client caches it again.
 var errCopySourceNotCached = errors.New("copy source is not cached")
 
+// errCopySourceSparse marks a copy source with more of a hole than is read for
+// a checksum: its size alone says nothing about the data it holds.
+var errCopySourceSparse = errors.New("copy source has too large a hole to read")
+
 // readCopySource writes the plaintext of a copy source to w.
 func (s3a *S3ApiServer) readCopySource(r *http.Request, source *filer_pb.Entry, w io.Writer) error {
 	size := int64(filer.FileSize(source))
@@ -160,13 +164,27 @@ func (s3a *S3ApiServer) readCopySource(r *http.Request, source *filer_pb.Entry, 
 			return err
 		}
 		// A file that was grown reads as zeros past its data.
-		return writeZeroBytes(w, size-int64(len(data)))
+		hole := size - int64(len(data))
+		if hole > s3_constants.S3MaxPartSize {
+			return errCopySourceSparse
+		}
+		if err := writeZeroBytes(r.Context(), w, hole); err != nil {
+			return cmp.Or(copyAbandoned(r.Context()), err)
+		}
+		return nil
 	}
 	// The SSE readers need the data chunks. An update in place keeps the
 	// manifests of its source, so only a copy of the entry is flattened.
 	flat := &filer_pb.Entry{Attributes: source.Attributes, Chunks: source.Chunks, Extended: source.Extended, RemoteEntry: source.RemoteEntry}
 	if _, err := s3a.flattenManifestChunks(r.Context(), flat); err != nil {
 		return cmp.Or(copyAbandoned(r.Context()), fmt.Errorf("resolve source manifest chunks: %w", err))
+	}
+	hole := size
+	for _, chunk := range flat.GetChunks() {
+		hole -= int64(chunk.GetSize())
+	}
+	if hole > s3_constants.S3MaxPartSize {
+		return errCopySourceSparse
 	}
 	reader, err := s3a.openSourcePlaintextReader(r.Context(), flat, r.Header, 0, size-1)
 	var written int64
@@ -555,7 +573,8 @@ func (s3a *S3ApiServer) copyObjectPartViaReencryption(
 	partID int,
 	uploadEntry *filer_pb.Entry,
 ) (etag string, sseMetadata SSEResponseMetadata, errCode s3err.ErrorCode) {
-	if endOffset < startOffset && !uploadEntryHasChecksum(uploadEntry) {
+	// An encrypted upload stores an IV with an empty part too.
+	if endOffset < startOffset && !uploadEntryHasChecksum(uploadEntry) && !uploadEntryHasSSE(uploadEntry) {
 		tag, code := s3a.writeEmptyCopyPart(dstBucket, dstObject, uploadID, partID)
 		return tag, SSEResponseMetadata{}, code
 	}

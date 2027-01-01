@@ -574,6 +574,10 @@ func TestValidatePolicyDocument(t *testing.T) {
 		{`{"StringEquals":null}`, []string{"StringEquals", "at least one key"}},
 		{`{"StringEquals":{}}`, []string{"StringEquals", "at least one key"}},
 		{`{"StringEqualsBogus":{"aws:ResourceTag/env":"prod"}}`, []string{`"StringEqualsBogus"`, "not supported"}},
+		{`{"StringEqualsIfExists":{"s3tables:namespace":"default"}}`, nil},
+		{`{"ForAnyValue:StringLikeIfExists":{"aws:TagKeys":"team*"}}`, nil},
+		{`{"NullIfExists":{"s3tables:namespace":"true"}}`, []string{`"NullIfExists"`, "not supported"}},
+		{`{"NumericLessThanIfExists":{"aws:RequestTag/priority":"low"}}`, []string{"NumericLessThanIfExists", `"aws:RequestTag/priority"`}},
 		{`{"NumericLessThan":{"aws:RequestTag/priority":"10"}}`, nil},
 		{`{"DateLessThan":{"aws:ResourceTag/created":"2026-01-01T00:00:00Z"}}`, nil},
 		{`{"Bool":{"aws:ResourceTag/is_public":"TRUE"}}`, nil},
@@ -806,6 +810,27 @@ func TestNullConditionDoesNotPanic(t *testing.T) {
 	admin := &PolicyContext{IdentityActions: []string{"Admin"}, ResourceTags: ctx.ResourceTags}
 	if !CheckPermissionWithContext("s3tables:DeleteTableBucketPolicy", "admin", "owner", denyNull, arn, admin) {
 		t.Error("the admin must keep the bypass to remove a broken policy")
+	}
+}
+
+// What an unreadable policy denies is not known, so it denies all but the admin.
+func TestUnreadablePolicyDenies(t *testing.T) {
+	arn := "arn:aws:s3tables:us-east-1:acct:bucket/b"
+	admin := &PolicyContext{IdentityActions: []string{"Admin"}}
+	for _, policy := range []string{`null`, ` null`, `[]`, `{"Statement":"x"}`, `{"Statement":[`} {
+		if checkPermission("s3tables:GetTableBucket", "owner", "owner", policy, arn, nil) ||
+			checkPermission("s3tables:GetTableBucket", "other", "owner", policy, arn, &PolicyContext{DefaultAllow: true}) {
+			t.Errorf("%s: allowed", policy)
+		}
+		if CheckTableOrBucketPermission("s3tables:GetTable", "owner", "owner", "", arn+"/table/ns/t", "owner", policy, arn, nil) {
+			t.Errorf("%s: a table of the bucket is allowed", policy)
+		}
+		if !CheckPermissionWithContext("s3tables:DeleteTableBucketPolicy", "admin", "owner", policy, arn, admin) {
+			t.Errorf("%s: the admin cannot remove it", policy)
+		}
+	}
+	if !checkPermission("s3tables:GetTableBucket", "owner", "owner", `{"Statement":null}`, arn, nil) {
+		t.Error("a policy without statements denies nothing")
 	}
 }
 

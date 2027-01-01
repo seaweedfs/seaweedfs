@@ -277,11 +277,11 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 	// Check NotPrincipal (statement applies to everyone EXCEPT these principals).
 	// As in AWS, it has to name the session: the role of it alone does not except it.
 	if len(stmt.NotPrincipalPatterns) > 0 || len(stmt.DynamicNotPrincipalPatterns) > 0 {
-		matchedNotPrincipal := engine.matchesPatterns(stmt.NotPrincipalPatterns, args.Principal)
-		if !matchedNotPrincipal {
-			matchedNotPrincipal = engine.matchesDynamicPatterns(stmt.DynamicNotPrincipalPatterns, args.Principal, args)
+		matches := func(principal string) bool {
+			return engine.matchesPatterns(stmt.NotPrincipalPatterns, principal) ||
+				engine.matchesDynamicPatterns(stmt.DynamicNotPrincipalPatterns, principal, args)
 		}
-		if matchedNotPrincipal {
+		if args.exceptedIn(stmt.Statement.Effect, matches) {
 			return false
 		}
 	}
@@ -295,10 +295,17 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 		if args.ObjectTagUse != nil && HasExistingObjectTagKey(stmt.Statement.Condition) {
 			args.ObjectTagUse()
 		}
-		match := evaluateConditions(stmt.Statement.Condition, args.Conditions, args.ObjectEntry, args.Claims, nil, stmt.Statement.Effect)
+		conditions := stmt.Statement.Condition
+		if args.Principal == AnonymousPrincipal {
+			var satisfied bool
+			if conditions, satisfied = args.anonymousConditions(conditions, stmt.Statement.Effect); !satisfied {
+				return false
+			}
+		}
+		match := evaluateConditions(conditions, args.Conditions, args.ObjectEntry, args.Claims, nil, stmt.Statement.Effect)
 		// Preserve positive string denies on the original complete list; allows, negative conditions, and variables remain canonical.
 		if !match && stmt.Statement.Effect == PolicyEffectDeny && len(args.OriginalGrantConditions) != 0 {
-			match = evaluateConditions(stmt.Statement.Condition, args.Conditions, args.ObjectEntry, args.Claims, args.OriginalGrantConditions, stmt.Statement.Effect)
+			match = evaluateConditions(conditions, args.Conditions, args.ObjectEntry, args.Claims, args.OriginalGrantConditions, stmt.Statement.Effect)
 		}
 		if !match {
 			return false
@@ -350,8 +357,8 @@ func policyVariableLookup(context map[string][]string, claims map[string]interfa
 			return variable
 		}
 
-		// Check standard context first
-		if values, ok := context[CanonicalConditionKey(variable)]; ok && len(values) > 0 {
+		// Check standard context first. A claim can be a list there, which is no value of a variable.
+		if values, ok := context[CanonicalConditionKey(variable)]; ok && len(values) > 0 && !strings.HasPrefix(variable, "jwt:") {
 			return values[0]
 		}
 
@@ -359,26 +366,7 @@ func policyVariableLookup(context map[string][]string, claims map[string]interfa
 		if strings.HasPrefix(variable, "jwt:") {
 			claimName := variable[4:] // Remove "jwt:" prefix
 			if claimValue, ok := claims[claimName]; ok {
-				switch v := claimValue.(type) {
-				case string:
-					return v
-				case float64:
-					// JWT numbers are often float64
-					if v == float64(int64(v)) {
-						return fmt.Sprintf("%d", int64(v))
-					}
-					return fmt.Sprintf("%g", v)
-				case bool:
-					return fmt.Sprintf("%t", v)
-				case int:
-					return fmt.Sprintf("%d", v)
-				case int32:
-					return fmt.Sprintf("%d", v)
-				case int64:
-					return fmt.Sprintf("%d", v)
-				default:
-					return fmt.Sprintf("%v", v)
-				}
+				return claimString(claimValue)
 			}
 		}
 
@@ -396,25 +384,7 @@ func policyVariableLookup(context map[string][]string, claims map[string]interfa
 				claimValue, ok = claims[claimName]
 			}
 			if ok {
-				switch v := claimValue.(type) {
-				case string:
-					return v
-				case float64:
-					if v == float64(int64(v)) {
-						return fmt.Sprintf("%d", int64(v))
-					}
-					return fmt.Sprintf("%g", v)
-				case bool:
-					return fmt.Sprintf("%t", v)
-				case int:
-					return fmt.Sprintf("%d", v)
-				case int32:
-					return fmt.Sprintf("%d", v)
-				case int64:
-					return fmt.Sprintf("%d", v)
-				default:
-					return fmt.Sprintf("%v", v)
-				}
+				return claimString(claimValue)
 			}
 		}
 
@@ -433,14 +403,17 @@ func ExtractPrincipalVariables(principal string) map[string][]string {
 	}
 	vars["aws:PrincipalArn"] = []string{principal}
 
-	// Parse ARN: arn:aws:service::account:resource, where the resource may hold colons
-	parts := strings.SplitN(principal, ":", 6)
-	if len(parts) < 6 {
+	// Parse ARN: arn:aws:service::account:resource or arn:aws:service::resource, where the resource may hold colons
+	parts := strings.SplitN(principal, ":", 5)
+	if len(parts) < 5 {
 		return vars
 	}
 
-	account := parts[4]      // account ID
-	resourcePart := parts[5] // user/username or assumed-role/role/session
+	// user/username or assumed-role/role/session, which an account ID can be in front of
+	account, resourcePart := "", parts[4]
+	if id, rest, ok := strings.Cut(parts[4], ":"); ok && !strings.Contains(id, "/") {
+		account, resourcePart = id, rest
+	}
 
 	// Set aws:PrincipalAccount if account is present
 	if account != "" {
@@ -554,6 +527,14 @@ func WithRequestObjectTags(ctx context.Context, tags map[string]string) context.
 	return context.WithValue(ctx, requestObjectTagsKey{}, tags)
 }
 
+type copiedHeadersKey struct{}
+
+// WithCopiedHeaders makes RequestConditionValues report header as if it was sent, for
+// the settings that a copy takes from its source.
+func WithCopiedHeaders(ctx context.Context, header http.Header) context.Context {
+	return context.WithValue(ctx, copiedHeadersKey{}, header)
+}
+
 type requestVersionIdKey struct{}
 
 // WithRequestVersionId makes RequestVersionId return versionId, for a key that
@@ -642,7 +623,7 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 	values["s3:RequestMethod"] = []string{r.Method}
 
 	// Extract custom headers with s3: prefix for AWS-compatible condition keys
-	used := usedHeaders(r)
+	used := UsedHeaders(r)
 	for key, headerValues := range r.Header {
 		lowerKey := strings.ToLower(key)
 		if strings.HasPrefix(lowerKey, "x-amz-") && used(lowerKey) {
@@ -650,11 +631,20 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 			if (isGrant || lowerKey == "x-amz-acl") && strings.Join(headerValues, "") == "" {
 				continue // sets no ACL
 			}
+			if strings.HasPrefix(lowerKey, "x-amz-server-side-encryption") && strings.Join(headerValues, "") == "" {
+				continue // encrypts nothing
+			}
 			if isGrant {
 				// The same grantees can be written in several ways, on one line or more.
 				headerValues = []string{CanonicalGrants(strings.Join(headerValues, ","))}
 			}
 			values["s3:"+lowerKey] = headerValues
+		}
+	}
+
+	if copied, ok := r.Context().Value(copiedHeadersKey{}).(http.Header); ok {
+		for key, headerValues := range copied {
+			values["s3:"+strings.ToLower(key)] = headerValues
 		}
 	}
 
@@ -826,16 +816,18 @@ func namesObject(r *http.Request) bool {
 	return object != "" && object != "/"
 }
 
-// usedHeaders returns whether the operation that r is for uses an x-amz- header. A
+// UsedHeaders returns whether the operation that r is for uses an x-amz- header. A
 // client can send it with any other one too, where it must not satisfy a policy.
 // Headers that no condition key of S3 is about always count. What the operation is
 // takes a parse of the query, so it is found out once for all headers.
-func usedHeaders(r *http.Request) func(lowerKey string) bool {
+func UsedHeaders(r *http.Request) func(lowerKey string) bool {
 	stores := sync.OnceValue(func() bool { return storesObjectHeaders(r) || writesForMount(r) })
 	takesKey := sync.OnceValue(func() bool { return stores() || uploadsPart(r) })
 	acl := sync.OnceValue(func() bool { return setsACL(r) })
 	creates := sync.OnceValue(func() bool { return createsBucket(r) })
 	copies := sync.OnceValue(func() bool { return copiesObject(r) })
+	// A copy takes these from its source unless told to replace them.
+	replaces := func(directive string) bool { return !copies() || r.Header.Get(directive) == "REPLACE" }
 	return func(lowerKey string) bool {
 		switch {
 		case lowerKey == "x-amz-acl", IsGrantConditionKey("s3:" + lowerKey):
@@ -846,9 +838,12 @@ func usedHeaders(r *http.Request) func(lowerKey string) bool {
 			return copies()
 		case strings.HasPrefix(lowerKey, "x-amz-server-side-encryption-customer-"):
 			return takesKey()
-		case lowerKey == "x-amz-storage-class", lowerKey == "x-amz-tagging", lowerKey == "x-amz-website-redirect-location",
-			strings.HasPrefix(lowerKey, "x-amz-server-side-encryption"), strings.HasPrefix(lowerKey, "x-amz-object-lock-"),
-			strings.HasPrefix(lowerKey, "x-amz-meta-"):
+		case strings.HasPrefix(lowerKey, "x-amz-meta-"):
+			return stores() && replaces(s3_constants.AmzUserMetaDirective)
+		case lowerKey == "x-amz-tagging":
+			return stores() && replaces(s3_constants.AmzObjectTaggingDirective)
+		case lowerKey == "x-amz-storage-class", lowerKey == "x-amz-website-redirect-location",
+			strings.HasPrefix(lowerKey, "x-amz-server-side-encryption"), strings.HasPrefix(lowerKey, "x-amz-object-lock-"):
 			return stores()
 		}
 		return true

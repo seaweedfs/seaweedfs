@@ -35,6 +35,10 @@ const (
 	IamConfigDirectory    = "/etc/iam"
 	IamIdentityFile       = "identity.json"
 	IamPoliciesFile       = "policies.json"
+
+	// IamPolicyMigratedKey is an extended attribute of the file of a policy, as it was made
+	// for a policy of IamPoliciesFile. Whoever writes the file after that takes it away.
+	IamPolicyMigratedKey = "Seaweed-Iam-Policy-Migrated"
 )
 
 // FilerConfVersion is stamped into every configuration this build writes.
@@ -153,6 +157,12 @@ func (fc *FilerConf) LoadFromBytes(data []byte) (err error) {
 
 func (fc *FilerConf) doLoadConf(conf *filer_pb.FilerConf) (err error) {
 	for _, location := range conf.Locations {
+		if location.LocationPrefix == "" {
+			// The trie panics on an empty key. Every filer and mount reads this
+			// file, so a rule somebody left the prefix out of would end them all.
+			glog.Errorf("%s: skip a rule without a locationPrefix: %v", FilerConfName, location)
+			continue
+		}
 		if conf.Version < 1 && location.Worm != nil && !*location.Worm {
 			location.Worm = nil
 		}

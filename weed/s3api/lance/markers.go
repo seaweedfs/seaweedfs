@@ -20,7 +20,7 @@ const (
 
 // datasetDir maps a table location onto the filer directory holding it.
 func datasetDir(location string) string {
-	return s3tables.TableDataDirFromMetadataLocation(location)
+	return s3tables.TableDataDir(s3tables.FormatLance, location)
 }
 
 func (s *Server) entryExists(r *http.Request, dir, name string) (bool, error) {

@@ -2,11 +2,13 @@ package iamapi
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -132,7 +134,7 @@ func TestChangesKeepThoseOfAnotherServer(t *testing.T) {
 		{url.Values{"Action": {"PutGroupPolicy"}, "GroupName": {"ops"}, "PolicyName": {"new"}, "PolicyDocument": {readAll}},
 			func(t *testing.T, cm *credential.CredentialManager) {
 				assert.Contains(t, policies(t, cm), "ops/new")
-				assert.Contains(t, user(t, cm, "carol").Actions, "Read", "the members get their actions")
+				assert.Empty(t, user(t, cm, "carol").Actions, "the S3 servers evaluate the policy")
 			}},
 		{url.Values{"Action": {"DeleteGroupPolicy"}, "GroupName": {"ops"}, "PolicyName": {"old"}},
 			func(t *testing.T, cm *credential.CredentialManager) {
@@ -213,7 +215,7 @@ func TestChangesKeepThoseOfAnotherServer(t *testing.T) {
 }
 
 // Another server changes the policies of a user after a request has read them. The actions of
-// the user are those of the policies that it has in the end.
+// the user are those of the inline policies that it has in the end.
 func TestActionsOfPoliciesChangedByTwoServers(t *testing.T) {
 	ctx := context.Background()
 	const readAll = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::*"}]}`
@@ -230,18 +232,18 @@ func TestActionsOfPoliciesChangedByTwoServers(t *testing.T) {
 		{url.Values{"Action": {"PutUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"new"}, "PolicyDocument": {readAll}},
 			func(cm *credential.CredentialManager) error {
 				return cm.PutUserInlinePolicy(ctx, "alice", "theirs", document("s3:PutObject"))
-			}, []string{"Read", "Write", "Tagging", "List"}},
+			}, []string{"Read", "Write", "List"}},
 		{url.Values{"Action": {"DeleteUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"old"}},
 			func(cm *credential.CredentialManager) error {
 				return cm.DeleteUserInlinePolicy(ctx, "alice", "older")
-			}, []string{"Tagging"}},
+			}, nil},
 		{url.Values{"Action": {"CreatePolicyVersion"}, "PolicyArn": {policyArnPrefix + "attached"}, "PolicyDocument": {readAll}, "SetAsDefault": {"true"}},
 			func(cm *credential.CredentialManager) error {
 				return cm.ChangeUser(ctx, "alice", func(alice *iam_pb.Identity) error {
 					alice.PolicyNames = append(alice.PolicyNames, "theirs")
 					return nil
 				})
-			}, []string{"Read", "Write", "List"}},
+			}, nil},
 	} {
 		t.Run(tt.values.Get("Action"), func(t *testing.T) {
 			store := &sharedStore{MemoryStore: &memory.MemoryStore{}}
@@ -287,4 +289,45 @@ func TestLegacyPoliciesAreReadOnceWithFilerEtc(t *testing.T) {
 		credentialManager: &credential.CredentialManager{Store: store},
 	}
 	require.NoError(t, configure.GetPolicies(&Policies{}))
+}
+
+// A policy is created only if there is none of the name, also if another server creates it
+// after this one has read the policies.
+func TestCreatePolicyKeepsTheOneThatIsStored(t *testing.T) {
+	ctx := context.Background()
+	store := &sharedStore{MemoryStore: &memory.MemoryStore{}}
+	require.NoError(t, store.Initialize(nil, ""))
+	configure, fake := newConfigureWithBundle(t, store)
+	bundle, err := json.Marshal(Policies{Policies: map[string]policy_engine.PolicyDocument{"bundled": samplePolicyDocument("arn:aws:s3:::first")}})
+	require.NoError(t, err)
+	fake.bundle = bundle
+	iama := &IamApiServer{s3ApiConfig: configure}
+	create := func(name, resource string) *IamError {
+		_, iamErr := iama.CreatePolicy(nil, url.Values{"PolicyName": {name}, "PolicyDocument": {
+			`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["` + resource + `"]}]}`}})
+		return iamErr
+	}
+	resourceOf := func(name string) []string {
+		document, err := store.GetPolicy(ctx, name)
+		require.NoError(t, err)
+		require.NotNil(t, document, name)
+		return document.Statement[0].Resource.Strings()
+	}
+
+	// The other server has moved the policies of the bundle into the store, too.
+	store.changePolicies = func() {
+		assert.NoError(t, store.PutPolicy(ctx, "bundled", samplePolicyDocument("arn:aws:s3:::changed")))
+	}
+	require.Nil(t, create("own", "arn:aws:s3:::first"))
+	assert.Equal(t, []string{"arn:aws:s3:::changed"}, resourceOf("bundled"))
+
+	store.changePolicies = func() {
+		assert.NoError(t, store.PutPolicy(ctx, "other", samplePolicyDocument("arn:aws:s3:::first")))
+	}
+	for _, name := range []string{"other", "own"} {
+		iamErr := create(name, "arn:aws:s3:::second")
+		require.NotNil(t, iamErr, name)
+		assert.Equal(t, iam.ErrCodeEntityAlreadyExistsException, iamErr.Code)
+		assert.Equal(t, []string{"arn:aws:s3:::first"}, resourceOf(name))
+	}
 }

@@ -30,6 +30,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/lance"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
 // oidcIssuer signs tokens whose claims include some named like the gateway's keys.
@@ -148,6 +149,7 @@ func TestOIDCUserHasItsOwnUsernameAndUserid(t *testing.T) {
 		} {
 			manager := staffRole(t, issuer, roleArn, place.role)
 			iam := &IdentityAccessManagement{isAuthEnabled: true, iamIntegration: NewS3IAMIntegration(manager, "")}
+			iam.vendedRecordLive = func(context.Context, string) s3err.ErrorCode { return s3err.ErrNone }
 			require.NoError(t, iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{}))
 			iam.policyEngine = NewBucketPolicyEngine()
 			if place.resource != nil {
@@ -180,7 +182,7 @@ func TestOIDCUserHasItsOwnUsernameAndUserid(t *testing.T) {
 					authenticate(t, catalog, sub)
 					name, identity, errCode := s3a.AuthenticateRequest(catalog)
 					require.Equal(t, s3err.ErrNone, errCode)
-					creds, err := s3a.VendTableCredentials(s3_constants.SetIdentityInContext(catalog.Context(), identity), name, "b", "shared", false, 0)
+					creds, err := s3a.VendTableCredentials(s3tables.WithVendedRecord(s3_constants.SetIdentityInContext(catalog.Context(), identity), "b", nil, "shared", time.Now(), ""), name, "b", "shared", false, 0)
 					require.NoError(t, err)
 					signWithSession(t, r, STSCredentials{AccessKeyId: creds.AccessKeyID, SecretAccessKey: creds.SecretAccessKey, SessionToken: creds.SessionToken})
 				}

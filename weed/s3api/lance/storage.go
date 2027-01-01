@@ -137,7 +137,7 @@ func tableLocation(bucket string, ns []string, name string) string {
 
 // confineLocation rejects a client-supplied table location that does not resolve
 // inside the caller's own bucket, the way the Iceberg gateway confines the same
-// field. The location feeds TableDataDirFromMetadataLocation, which joins it
+// field. The location feeds datasetDir, which joins it
 // under /buckets and collapses any "../" segments; an unconfined location lets a
 // marker write escape into another tenant's namespace.
 func confineLocation(bucket, location string) error {
@@ -208,6 +208,25 @@ func (s *Server) storageOptions(r *http.Request, bucket, location string, vend b
 		options["expires_at_millis"] = strconv.FormatInt(credentials.Expiration.UnixMilli(), 10)
 	}
 	return options, nil
+}
+
+// dataAccess reports what credentials for the files of the table at location may
+// do at most: a policy can deny the caller the files apart from the catalog
+// entry. Nothing is looked up for a request that gets no credentials.
+func (s *Server) dataAccess(r *http.Request, vend bool, bucket string, ns []string, name, location string) (read, write bool) {
+	if !vend || s.credentialVendor == nil {
+		return false, false
+	}
+	identityName := s3_constants.GetIdentityNameFromContext(r)
+	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+		read, write, err = s.tablesManager.TableDataAccess(r.Context(), s3tables.NewManagerClient(client), bucketARN(bucket), ns, name, location, identityName)
+		return err
+	})
+	if err != nil {
+		glog.V(1).Infof("lance: data access check for %s/%s failed, vending nothing: %v", bucket, name, err)
+		return false, false
+	}
+	return read, write
 }
 
 // mayUpdateTable reports whether the caller may commit to the table at

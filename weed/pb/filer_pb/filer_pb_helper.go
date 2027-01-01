@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"strings"
 	"time"
@@ -149,6 +150,7 @@ func (entry *Entry) ClearDirectoryKeyObject() {
 	entry.Attributes.FileSize = 0
 	entry.Content = nil
 	entry.Chunks = nil
+	entry.RemoteEntry = nil // tells the filer that the object is deleted, not uncached
 
 	if len(entry.Extended) == 0 {
 		return
@@ -189,13 +191,22 @@ func (entry *Entry) IsPrefixObject() bool {
 	return len(entry.GetChunks()) > 0
 }
 
+// IsDirectoryMarker reports whether the directory entry is the object named by its path
+// with a trailing slash. A file that was promoted to a directory without a mark still has
+// its size, and a marker has none.
+func (entry *Entry) IsDirectoryMarker() bool {
+	return entry.IsDirectoryKeyObject() && !entry.IsPrefixObject() && !entry.IsInRemoteOnly() &&
+		entry.GetAttributes().GetFileSize() == 0
+}
+
 // IsVersionsFolder reports whether the entry at "<key>.versions" only holds the versions
 // of that key, so that it can go with the last one. The path is a key as well: a file, a
-// directory marker or an object with keys below it is there for itself. Releases 3.98 to
-// 4.03 gave the folder the type of a marker, but no owner or ETag. An empty marker of an
-// older release looks the same, so the caller tells whether the entry heldVersion.
+// directory marker or an object with keys below it is there for itself, and so is a table
+// bucket's namespace of that name. Releases 3.98 to 4.03 gave the folder the type of a
+// marker, but no owner or ETag. An empty marker of an older release looks the same, so the
+// caller tells whether the entry heldVersion.
 func (entry *Entry) IsVersionsFolder(heldVersion bool) bool {
-	if entry == nil || !entry.IsDirectory {
+	if entry == nil || !entry.IsDirectory || entry.IsCatalogRecord() {
 		return false
 	}
 	if !entry.IsDirectoryKeyObject() {
@@ -211,6 +222,26 @@ func (entry *Entry) IsVersionsFolder(heldVersion bool) bool {
 		}
 	}
 	return true
+}
+
+// IsCatalogRecord reports whether the directory is an S3 Tables namespace, table or
+// view, which is stored in the attributes of its directory.
+func (entry *Entry) IsCatalogRecord() bool {
+	if entry == nil || !entry.IsDirectory {
+		return false
+	}
+	for key := range entry.Extended {
+		if strings.HasPrefix(key, s3_constants.ExtS3TablesPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsKeptWhenEmpty reports whether the directory is there for itself, so that it stays
+// when the last entry in it goes.
+func (entry *Entry) IsKeptWhenEmpty() bool {
+	return entry.IsDirectoryKeyObject() || entry.IsCatalogRecord()
 }
 
 // MarkPrefixObject turns a file entry into the directory entry that stores it, so keys
@@ -419,6 +450,64 @@ func UpdateEntryWithResponse(ctx context.Context, client SeaweedFilerClient, req
 	return resp, nil
 }
 
+const (
+	// maxMutateEntryAttempts is enough for a few dozen writers of one entry.
+	maxMutateEntryAttempts = 30
+	maxMutateEntryWait     = 500 * time.Millisecond
+)
+
+// MutateEntry applies mutate to an entry and writes it back. The write lands only
+// over the entry that mutate was given, its content and quota included; if another
+// one came first, mutate runs again on that.
+func MutateEntry(ctx context.Context, client SeaweedFilerClient, dir, name string, mutate func(entry *Entry) error) error {
+	for attempt := 1; ; attempt++ {
+		resp, err := LookupEntry(ctx, client, &LookupDirectoryEntryRequest{Directory: dir, Name: name})
+		if err != nil {
+			return err
+		}
+		entry := proto.Clone(resp.Entry).(*Entry)
+		if entry.Extended == nil {
+			entry.Extended = make(map[string][]byte)
+		}
+		if err := mutate(entry); err != nil {
+			return err
+		}
+		// Without a log position the entry may come from a replica that is behind:
+		// the write finds out whether it is the current one.
+		if proto.Equal(entry, resp.Entry) && resp.LogTsNs != 0 {
+			return nil
+		}
+		err = UpdateEntry(ctx, client, &UpdateEntryRequest{
+			Directory: dir,
+			Entry:     entry,
+			Condition: &WriteCondition{Clauses: []*WriteCondition_Clause{
+				{Kind: WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: resp.Entry},
+			}},
+		})
+		switch status.Code(err) {
+		case codes.NotFound:
+			return fmt.Errorf("%w: %s/%s", ErrNotFound, dir, name)
+		case codes.FailedPrecondition:
+			if coded := FilerErrorFromStatus(err); errors.Is(coded, ErrStoreNotShared) || errors.Is(coded, ErrLockNotHeld) {
+				return fmt.Errorf("write %s/%s: %w", dir, name, coded)
+			}
+			if attempt == maxMutateEntryAttempts {
+				return fmt.Errorf("%s/%s keeps changing: %w", dir, name, err)
+			}
+			// Those that failed together would read and fail together again. Longer
+			// each time, for a replica that is behind.
+			wait := min(time.Millisecond<<attempt, maxMutateEntryWait)
+			select {
+			case <-time.After(wait/2 + rand.N(wait/2)):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			continue
+		}
+		return err
+	}
+}
+
 func LookupEntry(ctx context.Context, client SeaweedFilerClient, request *LookupDirectoryEntryRequest) (*LookupDirectoryEntryResponse, error) {
 	resp, err := client.LookupDirectoryEntry(ctx, request)
 	if err != nil {
@@ -621,6 +710,20 @@ func MetadataEventSourceDirectory(event *SubscribeMetadataResponse) string {
 		return ""
 	}
 	return event.Directory
+}
+
+// IsCleanlyPlaced reports whether dir and the name of entry are the one spelling
+// of its path. Earlier filers took an upload to "/a/%2Fb" as an entry "b" of
+// "/a/", which dir and name would bring to "/a/b" elsewhere.
+func (entry *Entry) IsCleanlyPlaced(dir string) bool {
+	return util.FullPath(dir).IsClean() && (entry.GetName() != "" || dir == "/")
+}
+
+// HasCleanPaths reports whether the entries of an event are cleanly placed.
+func HasCleanPaths(event *SubscribeMetadataResponse) bool {
+	message := event.GetEventNotification()
+	return (message.GetOldEntry() == nil || message.OldEntry.IsCleanlyPlaced(event.Directory)) &&
+		(message.GetNewEntry() == nil || message.NewEntry.IsCleanlyPlaced(MetadataEventTargetDirectory(event)))
 }
 
 func MetadataEventTargetDirectory(event *SubscribeMetadataResponse) string {

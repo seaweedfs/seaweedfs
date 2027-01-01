@@ -389,10 +389,6 @@ func TestLinkRecordFromAnOwnerWhileAnotherIsDown(t *testing.T) {
 	filer_pb.RegisterSeaweedFilerServer(server, &linkRecordFiler{value: []byte("record")})
 	go server.Serve(listener)
 	defer server.Stop()
-	dead, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	deadPort := dead.Addr().(*net.TCPAddr).Port
-	dead.Close()
 
 	limit := notWriteOwnerRetryLimit
 	notWriteOwnerRetryLimit = 500 * time.Millisecond
@@ -403,7 +399,7 @@ func TestLinkRecordFromAnOwnerWhileAnotherIsDown(t *testing.T) {
 	fs.bucketShards.version, fs.bucketShards.leaseEnd = 1, time.Now().Add(time.Minute)
 	fs.bucketShards.shards = map[string]*master_pb.BucketShard{
 		"b": {Bucket: "b", Version: 1, Owner: string(pb.NewServerAddressWithGrpcPort("127.0.0.1:2", listener.Addr().(*net.TCPAddr).Port))},
-		"c": {Bucket: "c", Version: 1, Owner: string(pb.NewServerAddressWithGrpcPort("127.0.0.1:3", deadPort))},
+		"c": {Bucket: "c", Version: 1, Owner: string(pb.NewServerAddressWithGrpcPort("127.0.0.1:3", refusedPort))},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -584,10 +580,7 @@ func serveFiler(t *testing.T, listener net.Listener, service filer_pb.SeaweedFil
 // A request can need the owner of another bucket than its own, or that of one
 // it learns of only later.
 func TestNestedCallsWaitForTheNextOwner(t *testing.T) {
-	dead, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	gone := pb.NewServerAddressWithGrpcPort("127.0.0.1:3", dead.Addr().(*net.TCPAddr).Port)
-	dead.Close()
+	gone := pb.NewServerAddressWithGrpcPort("127.0.0.1:3", refusedPort)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	next := serveFiler(t, listener, &linkRecordFiler{value: []byte("record")})

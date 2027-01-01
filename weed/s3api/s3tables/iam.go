@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"path"
 	"reflect"
 	"strings"
 
@@ -46,6 +47,50 @@ func (h *S3TablesHandler) identityPolicyFor(r *http.Request) func(action, resour
 	return func(action, resource string, ctx *PolicyContext) (bool, bool) {
 		return h.iamPolicy.EvaluateIAMPolicy(r, action, resource, ctx)
 	}
+}
+
+// ObjectReader answers for the S3 grants of a caller.
+type ObjectReader interface {
+	// MayReadObject reports whether the caller of r may get the object over S3.
+	MayReadObject(r *http.Request, bucket, object string) bool
+}
+
+type objectReaderKey struct{}
+
+// WithObjectReader lets the operations run for r, an authenticated request, ask
+// gateway what its caller may read. The grants are judged on r itself, as the
+// request a Manager builds carries only a part of it.
+func WithObjectReader(r *http.Request, gateway any) *http.Request {
+	reader, ok := gateway.(ObjectReader)
+	if !ok {
+		return r
+	}
+	return r.WithContext(context.WithValue(r.Context(), objectReaderKey{}, func(bucket, object string) bool {
+		return reader.MayReadObject(r, bucket, object)
+	}))
+}
+
+// refuseUnreadableFiles answers a request whose record would take over the files
+// under root, unless its caller may read them over S3: whoever may load the
+// table gets them, and a permission to create tables says nothing about files
+// that are there already. A key that no policy can name stands for everything
+// under root, so a grant on some of the files is not enough.
+func (h *S3TablesHandler) refuseUnreadableFiles(w http.ResponseWriter, r *http.Request, bucketName, root, metadataLocation string) error {
+	mayRead, ok := r.Context().Value(objectReaderKey{}).(func(bucket, object string) bool)
+	if h.trusted || !ok && h.defaultAllow {
+		return nil
+	}
+	objects := []string{path.Join(root, generateVersionToken())}
+	if file := warehouseDir(metadataLocation); file != "" && file != root {
+		objects = append(objects, file)
+	}
+	for _, object := range objects {
+		if !ok || !mayRead(bucketName, strings.TrimPrefix(object, GetTableBucketPath(bucketName)+"/")) {
+			h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to read the files at this location")
+			return ErrAccessDenied
+		}
+	}
+	return nil
 }
 
 // readsBucketTags reports whether checking r may read the table bucket's tags:

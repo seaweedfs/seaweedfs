@@ -221,31 +221,26 @@ func (store *FilerEtcStore) loadPoliciesFromMultiFile(ctx context.Context, polic
 }
 
 func (store *FilerEtcStore) savePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
-	if err := validatePolicyName(name); err != nil {
-		return err
-	}
-	return store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
-		data, err := json.Marshal(document)
-		if err != nil {
-			return err
-		}
-		return filer.SaveInsideFiler(context.Background(), client, filer.IamConfigDirectory+"/"+IamPoliciesDirectory, name+".json", data)
+	return store.changePolicyFile(ctx, name, func(entry *filer_pb.Entry) error {
+		return setPolicyDocument(entry, document)
 	})
 }
 
 // CreatePolicy creates a new IAM policy in the filer
 func (store *FilerEtcStore) CreatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
-	return store.savePolicy(ctx, name, document)
+	return store.CreatePolicyWithDetails(ctx, name, document, credential.PolicyDetails{})
 }
 
 // UpdatePolicy updates an existing IAM policy in the filer
 func (store *FilerEtcStore) UpdatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
-	return store.savePolicy(ctx, name, document)
+	return store.changeStoredPolicy(ctx, name, func(entry *filer_pb.Entry) error {
+		return setPolicyDocument(entry, document)
+	})
 }
 
 // PutPolicy creates or updates an IAM policy in the filer
 func (store *FilerEtcStore) PutPolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
-	return store.UpdatePolicy(ctx, name, document)
+	return store.savePolicy(ctx, name, document)
 }
 
 // DeletePolicy deletes an IAM policy from the filer
@@ -256,24 +251,21 @@ func (store *FilerEtcStore) DeletePolicy(ctx context.Context, name string) error
 	store.policyMu.Lock()
 	defer store.policyMu.Unlock()
 
-	// A legacy file that cannot be read fails the delete before it has begun.
-	policiesCollection, _, err := store.loadLegacyPoliciesCollection(ctx)
-	if err != nil {
-		return err
-	}
-
-	if err := store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
-		return filer_pb.DoRemove(ctx, client, filer.IamConfigDirectory+"/"+IamPoliciesDirectory, name+".json", false, false, false, false, nil)
+	// The file of all policies comes first, see changeStoredPolicy. If it cannot be read,
+	// the delete fails before it has begun.
+	if err := store.updateLegacyPoliciesCollection(ctx, func(policiesCollection *PoliciesCollection) bool {
+		_, found := policiesCollection.Policies[name]
+		delete(policiesCollection.Policies, name)
+		return found
 	}); err != nil {
 		return err
 	}
+	return store.deletePolicyFile(ctx, name)
+}
 
-	if _, isLegacy := policiesCollection.Policies[name]; !isLegacy {
-		return nil
-	}
-	return store.updateLegacyPoliciesCollection(ctx, func(policiesCollection *PoliciesCollection) bool {
-		delete(policiesCollection.Policies, name)
-		return true
+func (store *FilerEtcStore) deletePolicyFile(ctx context.Context, name string) error {
+	return store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
+		return filer_pb.DoRemove(ctx, client, filer.IamConfigDirectory+"/"+IamPoliciesDirectory, name+".json", false, false, false, false, nil)
 	})
 }
 

@@ -804,39 +804,29 @@ func (s *AdminServer) CreateS3TablesBucket(w http.ResponseWriter, r *http.Reques
 
 func (s *AdminServer) SetTableBucketOwner(ctx context.Context, bucketName, owner string) error {
 	return s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
-		resp, err := client.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{
-			Directory: s3tables.TablesPath,
-			Name:      bucketName,
-		})
-		if err != nil {
-			return fmt.Errorf("lookup table bucket %s: %w", bucketName, err)
-		}
-		if resp.Entry == nil {
-			return fmt.Errorf("table bucket %s not found", bucketName)
-		}
-		entry := resp.Entry
-		if entry.Extended == nil {
-			return fmt.Errorf("table bucket %s metadata missing", bucketName)
-		}
-		metaBytes, ok := entry.Extended[s3tables.ExtendedKeyMetadata]
-		if !ok {
-			return fmt.Errorf("table bucket %s metadata missing", bucketName)
-		}
-		var metadata tableBucketMetadata
-		if err := json.Unmarshal(metaBytes, &metadata); err != nil {
-			return fmt.Errorf("failed to parse table bucket metadata: %w", err)
-		}
-		metadata.OwnerAccountID = owner
-		updated, err := json.Marshal(&metadata)
-		if err != nil {
-			return fmt.Errorf("failed to marshal table bucket metadata: %w", err)
-		}
-		entry.Extended[s3tables.ExtendedKeyMetadata] = updated
-		if _, err := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
-			Directory: s3tables.TablesPath,
-			Entry:     entry,
+		if err := filer_pb.MutateEntry(ctx, client, s3tables.TablesPath, bucketName, func(entry *filer_pb.Entry) error {
+			metaBytes, ok := entry.Extended[s3tables.ExtendedKeyMetadata]
+			if !ok {
+				return errors.New("metadata missing")
+			}
+			// A map keeps the fields that tableBucketMetadata does not have.
+			var metadata map[string]any
+			if err := json.Unmarshal(metaBytes, &metadata); err != nil {
+				return fmt.Errorf("failed to parse metadata: %w", err)
+			}
+			if metadata == nil {
+				return errors.New("metadata missing")
+			}
+			metadata["ownerAccountId"] = owner
+			delete(metadata, "ownerIdentity") // one of the former account
+			updated, err := json.Marshal(metadata)
+			if err != nil {
+				return fmt.Errorf("failed to marshal metadata: %w", err)
+			}
+			entry.Extended[s3tables.ExtendedKeyMetadata] = updated
+			return nil
 		}); err != nil {
-			return fmt.Errorf("failed to update table bucket owner: %w", err)
+			return fmt.Errorf("set owner of table bucket %s: %w", bucketName, err)
 		}
 		return nil
 	})
