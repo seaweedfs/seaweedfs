@@ -24,7 +24,7 @@ func replicateNeedles(t *testing.T, cluster *framework.MultiVolumeCluster, repli
 	ts := time.Now().Unix()
 	for i := 0; i < replicas; i++ {
 		for _, id := range ids {
-			fid := fmt.Sprintf("%s?ts=%d", framework.NewFileID(volumeID, id, 0x5c000000+uint32(id)), ts)
+			fid := fmt.Sprintf("%s?type=replicate&ts=%d", framework.NewFileID(volumeID, id, 0x5c000000+uint32(id)), ts)
 			resp := framework.UploadBytes(t, framework.NewHTTPClient(), cluster.VolumeAdminURL(i), fid, []byte(fmt.Sprintf("payload-%d", id)))
 			_ = framework.ReadAllAndClose(t, resp)
 			require.Equal(t, http.StatusCreated, resp.StatusCode)
@@ -102,4 +102,50 @@ func TestSyncMissedDeletesHoldsBackTheReplicaWithTheProof(t *testing.T) {
 	_, safe, err := volume_replica.SyncMissedDeletes(context.Background(), syncDialOption, needle.VolumeId(volumeID), collection, servers)
 	require.Error(t, err)
 	require.Equal(t, servers[1:], safe, "only the replica that missed the delete may be vacuumed")
+}
+
+func TestSyncMissedDeletesFromAReadOnlyReplica(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	const volumeID, collection = uint32(9654), "sync-from-readonly"
+	cluster, locs, clients := twoReplicas(t, 9653, collection)
+	for _, client := range clients {
+		_, err := client.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{
+			VolumeId: volumeID, Collection: collection, Replication: "001", Version: uint32(needle.GetCurrentVersion()),
+		})
+		require.NoError(t, err)
+	}
+	replicateNeedles(t, cluster, 2, volumeID, []uint64{1, 2})
+	req, err := http.NewRequest(http.MethodDelete, cluster.VolumeAdminURL(0)+"/"+framework.NewFileID(volumeID, 2, 0x5c000002)+"?type=replicate", nil)
+	require.NoError(t, err)
+	resp := framework.DoRequest(t, framework.NewHTTPClient(), req)
+	_ = framework.ReadAllAndClose(t, resp)
+	require.Equal(t, http.StatusAccepted, resp.StatusCode)
+	_, err = clients[0].VolumeMarkReadonly(context.Background(), &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: volumeID})
+	require.NoError(t, err)
+
+	deleted, _, err := volume_replica.SyncMissedDeletes(context.Background(), syncDialOption, needle.VolumeId(volumeID), collection, serverAddresses(locs))
+	require.NoError(t, err, "the replica that missed the delete takes it, whatever the other one does")
+	require.Equal(t, 1, deleted)
+	require.False(t, idxHasNeedle(t, filepath.Join(cluster.VolumeDiskDir(1, 0), fmt.Sprintf("%s_%d.idx", collection, volumeID)), 2))
+}
+
+func TestBatchDeleteKeepsANeedleAppendedLater(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	const volumeID, collection = uint32(9655), "appended-by"
+	cluster, _, clients := twoReplicas(t, volumeID, collection)
+	replicateNeedles(t, cluster, 1, volumeID, []uint64{1})
+	for _, step := range []struct {
+		appendedBy uint64
+		status     int32
+	}{{1, http.StatusNotModified}, {uint64(time.Now().UnixNano()), http.StatusAccepted}} {
+		resp, err := clients[0].BatchDelete(context.Background(), &volume_server_pb.BatchDeleteRequest{
+			FileIds: []string{framework.NewFileID(volumeID, 1, 0)}, SkipCookieCheck: true, AppendedByNs: step.appendedBy,
+		})
+		require.NoError(t, err)
+		require.Equal(t, step.status, resp.Results[0].Status)
+	}
 }
