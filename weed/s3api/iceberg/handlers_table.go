@@ -1149,7 +1149,7 @@ func (s *Server) cleanupStaleTableLocation(ctx context.Context, bucketName, tabl
 		if err := checkUnclaimed(); err != nil {
 			return err
 		}
-		err := filer_pb.DoRemove(ctx, client, parentDir, name, true, true, true, false, nil)
+		err := s3tables.RemoveUnlocked(ctx, client, path.Join(parentDir, name))
 		if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
 			return nil
 		}
