@@ -110,7 +110,7 @@ func (s3a *S3ApiServer) registerS3TablesRoutes(router *mux.Router) *mux.Router {
 		return iceberg.MetadataAtLocation(ctx, s3a, bucketName, metadataLocation)
 	})
 	if s3a.iam != nil {
-		s3TablesApi.SetLocalAccountChecker(s3a.iam.isConfiguredAccountID)
+		s3TablesApi.SetLocalAccountChecker(s3a.iam.IsConfiguredAccountID)
 		s3TablesApi.SetSharedPrincipalChecker(s3a.SharesCatalogPrincipal)
 		s3TablesApi.SetIAMPolicyEvaluator(s3a)
 	}
