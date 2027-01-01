@@ -198,9 +198,7 @@ func normalizeCopySource(pattern string) string {
 // cutCopySourceVersion splits a pattern where ParseCopySource splits a header, but not in the name
 // of a variable. In a pattern with wildcards, an earlier question mark is one of them.
 func cutCopySourceVersion(pattern string, like bool) (path, version string, named bool) {
-	masked := PolicyVariableRegex.ReplaceAllStringFunc(pattern, func(variable string) string {
-		return strings.Repeat("_", len(variable))
-	})
+	masked := maskVariables(pattern)
 	path, query, named := strings.Cut(masked, "?versionId=")
 	if !named || !like && strings.Contains(path, "?") {
 		return pattern, "", false

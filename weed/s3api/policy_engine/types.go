@@ -358,8 +358,13 @@ func (p *PolicyDocument) UnmarshalJSON(data []byte) error {
 // SubmittedPolicy is a policy that a caller sends to be stored. An element that
 // no policy has is an error in it, as in AWS: dropped like in a stored policy, a
 // misspelt Condition would leave a statement that allows more than its author
-// wrote. So is a name or an operator with which a statement never matches.
-type SubmittedPolicy struct{ PolicyDocument }
+// wrote. So is a name, a resource or an operator with which a statement never matches.
+type SubmittedPolicy struct {
+	PolicyDocument
+	// Bucket is set before decoding the policy of a bucket. In one, the names bucket and
+	// bucket/* are short for their ARNs, and become them.
+	Bucket string `json:"-"`
+}
 
 // UnmarshalJSON implements json.Unmarshaler for SubmittedPolicy
 func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
@@ -388,12 +393,25 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 		}
 	}
 	for i := range doc.Statement {
+		if p.Bucket != "" {
+			doc.Statement[i].completeBucketNames(p.Bucket)
+		}
 		if err := refuseNeverMatching(&doc.Statement[i]); err != nil {
 			return fmt.Errorf("statement %d: %w", i, err)
 		}
 	}
 	p.PolicyDocument = doc
 	return nil
+}
+
+func (stmt *PolicyStatement) completeBucketNames(bucket string) {
+	for _, resources := range []*StringOrStringSlice{stmt.Resource, stmt.NotResource} {
+		for i, name := range resources.Strings() {
+			if name == bucket || name == bucket+"/*" {
+				resources.values[i] = "arn:aws:s3:::" + name
+			}
+		}
+	}
 }
 
 // refuseNeverMatching is not a part of ValidatePolicy: that is for stored policies
@@ -409,6 +427,14 @@ func refuseNeverMatching(stmt *PolicyStatement) error {
 	} {
 		if slices.Contains(element.names, "") {
 			return fmt.Errorf("%s must not be empty", element.name)
+		}
+		if element.name == "Action" {
+			continue
+		}
+		for _, resource := range element.names {
+			if err := CheckResource(resource); err != nil {
+				return err
+			}
 		}
 	}
 	for operator := range stmt.Condition {
@@ -565,6 +591,10 @@ type CompiledStatement struct {
 	NotResourcePatterns        []*regexp.Regexp
 	NotResourceMatchers        []*wildcard.WildcardMatcher
 	DynamicNotResourcePatterns []string
+
+	// MisspeltResources are those that CheckResource refuses
+	MisspeltResources   []string
+	MisspeltNotResource bool
 }
 
 // NewPolicyCache creates a new policy cache
@@ -686,18 +716,26 @@ func MatchesResourceARN(resource string, match func(string) bool) bool {
 func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 	resStrings := slices.Clone(stmt.Resource.Strings())
 	notResStrings := slices.Clone(stmt.NotResource.Strings())
-	for i := range resStrings {
-		resStrings[i] = CanonicalIAMResource(resStrings[i])
-	}
-	for i := range notResStrings {
-		notResStrings[i] = CanonicalIAMResource(notResStrings[i])
-	}
 	compiled := &CompiledStatement{
 		Statement: &PolicyStatement{
 			Sid:    stmt.Sid,
 			Effect: stmt.Effect,
 			Action: stmt.Action,
 		},
+	}
+	for i := range resStrings {
+		resStrings[i] = CanonicalIAMResource(resStrings[i])
+		if err := CheckResource(resStrings[i]); err != nil {
+			glog.Warningf("%s statement %q of a policy: %v", stmt.Effect, stmt.Sid, err)
+			compiled.MisspeltResources = append(compiled.MisspeltResources, resStrings[i])
+		}
+	}
+	for i := range notResStrings {
+		notResStrings[i] = CanonicalIAMResource(notResStrings[i])
+		if err := CheckResource(notResStrings[i]); err != nil {
+			glog.Warningf("%s statement %q of a policy: %v", stmt.Effect, stmt.Sid, err)
+			compiled.MisspeltNotResource = true
+		}
 	}
 
 	// Deep clone Principal / NotPrincipal if present

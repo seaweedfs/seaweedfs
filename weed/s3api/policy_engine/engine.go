@@ -244,6 +244,13 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 			return engine.matchesPatterns(stmt.ResourcePatterns, resource) ||
 				engine.matchesDynamicPatterns(stmt.DynamicResourcePatterns, resource, args)
 		})
+		if !matchedResource && stmt.Statement.Effect == PolicyEffectDeny {
+			matchedResource = slices.ContainsFunc(stmt.MisspeltResources, func(misspelt string) bool {
+				return NamesResource(misspelt, args.Resource, func(pattern, name string) bool {
+					return engine.matchesDynamicPatterns([]string{pattern}, name, args)
+				})
+			})
+		}
 		if !matchedResource {
 			return false
 		}
@@ -255,7 +262,7 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 				engine.matchesDynamicPatterns(stmt.DynamicNotResourcePatterns, resource, args)
 		})
 		if !matchedNotResource && stmt.Statement.Effect == PolicyEffectAllow {
-			matchedNotResource = hasUnresolvedVariable(stmt.DynamicNotResourcePatterns, args)
+			matchedNotResource = stmt.MisspeltNotResource || hasUnresolvedVariable(stmt.DynamicNotResourcePatterns, args)
 		}
 
 		if matchedNotResource {

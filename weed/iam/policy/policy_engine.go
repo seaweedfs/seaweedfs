@@ -171,6 +171,19 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// CheckResources fails for a Resource that is no ARN. It is not for a trust policy, in which
+// the Resource means nothing.
+func (p *SubmittedPolicy) CheckResources() error {
+	for i, statement := range p.Statement {
+		for _, resource := range slices.Concat(statement.Resource, statement.NotResource) {
+			if err := policy_engine.CheckResource(resource); err != nil {
+				return fmt.Errorf("statement %d: %w", i, err)
+			}
+		}
+	}
+	return nil
+}
+
 // Statement represents a single policy statement
 type Statement struct {
 	// Sid is an optional statement identifier
@@ -869,7 +882,8 @@ func (e *PolicyEngine) statementApplies(statement *Statement, evalCtx *Evaluatio
 	stsAction := strings.HasPrefix(evalCtx.Action, "sts:")
 	trustStatement := stsAction && statement.Principal != nil
 	deniesRoles := stsAction && statement.Effect == "Deny" && !strings.EqualFold(evalCtx.Action, "sts:GetFederationToken")
-	if !trustStatement && !deniesRoles && len(statement.Resource) > 0 && !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
+	if !trustStatement && !deniesRoles && len(statement.Resource) > 0 && !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) &&
+		!(statement.Effect == "Deny" && namesResource(statement.Resource, evalCtx)) {
 		return false
 	}
 	return trustStatement || len(statement.NotResource) == 0 || !e.excludedByNotResource(statement, evalCtx)
@@ -920,12 +934,22 @@ func (e *PolicyEngine) excludedByNotAction(statement *Statement, evalCtx *Evalua
 
 // excludedByNotResource reports whether NotResource takes the resource out of
 // the statement. An Allow whose NotResource names a variable the request does
-// not supply grants nothing.
+// not supply grants nothing, and neither does one with a NotResource that is no ARN.
 func (e *PolicyEngine) excludedByNotResource(statement *Statement, evalCtx *EvaluationContext) bool {
-	if statement.Effect == "Allow" && hasUnresolvedVariable(statement.NotResource, evalCtx) {
+	if statement.Effect == "Allow" && (hasUnresolvedVariable(statement.NotResource, evalCtx) ||
+		slices.ContainsFunc(statement.NotResource, func(resource string) bool { return policy_engine.CheckResource(resource) != nil })) {
 		return true
 	}
 	return e.matchesResources(statement.NotResource, evalCtx.Resource, evalCtx)
+}
+
+// namesResource reports whether a Deny names the resource without the ARN of it.
+func namesResource(resources []string, evalCtx *EvaluationContext) bool {
+	return slices.ContainsFunc(resources, func(resource string) bool {
+		return policy_engine.NamesResource(resource, evalCtx.Resource, func(pattern, name string) bool {
+			return awsIAMResourceMatch(pattern, name, evalCtx)
+		})
+	})
 }
 
 // hasUnresolvedVariable reports whether a pattern names a variable the request
