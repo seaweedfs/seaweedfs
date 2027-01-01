@@ -343,7 +343,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 		"WAL retention window below the checkpoint LSN (walstore only): the checkpoint "+
 			"leaves this many entries in the log, so that a primary that restarted can "+
 			"still catch up a replica that lacks them; a replica that lacks older ones "+
-			"is rebuilt. Zero (default) keeps none for a restart. A running primary "+
+			"needs a rebuild (--recovery-mode=dual-lane). Zero (default) keeps none for a restart. A running primary "+
 			"serves all that its log still holds. "+
 			"Recommended starting value for sustained-write "+
 			"workloads on walstore: 10000 LSNs (sized to expected replica lag).")
