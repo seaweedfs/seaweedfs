@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam"
@@ -72,13 +73,17 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 		return nil, fmt.Errorf("%w: %s", ErrTrustPolicyDenied, principalArn)
 	}
 	// Who logs in through a provider can have the name of a local user. What the trust
-	// policy says of that user can refuse the login, but the policy has to allow it
-	// without.
+	// policy says of that user can refuse the login, as it did above, but there has to be
+	// an Allow without.
 	if _, federated := requestContext[policy.FederatedProviderKey]; federated {
 		for _, key := range []string{"principal", "aws:PrincipalArn", "aws:principaltype", "aws:username", "aws:userid"} {
 			delete(requestContext, key)
 		}
-		if !m.evaluateTrustPolicy(roleDef.TrustPolicy, evalCtx) {
+		allows := *roleDef.TrustPolicy
+		allows.Statement = slices.DeleteFunc(slices.Clone(allows.Statement), func(statement policy.Statement) bool {
+			return statement.Effect == "Deny"
+		})
+		if !m.evaluateTrustPolicy(&allows, evalCtx) {
 			return nil, fmt.Errorf("%w: %s of a provider", ErrTrustPolicyDenied, principalArn)
 		}
 	}

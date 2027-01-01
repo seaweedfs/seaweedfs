@@ -210,6 +210,8 @@ func TestAssumeRoleWithLDAPIdentity_TrustPolicySeesTheProvider(t *testing.T) {
 		"Allow for all but the local user":  {[]policy.Statement{statement("Allow", "*", block{"ArnNotLike": {"aws:PrincipalArn": "arn:aws:iam::*:user/alice"}})}, no, no},
 		"Deny if the provider is":           {[]policy.Statement{allow, statement("Deny", "*", block{"StringEquals": {"aws:FederatedProvider": "partner"}})}, ok, no},
 		"Deny for the user":                 {[]policy.Statement{allow, statement("Deny", "*", block{"StringEquals": {"aws:username": "alice"}})}, no, no},
+		"Deny for who is not a user":        {[]policy.Statement{allow, statement("Deny", "*", block{"Null": {"aws:PrincipalArn": "true"}})}, ok, ok},
+		"Deny for the other users":          {[]policy.Statement{allow, statement("Deny", "*", block{"StringNotEquals": {"aws:username": "alice"}})}, ok, ok},
 		"Deny for the address":              {[]policy.Statement{allow, statement("Deny", "*", block{"IpAddress": {"aws:SourceIp": "192.0.2.0/24"}})}, no, no},
 		"Deny for another address":          {[]policy.Statement{allow, statement("Deny", "*", block{"IpAddress": {"aws:SourceIp": "198.51.100.0/24"}})}, ok, ok},
 		"Deny without TLS":                  {[]policy.Statement{allow, statement("Deny", "*", block{"Bool": {"aws:SecureTransport": "false"}})}, no, no},
