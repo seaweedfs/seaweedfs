@@ -691,6 +691,9 @@ func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r 
 	// Verify that the identity is allowed to assume the role by checking the Trust Policy
 	// The LDAP user doesn't have identity policies, so we strictly check if the Role trusts this principal.
 	trustedPrincipal := ldapUserIdentity.PrincipalArn
+	trustConditions := sts.TrustRequest(r.Context())
+	trustConditions["aws:FederatedProvider"] = identity.Provider
+	r = r.WithContext(sts.WithTrustRequest(r.Context(), trustConditions))
 	if err := h.iam.ValidateTrustPolicyForPrincipal(r.Context(), roleArn, trustedPrincipal); err != nil {
 		glog.V(2).Infof("AssumeRoleWithLDAPIdentity: trust policy validation failed for %s to assume %s: %v", ldapUsername, roleArn, err)
 		h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("trust policy denies access"))
