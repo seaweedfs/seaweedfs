@@ -3,9 +3,11 @@ package weed_server
 import (
 	"context"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
@@ -575,6 +578,41 @@ func TestProxyReadTriesEveryReplica(t *testing.T) {
 				urls = append(urls[1:], urls[0])
 			}
 		})
+	}
+}
+
+// The answer of a volume server that breaks off must not reach the client as a
+// shorter chunk. A compressed one is decompressed on the way, and has no length then.
+func TestProxiedChunkThatBreaksOffFails(t *testing.T) {
+	content := make([]byte, 256*1024)
+	rand.New(rand.NewSource(1)).Read(content)
+	compressed, err := util.GzipData(content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(len(compressed)))
+		w.Write(compressed[:len(compressed)/2])
+		panic(http.ErrAbortHandler)
+	}))
+	defer volume.Close()
+	defer proxySemaphores.Delete(volume.Listener.Addr().String())
+	fs := &FilerServer{volumeGuard: security.NewGuard([]string{}, "", 0, "", 0, "", "")}
+	filer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fs.proxyToVolumeServerURL(w, r, proxyTestFileId, volume.URL+"/"+proxyTestFileId)
+	}))
+	defer filer.Close()
+
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	defer client.CloseIdleConnections()
+	resp, err := client.Get(filer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got, err := io.ReadAll(resp.Body); err == nil {
+		t.Errorf("status %d, the client takes %d of %d bytes for the whole chunk", resp.StatusCode, len(got), len(content))
 	}
 }
 

@@ -208,6 +208,11 @@ func (fs *FilerServer) proxyToVolumeServerURL(w http.ResponseWriter, r *http.Req
 	defer mem.Free(buf)
 	if _, copyErr := io.CopyBuffer(w, response.Body, buf); copyErr != nil {
 		glog.V(0).InfofCtx(ctx, "proxy copy %s: %v", fileId, copyErr)
+		if ctx.Err() == nil {
+			// Without a Content-Length, as of an answer decompressed on the way, the
+			// client would take what it got for all of it.
+			panic(http.ErrAbortHandler)
+		}
 	}
 }
 
