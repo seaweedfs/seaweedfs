@@ -617,6 +617,9 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	sessionUser, parentUser := identity.Name, ""
 	if strings.HasPrefix(identity.PrincipalArn, "arn:aws:sts::") {
 		sessionUser, parentUser = identity.policyUser()
+		if callerSession != nil {
+			sessionUser = callerSession.ExternalUserId
+		}
 	}
 	sessionIsAdmin := assumesSelf && identity.isAdmin()
 	modifyClaims := func(claims *sts.STSSessionClaims) {
@@ -624,6 +627,9 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 			claims.WithOriginOf(callerSession)
 		} else {
 			claims.WithUser(sessionUser, parentUser)
+			if callerSession != nil {
+				claims.IdentityProvider, claims.ProviderIssuer = callerSession.IdentityProvider, callerSession.ProviderIssuer
+			}
 		}
 		if assumesSelf && !callerIsSession {
 			// The user's own, not those of a role that has the user's name.
@@ -664,6 +670,10 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 
 	s3err.WriteXMLResponse(w, r, http.StatusOK, xmlResponse)
 }
+
+// ldapUsernameKey is the condition key with the name that an LDAP provider has for the
+// user who logged in.
+const ldapUsernameKey = "ldap:username"
 
 // handleAssumeRoleWithLDAPIdentity handles the AssumeRoleWithLDAPIdentity API action
 func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r *http.Request) {
@@ -775,7 +785,7 @@ func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r 
 	trustedPrincipal := ldapUserIdentity.PrincipalArn
 	trustConditions := sts.TrustRequest(r.Context())
 	trustConditions[policy.FederatedProviderKey] = identity.Provider
-	trustConditions["ldap:username"] = identity.UserID
+	trustConditions[ldapUsernameKey] = identity.UserID
 	r = r.WithContext(sts.WithTrustRequest(r.Context(), trustConditions))
 	if err := h.iam.ValidateTrustPolicyForPrincipal(r.Context(), roleArn, trustedPrincipal); err != nil {
 		glog.V(2).Infof("AssumeRoleWithLDAPIdentity: trust policy validation failed for %s to assume %s: %v", ldapUsername, roleArn, err)
@@ -792,7 +802,7 @@ func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r 
 
 	// Generate common STS components with LDAP-specific claims
 	modifyClaims := func(claims *sts.STSSessionClaims) {
-		claims.WithIdentityProvider("ldap", identity.UserID, identity.Provider)
+		claims.WithIdentityProvider(sts.ProviderTypeLDAP, identity.UserID, identity.Provider)
 	}
 
 	stsCreds, assumedUser, err := h.prepareSTSCredentials(r.Context(), roleArn, trustedPrincipal, roleSessionName, durationSeconds, sessionPolicyJSON, modifyClaims)

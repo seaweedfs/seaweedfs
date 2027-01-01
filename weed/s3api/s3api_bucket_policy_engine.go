@@ -242,10 +242,14 @@ func (bpe *BucketPolicyEngine) restrictsPublicPolicy(bucket string) bool {
 func principalVariables(principal string, claims map[string]interface{}) map[string][]string {
 	vars := policy_engine.ExtractPrincipalVariables(principal)
 	if utils.ExtractRoleNameFromPrincipal(principal) != "" {
-		if user, ok := claims["aws:username"].(string); ok && user != "" {
-			userID, _ := claims["aws:userid"].(string)
-			vars["aws:username"] = []string{user}
+		user, _ := claims["aws:username"].(string)
+		userID, _ := claims["aws:userid"].(string)
+		if user != "" || userID != "" {
 			vars["aws:userid"] = []string{cmp.Or(userID, user)}
+			delete(vars, "aws:username")
+		}
+		if user != "" {
+			vars["aws:username"] = []string{user}
 		}
 	}
 	if owners, _ := claims[s3_constants.SessionOwnersClaim].([]string); len(vars[policy_engine.PrincipalArnKey]) > 0 {

@@ -43,6 +43,7 @@ var (
 		"aws:principaltype":        true,
 		"aws:FederatedProvider":    true,
 		"aws:PrincipalServiceName": true,
+		"ldap:username":            true,
 		// AWS request context (not from headers)
 		"aws:SourceIp":        true,
 		"aws:SecureTransport": true,

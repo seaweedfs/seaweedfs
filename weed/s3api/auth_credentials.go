@@ -3092,6 +3092,12 @@ func (iam *IdentityAccessManagement) SetIAMIntegration(integration *S3IAMIntegra
 		iam.reportShadowedPoliciesLocked(stored)
 		iam.rebuildIAMPolicyEngineLocked()
 		iam.recheckAdminActionsLocked()
+		if integration.stsService != nil {
+			integration.stsService.SetLocalUsers(func(name string) bool {
+				// Any name can be one before the store was read.
+				return iam.storeUnread.Load() || iam.lookupByIdentityName(name) != nil
+			})
+		}
 	}
 	iam.m.Unlock()
 	// Config loaded before the integration was attached skipped the policy sync

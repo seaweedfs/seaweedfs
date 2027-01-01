@@ -605,8 +605,12 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 		claims[s3_constants.SessionOwnersClaim] = owners
 	}
 	// The session's user is the one it was issued to, never a claim the
-	// identity provider forwarded.
-	if sessionInfo.ExternalUserId != "" {
+	// identity provider forwarded. A name from a provider is not that of the
+	// local user who has it too.
+	if sessionInfo.IdentityProvider == sts.ProviderTypeLDAP {
+		claims[ldapUsernameKey] = sessionInfo.ExternalUserId
+	}
+	if sessionInfo.ExternalUserId != "" && !sessionInfo.HasNameOfLocalUser {
 		claims["aws:username"] = sessionInfo.ExternalUserId
 	} else {
 		delete(claims, "aws:username")

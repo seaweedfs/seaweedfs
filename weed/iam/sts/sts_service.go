@@ -98,6 +98,7 @@ type STSService struct {
 	tokenGenerator       *TokenGenerator
 	credGenerator        *CredentialGenerator
 	trustPolicyValidator TrustPolicyValidator // Interface for trust policy validation
+	isLocalUser          func(name string) bool
 
 	// iamManagedOIDCMu guards iamManagedOIDCByIssuer. The map is the live view
 	// of providers persisted in the IAM-managed OIDCProviderStore; it is
@@ -293,6 +294,10 @@ type SessionInfo struct {
 
 	// ProviderIssuer is the issuer from the identity provider
 	ProviderIssuer string `json:"providerIssuer"`
+
+	// HasNameOfLocalUser is set if ExternalUserId, as an identity provider gave it, is
+	// also the name of a local user. It is not the aws:username of the session then.
+	HasNameOfLocalUser bool `json:"-"`
 
 	// Policies are the policies associated with this session
 	Policies []string `json:"policies"`
@@ -582,6 +587,16 @@ func (s *STSService) WebIdentityProvider(issuer, accountID string) (providers.Id
 // SetTrustPolicyValidator sets the trust policy validator for role assumption validation
 func (s *STSService) SetTrustPolicyValidator(validator TrustPolicyValidator) {
 	s.trustPolicyValidator = validator
+}
+
+// SetLocalUsers sets the function that reports whether there is a local user with a name.
+func (s *STSService) SetLocalUsers(isLocalUser func(name string) bool) {
+	s.isLocalUser = isLocalUser
+}
+
+// IsLocalUser reports whether a user of an identity provider has the name of a local one.
+func (s *STSService) IsLocalUser(name string) bool {
+	return s != nil && s.isLocalUser != nil && name != "" && s.isLocalUser(name)
 }
 
 // AssumeRoleWithWebIdentity assumes a role using a web identity token (OIDC)
@@ -1037,7 +1052,11 @@ func (s *STSService) ValidateSessionToken(ctx context.Context, sessionToken stri
 
 	// Convert JWT claims back to SessionInfo
 	// All session information is embedded in the JWT token itself
-	return claims.ToSessionInfo(s.credGenerator), nil
+	session := claims.ToSessionInfo(s.credGenerator)
+	if session.ProviderIssuer != "" || session.ParentUser != "" {
+		session.HasNameOfLocalUser = s.IsLocalUser(session.ExternalUserId)
+	}
+	return session, nil
 }
 
 // SessionOwners returns the ARNs of the role or the user that a session was issued for.

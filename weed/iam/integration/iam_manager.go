@@ -2016,12 +2016,15 @@ func setPrincipalContext(requestContext map[string]interface{}, principal string
 		user, userID := "", ""
 		if sessionInfo != nil {
 			user, userID = sessionInfo.ExternalUserId, sessionInfo.ParentUser
+			if sessionInfo.HasNameOfLocalUser {
+				user = ""
+			}
 		} else if id, _ := requestContext["aws:userid"].(string); sts.IsParentUserID(id) {
 			user, _ = requestContext["aws:username"].(string)
 			userID = id
 		}
 		requestContext["aws:userid"] = cmp.Or(userID, user, arnInfo.RoleName)
-		if user == "" && !strings.HasPrefix(principal, "arn:aws:sts::") {
+		if user == "" && userID == "" && !strings.HasPrefix(principal, "arn:aws:sts::") {
 			user = arnInfo.RoleName
 			if idx := strings.LastIndex(principal, "/"); idx != -1 && idx < len(principal)-1 {
 				user = principal[idx+1:]

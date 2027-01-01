@@ -32,6 +32,7 @@ func init() {
 		"aws:UserAgent",
 		"aws:userid",
 		"aws:username",
+		"ldap:username",
 		"s3:authType",
 		"s3:delimiter",
 		"s3:if-match",
