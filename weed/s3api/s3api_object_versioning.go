@@ -301,6 +301,9 @@ func (s3a *S3ApiServer) createDeleteMarkerIf(bucket, object string, latestGuard,
 		if code == s3err.ErrPreconditionFailed {
 			return "", 0, errLatestVersionChanged
 		}
+		if code == s3err.ErrNoSuchBucket {
+			return "", 0, fmt.Errorf("createDeleteMarker: %s/%s: %w", bucket, object, filer_pb.ErrBucketDeleted)
+		}
 		if code != s3err.ErrNone {
 			return "", 0, fmt.Errorf("createDeleteMarker: routed finalize failed for %s/%s: code %d", bucket, object, code)
 		}

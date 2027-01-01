@@ -515,6 +515,8 @@ func (s3a *S3ApiServer) routedSuspendedDelete(ctx context.Context, owner pb.Serv
 			return 0, s3err.ErrPreconditionFailed, true
 		case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && resp.GetFailedMutation() == 0:
 			// The entry changed or is locked; the owner's entry tells below.
+		case resp.ErrorCode == filer_pb.FilerError_BUCKET_DELETED:
+			return 0, s3err.ErrNoSuchBucket, true
 		case ownerRefusedNonEmpty(resp) && resp.GetFailedMutation() == 0:
 			return 0, s3err.ErrNone, false
 		case resp.Error != "" && ifMatch == nil && resp.GetFailedMutation() == 0:

@@ -1443,7 +1443,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				// The path's rule refuses the first mutation before it stores anything.
 				createCode, routed = s3err.ErrAccessDenied, true
 			case resp.ErrorCode == filer_pb.FilerError_BUCKET_DELETED:
-				createCode, routed = s3err.ErrNoSuchBucket, true
+				createCode, createErr, routed = s3err.ErrNoSuchBucket, filer_pb.ErrBucketDeleted, true
 			case resp.Error != "":
 				// A mutation can store the entry before a later step of the
 				// same mutation fails, so even an error from the first mutation

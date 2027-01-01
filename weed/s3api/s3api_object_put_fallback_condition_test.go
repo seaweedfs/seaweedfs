@@ -227,33 +227,61 @@ func (f deletedBucketFiler) ObjectTransaction(ctx context.Context, req *filer_pb
 
 func TestPutIntoDeletedBucket(t *testing.T) {
 	for _, routed := range []bool{false, true} {
-		for _, ifNoneMatch := range []string{"", "*"} {
-			t.Run(fmt.Sprintf("routed=%v,if-none-match=%q", routed, ifNoneMatch), func(t *testing.T) {
-				volume := startFakeVolumeServer(t)
-				filerAddr := startFakeFiler(t, deletedBucketFiler{&ambiguousPutFiler{
-					volume: volume,
-					apply:  true,
-					entries: map[string]*filer_pb.Entry{
-						"/buckets/b": {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
-					},
-				}})
+		for _, lookupFailKey := range []string{"", "/buckets/b/k"} {
+			for _, ifNoneMatch := range []string{"", "*"} {
+				if !routed && lookupFailKey != "" && ifNoneMatch != "" {
+					continue // the gateway checks this condition itself, and fails before the create
+				}
+				t.Run(fmt.Sprintf("routed=%v,lookup-fails=%q,if-none-match=%q", routed, lookupFailKey, ifNoneMatch), func(t *testing.T) {
+					volume := startFakeVolumeServer(t)
+					filerAddr := startFakeFiler(t, deletedBucketFiler{&ambiguousPutFiler{
+						volume:        volume,
+						apply:         true,
+						lookupErr:     status.Error(codes.Internal, "the store is busy"),
+						lookupFailKey: lookupFailKey,
+						entries: map[string]*filer_pb.Entry{
+							"/buckets/b": {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+						},
+					}})
+					s3a := newPutTestServer(t, filerAddr)
+					s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+					if routed {
+						s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, filerAddr)
+						s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{filerAddr}, 1)
+					}
+
+					r := httptest.NewRequest(http.MethodPut, "/b/k", nil)
+					if ifNoneMatch != "" {
+						r.Header.Set(s3_constants.IfNoneMatch, ifNoneMatch)
+					}
+					if _, code, _ := s3a.putToFiler(r, "/buckets/b/k", strings.NewReader("hello"), "b", "k", 1, 0, nil, false, ""); code != s3err.ErrNoSuchBucket {
+						t.Errorf("putToFiler = %v, want ErrNoSuchBucket", code)
+					}
+					s3a.orphanCleanups.Wait(time.Minute)
+					if deleted := volume.deleted(); len(deleted) != 1 {
+						t.Errorf("deleted chunks %v, want the one uploaded chunk", deleted)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestVersionedDeleteInDeletedBucket(t *testing.T) {
+	for _, versioning := range []string{s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
+		for _, routed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s,routed=%v", versioning, routed), func(t *testing.T) {
+				filerAddr := startFakeFiler(t, deletedBucketFiler{&ambiguousPutFiler{entries: map[string]*filer_pb.Entry{}}})
 				s3a := newPutTestServer(t, filerAddr)
 				s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+				s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
 				if routed {
 					s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, filerAddr)
 					s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{filerAddr}, 1)
 				}
-
-				r := httptest.NewRequest(http.MethodPut, "/b/k", nil)
-				if ifNoneMatch != "" {
-					r.Header.Set(s3_constants.IfNoneMatch, ifNoneMatch)
-				}
-				if _, code, _ := s3a.putToFiler(r, "/buckets/b/k", strings.NewReader("hello"), "b", "k", 1, 0, nil, false, ""); code != s3err.ErrNoSuchBucket {
-					t.Errorf("putToFiler = %v, want ErrNoSuchBucket", code)
-				}
-				s3a.orphanCleanups.Wait(time.Minute)
-				if deleted := volume.deleted(); len(deleted) != 1 {
-					t.Errorf("deleted chunks %v, want the one uploaded chunk", deleted)
+				r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
+				if _, code := s3a.deleteVersionedObject(r, "b", "k", "", versioning, nil); code != s3err.ErrNoSuchBucket {
+					t.Errorf("delete = %v, want NoSuchBucket", s3err.GetAPIError(code).Code)
 				}
 			})
 		}

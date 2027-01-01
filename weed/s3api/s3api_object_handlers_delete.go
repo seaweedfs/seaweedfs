@@ -375,6 +375,9 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		if errors.Is(err, errLatestVersionChanged) {
 			return result, s3err.ErrPreconditionFailed
 		}
+		if errors.Is(err, filer_pb.ErrBucketDeleted) {
+			return result, s3err.ErrNoSuchBucket
+		}
 		if err != nil {
 			glog.Errorf("deleteVersionedObject: failed to create delete marker for %s/%s: %v", bucket, object, err)
 			return result, s3err.ErrInternalError
@@ -415,7 +418,9 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		}
 		// Suspended versioning overwrites the null version with a single null delete
 		// marker (S3 spec), so the marker replaces any prior one instead of piling up.
-		if err := s3a.createNullDeleteMarker(bucket, object); err != nil {
+		if err := s3a.createNullDeleteMarker(bucket, object); errors.Is(err, filer_pb.ErrBucketDeleted) {
+			return result, s3err.ErrNoSuchBucket
+		} else if err != nil {
 			glog.Errorf("deleteVersionedObject: failed to create null delete marker for suspended versioning %s/%s: %v", bucket, object, err)
 			return result, s3err.ErrInternalError
 		}
