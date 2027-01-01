@@ -760,17 +760,21 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 		}
 		checksumType = resolvedType
 
-		provided := make(map[int]string, len(parts.Parts))
+		provided := make(map[int]ChecksumResult, len(parts.Parts))
 		for _, part := range parts.Parts {
-			provided[part.PartNumber] = part.GetChecksum(checksumHeaderName)
+			provided[part.PartNumber] = part.ChecksumResult
 		}
 		for _, partNumber := range completedPartNumbers {
-			providedChecksum := provided[partNumber]
+			partChecksums := provided[partNumber]
+			providedChecksum := partChecksums.GetChecksum(checksumHeaderName)
 			if providedChecksum == "" {
 				// COMPOSITE uploads must carry every part checksum in the
 				// request; FULL_OBJECT uploads instead carry the whole-object
 				// checksum in a request header.
 				if checksumType == s3_constants.ChecksumTypeComposite {
+					if partChecksums != (ChecksumResult{}) {
+						return nil, nil, s3err.ErrBadDigest
+					}
 					return nil, nil, s3err.ErrInvalidRequest
 				}
 				continue
@@ -796,6 +800,10 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 			return nil, nil, s3err.ErrInvalidPart
 		}
 		if objectChecksum := lookupHeaderOrQuery(r, query, checksumHeaderName); objectChecksum != "" && !matchesObjectChecksum(objectChecksum, checksumValue) {
+			return nil, nil, s3err.ErrBadDigest
+		}
+		// S3 answers the value of another algorithm as one that does not match.
+		if hasOtherChecksumValue(r, query, algo) {
 			return nil, nil, s3err.ErrBadDigest
 		}
 	} else if hasUndeclaredChecksum(r, parseRequestQuery(r)) {
