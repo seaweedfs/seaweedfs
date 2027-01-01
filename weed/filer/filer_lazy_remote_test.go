@@ -1977,6 +1977,7 @@ func TestMaybeLazyListFromRemote_KeepsPendingLocalChanges(t *testing.T) {
 		"hard-linked cache":              {changed, hardLinked, 100, "old-etag"},
 		"written since the sync":         {changed, writtenSinceSync, 100, "old-etag"},
 		"remote's clock ahead of ours":   {changed, cachedBeforeItsMtime, 200, "new-etag"},
+		"encrypted, remote changed":      {changed, encryptedParts(cachedRemoteEntry(nil, time.Unix(1700000050, 0).UnixNano())), 100, "old-etag"},
 		"rewritten in the remote second": {changed, rewrittenInRemoteSecond, 6, "old-etag"},
 	} {
 		t.Run(name, func(t *testing.T) {
