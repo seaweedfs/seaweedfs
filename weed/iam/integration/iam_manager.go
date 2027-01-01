@@ -503,7 +503,7 @@ type RoleDefinition struct {
 	// MaxSessionDuration is the upper bound (in seconds) on session length when
 	// callers assume this role. Zero means "use the global STS default". When
 	// set it must satisfy AWS bounds: 3600 ≤ MaxSessionDuration ≤ 43200.
-	// Honoured by AssumeRole, AssumeRoleWithWebIdentity, AssumeRoleWithCredentials.
+	// Honoured by every way to assume a role.
 	MaxSessionDuration int64 `json:"maxSessionDuration,omitempty"`
 
 	// Source records where the role came from. RoleSourceStaticConfig marks a
@@ -1316,12 +1316,20 @@ func (m *IAMManager) UpdateRole(ctx context.Context, roleName string, update Rol
 	}
 	return m.roleStore.UpdateRole(ctx, "", roleName, func(current *RoleDefinition) (*RoleDefinition, error) {
 		var stored *policy.PolicyDocument
+		var listedID string
 		if current != nil {
 			stored = current.TrustPolicy
+			if current.RoleId == "" {
+				// Earlier versions stored none. It keeps the one it is listed with.
+				listedID = StaticRoleID(current)
+			}
 		}
 		next, err := update(current)
 		if err != nil || next == nil {
 			return next, err
+		}
+		if next.RoleId == "" {
+			next.RoleId = listedID
 		}
 		// A trust policy stored before it would be refused does not block other changes.
 		trust := next.TrustPolicy
@@ -1789,6 +1797,23 @@ func (m *IAMManager) AssumeRoleWithCredentials(ctx context.Context, request *sts
 	// Use STS service to assume the role
 	request.RoleId = roleDef.RoleId
 	return m.stsService.AssumeRoleWithCredentials(ctx, request)
+}
+
+// AssumeRoleForPrincipal issues a session of a role to a caller that a service of this
+// server authenticated, such as a table catalog. STS checks the trust policy.
+func (m *IAMManager) AssumeRoleForPrincipal(ctx context.Context, request *sts.AssumeRoleForPrincipalRequest) (*sts.AssumeRoleResponse, error) {
+	if !m.initialized {
+		return nil, fmt.Errorf("IAM manager not initialized")
+	}
+	roleName := utils.ExtractRoleNameFromArn(request.RoleArn)
+	roleDef, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
+	if err != nil {
+		return nil, fmt.Errorf("resolve role %s: %w", roleName, err)
+	}
+	ctx = sts.WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
+	request.RoleId = roleDef.RoleId
+	request.DurationSeconds = capDurationByRole(request.DurationSeconds, roleDef.MaxSessionDuration, m.defaultTokenDurationSeconds(), m.maxSessionLengthSeconds())
+	return m.stsService.AssumeRoleForPrincipal(ctx, request)
 }
 
 // IsActionAllowed checks if a principal is allowed to perform an action on a resource
