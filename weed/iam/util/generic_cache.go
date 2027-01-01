@@ -73,7 +73,7 @@ func NewCachedStore[T any](
 func (c *CachedStore[T]) Get(ctx context.Context, filerAddress string, key string) (T, error) {
 	// Try cache first
 	item := c.cache.Get(key)
-	if item != nil {
+	if item != nil && !item.Expired() {
 		// Cache hit - return cached item (DO NOT extend TTL)
 		value := item.Value().(T)
 		glog.V(4).Infof("Cache hit for key %s", key)
@@ -98,13 +98,13 @@ func (c *CachedStore[T]) Get(ctx context.Context, filerAddress string, key strin
 func (c *CachedStore[T]) Store(ctx context.Context, filerAddress string, key string, value T) error {
 	// Store in base store
 	err := c.baseStore.Store(ctx, filerAddress, key, value)
+
+	// Invalidate cache entries, also when the write failed: they may be out of date
+	c.cache.Delete(key)
+	c.listCache.Clear() // Invalidate list cache
 	if err != nil {
 		return err
 	}
-
-	// Invalidate cache entries
-	c.cache.Delete(key)
-	c.listCache.Clear() // Invalidate list cache
 
 	glog.V(3).Infof("Stored and invalidated cache for key %s", key)
 	return nil
@@ -114,13 +114,13 @@ func (c *CachedStore[T]) Store(ctx context.Context, filerAddress string, key str
 func (c *CachedStore[T]) Delete(ctx context.Context, filerAddress string, key string) error {
 	// Delete from base store
 	err := c.baseStore.Delete(ctx, filerAddress, key)
+
+	// Invalidate cache entries, also when the write failed: they may be out of date
+	c.cache.Delete(key)
+	c.listCache.Clear() // Invalidate list cache
 	if err != nil {
 		return err
 	}
-
-	// Invalidate cache entries
-	c.cache.Delete(key)
-	c.listCache.Clear() // Invalidate list cache
 
 	glog.V(3).Infof("Deleted and invalidated cache for key %s", key)
 	return nil
@@ -132,7 +132,7 @@ func (c *CachedStore[T]) List(ctx context.Context, filerAddress string) ([]strin
 
 	// Try list cache first
 	item := c.listCache.Get(listCacheKey)
-	if item != nil {
+	if item != nil && !item.Expired() {
 		// Cache hit - return cached list (DO NOT extend TTL)
 		items := item.Value().([]string)
 		glog.V(4).Infof("List cache hit, returning %d items", len(items))
