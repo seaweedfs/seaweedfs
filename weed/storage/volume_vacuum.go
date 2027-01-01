@@ -66,15 +66,14 @@ func readDamagedRecord(dat backend.BackendStorageFile, version needle.Version, k
 }
 
 // isVacuumTtlExpired applies the volume TTL when the volume has one, and
-// otherwise the needle's own TTL the way reads do.
+// otherwise the needle's own TTL, both counted the way reads do.
 func isVacuumTtlExpired(n *needle.Needle, volumeTtl *needle.TTL, now time.Time) bool {
-	if !n.HasTtl() {
-		return false
+	if volumeTtl != nil && volumeTtl.Minutes() != 0 {
+		withVolumeTtl := *n
+		withVolumeTtl.Ttl = volumeTtl
+		n = &withVolumeTtl
 	}
-	if volumeTtl == nil || volumeTtl.Minutes() == 0 {
-		return isNeedleTtlExpired(n, now)
-	}
-	return uint64(now.Unix()) >= n.LastModified+uint64(volumeTtl.Minutes())*60
+	return isNeedleTtlExpired(n, now)
 }
 
 // exceedsExpectedCompactedSize reports whether the compacted .dat is short of
