@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // stepClient runs meanwhile once, ahead of the filer call number step, so a test
@@ -314,4 +316,37 @@ func TestDeleteViewKeepsAnotherRecordsFiles(t *testing.T) {
 		requireOK(t, m, fs, "DeleteView", deleteViewRequest(t, "target", ""))
 		assert.Nil(t, fs.Get(nsPath, "target"))
 	})
+}
+
+// A drop whose claim on the directory of the files is stored, but not answered,
+// leaves no claim there.
+func TestFailedDropLeavesNoClaimOnItsDirectory(t *testing.T) {
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	fs, m := startRenameManager(t)
+	fs.Put(nsPath, "renamed", recordAt(t, "renamed", "old", EntryTypeTable))
+	putMetadataFile(fs, path.Join(nsPath, "old"))
+
+	client := &lostAnswerClient{SeaweedFilerClient: fs.Client, name: "old"}
+	status, _ := runHandler(t, m, client, "DeleteTable", &DeleteTableRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Name: "renamed"})
+	require.Equal(t, http.StatusInternalServerError, status)
+	require.True(t, client.lost)
+	assert.NotContains(t, fs.Get(nsPath, "old").Extended, ExtendedKeyDeleting)
+
+	requireOK(t, m, fs, "RenameTable", &RenameTableRequest{TableBucketARN: mustBucketARN(t), SourceNamespace: []string{"ns"}, SourceName: "renamed", DestNamespace: []string{"ns"}, DestName: "old"})
+}
+
+// lostAnswerClient stores the first update of name and answers with an error.
+type lostAnswerClient struct {
+	filer_pb.SeaweedFilerClient
+	name string
+	lost bool
+}
+
+func (c *lostAnswerClient) UpdateEntry(ctx context.Context, in *filer_pb.UpdateEntryRequest, opts ...grpc.CallOption) (*filer_pb.UpdateEntryResponse, error) {
+	resp, err := c.SeaweedFilerClient.UpdateEntry(ctx, in, opts...)
+	if err == nil && in.Entry.Name == c.name && !c.lost {
+		c.lost = true
+		return nil, status.Error(codes.Unavailable, "connection lost")
+	}
+	return resp, err
 }

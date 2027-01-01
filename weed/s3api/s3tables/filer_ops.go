@@ -665,6 +665,10 @@ func (h *S3TablesHandler) purgeRecordRoot(ctx context.Context, client filer_pb.S
 		return nil
 	}
 	if err != nil {
+		if held != nil {
+			// The write may have arrived although its answer did not.
+			h.releaseDeleteClaim(ctx, client, root, claim)
+		}
 		return err
 	}
 	record, err := h.lookupEntry(ctx, client, recordPath)
