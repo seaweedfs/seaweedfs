@@ -956,17 +956,11 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 			return fmt.Errorf("update entry %s: %w", entry.FullPath, err)
 		}
 		if gone {
-			// Another filer has deleted or renamed the file since it was looked up.
-			// Its chunks belong to the new name, or whoever deleted it sees to them.
-			noteTakenAway(ctx, oldEntry)
 			f.releaseEntryCommitTsNs(entry.CommitTsNs)
 			stamped = false
 			*entry = sent
-			if chunksEqual(oldEntry.GetChunks(), entry.GetChunks()) && bytes.Equal(oldEntry.Content, entry.Content) && oldEntry.Size() == entry.Size() {
-				return nil // a change of attributes, and the file is gone
-			}
-			if mayReuseChunks(oldEntry, entry) {
-				return fmt.Errorf("%s was deleted or renamed while it was written: %w", entry.FullPath, filer_pb.ErrPreconditionFailed)
+			if again, err := f.CreatesAgain(ctx, oldEntry, entry, o_excl); err != nil || !again {
+				return err
 			}
 			return f.CreateEntry(ctx, entry, nil, o_excl, isFromOtherCluster, signatures, skipCreateParentDir, maxFilenameLength)
 		}
@@ -988,16 +982,24 @@ func isPlainFile(entry *Entry) bool {
 	return !entry.IsDirectory() && len(entry.HardLinkId) == 0 && entry.Remote == nil
 }
 
-// mayReuseChunks reports whether entry has chunks of old, as after an append, or a
-// manifest that can have some.
-func mayReuseChunks(old, entry *Entry) bool {
-	had := make(map[string]bool, len(old.GetChunks()))
-	for _, chunk := range old.GetChunks() {
-		had[chunk.GetFileIdString()] = true
+// CreatesAgain decides about entry, a write over old, if another filer has deleted or
+// renamed that since it was looked up. The chunks of old belong to its new name then, or
+// whoever deleted it sees to them. What has none of them is created, as if it came
+// later. What goes on with some, like an append, is refused. A change of attributes is
+// gone with the file: false, nil.
+func (f *Filer) CreatesAgain(ctx context.Context, old, entry *Entry, exclusive bool) (bool, error) {
+	noteTakenAway(ctx, old)
+	if exclusive || !isPlainFile(old) || !isPlainFile(entry) {
+		return true, nil
 	}
-	return len(had) > 0 && slices.ContainsFunc(entry.GetChunks(), func(chunk *filer_pb.FileChunk) bool {
-		return chunk.IsChunkManifest || had[chunk.GetFileIdString()]
-	})
+	if chunksEqual(old.GetChunks(), entry.GetChunks()) && bytes.Equal(old.Content, entry.Content) && old.Size() == entry.Size() {
+		return false, nil
+	}
+	goesOn, err := sharesChunks(ctx, f.MasterClient.GetLookupFileIdFunction(), old.GetChunks(), entry.GetChunks(), f.MasterClient)
+	if goesOn || err != nil {
+		return false, fmt.Errorf("%s was deleted or renamed while it was written: %w", entry.FullPath, errors.Join(filer_pb.ErrPreconditionFailed, err))
+	}
+	return true, nil
 }
 
 // ReplaceFileForRename stores a file renamed over an existing file at the

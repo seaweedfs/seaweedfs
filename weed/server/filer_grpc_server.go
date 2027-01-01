@@ -553,11 +553,15 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 
 	if createErr == nil {
 		resp.MetadataEvent = eventSink.Last()
-		if takenAway != nil {
-			garbage = filer.DoMinusChunks(garbage, takenAway.GetChunks()) // it can have those under its new name
-			if req.SkipCheckParentDirectory && resp.MetadataEvent != nil {
-				directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
+		if takenAway != nil && len(garbage) > 0 { // it can have those under its new name
+			var err error
+			if garbage, err = filer.MinusChunks(ctx, fs.lookupFileId, garbage, takenAway.GetChunks(), fs.filer.MasterClient); err != nil {
+				glog.WarningfCtx(ctx, "%s: keep the chunks that the write covers: %v", fullpath, err)
+				garbage = nil
 			}
+		}
+		if takenAway != nil && req.SkipCheckParentDirectory && resp.MetadataEvent != nil {
+			directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
 		}
 		// The scope is checked on what the store has: a lookup on a remote mount
 		// would make the directories before the grant is known to cover them.
@@ -676,6 +680,11 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 		}
 		if err := fs.checkStoreWriteOnce(ctx, newEntry, req.IsFromOtherCluster); err != nil {
 			return err
+		}
+		if current == nil && existing != nil {
+			if again, err := fs.filer.CreatesAgain(ctx, existing, newEntry, req.OExcl); err != nil || !again {
+				return err
+			}
 		}
 		replaced = current
 		writeCtx := filer.WithCreatedParents(filer.WithReplacedChunksKept(filer.WithExpiredParentsRefused(ctx)), &parents)

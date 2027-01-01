@@ -34,7 +34,8 @@ func (s *updatingStore) UpdateEntry(ctx context.Context, entry *filer.Entry) err
 // A file is written over one that another filer renames or deletes at that moment,
 // together with its folder. What is new is stored at the name, as by a create that
 // comes later. What goes on with the old chunks is refused: they belong to the renamed
-// file, which keeps them.
+// file, which keeps them. A store that refuses conflicting commits reads the file once
+// more in the transaction that writes it, and the other filer acts right before that.
 func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 	const first, second, covered = "3,01637037d6", "4,02637037d6", "5,03637037d6"
 	swapNotificationQueue(t, &captureQueue{})
@@ -51,7 +52,11 @@ func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 		name    string
 		by      func(h *racingFilers) error
 		renames bool
-	}{{"renamed", rename, true}, {"deleted", remove, false}} {
+		refuses bool // the store refuses conflicting commits
+	}{
+		{"renamed", rename, true, false}, {"deleted", remove, false, false},
+		{"renamed before the transaction", rename, true, true}, {"deleted before the transaction", remove, false, true},
+	} {
 		for _, tc := range []struct {
 			name      string
 			chunks    []string
@@ -70,8 +75,19 @@ func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 			{name: "a change of attributes", chunks: []string{first}},
 		} {
 			t.Run(take.name+"/"+tc.name, func(t *testing.T) {
-				shared := newRenameTestStore()
-				h := newRacingFilers(t, shared)
+				store := newVersionedTxnStore()
+				shared := store.renameTestStore
+				var h *racingFilers
+				if take.refuses {
+					h = newRacingFilers(t, store)
+				} else {
+					h = newRacingFilers(t, shared)
+				}
+				act := func() {
+					if err := take.by(h); err != nil {
+						t.Errorf("the other filer: %v", err)
+					}
+				}
 				write := func(chunks []string, skipParents bool, expected *filer_pb.Entry) *filer_pb.CreateEntryResponse {
 					req := raceTestCreateRequest("/ckpt/old/f", skipParents)
 					req.Entry.Attributes.Inode = 0
@@ -84,7 +100,9 @@ func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 					if expected != nil {
 						req.Entry.Attributes.FileSize = tc.size
 						req.Entry.Chunks[0].ModifiedTsNs = expected.Chunks[0].ModifiedTsNs
-						req.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}}}
+						if !take.refuses { // there the transaction would see to it
+							req.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}}}
+						}
 					}
 					resp, err := h.b.CreateEntry(ctx, req)
 					if err != nil {
@@ -99,11 +117,11 @@ func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				h.b.filer.Store = filer.NewFilerStoreWrapper(&updatingStore{racingStore: &racingStore{shared}, act: func() {
-					if err := take.by(h); err != nil {
-						t.Errorf("the other filer: %v", err)
-					}
-				}})
+				if take.refuses {
+					meanwhile(store, "/ckpt/old/f", 1, act)
+				} else {
+					h.b.filer.Store = filer.NewFilerStoreWrapper(&updatingStore{racingStore: &racingStore{shared}, act: act})
+				}
 				if resp := write(tc.chunks, tc.mount, was.ToProtoEntry()); resp.ErrorCode != tc.errorCode || tc.errorCode == 0 && resp.Error != "" {
 					t.Errorf("the write is answered with %v %q, want %v", resp.ErrorCode, resp.Error, tc.errorCode)
 				}
@@ -132,5 +150,58 @@ func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The same with a file whose chunks are in a manifest: those that the write lists, or
+// covers, belong to the renamed file all the same.
+func TestOverwriteOfARenamedFileLeavesItWhatIsInItsManifest(t *testing.T) {
+	const n = filer.SmallChunkManifestBatch + 10
+	swapNotificationQueue(t, &captureQueue{})
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name      string
+		chunks    []*filer_pb.FileChunk
+		errorCode filer_pb.FilerError
+	}{
+		{"cut short", walChunks(1), filer_pb.FilerError_PRECONDITION_FAILED},
+		{"written over", append(walChunks(n), &filer_pb.FileChunk{FileId: "3,ffff00005eed", Size: n * 10, ModifiedTsNs: n + 1}), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shared := newRenameTestStore()
+			a := newRacingFilers(t, shared).a
+			b, _ := newReuseManifestServer(t, shared)
+			a.filer.MasterClient = b.filer.MasterClient
+			write := func(entry *filer_pb.Entry) *filer_pb.CreateEntryResponse {
+				resp, err := b.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: "/test", Entry: entry})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return resp
+			}
+			if resp := write(walEntry(n)); resp.Error != "" {
+				t.Fatal(resp.Error)
+			}
+			b.filer.Store = filer.NewFilerStoreWrapper(&updatingStore{racingStore: &racingStore{shared}, act: func() {
+				if _, err := a.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: "/test", OldName: "wal.log", NewDirectory: "/test", NewName: "old.log"}); err != nil {
+					t.Errorf("rename: %v", err)
+				}
+			}})
+			entry := walEntry(n)
+			entry.Chunks, entry.Attributes.FileSize = tc.chunks, filer.TotalSize(tc.chunks)
+			if resp := write(entry); resp.ErrorCode != tc.errorCode || tc.errorCode == 0 && resp.Error != "" {
+				t.Errorf("the write is answered with %v %q, want %v", resp.ErrorCode, resp.Error, tc.errorCode)
+			}
+
+			moved, err := a.filer.FindEntry(ctx, "/test/old.log")
+			if err != nil || !filer.HasChunkManifest(moved.GetChunks()) {
+				t.Fatalf("the renamed file is %v (%v), want one with a manifest", moved, err)
+			}
+			for _, fs := range []*FilerServer{a, b} {
+				fs.filer.FileIdDeletionQueue.Consume(func(fileIds []string) {
+					t.Errorf("%d chunks of the renamed file are deleted", len(fileIds))
+				})
+			}
+		})
 	}
 }
