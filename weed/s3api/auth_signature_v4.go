@@ -127,16 +127,21 @@ func normalizePayloadHash(payloadHashValue string) string {
 	return payloadHashValue
 }
 
-// requestSigningScope extracts the region and service from the SigV4
-// credential scope (…/region/service/aws4_request), so a failed request can be
-// answered in that service's error envelope.
-func requestSigningScope(r *http.Request) (region, service string) {
-	credential := r.URL.Query().Get("X-Amz-Credential")
-	if credential == "" {
+// RequestSigningScope extracts the region and service from the SigV4
+// credential scope (…/region/service/aws4_request). The service selects the API,
+// so the scope has to come from the credential that authentication verifies.
+func RequestSigningScope(r *http.Request) (region, service string) {
+	var credential string
+	switch {
+	case isRequestSignatureV2(r) || isRequestPresignedSignatureV2(r):
+		// Signature V2 has no scope.
+	case isRequestPresignedSignatureV4(r):
+		credential = r.URL.Query().Get("X-Amz-Credential")
+	case isRequestSignatureV4(r):
 		v4Auth := strings.Replace(r.Header.Get("Authorization"), " ", "", -1)
 		v4Auth = strings.TrimPrefix(v4Auth, signV4Algorithm)
 		for _, field := range strings.Split(v4Auth, ",") {
-			if cred, ok := strings.CutPrefix(field, "Credential="); ok {
+			if cred, ok := strings.CutPrefix(strings.TrimSpace(field), "Credential="); ok {
 				credential = cred
 				break
 			}
@@ -860,7 +865,7 @@ func (iam *IdentityAccessManagement) checkSigningRegion(region, service string, 
 // checkUnverifiedSigningRegion checks the region of a signature that open mode
 // does not verify, so a client signing for the wrong region still hears it.
 func (iam *IdentityAccessManagement) checkUnverifiedSigningRegion(r *http.Request) s3err.ErrorCode {
-	region, service := requestSigningScope(r)
+	region, service := RequestSigningScope(r)
 	if service == "" {
 		return s3err.ErrNone
 	}
