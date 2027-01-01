@@ -29,10 +29,8 @@ func TestCheckMetadataNesting(t *testing.T) {
 	structOf := func(fields string) string { return `{"type":"struct","fields":[` + fields + `]}` }
 	columns := func(n int) string { return strings.Repeat(field("column", `"int"`)+",", n) + field("last", `"int"`) }
 	below := func(parents int, name, fields string) string {
-		for range parents {
-			fields = field(name, structOf(fields))
-		}
-		return structOf(fields)
+		start, end, _ := strings.Cut(field(name, structOf("|")), "|")
+		return structOf(strings.Repeat(start, parents) + fields + strings.Repeat(end, parents))
 	}
 	long := strings.Repeat("n", 100<<10)
 
@@ -54,6 +52,7 @@ func TestCheckMetadataNesting(t *testing.T) {
 		"only brackets":               {strings.Repeat("[", 1<<20), true},
 		"brackets inside a string":    {`{"doc":"` + strings.Repeat(`[\"`, 1<<20) + `"}`, false},
 		"unbalanced":                  {`}]{"name`, false},
+		"colons after a long key":     {`{"` + strings.Repeat("a", 4<<20) + `"` + strings.Repeat(":", 4<<20) + `}`, false},
 	} {
 		if err := CheckMetadataNesting([]byte(tc.doc)); errors.Is(err, ErrMetadataNesting) != tc.refused {
 			t.Errorf("%s: err = %v, want refused = %v", name, err, tc.refused)

@@ -129,6 +129,7 @@ func TestCommitUpdateLimit(t *testing.T) {
 	updates := commit("[]", repeat(maxCommitUpdates+1, property))
 	requirements := commit(repeat(maxCommitUpdates+1, `{"type":"assert-current-schema-id","current-schema-id":0}`), "[]")
 	viewRequirements := commit(repeat(maxCommitUpdates+1, `{"type":"assert-view-uuid","uuid":"00000000-0000-0000-0000-000000000001"}`), "["+property+"]")
+	onlyRequirements := strings.Replace(viewRequirements, `,"updates":[`+property+`]`, "", 1)
 	for name, tc := range map[string]struct {
 		path, body string
 		refused    bool
@@ -141,6 +142,7 @@ func TestCommitUpdateLimit(t *testing.T) {
 		"transaction requirements": {transaction, `{"table-changes":[` + requirements + `]}`, true},
 		"view updates":             {view, updates, true},
 		"view requirements":        {view, viewRequirements, true},
+		"view without updates":     {view, onlyRequirements, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fc := newMemFiler()

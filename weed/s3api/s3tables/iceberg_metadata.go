@@ -36,7 +36,7 @@ func CheckMetadataNesting(data []byte) error {
 	maxPaths := fieldPathsAllowance + fieldPathBytesPerByte*size
 
 	levels := []level{{}}
-	var text []byte
+	isName := false // whether the last string is the key "name"
 	var nested int64
 	from := 0
 	for i := 0; i < len(data); i++ {
@@ -47,13 +47,14 @@ func CheckMetadataNesting(data []byte) error {
 			if i = endOfString(data, start); i < 0 {
 				return nil
 			}
-			text = data[start:i]
+			text := data[start:i]
+			// an escaped key may spell name as well
+			isName = bytes.EqualFold(text, []byte("name")) || bytes.IndexByte(text, '\\') >= 0
 			if top.valueNames {
 				top.name = max(top.name, len(text))
 			}
 		case ':':
-			// an escaped key may spell name as well
-			top.valueNames = bytes.EqualFold(text, []byte("name")) || bytes.IndexByte(text, '\\') >= 0
+			top.valueNames = isName
 		case ',':
 			top.valueNames = false
 		case '{', '[', '}', ']':

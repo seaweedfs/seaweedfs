@@ -54,14 +54,14 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if len(req.Updates) > 0 && updates == nil {
-			err := json.Unmarshal(req.Updates, &updates)
-			if err == nil && max(len(updates), len(req.Requirements)) > maxCommitUpdates {
-				err = errTooManyUpdates
-			}
-			if err != nil {
+			if err := json.Unmarshal(req.Updates, &updates); err != nil {
 				writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+err.Error())
 				return
 			}
+		}
+		if max(len(updates), len(req.Requirements)) > maxCommitUpdates {
+			writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+errTooManyUpdates.Error())
+			return
 		}
 		if getResp.Metadata == nil || len(getResp.Metadata.FullMetadata) == 0 {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "view has no metadata")
