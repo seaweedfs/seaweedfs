@@ -268,6 +268,9 @@ func (fs *FilerServer) lookupFileId(ctx context.Context, fileId string) (targetU
 }
 
 func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (resp *filer_pb.CreateEntryResponse, err error) {
+	if req.Entry == nil {
+		return nil, status.Error(codes.InvalidArgument, "an entry is required")
+	}
 
 	glog.V(4).InfofCtx(ctx, "CreateEntry %v/%v", req.Directory, req.Entry.Name)
 	if len(req.Entry.HardLinkId) > 0 {
@@ -456,6 +459,11 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	}
 	if err := checkScopeRetainedData(ctx, string(fullpath), existing, req.Entry, req.GetChunkAuth(), false, fs.newScopeManifestReader()); err != nil {
 		return &filer_pb.CreateEntryResponse{}, err
+	}
+	if existing == nil || !req.OExcl { // else it answers that the entry exists
+		if err := fs.keepGatewayAttributes(ctx, existing, newEntry); err != nil {
+			return &filer_pb.CreateEntryResponse{}, err
+		}
 	}
 	// Lookups inside the transaction read the store only, so remote parents
 	// are fetched first and get promoted rather than hidden by a directory.
@@ -686,9 +694,11 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 	if replaced == nil && !req.SkipCheckParentDirectory {
 		fs.ensureParentsAfterCommit(ctx, newEntry, req.IsFromOtherCluster)
 	}
+	fs.filer.NoteRemovedPrefixObject(replaced, newEntry, req.IsFromOtherCluster)
 	fs.filer.NotifyUpdateEvent(ctx, replaced, newEntry, true, req.IsFromOtherCluster, req.Signatures)
 	fs.filer.DeleteChunksIfNotNew(ctx, replaced, newEntry)
-	return false, nil
+	err = fs.filer.DeleteRemovedPrefixObject(ctx, replaced, newEntry, req.IsFromOtherCluster)
+	return err != nil, err
 }
 
 // ensureParentsAfterCommit makes the directories missing above entry, which a
@@ -1519,7 +1529,7 @@ func (fs *FilerServer) latestVersionedConditionEntry(ctx context.Context, versio
 	if versionsEntry == nil {
 		return nil, versionsDir, filer_pb.ErrNotFound
 	}
-	latestName := string(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey])
+	latestName := s3_constants.LatestVersionFileName(versionsEntry.Extended)
 	if latestName == "" {
 		if string(versionsEntry.Extended[s3_constants.ExtNullVersionIsLatestKey]) == "true" {
 			return nil, versionsDir, filer_pb.ErrNotFound
@@ -1921,7 +1931,7 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 		newName = chosen.Name()
 	}
 	var stampErr error
-	if rc.DemoteKey != "" && priorName != "" && priorName != newName && (priorName != rc.ExcludeName || retainMarker) {
+	if rc.DemoteKey != "" && s3_constants.IsValidPathSegment(priorName) && priorName != newName && (priorName != rc.ExcludeName || retainMarker) {
 		stampRetry, stampErr = fs.setDemoteStamp(ctx, pointerPath, rc, priorName, rc.DemoteValue, newName, fromOtherCluster, signatures)
 	}
 
@@ -2059,8 +2069,11 @@ func (fs *FilerServer) patchDemoteStamp(ctx context.Context, path util.FullPath,
 }
 
 func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	if req.Entry == nil {
+		return nil, status.Error(codes.InvalidArgument, "an entry is required")
+	}
 
-	glog.V(4).InfofCtx(ctx, "UpdateEntry %s/%s", req.GetDirectory(), req.GetEntry().GetName())
+	glog.V(4).InfofCtx(ctx, "UpdateEntry %s/%s", req.Directory, req.Entry.Name)
 	if len(req.Entry.HardLinkId) > 0 {
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s/%s with HardLinkId %x counter=%d", req.Directory, req.Entry.Name, req.Entry.HardLinkId, req.Entry.HardLinkCounter)
 	}
@@ -2232,6 +2245,13 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	if err := checkScopeRetainedData(ctx, string(lockPath), entry, req.Entry, req.GetChunkAuth(), false, manifests); err != nil {
 		return &filer_pb.UpdateEntryResponse{}, err
 	}
+	if isPathScoped(ctx) {
+		kept := filer.FromPbEntry(req.Directory, req.Entry)
+		if err := fs.keepGatewayAttributes(ctx, entry, kept); err != nil {
+			return &filer_pb.UpdateEntryResponse{}, err
+		}
+		req.Entry.Extended, req.Entry.Quota, req.Entry.Content = kept.Extended, kept.Quota, kept.Content
+	}
 
 	prepared := entry
 	chunks, garbage, err := prepareChunks(ctx, fullpath, prepared, req.Entry)
@@ -2299,8 +2319,16 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	fs.filer.DeleteReplacedChunks(newEntry.FullPath, garbage)
 
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
+	if transactional {
+		fs.filer.NoteRemovedPrefixObject(entry, newEntry, req.IsFromOtherCluster)
+	}
 	fs.filer.NotifyUpdateEvent(ctx, entry, newEntry, true, req.IsFromOtherCluster, req.Signatures)
 	resp.MetadataEvent = eventSink.Last()
+	if transactional {
+		if err := fs.filer.DeleteRemovedPrefixObject(ctx, entry, newEntry, req.IsFromOtherCluster); err != nil {
+			return &filer_pb.UpdateEntryResponse{}, err
+		}
+	}
 
 	return resp, nil
 }
@@ -2943,6 +2971,14 @@ func (fs *FilerServer) applyDeleteEntry(ctx context.Context, req *filer_pb.Delet
 		if err := fs.checkObjectUnlocked(ctx, fullpath, req.IsRecursive); err != nil {
 			return &filer_pb.DeleteEntryResponse{}, err
 		}
+		// A replica follows its source, whose own rules let the delete pass.
+		if !req.IsFromOtherCluster {
+			if err := fs.checkNotWriteOnce(ctx, fullpath, req.IsRecursive); errors.Is(err, ErrWormEnforced) {
+				return &filer_pb.DeleteEntryResponse{}, errWriteOnce
+			} else if err != nil {
+				return &filer_pb.DeleteEntryResponse{}, err
+			}
+		}
 	}
 
 	if req.KeepRemoteObject {
@@ -3113,17 +3149,9 @@ func (fs *FilerServer) AssignVolume(ctx context.Context, req *filer_pb.AssignVol
 }
 
 func (fs *FilerServer) resolveAssignStorageOption(ctx context.Context, req *filer_pb.AssignVolumeRequest) (*operation.StorageOption, error) {
-	// A scoped caller writes into the collection of its path, never another's.
-	collection := req.Collection
-	if scopeKeepOnly(ctx) {
-		collection = ""
-	}
-	so, err := fs.detectStorageOption(ctx, req.Path, collection, req.Replication, req.TtlSec, req.DiskType, req.DataCenter, req.Rack, req.DataNode)
+	so, err := fs.detectStorageOption(ctx, req.Path, req.Collection, req.Replication, req.TtlSec, req.DiskType, req.DataCenter, req.Rack, req.DataNode)
 	if err != nil {
 		return nil, err
-	}
-	if collection != req.Collection && req.Collection != so.Collection {
-		return nil, status.Errorf(codes.PermissionDenied, "filer: scoped assign: collection %q is not %q of %s", req.Collection, so.Collection, req.Path)
 	}
 	if req.RequireNoTtl && so.TtlSeconds != 0 {
 		return nil, fmt.Errorf("%w: %s resolves to ttl %ds", filer_pb.ErrTtlNotAllowed, req.Path, so.TtlSeconds)

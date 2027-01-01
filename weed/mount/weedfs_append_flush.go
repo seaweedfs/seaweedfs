@@ -193,6 +193,28 @@ func (wfs *WFS) appendsTo(fh *FileHandle, base *filer_pb.Entry) bool {
 	return m.truncatedTo < 0 && !m.grew && !m.rewrote
 }
 
+// unpublishedBelow reports whether a chunk of entry that base does not list, nor stored
+// at the same offset, starts before the end of stored, the file it is to be appended to. The kernel put it at
+// the end that it knew, before another client's records or that client's file
+// (joinCreatedFile). Published as the handle has it, it would replace them.
+func unpublishedBelow(entry, base, stored *filer_pb.Entry) bool {
+	inBase := filer_pb.ListedFileIds(base.GetChunks())
+	inStored := make(map[string]int64, len(stored.GetChunks()))
+	for _, c := range stored.GetChunks() {
+		inStored[filer_pb.FileIdOf(c)] = c.Offset
+	}
+	end := filer.FileSize(stored)
+	for _, c := range entry.GetChunks() {
+		id := filer_pb.FileIdOf(c)
+		_, acked := inBase[id]
+		at, placed := inStored[id]
+		if !acked && !(placed && at == c.Offset) && uint64(c.Offset) < end {
+			return true
+		}
+	}
+	return false
+}
+
 // joinCreatedFile has fh, a create that was refused over a file which another
 // client has made at the name since the open, go on as an open of that file, and
 // appends what was written to it. handled is false where the refusal stands.
@@ -409,7 +431,7 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	// them again. The chunks of a record that was never placed are orphans.
 	if err != nil {
 		glog.Errorf("append %s fh %d through the filer, outcome unknown: %v", path, fh.fh, err)
-		fh.givenUp.Add(1)
+		wfs.fhMap.giveUpAppend(fh)
 	} else if request.ExpectedInode != 0 {
 		fh.openedToWrite.CompareAndSwap(opened, 0) // the filer had the file at the name
 	}
@@ -553,7 +575,7 @@ func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.Full
 	pending, mark := fh.pendingAttrs, fh.markSince(base)
 	wrote := fh.dirtyContent || fh.nonAppendWrite
 	if wrote {
-		fh.givenUp.Add(1)
+		wfs.fhMap.giveUpAppend(fh)
 	}
 	fh.ResetDirtyPages()
 	wfs.dropKernelFileCache(fh.inode)

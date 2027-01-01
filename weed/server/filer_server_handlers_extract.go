@@ -22,7 +22,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 )
 
 type FilerExtractResult struct {
@@ -97,7 +96,7 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 	root := extractZipRoot(r)
 
 	query := r.URL.Query()
-	chunkSize := fs.requestChunkSize(query)
+	chunkSize := fs.extractChunkSize(query)
 
 	// x-seaweedfs-destination picks storage rules for a logical destination
 	// while members land under the request path, mirroring PostHandler. The
@@ -122,6 +121,9 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 			query.Get("dataNode"),
 			query.Get("saveInside"),
 		)
+		if detectErr == nil {
+			detectErr = fs.checkDestinationCollection(ctx, writePath, memberSO)
+		}
 		if detectErr != nil {
 			return nil, detectErr
 		}
@@ -166,7 +168,7 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 		mode := os.FileMode(0660)
 		if modeStr := query.Get("mode"); modeStr != "" {
 			if parsed, parseErr := strconv.ParseUint(modeStr, 8, 32); parseErr == nil {
-				mode = os.FileMode(parsed)
+				mode = os.FileMode(parsed) &^ os.ModeDir
 			}
 		}
 		writeMember(archiveName, io.NewSectionReader(ra, 0, size), size, time.Now(), mode)
@@ -232,6 +234,9 @@ func (fs *FilerServer) mkdirExtracted(ctx context.Context, destPath string, zf *
 	if !errors.Is(findErr, filer_pb.ErrNotFound) {
 		return findErr
 	}
+	if err := fs.checkNotWriteOnce(ctx, util.FullPath(destPath), false); err != nil {
+		return err
+	}
 	mode := os.FileMode(0660)
 	if perm := zf.Mode().Perm(); perm != 0 {
 		mode = perm
@@ -257,12 +262,8 @@ func (fs *FilerServer) saveExtractedEntry(ctx context.Context, destPath string, 
 	if fs.filer.FilerConf.MatchStorageRule(destPath).ReadOnly {
 		return nil, ErrReadOnly
 	}
-	wormEnforced, err := fs.wormEnforcedForEntry(ctx, destPath)
-	if err != nil {
+	if err := fs.checkNotWriteOnce(ctx, util.FullPath(destPath), false); err != nil {
 		return nil, err
-	}
-	if wormEnforced {
-		return nil, errors.New(constants.ErrMsgOperationNotPermitted)
 	}
 	if util.FullPath(destPath).IsLongerFileName(so.MaxFileNameLength) {
 		return nil, filer_pb.ErrEntryNameTooLong
@@ -363,8 +364,17 @@ func (fs *FilerServer) createExtractedEntry(ctx context.Context, entry *filer.En
 		fs.filer.DeleteUncommittedChunks(ctx, entry.GetChunks())
 		return err
 	}
+	if err := fs.checkNotWriteOnce(ctx, entry.FullPath, false); err != nil {
+		unlock()
+		fs.filer.DeleteUncommittedChunks(ctx, entry.GetChunks())
+		return err
+	}
 	unlockPath := sync.OnceFunc(unlock)
 	defer unlockPath()
+	if err := fs.keepStoredGatewayAttributes(ctx, entry); err != nil {
+		fs.filer.DeleteUncommittedChunks(ctx, entry.GetChunks())
+		return err
+	}
 	unlocked, err := fs.createEntryOverLinkable(context.WithoutCancel(ctx), unlockPath, entry, nil, false, false, so.MaxFileNameLength)
 	if err != nil && !unlocked {
 		// The store can return an error after committing the entry. Without the

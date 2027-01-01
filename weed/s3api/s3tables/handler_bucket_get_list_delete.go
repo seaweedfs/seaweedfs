@@ -320,10 +320,9 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 	heldDir := ""
 	unfinishedNamespace := ""
 	// What the scan found besides namespaces: the bare directories — a deleted
-	// namespace's leftovers or hidden ones — as they were seen, and the names
-	// of the hidden files.
-	var leftovers []*filer_pb.Entry
-	var hidden []string
+	// namespace's leftovers or hidden ones — and the hidden files, each as it
+	// was seen.
+	var leftovers, hidden []*filer_pb.Entry
 	// The claim this delete holds on the bucket. It goes with the bucket when it
 	// is deleted; any other way out lifts it, or the bucket would refuse every
 	// create. bucketClaimed is the bucket's record as the claim left it, which the
@@ -349,7 +348,7 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 		if err != nil {
 			return err
 		}
-		data, err := extendedAttr(bucket, ExtendedKeyMetadata)
+		data, err := bucketMetadataAttr(bucket)
 		if err != nil {
 			return err
 		}
@@ -440,7 +439,7 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 					if entry.Entry.IsDirectory {
 						leftovers = append(leftovers, entry.Entry)
 					} else {
-						hidden = append(hidden, entry.Entry.Name)
+						hidden = append(hidden, entry.Entry)
 					}
 					continue
 				}
@@ -463,6 +462,10 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 		// first directory holding a file settles it.
 		if hasChildren {
 			return nil
+		}
+		// A stage-create that was never committed holds nothing once it expired.
+		if err := removeExpiredStages(r.Context(), client, bucketName); err != nil {
+			return err
 		}
 		for _, leftover := range leftovers {
 			holdsFiles, err := DirHoldsFiles(r.Context(), client, path.Join(bucketPath, leftover.Name), time.Time{})
@@ -511,8 +514,8 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 	// Delete the bucket
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		// One locked hidden file refuses the delete before anything else goes.
-		for _, name := range hidden {
-			if err := CheckNoObjectLock(r.Context(), client, path.Join(bucketPath, name), nil); err != nil {
+		for _, file := range hidden {
+			if err := CheckNoObjectLock(r.Context(), client, path.Join(bucketPath, file.Name), nil); err != nil {
 				return err
 			}
 		}
@@ -520,18 +523,18 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 		if tableObjErr := h.deleteEntryIfExists(r.Context(), client, GetTableObjectBucketPath(bucketName)); tableObjErr != nil {
 			glog.V(1).Infof("failed to delete table object for %s: %v", bucketName, tableObjErr)
 		}
-		// Only the hidden files go by a recursive delete. A file written since
-		// the scan anywhere else makes the filer refuse the delete that would have
-		// taken it: each leftover goes only if it is still the bare directory the
-		// scan saw and holds no file or catalog record, and the bucket only if
-		// nothing is left in it.
+		// No delete here is recursive. A file written since the scan makes the
+		// filer refuse the delete that would have taken it: each leftover goes
+		// only if it is still the bare directory the scan saw and holds no file or
+		// catalog record, each hidden file only if it is unchanged and no key was
+		// written under it, and the bucket only if nothing is left in it.
 		for _, leftover := range leftovers {
 			if err := h.removeEmptyTree(r.Context(), client, path.Join(bucketPath, leftover.Name), leftover); err != nil {
 				return err
 			}
 		}
-		for _, name := range hidden {
-			if err := h.deleteDirectory(r.Context(), client, path.Join(bucketPath, name)); err != nil {
+		for _, file := range hidden {
+			if err := h.deleteEmptyDirectoryIfMatches(r.Context(), client, path.Join(bucketPath, file.Name), file); err != nil {
 				return err
 			}
 		}

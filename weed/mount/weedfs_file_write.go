@@ -53,10 +53,10 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		// After the handle's lock is released: the flush takes it.
 		defer func() {
 			if code == fuse.OK {
-				code = wfs.flushAndFollow(fh, in.Uid, in.Gid, false)
+				code = wfs.flushAndFollow(fh, FileHandleId(in.Fh), in.Uid, in.Gid, false)
 				fh.awaitDirSaved()
 				// A flush in parallel may have given these bytes up first.
-				if code == fuse.OK && fh.givenUp.Load() != givenUp {
+				if code == fuse.OK && wfs.fhMap.takeAppendLost(fh, FileHandleId(in.Fh), givenUp) {
 					code = fuse.EIO
 				}
 			}

@@ -115,6 +115,7 @@ var headReaders = map[string]string{
 	"cmd/sw-block/chunk_b.go chunkSnapshotDelete -> ReadHead":                             "absent HEAD takes the name-only route, which refuses volume_not_found before any operation record (probe TestOpsChunk_AbsentVolume)",
 	"core/frontend/chunkstore/snapshot_delete_target.go SnapshotDeleteTarget -> ReadHead": "refuses ErrHeadAbsent (volume_not_found) before operation admission (probe TestSnapshotDeletePublicAbsentHeadRefuses)",
 	"core/host/volume/chunk_control.go DeleteSnapshot -> ReadHead":                        "absent HEAD takes the name-only route, which refuses ErrHeadAbsent with no operation admitted and no cleaning kicked (probe TestSnapshotDeleteHolderAbsentHeadRefuses)",
+	"core/host/volume/chunk_control.go deleteSnapshotOperation -> ReadHead":               "after a later refused try: absent HEAD kicks no cleaning, and the operation's next read refuses ErrHeadAbsent (probe TestSnapshotDeleteHolderHeadGoneWhileRefusedKicksNoMore)",
 	"core/frontend/durable/provider_chunk.go GetHead -> GetHead":                          "ErrHeadAbsent from the layout remote (probe LayoutRemote)",
 	"core/frontend/durable/provider_chunk.go EachSegment -> GetHead":                      "a remote without a segment read: ErrHeadAbsent from its GetHead, as GetHead (probe LayoutRemote)",
 	"core/frontend/durable/provider_chunk.go GetHeadRoot -> GetHeadRoot":                  "ErrHeadAbsent from the layout remote (probe LayoutRemote)",

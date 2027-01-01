@@ -378,6 +378,11 @@ func (f *MemFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryReque
 	}
 	// The real filer validates ExpectedExtended under the per-path lock; without
 	// it here a lost update would look like a success.
+	for _, clause := range req.GetCondition().GetClauses() {
+		if clause.Kind == filer_pb.WriteCondition_IF_ENTRY_EQUAL && !proto.Equal(existing, clause.ExpectedEntry) {
+			return nil, status.Error(codes.FailedPrecondition, "precondition failed")
+		}
+	}
 	for key, expected := range req.ExpectedExtended {
 		actual := existing.Extended[key]
 		if !bytes.Equal(actual, expected) {
@@ -421,7 +426,7 @@ func (f *MemFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryReque
 	if code, msg := f.lockRefusal(req.LockName, req.LockToken, f.entries[req.Directory][req.Name], nil); code != filer_pb.FilerError_OK {
 		return nil, lockRefusalStatus(code, msg)
 	}
-	if req.RefuseObjectLocked && f.holdsLocked(req.Directory, req.Name) {
+	if req.RefuseObjectLocked && f.holdsLocked(req.Directory, req.Name, req.IsRecursive) {
 		return nil, status.Error(codes.FailedPrecondition, "the entry is or holds an object under Object Lock")
 	}
 	// The real filer then refuses a non-recursive delete of a non-empty folder.
@@ -444,9 +449,12 @@ func (f *MemFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryReque
 	return &filer_pb.DeleteEntryResponse{}, nil
 }
 
-func (f *MemFiler) holdsLocked(parent, name string) bool {
+func (f *MemFiler) holdsLocked(parent, name string, recursive bool) bool {
 	if s3_objectlock.EntryHasActiveLock(f.entries[parent][name], time.Now()) {
 		return true
+	}
+	if !recursive {
+		return false
 	}
 	child := path.Join(parent, name)
 	for dir, held := range f.entries {

@@ -38,16 +38,16 @@ func TestBucketReadAnswers(t *testing.T) {
 		want      map[string]answer
 	}{
 		{"GetTableBucketPolicy", func(arn string) interface{} { return &GetTableBucketPolicyRequest{TableBucketARN: arn} },
-			map[string]answer{"no bucket": noBucket, "intact": noPolicy, "no metadata": noPolicy, "corrupt metadata": internal,
+			map[string]answer{"no bucket": noBucket, "intact": noPolicy, "no metadata": noBucket, "corrupt metadata": internal,
 				"corrupt tags": noPolicy, "policy": ok, "corrupt maintenance": noPolicy, "policy, corrupt tags": internal}},
 		{"GetTableBucketMaintenanceConfiguration", func(arn string) interface{} {
 			return &GetTableBucketMaintenanceConfigurationRequest{TableBucketARN: arn}
-		}, map[string]answer{"no bucket": noBucket, "intact": ok, "no metadata": internal, "corrupt metadata": internal,
+		}, map[string]answer{"no bucket": noBucket, "intact": ok, "no metadata": noBucket, "corrupt metadata": internal,
 			"corrupt tags": ok, "policy": ok, "corrupt maintenance": internal, "policy, corrupt tags": internal}},
 		{"PutTableBucketMaintenanceConfiguration", func(arn string) interface{} {
 			return &PutTableBucketMaintenanceConfigurationRequest{TableBucketARN: arn,
 				Type: MaintenanceTypeIcebergUnreferencedFileRemoval, Value: &MaintenanceConfigurationValue{Status: MaintenanceStatusEnabled}}
-		}, map[string]answer{"no bucket": noBucket, "intact": ok, "no metadata": internal, "corrupt metadata": internal,
+		}, map[string]answer{"no bucket": noBucket, "intact": ok, "no metadata": noBucket, "corrupt metadata": internal,
 			"corrupt tags": ok, "policy": ok, "corrupt maintenance": internal, "policy, corrupt tags": internal}},
 		{"ListTagsForResource", func(arn string) interface{} { return &ListTagsForResourceRequest{ResourceARN: arn} },
 			map[string]answer{"no bucket": noBucket, "intact": ok, "no metadata": noBucket, "corrupt metadata": internal,

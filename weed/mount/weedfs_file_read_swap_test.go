@@ -4,6 +4,7 @@ package mount
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -65,7 +66,7 @@ func TestReadFailsWhenBufferedBytesCannotBeReadFromSwapFile(t *testing.T) {
 		t.Fatalf("read across the chunk boundary into the swap-buffered range = %v, %q; want EIO", code, got)
 	}
 	// copy_file_range reads its source through the same path.
-	if n, err := readDataByFileHandle(make([]byte, 256), fh, 4096); err == nil || !errors.Is(err, page_writer.ErrDirtyDataUnreadable) {
+	if n, err := readDataByFileHandleWithContext(context.Background(), make([]byte, 256), fh, 4096); err == nil || !errors.Is(err, page_writer.ErrDirtyDataUnreadable) {
 		t.Fatalf("readDataByFileHandle of the swap-buffered range = %d, %v; want ErrDirtyDataUnreadable", n, err)
 	}
 
@@ -145,7 +146,7 @@ func TestReadFailsWhenTheUploadOfWrittenBytesFailed(t *testing.T) {
 			}
 			checkReads("after the failed upload")
 			// copy_file_range reads its source through the same path.
-			if n, err := readDataByFileHandle(make([]byte, 1024), fh, 1024); !errors.Is(err, page_writer.ErrDirtyDataUnreadable) || !errors.Is(err, errNoWritableVolumes) {
+			if n, err := readDataByFileHandleWithContext(context.Background(), make([]byte, 1024), fh, 1024); !errors.Is(err, page_writer.ErrDirtyDataUnreadable) || !errors.Is(err, errNoWritableVolumes) {
 				t.Fatalf("readDataByFileHandle of the lost range = %d, %v; want ErrDirtyDataUnreadable wrapping the upload error", n, err)
 			}
 

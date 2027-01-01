@@ -44,6 +44,11 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 		return err
 	}
 
+	if err := ValidateTagsWithLimit(req.Tags, MaxResourceTags); err != nil {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+		return err
+	}
+
 	principal := h.getAccountID(r)
 	identityActions := getIdentityActions(r)
 	identityPolicyNames := getIdentityPolicyNames(r)
@@ -163,7 +168,7 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 		OwnerAccountID:          principal,
 		OwnerIdentity:           creatorIdentity(r),
 		Format:                  bucketFormat,
-		EncryptionConfiguration: req.EncryptionConfiguration,
+		EncryptionConfiguration: storedEncryption(req.EncryptionConfiguration),
 	}
 
 	metadataBytes, err := json.Marshal(metadata)

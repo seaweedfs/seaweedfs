@@ -34,8 +34,11 @@ func (wfs *WFS) retainFailedContent(fh *FileHandle, dir, name string, cause erro
 	if err != nil {
 		return "", err
 	}
-	if err = os.MkdirAll(root, 0700); err != nil {
-		return "", err
+	if refused := util.EnsurePrivateDir(root); refused != nil {
+		if root, err = os.MkdirTemp(filepath.Dir(root), filepath.Base(root)+"-*"); err != nil {
+			return "", fmt.Errorf("%w; %w", refused, err)
+		}
+		defer os.Remove(root) // goes only while it is empty: nothing was saved
 	}
 	var request *filer_pb.CreateEntryRequest
 	var publication *contentPublicationError

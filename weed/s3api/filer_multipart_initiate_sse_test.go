@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/xml"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -323,6 +324,45 @@ func customerKeyHeaders(b byte) map[string]string {
 	}
 }
 
+// sendPart initiates an upload of b/o and sends its first part, either in the
+// request or as a copy of b/src. It returns the answer and the stored part.
+func sendPart(t *testing.T, bucketEncryption *s3_pb.EncryptionConfiguration, initiate, partHeaders map[string]string, body string, copied bool) (rr *httptest.ResponseRecorder, part *filer_pb.Entry) {
+	t.Helper()
+	s3a, f := newMultipartInitiateSSETestServer(t, bucketEncryption)
+	f.volume.mu.Lock()
+	f.volume.stored["3,0123456789"] = []byte(body)
+	f.volume.mu.Unlock()
+	f.entries["/buckets/b/src"] = &filer_pb.Entry{Name: "src", Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(body))},
+		Chunks: []*filer_pb.FileChunk{{FileId: "3,0123456789", Size: uint64(len(body)), ModifiedTsNs: 1, ETag: "x"}}}
+	rr = initiateMultipartWithHeaders(s3a, initiate)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	var initiated InitiateMultipartUploadResult
+	require.NoError(t, xml.Unmarshal(rr.Body.Bytes(), &initiated))
+	uploadID := *initiated.UploadId
+
+	req := httptest.NewRequest(http.MethodPut, "http://s3/b/o?partNumber=1&uploadId="+uploadID, strings.NewReader(body))
+	req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "o"})
+	for name, value := range partHeaders {
+		req.Header.Set(name, value)
+	}
+	rr = httptest.NewRecorder()
+	if copied {
+		req.Header.Set("X-Amz-Copy-Source", "/b/src")
+		s3a.CopyObjectPartHandler(rr, req)
+	} else {
+		s3a.PutObjectPartHandler(rr, req)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for path, entry := range f.entries {
+		if strings.HasPrefix(path, "/buckets/b/"+s3_constants.MultipartUploadsFolder+"/"+uploadID+"/") && !entry.IsDirectory {
+			part = entry
+		}
+	}
+	return rr, part
+}
+
 // Every part, uploaded or copied, has to come with the customer key the upload
 // was initiated with, and is stored encrypted with it.
 func TestPartsUseTheCustomerKeyOfTheUpload(t *testing.T) {
@@ -351,39 +391,7 @@ func TestPartsUseTheCustomerKeyOfTheUpload(t *testing.T) {
 	} {
 		for _, copied := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/copied=%v", tc.name, copied), func(t *testing.T) {
-				s3a, f := newMultipartInitiateSSETestServer(t, tc.bucketEncryption)
-				f.volume.mu.Lock()
-				f.volume.stored["3,0123456789"] = []byte(body)
-				f.volume.mu.Unlock()
-				f.entries["/buckets/b/src"] = &filer_pb.Entry{Name: "src", Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(body))},
-					Chunks: []*filer_pb.FileChunk{{FileId: "3,0123456789", Size: uint64(len(body)), ModifiedTsNs: 1, ETag: "x"}}}
-				rr := initiateMultipartWithHeaders(s3a, tc.initiate)
-				require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
-				var initiated InitiateMultipartUploadResult
-				require.NoError(t, xml.Unmarshal(rr.Body.Bytes(), &initiated))
-				uploadID := *initiated.UploadId
-
-				req := httptest.NewRequest(http.MethodPut, "http://s3/b/o?partNumber=1&uploadId="+uploadID, strings.NewReader(body))
-				req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "o"})
-				for name, value := range tc.part {
-					req.Header.Set(name, value)
-				}
-				rr = httptest.NewRecorder()
-				if copied {
-					req.Header.Set("X-Amz-Copy-Source", "/b/src")
-					s3a.CopyObjectPartHandler(rr, req)
-				} else {
-					s3a.PutObjectPartHandler(rr, req)
-				}
-
-				f.mu.Lock()
-				defer f.mu.Unlock()
-				var part *filer_pb.Entry
-				for path, entry := range f.entries {
-					if strings.HasPrefix(path, "/buckets/b/"+s3_constants.MultipartUploadsFolder+"/"+uploadID+"/") && !entry.IsDirectory {
-						part = entry
-					}
-				}
+				rr, part := sendPart(t, tc.bucketEncryption, tc.initiate, tc.part, body, copied)
 				if tc.want != "" {
 					require.Equal(t, http.StatusBadRequest, rr.Code)
 					require.Contains(t, rr.Body.String(), "<Code>"+tc.want+"</Code>")
@@ -396,6 +404,73 @@ func TestPartsUseTheCustomerKeyOfTheUpload(t *testing.T) {
 				for _, chunk := range part.Chunks {
 					require.Equal(t, tc.sseType, chunk.SseType)
 					require.Equal(t, tc.sseType == filer_pb.SSEType_SSE_C, len(chunk.SseMetadata) > 0)
+				}
+			})
+		}
+	}
+}
+
+// Parts are stored with the method, key and options of the upload, which are what
+// policies see. A part that asks for another method is refused.
+func TestPartsUseTheEncryptionMethodOfTheUpload(t *testing.T) {
+	kmsKey := SetupTestKMS(t)
+	t.Cleanup(kmsKey.Cleanup)
+	const body = "multipart part data"
+	const sse, keyID = s3_constants.AmzServerSideEncryption, s3_constants.AmzServerSideEncryptionAwsKmsKeyId
+	sseKMS := map[string]string{sse: "aws:kms", keyID: kmsKey.KeyID}
+	sseS3 := map[string]string{sse: "AES256"}
+	options := map[string]string{
+		keyID: "another-key",
+		s3_constants.AmzServerSideEncryptionBucketKeyEnabled: "true",
+		s3_constants.AmzServerSideEncryptionContext:          base64.StdEncoding.EncodeToString([]byte(`{"department":"finance"}`)),
+	}
+	methodAndOptions := maps.Clone(options)
+	methodAndOptions[sse] = "aws:kms"
+	kmsDefault := &s3_pb.EncryptionConfiguration{SseAlgorithm: "aws:kms", KmsKeyId: kmsKey.KeyID}
+	for _, tc := range []struct {
+		name             string
+		bucketEncryption *s3_pb.EncryptionConfiguration
+		initiate, part   map[string]string
+		want             string // error code
+		sseType          filer_pb.SSEType
+	}{
+		{"SSE-KMS", nil, sseKMS, nil, "", filer_pb.SSEType_SSE_KMS},
+		{"SSE-KMS, same method", nil, sseKMS, sseKMS, "", filer_pb.SSEType_SSE_KMS},
+		{"SSE-KMS, other options", nil, sseKMS, options, "", filer_pb.SSEType_SSE_KMS},
+		{"SSE-KMS, same method and other options", nil, sseKMS, methodAndOptions, "", filer_pb.SSEType_SSE_KMS},
+		{"SSE-KMS of the bucket, same method", kmsDefault, nil, sseKMS, "", filer_pb.SSEType_SSE_KMS},
+		{"SSE-KMS of the bucket, SSE-S3 part", kmsDefault, nil, sseS3, "InvalidRequest", 0},
+		{"SSE-KMS of the bucket, SSE-C part", kmsDefault, nil, customerKeyHeaders(0x41), "InvalidRequest", 0},
+		{"SSE-KMS, SSE-S3 part", nil, sseKMS, sseS3, "InvalidRequest", 0},
+		{"SSE-KMS, SSE-C part", nil, sseKMS, customerKeyHeaders(0x41), "InvalidRequest", 0},
+		{"SSE-KMS, unknown method", nil, sseKMS, map[string]string{sse: "AWS:KMS"}, "InvalidArgument", 0},
+		{"SSE-S3", nil, sseS3, nil, "", filer_pb.SSEType_SSE_S3},
+		{"SSE-S3, same method", nil, sseS3, sseS3, "", filer_pb.SSEType_SSE_S3},
+		{"SSE-S3, SSE-KMS part", nil, sseS3, sseKMS, "InvalidRequest", 0},
+		{"none, SSE-KMS part", nil, nil, sseKMS, "InvalidRequest", 0},
+		{"none, SSE-S3 part", nil, nil, sseS3, "InvalidRequest", 0},
+		{"none, only options", nil, nil, options, "", filer_pb.SSEType_NONE},
+	} {
+		for _, copied := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/copied=%v", tc.name, copied), func(t *testing.T) {
+				rr, part := sendPart(t, tc.bucketEncryption, tc.initiate, tc.part, body, copied)
+				if tc.want != "" {
+					require.Equal(t, http.StatusBadRequest, rr.Code, rr.Body.String())
+					require.Contains(t, rr.Body.String(), "<Code>"+tc.want+"</Code>")
+					require.Nil(t, part)
+					return
+				}
+				require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+				require.NotNil(t, part)
+				require.Len(t, part.Chunks, 1)
+				require.Equal(t, tc.sseType, part.Chunks[0].SseType)
+				require.Empty(t, rr.Header().Get(s3_constants.AmzServerSideEncryptionBucketKeyEnabled))
+				if tc.sseType == filer_pb.SSEType_SSE_KMS {
+					sseKey, err := DeserializeSSEKMSMetadata(part.Chunks[0].SseMetadata)
+					require.NoError(t, err)
+					require.Equal(t, kmsKey.KeyID, sseKey.KeyID)
+					require.False(t, sseKey.BucketKeyEnabled)
+					require.Equal(t, map[string]string{"aws:s3:arn": "arn:aws:s3:::b/o"}, sseKey.EncryptionContext)
 				}
 			})
 		}
@@ -419,7 +494,7 @@ func TestUploadPartCopyUsesInitiateEncryptionContext(t *testing.T) {
 	req = httptest.NewRequest(http.MethodPut, "http://s3/b/o?partNumber=1&uploadId=u", nil)
 	req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "o"})
 	req.Header[s3_constants.AmzServerSideEncryptionCustomerAlgorithm] = []string{"", "AES256"}
-	require.Equal(t, s3err.ErrNone, checkPartCustomerKey(req, uploadEntry))
+	require.Equal(t, s3err.ErrNone, checkPartEncryption(req, uploadEntry))
 	require.NoError(t, (&S3ApiServer{}).applyDestSSEHeadersToCopyRequest(req, uploadEntry, "u"))
 	require.Equal(t, "aws:kms", req.Header.Get(s3_constants.AmzServerSideEncryption))
 }

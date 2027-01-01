@@ -8,6 +8,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"google.golang.org/protobuf/proto"
 )
 
 func (store *MemoryStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiConfiguration, error) {
@@ -34,14 +35,11 @@ func (store *MemoryStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiC
 		})
 	}
 
-	// Groups are written via CreateGroup / AddUserToGroup / AttachGroupPolicy
-	// (never via SaveConfiguration), so they live in store.groups regardless
-	// of the bulk-config path. Surface them here so consumers that reload
-	// through cm.LoadConfiguration see a faithful snapshot — without this,
-	// iam.groups would never repopulate on memory-store reloads and group
-	// policy evaluation would silently no-op.
 	for _, g := range store.groups {
 		config.Groups = append(config.Groups, cloneGroup(g))
+	}
+	for _, sa := range store.serviceAccounts {
+		config.ServiceAccounts = append(config.ServiceAccounts, proto.Clone(sa).(*iam_pb.ServiceAccount))
 	}
 
 	return config, nil
@@ -55,10 +53,22 @@ func (store *MemoryStore) SaveConfiguration(ctx context.Context, config *iam_pb.
 		return fmt.Errorf("store not initialized")
 	}
 
+	policies := make(map[string]policy_engine.PolicyDocument, len(config.Policies))
+	for _, policy := range config.Policies {
+		var doc policy_engine.PolicyDocument
+		if err := json.Unmarshal([]byte(policy.Content), &doc); err != nil {
+			return fmt.Errorf("failed to unmarshal policy %s: %w", policy.Name, err)
+		}
+		policies[policy.Name] = doc
+	}
+
 	// Clear existing data
 	store.users = make(map[string]*iam_pb.Identity)
 	store.accessKeys = make(map[string]string)
-	store.policies = make(map[string]policy_engine.PolicyDocument)
+	store.policies = policies
+	store.groups = make(map[string]*iam_pb.Group)
+	store.serviceAccounts = make(map[string]*iam_pb.ServiceAccount)
+	store.serviceAccountAccessKeys = make(map[string]string)
 
 	// Add all identities
 	for _, identity := range config.Identities {
@@ -70,11 +80,15 @@ func (store *MemoryStore) SaveConfiguration(ctx context.Context, config *iam_pb.
 		}
 	}
 
-	// Add all policies
-	for _, policy := range config.Policies {
-		var doc policy_engine.PolicyDocument
-		if err := json.Unmarshal([]byte(policy.Content), &doc); err == nil {
-			store.policies[policy.Name] = doc
+	for _, g := range config.Groups {
+		store.groups[g.Name] = cloneGroup(g)
+	}
+	for _, sa := range config.ServiceAccounts {
+		store.putServiceAccount(sa)
+	}
+	for name := range store.policyDetails {
+		if _, kept := store.policies[name]; !kept {
+			delete(store.policyDetails, name)
 		}
 	}
 
@@ -165,7 +179,7 @@ func (store *MemoryStore) UpdateUser(ctx context.Context, username string, ident
 	// Deep copy to avoid mutation issues
 	identityCopy := store.deepCopyIdentity(identity)
 	if identityCopy.Name != username {
-		// Rename: re-key the record, the way filer_etc does (delete old, save new).
+		// Rename: re-key the record.
 		delete(store.users, username)
 	}
 	store.users[identityCopy.Name] = identityCopy
@@ -300,11 +314,7 @@ func (store *MemoryStore) CreateAccessKey(ctx context.Context, username string, 
 	}
 
 	// Add credential to user
-	user.Credentials = append(user.Credentials, &iam_pb.Credential{
-		AccessKey: cred.AccessKey,
-		SecretKey: cred.SecretKey,
-		Status:    cred.Status,
-	})
+	user.Credentials = append(user.Credentials, proto.Clone(cred).(*iam_pb.Credential))
 
 	// Index the access key
 	store.accessKeys[cred.AccessKey] = username
@@ -352,33 +362,7 @@ func (store *MemoryStore) deepCopyIdentity(identity *iam_pb.Identity) *iam_pb.Id
 		return nil
 	}
 
-	// Use JSON marshaling/unmarshaling for deep copy
-	// This is simple and safe for protobuf messages
-	data, err := json.Marshal(identity)
-	if err != nil {
-		// Fallback to shallow copy if JSON fails
-		return &iam_pb.Identity{
-			Name:        identity.Name,
-			Account:     identity.Account,
-			Credentials: identity.Credentials,
-			Actions:     identity.Actions,
-			PolicyNames: identity.PolicyNames,
-		}
-	}
-
-	var copy iam_pb.Identity
-	if err := json.Unmarshal(data, &copy); err != nil {
-		// Fallback to shallow copy if JSON fails
-		return &iam_pb.Identity{
-			Name:        identity.Name,
-			Account:     identity.Account,
-			Credentials: identity.Credentials,
-			Actions:     identity.Actions,
-			PolicyNames: identity.PolicyNames,
-		}
-	}
-
-	return &copy
+	return proto.Clone(identity).(*iam_pb.Identity)
 }
 
 // AttachUserPolicy attaches a managed policy to a user by policy name

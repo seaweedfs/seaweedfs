@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
@@ -304,6 +305,62 @@ func TestLoadIAMManagerFromConfig_HonorsOIDCProviderStore(t *testing.T) {
 			_, isFiler := manager.GetOIDCProviderStore().(*integration.FilerOIDCProviderStore)
 			assert.Equal(t, tc.filer, isFiler)
 		})
+	}
+}
+
+// A provider that is not enabled is not trusted, in either of the lists it may be in.
+func TestLoadIAMManagerFromConfig_ProviderEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		enabled          string
+		topLevel, inSTS  bool
+		refusedInSTSFile bool
+	}{
+		{enabled: `"enabled":true,`, topLevel: true, inSTS: true},
+		{enabled: `"Enabled":true,`, topLevel: true, inSTS: true},
+		{enabled: `"enabled":false,`},
+		{enabled: `"Enabled":false,`},
+		{enabled: `"enabled":null,`},
+		{enabled: ``, topLevel: true},
+		{enabled: `"enabled":"false",`, refusedInSTSFile: true},
+	} {
+		entries := `"providers":[` +
+			`{"name":"oidc",` + tc.enabled + `"type":"oidc","config":{"issuer":"https://issuer.example","clientId":"app"}},` +
+			`{"name":"ldap",` + tc.enabled + `"type":"ldap","config":{"server":"ldap://ldap.example","baseDN":"dc=example"}}]`
+		for list, want := range map[string]bool{`{` + entries + `}`: tc.topLevel, `{"sts":{` + entries + `}}`: tc.inSTS} {
+			t.Run(list, func(t *testing.T) {
+				configPath := filepath.Join(t.TempDir(), "iam.json")
+				assert.NoError(t, os.WriteFile(configPath, []byte(list), 0644))
+				manager, err := loadIAMManagerFromConfig(configPath, func() string { return "localhost:8888" }, func() string { return "provider-enabled-signing-key" })
+				if tc.refusedInSTSFile && strings.HasPrefix(list, `{"sts"`) {
+					assert.Error(t, err)
+					return
+				}
+				if !assert.NoError(t, err) {
+					return
+				}
+				for _, name := range []string{"oidc", "ldap"} {
+					_, registered := manager.GetSTSService().GetProviders()[name]
+					assert.Equal(t, want, registered, name)
+				}
+				listed, err := manager.ListOIDCProviders(context.Background())
+				assert.NoError(t, err)
+				assert.Equal(t, want, len(listed) == 1, "in the IAM API: %v", listed)
+			})
+		}
+	}
+}
+
+// An entry that is not enabled may be incomplete.
+func TestLoadIAMManagerFromConfig_IncompleteProviderNotEnabled(t *testing.T) {
+	for _, config := range []string{
+		`{"sts":{"providers":[{"name":"later","enabled":false}]}}`,
+		`{"sts":{"providers":[{"type":"oidc","enabled":false}]}}`,
+		`{"providers":[{"name":"later","enabled":false},{"type":"oidc","enabled":false}]}`,
+	} {
+		configPath := filepath.Join(t.TempDir(), "iam.json")
+		assert.NoError(t, os.WriteFile(configPath, []byte(config), 0644))
+		_, err := loadIAMManagerFromConfig(configPath, func() string { return "localhost:8888" }, func() string { return "provider-enabled-signing-key" })
+		assert.NoError(t, err, config)
 	}
 }
 

@@ -12,8 +12,10 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
@@ -474,6 +476,23 @@ func TestRenameKeepsASourceWrittenMeanwhile(t *testing.T) {
 	}
 }
 
+// The copy a rename makes beside nested keys is a file of its own, not a name of the
+// source's hard link.
+func TestRenameBesideNestedKeysLeavesTheHardLink(t *testing.T) {
+	filer := newStampingFiler(t)
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+	filer.entries["/buckets/b/src"] = &filer_pb.Entry{Name: "src", Attributes: &filer_pb.FuseAttributes{FileSize: 6}, Content: []byte("linked"),
+		HardLinkId: []byte("0123456789abcdef\x01"), HardLinkCounter: 2}
+	filer.entries["/buckets/b/dst"] = &filer_pb.Entry{Name: "dst", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+
+	require.Equal(t, http.StatusOK, renameObject(s3a, "src", "dst"))
+	require.NotContains(t, filer.entries, "/buckets/b/src")
+	dst := filer.entries["/buckets/b/dst"]
+	require.Equal(t, "linked", string(dst.Content))
+	require.Empty(t, dst.HardLinkId)
+	require.Zero(t, dst.HardLinkCounter)
+}
+
 // An object whose body is only on the remote has nothing to copy to the new key. One
 // that is cached is copied, and the new key has no remote object yet.
 func TestRenameBesideNestedKeysInARemoteMount(t *testing.T) {
@@ -507,6 +526,51 @@ func TestRenameBesideNestedKeysInARemoteMount(t *testing.T) {
 				require.Nil(t, filer.entries["/buckets/b/dst"].RemoteEntry)
 			})
 		}
+	}
+}
+
+// A folder that loses its object to a delete has no remote entry any more, by which the
+// filer deletes the remote object. A rename leaves it one: the remote object stays.
+func TestRemoteEntryOfAFolderThatLosesItsObject(t *testing.T) {
+	mounts, err := proto.Marshal(&remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/mounted": {Name: "cloud", Bucket: "origin", Path: "/"},
+	}})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, bucket     string
+		uploaded, rename bool
+		want             string
+	}{
+		{name: "deleted", bucket: "mounted", uploaded: true},
+		{name: "renamed", bucket: "mounted", uploaded: true, rename: true, want: "cloud"},
+		{name: "renamed, written since the upload", bucket: "mounted", rename: true, want: "cloud"},
+		{name: "renamed, no mount", bucket: "b", rename: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newStampingFiler(t)
+			s3a := newPutTestServer(t, startFakeFiler(t, fake))
+			fake.entries[filer.DirectoryEtcRemote+"/"+filer.REMOTE_STORAGE_MOUNT_FILE] = &filer_pb.Entry{Name: filer.REMOTE_STORAGE_MOUNT_FILE, Content: mounts}
+			src := &filer_pb.Entry{Name: "src", Attributes: &filer_pb.FuseAttributes{FileSize: 5}, Content: []byte("local")}
+			if tc.uploaded {
+				src.RemoteEntry = &filer_pb.RemoteEntry{StorageName: "cloud", RemoteSize: 5}
+			}
+			src.MarkPrefixObject()
+			dir := "/buckets/" + tc.bucket
+			fake.entries[dir+"/src"] = cloneProtoEntry(src)
+			fake.entries[dir+"/src/x"] = &filer_pb.Entry{Name: "x", Attributes: &filer_pb.FuseAttributes{}}
+			if tc.rename {
+				require.NoError(t, s3a.removeRenamedSource(tc.bucket, "src", src))
+			} else {
+				require.NoError(t, s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+					return demoteDirectoryMarkerToImplicitDirectory(context.Background(), client, dir, "src")
+				}))
+			}
+			folder := fake.entries[dir+"/src"]
+			require.NotNil(t, folder)
+			require.False(t, folder.IsDirectoryKeyObject())
+			require.Equal(t, tc.want != "", folder.RemoteEntry != nil)
+			require.Equal(t, tc.want, folder.GetRemoteEntry().GetStorageName())
+		})
 	}
 }
 

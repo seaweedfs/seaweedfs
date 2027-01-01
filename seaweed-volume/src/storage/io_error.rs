@@ -28,6 +28,14 @@ pub(crate) fn is_storage_io_error(e: &io::Error) -> bool {
     }
 }
 
+/// Whether there was no room for a write. The disk takes it once there is.
+pub(crate) fn is_full_disk(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
 /// Consecutive storage-media error state for one volume. `quarantined` is
 /// sticky: once set it survives later successful I/O and is lifted only by
 /// `reset_io_error_state`.

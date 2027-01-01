@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -43,14 +44,36 @@ func (d replayedDelete) holdsBack(peer pb.ServerAddress, tsNs int64) bool {
 	return d.otherTsNs > tsNs || d.tsNs > tsNs && d.peer.ToGrpcAddress() != peer.ToGrpcAddress()
 }
 
-// replayedDeletes holds the commit stamps of the deletes that peers sent, as a
-// deleted path has no entry to keep one. The logs of the peers are read side by
-// side, so the create of a path can come after its delete.
+// replayedDeletes holds the commit stamps of the deletes that peers sent, and of
+// the files deleted in this store, as a deleted path has no entry to keep one. The
+// logs of the peers are read side by side, so the create of a path can come after
+// its delete.
 type replayedDeletes struct {
 	mu       sync.Mutex
-	files    map[util.FullPath]replayedDelete
+	files    map[util.FullPath]replayedDelete // and folders that were empty
 	dirs     map[util.FullPath]replayedDelete // covers the paths below too
 	prunedAt time.Time
+}
+
+// noteFileDelete records a file that this filer, or a peer on its store, deleted
+// or renamed, as a peer on another store may still bring an older change of it. A
+// folder is left out: one that was empty here is not deleted for the sake of a
+// file that a peer has just put there. So is an expired file, which the peer may
+// have written anew.
+func (ma *MetaAggregator) noteFileDelete(by pb.ServerAddress, event *filer_pb.SubscribeMetadataResponse) {
+	oldEntry := event.EventNotification.OldEntry
+	if oldEntry == nil || oldEntry.IsDirectory || IsReplacedByRename(oldEntry) {
+		return
+	}
+	path := util.NewFullPath(event.Directory, oldEntry.Name)
+	if newEntry := event.EventNotification.NewEntry; newEntry != nil && util.NewFullPath(filer_pb.MetadataEventTargetDirectory(event), newEntry.Name) == path {
+		return
+	}
+	tsNs, throughTsNs := eventMutationTsNs(event), ma.ReplayedThroughTsNs()
+	if tsNs <= throughTsNs || listingExpired(FromPbEntry(event.Directory, oldEntry)) {
+		return
+	}
+	ma.filer.replayedDeletes.add(by, path, false, tsNs, throughTsNs)
 }
 
 // add records a delete. No peer brings a change stamped up to throughTsNs any
@@ -80,6 +103,14 @@ func (d *replayedDeletes) add(peer pb.ServerAddress, path util.FullPath, isDir b
 		m = d.dirs
 	}
 	m[path] = m[path].with(peer, tsNs)
+}
+
+// fileDeletedTsNs returns the stamp of the recorded delete of path, a file or a
+// folder that was empty, or 0.
+func (d *replayedDeletes) fileDeletedTsNs(path util.FullPath) int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.files[path].tsNs
 }
 
 func (d *replayedDeletes) dropThrough(tsNs int64) {

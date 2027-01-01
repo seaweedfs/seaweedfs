@@ -438,6 +438,7 @@ func runFiler(cmd *Command, args []string) bool {
 		filerIamOptions.filer = &filerAddress
 		filerIamOptions.masters = f.mastersString
 		filerIamOptions.listenOnLocalhost = &filerBindIpUnset
+		filerIamOptions.s3ConfigFile = filerS3Options.config
 		go func(delay time.Duration) {
 			time.Sleep(delay * time.Second)
 			filerIamOptions.startIamServer()

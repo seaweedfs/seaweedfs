@@ -90,6 +90,13 @@ func (iama *IamApiServer) UpdateGroup(s3cfg *iam_pb.S3ApiConfiguration, values u
 						return resp, &IamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("group %s already exists", newName)}
 					}
 				}
+			}
+			if disabled == "true" {
+				if iamErr := iama.dropGroupActions(s3cfg, g, g.Members); iamErr != nil {
+					return resp, iamErr
+				}
+			}
+			if newName != "" {
 				g.Name = newName
 			}
 			if disabled != "" {
@@ -180,6 +187,9 @@ func (iama *IamApiServer) RemoveUserFromGroup(s3cfg *iam_pb.S3ApiConfiguration, 
 		if g.Name == groupName {
 			for i, m := range g.Members {
 				if m == userName {
+					if iamErr := iama.dropGroupActions(s3cfg, g, []string{userName}); iamErr != nil {
+						return resp, iamErr
+					}
 					g.Members = append(g.Members[:i], g.Members[i+1:]...)
 					return resp, nil
 				}
@@ -238,6 +248,15 @@ func (iama *IamApiServer) DetachGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, va
 		if g.Name == groupName {
 			for i, p := range g.PolicyNames {
 				if p == policyName {
+					policies := Policies{}
+					if pErr := iama.s3ApiConfig.GetPolicies(&policies); pErr != nil && !errors.Is(pErr, filer_pb.ErrNotFound) {
+						return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
+					}
+					if policyDocument, exists := policies.Policies[policyName]; exists {
+						if iamErr := iama.dropPolicyActions(s3cfg, &policies, g.Members, policyDocument); iamErr != nil {
+							return resp, iamErr
+						}
+					}
 					g.PolicyNames = append(g.PolicyNames[:i], g.PolicyNames[i+1:]...)
 					return resp, nil
 				}
@@ -379,14 +398,15 @@ func (iama *IamApiServer) PutGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, value
 	if err != nil {
 		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
 	}
-	if _, err := GetActions(&policyDocument); err != nil {
-		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
-	}
 	if iamErr := iama.checkInlinePolicy(policyDocument); iamErr != nil {
 		return resp, iamErr
 	}
+	if cm := iama.targetedCredentialManager(""); cm != nil {
+		if err := cm.CheckGroupInlinePolicies(); err != nil {
+			return resp, &IamError{Code: iam.ErrCodeInvalidInputException, Error: err}
+		}
+	}
 
-	// Find group and get its members for action recomputation
 	var targetGroup *iam_pb.Group
 	for _, g := range s3cfg.Groups {
 		if g.Name == groupName {
@@ -404,13 +424,15 @@ func (iama *IamApiServer) PutGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, value
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
 	}
 	groupPolicies := policies.getOrCreateGroupPolicies(groupName)
+	if previousDocument, exists := groupPolicies[policyName]; exists {
+		if iamErr := iama.dropPolicyActions(s3cfg, &policies, targetGroup.Members, previousDocument); iamErr != nil {
+			return resp, iamErr
+		}
+	}
 	groupPolicies[policyName] = policyDocument
 	if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
 	}
-
-	// Recompute actions for all group members
-	recomputeActionsForGroupMembers(iama, s3cfg, targetGroup, &policies)
 
 	return resp, nil
 }
@@ -467,7 +489,6 @@ func (iama *IamApiServer) DeleteGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, va
 		return resp, &IamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("PolicyName is required")}
 	}
 
-	// Find group for member action recomputation
 	var targetGroup *iam_pb.Group
 	for _, g := range s3cfg.Groups {
 		if g.Name == groupName {
@@ -483,16 +504,15 @@ func (iama *IamApiServer) DeleteGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, va
 	if pErr := iama.s3ApiConfig.GetPolicies(&policies); pErr != nil && !errors.Is(pErr, filer_pb.ErrNotFound) {
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
 	}
-	if _, found := policies.GroupInlinePolicies[groupName][policyName]; !found {
+	policyDocument, found := policies.GroupInlinePolicies[groupName][policyName]
+	if !found {
 		return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("policy %s not found on group %s", policyName, groupName)}
 	}
 	delete(policies.GroupInlinePolicies[groupName], policyName)
 
-	// Recompute actions for all group members, and write them before the policy is
-	// deleted, as DeleteUserPolicy does.
-	recomputeActionsForGroupMembers(iama, s3cfg, targetGroup, &policies)
-	if err := iama.s3ApiConfig.PutS3ApiConfiguration(s3cfg); err != nil {
-		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+	// Before the policy is deleted, as in DeleteUserPolicy.
+	if iamErr := iama.dropPolicyActions(s3cfg, &policies, targetGroup.Members, policyDocument); iamErr != nil {
+		return resp, iamErr
 	}
 	if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
@@ -567,24 +587,4 @@ func migrateGroupInlinePolicies(iama *IamApiServer, oldName, newName string) err
 		return iama.s3ApiConfig.PutPolicies(&policies)
 	}
 	return nil
-}
-
-// recomputeActionsForGroupMembers recomputes the aggregated actions for all members of a group.
-// Uses an identity index for O(N+M) complexity instead of O(N*M).
-func recomputeActionsForGroupMembers(iama *IamApiServer, s3cfg *iam_pb.S3ApiConfiguration, group *iam_pb.Group, policies *Policies) {
-	// Build name -> identity index for O(1) lookup
-	identIndex := make(map[string]*iam_pb.Identity, len(s3cfg.Identities))
-	for _, ident := range s3cfg.Identities {
-		identIndex[ident.Name] = ident
-	}
-	for _, memberName := range group.Members {
-		if ident, ok := identIndex[memberName]; ok {
-			aggregatedActions, err := computeAllActionsForUser(iama, memberName, policies, ident, s3cfg)
-			if err != nil {
-				glog.Warningf("Failed to recompute actions for user %s after group policy change: %v", memberName, err)
-			} else {
-				ident.Actions = aggregatedActions
-			}
-		}
-	}
 }

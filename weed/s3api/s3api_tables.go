@@ -52,9 +52,10 @@ func (st *S3TablesApiServer) SetDefaultAllow(allow bool) {
 	st.handler.SetDefaultAllow(allow)
 }
 
-// SetIAMAuthorizer injects the IAM authorizer for S3 Tables IAM checks.
-func (st *S3TablesApiServer) SetIAMAuthorizer(authorizer s3tables.IAMAuthorizer) {
-	st.handler.SetIAMAuthorizer(authorizer)
+// SetIAMAuthorizer injects the IAM authorizer for S3 Tables IAM checks, and what
+// yields the values that a request has for conditions.
+func (st *S3TablesApiServer) SetIAMAuthorizer(authorizer s3tables.IAMAuthorizer, requestConditions func(*http.Request) map[string]interface{}) {
+	st.handler.SetIAMAuthorizer(authorizer, requestConditions)
 }
 
 // SetIAMPolicyEvaluator injects the evaluator of the caller's attached IAM policies.
@@ -92,7 +93,7 @@ func (st *S3TablesApiServer) SetTrustedIssuerSource(fn func(context.Context) []s
 
 // S3TablesHandler handles S3 Tables API requests
 func (st *S3TablesApiServer) S3TablesHandler(w http.ResponseWriter, r *http.Request) {
-	st.handler.HandleRequest(w, r, st)
+	st.handler.HandleRequest(w, s3tables.WithObjectReader(r, st.s3a), st)
 }
 
 // WithFilerClient implements the s3tables.FilerClient interface
@@ -117,7 +118,7 @@ func (s3a *S3ApiServer) registerS3TablesRoutes(router *mux.Router) *mux.Router {
 	if s3a.iam != nil && s3a.iam.iamIntegration != nil {
 		s3TablesApi.SetDefaultAllow(s3a.iam.iamIntegration.DefaultAllow())
 		if s3Integration, ok := s3a.iam.iamIntegration.(*S3IAMIntegration); ok && s3Integration.iamManager != nil {
-			s3TablesApi.SetIAMAuthorizer(s3Integration.iamManager)
+			s3TablesApi.SetIAMAuthorizer(s3Integration.iamManager, s3Integration.extractRequestContext)
 			s3TablesApi.SetTrustedIssuerSource(s3Integration.trustedOIDCIssuers)
 		}
 	} else {

@@ -150,8 +150,8 @@ func (s3a *S3ApiServer) authorizeAnonymousObjectRead(r *http.Request, bucket, ob
 	if code != s3err.ErrNone {
 		return code
 	}
-	if s3a.iam.isActionExplicitlyDeniedByApplicablePolicies(r, identity, s3_constants.ACTION_READ, bucket, object) {
-		return s3err.ErrAccessDenied
+	if errCode := s3a.iam.explicitDenyByApplicablePolicies(r, identity, s3_constants.ACTION_READ, bucket, object); errCode != s3err.ErrNone {
+		return errCode
 	}
 	if policyAllowed {
 		return s3err.ErrNone
@@ -189,6 +189,9 @@ func (s3a *S3ApiServer) authorizeAnonymousObjectRead(r *http.Request, bucket, ob
 // which keys exist in the bucket: bucket listing via policy or identity, or a
 // public-read bucket. Anything else masks the miss as AccessDenied.
 func (s3a *S3ApiServer) authorizeAnonymousBucketList(r *http.Request, bucket string) s3err.ErrorCode {
+	if errCode := s3a.iam.loadBucketPolicy(bucket); errCode != s3err.ErrNone {
+		return errCode
+	}
 	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
 	object := s3_constants.NormalizeObjectKey(mux.Vars(r)["object"])
 	// The caller's query parameters would otherwise retarget these checks
@@ -223,9 +226,11 @@ func (s3a *S3ApiServer) authorizeAnonymousBucketList(r *http.Request, bucket str
 		}
 		policyAllowed = allowed
 	}
-	if s3a.iam.isActionExplicitlyDeniedByApplicablePolicies(listReq, identity, s3_constants.ACTION_LIST, bucket, "") ||
-		s3a.iam.isActionExplicitlyDeniedByApplicablePolicies(readReq, identity, s3_constants.ACTION_READ, bucket, object) {
-		return s3err.ErrAccessDenied
+	if errCode := s3a.iam.explicitDenyByApplicablePolicies(listReq, identity, s3_constants.ACTION_LIST, bucket, ""); errCode != s3err.ErrNone {
+		return errCode
+	}
+	if errCode := s3a.iam.explicitDenyByApplicablePolicies(readReq, identity, s3_constants.ACTION_READ, bucket, object); errCode != s3err.ErrNone {
+		return errCode
 	}
 	if policyAllowed {
 		return s3err.ErrNone
@@ -241,15 +246,22 @@ func (s3a *S3ApiServer) authorizeAnonymousBucketList(r *http.Request, bucket str
 	return s3err.ErrAccessDenied
 }
 
-// writeAnonymousAwareNotFound keeps missing-bucket and missing-key misses
-// indistinguishable from denied reads for anonymous callers: a 404 only
-// reaches the wire when the bucket is anonymously listable. The denial is
+// writeAnonymousAwareNotFound keeps missing-bucket and missing-key misses, and
+// a versionId the bucket cannot have, indistinguishable from denied reads for
+// anonymous callers: the code only reaches the wire when the caller may list
+// the bucket or read the key whatever its entry holds. The denial is
 // refined like Auth's, so a malformed bucket name answers InvalidBucketName.
 func (s3a *S3ApiServer) writeAnonymousAwareNotFound(w http.ResponseWriter, r *http.Request, bucket string, code s3err.ErrorCode) {
-	if isAnonymousObjectRead(r) && s3a.authorizeAnonymousBucketList(r, bucket) != s3err.ErrNone {
-		identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
-		s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, s3err.ErrAccessDenied))
-		return
+	if isAnonymousObjectRead(r) {
+		switch s3a.authorizeAnonymousBucketList(r, bucket) {
+		case s3err.ErrNone:
+		case s3err.ErrInternalError:
+			// As for a key that exists, when the policy cannot be read.
+			code = s3err.ErrInternalError
+		default:
+			identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
+			code = s3a.iam.refineDenialForBucketName(r, identity, s3err.ErrAccessDenied)
+		}
 	}
 	s3err.WriteErrorResponse(w, r, code)
 }

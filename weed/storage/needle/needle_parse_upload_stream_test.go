@@ -214,3 +214,45 @@ func TestParseUploadRetainsReplicaControls(t *testing.T) {
 		}
 	}
 }
+
+// A gzipped upload is measured by what it expands to.
+func TestParseUploadLimitsTheUncompressedSize(t *testing.T) {
+	const sizeLimit = 1 << 20
+	for _, tc := range []struct {
+		size    int
+		wantErr string
+	}{
+		{sizeLimit, ""},
+		{sizeLimit + 1, "file over the limited 1048576 bytes"},
+		{64 * sizeLimit, "file over the limited 1048576 bytes"},
+	} {
+		data := make([]byte, tc.size)
+		gzipped := gzipBytes(t, data)
+		dataMd5 := base64.StdEncoding.EncodeToString(md5sum(data))
+		raw := func(header, value string) *http.Request {
+			req := httptest.NewRequest(http.MethodPut, "/3,01637037d6", bytes.NewReader(gzipped))
+			req.Header.Set("Content-Encoding", "gzip")
+			if header != "" {
+				req.Header.Set(header, value)
+			}
+			return req
+		}
+		for name, req := range map[string]*http.Request{
+			"multipart":             buildGzipReq(t, gzipped, "", ""),
+			"multipart, part's md5": buildGzipReq(t, gzipped, dataMd5, ""),
+			"multipart, md5":        buildGzipReq(t, gzipped, "", dataMd5),
+			"raw":                   raw("", ""),
+			"raw, md5":              raw("Content-MD5", dataMd5),
+			"raw, crc32c":           raw(ContentCrc32cHeader, ContentCrc32c(data)),
+		} {
+			pu, err := ParseUpload(req, sizeLimit, &bytes.Buffer{})
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Errorf("%s of %d bytes: %v, want %q", name, tc.size, err, tc.wantErr)
+				}
+			} else if err != nil || pu.OriginalDataSize != tc.size {
+				t.Errorf("%s of %d bytes: size %d, %v", name, tc.size, pu.OriginalDataSize, err)
+			}
+		}
+	}
+}

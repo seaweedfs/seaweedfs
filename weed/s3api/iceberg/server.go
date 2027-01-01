@@ -65,6 +65,7 @@ type Server struct {
 	credentialVendor    CredentialVendor
 	s3Endpoint          string // http(s):// URL advertised in LoadTable FileIO config
 	s3Region            string // region advertised beside s3Endpoint; empty means us-east-1
+	cipher              bool   // encrypt what goes to volume servers even if the filer does not
 }
 
 // NewServer creates a new Iceberg REST Catalog server.
@@ -120,6 +121,12 @@ func (s *Server) SetS3Endpoint(endpoint string) {
 // SetS3Region configures the region advertised beside the S3 endpoint.
 func (s *Server) SetS3Region(region string) {
 	s.s3Region = region
+}
+
+// SetCipher has the metadata files on volume servers encrypted, as the S3
+// gateway encrypts its objects.
+func (s *Server) SetCipher(cipher bool) {
+	s.cipher = cipher
 }
 
 // RegisterRoutes registers Iceberg REST API routes on the provided router.
@@ -290,6 +297,9 @@ func (s *Server) authEnabled() bool {
 func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(s3tables.WithCaller(r.Context(), r))
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, s3tables.MaxRequestBodySize)
+		}
 		// A request carrying a Bearer token is an Iceberg REST client. When
 		// the token is invalid or expired, answer 401 immediately so clients
 		// (Iceberg Java OAuth2Manager, pyiceberg) refresh their token and
@@ -352,6 +362,10 @@ func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 			}
 			if identity != nil {
 				ctx = s3_constants.SetIdentityInContext(ctx, identity)
+			}
+			// Without authentication nobody has looked at the token.
+			if s.authEnabled() {
+				ctx = s3tables.WithCallerSession(ctx, r)
 			}
 			r = r.WithContext(ctx)
 		}

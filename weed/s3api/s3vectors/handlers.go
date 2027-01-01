@@ -516,6 +516,9 @@ var errNoVectorPolicy = errors.New("vector bucket policy not found")
 // naming another service is a dead rule the writer believes is enforced. The
 // document must decode into the same typed form the evaluator uses.
 func validateVectorPolicy(raw string) error {
+	if len(raw) > policy_engine.MaxBucketPolicySize {
+		return fmt.Errorf("invalid policy document: %d bytes exceeds the %d byte limit", len(raw), policy_engine.MaxBucketPolicySize)
+	}
 	var typed s3tables.PolicyDocument
 	if err := json.Unmarshal([]byte(raw), &typed); err != nil {
 		return fmt.Errorf("invalid policy document: %w", err)
@@ -557,7 +560,8 @@ func validateVectorPolicy(raw string) error {
 			return fmt.Errorf("invalid policy document: a statement's Condition must be under one key")
 		}
 		for operator, keys := range stmt.Condition {
-			if _, err := policy_engine.GetConditionEvaluator(operator); err != nil {
+			base, _ := policy_engine.CutIfExists(operator)
+			if _, err := policy_engine.GetConditionEvaluator(base); err != nil {
 				return fmt.Errorf("invalid policy document: condition operator %q is not supported", operator)
 			}
 			if len(keys) == 0 {
@@ -568,7 +572,7 @@ func validateVectorPolicy(raw string) error {
 					return fmt.Errorf("invalid policy document: condition key %q is not supported in a vector bucket policy", key)
 				}
 				if !s3tables.ConditionValue(operator, value) {
-					return fmt.Errorf("invalid policy document: condition %s on %q needs values %s can read (a number for Numeric*, an RFC 3339 time for Date*, true or false for Bool and Null, an IP or CIDR for IpAddress)", operator, key, operator)
+					return fmt.Errorf("invalid policy document: condition %s on %q needs values %s can read (a number for Numeric*, an ISO 8601 date or the seconds since 1970 for Date*, true or false for Bool and Null, an IP or CIDR for IpAddress)", operator, key, operator)
 				}
 			}
 		}
@@ -580,6 +584,9 @@ func validateVectorPolicy(raw string) error {
 		for _, resource := range statementActions(stmt.Resource) {
 			if service := arnService(resource); service != "" && service != "s3vectors" {
 				return fmt.Errorf("invalid policy document: resource %q is not enforceable in a vector bucket policy", resource)
+			}
+			if err := policy_engine.CheckResource(resource); err != nil {
+				return fmt.Errorf("invalid policy document: %w", err)
 			}
 		}
 	}
@@ -866,43 +873,19 @@ func (s *Server) vectorPolicyView(ctx context.Context, bucket string) (owner, ow
 }
 
 // mutateVectorPolicy applies a change to the bucket's vector-policy
-// attribute under the entry's extended-attribute compare-and-swap, retrying
-// a racing writer the way the catalog's own policy updates do.
+// attribute, on the entry as it is when the change is stored.
 func (s *Server) mutateVectorPolicy(ctx context.Context, bucket string, mutate func(ext map[string][]byte) error) error {
 	dir, name := splitEntryPath(s3tables.GetTableBucketPath(bucket))
-	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		for attempt := 0; attempt < 3; attempt++ {
-			resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-				Directory: dir,
-				Name:      name,
-			})
-			if err != nil {
-				return err
-			}
-			entry := resp.Entry
-			// Assert the vector policy key stays absent too, so a concurrent
-			// policy write trips the compare-and-swap instead of being
-			// silently reverted by the whole-entry update.
-			expected := s3tables.SnapshotExtended(entry.Extended, vectorPolicyKey)
-			if entry.Extended == nil {
-				entry.Extended = make(map[string][]byte)
-			}
-			if err := mutate(entry.Extended); err != nil {
-				return err
-			}
-			if _, err := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
-				Directory:        dir,
-				Entry:            entry,
-				ExpectedExtended: expected,
-			}); err == nil {
-				return nil
-			} else if status.Code(err) != codes.FailedPrecondition {
-				return err
-			}
-		}
+	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		return filer_pb.MutateEntry(ctx, client, dir, name, func(entry *filer_pb.Entry) error {
+			return mutate(entry.Extended)
+		})
+	})
+	if status.Code(err) == codes.FailedPrecondition {
 		return &s3tables.S3TablesError{Type: s3tables.ErrCodeConflict,
 			Message: "vector bucket policy changed concurrently, retry the request"}
-	})
+	}
+	return err
 }
 
 // IsVectorBucketFormat reports whether a table bucket of this format is a

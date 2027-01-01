@@ -43,7 +43,7 @@ func TestKeepRemoteObjectMarkerOnlyLivesOnDeleteEvents(t *testing.T) {
 	f := newTestFiler(t, store, NewFilerRemoteStorage())
 	ctx := context.Background()
 	planted := func() map[string][]byte {
-		return map[string][]byte{ExtKeepRemoteObjectKey: []byte("true"), ExtReplacedByRenameKey: []byte("true"), ExtEmptyFolderDeleteKey: []byte("true"), "Seaweed-Other": []byte("kept")}
+		return map[string][]byte{ExtKeepRemoteObjectKey: []byte("true"), ExtReplacedByRenameKey: []byte("true"), ExtEmptyFolderDeleteKey: []byte("true"), ExtEndedMountKey: nil, "Seaweed-Other": []byte("kept")}
 	}
 	dir := &Entry{FullPath: "/buckets/b/dir", Attr: Attr{Mode: os.ModeDir | 0755}}
 	file := &Entry{FullPath: "/buckets/b/dir/obj.bin", Attr: Attr{Mode: 0644}, Extended: planted()}
@@ -57,6 +57,7 @@ func TestKeepRemoteObjectMarkerOnlyLivesOnDeleteEvents(t *testing.T) {
 	require.NotContains(t, stored.Extended, ExtKeepRemoteObjectKey, "a client must not be able to store the marker")
 	require.NotContains(t, stored.Extended, ExtReplacedByRenameKey, "nor this one, peers would keep the file when it is deleted")
 	require.NotContains(t, stored.Extended, ExtEmptyFolderDeleteKey)
+	require.NotContains(t, stored.Extended, ExtEndedMountKey)
 	require.Contains(t, stored.Extended, "Seaweed-Other")
 
 	ordinaryCtx, ordinary := WithMetadataEventSink(ctx)
@@ -497,4 +498,31 @@ func TestRecursiveDeleteKeepsTheWayToWhatIsLeft(t *testing.T) {
 			require.Len(t, pendingDeletionIds(f), len(files))
 		})
 	}
+}
+
+// An object with keys below it is a directory with chunks. A recursive delete of
+// a folder above frees them too.
+func TestRecursiveDeleteFreesObjectsWithKeysBelow(t *testing.T) {
+	store := newStubFilerStore()
+	f := newTestFiler(t, store, NewFilerRemoteStorage())
+	require.NoError(t, f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/d/keep", DisableChunkDeletion: true}))
+	ctx := context.Background()
+	for i, p := range []util.FullPath{"/d/a", "/d/a/b", "/d/a/b/c", "/d/keep", "/d/keep/f"} {
+		require.NoError(t, f.CreateEntry(ctx, &Entry{
+			FullPath: p,
+			Attr:     Attr{Mode: 0644, Mtime: time.Now()},
+			Chunks:   []*filer_pb.FileChunk{{FileId: partialDeleteChunkId(i)}},
+		}, nil, false, false, nil, false, 255))
+	}
+	require.True(t, store.entries["/d/a"].IsDirectory())
+	require.NotEmpty(t, store.entries["/d/a"].GetChunks())
+	store.entries["/d/linked"] = &Entry{
+		FullPath:   "/d/linked",
+		Attr:       Attr{Mode: os.ModeDir | 0755},
+		Chunks:     []*filer_pb.FileChunk{{FileId: partialDeleteChunkId(5)}},
+		HardLinkId: HardLinkId("link-0123456789"),
+	}
+
+	require.NoError(t, f.DeleteEntryMetaAndData(ctx, "/d", true, false, true, false, nil, time.Time{}))
+	require.Equal(t, map[string]bool{partialDeleteChunkId(0): true, partialDeleteChunkId(1): true, partialDeleteChunkId(2): true}, pendingDeletionIds(f))
 }

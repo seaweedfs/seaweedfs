@@ -3,6 +3,7 @@ package sequence
 import (
 	"fmt"
 	"hash/fnv"
+	"sync"
 
 	"github.com/bwmarrin/snowflake"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -11,6 +12,8 @@ import (
 // a simple snowflake Sequencer
 type SnowflakeSequencer struct {
 	node *snowflake.Node
+	lock sync.Mutex
+	next uint64 // the first id after the last batch
 }
 
 func NewSnowflakeSequencer(nodeid string, snowflakeId int) (*SnowflakeSequencer, error) {
@@ -39,7 +42,15 @@ func hash(s string) uint32 {
 }
 
 func (m *SnowflakeSequencer) NextFileId(count uint64) uint64 {
-	return uint64(m.node.Generate().Int64())
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	id := uint64(m.node.Generate().Int64())
+	for id < m.next {
+		id = uint64(m.node.Generate().Int64())
+	}
+	// a millisecond has 1<<22 ids, so the next call never waits longer
+	m.next = id + min(count, 1<<22)
+	return id
 }
 
 // ignore setmax as we are snowflake

@@ -3,6 +3,7 @@ package util
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -47,18 +48,34 @@ func GzipData(input []byte) ([]byte, error) {
 	return w.Bytes(), nil
 }
 
-func ungzipData(input []byte) ([]byte, error) {
+func ungzipData(input []byte, sizeLimit int64) ([]byte, error) {
 	w := new(bytes.Buffer)
-	_, err := GunzipStream(w, bytes.NewReader(input))
-	if err != nil {
+	// Data that can be over the limit is measured before any of it is kept.
+	if int64(len(input)) > sizeLimit/maxDeflateRatio {
+		size, err := GunzipStream(io.Discard, bytes.NewReader(input), sizeLimit)
+		if err != nil {
+			return nil, err
+		}
+		w.Grow(int(size) + bytes.MinRead)
+	}
+	if _, err := GunzipStream(w, bytes.NewReader(input), sizeLimit); err != nil {
 		return nil, err
 	}
 	return w.Bytes(), nil
 }
 
+// maxDeflateRatio is how many times its size deflated data can expand to.
+const maxDeflateRatio = 1032
+
+// maxDecompressedSize bounds what is held in memory for one piece of stored
+// data. It is the Rust volume server's MAX_EXPANSION_BYTES.
+const maxDecompressedSize = 2 << 30
+
+// DecompressData fails with ErrOverSizeLimit for data that expands to more
+// than maxDecompressedSize.
 func DecompressData(input []byte) ([]byte, error) {
 	if IsGzippedContent(input) {
-		return ungzipData(input)
+		return ungzipData(input, maxDecompressedSize)
 	}
 	/*
 		if IsZstdContent(input) {

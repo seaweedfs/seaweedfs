@@ -2,6 +2,7 @@ package credential
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -34,6 +35,8 @@ type CredentialManager struct {
 	// These are included in LoadConfiguration so that listing operations
 	// return all configured identities, not just dynamic ones from the store.
 	staticIdentities []*iam_pb.Identity
+	// staticAccessKeys holds the access key ids in that file, also those of its service accounts.
+	staticAccessKeys map[string]bool
 	staticNames      map[string]bool
 }
 
@@ -140,7 +143,8 @@ func (cm *CredentialManager) GetStaticUsernames() []string {
 // in any static identities so that listing operations show all users.
 func (cm *CredentialManager) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiConfiguration, error) {
 	config, err := cm.Store.LoadConfiguration(ctx)
-	if err != nil {
+	var unreadable *UnreadableIdentitiesError
+	if err != nil && !errors.As(err, &unreadable) {
 		return config, err
 	}
 	// Merge static identities that are not already in the dynamic config
@@ -158,7 +162,7 @@ func (cm *CredentialManager) LoadConfiguration(ctx context.Context) (*iam_pb.S3A
 			}
 		}
 	}
-	return config, nil
+	return config, err
 }
 
 // SaveConfiguration saves the S3 API configuration.
@@ -178,15 +182,29 @@ func (cm *CredentialManager) SaveConfiguration(ctx context.Context, config *iam_
 		}
 		clear(configCopy.Identities[len(dynamicOnly):])
 		configCopy.Identities = dynamicOnly
-		return cm.Store.SaveConfiguration(ctx, configCopy)
+		config = configCopy
+	}
+	if err := cm.checkSavedAccessKeys(ctx, config); err != nil {
+		return err
 	}
 	return cm.Store.SaveConfiguration(ctx, config)
 }
 
-// CreateUser creates a new user
+// CreateUser creates a new user, which gets nothing that an earlier user of the name left.
 func (cm *CredentialManager) CreateUser(ctx context.Context, identity *iam_pb.Identity) error {
+	if err := cm.checkNewAccessKeys(ctx, nil, identity.GetCredentials()...); err != nil {
+		if _, getErr := cm.Store.GetUser(ctx, identity.GetName()); getErr != nil {
+			return err
+		}
+		// The store says that the user exists.
+	}
 	if err := ValidateUserOrGroupName(identity.GetName()); err != nil {
 		return err
+	}
+	if !cm.filerKeepsReferences() {
+		if err := cm.ClearUserLeftovers(ctx, identity.Name); err != nil {
+			return err
+		}
 	}
 	return cm.Store.CreateUser(ctx, identity)
 }
@@ -207,12 +225,72 @@ func (cm *CredentialManager) UpdateUser(ctx context.Context, username string, id
 			return err
 		}
 	}
+	if stored, err := cm.Store.GetUser(ctx, username); err == nil {
+		if err := cm.checkNewAccessKeys(ctx, stored.Credentials, identity.GetCredentials()...); err != nil {
+			return err
+		}
+	}
 	return cm.Store.UpdateUser(ctx, username, identity)
 }
 
-// DeleteUser removes a user
+// ChangeUser saves what change makes of a user as it is stored. Unlike UpdateUser it does not
+// undo what another server has changed since the caller read the user. change may run more than
+// once, and must not rename the user.
+func (cm *CredentialManager) ChangeUser(ctx context.Context, username string, change func(identity *iam_pb.Identity) error) error {
+	return changeUser(ctx, cm.Store, username, func(identity *iam_pb.Identity) error {
+		stored := proto.Clone(identity).(*iam_pb.Identity)
+		if err := change(identity); err != nil {
+			return err
+		}
+		return cm.checkNewAccessKeys(ctx, stored.Credentials, identity.Credentials...)
+	})
+}
+
+// DeleteUser removes a user, then its group memberships and inline policies. These are stored
+// apart from the user record, and a new user with the same name would inherit them. It refuses
+// a user with service accounts, which would work again for that user.
+// The record goes first: a user that lost its policies but not its record would also have lost
+// their Deny statements. If the cleanup fails, a retry finds no record and finishes the cleanup.
+// A static identity stays active under its name, so it keeps them.
 func (cm *CredentialManager) DeleteUser(ctx context.Context, username string) error {
-	return cm.Store.DeleteUser(ctx, username)
+	if cm.filerKeepsReferences() {
+		return cm.Store.DeleteUser(ctx, username)
+	}
+	if username == "" {
+		return ErrUserNotFound
+	}
+	accounts, err := cm.serviceAccountsOf(ctx, username)
+	if err != nil {
+		return err
+	}
+	if len(accounts) > 0 {
+		return fmt.Errorf("%w (%d). Delete service accounts first: %s", ErrUserHasServiceAccounts, len(accounts), strings.Join(accounts, ", "))
+	}
+	deleteErr := cm.Store.DeleteUser(ctx, username)
+	if deleteErr != nil && !errors.Is(deleteErr, ErrUserNotFound) {
+		return deleteErr
+	}
+	if cm.IsStaticIdentity(username) {
+		return deleteErr
+	}
+	if deleteErr != nil {
+		if exists, err := cm.HasUser(ctx, username); err != nil {
+			return err
+		} else if exists {
+			return deleteErr
+		}
+	}
+	refs, err := cm.findUserReferences(ctx, username)
+	if err == nil {
+		err = cm.removeUserReferences(ctx, username, refs)
+	}
+	if err != nil {
+		return fmt.Errorf("user %s has no record any more, delete it again to finish the cleanup: %w", username, err)
+	}
+	if !refs.empty() {
+		return nil
+	}
+	return deleteErr
 }
 
 // ListUsers returns usernames from the dynamic store via cm.Store.ListUsers.
@@ -232,6 +310,9 @@ func (cm *CredentialManager) GetUserByAccessKey(ctx context.Context, accessKey s
 
 // CreateAccessKey creates a new access key for a user
 func (cm *CredentialManager) CreateAccessKey(ctx context.Context, username string, credential *iam_pb.Credential) error {
+	if err := cm.checkNewAccessKeys(ctx, nil, credential); err != nil {
+		return err
+	}
 	return cm.Store.CreateAccessKey(ctx, username, credential)
 }
 
@@ -275,6 +356,26 @@ func (cm *CredentialManager) CreatePolicy(ctx context.Context, name string, docu
 	return cm.Store.PutPolicy(ctx, name, document)
 }
 
+// CreatePolicyWithDetails creates a policy that has a description or tags. A store that does not
+// keep these creates it without them.
+func (cm *CredentialManager) CreatePolicyWithDetails(ctx context.Context, name string, document policy_engine.PolicyDocument, details PolicyDetails) error {
+	if store, ok := cm.Store.(PolicyDetailsStore); ok {
+		return store.CreatePolicyWithDetails(ctx, name, document, details)
+	}
+	return cm.CreatePolicy(ctx, name, document)
+}
+
+// GetPolicyDetails returns the description and the tags of a policy, none if the store does not
+// keep them.
+func (cm *CredentialManager) GetPolicyDetails(ctx context.Context, name string) (PolicyDetails, error) {
+	return getPolicyDetails(ctx, cm.Store, name)
+}
+
+// ChangePolicyDetails saves what change makes of the description and the tags of a policy.
+func (cm *CredentialManager) ChangePolicyDetails(ctx context.Context, name string, change func(details *PolicyDetails) error) error {
+	return changePolicyDetails(ctx, cm.Store, name, change)
+}
+
 // UpdatePolicy updates an existing policy (if supported by the store)
 func (cm *CredentialManager) UpdatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
 	// Check if the store implements PolicyManager interface with UpdatePolicy
@@ -289,14 +390,21 @@ func (cm *CredentialManager) UpdatePolicy(ctx context.Context, name string, docu
 // would keep without its Condition or Deny, so a caller can refuse it before
 // writing anything.
 func (cm *CredentialManager) CheckInlinePolicy(document policy_engine.PolicyDocument) error {
+	if cm.KeepsInlinePolicies() {
+		return nil
+	}
+	return unkeptPolicyError(document)
+}
+
+// KeepsInlinePolicies reports whether the store keeps the documents of inline
+// policies. Without them, the actions of the identity are all there is of a policy.
+func (cm *CredentialManager) KeepsInlinePolicies() bool {
 	store := cm.Store
 	if propagating, ok := store.(*PropagatingCredentialStore); ok {
 		store = propagating.CredentialStore
 	}
-	if _, ok := store.(InlinePolicyStore); ok {
-		return nil
-	}
-	return unkeptPolicyError(document)
+	_, ok := store.(InlinePolicyStore)
+	return ok
 }
 
 // PutUserInlinePolicy stores a per-user inline policy document.
@@ -343,14 +451,25 @@ func (cm *CredentialManager) LoadAllInlinePolicies(ctx context.Context) (map[str
 	return nil, nil
 }
 
-// PutGroupInlinePolicy stores a per-group inline policy document.
-// Returns nil without error if the underlying store does not support
-// group inline policies.
-func (cm *CredentialManager) PutGroupInlinePolicy(ctx context.Context, groupName, policyName string, document policy_engine.PolicyDocument) error {
-	if store, ok := cm.Store.(GroupInlinePolicyStore); ok {
-		return store.PutGroupInlinePolicy(ctx, groupName, policyName, document)
+// CheckGroupInlinePolicies answers ErrGroupPolicyNotKept if the store keeps no
+// inline policies of groups. Unlike those of a user, no actions stand in for them.
+func (cm *CredentialManager) CheckGroupInlinePolicies() error {
+	store := cm.Store
+	if propagating, ok := store.(*PropagatingCredentialStore); ok {
+		store = propagating.CredentialStore
 	}
-	return unkeptPolicyError(document)
+	if _, ok := store.(GroupInlinePolicyStore); !ok {
+		return ErrGroupPolicyNotKept
+	}
+	return nil
+}
+
+// PutGroupInlinePolicy stores a per-group inline policy document.
+func (cm *CredentialManager) PutGroupInlinePolicy(ctx context.Context, groupName, policyName string, document policy_engine.PolicyDocument) error {
+	if err := cm.CheckGroupInlinePolicies(); err != nil {
+		return err
+	}
+	return cm.Store.(GroupInlinePolicyStore).PutGroupInlinePolicy(ctx, groupName, policyName, document)
 }
 
 // GetGroupInlinePolicy retrieves a per-group inline policy document.
@@ -419,6 +538,7 @@ func (cm *CredentialManager) LoadS3ConfigFile(path string) error {
 		ident.IsStatic = true
 	}
 	cm.SetStaticIdentities(config.Identities)
+	cm.setStaticAccessKeys(config)
 	glog.V(1).Infof("Loaded %d static identities from %s", len(config.Identities), path)
 	return nil
 }
@@ -453,11 +573,19 @@ func GetAvailableStores() []CredentialStoreTypeName {
 
 // CreateServiceAccount creates a new service account
 func (cm *CredentialManager) CreateServiceAccount(ctx context.Context, sa *iam_pb.ServiceAccount) error {
+	if err := cm.checkNewAccessKeys(ctx, nil, sa.GetCredential()); err != nil {
+		return err
+	}
 	return cm.Store.CreateServiceAccount(ctx, sa)
 }
 
 // UpdateServiceAccount updates an existing service account
 func (cm *CredentialManager) UpdateServiceAccount(ctx context.Context, id string, sa *iam_pb.ServiceAccount) error {
+	if stored, err := cm.Store.GetServiceAccount(ctx, id); err == nil {
+		if err := cm.checkNewAccessKeys(ctx, []*iam_pb.Credential{stored.GetCredential()}, sa.GetCredential()); err != nil {
+			return err
+		}
+	}
 	return cm.Store.UpdateServiceAccount(ctx, id, sa)
 }
 
@@ -514,4 +642,9 @@ func (cm *CredentialManager) ListGroups(ctx context.Context) ([]string, error) {
 
 func (cm *CredentialManager) UpdateGroup(ctx context.Context, group *iam_pb.Group) error {
 	return cm.Store.UpdateGroup(ctx, group)
+}
+
+// ChangeGroup is to UpdateGroup what ChangeUser is to UpdateUser.
+func (cm *CredentialManager) ChangeGroup(ctx context.Context, groupName string, change func(group *iam_pb.Group) error) error {
+	return changeGroup(ctx, cm.Store, groupName, change)
 }

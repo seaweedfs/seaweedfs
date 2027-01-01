@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -51,7 +52,7 @@ type LDAPConfig struct {
 	// InsecureSkipVerify skips TLS certificate verification
 	InsecureSkipVerify bool `json:"insecureSkipVerify,omitempty"`
 
-	// ConnectionTimeout is the connection timeout
+	// ConnectionTimeout bounds the connect, and the wait for each answer
 	ConnectionTimeout time.Duration `json:"connectionTimeout,omitempty"`
 
 	// PoolSize is the number of connections in the pool (default: 10)
@@ -270,12 +271,18 @@ func (p *LDAPProvider) createConnection() (*ldap.Conn, error) {
 		// LDAP connection
 		conn, err = ldap.DialURL(p.config.Server, ldap.DialWithDialer(dialer))
 		if err == nil && p.config.UseTLS {
+			conn.SetTimeout(p.config.ConnectionTimeout)
 			// StartTLS
 			tlsConfig := &tls.Config{
+				ServerName:         serverName(p.config.Server),
 				InsecureSkipVerify: p.config.InsecureSkipVerify,
 				MinVersion:         tls.VersionTLS12,
 			}
-			if err = conn.StartTLS(tlsConfig); err != nil {
+			// the timeout of the requests does not cover the handshake
+			limit := time.AfterFunc(p.config.ConnectionTimeout, func() { conn.Close() })
+			err = conn.StartTLS(tlsConfig)
+			limit.Stop()
+			if err != nil {
 				conn.Close()
 				return nil, fmt.Errorf("failed to start TLS: %w", err)
 			}
@@ -286,7 +293,18 @@ func (p *LDAPProvider) createConnection() (*ldap.Conn, error) {
 		return nil, fmt.Errorf("failed to connect to LDAP server: %w", err)
 	}
 
+	// by default a request waits for ever
+	conn.SetTimeout(p.config.ConnectionTimeout)
 	return conn, nil
+}
+
+// serverName is the host that the certificate of the server has to name.
+func serverName(server string) string {
+	u, err := url.Parse(server)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
 }
 
 // Close closes all connections in the pool
@@ -393,17 +411,19 @@ func (p *LDAPProvider) Authenticate(ctx context.Context, credentials string) (*p
 		return nil, fmt.Errorf("authentication failed: invalid credentials")
 	}
 
-	// Rebind to service account before returning connection to pool
-	// This prevents pool corruption from authenticated user binds
+	// The connection is now bound as the user. It goes back to the pool only once it
+	// is bound as the service account again. Without one it is closed, as a directory
+	// can refuse an anonymous bind and still answer a connection that never bound.
 	if config.BindDN != "" {
 		if err = conn.Bind(config.BindDN, config.BindPassword); err != nil {
 			glog.V(2).Infof("LDAP rebind to service account failed: %v", err)
 			conn.Close() // Close on error, don't return to pool
 			return nil, fmt.Errorf("LDAP service account rebind failed after successful user authentication (check bindDN %q and its credentials): %w", config.BindDN, err)
 		}
+		defer p.returnConnection(conn)
+	} else {
+		defer conn.Close()
 	}
-	// Now safe to defer return to pool with clean service account binding
-	defer p.returnConnection(conn)
 
 	userID, err := entryUserID(userEntry, config.Attributes.UID)
 	if err != nil {
@@ -418,7 +438,7 @@ func (p *LDAPProvider) Authenticate(ctx context.Context, credentials string) (*p
 		DisplayName: userEntry.GetAttributeValue(config.Attributes.DisplayName),
 		Groups:      userEntry.GetAttributeValues(config.Attributes.Groups),
 		Provider:    p.name,
-		Attributes: map[string]string{
+		Attributes: map[string]interface{}{
 			"dn":  userDN,
 			"uid": userID,
 		},
@@ -485,6 +505,9 @@ func (p *LDAPProvider) searchUserGroups(conn *ldap.Conn, userDN string, config *
 
 	result, err := conn.Search(searchRequest)
 	if err != nil {
+		if ldap.IsErrorWithCode(err, ldap.ErrorNetwork) {
+			conn.Close() // timed out, don't return to pool
+		}
 		return nil, err
 	}
 
@@ -542,6 +565,7 @@ func (p *LDAPProvider) GetUserInfo(ctx context.Context, userID string) (*provide
 
 	result, err := conn.Search(searchRequest)
 	if err != nil {
+		conn.Close() // Close on error, don't return to pool
 		return nil, fmt.Errorf("LDAP user search failed: %w", err)
 	}
 
@@ -563,7 +587,7 @@ func (p *LDAPProvider) GetUserInfo(ctx context.Context, userID string) (*provide
 		DisplayName: userEntry.GetAttributeValue(config.Attributes.DisplayName),
 		Groups:      userEntry.GetAttributeValues(config.Attributes.Groups),
 		Provider:    p.name,
-		Attributes: map[string]string{
+		Attributes: map[string]interface{}{
 			"dn":  userEntry.DN,
 			"uid": userID,
 		},

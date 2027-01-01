@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -19,9 +20,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -147,6 +148,18 @@ func (fs *FilerServer) copy(ctx context.Context, w http.ResponseWriter, r *http.
 		return
 	}
 
+	// A file that is only on the remote has no chunks to copy yet.
+	if srcEntry.IsInRemoteOnly() && len(srcEntry.Content) == 0 {
+		if srcEntry, err = fs.cacheCopySource(ctx, srcPath); err != nil {
+			writeJsonError(w, r, http.StatusServiceUnavailable, err)
+			return
+		}
+		if err = validateCopySourcePreconditions(preconditions, srcEntry); err != nil {
+			writeJsonError(w, r, http.StatusPreconditionFailed, err)
+			return
+		}
+	}
+
 	// The copy is remote-backed when a data-only copy restores the destination's
 	// remote pointer, otherwise when the source carries one. Such an entry never
 	// expires locally, so its cached chunks must not land on a TTL volume either:
@@ -194,6 +207,18 @@ func (fs *FilerServer) copy(ctx context.Context, w http.ResponseWriter, r *http.
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (fs *FilerServer) cacheCopySource(ctx context.Context, srcPath util.FullPath) (*filer.Entry, error) {
+	dir, name := srcPath.DirAndName()
+	resp, err := fs.CacheRemoteObjectToLocalCluster(ctx, &filer_pb.CacheRemoteObjectToLocalClusterRequest{Directory: dir, Name: name})
+	if err != nil {
+		return nil, fmt.Errorf("cache %s: %w", srcPath, err)
+	}
+	if resp.Entry == nil || resp.Entry.IsDirectory || resp.Entry.IsInRemoteOnly() {
+		return nil, fmt.Errorf("%s changed while it was cached: %w", srcPath, ErrCacheNotReady)
+	}
+	return filer.FromPbEntry(dir, resp.Entry), nil
+}
+
 // checkCopyDestination reads the destination and reports, with the status to
 // answer, why the copy may not store its entry there. The copy asks before it
 // copies the chunks, and again under the destination's lock.
@@ -209,9 +234,11 @@ func (fs *FilerServer) checkCopyDestination(ctx context.Context, dstPath util.Fu
 		if !overwrite {
 			return nil, http.StatusConflict, fmt.Errorf("destination file %s already exists", dstPath)
 		}
-		if fs.filer.FilerConf.WormEnforced(string(dstPath), dstEntry.WORMEnforcedAtTsNs) {
-			return nil, http.StatusForbidden, fmt.Errorf("cannot copy over write-once entry '%s': %s", dstPath, constants.ErrMsgOperationNotPermitted)
-		}
+	}
+	if err = fs.checkNotWriteOnce(ctx, dstPath, false); errors.Is(err, ErrWormEnforced) {
+		return nil, http.StatusForbidden, fmt.Errorf("cannot copy over write-once entry '%s': %w", dstPath, err)
+	} else if err != nil {
+		return nil, http.StatusInternalServerError, err
 	}
 	if err = validateCopyDestinationPreconditions(preconditions, dstEntry); err != nil {
 		return nil, http.StatusPreconditionFailed, err
@@ -262,10 +289,20 @@ func (fs *FilerServer) tryCommitCopiedEntry(ctx context.Context, newEntry, readD
 	}
 	if dataOnly && dstEntry != nil {
 		preserveDestinationMetadataForDataCopy(dstEntry, newEntry)
+		if err = checkScopeHardLinkWrite(ctx, dstEntry, newEntry.ToProtoEntry()); err != nil {
+			return http.StatusForbidden, false, err
+		}
 	} else if dataOnly && readDstEntry != nil {
 		// A data-only copy fills the file it read. A rename took that file away
 		// with its directory: a new file here would be one nobody has open.
 		return http.StatusPreconditionFailed, false, fmt.Errorf("destination entry disappeared")
+	}
+	if isPathScoped(ctx) && dstEntry != nil {
+		newEntry.Extended = maps.Clone(newEntry.Extended)
+		maps.DeleteFunc(newEntry.Extended, func(key string, _ []byte) bool { return s3_constants.IsGatewayAttribute(key) })
+		if err = fs.keepGatewayAttributes(ctx, dstEntry, newEntry); err != nil {
+			return http.StatusForbidden, false, err
+		}
 	}
 	// Chunks placed with a TTL would expire under a remote pointer the
 	// destination gained since, which keeps the entry from expiring with them.

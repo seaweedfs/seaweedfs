@@ -41,6 +41,9 @@ const (
 	LogFlushInterval = time.Minute
 	PaginationSize   = 1024
 	FilerStoreId     = "filer.store.id"
+	// maxPathForNewParents is the longest path whose missing parents are created
+	// along with it. Each of them holds its own path until the one above is there.
+	maxPathForNewParents = 4096
 )
 
 var (
@@ -76,6 +79,9 @@ type Filer struct {
 	// calls DeleteFileIds once no filer can list them any more. False leaves
 	// them to the caller.
 	HoldDeletions func(bucket string, fsync bool, fileIds []string) bool
+	// EndMountsUnder takes the mounts on and below a bucket out of the mount table,
+	// and returns where the bucket itself was mounted.
+	EndMountsUnder func(ctx context.Context, bucket util.FullPath) (*remote_pb.RemoteStorageLocation, error)
 	// PeerContext supplies fresh per-call authentication for filer-owned RPCs.
 	// Set it before bootstrap or peer aggregation starts.
 	PeerContext func(context.Context) context.Context
@@ -102,6 +108,8 @@ type Filer struct {
 	MetaAggregator                *MetaAggregator
 	Signature                     int32
 	FilerConf                     *FilerConf
+	filerConfMu                   sync.Mutex // for the next one, and to publish filer.conf; not held while it is read
+	filerConfUpdates              int64      // counts what makes a filer.conf read before it outdated
 	placementOverlay              PlacementOverlay
 	RemoteStorage                 *FilerRemoteStorage
 	BuildGuardedRemoteClient      RemoteStorageClientBuilder
@@ -353,6 +361,9 @@ func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAdd
 			return err
 		}
 		return filer_pb.StreamBfs(f.peerCallContext(ctx), client, "/", snapshotTime.UnixNano(), func(parentPath util.FullPath, pbEntry *filer_pb.Entry, entryTsNs int64) error {
+			if !pbEntry.IsCleanlyPlaced(string(parentPath)) {
+				return nil
+			}
 			entry := FromPbEntry(string(parentPath), pbEntry)
 			peerTsNs := entryTsNs
 			if peerTsNs == 0 {
@@ -622,8 +633,8 @@ func (f *Filer) TransactionCovers(ctx context.Context, paths ...util.FullPath) b
 // from BeginTransaction. A store without transactions keeps what is written under
 // ctx, also when that is rolled back.
 func (f *Filer) HasTransaction(ctx context.Context) bool {
-	begun, _ := ctx.Value(transactionBegunKey{}).(bool)
-	return begun
+	transaction, _ := ctx.Value(transactionBegunKey{}).(*begunTransaction)
+	return transaction != nil
 }
 
 // RefusesConflictingCommits reports whether a store transaction begun under ctx
@@ -755,6 +766,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 
 	if entry.IsDirectory() {
 		entry.Attr.TtlSec = 0
+		if err := f.takeDirectoryOffLink(ctx, entry); err != nil {
+			return err
+		}
 	}
 
 	if entry.Attr.Atime.IsZero() {
@@ -823,6 +837,11 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	}()
 
 	if oldEntry == nil {
+		if !skipCreateParentDir {
+			if err := f.checkPathForNewParents(ctx, entry.FullPath); err != nil {
+				return err
+			}
+		}
 		if ctx.Value(storeTransactionKey{}) == nil {
 			if err := f.NoteNewBucket(ctx, entry); err != nil {
 				return err
@@ -880,6 +899,10 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		// object it held, not to the directory.
 		if oldEntry.IsDirectory() && entry.IsDirectory() {
 			if _, marked := entry.Extended[s3_constants.SeaweedFSPrefixObject]; marked {
+				// The directory can be an object itself, the marker "dir/".
+				if !isFromOtherCluster && oldEntry.ToProtoEntry().IsDirectoryMarker() {
+					return fmt.Errorf("%s: %w", entry.FullPath, filer_pb.ErrExistingIsDirectory)
+				}
 				entry.Attr.Mode = oldEntry.Attr.Mode
 				entry.Attr.Uid = oldEntry.Attr.Uid
 				entry.Attr.Gid = oldEntry.Attr.Gid
@@ -946,6 +969,9 @@ func (f *Filer) ReplaceFileForRename(ctx context.Context, entry *Entry, maxFilen
 	if entry.FullPath.HasDotSegment() {
 		return nil, fmt.Errorf("invalid path %s", entry.FullPath)
 	}
+	if err := f.checkPathForNewParents(ctx, entry.FullPath); err != nil {
+		return nil, err
+	}
 	current, currentFromStore, findErr := f.findEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), entry.FullPath)
 	if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 		return nil, fmt.Errorf("find entry %s: %w", entry.FullPath, findErr)
@@ -998,6 +1024,20 @@ func (f *Filer) lockDirectoryCreate(ctx context.Context, p util.FullPath) (unloc
 	return sync.OnceFunc(func() { f.directoryCreateLock.ReleaseLock(p, lock) })
 }
 
+// checkPathForNewParents refuses an entry, before it is stored, whose missing
+// parents ensureParentDirectoryEntry would not create.
+func (f *Filer) checkPathForNewParents(ctx context.Context, p util.FullPath) error {
+	if len(p) <= maxPathForNewParents {
+		return nil
+	}
+	dir, _ := p.DirAndName()
+	_, err := f.FindEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), util.FullPath(dir))
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return filer_pb.ErrEntryNameTooLong
+	}
+	return err
+}
+
 // EnsureParentDirectories creates the directories missing above entry.
 func (f *Filer) EnsureParentDirectories(ctx context.Context, entry *Entry, isFromOtherCluster bool) error {
 	ctx = f.syncWriteContext(ctx, entry.FullPath)
@@ -1037,6 +1077,9 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 
 	// no such existing directory
 	if dirEntry == nil {
+		if len(entry.FullPath) > maxPathForNewParents {
+			return filer_pb.ErrEntryNameTooLong
+		}
 
 		// fmt.Printf("dirParts: %v %v %v\n", dirParts[0], dirParts[1], dirParts[2])
 		// dirParts[0] == "" and dirParts[1] == "buckets"
@@ -1119,6 +1162,9 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 			return f.ensureParentDirectoryEntry(ctx, entry, dirParts, level-1, isFromOtherCluster)
 		}
 
+	} else if !dirEntry.IsDirectory() && len(dirEntry.HardLinkId) > 0 {
+		// The file's other names have the same chunks, so this one stays a name of it.
+		glog.V(1).InfofCtx(ctx, "%s is a hard-linked file and stays one above %s", dirPath, entry.FullPath)
 	} else if !dirEntry.IsDirectory() {
 		// S3 allows both "foo/bar" (object) and "foo/bar/xyzzy" (another
 		// object) to coexist because S3 has a flat key space. Promote the
@@ -1273,6 +1319,9 @@ func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 			glog.V(2).InfofCtx(ctx, "existing %s is a file", oldEntry.FullPath)
 			return fmt.Errorf("%s: %w", oldEntry.FullPath, filer_pb.ErrExistingIsFile)
 		}
+		if err := f.takeDirectoryOffLink(ctx, entry); err != nil {
+			return err
+		}
 		// A local write to a remote-backed entry leaves the copy on remote
 		// stale until a sync re-uploads it. Content changes that arrive
 		// without a fresh sync stamp are unsynced; clear the stamp so nothing
@@ -1290,6 +1339,12 @@ func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 	}
 	if entry.Attr.Atime.IsZero() {
 		entry.Attr.Atime = entryInitialAtime(entry.Attr)
+	}
+	if ctx.Value(storeTransactionKey{}) == nil { // its commit can be refused: the caller does this after it
+		if err := f.DeleteRemovedPrefixObject(ctx, oldEntry, entry, isFromOtherCluster); err != nil {
+			return err
+		}
+		f.NoteRemovedPrefixObject(oldEntry, entry, isFromOtherCluster)
 	}
 	if oldFromStore {
 		return f.Store.UpdateEntryReplaces(ctx, entry, oldEntry)
@@ -1470,7 +1525,7 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 		// A replica page says nothing about the directory being empty.
 		if !hasValidEntries && p != "/" && startFileName == "" && !f.ReadsReplicas(ctx, p+"/") {
 			stopAtPath := util.FullPath(f.DirBucketsPath)
-			f.DeleteEmptyParentDirectories(ctx, p, stopAtPath)
+			f.DeleteEmptyParentDirectories(primaryCtx, p, stopAtPath)
 		}
 	}
 
@@ -1551,7 +1606,7 @@ func (f *Filer) DeleteEmptyParentDirectories(ctx context.Context, dirPath util.F
 	glog.V(2).InfofCtx(ctx, "DeleteEmptyParentDirectories: deleting empty directory %s", dirPath)
 	parentDir, _ := dirPath.DirAndName()
 	if dirEntry, findErr := f.FindEntry(ctx, dirPath); findErr == nil {
-		if !dirEntry.IsDirectory() || dirEntry.IsDirectoryKeyObject() {
+		if !dirEntry.IsDirectory() || dirEntry.IsKeptWhenEmpty() {
 			return
 		}
 		delErr := f.doDeleteEntryMetaAndData(f.emptyFolderDeleteContext(ctx, dirPath), dirEntry, false, false, nil)
@@ -1618,7 +1673,8 @@ func (f *Filer) GetEntryAttributes(ctx context.Context, p util.FullPath) (map[st
 	return entry.Extended, nil
 }
 
-func (f *Filer) IsDirectoryKeyObject(ctx context.Context, p util.FullPath) (bool, error) {
+// IsKeptWhenEmpty reports whether the directory at p stays when it is empty.
+func (f *Filer) IsKeptWhenEmpty(ctx context.Context, p util.FullPath) (bool, error) {
 	entry, err := f.FindEntry(ctx, p)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
@@ -1629,5 +1685,5 @@ func (f *Filer) IsDirectoryKeyObject(ctx context.Context, p util.FullPath) (bool
 	if entry == nil {
 		return false, nil
 	}
-	return entry.IsDirectoryKeyObject(), nil
+	return entry.IsKeptWhenEmpty(), nil
 }

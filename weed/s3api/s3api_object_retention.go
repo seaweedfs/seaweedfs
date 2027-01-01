@@ -133,25 +133,18 @@ func (dr *DefaultRetention) UnmarshalXML(d *xml.Decoder, start xml.StartElement)
 }
 
 // parseXML is a generic helper function to parse XML from an HTTP request body.
-// It uses xml.Decoder for streaming XML parsing, which is more memory-efficient
-// and avoids loading the entire request body into memory.
 //
 // The function assumes:
 // - The request body is not nil (returns error if it is)
 // - The request body will be closed after parsing (deferred close)
 // - The XML content matches the structure of the provided result type T
-//
-// This approach is optimized for small XML payloads typical in S3 API requests
-// (retention configurations, legal hold settings, etc.) where the overhead of
-// streaming parsing is acceptable for the memory efficiency benefits.
 func parseXML[T any](request *http.Request, result *T) error {
 	if request.Body == nil {
 		return fmt.Errorf("error parsing XML: empty request body")
 	}
 	defer request.Body.Close()
 
-	decoder := xml.NewDecoder(request.Body)
-	if err := decoder.Decode(result); err != nil {
+	if err := readXMLBody(request, putBucketMiscConfigMaxBodyBytes, result); err != nil {
 		return fmt.Errorf("error parsing XML: %w", err)
 	}
 
@@ -628,7 +621,7 @@ func (s3a *S3ApiServer) governanceBypassAllowedOn(r *http.Request, entry *filer_
 func (s3a *S3ApiServer) enforceObjectLockProtections(request *http.Request, bucket, object, versionId string, governanceBypassAllowed bool) error {
 	// Quick check: if bucket doesn't have Object Lock enabled, skip the expensive entry lookup
 	// This optimization avoids a filer gRPC call for every DELETE operation on buckets without Object Lock
-	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
+	objectLockEnabled, err := s3a.isObjectLockEnabledOnFiler(bucket)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			// Bucket does not exist, so no protections to enforce
@@ -673,6 +666,14 @@ func (s3a *S3ApiServer) enforceObjectLockProtections(request *http.Request, buck
 // say nothing about a lock.
 func isObjectLocked(err error) bool {
 	return errors.Is(err, ErrComplianceModeActive) || errors.Is(err, ErrGovernanceModeActive) || errors.Is(err, ErrObjectUnderLegalHold)
+}
+
+// objectLockErrorCode is the answer to a request that enforceObjectLockProtections stopped.
+func objectLockErrorCode(err error) s3err.ErrorCode {
+	if isObjectLocked(err) {
+		return s3err.ErrAccessDenied
+	}
+	return s3err.ErrInternalError
 }
 
 // enforceObjectLockOnEntry reports whether a lock recorded on an entry stops the

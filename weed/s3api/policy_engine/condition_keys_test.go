@@ -2,6 +2,7 @@ package policy_engine
 
 import (
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -259,6 +260,15 @@ func TestCopySourceHeaderCanRefuseACopy(t *testing.T) {
 	}
 }
 
+// The flag that the gateway sets for an administrator is not a claim of a token.
+func TestAdminFlagIsNotAClaim(t *testing.T) {
+	ctx := make(map[string]interface{})
+	AddIdentityClaims(ctx, map[string]interface{}{"is_admin": true})
+	if _, exists := ctx["jwt:is_admin"]; exists || ctx["is_admin"] != true {
+		t.Errorf("unexpected context %v", ctx)
+	}
+}
+
 func TestAddIdentityClaims(t *testing.T) {
 	for _, tt := range []struct {
 		claim       string
@@ -313,5 +323,33 @@ func TestAddIdentityClaims(t *testing.T) {
 	AddIdentityClaims(ctx, map[string]interface{}{"userAgent": "claimed"})
 	if ctx["userAgent"] != "client" || ctx["jwt:userAgent"] != "claimed" {
 		t.Errorf("a claim replaced a value of the request: %v", ctx)
+	}
+}
+
+// A condition compares each value of a claim that is a list. A policy variable has none of them.
+func TestClaimValues(t *testing.T) {
+	for _, tt := range []struct {
+		claim    interface{}
+		values   []string
+		variable string
+	}{
+		{"blue", []string{"blue"}, "blue"},
+		{float64(1700000000), []string{"1700000000"}, "1700000000"},
+		{0.5, []string{"0.5"}, "0.5"},
+		{true, []string{"true"}, "true"},
+		{[]string{"a", "b"}, []string{"a", "b"}, "${jwt:claim}"},
+		{[]interface{}{"a", float64(1700000000)}, []string{"a", "1700000000"}, "${jwt:claim}"},
+	} {
+		values := ClaimValues(tt.claim)
+		if !slices.Equal(values, tt.values) {
+			t.Errorf("%v: values %q, want %q", tt.claim, values, tt.values)
+		}
+		got := SubstituteVariables("${jwt:claim}", map[string][]string{"jwt:claim": values}, map[string]interface{}{"claim": tt.claim})
+		if got != tt.variable {
+			t.Errorf("%v: variable %q, want %q", tt.claim, got, tt.variable)
+		}
+	}
+	if values := ClaimValues(nil); len(values) != 0 {
+		t.Errorf("a claim without a value has %q", values)
 	}
 }

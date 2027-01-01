@@ -3,6 +3,7 @@ package s3api
 import (
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -158,6 +159,47 @@ func TestNewMultipartUploadInitiateACL(t *testing.T) {
 				}
 				for _, grant := range GetAcpGrants(uploadEntry(t, f).Extended) {
 					require.Nil(t, grant.Grantee.URI)
+				}
+			}
+		}
+	})
+
+	t.Run("policy on the tags of the stored object", func(t *testing.T) {
+		for _, condition := range []string{`"StringEquals":{"s3:ExistingObjectTag/class":"private"}`, `"StringNotEquals":{"s3:ExistingObjectTag/class":"public"}`} {
+			for class, want := range map[string]int{"public": http.StatusOK, "private": http.StatusForbidden} {
+				for _, write := range []string{"PutObject", "CopyObject", "CreateMultipartUpload"} {
+					s3a, f := setup(t, true)
+					s3a.iam.policyEngine = NewBucketPolicyEngine()
+					s3a.policyEngine = s3a.iam.policyEngine
+					s3a.iam.objectEntryForPolicy = s3a.objectEntryForPolicy
+					require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy(bucket, `{"Version":"2012-10-17","Statement":[
+						{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::`+bucket+`/*"},
+						{"Effect":"Deny","Principal":"*","Action":"s3:PutObjectAcl","Resource":"arn:aws:s3:::`+bucket+`/*","Condition":{`+condition+`}}]}`))
+					f.mu.Lock()
+					for name, tag := range map[string]string{object: class, "dir/source": "public"} {
+						f.entries["/buckets/"+bucket+"/"+name] = &filer_pb.Entry{Name: path.Base(name), Content: []byte("x"),
+							Attributes: &filer_pb.FuseAttributes{FileSize: 1, Mtime: 1},
+							Extended:   map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "class": []byte(tag)}}
+					}
+					f.mu.Unlock()
+
+					method, query, handler := http.MethodPut, "", s3a.PutObjectHandler
+					switch write {
+					case "CopyObject":
+						handler = s3a.CopyObjectHandler
+					case "CreateMultipartUpload":
+						method, query, handler = http.MethodPost, "?uploads", s3a.NewMultipartUploadHandler
+					}
+					req := httptest.NewRequest(method, "http://s3/"+bucket+"/"+object+query, nil)
+					req = mux.SetURLVars(req, map[string]string{"bucket": bucket, "object": object})
+					req.Header.Set(s3_constants.AmzCannedAcl, "public-read")
+					if write == "CopyObject" {
+						req.Header.Set("X-Amz-Copy-Source", bucket+"/dir/source")
+					}
+					signRoutingTestRequest(t, req, "", "s3")
+					rr := httptest.NewRecorder()
+					s3a.iam.Auth(handler, s3_constants.ACTION_WRITE)(rr, req)
+					require.Equal(t, want, rr.Code, "%s of an object with the tag %s, Deny on %s: %s", write, class, condition, rr.Body.String())
 				}
 			}
 		}

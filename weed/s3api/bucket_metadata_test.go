@@ -183,9 +183,11 @@ func TestGetBucketMetadata(t *testing.T) {
 		loadFilerBucketLock.Lock()
 		loadFilerBucket[bucketName] = loadFilerBucket[bucketName] + 1
 		loadFilerBucketLock.Unlock()
-		return &BucketMetaData{
+		metadata := &BucketMetaData{
 			Name: bucketName,
-		}, nil
+		}
+		r.setMetadataCache(metadata)
+		return metadata, nil
 	}
 
 	br := NewBucketRegistry(nil)

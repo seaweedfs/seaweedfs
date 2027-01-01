@@ -110,9 +110,16 @@ func (s *IamGrpcServer) PutConfiguration(ctx context.Context, req *iam_pb.PutCon
 		glog.Errorf("Failed to save configuration: %v", err)
 		return nil, err
 	}
+	if err := s.clearNewUsers(ctx, req.Configuration.Identities); err != nil {
+		glog.Errorf("Failed to save configuration: %v", err)
+		return nil, err
+	}
 
 	err := s.credentialManager.SaveConfiguration(ctx, req.Configuration)
 	if err != nil {
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
+		}
 		glog.Errorf("Failed to save configuration: %v", err)
 		return nil, err
 	}
@@ -167,6 +174,31 @@ func (s *IamGrpcServer) clearNewGroups(ctx context.Context, groups []*iam_pb.Gro
 	return nil
 }
 
+// clearNewUsers is clearNewGroups for users. Their groups and service accounts are in the
+// configuration that is about to be saved.
+func (s *IamGrpcServer) clearNewUsers(ctx context.Context, identities []*iam_pb.Identity) error {
+	inline, err := s.credentialManager.LoadAllInlinePolicies(ctx)
+	if err != nil {
+		return fmt.Errorf("load inline policies: %w", err)
+	}
+	if len(inline) == 0 {
+		return nil
+	}
+	listed, err := s.credentialManager.ListUsers(ctx)
+	if err != nil {
+		return fmt.Errorf("list users: %w", err)
+	}
+	for _, ident := range identities {
+		if len(inline[ident.GetName()]) == 0 || slices.Contains(listed, ident.Name) {
+			continue
+		}
+		if err := s.credentialManager.ClearUserLeftovers(ctx, ident.Name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 //////////////////////////////////////////////////
 // User Management
 
@@ -183,6 +215,8 @@ func (s *IamGrpcServer) CreateUser(ctx context.Context, req *iam_pb.CreateUserRe
 		return nil, status.Errorf(codes.FailedPrecondition, "credential manager is not configured")
 	}
 
+	s.groupMu.Lock()
+	defer s.groupMu.Unlock()
 	err := s.credentialManager.CreateUser(ctx, req.Identity)
 	if err != nil {
 		if err == credential.ErrUserAlreadyExists {
@@ -190,6 +224,9 @@ func (s *IamGrpcServer) CreateUser(ctx context.Context, req *iam_pb.CreateUserRe
 		}
 		if errors.Is(err, credential.ErrInvalidName) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
 		}
 		glog.Errorf("Failed to create user %s: %v", req.Identity.Name, err)
 		return nil, status.Errorf(codes.Internal, "failed to create user: %v", err)
@@ -229,6 +266,31 @@ func (s *IamGrpcServer) GetUser(ctx context.Context, req *iam_pb.GetUserRequest)
 	}, nil
 }
 
+// updateUserIfStored updates a user that is stored as the request says.
+func (s *IamGrpcServer) updateUserIfStored(ctx context.Context, req *iam_pb.UpdateUserRequest) (*iam_pb.UpdateUserResponse, error) {
+	if req.Identity.Name != req.Username {
+		return nil, status.Errorf(codes.InvalidArgument, "user %s cannot be renamed by a conditional update", req.Username)
+	}
+	err := s.credentialManager.ChangeUser(ctx, req.Username, func(stored *iam_pb.Identity) error {
+		if !proto.Equal(stored, req.Stored) {
+			return status.Errorf(codes.Aborted, "user %s was changed meanwhile", req.Username)
+		}
+		proto.Reset(stored)
+		proto.Merge(stored, req.Identity)
+		return nil
+	})
+	switch {
+	case err == nil:
+		return &iam_pb.UpdateUserResponse{}, nil
+	case status.Code(err) == codes.Aborted:
+		return nil, err
+	case errors.Is(err, credential.ErrUserNotFound):
+		return nil, status.Errorf(codes.NotFound, "user %s not found", req.Username)
+	}
+	glog.Errorf("Failed to update user %s: %v", req.Username, err)
+	return nil, status.Errorf(codes.Internal, "failed to update user: %v", err)
+}
+
 func (s *IamGrpcServer) UpdateUser(ctx context.Context, req *iam_pb.UpdateUserRequest) (*iam_pb.UpdateUserResponse, error) {
 	if err := s.checkAdminAuth(ctx); err != nil {
 		return nil, err
@@ -241,20 +303,84 @@ func (s *IamGrpcServer) UpdateUser(ctx context.Context, req *iam_pb.UpdateUserRe
 	if s.credentialManager == nil {
 		return nil, status.Errorf(codes.FailedPrecondition, "credential manager is not configured")
 	}
+	if req.Stored != nil {
+		return s.updateUserIfStored(ctx, req)
+	}
 
-	err := s.credentialManager.UpdateUser(ctx, req.Username, req.Identity)
+	var err error
+	if newName := req.Identity.Name; newName != "" && newName != req.Username {
+		s.groupMu.Lock()
+		defer s.groupMu.Unlock()
+		err = s.renameUser(ctx, req.Username, req.Identity)
+	} else {
+		err = s.credentialManager.UpdateUser(ctx, req.Username, req.Identity)
+	}
 	if err != nil {
 		if err == credential.ErrUserNotFound {
 			return nil, status.Errorf(codes.NotFound, "user %s not found", req.Username)
 		}
+		if errors.Is(err, credential.ErrUserAlreadyExists) {
+			return nil, status.Errorf(codes.AlreadyExists, "user %s already exists", req.Identity.Name)
+		}
 		if errors.Is(err, credential.ErrInvalidName) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
 		}
 		glog.Errorf("Failed to update user %s: %v", req.Username, err)
 		return nil, status.Errorf(codes.Internal, "failed to update user: %v", err)
 	}
 
 	return &iam_pb.UpdateUserResponse{}, nil
+}
+
+// renameUser takes the inline policies along: the grpc store does not show them to the caller.
+// What a free name has already stays. It can be what the caller has moved there.
+func (s *IamGrpcServer) renameUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
+	if err := credential.ValidateUserOrGroupName(identity.Name); err != nil {
+		return err
+	}
+	if _, err := s.credentialManager.GetUser(ctx, username); err != nil {
+		return err
+	}
+	if taken, err := s.credentialManager.HasUser(ctx, identity.Name); err != nil {
+		return err
+	} else if taken {
+		return credential.ErrUserAlreadyExists
+	}
+	if s.credentialManager.GetStoreName() == string(credential.StoreTypePostgres) {
+		// It moves the inline policies with the user, and takes none for a name without one.
+		return s.credentialManager.UpdateUser(ctx, username, identity)
+	}
+	policyNames, err := s.credentialManager.ListUserInlinePolicies(ctx, username)
+	if err != nil {
+		return fmt.Errorf("list inline policies: %w", err)
+	}
+	for _, policyName := range policyNames {
+		doc, err := s.credentialManager.GetUserInlinePolicy(ctx, username, policyName)
+		if err != nil {
+			return fmt.Errorf("read inline policy %s: %w", policyName, err)
+		}
+		if doc == nil {
+			continue
+		}
+		if err := s.credentialManager.PutUserInlinePolicy(ctx, identity.Name, policyName, *doc); err != nil {
+			return fmt.Errorf("copy inline policy %s: %w", policyName, err)
+		}
+	}
+	if err := s.credentialManager.UpdateUser(ctx, username, identity); err != nil {
+		return err
+	}
+	if _, err := s.credentialManager.GetUser(ctx, username); !errors.Is(err, credential.ErrUserNotFound) {
+		return err // another server has given the old name to a new user
+	}
+	for _, policyName := range policyNames {
+		if err := s.credentialManager.DeleteUserInlinePolicy(ctx, username, policyName); err != nil {
+			return fmt.Errorf("remove inline policy %s from the old name: %w", policyName, err)
+		}
+	}
+	return nil
 }
 
 func (s *IamGrpcServer) DeleteUser(ctx context.Context, req *iam_pb.DeleteUserRequest) (*iam_pb.DeleteUserResponse, error) {
@@ -270,80 +396,21 @@ func (s *IamGrpcServer) DeleteUser(ctx context.Context, req *iam_pb.DeleteUserRe
 		return nil, status.Errorf(codes.FailedPrecondition, "credential manager is not configured")
 	}
 
-	err := s.deleteUserAndReferences(ctx, req.Username)
+	s.groupMu.Lock()
+	defer s.groupMu.Unlock()
+	err := s.credentialManager.DeleteUser(ctx, req.Username)
 	if err != nil {
 		if err == credential.ErrUserNotFound {
 			return nil, status.Errorf(codes.NotFound, "user %s not found", req.Username)
+		}
+		if errors.Is(err, credential.ErrUserHasServiceAccounts) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error()) // the grpc store reads the message
 		}
 		glog.Errorf("Failed to delete user %s: %v", req.Username, err)
 		return nil, status.Errorf(codes.Internal, "failed to delete user: %v", err)
 	}
 
 	return &iam_pb.DeleteUserResponse{}, nil
-}
-
-// deleteUserAndReferences deletes a user, then its group memberships and inline policies. These
-// are stored apart from the user record, and a new user with the same name would inherit them.
-// The record goes first: a user that lost its policies but not its record would also have lost
-// their Deny statements. If the cleanup fails, a retry finds no record and finishes the cleanup.
-// A static identity stays active under its name, so it keeps them.
-func (s *IamGrpcServer) deleteUserAndReferences(ctx context.Context, username string) error {
-	s.groupMu.Lock()
-	defer s.groupMu.Unlock()
-	deleteErr := s.credentialManager.DeleteUser(ctx, username)
-	if deleteErr != nil && !errors.Is(deleteErr, credential.ErrUserNotFound) {
-		return deleteErr
-	}
-	if s.credentialManager.IsStaticIdentity(username) {
-		return deleteErr
-	}
-	removed, err := s.removeUserReferences(ctx, username)
-	if err != nil {
-		return fmt.Errorf("user %s has no record any more, delete it again before reusing the name to finish the cleanup: %w", username, err)
-	}
-	if removed {
-		return nil
-	}
-	return deleteErr
-}
-
-// removeUserReferences removes a user's group memberships and inline policies, and reports
-// whether there were any.
-func (s *IamGrpcServer) removeUserReferences(ctx context.Context, username string) (removed bool, err error) {
-	groupNames, err := s.credentialManager.ListGroups(ctx)
-	if err != nil {
-		return removed, fmt.Errorf("list groups: %w", err)
-	}
-	for _, groupName := range groupNames {
-		g, err := s.credentialManager.GetGroup(ctx, groupName)
-		if errors.Is(err, credential.ErrGroupNotFound) {
-			continue
-		}
-		if err != nil {
-			return removed, fmt.Errorf("get group %s: %w", groupName, err)
-		}
-		if !slices.Contains(g.Members, username) {
-			continue
-		}
-		updated := proto.Clone(g).(*iam_pb.Group)
-		updated.Members = slices.DeleteFunc(updated.Members, func(m string) bool { return m == username })
-		if err := s.credentialManager.UpdateGroup(ctx, updated); err != nil {
-			return removed, fmt.Errorf("remove %s from group %s: %w", username, groupName, err)
-		}
-		removed = true
-	}
-
-	policyNames, err := s.credentialManager.ListUserInlinePolicies(ctx, username)
-	if err != nil {
-		return removed, fmt.Errorf("list inline policies: %w", err)
-	}
-	for _, policyName := range policyNames {
-		if err := s.credentialManager.DeleteUserInlinePolicy(ctx, username, policyName); err != nil {
-			return removed, fmt.Errorf("remove inline policy %s: %w", policyName, err)
-		}
-		removed = true
-	}
-	return removed, nil
 }
 
 func (s *IamGrpcServer) ListUsers(ctx context.Context, req *iam_pb.ListUsersRequest) (*iam_pb.ListUsersResponse, error) {
@@ -404,6 +471,9 @@ func (s *IamGrpcServer) CreateAccessKey(ctx context.Context, req *iam_pb.CreateA
 	if err != nil {
 		if err == credential.ErrUserNotFound {
 			return nil, status.Errorf(codes.NotFound, "user %s not found", req.Username)
+		}
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
 		}
 		glog.Errorf("Failed to create access key for user %s: %v", req.Username, err)
 		return nil, status.Errorf(codes.Internal, "failed to create access key: %v", err)
@@ -503,7 +573,14 @@ func (s *IamGrpcServer) PutPolicy(ctx context.Context, req *iam_pb.PutPolicyRequ
 		return nil, status.Errorf(codes.InvalidArgument, "policy %s: %v", req.Name, err)
 	}
 
-	err = s.credentialManager.PutPolicy(ctx, req.Name, policy.PolicyDocument)
+	put := s.credentialManager.PutPolicy
+	if req.CreateOnly {
+		put = s.credentialManager.CreatePolicy
+	}
+	err = put(ctx, req.Name, policy.PolicyDocument)
+	if errors.Is(err, credential.ErrPolicyAlreadyExists) {
+		return nil, status.Errorf(codes.AlreadyExists, "policy %s already exists", req.Name)
+	}
 	if err != nil {
 		glog.Errorf("Failed to put policy %s: %v", req.Name, err)
 		return nil, err
@@ -638,6 +715,9 @@ func (s *IamGrpcServer) CreateServiceAccount(ctx context.Context, req *iam_pb.Cr
 
 	err := s.credentialManager.CreateServiceAccount(ctx, req.ServiceAccount)
 	if err != nil {
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
+		}
 		glog.Errorf("Failed to create service account %s: %v", req.ServiceAccount.Id, err)
 		return nil, status.Errorf(codes.Internal, "failed to create service account: %v", err)
 	}
@@ -660,6 +740,9 @@ func (s *IamGrpcServer) UpdateServiceAccount(ctx context.Context, req *iam_pb.Up
 
 	err := s.credentialManager.UpdateServiceAccount(ctx, req.Id, req.ServiceAccount)
 	if err != nil {
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
+		}
 		glog.Errorf("Failed to update service account %s: %v", req.Id, err)
 		return nil, status.Errorf(codes.Internal, "failed to update service account: %v", err)
 	}
