@@ -245,25 +245,23 @@ func (store *FilerEtcStore) DeletePolicy(ctx context.Context, name string) error
 		return err
 	}
 
-	deleteLegacyPolicy := false
+	// The file of all policies comes first, see ChangePolicyDetails.
 	if foundLegacy {
 		if _, exists := policiesCollection.Policies[name]; exists {
 			delete(policiesCollection.Policies, name)
-			deleteLegacyPolicy = true
+			if err := store.saveLegacyPoliciesCollection(ctx, policiesCollection); err != nil {
+				return err
+			}
 		}
 	}
 
-	if err := store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
+	return store.deletePolicyFile(ctx, name)
+}
+
+func (store *FilerEtcStore) deletePolicyFile(ctx context.Context, name string) error {
+	return store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		return filer_pb.DoRemove(ctx, client, filer.IamConfigDirectory+"/"+IamPoliciesDirectory, name+".json", false, false, false, false, nil)
-	}); err != nil {
-		return err
-	}
-
-	if deleteLegacyPolicy {
-		return store.saveLegacyPoliciesCollection(ctx, policiesCollection)
-	}
-
-	return nil
+	})
 }
 
 // GetPolicy retrieves a specific IAM policy by name from the filer

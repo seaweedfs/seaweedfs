@@ -149,9 +149,19 @@ func TestPolicyTagsWithAStoreThatDoesNotKeepThem(t *testing.T) {
 	require.Nil(t, iamErr)
 	_, iamErr = policyAction(api, "GetPolicy")
 	require.Nil(t, iamErr)
+	_, iamErr = policyAction(api, "ListPolicyTags")
+	require.Nil(t, iamErr)
 	_, iamErr = policyAction(api, "TagPolicy", "Tags.member.1.Key", "a", "Tags.member.1.Value", "b")
 	require.NotNil(t, iamErr)
 	assert.ErrorIs(t, iamErr.Error, credential.ErrPolicyDetailsNotKept)
+
+	_, iamErr = policyAction(api, "DeletePolicy")
+	require.Nil(t, iamErr)
+	for _, action := range []string{"ListPolicyTags", "TagPolicy"} {
+		_, iamErr = policyAction(api, action, "Tags.member.1.Key", "a", "Tags.member.1.Value", "b")
+		require.NotNil(t, iamErr, action)
+		assert.Equal(t, iam.ErrCodeNoSuchEntityException, iamErr.Code, action)
+	}
 }
 
 // Policies get and lose their tags under the conditions that there are for users and roles.
@@ -191,6 +201,9 @@ func TestAuthorizeIamActionForTagsOfPolicies(t *testing.T) {
 	assert.Equal(t, s3err.ErrAccessDenied, authorize("TagButNotProd", "TagPolicy", "read", "env", "prod"))
 	assert.Equal(t, s3err.ErrNone, authorize("TagButNotProd", "UntagPolicy", "read", "key", "env"))
 	assert.Equal(t, s3err.ErrAccessDenied, authorize("TagButNotProd", "UntagPolicy", "read", "key", "owner"))
+	// The tags of a new policy are for that one, also if the request names another.
+	form := url.Values{"Action": {"CreatePolicy"}, "PolicyName": {"read"}, "PolicyArn": {"arn:aws:iam::000000000000:policy/write"}, "Tags.member.1.Key": {"env"}, "Tags.member.1.Value": {"dev"}}
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(iamFormRequest(t, form), &Identity{Name: "operator", PolicyNames: []string{"NotRead"}}, "CreatePolicy", ""))
 	for policyName, want := range map[string]map[string]s3err.ErrorCode{
 		"ReadOnly": {"read": s3err.ErrNone, "write": s3err.ErrAccessDenied},
 		"NotRead":  {"read": s3err.ErrAccessDenied, "write": s3err.ErrNone},

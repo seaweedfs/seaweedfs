@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	iamutil "github.com/seaweedfs/seaweedfs/weed/iam/util"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -492,43 +492,13 @@ func (s *FilerPolicyStore) deleteLegacyPolicyFileIfPresent(ctx context.Context, 
 	return nil
 }
 
+// savePolicyFile replaces the document in the file of a policy. What else the file has stays:
+// the credential store keeps the description and the tags of the policy with it.
 func (s *FilerPolicyStore) savePolicyFile(ctx context.Context, client filer_pb.SeaweedFilerClient, fileName string, content []byte) error {
-	now := time.Now().Unix()
-	entry := &filer_pb.Entry{
-		Name:        fileName,
-		IsDirectory: false,
-		Attributes: &filer_pb.FuseAttributes{
-			Mtime:    now,
-			Crtime:   now,
-			FileMode: uint32(0600),
-			Uid:      uint32(0),
-			Gid:      uint32(0),
-			FileSize: uint64(len(content)),
-		},
-		Content: content,
-	}
-	// The credential store keeps the description and the tags of a policy with its file.
-	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: s.basePath, Name: fileName})
-	if err == nil {
-		entry.Extended = resp.Entry.Extended
-	} else if !isNotFoundPolicyStoreError(err) {
-		return err
-	}
-
-	createRequest := &filer_pb.CreateEntryRequest{
-		Directory: s.basePath,
-		Entry:     entry,
-	}
-
-	if err := filer_pb.CreateEntry(ctx, client, createRequest); err == nil {
+	return filer.ChangeEntry(ctx, client, s.basePath, fileName, func(entry *filer_pb.Entry) error {
+		filer.SetInlineContent(entry, content, util.Md5(content))
+		entry.Attributes.FileMode = uint32(0600)
 		return nil
-	} else if !isAlreadyExistsPolicyStoreError(err) {
-		return err
-	}
-
-	return filer_pb.UpdateEntry(ctx, client, &filer_pb.UpdateEntryRequest{
-		Directory: s.basePath,
-		Entry:     entry,
 	})
 }
 
@@ -537,11 +507,4 @@ func isNotFoundPolicyStoreError(err error) bool {
 		return false
 	}
 	return errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound
-}
-
-func isAlreadyExistsPolicyStoreError(err error) bool {
-	if err == nil {
-		return false
-	}
-	return status.Code(err) == codes.AlreadyExists
 }

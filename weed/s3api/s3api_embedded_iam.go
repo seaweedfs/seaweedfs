@@ -3121,10 +3121,6 @@ func iamActionResources(action, targetUserName string, form url.Values) []string
 	case "GetPolicy", "DeletePolicy", "ListEntitiesForPolicy",
 		"CreatePolicyVersion", "GetPolicyVersion", "DeletePolicyVersion", "ListPolicyVersions",
 		"TagPolicy", "UntagPolicy", "ListPolicyTags":
-		if action == "TagPolicy" && form.Get("PolicyArn") == "" { // asked for CreatePolicy with tags
-			kind, names = "policy/", []string{form.Get("PolicyName")}
-			break
-		}
 		// weed iam goes by the whole name after policy/, the S3 gateway leaves
 		// out a path before it
 		_, name, _ := strings.Cut(form.Get("PolicyArn"), ":policy/")
@@ -3213,7 +3209,13 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 	// AWS also requires iam:TagUser to create a user with tags, iam:TagRole for a role, and
 	// iam:TagPolicy for a policy.
 	if tagAction := map[string]string{"CreateUser": "TagUser", actionCreateRole: actionTagRole, "CreatePolicy": "TagPolicy"}[action]; tagAction != "" && iamRequestNamesTags(r.PostForm) {
-		if errCode := iam.AuthorizeIamAction(r, identity, tagAction, targetUserName); errCode != s3err.ErrNone {
+		tagging := r
+		if action == "CreatePolicy" {
+			// The tags are for the new policy, whatever else the request names.
+			tagging = r.Clone(r.Context())
+			tagging.PostForm.Set("PolicyArn", iamPolicyArn(r.PostForm.Get("PolicyName")))
+		}
+		if errCode := iam.AuthorizeIamAction(tagging, identity, tagAction, targetUserName); errCode != s3err.ErrNone {
 			return errCode
 		}
 	}

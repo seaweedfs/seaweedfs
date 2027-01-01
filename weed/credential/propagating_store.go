@@ -492,17 +492,11 @@ func (s *PropagatingCredentialStore) CreatePolicyWithDetails(ctx context.Context
 }
 
 func (s *PropagatingCredentialStore) GetPolicyDetails(ctx context.Context, name string) (PolicyDetails, error) {
-	if store, ok := s.CredentialStore.(PolicyDetailsStore); ok {
-		return store.GetPolicyDetails(ctx, name)
-	}
-	return PolicyDetails{}, nil
+	return getPolicyDetails(ctx, s.CredentialStore, name)
 }
 
 func (s *PropagatingCredentialStore) ChangePolicyDetails(ctx context.Context, name string, change func(details *PolicyDetails) error) error {
-	if store, ok := s.CredentialStore.(PolicyDetailsStore); ok {
-		return store.ChangePolicyDetails(ctx, name, change)
-	}
-	return ErrPolicyDetailsNotKept
+	return changePolicyDetails(ctx, s.CredentialStore, name, change)
 }
 
 func (s *PropagatingCredentialStore) UpdatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {

@@ -287,18 +287,12 @@ func (cm *CredentialManager) CreatePolicyWithDetails(ctx context.Context, name s
 // GetPolicyDetails returns the description and the tags of a policy, none if the store does not
 // keep them.
 func (cm *CredentialManager) GetPolicyDetails(ctx context.Context, name string) (PolicyDetails, error) {
-	if store, ok := cm.Store.(PolicyDetailsStore); ok {
-		return store.GetPolicyDetails(ctx, name)
-	}
-	return PolicyDetails{}, nil
+	return getPolicyDetails(ctx, cm.Store, name)
 }
 
 // ChangePolicyDetails saves what change makes of the description and the tags of a policy.
 func (cm *CredentialManager) ChangePolicyDetails(ctx context.Context, name string, change func(details *PolicyDetails) error) error {
-	if store, ok := cm.Store.(PolicyDetailsStore); ok {
-		return store.ChangePolicyDetails(ctx, name, change)
-	}
-	return ErrPolicyDetailsNotKept
+	return changePolicyDetails(ctx, cm.Store, name, change)
 }
 
 // UpdatePolicy updates an existing policy (if supported by the store)

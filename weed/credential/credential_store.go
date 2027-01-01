@@ -142,6 +142,28 @@ type PolicyManager interface {
 // ErrPolicyDetailsNotKept answers for a store that is no PolicyDetailsStore.
 var ErrPolicyDetailsNotKept = errors.New("the credential store does not keep the description and the tags of policies")
 
+// getPolicyDetails returns the details of a policy, none if the store does not keep them.
+func getPolicyDetails(ctx context.Context, store CredentialStore, name string) (PolicyDetails, error) {
+	if store, ok := store.(PolicyDetailsStore); ok {
+		return store.GetPolicyDetails(ctx, name)
+	}
+	document, err := store.GetPolicy(ctx, name)
+	if err == nil && document == nil {
+		err = ErrPolicyNotFound
+	}
+	return PolicyDetails{}, err
+}
+
+func changePolicyDetails(ctx context.Context, store CredentialStore, name string, change func(details *PolicyDetails) error) error {
+	if store, ok := store.(PolicyDetailsStore); ok {
+		return store.ChangePolicyDetails(ctx, name, change)
+	}
+	if _, err := getPolicyDetails(ctx, store, name); err != nil {
+		return err
+	}
+	return ErrPolicyDetailsNotKept
+}
+
 // PolicyDetails is what a managed policy has besides its document.
 type PolicyDetails struct {
 	Description string            `json:"description,omitempty"`

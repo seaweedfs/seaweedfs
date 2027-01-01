@@ -140,3 +140,48 @@ func TestPolicyDetailsNextToChangesOfAnotherServer(t *testing.T) {
 		})
 	}
 }
+
+// A policy in the file of all policies is deleted while it gets its first tag. Whichever comes
+// first, it is gone after that.
+func TestPolicyDetailsNextToTheDeletionFromTheOldFile(t *testing.T) {
+	ctx := context.Background()
+	tag := func(store *FilerEtcStore) error { return store.ChangePolicyDetails(ctx, "old", addTag("a")) }
+	remove := func(store *FilerEtcStore) error { return store.DeletePolicy(ctx, "old") }
+	for _, tt := range []struct {
+		name         string
+		first, other func(store *FilerEtcStore) error
+		hook         func(server *policyTestFilerServer, run func(string, string) error) // where other runs inside first
+	}{
+		{"deleted before the new file is written", tag, remove, func(server *policyTestFilerServer, run func(string, string) error) { server.beforeCreate = run }},
+		{"tagged before the old file is written", remove, tag, func(server *policyTestFilerServer, run func(string, string) error) { server.beforeUpdate = run }},
+		{"tagged after the old file is written", remove, tag, func(server *policyTestFilerServer, run func(string, string) error) { server.beforeDelete = run }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store, server := newPolicyTestStoreWithServer(t)
+			another := &FilerEtcStore{filerAddressFunc: store.filerAddressFunc, grpcDialOption: store.grpcDialOption}
+			policies := newPoliciesCollection()
+			policies.Policies["old"] = testPolicyDocument("s3:GetObject", "arn:aws:s3:::b/*")
+			policies.Policies["other"] = policies.Policies["old"]
+			require.NoError(t, store.saveLegacyPoliciesCollection(ctx, policies))
+			var ran atomic.Bool
+			server.mu.Lock()
+			tt.hook(server, func(string, string) error {
+				if ran.CompareAndSwap(false, true) {
+					if err := tt.other(another); err != nil {
+						assert.ErrorIs(t, err, credential.ErrPolicyNotFound)
+					}
+				}
+				return nil
+			})
+			server.mu.Unlock()
+
+			if err := tt.first(store); err != nil {
+				assert.ErrorIs(t, err, credential.ErrPolicyNotFound)
+			}
+			assert.True(t, ran.Load())
+			names, err := store.ListPolicyNames(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"other"}, names)
+		})
+	}
+}
