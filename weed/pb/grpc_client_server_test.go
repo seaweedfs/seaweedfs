@@ -121,7 +121,7 @@ func TestShouldInvalidateConnection_ResourceExhaustedIsPerRequest(t *testing.T) 
 
 func TestShouldInvalidateConnection_PeerAnswerNamingTransportKeepsChannel(t *testing.T) {
 	for _, code := range []codes.Code{codes.InvalidArgument, codes.NotFound, codes.AlreadyExists,
-		codes.FailedPrecondition, codes.OutOfRange, codes.DataLoss} {
+		codes.FailedPrecondition, codes.OutOfRange, codes.DataLoss, codes.Aborted} {
 		answer := status.Error(code, "invalid path /transport/dns: connection refused")
 		if shouldInvalidateConnection(context.Background(), connectivity.Idle, answer) {
 			t.Errorf("%v answer from the peer must not invalidate the shared connection", code)

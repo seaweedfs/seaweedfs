@@ -614,7 +614,7 @@ func shouldInvalidateConnection(ctx context.Context, state connectivity.State, e
 			// carries details is the peer answering over a working channel,
 			// e.g. a master follower turning down an assign.
 			return len(s.Proto().GetDetails()) == 0
-		case codes.Aborted, codes.Internal:
+		case codes.Internal:
 			return true
 		case codes.ResourceExhausted:
 			// Server-side backpressure on a healthy channel (e.g. the master's
@@ -624,7 +624,7 @@ func shouldInvalidateConnection(ctx context.Context, state connectivity.State, e
 			// the caller retry.
 			return false
 		case codes.InvalidArgument, codes.NotFound, codes.AlreadyExists,
-			codes.FailedPrecondition, codes.OutOfRange, codes.DataLoss:
+			codes.FailedPrecondition, codes.OutOfRange, codes.DataLoss, codes.Aborted:
 			// gRPC never raises these itself, so the peer answered. Its
 			// message can name a path such as /transport, which must not
 			// reach the string matching below.
