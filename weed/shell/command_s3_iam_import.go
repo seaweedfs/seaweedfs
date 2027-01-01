@@ -115,8 +115,8 @@ func (c *commandS3IAMImport) Do(args []string, commandEnv *CommandEnv, writer io
 	var skipped []string
 	err = commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
 		resp, err := client.GetConfiguration(ctx, &iam_pb.GetConfigurationRequest{})
-		for _, identity := range resp.GetConfiguration().GetIdentities() {
-			if identity.IsStatic && slices.ContainsFunc(config.Identities, func(i *iam_pb.Identity) bool { return i.Name == identity.Name }) {
+		for _, identity := range config.Identities {
+			if slices.ContainsFunc(resp.GetConfiguration().GetIdentities(), func(i *iam_pb.Identity) bool { return i.IsStatic && i.Name == identity.Name }) {
 				skipped = append(skipped, identity.Name)
 			}
 		}

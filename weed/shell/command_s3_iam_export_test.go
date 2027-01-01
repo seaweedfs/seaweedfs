@@ -88,7 +88,7 @@ func TestS3IamExportAndImportCarryPolicies(t *testing.T) {
 func TestS3IamImportNamesTheUsersOfTheConfigFile(t *testing.T) {
 	backup := filepath.Join(t.TempDir(), "backup.json")
 	source := newUserDeleteTestCommandEnv(t, &iamBackupTestServer{users: []string{"alice", "root"}, static: []string{"admin"}})
-	restored := &iamBackupTestServer{static: []string{"root", "other"}}
+	restored := &iamBackupTestServer{static: []string{"root", "root", "other"}}
 
 	var output bytes.Buffer
 	require.NoError(t, (&commandS3IAMExport{}).Do([]string{"-file", backup}, source, &output))
