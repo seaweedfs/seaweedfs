@@ -591,18 +591,31 @@ func TestSyncLeavesAnObjectThatIsAVersion(t *testing.T) {
 
 func TestRemoteCacheDryRunSkipsAnObjectThatIsAVersion(t *testing.T) {
 	const versionId = "6761c63812bd9b64704acf08a3ba5800"
-	fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{
-		"/buckets/b":                           {IsDirectory: true},
-		"/buckets/b/k.versions":                {IsDirectory: true},
-		"/buckets/b/k.versions/v_" + versionId: {Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(versionId)}},
-	}, map[string]string{"/k": "v2", "/other": "v2"})
-	var out strings.Builder
-	require.NoError(t, (&commandRemoteCache{}).doComprehensiveSync(newFsDuTestCommandEnv(t, fake), &out, "/buckets/b", loc, "/buckets/b", conf, true, false, 1, 0, 0, true, newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError))))
-	require.Contains(t, out.String(), "SKIP (has versions): /buckets/b/k\n")
-	require.NotContains(t, out.String(), "UPDATE: /buckets/b/k\n")
-	require.NotContains(t, out.String(), "CACHE: /buckets/b/k\n")
-	require.Contains(t, out.String(), "UPDATE: /buckets/b/other\n")
-	require.Contains(t, out.String(), "CACHE: /buckets/b/other\n")
+	for latest, extended := range map[string]map[string][]byte{
+		"a version":        {s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + versionId)},
+		"the null version": {s3_constants.ExtNullVersionIsLatestKey: []byte("true")},
+	} {
+		for _, dir := range []util.FullPath{"/buckets/b", "/buckets/b/k"} {
+			t.Run(latest+" "+string(dir), func(t *testing.T) {
+				fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{
+					"/buckets/b":                           {IsDirectory: true},
+					"/buckets/b/k.versions":                {IsDirectory: true, Extended: extended},
+					"/buckets/b/k.versions/v_" + versionId: {Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(versionId)}},
+				}, map[string]string{"/k": "v2", "/other": "v2"})
+				var out strings.Builder
+				require.NoError(t, (&commandRemoteCache{}).doComprehensiveSync(newFsDuTestCommandEnv(t, fake), &out, "/buckets/b", loc, dir, conf, true, false, 1, 0, 0, true, newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError))))
+				require.Contains(t, out.String(), "SKIP (has versions): /buckets/b/k\n")
+				require.NotContains(t, out.String(), "UPDATE: /buckets/b/k\n")
+				require.NotContains(t, out.String(), "CACHE: /buckets/b/k\n")
+				if dir == "/buckets/b" {
+					require.Contains(t, out.String(), "UPDATE: /buckets/b/other\n")
+					require.Contains(t, out.String(), "CACHE: /buckets/b/other\n")
+				} else {
+					require.Empty(t, fake.lists, "a listing can write to the filer")
+				}
+			})
+		}
+	}
 }
 
 // What is written to the mount and uploaded, or deleted in both places, while a
