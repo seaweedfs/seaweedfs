@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,6 +44,9 @@ func TestBucketTables(t *testing.T, store filer.FilerStore, db *sql.DB) {
 		require.ErrorIs(t, err, filer_pb.ErrNotFound)
 		require.Empty(t, names(ctx, bucket))
 		require.Empty(t, names(ctx, bucket.Child("dir")))
+	}
+	deleteMissing := func(ctx context.Context, bucket util.FullPath) {
+		t.Helper()
 		require.NoError(t, store.DeleteEntry(ctx, bucket.Child("a")))
 		require.NoError(t, store.DeleteFolderChildren(ctx, bucket.Child("dir")))
 		require.NoError(t, store.DeleteFolderChildren(ctx, bucket))
@@ -64,8 +68,12 @@ func TestBucketTables(t *testing.T, store filer.FilerStore, db *sql.DB) {
 
 	t.Run("reads make no table", func(t *testing.T) {
 		readMissing(ctx, "/buckets/unknown")
+		require.False(t, hasTable("unknown")) // a delete of the bucket would drop it
+		deleteMissing(ctx, "/buckets/unknown")
 		txCtx := begin()
+		defer store.RollbackTransaction(txCtx)
 		readMissing(txCtx, "/buckets/unknown")
+		deleteMissing(txCtx, "/buckets/unknown")
 		insert(txCtx, "/other") // the transaction goes on
 		require.NoError(t, store.CommitTransaction(txCtx))
 		require.False(t, hasTable("unknown"))
@@ -79,6 +87,7 @@ func TestBucketTables(t *testing.T, store filer.FilerStore, db *sql.DB) {
 			go func() {
 				defer close(done)
 				txCtx := begin()
+				defer store.RollbackTransaction(txCtx)
 				insert(txCtx, "/buckets/firstwrite/a")
 				insert(txCtx, "/buckets/firstwrite/b")
 				require.Equal(t, []string{"a", "b"}, names(txCtx, "/buckets/firstwrite"))
@@ -89,9 +98,23 @@ func TestBucketTables(t *testing.T, store filer.FilerStore, db *sql.DB) {
 				}
 			}()
 			wait(done)
+			// The bucket has no directory entry to find it by. A scan declines
+			// to take the only connection.
+			db.SetMaxOpenConns(2)
+			var scanned []util.FullPath
+			err := store.(filer.EntryScanner).ScanEntries(ctx, "/", func(_ context.Context, entry *filer.Entry) error {
+				if strings.HasPrefix(string(entry.FullPath), "/buckets/firstwrite/") {
+					scanned = append(scanned, entry.FullPath)
+				}
+				return nil
+			})
+			db.SetMaxOpenConns(1)
+			require.NoError(t, err)
 			if commits {
+				require.Len(t, scanned, 2)
 				require.Equal(t, []string{"a", "b"}, names(ctx, "/buckets/firstwrite"))
 			} else {
+				require.Empty(t, scanned)
 				require.Empty(t, names(ctx, "/buckets/firstwrite"))
 			}
 		}
@@ -106,6 +129,7 @@ func TestBucketTables(t *testing.T, store filer.FilerStore, db *sql.DB) {
 			go func() {
 				defer close(done)
 				txCtx := begin()
+				defer store.RollbackTransaction(txCtx)
 				require.Equal(t, []string{"a"}, names(txCtx, "/buckets/emptied"))
 				require.NoError(t, store.DeleteFolderChildren(txCtx, "/buckets/emptied"))
 				require.Empty(t, names(txCtx, "/buckets/emptied"))
@@ -137,6 +161,7 @@ func TestBucketTables(t *testing.T, store filer.FilerStore, db *sql.DB) {
 	} {
 		t.Run("transaction during "+name, func(t *testing.T) {
 			txCtx := begin()
+			defer store.RollbackTransaction(txCtx)
 			waited := db.Stats().WaitCount
 			changed := make(chan struct{})
 			go func() { defer close(changed); change() }()

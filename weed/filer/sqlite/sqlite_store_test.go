@@ -219,5 +219,8 @@ func TestBucketTables(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Shutdown()
+	if _, err := store.DB.Exec("PRAGMA journal_mode=WAL"); err != nil { // for its scan
+		t.Fatal(err)
+	}
 	store_test.TestBucketTables(t, store, store.DB)
 }

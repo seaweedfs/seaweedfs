@@ -209,6 +209,10 @@ func (t *conflictRefusingTx) mark(err error, isConflict func(err error) bool) er
 	return fmt.Errorf("%w: %w", filer.ErrTransactionConflict, err)
 }
 
+// txTablesKey marks the context of a transaction, holding the buckets whose
+// tables it found or made, in a *sync.Map.
+type txTablesKey struct{}
+
 func (store *AbstractSqlStore) BeginTransaction(ctx context.Context) (context.Context, error) {
 	refusing := store.RefusesConflictsOnRequest() && filer.ConflictsRefused(ctx)
 	isolation := sql.LevelReadCommitted
@@ -221,6 +225,9 @@ func (store *AbstractSqlStore) BeginTransaction(ctx context.Context) (context.Co
 	})
 	if err != nil {
 		return ctx, err
+	}
+	if store.SupportBucketTable {
+		ctx = context.WithValue(ctx, txTablesKey{}, &sync.Map{})
 	}
 	if !refusing {
 		return context.WithValue(ctx, "tx", tx), nil
@@ -235,10 +242,18 @@ func (store *AbstractSqlStore) BeginTransaction(ctx context.Context) (context.Co
 }
 func (store *AbstractSqlStore) CommitTransaction(ctx context.Context) error {
 	if tx, ok := ctx.Value("tx").(*sql.Tx); ok {
+		err := tx.Commit()
 		if refusing, ok := ctx.Value(conflictRefusingTxKey{}).(*conflictRefusingTx); ok {
-			return refusing.mark(tx.Commit(), store.ConflictErrorCallback)
+			err = refusing.mark(err, store.ConflictErrorCallback)
 		}
-		return tx.Commit()
+		if tables, ok := ctx.Value(txTablesKey{}).(*sync.Map); ok && err == nil {
+			tables.Range(func(bucket, _ any) bool {
+				// If this fails, the next use of the bucket looks for it again.
+				store.findTable(context.WithoutCancel(ctx), bucket.(string), false)
+				return true
+			})
+		}
+		return err
 	}
 	return nil
 }
@@ -374,12 +389,20 @@ func (store *AbstractSqlStore) getTxOrDB(ctx context.Context, fullpath util.Full
 	}
 	if ctx.Value("tx") != nil {
 		err = store.findTableInTransaction(ctx, txOrDB, bucket, isWrite)
+		if tables, ok := ctx.Value(txTablesKey{}).(*sync.Map); ok && err == nil {
+			tables.Store(bucket, true)
+		}
 		return
 	}
+	err = store.findTable(ctx, bucket, isWrite)
+	return
+}
 
+// findTable remembers the table of a bucket, which a write makes if need be.
+func (store *AbstractSqlStore) findTable(ctx context.Context, bucket string, isWrite bool) (err error) {
 	defer store.lockTable(bucket)()
 	if store.hasTable(bucket) {
-		return
+		return nil
 	}
 	if isWrite {
 		err = store.CreateTable(ctx, bucket)
@@ -389,12 +412,12 @@ func (store *AbstractSqlStore) getTxOrDB(ctx context.Context, fullpath util.Full
 	if err == nil {
 		store.rememberTable(bucket)
 	}
-	return
+	return err
 }
 
 // findTableInTransaction waits neither for the connections of the transactions
-// nor for a holder of lockTable. It remembers no table, as it may have made it
-// in a transaction that is rolled back.
+// nor for a holder of lockTable. The commit has the table remembered, as a
+// rollback can take it away again.
 func (store *AbstractSqlStore) findTableInTransaction(ctx context.Context, tx TxOrDB, bucket string, isWrite bool) error {
 	const savepoint = "seaweed_bucket_table"
 	// PostgreSQL ends a transaction at a query for a table that is not there.
