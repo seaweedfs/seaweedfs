@@ -34,10 +34,11 @@ func DecryptContent(filer KeyFiler, content []byte, entry *filer_pb.Entry) ([]by
 	if err == nil || errors.Is(err, s3_sse.ErrSSECNotDecryptable) {
 		return plain, err
 	}
-	if err := InitializeSSEForReplication(keyFilerClient{filer}); err != nil {
-		return nil, err
+	initErr := InitializeSSEForReplication(keyFilerClient{filer})
+	if plain, err = s3_sse.MaybeDecryptContent(content, entry); err != nil {
+		return nil, errors.Join(initErr, err)
 	}
-	return s3_sse.MaybeDecryptContent(content, entry)
+	return plain, nil
 }
 
 // keyFilerClient is a KeyFiler for the key manager, which reads no chunks.

@@ -22,19 +22,17 @@ var sseInitMu sync.Mutex
 //
 // Safe to call multiple times; a key or a KMS that is there already, such as
 // that of an S3 gateway in the same process, is kept. Failed attempts do not
-// prevent future retries.
-func InitializeSSEForReplication(filerSource filer_pb.FilerClient) error {
+// prevent future retries, and a failed SSE-S3 key does not keep the KMS away.
+func InitializeSSEForReplication(filerSource filer_pb.FilerClient) (err error) {
 	sseInitMu.Lock()
 	defer sseInitMu.Unlock()
 
 	// Initialize SSE-S3 key manager from filer
 	if km := s3_sse.GetSSES3KeyManager(); !km.IsConfigured() {
-		if err := km.InitializeForReading(filerSource); err != nil {
-			return err
-		}
+		err = km.InitializeForReading(filerSource)
 	}
 	if kms.GetGlobalKMS() != nil {
-		return nil
+		return err
 	}
 
 	// Attempt KMS initialization from Viper config.
@@ -42,10 +40,10 @@ func InitializeSSEForReplication(filerSource filer_pb.FilerClient) error {
 	// replication commands don't load directly. Support loading from
 	// security.toml [kms] section or WEED_KMS_* environment variables.
 	loader := kms.NewConfigLoader(util.GetViper())
-	if err := loader.LoadConfigurations(); err != nil {
-		glog.Warningf("KMS initialization from config failed: %v (SSE-KMS decryption will not be available)", err)
+	if kmsErr := loader.LoadConfigurations(); kmsErr != nil {
+		glog.Warningf("KMS initialization from config failed: %v (SSE-KMS decryption will not be available)", kmsErr)
 	} else if kms.GetGlobalKMS() != nil {
 		glog.V(0).Infof("KMS initialized for replication")
 	}
-	return nil
+	return err
 }

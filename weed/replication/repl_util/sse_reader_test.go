@@ -103,7 +103,8 @@ func TestDecryptContentRetriesTheKMS(t *testing.T) {
 	v.Set("kms", map[string]interface{}{"default_provider": "p", "providers": map[string]interface{}{"p": map[string]interface{}{"type": "down-at-first"}}})
 	t.Cleanup(func() { v.Set("kms", nil) })
 
-	fs := startWithoutKeys(t, hex.EncodeToString(ssetest.Random(t, 32)))
+	// Nor does it need the SSE-S3 key, which cannot be read here.
+	fs := startWithoutKeys(t, "no key")
 	_, err := DecryptContent(fs, upload.ciphertext, entry)
 	require.Error(t, err)
 	down = false
