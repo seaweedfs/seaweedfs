@@ -299,7 +299,8 @@ func TestAppendIsSentAgainUntilTheRetryTimeLimit(t *testing.T) {
 			}
 
 			// The limit ends the attempts. It does not cut one short.
-			util.RetryTotalTime = time.Millisecond
+			util.RetryTotalTime, metadataFlushTimeout = time.Millisecond, flushTimeout
+			defer func() { metadataFlushTimeout = 50 * time.Millisecond }()
 			wfs, fh, fake = newResendFlush(t)
 			fake.dropReplies = 1 << 20
 			if got := flush(wfs, fh); got != fuse.EIO {
