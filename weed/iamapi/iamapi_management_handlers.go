@@ -1666,10 +1666,6 @@ func deleteGroupInlinePolicies(ctx context.Context, cm *credential.CredentialMan
 }
 
 func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
-	// Lock to prevent concurrent read-modify-write race conditions
-	policyLock.Lock()
-	defer policyLock.Unlock()
-
 	r, reqID := request_id.Ensure(r)
 	// A change takes several writes. It is completed also when the client is gone.
 	r = r.WithContext(context.WithoutCancel(r.Context()))
@@ -1678,6 +1674,16 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 		return
 	}
+
+	// Sent after the lock is released: a client can take its time to read the response.
+	held := &heldResponse{ResponseWriter: w}
+	defer held.send()
+	w = held
+
+	// Lock to prevent concurrent read-modify-write race conditions
+	policyLock.Lock()
+	defer policyLock.Unlock()
+
 	values := r.PostForm
 	s3cfg := &iam_pb.S3ApiConfiguration{}
 	if err := iama.s3ApiConfig.GetS3ApiConfiguration(s3cfg); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {

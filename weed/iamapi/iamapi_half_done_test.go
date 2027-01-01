@@ -182,3 +182,54 @@ func TestIamApiDeleteUserThatFailsLeavesNoActions(t *testing.T) {
 		})
 	}
 }
+
+// unlockedWriter fails the test if a response is written with policyLock held.
+type unlockedWriter struct {
+	*httptest.ResponseRecorder
+	t *testing.T
+}
+
+func (w *unlockedWriter) check() {
+	if !policyLock.TryLock() {
+		w.t.Error("policyLock is held while the response is written")
+		return
+	}
+	policyLock.Unlock()
+}
+
+func (w *unlockedWriter) WriteHeader(status int) {
+	w.check()
+	w.ResponseRecorder.WriteHeader(status)
+}
+
+func (w *unlockedWriter) Write(b []byte) (int, error) {
+	w.check()
+	return w.ResponseRecorder.Write(b)
+}
+
+func (w *unlockedWriter) Flush() {
+	w.check()
+	w.ResponseRecorder.Flush()
+}
+
+func TestIamApiResponseIsWrittenWithoutTheLock(t *testing.T) {
+	srv, _ := iamApiServerWithUserPolicy(t)
+	for action, want := range map[string]struct {
+		code int
+		body string
+	}{
+		"ListUsers":       {http.StatusOK, "<UserName>alice</UserName>"},
+		"UpdateAccessKey": {http.StatusBadRequest, "<Code>InvalidInput</Code>"},
+		"GetUserPolicy":   {http.StatusNotFound, "<Code>NoSuchEntity</Code>"},
+		"NoSuchAction":    {http.StatusNotFound, "<Code>InvalidAction</Code>"},
+	} {
+		form := url.Values{"Action": {action}, "UserName": {"alice"}, "PolicyName": {"q"}}
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := &unlockedWriter{httptest.NewRecorder(), t}
+		srv.DoActions(w, req)
+		require.Equal(t, want.code, w.Code, action)
+		require.Contains(t, w.Body.String(), want.body)
+		require.NotEmpty(t, w.Result().Header.Get("Content-Length"))
+	}
+}
