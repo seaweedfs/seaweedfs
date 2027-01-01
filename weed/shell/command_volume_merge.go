@@ -15,6 +15,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/operation/volume_move"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
@@ -57,7 +58,7 @@ This command:
 	3) merges replicas in append timestamp order, skipping duplicates
 	4) verifies the merged copy is not short before touching the replicas
 	5) replaces the original replicas with the merged volume
-	6) restores writable state if it was writable before
+	6) restores writable state if it was writable before, or the read-only mark set with volume.mark
 
 A version 1 volume is refused, since its records have no timestamps.
 A version 2 volume is refused if it holds deletes or empty files, since those
@@ -107,6 +108,17 @@ func (c *commandVolumeMerge) Do(args []string, commandEnv *CommandEnv, writer io
 		if needle.Version(replica.info.Version) == needle.Version1 {
 			return fmt.Errorf("volume %d on %s is version 1, whose records have no timestamps to merge by", volumeId, replica.location.dataNode.Id)
 		}
+	}
+
+	// the merged copy replaces the files that the read-only marks are saved in
+	saved := make([]*volume_server_pb.VolumeInfo, len(replicas))
+	for i, replica := range replicas {
+		server := pb.NewServerAddressFromDataNode(replica.location.dataNode)
+		status, statusErr := volume_move.NewMover(commandEnv.option.GrpcDialOption).ReadVolumeFileStatus(context.Background(), volumeId, server)
+		if statusErr != nil {
+			return fmt.Errorf("read volume %d status on %s: %w", volumeId, server, statusErr)
+		}
+		saved[i] = status.GetVolumeInfo()
 	}
 
 	volumeInfo := replicas[0].info
@@ -191,10 +203,23 @@ func (c *commandVolumeMerge) Do(args []string, commandEnv *CommandEnv, writer io
 	// replica is rebuilt from it so a mid-loop failure can still be finished.
 	cleanupTarget = false
 
+	// A re-run no longer finds these marks: name them whatever else fails.
+	var leftWritable []error
+	defer func() {
+		err = errors.Join(append([]error{err}, leftWritable...)...)
+	}()
 	for i, replica := range replicas {
 		sourceServer := pb.NewServerAddressFromDataNode(replica.location.dataNode)
 		if _, err = copyVolume(context.Background(), commandEnv.option.GrpcDialOption, writer, volumeId, targetServer, sourceServer, "", 0, false); err != nil {
+			if saved[i].GetReadOnly() {
+				leftWritable = append(leftWritable, fmt.Errorf("volume %d was marked read-only on %s, mark it again once it is rebuilt", volumeId, replica.location.dataNode.Id))
+			}
 			return fmt.Errorf("rebuild replica %d/%d on %s from merged volume %d: %w; merged copy kept on %s, re-run to finish", i+1, len(replicas), sourceServer, volumeId, err, targetServer)
+		}
+		if saved[i].GetReadOnly() {
+			if markErr := markVolumeState(context.Background(), commandEnv.option.GrpcDialOption, volumeId, sourceServer, false, saved[i].GetReadOnlyCanDelete(), true); markErr != nil {
+				leftWritable = append(leftWritable, fmt.Errorf("volume %d was read-only on %s and is not marked so again: %w", volumeId, replica.location.dataNode.Id, markErr))
+			}
 		}
 	}
 
