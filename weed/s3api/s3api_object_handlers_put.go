@@ -2885,8 +2885,40 @@ func hasExplicitRetention(r *http.Request) bool {
 // extractObjectLockMetadataFromRequest extracts object lock headers from PUT requests
 // and applies bucket default retention if no explicit retention is provided
 func (s3a *S3ApiServer) extractObjectLockMetadataFromRequest(r *http.Request, entry *filer_pb.Entry) error {
-	if err := extractExplicitObjectLockMetadata(r, entry); err != nil {
-		return err
+	if entry.Extended == nil {
+		entry.Extended = make(map[string][]byte)
+	}
+
+	// Extract explicit object lock mode (GOVERNANCE or COMPLIANCE)
+	explicitMode := r.Header.Get(s3_constants.AmzObjectLockMode)
+	if explicitMode != "" {
+		entry.Extended[s3_constants.ExtObjectLockModeKey] = []byte(explicitMode)
+		glog.V(2).Infof("extractObjectLockMetadataFromRequest: storing explicit object lock mode: %s", explicitMode)
+	}
+
+	// Extract explicit retention until date
+	explicitRetainUntilDate := r.Header.Get(s3_constants.AmzObjectLockRetainUntilDate)
+	if explicitRetainUntilDate != "" {
+		// Parse the ISO8601 date and convert to Unix timestamp for storage
+		parsedTime, err := time.Parse(time.RFC3339, explicitRetainUntilDate)
+		if err != nil {
+			glog.Errorf("extractObjectLockMetadataFromRequest: failed to parse retention until date, expected format: %s, error: %v", time.RFC3339, err)
+			return ErrInvalidRetentionDateFormat
+		}
+		entry.Extended[s3_constants.ExtRetentionUntilDateKey] = []byte(strconv.FormatInt(parsedTime.Unix(), 10))
+		glog.V(2).Infof("extractObjectLockMetadataFromRequest: storing explicit retention until date (timestamp: %d)", parsedTime.Unix())
+	}
+
+	// Extract legal hold status
+	if legalHold := r.Header.Get(s3_constants.AmzObjectLockLegalHold); legalHold != "" {
+		// Store S3 standard "ON"/"OFF" values directly
+		if legalHold == s3_constants.LegalHoldOn || legalHold == s3_constants.LegalHoldOff {
+			entry.Extended[s3_constants.ExtLegalHoldKey] = []byte(legalHold)
+			glog.V(2).Infof("extractObjectLockMetadataFromRequest: storing legal hold: %s", legalHold)
+		} else {
+			glog.Errorf("extractObjectLockMetadataFromRequest: unexpected legal hold value provided, expected 'ON' or 'OFF'")
+			return ErrInvalidLegalHoldStatus
+		}
 	}
 
 	// Apply bucket default retention if no explicit retention was provided
@@ -2896,48 +2928,6 @@ func (s3a *S3ApiServer) extractObjectLockMetadataFromRequest(r *http.Request, en
 		if err := s3a.applyBucketDefaultRetention(bucket, entry); err != nil {
 			glog.V(2).Infof("extractObjectLockMetadataFromRequest: skipping bucket default retention for %s: %v", bucket, err)
 			// Don't fail the upload if default retention can't be applied - this matches AWS behavior
-		}
-	}
-
-	return nil
-}
-
-// extractExplicitObjectLockMetadata stores the object lock headers of the
-// request, without the bucket's default.
-func extractExplicitObjectLockMetadata(r *http.Request, entry *filer_pb.Entry) error {
-	if entry.Extended == nil {
-		entry.Extended = make(map[string][]byte)
-	}
-
-	// Extract explicit object lock mode (GOVERNANCE or COMPLIANCE)
-	explicitMode := r.Header.Get(s3_constants.AmzObjectLockMode)
-	if explicitMode != "" {
-		entry.Extended[s3_constants.ExtObjectLockModeKey] = []byte(explicitMode)
-		glog.V(2).Infof("extractExplicitObjectLockMetadata: storing explicit object lock mode: %s", explicitMode)
-	}
-
-	// Extract explicit retention until date
-	explicitRetainUntilDate := r.Header.Get(s3_constants.AmzObjectLockRetainUntilDate)
-	if explicitRetainUntilDate != "" {
-		// Parse the ISO8601 date and convert to Unix timestamp for storage
-		parsedTime, err := time.Parse(time.RFC3339, explicitRetainUntilDate)
-		if err != nil {
-			glog.Errorf("extractExplicitObjectLockMetadata: failed to parse retention until date, expected format: %s, error: %v", time.RFC3339, err)
-			return ErrInvalidRetentionDateFormat
-		}
-		entry.Extended[s3_constants.ExtRetentionUntilDateKey] = []byte(strconv.FormatInt(parsedTime.Unix(), 10))
-		glog.V(2).Infof("extractExplicitObjectLockMetadata: storing explicit retention until date (timestamp: %d)", parsedTime.Unix())
-	}
-
-	// Extract legal hold status
-	if legalHold := r.Header.Get(s3_constants.AmzObjectLockLegalHold); legalHold != "" {
-		// Store S3 standard "ON"/"OFF" values directly
-		if legalHold == s3_constants.LegalHoldOn || legalHold == s3_constants.LegalHoldOff {
-			entry.Extended[s3_constants.ExtLegalHoldKey] = []byte(legalHold)
-			glog.V(2).Infof("extractExplicitObjectLockMetadata: storing legal hold: %s", legalHold)
-		} else {
-			glog.Errorf("extractExplicitObjectLockMetadata: unexpected legal hold value provided, expected 'ON' or 'OFF'")
-			return ErrInvalidLegalHoldStatus
 		}
 	}
 

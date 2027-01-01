@@ -48,14 +48,15 @@ func requireDefaultRetention(t *testing.T, entry *filer_pb.Entry, since time.Tim
 	require.LessOrEqual(t, until, time.Now().AddDate(0, 0, days).Unix())
 }
 
-// An upload keeps the retention that it names, and not the bucket's default,
-// whose period would start with the upload instead of the object.
-func TestCreateMultipartUploadKeepsOnlyNamedRetention(t *testing.T) {
+// An upload tells the retention that it names from the bucket's default, which its
+// completion decides again and only an older gateway takes as it is.
+func TestCreateMultipartUploadMarksDefaultRetention(t *testing.T) {
 	for _, mode := range []string{"", s3_constants.RetentionModeGovernance} {
 		f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
 		s3a := newCompleteTestServer(t, f)
 		setDefaultRetention(s3a, "b", 30)
 
+		start := time.Now()
 		r := httptest.NewRequest(http.MethodPost, "/b/a.bin?uploads", nil)
 		if mode != "" {
 			r.Header.Set(s3_constants.AmzObjectLockMode, mode)
@@ -68,8 +69,12 @@ func TestCreateMultipartUploadKeepsOnlyNamedRetention(t *testing.T) {
 
 		upload := f.entries[s3a.genUploadsFolder("b")][*out.UploadId]
 		require.NotNil(t, upload)
-		require.Equal(t, mode, string(upload.Extended[s3_constants.ExtObjectLockModeKey]))
-		require.Equal(t, mode != "", len(upload.Extended[s3_constants.ExtRetentionUntilDateKey]) > 0)
+		if mode == "" {
+			requireDefaultRetention(t, upload, start, 30)
+		} else {
+			require.Equal(t, mode, string(upload.Extended[s3_constants.ExtObjectLockModeKey]))
+		}
+		require.Equal(t, mode == "", len(upload.Extended[s3_constants.ExtMultipartDefaultRetention]) > 0)
 		require.Equal(t, s3_constants.LegalHoldOn, string(upload.Extended[s3_constants.ExtLegalHoldKey]))
 	}
 }
@@ -78,10 +83,13 @@ func TestCompleteMultipartUploadAppliesDefaultRetention(t *testing.T) {
 	for _, tt := range []struct {
 		name  string
 		named map[string]string
+		began int // days of the default when the upload was created
 		days  int
 	}{
 		{name: "default set after the upload was created", days: 30},
 		{name: "no default"},
+		{name: "default changed since", began: 10, days: 30},
+		{name: "default removed since", began: 10},
 		{name: "legal hold only", days: 30, named: map[string]string{s3_constants.ExtLegalHoldKey: s3_constants.LegalHoldOn}},
 		{name: "named retention", days: 30, named: map[string]string{
 			s3_constants.ExtObjectLockModeKey:     s3_constants.RetentionModeGovernance,
@@ -93,6 +101,12 @@ func TestCompleteMultipartUploadAppliesDefaultRetention(t *testing.T) {
 			s3a := newCompleteTestServer(t, f)
 			for key, value := range tt.named {
 				f.entries[s3a.genUploadsFolder("b")]["u1"].Extended[key] = []byte(value)
+			}
+			if tt.began > 0 {
+				upload := f.entries[s3a.genUploadsFolder("b")]["u1"].Extended
+				upload[s3_constants.ExtObjectLockModeKey] = []byte(s3_constants.RetentionModeCompliance)
+				upload[s3_constants.ExtRetentionUntilDateKey] = []byte(strconv.FormatInt(time.Now().AddDate(0, 0, tt.began).Unix(), 10))
+				upload[s3_constants.ExtMultipartDefaultRetention] = []byte("true")
 			}
 			setDefaultRetention(s3a, "b", tt.days)
 
@@ -108,6 +122,7 @@ func TestCompleteMultipartUploadAppliesDefaultRetention(t *testing.T) {
 			}
 			if tt.named[s3_constants.ExtObjectLockModeKey] == "" {
 				requireDefaultRetention(t, version, start, tt.days)
+				require.NotContains(t, version.Extended, s3_constants.ExtMultipartDefaultRetention)
 			}
 		})
 	}

@@ -150,11 +150,16 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 			}
 		}
 
-		// Keep the object lock settings that the request names. The bucket's
-		// default is applied when the upload is completed.
-		if err := extractExplicitObjectLockMetadata(r, entry); err != nil {
+		// Extract and store object lock metadata from request headers
+		// This ensures object lock settings from create_multipart_upload are preserved
+		if err := s3a.extractObjectLockMetadataFromRequest(r, entry); err != nil {
 			glog.Errorf("createMultipartUpload: failed to extract object lock metadata: %v", err)
 			// Don't fail the upload - this matches AWS behavior for invalid metadata
+		}
+		// Completion replaces the bucket's default with the one in force then. It is
+		// stored for a gateway of an older version, which takes what the upload has.
+		if !hasExplicitRetention(r) && len(entry.Extended[s3_constants.ExtObjectLockModeKey]) > 0 {
+			entry.Extended[s3_constants.ExtMultipartDefaultRetention] = []byte("true")
 		}
 	}); err != nil {
 		_, errorCode := handleMultipartError("create multipart upload directory", err, filerErrorToS3Error(err))
@@ -835,7 +840,8 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 
 // isUploadOnlyKey reports whether an upload entry key stays off the completed object.
 func isUploadOnlyKey(k string) bool {
-	return k == s3_constants.ExtMultipartObjectKey || k == s3_constants.ExtMultipartCommitTarget || k == s3_constants.ExtMultipartFileMode || k == s3_constants.ExtMultipartInitiator
+	return k == s3_constants.ExtMultipartObjectKey || k == s3_constants.ExtMultipartCommitTarget || k == s3_constants.ExtMultipartFileMode || k == s3_constants.ExtMultipartInitiator ||
+		k == s3_constants.ExtMultipartDefaultRetention
 }
 
 // resolveMultipartFileMode prefers the mode CreateMultipartUpload resolved, so its canned ACL applies.
@@ -930,7 +936,12 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 		}
 		// Completion creates the object, so the default in force now counts,
 		// unless the upload names a retention.
-		if upload := completionState.pentry; len(upload.Extended[s3_constants.ExtObjectLockModeKey]) == 0 && len(upload.Extended[s3_constants.ExtRetentionUntilDateKey]) == 0 {
+		upload := completionState.pentry
+		if len(upload.Extended[s3_constants.ExtMultipartDefaultRetention]) > 0 {
+			delete(upload.Extended, s3_constants.ExtObjectLockModeKey)
+			delete(upload.Extended, s3_constants.ExtRetentionUntilDateKey)
+		}
+		if len(upload.Extended[s3_constants.ExtObjectLockModeKey]) == 0 && len(upload.Extended[s3_constants.ExtRetentionUntilDateKey]) == 0 {
 			if err := s3a.applyBucketDefaultRetention(*input.Bucket, upload); err != nil {
 				glog.Errorf("completeMultipartUpload: default retention for %s/%s: %v", *input.Bucket, *input.Key, err)
 				return s3err.ErrInternalError
