@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -23,14 +25,14 @@ import (
 // durable root was, so the floor record write fails with ENOTDIR, root too),
 // so it does not answer: one fenced survivor, two needed, nothing is
 // published, and r1 does not answer the heal. When r1 resumes, the master
-// continues it at epoch 2 on its own evidence; a write after that reads back
+// continues it at the epoch of the round on its own evidence; a write after that reads back
 // with the one before it.
 func TestFencingRoundHealContinuesThePrimary(t *testing.T) { fencingRoundHeal(t, false, "dual-lane") }
 
 // TestFencingRoundSurvivorRejoins is the same scenario carried one step
 // further: once r3 can persist again, both replicas serve r1 as healthy
-// peers of the primary, even across a short host scheduling pause (at
-// epoch 2, or later when the pause made the gate fence r1 once more).
+// peers of the primary, even across a short host scheduling pause (at the
+// epoch of the heal, or later when the pause made the gate fence r1 once more).
 func TestFencingRoundSurvivorRejoins(t *testing.T) { fencingRoundHeal(t, true, "dual-lane") }
 
 // TestFencingRoundLegacyRejoinLeavesTheSurvivorDegraded runs the rejoin in
@@ -144,48 +146,51 @@ func fencingRoundHeal(t *testing.T, rejoin bool, recoveryMode string) {
 		return false
 	})
 
-	// 2. r3 can no longer persist a floor; r1 stops: a fencing round at 2
-	// gets only r2, publishes nothing, and r1 cannot answer the heal.
+	// 2. r3 can no longer persist a floor; r1 stops: a fencing round gets
+	// only r2, publishes nothing, and r1 cannot answer the heal. The round is
+	// at 2, or later when the gate on a loaded host continued r1 before this.
 	breakFloor()
+	before := master.logSize(t)
 	if err := r1.d.proc.Signal(syscall.SIGSTOP); err != nil {
 		t.Fatal(err)
 	}
-	master.waitLog(t, 60*time.Second, "fencing round at 2: 1 fenced survivors, need 2")
+	round := master.fencedTooFew(t, 60*time.Second, before)
 	master.waitLog(t, 30*time.Second, "heal: primary r1 did not answer ready")
 	r3.d.waitLog(t, 30*time.Second, "fencing round=")
-	if master.has("heal: continuing") || master.has("direct_reassign") {
+	healed := fmt.Sprintf("heal: continuing r1 at epoch %d", round)
+	if master.has(healed) || master.has("direct_reassign") {
 		t.Fatal("a line was published while the fencing round had too few survivors")
 	}
 	for _, b := range []*host{r2, r3} {
-		if e := statusEpoch(t, b.status); e != 1 {
-			t.Fatalf("%s is at epoch %d while nothing may be published; want 1", b.id, e)
+		if e := statusEpoch(t, b.status); e != round-1 {
+			t.Fatalf("%s is at epoch %d while nothing may be published; want %d", b.id, e, round-1)
 		}
 	}
 
-	// 3. r1 resumes: the remembered round heals it at epoch 2.
+	// 3. r1 resumes: the remembered round heals it at the epoch of the round.
 	if err := r1.d.proc.Signal(syscall.SIGCONT); err != nil {
 		t.Fatal(err)
 	}
-	master.waitLog(t, 60*time.Second, "heal: continuing r1 at epoch 2")
-	h.waitPrimaryAt(t, r1.status, 2)
+	master.waitLog(t, 60*time.Second, healed)
+	h.waitPrimaryAt(t, r1.status, round)
 	if master.has("direct_reassign=r2") || master.has("direct_reassign=r3") {
 		t.Fatal("a survivor was promoted instead of the heal")
 	}
 
-	// 4. A write at epoch 2 reads back with the one before it.
+	// 4. A write at that epoch reads back with the one before it.
 	b := bytes.Repeat([]byte{0xb2}, 4096)
 	c = dialNVMe(t, r1.nvme, plannedHandoffNQN)
 	c.write(t, 1, b)
 	c.flush(t)
 	if got := c.read(t, 0, 8192); !bytes.Equal(got, append(append([]byte(nil), a...), b...)) {
-		t.Fatal("blocks A and B did not read back at epoch 2")
+		t.Fatalf("blocks A and B did not read back at epoch %d", round)
 	}
 	c.close()
 
 	if !rejoin {
 		return
 	}
-	// 5. r3 can persist again: both replicas rejoin r1 at epoch 2.
+	// 5. r3 can persist again: both replicas rejoin r1.
 	healFloor()
 	if recoveryMode == "legacy" {
 		// r3 missed B: its rejoin needs a rebuild, which r1 refuses. r1 keeps
@@ -194,7 +199,7 @@ func fencingRoundHeal(t *testing.T, rejoin bool, recoveryMode string) {
 		if _, ok := statusPrimaryEpoch(r1.status); !ok {
 			t.Fatal("r1 stopped serving as primary after refusing r3's rebuild")
 		}
-		waitRejoinConverged(t, r1.status, 2, func() string {
+		waitRejoinConverged(t, r1.status, round, func() string {
 			return "r2 log tail:\n" + r2.d.tail(40)
 		}, "r2")
 		c = dialNVMe(t, r1.nvme, plannedHandoffNQN)
@@ -225,10 +230,10 @@ func fencingRoundHeal(t *testing.T, rejoin bool, recoveryMode string) {
 	// not ready, and the gate then fences once more and continues r1 at the
 	// next epoch, which is the designed answer to a primary that is not
 	// ready, not a failure of the rejoin.
-	epoch := waitRejoinConverged(t, r1.status, 2, func() string {
+	epoch := waitRejoinConverged(t, r1.status, round, func() string {
 		return "r2 log tail:\n" + r2.d.tail(40) + "\nr3 log tail:\n" + r3.d.tail(40)
 	}, "r2", "r3")
-	if epoch > 2 {
+	if epoch > round {
 		t.Logf("a further fencing round continued r1 at epoch %d after the pause", epoch)
 	}
 	if master.has("direct_reassign=r2") || master.has("direct_reassign=r3") {
@@ -239,6 +244,39 @@ func fencingRoundHeal(t *testing.T, rejoin bool, recoveryMode string) {
 	if got := c.read(t, 0, 8192); !bytes.Equal(got, append(append([]byte(nil), a...), b...)) {
 		t.Fatal("blocks A and B did not read back after the rejoin")
 	}
+}
+
+// logSize is the length of the child's log so far.
+func (d *daemon) logSize(t *testing.T) int64 {
+	t.Helper()
+	st, err := os.Stat(d.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.Size()
+}
+
+var tooFewFenced = regexp.MustCompile(`fencing round at (\d+): 1 fenced survivors, need 2`)
+
+// fencedTooFew waits for a fencing round that got one survivor of the two it
+// needs, in what blockmaster logged after the first from bytes, and returns
+// the round's epoch.
+func (d *daemon) fencedTooFew(t *testing.T, timeout time.Duration, from int64) uint64 {
+	t.Helper()
+	var epoch uint64
+	poll(t, timeout, "no fencing round with one survivor", func() bool {
+		data, _ := os.ReadFile(d.log)
+		if int64(len(data)) < from {
+			return false
+		}
+		m := tooFewFenced.FindSubmatch(data[from:])
+		if m == nil {
+			return false
+		}
+		epoch, _ = strconv.ParseUint(string(m[1]), 10, 64)
+		return true
+	})
+	return epoch
 }
 
 // waitRejoinConverged polls until the primary at statusAddr is a healthy
