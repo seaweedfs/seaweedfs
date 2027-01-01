@@ -633,7 +633,10 @@ func TestMoveEntryOfUnfinishedCopyFollowsSource(t *testing.T) {
 	})
 	t.Run("lookup fails", func(t *testing.T) {
 		target, fs := newMoveCluster(t, func(dir, name string) (*filer_pb.Entry, error) {
-			return nil, errors.New("store unavailable")
+			if name == "m" {
+				return nil, errors.New("store unavailable")
+			}
+			return nil, filer_pb.ErrNotFound
 		})
 		target.put("/dst", copyOf(unfinished))
 		require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", dated, renamed, nil))
@@ -719,4 +722,48 @@ func TestMoveEntryWaitsAgainForManifestMissingLater(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A log that is rotated: its name is another file by the time the sync gets to
+// the events of the first one, or gets them once more after a restart.
+func TestRotatedFileKeepsItsContent(t *testing.T) {
+	numbered := func(entry *filer_pb.Entry, inode uint64) *filer_pb.Entry {
+		entry.Attributes.Inode, entry.Attributes.Crtime = inode, entry.Attributes.Mtime
+		return entry
+	}
+	first, rotated, second := numbered(sourceFile("log", 100, 100, "ab"), 1), numbered(sourceFile("log.1", 100, 100, "ab"), 1), numbered(sourceFile("log", 200, 200, "x"), 2)
+	folder := func(name string, mtime int64, inode uint64) *filer_pb.Entry {
+		return numbered(&filer_pb.Entry{Name: name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: mtime}}, inode)
+	}
+	live := map[string]*filer_pb.Entry{"log": second, "log.1": rotated, "d": folder("d", 200, 4), "d.1": folder("d.1", 100, 3)}
+	source := func(dir, name string) (*filer_pb.Entry, error) {
+		if entry := live[name]; entry != nil && dir == "/src" {
+			return entry, nil
+		}
+		return nil, filer_pb.ErrNotFound
+	}
+	for name, onTarget := range map[string][]*filer_pb.Entry{
+		"the sync is behind":              nil,
+		"events once more":                {copyOf(second), copyOf(rotated)},
+		"stopped before the first rename": {copyOf(first)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			target, fs := newMoveCluster(t, source)
+			for _, entry := range onTarget {
+				target.put("/dst", entry)
+			}
+			require.NoError(t, fs.CreateEntry("/dst/log", first, nil))
+			require.NoError(t, fs.MoveEntry("/dst/log", "/dst/log.1", first, rotated, nil))
+			require.Equal(t, []string{moveChunk("a", 0).FileId, moveChunk("b", 1).FileId}, target.sourcesAt("/dst/log.1"))
+			require.NoError(t, fs.CreateEntry("/dst/log", second, nil))
+			require.Equal(t, []string{moveChunk("x", 0).FileId}, target.sourcesAt("/dst/log"))
+		})
+	}
+	t.Run("folder", func(t *testing.T) {
+		target, fs := newMoveCluster(t, source)
+		target.put("/dst", live["d"])
+		require.NoError(t, fs.MoveEntry("/dst/d", "/dst/d.1", folder("d", 100, 3), live["d.1"], nil))
+		require.NotNil(t, target.at("/dst/d"), "the folder that has the name now was moved")
+		require.NotNil(t, target.at("/dst/d.1"))
+	})
 }

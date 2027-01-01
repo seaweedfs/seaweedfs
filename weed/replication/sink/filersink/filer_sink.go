@@ -714,6 +714,15 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			return true, errKeepsOwn
 		}
 	}
+	if movingTo != "" {
+		reused, err := fs.oldNameReused(key, existingEntry, newEntry)
+		if err != nil {
+			return true, err
+		}
+		if reused {
+			return true, errKeepsOwn
+		}
+	}
 
 	// the supersession checks below must look up where the incoming entry lives
 	// now, which for a rename is the new path, not the old key.
@@ -1096,8 +1105,9 @@ func (fs *FilerSink) sourceVersion(targetPath string, entry *filer_pb.Entry) (li
 	if lookupErr == nil && live != nil && committedBefore(live, entry) {
 		return nil, false, false
 	}
-	if live, movedOn = movedPast(sourcePath, live, lookupErr, entry); nameReused {
-		// a newer version comes with its own event, if under a name that is synced
+	if live, movedOn = movedPast(sourcePath, live, lookupErr, entry); nameReused || live != nil && isOtherFile(live, entry) {
+		// a newer version comes with its own event, if under a name that is synced.
+		// Another file does too, and a rename still to come would move it with the name.
 		live = nil
 	}
 	return live, movedOn, nameReused
@@ -1270,6 +1280,38 @@ func holdsReplayedPredecessor(existing, oldEntry *filer_pb.Entry) bool {
 		return false
 	}
 	return destinationMatchesReference(existing, oldEntry)
+}
+
+// oldNameReused reports whether existing, at key on the target, is not what the
+// source moved away from there but what it has put there since, as a log that is
+// rotated. An event that is replayed after a restart finds that on the target. What
+// is in a moved folder comes with events of its own.
+func (fs *FilerSink) oldNameReused(key string, existing, moved *filer_pb.Entry) (bool, error) {
+	sourcePath, ok := fs.targetPathToSourcePath(key)
+	if !ok || !existing.IsDirectory && getEntryMtimeNs(existing) <= getEntryMtimeNs(moved) {
+		return false, nil
+	}
+	if !existing.IsDirectory && existing.GetAttributes().GetCrtime() != moved.GetAttributes().GetCrtime() {
+		return true, nil
+	}
+	live, err := fs.sourceEntry(sourcePath)
+	if isEntryNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("look up %s on the source: %w", key, err)
+	}
+	return isOtherFile(live, moved), nil
+}
+
+// isOtherFile reports whether two entries of the source are not one file or folder:
+// a write and a rename keep the inode number.
+func isOtherFile(a, b *filer_pb.Entry) bool {
+	attrA, attrB := a.GetAttributes(), b.GetAttributes()
+	if attrA.GetInode() != 0 && attrB.GetInode() != 0 {
+		return attrA.GetInode() != attrB.GetInode()
+	}
+	return attrA.GetCrtime() != attrB.GetCrtime()
 }
 
 // chooseMoveAction decides about an entry a rename is about to move although its
