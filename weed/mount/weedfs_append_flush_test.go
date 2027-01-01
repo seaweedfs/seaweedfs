@@ -569,6 +569,7 @@ func TestUnpublishedBelow(t *testing.T) {
 		"over a peer's":              {file(first, own), file(first, peer), true},
 		"stored already":             {file(first, own), file(first, own), false},
 		"stored already, and more":   {file(first, own, later), file(first, own), false},
+		"appended after a peer's":    {file(first, own), file(first, peer, chunk("2,01637037d6", 20)), true},
 		"stored, then a peer's over": {file(first, own, later), file(first, own, chunk("4,01637037d6", 20)), true},
 	} {
 		if got := unpublishedBelow(tc.entry, base, tc.stored); got != tc.want {

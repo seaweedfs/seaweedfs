@@ -193,18 +193,22 @@ func (wfs *WFS) appendsTo(fh *FileHandle, base *filer_pb.Entry) bool {
 	return m.truncatedTo < 0 && !m.grew && !m.rewrote
 }
 
-// unpublishedBelow reports whether a chunk of entry that neither base nor stored lists
-// starts before the end of stored, the file it is to be appended to. The kernel put it at
+// unpublishedBelow reports whether a chunk of entry that base does not list, nor stored
+// at the same offset, starts before the end of stored, the file it is to be appended to. The kernel put it at
 // the end that it knew, before another client's records or that client's file
 // (joinCreatedFile). Published as the handle has it, it would replace them.
 func unpublishedBelow(entry, base, stored *filer_pb.Entry) bool {
-	inBase, inStored := filer_pb.ListedFileIds(base.GetChunks()), filer_pb.ListedFileIds(stored.GetChunks())
+	inBase := filer_pb.ListedFileIds(base.GetChunks())
+	inStored := make(map[string]int64, len(stored.GetChunks()))
+	for _, c := range stored.GetChunks() {
+		inStored[filer_pb.FileIdOf(c)] = c.Offset
+	}
 	end := filer.FileSize(stored)
 	for _, c := range entry.GetChunks() {
 		id := filer_pb.FileIdOf(c)
 		_, acked := inBase[id]
-		_, placed := inStored[id]
-		if !acked && !placed && uint64(c.Offset) < end {
+		at, placed := inStored[id]
+		if !acked && !(placed && at == c.Offset) && uint64(c.Offset) < end {
 			return true
 		}
 	}
