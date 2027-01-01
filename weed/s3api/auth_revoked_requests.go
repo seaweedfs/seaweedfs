@@ -28,7 +28,8 @@ import (
 // request. STS and JWT sessions are not tracked, so their requests run to
 // their end: re-validating a session token also checks its expiry. Nor is what a handler authorizes itself: anonymous reads a
 // public ACL or bucket policy allows, browser form uploads, the source of a
-// copy, and conditions on object tags.
+// copy, and conditions on object tags. A handler that learns from the body what
+// to authorize uses refreshIdentity for it.
 type inFlightRequests struct {
 	mu       sync.Mutex
 	requests map[*inFlightRequest]struct{}
@@ -301,6 +302,26 @@ func (iam *IdentityAccessManagement) currentIdentity(req *inFlightRequest) *Iden
 		return nil
 	}
 	return identity
+}
+
+// refreshIdentity returns a tracked request and its identity as the
+// configuration has it now, for a handler to authorize what it read from the
+// body: the client decides when it sends that, which can be after a change that
+// the re-check of the URL has nothing against.
+func (iam *IdentityAccessManagement) refreshIdentity(r *http.Request, identity *Identity) (*http.Request, *Identity, s3err.ErrorCode) {
+	req, ok := r.Context().Value(inFlightRequestKey{}).(*inFlightRequest)
+	if !ok || identity == nil || identity.Name != req.identity.Name {
+		return r, identity, s3err.ErrNone
+	}
+	// Not req itself: its copy of the request belongs to revalidate.
+	current := iam.currentIdentity(&inFlightRequest{req: r, admitted: req.admitted, identity: req.identity, source: req.source, accessKey: req.accessKey})
+	if current == nil {
+		return r, nil, s3err.ErrAccessDenied
+	}
+	if current != identity {
+		r = r.WithContext(recordIdentityInContext(r, current))
+	}
+	return r, current, s3err.ErrNone
 }
 
 // revalidateInFlight schedules a re-check of every request in flight.
