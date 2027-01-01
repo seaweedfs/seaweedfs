@@ -45,6 +45,9 @@ func TestDeletedTableBucketLeavesNoActions(t *testing.T) {
 			require.NoError(t, err)
 			s3a.iam.credentialManager = users
 			actions := append([]string{"Read:lake", "Admin:lake", "Write:lake/ns/*", "s3tables:*:lake", "s3vectors:QueryVectors:lake"}, kept...)
+			if name == "refused" {
+				actions = append(actions, "Read:"+rowsTestBucket, "s3vectors:*:"+rowsTestBucket)
+			}
 			require.NoError(t, users.CreateUser(context.Background(), &iam_pb.Identity{Name: "former", Actions: actions}))
 			// Every manager has the same store in memory.
 			t.Cleanup(func() { users.DeleteUser(context.Background(), "former") })
