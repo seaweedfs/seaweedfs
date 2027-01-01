@@ -258,6 +258,12 @@ func objectEntrySize(entry *filer_pb.Entry) int64 {
 // that also deletes the null version.
 func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, versionId, versioningState string, condition *filer_pb.WriteCondition) (deleteMutationResult, s3err.ErrorCode) {
 	var result deleteMutationResult
+	// A delete without a version id stores a delete marker.
+	if versionId == "" {
+		if code := s3a.checkVersionFileWrite(bucket, object, "deleteVersionedObject"); code != s3err.ErrNone {
+			return result, code
+		}
+	}
 
 	switch {
 	case versionId != "":

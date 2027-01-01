@@ -914,33 +914,50 @@ func (s3a *S3ApiServer) recheckTagConditionedPolicyWithLookup(r *http.Request, b
 }
 
 // checkVersionFileWrite refuses a write whose key is a stored version's
-// physical path, which would replace that version's content in place. The
-// physical entry is read on the logical object's owner, where versions commit.
+// physical path, which would replace that version's content in place, or lies
+// below one, which would turn the version into a directory. Nothing may lie below
+// v_null either, where a delete of the null version stores its marker.
 func (s3a *S3ApiServer) checkVersionFileWrite(bucket, object, handlerName string) s3err.ErrorCode {
-	if !s3a.hasVersionFileShape(object) {
+	key := NormalizeObjectKey(object)
+	if !strings.Contains(key, VersionsFolder+"/"+s3a.getVersionFileName("")) {
 		return s3err.ErrNone
 	}
-	key := strings.TrimSuffix(NormalizeObjectKey(object), "/")
+	if strings.Contains(key, VersionsFolder+"/"+s3a.getVersionFileName("null")+"/") {
+		return s3err.ErrAccessDenied
+	}
+	key = strings.TrimSuffix(key, "/")
+	for end, c := range key + "/" {
+		if c != '/' || !s3a.hasVersionFileShape(key[:end]) {
+			continue
+		}
+		entry, err := s3a.lookupVersionFile(bucket, key[:end])
+		if err != nil {
+			if errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound {
+				continue
+			}
+			glog.Errorf("%s: version file lookup for %s/%s failed: %v", handlerName, bucket, object, err)
+			return s3err.ErrInternalError
+		}
+		if s3a.isVersionFileKey(key[:end], entry.GetExtended()) || end < len(key) && versionIdFromEntry(entry) != "" {
+			return s3err.ErrAccessDenied
+		}
+	}
+	return s3err.ErrNone
+}
+
+// lookupVersionFile reads the entry at a key of the shape "<object>.versions/v_<id>"
+// on the owner of <object>, where versions commit.
+func (s3a *S3ApiServer) lookupVersionFile(bucket, key string) (*filer_pb.Entry, error) {
 	dir, name := util.NewFullPath(s3a.bucketDir(bucket), key).DirAndName()
 	logicalObject := strings.TrimSuffix(strings.TrimSuffix(key, "/"+name), VersionsFolder)
 	entry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, logicalObject, dir, name)
 	if errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound {
 		// The routed lookup may have answered from a replica, whose miss proves nothing.
 		if owner := s3a.routableWriteOwner(bucket, logicalObject); owner != "" {
-			entry, err = s3a.lookupEntryOnFiler(context.Background(), owner, dir, name)
+			return s3a.lookupEntryOnFiler(context.Background(), owner, dir, name)
 		}
 	}
-	if err != nil {
-		if errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound {
-			return s3err.ErrNone
-		}
-		glog.Errorf("%s: version file lookup for %s/%s failed: %v", handlerName, bucket, object, err)
-		return s3err.ErrInternalError
-	}
-	if entry != nil && s3a.isVersionFileKey(object, entry.Extended) {
-		return s3err.ErrAccessDenied
-	}
-	return s3err.ErrNone
+	return entry, err
 }
 
 // recheckPolicyForKeyWithLookup re-decides a first-phase deny on one key for a

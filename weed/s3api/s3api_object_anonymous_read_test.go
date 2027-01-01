@@ -456,6 +456,14 @@ func TestWriteToVersionFileKey(t *testing.T) {
 		require.Equal(t, s3err.ErrNone, s3a.checkVersionFileWrite("b", "u.versions/v_literal", "t"), state)
 		require.Equal(t, s3err.ErrNone, s3a.checkVersionFileWrite("b", "o", "t"), state)
 
+		for _, key := range []string{"o.versions/v_v1/x", "o.versions/v_v1/d/", "o.versions/v_v1/d/x.versions/v_v2", "o.versions/v_null/x", "u.versions/v_null/"} {
+			require.Equal(t, s3err.ErrAccessDenied, s3a.checkVersionFileWrite("b", key, "t"), "%s %s", state, key)
+			_, code := s3a.deleteVersionedObject(httptest.NewRequest(http.MethodDelete, "/b/"+key, nil), "b", key, "", state, nil)
+			require.Equal(t, s3err.ErrAccessDenied, code, "%s %s", state, key)
+		}
+		for _, key := range []string{"o.versions/v_v2/x", "u.versions/v_literal/x", "o.versions/x/y", "o.versions/v_nullable/x"} {
+			require.Equal(t, s3err.ErrNone, s3a.checkVersionFileWrite("b", key, "t"), "%s %s", state, key)
+		}
 	}
 }
 
