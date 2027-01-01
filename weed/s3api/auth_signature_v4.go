@@ -1033,6 +1033,10 @@ func (c credentialHeader) getScope() string {
 	}, "/")
 }
 
+// maxCredentialScopeName is the longest region or service a credential may be scoped to. Each
+// chunk of an upload in signed chunks is verified over the scope again.
+const maxCredentialScopeName = 128
+
 // parse credentialHeader string into its structured form.
 func parseCredentialHeader(credElement string) (ch credentialHeader, aec s3err.ErrorCode) {
 	creds := strings.SplitN(strings.TrimSpace(credElement), "=", 2)
@@ -1058,6 +1062,9 @@ func parseCredentialHeader(credElement string) (ch credentialHeader, aec s3err.E
 
 	cred.scope.region = credElements[2]
 	cred.scope.service = credElements[3] // "s3"
+	if len(cred.scope.region) > maxCredentialScopeName || len(cred.scope.service) > maxCredentialScopeName {
+		return ch, s3err.ErrCredMalformed
+	}
 	cred.scope.request = credElements[4] // "aws4_request"
 	return cred, s3err.ErrNone
 }
