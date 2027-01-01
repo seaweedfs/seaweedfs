@@ -359,6 +359,11 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 		}
 	}()
 
+	if err != nil && hasVolume && !vs.store.HasVolume(volumeId) {
+		// The volume left meanwhile. ec.encode leaves its shards here or on other servers.
+		vs.GetOrHeadHandler(w, r)
+		return
+	}
 	if err != nil && err != storage.ErrorDeleted && hasVolume {
 		glog.V(4).Infof("read needle: %v", err)
 		// start to fix it from other replicas, if not deleted and hasVolume and is not a replicated request

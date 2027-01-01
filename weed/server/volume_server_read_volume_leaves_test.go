@@ -1,0 +1,113 @@
+package weed_server
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
+	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
+)
+
+// onRead is an empty body that runs a function when it is read.
+type onRead func()
+
+func (f onRead) Read([]byte) (int, error) {
+	f()
+	return 0, io.EOF
+}
+
+// encodeVolume puts the shards of a volume beside it.
+func encodeVolume(t *testing.T, vs *VolumeServer, vid needle.VolumeId) {
+	t.Helper()
+	base := vs.store.GetVolume(vid).DataFileName()
+	dat, err := os.Stat(base + ".dat")
+	require.NoError(t, err)
+	ecCtx := erasure_coding.BackgroundECContext()
+	_, err = erasure_coding.WriteEcFiles(base, ecCtx)
+	require.NoError(t, err)
+	require.NoError(t, erasure_coding.WriteSortedFileFromIdx(base, ".ecx"))
+	require.NoError(t, volume_info.SaveVolumeInfo(base+".vif", &volume_server_pb.VolumeInfo{
+		Version:     uint32(needle.GetCurrentVersion()),
+		DatFileSize: dat.Size(),
+		EcShardConfig: &volume_server_pb.EcShardConfig{
+			DataShards:   erasure_coding.DataShardsCount,
+			ParityShards: erasure_coding.ParityShardsCount,
+			BlockSize:    ecCtx.BlockSize,
+		},
+	}))
+	for shard := range erasure_coding.ShardId(erasure_coding.TotalShardsCount) {
+		require.NoError(t, vs.store.MountEcShards("", vid, shard, ""))
+	}
+}
+
+// A volume can be deleted after a read has found it, as ec.encode does once the
+// shards are in place. The file is then in the shards, or on another server.
+func TestReadGoesOnWhenItsVolumeLeaves(t *testing.T) {
+	const vid = needle.VolumeId(1)
+	for _, encoded := range []bool{true, false} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			name := method + " from another server"
+			if encoded {
+				name = method + " from the shards"
+			}
+			t.Run(name, func(t *testing.T) {
+				vs := newDownloadLimitedServer(t)
+				vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+				vs.ReadMode = "proxy"
+				vs.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+				other := newProxyTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Length", "4")
+					io.WriteString(w, "data")
+				}))
+				operation.InvalidateVolumeIdLocationCache(vid.String())
+				t.Cleanup(func() { operation.InvalidateVolumeIdLocationCache(vid.String()) })
+				vs.setCurrentMaster(newProxyTestMaster(t, []*master_pb.Location{{Url: strings.TrimPrefix(other.URL, "http://")}}, nil))
+
+				if encoded {
+					encodeVolume(t, vs, vid)
+				}
+
+				// The handler parses a form after it has found the volume.
+				r := httptest.NewRequest(method, "/1,0123456789abcdef", onRead(func() {
+					if vs.store.HasVolume(vid) {
+						require.NoError(t, vs.store.DeleteVolume(vid, false, false, false))
+					}
+				}))
+				r.Header.Set("Content-Type", "multipart/form-data; boundary=x")
+				w := httptest.NewRecorder()
+				vs.GetOrHeadHandler(w, r)
+
+				require.False(t, vs.store.HasVolume(vid), "the volume was not deleted during the read")
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				require.Equal(t, "4", w.Header().Get("Content-Length"))
+				if method == http.MethodGet {
+					require.Equal(t, "data", w.Body.String())
+				}
+				require.EqualValues(t, 2, vs.inFlightDownloadDataSize, "bytes still counted after the read")
+			})
+		}
+	}
+}
+
+// A file that is not in a volume that stays is still a plain 404.
+func TestReadOfAMissingFileIsNotRepeated(t *testing.T) {
+	vs := newDownloadLimitedServer(t)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+	w := httptest.NewRecorder()
+	vs.GetOrHeadHandler(w, httptest.NewRequest(http.MethodGet, "/1,0923456789abcdef", nil))
+	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Empty(t, w.Header().Get(respVolumeNotLocal))
+}
