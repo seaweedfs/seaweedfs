@@ -411,7 +411,7 @@ HTTP control use an inactivity window, not a total duration limit. Completed
 chunk compares (read and hashed, equal or not), payload uploads and successful ownership/adoption checks of own-plan objects
 renew it. A per-call deadline cancels an unanswered upload or verification
 read; retrying the same immutable payload does not renew progress. A silent
-cut returns `cut_stalled` and retains completed immutable work for retry,
+cut returns `cut_stalled` and its session ends, so a retry uploads again,
 unless the error chain contains a full-store cause: that answers `remote_full`
 so the operator can add capacity,
 provided no publication is uncertain. An observed manual worker settles a
@@ -435,7 +435,7 @@ stateDiagram-v2
     Verifying --> Stalled: W without a completed object step
     Uploading --> Uploading: per-call timeout / cancel call, retry without renewal
     Uploading --> Stalled: W without completed upload
-    Stalled --> Uploading: retry / keep completed payloads
+    Stalled --> Uploading: retry / new session, upload again
     Verifying --> Published: all objects proved, HEAD publication confirmed
     Verifying --> Settling: publish answer lost
     Settling --> Published: read-back proves own proposal landed
