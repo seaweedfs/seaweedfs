@@ -36,12 +36,12 @@ func (h *Host) RunLifecycleWorkloadPlanTick(cfg lifecycle.WorkloadPlanConfig) (L
 	nodes := stores.Nodes.ListNodes()
 	type pendingPlan struct {
 		placement   lifecycle.PlacementIntent
-		plan        lifecycle.BlockVolumeWorkloadPlan
+		plan        *lifecycle.BlockVolumeWorkloadPlan
 		materialize bool
 	}
 	result := LifecycleWorkloadPlanTickResult{Unplanned: make(map[string]error)}
-	ports := newWorkloadPortAllocator()
 	var pending []pendingPlan
+	var plans []*lifecycle.BlockVolumeWorkloadPlan
 	for _, placement := range stores.Placements.ListPlacements() {
 		volume, ok := volumeByID[placement.VolumeID]
 		if !ok || stores.Deletions.Reserved(placement.VolumeID) {
@@ -52,25 +52,26 @@ func (h *Host) RunLifecycleWorkloadPlanTick(cfg lifecycle.WorkloadPlanConfig) (L
 		if err != nil {
 			result.SkippedMissingInventory++
 			result.Unplanned[placement.VolumeID] = err
-			ports.reserve(placement, nodes)
+			// Its Deployments stay and listen where they did: it takes part in
+			// the assignment, so that no other volume gets its ports.
+			if plan, err := lifecycle.PlanBlockVolumeWorkloads(volume, placement, withGoneServers(nodes, placement), cfg); err == nil {
+				plans = append(plans, &plan)
+			}
 			continue
 		}
+		plans = append(plans, &plan)
 		pending = append(pending, pendingPlan{
 			placement:   placement,
-			plan:        plan,
+			plan:        &plan,
 			materialize: placementHasBlankPool(placement),
 		})
 		result.PlannedVolumes++
 	}
-	plans := make([]*lifecycle.BlockVolumeWorkloadPlan, 0, len(pending))
-	for i := range pending {
-		plans = append(plans, &pending[i].plan)
-	}
-	ports.assignAll(plans)
+	newWorkloadPortAllocator().assignAll(plans)
 	for _, item := range pending {
-		result.Plans = append(result.Plans, item.plan)
+		result.Plans = append(result.Plans, *item.plan)
 		if item.materialize {
-			materialized, err := lifecycle.MaterializePlacementFromWorkloadPlan(item.placement, item.plan)
+			materialized, err := lifecycle.MaterializePlacementFromWorkloadPlan(item.placement, *item.plan)
 			if err != nil {
 				return result, err
 			}
@@ -81,6 +82,42 @@ func (h *Host) RunLifecycleWorkloadPlanTick(cfg lifecycle.WorkloadPlanConfig) (L
 		}
 	}
 	return result, nil
+}
+
+// withGoneServers adds the servers of the placement that left the inventory. The
+// pods use the network of their node, so one with the address of a server that is
+// left was on the same node.
+func withGoneServers(nodes []lifecycle.NodeRegistration, placement lifecycle.PlacementIntent) []lifecycle.NodeRegistration {
+	known := make(map[string]bool)
+	byHost := make(map[string]lifecycle.NodeRegistration)
+	for _, node := range nodes {
+		known[node.ServerID] = true
+		for _, addr := range []string{node.Addr, node.CtrlAddr, node.DataAddr} {
+			if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
+				byHost[host] = node
+			}
+		}
+	}
+	all := append([]lifecycle.NodeRegistration(nil), nodes...)
+	for _, slot := range placement.Slots {
+		if known[slot.ServerID] {
+			continue
+		}
+		var gone lifecycle.NodeRegistration
+		for _, addr := range []string{slot.CtrlAddr, slot.DataAddr} {
+			if host, _, err := net.SplitHostPort(addr); err == nil {
+				if node, ok := byHost[host]; ok {
+					gone = node
+				}
+			}
+		}
+		if gone.ServerID != "" && gone.Labels[lifecycle.KubernetesNodeNameLabel] == "" {
+			gone.Labels = map[string]string{lifecycle.KubernetesNodeNameLabel: gone.ServerID}
+		}
+		gone.ServerID = slot.ServerID
+		all = append(all, gone)
+	}
+	return all
 }
 
 type workloadPortAllocator struct {
@@ -168,26 +205,6 @@ func (a *workloadPortAllocator) assignAll(plans []*lifecycle.BlockVolumeWorkload
 			replica.CtrlAddr = addPortOffset(base.ctrl, ordinal*2)
 			a.markUsed(key, *replica)
 		}
-	}
-}
-
-// reserve keeps the ports of a volume without a plan from the others: its
-// Deployments stay and listen there.
-func (a *workloadPortAllocator) reserve(placement lifecycle.PlacementIntent, nodes []lifecycle.NodeRegistration) {
-	for _, slot := range placement.Slots {
-		replica := lifecycle.BlockVolumeReplicaWorkload{
-			ServerID:        slot.ServerID,
-			DataAddr:        slot.DataAddr,
-			CtrlAddr:        slot.CtrlAddr,
-			ISCSIListenPort: slot.ISCSIListenPort,
-			NVMeListenPort:  slot.NVMeListenPort,
-		}
-		for _, node := range nodes {
-			if node.ServerID == slot.ServerID {
-				replica.KubernetesNodeName = node.Labels[lifecycle.KubernetesNodeNameLabel]
-			}
-		}
-		a.markUsed(workloadNodeKey(replica), replica)
 	}
 }
 
