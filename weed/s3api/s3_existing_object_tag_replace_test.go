@@ -1,10 +1,15 @@
 package s3api
 
 import (
+	"bytes"
+	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
+	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/require"
@@ -83,5 +88,138 @@ func TestRenameDestinationHonorsExistingObjectTagDeny(t *testing.T) {
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		require.Nil(t, filer.entry("/buckets/b/source"))
 		putAsTagDenyWriter(t, s3a, "source")
+	}
+}
+
+// Whether a GOVERNANCE retention can be bypassed is decided on the tags of the
+// version whose retention it lifts.
+func TestGovernanceBypassHonorsExistingObjectTagDeny(t *testing.T) {
+	lock := map[string]string{
+		s3_constants.ExtObjectLockModeKey:     s3_constants.RetentionModeGovernance,
+		s3_constants.ExtRetentionUntilDateKey: strconv.FormatInt(time.Now().Add(24*time.Hour).Unix(), 10),
+	}
+	protect := map[string]string{s3_constants.AmzObjectTaggingPrefix + "protected": "true"}
+	serve := func(handler http.HandlerFunc, r *http.Request) *httptest.ResponseRecorder {
+		r.Header.Set(s3_constants.AmzBypassGovernanceRetention, "true")
+		w := httptest.NewRecorder()
+		handler(w, asTagDenyWriter(r))
+		return w
+	}
+	server := func(t *testing.T) (*S3ApiServer, *stampingFiler) {
+		s3a, filer := tagDenyServer(t, s3_constants.VersioningEnabled, "s3:BypassGovernanceRetention")
+		s3a.bucketConfigCache.Set("b", &BucketConfig{
+			Name:             "b",
+			Versioning:       s3_constants.VersioningEnabled,
+			ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled},
+		})
+		return s3a, filer
+	}
+	// uploads go to the owner; what follows is served with or without one
+	route := func(s3a *S3ApiServer, routed bool) {
+		if !routed {
+			s3a.objectWriteLockClient = nil
+			s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) { return noopObjectWriteLock{}, nil }
+		}
+	}
+	deleteBatch := func(s3a *S3ApiServer, versionId string) *httptest.ResponseRecorder {
+		body, err := xml.Marshal(DeleteObjectsRequest{Objects: []ObjectIdentifier{{Key: "k", VersionId: versionId}}})
+		require.NoError(t, err)
+		r := httptest.NewRequest(http.MethodPost, "/b?delete", bytes.NewReader(body))
+		return serve(s3a.DeleteMultipleObjectsHandler, mux.SetURLVars(r, map[string]string{"bucket": "b"}))
+	}
+
+	for _, routed := range []bool{true, false} {
+		for _, batch := range []bool{false, true} {
+			t.Run("version routed="+strconv.FormatBool(routed)+" batch="+strconv.FormatBool(batch), func(t *testing.T) {
+				s3a, filer := server(t)
+				var paths, ids []string
+				for range 2 {
+					ids = append(ids, putAsTagDenyWriter(t, s3a, "k"))
+					paths = append(paths, "/buckets/b/k.versions/v_"+ids[len(ids)-1])
+					filer.setExtended(paths[len(paths)-1], lock)
+				}
+				filer.setExtended(paths[0], protect)
+				route(s3a, routed)
+				for i, path := range paths {
+					var w *httptest.ResponseRecorder
+					if batch {
+						w = deleteBatch(s3a, ids[i])
+					} else {
+						w = serve(s3a.DeleteObjectHandler, objectRequest(http.MethodDelete, "k", "versionId="+ids[i], ""))
+					}
+					if i == 0 {
+						require.Contains(t, w.Body.String(), "AccessDenied")
+						require.NotNil(t, filer.entry(path))
+					} else {
+						require.NotContains(t, w.Body.String(), "AccessDenied")
+						require.Nil(t, filer.entry(path))
+					}
+				}
+			})
+		}
+
+		// Neither of these deletes removes what a lookup of the key finds.
+		for _, tc := range []struct {
+			name, key, query string
+			stored           *filer_pb.Entry
+		}{
+			{"null version", "k", "versionId=null", &filer_pb.Entry{Name: "k", Content: []byte("null"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}}},
+			{"directory marker", "k/", "", &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: "application/x-directory"}}},
+		} {
+			for _, protected := range []bool{true, false} {
+				t.Run(tc.name+" routed="+strconv.FormatBool(routed)+" protected="+strconv.FormatBool(protected), func(t *testing.T) {
+					s3a, filer := server(t)
+					putAsTagDenyWriter(t, s3a, "k")
+					filer.mu.Lock()
+					filer.entries["/buckets/b/k"] = tc.stored
+					filer.mu.Unlock()
+					filer.setExtended("/buckets/b/k", lock)
+					want := http.StatusNoContent
+					if protected {
+						filer.setExtended("/buckets/b/k", protect)
+						want = http.StatusForbidden
+					} else {
+						delete(filer.entry("/buckets/b/k").Extended, s3_constants.AmzObjectTaggingPrefix+"protected")
+					}
+					route(s3a, routed)
+					w := serve(s3a.DeleteObjectHandler, objectRequest(http.MethodDelete, tc.key, tc.query, ""))
+					require.Equal(t, want, w.Code, w.Body.String())
+					require.Equal(t, protected, filer.entry("/buckets/b/k") != nil)
+				})
+			}
+		}
+
+		t.Run("administrator routed="+strconv.FormatBool(routed), func(t *testing.T) {
+			s3a, filer := server(t)
+			id := putAsTagDenyWriter(t, s3a, "k")
+			path := "/buckets/b/k.versions/v_" + id
+			filer.setExtended(path, lock)
+			filer.setExtended(path, protect)
+			route(s3a, routed)
+			r := objectRequest(http.MethodDelete, "k", "versionId="+id, "")
+			r.Header.Set(s3_constants.AmzBypassGovernanceRetention, "true")
+			w := httptest.NewRecorder()
+			s3a.DeleteObjectHandler(w, r.WithContext(s3_constants.SetIdentityInContext(r.Context(),
+				&Identity{Name: "admin", Account: &AccountAdmin, Actions: []Action{s3_constants.ACTION_ADMIN}})))
+			require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+			require.NotNil(t, filer.entry(path))
+		})
+
+		t.Run("shorter retention routed="+strconv.FormatBool(routed), func(t *testing.T) {
+			s3a, filer := server(t)
+			path := "/buckets/b/k.versions/v_" + putAsTagDenyWriter(t, s3a, "k")
+			filer.setExtended(path, lock)
+			route(s3a, routed)
+			shorten := func() int {
+				until := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+				return serve(s3a.PutObjectRetentionHandler, objectRequest(http.MethodPut, "k", "retention",
+					`<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>`+until+`</RetainUntilDate></Retention>`)).Code
+			}
+			filer.setExtended(path, protect)
+			require.Equal(t, http.StatusForbidden, shorten())
+			require.Equal(t, lock[s3_constants.ExtRetentionUntilDateKey], string(filer.entry(path).Extended[s3_constants.ExtRetentionUntilDateKey]))
+			filer.setExtended(path, map[string]string{s3_constants.AmzObjectTaggingPrefix + "protected": "no"})
+			require.Equal(t, http.StatusOK, shorten())
+		})
 	}
 }

@@ -289,8 +289,9 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 			}
 		}
 		// DeleteObjects names the version in its body, not in the query.
-		governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(objectKeyPolicyRequest(r, r.Method, bucket, object, versionId), bucket, object)
-		if err := s3a.enforceObjectLockProtections(r, bucket, object, versionId, governanceBypassAllowed); err != nil {
+		keyReq := objectKeyPolicyRequest(r, r.Method, bucket, object, versionId)
+		governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(keyReq, bucket, object)
+		if err := s3a.enforceObjectLockProtections(keyReq, bucket, object, versionId, governanceBypassAllowed); err != nil {
 			glog.V(2).Infof("deleteVersionedObject: object lock check failed for %s/%s version %s: %v", bucket, object, versionId, err)
 			return result, s3err.ErrAccessDenied
 		}
@@ -375,8 +376,9 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		return result, s3err.ErrNone
 
 	case versioningState == s3_constants.VersioningSuspended:
-		governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(objectKeyPolicyRequest(r, r.Method, bucket, object, versionId), bucket, object)
-		if err := s3a.enforceObjectLockProtections(r, bucket, object, "null", governanceBypassAllowed); err != nil {
+		keyReq := objectKeyPolicyRequest(r, r.Method, bucket, object, versionId)
+		governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(keyReq, bucket, object)
+		if err := s3a.enforceObjectLockProtections(keyReq, bucket, object, "null", governanceBypassAllowed); err != nil {
 			glog.V(2).Infof("deleteVersionedObject: object lock check failed for %s/%s null version: %v", bucket, object, err)
 			return result, s3err.ErrAccessDenied
 		}
@@ -566,6 +568,8 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 					// A filer behind the owner may have answered.
 					ve, vErr = s3a.nullVersionOnOwner(owner, bucket, object)
 				}
+				// The owner does not check tags, so an unread version keeps its retention.
+				bypass = bypass && vErr == nil && s3a.governanceBypassAllowedOn(r, ve, bucket, object)
 				if vErr == nil && ve != nil && ve.Extended != nil {
 					if dm, ok := ve.Extended[s3_constants.ExtDeleteMarkerKey]; ok && string(dm) == "true" {
 						deleteResult.deleteMarker = true
@@ -858,8 +862,9 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 					return s3err.ErrNone
 				}
 
-				governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(objectKeyPolicyRequest(r, r.Method, bucket, key, object.VersionId), bucket, key)
-				if err := s3a.enforceObjectLockProtections(r, bucket, key, "", governanceBypassAllowed); err != nil {
+				lockReq := objectKeyPolicyRequest(r, r.Method, bucket, key, object.VersionId)
+				governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(lockReq, bucket, key)
+				if err := s3a.enforceObjectLockProtections(lockReq, bucket, key, "", governanceBypassAllowed); err != nil {
 					glog.V(2).Infof("DeleteMultipleObjectsHandler: object lock check failed for %s/%s: %v", bucket, key, err)
 					return s3err.ErrAccessDenied
 				}
