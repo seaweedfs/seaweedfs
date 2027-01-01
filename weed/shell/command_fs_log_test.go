@@ -190,3 +190,20 @@ func TestFsLogPurgeKeepsLogsStillNeeded(t *testing.T) {
 		})
 	}
 }
+
+// -daysAgo with a very large number, for "none", purged every log.
+func TestFsLogPurgeOlderThanManyDays(t *testing.T) {
+	for _, daysAgo := range []string{"106751", "106752", "1000000", "4294967295", "18446744073709551615"} {
+		stub := &stubFilerServer{entries: map[string]*filer_pb.Entry{
+			filer.SystemLogDir + "/2020-01-01": {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1577836800}},
+			filer.SystemLogDir + "/today":      {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix()}},
+		}}
+		commandEnv := startStubFiler(t, stub)
+		if err := (&commandFsLogPurge{}).Do([]string{"-daysAgo=" + daysAgo, "-filer=" + string(commandEnv.option.FilerAddress)}, commandEnv, &strings.Builder{}); err != nil {
+			t.Fatal(err)
+		}
+		if len(stub.deleted) > 0 {
+			t.Errorf("-daysAgo=%s deleted %v", daysAgo, stub.deleted)
+		}
+	}
+}
