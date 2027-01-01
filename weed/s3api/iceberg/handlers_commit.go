@@ -78,20 +78,23 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 	// is best effort end to end: the originals parsed already, so a repair
 	// that fails to re-parse is discarded rather than failing the commit.
 	// It writes files, so it waits until the updates are known to apply, and
-	// reports whether they changed.
-	manifestsRepaired := false
+	// reports whether they changed. What it wrote is removed again when the
+	// commit fails.
+	var repair *manifestRepair
+	defer func() { repair.discard(r.Context()) }()
 	repairManifests := func(location string) bool {
-		if manifestsRepaired {
+		if repair != nil {
 			return false
 		}
-		manifestsRepaired = true
-		repaired, changed := s.repairAddSnapshotManifests(r.Context(), location, raw.Updates)
+		repair = s.newManifestRepair(location)
+		repaired, changed := repair.repairAddSnapshotUpdates(r.Context(), raw.Updates)
 		if !changed {
 			return false
 		}
 		repairedUpdates, repairedStatistics, err := parseCommitUpdates(repaired)
 		if err != nil {
 			glog.Warningf("Iceberg: repaired updates failed to parse, keeping originals: %v", err)
+			repair.discard(r.Context())
 			return false
 		}
 		raw.Updates = repaired
@@ -258,6 +261,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 					updates:           req.Updates,
 					statisticsUpdates: statisticsUpdates,
 					stagedAt:          stagedAt,
+					repair:            repair,
 				})
 				if reqErr != nil {
 					writeError(w, reqErr.status, reqErr.errType, reqErr.message)
@@ -424,6 +428,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			return s.tablesManager.Execute(r.Context(), mgrClient, "UpdateTable", updateReq, nil, identityName)
 		})
 		if err == nil {
+			repair.keep()
 			tableMetadataCache.remember(bucketName, newMetadataLocation, metadataBytes, newMetadata, getResp.MetadataLocation)
 			result := CommitTableResponse{
 				MetadataLocation: newMetadataLocation,
@@ -434,8 +439,9 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// After any other failure the record may point at the file.
-		if registrationRefused(err) {
-			s.discardStagedMetadata(r.Context(), s3tables.GetTablePath(bucketName, flattenNamespacePath(namespace), tableName), metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken)
+		if !registrationRefused(err) ||
+			!s.discardStagedMetadata(r.Context(), s3tables.GetTablePath(bucketName, flattenNamespacePath(namespace), tableName), metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken) {
+			repair.keep()
 		}
 		if isS3TablesConflict(err) {
 			if attempt < maxCommitAttempts {
