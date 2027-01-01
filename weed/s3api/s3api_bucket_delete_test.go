@@ -282,11 +282,15 @@ func TestBucketHasUserObjects_DeepEmptyChain(t *testing.T) {
 // followingFiler gets what the other filer has after it was listed a few times.
 type followingFiler struct {
 	fakeBucketDeleteFiler
-	later map[string][]*filer_pb.Entry
-	lists atomic.Int32
+	later  map[string][]*filer_pb.Entry
+	lists  atomic.Int32
+	onList func()
 }
 
 func (f *followingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	if f.onList != nil {
+		f.onList()
+	}
 	if f.lists.Add(1) > 3 {
 		return (&fakeBucketDeleteFiler{entriesByDir: f.later}).ListEntries(req, stream)
 	}
@@ -328,6 +332,18 @@ func TestBucketHasUserObjects_FilersFollowEachOther(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+
+	t.Run("another filer becomes the current one", func(t *testing.T) {
+		first := &followingFiler{fakeBucketDeleteFiler: fakeBucketDeleteFiler{entriesByDir: empty}, later: empty}
+		connected, owner := startFakeFiler(t, first), startFakeFiler(t, &fakeBucketDeleteFiler{entriesByDir: object})
+		s3a := newFailoverTestServer(t, connected, owner)
+		s3a.option.BucketsPath = "/buckets"
+		first.onList = func() { s3a.filerClient.SwitchCurrentFiler(connected, owner) }
+		got, err := s3a.bucketHasUserObjects(context.Background(), "b")
+		require.NoError(t, err)
+		require.True(t, got)
+		require.Equal(t, owner, s3a.filerClient.GetCurrentFiler())
+	})
 
 	t.Run("not known yet", func(t *testing.T) {
 		connected := startFakeFiler(t, &fakeBucketDeleteFiler{entriesByDir: object})

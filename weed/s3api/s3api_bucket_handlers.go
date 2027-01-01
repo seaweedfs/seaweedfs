@@ -688,10 +688,15 @@ func (s3a *S3ApiServer) findUserObject(ctx context.Context, bucket string) (dir,
 	if err != nil || name != "" || s3a.filerClient == nil {
 		return
 	}
+	filers := s3a.filerClient.GetAllFilers()
+	if len(filers) == 1 {
+		return
+	}
+	// The current one too: it may be another than the one listed above.
 	var mu sync.Mutex
 	var asking sync.WaitGroup
-	for _, filer := range s3a.filerClient.GetAllFilers() {
-		if filer == s3a.filerClient.GetCurrentFiler() || s3a.ownerRecentlyUnreachable(filer) {
+	for _, filer := range filers {
+		if s3a.ownerRecentlyUnreachable(filer) {
 			continue
 		}
 		asking.Go(func() {
