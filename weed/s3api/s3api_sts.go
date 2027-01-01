@@ -250,10 +250,10 @@ func (h *STSHandlers) assumeRoleWithWebIdentity(ctx context.Context, request *st
 // HandleSTSRequest is the main entry point for STS requests
 // It routes requests based on the Action parameter
 func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
+	r = s3_constants.EnsureIdentityHolder(r) // for the end of the key
 	// The STS routes have no Auth wrapper that does this.
 	scrubInternalHeaders(r)
 	r, _ = request_id.Ensure(r)
-	r = s3_constants.EnsureIdentityHolder(r) // for the end of the key
 	body, err := readRequestBody(r, iamRequestBodyLimit)
 	if err != nil {
 		h.writeSTSErrorResponse(w, r, STSErrInvalidParameterValue, err)
