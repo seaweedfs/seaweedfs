@@ -88,8 +88,9 @@ func TestCatalogDeletesKeepLockedObjects(t *testing.T) {
 		fs.Put(nsPath, "t2", map[string][]byte{ExtendedKeyMetadata: meta})
 		putLockedFile(t, fs, nsPath, "object", lock)
 
-		status, _ := runHandler(t, m, fs.Client, "DeleteTable", &DeleteTableRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Name: "t2"})
+		status, resp := runHandler(t, m, fs.Client, "DeleteTable", deleteTableRequest(t, "t2"))
 		require.Equal(t, http.StatusConflict, status)
+		assert.Equal(t, ErrObjectLocked.Error(), resp.Message)
 		assert.NotNil(t, fs.Get(nsPath, "object"))
 	})
 
@@ -102,21 +103,30 @@ func TestCatalogDeletesKeepLockedObjects(t *testing.T) {
 		status, resp := runHandler(t, m, fs.Client, "DeleteView", deleteViewRequest(t, "v", ""))
 		require.Equal(t, http.StatusConflict, status)
 		assert.Equal(t, ErrCodeConflict, resp.Type)
+		assert.Equal(t, ErrObjectLocked.Error(), resp.Message)
 		assert.NotNil(t, fs.Get(path.Join(nsPath, "v", "metadata"), "v2.metadata.json"))
 		assert.NotContains(t, fs.Get(nsPath, "v").Extended, ExtendedKeyDeleting)
 	})
 
 	t.Run("namespace with a hidden file", func(t *testing.T) {
-		fs, m := startRenameManager(t)
+		fs, m := startEmptyBucket(t)
+		nsMeta, err := json.Marshal(namespaceMetadata{Namespace: []string{"ns"}, OwnerAccountID: DefaultAccountID})
+		require.NoError(t, err)
+		fs.Put(GetTableBucketPath(renameTestBucket), "ns", map[string][]byte{ExtendedKeyMetadata: nsMeta})
 		putLockedFile(t, fs, nsPath, ".hidden", lock)
 
 		status, resp := runHandler(t, m, fs.Client, "DeleteNamespace", deleteNamespaceRequest(t))
 		require.Equal(t, http.StatusConflict, status)
 		assert.Equal(t, ErrCodeNamespaceNotEmpty, resp.Type)
+		assert.Equal(t, ErrObjectLocked.Error(), resp.Message)
 		assert.NotNil(t, fs.Get(nsPath, ".hidden"))
 		ns := fs.Get(GetTableBucketPath(renameTestBucket), "ns")
 		require.NotNil(t, ns)
 		assert.NotContains(t, ns.Extended, ExtendedKeyDeleting)
+
+		putLockedFile(t, fs, nsPath, ".hidden", nil)
+		requireOK(t, m, fs, "DeleteNamespace", deleteNamespaceRequest(t))
+		assert.Nil(t, fs.Get(GetTableBucketPath(renameTestBucket), "ns"))
 	})
 
 	t.Run("bucket with hidden files", func(t *testing.T) {
@@ -130,6 +140,7 @@ func TestCatalogDeletesKeepLockedObjects(t *testing.T) {
 		status, resp := runHandler(t, m, fs.Client, "DeleteTableBucket", deleteTableBucketRequest(t))
 		require.Equal(t, http.StatusConflict, status)
 		assert.Equal(t, ErrCodeBucketNotEmpty, resp.Type)
+		assert.Equal(t, ErrObjectLocked.Error(), resp.Message)
 		assert.NotNil(t, fs.Get(objectsDir, objectsName))
 		assert.NotNil(t, fs.Get(bucketPath, ".a"))
 		assert.NotNil(t, fs.Get(bucketPath, ".z"))
