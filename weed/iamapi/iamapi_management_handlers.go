@@ -1320,7 +1320,14 @@ func persistGroupAction(ctx context.Context, cm *credential.CredentialManager, s
 	switch values.Get("Action") {
 	case "DeleteGroup":
 		return true, cm.DeleteGroup(ctx, groupName)
-	case "UpdateGroup", "AddUserToGroup", "RemoveUserFromGroup", "AttachGroupPolicy", "DetachGroupPolicy", "PutGroupPolicy", "DeleteGroupPolicy":
+	case "UpdateGroup", "AddUserToGroup", "RemoveUserFromGroup", "AttachGroupPolicy", "DetachGroupPolicy":
+	case "PutGroupPolicy", "DeleteGroupPolicy":
+		// Only for the S3 servers, which read the policies of a group when they get the group.
+		group, err := cm.GetGroup(ctx, groupName)
+		if err != nil {
+			return true, err
+		}
+		return true, cm.UpdateGroup(ctx, group)
 	default:
 		return false, nil
 	}

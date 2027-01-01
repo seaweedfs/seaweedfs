@@ -9,9 +9,11 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go/service/iam"
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"google.golang.org/protobuf/proto"
@@ -37,6 +39,28 @@ func copiedActions(actions, made []string) (copied []string) {
 		copied = slices.DeleteFunc(copied, func(action string) bool { return action != s3_constants.ACTION_ADMIN })
 	}
 	return copied
+}
+
+// removeActions removes actions from a user as it is stored by now: another server may have
+// changed the user since this one loaded it. A user without any of them is not written.
+func removeActions(ctx context.Context, cm *credential.CredentialManager, userName string, actions []string) error {
+	stored, err := cm.GetUser(ctx, userName)
+	if errors.Is(err, credential.ErrUserNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	remaining := without(stored.Actions, actions)
+	if len(remaining) == len(stored.Actions) {
+		return nil
+	}
+	user := proto.Clone(stored).(*iam_pb.Identity)
+	user.Actions = remaining
+	if err := cm.UpdateUser(ctx, userName, user); !errors.Is(err, credential.ErrUserNotFound) {
+		return err
+	}
+	return nil
 }
 
 func without(actions, removed []string) []string {
@@ -69,8 +93,12 @@ func (iama *IamApiServer) dropPolicyActions(s3cfg *iam_pb.S3ApiConfiguration, po
 		}
 		glog.V(0).Infof("user %s loses the actions %v with the policy that they stand for", ident.Name, copied)
 		ident.Actions = without(ident.Actions, copied)
-		if err := iama.storeIdentity(s3cfg, ident.Name); err != nil {
-			return err
+		if cm := iama.targetedCredentialManager(ident.Name); cm == nil {
+			if err := iama.storeIdentity(s3cfg, ident.Name); err != nil {
+				return err
+			}
+		} else if err := removeActions(context.Background(), cm, ident.Name, copied); err != nil {
+			return &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
 		}
 	}
 	return nil
@@ -109,12 +137,13 @@ func usersOfPolicy(s3cfg *iam_pb.S3ApiConfiguration, policyName string) (userNam
 
 // dropStoredPolicyActions runs tryDropStoredPolicyActions until it succeeds or ctx is done.
 func (iama *IamApiServer) dropStoredPolicyActions(ctx context.Context) {
+	warned := make(map[string]bool)
 	for wait := time.Second; ; wait = min(2*wait, time.Minute) {
-		err := iama.tryDropStoredPolicyActions(ctx)
+		err := iama.tryDropStoredPolicyActions(ctx, warned)
 		if err == nil {
 			return
 		}
-		glog.V(1).Infof("remove the actions that stand for policies from the stored users: %v", err)
+		glog.Warningf("remove the actions that stand for policies from the stored users: %v", err)
 		select {
 		case <-ctx.Done():
 			return
@@ -126,8 +155,9 @@ func (iama *IamApiServer) dropStoredPolicyActions(ctx context.Context) {
 // tryDropStoredPolicyActions removes from the stored users the actions made of the policies
 // that they have. What they may do stays the same: the S3 servers do not use the actions of a
 // user with a policy, other than Admin. So Admin is only logged, and so are the actions of a
-// policy that the user does not have: it may have been taken from the user before.
-func (iama *IamApiServer) tryDropStoredPolicyActions(ctx context.Context) error {
+// policy that the user does not have: it may have been taken from the user before. warned has
+// the users who were logged. An error for one user does not stop the others.
+func (iama *IamApiServer) tryDropStoredPolicyActions(ctx context.Context, warned map[string]bool) error {
 	policyLock.Lock()
 	defer policyLock.Unlock()
 
@@ -175,6 +205,7 @@ func (iama *IamApiServer) tryDropStoredPolicyActions(ctx context.Context) error 
 		}
 	}
 	groupsOfUser := buildUserGroupsIndex(config)
+	var failed []error
 
 	for _, ident := range config.Identities {
 		if ident.IsStatic || len(ident.Actions) == 0 {
@@ -182,7 +213,8 @@ func (iama *IamApiServer) tryDropStoredPolicyActions(ctx context.Context) error 
 		}
 		inlineActions, err := computeAggregatedActionsForUser(iama, ident.Name, &policies)
 		if err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("user %s: %w", ident.Name, err))
+			continue
 		}
 		policyNames, groupNames := slices.Clone(ident.PolicyNames), map[string]bool{}
 		for _, groupName := range groupsOfUser[ident.Name] {
@@ -208,24 +240,19 @@ func (iama *IamApiServer) tryDropStoredPolicyActions(ctx context.Context) error 
 				unclearPolicies = append(unclearPolicies, name)
 			}
 		}
-		if unclear = without(unclear, copied); len(unclear) > 0 {
+		if unclear = without(unclear, copied); len(unclear) > 0 && !warned[ident.Name] {
+			warned[ident.Name] = true
 			slices.Sort(unclear)
 			glog.Warningf("user %s has the actions %v. If they were not given to the user directly, an earlier version made them of one of the policies %q, and s3.configure -delete in weed shell removes them", ident.Name, slices.Compact(unclear), unclearPolicies)
 		}
 		if len(copied) == 0 {
 			continue
 		}
-		user, err := cm.GetUser(ctx, ident.Name)
-		if err == nil {
-			user = proto.Clone(user).(*iam_pb.Identity)
-			user.Actions = without(user.Actions, copied)
-			err = cm.UpdateUser(ctx, ident.Name, user)
-		}
-		if err != nil {
-			glog.Errorf("user %s keeps the actions %v, which stand for its policies: %v", ident.Name, copied, err)
+		if err := removeActions(ctx, cm, ident.Name, copied); err != nil {
+			failed = append(failed, fmt.Errorf("user %s: %w", ident.Name, err))
 			continue
 		}
 		glog.V(0).Infof("removed the actions %v of user %s, which stand for its policies", copied, ident.Name)
 	}
-	return nil
+	return errors.Join(failed...)
 }

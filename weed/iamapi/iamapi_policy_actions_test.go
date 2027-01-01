@@ -3,6 +3,7 @@ package iamapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
+	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -236,5 +238,112 @@ func TestStoredPolicyActionsGoAtStart(t *testing.T) {
 		stored, err := s.cm.GetUser(ctx, user)
 		require.NoError(t, err)
 		require.ElementsMatch(t, want, stored.Actions, user)
+	}
+}
+
+// changingStore runs meanwhile once after the configuration is loaded, as another server that
+// writes the same store.
+type changingStore struct {
+	*memory.MemoryStore
+	meanwhile func()
+	failing   string // the user whose next update fails
+	updated   []string
+}
+
+func (s *changingStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiConfiguration, error) {
+	config, err := s.MemoryStore.LoadConfiguration(ctx)
+	if s.meanwhile != nil {
+		s.meanwhile()
+		s.meanwhile = nil
+	}
+	return config, err
+}
+
+func (s *changingStore) UpdateUser(ctx context.Context, userName string, user *iam_pb.Identity) error {
+	if s.failing == userName {
+		s.failing = ""
+		return errors.New("not now")
+	}
+	s.updated = append(s.updated, userName)
+	return s.MemoryStore.UpdateUser(ctx, userName, user)
+}
+
+func newChangingServer(t *testing.T, actions []string) (*policyActionsServer, *changingStore) {
+	t.Helper()
+	ctx := context.Background()
+	s := newPolicyActionsServer(t, &iam_pb.Identity{Actions: actions})
+	store := &changingStore{MemoryStore: s.cm.Store.(*memory.MemoryStore)}
+	s.cm.Store = store
+	require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "other", Actions: actions}))
+	require.NoError(t, store.CreateGroup(ctx, &iam_pb.Group{Name: "uploaders", Members: []string{"member", "other"}}))
+	require.NoError(t, store.PutGroupInlinePolicy(ctx, "uploaders", "p", policyDocument(t, readWritePolicy)))
+	return s, store
+}
+
+// What another server changes of a user while the actions are removed stays changed.
+func TestRemovingActionsKeepsOtherChanges(t *testing.T) {
+	ctx := context.Background()
+	requests := map[string]func(*policyActionsServer){
+		"start": func(s *policyActionsServer) { s.dropStoredPolicyActions(ctx) },
+	}
+	for _, request := range []string{
+		"Action=UpdateGroup&GroupName=uploaders&Disabled=true",
+		"Action=RemoveUserFromGroup&GroupName=uploaders&UserName=member",
+		"Action=DeleteGroupPolicy&GroupName=uploaders&PolicyName=p",
+		"Action=PutGroupPolicy&GroupName=uploaders&PolicyName=p&PolicyDocument=" + url.QueryEscape(uploadPolicy),
+	} {
+		requests[strings.Split(request, "&")[0]] = func(s *policyActionsServer) { s.do(request) }
+	}
+	for name, run := range requests {
+		t.Run(name, func(t *testing.T) {
+			s, store := newChangingServer(t, append([]string{"List"}, readWriteActions...))
+			store.meanwhile = func() {
+				require.NoError(t, store.DeleteAccessKey(ctx, "member", memberAccessKey))
+			}
+			run(s)
+			member, err := store.GetUser(ctx, "member")
+			require.NoError(t, err)
+			require.Empty(t, member.Credentials, "the access key was revoked")
+			require.Equal(t, []string{"List"}, member.Actions)
+		})
+		t.Run(name+"/user deleted", func(t *testing.T) {
+			s, store := newChangingServer(t, readWriteActions)
+			store.meanwhile = func() { require.NoError(t, store.DeleteUser(ctx, "member")) }
+			run(s)
+			_, err := store.GetUser(ctx, "member")
+			require.ErrorIs(t, err, credential.ErrUserNotFound)
+		})
+		t.Run(name+"/nothing to remove", func(t *testing.T) {
+			s, store := newChangingServer(t, []string{"List"})
+			run(s)
+			require.Empty(t, store.updated)
+		})
+	}
+}
+
+// A group is saved after a change of its policies only for the S3 servers.
+func TestGroupPolicyKeepsOtherChangesOfTheGroup(t *testing.T) {
+	ctx := context.Background()
+	s, store := newChangingServer(t, nil)
+	store.meanwhile = func() {
+		require.NoError(t, store.UpdateGroup(ctx, &iam_pb.Group{Name: "uploaders", Members: []string{"other"}}))
+	}
+	s.do("Action=PutGroupPolicy&GroupName=uploaders&PolicyName=p&PolicyDocument=" + url.QueryEscape(uploadPolicy))
+	group, err := store.GetGroup(ctx, "uploaders")
+	require.NoError(t, err)
+	require.Equal(t, []string{"other"}, group.Members)
+}
+
+func TestStartGoesOnAfterAnErrorAndReportsIt(t *testing.T) {
+	ctx := context.Background()
+	for _, failing := range []string{"member", "other"} {
+		s, store := newChangingServer(t, readWriteActions)
+		store.failing = failing
+		warned := make(map[string]bool)
+		require.ErrorContains(t, s.tryDropStoredPolicyActions(ctx, warned), failing)
+		require.Len(t, store.updated, 1, "the other user")
+		require.NoError(t, s.tryDropStoredPolicyActions(ctx, warned))
+		require.ElementsMatch(t, []string{"member", "other"}, store.updated)
+		require.Empty(t, s.actions())
 	}
 }
