@@ -498,12 +498,73 @@ func TestRenameKeepsTheRemoteObjectOfAFolder(t *testing.T) {
 			store.entries["/buckets/b/src/key"] = folder("/buckets/b/src/key", 101, stamped)
 			store.entries["/buckets/b/src/key/a.jpg"] = remoteOnlyRenameEntry("/buckets/b/src/key/a.jpg", 102)
 			store.entries["/buckets/b/dst/key"] = folder("/buckets/b/dst/key", 103, stamped)
+			queue := &captureQueue{}
+			swapNotificationQueue(t, queue)
 
 			require.NoError(t, renameFile(server, "/buckets/b/src/key", "/buckets/b/dst/key"))
 
-			assert.NotContains(t, client.recorded(), "delete origin/src/key")
-			assert.NotContains(t, client.recorded(), "delete origin/dst/key")
-			assert.Contains(t, client.recorded(), "copy origin/src/key/a.jpg origin/dst/key/a.jpg")
+			assert.Equal(t, []string{
+				"copy origin/src/key/a.jpg origin/dst/key/a.jpg",
+				"delete origin/src/key/a.jpg",
+			}, client.recorded())
+			events := queue.snapshot()
+			require.Len(t, events, 3)
+			assert.True(t, filer.IsMetadataOnlyDelete(events[0].notification.OldEntry), "the sync must not remove the replaced folder")
+		})
+	}
+}
+
+// On a store that can refuse the commit, the remote object of a folder goes only once
+// the change that takes it off is stored.
+func TestRemovedPrefixObjectLeavesTheRemoteAfterTheCommit(t *testing.T) {
+	const key = "/buckets/b/src/key"
+	stripped := func() *filer_pb.Entry {
+		return newDirectoryEntry(key, 101).ToProtoEntry()
+	}
+	for _, tc := range []struct {
+		name    string
+		lookups int // the commits before that of the change
+		strip   func(*FilerServer) error
+	}{
+		{"update", 1, func(server *FilerServer) error {
+			_, err := server.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{Directory: "/buckets/b/src", Entry: stripped()})
+			return err
+		}},
+		{"transaction", 0, func(server *FilerServer) error {
+			resp, err := server.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+				LockKey:   key,
+				Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_EXISTS}}},
+				Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_PUT, Directory: "/buckets/b/src", Entry: stripped()}},
+			})
+			if err == nil && resp.Error != "" {
+				err = errors.New(resp.Error)
+			}
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &renameRemoteClient{}
+			server, base := newRenameRemoteTestServer(t, client)
+			store := &txnRenameStore{renameTestStore: base}
+			server.filer.Store = filer.NewFilerStoreWrapper(conflictRefusingStore{store})
+			folder := remoteOnlyRenameEntry(key, 101)
+			folder.Mode |= os.ModeDir | 0111
+			folder.Extended = map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")}
+			store.entries[key] = folder
+
+			store.refuse = func(commit int) error {
+				if commit <= tc.lookups {
+					return nil
+				}
+				return writeConflict(commit)
+			}
+			require.Error(t, tc.strip(server))
+			assert.Empty(t, client.recorded(), "the commit was refused")
+
+			store.refuse = nil
+			require.NoError(t, tc.strip(server))
+			assert.Equal(t, []string{"delete origin/src/key"}, client.recorded())
+			assert.Nil(t, store.entries[key].Remote)
 		})
 	}
 }

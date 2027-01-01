@@ -1,6 +1,7 @@
 package filer
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -35,6 +36,22 @@ func RemovesPrefixObject(message *filer_pb.EventNotification) bool {
 	_, marked := oldEntry.Extended[s3_constants.SeaweedFSPrefixObject]
 	return (marked || oldEntry.RemoteEntry != nil) &&
 		newEntry.RemoteEntry == nil && !newEntry.IsPrefixObject() && len(newEntry.Content) == 0
+}
+
+// DeleteRemovedPrefixObject deletes the remote object of the directory oldEntry if
+// writing newEntry over it takes the object off.
+func (f *Filer) DeleteRemovedPrefixObject(ctx context.Context, oldEntry, newEntry *Entry, isFromOtherCluster bool) error {
+	if oldEntry == nil || !f.holdsRemotePrefixObject(oldEntry) || !RemovesPrefixObject(&filer_pb.EventNotification{
+		OldEntry: oldEntry.ToProtoEntry(), NewEntry: newEntry.ToProtoEntry(), IsFromOtherCluster: isFromOtherCluster,
+	}) {
+		return nil
+	}
+	if err := f.deletePrefixObjectFromRemote(ctx, oldEntry); err != nil {
+		return err
+	}
+	// the event has the stamp of newEntry
+	f.noteRemoteDeletion(newEntry.FullPath, false, cmp.Or(newEntry.CommitTsNs, f.LogFenceTsNs()))
+	return nil
 }
 
 // holdsRemotePrefixObject reports a directory under a remote mount that holds an
