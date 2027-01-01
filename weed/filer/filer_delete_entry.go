@@ -725,15 +725,7 @@ const collectionDeleteTimeout = 15 * time.Second
 func (f *Filer) bucketCollection(ctx context.Context, bucket string) (collection string) {
 	bucketDir := f.DirBucketsPath + "/" + bucket + "/"
 	rules := f.FilerConf.Snapshot()
-	resolve := func(dir, name string) string {
-		if f.MasterClient != nil {
-			if group := f.MasterClient.FilerGroup; group != "" {
-				return group + "_" + name
-			}
-		}
-		return util.Nvl(rules.MatchStorageRule(dir).Collection, name)
-	}
-	collection = resolve(bucketDir, bucket)
+	collection = f.collectionOfBucket(rules, bucket)
 
 	// Rule-less writes outside buckets fall back to the filer's default
 	// collection, so a bucket resolving there shares it with them. The
@@ -758,13 +750,22 @@ func (f *Filer) bucketCollection(ctx context.Context, bucket string) (collection
 		}
 	}
 
+	// Clients can name a collection that no rule shows.
+	if marked, err := f.isMarkedShared(ctx, collection); err != nil {
+		glog.ErrorfCtx(ctx, "find the mark of collection %s: %v", collection, err)
+		return ""
+	} else if marked {
+		glog.V(1).InfofCtx(ctx, "collection %s of bucket %s is used by others, as %s says", collection, bucket, sharedCollectionMark(collection))
+		return ""
+	}
+
 	siblings, err := f.listBuckets(ctx)
 	if err != nil {
 		glog.ErrorfCtx(ctx, "list buckets for collection check: %v", err)
 		return ""
 	}
 	for _, sibling := range siblings {
-		if sibling != bucket && resolve(f.DirBucketsPath+"/"+sibling+"/", sibling) == collection {
+		if sibling != bucket && f.collectionOfBucket(rules, sibling) == collection {
 			return ""
 		}
 	}

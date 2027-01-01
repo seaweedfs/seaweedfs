@@ -173,6 +173,9 @@ type Filer struct {
 	// assignPool hands out the file ids of uploads, drawn from the master in
 	// batches. Nil until InitAssignPool.
 	assignPool *assignPool
+	// sharedCollections are the collections known to have a mark in
+	// SharedCollectionsDir.
+	sharedCollections sync.Map
 	// startedTsNs is when this process started. UniqueFilerId is new on every
 	// start, so log files named before it may be an earlier run's.
 	startedTsNs int64
@@ -820,6 +823,11 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	}()
 
 	if oldEntry == nil {
+		if f.IsBucket(entry) {
+			if err := f.noteCollectionBeforeBucket(ctx, entry); err != nil {
+				return err
+			}
+		}
 		f.ensureEntryInode(entry)
 		f.stampEntryCommitTsNs(entry)
 		stamped = true

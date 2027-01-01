@@ -285,6 +285,9 @@ func TestResolveAssignStorageOptionKeepsScopedCallerInPathCollection(t *testing.
 	if resp, err := fs.AssignVolume(scoped, &filer_pb.AssignVolumeRequest{Path: path, Collection: "other", Count: 1}); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("scoped AssignVolume into another collection: resp=%v err=%v, want PermissionDenied", resp, err)
 	}
+	store := newRenameTestStore()
+	fs.filer = newRenameTestFiler(t, store)
+	fs.filer.DirBucketsPath = "/buckets"
 	so, err := fs.resolveAssignStorageOption(context.Background(), &filer_pb.AssignVolumeRequest{Path: path, Collection: "other"})
 	if err != nil || so.Collection != "other" {
 		t.Fatalf("unscoped assign: so=%+v err=%v, want collection other", so, err)
@@ -297,5 +300,30 @@ func TestAssignVolumePlacementOnly(t *testing.T) {
 	resp, err := fs.AssignVolume(ctx, &filer_pb.AssignVolumeRequest{Path: "/buckets/zot/alice/file", Count: 1})
 	if err != nil || resp.GetCollection() != "zot" || resp.GetFileId() != "" || resp.GetLocation() != nil {
 		t.Fatalf("placement-only response %v, %v", resp, err)
+	}
+}
+
+// A bucket of that name keeps the collection when it is deleted.
+func TestAssignMarksACollectionNamedOutsideItsBucket(t *testing.T) {
+	store := newRenameTestStore()
+	fs := newAssignTestServer(filer.NewFilerConf(), "")
+	fs.filer = newRenameTestFiler(t, store)
+	fs.filer.DirBucketsPath = "/buckets"
+	for _, tc := range []struct {
+		path, collection string
+		marked           bool
+	}{
+		{"/share/plan.txt", "", false},
+		{"/buckets/zot/plan.txt", "", false},
+		{"/buckets/zot/plan.txt", "zot", false},
+		{"/share/plan.txt", "zot", true},
+	} {
+		if _, err := fs.resolveAssignStorageOption(context.Background(), &filer_pb.AssignVolumeRequest{Path: tc.path, Collection: tc.collection}); err != nil {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+		_, err := fs.filer.FindEntry(context.Background(), filer.SharedCollectionsDir+"/zot")
+		if marked := err == nil; marked != tc.marked {
+			t.Errorf("%+v: marked %v (%v)", tc, marked, err)
+		}
 	}
 }

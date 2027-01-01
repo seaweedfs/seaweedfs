@@ -15,6 +15,7 @@ func (f *Filer) onMetadataChangeEvent(event *filer_pb.SubscribeMetadataResponse)
 	f.maybeReloadNotificationWebhooks(event)
 	f.maybeReloadRemoteStorageConfigurationAndMapping(event)
 	f.onBucketEvents(event)
+	f.onSharedCollectionEvents(event)
 	f.onEmptyFolderCleanupEvents(event)
 	f.onRemoteDeletionEvents(event)
 }

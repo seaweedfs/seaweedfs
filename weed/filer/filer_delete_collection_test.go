@@ -24,7 +24,9 @@ import (
 // consider itself connected, and records every CollectionDelete it is asked for.
 type collectionDeleteMaster struct {
 	master_pb.UnimplementedSeaweedServer
-	calls chan collectionDeleteCall
+	calls       chan collectionDeleteCall
+	collections []string
+	listErr     error
 }
 
 type collectionDeleteCall struct {
@@ -53,6 +55,14 @@ func (m *collectionDeleteMaster) CollectionDelete(ctx context.Context, req *mast
 	}
 	m.calls <- call
 	return &master_pb.CollectionDeleteResponse{}, nil
+}
+
+func (m *collectionDeleteMaster) CollectionList(context.Context, *master_pb.CollectionListRequest) (*master_pb.CollectionListResponse, error) {
+	resp := &master_pb.CollectionListResponse{}
+	for _, name := range m.collections {
+		resp.Collections = append(resp.Collections, &master_pb.Collection{Name: name})
+	}
+	return resp, m.listErr
 }
 
 // hookedStore is the stub store with one extra seam: a callback that runs once
