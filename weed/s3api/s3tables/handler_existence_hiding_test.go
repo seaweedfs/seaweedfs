@@ -493,3 +493,19 @@ func TestAbsentTargetGrantHonorsTableIdentityDeny(t *testing.T) {
 	require.True(t, authorize(""), "the grant lets the caller learn the table is absent")
 	require.False(t, authorize(arn), "a Deny on the table refuses")
 }
+
+// A bucket policy that cannot be read refuses everyone but the admin, who learns
+// that a table is absent.
+func TestAbsentTargetUnderAnUnreadablePolicy(t *testing.T) {
+	fs, m := startRenameManager(t)
+	m.SetTrusted(false)
+	arn, err := BuildTableARN(DefaultRegion, DefaultAccountID, renameTestBucket, "ns", "ghost")
+	require.NoError(t, err)
+	fs.Get(TablesPath, renameTestBucket).Extended[ExtendedKeyPolicy] = []byte(`[]`)
+	for account, want := range map[string]bool{s3_constants.AccountAdminId: true, "111111111111": false} {
+		identity := &testIdentity{Name: account, Account: &testIdentityAccount{Id: account}, Actions: []string{s3_constants.ACTION_ADMIN}}
+		req, err := newManagerRequest(s3_constants.SetIdentityInContext(assignedCtx(), identity), "ListTagsForResource", nil, account)
+		require.NoError(t, err)
+		assert.Equal(t, want, m.handler.authorizeAbsentTarget(req, NewManagerClient(fs.Client), "ListTagsForResource", renameTestBucket, "ns", "ghost", arn, nil), account)
+	}
+}

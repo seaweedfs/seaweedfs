@@ -2485,7 +2485,7 @@ func (iam *IdentityAccessManagement) authorizeRequest(r *http.Request, identity 
 				if allowed {
 					glog.V(3).Infof("Bucket policy allows %s to %s on %s/%s (bypassing IAM)", identity.Name, action, bucket, object)
 					policyAllows = true
-				} else {
+				} else if !iam.policyEngine.repairs(identity, action, bucket) {
 					// Policy explicitly denies this action - deny access immediately
 					// Note: Explicit Deny in bucket policy overrides all other permissions
 					glog.V(3).Infof("Bucket policy explicitly denies %s to %s on %s/%s", identity.Name, action, bucket, object)

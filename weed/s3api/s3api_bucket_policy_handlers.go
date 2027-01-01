@@ -25,7 +25,8 @@ const BUCKET_POLICY_METADATA_KEY = "s3-bucket-policy"
 
 // Sentinel errors for bucket policy operations
 var (
-	ErrPolicyNotFound = errors.New("bucket policy not found")
+	ErrPolicyNotFound   = errors.New("bucket policy not found")
+	errPolicyUnreadable = errors.New("failed to parse stored bucket policy")
 	// ErrBucketNotFound is already defined in s3api_object_retention.go
 )
 
@@ -146,7 +147,7 @@ func (s3a *S3ApiServer) DeleteBucketPolicyHandler(w http.ResponseWriter, r *http
 	}
 
 	// Check if bucket policy exists
-	if _, err := s3a.getBucketPolicy(bucket); err != nil {
+	if _, err := s3a.getBucketPolicy(bucket); err != nil && !errors.Is(err, errPolicyUnreadable) {
 		if errors.Is(err, ErrPolicyNotFound) {
 			w.WriteHeader(http.StatusNoContent)
 		} else if errors.Is(err, ErrBucketNotFound) {
@@ -198,7 +199,7 @@ func (s3a *S3ApiServer) getBucketPolicy(bucket string) (*policy_engine.PolicyDoc
 		}
 
 		if err := json.Unmarshal(policyJSON, &policyDoc); err != nil {
-			return fmt.Errorf("failed to parse stored bucket policy: %v", err)
+			return fmt.Errorf("%w: %v", errPolicyUnreadable, err)
 		}
 
 		return nil
