@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
@@ -148,13 +149,21 @@ func (o *occurrences) UnmarshalJSON(value []byte) error {
 
 // SubmittedPolicy is a policy that a caller sends. An element that no policy has
 // is an error in it, as in AWS: dropped like in a stored policy, a misspelt
-// Condition would leave a statement that allows more than its author wrote.
+// Condition would leave a statement that allows more than its author wrote. The same
+// goes for a condition operator that the engine does not have.
 type SubmittedPolicy struct{ PolicyDocument }
 
 // UnmarshalJSON implements json.Unmarshaler for SubmittedPolicy
 func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 	if err := p.PolicyDocument.unmarshal(data, true); err != nil {
 		return errors.New(strings.TrimPrefix(err.Error(), "json: "))
+	}
+	for i, statement := range p.Statement {
+		for operator := range statement.Condition {
+			if err := policy_engine.CheckOperator(operator); err != nil {
+				return fmt.Errorf("statement %d: %w", i, err)
+			}
+		}
 	}
 	return nil
 }
@@ -1051,6 +1060,13 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 	}
 
 	for conditionType, conditionBlock := range conditions {
+		if err := policy_engine.CheckOperator(conditionType); err != nil {
+			glog.Warningf("%s statement: %v", effect, err)
+			if effect == "Deny" {
+				continue // the other conditions decide
+			}
+			return false
+		}
 		for key, value := range conditionBlock {
 			if policy_engine.CanonicalConditionKey(key) != policy_engine.CopySourceKey || strings.Contains(conditionType, "Null") {
 				continue
@@ -1237,7 +1253,7 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 		return e.evaluateNullCondition(block, evalCtx)
 
 	default:
-		// Unknown condition types default to false (more secure)
+		// matchesConditions has checked the operator
 		return false
 	}
 }
