@@ -3,11 +3,13 @@
 package mount
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestSetXAttrCopiesValueBuffer reproduces the bug from
@@ -61,5 +63,34 @@ func TestSetXAttrCopiesValueBuffer(t *testing.T) {
 	}
 	if got := string(dest[:n]); got != "test,in" {
 		t.Fatalf("GetXAttr value = %q, want %q (buffer aliasing leaked into stored xattr)", got, "test,in")
+	}
+}
+
+// Incremental backups find a file whose extended attributes changed by its ctime.
+func TestXAttrChangeMovesCtime(t *testing.T) {
+	for name, change := range map[string]func(*WFS) fuse.Status{"set": staleSetXAttr, "remove": staleRemoveXAttr} {
+		for _, open := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s open=%v", name, open), func(t *testing.T) {
+				entry := attributeAppendEntry(1)
+				entry.Attributes.Ctime = 10
+				wfs, fake := staleEntryMount(t, entry, proto.Clone(entry).(*filer_pb.Entry))
+				var fh *FileHandle
+				if open { // with a write that is not flushed
+					fh, _, _, _ = wfs.fhMap.AcquireFileHandle(wfs, 42, proto.Clone(entry).(*filer_pb.Entry), 0, 0)
+					fh.RememberPath("/dir/file")
+					fh.dirtyMetadata.Store(true)
+				}
+				if code := change(wfs); code != fuse.OK {
+					t.Fatal(code)
+				}
+				changed := fake.entry
+				if open {
+					changed = fh.GetEntry().GetEntry()
+				}
+				if a := changed.Attributes; a.Ctime == 10 || a.Mtime != 10 {
+					t.Errorf("ctime %d, mtime %d; want a new ctime and the mtime as it was", a.Ctime, a.Mtime)
+				}
+			})
+		}
 	}
 }

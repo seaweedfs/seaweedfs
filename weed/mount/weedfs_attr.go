@@ -590,12 +590,15 @@ func (wfs *WFS) applySetAttr(path util.FullPath, input *fuse.SetAttrIn, entry *f
 		entry.Attributes.MtimeNs = int32(mtime.Nanosecond())
 	}
 
-	// POSIX: update ctime on any metadata change.
+	stampCtime(entry)
+	return fuse.OK
+}
+
+// stampCtime sets the ctime, which POSIX wants on any metadata change.
+func stampCtime(entry *filer_pb.Entry) {
 	now := time.Now()
 	entry.Attributes.Ctime = now.Unix()
 	entry.Attributes.CtimeNs = int32(now.Nanosecond())
-
-	return fuse.OK
 }
 
 // clearsSetID reports whether mode is was, or was without set-ID bits: what a write
