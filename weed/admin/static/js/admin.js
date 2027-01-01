@@ -1883,12 +1883,13 @@ function escapeHtmlForAttribute(text) {
     return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-// Returns text as one word of a shell command. A backslash stays outside the
+// Returns text as one word of a shell command. zsh expands "=" at its start and
+// after ":". A backslash stays outside the
 // quotes for fish; control characters are spelled out, since a terminal acts on
 // them before the shell sees a quote.
 function shellQuote(text) {
     text = String(text ?? '');
-    if (/^[\w@%+=:,./-]+$/.test(text)) return text;
+    if (/^[\w@%+,./-]+=*$/.test(text)) return text;
     return "'" + text
         .replace(/['\\]/g, c => `'\\${c}'`)
         .replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]+/g, controls => `'"$(printf '` +

@@ -29,7 +29,7 @@ func TestExportCommandsQuoteTheSecret(t *testing.T) {
 	const plain = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY="
 	secrets := []string{
 		plain,
-		"two words", "line\necho more", "line\n", "a;echo more", "$(echo more)`echo more`$HOME", "<b>&amp;\"'",
+		"=ls", "a:=ls", "==", "two words", "line\necho more", "line\n", "a;echo more", "$(echo more)`echo more`$HOME", "<b>&amp;\"'",
 		`'; echo more; '`, `\'; echo more; \'`, `back\slash\`, "!! # ~ *", "", "schlüssel",
 		"tab\there", "cr\r\n", "\x15echo more\r", "\x1b[201~\x03echo more\n", "\u009b1", "\x7f7",
 	}
