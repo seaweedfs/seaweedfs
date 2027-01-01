@@ -117,6 +117,20 @@ func computePackedPolicySize(policyJSON string) *int64 {
 	return &pct
 }
 
+// stsRequestBodyLimit leaves room for all parameters at their longest, URL-encoded.
+const stsRequestBodyLimit = 256 << 10
+
+// stsParameterLimits has the longest values that AWS takes, and a bound for those
+// that AWS does not have. The limits of Policy, Name and RoleSessionName are checked
+// with the rest of their format.
+var stsParameterLimits = map[string]int{
+	"WebIdentityToken": 20000,
+	"RoleArn":          2048,
+	"ExternalId":       1224,
+	"LDAPUsername":     4096,
+	"LDAPPassword":     4096,
+}
+
 // parseDurationSecondsWithBounds parses and validates the DurationSeconds parameter
 // against the given min and max bounds. Returns nil if the parameter is not provided.
 func parseDurationSecondsWithBounds(r *http.Request, minSec, maxSec int64) (*int64, STSErrorCode, error) {
@@ -231,7 +245,7 @@ func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
 	// The STS routes have no Auth wrapper that does this.
 	scrubInternalHeaders(r)
 	r, _ = request_id.Ensure(r)
-	body, err := readRequestBody(r, iamRequestBodyLimit)
+	body, err := readRequestBody(r, stsRequestBodyLimit)
 	if err != nil {
 		h.writeSTSErrorResponse(w, r, STSErrInvalidParameterValue, err)
 		return
@@ -242,6 +256,12 @@ func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
+	for name, limit := range stsParameterLimits {
+		if len(r.Form.Get(name)) > limit {
+			h.writeSTSErrorResponse(w, r, STSErrInvalidParameterValue, fmt.Errorf("%s must not be longer than %d characters", name, limit))
+			return
+		}
+	}
 
 	// Validate API version
 	version := r.Form.Get(stsVersion)

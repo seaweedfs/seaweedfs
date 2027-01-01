@@ -24,6 +24,11 @@ type SigningKey []byte
 // scheme name itself is matched case-insensitively when parsing (see GetJwt).
 const BearerPrefix = "Bearer "
 
+// MaxTokenLength is the longest token of a client that the S3 gateway and its
+// catalogs parse. Parsing takes many times the size of the token in memory, and
+// comes before the signature is checked.
+const MaxTokenLength = 64 << 10
+
 // SeaweedFileIdClaims is created by Master server(s) and consumed by Volume server(s),
 // restricting the access this JWT allows to only a single file.
 type SeaweedFileIdClaims struct {
