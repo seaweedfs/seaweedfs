@@ -673,12 +673,11 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 
 	var dbErr error
 	routed, unsent := false, false
-	createRequest := func(isMoved bool) *filer_pb.CreateEntryRequest {
+	createRequest := func() *filer_pb.CreateEntryRequest {
 		dir, _ := entry.FullPath.DirAndName()
 		return &filer_pb.CreateEntryRequest{
 			Directory:                dir,
 			Entry:                    entry.ToProtoEntry(),
-			IsMoved:                  isMoved,
 			SkipCheckParentDirectory: skipParents,
 			Fsync:                    filer.SyncWrite(ctx),
 			Condition:                condition,
@@ -693,8 +692,10 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 				if replaces {
 					forwardCtx = fs.peerContext(context.WithoutCancel(ctx)) // as createEntryOverLinkable
 				}
+				req := createRequest()
+				fs.moveCreate(req, owner)
 				unsent = false
-				resp, err := filer_pb.CreateEntryWithResponse(forwardCtx, client, createRequest(true))
+				resp, err := filer_pb.CreateEntryWithResponse(forwardCtx, client, req)
 				if err == nil && replaces {
 					unlockPath()
 					fs.awaitOwnerEvents(ctx, owner, forwardedWriteTsNs(resp.GetMetadataEvent(), resp.GetLogTsNs()))
@@ -714,9 +715,10 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			routed, unsent = true, false
 			unlockPath()
 			ownerCtx := context.WithValue(context.WithoutCancel(ctx), servedBucketKey{}, nil)
+			skipParents = false // as createEntryAtOwner
 			if condition == nil {
 				dbErr = fs.createEntryAtOwner(ownerCtx, entry, so.MaxFileNameLength)
-			} else if resp, err := callAtBucketOwner(fs, fs.peerContext(ownerCtx), "CreateEntry", createRequest(false), fs.CreateEntry); err != nil {
+			} else if resp, err := callAtBucketOwner(fs, fs.peerContext(ownerCtx), "CreateEntry", createRequest(), fs.CreateEntry); err != nil {
 				dbErr = err
 			} else {
 				dir, name := entry.FullPath.DirAndName()
