@@ -185,15 +185,28 @@ func (h *STSHandlers) callerPrincipalArn(identity *Identity) string {
 	return fmt.Sprintf("arn:aws:iam::%s:user/%s", h.getAccountID(), identity.Name)
 }
 
-// policiesAllowRole returns ErrNone if the policies of the identity allow it to assume
-// the role. They can have any of the ARNs of the role, whichever one the request has.
-func (h *STSHandlers) policiesAllowRole(r *http.Request, identity *Identity, roleArn string) s3err.ErrorCode {
-	for _, arn := range h.stsService.RoleARNs(roleArn) {
-		if errCode := h.iam.verifyActionBeyondS3(r, identity, Action(sts.ActionAssumeRole), arn); errCode != s3err.ErrAccessDenied {
-			return errCode
+// policyARN returns the ARN by which the policies of a caller are asked about a user or a
+// role. It has the account that the role is stored with, or else that of this server,
+// whichever one the request has.
+func (h *STSHandlers) policyARN(ctx context.Context, arn string) (string, error) {
+	if name := utils.ExtractUserNameFromPrincipal(arn); name != "" {
+		return fmt.Sprintf("arn:aws:iam::%s:user/%s", h.getAccountID(), name), nil
+	}
+	name := utils.ExtractRoleNameFromArn(arn)
+	if name == "" {
+		return arn, nil
+	}
+	account := h.getAccountID()
+	if provider, ok := h.iam.iamIntegration.(IAMManagerProvider); ok && provider.GetIAMManager() != nil {
+		role, err := provider.GetIAMManager().GetRole(ctx, name)
+		if err != nil {
+			return "", err
+		}
+		if stored := utils.ParseRoleARN(role.RoleArn).AccountID; stored != "" && stored != defaultAccountID {
+			account = stored
 		}
 	}
-	return s3err.ErrAccessDenied
+	return fmt.Sprintf("arn:aws:iam::%s:role/%s", account, name), nil
 }
 
 // assumeRoleWithWebIdentity dispatches the request through the IAMManager
@@ -530,14 +543,21 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 		}
 		callerArn := h.callerPrincipalArn(identity)
 		trustedPrincipal = callerArn
-		r = r.WithContext(sts.WithAccountTrust(r.Context(), sync.OnceValue(func() bool {
-			trustErrCode = h.policiesAllowRole(r, identity, roleArn)
-			return trustErrCode == s3err.ErrNone
-		})))
-		if err := h.iam.ValidateTrustPolicyForPrincipal(r.Context(), roleArn, callerArn); err != nil {
-			glog.V(2).Infof("AssumeRole: %s not authorized to assume %s: %v", identity.Name, roleArn, err)
+		// The trust policy is that of the role in the request, the policies of the
+		// caller are asked about roleArn.
+		requestedArn := roleArn
+		roleArn, err := h.policyARN(r.Context(), requestedArn)
+		if err == nil {
+			r = r.WithContext(sts.WithAccountTrust(r.Context(), sync.OnceValue(func() bool {
+				trustErrCode = h.iam.verifyActionBeyondS3(r, identity, Action(sts.ActionAssumeRole), roleArn)
+				return trustErrCode == s3err.ErrNone
+			})))
+			err = h.iam.ValidateTrustPolicyForPrincipal(r.Context(), requestedArn, callerArn)
+		}
+		if err != nil {
+			glog.V(2).Infof("AssumeRole: %s not authorized to assume %s: %v", identity.Name, requestedArn, err)
 			h.writePolicyErrorResponse(w, r, trustErrCode,
-				fmt.Errorf("user %s is not authorized to assume role %s", identity.Name, roleArn))
+				fmt.Errorf("user %s is not authorized to assume role %s", identity.Name, requestedArn))
 			return
 		}
 		errCode := s3err.ErrAccessDenied
@@ -555,15 +575,6 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 		// session ends up with an empty role name in its assumed-role ARN.
 		roleArn = h.callerPrincipalArn(identity)
 		glog.V(2).Infof("AssumeRole: no RoleArn provided, defaulting to caller identity: %s", roleArn)
-		errCode := s3err.ErrAccessDenied
-		if len(identity.permissionBoundary) == 0 {
-			errCode = h.iam.VerifyActionPermission(r, identity, Action(sts.ActionAssumeRole), "", "")
-		}
-		if errCode != s3err.ErrNone {
-			glog.Warningf("AssumeRole: caller %s attempted to assume role without RoleArn and lacks global sts:AssumeRole permission", identity.Name)
-			h.writePolicyErrorResponse(w, r, errCode, fmt.Errorf("access denied"))
-			return
-		}
 		if callerSession != nil {
 			// The next session would not have this one's session policy.
 			if selfSessionUser != "" {
@@ -578,6 +589,16 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 			// The next session is one of the same role: it is bound to the role, and
 			// policies that name the role are for it.
 			roleArn = callerSession.RoleArn
+		}
+		policyArn, err := h.policyARN(r.Context(), roleArn)
+		errCode := s3err.ErrAccessDenied
+		if err == nil && len(identity.permissionBoundary) == 0 {
+			errCode = h.iam.VerifyActionPermission(r, identity, Action(sts.ActionAssumeRole), policyArn, "")
+		}
+		if errCode != s3err.ErrNone {
+			glog.Warningf("AssumeRole: caller %s attempted to assume role without RoleArn and lacks sts:AssumeRole permission on %s", identity.Name, roleArn)
+			h.writePolicyErrorResponse(w, r, errCode, fmt.Errorf("access denied"))
+			return
 		}
 	}
 
@@ -603,16 +624,17 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	// The session name is the caller's choice, so the session records the
 	// caller itself as the user it was issued to; an STS session caller
 	// passes on its own user, if it has one.
-	sessionUser := identity.Name
+	sessionUser, parentUser := identity.Name, ""
 	if strings.HasPrefix(identity.PrincipalArn, "arn:aws:sts::") {
-		sessionUser, _ = identity.Claims["aws:username"].(string)
+		sessionUser, parentUser = identity.policyUser()
 	}
 	sessionIsAdmin := assumesSelf && identity.isAdmin()
 	modifyClaims := func(claims *sts.STSSessionClaims) {
 		if callerIsSession {
 			claims.WithOriginOf(callerSession)
+		} else {
+			claims.WithUser(sessionUser, parentUser)
 		}
-		claims.ExternalUserId = sessionUser
 		if assumesSelf && !callerIsSession {
 			// The user's own, not those of a role that has the user's name.
 			claims.Policies = h.iam.attachedPolicyNames(identity)
@@ -760,6 +782,9 @@ func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r 
 	// Verify that the identity is allowed to assume the role by checking the Trust Policy
 	// The LDAP user doesn't have identity policies, so we strictly check if the Role trusts this principal.
 	trustedPrincipal := ldapUserIdentity.PrincipalArn
+	trustConditions := sts.TrustRequest(r.Context())
+	trustConditions["aws:FederatedProvider"] = identity.Provider
+	r = r.WithContext(sts.WithTrustRequest(r.Context(), trustConditions))
 	if err := h.iam.ValidateTrustPolicyForPrincipal(r.Context(), roleArn, trustedPrincipal); err != nil {
 		glog.V(2).Infof("AssumeRoleWithLDAPIdentity: trust policy validation failed for %s to assume %s: %v", ldapUsername, roleArn, err)
 		h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("trust policy denies access"))
@@ -876,10 +901,19 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 
 	glog.V(2).Infof("GetFederationToken: caller identity=%s, name=%s", identity.Name, name)
 
-	// Check if the caller is authorized to call GetFederationToken
+	accountID := h.getAccountID()
+
+	// Build federated user ARN: arn:aws:sts::<account>:federated-user/<Name>
+	federatedUserArn := fmt.Sprintf("arn:aws:sts::%s:federated-user/%s", accountID, name)
+
+	// Check if the caller is authorized to call GetFederationToken for this name.
+	// The Admin action answers before the policies, so ask for a Deny as well.
 	policyErrCode := s3err.ErrAccessDenied
 	if len(identity.permissionBoundary) == 0 {
-		policyErrCode = h.iam.VerifyActionPermission(r, identity, Action(sts.ActionGetFederationToken), "", "")
+		policyErrCode = h.iam.verifyActionBeyondS3(r, identity, Action(sts.ActionGetFederationToken), federatedUserArn)
+	}
+	if policyErrCode == s3err.ErrNone {
+		policyErrCode = h.iam.explicitDenyByApplicablePolicies(r, identity, Action(sts.ActionGetFederationToken), federatedUserArn, "")
 	}
 	if policyErrCode != s3err.ErrNone {
 		glog.V(2).Infof("GetFederationToken: caller %s is not authorized to call GetFederationToken", identity.Name)
@@ -911,10 +945,6 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 	}
 
 	expiration := time.Now().Add(duration)
-	accountID := h.getAccountID()
-
-	// Build federated user ARN: arn:aws:sts::<account>:federated-user/<Name>
-	federatedUserArn := fmt.Sprintf("arn:aws:sts::%s:federated-user/%s", accountID, name)
 	federatedUserId := fmt.Sprintf("%s:%s", accountID, name)
 
 	// Create session claims — use the caller's principal ARN as the RoleArn

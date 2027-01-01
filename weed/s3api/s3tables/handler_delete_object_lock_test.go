@@ -193,3 +193,49 @@ func TestDeleteRenamedViewWithLockedMetadata(t *testing.T) {
 		})
 	}
 }
+
+// An object that is locked after the check and before the delete is kept by the
+// filer, and the answer is the same.
+func TestCatalogDeletesKeepObjectLockedMeanwhile(t *testing.T) {
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	hold := map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn)}
+	lockMeanwhile := func(t *testing.T, fs *s3tablestest.MemFiler, dir string) {
+		fs.BeforeDelete = func() { putLockedFile(t, fs, dir, "late", hold) }
+	}
+
+	for _, dataDir := range []string{"t2", "t2-data"} {
+		for _, token := range []string{"", "tok"} {
+			t.Run("table/"+dataDir+"/token="+token, func(t *testing.T) {
+				fs, m := startRenameManager(t)
+				meta, err := json.Marshal(tableMetadataInternal{Name: "t2", Namespace: "ns", Format: FormatIceberg,
+					CreatedAt: time.Now(), OwnerAccountID: DefaultAccountID, VersionToken: "tok",
+					MetadataLocation: renameLocation("ns/" + dataDir + "/metadata/v1.metadata.json")})
+				require.NoError(t, err)
+				fs.Put(nsPath, dataDir, nil)
+				fs.Put(nsPath, "t2", map[string][]byte{ExtendedKeyMetadata: meta})
+				lockMeanwhile(t, fs, path.Join(nsPath, dataDir))
+				req := deleteTableRequest(t, "t2")
+				req.VersionToken = token
+
+				status, resp := runHandler(t, m, fs.Client, "DeleteTable", req)
+				require.Equal(t, http.StatusConflict, status)
+				assert.Equal(t, ErrObjectLocked.Error(), resp.Message)
+				assert.NotNil(t, fs.Get(path.Join(nsPath, dataDir), "late"))
+				assert.Equal(t, meta, fs.Get(nsPath, "t2").Extended[ExtendedKeyMetadata])
+				assert.NotContains(t, fs.Get(nsPath, "t2").Extended, ExtendedKeyDeleting)
+			})
+		}
+	}
+
+	t.Run("view", func(t *testing.T) {
+		fs, m := startRenameManager(t)
+		requireOK(t, m, fs, "CreateView", createViewRequest(t, "v"))
+		lockMeanwhile(t, fs, path.Join(nsPath, "v"))
+
+		status, resp := runHandler(t, m, fs.Client, "DeleteView", deleteViewRequest(t, "v", ""))
+		require.Equal(t, http.StatusConflict, status)
+		assert.Equal(t, ErrObjectLocked.Error(), resp.Message)
+		assert.NotNil(t, fs.Get(path.Join(nsPath, "v"), "late"))
+		requireOK(t, m, fs, "GetView", getViewRequest(t, "v"))
+	})
+}

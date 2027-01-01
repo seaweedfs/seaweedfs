@@ -498,3 +498,30 @@ func TestRecursiveDeleteKeepsTheWayToWhatIsLeft(t *testing.T) {
 		})
 	}
 }
+
+// An object with keys below it is a directory with chunks. A recursive delete of
+// a folder above frees them too.
+func TestRecursiveDeleteFreesObjectsWithKeysBelow(t *testing.T) {
+	store := newStubFilerStore()
+	f := newTestFiler(t, store, NewFilerRemoteStorage())
+	require.NoError(t, f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/d/keep", DisableChunkDeletion: true}))
+	ctx := context.Background()
+	for i, p := range []util.FullPath{"/d/a", "/d/a/b", "/d/a/b/c", "/d/keep", "/d/keep/f"} {
+		require.NoError(t, f.CreateEntry(ctx, &Entry{
+			FullPath: p,
+			Attr:     Attr{Mode: 0644, Mtime: time.Now()},
+			Chunks:   []*filer_pb.FileChunk{{FileId: partialDeleteChunkId(i)}},
+		}, nil, false, false, nil, false, 255))
+	}
+	require.True(t, store.entries["/d/a"].IsDirectory())
+	require.NotEmpty(t, store.entries["/d/a"].GetChunks())
+	store.entries["/d/linked"] = &Entry{
+		FullPath:   "/d/linked",
+		Attr:       Attr{Mode: os.ModeDir | 0755},
+		Chunks:     []*filer_pb.FileChunk{{FileId: partialDeleteChunkId(5)}},
+		HardLinkId: HardLinkId("link-0123456789"),
+	}
+
+	require.NoError(t, f.DeleteEntryMetaAndData(ctx, "/d", true, false, true, false, nil, time.Time{}))
+	require.Equal(t, map[string]bool{partialDeleteChunkId(0): true, partialDeleteChunkId(1): true, partialDeleteChunkId(2): true}, pendingDeletionIds(f))
+}

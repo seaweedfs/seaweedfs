@@ -240,27 +240,20 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 	hasResource := len(stmt.ResourcePatterns) > 0 || len(stmt.DynamicResourcePatterns) > 0
 	hasNotResource := len(stmt.NotResourcePatterns) > 0 || len(stmt.DynamicNotResourcePatterns) > 0
 	if hasResource {
-		matchedResource := engine.matchesPatterns(stmt.ResourcePatterns, args.Resource)
-		if !matchedResource {
-			matchedResource = engine.matchesDynamicPatterns(stmt.DynamicResourcePatterns, args.Resource, args)
-		}
+		matchedResource := MatchesResourceARN(args.Resource, func(resource string) bool {
+			return engine.matchesPatterns(stmt.ResourcePatterns, resource) ||
+				engine.matchesDynamicPatterns(stmt.DynamicResourcePatterns, resource, args)
+		})
 		if !matchedResource {
 			return false
 		}
 	}
 
 	if hasNotResource {
-		matchedNotResource := false
-		for _, matcher := range stmt.NotResourceMatchers {
-			if matcher.Match(args.Resource) {
-				matchedNotResource = true
-				break
-			}
-		}
-
-		if !matchedNotResource {
-			matchedNotResource = engine.matchesDynamicPatterns(stmt.DynamicNotResourcePatterns, args.Resource, args)
-		}
+		matchedNotResource := MatchesResourceARN(args.Resource, func(resource string) bool {
+			return engine.matchesPatterns(stmt.NotResourcePatterns, resource) ||
+				engine.matchesDynamicPatterns(stmt.DynamicNotResourcePatterns, resource, args)
+		})
 		if !matchedNotResource && stmt.Statement.Effect == PolicyEffectAllow {
 			matchedNotResource = hasUnresolvedVariable(stmt.DynamicNotResourcePatterns, args)
 		}

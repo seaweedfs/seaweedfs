@@ -1,10 +1,12 @@
 package filer_etc
 
 import (
+	"context"
 	"fmt"
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -73,6 +75,15 @@ func (store *FilerEtcStore) withFilerClient(fn func(client filer_pb.SeaweedFiler
 
 	// Use the pb.WithGrpcFilerClient helper similar to existing code
 	return pb.WithGrpcFilerClient(false, 0, filerAddress, dialOption, security.FilerAdminToken, fn)
+}
+
+// updateInsideFiler changes a file of the store with filer.UpdateInsideFiler, which does
+// not overwrite what another server has saved since it was read. A change that has begun
+// does not end with the request.
+func (store *FilerEtcStore) updateInsideFiler(ctx context.Context, dir, name string, update func(content []byte) ([]byte, error)) error {
+	return store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
+		return filer.UpdateInsideFiler(context.WithoutCancel(ctx), client, dir, name, update)
+	})
 }
 
 func (store *FilerEtcStore) Shutdown() {
