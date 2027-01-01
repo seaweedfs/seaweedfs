@@ -3,7 +3,6 @@ package s3api
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -212,6 +211,19 @@ func (bcc *BucketConfigCache) RemoveNegativeCache(bucket string) {
 	bcc.negativeCache.Remove(bucket)
 }
 
+// unreadableBucketPolicy is in effect while the stored policy of a bucket cannot
+// be read: what that one denies is not known.
+var unreadableBucketPolicy = policy_engine.PolicyDocument{
+	Version: policy_engine.PolicyVersion2012_10_17,
+	Id:      "seaweedfs-unreadable-policy",
+	Statement: []policy_engine.PolicyStatement{{
+		Effect:    policy_engine.PolicyEffectDeny,
+		Principal: policy_engine.NewPolicyPrincipalPtr("*"),
+		Action:    policy_engine.NewStringOrStringSlice("*"),
+		Resource:  policy_engine.NewStringOrStringSlicePtr("*"),
+	}},
+}
+
 // loadBucketPolicyFromExtended loads and parses bucket policy from entry extended attributes
 func loadBucketPolicyFromExtended(entry *filer_pb.Entry, bucket string) *policy_engine.PolicyDocument {
 	if entry.Extended == nil {
@@ -224,14 +236,17 @@ func loadBucketPolicyFromExtended(entry *filer_pb.Entry, bucket string) *policy_
 		return nil
 	}
 
-	var policyDoc policy_engine.PolicyDocument
-	if err := json.Unmarshal(policyJSON, &policyDoc); err != nil {
-		glog.Errorf("loadBucketPolicyFromExtended: failed to parse bucket policy for %s: %v", bucket, err)
-		return nil
+	policyDoc, err := policy_engine.ParsePolicy(string(policyJSON))
+	if err == nil {
+		_, err = policy_engine.CompilePolicy(policyDoc)
+	}
+	if err != nil {
+		glog.Errorf("bucket policy for %s cannot be read, denying everything until an admin replaces or deletes it: %v", bucket, err)
+		return &unreadableBucketPolicy
 	}
 
 	glog.V(3).Infof("loadBucketPolicyFromExtended: loaded bucket policy for bucket %s", bucket)
-	return &policyDoc
+	return policyDoc
 }
 
 // getBucketConfig retrieves bucket configuration with caching

@@ -105,6 +105,16 @@ func (bpe *BucketPolicyEngine) GetBucketPolicy(bucket string) (*policy_engine.Po
 	return bpe.engine.GetBucketPolicy(bucket)
 }
 
+// repairs reports whether the request is one of an admin to replace or delete a
+// policy that cannot be read.
+func (bpe *BucketPolicyEngine) repairs(identity *Identity, action Action, bucket string) bool {
+	if action != s3_constants.ACTION_PUT_BUCKET_POLICY && action != s3_constants.ACTION_DELETE_BUCKET_POLICY || !identity.isAdmin() {
+		return false
+	}
+	policy, err := bpe.engine.GetBucketPolicy(bucket)
+	return err == nil && policy.Id == unreadableBucketPolicy.Id
+}
+
 // ListBucketPolicies returns all buckets that have policies
 func (bpe *BucketPolicyEngine) ListBucketPolicies() []string {
 	return bpe.engine.GetAllBucketsWithPolicies()

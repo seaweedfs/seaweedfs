@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"net/http"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -38,5 +39,41 @@ func TestBucketEventWithNullInADocument(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+// What an unreadable policy denies is not known, so it denies everything
+// but an admin's request to replace or delete it.
+func TestUnreadableBucketPolicyDenies(t *testing.T) {
+	bob := &Identity{Name: "bob", Account: &Account{Id: "bob"}, Actions: []Action{"Admin:team-*"}}
+	admin := &Identity{Name: "admin", Account: &Account{Id: "admin"}, Actions: []Action{s3_constants.ACTION_ADMIN}}
+	for _, policy := range []string{`null`, `{`, `{}`, `{"Version":"2012-10-17","Statement":[null]}`} {
+		t.Run(policy, func(t *testing.T) {
+			s3a, filer := newPolicyLoadTestServer(t)
+			filer.entries["/buckets/"+policyLoadBucket].Extended[BUCKET_POLICY_METADATA_KEY] = []byte(policy)
+			for _, tc := range []struct {
+				method, object, query string
+				action                Action
+			}{
+				{http.MethodGet, "", "", s3_constants.ACTION_LIST},
+				{http.MethodGet, "key", "", s3_constants.ACTION_READ},
+				{http.MethodPut, "key", "", s3_constants.ACTION_WRITE},
+				{http.MethodPut, "", "policy", s3_constants.ACTION_PUT_BUCKET_POLICY},
+				{http.MethodDelete, "", "policy", s3_constants.ACTION_DELETE_BUCKET_POLICY},
+			} {
+				r := func() *http.Request { return policyLoadRequest(tc.method, policyLoadBucket, tc.object, tc.query) }
+				assert.Equal(t, s3err.ErrAccessDenied, s3a.iam.authorizeRequest(r(), bob, tc.action), "%s %q", tc.method, tc.object)
+				want := s3err.ErrAccessDenied
+				if tc.query == "policy" {
+					want = s3err.ErrNone
+				}
+				assert.Equal(t, want, s3a.iam.authorizeRequest(r(), admin, tc.action), "%s %q as admin", tc.method, tc.object)
+			}
+			assert.Equal(t, s3err.ErrNone, s3a.iam.authorizeRequest(policyLoadRequest(http.MethodGet, "team-2", "key", ""), bob, s3_constants.ACTION_READ), "another bucket")
+
+			code, body := writeSubresource(t, &fakeLookupFiler{entry: filer.entries["/buckets/"+policyLoadBucket]}, http.MethodDelete, policyLoadBucket, "",
+				func(s3a *S3ApiServer) http.HandlerFunc { return s3a.DeleteBucketPolicyHandler })
+			assert.Equal(t, http.StatusNoContent, code, body)
+		})
 	}
 }
