@@ -1255,6 +1255,15 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			entry.Extended[metadataHeader] = []byte(value)
 		}
 	}
+	// Read after the body, which can take long to arrive: the default in force
+	// when the object is created counts. Parts get it when they are completed.
+	if object != "" && !hasExplicitRetention(r) {
+		if err := s3a.applyBucketDefaultRetention(bucket, entry); err != nil {
+			glog.Errorf("putToFiler: default retention for %s: %v", filePath, err)
+			s3a.deleteOrphanedChunksAfterAnswer(chunkResult.FileChunks)
+			return "", s3err.ErrInternalError, SSEResponseMetadata{}
+		}
+	}
 
 	// Set TTL-based S3 expiry flag only if object has a TTL
 	if entry.Attributes.TtlSec > 0 {
@@ -2660,23 +2669,6 @@ func (s3a *S3ApiServer) putSuspendedVersioningObject(r *http.Request, bucket, ob
 		}
 	}
 
-	// Apply bucket default retention if no explicit retention was provided
-	if explicitMode == "" && explicitRetainUntilDate == "" {
-		// Create a temporary entry to apply defaults
-		tempEntry := &filer_pb.Entry{Extended: make(map[string][]byte)}
-		if err := s3a.applyBucketDefaultRetention(bucket, tempEntry); err == nil {
-			// Copy default retention headers from temp entry
-			if modeBytes, ok := tempEntry.Extended[s3_constants.ExtObjectLockModeKey]; ok {
-				r.Header.Set(s3_constants.ExtObjectLockModeKey, string(modeBytes))
-				glog.V(2).Infof("putSuspendedVersioningObject: applied bucket default retention mode: %s", string(modeBytes))
-			}
-			if dateBytes, ok := tempEntry.Extended[s3_constants.ExtRetentionUntilDateKey]; ok {
-				r.Header.Set(s3_constants.ExtRetentionUntilDateKey, string(dateBytes))
-				glog.V(2).Infof("putSuspendedVersioningObject: applied bucket default retention date")
-			}
-		}
-	}
-
 	// Versioned/suspended bucket → resolver returns 0; pass it directly.
 	// afterCreate retires the null delete marker a preceding DELETE left, clears the
 	// prior latest pointer and stamps the displaced version with NoncurrentSinceNs
@@ -2849,19 +2841,6 @@ func (s3a *S3ApiServer) putVersionedObject(r *http.Request, bucket, object strin
 		r.Header.Set(s3_constants.ExtLegalHoldKey, legalHold)
 		defer r.Header.Del(s3_constants.ExtLegalHoldKey)
 	}
-	if explicitMode == "" && explicitRetainUntilDate == "" {
-		tempEntry := &filer_pb.Entry{Extended: make(map[string][]byte)}
-		if err := s3a.applyBucketDefaultRetention(bucket, tempEntry); err == nil {
-			if modeBytes, ok := tempEntry.Extended[s3_constants.ExtObjectLockModeKey]; ok {
-				r.Header.Set(s3_constants.ExtObjectLockModeKey, string(modeBytes))
-				defer r.Header.Del(s3_constants.ExtObjectLockModeKey)
-			}
-			if dateBytes, ok := tempEntry.Extended[s3_constants.ExtRetentionUntilDateKey]; ok {
-				r.Header.Set(s3_constants.ExtRetentionUntilDateKey, string(dateBytes))
-				defer r.Header.Del(s3_constants.ExtRetentionUntilDateKey)
-			}
-		}
-	}
 
 	// Versioned bucket: resolver returns 0 by construction. Pass 0
 	// directly — versioned objects sit on regular volumes and the
@@ -2960,6 +2939,12 @@ func (s3a *S3ApiServer) updateLatestVersionInDirectory(bucket, object, versionId
 	return nil
 }
 
+// hasExplicitRetention reports whether the request names a retention, which
+// then takes the place of the bucket's default.
+func hasExplicitRetention(r *http.Request) bool {
+	return r.Header.Get(s3_constants.AmzObjectLockMode) != "" || r.Header.Get(s3_constants.AmzObjectLockRetainUntilDate) != ""
+}
+
 // extractObjectLockMetadataFromRequest extracts object lock headers from PUT requests
 // and applies bucket default retention if no explicit retention is provided
 func (s3a *S3ApiServer) extractObjectLockMetadataFromRequest(r *http.Request, entry *filer_pb.Entry) error {
@@ -3001,7 +2986,7 @@ func (s3a *S3ApiServer) extractObjectLockMetadataFromRequest(r *http.Request, en
 
 	// Apply bucket default retention if no explicit retention was provided
 	// This implements AWS S3 behavior where bucket default retention automatically applies to new objects
-	if explicitMode == "" && explicitRetainUntilDate == "" {
+	if !hasExplicitRetention(r) {
 		bucket, _ := s3_constants.GetBucketAndObject(r)
 		if err := s3a.applyBucketDefaultRetention(bucket, entry); err != nil {
 			glog.V(2).Infof("extractObjectLockMetadataFromRequest: skipping bucket default retention for %s: %v", bucket, err)
@@ -3139,11 +3124,13 @@ func (s3a *S3ApiServer) applyBucketDefaultRetention(bucket string, entry *filer_
 
 	// Validate default retention has required fields
 	if defaultRetention.Mode == "" {
-		return fmt.Errorf("default retention missing mode")
+		glog.Warningf("applyBucketDefaultRetention: ignoring default retention of bucket %s: no mode", bucket)
+		return nil
 	}
 
 	if !defaultRetention.DaysSet && !defaultRetention.YearsSet {
-		return fmt.Errorf("default retention missing period")
+		glog.Warningf("applyBucketDefaultRetention: ignoring default retention of bucket %s: no period", bucket)
+		return nil
 	}
 
 	// Calculate retention until date based on default retention period
