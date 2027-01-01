@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -419,5 +420,38 @@ func TestRenameObjectRefusedByTheStorageRule(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("rename refused with %v: %v, want %v", tc.refused, s3err.GetAPIError(got).Code, s3err.GetAPIError(tc.want).Code)
 		}
+	}
+}
+
+// nestedKeyFiler gets a key nested under the source or the destination of a rename
+// before the rename arrives.
+type nestedKeyFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	underSource bool
+	renames     atomic.Int32
+}
+
+func (f *nestedKeyFiler) AtomicRenameEntry(_ context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
+	f.renames.Add(1)
+	if !f.underSource {
+		return nil, fmt.Errorf("move error: %s/%s: %w", req.NewDirectory, req.NewName, filer_pb.ErrExistingIsDirectory)
+	}
+	if req.FailIfSourceIsDirectory {
+		return nil, status.Errorf(codes.FailedPrecondition, "%s/%s: %v", req.OldDirectory, req.OldName, filer_pb.ErrExistingIsDirectory)
+	}
+	return &filer_pb.AtomicRenameEntryResponse{}, nil
+}
+
+// A rename moves one object. It is not made when a key was nested under either of
+// its keys in the meantime, and another filer, which may not know yet, is not asked.
+func TestRenameObjectConflictsWithANewNestedKey(t *testing.T) {
+	for _, underSource := range []bool{true, false} {
+		t.Run(fmt.Sprintf("underSource=%v", underSource), func(t *testing.T) {
+			first, second := &nestedKeyFiler{underSource: underSource}, &nestedKeyFiler{underSource: underSource}
+			s3a := newPutTestServer(t, startFakeFiler(t, first), startFakeFiler(t, second))
+			got := s3a.renameObjectEntry(t.Context(), "b", "src", "dst", &filer_pb.Entry{Name: "src"}, false)
+			assert.Equal(t, s3err.ErrConditionalRequestConflict, got)
+			assert.EqualValues(t, 1, first.renames.Load()+second.renames.Load())
+		})
 	}
 }

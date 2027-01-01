@@ -495,15 +495,28 @@ func (s3a *S3ApiServer) renameObjectEntry(ctx context.Context, bucket, srcObject
 		return s3a.renameKeyHoldingNestedKeys(bucket, srcObject, dstObject, srcEntry)
 	}
 
+	// A PUT of a key nested under either key holds the lock of its own key only, and
+	// can make a directory of the source or the destination in the meantime.
+	var becameDirectory error
 	err := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
-			OldDirectory: srcDir,
-			OldName:      srcName,
-			NewDirectory: dstDir,
-			NewName:      dstName,
+			OldDirectory:            srcDir,
+			OldName:                 srcName,
+			NewDirectory:            dstDir,
+			NewName:                 dstName,
+			FailIfSourceIsDirectory: true,
 		})
+		if err != nil && strings.HasSuffix(status.Convert(err).Message(), ": "+filer_pb.ErrExistingIsDirectory.Error()) {
+			// Final: another filer may not have that key yet.
+			becameDirectory = err
+			return nil
+		}
 		return err
 	})
+	if becameDirectory != nil {
+		glog.V(1).Infof("RenameObject %s: %s => %s: %v", bucket, srcObject, dstObject, becameDirectory)
+		return s3err.ErrConditionalRequestConflict
+	}
 	if err != nil {
 		glog.Errorf("RenameObject %s: %s => %s: %v", bucket, srcObject, dstObject, err)
 		if isTransientFilerError(err) {
