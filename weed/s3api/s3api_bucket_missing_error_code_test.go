@@ -201,3 +201,28 @@ func TestPutBucketPolicyOnExistingBucket(t *testing.T) {
 		t.Fatalf("existing bucket policy put failed: %d %s, want 204", code, body)
 	}
 }
+
+// A bucket that is deleted while its CORS configuration changes is NoSuchBucket,
+// not InternalError.
+func TestBucketCorsWritesOnVanishedBucket(t *testing.T) {
+	const bucket = "vanished-cors-bucket"
+	for method, handler := range map[string]func(*S3ApiServer) http.HandlerFunc{
+		http.MethodPut:    func(s *S3ApiServer) http.HandlerFunc { return s.PutBucketCorsHandler },
+		http.MethodDelete: func(s *S3ApiServer) http.HandlerFunc { return s.DeleteBucketCorsHandler },
+	} {
+		t.Run(method, func(t *testing.T) {
+			s3a := newPutTestServer(t, startFakeFiler(t, &ambiguousPutFiler{
+				entries:       map[string]*filer_pb.Entry{"/buckets/" + bucket: {Name: bucket, IsDirectory: true}},
+				updateErr:     status.Error(codes.NotFound, "not found /buckets/"+bucket),
+				updateFailKey: "/buckets/" + bucket,
+			}))
+			s3a.iam = &IdentityAccessManagement{}
+			rec := httptest.NewRecorder()
+			handler(s3a)(rec, newBucketRequest(method, bucket, "cors",
+				`<CORSConfiguration><CORSRule><AllowedMethod>GET</AllowedMethod><AllowedOrigin>*</AllowedOrigin></CORSRule></CORSConfiguration>`))
+			if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "NoSuchBucket") {
+				t.Fatalf("status=%d body=%s, want 404 NoSuchBucket", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
