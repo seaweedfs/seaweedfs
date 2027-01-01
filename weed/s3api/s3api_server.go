@@ -94,6 +94,9 @@ type S3ApiServerOption struct {
 	// S3Endpoint is advertised to the master so mounts can read SSE-S3 objects
 	// through this gateway.
 	S3Endpoint string
+	// S3Port is the port of this gateway itself, where others forward requests.
+	S3Port uint32
+	S3TLS  bool
 	// IamSelfServiceRequiresGrant makes managing one's own access keys
 	// (CreateAccessKey, DeleteAccessKey, UpdateAccessKey, ListAccessKeys,
 	// GetUser) need an explicit iam: grant instead of being allowed to every
@@ -325,6 +328,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		masterClient.SetOnVidMapResetFn(filerClient.OnVidMapReset)
 		masterClient.SetLancePort(option.LancePort, option.LanceTLS)
 		masterClient.SetS3Endpoint(option.S3Endpoint)
+		masterClient.SetS3Port(option.S3Port, option.S3TLS)
 
 		// Start the master client connection loop - required for GetMaster() to work
 		go masterClient.KeepConnectedToMaster(context.Background())
