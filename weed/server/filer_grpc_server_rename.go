@@ -801,13 +801,13 @@ func (fs *FilerServer) checkMovedFilesLocked(ctx context.Context, folder util.Fu
 	return nil
 }
 
-// endFailedRename rolls back the transaction txCtx of a rename that failed, and
-// undoes what the transaction did not cover. A store without transactions keeps
-// what was moved until then, and followers are sent the events of that.
+// endFailedRename rolls back the transaction txCtx of a rename that failed. A
+// store without transactions keeps what was moved until then, and followers are
+// sent the events of that.
 func (fs *FilerServer) endFailedRename(ctx, txCtx context.Context, events []metadataEvent, signatures []int32) {
 	fs.filer.RollbackTransaction(txCtx)
 	if fs.filer.HasTransaction(txCtx) {
-		fs.undoInPathSpecificStores(ctx, events)
+		fs.logLeftByFailedRename(ctx, events)
 		releaseMetadataEventStamps(fs.filer, events)
 		return
 	}
@@ -828,39 +828,20 @@ func (fs *FilerServer) endFailedRename(ctx, txCtx context.Context, events []meta
 	}
 }
 
-// undoInPathSpecificStores undoes, the last change first, what a failed rename
-// stored and replaced outside the default store. The names it moved are all
-// there (dropsOldNameLate).
-func (fs *FilerServer) undoInPathSpecificStores(ctx context.Context, events []metadataEvent) {
-	store := fs.filer.Store
-	ctx = filer.WithSuppressedMetadataEvents(context.WithValue(context.WithoutCancel(ctx), "OP", "MV"))
-	ctx = filer.WithKeepRemoteObject(ctx)
-	for _, event := range slices.Backward(events) {
+// logLeftByFailedRename names what a failed rename changed in path-specific
+// stores, which no rollback takes back. The old names are still there
+// (dropsOldNameLate) unless the commit took effect, so the new ones stay too.
+func (fs *FilerServer) logLeftByFailedRename(ctx context.Context, events []metadataEvent) {
+	var logged util.FullPath
+	for _, event := range events {
 		old, moved := event.oldEntry, event.newEntry
-		if old == nil { // a directory made for the move: others may use it by now
-			continue
-		}
-		changed := old.FullPath
-		if moved != nil {
-			changed = moved.FullPath
-		}
-		if store.SameActualStore(changed, "/") {
-			continue
-		}
-		current, err := store.FindEntry(ctx, changed)
-		if moved == nil {
-			if errors.Is(err, filer_pb.ErrNotFound) {
-				// its link is counted again since the rollback
-				err = store.InsertEntry(filer.WithMovedLink(ctx, changed), old)
-			}
-		} else if err == nil && isSameVersion(current, moved) {
-			// The old name is gone if the commit took effect, although it failed.
-			if _, err = store.FindEntry(ctx, old.FullPath); err == nil {
-				err = fs.filer.DeleteEntryMetaAndData(ctx, changed, false, false, false, false, nil, time.Time{})
-			}
-		}
-		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-			glog.ErrorfCtx(ctx, "undo the failed rename of %s at %s: %v", old.FullPath, changed, err)
+		switch {
+		case old == nil:
+		case moved == nil && !fs.filer.Store.SameActualStore(old.FullPath, "/"):
+			glog.ErrorfCtx(ctx, "%s was removed for a rename that failed", old.FullPath)
+		case moved != nil && !fs.filer.Store.SameActualStore(moved.FullPath, "/") && (logged == "" || !moved.FullPath.IsUnder(logged)):
+			glog.ErrorfCtx(ctx, "the rename of %s failed, and %s may be left next to it", old.FullPath, moved.FullPath)
+			logged = moved.FullPath
 		}
 	}
 }
@@ -984,6 +965,9 @@ func (fs *FilerServer) dropMovedNames(ctx context.Context, events []metadataEven
 			deleteCtx = filer.WithKeepRemoteObject(ctx)
 		}
 		for n := 1; ; n++ {
+			if current, err := fs.filer.Store.FindEntry(ctx, event.oldEntry.FullPath); err == nil && !current.IsDirectory() && !isSameVersion(current, event.oldEntry) {
+				break // another filer has put a file there
+			}
 			err := fs.filer.DeleteEntryMetaAndData(deleteCtx, event.oldEntry.FullPath, false, false, false, false, nil, time.Time{})
 			if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
 				break
