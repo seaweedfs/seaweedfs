@@ -431,7 +431,7 @@ volume or prove frontend readiness.
 | `SWB_RECOVER_TIMEOUT` | `--recover-timeout` | `30s` | Time without completed recovery work before reporting `recovery_stalled` (paused while awaiting master authority) |
 | `SWB_DURABLE_ROOT` | `--durable-root` | empty (in memory, not durable) | Storage directory; writable by the service user |
 | `SWB_DURABLE_IMPL` | `--durable-impl` | empty (auto) | Auto creates new volumes as `walstore`, opens existing ones with their on-disk format, and refuses a `walstore-chunk` root; so does every explicit value other than `walstore-chunk` (a chunk root holds data that may live only in the remote HEAD: open it with `--durable-impl=walstore-chunk` and its remote configuration). Explicit: `walstore`, `walstore-chunk` (checkpointed mode). The removed experimental engines (`smartwal`, `parallel-walstore`) are refused. The examples set `walstore`. |
-| `SWB_DURABLE_BLOCKS` | `--durable-blocks` | `2048` | Blocks of the volume. An existing `walstore` volume that has fewer is made larger at the start (see "Make a volume larger" below); one that has more keeps its size |
+| `SWB_DURABLE_BLOCKS` | `--durable-blocks` | `2048` | Blocks on first create |
 | `SWB_DURABLE_BLOCKSIZE` | `--durable-blocksize` | `4096` | Block size on first create |
 | `SWB_NVME_LISTEN` | `--nvme-listen` | empty (off) | NVMe/TCP target; loopback only, no authentication |
 | `SWB_NVME_SUBSYSNQN` | `--nvme-subsysnqn` | empty | Subsystem NQN; required with `--nvme-listen` |
@@ -483,9 +483,9 @@ are not qualified here, and a master lacking the report is refused at the bound.
 
 - The control plane, the status endpoint and the NVMe/TCP target have no
   authentication. Keep them on loopback or a trusted network.
-- A volume's block size is fixed when it is created. More `SWB_DURABLE_BLOCKS`
-  make an existing `walstore` volume larger (see "Make a volume larger" below);
-  fewer have no effect on it.
+- A volume's geometry is fixed when it is created. Changing
+  `SWB_DURABLE_BLOCKS` later has no effect on an existing volume by itself; see
+  "Make a volume larger" below.
 - <a id="durable-root-storage"></a>**Put the durable root (`SWB_DURABLE_ROOT`, `--durable-root`), which holds the WAL, on low-latency local storage (NVMe or equivalent).** Guest flush latency depends on the durable root's sync latency when writes need syncing. Snapshots and cuts that sync the store can also take longer on slower storage.
   - **Why:** the root holds the volume's WAL. blockvolume acknowledges a flush that covers unsynced writes only after a sync there that covers them has completed. A flush that finds every write already synced may be answered without a new one.
   - **Attach shows it too:** attaching or taking over a volume runs synchronous writes on the root (the store open and recovery, then the HEAD claim's local seed: an fsync and a checkpoint publish).
@@ -602,14 +602,14 @@ An abort is a delete, so `<new>`'s name is never created again; restore under an
 
 ### Make a volume larger
 
-A `walstore` volume gets larger when it is started with more blocks than it has. It cannot be made smaller, and a `walstore-chunk` volume keeps the size of its creation.
+A `walstore` volume gets larger when it is started with `--durable-grow` and more `--durable-blocks` than it has. It cannot be made smaller, and a `walstore-chunk` volume keeps the size of its creation.
 
-1. Set `SWB_DURABLE_BLOCKS` to the new number of blocks. The disk needs room for the whole volume and its WAL, as at a create.
-2. Restart the unit. Its log says `volume v1 is larger: 131072 blocks, it had 65536`, or `volume v1 stays at 65536 blocks` with the reason; the volume is then served at the size it has.
+1. Set `SWB_DURABLE_BLOCKS` to the new number of blocks, and add `--durable-grow` to `SWB_VOLUME_EXTRA_ARGS`. The disk needs room for the whole volume and its WAL, as at a create.
+2. Restart the unit. Its log says `volume v1 is larger: 131072 blocks, it had 65536`, or `volume v1 stays at 65536 blocks` with the reason; the volume is then served at the size it has. Take `--durable-grow` out again.
 3. The host has to read the new size. An NVMe/TCP host does so when it reconnects. For iSCSI run `sudo iscsiadm -m session -R`.
 4. Make the file system larger: `sudo xfs_growfs <mount point>`, or `sudo resize2fs <device>` for ext4.
 
-**Replicated volumes.** With `--replication-ack` `sync-quorum` or `sync-all` a volume keeps its size at a start: a replica takes no write above its own size, so a primary that is larger would stop the volume. With `best-effort`, stop the units of all replicas, set the same number of blocks for each, and start them together. Each replica decides on its own, and one without the room stays at its size: before the application writes again, look in the log of every replica for `is larger`, or for `has the 131072 blocks it was started with` when it already had them. A replica that has another size than the primary is not rebuilt.
+**Replicated volumes.** With `--replication-ack` `sync-quorum` or `sync-all` a volume keeps its size at a start: a replica takes no write above its own size, so a primary that is larger would stop the volume. With `best-effort`, stop the units of all replicas, set the same number of blocks and `--durable-grow` for each, and start them together. Each replica decides on its own, and one without the room stays at its size: before the application writes again, look in the log of every replica for `is larger`, or for `has the 131072 blocks it was started with` when it already had them. A replica that has another size than the primary is not rebuilt.
 
 **Cluster spec.** Leave the volume's `size_bytes` as it is. blockmaster does not start with another size than the one it has recorded.
 

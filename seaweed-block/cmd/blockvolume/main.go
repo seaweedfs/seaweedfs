@@ -188,6 +188,7 @@ type flags struct {
 	namedOpen            layout.At
 	durableGeometryGiven bool
 	durableBlocksGiven   bool   // --durable-blocks itself
+	durableGrow          bool   // --durable-grow
 	expectSize           uint64 // of its wish: what `sw-block host` has counted for it
 	// The operator's RESTORE of a named volume whose holder is gone,
 	// given instead of --at: the record's version as shown, the holder it
@@ -339,7 +340,8 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.IntVar(&f.chunk.hydrationWorkers, "chunk-hydration-workers", 2, "walstore-chunk: concurrent lazy chunk fetches per volume (1..64)")
 	fs.IntVar(&f.chunk.hydrationQueueDepth, "chunk-hydration-queue-depth", 64, "walstore-chunk: distinct queued/in-flight hydration chunks per volume (1..65536)")
 	fs.BoolVar(&f.chunk.controlEndpoint, "chunk-control-endpoint", false, "walstore-chunk: expose the /chunk/* control routes (cut, snapshot, snapshots, snapshot/delete, detach) on the status HTTP listener; off by default; loopback-only like the listener")
-	fs.UintVar(&f.durableBlocks, "durable-blocks", 2048, "number of blocks per volume; an existing walstore volume that has fewer is made larger, unless its writes wait for replicas (--replication-ack); one that has more keeps its size")
+	fs.UintVar(&f.durableBlocks, "durable-blocks", 2048, "number of blocks per volume on first create (an existing volume keeps its size, unless --durable-grow)")
+	fs.BoolVar(&f.durableGrow, "durable-grow", false, "make an existing walstore volume that has fewer blocks than --durable-blocks that large, unless its writes wait for replicas (--replication-ack); it cannot be made smaller again")
 	fs.UintVar(&f.durableBlockSize, "durable-blocksize", 4096, "block size in bytes on first create")
 	fs.BoolVar(&f.durableWALMultiBlockRecords, "durable-wal-multiblock-records", false, "enable experimental walstore multi-block WAL records; default false; requires --durable-impl=walstore")
 	fs.BoolVar(&f.spaceBack, "space-back", false, "let the guest give back the space of deleted files (fstrim): over NVMe/TCP the volume takes discards of whole 4 MiB chunks, and zeros take no room on the local disk; default false; requires --durable-impl=walstore-chunk")
@@ -407,6 +409,9 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 			f.chunk.cowBytesSet = true // the spill ceiling holds for named volumes too
 		}
 	})
+	if f.durableGrow && !f.durableBlocksGiven {
+		return f, errors.New("--durable-grow needs --durable-blocks, the size to grow to")
+	}
 	if !memoryFlagSet && os.Getenv("GOMEMLIMIT") != "" {
 		f.memoryLimitMiB = 0
 	} else if !memoryFlagSet && !f.version {
@@ -814,10 +819,10 @@ func durableCreateGeometry(f flags) (uint32, int, error) {
 }
 
 // durableGrowBlocks is the number of blocks that a smaller existing volume is
-// given, or 0, it keeps its size, without --durable-blocks: the block size is
-// that of the volume, so --durable-blocksize asks for no other size.
+// given. 0, without --durable-grow: it keeps its size. Each start of a unit
+// gives --durable-blocks, so that alone asks for nothing.
 func durableGrowBlocks(f flags) uint64 {
-	if !f.durableBlocksGiven {
+	if !f.durableGrow {
 		return 0
 	}
 	return uint64(f.durableBlocks)

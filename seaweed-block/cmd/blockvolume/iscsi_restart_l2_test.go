@@ -67,7 +67,7 @@ func TestISCSI_L2DurableRestartReconnect_PreservesData(t *testing.T) {
 		iscsiIQN:    iqn,
 		durableRoot: store,
 		logTag:      "iscsi-restart-r1-restarted",
-		extra:       []string{"--durable-blocks", "128"}, // an existing store keeps its 256
+		extra:       []string{"--durable-blocks", "2048"}, // an existing store keeps its 256
 	})
 	waitHealthyReplica(t, statusAddr, "r1", 10*time.Second)
 	waitProductIscsiReady(t, iscsiAddr, 5*time.Second)
@@ -94,7 +94,7 @@ func TestISCSI_L2DurableRestartReconnect_PreservesData(t *testing.T) {
 		iscsiIQN:    iqn,
 		durableRoot: store,
 		logTag:      "iscsi-restart-r1-larger",
-		extra:       []string{"--durable-blocks", "2048"}, // and is made larger
+		extra:       []string{"--durable-blocks", "2048", "--durable-grow"}, // and is made larger
 	})
 	waitHealthyReplica(t, statusAddr, "r1", 10*time.Second)
 	waitProductIscsiReady(t, iscsiAddr, 5*time.Second)
