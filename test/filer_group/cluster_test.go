@@ -183,7 +183,7 @@ func (c *cluster) of(group string) (servers []*server) {
 func (c *cluster) start(name, config string, env []string, args ...string) *process {
 	log, err := os.OpenFile(filepath.Join(c.dir, name+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	require.NoError(c.t, err)
-	cmd := exec.Command(c.weed, append([]string{"-config_dir=" + filepath.Join(c.dir, config)}, args...)...)
+	cmd := testutil.ServerCommand(c.weed, append([]string{"-config_dir=" + filepath.Join(c.dir, config)}, args...)...)
 	cmd.Dir, cmd.Stdout, cmd.Stderr, cmd.Env = c.dir, log, log, append(os.Environ(), env...)
 	require.NoError(c.t, cmd.Start())
 	p := &process{cmd: cmd, done: make(chan struct{})}
