@@ -1240,6 +1240,9 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		var tsNs int64
 		var handOn handOnFunc
 		if maybeReplicateMetadataChange == nil {
+			if peer != self {
+				ma.noteFileDelete(peer, event)
+			}
 			tsNs, err = ma.addPeerEvent(event, data)
 		} else {
 			var late bool

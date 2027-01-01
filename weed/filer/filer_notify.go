@@ -70,7 +70,9 @@ func (f *Filer) notifyUpdateEvent(ctx context.Context, oldEntry, newEntry *Entry
 	// append failure (see the metaLogInflight comment).
 	defer f.metaLogInflight.done(event.TsNs)
 	eventNotification := event.EventNotification
-	f.noteOwnDelete(oldEntry, newEntry, event)
+	if f.MetaAggregator != nil {
+		f.MetaAggregator.noteFileDelete(f.MetaAggregator.self, event)
+	}
 
 	if !isNotificationWebhooksConf(oldEntry, newEntry) {
 		if notification.Queue != nil {

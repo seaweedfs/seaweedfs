@@ -45,9 +45,9 @@ func (d replayedDelete) holdsBack(peer pb.ServerAddress, tsNs int64) bool {
 }
 
 // replayedDeletes holds the commit stamps of the deletes that peers sent, and of
-// the files deleted here, as a deleted path has no entry to keep one. The logs
-// of the peers are read side by side, so the create of a path can come after its
-// delete.
+// the files deleted in this store, as a deleted path has no entry to keep one. The
+// logs of the peers are read side by side, so the create of a path can come after
+// its delete.
 type replayedDeletes struct {
 	mu       sync.Mutex
 	files    map[util.FullPath]replayedDelete
@@ -55,25 +55,25 @@ type replayedDeletes struct {
 	prunedAt time.Time
 }
 
-// noteOwnDelete records a file that this filer deleted or renamed, as a peer may
-// still bring an older change of it. A folder is left out: one that was empty
-// here is not deleted for the sake of a file that a peer has just put there. So
-// is an expired file, which the peer may have written anew.
-func (f *Filer) noteOwnDelete(oldEntry, newEntry *Entry, event *filer_pb.SubscribeMetadataResponse) {
-	if oldEntry == nil || oldEntry.IsDirectory() || newEntry != nil && newEntry.FullPath == oldEntry.FullPath {
+// noteFileDelete records a file that this filer, or a peer on its store, deleted
+// or renamed, as a peer on another store may still bring an older change of it. A
+// folder is left out: one that was empty here is not deleted for the sake of a
+// file that a peer has just put there. So is an expired file, which the peer may
+// have written anew.
+func (ma *MetaAggregator) noteFileDelete(by pb.ServerAddress, event *filer_pb.SubscribeMetadataResponse) {
+	oldEntry := event.EventNotification.OldEntry
+	if oldEntry == nil || oldEntry.IsDirectory || IsReplacedByRename(oldEntry) {
 		return
 	}
-	if listingExpired(oldEntry) || IsReplacedByRename(event.EventNotification.OldEntry) {
+	path := util.NewFullPath(event.Directory, oldEntry.Name)
+	if newEntry := event.EventNotification.NewEntry; newEntry != nil && util.NewFullPath(filer_pb.MetadataEventTargetDirectory(event), newEntry.Name) == path {
 		return
 	}
-	if f.MetaAggregator == nil {
+	tsNs, throughTsNs := eventMutationTsNs(event), ma.ReplayedThroughTsNs()
+	if tsNs <= throughTsNs || listingExpired(FromPbEntry(event.Directory, oldEntry)) {
 		return
 	}
-	tsNs, throughTsNs := eventMutationTsNs(event), f.MetaAggregator.ReplayedThroughTsNs()
-	if tsNs <= throughTsNs {
-		return
-	}
-	f.replayedDeletes.add(f.MetaAggregator.self, oldEntry.FullPath, false, tsNs, throughTsNs)
+	ma.filer.replayedDeletes.add(by, path, false, tsNs, throughTsNs)
 }
 
 // add records a delete. No peer brings a change stamped up to throughTsNs any

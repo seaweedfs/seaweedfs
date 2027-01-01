@@ -287,6 +287,7 @@ func TestReplayOfChangeOlderThanOwnDelete(t *testing.T) {
 			f := newTestFiler(t, newStubFilerStore(), nil)
 			f.EntryLockTable = util.NewLockTable[util.FullPath]()
 			f.MetaAggregator = newTestAggregator()
+			f.MetaAggregator.filer = f
 			f.MetaAggregator.TrackPeerForTesting(peer)
 			if tt.sharesStore {
 				f.MetaAggregator.notePeerReplayed(peer, f.MetaAggregator.peerChans[peer], math.MaxInt64)
@@ -308,6 +309,41 @@ func TestReplayOfChangeOlderThanOwnDelete(t *testing.T) {
 			}
 			if stored := err == nil; stored != tt.stored {
 				t.Errorf("%s stored: %v, want %v", tt.path, stored, tt.stored)
+			}
+		})
+	}
+}
+
+// A filer on the same store brings the delete, and one on another store an older
+// change of the file.
+func TestReplayOfChangeOlderThanDeleteInTheSameStore(t *testing.T) {
+	const other = pb.ServerAddress("filer-c:8888")
+	deletedAt := time.Now().Add(-10 * time.Second).UnixNano()
+	for name, event := range map[string]*filer_pb.SubscribeMetadataResponse{
+		"deleted": deleteEvent("/d", "k", deletedAt),
+		"renamed": replayEvent("/d", "k", "m", false, deletedAt),
+	} {
+		t.Run(name, func(t *testing.T) {
+			sibling := serveTestPeer(t, &backlogPeer{backlog: []*filer_pb.SubscribeMetadataResponse{event}, through: time.Now().UnixNano()})
+			ma := newOrderTestAggregator(t)
+			f := newReplayTestFiler(newStubFilerStore())
+			ma.filer, f.MetaAggregator = f, ma
+			ma.TrackPeerForTesting(sibling)
+			ma.TrackPeerForTesting(other)
+			if _, err := ma.doSubscribeToOneFiler(f, "self:8888", sibling, deletedAt-int64(time.Minute), ma.peerChans[sibling]); err != nil {
+				t.Fatalf("subscribe: %v", err)
+			}
+			if err := f.replay(other, replayEvent("/d", "k", "k", false, deletedAt-1), nil); err != nil {
+				t.Fatalf("replay: %v", err)
+			}
+			if _, err := f.Store.FindEntry(context.Background(), "/d/k"); !errors.Is(err, filer_pb.ErrNotFound) {
+				t.Errorf("find the file from before the delete: %v, want %v", err, filer_pb.ErrNotFound)
+			}
+			if err := f.replay(other, replayEvent("/d", "", "k", false, deletedAt+1), nil); err != nil {
+				t.Fatalf("replay: %v", err)
+			}
+			if _, err := f.Store.FindEntry(context.Background(), "/d/k"); err != nil {
+				t.Errorf("find the file made after the delete: %v", err)
 			}
 		})
 	}
