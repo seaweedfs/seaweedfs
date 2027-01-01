@@ -679,18 +679,13 @@ fn comma_file_id_matches(path: &str, needle_id: NeedleId, cookie: Cookie) -> boo
 
 /// Extract the file_id string (e.g., "3,01637037d6") from a URL path for JWT validation.
 ///
-/// Go compares the token's `fid` claim against `vid + "," + fid` for every URL
-/// form, after dropping an `_suffix` (`volume_server_handlers.go:361-364`), so
-/// the comma form is emitted here even when the request used slashes.
+/// Go checks the token against `vid + "," + fid` for every URL form, so the comma
+/// form is emitted here even when the request used slashes.
 fn extract_file_id(path: &str) -> String {
     let Some(parsed) = parse_needle_path(path) else {
         return path.trim_start_matches('/').to_string();
     };
-    let fid = match parsed.fid.rfind('_') {
-        Some(sep) if sep > 0 => &parsed.fid[..sep],
-        _ => parsed.fid,
-    };
-    format!("{},{}", parsed.vid, fid)
+    format!("{},{}", parsed.vid, parsed.fid)
 }
 
 fn is_multipart_form_data(headers: &HeaderMap) -> bool {
@@ -8195,34 +8190,24 @@ pub(crate) mod tests {
         }
     }
 
-    /// Go's `maybeCheckJwtAuthorization` compares the token's `fid` claim
-    /// against `vid + "," + fid` whatever form the URL used
-    /// (volume_server_handlers.go:361-364), so the slash form has to produce
-    /// the comma form too or a JWT-protected read of `/3/01637037d6` can never
-    /// match its own token.
+    /// Go's `maybeCheckJwtAuthorization` checks the token against
+    /// `vid + "," + fid` whatever form the URL used, so the slash form has to
+    /// produce the comma form too or a JWT-protected read of `/3/01637037d6`
+    /// can never match its own token.
     #[test]
     fn test_extract_file_id_normalizes_every_url_form() {
-        for path in [
-            "/3,01637037d6",
-            "/3,01637037d6.jpg",
-            "/3,01637037d6_1",
-            "/3/01637037d6",
-            "/3/01637037d6.jpg",
-            "/3/01637037d6_1.jpg",
-            "/3/01637037d6/report.txt",
-            "/3/01637037d6_1/report.txt",
+        for (path, want) in [
+            ("/3,01637037d6", "3,01637037d6"),
+            ("/3,01637037d6.jpg", "3,01637037d6"),
+            ("/3,01637037d6_1", "3,01637037d6_1"),
+            ("/3/01637037d6", "3,01637037d6"),
+            ("/3/01637037d6.jpg", "3,01637037d6"),
+            ("/3/01637037d6_1.jpg", "3,01637037d6_1"),
+            ("/3/01637037d6/report.txt", "3,01637037d6"),
+            ("/3/01637037d6_1/report.txt", "3,01637037d6_1"),
         ] {
-            assert_eq!(extract_file_id(path), "3,01637037d6", "path {}", path);
+            assert_eq!(extract_file_id(path), want, "path {}", path);
         }
-    }
-
-    /// Go only drops the `_suffix` when `strings.LastIndex(fid, "_") > 0`
-    /// (volume_server_handlers.go:361-364), so a file id that starts with the
-    /// separator is compared whole rather than becoming empty.
-    #[test]
-    fn test_extract_file_id_keeps_a_leading_underscore() {
-        assert_eq!(extract_file_id("/3,_5"), "3,_5");
-        assert_eq!(extract_file_id("/3/_5"), "3,_5");
     }
 
     /// Go checks the JWT before it parses the volume id
@@ -16103,7 +16088,8 @@ pub(crate) mod tests {
         s.outgoing_http_scheme = "https".to_string();
         *state.current_master_url.write().await = spawn_replica_master(peer_addr).await;
         let id = 0x6e7a_0c05u64;
-        let fid = format!("1,{id:x}{TEST_COOKIE:08x}");
+        // the second file id of an assignment of two
+        let fid = format!("1,{:x}{TEST_COOKIE:08x}_1", id - 1);
         let token = gen_jwt(&key, 60, &fid).unwrap();
         // Go reads the encoded query jwt before the stale bearer.
         let query = format!(

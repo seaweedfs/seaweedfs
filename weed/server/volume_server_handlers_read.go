@@ -550,7 +550,7 @@ func (vs *VolumeServer) tryHandleChunkedFile(n *needle.Needle, fileName string, 
 	// The request was authorized for the manifest; its chunks are read with
 	// this server's own token for each.
 	chunkedFileReader.ReadJwt = func(fileId string) string {
-		return string(security.GenJwtForVolumeServer(vs.guard.ReadSigningKey(), vs.guard.ReadExpiresAfterSec(), baseFid(fileId)))
+		return string(security.GenJwtForVolumeServer(vs.guard.ReadSigningKey(), vs.guard.ReadExpiresAfterSec(), fileId))
 	}
 
 	rs := conditionallyCropImages(chunkedFileReader, ext, r)
