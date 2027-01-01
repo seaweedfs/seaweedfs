@@ -195,10 +195,10 @@ func TestAFailureAfterTheLoginOrConnectIsNotFinal(t *testing.T) {
 			map[string]string{"protocol": "nvme", "nqn": nqn, "nvmeAddr": "127.0.0.1:4421"},
 			"no controller for scoped disconnect",
 		},
-		"iscsi second portal logged in already": {
-			func(mi *mockISCSIUtil, _ *mockNVMeUtil) { mi.loggedIn[iqn+"@127.0.0.1:3261"] = true },
-			map[string]string{"protocol": "iscsi", "iqn": iqn, "iscsiAddrs": "127.0.0.1:3260,127.0.0.1:3261", "stage2_multipath": "true"},
-			"already logged in without staged volume identity",
+		"iscsi device that does not come up": {
+			func(mi *mockISCSIUtil, _ *mockNVMeUtil) { mi.getDeviceErr = errors.New("timeout waiting for device") },
+			map[string]string{"protocol": "iscsi", "iqn": iqn, "iscsiAddr": "127.0.0.1:3260"},
+			"timeout waiting for device",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -213,6 +213,44 @@ func TestAFailureAfterTheLoginOrConnectIsNotFinal(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A single-replica stage over two portals leaves no session of its own: it
+// refuses a session it does not know before its first login, and a login that
+// fails takes back the one before it. So the retry does not find its own
+// session and refuse it.
+func TestAFailedMultipathStageLeavesNoSessionOfItsOwn(t *testing.T) {
+	const iqn, first, second = "iqn.2026-05.example.v3:v1", "127.0.0.1:3260", "127.0.0.1:3261"
+	stageTwice := func(t *testing.T, mi *mockISCSIUtil, want codes.Code, left int) {
+		ns := newTestNodeWithNVMe(mi, newMockNVMeUtil(), newMockMountUtil())
+		req := &csipb.NodeStageVolumeRequest{
+			VolumeId: "v1", StagingTargetPath: t.TempDir(), VolumeCapability: testVolumeCapability(),
+			VolumeContext:  map[string]string{"replicationFactor": "1"},
+			PublishContext: map[string]string{"protocol": "iscsi", "iqn": iqn, "iscsiAddrs": first + "," + second, "stage2_multipath": "true"}}
+		for try := range 2 {
+			if _, err := ns.NodeStageVolume(context.Background(), req); status.Code(err) != want {
+				t.Fatalf("try %d: err=%v, want %v", try, err, want)
+			}
+			if len(mi.loggedIn) != left {
+				t.Fatalf("try %d: sessions %v, want %d", try, mi.loggedIn, left)
+			}
+		}
+	}
+	t.Run("the second portal has a session", func(t *testing.T) {
+		mi := newMockISCSIUtil()
+		mi.loggedIn[iqn+"@"+second] = true
+		stageTwice(t, mi, codes.FailedPrecondition, 1)
+		for _, call := range mi.calls {
+			if strings.HasPrefix(call, "login:") || strings.HasPrefix(call, "logout:") {
+				t.Fatalf("the refused stage touched a session: %v", mi.calls)
+			}
+		}
+	})
+	t.Run("the second login fails", func(t *testing.T) {
+		mi := newMockISCSIUtil()
+		mi.afterLogin = func() { mi.loginErr = errors.New("connection refused") }
+		stageTwice(t, mi, codes.Aborted, 0)
+	})
 }
 
 // A path that does not come up fails the stage, it does not refuse it.

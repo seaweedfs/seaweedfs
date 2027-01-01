@@ -352,25 +352,42 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 			return nil, refuseLeftoverPaths(volumeID, replicationFactor, iqn)
 		}
 	}
-	loginStarted := false
+	recorded := s.recordedAt(volumeID, stagingPath)
+	// Every portal before the first login, so that a refusal leaves nothing on
+	// the node.
+	loggedIn := make(map[string]bool, len(portals))
 	for _, p := range portals {
-		loggedIn, err := s.iscsiUtil.IsLoggedIn(ctx, iqn, p)
+		on, err := s.iscsiUtil.IsLoggedIn(ctx, iqn, p)
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "check iscsi login: %v", err)
 		}
-		if loggedIn && !s.recordedAt(volumeID, stagingPath) {
-			if singleReplicaVolume(replicationFactor) {
-				code := codes.FailedPrecondition
-				if loginStarted {
-					code = codes.Aborted // this stage has logged in at another portal
-				}
-				return nil, status.Errorf(code, "iSCSI session for %q at %s is already logged in without staged volume identity", iqn, p)
-			}
+		if !on {
+			continue
+		}
+		if !recorded && singleReplicaVolume(replicationFactor) {
+			return nil, status.Errorf(codes.FailedPrecondition, "iSCSI session for %q at %s is already logged in without staged volume identity", iqn, p)
+		}
+		if !recorded {
 			// A replicated volume reuses its session to exactly this portal
 			// (a retry after a stage that logged in and then failed).
 			s.logger.Printf("NodeStageVolume: %s reusing the iSCSI session for %q at %s without staging identity", volumeID, iqn, p)
 		}
-		if loggedIn {
+		loggedIn[p] = true
+	}
+	loginStarted := false
+	success := false
+	keepPaths := false
+	defer func() {
+		// A replicated volume's session is never logged out on failure: a
+		// session to the same IQN may not be this call's alone. The retry
+		// reuses it. Nor is any session logged out beside one that was there
+		// before, or while this stage's mount could not be undone.
+		if !success && loginStarted && len(loggedIn) == 0 && singleReplicaVolume(replicationFactor) && !keepPaths {
+			_ = s.iscsiUtil.Logout(context.Background(), iqn)
+		}
+	}()
+	for _, p := range portals {
+		if loggedIn[p] {
 			continue
 		}
 		if err := s.iscsiUtil.Discovery(ctx, p); err != nil {
@@ -398,17 +415,6 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 			return nil, refuseLeftoverPaths(volumeID, replicationFactor, iqn)
 		}
 	}
-	success := false
-	keepPaths := false
-	defer func() {
-		// A replicated volume's session is never logged out on failure: a
-		// session to the same IQN may not be this call's alone. The retry
-		// reuses it. Nor is any session logged out while this stage's mount
-		// could not be undone.
-		if !success && loginStarted && singleReplicaVolume(replicationFactor) && !keepPaths {
-			_ = s.iscsiUtil.Logout(context.Background(), iqn)
-		}
-	}()
 
 	device := ""
 	var err error
