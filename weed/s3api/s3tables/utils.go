@@ -117,20 +117,35 @@ func GetTablePath(bucketName, namespace, tableName string) string {
 	return path.Join(TablesPath, bucketName, namespace, tableName)
 }
 
-// TableDataDirFromMetadataLocation maps a table's s3:// metadata location to the
-// filer directory holding its data. A renamed table is catalog-only, so its data
-// stays at the original location while its catalog entry moves; this lets a drop
-// purge the real data instead of the now-empty catalog path.
-func TableDataDirFromMetadataLocation(metadataLocation string) string {
-	loc := strings.TrimSuffix(metadataLocation, "/")
-	if idx := strings.LastIndex(loc, "/metadata/"); idx != -1 {
-		loc = loc[:idx]
+// LocationRoot returns the s3:// directory that the location a record of the
+// given format stores stands for. A catalog-only table stores the directory
+// itself, an Iceberg one a file in the directory's metadata/.
+func LocationRoot(format, location string) string {
+	rest := strings.TrimPrefix(location, "s3://")
+	scheme := location[:len(location)-len(rest)]
+	rest = strings.TrimRight(rest, "/")
+	if IsCatalogOnlyFormat(format) {
+		return scheme + rest
 	}
-	loc = strings.TrimPrefix(loc, "s3://")
-	if loc == "" {
-		return ""
+	bucket, key, _ := strings.Cut(rest, "/")
+	key = "/" + strings.TrimLeft(key, "/")
+	dir, file := key, ""
+	if idx := strings.LastIndex(key, "/metadata/"); idx != -1 {
+		dir, file = key[:idx], key[idx+len("/metadata/"):]
 	}
-	return path.Join(TablesPath, loc)
+	if dir == "" && strings.Contains(file, "/") {
+		// a namespace has the name metadata
+		dir = key
+	}
+	return scheme + bucket + strings.TrimRight(dir, "/")
+}
+
+// TableDataDir is LocationRoot as a filer directory. A renamed table is
+// catalog-only, so its data stays at the original location while its catalog
+// entry moves; this lets a drop purge the real data instead of the now-empty
+// catalog path.
+func TableDataDir(format, location string) string {
+	return warehouseDir(LocationRoot(format, location))
 }
 
 // TableLocation is where the table GetTable answered for keeps its files: the
@@ -138,10 +153,7 @@ func TableDataDirFromMetadataLocation(metadataLocation string) string {
 // without a location, else its name path. A bucket root holds every table's
 // files, so like CatalogRecordRoot it is never taken as one table's.
 func TableLocation(getResp GetTableResponse, bucketName string, namespace []string, tableName string) string {
-	location := strings.TrimSuffix(getResp.MetadataLocation, "/")
-	if idx := strings.LastIndex(location, "/metadata/"); idx != -1 {
-		location = location[:idx]
-	}
+	location := LocationRoot(getResp.Format, getResp.MetadataLocation)
 	if isBucketRoot(location) {
 		location = strings.TrimSuffix(getResp.WarehouseLocation, "/")
 	}
@@ -164,7 +176,7 @@ func isBucketRoot(location string) bool {
 // directory and DeleteTable would purge it. Empty locations are allowed (the
 // catalog derives one). A non-empty location must include a table path so its
 // metadata directory is table-specific, not shared at the bucket level.
-func ValidateMetadataLocation(metadataLocation, bucketName, namespace string) error {
+func ValidateMetadataLocation(format, metadataLocation, bucketName, namespace string) error {
 	if metadataLocation == "" {
 		return nil
 	}
@@ -176,7 +188,7 @@ func ValidateMetadataLocation(metadataLocation, bucketName, namespace string) er
 		return fmt.Errorf("metadata location must be within namespace %s", namespace)
 	}
 	// files at the namespace's own directory would hold every other record's
-	if TableDataDirFromMetadataLocation(metadataLocation) == path.Join(GetTableBucketPath(bucketName), namespace) {
+	if TableDataDir(format, metadataLocation) == GetNamespacePath(bucketName, namespace) {
 		return fmt.Errorf("metadata location must be a directory within namespace %s", namespace)
 	}
 	return nil
@@ -192,7 +204,7 @@ func ValidateMetadataLocation(metadataLocation, bucketName, namespace string) er
 // that moves the record to another directory must lie inside the namespace,
 // and the update still refuses one another record claims.
 func validateUpdatedMetadataLocation(metadataLocation, bucketName, namespace, recordPath string, current *tableMetadataInternal, rootShared func(root string) (bool, error)) error {
-	err := ValidateMetadataLocation(metadataLocation, bucketName, namespace)
+	err := ValidateMetadataLocation(current.Format, metadataLocation, bucketName, namespace)
 	if err == nil {
 		return nil
 	}
@@ -201,10 +213,10 @@ func validateUpdatedMetadataLocation(metadataLocation, bucketName, namespace, re
 		return shapeErr
 	}
 	// The directory the location itself names, with no fallback: CatalogRecordRoot
-	// replaces a directory outside the bucket subtree (s3://bucket/metadata/...)
-	// with the record's warehouse or name path, which would match the current
-	// root and let a location no load can resolve skip the namespace check.
-	dir := TableDataDirFromMetadataLocation(metadataLocation)
+	// replaces a directory outside the bucket subtree with the record's warehouse
+	// or name path, which would match the current root and let a location no load
+	// can resolve skip the namespace check.
+	dir := TableDataDir(current.Format, metadataLocation)
 	if !strings.HasPrefix(dir, GetTableBucketPath(bucketName)+"/") || dir != current.root(bucketName, recordPath) {
 		return err
 	}
