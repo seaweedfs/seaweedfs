@@ -208,6 +208,8 @@ func (f *Filer) keepFolderInUse(ctx context.Context, dir util.FullPath, tsNs int
 	entry := folder.ToProtoEntry()
 	if entry.IsDirectoryKeyObject() {
 		entry.ClearDirectoryKeyObject()
+		entry.RemoteEntry, entry.WormEnforcedAtTsNs = nil, 0
+		entry.HardLinkId, entry.HardLinkCounter = nil, 0
 	}
 	parent, _ := dir.DirAndName()
 	plain := FromPbEntry(parent, entry)

@@ -317,6 +317,62 @@ func TestReplayedDeleteOfEmptyBucketTakesItsEntries(t *testing.T) {
 	}
 }
 
+// What was deleted with the folder is not in the one that stays.
+func TestFolderThatStaysIsWithoutItsObject(t *testing.T) {
+	ctx := context.Background()
+	peers := newPeerFilers(t, "filer-a:8888", "filer-b:8888")
+	a, b := peers[0], peers[1]
+	lock := func(entry *Entry) *Entry {
+		entry.Extended = map[string][]byte{
+			s3_constants.SeaweedFSPrefixObject:    []byte("true"),
+			s3_constants.ExtETagKey:               []byte("etag"),
+			s3_constants.ExtAmzAclKey:             []byte("acl"),
+			s3_constants.ExtObjectLockModeKey:     []byte("GOVERNANCE"),
+			s3_constants.ExtRetentionUntilDateKey: []byte("1"),
+			s3_constants.AmzObjectTagging + "-k":  []byte("v"),
+			"xattr-user.k":                        []byte("v"),
+		}
+		entry.Md5, entry.WORMEnforcedAtTsNs = []byte("md5"), 1
+		return entry
+	}
+	remote := lock(folderMarker("/buckets/bkt/remote"))
+	remote.Remote, remote.FileSize = &filer_pb.RemoteEntry{StorageName: "s", RemoteSize: 5}, 5
+	stored := lock(folderMarker("/buckets/bkt/stored"))
+	stored.Chunks = fileWithData("").Chunks
+	inline := lock(folderMarker("/buckets/bkt/inline"))
+	inline.Content = []byte("data")
+	linked := lock(folderMarker("/buckets/bkt/linked"))
+	linked.Chunks, linked.HardLinkId, linked.HardLinkCounter = fileWithData("").Chunks, NewHardLinkId(), 1
+
+	folders := []*Entry{remote, stored, inline, linked}
+	for _, folder := range folders {
+		a.create(folder)
+	}
+	followEachOther(peers...)
+	for _, folder := range folders {
+		b.create(fileWithData(folder.FullPath.Child("k")))
+		a.remove(folder.FullPath)
+	}
+	followEachOther(peers...)
+
+	for _, folder := range folders {
+		for _, p := range peers {
+			entry := p.stored(folder.FullPath)
+			if entry == nil {
+				t.Errorf("%s does not have %s", p.addr, folder.FullPath)
+				continue
+			}
+			if entry.IsDirectoryKeyObject() || entry.Remote != nil || len(entry.HardLinkId) > 0 || entry.HardLinkCounter != 0 ||
+				len(entry.Md5) > 0 || entry.FileSize != 0 || entry.WORMEnforcedAtTsNs != 0 || len(entry.Extended) != 1 || entry.Extended["xattr-user.k"] == nil {
+				t.Errorf("%s has %s as %+v, want only the folder", p.addr, folder.FullPath, entry)
+			}
+		}
+	}
+	if _, err := b.Store.KvGet(ctx, linked.HardLinkId); !errors.Is(err, ErrKvNotFound) {
+		t.Errorf("the record of the hard link stays: %v", err)
+	}
+}
+
 // Two filers keep the folder, and one drops it before the other's keep arrives.
 func TestKeepThatComesAfterTheDropIsLeftOut(t *testing.T) {
 	peers := newPeerFilers(t, "filer-a:8888", "filer-b:8888", "filer-c:8888", "filer-d:8888")
