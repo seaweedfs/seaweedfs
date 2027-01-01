@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -52,9 +53,12 @@ func (store *FilerEtcStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3Ap
 	}
 
 	// 2. Load from multi-file structure (high priority, overrides legacy details)
-	if _, err := store.loadFromMultiFile(ctx, s3cfg); err != nil {
+	err = store.loadFromMultiFile(ctx, s3cfg)
+	var unreadable *credential.UnreadableIdentitiesError
+	if err != nil && !errors.As(err, &unreadable) {
 		return s3cfg, err
 	}
+	incomplete := err
 
 	// 3. Load service accounts
 	if err := store.loadServiceAccountsFromMultiFile(ctx, s3cfg); err != nil {
@@ -88,15 +92,17 @@ func (store *FilerEtcStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3Ap
 		}
 		if err := store.migrateToMultiFile(ctx, content, loaded); err != nil {
 			glog.Errorf("Failed to migrate IAM configuration to multi-file layout: %v", err)
-			return s3cfg, nil
 		}
 	}
 
-	return s3cfg, nil
+	return s3cfg, incomplete
 }
 
-func (store *FilerEtcStore) loadFromMultiFile(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration) (bool, error) {
-	var hasIdentities bool
+// loadFromMultiFile goes on after a file that cannot be read as an identity, and
+// then returns an UnreadableIdentitiesError.
+func (store *FilerEtcStore) loadFromMultiFile(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration) error {
+	var unreadable []string
+	var errs []error
 
 	// Helper to find existing identity index
 	findIdentity := func(name string) int {
@@ -127,28 +133,38 @@ func (store *FilerEtcStore) loadFromMultiFile(ctx context.Context, s3cfg *iam_pb
 			if !strings.HasSuffix(entry.Name, ".json") {
 				continue
 			}
-			hasIdentities = true
 
-			var content []byte
-			if len(entry.Content) > 0 {
-				content = entry.Content
-			} else {
-				c, err := filer.ReadInsideFiler(ctx, client, dir, entry.Name)
-				if err != nil {
+			content := entry.Content
+			var err error
+			if len(content) == 0 {
+				content, err = filer.ReadInsideFiler(ctx, client, dir, entry.Name)
+				if errors.Is(err, filer_pb.ErrNotFound) {
+					continue // deleted since the listing
+				}
+				if err != nil && !errors.Is(err, filer.ErrDataInChunks) {
 					return fmt.Errorf("failed to read identity file %s: %w", entry.Name, err)
 				}
-				content = c
 			}
 
-			if len(content) == 0 {
-				return fmt.Errorf("identity file %s is empty", entry.Name)
-			}
 			identity := &iam_pb.Identity{}
-			if err := json.Unmarshal(content, identity); err != nil {
-				return fmt.Errorf("failed to unmarshal identity %s: %w", entry.Name, err)
+			if err != nil {
+				err = fmt.Errorf("failed to read identity file %s: %w", entry.Name, err)
+			} else if len(content) == 0 {
+				err = fmt.Errorf("identity file %s is empty", entry.Name)
+			} else if err = json.Unmarshal(content, identity); err != nil {
+				err = fmt.Errorf("failed to unmarshal identity %s: %w", entry.Name, err)
+			} else if identity.Name == "" {
+				err = fmt.Errorf("identity file %s has empty name", entry.Name)
 			}
-			if identity.Name == "" {
-				return fmt.Errorf("identity file %s has empty name", entry.Name)
+			if err != nil {
+				name := strings.TrimSuffix(entry.Name, ".json")
+				unreadable = append(unreadable, name)
+				errs = append(errs, err)
+				// The legacy copy is older than the file.
+				if idx := findIdentity(name); idx != -1 {
+					s3cfg.Identities = slices.Delete(s3cfg.Identities, idx, idx+1)
+				}
+				continue
 			}
 
 			// Merge logic: Overwrite existing or Append
@@ -163,10 +179,12 @@ func (store *FilerEtcStore) loadFromMultiFile(ctx context.Context, s3cfg *iam_pb
 	})
 
 	if err != nil {
-		return false, err
+		return err
 	}
-
-	return hasIdentities, nil
+	if len(errs) > 0 {
+		return &credential.UnreadableIdentitiesError{Names: unreadable, Err: errors.Join(errs...)}
+	}
+	return nil
 }
 
 func (store *FilerEtcStore) migrateToMultiFile(ctx context.Context, legacyContent []byte, loaded map[string]bool) error {

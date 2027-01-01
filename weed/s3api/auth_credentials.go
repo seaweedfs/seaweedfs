@@ -23,7 +23,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
-	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -66,6 +65,9 @@ type IdentityAccessManagement struct {
 	externalHost      string // pre-computed host tried first during S3 signature verification (from ExternalUrl)
 	region            string // the only region an s3 signature may be scoped to; empty accepts any
 	isAuthEnabled     bool
+	// storeUnread is set until the credential store was read once: it may have
+	// identities that are not known here.
+	storeUnread       atomic.Bool
 	credentialManager *credential.CredentialManager
 	filerClient       *wdclient.FilerClient
 	grpcDialOption    grpc.DialOption
@@ -490,6 +492,7 @@ func NewIdentityAccessManagementWithStore(option *S3ApiServerOption, filerClient
 	}
 
 	iam.credentialManager = credentialManager
+	iam.storeUnread.Store(true)
 	iam.stopChan = make(chan struct{})
 	iam.reloadCh = make(chan struct{}, 1)
 	go iam.reloadRetryLoop()
@@ -544,7 +547,7 @@ func NewIdentityAccessManagementWithStore(option *S3ApiServerOption, filerClient
 	// authentication. A file that yields no identity - an empty secret mount, a
 	// key the proto parser does not recognise - must deny everyone rather than serve
 	// the cluster to anonymous callers.
-	iam.isAuthEnabled = identityCount > 0 || startConfigFile != ""
+	iam.isAuthEnabled = iam.isAuthEnabled || identityCount > 0 || startConfigFile != ""
 	iam.m.Unlock()
 
 	switch {
@@ -553,6 +556,8 @@ func NewIdentityAccessManagementWithStore(option *S3ApiServerOption, filerClient
 		glog.V(1).Infof("S3 authentication enabled (%d identities configured)", identityCount)
 	case startConfigFile != "":
 		glog.Warningf("S3 config file %s loaded no identities - every request is denied until one is configured", startConfigFile)
+	case iam.isEnabled():
+		glog.Warningf("S3 identities could not be loaded from the credential store - every request is denied until they are")
 	default:
 		// No config file and no identities - this is the normal allow-all case
 		glog.V(1).Infof("S3 authentication disabled - no credentials configured (allowing all access)")
@@ -607,13 +612,16 @@ func (iam *IdentityAccessManagement) markStaticIdentities(config *iam_pb.S3ApiCo
 	iam.useStaticConfig = len(iam.staticIdentityNames) > 0
 }
 
-var iamReloadRetryInterval = 5 * time.Second
+var (
+	iamStartupRetryInterval = 2 * time.Second
+	iamReloadRetryInterval  = 5 * time.Second
+)
 
 // scheduleReload queues a coalesced full configuration reload that retries
 // until it succeeds. Safe to call for every IAM config change event: bursts
 // collapse into a single reload via the buffered reloadCh.
 func (iam *IdentityAccessManagement) scheduleReload(reason string) {
-	glog.V(1).Infof("IAM change detected in %s, scheduling reload", reason)
+	glog.V(1).Infof("scheduling an IAM reload: %s", reason)
 	select {
 	case iam.reloadCh <- struct{}{}:
 	default:
@@ -629,7 +637,7 @@ func (iam *IdentityAccessManagement) reloadRetryLoop() {
 		}
 		for {
 			err := iam.LoadS3ApiConfigurationFromCredentialManager()
-			if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
+			if err == nil {
 				break
 			}
 			glog.Warningf("retrying IAM reload: %v", err)
@@ -762,11 +770,8 @@ func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromFiler(option *S3A
 		if err == nil {
 			return nil
 		}
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			return err
-		}
 		glog.Warningf("fail to load config from filer (attempt %d/10): %v", i+1, err)
-		time.Sleep(2 * time.Second)
+		time.Sleep(iamStartupRetryInterval)
 	}
 	return err
 }
@@ -1559,7 +1564,8 @@ func (iam *IdentityAccessManagement) UpsertIdentity(ident *iam_pb.Identity) erro
 
 // isEnabled reports whether S3 auth should be enforced for this server.
 //
-// Driven solely by isAuthEnabled, which is set when:
+// It is until the credential store was read once, and after that by
+// isAuthEnabled, which is set when:
 //   - any locally managed identities/credentials are loaded (file/filer/env), or
 //   - the operator names a config file, whether or not it yields an identity, or
 //   - the operator passes -s3.iam.config, which triggers EnableAuthEnforcement
@@ -1575,7 +1581,8 @@ func (iam *IdentityAccessManagement) UpsertIdentity(ident *iam_pb.Identity) erro
 // (#9557). The fix is to keep the integration available without flipping
 // enforcement; explicit setups call EnableAuthEnforcement themselves.
 func (iam *IdentityAccessManagement) isEnabled() bool {
-	return iam.isAuthEnabled
+	// In this order: a load sets isAuthEnabled before it clears storeUnread.
+	return iam.storeUnread.Load() || iam.isAuthEnabled
 }
 
 func (iam *IdentityAccessManagement) updateAuthenticationState(identitiesCount int) bool {
@@ -2131,7 +2138,7 @@ func (iam *IdentityAccessManagement) authRequest(r *http.Request, action Action)
 // AuthenticateRequest verifies the credentials in the request and returns the identity.
 // It bypasses permission checks (authorization).
 func (iam *IdentityAccessManagement) AuthenticateRequest(r *http.Request) (*Identity, s3err.ErrorCode) {
-	if !iam.isAuthEnabled {
+	if !iam.isEnabled() {
 		return &Identity{
 			Name:    "admin",
 			Account: &AccountAdmin,
@@ -2927,9 +2934,18 @@ func (iam *IdentityAccessManagement) LoadS3ApiConfigurationFromCredentialManager
 	glog.V(1).Infof("Loading S3 API configuration from credential manager")
 
 	s3ApiConfiguration, err := iam.credentialManager.LoadConfiguration(context.Background())
+	var unreadable *credential.UnreadableIdentitiesError
+	if errors.As(err, &unreadable) || len(s3ApiConfiguration.GetIdentities()) > 0 {
+		// The store has identities, also when they do not load.
+		iam.EnableAuthEnforcement()
+	}
 	if err != nil {
 		glog.Errorf("Failed to load configuration from credential manager: %v", err)
-		return fmt.Errorf("failed to load configuration from credential manager: %w", err)
+		// An identity in use stays as it is while its file is rewritten, and so do the others.
+		if unreadable == nil || iam.hasStoredIdentity(unreadable.Names) {
+			return fmt.Errorf("failed to load configuration from credential manager: %w", err)
+		}
+		glog.Warningf("loading the IAM configuration without %v", unreadable.Names)
 	}
 
 	glog.V(2).Infof("Credential manager returned %d identities and %d accounts",
@@ -2948,10 +2964,21 @@ func (iam *IdentityAccessManagement) LoadS3ApiConfigurationFromCredentialManager
 		glog.Errorf("Failed to load S3 API configuration: %v", err)
 		return err
 	}
+	iam.storeUnread.Store(false)
 	iam.resyncIAMManagerPolicies()
 
 	glog.V(1).Infof("Successfully loaded S3 API configuration from credential manager")
 	return nil
+}
+
+// hasStoredIdentity reports whether one of names is an identity of the credential store that is in use.
+func (iam *IdentityAccessManagement) hasStoredIdentity(names []string) bool {
+	iam.m.RLock()
+	defer iam.m.RUnlock()
+	return slices.ContainsFunc(names, func(name string) bool {
+		identity := iam.nameToIdentity[name]
+		return identity != nil && !identity.IsStatic
+	})
 }
 
 // initializeKMSFromConfig loads the optional "kms" block of the JSON identities file. A file

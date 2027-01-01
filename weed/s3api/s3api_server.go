@@ -357,13 +357,9 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		iam.credentialManager.SetMasterClient(masterClient, option.GrpcDialOption)
 	}
 
-	// Keep attempting to load configuration from filer now that we have a client
-	// The initial load in NewIdentityAccessManagementWithStore might have failed if client was nil
-	go func() {
-		if err := iam.loadS3ApiConfigurationFromFiler(option); err != nil {
-			glog.Warningf("Failed to load IAM config from filer after client update: %v", err)
-		}
-	}()
+	// Load again now that we have a client, until it succeeds: the initial load in
+	// NewIdentityAccessManagementWithStore asks the first filer only.
+	iam.scheduleReload("startup")
 
 	// Shared ReaderCache for the S3 GET streaming path. Keeping this shared
 	// (rather than per-request) avoids the per-request Close(), which would
