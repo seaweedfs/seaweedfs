@@ -39,10 +39,12 @@ var fips140Enforced = fips140.Enforced
 
 // ValidateCallerSuppliedSecretAccessKey checks that a caller-supplied
 // SecretAccessKey is 8 to 128 characters, or 10 to 128 under
-// GODEBUG=fips140=only, and has no control characters, which the XML of a
-// response cannot return as they are. Returns nil if valid.
+// GODEBUG=fips140=only, and has no control characters or noncharacters, which
+// the XML of a response cannot return as they are. Returns nil if valid.
 func ValidateCallerSuppliedSecretAccessKey(secretAccessKey string) error {
-	if !utf8.ValidString(secretAccessKey) || strings.ContainsFunc(secretAccessKey, unicode.IsControl) {
+	if !utf8.ValidString(secretAccessKey) || strings.ContainsFunc(secretAccessKey, func(r rune) bool {
+		return unicode.IsControl(r) || r == '\uFFFE' || r == '\uFFFF'
+	}) {
 		return fmt.Errorf("SecretAccessKey must be UTF-8 without control characters")
 	}
 	if fips140Enforced() {

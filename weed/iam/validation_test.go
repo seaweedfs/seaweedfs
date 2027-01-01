@@ -63,6 +63,8 @@ func TestValidateCallerSuppliedSecretAccessKey(t *testing.T) {
 		{"zero byte", "abcd\x00efgh", true},
 		{"C1 control character", "abcd\u0085efgh", true},
 		{"not UTF-8", "abcd\xffefgh", true},
+		{"U+FFFE", "abcdefgh\uFFFE", true},
+		{"U+FFFF", "abcdefgh\uFFFF", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
