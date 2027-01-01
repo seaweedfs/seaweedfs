@@ -590,7 +590,7 @@ func (m *IAMManager) requestedRole(ctx context.Context, roleArn string) (*RoleDe
 	if err != nil {
 		return nil, err
 	}
-	stored := utils.ParseRoleARN(role.RoleArn).AccountID
+	stored := m.roleAccountID(role)
 	switch requested.AccountID {
 	case "", iam.DefaultAccountID, stored:
 		return role, nil
@@ -602,10 +602,20 @@ func (m *IAMManager) requestedRole(ctx context.Context, roleArn string) (*RoleDe
 	return role, nil
 }
 
+// roleAccountID returns the account that a role is stored with, that of this server for
+// the placeholder, and none for a role without one.
+func (m *IAMManager) roleAccountID(role *RoleDefinition) string {
+	account := utils.ParseRoleARN(role.RoleArn).AccountID
+	if account == iam.DefaultAccountID {
+		return m.accountID()
+	}
+	return account
+}
+
 // RoleARN returns the ARN of the role that roleArn names, with the account that the role
 // is stored with. Without one, as CreateRole stores it, the role is of this server's.
 func (m *IAMManager) RoleARN(roleArn string, role *RoleDefinition) string {
-	account := utils.ParseRoleARN(role.RoleArn).AccountID
+	account := m.roleAccountID(role)
 	if account == "" {
 		account = m.accountID()
 	}

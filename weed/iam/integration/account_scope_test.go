@@ -134,7 +134,7 @@ func TestWebIdentityProviderIsThatOfTheStoredRole(t *testing.T) {
 			require.NoError(t, m.CreateOIDCProvider(ctx, record))
 		}
 		for name, arn := range map[string]string{
-			"own": "arn:aws:iam::" + first + ":role/own", "other": "arn:aws:iam::" + second + ":role/other", "team/path": "arn:aws:iam::" + second + ":role/team/path", "plain": "",
+			"own": "arn:aws:iam::" + first + ":role/own", "other": "arn:aws:iam::" + second + ":role/other", "team/path": "arn:aws:iam::" + second + ":role/team/path", "plain": "", "placeholder": "arn:aws:iam::000000000000:role/placeholder",
 		} {
 			require.NoError(t, m.CreateRole(ctx, "", name, &RoleDefinition{RoleArn: arn, TrustPolicy: &policy.PolicyDocument{
 				Version: "2012-10-17",
@@ -174,6 +174,14 @@ func TestWebIdentityProviderIsThatOfTheStoredRole(t *testing.T) {
 		{first, static, "app", "", "other", ""},
 		{"", static, "app", second + ":", "other", second},
 		{first, global, "app", second + ":", "other", second},
+
+		// The placeholder stands for the account of the server.
+		{first, static, "app", first + ":", "placeholder", first},
+		{first, static, "app", "", "placeholder", first},
+		{first, static, "app", "000000000000:", "placeholder", first},
+		{first, shared, "app-1", "000000000000:", "placeholder", first},
+		{first, static, "app", second + ":", "placeholder", ""},
+		{"", static, "app", "000000000000:", "placeholder", "000000000000"},
 
 		// Any account will do for a role that has none, it makes no difference.
 		{first, shared, "app-1", first + ":", "plain", first},
