@@ -73,11 +73,17 @@ func (s *configPolicyTest) load() {
 	require.NoError(s.t, s.iam.LoadS3ApiConfigurationFromCredentialManager())
 }
 
-// reload rewrites the -config file and reads it again.
-func (s *configPolicyTest) reload(content string) {
+// readAgain rewrites the -config file and reads it again.
+func (s *configPolicyTest) readAgain(content string) {
 	s.t.Helper()
 	require.NoError(s.t, os.WriteFile(s.option.Config, []byte(content), 0o600))
 	require.NoError(s.t, s.iam.loadS3ApiConfigurationFromFile(s.option.Config))
+}
+
+// reload is readAgain and the load of the store that follows it.
+func (s *configPolicyTest) reload(content string) {
+	s.t.Helper()
+	s.readAgain(content)
 	s.load()
 }
 
@@ -172,7 +178,7 @@ func TestReloadedConfigFilePolicies(t *testing.T) {
 	const withPolicy, without = `{` + configIdentities + `,` + configPolicies + `}`, `{` + configIdentities + `}`
 	s := newConfigPolicyTest(t, withPolicy, "")
 
-	s.reload(`{` + configIdentities + `,"policies":[{"name":"file-policy","document":` + readPicsDocument + `}]}`)
+	s.readAgain(`{` + configIdentities + `,"policies":[{"name":"file-policy","document":` + readPicsDocument + `}]}`)
 	s.requireReads(false, true, "edited")
 
 	s.reload(without)

@@ -558,6 +558,8 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 			} else {
 				glog.V(1).Infof("Loaded %d identities from config file %s", len(s3ApiServer.iam.identities), option.Config)
 			}
+			// What the file no longer has goes, or gives way to what the store has.
+			s3ApiServer.iam.scheduleReload(option.Config)
 		})
 	}
 

@@ -786,6 +786,7 @@ func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromFile(fileName str
 	// later dynamic merges.
 	iam.markStaticIdentities(config)
 	iam.updateCredentialManagerStaticIdentities()
+	iam.resyncIAMManagerPolicies()
 	if kmsErr != nil {
 		return fmt.Errorf("load KMS: %w", kmsErr)
 	}
