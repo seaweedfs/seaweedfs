@@ -9,6 +9,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
@@ -275,6 +277,30 @@ func TestAuthorizeCopySource_PresignedURLSessionTokenPreserved(t *testing.T) {
 	assert.Equal(t, "AWS4-HMAC-SHA256", capturedQuery.Get("X-Amz-Algorithm"))
 	assert.False(t, capturedQuery.Has("versionId"))
 	assert.False(t, capturedQuery.Has("acl"))
+}
+
+// The token of a presigned URL reaches the checks that replace the headers of the
+// request, and a policy does not take it for a header of the client.
+func TestPresignedSessionTokenReachesDerivedChecks(t *testing.T) {
+	var tokens []string
+	s3a, _ := batchDeleteServer(t)
+	s3a.iam = &IdentityAccessManagement{isAuthEnabled: true, iamIntegration: &MockIAMIntegration{
+		authorizeFunc: func(_ context.Context, identity *IAMIdentity, _ Action, _, _ string, r *http.Request) s3err.ErrorCode {
+			tokens = append(tokens, identity.SessionToken)
+			assert.NotContains(t, policy_engine.RequestConditionValues(r), "s3:x-amz-security-token")
+			return s3err.ErrNone
+		},
+	}}
+	identity := &Identity{Name: "session", Account: &AccountAdmin, PrincipalArn: "arn:aws:sts::assumed-role/role/session"}
+	r := objectRequest(http.MethodPut, "dst", "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=sig&X-Amz-Security-Token=token", "")
+	r = r.WithContext(s3_constants.SetIdentityInContext(r.Context(), identity))
+
+	require.True(t, s3a.verifyBucketAdmin(r, identity, "b", ""))
+	require.True(t, s3a.verifyBucketAdmin(r, identity, "b", "acl"))
+	require.Equal(t, s3err.ErrNone, s3a.authorizeRenamedObject(r, "b", "dst", &filer_pb.Entry{}, nil))
+	keyReq := objectKeyPolicyRequest(objectKeyPolicyRequest(r, http.MethodDelete, "b", "", ""), http.MethodDelete, "b", "key", "")
+	require.Equal(t, s3err.ErrNone, s3a.iam.VerifyActionPermission(keyReq, identity, s3_constants.ACTION_WRITE, "b", "key"))
+	require.Equal(t, []string{"token", "token", "token", "token"}, tokens)
 }
 
 // TestAuthorizeCopySource_PreservesCopySourceHeader verifies that the synthetic

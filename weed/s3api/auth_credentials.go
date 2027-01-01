@@ -3546,6 +3546,10 @@ func (iam *IdentityAccessManagement) attachedPolicyNamesLocked(identity *Identit
 	return names
 }
 
+// presignedSessionTokenKey has the token of a presigned URL in the context of a request
+// that objectKeyPolicyRequest made from it.
+type presignedSessionTokenKey struct{}
+
 // extractSessionToken returns the request's session token, whichever transport
 // carried it: the internal header set after JWT authentication, the
 // X-Amz-Security-Token header, or the presigned-URL query parameter.
@@ -3557,6 +3561,9 @@ func extractSessionToken(r *http.Request) string {
 		return token
 	}
 	if token := r.Header.Get("X-Amz-Security-Token"); token != "" {
+		return token
+	}
+	if token, ok := r.Context().Value(presignedSessionTokenKey{}).(string); ok {
 		return token
 	}
 	return r.URL.Query().Get("X-Amz-Security-Token")
@@ -3772,10 +3779,10 @@ func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionI
 			keyQuery.Set(key, value[:min(len(value), maxPolicyAuthValueLen)])
 		}
 	}
-	// As a header, a long token is not unescaped again for each key.
-	if token := query.Get("X-Amz-Security-Token"); token != "" && r.Header.Get("X-Amz-Security-Token") == "" {
-		keyReq.Header = r.Header.Clone()
-		keyReq.Header.Set("X-Amz-Security-Token", token)
+	// Not in the query, where a long token is unescaped again for each key, and not a
+	// header, which a policy could tell from those of the client.
+	if token := query.Get("X-Amz-Security-Token"); token != "" {
+		keyReq = keyReq.WithContext(context.WithValue(keyReq.Context(), presignedSessionTokenKey{}, token))
 	}
 	if len(keyQuery) > 0 {
 		keyURL.RawQuery = keyQuery.Encode()
