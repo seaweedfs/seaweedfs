@@ -92,9 +92,8 @@ Prereqs on the box (declared as package deps): `dkms`, `make`, `gcc`, the
 ## Source of the module
 
 The kernel module is GPL-2.0 and the daemon Apache-2.0; they talk over the
-`/dev/seaweedvfs` device, not by linking. The module is developed in
-[`seaweedfs/seaweedvfs-kmod`](https://github.com/seaweedfs/seaweedvfs-kmod),
-whose CI builds it across kernels 6.1 → current; `kernel/` is a copy of it.
+`/dev/seaweedvfs` device, not by linking. The source of the module is
+[`kernel/`](../kernel), and CI builds it across kernels 6.1 → current.
 
 ## Not done
 
