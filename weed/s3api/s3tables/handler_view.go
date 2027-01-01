@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
@@ -179,7 +181,13 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
 		return err
 	}
-	root := CatalogRecordRoot(bucketName, viewPath, req.MetadataLocation, "")
+	// As for an Iceberg table, a view created without a location gets a
+	// directory of its own instead of the one its name makes.
+	warehouseLocation := ""
+	if req.MetadataLocation == "" {
+		warehouseLocation = fmt.Sprintf("s3://%s/%s/%s-%s", bucketName, namespaceName, viewName, uuid.NewString())
+	}
+	root := CatalogRecordRoot(bucketName, viewPath, req.MetadataLocation, warehouseLocation)
 	if err := h.refuseClaimedLocation(w, r, filerClient, bucketName, viewPath, root); err != nil {
 		return err
 	}
@@ -197,6 +205,8 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 		MetadataVersion:  max(req.MetadataVersion, 1),
 		MetadataLocation: req.MetadataLocation,
 		Metadata:         req.Metadata,
+
+		WarehouseLocation: warehouseLocation,
 	}
 
 	metadataBytes, err := json.Marshal(metadata)
@@ -322,6 +332,8 @@ func (h *S3TablesHandler) handleGetView(w http.ResponseWriter, r *http.Request, 
 		MetadataVersion:  metadata.MetadataVersion,
 		VersionToken:     metadata.VersionToken,
 		Metadata:         metadata.Metadata,
+
+		WarehouseLocation: metadata.WarehouseLocation,
 	})
 	return nil
 }
@@ -796,7 +808,8 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 		if err != nil {
 			return err
 		}
-		if err := checkViewRootUnlocked(r.Context(), client, bucketName, viewPath, &current); err != nil {
+		purgeDir, err := viewPurgeDir(r.Context(), client, bucketName, viewPath, &current)
+		if err != nil {
 			return err
 		}
 		// The claim holds only while the view is as authorization read it, so
@@ -806,14 +819,22 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 		if err := h.claimCatalogRecord(r.Context(), client, viewPath, snapshotExtended(view.Extended), "delete"); err != nil {
 			return err
 		}
-		if keepData {
-			return h.removeExtendedAttributesIf(context.WithoutCancel(r.Context()), client, viewPath, claimed, catalogRecordKeys...)
-		}
-		if err := h.deleteDirectoryIfMatches(r.Context(), client, viewPath, &filer_pb.Entry{Extended: claimed}); err != nil {
+		release := func(err error) error {
 			if relErr := h.releaseCatalogRecord(context.WithoutCancel(r.Context()), client, viewPath, claimed); relErr != nil {
 				glog.Warningf("delete view %s: release claim: %v", viewPath, relErr)
 			}
 			return err
+		}
+		if purgeDir != "" {
+			if err := h.deleteDirectory(r.Context(), client, purgeDir); err != nil {
+				return release(err)
+			}
+		}
+		if keepData {
+			return h.removeExtendedAttributesIf(context.WithoutCancel(r.Context()), client, viewPath, claimed, catalogRecordKeys...)
+		}
+		if err := h.deleteDirectoryIfMatches(r.Context(), client, viewPath, &filer_pb.Entry{Extended: claimed}); err != nil {
+			return release(err)
 		}
 		return nil
 	})
@@ -842,23 +863,31 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 	return nil
 }
 
-// checkViewRootUnlocked returns ErrObjectLocked when a renamed view's files,
-// which stay at its old path, are under Object Lock. Files that are not only
-// this view's outlive it, so they do not keep it.
-func checkViewRootUnlocked(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, viewPath string, metadata *tableMetadataInternal) error {
+// viewPurgeDir returns the directory the catalog assigned to a view created
+// without a location, to be deleted with it, or "" for any other view. It fails
+// with ErrObjectLocked when a view's files outside its own path are under
+// Object Lock. Files that are not only this view's outlive it, so they are
+// neither deleted nor do they keep it.
+func viewPurgeDir(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, viewPath string, metadata *tableMetadataInternal) (string, error) {
 	root := metadata.root(bucketName, viewPath)
 	if root == viewPath {
-		return nil
+		return "", nil
 	}
 	if err := checkLocationUnclaimed(ctx, client, bucketName, viewPath, root); errors.Is(err, ErrLocationInUse) {
-		return nil
+		return "", nil
 	} else if err != nil {
-		return err
+		return "", err
 	}
 	if holds, err := ViewHoldsFiles(ctx, client, root, metadata.CreatedAt); holds || err != nil {
-		return err
+		return "", err
 	}
-	return CheckNoObjectLock(ctx, client, root, nil)
+	if err := CheckNoObjectLock(ctx, client, root, nil); err != nil {
+		return "", err
+	}
+	if root != warehouseDir(metadata.WarehouseLocation) {
+		return "", nil
+	}
+	return root, nil
 }
 
 // parseViewRef validates and resolves a (bucketARN, namespace, name) triple.
