@@ -467,8 +467,11 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		// reassignment (that needs the primary's own not-ready answer).
 		lost := h.primaryLostAt(vol.VolumeID, vol.Authority.ReplicaID, vol.Authority.Epoch)
 		// The snapshot is older than this decision, more so after the probe.
-		// A report that came since ends a loss, too.
+		// Only a report of the primary that came since its loss ends that.
 		refresh := func() bool {
+			if lost && !h.primaryReportedSinceLoss(vol.VolumeID, vol.Slots[currentIdx], vol.Authority.Epoch) {
+				return false
+			}
 			server, ok := h.refreshCurrentSlot(vol.VolumeID, &vol.Slots[currentIdx])
 			if ok {
 				out.server, servers, lost = &server, map[string]authority.ServerObservation{server.ServerID: server}, false
@@ -537,8 +540,7 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		replaceWanted := !currentAcceptable || (result.CurrentKnown && !result.Current.Ready) || lost
 		bootGrace := replaceWanted && !lost && h.primaryBootGraceHoldsNow(vol.VolumeID, vol.Authority.ReplicaID)
 		// Read after the grace, which a ready report ends.
-		newer := !currentAcceptable || (lost && h.primaryReportedSinceLoss(vol.VolumeID, vol.Slots[currentIdx]))
-		if newer && !bootGrace && refresh() {
+		if (!currentAcceptable || lost) && !bootGrace && refresh() {
 			replaceWanted = result.CurrentKnown && !result.Current.Ready
 		}
 		replacing := replaceWanted && !bootGrace

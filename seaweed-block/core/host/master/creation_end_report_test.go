@@ -268,6 +268,85 @@ func TestOnlyANewReportEndsTheLossOfAnAcceptablePrimary(t *testing.T) {
 	}
 }
 
+// A lost primary is silent and does not answer, and reports of another volume on
+// its server keep coming. They bring the server back, and its old slot still
+// reads ready: by the sender's clock, which may be ahead. It is replaced all the
+// same, whether such a report came before the probe or while it was out.
+func TestAnotherVolumesReportDoesNotEndALoss(t *testing.T) {
+	for _, probing := range []bool{false, true} {
+		t.Run(map[bool]string{false: "before the probe", true: "while probed"}[probing], func(t *testing.T) {
+			h := newBootGraceMaster(t, Config{})
+			defer closeTestMaster(t, h)
+			p := probeOf(t, h)
+			p.mu.Lock()
+			p.currentUnknown = true
+			p.mu.Unlock()
+			report := func(volume string, reachable bool) {
+				t.Helper()
+				if err := ingestV11(h, authority.Observation{
+					ServerID:   "node-a",
+					ObservedAt: time.Now().UTC(),
+					Server:     authority.ServerFact{Reachable: reachable, Eligible: true},
+					Slots: []authority.SlotFact{{
+						VolumeID: volume, ReplicaID: "r1", DataAddr: "127.0.0.1:19101", CtrlAddr: "127.0.0.1:19102",
+						Reachable: true, ReadyForPrimary: true, Eligible: true, Incarnation: "r1-a",
+					}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ingestRF3Incarnations(t, h, silent, readySlot("r2-a"), readySlot("r3-a"))
+			if probing {
+				report("vol-rf3", false)
+			}
+			topology, ok := acceptedTopologyFromPlacementIntents(h.lifecycle.Placements.ListPlacements())
+			if !ok {
+				t.Fatal("fixture: no accepted topology")
+			}
+			build := authority.BuildSnapshot(h.obs.Store().Snapshot(), topology, h.Publisher())
+			snap := &build.Snapshot
+			if len(snap.Volumes) != 1 || snap.Volumes[0].Slots[0].Unheard == probing {
+				t.Fatalf("fixture: volumes=%+v; want r1's slot unheard: %t", snap.Volumes, !probing)
+			}
+			if !probing {
+				report("vol-rf3", false)
+			}
+			line := snap.Volumes[0].Authority
+			h.primaryLoss.lines = map[string]primaryLoss{"vol-rf3": {replica: "r1", epoch: line.Epoch, lost: true,
+				silent: h.obs.Store().Snapshot().SlotSilentSince("node-a", "vol-rf3", "r1")}}
+			if probing {
+				p.holdNext()
+			}
+			gated := make(chan struct{})
+			go func() {
+				if !probing {
+					report("another", true)
+				}
+				h.applyPromotionEvidenceGate(snap)
+				close(gated)
+			}()
+			if probing {
+				<-p.entered
+				report("another", true)
+				close(p.release)
+			}
+			<-gated
+			if s, ok := h.freshCurrentSlot("vol-rf3", "r1"); !ok || !s.Reachable || !s.ReadyForPrimary {
+				t.Fatalf("fixture: r1's old slot reads %+v (fresh: %t), want ready and its server reachable", s, ok)
+			}
+			if n := fenceCallsOf(p); n != 1 {
+				t.Fatalf("%d fencing rounds for a lost primary, want 1", n)
+			}
+			// A report of r1 itself ends the loss, but not that of another epoch.
+			ingestRF3Incarnations(t, h, readySlot("r1-a"), silent, silent)
+			slot := snap.Volumes[0].Slots[0]
+			if !h.primaryReportedSinceLoss("vol-rf3", slot, line.Epoch) || h.primaryReportedSinceLoss("vol-rf3", slot, line.Epoch+1) {
+				t.Fatal("a report of r1 must end its loss at this epoch, and at no other")
+			}
+		})
+	}
+}
+
 // The server's newer facts can come with a report of another volume: they hold
 // for every primary on it.
 func TestAnotherVolumesReportBringsThePrimarysServer(t *testing.T) {

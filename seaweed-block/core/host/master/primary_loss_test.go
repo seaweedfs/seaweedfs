@@ -654,3 +654,66 @@ func TestOnlyTheTimeWithoutTheOthersDoesNotCount(t *testing.T) {
 		})
 	}
 }
+
+// With sync_all every replica has each acknowledged write, so one survivor is
+// enough to replace the primary, and time counts while one is heard. With
+// sync_quorum both are needed: while one is away, none counts.
+func TestSilenceCountsWhileEnoughSurvivorsAreHeard(t *testing.T) {
+	t0 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		profile string
+		r2Ends  int // the second of r2's last report
+		lost    int // the first second that finds r1 lost; -1: none
+	}{
+		{"sync_all", 1000, 70},
+		{"sync_all", 75, 70},
+		{"sync_all", 45, -1}, // from 60 s on neither survivor is heard: 20 s counted
+		{"sync_quorum", 1000, -1},
+	} {
+		plain := lossPlain
+		plain.AckProfile = tc.profile
+		h, _ := lossMaster(t, &fenceProbe{plain: plain, fenced: lossFenced})
+		h.cfg.Freshness.FreshnessWindow = 30 * time.Second
+		second := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
+		lost := -1
+		for s := 0; s <= 120 && lost < 0; s += 5 { // r3 goes at 0 s, the primary dies at 40 s
+			h.notePrimaryLosses(fakeReceipts{last: map[string]time.Time{"r1": second(min(s, 40)), "r2": second(min(s, tc.r2Ends)), "r3": t0, "idle": second(s)}, now: second(s)}, ptr(silentPrimary()))
+			if h.primaryLostAt("vol-rf3", "r1", 1) {
+				lost = s
+			}
+		}
+		if lost != tc.lost {
+			t.Errorf("%s, r2 reports until %d s: r1 is lost at %d s, want %d", tc.profile, tc.r2Ends, lost, tc.lost)
+		}
+	}
+}
+
+// r3 is gone, and the primary dies. A volume with a replica that has no fresh
+// report is not judged at all, so nothing happens until r3 is back. Then the
+// time in which r2 was heard counts under sync_all: the round begins at once.
+// Under sync_quorum only the time since r3's return counts.
+func TestAPrimaryThatDiedWhileAPeerWasAwayIsReplacedWhenThatIsBack(t *testing.T) {
+	const ms = time.Millisecond
+	for profile, want := range map[string]time.Duration{"sync_all": 15100 * ms, "sync_quorum": 17100 * ms} {
+		plain := lossPlain
+		plain.AckProfile = profile
+		p := &fenceProbe{plain: plain, fenced: lossFenced}
+		h, _ := lossMaster(t, p) // a window of 2 s
+		r := newRealReceipts(t)
+		d := 100 * ms
+		for ; d <= 20*time.Second && len(p.survivors) == 0; d += 100 * ms {
+			r.at(d)
+			r.report(t, "r2")
+			if d < time.Second || d > 15*time.Second {
+				r.report(t, "r3")
+			}
+			if d < 6*time.Second {
+				r.report(t, "r1")
+			}
+			r.gate(t, h)
+		}
+		if at := d - 100*ms; at != want || len(p.survivors) != 2 {
+			t.Errorf("%s: fenced %v at %v, want r2 and r3 at %v", profile, p.survivors, at, want)
+		}
+	}
+}
