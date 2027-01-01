@@ -814,6 +814,7 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 
 	outcomes := make([]deleteKeyOutcome, len(deleteObjects.Objects))
 	err = s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		r := objectKeyPolicyRequest(r, r.Method, bucket, "", "")
 		// delete file entries
 		deleteKey := func(object ObjectIdentifier) (outcome deleteKeyOutcome) {
 			if outcome.code = validateDeleteObjectIdentifier(object); outcome.code != s3err.ErrNone {
