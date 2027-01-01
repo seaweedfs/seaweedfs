@@ -295,11 +295,21 @@ one. In the terminal that runs `sw-block ops`, set the TLS variables to the
 it was set, otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/sw-block-alpha-tls`
 (do not copy the key into a report or artifact directory). Set `ARTIFACT_DIR` in that terminal
 too. First port-forward.
-`29333` can be any free port of this machine; the commands below use it. Do not
-take 9333: on the node where blockmaster runs, blockmaster itself listens there.
+`kube-system` is the namespace of the stack; put yours there if it is another.
+`29333` is any free port of this machine, and the commands below use it.
+
+On the node where blockmaster runs you need no port-forward: blockmaster listens
+at `127.0.0.1:9333` there. This shows the running blockmaster and its node:
 
 ```bash
-kubectl -n kube-system port-forward svc/blockmaster 29333:9333
+kubectl -n kube-system get pods -l app=sw-blockmaster -o wide
+```
+
+If that is this machine, skip the next command and use port 9333 in place of
+29333, with the same TLS arguments. Else:
+
+```bash
+kubectl -n kube-system port-forward --address 127.0.0.1 svc/blockmaster 29333:9333
 ```
 
 In another terminal:
@@ -350,10 +360,10 @@ one. In the terminal that runs `sw-block ops`, set the TLS variables to the
 it was set, otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/sw-block-alpha-tls`
 (do not copy the key into a report or artifact directory).
 
-Port-forward blockmaster:
+Port-forward blockmaster (on its own node there is no need, see section 5):
 
 ```bash
-kubectl -n kube-system port-forward svc/blockmaster 29333:9333
+kubectl -n kube-system port-forward --address 127.0.0.1 svc/blockmaster 29333:9333
 ```
 
 In another terminal, set the TLS variables, then run inventory:
@@ -420,10 +430,11 @@ dashboard, CI job, or AI assistant can read without reconstructing events from
 TestOps logs.
 
 Port-forward the running `blockmaster` Deployment (with the TLS variables of
-section 6 set in the shell that runs `sw-block ops`):
+section 6 set in the shell that runs `sw-block ops`; on the node of blockmaster
+there is no need, see section 5):
 
 ```bash
-kubectl -n kube-system port-forward deploy/sw-blockmaster 29333:9333
+kubectl -n kube-system port-forward --address 127.0.0.1 deploy/sw-blockmaster 29333:9333
 ```
 
 Then export the master-owned cluster evidence:

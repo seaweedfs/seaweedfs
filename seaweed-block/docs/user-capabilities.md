@@ -172,11 +172,21 @@ With the hostPath-backed alpha persistence path, QA gates verify:
 ## Read-Only Operations
 
 Port-forward blockmaster when reading live state.
-`29333` can be any free port of this machine; the commands below use it. Do not
-take 9333: on the node where blockmaster runs, blockmaster itself listens there.
+`kube-system` is the namespace of the stack; put yours there if it is another.
+`29333` is any free port of this machine, and the commands below use it.
+
+On the node where blockmaster runs you need no port-forward: blockmaster listens
+at `127.0.0.1:9333` there. This shows the running blockmaster and its node:
 
 ```bash
-kubectl -n kube-system port-forward deploy/sw-blockmaster 29333:9333
+kubectl -n kube-system get pods -l app=sw-blockmaster -o wide
+```
+
+If that is this machine, skip the next command and use port 9333 in place of
+29333, with the same TLS arguments. Else:
+
+```bash
+kubectl -n kube-system port-forward --address 127.0.0.1 deploy/sw-blockmaster 29333:9333
 ```
 
 | Command | Use |
