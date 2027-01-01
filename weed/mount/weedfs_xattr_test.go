@@ -4,6 +4,7 @@ package mount
 
 import (
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -128,12 +129,14 @@ func TestAttributeChangeKeepsTheCtimeOfALaterWrite(t *testing.T) {
 func TestXAttrKeepsTheTimeOfADirectory(t *testing.T) {
 	for name, change := range map[string]func(*WFS) fuse.Status{"set": staleSetXAttr, "remove": staleRemoveXAttr} {
 		t.Run(name, func(t *testing.T) {
-			a := newACLTest(t, "directory", 0o700, nil)
-			a.wfs.setDirMtime(42, time.Unix(100, 5))
-			if code := change(a.wfs); code != fuse.OK {
+			entry := attributeAppendEntry(0)
+			entry.IsDirectory, entry.Attributes.FileMode = true, uint32(os.ModeDir)|0700
+			wfs, fake := staleEntryMount(t, entry, proto.Clone(entry).(*filer_pb.Entry))
+			wfs.setDirMtime(42, time.Unix(100, 5))
+			if code := change(wfs); code != fuse.OK {
 				t.Fatal(code)
 			}
-			if e := a.fake.entry.Attributes; e.Mtime != 100 || e.MtimeNs != 5 || e.Ctime <= 100 {
+			if e := fake.entry.Attributes; e.Mtime != 100 || e.MtimeNs != 5 || e.Ctime <= 100 {
 				t.Errorf("stored mtime %d.%d, ctime %d", e.Mtime, e.MtimeNs, e.Ctime)
 			}
 		})
