@@ -550,6 +550,39 @@ func TestPeriodicFlushThatGivesAnAppendUp(t *testing.T) {
 	}
 }
 
+// An append that gives bytes up while an fsync looks for that fails one fsync, not two.
+func TestAppendGivenUpIsReportedOnce(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
+	fh, open, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, appendBaseEntry(), 4000, 0, true)
+	t.Cleanup(func() { wfs.ReleaseHandle(open) })
+	for round := 0; round < 20000; round++ {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			wfs.fhMap.giveUpAppend(fh)
+		}()
+		reports := 0
+		for last := false; ; {
+			givenUp := fh.givenUp.Load()
+			if wfs.fhMap.takeAppendLost(fh, open, givenUp) {
+				reports++
+			}
+			if last {
+				break
+			}
+			select {
+			case <-done:
+				last = true
+			default:
+			}
+		}
+		if reports != 1 {
+			t.Fatalf("round %d: reported %d times, want once", round, reports)
+		}
+	}
+}
+
 // A record is unpublished only if neither the base nor the stored file has it: a periodic
 // flush may have stored it, its answer lost.
 func TestUnpublishedBelow(t *testing.T) {

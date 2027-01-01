@@ -184,7 +184,7 @@ func (wfs *WFS) flushAndFollow(fh *FileHandle, open FileHandleId, uid, gid uint3
 		// outcome here or in a flush in parallel, leave the next one nothing
 		// to store: its success would hide the error. Nor did anybody hear of
 		// those that a periodic flush gave up.
-		if wfs.fhMap.takeAppendLost(fh, open) || fh.givenUp.Load() != givenUp {
+		if wfs.fhMap.takeAppendLost(fh, open, givenUp) {
 			return fuse.EIO
 		}
 		if code != fuse.EIO || moves == maxFlushMoves || !wfs.awaitTakenName(fh, name) {

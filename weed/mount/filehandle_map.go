@@ -312,9 +312,9 @@ func (i *FileHandleToInode) hasAppendOpen(fh *FileHandle) bool {
 // not known: the next close or fsync of each O_APPEND open fails. The caller holds
 // the handle's lock.
 func (i *FileHandleToInode) giveUpAppend(fh *FileHandle) {
-	fh.givenUp.Add(1)
 	i.Lock()
 	defer i.Unlock()
+	fh.givenUp.Add(1)
 	for open, appendMode := range fh.fhs {
 		if appendMode {
 			if fh.appendLost == nil {
@@ -325,11 +325,12 @@ func (i *FileHandleToInode) giveUpAppend(fh *FileHandle) {
 	}
 }
 
-// takeAppendLost reports, once, that an append gave bytes up since open was made.
-func (i *FileHandleToInode) takeAppendLost(fh *FileHandle, open FileHandleId) bool {
+// takeAppendLost reports, once for an O_APPEND open, that an append gave bytes up
+// since open was made, or since fh.givenUp was givenUp.
+func (i *FileHandleToInode) takeAppendLost(fh *FileHandle, open FileHandleId, givenUp uint64) bool {
 	i.Lock()
 	defer i.Unlock()
-	lost := fh.appendLost[open]
+	lost := fh.appendLost[open] || fh.givenUp.Load() != givenUp
 	delete(fh.appendLost, open)
 	return lost
 }
