@@ -155,6 +155,10 @@ func populateForHandover(t *testing.T, wfs *WFS) handoverFixture {
 	wfs.signature = 4242
 	wfs.importRoutedLock(fx.file, "s3.fuse.lock:/a/f1", posixlock.Range{Start: 5, End: 8, Type: 1, Sid: 777, Owner: 9, Pid: 3})
 	wfs.importRoutedLock(fx.file, "s3.fuse.lock:/a/f1", posixlock.Range{End: ^uint64(0), Type: 1, Sid: 777, Owner: 11, Pid: 4, IsFlock: true})
+	// The one before of that name was removed, and another lock did not follow its file.
+	wfs.importRoutedLock(fx.file+1000, "s3.fuse.lock:/a/f1", posixlock.Range{Start: 20, End: 29, Type: 2, Sid: 777, Owner: 9, Pid: 3})
+	wfs.importRoutedLock(fx.file, "s3.fuse.lock:/before", posixlock.Range{Start: 5, End: 8, Type: 2, Sid: 777, Owner: 9, Pid: 3})
+	wfs.posixKeys.add(lockHolder{inode: fx.file, owner: 9}, "s3.fuse.lock:/unanswered", uint64(openA))
 
 	// Overlays.
 	wfs.setAtime(fx.file, time.Unix(1700000000, 123))

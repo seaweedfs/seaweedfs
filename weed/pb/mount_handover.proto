@@ -187,6 +187,16 @@ message RoutedRange {
 message RoutedKey {
     string key = 1;
     repeated RoutedRange ranges = 2;
+    // who has them, by file: empty from an earlier release
+    repeated RoutedHolder holders = 3;
+}
+
+message RoutedHolder {
+    uint64 inode = 1;
+    uint64 owner = 2;
+    bool is_flock = 3;
+    uint64 fh = 4;
+    repeated RoutedRange ranges = 5;
 }
 
 message NfsRecord {

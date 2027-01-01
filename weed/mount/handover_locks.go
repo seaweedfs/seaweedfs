@@ -25,7 +25,9 @@ import (
 //	                                 keepalive loop only starts in StartBackgroundTasks, after the
 //	                                 import, and reads the id at each tick.
 //	WFS.posixOwn                     crosses: the mirror of routed locks the keepalive re-asserts.
-//	WFS.posixKeys                    rebuilt: the key that a locked file goes by.
+//	WFS.posixKeys                    crosses: which file has which of them.
+//	WFS.posixUnsettled               dropped: the lease of such a lock ends, or that of the mount.
+//	WFS.posixRound                   rebuilt: the next one is later.
 //	WFS.posixHolderTurns             empty: held during a lock call.
 //	WFS.posixKeyTurns                empty: the same.
 //	WFS.posixLostKeys                dropped: only de-duplicates a warning.
@@ -87,16 +89,36 @@ func (wfs *WFS) exportLocks(e *handoverEncoder, local []*hpb.LockSet) error {
 			return err
 		}
 	}
-	for key, ranges := range wfs.posixOwn.Snapshot() {
-		rec := &hpb.RoutedKey{Key: key}
-		for _, r := range ranges {
-			rec.Ranges = append(rec.Ranges, &hpb.RoutedRange{Start: r.Start, End: r.End, Type: r.Type, Sid: r.Sid, Owner: r.Owner, Pid: r.Pid, IsFlock: r.IsFlock, Principal: r.Principal})
+	routed := wfs.posixOwn.Snapshot()
+	holders := make(map[string][]*hpb.RoutedHolder)
+	for _, held := range wfs.posixKeys.at("") {
+		holders[held.key] = append(holders[held.key], &hpb.RoutedHolder{Inode: held.inode, Owner: held.owner, IsFlock: held.flock,
+			Fh: wfs.posixKeys.openFile(held.lockHolder), Ranges: routedRanges(wfs.posixKeys.locks(held.lockHolder, held.key))})
+		if _, locked := routed[held.key]; !locked {
+			routed[held.key] = nil
 		}
+	}
+	for key, ranges := range routed {
+		rec := &hpb.RoutedKey{Key: key, Ranges: routedRanges(ranges), Holders: holders[key]}
 		if err := e.write(&hpb.HandoverFrame{Body: &hpb.HandoverFrame_RoutedKey{RoutedKey: rec}}); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func routedRanges(ranges []posixlock.Range) (recs []*hpb.RoutedRange) {
+	for _, r := range ranges {
+		recs = append(recs, &hpb.RoutedRange{Start: r.Start, End: r.End, Type: r.Type, Sid: r.Sid, Owner: r.Owner, Pid: r.Pid, IsFlock: r.IsFlock, Principal: r.Principal})
+	}
+	return recs
+}
+
+func rangesOfRouted(recs []*hpb.RoutedRange) (ranges []posixlock.Range) {
+	for _, r := range recs {
+		ranges = append(ranges, posixlock.Range{Start: r.Start, End: r.End, Type: r.Type, Sid: r.Sid, Owner: r.Owner, Pid: r.Pid, IsFlock: r.IsFlock, Principal: r.Principal})
+	}
+	return ranges
 }
 
 func sortedKeys(set map[uint64]struct{}) []uint64 {
@@ -125,21 +147,33 @@ func (wfs *WFS) importLocks(imp *handoverImport) {
 			wfs.fhLocks.add(rec.Key, owner)
 		}
 	}
-	// A key says nothing about the inode. One that no open file goes by any more
-	// has a lock that nobody would give up: its lease ends.
-	routed := make(map[string][]*hpb.RoutedRange, len(imp.routed))
+	// From an earlier release, a key says nothing about the inode. One that no open
+	// file goes by any more has a lock that nobody would give up: its lease ends.
+	unclaimed := make(map[string][]posixlock.Range)
 	for _, rec := range imp.routed {
-		routed[rec.Key] = rec.Ranges
+		if len(rec.Holders) == 0 {
+			unclaimed[rec.Key] = rangesOfRouted(rec.Ranges)
+			continue
+		}
+		for _, lk := range rangesOfRouted(rec.Ranges) {
+			wfs.posixOwn.Track(rec.Key, lk)
+		}
+		for _, h := range rec.Holders {
+			wfs.posixKeys.add(lockHolder{inode: h.Inode, owner: h.Owner, flock: h.IsFlock}, rec.Key, h.Fh, rangesOfRouted(h.Ranges)...)
+		}
+	}
+	if len(unclaimed) == 0 {
+		return
 	}
 	for _, open := range imp.fileHandles {
 		key, _ := wfs.posixLockKeyForInode(open.Inode)
-		for _, r := range routed[key] {
-			wfs.importRoutedLock(open.Inode, key, posixlock.Range{Start: r.Start, End: r.End, Type: r.Type, Sid: r.Sid, Owner: r.Owner, Pid: r.Pid, IsFlock: r.IsFlock, Principal: r.Principal})
+		for _, lk := range unclaimed[key] {
+			wfs.importRoutedLock(open.Inode, key, lk)
 		}
 	}
 }
 
 func (wfs *WFS) importRoutedLock(inode uint64, key string, lk posixlock.Range) {
 	wfs.posixOwn.Track(key, lk)
-	wfs.posixKeys.add(lockHolder{inode: inode, owner: lk.Owner, flock: lk.IsFlock}, key, 0)
+	wfs.posixKeys.add(lockHolder{inode: inode, owner: lk.Owner, flock: lk.IsFlock}, key, 0, lk)
 }
