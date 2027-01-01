@@ -159,6 +159,15 @@ func newIdleTimeoutTestServerWith(t *testing.T, mode string, pause bool, idle, q
 		}
 		fmt.Fprint(w, pausedRequests(tc))
 	})
+	// /trailer answers the X-T trailer before and after it reads the body, and
+	// the connection's paused requests.
+	mux.HandleFunc("/trailer", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(testIdleTimeout / 4)
+		before := r.Clone(r.Context()).Trailer.Get("X-T")
+		io.Copy(io.Discard, r.Body)
+		tc := r.Context().Value(connContextKey{}).(*Conn)
+		fmt.Fprintf(w, "%q %q %d", before, r.Trailer.Get("X-T"), pausedRequests(tc))
+	})
 	// /headers-quiet sends an interim 103 and the status line, but no data,
 	// before it works quietly.
 	mux.HandleFunc("/headers-quiet", func(w http.ResponseWriter, r *http.Request) {
@@ -427,9 +436,19 @@ func h2Frames(t *testing.T, s *idleTimeoutTestServer) (*tls.Conn, *http2.Framer)
 // endStream says whether the HEADERS frame also ends the stream.
 func writeH2Get(t *testing.T, fr *http2.Framer, path string, endStream bool) {
 	t.Helper()
+	writeH2Headers(t, fr, endStream, h2GetFields(path)...)
+}
+
+func h2GetFields(path string) [][2]string {
+	return [][2]string{{":method", "GET"}, {":scheme", "https"}, {":authority", "x"}, {":path", path}, {"content-length", "0"}}
+}
+
+// writeH2Headers sends a HEADERS frame on stream 1, as headers or as trailers.
+func writeH2Headers(t *testing.T, fr *http2.Framer, endStream bool, fields ...[2]string) {
+	t.Helper()
 	var hb bytes.Buffer
 	enc := hpack.NewEncoder(&hb)
-	for _, f := range [][2]string{{":method", "GET"}, {":scheme", "https"}, {":authority", "x"}, {":path", path}, {"content-length", "0"}} {
+	for _, f := range fields {
 		if err := enc.WriteField(hpack.HeaderField{Name: f[0], Value: f[1]}); err != nil {
 			t.Fatal(err)
 		}
@@ -530,6 +549,23 @@ func TestHTTP2BodyReadWaitsForTheBackgroundRead(t *testing.T) {
 	}
 	if got != "1" {
 		t.Fatalf("%s requests paused once the body ended, want 1", got)
+	}
+}
+
+// net/http stores trailers in r.Trailer during the read that ends the body. In
+// the background, that write beside a handler's r.Clone stops the process.
+func TestHTTP2TrailersComeWithTheHandlersOwnRead(t *testing.T) {
+	s := newIdleTimeoutTestServer(t, "h2", true)
+	c, fr := h2Frames(t, s)
+	writeH2Headers(t, fr, false, append(h2GetFields("/trailer"), [2]string{"trailer", "x-t"})...)
+	writeH2Headers(t, fr, true, [2]string{"x-t", "v"})
+	c.SetReadDeadline(time.Now().Add(10 * testIdleTimeout))
+	got, err := readH2Answer(fr)
+	if err != nil {
+		t.Fatalf("answer %q, connection ended: %v", got, err)
+	}
+	if want := `"" "v" 1`; got != want {
+		t.Fatalf("trailer before and after the body read, paused requests: %s, want %s", got, want)
 	}
 }
 
