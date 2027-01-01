@@ -7,7 +7,6 @@ import (
 	"io"
 	"math"
 	"strings"
-	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/viant/ptrie"
@@ -51,7 +50,7 @@ type FilerStoreWrapper struct {
 	// some entries, such as a mount's metadata cache, stores the count and
 	// the ctime it is given.
 	countsLinks bool
-	linkLocks   [64]sync.Mutex
+	linkLocks   *util.LockTable[string] // by link id
 	linkLock    LinkLock
 }
 
@@ -63,6 +62,7 @@ func NewFilerStoreWrapper(store FilerStore) *FilerStoreWrapper {
 		defaultStore:   store,
 		pathToStore:    ptrie.New[string](),
 		storeIdToStore: make(map[string]FilerStore),
+		linkLocks:      util.NewLockTable[string](),
 	}
 }
 

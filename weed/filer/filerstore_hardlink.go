@@ -672,13 +672,9 @@ func (fsw *FilerStoreWrapper) lockLinkRecord(ctx context.Context, hardLinkId Har
 // isolates them does not take it (lockLinkRecord), so the owner of such a
 // transaction may hold it around the whole transaction.
 func (fsw *FilerStoreWrapper) holdLinkRecord(hardLinkId HardLinkId) (release func()) {
-	var h uint32
-	for _, b := range hardLinkId {
-		h = h*31 + uint32(b)
-	}
-	lock := &fsw.linkLocks[h%uint32(len(fsw.linkLocks))]
-	lock.Lock()
-	return lock.Unlock
+	id := string(hardLinkId)
+	lock := fsw.linkLocks.AcquireLock("holdLinkRecord", id, util.ExclusiveLock)
+	return func() { fsw.linkLocks.ReleaseLock(id, lock) }
 }
 
 // commitLinkRecord runs change in a transaction of its own where the store

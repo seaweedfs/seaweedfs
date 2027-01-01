@@ -76,3 +76,35 @@ func TestLocksTakenAtOnceAreGivenUpForAnotherThatWaits(t *testing.T) {
 		assert.Empty(t, locks[string(id)])
 	}
 }
+
+// The record of a file is changed while those of any number of others are.
+func TestLinkRecordsDoNotWaitForEachOther(t *testing.T) {
+	wrapper := countingWrapper(newStubFilerStore())
+	id := NewHardLinkId()
+	release := wrapper.holdLinkRecord(id)
+	others := make(chan struct{})
+	go func() {
+		defer close(others)
+		for range 1000 {
+			wrapper.holdLinkRecord(NewHardLinkId())()
+		}
+	}()
+	select {
+	case <-others:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the record of another file waits")
+	}
+
+	same := make(chan struct{})
+	go func() {
+		defer close(same)
+		wrapper.holdLinkRecord(id)()
+	}()
+	select {
+	case <-same:
+		t.Error("two changes of one record at the same time")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	<-same
+}
