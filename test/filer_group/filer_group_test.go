@@ -159,7 +159,9 @@ func TestFilerGroups(t *testing.T) {
 		output := c.shell("", purge)
 		require.Contains(t, output, `reading filer group "west"`)
 		require.Contains(t, output, "orphan:1\t", "the lost chunk alone is an orphan:\n%s", output)
-		require.NotContains(t, c.shell("east", purge), "orphan:1\t", "the orphan was purged already")
+		output, err = c.runShell(purge, "-filerGroup=east")
+		require.NoError(t, err, output)
+		require.NotContains(t, output, "orphan:1\t", "the orphan was purged already")
 		for _, group := range groups {
 			waitFor(t, c, group, "cat.jpg", contentOf(group, "cat.jpg"))
 		}
@@ -267,7 +269,14 @@ func TestFilerGroups(t *testing.T) {
 		s := c.of(group)[0]
 		put(t, s, "old/a.jpg", "old")
 		waitFor(t, c, group, "old/a.jpg", "old") // the gateway may use another filer of the group
-		backdate(t, s, "/buckets/"+bucket+"/old", "a.jpg")
+		dir := "/buckets/" + bucket + "/old"
+		backdate(t, s, dir, "a.jpg")
+		for _, other := range c.of(group) { // a job may use another filer, too
+			require.Eventually(t, func() bool {
+				resp, err := other.files.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: "a.jpg"})
+				return err == nil && time.Since(time.Unix(resp.Entry.Attributes.Mtime, 0)) > 24*time.Hour
+			}, time.Minute, 50*time.Millisecond, "%s has the new time of %s/a.jpg", other.name, dir)
+		}
 	}
 
 	oldObject(t, "east") // for the lifecycle test, as the quota makes east read only
@@ -414,7 +423,9 @@ func TestMasterScriptsRunInEveryFilerGroup(t *testing.T) {
 	}
 
 	// Without a default group the shell still does what needs no filer.
-	require.Contains(t, c.shell("", "cluster.ps\nvolume.list"), "filer group: west")
-	output := c.shell("", "fs.ls /")
+	output, err := c.runShell("cluster.ps\nvolume.list", "-filerGroup=")
+	require.NoError(t, err, output)
+	require.Contains(t, output, "filer group: west")
+	output = c.shell("", "fs.ls /")
 	require.Contains(t, output, "start the shell with -filerGroup to use one of east, west")
 }
