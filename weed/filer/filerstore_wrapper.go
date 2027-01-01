@@ -621,18 +621,48 @@ func (fsw *FilerStoreWrapper) BeginTransaction(ctx context.Context) (context.Con
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ctx = context.WithValue(context.WithoutCancel(ctx), transactionBegunKey{}, false)
-	txCtx, err := fsw.getDefaultStore().BeginTransaction(ctx)
-	if err != nil || txCtx == ctx {
+	before := context.WithValue(context.WithoutCancel(ctx), transactionBegunKey{}, (*begunTransaction)(nil))
+	txCtx, err := fsw.getDefaultStore().BeginTransaction(before)
+	if err != nil || txCtx == before {
 		// a store without transactions returns the context as it is
 		return txCtx, err
 	}
-	return context.WithValue(txCtx, transactionBegunKey{}, true), nil
+	return context.WithValue(txCtx, transactionBegunKey{}, &begunTransaction{before: before, begun: txCtx}), nil
 }
 
-// transactionBegunKey tells in the context of BeginTransaction whether the
-// default store began a transaction.
+// transactionBegunKey holds in the context of BeginTransaction the
+// *begunTransaction of the default store, nil where it began none.
 type transactionBegunKey struct{}
+
+// begunTransaction has the contexts from before and after the default store
+// began its transaction.
+type begunTransaction struct {
+	before, begun context.Context
+}
+
+// outsideTransaction is a context without what the default store keeps its
+// transaction under. A path-specific store of the same kind would take that
+// transaction for its own.
+type outsideTransaction struct {
+	context.Context
+	transaction *begunTransaction
+}
+
+func (c outsideTransaction) Value(key any) any {
+	if c.transaction.begun.Value(key) != nil && c.transaction.before.Value(key) == nil {
+		return nil
+	}
+	return c.Context.Value(key)
+}
+
+// outsideDefaultTransaction returns ctx for a call to a path-specific store,
+// which the default store's transaction does not cover.
+func outsideDefaultTransaction(ctx context.Context) context.Context {
+	if transaction, _ := ctx.Value(transactionBegunKey{}).(*begunTransaction); transaction != nil {
+		return outsideTransaction{Context: ctx, transaction: transaction}
+	}
+	return ctx
+}
 
 func (fsw *FilerStoreWrapper) CommitTransaction(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
