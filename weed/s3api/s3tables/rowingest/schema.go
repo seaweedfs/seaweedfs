@@ -34,6 +34,8 @@ type field struct {
 	// slot is the bytes one value takes in fixed-width and offset buffers,
 	// null or not: a struct's is the sum of its children's.
 	slot int64
+	// width is slot plus every slot inside the field's lists and maps.
+	width int64
 	// variable marks a string or binary field, whose value bytes add to it.
 	variable bool
 
@@ -46,7 +48,7 @@ type field struct {
 }
 
 // NewValidator compiles schema, rejecting types an Iceberg v2 table cannot
-// hold and nesting deeper than MaxDepth.
+// hold, nesting deeper than MaxDepth and columns wider than MaxSchemaWidth.
 func NewValidator(schema *iceberg.Schema) (*Validator, error) {
 	if schema.NumFields() == 0 {
 		return nil, &Error{Reason: "schema has no columns"}
@@ -81,6 +83,9 @@ func compileStruct(f *field, fields []iceberg.NestedField, depth int) (*field, e
 		f.byName[child.name] = child
 		f.byID[child.id] = child
 		f.slot += child.slot
+		if f.width += child.width; f.width > MaxSchemaWidth {
+			return nil, &Error{Path: child.path, Reason: fmt.Sprintf("columns are wider than %d bytes in total", MaxSchemaWidth)}
+		}
 	}
 	return f, nil
 }
@@ -104,7 +109,7 @@ func compileField(nf iceberg.NestedField, index int, path string, depth int) (*f
 			return nil, err
 		}
 		f.elem = elem
-		f.slot = offsetBytes
+		f.slot, f.width = offsetBytes, offsetBytes+elem.width
 	case *iceberg.MapType:
 		key, err := compileField(t.KeyField(), 0, path+".key", depth+1)
 		if err != nil {
@@ -118,12 +123,13 @@ func compileField(nf iceberg.NestedField, index int, path string, depth int) (*f
 			return nil, err
 		}
 		f.key, f.value = key, value
-		f.slot = offsetBytes
+		f.slot, f.width = offsetBytes, offsetBytes+key.width+value.width
 	default:
 		if err := checkPrimitive(nf.Type); err != nil {
 			return nil, &Error{Path: path, Reason: err.Error()}
 		}
 		f.slot, f.variable = primitiveSlot(nf.Type)
+		f.width = f.slot
 	}
 	if nf.WriteDefault != nil {
 		appendDefault, size, err := defaultAppender(f, nf.WriteDefault)
@@ -140,6 +146,9 @@ func checkPrimitive(t iceberg.Type) error {
 	case iceberg.FixedType:
 		if t.Len() == 0 {
 			return fmt.Errorf("type %s has no bytes, which Parquet cannot store", t)
+		}
+		if t.Len() > MaxSchemaWidth {
+			return fmt.Errorf("type %s is wider than %d bytes", t, MaxSchemaWidth)
 		}
 		return nil
 	case iceberg.BooleanType, iceberg.Int32Type, iceberg.Int64Type, iceberg.Float32Type, iceberg.Float64Type,

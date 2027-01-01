@@ -45,18 +45,14 @@ func (h *S3TablesHandler) extractResourceOwnerAndBucket(
 	return ownerAccountID, bucketName, createdAt, nil
 }
 
-type maxTagsKey struct{}
+// MaxResourceTags is how many tags one resource can have, as on AWS.
+const MaxResourceTags = 50
 
-var errTooManyTags = errors.New("too many tags")
-
-// WithMaxTags caps how many tags a TagResource run through Execute may leave
-// on its resource. In-process only, like WithTableBucketCreatedAt.
-func WithMaxTags(ctx context.Context, n int) context.Context {
-	return context.WithValue(ctx, maxTagsKey{}, n)
-}
+var errTooManyTags = fmt.Errorf("a resource can have at most %d tags", MaxResourceTags)
 
 // updateTags applies set and remove to raw, the tags the record holds at the
-// write, so concurrent tag writes do not undo each other.
+// write, so concurrent tag writes do not undo each other. A record that is over
+// MaxResourceTags already may keep its count, not grow.
 func updateTags(raw []byte, set map[string]string, remove []string) (map[string]string, error) {
 	tags := make(map[string]string)
 	if len(raw) > 0 {
@@ -64,11 +60,15 @@ func updateTags(raw []byte, set map[string]string, remove []string) (map[string]
 			return nil, err
 		}
 	}
+	limit := max(MaxResourceTags, len(tags))
 	for k, v := range set {
 		tags[k] = v
 	}
 	for _, k := range remove {
 		delete(tags, k)
+	}
+	if len(tags) > limit {
+		return nil, errTooManyTags
 	}
 	return tags, nil
 }
@@ -832,6 +832,11 @@ func (h *S3TablesHandler) handleTagResource(w http.ResponseWriter, r *http.Reque
 		return fmt.Errorf("tags are required")
 	}
 
+	if err := ValidateTagsWithLimit(req.Tags, MaxResourceTags); err != nil {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+		return err
+	}
+
 	// Parse resource ARN to determine if it's a bucket or table
 	resourcePath, extendedKey, rType, err := h.resolveResourcePath(req.ResourceARN)
 	if err != nil {
@@ -952,7 +957,6 @@ func (h *S3TablesHandler) handleTagResource(w http.ResponseWriter, r *http.Reque
 	if rType != ResourceTypeTable {
 		sameResource = requireTableBucketCreatedAt
 	}
-	maxTags, limited := r.Context().Value(maxTagsKey{}).(int)
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		return h.mutateCatalogRecord(r.Context(), client, resourcePath, func(extended map[string][]byte) error {
 			if err := sameResource(extended, resourcePath, createdAt); err != nil {
@@ -961,9 +965,6 @@ func (h *S3TablesHandler) handleTagResource(w http.ResponseWriter, r *http.Reque
 			tags, err := updateTags(extended[extendedKey], req.Tags, nil)
 			if err != nil {
 				return err
-			}
-			if limited && len(tags) > maxTags {
-				return errTooManyTags
 			}
 			return writeTags(extended, extendedKey, tags)
 		})
@@ -979,8 +980,7 @@ func (h *S3TablesHandler) handleTagResource(w http.ResponseWriter, r *http.Reque
 			return err
 		}
 		if errors.Is(err, errTooManyTags) {
-			h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest,
-				fmt.Sprintf("a resource can have at most %d tags", maxTags))
+			h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
 			return err
 		}
 		if errors.Is(err, ErrConcurrentUpdate) {

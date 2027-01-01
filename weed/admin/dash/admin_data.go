@@ -116,12 +116,13 @@ type UpdateAccessKeyStatusRequest struct {
 }
 
 type UserDetails struct {
-	Username    string          `json:"username"`
-	Email       string          `json:"email"`
-	Actions     []string        `json:"actions"`
-	PolicyNames []string        `json:"policy_names"`
-	AccessKeys  []AccessKeyInfo `json:"access_keys"`
-	Groups      []string        `json:"groups"`
+	Username          string          `json:"username"`
+	Email             string          `json:"email"`
+	Actions           []string        `json:"actions"`
+	PolicyNames       []string        `json:"policy_names"`
+	InlinePolicyNames []string        `json:"inline_policy_names"`
+	AccessKeys        []AccessKeyInfo `json:"access_keys"`
+	Groups            []string        `json:"groups"`
 }
 
 // RoleReadOnly is the session role assigned to read-only (view-only) admin

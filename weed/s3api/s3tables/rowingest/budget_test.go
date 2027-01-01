@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 
@@ -100,4 +101,12 @@ func TestAvroOutputBudget(t *testing.T) {
 	mustDecode(t, v, FormatAvro, cat(ocfHeader(nullItems, "null"), ocfBlock(1, list(2))))
 	_, err = v.Decode(FormatAvro, cat(ocfHeader(nullItems, "null"), ocfBlock(1, list(300))))
 	wantError(t, err, 1, "l", "decoded rows exceed 1048576 bytes")
+}
+
+func TestOutputBudgetDoesNotWrap(t *testing.T) {
+	out := &output{bytes: 1}
+	wantError(t, out.charge(math.MaxInt64, 1, "c"), 1, "c", "decoded rows exceed")
+	if out.bytes != 1 {
+		t.Fatalf("a refused charge left the budget at %d", out.bytes)
+	}
 }

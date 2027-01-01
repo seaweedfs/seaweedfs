@@ -34,7 +34,7 @@ func TestValidateMetadataLocation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := ValidateMetadataLocation(tt.loc, tt.bucket, tt.namespace)
+			err := ValidateMetadataLocation(FormatIceberg, tt.loc, tt.bucket, tt.namespace)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("ValidateMetadataLocation(%q, %q, %q) err = %v, wantErr = %v", tt.loc, tt.bucket, tt.namespace, err, tt.wantErr)
 			}
