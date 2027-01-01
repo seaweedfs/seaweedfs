@@ -292,8 +292,7 @@ func (h *SCSIHandler) doRead(ctx context.Context, lba uint64, transferLen uint32
 // returns GOOD only after a durable Sync covers them, and a failed Sync is
 // not GOOD (INV-FE-FUA-SYNC-001, as NVMe/TCP and ublk).
 func (h *SCSIHandler) doWrite(ctx context.Context, lba uint64, transferLen uint32, dataOut []byte, fua bool) SCSIResult {
-	// The serial session must return to its reader before the initiator NOP window.
-	// Extended WAL holds require concurrent per-command session handling.
+	// An extended WAL hold is not wired to this transport.
 	ctx, cancel := frontend.WithLegacyWriteBudget(ctx, time.Time{})
 	defer cancel()
 	if transferLen == 0 {
@@ -727,12 +726,14 @@ func modePage08() []byte {
 	return page
 }
 
-// modePage0A is the Control mode page (SPC-5 §8.4.8). Default
-// zero values are fine for T2.
+// modePage0A is the Control mode page (SPC-5 §8.4.8). The commands of
+// a session run side by side, so those without an order attribute may
+// run in any order.
 func modePage0A() []byte {
 	page := make([]byte, 12)
 	page[0] = 0x0a // page code
 	page[1] = 10   // page length (12 - 2)
+	page[3] = 0x10 // QUEUE ALGORITHM MODIFIER: unrestricted reordering
 	return page
 }
 

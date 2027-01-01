@@ -23,13 +23,13 @@ const (
 
 // handleTaskMgmt answers a Task Management Function Request.
 //
-// The session runs one command at a time in the order received, so every
-// command sent before the request has completed and its status is on the
-// wire: nothing is left to abort, and no status of an affected command can
-// follow the response. A request that arrives while a write waits for its
-// Data-Out is queued behind that write. Commands of other sessions are not
-// touched.
+// It waits for the commands that still run, so every command sent before the
+// request has completed and its status is on the wire: nothing is left to
+// abort, and no status of an affected command can follow the response. A
+// request that arrives while a write waits for its Data-Out is queued behind
+// that write. Commands of other sessions are not touched.
 func (s *Session) handleTaskMgmt(req *PDU) error {
+	s.running.wait()
 	var response uint8
 	switch req.OpSpecific1() & 0x7f {
 	case TMFAbortTask:
@@ -51,8 +51,5 @@ func (s *Session) handleTaskMgmt(req *PDU) error {
 	resp.BHS[1] = FlagF
 	resp.BHS[2] = response
 	resp.SetInitiatorTaskTag(req.InitiatorTaskTag())
-	s.statSN++
-	resp.SetStatSN(s.statSN)
-	s.setCmdWindow(resp)
-	return WritePDU(s.conn, resp)
+	return s.sendWithStatSN(resp)
 }

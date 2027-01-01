@@ -3,24 +3,28 @@ package iscsi
 // iSCSI session — minimal T2 scope.
 //
 // One session per TCP connection (MaxConnections=1 in the
-// minimal negotiator). The session runs a serial loop:
+// minimal negotiator). One goroutine reads:
 //
-//   loginPhase() → dispatch() per incoming SCSI command.
+//   loginPhase() → dispatch() per incoming request.
 //
-// The current implementation intentionally keeps one goroutine per
-// connection, but it now supports the OS-initiator essentials:
-// discovery, login, R2T/Data-Out chunking for large writes, bounded
-// pending commands during Data-Out, Data-Out timeout, and split
-// Data-In for large reads. Target-side CHAP login auth is implemented
-// in login.go. ALUA, MPIO, and mounted-volume failover are later
-// frontend milestones.
+// SCSI commands run side by side, each in a goroutine of its own
+// (side_by_side.go), so a cache flush does not hold up the reads and
+// writes sent after it. The reader runs a short read itself when
+// nothing else is there to do. The reader collects the data of a write first.
+// It supports the OS-initiator essentials: discovery, login,
+// R2T/Data-Out chunking for large writes, bounded pending commands
+// during Data-Out, Data-Out timeout, and split Data-In for large
+// reads. Target-side CHAP login auth is implemented in login.go. ALUA,
+// MPIO, and mounted-volume failover are later frontend milestones.
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -69,11 +73,22 @@ type Session struct {
 	state SessionState
 	tsih  uint16
 
+	// in is what the reader reads the connection through.
+	in *bufio.Reader
+	// running has the commands that the backend works on.
+	running *runningCommands
+
+	// txMu is held for all PDUs of one answer, and guards the fields below.
+	txMu sync.Mutex
+	// txErr is the error that ended the session. Nothing is sent after it.
+	txErr error
 	// StatSN advances per SCSI Response the target sends.
 	statSN uint32
 	// expCmdSN is the CmdSN expected of the next non-immediate request.
 	// Every PDU that carries ExpCmdSN and MaxCmdSN takes them from here.
 	expCmdSN uint32
+	// inWindow counts the numbered SCSI commands without a status so far.
+	inWindow uint32
 
 	// Negotiator drives multi-round login parameter exchange.
 	// negCfg + resolver + lister are injected by Target at
@@ -111,8 +126,8 @@ type Session struct {
 
 	// pending holds non-Data-Out PDUs read while collectWriteData is
 	// waiting for R2T-solicited Data-Out. The main loop drains this
-	// before reading the socket again, preserving serial command
-	// processing without rejecting initiator pipelining.
+	// before reading the socket again, so requests are taken in the
+	// order received without rejecting initiator pipelining.
 	pending []*PDU
 }
 
@@ -140,6 +155,8 @@ func newSession(conn net.Conn, provider frontend.Provider, probeProvider ProbeBa
 		probeProvider:  probeProvider,
 		volumeID:       volumeID,
 		hcfg:           hcfg,
+		in:             bufio.NewReaderSize(conn, 16<<10),
+		running:        newRunningCommands(),
 	}
 }
 
@@ -163,7 +180,19 @@ func (s *Session) serve(ctx context.Context) error {
 		defer s.normalLive.Add(-1)
 	}
 	// Phase 2: Full-Feature dispatch loop.
-	return s.fullFeatureLoop(ctx)
+	ctx, cancelCommands := context.WithCancel(ctx)
+	defer cancelCommands()
+	err := s.fullFeatureLoop(ctx)
+	// The session ends after its last command does. The initiator sends the ones
+	// without an answer again on its next connection. One that still waits in the
+	// backend must not land after that.
+	s.close()
+	cancelCommands()
+	s.running.wait()
+	if why := s.failure(); why != nil && errors.Is(err, net.ErrClosed) {
+		return why // a command closed the connection under the reader
+	}
+	return err
 }
 
 func (s *Session) openBackendForNormalSession(ctx context.Context) error {
@@ -216,7 +245,7 @@ func (s *Session) tryProbeBackend(ctx context.Context, openErr error) (frontend.
 func (s *Session) loginPhase(ctx context.Context) error {
 	neg := NewLoginNegotiator(s.negCfg)
 	for s.state == SessionLogin {
-		pdu, err := ReadPDU(s.conn)
+		pdu, err := ReadPDU(s.in)
 		if err != nil {
 			return err
 		}
@@ -289,7 +318,7 @@ func (s *Session) nextPDU() (*PDU, error) {
 		s.pending = s.pending[:len(s.pending)-1]
 		return pdu, nil
 	}
-	return ReadPDU(s.conn)
+	return ReadPDU(s.in)
 }
 
 // countCmdSN moves expCmdSN past a non-immediate request. An immediate one
@@ -298,7 +327,12 @@ func (s *Session) countCmdSN(req *PDU) {
 	switch req.Opcode() {
 	case OpSCSICmd, OpSCSITaskMgmt, OpTextReq, OpLogoutReq, OpNOPOut:
 		if !req.Immediate() {
+			s.txMu.Lock()
 			s.expCmdSN = req.CmdSN() + 1
+			if req.Opcode() == OpSCSICmd {
+				s.inWindow++
+			}
+			s.txMu.Unlock()
 		}
 	}
 }
@@ -306,9 +340,12 @@ func (s *Session) countCmdSN(req *PDU) {
 // cmdSNWindow is the number of commands the initiator may have in flight.
 const cmdSNWindow = 32
 
+// setCmdWindow leaves the commands that still run out of the window: the reader
+// then has room for every command that the initiator may send, and gets to the
+// ping behind them.
 func (s *Session) setCmdWindow(resp *PDU) {
 	resp.SetExpCmdSN(s.expCmdSN)
-	resp.SetMaxCmdSN(s.expCmdSN + cmdSNWindow - 1)
+	resp.SetMaxCmdSN(s.expCmdSN + cmdSNWindow - 1 - s.inWindow)
 }
 
 func (s *Session) dispatch(ctx context.Context, pdu *PDU) error {
@@ -356,12 +393,8 @@ func (s *Session) handleTextReq(req *PDU) error {
 	if s.lister != nil {
 		targets = s.lister.ListTargets()
 	}
-	resp := HandleTextRequest(req, targets)
 	// Text-Response advances StatSN like a SCSI-Response would.
-	s.statSN++
-	resp.SetStatSN(s.statSN)
-	s.setCmdWindow(resp)
-	return WritePDU(s.conn, resp)
+	return s.sendWithStatSN(HandleTextRequest(req, targets))
 }
 
 // handleSCSICmd processes a SCSI-Cmd PDU.
@@ -428,6 +461,26 @@ func (s *Session) handleSCSICmd(ctx context.Context, req *PDU) error {
 		dataOut = req.DataSegment
 	}
 
+	if runsBesideOthers(req) {
+		bytes := s.commandBytes(cdb, dataOut)
+		if s.alone(cdb, bytes) {
+			return s.runCommand(ctx, req, cdb, dataOut)
+		}
+		s.running.begin(bytes)
+		go func() {
+			defer s.running.end(bytes)
+			if err := s.runCommand(ctx, req, cdb, dataOut); err != nil {
+				s.fail(err)
+			}
+		}()
+		return nil
+	}
+	s.running.wait()
+	return s.runCommand(ctx, req, cdb, dataOut)
+}
+
+// runCommand runs one command and sends its answer. An error ends the session.
+func (s *Session) runCommand(ctx context.Context, req *PDU, cdb [16]byte, dataOut []byte) error {
 	result := s.handler.HandleCommand(ctx, cdb, dataOut)
 
 	if len(result.Data) > 0 {
@@ -514,14 +567,16 @@ func (s *Session) collectWriteData(req *PDU, edtl uint32) ([]byte, error) {
 		r2t.SetLUN(req.LUN())
 		r2t.SetInitiatorTaskTag(req.InitiatorTaskTag())
 		r2t.SetTargetTransferTag(ttt)
-		// StatSN on R2T is a snapshot of the current StatSN (no
-		// increment — R2T doesn't carry status).
-		r2t.SetStatSN(s.statSN)
-		s.setCmdWindow(r2t)
 		r2t.SetR2TSN(r2tsn)
 		r2t.SetBufferOffset(received)
 		r2t.SetDesiredDataLength(desired)
-		if err := WritePDU(s.conn, r2t); err != nil {
+		if err := s.send(func() error {
+			// StatSN on R2T is a snapshot of the current StatSN (no
+			// increment — R2T doesn't carry status).
+			r2t.SetStatSN(s.statSN)
+			s.setCmdWindow(r2t)
+			return WritePDU(s.conn, r2t)
+		}); err != nil {
 			return nil, fmt.Errorf("send R2T: %w", err)
 		}
 
@@ -533,7 +588,7 @@ func (s *Session) collectWriteData(req *PDU, edtl uint32) ([]byte, error) {
 
 		collector.beginR2T()
 		for collector.receivedBytes() < burstEnd {
-			pdu, err := ReadPDU(s.conn)
+			pdu, err := ReadPDU(s.in)
 			if err != nil {
 				return nil, fmt.Errorf("read Data-Out: %w", err)
 			}
@@ -565,18 +620,21 @@ func (s *Session) sendDataInWithStatus(req *PDU, r SCSIResult) error {
 	}
 	writer := newDataInWriter(s.negResult.MaxRecvDataSegLen)
 	pdus := writer.build(req, r)
-	for _, p := range pdus {
-		if p.OpSpecific1()&FlagS != 0 {
-			// StatSN advances only on the Data-In PDU carrying status.
-			s.statSN++
-			p.SetStatSN(s.statSN)
+	return s.send(func() error {
+		s.commandEnds(req)
+		for _, p := range pdus {
+			if p.OpSpecific1()&FlagS != 0 {
+				// StatSN advances only on the Data-In PDU carrying status.
+				s.statSN++
+				p.SetStatSN(s.statSN)
+			}
+			s.setCmdWindow(p)
+			if err := WritePDU(s.conn, p); err != nil {
+				return err
+			}
 		}
-		s.setCmdWindow(p)
-		if err := WritePDU(s.conn, p); err != nil {
-			return err
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func (s *Session) sendSCSIResponse(req *PDU, r SCSIResult) error {
@@ -593,9 +651,6 @@ func (s *Session) sendSCSIResponse(req *PDU, r SCSIResult) error {
 	}
 	p.SetLUN(req.LUN())
 	p.SetInitiatorTaskTag(req.InitiatorTaskTag())
-	s.statSN++
-	p.SetStatSN(s.statSN)
-	s.setCmdWindow(p)
 	// iSCSI SCSI Response data segment carries a two-byte
 	// SenseLength followed by fixed-format sense data (RFC 7143
 	// §10.4.7). REQUEST SENSE still returns raw SPC sense bytes;
@@ -603,7 +658,10 @@ func (s *Session) sendSCSIResponse(req *PDU, r SCSIResult) error {
 	if r.Status == StatusCheckCondition {
 		p.DataSegment = buildSCSIResponseSenseSegment(r.SenseKey, r.ASC, r.ASCQ)
 	}
-	return WritePDU(s.conn, p)
+	return s.send(func() error {
+		s.commandEnds(req)
+		return s.writeWithStatSN(p)
+	})
 }
 
 func buildSCSIResponseSenseSegment(key, asc, ascq uint8) []byte {
@@ -616,21 +674,29 @@ func buildSCSIResponseSenseSegment(key, asc, ascq uint8) []byte {
 }
 
 func (s *Session) handleLogout(req *PDU) error {
+	// Every command sent before the logout gets its status.
+	s.running.wait()
 	resp := &PDU{}
 	resp.SetOpcode(OpLogoutResp)
 	resp.BHS[1] = FlagF
 	resp.SetInitiatorTaskTag(req.InitiatorTaskTag())
-	s.statSN++
-	resp.SetStatSN(s.statSN)
-	s.setCmdWindow(resp)
 	// Response code 0 = "connection/session closed successfully".
-	if err := WritePDU(s.conn, resp); err != nil {
+	if err := s.sendWithStatSN(resp); err != nil {
 		return err
 	}
 	s.state = SessionClosed
 	return nil
 }
 
+// handleNOPOut answers a ping. The reader normally gets to it at once, whatever
+// commands still run: an initiator without an answer in time gives the
+// connection up. A ping waits in four cases:
+//   - the reader waits for the commands that run: a task management request, a
+//     logout, or a command that asks for an order, which the reader also runs;
+//   - the reader waits for room, because the commands would hold more than
+//     maxRunningBytes of data;
+//   - the reader collects the data of a write (R2T), and takes the ping after it;
+//   - the reader runs a short read itself (alone), and the ping was sent after it.
 func (s *Session) handleNOPOut(req *PDU) error {
 	// A NOP-Out without a task tag asks for no answer (RFC 7143 11.18.1).
 	if req.InitiatorTaskTag() == 0xFFFFFFFF {
@@ -649,10 +715,7 @@ func (s *Session) handleNOPOut(req *PDU) error {
 	if limit := s.negResult.MaxRecvDataSegLen; limit > 0 && len(resp.DataSegment) > limit {
 		resp.DataSegment = resp.DataSegment[:limit]
 	}
-	s.statSN++
-	resp.SetStatSN(s.statSN)
-	s.setCmdWindow(resp)
-	return WritePDU(s.conn, resp)
+	return s.sendWithStatSN(resp)
 }
 
 func (s *Session) close() {
