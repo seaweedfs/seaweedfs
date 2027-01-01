@@ -14,9 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -461,5 +463,74 @@ func TestExtractZipMembersStayOutOfReservedFolders(t *testing.T) {
 				t.Fatalf("%s replaced: %+v", tc.path, entry)
 			}
 		})
+	}
+}
+
+// The ACL of an archive's request is set on each member, so each needs s3:PutObjectAcl
+// for its own key, as a PutObject of that key with the ACL does.
+func TestExtractZipMembersNeedPermissionForTheirACL(t *testing.T) {
+	const keepPrivate = `{"Effect":"Deny","Action":"s3:PutObjectAcl","Resource":"arn:aws:s3:::b/dir/private*"}`
+	const keepPrivateWrites = `{"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/dir/private*","Condition":{"StringEquals":{"s3:x-amz-acl":"public-read"}}}`
+	allow := func(actions string) string {
+		return `{"Effect":"Allow","Action":[` + actions + `],"Resource":"arn:aws:s3:::b/*"}`
+	}
+	writes := allow(`"s3:PutObject","s3:PutObjectAcl"`)
+	document := func(statements string) string { return `{"Version":"2012-10-17","Statement":[` + statements + `]}` }
+
+	for _, tc := range []struct {
+		name, userPolicy, bucketPolicy string
+		actions                        []Action
+		authOff                        bool
+	}{
+		{name: "user policy", userPolicy: writes + "," + keepPrivate},
+		{name: "condition of a user policy", userPolicy: writes + "," + keepPrivateWrites},
+		{name: "ACL allowed elsewhere only", userPolicy: allow(`"s3:PutObject"`) + `,{"Effect":"Allow","Action":"s3:PutObjectAcl","Resource":["arn:aws:s3:::b/dir/archive.zip","arn:aws:s3:::b/dir/open*"]}`},
+		{name: "bucket policy", actions: []Action{"Write:b", "WriteAcp:b"}, bucketPolicy: keepPrivate},
+		{name: "bucket policy for an administrator", actions: []Action{s3_constants.ACTION_ADMIN}, bucketPolicy: keepPrivate},
+		{name: "bucket policy, authentication off", authOff: true, bucketPolicy: keepPrivate},
+		{name: "actions", actions: []Action{"Write:b", "WriteAcp:b/dir/archive*", "WriteAcp:b/dir/open*"}},
+	} {
+		for _, acl := range []string{"none", "header", "query"} {
+			t.Run(tc.name+"/"+acl, func(t *testing.T) {
+				s3a, filerImpl := newExtractTestServer(t)
+				s3a.policyEngine = NewBucketPolicyEngine()
+				s3a.iam.policyEngine = s3a.policyEngine
+				if tc.bucketPolicy != "" {
+					statement := strings.Replace(tc.bucketPolicy, `{"Effect"`, `{"Principal":"*","Effect"`, 1)
+					require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy("b", document(statement)))
+				}
+				account := &Account{Id: "archiver", DisplayName: "archiver"}
+				identity := &Identity{Name: "archiver", Account: account, IsStatic: true, Actions: tc.actions,
+					Credentials: []*Credential{{AccessKey: routingTestAccessKey, SecretKey: routingTestSecretKey}}}
+				if tc.userPolicy != "" {
+					require.NoError(t, s3a.iam.PutPolicy("archive", document(tc.userPolicy)))
+					identity.PolicyNames = []string{"archive"}
+				}
+				s3a.iam.accounts[account.Id] = account
+				s3a.iam.accessKeyIdent[routingTestAccessKey] = identity
+				s3a.iam.nameToIdentity[identity.Name] = identity
+				s3a.iam.isAuthEnabled = !tc.authOff
+				s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Owner: account.Id, Ownership: s3_constants.OwnershipObjectWriter})
+
+				body := makeZipArchive(t, map[string]string{"open.txt": "1", "opened/": "", "private.txt": "2", "privates/": ""})
+				r := httptest.NewRequest(http.MethodPut, "http://s3/b/dir/archive.zip", bytes.NewReader(body))
+				r = mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "dir/archive.zip"})
+				r.Header.Set(s3_constants.SeaweedFSExtract, "zip")
+				switch acl {
+				case "header":
+					r.Header.Set(s3_constants.AmzCannedAcl, "public-read")
+				case "query":
+					r.URL.RawQuery = "x-amz-acl=public-read"
+				}
+				signRoutingTestRequest(t, r, string(body), "s3")
+				rec := httptest.NewRecorder()
+				s3a.iam.Auth(s3a.PutObjectHandler, s3_constants.ACTION_WRITE)(rec, r)
+
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				for key, stored := range map[string]bool{"open.txt": true, "opened": true, "private.txt": acl == "none", "privates": acl == "none"} {
+					require.Equal(t, stored, filerImpl.entries["/buckets/b/dir/"+key] != nil, "%s: %s", key, rec.Body.String())
+				}
+			})
+		}
 	}
 }
