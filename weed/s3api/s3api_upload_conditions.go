@@ -37,12 +37,18 @@ var uploadHeaders = []string{
 	"X-Amz-Website-Redirect-Location",
 }
 
-// encodeUploadHeaders returns the uploadHeaders in h as the upload keeps them. It is empty
-// without any.
+// encodeUploadHeaders returns the uploadHeaders in h, and repeated metadata, as the upload
+// keeps them. It is empty without any.
 func encodeUploadHeaders(h http.Header) string {
 	kept := make(url.Values)
 	for _, name := range uploadHeaders {
 		if values := h.Values(name); len(values) > 0 {
+			kept[name] = values
+		}
+	}
+	for name, values := range h {
+		// The entry has the metadata too, but the values of a repeated header as one.
+		if len(values) > 1 && hasPrefixFold(name, s3_constants.AmzUserMetaPrefix) {
 			kept[name] = values
 		}
 	}
@@ -93,7 +99,7 @@ func uploadEntryConditions(entry *filer_pb.Entry, uploadID string) map[string][]
 		}
 	}
 	for key, value := range entry.Extended {
-		if hasPrefixFold(key, s3_constants.AmzUserMetaPrefix) {
+		if hasPrefixFold(key, s3_constants.AmzUserMetaPrefix) && !headers.Has(key) {
 			headers.Set(key, string(value))
 		}
 	}
