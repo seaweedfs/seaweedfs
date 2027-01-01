@@ -101,6 +101,9 @@ func (cm *CredentialManager) checkSavedAccessKeys(ctx context.Context, config *i
 			}
 			stored = accessKeyOwners(current)
 		}
+		if len(owners) < 2 && len(stored[id]) > 0 && !cm.isStaticAccessKey(id) {
+			continue // has the form of a session's, and its user may have been renamed
+		}
 		for _, owner := range owners {
 			if !slices.Contains(stored[id], owner) {
 				return accessKeyInUseError(id)

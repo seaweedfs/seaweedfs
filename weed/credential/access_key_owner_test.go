@@ -107,6 +107,10 @@ func TestStoredAccessKeyIdOfTheFormOfASession(t *testing.T) {
 	config, err := cm.LoadConfiguration(ctx)
 	require.NoError(t, err)
 	require.NoError(t, cm.SaveConfiguration(ctx, config))
+	config.Identities[0].Name = "alicia"
+	require.NoError(t, cm.SaveConfiguration(ctx, config))
+	config.Identities[0].Credentials = keys("ASIAfedcba9876543210")
+	require.ErrorIs(t, cm.SaveConfiguration(ctx, config), credential.ErrAccessKeyInUse)
 }
 
 func names(config *iam_pb.S3ApiConfiguration) (names []string) {
