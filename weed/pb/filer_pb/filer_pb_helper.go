@@ -189,6 +189,14 @@ func (entry *Entry) IsPrefixObject() bool {
 	return len(entry.GetChunks()) > 0
 }
 
+// IsDirectoryMarker reports whether the directory entry is the object named by its path
+// with a trailing slash. A file that was promoted to a directory without a mark still has
+// its size, and a marker has none.
+func (entry *Entry) IsDirectoryMarker() bool {
+	return entry.IsDirectoryKeyObject() && !entry.IsPrefixObject() && !entry.IsInRemoteOnly() &&
+		entry.GetAttributes().GetFileSize() == 0
+}
+
 // IsVersionsFolder reports whether the entry at "<key>.versions" only holds the versions
 // of that key, so that it can go with the last one. The path is a key as well: a file, a
 // directory marker or an object with keys below it is there for itself, and so is a table

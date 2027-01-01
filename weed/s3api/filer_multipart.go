@@ -1150,6 +1150,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				if errors.Is(err, filer_pb.ErrEntryNameTooLong) {
 					return s3err.ErrKeyTooLongError
 				}
+				if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
+					return s3err.ErrExistingObjectIsDirectory
+				}
 				// The object may be stored, and reference the manifests, unless
 				// the request was never sent. Another filer may not know it yet.
 				completionState.manifestsReferenced = !errors.Is(err, errFilerConnNotReady)
@@ -1254,6 +1257,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			}
 			if errors.Is(err, filer_pb.ErrEntryNameTooLong) {
 				return s3err.ErrKeyTooLongError
+			}
+			if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
+				return s3err.ErrExistingObjectIsDirectory
 			}
 			// The object may be stored, and reference the manifests, unless
 			// the request was never sent. Another filer may not know it yet.

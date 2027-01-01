@@ -883,6 +883,10 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		// object it held, not to the directory.
 		if oldEntry.IsDirectory() && entry.IsDirectory() {
 			if _, marked := entry.Extended[s3_constants.SeaweedFSPrefixObject]; marked {
+				// The directory can be an object itself, the marker "dir/".
+				if !isFromOtherCluster && oldEntry.ToProtoEntry().IsDirectoryMarker() {
+					return fmt.Errorf("%s: %w", entry.FullPath, filer_pb.ErrExistingIsDirectory)
+				}
 				entry.Attr.Mode = oldEntry.Attr.Mode
 				entry.Attr.Uid = oldEntry.Attr.Uid
 				entry.Attr.Gid = oldEntry.Attr.Gid
