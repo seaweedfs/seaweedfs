@@ -115,7 +115,7 @@ func (s *PropagatingCredentialStore) propagateChange(ctx context.Context, fn fun
 		wg.Add(1)
 		go func(server string) {
 			defer wg.Done()
-			if err := inTurn(ctx, server, func() error { return s.tellServer(ctx, server, fn) }); err != nil {
+			if err := inTurn(server, func() error { return s.tellServer(ctx, server, fn) }); err != nil {
 				glog.Warningf("failed to propagate change to s3 server %s: %v", server, err)
 			}
 		}(server)
@@ -125,25 +125,38 @@ func (s *PropagatingCredentialStore) propagateChange(ctx context.Context, fn fun
 
 const propagateTimeout = 10 * time.Second
 
-// s3ServerTurns has a channel for each S3 server address. Who has put a value into it tells
-// the server of a change.
+// s3ServerTurns has an s3ServerTurn for each S3 server address.
 var s3ServerTurns sync.Map
+
+type s3ServerTurn struct {
+	taken      chan struct{} // who has put a value into it tells the server of a change
+	unanswered bool          // the last change got no answer; guarded by taken
+}
 
 // inTurn runs fn, which reads what is stored and sends it, when no other change of this
 // process is on its way to the server. What was read before a change can not arrive after it.
-func inTurn(ctx context.Context, server string, fn func() error) error {
-	value, _ := s3ServerTurns.LoadOrStore(server, make(chan struct{}, 1))
-	turn := value.(chan struct{})
-	// Longer than one change can take, so that only a server that does not answer is given up.
-	waitCtx, cancel := context.WithTimeout(ctx, 2*propagateTimeout)
-	defer cancel()
-	select {
-	case turn <- struct{}{}:
-		defer func() { <-turn }()
-		return fn()
-	case <-waitCtx.Done():
-		return fmt.Errorf("earlier changes are still on their way: %w", waitCtx.Err())
+// A change that has waited for long is given up, but only if the server does not answer.
+func inTurn(server string, fn func() error) error {
+	value, _ := s3ServerTurns.LoadOrStore(server, &s3ServerTurn{taken: make(chan struct{}, 1)})
+	turn := value.(*s3ServerTurn)
+	started := time.Now()
+	turn.taken <- struct{}{} // each turn ends within propagateTimeout
+	defer func() { <-turn.taken }()
+	if waited := time.Since(started); turn.unanswered && waited >= 2*propagateTimeout {
+		return fmt.Errorf("no answer to the changes before, for %v", waited)
 	}
+	err := fn()
+	turn.unanswered = errors.Is(err, context.DeadlineExceeded)
+	return err
+}
+
+// timeToRead leaves half of the time of ctx for sending what was read.
+func timeToRead(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, time.Until(deadline)/2)
 }
 
 func (s *PropagatingCredentialStore) tellServer(ctx context.Context, server string, fn func(context.Context, s3_pb.SeaweedS3IamCacheClient) error) error {
@@ -156,10 +169,14 @@ func (s *PropagatingCredentialStore) tellServer(ctx context.Context, server stri
 	}
 	sendCtx, cancel := context.WithTimeout(authedCtx, timeout)
 	defer cancel()
-	return pb.WithGrpcClient(context.Background(), false, 0, func(conn *grpc.ClientConn) error {
+	err := pb.WithGrpcClient(context.Background(), false, 0, func(conn *grpc.ClientConn) error {
 		glog.V(4).Infof("IAM: successfully connected to S3 server %s for propagation", server)
 		return fn(sendCtx, s3_pb.NewSeaweedS3IamCacheClient(conn))
 	}, server, false, s.grpcDialOption)
+	if err != nil && sendCtx.Err() != nil {
+		return fmt.Errorf("%w: %w", sendCtx.Err(), err)
+	}
+	return err
 }
 
 func (s *PropagatingCredentialStore) AttachUserPolicy(ctx context.Context, username string, policyName string) error {
@@ -210,7 +227,9 @@ func (s *PropagatingCredentialStore) SaveConfiguration(ctx context.Context, conf
 
 	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
 		// As it is stored by now, see propagateUsers.
-		stored, err := s.CredentialStore.LoadConfiguration(tx)
+		readCtx, cancel := timeToRead(tx)
+		defer cancel()
+		stored, err := s.CredentialStore.LoadConfiguration(readCtx)
 		if err != nil {
 			stored = config
 		}
@@ -421,13 +440,7 @@ func (s *PropagatingCredentialStore) propagateUsers(ctx context.Context, deleted
 	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
 		var errs []error
 		for _, username := range usernames {
-			identity, err := s.CredentialStore.GetUser(tx, username)
-			if err == nil {
-				_, err = client.PutIdentity(tx, &iam_pb.PutIdentityRequest{Identity: identity})
-			} else if deleted || errors.Is(err, ErrUserNotFound) {
-				_, err = client.RemoveIdentity(tx, &iam_pb.RemoveIdentityRequest{Username: username})
-			}
-			if err != nil {
+			if err := s.tellUser(tx, client, deleted, username); err != nil {
 				errs = append(errs, fmt.Errorf("user %s: %w", username, err))
 			}
 		}
@@ -435,40 +448,67 @@ func (s *PropagatingCredentialStore) propagateUsers(ctx context.Context, deleted
 	})
 }
 
+func (s *PropagatingCredentialStore) tellUser(ctx context.Context, client s3_pb.SeaweedS3IamCacheClient, deleted bool, username string) error {
+	readCtx, cancel := timeToRead(ctx)
+	defer cancel()
+	identity, err := s.CredentialStore.GetUser(readCtx, username)
+	if err == nil {
+		_, err = client.PutIdentity(ctx, &iam_pb.PutIdentityRequest{Identity: identity})
+	} else if deleted || errors.Is(err, ErrUserNotFound) {
+		_, err = client.RemoveIdentity(ctx, &iam_pb.RemoveIdentityRequest{Username: username})
+	}
+	return err
+}
+
 // propagateGroup tells the S3 servers of a group that has changed, as propagateUsers does.
 func (s *PropagatingCredentialStore) propagateGroup(ctx context.Context, deleted bool, groupName string) {
 	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		group, err := s.CredentialStore.GetGroup(tx, groupName)
-		if err == nil {
-			_, err = client.PutGroup(tx, &iam_pb.PutGroupRequest{Group: group})
-		} else if deleted || errors.Is(err, ErrGroupNotFound) {
-			_, err = client.RemoveGroup(tx, &iam_pb.RemoveGroupRequest{GroupName: groupName})
-		}
-		if err != nil {
+		if err := s.tellGroup(tx, client, deleted, groupName); err != nil {
 			return fmt.Errorf("group %s: %w", groupName, err)
 		}
 		return nil
 	})
 }
 
+func (s *PropagatingCredentialStore) tellGroup(ctx context.Context, client s3_pb.SeaweedS3IamCacheClient, deleted bool, groupName string) error {
+	readCtx, cancel := timeToRead(ctx)
+	defer cancel()
+	group, err := s.CredentialStore.GetGroup(readCtx, groupName)
+	if err == nil {
+		_, err = client.PutGroup(ctx, &iam_pb.PutGroupRequest{Group: group})
+	} else if deleted || errors.Is(err, ErrGroupNotFound) {
+		_, err = client.RemoveGroup(ctx, &iam_pb.RemoveGroupRequest{GroupName: groupName})
+	}
+	return err
+}
+
 // propagatePolicy tells the S3 servers of a policy that has changed, as propagateUsers does.
 func (s *PropagatingCredentialStore) propagatePolicy(ctx context.Context, deleted bool, name string) {
 	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		document, err := s.CredentialStore.GetPolicy(tx, name)
-		if err != nil && !deleted {
+		if err := s.tellPolicy(tx, client, deleted, name); err != nil {
 			return fmt.Errorf("policy %s: %w", name, err)
 		}
-		if err != nil || document == nil {
-			_, err = client.DeletePolicy(tx, &iam_pb.DeletePolicyRequest{Name: name})
-			return err
-		}
-		content, err := json.Marshal(document)
-		if err != nil {
-			return err
-		}
-		_, err = client.PutPolicy(tx, &iam_pb.PutPolicyRequest{Name: name, Content: string(content)})
-		return err
+		return nil
 	})
+}
+
+func (s *PropagatingCredentialStore) tellPolicy(ctx context.Context, client s3_pb.SeaweedS3IamCacheClient, deleted bool, name string) error {
+	readCtx, cancel := timeToRead(ctx)
+	defer cancel()
+	document, err := s.CredentialStore.GetPolicy(readCtx, name)
+	if err != nil && !deleted {
+		return err
+	}
+	if err != nil || document == nil {
+		_, err = client.DeletePolicy(ctx, &iam_pb.DeletePolicyRequest{Name: name})
+		return err
+	}
+	content, err := json.Marshal(document)
+	if err != nil {
+		return err
+	}
+	_, err = client.PutPolicy(ctx, &iam_pb.PutPolicyRequest{Name: name, Content: string(content)})
+	return err
 }
 
 func (s *PropagatingCredentialStore) GetGroupInlinePolicy(ctx context.Context, groupName, policyName string) (*policy_engine.PolicyDocument, error) {
