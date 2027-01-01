@@ -93,8 +93,11 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 		// Same tag-conditioned-Allow deferral as the copy path: the first
 		// phase ran without the source's tags, so a tag-gated Allow can still
 		// grant both the read and the delete the rename performs.
-		if s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, bucket, srcObject, "", string(s3_constants.ACTION_READ), "RenameObjectHandler") != s3err.ErrNone ||
-			s3a.recheckPolicyForKeyWithLookup(renameSourceRequest(r), http.MethodDelete, bucket, srcObject, "", string(s3_constants.ACTION_WRITE), "RenameObjectHandler") != s3err.ErrNone {
+		recheck := s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, bucket, srcObject, "", string(s3_constants.ACTION_READ), "RenameObjectHandler")
+		if recheck == s3err.ErrNone {
+			recheck = s3a.recheckPolicyForKeyWithLookup(renameSourceRequest(r), http.MethodDelete, bucket, srcObject, "", string(s3_constants.ACTION_WRITE), "RenameObjectHandler")
+		}
+		if errCode = recheckedErrorCode(errCode, recheck); errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}

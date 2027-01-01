@@ -2,6 +2,8 @@ package s3api
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -134,6 +136,82 @@ func TestRequestNeedsThePoliciesOfItsCaller(t *testing.T) {
 				rec := httptest.NewRecorder()
 				call.handle(rec, req.WithContext(tt.ctx))
 				require.Equal(t, wantStatus, rec.Code, "%s: %s", name, rec.Body.String())
+			}
+		})
+	}
+}
+
+// A refusal that is decided again on the tags of the object is an error if that needs a
+// policy of the caller that cannot be read.
+func TestRecheckNeedsThePoliciesOfTheCaller(t *testing.T) {
+	with := func(r *http.Request, headers ...string) *http.Request {
+		for i := 0; i < len(headers); i += 2 {
+			r.Header.Set(headers[i], headers[i+1])
+		}
+		return r
+	}
+	requests := map[string]struct {
+		handle func(*S3ApiServer, http.ResponseWriter, *http.Request)
+		make   func() *http.Request
+	}{
+		"CopyObject": {(*S3ApiServer).CopyObjectHandler, func() *http.Request {
+			return with(objectRequest(http.MethodPut, "copy", "", ""), "X-Amz-Copy-Source", "/b/source")
+		}},
+		"UploadPartCopy": {(*S3ApiServer).CopyObjectPartHandler, func() *http.Request {
+			return with(objectRequest(http.MethodPut, "copy", "partNumber=1&uploadId=id", ""), "X-Amz-Copy-Source", "/b/source")
+		}},
+		"RenameObject": {(*S3ApiServer).RenameObjectHandler, func() *http.Request {
+			return with(objectRequest(http.MethodPut, "renamed", "renameObject", ""), s3_constants.AmzRenameSource, "source")
+		}},
+		"DeleteObjects": {(*S3ApiServer).DeleteMultipleObjectsHandler, func() *http.Request {
+			body := `<Delete><Object><Key>source</Key></Object></Delete>`
+			sum := md5.Sum([]byte(body))
+			return with(objectRequest(http.MethodPost, "", "delete", body), "Content-Md5", base64.StdEncoding.EncodeToString(sum[:]))
+		}},
+		"mount write": {(*S3ApiServer).putMountSSES3Object, func() *http.Request {
+			query := url.Values{
+				s3_constants.MountSSES3CollectionQuery: {"tenant"},
+				s3_constants.MountSSES3InodeQuery:      {"42"},
+				s3_constants.MountSSES3RevisionQuery:   {"17"},
+				s3_constants.MountSSES3UploadQuery:     {"6ba7b810-9dad-11d1-80b4-00c04fd430c8"},
+				s3_constants.MountSSES3RangesQuery:     {"0-1"},
+			}
+			return with(objectRequest(http.MethodPost, "source", query.Encode(), "x"), "If-Match", `"etag"`, s3_constants.AmzChecksumSHA256, "sum")
+		}},
+	}
+	for name, request := range requests {
+		t.Run(name, func(t *testing.T) {
+			policies := &policyFiler{files: map[string]string{
+				"own.json": `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:*","Resource":"*"}]}`,
+			}}
+			s3a, filer, _ := routedNotificationServer(t, "")
+			mgr := newTestIAMManagerWithPolicyStore(t, "filer")
+			mgr.SetFilerClient(policies.withFilerClient)
+			s3a.iam.isAuthEnabled = true
+			s3a.iam.iamIntegration = NewS3IAMIntegration(mgr, "")
+			s3a.policyEngine = NewBucketPolicyEngine()
+			s3a.iam.policyEngine = s3a.policyEngine
+			require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[
+			{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":"arn:aws:s3:::b/*"},
+			{"Effect":"Deny","Principal":"*","Action":["s3:GetObject","s3:DeleteObject"],"Resource":"arn:aws:s3:::b/*",
+			 "Condition":{"StringNotEquals":{"s3:ExistingObjectTag/status":"public"}}}]}`))
+			filer.entries["/buckets/b/source"] = &filer_pb.Entry{Name: "source", Attributes: &filer_pb.FuseAttributes{}, Extended: statusTags("public")}
+
+			// An unreadable policy is not cached, so it goes first.
+			for _, tt := range []struct {
+				broken map[string]bool
+				want   string
+			}{
+				{map[string]bool{"own.json": true}, "<Code>InternalError</Code>"},
+				{nil, "<Code>AccessDenied</Code>"},
+			} {
+				policies.broken = tt.broken
+				r := request.make()
+				r = r.WithContext(s3_constants.SetIdentityInContext(r.Context(), &Identity{Name: "test", Account: &AccountAdmin, PolicyNames: []string{"own"}}))
+				rec := httptest.NewRecorder()
+				request.handle(s3a, rec, r)
+				require.Contains(t, rec.Body.String(), tt.want)
+				require.NotNil(t, filer.entry("/buckets/b/source"))
 			}
 		})
 	}
