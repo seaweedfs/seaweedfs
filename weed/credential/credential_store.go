@@ -15,6 +15,7 @@ var (
 	ErrUserNotFound           = errors.New("user not found")
 	ErrUserAlreadyExists      = errors.New("user already exists")
 	ErrAccessKeyNotFound      = errors.New("access key not found")
+	ErrAccessKeyInUse         = errors.New("access key id is already in use")
 	ErrServiceAccountNotFound = errors.New("service account not found")
 	ErrPolicyNotFound         = errors.New("policy not found")
 	ErrPolicyAlreadyAttached  = errors.New("policy already attached")

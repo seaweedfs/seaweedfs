@@ -123,6 +123,12 @@ func NewIamApiServerWithStore(router *mux.Router, option *IamServerOption, expli
 	return iamApiServer, nil
 }
 
+// LoadStaticAccessKeys keeps the access key ids in the config file of an S3 server from being
+// given to a user.
+func (iama *IamApiServer) LoadStaticAccessKeys(path string) error {
+	return iama.iam.GetCredentialManager().LoadStaticAccessKeys(path)
+}
+
 func (iama *IamApiServer) registerRouter(router *mux.Router) {
 	// SigV4 recomputes the canonical query from the parsed query, so raw ';'
 	// pairs that Go would drop must be recovered before verification.

@@ -1143,6 +1143,9 @@ func (iam *IdentityAccessManagement) ReplaceS3ApiConfiguration(config *iam_pb.S3
 			if len(envIdent.Credentials) == 0 {
 				continue
 			}
+			if owner := iam.accessKeyIdent[envIdent.Credentials[0].AccessKey]; owner != nil {
+				glog.Warningf("access key %s of %s is ignored: it is the one from the environment", envIdent.Credentials[0].AccessKey, owner.Name)
+			}
 			iam.identities = append(iam.identities, envIdent)
 			iam.accessKeyIdent[envIdent.Credentials[0].AccessKey] = envIdent
 			iam.nameToIdentity[envIdent.Name] = envIdent
@@ -1259,6 +1262,17 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 		emailAccount[AccountAnonymous.EmailAddress] = accounts[AccountAnonymous.Id]
 	}
 
+	// The store may have an access key id that is in the config file or the environment, for
+	// example from before it was there. It keeps its static owner.
+	hasStaticOwner := func(accessKey, name string) bool {
+		owner := accessKeyIdent[accessKey]
+		if fromStaticFile || owner == nil || !owner.IsStatic {
+			return false
+		}
+		glog.Warningf("access key %s of %s is ignored: it belongs to %s in the configuration of the server", accessKey, name, owner.Name)
+		return true
+	}
+
 	for _, ident := range config.Identities {
 		// Static identities are immutable to dynamic updates, but the config file can update them.
 		if !fromStaticFile && staticNames[ident.Name] {
@@ -1292,6 +1306,9 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 			t.Actions = append(t.Actions, Action(action))
 		}
 		for _, cred := range ident.Credentials {
+			if hasStaticOwner(cred.AccessKey, ident.Name) {
+				continue
+			}
 			t.Credentials = append(t.Credentials, &Credential{
 				AccessKey: cred.AccessKey,
 				SecretKey: cred.SecretKey,
@@ -1387,6 +1404,10 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 		// Same static-parent rule as identities above.
 		if !fromStaticFile && staticNames[sa.ParentUser] {
 			glog.V(3).Infof("Skipping service account %s for static parent %s", sa.Id, sa.ParentUser)
+			continue
+		}
+
+		if hasStaticOwner(sa.Credential.AccessKey, "service account "+sa.Id) {
 			continue
 		}
 

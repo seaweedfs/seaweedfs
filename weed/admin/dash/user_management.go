@@ -298,14 +298,17 @@ func (s *AdminServer) CreateAccessKey(username string, req *CreateAccessKeyReque
 		return nil, fmt.Errorf("failed to check access key uniqueness: %w", err)
 	}
 
-	credential := &iam_pb.Credential{
+	newKey := &iam_pb.Credential{
 		AccessKey: accessKey,
 		SecretKey: secretKey,
 		Status:    AccessKeyStatusActive,
 	}
 
 	// Create access key using credential manager
-	err = s.credentialManager.CreateAccessKey(ctx, username, credential)
+	err = s.credentialManager.CreateAccessKey(ctx, username, newKey)
+	if errors.Is(err, credential.ErrAccessKeyInUse) {
+		return nil, ErrAccessKeyInUse
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to create access key: %w", err)
 	}
