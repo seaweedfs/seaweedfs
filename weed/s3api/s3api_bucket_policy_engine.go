@@ -18,8 +18,10 @@ import (
 // BucketPolicyEngine wraps the policy_engine to provide bucket policy evaluation
 type BucketPolicyEngine struct {
 	engine *policy_engine.PolicyEngine
-	// unreadable has the buckets that unreadableBucketPolicy is in effect for.
+	// unreadable has the buckets that unreadableBucketPolicy is in effect for. It
+	// changes together with the policy, under loading.
 	unreadable sync.Map
+	loading    sync.Mutex
 	// UploadConditions is S3ApiServer.uploadConditions. Set by S3ApiServer after
 	// construction to give the engine filer access.
 	UploadConditions func(bucket, object, uploadID string) map[string][]string
@@ -65,6 +67,8 @@ func (bpe *BucketPolicyEngine) LoadBucketPolicy(bucket string, entry *filer_pb.E
 //
 // This function loads the policy directly into the engine
 func (bpe *BucketPolicyEngine) LoadBucketPolicyFromCache(bucket string, policyDoc *policy_engine.PolicyDocument) error {
+	bpe.loading.Lock()
+	defer bpe.loading.Unlock()
 	if policyDoc == &unreadableBucketPolicy {
 		bpe.unreadable.Store(bucket, true)
 	} else {
