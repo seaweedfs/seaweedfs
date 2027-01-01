@@ -94,6 +94,9 @@ type S3ApiServerOption struct {
 	// S3Endpoint is advertised to the master so mounts can read SSE-S3 objects
 	// through this gateway.
 	S3Endpoint string
+	// S3Port is the port of this gateway itself, where others forward requests.
+	S3Port uint32
+	S3TLS  bool
 	// IamSelfServiceRequiresGrant makes managing one's own access keys
 	// (CreateAccessKey, DeleteAccessKey, UpdateAccessKey, ListAccessKeys,
 	// GetUser) need an explicit iam: grant instead of being allowed to every
@@ -132,6 +135,7 @@ type S3ApiServer struct {
 	filerGuard            *security.Guard
 	filerClient           *wdclient.FilerClient
 	masterClient          *wdclient.MasterClient
+	forwarder             *requestForwarder // nil without masters
 	client                util_http_client.HTTPClientInterface
 	bucketRegistry        *BucketRegistry
 	credentialManager     *credential.CredentialManager
@@ -325,6 +329,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		masterClient.SetOnVidMapResetFn(filerClient.OnVidMapReset)
 		masterClient.SetLancePort(option.LancePort, option.LanceTLS)
 		masterClient.SetS3Endpoint(option.S3Endpoint)
+		masterClient.SetS3Port(option.S3Port, option.S3TLS)
 
 		// Start the master client connection loop - required for GetMaster() to work
 		go masterClient.KeepConnectedToMaster(context.Background())
@@ -444,6 +449,10 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 			}
 			return lock, nil
 		}
+	}
+
+	if masterClient != nil {
+		s3ApiServer.forwarder = newRequestForwarder(s3ApiServer)
 	}
 
 	// Set s3a reference in circuit breaker for upload limiting
@@ -1117,6 +1126,8 @@ func continueEmptyUpload(next http.Handler) http.Handler {
 // registerRouter also returns the routers it mounts behind a matcher function,
 // which router.Walk does not see.
 func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Router) {
+	// before anything that looks at the address of the client
+	router.Use(s3a.acceptForwarded)
 	// before anything that may answer the request
 	router.Use(continueEmptyUpload)
 	router.Use(util_http.EscapeSemicolonsInQuery)
@@ -1151,7 +1162,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 	// names, so their preflight is registered ahead of each one
 	const healthProbePath = "/{probe:status|healthz|readyz}"
 
-	var routers []*mux.Router
+	routers := []*mux.Router{apiRouter.MatcherFunc(matchForwardedHost).Subrouter()}
 	if s3a.option.DomainName != "" {
 		domainNames := strings.Split(s3a.option.DomainName, ",")
 		pathStyleDomains, virtualHostDomains := classifyDomainNames(domainNames)
@@ -1169,7 +1180,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 		// Register virtual-host style domains
 		for _, virtualHost := range virtualHostDomains {
 			routers = append(routers, apiRouter.Host(
-				fmt.Sprintf("%s.%s", "{bucket:.+}", virtualHost)).Subrouter())
+				fmt.Sprintf("%s.%s", "{bucket:.+}", virtualHost)).MatcherFunc(isNotForwarded).Subrouter())
 		}
 	}
 	// Always register a Host-less path-style catch-all last so requests that
@@ -1187,6 +1198,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 		// runs. SkipClean(true) keeps `..` in the matched path; the filer would
 		// otherwise collapse it via filepath.Join and cross bucket boundaries.
 		bucket.Use(validateRequestPath)
+		bucket.Use(s3a.forwardToFilerGroup)
 
 		// Apply CORS middleware to bucket routers for automatic CORS header handling
 		bucket.Use(corsMiddleware.Handler)
@@ -1424,7 +1436,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 		}, ACTION_READ), "GET"))
 
 		// PutBucket
-		bucket.Methods(http.MethodPut).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.PutBucketHandler, ACTION_ADMIN)), "PUT"))
+		bucket.Methods(http.MethodPut).Name(createBucketRoute).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.PutBucketHandler, ACTION_ADMIN)), "PUT"))
 
 		// DeleteBucket
 		bucket.Methods(http.MethodDelete).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.DeleteBucketHandler, ACTION_DELETE_BUCKET)), "DELETE"))

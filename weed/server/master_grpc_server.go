@@ -737,6 +737,7 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 	if req.ClientType == cluster.S3Type {
 		ms.Cluster.SetLancePort(req.FilerGroup, peerAddress, req.LancePort, req.LanceTls)
 		ms.Cluster.SetS3Endpoint(req.FilerGroup, peerAddress, req.S3Endpoint)
+		ms.Cluster.SetS3Port(req.FilerGroup, peerAddress, req.S3Port, req.S3Tls)
 	}
 	ms.updateLockRing(req, peerAddress)
 	ms.clusterNodeLock.Unlock()

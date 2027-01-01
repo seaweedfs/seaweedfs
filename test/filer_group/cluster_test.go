@@ -78,8 +78,6 @@ func startCluster(t *testing.T, masterEnv []string, groups ...string) *cluster {
 		require.NoError(t, os.MkdirAll(filepath.Join(c.dir, dir), 0o755))
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(c.dir, "config", "security.toml"), nil, 0o644))
-	s3Config, err := testutil.WriteIAMConfig(c.dir, accessKey, secretKey)
-	require.NoError(t, err)
 
 	c.master = c.address("master")
 	c.masterArgs = []string{"master", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", c.port("master"), "-mdir=" + filepath.Join(c.dir, "master"),
@@ -96,6 +94,9 @@ func startCluster(t *testing.T, masterEnv []string, groups ...string) *cluster {
 		require.NoError(t, os.MkdirAll(store, 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(c.dir, config, "security.toml"), nil, 0o644))
 		require.NoError(t, os.WriteFile(filepath.Join(c.dir, config, "filer.toml"), fmt.Appendf(nil, "[leveldb3]\nenabled = true\ndir = %q\n", store), 0o644))
+		// each group has its own users
+		s3Config, err := testutil.WriteIAMConfig(filepath.Join(c.dir, config), accessKey, secretKey+group)
+		require.NoError(t, err)
 		s.args = []string{"filer", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", c.port(s.name), "-master=" + c.master, "-filerGroup=" + group,
 			"-s3", fmt.Sprint("-s3.port=", c.ports[fmt.Sprint("s3", i)]), "-s3.config=" + s3Config, "-s3.port.iceberg=0", "-s3.port.lance=0"}
 		conn, err := grpc.NewClient(fmt.Sprint("127.0.0.1:", c.ports[s.name]+testutil.GrpcPortOffset), grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -104,7 +105,7 @@ func startCluster(t *testing.T, masterEnv []string, groups ...string) *cluster {
 		s.files = filer_pb.NewSeaweedFilerClient(conn)
 		s.s3 = s3.New(s3.Options{
 			Region: "us-east-1", BaseEndpoint: aws.String("http://" + c.address(fmt.Sprint("s3", i))), UsePathStyle: true,
-			Credentials: credentials.NewStaticCredentialsProvider(accessKey, secretKey, ""),
+			Credentials: credentials.NewStaticCredentialsProvider(accessKey, secretKey+group, ""),
 		})
 		c.servers = append(c.servers, s)
 		c.startServer(s)

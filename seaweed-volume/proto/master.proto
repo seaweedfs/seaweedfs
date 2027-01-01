@@ -263,6 +263,10 @@ message KeepConnectedRequest {
   string s3_endpoint = 11;
   // Whether the Lance Namespace port speaks HTTPS.
   bool lance_tls = 12;
+  // Port of this S3 gateway itself, which s3_endpoint need not lead to: other
+  // gateways forward requests to it.
+  uint32 s3_port = 13;
+  bool s3_tls = 14;
 }
 
 message VolumeLocation {
@@ -611,6 +615,8 @@ message ListClusterNodesResponse {
     string rack = 6;
     bool lance_tls = 9;
     string filer_group = 10;
+    uint32 s3_port = 11;
+    bool s3_tls = 12;
   }
   repeated ClusterNode cluster_nodes = 1;
 }

@@ -329,7 +329,8 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 	}
 
 	// 5. Extract headers that were part of the signature
-	extractedSignedHeaders, errCode := extractSignedHeaders(authInfo.SignedHeaders, r, iam.externalHost)
+	hosts := iam.hostNamesOf(r)
+	extractedSignedHeaders, errCode := extractSignedHeaders(authInfo.SignedHeaders, r, hosts.external)
 	if errCode != s3err.ErrNone {
 		return nil, nil, "", nil, errCode
 	}
@@ -398,7 +399,7 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 	}
 	var matchedHost string
 hostCandidates:
-	for i, hostCandidate := range extractHostHeaderCandidates(r, iam.externalHost) {
+	for i, hostCandidate := range extractHostHeaderCandidates(r, hosts.external) {
 		if i > 0 && !replaceSignedHostHeader(extractedSignedHeaders, hostCandidate) {
 			break
 		}
@@ -419,8 +420,8 @@ hostCandidates:
 		if found {
 			s3_constants.RecordStoredAccessKeyId(r.Context(), cred.AccessKey, cred.SecretKey)
 		}
-		signedBucket, signedByVirtualHost := bucketFromVirtualHost(matchedHost, iam.domain)
-		hostBucket, routedByHost := bucketFromVirtualHost(r.Host, iam.domain)
+		signedBucket, signedByVirtualHost := bucketFromVirtualHost(matchedHost, hosts.domains)
+		hostBucket, routedByHost := bucketFromVirtualHost(r.Host, hosts.domains)
 		if !signedByVirtualHost && routedByHost {
 			if h, port, err := net.SplitHostPort(r.Host); err == nil && matchedHost == h && (port == "80" || port == "443") {
 				signedBucket = hostBucket

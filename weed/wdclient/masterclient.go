@@ -211,6 +211,8 @@ type MasterClient struct {
 	lancePort  uint32
 	lanceTLS   bool
 	s3Endpoint string
+	s3Port     uint32
+	s3TLS      bool
 
 	// silentMasters holds, by http address, until when tryAllMasters leaves
 	// out each master this client left because it stopped answering, while
@@ -341,6 +343,12 @@ func (mc *MasterClient) SetLancePort(port uint32, tls bool) {
 // be called before KeepConnectedToMaster starts.
 func (mc *MasterClient) SetS3Endpoint(endpoint string) {
 	mc.s3Endpoint = endpoint
+}
+
+// SetS3Port advertises the port this S3 gateway itself serves the S3 API on, for
+// other gateways. Must be called before KeepConnectedToMaster starts.
+func (mc *MasterClient) SetS3Port(port uint32, tls bool) {
+	mc.s3Port, mc.s3TLS = port, tls
 }
 
 // ListMasters returns the configured master addresses without waiting for a
@@ -641,6 +649,8 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 			LancePort:     mc.lancePort,
 			LanceTls:      mc.lanceTLS,
 			S3Endpoint:    mc.s3Endpoint,
+			S3Port:        mc.s3Port,
+			S3Tls:         mc.s3TLS,
 		})
 		if err == nil {
 			mc.stream, mc.endStream = stream, cancel
