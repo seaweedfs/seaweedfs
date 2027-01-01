@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
@@ -290,5 +291,22 @@ func TestListingReadsMarkersAtTheRecordedLocation(t *testing.T) {
 	h.filer.PutFile("/buckets/analytics/sales/unplaced", deregisteredMarker, time.Now())
 	if got := list(""); len(got) != 0 {
 		t.Errorf("listing with markers at the recorded locations = %v, want none", got)
+	}
+}
+
+// Declaring a table again leaves the marker that is there, and what is stored
+// on it, as it is.
+func TestDeclareKeepsExistingMarker(t *testing.T) {
+	h := newTestHarness(t)
+	h.createBucket(t, "analytics", s3tables.FormatLance)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
+	dir := declareLanceTable(t, h, "analytics$sales$orders")
+
+	h.filer.Get(dir, reservedMarker).Extended = map[string][]byte{
+		s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn),
+	}
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK)
+	if got := string(h.filer.Get(dir, reservedMarker).Extended[s3_constants.ExtLegalHoldKey]); got != s3_constants.LegalHoldOn {
+		t.Errorf("legal hold of %s = %q after a second declare, want %q", reservedMarker, got, s3_constants.LegalHoldOn)
 	}
 }

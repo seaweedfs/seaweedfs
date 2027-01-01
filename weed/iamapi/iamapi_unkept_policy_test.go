@@ -164,3 +164,28 @@ func TestUnkeptInlinePolicyDoesNotFailOtherWrites(t *testing.T) {
 	assert.Empty(t, saver.policies.InlinePolicies)
 	assert.Empty(t, saver.policies.GroupInlinePolicies)
 }
+
+// A policy that the actions do not stand for would do nothing, or only a part of what it says.
+func TestInlinePolicyThatActionsCannotSayIsRefused(t *testing.T) {
+	store := &memory.MemoryStore{}
+	require.NoError(t, store.Initialize(nil, ""))
+	identities := s3api.NewIdentityAccessManagementWithStore(&s3api.S3ApiServerOption{}, nil, "memory")
+	t.Cleanup(identities.Shutdown)
+	identities.GetCredentialManager().Store = actionsOnlyStore{store}
+	iama := &IamApiServer{iam: identities}
+	for statement, refused := range map[string]bool{
+		`"Action":"s3:GetObject","Resource":"arn:aws:s3:::bkt/*"`:                 false,
+		`"Action":"sts:AssumeRole","Resource":"*"`:                                true,
+		`"Action":["s3:GetObject","iam:GetUser"],"Resource":"arn:aws:s3:::bkt/*"`: true,
+		`"Action":"s3:GetObject","NotResource":"arn:aws:s3:::secrets/*"`:          true,
+	} {
+		submitted := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow",` + statement + `}]}`
+		document, err := GetPolicyDocument(&submitted)
+		require.NoError(t, err)
+		iamErr := iama.checkInlinePolicy(document)
+		require.Equal(t, refused, iamErr != nil, statement)
+		if refused {
+			assert.Equal(t, iam.ErrCodeInvalidInputException, iamErr.Code, statement)
+		}
+	}
+}

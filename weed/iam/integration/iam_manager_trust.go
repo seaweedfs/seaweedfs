@@ -54,6 +54,9 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 	session := &sts.SessionInfo{}
 	session.ExternalUserId, _ = requestContext["aws:username"].(string)
 	delete(requestContext, "aws:username") // a federated user has none
+	if caller := sts.CallerSession(ctx); caller != nil {
+		session.ParentUser = caller.ParentUser
+	}
 	setPrincipalContext(requestContext, principalArn, session)
 	evalCtx := &policy.EvaluationContext{
 		Principal:      principalArn,

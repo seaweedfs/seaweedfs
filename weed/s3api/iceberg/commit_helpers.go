@@ -185,8 +185,9 @@ func isS3TablesAlreadyExists(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "already exists")
 }
 
-func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommitInput) (*CommitTableResponse, *icebergRequestError) {
-	builder, err := table.MetadataBuilderFromBase(input.baseMetadata, input.baseMetadataLoc)
+// buildCommitMetadata applies a commit's updates to the metadata it builds on.
+func buildCommitMetadata(base table.Metadata, baseLocation string, updates table.Updates) (table.Metadata, *icebergRequestError) {
+	builder, err := table.MetadataBuilderFromBase(base, baseLocation)
 	if err != nil {
 		return nil, &icebergRequestError{
 			status:  http.StatusInternalServerError,
@@ -194,7 +195,7 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 			message: "Failed to create metadata builder: " + err.Error(),
 		}
 	}
-	for _, update := range input.updates {
+	for _, update := range updates {
 		if err := update.Apply(builder); err != nil {
 			return nil, &icebergRequestError{
 				status:  http.StatusBadRequest,
@@ -211,6 +212,14 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 			errType: "BadRequestException",
 			message: "Failed to build new metadata: " + err.Error(),
 		}
+	}
+	return newMetadata, nil
+}
+
+func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommitInput) (*CommitTableResponse, *icebergRequestError) {
+	newMetadata, reqErr := buildCommitMetadata(input.baseMetadata, input.baseMetadataLoc, input.updates)
+	if reqErr != nil {
+		return nil, reqErr
 	}
 
 	metadataVersion := input.baseMetadataVer + 1

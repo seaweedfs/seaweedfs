@@ -269,6 +269,23 @@ func TestS3SinkCreateEntryForwardsUserMetadata(t *testing.T) {
 	require.Equal(t, "env=prod", rt.uploadReq.Header.Get("X-Amz-Tagging"))
 }
 
+func TestS3SinkCreateEntryUploadsAnArchiveAsOneObject(t *testing.T) {
+	sink, rt := newCapturingS3Sink(t)
+	entry := &filer_pb.Entry{
+		Attributes: &filer_pb.FuseAttributes{},
+		Content:    []byte("data"),
+		Extended: map[string][]byte{
+			s3_constants.AmzMetaSnowballAutoExtract: []byte("true"),
+			"X-Amz-Meta-Project":                    []byte("alpha"),
+		},
+	}
+	require.NoError(t, sink.CreateEntry("/dir/a.zip", entry, nil))
+
+	require.Equal(t, []string{"PUT /bucket/dir/a.zip"}, rt.requests)
+	require.Equal(t, "alpha", rt.uploadReq.Header.Get("X-Amz-Meta-Project"))
+	require.Empty(t, rt.uploadReq.Header.Values(s3_constants.AmzMetaSnowballAutoExtract))
+}
+
 func TestS3SinkCreateEntryLeavesEntryExtendedUnchanged(t *testing.T) {
 	sink, rt := newCapturingS3Sink(t)
 	entry := &filer_pb.Entry{

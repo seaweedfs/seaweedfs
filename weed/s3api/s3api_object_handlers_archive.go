@@ -244,8 +244,7 @@ func (s3a *S3ApiServer) authorizeArchiveRead(r *http.Request, bucket, archive, v
 	// Tag conditions are decided on the entry that is served, not on one looked
 	// up again, and a Deny on tags only by the second check.
 	keyReq := objectKeyPolicyRequest(r, http.MethodGet, bucket, archive, versionId)
-	keyReq = keyReq.WithContext(context.WithValue(r.Context(), servedObjectEntriesKey{}, &sync.Map{}))
-	recordServedObjectEntry(keyReq, bucket, archive, entry.Extended)
+	keyReq = keyReq.WithContext(policy_engine.WithExistingObjectTags(keyReq.Context(), readObjectEntry(entry.Extended)))
 	if code := s3a.authorizeCopySource(keyReq, bucket, archive, versionId); code != s3err.ErrNone {
 		return code
 	}

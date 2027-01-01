@@ -549,7 +549,7 @@ func TestClearedMarkerKeepsTheLatestVersionPointer(t *testing.T) {
 		s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
 		s3_constants.ExtNullVersionIsLatestKey:   []byte("true"),
 	}}
-	clearDirectoryMarkerMetadata(entry)
+	entry.ClearDirectoryKeyObject()
 	require.Equal(t, map[string][]byte{
 		s3_constants.ExtLatestVersionIdKey:       []byte("v1"),
 		s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
