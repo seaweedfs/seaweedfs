@@ -14,12 +14,16 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type fakeBucketDeleteFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	entriesByDir map[string][]*filer_pb.Entry
 	deleteReq    *filer_pb.DeleteEntryRequest
+	deletes      int
+	deleteErr    error
 }
 
 func (f *fakeBucketDeleteFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -68,7 +72,8 @@ func (f *fakeBucketDeleteFiler) ListEntries(req *filer_pb.ListEntriesRequest, st
 
 func (f *fakeBucketDeleteFiler) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
 	f.deleteReq = req
-	return &filer_pb.DeleteEntryResponse{}, nil
+	f.deletes++
+	return &filer_pb.DeleteEntryResponse{}, f.deleteErr
 }
 
 func newBucketDeleteTestServer(t *testing.T, f *fakeBucketDeleteFiler, allowDeleteBucketNotEmpty bool) *S3ApiServer {
@@ -299,6 +304,7 @@ func TestDeleteBucketHandler_EmptyDirectoriesAllowedWhenNotEmptyFalse(t *testing
 	assert.Equal(t, "/buckets", f.deleteReq.Directory)
 	assert.Equal(t, "repro-bucket", f.deleteReq.Name)
 	assert.True(t, f.deleteReq.IsRecursive)
+	assert.True(t, f.deleteReq.IsDeleteData)
 }
 
 func TestDeleteBucketHandler_RefusesBucketWithFilesWhenNotEmptyFalse(t *testing.T) {
@@ -353,4 +359,28 @@ func TestDeleteBucketHandler_RefusesBucketWithDirectoryObjectWhenNotEmptyFalse(t
 	assert.Equal(t, http.StatusConflict, rr.Code)
 	assert.Contains(t, rr.Body.String(), "<Code>BucketNotEmpty</Code>")
 	assert.Nil(t, f.deleteReq, "delete request must not have been sent to filer")
+}
+
+// The filer finds the object that was stored with a lock after the gateway looked.
+func TestDeleteBucketHandler_RefusedByFilerForLockedObject(t *testing.T) {
+	f := &fakeBucketDeleteFiler{
+		entriesByDir: map[string][]*filer_pb.Entry{
+			"/buckets":               {{Name: "locked-bucket", IsDirectory: true}},
+			"/buckets/locked-bucket": {},
+		},
+		deleteErr: status.Error(codes.FailedPrecondition, "locked"),
+	}
+	s3a := newBucketDeleteTestServer(t, f, false)
+	s3a.bucketConfigCache.Set("locked-bucket", &BucketConfig{Name: "locked-bucket"})
+
+	req := httptest.NewRequest(http.MethodDelete, "/locked-bucket", nil)
+	req = mux.SetURLVars(req, map[string]string{"bucket": "locked-bucket"})
+	rr := httptest.NewRecorder()
+
+	s3a.DeleteBucketHandler(rr, req)
+
+	assert.Equal(t, http.StatusConflict, rr.Code)
+	assert.Contains(t, rr.Body.String(), "<Code>BucketNotEmpty</Code>")
+	assert.True(t, f.deleteReq.RefuseObjectLocked)
+	assert.Equal(t, 1, f.deletes, "a refusal is an answer, not sent again")
 }

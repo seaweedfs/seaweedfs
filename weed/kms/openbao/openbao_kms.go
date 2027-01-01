@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -202,6 +203,14 @@ func (p *OpenBaoKMSProvider) refreshAppRoleToken(ctx context.Context, roleID, se
 	}
 }
 
+// transitKeyPath returns the path of a Transit operation on one key.
+func (p *OpenBaoKMSProvider) transitKeyPath(operation, keyID string) (string, error) {
+	if err := seaweedkms.CheckKeyName(keyID); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s/%s/%s", p.transitPath, operation, keyID), nil
+}
+
 // GenerateDataKey generates a new data encryption key using OpenBao/Vault Transit
 func (p *OpenBaoKMSProvider) GenerateDataKey(ctx context.Context, req *seaweedkms.GenerateDataKeyRequest) (*seaweedkms.GenerateDataKeyResponse, error) {
 	if req == nil {
@@ -245,8 +254,11 @@ func (p *OpenBaoKMSProvider) GenerateDataKey(ctx context.Context, req *seaweedkm
 	}
 
 	// Call OpenBao/Vault Transit encrypt endpoint
-	path := fmt.Sprintf("%s/encrypt/%s", p.transitPath, req.KeyID)
-	secret, err := p.client.Logical().WriteWithContext(ctx, path, encryptData)
+	encryptPath, err := p.transitKeyPath("encrypt", req.KeyID)
+	if err != nil {
+		return nil, err
+	}
+	secret, err := p.client.Logical().WriteWithContext(ctx, encryptPath, encryptData)
 	if err != nil {
 		return nil, p.convertVaultError(err, req.KeyID)
 	}
@@ -315,9 +327,13 @@ func (p *OpenBaoKMSProvider) Decrypt(ctx context.Context, req *seaweedkms.Decryp
 	}
 
 	// Call OpenBao/Vault Transit decrypt endpoint
-	path := fmt.Sprintf("%s/decrypt/%s", p.transitPath, keyID)
+	// Objects can have a key ID stored that was once cleaned to its name, such as "name/".
+	decryptPath, err := p.transitKeyPath("decrypt", strings.TrimPrefix(path.Join("/decrypt", keyID), "/decrypt/"))
+	if err != nil {
+		return nil, err
+	}
 	glog.V(4).Infof("OpenBao KMS: Decrypting data key using key %s", keyID)
-	secret, err := p.client.Logical().WriteWithContext(ctx, path, decryptData)
+	secret, err := p.client.Logical().WriteWithContext(ctx, decryptPath, decryptData)
 	if err != nil {
 		return nil, p.convertVaultError(err, keyID)
 	}
@@ -356,9 +372,12 @@ func (p *OpenBaoKMSProvider) DescribeKey(ctx context.Context, req *seaweedkms.De
 	}
 
 	// Get key information from OpenBao/Vault
-	path := fmt.Sprintf("%s/keys/%s", p.transitPath, req.KeyID)
+	keyPath, err := p.transitKeyPath("keys", req.KeyID)
+	if err != nil {
+		return nil, err
+	}
 	glog.V(4).Infof("OpenBao KMS: Describing key %s", req.KeyID)
-	secret, err := p.client.Logical().ReadWithContext(ctx, path)
+	secret, err := p.client.Logical().ReadWithContext(ctx, keyPath)
 	if err != nil {
 		return nil, p.convertVaultError(err, req.KeyID)
 	}

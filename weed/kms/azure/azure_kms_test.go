@@ -79,6 +79,26 @@ func TestSplitKeyID(t *testing.T) {
 			wantName: "my-key:abc123",
 		},
 		{
+			name:    "a path instead of a name",
+			keyID:   "my-key/abc123",
+			wantErr: true,
+		},
+		{
+			name:    "a dot segment instead of a name",
+			keyID:   "..",
+			wantErr: true,
+		},
+		{
+			name:    "key url with a dot segment as the name",
+			keyID:   "https://myvault.vault.azure.net/keys/%2e%2e",
+			wantErr: true,
+		},
+		{
+			name:    "key url with a dot segment as the version",
+			keyID:   "https://myvault.vault.azure.net/keys/my-key/..",
+			wantErr: true,
+		},
+		{
 			name:     "key url with explicit default port",
 			keyID:    "https://myvault.vault.azure.net:443/keys/my-key",
 			wantName: "my-key",

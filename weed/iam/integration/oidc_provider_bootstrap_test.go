@@ -9,7 +9,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 )
 
-func TestStaticConfigSeedsProviderStore(t *testing.T) {
+func TestStaticConfigProvidersAreListed(t *testing.T) {
 	mgr := NewIAMManager()
 	cfg := &IAMConfig{
 		STS: &sts.STSConfig{
@@ -64,7 +64,7 @@ func TestStaticConfigSeedsProviderStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListOIDCProviders: %v", err)
 	}
-	// Disabled providers must not be mirrored.
+	// Disabled providers must not be listed.
 	if len(got) != 2 {
 		t.Fatalf("expected 2 providers, got %d (%v)", len(got), got)
 	}
@@ -102,14 +102,9 @@ func TestStaticConfigSeedsProviderStore(t *testing.T) {
 	}
 }
 
-func TestStaticConfigMirrorsThumbprintsAndAdvancedFields(t *testing.T) {
+func TestStaticConfigReportsThumbprintsAndAdvancedFields(t *testing.T) {
 	// Static config sets thumbprints, AllowedPrincipalTagKeys, and PolicyClaim;
-	// the mirror into the IAM-managed store must carry all three. Without it,
-	// the next RefreshOIDCProvidersFromStore rebuilds a runtime provider that
-	// drops thumbprint pinning and silently disables claim-based policies and
-	// principal-tag passthrough — and because IAM-managed entries take
-	// precedence over the static-config map, the bootstrap provider gets
-	// shadowed by this weaker rebuild.
+	// the IAM API must report all three.
 	mgr := NewIAMManager()
 	cfg := &IAMConfig{
 		STS: &sts.STSConfig{

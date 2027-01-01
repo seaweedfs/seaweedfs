@@ -8,7 +8,7 @@ pub mod health_check_access;
 pub mod tls;
 
 use std::collections::HashSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::errors::ErrorKind;
@@ -25,9 +25,19 @@ use serde::{Deserialize, Serialize};
 /// Matches Go's `SeaweedFileIdClaims`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FileIdClaims {
-    /// File ID this token grants access to (e.g., "3,01637037d6").
+    /// First file ID this token grants access to (e.g., "3,01637037d6").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fid: Option<String>,
+
+    /// How many file ids the token holds for: `fid`, and `fid_1` up to
+    /// `fid_<cnt-1>`. Signers of older versions leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cnt: Option<u64>,
+
+    /// Allows storing `fid` as a chunk manifest. The volume server reads and
+    /// deletes the file ids a manifest lists on its own authority.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cm: bool,
 
     /// Expiration time (Unix timestamp), possibly fractional.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -36,6 +46,29 @@ pub struct FileIdClaims {
     /// Not before (Unix timestamp), possibly fractional.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nbf: Option<serde_json::Number>,
+}
+
+/// Mirrors Go's `SeaweedFileIdClaims.Covers`: without a `cnt` a token holds for
+/// as many file ids as a master hands out at once.
+fn covers(fid: &str, cnt: Option<u64>, file_id: &str) -> bool {
+    let limit = match cnt {
+        None | Some(0) => MAX_ASSIGN_COUNT,
+        Some(cnt) => cnt,
+    };
+    split_delta(file_id).is_some_and(|(base, delta)| base == fid && delta < limit)
+}
+
+const MAX_ASSIGN_COUNT: u64 = u32::MAX as u64;
+
+/// Cuts the `_<delta>` off a file id, as `parse_needle_id_cookie` does.
+fn split_delta(file_id: &str) -> Option<(&str, u64)> {
+    match file_id.rfind('_') {
+        Some(sep) if sep > 0 => match &file_id[sep + 1..] {
+            "" => Some((&file_id[..sep], 0)),
+            delta => Some((&file_id[..sep], delta.parse().ok()?)),
+        },
+        _ => Some((file_id, 0)),
+    }
 }
 
 /// Signing key wrapper (empty = security disabled).
@@ -52,11 +85,31 @@ impl SigningKey {
     }
 }
 
-/// Generate a JWT token for file access.
+/// Generate a JWT token for file access. For a file id with a `_<delta>` it also
+/// holds for the file ids of the assignment before that one.
 pub fn gen_jwt(
     signing_key: &SigningKey,
     expires_after_sec: i64,
     file_id: &str,
+) -> Result<String, JwtError> {
+    sign_file_id_claims(signing_key, expires_after_sec, file_id, false)
+}
+
+/// Generate a JWT for storing `file_id` as a chunk manifest. Mirrors Go's
+/// `security.GenJwtForChunkManifest`.
+pub fn gen_chunk_manifest_jwt(
+    signing_key: &SigningKey,
+    expires_after_sec: i64,
+    file_id: &str,
+) -> Result<String, JwtError> {
+    sign_file_id_claims(signing_key, expires_after_sec, file_id, true)
+}
+
+fn sign_file_id_claims(
+    signing_key: &SigningKey,
+    expires_after_sec: i64,
+    file_id: &str,
+    cm: bool,
 ) -> Result<String, JwtError> {
     if signing_key.is_empty() {
         return Err(JwtError::NoSigningKey);
@@ -67,8 +120,14 @@ pub fn gen_jwt(
         .unwrap_or_default()
         .as_secs();
 
+    let (fid, cnt) = match split_delta(file_id) {
+        Some((base, delta)) if delta < MAX_ASSIGN_COUNT => (base, delta + 1),
+        _ => (file_id, 1),
+    };
     let claims = FileIdClaims {
-        fid: Some(file_id.to_string()),
+        fid: Some(fid.to_string()),
+        cnt: Some(cnt),
+        cm,
         exp: if expires_after_sec > 0 {
             Some((now + expires_after_sec as u64).into())
         } else {
@@ -169,6 +228,7 @@ pub fn is_expired_volume_jwt(
     #[derive(Deserialize)]
     struct ExpiredClaims {
         fid: Option<String>,
+        cnt: Option<u64>,
         iat: Option<f64>,
         nbf: Option<f64>,
     }
@@ -183,7 +243,9 @@ pub fn is_expired_volume_jwt(
         return false;
     };
     let now = unix_now();
-    data.claims.fid.as_deref() == Some(expected_fid)
+    data.claims
+        .fid
+        .is_some_and(|fid| covers(&fid, data.claims.cnt, expected_fid))
         && check_times(None, data.claims.nbf, now).is_ok()
         && data.claims.iat.is_none_or(|iat| iat.floor() <= now)
 }
@@ -264,8 +326,12 @@ impl Guard {
                     tracing::error!("Parse CIDR {} in whitelist failed", entry);
                 }
             } else {
-                // Exact IP/hostname
-                self.whitelist_ips.insert(entry.to_string());
+                // Peers never have an IPv4-mapped address, see remote_host.
+                let entry = match entry.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+                    Ok(ip @ IpAddr::V4(_)) => ip.to_string(),
+                    _ => entry.to_string(),
+                };
+                self.whitelist_ips.insert(entry);
             }
         }
 
@@ -344,10 +410,10 @@ impl Guard {
         self.is_write_active
     }
 
-    /// Check if a remote IP is in the whitelist.
-    /// Returns true if write security is inactive (no whitelist and no signing key),
+    /// Check if a host, an address without a port as in `remote_host`, is in the
+    /// whitelist. Returns true if write security is inactive (no whitelist and no signing key),
     /// if the whitelist is empty, or if the IP matches.
-    pub fn check_whitelist(&self, remote_addr: &str) -> bool {
+    pub fn check_whitelist(&self, host: &str) -> bool {
         if !self.is_write_active {
             return true;
         }
@@ -355,10 +421,8 @@ impl Guard {
             return true;
         }
 
-        let host = extract_host(remote_addr);
-
         // Check exact match
-        if self.whitelist_ips.contains(&host) {
+        if self.whitelist_ips.contains(host) {
             return true;
         }
 
@@ -404,17 +468,18 @@ impl Guard {
         Ok(())
     }
 
-    /// Check JWT and validate the file ID claim matches.
+    /// Check JWT and validate the file ID claim matches. Returns whether the
+    /// JWT also allows storing the file as a chunk manifest.
     pub fn check_jwt_for_file(
         &self,
         token: Option<&str>,
         expected_fid: &str,
         is_write: bool,
-    ) -> Result<(), JwtError> {
+    ) -> Result<bool, JwtError> {
         let (key, previous) = self.verification_keys(is_write);
 
         if key.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
 
         let token = token.ok_or(JwtError::MissingToken)?;
@@ -424,7 +489,7 @@ impl Guard {
             None => {
                 return Err(JwtError::MissingFileIdClaim);
             }
-            Some(ref fid) if fid != expected_fid => {
+            Some(ref fid) if !covers(fid, claims.cnt, expected_fid) => {
                 return Err(JwtError::FileIdMismatch {
                     expected: expected_fid.to_string(),
                     got: fid.to_string(),
@@ -433,7 +498,7 @@ impl Guard {
             _ => {}
         }
 
-        Ok(())
+        Ok(claims.cm)
     }
 }
 
@@ -441,22 +506,37 @@ impl Guard {
 // Helpers
 // ============================================================================
 
-/// Extract host from "host:port" or "[::1]:port" format.
-fn extract_host(addr: &str) -> String {
-    // Handle IPv6 with brackets
-    if addr.starts_with('[')
-        && let Some(end) = addr.find(']')
-    {
-        return addr[1..end].to_string();
+/// The host of a peer, spelled like Go's `net.TCPAddr` does: an IPv4-mapped
+/// address as IPv4, and a zone by the name of its interface.
+pub fn remote_host(addr: &SocketAddr) -> String {
+    let ip = addr.ip().to_canonical();
+    match addr {
+        SocketAddr::V6(v6) if v6.scope_id() != 0 && ip.is_ipv6() => {
+            format!("{ip}%{}", zone_name(v6.scope_id()))
+        }
+        _ => ip.to_string(),
     }
-    // Handle host:port
-    if let Some(pos) = addr.rfind(':') {
-        return addr[..pos].to_string();
-    }
-    addr.to_string()
 }
 
-/// Parse CIDR notation "192.168.1.0/24" into (IpAddr, prefix_len).
+fn zone_name(scope_id: u32) -> String {
+    #[cfg(unix)]
+    {
+        let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
+        // SAFETY: name has the IF_NAMESIZE bytes that the call may write, and it
+        // is terminated when the call succeeds.
+        unsafe {
+            if !libc::if_indextoname(scope_id, name.as_mut_ptr()).is_null() {
+                return std::ffi::CStr::from_ptr(name.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        }
+    }
+    scope_id.to_string()
+}
+
+/// Parse CIDR notation "192.168.1.0/24" into (IpAddr, prefix_len). A network
+/// of IPv4-mapped addresses is the IPv4 network, as in Go.
 fn parse_cidr(cidr: &str) -> Option<(IpAddr, u8)> {
     let parts: Vec<&str> = cidr.split('/').collect();
     if parts.len() != 2 {
@@ -464,7 +544,10 @@ fn parse_cidr(cidr: &str) -> Option<(IpAddr, u8)> {
     }
     let ip: IpAddr = parts[0].parse().ok()?;
     let prefix: u8 = parts[1].parse().ok()?;
-    Some((ip, prefix))
+    match ip.to_canonical() {
+        v4 @ IpAddr::V4(_) if ip.is_ipv6() && prefix >= 96 => Some((v4, prefix - 96)),
+        _ => Some((ip, prefix)),
+    }
 }
 
 /// Check if an IP is within a CIDR range.
@@ -646,6 +729,72 @@ mod tests {
         }
     }
 
+    /// Mirrors Go's TestVolumeTokenHoldsForTheAssignedFileIds.
+    #[test]
+    fn test_token_holds_for_the_assigned_file_ids() {
+        let key = SigningKey::from_string("write-key");
+        let guard = Guard::new(&[], key.clone(), 60, SigningKey(vec![]), 0);
+        let fid = "7,01637037d6";
+        let signed = |claims: serde_json::Value| {
+            encode(
+                &Header::new(Algorithm::HS256),
+                &claims,
+                &EncodingKey::from_secret(&key.0),
+            )
+            .unwrap()
+        };
+        let past = unix_now() as u64 - 60;
+
+        for (name, signed_for, cnt, held, not_held) in [
+            (
+                "one",
+                Some(fid.to_string()),
+                Some(1),
+                vec!["", "_0"],
+                vec!["_1", "_9223372036854775807", "_x"],
+            ),
+            (
+                "three",
+                Some(format!("{fid}_2")),
+                Some(3),
+                vec!["", "_1", "_2"],
+                vec!["_3", "_18446744073709551616"],
+            ),
+            (
+                "uncounted",
+                None,
+                None,
+                vec!["", "_1", "_4294967294"],
+                vec!["_4294967295", "_x"],
+            ),
+        ] {
+            let mut claims = serde_json::json!({ "fid": fid });
+            if let Some(cnt) = cnt {
+                claims["cnt"] = cnt.into();
+            }
+            let token = signed(claims.clone());
+            if let Some(signed_for) = signed_for {
+                // what the signer makes of it, next to what a master sends
+                let own = decode_jwt(&key, &gen_jwt(&key, 0, &signed_for).unwrap(), &[]).unwrap();
+                assert_eq!((own.fid.as_deref(), own.cnt), (Some(fid), cnt), "{name}");
+            }
+            claims["exp"] = past.into();
+            let expired = signed(claims);
+            for (suffixes, want) in [(held, true), (not_held, false)] {
+                for suffix in suffixes {
+                    let file_id = format!("{fid}{suffix}");
+                    let checked = guard.check_jwt_for_file(Some(&token), &file_id, true);
+                    assert_eq!(checked.is_ok(), want, "{name} token for {file_id}");
+                    assert_eq!(
+                        is_expired_volume_jwt(&key, &expired, &file_id, &[]),
+                        want,
+                        "expired {name} token for {file_id}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_is_expired_volume_jwt_classifies_expiry_only() {
         let key = SigningKey::from_string("write-key");
@@ -702,7 +851,7 @@ mod tests {
     #[test]
     fn test_guard_empty_whitelist() {
         let guard = Guard::new(&[], SigningKey(vec![]), 0, SigningKey(vec![]), 0);
-        assert!(guard.check_whitelist("192.168.1.1:8080"));
+        assert!(guard.check_whitelist("192.168.1.1"));
     }
 
     #[test]
@@ -714,9 +863,9 @@ mod tests {
             SigningKey(vec![]),
             0,
         );
-        assert!(guard.check_whitelist("192.168.1.1:8080"));
-        assert!(guard.check_whitelist("10.0.0.1:1234"));
-        assert!(!guard.check_whitelist("172.16.0.1:8080"));
+        assert!(guard.check_whitelist("192.168.1.1"));
+        assert!(guard.check_whitelist("10.0.0.1"));
+        assert!(!guard.check_whitelist("172.16.0.1"));
     }
 
     #[test]
@@ -728,9 +877,9 @@ mod tests {
             SigningKey(vec![]),
             0,
         );
-        assert!(guard.check_whitelist("10.1.2.3:8080"));
-        assert!(guard.check_whitelist("10.255.255.255:80"));
-        assert!(!guard.check_whitelist("11.0.0.1:80"));
+        assert!(guard.check_whitelist("10.1.2.3"));
+        assert!(guard.check_whitelist("10.255.255.255"));
+        assert!(!guard.check_whitelist("11.0.0.1"));
     }
 
     #[test]
@@ -937,13 +1086,6 @@ mod tests {
             SigningKey(vec![]),
         );
         assert!(!guard.is_write_active);
-    }
-
-    #[test]
-    fn test_extract_host() {
-        assert_eq!(extract_host("192.168.1.1:8080"), "192.168.1.1");
-        assert_eq!(extract_host("[::1]:8080"), "::1");
-        assert_eq!(extract_host("localhost"), "localhost");
     }
 
     #[test]

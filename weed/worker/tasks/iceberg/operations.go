@@ -16,6 +16,7 @@ import (
 	"github.com/apache/iceberg-go/table"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
@@ -155,7 +156,7 @@ func (h *Handler) expireSnapshots(
 	tableBase := path.Join(s3tables.TablesPath, bucketName, dataPath) + "/"
 	deletedCount := 0
 	for filePath := range expiredFiles {
-		resolved, err := resolveFilerPath(ctx, filerClient, bucketName, dataPath, filePath)
+		entry, resolved, err := lookupResolvedEntry(ctx, filerClient, bucketName, dataPath, filePath)
 		if err != nil {
 			if !isFilerNotFound(err) {
 				glog.Warningf("iceberg maintenance: cannot resolve expired file %s: %v", filePath, err)
@@ -167,6 +168,10 @@ func (h *Handler) expireSnapshots(
 			continue
 		}
 		if _, stillReferenced := keptFilerPaths[resolved]; stillReferenced {
+			continue
+		}
+		// The orphan cleanup takes it once the lock has ended.
+		if s3_objectlock.EntryHasActiveLock(entry, time.Now()) {
 			continue
 		}
 		if delErr := deleteFilerFile(ctx, filerClient, path.Dir(resolved), path.Base(resolved)); delErr != nil {
@@ -317,7 +322,7 @@ func collectSnapshotFiles(
 			if err != nil {
 				return nil, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
 			}
-			entries, err := iceberg.ReadManifest(mf, bytes.NewReader(manifestData), false)
+			entries, err := s3tables.ReadManifest(mf, manifestData, false, nil, nil)
 			if err != nil {
 				return nil, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
 			}
@@ -437,6 +442,9 @@ func collectOrphanCandidates(
 				continue
 			}
 			if time.Unix(entry.Attributes.Mtime, 0).After(safetyThreshold) {
+				continue
+			}
+			if s3_objectlock.EntryHasActiveLock(entry, time.Now()) {
 				continue
 			}
 			candidates = append(candidates, fe)
@@ -850,6 +858,14 @@ func (h *Handler) commitWithOptions(
 
 		if !builder.HasChanges() {
 			return nil // nothing to commit
+		}
+
+		// Metadata a client supplied at create can declare another location. The
+		// catalog wants it to be the directory of the metadata file.
+		if state.MetadataLocation == "" {
+			if err := builder.SetLoc(absoluteIcebergPath(bucketName, dataPath)); err != nil {
+				return fmt.Errorf("set table location (attempt %d): %w", attempt, err)
+			}
 		}
 
 		newMeta, err := builder.Build()

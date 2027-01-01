@@ -20,7 +20,8 @@ const (
 	TablesPath       = s3_constants.DefaultBucketsPath
 	DefaultAccountID = "000000000000"
 	DefaultRegion    = "us-east-1"
-	// StagedTablesDirName holds the Iceberg stage-create markers of a bucket.
+	// StagedTablesDirName holds the Iceberg stage-create markers of a bucket, and
+	// those of the locations that a drop is cleaning up.
 	StagedTablesDirName = ".iceberg_staged"
 
 	// Extended entry attributes for metadata storage
@@ -37,9 +38,9 @@ const (
 	ExtendedKeyEntryType         = s3_constants.ExtS3TablesPrefix + "entryType"
 	// ExtendedKeyDeleting marks a catalog record claimed by an in-flight
 	// create, delete or rename, so the claim survives until the operation
-	// finishes or releases it. A table carries "create", "delete" or "rename";
-	// a namespace being deleted carries the random claim token written by
-	// claimForDelete.
+	// finishes or releases it. A table carries "create", "rename" or "delete"
+	// with a token; a namespace being deleted carries the random claim token
+	// written by claimForDelete.
 	ExtendedKeyDeleting = s3_constants.ExtS3TablesPrefix + "deleting"
 	// ExtendedKeyMoving holds the metadata an update moving a record's root is
 	// about to write, so the record holds both roots until the move lands.
@@ -83,16 +84,18 @@ const (
 
 // S3TablesHandler handles S3 Tables API requests
 type S3TablesHandler struct {
-	region          string
-	accountID       string
-	defaultAllow    bool // Whether to allow access by default (for zero-config IAM)
-	trusted         bool // Trusted local tooling (shell/admin) bypasses authorization
-	iamAuthorizer   IAMAuthorizer
-	iamPolicy       IAMPolicyEvaluator
-	localAccountIDs func(string) bool
-	oidcIssuers     func(context.Context) []string
-	canEncrypt      func() bool
-	readMetadata    func(ctx context.Context, bucketName, metadataLocation string) ([]byte, error)
+	region            string
+	accountID         string
+	defaultAllow      bool // Whether to allow access by default (for zero-config IAM)
+	trusted           bool // Trusted local tooling (shell/admin) bypasses authorization
+	iamAuthorizer     IAMAuthorizer
+	requestConditions func(*http.Request) map[string]interface{}
+	iamPolicy         IAMPolicyEvaluator
+	localAccountIDs   func(string) bool
+	sharedPrincipal   func(principal, name string) bool
+	oidcIssuers       func(context.Context) []string
+	canEncrypt        func() bool
+	readMetadata      func(ctx context.Context, bucketName, metadataLocation string) ([]byte, error)
 }
 
 // NewS3TablesHandler creates a new S3 Tables handler
@@ -134,6 +137,18 @@ func (h *S3TablesHandler) SetTrusted(trusted bool) {
 // re-anchored to an OIDC subject.
 func (h *S3TablesHandler) SetLocalAccountChecker(fn func(string) bool) {
 	h.localAccountIDs = fn
+}
+
+// SharedPrincipalChecker reports whether principal, as IdentityPrincipal gives
+// it, also stands for a configured identity other than name.
+type SharedPrincipalChecker interface {
+	SharesCatalogPrincipal(principal, name string) bool
+}
+
+// SetSharedPrincipalChecker injects the SharedPrincipalChecker predicate, which
+// decides who owns a table bucket that records no creator.
+func (h *S3TablesHandler) SetSharedPrincipalChecker(fn func(principal, name string) bool) {
+	h.sharedPrincipal = fn
 }
 
 // SetTrustedIssuerSource injects the configured OIDC issuer set. A federated
@@ -349,14 +364,8 @@ func (h *S3TablesHandler) getAccountID(r *http.Request) string {
 			// Prefer stable claims from JWT/STS identities. Only "sub" is guaranteed durable per OIDC;
 			// preferred_username is ergonomic but can rotate and may orphan ownership data, while email
 			// is explicitly excluded to avoid storing PII in metadata.
-			if claims := identityClaimsMap(val); claims != nil {
-				// aws:userid is the issuer-namespaced (sub, iss) hash; a bare
-				// sub or preferred_username collides across providers.
-				for _, claimKey := range []string{"aws:userid", "sub", "preferred_username"} {
-					if principal := normalizePrincipalID(claimString(claims, claimKey)); principal != "" {
-						return principal
-					}
-				}
+			if principal := claimsPrincipal(identityClaimsMap(val)); principal != "" {
+				return principal
 			}
 
 			accountField := val.FieldByName("Account")
@@ -365,12 +374,8 @@ func (h *S3TablesHandler) getAccountID(r *http.Request) string {
 				if accountVal.Kind() == reflect.Struct {
 					idField := accountVal.FieldByName("Id")
 					if idField.IsValid() && idField.Kind() == reflect.String {
-						if principal := normalizePrincipalID(idField.String()); principal != "" {
-							// Account-less identities default to the admin account; only
-							// keep it for real admins, else use the unique identity name.
-							if principal != s3_constants.AccountAdminId || hasAdminAction(getIdentityActions(r)) {
-								return principal
-							}
+						if principal := accountPrincipal(idField.String(), getIdentityActions(r)); principal != "" {
+							return principal
 						}
 					}
 				}
@@ -384,14 +389,71 @@ func (h *S3TablesHandler) getAccountID(r *http.Request) string {
 		}
 	}
 
-	if accountID := r.Header.Get(s3_constants.AmzAccountId); accountID != "" {
-		if principal := normalizePrincipalID(accountID); principal != "" {
-			if principal != s3_constants.AccountAdminId || hasAdminAction(getIdentityActions(r)) {
-				return principal
-			}
-		}
+	if principal := accountPrincipal(r.Header.Get(s3_constants.AmzAccountId), getIdentityActions(r)); principal != "" {
+		return principal
 	}
 	return h.accountID
+}
+
+// claimsPrincipal returns the principal the claims of a JWT/STS identity name.
+func claimsPrincipal(claims map[string]interface{}) string {
+	// aws:userid is the issuer-namespaced (sub, iss) hash; a bare
+	// sub or preferred_username collides across providers.
+	for _, claimKey := range []string{"aws:userid", "sub", "preferred_username"} {
+		if principal := normalizePrincipalID(claimString(claims, claimKey)); principal != "" {
+			return principal
+		}
+	}
+	return ""
+}
+
+// accountPrincipal returns the principal an identity gets from its account, if any.
+func accountPrincipal[A ~string](accountID string, actions []A) string {
+	principal := normalizePrincipalID(accountID)
+	// Account-less identities default to the admin account; only
+	// keep it for real admins, else use the unique identity name.
+	if principal == s3_constants.AccountAdminId && !hasAdminAction(actions) {
+		return ""
+	}
+	return principal
+}
+
+// IdentityPrincipal returns the principal of a configured identity: its
+// account, which other identities can share, or else its name.
+func IdentityPrincipal[A ~string](name, accountID string, actions []A) string {
+	if principal := accountPrincipal(accountID, actions); principal != "" {
+		return principal
+	}
+	return normalizePrincipalID(name)
+}
+
+// creatorIdentity is the OwnerIdentity of a table bucket the caller creates,
+// empty when the caller's principal stands for no one else.
+func creatorIdentity(r *http.Request) string {
+	val, ok := getIdentityStructValue(r)
+	if !ok || claimsPrincipal(identityClaimsMap(val)) != "" {
+		return ""
+	}
+	if nameField := val.FieldByName("Name"); nameField.IsValid() && nameField.Kind() == reflect.String {
+		return nameField.String()
+	}
+	return ""
+}
+
+// ownerCheck returns whether the caller of r, whose principal is the owner
+// account of a table bucket, is the identity the bucket belongs to. A record
+// without one belongs to the account's only identity, or to none of several.
+func (h *S3TablesHandler) ownerCheck(r *http.Request, ownerIdentity string) func(principal string) bool {
+	if _, ok := getIdentityStructValue(r); !ok || h.trusted {
+		return nil
+	}
+	return func(principal string) bool {
+		name := creatorIdentity(r)
+		if ownerIdentity != "" {
+			return name == ownerIdentity
+		}
+		return name == "" || h.sharedPrincipal == nil || !h.sharedPrincipal(principal, name)
+	}
 }
 
 // identityClaimsMap extracts the Claims map from an identity value, using
@@ -532,6 +594,25 @@ func (h *S3TablesHandler) readRequestBody(r *http.Request, v interface{}) error 
 		return fmt.Errorf("failed to decode request: %w", err)
 	}
 
+	var metadata *TableMetadata
+	switch req := v.(type) {
+	case *CreateTableRequest:
+		metadata = req.Metadata
+	case *RegisterTableRequest:
+		metadata = req.Metadata
+	case *UpdateTableRequest:
+		metadata = req.Metadata
+	case *CreateViewRequest:
+		metadata = req.Metadata
+	case *UpdateViewRequest:
+		metadata = req.Metadata
+	}
+	if metadata != nil {
+		if err := CheckMetadataNesting(metadata.FullMetadata); err != nil {
+			return fmt.Errorf("invalid metadata: %w", err)
+		}
+	}
+
 	return nil
 }
 
@@ -598,6 +679,16 @@ func (h *S3TablesHandler) generateTableARN(ownerAccountID, bucketName, tableID s
 	return buildARN(h.region, ownerAccountID, fmt.Sprintf("bucket/%s/table/%s", bucketName, tableID))
 }
 
+// bucketARNFromEntry is the ARN of the table bucket read as entry, or "", which
+// every Resource matches in a Deny, when its metadata names no owner.
+func (h *S3TablesHandler) bucketARNFromEntry(entry *filer_pb.Entry, bucketName string) string {
+	var metadata tableBucketMetadata
+	if json.Unmarshal(entry.Extended[ExtendedKeyMetadata], &metadata) != nil || metadata.OwnerAccountID == "" {
+		return ""
+	}
+	return h.generateTableBucketARN(metadata.OwnerAccountID, bucketName)
+}
+
 func (h *S3TablesHandler) generateViewARN(ownerAccountID, bucketName, viewID string) string {
 	return buildARN(h.region, ownerAccountID, fmt.Sprintf("bucket/%s/view/%s", bucketName, viewID))
 }
@@ -625,7 +716,7 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 		return false
 	}
 
-	var bucketOwner, bucketPolicy string
+	var bucketOwner, ownerIdentity, bucketPolicy string
 	var bucketTags map[string]string
 	if bucketName != "" {
 		bucketPath := GetTableBucketPath(bucketName)
@@ -640,7 +731,7 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 			if data, err := extendedAttr(bucket, ExtendedKeyMetadata); err == nil {
 				var meta tableBucketMetadata
 				if json.Unmarshal(data, &meta) == nil {
-					bucketOwner = meta.OwnerAccountID
+					bucketOwner, ownerIdentity = meta.OwnerAccountID, meta.OwnerIdentity
 				}
 			}
 			bucketPolicy = policyFromEntry(bucket)
@@ -676,13 +767,14 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 		IdentityActions:  getIdentityActions(r),
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
+		isOwner:          h.ownerCheck(r, ownerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	if canonicalARN == bucketARN {
 		ctx.ResourceTags = bucketTags
 	}
 	if resourceARN != "" &&
-		matchesDenyStatement(operation, principal, bucketPolicy, canonicalARN, ctx) {
+		deniedByPolicy(operation, principal, bucketPolicy, canonicalARN, ctx) {
 		return false
 	}
 	if CheckTableOrBucketPermission(operation, principal, "", "", canonicalARN,
@@ -696,6 +788,39 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 		!identityPolicyDenies(operation, bucketARN, ctx) &&
 		!identityPolicyDenies(operation, canonicalARN, ctx) &&
 		grant(operation, canonicalARN, ctx)
+}
+
+// knowsBucket reports whether a caller refused an operation on a table bucket
+// may be told so: it owns the bucket or may read it. Any other caller gets the
+// answer for a missing bucket.
+func knowsBucket(principal, owner, bucketPolicy, bucketARN string, ctx *PolicyContext) bool {
+	return isOwner(principal, owner, ctx) && withinActionBoundary("GetTableBucket", ctx) ||
+		CheckPermissionWithContext("GetTableBucket", principal, owner, bucketPolicy, bucketARN, ctx)
+}
+
+// knowsTable is knowsBucket for a table.
+func (h *S3TablesHandler) knowsTable(r *http.Request, filerClient FilerClient, table *filer_pb.Entry, ownerAccountID string, ctx *PolicyContext) bool {
+	if isOwner(h.getAccountID(r), ownerAccountID, ctx) && withinActionBoundary("GetTable", ctx) {
+		return true
+	}
+	mayRead, err := h.mayReadTable(r, filerClient, table, ctx.TableBucketName, ctx.Namespace, ctx.TableName, ownerAccountID)
+	return err == nil && mayRead
+}
+
+func (h *S3TablesHandler) writeBucketDenied(w http.ResponseWriter, principal, owner, bucketPolicy, bucketARN string, ctx *PolicyContext, message string) {
+	if knowsBucket(principal, owner, bucketPolicy, bucketARN, ctx) {
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, message)
+	} else {
+		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchBucket, fmt.Sprintf("table bucket %s not found", ctx.TableBucketName))
+	}
+}
+
+func (h *S3TablesHandler) writeTableDenied(w http.ResponseWriter, r *http.Request, filerClient FilerClient, table *filer_pb.Entry, ownerAccountID string, ctx *PolicyContext, message string) {
+	if h.knowsTable(r, filerClient, table, ownerAccountID, ctx) {
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, message)
+	} else {
+		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchTable, fmt.Sprintf("table %s not found", ctx.TableName))
+	}
 }
 
 func (h *S3TablesHandler) readTags(ctx context.Context, client filer_pb.SeaweedFilerClient, path string) (map[string]string, error) {

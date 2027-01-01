@@ -55,7 +55,16 @@ func NewEmbeddedIamApiForTest() *EmbeddedIamApiForTest {
 		var syncErr error
 		syncOnce.Do(func() {
 			if e.mockConfig != nil {
-				syncErr = cm.SaveConfiguration(context.Background(), e.mockConfig)
+				// The groups and service accounts that the test has put into the store stay.
+				stored, err := cm.LoadConfiguration(context.Background())
+				if err != nil {
+					syncErr = err
+					return
+				}
+				seed := proto.Clone(e.mockConfig).(*iam_pb.S3ApiConfiguration)
+				seed.Groups = append(seed.Groups, stored.Groups...)
+				seed.ServiceAccounts = append(seed.ServiceAccounts, stored.ServiceAccounts...)
+				syncErr = cm.SaveConfiguration(context.Background(), seed)
 			}
 		})
 		if syncErr != nil {
@@ -768,7 +777,7 @@ func TestEmbeddedIamDeleteOfWhatIsNotThere(t *testing.T) {
 		Groups: []*iam_pb.Group{{Name: "group"}},
 	}
 	document := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:Get*","Resource":"arn:aws:s3:::b/*"}]}`
-	_, iamErr := api.PutUserPolicy(config, url.Values{"UserName": {"with-policy"}, "PolicyName": {"p"}, "PolicyDocument": {document}})
+	_, iamErr := api.PutUserPolicy(config, url.Values{"UserName": {"with-policy"}, "PolicyName": {"p"}, "PolicyDocument": {document}}, func() error { return nil })
 	require.Nil(t, iamErr)
 	_, iamErr = api.PutGroupPolicy(config, url.Values{"GroupName": {"group"}, "PolicyName": {"p"}, "PolicyDocument": {document}})
 	require.Nil(t, iamErr)
@@ -2104,7 +2113,7 @@ func TestEmbeddedIamPutGetUserPolicyRoundTrip(t *testing.T) {
 		"UserName":       []string{"steward"},
 		"PolicyName":     []string{"steward_policy"},
 		"PolicyDocument": []string{policyJSON},
-	})
+	}, func() error { return nil })
 	assert.Nil(t, iamErr)
 
 	// GetUserPolicy should return the exact document
@@ -2168,7 +2177,7 @@ func TestEmbeddedIamGetUserPolicyMissingName(t *testing.T) {
 		"UserName":       []string{"steward"},
 		"PolicyName":     []string{"read"},
 		"PolicyDocument": []string{`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}`},
-	})
+	}, func() error { return nil })
 	require.Nil(t, iamErr)
 
 	_, iamErr = api.GetUserPolicy(s3cfg, url.Values{
@@ -2192,7 +2201,7 @@ func TestEmbeddedIamGetUserPolicyStoreError(t *testing.T) {
 		"UserName":       []string{"steward"},
 		"PolicyName":     []string{"read"},
 		"PolicyDocument": []string{`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}`},
-	})
+	}, func() error { return nil })
 	require.Nil(t, iamErr)
 
 	api.credentialManager = &credential.CredentialManager{Store: &memory.MemoryStore{}}
@@ -2326,8 +2335,8 @@ func TestEmbeddedIamGetActionsFromPolicy(t *testing.T) {
 	policy, err := api.GetPolicyDocument(&policyDoc)
 	assert.NoError(t, err)
 
-	actions, err := api.getActions(&policy)
-	assert.NoError(t, err)
+	actions, complete := api.getActions(&policy)
+	assert.True(t, complete)
 	assert.NotEmpty(t, actions)
 	// Should have Read and Write actions for the bucket
 	// arn:aws:s3:::mybucket/* means all objects in mybucket, represented as "Action:mybucket"
@@ -2354,8 +2363,8 @@ func TestEmbeddedIamGetActionsPrefixScopedResource(t *testing.T) {
 	policy, err := api.GetPolicyDocument(&policyDoc)
 	require.NoError(t, err)
 
-	actions, err := api.getActions(&policy)
-	require.NoError(t, err)
+	actions, complete := api.getActions(&policy)
+	require.True(t, complete)
 	assert.Contains(t, actions, "Read:mcp-upload/mcp/TMS/api_keys/example/*")
 	assert.Contains(t, actions, "Write:mcp-upload/mcp/TMS/api_keys/example/*")
 
@@ -2403,8 +2412,8 @@ func TestEmbeddedIamGetActionsMultipartListing(t *testing.T) {
 			policy, err := api.GetPolicyDocument(&policyDoc)
 			require.NoError(t, err)
 
-			actions, err := api.getActions(&policy)
-			require.NoError(t, err)
+			actions, complete := api.getActions(&policy)
+			require.True(t, complete)
 			require.NotEmpty(t, actions)
 			for _, a := range actions {
 				assert.Equal(t, tc.grant, a,
@@ -2502,8 +2511,8 @@ func TestEmbeddedIamPutUserPolicyAllResourceWildcard(t *testing.T) {
 	policy, err := api.GetPolicyDocument(&policyDoc)
 	require.NoError(t, err)
 
-	actions, err := api.getActions(&policy)
-	require.NoError(t, err, "getActions must accept bare \"*\" resource")
+	actions, complete := api.getActions(&policy)
+	require.True(t, complete, "getActions must accept bare \"*\" resource")
 	assert.Contains(t, actions, ACTION_ADMIN, "s3:* should map to admin action")
 }
 
@@ -2516,8 +2525,8 @@ func TestEmbeddedIamGetActionsColonInResourcePath(t *testing.T) {
 		policy, err := api.GetPolicyDocument(&policyDoc)
 		require.NoError(t, err)
 
-		actions, err := api.getActions(&policy)
-		require.NoError(t, err, path)
+		actions, complete := api.getActions(&policy)
+		require.True(t, complete, path)
 		assert.Equal(t, []string{"Read:" + path}, actions)
 	}
 }
@@ -3283,6 +3292,8 @@ func TestEmbeddedIamRefusesUnusableNames(t *testing.T) {
 	for _, params := range []url.Values{
 		{"Action": {"CreateUser"}, "UserName": {"bad/name"}},
 		{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bad/name"}},
+		{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bob:x"}},
+		{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bob "}},
 		{"Action": {"CreateGroup"}, "GroupName": {".."}},
 		{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "NewGroupName": {"a/b"}},
 	} {
@@ -3341,4 +3352,32 @@ func TestEmbeddedIamPolicyDocumentsSurviveURLDecoding(t *testing.T) {
 			assert.Equal(t, []string{resource}, got.Statement[0].Resource.Strings(), name)
 		}
 	}
+}
+
+func TestEmbeddedIamRenameTakesNoAccountAndNoStaticUser(t *testing.T) {
+	ctx := context.Background()
+	api := NewEmbeddedIamApiForTest()
+	api.mockConfig = &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
+		{Name: "alice"}, {Name: "bob", Account: &iam_pb.Account{Id: "team-account"}},
+	}}
+	api.credentialManager.SetStaticIdentities([]*iam_pb.Identity{{Name: "root", Actions: []string{"Admin"}, IsStatic: true}})
+	api.iam.accounts = map[string]*Account{"team-account": {Id: "team-account", declared: true}}
+
+	rename := func(name, newName string) *iamError {
+		_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"UpdateUser"}, "UserName": {name}, "NewUserName": {newName}}, false, "")
+		return iamErr
+	}
+	for _, newName := range []string{"anonymous", "admin", "team-account"} {
+		iamErr := rename("alice", newName)
+		require.NotNil(t, iamErr, newName)
+		assert.Equal(t, iam.ErrCodeEntityAlreadyExistsException, iamErr.Code, newName)
+	}
+	iamErr := rename("root", "carol")
+	require.NotNil(t, iamErr)
+	assert.Equal(t, iam.ErrCodeUnmodifiableEntityException, iamErr.Code)
+
+	names, err := api.credentialManager.ListUsers(ctx)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"alice", "bob"}, names)
+	assert.Nil(t, rename("alice", "carol"))
 }

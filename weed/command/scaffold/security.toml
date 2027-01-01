@@ -49,6 +49,8 @@ values = "*"
 # - the Filer generates it for the chunk writes it proxies to volume servers,
 #   and weed shell for fs.merge_volumes and fs.distribute_chunks
 # - the Volume server validates the JWT on writing
+# - storing a chunk manifest (?cm=true) needs a JWT looked up for that, as "weed upload" does;
+#   the JWT of an assignment does not allow it
 # the jwt defaults to expire after 10 seconds.
 [jwt.signing]
 key = ""
@@ -228,7 +230,8 @@ allowed_server_wildcard_domain = ""  # .mycompany.com
 # certificate). The probe can check that the port serves and that the server
 # certificate is valid, but any other RPC is refused with PermissionDenied. The
 # names need no place in allowed_commonNames, and a name listed here stays
-# confined even if it is.
+# confined even if it is. So does a certificate whose common name is in a string
+# type that the server cannot decode, e.g. UniversalString.
 health_check_commonNames = ""   # comma-separated, e.g. "blackbox-exporter"
 
 # Volume server gRPC options (server-side)

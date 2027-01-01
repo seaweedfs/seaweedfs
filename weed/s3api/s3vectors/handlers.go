@@ -315,7 +315,7 @@ func (s *Server) handleCreateVectorBucket(w http.ResponseWriter, r *http.Request
 		if bucket != "" {
 			resource = s.vectorBucketArn(bucket)
 		}
-		return s.checkPermission(r, action, principal, s.tables.PrincipalFor(nil), "", resource, s.policyContext(r, bucket, nil, nil, setTags(req.Tags)))
+		return s.checkPermission(r, action, principal, s.tables.PrincipalFor(nil), "", resource, s.policyContext(r, bucket, "", nil, nil, setTags(req.Tags)))
 	}
 	// Tagging names the new bucket, so a grant scoped to it applies.
 	if !allowed("s3vectors:CreateVectorBucket", "") ||
@@ -413,14 +413,14 @@ func (s *Server) handleListVectorBuckets(w http.ResponseWriter, r *http.Request)
 		if !IsVectorBucketFormat(b.Format) {
 			continue
 		}
-		owner, policy, tags, err := s.vectorPolicyView(r.Context(), b.Name)
+		owner, ownerIdentity, policy, tags, err := s.vectorPolicyView(r.Context(), b.Name)
 		if err != nil {
 			// A bucket that vanished mid-list drops out of the page rather
 			// than failing the whole listing.
 			continue
 		}
 		arn := s.vectorBucketArn(b.Name)
-		pctx := s.policyContext(r, b.Name, tags, tags, tagRequest{})
+		pctx := s.policyContext(r, b.Name, ownerIdentity, tags, tags, tagRequest{})
 		if !s.checkPermission(r, "s3vectors:ListVectorBuckets", principal, owner, policy, arn, pctx) &&
 			!s.checkPermission(r, "s3vectors:GetVectorBucket", principal, owner, policy, arn, pctx) {
 			continue
@@ -510,13 +510,15 @@ const vectorPolicyKey = s3tables.ExtendedKeyVectorPolicy
 // 404 the same way the catalog maps a missing resource policy.
 var errNoVectorPolicy = errors.New("vector bucket policy not found")
 
-// validateVectorPolicy rejects a document the evaluator cannot honor: the
-// shared Statement shape has no negated fields, so a rule relying on one would
-// silently lose its exclusion; a condition on a key the vector evaluation does
+// validateVectorPolicy rejects a document the evaluator cannot honor: a
+// negated field is not supported; a condition on a key the vector evaluation does
 // not supply, or with an operator it does not know, never matches; and a rule
 // naming another service is a dead rule the writer believes is enforced. The
 // document must decode into the same typed form the evaluator uses.
 func validateVectorPolicy(raw string) error {
+	if len(raw) > policy_engine.MaxBucketPolicySize {
+		return fmt.Errorf("invalid policy document: %d bytes exceeds the %d byte limit", len(raw), policy_engine.MaxBucketPolicySize)
+	}
 	var typed s3tables.PolicyDocument
 	if err := json.Unmarshal([]byte(raw), &typed); err != nil {
 		return fmt.Errorf("invalid policy document: %w", err)
@@ -551,11 +553,15 @@ func validateVectorPolicy(raw string) error {
 		return fmt.Errorf("invalid policy document: %w", err)
 	}
 	for _, stmt := range typed.Statement {
+		if err := stmt.CheckApplies(); err != nil {
+			return err
+		}
 		if stmt.SplitCondition() {
 			return fmt.Errorf("invalid policy document: a statement's Condition must be under one key")
 		}
 		for operator, keys := range stmt.Condition {
-			if _, err := policy_engine.GetConditionEvaluator(operator); err != nil {
+			base, _ := policy_engine.CutIfExists(operator)
+			if _, err := policy_engine.GetConditionEvaluator(base); err != nil {
 				return fmt.Errorf("invalid policy document: condition operator %q is not supported", operator)
 			}
 			if len(keys) == 0 {
@@ -566,7 +572,7 @@ func validateVectorPolicy(raw string) error {
 					return fmt.Errorf("invalid policy document: condition key %q is not supported in a vector bucket policy", key)
 				}
 				if !s3tables.ConditionValue(operator, value) {
-					return fmt.Errorf("invalid policy document: condition %s on %q needs values %s can read (a number for Numeric*, an RFC 3339 time for Date*, true or false for Bool and Null, an IP or CIDR for IpAddress)", operator, key, operator)
+					return fmt.Errorf("invalid policy document: condition %s on %q needs values %s can read (a number for Numeric*, an ISO 8601 date or the seconds since 1970 for Date*, true or false for Bool and Null, an IP or CIDR for IpAddress)", operator, key, operator)
 				}
 			}
 		}
@@ -578,6 +584,9 @@ func validateVectorPolicy(raw string) error {
 		for _, resource := range statementActions(stmt.Resource) {
 			if service := arnService(resource); service != "" && service != "s3vectors" {
 				return fmt.Errorf("invalid policy document: resource %q is not enforceable in a vector bucket policy", resource)
+			}
+			if err := policy_engine.CheckResource(resource); err != nil {
+				return fmt.Errorf("invalid policy document: %w", err)
 			}
 		}
 	}
@@ -822,8 +831,8 @@ func setTags(tags map[string]string) tagRequest {
 // policyContext is the catalog's evaluation context plus the tag condition
 // keys: aws:ResourceTag reads the target's tags and s3vectors:VectorBucketTag
 // the bucket's.
-func (s *Server) policyContext(r *http.Request, bucket string, bucketTags, resourceTags map[string]string, req tagRequest) *s3tables.PolicyContext {
-	pctx := s.tables.PolicyContext(r, bucket)
+func (s *Server) policyContext(r *http.Request, bucket, ownerIdentity string, bucketTags, resourceTags map[string]string, req tagRequest) *s3tables.PolicyContext {
+	pctx := s.tables.PolicyContext(r, bucket, ownerIdentity)
 	pctx.TableBucketTags = bucketTags
 	pctx.ResourceTags = resourceTags
 	pctx.RequestTags = req.tags
@@ -833,7 +842,7 @@ func (s *Server) policyContext(r *http.Request, bucket string, bucketTags, resou
 
 // vectorPolicyView resolves a bucket's owner, stored s3vectors policy and
 // tags in one filer lookup — the per-bucket check the vector listing runs.
-func (s *Server) vectorPolicyView(ctx context.Context, bucket string) (owner, policy string, tags map[string]string, err error) {
+func (s *Server) vectorPolicyView(ctx context.Context, bucket string) (owner, ownerIdentity, policy string, tags map[string]string, err error) {
 	dir, name := splitEntryPath(s3tables.GetTableBucketPath(bucket))
 	err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
@@ -850,51 +859,28 @@ func (s *Server) vectorPolicyView(ctx context.Context, bucket string) (owner, po
 			_ = json.Unmarshal(raw, &meta)
 		}
 		owner = meta.OwnerAccountID
+		ownerIdentity = s3tables.BucketOwnerIdentity(resp.Entry.Extended)
 		policy = vectorPolicyFromExt(resp.Entry.Extended)
 		tags, err = tagsFromExt(resp.Entry.Extended)
 		return err
 	})
-	return owner, policy, tags, err
+	return owner, ownerIdentity, policy, tags, err
 }
 
 // mutateVectorPolicy applies a change to the bucket's vector-policy
-// attribute under the entry's extended-attribute compare-and-swap, retrying
-// a racing writer the way the catalog's own policy updates do.
+// attribute, on the entry as it is when the change is stored.
 func (s *Server) mutateVectorPolicy(ctx context.Context, bucket string, mutate func(ext map[string][]byte) error) error {
 	dir, name := splitEntryPath(s3tables.GetTableBucketPath(bucket))
-	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		for attempt := 0; attempt < 3; attempt++ {
-			resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-				Directory: dir,
-				Name:      name,
-			})
-			if err != nil {
-				return err
-			}
-			entry := resp.Entry
-			// Assert the vector policy key stays absent too, so a concurrent
-			// policy write trips the compare-and-swap instead of being
-			// silently reverted by the whole-entry update.
-			expected := s3tables.SnapshotExtended(entry.Extended, vectorPolicyKey)
-			if entry.Extended == nil {
-				entry.Extended = make(map[string][]byte)
-			}
-			if err := mutate(entry.Extended); err != nil {
-				return err
-			}
-			if _, err := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
-				Directory:        dir,
-				Entry:            entry,
-				ExpectedExtended: expected,
-			}); err == nil {
-				return nil
-			} else if status.Code(err) != codes.FailedPrecondition {
-				return err
-			}
-		}
+	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		return filer_pb.MutateEntry(ctx, client, dir, name, func(entry *filer_pb.Entry) error {
+			return mutate(entry.Extended)
+		})
+	})
+	if status.Code(err) == codes.FailedPrecondition {
 		return &s3tables.S3TablesError{Type: s3tables.ErrCodeConflict,
 			Message: "vector bucket policy changed concurrently, retry the request"}
-	})
+	}
+	return err
 }
 
 // IsVectorBucketFormat reports whether a table bucket of this format is a
@@ -933,7 +919,7 @@ func (s *Server) checkVectorPolicyDoc(r *http.Request, action, bucket string, re
 	}
 	principal := s.tables.PrincipalFor(r)
 	if !s.checkPermission(r, action, principal, record.OwnerAccountID,
-		vectorPolicyFromExt(ext), s.vectorBucketArn(bucket), s.policyContext(r, bucket, tags, tags, tagRequest{})) {
+		vectorPolicyFromExt(ext), s.vectorBucketArn(bucket), s.policyContext(r, bucket, s3tables.BucketOwnerIdentity(ext), tags, tags, tagRequest{})) {
 		return errVectorDenied
 	}
 	authorizeRequest(r, bucket, "")
@@ -982,7 +968,7 @@ func (s *Server) authorizeVectorPolicy(ctx context.Context, r *http.Request, act
 	}
 	principal := s.tables.PrincipalFor(r)
 	if !s.checkPermission(r, action, principal, record.OwnerAccountID, policy, resourceARN,
-		s.policyContext(r, bucket, bucketTags, resourceTags, req)) {
+		s.policyContext(r, bucket, s3tables.BucketOwnerIdentity(ext), bucketTags, resourceTags, req)) {
 		return nil, "", &s3tables.S3TablesError{Type: s3tables.ErrCodeAccessDenied, Message: "access denied"}
 	}
 	if !isVectorBucket(record) {
@@ -1713,9 +1699,16 @@ func (s *Server) handleListVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:ListVectors", arns.bucket, arns.index); err != nil {
+	readsVectors := req.ReturnData || req.ReturnMetadata
+	if _, err := s.authorizeVector(r.Context(), limitAfterLaterCheck(r, readsVectors), "s3vectors:ListVectors", arns.bucket, arns.index); err != nil {
 		catalogErr(w, err)
 		return
+	}
+	if readsVectors {
+		if _, err := s.authorizeVector(r.Context(), r, "s3vectors:GetVectors", arns.bucket, arns.index); err != nil {
+			catalogErr(w, err)
+			return
+		}
 	}
 	if _, err := s.indexRecord(r.Context(), arns.bucket, arns.index); err != nil {
 		catalogErr(w, err)

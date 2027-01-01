@@ -51,6 +51,9 @@ type tierDownloadCluster struct {
 	// markFails applies the readonly mark, then fails as a lost master notification does
 	markFails  map[pb.ServerAddress]bool
 	mountFails map[pb.ServerAddress]bool
+	garbage    map[pb.ServerAddress]float64
+	// leftDat refuses a download for a .dat file beside the remote-backed volume
+	leftDat map[pb.ServerAddress]bool
 }
 
 type tierDownloadTestServer struct {
@@ -72,7 +75,7 @@ func (s *tierDownloadTestServer) VolumeTierMoveDatFromRemote(req *volume_server_
 	c := s.cluster
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.replicas[s.addr] != tierReplicaRemote {
+	if c.replicas[s.addr] != tierReplicaRemote || c.leftDat[s.addr] {
 		return fmt.Errorf("volume %d is already on local disk", req.VolumeId)
 	}
 	if !c.objectExists {
@@ -84,6 +87,17 @@ func (s *tierDownloadTestServer) VolumeTierMoveDatFromRemote(req *volume_server_
 		c.deleteObjectLocked(s.addr)
 	}
 	return nil
+}
+
+func (s *tierDownloadTestServer) ReadVolumeFileStatus(_ context.Context, req *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
+	c := s.cluster
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	info := &volume_server_pb.VolumeInfo{}
+	if c.replicas[s.addr] == tierReplicaRemote {
+		info.Files = []*volume_server_pb.RemoteFile{{BackendType: "s3", BackendId: "default", Key: "key"}}
+	}
+	return &volume_server_pb.ReadVolumeFileStatusResponse{VolumeId: req.VolumeId, VolumeInfo: info}, nil
 }
 
 func (s *tierDownloadTestServer) VolumeUnmount(context.Context, *volume_server_pb.VolumeUnmountRequest) (*volume_server_pb.VolumeUnmountResponse, error) {
@@ -127,6 +141,10 @@ func (s *tierDownloadTestServer) VolumeMarkWritable(context.Context, *volume_ser
 	c.frozen[s.addr] = false
 	c.writable[s.addr] = true
 	return &volume_server_pb.VolumeMarkWritableResponse{}, nil
+}
+
+func (s *tierDownloadTestServer) VacuumVolumeCheck(context.Context, *volume_server_pb.VacuumVolumeCheckRequest) (*volume_server_pb.VacuumVolumeCheckResponse, error) {
+	return &volume_server_pb.VacuumVolumeCheckResponse{GarbageRatio: s.cluster.garbage[s.addr]}, nil
 }
 
 func (s *tierDownloadTestServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, _ volume_server_pb.VolumeServer_VolumeCopyServer) error {
@@ -180,6 +198,7 @@ func newTierDownloadCluster(t *testing.T, states ...string) *tierDownloadCluster
 		staleTwin:    make(map[pb.ServerAddress]bool),
 		markFails:    make(map[pb.ServerAddress]bool),
 		mountFails:   make(map[pb.ServerAddress]bool),
+		leftDat:      make(map[pb.ServerAddress]bool),
 	}
 	for _, state := range states {
 		lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -490,5 +509,19 @@ func TestRemountVolumeDoesNotLeaveItUnmountedSilently(t *testing.T) {
 	}
 	if err := remount(&remountTestServer{mountErr: errors.New("disk error")}); err == nil || !strings.Contains(err.Error(), "volume.mount") {
 		t.Errorf("mount failed: want the recovery command, got %v", err)
+	}
+}
+
+func TestTierDownloadKeepsRemoteObjectWhenServerTakesLeftDatForTheVolume(t *testing.T) {
+	c := newTierDownloadCluster(t, tierReplicaRemote, tierReplicaRemote)
+	c.leftDat[c.servers[0]] = true
+	if err := c.run(t); err == nil || !strings.Contains(err.Error(), "still reads the remote object") {
+		t.Errorf("want an error for the replica that was not downloaded, got %v", err)
+	}
+	if !c.objectExists {
+		t.Errorf("remote object deleted while no replica is local")
+	}
+	if len(c.replicas) != 2 {
+		t.Errorf("a replica was deleted: %v", c.replicas)
 	}
 }

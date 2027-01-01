@@ -33,6 +33,9 @@ type contentPublication struct {
 	// overlayAppends, or may be the same as those that others store. What they have
 	// stored since has to be compared before anything goes over it.
 	overlaid bool
+	// appends: a periodic flush of a handle whose records the filer is to append.
+	// It does not merge them over those of another client: see errFilerAppends.
+	appends bool
 }
 
 // fileGrowth is the size a truncate or fallocate grew a handle's file to, cut

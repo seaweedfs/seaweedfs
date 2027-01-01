@@ -15,6 +15,8 @@ import (
 	"strings"
 
 	"github.com/klauspost/compress/s2"
+
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 const (
@@ -40,6 +42,35 @@ var zipSpoolMemoryLimit int64 = 32 << 20 // 32 MiB
 // ErrZipTooLarge marks a spool failure caused by the archive exceeding the
 // caller's size limit, so handlers can answer 4xx instead of 5xx.
 var ErrZipTooLarge = errors.New("zip archive too large")
+
+// ZipSpoolCharge is how much memory the spool of an archive of the declared
+// length takes, or may take when the length is unknown (negative).
+func ZipSpoolCharge(declared int64) int64 {
+	return min(util.CountedUploadSize(declared, zipSpoolMemoryLimit), zipSpoolMemoryLimit)
+}
+
+// ZipExtractUploadCharge is util.GatewayUploadCharge for an archive that is
+// extracted: its spool, and the chunk buffers of the member being written. A
+// member inflates to more than the client sent, so it takes at least one chunk.
+func ZipExtractUploadCharge(declared, chunk, limit int64) int64 {
+	charge := ZipSpoolCharge(declared) + max(util.GatewayUploadCharge(declared, chunk, 0), chunk)
+	if limit > 0 {
+		charge = min(charge, max(limit/2, 1))
+	}
+	return charge
+}
+
+// WithZipMemberCharge leaves the members of a spooled archive of size bytes the
+// part of the recorded upload charge that the spool does not hold. A temp file
+// holds none of it. Only the spooled size tells: the body can be longer than the
+// archive.
+func WithZipMemberCharge(ctx context.Context, size int64) context.Context {
+	charged, ok := util.UploadCharge(ctx)
+	if !ok || size > zipSpoolMemoryLimit {
+		return ctx
+	}
+	return util.WithUploadCharge(ctx, charged-size)
+}
 
 // SpoolZipReader buffers r into a seekable source for zip.NewReader: memory for
 // small archives, a temp file otherwise. At most maxArchiveBytes are buffered;

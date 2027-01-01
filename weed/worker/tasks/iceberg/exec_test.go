@@ -46,8 +46,10 @@ type fakeFilerServer struct {
 	beforeDelete func(*fakeFilerServer, *filer_pb.DeleteEntryRequest)
 	// runs before a create applies, without the lock, so it can change entries
 	beforeCreate func(*fakeFilerServer, *filer_pb.CreateEntryRequest)
-	// applies the next update but answers with an error, as a lost reply does
+	// applies the next update but answers with an error, as a lost reply does,
+	// and so does the lookup after it, which would find the update applied
 	loseUpdateReply bool
+	loseLookupReply bool
 
 	// Set by enableAssign to serve AssignVolume against a fake volume server.
 	assignVolumeServer string
@@ -107,7 +109,12 @@ func (f *fakeFilerServer) listDir(dir string) []*filer_pb.Entry {
 func (f *fakeFilerServer) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	beforeLookup := f.beforeLookup
+	lost := f.loseLookupReply
+	f.loseLookupReply = false
 	f.mu.Unlock()
+	if lost {
+		return nil, status.Error(codes.Unavailable, "reply lost")
+	}
 	if beforeLookup != nil {
 		beforeLookup(f, req)
 	}
@@ -205,6 +212,7 @@ func (f *fakeFilerServer) UpdateEntry(_ context.Context, req *filer_pb.UpdateEnt
 	dirEntries[req.Entry.Name] = req.Entry
 	if f.loseUpdateReply {
 		f.loseUpdateReply = false
+		f.loseLookupReply = true
 		return nil, status.Error(codes.Unavailable, "connection reset after the update applied")
 	}
 	return &filer_pb.UpdateEntryResponse{}, nil
@@ -3126,7 +3134,8 @@ func populateTableWithDeleteFilesAndSortOrder(
 	// Write data files
 	var dataManifestEntries []iceberg.ManifestEntry
 	for _, df := range dataFiles {
-		data := writeTestParquetFile(t, fs, dataDir, df.Name, df.Rows)
+		filerPath := path.Join(dataDir, df.Name)
+		data := writeTestParquetFile(t, fs, path.Dir(filerPath), path.Base(filerPath), df.Rows)
 		dfb, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData, setup.fileRef("data", df.Name), iceberg.ParquetFile, map[int]any{}, nil, nil, int64(len(df.Rows)), int64(len(data)))
 		if err != nil {
 			t.Fatalf("build data file %s: %v", df.Name, err)
@@ -3176,8 +3185,9 @@ func populateTableWithDeleteFilesAndSortOrder(
 			if err := w.Close(); err != nil {
 				t.Fatalf("close pos delete: %v", err)
 			}
-			fs.putEntry(dataDir, pdf.Name, &filer_pb.Entry{
-				Name: pdf.Name, Content: buf.Bytes(),
+			filerPath := path.Join(dataDir, pdf.Name)
+			fs.putEntry(path.Dir(filerPath), path.Base(filerPath), &filer_pb.Entry{
+				Name: path.Base(filerPath), Content: buf.Bytes(),
 				Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix(), FileSize: uint64(buf.Len())},
 			})
 			dfb, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentPosDeletes, setup.fileRef("data", pdf.Name), iceberg.ParquetFile, map[int]any{}, nil, nil, int64(len(pdf.Rows)), int64(buf.Len()))
@@ -3216,8 +3226,9 @@ func populateTableWithDeleteFilesAndSortOrder(
 			if err := w.Close(); err != nil {
 				t.Fatalf("close eq delete: %v", err)
 			}
-			fs.putEntry(dataDir, edf.Name, &filer_pb.Entry{
-				Name: edf.Name, Content: buf.Bytes(),
+			filerPath := path.Join(dataDir, edf.Name)
+			fs.putEntry(path.Dir(filerPath), path.Base(filerPath), &filer_pb.Entry{
+				Name: path.Base(filerPath), Content: buf.Bytes(),
 				Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix(), FileSize: uint64(buf.Len())},
 			})
 			dfb, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentEqDeletes, setup.fileRef("data", edf.Name), iceberg.ParquetFile, map[int]any{}, nil, nil, int64(len(edf.Rows)), int64(buf.Len()))

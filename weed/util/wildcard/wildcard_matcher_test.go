@@ -1,8 +1,11 @@
 package wildcard
 
 import (
+	"math/rand"
 	"regexp"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestMatchesWildcard(t *testing.T) {
@@ -245,7 +248,8 @@ func TestMatchesExpandedWildcard(t *testing.T) {
 		{"home/${q}/*", "home/alice/x", false, false},
 		{"home/${q}/*", "home/?lice/x", false, true},
 		{"home/${user}*", "home/anyone", false, true},
-		{"home/${unset}/*", "home/${unset}/x", false, true},
+		{"home/${unset}/*", "home/${unset}/x", false, false},
+		{"*${unset}", "home/${unset}", false, false},
 		{"home/${unset}/*", "home/alice/x", false, false},
 		{"Home/${mixed}/?", "home/al*/x", true, true},
 		{"Home/${mixed}/?", "home/alice/x", true, false},
@@ -254,6 +258,113 @@ func TestMatchesExpandedWildcard(t *testing.T) {
 	for _, tt := range tests {
 		if got := MatchesExpandedWildcard(tt.pattern, vars, expand, tt.str, tt.ignoreCase); got != tt.want {
 			t.Errorf("MatchesExpandedWildcard(%q, %q, ignoreCase=%v) = %v, want %v", tt.pattern, tt.str, tt.ignoreCase, got, tt.want)
+		}
+	}
+}
+
+// matchesBacktracking tries the rest of the pattern at every offset.
+func matchesBacktracking(pattern string, literal []bool, str string) bool {
+	if pattern == "" {
+		return str == ""
+	}
+	if isWildcardAt([]byte(pattern), literal, 0, '*') {
+		for i := 0; i <= len(str); i++ {
+			if matchesBacktracking(pattern[1:], literal[1:], str[i:]) {
+				return true
+			}
+		}
+		return false
+	}
+	return str != "" && (isWildcardAt([]byte(pattern), literal, 0, '?') || pattern[0] == str[0]) &&
+		matchesBacktracking(pattern[1:], literal[1:], str[1:])
+}
+
+func TestMatchWildcardStringAgreesWithBacktracking(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	text := func(alphabet string, maxLen int) string {
+		b := make([]byte, rng.Intn(maxLen+1))
+		for i := range b {
+			b[i] = alphabet[rng.Intn(len(alphabet))]
+		}
+		return string(b)
+	}
+	matches := 0
+	for range 300000 {
+		pattern, str := text("aaabb**?", 9), text("aaaabb*?", 12)
+		literal := make([]bool, len(pattern))
+		for i := range literal {
+			literal[i] = rng.Intn(4) == 0
+		}
+		want := matchesBacktracking(pattern, literal, str)
+		if got := matchWildcardString(pattern, literal, str); got != want {
+			t.Fatalf("pattern %q, literal %v, str %q: %v, want %v", pattern, literal, str, got, want)
+		}
+		if want {
+			matches++
+		}
+	}
+	if matches < 10000 {
+		t.Errorf("only %d of the cases match", matches)
+	}
+}
+
+// A request supplies both the value and, through a variable, most of the pattern.
+func TestMatchesExpandedWildcardCostIsLinear(t *testing.T) {
+	const n = 400000
+	vars := regexp.MustCompile(`\$\{([^}]+)\}`)
+	as := strings.Repeat("a", n)
+	start := time.Now()
+	for _, pattern := range []string{"*${v}", "*${v}*", "*?${v}*", "*${v}?${v}*", "*a?${v}*b"} {
+		if MatchesExpandedWildcard(pattern, vars, func(string) string { return as[:n/3] + "b" }, as, false) {
+			t.Errorf("%s matches", pattern)
+		}
+	}
+	// The expanded text would take 20 GB.
+	if MatchesExpandedWildcard(strings.Repeat("${v}", 50000), vars, func(string) string { return as }, as, false) {
+		t.Error("a longer text matches")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("took %v", elapsed)
+	}
+}
+
+// A '?' stands for one character, whatever its number of bytes.
+func TestQuestionMarkMatchesOneCharacter(t *testing.T) {
+	vars := regexp.MustCompile(`\$\{([^}]+)\}`)
+	for _, tt := range []struct {
+		pattern, str string
+		want         bool
+	}{
+		{"b/?.txt", "b/\u00e9.txt", true},
+		{"b/?.txt", "b/\u65e5.txt", true},
+		{"b/?.txt", "b/\U0001f600.txt", true},
+		{"b/??.txt", "b/\u00e9.txt", false},
+		{"b/?.txt", "b/e\u0301.txt", false}, // two characters
+		{"b/?.txt", "b/\n.txt", true},
+		{"b/?.txt", "b/\xff.txt", true},
+		{"b/?.txt", "b/\xff\xfe.txt", false},
+		{"b/?\u00e9*", "b/\u65e5\u00e9x", true},
+		{"*/?\u00e9?*", "\u00e9/\u00e9\u00e9/\u65e5\u00e9x", true},
+		{"b/?\ufffd", "b/\u00e9\xff", false},
+		{"b/?${v}", "b/\u00e9?", true}, // ${v} has the value ?
+		{"b/?${v}", "b/\u00e9\u00e9", false},
+		{"b/*\u00e9", "b/\u00e9", true},
+	} {
+		regex, err := CompileWildcardPattern(tt.pattern)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(tt.pattern, "$") {
+			if got := MatchesExpandedWildcard(tt.pattern, vars, func(string) string { return "?" }, tt.str, false); got != tt.want {
+				t.Errorf("%q on %q: got %v", tt.pattern, tt.str, got)
+			}
+			continue
+		}
+		if got := MatchesWildcard(tt.pattern, tt.str); got != tt.want {
+			t.Errorf("%q on %q: got %v", tt.pattern, tt.str, got)
+		}
+		if got := regex.MatchString(tt.str); got != tt.want && !strings.Contains(tt.pattern, "\ufffd") {
+			t.Errorf("as a regular expression, %q on %q: got %v", tt.pattern, tt.str, got)
 		}
 	}
 }

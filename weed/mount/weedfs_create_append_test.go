@@ -67,6 +67,16 @@ func flushNewLog(wfs *WFS, fh *FileHandle) fuse.Status {
 // end, and that the handle holds that and has nothing left to publish.
 func wantAppendedTo(t *testing.T, fh *FileHandle, fake *appendFiler, peer *filer_pb.Entry, size int) {
 	t.Helper()
+	wantBehind(t, fh, fake, peer, size)
+	if fh.dirtyMetadata.Load() {
+		t.Fatal("the handle is still dirty: a later flush would append again")
+	}
+}
+
+// wantBehind is wantAppendedTo without a look at whether the handle is dirty: a periodic
+// flush leaves it so.
+func wantBehind(t *testing.T, fh *FileHandle, fake *appendFiler, peer *filer_pb.Entry, size int) {
+	t.Helper()
 	stored, end := fake.entry(), filer.FileSize(peer)
 	if n := len(peer.Chunks); len(stored.GetChunks()) < n || !sameChunkIds(peer, &filer_pb.Entry{Chunks: stored.Chunks[:n]}) {
 		t.Fatalf("stored %v, want the other client's %v first", stored, peer.Chunks)
@@ -85,9 +95,6 @@ func wantAppendedTo(t *testing.T, fh *FileHandle, fake *appendFiler, peer *filer
 	}
 	if held := fh.GetEntry().GetEntry(); !sameChunkIds(held, stored) || held.Attributes.FileSize != end || held.Attributes.Inode != peer.Attributes.Inode {
 		t.Fatalf("the handle holds %v, the filer %v", held, stored)
-	}
-	if fh.dirtyMetadata.Load() {
-		t.Fatal("the handle is still dirty: a later flush would append again")
 	}
 }
 
@@ -471,6 +478,45 @@ func TestAppendToANewFileWithoutAnAnswer(t *testing.T) {
 	wantAppendedTo(t, fh, fake, peer, len(ownRecord))
 	if creates := fake.creates.Load(); creates != 1 {
 		t.Fatalf("%d creates, want one", creates)
+	}
+}
+
+// As above, and the periodic flush comes before the next one. The handle has the records where
+// the kernel put them, from the start of the file, and the filer appends them: once.
+func TestPeriodicFlushOfRecordsKeptForANewFile(t *testing.T) {
+	pause := appendResendPause
+	appendResendPause = time.Millisecond
+	t.Cleanup(func() { appendResendPause = pause })
+	for name, filer := range map[string]*resendFiler{
+		"the filer has them": {dropReplies: appendResendAttempts},
+		"it does not":        {refuse: appendResendAttempts, refused: status.Error(codes.Unavailable, "connection reset")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			fake := attachAppendFiler(t, wfs)
+			fake.capabilities = append(fake.capabilities, filer_pb.CapabilityAppendResend)
+			filer.appendFiler = fake
+			startFakeFiler(t, wfs, filer)
+			wfs.option.VolumeServerAccess = "direct"
+			peer := peerLog(nil)
+			fake.stored = proto.Clone(peer).(*filer_pb.Entry)
+			fh := openNewLog(t, wfs, newLogFlags, ownRecord)
+			if code := flushNewLog(wfs, fh); code != fuse.EIO {
+				t.Fatalf("flush = %v, want EIO", code)
+			}
+			if err := wfs.flushFileMetadata(fh); err != nil {
+				t.Fatal(err)
+			}
+			wantBehind(t, fh, fake, peer, len(ownRecord))
+			writeAtEnd(t, wfs, fh, newLogFlags, laterRecord)
+			if err := wfs.flushFileMetadata(fh); err != nil {
+				t.Fatal(err)
+			}
+			if code := flushNewLog(wfs, fh); code != fuse.OK {
+				t.Fatalf("the next flush = %v, want OK", code)
+			}
+			wantAppendedTo(t, fh, fake, peer, len(ownRecord)+len(laterRecord))
+		})
 	}
 }
 

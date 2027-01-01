@@ -110,7 +110,12 @@ func (iam *IdentityAccessManagement) isReqAuthenticatedV2(r *http.Request) (*Ide
 	if errCode != s3err.ErrNone {
 		return identity, errCode
 	}
-	return identity, bindSignedPayload(r, unsignedPayload)
+	// V2 signs this hash and Content-MD5 whenever they are sent.
+	hashedPayload := payloadHashHeader(r)
+	if hashedPayload == unsignedPayload && r.Header.Get("Content-Md5") == "" {
+		s3_constants.RecordUnsignedBody(r.Context())
+	}
+	return identity, bindSignedPayload(r, hashedPayload)
 }
 
 // doesPolicySignatureV2Match verifies a SigV2 POST policy signature. It signs
@@ -320,6 +325,9 @@ func holdsSignedKeyV2(value string) bool {
 // prefixed, as signature V2 signs it.
 func (iam *IdentityAccessManagement) encodedResourceV2(r *http.Request) (string, s3err.ErrorCode) {
 	bucket, ok := bucketFromVirtualHost(r.Host, iam.domain)
+	if ok != isVirtualHostRoute(r) {
+		return "", s3err.ErrAccessDenied
+	}
 	if !ok {
 		return r.URL.EscapedPath(), s3err.ErrNone
 	}
@@ -429,11 +437,11 @@ func getStringToSignV2(method string, encodedResource, encodedQuery string, head
 
 	if expires != "" {
 		stringToSign += expires + "\n"
+	} else if headers.Get("x-amz-date") != "" {
+		// Signed among the x-amz-* headers. Date is not signed then.
+		stringToSign += "\n"
 	} else {
 		stringToSign += headers.Get("Date") + "\n"
-		if v := headers.Get("x-amz-date"); v != "" {
-			stringToSign = strings.Replace(stringToSign, headers.Get("Date")+"\n", "\n", -1)
-		}
 	}
 	stringToSign += canonicalHeaders
 	stringToSign += canonicalizedResourceV2(encodedResource, encodedQuery)

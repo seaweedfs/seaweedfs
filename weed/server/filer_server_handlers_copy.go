@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -19,9 +20,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -209,9 +210,11 @@ func (fs *FilerServer) checkCopyDestination(ctx context.Context, dstPath util.Fu
 		if !overwrite {
 			return nil, http.StatusConflict, fmt.Errorf("destination file %s already exists", dstPath)
 		}
-		if fs.filer.FilerConf.WormEnforced(string(dstPath), dstEntry.WORMEnforcedAtTsNs) {
-			return nil, http.StatusForbidden, fmt.Errorf("cannot copy over write-once entry '%s': %s", dstPath, constants.ErrMsgOperationNotPermitted)
-		}
+	}
+	if err = fs.checkNotWriteOnce(ctx, dstPath, false); errors.Is(err, ErrWormEnforced) {
+		return nil, http.StatusForbidden, fmt.Errorf("cannot copy over write-once entry '%s': %w", dstPath, err)
+	} else if err != nil {
+		return nil, http.StatusInternalServerError, err
 	}
 	if err = validateCopyDestinationPreconditions(preconditions, dstEntry); err != nil {
 		return nil, http.StatusPreconditionFailed, err
@@ -237,7 +240,10 @@ func (fs *FilerServer) commitCopiedEntry(ctx context.Context, newEntry, readDstE
 func (fs *FilerServer) tryCommitCopiedEntry(ctx context.Context, newEntry, readDstEntry *filer.Entry, overwrite, dataOnly bool, preconditions copyRequestPreconditions, ttlSeconds int32) (code int, stored bool, err error) {
 	// The path is not resolved again: the lock covers the request's path, and
 	// the check refuses a destination that became a directory since.
-	unlock, _, err := fs.lockEntryWrite("copy", newEntry.FullPath)
+	unlock, _, err := fs.lockEntryCreate(ctx, "copy", newEntry.FullPath)
+	if errors.Is(err, filer_pb.ErrBucketDeleted) {
+		return http.StatusNotFound, false, err
+	}
 	if err != nil {
 		return http.StatusServiceUnavailable, false, err
 	}
@@ -249,12 +255,30 @@ func (fs *FilerServer) tryCommitCopiedEntry(ctx context.Context, newEntry, readD
 	if err != nil {
 		return code, false, err
 	}
+	if readDstEntry != nil && dstEntry == nil {
+		// Its bucket can be gone too, without a wait for the lock above.
+		if err = fs.checkBucketStillThere(ctx, newEntry.FullPath); errors.Is(err, filer_pb.ErrBucketDeleted) {
+			return http.StatusNotFound, false, err
+		} else if err != nil {
+			return http.StatusServiceUnavailable, false, err
+		}
+	}
 	if dataOnly && dstEntry != nil {
 		preserveDestinationMetadataForDataCopy(dstEntry, newEntry)
+		if err = checkScopeHardLinkWrite(ctx, dstEntry, newEntry.ToProtoEntry()); err != nil {
+			return http.StatusForbidden, false, err
+		}
 	} else if dataOnly && readDstEntry != nil {
 		// A data-only copy fills the file it read. A rename took that file away
 		// with its directory: a new file here would be one nobody has open.
 		return http.StatusPreconditionFailed, false, fmt.Errorf("destination entry disappeared")
+	}
+	if isPathScoped(ctx) && dstEntry != nil {
+		newEntry.Extended = maps.Clone(newEntry.Extended)
+		maps.DeleteFunc(newEntry.Extended, func(key string, _ []byte) bool { return s3_constants.IsGatewayAttribute(key) })
+		if err = fs.keepGatewayAttributes(ctx, dstEntry, newEntry); err != nil {
+			return http.StatusForbidden, false, err
+		}
 	}
 	// Chunks placed with a TTL would expire under a remote pointer the
 	// destination gained since, which keeps the entry from expiring with them.
@@ -269,7 +293,11 @@ func (fs *FilerServer) tryCommitCopiedEntry(ctx context.Context, newEntry, readD
 
 	// Pass o_excl = !overwrite so the default copy refuses to replace an
 	// existing destination, while overwrite=true updates the pre-created target.
-	if _, err = fs.createEntryOverLinkable(ctx, unlockPath, newEntry, dstEntry, !overwrite, false, fs.filer.MaxFilenameLength); err != nil {
+	if unlocked, err := fs.createEntryOverLinkable(ctx, unlockPath, newEntry, dstEntry, !overwrite, false, fs.filer.MaxFilenameLength); err != nil {
+		if errors.Is(err, filer_pb.ErrBucketDeleted) {
+			// refused here, nothing was stored; an earlier try at the owner can have
+			return http.StatusNotFound, unlocked, err
+		}
 		if filer_pb.IsLockUnsettled(err) {
 			return http.StatusServiceUnavailable, true, err
 		}

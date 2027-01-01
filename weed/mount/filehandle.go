@@ -3,6 +3,7 @@ package mount
 import (
 	"bytes"
 	"crypto/sha256"
+	"maps"
 	"os"
 	"slices"
 	"sync"
@@ -30,8 +31,10 @@ type FileHandle struct {
 	counter int64
 	fhs     map[FileHandleId]bool // live fh values, one per open; guarded by fhMap's lock
 	holds   map[FileHandleId]bool // those of fhs that are the mount's own, see hold
-	joining atomic.Uint32         // odd while joinCreatedFile settles which file this is
-	entry   *LockedEntry
+	// appendLost: the O_APPEND opens not told yet that an append gave bytes up; guarded by fhMap's lock
+	appendLost map[FileHandleId]bool
+	joining    atomic.Uint32 // odd while joinCreatedFile settles which file this is
+	entry      *LockedEntry
 	// Nested handle lock order: wfs.fhLockTable[fh.fh] -> entryLock ->
 	// LockedEntry.RWMutex. Paths may use a subset, but must never acquire an
 	// earlier lock while holding a later one. Release in reverse order.
@@ -514,6 +517,11 @@ func (fh *FileHandle) mergePeerContent(peer, base *filer_pb.Entry) bool {
 	}
 	own := local
 	placed := fh.appendKept != nil && withoutPlacedOwnChunks(peer, base, local, &own)
+	if placed {
+		// A failed flush can have sent these chunks too: own not having them
+		// does not mean that the handle has cut or replaced them since.
+		mark.sent = mark.sent.without(local.GetChunks())
+	}
 	merged, ok := fh.wfs.mergeOwnContent(peer, base, own, own, mark)
 	ok = ok && mergeKeepsBuffered(merged, local)
 	if ok {
@@ -616,6 +624,20 @@ type bareSend struct {
 type sentChunks struct {
 	sync.Mutex
 	ids map[string]bool
+}
+
+// without is a copy of s that lacks the files of chunks.
+func (s *sentChunks) without(chunks []*filer_pb.FileChunk) *sentChunks {
+	if s == nil {
+		return nil
+	}
+	s.Lock()
+	ids := maps.Clone(s.ids)
+	s.Unlock()
+	for _, c := range chunks {
+		delete(ids, contentFileIdKey(c))
+	}
+	return &sentChunks{ids: ids}
 }
 
 // maxFailedFolds bounds the folds of failed flushes a handle keeps over one

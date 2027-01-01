@@ -10,8 +10,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
 // icebergVendedCredentialsProvider names the origin recorded on sessions the
@@ -93,8 +96,9 @@ func (s3a *S3ApiServer) WithTrustConditions(next http.Handler) http.Handler {
 // VendTableCredentials mints credentials that can read exactly one table's
 // prefix, and write it too unless readOnly, for a caller the Iceberg catalog
 // has already authenticated and authorized. Returns nil when no role is
-// configured, or when the caller's own credential expires sooner than the
-// shortest session this vend may get, which leaves the catalog telling the client to
+// configured, when no policy can be limited to the location, or when the
+// caller's own credential expires sooner than the shortest session this vend
+// may get, which leaves the catalog telling the client to
 // keep using its own credentials. The session never outlives the caller's
 // credential.
 //
@@ -105,6 +109,9 @@ func (s3a *S3ApiServer) WithTrustConditions(next http.Handler) http.Handler {
 // in the session token, binding the session to it: the session ends when the
 // key is deleted or deactivated, or its identity removed or disabled
 // (validateSTSSessionToken).
+//
+// The session is bound to the table or view ctx names (s3tables.WithVendedRecord)
+// in the same way: it ends when that one is dropped.
 //
 // requestedSeconds > 0 asks for a shorter session than configured
 // (icebergVendDuration); it never lengthens one. 0 keeps the configured one.
@@ -126,6 +133,17 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 
 	policy, err := tablePrefixSessionPolicy(bucket, prefix, readOnly)
 	if err != nil {
+		glog.Warningf("no table credentials: %v", err)
+		return nil, nil
+	}
+
+	record, ok := s3tables.VendedRecordFromContext(ctx)
+	if !ok || record.Bucket != bucket {
+		return nil, fmt.Errorf("no table to vend credentials for in s3://%s/%s", bucket, prefix)
+	}
+	record.Prefix = prefix
+	boundRecord, err := json.Marshal(record)
+	if err != nil {
 		return nil, err
 	}
 
@@ -137,6 +155,11 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 		ProviderName:      icebergVendedCredentialsProvider,
 		Policy:            &policy,
 		SourceAccessKeyId: accessKey,
+		BoundResource:     string(boundRecord),
+	}
+	// The name of a session or an OIDC token is not what policies know its user by.
+	if identity, _ := s3_constants.IdentityFromContext(ctx).(*Identity); identity != nil {
+		request.UserName, request.ParentUser = identity.policyUser()
 	}
 	// Bind the session to the caller's key when the caller authenticated with a
 	// stored identity's key — a marker its verifier records, so a caller that
@@ -173,7 +196,7 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 		}
 	}
 
-	resp, err := stsService.AssumeRoleForPrincipal(ctx, request)
+	resp, err := s3a.iam.iamManager().AssumeRoleForPrincipal(ctx, request)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +219,7 @@ func (s3a *S3ApiServer) stsService() *sts.STSService {
 	return s3a.iam.stsService()
 }
 
-func (iam *IdentityAccessManagement) stsService() *sts.STSService {
+func (iam *IdentityAccessManagement) iamManager() *integration.IAMManager {
 	if iam.iamIntegration == nil {
 		return nil
 	}
@@ -204,7 +227,11 @@ func (iam *IdentityAccessManagement) stsService() *sts.STSService {
 	if !ok {
 		return nil
 	}
-	manager := provider.GetIAMManager()
+	return provider.GetIAMManager()
+}
+
+func (iam *IdentityAccessManagement) stsService() *sts.STSService {
+	manager := iam.iamManager()
 	if manager == nil {
 		return nil
 	}
@@ -223,11 +250,12 @@ func (iam *IdentityAccessManagement) stsSigningKey() []byte {
 // the write verbs: the catalog vends no more authority than the caller holds.
 func tablePrefixSessionPolicy(bucket, prefix string, readOnly bool) (string, error) {
 	prefix = strings.Trim(prefix, "/")
-	// A resource pattern is matched with wildcards, so a location carrying one
-	// would widen the session to sibling tables. Refuse rather than escape it:
-	// nothing SeaweedFS generates contains these.
-	if strings.ContainsAny(bucket, "*?") || strings.ContainsAny(prefix, "*?") {
-		return "", fmt.Errorf("refusing to scope credentials to a location with wildcards: s3://%s/%s", bucket, prefix)
+	// A resource pattern is matched with wildcards and policy variables, so a
+	// location carrying one would widen the session to sibling tables. Refuse
+	// rather than escape it: nothing SeaweedFS generates contains these.
+	location := bucket + "/" + prefix
+	if strings.ContainsAny(location, "*?") || strings.Contains(location, "${") {
+		return "", fmt.Errorf("refusing to scope credentials to a location with wildcards or policy variables: s3://%s", location)
 	}
 	// Without a prefix there is nothing to scope to, and the session would carry
 	// read and write over every table in the bucket. A table registered at the

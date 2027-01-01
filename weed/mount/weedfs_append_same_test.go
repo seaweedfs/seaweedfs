@@ -520,8 +520,8 @@ func TestPeriodicFlushesByTurns(t *testing.T) {
 }
 
 // Two machines log to one file. A periodic flush of one of them that finds the other's lines
-// behind what it had published goes over none of them: its own go behind them with the next
-// fsync. That they are not the same is found once.
+// behind what it had published goes over none of them: the filer puts its own behind them. That
+// they are not the same is found once.
 func TestPeriodicFlushOfALog(t *testing.T) {
 	const first = "first\n"
 	logged := func(who string, round, size int) string {
@@ -540,18 +540,18 @@ func TestPeriodicFlushOfALog(t *testing.T) {
 			s.put(t, 0, first, 0, true)
 			m := s.mount(t)
 			p := m.mustOpen()
-			want, own := first, ""
+			want := first
 			for round := range 3 {
 				theirs, ours := logged("peer", round, tt.size), logged("own", round, tt.size)
 				s.put(t, len(want), theirs, 0, false)
 				p.writes(ours)
-				want, own = want+theirs, own+ours
+				want += theirs + ours
 				if err := p.handle().dirtyPages.FlushData(); err != nil {
 					t.Fatal(err)
 				}
 				creates, lookups := s.count("create"), s.count("lookup")
-				if err := m.flushFileMetadata(p.handle()); err == nil {
-					t.Fatal("the periodic flush went over the other's lines")
+				if err := m.flushFileMetadata(p.handle()); err != nil {
+					t.Fatal(err)
 				}
 				creates, lookups = s.count("create")-creates, s.count("lookup")-lookups
 				if got, err := s.content(); err != nil || got != want {
@@ -562,7 +562,7 @@ func TestPeriodicFlushOfALog(t *testing.T) {
 				}
 			}
 			p.mustFsync()
-			p.wants(want + own)
+			p.wants(want)
 			if left := s.orphans(); len(left) > 0 {
 				t.Errorf("the chunks %v are left", left)
 			}

@@ -23,6 +23,30 @@ func TestDefaultUpsertQueryUsesOnDuplicateKey(t *testing.T) {
 	}
 }
 
+// A configured upsert changes no row of another directory either.
+func TestResolveUpsertQuery(t *testing.T) {
+	const insert = "INSERT INTO `%s` (`dirhash`,`name`,`directory`,`meta`) VALUES (?,?,?,?) "
+	for query, want := range map[string]string{
+		"": DefaultUpsertQuery,
+		insert + "ON DUPLICATE KEY UPDATE `meta` = VALUES(`meta`)": insert +
+			"ON DUPLICATE KEY UPDATE `meta` = IF(`%[1]s`.`directory` = VALUES(`directory`), VALUES(`meta`), `%[1]s`.`meta`)",
+		insert + "AS `new` ON DUPLICATE KEY UPDATE `meta` = `new`.`meta`, updated = NOW(6);": insert +
+			"AS `new` ON DUPLICATE KEY UPDATE `meta` = IF(`%[1]s`.`directory` = `new`.`directory`, `new`.`meta`, `%[1]s`.`meta`), updated = IF(`%[1]s`.`directory` = `new`.`directory`, NOW(6), `%[1]s`.updated)",
+		insert + "ON DUPLICATE KEY UPDATE `meta` = VALUES(`meta`), updated = DEFAULT":                                                    DefaultUpsertQuery,
+		insert + "ON DUPLICATE KEY UPDATE `meta` = `new`.`meta`":                                                                         DefaultUpsertQuery,
+		"INSERT INTO `%s` (dirhash,name,directory,meta) SELECT ?,?,?,? FROM (SELECT 1) AS t ON DUPLICATE KEY UPDATE meta = VALUES(meta)": DefaultUpsertQuery,
+		insert + "ON DUPLICATE KEY UPDATE `meta` = COALESCE(VALUES(`meta`), `meta`)":                                                     DefaultUpsertQuery,
+		"REPLACE INTO `%s` (`dirhash`,`name`,`directory`,`meta`) VALUES (?,?,?,?)":                                                       DefaultUpsertQuery,
+	} {
+		if got := ResolveUpsertQuery(query, true); got != want {
+			t.Errorf("ResolveUpsertQuery(%q) =\n%s, want\n%s", query, got, want)
+		}
+		if got := ResolveUpsertQuery(query, false); got != "" {
+			t.Errorf("ResolveUpsertQuery(%q) without upserts = %q", query, got)
+		}
+	}
+}
+
 func TestDefaultCreateTableQueryRendersValidSql(t *testing.T) {
 	gen := &SqlGenMysql{CreateTableSqlTemplate: DefaultCreateTableQuery}
 	got := gen.GetSqlCreateTable("filemeta")

@@ -468,7 +468,7 @@ async function deleteBucket() {
     }
 
     try {
-        const response = await fetch(basePath(`/api/s3/buckets/${bucketToDelete}`), {
+        const response = await fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucketToDelete)}`), {
             method: 'DELETE'
         });
 
@@ -790,7 +790,7 @@ function confirmDeleteCollection(button) {
 // Delete collection
 async function deleteCollection(collectionName) {
     try {
-        const response = await fetch(basePath(`/api/collections/${collectionName}`), {
+        const response = await fetch(basePath(`/api/collections/${encodeURIComponent(collectionName)}`), {
             method: 'DELETE',
             headers: {
                 'Content-Type': 'application/json',
@@ -1320,26 +1320,6 @@ async function viewFile(filePath) {
     }
 }
 
-// Show file properties
-async function showProperties(filePath) {
-    try {
-        const response = await fetch(basePath(`/api/files/properties?path=${encodeURIComponent(filePath)}`));
-
-        if (!response.ok) {
-            const error = await response.json();
-            showAlert(`Failed to get file properties: ${error.error || 'Unknown error'}`, 'error');
-            return;
-        }
-
-        const properties = await response.json();
-        showPropertiesModal(properties);
-
-    } catch (error) {
-        console.error('Properties error:', error);
-        showAlert('Failed to get file properties', 'error');
-    }
-}
-
 // Confirm delete file/folder
 function confirmDelete(filePath) {
     if (typeof window.showDeleteConfirm === 'function') {
@@ -1682,7 +1662,7 @@ async function handleUpdateQuota(event) {
 
     const form = event.target;
     const formData = new FormData(form);
-    const bucketName = document.getElementById('quotaBucketName').value;
+    const bucketName = form.dataset.bucketName;
 
     const quotaData = {
         quota_enabled: formData.get('quota_enabled') === 'on',
@@ -1691,7 +1671,7 @@ async function handleUpdateQuota(event) {
     };
 
     try {
-        const response = await fetch(basePath(`/api/s3/buckets/${bucketName}/quota`), {
+        const response = await fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucketName)}/quota`), {
             method: 'PUT',
             headers: {
                 'Content-Type': 'application/json',
@@ -1876,172 +1856,6 @@ function getLanguageFromMime(mime, filename) {
         case 'cfg': case 'conf': case 'ini': case 'properties': return 'ini';
         default: return 'text';
     }
-}
-
-// Show properties modal
-function showPropertiesModal(properties) {
-    // Create modal HTML
-    const modalHtml = `
-        <div class="modal fade" id="propertiesModal" tabindex="-1" aria-labelledby="propertiesModalLabel" aria-hidden="true">
-            <div class="modal-dialog modal-lg">
-                <div class="modal-content">
-                    <div class="modal-header">
-                        <h5 class="modal-title" id="propertiesModalLabel">
-                            <i class="bi bi-info me-2"></i>Properties: ${properties.name}
-                        </h5>
-                        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-                    </div>
-                    <div class="modal-body">
-                        ${createPropertiesContent(properties)}
-                    </div>
-                    <div class="modal-footer">
-                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
-                    </div>
-                </div>
-            </div>
-        </div>
-    `;
-
-    // Remove existing modal if any
-    const existingModal = document.getElementById('propertiesModal');
-    if (existingModal) {
-        existingModal.remove();
-    }
-
-    // Add modal to DOM
-    document.body.insertAdjacentHTML('beforeend', modalHtml);
-
-    // Show modal
-    const modal = new bootstrap.Modal(document.getElementById('propertiesModal'));
-    modal.show();
-
-    // Clean up when modal is hidden
-    document.getElementById('propertiesModal').addEventListener('hidden.bs.modal', function () {
-        this.remove();
-    });
-}
-
-// Create properties content
-function createPropertiesContent(properties) {
-    let html = `
-        <div class="row">
-            <div class="col-md-6">
-                <h6 class="text-primary"><i class="bi bi-file-earmark me-1"></i>Basic Information</h6>
-                <table class="table table-sm">
-                    <tr><td><strong>Name:</strong></td><td>${properties.name}</td></tr>
-                    <tr><td><strong>Full Path:</strong></td><td><code>${properties.full_path}</code></td></tr>
-                    <tr><td><strong>Type:</strong></td><td>${properties.is_directory ? 'Directory' : 'File'}</td></tr>
-    `;
-
-    if (!properties.is_directory) {
-        html += `
-                    <tr><td><strong>Size:</strong></td><td>${properties.size_formatted || formatBytes(properties.size || 0)}</td></tr>
-                    <tr><td><strong>MIME Type:</strong></td><td>${properties.mime_type || 'Unknown'}</td></tr>
-        `;
-    }
-
-    html += `
-                </table>
-            </div>
-            <div class="col-md-6">
-                <h6 class="text-primary"><i class="bi bi-clock me-1"></i>Timestamps</h6>
-                <table class="table table-sm">
-    `;
-
-    if (properties.modified_time) {
-        html += `<tr><td><strong>Modified:</strong></td><td>${properties.modified_time}</td></tr>`;
-    }
-    if (properties.created_time) {
-        html += `<tr><td><strong>Created:</strong></td><td>${properties.created_time}</td></tr>`;
-    }
-
-    html += `
-                </table>
-                
-                <h6 class="text-primary"><i class="bi bi-shield me-1"></i>Permissions</h6>
-                <table class="table table-sm">
-                    <tr><td><strong>Mode:</strong></td><td><code>${properties.file_mode_formatted || properties.file_mode}</code></td></tr>
-                    <tr><td><strong>UID:</strong></td><td>${properties.uid || 'N/A'}</td></tr>
-                    <tr><td><strong>GID:</strong></td><td>${properties.gid || 'N/A'}</td></tr>
-                </table>
-            </div>
-        </div>
-    `;
-
-    // Add TTL information if available
-    if (properties.ttl_seconds && properties.ttl_seconds > 0) {
-        html += `
-            <div class="row mt-3">
-                <div class="col-12">
-                    <h6 class="text-primary"><i class="bi bi-hourglass-split me-1"></i>TTL (Time To Live)</h6>
-                    <table class="table table-sm">
-                        <tr><td><strong>TTL:</strong></td><td>${properties.ttl_formatted || properties.ttl_seconds + ' seconds'}</td></tr>
-                    </table>
-                </div>
-            </div>
-        `;
-    }
-
-    // Add chunk information if available
-    if (properties.chunks && properties.chunks.length > 0) {
-        html += `
-            <div class="row mt-3">
-                <div class="col-12">
-                    <h6 class="text-primary"><i class="bi bi-puzzle me-1"></i>Chunks (${properties.chunk_count})</h6>
-                    <div class="table-responsive" style="max-height: 200px; overflow-y: auto;">
-                        <table class="table table-sm">
-                            <thead>
-                                <tr>
-                                    <th>File ID</th>
-                                    <th>Offset</th>
-                                    <th>Size</th>
-                                    <th>ETag</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-        `;
-
-        properties.chunks.forEach(chunk => {
-            html += `
-                                <tr>
-                                    <td><code class="small">${chunk.file_id}</code></td>
-                                    <td>${formatBytes(chunk.offset)}</td>
-                                    <td>${formatBytes(chunk.size)}</td>
-                                    <td><code class="small">${chunk.e_tag || 'N/A'}</code></td>
-                                </tr>
-            `;
-        });
-
-        html += `
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            </div>
-        `;
-    }
-
-    // Add extended attributes if available
-    if (properties.extended && Object.keys(properties.extended).length > 0) {
-        html += `
-            <div class="row mt-3">
-                <div class="col-12">
-                    <h6 class="text-primary"><i class="bi bi-tags me-1"></i>Extended Attributes</h6>
-                    <table class="table table-sm">
-        `;
-
-        Object.entries(properties.extended).forEach(([key, value]) => {
-            html += `<tr><td><strong>${key}:</strong></td><td>${value}</td></tr>`;
-        });
-
-        html += `
-                    </table>
-                </div>
-            </div>
-        `;
-    }
-
-    return html;
 }
 
 // Utility function to escape HTML

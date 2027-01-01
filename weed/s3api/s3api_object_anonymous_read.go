@@ -10,9 +10,11 @@ import (
 
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 )
 
 type anonymousObjectReadContextKey struct{}
@@ -31,8 +33,12 @@ func isRawObjectRead(r *http.Request, action Action, bucket, object string) bool
 		(r.Method != http.MethodGet && r.Method != http.MethodHead) || isSOSAPIObject(strings.TrimPrefix(object, "/")) {
 		return false
 	}
+	// Only GET has a route for ?uploads; a HEAD reads the object.
+	if r.Method == http.MethodGet && r.URL.Query().Has("uploads") {
+		return false
+	}
 	resolved := ResolveS3Action(r, string(action), bucket, object)
-	return !r.URL.Query().Has("uploads") && (resolved == s3_constants.S3_ACTION_GET_OBJECT || resolved == s3_constants.S3_ACTION_GET_OBJECT_VERSION)
+	return resolved == s3_constants.S3_ACTION_GET_OBJECT || resolved == s3_constants.S3_ACTION_GET_OBJECT_VERSION
 }
 
 // deferAnonymousObjectRead only grants entry-dependent authorization to raw
@@ -99,6 +105,27 @@ func (s3a *S3ApiServer) hasVersionFileShape(object string) bool {
 	return strings.HasSuffix(path.Dir(key), s3_constants.VersionsFolder) && strings.HasPrefix(path.Base(key), s3a.getVersionFileName(""))
 }
 
+// hasVersionFileName reports whether a version of another key can have object as its
+// path: it is named after a generated id, or after the null delete marker.
+func (s3a *S3ApiServer) hasVersionFileName(object string) bool {
+	marker := map[string][]byte{s3_constants.ExtDeleteMarkerKey: []byte("true")}
+	return s3a.hasVersionFileShape(object) && s3lifecycle.VersionIDOfFile(path.Base(object), marker) != ""
+}
+
+// markNotVersion gives an object whose key has the name of another key's version the
+// id of an object stored without versioning. Without an id the name would count once
+// versioning is enabled (see s3lifecycle.VersionIDOfFile).
+func (s3a *S3ApiServer) markNotVersion(object string, entry *filer_pb.Entry) {
+	if len(entry.Extended[s3_constants.ExtVersionIdKey]) > 0 || !s3a.hasVersionFileShape(object) ||
+		s3lifecycle.VersionIDOfFile(path.Base(object), entry.Extended) == "" {
+		return
+	}
+	if entry.Extended == nil {
+		entry.Extended = make(map[string][]byte)
+	}
+	entry.Extended[s3_constants.ExtVersionIdKey] = []byte("null")
+}
+
 // authorizeAnonymousObjectRead evaluates policies and ACLs against the same
 // entry used for the response, including conditional and versioned reads.
 // Explicit policy denies take precedence over every public-access grant.
@@ -123,8 +150,8 @@ func (s3a *S3ApiServer) authorizeAnonymousObjectRead(r *http.Request, bucket, ob
 	if code != s3err.ErrNone {
 		return code
 	}
-	if s3a.iam.isActionExplicitlyDeniedByApplicablePolicies(r, identity, s3_constants.ACTION_READ, bucket, object) {
-		return s3err.ErrAccessDenied
+	if errCode := s3a.iam.explicitDenyByApplicablePolicies(r, identity, s3_constants.ACTION_READ, bucket, object); errCode != s3err.ErrNone {
+		return errCode
 	}
 	if policyAllowed {
 		return s3err.ErrNone
@@ -162,6 +189,9 @@ func (s3a *S3ApiServer) authorizeAnonymousObjectRead(r *http.Request, bucket, ob
 // which keys exist in the bucket: bucket listing via policy or identity, or a
 // public-read bucket. Anything else masks the miss as AccessDenied.
 func (s3a *S3ApiServer) authorizeAnonymousBucketList(r *http.Request, bucket string) s3err.ErrorCode {
+	if errCode := s3a.iam.loadBucketPolicy(bucket); errCode != s3err.ErrNone {
+		return errCode
+	}
 	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
 	object := s3_constants.NormalizeObjectKey(mux.Vars(r)["object"])
 	// The caller's query parameters would otherwise retarget these checks
@@ -196,9 +226,11 @@ func (s3a *S3ApiServer) authorizeAnonymousBucketList(r *http.Request, bucket str
 		}
 		policyAllowed = allowed
 	}
-	if s3a.iam.isActionExplicitlyDeniedByApplicablePolicies(listReq, identity, s3_constants.ACTION_LIST, bucket, "") ||
-		s3a.iam.isActionExplicitlyDeniedByApplicablePolicies(readReq, identity, s3_constants.ACTION_READ, bucket, object) {
-		return s3err.ErrAccessDenied
+	if errCode := s3a.iam.explicitDenyByApplicablePolicies(listReq, identity, s3_constants.ACTION_LIST, bucket, ""); errCode != s3err.ErrNone {
+		return errCode
+	}
+	if errCode := s3a.iam.explicitDenyByApplicablePolicies(readReq, identity, s3_constants.ACTION_READ, bucket, object); errCode != s3err.ErrNone {
+		return errCode
 	}
 	if policyAllowed {
 		return s3err.ErrNone
@@ -214,15 +246,22 @@ func (s3a *S3ApiServer) authorizeAnonymousBucketList(r *http.Request, bucket str
 	return s3err.ErrAccessDenied
 }
 
-// writeAnonymousAwareNotFound keeps missing-bucket and missing-key misses
-// indistinguishable from denied reads for anonymous callers: a 404 only
-// reaches the wire when the bucket is anonymously listable. The denial is
+// writeAnonymousAwareNotFound keeps missing-bucket and missing-key misses, and
+// a versionId the bucket cannot have, indistinguishable from denied reads for
+// anonymous callers: the code only reaches the wire when the caller may list
+// the bucket or read the key whatever its entry holds. The denial is
 // refined like Auth's, so a malformed bucket name answers InvalidBucketName.
 func (s3a *S3ApiServer) writeAnonymousAwareNotFound(w http.ResponseWriter, r *http.Request, bucket string, code s3err.ErrorCode) {
-	if isAnonymousObjectRead(r) && s3a.authorizeAnonymousBucketList(r, bucket) != s3err.ErrNone {
-		identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
-		s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, s3err.ErrAccessDenied))
-		return
+	if isAnonymousObjectRead(r) {
+		switch s3a.authorizeAnonymousBucketList(r, bucket) {
+		case s3err.ErrNone:
+		case s3err.ErrInternalError:
+			// As for a key that exists, when the policy cannot be read.
+			code = s3err.ErrInternalError
+		default:
+			identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
+			code = s3a.iam.refineDenialForBucketName(r, identity, s3err.ErrAccessDenied)
+		}
 	}
 	s3err.WriteErrorResponse(w, r, code)
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
@@ -529,8 +530,7 @@ func TestProxyReqToTargetServerMarksALocallyMountedVolumeNotLocalOnly(t *testing
 // server that the master lists then. A 404 for the file itself is the answer.
 func TestProxiedReadFollowsTheVolume(t *testing.T) {
 	const volumeID = "849300109"
-	down := newProxyTestHTTPServer(t, http.NotFoundHandler())
-	down.Close()
+	down := fmt.Sprintf("http://127.0.0.1:%d", refusedPort)
 	asked := make(map[string]int)
 	peer := func(name string, code int, notLocal bool) string {
 		server := newProxyTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -554,14 +554,14 @@ func TestProxiedReadFollowsTheVolume(t *testing.T) {
 		body           string
 		notLocal       string
 	}{
-		{name: "a replica is down", cached: []string{down.URL, holder}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
+		{name: "a replica is down", cached: []string{down, holder}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
 		{name: "a replica has moved", cached: []string{moved, holder}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
 		{name: "the volume has moved", cached: []string{moved}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
-		{name: "the server is down, the volume is elsewhere", cached: []string{down.URL}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
+		{name: "the server is down, the volume is elsewhere", cached: []string{down}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
 		{name: "the file has the header", cached: []string{marked}, listed: []string{moved}, status: http.StatusOK, body: "marked", notLocal: "true"},
 		{name: "the file does not exist", cached: []string{empty}, listed: []string{holder}, status: http.StatusNotFound, body: "empty"},
 		{name: "the listed server answers a marked 404", cached: []string{moved}, listed: []string{moved}, status: http.StatusNotFound, notLocal: "true"},
-		{name: "every server is down", cached: []string{down.URL}, listed: []string{down.URL}, status: http.StatusInternalServerError},
+		{name: "every server is down", cached: []string{down}, listed: []string{down}, status: http.StatusInternalServerError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			locations := func(urls []string) (list []*master_pb.Location) {
@@ -887,4 +887,41 @@ func TestGetOrHeadHandlerLocal404Headers(t *testing.T) {
 			t.Errorf("a local-mode server not holding the volume: X-Volume-Not-Local = %q, want %q", got, "true")
 		}
 	})
+}
+
+// Data that expands past what the server holds in memory is refused, and a
+// client that takes gzip gets it as it is stored.
+func TestReadOfDataThatExpandsTooMuch(t *testing.T) {
+	vs := newUploadLimitVolumeServer(0, 0, 0)
+	vs.store = newTraversalTestStore(t.TempDir())
+	t.Cleanup(vs.store.Close)
+	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+	require.NoError(t, err)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+
+	member, err := util.GzipData(make([]byte, 64<<20))
+	require.NoError(t, err)
+	data := bytes.Repeat(member, 33)
+	for i, manifest := range []bool{false, true} {
+		fid := needle.NewFileId(1, uint64(i+1), 1)
+		n := &needle.Needle{Id: fid.Key, Cookie: fid.Cookie, Data: data, Checksum: needle.NewCRC(data)}
+		n.SetIsCompressed()
+		if manifest {
+			n.SetIsChunkManifest()
+		}
+		isUnchanged, err := vs.store.WriteVolumeNeedle(1, n, true, false)
+		require.NoError(t, err)
+		require.False(t, isUnchanged)
+
+		r := httptest.NewRequest(http.MethodGet, "/"+fid.String(), nil)
+		w := httptest.NewRecorder()
+		vs.GetOrHeadHandler(w, r)
+		require.Equal(t, http.StatusRequestEntityTooLarge, w.Code, "manifest %v", manifest)
+
+		r.Header.Set("Accept-Encoding", "gzip")
+		w = httptest.NewRecorder()
+		vs.GetOrHeadHandler(w, r)
+		require.Equal(t, http.StatusOK, w.Code, "manifest %v", manifest)
+		require.True(t, bytes.Equal(data, w.Body.Bytes()), "manifest %v", manifest)
+	}
 }

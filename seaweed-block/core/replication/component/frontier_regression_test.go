@@ -37,7 +37,7 @@ import (
 // INV-REPL-CATCHUP-FRONTIER-MONOTONIC-UNDER-OVER-SCAN.
 func TestComponent_CatchupFromBelowReplicaLSN_NoFrontierRegression(t *testing.T) {
 	component.RunMatrix(t, func(t *testing.T, c *component.Cluster) {
-		c.WithReplicas(1).WithApplyGate().Start()
+		c.WithReplicas(1).WithApplyGate().WithPrimaryStorageWrap(retainWAL).Start()
 
 		// Stage 1: prime replica with LBAs 0..4 at LSNs 1..5.
 		// (Applied through the gate's live lane — bypasses catch-up
@@ -100,7 +100,7 @@ func TestComponent_CatchupFromBelowReplicaLSN_NoFrontierRegression(t *testing.T)
 // level should mean walHead stabilizes, never regresses.
 func TestComponent_RepeatedReshipping_FrontierStable(t *testing.T) {
 	component.RunMatrix(t, func(t *testing.T, c *component.Cluster) {
-		c.WithReplicas(1).Start()
+		c.WithReplicas(1).WithPrimaryStorageWrap(retainWAL).Start()
 		c.PrimaryWriteN(5)
 		c.PrimarySync()
 

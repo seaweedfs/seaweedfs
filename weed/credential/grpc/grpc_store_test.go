@@ -12,6 +12,7 @@ import (
 	_ "github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
 	"google.golang.org/grpc"
@@ -192,4 +193,53 @@ func TestIamGrpcStore_ServiceAccountNotFound(t *testing.T) {
 	if err := store.DeleteServiceAccount(ctx, "sa:alice:missing"); !errors.Is(err, credential.ErrServiceAccountNotFound) {
 		t.Fatalf("DeleteServiceAccount of a missing account: got %v, want ErrServiceAccountNotFound", err)
 	}
+}
+
+func TestIamGrpcStore_CreatePolicyKeepsTheOneThatIsStored(t *testing.T) {
+	cm, err := credential.NewCredentialManager(credential.StoreTypeMemory, nil, "")
+	if err != nil {
+		t.Fatalf("NewCredentialManager: %v", err)
+	}
+	defer cm.Shutdown()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	grpcSrv := grpc.NewServer()
+	iam_pb.RegisterSeaweedIdentityAccessManagementServer(grpcSrv, weed_server.NewIamGrpcServer(cm, security.NewGuard(nil, "", 0, "", 0, "", "")))
+	go func() { _ = grpcSrv.Serve(lis) }()
+	t.Cleanup(grpcSrv.Stop)
+	serverAddr := pb.ServerAddress(fmt.Sprintf("127.0.0.1:0.%d", lis.Addr().(*net.TCPAddr).Port))
+	store := &IamGrpcStore{}
+	store.SetFilerAddressFunc(func() pb.ServerAddress { return serverAddr }, grpc.WithTransportCredentials(insecure.NewCredentials()))
+
+	ctx := context.Background()
+	document := func(action string) policy_engine.PolicyDocument {
+		return policy_engine.PolicyDocument{Version: "2012-10-17", Statement: []policy_engine.PolicyStatement{{
+			Effect:   policy_engine.PolicyEffectAllow,
+			Action:   policy_engine.NewStringOrStringSlice(action),
+			Resource: policy_engine.NewStringOrStringSlicePtr("arn:aws:s3:::*"),
+		}}}
+	}
+	expectAction := func(want string) {
+		t.Helper()
+		stored, err := store.GetPolicy(ctx, "p")
+		if err != nil || stored == nil {
+			t.Fatalf("GetPolicy: %v, %v", stored, err)
+		}
+		if got := stored.Statement[0].Action.Strings(); len(got) != 1 || got[0] != want {
+			t.Fatalf("stored action = %v, want %s", got, want)
+		}
+	}
+	if err := store.CreatePolicy(ctx, "p", document("s3:GetObject")); err != nil {
+		t.Fatalf("CreatePolicy: %v", err)
+	}
+	if err := store.CreatePolicy(ctx, "p", document("s3:PutObject")); !errors.Is(err, credential.ErrPolicyAlreadyExists) {
+		t.Fatalf("CreatePolicy of a name that exists: %v", err)
+	}
+	expectAction("s3:GetObject")
+	if err := store.UpdatePolicy(ctx, "p", document("s3:PutObject")); err != nil {
+		t.Fatalf("UpdatePolicy: %v", err)
+	}
+	expectAction("s3:PutObject")
 }

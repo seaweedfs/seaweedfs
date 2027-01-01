@@ -30,15 +30,13 @@ func TestAttachRemoteDatFileKeepsACommittedVifEntry(t *testing.T) {
 	v, err := NewVolume(dir, dir, "", 86, NeedleMapInMemory, &super_block.ReplicaPlacement{}, ttl, 0, needle.GetCurrentVersion(), 0, 0)
 	require.NoError(t, err)
 	defer v.Close()
-	// Advance the last write past the timestamp saved at volume creation.
-	lastWrite := uint64(time.Now().Unix())
 	for i := 1; i <= 5; i++ {
-		n := newRandomNeedle(uint64(i))
-		lastWrite++
-		n.LastModified = lastWrite
-		_, _, _, err := v.writeNeedle2(n, true, false, false)
+		_, _, _, err := v.writeNeedle2(newRandomNeedle(uint64(i)), true, false, false)
 		require.NoError(t, err)
 	}
+	// Advance the last write past the timestamp saved at volume creation.
+	lastWrite := uint64(time.Now().Unix()) + 5
+	v.lastModifiedTsSeconds = lastWrite
 	wantExpiry := lastWrite + ttl.ToSeconds()
 	require.NotEqual(t, wantExpiry, v.GetVolumeInfo().ExpireAtSec)
 	diskFile, ok := v.DataBackend.(*backend.DiskFile)
@@ -160,12 +158,11 @@ func TestAttachRemoteDatFileFailedSaveKeepsExpiry(t *testing.T) {
 	v, err := NewVolume(dir, dir, "", 87, NeedleMapInMemory, &super_block.ReplicaPlacement{}, ttl, 0, needle.GetCurrentVersion(), 0, 0)
 	require.NoError(t, err)
 	defer v.Close()
-	n := newRandomNeedle(1)
-	n.LastModified = uint64(time.Now().Unix()) + 1
-	_, _, _, err = v.writeNeedle2(n, true, false, false)
+	_, _, _, err = v.writeNeedle2(newRandomNeedle(1), true, false, false)
 	require.NoError(t, err)
+	v.lastModifiedTsSeconds = uint64(time.Now().Unix()) + 1
 	before := v.GetVolumeInfo().ExpireAtSec
-	require.NotEqual(t, n.LastModified+ttl.ToSeconds(), before)
+	require.NotEqual(t, v.ExpireAtSec(), before)
 
 	disk := v.DataBackend.(*backend.DiskFile)
 	_, size, err := b.CopyFile(disk.File, nil, 0)

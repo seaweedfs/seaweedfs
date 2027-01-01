@@ -51,11 +51,13 @@ func vaultHost(vaultURL string) string {
 // is rejected: the client addresses only its own vault, so dropping the host
 // would silently encrypt under this vault's same-named key. A URL for this
 // vault that does not name a key under /keys/ is rejected too: passing the URL
-// on as a key name would only surface as a confusing vault-side 404.
+// on as a key name would only surface as a confusing vault-side 404. The client
+// puts the name and the version into the path of its request, so each has to be
+// one segment.
 func (p *AzureKMSProvider) splitKeyID(keyID string) (string, string, error) {
 	parsed, err := url.Parse(keyID)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return keyID, "", nil
+		return keyID, "", seaweedkms.CheckKeyName(keyID)
 	}
 	if host := vaultHost(p.vaultURL); host != "" && vaultHost(keyID) != host {
 		return "", "", fmt.Errorf("key ID %q names vault %q, but this provider is configured for %q", keyID, parsed.Host, host)
@@ -65,10 +67,10 @@ func (p *AzureKMSProvider) splitKeyID(keyID string) (string, string, error) {
 		return "", "", fmt.Errorf("key ID %q is a Key Vault URL but does not name a key", keyID)
 	}
 	if len(parts) == 2 {
-		return parts[1], "", nil
+		return parts[1], "", seaweedkms.CheckKeyName(parts[1])
 	}
 	if len(parts) == 3 {
-		return parts[1], parts[2], nil
+		return parts[1], parts[2], errors.Join(seaweedkms.CheckKeyName(parts[1]), seaweedkms.CheckKeyName(parts[2]))
 	}
 	return "", "", fmt.Errorf("key ID %q has too many path segments for a key URL", keyID)
 }

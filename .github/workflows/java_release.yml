@@ -49,6 +49,7 @@ jobs:
         with:
           # Full history so the version-bump commit can rebase onto a moved master.
           fetch-depth: 0
+          persist-credentials: false
 
       # An explicit input wins; otherwise fall back to the current SeaweedFS
       # version (MAJOR.MINOR) from constants.go, matching its %d.%02d formatting.
@@ -101,6 +102,8 @@ jobs:
         if: ${{ !inputs.dry_run }}
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
+          # The default token cannot push to master when it requires a pull request.
+          PUSH_TOKEN: ${{ secrets.RELEASE_PAT || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           if git diff --quiet; then
@@ -110,10 +113,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add other/java/client/pom.xml other/java/hdfs3/pom.xml
-          git commit -m "java ${VERSION}"
+          git commit -m "java ${VERSION}" -m "[skip ci]"
+          PUSH_URL="https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           # Rebase and retry so a concurrent push to master doesn't lose the bump.
           for attempt in 1 2 3 4 5; do
-            if git push origin HEAD:master; then
+            if git push "$PUSH_URL" HEAD:master; then
               exit 0
             fi
             echo "push rejected (attempt ${attempt}); rebasing onto latest master"

@@ -97,6 +97,8 @@ message Forgotten {
 message OpenFh {
     uint64 fh = 1;
     bool append = 2;
+    // the next close or fsync is to report that an append gave bytes up
+    bool append_lost = 3;
 }
 
 message BaseMark {
