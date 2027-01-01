@@ -1670,7 +1670,7 @@ func (e *EmbeddedIamApi) recomputeActions(ctx context.Context, userName, deleted
 
 // inlinePolicyErrCode is the code for an inline policy that was not stored.
 func inlinePolicyErrCode(err error) string {
-	if errors.Is(err, credential.ErrPolicyNotKept) {
+	if errors.Is(err, credential.ErrPolicyNotKept) || errors.Is(err, credential.ErrGroupPolicyNotKept) {
 		return iam.ErrCodeInvalidInputException
 	}
 	return iam.ErrCodeServiceFailureException

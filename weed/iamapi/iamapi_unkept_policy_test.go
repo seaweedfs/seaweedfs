@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -123,6 +126,23 @@ func TestRefusedManagedPolicyDoesNotFailOtherWrites(t *testing.T) {
 	assert.Error(t, configure.PutPolicies(&policies), "a valid policy that is not stored")
 }
 
+// Nothing would evaluate the policy, so the request must not seem to have worked.
+func TestGroupPolicyThatTheStoreCannotKeepIsRefused(t *testing.T) {
+	s, store := newChangingServer(t, readWriteActions)
+	s.cm.Store = actionsOnlyStore{store}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("Action=PutGroupPolicy&GroupName=uploaders&PolicyName=p&PolicyDocument="+url.QueryEscape(uploadPolicy)))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr := httptest.NewRecorder()
+	s.DoActions(rr, req)
+	require.Equal(t, http.StatusBadRequest, rr.Code, rr.Body)
+	require.Contains(t, rr.Body.String(), "InvalidInput")
+	require.Contains(t, rr.Body.String(), "managed policy")
+	require.Empty(t, store.updated)
+	kept, err := store.GetGroupInlinePolicy(context.Background(), "uploaders", "p")
+	require.NoError(t, err)
+	require.Equal(t, policyDocument(t, readWritePolicy), *kept)
+}
+
 // A document with a Condition that is there from before does not fail the
 // writes of others, and stays; one that a request brings is refused.
 func TestUnkeptInlinePolicyDoesNotFailOtherWrites(t *testing.T) {
@@ -139,12 +159,13 @@ func TestUnkeptInlinePolicyDoesNotFailOtherWrites(t *testing.T) {
 	require.NoError(t, configure.PutPolicies(&Policies{
 		Policies:            map[string]policy_engine.PolicyDocument{"new": {Version: "2012-10-17"}},
 		InlinePolicies:      map[string]map[string]policy_engine.PolicyDocument{"alice": {"old": conditional}},
-		GroupInlinePolicies: map[string]map[string]policy_engine.PolicyDocument{"readers": {"old": conditional}},
+		GroupInlinePolicies: map[string]map[string]policy_engine.PolicyDocument{"readers": {"old": conditional, "plain": {Version: "2012-10-17"}}},
 	}))
 	var bundle Policies
 	require.NoError(t, json.Unmarshal(fake.bundle, &bundle))
 	assert.Contains(t, bundle.InlinePolicies["alice"], "old")
 	assert.Contains(t, bundle.GroupInlinePolicies["readers"], "old")
+	assert.Contains(t, bundle.GroupInlinePolicies["readers"], "plain", "no actions stand in for a policy of a group")
 	assert.Empty(t, bundle.Policies)
 
 	identities := s3api.NewIdentityAccessManagementWithStore(&s3api.S3ApiServerOption{}, nil, "memory")
