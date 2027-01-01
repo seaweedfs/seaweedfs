@@ -306,6 +306,24 @@ func TestDeclaredAccountOutranksInlineIdentityAccount(t *testing.T) {
 	assert.Empty(t, iam.GetAccountIdByEmail("wrong@example.com"), "an inline block must not claim an email for a declared account")
 }
 
+// An account that only a user had can move to the accounts list in a reload. It
+// is a declared one from then on, whether or not the user is still there.
+func TestReloadDeclaresAnAccountKnownFromAnIdentity(t *testing.T) {
+	iam := &IdentityAccessManagement{}
+	require.NoError(t, iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
+		{Name: "bob", Account: &iam_pb.Account{Id: "team-account", DisplayName: "Bob", EmailAddress: "bob@example.com"}},
+	}}))
+	require.NoError(t, iam.MergeS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+		Accounts: []*iam_pb.Account{{Id: "team-account", DisplayName: "Team", EmailAddress: "team@example.com"}},
+	}, false, true))
+
+	assert.Nil(t, iam.lookupByIdentityName("bob"))
+	assert.True(t, iam.IsAccountInUse("team-account"))
+	assert.Equal(t, "Team", iam.GetAccountNameById("team-account"))
+	assert.Equal(t, "team-account", iam.GetAccountIdByEmail("team@example.com"))
+	assert.Empty(t, iam.GetAccountIdByEmail("bob@example.com"))
+}
+
 // Stored owner strings that name a configured identity or account were never
 // OIDC subjects; recognizing them keeps issuer re-anchoring away from local
 // principals.

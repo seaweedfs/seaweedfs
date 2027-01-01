@@ -1144,9 +1144,14 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 	}
 	iam.m.RUnlock()
 
-	// Process accounts from dynamic config (can add new accounts)
+	// Process accounts from dynamic config (can add new accounts, and declare
+	// those that were only known from an identity)
 	for _, account := range config.Accounts {
-		if _, exists := accounts[account.Id]; !exists {
+		existing, exists := accounts[account.Id]
+		if !exists || !existing.declared {
+			if exists && emailAccount[existing.EmailAddress] == existing {
+				delete(emailAccount, existing.EmailAddress)
+			}
 			glog.V(3).Infof("adding dynamic account: name=%s, id=%s", account.DisplayName, account.Id)
 			accounts[account.Id] = &Account{
 				Id:           account.Id,
