@@ -435,14 +435,15 @@ impl CompactNeedleMap {
         self.map.set(key, nv.offset, nv.size);
     }
 
-    /// Remove from map during loading (handle deletions in idx walk).
+    /// Mark as deleted during loading (handle deletions in idx walk). As in Go, the entry
+    /// keeps its offset and size for reads of deleted needles.
     /// Matches Go's doLoading else branch: always increments DeletionCounter,
     /// and adds old size bytes to DeletionByteCounter.
     fn delete_from_map(&mut self, key: NeedleId) {
         self.metric.maybe_set_max_file_key(key);
         // Go's CompactMap.Delete returns old size (0 if not found or already deleted).
         // Go's doLoading always does DeletionCounter++ and DeletionByteCounter += uint64(oldSize).
-        let old_size = self.map.get(key).map(|nv| nv.size).unwrap_or(Size(0));
+        let old_size = self.map.delete(key).unwrap_or(Size(0));
         // Go unconditionally increments DeletionCounter
         self.metric.deletion_count.fetch_add(1, Ordering::Relaxed);
         // Go adds uint64(oldSize) which for valid sizes adds the value, for 0/negative adds 0
@@ -451,7 +452,6 @@ impl CompactNeedleMap {
                 .deletion_byte_count
                 .fetch_add(old_size.0 as u64, Ordering::Relaxed);
         }
-        self.map.remove(key);
     }
 
     // ---- Metrics accessors ----
@@ -2120,7 +2120,9 @@ mod tests {
         let nm = CompactNeedleMap::load_from_idx(&mut cursor, Version::current()).unwrap();
 
         assert!(nm.get(NeedleId(1)).is_some());
-        assert!(nm.get(NeedleId(2)).is_none()); // deleted
+        let deleted = nm.get(NeedleId(2)).unwrap();
+        assert_eq!(deleted.offset, Offset::from_actual_offset(128));
+        assert_eq!(deleted.size, Size(-200));
         assert!(nm.get(NeedleId(3)).is_some());
         // Additive-only: put(1)+put(2)+put(3) = 3, delete doesn't decrement
         assert_eq!(nm.file_count(), 3);

@@ -12067,6 +12067,12 @@ mod tests {
         assert_eq!(nm.index_file_size(), loaded.index_file_size());
     }
 
+    fn assert_deleted_two(v: &Volume) {
+        let mut n = batch_needle(2, 7, b"");
+        v.read_needle_opt(&mut n, true).unwrap();
+        assert_eq!(n.data, b"two");
+    }
+
     /// redb refuses everything after a write that failed. The .idx still takes its rows,
     /// so the volume goes on, and the next load builds the database again. Mirrors Go's
     /// TestLevelDbIndexWithoutRoomGoesOnInMemory.
@@ -12100,6 +12106,7 @@ mod tests {
                 disk.fail(kind);
                 change(&v);
                 assert_index(&v, true, &want);
+                assert_deleted_two(&v);
                 write_all(&v, &[(1, b"new"), (4, b"new")]);
                 delete(&v, 3);
                 assert_index(&v, true, &["new", "", "", "new"]);
@@ -12133,6 +12140,7 @@ mod tests {
             disk.fail(io::ErrorKind::StorageFull);
             let v = redb_volume(dir).unwrap();
             assert_index(&v, true, &["one", "", "three", ""]);
+            assert_deleted_two(&v);
             write_all(&v, &[(4, b"four")]);
             delete(&v, 1);
             assert_index(&v, true, &["", "", "three", "four"]);
