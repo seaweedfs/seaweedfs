@@ -445,3 +445,36 @@ func TestCheckPostPolicy_ObjectFieldsNeedCondition(t *testing.T) {
 		})
 	}
 }
+
+// A Content-Type with commas is a list, and starts-with has to hold for every type in it.
+func TestCheckPostPolicy_ContentTypeList(t *testing.T) {
+	for _, tc := range []struct {
+		condition, value string
+		wantErr          bool
+	}{
+		{`["starts-with","$Content-Type","image/"]`, "image/jpg,image/png, image/gif", false},
+		{`["starts-with","$Content-Type","video/"]`, "video/mp4,text/html", true},
+		{`["starts-with","$Content-Type","video/"]`, "video/mp4, \ttext/html", true},
+		{`["starts-with","$Content-Type","video/"]`, "video/mp4,,text/html;charset=utf-8", true},
+		{`["starts-with","$Content-Type","video/"]`, `video/mp4;a=",text/html`, true},
+		{`["starts-with","$Content-Type","video/"]`, "text/html,video/mp4", true},
+		{`["starts-with","$Content-Type","video/"]`, `video/mp4; codecs="avc1.42E01E, mp4a.40.2"`, false},
+		{`["starts-with","$Content-Type","video/"]`, "video/webm;codecs=vp8,opus", false},
+		{`["starts-with","$Content-Type","video/webm;codecs=vp8,opus"]`, "video/webm;codecs=vp8,opus", false},
+		{`["starts-with","$Content-Type",""]`, "video/mp4,text/html", false},
+		{`["eq","$Content-Type","video/mp4,text/html"]`, "video/mp4,text/html", false},
+		{`["starts-with","$Cache-Control","max-age"]`, "max-age=1, text/html", false},
+	} {
+		t.Run(tc.condition+" "+tc.value, func(t *testing.T) {
+			form := http.Header{}
+			if strings.Contains(tc.condition, "Content-Type") {
+				form.Set("Content-Type", tc.value)
+			} else {
+				form.Set("Cache-Control", tc.value)
+			}
+			if err := CheckPostPolicy(form, buildParsedPolicy(t, tc.condition)); (err != nil) != tc.wantErr {
+				t.Fatalf("CheckPostPolicy error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}

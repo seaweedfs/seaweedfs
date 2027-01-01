@@ -228,6 +228,18 @@ func checkPolicyCond(op string, input1, input2 string) bool {
 	return false
 }
 
+// checkContentTypeList reports whether every media type in a comma-separated
+// value that starts with prefix does so, too: a browser takes the last one. What
+// has no slash is no type, but part of a parameter such as codecs=vp8,opus.
+func checkContentTypeList(value, prefix string) bool {
+	for _, entry := range strings.Split(value[len(prefix):], ",")[1:] {
+		if strings.Contains(entry, "/") && !strings.HasPrefix(strings.TrimLeft(entry, " \t"), prefix) {
+			return false
+		}
+	}
+	return true
+}
+
 // xAmzPrefixRule captures a starts-with policy condition whose key ends in
 // "-" and therefore matches a prefix of form field names, e.g.
 // ["starts-with","$x-amz-meta-","pfx-"]. Any form field whose name starts
@@ -347,6 +359,9 @@ func CheckPostPolicy(formValues http.Header, postPolicyForm PostPolicyForm) erro
 			}
 			// Check if current policy condition is satisfied
 			condPassed = checkPolicyCond(op, formValues.Get(formCanonicalName), policy.Value)
+			if condPassed && op == policyCondStartsWith && policy.Key == "$content-type" {
+				condPassed = checkContentTypeList(formValues.Get(formCanonicalName), policy.Value)
+			}
 			if !condPassed {
 				return fmt.Errorf("Invalid according to Policy: Policy Condition failed")
 			}
