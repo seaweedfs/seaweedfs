@@ -596,24 +596,10 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 
 	s3ApiServer.registerRouter(router)
 
-	watched := []string{
-		option.BucketsPath,
-		filer.IamConfigDirectory,
-		filer.IamConfigDirectory + "/identities",
-		filer.IamConfigDirectory + "/policies",
-		filer.IamConfigDirectory + "/service_accounts",
-		filer.IamConfigDirectory + "/groups",
-		filer.IamConfigDirectory + "/oidc-providers",
-		filer.IamConfigDirectory + "/roles",
-	}
-	// A role store configured with its own basePath is watched there too.
-	if dir := s3ApiServer.roleStoreDir(); !slices.Contains(watched, dir) {
-		watched = append(watched, dir)
-	}
 	s3ApiServer.notificationPublisher = s3ApiServer.newNotificationPublisher()
 	s3ApiServer.notificationForwarder = s3ApiServer.newNotificationForwarder()
 	s3ApiServer.loadNotificationTargets()
-	go s3ApiServer.subscribeMetaEvents("s3", startTsNs, filer.DirectoryEtcRoot, watched)
+	go s3ApiServer.subscribeMetaEvents("s3", startTsNs, filer.DirectoryEtcRoot, s3ApiServer.watchedDirectories())
 
 	// Start bucket size metrics collection in background
 	go s3ApiServer.startBucketSizeMetricsLoop(context.Background())

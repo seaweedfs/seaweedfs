@@ -227,7 +227,7 @@ func NewFilerRoleStore(config map[string]interface{}, filerAddressProvider func(
 	// Parse configuration - only basePath and other settings, NOT filerAddress
 	if config != nil {
 		if basePath, ok := config["basePath"].(string); ok && basePath != "" {
-			store.basePath = strings.TrimSuffix(basePath, "/")
+			store.basePath = strings.TrimRight(basePath, "/")
 		}
 	}
 
