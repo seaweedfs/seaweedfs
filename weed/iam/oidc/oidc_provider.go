@@ -354,6 +354,14 @@ func (p *OIDCProvider) GetIssuer() string {
 	return p.config.Issuer
 }
 
+// GetConfig returns a copy of the provider's configuration
+func (p *OIDCProvider) GetConfig() OIDCConfig {
+	if p.config == nil {
+		return OIDCConfig{}
+	}
+	return *p.config
+}
+
 // GetRoleMapping returns the configured claim-to-role mapping, or nil
 func (p *OIDCProvider) GetRoleMapping() *providers.RoleMapping {
 	if p.config == nil {
