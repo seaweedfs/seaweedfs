@@ -14,6 +14,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
@@ -147,12 +148,17 @@ func absent(element interface{}) bool {
 	return !slices.ContainsFunc(statementActions(element), func(value string) bool { return value != "" })
 }
 
-// principalAbsent is absent for a Principal, which can be a map with the values under AWS.
+// principalAbsent is absent for a Principal.
 func principalAbsent(principal interface{}) bool {
+	return !slices.ContainsFunc(principalValues(principal), func(value string) bool { return value != "" })
+}
+
+// principalValues returns the values of a Principal, which can be a map with them under AWS.
+func principalValues(principal interface{}) []string {
 	for {
 		types, ok := principal.(map[string]interface{})
 		if !ok {
-			return absent(principal)
+			return statementActions(principal)
 		}
 		principal = types["AWS"]
 	}
@@ -849,32 +855,44 @@ func matchesDenyCaller(principalSpec interface{}, principal string, ctx *PolicyC
 	return matchCaller(principalSpec, principal, ctx, true)
 }
 
-// namesArn reports whether the principal element holds arn as it is written.
-func namesArn(principalSpec interface{}, arn string) bool {
-	switch p := principalSpec.(type) {
-	case string:
-		return p == arn
-	case []interface{}:
-		return slices.Contains(p, interface{}(arn))
-	case map[string]interface{}:
-		return namesArn(p["AWS"], arn)
+// namesCaller reports whether the principal element has an ARN or an account of the caller,
+// by the rules for bucket policies, or for a Deny the bare name of the user.
+func namesCaller(principalSpec interface{}, principal string, ctx *PolicyContext, forDeny bool) bool {
+	if ctx == nil || len(ctx.CallerArns) == 0 {
+		return false
 	}
-	return false
+	// A pattern without an ARN is for names, and must not match all ARNs.
+	names := slices.DeleteFunc(principalValues(principalSpec), func(name string) bool {
+		return !strings.HasPrefix(name, "arn:") && strings.ContainsAny(name, "*?")
+	})
+	caller := &policy_engine.PolicyEvaluationArgs{
+		Principal:     ctx.CallerArns[0],
+		SessionOwners: ctx.CallerArns[1:],
+		Accounts:      utils.AccountNames(ctx.CallerArns[0], DefaultAccountID, principal),
+	}
+	if !forDeny {
+		return caller.NamedBy(policy_engine.PolicyEffectAllow, names)
+	}
+	return caller.NamedBy(policy_engine.PolicyEffectDeny, names) ||
+		slices.ContainsFunc(ctx.CallerArns, func(arn string) bool {
+			user := utils.ExtractUserNameFromPrincipal(arn)
+			return user != "" && matchesPrincipal(principalSpec, user)
+		})
 }
 
 func matchCaller(principalSpec interface{}, principal string, ctx *PolicyContext, forDeny bool) bool {
 	if matchPrincipal(principalSpec, principal, forDeny) {
 		return true
 	}
-	if ctx != nil && slices.ContainsFunc(ctx.CallerArns, func(arn string) bool { return namesArn(principalSpec, arn) }) {
+	if namesCaller(principalSpec, principal, ctx, forDeny) {
 		return true
 	}
 	switch p := principalSpec.(type) {
 	case string:
-		return matchesLegacyPrincipal(p, principal, ctx)
+		return matchesLegacyPrincipal(p, principal, ctx, forDeny)
 	case []interface{}:
 		for _, item := range p {
-			if str, ok := item.(string); ok && matchesLegacyPrincipal(str, principal, ctx) {
+			if str, ok := item.(string); ok && matchesLegacyPrincipal(str, principal, ctx, forDeny) {
 				return true
 			}
 		}
@@ -893,21 +911,21 @@ func matchCaller(principalSpec interface{}, principal string, ctx *PolicyContext
 // subject is ambiguous — matching it under the caller's own issuer would let
 // a same-sub identity from any configured issuer claim it.
 func matchesLegacySubject(legacy, principal string, ctx *PolicyContext) bool {
-	if ctx == nil || len(ctx.TrustedIssuers) != 1 {
-		return false
-	}
+	return ctx != nil && len(ctx.TrustedIssuers) == 1 && canBeSubject(legacy, ctx) &&
+		sts.ComputeParentUser(legacy, ctx.TrustedIssuers[0]) == principal
+}
+
+// canBeSubject reports whether a name without an issuer can be that of an OIDC subject.
+func canBeSubject(legacy string, ctx *PolicyContext) bool {
 	// The reserved accounts, ARN values, and already issuer-scoped ids are never
 	// OIDC subjects — or, for strings that could be either a legacy subject or a
 	// scoped id, resolving to scoped fails closed. A configured local account
 	// id is excluded the same way once the caller supplies the predicate. Any
 	// of them could otherwise be claimed by a token asserting that string as
 	// sub — including the admin account or a victim's scoped id.
-	if legacy == s3_constants.AccountAdminId || legacy == s3_constants.AccountAnonymousId ||
-		strings.HasPrefix(legacy, "arn:") || sts.IsParentUserID(legacy) ||
-		(ctx.IsLocalAccountID != nil && ctx.IsLocalAccountID(legacy)) {
-		return false
-	}
-	return sts.ComputeParentUser(legacy, ctx.TrustedIssuers[0]) == principal
+	return legacy != s3_constants.AccountAdminId && legacy != s3_constants.AccountAnonymousId &&
+		!strings.HasPrefix(legacy, "arn:") && !sts.IsParentUserID(legacy) &&
+		(ctx.IsLocalAccountID == nil || !ctx.IsLocalAccountID(legacy))
 }
 
 // IsLegacyOwner is matchesLegacySubject for the owners of buckets and objects in the S3 API.
@@ -917,9 +935,14 @@ func IsLegacyOwner(owner, principal string, ctx *PolicyContext) bool {
 
 // matchesLegacyPrincipal is matchesLegacySubject for a policy principal, which
 // may also be a subject pattern: it matches the caller's subject only when that
-// subject itself resolves to the principal.
-func matchesLegacyPrincipal(spec, principal string, ctx *PolicyContext) bool {
+// subject itself resolves to the principal. A Deny is for the subject of any issuer, as
+// it may not be known which one is meant.
+func matchesLegacyPrincipal(spec, principal string, ctx *PolicyContext, forDeny bool) bool {
 	if matchesLegacySubject(spec, principal, ctx) {
+		return true
+	}
+	if forDeny && ctx != nil && ctx.Subject != "" && canBeSubject(ctx.Subject, ctx) &&
+		wildcard.MatchesWildcard(spec, ctx.Subject) {
 		return true
 	}
 	return ctx != nil && strings.ContainsAny(spec, "*?") && !strings.HasPrefix(spec, "arn:") &&
