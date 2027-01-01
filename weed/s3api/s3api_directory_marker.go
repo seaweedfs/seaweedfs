@@ -551,7 +551,7 @@ func (s3a *S3ApiServer) dropDirectoryKeyHistory(r *http.Request, bucket, object 
 			}
 		}
 		glog.Errorf("deleteDirectoryMarker: failed to remove stale history of %s/%s/: %v", bucket, object, err)
-		return false, s3err.ErrInternalError
+		return false, failedChangeCode(err)
 	}
 }
 

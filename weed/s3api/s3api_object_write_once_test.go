@@ -284,3 +284,21 @@ func TestExpirationSkipsWriteOnceVersion(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectoryKeyWithAWriteOnceVersionIsNotDeleted(t *testing.T) {
+	for _, routed := range []bool{true, false} {
+		t.Run(testName(s3_constants.VersioningEnabled, routed), func(t *testing.T) {
+			s3a, store := newWriteOnceServer(t, s3_constants.VersioningEnabled, routed)
+			id := invertedVersionId(time.Now().Add(-time.Hour))
+			require.NoError(t, store.InsertEntry(context.Background(), &filer.Entry{
+				FullPath: "/buckets/b/a.bin.d", Attr: filer.Attr{Mode: os.ModeDir | 0755, Mime: s3_constants.FolderMimeType},
+			}))
+			putVersions(t, store, "a.bin.d/", id, id)
+			w := httptest.NewRecorder()
+			s3a.DeleteObjectHandler(w, objectRequest(http.MethodDelete, "a.bin.d/", "", ""))
+			require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+			_, err := store.FindEntry(context.Background(), util.FullPath("/buckets/b/a.bin.d/"+s3_constants.VersionsFolder+"/v_"+id))
+			require.NoError(t, err)
+		})
+	}
+}
