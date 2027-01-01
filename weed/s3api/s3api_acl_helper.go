@@ -18,6 +18,10 @@ import (
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
+// maxAclGrants is how many grants S3 allows in an ACL. A stored ACL is read
+// for every request of its bucket or object, also for anonymous ones.
+const maxAclGrants = 100
+
 type AccountManager interface {
 	GetAccountNameById(canonicalId string) string
 	GetAccountIdByEmail(email string) string
@@ -257,6 +261,10 @@ func ParseCannedAclHeader(bucketOwnership, bucketOwnerId, accountId, cannedAcl s
 
 // ValidateAndTransferGrants validate grant & transfer Email-Grant to Id-Grant
 func ValidateAndTransferGrants(accountManager AccountManager, grants []*s3.Grant) ([]*s3.Grant, s3err.ErrorCode) {
+	if len(grants) > maxAclGrants {
+		glog.Warningf("invalid acl! %d grants, more than %d", len(grants), maxAclGrants)
+		return nil, s3err.ErrMalformedACL
+	}
 	var result []*s3.Grant
 	for _, grant := range grants {
 		grantee := grant.Grantee

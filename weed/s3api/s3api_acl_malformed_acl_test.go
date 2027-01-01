@@ -1,9 +1,14 @@
 package s3api
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/require"
 )
@@ -41,6 +46,31 @@ func TestExtractAclBodyWithInvalidPermissionIsMalformedACL(t *testing.T) {
 			grants, code := extractAclFromBody(body)
 			require.Equal(t, s3err.ErrMalformedACL, code)
 			require.Nil(t, grants)
+		})
+	}
+}
+
+func TestAclHasAtMost100Grants(t *testing.T) {
+	headers := func(read, write int) ([]*s3.Grant, s3err.ErrorCode) {
+		r := httptest.NewRequest(http.MethodPut, "/bucket", http.NoBody)
+		r.Header.Set(s3_constants.AmzAclRead, strings.Join(slices.Repeat([]string{`id="alice"`}, read), ","))
+		r.Header.Set(s3_constants.AmzAclWrite, strings.Join(slices.Repeat([]string{`id="alice"`}, write), ","))
+		_, grants, code := ParseAndValidateAclHeaders(r, grantPermissionAccounts{}, "", "owner-id", "owner-id", false)
+		return grants, code
+	}
+	for name, grant := range map[string]func(n int) ([]*s3.Grant, s3err.ErrorCode){
+		"body": func(n int) ([]*s3.Grant, s3err.ErrorCode) {
+			return extractAclFromBody(aclRequestBody(slices.Repeat([]string{"<Permission>READ</Permission>"}, n)...))
+		},
+		"one header":  func(n int) ([]*s3.Grant, s3err.ErrorCode) { return headers(n, 0) },
+		"two headers": func(n int) ([]*s3.Grant, s3err.ErrorCode) { return headers(n-1, 1) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			grants, code := grant(maxAclGrants)
+			require.Equal(t, s3err.ErrNone, code)
+			require.Len(t, grants, maxAclGrants)
+			_, code = grant(maxAclGrants + 1)
+			require.Equal(t, s3err.ErrMalformedACL, code)
 		})
 	}
 }
