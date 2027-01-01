@@ -108,6 +108,11 @@ type IdentityAccessManagement struct {
 	// NewS3ApiServer; nil in tests, which keeps every denial 403.
 	bucketMissing func(bucket string) bool
 
+	// vendedRecordLive checks that the table or view a vended session was
+	// issued for is still there. Set by NewS3ApiServer; as long as it is nil,
+	// these sessions are refused.
+	vendedRecordLive func(ctx context.Context, boundRecord string) s3err.ErrorCode
+
 	// Cached policy engine for IAM policy fallback evaluation.
 	// Keyed by policy name, kept in sync by PutPolicy/DeletePolicy.
 	iamPolicyEngine *policy_engine.PolicyEngine
@@ -2480,7 +2485,7 @@ func (iam *IdentityAccessManagement) authorizeRequest(r *http.Request, identity 
 				if allowed {
 					glog.V(3).Infof("Bucket policy allows %s to %s on %s/%s (bypassing IAM)", identity.Name, action, bucket, object)
 					policyAllows = true
-				} else {
+				} else if !iam.policyEngine.repairs(identity, action, bucket) {
 					// Policy explicitly denies this action - deny access immediately
 					// Note: Explicit Deny in bucket policy overrides all other permissions
 					glog.V(3).Infof("Bucket policy explicitly denies %s to %s on %s/%s", identity.Name, action, bucket, object)

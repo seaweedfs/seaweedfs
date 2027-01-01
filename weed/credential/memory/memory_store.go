@@ -23,6 +23,7 @@ type MemoryStore struct {
 	serviceAccounts          map[string]*iam_pb.ServiceAccount                  // id -> service_account
 	serviceAccountAccessKeys map[string]string                                  // access_key -> id
 	policies                 map[string]policy_engine.PolicyDocument            // policy_name -> policy_document
+	policyDetails            map[string]credential.PolicyDetails                // policy_name -> description and tags
 	inlinePolicies           map[string]map[string]policy_engine.PolicyDocument // username -> policy_name -> document
 	groupInlinePolicies      map[string]map[string]policy_engine.PolicyDocument // group_name -> policy_name -> document
 	groups                   map[string]*iam_pb.Group                           // group_name -> group
@@ -46,6 +47,7 @@ func (store *MemoryStore) Initialize(configuration util.Configuration, prefix st
 	store.serviceAccounts = make(map[string]*iam_pb.ServiceAccount)
 	store.serviceAccountAccessKeys = make(map[string]string)
 	store.policies = make(map[string]policy_engine.PolicyDocument)
+	store.policyDetails = make(map[string]credential.PolicyDetails)
 	store.inlinePolicies = make(map[string]map[string]policy_engine.PolicyDocument)
 	store.groupInlinePolicies = make(map[string]map[string]policy_engine.PolicyDocument)
 	store.groups = make(map[string]*iam_pb.Group)
@@ -63,6 +65,7 @@ func (store *MemoryStore) Shutdown() {
 	store.serviceAccounts = nil
 	store.serviceAccountAccessKeys = nil
 	store.policies = nil
+	store.policyDetails = nil
 	store.inlinePolicies = nil
 	store.groupInlinePolicies = nil
 	store.groups = nil
@@ -80,6 +83,7 @@ func (store *MemoryStore) Reset() {
 		store.serviceAccounts = make(map[string]*iam_pb.ServiceAccount)
 		store.serviceAccountAccessKeys = make(map[string]string)
 		store.policies = make(map[string]policy_engine.PolicyDocument)
+		store.policyDetails = make(map[string]credential.PolicyDetails)
 		store.inlinePolicies = make(map[string]map[string]policy_engine.PolicyDocument)
 		store.groupInlinePolicies = make(map[string]map[string]policy_engine.PolicyDocument)
 		store.groups = make(map[string]*iam_pb.Group)

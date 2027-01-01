@@ -47,7 +47,7 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 			writeManagerError(w, err)
 			return
 		}
-		location := s3tables.TableLocation(s3tables.GetTableResponse{MetadataLocation: getResp.MetadataLocation}, bucketName, namespace, viewName)
+		location := s3tables.TableLocation(s3tables.GetTableResponse{MetadataLocation: getResp.MetadataLocation, WarehouseLocation: getResp.WarehouseLocation}, bucketName, namespace, viewName)
 		if reqErr := s.authorizeViewCommit(r.Context(), bucketARN, namespace, viewName, location, identityName); reqErr != nil {
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
@@ -81,6 +81,8 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		// The catalog places a view, as in its create.
+		builder.SetLoc(location)
 		newMetadata, err := builder.Build()
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "BadRequestException", "Failed to build new view metadata: "+err.Error())
@@ -115,6 +117,7 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 		if tableUUID == uuid.Nil {
 			tableUUID = currentMetadata.ViewUUID()
 		}
+		r = vendingFor(r, bucketName, namespace, viewName, getResp.CreatedAt, "")
 		updateReq := &s3tables.UpdateViewRequest{
 			TableBucketARN: bucketARN,
 			Namespace:      namespace,

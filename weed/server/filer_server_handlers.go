@@ -69,10 +69,12 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 	}(&requestMethod)
 
 	isReadHttpCall := r.Method == http.MethodGet || r.Method == http.MethodHead
-	if !fs.maybeCheckJwtAuthorization(r, !isReadHttpCall) {
+	claims, authenticated := fs.authenticateFilerJwt(r, !isReadHttpCall)
+	if !authenticated || !authorizeFilerJwtPaths(r, claims, jwtScopedRequestPaths(r)) {
 		fs.writeUnauthorized(w, r)
 		return
 	}
+	r = withPathScope(r, claims)
 
 	// proxy to volume servers, after the gate: this is the one port operators
 	// expose, and the branch reaches any needle in the cluster by file id.

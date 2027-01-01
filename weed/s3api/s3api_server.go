@@ -137,6 +137,7 @@ type S3ApiServer struct {
 	bucketRegistry        *BucketRegistry
 	credentialManager     *credential.CredentialManager
 	bucketConfigCache     *BucketConfigCache
+	bucketCopies          bucketCopies
 	policyEngine          *BucketPolicyEngine // Engine for evaluating bucket policies
 	inFlightDataSize      atomic.Int64
 	inFlightUploads       atomic.Int64
@@ -476,6 +477,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		_, errCode := s3ApiServer.getBucketConfig(bucket)
 		return errCode == s3err.ErrNoSuchBucket
 	}
+	iam.vendedRecordLive = newVendedRecordCheck(s3ApiServer.withFilerClient)
 
 	// Initialize advanced IAM system if config is provided or explicitly enabled
 	if option.IamConfig != "" || option.EnableIam {
@@ -1160,6 +1162,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 	// a request naming two subresources routes one way and authorizes another;
 	// reject it rather than guess
 	router.Use(rejectAmbiguousSubresource)
+	router.Use(OneValuePerHeader)
 	// API Router
 	apiRouter := router.PathPrefix("/").Subrouter()
 	apiRouter.Use(request_id.Middleware)
@@ -1802,6 +1805,19 @@ func (s3a *S3ApiServer) IsConfiguredAccountID(id string) bool {
 }
 
 var _ s3tables.SharedPrincipalChecker = (*S3ApiServer)(nil)
+var _ s3tables.ObjectReader = (*S3ApiServer)(nil)
+
+// MayReadObject reports whether the caller a table catalog authenticated on r
+// may get the object over S3.
+func (s3a *S3ApiServer) MayReadObject(r *http.Request, bucket, object string) bool {
+	// A catalog checks its bearer tokens itself, so nobody has dropped the
+	// internal headers of that request. A stored key has no session.
+	if StoredAccessKeyIdFromContext(r.Context()) != "" {
+		r = r.Clone(IgnoreSessionTokenInContext(r.Context()))
+		scrubInternalHeaders(r)
+	}
+	return s3a.authorizeCopySource(r, bucket, object, "") == s3err.ErrNone
+}
 
 // SharesCatalogPrincipal implements s3tables.SharedPrincipalChecker.
 func (s3a *S3ApiServer) SharesCatalogPrincipal(principal, name string) bool {

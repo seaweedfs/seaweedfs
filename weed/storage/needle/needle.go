@@ -20,6 +20,20 @@ const (
 	PairNamePrefix     = "Seaweed-"
 )
 
+// framingPairs are the response headers that only the server sets.
+var framingPairs = map[string]bool{
+	"Content-Length": true, "Content-Range": true, "Transfer-Encoding": true,
+	"Connection": true, "Keep-Alive": true, "Te": true, "Trailer": true, "Upgrade": true,
+	"Proxy-Connection": true, "Proxy-Authenticate": true, "Proxy-Authorization": true,
+}
+
+// IsFramingPair reports whether a pair, named without PairNamePrefix, would
+// frame the response or control its connection. Such a pair is neither stored
+// nor returned.
+func IsFramingPair(name string) bool {
+	return framingPairs[http.CanonicalHeaderKey(name)]
+}
+
 /*
 * A Needle means a uploaded and stored file.
 * Needle file size is limited to 4GB for now.

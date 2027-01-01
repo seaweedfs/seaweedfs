@@ -992,7 +992,7 @@ func TestStageCreateMarkerKeepsADirectoryCreatedSinceTheLookup(t *testing.T) {
 			e.filer.Put(bucketDir, stageCreateMarkerDirName, attrs)
 		}
 	}
-	if err := e.server.writeStageCreateMarker(t.Context(), conflictBucket, []string{conflictNamespace}, conflictTable, uuid.New(), conflictLocation, "", time.Time{}); err != nil {
+	if err := e.server.writeStageCreateMarker(t.Context(), conflictBucket, []string{conflictNamespace}, conflictTable, uuid.New(), conflictLocation, "", time.Now(), time.Time{}); err != nil {
 		t.Fatalf("write stage-create marker: %v", err)
 	}
 	if got := e.filer.Get(bucketDir, stageCreateMarkerDirName); got == nil || string(got.Extended["probe"]) != "kept" {
