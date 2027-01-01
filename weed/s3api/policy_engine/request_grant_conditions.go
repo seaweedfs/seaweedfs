@@ -142,6 +142,9 @@ func OriginalGrantConditionsFromRequest(r *http.Request) map[string][]string {
 		values, _ := r.Context().Value(originalGrantConditionsKey{}).(map[string][]string)
 		return cloneGrantConditions(values)
 	}
+	if !setsACL(r) {
+		return nil
+	}
 	var values map[string][]string
 	for header, sent := range r.Header {
 		if key := "s3:" + strings.ToLower(header); IsGrantConditionKey(key) && strings.Join(sent, "") != "" {

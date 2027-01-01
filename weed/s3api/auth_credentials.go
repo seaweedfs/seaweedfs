@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -2344,11 +2345,14 @@ func isBucketListingRequest(r *http.Request, action Action) bool {
 	return object == "" || object == "/"
 }
 
-// addEmptyListPrefix reports a listing that names no prefix as s3:prefix "",
-// as AWS and the advanced IAM path do.
-func addEmptyListPrefix(conditions map[string][]string, r *http.Request, action Action) {
-	if _, ok := conditions["s3:prefix"]; !ok && isBucketListingRequest(r, action) {
-		conditions["s3:prefix"] = []string{""}
+// addListingConditions adds the condition keys of a listing to those of r if it
+// is one. Other handlers ignore these parameters, which then must not satisfy a
+// policy.
+func addListingConditions(conditions map[string][]string, r *http.Request, action Action) {
+	if isBucketListingRequest(r, action) {
+		for key, value := range bucketListingConditions(r, "") {
+			conditions[key] = []string{value}
+		}
 	}
 }
 
@@ -3225,7 +3229,7 @@ func (iam *IdentityAccessManagement) evaluateAttachedIAMPolicies(r *http.Request
 	principal := buildPrincipalARN(identity, r)
 	explicitAllow := false
 	conditions := engine.ExtractConditionValuesFromRequest(r)
-	addEmptyListPrefix(conditions, r, action)
+	addListingConditions(conditions, r, action)
 	maps.Copy(conditions, conditionalWriteKeys(r, s3Action))
 	if iam.policyEngine != nil {
 		addUploadConditions(conditions, r, s3Action, bucket, object, iam.policyEngine.UploadConditions)
@@ -3291,7 +3295,8 @@ func (iam *IdentityAccessManagement) evaluateIAMPolicies(r *http.Request, identi
 // static-config and runtime policies are kept in sync. Unlike VerifyActionPermission
 // it does not require an allow, so it enforces AWS deny-always-wins where the allow
 // comes from elsewhere (e.g. a role trust policy). Fails closed on evaluation error.
-func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByIAM(r *http.Request, identity *Identity, principal, action, resource string) bool {
+// listing tells that r lists a bucket: HeadBucket needs the same action, for one.
+func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByIAM(r *http.Request, identity *Identity, principal, action, resource string, listing bool) bool {
 	if identity == nil || iam.iamIntegration == nil {
 		return false
 	}
@@ -3333,9 +3338,10 @@ func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByIAM(r *http.Reque
 	for key, values := range conditionalWriteKeys(r, action) {
 		requestContext[key] = values
 	}
-	switch action {
-	case s3_constants.S3_ACTION_LIST_BUCKET, s3_constants.S3_ACTION_LIST_BUCKET_VERSIONS, s3_constants.S3_ACTION_LIST_MULTIPART_UPLOADS:
-		addBucketListingConditions(requestContext, r, "")
+	if listing {
+		for key, value := range bucketListingConditions(r, "") {
+			requestContext[key] = value
+		}
 	}
 	denied, err := manager.IsPrincipalActionExplicitlyDenied(r.Context(), principal, action, resource, policyNames, sessionToken, requestContext, policy_engine.OriginalGrantConditionsFromRequest(r))
 	if err != nil {
@@ -3360,7 +3366,7 @@ func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByApplicablePolicie
 	}
 	s3Action, resourceArn := resolveS3AuthTarget(action, bucket, object, r)
 	principal := buildPrincipalARN(identity, r)
-	return iam.isActionExplicitlyDeniedByIAM(r, identity, principal, s3Action, resourceArn)
+	return iam.isActionExplicitlyDeniedByIAM(r, identity, principal, s3Action, resourceArn, isBucketListingRequest(r, action))
 }
 
 // authorizationRoute is the mechanism that decides a request/identity pair's
@@ -3606,7 +3612,7 @@ var authQueryParams = []string{
 // versionId and the auth-material params ride along so auth-derived policy
 // conditions (s3:authType) evaluate as they did on the real request.
 func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionId string) *http.Request {
-	keyReq := r.WithContext(policy_engine.WithRequestVersionId(r.Context(), versionId))
+	keyReq := mux.SetURLVars(r.WithContext(policy_engine.WithRequestVersionId(r.Context(), versionId)), map[string]string{"bucket": bucket, "object": objectKey})
 	keyURL := &url.URL{
 		Scheme: r.URL.Scheme,
 		Host:   r.URL.Host,
@@ -3885,7 +3891,7 @@ func (iam *IdentityAccessManagement) authorizeWithIAM(r *http.Request, identity 
 	if slices.Contains(identity.Actions, s3_constants.ACTION_ADMIN) {
 		s3Action, resourceArn := resolveS3AuthTarget(action, bucket, object, r)
 		principal := buildPrincipalARN(identity, r)
-		if !iam.isActionExplicitlyDeniedByIAM(r, identity, principal, s3Action, resourceArn) {
+		if !iam.isActionExplicitlyDeniedByIAM(r, identity, principal, s3Action, resourceArn, isBucketListingRequest(r, action)) {
 			return s3err.ErrNone
 		}
 		return s3err.ErrAccessDenied
