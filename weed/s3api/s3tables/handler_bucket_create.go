@@ -168,7 +168,7 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 		OwnerAccountID:          principal,
 		OwnerIdentity:           creatorIdentity(r),
 		Format:                  bucketFormat,
-		EncryptionConfiguration: req.EncryptionConfiguration,
+		EncryptionConfiguration: storedEncryption(req.EncryptionConfiguration),
 	}
 
 	metadataBytes, err := json.Marshal(metadata)

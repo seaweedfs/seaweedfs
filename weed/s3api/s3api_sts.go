@@ -281,6 +281,9 @@ func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
 // handlers verify the signature itself, and refuse a request without one.
 func checkSignedForm(r *http.Request, body []byte) (STSErrorCode, error) {
 	authInfo, errCode := extractV4AuthInfo(r)
+	if errCode == s3err.ErrNone {
+		errCode = hashUndeclaredPayload(r, authInfo)
+	}
 	switch errCode {
 	case s3err.ErrNone:
 	case s3err.ErrAuthHeaderEmpty, s3err.ErrSignatureVersionNotSupported:
@@ -405,7 +408,14 @@ func (h *STSHandlers) handleAssumeRoleWithWebIdentity(w http.ResponseWriter, r *
 		// Use typed errors for robust error checking
 		// This decouples HTTP layer from service implementation details
 		errCode := STSErrAccessDenied
-		if errors.Is(err, sts.ErrTypedTokenExpired) {
+		if errors.Is(err, sts.ErrTypedRoleAssumptionDenied) {
+			// One answer, as in AWS: only the log tells whether the role exists.
+			glog.V(0).Infof("AssumeRoleWithWebIdentity of %q: %v", roleArn, err)
+			err = fmt.Errorf("Not authorized to perform %s", sts.ActionAssumeRoleWithWebIdentity)
+		} else if errors.Is(err, sts.ErrTypedInternal) {
+			glog.Errorf("AssumeRoleWithWebIdentity of %q: %v", roleArn, err)
+			errCode, err = STSErrInternalError, errors.New("the role cannot be loaded")
+		} else if errors.Is(err, sts.ErrTypedTokenExpired) {
 			errCode = STSErrExpiredToken
 		} else if errors.Is(err, sts.ErrTypedInvalidToken) {
 			errCode = STSErrInvalidParameterValue

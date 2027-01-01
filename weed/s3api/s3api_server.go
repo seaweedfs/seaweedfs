@@ -637,12 +637,10 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 // engine, and the IAM integration so aws:SourceIp honors forwarded headers
 // only from configured trusted proxies.
 func (s3a *S3ApiServer) applyTrustedProxies(v util.Configuration) {
-	whiteList := util.StringSplit(v.GetString("s3.trusted_proxies.white_list"), ",")
-	tp := policy_engine.NewTrustedProxies(whiteList)
+	tp := s3a.iam.LoadTrustedProxies(v)
 	if s3a.policyEngine != nil {
 		s3a.policyEngine.engine.SetTrustedProxies(tp)
 	}
-	s3a.iam.SetTrustedProxies(tp)
 	if s3a.iamIntegration != nil {
 		s3a.iamIntegration.SetTrustedProxies(tp)
 	}
@@ -913,12 +911,15 @@ func (s3a *S3ApiServer) recheckTagConditionedPolicyWithLookup(r *http.Request, b
 	return s3a.recheckPolicyWithObjectEntry(r, bucket, object, action, entry.Extended, handlerName)
 }
 
-// checkVersionFileWrite refuses a write whose key is a stored version's
+// checkVersionFileWrite refuses a write whose key is too long, is a stored version's
 // physical path, which would replace that version's content in place, or lies
 // below one, which would turn the version into a directory. Nothing may lie below
 // v_null either, where a delete of the null version stores its marker.
 func (s3a *S3ApiServer) checkVersionFileWrite(bucket, object, handlerName string) s3err.ErrorCode {
 	key := NormalizeObjectKey(object)
+	if len(key) > MaxS3ObjectKeyLength {
+		return s3err.ErrKeyTooLongError
+	}
 	if !strings.Contains(key, VersionsFolder+"/"+s3a.getVersionFileName("")) {
 		return s3err.ErrNone
 	}
@@ -1717,6 +1718,13 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 			glog.Warningf("Skipping provider with invalid or missing name: %+v", providerConfig)
 			continue
 		}
+		// As in the sts section, in any case and for true only. Here it can be left out.
+		enabled := true
+		for key, value := range providerConfig {
+			if strings.EqualFold(key, "enabled") {
+				enabled = enabled && value == true
+			}
+		}
 		providerType, ok := providerConfig["type"].(string)
 		if !ok || providerType == "" {
 			glog.Warningf("Skipping provider %s with invalid or missing type", name)
@@ -1738,7 +1746,7 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 		provider, err := providerFactory.CreateProvider(&sts.ProviderConfig{
 			Name:    name,
 			Type:    providerType,
-			Enabled: true,
+			Enabled: enabled,
 			Config:  configMap,
 		})
 		if err != nil {
@@ -1786,6 +1794,22 @@ func (s3a *S3ApiServer) AuthenticateRequest(r *http.Request) (string, interface{
 	return "", nil, err
 }
 
+// ClientAddress is the address that a limit for each client counts r for: its
+// IP address, as trusted proxies forward it, or the /64 network of an IPv6 one.
+func (s3a *S3ApiServer) ClientAddress(r *http.Request) string {
+	var proxies *policy_engine.TrustedProxies
+	if s3a.iam != nil {
+		s3a.iam.m.RLock()
+		proxies = s3a.iam.trustedProxies
+		s3a.iam.m.RUnlock()
+	}
+	address := proxies.ExtractSourceIP(r)
+	if ip := net.ParseIP(address); ip != nil && ip.To4() == nil {
+		return ip.Mask(net.CIDRMask(64, 128)).String()
+	}
+	return address
+}
+
 // FilerSigningKey is the current jwt.filer_signing.key, which follows a
 // security.toml reload.
 func (s3a *S3ApiServer) FilerSigningKey() security.SigningKey {
@@ -1820,13 +1844,49 @@ var _ s3tables.ObjectReader = (*S3ApiServer)(nil)
 // MayReadObject reports whether the caller a table catalog authenticated on r
 // may get the object over S3.
 func (s3a *S3ApiServer) MayReadObject(r *http.Request, bucket, object string) bool {
+	return s3a.authorizeCopySource(catalogCallerRequest(r), bucket, object, "") == s3err.ErrNone
+}
+
+// catalogCallerRequest is r for a decision on the caller's own permissions.
+func catalogCallerRequest(r *http.Request) *http.Request {
 	// A catalog checks its bearer tokens itself, so nobody has dropped the
 	// internal headers of that request. A stored key has no session.
 	if StoredAccessKeyIdFromContext(r.Context()) != "" {
 		r = r.Clone(IgnoreSessionTokenInContext(r.Context()))
 		scrubInternalHeaders(r)
 	}
-	return s3a.authorizeCopySource(r, bucket, object, "") == s3err.ErrNone
+	return r
+}
+
+// MayReadEntry is MayReadObject for an object whose attributes a table catalog
+// has read.
+func (s3a *S3ApiServer) MayReadEntry(r *http.Request, bucket, object string, extended map[string][]byte) bool {
+	r = catalogCallerRequest(r)
+	// What the first decision notes tells the second whether the tags matter.
+	ctx, _ := policy_engine.WithObjectTagUse(r.Context())
+	r = r.WithContext(ctx)
+	return s3a.authorizeCopySource(r, bucket, object, "") == s3err.ErrNone &&
+		s3a.recheckCopySourcePolicy(r, bucket, object, "", extended, "MayReadEntry") == s3err.ErrNone
+}
+
+// MayReadEntryAs is MayReadEntry for the caller of r with credentials that a
+// table catalog hands out to it. A Deny for the caller itself counts as well.
+func (s3a *S3ApiServer) MayReadEntryAs(r *http.Request, accessKey, sessionToken, bucket, object string, extended map[string][]byte) bool {
+	if s3a.iam == nil || s3a.iam.deniesObjectRead(catalogCallerRequest(r), bucket, object, extended) {
+		return false
+	}
+	// A context of its own, as that of r tells about the credential of r.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer context.AfterFunc(r.Context(), cancel)()
+	session := EnsureIdentityHolder(r.Clone(ctx))
+	scrubInternalHeaders(session)
+	session.Header.Set("X-Amz-Security-Token", sessionToken)
+	identity, _, errCode := s3a.iam.validateSTSSessionToken(session, sessionToken, accessKey)
+	if errCode != s3err.ErrNone {
+		return false
+	}
+	return s3a.MayReadEntry(session.WithContext(SetIdentityInContext(session.Context(), identity)), bucket, object, extended)
 }
 
 // SharesCatalogPrincipal implements s3tables.SharedPrincipalChecker.

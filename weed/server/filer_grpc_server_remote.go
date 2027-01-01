@@ -595,3 +595,13 @@ func isPrunableRemoteEntry(entry *filer.Entry) bool {
 	}
 	return !s3_objectlock.EntryHasActiveLock(entry.ToProtoEntry(), time.Now())
 }
+
+// endMountsUnder calls this filer like any other writer of the mount table does,
+// so the write goes to the filer that decides on it.
+func (fs *FilerServer) endMountsUnder(ctx context.Context, bucket util.FullPath) (location *remote_pb.RemoteStorageLocation, err error) {
+	err = pb.WithFilerClient(false, 0, fs.option.Host, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		location, err = filer.EndMountsUnder(fs.peerContext(ctx), client, string(bucket))
+		return err
+	})
+	return location, err
+}

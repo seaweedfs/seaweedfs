@@ -180,12 +180,14 @@ func (fs *FilerServer) serveFilerRequest(w http.ResponseWriter, r *http.Request,
 }
 
 const (
-	// filerDefaultChunkSizeMB is the filer's -maxMB default, used for the
-	// upload charge when -maxMB is not positive.
+	// filerDefaultChunkSizeMB is the filer's -maxMB default, used when -maxMB
+	// is not positive.
 	filerDefaultChunkSizeMB = 4
-	// filerMaxChunkSizeMB keeps the chunk size within an int32, as
-	// requestChunkSize does.
+	// filerMaxChunkSizeMB keeps the chunk size within an int32.
 	filerMaxChunkSizeMB = math.MaxInt32 / (1024 * 1024) // 2047
+	// requestMaxChunkSizeMB is the largest chunk that ?maxMB asks for, unless
+	// -maxMB is larger: volume servers take no larger one by default.
+	requestMaxChunkSizeMB = 256
 )
 
 // uploadCharge is the bytes r reserves against the in-flight upload budget.
@@ -208,12 +210,9 @@ func (fs *FilerServer) uploadCharge(r *http.Request) int64 {
 	limit := fs.option.ConcurrentUploadLimit
 	query := r.URL.Query()
 	chunk := int64(fs.requestChunkSize(query))
-	if chunk <= 0 {
-		chunk = filerDefaultChunkSizeMB << 20
-	}
-	chunk = min(chunk, filerMaxChunkSizeMB<<20)
 	inline := (r.Method == http.MethodPost || r.Method == http.MethodPut) && (query.Get("saveInside") == "true" || util.IsEqualOrUnder(r.URL.Path, filer.DirectoryEtcRoot))
 	if isExtractZip(r) {
+		chunk = int64(fs.extractChunkSize(query))
 		// From the root, a member can be named etc/...
 		if root := extractZipRoot(r); inline || root == "" || util.IsEqualOrUnder(root, filer.DirectoryEtcRoot) {
 			chunk = max(chunk, saveInsideMaxBytes)
@@ -226,7 +225,7 @@ func (fs *FilerServer) uploadCharge(r *http.Request) int64 {
 		}
 		return limit
 	}
-	return util.GatewayUploadCharge(r.ContentLength, chunk, limit)
+	return min(util.GatewayUploadCharge(r.ContentLength, chunk, limit), fs.maxChunkBuffers(chunk)*chunk)
 }
 
 // withUploadCharge records charged on r's context when the upload budget is
