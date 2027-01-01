@@ -200,10 +200,8 @@ func (s *AdminServer) GetObjectStoreUserDetails(username string) (*UserDetails, 
 	// legacy Actions list). Surface their names alongside attached policies so
 	// the admin reflects the user's actual permissions rather than only the
 	// (potentially overridden) Actions.
-	if inlinePolicyNames, err := s.credentialManager.ListUserInlinePolicies(ctx, username); err != nil {
+	if details.InlinePolicyNames, err = s.credentialManager.ListUserInlinePolicies(ctx, username); err != nil {
 		glog.Warningf("failed to list inline policies for user %s: %v", username, err)
-	} else if len(inlinePolicyNames) > 0 {
-		details.PolicyNames = append(details.PolicyNames, inlinePolicyNames...)
 	}
 
 	// Set email from account if available
