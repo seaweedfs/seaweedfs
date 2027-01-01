@@ -502,17 +502,17 @@ func TestOwnerIsAskedAsAFiler(t *testing.T) {
 func TestLinkRecordWhileItsBucketMoves(t *testing.T) {
 	master := &shardMaster{leaseMs: 10_000}
 	address := startFakeMasterServerForLeaderLookup(t, master)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	id := filer.NewHardLinkId()
 	var filers []*FilerServer
 	for i, record := range []string{"", "old", "new"} {
 		fs := newShardTestFilerOn(t, address, newLevelDB3Store(t))
 		fs.option.Host = pb.ServerAddress(strings.Replace(string(fs.option.Host), ":1.", fmt.Sprintf(":%d.", i+1), 1))
-		require.NoError(t, fs.filer.Store.KvPut(filer.WithKvPath(ctx, "/buckets/b/f"), id, []byte(record+"record")))
-		require.NoError(t, fs.filer.Store.KvPut(filer.WithKvPath(ctx, "/buckets/b/f"), filer.LinkPathsKey(id), []byte(record+"paths")))
+		require.NoError(t, fs.filer.Store.KvPut(filer.WithKvPath(t.Context(), "/buckets/b/f"), id, []byte(record+"record")))
+		require.NoError(t, fs.filer.Store.KvPut(filer.WithKvPath(t.Context(), "/buckets/b/f"), filer.LinkPathsKey(id), []byte(record+"paths")))
 		filers = append(filers, fs)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	asked, old, next := filers[0], filers[1], filers[2]
 	master.set(1, old.option.Host, 10_000)
 	require.NoError(t, asked.renewBucketLease(ctx))
