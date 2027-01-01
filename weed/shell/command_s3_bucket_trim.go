@@ -73,8 +73,9 @@ func (c *commandS3BucketTrim) Help() string {
 	that. The age is the time since an object was created or last modified,
 	whichever was later, to the minute. A copy can have the modification time of
 	what it was copied from. The filer hears of the writes to a file that is open
-	on a mount every two minutes: with less than -minAge=5m, such a file can go
-	while it is still being written.
+	on a mount every two minutes, unless the mount has another
+	-metadataFlushSeconds: with less than -minAge=5m, such a file can go while it
+	is still being written.
 
 	With -keepNewestMB the size is what the objects add up to. A bucket quota
 	goes by what the volumes hold, which can be more: unfinished uploads count
