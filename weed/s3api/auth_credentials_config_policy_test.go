@@ -86,6 +86,11 @@ func (s *configPolicyTest) create(name string) *iamError {
 	return iamErr
 }
 
+func (s *configPolicyTest) createVersion() *iamError {
+	_, iamErr := s.api.CreatePolicyVersion(context.Background(), url.Values{"PolicyArn": {iamPolicyArn("file-policy")}, "PolicyDocument": {readPicsDocument}, "SetAsDefault": {"true"}})
+	return iamErr
+}
+
 // requireReads checks, in the IAM manager and in the gateway's own engine, which
 // of the buckets docs and pics file-policy lets its holders read.
 func (s *configPolicyTest) requireReads(docs, pics bool, step string) {
@@ -132,18 +137,17 @@ func TestConfigFilePolicyKeepsItsDocument(t *testing.T) {
 
 			requireIamErrorCode(t, s.create("file-policy"), iam.ErrCodeEntityAlreadyExistsException)
 			require.Nil(t, s.create("new-policy"))
+			requireIamErrorCode(t, s.createVersion(), iam.ErrCodeUnmodifiableEntityException)
 
 			s.store(readPicsDocument)
 			s.requireReads(true, false, "stored")
 			require.NoError(t, s.iam.PutPolicy("file-policy", readPicsDocument))
 			s.requireReads(true, false, "pushed")
 
-			arn := iamPolicyArn("file-policy")
-			_, iamErr := s.api.CreatePolicyVersion(context.Background(), url.Values{"PolicyArn": {arn}, "PolicyDocument": {readPicsDocument}, "SetAsDefault": {"true"}})
-			requireIamErrorCode(t, iamErr, iam.ErrCodeUnmodifiableEntityException)
+			requireIamErrorCode(t, s.createVersion(), iam.ErrCodeUnmodifiableEntityException)
 
 			// The stored copy can be cleaned up, the policy of the file stays.
-			_, iamErr = s.api.DeletePolicy(context.Background(), url.Values{"PolicyArn": {arn}})
+			_, iamErr := s.api.DeletePolicy(context.Background(), url.Values{"PolicyArn": {iamPolicyArn("file-policy")}})
 			require.Nil(t, iamErr)
 			stored, err := s.iam.credentialManager.GetPolicy(context.Background(), "file-policy")
 			require.NoError(t, err)

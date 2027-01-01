@@ -1271,15 +1271,15 @@ func (e *EmbeddedIamApi) CreatePolicyVersion(ctx context.Context, values url.Val
 	if err != nil {
 		return resp, &iamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
 	}
+	if e.iam != nil && e.iam.isStaticPolicy(policyName) {
+		return resp, &iamError{Code: iam.ErrCodeUnmodifiableEntityException, Error: fmt.Errorf("policy %s is defined in a config file; change it there", policyName)}
+	}
 	existing, err := e.credentialManager.GetPolicy(ctx, policyName)
 	if err != nil {
 		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 	}
 	if existing == nil {
 		return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("policy %s not found", policyName)}
-	}
-	if e.iam != nil && e.iam.isStaticPolicy(policyName) {
-		return resp, &iamError{Code: iam.ErrCodeUnmodifiableEntityException, Error: fmt.Errorf("policy %s is defined in a config file; change it there", policyName)}
 	}
 	if err := e.credentialManager.UpdatePolicy(ctx, policyName, policyDocument); err != nil {
 		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}

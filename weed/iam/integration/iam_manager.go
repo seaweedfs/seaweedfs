@@ -650,7 +650,8 @@ func (m *IAMManager) SetUserStore(store UserStore) {
 	m.userStore = store
 }
 
-// LoadStaticPolicies installs the policies of the IAM config file.
+// LoadStaticPolicies installs the policies of the IAM config file. A persistent store
+// gets them too: there they can be listed and attached, and servers without the file use them.
 func (m *IAMManager) LoadStaticPolicies(ctx context.Context, policies map[string]*policy.PolicyDocument) {
 	m.staticPolicies = make(map[string]*iam_pb.Policy, len(policies))
 	for name, document := range policies {
