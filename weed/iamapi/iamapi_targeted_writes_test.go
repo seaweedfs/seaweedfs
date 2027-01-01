@@ -149,6 +149,23 @@ func TestIamApiDeleteUserRefusedWithServiceAccounts(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestIamApiDeleteUserFinishesAnEarlierDelete(t *testing.T) {
+	srv, cm, _, _ := targetedIamApiServer()
+	ctx := context.Background()
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice", "bob"}}))
+
+	for _, want := range []int{http.StatusOK, http.StatusNotFound} {
+		req, _ := iam.New(session.New()).DeleteUserRequest(&iam.DeleteUserInput{UserName: aws.String("alice")})
+		_ = req.Build()
+		resp, err := executeRequestWith(srv, req.HTTPRequest, nil)
+		require.NoError(t, err)
+		require.Equal(t, want, resp.Code)
+		g, err := cm.GetGroup(ctx, "devs")
+		require.NoError(t, err)
+		require.Equal(t, []string{"bob"}, g.Members)
+	}
+}
+
 func TestIamApiRenamedUserInheritsNothing(t *testing.T) {
 	srv, cm, _, _ := targetedIamApiServer()
 	ctx := context.Background()

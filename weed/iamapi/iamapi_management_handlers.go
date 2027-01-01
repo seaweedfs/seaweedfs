@@ -1859,13 +1859,15 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		userName := values.Get("UserName")
 		var err *IamError
 		response, err = iama.DeleteUser(s3cfg, userName)
-		if err != nil {
+		cm := iama.targetedCredentialManager(userName)
+		if err != nil && (cm == nil || err.Code != iam.ErrCodeNoSuchEntityException) {
 			writeIamErrorResponse(w, r, reqID, err)
 			return
 		}
 		// Targeted delete: one record removed and one removal propagated, plus what belongs to
-		// the user, instead of rewriting every remaining identity.
-		if cm := iama.targetedCredentialManager(userName); cm != nil {
+		// the user, instead of rewriting every remaining identity. A user without a record may
+		// be one whose earlier delete failed after that; this finishes it.
+		if cm != nil {
 			if err := cm.DeleteUser(r.Context(), userName); err != nil {
 				writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
 				return

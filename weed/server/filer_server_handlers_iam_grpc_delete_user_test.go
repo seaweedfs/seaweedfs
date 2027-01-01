@@ -190,6 +190,13 @@ func TestIamGrpc_NewUserInheritsNothing(t *testing.T) {
 			_, err := s.CreateUser(ctx, &iam_pb.CreateUserRequest{Identity: &iam_pb.Identity{Name: name}})
 			return err
 		},
+		"UpdateUser": func(s *IamGrpcServer, ctx context.Context, name string) error {
+			if _, err := s.CreateUser(ctx, &iam_pb.CreateUserRequest{Identity: &iam_pb.Identity{Name: "dave"}}); err != nil {
+				return err
+			}
+			_, err := s.UpdateUser(ctx, &iam_pb.UpdateUserRequest{Username: "dave", Identity: &iam_pb.Identity{Name: name}})
+			return err
+		},
 		"PutConfiguration": func(s *IamGrpcServer, ctx context.Context, name string) error {
 			_, err := s.PutConfiguration(ctx, &iam_pb.PutConfigurationRequest{Configuration: &iam_pb.S3ApiConfiguration{
 				Identities: []*iam_pb.Identity{{Name: "alice"}, {Name: "bob"}, {Name: name}},
@@ -221,7 +228,7 @@ func TestIamGrpc_NewUserInheritsNothing(t *testing.T) {
 			require.Equal(t, []string{"alice", "bob"}, g.Members)
 			_, err = store.GetServiceAccount(ctx, "sa:carol:1")
 			require.ErrorIs(t, err, credential.ErrServiceAccountNotFound)
-			if name == "CreateUser" {
+			if name != "PutConfiguration" {
 				_, err = store.GetServiceAccount(ctx, "sa:bob:1")
 				require.NoError(t, err)
 			}
@@ -239,4 +246,14 @@ func TestIamGrpc_CreatingAnExistingUserKeepsWhatItHas(t *testing.T) {
 	g, err := store.GetGroup(ctx, "devs")
 	require.NoError(t, err)
 	require.Equal(t, []string{"alice", "bob"}, g.Members)
+}
+
+func TestIamGrpc_RenamingAMissingUserRemovesNothing(t *testing.T) {
+	s, ctx, store := newDeleteUserTestServer(t)
+	require.NoError(t, store.PutUserInlinePolicy(ctx, "carol", "old", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+	_, err := s.UpdateUser(ctx, &iam_pb.UpdateUserRequest{Username: "nobody", Identity: &iam_pb.Identity{Name: "carol"}})
+	requireCode(t, err, codes.NotFound)
+	names, err := store.ListUserInlinePolicies(ctx, "carol")
+	require.NoError(t, err)
+	require.Equal(t, []string{"old"}, names)
 }

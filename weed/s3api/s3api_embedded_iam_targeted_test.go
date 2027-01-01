@@ -546,6 +546,21 @@ func TestEmbeddedIamDeleteUserRefusedWithServiceAccounts(t *testing.T) {
 	executeAction(t, api, url.Values{"Action": {"DeleteUser"}, "UserName": {"bob"}})
 }
 
+func TestEmbeddedIamDeleteUserFinishesAnEarlierDelete(t *testing.T) {
+	api, _ := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{})
+	ctx := context.Background()
+	require.NoError(t, api.credentialManager.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice", "bob"}}))
+
+	executeAction(t, api, url.Values{"Action": {"DeleteUser"}, "UserName": {"alice"}})
+	g, err := api.credentialManager.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	require.Equal(t, []string{"bob"}, g.Members)
+
+	_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"DeleteUser"}, "UserName": {"alice"}}, false, "")
+	require.NotNil(t, iamErr, "nothing is left")
+	require.Equal(t, iam.ErrCodeNoSuchEntityException, iamErr.Code)
+}
+
 func TestEmbeddedIamRenamedUserInheritsNothing(t *testing.T) {
 	api, _ := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "alice"}}})
 	ctx := context.Background()

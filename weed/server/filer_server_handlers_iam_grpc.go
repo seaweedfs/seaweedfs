@@ -272,7 +272,15 @@ func (s *IamGrpcServer) UpdateUser(ctx context.Context, req *iam_pb.UpdateUserRe
 		return nil, status.Errorf(codes.FailedPrecondition, "credential manager is not configured")
 	}
 
-	err := s.credentialManager.UpdateUser(ctx, req.Username, req.Identity)
+	var err error
+	if newName := req.Identity.Name; newName != "" && newName != req.Username {
+		s.groupMu.Lock()
+		defer s.groupMu.Unlock()
+		err = s.clearNameForRename(ctx, req.Username, newName)
+	}
+	if err == nil {
+		err = s.credentialManager.UpdateUser(ctx, req.Username, req.Identity)
+	}
 	if err != nil {
 		if err == credential.ErrUserNotFound {
 			return nil, status.Errorf(codes.NotFound, "user %s not found", req.Username)
@@ -285,6 +293,17 @@ func (s *IamGrpcServer) UpdateUser(ctx context.Context, req *iam_pb.UpdateUserRe
 	}
 
 	return &iam_pb.UpdateUserResponse{}, nil
+}
+
+// clearNameForRename removes what an earlier user left under the new name of a user.
+func (s *IamGrpcServer) clearNameForRename(ctx context.Context, username, newName string) error {
+	if err := credential.ValidateUserOrGroupName(newName); err != nil {
+		return err
+	}
+	if _, err := s.credentialManager.GetUser(ctx, username); err != nil {
+		return err
+	}
+	return s.credentialManager.ClearUserLeftovers(ctx, newName)
 }
 
 func (s *IamGrpcServer) DeleteUser(ctx context.Context, req *iam_pb.DeleteUserRequest) (*iam_pb.DeleteUserResponse, error) {
@@ -308,7 +327,7 @@ func (s *IamGrpcServer) DeleteUser(ctx context.Context, req *iam_pb.DeleteUserRe
 			return nil, status.Errorf(codes.NotFound, "user %s not found", req.Username)
 		}
 		if errors.Is(err, credential.ErrUserHasServiceAccounts) {
-			return nil, status.Errorf(codes.FailedPrecondition, "cannot delete user %s: %v", req.Username, err)
+			return nil, status.Error(codes.FailedPrecondition, err.Error()) // the grpc store reads the message
 		}
 		glog.Errorf("Failed to delete user %s: %v", req.Username, err)
 		return nil, status.Errorf(codes.Internal, "failed to delete user: %v", err)

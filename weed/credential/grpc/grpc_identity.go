@@ -2,6 +2,8 @@ package grpc
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -73,12 +75,22 @@ func (store *IamGrpcStore) UpdateUser(ctx context.Context, username string, iden
 }
 
 func (store *IamGrpcStore) DeleteUser(ctx context.Context, username string) error {
-	return store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
+	err := store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
 		_, err := client.DeleteUser(ctx, &iam_pb.DeleteUserRequest{
 			Username: username,
 		})
 		return err
 	})
+	switch status.Code(err) {
+	case codes.NotFound:
+		return credential.ErrUserNotFound
+	case codes.FailedPrecondition:
+		// The filer uses this code for other reasons too.
+		if detail, ok := strings.CutPrefix(status.Convert(err).Message(), credential.ErrUserHasServiceAccounts.Error()); ok {
+			return fmt.Errorf("%w%s", credential.ErrUserHasServiceAccounts, detail)
+		}
+	}
+	return err
 }
 
 func (store *IamGrpcStore) ListUsers(ctx context.Context) ([]string, error) {

@@ -29,7 +29,8 @@ func (cm *CredentialManager) filerKeepsReferences() bool {
 
 // ClearUserLeftovers removes what an earlier user left under a name that a new user is about to
 // get. A user that is there already keeps everything. It fails if it cannot tell whether a name
-// with leftovers is free.
+// with leftovers is free. With the grpc store it does nothing: the filer does this when it
+// creates or renames the user.
 func (cm *CredentialManager) ClearUserLeftovers(ctx context.Context, username string) error {
 	if cm.filerKeepsReferences() || cm.IsStaticIdentity(username) {
 		return nil

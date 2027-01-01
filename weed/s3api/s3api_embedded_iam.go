@@ -3546,12 +3546,14 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		userName := values.Get("UserName")
 		var iamErr *iamError
 		response, iamErr = e.DeleteUser(s3cfg, userName)
-		if iamErr != nil {
+		targeted := e.canPersistIdentity(skipPersist, userName)
+		if iamErr != nil && (!targeted || iamErr.Code != iam.ErrCodeNoSuchEntityException) {
 			return nil, iamErr
 		}
 		// Targeted delete: one record removed and one removal propagated, plus what belongs to
-		// the user, instead of rewriting every remaining identity.
-		if e.canPersistIdentity(skipPersist, userName) {
+		// the user, instead of rewriting every remaining identity. A user without a record may
+		// be one whose earlier delete failed after that; this finishes it.
+		if targeted {
 			if err := e.credentialManager.DeleteUser(ctx, userName); err != nil {
 				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
 			}

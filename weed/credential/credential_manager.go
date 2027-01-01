@@ -232,6 +232,9 @@ func (cm *CredentialManager) DeleteUser(ctx context.Context, username string) er
 	if cm.filerKeepsReferences() {
 		return cm.Store.DeleteUser(ctx, username)
 	}
+	if username == "" {
+		return ErrUserNotFound
+	}
 	accounts, err := cm.serviceAccountsOf(ctx, username)
 	if err != nil {
 		return err
