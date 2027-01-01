@@ -112,6 +112,28 @@ func TestS3BucketQuotaEnforceKeepsBucketLockedMeanwhile(t *testing.T) {
 	assert.NotContains(t, out.String(), "writable again")
 }
 
+// fs.configure -readOnly takes over a flag that a quota has set, and -readOnly=false
+// leaves the bucket to its quota again.
+func TestFsConfigureReadOnlyIsNotUpToTheQuota(t *testing.T) {
+	const prefix = "/buckets/b/"
+	s := newBucketAdoptTestFilerServer(t, &filer_pb.FilerConf_PathConf{LocationPrefix: prefix, ReadOnly: true})
+	commandEnv, cleanup := newFsTestCommandEnv(t, s)
+	defer cleanup()
+	configure := func(args ...string) *filer.FilerConf {
+		require.NoError(t, (&commandFsConfigure{}).Do(append([]string{"-locationPrefix=" + prefix, "-apply"}, args...), commandEnv, io.Discard))
+		return s.savedConf()
+	}
+
+	assert.True(t, configure("-ttl=1d").ClearReadOnly(prefix), "the quota's flag")
+	assert.False(t, configure("-readOnly").ClearReadOnly(prefix))
+	assert.False(t, configure("-ttl=7d").ClearReadOnly(prefix), "another setting is changed")
+
+	conf := configure("-readOnly=false")
+	assert.False(t, conf.MatchStorageRule(prefix).ReadOnly)
+	conf.ApplyBucketQuotaReadOnly(prefix, 150, 100)
+	assert.True(t, conf.ClearReadOnly(prefix))
+}
+
 func TestFsConfigureRejectsTtlTheFilerRefuses(t *testing.T) {
 	for _, ttl := range []string{"69y", "100y", "255y"} {
 		err := (&commandFsConfigure{}).Do([]string{"-locationPrefix=/data/", "-ttl=" + ttl}, nil, io.Discard)

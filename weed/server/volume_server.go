@@ -173,7 +173,11 @@ func NewVolumeServer(adminMux, publicMux *http.ServeMux, ip string,
 		vs.vacuumCommitSlots = make(chan struct{}, maxParallelVacuumCommits)
 	}
 
-	whiteList = append(whiteList, security.WhiteListSetting(v)...)
+	whiteListSetting, err := security.WhiteListSetting(v)
+	if err != nil {
+		glog.Fatal(err)
+	}
+	whiteList = append(whiteList, whiteListSetting...)
 	vs.guard = security.NewGuard(whiteList, signingKey, expiresAfterSec, readSigningKey, readExpiresAfterSec, v.GetString("jwt.signing.previous_key"), v.GetString("jwt.signing.read.previous_key"))
 	if err := vs.guard.CheckWhiteList(); err != nil {
 		glog.Fatal(err)

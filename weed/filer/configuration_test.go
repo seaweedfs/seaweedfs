@@ -105,15 +105,19 @@ func TestFilersStartedTogetherUseOneStoreId(t *testing.T) {
 	})
 }
 
-// Only the id of an empty store that others can share is waited for.
-func TestStoreIdIsWaitedForOnlyOnAnEmptySharedStore(t *testing.T) {
+// Only an empty store that others can share is waited for, and one from before
+// stores had a group: filers of two groups can start on it together.
+func TestStoreIsWaitedForOnlyWhenEmptyOrWithoutGroup(t *testing.T) {
 	for _, tc := range []struct {
 		store, entry string
+		hasGroup     bool
 		want         time.Duration
 	}{
-		{"mysql", "", storeSignatureSettleTime},
-		{"mysql", "/buckets", 0},
-		{"leveldb2", "", 0},
+		{"mysql", "", true, storeSignatureSettleTime},
+		{"mysql", "/buckets", true, 0},
+		{"mysql", "/buckets", false, storeSignatureSettleTime},
+		{"leveldb2", "", true, 0},
+		{"leveldb2", "/buckets", false, 0},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			configureTestStore(t, tc.store)
@@ -122,9 +126,12 @@ func TestStoreIdIsWaitedForOnlyOnAnEmptySharedStore(t *testing.T) {
 				configuredTest.store.entries[tc.entry] = &Entry{FullPath: util.FullPath(tc.entry)}
 			}
 			f := newUnconfiguredFiler(t)
+			if tc.hasGroup {
+				configuredTest.store.kv[FilerStoreGroup] = FilerStoreGroupValue(f.MasterClient.FilerGroup)
+			}
 			start := time.Now()
 			f.LoadConfiguration(util.GetViper())
-			assert.Equal(t, tc.want, time.Since(start), "%s with %q", tc.store, tc.entry)
+			assert.Equal(t, tc.want, time.Since(start), "%s with %q, group %t", tc.store, tc.entry, tc.hasGroup)
 			assert.Equal(t, int32(7), f.Signature)
 		})
 	}

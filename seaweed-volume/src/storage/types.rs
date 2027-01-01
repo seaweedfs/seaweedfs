@@ -199,7 +199,9 @@ impl From<Size> for i32 {
 /// Without `5bytes` feature (matching Go default build):
 ///   4 bytes can address up to 32GB.
 ///   On-disk layout: [b3][b2][b1][b0] (big-endian 4 bytes)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+///
+/// Not `Ord`: derived, it would compare the low byte first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Offset {
     pub b0: u8,
     pub b1: u8,

@@ -22,6 +22,8 @@ recursive_delete = false
 # Avoid a name a bucket maps to: deleting that bucket drops the collection.
 # Keep the target stable: log chunks written under an older value are not
 # moved, and old log entries keep referencing that collection's volumes.
+# A filer group has its own: the name follows the group and a "_", as in
+# "group1__meta".
 #metaLog.collection = "_meta"
 #metaLog.replication = ""
 # volumes added each time the metadata log collection needs to grow.

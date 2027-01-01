@@ -46,6 +46,14 @@ func SetScanPageSizeForTest(n int) int {
 // entries go to fn, so fn may read the store through the context it receives
 // (which carries the transaction) on the same connection.
 func (store *AbstractSqlStore) ScanEntries(ctx context.Context, dirPath util.FullPath, fn func(ctx context.Context, entry *filer.Entry) error) error {
+	if store.ScanDB == nil && store.scanSlots != nil {
+		select {
+		case store.scanSlots <- struct{}{}:
+			defer func() { <-store.scanSlots }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	cachedBuckets := store.cachedBucketNames()
 
 	tx, err := store.beginSnapshotTx(ctx)

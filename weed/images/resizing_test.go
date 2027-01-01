@@ -17,7 +17,7 @@ func TestResizing(t *testing.T) {
 
 	dat, _ := os.ReadFile(fname)
 
-	resized, _, _ := Resized(".webp", bytes.NewReader(dat), 100, 30, "")
+	resized, _, _ := Resized(t.Context(), ".webp", bytes.NewReader(dat), 100, 30, "")
 	buf := new(bytes.Buffer)
 	buf.ReadFrom(resized)
 
@@ -40,7 +40,7 @@ func TestResizedByOneSide(t *testing.T) {
 	} {
 		for _, mode := range []string{"", "fit", "fill"} {
 			t.Run(fmt.Sprintf("width=%d,height=%d,mode=%s", tc.width, tc.height, mode), func(t *testing.T) {
-				resized, w, h := Resized(".png", bytes.NewReader(src.Bytes()), tc.width, tc.height, mode)
+				resized, w, h := Resized(t.Context(), ".png", bytes.NewReader(src.Bytes()), tc.width, tc.height, mode)
 				config, err := png.DecodeConfig(resized)
 				if err != nil {
 					t.Fatalf("not an image: %v", err)
@@ -78,7 +78,7 @@ func TestResizedByBothSides(t *testing.T) {
 		{99, 100000, "fill", 1, 100},
 	} {
 		t.Run(fmt.Sprintf("width=%d,height=%d,mode=%s", tc.width, tc.height, tc.mode), func(t *testing.T) {
-			resized, w, h := Resized(".png", bytes.NewReader(src.Bytes()), tc.width, tc.height, tc.mode)
+			resized, w, h := Resized(t.Context(), ".png", bytes.NewReader(src.Bytes()), tc.width, tc.height, tc.mode)
 			config, err := png.DecodeConfig(resized)
 			if err != nil {
 				t.Fatalf("not an image: %v", err)
@@ -108,7 +108,7 @@ func TestResizedFromANarrowSource(t *testing.T) {
 		t.Run(fmt.Sprintf("width=%d,height=%d,mode=%s", tc.width, tc.height, tc.mode), func(t *testing.T) {
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
-			_, w, h := Resized(".png", bytes.NewReader(src.Bytes()), tc.width, tc.height, tc.mode)
+			_, w, h := Resized(t.Context(), ".png", bytes.NewReader(src.Bytes()), tc.width, tc.height, tc.mode)
 			runtime.ReadMemStats(&after)
 			if w != tc.wantWidth || h != tc.wantHeight {
 				t.Errorf("got %dx%d, want %dx%d", w, h, tc.wantWidth, tc.wantHeight)

@@ -168,6 +168,9 @@ blockNodes:
     dataPort: 19101
     controlPort: 19102
     poolID: pool-a
+    # The size of the node's storage pool. A volume larger than freeBytes (when
+    # unset: totalBytes) gets no replica on this node. Neither is measured or
+    # counted down: a larger pool than the disk is not refused.
     totalBytes: 1073741824
     freeBytes: 1073741824
 

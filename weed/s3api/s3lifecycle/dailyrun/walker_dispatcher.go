@@ -34,9 +34,8 @@ type WalkerDispatcher struct {
 // Compile-time check.
 var _ bootstrap.Dispatcher = (*WalkerDispatcher)(nil)
 
-// Delete classifies non-DONE server outcomes as errors so the walker
-// halts and the caller persists progress under the bootstrap
-// checkpoint rather than silently skipping objects.
+// Delete classifies non-DONE server outcomes as bootstrap.ErrUnresolved, so
+// the walk knows that it left an object behind.
 func (d *WalkerDispatcher) Delete(ctx context.Context, action *engine.CompiledAction, entry *bootstrap.Entry) error {
 	if d == nil || d.Client == nil {
 		return fmt.Errorf("walker dispatch: nil client")
@@ -87,10 +86,8 @@ func (d *WalkerDispatcher) Delete(ctx context.Context, action *engine.CompiledAc
 			resp.Outcome, resp.Reason, action.Bucket, objectPath, action.Key.ActionKind)
 		return nil
 	default:
-		// RETRY_LATER / BLOCKED / UNSPECIFIED: surface as error so the
-		// walk halts at this entry and resumes from
-		// Checkpoint.LastScannedPath on the next run.
-		return fmt.Errorf("walker dispatch %s/%s %s: outcome=%s reason=%s",
-			action.Bucket, objectPath, action.Key.ActionKind, resp.Outcome, resp.Reason)
+		// RETRY_LATER / BLOCKED / UNSPECIFIED
+		return fmt.Errorf("walker dispatch %s/%s %s: %w: outcome=%s reason=%s",
+			action.Bucket, objectPath, action.Key.ActionKind, bootstrap.ErrUnresolved, resp.Outcome, resp.Reason)
 	}
 }

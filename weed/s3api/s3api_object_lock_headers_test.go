@@ -424,6 +424,18 @@ func TestValidateObjectLockHeaders(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
+	t.Run("Object lock parameters that are only in the query", func(t *testing.T) {
+		for _, query := range []string{"x-amz-object-lock-legal-hold=ON", "X-Amz-Object-Lock-Mode=COMPLIANCE", "x-amz-object-lock-retain-until-date=2100-01-01T00:00:00Z"} {
+			req := httptest.NewRequest("PUT", "/bucket/object?"+query, nil)
+			err := s3a.validateObjectLockHeaders(req, "bucket", "object", true)
+			assert.ErrorIs(t, err, ErrObjectLockInQuery, query)
+			assert.Equal(t, s3err.ErrInvalidRequest, mapValidationErrorToS3Error(err))
+		}
+		req := httptest.NewRequest("PUT", "/bucket/object?x-amz-object-lock-legal-hold=ON", nil)
+		req.Header.Set(s3_constants.AmzObjectLockLegalHold, "ON")
+		assert.NoError(t, s3a.validateObjectLockHeaders(req, "bucket", "object", true))
+	})
+
 	t.Run("Valid legal hold ON on versioned bucket", func(t *testing.T) {
 		req := httptest.NewRequest("PUT", "/bucket/object", nil)
 		req.Header.Set(s3_constants.AmzObjectLockLegalHold, "ON")

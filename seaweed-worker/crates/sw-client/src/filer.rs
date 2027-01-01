@@ -980,6 +980,7 @@ impl FilerClient {
             lock: Some(lock),
             locks: keepalive,
             cooling_probe: false,
+            ..Default::default()
         };
         let resp = self
             .inner

@@ -15,7 +15,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -2017,18 +2016,25 @@ func (s3a *S3ApiServer) streamDecryptedRangeFromChunks(ctx context.Context, w io
 	totalWritten := int64(0)
 	targetOffset := offset
 
-	// Beside chunks with a key of their own, the others of an SSE-S3 object are
-	// plain data. The chunks of the range may not tell.
-	plainBesideKeyed := false
-	if sseType == s3_constants.SSETypeS3 {
-		plainBesideKeyed = hasOwnSSEKey(resolvedChunks, filer_pb.SSEType_SSE_S3) || hasOwnSSEKey(entry.GetChunks(), filer_pb.SSEType_SSE_S3)
-		if !plainBesideKeyed && filer.HasChunkManifest(entry.GetChunks()) {
-			allChunks, _, err := filer.ResolveChunkManifest(ctx, lookupFileIdFn, entry.GetChunks(), 0, math.MaxInt64, s3a.filerClient, true)
-			if err != nil {
-				return 0, err
-			}
-			plainBesideKeyed = hasOwnSSEKey(allChunks, filer_pb.SSEType_SSE_S3)
+	// Beside chunks with a key of their own, the others are plain data. Without
+	// any, all chunks are one stream under the key of the entry. The chunks of the
+	// range may not tell.
+	var chunkSSEType filer_pb.SSEType
+	switch sseType {
+	case s3_constants.SSETypeC:
+		chunkSSEType = filer_pb.SSEType_SSE_C
+	case s3_constants.SSETypeKMS:
+		chunkSSEType = filer_pb.SSEType_SSE_KMS
+	case s3_constants.SSETypeS3:
+		chunkSSEType = filer_pb.SSEType_SSE_S3
+	}
+	keyedByChunk := s3_sse.HasOwnKey(resolvedChunks, chunkSSEType) || s3_sse.HasOwnKey(entry.GetChunks(), chunkSSEType)
+	if !keyedByChunk && filer.HasChunkManifest(entry.GetChunks()) {
+		allChunks, _, err := filer.ResolveChunkManifest(ctx, lookupFileIdFn, entry.GetChunks(), 0, math.MaxInt64, s3a.filerClient, true)
+		if err != nil {
+			return 0, err
 		}
+		keyedByChunk = s3_sse.HasOwnKey(allChunks, chunkSSEType)
 	}
 
 	// Stream each chunk view
@@ -2062,20 +2068,17 @@ func (s3a *S3ApiServer) streamDecryptedRangeFromChunks(ctx context.Context, w io
 		var decryptedChunkReader io.Reader
 		var err error
 
-		switch sseType {
-		case s3_constants.SSETypeC:
-			decryptedChunkReader, err = s3a.decryptSSECChunkView(ctx, fileChunk, chunkView, decryptionKey.(*SSECustomerKey))
-		case s3_constants.SSETypeKMS:
-			decryptedChunkReader, err = s3a.decryptSSEKMSChunkView(ctx, fileChunk, chunkView, decryptionKey.(*SSEKMSKey))
-		case s3_constants.SSETypeS3:
-			if plainBesideKeyed && fileChunk.GetSseType() == filer_pb.SSEType_NONE {
-				decryptedChunkReader, err = s3a.fetchChunkViewData(ctx, chunkView)
-			} else {
-				decryptedChunkReader, err = s3a.decryptSSES3ChunkView(ctx, fileChunk, chunkView, entry)
-			}
-		default:
-			// Non-encrypted chunk
+		switch {
+		case !keyedByChunk:
+			decryptedChunkReader, err = s3a.decryptEntryStreamView(ctx, chunkView, entry, decryptionKey)
+		case fileChunk.GetSseType() == filer_pb.SSEType_NONE:
 			decryptedChunkReader, err = s3a.fetchChunkViewData(ctx, chunkView)
+		case sseType == s3_constants.SSETypeC:
+			decryptedChunkReader, err = s3a.decryptSSECChunkView(ctx, fileChunk, chunkView, decryptionKey.(*SSECustomerKey))
+		case sseType == s3_constants.SSETypeKMS:
+			decryptedChunkReader, err = s3a.decryptSSEKMSChunkView(ctx, fileChunk, chunkView, decryptionKey.(*SSEKMSKey))
+		default:
+			decryptedChunkReader, err = s3a.decryptSSES3ChunkView(ctx, fileChunk, chunkView)
 		}
 
 		if err != nil {
@@ -2136,6 +2139,63 @@ func writeZeroBytes(ctx context.Context, w io.Writer, n int64) error {
 		n -= int64(written)
 	}
 	return nil
+}
+
+// decryptEntryStreamView decrypts a chunk view of an object that is one stream
+// under the key of the entry, such as one written before chunks had metadata.
+func (s3a *S3ApiServer) decryptEntryStreamView(ctx context.Context, chunkView *filer.ChunkView, entry *filer_pb.Entry, decryptionKey interface{}) (io.Reader, error) {
+	// An IV moves by whole blocks.
+	skip := chunkView.ViewOffset % s3_constants.AESBlockSize
+	start := chunkView.ViewOffset - skip
+
+	var decrypt func(io.Reader) (io.Reader, error)
+	switch key := decryptionKey.(type) {
+	case *SSECustomerKey:
+		iv, err := GetSSECIVFromMetadata(entry.Extended)
+		if err != nil {
+			return nil, err
+		}
+		decrypt = func(r io.Reader) (io.Reader, error) {
+			return CreateSSECDecryptedReaderWithOffset(r, key, iv, uint64(start))
+		}
+	case *SSEKMSKey:
+		moved := *key
+		moved.ChunkOffset += start
+		decrypt = func(r io.Reader) (io.Reader, error) {
+			return CreateSSEKMSDecryptedReader(r, &moved)
+		}
+	case *SSES3Key:
+		iv, err := GetSSES3IV(entry, key, GetSSES3KeyManager())
+		if err != nil {
+			return nil, err
+		}
+		if err := ValidateIV(iv, "SSE-S3 IV"); err != nil {
+			return nil, err
+		}
+		// The commitment is to the IV at the start of the object.
+		if err := s3_sse.VerifyKeyCommitment(key.Key, iv, key.Algorithm, key.KeyCommitment); err != nil {
+			return nil, err
+		}
+		moved := *key
+		moved.IV, _ = calculateIVWithOffset(iv, start)
+		moved.KeyCommitment = s3_sse.ComputeKeyCommitment(key.Key, moved.IV, key.Algorithm)
+		decrypt = func(r io.Reader) (io.Reader, error) {
+			return CreateSSES3DecryptedReader(r, &moved, moved.IV)
+		}
+	default:
+		return nil, fmt.Errorf("no key to decrypt with")
+	}
+
+	body, err := s3a.fetchChunkViewData(ctx, chunkView)
+	if err != nil {
+		return nil, err
+	}
+	plain, err := s3_sse.DecryptFrom(body, skip, decrypt)
+	if err != nil {
+		body.Close()
+		return nil, err
+	}
+	return &rc{Reader: plain, Closer: body}, nil
 }
 
 // decryptSSECChunkView decrypts a specific chunk view with SSE-C
@@ -2204,13 +2264,7 @@ func (s3a *S3ApiServer) decryptSSECChunkView(ctx context.Context, fileChunk *fil
 		return &rc{Reader: limitedReader, Closer: fullChunkReader}, nil
 	}
 
-	// Single-part SSE-C: use object-level IV (should not hit this in range path, but handle it)
-	encryptedReader, err := s3a.fetchChunkViewData(ctx, chunkView)
-	if err != nil {
-		return nil, err
-	}
-	// For single-part, the IV is stored at object level, already handled in non-range path
-	return encryptedReader, nil
+	return nil, fmt.Errorf("SSE-C chunk %s of type %s has no metadata", chunkView.FileId, fileChunk.GetSseType())
 }
 
 // decryptSSEKMSChunkView decrypts a specific chunk view with SSE-KMS
@@ -2268,8 +2322,7 @@ func (s3a *S3ApiServer) decryptSSEKMSChunkView(ctx context.Context, fileChunk *f
 		return &rc{Reader: limitedReader, Closer: fullChunkReader}, nil
 	}
 
-	// Non-KMS encrypted chunk
-	return s3a.fetchChunkViewData(ctx, chunkView)
+	return nil, fmt.Errorf("SSE-KMS chunk %s of type %s has no metadata", chunkView.FileId, fileChunk.GetSseType())
 }
 
 // decryptSSES3ChunkView decrypts a specific chunk view with SSE-S3
@@ -2292,7 +2345,7 @@ func (s3a *S3ApiServer) decryptSSEKMSChunkView(ctx context.Context, fileChunk *f
 // This differs from:
 //   - SSE-C: Uses random IV per chunk, no offset calculation
 //   - SSE-KMS: Stores base IV, requires calculateIVWithOffset during decryption
-func (s3a *S3ApiServer) decryptSSES3ChunkView(ctx context.Context, fileChunk *filer_pb.FileChunk, chunkView *filer.ChunkView, entry *filer_pb.Entry) (io.Reader, error) {
+func (s3a *S3ApiServer) decryptSSES3ChunkView(ctx context.Context, fileChunk *filer_pb.FileChunk, chunkView *filer.ChunkView) (io.Reader, error) {
 	// For multipart SSE-S3, each chunk has its own IV in chunk.SseMetadata
 	if fileChunk.GetSseType() == filer_pb.SSEType_SSE_S3 && len(fileChunk.GetSseMetadata()) > 0 {
 		keyManager := GetSSES3KeyManager()
@@ -2341,49 +2394,7 @@ func (s3a *S3ApiServer) decryptSSES3ChunkView(ctx context.Context, fileChunk *fi
 		return &rc{Reader: limitedReader, Closer: fullChunkReader}, nil
 	}
 
-	// Single-part SSE-S3: use object-level IV and key (fallback path)
-	keyData := entry.Extended[s3_constants.SeaweedFSSSES3Key]
-	keyManager := GetSSES3KeyManager()
-	sseS3Key, err := DeserializeSSES3Metadata(keyData, keyManager)
-	if err != nil {
-		return nil, fmt.Errorf("failed to deserialize SSE-S3 metadata: %w", err)
-	}
-
-	// Fetch FULL encrypted chunk
-	fullChunkReader, err := s3a.fetchFullChunk(ctx, chunkView)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch full chunk: %w", err)
-	}
-
-	// Get base IV for single-part object
-	iv, err := GetSSES3IV(entry, sseS3Key, keyManager)
-	if err != nil {
-		fullChunkReader.Close()
-		return nil, fmt.Errorf("failed to get SSE-S3 IV: %w", err)
-	}
-
-	glog.V(4).Infof("Decrypting single-part SSE-S3 chunk %s with entry-level IV length=%d",
-		chunkView.FileId, len(iv))
-
-	decryptedReader, decryptErr := CreateSSES3DecryptedReader(fullChunkReader, sseS3Key, iv)
-	if decryptErr != nil {
-		fullChunkReader.Close()
-		return nil, fmt.Errorf("failed to create S3 decrypted reader: %w", decryptErr)
-	}
-
-	// Skip to position and limit to ViewSize
-	if chunkView.OffsetInChunk > 0 {
-		_, err = io.CopyN(io.Discard, decryptedReader, chunkView.OffsetInChunk)
-		if err != nil {
-			if closer, ok := decryptedReader.(io.Closer); ok {
-				closer.Close()
-			}
-			return nil, fmt.Errorf("failed to skip to offset: %w", err)
-		}
-	}
-
-	limitedReader := io.LimitReader(decryptedReader, int64(chunkView.ViewSize))
-	return &rc{Reader: limitedReader, Closer: fullChunkReader}, nil
+	return nil, fmt.Errorf("SSE-S3 chunk %s of type %s has no metadata", chunkView.FileId, fileChunk.GetSseType())
 }
 
 // fetchFullChunk fetches the complete chunk from the volume server
@@ -2478,6 +2489,9 @@ func (s3a *S3ApiServer) readChunkRange(ctx context.Context, fileId string, offse
 	return nil, errors.Join(errs...)
 }
 
+// encryptedStreamPrefetch is how many chunks getEncryptedStreamFromVolumes fetches at a time.
+const encryptedStreamPrefetch = 4
+
 // getEncryptedStreamFromVolumes gets a raw encrypted data stream from volume
 // servers for [offset, offset+size) of the entry.
 func (s3a *S3ApiServer) getEncryptedStreamFromVolumes(ctx context.Context, entry *filer_pb.Entry, offset, size int64) (io.ReadCloser, error) {
@@ -2520,7 +2534,7 @@ func (s3a *S3ApiServer) getEncryptedStreamFromVolumes(ctx context.Context, entry
 		offset,
 		size,
 		0,
-		4, // prefetch 4 chunks ahead for overlapped fetching
+		encryptedStreamPrefetch,
 	)
 	if err != nil {
 		return nil, err
@@ -3416,23 +3430,9 @@ func buildMultipartSSES3Reader(ctx context.Context, chunks []*filer_pb.FileChunk
 	}, fetchChunk)
 }
 
-// hasOwnSSEKey reports whether a chunk of chunks is encrypted with a key or IV
-// of its own. The chunks beside it that are not encrypted are plain data then.
-// Without any, all chunks are one stream under the key of the entry.
-func hasOwnSSEKey(chunks []*filer_pb.FileChunk, sseType filer_pb.SSEType) bool {
-	return slices.ContainsFunc(chunks, func(chunk *filer_pb.FileChunk) bool {
-		return chunk.GetSseType() == sseType && len(chunk.GetSseMetadata()) > 0
-	})
-}
-
-// readsByChunk reports whether a full read of entry decrypts chunk by chunk. An
-// object of one chunk is read with the key of the entry.
+// readsByChunk reports whether a full read of entry decrypts chunk by chunk.
 func readsByChunk(entry *filer_pb.Entry, sseType filer_pb.SSEType) bool {
-	chunks := entry.GetChunks()
-	if len(chunks) == 1 && chunks[0].GetOffset() == 0 && chunks[0].GetSize() >= filer.FileSize(entry) {
-		return false
-	}
-	return hasOwnSSEKey(chunks, sseType)
+	return s3_sse.ReadsByChunk(entry.GetChunks(), filer.FileSize(entry), sseType)
 }
 
 // newVisibleChunkReader reads [offset, offset+size) of an object as a ranged
@@ -3472,31 +3472,16 @@ type preparedMultipartChunk struct {
 	wrap  func(raw io.Reader) (io.Reader, error)
 }
 
-// open returns the plaintext of the view in body, its stored bytes. Zeros stand
-// in for the bytes of the chunk before them, to move the keystream forward.
+// open returns the plaintext of the view in body, its stored bytes.
 func (p *preparedMultipartChunk) open(body io.Reader) (io.Reader, error) {
 	if p.wrap == nil {
 		return body, nil
 	}
-	skip := p.view.OffsetInChunk
-	if skip == 0 {
-		return p.wrap(body)
-	}
-	plain, err := p.wrap(io.MultiReader(io.LimitReader(zeroReader{}, skip), body))
+	plain, err := s3_sse.DecryptFrom(body, p.view.OffsetInChunk, p.wrap)
 	if err != nil {
-		return nil, err
-	}
-	if _, err := io.CopyN(io.Discard, plain, skip); err != nil {
-		return nil, fmt.Errorf("skip to offset %d of chunk %s: %w", skip, p.view.FileId, err)
+		return nil, fmt.Errorf("chunk %s: %w", p.view.FileId, err)
 	}
 	return plain, nil
-}
-
-type zeroReader struct{}
-
-func (zeroReader) Read(p []byte) (int, error) {
-	clear(p)
-	return len(p), nil
 }
 
 // lazyMultipartChunkReader streams a sequence of multipart chunks one at a
@@ -3714,11 +3699,7 @@ func (s3a *S3ApiServer) getMultipartInfo(entry *filer_pb.Entry, partNumber int) 
 // requestedPartNumber returns the partNumber query parameter, or 0 when it is
 // absent or not a positive integer.
 func requestedPartNumber(r *http.Request) int {
-	partNumberStr := r.URL.Query().Get("partNumber")
-	if partNumberStr == "" {
-		partNumberStr = r.URL.Query().Get("PartNumber")
-	}
-	partNumber, parseErr := strconv.Atoi(partNumberStr)
+	partNumber, parseErr := strconv.Atoi(r.URL.Query().Get("partNumber"))
 	if parseErr != nil || partNumber <= 0 {
 		return 0
 	}
