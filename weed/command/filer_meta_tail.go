@@ -133,6 +133,7 @@ func runFilerMetaTail(cmd *Command, args []string) bool {
 
 	if tailErr != nil {
 		fmt.Printf("tail %s: %v\n", *tailFiler, tailErr)
+		SetCommandExitStatus(1)
 	}
 
 	return true
