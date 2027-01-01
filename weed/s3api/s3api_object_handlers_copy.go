@@ -1403,16 +1403,21 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 	// fill brings in.
 	rangeHeader := r.Header.Get("x-amz-copy-source-range")
 	var startOffset, endOffset int64
+	copySize := int64(filer.FileSize(entry))
+	if remoteOnly {
+		copySize = entry.GetRemoteEntry().GetRemoteSize()
+	}
 	if rangeHeader != "" {
-		sourceSize := int64(filer.FileSize(entry))
-		if remoteOnly {
-			sourceSize = entry.GetRemoteEntry().GetRemoteSize()
-		}
-		startOffset, endOffset, err = parseRangeHeader(rangeHeader, sourceSize)
+		startOffset, endOffset, err = parseRangeHeader(rangeHeader, copySize)
 		if err != nil {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
 			return
 		}
+		copySize = endOffset - startOffset + 1
+	}
+	if copySize > s3_constants.S3MaxPartSize {
+		s3err.WriteErrorResponse(w, r, s3err.ErrEntityTooLarge)
+		return
 	}
 
 	// Fetch the destination upload entry to determine whether the multipart
@@ -1495,6 +1500,11 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 			endOffset = -1 // For zero-size files, use -1 as endOffset
 		} else {
 			endOffset = int64(entry.Attributes.FileSize) - 1
+		}
+		// The fill above can have brought in a larger object.
+		if endOffset >= s3_constants.S3MaxPartSize {
+			keepAlive.writeError(s3err.ErrEntityTooLarge)
+			return
 		}
 	}
 
@@ -2063,7 +2073,18 @@ func (s3a *S3ApiServer) copyChunksForRange(ctx context.Context, entry *filer_pb.
 	singleChunkCovers := len(relevantChunks) == 1 &&
 		relevantChunks[0].Offset == 0 && int64(relevantChunks[0].Size) == partSize
 
-	md5Ctx, cancelMd5 := context.WithCancel(context.Background())
+	// Hashing stored data is done about when its copy is, which is kept once
+	// every chunk is copied. A hole adds work of its own, which ends with the
+	// client.
+	var stored int64
+	for _, chunk := range relevantChunks {
+		stored += int64(chunk.Size)
+	}
+	md5Parent := ctx
+	if stored >= partSize {
+		md5Parent = context.WithoutCancel(ctx)
+	}
+	md5Ctx, cancelMd5 := context.WithCancel(md5Parent)
 	defer cancelMd5()
 
 	var partMd5 []byte
@@ -2074,7 +2095,11 @@ func (s3a *S3ApiServer) copyChunksForRange(ctx context.Context, entry *filer_pb.
 	case len(entry.GetChunks()) == 0:
 		// no chunks to read at all: the part is partSize zero bytes (the
 		// stream helper returns empty for a chunkless entry, not zero-fill)
-		partMd5 = md5Zeros(partSize)
+		h := util.NewMd5()
+		if err := writeZeroBytes(ctx, h, partSize); err != nil {
+			return nil, nil, cmp.Or(copyAbandoned(ctx), err)
+		}
+		partMd5 = h.Sum(nil)
 	default:
 		partMd5Ch = make(chan partMd5Result, 1)
 		go func() {
@@ -2097,7 +2122,7 @@ func (s3a *S3ApiServer) copyChunksForRange(ctx context.Context, entry *filer_pb.
 	if partMd5Ch != nil {
 		if res := <-partMd5Ch; res.err != nil {
 			s3a.deleteCopiedChunks(dstChunks)
-			return nil, nil, fmt.Errorf("md5 of copied range: %w", res.err)
+			return nil, nil, cmp.Or(copyAbandoned(ctx), fmt.Errorf("md5 of copied range: %w", res.err))
 		} else {
 			partMd5 = res.sum
 		}
@@ -2108,26 +2133,13 @@ func (s3a *S3ApiServer) copyChunksForRange(ctx context.Context, entry *filer_pb.
 			sum, err := s3a.copiedRangeMd5(md5Ctx, entry, startOffset, endOffset)
 			if err != nil {
 				s3a.deleteCopiedChunks(dstChunks)
-				return nil, nil, fmt.Errorf("md5 of copied range: %w", err)
+				return nil, nil, cmp.Or(copyAbandoned(ctx), fmt.Errorf("md5 of copied range: %w", err))
 			}
 			partMd5 = sum
 		}
 	}
 
 	return dstChunks, partMd5, nil
-}
-
-// md5Zeros hashes size zero bytes without a volume read — a copied range
-// that overlaps no source chunk assembles to all zeros.
-func md5Zeros(size int64) []byte {
-	h := util.NewMd5()
-	var zeros [1 << 16]byte
-	for size > 0 {
-		n := min(size, int64(len(zeros)))
-		h.Write(zeros[:n])
-		size -= n
-	}
-	return h.Sum(nil)
 }
 
 // copiedRangeMd5 streams the source range once and hashes its plaintext —
