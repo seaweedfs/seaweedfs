@@ -267,10 +267,11 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 			return inner(resp)
 		}
 	}
+	var processor *MetadataProcessor
 	copyEvent := generated
 	generated = func(resp *filer_pb.SubscribeMetadataResponse) error {
 		err := copyEvent(resp)
-		if skipSSEC(filer_pb.MetadataEventTargetFullPath(resp), err) {
+		if err != nil && skipForGood(filer_pb.MetadataEventTargetFullPath(resp), err, processor.isOldest(resp.TsNs)) {
 			return nil
 		}
 		return err
@@ -314,7 +315,7 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 	// busy source keeps outrunning the backup. The metadata processor fans
 	// events out while serializing same-path and subtree-barrier conflicts,
 	// and the checkpoint only advances on the contiguous processed watermark.
-	processor := NewMetadataProcessor(processEventFn, *backupOption.concurrency, startFrom.UnixNano())
+	processor = NewMetadataProcessor(processEventFn, *backupOption.concurrency, startFrom.UnixNano())
 
 	// AddOffsetFunc only checkpoints while events arrive; persist the
 	// completed watermark on a ticker too so work finishing on a quiet
@@ -357,7 +358,7 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 			return nil
 		}
 		now := time.Now().UnixNano()
-		glog.V(0).Infof("backup %s received %0.2f events/sec, processed through %v", sourceFiler, float64(counter)/(float64(now-lastLogTsNs)/1e9), time.Unix(0, offsetTsNs))
+		glog.V(0).Infof("backup %s received %0.2f events/sec, processed through %v%s", sourceFiler, float64(counter)/(float64(now-lastLogTsNs)/1e9), time.Unix(0, offsetTsNs), leftOut())
 		lastLogTsNs = now
 		return nil
 	})
@@ -453,14 +454,30 @@ func getSourceKey(resp *filer_pb.SubscribeMetadataResponse) string {
 	return ""
 }
 
-// skipSSEC reports, and logs, an SSE-C object that could not be copied: only
-// the client holds its key, so retrying it would stop the backup for good.
-func skipSSEC(path string, err error) bool {
-	if !errors.Is(err, s3_sse.ErrSSECNotDecryptable) {
+// notBackedUp counts what skipForGood left out since the process started.
+var notBackedUp atomic.Int64
+
+// skipForGood reports, and logs, an entry that no later try can copy, so that
+// it does not stop the backup of all others: an SSE-C object, whose key only the
+// client holds, a name that is too long for the destination, and a path where the
+// destination has a file instead of a folder, or the reverse. An earlier event can
+// still clear such a path, so settled tells that they have all been applied.
+func skipForGood(path string, err error, settled bool) bool {
+	inTheWay := errors.Is(err, filer_pb.ErrParentIsFile) || errors.Is(err, filer_pb.ErrExistingIsDirectory)
+	if !errors.Is(err, s3_sse.ErrSSECNotDecryptable) && !filersink.IsNameTooLong(err) && !(inTheWay && settled) {
 		return false
 	}
-	glog.Warningf("skip %s: %v", path, err)
+	notBackedUp.Add(1)
+	glog.Errorf("%s is not in the backup: %v", path, err)
 	return true
+}
+
+// leftOut completes the progress in the log.
+func leftOut() string {
+	if n := notBackedUp.Load(); n > 0 {
+		return fmt.Sprintf(", NOT in the backup since the start: %d, see the errors", n)
+	}
+	return ""
 }
 
 // isIgnorable404 returns true only for a genuine source-side 404, where skipping
@@ -622,7 +639,7 @@ func runInitialSnapshot(
 
 		if flattener != nil {
 			if handled, err := flattener.seed(parentPath, entry); handled {
-				if skipSSEC(source, err) {
+				if skipForGood(source, err, true) {
 					return nil
 				}
 				if err != nil && ignore404Error {
@@ -645,7 +662,7 @@ func runInitialSnapshot(
 
 		targetKey := initialSnapshotTargetKey(dataSink, targetPath, sourcePath, sourceKey, entry)
 		if err := dataSink.CreateEntry(targetKey, entry, nil); err != nil {
-			if skipSSEC(source, err) {
+			if skipForGood(source, err, true) {
 				return nil
 			}
 			// A file can be listed by TraverseBfs and then deleted before
@@ -699,7 +716,7 @@ func runInitialSnapshot(
 	if err != nil {
 		return 0, err
 	}
-	glog.V(0).Infof("initialSnapshot: done — %d entries / %d bytes in %v", entryCount.Load(), byteCount.Load(), time.Since(start))
+	glog.V(0).Infof("initialSnapshot: done — %d entries / %d bytes in %v%s", entryCount.Load(), byteCount.Load(), time.Since(start), leftOut())
 	return snapshotTsNs, nil
 }
 
