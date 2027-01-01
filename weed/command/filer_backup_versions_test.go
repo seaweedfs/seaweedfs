@@ -919,3 +919,61 @@ func TestFlattenTellsWhenTheKeyWasDeleted(t *testing.T) {
 		})
 	}
 }
+
+// While the pointer names the object of another key, a read takes the null object
+// only if it is newer than the versions that are left.
+func TestFlattenPointerAtTheObjectOfAnotherKey(t *testing.T) {
+	const old, newer = "00000000000000010000000000000000", "00000000000000020000000000000000"
+	stored := func(name string, mtime int64, extended map[string][]byte) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Mtime: mtime}, Extended: extended}
+	}
+	deleteMarker := stampedAs(newer)
+	deleteMarker[s3_constants.ExtDeleteMarkerKey] = []byte("true")
+	for _, tc := range []struct {
+		name           string
+		null, version  *filer_pb.Entry
+		want           string // entry that is copied, "" for a delete
+		markerIsLatest bool
+	}{
+		{name: "older null object", null: stored("k", 10, nil), version: stored("v_"+newer, 20, stampedAs(newer)), want: "v_" + newer},
+		{name: "null object as old", null: stored("k", 20, nil), version: stored("v_"+newer, 20, stampedAs(newer)), want: "v_" + newer},
+		{name: "newer null object", null: stored("k", 30, nil), version: stored("v_"+newer, 20, stampedAs(newer)), want: "k"},
+		{name: "older null object, delete marker", null: stored("k", 10, nil), version: stored("v_"+newer, 20, deleteMarker)},
+		{name: "only the null object", null: stored("k", 10, nil), want: "k"},
+		{name: "only a version", version: stored("v_"+newer, 20, stampedAs(newer)), want: "v_" + newer},
+		{name: "nothing"},
+		{name: "pointer was a delete marker", null: stored("k", 10, nil), version: stored("v_"+newer, 20, stampedAs(newer)), want: "v_" + newer, markerIsLatest: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			folder := &filer_pb.Entry{Name: "k.versions", IsDirectory: true, Extended: pointerTo(old)}
+			folder.Extended[s3_constants.ExtLatestVersionFileNameKey] = []byte("v_1")
+			if tc.markerIsLatest {
+				folder.Extended[s3_constants.ExtLatestVersionIsDeleteMarker] = []byte("true")
+			}
+			entries := map[string]*filer_pb.Entry{"/buckets/b/k.versions": folder, "/buckets/b/k.versions/v_1": stored("v_1", 40, nil)}
+			if tc.null != nil {
+				entries["/buckets/b/k"] = tc.null
+			}
+			if tc.version != nil {
+				entries["/buckets/b/k.versions/"+tc.version.Name] = tc.version
+			}
+			f, rs := newFlattener(entries)
+			handled, err := f.process(event("/buckets/b", "/buckets/b", folder, folder))
+			require.NoError(t, err)
+			require.True(t, handled)
+			require.Equal(t, tc.want, rs.created["/b/k"].GetName())
+			require.Equal(t, tc.want == "", len(rs.deleted) == 1)
+		})
+	}
+}
+
+// Unlike an event, a snapshot finds a folder without a pointer that gets none.
+func TestFlattenSnapshotOfAFolderWithoutPointer(t *testing.T) {
+	folder := &filer_pb.Entry{Name: "k.versions", IsDirectory: true}
+	version := &filer_pb.Entry{Name: "v_1", Extended: stampedAs("1")}
+	f, rs := newFlattener(map[string]*filer_pb.Entry{"/buckets/b/k.versions": folder, "/buckets/b/k.versions/v_1": version})
+	handled, err := f.seed("/buckets/b", folder)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Same(t, version, rs.created["/b/k"])
+}

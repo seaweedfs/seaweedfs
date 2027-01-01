@@ -277,7 +277,7 @@ func (f *s3VersionFlattener) seed(dir util.FullPath, entry *filer_pb.Entry) (boo
 	if isVersion {
 		return true, nil
 	}
-	_, err := f.applyLatest(dir.Child(entry.Name), entry, true, 0, nil)
+	_, err := f.applyLatest(dir.Child(entry.Name), entry, false, 0, nil)
 	return true, err
 }
 
@@ -373,6 +373,13 @@ func (f *s3VersionFlattener) applyLatest(versionsDir util.FullPath, dirEntry *fi
 	latestName := latestPointer(dirEntry)
 	switch {
 	case latestName != "" && string(extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true":
+		file, _, _, err := filer_pb.GetEntry(context.Background(), f.filerSource, versionsDir.Child(latestName))
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			return true, err
+		}
+		if file != nil && s3api.VersionIdFromEntry(file) == "" {
+			return f.uploadNewest(objectKey, versionsDir, tsNs, signatures)
+		}
 		return false, f.deleteObject(objectKey, tsNs, signatures)
 	case string(extended[s3_constants.ExtNullVersionIsLatestKey]) == "true":
 		return f.uploadNullLatest(objectKey, versionsDir, tsNs, signatures)
@@ -403,6 +410,32 @@ func (f *s3VersionFlattener) uploadNullLatest(objectKey, versionsDir util.FullPa
 		return false, f.deleteObject(objectKey, tsNs, signatures)
 	}
 	return f.uploadLatest(objectKey, versionsDir.Child(latestName), tsNs, signatures)
+}
+
+// uploadNewest flattens what a read finds while the pointer names no version of
+// the key: the null object or the newest version, whichever is newer.
+func (f *s3VersionFlattener) uploadNewest(objectKey, versionsDir util.FullPath, tsNs int64, signatures []int32) (bool, error) {
+	object, err := f.nullObject(objectKey)
+	if err != nil {
+		return true, err
+	}
+	latestName, err := latestVersionFileName(context.Background(), f.filerSource, versionsDir)
+	if err != nil {
+		return true, err
+	}
+	var latest *filer_pb.Entry
+	if object != nil && latestName != "" {
+		if latest, _, _, err = filer_pb.GetEntry(context.Background(), f.filerSource, versionsDir.Child(latestName)); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			return true, err
+		}
+	}
+	switch {
+	case object != nil && s3api.NullObjectWins(object, latest):
+		return f.uploadLatest(objectKey, objectKey, tsNs, signatures)
+	case latestName != "":
+		return f.uploadLatest(objectKey, versionsDir.Child(latestName), tsNs, signatures)
+	}
+	return false, f.deleteObject(objectKey, tsNs, signatures)
 }
 
 // nullObject returns the object at the regular path, or nil. A folder is none,
@@ -481,7 +514,7 @@ func (f *s3VersionFlattener) uploadLatest(objectKey, sourceKey util.FullPath, ts
 	if sourceKey != objectKey && s3api.VersionIdFromEntry(entry) == "" {
 		// The pointer names the object of another key.
 		versionsDir, _ := sourceKey.DirAndName()
-		return f.uploadNullLatest(objectKey, util.FullPath(versionsDir), tsNs, signatures)
+		return f.uploadNewest(objectKey, util.FullPath(versionsDir), tsNs, signatures)
 	}
 	if string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) == "true" {
 		return false, f.deleteObject(objectKey, tsNs, signatures)
