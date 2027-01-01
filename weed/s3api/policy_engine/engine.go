@@ -758,20 +758,26 @@ func storesObjectHeaders(r *http.Request) bool {
 	if r.Method != http.MethodPut || !namesObject(r) {
 		return false
 	}
-	// A numeric partNumber together with uploadId routes to the part
-	// handlers — with or without a copy source — which never read these
-	// headers.
-	if uploadsPart(r) || putsObjectSubresource(query) {
+	if uploadsPart(r) || objectSubresource(r) != "" {
 		return false
 	}
 	return r.Header.Get("X-Amz-Copy-Source") != "" || (!query.Has("partNumber") && !query.Has("uploadId"))
 }
 
-// putsObjectSubresource reports whether a PUT of an object has a query that routes
-// before CopyObject, to a handler without the headers about the object. Any other
-// query key — presign parameters included — still reaches the object PUT handlers.
-func putsObjectSubresource(query url.Values) bool {
-	return slices.ContainsFunc([]string{"tagging", "renameObject", "acl", "retention", "legal-hold"}, query.Has)
+// objectSubresource returns the subresource that a PUT of an object is for, if any.
+// The order is that of the routes: parts come first, then these, then CopyObject and
+// PutObject, which any other query key, presign parameters included, still reaches.
+func objectSubresource(r *http.Request) string {
+	if r.Method != http.MethodPut || !namesObject(r) || uploadsPart(r) {
+		return ""
+	}
+	query := r.URL.Query()
+	for _, subresource := range []string{"tagging", "renameObject", "acl", "retention", "legal-hold"} {
+		if query.Has(subresource) {
+			return subresource
+		}
+	}
+	return ""
 }
 
 // writesForMount reports whether r is a mount SSE-S3 write, a PutObject sent as POST.
@@ -779,7 +785,8 @@ func writesForMount(r *http.Request) bool {
 	return r.Method == http.MethodPost && r.URL.Query().Has(s3_constants.MountSSES3CollectionQuery)
 }
 
-// uploadsPart reports whether r is for UploadPart or UploadPartCopy.
+// uploadsPart reports whether r is for UploadPart or UploadPartCopy, which read
+// no headers about the object but a customer key.
 func uploadsPart(r *http.Request) bool {
 	query := r.URL.Query()
 	return r.Method == http.MethodPut && namesObject(r) && query.Has("uploadId") && isDigits(query.Get("partNumber"))
@@ -787,7 +794,7 @@ func uploadsPart(r *http.Request) bool {
 
 // copiesObject reports whether r is for an operation that reads X-Amz-Copy-Source.
 func copiesObject(r *http.Request) bool {
-	return r.Method == http.MethodPut && namesObject(r) && r.Header.Get("X-Amz-Copy-Source") != "" && !putsObjectSubresource(r.URL.Query())
+	return r.Method == http.MethodPut && namesObject(r) && r.Header.Get("X-Amz-Copy-Source") != "" && objectSubresource(r) == ""
 }
 
 // createsBucket reports whether r is for CreateBucket, whose handler refuses any
@@ -808,7 +815,8 @@ func createsBucket(r *http.Request) bool {
 
 // setsACL reports whether the ACL headers have an effect on r.
 func setsACL(r *http.Request) bool {
-	return storesObjectHeaders(r) || writesForMount(r) || r.Method == http.MethodPut && r.URL.Query().Has("acl") || createsBucket(r)
+	return storesObjectHeaders(r) || writesForMount(r) || createsBucket(r) || objectSubresource(r) == "acl" ||
+		r.Method == http.MethodPut && !namesObject(r) && r.URL.Query().Has("acl")
 }
 
 // namesObject reports whether r is for an object, by its route or, if it did not
