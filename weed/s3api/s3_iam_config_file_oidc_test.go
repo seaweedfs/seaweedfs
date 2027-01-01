@@ -41,7 +41,7 @@ func TestConfigFileOIDCProviderKeepsItsRoleMapping(t *testing.T) {
 	corp := map[string]interface{}{
 		"name": "corp", "type": "oidc", "enabled": true,
 		"config": map[string]interface{}{
-			"issuer": idp.URL, "clientId": "app",
+			"issuer": idp.URL, "clientId": "app", "clientIds": []string{"cli"},
 			"roleMapping": map[string]interface{}{"rules": []map[string]interface{}{
 				{"claim": "groups", "value": "admins", "role": "arn:aws:iam::role/Admins"},
 			}},
@@ -114,7 +114,7 @@ func TestConfigFileOIDCProviderKeepsItsRoleMapping(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, recs, 2)
 				assert.Equal(t, corpRecord.ARN, recs[0].ARN, "the list is sorted by ARN")
-				assert.Equal(t, []string{"app"}, recs[0].ClientIDs)
+				assert.Equal(t, []string{"app", "cli"}, recs[0].ClientIDs)
 			})
 		}
 	}

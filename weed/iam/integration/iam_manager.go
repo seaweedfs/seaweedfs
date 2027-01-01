@@ -1066,27 +1066,22 @@ func (m *IAMManager) createOIDCProviderStore(cfg *OIDCProviderStoreConfig) (OIDC
 	return nil, fmt.Errorf("unsupported OIDC provider store type: %s", cfg.StoreType)
 }
 
-// extractClientIDs reads a single clientId or a clientIds list from the
-// provider's static config map. Mirrors the OIDCConfig schema.
+// extractClientIDs reads clientId and the clientIds list from the provider's
+// static config map. A provider accepts both, see OIDCProvider.AllowedAudiences.
 func extractClientIDs(cfg map[string]interface{}) []string {
 	if cfg == nil {
 		return nil
 	}
-	if list, ok := cfg["clientIds"].([]interface{}); ok {
-		out := make([]string, 0, len(list))
-		for _, v := range list {
-			if s, ok := v.(string); ok && s != "" {
-				out = append(out, s)
-			}
-		}
-		if len(out) > 0 {
-			return out
+	var out []string
+	if id := extractString(cfg, "clientId"); id != "" {
+		out = append(out, id)
+	}
+	for _, id := range extractStringList(cfg, "clientIds") {
+		if !slices.Contains(out, id) {
+			out = append(out, id)
 		}
 	}
-	if id, ok := cfg["clientId"].(string); ok && id != "" {
-		return []string{id}
-	}
-	return nil
+	return out
 }
 
 // extractStringList reads a JSON string array out of the provider's static
@@ -1184,13 +1179,10 @@ func (m *IAMManager) addStaticOIDCProvider(provider *oidc.OIDCProvider) {
 		// No AccountID: these providers are for the roles of any account.
 		ARN:                     arn,
 		URL:                     cfg.Issuer,
-		ClientIDs:               cfg.ClientIDs,
+		ClientIDs:               provider.AllowedAudiences(),
 		Thumbprints:             cfg.Thumbprints,
 		AllowedPrincipalTagKeys: cfg.AllowedPrincipalTagKeys,
 		PolicyClaim:             cfg.PolicyClaim,
-	}
-	if len(static.ClientIDs) == 0 {
-		static.ClientIDs = []string{cfg.ClientID}
 	}
 	if existing, ok := m.staticOIDCProviders[arn]; ok {
 		static.AccountID = existing.AccountID
