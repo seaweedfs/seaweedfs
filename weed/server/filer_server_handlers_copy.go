@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -152,7 +154,11 @@ func (fs *FilerServer) copy(ctx context.Context, w http.ResponseWriter, r *http.
 	// A file that is only on the remote has no chunks to copy yet.
 	if srcEntry.IsInRemoteOnly() && len(srcEntry.Content) == 0 {
 		if srcEntry, err = fs.cacheCopySource(ctx, srcPath); err != nil {
-			writeJsonError(w, r, http.StatusServiceUnavailable, err)
+			code := http.StatusServiceUnavailable
+			if errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound {
+				code = http.StatusNotFound
+			}
+			writeJsonError(w, r, code, err)
 			return
 		}
 		if err = validateCopySourcePreconditions(preconditions, srcEntry); err != nil {
@@ -214,7 +220,7 @@ func (fs *FilerServer) cacheCopySource(ctx context.Context, srcPath util.FullPat
 	if err != nil {
 		return nil, fmt.Errorf("cache %s: %w", srcPath, err)
 	}
-	if resp.Entry == nil || resp.Entry.IsInRemoteOnly() {
+	if resp.Entry == nil || resp.Entry.IsDirectory || resp.Entry.IsInRemoteOnly() {
 		return nil, fmt.Errorf("%s changed while it was cached: %w", srcPath, ErrCacheNotReady)
 	}
 	return filer.FromPbEntry(dir, resp.Entry), nil
