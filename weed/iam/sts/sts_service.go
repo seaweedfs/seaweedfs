@@ -669,6 +669,9 @@ func (s *STSService) AssumeRoleWithWebIdentity(ctx context.Context, request *Ass
 		}
 		trustCtx := WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
 		if err := s.validateRoleAssumptionForWebIdentity(trustCtx, request.RoleArn, request.WebIdentityToken, request.DurationSeconds); err != nil {
+			if errors.Is(err, ErrTypedInternal) {
+				return nil, err
+			}
 			return nil, fmt.Errorf("%w: %w", ErrTypedRoleAssumptionDenied, err)
 		}
 	}

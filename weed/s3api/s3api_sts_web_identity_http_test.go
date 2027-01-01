@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -435,10 +436,13 @@ func TestAssumeRoleWithWebIdentityOverHTTP(t *testing.T) {
 			}))
 		}
 
-		ask := func(role, token string) (int, STSErrorResponse) {
+		ask := func(role, token string, more ...string) (int, STSErrorResponse) {
 			form := url.Values{
 				"Action": {"AssumeRoleWithWebIdentity"}, "RoleSessionName": {"web-session"},
 				"RoleArn": {"arn:aws:iam::" + defaultAccountID + ":role/" + role}, "WebIdentityToken": {token},
+			}
+			for i := 0; i < len(more); i += 2 {
+				form.Set(more[i], more[i+1])
 			}
 			rec := httptest.NewRecorder()
 			handlers.HandleSTSRequest(rec, httptest.NewRequest(http.MethodPost, "http://sts.seaweedfs.test/?"+form.Encode(), nil))
@@ -491,5 +495,64 @@ func TestAssumeRoleWithWebIdentityOverHTTP(t *testing.T) {
 				assert.Equal(t, "Not authorized to perform sts:AssumeRoleWithWebIdentity", got.Error.Message, "%s, %s", audience, role)
 			}
 		}
+
+		// What is not about the role keeps its own code.
+		valid := sign(key, idp.URL, "test-client", time.Hour)
+		for _, role := range append(roles, "MissingRole") {
+			code, got := ask(role, valid, "Policy", "{")
+			assert.Equal(t, http.StatusBadRequest, code, role)
+			assert.Equal(t, string(STSErrMalformedPolicyDocument), got.Error.Code, role)
+			code, got = ask(role, valid, "DurationSeconds", "1")
+			assert.Equal(t, http.StatusBadRequest, code, role)
+			assert.Equal(t, string(STSErrInvalidParameterValue), got.Error.Code, role)
+		}
+
+		for accepted := 0; accepted < 3; accepted++ {
+			manager.GetSTSService().SetIAMManagedOIDCProviders(map[string][]sts.ScopedOIDCProvider{idp.URL: {{Provider: &expiringProvider{OIDCProvider: provider, accepted: accepted}}}})
+			code, got := ask("WebIdentityRole", valid)
+			assert.Equal(t, http.StatusBadRequest, code, "expired after %d checks", accepted)
+			assert.Equal(t, string(STSErrExpiredToken), got.Error.Code, "expired after %d checks", accepted)
+		}
+		manager.GetSTSService().SetIAMManagedOIDCProviders(nil)
+
+		role, err := manager.GetRole(ctx, "WebIdentityRole")
+		require.NoError(t, err)
+		for reads := 0; reads < 2; reads++ {
+			store := &awayRoleStore{MemoryRoleStore: integration.NewMemoryRoleStore(), reads: reads}
+			require.NoError(t, store.StoreRole(ctx, "", "WebIdentityRole", role))
+			manager.SetRoleStore(store)
+			code, got := ask("WebIdentityRole", valid)
+			assert.Equal(t, http.StatusInternalServerError, code, "after %d reads", reads)
+			assert.Equal(t, string(STSErrInternalError), got.Error.Code, "after %d reads", reads)
+			assert.NotContains(t, got.Error.Message, "filer", "after %d reads", reads)
+		}
 	})
+}
+
+// expiringProvider takes a token for expired once it has accepted it a number of times.
+type expiringProvider struct {
+	*oidc.OIDCProvider
+	accepted int
+}
+
+func (p *expiringProvider) Authenticate(ctx context.Context, token string) (*providers.ExternalIdentity, error) {
+	if p.accepted == 0 {
+		return nil, providers.ErrProviderTokenExpired
+	}
+	p.accepted--
+	return p.OIDCProvider.Authenticate(ctx, token)
+}
+
+// awayRoleStore cannot be read any more after a number of reads.
+type awayRoleStore struct {
+	*integration.MemoryRoleStore
+	reads int
+}
+
+func (s *awayRoleStore) GetRole(ctx context.Context, filerAddress, name string) (*integration.RoleDefinition, error) {
+	if s.reads == 0 {
+		return nil, errors.New("the filer is away")
+	}
+	s.reads--
+	return s.MemoryRoleStore.GetRole(ctx, filerAddress, name)
 }

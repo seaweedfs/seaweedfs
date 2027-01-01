@@ -212,7 +212,7 @@ func TestWebIdentityProviderIsThatOfTheStoredRole(t *testing.T) {
 				RoleArn: roleArn, WebIdentityToken: signed, RoleSessionName: "scope-check",
 			})
 			if tc.sessionAccount == "" {
-				require.Error(t, err)
+				require.ErrorIs(t, err, sts.ErrTypedRoleAssumptionDenied)
 				return
 			}
 			require.NoError(t, err)
@@ -235,6 +235,17 @@ func TestWebIdentityProviderIsThatOfTheStoredRole(t *testing.T) {
 		})
 		assert.ErrorIs(t, err, sts.ErrTypedRoleAssumptionDenied)
 		assert.ErrorContains(t, err, "role not found: "+role)
+	}
+
+	// A session that cannot be granted as asked for is not a refusal of the role.
+	badPolicy, tooShort := "{", int64(1)
+	for name, request := range map[string]*sts.AssumeRoleWithWebIdentityRequest{
+		"policy": {Policy: &badPolicy}, "duration": {DurationSeconds: &tooShort},
+	} {
+		request.RoleArn, request.WebIdentityToken, request.RoleSessionName = "arn:aws:iam::"+first+":role/own", signed, "scope-check"
+		_, err := managers[first].AssumeRoleWithWebIdentity(ctx, request)
+		require.Error(t, err, name)
+		assert.NotErrorIs(t, err, sts.ErrTypedRoleAssumptionDenied, name)
 	}
 }
 
