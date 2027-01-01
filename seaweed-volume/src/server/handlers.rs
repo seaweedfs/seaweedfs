@@ -3991,6 +3991,15 @@ fn upload_refused(
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, header::HeaderValue::from(retry_after));
+    leave_body_unread(response, request, declared_length)
+}
+
+/// Answers a request without reading its body.
+fn leave_body_unread(
+    mut response: Response,
+    request: Request<Body>,
+    declared_length: Option<u64>,
+) -> Response {
     if request.version() < axum::http::Version::HTTP_2
         && declared_length.is_none_or(|len| len > 256 << 10)
     {
@@ -4250,11 +4259,13 @@ async fn store_upload(
     // its PostHandler refuses one that is not the file id parsed above, so a
     // vid/fid path is no upload there and a Go replica could not commit it.
     if !comma_file_id_matches(&path, needle_id, cookie) {
-        return write_failure(
+        let refusal = write_failure(
             StatusCode::BAD_REQUEST,
             format!("ambiguous file id in path {path}"),
             Some(&query),
         );
+        let declared_length = declared_body_length(&request);
+        return leave_body_unread(refusal, request, declared_length);
     }
 
     // Tracked before the upload waits for budget or its body is read, so a
@@ -4274,11 +4285,13 @@ async fn store_upload(
             // Only a mounted volume takes the write, and one mounted from now on
             // would not know of it.
             None => {
-                return write_failure(
+                let refusal = write_failure(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     crate::storage::volume::VolumeError::NotFound.to_string(),
                     Some(&query),
                 );
+                let declared_length = declared_body_length(&request);
+                return leave_body_unread(refusal, request, declared_length);
             }
         }
     };
@@ -10102,6 +10115,18 @@ pub(crate) mod tests {
             let resp = post_handler(State(state.clone()), request).await;
             assert_eq!(resp.status(), want, "{target}");
             assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 11);
+        }
+
+        // the connection of a large body closes, after the client had time to read the answer
+        for target in ["/1/01637037d6/name,02637037d6", "/2,01637037d6"] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(target)
+                .header(header::CONTENT_LENGTH, "1048576")
+                .body(Body::empty())
+                .unwrap();
+            let resp = post_handler(State(state.clone()), request).await;
+            assert_eq!(resp.headers()[header::CONNECTION], "close", "{target}");
         }
     }
 
