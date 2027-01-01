@@ -220,6 +220,18 @@ func TestPolicyDetailsAfterTheNewFileIsWritten(t *testing.T) {
 			credential.ErrPolicyNotFound, replacement, []string{"new"},
 		},
 		"the policy is as it was if that fails": {func(*FilerEtcStore) error { return failed }, failed, old, nil},
+		"a tag of another server stays if that fails": {
+			func(store *FilerEtcStore) error {
+				return errors.Join(store.ChangePolicyDetails(ctx, "old", addTag("b")), failed)
+			},
+			failed, old, []string{"a", "b"},
+		},
+		"a document of another server stays if that fails": {
+			func(store *FilerEtcStore) error {
+				return errors.Join(store.UpdatePolicy(ctx, "old", replacement), failed)
+			},
+			failed, replacement, []string{"a"},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store, server := newPolicyTestStoreWithServer(t)

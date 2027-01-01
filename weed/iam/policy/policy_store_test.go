@@ -3,12 +3,14 @@ package policy
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net"
 	"sort"
 	"strconv"
 	"sync"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/stretchr/testify/assert"
@@ -260,7 +262,10 @@ func TestFilerPolicyStoreStorePolicyKeepsExtendedAttributes(t *testing.T) {
 	key := policyStoreTestEntryKey(store.basePath, "tagged.json")
 	extended := map[string][]byte{"Seaweed-Iam-Policy-Details": []byte(`{"description":"writes"}`)}
 	// It gets them when this store has read the file, and has not written it yet.
-	server.beforeCreate = func() { server.entries[key].Extended = extended }
+	server.beforeCreate = func() {
+		server.entries[key].Extended = maps.Clone(extended)
+		server.entries[key].Extended[filer.IamPolicyMigratedKey] = []byte("the store that made the file may still take it back")
+	}
 
 	require.NoError(t, store.StorePolicy(context.Background(), "", "tagged", testPolicyDocument("s3:GetObject", "arn:aws:s3:::tagged/*")))
 

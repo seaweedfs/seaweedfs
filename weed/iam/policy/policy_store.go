@@ -496,6 +496,7 @@ func (s *FilerPolicyStore) deleteLegacyPolicyFileIfPresent(ctx context.Context, 
 // the credential store keeps the description and the tags of the policy with it.
 func (s *FilerPolicyStore) savePolicyFile(ctx context.Context, client filer_pb.SeaweedFilerClient, fileName string, content []byte) error {
 	return filer.ChangeEntry(ctx, client, s.basePath, fileName, func(entry *filer_pb.Entry) error {
+		delete(entry.Extended, filer.IamPolicyMigratedKey)
 		filer.SetInlineContent(entry, content, util.Md5(content))
 		entry.Attributes.FileMode = uint32(0600)
 		return nil

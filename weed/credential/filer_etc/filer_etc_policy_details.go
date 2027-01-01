@@ -20,10 +20,6 @@ import (
 // The file itself is the document, as the other readers of this directory expect.
 const policyDetailsKey = "Seaweed-Iam-Policy-Details"
 
-// policyMigratedKey is the extended attribute of a policy file that was made for a policy of the
-// file of all policies. It has the time.
-const policyMigratedKey = "Seaweed-Iam-Policy-Migrated"
-
 // CreatePolicyWithDetails implements credential.PolicyDetailsStore
 func (store *FilerEtcStore) CreatePolicyWithDetails(ctx context.Context, name string, document policy_engine.PolicyDocument, details credential.PolicyDetails) error {
 	return store.changePolicyFile(ctx, name, func(entry *filer_pb.Entry) error {
@@ -100,7 +96,7 @@ func (store *FilerEtcStore) changeStoredPolicy(ctx context.Context, name string,
 				return err
 			}
 			migrated = []byte(time.Now().UTC().Format(time.RFC3339Nano))
-			entry.Extended = map[string][]byte{policyMigratedKey: migrated}
+			entry.Extended = map[string][]byte{filer.IamPolicyMigratedKey: migrated}
 		}
 		return change(entry)
 	})
@@ -117,13 +113,13 @@ func (store *FilerEtcStore) changeStoredPolicy(ctx context.Context, name string,
 		}
 		err = credential.ErrPolicyNotFound
 	}
-	// The new file goes, also if there is no telling: the policy is as it was then. A policy
-	// of this name that somebody created since stays.
+	// The new file goes, also if there is no telling: the policy is as it was then. If somebody
+	// has written it since, it stays.
 	removeErr := store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		_, err := filer_pb.DoRemoveRequest(ctx, client, &filer_pb.DeleteEntryRequest{
 			Directory:        filer.IamConfigDirectory + "/" + IamPoliciesDirectory,
 			Name:             name + ".json",
-			ExpectedExtended: map[string][]byte{policyMigratedKey: migrated},
+			ExpectedExtended: map[string][]byte{filer.IamPolicyMigratedKey: migrated},
 		})
 		return err
 	})
@@ -173,6 +169,9 @@ func (store *FilerEtcStore) changePolicyFile(ctx context.Context, name string, c
 		return err
 	}
 	return store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
-		return filer.ChangeEntry(ctx, client, filer.IamConfigDirectory+"/"+IamPoliciesDirectory, name+".json", change)
+		return filer.ChangeEntry(ctx, client, filer.IamConfigDirectory+"/"+IamPoliciesDirectory, name+".json", func(entry *filer_pb.Entry) error {
+			delete(entry.Extended, filer.IamPolicyMigratedKey)
+			return change(entry)
+		})
 	})
 }
