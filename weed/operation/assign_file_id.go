@@ -158,12 +158,15 @@ func Assign(ctx context.Context, masterFn GetMasterFn, grpcDialOption grpc.DialO
 	return ret, lastError
 }
 
-func LookupJwt(ctx context.Context, master pb.ServerAddress, grpcDialOption grpc.DialOption, fileId string) (token security.EncodedJwt) {
+// LookupJwt asks the master for a JWT to write fileId, also as a chunk
+// manifest if isChunkManifest.
+func LookupJwt(ctx context.Context, master pb.ServerAddress, grpcDialOption grpc.DialOption, fileId string, isChunkManifest bool) (token security.EncodedJwt) {
 
 	WithMasterServerClient(ctx, false, master, grpcDialOption, func(masterClient master_pb.SeaweedClient) error {
 
 		resp, grpcErr := masterClient.LookupVolume(ctx, &master_pb.LookupVolumeRequest{
 			VolumeOrFileIds: []string{fileId},
+			ChunkManifest:   isChunkManifest,
 		})
 		if grpcErr != nil {
 			return grpcErr

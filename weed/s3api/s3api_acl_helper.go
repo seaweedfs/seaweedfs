@@ -403,16 +403,16 @@ func AssembleEntryWithAcp(objectEntry *filer_pb.Entry, objectOwner string, grant
 		delete(objectEntry.Extended, s3_constants.ExtAmzOwnerKey)
 	}
 
-	if len(grants) > 0 {
-		grantsBytes, err := json.Marshal(grants)
-		if err != nil {
-			glog.Warning("assemble acp to entry:", err)
-			return s3err.ErrInvalidRequest
-		}
-		objectEntry.Extended[s3_constants.ExtAmzAclKey] = grantsBytes
-	} else {
-		delete(objectEntry.Extended, s3_constants.ExtAmzAclKey)
+	// Without the key an object follows the ACL of its bucket, so no grants are stored as "[]".
+	if grants == nil {
+		grants = []*s3.Grant{}
 	}
+	grantsBytes, err := json.Marshal(grants)
+	if err != nil {
+		glog.Warning("assemble acp to entry:", err)
+		return s3err.ErrInvalidRequest
+	}
+	objectEntry.Extended[s3_constants.ExtAmzAclKey] = grantsBytes
 
 	return s3err.ErrNone
 }

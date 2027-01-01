@@ -39,8 +39,8 @@ var (
 
 // OIDCProviderRecord is the persisted, IAM-managed view of an OIDC identity
 // provider. It is the source of truth consulted at AssumeRoleWithWebIdentity
-// time. Static configuration entries are loaded into this same store at
-// startup so the resolution path is uniform.
+// time. The IAM API describes static configuration entries as records too, but
+// those are not stored: STS serves them from its own configuration.
 type OIDCProviderRecord struct {
 	// AccountID scopes the record. Empty means "global" — usable from any
 	// account. Non-empty records are only resolvable when the assuming
@@ -114,8 +114,7 @@ const maxProviderUpdateAttempts = 10
 var errProviderUpdateContended = errors.New("OIDC provider changed concurrently; retry")
 
 // MemoryOIDCProviderStore is a process-local store, suitable for tests and
-// single-node deployments. It also acts as the in-memory cache hydrated from
-// static config at boot.
+// single-node deployments.
 type MemoryOIDCProviderStore struct {
 	mu        sync.RWMutex
 	providers map[string]*OIDCProviderRecord // keyed by ARN

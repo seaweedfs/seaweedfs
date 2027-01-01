@@ -128,6 +128,8 @@ Support for all AWS condition operators:
 - **Set qualifiers**: `ForAllValues:` and `ForAnyValue:` before any of the above, for multi-valued keys such as `s3:RequestObjectTagKeys`
 - **IfExists**: after any of the above except `Null`, e.g. `StringEqualsIfExists`: a request that does not carry the key matches. Table and vector bucket policies do not accept it
 
+A policy with another operator is refused when it is set. In a policy that is stored already, an `Allow` with such a condition grants nothing, and a `Deny` applies as if the condition were met. IAM policies also have `StringLikeIgnoreCase` and `StringNotLikeIgnoreCase`, without `IfExists`.
+
 ### 4. Condition Keys
 
 Standard AWS condition keys are supported:
@@ -202,8 +204,9 @@ Tag-based conditions (`s3:ExistingObjectTag/<key>`) are evaluated for the follow
 - `s3:GetObjectAttributes`
 - `s3:GetObjectRetention` / `s3:PutObjectRetention`
 - `s3:GetObjectLegalHold` / `s3:PutObjectLegalHold`
+- `s3:BypassGovernanceRetention` (the tags of the version whose retention is bypassed)
 
-`s3:PutObject` is not one of them. A tag does not let a caller replace the object that has it: an Allow covers `s3:PutObject` only if it would also hold for an object without tags. A tag can keep a caller from replacing it, by a Deny or by an Allow that excludes the tag, for example with `StringNotEquals`.
+`s3:PutObject` is not one of them. A tag does not let a caller replace the object that has it: an Allow covers `s3:PutObject` only if it would also hold for an object without tags. A tag can keep a caller from replacing it, also as the destination of RenameObject, by a Deny or by an Allow that excludes the tag, for example with `StringNotEquals`.
 
 Note: For these conditions to be evaluated, the object must exist and the policy engine re-checks access after fetching the object metadata.
 

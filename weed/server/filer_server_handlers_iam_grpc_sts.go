@@ -340,8 +340,8 @@ func (s *IamGrpcServer) PutRole(ctx context.Context, req *iam_pb.PutRoleRequest)
 			if in.RoleArn == "" && existing.RoleArn != "" {
 				next.RoleArn = existing.RoleArn
 			}
-			// and its inline policies, which a request has no field for
-			next.InlinePolicies = existing.InlinePolicies
+			// and its inline policies and tags, which a request has no fields for
+			next.InlinePolicies, next.Tags = existing.InlinePolicies, existing.Tags
 		}
 		roleArn = next.RoleArn
 		return &next, nil

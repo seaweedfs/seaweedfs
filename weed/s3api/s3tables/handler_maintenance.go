@@ -370,6 +370,7 @@ func (h *S3TablesHandler) authorizeMaintenanceBucket(r *http.Request, filerClien
 		IdentityActions:  getIdentityActions(r),
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
+		isOwner:          h.ownerCheck(r, bucketMetadata.OwnerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	if !CheckPermissionWithContext(operation, principal, bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, ctx) {
@@ -441,12 +442,14 @@ func (h *S3TablesHandler) authorizeMaintenanceTable(r *http.Request, filerClient
 		IdentityActions:  getIdentityActions(r),
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
+		isOwner:          h.ownerCheck(r, BucketOwnerIdentity(bucket.Extended)),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	if deniedByPolicy(operation, principal, tablePolicy, tableARN, ctx) ||
+		deniedByPolicy(operation, principal, bucketPolicy, h.bucketARNFromEntry(bucket, bucketName), ctx) ||
 		!CheckPermissionWithContext(operation, principal, metadata.OwnerAccountID, bucketPolicy, tableARN, ctx) {
 		denied := NewAuthError(operation, principal, "not authorized to "+operation)
-		if !h.knowsTable(r, filerClient, table, bucketName, namespaceName, tableName, metadata.OwnerAccountID) {
+		if !h.knowsTable(r, filerClient, table, metadata.OwnerAccountID, ctx) {
 			return authorizedTable{}, fmt.Errorf("%w: %w", filer_pb.ErrNotFound, denied)
 		}
 		return authorizedTable{}, denied
