@@ -37,6 +37,7 @@ func (c *moveCluster) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRe
 	c.mu.Lock()
 	onDelete := c.onDelete
 	c.onDelete = nil
+	c.deletes = append(c.deletes, req)
 	c.mu.Unlock()
 	if onDelete != nil {
 		onDelete()
@@ -83,6 +84,7 @@ func TestDeleteKeepsWhatOnlyTheTargetHas(t *testing.T) {
 	const later = "4070908800" // 2099
 	emptied := entryAt("d", true, 1, filer.ExtEmptyFolderDeleteKey, "true")
 	emptiedRemote := entryAt("d", true, 1, filer.ExtEmptyFolderDeleteKey, "true", filer.ExtKeepRemoteObjectKey, "true")
+	emptiedObject := entryAt("d", true, 1, filer.ExtEmptyFolderDeleteKey, "true", filer.ExtKeepRemoteObjectKey, "folder")
 	for _, test := range []struct {
 		name     string
 		deleted  *filer_pb.Entry // on the source
@@ -96,6 +98,8 @@ func TestDeleteKeepsWhatOnlyTheTargetHas(t *testing.T) {
 		{name: "folder written to", deleted: emptied, existing: entryAt("d", true, 1), child: entryAt("x", false, 2), kept: true},
 		{name: "folder written to, no Object Lock", deleted: emptied, existing: entryAt("d", true, 1), child: entryAt("x", false, 2), unlocked: true, kept: true},
 		{name: "folder under a remote mount written to", deleted: emptiedRemote, existing: entryAt("d", true, 1), child: entryAt("x", false, 2), kept: true},
+		{name: "object under a remote mount, folder written to", deleted: emptiedObject, existing: entryAt("d", true, 1), child: entryAt("x", false, 2), kept: true},
+		{name: "object under a remote mount", deleted: emptiedObject, existing: entryAt("d", true, 1)},
 		{name: "file that is a folder here", deleted: entryAt("d", false, 1), existing: entryAt("d", true, 1), child: entryAt("x", false, 2), kept: true},
 		{name: "folder with its content", deleted: entryAt("d", true, 1), existing: entryAt("d", true, 1), child: entryAt("x", false, 2)},
 		{name: "folder with a locked object", deleted: entryAt("d", true, 1), existing: entryAt("d", true, 1), child: entryAt("x", false, 2, hold, "ON"), kept: true},
@@ -155,4 +159,30 @@ func TestDeleteMeetsAnObjectLockedInTheFolderMeanwhile(t *testing.T) {
 	}
 	require.NoError(t, fs.DeleteEntryVersion("/buckets/b/d", entryAt("d", true, 1), 0, true, nil))
 	require.NotNil(t, target.at("/buckets/b/d/x"))
+}
+
+// A folder that was empty on the source can be an object on the target, with one on
+// the remote of a mount there: that one was not deleted on the source.
+func TestDeletedFolderKeepsTheRemoteObjectOfTheTarget(t *testing.T) {
+	object := entryAt("d", true, 1, filer.ExtEmptyFolderDeleteKey, "true", filer.ExtKeepRemoteObjectKey, "folder")
+	object.MarkPrefixObject()
+	for _, test := range []struct {
+		name    string
+		deleted *filer_pb.Entry
+		keep    bool
+	}{
+		{"empty folder", entryAt("d", true, 1, filer.ExtEmptyFolderDeleteKey, "true"), true},
+		{"object", object, false},
+		{"folder with its content", entryAt("d", true, 1), false},
+		{"file", entryAt("d", false, 1), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			target, fs := newMoveCluster(t, nil)
+			target.put("/buckets", entryAt("b", true, 1))
+			target.put("/buckets/b", entryAt("d", true, 1))
+			require.NoError(t, sink.DeleteEntryVersion(fs, "/buckets/b/d", test.deleted, 0, true, filer.IsMetadataOnlyDelete(test.deleted), nil))
+			require.Len(t, target.deletes, 1)
+			require.Equal(t, test.keep, target.deletes[0].KeepRemoteObject)
+		})
+	}
 }

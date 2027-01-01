@@ -101,7 +101,7 @@ func TestIamApiCreateAccessKeyTargeted(t *testing.T) {
 
 	assert.Equal(t, 0, counter.putCalled, "CreateAccessKey must not PutS3ApiConfiguration")
 	assert.Equal(t, 0, rec.saves)
-	assert.Equal(t, 1, rec.createAccessKeys)
+	assert.Equal(t, 1, rec.updateUsers)
 
 	ident, err := cm.GetUser(ctx, "alice")
 	require.NoError(t, err)

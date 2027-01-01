@@ -9,7 +9,14 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 )
+
+// UserSessionRoleName is what the session that a user assumes for itself has in its
+// principal where others have the name of their role. No role can have such a name.
+func UserSessionRoleName(userName string) string {
+	return "user~" + userName
+}
 
 // ComputeParentUser returns a stable per-identity hash derived from the OIDC
 // (sub, iss) tuple. Only the (sub, iss) pair is guaranteed stable across token
@@ -88,6 +95,9 @@ type STSSessionClaims struct {
 	IdentityProvider string `json:"idp"`      // identity_provider
 	ExternalUserId   string `json:"ext_uid"`  // external_user_id
 	ProviderIssuer   string `json:"prov_iss"` // provider_issuer
+	// FromLDAP is set for a user of an LDAP provider. The name of a provider does not
+	// tell its kind.
+	FromLDAP bool `json:"ldap,omitempty"`
 
 	// Request context (optional, for policy evaluation)
 	RequestContext map[string]interface{} `json:"req_ctx,omitempty"`
@@ -161,19 +171,26 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 		}
 	}
 
+	principal := c.Principal
+	if user := utils.ExtractUserNameFromPrincipal(c.RoleArn); user != "" {
+		// Earlier versions wrote the name of the user as if it was that of a role.
+		principal = strings.Replace(principal, ":assumed-role/"+user+"/", ":assumed-role/"+UserSessionRoleName(user)+"/", 1)
+	}
+
 	return &SessionInfo{
 		SessionId:        c.SessionId,
 		SessionName:      c.SessionName,
 		RoleArn:          c.RoleArn,
 		RoleId:           c.RoleId,
 		AssumedRoleUser:  c.AssumedRole,
-		Principal:        c.Principal,
+		Principal:        principal,
 		Policies:         c.Policies,
 		SessionPolicy:    c.SessionPolicy,
 		ExpiresAt:        expiresAt,
 		IdentityProvider: c.IdentityProvider,
 		ExternalUserId:   c.ExternalUserId,
 		ProviderIssuer:   c.ProviderIssuer,
+		FromLDAP:         c.FromLDAP,
 		RequestContext:   c.RequestContext,
 		IssuedContext:    c.issuedContext,
 		ParentUser:       c.ParentUser,
@@ -271,6 +288,7 @@ func (c *STSSessionClaims) WithOriginOf(session *SessionInfo) *STSSessionClaims 
 	if session.RoleId != "" {
 		c.RoleId = session.RoleId
 	}
+	c.FromLDAP = session.FromLDAP
 	return c.WithIdentityProvider(session.IdentityProvider, session.ExternalUserId, session.ProviderIssuer).
 		WithParentUser(session.ParentUser).
 		WithRequestContext(maps.Clone(session.IssuedContext)).

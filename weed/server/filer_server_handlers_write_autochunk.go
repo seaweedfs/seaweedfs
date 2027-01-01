@@ -423,6 +423,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 				return
 			}
 			existingSnapshot = existingEntry.ToProtoEntry()
+			if replyerr = checkScopeHardLinkWrite(ctx, existingEntry, existingSnapshot); replyerr != nil {
+				return
+			}
 			entry = cloneEntryForAppend(existingEntry)
 		}
 	}

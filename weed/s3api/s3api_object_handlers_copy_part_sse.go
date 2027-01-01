@@ -555,7 +555,8 @@ func (s3a *S3ApiServer) copyObjectPartViaReencryption(
 	partID int,
 	uploadEntry *filer_pb.Entry,
 ) (etag string, sseMetadata SSEResponseMetadata, errCode s3err.ErrorCode) {
-	if endOffset < startOffset && !uploadEntryHasChecksum(uploadEntry) {
+	// An encrypted upload stores an IV with an empty part too.
+	if endOffset < startOffset && !uploadEntryHasChecksum(uploadEntry) && !uploadEntryHasSSE(uploadEntry) {
 		tag, code := s3a.writeEmptyCopyPart(dstBucket, dstObject, uploadID, partID)
 		return tag, SSEResponseMetadata{}, code
 	}

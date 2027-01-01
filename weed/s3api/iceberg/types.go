@@ -324,5 +324,5 @@ func (r *ViewResponse) UnmarshalJSON(data []byte) error {
 type UpdateViewRequest struct {
 	Identifier   *TableIdentifier  `json:"identifier,omitempty"`
 	Requirements view.Requirements `json:"requirements"`
-	Updates      view.Updates      `json:"updates"`
+	Updates      json.RawMessage   `json:"updates"`
 }

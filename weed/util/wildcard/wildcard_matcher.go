@@ -183,18 +183,46 @@ func CompileWildcardPattern(pattern string) (*regexp.Regexp, error) {
 	return compileWildcardPattern(pattern)
 }
 
-func isWildcardAt(pattern string, literal []bool, i int, c byte) bool {
+// character is a byte, or a rune where a '?' may stand for one of several bytes.
+type character interface{ byte | rune }
+
+func isWildcardAt[C character](pattern []C, literal []bool, i int, c C) bool {
 	return pattern[i] == c && (literal == nil || !literal[i])
 }
 
 func matchWildcardString(pattern string, literal []bool, str string) bool {
-	if len(pattern) == 1 && isWildcardAt(pattern, literal, 0, '*') {
+	if len(pattern) == 1 && isWildcardAt([]byte(pattern), literal, 0, '*') {
 		return true
 	}
 	if pattern == str {
 		return true
 	}
+	if strings.Contains(pattern, "?") && strings.ContainsFunc(str, func(r rune) bool { return r >= utf8.RuneSelf }) {
+		patternRunes, literalRunes := runes(pattern, literal)
+		strRunes, _ := runes(str, nil)
+		return matchSegments(patternRunes, literalRunes, strRunes)
+	}
+	return matchSegments([]byte(pattern), literal, []byte(str))
+}
 
+// runes returns the characters of s, and which of them are literal. A byte that is not
+// UTF-8 is a character of its own, unlike any other.
+func runes(s string, literal []bool) (characters []rune, isLiteral []bool) {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			r = utf8.MaxRune + 1 + rune(s[i])
+		}
+		characters = append(characters, r)
+		if literal != nil {
+			isLiteral = append(isLiteral, literal[i])
+		}
+		i += size
+	}
+	return characters, isLiteral
+}
+
+func matchSegments[C character](pattern []C, literal []bool, str []C) bool {
 	// The stars cut the pattern into segments: the first one starts str, the last
 	// one ends it, and each one between takes the first place left. Trying the rest
 	// of the pattern at every offset would cost pattern times str, and one request
@@ -225,7 +253,7 @@ func matchWildcardString(pattern string, literal []bool, str string) bool {
 	}
 }
 
-func segmentMatchesAt(pattern string, literal []bool, start, end int, str string, pos int) bool {
+func segmentMatchesAt[C character](pattern []C, literal []bool, start, end int, str []C, pos int) bool {
 	for i := start; i < end; i++ {
 		if pattern[i] != str[pos+i-start] && !isWildcardAt(pattern, literal, i, '?') {
 			return false
@@ -237,8 +265,8 @@ func segmentMatchesAt(pattern string, literal []bool, start, end int, str string
 // findSegment returns the first offset of str from pos on where pattern[start:end],
 // which has no star, matches, or -1. The text between two '?' is searched as one
 // run, and no run reads a byte of str twice.
-func findSegment(pattern string, literal []bool, start, end int, str string, pos int) int {
-	var runs []textRun
+func findSegment[C character](pattern []C, literal []bool, start, end int, str []C, pos int) int {
+	var runs []textRun[C]
 	for i := start; i < end; i++ {
 		runStart := i
 		for i < end && !isWildcardAt(pattern, literal, i, '?') {
@@ -265,15 +293,15 @@ func findSegment(pattern string, literal []bool, start, end int, str string, pos
 // textRun finds text with Knuth-Morris-Pratt and keeps its place between calls.
 // strings.Index can fall back to a hash of a known base, which a client can
 // make collide at every offset.
-type textRun struct {
-	text    string
+type textRun[C character] struct {
+	text    []C
 	offset  int   // of text in its segment
 	border  []int // border[i] is the length of the longest proper prefix of text[:i+1] that also ends it
 	read    int   // how much of the target is read
 	matched int   // how much of text the target has just before read
 }
 
-func newTextRun(text string, offset int) textRun {
+func newTextRun[C character](text []C, offset int) textRun[C] {
 	border := make([]int, len(text))
 	for i, k := 1, 0; i < len(text); i++ {
 		for k > 0 && text[i] != text[k] {
@@ -284,12 +312,12 @@ func newTextRun(text string, offset int) textRun {
 		}
 		border[i] = k
 	}
-	return textRun{text: text, offset: offset, border: border}
+	return textRun[C]{text: text, offset: offset, border: border}
 }
 
 // index returns where text first occurs in str from from on, or len(str).
 // from must not decrease between calls.
-func (r *textRun) index(str string, from int) int {
+func (r *textRun[C]) index(str []C, from int) int {
 	if r.read < from {
 		r.read, r.matched = from, 0
 	}
