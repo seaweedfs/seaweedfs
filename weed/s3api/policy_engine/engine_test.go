@@ -1483,3 +1483,18 @@ func TestRequestConditionValuesReportExistingObjectTags(t *testing.T) {
 		t.Error("user metadata reported as an object tag")
 	}
 }
+
+// A ? in a resource is one character, however many bytes that takes.
+func TestDenyWithQuestionMarkAppliesToAnyCharacter(t *testing.T) {
+	engine := NewPolicyEngine()
+	if err := engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"},
+		{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/private/?"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]PolicyEvaluationResult{"private/a": PolicyResultDeny, "private/é": PolicyResultDeny, "private/ab": PolicyResultAllow} {
+		if got := engine.EvaluatePolicy("b", &PolicyEvaluationArgs{Action: "s3:GetObject", Resource: "arn:aws:s3:::b/" + key, Principal: "*"}); got != want {
+			t.Errorf("%s: %v, want %v", key, got, want)
+		}
+	}
+}
