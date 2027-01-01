@@ -183,7 +183,8 @@ To let it in:
 - A volume that exists keeps the arguments that its Deployments were created with. To turn it on there, check
   first that their `blockvolume` image is of this version or a later one: an older one does not know the flag and exits.
   Then scale the workload down and add `--iscsi-one-host` to the arguments of each of its `sw-blockvolume-<volume>-<replica>`
-  Deployments.
+  Deployments. A provisioner without `--extra-create-metadata=true` does not say which PVC a volume is for (the chart
+  sets it). Add the flag to a Deployment of such a volume again whenever the Deployment was created again.
 
 ### Same-Node Placement Control
 
