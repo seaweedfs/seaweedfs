@@ -1,7 +1,6 @@
 package shell
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -163,9 +162,8 @@ func TestFixReplicationFailsWhenASurplusReplicaStays(t *testing.T) {
 			defer cancel()
 			commandEnv.ForceNoLock()
 
-			var out bytes.Buffer
-			err := (&commandVolumeFixReplication{}).Do([]string{"-apply"}, commandEnv, &out)
-			require.ErrorContains(t, err, "surplus replica of volume 1 on ", out.String())
+			err := (&commandVolumeFixReplication{}).Do([]string{"-apply"}, commandEnv, io.Discard)
+			require.ErrorContains(t, err, "surplus replica of volume 1 on ")
 			if tt.missing {
 				assert.ErrorContains(t, err, "no progress made on 1 under replicated volumes")
 				return
