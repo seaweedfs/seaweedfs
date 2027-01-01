@@ -191,6 +191,47 @@ func TestCatalogsLeaveOutUnusedSessionToken(t *testing.T) {
 	}
 }
 
+// The signature fields of a request that a token or a key authenticates do not count,
+// nobody has checked them.
+func TestCatalogsLeaveOutUncheckedSignature(t *testing.T) {
+	lists := newNamespaceLists(t)
+	addRowsIdentity(lists.s3a, "owner")
+	require.NoError(t, lists.s3a.iam.PutPolicy("deny-signed", `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3tables:ListNamespaces","Resource":"*",
+		"Condition":{"StringLike":{"s3:signatureversion":"AWS*"}}}]}`))
+	lists.s3a.iam.nameToIdentity["owner"].PolicyNames = []string{"deny-signed"}
+	for api := range namespaceListPaths {
+		code, body := lists.serve(t, api, credentials.NewStaticCredentials("owner", "owner-secret", ""), false)
+		require.Equal(t, http.StatusNotFound, code, "%s signed: %s", api, body)
+	}
+
+	form := "grant_type=client_credentials&client_id=owner&client_secret=owner-secret"
+	bearer := map[string]string{}
+	for api, path := range map[string]string{"iceberg": "/v1/oauth/tokens", "lance": "/oauth/token"} {
+		r := httptest.NewRequest(http.MethodPost, "http://localhost:8181"+path, strings.NewReader(form))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		code, body := lists.answer(api, r)
+		require.Equal(t, http.StatusOK, code, body)
+		var token struct {
+			AccessToken string `json:"access_token"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(body), &token))
+		bearer[api] = "Bearer " + token.AccessToken
+	}
+
+	for _, query := range []string{"X-Amz-Credential=unused&X-Amz-Date=" + time.Now().UTC().Format("20060102T150405Z"), "AWSAccessKeyId=unused"} {
+		for name, tt := range map[string]struct{ api, header, value string }{
+			"iceberg token": {"iceberg", "Authorization", bearer["iceberg"]},
+			"lance token":   {"lance", "Authorization", bearer["lance"]},
+			"lance key":     {"lance", "x-api-key", "owner:owner-secret"},
+		} {
+			r := httptest.NewRequest(http.MethodGet, "http://localhost:8333"+namespaceListPaths[tt.api]+"?"+query, nil)
+			r.Header.Set(tt.header, tt.value)
+			code, body := lists.answer(tt.api, r)
+			require.Equal(t, http.StatusOK, code, "%s with %s: %s", name, query, body)
+		}
+	}
+}
+
 // The credentials that a catalog hands out with a table write only if the session may commit.
 func TestCatalogCredentialsGoByTheSession(t *testing.T) {
 	for actions, readOnly := range map[string]bool{`"s3tables:*"`: false, `"s3tables:GetTable"`: true} {

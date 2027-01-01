@@ -308,9 +308,9 @@ func (m *Manager) GetTableBucketEntry(ctx context.Context, filerClient FilerClie
 type callerKey struct{}
 
 // WithCaller makes the requests a Manager builds under ctx carry r's client
-// address, TLS state, signature and request headers that policy conditions read,
-// so an operation run for r is judged as r itself would be. All of them are
-// judged as of now.
+// address, TLS state and request headers that policy conditions read, so an
+// operation run for r is judged as r itself would be. All of them are judged as
+// of now.
 func WithCaller(ctx context.Context, r *http.Request) context.Context {
 	caller := &http.Request{RemoteAddr: r.RemoteAddr, TLS: r.TLS, Header: make(http.Header)}
 	for _, key := range []string{"X-Forwarded-For", "X-Real-Ip", "User-Agent", "Referer", "X-Amz-Content-Sha256"} {
@@ -318,20 +318,21 @@ func WithCaller(ctx context.Context, r *http.Request) context.Context {
 			caller.Header[key] = values
 		}
 	}
-	ctx = policy_engine.WithRequestTime(policy_engine.WithSignatureOf(ctx, r), time.Now())
+	ctx = policy_engine.WithRequestTime(ctx, time.Now())
 	return context.WithValue(ctx, callerKey{}, caller)
 }
 
 type callerSessionKey struct{}
 
 // WithCallerSession makes the requests a Manager builds under ctx carry the
-// session token of r, so the policies of the session and its role apply to them.
-// r must have passed authentication: what it ignored does not count. A nil r
-// takes the session away again.
+// signature and the session token of r, so the policies of the session and its
+// role apply to them. r must have been authenticated by its signature: what an
+// authentication ignored does not count. A nil r takes the session away again.
 func WithCallerSession(ctx context.Context, r *http.Request) context.Context {
 	token := ""
 	if r != nil {
 		token = extractSessionToken(r)
+		ctx = policy_engine.WithSignatureOf(ctx, r)
 	}
 	return context.WithValue(ctx, callerSessionKey{}, token)
 }
