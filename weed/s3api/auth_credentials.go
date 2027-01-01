@@ -3529,9 +3529,11 @@ func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionI
 	if versionId != "" {
 		keyQuery.Set("versionId", versionId)
 	}
+	query := r.URL.Query()
 	for _, key := range authQueryParams {
-		if vals, ok := r.URL.Query()[key]; ok {
-			keyQuery[key] = vals
+		// Only the first value is read, and repeats count against the limit of url.ParseQuery.
+		if query.Has(key) {
+			keyQuery.Set(key, query.Get(key))
 		}
 	}
 	if len(keyQuery) > 0 {
