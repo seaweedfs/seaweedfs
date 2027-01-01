@@ -139,6 +139,7 @@ func (s *Server) handleDeclareTable(w http.ResponseWriter, r *http.Request) {
 		writeStorageError(w, r, err)
 		return
 	}
+	mayRead, mayWrite := s.dataAccess(r, wantsCredentials(r, req.VendCredentials), bucket, ns, name, location)
 	// A declare that creates the table may write it: a Lance commit is a direct
 	// S3 write that never revisits the catalog, so the create authorization is
 	// the write evidence. One that only finds the table answers like describe.
@@ -161,7 +162,7 @@ func (s *Server) handleDeclareTable(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	options, err := s.storageOptions(r, bucket, location, wantsCredentials(r, req.VendCredentials), func() bool { return writable })
+	options, err := s.storageOptions(r, bucket, location, mayRead, func() bool { return mayWrite && writable })
 	if err != nil {
 		// The table is declared by now, so answer for it without credentials.
 		glog.Warningf("lance: failed to vend credentials for %s: %v", location, err)
@@ -216,7 +217,8 @@ func (s *Server) describeTable(r *http.Request, parts []string, internal bool) (
 	if deregistered {
 		return "", nil, &s3tables.S3TablesError{Type: s3tables.ErrCodeNoSuchTable, Message: "table is deregistered"}
 	}
-	options, err := s.storageOptions(r, bucket, location, !internal, func() bool { return s.mayUpdateTable(r, bucket, ns, name, location) })
+	mayRead, mayWrite := s.dataAccess(r, !internal, bucket, ns, name, location)
+	options, err := s.storageOptions(r, bucket, location, mayRead, func() bool { return mayWrite && s.mayUpdateTable(r, bucket, ns, name, location) })
 	return location, options, err
 }
 
@@ -265,8 +267,9 @@ func (s *Server) handleDescribeTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	options, err := s.storageOptions(r, bucket, location, wantsCredentials(r, req.VendCredentials), func() bool {
-		return s.mayUpdateTable(r, bucket, ns, name, location)
+	mayRead, mayWrite := s.dataAccess(r, wantsCredentials(r, req.VendCredentials), bucket, ns, name, location)
+	options, err := s.storageOptions(r, bucket, location, mayRead, func() bool {
+		return mayWrite && s.mayUpdateTable(r, bucket, ns, name, location)
 	})
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, codeInternal, err.Error())

@@ -234,6 +234,9 @@ type PolicyContext struct {
 	// IdentityPolicy judges an action on a resource under the IAM policies
 	// attached to the caller and its groups; nil when none can apply.
 	IdentityPolicy func(action, resource string, ctx *PolicyContext) (allowed, denied bool)
+	// StatedDenyOnly makes only a Deny statement count as denied in
+	// IdentityPolicy, and not a session policy that leaves the action out.
+	StatedDenyOnly bool
 	// isOwner tells the owner of the table bucket from the other identities of
 	// its account; nil when the principal stands for the caller alone.
 	isOwner func(principal string) bool
