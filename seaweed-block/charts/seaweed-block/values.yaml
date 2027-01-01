@@ -294,7 +294,10 @@ frontendPublicationExecutor:
   nodeSelector: {}
 
 csiController:
-  replicas: 1
+  # It attaches a volume to the node of its pod. One works, the other takes
+  # over within some 15 s. With a single one on a server that fails, no volume
+  # moves to another node until Kubernetes replaces it, after 5 to 6 minutes.
+  replicas: 2
 
 csiNode:
   kubeletPath: /var/lib/kubelet
