@@ -519,6 +519,13 @@ func TestValidatePolicyDocument(t *testing.T) {
 	if err := validatePolicyDocument("not-json"); err == nil {
 		t.Fatal("malformed policy should be rejected")
 	}
+	atLimit := valid + strings.Repeat(" ", policy_engine.MaxBucketPolicySize-len(valid))
+	if err := validatePolicyDocument(atLimit); err != nil {
+		t.Fatalf("policy at the size limit rejected: %v", err)
+	}
+	if err := validatePolicyDocument(atLimit + " "); err == nil {
+		t.Fatal("policy over the size limit should be rejected")
+	}
 	dead := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3vectors:PutVectors","Resource":"*"}]}`
 	if err := validatePolicyDocument(dead); err == nil {
 		t.Fatal("s3vectors action should be rejected")

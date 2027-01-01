@@ -15,6 +15,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/vector_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
@@ -810,6 +811,13 @@ func TestValidateVectorPolicy(t *testing.T) {
 	}
 	if err := validateVectorPolicy("not-json"); err == nil {
 		t.Fatal("malformed policy should be rejected")
+	}
+	atLimit := valid + strings.Repeat(" ", policy_engine.MaxBucketPolicySize-len(valid))
+	if err := validateVectorPolicy(atLimit); err != nil {
+		t.Fatalf("policy at the size limit rejected: %v", err)
+	}
+	if err := validateVectorPolicy(atLimit + " "); err == nil {
+		t.Fatal("policy over the size limit should be rejected")
 	}
 	misspelt := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3vectors:GetVectors","Resource":"*","Conditions":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}]}`
 	if err := validateVectorPolicy(misspelt); err == nil || !strings.Contains(err.Error(), "Conditions") {

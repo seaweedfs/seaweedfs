@@ -257,6 +257,9 @@ func CheckPolicyElements(raw string) error {
 // ARN, an unusable condition is skipped on an Allow and vetoes everything on a
 // Deny, and a null Condition reads as none, so the Allow grants unconditionally.
 func validatePolicyDocument(raw string) error {
+	if len(raw) > policy_engine.MaxBucketPolicySize {
+		return fmt.Errorf("invalid policy document: %d bytes exceeds the %d byte limit", len(raw), policy_engine.MaxBucketPolicySize)
+	}
 	var doc PolicyDocument
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
 		return fmt.Errorf("invalid policy document: %w", err)
