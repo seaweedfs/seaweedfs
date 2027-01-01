@@ -79,7 +79,7 @@ func (h *S3TablesHandler) authorizeCreateView(w http.ResponseWriter, r *http.Req
 	}
 
 	bucketARN := h.generateTableBucketARN(auth.bucketMetadata.OwnerAccountID, bucketName)
-	if !h.authorizeViewOp(r, "CreateView", accountID, namespaceMetadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.resourcePolicy, auth.bucketPolicy, bucketARN, bucketName, namespaceName, viewName, auth.bucketTags) {
+	if !h.authorizeViewOp(r, "CreateView", accountID, namespaceMetadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.bucketMetadata.OwnerIdentity, auth.resourcePolicy, auth.bucketPolicy, bucketARN, bucketName, namespaceName, viewName, auth.bucketTags) {
 		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to create view in this namespace")
 		return nil, ErrAccessDenied
 	}
@@ -159,7 +159,7 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 		}
 		viewARN := h.generateViewARN(existingMetadata.OwnerAccountID, bucketName, namespaceName+"/"+viewName)
 		// only a caller who may read the existing view gets it back
-		if !h.authorizeViewOp(r, "GetView", accountID, existingMetadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, policyFromEntry(existing), auth.bucketPolicy, viewARN, bucketName, namespaceName, viewName, auth.bucketTags) {
+		if !h.authorizeViewOp(r, "GetView", accountID, existingMetadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.bucketMetadata.OwnerIdentity, policyFromEntry(existing), auth.bucketPolicy, viewARN, bucketName, namespaceName, viewName, auth.bucketTags) {
 			h.writeError(w, http.StatusConflict, ErrCodeViewAlreadyExists, fmt.Sprintf("view %s already exists", viewName))
 			return fmt.Errorf("view %s already exists", viewName)
 		}
@@ -305,7 +305,7 @@ func (h *S3TablesHandler) handleGetView(w http.ResponseWriter, r *http.Request, 
 		return err
 	}
 	viewARN := h.generateViewARN(metadata.OwnerAccountID, bucketName, namespace+"/"+viewName)
-	if !h.authorizeViewOp(r, "GetView", accountID, metadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.resourcePolicy, auth.bucketPolicy, viewARN, bucketName, namespace, viewName, auth.bucketTags) {
+	if !h.authorizeViewOp(r, "GetView", accountID, metadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.bucketMetadata.OwnerIdentity, auth.resourcePolicy, auth.bucketPolicy, viewARN, bucketName, namespace, viewName, auth.bucketTags) {
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchView, fmt.Sprintf("view %s not found", viewName))
 		return ErrAccessDenied
 	}
@@ -392,7 +392,7 @@ func (h *S3TablesHandler) handleListViews(w http.ResponseWriter, r *http.Request
 			return err
 		}
 		bucketARN := h.generateTableBucketARN(auth.bucketMetadata.OwnerAccountID, bucketName)
-		if !h.authorizeViewOp(r, "ListViews", h.getAccountID(r), nsMeta.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.resourcePolicy, auth.bucketPolicy, bucketARN, bucketName, namespaceName, "", auth.bucketTags) {
+		if !h.authorizeViewOp(r, "ListViews", h.getAccountID(r), nsMeta.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.bucketMetadata.OwnerIdentity, auth.resourcePolicy, auth.bucketPolicy, bucketARN, bucketName, namespaceName, "", auth.bucketTags) {
 			return ErrAccessDenied
 		}
 
@@ -569,7 +569,7 @@ func (h *S3TablesHandler) authorizeUpdateView(w http.ResponseWriter, r *http.Req
 		return nil, err
 	}
 	viewARN := h.generateViewARN(metadata.OwnerAccountID, bucketName, namespaceName+"/"+viewName)
-	if !h.authorizeViewOp(r, "UpdateView", accountID, metadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.resourcePolicy, auth.bucketPolicy, viewARN, bucketName, namespaceName, viewName, auth.bucketTags) {
+	if !h.authorizeViewOp(r, "UpdateView", accountID, metadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.bucketMetadata.OwnerIdentity, auth.resourcePolicy, auth.bucketPolicy, viewARN, bucketName, namespaceName, viewName, auth.bucketTags) {
 		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to update view")
 		return nil, NewAuthError("UpdateView", accountID, "not authorized to update view")
 	}
@@ -762,7 +762,7 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 		return err
 	}
 	viewARN := h.generateViewARN(metadata.OwnerAccountID, bucketName, namespaceName+"/"+viewName)
-	if !h.authorizeViewOp(r, "DeleteView", accountID, metadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.resourcePolicy, auth.bucketPolicy, viewARN, bucketName, namespaceName, viewName, auth.bucketTags) {
+	if !h.authorizeViewOp(r, "DeleteView", accountID, metadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.bucketMetadata.OwnerIdentity, auth.resourcePolicy, auth.bucketPolicy, viewARN, bucketName, namespaceName, viewName, auth.bucketTags) {
 		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to delete view")
 		return NewAuthError("DeleteView", accountID, "not authorized to delete view")
 	}
@@ -782,6 +782,9 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 		}
 		keepData, err := ViewHoldsFiles(r.Context(), client, viewPath, current.CreatedAt)
 		if err != nil {
+			return err
+		}
+		if err := checkViewRootUnlocked(r.Context(), client, bucketName, viewPath, &current); err != nil {
 			return err
 		}
 		// The claim holds only while the view is as authorization read it, so
@@ -807,6 +810,10 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, "view changed during delete, retry the request")
 			return err
 		}
+		if errors.Is(err, ErrObjectLocked) {
+			h.writeError(w, http.StatusConflict, ErrCodeConflict, err.Error())
+			return err
+		}
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			h.writeError(w, http.StatusNotFound, ErrCodeNoSuchView, fmt.Sprintf("view %s not found", viewName))
 			return err
@@ -821,6 +828,25 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 
 	h.writeJSON(w, http.StatusOK, nil)
 	return nil
+}
+
+// checkViewRootUnlocked returns ErrObjectLocked when a renamed view's files,
+// which stay at its old path, are under Object Lock. Files that are not only
+// this view's outlive it, so they do not keep it.
+func checkViewRootUnlocked(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, viewPath string, metadata *tableMetadataInternal) error {
+	root := metadata.root(bucketName, viewPath)
+	if root == viewPath {
+		return nil
+	}
+	if err := checkLocationUnclaimed(ctx, client, bucketName, viewPath, root); errors.Is(err, ErrLocationInUse) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if holds, err := ViewHoldsFiles(ctx, client, root, metadata.CreatedAt); holds || err != nil {
+		return err
+	}
+	return CheckNoObjectLock(ctx, client, root, nil)
 }
 
 // parseViewRef validates and resolves a (bucketARN, namespace, name) triple.
@@ -883,7 +909,7 @@ func (h *S3TablesHandler) loadAuthContext(r *http.Request, filerClient FilerClie
 }
 
 // authorizeViewOp evaluates the resource and bucket policies for a view operation.
-func (h *S3TablesHandler) authorizeViewOp(r *http.Request, operation, principal, resourceOwner, bucketOwner, resourcePolicy, bucketPolicy, resourceARN, bucketName, namespace, viewName string, bucketTags map[string]string) bool {
+func (h *S3TablesHandler) authorizeViewOp(r *http.Request, operation, principal, resourceOwner, bucketOwner, ownerIdentity, resourcePolicy, bucketPolicy, resourceARN, bucketName, namespace, viewName string, bucketTags map[string]string) bool {
 	identityActions := getIdentityActions(r)
 	ctx := &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
@@ -897,11 +923,17 @@ func (h *S3TablesHandler) authorizeViewOp(r *http.Request, operation, principal,
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
+		isOwner:          h.ownerCheck(r, ownerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	bucketARN := h.generateTableBucketARN(bucketOwner, bucketName)
 	if resourceARN == bucketARN {
 		ctx.ResourceTags = bucketTags
+	}
+	if operation == "CreateView" {
+		return checkCreatePermission(operation, principal, resourceOwner, resourcePolicy,
+			h.generateViewARN(resourceOwner, bucketName, namespace+"/"+viewName), bucketTags,
+			bucketOwner, bucketPolicy, bucketARN, ctx)
 	}
 	return CheckTableOrBucketPermission(operation, principal,
 		resourceOwner, resourcePolicy, resourceARN,

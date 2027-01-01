@@ -567,6 +567,16 @@ type fakeCacheFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	cache   func(context.Context, *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error)
 	entries map[string][]byte
+	listed  map[string][]*filer_pb.Entry
+}
+
+func (f *fakeCacheFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	for _, entry := range f.listed[req.Directory] {
+		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: entry}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (f *fakeCacheFiler) CacheRemoteObjectToLocalCluster(ctx context.Context, req *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
@@ -1047,4 +1057,40 @@ func TestS3ReadOfObjectReplacedOnRemote(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A new version overwrites the remote object of a mounted null version, and a
+// mount that does not cache has nothing else to notice that.
+func TestS3ReadOfNullVersionOverwrittenOnRemote(t *testing.T) {
+	const old, version = "0123456789", "another version"
+	const versionId = "6761c63812bd9b64704acf08a3ba5800"
+	prev := remote_storage.RemoteStorageClientMakers["faketest"]
+	remote_storage.RemoteStorageClientMakers["faketest"] = &fakeStreamRemoteMaker{client: &fakeStreamRemoteClient{data: []byte(version), stat: &filer_pb.RemoteEntry{RemoteSize: int64(len(version)), RemoteETag: "v2"}}}
+	t.Cleanup(func() { remote_storage.RemoteStorageClientMakers["faketest"] = prev })
+	mapping, err := proto.Marshal(&remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/mybucket": {Name: "faketest-null", Bucket: "origin-bucket", Path: "/data", CacheWaitMs: proto.Int32(0)},
+	}})
+	require.NoError(t, err)
+	conf, err := proto.Marshal(&remote_pb.RemoteConf{Name: "faketest-null", Type: "faketest"})
+	require.NoError(t, err)
+	s3a := newRemoteCacheTestServer(startFakeCacheFiler(t, &fakeCacheFiler{
+		entries: map[string][]byte{
+			"/etc/remote/mount.mapping":              mapping,
+			"/etc/remote/faketest-null.conf":         conf,
+			"/buckets/mybucket/dir/obj.bin.versions": nil,
+		},
+		listed: map[string][]*filer_pb.Entry{"/buckets/mybucket/dir/obj.bin.versions": {
+			{Name: "v_" + versionId, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(versionId)}},
+		}},
+	}))
+	entry := &filer_pb.Entry{
+		Name:        "obj.bin",
+		Attributes:  &filer_pb.FuseAttributes{FileSize: uint64(len(old))},
+		RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: int64(len(old)), RemoteETag: "v1"},
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/mybucket/dir/obj.bin?versionId=null", nil)
+
+	require.Error(t, s3a.streamFromVolumeServers(w, r, entry, "", "mybucket", "dir/obj.bin", "null"))
+	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
 }

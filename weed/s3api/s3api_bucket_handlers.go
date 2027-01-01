@@ -34,6 +34,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // A bucket creation lists collections. The RPC carried no deadline, so a
@@ -213,7 +215,7 @@ func (s3a *S3ApiServer) scanVisibleBuckets(r *http.Request, identity *Identity, 
 //
 // Ownership rules:
 // - Admin users: considered owners of all buckets
-// - Non-admin users: own buckets whose owner id matches identity.Name
+// - Non-admin users: own buckets whose owner id matches identity.Name or formerOwnerID
 // - Buckets without owner metadata are not owned by anyone (except admins)
 func isBucketOwnedByIdentity(owner string, identity *Identity) bool {
 	if identity == nil {
@@ -227,7 +229,7 @@ func isBucketOwnedByIdentity(owner string, identity *Identity) bool {
 
 	// Non-admin users with no name cannot own buckets.
 	// This prevents misconfigured identities from matching buckets with empty owner IDs.
-	return identity.Name != "" && identity.Name == owner
+	return owner != "" && (owner == identity.Name || owner == identity.formerOwnerID)
 }
 
 func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request) {
@@ -255,6 +257,11 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	// Check if bucket already exists and handle ownership/settings
 	// Get authenticated identity from context (secure, cannot be spoofed)
 	currentIdentityId := s3_constants.GetIdentityNameFromContext(r)
+
+	if _, errCode := putObjectACLValue(r, nil, s3_constants.AmzCannedAcl); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 
 	// Parse any requested bucket ACL (canned ACL or grant headers) up front so it
 	// can be validated, persisted on creation, and factored into the already-exists
@@ -374,8 +381,10 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 
 	// If collection exists but bucket directory doesn't, this is an inconsistent state
 	// that can occur when a previous bucket deletion partially completed (collection
-	// deletion failed but directory deletion succeeded, or volumes were recreated).
-	// Recover by proceeding to create the missing bucket directory.
+	// deletion failed but directory deletion succeeded, or volumes were recreated),
+	// or another client uses a collection of that name.
+	// Proceed to create the missing bucket directory. The filer keeps the collection
+	// when this bucket is deleted.
 	if collectionExists {
 		glog.Warningf("PutBucketHandler: collection exists but bucket directory missing for %s, recovering by creating bucket directory", bucket)
 	}
@@ -576,9 +585,30 @@ func (s3a *S3ApiServer) DeleteBucketHandler(w http.ResponseWriter, r *http.Reque
 	}
 	// The filer resolves and drops the bucket's collection inside the delete;
 	// it keeps a shared one rather than risk another bucket's volumes.
-	err := s3a.rm(r.Context(), s3a.option.BucketsPath, bucket, false, true)
+	holdsLockedObject := false
+	err := retryFilerOp(r.Context(), "rm bucket "+bucket, func() error {
+		return s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			_, err := filer_pb.DoRemoveRequest(r.Context(), client, &filer_pb.DeleteEntryRequest{
+				Directory:            s3a.option.BucketsPath,
+				Name:                 bucket,
+				IsRecursive:          true,
+				IgnoreRecursiveError: true,
+				// one can be stored behind the checks above
+				RefuseObjectLocked: true,
+			})
+			if holdsLockedObject = status.Code(err) == codes.FailedPrecondition; holdsLockedObject {
+				return nil // an answer: neither sent again nor to another filer
+			}
+			return err
+		})
+	})
 	if err != nil {
+		glog.Errorf("DeleteBucketHandler: delete bucket %s: %v", bucket, err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		return
+	}
+	if holdsLockedObject {
+		s3err.WriteErrorResponse(w, r, s3err.ErrBucketNotEmpty)
 		return
 	}
 
@@ -743,7 +773,7 @@ func (s3a *S3ApiServer) existingBucketError(r *http.Request, bucket, currentIden
 	}
 
 	// Different owner: the name is taken in the shared namespace.
-	if existingOwnerId != "" && existingOwnerId != currentIdentityId {
+	if existingOwnerId != "" && existingOwnerId != currentIdentityId && !isFormerOwner(r, existingOwnerId) {
 		glog.V(3).Infof("PutBucketHandler: bucket %s owned by %s, requested by %s", bucket, existingOwnerId, currentIdentityId)
 		return s3err.ErrBucketAlreadyExists
 	}

@@ -120,6 +120,7 @@ func TestIsRetryableFilerError(t *testing.T) {
 		{"failed_precondition", status.Error(codes.FailedPrecondition, "not empty"), false},
 		{"create_condition_failed", fmt.Errorf("fh flush create /f: CreateEntry /f: %w", filer_pb.ErrPreconditionFailed), false},
 		{"create_read_only", fmt.Errorf("fh flush create /f: CreateEntry /f: %w", filer_pb.ErrReadOnly), false},
+		{"create_bucket_deleted", fmt.Errorf("fh flush create /f: CreateEntry /f: %w", filer_pb.ErrBucketDeleted), false},
 		{"create_read_only_from_older_filer", fmt.Errorf("fh flush create /f: CreateEntry /f: %w", filer_pb.LegacyReadOnlyError("read only: /buckets/b/ (e.g. bucket over quota)")), false},
 		{"plain_error_retries", errors.New("random network glitch"), true},
 		{"wrapped_canceled_still_retries", fmt.Errorf("ctx: %w", status.Error(codes.Canceled, "closing")), true},

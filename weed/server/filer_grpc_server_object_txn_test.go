@@ -532,6 +532,39 @@ func TestObjectTransactionIdempotentNoops(t *testing.T) {
 	}
 }
 
+// A patch of an entry beside lock_key holds that entry's lock too, so a writer of
+// the entry cannot land between the patch's read and its write.
+func TestObjectTransactionPatchLocksThePatchedEntry(t *testing.T) {
+	const version = "/buckets/b/obj.versions/v_1"
+	fs, store := newTxnTestServer(t, map[string]*filer.Entry{version: {Attr: filer.Attr{Inode: 1, Mode: 0644}}})
+	lookups := 0
+	store.afterFind = func(p util.FullPath) {
+		if p != version {
+			return
+		}
+		lookups++
+		if lock, free := fs.entryLockTable.TryAcquireLock("test", version, util.ExclusiveLock); free {
+			fs.entryLockTable.ReleaseLock(version, lock)
+			t.Error("the entry is patched without its lock")
+		}
+	}
+
+	resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+		LockKey: "/buckets/b/obj",
+		Mutations: []*filer_pb.ObjectMutation{{
+			Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/buckets/b/obj.versions", Name: "v_1",
+			SetExtended: map[string][]byte{"k": []byte("v")},
+		}},
+	})
+
+	if err != nil || resp.Error != "" {
+		t.Fatalf("txn failed: err=%v resp=%q", err, resp.GetError())
+	}
+	if got := string(store.entries[version].Extended["k"]); got != "v" || lookups == 0 {
+		t.Errorf("k = %q after %d lookups, want v", got, lookups)
+	}
+}
+
 // RECOMPUTE_LATEST copies the chosen child's size/mtime to the pointer and
 // stamps the demote key on the prior latest when the pointer moves.
 func TestObjectTransactionRecomputeDemoteAndAttrs(t *testing.T) {

@@ -989,7 +989,7 @@ func TestClearVersionNoncurrentKeepsConcurrentUpdate(t *testing.T) {
 		},
 	}}
 	updates := 0
-	filer.beforeUpdate = func() {
+	filer.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
 		if updates == 0 {
 			filer.entries[key].Extended[s3_constants.AmzObjectTagging+"-k"] = []byte("v")
 		}

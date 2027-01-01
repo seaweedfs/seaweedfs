@@ -246,7 +246,7 @@ func TestRowIngestionCommitTTLRule(t *testing.T) {
 	result, err := client.PutRows(tbl.arn, "", "JSON", jsonRows(1, 2))
 	requireAccepted(t, result, err, 2)
 
-	restore := withIngestTTL(t, f, tbl.path+"/", tbl.path+"/data/probe")
+	restore := withIngestTTL(t, f, tbl.warehouse+"/", tbl.warehouse+"/data/probe")
 	completed, err := runRowIngestJob(t, context.Background(), sharedCluster.filerPort, sharedCluster.filerGrpcPort, tbl)
 	require.NoError(t, err)
 	require.False(t, completed.Success, "a commit under a TTL rule succeeded")
@@ -276,7 +276,7 @@ func TestRowIngestionCommitSurvivesRestart(t *testing.T) {
 		at   func(f filerAPI, tbl rowsTable) bool
 	}{
 		{"after the first data file", func(f filerAPI, tbl rowsTable) bool {
-			resp, err := f.ListEntries(context.Background(), &filer_pb.ListEntriesRequest{Directory: tbl.path + "/data", Limit: 1})
+			resp, err := f.ListEntries(context.Background(), &filer_pb.ListEntriesRequest{Directory: tbl.warehouse + "/data", Limit: 1})
 			if err != nil {
 				return false
 			}

@@ -116,11 +116,14 @@ func TestVectorLimitsChargeBucketOnlyAfterAuthorization(t *testing.T) {
 	if w := postJSONAs(t, "", s.handlePutVectorBucketPolicy, &PutVectorBucketPolicyRequest{
 		VectorBucketName: "vec-bucket",
 		Policy: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*",` +
-			`"Action":["s3vectors:QueryVectors","s3vectors:CreateIndex","s3vectors:GetIndex"],"Resource":"` + s.indexArn("vec-bucket", "*") + `"}]}`,
+			`"Action":["s3vectors:QueryVectors","s3vectors:ListVectors","s3vectors:CreateIndex","s3vectors:GetIndex"],"Resource":"` + s.indexArn("vec-bucket", "*") + `"}]}`,
 	}); w.Code != http.StatusOK {
 		t.Fatalf("put policy: %d %s", w.Code, w.Body.String())
 	}
 	t.Run("QueryVectorsWithMetadata", func(t *testing.T) { check(t, "QueryVectors with metadata", "QueryVectors", query(true)) })
+	t.Run("ListVectorsWithData", func(t *testing.T) {
+		check(t, "ListVectors with data", "ListVectors", &ListVectorsRequest{VectorBucketName: "vec-bucket", IndexName: "idx", ReturnData: true})
+	})
 	t.Run("CreateIndexWithTags", func(t *testing.T) {
 		check(t, "CreateIndex with tags", "CreateIndex", &CreateIndexRequest{VectorBucketName: "vec-bucket", IndexName: "idx2",
 			DataType: "float32", Dimension: 3, DistanceMetric: "euclidean", Tags: map[string]string{"team": "x"}})
@@ -148,6 +151,8 @@ func TestVectorLimitsChargeBucketOnlyAfterAuthorization(t *testing.T) {
 	}{
 		{"", "GetVectorBucket", &GetVectorBucketRequest{VectorBucketName: "vec-bucket"}},
 		{"someone-else", "GetIndex", &GetIndexRequest{VectorBucketName: "vec-bucket", IndexName: "idx"}},
+		{"someone-else", "ListVectors", &ListVectorsRequest{VectorBucketName: "vec-bucket", IndexName: "idx"}},
+		{"", "ListVectors", &ListVectorsRequest{VectorBucketName: "vec-bucket", IndexName: "idx", ReturnData: true, ReturnMetadata: true}},
 	} {
 		w, _, chargedSeen := send(tc.identity, tc.op, tc.payload)
 		if w.Code != http.StatusOK {

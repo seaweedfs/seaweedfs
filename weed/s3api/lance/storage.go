@@ -120,6 +120,14 @@ func wants(r *http.Request, name string, body *bool) bool {
 	return body != nil && *body
 }
 
+// wantsCredentials goes by the body only if the request's signature covers it.
+func wantsCredentials(r *http.Request, body *bool) bool {
+	if s3_constants.IsBodyUnsigned(r.Context()) {
+		body = nil
+	}
+	return wants(r, "vend_credentials", body)
+}
+
 // tableLocation is where a table's dataset lives when the caller does not name
 // a location. It mirrors the Iceberg catalog's layout so both catalogs put a
 // table of the same name in the same place.

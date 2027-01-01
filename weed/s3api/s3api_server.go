@@ -40,6 +40,7 @@ import (
 	. "github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
@@ -1802,6 +1803,13 @@ func (s3a *S3ApiServer) DefaultAllow() bool {
 // IsConfiguredAccountID reports whether id is the account of a configured identity.
 func (s3a *S3ApiServer) IsConfiguredAccountID(id string) bool {
 	return s3a.iam != nil && s3a.iam.IsConfiguredAccountID(id)
+}
+
+var _ s3tables.SharedPrincipalChecker = (*S3ApiServer)(nil)
+
+// SharesCatalogPrincipal implements s3tables.SharedPrincipalChecker.
+func (s3a *S3ApiServer) SharesCatalogPrincipal(principal, name string) bool {
+	return s3a.iam != nil && s3a.iam.sharesCatalogPrincipal(principal, name)
 }
 
 // TrustedOIDCIssuers returns the configured OIDC issuer set.

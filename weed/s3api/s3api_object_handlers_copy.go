@@ -116,6 +116,12 @@ func prefixObjectSource(entry *filer_pb.Entry, object string) *filer_pb.Entry {
 	return flattened
 }
 
+// PrefixObjectSource exposes prefixObjectSource to callers outside this package
+// (e.g. filer.backup's flattener).
+func PrefixObjectSource(entry *filer_pb.Entry) *filer_pb.Entry {
+	return prefixObjectSource(entry, "")
+}
+
 // classifyCopySourceError maps a copy-source lookup to an S3 error: a missing
 // or directory source is NoSuchKey like AWS, but a transient store error
 // becomes a retryable 5xx so a resumable copy/commit survives a blip.

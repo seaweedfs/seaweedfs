@@ -29,6 +29,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -159,6 +160,7 @@ type Identity struct {
 	IsStatic             bool                   // Whether identity was loaded from static config (immutable)
 	IdentityClaim        string                 // Authoritative OIDC identity claim for audit logging (preferred_username/email/sub); empty for non-federated sessions
 	Certificates         []*iam_pb.CertificateMatch
+	formerOwnerID        string // what earlier versions recorded as the owner for an OIDC bearer token: its bare subject
 }
 
 const principalTagPrefix = "aws:PrincipalTag/"
@@ -810,6 +812,7 @@ func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromFile(fileName str
 	// later dynamic merges.
 	iam.markStaticIdentities(config)
 	iam.updateCredentialManagerStaticIdentities()
+	iam.resyncIAMManagerPolicies()
 	if kmsErr != nil {
 		return fmt.Errorf("load KMS: %w", kmsErr)
 	}
@@ -1931,6 +1934,21 @@ func (iam *IdentityAccessManagement) IsAccountInUse(id string) bool {
 	return false
 }
 
+func (iam *IdentityAccessManagement) sharesCatalogPrincipal(principal, name string) bool {
+	iam.m.RLock()
+	defer iam.m.RUnlock()
+	return slices.ContainsFunc(iam.identities, func(identity *Identity) bool {
+		if identity.Name == name {
+			return false
+		}
+		accountID := ""
+		if identity.Account != nil {
+			accountID = identity.Account.Id
+		}
+		return s3tables.IdentityPrincipal(identity.Name, accountID, identity.Actions) == principal
+	})
+}
+
 func (iam *IdentityAccessManagement) Auth(f http.HandlerFunc, action Action) http.HandlerFunc {
 	return iam.authOrPublic(f, action, nil)
 }
@@ -1964,8 +1982,16 @@ func (iam *IdentityAccessManagement) authOrPublic(f http.HandlerFunc, action Act
 		// no identity at all.
 		since := iam.inFlightGeneration()
 		identity, errCode, _ := iam.authenticateRequestInternal(r)
-		if errCode == s3err.ErrNone {
-			r, errCode = withBodyConditions(r, action)
+		var anyone *Identity
+		if errCode != s3err.ErrNone {
+			anyone = iam.asEveryone(r)
+		}
+		if errCode == s3err.ErrNone || anyone != nil {
+			// The policies cannot be decided without the body.
+			var bodyErr s3err.ErrorCode
+			if r, bodyErr = withBodyConditions(r, action); bodyErr != s3err.ErrNone {
+				errCode, anyone = bodyErr, nil
+			}
 		}
 		if errCode == s3err.ErrNone {
 			errCode = iam.authorizeRequest(r, identity, action)
@@ -1975,7 +2001,7 @@ func (iam *IdentityAccessManagement) authOrPublic(f http.HandlerFunc, action Act
 					return
 				}
 			}
-		} else if anyone := iam.ifAllowedToEveryone(r, action); anyone != nil {
+		} else if anyone != nil && iam.authorizeRequest(r, anyone, action) == s3err.ErrNone {
 			identity, errCode = anyone, s3err.ErrNone
 		}
 		errCode = iam.refineDenialForBucketName(r, identity, errCode)
@@ -2493,7 +2519,7 @@ func (identity *Identity) CanDo(action Action, bucket string, objectKey string) 
 		act := string(a)
 		// What is not a bucket is named by its ARN here, such as the target of
 		// an IAM action. A pattern for bucket names like "a*" is not about it.
-		if buckets, scoped := strings.CutPrefix(act, s3_constants.ACTION_ADMIN+":"); scoped && buckets != "*" &&
+		if name, buckets, scoped := strings.Cut(act, ":"); scoped && buckets != "*" && !strings.HasPrefix(string(action), name+":") &&
 			strings.HasPrefix(bucket, "arn:") && !strings.HasPrefix(buckets, "arn:") {
 			continue
 		}
@@ -3027,6 +3053,14 @@ func (iam *IdentityAccessManagement) authenticateJWTWithIAM(r *http.Request) (*I
 		Claims:        iamIdentity.Claims,
 		IdentityClaim: iamIdentity.IdentityClaim,
 	}
+	subject, _ := iamIdentity.Claims["sub"].(string)
+	issuers, _ := iamIdentity.Claims["seaweed:oidc-issuers"].(string)
+	if s3tables.IsLegacyOwner(subject, identity.Name, &s3tables.PolicyContext{
+		TrustedIssuers:   strings.Fields(issuers),
+		IsLocalAccountID: iam.IsConfiguredAccountID,
+	}) {
+		identity.formerOwnerID = subject
+	}
 
 	// Store session info in request headers for later authorization
 	r.Header.Set(s3_constants.SeaweedFSSessionTokenHeader, iamIdentity.SessionToken)
@@ -3219,7 +3253,7 @@ func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByIAM(r *http.Reque
 	if requestContext == nil {
 		requestContext = make(map[string]interface{})
 	}
-	addIdentityClaims(requestContext, identity.Claims)
+	policy_engine.AddIdentityClaims(requestContext, identity.Claims)
 	for key, values := range conditionalWriteKeys(r, action) {
 		requestContext[key] = values
 	}
@@ -3505,9 +3539,11 @@ func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionI
 	if versionId != "" {
 		keyQuery.Set("versionId", versionId)
 	}
+	query := r.URL.Query()
 	for _, key := range authQueryParams {
-		if vals, ok := r.URL.Query()[key]; ok {
-			keyQuery[key] = vals
+		// Only the first value is read, and repeats count against the limit of url.ParseQuery.
+		if query.Has(key) {
+			keyQuery.Set(key, query.Get(key))
 		}
 	}
 	if len(keyQuery) > 0 {
@@ -3746,7 +3782,7 @@ func (iam *IdentityAccessManagement) authorizeWithIAM(r *http.Request, identity 
 	// The evaluation below consults the bucket-policy:<bucket> mirror, so the
 	// bucket's lazy load (which backfills that mirror) must happen first -
 	// nothing earlier on a denied request's path would ever trigger it.
-	if iam.primeBucketForIAM != nil && bucket != "" && !strings.HasPrefix(string(action), "s3vectors:") && !strings.HasPrefix(string(action), "iam:") {
+	if iam.primeBucketForIAM != nil && bucket != "" && !strings.HasPrefix(string(action), "s3vectors:") && !strings.HasPrefix(string(action), "iam:") && !strings.HasPrefix(string(action), "sts:") {
 		iam.primeBucketForIAM(bucket)
 	}
 

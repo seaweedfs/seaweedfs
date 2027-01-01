@@ -130,7 +130,9 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 
 		// A token without a subject has no issuer-scoped principal; letting it
 		// through would make the client-supplied claims below stand in for one.
-		if identity.UserID == "" {
+		// The bare subject can be the name of a user or of another provider's account.
+		principal := sts.ComputeParentUser(identity.UserID, identity.Issuer)
+		if principal == "" {
 			return nil, s3err.ErrAccessDenied
 		}
 
@@ -152,7 +154,12 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 
 		// Set critical claims explicitly, overwriting any from the token to ensure correctness.
 		claims["role"] = identity.RoleArn
-		claims[s3_constants.SessionOwnersClaim] = s3iam.stsService.RoleARNs(identity.RoleArn)
+		owners, err := s3iam.iamManager.SessionOwners(ctx, nil, identity.RoleArn)
+		if err != nil {
+			glog.Errorf("OIDC bearer token: %v", err)
+			return nil, s3err.ErrInternalError
+		}
+		claims[s3_constants.SessionOwnersClaim] = owners
 		claims["iss"] = identity.Issuer
 
 		if issuers := s3iam.trustedOIDCIssuers(ctx); len(issuers) > 0 {
@@ -174,13 +181,13 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 
 		// Return IAM identity for OIDC token
 		return &IAMIdentity{
-			Name:         identity.UserID,
+			Name:         principal,
 			Principal:    identity.RoleArn,
 			SessionToken: sessionToken,
 			Account: &Account{
 				DisplayName:  displayName,
 				EmailAddress: emailAddress,
-				Id:           identity.UserID,
+				Id:           principal,
 			},
 			Claims:        claims,
 			IdentityClaim: sts.ResolveIdentityClaim(claims),
@@ -227,7 +234,7 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 
 	// Build resource ARN for the S3 operation
 
-	addIdentityClaims(requestContext, identity.Claims)
+	policy_engine.AddIdentityClaims(requestContext, identity.Claims)
 
 	// Determine the specific S3 action based on the HTTP request details. The
 	// prefix promoted into objectKey is not part of the URL; resolve against
@@ -359,44 +366,6 @@ func buildS3ResourceArn(bucket string, objectKey string) string {
 	objectKey = strings.TrimPrefix(objectKey, "/")
 
 	return "arn:aws:s3:::" + bucket + "/" + objectKey
-}
-
-// addIdentityClaims adds identity claims to requestContext for policy
-// variables and conditions, without overwriting request-derived keys.
-func addIdentityClaims(requestContext map[string]interface{}, claims map[string]interface{}) {
-	for k, v := range claims {
-		if _, exists := requestContext[k]; !exists && !requestOnlyConditionKey(k) {
-			requestContext[k] = v
-		}
-
-		// An unnamespaced claim (e.g. "email") is also reachable as ${jwt:email}.
-		if !strings.Contains(k, ":") {
-			jwtKey := "jwt:" + k
-			if _, exists := requestContext[jwtKey]; !exists {
-				requestContext[jwtKey] = v
-			}
-		}
-	}
-}
-
-// requestOnlyConditionKey reports whether only the request may set key, so an
-// identity claim of that name must not fill it in. Of the aws: keys, only the
-// principal and session ones come from the identity.
-func requestOnlyConditionKey(key string) bool {
-	lower := strings.ToLower(key)
-	for _, ns := range []string{"s3:", "s3vectors:", "s3tables:", "s3express:"} {
-		if strings.HasPrefix(lower, ns) {
-			return true
-		}
-	}
-	if !strings.HasPrefix(lower, "aws:") {
-		return false
-	}
-	switch lower {
-	case "aws:userid", "aws:username", "aws:federatedprovider", "aws:sourceidentity", "aws:tokenissuetime":
-		return false
-	}
-	return !strings.HasPrefix(lower, "aws:principal") && !strings.HasPrefix(lower, "aws:multifactorauth")
 }
 
 // extractRequestContext extracts request context for policy conditions

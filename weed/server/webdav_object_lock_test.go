@@ -213,8 +213,8 @@ func TestWebDavRemoveAllRefusesDirectoryHoldingProtectedEntries(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || deletes != 1 || !fake.deletes[0].IsRecursive {
-				t.Fatalf("delete: got %v with %d filer deletes, want one recursive delete", err, deletes)
+			if err != nil || deletes != 1 || !fake.deletes[0].IsRecursive || !fake.deletes[0].RefuseObjectLocked {
+				t.Fatalf("delete: got %v with %d filer deletes, want one recursive delete that refuses locked objects", err, deletes)
 			}
 		})
 	}
@@ -265,8 +265,8 @@ func assertWebDavRename(t *testing.T, fs *WebDavFileSystem, fake *webDavLockFile
 		}
 		return
 	}
-	if err != nil || after != before+1 {
-		t.Fatalf("rename %s to %s: got %v with %d filer renames, want one", from, to, err, after-before)
+	if err != nil || after != before+1 || !fake.renames[before].RefuseObjectLocked {
+		t.Fatalf("rename %s to %s: got %v with %d filer renames, want one that refuses locked objects", from, to, err, after-before)
 	}
 }
 

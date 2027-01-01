@@ -11,6 +11,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	iamutil "github.com/seaweedfs/seaweedfs/weed/iam/util"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -19,6 +20,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+var errPolicyNotFound = errors.New("policy not found")
 
 // MemoryPolicyStore implements PolicyStore using in-memory storage
 type MemoryPolicyStore struct {
@@ -62,7 +65,7 @@ func (s *MemoryPolicyStore) GetPolicy(ctx context.Context, filerAddress string, 
 
 	policy, exists := s.policies[name]
 	if !exists {
-		return nil, fmt.Errorf("policy not found: %s", name)
+		return nil, fmt.Errorf("%w: %s", errPolicyNotFound, name)
 	}
 
 	// Return a copy to prevent external modifications
@@ -285,7 +288,7 @@ func (s *FilerPolicyStore) GetPolicy(ctx context.Context, filerAddress string, n
 			return nil
 		}
 
-		return fmt.Errorf("policy not found")
+		return errPolicyNotFound
 	})
 
 	if err != nil {
@@ -295,7 +298,7 @@ func (s *FilerPolicyStore) GetPolicy(ctx context.Context, filerAddress string, n
 	// Deserialize policy from JSON
 	var policy PolicyDocument
 	if err := json.Unmarshal(policyData, &policy); err != nil {
-		return nil, fmt.Errorf("failed to deserialize policy: %v", err)
+		return nil, fmt.Errorf("policy %s: %w: %v", name, iamutil.ErrUndecodable, err)
 	}
 
 	return &policy, nil
