@@ -311,6 +311,10 @@ func (s *IamGrpcServer) renameUser(ctx context.Context, username string, identit
 	} else if taken {
 		return credential.ErrUserAlreadyExists
 	}
+	if s.credentialManager.GetStoreName() == string(credential.StoreTypePostgres) {
+		// It moves the inline policies with the user, and takes none for a name without one.
+		return s.credentialManager.UpdateUser(ctx, username, identity)
+	}
 	policyNames, err := s.credentialManager.ListUserInlinePolicies(ctx, username)
 	if err != nil {
 		return fmt.Errorf("list inline policies: %w", err)
@@ -331,7 +335,7 @@ func (s *IamGrpcServer) renameUser(ctx context.Context, username string, identit
 		return err
 	}
 	if _, err := s.credentialManager.GetUser(ctx, username); !errors.Is(err, credential.ErrUserNotFound) {
-		return err // the store does not rename this way, and the user has the old name still
+		return err // another server has given the old name to a new user
 	}
 	for _, policyName := range policyNames {
 		if err := s.credentialManager.DeleteUserInlinePolicy(ctx, username, policyName); err != nil {

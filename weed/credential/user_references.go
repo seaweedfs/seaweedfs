@@ -8,7 +8,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
-	"google.golang.org/protobuf/proto"
 )
 
 // userReferences are the records that belong to a user by its name alone.
@@ -84,17 +83,6 @@ func (cm *CredentialManager) HasUser(ctx context.Context, username string) (bool
 		return false, fmt.Errorf("find out whether user %s exists: %w", username, err)
 	}
 	return slices.ContainsFunc(stored.Identities, func(ident *iam_pb.Identity) bool { return ident.Name == username }), nil
-}
-
-// IsTakenByAnother tells, after a rename from oldName, whether the user under the new name is not
-// the renamed one. The old name alone does not tell: it can have a new user by then.
-func (cm *CredentialManager) IsTakenByAnother(ctx context.Context, oldName string, renamed *iam_pb.Identity) bool {
-	stored, err := cm.GetUser(ctx, renamed.Name)
-	if err != nil || proto.Equal(stored, renamed) {
-		return false
-	}
-	_, err = cm.GetUser(ctx, oldName)
-	return err == nil
 }
 
 func (cm *CredentialManager) serviceAccountsOf(ctx context.Context, username string) ([]string, error) {

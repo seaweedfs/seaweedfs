@@ -411,8 +411,8 @@ func (iama *IamApiServer) dropPoliciesOfRenamedUser(oldName, newName string, own
 	unused := oldName
 	if err != nil {
 		switch {
-		case iama.isUserMissing(newName), err.Code == iam.ErrCodeEntityAlreadyExistsException:
-			unused = newName // another client may have created a user with that name meanwhile
+		case err.Code == iam.ErrCodeEntityAlreadyExistsException || iama.isUserMissing(newName):
+			unused = newName // it was free, or is somebody else's
 		case !iama.isUserMissing(oldName):
 			return err
 		}
@@ -1475,9 +1475,6 @@ func persistRenamedIdentity(ctx context.Context, cm *credential.CredentialManage
 	}
 	if _, err := cm.GetUser(ctx, newName); err != nil {
 		return false, nil
-	}
-	if cm.IsTakenByAnother(ctx, oldName, renamed) {
-		return false, credential.ErrUserAlreadyExists
 	}
 	for _, g := range groups {
 		if err := cm.ChangeGroup(ctx, g.Name, func(stored *iam_pb.Group) error {

@@ -240,22 +240,18 @@ func (e *EmbeddedIamApi) persistRenamedIdentity(ctx context.Context, s3cfg *iam_
 		if stored, err = e.credentialManager.GetUser(ctx, oldName); err != nil {
 			return false, err
 		}
+	} else if _, err := e.credentialManager.GetUser(ctx, oldName); err == nil {
+		return false, fmt.Errorf("%w: %s", credential.ErrUserAlreadyExists, newName)
 	}
 	// What another server has changed since s3cfg was loaded moves along.
 	renamed := proto.Clone(stored).(*iam_pb.Identity)
 	renamed.Name = newName
-	if storedAs == newName && e.credentialManager.IsTakenByAnother(ctx, oldName, findIdentityByName(s3cfg, newName)) {
-		return false, credential.ErrUserAlreadyExists
-	}
 	if err := e.credentialManager.UpdateUser(ctx, storedAs, renamed); err != nil {
 		return false, err
 	}
 	if storedAs == oldName {
 		if _, err := e.credentialManager.GetUser(ctx, newName); err != nil {
 			return false, nil
-		}
-		if e.credentialManager.IsTakenByAnother(ctx, oldName, renamed) {
-			return false, credential.ErrUserAlreadyExists
 		}
 		policyNames, err := e.credentialManager.ListUserInlinePolicies(ctx, oldName)
 		if err != nil {
