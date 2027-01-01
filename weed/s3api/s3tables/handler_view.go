@@ -737,6 +737,24 @@ func completedViewMetadata(entry *filer_pb.Entry, token string) (tableMetadataIn
 	return metadata, nil
 }
 
+// viewPathHoldsOtherFiles reports whether files at the view's name may not be
+// its own: it keeps them elsewhere, another record keeps its own there, or some
+// are not the view's.
+func viewPathHoldsOtherFiles(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, viewPath string, view *tableMetadataInternal) (bool, error) {
+	if view.root(bucketName, viewPath) != viewPath {
+		return true, nil
+	}
+	// A rename can move a record past one look.
+	for range 2 {
+		if err := checkLocationUnclaimed(ctx, client, bucketName, viewPath, viewPath); errors.Is(err, ErrLocationInUse) {
+			return true, nil
+		} else if err != nil {
+			return false, err
+		}
+	}
+	return ViewHoldsFiles(ctx, client, viewPath, view.CreatedAt)
+}
+
 // handleDeleteView deletes a view.
 func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Request, filerClient FilerClient) error {
 	var req DeleteViewRequest
@@ -795,6 +813,7 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 		return ErrVersionTokenMismatch
 	}
 
+	recordOnly := false
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		entry, err := h.lookupEntry(r.Context(), client, viewPath)
 		if err != nil {
@@ -808,7 +827,8 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 		if current.VersionToken != metadata.VersionToken {
 			return ErrConcurrentUpdate
 		}
-		keepData, err := ViewHoldsFiles(r.Context(), client, viewPath, current.CreatedAt)
+		keepData, err := viewPathHoldsOtherFiles(r.Context(), client, bucketName, viewPath, &current)
+		recordOnly = keepData
 		if err != nil {
 			return err
 		}
@@ -819,8 +839,9 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 		// The claim holds only while the view is as authorization read it, so
 		// a policy changed, set or removed since then sends the delete back.
 		claimed := snapshotExtended(view.Extended)
-		claimed[ExtendedKeyDeleting] = []byte("delete")
-		if err := h.claimCatalogRecord(r.Context(), client, viewPath, snapshotExtended(view.Extended), "delete"); err != nil {
+		claim := newDeleteClaim()
+		claimed[ExtendedKeyDeleting] = []byte(claim)
+		if err := h.claimCatalogRecord(r.Context(), client, viewPath, snapshotExtended(view.Extended), claim); err != nil {
 			return err
 		}
 		release := func(err error) error {
@@ -861,6 +882,13 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 		}
 		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to delete view")
 		return err
+	}
+	if recordOnly {
+		// A name path with nothing in it goes too: CreateView refuses one.
+		_ = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			h.removeLeftoverDirectory(context.WithoutCancel(r.Context()), client, viewPath)
+			return nil
+		})
 	}
 
 	h.writeJSON(w, http.StatusOK, nil)

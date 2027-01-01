@@ -1166,6 +1166,11 @@ func (s *Server) cleanupStaleTableLocation(ctx context.Context, bucketName, tabl
 		return fmt.Errorf("cleanupStaleTableLocation: refusing unsafe table path %q", tablePath)
 	}
 	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		// The delete of a table has purged it already. What is written there from
+		// now on is not the dropped entry's.
+		if _, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: parentDir, Name: name}); errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
+		}
 		checkUnclaimed := func() error {
 			roots, err := s3tables.CatalogRecordRoots(ctx, client, bucketName)
 			if err != nil {
