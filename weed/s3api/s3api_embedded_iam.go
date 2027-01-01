@@ -207,6 +207,18 @@ func (e *EmbeddedIamApi) deleteIdentity(ctx context.Context, userName string, gr
 	if err != nil {
 		return fmt.Errorf("list inline policies for %s: %w", userName, err)
 	}
+	if len(policyNames) > 0 {
+		// If the delete fails half way, the user may not keep the actions of its policies
+		// without them.
+		stored, err := e.credentialManager.GetUser(ctx, userName)
+		if err == nil {
+			stored.Actions = nil
+			err = e.credentialManager.UpdateUser(ctx, userName, stored)
+		}
+		if err != nil && !errors.Is(err, credential.ErrUserNotFound) {
+			return err
+		}
+	}
 	for _, policyName := range policyNames {
 		if err := e.credentialManager.DeleteUserInlinePolicy(ctx, userName, policyName); err != nil {
 			return fmt.Errorf("remove inline policy %s from %s: %w", policyName, userName, err)

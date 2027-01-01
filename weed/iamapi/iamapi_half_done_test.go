@@ -126,3 +126,59 @@ func TestIamApiChangesOutliveTheClient(t *testing.T) {
 		require.Empty(t, devs.Members)
 	})
 }
+
+// A user keeps its inline policies until it has its new name, and with that name if a later
+// write fails.
+func TestIamApiRenameThatFailsKeepsUserPolicies(t *testing.T) {
+	for _, tc := range []struct {
+		write string
+		left  map[string][]string
+		again int
+	}{
+		{"PutUserInlinePolicy", map[string][]string{"alice": {"p"}}, http.StatusOK},
+		{"UpdateUser", map[string][]string{"alice": {"p"}}, http.StatusOK},
+		{"UpdateGroup", map[string][]string{"alicia": {"p"}}, http.StatusNotFound},
+		{"DeleteUserInlinePolicy", map[string][]string{"alicia": {"p"}, "no alice": {"p"}}, http.StatusNotFound},
+	} {
+		t.Run(tc.write, func(t *testing.T) {
+			srv, store := iamApiServerWithUserPolicy(t)
+			store.failing = tc.write
+			require.Equal(t, http.StatusInternalServerError, postIamAction(context.Background(), srv, "UpdateUser", "NewUserName", "alicia"))
+			require.Equal(t, tc.left, store.usersWithPolicies(t))
+
+			require.Equal(t, tc.again, postIamAction(context.Background(), srv, "UpdateUser", "NewUserName", "alicia"))
+			if tc.again == http.StatusOK {
+				require.Equal(t, map[string][]string{"alicia": {"p"}}, store.usersWithPolicies(t))
+			}
+		})
+	}
+}
+
+// Policies that an earlier rename of the same user has left under the new name are no obstacle,
+// those of anybody else are.
+func TestIamApiRenameToANameWithPolicies(t *testing.T) {
+	for document, code := range map[string]int{
+		targetedTestPolicy: http.StatusOK,
+		strings.Replace(targetedTestPolicy, "bench", "other", 1): http.StatusConflict,
+	} {
+		srv, store := iamApiServerWithUserPolicy(t)
+		doc, err := GetPolicyDocument(&document)
+		require.NoError(t, err)
+		require.NoError(t, store.PutUserInlinePolicy(context.Background(), "alicia", "p", doc))
+		require.Equal(t, code, postIamAction(context.Background(), srv, "UpdateUser", "NewUserName", "alicia"))
+	}
+}
+
+// A user whose delete fails half way is not left with the actions of a policy that is gone.
+func TestIamApiDeleteUserThatFailsLeavesNoActions(t *testing.T) {
+	for _, write := range []string{"UpdateUser", "DeleteUserInlinePolicy", "DeleteUser"} {
+		t.Run(write, func(t *testing.T) {
+			srv, store := iamApiServerWithUserPolicy(t)
+			store.failing = write
+			require.Equal(t, http.StatusInternalServerError, postIamAction(context.Background(), srv, "DeleteUser"))
+			require.Contains(t, store.usersWithPolicies(t), "alice")
+			require.Equal(t, http.StatusOK, postIamAction(context.Background(), srv, "DeleteUser"))
+			require.Empty(t, store.usersWithPolicies(t))
+		})
+	}
+}
