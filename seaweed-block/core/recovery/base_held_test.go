@@ -216,6 +216,8 @@ func TestASecondAnswerEndsTheSession(t *testing.T) {
 // What the answer costs grows with the volume. At 1 TiB, 262,144 chunks, it is
 // far from the limit of the wait.
 func TestTheAnswerOfATiBIsQuick(t *testing.T) {
+	t.Setenv("SWBLOCK_ALLOCATION", "sparse") // never write the TiB
+	t.Setenv("SWBLOCK_PREZERO", "")
 	s, err := storage.CreateWALStoreWithOptions(filepath.Join(t.TempDir(), "v"), 1<<28, 4096, storage.WALStoreOptions{ChunkBlocks: 1024})
 	if err != nil {
 		t.Fatal(err)
