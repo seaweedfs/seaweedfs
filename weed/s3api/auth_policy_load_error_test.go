@@ -28,11 +28,9 @@ type policyFiler struct {
 	broken map[string]bool
 }
 
-func (f *policyFiler) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+func (f *policyFiler) withFilerClient(_ context.Context, _ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
 	return fn(f)
 }
-func (f *policyFiler) AdjustedUrl(*filer_pb.Location) string { return "" }
-func (f *policyFiler) GetDataCenter() string                 { return "" }
 
 func (f *policyFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest, _ ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	if err := ctx.Err(); err != nil {
@@ -77,7 +75,7 @@ func TestRequestNeedsThePoliciesOfItsCaller(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			filer.broken = tt.broken
 			mgr := newTestIAMManagerWithPolicyStore(t, "filer")
-			mgr.SetFilerClient(filer)
+			mgr.SetFilerClient(filer.withFilerClient)
 			require.NoError(t, mgr.CreateRole(context.Background(), "", "Reader", &integration.RoleDefinition{
 				RoleName: "Reader",
 				TrustPolicy: &policy.PolicyDocument{

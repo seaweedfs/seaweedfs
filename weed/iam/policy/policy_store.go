@@ -192,8 +192,12 @@ type FilerPolicyStore struct {
 	grpcDialOption       grpc.DialOption
 	basePath             string
 	filerAddressProvider func() string
-	filerClient          filer_pb.FilerClient // takes the place of the address once set
+	filerClient          WithFilerClientFunc // takes the place of the address once set
 }
+
+// WithFilerClientFunc runs fn on a filer, and on the next one if that fails, for as long
+// as ctx lasts.
+type WithFilerClientFunc func(ctx context.Context, streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error
 
 // NewFilerPolicyStore creates a new filer-based policy store
 func NewFilerPolicyStore(config map[string]interface{}, filerAddressProvider func() string) (*FilerPolicyStore, error) {
@@ -239,7 +243,7 @@ func (s *FilerPolicyStore) StorePolicy(ctx context.Context, filerAddress string,
 	policyPath := s.getPolicyPath(name)
 
 	// Store in filer
-	return s.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
+	return s.withFilerClient(ctx, filerAddress, func(client filer_pb.SeaweedFilerClient) error {
 		glog.V(3).Infof("Storing policy %s at %s", name, policyPath)
 		if err := s.savePolicyFile(ctx, client, s.getPolicyFileName(name), policyData); err != nil {
 			return fmt.Errorf("failed to store policy %s: %v", name, err)
@@ -265,11 +269,12 @@ func (s *FilerPolicyStore) GetPolicy(ctx context.Context, filerAddress string, n
 		return nil, fmt.Errorf("policy name cannot be empty")
 	}
 
+	ctx, cancel := iamutil.DetachedLookup(ctx)
+	defer cancel()
+
 	found := false
 	var policyData []byte
-	err := s.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
-		ctx, cancel := iamutil.DetachedLookup(ctx)
-		defer cancel()
+	err := s.withFilerClient(ctx, filerAddress, func(client filer_pb.SeaweedFilerClient) error {
 		for _, fileName := range s.getPolicyLookupFileNames(name) {
 			// The filer resolves "..", so the name could leave basePath.
 			if !util.JoinPath(s.basePath, fileName).IsUnder(util.JoinPath(s.basePath)) {
@@ -324,7 +329,7 @@ func (s *FilerPolicyStore) DeletePolicy(ctx context.Context, filerAddress string
 		return fmt.Errorf("policy name cannot be empty")
 	}
 
-	return s.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
+	return s.withFilerClient(ctx, filerAddress, func(client filer_pb.SeaweedFilerClient) error {
 		for _, fileName := range s.getPolicyLookupFileNames(name) {
 			request := &filer_pb.DeleteEntryRequest{
 				Directory:            s.basePath,
@@ -364,7 +369,7 @@ func (s *FilerPolicyStore) ListPolicies(ctx context.Context, filerAddress string
 
 	var policyNames []string
 
-	err := s.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
+	err := s.withFilerClient(ctx, filerAddress, func(client filer_pb.SeaweedFilerClient) error {
 		// List all entries in the policy directory
 		request := &filer_pb.ListEntriesRequest{
 			Directory:          s.basePath,
@@ -417,13 +422,13 @@ func (s *FilerPolicyStore) ListPolicies(ctx context.Context, filerAddress string
 // Helper methods
 
 // withFilerClient executes a function with a filer client
-func (s *FilerPolicyStore) withFilerClient(filerAddress string, fn func(client filer_pb.SeaweedFilerClient) error) error {
+func (s *FilerPolicyStore) withFilerClient(ctx context.Context, filerAddress string, fn func(client filer_pb.SeaweedFilerClient) error) error {
 	if filerAddress == "" {
 		return fmt.Errorf("filer address is required for FilerPolicyStore")
 	}
 
 	if s.filerClient != nil {
-		return s.filerClient.WithFilerClient(false, fn)
+		return s.filerClient(ctx, false, fn)
 	}
 
 	// Use the pb.WithGrpcFilerClient helper similar to existing SeaweedFS code

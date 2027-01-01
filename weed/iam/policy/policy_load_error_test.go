@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/stretchr/testify/require"
@@ -18,18 +19,19 @@ type policyFiler struct {
 	filer_pb.SeaweedFilerClient
 	files map[string]any
 	miss  error
+
+	deadline time.Time // of the last lookup
 }
 
-func (f *policyFiler) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+func (f *policyFiler) withFilerClient(_ context.Context, _ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
 	return fn(f)
 }
-func (f *policyFiler) AdjustedUrl(*filer_pb.Location) string { return "" }
-func (f *policyFiler) GetDataCenter() string                 { return "" }
 
 func (f *policyFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest, _ ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
+	f.deadline, _ = ctx.Deadline()
 	switch file := f.files[req.Name].(type) {
 	case error:
 		return nil, file
@@ -52,7 +54,7 @@ func TestEvaluateNeedsEveryPolicyThatExists(t *testing.T) {
 			}
 			engine := NewPolicyEngine()
 			require.NoError(t, engine.InitializeWithProvider(&PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "filer", StoreConfig: config}, func() string { return "filer:8888" }))
-			engine.SetFilerClient(filer)
+			engine.SetFilerClient(filer.withFilerClient)
 			evaluate := func(ctx context.Context, names ...string) (*EvaluationResult, error) {
 				return engine.Evaluate(ctx, "", &EvaluationContext{
 					Principal: "arn:aws:iam::111122223333:user/test",
@@ -102,4 +104,28 @@ func TestEvaluateNeedsEveryPolicyThatExists(t *testing.T) {
 			requireEffect(EffectAllow, context.Background(), "allow", "deny")
 		})
 	}
+}
+
+// A policy is read within one deadline, which the filers that are asked share.
+func TestPolicyReadHasOneDeadline(t *testing.T) {
+	filer := &policyFiler{files: map[string]any{"allow.json": `{"Version":"2012-10-17","Statement":[]}`}}
+	store, err := NewFilerPolicyStore(nil, func() string { return "filer:8888" })
+	require.NoError(t, err)
+
+	var deadlines []time.Time
+	store.filerClient = func(ctx context.Context, _ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		deadlines = append(deadlines, deadline)
+		for range 2 {
+			require.NoError(t, fn(filer))
+			deadlines = append(deadlines, filer.deadline)
+		}
+		return nil
+	}
+	_, err = store.GetPolicy(context.Background(), "", "allow")
+	require.NoError(t, err)
+	require.Len(t, deadlines, 3)
+	require.Equal(t, deadlines[0], deadlines[1])
+	require.Equal(t, deadlines[0], deadlines[2])
 }

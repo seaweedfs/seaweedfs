@@ -36,7 +36,7 @@ func newTestIAMManagerWithPolicyStore(t *testing.T, storeType string) *integrati
 		Policy: &policy.PolicyEngineConfig{DefaultEffect: "Allow", StoreType: storeType},
 		Roles:  &integration.RoleStoreConfig{StoreType: "memory"},
 	}, func() string { return "filer:8888" }))
-	mgr.SetFilerClient(&policyFiler{})
+	mgr.SetFilerClient((&policyFiler{}).withFilerClient)
 	return mgr
 }
 

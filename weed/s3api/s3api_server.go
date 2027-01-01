@@ -501,7 +501,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 			if s3ApiServer.iam.credentialManager != nil {
 				iamManager.SetUserStore(s3ApiServer.iam.credentialManager)
 			}
-			iamManager.SetFilerClient(s3ApiServer)
+			iamManager.SetFilerClient(s3ApiServer.withFilerClient)
 			glog.V(1).Infof("IAM Manager loaded, creating integration")
 			// Create S3 IAM integration with the loaded IAM manager
 			// filerAddress not actually used, just for backward compatibility

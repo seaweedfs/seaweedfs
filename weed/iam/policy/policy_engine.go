@@ -17,7 +17,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
-	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
@@ -526,7 +525,7 @@ func (e *PolicyEngine) SetRuntimePolicies(policies map[string]*PolicyDocument) {
 
 // SetFilerClient makes a filer policy store use the connections of this server, which
 // move on to another filer when one is down.
-func (e *PolicyEngine) SetFilerClient(client filer_pb.FilerClient) {
+func (e *PolicyEngine) SetFilerClient(client WithFilerClientFunc) {
 	store := e.store
 	if cached, ok := store.(*GenericCachedPolicyStore); ok {
 		store = cached.adapter.store

@@ -3,7 +3,6 @@ package integration
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
@@ -14,15 +13,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
-
-// roleStoreFiler reaches the filer of a role store.
-type roleStoreFiler struct{ *FilerRoleStore }
-
-func (f roleStoreFiler) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
-	return f.withFilerClient(f.filerAddressProvider(), fn)
-}
-func (f roleStoreFiler) AdjustedUrl(*filer_pb.Location) string { return "" }
-func (f roleStoreFiler) GetDataCenter() string                 { return "" }
 
 // The policies the S3 server holds are evaluated next to those in the filer, which
 // does not get them.
@@ -39,7 +29,9 @@ func TestSyncRuntimePoliciesWithFilerPolicyStore(t *testing.T) {
 		Policy: &policy.PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "filer"},
 		Roles:  &RoleStoreConfig{StoreType: "memory"},
 	}, roles.filerAddressProvider))
-	m.SetFilerClient(roleStoreFiler{roles})
+	m.SetFilerClient(func(_ context.Context, _ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+		return roles.withFilerClient(roles.filerAddressProvider(), fn)
+	})
 
 	sync := func(contents map[string]string) {
 		t.Helper()
@@ -49,18 +41,25 @@ func TestSyncRuntimePoliciesWithFilerPolicyStore(t *testing.T) {
 		}
 		require.NoError(t, m.SyncRuntimePolicies(ctx, policies))
 	}
-	requireAllowed := func(want bool, step, bucket string, names ...string) {
-		t.Helper()
-		allowed, err := m.IsActionAllowed(ctx, &ActionRequest{
+	evaluate := func(bucket string, names ...string) (bool, error) {
+		return m.IsActionAllowed(ctx, &ActionRequest{
 			Principal:   "arn:aws:iam::111122223333:user/test",
 			Action:      "s3:GetObject",
 			Resource:    "arn:aws:s3:::" + bucket + "/key",
 			PolicyNames: names,
 		})
-		if !errors.Is(err, policy.ErrPolicyNotLoaded) {
-			require.NoError(t, err)
-		}
+	}
+	requireAllowed := func(want bool, step, bucket string, names ...string) {
+		t.Helper()
+		allowed, err := evaluate(bucket, names...)
+		require.NoError(t, err, step)
 		require.Equal(t, want, allowed, step)
+	}
+	requireNotLoaded := func(step, bucket string, names ...string) {
+		t.Helper()
+		allowed, err := evaluate(bucket, names...)
+		require.ErrorIs(t, err, policy.ErrPolicyNotLoaded, step)
+		require.False(t, allowed, step)
 	}
 
 	filer.entries["stored.json"] = &filer_pb.Entry{Name: "stored.json", Content: []byte(allow)}
@@ -85,11 +84,11 @@ func TestSyncRuntimePoliciesWithFilerPolicyStore(t *testing.T) {
 	requireAllowed(true, "stored policy again", "docs", "stored")
 	filer.lookupErr = status.Error(codes.Internal, "store error")
 	sync(map[string]string{"inline": allow})
-	requireAllowed(false, "config-file policy while the filer cannot be read", "docs", "config", "inline")
+	requireNotLoaded("config-file policy while the filer cannot be read", "docs", "config", "inline")
 	filer.lookupErr = nil
 	filer.entries["stored.json"] = &filer_pb.Entry{Name: "stored.json", Content: []byte(allow[:20])}
 	sync(nil)
-	requireAllowed(false, "stored policy that cannot be decoded", "docs", "stored")
+	requireNotLoaded("stored policy that cannot be decoded", "docs", "stored")
 	delete(filer.entries, "stored.json")
 	delete(filer.entries, "bucket-policy:pics.json")
 	sync(nil)

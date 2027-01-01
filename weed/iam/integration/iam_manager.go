@@ -22,7 +22,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
-	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 )
@@ -2358,7 +2357,7 @@ func (m *IAMManager) GetSTSService() *sts.STSService {
 
 // SetFilerClient assigns the filers that a filer policy store is read from. It is for
 // the startup, before requests are authorized.
-func (m *IAMManager) SetFilerClient(client filer_pb.FilerClient) {
+func (m *IAMManager) SetFilerClient(client policy.WithFilerClientFunc) {
 	m.policyEngine.SetFilerClient(client)
 }
 
