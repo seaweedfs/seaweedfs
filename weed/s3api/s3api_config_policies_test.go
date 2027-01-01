@@ -26,19 +26,14 @@ func TestPoliciesOfTheConfigFileAreStoredLater(t *testing.T) {
 		return NewS3IAMIntegration(manager, "")
 	}
 	document := &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{Effect: "Allow", Action: []string{"s3:*"}, Resource: []string{"*"}}}}
-	newManager().iamManager.LoadStaticPolicies(ctx, map[string]*policy.PolicyDocument{"former": document})
-	require.NotNil(t, filer.Get("/etc/iam/policies", "former.json"))
-
 	integration := newManager()
 	away = true
 	integration.iamManager.LoadStaticPolicies(ctx, map[string]*policy.PolicyDocument{"new": document})
 	iam := &IdentityAccessManagement{reloadCh: make(chan struct{}, 1)}
 	iam.SetIAMIntegration(integration)
 	require.Len(t, iam.reloadCh, 1, "nobody tries again")
-	require.NotNil(t, filer.Get("/etc/iam/policies", "former.json"))
 
 	away = false
 	require.NoError(t, iam.storeStaticPolicies())
-	require.Nil(t, filer.Get("/etc/iam/policies", "former.json"))
 	require.NotNil(t, filer.Get("/etc/iam/policies", "new.json"))
 }

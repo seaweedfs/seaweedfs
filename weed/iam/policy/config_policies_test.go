@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"maps"
-	"slices"
 	"strings"
 	"testing"
 
@@ -31,7 +29,7 @@ func allow(action string) *policy.PolicyDocument {
 }
 
 // Policies of the config file and of the IAM API are in the same directory of the filer.
-func TestPoliciesThatLeaveTheConfigFileLeaveTheFiler(t *testing.T) {
+func TestPoliciesOfTheConfigFileOnTheFiler(t *testing.T) {
 	ctx := context.Background()
 	for name, config := range map[string]map[string]any{"cached": nil, "not cached": {"noCache": true}} {
 		t.Run(name, func(t *testing.T) {
@@ -89,26 +87,59 @@ func TestPoliciesThatLeaveTheConfigFileLeaveTheFiler(t *testing.T) {
 				"file": "s3:PutObject", "file.v2": "s3:PutObject", "policy_old": "s3:PutObject", "bucket-policy:docs": "s3:PutObject",
 			}, stored())
 
-			// The next version of the file changes one and has none of the others.
+			// The next version of the file changes one and has none of the others. No server can
+			// tell whether another one has those in its file, or uses them.
 			server = newServer()
-			_, err = server.GetPolicy(ctx, "", "file.v2")
-			require.NoError(t, err)
 			away = true
 			next := map[string]*policy.PolicyDocument{"file": allow("s3:DeleteObject")}
 			require.Error(t, server.StoreConfigPolicies(ctx, next))
 			away = false
 			require.NoError(t, server.StoreConfigPolicies(ctx, next))
-			assert.Equal(t, map[string]string{
+			expected := map[string]string{
 				"user": "s3:GetObject", "both": "s3:GetObject", "edited": "s3:GetObject",
-				"file": "s3:DeleteObject", "bucket-policy:docs": "s3:PutObject",
-			}, stored())
-			for _, gone := range []string{"file.v2", "old"} {
-				_, err = server.GetPolicy(ctx, "", gone)
-				assert.Error(t, err, gone)
+				"file": "s3:DeleteObject", "file.v2": "s3:PutObject", "policy_old": "s3:PutObject", "bucket-policy:docs": "s3:PutObject",
 			}
+			assert.Equal(t, expected, stored())
+			others, err := server.OtherConfigPolicies(ctx, next)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, []string{"file.v2", "policy_old"}, others)
 
+			// Neither does a server whose file has no policies, or one with a file of its own.
 			require.NoError(t, newServer().StoreConfigPolicies(ctx, nil))
-			assert.ElementsMatch(t, []string{"user", "both", "edited", "bucket-policy:docs"}, slices.Collect(maps.Keys(stored())))
+			require.NoError(t, newServer().StoreConfigPolicies(ctx, map[string]*policy.PolicyDocument{"other": allow("s3:PutObject")}))
+			expected["other"] = "s3:PutObject"
+			assert.Equal(t, expected, stored())
+
+			// Once it is deleted with the IAM API, it is gone for all.
+			require.NoError(t, api.DeletePolicy(ctx, "policy_old"))
+			require.NoError(t, server.StoreConfigPolicies(ctx, next))
+			_, err = server.GetPolicy(ctx, "", "old")
+			assert.Error(t, err)
+		})
+	}
+}
+
+// An old and a new version of the file are in use while the servers restart one after another.
+func TestServersWithDifferentConfigFilesKeepTheirPolicies(t *testing.T) {
+	ctx := context.Background()
+	older := map[string]*policy.PolicyDocument{"former": allow("s3:PutObject"), "both": allow("s3:PutObject")}
+	newer := map[string]*policy.PolicyDocument{"new": allow("s3:PutObject"), "both": allow("s3:PutObject")}
+	for name, starts := range map[string][]map[string]*policy.PolicyDocument{
+		"old first": {older, newer}, "new first": {newer, older}, "old again": {older, newer, older, newer}, "one without policies": {older, newer, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			filer := s3tablestest.Start(t)
+			for _, policies := range starts {
+				engine := policy.NewPolicyEngine()
+				require.NoError(t, engine.InitializeWithProvider(&policy.PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "filer"}, func() string { return "filer:8888" }))
+				engine.SetFilerClient(func(_ context.Context, _ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+					return fn(filer.Client)
+				})
+				require.NoError(t, engine.StoreConfigPolicies(ctx, policies))
+			}
+			for _, policyName := range []string{"former", "new", "both"} {
+				assert.NotNil(t, filer.Get("/etc/iam/policies", policyName+".json"), policyName)
+			}
 		})
 	}
 }
@@ -125,7 +156,6 @@ func TestPoliciesOfTheConfigFileAreStoredAgainAfterAnError(t *testing.T) {
 	})
 	isStored := func(name string) bool { return filer.Get("/etc/iam/policies", name+".json") != nil }
 
-	require.NoError(t, engine.StoreConfigPolicies(ctx, map[string]*policy.PolicyDocument{"former": allow("s3:PutObject")}))
 	next := map[string]*policy.PolicyDocument{"one": allow("s3:PutObject"), "two": allow("s3:PutObject"), "no statements": {Version: "2012-10-17"}, "long": allow("s3:PutObject")}
 	isFull := true
 	filer.OnCreate(func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
@@ -138,8 +168,7 @@ func TestPoliciesOfTheConfigFileAreStoredAgainAfterAnError(t *testing.T) {
 		return nil, nil
 	})
 	require.ErrorContains(t, engine.StoreConfigPolicies(ctx, next), "the disk is full")
-	assert.False(t, isStored("former"), "the others go on")
-	assert.True(t, isStored("two"))
+	assert.True(t, isStored("two"), "the others go on")
 
 	isFull = false
 	require.NoError(t, engine.StoreConfigPolicies(ctx, next))

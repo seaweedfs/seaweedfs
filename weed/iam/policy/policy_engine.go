@@ -571,8 +571,9 @@ func (e *PolicyEngine) filerStore() *FilerPolicyStore {
 }
 
 // StoreConfigPolicies puts the policies of an IAM config file into the store. A filer keeps
-// them: what an earlier version of the file had put there goes. An error means that it is of
-// use to try again. Policies that cannot be stored are logged once instead.
+// them. It also has those of the files of other servers, which nobody can tell from what an
+// earlier version of this file had put there: they stay, and are logged. An error means that it
+// is of use to try again. Policies that cannot be stored are logged once instead.
 func (e *PolicyEngine) StoreConfigPolicies(ctx context.Context, policies map[string]*PolicyDocument) error {
 	filerStore := e.filerStore()
 	var failed []error
@@ -595,7 +596,12 @@ func (e *PolicyEngine) StoreConfigPolicies(ctx context.Context, policies map[str
 		}
 	}
 	if filerStore != nil {
-		failed = append(failed, filerStore.removeFormerConfigPolicies(ctx, policies))
+		others, err := filerStore.otherConfigPolicies(ctx, policies)
+		if err != nil {
+			failed = append(failed, err)
+		} else if len(others) > 0 && len(failed) == 0 {
+			glog.Warningf("%s on the filer has policies of a config file that are not in the one of this server, and they are in effect: %q. If no server has them in its file any more, delete them with the IAM API, or the .json file of a name that it does not take.", filerStore.basePath, others)
+		}
 		if cached, ok := e.store.(interface{ ExpireCache() }); ok {
 			cached.ExpireCache()
 		}

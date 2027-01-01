@@ -305,35 +305,25 @@ func isRefusedForGood(err error) bool {
 		errors.Is(err, filer_pb.ErrExistingIsDirectory) || status.Code(err) == codes.InvalidArgument
 }
 
-// removeFormerConfigPolicies removes the policies that came from a config file and are not in
-// it any more. The mirrors of bucket policies stay, they follow the buckets.
-func (s *FilerPolicyStore) removeFormerConfigPolicies(ctx context.Context, policies map[string]*PolicyDocument) error {
-	return s.withFilerClient(ctx, s.filerAddress(), func(client filer_pb.SeaweedFilerClient) error {
-		var former []*filer_pb.Entry
+// otherConfigPolicies lists the stored policies that came from a config file, but not from the
+// one with these. The mirrors of bucket policies do not count, they follow the buckets.
+func (s *FilerPolicyStore) otherConfigPolicies(ctx context.Context, policies map[string]*PolicyDocument) (names []string, err error) {
+	err = s.withFilerClient(ctx, s.filerAddress(), func(client filer_pb.SeaweedFilerClient) error {
+		names = nil
 		err := filer_pb.SeaweedList(ctx, client, s.basePath, "", func(entry *filer_pb.Entry, _ bool) error {
 			name, isPolicy := strings.CutSuffix(entry.Name, ".json")
 			isMirror := strings.HasPrefix(strings.TrimPrefix(name, "policy_"), "bucket-policy:")
 			if _, found := policies[name]; isPolicy && !found && !isMirror && isConfigCopy(entry) {
-				former = append(former, entry)
+				names = append(names, name)
 			}
 			return nil
 		}, "", false, math.MaxInt32)
 		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 			return fmt.Errorf("list %s: %w", s.basePath, err)
 		}
-		for _, entry := range former {
-			glog.Infof("removing %s/%s, it is not in the config file any more: %s", s.basePath, entry.Name, entry.Content)
-			if _, err := filer_pb.DoRemoveRequest(ctx, client, &filer_pb.DeleteEntryRequest{
-				Directory:          s.basePath,
-				Name:               entry.Name,
-				IsDeleteData:       true,
-				IfNotModifiedAfter: entry.Attributes.Mtime,
-			}); err != nil {
-				return fmt.Errorf("remove %s/%s: %w", s.basePath, entry.Name, err)
-			}
-		}
 		return nil
 	})
+	return names, err
 }
 
 // GetPolicy retrieves a policy document from filer
