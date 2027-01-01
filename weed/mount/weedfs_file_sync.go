@@ -897,6 +897,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 	// merge sends another entry): unless the filer refused its only send, the
 	// filer may hold its manifests.
 	foldSends, foldRefused, mayStore := 0, false, false
+	placed := false // the filer has the append that the handle kept
 	defer func() {
 		if err == nil || !mayStore {
 			return
@@ -938,6 +939,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		if err == nil && request.Entry != sent {
 			merged = proto.Clone(request.Entry).(*filer_pb.Entry)
 			wfs.mapPbIdFromFilerToLocal(merged)
+			if placed {
+				fh.appendKept = nil
+			}
 		}
 		if err == nil || attempt >= maxContentFlushMerges || !errors.Is(err, filer_pb.ErrPreconditionFailed) {
 			return resp, merged, err
@@ -994,7 +998,13 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			// rewrite itself, its answer lost: the refusal was over it.
 			mark.rewrote, publication.refused = false, false
 		}
-		next, ok := wfs.mergeOwnContent(fold.unfold(stored), base, unfoldedLocal, fold.unfold(sent), mark)
+		own, ownSent := unfoldedLocal, fold.unfold(sent)
+		if placed = wfs.option.ConcurrentWriteMerge && fh.appendKept != nil && withoutPlacedOwnChunks(fold.unfold(stored), base, unfoldedLocal, &own); placed {
+			// The kept append is in the file, where the filer has put it.
+			withoutPlacedOwnChunks(fold.unfold(stored), base, ownSent, &ownSent)
+			mark.sent = mark.sent.without(unfoldedLocal.GetChunks())
+		}
+		next, ok := wfs.mergeOwnContent(fold.unfold(stored), base, own, ownSent, mark)
 		if !ok && sameContentFile(stored, base) {
 			path := util.FullPath(request.Directory).Child(request.Entry.Name)
 			var expanded *filer_pb.Entry
@@ -1007,10 +1017,10 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 				}
 			}
 			if expanded == nil {
-				expanded = wfs.expandStoredManifests(ctx, path, mark.unfoldOwn(fold.unfold(stored), unfoldedLocal), base, unfoldedLocal)
+				expanded = wfs.expandStoredManifests(ctx, path, mark.unfoldOwn(fold.unfold(stored), own), base, own)
 			}
 			if expanded != nil {
-				next, ok = wfs.mergeOwnContent(expanded, base, unfoldedLocal, fold.unfold(sent), mark)
+				next, ok = wfs.mergeOwnContent(expanded, base, own, ownSent, mark)
 			}
 		}
 		if !ok || buffered && !mergeKeepsBuffered(next, unfoldedLocal) {

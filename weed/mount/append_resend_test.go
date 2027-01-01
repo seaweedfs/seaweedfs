@@ -439,3 +439,57 @@ func TestKeptAppendThatAPeriodicFlushSentToo(t *testing.T) {
 		})
 	}
 }
+
+// The periodic flush can find the kept record in the file before the event that shows it
+// is heard. Another client's record in front of it stays, and the kept one is not moved.
+func TestPeriodicFlushLeavesAKeptAppendWhereTheFilerPutIt(t *testing.T) {
+	sleep := metadataFlushSleep
+	metadataFlushSleep = func(context.Context, time.Duration) {}
+	t.Cleanup(func() { metadataFlushSleep = sleep })
+	for i := range 4 {
+		merge, lost := i&1 != 0, i&2 != 0
+		t.Run(fmt.Sprintf("merge %v lost %v", merge, lost), func(t *testing.T) {
+			wfs, fh, fake := newResendFlush(t)
+			wfs.option.ConcurrentWriteMerge = merge
+			if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+				t.Fatalf("the first fsync = %v, want OK", got)
+			}
+			writeRecordAt(t, fh, int64(fake.entry().Attributes.FileSize), laterRecord)
+			peerAppendsRecord(fake.appendFiler, "7,01637037d7", peerRecord)
+			fake.dropReplies = appendResendAttempts
+			if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+				t.Fatalf("fsync = %v, want EIO", got)
+			}
+			stored := fake.entry()
+			check := func(after string) {
+				t.Helper()
+				got := fake.entry()
+				if len(stored.Chunks) != 5 || !sameChunkIds(got, stored) {
+					t.Fatalf("after %s the file has %v, want %v", after, got.Chunks, stored.Chunks)
+				}
+				for i, c := range got.Chunks {
+					if c.Offset != stored.Chunks[i].Offset {
+						t.Errorf("after %s %s is at %d, want %d", after, c.GetFileIdString(), c.Offset, stored.Chunks[i].Offset)
+					}
+				}
+			}
+			if lost {
+				fake.dropCreateReplies.Store(true)
+				if err := wfs.flushFileMetadata(fh); err == nil {
+					t.Fatal("the periodic flush got an answer")
+				}
+				fake.dropCreateReplies.Store(false)
+				check("a periodic flush without an answer")
+			}
+			// Without -concurrentWriteMerge it is refused, and the next fsync settles the record.
+			if err := wfs.flushFileMetadata(fh); merge && err != nil {
+				t.Errorf("the periodic flush: %v", err)
+			}
+			check("the periodic flush")
+			if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+				t.Errorf("the next fsync = %v, want OK", got)
+			}
+			check("the next fsync")
+		})
+	}
+}
