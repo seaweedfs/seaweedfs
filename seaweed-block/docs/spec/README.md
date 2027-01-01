@@ -723,6 +723,9 @@ integration; its new protocol rows remain dormant.
 
 [CutWindow r1](cutwindow/CutWindow.tla) bounds silence by completed uploads,
 with a separate deadline for each call and retained progress across retries.
+The last part no longer holds across attempts: an attempt that ends without a
+pending proposal ends its session, and the next one uploads again. CutTime
+models that (`NoReuseAcrossAttempts`).
 The model owner's recorded breadth-first run passed all nine expected
 configurations: safe_cut (533 states), five must-violate mutations and three
 reachability witnesses. [Configurations](cutwindow/cfg) and
@@ -746,12 +749,13 @@ separate existing proof obligations.
 [CutTime r6](cuttime/CutTime.tla) adds completed per-object steps, immediate
 manual-cut busy refusal, and one admission POST followed by read-only status
 polls using the holder's in-memory cut ID. A restart loses that ID and answers
-unknown, while stored immutable work remains adoptable. Only the observed
-cut's sequence rises renew the CLI window; a selected deadline stays absolute.
+unknown. The next cut starts its upload steps over; only on a volume that is
+not object-named does it reuse a payload still in the store without sending it.
+Only the observed cut's sequence rises renew the CLI window; a selected deadline stays absolute.
 [Configurations](cuttime/cfg) and the [current verdicts](cuttime/verdicts.txt)
-summarize the model owner's exhaustive results (r6: 30/30; r8c: 46/46), with no
-bound verdict. This is not a new
-implementation-side model run. CLI, server worker ownership and bounded terminal-handle retention have
+summarize the exhaustive results, with no bound verdict: the model owner's for
+r6 (30/30) and r8c (46/46), and a run in this repository since
+`NoReuseAcrossAttempts` was added (47/47). CLI, server worker ownership and bounded terminal-handle retention have
 focused projection controls; native/race and real CLI qualification remain owed.
 
 The supplied [CutTime r8b settlement refinement](cuttime/README.md) records
@@ -759,4 +763,5 @@ The supplied [CutTime r8b settlement refinement](cuttime/README.md) records
 NoFalseFailure / settlement-sequence mutants. A lost manual publish answer
 is settled inside the same progress window; completed reads renew both the
 worker and its observed sequence. Only unanswered settlement ends unknown.
-The checked-in verdicts are supplied model evidence, not a local rerun.
+These r8b verdicts were supplied model evidence, not a local rerun; the
+checked-in `verdicts.txt` replaces them.

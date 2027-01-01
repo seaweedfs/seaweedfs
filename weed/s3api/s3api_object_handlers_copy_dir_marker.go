@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"maps"
 	"net/http"
@@ -67,6 +68,8 @@ func (s3a *S3ApiServer) directoryMarkerSource(bucket, object, versionId string) 
 	marker.IsDirectory = false
 	marker.Attributes.FileMode &^= uint32(os.ModeDir)
 	marker.Attributes.FileSize = uint64(len(marker.Content))
+	// Readers get this one for a marker without a type, not one from its name.
+	marker.Attributes.Mime = cmp.Or(marker.Attributes.Mime, octetStream)
 	return marker, nil
 }
 
@@ -242,7 +245,7 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 			if errCode = s3a.checkDirectoryMarkerWrite(r, bucket, object, parentDir, name, true); errCode != s3err.ErrNone {
 				return errCode
 			}
-			if err := s3a.enforceObjectLockOnEntry(current, bucket, object, "", s3a.evaluateGovernanceBypassRequest(r, bucket, object)); err != nil {
+			if err := s3a.enforceObjectLockOnEntry(r, current, bucket, object, "", s3a.evaluateGovernanceBypassRequest(r, bucket, object)); err != nil {
 				glog.V(2).Infof("CopyObjectHandler: directory marker %s/%s is locked: %v", bucket, object, err)
 				return s3err.ErrAccessDenied
 			}

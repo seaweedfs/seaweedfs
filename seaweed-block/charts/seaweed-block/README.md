@@ -108,14 +108,16 @@ This supported-lab
 path does not claim RDMA multipath, failover, performance improvement, or an
 SLO.
 
-`network.rejectLoopbackPublishTargets` records the intended safety boundary.
+`network.rejectLoopbackPublishTargets` has the CSI plugins refuse a loopback
+address as a publish target. `compat.launcherRejectLoopbackFlag` has no effect:
+blockmaster has no such flag.
+
 Some blockmaster launcher flags are gated by `compat.*` settings because older
 published alpha images do not accept every v0.3 flag. Keep
-`compat.launcherDurableImplFlag`, `compat.launcherReplicationAckFlag`, and
-`compat.launcherRejectLoopbackFlag` false unless the selected image is known to
-support the corresponding flag. The default durable implementation is still
-`walstore` because that is the blockmaster binary default when the
-`--launcher-durable-impl` flag is omitted.
+`compat.launcherDurableImplFlag` and `compat.launcherReplicationAckFlag` false
+unless the selected image is known to support the corresponding flag. The
+default durable implementation is still `walstore` because that is the
+blockmaster binary default when the `--launcher-durable-impl` flag is omitted.
 
 For source-gated NVMe/TCP write-path experiments, `nvme.maxH2CDataLength` can
 be set explicitly. The chart default is `32768`; `65536` has a supported-lab

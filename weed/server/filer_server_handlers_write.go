@@ -21,6 +21,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var (
@@ -236,6 +238,12 @@ func (fs *FilerServer) move(ctx context.Context, w http.ResponseWriter, r *http.
 		return nil
 	})
 	if err != nil {
+		if filer_pb.IsLockUnsettled(err) {
+			failedStatus = http.StatusServiceUnavailable
+		}
+		if status.Code(err) == codes.PermissionDenied {
+			failedStatus = http.StatusForbidden
+		}
 		err = fmt.Errorf("failed to move entry from '%s' to '%s', err: %s", src, dst, err)
 		writeJsonError(w, r, failedStatus, err)
 		return
@@ -267,7 +275,11 @@ func (fs *FilerServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	// replay of this path and with a rename of a directory above it, same as
 	// the gRPC DeleteEntry handler.
 	fullPath := util.FullPath(objectPath)
-	unlock, _ := fs.lockEntryWrite("DeleteHandler", fullPath)
+	unlock, _, err := fs.lockEntryWrite("DeleteHandler", fullPath)
+	if err != nil {
+		writeJsonError(w, r, http.StatusServiceUnavailable, err)
+		return
+	}
 	defer unlock()
 
 	wormEnforced, err := fs.wormEnforcedForEntry(context.TODO(), objectPath)
@@ -282,7 +294,12 @@ func (fs *FilerServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = fs.filer.DeleteEntryMetaAndData(context.Background(), fullPath, isRecursive, ignoreRecursiveError, !skipChunkDeletion, false, nil, time.Time{})
+	deleteCtx := context.Background()
+	if !fullPath.IsClean() {
+		// Its event would name an entry with the clean path to everyone else.
+		deleteCtx = filer.WithSuppressedMetadataEvents(deleteCtx)
+	}
+	err = fs.filer.DeleteEntryMetaAndData(deleteCtx, fullPath, isRecursive, ignoreRecursiveError, !skipChunkDeletion, false, nil, time.Time{})
 	if err != nil && err != filer_pb.ErrNotFound {
 		glog.V(1).Infoln("deleting", objectPath, ":", err.Error())
 		writeJsonError(w, r, http.StatusInternalServerError, err)
@@ -350,6 +367,9 @@ func (fs *FilerServer) detectStorageOption(ctx context.Context, requestURI, qCol
 	}
 
 	collection := util.Nvl(qCollection, rule.Collection, bucketDefaultCollection, fs.option.Collection)
+	if err := fs.filer.NoteNamedCollection(ctx, util.FullPath(requestURI), qCollection); err != nil {
+		return nil, err
+	}
 
 	// A placement overlay steers a bound collection's new volumes onto a tier.
 	// It sits between the explicit request and the filer.conf rule: it overrides

@@ -256,8 +256,8 @@ Add policies to `test_config.json`:
       "Statement": [
         {
           "Effect": "Allow",
-          "Action": ["s3:GetObject"],
-          "Resource": ["arn:aws:s3:::specific-bucket/*"],
+          "Action": ["s3:ListBucket"],
+          "Resource": ["arn:aws:s3:::specific-bucket"],
           "Condition": {
             "StringEquals": {
               "s3:prefix": ["allowed-prefix/"]

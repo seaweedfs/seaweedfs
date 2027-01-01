@@ -2,8 +2,10 @@ package filer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -63,6 +65,28 @@ func WithReplacedChunksKept(ctx context.Context) context.Context {
 func replacedChunksKept(ctx context.Context) bool {
 	kept, _ := ctx.Value(replacedChunksKeptKey{}).(bool)
 	return kept
+}
+
+type linkableRefusedKey struct{}
+
+// ErrReplacesLinkable is of a write that WithLinkableRefused has refused.
+var ErrReplacesLinkable = errors.New("the replaced file may be getting its first hard link")
+
+// WithLinkableRefused has a write that takes chunks from a file without a hard
+// link return ErrReplacesLinkable before it stores anything. Another filer may
+// give the file its first link meanwhile, and the new name has those chunks.
+func WithLinkableRefused(ctx context.Context) context.Context {
+	return context.WithValue(ctx, linkableRefusedKey{}, true)
+}
+
+// CheckLinkableRefused returns ErrReplacesLinkable if ctx refuses to write
+// chunks over the entry replaced.
+func CheckLinkableRefused(ctx context.Context, replaced *Entry, chunks []*filer_pb.FileChunk) error {
+	if ctx.Value(linkableRefusedKey{}) == nil || replaced == nil || replaced.IsDirectory() || len(replaced.HardLinkId) > 0 ||
+		len(DoMinusChunks(replaced.GetChunks(), chunks)) == 0 {
+		return nil
+	}
+	return ErrReplacesLinkable
 }
 
 type expiredParentsRefusedKey struct{}

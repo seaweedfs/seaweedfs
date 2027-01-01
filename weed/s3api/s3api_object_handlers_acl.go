@@ -290,7 +290,7 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 	// 1. Check if user is admin (admins can modify any ACL)
 	if !isAdmin {
 		// 2. Check object ownership - only object owner can modify ACL (unless admin)
-		if objectOwner != amzAccountId && !aclsDisabled {
+		if objectOwner != amzAccountId && !isFormerOwner(r, objectOwner) && !aclsDisabled {
 			glog.V(3).Infof("PutObjectAclHandler: Access denied - user %s is not owner of object %s/%s (owner: %s)",
 				amzAccountId, bucket, object, objectOwner)
 			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)

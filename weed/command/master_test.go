@@ -1,6 +1,8 @@
 package command
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -79,5 +81,38 @@ func TestCheckPeersDeduplicatesAliasPeers(t *testing.T) {
 	}
 	if count9002 != 1 {
 		t.Fatalf("expected one peer for 127.0.0.1:9002, got %d in %+v", count9002, peers)
+	}
+}
+
+func TestCopyDirForReadOnlyLeavesLinkAlone(t *testing.T) {
+	temp, src, elsewhere := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("TMPDIR", temp)
+	t.Setenv("TMP", temp)
+	if err := os.WriteFile(filepath.Join(src, "conf"), []byte("raft"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dst, err := copyDirForReadOnly(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dst); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(elsewhere, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// newer than src, as a copy that can be used again is
+	if err := os.WriteFile(filepath.Join(elsewhere, "conf"), []byte("other"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, dst); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	got, err := copyDirForReadOnly(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(got, "conf")); err != nil || string(data) != "raft" {
+		t.Fatalf("copy %s holds %q, error %v", got, data, err)
 	}
 }

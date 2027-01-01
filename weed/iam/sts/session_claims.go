@@ -3,6 +3,7 @@ package sts
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"maps"
 	"strings"
 	"time"
 
@@ -90,6 +91,9 @@ type STSSessionClaims struct {
 
 	// Request context (optional, for policy evaluation)
 	RequestContext map[string]interface{} `json:"req_ctx,omitempty"`
+	// issuedContext is the req_ctx of a validated token, whose RequestContext
+	// also gets the other claims.
+	issuedContext map[string]interface{}
 
 	// Session metadata
 	AssumedAt   time.Time `json:"assumed_at"`        // when role was assumed
@@ -112,6 +116,10 @@ type STSSessionClaims struct {
 	// audit field, never a binding — enforcing those would break them.
 	BoundAccessKeyId          string `json:"bind_ak,omitempty"`
 	BoundAccessKeyFingerprint string `json:"bind_fp,omitempty"`
+
+	// BoundResource is what the session was issued for, as the minting service
+	// writes it. The session ends with it.
+	BoundResource string `json:"bind_res,omitempty"`
 }
 
 // NewSTSSessionClaims creates new STS session claims with all required information
@@ -167,12 +175,14 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 		ExternalUserId:   c.ExternalUserId,
 		ProviderIssuer:   c.ProviderIssuer,
 		RequestContext:   c.RequestContext,
+		IssuedContext:    c.issuedContext,
 		ParentUser:       c.ParentUser,
 		// The access key the session was minted for, if recorded
 		SourceAccessKeyId: c.SourceAccessKeyId,
 		// The stored credential the session is bound to, if any
 		BoundAccessKeyId:          c.BoundAccessKeyId,
 		BoundAccessKeyFingerprint: c.BoundAccessKeyFingerprint,
+		BoundResource:             c.BoundResource,
 		// Provide the Subject (sub) from registered claims
 		Subject:     c.Subject,
 		Credentials: credentials,
@@ -253,6 +263,36 @@ func (c *STSSessionClaims) WithIdentityProvider(providerName, externalUserId, pr
 func (c *STSSessionClaims) WithRequestContext(ctx map[string]interface{}) *STSSessionClaims {
 	c.RequestContext = ctx
 	return c
+}
+
+// WithOriginOf makes this the session of whoever the other one was issued to, in
+// the same role, and lets it end with the same access key.
+func (c *STSSessionClaims) WithOriginOf(session *SessionInfo) *STSSessionClaims {
+	if session.RoleId != "" {
+		c.RoleId = session.RoleId
+	}
+	return c.WithIdentityProvider(session.IdentityProvider, session.ExternalUserId, session.ProviderIssuer).
+		WithParentUser(session.ParentUser).
+		WithRequestContext(maps.Clone(session.IssuedContext)).
+		WithSourceAccessKeyId(session.SourceAccessKeyId).
+		WithBoundAccessKey(session.BoundAccessKeyId, session.BoundAccessKeyFingerprint).
+		WithBoundResource(session.BoundResource)
+}
+
+// WithBoundResource binds the session to what it is issued for.
+func (c *STSSessionClaims) WithBoundResource(resource string) *STSSessionClaims {
+	c.BoundResource = resource
+	return c
+}
+
+// WithUser makes this a session of the user that another session or an OIDC token belongs
+// to. parentUser is empty if that is not an OIDC user, whose name is its subject.
+func (c *STSSessionClaims) WithUser(name, parentUser string) *STSSessionClaims {
+	c.ExternalUserId = name
+	if parentUser == "" {
+		return c
+	}
+	return c.WithParentUser(parentUser).WithRequestContext(map[string]interface{}{"sub": name})
 }
 
 // WithMaxDuration sets the maximum session duration

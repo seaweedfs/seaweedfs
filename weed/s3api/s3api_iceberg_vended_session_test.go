@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
 // vendingServer is an S3ApiServer whose catalog role trusts the vendor, with
@@ -36,9 +37,16 @@ func vendingServer(t *testing.T) *S3ApiServer {
 	}))
 	iam := newSharedIdentityIAM()
 	iam.SetIAMIntegration(NewS3IAMIntegration(mgr, ""))
+	iam.vendedRecordLive = func(context.Context, string) s3err.ErrorCode { return s3err.ErrNone }
 	s3a := &S3ApiServer{iam: iam}
 	s3a.SetIcebergCredentialRole("arn:aws:iam::role/IcebergTableAccess", 3600)
 	return s3a
+}
+
+// forTable is ctx of a request for the table ns.t, whose credentials the tests
+// of other rules vend.
+func forTable(ctx context.Context) context.Context {
+	return s3tables.WithVendedRecord(ctx, "warehouse", []string{"ns"}, "t", time.Now(), "")
 }
 
 // vend mints table credentials for principal as if its request had been
@@ -53,7 +61,7 @@ func vend(t *testing.T, s3a *S3ApiServer, principal, accessKey, secret string) *
 	if secret != "" {
 		ctx = s3_constants.SetStoredAccessKeyIdInContext(ctx, accessKey, secret)
 	}
-	creds, err := s3a.VendTableCredentials(ctx, principal, "warehouse", "ns/t", false, 0)
+	creds, err := s3a.VendTableCredentials(forTable(ctx), principal, "warehouse", "ns/t", false, 0)
 	require.NoError(t, err)
 	require.NotNil(t, creds)
 	return creds
@@ -194,8 +202,8 @@ func TestVendedSessionStaysBoundWhenTheKeyIsGoneAtVend(t *testing.T) {
 	assert.Equal(t, s3err.ErrInvalidAccessKeyID, use(t, s3a, session), "the dead key's session is refused")
 }
 
-// Only sessions the catalog vended are bound; any other STS session (web
-// identity, AssumeRole) is validated as before.
+// A session of a role (web identity, AssumeRole) is not bound to a key unless
+// the catalog vended it.
 func TestOtherSessionsAreNotBoundToAKey(t *testing.T) {
 	iam := newSharedIdentityIAM()
 	iam.iamIntegration = &MockIAMIntegration{
@@ -220,7 +228,7 @@ func TestOtherSessionsAreNotBoundToAKey(t *testing.T) {
 
 // The check on the request path is one read-locked map lookup and a scan of
 // one identity's keys.
-func BenchmarkVendedSessionKeyLive(b *testing.B) {
+func BenchmarkSessionKeyLive(b *testing.B) {
 	iam := newSharedIdentityIAM()
 	for i := 0; i < 1000; i++ {
 		name := fmt.Sprintf("user-%04d", i)
@@ -229,7 +237,7 @@ func BenchmarkVendedSessionKeyLive(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if iam.vendedSessionKeyLive("shared-user", sharedKeyB, "") != s3err.ErrNone {
+		if iam.sessionKeyLive("shared-user", sharedKeyB, "") != s3err.ErrNone {
 			b.Fatal("refused")
 		}
 	}
@@ -245,7 +253,7 @@ func TestVendedSessionEndsWithTheCallersCredential(t *testing.T) {
 		ctx := s3_constants.SetAccessKeyIdInContext(r.Context(), "ASIATEMPORARYKEY0001")
 		expiresAt := time.Now().Add(remaining).Truncate(time.Second)
 		s3_constants.RecordCredentialExpiration(ctx, expiresAt.Unix())
-		creds, err := s3a.VendTableCredentials(ctx, "47ad4828c45b3f337bc3146081ba8f0f", "warehouse", "ns/t", false, 0)
+		creds, err := s3a.VendTableCredentials(forTable(ctx), "47ad4828c45b3f337bc3146081ba8f0f", "warehouse", "ns/t", false, 0)
 		require.NoError(t, err)
 		return creds, expiresAt
 	}
@@ -272,7 +280,7 @@ func TestShortenedVendFitsTheCallersRemainingCredential(t *testing.T) {
 		r := s3_constants.EnsureIdentityHolder(httptest.NewRequest(http.MethodGet, "/", nil))
 		ctx := s3_constants.SetAccessKeyIdInContext(r.Context(), "ASIATEMPORARYKEY0001")
 		s3_constants.RecordCredentialExpiration(ctx, time.Now().Add(remaining).Unix())
-		creds, err := s3a.VendTableCredentials(ctx, "47ad4828c45b3f337bc3146081ba8f0f", "warehouse", "ns/t", false, requestedSeconds)
+		creds, err := s3a.VendTableCredentials(forTable(ctx), "47ad4828c45b3f337bc3146081ba8f0f", "warehouse", "ns/t", false, requestedSeconds)
 		require.NoError(t, err)
 		return creds
 	}
@@ -300,7 +308,7 @@ func TestVendingFollowsTheConditionsOfTheTrustPolicy(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, "/v1/warehouse/namespaces/ns/tables/t", nil)
 		r.RemoteAddr = address + ":1234"
 		s3a.WithTrustConditions(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-			_, err = s3a.VendTableCredentials(r.Context(), "caller", "warehouse", "ns/t", false, 0)
+			_, err = s3a.VendTableCredentials(forTable(r.Context()), "caller", "warehouse", "ns/t", false, 0)
 		})).ServeHTTP(httptest.NewRecorder(), r)
 		return err
 	}

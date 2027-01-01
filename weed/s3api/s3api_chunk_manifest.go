@@ -12,8 +12,9 @@ import (
 )
 
 // saveManifestChunk stores manifest blobs, assigning volumes against the
-// object's filer path so bucket placement rules apply.
-func (s3a *S3ApiServer) saveManifestChunk(filePath string, bucket string, ttlSec int32) filer.SaveDataAsChunkFunctionType {
+// object's filer path so bucket placement rules apply. They are encrypted when
+// cipher is set or the gateway encrypts all.
+func (s3a *S3ApiServer) saveManifestChunk(filePath string, bucket string, ttlSec int32, cipher bool) filer.SaveDataAsChunkFunctionType {
 	collection := ""
 	if s3a.option.FilerGroup != "" {
 		collection = s3a.getCollectionName(bucket)
@@ -28,7 +29,7 @@ func (s3a *S3ApiServer) saveManifestChunk(filePath string, bucket string, ttlSec
 			Collection:  collection,
 			TtlSec:      ttlSec,
 			DataCenter:  s3a.option.DataCenter,
-			Cipher:      s3a.cipher,
+			Cipher:      cipher || s3a.cipher,
 		})
 	}
 }
@@ -36,7 +37,7 @@ func (s3a *S3ApiServer) saveManifestChunk(filePath string, bucket string, ttlSec
 // manifestizeChunks folds a large flat chunk list into manifest chunks. A
 // failed fold falls back to the flat list, which is still a correct object.
 func (s3a *S3ApiServer) manifestizeChunks(filePath string, bucket string, ttlSec int32, chunks []*filer_pb.FileChunk) []*filer_pb.FileChunk {
-	folded, err := filer.MaybeManifestize(s3a.saveManifestChunk(filePath, bucket, ttlSec), func(orphaned []*filer_pb.FileChunk) { s3a.deleteOrphanedChunks(context.Background(), orphaned) }, chunks)
+	folded, err := filer.MaybeManifestize(s3a.saveManifestChunk(filePath, bucket, ttlSec, filer.HasCipherKey(chunks)), func(orphaned []*filer_pb.FileChunk) { s3a.deleteOrphanedChunks(context.Background(), orphaned) }, chunks)
 	if err != nil {
 		glog.V(0).Infof("MaybeManifestize %s: %v", filePath, err)
 	}

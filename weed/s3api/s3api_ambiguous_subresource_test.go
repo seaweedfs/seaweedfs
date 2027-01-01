@@ -150,6 +150,65 @@ func TestRouteQueryKeysAreClassified(t *testing.T) {
 	}
 }
 
+// A route matches any value of its query key with `.*`, which stops at a newline,
+// while authorization only looks for the key.
+func TestSubresourceValueWithNewlineRejected(t *testing.T) {
+	// Action and partNumber are matched by value, id picks between handlers
+	// with the same authorization.
+	skipped := map[string]bool{"Action": true, "id": true, "partNumber": true}
+
+	root, mounted := newSubresourceTestRouter(t)
+	queries := map[string]bool{
+		"uploadId=a%0Ab": true, "uploadId=%0A&versionId=v": true, "uploadId=%0A&partNumber=1": true,
+		"part=%0A&uploadId=x": true, "tagging=&tagging=%0A": true, "tag%67ing=%0a": true,
+	}
+	for _, router := range append(mounted, root) {
+		require.NoError(t, router.Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
+			templates, _ := route.GetQueriesTemplates()
+			for _, q := range templates {
+				if key, _, _ := strings.Cut(q, "="); !skipped[key] {
+					queries[key+"=%0A"] = true
+				}
+			}
+			return nil
+		}))
+	}
+	require.Contains(t, queries, "uploadId=%0A")
+	require.Contains(t, queries, "legal-hold=%0A")
+
+	for query := range queries {
+		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPut, http.MethodPost, http.MethodDelete} {
+			for _, target := range []string{"/bucket", "/bucket/key"} {
+				req := httptest.NewRequest(method, target+"?"+query, nil)
+				req.Header.Set("Content-Type", "multipart/form-data")
+				rec := httptest.NewRecorder()
+				root.ServeHTTP(rec, req)
+				assert.Equal(t, http.StatusBadRequest, rec.Code, "%s %s?%s", method, target, query)
+			}
+		}
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, "http://localhost/bucket?list-type=2&prefix=a%0Ab", nil)
+	assert.False(t, hasAmbiguousSubresource(req.URL.Query()), "an object key may hold a newline")
+}
+
+// mux finds the subresource in a query that url.ParseQuery gives up on.
+func TestSubresourceInUnparsableQueryRejected(t *testing.T) {
+	root, _ := newSubresourceTestRouter(t)
+	for _, target := range []string{
+		"PUT /bucket?lifecycle", "PUT /bucket?encryption", "PUT /bucket?acl", "GET /bucket?policy", "GET /bucket?versions",
+		"GET /bucket/key?tagging", "PUT /bucket/key?retention", "DELETE /bucket/key?uploadId=x",
+	} {
+		method, url, _ := strings.Cut(target, " ")
+		for _, suffix := range []string{strings.Repeat("&", 10000), "&x=%zz"} {
+			rec := httptest.NewRecorder()
+			root.ServeHTTP(rec, httptest.NewRequest(method, url+suffix, nil))
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "%s%.10s", target, suffix)
+			assert.Contains(t, rec.Body.String(), "<Code>InvalidRequest</Code>", "%s%.10s", target, suffix)
+		}
+	}
+}
+
 // mux matches Queries() on the raw query, splitting pairs on ';', before any
 // router middleware runs, while handlers and the IAM resolver read the escaped
 // query. The server escapes ahead of the router so both see one operation.

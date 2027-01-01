@@ -347,12 +347,17 @@ func compactGeo(t *testing.T, client filer_pb.SeaweedFilerClient, setup tableSet
 	return result
 }
 
-// compactedFiles is every compact-*.parquet in the table's data directory.
+// isCompacted tells by a data file's name that compaction wrote it.
+func isCompacted(name string) bool {
+	return strings.HasPrefix(name, "compact-") || strings.HasPrefix(name, "spatial-v1-")
+}
+
+// compactedFiles is every file compaction wrote in the table's data directory.
 func compactedFiles(t *testing.T, fs *fakeFilerServer, setup tableSetup) map[string][]byte {
 	t.Helper()
 	out := map[string][]byte{}
 	for _, e := range fs.listDir(path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath(), "data")) {
-		if strings.HasPrefix(e.Name, "compact-") {
+		if isCompacted(e.Name) {
 			out[e.Name] = e.Content
 		}
 	}

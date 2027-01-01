@@ -51,7 +51,7 @@ func TestComponent_RecycledScanWrap_EscalatesToRebuild(t *testing.T) {
 func TestComponent_SeverDuringScan_PartialProgress(t *testing.T) {
 	component.RunMatrix(t, func(t *testing.T, c *component.Cluster) {
 		c.WithReplicas(1).
-			WithPrimaryStorageWrap(component.NewSeverDuringScanWrap(3, nil)).
+			WithPrimaryStorageWrap(retainWALUnder(component.NewSeverDuringScanWrap(3, nil))).
 			Start()
 		c.PrimaryWriteN(10)
 		c.PrimarySync()
@@ -77,7 +77,7 @@ func TestComponent_ObservedScanWrap_CountsEmits(t *testing.T) {
 	component.RunMatrix(t, func(t *testing.T, c *component.Cluster) {
 		count := new(atomic.Int32)
 		c.WithReplicas(1).
-			WithPrimaryStorageWrap(component.NewObservedScanWrap(count)).
+			WithPrimaryStorageWrap(retainWALUnder(component.NewObservedScanWrap(count))).
 			Start()
 		c.PrimaryWriteN(7)
 		c.PrimarySync()
@@ -127,7 +127,7 @@ func TestComponent_LiveShip_PrimaryWriteViaBackend_FansOut(t *testing.T) {
 // coverage; today it exercises the API surface.
 func TestComponent_EngineDrivenRecovery_StubWarning(t *testing.T) {
 	component.RunSubstrate(t, "walstore", component.Walstore, func(t *testing.T, c *component.Cluster) {
-		c.WithReplicas(1).WithEngineDrivenRecovery().Start()
+		c.WithReplicas(1).WithEngineDrivenRecovery().WithPrimaryStorageWrap(retainWAL).Start()
 		c.PrimaryWriteN(5)
 		c.PrimarySync()
 		c.CatchUpReplica(0)

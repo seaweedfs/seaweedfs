@@ -2,11 +2,19 @@ package volume_replica
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -107,7 +115,7 @@ func TestLiveNeedlesFromIndex_SkipsDeleted(t *testing.T) {
 
 func TestSelectSourceIfIndexesMatch_SingleReplica(t *testing.T) {
 	loc := wdclient.Location{Url: "127.0.0.1:8080"}
-	got, err := SelectSourceIfIndexesMatch(nil, needle.VolumeId(7), "", []wdclient.Location{loc}, "other", io.Discard)
+	got, err := SelectSourceIfIndexesMatch(t.Context(), nil, needle.VolumeId(7), "", []wdclient.Location{loc}, "other", true, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +125,7 @@ func TestSelectSourceIfIndexesMatch_SingleReplica(t *testing.T) {
 }
 
 func TestSelectSourceIfIndexesMatch_NoReplicas(t *testing.T) {
-	_, err := SelectSourceIfIndexesMatch(nil, needle.VolumeId(7), "", nil, "", io.Discard)
+	_, err := SelectSourceIfIndexesMatch(t.Context(), nil, needle.VolumeId(7), "", nil, "", true, io.Discard)
 	if err == nil {
 		t.Fatal("expected error for empty replica list")
 	}
@@ -586,5 +594,104 @@ func TestSubtractNeedleIds(t *testing.T) {
 	want := []types.NeedleId{1, 3, 8}
 	if !EqualLiveNeedleSets(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+// The caller deletes all replicas but the source: a needle that is damaged there and
+// intact on another one is lost.
+func TestIntactSource(t *testing.T) {
+	replicaC := wdclient.Location{Url: "127.0.0.1:8082"}
+	type ids = []types.NeedleId
+	for _, tc := range []struct {
+		name    string
+		damaged map[string]ids // of the source, replicaA, and of the others
+		missedB ids
+		want    string // "" for an error
+		read    int
+	}{
+		{"intact", map[string]ids{replicaB.Url: {1}}, nil, replicaA.Url, 1},
+		{"intact on another one", map[string]ids{replicaA.Url: {1, 2}, replicaC.Url: {1}}, nil, replicaB.Url, 3},
+		{"the next one is damaged as well", map[string]ids{replicaA.Url: {1}, replicaB.Url: {2}}, nil, replicaC.Url, 3},
+		{"lost on all", map[string]ids{replicaA.Url: {1}, replicaB.Url: {1}, replicaC.Url: {1, 2}}, nil, replicaA.Url, 3},
+		{"fewest on another one", map[string]ids{replicaA.Url: {1, 2}, replicaB.Url: {1, 3}, replicaC.Url: {1}}, nil, replicaC.Url, 3},
+		{"each has some that others lack", map[string]ids{replicaA.Url: {1}, replicaB.Url: {2}, replicaC.Url: {3}}, nil, "", 3},
+		{"the intact one missed a delete", map[string]ids{replicaA.Url: {1}, replicaC.Url: {1}}, ids{9}, "", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			views := []replicaLiveIdx{{loc: replicaA}, {loc: replicaB, missed: tc.missedB}, {loc: replicaC}}
+			read := 0
+			var output bytes.Buffer
+			got, err := intactSource(7, replicaA, views, func(view replicaLiveIdx) (map[types.NeedleId]bool, error) {
+				read++
+				damaged := make(map[types.NeedleId]bool)
+				for _, id := range tc.damaged[view.loc.Url] {
+					damaged[id] = true
+				}
+				return damaged, nil
+			}, &output)
+			if got.Url != tc.want || (err == nil) != (tc.want != "") {
+				t.Errorf("source %q, %v, want %q; %s", got.Url, err, tc.want, output.String())
+			}
+			if err != nil && !strings.Contains(err.Error(), "volume.scrub -volumeId 7 -repair") {
+				t.Errorf("the error does not tell what to do: %v", err)
+			}
+			if read != tc.read {
+				t.Errorf("read %d replicas, want %d", read, tc.read)
+			}
+		})
+	}
+
+	unreadable := errors.New("connection lost")
+	if _, err := intactSource(7, replicaA, []replicaLiveIdx{{loc: replicaA}, {loc: replicaB}}, func(replicaLiveIdx) (map[types.NeedleId]bool, error) {
+		return nil, unreadable
+	}, io.Discard); !errors.Is(err, unreadable) {
+		t.Errorf("a source that cannot be read: %v", err)
+	}
+}
+
+type scrubServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	response *volume_server_pb.ScrubVolumeResponse // nil if the server has no such call
+}
+
+func (s *scrubServer) ScrubVolume(context.Context, *volume_server_pb.ScrubVolumeRequest) (*volume_server_pb.ScrubVolumeResponse, error) {
+	if s.response == nil {
+		return nil, status.Error(codes.Unimplemented, "no such call")
+	}
+	return s.response, nil
+}
+
+// A scrub that could not read all needles must not pass for one that found none damaged.
+func TestDamagedNeedlesOfAnUnfinishedScrub(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake, server := &scrubServer{}, grpc.NewServer()
+	volume_server_pb.RegisterVolumeServerServer(server, fake)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	view := replicaLiveIdx{loc: wdclient.Location{Url: fmt.Sprintf("127.0.0.1:1.%d", listener.Addr().(*net.TCPAddr).Port)}, rows: 3}
+
+	for _, tc := range []struct {
+		name     string
+		response *volume_server_pb.ScrubVolumeResponse
+		damaged  int
+		err      string
+	}{
+		{"intact", &volume_server_pb.ScrubVolumeResponse{TotalVolumes: 1, TotalFiles: 3}, 0, ""},
+		{"one is damaged", &volume_server_pb.ScrubVolumeResponse{TotalVolumes: 1, TotalFiles: 3, BrokenVolumeIds: []uint32{7}, BrokenNeedles: []*volume_server_pb.BrokenNeedle{{VolumeId: 7, NeedleId: 2}}}, 1, ""},
+		{"the data cannot be opened", &volume_server_pb.ScrubVolumeResponse{TotalVolumes: 1, BrokenVolumeIds: []uint32{7}, Details: []string{"failed to open data file"}}, 0, "failed to open data file"},
+		{"the index ends early", &volume_server_pb.ScrubVolumeResponse{TotalVolumes: 1, TotalFiles: 2, BrokenVolumeIds: []uint32{7}, Details: []string{"input/output error"}}, 0, "read 2 of 3"},
+		{"the files were replaced", &volume_server_pb.ScrubVolumeResponse{Details: []string{"volume 7 was vacuumed"}}, 0, "volume 7 was vacuumed"},
+		{"a server without the call", nil, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake.response = tc.response
+			damaged, err := damagedNeedles(t.Context(), grpc.WithTransportCredentials(insecure.NewCredentials()), 7, view)
+			if len(damaged) != tc.damaged || (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
+				t.Errorf("%d damaged needles, %v; want %d, %q", len(damaged), err, tc.damaged, tc.err)
+			}
+		})
 	}
 }

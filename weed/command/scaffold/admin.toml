@@ -16,6 +16,9 @@
 # The file browser uses it to offer copyable object URLs; without it,
 # the copy action is hidden. The service account page shows it in its
 # AWS CLI example instead of http://localhost:8333.
+# The object portal for S3 users sends its requests there, so the admin
+# server must reach it too; without it, the portal uses an address that
+# the S3 gateways report to the master.
 # public_endpoint = "https://s3.example.com"
 
 [maintenance]

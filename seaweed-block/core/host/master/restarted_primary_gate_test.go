@@ -229,6 +229,11 @@ func TestPromotionGate_ARestartedPrimary(t *testing.T) {
 		{name: "nobody can replace it: continued", marked: true, continued: true},
 		{name: "it is not ready and nobody can replace it: continued", edit: func(v *authority.VolumeTopologySnapshot) { v.Slots[0].ReadyForPrimary = false }, marked: true, continued: true},
 		{name: "no survivor is acceptable: continued", edit: func(v *authority.VolumeTopologySnapshot) { v.Slots[1].Reachable, v.Slots[2].Reachable = false, false }, marked: true, continued: true},
+		{name: "its first report is newer than the snapshot: continued",
+			edit: func(v *authority.VolumeTopologySnapshot) {
+				v.Slots[0] = authority.ReplicaCandidate{ReplicaID: "r1", ServerID: v.Slots[0].ServerID, Unheard: true}
+			},
+			newest: func(r1 *authority.ReplicaCandidate) { *r1 = restartedRF3().Volumes[0].Slots[0] }, marked: true, continued: true},
 		{name: "a survivor replaces it", survivorsReady: true},
 		{name: "it is withdrawn", edit: func(v *authority.VolumeTopologySnapshot) { v.Slots[0].Withdrawn = true }, marked: true},
 		{name: "it is not reachable", edit: func(v *authority.VolumeTopologySnapshot) { v.Slots[0].Reachable = false }, marked: true},

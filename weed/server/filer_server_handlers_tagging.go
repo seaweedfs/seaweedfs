@@ -2,12 +2,14 @@ package weed_server
 
 import (
 	"errors"
+	"maps"
 	"net/http"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/constants"
@@ -24,7 +26,11 @@ func (fs *FilerServer) PutTaggingHandler(w http.ResponseWriter, r *http.Request)
 		path = path[:len(path)-1]
 	}
 
-	unlock, _ := fs.lockEntryWrite("PutTagging", util.FullPath(path))
+	unlock, _, err := fs.lockEntryWrite("PutTagging", util.FullPath(path))
+	if err != nil {
+		writeJsonError(w, r, http.StatusServiceUnavailable, err)
+		return
+	}
 	defer unlock()
 	existingEntry, err := fs.filer.FindEntry(ctx, util.FullPath(path))
 	if err != nil {
@@ -48,6 +54,9 @@ func (fs *FilerServer) PutTaggingHandler(w http.ResponseWriter, r *http.Request)
 		existingEntry.Extended = make(map[string][]byte)
 	}
 
+	stored := existingEntry
+	existingEntry = stored.ShallowClone()
+	existingEntry.Extended = maps.Clone(stored.Extended)
 	for header, values := range r.Header {
 		if strings.HasPrefix(header, needle.PairNamePrefix) && header != filer.ExtRemoteRenameSourceKey {
 			for _, value := range values {
@@ -56,6 +65,10 @@ func (fs *FilerServer) PutTaggingHandler(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	if err := fs.keepGatewayAttributes(ctx, stored, existingEntry); err != nil {
+		writeJsonError(w, r, http.StatusForbidden, err)
+		return
+	}
 	if dbErr := fs.filer.CreateEntry(ctx, existingEntry, nil, false, false, nil, false, fs.filer.MaxFilenameLength); dbErr != nil {
 		glog.V(0).InfofCtx(ctx, "failing to update %s tagging : %v", path, dbErr)
 		writeJsonError(w, r, http.StatusInternalServerError, dbErr)
@@ -77,7 +90,11 @@ func (fs *FilerServer) DeleteTaggingHandler(w http.ResponseWriter, r *http.Reque
 		path = path[:len(path)-1]
 	}
 
-	unlock, _ := fs.lockEntryWrite("DeleteTagging", util.FullPath(path))
+	unlock, _, err := fs.lockEntryWrite("DeleteTagging", util.FullPath(path))
+	if err != nil {
+		writeJsonError(w, r, http.StatusServiceUnavailable, err)
+		return
+	}
 	defer unlock()
 	existingEntry, err := fs.filer.FindEntry(ctx, util.FullPath(path))
 	if err != nil {
@@ -112,7 +129,11 @@ func (fs *FilerServer) DeleteTaggingHandler(w http.ResponseWriter, r *http.Reque
 
 	// delete all tags or specific tags
 	hasDeletion := false
+	scoped := isPathScoped(ctx)
 	for header, _ := range existingEntry.Extended {
+		if scoped && s3_constants.IsGatewayAttribute(header) {
+			continue
+		}
 		if strings.HasPrefix(header, needle.PairNamePrefix) && header != filer.ExtRemoteRenameSourceKey {
 			if len(deletions) == 0 {
 				delete(existingEntry.Extended, header)

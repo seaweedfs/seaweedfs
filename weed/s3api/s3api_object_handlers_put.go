@@ -769,6 +769,10 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	if !s3_constants.IsValidBucketName(bucket) || (object != "" && !s3_constants.IsValidObjectKey(object)) {
 		return "", s3err.ErrInvalidRequest, SSEResponseMetadata{}
 	}
+	if strings.HasSuffix(filePath, "/") {
+		// The last path element names the entry: "dir/" would be stored as "dir/dir".
+		return "", s3err.ErrEntityTooLarge, SSEResponseMetadata{}
+	}
 	expectedCollection := mountSSES3Collection(r.Context())
 	var mountBase *filer_pb.Entry
 	var ranges mount_write.Ranges
@@ -1137,11 +1141,6 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 
 	// Step 4: Create metadata entry
 	now := time.Now()
-	mimeType := r.Header.Get("Content-Type")
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
-	}
-
 	// Create entry
 	fileMode := s3a.resolveFileMode(r)
 	entry := &filer_pb.Entry{
@@ -1153,12 +1152,16 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			FileMode: fileMode,
 			Uid:      filer_pb.OS_UID,
 			Gid:      filer_pb.OS_GID,
-			Mime:     mimeType,
+			Mime:     octetStream,
 			FileSize: uint64(chunkResult.TotalSize),
 			TtlSec:   lifecycleTTLSec,
 		},
 		Chunks:   chunkResult.FileChunks, // All chunks from auto-chunking
 		Extended: make(map[string][]byte),
+	}
+
+	if contentType := r.Header.Get("Content-Type"); contentType != "" {
+		setContentType(entry, object, contentType)
 	}
 
 	// Only a complete body has a plaintext object MD5. A range POST gets
@@ -1230,6 +1233,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		entry.Extended[s3_constants.ExtVersionIdKey] = []byte(versionIdHeader)
 		glog.V(3).Infof("putToFiler: setting version ID %s for object %s", versionIdHeader, filePath)
 	}
+	s3a.markNotVersion(object, entry)
 
 	for _, metadataHeader := range []string{
 		s3_constants.ExtObjectLockModeKey,
@@ -2056,13 +2060,29 @@ func detectRequestedChecksumAlgorithm(r *http.Request) (ChecksumAlgorithm, strin
 
 // detectRequestedChecksumAlgorithmQ is the pre-parsed-query variant of
 // detectRequestedChecksumAlgorithm. Pass nil for `query` when the caller has
-// no parsed query to reuse. SHA-1 and MD5 are refused under fips140=only.
+// no parsed query to reuse. SHA-1 and MD5 are refused under fips140=only. A
+// checksum value of another algorithm is refused too: only the value of the
+// returned one is compared with the body.
 func detectRequestedChecksumAlgorithmQ(r *http.Request, query url.Values) (ChecksumAlgorithm, string, s3err.ErrorCode) {
 	alg, name, code := detectAnyChecksumAlgorithm(r, query)
 	if alg.refusedByFips140() {
 		return ChecksumAlgorithmNone, "", s3err.ErrNotImplemented
 	}
+	if code == s3err.ErrNone && hasOtherChecksumValue(r, query, alg) {
+		return ChecksumAlgorithmNone, "", s3err.ErrInvalidRequest
+	}
 	return alg, name, code
+}
+
+// hasOtherChecksumValue reports whether the request carries a checksum value of
+// an algorithm other than alg.
+func hasOtherChecksumValue(r *http.Request, query url.Values, alg ChecksumAlgorithm) bool {
+	for _, entry := range checksumHeaders {
+		if entry.alg != alg && lookupHeaderOrQuery(r, query, entry.header) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // detectAnyChecksumAlgorithm reads the requested checksum algorithm from the
@@ -2619,61 +2639,23 @@ func (s3a *S3ApiServer) removeNullVersionFile(bucket, object string) {
 	}
 }
 
-// updateIsLatestFlagsForSuspendedVersioning sets IsLatest=false on all existing versions/delete markers
-// when a new "null" version becomes the latest during suspended versioning
+// updateIsLatestFlagsForSuspendedVersioning clears the latest version metadata of
+// the .versions directory when a new "null" version becomes the latest during
+// suspended versioning. IsLatest is not stored with the versions: it follows from
+// that metadata, so all of them then show IsLatest=false.
 func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(bucket, object string) error {
 	bucketDir := s3a.bucketDir(bucket)
 	versionsObjectPath := object + s3_constants.VersionsFolder
-	versionsDir := bucketDir + "/" + versionsObjectPath
 
-	glog.V(2).Infof("updateIsLatestFlagsForSuspendedVersioning: updating flags for %s/%s", bucket, object)
-
-	// Check if .versions directory exists
-	_, err := s3a.getEntry(bucketDir, versionsObjectPath)
-	if err != nil && !isFilerNotFound(err) {
+	versionsEntry, err := s3a.getEntry(bucketDir, versionsObjectPath)
+	if err != nil {
+		if isFilerNotFound(err) {
+			glog.V(2).Infof("updateIsLatestFlagsForSuspendedVersioning: no .versions directory for %s/%s", bucket, object)
+			return nil
+		}
 		return fmt.Errorf("look up versions directory: %w", err)
 	}
-	if err != nil {
-		// No .versions directory exists, nothing to update
-		glog.V(2).Infof("updateIsLatestFlagsForSuspendedVersioning: no .versions directory for %s/%s", bucket, object)
-		return nil
-	}
-
-	// List all entries in .versions directory
-	entries, _, err := s3a.list(versionsDir, "", "", false, 1000)
-	if err != nil {
-		return fmt.Errorf("failed to list versions directory: %v", err)
-	}
-
-	glog.V(2).Infof("updateIsLatestFlagsForSuspendedVersioning: found %d entries to update", len(entries))
-
-	// Update each version/delete marker to set IsLatest=false
-	for _, entry := range entries {
-		if entry.Extended == nil {
-			continue
-		}
-
-		// Check if this entry has a version ID (it should be a version or delete marker)
-		versionIdBytes, hasVersionId := entry.Extended[s3_constants.ExtVersionIdKey]
-		if !hasVersionId {
-			continue
-		}
-
-		versionId := string(versionIdBytes)
-		glog.V(2).Infof("updateIsLatestFlagsForSuspendedVersioning: setting IsLatest=false for version %s", versionId)
-
-		// Update the entry to set IsLatest=false (we don't explicitly store this flag,
-		// it's determined by comparison with latest version metadata)
-		// We need to clear the latest version metadata from the .versions directory
-		// so that our getObjectVersionList function will correctly show IsLatest=false
-	}
-
-	// Clear the latest version metadata from .versions directory since "null" is now latest
-	versionsEntry, err := s3a.getEntry(bucketDir, versionsObjectPath)
-	if err != nil && !isFilerNotFound(err) {
-		return fmt.Errorf("look up latest version: %w", err)
-	}
-	if err == nil && versionsEntry.Extended != nil {
+	if versionsEntry.Extended != nil {
 		// Capture previously-latest filename before clearing the pointer.
 		prevLatestFileName := string(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey])
 
@@ -2702,11 +2684,7 @@ func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(bucket, object
 		versionsEntry.Extended[s3_constants.ExtNullVersionIsLatestKey] = []byte("true")
 
 		// Update the .versions directory entry
-		err = s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
-			updatedEntry.Extended = versionsEntry.Extended
-			updatedEntry.Attributes = versionsEntry.Attributes
-			updatedEntry.Chunks = versionsEntry.Chunks
-		})
+		err = s3a.storeVersionsEntry(bucketDir, versionsObjectPath, versionsEntry)
 		if err != nil {
 			return fmt.Errorf("failed to update .versions directory metadata: %v", err)
 		}
@@ -2872,11 +2850,7 @@ func (s3a *S3ApiServer) updateLatestVersionInDirectory(bucket, object, versionId
 	setCachedListMetadata(versionsEntry, versionEntry)
 
 	// Update the .versions directory entry with metadata
-	err = s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
-		updatedEntry.Extended = versionsEntry.Extended
-		updatedEntry.Attributes = versionsEntry.Attributes
-		updatedEntry.Chunks = versionsEntry.Chunks
-	})
+	err = s3a.storeVersionsEntry(bucketDir, versionsObjectPath, versionsEntry)
 	if err != nil {
 		glog.Errorf("updateLatestVersionInDirectory: failed to update .versions directory metadata: %v", err)
 		return fmt.Errorf("failed to update .versions directory metadata: %w", err)
@@ -3691,7 +3665,7 @@ func (s3a *S3ApiServer) lookupVolumeJwt(ctx context.Context, fileId string) secu
 	if s3a.masterClient == nil {
 		return ""
 	}
-	return operation.LookupJwt(ctx, s3a.masterClient.GetMaster(ctx), s3a.option.GrpcDialOption, fileId)
+	return operation.LookupJwt(ctx, s3a.masterClient.GetMaster(ctx), s3a.option.GrpcDialOption, fileId, false)
 }
 
 // orphanCleanupTimeout bounds a cleanup that runs after the answer, so one
@@ -3819,7 +3793,8 @@ func (s3a *S3ApiServer) getStorageClassFromExtended(extended map[string][]byte) 
 // storeObjectHeaders keeps what a PUT stores with an object from its request
 // headers: the user metadata and the standard headers S3 returns on GET and
 // HEAD. An empty user metadata value is kept, as S3 does and as
-// CreateMultipartUpload and CopyObject already do.
+// CreateMultipartUpload and CopyObject already do. Response-Content-Disposition
+// is not stored: a signature does not have to cover it.
 func storeObjectHeaders(extended map[string][]byte, h http.Header) {
 	for k, v := range h {
 		if len(v) > 0 && (len(v[0]) > 0 || strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix)) {
@@ -3836,9 +3811,6 @@ func storeObjectHeaders(extended map[string][]byte, h http.Header) {
 						extended[k] = []byte(ce)
 					}
 				}
-			}
-			if k == "Response-Content-Disposition" {
-				extended["Content-Disposition"] = []byte(v[0])
 			}
 		}
 	}

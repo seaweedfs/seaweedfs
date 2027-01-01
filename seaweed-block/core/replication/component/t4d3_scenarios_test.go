@@ -45,7 +45,7 @@ func TestT4d3_CatchUp_NonEmptyReplica_ShortGap_BandwidthBounded_Walstore(t *test
 		count := new(atomic.Int32)
 		c.WithReplicas(1).
 			WithPrimaryStorageWrap(func(inner storage.LogicalStorage) storage.LogicalStorage {
-				return &observingScanWrap{LogicalStorage: inner, count: count}
+				return &observingScanWrap{LogicalStorage: retainWAL(inner), count: count}
 			}).
 			Start()
 

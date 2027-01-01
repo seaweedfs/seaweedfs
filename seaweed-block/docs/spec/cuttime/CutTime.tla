@@ -1,5 +1,12 @@
 ------------------------------ MODULE CutTime ------------------------------
 (***************************************************************************)
+(* Nothing an attempt uploaded outlives it, unless its proposal is         *)
+(* pending: the attempt's session ends with it. So a detach does not take  *)
+(* over the uploads of the scheduled cut it preempts, and a retry after a  *)
+(* failure, a cancellation or a restart starts the steps over              *)
+(* (NoReuseAcrossAttempts). Within an attempt a completed step is never    *)
+(* lost (ProgressKept). Mutants "preempt_keeps_uploads",                   *)
+(* "retry_keeps_progress", "timeout_loses_progress".                       *)
 (* CutTime r8c: (1) a    *)
 (* settlement read that sees a FOREIGN HEAD (owner changed) is terminal    *)
 (* and not progress: landed -> published, else typed fenced (a definite    *)
@@ -16,8 +23,8 @@
 (* "settle_skip".                                                          *)
 (* CutTime r7: Kind = "detach", a   *)
 (* plain detach waiting on its final cut. It is never refused cut_busy.    *)
-(*  - A running SCHEDULED cut is PREEMPTED: cancelled, its completed       *)
-(*    uploads stay staged and the detach's final cut reuses them.          *)
+(*  - A running SCHEDULED cut is PREEMPTED: cancelled, its session ends    *)
+(*    and the detach's final cut uploads its chunks again.                 *)
 (*  - Behind a running MANUAL cut it WAITS; its sequence rises with each   *)
 (*    completed step of that cut AND at that cut's end (either outcome),   *)
 (*    then with its own final cut's steps, so the stop CLI keeps renewing. *)
@@ -31,7 +38,7 @@
 (*  runs. It is never answered from a kept handle. With 64 kept, a new     *)
 (*  detach is refused, retryable.                                          *)
 (*  Mutants: "queued_no_renew" (no rise while waiting),                    *)
-(*  "preempt_manual", "preempt_loses_uploads".                             *)
+(*  "preempt_manual", "preempt_keeps_uploads".                             *)
 (* CutTime r6: the poll's *)
 (* cut handle. A manual cut's handle is kept by cut id from admission;     *)
 (* once the cut ended it is retired ONLY when it has aged Wc (the          *)
@@ -44,8 +51,7 @@
 (* receipt, so the CLI POLLS a read-only status by the cut's in-memory id  *)
 (* (never re-POSTs: a re-POST would meet its own cut's lock as cut_busy).  *)
 (* A holder restart loses the id: the poll answers "unknown cut id" and    *)
-(* the CLI exits unknown (the steps stay in the store and are adopted by   *)
-(* a later cut). The V3 time contract for a cut and for the CLI            *)
+(* the CLI exits unknown. The V3 time contract for a cut and for the CLI   *)
 (* that waits on it. A cut works through U per-object steps of its own     *)
 (* set, fixed at the barrier (a payload upload, or a verification lookup   *)
 (* or adoption of one object), one request at a time, then     *)
@@ -70,7 +76,7 @@
 (*    the cut ended), else at the latest W after the request: then         *)
 (*    Wc = W + slack suffices. FALSE needs Wc = 2W + slack.                *)
 (*  - After the CLI answered, the background schedule retries a failed or  *)
-(*    cancelled cut with the steps already done kept.                      *)
+(*    cancelled cut from the start.                                        *)
 (*  - P is the bound VolDelSweep's resweep window derives from.   *)
 (*                                                                         *)
 (*  Break = "none", or ONE of:                                             *)
@@ -80,7 +86,8 @@
 (*   "window_not_reset"      a completed step does not renew the window    *)
 (*   "no_call_deadline"      a request that does not answer stays in       *)
 (*                           flight                                        *)
-(*   "retry_loses_progress"  a retry starts the steps over                 *)
+(*   "timeout_loses_progress" a cancelled request starts the steps over    *)
+(*   "retry_keeps_progress"  a retry adopts an ended attempt's steps       *)
 (*   "cli_total_timeout"     the CLI's --timeout is a total bound          *)
 (*   "cli_no_window"         only the server times out                     *)
 (*   "global_renews"         a process-global counter renews the CLI       *)
@@ -140,7 +147,7 @@ Queued   == phase = "admitting" /\ Break = "queued_stalls"
 
 Init == /\ phase = "admitting" /\ done = {} /\ ever = {} /\ inflight = 0 /\ hung = FALSE /\ age = 0
         /\ since = 0 /\ real = 0 /\ total = 0 /\ attempts = 1 /\ other \in {"none", "scheduled", "manual"}
-        \* a running scheduled cut may already have completed some uploads (staged, reusable)
+        \* a running scheduled cut may already have completed some uploads
         /\ otherDone \in (IF Kind = "detach" /\ other = "scheduled" THEN SUBSET Ups ELSE {{}}) /\ manualPreempted = FALSE
         /\ landed = FALSE /\ landedEver = FALSE /\ settleStalled = FALSE /\ falseFail = FALSE /\ settleSteps = 0
         \* (r8c) an earlier cut may have left an uncertain proposal pending; whether it landed is unknown to this call
@@ -172,14 +179,13 @@ Busy == /\ phase = "admitting" /\ Break # "queued_stalls" /\ Kind = "cut"
         /\ phase' = "busy" /\ busyFalse' = (busyFalse \/ other = "none")
         /\ UNCHANGED <<done, ever, inflight, hung, age, since, real, total, attempts, other,
                        early, timedOutOnce, failedOnce, stallQueued>> /\ UNCHANGED cliVars
-\* (r7) a detach admission cancels a running SCHEDULED cut; its completed uploads stay staged and are reused
-\* (mutants: the preempted cut's uploads are lost; a running MANUAL cut is preempted)
+\* (r7) a detach admission cancels a running SCHEDULED cut; its session ends, so the detach uploads again
+\* (mutants: the preempted cut's uploads are adopted; a running MANUAL cut is preempted)
 Preempt == /\ Kind = "detach" /\ phase = "admitting"
            /\ other = "scheduled" \/ (Break = "preempt_manual" /\ other = "manual")
            /\ other' = "none" /\ manualPreempted' = (manualPreempted \/ other = "manual")
-           /\ done' = (IF Break = "preempt_loses_uploads" THEN done ELSE done \cup otherDone)
-           /\ ever' = ever \cup otherDone
-           /\ UNCHANGED <<phase, inflight, hung, age, since, real, total, attempts,
+           /\ done' = (IF Break = "preempt_keeps_uploads" THEN done \cup otherDone ELSE done)
+           /\ UNCHANGED <<phase, ever, inflight, hung, age, since, real, total, attempts,
                           early, timedOutOnce, failedOnce, stallQueued, busyFalse, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
            /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost, restarted, busyOwn,
                           handle, hAge, lostOnce, otherSteps, osince, queuedOnce, otherDone>>
@@ -188,10 +194,11 @@ Preempt == /\ Kind = "detach" /\ phase = "admitting"
 \* plus its own first step: up to 2W)
 OtherEnd == /\ other # "none" /\ other' = "none"
             /\ otherSteps' = (IF DetachQ THEN otherSteps + 1 ELSE otherSteps)
+            /\ otherDone' = {}   \* only a preempted cut's uploads matter later
             /\ UNCHANGED <<phase, done, ever, inflight, hung, age, since, real, total, attempts,
                            early, timedOutOnce, failedOnce, stallQueued, busyFalse>>
             /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost, restarted, busyOwn,
-                           handle, hAge, lostOnce, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
+                           handle, hAge, lostOnce, osince, queuedOnce, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
 
 \* ---- the cut ----
 \* a request for step u is sent; it may hang (no answer)
@@ -213,7 +220,8 @@ Complete == /\ phase = "uploading" /\ inflight # 0 /\ ~hung
 CallTimeout == /\ phase = "uploading" /\ inflight # 0 /\ age >= P /\ Break # "no_call_deadline"
                /\ inflight' = 0 /\ age' = 0 /\ hung' = FALSE /\ timedOutOnce' = TRUE
                /\ since' = (IF Break = "timeout_renews" THEN 0 ELSE since)
-               /\ UNCHANGED <<phase, done, ever, real, total, attempts, other,
+               /\ done' = (IF Break = "timeout_loses_progress" THEN {} ELSE done)
+               /\ UNCHANGED <<phase, ever, real, total, attempts, other,
                               early, failedOnce, stallQueued, busyFalse>> /\ UNCHANGED cliVars
 
 \* (r8c) an inherited pending proposal is settled BEFORE this call's own work; its outcome is never this call's result
@@ -283,7 +291,7 @@ Fail == /\ phase = "uploading" \/ Queued
         /\ stallQueued' = (stallQueued \/ phase = "admitting")
         /\ UNCHANGED <<done, ever, since, real, total, attempts, other, timedOutOnce, busyFalse>> /\ UNCHANGED cliVars
 
-\* the holder process restarts: the running cut dies and its in-memory id is gone; the steps already in the store stay
+\* the holder process restarts: the running cut dies and its in-memory id is gone
 HolderRestart == /\ phase \in {"uploading", "settling"} /\ ~restarted
                  /\ phase' = (IF Break = "restart_as_failed" THEN "failed" ELSE "lost")
                  /\ inflight' = 0 /\ age' = 0 /\ hung' = FALSE /\ restarted' = TRUE
@@ -292,11 +300,13 @@ HolderRestart == /\ phase \in {"uploading", "settling"} /\ ~restarted
                                 otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
                  /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost>>
 
-\* after the CLI answered, the background schedule retries with the steps already done (adopted from the store)
+\* after the CLI answered, the background schedule retries. The ended attempt's session is gone, and its steps with
+\* it; only a pending proposal keeps the session: once settled, its steps count (landed) or start over (refused)
 Retry == /\ phase \in {"failed", "cancelled", "lost", "unknownOutcome"} /\ ~Waiting /\ attempts < MaxAtt
          /\ attempts' = attempts + 1 /\ phase' = "uploading" /\ since' = 0 /\ real' = 0
-         /\ done' = (IF Break = "retry_loses_progress" THEN {} ELSE done)
-         /\ UNCHANGED <<ever, inflight, hung, age, total, other,
+         /\ ever' \in (IF phase = "unknownOutcome" THEN {done, {}} ELSE {{}})
+         /\ done' = (IF Break = "retry_keeps_progress" THEN done ELSE ever')
+         /\ UNCHANGED <<inflight, hung, age, total, other,
                         early, timedOutOnce, failedOnce, stallQueued, busyFalse>> /\ UNCHANGED cliVars
 
 \* ---- the CLI: polls a read-only status by cut id; in_progress {cut id, sequence} or the terminal result ----
@@ -448,8 +458,10 @@ NoEarlyFail          == ~early
 NoSilentStall        == phase = "uploading" => real <= W
 \* no request outlives its per-call deadline: the bound VolDelSweep's resweep window derives from
 NoLongCall           == inflight # 0 => age <= P
-\* steps done are never lost to a retry
+\* within an attempt, a completed step is never lost (a cancelled request is retried, the others kept)
 ProgressKept         == ever \subseteq done
+\* an attempt counts only its own completed steps, never those of an attempt that ended without a pending proposal
+NoReuseAcrossAttempts == done \subseteq ever
 \* the CLI fails only on cut_stalled after W, or at the deadline the user chose
 CliNoEarlyExit       == ~cliEarly
 \* the CLI never waits past its window without a seen rise of THIS cut's sequence
@@ -475,14 +487,14 @@ BusyOnlyWhenHeld     == ~busyFalse
 WitSlowNoFail      == ~(cli = "ok" /\ total >= TCap /\ ~failedOnce)        \* a cut longer than any total bound, progressing: CLI exit 0
 WitTimedOutThenPub == ~(cli = "ok" /\ timedOutOnce)                        \* a hung request cancelled at P and retried: CLI exit 0
 WitCliStalled      == ~(cli = "stalled")                                   \* no progress for W: cut_stalled, CLI exit 1
-WitStalledRetryPub == ~(phase = "published" /\ cli = "stalled")            \* the background retry keeps the steps and publishes
+WitStalledRetryPub == ~(phase = "published" /\ cli = "stalled")            \* the background retry starts over and publishes
 WitCliDeadline     == ~(cli = "deadline" /\ phase = "cancelled")           \* the user's deadline passes: CLI exits, cut cancelled
 WitUnknownThenPub  == ~(cli = "unknown" /\ phase = "published")            \* requests unanswered: CLI unknown, the cut still publishes
 WitBusy            == ~(cli = "busy")                                      \* another cut holds the lock: cut_busy at once, retryable exit
 WitRestartUnknown  == ~(cli = "unknown" /\ restarted /\ ~linkLost)         \* the holder restarted: unknown cut id, CLI unknown over a live link
 WitLostReplyThenOk == ~(cli = "ok" /\ lostOnce)                            \* the terminal reply was lost; the next poll still finds the handle
 WitDetachAfterQueue == ~(cli = "ok" /\ queuedOnce /\ otherSteps >= 2)     \* a detach waited behind a manual cut through its steps and end, then done
-WitPreemptReuse     == ~(cli = "ok" /\ otherDone # {} /\ Kind = "detach")  \* a detach preempted a scheduled cut and reused its staged uploads
+WitPreemptThenOk    == ~(cli = "ok" /\ otherDone # {} /\ Kind = "detach")  \* a detach preempted a scheduled cut that had uploads, and published its own
 WitSettleThenOk     == ~(cli = "ok" /\ landedEver)                        \* a lost publish answer that landed, settled by read-back: CLI exit 0
 WitSettleUnknown    == ~(cli = "unknown" /\ settleStalled /\ ~linkLost /\ ~restarted) \* the settlement stalled for W: typed unknown over a live link
 WitFenced           == ~(cli = "fenced")                                  \* a lost answer, a foreign HEAD, not landed: typed fenced

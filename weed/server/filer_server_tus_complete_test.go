@@ -163,6 +163,86 @@ func TestFilerServer_completeTusUpload_ReadOnlyTarget(t *testing.T) {
 	}
 }
 
+// An upload whose bucket is deleted while its completion waits is over: the
+// same request sent again is refused, and does not make the bucket again. The
+// session of a PATCH is gone, the partials of a concatenation stay claimed until
+// they expire. No chunk is freed: another filer may have stored the file.
+func TestFilerServer_tusCompletion_BucketDeleted(t *testing.T) {
+	const bucket, targetPath = "/test-buckets/b", "/test-buckets/b/f"
+	authorization := "Bearer " + signFilerToken(t, tusTestWriteKey, nil, nil)
+	for _, tt := range []struct {
+		name     string
+		sessions []TusSession
+		again    int
+		request  func() *http.Request
+	}{
+		{"PATCH", []TusSession{{ID: tusTestUploadID, TargetPath: targetPath, Size: 8}}, http.StatusNotFound, func() *http.Request {
+			return tusRequest(http.MethodPatch, "/.tus/.uploads/"+tusTestUploadID, map[string]string{
+				"Authorization": authorization,
+				"Content-Type":  "application/offset+octet-stream",
+				"Upload-Offset": "8",
+			}, "")
+		}},
+		{"concatenation", []TusSession{
+			{ID: tusTestPartialAID, TargetPath: targetPath, Size: 8, Concat: TusConcatPartial},
+			{ID: tusTestPartialBID, TargetPath: targetPath, Size: 8, Concat: TusConcatPartial},
+		}, http.StatusConflict, func() *http.Request {
+			return tusRequest(http.MethodPost, "/.tus"+targetPath, map[string]string{
+				"Authorization": authorization,
+				"Upload-Concat": "final;/.tus/.uploads/" + tusTestPartialAID + " /.tus/.uploads/" + tusTestPartialBID,
+			}, "")
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fs, store := newTusTestServer(t, nil)
+			store.entries[bucket] = newDirectoryEntry(bucket, 100)
+			for i, session := range tt.sessions {
+				seedTusSession(t, fs, store, session)
+				seedTusChunk(t, fs, store, session.ID, 0, 8, fmt.Sprintf("%d,01637037d6", 3+i))
+			}
+			send := func() int {
+				rec := httptest.NewRecorder()
+				fs.tusHandler(rec, tt.request())
+				return rec.Code
+			}
+
+			unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "test", bucket)
+			var completing racingCall
+			var code int
+			completing.start(t, func() error { code = send(); return nil })
+			if err := store.DeleteEntry(context.Background(), bucket); err != nil {
+				t.Error(err)
+			}
+			unlock()
+			completing.wait(t)
+			if code != http.StatusNotFound {
+				t.Errorf("the request was answered with %d, want 404", code)
+			}
+			if code = send(); code != tt.again {
+				t.Errorf("sent again, it was answered with %d, want %d", code, tt.again)
+			}
+			if raceTestHas(store, bucket) {
+				t.Error("the bucket is back")
+			}
+			for _, session := range tt.sessions {
+				if raceTestHas(store, fs.tusSessionPath(session.ID)) {
+					session.ExpiresAt = time.Now().Add(-time.Hour)
+					seedTusSession(t, fs, store, session)
+				}
+			}
+			fs.cleanupExpiredTusSessions()
+			if freed := queuedDeletions(fs.filer); len(freed) != 0 {
+				t.Errorf("freed %v", freed)
+			}
+			for _, session := range tt.sessions {
+				if raceTestHas(store, fs.tusSessionPath(session.ID)) {
+					t.Errorf("session %s is still there", session.ID)
+				}
+			}
+		})
+	}
+}
+
 // TestFilerServer_tusCreateHandler_EmptyUpload verifies an upload of no bytes is
 // complete once it is created: a client sends no PATCH for it.
 func TestFilerServer_tusCreateHandler_EmptyUpload(t *testing.T) {

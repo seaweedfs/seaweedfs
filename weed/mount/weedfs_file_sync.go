@@ -897,6 +897,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 	// merge sends another entry): unless the filer refused its only send, the
 	// filer may hold its manifests.
 	foldSends, foldRefused, mayStore := 0, false, false
+	placed := false // the filer has the append that the handle kept
 	defer func() {
 		if err == nil || !mayStore {
 			return
@@ -938,6 +939,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		if err == nil && request.Entry != sent {
 			merged = proto.Clone(request.Entry).(*filer_pb.Entry)
 			wfs.mapPbIdFromFilerToLocal(merged)
+			if placed {
+				fh.appendKept = nil
+			}
 		}
 		if err == nil || attempt >= maxContentFlushMerges || !errors.Is(err, filer_pb.ErrPreconditionFailed) {
 			return resp, merged, err
@@ -994,7 +998,16 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			// rewrite itself, its answer lost: the refusal was over it.
 			mark.rewrote, publication.refused = false, false
 		}
-		next, ok := wfs.mergeOwnContent(fold.unfold(stored), base, unfoldedLocal, fold.unfold(sent), mark)
+		own, ownSent := unfoldedLocal, fold.unfold(sent)
+		if placed = wfs.option.ConcurrentWriteMerge && fh.appendKept != nil && withoutPlacedOwnChunks(fold.unfold(stored), base, unfoldedLocal, &own); placed {
+			// The kept append is in the file, where the filer has put it.
+			withoutPlacedOwnChunks(fold.unfold(stored), base, ownSent, &ownSent)
+			mark.sent = mark.sent.without(unfoldedLocal.GetChunks())
+			if mark.grew {
+				own.Attributes.FileSize = filer.FileSize(unfoldedLocal)
+			}
+		}
+		next, ok := wfs.mergeOwnContent(fold.unfold(stored), base, own, ownSent, mark)
 		if !ok && sameContentFile(stored, base) {
 			path := util.FullPath(request.Directory).Child(request.Entry.Name)
 			var expanded *filer_pb.Entry
@@ -1007,10 +1020,10 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 				}
 			}
 			if expanded == nil {
-				expanded = wfs.expandStoredManifests(ctx, path, mark.unfoldOwn(fold.unfold(stored), unfoldedLocal), base, unfoldedLocal)
+				expanded = wfs.expandStoredManifests(ctx, path, mark.unfoldOwn(fold.unfold(stored), own), base, own)
 			}
 			if expanded != nil {
-				next, ok = wfs.mergeOwnContent(expanded, base, unfoldedLocal, fold.unfold(sent), mark)
+				next, ok = wfs.mergeOwnContent(expanded, base, own, ownSent, mark)
 			}
 		}
 		if !ok || buffered && !mergeKeepsBuffered(next, unfoldedLocal) {
@@ -1063,9 +1076,10 @@ func (wfs *WFS) createAgain(ctx context.Context, fh *FileHandle, request *filer_
 // see withEmptying.
 //
 // The handle may have more opens than the one that made it. They were admitted by the
-// owner and the mode of the file made here, so the other one must have the same. If any
-// of them is O_APPEND, it must be empty as well: the kernel has that one write at the end
-// that it knows, which is that of the file made here. See joinCreatedFile for the others.
+// owner and the mode of the file made here, so the other one must have the same, and no
+// access ACL. If any of them is O_APPEND, it must be empty as well: the kernel has that one
+// write at the end that it knows, which is that of the file made here. See joinCreatedFile
+// for the others.
 func (wfs *WFS) openStored(ctx context.Context, fh *FileHandle, request *filer_pb.CreateEntryRequest) (*filer_pb.Entry, *filer_pb.CreateEntryResponse) {
 	emptying, _ := ctx.Value(emptyingKey{}).(bool)
 	if fh.createFlags&syscall.O_EXCL != 0 || fh.createFlags&syscall.O_TRUNC != 0 && !emptying || wfs.option.WritebackCache {
@@ -1079,7 +1093,7 @@ func (wfs *WFS) openStored(ctx context.Context, fh *FileHandle, request *filer_p
 	if err != nil || stored.IsDirectory || len(stored.HardLinkId) > 0 || stored.RemoteEntry != nil || stored.WormEnforcedAtTsNs != 0 || stored.SSEType() != filer_pb.SSEType_NONE {
 		return nil, nil
 	}
-	if a, b := stored.GetAttributes(), request.Entry.GetAttributes(); a == nil || a.Uid != b.GetUid() || a.Gid != b.GetGid() || a.FileMode != b.GetFileMode() {
+	if a, b := stored.GetAttributes(), request.Entry.GetAttributes(); a == nil || a.Uid != b.GetUid() || a.Gid != b.GetGid() || a.FileMode != b.GetFileMode() || stored.Extended[accessACLKey] != nil {
 		return nil, nil
 	}
 	if filer.FileSize(stored) > 0 && wfs.fhMap.hasAppendOpen(fh) {
@@ -1342,7 +1356,8 @@ func (wfs *WFS) expandStoredManifests(ctx context.Context, path util.FullPath, s
 // mergeOwnContent merges as mergeContentEntry does, onto stored without the
 // handle's own cut writes. Without ConcurrentWriteMerge a stored chunk change
 // that is neither base's nor the handle's is not merged: only attributes, and
-// the handle's own commits, are.
+// the handle's own commits, are. The result has the access ACL that goes with
+// its permission bits.
 func (wfs *WFS) mergeOwnContent(stored, base, local, sent *filer_pb.Entry, mark baseMark) (*filer_pb.Entry, bool) {
 	// The filer uncached the object the handle's chunks were laid over.
 	if stored.IsInRemoteOnly() && !base.IsInRemoteOnly() {
@@ -1356,7 +1371,17 @@ func (wfs *WFS) mergeOwnContent(stored, base, local, sent *filer_pb.Entry, mark 
 	if !ok {
 		return nil, false
 	}
-	return mergeContentEntry(stored, base, local, sent, mark.truncatedTo, mark.rewrote)
+	merged, ok := mergeContentEntry(stored, base, local, sent, mark.truncatedTo, mark.rewrote)
+	if ok {
+		was, mode := base.GetAttributes().GetFileMode(), local.GetAttributes().GetFileMode()
+		if mark.chmod {
+			merged.Attributes.FileMode = mode
+		} else if clearsSetID(was, mode) {
+			merged.Attributes.FileMode = stored.GetAttributes().GetFileMode() &^ (was &^ mode) // a peer's chmod stays
+		}
+		mergeAccessACL(merged, stored, base, local, mark)
+	}
+	return merged, ok
 }
 
 // orderedAsBaseCopy orders under the handle's writes a stored entry that

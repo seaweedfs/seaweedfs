@@ -141,7 +141,7 @@ func TestIcebergSessionNameIsBounded(t *testing.T) {
 // telling clients to use their own credentials.
 func TestVendTableCredentialsDisabledWithoutRole(t *testing.T) {
 	s3a := &S3ApiServer{}
-	credentials, err := s3a.VendTableCredentials(context.Background(), "admin", "warehouse", "ns/t", false, 0)
+	credentials, err := s3a.VendTableCredentials(forTable(context.Background()), "admin", "warehouse", "ns/t", false, 0)
 	if err != nil {
 		t.Fatalf("VendTableCredentials() error = %v, want nil", err)
 	}
@@ -154,7 +154,7 @@ func TestVendTableCredentialsNeedsSTS(t *testing.T) {
 	s3a := &S3ApiServer{}
 	s3a.SetIcebergCredentialRole("arn:aws:iam::role/IcebergTableAccess", 3600)
 
-	if _, err := s3a.VendTableCredentials(context.Background(), "admin", "warehouse", "ns/t", false, 0); err == nil {
+	if _, err := s3a.VendTableCredentials(forTable(context.Background()), "admin", "warehouse", "ns/t", false, 0); err == nil {
 		t.Error("VendTableCredentials() error = nil, want an error when STS is not configured")
 	}
 }
@@ -206,10 +206,10 @@ func TestTablePrefixSessionPolicyRestrictsListing(t *testing.T) {
 	}
 }
 
-// A location carrying a wildcard would widen the resource pattern to sibling
-// tables, so it is refused instead of vended.
+// A location carrying a wildcard or a policy variable would widen the resource
+// pattern to sibling tables, so it is refused instead of vended.
 func TestTablePrefixSessionPolicyRefusesWildcards(t *testing.T) {
-	for _, prefix := range []string{"analytics/*", "analytics/ev?nts", "*"} {
+	for _, prefix := range []string{"analytics/*", "analytics/ev?nts", "*", "analytics/events${jwt:prov_iss}", "analytics/${aws:username}", "${s3:prefix}"} {
 		if _, err := tablePrefixSessionPolicy("warehouse", prefix, false); err == nil {
 			t.Errorf("tablePrefixSessionPolicy(%q) error = nil, want a refusal", prefix)
 		}
@@ -217,6 +217,23 @@ func TestTablePrefixSessionPolicyRefusesWildcards(t *testing.T) {
 	if _, err := tablePrefixSessionPolicy("ware*house", "analytics/events", false); err == nil {
 		t.Error("a wildcard in the bucket name was accepted")
 	}
+	if _, err := tablePrefixSessionPolicy("warehouse", "analytics/us$events", false); err != nil {
+		t.Errorf("a $ that starts no variable was refused: %v", err)
+	}
+}
+
+// A location no policy can be limited to is no failure of the request: the
+// client keeps its own credentials.
+func TestVendTableCredentialsVendsNothingForAnUnscopableLocation(t *testing.T) {
+	s3a := vendingServer(t)
+	ctx := s3_constants.SetAccessKeyIdInContext(context.Background(), sharedKeyA)
+	ctx = s3_constants.SetStoredAccessKeyIdInContext(ctx, sharedKeyA, sharedSecretA)
+	for _, prefix := range []string{"ns/events${jwt:prov_iss}", "ns/*", ""} {
+		creds, err := s3a.VendTableCredentials(ctx, "shared-user", "warehouse", prefix, false, 0)
+		assert.NoError(t, err, "prefix %q", prefix)
+		assert.Nil(t, creds, "prefix %q", prefix)
+	}
+	assert.Equal(t, int64(3600), vendLifetime(t, s3a, 0), "control: an ordinary location is vended")
 }
 
 // vendLifetime vends with requestedSeconds and returns the session's lifetime
@@ -226,7 +243,7 @@ func vendLifetime(t *testing.T, s3a *S3ApiServer, requestedSeconds int64) int64 
 	t.Helper()
 	ctx := s3_constants.SetAccessKeyIdInContext(context.Background(), sharedKeyA)
 	ctx = s3_constants.SetStoredAccessKeyIdInContext(ctx, sharedKeyA, sharedSecretA)
-	creds, err := s3a.VendTableCredentials(ctx, "shared-user", "warehouse", "ns/t", false, requestedSeconds)
+	creds, err := s3a.VendTableCredentials(forTable(ctx), "shared-user", "warehouse", "ns/t", false, requestedSeconds)
 	require.NoError(t, err)
 	require.NotNil(t, creds)
 
@@ -319,7 +336,7 @@ func TestVendFloorDoesNotAdmitAConfiguredDurationBelow900(t *testing.T) {
 	s3a.SetIcebergCredentialMinDuration(60)
 	ctx := s3_constants.SetAccessKeyIdInContext(context.Background(), sharedKeyA)
 	ctx = s3_constants.SetStoredAccessKeyIdInContext(ctx, sharedKeyA, sharedSecretA)
-	_, err := s3a.VendTableCredentials(ctx, "shared-user", "warehouse", "ns/t", false, 0)
+	_, err := s3a.VendTableCredentials(forTable(ctx), "shared-user", "warehouse", "ns/t", false, 0)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "DurationSeconds must be between 900 and")
 	assert.Equal(t, int64(60), vendLifetime(t, s3a, 60), "control: a requested 60 s is shorter and admitted")

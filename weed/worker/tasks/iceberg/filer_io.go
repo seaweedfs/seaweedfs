@@ -16,7 +16,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/apache/iceberg-go/table"
 	"github.com/parquet-go/parquet-go"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -169,7 +168,7 @@ func loadCurrentMetadata(ctx context.Context, client filer_pb.SeaweedFilerClient
 
 // metadataFileMaxBytes bounds the chunked read a location-only record may
 // trigger: the location comes from the catalog record and can name any file
-// in the bucket, not only ones a commit wrote. Inline content is exempt —
+// of the table, not only ones a commit wrote. Inline content is exempt —
 // the REST load path accepts it unbounded and the lookup already holds it in
 // memory, so refusing it would only strand a table that loads fine.
 var metadataFileMaxBytes int64 = 64 << 20
@@ -204,7 +203,7 @@ func (s *tableState) loadMetadata(ctx context.Context, client filer_pb.SeaweedFi
 	if err != nil {
 		return fmt.Errorf("load metadata file %s: %w", s.MetadataLocation, err)
 	}
-	meta, err := table.ParseMetadataBytes(content)
+	meta, err := s3tables.ParseTableMetadata(content)
 	if err != nil {
 		return fmt.Errorf("parse iceberg metadata at %s: %w", s.MetadataLocation, err)
 	}
@@ -233,36 +232,55 @@ func isFilerNotFound(err error) bool {
 	return errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound
 }
 
-// resolveFilerPath returns the filer path that actually holds a referenced
-// file: the verbatim spelling first, then the percent-decoded one. Writers
-// may record a path with escaped segments while the S3 layer decoded the key
-// before storing the object.
-func resolveFilerPath(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, dataPath, icebergPath string) (string, error) {
-	_, fullPath, err := lookupResolvedEntry(ctx, client, bucketName, dataPath, icebergPath)
-	return fullPath, err
-}
+// errOutsideTable is the answer for a reference to a file that is not below
+// the table's directory.
+var errOutsideTable = errors.New("outside the table's directory")
 
 // lookupResolvedEntry returns the entry and filer path holding an
-// Iceberg-style reference under the verbatim-first rule.
+// Iceberg-style reference under the verbatim-first rule. Only files below
+// dataPath are looked up, whichever spelling names them: the references are
+// the table writer's, the read is the worker's.
 func lookupResolvedEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, dataPath, icebergPath string) (*filer_pb.Entry, string, error) {
 	fullPath, err := icebergFilerPath(bucketName, dataPath, icebergPath)
 	if err != nil {
 		return nil, "", err
 	}
-	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-		Directory: path.Dir(fullPath),
-		Name:      path.Base(fullPath),
-	})
-	if err == nil {
-		return resp.Entry, fullPath, nil
-	}
-	if !isFilerNotFound(err) {
-		return nil, "", err
+	if belowTable(bucketName, dataPath, fullPath) {
+		resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
+			Directory: path.Dir(fullPath),
+			Name:      path.Base(fullPath),
+		})
+		if lookupErr == nil {
+			return resp.Entry, fullPath, nil
+		}
+		if !isFilerNotFound(lookupErr) {
+			return nil, "", lookupErr
+		}
+		err = lookupErr
+	} else {
+		err = fmt.Errorf("%s: %w", icebergPath, errOutsideTable)
 	}
 	if decoded, decErr := url.PathUnescape(icebergPath); decErr == nil && decoded != icebergPath {
 		return lookupResolvedEntry(ctx, client, bucketName, dataPath, decoded)
 	}
 	return nil, "", err
+}
+
+func belowTable(bucketName, dataPath, filerPath string) bool {
+	return strings.HasPrefix(filerPath, path.Join(s3tables.TablesPath, bucketName, dataPath)+"/")
+}
+
+// outsideTable reports whether lookupResolvedEntry would refuse every spelling
+// of a reference.
+func outsideTable(bucketName, dataPath, icebergPath string) bool {
+	spellings := map[string]struct{}{}
+	addFilerPathSpellings(spellings, bucketName, dataPath, icebergPath)
+	for filerPath := range spellings {
+		if belowTable(bucketName, dataPath, filerPath) {
+			return false
+		}
+	}
+	return true
 }
 
 // addFilerPathSpellings records every filer path lookupResolvedEntry can
@@ -547,7 +565,7 @@ type saveOptions struct {
 }
 
 // saveFilerFile saves a file to the filer, inline when it is small and as
-// volume chunks when it is not.
+// volume chunks when it is not, under the bucket's default Object Lock retention.
 func saveFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, dir, fileName string, content []byte) error {
 	return saveFilerFileWith(ctx, client, dir, fileName, content, saveOptions{})
 }
@@ -561,6 +579,9 @@ func saveFilerFileWith(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 			FileMode: uint32(0644),
 			FileSize: uint64(len(content)),
 		},
+	}
+	if err := s3tables.ApplyDefaultRetention(ctx, client, dir, entry); err != nil {
+		return fmt.Errorf("create entry %s/%s: %w", dir, fileName, err)
 	}
 	if len(content) <= inlineContentLimit {
 		entry.Content = content

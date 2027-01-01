@@ -240,11 +240,24 @@ func (fs *FilerServer) ownedElsewhere(path util.FullPath) bool {
 // caller has authorized the entry and its chunks.
 func (fs *FilerServer) createEntryAtOwner(ctx context.Context, entry *filer.Entry, maxFilenameLength uint32) error {
 	return fs.atBucketOwner(ctx, entry.FullPath, func() error {
-		if err := fs.filer.CreateEntry(ctx, entry, nil, false, false, nil, false, maxFilenameLength); err != nil {
+		unlock, _, err := fs.lockEntryCreate(ctx, "CreateEntry", entry.FullPath)
+		if err != nil {
+			return err
+		}
+		unlockPath := sync.OnceFunc(unlock)
+		defer unlockPath()
+		if err := fs.keepStoredGatewayAttributes(ctx, entry); err != nil {
+			return err
+		}
+		if _, err := fs.createEntryOverLinkable(ctx, unlockPath, entry, nil, false, false, maxFilenameLength); err != nil {
 			return err
 		}
 		return fs.awaitCopied(ctx, entry.FullPath)
 	}, func(ctx context.Context, owner pb.ServerAddress) error {
+		// The owner does not know the scope of the token.
+		if err := fs.keepStoredGatewayAttributes(ctx, entry); err != nil {
+			return err
+		}
 		return fs.withBucketOwner(owner, func(client filer_pb.SeaweedFilerClient) error {
 			dir, _ := entry.DirAndName()
 			return filer_pb.CreateEntry(fs.peerContext(ctx), client, &filer_pb.CreateEntryRequest{Directory: dir, Entry: entry.ToProtoEntry()})

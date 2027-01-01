@@ -1,0 +1,384 @@
+name: "VFS Release"
+
+# Builds the packages and images of the kernel mount. A tag publishes them:
+#   git tag seaweed-vfs/v0.2.13 && git push origin seaweed-vfs/v0.2.13
+# The version comes from the tag. The slash matters: a tag without one starts
+# the release of the servers. Any other run only builds and checks.
+#
+# Secrets: GPG_SIGNING_KEY signs the packages, MODULE_SIGN_KEY (PEM) and
+# MODULE_SIGN_CERT (base64 of the DER) sign the precompiled modules.
+on:
+  push:
+    tags:
+      - 'seaweed-vfs/v*'
+  pull_request:
+    branches: [ master ]
+    paths:
+      - 'seaweed-vfs/packaging/**'
+      - 'seaweed-vfs/kernel/Makefile'
+      - 'seaweed-vfs/kernel/dkms.conf'
+      - '.github/workflows/seaweed-vfs-release.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/seaweedfs/seaweedfs-vfs
+  NFPM: github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.47.0
+
+jobs:
+  source:
+    name: Module source package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - name: Check the version and the signing keys
+        id: version
+        env:
+          HAS_KEYS: ${{ secrets.GPG_SIGNING_KEY != '' && secrets.MODULE_SIGN_KEY != '' && secrets.MODULE_SIGN_CERT != '' }}
+        run: |
+          publish=false
+          version=
+          if [[ "$GITHUB_REF" == refs/tags/seaweed-vfs/v* ]]; then
+            publish=true
+            version="${GITHUB_REF#refs/tags/seaweed-vfs/v}"
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::the tag is not seaweed-vfs/vX.Y.Z"; exit 1; }
+            [ "$HAS_KEYS" = true ] || { echo "::error::GPG_SIGNING_KEY, MODULE_SIGN_KEY or MODULE_SIGN_CERT is not set"; exit 1; }
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set the version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          [ -z "$VERSION" ] || seaweed-vfs/packaging/set-version.sh "$VERSION"
+          bash seaweed-vfs/tests/check_pkg_versions.sh
+
+      - name: Build the packages
+        working-directory: seaweed-vfs/packaging/nfpm
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist"
+          for p in deb rpm; do go run "$NFPM" pkg -f seaweedfs-vfs-dkms.yaml -p "$p" -t "$RUNNER_TEMP/dist/"; done
+
+      - name: Upload the packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: vfs-dist-dkms
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+
+  # Compile what an admin's machine gets from the package, before it is published.
+  verify:
+    name: "Compile the package: ${{ matrix.label }}"
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    continue-on-error: ${{ matrix.optional || false }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "Debian 13"
+            image: debian:trixie
+            pkg: deb
+            install: apt-get update && apt-get install -y build-essential linux-headers-amd64
+            kdir: /usr/src/linux-headers-*-amd64
+          - label: "Debian sid"
+            image: debian:sid
+            pkg: deb
+            install: apt-get update && apt-get install -y build-essential linux-headers-amd64
+            kdir: /usr/src/linux-headers-*-amd64
+          - label: "Fedora rawhide"
+            image: fedora:rawhide
+            pkg: rpm
+            install: dnf install -y gcc make kernel-devel cpio rpm
+            kdir: /usr/src/kernels/*
+            optional: true
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download the packages
+        uses: actions/download-artifact@v8
+        with:
+          name: vfs-dist-dkms
+          path: dist
+
+      - name: Compile in ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD":/work:ro ${{ matrix.image }} bash -euxc '
+            ${{ matrix.install }}
+            KDIR=$(ls -d ${{ matrix.kdir }} | grep -vi common | sort -V | tail -1)
+            bash /work/seaweed-vfs/tests/dkms_pkg_build.sh /work/dist/*.${{ matrix.pkg }} "$KDIR"
+          '
+
+  daemon:
+    name: "Daemon package: ${{ matrix.arch }}"
+    needs: source
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set the version
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          [ -z "$VERSION" ] || seaweed-vfs/packaging/set-version.sh "$VERSION"
+          sed -i "s/^arch: .*/arch: ${{ matrix.arch }}/" seaweed-vfs/packaging/nfpm/seaweedfs-vfs.yaml
+          grep -qx "arch: ${{ matrix.arch }}" seaweed-vfs/packaging/nfpm/seaweedfs-vfs.yaml
+
+      # Debian 12, so that the daemon runs with the glibc of every supported system.
+      - name: Build the daemon
+        run: |
+          docker run --rm -v "$PWD":/work -w /work/seaweed-vfs rust:1-bookworm bash -euxc '
+            apt-get update && apt-get install -y --no-install-recommends protobuf-compiler
+            cargo build --release --locked -p sw-kd
+          '
+          seaweed-vfs/target/release/sw-kd --help > /dev/null
+
+      - name: Build the packages
+        working-directory: seaweed-vfs/packaging/nfpm
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist"
+          for p in deb rpm; do go run "$NFPM" pkg -f seaweedfs-vfs.yaml -p "$p" -t "$RUNNER_TEMP/dist/"; done
+
+      - name: Upload the packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: vfs-dist-daemon-${{ matrix.arch }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+
+  # A module for one exact kernel, for machines without a compiler.
+  kmod:
+    name: "Precompiled module: ${{ matrix.label }}"
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    continue-on-error: ${{ matrix.optional || false }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: debian-trixie
+            image: debian:trixie
+            install: apt-get update && apt-get install -y build-essential kmod linux-headers-amd64
+            kdir: /usr/src/linux-headers-*-amd64
+          - label: debian-trixie-cloud
+            image: debian:trixie
+            install: apt-get update && apt-get install -y build-essential kmod linux-headers-cloud-amd64
+            kdir: /usr/src/linux-headers-*-cloud-amd64
+          - label: rhel10
+            image: almalinux:10
+            install: dnf install -y gcc make kmod kernel-devel
+            kdir: /usr/src/kernels/*
+            optional: true   # RHEL changes its kernel within a release
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set the version
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: '[ -z "$VERSION" ] || seaweed-vfs/packaging/set-version.sh "$VERSION"'
+
+      - name: Build in ${{ matrix.image }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          docker run --rm -v "$PWD/seaweed-vfs/kernel":/src -v "$RUNNER_TEMP/out":/out -w /src ${{ matrix.image }} bash -euxc '
+            ${{ matrix.install }}
+            KDIR=$(ls -d ${{ matrix.kdir }} | grep -vi common | sort -V | tail -1)
+            make KDIR="$KDIR"
+            cp seaweedvfs.ko /out/
+            cp "$KDIR/include/config/kernel.release" /out/KVER
+            # the program that signs a module for this kernel
+            cp "$KDIR/scripts/sign-file" /out/
+          '
+
+      # Apart from the build, so that no package or make rule sees the key.
+      - name: Sign the module
+        if: needs.source.outputs.publish == 'true'
+        env:
+          KEY: ${{ secrets.MODULE_SIGN_KEY }}
+          CERT: ${{ secrets.MODULE_SIGN_CERT }}
+        run: |
+          keys=$(mktemp -d)
+          trap 'rm -rf "$keys"' EXIT
+          printf '%s' "$KEY" > "$keys/key.pem"
+          printf '%s' "$CERT" | base64 -d > "$keys/cert.der"
+          docker run --rm --network none -v "$RUNNER_TEMP/out":/out -v "$keys":/keys:ro ${{ matrix.image }} \
+            /out/sign-file sha256 /keys/key.pem /keys/cert.der /out/seaweedvfs.ko
+          tail -c 28 "$RUNNER_TEMP/out/seaweedvfs.ko" | grep -q 'Module signature appended'
+
+      - name: Build the packages
+        working-directory: seaweed-vfs/packaging/nfpm
+        run: |
+          KVER=$(cat "$RUNNER_TEMP/out/KVER")
+          VERSION=$(sed -n 's/.*SEAWEEDVFS_VERSION "\(.*\)".*/\1/p' ../../kernel/seaweedvfs.c)
+          # nfpm does not expand variables in the source of a file
+          sed -e "s|{{ .Env.KVER }}|$KVER|g" -e "s|{{ .Env.KMOD_ARCH }}|amd64|g" \
+              -e "s|{{ .Env.KMOD_VERSION }}|$VERSION|g" -e "s|{{ .Env.KO_PATH }}|$RUNNER_TEMP/out/seaweedvfs.ko|g" \
+              seaweedfs-vfs-kmod.yaml > rendered.yaml
+          mkdir -p "$RUNNER_TEMP/dist"
+          for p in deb rpm; do go run "$NFPM" pkg -f rendered.yaml -p "$p" -t "$RUNNER_TEMP/dist/"; done
+
+      - name: Upload the packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: vfs-dist-kmod-${{ matrix.label }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+
+      - name: Upload the module for the images
+        uses: actions/upload-artifact@v7
+        with:
+          name: vfs-ko-${{ matrix.label }}
+          path: |
+            ${{ runner.temp }}/out/seaweedvfs.ko
+            ${{ runner.temp }}/out/KVER
+          if-no-files-found: error
+
+  images:
+    name: Node images
+    needs: [ source, verify, daemon, kmod ]
+    if: needs.source.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ secrets.GHCR_USERNAME }}
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      - name: Build and push the image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: seaweed-vfs/packaging/k8s/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}
+
+      - name: Download the modules
+        uses: actions/download-artifact@v8
+        with:
+          pattern: vfs-ko-*
+          path: ${{ runner.temp }}/ko
+
+      # For nodes that cannot install the module: entrypoint.sh loads the one in the image.
+      - name: Build and push an image for each precompiled module
+        run: |
+          for d in "$RUNNER_TEMP"/ko/*/; do
+            # an image tag has no "+", which the names of Debian's kernels do
+            tag="$IMAGE:$VERSION-k$(tr -d '\n' < "$d/KVER" | tr -c 'A-Za-z0-9.-' '-')"
+            printf 'FROM %s\nCOPY seaweedvfs.ko /opt/seaweedvfs/\n' "$IMAGE:$VERSION" > "$d/Dockerfile"
+            docker build --platform linux/amd64 -t "$tag" "$d"
+            docker push "$tag"
+          done
+
+  publish:
+    name: Sign and publish
+    needs: [ source, verify, daemon, kmod, images ]
+    if: needs.source.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - name: Download the packages
+        uses: actions/download-artifact@v8
+        with:
+          pattern: vfs-dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Sign the packages
+        env:
+          GPG_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y rpm
+          GNUPGHOME=$(mktemp -d); export GNUPGHOME
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          printf '%s' "$GPG_KEY" | gpg --batch --import
+          id=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/{print $10; exit}')
+          [ -n "$id" ]
+          cd dist
+          for f in *.rpm; do rpmsign --define "__gpg $(command -v gpg)" --define "_gpg_name $id" --addsign "$f" < /dev/null; done
+          for f in *.deb *.rpm; do
+            gpg --batch --armor --detach-sign -u "$id" -o "$f.asc" "$f"
+            md5sum "$f" > "$f.md5"
+          done
+          gpg --armor --export "$id" > seaweedfs-pubkey.asc
+          for f in *.rpm; do rpm -qp --qf '%{NAME} %{RSAHEADER:pgpsig}\n' "$f" | tee /dev/stderr | grep -q 'Key ID'; done
+          for f in *.asc; do [ "$f" = seaweedfs-pubkey.asc ] || gpg --verify "$f" "${f%.asc}"; done
+          sha256sum *.deb *.rpm > SHA256SUMS
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cat > notes.md <<'N'
+          Packages and images of the SeaweedFS kernel mount (`mount -t seaweedvfs`).
+
+          **The filers must run 4.60 or later. Upgrade them first: the daemon refuses older ones.**
+
+          Install or upgrade:
+          ```
+          curl -fsSL https://raw.githubusercontent.com/seaweedfs/seaweedfs/master/seaweed-vfs/packaging/install.sh | sudo bash
+          ```
+          N
+          # a release made together with the tag, or by an earlier attempt, gets the files
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --draft=false --latest=false
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --latest=false \
+              --title "SeaweedFS kernel mount $VERSION" --notes-file notes.md
+          fi

@@ -1,6 +1,9 @@
 package storage
 
 import (
+	"context"
+	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -67,5 +70,43 @@ func TestChunkPeriodicCut_SkipsANewerCutWithAnOlderStamp(t *testing.T) {
 	}
 	if f.stats().cas != casBefore {
 		t.Fatal("the stale periodic decision published")
+	}
+}
+
+// The timer's cut runs through CutUnlessCutSince. A stop preempts it there
+// too, and then takes its own cut at once, which uploads every chunk again.
+func TestChunkPeriodicCut_IsPreemptedByAStop(t *testing.T) {
+	s, _ := newChunkTestStore(t)
+	f := newFakeChunkRemote()
+	f.putGate = make(chan struct{})
+	answerPuts := sync.OnceFunc(func() { close(f.putGate) })
+	defer answerPuts()
+	layer := mustAttach(t, s, f, ctConfig(1))
+	w := newWriteLog()
+	w.write(t, s, 2, 0x22)
+	w.write(t, s, ctChunkBlocks+2, 0x33)
+	timer := make(chan error, 1)
+	go func() {
+		_, _, err := layer.(ChunkPeriodicCutter).CutUnlessCutSince(WithScheduledCut(ctTimeout(t)), layer.Stats().CutSeq)
+		timer <- err
+	}()
+	select {
+	case f.putGate <- struct{}{}: // the timer's cut has the capture lock, and one of its two uploads ends
+	case err := <-timer:
+		t.Fatalf("the timer's cut ended before an upload: %v", err)
+	}
+	if !PreemptScheduledCapture(layer) {
+		t.Fatal("the timer's cut was not preempted")
+	}
+	if err := <-timer; !errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the preempted cut: %v, want canceled before its deadline", err)
+	}
+	answerPuts()
+	r, err := layer.Cut(ctTimeout(t))
+	if err != nil || r.Noop {
+		t.Fatalf("the stop's own cut: noop=%v err=%v; want a cut", r.Noop, err)
+	}
+	if r.Stats.UploadedChunks != 2 {
+		t.Fatalf("the stop's own cut uploaded %d chunks, want both", r.Stats.UploadedChunks)
 	}
 }

@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
@@ -52,6 +54,15 @@ type verifyTestInnerClient struct {
 
 func (c *verifyTestInnerClient) ListEntries(_ context.Context, in *filer_pb.ListEntriesRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[filer_pb.ListEntriesResponse], error) {
 	return &verifyTestStream{entries: c.entriesByDir[in.Directory], recvErr: c.recvErr}, nil
+}
+
+func (c *verifyTestInnerClient) LookupDirectoryEntry(_ context.Context, in *filer_pb.LookupDirectoryEntryRequest, _ ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	for _, entry := range c.entriesByDir[in.Directory] {
+		if entry.Name == in.Name {
+			return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
+		}
+	}
+	return nil, filer_pb.ErrNotFound
 }
 
 // verifyTestFilerClient implements filer_pb.FilerClient and tracks concurrent
@@ -965,5 +976,296 @@ func TestVerifySyncListErrorNoBogusDiffs(t *testing.T) {
 	}
 	if got := result.fileCount.Load(); got != 0 {
 		t.Errorf("fileCount = %d, want 0 (merge must not run on failed listing)", got)
+	}
+}
+
+// TestVerifySyncLatestVersionMismatch confirms that a .versions directory whose
+// latest-version pointer differs is reported even though every version file
+// matches, and that a pointer to a version written after the cutoff is skipped.
+func TestVerifySyncLatestVersionMismatch(t *testing.T) {
+	cutoff := time.Unix(1000, 0)
+
+	// versionsDir is an old .versions directory pointing at version latest,
+	// whose cached mtime is latestMtime.
+	versionsDir := func(latest string, latestMtime int64) *filer_pb.Entry {
+		e := verifyDirEntry("doc.txt" + s3_constants.VersionsFolder)
+		e.Attributes = &filer_pb.FuseAttributes{Mtime: 500}
+		e.Extended = map[string][]byte{
+			s3_constants.ExtLatestVersionIdKey:       []byte(latest),
+			s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + latest),
+			s3_constants.ExtLatestVersionMtimeKey:    []byte(strconv.FormatInt(latestMtime, 10)),
+		}
+		return e
+	}
+	versionFile := func(name string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{FileSize: 10, Mtime: 500}}
+	}
+	run := func(t *testing.T, dirA, dirB *filer_pb.Entry, cutoff time.Time) (*VerifyResult, string) {
+		children := []*filer_pb.Entry{versionFile("v_1"), versionFile("v_2")}
+		clientA := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{
+			"/": {dirA}, "/doc.txt.versions": children,
+		}}
+		clientB := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{
+			"/": {dirB}, "/doc.txt.versions": children,
+		}}
+		result := &VerifyResult{jsonOutput: true}
+		sem := make(chan struct{}, verifySyncConcurrency)
+		out := captureStdout(t, func() {
+			if err := compareDirectory(context.Background(), clientA, clientB,
+				"/", "/", true, cutoff, sem, result); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+		return result, out
+	}
+
+	t.Run("older pointer on B is reported", func(t *testing.T) {
+		result, out := run(t, versionsDir("2", 600), versionsDir("1", 400), cutoff)
+		if got := result.latestVersion.Load(); got != 1 {
+			t.Errorf("latestVersion = %d, want 1", got)
+		}
+		if got := result.missingCount.Load() + result.sizeMismatch.Load() + result.etagMismatch.Load(); got != 0 {
+			t.Errorf("file diffs = %d, want 0 (every version file matches)", got)
+		}
+		if !strings.Contains(out, `"type":"LATEST_VERSION_MISMATCH"`) || !strings.Contains(out, `"latestVersion":"2"`) {
+			t.Errorf("JSON output missing the LATEST_VERSION_MISMATCH record; got %q", out)
+		}
+	})
+
+	t.Run("equal pointer is not reported", func(t *testing.T) {
+		result, _ := run(t, versionsDir("2", 600), versionsDir("2", 600), cutoff)
+		if got := result.latestVersion.Load(); got != 0 {
+			t.Errorf("latestVersion = %d, want 0", got)
+		}
+	})
+
+	t.Run("pointer to a version after the cutoff is skipped", func(t *testing.T) {
+		result, _ := run(t, versionsDir("2", 2000), versionsDir("1", 400), cutoff)
+		if got := result.latestVersion.Load(); got != 0 {
+			t.Errorf("latestVersion = %d, want 0 (pointer moved after the cutoff)", got)
+		}
+		if got := result.skippedRecent.Load(); got != 1 {
+			t.Errorf("skippedRecent = %d, want 1", got)
+		}
+	})
+}
+
+// TestVerifySyncRetentionWeakerOnB confirms that an object whose object lock
+// retention on B protects less than the running one on A is reported, and
+// that a stronger retention on B, which filer.sync keeps on purpose, is not.
+func TestVerifySyncRetentionWeakerOnB(t *testing.T) {
+	now := time.Now()
+	soon, later, past := now.Add(30*24*time.Hour), now.Add(60*24*time.Hour), now.Add(-24*time.Hour)
+
+	retained := func(mode string, until time.Time) *filer_pb.Entry {
+		e := verifyFileEntry("obj", 10)
+		e.Extended = map[string][]byte{
+			s3_constants.ExtObjectLockModeKey:     []byte(mode),
+			s3_constants.ExtRetentionUntilDateKey: []byte(strconv.FormatInt(until.Unix(), 10)),
+		}
+		return e
+	}
+	const gov, comp = s3_constants.RetentionModeGovernance, s3_constants.RetentionModeCompliance
+
+	for _, tc := range []struct {
+		name string
+		a, b *filer_pb.Entry
+		want int64
+	}{
+		{"B without retention", retained(comp, soon), verifyFileEntry("obj", 10), 1},
+		{"B ends earlier", retained(gov, later), retained(gov, soon), 1},
+		{"B has the weaker mode", retained(comp, soon), retained(gov, later), 1},
+		{"same retention", retained(comp, soon), retained(comp, soon), 0},
+		{"B stronger", retained(gov, soon), retained(comp, later), 0},
+		{"A's retention has expired", retained(comp, past), verifyFileEntry("obj", 10), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientA := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{"/root": {tc.a}}}
+			clientB := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{"/root": {tc.b}}}
+			result := &VerifyResult{}
+			sem := make(chan struct{}, verifySyncConcurrency)
+			if err := compareDirectory(context.Background(), clientA, clientB,
+				"/root", "/root", true, time.Time{}, sem, result); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := result.retention.Load(); got != tc.want {
+				t.Errorf("retention = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestVerifySyncMetadataChangeAfterCutoff confirms that a pointer or a
+// retention changed after the cutoff is skipped, although the change moves no
+// mtime past it: the entry's commit stamp tells.
+func TestVerifySyncMetadataChangeAfterCutoff(t *testing.T) {
+	cutoff := time.Now().Add(-time.Hour)
+	before, after := cutoff.Add(-time.Hour), cutoff.Add(time.Minute)
+
+	entry := func(name string, isDirectory bool, storedAt time.Time, extended map[string]string) *filer_pb.Entry {
+		e := &filer_pb.Entry{
+			Name:        name,
+			IsDirectory: isDirectory,
+			Attributes:  &filer_pb.FuseAttributes{Mtime: before.Unix()},
+			CommitTsNs:  storedAt.UnixNano(),
+			Extended:    map[string][]byte{},
+		}
+		for k, v := range extended {
+			e.Extended[k] = []byte(v)
+		}
+		return e
+	}
+	pointer := func(id string) map[string]string {
+		return map[string]string{
+			s3_constants.ExtLatestVersionIdKey:       id,
+			s3_constants.ExtLatestVersionFileNameKey: "v_" + id,
+			s3_constants.ExtLatestVersionMtimeKey:    strconv.FormatInt(before.Unix(), 10),
+		}
+	}
+	nullIsLatest := map[string]string{s3_constants.ExtNullVersionIsLatestKey: "true"}
+	retention := map[string]string{
+		s3_constants.ExtObjectLockModeKey:     s3_constants.RetentionModeCompliance,
+		s3_constants.ExtRetentionUntilDateKey: strconv.FormatInt(time.Now().Add(24*time.Hour).Unix(), 10),
+	}
+
+	for _, tc := range []struct {
+		name  string
+		isDir bool
+		a, b  map[string]string
+	}{
+		{"doc.versions", true, nullIsLatest, pointer("1")}, // a PUT with versioning suspended
+		{"doc.versions", true, pointer("1"), pointer("2")}, // a delete of the latest version
+		{"obj", false, retention, nil},
+	} {
+		for _, storedAt := range []time.Time{before, after} {
+			clientA := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{"/": {entry(tc.name, tc.isDir, storedAt, tc.a)}}}
+			clientB := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{"/": {entry(tc.name, tc.isDir, before, tc.b)}}}
+			result := &VerifyResult{}
+			if err := compareDirectory(context.Background(), clientA, clientB,
+				"/", "/", true, cutoff, make(chan struct{}, verifySyncConcurrency), result); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			wantReported, wantSkipped := int64(1), int64(0)
+			if storedAt == after {
+				wantReported, wantSkipped = 0, 1
+			}
+			reported := result.latestVersion.Load() + result.retention.Load()
+			if skipped := result.skippedRecent.Load(); reported != wantReported || skipped != wantSkipped {
+				t.Errorf("%s %v, stored after the cutoff %v: reported %d, skipped %d, want %d, %d",
+					tc.name, tc.a, storedAt == after, reported, skipped, wantReported, wantSkipped)
+			}
+		}
+	}
+}
+
+// TestVerifySyncLegalHoldMissingOnB confirms that a legal hold on A only is
+// reported, and one on B only, which filer.sync keeps on purpose, is not.
+func TestVerifySyncLegalHoldMissingOnB(t *testing.T) {
+	held := func(status string) *filer_pb.Entry {
+		e := verifyFileEntry("obj", 10)
+		if status != "" {
+			e.Extended = map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(status)}
+		}
+		return e
+	}
+	const on, off = s3_constants.LegalHoldOn, s3_constants.LegalHoldOff
+	for _, tc := range []struct {
+		a, b string
+		want int64
+	}{{on, "", 1}, {on, off, 1}, {on, on, 0}, {off, on, 0}, {off, "", 0}} {
+		clientA := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{"/": {held(tc.a)}}}
+		clientB := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{"/": {held(tc.b)}}}
+		result := &VerifyResult{jsonOutput: true}
+		out := captureStdout(t, func() {
+			if err := compareDirectory(context.Background(), clientA, clientB,
+				"/", "/", true, time.Time{}, make(chan struct{}, verifySyncConcurrency), result); err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+		})
+		if got := result.legalHold.Load(); got != tc.want {
+			t.Errorf("A %q, B %q: legalHold = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+		if got := strings.Contains(out, `"type":"LEGAL_HOLD_MISMATCH"`); got != (tc.want > 0) {
+			t.Errorf("A %q, B %q: output %q", tc.a, tc.b, out)
+		}
+	}
+}
+
+// TestVerifySyncDirectoryObjectLock confirms that the lock of a "dir/" object,
+// which the S3 API stores as a directory, is compared, and its children too.
+func TestVerifySyncDirectoryObjectLock(t *testing.T) {
+	locked := verifyDirEntry("dir")
+	locked.Extended = map[string][]byte{
+		s3_constants.ExtLegalHoldKey:          []byte(s3_constants.LegalHoldOn),
+		s3_constants.ExtObjectLockModeKey:     []byte(s3_constants.RetentionModeGovernance),
+		s3_constants.ExtRetentionUntilDateKey: []byte(strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)),
+	}
+	clientA := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{
+		"/": {locked}, "/dir": {verifyFileEntry("child", 10)},
+	}}
+	clientB := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{"/": {verifyDirEntry("dir")}}}
+	result := &VerifyResult{}
+	if err := compareDirectory(context.Background(), clientA, clientB,
+		"/", "/", true, time.Time{}, make(chan struct{}, verifySyncConcurrency), result); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.retention.Load() != 1 || result.legalHold.Load() != 1 || result.missingCount.Load() != 1 {
+		t.Errorf("retention %d, legalHold %d, missing %d, want 1 each",
+			result.retention.Load(), result.legalHold.Load(), result.missingCount.Load())
+	}
+}
+
+// TestVerifySyncSelectedDirectories confirms that the directories named by
+// -a.path and -b.path are compared themselves.
+func TestVerifySyncSelectedDirectories(t *testing.T) {
+	client := func(bucket, latest string) *verifyTestFilerClient {
+		e := verifyDirEntry("doc" + s3_constants.VersionsFolder)
+		e.Extended = map[string][]byte{s3_constants.ExtLatestVersionIdKey: []byte(latest)}
+		return &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{"/buckets/" + bucket: {e}}}
+	}
+	for _, tc := range []struct {
+		aPath, bPath string
+		latestOnB    string
+		want         int64
+	}{
+		{"/buckets/a/doc.versions", "/buckets/b/doc.versions", "1", 1},
+		{"/buckets/a/doc.versions/", "/buckets/b/doc.versions/", "1", 1},
+		{"/buckets/a/doc.versions", "/buckets/b/doc.versions", "2", 0},
+		{"/buckets/a/doc.versions", "/buckets/b/absent.versions", "1", 0},
+		{"/", "/", "1", 0},
+	} {
+		result := &VerifyResult{}
+		if err := compareSelectedDirectories(context.Background(), client("a", "2"), client("b", tc.latestOnB),
+			tc.aPath, tc.bPath, time.Time{}, result); err != nil {
+			t.Fatalf("%s, %s: %v", tc.aPath, tc.bPath, err)
+		}
+		if got := result.latestVersion.Load(); got != tc.want {
+			t.Errorf("%s, %s, B at %s: latestVersion = %d, want %d", tc.aPath, tc.bPath, tc.latestOnB, got, tc.want)
+		}
+	}
+}
+
+// TestLatestVersionName confirms that pointers which differ in any attribute
+// never read the same in the report.
+func TestLatestVersionName(t *testing.T) {
+	for _, tc := range []struct{ id, file, null, want string }{
+		{"1", "v_1", "", "1"},
+		{"", "", "true", "null"},
+		{"null", "v_null", "", "null delete marker"},
+		{"null", "v_null", "true", "null delete marker, null version marked latest"},
+		{"", "", "", "none"},
+		{"1", "v_2", "", "1, file v_2"},
+		{"1", "", "", "1, no file name"},
+		{"1", "v_1", "true", "1, null version marked latest"},
+		{"", "v_1", "", "none, file v_1"},
+	} {
+		entry := &filer_pb.Entry{Extended: map[string][]byte{
+			s3_constants.ExtLatestVersionIdKey:       []byte(tc.id),
+			s3_constants.ExtLatestVersionFileNameKey: []byte(tc.file),
+			s3_constants.ExtNullVersionIsLatestKey:   []byte(tc.null),
+		}}
+		if got := latestVersionName(entry); got != tc.want {
+			t.Errorf("id %q, file %q, null %q: %q, want %q", tc.id, tc.file, tc.null, got, tc.want)
+		}
 	}
 }
