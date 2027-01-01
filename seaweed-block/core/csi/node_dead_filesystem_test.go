@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -33,6 +34,7 @@ func TestAFilesystemThatHasShutDownIsUnmountedAndNotPublished(t *testing.T) {
 	ns.mountUtil = shutDownMounts{mm}
 	staging, pod, nextPod := t.TempDir(), filepath.Join(t.TempDir(), "mount"), filepath.Join(t.TempDir(), "mount")
 	mm.mounted[staging], mm.mounted[pod] = true, true
+	mm.mountedTargets = map[string][2]string{staging: {transportISCSI, "iqn.2026-05.example.v3:v1"}}
 
 	if _, err := ns.NodeUnpublishVolume(ctx, &csipb.NodeUnpublishVolumeRequest{VolumeId: "v1", TargetPath: pod}); err != nil {
 		t.Errorf("the pod cannot end: %v", err)
@@ -52,7 +54,33 @@ func TestAFilesystemThatHasShutDownIsUnmountedAndNotPublished(t *testing.T) {
 	if _, err := ns.NodeUnpublishVolume(ctx, &csipb.NodeUnpublishVolumeRequest{VolumeId: "v1", TargetPath: pod}); status.Code(err) != codes.Internal {
 		t.Errorf("unpublish that cannot tell what is mounted: %v, want Internal", err)
 	}
-	if want := []string{"unmount:" + pod, "unmount:" + staging}; !slices.Equal(mm.calls, want) {
+	if want := []string{"unmount:" + pod, "mountedtarget:" + staging, "unmount:" + staging}; !slices.Equal(mm.calls, want) {
 		t.Errorf("mount calls: %v, want %v", mm.calls, want)
+	}
+}
+
+// An unstage of the volume drops its session, which a mount at another staging
+// path may use. So a stage over a filesystem that has shut down is final when
+// that filesystem is another volume's, or may be.
+func TestAStageOverADeadFilesystemThatMayBeAnothersIsFinal(t *testing.T) {
+	for name, targets := range map[string][2]string{
+		"another volume's": {transportISCSI, "iqn.2026-05.example.v3:v2"},
+		"unknown":          {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mm, staging := newMockMountUtil(), t.TempDir()
+			mm.mounted[staging] = true
+			if targets[0] != "" {
+				mm.mountedTargets = map[string][2]string{staging: targets}
+			}
+			ns := newTestNode(newMockISCSIUtil(), mm)
+			ns.mountUtil = shutDownMounts{mm}
+			for range 2 {
+				_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability()})
+				if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), syscall.EIO.Error()) {
+					t.Fatalf("stage: %v, want FailedPrecondition with the mount's error", err)
+				}
+			}
+		})
 	}
 }

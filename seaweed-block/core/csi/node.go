@@ -251,18 +251,26 @@ func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVo
 }
 
 // stageVolume sets admitted once an unstage at stagingPath can drop no mount,
-// session or path of another: the staging is mounted, the node had no session
-// or path before this stage, or the device of the one it had is mounted
+// session or path of another: the volume is mounted there, the node had no
+// session or path before this stage, or the device of the one it had is mounted
 // nowhere. It clears it when it finds another's. The caller holds the volume's
 // operation lock.
 func (s *NodeServer) stageVolume(ctx context.Context, req *csipb.NodeStageVolumeRequest, volumeID, stagingPath string, admitted *bool) (*csipb.NodeStageVolumeResponse, error) {
 	mounted, err := s.mountUtil.IsMounted(ctx, stagingPath)
-	*admitted = *admitted || mounted
 	if err != nil {
+		if mounted && !*admitted {
+			_, _, identityErr := s.mountedIdentity(ctx, volumeID, stagingPath, req.GetVolumeContext(), req.GetPublishContext())
+			if status.Code(identityErr) == codes.FailedPrecondition {
+				return nil, status.Errorf(codes.FailedPrecondition, "check mount: %v; %s", err, status.Convert(identityErr).Message())
+			}
+			*admitted = true
+		}
 		return nil, status.Errorf(codes.Internal, "check mount: %v", err)
 	}
 	if mounted {
 		mountedTransport, _, err := s.mountedIdentity(ctx, volumeID, stagingPath, req.GetVolumeContext(), req.GetPublishContext())
+		// Its other errors come after the proof that the mount is the volume's.
+		*admitted = *admitted || status.Code(err) != codes.FailedPrecondition
 		if err != nil {
 			return nil, err
 		}

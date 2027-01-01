@@ -103,6 +103,29 @@ func TestMountedTargetReadsTheKernelFacts(t *testing.T) {
 	}
 }
 
+// A link to itself stands for the root of a filesystem that has shut down.
+func TestMountedTargetOfAFilesystemThatHasShutDown(t *testing.T) {
+	sys, staging := t.TempDir(), filepath.Join(t.TempDir(), "staging")
+	if err := os.Mkdir(staging, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mountinfo := writeMountinfo(t, staging, "8:16")
+	if err := os.Remove(staging); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(staging, staging); err != nil {
+		t.Fatal(err)
+	}
+	fakeSysfs(t, sys, map[string]string{
+		"devices/platform/host3/session1/iscsi_session/session1/targetname": iscsiIQN,
+		"devices/platform/host3/session1/target3:0:0/3:0:0:1/block/sdb/":    "/",
+		"dev/block/8:16": "->devices/platform/host3/session1/target3:0:0/3:0:0:1/block/sdb",
+	})
+	if transport, target, err := mountedTarget(mountinfo, sys, staging); err != nil || transport != transportISCSI || target != iscsiIQN {
+		t.Fatalf("got %s %q err=%v, want %s %q", transport, target, err, transportISCSI, iscsiIQN)
+	}
+}
+
 func TestMountedTargetRefusesWhatItCannotProve(t *testing.T) {
 	for name, tc := range map[string]struct {
 		sysfs   map[string]string
