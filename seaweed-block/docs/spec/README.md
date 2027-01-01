@@ -749,8 +749,9 @@ separate existing proof obligations.
 [CutTime r6](cuttime/CutTime.tla) adds completed per-object steps, immediate
 manual-cut busy refusal, and one admission POST followed by read-only status
 polls using the holder's in-memory cut ID. A restart loses that ID and answers
-unknown, and the next cut uploads again. Only the observed
-cut's sequence rises renew the CLI window; a selected deadline stays absolute.
+unknown. The next cut starts its upload steps over; only on a volume that is
+not object-named does it reuse a payload still in the store without sending it.
+Only the observed cut's sequence rises renew the CLI window; a selected deadline stays absolute.
 [Configurations](cuttime/cfg) and the [current verdicts](cuttime/verdicts.txt)
 summarize the exhaustive results, with no bound verdict: the model owner's for
 r6 (30/30) and r8c (46/46), and a run in this repository since

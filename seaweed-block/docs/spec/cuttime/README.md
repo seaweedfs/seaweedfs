@@ -5,10 +5,12 @@ and separates inherited recovery from the current invocation's result (OwnResult
 Its supplied exhaustive BFS verdicts were 46/46.
 
 Since r8c, `Preempt` and `Retry` follow `INV-CUT-STAGED-REUSE-001`: an attempt that
-ends without a pending proposal ends its session, and nothing it uploaded is reused.
+ends without a pending proposal ends its session, and none of its steps counts later.
 A detach that preempts a scheduled cut uploads its chunks again, and so does a retry
 after a stall, a cancellation or a restart (`NoReuseAcrossAttempts`; mutants
-`preempt_keeps_uploads`, `retry_keeps_progress`). Within an attempt a completed step
+`preempt_keeps_uploads`, `retry_keeps_progress`). These are steps, not bytes: on a
+volume that is not object-named, the repeated step reuses a payload still in the
+store without sending it (`EnsureObject`). Within an attempt a completed step
 is never lost (`ProgressKept`; mutant `timeout_loses_progress`).
 
 `verdicts.txt` is a run of all configurations of this version with TLC 2.19
