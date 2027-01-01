@@ -840,10 +840,8 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 			// That check was for no namespace; each one is decided as if it was named.
 			mayList := func(namespace *filer_pb.Entry) bool {
 				var nsMeta namespaceMetadata
-				if data, err := extendedAttr(namespace, ExtendedKeyMetadata); err == nil {
-					if err := json.Unmarshal(data, &nsMeta); err != nil {
-						return false
-					}
+				if data, err := extendedAttr(namespace, ExtendedKeyMetadata); err != nil || json.Unmarshal(data, &nsMeta) != nil {
+					return false
 				}
 				nsCtx := policyCtx
 				nsCtx.Namespace = namespace.Name
