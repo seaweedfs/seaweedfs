@@ -1,19 +1,133 @@
 package s3tables
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 
 	"github.com/apache/iceberg-go/table"
+	"github.com/apache/iceberg-go/view"
 )
+
+// iceberg-go reads, copies and writes a nested field once for every level
+// around it, and indexes it by the names of all fields around it. These bound
+// both by the size of the document; the allowances are for small documents.
+const (
+	nestedBytesAllowance  = 64 << 20
+	maxAverageNesting     = 16
+	fieldPathsAllowance   = 16 << 20
+	fieldPathBytesPerByte = 8
+)
+
+var ErrMetadataNesting = errors.New("fields are nested too deeply, or below names too long, for the size of the document")
+
+// CheckMetadataNesting refuses a JSON document with schemas that take far more
+// memory than the document itself. It reads the document once and leaves
+// malformed JSON to the decoder.
+func CheckMetadataNesting(data []byte) error {
+	type level struct {
+		name       int // bytes of this object's own "name"
+		valueNames bool
+		fields     int64 // named objects inside, and the bytes of their dotted names
+		pathBytes  int64
+	}
+	size := int64(len(data))
+	maxNested := nestedBytesAllowance + maxAverageNesting*size
+	maxPaths := fieldPathsAllowance + fieldPathBytesPerByte*size
+
+	levels := []level{{}}
+	var text []byte
+	var nested int64
+	from := 0
+	for i := 0; i < len(data); i++ {
+		top := &levels[len(levels)-1]
+		switch data[i] {
+		case '"':
+			start := i + 1
+			if i = endOfString(data, start); i < 0 {
+				return nil
+			}
+			text = data[start:i]
+			if top.valueNames {
+				top.name = max(top.name, len(text))
+			}
+		case ':':
+			// an escaped key may spell name as well
+			top.valueNames = bytes.EqualFold(text, []byte("name")) || bytes.IndexByte(text, '\\') >= 0
+		case ',':
+			top.valueNames = false
+		case '{', '[', '}', ']':
+			nested += int64(len(levels)-1) * int64(i-from)
+			from = i
+			if nested > maxNested {
+				return ErrMetadataNesting
+			}
+			if data[i] == '{' || data[i] == '[' {
+				levels = append(levels, level{})
+				continue
+			}
+			if len(levels) == 1 {
+				return nil
+			}
+			closed := *top
+			if closed.name > 0 {
+				closed.pathBytes += closed.fields*int64(closed.name+1) + int64(closed.name)
+				closed.fields++
+			}
+			levels = levels[:len(levels)-1]
+			parent := &levels[len(levels)-1]
+			parent.fields += closed.fields
+			if parent.pathBytes += closed.pathBytes; parent.pathBytes > maxPaths {
+				return ErrMetadataNesting
+			}
+		}
+	}
+	return nil
+}
+
+// endOfString returns the index of the quote that ends the string starting at
+// start, or -1.
+func endOfString(data []byte, start int) int {
+	for i := start; ; i++ {
+		next := bytes.IndexByte(data[i:], '"')
+		if next < 0 {
+			return -1
+		}
+		i += next
+		escapes := 0
+		for i-escapes > start && data[i-escapes-1] == '\\' {
+			escapes++
+		}
+		if escapes%2 == 0 {
+			return i
+		}
+	}
+}
 
 // ParseTableMetadata parses table metadata a client stored. iceberg-go panics
 // on some malformed documents, such as a null partition field; here that is
 // invalid metadata like any other.
 func ParseTableMetadata(data []byte) (metadata table.Metadata, err error) {
+	if err := CheckMetadataNesting(data); err != nil {
+		return nil, fmt.Errorf("%w: %w", table.ErrInvalidMetadata, err)
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			metadata, err = nil, fmt.Errorf("%w: panic: %v", table.ErrInvalidMetadata, r)
 		}
 	}()
 	return table.ParseMetadataBytes(data)
+}
+
+// ParseViewMetadata is ParseTableMetadata for the metadata of a view.
+func ParseViewMetadata(data []byte) (metadata view.Metadata, err error) {
+	if err := CheckMetadataNesting(data); err != nil {
+		return nil, fmt.Errorf("%w: %w", view.ErrInvalidViewMetadata, err)
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			metadata, err = nil, fmt.Errorf("%w: panic: %v", view.ErrInvalidViewMetadata, r)
+		}
+	}()
+	return view.ParseMetadataBytes(data)
 }

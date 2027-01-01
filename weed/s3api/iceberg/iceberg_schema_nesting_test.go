@@ -1,0 +1,117 @@
+package iceberg
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+)
+
+// schemaUnder is a schema of columns inside a struct called parent.
+func schemaUnder(parent string, columns int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, `{"type":"struct","schema-id":0,"fields":[{"id":1,"name":%q,"required":false,"type":{"type":"struct","fields":[`, parent)
+	for i := range columns {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"id":%d,"name":"c%d","required":false,"type":"int"}`, i+2, i)
+	}
+	b.WriteString(`]}}]}`)
+	return b.String()
+}
+
+// Every operation that takes a schema answers the same way: the caller's rights
+// come before the schema, and a schema may not take far more memory than the
+// request.
+func TestOperationsThatTakeASchema(t *testing.T) {
+	const bucket = "warehouse"
+	viewVersion := `{"version-id":1,"schema-id":0,"timestamp-ms":1,"summary":{},"default-namespace":["finance"],"representations":[{"type":"sql","sql":"SELECT 1","dialect":"default"}]}`
+	addSchema := `{"action":"add-schema","schema":%s}`
+	operations := map[string]struct {
+		path, body, load string
+	}{
+		"create table": {"/namespaces/finance/tables", `{"name":"new_table","schema":%s}`, ""},
+		"stage table":  {"/namespaces/finance/tables", `{"name":"new_table","stage-create":true,"schema":%s}`, ""},
+		"create view":  {"/namespaces/finance/views", `{"name":"new_view","schema":%s,"view-version":` + viewVersion + `}`, ""},
+		"commit table": {"/namespaces/finance/tables/quarterly_reports", `{"requirements":[],"updates":[` + addSchema + `]}`, "s3tables:GetTable"},
+		"commit view":  {"/namespaces/finance/views/quarterly_view", `{"requirements":[],"updates":[` + addSchema + `]}`, "s3tables:GetView"},
+		"create on commit": {"/namespaces/finance/tables/new_table",
+			`{"requirements":[{"type":"assert-create"}],"updates":[` + addSchema + `,{"action":"set-current-schema","schema-id":-1}]}`, ""},
+		"transaction": {"/transactions/commit",
+			`{"table-changes":[{"identifier":{"namespace":["finance"],"name":"quarterly_reports"},"requirements":[],"updates":[` + addSchema + `]}]}`, "s3tables:GetTable"},
+	}
+	for name, op := range operations {
+		for answer, tc := range map[string]struct {
+			caller *callerAuthenticator
+			schema string
+			status int
+			text   string
+		}{
+			"wide":              {actionsOf("alice"), schemaUnder("address", 2000), http.StatusOK, ""},
+			"below a long name": {actionsOf("alice"), schemaUnder(strings.Repeat("n", 100<<10), 500), http.StatusBadRequest, s3tables.ErrMetadataNesting.Error()},
+			"without rights":    {actionsOf("reader", op.load), `{"type":"unknown"}`, http.StatusForbidden, ""},
+		} {
+			t.Run(name+"/"+answer, func(t *testing.T) {
+				fc := newMemFiler()
+				seedNamespace(fc, bucket, "finance", "alice")
+				seedOwnedTable(fc, bucket, "finance", "quarterly_reports", "alice")
+				seedOwnedView(fc, bucket, "finance", "quarterly_view", "alice", viewMetadataJSON(t, "s3://"+bucket+"/finance/quarterly_view"))
+
+				w := postAs(NewServer(fc, tc.caller), "/v1/"+bucket+op.path, fmt.Sprintf(op.body, tc.schema))
+
+				status := w.Code
+				if status == http.StatusNoContent {
+					status = http.StatusOK
+				}
+				if status != tc.status || !strings.Contains(w.Body.String(), tc.text) {
+					t.Errorf("status = %d, want %d and %q (body: %.300s)", w.Code, tc.status, tc.text, w.Body.String())
+				}
+			})
+		}
+	}
+}
+
+// callerAuthenticator lets every request in as one identity.
+type callerAuthenticator struct {
+	Name    string
+	Actions []string
+}
+
+func actionsOf(name string, actions ...string) *callerAuthenticator {
+	return &callerAuthenticator{name, actions}
+}
+
+func (a *callerAuthenticator) AuthenticateRequest(*http.Request) (string, interface{}, s3err.ErrorCode) {
+	return a.Name, a, s3err.ErrNone
+}
+func (a *callerAuthenticator) DefaultAllow() bool { return false }
+func (a *callerAuthenticator) AuthEnabled() bool  { return true }
+
+func postAs(s *Server, target, body string) *httptest.ResponseRecorder {
+	router := mux.NewRouter().SkipClean(true)
+	s.RegisterRoutes(router)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, target, strings.NewReader(body)))
+	return w
+}
+
+func TestRequestBodyLimit(t *testing.T) {
+	s := NewServer(newMemFiler(), actionsOf("alice"))
+	body := `{"namespace":["finance"]` + strings.Repeat(" ", s3tables.MaxRequestBodySize) + `}`
+	for _, target := range []string{
+		"/namespaces", "/namespaces/finance/properties", "/namespaces/finance/tables", "/namespaces/finance/register",
+		"/namespaces/finance/tables/t", "/tables/rename", "/namespaces/finance/views", "/namespaces/finance/views/v",
+		"/views/rename", "/transactions/commit",
+	} {
+		w := postAs(s, "/v1/warehouse"+target, body)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "Invalid request body") {
+			t.Errorf("%s: status = %d, want %d (body: %s)", target, w.Code, http.StatusBadRequest, w.Body.String())
+		}
+	}
+}

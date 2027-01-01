@@ -150,11 +150,22 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req CreateTableRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	body, err := readBody(w, r)
+	// The caller may not be allowed to create the table, so until that is known
+	// only the plain fields are decoded.
+	var target struct {
+		Name        string `json:"name"`
+		Location    string `json:"location"`
+		StageCreate bool   `json:"stage-create"`
+	}
+	if err == nil {
+		err = decodeJSON(body, &target)
+	}
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+err.Error())
 		return
 	}
+	req := CreateTableRequest{Name: target.Name, Location: target.Location, StageCreate: target.StageCreate}
 
 	if err := validateCreateTableRequest(req); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
@@ -172,6 +183,14 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 
 	plan, reqErr := s.planCreateTable(r.Context(), bucketName, namespace, req, identityName)
 	if reqErr != nil {
+		writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+		return
+	}
+	if err := decodeJSON(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+err.Error())
+		return
+	}
+	if reqErr := plan.buildMetadata(req); reqErr != nil {
 		writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 		return
 	}
@@ -245,14 +264,17 @@ func (s *Server) CreateTable(ctx context.Context, bucketName string, namespace [
 	if reqErr != nil {
 		return "", nil, reqErr
 	}
+	if reqErr := plan.buildMetadata(req); reqErr != nil {
+		return "", nil, reqErr
+	}
 	if reqErr := s.registerCreateTable(ctx, plan, identityName); reqErr != nil {
 		return "", nil, reqErr
 	}
 	return plan.metadataLocation, plan.metadata, nil
 }
 
-// createTablePlan is a create the catalog has authorized and built the
-// metadata for, ready to stage or register.
+// createTablePlan is a create the catalog has authorized. With its metadata
+// built it is ready to stage or register.
 type createTablePlan struct {
 	bucketName       string
 	bucketARN        string
@@ -272,8 +294,8 @@ type createTablePlan struct {
 	namespaceCreatedAt time.Time
 }
 
-// planCreateTable checks a create of req.Name in namespace and builds the
-// table's first metadata, writing nothing.
+// planCreateTable checks a create of req.Name at req.Location in namespace,
+// writing nothing. buildMetadata completes the plan.
 func (s *Server) planCreateTable(ctx context.Context, bucketName string, namespace []string, req CreateTableRequest, identityName string) (*createTablePlan, *icebergRequestError) {
 	bucketARN := buildTableBucketARN(bucketName)
 
@@ -295,29 +317,6 @@ func (s *Server) planCreateTable(ctx context.Context, bucketName string, namespa
 			location = clientLocation
 		}
 	}
-
-	// Build proper Iceberg table metadata using iceberg-go types
-	metadata, err := newTableMetadata(tableUUID, location, req.Schema, req.partitionSpec(), req.writeOrder(), req.Properties)
-	if err != nil {
-		glog.V(1).Infof("Iceberg: CreateTable %s metadata error: %v", req.Name, err)
-		// Everything the metadata is built from comes from the request, so a
-		// spec or order that does not resolve against its schema is the
-		// client's error, not a server fault.
-		if errors.Is(err, table.ErrInvalidMetadata) || errors.Is(err, table.ErrInvalidSortSourceID) {
-			return nil, &icebergRequestError{http.StatusBadRequest, "BadRequestException", err.Error()}
-		}
-		return nil, managerRequestError(err)
-	}
-
-	// Serialize metadata to JSON
-	metadataBytes, err := json.Marshal(metadata)
-	if err != nil {
-		return nil, &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Failed to serialize metadata: " + err.Error()}
-	}
-	// Backfill Iceberg spec-required fields that iceberg-go v0.5.0 omits when
-	// empty (e.g. current-snapshot-id), so the persisted v*.metadata.json is
-	// readable by strict clients (Java/Spark/Trino) that go directly to S3.
-	metadataBytes = ensureMetadataSpecCompliance(metadataBytes)
 
 	tableName := req.Name
 	metadataFileName := "v1.metadata.json" // Initial version is always 1
@@ -392,14 +391,41 @@ func (s *Server) planCreateTable(ctx context.Context, bucketName string, namespa
 		tablePath:          tablePath,
 		location:           location,
 		clientLocation:     clientLocation,
-		metadata:           metadata,
-		metadataBytes:      metadataBytes,
 		metadataFileName:   metadataFileName,
 		metadataLocation:   metadataLocation,
 		metadataBucket:     metadataBucket,
 		metadataPath:       metadataPath,
 		namespaceCreatedAt: namespaceCreatedAt,
 	}, nil
+}
+
+// buildMetadata builds the table's first metadata from the rest of the request.
+// It follows the authorization because its cost depends on the schema.
+func (plan *createTablePlan) buildMetadata(req CreateTableRequest) *icebergRequestError {
+	metadata, err := newTableMetadata(plan.tableUUID, plan.location, req.Schema, req.partitionSpec(), req.writeOrder(), req.Properties)
+	if err != nil {
+		glog.V(1).Infof("Iceberg: CreateTable %s metadata error: %v", plan.tableName, err)
+		// Everything the metadata is built from comes from the request, so a
+		// spec or order that does not resolve against its schema is the
+		// client's error, not a server fault.
+		if errors.Is(err, table.ErrInvalidMetadata) || errors.Is(err, table.ErrInvalidSortSourceID) {
+			return &icebergRequestError{http.StatusBadRequest, "BadRequestException", err.Error()}
+		}
+		return managerRequestError(err)
+	}
+	metadataBytes, err := json.Marshal(metadata)
+	if err != nil {
+		return &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Failed to serialize metadata: " + err.Error()}
+	}
+	// Backfill Iceberg spec-required fields that iceberg-go v0.5.0 omits when
+	// empty (e.g. current-snapshot-id), so the persisted v*.metadata.json is
+	// readable by strict clients (Java/Spark/Trino) that go directly to S3.
+	metadataBytes = ensureMetadataSpecCompliance(metadataBytes)
+	if err := s3tables.CheckMetadataNesting(metadataBytes); err != nil {
+		return &icebergRequestError{http.StatusBadRequest, "BadRequestException", err.Error()}
+	}
+	plan.metadata, plan.metadataBytes = metadata, metadataBytes
+	return nil
 }
 
 // registerCreateTable writes plan's metadata file and registers the table in
@@ -493,7 +519,7 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req RegisterTableRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body")
 		return
 	}
@@ -1037,7 +1063,7 @@ func (s *Server) handleDropTable(w http.ResponseWriter, r *http.Request) {
 // handleRenameTable moves a table's catalog pointer to a new namespace/name.
 func (s *Server) handleRenameTable(w http.ResponseWriter, r *http.Request) {
 	var req RenameTableRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body")
 		return
 	}
@@ -1249,7 +1275,7 @@ func newTableMetadata(
 		return nil, err
 	}
 	if patched := refreshDefaultNameMapping(raw, metadata); !bytes.Equal(patched, raw) {
-		if withMapping, err := table.ParseMetadataBytes(patched); err == nil {
+		if withMapping, err := s3tables.ParseTableMetadata(patched); err == nil {
 			return withMapping, nil
 		}
 	}
