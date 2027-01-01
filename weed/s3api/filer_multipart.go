@@ -960,6 +960,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 		if len(upload.Extended[s3_constants.ExtObjectLockModeKey]) == 0 && len(upload.Extended[s3_constants.ExtRetentionUntilDateKey]) == 0 {
 			if err := s3a.applyBucketDefaultRetention(*input.Bucket, upload); err != nil {
 				glog.Errorf("completeMultipartUpload: default retention for %s/%s: %v", *input.Bucket, *input.Key, err)
+				if errors.Is(err, filer_pb.ErrBucketDeleted) {
+					return s3err.ErrNoSuchBucket
+				}
 				return s3err.ErrInternalError
 			}
 		}
@@ -1054,7 +1057,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			if owner != "" || s3a.filerClient != nil {
 				logTsNs, code := s3a.routedMultipartFinalize(owner, *input.Bucket, *input.Key, useInvertedFormat, versionDir, versionFileName, completionState.finalParts, decorateVersionEntry, *input.UploadId, cond, completionState.partEntries)
 				if code != s3err.ErrNone {
-					if code == s3err.ErrNoSuchUpload {
+					if code == s3err.ErrNoSuchUpload || code == s3err.ErrNoSuchBucket {
 						return code
 					}
 					// Roll back only while the upload is still an active multipart
@@ -1193,6 +1196,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				if errors.Is(err, filer_pb.ErrEntryNameTooLong) {
 					return s3err.ErrKeyTooLongError
 				}
+				if errors.Is(err, filer_pb.ErrBucketDeleted) {
+					return s3err.ErrNoSuchBucket
+				}
 				if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
 					return s3err.ErrExistingObjectIsDirectory
 				}
@@ -1300,6 +1306,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			}
 			if errors.Is(err, filer_pb.ErrEntryNameTooLong) {
 				return s3err.ErrKeyTooLongError
+			}
+			if errors.Is(err, filer_pb.ErrBucketDeleted) {
+				return s3err.ErrNoSuchBucket
 			}
 			if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
 				return s3err.ErrExistingObjectIsDirectory

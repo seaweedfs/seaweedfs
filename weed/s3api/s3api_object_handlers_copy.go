@@ -866,6 +866,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			delete(dstEntry.Extended, s3_constants.ExtRetentionUntilDateKey)
 			if err := s3a.applyBucketDefaultRetention(dstBucket, dstEntry); err != nil {
 				glog.Errorf("CopyObjectHandler: default retention for %s/%s: %v", dstBucket, dstObject, err)
+				if errors.Is(err, filer_pb.ErrBucketDeleted) {
+					return s3err.ErrNoSuchBucket
+				}
 				return s3err.ErrInternalError
 			}
 		}
