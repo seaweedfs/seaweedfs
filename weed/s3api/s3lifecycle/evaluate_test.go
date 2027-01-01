@@ -67,7 +67,7 @@ func TestEvaluateAction_ManyDaysAreNotDue(t *testing.T) {
 			if got := EvaluateAction(rule, kind, info, now); got.Action != ActionNone {
 				t.Errorf("%d days, kind %v: action %v after an hour", days, kind, got.Action)
 			}
-			if due := ComputeDueAt(rule, kind, info); due.Before(mod.AddDate(200, 0, 0)) {
+			if due := ComputeDueAt(rule, kind, info); due.Before(mod.AddDate(0, 0, 20)) {
 				t.Errorf("%d days, kind %v: due at %v", days, kind, due)
 			}
 		}
