@@ -140,6 +140,59 @@ func TestAnonymousObjectACLRead(t *testing.T) {
 	}
 }
 
+// An object ACL without grants is an ACL: the one of the bucket does not apply in its place.
+func TestPutObjectAclWithoutGrants(t *testing.T) {
+	owner := []byte(AccountAdmin.Id)
+	admin := &Identity{Name: "admin", Account: &AccountAdmin, Actions: []Action{s3_constants.ACTION_ADMIN}}
+	for stored, acl := range map[string][]byte{
+		"private":     []byte(`[{"Grantee":{"ID":"admin","Type":"CanonicalUser"},"Permission":"FULL_CONTROL"}]`),
+		"public read": anonymousReadGrant("READ"),
+		"no ACL":      nil,
+	} {
+		for list, xml := range map[string]string{"empty list": `<AccessControlList/>`, "no list": ``} {
+			t.Run(stored+"/"+list, func(t *testing.T) {
+				filer := newStampingFiler(t)
+				filer.entries["/buckets/b"] = &filer_pb.Entry{Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtAmzOwnerKey:  owner,
+					s3_constants.ExtOwnershipKey: []byte(s3_constants.OwnershipObjectWriter),
+					s3_constants.ExtAmzAclKey:    anonymousReadGrant("READ"),
+				}}
+				entry := anonymousReadEntry(acl)
+				entry.Extended[s3_constants.ExtAmzOwnerKey] = owner
+				filer.entries["/buckets/b/o"] = entry
+
+				s3a := newPutTestServer(t, startFakeFiler(t, filer))
+				s3a.bucketConfigCache.Remove("b")
+				s3a.iam = &IdentityAccessManagement{isAuthEnabled: true}
+				s3a.policyEngine = NewBucketPolicyEngine()
+				s3a.iam.policyEngine = s3a.policyEngine
+				s3a.bucketRegistry = NewBucketRegistry(s3a)
+
+				send := func(handler http.HandlerFunc, method, body string) *httptest.ResponseRecorder {
+					r := httptest.NewRequest(method, "/b/o?acl", strings.NewReader(body))
+					r = mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "o"})
+					r = r.WithContext(s3_constants.SetIdentityInContext(r.Context(), admin))
+					r.Header.Set(s3_constants.AmzAccountId, AccountAdmin.Id)
+					rr := httptest.NewRecorder()
+					handler(rr, r)
+					return rr
+				}
+				rr := send(s3a.PutObjectAclHandler, http.MethodPut, `<AccessControlPolicy><Owner><ID>admin</ID></Owner>`+xml+`</AccessControlPolicy>`)
+				require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+				for _, method := range []string{http.MethodGet, http.MethodHead} {
+					rr = serveAnonymousRead(s3a, method, "o", "", nil)
+					require.Equal(t, http.StatusForbidden, rr.Code, "%s: %s", method, rr.Body.String())
+				}
+				rr = send(s3a.GetObjectAclHandler, http.MethodGet, "")
+				require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+				require.Contains(t, rr.Body.String(), "FULL_CONTROL")
+				require.NotContains(t, rr.Body.String(), "AllUsers")
+			})
+		}
+	}
+}
+
 func TestAnonymousObjectACLRangeConditionalAndRevocation(t *testing.T) {
 	s3a, f := newAnonymousReadTestServer(t)
 	f.entries["/buckets/b/o"] = anonymousReadEntry(anonymousReadGrant("READ"))
