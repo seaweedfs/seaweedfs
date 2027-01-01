@@ -672,7 +672,7 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 		return "", s3err.ErrInternalError, SSEResponseMetadata{}
 	}
 
-	glog.Infof("PutObjectHandler: explicit directory marker %s/%s (contentType=%q, len=%d)",
+	glog.V(2).Infof("PutObjectHandler: explicit directory marker %s/%s (contentType=%q, len=%d)",
 		bucket, object, objectContentType, r.ContentLength)
 	markerStorageClass, scCode := s3a.objectStorageClass(r.Header, bucket)
 	if scCode != s3err.ErrNone {
