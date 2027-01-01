@@ -3218,8 +3218,9 @@ func populateTableWithDeleteFilesAndSortOrder(
 			if err := w.Close(); err != nil {
 				t.Fatalf("close eq delete: %v", err)
 			}
-			fs.putEntry(dataDir, edf.Name, &filer_pb.Entry{
-				Name: edf.Name, Content: buf.Bytes(),
+			filerPath := path.Join(dataDir, edf.Name)
+			fs.putEntry(path.Dir(filerPath), path.Base(filerPath), &filer_pb.Entry{
+				Name: path.Base(filerPath), Content: buf.Bytes(),
 				Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix(), FileSize: uint64(buf.Len())},
 			})
 			dfb, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentEqDeletes, setup.fileRef("data", edf.Name), iceberg.ParquetFile, map[int]any{}, nil, nil, int64(len(edf.Rows)), int64(buf.Len()))

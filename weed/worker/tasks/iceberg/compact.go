@@ -220,6 +220,22 @@ func (h *Handler) compactPass(
 	}
 	rewritePlan.layGrid(allEntries)
 
+	// Detection does not read the delete manifests, so it learns from the
+	// planning index that this snapshot has nothing to compact.
+	skipOutsideDeletes := func(cause error) (string, map[string]int64, error) {
+		if err := persistPlanningIndex(ctx, filerClient, bucketName, tablePath, state.VersionToken, &planningIndex{
+			Version:           planningIndexVersion,
+			SnapshotID:        currentSnap.SnapshotID,
+			ManifestList:      currentSnap.ManifestList,
+			UpdatedAtMs:       time.Now().UnixMilli(),
+			DataManifestCount: countDataManifests(writableManifests(manifests, meta)),
+			Compaction:        &planningIndexCompaction{ConfigHash: compactionPlanningConfigHash(config)},
+		}); err != nil {
+			glog.V(2).Infof("iceberg compact: unable to persist planning index for %s/%s: %v", bucketName, tablePath, err)
+		}
+		return fmt.Sprintf("compaction skipped: %v", cause), nil, nil
+	}
+
 	// Collect delete entries if we need to apply deletes
 	var positionDeletes map[string][]int64
 	var eqDeleteGroups []equalityDeleteGroup
@@ -269,7 +285,7 @@ func (h *Handler) compactPass(
 		if len(posDeleteEntries) > 0 {
 			positionDeletes, err = collectPositionDeletes(ctx, filerClient, bucketName, dataPath, posDeleteEntries)
 			if errors.Is(err, errOutsideTable) {
-				return fmt.Sprintf("compaction skipped: %v", err), nil, nil
+				return skipOutsideDeletes(err)
 			}
 			if err != nil {
 				return "", nil, fmt.Errorf("collect position deletes: %w", err)
@@ -279,7 +295,7 @@ func (h *Handler) compactPass(
 		if len(eqDeleteEntries) > 0 {
 			eqDeleteGroups, err = collectEqualityDeletes(ctx, filerClient, bucketName, dataPath, eqDeleteEntries, manifestsSchema, specsByID)
 			if errors.Is(err, errOutsideTable) {
-				return fmt.Sprintf("compaction skipped: %v", err), nil, nil
+				return skipOutsideDeletes(err)
 			}
 			if err != nil {
 				return "", nil, fmt.Errorf("collect equality deletes: %w", err)

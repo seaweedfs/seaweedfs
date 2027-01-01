@@ -90,6 +90,12 @@ type testDeleteFile = struct {
 	Rows []testDeleteRow
 }
 
+type testEqDeleteFile = struct {
+	Name     string
+	FieldIDs []int
+	Rows     []testRow
+}
+
 var (
 	tableFilesSetup = tableSetup{BucketName: "lake", Namespace: "ns", TableName: "t", DataPath: "ns/t-0cd81bca"}
 
@@ -181,18 +187,39 @@ func TestDeleteFilesOutsideTable(t *testing.T) {
 	}
 	outside := testDeleteFile{landing + "pd0.parquet", []testDeleteRow{{d1, 0}}}
 
-	t.Run("compact", func(t *testing.T) {
-		fs, client := startFakeFiler(t)
-		populateTableWithDeleteFiles(t, fs, setup, data, []testDeleteFile{outside}, nil)
-		before := livePaths(t, client, setup)
-		result, _, err := NewHandler(nil).compactDataFiles(context.Background(), client, setup.BucketName, setup.tablePath(), tableFilesConfig, nil)
-		if err != nil || !strings.HasPrefix(result, "compaction skipped") {
-			t.Fatalf("compactDataFiles = %q, %v", result, err)
-		}
-		if after := livePaths(t, client, setup); !slices.Equal(before, after) {
-			t.Fatalf("live files went from %q to %q", before, after)
-		}
-	})
+	for name, deletes := range map[string]struct {
+		pos []testDeleteFile
+		eq  []testEqDeleteFile
+	}{
+		"position": {pos: []testDeleteFile{outside}},
+		"equality": {eq: []testEqDeleteFile{{landing + "ed0.parquet", []int{1}, []testRow{{1, "a"}}}}},
+	} {
+		t.Run("compact "+name, func(t *testing.T) {
+			fs, client := startFakeFiler(t)
+			populateTableWithDeleteFiles(t, fs, setup, data, deletes.pos, deletes.eq)
+			config := normalizeDetectionConfig(tableFilesConfig)
+			if !detectsMaintenance(t, client, config) {
+				t.Fatal("detection found no work before the table was tried")
+			}
+			before := livePaths(t, client, setup)
+			result, _, err := NewHandler(nil).compactDataFiles(context.Background(), client, setup.BucketName, setup.tablePath(), config, nil)
+			if err != nil || !strings.HasPrefix(result, "compaction skipped") {
+				t.Fatalf("compactDataFiles = %q, %v", result, err)
+			}
+			if after := livePaths(t, client, setup); !slices.Equal(before, after) {
+				t.Fatalf("live files went from %q to %q", before, after)
+			}
+			if detectsMaintenance(t, client, config) {
+				t.Fatal("the same snapshot is proposed again")
+			}
+			config.MinInputFiles = 3
+			if state, err := loadCurrentMetadata(context.Background(), client, setup.BucketName, setup.tablePath()); err != nil {
+				t.Fatal(err)
+			} else if _, cached := state.PlanningIndex.compactionEligible(config); cached {
+				t.Fatal("the cached answer survives a change of the settings")
+			}
+		})
+	}
 
 	t.Run("rewrite_position_delete_files", func(t *testing.T) {
 		fs, client := startFakeFiler(t)
