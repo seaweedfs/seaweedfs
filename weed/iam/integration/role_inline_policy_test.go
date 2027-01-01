@@ -236,3 +236,29 @@ func TestACopiedRoleHasInlinePoliciesOfItsOwn(t *testing.T) {
 		assert.Contains(t, stored.InlinePolicies, "read", name)
 	}
 }
+
+// A session from a web identity does not carry the names of the role's attached
+// policies. What they deny is denied to it all the same.
+func TestAttachedDenyOfTheRoleOfAWebIdentitySession(t *testing.T) {
+	ctx := context.Background()
+	m := setupIntegratedIAMSystem(t)
+	resp, err := m.AssumeRoleWithWebIdentity(ctx, &sts.AssumeRoleWithWebIdentityRequest{
+		RoleArn:          "arn:aws:iam::role/S3ReadOnlyRole",
+		WebIdentityToken: createTestJWT(t, "https://test-issuer.com", "test-user-123", "test-signing-key"),
+		RoleSessionName:  "attached-test",
+	})
+	require.NoError(t, err)
+	session, err := m.stsService.ValidateSessionToken(ctx, resp.Credentials.SessionToken)
+	require.NoError(t, err)
+	require.Empty(t, session.Policies)
+	require.NoError(t, m.CreatePolicy(ctx, "", "no-secrets", statementPolicy("Deny", "s3:*", "arn:aws:s3:::bucket/secret/*")))
+	require.NoError(t, m.UpdateRole(ctx, "S3ReadOnlyRole", func(role *RoleDefinition) (*RoleDefinition, error) {
+		role.AttachedPolicies = append(role.AttachedPolicies, "no-secrets")
+		return role, nil
+	}))
+	for resource, want := range map[string]bool{"arn:aws:s3:::bucket/secret/key": true, "arn:aws:s3:::bucket/public/key": false} {
+		denied, err := m.IsPrincipalActionExplicitlyDenied(ctx, resp.AssumedRoleUser.Arn, "s3:GetObject", resource, session.Policies, resp.Credentials.SessionToken, nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, want, denied, resource)
+	}
+}

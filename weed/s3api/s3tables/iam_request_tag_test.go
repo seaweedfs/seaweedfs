@@ -134,6 +134,9 @@ func TestAuthorizeIAMActionIgnoresClaimedTags(t *testing.T) {
 	require.True(t, allowed)
 	allowed, _ = h.authorizeIAMAction(r, []string{"kmsOnly"}, "CreateTableBucket", nil, nil, bucketARN)
 	require.False(t, allowed, "a claimed s3tables:SSEAlgorithm stood in for the request's")
+	allowed, err = h.authorizeIAMAction(r, []string{"kmsOnly"}, "CreateTableBucket", nil, &PolicyContext{SSEAlgorithm: "aws:kms"}, bucketARN)
+	require.NoError(t, err)
+	require.True(t, allowed)
 
 	ctx := buildIAMRequestContext(r, claims, nil)
 	require.NotContains(t, ctx, "aws:RequestTag/env")

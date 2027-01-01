@@ -168,7 +168,7 @@ func extractSessionToken(r *http.Request) string {
 
 // authorizeIAMAction judges action on resources under the caller's IAM
 // policies; resourceCtx, when set, carries the tags aws:ResourceTag and
-// s3tables:TableBucketTag conditions read.
+// s3tables:TableBucketTag conditions read, and the requested encryption.
 func (h *S3TablesHandler) authorizeIAMAction(r *http.Request, identityPolicyNames []string, action string, requestTags map[string]string, resourceCtx *PolicyContext, resources ...string) (bool, error) {
 	if h.iamAuthorizer == nil {
 		err := fmt.Errorf("nil iamAuthorizer in authorizeIAMAction")
@@ -196,6 +196,9 @@ func (h *S3TablesHandler) authorizeIAMAction(r *http.Request, identityPolicyName
 		}
 		for key, value := range resourceCtx.TableBucketTags {
 			requestContext["s3tables:TableBucketTag/"+key] = value
+		}
+		if resourceCtx.SSEAlgorithm != "" {
+			requestContext["s3tables:SSEAlgorithm"] = resourceCtx.SSEAlgorithm
 		}
 	}
 	policyNames := identityPolicyNames

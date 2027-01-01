@@ -130,9 +130,13 @@ func (h *S3TablesHandler) handleListTableBuckets(w http.ResponseWriter, r *http.
 		return err
 	}
 
-	// No account-level gate: visibility is enforced per bucket below, so an
-	// owner can always list its own buckets and others are filtered out.
+	// No account-level grant is needed: visibility is enforced per bucket below, so
+	// an owner can list its own buckets and others are filtered out.
 	accountID := h.getAccountID(r)
+	if identityPolicyDenies("ListTableBuckets", h.generateTableBucketARN(accountID, "*"), &PolicyContext{IdentityPolicy: h.identityPolicyFor(r)}) {
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to list table buckets")
+		return NewAuthError("ListTableBuckets", accountID, "not authorized to list table buckets")
+	}
 
 	maxBuckets := req.MaxBuckets
 	if maxBuckets <= 0 {

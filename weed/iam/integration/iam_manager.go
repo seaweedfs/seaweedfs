@@ -1978,9 +1978,10 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 		if role, err = m.roleOfPrincipal(ctx, principal); err != nil {
 			return false, err
 		}
-		if role != nil {
-			policyNames = slices.Concat(policyNames, role.AttachedPolicies)
-		}
+	}
+	// A session from a web identity does not carry the names of these.
+	if role != nil {
+		policyNames = slices.Concat(policyNames, role.AttachedPolicies)
 	}
 
 	if requestContext == nil {
