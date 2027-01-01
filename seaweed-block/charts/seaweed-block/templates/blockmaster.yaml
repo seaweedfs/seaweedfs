@@ -58,10 +58,6 @@ spec:
       app: sw-blockmaster
   template:
     metadata:
-      annotations:
-        # blockmaster reads the cluster spec only at its start: an upgrade that
-        # changes blockNodes starts it again.
-        checksum/block-nodes: {{ toYaml .Values.blockNodes | sha256sum }}
       labels:
         app: sw-blockmaster
         {{- include "seaweed-block.labels" . | nindent 8 }}

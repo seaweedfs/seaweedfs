@@ -53,46 +53,6 @@ func TestChartPoolIsFreeUpToTotalBytes(t *testing.T) {
 	}
 }
 
-// blockmaster reads the cluster spec only at its start. An upgrade that
-// changes blockNodes changes its pod template, so Kubernetes starts it again;
-// one that changes nothing there does not.
-func TestChartStartsBlockmasterAgainWhenBlockNodesChange(t *testing.T) {
-	podTemplate := func(edit func(v map[string]any)) string {
-		docs, refused := renderChart(t, "blockmaster.yaml", func(v map[string]any) {
-			v["blockmaster"].(map[string]any)["nodeSelector"] = map[string]any{"kubernetes.io/hostname": "n1"}
-			edit(v)
-		}, nil)
-		if refused != "" {
-			t.Fatalf("refused: %s", refused)
-		}
-		for _, d := range docs {
-			if d["kind"] == "Deployment" {
-				b, err := yaml.Marshal(d["spec"].(map[string]any)["template"])
-				if err != nil {
-					t.Fatal(err)
-				}
-				return string(b)
-			}
-		}
-		t.Fatal("no Deployment")
-		return ""
-	}
-	before := podTemplate(func(map[string]any) {})
-	if podTemplate(func(v map[string]any) { v["storageClass"].(map[string]any)["name"] = "other" }) != before {
-		t.Fatal("a StorageClass name changes blockmaster's pod template")
-	}
-	if podTemplate(func(v map[string]any) {
-		v["blockNodes"].([]any)[0].(map[string]any)["totalBytes"] = 5 << 30
-	}) == before {
-		t.Fatal("a new pool size leaves blockmaster's pod template as it was")
-	}
-	if podTemplate(func(v map[string]any) {
-		v["blockNodes"] = append(v["blockNodes"].([]any), map[string]any{"name": "n2", "internalIP": "192.0.2.12"})
-	}) == before {
-		t.Fatal("a new node leaves blockmaster's pod template as it was")
-	}
-}
-
 // The generated values use the keys that the chart reads: what --pool-size
 // gives is the size of every node's pool in the cluster spec. Without it the
 // command says what does not fit.

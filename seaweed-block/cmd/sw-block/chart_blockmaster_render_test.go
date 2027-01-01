@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -159,8 +158,7 @@ func renderChartText(t *testing.T, name string, edit func(values map[string]any)
 			}
 			return v, nil
 		},
-		"sha256sum": func(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) },
-		"add":       func(a, b any) int { return toInt(a) + toInt(b) },
+		"add": func(a, b any) int { return toInt(a) + toInt(b) },
 		"kindIs": func(kind string, v any) bool {
 			return (kind == "invalid" && v == nil) || v != nil && reflect.TypeOf(v).Kind().String() == kind
 		},

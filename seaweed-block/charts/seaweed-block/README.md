@@ -284,6 +284,13 @@ replaced. It survives a container restart within the same Pod.
   directory and that no file in it has a second name elsewhere, and give the
   files to 65532:65532.
 - Dynamic node discovery/onboarding is not yet handled by this chart. For now,
-  update `blockNodes` and run `helm upgrade`, which starts blockmaster again
-  when `blockNodes` changed.
+  update `blockNodes` and run `helm upgrade`. blockmaster reads `blockNodes`
+  only at its start, and the upgrade does not start it again. First check, on
+  blockmaster's node, that the directory of `blockmaster.stateHostPath` is there
+  and holds the state of this blockmaster; its disk may not be mounted, or the
+  node may have been replaced. Then restart blockmaster yourself:
+  `kubectl -n <namespace> rollout restart deployment/sw-blockmaster`. With
+  `blockmaster.stateHostPath: ""` a restart loses the volumes. A node that you
+  take out of the list stays known to blockmaster: its volumes stay, and new ones
+  can still go to it.
 - Operator-managed node discovery, repair, and upgrade flows are future work.
