@@ -349,12 +349,31 @@ func GetTableObjectBucketPath(bucketName string) string {
 // Metadata structures
 
 type tableBucketMetadata struct {
-	Name                    string                 `json:"name"`
-	CreatedAt               time.Time              `json:"createdAt"`
-	OwnerAccountID          string                 `json:"ownerAccountId"`
-	OwnerIdentity           string                 `json:"ownerIdentity,omitempty"` // the identity of that account that created the bucket
-	Format                  string                 `json:"format,omitempty"`
-	EncryptionConfiguration map[string]interface{} `json:"encryptionConfiguration,omitempty"`
+	Name                    string           `json:"name"`
+	CreatedAt               time.Time        `json:"createdAt"`
+	OwnerAccountID          string           `json:"ownerAccountId"`
+	OwnerIdentity           string           `json:"ownerIdentity,omitempty"` // the identity of that account that created the bucket
+	Format                  string           `json:"format,omitempty"`
+	EncryptionConfiguration storedEncryption `json:"encryptionConfiguration,omitempty"`
+}
+
+// storedEncryption is the configuration in a bucket's record. Older records can
+// hold any other fields with it, which are not decoded.
+type storedEncryption map[string]interface{}
+
+func (c *storedEncryption) UnmarshalJSON(data []byte) error {
+	var known struct {
+		SSEAlgorithm, SSEType, KMSKeyArn string
+	}
+	// data is valid JSON here: the error is for a field that is not a string.
+	_ = json.Unmarshal(data, &known)
+	*c = storedEncryption{}
+	for name, value := range map[string]string{"sseAlgorithm": known.SSEAlgorithm, "sseType": known.SSEType, "kmsKeyArn": known.KMSKeyArn} {
+		if value != "" {
+			(*c)[name] = value
+		}
+	}
+	return nil
 }
 
 // BucketOwnerIdentity returns the identity a table bucket entry records as its

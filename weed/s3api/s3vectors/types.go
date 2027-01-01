@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
 func contextWithIdentity(ctx context.Context, identity string) context.Context {
@@ -73,9 +74,9 @@ type vectorBucketARNs struct {
 }
 
 type CreateVectorBucketRequest struct {
-	VectorBucketName        string                 `json:"vectorBucketName"`
-	EncryptionConfiguration map[string]interface{} `json:"encryptionConfiguration,omitempty"`
-	Tags                    map[string]string      `json:"tags,omitempty"`
+	VectorBucketName        string                           `json:"vectorBucketName"`
+	EncryptionConfiguration s3tables.EncryptionConfiguration `json:"encryptionConfiguration,omitempty"`
+	Tags                    map[string]string                `json:"tags,omitempty"`
 }
 
 type CreateVectorBucketResponse struct {
@@ -330,21 +331,38 @@ type QueryVector struct {
 	Float32 []float32 `json:"float32"`
 }
 
+// QueryFilter is the filter of a query. Its length is checked before it is
+// decoded: nested JSON takes many times its length in memory.
+type QueryFilter map[string]interface{}
+
+func (f *QueryFilter) UnmarshalJSON(data []byte) error {
+	// escaped text can be twice as long as queryFilterMaxBytes counts
+	if len(data) > 2*queryFilterMaxBytes {
+		return fmt.Errorf("filter is longer than %d bytes", 2*queryFilterMaxBytes)
+	}
+	var filter map[string]interface{}
+	if err := json.Unmarshal(data, &filter); err != nil {
+		return err
+	}
+	*f = filter
+	return nil
+}
+
 type QueryVectorsRequest struct {
-	DistanceMetric   string                 `json:"distanceMetric"`
-	Filter           map[string]interface{} `json:"filter"`
-	IndexArn         string                 `json:"indexArn"`
-	IndexName        string                 `json:"indexName"`
-	NextToken        string                 `json:"nextToken"`
-	QueryMode        string                 `json:"queryMode"`
-	QueryVector      *QueryVector           `json:"queryVector"`
-	QueryTexts       []QueryText            `json:"queryTexts"`
-	ReturnDistance   bool                   `json:"returnDistance"`
-	ReturnMetadata   bool                   `json:"returnMetadata"`
-	ReturnScores     bool                   `json:"returnScores"`
-	TopK             int32                  `json:"topK"`
-	VectorBucketName string                 `json:"vectorBucketName"`
-	VectorBucketArn  string                 `json:"vectorBucketArn"`
+	DistanceMetric   string       `json:"distanceMetric"`
+	Filter           QueryFilter  `json:"filter"`
+	IndexArn         string       `json:"indexArn"`
+	IndexName        string       `json:"indexName"`
+	NextToken        string       `json:"nextToken"`
+	QueryMode        string       `json:"queryMode"`
+	QueryVector      *QueryVector `json:"queryVector"`
+	QueryTexts       []QueryText  `json:"queryTexts"`
+	ReturnDistance   bool         `json:"returnDistance"`
+	ReturnMetadata   bool         `json:"returnMetadata"`
+	ReturnScores     bool         `json:"returnScores"`
+	TopK             int32        `json:"topK"`
+	VectorBucketName string       `json:"vectorBucketName"`
+	VectorBucketArn  string       `json:"vectorBucketArn"`
 }
 
 type QueryText struct {
