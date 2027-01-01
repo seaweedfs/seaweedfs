@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -413,12 +414,7 @@ func (store *FilerEtcStore) SaveConfiguration(ctx context.Context, config *iam_p
 }
 
 func (store *FilerEtcStore) CreateUser(ctx context.Context, identity *iam_pb.Identity) error {
-	// Check if user exists (read specific file)
-	existing, err := store.GetUser(ctx, identity.Name)
-	if err == nil && existing != nil {
-		return credential.ErrUserAlreadyExists
-	}
-	return store.saveIdentity(ctx, identity)
+	return store.putRecord(ctx, IamIdentitiesDirectory, identity.Name, identity, credential.ErrUserAlreadyExists, nil)
 }
 
 func (store *FilerEtcStore) GetUser(ctx context.Context, username string) (*iam_pb.Identity, error) {
@@ -444,22 +440,25 @@ func (store *FilerEtcStore) GetUser(ctx context.Context, username string) (*iam_
 }
 
 func (store *FilerEtcStore) UpdateUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
-	// Ensure user exists
-	if _, err := store.GetUser(ctx, username); err != nil {
-		return err
-	}
 	// If username changes, we need to delete old and create new. But usually UpdateUser keeps username unless renames are allowed.
 	// identity.Name vs username.
 	if username != identity.Name {
 		// Rename case
+		if _, err := store.GetUser(ctx, username); err != nil {
+			return err
+		}
 		if err := checkFileName(identity.Name); err != nil {
 			return err
 		}
 		if err := store.DeleteUser(ctx, username); err != nil {
 			return err
 		}
+		return store.saveIdentity(ctx, identity)
 	}
-	return store.saveIdentity(ctx, identity)
+	if checkFileName(username) != nil {
+		return credential.ErrUserNotFound
+	}
+	return store.putRecord(ctx, IamIdentitiesDirectory, username, identity, nil, credential.ErrUserNotFound)
 }
 
 func (store *FilerEtcStore) DeleteUser(ctx context.Context, username string) error {
@@ -573,19 +572,15 @@ func (store *FilerEtcStore) GetUserByAccessKey(ctx context.Context, accessKey st
 }
 
 func (store *FilerEtcStore) CreateAccessKey(ctx context.Context, username string, cred *iam_pb.Credential) error {
-	identity, err := store.GetUser(ctx, username)
-	if err != nil {
-		return err
-	}
-
-	for _, existing := range identity.Credentials {
-		if existing.AccessKey == cred.AccessKey {
-			return fmt.Errorf("access key %s already exists", cred.AccessKey)
+	return store.updateIdentity(ctx, username, func(identity *iam_pb.Identity) error {
+		for _, existing := range identity.Credentials {
+			if existing.AccessKey == cred.AccessKey {
+				return fmt.Errorf("access key %s already exists", cred.AccessKey)
+			}
 		}
-	}
-
-	identity.Credentials = append(identity.Credentials, cred)
-	return store.saveIdentity(ctx, identity)
+		identity.Credentials = append(identity.Credentials, cred)
+		return nil
+	})
 }
 
 func (store *FilerEtcStore) DeleteAccessKey(ctx context.Context, username string, accessKey string) error {
@@ -593,25 +588,15 @@ func (store *FilerEtcStore) DeleteAccessKey(ctx context.Context, username string
 	if err := checkFileName(username); err != nil {
 		return err
 	}
-	identity, err := store.GetUser(ctx, username)
-	if err != nil {
-		return err
-	}
-
-	found := false
-	for i, cred := range identity.Credentials {
-		if cred.AccessKey == accessKey {
-			identity.Credentials = append(identity.Credentials[:i], identity.Credentials[i+1:]...)
-			found = true
-			break
+	return store.updateIdentity(ctx, username, func(identity *iam_pb.Identity) error {
+		for i, cred := range identity.Credentials {
+			if cred.AccessKey == accessKey {
+				identity.Credentials = append(identity.Credentials[:i], identity.Credentials[i+1:]...)
+				return nil
+			}
 		}
-	}
-
-	if !found {
 		return credential.ErrAccessKeyNotFound
-	}
-
-	return store.saveIdentity(ctx, identity)
+	})
 }
 
 // Helpers
@@ -623,6 +608,45 @@ func checkFileName(name string) error {
 		return fmt.Errorf("%w %q: it must not be empty or contain '/'", credential.ErrInvalidName, name)
 	}
 	return nil
+}
+
+// updateIdentity applies change to a user as it is stored now, and again if another server
+// changes the user before that is saved.
+func (store *FilerEtcStore) updateIdentity(ctx context.Context, username string, change func(identity *iam_pb.Identity) error) error {
+	if checkFileName(username) != nil {
+		return credential.ErrUserNotFound
+	}
+	return store.updateInsideFiler(ctx, filer.IamConfigDirectory+"/"+IamIdentitiesDirectory, username+".json", func(content []byte) ([]byte, error) {
+		if len(content) == 0 {
+			return nil, credential.ErrUserNotFound
+		}
+		identity := &iam_pb.Identity{}
+		if err := json.Unmarshal(content, identity); err != nil {
+			return nil, err
+		}
+		if err := change(identity); err != nil {
+			return nil, err
+		}
+		return json.MarshalIndent(identity, "", "  ")
+	})
+}
+
+// putRecord saves a user or a group as a whole. It answers ifFound or ifMissing, if set, for
+// one that is stored already or not. Another server may create or delete it at any time.
+func (store *FilerEtcStore) putRecord(ctx context.Context, subDir, name string, record any, ifFound, ifMissing error) error {
+	if err := checkFileName(name); err != nil {
+		return err
+	}
+	return store.updateInsideFiler(ctx, filer.IamConfigDirectory+"/"+subDir, name+".json", func(content []byte) ([]byte, error) {
+		refused := ifFound
+		if len(content) == 0 {
+			refused = ifMissing
+		}
+		if refused != nil {
+			return nil, refused
+		}
+		return json.MarshalIndent(record, "", "  ")
+	})
 }
 
 func (store *FilerEtcStore) saveIdentity(ctx context.Context, identity *iam_pb.Identity) error {
@@ -699,55 +723,31 @@ func listEntries(ctx context.Context, client filer_pb.SeaweedFilerClient, dir st
 
 // AttachUserPolicy attaches a managed policy to a user by policy name
 func (store *FilerEtcStore) AttachUserPolicy(ctx context.Context, username string, policyName string) error {
-	// Get user
-	identity, err := store.GetUser(ctx, username)
-	if err != nil {
-		return err
-	}
-
-	// Verify policy exists
-	policy, err := store.GetPolicy(ctx, policyName)
-	if err != nil {
-		return err
-	}
-	if policy == nil {
-		return credential.ErrPolicyNotFound
-	}
-
-	// Check if already attached
-	for _, p := range identity.PolicyNames {
-		if p == policyName {
+	return store.updateIdentity(ctx, username, func(identity *iam_pb.Identity) error {
+		policy, err := store.GetPolicy(ctx, policyName)
+		if err != nil {
+			return err
+		}
+		if policy == nil {
+			return credential.ErrPolicyNotFound
+		}
+		if slices.Contains(identity.PolicyNames, policyName) {
 			return credential.ErrPolicyAlreadyAttached
 		}
-	}
-
-	identity.PolicyNames = append(identity.PolicyNames, policyName)
-	return store.saveIdentity(ctx, identity)
+		identity.PolicyNames = append(identity.PolicyNames, policyName)
+		return nil
+	})
 }
 
 // DetachUserPolicy detaches a managed policy from a user
 func (store *FilerEtcStore) DetachUserPolicy(ctx context.Context, username string, policyName string) error {
-	identity, err := store.GetUser(ctx, username)
-	if err != nil {
-		return err
-	}
-
-	found := false
-	var newPolicies []string
-	for _, p := range identity.PolicyNames {
-		if p == policyName {
-			found = true
-		} else {
-			newPolicies = append(newPolicies, p)
+	return store.updateIdentity(ctx, username, func(identity *iam_pb.Identity) error {
+		if !slices.Contains(identity.PolicyNames, policyName) {
+			return credential.ErrPolicyNotAttached
 		}
-	}
-
-	if !found {
-		return credential.ErrPolicyNotAttached
-	}
-
-	identity.PolicyNames = newPolicies
-	return store.saveIdentity(ctx, identity)
+		identity.PolicyNames = slices.DeleteFunc(identity.PolicyNames, func(name string) bool { return name == policyName })
+		return nil
+	})
 }
 
 // ListAttachedUserPolicies returns the list of policy names attached to a user

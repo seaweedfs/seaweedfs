@@ -288,7 +288,7 @@ func (iama *IamS3ApiConfigure) GetPolicies(policies *Policies) (err error) {
 // so that data merged in by the GetPolicies fallback during migration cannot
 // resurface — otherwise a later DeletePolicy would be undone by the next read.
 // For filer_etc the bundle is left alone because filer_etc owns it as its own
-// inline-policy backing store (see filer_etc.saveLegacyPoliciesCollection).
+// inline-policy backing store (see filer_etc.updateLegacyPoliciesCollection).
 // With no credential manager available (a test path), everything is written
 // back to the bundle, preserving the pre-refactor behavior.
 func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
