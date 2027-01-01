@@ -1558,6 +1558,10 @@ func (iam *IdentityAccessManagement) UpsertIdentity(ident *iam_pb.Identity) erro
 	if err := iam.MergeS3ApiConfiguration(config, false, false); err != nil {
 		return err
 	}
+	// It is in use now, and stays while its file is rewritten.
+	iam.unreadableFiles = slices.DeleteFunc(iam.unreadableFiles, func(file string) bool {
+		return file == ident.Name+".json"
+	})
 	if len(config.Policies) > 0 {
 		iam.resyncIAMManagerPolicies()
 	}

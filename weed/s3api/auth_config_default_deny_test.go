@@ -198,6 +198,18 @@ func TestLoadsWithUnreadableIdentityFiles(t *testing.T) {
 	}
 }
 
+// A pushed identity is in use, also when its file was unreadable before the push.
+func TestPushedIdentityStaysWhileItsFileIsUnreadable(t *testing.T) {
+	iam, store := startWithScriptedStore(t, unreadableFiles("bob.json", "broken.json"), "alice")
+	require.NoError(t, iam.UpsertIdentity(&iam_pb.Identity{Name: "bob"}))
+	require.Error(t, iam.LoadS3ApiConfigurationFromCredentialManager())
+	assert.Len(t, iam.identities, 2)
+
+	store.set(unreadableFiles("broken.json"), "alice", "bob", "carol")
+	require.NoError(t, iam.LoadS3ApiConfigurationFromCredentialManager())
+	assert.Len(t, iam.identities, 3)
+}
+
 // A configuration that lacks identities is not given to what would write it back.
 func TestUnreadableIdentityFilesAreNotWrittenBack(t *testing.T) {
 	iam, _ := startWithScriptedStore(t, unreadableFiles("b.json"), "alice")
