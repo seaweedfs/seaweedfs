@@ -592,7 +592,7 @@ fn decode_path(path: &str) -> Option<String> {
 /// - `/vid/fid/filename.ext` (Go case 3): the filename carries the extension
 ///   and the fid is left intact.
 /// - `/vid/fid.ext` (Go case 2): the extension is split off the fid.
-/// - `/vid,fid.ext` (Go's default): the last path segment is split on its last
+/// - `/vid,fid.ext` (Go's default): the last path segment is split on its first
 ///   comma, then on its last dot.
 ///
 /// The leading slash is optional, so chunk manifest entries ("3,01637037d6")
@@ -627,13 +627,12 @@ pub(crate) fn parse_needle_path(path: &str) -> Option<NeedlePath<'_>> {
             })
         }
         _ => {
-            // Go looks only after the last slash, so a deeper path has no
-            // comma to find and falls out as invalid.
+            // Go looks only after the last slash.
             let segment = trimmed.rsplit_once('/').map_or(trimmed, |(_, last)| last);
-            let comma = segment.rfind(',')?;
-            let (fid, ext) = split_extension(&segment[comma + 1..]);
+            let (vid, fid) = segment.split_once(',')?;
+            let (fid, ext) = split_extension(fid);
             Some(NeedlePath {
-                vid: &segment[..comma],
+                vid,
                 fid,
                 ext,
                 filename: None,
@@ -8000,6 +7999,9 @@ pub(crate) mod tests {
             ("/3,01637037d6.jpg", "3", "01637037d6", ".jpg", None),
             ("/3,01637037d6_1", "3", "01637037d6_1", "", None),
             ("/3,01637037d6_1.jpg", "3", "01637037d6_1", ".jpg", None),
+            ("/3,01637037d6.tar,gz", "3", "01637037d6", ".tar,gz", None),
+            ("/a/b/c/3,01637037d6", "3", "01637037d6", "", None),
+            ("/a/b/c/3,01637037d6.jpg", "3", "01637037d6", ".jpg", None),
             // "vid/fid" — Go's case 2.
             ("/3/01637037d6", "3", "01637037d6", "", None),
             ("/3/01637037d6.jpg", "3", "01637037d6", ".jpg", None),
