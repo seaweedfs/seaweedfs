@@ -538,6 +538,12 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 	dstPath := util.FullPath(s3a.toFilerPath(bucket, dstObject))
 	dstDir, dstName := dstPath.DirAndName()
 
+	// There are no chunks to copy, and the remote object goes with the source.
+	if srcEntry.IsInRemoteOnly() {
+		glog.Warningf("RenameObject %s: %s is not cached and cannot be renamed to %s, as other keys are below one of them", bucket, srcObject, dstObject)
+		return s3err.ErrNotImplemented
+	}
+
 	// A manifest chunk is not object data, what it holds is.
 	if _, err := s3a.flattenManifestChunks(context.Background(), srcEntry); err != nil {
 		glog.Errorf("RenameObject %s: resolve manifest chunks of %s: %v", bucket, srcObject, err)
@@ -554,6 +560,7 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 	if err := s3a.mkFileOnce(dstDir, dstName, entryChunks, func(entry *filer_pb.Entry) {
 		copyEntryToTarget(entry, srcEntry)
 		entry.Chunks = entryChunks
+		entry.RemoteEntry = nil // describes the remote object of the source's key
 	}); err != nil {
 		glog.Errorf("RenameObject %s: write %s: %v", bucket, dstObject, err)
 		// Any other failure can follow a stored destination, which holds the copies.

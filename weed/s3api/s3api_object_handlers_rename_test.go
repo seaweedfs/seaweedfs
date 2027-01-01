@@ -473,6 +473,42 @@ func TestRenameKeepsASourceWrittenMeanwhile(t *testing.T) {
 	}
 }
 
+// An object whose body is only on the remote has nothing to copy to the new key. One
+// that is cached is copied, and the new key has no remote object yet.
+func TestRenameBesideNestedKeysInARemoteMount(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	for _, belowSource := range []bool{true, false} {
+		for _, local := range []bool{true, false} {
+			t.Run(fmt.Sprintf("belowSource=%v local=%v", belowSource, local), func(t *testing.T) {
+				filer := newStampingFiler(t)
+				s3a := newPutTestServer(t, startFakeFiler(t, filer))
+				src := &filer_pb.Entry{Name: "src", IsDirectory: belowSource, Attributes: &filer_pb.FuseAttributes{FileSize: 5},
+					RemoteEntry: &filer_pb.RemoteEntry{StorageName: "cloud", RemoteSize: 5}}
+				if belowSource {
+					src.MarkPrefixObject()
+				} else {
+					filer.entries["/buckets/b/dst"] = &filer_pb.Entry{Name: "dst", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+				}
+				if local {
+					src.Content = []byte("local")
+					src.MarkRemoteCut()
+				}
+				filer.entries["/buckets/b/src"] = src
+
+				if !local {
+					require.Equal(t, http.StatusNotImplemented, renameObject(s3a, "src", "dst"))
+					require.EqualValues(t, 5, filer.entries["/buckets/b/src"].GetRemoteEntry().GetRemoteSize())
+					require.Nil(t, filer.entries["/buckets/b/dst"].GetRemoteEntry())
+					return
+				}
+				require.Equal(t, http.StatusOK, renameObject(s3a, "src", "dst"))
+				require.Equal(t, "local", string(filer.entries["/buckets/b/dst"].Content))
+				require.Nil(t, filer.entries["/buckets/b/dst"].RemoteEntry)
+			})
+		}
+	}
+}
+
 // A source that its write owner does not have yet is removed from the default filer.
 func TestRenameRemovesASourceTheOwnerMisses(t *testing.T) {
 	gateway, owner := newStampingFiler(t), newStampingFiler(t)
