@@ -531,19 +531,28 @@ func TestListDirectoryEntriesReadsBatches(t *testing.T) {
 		limit int64
 		names []string
 	}
+	all := []string{"a", "b", "c", "d", "e"}
 	for _, c := range []struct {
 		name          string
 		limit         int64
 		maxBatch      int64
 		maxBatchBytes int
 		queries       []query
+		listed        []string
+		last          string
 	}{
 		{"ends at the limit", 4, 1, 1 << 20,
-			[]query{{"a", 2, []string{"a", "b"}}, {"b", 2, []string{"c", "d"}}, {"d", 1, []string{"e"}}}},
+			[]query{{"a", 2, []string{"a", "b"}}, {"b", 2, []string{"c", "d"}}, {"d", 1, []string{"e"}}},
+			all, "e"},
 		{"ends at a short batch", math.MaxInt64, 1, 1 << 20,
-			[]query{{"a", 2, []string{"a", "b"}}, {"b", 2, []string{"c", "d"}}, {"d", 2, []string{"e"}}}},
+			[]query{{"a", 2, []string{"a", "b"}}, {"b", 2, []string{"c", "d"}}, {"d", 2, []string{"e"}}},
+			all, "e"},
+		{"goes on after the stored name", 100, 1, 1 << 20,
+			[]query{{"a", 2, []string{"a", "b\xff"}}, {"b\xff", 2, nil}},
+			[]string{"a", util.SanitizeUTF8Name("b\xff")}, "b\xff"},
 		{"cut by size", 100, 9, 2 * len(meta),
-			[]query{{"a", 10, []string{"a", "b", "c", "d", "e"}}, {"b", 5, []string{"c", "d", "e"}}, {"d", 5, []string{"e"}}}},
+			[]query{{"a", 10, []string{"a", "b", "c", "d", "e"}}, {"b", 5, []string{"c", "d", "e"}}, {"d", 5, []string{"e"}}},
+			all, "e"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			listMaxBatchRows, listMaxBatchBytes = c.maxBatch, c.maxBatchBytes
@@ -571,8 +580,8 @@ func TestListDirectoryEntriesReadsBatches(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ListDirectoryEntries: %v", err)
 			}
-			if want := []string{"a", "b", "c", "d", "e"}; !reflect.DeepEqual(listed, want) || last != "e" {
-				t.Errorf("listed %v up to %q, want %v", listed, last, want)
+			if !reflect.DeepEqual(listed, c.listed) || last != c.last {
+				t.Errorf("listed %v up to %q, want %v up to %q", listed, last, c.listed, c.last)
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Error(err)

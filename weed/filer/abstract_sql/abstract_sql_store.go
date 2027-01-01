@@ -606,13 +606,13 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 	batch := min(limit, listMaxBatchRows) + 1
 	for {
 		sqlText, args := getSqlList(bucket, string(shortPath), startFileName, prefix, batch)
-		entries, cut, err := readListBatch(ctx, db, sqlText, args, dirPath)
+		rows, cut, err := readListBatch(ctx, db, sqlText, args, dirPath)
 		if err != nil {
 			return lastFileName, err
 		}
-		for _, entry := range entries {
-			lastFileName = entry.Name()
-			more, eachErr := eachEntryFunc(entry)
+		for _, row := range rows {
+			lastFileName = row.name
+			more, eachErr := eachEntryFunc(row.entry)
 			if eachErr != nil {
 				return lastFileName, fmt.Errorf("failed to process eachEntryFunc: %w", eachErr)
 			}
@@ -620,7 +620,7 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 				return lastFileName, nil
 			}
 		}
-		read := int64(len(entries))
+		read := int64(len(rows))
 		if limit -= read; limit < 0 || !cut && read < batch {
 			return lastFileName, nil
 		}
@@ -637,11 +637,18 @@ var (
 	listMaxBatchBytes       = 4 << 20
 )
 
-// readListBatch returns the entries of one listing query, cut after the one
+// listedRow has the name as it is stored, for the next batch to go on after:
+// entry.Name() replaces invalid UTF-8.
+type listedRow struct {
+	name  string
+	entry *filer.Entry
+}
+
+// readListBatch returns the rows of one listing query, cut after the one
 // that reaches listMaxBatchBytes. The rows are closed when it returns: the
 // callback of the listing may need their connection, or wait for a client that
 // needs it.
-func readListBatch(ctx context.Context, db TxOrDB, sqlText string, args []interface{}, dirPath util.FullPath) (entries []*filer.Entry, cut bool, err error) {
+func readListBatch(ctx context.Context, db TxOrDB, sqlText string, args []interface{}, dirPath util.FullPath) (batch []listedRow, cut bool, err error) {
 	rows, err := db.QueryContext(ctx, sqlText, args...)
 	if err != nil {
 		return nil, false, fmt.Errorf("list %s : %v", dirPath, err)
@@ -665,7 +672,7 @@ func readListBatch(ctx context.Context, db TxOrDB, sqlText string, args []interf
 			glog.V(0).InfofCtx(ctx, "scan decode %s : %v", entry.FullPath, err)
 			return nil, false, fmt.Errorf("scan decode %s : %v", entry.FullPath, err)
 		}
-		entries = append(entries, entry)
+		batch = append(batch, listedRow{name, entry})
 		size += len(data)
 		cut = size >= listMaxBatchBytes
 	}
@@ -675,7 +682,7 @@ func readListBatch(ctx context.Context, db TxOrDB, sqlText string, args []interf
 	if err = rows.Err(); err != nil {
 		return nil, false, fmt.Errorf("list %s: %w", dirPath, err)
 	}
-	return entries, cut, nil
+	return batch, cut, nil
 }
 
 func (store *AbstractSqlStore) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
