@@ -656,8 +656,8 @@ What the guest sees:
   about 3 s; the case of a guest on another host than the holder, which in v1 is a Kubernetes pod): the loss is
   noticed by keep-alive (5 s), then the 90 attempts take about 5 s each. Measured: a pending write failed with `EIO`
   after 464 s, about kato + 90 × (2 s + the connect timeout).
-- **Kernel defaults** (`ctrl_loss_tmo` 600 s, `reconnect_delay` 10 s: 60 attempts; the CSI node's connect, which
-  sets neither; the `nvme connect` commands that `mini` and `volume start` print set the tuned values above): a target that does not come back holds I/O for about 600 s when its host refuses
+- **Kernel defaults** (`ctrl_loss_tmo` 600 s, `reconnect_delay` 10 s: 60 attempts; the CSI node's connect
+  of a single-replica volume, and of every volume in releases up to v1.3.2, which sets neither; the `nvme connect` commands that `mini` and `volume start` print set the tuned values above): a target that does not come back holds I/O for about 600 s when its host refuses
   the connection (in one fault run two reads blocked for 552 s and 614 s, about 9 and 10 minutes, then failed with `EIO`), and for about 60 × (10 s + 3 s), some 13
   minutes, when its host is unreachable (derived from the attempt count and the per-attempt connect timeout
   measured above; not run).
@@ -687,10 +687,13 @@ PRIMARY` and its `/status?volume=<id>` shows `"AuthorityRole":"primary"`.
 
 **Kubernetes.** The CSI node stages iSCSI by default (`protocol: iscsi`). With `protocol: nvme` it connects with
 `nvme connect`, a host NQN and host identifier derived from its `--node-id` (two nodes must not have the same one),
-and the kernel defaults, and then (NVMe/TCP only) a pod whose holder does not come back holds I/O for about 600 s when the holder's node is up, and some 13 minutes when the node is powered
-off or unreachable (derived as above): its reads and writes block (processes in uninterruptible sleep, probes that
+and for a volume with more than one replica the settings above: another primary serves it soon, at another address. A
+single replica serves again at its own address or nowhere, so there the kernel defaults stay. Then (NVMe/TCP only) a pod whose holder does not come back holds I/O for about 180 s (single replica: 600 s) when the holder's node is up, and some 8 minutes (13) when the node is powered
+off or unreachable (as above): its reads and writes block (processes in uninterruptible sleep, probes that
 touch the volume time out), then fail. Recovery is by recreating the pod, which stages the volume again on the
-current primary ([operations](operations-v1.md)). The CSI node passing the settings above is planned for a later release.
+current primary ([operations](operations-v1.md)). In releases up to v1.3.2 the CSI node
+connects every volume with the kernel defaults; a volume that is staged keeps the settings it was connected with until it is
+unstaged and staged again.
 
 ## A volume waiting for blockmaster
 

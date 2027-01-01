@@ -87,7 +87,7 @@ type blockingConnectNVMe struct {
 	release chan struct{}
 }
 
-func (b *blockingConnectNVMe) Connect(ctx context.Context, transport FrontendTransport, addr, nqn string) error {
+func (b *blockingConnectNVMe) Connect(ctx context.Context, transport FrontendTransport, addr, nqn string, replicated bool) error {
 	select {
 	case b.entered <- struct{}{}:
 	default:
