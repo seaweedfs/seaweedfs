@@ -623,6 +623,9 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 			if (isGrant || lowerKey == "x-amz-acl") && strings.Join(headerValues, "") == "" {
 				continue // sets no ACL
 			}
+			if strings.HasPrefix(lowerKey, "x-amz-server-side-encryption") && strings.Join(headerValues, "") == "" {
+				continue // encrypts nothing
+			}
 			if isGrant {
 				// The same grantees can be written in several ways, on one line or more.
 				headerValues = []string{CanonicalGrants(strings.Join(headerValues, ","))}
