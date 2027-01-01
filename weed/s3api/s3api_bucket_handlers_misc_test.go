@@ -185,6 +185,19 @@ func TestPutBucketKeepsTheObjectOwnership(t *testing.T) {
 	}
 }
 
+// Object Lock that is asked for in the query without a presigned signature is not left out.
+func TestPutBucketObjectLockInTheQuery(t *testing.T) {
+	f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+	s3a := newPutTestServer(t, startFakeFiler(t, f))
+	s3a.iam = &IdentityAccessManagement{}
+	s3a.bucketRegistry = NewBucketRegistry(s3a)
+	w := httptest.NewRecorder()
+	s3a.PutBucketHandler(w, newBucketRequest(http.MethodPut, "locked", "x-amz-bucket-object-lock-enabled=true", ""))
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body)
+	require.Contains(t, w.Body.String(), "InvalidRequest")
+	require.Empty(t, f.entries)
+}
+
 // The ownership header needs s3:PutBucketOwnershipControls besides
 // s3:CreateBucket, as PUT ?ownershipControls does.
 func TestPutBucketObjectOwnershipNeedsItsPermission(t *testing.T) {

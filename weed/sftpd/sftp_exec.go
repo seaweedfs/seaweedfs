@@ -10,6 +10,7 @@ import (
 	"hash"
 	"io"
 	"math"
+	"os"
 	"path"
 	"regexp"
 	"strings"
@@ -211,15 +212,17 @@ func (fs *SftpServer) hashDecrypted(ctx context.Context, absPath string, entry *
 	return err
 }
 
-// df prints the filer's volume capacity in df -k format; the path has to
-// exist inside the user's home
+// df prints the filer's volume capacity in df -k format, which is the same for
+// every path. A path that the user may read has to exist.
 func (fs *SftpServer) df(ctx context.Context, out io.Writer, userPath string) error {
 	if userPath == "" {
 		userPath = "/"
 	}
 	absPath, err := fs.toAbsolutePath(operandPath(userPath))
 	if err == nil {
-		_, err = fs.getEntry(absPath)
+		if _, err = fs.checkedEntry(absPath, "read"); errors.Is(err, os.ErrPermission) {
+			err = nil
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("df: %s: %w", userPath, err)

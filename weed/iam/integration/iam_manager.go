@@ -25,8 +25,11 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
 // maxPoliciesForEvaluation defines an upper bound on the number of policies that
@@ -69,12 +72,14 @@ type IAMManager struct {
 	oidcAuditSink        OIDCProviderAuditSink
 	revocationStore      SessionRevocationStore
 	filerAddressProvider func() string // Function to get current filer address
+	filerDialOption                    // set before Initialize, which passes it to the stores
 	initialized          bool
 }
 
 // SetOIDCProviderAuditSink configures the lifecycle event sink. When nil
 // (default), GlogAuditSink is used so events still surface in logs.
 func (m *IAMManager) SetOIDCProviderAuditSink(sink OIDCProviderAuditSink) {
+	passGrpcDialOption(sink, m.grpcDialOption)
 	m.oidcAuditSink = sink
 }
 
@@ -102,6 +107,7 @@ func (m *IAMManager) emitOIDCAudit(ctx context.Context, eventType OIDCProviderAu
 // session is considered live until natural expiry). Operators who want
 // revocation must wire a store explicitly.
 func (m *IAMManager) SetSessionRevocationStore(store SessionRevocationStore) {
+	passGrpcDialOption(store, m.grpcDialOption)
 	m.revocationStore = store
 }
 
@@ -816,12 +822,18 @@ func (m *IAMManager) Initialize(config *IAMConfig, filerAddressProvider func() s
 	if err := m.policyEngine.InitializeWithProvider(config.Policy, m.filerAddressProvider); err != nil {
 		return fmt.Errorf("failed to initialize policy engine: %w", err)
 	}
+	if m.grpcDialOption != nil {
+		m.policyEngine.SetFilerClient(func(_ context.Context, streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+			return pb.WithGrpcFilerClient(streamingMode, 0, pb.ServerAddress(m.getFilerAddress()), m.grpcDialOption, security.FilerAdminToken, fn)
+		})
+	}
 
 	// Initialize role store
 	roleStore, err := m.createRoleStoreWithProvider(config.Roles, m.filerAddressProvider)
 	if err != nil {
 		return fmt.Errorf("failed to initialize role store: %w", err)
 	}
+	passGrpcDialOption(roleStore, m.grpcDialOption)
 	m.roleStore = roleStore
 
 	// Initialize OIDC provider store
@@ -840,6 +852,7 @@ func (m *IAMManager) initOIDCProviderStore(config *IAMConfig) error {
 	if err != nil {
 		return err
 	}
+	passGrpcDialOption(store, m.grpcDialOption)
 	m.staticOIDCProviders = staticOIDCProviderRecords(config.STS)
 	m.installOIDCProviderStore(store)
 	return nil
@@ -1516,6 +1529,14 @@ func (m *IAMManager) RoleStoreDirectory() string {
 		store = cached.adapter.store
 	}
 	if filerStore, ok := store.(*FilerRoleStore); ok {
+		return filerStore.basePath
+	}
+	return ""
+}
+
+// OIDCProviderStoreDirectory is RoleStoreDirectory for the OIDC provider store.
+func (m *IAMManager) OIDCProviderStoreDirectory() string {
+	if filerStore, ok := m.currentOIDCProviderStore().(*FilerOIDCProviderStore); ok {
 		return filerStore.basePath
 	}
 	return ""

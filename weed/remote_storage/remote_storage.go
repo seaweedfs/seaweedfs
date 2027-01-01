@@ -127,6 +127,10 @@ var (
 // for what is in it, such as old versions that ListDirectory does not show.
 var ErrBucketNotEmpty = errors.New("the remote bucket is not empty")
 
+// ErrFileTooLarge is returned by WriteFile for a file that the remote does not
+// take at any try.
+var ErrFileTooLarge = errors.New("the file is too large for the remote")
+
 // ErrBucketNotFound is returned by ListDirectory when the remote says that the
 // bucket does not exist.
 var ErrBucketNotFound = errors.New("the remote bucket does not exist")

@@ -9,6 +9,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/bootstrap"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/reader"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/scheduler"
@@ -233,30 +234,31 @@ func TestRunShard_NilWalkerOnRecoveryIsNoop(t *testing.T) {
 func TestRunShard_WalkerErrorPropagates(t *testing.T) {
 	// A walker failure must surface as the runShard error so the daily
 	// run treats the shard as interrupted, and must NOT advance the
-	// cursor (the seeded cursor stays).
+	// cursor (the seeded cursor stays). The same for an object that the
+	// walk left behind, or no later pass would look for it.
 	snap := snapshotWithRule(t, 30)
-	p := newMemPersister()
 	var stale [32]byte
 	for i := range stale {
 		stale[i] = 0xCC
 	}
-	require.NoError(t, p.Save(context.Background(), 7, Cursor{TsNs: 42, RuleSetHash: stale}))
+	for _, walkErr := range []error{errors.New("walker boom"), bootstrap.ErrUnresolved} {
+		p := newMemPersister()
+		require.NoError(t, p.Save(context.Background(), 7, Cursor{TsNs: 42, RuleSetHash: stale}))
 
-	cfg := Config{
-		Persister: p,
-		Walker: func(_ context.Context, _ *engine.Snapshot, _ []int) (time.Time, error) {
-			return time.Time{}, errors.New("walker boom")
-		},
+		cfg := Config{
+			Persister: p,
+			Walker: func(_ context.Context, _ *engine.Snapshot, _ []int) (time.Time, error) {
+				return time.Time{}, walkErr
+			},
+		}
+		runNow := time.Unix(1_700_000_000, 0).UTC()
+		require.ErrorIs(t, runShard(context.Background(), cfg, snap, runNow, 7, nil, nil), walkErr)
+
+		// Cursor untouched.
+		got, _, _ := p.Load(context.Background(), 7)
+		assert.Equal(t, int64(42), got.TsNs, "walker failure must leave cursor unchanged")
+		assert.Equal(t, stale, got.RuleSetHash)
 	}
-	runNow := time.Unix(1_700_000_000, 0).UTC()
-	err := runShard(context.Background(), cfg, snap, runNow, 7, nil, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "walker boom")
-
-	// Cursor untouched.
-	got, _, _ := p.Load(context.Background(), 7)
-	assert.Equal(t, int64(42), got.TsNs, "walker failure must leave cursor unchanged")
-	assert.Equal(t, stale, got.RuleSetHash)
 }
 
 // The "matching cursor doesn't invoke walker" case is implicit: the

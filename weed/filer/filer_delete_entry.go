@@ -832,7 +832,7 @@ func (f *Filer) bucketCollection(ctx context.Context, bucket string) (collection
 	// collection, so a bucket resolving there shares it with them. The
 	// metadata-log collections back internal log volumes, and the default one
 	// can serve other filers even when this one logs elsewhere.
-	if collection == f.metaLogCollection || collection == defaultMetaLogCollection {
+	if _, isMetaLog := MetaLogCollectionGroup(collection); isMetaLog || collection == f.metaLogCollection {
 		return ""
 	}
 	if f.metaLogTargetCollection != "" && collection == f.metaLogTargetCollection {

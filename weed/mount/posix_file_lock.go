@@ -183,9 +183,11 @@ func findConflict(locks []lockRange, proposed lockRange) (lockRange, bool) {
 
 // insertAndCoalesce inserts a lock for the given owner, replacing/splitting any
 // existing same-owner locks that overlap. Adjacent same-type locks are merged.
+// A write lock that becomes a read lock lets waiting readers in.
 // Caller must hold il.mu.
 func insertAndCoalesce(il *inodeLocks, lk lockRange) {
 	owner := lk.Owner
+	downgraded := false
 
 	var kept []lockRange
 	for _, h := range il.locks {
@@ -220,6 +222,7 @@ func insertAndCoalesce(il *inodeLocks, lk lockRange) {
 			continue
 		}
 		// Different type: truncate or split the existing lock.
+		downgraded = downgraded || lk.Typ == f_RDLCK
 		if h.Start < lk.Start {
 			// Left portion survives.
 			left := h
@@ -239,6 +242,9 @@ func insertAndCoalesce(il *inodeLocks, lk lockRange) {
 		return kept[i].Start < kept[j].Start
 	})
 	il.locks = kept
+	if downgraded {
+		wakeEligibleWaiters(il)
+	}
 }
 
 // removeLocks removes or splits matching locks in the given range.

@@ -91,6 +91,34 @@ func TestRenameDestinationHonorsExistingObjectTagDeny(t *testing.T) {
 	}
 }
 
+// A writer that the policy refuses does not learn whether a precondition holds.
+func TestExistingObjectTagDenyComesBeforePreconditions(t *testing.T) {
+	s3a, filer := tagDenyServer(t, "", "s3:PutObject")
+	for _, key := range []string{"protected", "plain"} {
+		putAsTagDenyWriter(t, s3a, key)
+	}
+	filer.setExtended("/buckets/b/protected", map[string]string{s3_constants.AmzObjectTaggingPrefix + "protected": "true"})
+
+	complete := func(key string) *http.Request {
+		return objectRequest(http.MethodPost, key, "uploadId="+s3a.generateUploadID(key), "<CompleteMultipartUpload></CompleteMultipartUpload>")
+	}
+	put := func(key string) *http.Request { return objectRequest(http.MethodPut, key, "", "new") }
+	for name, tc := range map[string]struct {
+		request func(key string) *http.Request
+		handler http.HandlerFunc
+	}{"PutObject": {put, s3a.PutObjectHandler}, "CompleteMultipartUpload": {complete, s3a.CompleteMultipartUploadHandler}} {
+		for key, want := range map[string]int{"protected": http.StatusForbidden, "plain": http.StatusPreconditionFailed} {
+			for header, value := range map[string]string{s3_constants.IfNoneMatch: "*", s3_constants.IfMatch: `"other"`} {
+				r := tc.request(key)
+				r.Header.Set(header, value)
+				w := httptest.NewRecorder()
+				tc.handler(w, asTagDenyWriter(r))
+				require.Equal(t, want, w.Code, "%s %s %s: %s", name, key, header, w.Body)
+			}
+		}
+	}
+}
+
 // Whether a GOVERNANCE retention can be bypassed is decided on the tags of the
 // version whose retention it lifts.
 func TestGovernanceBypassHonorsExistingObjectTagDeny(t *testing.T) {
