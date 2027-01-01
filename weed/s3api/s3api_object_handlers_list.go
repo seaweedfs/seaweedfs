@@ -1324,7 +1324,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 	// those, but a prefix or marker can lead this walk into their folder.
 	isVersionFile := func(e *filer_pb.Entry) bool {
 		return len(e.Extended[s3_constants.ExtVersionIdKey]) > 0 &&
-			s3a.isVersionFileKey(strings.TrimPrefix(dir+"/"+e.Name, s3a.bucketPrefix(bucket)), e.Extended)
+			s3a.isStoredVersion(strings.TrimPrefix(dir+"/"+e.Name, s3a.bucketPrefix(bucket)), e.Extended)
 	}
 	emitDir := func(e *filer_pb.Entry, matchedPrefixDir bool) error {
 		blockKey := e.Name + "/"

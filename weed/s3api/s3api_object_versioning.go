@@ -3465,7 +3465,7 @@ func (s3a *S3ApiServer) recoverLatestListEntryByScan(bucket, normalizedObject st
 		return nil, fmt.Errorf("read %s/%s: %w", bucket, normalizedObject, regularErr)
 	}
 	hasNull := regularErr == nil && isNullVersionObject(regularEntry, normalizedObject) &&
-		!s3a.isVersionFileKey(normalizedObject, regularEntry.Extended)
+		!s3a.isStoredVersion(normalizedObject, regularEntry.Extended)
 	if hasNull && nullIsLatest {
 		return regularEntry, nil
 	}

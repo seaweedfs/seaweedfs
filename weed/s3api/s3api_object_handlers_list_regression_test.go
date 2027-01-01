@@ -235,13 +235,15 @@ func TestListFilerEntriesHidesVersionFiles(t *testing.T) {
 	}
 	deleteMarker := withVersion("v_a1", "a1")
 	deleteMarker.Extended[s3_constants.ExtDeleteMarkerKey] = []byte("true")
+	nullMarker := withVersion("v_null", "null")
+	nullMarker.Extended[s3_constants.ExtDeleteMarkerKey] = []byte("true")
 	// writing a key below a version file makes the file a directory
 	promoted := withVersion("v_a3", "a3")
 	promoted.MarkPrefixObject()
 	promotedUnmarked := withVersion("v_a4", "a4")
 	promotedUnmarked.IsDirectory = true
 	promotedUnmarked.Content = []byte("body")
-	versions := []*filer_pb.Entry{deleteMarker, withVersion("v_a2", "a2"), promoted, promotedUnmarked, withVersion("v_null", "null")}
+	versions := []*filer_pb.Entry{deleteMarker, withVersion("v_a2", "a2"), promoted, promotedUnmarked, nullMarker}
 	filer := &fakeBucketDeleteFiler{entriesByDir: map[string][]*filer_pb.Entry{
 		"/buckets/test":                 {newDir("d"), newDir("o.versions"), newDir("u.versions")},
 		"/buckets/test/d":               {newDir(".versions")},
@@ -254,6 +256,7 @@ func TestListFilerEntriesHidesVersionFiles(t *testing.T) {
 		// a key below "v_a2.versions/" lets the version file pass for that history's null object
 		"/buckets/test/s.versions":               {withVersion("v_a2", "a2"), plainFile("v_a2.b"), newDir("v_a2.versions"), plainFile("v_a2z")},
 		"/buckets/test/s.versions/v_a2.versions": {plainFile("x")},
+		"/buckets/test/n.versions":               {withVersion("v_null", "null")}, // a key of its own
 		"/buckets/bucket.versions":               {withVersion("v_null", "null")},
 	}}
 	s3a := newFailoverTestServer(t, startFakeFiler(t, filer))
@@ -280,6 +283,7 @@ func TestListFilerEntriesHidesVersionFiles(t *testing.T) {
 			{"test", "u.versions/v", "", []string{"u.versions/v_a", "u.versions/very"}},
 			{"test", "w.versions/v", "", []string{"w.versions/v_a"}},
 			{"test", "s.versions/v_a2", "", []string{"s.versions/v_a2.b", "s.versions/v_a2z"}},
+			{"test", "n.versions/v", "", []string{"n.versions/v_null"}},
 			{"bucket.versions", "v", "", []string{"v_null"}},
 		} {
 			for _, delimiter := range []string{"", "/", "a2"} {
