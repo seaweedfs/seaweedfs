@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
@@ -81,12 +82,13 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 	// reports whether they changed. What it wrote is removed again when the
 	// commit fails.
 	var repair *manifestRepair
+	readOnly := func() bool { return false }
 	defer func() { repair.discard(r.Context()) }()
-	repairManifests := func(location string) bool {
+	repairManifests := func(location string, vend func() iceberg.Properties) bool {
 		if repair != nil {
 			return false
 		}
-		repair = s.newManifestRepair(location)
+		repair = s.newManifestRepair(r, location, vend)
 		repaired, changed := repair.repairAddSnapshotUpdates(r.Context(), raw.Updates)
 		if !changed {
 			return false
@@ -245,7 +247,14 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 					writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 					return
 				}
-				repairManifests(location)
+				repairManifests(location, func() iceberg.Properties {
+					if latestMarker == nil {
+						return nil
+					}
+					stage := stageCreateStagedTablePath(namespace, tableName, tableUUID) + ".json"
+					return s.vendCredentials(vendingFor(r, bucketName, namespace, tableName, stagedAt, stage), location,
+						s.dataAccess(r, bucketName, namespace, tableName, "", readOnly))
+				})
 
 				result, reqErr := s.finalizeCreateOnCommit(s3tables.WithNamespaceCreatedAt(r.Context(), namespaceCreatedAt), createOnCommitInput{
 					bucketARN:         bucketARN,
@@ -353,7 +362,10 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 		if reqErr == nil {
 			reqErr = keepsLocation(currentMetadata, newMetadata)
 		}
-		if reqErr == nil && repairManifests(location) {
+		if reqErr == nil && repairManifests(location, func() iceberg.Properties {
+			return s.vendCredentials(vendingFor(r, bucketName, namespace, tableName, getResp.CreatedAt, ""), location,
+				s.dataAccess(r, bucketName, namespace, tableName, location, readOnly))
+		}) {
 			newMetadata, reqErr = buildCommitMetadata(currentMetadata, getResp.MetadataLocation, req.Updates)
 		}
 		if reqErr != nil {

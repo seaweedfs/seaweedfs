@@ -47,15 +47,15 @@ func newFakeManifestStore() *fakeManifestStore {
 	return &fakeManifestStore{files: map[string][]byte{}, saved: map[string][]byte{}}
 }
 
-func (f *fakeManifestStore) loadFile(_ context.Context, location string) ([]byte, error) {
+func (f *fakeManifestStore) loadFile(_ context.Context, location string) ([]byte, map[string][]byte, error) {
 	f.loads = append(f.loads, location)
 	if data, ok := f.files[location]; ok {
-		return data, nil
+		return data, nil, nil
 	}
-	return nil, fmt.Errorf("no file at %s", location)
+	return nil, nil, fmt.Errorf("no file at %s", location)
 }
 
-func (f *fakeManifestStore) saveFile(_ context.Context, location string, data []byte) error {
+func (f *fakeManifestStore) saveFile(_ context.Context, location string, data []byte, _ map[string][]byte) error {
 	if _, taken := f.files[location]; taken {
 		return filer_pb.ErrEntryAlreadyExists
 	}
