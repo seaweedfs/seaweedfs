@@ -179,7 +179,7 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 			extended[ExtendedKeyTags] = tagsBytes
 		}
 		if err := h.createDirectoryExclusive(r.Context(), client, bucketPath, extended); err != nil {
-			if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+			if errors.Is(err, filer_pb.ErrEntryAlreadyExists) || errors.Is(err, filer_pb.ErrBucketNameTaken) {
 				taken = err // an answer, not a filer failure
 				return nil
 			}
@@ -192,7 +192,7 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 		err = taken
 	}
 
-	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) || errors.Is(err, filer_pb.ErrBucketNameTaken) {
 		h.writeError(w, http.StatusConflict, ErrCodeBucketAlreadyExists, fmt.Sprintf("table bucket %s already exists", req.Name))
 		return err
 	}
