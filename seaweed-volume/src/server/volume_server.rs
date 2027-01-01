@@ -172,6 +172,43 @@ pub struct VolumeServerState {
 }
 
 impl VolumeServerState {
+    /// Apply the whitelist and the JWT keys of security.toml as it is now, on a
+    /// SIGHUP. Mirrors Go's `VolumeServer.Reload`.
+    pub fn reload_security_config(&self) {
+        use crate::security::SigningKey;
+
+        tracing::info!("Reloading security config...");
+        let sec = crate::config::parse_security_config(&self.security_file);
+        if !sec.file_read {
+            tracing::warn!(
+                "SIGHUP: security config cannot be read, keeping the whitelist and the keys in effect"
+            );
+            return;
+        }
+        let mut guard = self.guard.write().unwrap();
+        // An empty whitelist admits every host, so a guard.white_list that is
+        // gone does not end the list in effect; one that is set to "" does.
+        if self.cli_white_list.is_empty() && sec.guard_white_list.is_none() {
+            if guard.has_whitelist() {
+                tracing::warn!(
+                    "SIGHUP: guard.white_list is not set, keeping the whitelist in effect"
+                );
+            }
+        } else {
+            let mut whitelist = self.cli_white_list.clone();
+            whitelist.extend(sec.guard_white_list.into_iter().flatten());
+            guard.update_whitelist(&whitelist);
+        }
+        guard.update_signing_keys(
+            SigningKey(sec.jwt_signing_key),
+            sec.jwt_signing_expires,
+            SigningKey(sec.jwt_read_signing_key),
+            sec.jwt_read_signing_expires,
+            SigningKey(sec.jwt_previous_signing_key),
+            SigningKey(sec.jwt_previous_read_signing_key),
+        );
+    }
+
     /// Return the per-vid EC lifecycle lock, creating it on first use. Entries
     /// are never reaped.
     pub fn ec_lifecycle_lock(
@@ -321,7 +358,7 @@ fn request_remote_addr(request: &Request) -> Option<SocketAddr> {
         .map(|info| info.0)
 }
 
-fn request_is_whitelisted(state: &VolumeServerState, request: &Request) -> bool {
+pub(crate) fn request_is_whitelisted(state: &VolumeServerState, request: &Request) -> bool {
     request_remote_addr(request)
         .map(|remote_addr| {
             state

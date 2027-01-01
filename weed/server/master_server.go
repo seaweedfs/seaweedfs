@@ -806,9 +806,7 @@ func (ms *MasterServer) Reload() {
 
 	util.LoadConfiguration("security", false)
 	v := util.GetViper()
-	ms.guard.UpdateWhiteList(append(ms.option.WhiteList,
-		util.StringSplit(v.GetString("guard.white_list"), ",")...),
-	)
+	ms.guard.ReloadWhiteList(ms.option.WhiteList)
 	ms.guard.UpdateSigningKeys(
 		v.GetString("jwt.signing.key"),
 		v.GetInt("jwt.signing.expires_after_seconds"),

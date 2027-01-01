@@ -250,8 +250,7 @@ func (vs *VolumeServer) Reload() {
 	glog.V(0).Infoln("Reload volume server...")
 
 	util.LoadConfiguration("security", false)
-	v := util.GetViper()
-	vs.guard.UpdateWhiteList(append(vs.whiteList, util.StringSplit(v.GetString("guard.white_list"), ",")...))
+	vs.guard.ReloadWhiteList(vs.whiteList)
 	vs.guard.ReloadSigningKeys("jwt.signing")
 }
 

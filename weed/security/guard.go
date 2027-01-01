@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -110,11 +111,9 @@ func (g *Guard) ChunkManifestKeys() (signingKey, previousSigningKey SigningKey, 
 	return st.signingKey, st.previousSigningKey, st.expiresAfterSec
 }
 
+// WhiteList wraps f with the check of the whitelist in effect at each request:
+// a reload can turn it on.
 func (g *Guard) WhiteList(f http.HandlerFunc) http.HandlerFunc {
-	if !g.state.Load().isWriteActive {
-		//if no security needed, just skip all checking
-		return f
-	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if err := g.checkWhiteList(w, r); err != nil {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -247,6 +246,25 @@ func freshKey(fresh *util.ViperProxy, name string) string {
 		return fresh.GetString(name)
 	}
 	return util.GetViper().GetString(name)
+}
+
+// ReloadWhiteList makes the whitelist that of the command line plus
+// guard.white_list as security.toml sets it now. Like ReloadSigningKeys it reads
+// the file anew. An empty whitelist admits every host, so without one on the
+// command line only a white_list that is set to "" ends the one in effect.
+func (g *Guard) ReloadWhiteList(flagList []string) {
+	fresh, used, _ := util.ReadConfiguration("security", "")
+	if used == "" {
+		glog.Warningf("reload guard.white_list: security.toml cannot be read, keeping the whitelist in effect")
+		return
+	}
+	if len(flagList) == 0 && !fresh.IsSet("guard.white_list") {
+		if !g.state.Load().isEmptyWhiteList {
+			glog.Warningf("reload guard.white_list: %s does not set it, keeping the whitelist in effect", used)
+		}
+		return
+	}
+	g.UpdateWhiteList(append(slices.Clone(flagList), util.StringSplit(fresh.GetString("guard.white_list"), ",")...))
 }
 
 func (g *Guard) UpdateWhiteList(whiteList []string) {

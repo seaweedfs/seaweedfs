@@ -362,6 +362,10 @@ impl Guard {
         true
     }
 
+    pub fn has_whitelist(&self) -> bool {
+        !self.whitelist_ips.is_empty() || !self.whitelist_cidrs.is_empty()
+    }
+
     /// Whether any write-side control is configured: a non-empty whitelist or a
     /// signing key. Mirrors Go's non-nil `guard` -- when this is false, every
     /// caller is allowed and admin RPCs need not carry peer info.

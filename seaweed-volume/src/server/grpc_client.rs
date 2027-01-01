@@ -411,6 +411,7 @@ pub(crate) mod tests {
             disk_types: vec![],
             idx_folder: String::new(),
             white_list: vec![],
+            cli_white_list: vec![],
             fix_jpg_orientation: false,
             read_mode: ReadMode::Local,
             dat_read_mode: crate::storage::dat_read_mode::DatReadMode::Buffered,
