@@ -549,8 +549,12 @@ func TestAnswersWithoutPermission(t *testing.T) {
 		"list":   func(p string) error { _, err := fs.listDir(sftp.NewRequest("List", p)); return err },
 	} {
 		want := op("/t/bob/none")
-		if name != "df" && !errors.Is(want, sftp.ErrSSHFxPermissionDenied) {
-			t.Errorf("%s of a missing path: %v, want a refusal", name, want)
+		var refusal error = sftp.ErrSSHFxPermissionDenied
+		if name == "df" {
+			refusal = nil // the capacity is the same for every path
+		}
+		if !errors.Is(want, refusal) {
+			t.Errorf("%s of a missing path: %v, want %v", name, want, refusal)
 		}
 		for _, p := range []string{"/t/bob/name", "/t/bob/dir", "/t/bob/link"} {
 			if got := op(p); strings.ReplaceAll(fmt.Sprint(got), p, "P") != strings.ReplaceAll(fmt.Sprint(want), "/t/bob/none", "P") {
