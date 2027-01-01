@@ -25,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
@@ -724,7 +725,7 @@ func TestRowsCircuitBreaker(t *testing.T) {
 }
 
 // A put waits for an upload slot, and is refused in the S3 Tables envelope
-// when none comes free, before its body is buffered for authentication.
+// when none comes free.
 func TestRowsUploadLimit(t *testing.T) {
 	s3a, router := newRowsTestServer(t)
 	addRowsIdentity(s3a, "full", append(append([]Action{}, rowsTestPutActions...), s3_constants.S3TABLES_ACTION_GET_CHANNEL)...)
@@ -747,6 +748,62 @@ func TestRowsUploadLimit(t *testing.T) {
 		http.StatusTooManyRequests, s3tables.ErrCodeTooManyRequestsException, "")
 	requireRowsResponse(t, serveRows(router, newSignedGetChannel(t, "full", query)),
 		http.StatusNotFound, s3tables.ErrCodeNotFoundException, "channel does not exist")
+}
+
+// A put gets its upload slot once its signature is checked, which takes the
+// whole body of one that does not declare its hash.
+func TestRowsUploadSlotIsNotHeldForABodyOnItsWay(t *testing.T) {
+	s3a, router := newRowsTestServer(t)
+	addRowsIdentity(s3a, "full", rowsTestPutActions...)
+	body := []byte("{\"id\":1}\n")
+	query := rowsQuery(rowsTestTableARN)
+	s3a.option.ConcurrentFileUploadLimit = 1
+	s3a.option.InflightUploadDataTimeout = 50 * time.Millisecond
+	s3a.inFlightDataLimitCond = sync.NewCond(new(sync.Mutex))
+	s3a.cb = &CircuitBreaker{counters: make(map[string]*int64), limitations: make(map[string]int64), s3a: s3a}
+
+	slow := newSignedPutRows(t, "full", query, body)
+	sent, sender := io.Pipe()
+	slow.Body = sent
+	answered := make(chan rowsResponse, 1)
+	go func() { answered <- serveRows(router, slow) }()
+	_, _ = sender.Write(body[:1]) // returns once the server reads the body
+
+	requireRowsResponse(t, serveRows(router, newSignedPutRows(t, "full", query, body)),
+		http.StatusBadRequest, s3tables.ErrCodeBadRequestException, "not enabled")
+	_, _ = sender.Write(body[1:])
+	sender.Close()
+	requireRowsResponse(t, <-answered, http.StatusBadRequest, s3tables.ErrCodeBadRequestException, "not enabled")
+}
+
+func TestBodyIsNotReadForAnUnknownAccessKey(t *testing.T) {
+	_, router := newRowsTestServer(t)
+	body := []byte("{\"id\":1}\n")
+	r := newSignedPutRows(t, "nobody", rowsQuery(rowsTestTableARN), body)
+	unread := bytes.NewReader(body)
+	r.Body = io.NopCloser(unread)
+	requireRowsResponse(t, serveRows(router, r), http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "")
+	if unread.Len() != len(body) {
+		t.Fatalf("read %d bytes of the body", len(body)-unread.Len())
+	}
+}
+
+func TestClientAddress(t *testing.T) {
+	s3a := &S3ApiServer{iam: &IdentityAccessManagement{}}
+	s3a.iam.SetTrustedProxies(policy_engine.NewTrustedProxies([]string{"10.0.0.1"}))
+	for _, tc := range []struct{ peer, forwarded, want string }{
+		{"192.0.2.7:1000", "", "192.0.2.7"},
+		{"192.0.2.7:1000", "198.51.100.1", "192.0.2.7"},
+		{"10.0.0.1:1000", "198.51.100.1", "198.51.100.1"},
+		{"[2001:db8:1:2:3::4]:1000", "", "2001:db8:1:2::"},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.RemoteAddr = tc.peer
+		r.Header.Set("X-Forwarded-For", tc.forwarded)
+		if got := s3a.ClientAddress(r); got != tc.want {
+			t.Errorf("%s for %q: %s, want %s", tc.peer, tc.forwarded, got, tc.want)
+		}
+	}
 }
 
 type fakeRowIngester struct {
