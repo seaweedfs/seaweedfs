@@ -267,6 +267,27 @@ func TestGetPartOfAVersionIsDecidedOnItsTags(t *testing.T) {
 	}
 }
 
+// The object that is at the key by now has no say in whether the version is read.
+func TestGetPartOfAReplacedVersionIsAllowedByItsTags(t *testing.T) {
+	statements := tagStatement("Allow", "s3:GetObject", classIsPublic) + `,` + strings.Replace(allowBucketReads, `"s3:GetObject",`, "", 1)
+	for _, policyOf := range []string{"bucket", "user", "session"} {
+		t.Run("policy of the "+policyOf, func(t *testing.T) {
+			s3a, filer, reader := tagPolicyServer(t, s3_constants.VersioningEnabled, policyOf, statements)
+			upload := func(class string) string {
+				uploadID, etag := startTaggedUpload(t, s3a, filer, "k", class)
+				completeTaggedUpload(t, s3a, "k", uploadID, etag)
+				return uploadID
+			}
+			first, second, third := upload("public"), upload("secret"), upload("public")
+			assert.True(t, reader.reads(t, s3a, "k", first))
+			assert.False(t, reader.reads(t, s3a, "k", second))
+			assert.True(t, reader.reads(t, s3a, "k", third))
+			upload("secret")
+			assert.True(t, reader.reads(t, s3a, "k", third), "not the latest any more")
+		})
+	}
+}
+
 // An open upload is no existing object to the requests that write, list or end it.
 func TestOpenUploadIsContinuedWhateverItsTags(t *testing.T) {
 	for _, policyOf := range []string{"bucket", "user", "session"} {

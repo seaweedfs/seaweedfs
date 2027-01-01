@@ -254,7 +254,7 @@ func (s3a *S3ApiServer) authorizeArchiveRead(r *http.Request, bucket, archive, v
 
 // objectEntryForPolicy returns the attributes that conditions on the tags of a
 // key are decided on before the key is read. A member has those of its archive,
-// and a part that GetPart reads from an open upload those of the upload.
+// and a part that GetPart reads those of the upload, or of what it became.
 func (s3a *S3ApiServer) objectEntryForPolicy(r *http.Request, bucket, object string) (map[string][]byte, bool) {
 	if query := r.URL.Query(); r.Method == http.MethodGet && query.Has("part") && query.Has("uploadId") &&
 		s3a.checkUploadId(object, query.Get("uploadId")) == nil {
@@ -264,6 +264,13 @@ func (s3a *S3ApiServer) objectEntryForPolicy(r *http.Request, bucket, object str
 		}
 		if isMultipartUploadEntry(upload) {
 			return upload.Extended, true
+		}
+		completed, err := s3a.uploadCompleted(bucket, query.Get("uploadId"), object)
+		if err != nil {
+			return nil, false
+		}
+		if completed != nil {
+			return completed.Extended, true
 		}
 	}
 	versionId := policy_engine.RequestVersionId(r)
