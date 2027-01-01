@@ -2955,73 +2955,14 @@ func (iam *IdentityAccessManagement) resyncIAMManagerPolicies() {
 
 // PruneBucketFromConfiguration removes any identity actions scoped to the given
 // bucket (e.g. "Read:bucket", "Write:bucket/prefix") from the persisted S3 IAM
-// configuration. Wildcarded resources and global actions are preserved because
-// they may cover other buckets. Static (read-only) identities are not touched.
-//
-// Updates are applied per-identity via the credential store's ChangeUser path,
-// which changes only the actions of the affected user records. This avoids a
-// read-modify-write cycle that could clobber unrelated concurrent IAM edits.
-// Returns true if any identity was updated.
+// configuration. Returns true if any identity was updated.
 func (iam *IdentityAccessManagement) PruneBucketFromConfiguration(ctx context.Context, bucket string) (bool, error) {
 	if iam == nil || iam.credentialManager == nil || bucket == "" {
 		return false, nil
 	}
-	usernames, err := iam.credentialManager.ListUsers(ctx)
-	if err != nil {
-		return false, err
-	}
-	scoped := func(action string) bool { return actionScopedToBucket(action, bucket) }
-	changed := false
-	var firstErr error
-	for _, username := range usernames {
-		if iam.IsStaticIdentity(username) {
-			continue
-		}
-		ident, err := iam.credentialManager.GetUser(ctx, username)
-		if err != nil {
-			if errors.Is(err, credential.ErrUserNotFound) {
-				continue
-			}
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		if ident == nil || ident.IsStatic || !slices.ContainsFunc(ident.Actions, scoped) {
-			continue
-		}
-		if err := iam.credentialManager.ChangeUser(ctx, username, func(stored *iam_pb.Identity) error {
-			stored.Actions = slices.DeleteFunc(stored.Actions, scoped)
-			return nil
-		}); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		changed = true
-	}
 	// In-memory identities refresh via the filer metadata subscription
 	// (onIamConfigChange), which fans the update out to every S3 server.
-	return changed, firstErr
-}
-
-// actionScopedToBucket reports whether a configured action string like
-// "Read:bucket", "Write:bucket/prefix" or "Write:bucket/prefix/*" is scoped
-// exclusively to the given bucket. A wildcard in the bucket segment (e.g. "*"
-// or "buck*/x") may cover other buckets and is never single-bucket scoped; a
-// wildcard confined to the object path stays scoped to this bucket.
-func actionScopedToBucket(action, bucket string) bool {
-	idx := strings.Index(action, ":")
-	if idx < 0 {
-		return false
-	}
-	resource := action[idx+1:]
-	bucketSeg, _, _ := strings.Cut(resource, "/")
-	if strings.ContainsAny(bucketSeg, "*?") {
-		return false
-	}
-	return bucketSeg == bucket
+	return iam.credentialManager.RemoveBucketFromUsers(ctx, bucket)
 }
 
 // LoadS3ApiConfigurationFromCredentialManager loads configuration using the credential manager
