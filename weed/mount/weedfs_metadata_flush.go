@@ -165,6 +165,9 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 		go fh.dirtyPages.SealData() // which waits for a free upload slot
 		return nil                  // a pass after its upload publishes it
 	}
+	if fh.appendKept != nil && fh.keptOverBase() {
+		return nil // the next close or fsync has the filer append it
+	}
 
 	unstored := fh.unstoredRanges()
 	if fh.dirtyPages.HasLostUploads() {
