@@ -22,13 +22,14 @@ type SqlGenPostgres struct {
 // DefaultUpsertQuery keeps INSERTs idempotent so a duplicate-key failure
 // (23505) cannot poison the surrounding transaction (25P02). Used when the
 // user enables upsert but does not provide their own template. Two directories
-// can have the same hash: only a row of the same one changes.
-const DefaultUpsertQuery = `INSERT INTO "%[1]s" (dirhash,name,directory,meta) VALUES($1,$2,$3,$4) ON CONFLICT (dirhash, name) DO UPDATE SET meta=EXCLUDED.meta WHERE "%[1]s".directory=EXCLUDED.directory`
+// can have the same hash: only a row of the same one changes. The table has an
+// alias as "excluded", a name that a bucket can have, means the new row.
+const DefaultUpsertQuery = `INSERT INTO "%[1]s" AS t (dirhash,name,directory,meta) VALUES($1,$2,$3,$4) ON CONFLICT (dirhash, name) DO UPDATE SET meta=EXCLUDED.meta WHERE t.directory=EXCLUDED.directory`
 
 // upsertQueryForm is the form of upsertQuery that takes the condition: the one
 // of filer.toml, which may also set other columns from the new row or to the
 // current time.
-var upsertQueryForm = regexp.MustCompile(`(?i)^(\s*INSERT\s+INTO\s+"%(?:\[1\])?s"\s*` +
+var upsertQueryForm = regexp.MustCompile(`(?i)^(\s*INSERT\s+INTO\s+"%(?:\[1\])?s")(\s*` +
 	`\(\s*dirhash\s*,\s*name\s*,\s*directory\s*,\s*meta\s*\)\s*VALUES\s*\(\s*\$1\s*,\s*\$2\s*,\s*\$3\s*,\s*\$4\s*\)\s*` +
 	`ON\s+CONFLICT\s*\(\s*dirhash\s*,\s*name\s*\)\s*DO\s+UPDATE\s+SET\s` + upsertAssignment + `(?:,` + upsertAssignment + `)*);?\s*$`)
 
@@ -49,7 +50,7 @@ func ResolveUpsertQuery(upsertQuery string, enableUpsert bool) string {
 		glog.Warningf("postgres: using the built-in upsertQuery, for the configured one cannot be limited to rows of the same directory: %s", upsertQuery)
 		return DefaultUpsertQuery
 	}
-	return form[1] + ` WHERE "%[1]s".directory=EXCLUDED.directory`
+	return form[1] + ` AS t` + form[2] + ` WHERE t.directory=EXCLUDED.directory`
 }
 
 // DefaultCreateTableQuery is used when createTable is left unset; an empty
