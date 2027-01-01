@@ -2534,16 +2534,16 @@ type appendConditionRefused struct{ st *status.Status }
 
 func (e *appendConditionRefused) Error() string { return e.st.Message() }
 
-// AppendToEntry appends chunks at the entry's end. With must_exist or
-// expected_inode set, NotFound and FailedPrecondition mean a refused condition
-// and nothing else, so the caller can tell "not placed" from an error whose
-// outcome it does not know: any other error that carries one of them is
-// reported as Aborted.
+// AppendToEntry appends chunks at the entry's end. With must_exist,
+// expected_inode or expected_offset set, NotFound, FailedPrecondition and
+// OutOfRange mean a refused condition and nothing else, so the caller can tell
+// "not placed" from an error whose outcome it does not know: any other error
+// that carries one of them is reported as Aborted.
 func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
 	req.Directory = cleanFolder(req.Directory)
 	fullpath := util.NewFullPath(req.Directory, req.EntryName)
 	key := entryRouteKey(fullpath)
-	conditions := req.GetMustExist() || req.GetExpectedInode() != 0
+	conditions := req.GetMustExist() || req.GetExpectedInode() != 0 || req.ExpectedOffset != nil
 	if len(req.GetChunks()) > 0 && len(req.GetResendChunks()) > 0 {
 		return nil, status.Error(codes.InvalidArgument, "an append is sent with chunks or resend_chunks, not both")
 	}
@@ -2600,7 +2600,7 @@ func (fs *FilerServer) checkAppendConditionsHere(ctx context.Context, req *filer
 // appendOutcomeUnknown reports an error of a conditional append that carries a
 // refused condition's code as Aborted.
 func appendOutcomeUnknown(req *filer_pb.AppendToEntryRequest, err error) error {
-	if c := status.Code(err); c == codes.NotFound || c == codes.FailedPrecondition {
+	if c := status.Code(err); c == codes.NotFound || c == codes.FailedPrecondition || c == codes.OutOfRange {
 		return status.Errorf(codes.Aborted, "append to %s/%s: %v", req.GetDirectory(), req.GetEntryName(), err)
 	}
 	return err
@@ -2636,8 +2636,9 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		return nil, notWriteOwnerError(key, fs.writeOwner(key))
 	}
 
+	size := appendSize(req.GetChunks()) + appendSize(req.GetResendChunks())
 	for n := 1; ; n++ {
-		resp, err := fs.appendToLockedEntry(ctx, req, fullpath, lock, generation)
+		resp, err := fs.appendToLockedEntry(ctx, req, size, fullpath, lock, generation)
 		if !errors.Is(err, errAppendedEntryChanged) || n == entryUpdateAttempts {
 			return resp, err
 		}
@@ -2648,8 +2649,9 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 // written the hard-linked file since the append read it.
 var errAppendedEntryChanged = status.Error(codes.Aborted, "the file changed while it was appended to")
 
-// appendToLockedEntry is appendToEntry once it has the locks of the entry.
-func (fs *FilerServer) appendToLockedEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest, fullpath util.FullPath, lock *cluster.LiveLock, generation int64) (*filer_pb.AppendToEntryResponse, error) {
+// appendToLockedEntry is appendToEntry once it has the locks of the entry. It
+// takes the chunks out of req that the entry has already; size is that of all.
+func (fs *FilerServer) appendToLockedEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest, size uint64, fullpath util.FullPath, lock *cluster.LiveLock, generation int64) (*filer_pb.AppendToEntryResponse, error) {
 	var offset int64 = 0
 	ctx, entry, unlockLink, err := fs.findEntryLockingLink(ctx, "AppendToEntry", fullpath)
 	defer unlockLink()
@@ -2715,6 +2717,11 @@ func (fs *FilerServer) appendToLockedEntry(ctx context.Context, req *filer_pb.Ap
 			if len(req.Chunks) == 0 {
 				return &filer_pb.AppendToEntryResponse{LogTsNs: fs.filer.LogFenceTsNs()}, nil
 			}
+		}
+	}
+	if req.ExpectedOffset != nil {
+		if at := req.GetExpectedOffset() + size - appendSize(req.Chunks); at != entry.Size() {
+			return nil, &appendConditionRefused{status.Newf(codes.OutOfRange, "append to %s at %d: it ends at %d", fullpath, at, entry.Size())}
 		}
 	}
 	var linked *filer_pb.Entry
@@ -2784,6 +2791,13 @@ func (fs *FilerServer) appendToLockedEntry(ctx context.Context, req *filer_pb.Ap
 
 	event := eventSink.Last()
 	return &filer_pb.AppendToEntryResponse{LogTsNs: event.GetTsNs(), ResendChecked: resend, Entry: event.GetEventNotification().GetNewEntry()}, err
+}
+
+func appendSize(chunks []*filer_pb.FileChunk) (size uint64) {
+	for _, c := range chunks {
+		size += c.GetSize()
+	}
+	return size
 }
 
 // appendResendMissing returns the chunks of req's resend that entryChunks does

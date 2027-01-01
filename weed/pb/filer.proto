@@ -688,6 +688,12 @@ message AppendToEntryRequest {
     // resend_checked in the reply.
     repeated FileChunk resend_chunks = 9;
     repeated string resend_base_file_ids = 10;
+    // Refuse the append, storing nothing, with OutOfRange unless the file ends
+    // at this offset, where the first of the chunks goes. Those of the chunks
+    // that an earlier send has stored do not count as the file's. An earlier
+    // filer does not know the field and appends at the end that it finds: the
+    // entry in its reply has where that was.
+    optional uint64 expected_offset = 11;
 }
 message AppendToEntryResponse {
     // Set when the filer checked must_exist and expected_inode.
