@@ -1581,7 +1581,7 @@ func isSubjectKey(key string) bool {
 		return key == "sub"
 	}
 	_, port, found := strings.Cut(name, ":")
-	return !found || port != "" && port[0] >= '0' && port[0] <= '9'
+	return !found || port != "" && port[0] >= '0' && port[0] <= '9' && !strings.Contains(port, ":")
 }
 
 // isRoundedIn reports whether a policy has the value of a claim as a number that lost digits: one
