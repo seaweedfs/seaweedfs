@@ -48,26 +48,32 @@ func (c *cluster) own(bucket string, n *filerNode) {
 			return err == nil
 		}, 30*time.Second, 50*time.Millisecond, "%s has no %s", filer.name, bucket)
 	}
-	var known *master_pb.LookupBucketShardResponse
-	c.askMaster(func(client master_pb.SeaweedClient) (err error) {
-		known, err = client.LookupBucketShard(context.Background(), &master_pb.LookupBucketShardRequest{FilerGroup: c.group, Buckets: []string{bucket}})
-		return err
-	})
-	shard, before := &master_pb.BucketShard{Bucket: bucket, Owner: n.address}, ""
-	if len(known.Shards) > 0 {
-		shard.Version, before = known.Shards[0].Version, known.Shards[0].Owner
-	}
+	var copies []string
 	for _, other := range c.filers {
 		if other != n {
-			shard.Copies = append(shard.Copies, other.address)
+			copies = append(copies, other.address)
 		}
 	}
+	var before string
 	c.askMaster(func(client master_pb.SeaweedClient) error {
-		resp, err := client.UpdateBucketShard(context.Background(), &master_pb.UpdateBucketShardRequest{FilerGroup: c.group, Shard: shard, Filer: before, Force: before != ""})
-		if err == nil && resp.Conflict {
-			err = fmt.Errorf("the shard of %s has changed", bucket)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		for {
+			known, err := client.LookupBucketShard(ctx, &master_pb.LookupBucketShardRequest{FilerGroup: c.group, Buckets: []string{bucket}})
+			if err != nil {
+				return err
+			}
+			shard := &master_pb.BucketShard{Bucket: bucket, Owner: n.address, Copies: copies}
+			before = ""
+			if len(known.Shards) > 0 {
+				shard.Version, before = known.Shards[0].Version, known.Shards[0].Owner
+			}
+			resp, err := client.UpdateBucketShard(ctx, &master_pb.UpdateBucketShardRequest{FilerGroup: c.group, Shard: shard, Filer: before, Force: before != ""})
+			if err != nil || !resp.Conflict {
+				return err
+			}
+			c.t.Logf("the shard of %s has changed, look it up again", bucket)
 		}
-		return err
 	})
 	require.Eventually(c.t, func() bool { return !c.shard(bucket).Starting }, 20*time.Second, 50*time.Millisecond, "%s has not started %s", n.name, bucket)
 	if before != "" {
