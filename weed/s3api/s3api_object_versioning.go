@@ -3021,6 +3021,10 @@ func (s3a *S3ApiServer) removeEmptyVersionsDir(ctx context.Context, owner pb.Ser
 	}
 	err = errVersionsPathUnsettled
 	s3a.withObjectWriteLock(bucket, versionsKey, nil, func() s3err.ErrorCode {
+		// The path can have got another owner during the wait for the lock.
+		if s3a.routableWriteOwner(bucket, versionsKey) != pathOwner || s3a.priorWriteOwner(bucket, versionsKey) != "" {
+			return s3err.ErrNone
+		}
 		stored, lookupErr := s3a.lookupEntryOnOwner(pathOwner, dir, name)
 		switch {
 		case lookupErr != nil && !isObjectEntryMiss(lookupErr):

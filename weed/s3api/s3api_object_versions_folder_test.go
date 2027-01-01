@@ -516,15 +516,16 @@ func TestVersionCleanupKeepsAMarkerWrittenMeanwhile(t *testing.T) {
 // "a" may still have the folder there, and its removal would replicate over the marker.
 func TestReadKeepsAMarkerStoredOnAnotherFiler(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		pointer      bool
-		stored       bool // the marker is on its owner before the read
-		duringLock   bool // or is stored by the writer that holds the lock the read waits for
-		lookupErr    error
-		orphan       bool
-		handover     bool
-		removed      bool
-		lockExpected bool
+		name          string
+		pointer       bool
+		stored        bool // the marker is on its owner before the read
+		duringLock    bool // or is stored by the writer that holds the lock the read waits for
+		lookupErr     error
+		orphan        bool
+		handover      bool
+		changesInLock bool
+		removed       bool
+		lockExpected  bool
 	}{
 		{name: "nothing stored", removed: true, lockExpected: true},
 		{name: "nothing stored, stale pointer", pointer: true, removed: true, lockExpected: true},
@@ -534,6 +535,7 @@ func TestReadKeepsAMarkerStoredOnAnotherFiler(t *testing.T) {
 		{name: "its owner does not answer", pointer: true, lookupErr: status.Error(codes.Internal, "store"), lockExpected: true},
 		{name: "another key in the folder", orphan: true},
 		{name: "its owner changes", pointer: true, handover: true},
+		{name: "its owner changes while the read waits for the lock", pointer: true, changesInLock: true, lockExpected: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			keyFiler := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
@@ -576,6 +578,9 @@ func TestReadKeepsAMarkerStoredOnAnotherFiler(t *testing.T) {
 				locked = append(locked, s3a.objectRouteKey(bucket, key))
 				if tc.duringLock {
 					storeMarker()
+				}
+				if tc.changesInLock {
+					s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{keyOwner}, 2)
 				}
 				return nil, nil
 			}
