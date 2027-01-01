@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -313,20 +312,14 @@ type callerKey struct{}
 // so an operation run for r is judged as r itself would be. All of them are
 // judged as of now.
 func WithCaller(ctx context.Context, r *http.Request) context.Context {
-	caller := &http.Request{RemoteAddr: r.RemoteAddr, TLS: r.TLS, Header: make(http.Header), URL: &url.URL{}}
-	for _, key := range []string{"X-Forwarded-For", "X-Real-Ip", "User-Agent", "Referer", "Authorization", "X-Amz-Content-Sha256"} {
+	caller := &http.Request{RemoteAddr: r.RemoteAddr, TLS: r.TLS, Header: make(http.Header)}
+	for _, key := range []string{"X-Forwarded-For", "X-Real-Ip", "User-Agent", "Referer", "X-Amz-Content-Sha256"} {
 		if values := r.Header.Values(key); len(values) > 0 {
 			caller.Header[key] = values
 		}
 	}
-	query, signature := r.URL.Query(), url.Values{}
-	for _, key := range []string{"X-Amz-Credential", "X-Amz-Date"} {
-		if values, ok := query[key]; ok {
-			signature[key] = values
-		}
-	}
-	caller.URL.RawQuery = signature.Encode()
-	return context.WithValue(policy_engine.WithRequestTime(ctx, time.Now()), callerKey{}, caller)
+	ctx = policy_engine.WithRequestTime(policy_engine.WithSignatureOf(ctx, r), time.Now())
+	return context.WithValue(ctx, callerKey{}, caller)
 }
 
 type callerSessionKey struct{}
@@ -352,7 +345,6 @@ func newManagerRequest(ctx context.Context, operation string, body []byte, ident
 		httpReq.RemoteAddr = caller.RemoteAddr
 		httpReq.TLS = caller.TLS
 		httpReq.Header = caller.Header.Clone()
-		httpReq.URL.RawQuery = caller.URL.RawQuery
 	}
 	if token, _ := ctx.Value(callerSessionKey{}).(string); token != "" {
 		httpReq.Header.Set(s3_constants.SeaweedFSSessionTokenHeader, token)
