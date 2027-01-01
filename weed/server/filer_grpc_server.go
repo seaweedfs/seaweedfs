@@ -2889,6 +2889,11 @@ func (fs *FilerServer) applyDeleteEntry(ctx context.Context, req *filer_pb.Delet
 		}
 		checked = entry
 	}
+	if req.RefuseObjectLocked {
+		if err := fs.checkObjectUnlocked(ctx, fullpath, req.IsRecursive); err != nil {
+			return &filer_pb.DeleteEntryResponse{}, err
+		}
+	}
 
 	if req.KeepRemoteObject {
 		ctx = filer.WithKeepRemoteObject(ctx)

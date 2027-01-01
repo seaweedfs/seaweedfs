@@ -467,6 +467,15 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 				return true, findErr
 			}
 		}
+		if req.RefuseObjectLocked && newParent.Child(req.NewName) != oldParent.Child(req.OldName) {
+			if err := fs.checkObjectUnlocked(ctx, oldParent.Child(req.OldName), true); err != nil {
+				return false, err
+			}
+			// what is at the target is replaced: a file, or an empty directory
+			if err := fs.checkObjectUnlocked(ctx, newParent.Child(req.NewName), false); err != nil {
+				return false, err
+			}
+		}
 
 		covered := fs.transactionCoversMove(ctx, oldEntry, oldParent.Child(req.OldName), newParent.Child(req.NewName))
 		if moveErr := fs.moveEntry(ctx, nil, oldParent, oldEntry, newParent, req.NewName, req.Signatures, false, &effects.metadataEvents, &effects.pendingChunkDeletes, &effects.pendingRemoteCopies); moveErr != nil {

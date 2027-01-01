@@ -1,0 +1,103 @@
+package weed_server
+
+import (
+	"context"
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func underLegalHold(entry *filer.Entry, extended ...string) *filer.Entry {
+	entry.Extended = map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn)}
+	for i := 0; i < len(extended); i += 2 {
+		entry.Extended[extended[i]] = []byte(extended[i+1])
+	}
+	return entry
+}
+
+func deleteRefusingLocked(server *FilerServer, p util.FullPath) error {
+	dir, name := p.DirAndName()
+	_, err := filer_pb.DoRemoveRequest(context.Background(), directFilerClient{server: server}, &filer_pb.DeleteEntryRequest{
+		Directory: dir, Name: name, IsRecursive: true, IgnoreRecursiveError: true, RefuseObjectLocked: true,
+	})
+	return err
+}
+
+func renameRefusingLocked(server *FilerServer, from, to util.FullPath) error {
+	oldDir, oldName := from.DirAndName()
+	newDir, newName := to.DirAndName()
+	_, err := server.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: oldDir, OldName: oldName, NewDirectory: newDir, NewName: newName, RefuseObjectLocked: true,
+	})
+	return err
+}
+
+// directFilerClient calls DeleteEntry on the server without a connection.
+type directFilerClient struct {
+	filer_pb.SeaweedFilerClient
+	server *FilerServer
+}
+
+func (c directFilerClient) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest, _ ...grpc.CallOption) (*filer_pb.DeleteEntryResponse, error) {
+	return c.server.DeleteEntry(ctx, req)
+}
+
+func TestRefuseObjectLocked(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		path    util.FullPath
+		entry   *filer.Entry
+		refused bool
+	}{
+		{"locked file", "/D/sub/f", underLegalHold(newFileEntry("/D/sub/f", 104)), true},
+		{"locked file below", "/D", underLegalHold(newFileEntry("/D/sub/f", 104)), true},
+		{"locked directory object below", "/D", underLegalHold(newDirectoryEntry("/D/sub/m", 104)), true},
+		{"delete marker", "/D/sub/f", underLegalHold(newFileEntry("/D/sub/f", 104), s3_constants.ExtDeleteMarkerKey, "true"), false},
+		{"multipart upload below", "/D", underLegalHold(newDirectoryEntry("/D/.uploads/u", 104), s3_constants.ExtMultipartObjectKey, "k"), false},
+		{"unlocked file below", "/D", newFileEntry("/D/sub/f", 104), false},
+	} {
+		for op, call := range map[string]func(*FilerServer) error{
+			"delete": func(server *FilerServer) error { return deleteRefusingLocked(server, tt.path) },
+			"rename": func(server *FilerServer) error { return renameRefusingLocked(server, tt.path, "/moved") },
+		} {
+			t.Run(op+" "+tt.name, func(t *testing.T) {
+				store := newRenameTestStore()
+				for i, dir := range []string{"/D", "/D/.uploads", "/D/sub"} {
+					store.entries[dir] = newDirectoryEntry(dir, uint64(100+i))
+				}
+				// listed before the locked entry, so a delete that had started would take it
+				store.entries["/D/a"] = newFileEntry("/D/a", 103)
+				store.entries[string(tt.entry.FullPath)] = tt.entry
+				err := call(newRaceTestServer(t, store))
+				if !tt.refused {
+					if err != nil || raceTestHas(store, string(tt.path)) {
+						t.Fatalf("got %v, want %s gone", err, tt.path)
+					}
+					return
+				}
+				if status.Code(err) != codes.FailedPrecondition {
+					t.Fatalf("got %v, want FailedPrecondition", err)
+				}
+				if !raceTestHas(store, "/D/a") || !raceTestHas(store, string(tt.entry.FullPath)) || raceTestHas(store, "/moved") {
+					t.Fatalf("the refused %s changed the store", op)
+				}
+			})
+		}
+	}
+}
+
+func TestRefuseObjectLockedRenameTarget(t *testing.T) {
+	store := newRenameTestStore()
+	store.entries["/src"] = newFileEntry("/src", 101)
+	store.entries["/dst"] = underLegalHold(newFileEntry("/dst", 102))
+	err := renameRefusingLocked(newRaceTestServer(t, store), "/src", "/dst")
+	if status.Code(err) != codes.FailedPrecondition || !raceTestHas(store, "/src") {
+		t.Fatalf("got %v, want FailedPrecondition and the source in place", err)
+	}
+}
