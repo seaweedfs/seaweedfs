@@ -361,7 +361,8 @@ func validatePolicyDocument(raw string) error {
 			return fmt.Errorf("invalid policy document: a statement's Condition must be under one key, spelled Condition")
 		}
 		for operator, keys := range stmt.Condition {
-			if _, err := policy_engine.GetConditionEvaluator(operator); err != nil {
+			base, _ := policy_engine.CutIfExists(operator)
+			if _, err := policy_engine.GetConditionEvaluator(base); err != nil {
 				return fmt.Errorf("invalid policy document: condition operator %q is not supported", operator)
 			}
 			// An operator with no keys holds for every request.
@@ -400,6 +401,7 @@ func ConditionValue(operator string, v interface{}) bool {
 	if !ok {
 		list = []interface{}{v}
 	}
+	operator, _ = policy_engine.CutIfExists(operator)
 	base, qualified := strings.CutPrefix(operator, "ForAllValues:")
 	if !qualified {
 		base, _ = strings.CutPrefix(operator, "ForAnyValue:")
@@ -1050,7 +1052,8 @@ func matchesConditions(conditions map[string]map[string]interface{}, ctx *Policy
 }
 
 func matchesConditionOperator(operator string, conditionValues map[string]interface{}, ctx *PolicyContext) (matched, usable bool) {
-	evaluator, err := policy_engine.GetConditionEvaluator(operator)
+	base, ifExists := policy_engine.CutIfExists(operator)
+	evaluator, err := policy_engine.GetConditionEvaluator(base)
 	if err != nil {
 		return false, false
 	}
@@ -1073,6 +1076,9 @@ func matchesConditionOperator(operator string, conditionValues map[string]interf
 			continue
 		}
 		contextVals := getConditionContextValues(key, ctx)
+		if ifExists && len(contextVals) == 0 {
+			continue
+		}
 		if !evaluator.Evaluate(value, contextVals) {
 			return false, true
 		}
@@ -1145,17 +1151,17 @@ func getConditionContextValues(key string, ctx *PolicyContext) []string {
 	key = policy_engine.CanonicalConditionKey(key)
 	switch key {
 	case "s3tables:namespace":
-		return []string{ctx.Namespace}
+		return valueIfSet(ctx.Namespace)
 	case "s3tables:tableName":
-		return []string{ctx.TableName}
+		return valueIfSet(ctx.TableName)
 	case "s3tables:tableBucketName":
-		return []string{ctx.TableBucketName}
+		return valueIfSet(ctx.TableBucketName)
 	case "s3tables:SSEAlgorithm":
-		return []string{ctx.SSEAlgorithm}
+		return valueIfSet(ctx.SSEAlgorithm)
 	case "s3tables:KMSKeyArn":
-		return []string{ctx.KMSKeyArn}
+		return valueIfSet(ctx.KMSKeyArn)
 	case "s3tables:StorageClass":
-		return []string{ctx.StorageClass}
+		return valueIfSet(ctx.StorageClass)
 	case "aws:TagKeys":
 		return ctx.TagKeys
 	}
@@ -1181,6 +1187,14 @@ func getConditionContextValues(key string, ctx *PolicyContext) []string {
 		}
 	}
 	return nil
+}
+
+// valueIfSet returns no value for an empty one: the request has no such key then.
+func valueIfSet(value string) []string {
+	if value == "" {
+		return nil
+	}
+	return []string{value}
 }
 
 // matchesResource checks if the resource ARN matches the statement's resource specification
