@@ -153,10 +153,7 @@ func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (stri
 	if err != nil {
 		return "", err
 	}
-	if err := fs.checkFilePermission(absPath, "read"); err != nil {
-		return "", err
-	}
-	entry, err := fs.getEntry(absPath)
+	entry, err := fs.checkedEntry(absPath, "read")
 	if err != nil {
 		return "", err
 	}

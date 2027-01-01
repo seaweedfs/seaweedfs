@@ -332,6 +332,11 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 	if nameErr := credential.ValidateUserOrGroupName(newUserName); nameErr != nil {
 		return resp, &IamError{Code: "ValidationError", Error: nameErr}
 	}
+	if iama.iam != nil {
+		if cm := iama.iam.GetCredentialManager(); cm != nil && cm.IsStaticIdentity(userName) {
+			return resp, &IamError{Code: iam.ErrCodeUnmodifiableEntityException, Error: fmt.Errorf("user %s is in the configuration of the server, and is renamed there", userName)}
+		}
+	}
 
 	// Check for name collision before renaming
 	for _, ident := range s3cfg.Identities {
@@ -341,6 +346,11 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 				Error: fmt.Errorf("user %s already exists", newUserName),
 			}
 		}
+	}
+	// A user with the name of an account would be taken for it: for everyone if it
+	// is "anonymous", or for the owner of the account's table buckets.
+	if iama.iam != nil && iama.iam.IsAccountInUse(newUserName) {
+		return resp, &IamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("%s is the name of an account", newUserName)}
 	}
 	// Check for inline policy collision
 	policies := Policies{}
@@ -476,18 +486,38 @@ func (iama *IamApiServer) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 	userPolicies := policies.getOrCreateUserPolicies(userName)
 	userPolicies[policyName] = policyDocument
 
-	if err = iama.s3ApiConfig.PutPolicies(&policies); err != nil {
-		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
-	}
-
 	// Recompute aggregated actions (inline + managed)
 	aggregatedActions, computeErr := computeAllActionsForUser(iama, userName, &policies, targetIdent, s3cfg)
 	if computeErr != nil {
-		glog.Warningf("Failed to compute aggregated actions for user %s: %v; keeping existing actions", userName, computeErr)
-	} else {
-		targetIdent.Actions = aggregatedActions
+		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: computeErr}
+	}
+	hadAdmin := slices.Contains(targetIdent.Actions, s3_constants.ACTION_ADMIN)
+	targetIdent.Actions = aggregatedActions
+
+	// Without the policy it was made of, the Admin action is not bound to S3 and to a
+	// condition any more, so it goes before the policy is replaced.
+	if hadAdmin && !slices.Contains(aggregatedActions, s3_constants.ACTION_ADMIN) {
+		if iamError = iama.storeIdentity(s3cfg, userName); iamError != nil {
+			return resp, iamError
+		}
+	}
+	if err = iama.s3ApiConfig.PutPolicies(&policies); err != nil {
+		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 	}
 	return resp, nil
+}
+
+// storeIdentity writes the one identity a handler changed in s3cfg, or all of s3cfg if
+// that is how it is stored.
+func (iama *IamApiServer) storeIdentity(s3cfg *iam_pb.S3ApiConfiguration, userName string) *IamError {
+	if cm := iama.targetedCredentialManager(userName); cm != nil {
+		if err := persistIdentity(context.Background(), cm, s3cfg, userName); err != nil {
+			return &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
+		}
+	} else if err := iama.s3ApiConfig.PutS3ApiConfiguration(s3cfg); err != nil {
+		return &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+	}
+	return nil
 }
 
 func (iama *IamApiServer) GetUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *GetUserPolicyResponse, err *IamError) {
@@ -631,12 +661,8 @@ func (iama *IamApiServer) DeleteUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, val
 	// The identity is written before the policy is deleted, so that a delete that fails
 	// half way still finds the policy when it is repeated. DoActions writes it again, for
 	// the S3 servers: they read the policies when they get the identity.
-	if cm := iama.targetedCredentialManager(userName); cm != nil {
-		if err := persistIdentity(context.Background(), cm, s3cfg, userName); err != nil {
-			return resp, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
-		}
-	} else if err := iama.s3ApiConfig.PutS3ApiConfiguration(s3cfg); err != nil {
-		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+	if err := iama.storeIdentity(s3cfg, userName); err != nil {
+		return resp, err
 	}
 	if err := iama.s3ApiConfig.PutPolicies(&policies); err != nil {
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
@@ -1271,6 +1297,9 @@ func (iama *IamApiServer) CreateAccessKey(s3cfg *iam_pb.S3ApiConfiguration, valu
 		}
 	}
 	if !changed {
+		if nameErr := credential.ValidateUserOrGroupName(userName); nameErr != nil {
+			return resp, &IamError{Code: "ValidationError", Error: nameErr}
+		}
 		s3cfg.Identities = append(s3cfg.Identities,
 			&iam_pb.Identity{
 				Name: userName,
@@ -1611,6 +1640,11 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 	s3cfg := &iam_pb.S3ApiConfiguration{}
 	if err := iama.s3ApiConfig.GetS3ApiConfiguration(s3cfg); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		return
+	}
+
+	if s3api.KeyOwnerChanged(s3cfg, r.Form.Get("Action"), values) {
+		writeIamErrorResponse(w, r, reqID, &IamError{Code: iam.ErrCodeConcurrentModificationException, Error: errors.New("the user was renamed meanwhile, try again")})
 		return
 	}
 

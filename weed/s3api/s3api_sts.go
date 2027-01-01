@@ -5,14 +5,20 @@ package s3api
 // AWS SDKs to obtain temporary credentials using OIDC/JWT tokens.
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
@@ -21,6 +27,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/ldap"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
 )
@@ -179,6 +186,14 @@ func (h *STSHandlers) callerPrincipalArn(identity *Identity) string {
 	return fmt.Sprintf("arn:aws:iam::%s:user/%s", h.getAccountID(), identity.Name)
 }
 
+// policiesAllowRole reports whether the policies of the identity allow it to assume
+// the role. They can have any of the ARNs of the role, whichever one the request has.
+func (h *STSHandlers) policiesAllowRole(r *http.Request, identity *Identity, roleArn string) bool {
+	return slices.ContainsFunc(h.stsService.RoleARNs(roleArn), func(arn string) bool {
+		return h.iam.verifyActionBeyondS3(r, identity, Action(sts.ActionAssumeRole), arn) == s3err.ErrNone
+	})
+}
+
 // assumeRoleWithWebIdentity dispatches the request through the IAMManager
 // wrapper when one is wired so its cross-account provider scope check and
 // per-role MaxSessionDuration clamp run for the public AWS-SDK path. Without
@@ -198,11 +213,20 @@ func (h *STSHandlers) assumeRoleWithWebIdentity(ctx context.Context, request *st
 // HandleSTSRequest is the main entry point for STS requests
 // It routes requests based on the Action parameter
 func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
+	// The STS routes have no Auth wrapper that does this.
+	scrubInternalHeaders(r)
 	r, _ = request_id.Ensure(r)
+	body, err := readRequestBody(r, iamRequestBodyLimit)
+	if err != nil {
+		h.writeSTSErrorResponse(w, r, STSErrInvalidParameterValue, err)
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
 	if err := r.ParseForm(); err != nil {
 		h.writeSTSErrorResponse(w, r, STSErrInvalidParameterValue, err)
 		return
 	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
 
 	// Validate API version
 	version := r.Form.Get(stsVersion)
@@ -214,6 +238,13 @@ func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
 
 	// Route based on action
 	action := r.Form.Get(stsAction)
+	switch action {
+	case actionAssumeRole, actionGetCallerIdentity, actionGetFederationToken:
+		if errCode, err := checkSignedForm(r, body); err != nil {
+			h.writeSTSErrorResponse(w, r, errCode, err)
+			return
+		}
+	}
 	switch action {
 	case actionAssumeRole:
 		h.handleAssumeRole(w, r)
@@ -231,20 +262,45 @@ func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// checkSignedForm refuses a body that is not the one the signature is for. The
+// handlers verify the signature itself, and refuse a request without one.
+func checkSignedForm(r *http.Request, body []byte) (STSErrorCode, error) {
+	authInfo, errCode := extractV4AuthInfo(r)
+	switch errCode {
+	case s3err.ErrNone:
+	case s3err.ErrAuthHeaderEmpty, s3err.ErrSignatureVersionNotSupported:
+		return "", nil
+	default:
+		return STSErrAccessDenied, fmt.Errorf("invalid AWS signature: %v", errCode)
+	}
+	signed, _ := decodeContentSha256(authInfo.HashedPayload)
+	if sum := sha256.Sum256(body); (signed != nil || len(body) > 0) && !bytes.Equal(sum[:], signed) {
+		return STSErrAccessDenied, errors.New("the signature does not cover the request body")
+	}
+	// Content-Type may be unsigned, and with another one the signed fields are not read.
+	if len(body) > 0 && len(r.PostForm) == 0 {
+		return STSErrInvalidParameterValue, errors.New("the request body is not a form")
+	}
+	return "", nil
+}
+
 // withTrustConditions hands the condition keys of a request for a role to the
-// role's trust policy. selfSessionUser is the user if one signed the request with
-// a session it assumed for itself, whose ARN does not name it.
+// role's trust policy, and those of what it asks for to the policies of the caller
+// as well. selfSessionUser is the user if one signed the request with a session it
+// assumed for itself, whose ARN does not name it.
 func (h *STSHandlers) withTrustConditions(r *http.Request, selfSessionUser string) *http.Request {
-	conditions := h.iam.trustConditions(r)
+	conditions, requested := h.iam.trustConditions(r), make(map[string][]string)
 	for _, parameter := range []string{"ExternalId", "RoleSessionName", "DurationSeconds"} {
 		if value := r.FormValue(parameter); value != "" {
 			conditions["sts:"+parameter] = value
+			requested["sts:"+parameter] = []string{value}
 		}
 	}
 	if selfSessionUser != "" {
 		conditions["aws:username"] = selfSessionUser
 	}
-	return r.WithContext(sts.WithTrustRequest(r.Context(), conditions))
+	ctx := context.WithValue(r.Context(), vectorIAMConditionsKey{}, requested)
+	return r.WithContext(sts.WithTrustRequest(ctx, conditions))
 }
 
 // trustConditions returns the condition keys of a request that do not depend on
@@ -407,7 +463,7 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate AWS SigV4 authentication
-	identity, _, _, _, sigErrCode := h.iam.verifyV4Signature(r, false)
+	identity, cred, _, _, sigErrCode := h.iam.verifyV4Signature(r, false)
 	if sigErrCode != s3err.ErrNone {
 		glog.V(2).Infof("AssumeRole SigV4 verification failed: %v", sigErrCode)
 		h.writeSTSErrorResponse(w, r, STSErrAccessDenied,
@@ -431,12 +487,20 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	var callerSession *sts.SessionInfo
 	selfSessionUser := ""
 	if token := extractSessionToken(r); token != "" {
-		if session, err := h.stsService.ValidateSessionToken(r.Context(), token); err == nil {
-			callerSession, selfSessionUser = session, utils.ExtractUserNameFromPrincipal(session.RoleArn)
+		session, err := h.stsService.ValidateSessionToken(r.Context(), token)
+		if err != nil {
+			// It can expire after its signature was verified.
+			glog.V(2).Infof("AssumeRole: session of %s is not valid: %v", identity.Name, err)
+			h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("invalid session token"))
+			return
 		}
+		callerSession, selfSessionUser = session, utils.ExtractUserNameFromPrincipal(session.RoleArn)
 	}
 	r = h.withTrustConditions(r, selfSessionUser)
 	r = r.WithContext(sts.WithCallerSession(r.Context(), callerSession))
+	trustConditions := sts.TrustRequest(r.Context())
+	maps.Copy(trustConditions, principalTags(identity.Claims))
+	r = r.WithContext(sts.WithTrustRequest(r.Context(), trustConditions))
 
 	glog.V(2).Infof("AssumeRole: caller identity=%s, roleArn=%s, sessionName=%s",
 		identity.Name, roleArn, roleSessionName)
@@ -448,7 +512,8 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 
 	// A named role is authorized by its trust policy, which declares which
 	// principals may assume it, so no separate identity-side sts:AssumeRole allow
-	// is required. An explicit identity-side deny still wins (deny-always-wins).
+	// is required, unless the trust policy names only the account. An explicit
+	// identity-side deny still wins (deny-always-wins).
 	// Without a RoleArn the caller assumes a session for itself.
 	if roleArn != "" {
 		// An ARN that names something other than a role can never resolve to one,
@@ -461,6 +526,9 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 		}
 		callerArn := h.callerPrincipalArn(identity)
 		trustedPrincipal = callerArn
+		r = r.WithContext(sts.WithAccountTrust(r.Context(), sync.OnceValue(func() bool {
+			return h.policiesAllowRole(r, identity, roleArn)
+		})))
 		if err := h.iam.ValidateTrustPolicyForPrincipal(r.Context(), roleArn, callerArn); err != nil {
 			glog.V(2).Infof("AssumeRole: %s not authorized to assume %s: %v", identity.Name, roleArn, err)
 			h.writeSTSErrorResponse(w, r, STSErrAccessDenied,
@@ -489,12 +557,14 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 				h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("the session of a user cannot assume another one for itself"))
 				return
 			}
+			if callerSession.IsClaimBased() || utils.ExtractRoleNameFromArn(callerSession.RoleArn) == "" {
+				h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("only the session of a role can assume another one for itself"))
+				return
+			}
 			callerIsSession, callerSessionPolicy = true, callerSession.SessionPolicy
 			// The next session is one of the same role: it is bound to the role, and
 			// policies that name the role are for it.
-			if !callerSession.IsClaimBased() && utils.ExtractRoleNameFromArn(callerSession.RoleArn) != "" {
-				roleArn = callerSession.RoleArn
-			}
+			roleArn = callerSession.RoleArn
 		}
 	}
 
@@ -526,10 +596,14 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	}
 	sessionIsAdmin := assumesSelf && identity.isAdmin()
 	modifyClaims := func(claims *sts.STSSessionClaims) {
+		if callerIsSession {
+			claims.WithOriginOf(callerSession)
+		}
 		claims.ExternalUserId = sessionUser
 		if assumesSelf && !callerIsSession {
 			// The user's own, not those of a role that has the user's name.
 			claims.Policies = h.iam.attachedPolicyNames(identity)
+			h.bindToAccessKey(claims, cred)
 		}
 		if !sessionIsAdmin {
 			return
@@ -764,7 +838,7 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 	}
 
 	// Validate AWS SigV4 authentication
-	identity, _, _, _, sigErrCode := h.iam.verifyV4Signature(r, false)
+	identity, cred, _, _, sigErrCode := h.iam.verifyV4Signature(r, false)
 	if sigErrCode != s3err.ErrNone {
 		glog.V(2).Infof("GetFederationToken SigV4 verification failed: %v", sigErrCode)
 		h.writeSTSErrorResponse(w, r, STSErrAccessDenied,
@@ -831,6 +905,7 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 	claims := sts.NewSTSSessionClaims(sessionId, h.stsService.Config.Issuer, expiration).
 		WithSessionName(name).
 		WithRoleInfo(identity.PrincipalArn, federatedUserId, federatedUserArn)
+	h.bindToAccessKey(claims, cred)
 
 	// Embed the caller's effective policies into the token.
 	// Merge the policies of the SigV4 identity and its groups with those the
@@ -917,6 +992,12 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 	xmlResponse.ResponseMetadata.RequestId = request_id.GetFromRequest(r)
 
 	s3err.WriteXMLResponse(w, r, http.StatusOK, xmlResponse)
+}
+
+// bindToAccessKey makes a session with the caller's own rights end with the key
+// that the caller signed the request with.
+func (h *STSHandlers) bindToAccessKey(claims *sts.STSSessionClaims, cred *Credential) {
+	claims.WithBoundAccessKey(cred.AccessKey, s3_constants.StoredCredentialFingerprint(h.iam.stsSigningKey(), cred.AccessKey, cred.SecretKey))
 }
 
 // prepareSTSCredentials extracts common shared logic for credential generation

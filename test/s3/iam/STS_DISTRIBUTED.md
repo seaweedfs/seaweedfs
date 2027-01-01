@@ -344,7 +344,12 @@ points and are not interchangeable:
 - **STS `AssumeRoleWithWebIdentity`** — the caller names the role explicitly via
   `RoleArn`, and that role's trust policy decides whether the assumption is allowed.
   `roleMapping` does not select the role on this path; instead the token claims are
-  surfaced as the `oidc:` condition keys above for the trust policy to evaluate.
+  surfaced as the `oidc:` condition keys above for the trust policy to evaluate. A role
+  that `roleMapping` names is refused, though, when the mapping does not give it to the
+  token.
+
+Providers defined in the IAM config file are changed there, followed by a restart. The
+IAM API lists them, but refuses to change or delete them.
 
 ## Configuration Management
 

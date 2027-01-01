@@ -16,25 +16,45 @@ concurrency:
 
 jobs:
   cancel:
-    runs-on: ubuntu-latest
+    # On GitHub's runners this job waits in the queue it is meant to shorten, and
+    # each new push replaces the waiting one. See .github/OWN_RUNNERS.md.
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && vars.MASTER_PUSH_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Cancel unfinished pull_request runs that have no open PR
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          # Our own runners have no gh.
+          api() {
+            curl -fsS --retry 3 --max-time 30 -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1" "${@:2}"
+          }
+          # pages <path with a query> <jq filter> <jq filter that counts the items>
+          # Fails if any page fails: with a partial list of PRs, the runs of the
+          # missing ones would be cancelled. set -e does not apply inside $(...).
+          pages() {
+            local page body count
+            for ((page = 1; ; page++)); do
+              body=$(api "$1&per_page=100&page=$page") || return 1
+              jq -r "$2" <<<"$body" || return 1
+              count=$(jq "$3" <<<"$body") || return 1
+              [ -n "$count" ] || return 1
+              [ "$count" -eq 100 ] || return 0
+            done
+          }
           # List the runs before the PRs, so a PR opened in between keeps its runs.
           runs=$(for status in queued in_progress waiting pending requested; do
-            gh api --paginate "repos/$GH_REPO/actions/runs?event=pull_request&status=$status&per_page=100" \
-              --jq '.workflow_runs[] | select(.head_repository) | "\(.id) \(.head_repository.owner.login):\(.head_branch)"'
+            pages "actions/runs?event=pull_request&status=$status" \
+              '.workflow_runs[] | select(.head_repository) | "\(.id) \(.head_repository.owner.login):\(.head_branch)"' \
+              '.workflow_runs | length' || exit 1
           done)
-          open=$(gh pr list --state open --limit 10000 --json headRefName,headRepositoryOwner \
-            --jq '.[] | "\(.headRepositoryOwner.login):\(.headRefName)"')
+          open=$(pages "pulls?state=open" '.[].head.label' 'length')
+          [ -n "$open" ] || { echo "no open PR found, which is unlikely: cancelling nothing"; exit 1; }
           while read -r id head; do
             [ -n "$id" ] || continue
             grep -qxF -- "$head" <<<"$open" && continue
             echo "cancel run $id of $head"
-            gh run cancel "$id" || true
+            api "actions/runs/$id/cancel" -X POST -o /dev/null || true
           done <<<"$runs"

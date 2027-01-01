@@ -3,12 +3,15 @@ package s3api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -504,6 +507,102 @@ func TestVersionCleanupKeepsAMarkerWrittenMeanwhile(t *testing.T) {
 				require.Contains(t, f.entries, versionsPath)
 			} else {
 				require.NotContains(t, f.entries, versionsPath)
+			}
+		})
+	}
+}
+
+// The marker "a.versions/" commits on the write owner of its own path. The write owner of
+// "a" may still have the folder there, and its removal would replicate over the marker.
+func TestReadKeepsAMarkerStoredOnAnotherFiler(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		pointer       bool
+		stored        bool // the marker is on its owner before the read
+		duringLock    bool // or is stored by the writer that holds the lock the read waits for
+		lookupErr     error
+		orphan        bool
+		handover      bool
+		changesInLock bool
+		removed       bool
+		lockExpected  bool
+	}{
+		{name: "nothing stored", removed: true, lockExpected: true},
+		{name: "nothing stored, stale pointer", pointer: true, removed: true, lockExpected: true},
+		{name: "marker stored", stored: true},
+		{name: "marker stored, stale pointer", pointer: true, stored: true},
+		{name: "marker being stored", duringLock: true, lockExpected: true},
+		{name: "its owner does not answer", pointer: true, lookupErr: status.Error(codes.Internal, "store")},
+		{name: "another key in the folder", orphan: true},
+		{name: "its owner changes", pointer: true, handover: true},
+		{name: "its owner changes while the read waits for the lock", pointer: true, changesInLock: true, lockExpected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keyFiler := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+			markerFiler := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+			keyOwner, markerOwner := startFakeFiler(t, keyFiler), startFakeFiler(t, markerFiler)
+			s3a := newPutTestServer(t, keyOwner)
+			s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, keyOwner)
+			s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{keyOwner, markerOwner}, 1)
+
+			object := ""
+			for i := 0; object == ""; i++ {
+				candidate := fmt.Sprintf("a%d", i)
+				if s3a.routableWriteOwner("b", candidate) == keyOwner && s3a.routableWriteOwner("b", candidate+".versions/") == markerOwner {
+					object = candidate
+				}
+			}
+			name := object + s3_constants.VersionsFolder
+			versionsPath := "/buckets/b/" + name
+			folder := &filer_pb.Entry{Name: name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1}}
+			if tc.pointer {
+				folder.Extended = map[string][]byte{s3_constants.ExtLatestVersionIdKey: []byte("gone"), s3_constants.ExtLatestVersionFileNameKey: []byte("v_gone")}
+			}
+			keyFiler.entries[versionsPath] = proto.Clone(folder).(*filer_pb.Entry)
+			if tc.orphan {
+				keyFiler.entries[versionsPath+"/x"] = &filer_pb.Entry{Name: "x", Attributes: &filer_pb.FuseAttributes{}}
+			}
+			storeMarker := func() {
+				markerFiler.mu.Lock()
+				defer markerFiler.mu.Unlock()
+				markerFiler.entries[versionsPath] = &filer_pb.Entry{Name: name, IsDirectory: true,
+					Attributes: &filer_pb.FuseAttributes{Mtime: 5, Mime: s3_constants.FolderMimeType},
+					Extended:   map[string][]byte{s3_constants.ExtETagKey: []byte("x"), s3_constants.ExtAmzOwnerKey: []byte("alice")}}
+			}
+			if tc.stored {
+				storeMarker()
+			}
+			markerFiler.lookupErr, markerFiler.lookupFailKey = tc.lookupErr, versionsPath
+			var locked []string
+			s3a.newObjectWriteLock = func(bucket, key string) (objectWriteLock, error) {
+				locked = append(locked, s3a.objectRouteKey(bucket, key))
+				if tc.duringLock {
+					storeMarker()
+				}
+				if tc.changesInLock {
+					s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{keyOwner}, 2)
+				}
+				return nil, nil
+			}
+
+			if tc.handover {
+				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{keyOwner}, 2)
+			}
+
+			_, err := s3a.doGetLatestObjectVersion("b", object, 1)
+			require.ErrorIs(t, err, filer_pb.ErrNotFound)
+
+			keyFiler.mu.Lock()
+			defer keyFiler.mu.Unlock()
+			if tc.removed {
+				require.NotContains(t, keyFiler.entries, versionsPath)
+			} else {
+				require.True(t, proto.Equal(folder, keyFiler.entries[versionsPath]), "the folder is not written either: %v", keyFiler.entries[versionsPath])
+			}
+			if tc.lockExpected {
+				require.Equal(t, []string{s3a.objectRouteKey("b", name+"/")}, locked)
+			} else {
+				require.Empty(t, locked)
 			}
 		})
 	}

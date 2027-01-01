@@ -720,6 +720,16 @@ func TestCheckVersionReadGrantPreservesQueryAuth(t *testing.T) {
 	assert.False(t, q.Has("attributes"))
 }
 
+// Repeated auth parameters do not crowd the version out of the synthesized query.
+func TestObjectKeyPolicyRequestKeepsVersionId(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPut, "/dst/key?Expires=1"+strings.Repeat("&Expires", 9999), nil)
+	require.Len(t, r.URL.Query()["Expires"], 10000)
+	keyReq := objectKeyPolicyRequest(r, http.MethodGet, "src", "key", "v1")
+	assert.Equal(t, "1", keyReq.URL.Query().Get("Expires"))
+	assert.Equal(t, s3_constants.S3_ACTION_GET_OBJECT_VERSION,
+		ResolveS3Action(keyReq, s3_constants.ACTION_READ, "src", "key"))
+}
+
 // A Deny with a negated condition on the object's existing tag is decided on
 // the tags the object has, not on the missing entry the auth layer starts with.
 func TestNegatedExistingObjectTagDenyDecidedOnObjectTags(t *testing.T) {

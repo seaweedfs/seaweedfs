@@ -279,8 +279,8 @@ func pullMetadataDirectory(ctx context.Context, client filer_pb.SeaweedFilerClie
 				}
 			}
 		} else if !child.isDirectory {
-			if hasLocalChange(existingEntry) {
-				// a local change that should not be overwritten
+			if hasLocalChange(existingEntry) || filer.NeedsLocalCopy(existingEntry) {
+				// local content that should not be overwritten
 				fmt.Fprintf(writer, "%s (skip)\n", localPath)
 			} else if !remote_storage.SameETag(existingEntry.RemoteEntry.RemoteETag, child.remoteEntry.RemoteETag) ||
 				existingEntry.RemoteEntry.RemoteMtime != child.remoteEntry.RemoteMtime ||
