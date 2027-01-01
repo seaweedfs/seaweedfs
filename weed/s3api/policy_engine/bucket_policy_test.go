@@ -9,9 +9,9 @@ func TestResourceMatchesBucket(t *testing.T) {
 		bucket   string
 		want     bool
 	}{
-		{"bare bucket name", "my-bucket", "my-bucket", true},
-		{"bare wildcard", "my-bucket/*", "my-bucket", true},
-		{"bare object key", "my-bucket/path/to/key", "my-bucket", true},
+		{"bare bucket name", "my-bucket", "my-bucket", false},
+		{"bare wildcard", "my-bucket/*", "my-bucket", false},
+		{"bare object key", "my-bucket/path/to/key", "my-bucket", false},
 		{"arn bucket", "arn:aws:s3:::my-bucket", "my-bucket", true},
 		{"arn wildcard", "arn:aws:s3:::my-bucket/*", "my-bucket", true},
 		{"arn object key", "arn:aws:s3:::my-bucket/path/to/key", "my-bucket", true},

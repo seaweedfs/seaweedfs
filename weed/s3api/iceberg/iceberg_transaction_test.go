@@ -529,6 +529,7 @@ func TestCommitTransactionRollbackAfterSessionEnded(t *testing.T) {
 // holds no stored copy that would shadow the staged file.
 func TestCommitTransactionOnOversizedRegistration(t *testing.T) {
 	fc := newMemFiler()
+	fc.serveVolumes(t)
 	seedNamespace(fc, registerTestBucket, "finance", "alice")
 	s := NewServer(fc, nil)
 	location, registered := seedOversizedMetadata(t, fc, "events")

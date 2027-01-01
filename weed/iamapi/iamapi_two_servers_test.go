@@ -2,7 +2,6 @@ package iamapi
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
@@ -343,9 +342,7 @@ func TestCreatePolicyKeepsTheOneThatIsStored(t *testing.T) {
 	store := &sharedStore{MemoryStore: &memory.MemoryStore{}}
 	require.NoError(t, store.Initialize(nil, ""))
 	configure, fake := newConfigureWithBundle(t, store)
-	bundle, err := json.Marshal(Policies{Policies: map[string]policy_engine.PolicyDocument{"bundled": samplePolicyDocument("arn:aws:s3:::first")}})
-	require.NoError(t, err)
-	fake.bundle = bundle
+	fake.setBundle(t, Policies{Policies: map[string]policy_engine.PolicyDocument{"bundled": samplePolicyDocument("arn:aws:s3:::first")}})
 	iama := &IamApiServer{s3ApiConfig: configure}
 	create := func(name, resource string) *IamError {
 		_, iamErr := iama.CreatePolicy(nil, url.Values{"PolicyName": {name}, "PolicyDocument": {

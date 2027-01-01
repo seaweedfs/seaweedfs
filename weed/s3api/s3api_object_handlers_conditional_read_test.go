@@ -334,6 +334,34 @@ func TestSetResponseHeadersIgnoresOverridesForAnonymous(t *testing.T) {
 	}
 }
 
+// Signature V2 signs an override only under its lower-case name. Another
+// spelling can be appended to a presigned link, so it must not be applied.
+func TestSetResponseHeadersAppliesOnlyOverridesSignedByV2(t *testing.T) {
+	s3a := &S3ApiServer{}
+	entry := &filer_pb.Entry{
+		Name:       "object",
+		Attributes: &filer_pb.FuseAttributes{FileSize: 8, Mtime: 100},
+	}
+	for param, header := range s3_constants.PassThroughHeaders {
+		for name, want := range map[string]bool{
+			param:                                 true,
+			strings.Replace(param, "-", "%2D", 1): true,
+			http.CanonicalHeaderKey(param):        false,
+			strings.ToUpper(param):                false,
+		} {
+			r := httptest.NewRequest(http.MethodGet, "/bucket/object?AWSAccessKeyId=k&"+name+"=override", nil)
+			if signed := canonicalizedResourceV2("/bucket/object", r.URL.Query().Encode()) != "/bucket/object"; signed != want {
+				t.Errorf("%s: signed %v, want %v", name, signed, want)
+			}
+			w := httptest.NewRecorder()
+			s3a.setResponseHeaders(w, r, entry, 8)
+			if applied := w.Header().Get(header) == "override"; applied != want {
+				t.Errorf("%s: applied %v, want %v", name, applied, want)
+			}
+		}
+	}
+}
+
 // A file written through a mount stores no MD5. When it also has no chunks
 // (it is empty, or small and kept inline) S3 answers with the MD5 of its
 // bytes, as AWS does for an empty object, not with an empty ETag.

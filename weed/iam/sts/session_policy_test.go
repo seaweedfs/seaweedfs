@@ -19,3 +19,10 @@ func TestSessionPolicyWithAMisspeltConditionIsRefused(t *testing.T) {
 	_, err = NormalizeSessionPolicy(with("Conditions"))
 	require.ErrorContains(t, err, "Conditions")
 }
+
+func TestSessionPolicyResourceWithoutARN(t *testing.T) {
+	for _, principal := range []string{``, `"Principal":"*",`, `"NotPrincipal":"*",`} {
+		_, err := NormalizeSessionPolicy(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow",` + principal + `"Action":"s3:GetObject","Resource":"b/*"}]}`)
+		require.ErrorContains(t, err, "must be an ARN", principal)
+	}
+}
