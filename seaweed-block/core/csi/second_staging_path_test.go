@@ -190,7 +190,9 @@ func TestAFailureAfterTheLoginOrConnectIsNotFinal(t *testing.T) {
 	}{
 		"nvme stale path that cannot be disconnected": {
 			func(_ *mockISCSIUtil, mn *mockNVMeUtil) {
-				mn.extraPaths = []NVMeConnectedPath{{Addr: "127.0.0.1:4999", Transport: FrontendTransportTCP, State: "live"}}
+				mn.afterConnect = func() {
+					mn.extraPaths = []NVMeConnectedPath{{Addr: "127.0.0.1:4999", Transport: FrontendTransportTCP, State: "live"}}
+				}
 			},
 			map[string]string{"protocol": "nvme", "nqn": nqn, "nvmeAddr": "127.0.0.1:4421"},
 			"no controller for scoped disconnect",
@@ -243,6 +245,81 @@ func TestAStageThatCannotReadTheInventoryIsNotUnstaged(t *testing.T) {
 				t.Fatalf("the stage attached: %v %v", mi.loggedIn, mn.connectedPaths)
 			}
 		})
+	}
+}
+
+// Kubelet drops a volume it holds as possibly staged on any final code. So a
+// retry of a failed stage is not final either when it cannot read the node,
+// until the unstage.
+func TestARetryOfAFailedStageThatCannotReadTheInventoryIsNotFinal(t *testing.T) {
+	for _, proto := range []string{transportNVMe, transportISCSI} {
+		t.Run(proto, func(t *testing.T) {
+			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+			ns := newStateNode(t, privateDir(t), mi, mn, mm)
+			req := replicatedStageRequest(t, proto)
+			stage := func(req *csipb.NodeStageVolumeRequest, want codes.Code, reason string) {
+				t.Helper()
+				if _, err := ns.NodeStageVolume(context.Background(), req); status.Code(err) != want || !strings.Contains(err.Error(), reason) {
+					t.Fatalf("stage: err=%v, want %v with %q", err, want, reason)
+				}
+			}
+			mm.formatAndMountErr = errors.New("mkfs failed")
+			stage(req, codes.Aborted, "mkfs failed")
+			ns.iscsiUtil, ns.nvmeUtil = unreadableSessions{mi}, unreadablePaths{mn}
+			stage(replicatedStageRequest(t, proto), codes.Internal, "inventory unreadable") // another staging path
+			stage(req, codes.Aborted, "inventory unreadable")
+			if _, err := ns.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{
+				VolumeId: "v1", StagingTargetPath: req.StagingTargetPath}); err != nil {
+				t.Fatalf("unstage: %v", err)
+			}
+			if len(mi.loggedIn)+len(mn.connectedPaths) != 0 {
+				t.Fatalf("left on the node: %v %v", mi.loggedIn, mn.connectedPaths)
+			}
+			stage(req, codes.Internal, "inventory unreadable")
+		})
+	}
+}
+
+// A session or path that was there before the stage may serve a mount at
+// another staging path that the node has no record of. An unstage would drop
+// it, so a failure is final until its device is known to be mounted nowhere.
+func TestAReusedSessionOrPathIsNotUnstagedBeforeItsDeviceIsKnown(t *testing.T) {
+	const nqn, iqn = "nqn.2026-05.io.seaweedfs:v1", "iqn.2026-05.example.v3:v1"
+	for _, v := range []struct{ proto, rf string }{{transportNVMe, "3"}, {transportNVMe, "1"}, {transportISCSI, "3"}} {
+		for _, c := range []struct {
+			name  string
+			setup func(mi *mockISCSIUtil, mn *mockNVMeUtil, mm *mockMountUtil)
+			want  codes.Code
+		}{
+			{"device lookup fails", func(mi *mockISCSIUtil, mn *mockNVMeUtil, _ *mockMountUtil) {
+				mi.getDeviceErr, mn.getDeviceErr = errors.New("no device"), errors.New("no device")
+			}, codes.Internal},
+			{"several devices", func(mi *mockISCSIUtil, mn *mockNVMeUtil, _ *mockMountUtil) {
+				mi.getDeviceErr, mn.getDeviceErr = errors.New("no device"), &nvmeDeviceNotUniqueError{}
+			}, codes.Internal},
+			{"mounted nowhere, mount fails", func(_ *mockISCSIUtil, _ *mockNVMeUtil, mm *mockMountUtil) {
+				mm.formatAndMountErr = errors.New("mkfs failed")
+			}, codes.Aborted},
+			{"mounted elsewhere, mount fails", func(mi *mockISCSIUtil, mn *mockNVMeUtil, mm *mockMountUtil) {
+				mm.formatAndMountErr = errors.New("mkfs failed")
+				mm.deviceMounts = map[string][]string{mi.getDeviceResult: {"/other"}, mn.getDeviceResult: {"/other"}}
+			}, map[string]codes.Code{"1": codes.Internal, "3": codes.FailedPrecondition}[v.rf]},
+		} {
+			t.Run(v.proto+" rf "+v.rf+" "+c.name, func(t *testing.T) {
+				mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+				req := replicatedStageRequest(t, v.proto)
+				req.VolumeContext["replicationFactor"] = v.rf
+				if v.proto == transportNVMe {
+					mn.connected[nqn], mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportTCP, "127.0.0.1:4421")] = true, true
+				} else {
+					mi.loggedIn[iqn+"@127.0.0.1:3261"] = true
+				}
+				c.setup(mi, mn, mm)
+				if _, err := newTestNodeWithNVMe(mi, mn, mm).NodeStageVolume(context.Background(), req); status.Code(err) != c.want {
+					t.Fatalf("stage: err=%v, want %v", err, c.want)
+				}
+			})
+		}
 	}
 }
 

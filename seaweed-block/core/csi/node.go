@@ -133,6 +133,9 @@ type NodeServer struct {
 
 	stagedMu sync.Mutex
 	staged   map[string]*stagedVolumeInfo
+	// unsettled is the staging path of each volume whose stage answered
+	// Aborted, until the volume is staged or unstaged.
+	unsettled map[string]string
 
 	volumeOps volumeOpLocks
 
@@ -188,6 +191,7 @@ func NewNodeServer(cfg NodeConfig) *NodeServer {
 		events:    cfg.EventReporter,
 		logger:    lg,
 		staged:    make(map[string]*stagedVolumeInfo),
+		unsettled: make(map[string]string),
 	}
 	if cfg.StateDir != "" {
 		s.state, s.stateErr = newNodeStateStore(cfg.StateDir)
@@ -196,21 +200,6 @@ func NewNodeServer(cfg NodeConfig) *NodeServer {
 }
 
 func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVolumeRequest) (*csipb.NodeStageVolumeResponse, error) {
-	admitted := false
-	resp, err := s.stageVolume(ctx, req, &admitted)
-	if admitted && status.Code(err) == codes.Internal {
-		// The mount, session or path of this stage, or of the one it retries,
-		// may still be on the node. Kubelet takes Internal for the end of the
-		// stage and never unstages the volume. After Aborted it does, once no
-		// pod here needs the volume.
-		err = status.Error(codes.Aborted, status.Convert(err).Message())
-	}
-	return resp, err
-}
-
-// stageVolume sets admitted once the volume's mount, sessions or paths on the
-// node may be unstaged. Before that they may be another's.
-func (s *NodeServer) stageVolume(ctx context.Context, req *csipb.NodeStageVolumeRequest, admitted *bool) (*csipb.NodeStageVolumeResponse, error) {
 	volumeID := req.GetVolumeId()
 	stagingPath := req.GetStagingTargetPath()
 	if volumeID == "" {
@@ -234,8 +223,40 @@ func (s *NodeServer) stageVolume(ctx context.Context, req *csipb.NodeStageVolume
 		return nil, err
 	}
 	defer unlock()
+
+	recorded := s.recordedAt(volumeID, stagingPath)
+	s.stagedMu.Lock()
+	admitted := recorded || s.unsettled[volumeID] == stagingPath
+	s.stagedMu.Unlock()
+	resp, err := s.stageVolume(ctx, req, volumeID, stagingPath, &admitted)
+	s.stagedMu.Lock()
+	defer s.stagedMu.Unlock()
+	switch {
+	case err == nil:
+		delete(s.unsettled, volumeID)
+	case !admitted:
+		if s.unsettled[volumeID] == stagingPath {
+			delete(s.unsettled, volumeID)
+		}
+	case status.Code(err) == codes.Internal:
+		// The mount, session or path of this stage, or of the one it retries,
+		// may still be on the node. Kubelet takes Internal for the end of the
+		// stage and never unstages the volume. After Aborted it does, once no
+		// pod here needs the volume.
+		s.unsettled[volumeID] = stagingPath
+		err = status.Error(codes.Aborted, status.Convert(err).Message())
+	}
+	return resp, err
+}
+
+// stageVolume sets admitted once an unstage at stagingPath can drop no mount,
+// session or path of another: the staging is mounted, the node had no session
+// or path before this stage, or the device of the one it had is mounted
+// nowhere. It clears it when it finds another's. The caller holds the volume's
+// operation lock.
+func (s *NodeServer) stageVolume(ctx context.Context, req *csipb.NodeStageVolumeRequest, volumeID, stagingPath string, admitted *bool) (*csipb.NodeStageVolumeResponse, error) {
 	mounted, err := s.mountUtil.IsMounted(ctx, stagingPath)
-	*admitted = mounted
+	*admitted = *admitted || mounted
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "check mount: %v", err)
 	}
@@ -343,18 +364,17 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 		return nil, err
 	}
 
-	if !singleReplicaVolume(replicationFactor) {
-		// A fresh stage of a replicated volume never drops an existing
-		// session for its IQN: whatever made it may still use it. A session
-		// to exactly this portal is reused; any other, or one that cannot be
-		// read, refuses the stage.
-		sessions, err := s.iscsiUtil.SessionPortals(ctx, iqn)
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "list iscsi sessions: %v", err)
-		}
-		if !replicatedSessionsAdmit(sessions, portal, false) {
-			return nil, refuseLeftoverPaths(volumeID, replicationFactor, iqn)
-		}
+	sessionsBeforeLogin, err := s.iscsiUtil.SessionPortals(ctx, iqn)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "list iscsi sessions: %v", err)
+	}
+	// A fresh stage of a replicated volume never drops an existing session for
+	// its IQN: whatever made it may still use it. A session to exactly this
+	// portal is reused; any other, or one that cannot be read, refuses the
+	// stage.
+	if !singleReplicaVolume(replicationFactor) && !replicatedSessionsAdmit(sessionsBeforeLogin, portal, false) {
+		*admitted = false
+		return nil, refuseLeftoverPaths(volumeID, replicationFactor, iqn)
 	}
 	recorded := s.recordedAt(volumeID, stagingPath)
 	// Every portal before the first login, so that a refusal leaves nothing on
@@ -368,7 +388,7 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 		if !on {
 			continue
 		}
-		if !recorded && singleReplicaVolume(replicationFactor) {
+		if !*admitted && singleReplicaVolume(replicationFactor) {
 			return nil, status.Errorf(codes.FailedPrecondition, "iSCSI session for %q at %s is already logged in without staged volume identity", iqn, p)
 		}
 		if !recorded {
@@ -378,7 +398,7 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 		}
 		loggedIn[p] = true
 	}
-	*admitted = true
+	*admitted = *admitted || len(sessionsBeforeLogin) == 0
 	loginStarted := false
 	success := false
 	keepPaths := false
@@ -417,12 +437,12 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 			return nil, status.Errorf(codes.Internal, "list iscsi sessions after login: %v", err)
 		}
 		if !replicatedSessionsAdmit(sessions, portal, true) {
+			*admitted = false
 			return nil, refuseLeftoverPaths(volumeID, replicationFactor, iqn)
 		}
 	}
 
 	device := ""
-	var err error
 	if multipath {
 		device, err = s.iscsiUtil.GetMultipathDeviceByIQN(ctx, iqn, len(portals))
 	} else {
@@ -439,8 +459,12 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 	}
 	fsType, mkfsOptions, mountOptions := requestedFilesystem(req)
 	if err := s.refuseDeviceMountedElsewhere(ctx, volumeID, replicationFactor, device); err != nil {
+		*admitted = false
 		return nil, err
 	}
+	// A single-replica session that was there before is at another portal, with
+	// a device of its own, which was not looked at.
+	*admitted = *admitted || !singleReplicaVolume(replicationFactor)
 	if err := s.mountUtil.FormatAndMount(ctx, device, stagingPath, fsType, mkfsOptions, mountOptions); err != nil {
 		return nil, status.Errorf(codes.Internal, "format and mount: %v", err)
 	}
@@ -531,10 +555,11 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 		// this address and transport is reused; any other, or one that
 		// cannot be identified, refuses the stage.
 		if !replicatedPathsAdmit(pathsBeforeConnect, addr, nvmeTransport, false) {
+			*admitted = false
 			return nil, refuseLeftoverPaths(volumeID, replicationFactor, nqn)
 		}
 	}
-	*admitted = true
+	*admitted = *admitted || (!connected && len(pathsBeforeConnect) == 0)
 	existingControllers := make(map[string]struct{}, len(pathsBeforeConnect))
 	for _, path := range pathsBeforeConnect {
 		if path.Controller == "" {
@@ -609,8 +634,7 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	}
 	if singleReplicaVolume(replicationFactor) {
 		if _, err := s.pruneStaleMountedNVMePaths(ctx, nqn, nvmeTransport, addrs); err != nil {
-			// The paths are connected: not a code that kubelet takes as final.
-			return nil, status.Error(codes.Aborted, status.Convert(err).Message())
+			return nil, status.Error(codes.Internal, status.Convert(err).Message())
 		}
 	} else {
 		// Paths can arrive, go or change state beside the connect: check
@@ -620,6 +644,7 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 			return nil, status.Errorf(codes.Internal, "list nvme paths after connect: %v", err)
 		}
 		if !replicatedPathsAdmit(paths, addr, nvmeTransport, true) {
+			*admitted = false
 			return nil, refuseLeftoverPaths(volumeID, replicationFactor, nqn)
 		}
 	}
@@ -629,7 +654,7 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 		// INV-CSI-NVME-DEVICE-UNIQUE-001: refused before any format or mount.
 		var notUnique *nvmeDeviceNotUniqueError
 		if errors.As(err, &notUnique) {
-			return nil, status.Errorf(codes.Aborted, "volume %s: %v; nothing was formatted or mounted", volumeID, err)
+			return nil, status.Errorf(codes.Internal, "volume %s: %v; nothing was formatted or mounted", volumeID, err)
 		}
 		return nil, status.Errorf(codes.Internal, "get nvme device: %v", err)
 	}
@@ -641,7 +666,12 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	}
 	fsType, mkfsOptions, mountOptions := requestedFilesystem(req)
 	if err := s.refuseDeviceMountedElsewhere(ctx, volumeID, replicationFactor, device); err != nil {
+		*admitted = false
 		return nil, err
+	}
+	if !*admitted {
+		points, err := s.mountUtil.DeviceMountPoints(ctx, device)
+		*admitted = err == nil && len(points) == 0
 	}
 	if err := s.mountUtil.FormatAndMount(ctx, device, stagingPath, fsType, mkfsOptions, mountOptions); err != nil {
 		return nil, status.Errorf(codes.Internal, "format and mount: %v", err)
@@ -1183,6 +1213,7 @@ func (s *NodeServer) NodeUnstageVolume(ctx context.Context, req *csipb.NodeUnsta
 	}
 	s.stagedMu.Lock()
 	delete(s.staged, volumeID)
+	delete(s.unsettled, volumeID)
 	s.stagedMu.Unlock()
 	return &csipb.NodeUnstageVolumeResponse{}, nil
 }
