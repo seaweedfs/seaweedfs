@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -54,7 +55,7 @@ type lockTestFiler struct {
 func (f *lockTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	key := req.Directory + "/" + req.Name
+	key := path.Join(req.Directory, req.Name)
 	if f.afterLookup != nil {
 		defer f.afterLookup(key)
 	}
@@ -472,12 +473,16 @@ func TestPutFileAppliesBucketDefaultRetention(t *testing.T) {
 		entry.IsDirectory = true
 		return entry
 	}
-	fs, _ := newLockTestServer(t, map[string]*filer_pb.Entry{
+	entries := map[string]*filer_pb.Entry{
 		"/buckets/days":       bucket("days", map[string]string{s3_constants.ExtObjectLockEnabledKey: s3_constants.ObjectLockEnabled, s3_constants.ExtObjectLockDefaultModeKey: s3_constants.RetentionModeGovernance, s3_constants.ExtObjectLockDefaultDaysKey: "2"}),
 		"/buckets/years":      bucket("years", map[string]string{s3_constants.ExtObjectLockEnabledKey: s3_constants.ObjectLockEnabled, s3_constants.ExtObjectLockDefaultModeKey: s3_constants.RetentionModeCompliance, s3_constants.ExtObjectLockDefaultYearsKey: "1"}),
 		"/buckets/no-default": bucket("no-default", map[string]string{s3_constants.ExtObjectLockEnabledKey: s3_constants.ObjectLockEnabled}),
 		"/buckets/plain":      bucket("plain", nil),
-	})
+	}
+	for p, entry := range maps.Clone(entries) {
+		entries[strings.TrimPrefix(p, "/buckets")] = entry // for the buckets folder "/"
+	}
+	fs, _ := newLockTestServer(t, entries)
 	var gotHeader http.Header
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotHeader = r.Header.Clone()
@@ -501,9 +506,12 @@ func TestPutFileAppliesBucketDefaultRetention(t *testing.T) {
 		{"/buckets/days", "", time.Time{}},
 		{"/home/days/f", "", time.Time{}},
 	}
-	for _, bucketsDir := range []string{"/buckets", "/buckets/", "//buckets"} {
+	for _, bucketsDir := range []string{"/buckets", "/buckets/", "//buckets", "/"} {
 		fs.bucketsDir = bucketsDir
 		for _, tt := range tests {
+			if bucketsDir == "/" {
+				tt.path = strings.TrimPrefix(tt.path, "/buckets")
+			}
 			gotHeader = nil
 			if err := fs.putFile(tt.path, strings.NewReader("data"), nil, 0644, nil); err != nil {
 				t.Fatalf("putFile %s: %v", tt.path, err)

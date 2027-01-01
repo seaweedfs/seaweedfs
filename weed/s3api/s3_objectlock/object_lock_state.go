@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -47,10 +48,14 @@ func DefaultRetention(bucket *filer_pb.Entry, now time.Time) (mode string, retai
 // the bucket of objectPath, for an object stored there now. A path outside the
 // buckets and a bucket without a default have none.
 func NewObjectRetention(ctx context.Context, filerClient filer_pb.FilerClient, bucketsDir, objectPath string) (map[string][]byte, error) {
-	bucketPath, inBucket := util.ExtractBucketPath(path.Clean("/"+bucketsDir), objectPath, true)
-	if !inBucket {
+	// not util.ExtractBucketPath, which finds no buckets in the root folder
+	root := strings.TrimSuffix(path.Clean("/"+bucketsDir), "/") + "/"
+	rest, inBuckets := strings.CutPrefix(objectPath, root)
+	name, _, inBucket := strings.Cut(rest, "/")
+	if bucketsDir == "" || !inBuckets || !inBucket || name == "" {
 		return nil, nil
 	}
+	bucketPath := root + name
 	bucket, _, _, err := filer_pb.GetEntry(ctx, filerClient, util.FullPath(bucketPath))
 	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 		return nil, fmt.Errorf("read bucket %s: %w", bucketPath, err)
