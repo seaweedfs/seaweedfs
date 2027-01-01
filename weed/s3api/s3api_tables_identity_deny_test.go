@@ -15,17 +15,25 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/lance"
 	"github.com/stretchr/testify/require"
 )
 
-func serveTables(t *testing.T, handler http.Handler, creds *credentials.Credentials, method, target, body string) int {
+func serveTables(t *testing.T, handler http.Handler, creds *credentials.Credentials, method, target, body string) (int, string) {
 	t.Helper()
 	r := httptest.NewRequest(method, "http://localhost:8333"+target, strings.NewReader(body))
 	_, err := v4.NewSigner(creds).Sign(r, strings.NewReader(body), "s3tables", rowsTestRegion, time.Now())
 	require.NoError(t, err)
 	rr := httptest.NewRecorder()
 	handler.ServeHTTP(rr, r)
-	return rr.Code
+	return rr.Code, rr.Body.String()
+}
+
+func requireTables(t *testing.T, want int, message string, handler http.Handler, creds *credentials.Credentials, method, target, body string) {
+	t.Helper()
+	code, answer := serveTables(t, handler, creds, method, target, body)
+	require.Equal(t, want, code, answer)
+	require.Contains(t, answer, message)
 }
 
 // A Deny in the policies of an administrator or of its groups holds for S3 Tables as it
@@ -50,14 +58,34 @@ func TestS3TablesDenyHoldsForTablesAdmin(t *testing.T) {
 				require.NoError(t, s3a.iam.UpsertIdentity(identity))
 				ops := credentials.NewStaticCredentials("ops", "ops-secret", "")
 
-				require.NotEqual(t, http.StatusNoContent, serveTables(t, catalog, ops, http.MethodDelete, "/v1/"+rowsTestBucket+"/namespaces/ns/tables/events", ""))
-				require.NotEqual(t, http.StatusOK, serveTables(t, router, ops, http.MethodDelete, "/tables/"+rowsTestBucketPath+"/ns/events", ""))
-				require.Equal(t, http.StatusOK, serveTables(t, router, ops, http.MethodGet, "/tables/"+rowsTestBucketPath, ""), "what the policy does not deny is allowed")
-				require.Equal(t, http.StatusForbidden, serveTables(t, router, ops, http.MethodPut, "/buckets", `{"name":"another-bucket"}`))
-				require.Equal(t, http.StatusForbidden, serveTables(t, router, ops, http.MethodGet, "/buckets", ""))
+				requireTables(t, http.StatusForbidden, "not authorized to delete table", catalog, ops, http.MethodDelete, "/v1/"+rowsTestBucket+"/namespaces/ns/tables/events", "")
+				requireTables(t, http.StatusForbidden, "not authorized to delete table", router, ops, http.MethodDelete, "/tables/"+rowsTestBucketPath+"/ns/events", "")
+				requireTables(t, http.StatusOK, `"events"`, router, ops, http.MethodGet, "/tables/"+rowsTestBucketPath, "")
+				requireTables(t, http.StatusForbidden, "not authorized to create table buckets", router, ops, http.MethodPut, "/buckets", `{"name":"another-bucket"}`)
+				requireTables(t, http.StatusForbidden, "not authorized to list table buckets", router, ops, http.MethodGet, "/buckets", "")
 			})
 		}
 	}
+}
+
+// A caller that may create table buckets by its static actions is held by the policies
+// of its groups, in the S3 Tables API and where a Lance namespace is a table bucket.
+func TestS3TablesGroupDenyOfBucketCreation(t *testing.T) {
+	s3a, router, _ := newRowsTestServerOnFiler(t)
+	lanceCatalog := mux.NewRouter().SkipClean(true)
+	lance.NewServer(s3a, s3a).RegisterRoutes(lanceCatalog)
+	require.NoError(t, s3a.iam.PutPolicy("deny", `{"Version":"2012-10-17","Statement":[{"Effect":"Deny",`+
+		`"Action":"s3tables:CreateTableBucket","Resource":"arn:aws:s3tables:*:*:bucket/private-*"}]}`))
+	require.NoError(t, s3a.iam.PutGroup(&iam_pb.Group{Name: "makers", Members: []string{"maker"}, PolicyNames: []string{"deny"}}))
+	require.NoError(t, s3a.iam.UpsertIdentity(&iam_pb.Identity{Name: "maker", Actions: []string{"s3tables:CreateTableBucket"},
+		Credentials: []*iam_pb.Credential{{AccessKey: "maker", SecretKey: "maker-secret"}}}))
+	maker := credentials.NewStaticCredentials("maker", "maker-secret", "")
+
+	const refused = "not authorized to create table buckets"
+	requireTables(t, http.StatusOK, "", router, maker, http.MethodPut, "/buckets", `{"name":"open-tables"}`)
+	requireTables(t, http.StatusForbidden, refused, router, maker, http.MethodPut, "/buckets", `{"name":"private-tables"}`)
+	requireTables(t, http.StatusOK, "", lanceCatalog, maker, http.MethodPost, "/v1/namespace/open-lance/create", `{}`)
+	requireTables(t, http.StatusForbidden, refused, lanceCatalog, maker, http.MethodPost, "/v1/namespace/private-lance/create", `{}`)
 }
 
 // A session of the owner of a table bucket is held by its session policy and by a Deny
@@ -86,14 +114,13 @@ func TestS3TablesSessionOfTheOwner(t *testing.T) {
 			require.NoError(t, err)
 			session := credentials.NewStaticCredentials(issued.AccessKeyId, issued.SecretAccessKey, issued.SessionToken)
 
-			code := serveTables(t, router, session, http.MethodDelete, "/tables/"+rowsTestBucketPath+"/ns/events", "")
+			want, message := http.StatusForbidden, "not authorized to delete table"
 			if tt.deleted {
-				require.Equal(t, http.StatusOK, code)
-			} else {
-				require.NotEqual(t, http.StatusOK, code)
+				want, message = http.StatusOK, ""
 			}
+			requireTables(t, want, message, router, session, http.MethodDelete, "/tables/"+rowsTestBucketPath+"/ns/events", "")
 			if tt.sessionPolicy != "" {
-				require.Equal(t, http.StatusForbidden, serveTables(t, router, session, http.MethodGet, "/buckets", ""))
+				requireTables(t, http.StatusForbidden, "not authorized to list table buckets", router, session, http.MethodGet, "/buckets", "")
 			}
 		})
 	}
