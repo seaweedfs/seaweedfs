@@ -35,6 +35,11 @@ func (f *Filer) LoadConfiguration(config *util.ViperProxy) (isFresh bool) {
 			if _, err := f.claimStoreForGroup(store); err != nil {
 				glog.Fatalf("%v", err)
 			}
+			if isFresh {
+				if err := startGroupNames(store); err != nil {
+					glog.Fatalf("set %s: %v", FilerStoreGroupNames, err)
+				}
+			}
 			glog.V(0).Infof("configured filer store to %s", store.GetName())
 			hasDefaultStoreConfigured = true
 			break

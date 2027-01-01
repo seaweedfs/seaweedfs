@@ -2,10 +2,12 @@ package shell
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -41,7 +43,9 @@ func (c *commandFsGroupRename) Help() string {
 
 	Existing volumes keep their collections, while the group's new writes go to
 	<filer group>_<bucket>. So the size of a bucket leaves out its old volumes,
-	and they stay when the bucket is deleted.
+	and they stay when the bucket is deleted. The stores keep the old name, so
+	that volume.fsck can purge what no file refers to in the old volumes, if it
+	was written before the rename.
 
 	-to="" is the default group. -join is needed if the other group has running
 	filers: the files of both become one tree.
@@ -90,9 +94,10 @@ func (c *commandFsGroupRename) Do(args []string, commandEnv *CommandEnv, writer 
 	}
 
 	var errs []error
+	now := time.Now().UnixNano()
 	for _, address := range filers {
 		if *apply {
-			if err := setFilerStoreGroup(ctx, commandEnv, address, *to); err != nil {
+			if err := setFilerStoreGroup(ctx, commandEnv, address, from, *to, now); err != nil {
 				errs = append(errs, fmt.Errorf("filer %s: %w", address, err))
 				continue
 			}
@@ -102,15 +107,43 @@ func (c *commandFsGroupRename) Do(args []string, commandEnv *CommandEnv, writer 
 	return errors.Join(errs...)
 }
 
-func setFilerStoreGroup(ctx context.Context, commandEnv *CommandEnv, address pb.ServerAddress, filerGroup string) error {
+func setFilerStoreGroup(ctx context.Context, commandEnv *CommandEnv, address pb.ServerAddress, from, to string, atNs int64) error {
 	return commandEnv.WithFilerClientAt(address, false, func(client filer_pb.SeaweedFilerClient) error {
-		resp, err := client.KvPut(ctx, &filer_pb.KvPutRequest{Key: []byte(filer.FilerStoreGroup), Value: filer.FilerStoreGroupValue(filerGroup)})
-		if err != nil {
-			return err
+		put := func(key string, value []byte) error {
+			resp, err := client.KvPut(ctx, &filer_pb.KvPutRequest{Key: []byte(key), Value: value})
+			if err != nil {
+				return err
+			}
+			if resp.Error != "" {
+				return errors.New(resp.Error)
+			}
+			return nil
 		}
-		if resp.Error != "" {
-			return errors.New(resp.Error)
+		if from != to {
+			names, err := readFilerGroupNames(ctx, client)
+			if err != nil {
+				return err
+			}
+			names.Rename(from, atNs)
+			value, err := json.Marshal(names)
+			if err != nil {
+				return err
+			}
+			if err = put(filer.FilerStoreGroupNames, value); err != nil {
+				return err
+			}
 		}
-		return nil
+		return put(filer.FilerStoreGroup, filer.FilerStoreGroupValue(to))
 	})
+}
+
+func readFilerGroupNames(ctx context.Context, client filer_pb.SeaweedFilerClient) (names filer.FilerGroupNames, err error) {
+	resp, err := client.KvGet(ctx, &filer_pb.KvGetRequest{Key: []byte(filer.FilerStoreGroupNames)})
+	if err != nil {
+		return names, err
+	}
+	if resp.Error != "" {
+		return names, errors.New(resp.Error)
+	}
+	return filer.ParseFilerGroupNames(resp.Value)
 }
