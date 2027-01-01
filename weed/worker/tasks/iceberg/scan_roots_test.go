@@ -100,6 +100,17 @@ func TestDetectSkipsTableUnderALiveStage(t *testing.T) {
 	}
 }
 
+// A stage has no files at the path of its name, so a table whose directory
+// that path is stays in maintenance.
+func TestDetectKeepsTableAStageIsNamedAfter(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	populateMaintainableTable(t, fs, "analytics", "events")
+	putStage(t, fs, "analytics", "events", "s3://"+rootsBucket+"/analytics/events-fresh", time.Now().Add(time.Hour))
+	if got := scanTables(t, client, ""); len(got) != 1 {
+		t.Fatalf("scheduled %d tables beside a stage-create named after their directory, want 1", len(got))
+	}
+}
+
 // An alias in another namespace is found whether or not the scan is limited
 // to the table's own namespace.
 func TestDetectSkipsLocationSharedAcrossNamespaces(t *testing.T) {
