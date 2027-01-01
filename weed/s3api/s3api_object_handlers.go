@@ -1032,7 +1032,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 	// answer the request as a plain object.
 	versionId := r.URL.Query().Get("versionId")
 	if errCode := s3a.checkVersionIdConfigured(bucket, versionId); errCode != s3err.ErrNone {
-		s3err.WriteErrorResponse(w, r, errCode)
+		s3a.writeAnonymousAwareNotFound(w, r, bucket, errCode)
 		return
 	}
 
@@ -1374,6 +1374,14 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 					if (cachedEntry != nil || cacheErr != nil) && !weed_server.IsPermanentCacheError(cacheErr) {
 						generation = entry.GetRemoteEntry()
 					}
+					// A version can have taken the object of the null one for good.
+					versioned := false
+					if generation == nil {
+						var err error
+						if versioned, err = s3a.hasVersions(r.Context(), bucket, object); versioned || err != nil {
+							generation = entry.GetRemoteEntry()
+						}
+					}
 					served, streamErr := s3a.serveObjectFromRemoteMount(w, r, entry, generation, bucket, object, offset, size, isRangeRequest, totalSize, t0)
 					if served {
 						if streamErr != nil {
@@ -1381,7 +1389,7 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 						}
 						return nil
 					}
-					if errors.Is(streamErr, remote_storage.ErrRemoteObjectNotFound) {
+					if errors.Is(streamErr, remote_storage.ErrRemoteObjectNotFound) || versioned && errors.Is(streamErr, remote_storage.ErrRemoteObjectChanged) {
 						return respondObjectGone(w, r, bucket, object, streamErr)
 					}
 				}
@@ -2818,7 +2826,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 	// answer the request as a plain object.
 	versionId := r.URL.Query().Get("versionId")
 	if errCode := s3a.checkVersionIdConfigured(bucket, versionId); errCode != s3err.ErrNone {
-		s3err.WriteErrorResponse(w, r, errCode)
+		s3a.writeAnonymousAwareNotFound(w, r, bucket, errCode)
 		return
 	}
 
@@ -3764,6 +3772,16 @@ func (s3a *S3ApiServer) findMountedRemoteMapping(ctx context.Context, dir string
 		return findErr
 	})
 	return localMountedDir, mountedLocation, err
+}
+
+// hasVersions reports whether the filer holds a version of the object.
+func (s3a *S3ApiServer) hasVersions(ctx context.Context, bucket, object string) (versioned bool, err error) {
+	dir, name := s3a.buildRemoteObjectPath(bucket, object)
+	err = s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		versioned, err = filer.HasVersions(ctx, client, util.NewFullPath(dir, name))
+		return err
+	})
+	return versioned, err
 }
 
 // openRemoteStream opens a ranged read of a remote-only object straight from

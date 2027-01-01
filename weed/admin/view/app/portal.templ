@@ -1,0 +1,119 @@
+package app
+
+import (
+	"net/url"
+
+	"github.com/seaweedfs/seaweedfs/weed/admin/dash"
+	"github.com/seaweedfs/seaweedfs/weed/admin/view/layout"
+)
+
+templ Portal(page dash.PortalPage) {
+	@layout.PortalLayout(page.AccessKey) {
+		<nav aria-label="breadcrumb">
+			<ol class="breadcrumb">
+				<li class="breadcrumb-item"><a href={ dash.PUrl(ctx, "/portal") }>Buckets</a></li>
+				if page.Bucket != "" {
+					<li class="breadcrumb-item"><a href={ dash.PUrl(ctx, portalBucketURL(page.Bucket, "", "")) }>{ page.Bucket }</a></li>
+				}
+				for _, parent := range page.Parents {
+					<li class="breadcrumb-item"><a href={ dash.PUrl(ctx, portalBucketURL(page.Bucket, parent.Prefix, "")) }>{ parent.Name }</a></li>
+				}
+			</ol>
+		</nav>
+		if page.Error != "" {
+			<div class="alert alert-danger" role="alert">
+				<i class="bi bi-exclamation-triangle me-2"></i>{ page.Error }
+			</div>
+		}
+		if page.Bucket != "" {
+			@portalObjects(page)
+		} else if page.Error == "" {
+			@portalBuckets(page)
+		}
+	}
+}
+
+templ portalBuckets(page dash.PortalPage) {
+	<div class="card shadow">
+		<div class="card-body">
+			if len(page.Buckets) == 0 {
+				<p class="text-muted mb-0">There are no buckets this access key may list.</p>
+			} else {
+				<div class="table-responsive">
+					<table class="table table-hover mb-0">
+						<thead>
+							<tr>
+								<th>Bucket</th>
+								<th>Created</th>
+							</tr>
+						</thead>
+						<tbody>
+							for _, bucket := range page.Buckets {
+								<tr>
+									<td><a href={ dash.PUrl(ctx, portalBucketURL(bucket.Name, "", "")) }><i class="bi bi-bucket me-2"></i>{ bucket.Name }</a></td>
+									<td>{ formatS3ObjectTime(bucket.CreatedAt) }</td>
+								</tr>
+							}
+						</tbody>
+					</table>
+				</div>
+			}
+			if page.NextToken != "" {
+				<a class="btn btn-sm btn-outline-primary mt-3" href={ dash.PUrl(ctx, "/portal?token="+url.QueryEscape(page.NextToken)) }>Next page</a>
+			}
+		</div>
+	</div>
+}
+
+templ portalObjects(page dash.PortalPage) {
+	<form class="input-group mb-3" method="GET" action={ dash.PUrl(ctx, portalBucketURL(page.Bucket, "", "")) }>
+		<span class="input-group-text">Prefix</span>
+		<input type="text" class="form-control" name="prefix" value={ page.Prefix } aria-label="Prefix" placeholder="folder/"/>
+		<button type="submit" class="btn btn-outline-primary">Go</button>
+	</form>
+	if page.Error == "" {
+		<div class="card shadow">
+			<div class="card-body">
+				if len(page.Folders) == 0 && len(page.Objects) == 0 {
+					<p class="text-muted mb-0">Nothing here.</p>
+				} else {
+					<div class="table-responsive">
+						<table class="table table-hover mb-0">
+							<thead>
+								<tr>
+									<th>Name</th>
+									<th>Size</th>
+									<th>Last Modified</th>
+									<th></th>
+								</tr>
+							</thead>
+							<tbody>
+								for _, folder := range page.Folders {
+									<tr>
+										<td><a href={ dash.PUrl(ctx, portalBucketURL(page.Bucket, folder.Prefix, "")) }><i class="bi bi-folder me-2"></i>{ folder.Name }</a></td>
+										<td></td>
+										<td></td>
+										<td></td>
+									</tr>
+								}
+								for _, object := range page.Objects {
+									<tr>
+										<td><i class="bi bi-file-earmark me-2"></i>{ object.Name }</td>
+										<td>{ formatBytes(object.Size) }</td>
+										<td>{ formatS3ObjectTime(object.LastModified) }</td>
+										<td class="text-end">
+											<a class="btn btn-sm btn-outline-primary" href={ dash.PUrl(ctx, portalDownloadURL(page.Bucket, object.Key)) } aria-label={ "Download " + object.Name }><i class="bi bi-download"></i></a>
+										</td>
+									</tr>
+								}
+							</tbody>
+						</table>
+					</div>
+				}
+				if page.NextToken != "" {
+					<a class="btn btn-sm btn-outline-primary mt-3" href={ dash.PUrl(ctx, portalBucketURL(page.Bucket, page.Prefix, page.NextToken)) }>Next page</a>
+				}
+			</div>
+		</div>
+	}
+}

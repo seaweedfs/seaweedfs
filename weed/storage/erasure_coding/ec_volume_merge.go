@@ -41,7 +41,7 @@ type MergedEcRuntimes struct {
 func MergeEcRuntimes(runtimes []*EcVolume) *MergedEcRuntimes {
 	held := make(map[*EcVolume][]*EcVolumeShard, len(runtimes))
 	for _, v := range runtimes {
-		if shards := v.Shards; len(shards) > 0 {
+		if shards := v.ShardSnapshot(); len(shards) > 0 {
 			held[v] = shards
 		}
 	}

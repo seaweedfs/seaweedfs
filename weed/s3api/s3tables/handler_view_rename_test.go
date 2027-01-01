@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -157,5 +158,7 @@ func TestRenameViewAuthorizesAgainstTheViewARN(t *testing.T) {
 	}, nil, principal)
 	require.NoError(t, err)
 
-	assert.NotNil(t, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "v2"))
+	renamed := fs.Get(GetNamespacePath(renameTestBucket, "ns"), "v2")
+	require.NotNil(t, renamed)
+	assert.Equal(t, strings.ReplaceAll(viewPolicy, "/view/ns/v", "/view/ns/v2"), string(renamed.Extended[ExtendedKeyPolicy]))
 }

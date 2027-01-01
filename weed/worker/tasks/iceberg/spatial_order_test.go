@@ -318,25 +318,20 @@ func TestCompactSpatialProjectedCRS(t *testing.T) {
 			setup := tableSetup{BucketName: "tb", Namespace: "ns", TableName: "geo"}
 			populateGeoTable(t, fs, setup, projected(noBounds), geoTableOptions{icebergType: feet, parquetCRS: "EPSG:2913"})
 			compactGeo(t, client, setup, Config{SpatialClustering: true})
+			grid := tierGrid(&spatialPlan{fieldID: geoTestGeomField}, currentDataEntries(t, client, setup))
 			for name, data := range compactedFiles(t, fs, setup) {
 				rows := readSpatialOutput(t, data)
 				if len(rows) != 800 {
 					t.Fatalf("%s: %d rows, want 800", name, len(rows))
 				}
-				extent := geoBox4{math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)}
-				for _, r := range rows {
-					g, _ := wkb.Unmarshal(r.Geom)
-					b := g.Bounds()
-					extent = extent.union(geoBox4{b.Min(0), b.Min(1), b.Max(0), b.Max(1)})
-				}
 				descending := 0
 				for i := 1; i < len(rows); i++ {
-					if keyOfWKB(t, rows[i].Geom, extent) < keyOfWKB(t, rows[i-1].Geom, extent) {
+					if keyOfWKB(t, rows[i].Geom, grid.box) < keyOfWKB(t, rows[i-1].Geom, grid.box) {
 						descending++
 					}
 				}
 				if !noBounds && descending != 0 {
-					t.Errorf("%s: %d descending steps over the files' extent", name, descending)
+					t.Errorf("%s: %d descending steps over the table's grid", name, descending)
 				}
 				if noBounds && descending == 0 {
 					t.Errorf("%s: sorted although no file had a bound to lay the grid over", name)

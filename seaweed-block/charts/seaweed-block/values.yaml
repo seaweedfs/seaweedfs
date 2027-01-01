@@ -126,6 +126,7 @@ compat:
   # these false unless the selected image is known to support the flag.
   launcherDurableImplFlag: false
   launcherReplicationAckFlag: false
+  # No effect: blockmaster has no such flag. Kept for values files that set it.
   launcherRejectLoopbackFlag: false
 
 # Refused with storageClass.replicationFactor > 1: unplanned failover may

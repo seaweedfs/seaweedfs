@@ -21,6 +21,7 @@ import (
 	"unicode"
 
 	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -70,16 +71,25 @@ func (s3a *S3ApiServer) markVersionNoncurrent(bucketDir, versionsObjectPath, fil
 		return
 	}
 	versionsDir := bucketDir + "/" + versionsObjectPath
-	entry, err := s3a.getEntry(versionsDir, fileName)
+	// Sent through the current filer, where the caller moves the pointer next: it
+	// has the owner's stamp by the time it answers.
+	exists := clause(filer_pb.WriteCondition_IF_EXISTS)
+	stamp := &filer_pb.ObjectMutation{
+		Type:        filer_pb.ObjectMutation_PATCH_EXTENDED,
+		Directory:   versionsDir,
+		Name:        fileName,
+		SetExtended: map[string][]byte{s3_constants.ExtNoncurrentSinceNsKey: []byte(strconv.FormatInt(demotionNs, 10))},
+	}
+	_, err := s3a.patchVersionFile("", exists, stamp)
+	if status.Code(err) == codes.FailedPrecondition {
+		// The owner may not have the version yet: stamp it on the current filer.
+		_, err = patchAnswer(s3a.objectTxnOnFiler("", &filer_pb.ObjectTransactionRequest{
+			LockKey:   versionsDir + "/" + fileName,
+			Condition: exists,
+			Mutations: []*filer_pb.ObjectMutation{stamp},
+		}))
+	}
 	if err != nil {
-		glog.V(2).Infof("markVersionNoncurrent: skip %s/%s: %v", versionsDir, fileName, err)
-		return
-	}
-	if entry.Extended == nil {
-		entry.Extended = make(map[string][]byte)
-	}
-	entry.Extended[s3_constants.ExtNoncurrentSinceNsKey] = []byte(strconv.FormatInt(demotionNs, 10))
-	if err := s3a.updateEntry(versionsDir, entry); err != nil {
 		glog.V(2).Infof("markVersionNoncurrent: update %s/%s: %v", versionsDir, fileName, err)
 	}
 }
@@ -100,7 +110,7 @@ func (s3a *S3ApiServer) clearVersionNoncurrent(versionsDir, fileName string) {
 		}
 		cleared := proto.Clone(entry).(*filer_pb.Entry)
 		delete(cleared.Extended, s3_constants.ExtNoncurrentSinceNsKey)
-		_, err = s3a.conditionalUpdateEntry(context.Background(), versionsDir, cleared, entry)
+		_, err = s3a.patchVersionFile("", entryUnchanged(entry), extendedPatch(versionsDir, entry, cleared))
 		if status.Code(err) != codes.FailedPrecondition {
 			if err != nil {
 				glog.V(1).Infof("clearVersionNoncurrent: update %s/%s: %v", versionsDir, fileName, err)
@@ -1703,7 +1713,7 @@ func (s3a *S3ApiServer) deleteVersionFile(ctx context.Context, bucket, normalize
 		// down. Non-recursive: any orphan from older code paths leaves
 		// the directory in place for the empty-folder cleaner or our
 		// reconciler to handle.
-		if rmErr := s3a.rm(ctx, s3a.bucketDir(bucket), normalizedObject+s3_constants.VersionsFolder, true, false); rmErr != nil {
+		if rmErr := s3a.rmVersionsDir(ctx, bucket, normalizedObject); rmErr != nil {
 			glog.V(2).Infof("deleteVersionFile: deferring .versions/ teardown for %s/%s: %v", bucket, normalizedObject, rmErr)
 		}
 	case isLatestVersion && !prePointerRolled:
@@ -1951,11 +1961,7 @@ func (s3a *S3ApiServer) repointLatestBeforeDeletion(ctx context.Context, bucket,
 	}
 
 	if mkErr := retryFilerOp(ctx, "repointLatestBeforeDeletion.mkFile", func() error {
-		return s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
-			updatedEntry.Extended = versionsEntry.Extended
-			updatedEntry.Attributes = versionsEntry.Attributes
-			updatedEntry.Chunks = versionsEntry.Chunks
-		})
+		return s3a.storeVersionsEntry(bucketDir, versionsObjectPath, versionsEntry)
 	}); mkErr != nil {
 		return false, false, fmt.Errorf("persist repointed pointer: %w", mkErr)
 	}
@@ -2235,11 +2241,7 @@ func (s3a *S3ApiServer) updateLatestVersionAfterDeletion(ctx context.Context, bu
 			glog.V(2).Infof("updateLatestVersionAfterDeletion: new latest version for %s/%s is %s (deleteMarker=%v)", bucket, object, latestVersionId, latestIsDeleteMarker)
 		}
 		if err := retryFilerOp(ctx, "updateLatestVersionAfterDeletion.mkFile", func() error {
-			return s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
-				updatedEntry.Extended = versionsEntry.Extended
-				updatedEntry.Attributes = versionsEntry.Attributes
-				updatedEntry.Chunks = versionsEntry.Chunks
-			})
+			return s3a.storeVersionsEntry(bucketDir, versionsObjectPath, versionsEntry)
 		}); err != nil {
 			return fmt.Errorf("failed to update .versions directory metadata: %w", err)
 		}
@@ -2262,7 +2264,7 @@ func (s3a *S3ApiServer) updateLatestVersionAfterDeletion(ctx context.Context, bu
 		// object is correctly absent.
 		glog.V(2).Infof("updateLatestVersionAfterDeletion: no versions left for %s/%s, deleting .versions directory", bucket, object)
 
-		rmErr := s3a.rm(ctx, bucketDir, versionsObjectPath, true, false)
+		rmErr := s3a.rmVersionsDir(ctx, bucket, object)
 		if rmErr == nil {
 			return nil
 		}
@@ -2271,10 +2273,13 @@ func (s3a *S3ApiServer) updateLatestVersionAfterDeletion(ctx context.Context, bu
 		// has already exhausted rm's own retries. Either way we still
 		// clear the stale pointer so readers get a clean miss; the
 		// directory can be tidied by the reconciler later.
-		if errors.Is(rmErr, filer.ErrNonEmptyFolder) {
+		if errors.Is(rmErr, filer.ErrNonEmptyFolder) || errors.Is(rmErr, errNotVersionsFolder) {
 			glog.V(2).Infof("updateLatestVersionAfterDeletion: .versions/ for %s/%s still has orphan entries: %v", bucket, object, rmErr)
 			s3a.clearStaleLatestVersionPointer(bucket, object, bucketDir, versionsObjectPath, versionsEntry, "updateLatestVersionAfterDeletion")
 			return nil
+		}
+		if errors.Is(rmErr, errVersionsPathUnsettled) {
+			return fmt.Errorf("delete .versions directory: %w", rmErr)
 		}
 		versioningHealWarningf("teardown_failed", "bucket=%s key=%s err=%v (fell through to clearStale)", bucket, object, rmErr)
 		if s3a.clearStaleLatestVersionPointer(bucket, object, bucketDir, versionsObjectPath, versionsEntry, "updateLatestVersionAfterDeletion") {
@@ -2520,6 +2525,10 @@ func (s3a *S3ApiServer) doGetLatestObjectVersion(bucket, object string, maxRetri
 			return nil, fmt.Errorf("failed to get %s/%s .versions directory: %w", bucket, normalizedObject, err)
 		}
 		return s3a.regularObjectWithoutVersionsDir(bucket, normalizedObject, err)
+	}
+	if !versionsEntry.IsDirectory {
+		// The object "<key>.versions".
+		return s3a.regularObjectWithoutVersionsDir(bucket, normalizedObject, filer_pb.ErrNotFound)
 	}
 
 	// Check if directory has latest version metadata - retry if missing due to race condition
@@ -2836,8 +2845,10 @@ func (s3a *S3ApiServer) healStaleLatestVersionPointer(bucket, normalizedObject s
 		// non-recursive rm makes this safe against a concurrent PUT — a new
 		// child fails the rm, and a directory removed just before that PUT's
 		// version file lands is recreated by the create's parent handling.
-		if rmErr := s3a.removeEmptyVersionsDir(owner, bucket, normalizedObject, bucketDir, liveEntry); rmErr == nil {
+		if rmErr := s3a.removeEmptyVersionsDir(context.Background(), owner, bucket, normalizedObject, liveEntry, hasLatestVersionPointer(liveEntry)); rmErr == nil {
 			versioningHealInfof("healed", "bucket=%s key=%s mode=empty_dir_removed", bucket, normalizedObject)
+		} else if errors.Is(rmErr, errVersionsPathUnsettled) {
+			versioningHealInfof("deferred", "bucket=%s key=%s mode=path_unsettled err=%v", bucket, normalizedObject, rmErr)
 		} else {
 			// Orphan entries (files in .versions/ that lack the version-id
 			// extended attribute) block the teardown and remain in place for an
@@ -2932,22 +2943,148 @@ func (s3a *S3ApiServer) healStaleLatestVersionPointer(bucket, normalizedObject s
 	return latestEntry, nil
 }
 
-// removeEmptyVersionsDir removes a .versions directory that holds no entries. It
-// is removed on the write owner while it is still as read: a removal on a filer
-// that lags behind would replicate and take the owner's version files with it.
-func (s3a *S3ApiServer) removeEmptyVersionsDir(owner pb.ServerAddress, bucket, object, bucketDir string, read *filer_pb.Entry) error {
-	versionsName := object + s3_constants.VersionsFolder
-	if owner == "" {
-		return s3a.rm(context.Background(), bucketDir, versionsName, true, false)
+// storeVersionsEntry writes back the .versions entry a caller read and changed. An
+// object stored at that path keeps its body.
+func (s3a *S3ApiServer) storeVersionsEntry(bucketDir, versionsObjectPath string, versionsEntry *filer_pb.Entry) error {
+	return s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
+		updatedEntry.IsDirectory = true
+		updatedEntry.Extended = versionsEntry.Extended
+		updatedEntry.Attributes = versionsEntry.Attributes
+		updatedEntry.Chunks = versionsEntry.Chunks
+		updatedEntry.Content = versionsEntry.Content
+		updatedEntry.RemoteEntry = versionsEntry.RemoteEntry
+		updatedEntry.WormEnforcedAtTsNs = versionsEntry.WormEnforcedAtTsNs
+	})
+}
+
+// errNotVersionsFolder answers the removal of an entry that is an object of its own.
+var errNotVersionsFolder = errors.New("an object is stored at the path of the .versions directory")
+
+// errVersionsPathUnsettled answers the removal of a .versions directory while the write
+// owner of its path has an object there, or cannot tell. Any write here would replace it.
+var errVersionsPathUnsettled = errors.New("the path of the .versions directory may have an object on another filer")
+
+// rmVersionsDir removes the .versions directory a version was just deleted from.
+func (s3a *S3ApiServer) rmVersionsDir(ctx context.Context, bucket, object string) error {
+	bucketDir := s3a.bucketDir(bucket)
+	for attempt := 1; ; attempt++ {
+		entry, err := s3a.getEntry(bucketDir, object+s3_constants.VersionsFolder)
+		if err != nil {
+			if isObjectEntryMiss(err) {
+				return nil
+			}
+			return err
+		}
+		err = s3a.removeEmptyVersionsDir(ctx, "", bucket, object, entry, true)
+		if status.Code(err) != codes.FailedPrecondition || attempt >= directoryMarkerRemoveAttempts {
+			return err
+		}
 	}
-	dir, name := util.NewFullPath(bucketDir, versionsName).DirAndName()
-	_, err := patchAnswer(s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{
+}
+
+// rmFolderNotModified removes the empty folder name in dir on a filer without
+// transactions, which keeps it, without an error, when it was modified in a later
+// second than read.
+func (s3a *S3ApiServer) rmFolderNotModified(ctx context.Context, dir, name string, read *filer_pb.Entry) error {
+	return retryFilerOp(ctx, "rm "+dir+"/"+name, func() error {
+		return s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			resp, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{
+				Directory: dir, Name: name, IsDeleteData: true, IfNotModifiedAfter: read.GetAttributes().GetMtime(),
+			})
+			if err != nil {
+				return err
+			}
+			if resp.Error != "" {
+				return filer.DeleteEntryError(resp.Error)
+			}
+			return nil
+		})
+	})
+}
+
+// removeEmptyVersionsDir removes a .versions directory that holds no entries, while it
+// is still as read: an object written at its path since then stays. With an owner it is
+// removed there: a removal on a filer that lags behind would replicate and take the
+// owner's version files with it. A marker "<object>.versions/" commits on the write owner
+// of its own path, so when that is another filer, it is asked too, under the marker's lock.
+func (s3a *S3ApiServer) removeEmptyVersionsDir(ctx context.Context, owner pb.ServerAddress, bucket, object string, read *filer_pb.Entry, heldVersion bool) error {
+	if !read.IsVersionsFolder(heldVersion) {
+		return errNotVersionsFolder
+	}
+	versionsKey := object + s3_constants.VersionsFolder
+	dir, name := util.NewFullPath(s3a.bucketDir(bucket), versionsKey).DirAndName()
+	pathOwner := s3a.routableWriteOwner(bucket, versionsKey)
+	if prior := s3a.priorWriteOwner(bucket, versionsKey); prior != "" {
+		return fmt.Errorf("%w: %s hands over to %s", errVersionsPathUnsettled, prior, pathOwner)
+	}
+	if pathOwner == "" || pathOwner == owner {
+		return s3a.removeVersionsDirAsRead(ctx, owner, bucket, object, dir, name, read)
+	}
+	// Reads come here for a folder that other keys are in: do not queue them on the lock.
+	children, _, err := s3a.listObjectScopedEntriesRoutedByKey(bucket, object, dir+"/"+name, "", "", false, 1)
+	if err != nil {
+		return err
+	}
+	if len(children) > 0 {
+		return filer.ErrNonEmptyFolder
+	}
+	checkPathOwner := func() error {
+		stored, lookupErr := s3a.lookupEntryOnOwner(pathOwner, dir, name)
+		if lookupErr != nil && !isObjectEntryMiss(lookupErr) {
+			return fmt.Errorf("%w: %v", errVersionsPathUnsettled, lookupErr)
+		}
+		if lookupErr == nil && !stored.IsVersionsFolder(heldVersion) {
+			return errVersionsPathUnsettled
+		}
+		return nil
+	}
+	// The path owner hosts the lock too: waiting for the lock of one that is down
+	// would hold up the read for many seconds.
+	if err = checkPathOwner(); err != nil {
+		return err
+	}
+	err = errVersionsPathUnsettled
+	s3a.withObjectWriteLock(bucket, versionsKey, nil, func() s3err.ErrorCode {
+		// The path can have got another owner during the wait for the lock.
+		if s3a.routableWriteOwner(bucket, versionsKey) != pathOwner || s3a.priorWriteOwner(bucket, versionsKey) != "" {
+			return s3err.ErrNone
+		}
+		if err = checkPathOwner(); err == nil {
+			err = s3a.removeVersionsDirAsRead(ctx, owner, bucket, object, dir, name, read)
+		}
+		return s3err.ErrNone
+	})
+	return err
+}
+
+// removeVersionsDirAsRead removes the .versions directory dir/name of object while it is
+// still as read.
+func (s3a *S3ApiServer) removeVersionsDirAsRead(ctx context.Context, owner pb.ServerAddress, bucket, object, dir, name string, read *filer_pb.Entry) error {
+	req := &filer_pb.ObjectTransactionRequest{
+		RequestId:    uuid.NewString(),
 		LockKey:      s3a.toFilerPath(bucket, object),
-		RouteKey:     s3a.objectRouteKey(bucket, object),
 		ConditionKey: dir + "/" + name,
 		Condition:    entryUnchanged(read),
 		Mutations:    []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: true}},
-	}))
+	}
+	var resp *filer_pb.ObjectTransactionResponse
+	var err error
+	if owner != "" {
+		req.RouteKey = s3a.objectRouteKey(bucket, object)
+		resp, err = s3a.objectTxnOnFiler(owner, req)
+	} else {
+		err = s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+			resp, err = sendObjectTransaction(ctx, client, req)
+			return err
+		})
+		if errors.Is(err, errNoObjectTransaction) {
+			return s3a.rmFolderNotModified(ctx, dir, name, read)
+		}
+	}
+	if err == nil && ownerRefusedNonEmpty(resp) {
+		return filer.ErrNonEmptyFolder
+	}
+	_, err = patchAnswer(resp, err)
 	return err
 }
 
@@ -3264,6 +3401,12 @@ func nullObjectWins(regular, latest *filer_pb.Entry) bool {
 		return true
 	}
 	return regular.GetAttributes().GetMtime() > latest.GetAttributes().GetMtime()
+}
+
+// NullObjectWins exposes nullObjectWins to callers outside this package that resolve
+// the current version without a pointer.
+func NullObjectWins(regular, latest *filer_pb.Entry) bool {
+	return nullObjectWins(regular, latest)
 }
 
 // nullVersionIsLatest reports the explicit signal a suspended-versioning write

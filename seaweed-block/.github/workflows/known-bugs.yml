@@ -48,5 +48,4 @@ jobs:
       - name: Each reproduction still fails
         run: |
           bash .github/scripts/known-bugs.sh <<'LIST'
-          #186 ./cmd/blockmaster/ TestChartOptInLoopbackFlagIsAcceptedByBlockmaster
           LIST

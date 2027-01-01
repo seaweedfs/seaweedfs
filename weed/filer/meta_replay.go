@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -545,11 +546,37 @@ func ShareEntryPaths(lt *util.LockTable[util.FullPath], intention string, target
 	return lockEntryPaths(lt, intention, util.SharedLock, targets)
 }
 
-func lockEntryPaths(lt *util.LockTable[util.FullPath], intention string, targetLock util.LockType, targets []util.FullPath) (unlock func(), waited bool) {
+// TryLockEntryPath takes the locks that LockEntryPaths takes for p, unless one
+// of them is held or awaited. unlock may be called more than once.
+func (f *Filer) TryLockEntryPath(intention string, p util.FullPath) (unlock func(), acquired bool) {
+	lt := f.EntryLockTable
 	if lt == nil {
-		return func() {}, false
+		return func() {}, true
 	}
-	var paths []util.FullPath
+	paths := withAncestors([]util.FullPath{p})
+	locks := make([]*util.ActiveLock, 0, len(paths))
+	unlock = sync.OnceFunc(func() {
+		for i, lock := range locks {
+			lt.ReleaseLock(paths[i], lock)
+		}
+	})
+	for _, path := range paths {
+		lockType := util.SharedLock
+		if path == p {
+			lockType = util.ExclusiveLock
+		}
+		lock, free := lt.TryAcquireLock(intention, path, lockType)
+		if !free {
+			unlock()
+			return nil, false
+		}
+		locks = append(locks, lock)
+	}
+	return unlock, true
+}
+
+// withAncestors returns targets and the paths above them in order, without the root.
+func withAncestors(targets []util.FullPath) (paths []util.FullPath) {
 	for _, p := range targets {
 		if p == "" {
 			continue
@@ -560,11 +587,15 @@ func lockEntryPaths(lt *util.LockTable[util.FullPath], intention string, targetL
 			paths = append(paths, p)
 		}
 	}
-	if len(paths) == 0 {
+	slices.Sort(paths)
+	return slices.Compact(paths)
+}
+
+func lockEntryPaths(lt *util.LockTable[util.FullPath], intention string, targetLock util.LockType, targets []util.FullPath) (unlock func(), waited bool) {
+	if lt == nil {
 		return func() {}, false
 	}
-	slices.Sort(paths)
-	paths = slices.Compact(paths)
+	paths := withAncestors(targets)
 	locks := make([]*util.ActiveLock, len(paths))
 	for i, p := range paths {
 		lockType := util.SharedLock

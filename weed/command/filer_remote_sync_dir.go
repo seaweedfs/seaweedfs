@@ -113,7 +113,7 @@ func followMountedDir(option *RemoteSyncOptions, filerSource *source.FilerSource
 	if err != nil {
 		return err
 	}
-	processor := NewMetadataProcessor(eachEntryFunc, 128, lastOffsetTs.UnixNano())
+	processor := newWriteBackProcessor(eachEntryFunc, lastOffsetTs.UnixNano())
 
 	// Only the stream goroutine reads or writes mountEnded.
 	var mountEnded bool
@@ -561,7 +561,7 @@ func (option *RemoteSyncOptions) makeEventProcessor(remoteStorage *remote_pb.Rem
 
 		return nil
 	}
-	return recoverJob(mountedDir, eachEntryFunc), nil
+	return recoverJob(mountedDir, retryKeptVersion(option, eachEntryFunc)), nil
 }
 
 // recoverJob turns a panic in one directory's job into that job's error: the
@@ -669,7 +669,7 @@ func leftByMount(filerSource filer_pb.FilerClient, resp *filer_pb.SubscribeMetad
 		return nil, nil
 	}
 	dir, name := message.NewParentPath, message.NewEntry.Name
-	if isVersionedPath(dir, name, false) {
+	if isVersionedPath(dir, message.NewEntry) {
 		parent, versionsFolder := util.FullPath(dir).DirAndName()
 		versions, err := currentEntry(filerSource, parent, versionsFolder)
 		if err != nil || string(versions.GetExtended()[s3_constants.ExtLatestVersionFileNameKey]) != name {
@@ -724,7 +724,7 @@ func processCreateEvent(
 	// Delete markers are zero-content version entries, so they
 	// would be filtered out by the HasData check below.
 	if isDeleteMarker(message.NewEntry) {
-		if newParent, newName, ok := rewriteVersionedSourcePath(message.NewParentPath, message.NewEntry.Name); ok {
+		if newParent, newName, ok := rewriteVersionedSourcePath(message.NewParentPath, message.NewEntry); ok {
 			dest := toRemoteStorageLocation(util.FullPath(mountedDir), util.NewFullPath(newParent, newName), remoteStorageMountLocation)
 			return syncDeleteMarker(client, filerClient, message, dest)
 		}
@@ -748,7 +748,7 @@ func processCreateEvent(
 	// to prevent double-versioning when central also has versioning enabled
 	parentPath, entryName := message.NewParentPath, message.NewEntry.Name
 	isRewrittenVersion := false
-	if newParent, newName, ok := rewriteVersionedSourcePath(parentPath, entryName); ok {
+	if newParent, newName, ok := rewriteVersionedSourcePath(parentPath, message.NewEntry); ok {
 		glog.V(0).Infof("rewrite versioned path %s/%s -> %s/%s", parentPath, entryName, newParent, newName)
 		parentPath, entryName = newParent, newName
 		isRewrittenVersion = true
@@ -757,6 +757,11 @@ func processCreateEvent(
 	if message.NewEntry.IsDirectory {
 		glog.V(0).Infof("mkdir  %s", remote_storage.FormatLocation(dest))
 		return client.WriteDirectory(dest, remoteWriteEntry(message.NewEntry, storageClass))
+	}
+	if isRewrittenVersion {
+		if locked, err := nullVersionLocked(filerClient, message.NewParentPath); locked || err != nil {
+			return err
+		}
 	}
 	remoteEntry, writeErr := retriedWriteFile(client, filerSource, message.NewParentPath, remoteWriteEntry(message.NewEntry, storageClass), dest)
 	if errors.Is(writeErr, errSuperseded) {
@@ -773,10 +778,10 @@ func processCreateEvent(
 	if writeErr != nil {
 		return writeErr
 	}
-	// Skip updateLocalEntry for versioned rewrites: the logical
-	// object (e.g. file.xml) has no filer entry in versioned
-	// buckets, and stamping the internal v_* entry with a
-	// RemoteEntry for the logical key is semantically wrong.
+	// Skip updateLocalEntry for versioned rewrites: an entry at
+	// the logical key (e.g. file.xml) is another version, and
+	// stamping the internal v_* entry with a RemoteEntry for
+	// the logical key is semantically wrong.
 	// Replay is safe because S3 PutObject is idempotent.
 	if isRewrittenVersion {
 		return nil
@@ -803,8 +808,8 @@ func processDeleteEvent(
 	message := resp.EventNotification
 	// Skip deletion of internal version files; individual version
 	// deletes should not propagate to the remote object
-	if isVersionedPath(resp.Directory, message.OldEntry.Name, message.OldEntry.IsDirectory) {
-		if newParent, newName, ok := rewriteVersionedSourcePath(resp.Directory, message.OldEntry.Name); ok && releasesVersionLock(message.OldEntry, nil) {
+	if isVersionedPath(resp.Directory, message.OldEntry) {
+		if newParent, newName, ok := rewriteVersionedSourcePath(resp.Directory, message.OldEntry); ok && releasesVersionLock(message.OldEntry, nil) {
 			dest := toRemoteStorageLocation(util.FullPath(mountedDir), util.NewFullPath(newParent, newName), remoteStorageMountLocation)
 			return syncKeptDeleteMarker(client, filerSource, resp.Directory, dest)
 		}
@@ -935,8 +940,8 @@ func processUpdateEvent(
 	if isMultipartUploadFile(message.NewParentPath, message.NewEntry.Name) {
 		return nil
 	}
-	if isVersionedPath(message.NewParentPath, message.NewEntry.Name, message.NewEntry.IsDirectory) {
-		if newParent, newName, ok := rewriteVersionedSourcePath(message.NewParentPath, message.NewEntry.Name); ok && releasesVersionLock(message.OldEntry, message.NewEntry) {
+	if isVersionedPath(message.NewParentPath, message.NewEntry) {
+		if newParent, newName, ok := rewriteVersionedSourcePath(message.NewParentPath, message.NewEntry); ok && releasesVersionLock(message.OldEntry, message.NewEntry) {
 			dest := toRemoteStorageLocation(util.FullPath(mountedDir), util.NewFullPath(newParent, newName), remoteStorageMountLocation)
 			return syncKeptDeleteMarker(client, filerClient, message.NewParentPath, dest)
 		}
@@ -2059,6 +2064,12 @@ func syncDeleteMarker(
 	}); err != nil {
 		return err
 	}
+	if !locked {
+		var err error
+		if locked, err = nullVersionLocked(filerClient, message.NewParentPath); err != nil {
+			return err
+		}
+	}
 	if locked {
 		glog.V(0).Infof("keep %s: a version under the delete marker is locked", remote_storage.FormatLocation(dest))
 		return nil
@@ -2071,6 +2082,92 @@ func syncDeleteMarker(
 		StorageName: dest.Name,
 		RemoteMtime: message.NewEntry.Attributes.GetMtime(),
 	}, nil, nil)
+}
+
+// nullVersionLocked reports whether the null version of the key that versionsDir
+// belongs to holds a legal hold or retention. It is the entry at the key itself,
+// and its only copy can be the remote object that every version is written to.
+func nullVersionLocked(filerClient filer_pb.FilerClient, versionsDir string) (locked bool, err error) {
+	dir, name := util.FullPath(strings.TrimSuffix(versionsDir, s3_constants.VersionsFolder)).DirAndName()
+	err = filerClient.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
+		ctx, cancel := lookupContext()
+		defer cancel()
+		// a fetch would import the remote object as the null version
+		resp, err := filer_pb.LookupEntry(ctx, c, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name, SkipRemoteFetch: true})
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		locked = s3_objectlock.EntryHasActiveLock(resp.Entry, time.Now())
+		return nil
+	})
+	if locked {
+		glog.V(0).Infof("not writing back %s: the null version is locked", versionsDir)
+	}
+	return locked, err
+}
+
+// retryKeptVersion wraps process: after an update or delete that releases the
+// lock of a null version, it also processes the latest version of the key, which
+// nullVersionLocked kept from the remote. A directory entry can hold the null
+// version of "dir" and of "dir/", with their versions in "dir.versions" and
+// "dir/.versions".
+func retryKeptVersion(filerClient filer_pb.FilerClient, process pb.ProcessMetadataFunc) pb.ProcessMetadataFunc {
+	return func(resp *filer_pb.SubscribeMetadataResponse) error {
+		if err := process(resp); err != nil {
+			return err
+		}
+		message := resp.EventNotification
+		if !releasesVersionLock(message.GetOldEntry(), message.GetNewEntry()) || filer.IsMetadataOnlyDelete(message.OldEntry) {
+			return nil
+		}
+		if message.NewEntry != nil && (message.NewParentPath != resp.Directory || message.NewEntry.Name != message.OldEntry.Name || isStampOnlyUpdate(message)) {
+			return nil
+		}
+		key := string(util.NewFullPath(resp.Directory, message.OldEntry.Name))
+		if err := processLatestVersion(filerClient, process, resp, key+s3_constants.VersionsFolder); err != nil || !message.OldEntry.IsDirectory {
+			return err
+		}
+		return processLatestVersion(filerClient, process, resp, key+"/"+s3_constants.VersionsFolder)
+	}
+}
+
+// processLatestVersion processes the latest version in versionsDir, if it is newer
+// than the null version whose change resp is.
+func processLatestVersion(filerClient filer_pb.FilerClient, process pb.ProcessMetadataFunc, resp *filer_pb.SubscribeMetadataResponse, versionsDir string) error {
+	message := resp.EventNotification
+	dir, versionsFolder := util.FullPath(versionsDir).DirAndName()
+	versions, err := currentEntry(filerClient, dir, versionsFolder)
+	if err != nil || versions == nil {
+		return err
+	}
+	if message.NewEntry != nil && string(versions.Extended[s3_constants.ExtNullVersionIsLatestKey]) == "true" {
+		return nil
+	}
+	// A kept version can be stored before the folder names it as the latest:
+	// the files tell.
+	ctx, cancel := lookupContext()
+	defer cancel()
+	latestName, err := latestVersionFileName(ctx, filerClient, util.FullPath(versionsDir))
+	if err != nil || latestName == "" {
+		return err
+	}
+	latest, err := currentEntry(filerClient, versionsDir, latestName)
+	if err != nil || latest == nil || isDeleteMarker(latest) && latest.RemoteEntry != nil {
+		return err
+	}
+	if message.NewEntry != nil && len(versions.Extended[s3_constants.ExtLatestVersionFileNameKey]) == 0 &&
+		message.NewEntry.GetAttributes().GetMtime() > latest.GetAttributes().GetMtime() {
+		return nil // the null version is the latest
+	}
+	return process(&filer_pb.SubscribeMetadataResponse{
+		Directory:         versionsDir,
+		EventNotification: &filer_pb.EventNotification{NewEntry: latest, NewParentPath: versionsDir, Signatures: message.Signatures},
+		TsNs:              resp.TsNs,
+		MutationTsNs:      resp.MutationTsNs,
+	})
 }
 
 // syncKeptDeleteMarker retries the delete of the latest delete marker in
@@ -2100,7 +2197,7 @@ func syncKeptDeleteMarker(
 // releasesVersionLock reports an update or delete of a version that carried a
 // legal hold or retention and holds no active lock afterwards.
 func releasesVersionLock(oldEntry, newEntry *filer_pb.Entry) bool {
-	if oldEntry == nil || oldEntry.IsDirectory || isDeleteMarker(oldEntry) {
+	if oldEntry == nil || isDeleteMarker(oldEntry) {
 		return false
 	}
 	hold := strings.TrimSpace(strings.ToUpper(string(oldEntry.Extended[s3_constants.ExtLegalHoldKey])))
@@ -2110,7 +2207,13 @@ func releasesVersionLock(oldEntry, newEntry *filer_pb.Entry) bool {
 	return !s3_objectlock.EntryHasActiveLock(newEntry, time.Now())
 }
 
-// isVersionedPath returns true if the dir/name refers to an internal
+// isVersionFile reports whether entry, in a .versions folder, is a version the
+// S3 gateway stored.
+func isVersionFile(entry *filer_pb.Entry) bool {
+	return filer.IsVersionFile(entry.Name, entry.Extended)
+}
+
+// isVersionedPath returns true if the entry in dir is an internal
 // versioning path (.versions directory or a version file inside it).
 // These paths are SeaweedFS-internal and must not be synced to remote
 // storage as-is, because the remote S3 endpoint may apply its own
@@ -2119,16 +2222,15 @@ func releasesVersionLock(oldEntry, newEntry *filer_pb.Entry) bool {
 // For directories: matches only when the entry name ends with the
 // VersionsFolder suffix (e.g. "file.xml.versions").
 // For files: matches only when the parent directory ends with
-// VersionsFolder and the file name has the "v_" prefix used by
-// the internal version file naming convention.
-func isVersionedPath(dir string, name string, isDir bool) bool {
+// VersionsFolder and the entry is a stored version.
+func isVersionedPath(dir string, entry *filer_pb.Entry) bool {
 	if !strings.HasPrefix(dir, "/buckets/") {
 		return false
 	}
-	if isDir {
-		return strings.HasSuffix(name, s3_constants.VersionsFolder)
+	if entry.IsDirectory {
+		return strings.HasSuffix(entry.Name, s3_constants.VersionsFolder)
 	}
-	return strings.HasSuffix(dir, s3_constants.VersionsFolder) && strings.HasPrefix(name, "v_")
+	return strings.HasSuffix(dir, s3_constants.VersionsFolder) && isVersionFile(entry)
 }
 
 // rewriteVersionedSourcePath rewrites an internal versioning path to the
@@ -2142,15 +2244,16 @@ func isVersionedPath(dir string, name string, isDir bool) bool {
 // points to the logical S3 key rather than the internal version storage path.
 //
 // Returns (newDir, newName, true) if the path was rewritten, or
-// (dir, name, false) if the path is not a versioned path.
-func rewriteVersionedSourcePath(dir string, name string) (string, string, bool) {
+// (dir, name, false) if the entry is not a stored version.
+func rewriteVersionedSourcePath(dir string, entry *filer_pb.Entry) (string, string, bool) {
+	name := entry.Name
 	if !strings.HasPrefix(dir, "/buckets/") {
 		return dir, name, false
 	}
 	if !strings.HasSuffix(dir, s3_constants.VersionsFolder) {
 		return dir, name, false
 	}
-	if !strings.HasPrefix(name, "v_") {
+	if !isVersionFile(entry) {
 		return dir, name, false
 	}
 	// dir  = "/buckets/bucket/path/to/file.xml.versions"

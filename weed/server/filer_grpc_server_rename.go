@@ -26,16 +26,121 @@ import (
 // fenced lookup cannot read renamed state under a fence preceding its events.
 // Path order avoids deadlock with a reverse rename. A create below either
 // path takes that path's lock shared and so waits; the returned func releases.
-func (fs *FilerServer) acquireRenamePathLocks(intention string, oldPath, newPath util.FullPath) func() {
-	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, intention, oldPath, newPath)
-	return unlock
+// Writes sent on from either path, below or above it are waited for (noteSentWrite).
+func (fs *FilerServer) acquireRenamePathLocks(intention string, oldPath, newPath util.FullPath) (unlock func(), err error) {
+	unlock, _ = filer.LockEntryPaths(fs.entryLockTable, intention, oldPath, newPath)
+	if err = fs.sentWrites.wait(oldPath, newPath); err != nil {
+		unlock()
+	}
+	return unlock, err
 }
 
 // lockEntryWrite takes the entry lock of a path about to be created, changed
 // or deleted and, shared, those of its ancestors: the write lands before a
 // rename or delete of a directory above it, or after. waited reports the second.
-func (fs *FilerServer) lockEntryWrite(intention string, path util.FullPath) (unlock func(), waited bool) {
-	return filer.LockEntryPaths(fs.entryLockTable, intention, "", path)
+// Writes sent on from path, below or above it are waited for (noteSentWrite).
+// With an error, nothing is locked.
+func (fs *FilerServer) lockEntryWrite(intention string, path util.FullPath) (unlock func(), waited bool, err error) {
+	unlock, waited = filer.LockEntryPaths(fs.entryLockTable, intention, "", path)
+	if err = fs.sentWrites.wait(path); err != nil {
+		unlock()
+	}
+	return unlock, waited, err
+}
+
+// lockEntryCreate is lockEntryWrite for a write that can make a new entry: it
+// fails if the bucket of path was deleted while it waited.
+func (fs *FilerServer) lockEntryCreate(ctx context.Context, intention string, path util.FullPath) (unlock func(), waited bool, err error) {
+	unlock, waited, err = fs.lockEntryWrite(intention, path)
+	if err == nil && waited {
+		if err = fs.checkBucketStillThere(ctx, path); err != nil {
+			unlock()
+		}
+	}
+	return unlock, waited, err
+}
+
+// sentWrites are the overwrites this filer has sent to their write owner and
+// has no answer to yet.
+type sentWrites struct {
+	mu    sync.Mutex
+	paths map[chan struct{}]util.FullPath
+}
+
+// sentWriteWait bounds the wait for a sent write, which its caller spends with
+// the path locked: while the rings disagree, two filers can wait for each other.
+// It is also how long a write counts as sent after its answer was lost.
+var sentWriteWait = 5 * time.Second
+
+// noteSentWrite has later writes of path on this filer wait until answered is
+// called. The sender does not hold the path meanwhile, and one that read the
+// entry now would store it over the sent write, with chunks that one deletes.
+func (fs *FilerServer) noteSentWrite(path util.FullPath) (answered func(err error)) {
+	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "sentWrite", "", path)
+	defer unlock()
+	s, done := &fs.sentWrites, make(chan struct{})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.paths == nil {
+		s.paths = make(map[chan struct{}]util.FullPath)
+	}
+	s.paths[done] = path
+	forget := func() {
+		s.mu.Lock()
+		delete(s.paths, done)
+		s.mu.Unlock()
+		close(done)
+	}
+	return func(err error) {
+		if answerLost(err) {
+			time.AfterFunc(sentWriteWait, forget)
+			return
+		}
+		forget()
+	}
+}
+
+// answerLost reports whether the write owner may still be making a write that
+// failed here with err.
+func answerLost(err error) bool {
+	if err == nil || filer_pb.IsNotWriteOwner(err) || filer_pb.IsLockUnsettled(err) {
+		return false
+	}
+	switch status.Code(err) {
+	case codes.Unavailable, codes.Canceled, codes.DeadlineExceeded:
+		return true
+	}
+	return false
+}
+
+// wait returns once the writes sent from targets (any may be empty), or from
+// below them, are answered. So are those from above: a create below a file makes
+// it a directory with the chunks it has. The caller has targets locked, so that
+// no more are sent, and makes no change if they are not answered in time.
+func (s *sentWrites) wait(targets ...util.FullPath) error {
+	var sent []chan struct{}
+	s.mu.Lock()
+	for done, path := range s.paths {
+		if slices.ContainsFunc(targets, func(target util.FullPath) bool {
+			return target != "" && (path == target || path.IsUnder(target) || target.IsUnder(path))
+		}) {
+			sent = append(sent, done)
+		}
+	}
+	s.mu.Unlock()
+	if len(sent) == 0 {
+		return nil
+	}
+	limit := time.NewTimer(sentWriteWait)
+	defer limit.Stop()
+	for _, done := range sent {
+		select {
+		case <-done:
+		case <-limit.C:
+			return filer_pb.LockUnsettledError("a write sent on from %v is not answered after %v; retry the request", targets, sentWriteWait)
+		}
+	}
+	return nil
 }
 
 // checkRenameTarget refuses a rename onto a path where its storage rule would
@@ -316,7 +421,11 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 		return nil, err
 	}
 
-	defer fs.acquireRenamePathLocks("AtomicRenameEntry", oldParent.Child(req.OldName), newParent.Child(req.NewName))()
+	unlock, err := fs.acquireRenamePathLocks("AtomicRenameEntry", oldParent.Child(req.OldName), newParent.Child(req.NewName))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := checkScopeAncestors(ctx, "AtomicRenameEntry", string(newParent.Child(req.NewName))); err != nil {
 		return nil, err
 	}
@@ -336,6 +445,10 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 		if err != nil {
 			// nothing is done yet, so a conflict here may run again
 			return true, renameSourceLookupError(oldParent.Child(req.OldName), err)
+		}
+		// On the entry that is moved: what it is decides whether children go along.
+		if req.FailIfSourceIsDirectory && oldEntry.IsDirectory() {
+			return false, status.Errorf(codes.FailedPrecondition, "%s: %v", oldPath, filer_pb.ErrExistingIsDirectory)
 		}
 		if check != nil {
 			if err := check(ctx, oldEntry); err != nil {
@@ -368,6 +481,15 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 				return false, fmt.Errorf("%s/%s: %w", req.NewDirectory, req.NewName, filer_pb.ErrEntryAlreadyExists)
 			} else if findErr != filer_pb.ErrNotFound {
 				return true, findErr
+			}
+		}
+		if req.RefuseObjectLocked && newParent.Child(req.NewName) != oldParent.Child(req.OldName) {
+			if err := fs.checkObjectUnlocked(ctx, oldParent.Child(req.OldName), true); err != nil {
+				return false, err
+			}
+			// what is at the target is replaced: a file, or an empty directory
+			if err := fs.checkObjectUnlocked(ctx, newParent.Child(req.NewName), false); err != nil {
+				return false, err
 			}
 		}
 
@@ -448,7 +570,11 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 		return err
 	}
 
-	defer fs.acquireRenamePathLocks("StreamRenameEntry", oldParent.Child(req.OldName), newParent.Child(req.NewName))()
+	unlock, err := fs.acquireRenamePathLocks("StreamRenameEntry", oldParent.Child(req.OldName), newParent.Child(req.NewName))
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if err := checkScopeAncestors(ctx, "StreamRenameEntry", string(newParent.Child(req.NewName))); err != nil {
 		return err
 	}

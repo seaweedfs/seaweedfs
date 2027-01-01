@@ -213,13 +213,18 @@ func canonicalTusTargetPath(target string) string {
 
 // writeTusCompleteError maps a completeTusUpload failure to the same HTTP status
 // the normal write path uses: a read-only prefix returns 507 and a WORM-protected
-// target returns 403, rather than a generic 500.
+// target returns 403, rather than a generic 500. A write turned down unapplied
+// returns 503.
 func writeTusCompleteError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrReadOnly):
 		http.Error(w, err.Error(), http.StatusInsufficientStorage)
 	case errors.Is(err, ErrWormEnforced):
 		http.Error(w, err.Error(), http.StatusForbidden)
+	case filer_pb.IsLockUnsettled(err):
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+	case errors.Is(err, filer_pb.ErrBucketDeleted):
+		http.Error(w, err.Error(), http.StatusNotFound)
 	default:
 		http.Error(w, "Failed to complete upload", http.StatusInternalServerError)
 	}
@@ -491,7 +496,11 @@ func (fs *FilerServer) tusConcatFinalHandler(w http.ResponseWriter, r *http.Requ
 
 	if err := fs.completeTusUpload(ctx, session); err != nil {
 		fs.deleteTusSession(ctx, uploadID)
-		releaseClaims()
+		// The data can be gone with the bucket. The partials stay claimed then, so
+		// no later concatenation takes them, and expire without freeing a chunk.
+		if !errors.Is(err, filer_pb.ErrBucketDeleted) {
+			releaseClaims()
+		}
 		glog.Errorf("Failed to complete TUS concatenation: %v", err)
 		writeTusCompleteError(w, err)
 		return
@@ -586,6 +595,12 @@ func (fs *FilerServer) tusPatchHandler(w http.ResponseWriter, r *http.Request, s
 		}
 
 		if err := fs.completeTusUpload(ctx, session); err != nil {
+			if errors.Is(err, filer_pb.ErrBucketDeleted) {
+				// or a PATCH sent again would make the bucket again
+				if err := fs.deleteTusSession(ctx, session.ID); err != nil {
+					glog.Errorf("Failed to delete TUS session %s: %v", session.ID, err)
+				}
+			}
 			glog.Errorf("Failed to complete TUS upload: %v", err)
 			writeTusCompleteError(w, err)
 			return

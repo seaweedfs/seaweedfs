@@ -116,8 +116,12 @@ func TestChunkManifestReadWithReadJWT(t *testing.T) {
 	}
 
 	upload := func(server int, fid, query string, body []byte) {
+		genJwt := security.GenJwtForVolumeServer
+		if query != "" {
+			genJwt = security.GenJwtForChunkManifest
+		}
 		req := newUploadRequest(t, clusterHarness.VolumeAdminURL(server)+"/"+fid+query, body)
-		req.Header.Set("Authorization", "Bearer "+string(security.GenJwtForVolumeServer(security.SigningKey(profile.JWTSigningKey), 60, fid)))
+		req.Header.Set("Authorization", "Bearer "+string(genJwt(security.SigningKey(profile.JWTSigningKey), 60, fid)))
 		resp := framework.DoRequest(t, client, req)
 		answer := framework.ReadAllAndClose(t, resp)
 		if resp.StatusCode != http.StatusCreated {

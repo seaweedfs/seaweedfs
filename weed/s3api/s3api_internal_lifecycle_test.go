@@ -1034,7 +1034,7 @@ func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
 		{name: "folder object written again while its history is dropped", mime: folder, history: true, writtenMeanwhile: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, reason: "STALE_IDENTITY", object: true},
 		{name: "folder object on a filer without transactions", mime: folder, noTransactions: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, reason: "NO_OBJECT_TRANSACTION", object: true},
 		{name: "folder object under a delete marker, with dir/.versions/ written meanwhile", mime: folder, history: true, versionsPut: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
-		{name: "folder object under a delete marker, with a key written under the history meanwhile", mime: folder, history: true, writtenUnder: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, object: true},
+		{name: "folder object under a delete marker, with a key written under the history meanwhile", mime: folder, history: true, writtenUnder: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
 		{name: "folder object written again before the lock", mime: folder, rewrite: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, object: true},
 		{name: "folder object written again, then unreadable under the lock", mime: folder, rewrite: true, lookupFail: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, object: true},
 		{name: "folder object beside the object dir/.versions", mime: folder, versionsObject: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
@@ -1900,7 +1900,11 @@ func TestLifecycleDelete_ExpiredNullDeleteMarkerIsRemoved(t *testing.T) {
 				"/buckets/b/obj.versions/v_null": proto.Clone(marker).(*filer_pb.Entry),
 			}}
 			var txns int
-			fake.txnCheck = func(*filer_pb.ObjectTransactionRequest) { txns++ }
+			fake.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+				if req.RouteKey != "" {
+					txns++
+				}
+			}
 			newer := proto.Clone(marker).(*filer_pb.Entry)
 			newer.Attributes.Mtime += 100
 			if tc.replaced {

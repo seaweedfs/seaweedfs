@@ -989,16 +989,18 @@ fn parse_cipher_suite_name(value: &str) -> Result<CipherSuite, TlsPolicyError> {
 pub(crate) fn parse_common_name(cert: &CertificateDer<'_>) -> Result<String, TlsPolicyError> {
     let (_, certificate) = X509Certificate::from_der(cert.as_ref())
         .map_err(|e| TlsPolicyError(format!("parse X.509 certificate failed: {}", e)))?;
-    let common_name = certificate
+    Ok(subject_common_name(&certificate))
+}
+
+/// Go's Subject.CommonName: the last CN of the subject.
+fn subject_common_name(certificate: &X509Certificate<'_>) -> String {
+    certificate
         .subject()
         .iter_common_name()
-        .next()
-        .and_then(|common_name| common_name.as_str().ok())
-        .map(str::to_string);
-    match common_name {
-        Some(common_name) => Ok(common_name),
-        None => Ok(String::new()),
-    }
+        .filter_map(|common_name| common_name.as_str().ok())
+        .last()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// The names a server certificate carries: the common name with the DNS names,
@@ -1008,14 +1010,7 @@ fn server_identities(
 ) -> Result<(Vec<String>, Vec<String>), TlsPolicyError> {
     let (_, certificate) = X509Certificate::from_der(cert.as_ref())
         .map_err(|e| TlsPolicyError(format!("parse X.509 certificate failed: {}", e)))?;
-    // Go's Subject.CommonName holds the last CN of the subject.
-    let common_name = certificate
-        .subject()
-        .iter_common_name()
-        .filter_map(|common_name| common_name.as_str().ok())
-        .last()
-        .unwrap_or_default();
-    let mut names = vec![common_name.to_string()];
+    let mut names = vec![subject_common_name(&certificate)];
     let mut uris = Vec::new();
     if let Ok(Some(san)) = certificate.subject_alternative_name() {
         for name in &san.value.general_names {

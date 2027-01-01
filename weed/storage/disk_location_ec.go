@@ -307,7 +307,9 @@ func (l *DiskLocation) ReopenEcShard(vid needle.VolumeId, shardId erasure_coding
 	if err != nil {
 		return true, fmt.Errorf("reopen ec shard %d.%d: %w", vid, shardId, err)
 	}
+	ecVolume.ShardsLock.Lock()
 	ecVolume.Shards[position] = newShard
+	ecVolume.ShardsLock.Unlock()
 
 	// Readers that already resolved the old shard keep their object; its Close
 	// turns their next ReadAt into a clean error recovered via parity, the same

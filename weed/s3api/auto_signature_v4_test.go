@@ -2091,6 +2091,12 @@ func newVirtualHostTestIAM(domain string) *IdentityAccessManagement {
 	return iam
 }
 
+// asVirtualHostRoute returns r as the handlers of a virtual-host route see it.
+func asVirtualHostRoute(r *http.Request) (routed *http.Request) {
+	markVirtualHostRoute(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { routed = r })).ServeHTTP(nil, r)
+	return routed
+}
+
 func TestPresignedVirtualHostRetargetRejected(t *testing.T) {
 	iam := newVirtualHostTestIAM("s3.test")
 
@@ -2107,7 +2113,7 @@ func TestPresignedVirtualHostRetargetRejected(t *testing.T) {
 	r.Host = "beta-bkt.s3.test"
 	r.Header.Set("X-Forwarded-Host", "alpha-bkt.s3.test")
 
-	r = mux.SetURLVars(r, map[string]string{
+	r = mux.SetURLVars(asVirtualHostRoute(r), map[string]string{
 		"bucket": "beta-bkt",
 		"object": "shared.txt",
 	})
@@ -2132,7 +2138,7 @@ func TestSignedVirtualHostRetargetRejected(t *testing.T) {
 	r.Host = "beta-bkt.s3.test"
 	r.Header.Set("X-Forwarded-Host", "alpha-bkt.s3.test")
 
-	r = mux.SetURLVars(r, map[string]string{
+	r = mux.SetURLVars(asVirtualHostRoute(r), map[string]string{
 		"bucket": "beta-bkt",
 		"object": "shared.txt",
 	})
@@ -2156,7 +2162,7 @@ func TestPresignedVirtualHostNoRetarget(t *testing.T) {
 		t.Fatalf("Failed to presign request: %v", err)
 	}
 
-	r = mux.SetURLVars(r, map[string]string{
+	r = mux.SetURLVars(asVirtualHostRoute(r), map[string]string{
 		"bucket": "alpha-bkt",
 		"object": "shared.txt",
 	})
@@ -2239,7 +2245,9 @@ func TestSignedHostRetargetThroughRouter(t *testing.T) {
 					buckets = append(buckets, router.Host(domain).PathPrefix("/{bucket}").Subrouter())
 				}
 				for _, domain := range virtualHostDomains {
-					buckets = append(buckets, router.Host("{bucket:.+}."+domain).Subrouter())
+					bucket := router.Host("{bucket:.+}." + domain).Subrouter()
+					bucket.Use(markVirtualHostRoute)
+					buckets = append(buckets, bucket)
 				}
 				buckets = append(buckets, router.PathPrefix("/{bucket}").Subrouter())
 				for _, bucket := range buckets {

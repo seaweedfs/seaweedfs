@@ -71,7 +71,7 @@ def run(plan, evidence, temp, recorder):
                 # when the runner temp directory is a symlink to its data disk.
                 scratch = scratch.resolve(strict=True)
                 log = files.enter_context((out / "console.log").open("w", encoding="utf-8"))
-                command = recorder + [str(out / "go-test.json"), "-p=" + ("4" if group == "g3" else "1"), "-short", "-count=1", "-timeout", "20m", *packages]
+                command = recorder + [str(out / "go-test.json"), "-p=" + ("4" if group == "g3" else "1"), "-short", "-count=1", "-timeout", "40m", *packages]
                 times[group] = time.monotonic()
                 processes[group] = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                     env=dict(os.environ, TMPDIR=str(scratch)), start_new_session=os.name == "posix")

@@ -422,12 +422,13 @@ func (s3a *S3ApiServer) routedDeleteNullVersion(owner pb.ServerAddress, bucket, 
 // deleteNullVersionOnOwner deletes the null version, read as entry, only while
 // the owner holds it as read: "k" and "k/" share a path, so what is there by
 // then may be the other key's. After a change the owner's entry decides again.
+// bypass tells for each entry read whether its GOVERNANCE retention is bypassed.
 // The returns are those of routedDeleteNullVersion.
-func (s3a *S3ApiServer) deleteNullVersionOnOwner(ctx context.Context, owner pb.ServerAddress, bucket, object string, entry *filer_pb.Entry, worm, bypass bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode, bool) {
+func (s3a *S3ApiServer) deleteNullVersionOnOwner(ctx context.Context, owner pb.ServerAddress, bucket, object string, entry *filer_pb.Entry, worm bool, bypass func(entry *filer_pb.Entry) bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode, bool) {
 	giveUpAt := time.Now().Add(busyKeyDeleteTimeout)
 	for attempt := 1; ; attempt++ {
 		guard := &filer_pb.WriteCondition{Clauses: append(slices.Clone(ifMatch.GetClauses()), entryUnchanged(entry).Clauses...)}
-		logTsNs, code, settled := s3a.routedDeleteNullVersion(owner, bucket, object, worm, bypass, false, guard)
+		logTsNs, code, settled := s3a.routedDeleteNullVersion(owner, bucket, object, worm, worm && bypass(entry), false, guard)
 		if code == s3err.ErrInternalError && ifMatch == nil {
 			return 0, s3err.ErrNone, false
 		}
@@ -743,6 +744,11 @@ func (s3a *S3ApiServer) latestDemotion(bucket, object, skip string, nowNs int64)
 	}
 }
 
+// latestVersionPointerKeys are what a .versions directory records of the latest version.
+var latestVersionPointerKeys = []string{s3_constants.ExtLatestVersionIdKey, s3_constants.ExtLatestVersionFileNameKey,
+	s3_constants.ExtLatestVersionSizeKey, s3_constants.ExtLatestVersionMtimeKey, s3_constants.ExtLatestVersionETagKey,
+	s3_constants.ExtLatestVersionOwnerKey, s3_constants.ExtLatestVersionIsDeleteMarker, s3_constants.ExtLatestVersionStorageClassKey}
+
 // suspendedNullFinalize makes the null version a routed PUT writes at the
 // regular path current in the same transaction, so a conditional delete under
 // that lock sees either the prior latest or the new null version, never the new
@@ -759,13 +765,11 @@ func (s3a *S3ApiServer) suspendedNullFinalize(bucket, object string) []*filer_pb
 	}
 	mutations = append(mutations,
 		&filer_pb.ObjectMutation{
-			Type:        filer_pb.ObjectMutation_PATCH_EXTENDED,
-			Directory:   vdir,
-			Name:        vname,
-			SetExtended: map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")},
-			DeleteExtended: []string{s3_constants.ExtLatestVersionIdKey, s3_constants.ExtLatestVersionFileNameKey,
-				s3_constants.ExtLatestVersionSizeKey, s3_constants.ExtLatestVersionMtimeKey, s3_constants.ExtLatestVersionETagKey,
-				s3_constants.ExtLatestVersionOwnerKey, s3_constants.ExtLatestVersionIsDeleteMarker, s3_constants.ExtLatestVersionStorageClassKey},
+			Type:           filer_pb.ObjectMutation_PATCH_EXTENDED,
+			Directory:      vdir,
+			Name:           vname,
+			SetExtended:    map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")},
+			DeleteExtended: latestVersionPointerKeys,
 		})
 	// The key "<object>.versions/v_null" has its object there. Without an answer
 	// the marker stays, which the null version at the regular path outranks.

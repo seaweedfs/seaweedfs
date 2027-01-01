@@ -52,6 +52,11 @@ func (m *Manager) SetLocalAccountChecker(fn func(string) bool) {
 	m.handler.SetLocalAccountChecker(fn)
 }
 
+// SetSharedPrincipalChecker sets the handler's shared account predicate.
+func (m *Manager) SetSharedPrincipalChecker(fn func(principal, name string) bool) {
+	m.handler.SetSharedPrincipalChecker(fn)
+}
+
 // SetTrustedIssuerSource sets the handler's configured OIDC issuer source.
 func (m *Manager) SetTrustedIssuerSource(fn func(context.Context) []string) {
 	m.handler.SetTrustedIssuerSource(fn)
@@ -82,10 +87,12 @@ func (m *Manager) PrincipalFor(r *http.Request) string {
 // identity actions so admin and action grants resolve on privileges rather
 // than the forwarded name, plus the open-by-default fallback only for a
 // trusted caller or no resolved identity. A non-empty bucket lets an identity
-// action scoped to that bucket apply, as the handlers do.
-func (m *Manager) PolicyContext(r *http.Request, bucket string) *PolicyContext {
+// action scoped to that bucket apply, as the handlers do; ownerIdentity is the
+// BucketOwnerIdentity of that bucket.
+func (m *Manager) PolicyContext(r *http.Request, bucket, ownerIdentity string) *PolicyContext {
 	ctx := &PolicyContext{IsLocalAccountID: m.handler.localAccountIDs, IdentityActions: getIdentityActions(r), ActionBoundary: m.handler.actionBoundaryFor(r),
-		TrustedIssuers: m.handler.trustedIssuers(r), Subject: callerSubject(r), CallerArns: callerArns(r), TableBucketName: bucket}
+		TrustedIssuers: m.handler.trustedIssuers(r), Subject: callerSubject(r), CallerArns: callerArns(r), TableBucketName: bucket,
+		isOwner: m.handler.ownerCheck(r, ownerIdentity)}
 	if m.handler.trusted || (m.handler.defaultAllow && s3_constants.GetIdentityNameFromContext(r) == "") {
 		ctx.DefaultAllow = true
 	}

@@ -63,14 +63,15 @@ func (e *StringLikeEvaluator) Evaluate(conditionValue interface{}, contextValues
 // likePatterns holds *Like condition values with their policy variables still
 // unexpanded, so the expanded text is matched literally.
 type likePatterns struct {
-	patterns []string
-	expand   func(string) string
+	patterns   []string
+	expand     func(string) string
+	ignoreCase bool
 }
 
 func matchesLikePattern(conditionValue interface{}, contextValue string) bool {
 	if lp, ok := conditionValue.(likePatterns); ok {
 		for _, pattern := range lp.patterns {
-			if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, lp.expand, contextValue, false) {
+			if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, lp.expand, contextValue, lp.ignoreCase) {
 				return true
 			}
 		}
@@ -701,6 +702,28 @@ func baseConditionEvaluator(operator string) (ConditionEvaluator, error) {
 	}
 }
 
+// likeIgnoringCase names the operators that the two without a counterpart in AWS extend.
+var likeIgnoringCase = strings.NewReplacer("StringLikeIgnoreCase", "StringLike", "StringNotLikeIgnoreCase", "StringNotLike")
+
+// CheckOperator returns an error for a condition operator that statements are not
+// evaluated with. IAM policies have two that GetConditionEvaluator refuses in others.
+func CheckOperator(name string) error {
+	_, _, _, err := statementOperator(name)
+	return err
+}
+
+func statementOperator(name string) (evaluator ConditionEvaluator, operator string, ifExists bool, err error) {
+	operator, ifExists = CutIfExists(name)
+	base := operator
+	if !ifExists {
+		base = likeIgnoringCase.Replace(operator)
+	}
+	if evaluator, err = GetConditionEvaluator(base); err != nil {
+		err = fmt.Errorf("unsupported condition operator %q", name)
+	}
+	return evaluator, operator, ifExists, err
+}
+
 // ExistingObjectTagPrefix is the prefix for S3 policy condition keys
 const ExistingObjectTagPrefix = "s3:ExistingObjectTag/"
 
@@ -736,6 +759,22 @@ func getConditionContextValue(key string, contextValues map[string][]string, obj
 	return []string{}
 }
 
+// PrincipalArnKey has the ARN of the caller. A session has more than one: its own, and
+// those of the role or the user that it was issued for.
+const PrincipalArnKey = "aws:PrincipalArn"
+
+// SatisfiedByNames reports whether a condition holds for a caller with these names. One
+// that the operator matches is enough, so a negated operator has to hold for each.
+func SatisfiedByNames(operator string, names []string, satisfies func(name string) bool) bool {
+	negated := strings.Contains(operator, "Not")
+	for _, name := range names {
+		if satisfies(name) != negated {
+			return !negated
+		}
+	}
+	return negated
+}
+
 // EvaluateConditions evaluates all conditions in a policy statement that allows
 // objectEntry is the object's metadata from entry.Extended (can be nil)
 // claims are JWT claims for jwt:* policy variables (can be nil)
@@ -751,10 +790,12 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 	}
 
 	for name, conditionMap := range conditions {
-		operator, ifExists := CutIfExists(name)
-		conditionEvaluator, err := GetConditionEvaluator(operator)
+		conditionEvaluator, operator, ifExists, err := statementOperator(name)
 		if err != nil {
-			glog.Warningf("Unsupported condition operator: %s", name)
+			glog.Warningf("%s statement: %v", effect, err)
+			if effect == PolicyEffectDeny {
+				continue // the other conditions decide
+			}
 			return false
 		}
 
@@ -768,7 +809,7 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 			if original := originalGrants[key]; len(original) != 0 && IsGrantConditionKey(key) {
 				// Extra values can only make ForAllValues fail, so it keeps the canonical list.
 				switch strings.TrimPrefix(operator, "ForAnyValue:") {
-				case "StringEquals", "StringEqualsIgnoreCase", "StringLike", "ArnEquals", "ArnLike":
+				case "StringEquals", "StringEqualsIgnoreCase", "StringLike", "StringLikeIgnoreCase", "ArnEquals", "ArnLike":
 					contextVals = append(append([]string(nil), contextVals...), original...)
 				}
 			}
@@ -778,7 +819,8 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 			if IsGrantConditionKey(key) {
 				expectedValues = WithCanonicalGrants(expectedValues)
 			}
-			like := strings.HasSuffix(operator, "Like") || strings.Contains(operator, "Arn")
+			ignoreCase := strings.HasSuffix(operator, "LikeIgnoreCase")
+			like := ignoreCase || strings.HasSuffix(operator, "Like") || strings.Contains(operator, "Arn")
 			if key == CopySourceKey {
 				expectedValues = CopySourcePatterns(operator, expectedValues, contextValues[CopySourceVersionKey], func(v string) string {
 					return SubstituteVariables(v, contextValues, claims)
@@ -786,7 +828,7 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 			}
 			evaluate := func(expectedValues, contextVals []string) bool {
 				if like {
-					return conditionEvaluator.Evaluate(likePatterns{patterns: expectedValues, expand: func(v string) string {
+					return conditionEvaluator.Evaluate(likePatterns{patterns: expectedValues, ignoreCase: ignoreCase, expand: func(v string) string {
 						return SubstituteVariables(v, contextValues, claims)
 					}}, contextVals)
 				}
@@ -797,7 +839,14 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 				return conditionEvaluator.Evaluate(substitutedValues, contextVals)
 			}
 
-			satisfied := evaluate(expectedValues, contextVals)
+			var satisfied bool
+			if key == PrincipalArnKey && len(contextVals) > 1 {
+				satisfied = SatisfiedByNames(operator, contextVals, func(name string) bool {
+					return evaluate(expectedValues, []string{name})
+				})
+			} else {
+				satisfied = evaluate(expectedValues, contextVals)
+			}
 			if sent := contextValues[CopySourceHeaderKey]; key == CopySourceKey && len(sent) != 0 && ComparesCopySourceHeader(operator, effect == PolicyEffectDeny, satisfied) {
 				satisfied = evaluate(value.Strings(), sent)
 			}

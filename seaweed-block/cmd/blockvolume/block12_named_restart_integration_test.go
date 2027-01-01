@@ -102,11 +102,15 @@ func newNamedProcOf(t *testing.T, cluster *w4WeedCluster, large bool) *namedProc
 	// The invocations are literal for the CLI's argument guard.
 	var out, errOut string
 	var code int
-	if large {
-		out, errOut, code = env.h.run(t, "ops", "chunk", "named-create", "--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath, "--name", "n1", "--size-bytes", "275951648768")
-	} else {
-		out, errOut, code = env.h.run(t, "ops", "chunk", "named-create", "--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath, "--name", "n1", "--size-bytes", "268435456")
-	}
+	poll(t, time.Minute, "the store never answered named-create", func() bool {
+		if large {
+			out, errOut, code = env.h.run(t, "ops", "chunk", "named-create", "--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath, "--name", "n1", "--size-bytes", "275951648768")
+		} else {
+			out, errOut, code = env.h.run(t, "ops", "chunk", "named-create", "--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath, "--name", "n1", "--size-bytes", "268435456")
+		}
+		// It sent nothing, so the same command can be tried again.
+		return !strings.Contains(out, `"code":"store_sync_unknown"`)
+	})
 	var created map[string]any
 	_ = json.Unmarshal([]byte(out), &created)
 	if code != 0 || created["outcome"] != "CREATED" {

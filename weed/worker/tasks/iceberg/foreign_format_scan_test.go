@@ -3,11 +3,14 @@ package iceberg
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path"
 	"testing"
 	"time"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/table"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
 )
@@ -109,5 +112,45 @@ func TestScanSkipsAnAdapterRegisteredLanceTable(t *testing.T) {
 	}
 	if len(tables) != 1 {
 		t.Fatalf("scan skipped an iceberg table: %v", tables)
+	}
+}
+
+// iceberg-go panics on this document. The scan has to step over it, inline or
+// in the metadata file a record names, and reach the next table.
+func TestScanSkipsMetadataTheParserPanicsOn(t *testing.T) {
+	const doc = `{"format-version":2,"last-updated-ms":1,"partition-specs":[{"spec-id":0,"fields":[null]}]}`
+	filer, _ := seedAdapterRegisteredLanceTable(t, nil)
+	nsPath := s3tables.GetNamespacePath("vectors", "ml")
+
+	inline := []byte(`{"metadata":{"fullMetadata":` + doc + `}}`)
+	filer.Put(nsPath, "a_view", map[string][]byte{
+		s3tables.ExtendedKeyMetadata:  inline,
+		s3tables.ExtendedKeyEntryType: []byte(s3tables.EntryTypeView),
+	})
+	filer.Put(nsPath, "a_table", map[string][]byte{s3tables.ExtendedKeyMetadata: inline})
+	filer.Put(nsPath, "a_located", map[string][]byte{
+		s3tables.ExtendedKeyMetadata: []byte(`{"metadataLocation":"s3://vectors/ml/a_located/metadata/v1.metadata.json"}`),
+	})
+	locatedPath := path.Join(nsPath, "a_located")
+	filer.Put(locatedPath, "metadata", nil)
+	if _, err := filer.Client.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+		Directory: path.Join(locatedPath, "metadata"),
+		Entry:     &filer_pb.Entry{Name: "v1.metadata.json", Attributes: &filer_pb.FuseAttributes{}, Content: []byte(doc)},
+	}); err != nil {
+		t.Fatalf("write metadata file: %v", err)
+	}
+
+	config := normalizeDetectionConfig(Config{Operations: "all"})
+	tables, err := (&Handler{}).scanTablesForMaintenance(context.Background(), filer.Client, config, "", "", "", 0)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if len(tables) != 1 || tables[0].TableName != "embeddings" {
+		t.Fatalf("scan found %v, want only the readable table", tables)
+	}
+	for _, name := range []string{"a_view", "a_table", "a_located"} {
+		if _, err := loadCurrentMetadata(context.Background(), filer.Client, "vectors", "ml/"+name); !errors.Is(err, table.ErrInvalidMetadata) {
+			t.Errorf("load %s: err = %v, want invalid metadata", name, err)
+		}
 	}
 }

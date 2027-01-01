@@ -461,8 +461,8 @@ type keepingSink struct {
 
 var _ sink.MetadataOnlyDeleter = (*keepingSink)(nil)
 
-func (s *keepingSink) DeleteEntryKeepingRemoteObject(key string, isDirectory, deleteIncludeChunks bool, signatures []int32) error {
-	s.keepCalls = append(s.keepCalls, deleteCall{key: key, isDirectory: isDirectory})
+func (s *keepingSink) DeleteEntryKeepingRemoteObject(key string, oldEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) error {
+	s.keepCalls = append(s.keepCalls, deleteCall{key: key, isDirectory: oldEntry.IsDirectory})
 	return nil
 }
 

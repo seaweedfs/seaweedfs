@@ -130,7 +130,9 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 
 		// A token without a subject has no issuer-scoped principal; letting it
 		// through would make the client-supplied claims below stand in for one.
-		if identity.UserID == "" {
+		// The bare subject can be the name of a user or of another provider's account.
+		principal := sts.ComputeParentUser(identity.UserID, identity.Issuer)
+		if principal == "" {
 			return nil, s3err.ErrAccessDenied
 		}
 
@@ -147,42 +149,19 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 			return nil, s3err.ErrAccessDenied
 		}
 
-		// Create claims map and populate with standard claims and attributes
-		claims := make(map[string]interface{}, len(identity.Attributes)+5)
+		// What policies know of the identity is the same as in a session for this token.
+		claims := identity.Claims
 
-		// Add all attributes from the identity to the claims
-		// This makes attributes like "preferred_username" available for policy substitution
-		for k, v := range identity.Attributes {
-			claims[k] = v
-		}
-
-		// Add standard OIDC fields to claims so they are available as variables
-		// This ensures ${jwt:email}, ${jwt:name}, etc. work as documented in the wiki
-		if identity.Email != "" {
-			claims["email"] = identity.Email
-		}
-		if identity.DisplayName != "" {
-			claims["name"] = identity.DisplayName
-		}
-		if len(identity.Groups) > 0 {
-			claims["groups"] = identity.Groups
-		}
-
-		// Set critical claims explicitly, overwriting any from attributes to ensure correctness.
-		claims["sub"] = identity.UserID
+		// Set critical claims explicitly, overwriting any from the token to ensure correctness.
 		claims["role"] = identity.RoleArn
-		claims[s3_constants.SessionOwnersClaim] = s3iam.stsService.RoleARNs(identity.RoleArn)
+		owners, err := s3iam.iamManager.SessionOwners(ctx, nil, identity.RoleArn)
+		if err != nil {
+			glog.Errorf("OIDC bearer token: %v", err)
+			return nil, s3err.ErrInternalError
+		}
+		claims[s3_constants.SessionOwnersClaim] = owners
 		claims["iss"] = identity.Issuer
 
-		// The bare sub collides across issuers; aws:userid carries the same
-		// (sub, iss) hash STS sessions already expose, so downstream ownership
-		// keys stay namespaced per identity provider. A claim the token itself
-		// supplies is always scrubbed, never adopted.
-		if parentUser := sts.ComputeParentUser(identity.UserID, identity.Issuer); parentUser != "" {
-			claims["aws:userid"] = parentUser
-		} else {
-			delete(claims, "aws:userid")
-		}
 		if issuers := s3iam.trustedOIDCIssuers(ctx); len(issuers) > 0 {
 			claims["seaweed:oidc-issuers"] = strings.Join(issuers, " ")
 		} else {
@@ -202,13 +181,13 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 
 		// Return IAM identity for OIDC token
 		return &IAMIdentity{
-			Name:         identity.UserID,
+			Name:         principal,
 			Principal:    identity.RoleArn,
 			SessionToken: sessionToken,
 			Account: &Account{
 				DisplayName:  displayName,
 				EmailAddress: emailAddress,
-				Id:           identity.UserID,
+				Id:           principal,
 			},
 			Claims:        claims,
 			IdentityClaim: sts.ResolveIdentityClaim(claims),
@@ -255,7 +234,7 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 
 	// Build resource ARN for the S3 operation
 
-	addIdentityClaims(requestContext, identity.Claims)
+	policy_engine.AddIdentityClaims(requestContext, identity.Claims)
 
 	// Determine the specific S3 action based on the HTTP request details. The
 	// prefix promoted into objectKey is not part of the URL; resolve against
@@ -389,44 +368,6 @@ func buildS3ResourceArn(bucket string, objectKey string) string {
 	return "arn:aws:s3:::" + bucket + "/" + objectKey
 }
 
-// addIdentityClaims adds identity claims to requestContext for policy
-// variables and conditions, without overwriting request-derived keys.
-func addIdentityClaims(requestContext map[string]interface{}, claims map[string]interface{}) {
-	for k, v := range claims {
-		if _, exists := requestContext[k]; !exists && !requestOnlyConditionKey(k) {
-			requestContext[k] = v
-		}
-
-		// An unnamespaced claim (e.g. "email") is also reachable as ${jwt:email}.
-		if !strings.Contains(k, ":") {
-			jwtKey := "jwt:" + k
-			if _, exists := requestContext[jwtKey]; !exists {
-				requestContext[jwtKey] = v
-			}
-		}
-	}
-}
-
-// requestOnlyConditionKey reports whether only the request may set key, so an
-// identity claim of that name must not fill it in. Of the aws: keys, only the
-// principal and session ones come from the identity.
-func requestOnlyConditionKey(key string) bool {
-	lower := strings.ToLower(key)
-	for _, ns := range []string{"s3:", "s3vectors:", "s3tables:", "s3express:"} {
-		if strings.HasPrefix(lower, ns) {
-			return true
-		}
-	}
-	if !strings.HasPrefix(lower, "aws:") {
-		return false
-	}
-	switch lower {
-	case "aws:userid", "aws:username", "aws:federatedprovider", "aws:sourceidentity", "aws:tokenissuetime":
-		return false
-	}
-	return !strings.HasPrefix(lower, "aws:principal") && !strings.HasPrefix(lower, "aws:multifactorauth")
-}
-
 // extractRequestContext extracts request context for policy conditions
 func (s3iam *S3IAMIntegration) extractRequestContext(r *http.Request) map[string]interface{} {
 	context := make(map[string]interface{})
@@ -509,8 +450,7 @@ type OIDCIdentity struct {
 	Issuer      string
 	Email       string
 	DisplayName string
-	Groups      []string
-	Attributes  map[string]string
+	Claims      map[string]interface{}
 }
 
 // validateExternalOIDCToken validates an external OIDC token using the STS service's secure issuer-based lookup
@@ -573,8 +513,7 @@ func (s3iam *S3IAMIntegration) validateExternalOIDCToken(ctx context.Context, to
 		Issuer:      externalIdentity.Issuer,
 		Email:       externalIdentity.Email,
 		DisplayName: externalIdentity.DisplayName,
-		Groups:      externalIdentity.Groups,
-		Attributes:  externalIdentity.Attributes,
+		Claims:      sts.WebIdentityRequestContext(externalIdentity),
 	}, nil
 }
 

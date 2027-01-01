@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -49,8 +50,9 @@ func TestVersionedFilePathRewrittenForRemote(t *testing.T) {
 		EventNotification: &filer_pb.EventNotification{
 			NewParentPath: versionedParentPath,
 			NewEntry: &filer_pb.Entry{
-				Name:    versionFileName,
-				Content: []byte("test content"),
+				Name:     versionFileName,
+				Content:  []byte("test content"),
+				Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(versionId)},
 			},
 		},
 	}
@@ -71,7 +73,7 @@ func TestVersionedFilePathRewrittenForRemote(t *testing.T) {
 
 	// Apply the versioned path rewriting (as remote_gateway now does)
 	parentPath, entryName := event.EventNotification.NewParentPath, event.EventNotification.NewEntry.Name
-	if newParent, newName, ok := rewriteVersionedSourcePath(parentPath, entryName); ok {
+	if newParent, newName, ok := rewriteVersionedSourcePath(parentPath, event.EventNotification.NewEntry); ok {
 		parentPath, entryName = newParent, newName
 	}
 
@@ -116,6 +118,16 @@ func TestVersionsDirectoryFilteredByHasData(t *testing.T) {
 	if filer.HasData(dirEvent.EventNotification.NewEntry) {
 		t.Error(".versions directory should not have data")
 	}
+}
+
+// versionEntry is a file that the S3 gateway stored as a version: it is stamped
+// with the id in its name.
+func versionEntry(name string, extended map[string][]byte) *filer_pb.Entry {
+	entry := &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{FileSize: 8192}, Extended: map[string][]byte{
+		s3_constants.ExtVersionIdKey: []byte(strings.TrimPrefix(name, "v_")),
+	}}
+	maps.Copy(entry.Extended, extended)
+	return entry
 }
 
 func TestIsVersionedPath(t *testing.T) {
@@ -203,7 +215,9 @@ func TestIsVersionedPath(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.label, func(t *testing.T) {
-			got := isVersionedPath(tt.dir, tt.name, tt.isDir)
+			entry := versionEntry(tt.name, nil)
+			entry.IsDirectory = tt.isDir
+			got := isVersionedPath(tt.dir, entry)
 			if got != tt.expected {
 				t.Errorf("isVersionedPath(%q, %q, %v) = %v, want %v",
 					tt.dir, tt.name, tt.isDir, got, tt.expected)
@@ -245,7 +259,7 @@ func TestDeleteMarkerDetectedBeforeHasDataFilter(t *testing.T) {
 	}
 
 	// The versioned path should be rewritable to the original key
-	newParent, newName, ok := rewriteVersionedSourcePath(versionedParentPath, deleteMarkerEntry.Name)
+	newParent, newName, ok := rewriteVersionedSourcePath(versionedParentPath, deleteMarkerEntry)
 	if !ok {
 		t.Fatal("delete marker path should be rewritable")
 	}
@@ -336,7 +350,7 @@ func TestRewriteVersionedSourcePath(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotDir, gotName, gotChanged := rewriteVersionedSourcePath(tt.dir, tt.entryName)
+			gotDir, gotName, gotChanged := rewriteVersionedSourcePath(tt.dir, versionEntry(tt.entryName, nil))
 			if gotDir != tt.wantDir || gotName != tt.wantName || gotChanged != tt.wantChanged {
 				t.Errorf("rewriteVersionedSourcePath(%q, %q) = (%q, %q, %v), want (%q, %q, %v)",
 					tt.dir, tt.entryName, gotDir, gotName, gotChanged, tt.wantDir, tt.wantName, tt.wantChanged)
@@ -3401,9 +3415,7 @@ func TestKeptDeleteMarkerRetriesWhenTheLockIsReleased(t *testing.T) {
 		s3_constants.ExtObjectLockModeKey:     []byte(s3_constants.RetentionModeGovernance),
 		s3_constants.ExtRetentionUntilDateKey: []byte(fmt.Sprint(time.Now().Add(-time.Hour).Unix())),
 	}
-	version := func(name string, extended map[string][]byte) *filer_pb.Entry {
-		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{FileSize: 8192}, Extended: extended}
-	}
+	version := versionEntry
 	marker := func(stamp *filer_pb.RemoteEntry) *filer_pb.Entry {
 		return &filer_pb.Entry{
 			Name:        "v_marker",
@@ -3890,12 +3902,14 @@ func TestMultipartUploadEventsStayLocal(t *testing.T) {
 		remote_storage.ResetRemoteStorageClients()
 	})
 	gatewayRemote := remote_storage.RemoteStorageClientMakers["uploadfoldertest"].(uploadFolderRemoteMaker).client
-	filerAddress := "localhost:1"
+	address, dialOption := startFiler(t, &entryFilerServer{})
+	filerAddress := string(address)
 	gateway := &RemoteGatewayOptions{
-		filerAddress: &filerAddress,
-		bucketsDir:   "/buckets",
-		mappings:     &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{"/buckets/gold": mount}},
-		remoteConfs:  map[string]*remote_pb.RemoteConf{"uploadfolder": {Name: "uploadfolder", Type: "uploadfoldertest"}},
+		filerAddress:   &filerAddress,
+		grpcDialOption: dialOption,
+		bucketsDir:     "/buckets",
+		mappings:       &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{"/buckets/gold": mount}},
+		remoteConfs:    map[string]*remote_pb.RemoteConf{"uploadfolder": {Name: "uploadfolder", Type: "uploadfoldertest"}},
 	}
 	gatewayProcess, err := gateway.makeBucketedEventProcessor(&source.FilerSource{})
 	if err != nil {

@@ -91,3 +91,25 @@ fn health_check_confined(
     let common_name = parse_common_name(peer_certs?.first()?).ok()?;
     names.contains(&common_name).then_some(common_name)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // CN=probe,CN=Users,DC=example,DC=com
+    const TWO_CN_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIB9DCCAZmgAwIBAgIUHlmLNmRTpTrMiLHfr8hyU/fCDhEwCgYIKoZIzj0EAwIw\nTjETMBEGCgmSJomT8ixkARkWA2NvbTEXMBUGCgmSJomT8ixkARkWB2V4YW1wbGUx\nDjAMBgNVBAMMBVVzZXJzMQ4wDAYDVQQDDAVwcm9iZTAgFw0yNjEyMzEyMzE3NDJa\nGA8yMTI2MTIwNzIzMTc0MlowTjETMBEGCgmSJomT8ixkARkWA2NvbTEXMBUGCgmS\nJomT8ixkARkWB2V4YW1wbGUxDjAMBgNVBAMMBVVzZXJzMQ4wDAYDVQQDDAVwcm9i\nZTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABNqH6vDl8rjTWl4J1hn+E6EWMIxe\n0Um25CWWddDNF5Mc5S4Tq1f9vR01K1O5/iJ8teql/od+WEyYI+CC1B9/T7qjUzBR\nMB0GA1UdDgQWBBTu5681Z5b8vl/1+um3sdsLDVtWMjAfBgNVHSMEGDAWgBTu5681\nZ5b8vl/1+um3sdsLDVtWMjAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kA\nMEYCIQDzkaI2w7ucoqWMEnsGhv+U6wbnXSPLRT4uUc/avacrQAIhAPSHC7N1ldWW\nzkLykPEmtrYx9ZfU54PhiIrQwl+x52YG\n-----END CERTIFICATE-----\n";
+
+    #[test]
+    fn test_a_directory_style_probe_is_confined() {
+        let certs: Vec<_> = rustls_pemfile::certs(&mut TWO_CN_PEM.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let confined = |name: &str, path: &str| {
+            health_check_confined(&HashSet::from([name.to_string()]), path, Some(&certs))
+        };
+        let delete = "/volume_server_pb.VolumeServer/VolumeDelete";
+        assert_eq!(confined("probe", delete).as_deref(), Some("probe"));
+        assert_eq!(confined("probe", "/grpc.health.v1.Health/Check"), None);
+        assert_eq!(confined("Users", delete), None);
+    }
+}
