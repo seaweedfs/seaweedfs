@@ -160,7 +160,7 @@ type IdentityAccessManagement struct {
 	// reloadMu serializes configuration loads and pushes end-to-end (store
 	// snapshot through commit) so an older snapshot cannot overwrite a newer
 	// one
-	reloadMu sync.Mutex
+	reloadMu reloadLock
 
 	// inFlight tracks the authorized requests being served, so a change that
 	// revokes their access aborts them.
