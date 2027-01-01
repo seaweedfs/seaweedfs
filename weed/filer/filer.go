@@ -1519,6 +1519,13 @@ func (f *Filer) DeleteEmptyParentDirectories(ctx context.Context, dirPath util.F
 		return
 	}
 
+	// The caller can hold entry locks itself, so a path in use is left alone.
+	unlock, acquired := f.TryLockEntryPath("DeleteEmptyParentDirectories", dirPath)
+	if !acquired {
+		return
+	}
+	defer unlock()
+
 	// Check if directory is empty
 	isEmpty, err := f.IsDirectoryEmpty(ctx, dirPath)
 	if err != nil {
@@ -1536,7 +1543,7 @@ func (f *Filer) DeleteEmptyParentDirectories(ctx context.Context, dirPath util.F
 	glog.V(2).InfofCtx(ctx, "DeleteEmptyParentDirectories: deleting empty directory %s", dirPath)
 	parentDir, _ := dirPath.DirAndName()
 	if dirEntry, findErr := f.FindEntry(ctx, dirPath); findErr == nil {
-		if dirEntry.IsDirectoryKeyObject() {
+		if !dirEntry.IsDirectory() || dirEntry.IsDirectoryKeyObject() {
 			return
 		}
 		delErr := f.doDeleteEntryMetaAndData(f.emptyFolderDeleteContext(ctx, dirPath), dirEntry, false, false, nil)
@@ -1545,6 +1552,7 @@ func (f *Filer) DeleteEmptyParentDirectories(ctx context.Context, dirPath util.F
 		}
 		if delErr == nil {
 			// Successfully deleted, continue checking upwards
+			unlock()
 			f.DeleteEmptyParentDirectories(ctx, util.FullPath(parentDir), stopAtPath)
 		} else {
 			// Failed to delete, stop cleanup

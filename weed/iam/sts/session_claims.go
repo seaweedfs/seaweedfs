@@ -3,6 +3,7 @@ package sts
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"maps"
 	"strings"
 	"time"
 
@@ -90,6 +91,9 @@ type STSSessionClaims struct {
 
 	// Request context (optional, for policy evaluation)
 	RequestContext map[string]interface{} `json:"req_ctx,omitempty"`
+	// issuedContext is the req_ctx of a validated token, whose RequestContext
+	// also gets the other claims.
+	issuedContext map[string]interface{}
 
 	// Session metadata
 	AssumedAt   time.Time `json:"assumed_at"`        // when role was assumed
@@ -167,6 +171,7 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 		ExternalUserId:   c.ExternalUserId,
 		ProviderIssuer:   c.ProviderIssuer,
 		RequestContext:   c.RequestContext,
+		IssuedContext:    c.issuedContext,
 		ParentUser:       c.ParentUser,
 		// The access key the session was minted for, if recorded
 		SourceAccessKeyId: c.SourceAccessKeyId,
@@ -253,6 +258,19 @@ func (c *STSSessionClaims) WithIdentityProvider(providerName, externalUserId, pr
 func (c *STSSessionClaims) WithRequestContext(ctx map[string]interface{}) *STSSessionClaims {
 	c.RequestContext = ctx
 	return c
+}
+
+// WithOriginOf makes this the session of whoever the other one was issued to, in
+// the same role, and lets it end with the same access key.
+func (c *STSSessionClaims) WithOriginOf(session *SessionInfo) *STSSessionClaims {
+	if session.RoleId != "" {
+		c.RoleId = session.RoleId
+	}
+	return c.WithIdentityProvider(session.IdentityProvider, session.ExternalUserId, session.ProviderIssuer).
+		WithParentUser(session.ParentUser).
+		WithRequestContext(maps.Clone(session.IssuedContext)).
+		WithSourceAccessKeyId(session.SourceAccessKeyId).
+		WithBoundAccessKey(session.BoundAccessKeyId, session.BoundAccessKeyFingerprint)
 }
 
 // WithMaxDuration sets the maximum session duration

@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -199,6 +200,7 @@ func copyRoleDefinition(original *RoleDefinition) *RoleDefinition {
 		copy(copied.AttachedPolicies, original.AttachedPolicies)
 	}
 	copied.InlinePolicies = maps.Clone(original.InlinePolicies)
+	copied.Tags = slices.Clone(original.Tags)
 
 	return copied
 }

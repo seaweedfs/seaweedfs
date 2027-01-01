@@ -600,6 +600,14 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	} else {
 		delete(claims, "aws:userid")
 	}
+	// A federation token, or a session a user assumed for itself, has the user
+	// where others have a role. It has the tags the user has now.
+	// The ARN of a user without a name ends in :user/.
+	if userName := utils.ExtractUserNameFromPrincipal(sessionInfo.RoleArn); userName != "" || strings.HasSuffix(sessionInfo.RoleArn, ":user/") {
+		if user := iam.lookupByIdentityName(userName); user != nil {
+			maps.Copy(claims, principalTags(user.Claims))
+		}
+	}
 
 	// Key the principal on the OIDC subject so a session resolves to the same
 	// identity on the SigV4 and JWT paths (see s3_iam_middleware.go); fall back to

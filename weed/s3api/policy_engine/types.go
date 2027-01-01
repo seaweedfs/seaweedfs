@@ -357,7 +357,7 @@ func (p *PolicyDocument) UnmarshalJSON(data []byte) error {
 // SubmittedPolicy is a policy that a caller sends to be stored. An element that
 // no policy has is an error in it, as in AWS: dropped like in a stored policy, a
 // misspelt Condition would leave a statement that allows more than its author
-// wrote.
+// wrote. So is a name or an operator with which a statement never matches.
 type SubmittedPolicy struct{ PolicyDocument }
 
 // UnmarshalJSON implements json.Unmarshaler for SubmittedPolicy
@@ -386,7 +386,42 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 			return fmt.Errorf("statement %d: %w", i, err)
 		}
 	}
+	for i := range doc.Statement {
+		if err := refuseNeverMatching(&doc.Statement[i]); err != nil {
+			return fmt.Errorf("statement %d: %w", i, err)
+		}
+	}
 	p.PolicyDocument = doc
+	return nil
+}
+
+// iamOnlyOperators are applied by the IAM integration only, and not with IfExists.
+var iamOnlyOperators = strings.NewReplacer("StringLikeIgnoreCase", "StringLike", "StringNotLikeIgnoreCase", "StringNotLike")
+
+// refuseNeverMatching is not a part of ValidatePolicy: that is for stored policies
+// too, which would be left out with their other statements.
+func refuseNeverMatching(stmt *PolicyStatement) error {
+	for _, element := range []struct {
+		name  string
+		names []string
+	}{
+		{"Action", stmt.Action.Strings()}, // "" for null, too
+		{"Resource", stmt.Resource.Strings()},
+		{"NotResource", stmt.NotResource.Strings()},
+	} {
+		if slices.Contains(element.names, "") {
+			return fmt.Errorf("%s must not be empty", element.name)
+		}
+	}
+	for operator := range stmt.Condition {
+		base, ifExists := CutIfExists(operator)
+		if !ifExists {
+			base = iamOnlyOperators.Replace(base)
+		}
+		if _, err := GetConditionEvaluator(base); err != nil {
+			return fmt.Errorf("unsupported condition operator: %s", operator)
+		}
+	}
 	return nil
 }
 

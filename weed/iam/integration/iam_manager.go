@@ -488,6 +488,10 @@ type RoleDefinition struct {
 	// the role already has. A document is not changed in place, only replaced.
 	InlinePolicies map[string]*policy.PolicyDocument `json:"inlinePolicies,omitempty"`
 
+	// Tags are the tags of the role, in the order they were added. A tag is not
+	// changed in place, only replaced.
+	Tags []*iam_pb.UserTag `json:"tags,omitempty"`
+
 	// Description is an optional description of the role
 	Description string `json:"description,omitempty"`
 
@@ -1280,11 +1284,17 @@ func PrepareRoleDefinition(roleName string, roleDef *RoleDefinition) error {
 		}
 	}
 
-	// Validate per-role MaxSessionDuration if specified. AWS bounds: 1h..12h.
 	if roleDef.MaxSessionDuration != 0 {
-		if roleDef.MaxSessionDuration < 3600 || roleDef.MaxSessionDuration > 43200 {
-			return fmt.Errorf("MaxSessionDuration must be between 3600 and 43200 seconds, got %d", roleDef.MaxSessionDuration)
-		}
+		return ValidateMaxSessionDuration(roleDef.MaxSessionDuration)
+	}
+	return nil
+}
+
+// ValidateMaxSessionDuration checks the longest session of a role, in seconds, against
+// the bounds of AWS: 1h..12h.
+func ValidateMaxSessionDuration(seconds int64) error {
+	if seconds < 3600 || seconds > 43200 {
+		return fmt.Errorf("MaxSessionDuration must be between 3600 and 43200 seconds, got %d", seconds)
 	}
 	return nil
 }
