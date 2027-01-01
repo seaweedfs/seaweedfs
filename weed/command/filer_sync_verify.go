@@ -63,6 +63,9 @@ var cmdFilerSyncVerify = &Command{
 	-modifiedTimeAgo to skip recently-modified files (sync-lag tolerance) and
 	-isActivePassive for unidirectional comparison.
 
+	What filer.sync never carries is left out: the metadata log of each cluster,
+	the sync cursors, and the parts of open multipart uploads.
+
 	Three S3 metadata changes that filer.sync carries as in-place updates are
 	compared as well: LATEST_VERSION_MISMATCH for a .versions directory whose
 	latest-version pointer differs, RETENTION_MISMATCH for an object whose
@@ -320,6 +323,14 @@ func runVerifySync(filerA, filerB pb.ServerAddress, aPath, bPath string,
 	return nil
 }
 
+// isNeverSynced tells the entries filer.sync leaves out whatever its options:
+// each cluster has its own metadata log and sync cursors, and the parts of an
+// open multipart upload stay where they were uploaded.
+func isNeverSynced(dir, name string) bool {
+	p := util.NewFullPath(dir, name)
+	return util.IsEqualOrUnder(string(p), filer.SystemLogDir) || isSyncCursor(p) || isMultipartUploadDir(dir+"/")
+}
+
 // dirEntries holds one directory's entries buffered and sorted in Go byte
 // order, which the merge in compareDirectory requires (it pairs equal names and
 // uses eA.Name < eB.Name as the tie-break). The filer's own list order is not
@@ -353,6 +364,9 @@ func newDirEntries(ctx context.Context, client filer_pb.FilerClient, dir string)
 				case <-ctx.Done():
 					return ctx.Err()
 				default:
+				}
+				if isNeverSynced(dir, entry.Name) {
+					return nil
 				}
 				s.entries = append(s.entries, entry)
 				return nil
@@ -1039,6 +1053,9 @@ func writeJSONLine(result *VerifyResult, v any) {
 func countMissingRecursive(ctx context.Context, client filer_pb.FilerClient, dir string, cutoffTime time.Time, result *VerifyResult) {
 	err := filer_pb.ReadDirAllEntries(ctx, client, util.FullPath(dir), "",
 		func(entry *filer_pb.Entry, isLast bool) error {
+			if isNeverSynced(dir, entry.Name) {
+				return nil
+			}
 			if entry.IsDirectory {
 				countMissingRecursive(ctx, client, path.Join(dir, entry.Name), cutoffTime, result)
 				return nil

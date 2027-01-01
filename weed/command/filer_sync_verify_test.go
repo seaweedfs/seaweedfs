@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -1267,5 +1268,51 @@ func TestLatestVersionName(t *testing.T) {
 		if got := latestVersionName(entry); got != tc.want {
 			t.Errorf("id %q, file %q, null %q: %q, want %q", tc.id, tc.file, tc.null, got, tc.want)
 		}
+	}
+}
+
+// Two clusters in sync differ in their own metadata logs, sync cursors and open
+// multipart uploads. None of that is a difference, next to one that is.
+func TestVerifySyncLeavesOutWhatIsNeverSynced(t *testing.T) {
+	const logDay = filer.SystemLogDir + "/2026-01-01"
+	cluster := func(id, upload string, objects ...*filer_pb.Entry) *verifyTestFilerClient {
+		return &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{
+			"/":                             {verifyDirEntry("buckets"), verifyDirEntry("etc"), verifyDirEntry("topics")},
+			"/topics":                       {verifyDirEntry(".system")},
+			"/topics/.system":               {verifyDirEntry("log")},
+			filer.SystemLogDir:              {verifyDirEntry("2026-01-01")},
+			logDay:                          {verifyFileEntry("00-00."+id, 10)},
+			"/etc":                          {verifyDirEntry("seaweedfs")},
+			"/etc/seaweedfs":                {verifyDirEntry("filer_sync")},
+			filer.SyncCursorDir:             {verifyFileEntry("cursor."+id, 8)},
+			"/buckets":                      {verifyDirEntry("b")},
+			"/buckets/b":                    append([]*filer_pb.Entry{verifyDirEntry(".uploads")}, objects...),
+			"/buckets/b/.uploads":           {verifyDirEntry(upload)},
+			"/buckets/b/.uploads/" + upload: {verifyFileEntry("0001.part", 5)},
+		}}
+	}
+	clientA := cluster("0000000a", "upload-a", verifyFileEntry("lost.txt", 3), verifyFileEntry("same.txt", 4))
+	clientB := cluster("0000000b", "upload-b", verifyFileEntry("same.txt", 4))
+
+	compare := func(a, b filer_pb.FilerClient) *VerifyResult {
+		result := &VerifyResult{}
+		sem := make(chan struct{}, verifySyncConcurrency)
+		if err := compareDirectory(context.Background(), a, b, "/", "/", false, time.Time{}, sem, result); err != nil {
+			t.Fatalf("compareDirectory: %v", err)
+		}
+		return result
+	}
+
+	result := compare(clientA, clientB)
+	if missing, onlyInB := result.missingCount.Load(), result.onlyInB.Load(); missing != 1 || onlyInB != 0 {
+		t.Errorf("missing=%d onlyInB=%d, want only lost.txt missing", missing, onlyInB)
+	}
+
+	// Nothing on B: the three top directories and the two objects are missing,
+	// the log, the cursor and the upload of A are not.
+	empty := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{}}
+	result = compare(clientA, empty)
+	if missing := result.missingCount.Load(); missing != 5 {
+		t.Errorf("missing=%d on an empty cluster, want buckets, etc, topics and the two objects", missing)
 	}
 }
