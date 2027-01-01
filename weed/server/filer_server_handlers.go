@@ -203,9 +203,6 @@ func (fs *FilerServer) withUploadCharge(r *http.Request, charged int64) *http.Re
 	if fs.option.ConcurrentUploadLimit <= 0 {
 		return r
 	}
-	if isExtractZip(r) {
-		charged = filer.ZipMemberCharge(charged, r.ContentLength)
-	}
 	return r.WithContext(util.WithUploadCharge(r.Context(), charged))
 }
 

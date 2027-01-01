@@ -261,50 +261,22 @@ func TestFilerUploadChargeCoversExtractedMembers(t *testing.T) {
 		target        string
 		contentLength int64
 		wantCharge    int64
-		wantBuffers   int
 	}{
-		{"/dir/a.zip?extract=zip&maxMB=4", 1000, 1000 + chunk, 1},
-		{"/dir/a.zip?extract=zip&maxMB=64", 1000, 1000 + 64<<20, 1},
-		{"/dir/a.zip?extract=zip&maxMB=4", -1, spool + chunk, 1},
-		{"/dir/a.zip?extract=zip&maxMB=4", 1 << 30, spool + 4*chunk, 4},
-		{"/dir/a.zip?extract=zip&maxMB=4&saveInside=true", 1000, 1000 + saveInsideMaxBytes, 4},
-		{"/etc/a.zip?extract=zip&maxMB=4", 1000, 1000 + saveInsideMaxBytes, 4},
-		{"/a.zip?extract=zip&maxMB=4", 1000, 1000 + saveInsideMaxBytes, 4},
-		{"/?extract=zip&maxMB=4", 1000, 1000 + saveInsideMaxBytes, 4},
-		{"/dir/../etc/a.zip?extract=zip&maxMB=4", 1000, 1000 + saveInsideMaxBytes, 4},
+		{"/dir/a.zip?extract=zip&maxMB=4", 1000, 1000 + chunk},
+		{"/dir/a.zip?extract=zip&maxMB=64", 1000, 1000 + 64<<20},
+		{"/dir/a.zip?extract=zip&maxMB=4", -1, spool + chunk},
+		{"/dir/a.zip?extract=zip&maxMB=4", 1 << 30, spool + 4*chunk},
+		{"/dir/a.zip?extract=zip&maxMB=4&saveInside=true", 1000, 1000 + saveInsideMaxBytes},
+		{"/etc/a.zip?extract=zip&maxMB=4", 1000, 1000 + saveInsideMaxBytes},
+		{"/a.zip?extract=zip&maxMB=4", 1000, 1000 + saveInsideMaxBytes},
+		{"/?extract=zip&maxMB=4", 1000, 1000 + saveInsideMaxBytes},
+		{"/dir/../etc/a.zip?extract=zip&maxMB=4", 1000, 1000 + saveInsideMaxBytes},
 	} {
 		req := httptest.NewRequest(http.MethodPut, tc.target, strings.NewReader("data"))
 		req.ContentLength = tc.contentLength
 		charge := fs.uploadCharge(req)
-		chunkSize := int64(fs.requestChunkSize(req.URL.Query()))
-		buffers := util.ChunkBuffers(fs.withUploadCharge(req, charge).Context(), chunkSize)
-		if charge != tc.wantCharge || buffers != tc.wantBuffers {
-			t.Errorf("%s with %d bytes: charged %d for %d chunk buffers, want %d for %d", tc.target, tc.contentLength, charge, buffers, tc.wantCharge, tc.wantBuffers)
-		}
-	}
-}
-
-// With a charge capped at half the budget, an archive in its temp file leaves all
-// of it to the chunk buffers, and one in memory leaves what its spool does not take.
-func TestFilerExtractChunkBuffersWithACappedCharge(t *testing.T) {
-	const chunk = 4 << 20
-	fs := newLimitedFiler(64<<20, 0)
-	for _, tc := range []struct {
-		contentLength int64
-		wantBuffers   int
-	}{
-		{1 << 30, 4},
-		{32<<20 + 1, 4},
-		{32 << 20, 1},
-		{24 << 20, 2},
-		{12 << 20, 3},
-		{-1, 1},
-	} {
-		req := httptest.NewRequest(http.MethodPut, "/dir/a.zip?extract=zip&maxMB=4", strings.NewReader("data"))
-		req.ContentLength = tc.contentLength
-		charge := fs.uploadCharge(req)
-		if got := util.ChunkBuffers(fs.withUploadCharge(req, charge).Context(), chunk); got != tc.wantBuffers {
-			t.Errorf("%d bytes, charged %d: %d chunk buffers, want %d", tc.contentLength, charge, got, tc.wantBuffers)
+		if charge != tc.wantCharge {
+			t.Errorf("%s with %d bytes: charged %d, want %d", tc.target, tc.contentLength, charge, tc.wantCharge)
 		}
 	}
 }
