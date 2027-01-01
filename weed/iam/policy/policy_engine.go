@@ -265,10 +265,14 @@ type EvaluationContext struct {
 }
 
 // namedBeside reports whether a statement with the effect is for the principal by another
-// name than its own: that of the role or the user whose session it is, or of its account.
+// name than its own: that of the role or the user whose session it is, of its account, or
+// the ARN of the anonymous identity.
 // isNamed tells whether the statement has a name.
 func (c *EvaluationContext) namedBeside(effect string, isNamed func(name string) bool) bool {
 	if slices.ContainsFunc(c.SessionOwners, isNamed) {
+		return true
+	}
+	if effect == "Deny" && c.Principal == policy_engine.AnonymousPrincipal && isNamed(policy_engine.AnonymousArn) {
 		return true
 	}
 	return slices.ContainsFunc(c.Accounts, isNamed) && (effect == "Deny" || c.AccountTrust != nil && c.AccountTrust())
@@ -299,6 +303,16 @@ func (c *EvaluationContext) withPrincipalArn(name string) *EvaluationContext {
 	named.SessionOwners = nil
 	named.RequestContext = maps.Clone(c.RequestContext)
 	named.RequestContext[policy_engine.PrincipalArnKey] = name
+	return &named
+}
+
+// withValue returns the context with value as the only one of a condition key.
+func (c *EvaluationContext) withValue(key, value string) *EvaluationContext {
+	named := *c
+	if named.RequestContext = maps.Clone(c.RequestContext); named.RequestContext == nil {
+		named.RequestContext = make(map[string]interface{})
+	}
+	named.RequestContext[policy_engine.CanonicalConditionKey(key)] = value
 	return &named
 }
 
@@ -856,6 +870,9 @@ func (e *PolicyEngine) excludedByNotPrincipal(statement *Statement, evalCtx *Eva
 		}
 		if principalType == "AWS" && allow {
 			callers = slices.Concat(callers, evalCtx.SessionOwners)
+			if evalCtx.Principal == policy_engine.AnonymousPrincipal {
+				callers = append(callers, policy_engine.AnonymousArn)
+			}
 		}
 		names := conditionStrings(value)
 		if allow && hasUnresolvedVariable(names, evalCtx) {
@@ -1068,6 +1085,23 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 			return false
 		}
 		for key, value := range conditionBlock {
+			if evalCtx.Principal == policy_engine.AnonymousPrincipal {
+				satisfied, known := policy_engine.SatisfiedByAnonymous(conditionType, key, effect == "Deny", func(name string) bool {
+					named := evalCtx
+					if name != "" {
+						named = evalCtx.withValue(key, name)
+					}
+					return e.evaluateConditionBlock(conditionType, map[string]interface{}{key: value}, named)
+				})
+				if known {
+					if !satisfied {
+						return false
+					}
+					conditionBlock = maps.Clone(conditionBlock)
+					delete(conditionBlock, key)
+					continue
+				}
+			}
 			if policy_engine.CanonicalConditionKey(key) != policy_engine.CopySourceKey || strings.Contains(conditionType, "Null") {
 				continue
 			}
