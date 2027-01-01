@@ -5,6 +5,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
@@ -107,4 +108,24 @@ func TestInlinePoliciesOfAGroupReachTheS3Servers(t *testing.T) {
 	servers.mu.Lock()
 	defer servers.mu.Unlock()
 	assert.Equal(t, []string{"ops:", "ops: read", "ops:", "ops: write", "ops is gone"}, servers.told)
+}
+
+// The IAM API changes the inline policies of a group with its lock held and without a deadline.
+func TestInlinePoliciesOfAGroupAreKeptWithoutAMaster(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+		defer cancel()
+		upstream := &memory.MemoryStore{}
+		require.NoError(t, upstream.Initialize(nil, ""))
+		require.NoError(t, upstream.CreateGroup(ctx, &iam_pb.Group{Name: "ops"}))
+		store := credential.NewPropagatingCredentialStore(upstream, &wdclient.MasterClient{}, nil)
+
+		start := time.Now()
+		require.NoError(t, store.PutGroupInlinePolicy(ctx, "ops", "read", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+		names, err := upstream.ListGroupInlinePolicies(ctx, "ops")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"read"}, names)
+		require.NoError(t, store.DeleteGroupInlinePolicy(ctx, "ops", "read"))
+		assert.LessOrEqual(t, time.Since(start), 2*time.Minute)
+	})
 }
