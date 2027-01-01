@@ -894,7 +894,8 @@ func extractV4AuthInfoFromQuery(r *http.Request) (*v4AuthInfo, s3err.ErrorCode) 
 	// Parse date
 	dateStr := query.Get("X-Amz-Date")
 	t, err := time.Parse(iso8601Format, dateStr)
-	if err != nil {
+	// Parse also takes a fraction of a second, of any length.
+	if err != nil || len(dateStr) != len(iso8601Format) {
 		return nil, s3err.ErrMalformedDate
 	}
 

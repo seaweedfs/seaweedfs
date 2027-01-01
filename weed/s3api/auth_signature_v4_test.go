@@ -128,6 +128,30 @@ func TestExtractV4AuthInfoFromQueryRejectsEmptySignedHeaderNames(t *testing.T) {
 	}
 }
 
+// A policy reads the date again, and its text only up to a limit.
+func TestPresignedDateHasNoFraction(t *testing.T) {
+	now := time.Now().UTC()
+	date := strings.TrimSuffix(now.Format(iso8601Format), "Z")
+	for date, want := range map[string]s3err.ErrorCode{
+		date + "Z":   s3err.ErrNone,
+		date + ".0Z": s3err.ErrMalformedDate,
+		date + "." + strings.Repeat("0", 300) + "Z": s3err.ErrMalformedDate,
+	} {
+		query := url.Values{
+			"X-Amz-Algorithm":     {signV4Algorithm},
+			"X-Amz-Credential":    {"AKIAIOSFODNN7EXAMPLE/" + now.Format(yyyymmdd) + "/us-east-1/s3/aws4_request"},
+			"X-Amz-Date":          {date},
+			"X-Amz-Expires":       {"60"},
+			"X-Amz-Signature":     {"dummy"},
+			"X-Amz-SignedHeaders": {"host"},
+		}
+		_, errCode := extractV4AuthInfoFromQuery(httptest.NewRequest(http.MethodGet, "/bucket/object?"+query.Encode(), nil))
+		if errCode != want {
+			t.Errorf("date of %d characters: %v, want %v", len(date), errCode, want)
+		}
+	}
+}
+
 func TestGetCanonicalQueryString(t *testing.T) {
 	tests := []struct {
 		name        string
