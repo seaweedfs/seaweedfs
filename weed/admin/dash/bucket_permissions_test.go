@@ -68,6 +68,28 @@ func TestPermissionsOfADeletedBucket(t *testing.T) {
 	require.Equal(t, []string{"Read:other"}, actions())
 }
 
+// Table buckets stay in /buckets when the filer has another folder for S3
+// buckets. Only a table bucket is in use there.
+func TestPermissionsOfATableBucketBesideAnotherFolder(t *testing.T) {
+	ctx := context.Background()
+	entry := &filer_pb.Entry{Name: "lake", IsDirectory: true, Extended: map[string][]byte{s3tables.ExtendedKeyTableBucket: []byte("true")}}
+	s := newBucketTestAdmin(t, &bucketTestFiler{buckets: "/objects", entries: map[string]*filer_pb.Entry{"/buckets/lake": entry}})
+	s.credentialManager = newAdminServerWithMemoryStore(t).credentialManager
+	require.NoError(t, s.credentialManager.CreateUser(ctx, &iam_pb.Identity{Name: "lake-reader", Actions: []string{"s3tables:*:lake", "Read:other"}}))
+	t.Cleanup(func() { s.credentialManager.DeleteUser(ctx, "lake-reader") })
+	actionsAfterRemoval := func(want error) []string {
+		_, err := s.RemoveDeletedBucketFromUsers(ctx, "lake")
+		require.ErrorIs(t, err, want)
+		user, err := s.credentialManager.GetUser(ctx, "lake-reader")
+		require.NoError(t, err)
+		return user.Actions
+	}
+
+	require.Equal(t, []string{"s3tables:*:lake", "Read:other"}, actionsAfterRemoval(errBucketInUse))
+	entry.Extended = nil
+	require.Equal(t, []string{"Read:other"}, actionsAfterRemoval(nil))
+}
+
 // The users are named too when a table bucket or a vector bucket is deleted.
 func TestUsersOfADeletedTableBucket(t *testing.T) {
 	ctx := context.Background()
