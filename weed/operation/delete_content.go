@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 
@@ -37,8 +38,10 @@ func DeleteFileIds(masterFn GetMasterFn, usePublicUrl bool, grpcDialOption grpc.
 		results, err = LookupVolumeIds(masterFn, grpcDialOption, vids)
 		if err == nil && usePublicUrl {
 			for _, result := range results {
-				for _, loc := range result.Locations {
-					loc.Url = loc.PublicUrl
+				// the volume id cache keeps the locations as they are
+				result.Locations = slices.Clone(result.Locations)
+				for i := range result.Locations {
+					result.Locations[i].Url = result.Locations[i].PublicUrl
 				}
 			}
 		}
