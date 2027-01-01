@@ -18,6 +18,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/oidc"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
+	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -416,4 +418,78 @@ func TestAssumeRoleWithWebIdentityOverHTTP(t *testing.T) {
 			assert.NotEqual(t, http.StatusOK, rec.Code, "a forged token must not mint a session")
 		})
 	}
+
+	// A refusal does not tell whether there is a role, or whom it trusts.
+	t.Run("the roles of a refusal look alike", func(t *testing.T) {
+		const second = "222222222222"
+		scoped := oidc.NewOIDCProvider("second-oidc")
+		require.NoError(t, scoped.Initialize(&oidc.OIDCConfig{
+			Issuer: idp.URL, ClientID: "second-client", JWKSUri: idp.URL + "/jwks",
+			RoleMapping: &providers.RoleMapping{Rules: []providers.MappingRule{{Claim: "groups", Value: "admins", Role: "arn:aws:iam::role/MappedRole"}}},
+		}))
+		manager.GetSTSService().SetIAMManagedOIDCProviders(map[string][]sts.ScopedOIDCProvider{idp.URL: {{AccountID: second, Provider: scoped}}})
+		defer manager.GetSTSService().SetIAMManagedOIDCProviders(nil)
+		for _, name := range []string{"SecondRole", "MappedRole"} {
+			require.NoError(t, manager.CreateRole(ctx, "", name, &integration.RoleDefinition{
+				RoleArn: "arn:aws:iam::" + second + ":role/" + name, TrustPolicy: trustPolicy(idp.URL),
+			}))
+		}
+
+		ask := func(role, token string) (int, STSErrorResponse) {
+			form := url.Values{
+				"Action": {"AssumeRoleWithWebIdentity"}, "RoleSessionName": {"web-session"},
+				"RoleArn": {"arn:aws:iam::" + defaultAccountID + ":role/" + role}, "WebIdentityToken": {token},
+			}
+			rec := httptest.NewRecorder()
+			handlers.HandleSTSRequest(rec, httptest.NewRequest(http.MethodPost, "http://sts.seaweedfs.test/?"+form.Encode(), nil))
+			var resp STSErrorResponse
+			if rec.Code != http.StatusOK {
+				require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+			}
+			return rec.Code, resp
+		}
+		otherKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		require.NoError(t, err)
+		sign := func(signer *rsa.PrivateKey, issuer, audience string, expires time.Duration) string {
+			token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+				"iss": issuer, "sub": "user", "aud": audience, "exp": time.Now().Add(expires).Unix(), "iat": time.Now().Add(-2 * time.Hour).Unix(),
+			})
+			token.Header["kid"] = "web-identity-test-key"
+			signed, err := token.SignedString(signer)
+			require.NoError(t, err)
+			return signed
+		}
+		roles := []string{"WebIdentityRole", "WebIdentityDeniedRole", "SecondRole", "MappedRole"}
+
+		for name, token := range map[string]string{
+			"not a token":                       "token",
+			"unknown issuer":                    sign(otherKey, "https://unknown.example", "test-client", time.Hour),
+			"other key":                         sign(otherKey, idp.URL, "test-client", time.Hour),
+			"other key, for the second account": sign(otherKey, idp.URL, "second-client", time.Hour),
+			"other audience":                    sign(key, idp.URL, "third-client", time.Hour),
+			"expired":                           sign(key, idp.URL, "test-client", -time.Hour),
+			"expired, for the second account":   sign(key, idp.URL, "second-client", -time.Hour),
+		} {
+			wantCode, want := ask("MissingRole", token)
+			require.NotEqual(t, http.StatusOK, wantCode, name)
+			for _, role := range roles {
+				code, got := ask(role, token)
+				assert.Equal(t, wantCode, code, "%s, %s", name, role)
+				assert.Equal(t, want.Error, got.Error, "%s, %s", name, role)
+			}
+		}
+
+		for audience, granted := range map[string]string{"test-client": "WebIdentityRole", "second-client": "SecondRole"} {
+			for _, role := range append(roles, "MissingRole") {
+				code, got := ask(role, sign(key, idp.URL, audience, time.Hour))
+				if role == granted {
+					assert.Equal(t, http.StatusOK, code, "%s, %s: %v", audience, role, got.Error)
+					continue
+				}
+				assert.Equal(t, http.StatusForbidden, code, "%s, %s", audience, role)
+				assert.Equal(t, "AccessDenied", got.Error.Code)
+				assert.Equal(t, "Not authorized to perform sts:AssumeRoleWithWebIdentity", got.Error.Message, "%s, %s", audience, role)
+			}
+		}
+	})
 }

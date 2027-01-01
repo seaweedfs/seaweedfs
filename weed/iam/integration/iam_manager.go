@@ -1596,6 +1596,19 @@ func (m *IAMManager) AssumeRoleWithWebIdentity(ctx context.Context, request *sts
 		return m.stsService.AssumeRoleWithWebIdentity(ctx, request)
 	}
 
+	// Before the role is looked up: what an unverified caller is told does not
+	// depend on it. STS validates the token again with the provider for its account.
+	if err := m.stsService.CheckWebIdentityToken(ctx, request.WebIdentityToken); err != nil {
+		return nil, fmt.Errorf("failed to validate web identity token: %w", err)
+	}
+	response, err := m.assumeRoleWithVerifiedToken(ctx, request)
+	if err != nil && !errors.Is(err, sts.ErrTypedRoleAssumptionDenied) {
+		err = fmt.Errorf("%w: %w", sts.ErrTypedRoleAssumptionDenied, err)
+	}
+	return response, err
+}
+
+func (m *IAMManager) assumeRoleWithVerifiedToken(ctx context.Context, request *sts.AssumeRoleWithWebIdentityRequest) (*sts.AssumeRoleResponse, error) {
 	roleDef, err := m.requestedRole(ctx, request.RoleArn)
 	if err != nil {
 		return nil, fmt.Errorf("role not found: %s", utils.ExtractRoleNameFromArn(request.RoleArn))

@@ -223,11 +223,18 @@ func TestWebIdentityProviderIsThatOfTheStoredRole(t *testing.T) {
 	}
 
 	// A role in another account is like one that does not exist.
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"iss": shared, "sub": "user", "aud": "app-1", "exp": time.Now().Add(time.Hour).Unix(),
+	})
+	token.Header["kid"] = "scope-key"
+	signed, err := token.SignedString(key)
+	require.NoError(t, err)
 	for _, role := range []string{"other", "missing"} {
 		_, err := managers[first].AssumeRoleWithWebIdentity(ctx, &sts.AssumeRoleWithWebIdentityRequest{
-			RoleArn: "arn:aws:iam::" + first + ":role/" + role, WebIdentityToken: "token", RoleSessionName: "scope-check",
+			RoleArn: "arn:aws:iam::" + first + ":role/" + role, WebIdentityToken: signed, RoleSessionName: "scope-check",
 		})
-		assert.EqualError(t, err, "role not found: "+role)
+		assert.ErrorIs(t, err, sts.ErrTypedRoleAssumptionDenied)
+		assert.ErrorContains(t, err, "role not found: "+role)
 	}
 }
 
