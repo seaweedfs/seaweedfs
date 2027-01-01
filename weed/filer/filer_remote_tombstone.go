@@ -192,7 +192,7 @@ func (t *remoteDeletionTombstones) upsert(path string, isDir bool, commitTsNs, s
 		m = t.dirs
 	}
 	if cur, ok := m[path]; ok {
-		if commitTsNs < cur.commitTsNs {
+		if commitTsNs < cur.commitTsNs || !fromEvent && commitTsNs == cur.commitTsNs {
 			return
 		}
 		m[path] = remoteDeletionTombstone{commitTsNs: commitTsNs, streamTsNs: streamTsNs}
