@@ -2,6 +2,7 @@ package credential
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -140,7 +141,8 @@ func (cm *CredentialManager) GetStaticUsernames() []string {
 // in any static identities so that listing operations show all users.
 func (cm *CredentialManager) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiConfiguration, error) {
 	config, err := cm.Store.LoadConfiguration(ctx)
-	if err != nil {
+	var unreadable *UnreadableIdentitiesError
+	if err != nil && !errors.As(err, &unreadable) {
 		return config, err
 	}
 	// Merge static identities that are not already in the dynamic config
@@ -158,7 +160,7 @@ func (cm *CredentialManager) LoadConfiguration(ctx context.Context) (*iam_pb.S3A
 			}
 		}
 	}
-	return config, nil
+	return config, err
 }
 
 // SaveConfiguration saves the S3 API configuration.
@@ -208,6 +210,13 @@ func (cm *CredentialManager) UpdateUser(ctx context.Context, username string, id
 		}
 	}
 	return cm.Store.UpdateUser(ctx, username, identity)
+}
+
+// ChangeUser saves what change makes of a user as it is stored. Unlike UpdateUser it does not
+// undo what another server has changed since the caller read the user. change may run more than
+// once, and must not rename the user.
+func (cm *CredentialManager) ChangeUser(ctx context.Context, username string, change func(identity *iam_pb.Identity) error) error {
+	return changeUser(ctx, cm.Store, username, change)
 }
 
 // DeleteUser removes a user
@@ -289,14 +298,21 @@ func (cm *CredentialManager) UpdatePolicy(ctx context.Context, name string, docu
 // would keep without its Condition or Deny, so a caller can refuse it before
 // writing anything.
 func (cm *CredentialManager) CheckInlinePolicy(document policy_engine.PolicyDocument) error {
+	if cm.KeepsInlinePolicies() {
+		return nil
+	}
+	return unkeptPolicyError(document)
+}
+
+// KeepsInlinePolicies reports whether the store keeps the documents of inline
+// policies. Without them, the actions of the identity are all there is of a policy.
+func (cm *CredentialManager) KeepsInlinePolicies() bool {
 	store := cm.Store
 	if propagating, ok := store.(*PropagatingCredentialStore); ok {
 		store = propagating.CredentialStore
 	}
-	if _, ok := store.(InlinePolicyStore); ok {
-		return nil
-	}
-	return unkeptPolicyError(document)
+	_, ok := store.(InlinePolicyStore)
+	return ok
 }
 
 // PutUserInlinePolicy stores a per-user inline policy document.
@@ -514,4 +530,9 @@ func (cm *CredentialManager) ListGroups(ctx context.Context) ([]string, error) {
 
 func (cm *CredentialManager) UpdateGroup(ctx context.Context, group *iam_pb.Group) error {
 	return cm.Store.UpdateGroup(ctx, group)
+}
+
+// ChangeGroup is to UpdateGroup what ChangeUser is to UpdateUser.
+func (cm *CredentialManager) ChangeGroup(ctx context.Context, groupName string, change func(group *iam_pb.Group) error) error {
+	return changeGroup(ctx, cm.Store, groupName, change)
 }

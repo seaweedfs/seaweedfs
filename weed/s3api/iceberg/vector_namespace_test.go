@@ -68,7 +68,7 @@ func TestVectorIndexIsReadOnlyOverIceberg(t *testing.T) {
 		t.Errorf("vended prefix %q read-only %v, want vector/idx read-only", vendor.gotPrefix, vendor.gotReadOnly)
 	}
 
-	reqErr := s.authorizeCommit(t.Context(), arn, []string{s3tables.VectorIndexNamespace}, "idx", s3tables.DefaultAccountID)
+	reqErr := s.authorizeCommit(t.Context(), arn, []string{s3tables.VectorIndexNamespace}, "idx", "s3://vec/vector/idx", s3tables.DefaultAccountID)
 	if reqErr == nil || reqErr.status != http.StatusForbidden {
 		t.Errorf("commit authorization = %+v, want 403", reqErr)
 	}

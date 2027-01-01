@@ -51,6 +51,8 @@ func TestBoundLiteralTypes(t *testing.T) {
 		{"fixed[4]", parquet.FixedLenByteArrayValue([]byte{1, 2, 3, 4}), parquet.FixedLenByteArrayType(4), iceberg.MustFixedTypeOf(4), false,
 			iceberg.FixedLiteral([]byte{1, 2, 3, 4})},
 		{"fixed of another length: none", parquet.FixedLenByteArrayValue([]byte{1, 2, 3}), parquet.FixedLenByteArrayType(3), iceberg.MustFixedTypeOf(4), false, nil},
+		{"string from INT64: none", parquet.Int64Value(7), parquet.Int64Type, iceberg.PrimitiveTypes.String, false, nil},
+		{"binary from INT64: none", parquet.Int64Value(7), parquet.Int64Type, iceberg.PrimitiveTypes.Binary, false, nil},
 		{"double from FLOAT", parquet.FloatValue(1.5), parquet.FloatType, iceberg.PrimitiveTypes.Float64, false, iceberg.Float64Literal(1.5)},
 	}
 	for _, c := range cases {

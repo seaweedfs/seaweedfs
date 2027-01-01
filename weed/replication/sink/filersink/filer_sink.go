@@ -87,8 +87,8 @@ type FilerSink struct {
 	// missingNeedles so the short confirmed grace starts at the first confirmed
 	// answer instead of inheriting the age of an earlier ambiguous 404.
 	confirmedMissingNeedles sync.Map // source file id -> time.Time first confirmed missing
-	// targetCipher is the target filer's -encryptVolumeData, nil until it answered
-	targetCipher atomic.Pointer[bool]
+	// targetConfig is the target filer's configuration, nil until it answered
+	targetConfig atomic.Pointer[filer_pb.GetFilerConfigurationResponse]
 	linkLocks    *util.LockTable[string] // by source link id
 	twoWay       bool                    // another sync runs back from the target
 	// disableErrorRetry returns a lasting chunk error to a caller that logs it and moves on
@@ -157,22 +157,23 @@ func (fs *FilerSink) TargetDigest() (digest string, err error) {
 // targetEncrypts reports whether what is uploaded for the target filer must be
 // encrypted, as that filer does with what it writes itself.
 func (fs *FilerSink) targetEncrypts() (bool, error) {
-	if known := fs.targetCipher.Load(); known != nil {
-		return *known, nil
+	config, err := fs.targetConfiguration()
+	return config.GetCipher(), err
+}
+
+func (fs *FilerSink) targetConfiguration() (config *filer_pb.GetFilerConfigurationResponse, err error) {
+	if known := fs.targetConfig.Load(); known != nil {
+		return known, nil
 	}
-	var cipher bool
-	if err := fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
-		if err != nil {
-			return err
-		}
-		cipher = resp.Cipher
-		return nil
-	}); err != nil {
-		return false, fmt.Errorf("read target filer configuration: %w", err)
+	err = fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+		config, err = client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read target filer configuration: %w", err)
 	}
-	fs.targetCipher.Store(&cipher)
-	return cipher, nil
+	fs.targetConfig.Store(config)
+	return config, nil
 }
 
 // SetUploader sets a custom uploader for this sink, used when the target
@@ -265,39 +266,6 @@ func (fs *FilerSink) ActiveTransfers() []ChunkTransferSnapshot {
 	return transfers
 }
 
-func (fs *FilerSink) DeleteEntry(key string, isDirectory, deleteIncludeChunks bool, signatures []int32) error {
-	return fs.deleteEntry(key, deleteIncludeChunks, false, signatures)
-}
-
-func (fs *FilerSink) DeleteEntryKeepingRemoteObject(key string, isDirectory, deleteIncludeChunks bool, signatures []int32) error {
-	return fs.deleteEntry(key, deleteIncludeChunks, true, signatures)
-}
-
-func (fs *FilerSink) deleteEntry(key string, deleteIncludeChunks, keepRemoteObject bool, signatures []int32) error {
-
-	dir, name := util.FullPath(key).DirAndName()
-
-	glog.V(4).Infof("delete entry: %v", key)
-	err := fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		_, err := filer_pb.DoRemoveRequest(context.Background(), client, &filer_pb.DeleteEntryRequest{
-			Directory:            dir,
-			Name:                 name,
-			IsDeleteData:         deleteIncludeChunks,
-			IsRecursive:          true,
-			IgnoreRecursiveError: true,
-			IsFromOtherCluster:   true,
-			Signatures:           signatures,
-			KeepRemoteObject:     keepRemoteObject,
-		})
-		return err
-	})
-	if err != nil {
-		glog.V(0).Infof("delete entry %s: %v", key, err)
-		return fmt.Errorf("delete entry %s: %w", key, err)
-	}
-	return nil
-}
-
 var _ sink.EntryMover = (*FilerSink)(nil)
 
 // MoveEntry relocates oldKey to newKey on the target filer via AtomicRenameEntry:
@@ -316,6 +284,18 @@ func (fs *FilerSink) MoveEntry(oldKey, newKey string, oldEntry, newEntry *filer_
 	oldDir, oldName := util.FullPath(oldKey).DirAndName()
 	newDir, newName := util.FullPath(newKey).DirAndName()
 
+	kept, err := fs.keepsMoveTarget(newKey, newEntry, false)
+	if err != nil {
+		return fmt.Errorf("move %s => %s: %w", oldKey, newKey, err)
+	}
+	if kept {
+		if len(newEntry.HardLinkId) > 0 {
+			// leaves newKey alone too, and brings the file's other names up to date
+			return fs.CreateEntry(newKey, newEntry, signatures)
+		}
+		return nil
+	}
+
 	// The rename relocates whatever version the destination holds, which can
 	// predate the event's snapshot — e.g. a queued update skipped after the
 	// source already moved to the new name. Reconcile content the same way an
@@ -323,12 +303,17 @@ func (fs *FilerSink) MoveEntry(oldKey, newKey string, oldEntry, newEntry *filer_
 	// retry falls back to creating the new one, which keeps an entry already
 	// there if its mtime is newer.
 	if oldEntry != nil {
-		if found, err := fs.updateEntry(oldKey, oldDir, newKey, oldEntry, newEntry, true, signatures); found && err != nil {
+		found, err := fs.updateEntry(oldKey, oldDir, newKey, oldEntry, newEntry, true, signatures)
+		if errors.Is(err, errKeepsOwn) {
+			glog.Warningf("move %s => %s: the old path is not what the source moved, creating %s", oldKey, newKey, newKey)
+			return fs.CreateEntry(newKey, newEntry, signatures)
+		}
+		if found && err != nil {
 			return err
 		}
 	}
 
-	err := fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	err = fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		_, err := client.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
 			OldDirectory: oldDir,
 			OldName:      oldName,
@@ -344,6 +329,9 @@ func (fs *FilerSink) MoveEntry(oldKey, newKey string, oldEntry, newEntry *filer_
 	if missing, lookupErr := fs.entryMissing(oldKey); lookupErr == nil && missing {
 		glog.V(2).Infof("move %s => %s: old path gone, creating %s", oldKey, newKey, newKey)
 		return fs.CreateEntry(newKey, newEntry, signatures)
+	}
+	if kept, lookupErr := fs.keepsMoveTarget(newKey, newEntry, true); lookupErr == nil && kept {
+		return nil
 	}
 	return fmt.Errorf("move %s => %s: %w", oldKey, newKey, err)
 }
@@ -417,6 +405,13 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 		isNewerFile := false
 		if resp, err := filer_pb.LookupEntry(context.Background(), client, lookupRequest); err == nil {
 			existing = resp.Entry
+			if !checkSourceVersion && existing.IsDirectory && !entry.IsDirectory {
+				if existing.IsDirectoryKeyObject() && !existing.IsPrefixObject() {
+					glog.Warningf("skip %s: the folder object %s/ is at its path", key, key)
+					return nil
+				}
+				entry = onFolder(entry, existing)
+			}
 			// The destination may already hold this content, with metadata the
 			// source changed in place since: an object lock, tags, a version
 			// pointer, or a chunk stored again under a new file id. Bring the
@@ -545,11 +540,35 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 			}
 			nameReused = true
 		}
-		if nameReused && !fs.sameLink(existing, entry) && len(fs.targetLinkId(entry.HardLinkId)) > 0 {
-			return fs.writeLinkedFile(client, key, entry, signatures, func(linked *filer_pb.Entry) bool { return satisfied(linked, entry) })
+		kept := otherKind(existing, entry)
+		if checkSourceVersion && !kept {
+			var err error
+			if kept, err = fs.keepsOwn(client, key, existing, entry); err != nil {
+				return err
+			}
+		}
+		if (nameReused || kept) && !fs.sameLink(existing, entry) && len(fs.targetLinkId(entry.HardLinkId)) > 0 {
+			return fs.writeLinkedFile(client, key, nil, entry, signatures, func(linked *filer_pb.Entry) bool { return satisfied(linked, entry) })
+		}
+		if kept {
+			glog.Errorf("skip %s, it is not synced: the target keeps what it has there", key)
+			return nil
 		}
 		return fs.writeEntry(client, key, existing, entry, signatures, satisfied)
 	})
+}
+
+// onFolder returns the object entry as the filer stores it on a folder that other
+// keys are in: the folder keeps its mode and owner, and is no name of a linked file.
+func onFolder(entry, folder *filer_pb.Entry) *filer_pb.Entry {
+	entry = proto.Clone(entry).(*filer_pb.Entry)
+	entry.MarkPrefixObject()
+	entry.HardLinkId, entry.HardLinkCounter = nil, 0
+	if to, from := entry.Attributes, folder.Attributes; to != nil && from != nil {
+		to.FileMode, to.Uid, to.Gid, to.UserName, to.GroupName = from.FileMode, from.Uid, from.Gid, from.UserName, from.GroupName
+		to.TtlSec = 0
+	}
+	return entry
 }
 
 // writeEntry stores entry at key, which holds existing now. satisfied tells that
@@ -566,8 +585,13 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 			linkId = nil
 		} else if err != nil {
 			return err
-		} else if linked != nil && satisfied(linked, entry) {
-			return nil
+		} else if linked != nil {
+			if satisfied(linked, entry) {
+				return nil
+			}
+			if kept, err := fs.keepsLinked(client, key, linked, nil, entry); kept || err != nil {
+				return err
+			}
 		}
 		existing, isTaken = linked, isTaken || linked != nil
 	} else {
@@ -630,7 +654,11 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 }
 
 func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {
-	return fs.updateEntry(key, newParentPath, "", oldEntry, newEntry, deleteIncludeChunks, signatures)
+	foundExistingEntry, err = fs.updateEntry(key, newParentPath, "", oldEntry, newEntry, deleteIncludeChunks, signatures)
+	if errors.Is(err, errKeepsOwn) {
+		return true, fs.CreateEntry(key, newEntry, signatures)
+	}
+	return foundExistingEntry, err
 }
 
 // updateEntry updates the entry at key, writing it into parentPath. movingTo is
@@ -672,6 +700,20 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 	}
 
 	glog.V(4).Infof("entry %s: old %q new %q existing %q", key, oldEntry.GetName(), newEntry.GetName(), existingEntry.GetName())
+
+	// A file that becomes a folder is updated once the filer has made it one.
+	if !otherKind(oldEntry, newEntry) && (otherKind(existingEntry, oldEntry) || !sameWrite(existingEntry, oldEntry)) {
+		var kept bool
+		if err = fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+			kept, err = fs.keepsOwn(client, key, existingEntry, newEntry)
+			return err
+		}); err != nil {
+			return true, err
+		}
+		if kept {
+			return true, errKeepsOwn
+		}
+	}
 
 	// the supersession checks below must look up where the incoming entry lives
 	// now, which for a rename is the new path, not the old key.
@@ -765,7 +807,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 					nameReused = nameReused || linked != nil || bytes.Equal(oldEntry.GetHardLinkId(), newEntry.HardLinkId)
 				}
 				if nameReused {
-					return fs.writeLinkedFile(client, targetKey, newEntry, signatures, func(linked *filer_pb.Entry) bool {
+					return fs.writeLinkedFile(client, targetKey, oldEntry, newEntry, signatures, func(linked *filer_pb.Entry) bool {
 						return stale(linked) || destinationHoldsContent(linked, newEntry)
 					})
 				}
@@ -798,6 +840,13 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			}
 			if linkedAction == updateSkip && (!isLive || movingTo != "") && !unlinked || destinationHoldsContent(linked, newEntry) {
 				return true, nil
+			}
+			var kept bool
+			if err = fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+				kept, err = fs.keepsLinked(client, targetKey, linked, oldEntry, newEntry)
+				return err
+			}); kept || err != nil {
+				return true, err
 			}
 			action = updateRepair
 			if linkedAction == updateNormal && stale(linked) {

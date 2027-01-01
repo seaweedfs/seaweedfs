@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -259,6 +260,21 @@ func TestCacheRemoteObjectKeepsAnEntryThatIsMoreThanAViewOfTheObject(t *testing.
 			require.True(t, proto.Equal(want, store.entries[string(entry.FullPath)].ToProtoEntry()))
 		})
 	}
+}
+
+func TestCacheRemoteObjectDoesNotFollowAVersion(t *testing.T) {
+	fs, store, entry := newReplacedObjectServer(t, &replaceableObject{content: "a version of it", version: 2}, &readingVolume{})
+	folder := newFileEntry(string(entry.FullPath)+s3_constants.VersionsFolder, 1)
+	folder.Mode |= os.ModeDir
+	store.entries[string(folder.FullPath)] = folder
+	const versionId = "6761c63812bd9b64704acf08a3ba5800"
+	version := newFileEntry(string(folder.FullPath)+"/v_"+versionId, 2)
+	version.Extended = map[string][]byte{s3_constants.ExtVersionIdKey: []byte(versionId)}
+	store.entries[string(version.FullPath)] = version
+
+	_, err := cacheObject(fs)
+	require.Equal(t, codes.NotFound, status.Code(err), "err: %v", err)
+	require.Same(t, entry, store.entries[string(entry.FullPath)])
 }
 
 func TestCacheRemoteObjectKeepsALocalWriteMadeMeanwhile(t *testing.T) {

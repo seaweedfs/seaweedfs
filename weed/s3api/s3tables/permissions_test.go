@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -471,6 +472,45 @@ func TestCheckPermissionLegacyPolicyPrincipalShapes(t *testing.T) {
 	}
 }
 
+func TestMatchCallerNestedPrincipal(t *testing.T) {
+	const issuer = "https://sts.example"
+	const role = "arn:aws:iam::123456789012:role/reader"
+	scoped := sts.ComputeParentUser("alice-sub", issuer)
+	ctx := &PolicyContext{TrustedIssuers: []string{issuer}, CallerArns: []string{role}}
+	nest := func(leaf interface{}) interface{} {
+		for i := 0; i < 20000; i++ {
+			leaf = map[string]interface{}{"AWS": leaf}
+		}
+		return leaf
+	}
+
+	start := time.Now()
+	for _, tc := range []struct {
+		leaf      interface{}
+		principal string
+		forDeny   bool
+		want      bool
+	}{
+		{"nobody", "bob", false, false},
+		{"nobody", "bob", true, false},
+		{"bob", "bob", false, true},
+		{role, "bob", false, true},
+		{[]interface{}{"nobody", role}, "bob", false, true},
+		{[]interface{}{"nobody", "alice-sub"}, scoped, false, true},
+		{"arn:aws:iam::123456789012:user/bob", "bob", false, false},
+		{"arn:aws:iam::123456789012:user/bob", "bob", true, true},
+		{map[string]interface{}{"Service": "*"}, "bob", true, false},
+		{nil, "bob", true, false},
+	} {
+		if got := matchCaller(nest(tc.leaf), tc.principal, ctx, tc.forDeny); got != tc.want {
+			t.Errorf("leaf %v, principal %q, forDeny %v: got %v, want %v", tc.leaf, tc.principal, tc.forDeny, got, tc.want)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("matching took %v, every level walks the ones below it again", elapsed)
+	}
+}
+
 func TestValidatePolicyDocument(t *testing.T) {
 	valid := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3tables:GetTable","Resource":"*"}]}`
 	if err := validatePolicyDocument(valid); err != nil {
@@ -478,6 +518,13 @@ func TestValidatePolicyDocument(t *testing.T) {
 	}
 	if err := validatePolicyDocument("not-json"); err == nil {
 		t.Fatal("malformed policy should be rejected")
+	}
+	atLimit := valid + strings.Repeat(" ", policy_engine.MaxBucketPolicySize-len(valid))
+	if err := validatePolicyDocument(atLimit); err != nil {
+		t.Fatalf("policy at the size limit rejected: %v", err)
+	}
+	if err := validatePolicyDocument(atLimit + " "); err == nil {
+		t.Fatal("policy over the size limit should be rejected")
 	}
 	dead := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3vectors:PutVectors","Resource":"*"}]}`
 	if err := validatePolicyDocument(dead); err == nil {
@@ -527,6 +574,10 @@ func TestValidatePolicyDocument(t *testing.T) {
 		{`{"StringEquals":null}`, []string{"StringEquals", "at least one key"}},
 		{`{"StringEquals":{}}`, []string{"StringEquals", "at least one key"}},
 		{`{"StringEqualsBogus":{"aws:ResourceTag/env":"prod"}}`, []string{`"StringEqualsBogus"`, "not supported"}},
+		{`{"StringEqualsIfExists":{"s3tables:namespace":"default"}}`, nil},
+		{`{"ForAnyValue:StringLikeIfExists":{"aws:TagKeys":"team*"}}`, nil},
+		{`{"NullIfExists":{"s3tables:namespace":"true"}}`, []string{`"NullIfExists"`, "not supported"}},
+		{`{"NumericLessThanIfExists":{"aws:RequestTag/priority":"low"}}`, []string{"NumericLessThanIfExists", `"aws:RequestTag/priority"`}},
 		{`{"NumericLessThan":{"aws:RequestTag/priority":"10"}}`, nil},
 		{`{"DateLessThan":{"aws:ResourceTag/created":"2026-01-01T00:00:00Z"}}`, nil},
 		{`{"Bool":{"aws:ResourceTag/is_public":"TRUE"}}`, nil},
@@ -975,6 +1026,18 @@ func TestServiceWildcardScopesToOwnService(t *testing.T) {
 	global := &PolicyContext{IdentityActions: []string{"Admin"}}
 	if !CheckPermissionWithContext(vectorOp, "admin", "owner", "", vectorArn, global) {
 		t.Error("the global admin action keeps the bypass on vector operations")
+	}
+}
+
+// The admin UI stores s3tables:*:<bucket> for S3 Tables Admin on selected buckets.
+func TestServiceWildcardOnTableBucket(t *testing.T) {
+	for _, operation := range []string{"DeleteTable", "UpdateTable", "PutTableBucketPolicy"} {
+		for bucket, want := range map[string]bool{"sales": true, "hr": false, "pre-sales": false, "": false} {
+			ctx := &PolicyContext{IdentityActions: []string{"s3tables:*:sales"}, TableBucketName: bucket}
+			if got := CheckPermissionWithContext(operation, "dev", "owner", "", "", ctx); got != want {
+				t.Errorf("%s on bucket %q = %t, want %t", operation, bucket, got, want)
+			}
+		}
 	}
 }
 

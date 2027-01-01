@@ -28,7 +28,7 @@ var _ filer.InodeRowStore = (*LevelDB3Store)(nil)
 func (store *LevelDB3Store) InodeRowBase(path weed_util.FullPath) string {
 	bucketAndObject, found := strings.CutPrefix(string(path), "/buckets/")
 	bucket, _, below := strings.Cut(bucketAndObject, "/")
-	if !found || !below || !isBucketFolder(bucket) {
+	if !found || !below || !store.isBucket(bucket) {
 		return ""
 	}
 	return "/buckets/" + bucket

@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/store_test"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/spf13/viper"
 )
 
 const (
@@ -110,6 +111,33 @@ func TestForeignTable(t *testing.T) {
 	store_test.TestForeignTable(t, store, store.DB)
 }
 
+func TestBucketEvents(t *testing.T) {
+	store_test.TestBucketEvents(t, func(t *testing.T) filer.FilerStore {
+		store := &SqliteStore{}
+		if err := store.initialize(filepath.Join(t.TempDir(), "filer.db"), createTableSql, upsertQuerySql); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(store.Shutdown)
+		return store
+	}, func(store filer.FilerStore, bucket string) bool {
+		var tables int
+		if err := store.(*SqliteStore).DB.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name = ?", bucket).Scan(&tables); err != nil {
+			t.Error(err)
+		}
+		return tables > 0
+	})
+	t.Run("shared", func(t *testing.T) {
+		path, stores := filepath.Join(t.TempDir(), "filer.db"), [2]SqliteStore{}
+		for i := range stores {
+			if err := stores[i].initialize(path, createTableSql, upsertQuerySql); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(stores[i].Shutdown)
+		}
+		store_test.TestBucketEventsOfSharedStore(t, &stores[0], &stores[1])
+	})
+}
+
 // No key-value write begins between a transaction's reads and its first write,
 // which SQLite would then refuse at once.
 func TestTransactionLocksOutKvWrites(t *testing.T) {
@@ -146,5 +174,41 @@ func TestTransactionLocksOutKvWrites(t *testing.T) {
 	}
 	if err := store.KvPut(ctx, []byte("key"), []byte("value")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestInsertKeepsRowOfAnotherDirectory(t *testing.T) {
+	config := viper.New()
+	config.Set("sqlite.dbFile", filepath.Join(t.TempDir(), "filer.db"))
+	store := &SqliteStore{}
+	if err := store.Initialize(config, "sqlite."); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	store_test.TestInsertKeepsRowOfAnotherDirectory(t, store, store.DB, true)
+}
+
+// In an upsert "excluded" is the new row, also when the bucket has that name.
+func TestOverwriteInBucketNamedExcluded(t *testing.T) {
+	config := viper.New()
+	config.Set("sqlite.dbFile", filepath.Join(t.TempDir(), "filer.db"))
+	store := &SqliteStore{}
+	if err := store.Initialize(config, "sqlite."); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	ctx := context.Background()
+	const path = "/buckets/excluded/file"
+	for _, size := range []uint64{1, 2} {
+		if err := store.InsertEntry(ctx, &filer.Entry{FullPath: path, Attr: filer.Attr{Mode: 0644, FileSize: size}}); err != nil {
+			t.Fatal(err)
+		}
+		found, err := store.FindEntry(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if found.FileSize != size {
+			t.Fatalf("found size %d after writing %d", found.FileSize, size)
+		}
 	}
 }

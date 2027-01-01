@@ -30,10 +30,11 @@ import (
 // the two APIs share (e.g. /buckets, /get-table).
 func TestIsS3TablesSignedRequest(t *testing.T) {
 	cases := []struct {
-		name string
-		auth string
-		cred string
-		want bool
+		name  string
+		auth  string
+		cred  string
+		v2Key string
+		want  bool
 	}{
 		{
 			name: "regular S3 auth header",
@@ -79,6 +80,52 @@ func TestIsS3TablesSignedRequest(t *testing.T) {
 			cred: "AKIA/20260101/s3tables/s3/aws4_request",
 			want: false,
 		},
+		{
+			name: "extra header on a presigned S3 request",
+			auth: "Credential=a/b/c/s3tables/d",
+			cred: "AKIA/20260101/us-east-1/s3/aws4_request",
+			want: false,
+		},
+		{
+			name: "extra V4 header on a presigned S3 request",
+			auth: "AWS4-HMAC-SHA256 Credential=AKIA/20260101/us-east-1/s3tables/aws4_request, SignedHeaders=host, Signature=zzz",
+			cred: "AKIA/20260101/us-east-1/s3/aws4_request",
+			want: false,
+		},
+		{
+			name: "extra header on a presigned S3 Tables request",
+			auth: "Credential=a/b/c/s3/d",
+			cred: "AKIA/20260101/us-east-1/s3tables/aws4_request",
+			want: true,
+		},
+		{
+			name:  "extra V4 header on a presigned V2 request",
+			auth:  "AWS4-HMAC-SHA256 Credential=AKIA/20260101/us-east-1/s3tables/aws4_request, SignedHeaders=host, Signature=zzz",
+			v2Key: "AKIA",
+			want:  false,
+		},
+		{
+			name:  "query credential on a presigned V2 request",
+			cred:  "a/b/c/s3tables/d",
+			v2Key: "AKIA",
+			want:  false,
+		},
+		{
+			name: "query credential on a V2 request",
+			auth: "AWS AKIA:zzz",
+			cred: "a/b/c/s3tables/d",
+			want: false,
+		},
+		{
+			name: "header that is not a signature",
+			auth: "Credential=a/b/c/s3tables/d",
+			want: false,
+		},
+		{
+			name: "tab after the algorithm",
+			auth: "AWS4-HMAC-SHA256\tCredential=AKIA/20260101/us-east-1/s3tables/aws4_request, SignedHeaders=host, Signature=zzz",
+			want: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -87,11 +134,14 @@ func TestIsS3TablesSignedRequest(t *testing.T) {
 			if tc.auth != "" {
 				req.Header.Set("Authorization", tc.auth)
 			}
+			q := req.URL.Query()
 			if tc.cred != "" {
-				q := req.URL.Query()
 				q.Set("X-Amz-Credential", tc.cred)
-				req.URL.RawQuery = q.Encode()
 			}
+			if tc.v2Key != "" {
+				q.Set("AWSAccessKeyId", tc.v2Key)
+			}
+			req.URL.RawQuery = q.Encode()
 			if got := isS3TablesSignedRequest(req); got != tc.want {
 				t.Fatalf("isS3TablesSignedRequest=%v, want %v", got, tc.want)
 			}
@@ -120,6 +170,32 @@ func TestRouting_ListObjectsV2OnBucketNamedBuckets(t *testing.T) {
 	}
 	if tmpl, _ := match.Route.GetPathTemplate(); tmpl == "/buckets" {
 		t.Fatalf("GET /buckets?list-type=2 signed for service=s3 matched the S3 Tables ListTableBuckets route (Path=%q); it must fall through to the bucket subrouter", tmpl)
+	}
+}
+
+// A presigned upload stays an upload, whatever Authorization header comes with it.
+func TestRouting_PresignedPutWithExtraAuthorizationHeader(t *testing.T) {
+	router := mux.NewRouter()
+	s3a := setupRoutingTestServer(t)
+	s3a.registerRouter(router)
+
+	const target = "http://localhost/tables/arn:aws:s3tables:us-east-1:000000000000:bucket/lake/sales/orders/policy"
+	for service, want := range map[string]string{"s3": "tables", "s3tables": ""} {
+		req, _ := http.NewRequest(http.MethodPut, target, nil)
+		signer := v4.NewSigner(credentials.NewStaticCredentials(routingTestAccessKey, routingTestSecretKey, ""))
+		if _, err := signer.Presign(req, nil, service, "us-east-1", time.Hour, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		for _, auth := range []string{"", "Credential=a/b/c/s3tables/d", "Credential=a/b/c/s3/d"} {
+			req.Header.Set("Authorization", auth)
+			var match mux.RouteMatch
+			if !router.Match(req, &match) {
+				t.Fatalf("signed for %s, Authorization %q: no route: %v", service, auth, match.MatchErr)
+			}
+			if got := match.Vars["bucket"]; got != want {
+				t.Errorf("signed for %s, Authorization %q: routed to bucket %q, want %q", service, auth, got, want)
+			}
+		}
 	}
 }
 

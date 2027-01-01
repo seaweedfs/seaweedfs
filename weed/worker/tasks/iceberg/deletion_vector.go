@@ -311,7 +311,8 @@ func (s *deletionVectorSet) coversWholeFile(key string, records int64) bool {
 }
 
 // splitDeleteHeavy separates the files compaction rewrites because of their
-// deletes from the rest, and drops the files whose vector cannot be used or
+// deletes from the rest, and drops the files the merge cannot read because they
+// are outside the table's directory, and those whose vector cannot be used or
 // names more rows than the file has.
 // thresholdPercent 0 turns the delete-driven selection off; covered files then
 // only merge in ordinary bins, with their deletes applied.
@@ -323,6 +324,9 @@ func splitDeleteHeavy(entries []iceberg.ManifestEntry, dvs *deletionVectorSet, t
 			return nil, nil, fmt.Errorf("resolve data file %s: %w", entry.DataFile().FilePath(), err)
 		}
 		df := entry.DataFile()
+		if outsideTable(bucketName, dataPath, df.FilePath()) {
+			continue
+		}
 		if dvs != nil && (dvs.unusable[key] || dvs.cardinality[key] > df.Count()) {
 			continue
 		}

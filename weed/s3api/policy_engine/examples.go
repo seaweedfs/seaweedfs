@@ -208,10 +208,17 @@ var ExamplePrefixBasedPolicy = `{
 			"Effect": "Allow",
 			"Principal": "*",
 			"Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
-			"Resource": "arn:aws:s3:::my-bucket/${aws:username}/*",
+			"Resource": "arn:aws:s3:::my-bucket/${aws:username}/*"
+		},
+		{
+			"Sid": "AllowListUserFolder",
+			"Effect": "Allow",
+			"Principal": "*",
+			"Action": "s3:ListBucket",
+			"Resource": "arn:aws:s3:::my-bucket",
 			"Condition": {
-				"StringEquals": {
-					"s3:prefix": "${aws:username}/"
+				"StringLike": {
+					"s3:prefix": "${aws:username}/*"
 				}
 			}
 		}

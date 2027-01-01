@@ -86,6 +86,15 @@ func TestAuthAnswersOversizedBodyWithValidationException(t *testing.T) {
 	}
 }
 
+func TestAuthNamesUnsupportedSignatureVersion(t *testing.T) {
+	s := &Server{authenticator: &fakeAuthenticator{errCode: s3err.ErrSignatureVersionNotSupported}}
+	rec := httptest.NewRecorder()
+	s.Auth(func(http.ResponseWriter, *http.Request) { t.Error("handler ran") })(rec, httptest.NewRequest(http.MethodPost, "/PutVectors", strings.NewReader("{}")))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "AWS4-HMAC-SHA256") {
+		t.Fatalf("status %d, body %s", rec.Code, rec.Body)
+	}
+}
+
 func TestReadJSONRefusesBodyOverTheLimit(t *testing.T) {
 	var req PutVectorsRequest
 	over := httptest.NewRequest(http.MethodPost, "/PutVectors", io.MultiReader(
