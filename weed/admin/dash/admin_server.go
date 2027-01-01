@@ -1251,28 +1251,13 @@ func (s *AdminServer) DeleteS3Bucket(bucketName string) error {
 		return err
 	}
 
-	// Delete the collection first (same as s3.bucket.delete shell command)
-	// This ensures volume data is cleaned up properly
-	// Collection name must be prefixed with filer group if configured
-	collectionName := getCollectionName(filerConfig.FilerGroup, bucketName)
-	err = s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		_, err := client.CollectionDelete(ctx, &master_pb.CollectionDeleteRequest{
-			Name: collectionName,
-		})
-		return err
-	})
-	if err != nil {
-		return fmt.Errorf("failed to delete collection %s: %w", collectionName, err)
-	}
-
-	// Then delete bucket directory recursively from filer
-	// Use same parameters as s3.bucket.delete shell command and S3 API
+	// The filer drops the bucket's collection too, once it has found no locked object.
 	return s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
-		// The collection is already gone, so this only has to drop the metadata.
-		if err := filer_pb.DoRemove(ctx, client, filerConfig.BucketsPath, bucketName, false, true, true, false, nil); err != nil {
+		if _, err := filer_pb.DoRemoveRequest(ctx, client, &filer_pb.DeleteEntryRequest{
+			Directory: filerConfig.BucketsPath, Name: bucketName, IsRecursive: true, IgnoreRecursiveError: true, RefuseObjectLocked: true,
+		}); err != nil {
 			return fmt.Errorf("failed to delete bucket: %w", err)
 		}
-
 		return nil
 	})
 }
