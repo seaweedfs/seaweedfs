@@ -77,13 +77,14 @@ func TestSubmittedPolicyRefusesWhatNeverMatches(t *testing.T) {
 		{`"Action":["s3:GetObject","s3:PutObject"],` + resource, ""},
 		{`"Action":"s3:*","Resource":null,"NotResource":"arn:aws:s3:::b/*"`, ""},
 		{condition + `{"StringNotEqualsIfExists":{"aws:username":"a"},"ForAnyValue:StringLike":{"aws:username":"a*"}}`, ""},
-		{condition + `{"StringLikeIgnoreCase":{"aws:username":"a*"},"StringNotLikeIgnoreCaseIfExists":{"aws:username":"b*"}}`, ""},
+		{condition + `{"StringLikeIgnoreCase":{"aws:username":"a*"},"StringNotLikeIgnoreCase":{"aws:username":"b*"}}`, ""},
 		{resource, "action"},
 		{`"Action":null,` + resource, "Action"},
 		{`"Action":["s3:GetObject",""],` + resource, "Action"},
 		{`"Action":"s3:*","Resource":""`, "Resource"},
 		{`"Action":"s3:*","NotResource":["arn:aws:s3:::b/*",""]`, "NotResource"},
 		{condition + `{"StringEqual":{"aws:username":"a"}}`, "StringEqual"},
+		{condition + `{"StringLikeIgnoreCaseIfExists":{"aws:username":"a*"}}`, "StringLikeIgnoreCaseIfExists"},
 		{condition + `{"BoolIgnoreCase":{"aws:SecureTransport":"false"}}`, "BoolIgnoreCase"},
 	} {
 		policy := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny",` + tc.elements + `}]}`
