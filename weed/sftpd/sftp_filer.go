@@ -526,8 +526,8 @@ func matchingAclPrefix(principal user.Principal, p string) string {
 // side lacked. It compares the moved root and every configured ACL path under
 // either the source or the target (mapped back to the source) so both
 // inherited restrictions and deeper destination grants are caught. Entries with
-// a backslash can follow a rule that is not on their path, so below a moved
-// directory each of them is compared.
+// a backslash in their old or new path can follow a rule that is not on that
+// path, so below a moved directory each of them is compared.
 func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 	principal := fs.currentPrincipal()
 	if principal == nil {
@@ -570,8 +570,10 @@ func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 	seen := map[string]bool{absPath: true}
 	for _, p := range principal.PermissionPaths() {
 		cleaned := path.Clean(p)
-		if cleaned != absPath && pathWithin(slashPath(absPath), slashPath(cleaned)) {
-			ruleBelow = true
+		for _, dir := range []string{absPath, absTarget} {
+			if cleaned != dir && pathWithin(slashPath(dir), slashPath(cleaned)) {
+				ruleBelow = true
+			}
 		}
 		var src string
 		switch {
@@ -605,7 +607,7 @@ func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 	}
 	return fs.withTimeoutContext(func(ctx context.Context) error {
 		return filer_pb.TraverseBfs(ctx, fs, util.FullPath(absPath), func(dir util.FullPath, entry *filer_pb.Entry) error {
-			if child := string(dir.Child(entry.Name)); strings.Contains(child, `\`) {
+			if child := string(dir.Child(entry.Name)); strings.Contains(absTarget+child, `\`) {
 				return check(child, entry.IsDirectory)
 			}
 			return nil

@@ -112,6 +112,12 @@ func TestRenameKeepsTheRuleOfBackslashNames(t *testing.T) {
 			[]string{"/hr/a.txt"}, "/hr/a.txt", `/d/..\hr\a.txt`, false},
 		{"child without a stricter rule", map[string][]string{"/d/hr": writeOnly}, []string{"/d"},
 			[]string{`/d/other\a.txt`}, "/d", "/e", true},
+		{"child that a rule below the target name allows more", map[string][]string{"/a": writeOnly, "/out/x/d": writeOnly, "/out/x/d/hr/f": {PermAll}}, []string{"/a", "/out"},
+			[]string{`/a/hr\f`}, "/a", `/out/x\d`, false},
+		{"plain child that a rule below the target name allows more", map[string][]string{"/a": writeOnly, "/out/x/d": writeOnly, "/out/x/d/f": {PermAll}}, []string{"/a", "/out"},
+			[]string{"/a/f"}, "/a", `/out/x\d`, false},
+		{"child that a rule below the target name does not allow more", map[string][]string{"/a": writeOnly, "/out/x/d": writeOnly, "/out/x/d/f": writeOnly}, []string{"/a", "/out"},
+			[]string{"/a/f"}, "/a", `/out/x\d`, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			rw := newRWTest(t, PermAll)
