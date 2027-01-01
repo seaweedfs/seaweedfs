@@ -14,7 +14,7 @@ func VariablesTooLong(values []string, expand func(string) string) bool {
 	for _, value := range values {
 		longest := 0
 		// a copy source is compared decoded too, which can complete the name of a variable
-		for _, form := range percentDecoded(value, url.PathUnescape) {
+		for _, form := range append(percentDecoded(value, url.PathUnescape), percentDecoded(value, url.QueryUnescape)[1:]...) {
 			size := 0
 			for _, variable := range PolicyVariableRegex.FindAllString(form, -1) {
 				if size += len(expand(variable)); total+size > maxSubstitutedBytes {

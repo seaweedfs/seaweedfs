@@ -218,6 +218,7 @@ func TestConditionWithTooMuchVariableText(t *testing.T) {
 	for _, condition := range [][2]string{
 		{policy_engine.CopySourceKey, "src/${aws:username}/a"},
 		{policy_engine.CopySourceKey, "src/${aws:user%6eame}/a"},
+		{policy_engine.CopySourceKey, "src/a?versionId=${jwt:a+name}"},
 		{policy_engine.PrincipalArnKey, "${aws:username}"},
 		{"s3:prefix", "${aws:username}/"},
 	} {
@@ -228,7 +229,7 @@ func TestConditionWithTooMuchVariableText(t *testing.T) {
 				64 << 10: {"Allow": false, "Deny": true},
 			} {
 				evalCtx := &EvaluationContext{SessionOwners: []string{"arn:aws:iam::1:user/b"}, RequestContext: map[string]interface{}{
-					"aws:username": strings.Repeat("a", size), key: "bucket/key",
+					"aws:username": strings.Repeat("a", size), "jwt:a name": strings.Repeat("a", size), key: "bucket/key",
 				}}
 				conditions := map[string]map[string]interface{}{operator: {key: slices.Repeat([]string{pattern}, 100)}}
 				for effect := range want {
