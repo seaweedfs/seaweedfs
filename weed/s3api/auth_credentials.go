@@ -1572,6 +1572,10 @@ func (iam *IdentityAccessManagement) RemoveIdentity(name string) {
 	iam.m.Lock()
 	defer iam.m.Unlock()
 
+	iam.removeIdentityLocked(name)
+}
+
+func (iam *IdentityAccessManagement) removeIdentityLocked(name string) {
 	identity, ok := iam.nameToIdentity[name]
 	if !ok {
 		return
@@ -1603,6 +1607,21 @@ func (iam *IdentityAccessManagement) RemoveIdentity(name string) {
 	}
 }
 
+// sharedStore is the credential store, or nil if other servers do not change it. A push can be
+// late, so what it brings is then read from there: two servers may have changed it in another
+// order than their pushes arrive.
+func (iam *IdentityAccessManagement) sharedStore() credential.CredentialStore {
+	if iam.credentialManager == nil {
+		return nil
+	}
+	store := iam.credentialManager.GetStore()
+	if store == nil || store.GetName() == credential.StoreTypeMemory {
+		return nil
+	}
+	return store
+}
+
+// UpsertIdentity follows a push of a user.
 func (iam *IdentityAccessManagement) UpsertIdentity(ident *iam_pb.Identity) error {
 	if ident == nil {
 		return fmt.Errorf("upsert identity failed: nil identity")
@@ -1618,6 +1637,22 @@ func (iam *IdentityAccessManagement) UpsertIdentity(ident *iam_pb.Identity) erro
 	// concurrent push or reload committed in the meantime.
 	iam.reloadMu.Lock()
 	defer iam.reloadMu.Unlock()
+	if store := iam.sharedStore(); store != nil {
+		stored, err := store.GetUser(context.Background(), ident.Name)
+		if errors.Is(err, credential.ErrUserNotFound) {
+			glog.V(1).Infof("IAM: identity %s was deleted meanwhile", ident.Name)
+			iam.m.Lock()
+			iam.removeIdentityLocked(ident.Name)
+			iam.m.Unlock()
+			iam.revalidateInFlight()
+			return nil
+		}
+		if err != nil {
+			iam.scheduleReload("user " + ident.Name + " could not be read")
+			return err
+		}
+		ident = stored
+	}
 	config := &iam_pb.S3ApiConfiguration{
 		Identities: []*iam_pb.Identity{ident},
 	}
@@ -4117,14 +4152,35 @@ func (iam *IdentityAccessManagement) PutPolicy(name string, content string) erro
 		iam.m.Unlock()
 		return nil
 	}
+	iam.m.Unlock()
+	deleted := false
+	if store := iam.sharedStore(); store != nil {
+		stored, err := store.GetPolicy(context.Background(), name)
+		if err != nil {
+			iam.scheduleReload("policy " + name + " could not be read")
+			return err
+		}
+		if deleted = stored == nil; !deleted {
+			document, err := json.Marshal(stored)
+			if err != nil {
+				return fmt.Errorf("failed to marshal policy %q: %w", name, err)
+			}
+			content = string(document)
+		}
+	}
+	iam.m.Lock()
 	if iam.policies == nil {
 		iam.policies = make(map[string]*iam_pb.Policy)
 	}
-	iam.policies[name] = &iam_pb.Policy{Name: name, Content: content}
 	iam.ensureIAMPolicyEngine()
 	// Remove old entry first so that a parse failure doesn't leave a stale allow.
 	_ = iam.iamPolicyEngine.DeleteBucketPolicy(name)
-	iam.compileIAMPolicyLocked(iam.iamPolicyEngine, name, content)
+	if deleted {
+		delete(iam.policies, name)
+	} else {
+		iam.policies[name] = &iam_pb.Policy{Name: name, Content: content}
+		iam.compileIAMPolicyLocked(iam.iamPolicyEngine, name, content)
+	}
 	iam.recheckAdminActionsLocked()
 	iam.m.Unlock()
 	// Also sync to the advanced IAM Manager's policy engine so that the
@@ -4189,6 +4245,23 @@ func (iam *IdentityAccessManagement) PutGroup(group *iam_pb.Group) error {
 	// so a document read here cannot overwrite a newer committed copy.
 	iam.reloadMu.Lock()
 	defer iam.reloadMu.Unlock()
+
+	if store := iam.sharedStore(); store != nil {
+		stored, err := store.GetGroup(context.Background(), group.Name)
+		if errors.Is(err, credential.ErrGroupNotFound) {
+			glog.V(1).Infof("IAM: group %s was deleted meanwhile", group.Name)
+			iam.m.Lock()
+			iam.removeGroupLocked(group.Name)
+			iam.m.Unlock()
+			iam.revalidateInFlight()
+			return nil
+		}
+		if err != nil {
+			iam.scheduleReload("group " + group.Name + " could not be read")
+			return err
+		}
+		group = stored
+	}
 
 	// As for identity pushes, the wire proto lacks the group's runtime
 	// inline policy names; reattach them with their documents, scoped to
@@ -4265,6 +4338,10 @@ func (iam *IdentityAccessManagement) RemoveGroup(groupName string) {
 	iam.m.Lock()
 	defer iam.m.Unlock()
 
+	iam.removeGroupLocked(groupName)
+}
+
+func (iam *IdentityAccessManagement) removeGroupLocked(groupName string) {
 	if g, ok := iam.groups[groupName]; ok && !g.Disabled {
 		for _, member := range g.Members {
 			iam.removeUserGroupLocked(member, groupName)
