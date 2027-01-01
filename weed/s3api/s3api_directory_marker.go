@@ -1005,7 +1005,19 @@ func (s3a *S3ApiServer) writeDirectoryMarker(r *http.Request, replace *replaceCh
 		// restarted finds the folder changed by the transaction it is sent again.
 		current, readErr := s3a.getObjectScopedEntryRoutedByKey(bucket, strings.TrimSuffix(object, "/"), dir, name)
 		stored = readErr == nil && isSentDirectoryMarker(current, sent)
-		if last := sent[len(sent)-1]; stored && (guard.isSet() || current.GetAttributes().GetMtime() == last.Attributes.Mtime && isSentDirectoryMarker(current, []*filer_pb.Entry{last})) {
+		if stored && guard.isSet() {
+			if versionsEntry, err = s3a.directoryKeyVersions(bucket, object); err != nil {
+				glog.Errorf("writeDirectoryMarker: read versions of %s/%s: %v", bucket, object, err)
+				return s3err.ErrInternalError
+			}
+			if !hasLatestVersionPointer(versionsEntry) {
+				return s3err.ErrNone
+			}
+			// An equal marker can be from before. The version over it is decided on first.
+			stored, err = false, errReplacedEntryChanged
+			continue
+		}
+		if last := sent[len(sent)-1]; stored && current.GetAttributes().GetMtime() == last.Attributes.Mtime && isSentDirectoryMarker(current, []*filer_pb.Entry{last}) {
 			err = nil
 			break
 		}
@@ -1022,6 +1034,9 @@ func (s3a *S3ApiServer) writeDirectoryMarker(r *http.Request, replace *replaceCh
 	if err != nil {
 		if code := s3a.directoryMarkerWriteError(r, err, bucket, object, dir, name, objectLockEnabled, sent); code != s3err.ErrNone {
 			return code
+		}
+		if guard.isSet() {
+			return s3err.ErrServiceUnavailable
 		}
 	}
 	if twoSteps {

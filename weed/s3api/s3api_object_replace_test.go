@@ -395,6 +395,36 @@ func TestWriteIsDecidedOnTheTagsOfTheLatestVersion(t *testing.T) {
 	}
 }
 
+// An equal marker that is there already is not taken for the one that was refused.
+func TestMarkerStoredBeforeDoesNotReplaceAVersion(t *testing.T) {
+	for _, versioning := range []string{s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
+		for _, routed := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s routed=%v", versioning, routed), func(t *testing.T) {
+				s3a, filer := tagDenyServer(t, versioning, "s3:PutObject")
+				put := func() *httptest.ResponseRecorder {
+					rr := httptest.NewRecorder()
+					s3a.PutObjectHandler(rr, asTagDenyWriter(putBodyRequest("o/", strings.NewReader("update"), len("update"))))
+					return rr
+				}
+				s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) { return noopObjectWriteLock{}, nil }
+				first := put()
+				require.Equal(t, http.StatusOK, first.Code, first.Body.String())
+
+				filer.mu.Lock()
+				version := storeVersion(filer.ambiguousPutFiler, "/buckets/b/o/", generateVersionId(true))
+				filer.mu.Unlock()
+				changeStored(s3a, filer.ambiguousPutFiler, atCommit, "", routed, func() {
+					filer.entries[version].Extended[s3_constants.AmzObjectTaggingPrefix+"protected"] = []byte("true")
+				})
+				s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) { return noopObjectWriteLock{}, nil }
+
+				requireS3Error(t, put(), s3err.ErrAccessDenied)
+				require.True(t, hasLatestVersionPointer(filer.entry("/buckets/b/o/"+s3_constants.VersionsFolder)))
+			})
+		}
+	}
+}
+
 // Where a folder of versions names none of them as the latest, and there is no null
 // version, the filer cannot tell which entry is the object.
 func TestPutObjectWithoutALatestVersion(t *testing.T) {
