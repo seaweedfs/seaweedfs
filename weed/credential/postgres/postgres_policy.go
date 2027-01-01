@@ -38,6 +38,9 @@ func (store *PostgresStore) GetPolicies(ctx context.Context) (map[string]policy_
 
 		policies[name] = document
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed iterating policy rows: %w", err)
+	}
 
 	return policies, nil
 }
@@ -61,6 +64,9 @@ func (store *PostgresStore) ListPolicyNames(ctx context.Context) ([]string, erro
 			return nil, fmt.Errorf("failed to scan policy name: %w", err)
 		}
 		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed iterating policy names: %w", err)
 	}
 
 	return names, nil
