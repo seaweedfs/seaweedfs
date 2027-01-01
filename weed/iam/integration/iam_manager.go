@@ -1878,16 +1878,17 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 		baseResult = &policy.EvaluationResult{Effect: policy.EffectAllow}
 	} else {
 		policies := request.PolicyNames
-		// A session carries the names of its role's attached policies, and not
-		// that there are inline ones. Both are those of the role as it was read here.
+		// A session has the attached and the inline policies of its role as it was
+		// read here, also if there are none. The principal does not always tell the
+		// role: the name in it ends at the first slash.
 		role := sessionRole
-		if role != nil && len(policies) > 0 {
+		if role != nil {
 			policies = role.AttachedPolicies
 		}
-		if len(policies) > 0 {
+		if len(policies) > 0 || role != nil {
 			hasManagedSubject = true
 		}
-		if len(policies) == 0 {
+		if len(policies) == 0 && role == nil {
 			// Extract role name from principal ARN
 			roleName := utils.ExtractRoleNameFromPrincipal(request.Principal)
 			if sessionInfo != nil && utils.ExtractUserNameFromPrincipal(sessionInfo.RoleArn) != "" {
@@ -1911,12 +1912,9 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 				policies = user.GetPolicyNames()
 			} else {
 				// Get role definition
-				roleDef := sessionRole
-				if roleDef == nil || roleDef.RoleName != roleName {
-					roleDef, err = m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
-					if err != nil {
-						return false, fmt.Errorf("role not found: %s", roleName)
-					}
+				roleDef, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
+				if err != nil {
+					return false, fmt.Errorf("role not found: %s", roleName)
 				}
 
 				hasManagedSubject = true

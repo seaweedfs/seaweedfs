@@ -300,3 +300,36 @@ func TestRoleChangesDuringARequest(t *testing.T) {
 		assert.Equal(t, tt.want, allowed, name)
 	}
 }
+
+// The principal of a session ends the role's name at the first slash. The session has
+// the policies of its own role, also when that has none.
+func TestSessionOfARoleWithASlashInItsName(t *testing.T) {
+	ctx := context.Background()
+	m := setupIntegratedIAMSystem(t)
+	const principal = "arn:aws:sts::000000000000:assumed-role/team/app/s1"
+	sessionId, err := sts.GenerateSessionId()
+	require.NoError(t, err)
+	token, err := m.stsService.GetTokenGenerator().GenerateJWTWithClaims(sts.NewSTSSessionClaims(sessionId, m.stsService.Config.Issuer, time.Now().Add(time.Hour)).
+		WithSessionName("s1").WithRoleInfo("arn:aws:iam::role/team/app", principal, principal))
+	require.NoError(t, err)
+
+	attached := &RoleDefinition{AttachedPolicies: []string{"S3ReadOnlyPolicy"}}
+	for name, tt := range map[string]struct {
+		app, team *RoleDefinition
+		want      bool
+	}{
+		"only the role of the shorter name has a policy": {&RoleDefinition{}, attached, false},
+		"only its own role has a policy":                 {attached, &RoleDefinition{}, true},
+	} {
+		for roleName, role := range map[string]*RoleDefinition{"team/app": tt.app, "team": tt.team} {
+			role = copyRoleDefinition(role)
+			role.RoleName = roleName
+			require.NoError(t, m.roleStore.StoreRole(ctx, "", roleName, role))
+		}
+		for _, carried := range [][]string{nil, {"S3ReadOnlyPolicy"}} {
+			allowed, err := m.IsActionAllowed(ctx, &ActionRequest{Principal: principal, Action: "s3:GetObject", Resource: "arn:aws:s3:::bucket/key", SessionToken: token, PolicyNames: carried})
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, allowed, "%s, the session names %v", name, carried)
+		}
+	}
+}
