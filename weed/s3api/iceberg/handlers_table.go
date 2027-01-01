@@ -202,7 +202,8 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 		// The staged path carries the table UUID, so the name cannot already be
 		// taken; exclusive keeps it that way if it ever is.
 		if err := s.saveMetadataFile(r.Context(), plan.metadataBucket, stagedTablePath, plan.metadataFileName, plan.metadataBytes, true); err != nil {
-			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save staged metadata file: "+err.Error())
+			reqErr := saveMetadataError("staged metadata file", err)
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
 		stagedMetadataLocation := fmt.Sprintf("s3://%s/%s/metadata/%s", plan.metadataBucket, stagedTablePath, plan.metadataFileName)
@@ -446,7 +447,7 @@ func (s *Server) registerCreateTable(ctx context.Context, plan *createTablePlan,
 	// replacing that file, and from deleting it below if registration fails.
 	metadataFileName, metadataLocation, stageToken, err := s.stageOwnedMetadata(ctx, metadataBucket, metadataPath, location, plan.metadataFileName, plan.metadataBytes)
 	if err != nil {
-		return &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Failed to save metadata file: " + err.Error()}
+		return saveMetadataError("metadata file", err)
 	}
 	plan.metadataFileName, plan.metadataLocation = metadataFileName, metadataLocation
 	recordPath := s3tables.GetTablePath(bucketName, flattenNamespacePath(namespace), tableName)
