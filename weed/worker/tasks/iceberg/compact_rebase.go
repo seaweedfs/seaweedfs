@@ -101,12 +101,13 @@ func rebaseCompaction(
 		}
 	}
 	live := 0
+	var reader s3tables.ManifestReader
 	for _, mf := range dataManifests {
 		data, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, mf.FilePath())
 		if err != nil {
 			return nil, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
 		}
-		entries, err := s3tables.ReadManifest(mf, data, true, base.specs, base.manifestsSchema)
+		entries, err := reader.ReadManifest(mf, data, true, base.specs, base.manifestsSchema)
 		if err != nil {
 			return nil, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
 		}
