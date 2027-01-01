@@ -80,6 +80,9 @@ func (store *FilerEtcStore) saveGroup(ctx context.Context, group *iam_pb.Group) 
 	if group.Name == "" {
 		return fmt.Errorf("group name is required")
 	}
+	if err := checkFileName(group.Name); err != nil {
+		return err
+	}
 	return store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		data, err := json.MarshalIndent(group, "", "  ")
 		if err != nil {
@@ -130,6 +133,9 @@ func (store *FilerEtcStore) CreateGroup(ctx context.Context, group *iam_pb.Group
 }
 
 func (store *FilerEtcStore) GetGroup(ctx context.Context, groupName string) (*iam_pb.Group, error) {
+	if checkFileName(groupName) != nil {
+		return nil, credential.ErrGroupNotFound
+	}
 	var group *iam_pb.Group
 	err := store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		data, err := filer.ReadInsideFiler(ctx, client, filer.IamConfigDirectory+"/"+IamGroupsDirectory, groupName+".json")

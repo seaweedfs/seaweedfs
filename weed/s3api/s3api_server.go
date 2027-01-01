@@ -1784,7 +1784,7 @@ func (s3a *S3ApiServer) DefaultAllow() bool {
 
 // IsConfiguredAccountID reports whether id is the account of a configured identity.
 func (s3a *S3ApiServer) IsConfiguredAccountID(id string) bool {
-	return s3a.iam != nil && s3a.iam.isConfiguredAccountID(id)
+	return s3a.iam != nil && s3a.iam.IsConfiguredAccountID(id)
 }
 
 // TrustedOIDCIssuers returns the configured OIDC issuer set.

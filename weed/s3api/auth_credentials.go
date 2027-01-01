@@ -1144,9 +1144,14 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 	}
 	iam.m.RUnlock()
 
-	// Process accounts from dynamic config (can add new accounts)
+	// Process accounts from dynamic config (can add new accounts, and declare
+	// those that were only known from an identity)
 	for _, account := range config.Accounts {
-		if _, exists := accounts[account.Id]; !exists {
+		existing, exists := accounts[account.Id]
+		if !exists || !existing.declared {
+			if exists && emailAccount[existing.EmailAddress] == existing {
+				delete(emailAccount, existing.EmailAddress)
+			}
 			glog.V(3).Infof("adding dynamic account: name=%s, id=%s", account.DisplayName, account.Id)
 			accounts[account.Id] = &Account{
 				Id:           account.Id,
@@ -1861,10 +1866,24 @@ func (iam *IdentityAccessManagement) GetAccountIdByEmail(email string) string {
 	return ""
 }
 
-// isConfiguredAccountID reports whether id names a configured local identity
+// IsConfiguredAccountID reports whether id names a configured local identity
 // or account — the reserved accounts included — i.e. an owner string that was
-// never an OIDC subject.
-func (iam *IdentityAccessManagement) isConfiguredAccountID(id string) bool {
+// never an OIDC subject. The account of a user that is gone still counts while
+// it is loaded.
+func (iam *IdentityAccessManagement) IsConfiguredAccountID(id string) bool {
+	if iam.IsAccountInUse(id) {
+		return true
+	}
+	iam.m.RLock()
+	defer iam.m.RUnlock()
+	_, ok := iam.accounts[id]
+	return ok
+}
+
+// IsAccountInUse reports whether id is a reserved or declared account, or the
+// name or account of a loaded identity. A merge keeps the accounts of users
+// that are gone; those are not in use.
+func (iam *IdentityAccessManagement) IsAccountInUse(id string) bool {
 	if id == "" || id == s3_constants.AccountAdminId || id == s3_constants.AccountAnonymousId {
 		return true
 	}
@@ -1873,7 +1892,7 @@ func (iam *IdentityAccessManagement) isConfiguredAccountID(id string) bool {
 	if _, ok := iam.nameToIdentity[id]; ok {
 		return true
 	}
-	if _, ok := iam.accounts[id]; ok {
+	if account, ok := iam.accounts[id]; ok && account.declared {
 		return true
 	}
 	for _, identity := range iam.identities {

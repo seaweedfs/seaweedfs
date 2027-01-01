@@ -436,8 +436,8 @@ func ExtractPrincipalVariables(principal string) map[string][]string {
 	}
 	vars["aws:PrincipalArn"] = []string{principal}
 
-	// Parse ARN: arn:aws:service::account:resource
-	parts := strings.Split(principal, ":")
+	// Parse ARN: arn:aws:service::account:resource, where the resource may hold colons
+	parts := strings.SplitN(principal, ":", 6)
 	if len(parts) < 6 {
 		return vars
 	}
