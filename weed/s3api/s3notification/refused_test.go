@@ -176,7 +176,7 @@ func TestEventIsPublishedWhenItsRequestHasInvalidText(t *testing.T) {
 	if _, err := proto.Marshal(r); err != nil {
 		t.Fatal(err)
 	}
-	if got := []string{stringField(r, ColumnSourceIP), stringField(r, ColumnObjectVersionID)}; !slices.Equal(got, []string{"10.0.0.1", "v1"}) {
+	if got := []string{stringField(r, ColumnSourceIP), stringField(r, ColumnObjectVersionID)}; !slices.Equal(got, []string{"10.0.0.1\uFFFD", "\uFFFDv1"}) {
 		t.Fatalf("got %q", got)
 	}
 }
