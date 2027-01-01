@@ -1252,9 +1252,10 @@ func (s *AdminServer) DeleteS3Bucket(bucketName string) error {
 	}
 
 	// The filer drops the bucket's collection too, once it has found no locked object.
+	// It deletes the data file by file if other paths use that collection.
 	return s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		if _, err := filer_pb.DoRemoveRequest(ctx, client, &filer_pb.DeleteEntryRequest{
-			Directory: filerConfig.BucketsPath, Name: bucketName, IsRecursive: true, IgnoreRecursiveError: true, RefuseObjectLocked: true,
+			Directory: filerConfig.BucketsPath, Name: bucketName, IsDeleteData: true, IsRecursive: true, IgnoreRecursiveError: true, RefuseObjectLocked: true,
 		}); err != nil {
 			return fmt.Errorf("failed to delete bucket: %w", err)
 		}
