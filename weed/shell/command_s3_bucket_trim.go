@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -84,35 +85,71 @@ func (c *commandS3BucketTrim) HasTag(CommandTag) bool {
 
 func (c *commandS3BucketTrim) Do(args []string, commandEnv *CommandEnv, writer io.Writer) (err error) {
 
-	trimCommand := flag.NewFlagSet(c.Name(), flag.ContinueOnError)
-	bucketName := trimCommand.String("name", "", "bucket name")
-	prefix := trimCommand.String("prefix", "", "look only at objects whose key starts with this")
-	keepNewestMB := trimCommand.Int64("keepNewestMB", 0, "how much to keep, in MiB; the objects modified longest ago go first")
-	minAge := trimCommand.Duration("minAge", 24*time.Hour, "keep objects modified within this time, even if they take more than -keepNewestMB")
-	deletesPerSecond := trimCommand.Float64("deletesPerSecond", 0, "limit the number of deletes per second, 0 for no limit")
-	apply := trimCommand.Bool("apply", false, "actually delete the objects")
-	if err = trimCommand.Parse(args); err != nil {
+	options, err := ParseBucketTrimOptions(args, os.Stderr)
+	if err != nil {
 		return err
 	}
+	infoAboutSimulationMode(writer, options.Apply, "-apply")
 
-	if *bucketName == "" {
-		return fmt.Errorf("empty bucket name")
-	}
-	if *keepNewestMB <= 0 || *keepNewestMB > math.MaxInt64>>20 {
-		return fmt.Errorf("-keepNewestMB must say how much to keep, got %d", *keepNewestMB)
-	}
-	if *minAge < 0 || *deletesPerSecond < 0 {
-		return fmt.Errorf("-minAge and -deletesPerSecond can not be negative")
-	}
-	infoAboutSimulationMode(writer, *apply, "-apply")
+	return TrimBucket(context.Background(), commandEnv, writer, options)
+}
 
+// BucketTrimOptions are the options of s3.bucket.trim.
+type BucketTrimOptions struct {
+	Bucket           string
+	Prefix           string
+	KeepNewestMB     int64
+	MinAge           time.Duration
+	DeletesPerSecond float64
+	Apply            bool
+	// Progress is told now and then what a long run has done so far.
+	Progress func(message string)
+}
+
+// ParseBucketTrimOptions reads the arguments of s3.bucket.trim. It prints the
+// usage when it is asked for, or when a flag is wrong.
+func ParseBucketTrimOptions(args []string, usage io.Writer) (options BucketTrimOptions, err error) {
+	trimCommand := flag.NewFlagSet("s3.bucket.trim", flag.ContinueOnError)
+	trimCommand.SetOutput(usage)
+	trimCommand.StringVar(&options.Bucket, "name", "", "bucket name")
+	trimCommand.StringVar(&options.Prefix, "prefix", "", "look only at objects whose key starts with this")
+	trimCommand.Int64Var(&options.KeepNewestMB, "keepNewestMB", 0, "how much to keep, in MiB; the objects modified longest ago go first")
+	trimCommand.DurationVar(&options.MinAge, "minAge", 24*time.Hour, "keep objects modified within this time, even if they take more than -keepNewestMB")
+	trimCommand.Float64Var(&options.DeletesPerSecond, "deletesPerSecond", 0, "limit the number of deletes per second, 0 for no limit")
+	trimCommand.BoolVar(&options.Apply, "apply", false, "actually delete the objects")
+	if err = trimCommand.Parse(args); err != nil {
+		return options, err
+	}
+
+	if trimCommand.NArg() > 0 {
+		// the flags after it are not read, and one of them may be -prefix
+		return options, fmt.Errorf("unexpected argument %q", trimCommand.Arg(0))
+	}
+	if options.Bucket == "" {
+		return options, fmt.Errorf("empty bucket name")
+	}
+	if !s3_constants.IsValidBucketName(options.Bucket) {
+		return options, fmt.Errorf("%q is not a bucket name, a directory in a bucket goes into -prefix", options.Bucket)
+	}
+	if options.KeepNewestMB <= 0 || options.KeepNewestMB > math.MaxInt64>>20 {
+		return options, fmt.Errorf("-keepNewestMB must say how much to keep, got %d", options.KeepNewestMB)
+	}
+	if options.MinAge < 0 || options.DeletesPerSecond < 0 {
+		return options, fmt.Errorf("-minAge and -deletesPerSecond can not be negative")
+	}
+	return options, nil
+}
+
+// TrimBucket does what s3.bucket.trim does with these options, and writes to
+// writer what it found and deleted.
+func TrimBucket(ctx context.Context, commandEnv *CommandEnv, writer io.Writer, options BucketTrimOptions) error {
 	bucketsPath, err := readFilerBucketsPath(commandEnv)
 	if err != nil {
 		return fmt.Errorf("read buckets: %w", err)
 	}
-	bucket, _, _, err := filer_pb.GetEntry(context.Background(), commandEnv, util.NewFullPath(bucketsPath, *bucketName))
+	bucket, _, _, err := filer_pb.GetEntry(ctx, commandEnv, util.NewFullPath(bucketsPath, options.Bucket))
 	if err != nil {
-		return fmt.Errorf("lookup bucket %s: %w", *bucketName, err)
+		return fmt.Errorf("lookup bucket %s: %w", options.Bucket, err)
 	}
 	mappings, err := filer.ReadMountMappings(commandEnv.option.GrpcDialOption, commandEnv.FilerAddress(), commandEnv.option.FilerTokenSource)
 	if err != nil {
@@ -126,12 +163,13 @@ func (c *commandS3BucketTrim) Do(args []string, commandEnv *CommandEnv, writer i
 		t := &bucketTrim{
 			filerClient: filerClient,
 			bucketsPath: bucketsPath,
-			bucket:      *bucketName,
-			prefix:      *prefix,
-			keep:        *keepNewestMB << 20,
-			tooNew:      time.Now().Add(-*minAge).Unix() / 60,
+			bucket:      options.Bucket,
+			prefix:      options.Prefix,
+			keep:        options.KeepNewestMB << 20,
+			tooNew:      time.Now().Add(-options.MinAge).Unix() / 60,
+			progress:    options.Progress,
+			reported:    time.Now(),
 		}
-		ctx := context.Background()
 		plan, err := t.plan(ctx)
 		if err != nil {
 			return fmt.Errorf("list bucket %s: %w", t.bucket, err)
@@ -142,11 +180,12 @@ func (c *commandS3BucketTrim) Do(args []string, commandEnv *CommandEnv, writer i
 			return nil
 		}
 		if plan.oldEnough < plan.total-t.keep {
-			fmt.Fprintf(writer, "only %s are older than %v\n", util.BytesToHumanReadable(uint64(plan.oldEnough)), *minAge)
+			fmt.Fprintf(writer, "only %s are older than %v\n", util.BytesToHumanReadable(uint64(plan.oldEnough)), options.MinAge)
 		}
 
-		remove, verb := func(*bootstrap.Entry) (bool, error) { return true, nil }, "would delete"
-		if *apply {
+		remove := func(*bootstrap.Entry) (bool, error) { return true, nil }
+		t.verb = "would delete"
+		if options.Apply {
 			conf, err := filerClient.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 			if err != nil {
 				return fmt.Errorf("get filer configuration: %w", err)
@@ -157,13 +196,13 @@ func (c *commandS3BucketTrim) Do(args []string, commandEnv *CommandEnv, writer i
 			}
 			defer closeConn()
 			var limiter *rate.Limiter
-			if *deletesPerSecond > 0 {
-				limiter = rate.NewLimiter(rate.Limit(*deletesPerSecond), 1)
+			if options.DeletesPerSecond > 0 {
+				limiter = rate.NewLimiter(rate.Limit(options.DeletesPerSecond), 1)
 			}
-			remove, verb = t.remover(ctx, client, limiter), "deleted"
+			remove, t.verb = t.remover(ctx, client, limiter), "deleted"
 		}
 		result, err := t.trim(ctx, plan, remove)
-		fmt.Fprintf(writer, "%s %d objects of %s", verb, result.objects, util.BytesToHumanReadable(uint64(result.bytes)))
+		fmt.Fprintf(writer, "%s %d objects of %s", t.verb, result.objects, util.BytesToHumanReadable(uint64(result.bytes)))
 		if result.objects > 0 {
 			fmt.Fprintf(writer, ", last modified until %s", result.until.UTC().Format(time.RFC3339))
 		}
@@ -206,6 +245,21 @@ type bucketTrim struct {
 	prefix      string
 	keep        int64 // bytes to leave
 	tooNew      int64 // objects modified in this minute or later stay
+	verb        string
+	progress    func(message string)
+	reported    time.Time // when progress was last called
+}
+
+// trimProgressInterval is how often a run reports what it has done so far. The
+// admin server gives a job up after a day without a report.
+var trimProgressInterval = 5 * time.Minute
+
+func (t *bucketTrim) report(verb string, objects, bytes int64) {
+	if t.progress == nil || time.Since(t.reported) < trimProgressInterval {
+		return
+	}
+	t.reported = time.Now()
+	t.progress(fmt.Sprintf("%s %d objects of %s", verb, objects, util.BytesToHumanReadable(uint64(bytes))))
 }
 
 type trimPlan struct {
@@ -231,6 +285,7 @@ func (t *bucketTrim) plan(ctx context.Context) (p trimPlan, err error) {
 			p.oldEnough += entry.Size
 			byMinute[minute] += entry.Size
 		}
+		t.report("listed", p.objects, p.total)
 		return nil
 	}); err != nil {
 		return p, err
@@ -262,6 +317,7 @@ func (t *bucketTrim) trim(ctx context.Context, p trimPlan, remove func(*bootstra
 	failures := 0
 	var lastFailure error
 	err = t.list(ctx, func(entry *bootstrap.Entry) error {
+		t.report(t.verb, r.objects, r.bytes)
 		minute := unixMinute(entry)
 		if minute >= t.tooNew || minute > p.until {
 			return nil
@@ -271,6 +327,9 @@ func (t *bucketTrim) trim(ctx context.Context, p trimPlan, remove func(*bootstra
 			return nil
 		}
 		deleted, err := remove(entry)
+		if err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			failures, lastFailure = failures+1, err
 			if failures == maxTrimFailures {
@@ -346,8 +405,10 @@ func (r *deleteRecorder) LifecycleDelete(ctx context.Context, req *s3_lifecycle_
 // takes lifecycle deletes from this shell.
 func connectS3Lifecycle(ctx context.Context, commandEnv *CommandEnv, filerGroup string) (dailyrun.LifecycleClient, func(), error) {
 	var endpoints []string
-	if err := commandEnv.MasterClient.WithClient(ctx, false, func(client master_pb.SeaweedClient) error {
-		resp, err := client.ListClusterNodes(ctx, &master_pb.ListClusterNodesRequest{
+	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := commandEnv.MasterClient.WithClient(listCtx, false, func(client master_pb.SeaweedClient) error {
+		resp, err := client.ListClusterNodes(listCtx, &master_pb.ListClusterNodesRequest{
 			ClientType: cluster.S3Type,
 			FilerGroup: filerGroup,
 		})
