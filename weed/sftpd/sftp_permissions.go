@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	stdpath "path"
+	"slices"
 	"strings"
 
 	"github.com/pkg/sftp"
@@ -160,7 +161,12 @@ func backslashRuleAllows(p user.Principal, path, perm string, isDir bool) bool {
 	}
 	// A "\" that the matching rule itself spells out is meant literally.
 	rule := matchingAclPrefix(p, path)
-	slashed := stdpath.Clean(rule + slashPath(path[len(rule):]))
+	rest := slashPath(path[len(rule):])
+	// With ".." the rule would depend on where the directory of the name is.
+	if slices.Contains(strings.Split(rest, "/"), "..") {
+		return false
+	}
+	slashed := stdpath.Clean(rule + rest)
 	return matchingAclPrefix(p, slashed) == rule || p.Allowed(slashed, perm, isDir)
 }
 

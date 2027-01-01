@@ -108,6 +108,8 @@ func TestRenameKeepsTheRuleOfBackslashNames(t *testing.T) {
 			[]string{"/d/a.txt", `/d/x/hr\a.txt`}, "/d", "/e", false},
 		{"child of a moved directory with such a name", map[string][]string{"/x/d/hr": writeOnly}, []string{`/x\d`, `/x\d/hr`},
 			[]string{`/x\d/hr/a.txt`}, `/x\d`, "/e", false},
+		{"into a name with a parent segment", map[string][]string{"/hr": writeOnly}, []string{"/hr", "/d"},
+			[]string{"/hr/a.txt"}, "/hr/a.txt", `/d/..\hr\a.txt`, false},
 		{"child without a stricter rule", map[string][]string{"/d/hr": writeOnly}, []string{"/d"},
 			[]string{`/d/other\a.txt`}, "/d", "/e", true},
 	} {
@@ -137,5 +139,51 @@ func TestRenameKeepsTheRuleOfBackslashNames(t *testing.T) {
 				t.Errorf("%d renames reached the filer, want %d", got, want)
 			}
 		})
+	}
+}
+
+// The rule of a single file holds for both spellings of its name before the
+// file exists.
+func TestAbsentBackslashNameFollowsTheRuleOfTheFile(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	rw.fs.user.Permissions["/buckets/b/hr/slash.txt"] = []string{PermRead}
+	rw.fs.user.Permissions[`/buckets/b/hr\literal.txt`] = []string{PermRead}
+	rw.fs.user.Permissions["/buckets/b/hr/open.txt"] = []string{PermRead, PermWrite}
+	for name, allowed := range map[string]bool{
+		`/b/hr\slash.txt`:   false,
+		`/b/hr\literal.txt`: false,
+		`/b/hr\open.txt`:    true,
+		`/b/hr\other.txt`:   true,
+	} {
+		f, err := rw.client.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+		if err == nil {
+			err = f.Close()
+		}
+		if allowed && err != nil || !allowed && !errors.Is(err, os.ErrPermission) {
+			t.Errorf("create %s = %v, want allowed=%v", name, err, allowed)
+		}
+	}
+}
+
+// A name that spells a parent segment would change its rule with every move of
+// its directory, so it has no permissions at all.
+func TestBackslashNameWithParentSegment(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	names := map[string]bool{`/b/..\b\a.txt`: false, `/b/d\..\a.txt`: false, `/b/d\..`: false, `/b/.\a.txt`: true, `/b/d\..a.txt`: true}
+	for name := range names {
+		rw.fake.entries["/buckets"+name] = &filer_pb.Entry{Name: path.Base(name), Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Uid: 1000}}
+	}
+	for name, allowed := range names {
+		for op, err := range map[string]error{
+			"chmod":  rw.client.Chmod(name, 0o600),
+			"create": rw.fs.CheckFilePermission("/buckets"+name+"new", PermWrite),
+		} {
+			if op == "create" && name == `/b/d\..` {
+				continue // "..new" is an ordinary name
+			}
+			if allowed && err != nil || !allowed && !errors.Is(err, os.ErrPermission) {
+				t.Errorf("%s %s = %v, want allowed=%v", op, name, err, allowed)
+			}
+		}
 	}
 }
