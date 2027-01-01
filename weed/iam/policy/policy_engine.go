@@ -539,7 +539,7 @@ func (e *PolicyEngine) lookupPolicy(ctx context.Context, runtime *map[string]*Po
 	if runtime != nil {
 		if document, found := (*runtime)[name]; found {
 			if document == nil {
-				return nil, fmt.Errorf("policy %s of the config file cannot be used", name)
+				return nil, fmt.Errorf("%w: %s is not in the config file any more, or cannot be used", errPolicyNotFound, name)
 			}
 			return copyPolicyDocument(document), nil
 		}
