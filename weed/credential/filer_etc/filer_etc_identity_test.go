@@ -136,6 +136,8 @@ func TestLoadConfigurationByStateOfAnIdentityFile(t *testing.T) {
 		{name: "empty", file: &filer_pb.Entry{}, want: lacksX, identities: []string{"other"}},
 		{name: "cut off", file: &filer_pb.Entry{Content: []byte(`{"name":"x`)}, want: lacksX, identities: []string{"other"}},
 		{name: "nameless", file: &filer_pb.Entry{Content: []byte(`{}`)}, want: lacksX, identities: []string{"other"}},
+		{name: "null", file: &filer_pb.Entry{Content: []byte(`null`)}, want: lacksX, identities: []string{"other"}},
+		{name: "null credential", file: &filer_pb.Entry{Content: []byte(`{"name":"x","credentials":[null]}`)}, want: lacksX, identities: []string{"other"}},
 		{name: "chunked, legacy copy", file: &filer_pb.Entry{Chunks: chunked}, legacy: "x", want: fails},
 		{name: "empty, legacy copy of another name", file: &filer_pb.Entry{}, legacy: "y", want: fails},
 		{name: "gone", file: &filer_pb.Entry{}, goneLookup: true, identities: []string{"other"}},
