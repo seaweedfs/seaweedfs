@@ -40,7 +40,8 @@ blockmaster:
   # their ReplicaSets say "insufficient quota". Set "" (no class) there, or give
   # the namespace a ResourceQuota for the class. A volume made while the class
   # was refused still names it in its Deployments: after setting "", delete
-  # them, and blockmaster makes them again.
+  # them, and blockmaster makes them again. With an image that is older than this
+  # value, another class or "" also needs compat.launcherPriorityClassFlag false.
   priorityClassName: system-node-critical
   serviceName: blockmaster
   listenPort: 9333
@@ -138,6 +139,10 @@ compat:
   # these false unless the selected image is known to support the flag.
   launcherDurableImplFlag: false
   launcherReplicationAckFlag: false
+  # Tells blockmaster of a blockmaster.priorityClassName other than the default.
+  # Set it false with an older image: its blockmaster does not know the flag and
+  # exits at its start. It gives the pods of the volumes no class.
+  launcherPriorityClassFlag: true
   # No effect: blockmaster has no such flag. Kept for values files that set it.
   launcherRejectLoopbackFlag: false
 

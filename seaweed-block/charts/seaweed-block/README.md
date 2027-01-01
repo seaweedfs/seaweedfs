@@ -115,7 +115,9 @@ blockmaster has no such flag.
 Some blockmaster launcher flags are gated by `compat.*` settings because older
 published alpha images do not accept every v0.3 flag. Keep
 `compat.launcherDurableImplFlag` and `compat.launcherReplicationAckFlag` false
-unless the selected image is known to support the corresponding flag. The
+unless the selected image is known to support the corresponding flag.
+`compat.launcherPriorityClassFlag` is true; set it false if you change
+`blockmaster.priorityClassName` and keep an image without that flag. The
 default durable implementation is still `walstore` because that is the
 blockmaster binary default when the `--launcher-durable-impl` flag is omitted.
 

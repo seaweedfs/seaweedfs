@@ -128,7 +128,7 @@ spec:
             {{- if .Values.blockmaster.launcherPVCOwnerRef }}
             - "--launcher-pvc-owner-ref"
             {{- end }}
-            {{- if and (hasKey .Values.blockmaster "priorityClassName") (ne .Values.blockmaster.priorityClassName "system-node-critical") }}
+            {{- if and (hasKey .Values.blockmaster "priorityClassName") (ne .Values.blockmaster.priorityClassName "system-node-critical") (ne (printf "%v" .Values.compat.launcherPriorityClassFlag) "false") }}
             - "--launcher-priority-class={{ .Values.blockmaster.priorityClassName }}"
             {{- end }}
             {{- if .Values.blockmaster.stateHostPath }}
