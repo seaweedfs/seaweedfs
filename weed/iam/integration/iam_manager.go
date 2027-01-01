@@ -1529,7 +1529,7 @@ func (m *IAMManager) UpdateBucketPolicy(ctx context.Context, bucketName string, 
 // metadata subscription only sees changes) and replacing a mirror that an
 // update did not reach. Repeat calls cost one cached read. Returns whether a
 // write happened, so the caller can reconcile a write that raced a concurrent
-// change.
+// change. Without a policyJSON the bucket has no policy, and a mirror is removed.
 func (m *IAMManager) EnsureBucketPolicy(ctx context.Context, bucketName string, policyJSON []byte) (bool, error) {
 	if !m.initialized {
 		return false, fmt.Errorf("IAM manager not initialized")
@@ -1539,7 +1539,15 @@ func (m *IAMManager) EnsureBucketPolicy(ctx context.Context, bucketName string, 
 		return false, fmt.Errorf("bucket name cannot be empty")
 	}
 
-	if existing, err := m.policyEngine.GetPolicy(ctx, m.getFilerAddress(), "bucket-policy:"+bucketName); err == nil && existing != nil {
+	existing, err := m.policyEngine.GetPolicy(ctx, m.getFilerAddress(), "bucket-policy:"+bucketName)
+	if len(policyJSON) == 0 {
+		if policy.IsPolicyNotFound(err) {
+			return false, nil
+		}
+		err = m.RemoveBucketPolicy(ctx, bucketName)
+		return err == nil, err
+	}
+	if err == nil && existing != nil {
 		var wanted policy.PolicyDocument
 		if err := json.Unmarshal(policyJSON, &wanted); err != nil {
 			return false, fmt.Errorf("invalid policy JSON: %w", err)
