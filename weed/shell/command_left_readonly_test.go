@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -24,6 +25,7 @@ type stuckTestServer struct {
 	trimTestVolumeServer
 	readonlyErr, writableErr error
 	saved                    *volume_server_pb.VolumeInfo
+	diskLow                  bool
 	frozen, reopened         atomic.Bool
 	lastMark                 atomic.Pointer[volume_server_pb.VolumeMarkReadonlyRequest]
 }
@@ -42,6 +44,10 @@ func (s *stuckTestServer) VolumeMarkWritable(context.Context, *volume_server_pb.
 // the move compares the replicas' vacuum records before it completes
 func (s *stuckTestServer) ReadVolumeFileStatus(context.Context, *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
 	return &volume_server_pb.ReadVolumeFileStatusResponse{VolumeInfo: s.saved}, nil
+}
+
+func (s *stuckTestServer) VacuumVolumeCheck(context.Context, *volume_server_pb.VacuumVolumeCheckRequest) (*volume_server_pb.VacuumVolumeCheckResponse, error) {
+	return &volume_server_pb.VacuumVolumeCheckResponse{DiskSpaceLow: s.diskLow}, nil
 }
 
 // locatingMaster also tells its clients where volume 7 is.
@@ -131,6 +137,56 @@ func TestTierMoveKeepsASavedReadonlyMark(t *testing.T) {
 			assert.True(t, canDelete.lastMark.Load().CanDelete, "takes deletes again")
 			assert.True(t, canDelete.lastMark.Load().Persist, "a mark that is not saved does not lift the freeze")
 		})
+	}
+}
+
+// A mark saved with volume.mark is saved again by the commands that lift it for a repair. A volume that is
+// read-only for the low space on its disk is repaired as far as that goes, and gets no mark.
+func TestRepairsKeepASavedReadonlyMark(t *testing.T) {
+	for name, repair := range map[string]func(env *CommandEnv, sealed *master_pb.DataNodeInfo) error{
+		"volume.check.disk": func(env *CommandEnv, _ *master_pb.DataNodeInfo) error {
+			return (&commandVolumeCheckDisk{}).Do([]string{"-volumeId=7", "-slow", "-fixReadOnly", "-apply"}, env, io.Discard)
+		},
+		"volume.fsck": func(env *CommandEnv, sealed *master_pb.DataNodeInfo) error {
+			no := false
+			c := &commandVolumeFsck{env: env, writer: io.Discard, forcePurging: &no, verbose: &no}
+			return c.purgeOneVolume(7, map[string]int{"7,0100000007": 2}, 2, []VInfo{{server: pb.NewServerAddressFromDataNode(sealed), isReadOnly: true}})
+		},
+	} {
+		for state, sealed := range map[string]*stuckTestServer{
+			"no deletes":     {saved: &volume_server_pb.VolumeInfo{ReadOnly: true}},
+			"can delete":     {saved: &volume_server_pb.VolumeInfo{ReadOnly: true, ReadOnlyCanDelete: true}},
+			"low disk space": {diskLow: true},
+		} {
+			t.Run(name+", "+state, func(t *testing.T) {
+				sealedNode := startConfigureReplicationTestVolumeServer(t, sealed, 7)
+				for _, disk := range sealedNode.DiskInfos {
+					disk.VolumeInfos[0].ReadOnly, disk.VolumeInfos[0].ReadOnlyCanDelete = true, sealed.saved.GetReadOnlyCanDelete()
+				}
+				otherNode := startConfigureReplicationTestVolumeServer(t, &stuckTestServer{}, 7)
+				_, topology := configureReplicationTestEnv(sealedNode, otherNode)
+				master := &locatingMaster{fsckIndexMaster{topology: topology}, []*master_pb.DataNodeInfo{sealedNode, otherNode}}
+				master.leader = startFakeDiscoveryMaster(t, master)
+				env, cancel := discoveryEnv(master.leader, 3*time.Second)
+				defer cancel()
+				env.SetNoLock(true)
+				require.Eventually(t, func() bool {
+					locations, _ := env.MasterClient.GetLocationsClone(7)
+					return len(locations) == 2
+				}, 3*time.Second, 10*time.Millisecond)
+
+				require.NoError(t, repair(env, sealedNode))
+
+				if sealed.diskLow {
+					assert.Nil(t, sealed.lastMark.Load(), "a mark would outlast the low space")
+					return
+				}
+				assert.True(t, sealed.reopened.Load())
+				require.NotNil(t, sealed.lastMark.Load())
+				assert.True(t, sealed.lastMark.Load().Persist, "a restart must not open the volume")
+				assert.Equal(t, sealed.saved.ReadOnlyCanDelete, sealed.lastMark.Load().CanDelete)
+			})
+		}
 	}
 }
 
