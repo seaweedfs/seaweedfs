@@ -43,7 +43,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 		Requirements json.RawMessage   `json:"requirements"`
 		Updates      []json.RawMessage `json:"updates"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+	if err := decodeBody(w, r, &raw); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+err.Error())
 		return
 	}
@@ -62,13 +62,16 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if len(raw.Updates) > 0 {
-		var err error
-		req.Updates, statisticsUpdates, err = parseCommitUpdates(raw.Updates)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid updates: "+err.Error())
-			return
+	// Called once the caller is known to be allowed to commit.
+	parseUpdates := func() *icebergRequestError {
+		if len(raw.Updates) == 0 || len(req.Updates)+len(statisticsUpdates) > 0 {
+			return nil
 		}
+		var err error
+		if req.Updates, statisticsUpdates, err = parseCommitUpdates(raw.Updates); err != nil {
+			return &icebergRequestError{http.StatusBadRequest, "BadRequestException", "Invalid updates: " + err.Error()}
+		}
+		return nil
 	}
 	// Manifest repair runs once, as soon as the table location is known; on
 	// commit retries the updates already reference the repaired files. Repair
@@ -200,6 +203,10 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 					writeManagerError(w, authErr)
 					return
 				}
+				if reqErr := parseUpdates(); reqErr != nil {
+					writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+					return
+				}
 
 				for _, requirement := range req.Requirements {
 					validateAgainst := table.Metadata(nil)
@@ -269,6 +276,10 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if reqErr := refuseCatalogOnlyCommit(getResp, tableName); reqErr != nil {
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+			return
+		}
+		if reqErr := parseUpdates(); reqErr != nil {
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
@@ -348,7 +359,6 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 
 		metadataVersion := getResp.MetadataVersion + 1
 		metadataFileName := fmt.Sprintf("v%d.metadata.json", metadataVersion)
-		newMetadataLocation := fmt.Sprintf("%s/metadata/%s", strings.TrimSuffix(location, "/"), metadataFileName)
 
 		metadataBytes, err := json.Marshal(newMetadata)
 		if err != nil {
@@ -368,6 +378,10 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 		// strict Iceberg clients reading directly from S3, and that the
 		// FullMetadata persisted in S3Tables stays consistent.
 		metadataBytes = ensureMetadataSpecCompliance(metadataBytes)
+		if err := s3tables.CheckMetadataNesting(metadataBytes); err != nil {
+			writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
+			return
+		}
 		newMetadata, err = table.ParseMetadataBytes(metadataBytes)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to parse committed metadata: "+err.Error())
@@ -383,7 +397,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
 			return
 		}
-		metadataFileName, newMetadataLocation, err = s.stageCommitMetadata(r.Context(), metadataBucket, metadataPath, location, metadataFileName, metadataBytes)
+		metadataFileName, newMetadataLocation, stageToken, err := s.stageOwnedMetadata(r.Context(), metadataBucket, metadataPath, location, metadataFileName, metadataBytes)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save metadata file: "+err.Error())
 			return
@@ -419,10 +433,11 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		// After any other failure the record may point at the file.
+		if registrationRefused(err) {
+			s.discardStagedMetadata(r.Context(), s3tables.GetTablePath(bucketName, flattenNamespacePath(namespace), tableName), metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken)
+		}
 		if isS3TablesConflict(err) {
-			if cleanupErr := s.deleteMetadataFile(r.Context(), metadataBucket, metadataPath, metadataFileName); cleanupErr != nil {
-				glog.V(1).Infof("Iceberg: failed to cleanup metadata file %s on conflict: %v", newMetadataLocation, cleanupErr)
-			}
 			if attempt < maxCommitAttempts {
 				glog.V(1).Infof("Iceberg: CommitTable conflict for %s (attempt %d/%d), retrying", tableName, attempt, maxCommitAttempts)
 				sleepBeforeCommitRetry(attempt)
@@ -432,9 +447,6 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if cleanupErr := s.deleteMetadataFile(r.Context(), metadataBucket, metadataPath, metadataFileName); cleanupErr != nil {
-			glog.V(1).Infof("Iceberg: failed to cleanup metadata file %s after update failure: %v", newMetadataLocation, cleanupErr)
-		}
 		logManagerError("CommitTable UpdateTable", err)
 		writeManagerError(w, err)
 		return

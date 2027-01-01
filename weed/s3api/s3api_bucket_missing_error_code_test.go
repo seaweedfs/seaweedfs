@@ -27,6 +27,7 @@ const testEncryptionBody = `<ServerSideEncryptionConfiguration>` +
 
 func writeSubresource(t *testing.T, filer *fakeLookupFiler, method, bucket, body string, handler func(*S3ApiServer) http.HandlerFunc) (int, string) {
 	t.Helper()
+	setSSES3SuperKeyForTest(t, make([]byte, 32)) // PutBucketEncryption needs one
 	s3a := newHeadBucketTestServer(t, filer)
 	req := httptest.NewRequest(method, "/"+bucket, strings.NewReader(body))
 	req = mux.SetURLVars(req, map[string]string{"bucket": bucket})

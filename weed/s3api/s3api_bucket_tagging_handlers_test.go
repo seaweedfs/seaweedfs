@@ -93,6 +93,7 @@ func TestPutBucketTaggingTagCountLimit(t *testing.T) {
 // The tags, the CORS and the encryption configuration are stored together. Terraform sets
 // and removes them at the same time, and each request has to leave those of the others.
 func TestBucketSettingsChangedAtTheSameTime(t *testing.T) {
+	setSSES3SuperKeyForTest(t, make([]byte, 32)) // for PutBucketEncryption
 	type change struct {
 		name     string
 		handler  func(*S3ApiServer) http.HandlerFunc

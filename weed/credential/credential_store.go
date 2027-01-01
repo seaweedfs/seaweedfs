@@ -15,12 +15,15 @@ var (
 	ErrUserNotFound           = errors.New("user not found")
 	ErrUserAlreadyExists      = errors.New("user already exists")
 	ErrAccessKeyNotFound      = errors.New("access key not found")
+	ErrAccessKeyInUse         = errors.New("access key id is already in use")
 	ErrServiceAccountNotFound = errors.New("service account not found")
 	ErrPolicyNotFound         = errors.New("policy not found")
+	ErrPolicyAlreadyExists    = errors.New("policy already exists")
 	ErrPolicyAlreadyAttached  = errors.New("policy already attached")
 	ErrPolicyNotAttached      = errors.New("policy not attached to user")
 	ErrGroupNotFound          = errors.New("group not found")
 	ErrGroupAlreadyExists     = errors.New("group already exists")
+	ErrGroupPolicyNotKept     = errors.New("the credential store does not keep inline policies of groups. A managed policy can be attached to the group instead")
 	ErrGroupNotEmpty          = errors.New("group is not empty")
 	ErrUserNotInGroup         = errors.New("user is not a member of the group")
 	ErrInvalidName            = errors.New("invalid name")
@@ -146,10 +149,56 @@ type UserCredentials struct {
 // PolicyManager interface for managing IAM policies
 type PolicyManager interface {
 	GetPolicies(ctx context.Context) (map[string]policy_engine.PolicyDocument, error)
+	// CreatePolicy answers ErrPolicyAlreadyExists, and changes nothing, if there is one of the name.
 	CreatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error
 	UpdatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error
 	DeletePolicy(ctx context.Context, name string) error
 	GetPolicy(ctx context.Context, name string) (*policy_engine.PolicyDocument, error)
+}
+
+// ErrPolicyDetailsNotKept answers for a store that is no PolicyDetailsStore.
+var ErrPolicyDetailsNotKept = errors.New("the credential store does not keep the description and the tags of policies")
+
+// getPolicyDetails returns the details of a policy, none if the store does not keep them.
+func getPolicyDetails(ctx context.Context, store CredentialStore, name string) (PolicyDetails, error) {
+	if store, ok := store.(PolicyDetailsStore); ok {
+		return store.GetPolicyDetails(ctx, name)
+	}
+	document, err := store.GetPolicy(ctx, name)
+	if err == nil && document == nil {
+		err = ErrPolicyNotFound
+	}
+	return PolicyDetails{}, err
+}
+
+func changePolicyDetails(ctx context.Context, store CredentialStore, name string, change func(details *PolicyDetails) error) error {
+	if store, ok := store.(PolicyDetailsStore); ok {
+		return store.ChangePolicyDetails(ctx, name, change)
+	}
+	if _, err := getPolicyDetails(ctx, store, name); err != nil {
+		return err
+	}
+	return ErrPolicyDetailsNotKept
+}
+
+// PolicyDetails is what a managed policy has besides its document.
+type PolicyDetails struct {
+	Description string            `json:"description,omitempty"`
+	Tags        []*iam_pb.UserTag `json:"tags,omitempty"`
+}
+
+// PolicyDetailsStore is an optional interface for credential stores that keep the details of
+// managed policies. A policy keeps them when its document is replaced, and they go with it when
+// it is deleted.
+type PolicyDetailsStore interface {
+	// CreatePolicyWithDetails stores a policy together with its details. It answers
+	// ErrPolicyAlreadyExists if there is one of the name, which stays as it is.
+	CreatePolicyWithDetails(ctx context.Context, name string, document policy_engine.PolicyDocument, details PolicyDetails) error
+	// GetPolicyDetails answers ErrPolicyNotFound if there is no such policy.
+	GetPolicyDetails(ctx context.Context, name string) (PolicyDetails, error)
+	// ChangePolicyDetails saves what change makes of the details of a policy. change runs again
+	// if another server was faster, and must not use the store.
+	ChangePolicyDetails(ctx context.Context, name string, change func(details *PolicyDetails) error) error
 }
 
 // unkeptPolicyError answers for a store that cannot keep an inline policy

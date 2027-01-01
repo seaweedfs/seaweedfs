@@ -67,6 +67,7 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 			fs.writeUnauthorized(w, r)
 			return
 		}
+		r = withPathScope(r, claims)
 	}
 
 	// A browser preflights every URL it is about to use, upload URLs included.

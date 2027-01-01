@@ -373,8 +373,15 @@ func TestHostHoldTheGuardGoesAfterACloseWithoutRoom(t *testing.T) {
 			if c.err != nil {
 				s.FailMapWritesForTest(c.err)
 			}
-			v.mustWrite(0, bytes.Repeat([]byte{0x5B}, 4096))
-			v.mustFlush()
+			// The flusher can meet the error before the close does. After EIO the
+			// store then refuses the write or the flush.
+			err = v.write(0, bytes.Repeat([]byte{0x5B}, 4096))
+			if err == nil {
+				err = v.flush()
+			}
+			if err != nil && !errors.Is(s.Stopped(), syscall.EIO) {
+				t.Fatalf("setup: the last write: %v", err)
+			}
 			if c.sync != nil {
 				s.WrapSyncForTest(func(func() error) error { return c.sync })
 				v.mustWrite(1, bytes.Repeat([]byte{0x5C}, 4096))

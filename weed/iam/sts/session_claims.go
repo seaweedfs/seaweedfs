@@ -9,7 +9,14 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 )
+
+// UserSessionRoleName is what the session that a user assumes for itself has in its
+// principal where others have the name of their role. No role can have such a name.
+func UserSessionRoleName(userName string) string {
+	return "user~" + userName
+}
 
 // ComputeParentUser returns a stable per-identity hash derived from the OIDC
 // (sub, iss) tuple. Only the (sub, iss) pair is guaranteed stable across token
@@ -88,6 +95,9 @@ type STSSessionClaims struct {
 	IdentityProvider string `json:"idp"`      // identity_provider
 	ExternalUserId   string `json:"ext_uid"`  // external_user_id
 	ProviderIssuer   string `json:"prov_iss"` // provider_issuer
+	// FromLDAP is set for a user of an LDAP provider. The name of a provider does not
+	// tell its kind.
+	FromLDAP bool `json:"ldap,omitempty"`
 
 	// Request context (optional, for policy evaluation)
 	RequestContext map[string]interface{} `json:"req_ctx,omitempty"`
@@ -116,6 +126,10 @@ type STSSessionClaims struct {
 	// audit field, never a binding — enforcing those would break them.
 	BoundAccessKeyId          string `json:"bind_ak,omitempty"`
 	BoundAccessKeyFingerprint string `json:"bind_fp,omitempty"`
+
+	// BoundResource is what the session was issued for, as the minting service
+	// writes it. The session ends with it.
+	BoundResource string `json:"bind_res,omitempty"`
 }
 
 // NewSTSSessionClaims creates new STS session claims with all required information
@@ -157,19 +171,26 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 		}
 	}
 
+	principal := c.Principal
+	if user := utils.ExtractUserNameFromPrincipal(c.RoleArn); user != "" {
+		// Earlier versions wrote the name of the user as if it was that of a role.
+		principal = strings.Replace(principal, ":assumed-role/"+user+"/", ":assumed-role/"+UserSessionRoleName(user)+"/", 1)
+	}
+
 	return &SessionInfo{
 		SessionId:        c.SessionId,
 		SessionName:      c.SessionName,
 		RoleArn:          c.RoleArn,
 		RoleId:           c.RoleId,
 		AssumedRoleUser:  c.AssumedRole,
-		Principal:        c.Principal,
+		Principal:        principal,
 		Policies:         c.Policies,
 		SessionPolicy:    c.SessionPolicy,
 		ExpiresAt:        expiresAt,
 		IdentityProvider: c.IdentityProvider,
 		ExternalUserId:   c.ExternalUserId,
 		ProviderIssuer:   c.ProviderIssuer,
+		FromLDAP:         c.FromLDAP,
 		RequestContext:   c.RequestContext,
 		IssuedContext:    c.issuedContext,
 		ParentUser:       c.ParentUser,
@@ -178,6 +199,7 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 		// The stored credential the session is bound to, if any
 		BoundAccessKeyId:          c.BoundAccessKeyId,
 		BoundAccessKeyFingerprint: c.BoundAccessKeyFingerprint,
+		BoundResource:             c.BoundResource,
 		// Provide the Subject (sub) from registered claims
 		Subject:     c.Subject,
 		Credentials: credentials,
@@ -266,11 +288,19 @@ func (c *STSSessionClaims) WithOriginOf(session *SessionInfo) *STSSessionClaims 
 	if session.RoleId != "" {
 		c.RoleId = session.RoleId
 	}
+	c.FromLDAP = session.FromLDAP
 	return c.WithIdentityProvider(session.IdentityProvider, session.ExternalUserId, session.ProviderIssuer).
 		WithParentUser(session.ParentUser).
 		WithRequestContext(maps.Clone(session.IssuedContext)).
 		WithSourceAccessKeyId(session.SourceAccessKeyId).
-		WithBoundAccessKey(session.BoundAccessKeyId, session.BoundAccessKeyFingerprint)
+		WithBoundAccessKey(session.BoundAccessKeyId, session.BoundAccessKeyFingerprint).
+		WithBoundResource(session.BoundResource)
+}
+
+// WithBoundResource binds the session to what it is issued for.
+func (c *STSSessionClaims) WithBoundResource(resource string) *STSSessionClaims {
+	c.BoundResource = resource
+	return c
 }
 
 // WithUser makes this a session of the user that another session or an OIDC token belongs

@@ -25,6 +25,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -156,6 +157,46 @@ func prefix(tag string) string {
 	)
 }
 
+// withoutLogsInUse leaves out the files that other running processes write:
+// the one each wrote last. Servers on one machine often share a log directory,
+// and removing an open file loses everything its process still writes to it.
+// The names do not tell which is last: their local time goes back with the clock.
+func withoutLogsInUse(dir string, names []string) (rest []string) {
+	type logFile struct {
+		name    string
+		written time.Time
+	}
+	last := make(map[int]logFile)
+	for _, name := range names {
+		id := logProcessId(name)
+		if id == 0 || id == pid {
+			continue
+		}
+		// A file that is only there compressed is no longer written.
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err == nil && !info.ModTime().Before(last[id].written) {
+			last[id] = logFile{name, info.ModTime()}
+		}
+	}
+	for _, name := range names {
+		id := logProcessId(name)
+		if last[id].name == name && isProcessRunning(id) {
+			continue
+		}
+		rest = append(rest, name)
+	}
+	return rest
+}
+
+// logProcessId returns the process id a log file name ends in, or 0.
+func logProcessId(name string) int {
+	id, err := strconv.Atoi(name[strings.LastIndexByte(name, '.')+1:])
+	if err != nil || id < 0 {
+		return 0
+	}
+	return id
+}
+
 var onceLogDirs sync.Once
 
 // create creates a new log file and returns the file and its filename, which
@@ -190,6 +231,7 @@ func create(tag string, t time.Time) (f *os.File, filename string, err error) {
 				keys = append(keys, bare)
 			}
 			sort.Strings(keys)
+			keys = withoutLogsInUse(dir, keys)
 			for i, bare := range keys {
 				if i > len(keys)-MaxFileCount {
 					break

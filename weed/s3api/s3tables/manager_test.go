@@ -116,6 +116,7 @@ func TestManagerCreateTableBucketRejectsCustomerKeys(t *testing.T) {
 		{"customer key", map[string]interface{}{"sseType": "aws:kms", "kmsKeyArn": "arn:aws:kms:us-east-1:123456789012:key/x"}, false},
 		{"key without a type", map[string]interface{}{"kmsKeyArn": "arn:aws:kms:us-east-1:123456789012:key/x"}, false},
 		{"key on default sse", map[string]interface{}{"sseType": "AES256", "kmsKeyArn": "arn:aws:kms:us-east-1:123456789012:key/x"}, false},
+		{"another field", map[string]interface{}{"sseAlgorithm": "AES256", "note": "x"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := NewManager()

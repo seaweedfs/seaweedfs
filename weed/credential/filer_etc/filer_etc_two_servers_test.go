@@ -202,3 +202,26 @@ func TestInlinePoliciesPutAtTheSameTime(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, policies, users)
 }
+
+// A policy is created only if there is none of the name, in a file of its own or in the old file.
+func TestCreatePolicyKeepsTheOneThatIsStored(t *testing.T) {
+	ctx := context.Background()
+	store, server := newPolicyTestStoreWithServer(t)
+	read, write := testPolicyDocument("s3:GetObject", "arn:aws:s3:::*"), testPolicyDocument("s3:PutObject", "arn:aws:s3:::*")
+	policies := newPoliciesCollection()
+	policies.Policies["legacy"] = read
+	require.NoError(t, store.saveLegacyPoliciesCollection(ctx, policies))
+	require.NoError(t, store.CreatePolicy(ctx, "own", read))
+	beforeWrite(server, func() { assert.NoError(t, otherServer(store).CreatePolicy(ctx, "other", read)) })
+
+	for _, name := range []string{"other", "own", "legacy"} {
+		assert.ErrorIs(t, store.CreatePolicy(ctx, name, write), credential.ErrPolicyAlreadyExists, name)
+		stored, err := store.GetPolicy(ctx, name)
+		require.NoError(t, err)
+		assert.Equal(t, read, *stored, name)
+	}
+	require.NoError(t, store.PutPolicy(ctx, "own", write))
+	stored, err := store.GetPolicy(ctx, "own")
+	require.NoError(t, err)
+	assert.Equal(t, write, *stored)
+}

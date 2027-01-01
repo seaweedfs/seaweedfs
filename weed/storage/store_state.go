@@ -73,8 +73,18 @@ func (st *State) save(state *volume_server_pb.VolumeServerState) error {
 	if err != nil {
 		return fmt.Errorf("failed to serialize store state %v: %s", state, err)
 	}
-	if err := util.WriteFile(st.filePath, binPb, StateFileMode); err != nil {
+	// Written beside it first: a write over the file in place that a full disk or
+	// a crash cuts short loses the state, and the next start stops at what is left.
+	tmpPath := st.filePath + ".tmp"
+	if err = util.WriteFile(tmpPath, binPb, StateFileMode); err == nil {
+		err = os.Rename(tmpPath, st.filePath)
+	}
+	if err != nil {
+		os.Remove(tmpPath)
 		return fmt.Errorf("failed to write store state to %s : %v", st.filePath, err)
+	}
+	if err = util.FsyncDir(filepath.Dir(st.filePath)); err != nil {
+		glog.Warningf("store state in %s: %v", st.filePath, err)
 	}
 
 	st.pb.Store(state)

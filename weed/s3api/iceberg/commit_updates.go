@@ -3,6 +3,8 @@ package iceberg
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/apache/iceberg-go/table"
 )
@@ -59,14 +61,28 @@ type removeStatisticsUpdate struct {
 	SnapshotID int64  `json:"snapshot-id"`
 }
 
+// maxCommitUpdates bounds the updates and the requirements one commit has for a
+// table or view: applying an update can take a pass over those before it.
+// Removals do not count, as older clients expire each snapshot with its own.
+const maxCommitUpdates = 10_000
+
+var errTooManyUpdates = fmt.Errorf("more than %d updates or requirements for one table or view", maxCommitUpdates)
+
 func parseCommitUpdates(rawUpdates []json.RawMessage) (table.Updates, []statisticsUpdate, error) {
 	filtered := make([]json.RawMessage, 0, len(rawUpdates))
 	statisticsUpdates := make([]statisticsUpdate, 0)
+	counted := 0
 
 	for _, raw := range rawUpdates {
 		var action commitAction
 		if err := json.Unmarshal(raw, &action); err != nil {
 			return nil, nil, err
+		}
+
+		if !strings.HasPrefix(action.Action, "remove-") {
+			if counted++; counted > maxCommitUpdates {
+				return nil, nil, errTooManyUpdates
+			}
 		}
 
 		switch action.Action {

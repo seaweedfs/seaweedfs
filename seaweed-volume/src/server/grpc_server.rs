@@ -270,7 +270,22 @@ fn save_state_file(
     }
     use prost::Message;
     let buf = state.encode_to_vec();
-    std::fs::write(path, buf)
+    // Written beside it first: a write in place that is cut short loses the state.
+    let tmp = format!("{}.tmp", path);
+    let saved = std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            std::io::Write::write_all(&mut f, &buf)?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = saved {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = crate::storage::volume::fsync_dir(path) {
+        tracing::warn!("store state in {}: {}", path, e);
+    }
+    Ok(())
 }
 
 /// Load VolumeServerState from a state.pb file (matches Go's State.Load).
@@ -5817,13 +5832,16 @@ impl VolumeServer for VolumeGrpcService {
                 .ok_or_else(|| Status::not_found(format!("not found volume id {}", vid)))?;
         }
 
-        if req.offset < 0
-            || req.size <= 0
-            || req.size > crate::storage::needle::needle::MAX_NEEDLE_DATA_SIZE as i64
-        {
+        // The data is held in memory. Mirrors Go's FetchAndWriteNeedle.
+        let size_limit = self
+            .state
+            .file_size_limit_bytes
+            .max(MAX_REMOTE_CACHE_CHUNK_SIZE)
+            .min(crate::storage::needle::needle::MAX_NEEDLE_DATA_SIZE as i64);
+        if req.offset < 0 || req.size <= 0 || req.size > size_limit {
             return Err(Status::invalid_argument(format!(
-                "invalid read range: offset {} size {}",
-                req.offset, req.size
+                "invalid read range: offset {} size {}, limit {}",
+                req.offset, req.size, size_limit
             )));
         }
         let remote_location = req
@@ -9501,6 +9519,10 @@ impl EcDecodeJob {
     }
 }
 
+/// The largest chunk that the filer caches a remote object in. Mirrors Go's
+/// maxRemoteCacheChunkSize.
+const MAX_REMOTE_CACHE_CHUNK_SIZE: i64 = 256 << 20;
+
 /// The base bound on one `fetch_and_write_needle` replica write, from connect to
 /// the response status. Mirrors the Go volume server's fetchAndWriteReplicaTimeout.
 const FETCH_AND_WRITE_REPLICA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -10323,6 +10345,75 @@ mod tests {
                 assert!(read.is_err(), "size {size} left a local write");
             }
         }
+        http.abort();
+    }
+
+    /// A chunk over the limit is refused before the remote is asked for it, and
+    /// a store that answers with more than the range is not read to the end.
+    #[tokio::test]
+    async fn fetch_and_write_needle_bounds_what_it_reads() {
+        use crate::pb::remote_pb::{RemoteConf, RemoteStorageLocation};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const PART: usize = 64 * 1024;
+        const PARTS: usize = 4096;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let (asked, parts_sent) = (requests.clone(), sent.clone());
+        let http = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                let parts_sent = parts_sent.clone();
+                async move {
+                    axum::body::Body::from_stream(futures::stream::iter((0..PARTS).map(
+                        move |_| {
+                            parts_sent.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, std::io::Error>(bytes::Bytes::from_static(&[0u8; PART]))
+                        },
+                    )))
+                }
+            });
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let fetch = async |size: i64| {
+            service
+                .fetch_and_write_needle(Request::new(
+                    volume_server_pb::FetchAndWriteNeedleRequest {
+                        volume_id: 1,
+                        needle_id: 777,
+                        cookie: 0xaa,
+                        size,
+                        remote_conf: Some(RemoteConf {
+                            r#type: "s3".into(),
+                            name: "bounded".into(),
+                            s3_endpoint: endpoint.clone(),
+                            s3_force_path_style: true,
+                            s3_access_key: "fixture".into(),
+                            s3_secret_key: "fixture".into(),
+                            ..Default::default()
+                        }),
+                        remote_location: Some(RemoteStorageLocation {
+                            bucket: "bucket".into(),
+                            path: "object".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .unwrap_err()
+        };
+
+        let err = fetch(MAX_REMOTE_CACHE_CHUNK_SIZE + 1).await;
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+        assert_eq!(requests.load(Ordering::SeqCst), 0, "the remote was asked");
+
+        let err = fetch(10).await;
+        assert!(err.message().contains("bytes, want 10"), "{err}");
+        let sent = sent.load(Ordering::SeqCst);
+        assert!(sent < PARTS, "all {sent} parts were read");
         http.abort();
     }
 
@@ -20137,30 +20228,62 @@ mod tests {
         assert_eq!(state.state_version.load(Ordering::Relaxed), 0);
         std::fs::remove_dir(&path).unwrap();
 
-        // Opening a FIFO to write waits for a reader, as a slow disk would.
-        let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // Opening a FIFO to write waits for a reader, as a slow disk would. It
+        // cannot be synced, so this save then fails.
+        let tmp_path = tmp.path().join("state.pb.tmp");
+        let fifo = std::ffi::CString::new(tmp_path.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
         let (finish, finished) = std::sync::mpsc::channel::<()>();
         let disk = std::thread::spawn(move || {
             let held = finished.recv_timeout(std::time::Duration::from_secs(10));
-            std::fs::read(&path).unwrap();
+            std::fs::read(&tmp_path).unwrap();
             held.is_ok()
         });
-        let saving = tokio::spawn(async move { service.set_state(enter()).await });
+        let service = Arc::new(service);
+        let saver = service.clone();
+        let saving = tokio::spawn(async move { saver.set_state(enter()).await });
         let mut published_early = false;
         for _ in 0..100 {
             published_early |= state.maintenance.load(Ordering::Relaxed);
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
         let _ = finish.send(());
-        let saved = saving.await.unwrap().unwrap().into_inner().state.unwrap();
+        saving.await.unwrap().unwrap_err();
         assert!(disk.join().unwrap(), "the save held the runtime worker");
         assert!(
-            !published_early,
+            !published_early && !state.maintenance.load(Ordering::Relaxed),
             "in maintenance before the state was saved"
         );
+        assert!(!path.exists() && !tmp.path().join("state.pb.tmp").exists());
+
+        let saved = service.set_state(enter()).await.unwrap();
+        let saved = saved.into_inner().state.unwrap();
+        assert_eq!(load_state_file(path.to_str().unwrap()), Some(saved.clone()));
         assert!(saved.maintenance && state.maintenance.load(Ordering::Relaxed));
         assert_eq!(state.state_version.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_save_replaces_the_state_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.pb");
+        let path = path.to_str().unwrap();
+        let old = volume_server_pb::VolumeServerState {
+            maintenance: true,
+            version: 1,
+        };
+        let new = volume_server_pb::VolumeServerState {
+            maintenance: false,
+            version: 2,
+        };
+        save_state_file(path, &old).unwrap();
+        let before = tmp.path().join("before");
+        std::fs::hard_link(path, &before).unwrap();
+        save_state_file(path, &new).unwrap();
+
+        assert_eq!(load_state_file(before.to_str().unwrap()), Some(old));
+        assert_eq!(load_state_file(path), Some(new));
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
     }
 
     /// A shard that fails to mount stops the batch, but the shards mounted

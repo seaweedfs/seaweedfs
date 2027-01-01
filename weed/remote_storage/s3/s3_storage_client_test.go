@@ -676,6 +676,29 @@ func TestS3ReadIfMatch(t *testing.T) {
 	}
 }
 
+// endlessRoundTripper answers any range with a body that does not end.
+type endlessRoundTripper struct{ read int64 }
+
+func (e *endlessRoundTripper) Read(p []byte) (int, error) {
+	e.read += int64(len(p))
+	if e.read > 64<<20 {
+		return 0, errors.New("read on and on")
+	}
+	return len(p), nil
+}
+
+func (e *endlessRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusPartialContent, Body: io.NopCloser(e), Header: http.Header{}, Request: req}, nil
+}
+
+func TestS3ReadFileStopsAtTheRange(t *testing.T) {
+	store := &endlessRoundTripper{}
+	loc := &remote_pb.RemoteStorageLocation{Name: "test", Bucket: "bucket", Path: "/obj.bin"}
+	_, err := newS3ClientWithTransport(t, store, false).ReadFile(loc, 2, 10)
+	require.ErrorContains(t, err, "more than the 10 bytes of the range")
+	require.Less(t, store.read, int64(1<<20))
+}
+
 func TestIsNoSuchKey(t *testing.T) {
 	require.True(t, isNoSuchKey(fmt.Errorf("download: %w", awserr.New(awss3.ErrCodeNoSuchKey, "missing", nil))))
 	require.False(t, isNoSuchKey(awserr.New(awss3.ErrCodeNoSuchBucket, "missing", nil)))

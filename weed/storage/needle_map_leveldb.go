@@ -103,7 +103,7 @@ func newLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Option
 	m.indexFile = indexFile
 	idxStat, err := indexFile.Stat()
 	if err != nil {
-		glog.Fatalf("stat file %s: %v", indexFile.Name(), err)
+		return nil, fmt.Errorf("stat %s: %w", indexFile.Name(), err)
 	}
 	// Only the counters a clean close saved for this .idx prove that the
 	// database holds every row.
@@ -134,10 +134,9 @@ func newLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Option
 	glog.V(1).Infof("Loading %s... , watermark: %d", dbFileName, getWatermark(m.db))
 	m.recordCount = uint64(m.indexFileOffset / NeedleMapEntrySize)
 	watermark := (m.recordCount / watermarkBatchSize) * watermarkBatchSize
-	err = setWatermark(m.db, watermark)
-	if err != nil {
-		glog.Fatalf("set watermark for %s error: %s\n", dbFileName, err)
-		return
+	if err = setWatermark(m.db, watermark); err != nil {
+		m.db.Close()
+		return nil, fmt.Errorf("set watermark of %s: %w", dbFileName, err)
 	}
 	m.mapMetric = *mm
 	m.ldbTimeout = ldbTimeout
@@ -518,20 +517,17 @@ func (m *LevelDbNeedleMap) UpdateNeedleMap(v *Volume, indexFile *os.File, opts *
 	}
 	m.db = db
 
-	stat, e := indexFile.Stat()
-	if e != nil {
-		glog.Fatalf("stat file %s: %v", indexFile.Name(), e)
-		return e
+	stat, err := indexFile.Stat()
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", indexFile.Name(), err)
 	}
 	m.indexFileOffset = stat.Size()
 	m.recordCount = uint64(stat.Size() / NeedleMapEntrySize)
 
 	//set watermark
 	watermark := (m.recordCount / watermarkBatchSize) * watermarkBatchSize
-	err = setWatermark(db, uint64(watermark))
-	if err != nil {
-		glog.Fatalf("setting watermark failed %s: %v", indexFile.Name(), err)
-		return err
+	if err = setWatermark(db, watermark); err != nil {
+		return fmt.Errorf("set watermark of %s: %w", levelDbFile, err)
 	}
 	v.nm = m
 	v.tmpNm = nil
@@ -542,7 +538,7 @@ func (m *LevelDbNeedleMap) UpdateNeedleMap(v *Volume, indexFile *os.File, opts *
 		m.accessFlag = 0
 		go lazyLoadingRoutine(m)
 	}
-	return e
+	return nil
 }
 
 func (m *LevelDbNeedleMap) DoOffsetLoading(v *Volume, indexFile *os.File, startFrom uint64) (err error) {
@@ -662,8 +658,8 @@ func reloadLdb(m *LevelDbNeedleMap) (err error) {
 			m.db, err = leveldb.RecoverFile(m.dbFileName, m.ldbOpts)
 		}
 		if err != nil {
-			glog.Fatalf("RecoverFile %s failed:%v", m.dbFileName, err)
-			return err
+			m.db = nil // tried again at the next access
+			return fmt.Errorf("reload %s: %w", m.dbFileName, err)
 		}
 	}
 	return nil
