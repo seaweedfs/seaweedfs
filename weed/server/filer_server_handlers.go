@@ -85,11 +85,12 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 			if (r.Method == http.MethodPost || r.Method == http.MethodPut) && fs.refuseUploadForMemoryPressure(w, r) {
 				return
 			}
-			fs.proxyToVolumeServer(w, r, fileId)
 			stats.FilerHandlerCounter.WithLabelValues(stats.ChunkProxy).Inc()
 			// Name the deferred observation after the proxy rather than
 			// observing a second time, which would count the request twice.
+			// An answer that breaks off panics, so this comes first.
 			requestMethod = stats.ChunkProxy
+			fs.proxyToVolumeServer(w, r, fileId)
 			return
 		}
 	}
