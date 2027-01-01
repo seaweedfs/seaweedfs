@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/filer/store_test"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -108,4 +109,29 @@ func TestUserHasServiceAccountIds(t *testing.T) {
 	alice, err := store.GetUser(ctx, "alice")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"sa:alice:1"}, alice.ServiceAccountIds)
+}
+
+// Two servers create the same user at the same time. One of them is told that it exists.
+func TestUserCreatedByTwoServers(t *testing.T) {
+	db := store_test.NewPostgresTestDatabase(t)
+	servers := []*PostgresStore{newTestStore(t, db), newTestStore(t, db)}
+	for i := range 20 {
+		errs := make([]error, len(servers))
+		var wg sync.WaitGroup
+		for s, server := range servers {
+			wg.Go(func() {
+				errs[s] = server.CreateUser(context.Background(), &iam_pb.Identity{Name: fmt.Sprint("user", i)})
+			})
+		}
+		wg.Wait()
+		created := 0
+		for _, err := range errs {
+			if err == nil {
+				created++
+			} else {
+				assert.ErrorIs(t, err, credential.ErrUserAlreadyExists)
+			}
+		}
+		assert.Equal(t, 1, created)
+	}
 }

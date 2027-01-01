@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
@@ -430,6 +432,11 @@ func (store *PostgresStore) CreateUser(ctx context.Context, identity *iam_pb.Ide
 		"INSERT INTO users (username, email, account_data, actions, policy_names, certificates, disabled, tags) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
 		identity.Name, "", jsonbParam(accountDataJSON), jsonbParam(actionsJSON), jsonbParam(policyNamesJSON), jsonbParam(certificatesJSON), identity.Disabled, jsonbParam(tagsJSON))
 	if err != nil {
+		// Another server was first, after the check above.
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return credential.ErrUserAlreadyExists
+		}
 		glog.Errorf("credential postgres: CreateUser insert failed user=%s: %v", identity.Name, err)
 		return fmt.Errorf("failed to insert user: %w", err)
 	}
