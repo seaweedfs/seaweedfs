@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -202,6 +203,9 @@ func (s *tableState) loadMetadata(ctx context.Context, client filer_pb.SeaweedFi
 	content, err := readEntryContent(ctx, client, entry, s.MetadataLocation)
 	if err != nil {
 		return fmt.Errorf("load metadata file %s: %w", s.MetadataLocation, err)
+	}
+	if content, err = repl_util.DecryptContent(client, content, entry); err != nil {
+		return fmt.Errorf("decrypt metadata file %s: %w", s.MetadataLocation, err)
 	}
 	meta, err := s3tables.ParseTableMetadata(content)
 	if err != nil {

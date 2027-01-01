@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/twmb/avro"
@@ -810,7 +811,7 @@ func (s *Server) lookupMetadataEntry(ctx context.Context, bucketName, tablePath,
 // itself.
 func (s *Server) readMetadataEntry(ctx context.Context, entry *filer_pb.Entry) ([]byte, error) {
 	if len(entry.Content) > 0 || len(entry.GetChunks()) == 0 {
-		return entry.Content, nil
+		return s3_sse.MaybeDecryptContent(entry.Content, entry)
 	}
 	if size := filer.FileSize(entry); size > maxRepairableManifestSize {
 		return nil, fmt.Errorf("%s is %d bytes, larger than the %d byte repair limit", entry.Name, size, maxRepairableManifestSize)
@@ -825,5 +826,5 @@ func (s *Server) readMetadataEntry(ctx context.Context, entry *filer_pb.Entry) (
 	if err := filer.StreamContent(lookup, &buf, entry.GetChunks(), 0, int64(filer.FileSize(entry))); err != nil {
 		return nil, fmt.Errorf("read %s: %w", entry.Name, err)
 	}
-	return buf.Bytes(), nil
+	return s3_sse.MaybeDecryptContent(buf.Bytes(), entry)
 }
