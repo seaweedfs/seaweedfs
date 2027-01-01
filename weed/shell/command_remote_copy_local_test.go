@@ -402,6 +402,43 @@ func remoteCopyLocalDeletes(t *testing.T, commandEnv *CommandEnv, dir string) (d
 	return deletes
 }
 
+type uploadRemote struct {
+	*objectRemote
+	duringUpload func()
+}
+
+func (r *uploadRemote) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, error) {
+	return r, nil
+}
+
+func (r *uploadRemote) WriteFile(*remote_pb.RemoteStorageLocation, *filer_pb.Entry, io.Reader) (*filer_pb.RemoteEntry, error) {
+	r.duringUpload()
+	return remoteStamp("v1"), nil
+}
+
+func TestRemoteCopyLocalKeepsWhatIsWrittenMeanwhile(t *testing.T) {
+	file := func(content string) *filer_pb.Entry {
+		return &filer_pb.Entry{Content: []byte(content), Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(content))}}
+	}
+	for _, written := range []string{"", "new"} {
+		fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{"/mnt/a": file("old")}, nil)
+		remote_storage.RemoteStorageClientMakers[conf.Type] = &uploadRemote{fake.remote, func() {
+			if written != "" {
+				fake.write("/mnt/a", file(written))
+			}
+		}}
+		err := (&commandRemoteCopyLocal{}).doLocalToRemoteCopy(newFsDuTestCommandEnv(t, fake), io.Discard, "/mnt", loc, "/mnt", conf, 1, false, false, false, newTestFileFilter("", ""))
+
+		entry, want := fake.entries["/mnt/a"], "old"
+		if written != "" {
+			want = written
+		}
+		if string(entry.Content) != want || (entry.RemoteEntry == nil) != (written != "") || (err == nil) != (written == "") {
+			t.Errorf("written meanwhile %q: content %q, remote %v, error %v", written, entry.Content, entry.RemoteEntry, err)
+		}
+	}
+}
+
 func TestFileFilter_matchesName(t *testing.T) {
 	tests := []struct {
 		name     string
