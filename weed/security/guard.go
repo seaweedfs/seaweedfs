@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -306,7 +307,13 @@ func (g *Guard) UpdateWhiteList(whiteList []string) {
 			}
 			whiteListCIDR[ip] = cidrnet
 		} else {
-			whiteListIp[ip] = struct{}{}
+			// Unlike net.ParseIP it takes the zone of a link-local address.
+			addr, err := netip.ParseAddr(ip)
+			if err != nil {
+				glog.Errorf("Parse IP address %s in whitelist failed: %v", ip, err)
+				continue
+			}
+			whiteListIp[addr.Unmap().String()] = struct{}{}
 		}
 	}
 	g.updateMu.Lock()

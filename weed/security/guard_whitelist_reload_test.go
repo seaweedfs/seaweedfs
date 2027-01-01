@@ -73,7 +73,7 @@ func TestReloadWhiteList(t *testing.T) {
 	requireAdmitted("10.0.0.4")
 
 	// Entries of which none is valid never admit everyone.
-	for _, invalid := range []string{`"10.0.0.0/x"`, `"10.0.0.0/33,10.0.0.1/"`, `" "`, `","`, `["10.0.0.0/x"]`} {
+	for _, invalid := range []string{`"10.0.0.0/x"`, `"10.0.0.0/33,10.0.0.1/"`, `"999.999.999.999,localhost"`, `" "`, `","`, `["10.0.0.0/x"]`} {
 		content := "[guard]\nwhite_list = " + invalid + "\n"
 		start([]string{"10.0.0.1", "10.0.0.2"})
 		reload(content)
@@ -93,7 +93,7 @@ func TestReloadWhiteList(t *testing.T) {
 		require.Error(t, g.CheckWhiteList())
 		g.UpdateSigningKeys("key", 0, "", 0, "", "")
 		requireAdmitted()
-		reload("[guard]\nwhite_list = \"10.0.0.0/x,10.0.0.1,\"\n")
+		reload("[guard]\nwhite_list = \"10.0.0.0/x,10.0.0,10.0.0.1,\"\n")
 		requireAdmitted("10.0.0.1")
 		require.NoError(t, g.CheckWhiteList())
 	}

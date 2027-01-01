@@ -10839,10 +10839,14 @@ mod tests {
                 vec![
                     ("[guard]\nwhite_list = \"10.0.0.0/x\"\n", "1,2"),
                     ("[guard]\nwhite_list = \"10.0.0.0/33,10.0.0.1/\"\n", "1,2"),
+                    (
+                        "[guard]\nwhite_list = \"999.999.999.999,localhost\"\n",
+                        "1,2",
+                    ),
                     ("[guard]\nwhite_list = \" \"\n", "1,2"),
                     ("[guard]\nwhite_list = \",\"\n", "1,2"),
                     ("[guard]\nwhite_list = [\"10.0.0.0/x\"]\n", "1,2"),
-                    ("[guard]\nwhite_list = \"10.0.0.0/x,10.0.0.1,\"\n", "1"),
+                    ("[guard]\nwhite_list = \"10.0.0.0/x,10.0.0,10.0.0.1,\"\n", "1"),
                     (
                         "[guard]\nwhite_list = [\"10.0.0.2\", \"10.0.0.3\"]\n",
                         "2,3",
