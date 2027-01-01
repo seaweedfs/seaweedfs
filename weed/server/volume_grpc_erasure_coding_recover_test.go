@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -305,5 +306,57 @@ func TestVolumeEcShardsMount_RecoverMissingIndex(t *testing.T) {
 		if _, ok := ev.FindEcVolumeShard(sid); !ok {
 			t.Errorf("shard %d.%d not registered after recovery", vid, sid)
 		}
+	}
+}
+
+// slowIndexPeer stops in the middle of the .ecx until the receiver has a file for
+// it, and reports the files it was asked for while the receiver had a final .ecx.
+type slowIndexPeer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	ecxPath string
+	early   chan string
+}
+
+func (p *slowIndexPeer) CopyFile(req *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
+	half := &volume_server_pb.CopyFileResponse{FileContent: make([]byte, types.NeedleMapEntrySize), ModifiedTsNs: 1}
+	if req.Ext == ".ecx" {
+		if err := stream.Send(half); err != nil {
+			return err
+		}
+		for started := false; !started && stream.Context().Err() == nil; time.Sleep(time.Millisecond) {
+			files, _ := filepath.Glob(p.ecxPath + "*")
+			started = len(files) > 0
+		}
+	}
+	if _, err := os.Stat(p.ecxPath); err == nil {
+		p.early <- req.Ext
+	}
+	if req.Ext == ".ecx" {
+		return stream.Send(half)
+	}
+	return nil
+}
+
+func TestFetchEcIndexFromPeers_NoIndexInPlaceBeforeAllIsCopied(t *testing.T) {
+	vid := needle.VolumeId(6192)
+	dir := t.TempDir()
+	ecxPath := erasure_coding.EcShardFileName("", dir, int(vid)) + ".ecx"
+	source := &slowIndexPeer{ecxPath: ecxPath, early: make(chan string, 3)}
+	port := serveGrpc(t, func(s *grpc.Server) { volume_server_pb.RegisterVolumeServerServer(s, source) })
+	receiver := &VolumeServer{
+		store:          newRecoverTestStore(t, dir),
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}
+
+	m := storage.EcVolumeMissingIndex{VolumeId: vid, IdxDir: dir, DataDir: dir}
+	if !receiver.fetchEcIndexFromPeers([]pb.ServerAddress{pb.NewServerAddress("127.0.0.1", port-10000, port)}, m) {
+		t.Fatal("the index was not fetched")
+	}
+	close(source.early)
+	for ext := range source.early {
+		t.Errorf("a server that stops while it copies the %s keeps the .ecx and mounts the shards with it", ext)
+	}
+	if fi, err := os.Stat(ecxPath); err != nil || fi.Size() != 2*types.NeedleMapEntrySize {
+		t.Errorf("fetched .ecx: %v, %v", fi, err)
 	}
 }
