@@ -99,6 +99,17 @@ func (g *Guard) VerificationKeys(isWrite bool) (signingKey, previousSigningKey S
 	return st.readSigningKey, st.previousReadSigningKey
 }
 
+// ChunkManifestKeys returns what signs and verifies a JWT for storing a chunk
+// manifest: the write keys, or the read keys when only those are set, since a
+// read of the manifest also reads the chunks it lists.
+func (g *Guard) ChunkManifestKeys() (signingKey, previousSigningKey SigningKey, expiresAfterSec int) {
+	st := g.state.Load()
+	if len(st.signingKey) == 0 {
+		return st.readSigningKey, st.previousReadSigningKey, st.readExpiresAfterSec
+	}
+	return st.signingKey, st.previousSigningKey, st.expiresAfterSec
+}
+
 func (g *Guard) WhiteList(f http.HandlerFunc) http.HandlerFunc {
 	if !g.state.Load().isWriteActive {
 		//if no security needed, just skip all checking

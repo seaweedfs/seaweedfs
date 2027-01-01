@@ -34,6 +34,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // A bucket creation lists collections. The RPC carried no deadline, so a
@@ -154,18 +156,23 @@ func decodeContinuationToken(token string) (string, error) {
 }
 
 // bucketVisibleToIdentity reports whether ListBuckets should include the bucket:
-// the identity owns it or has explicit permission to list it.
-func (s3a *S3ApiServer) bucketVisibleToIdentity(r *http.Request, bucket, owner string, identity *Identity) bool {
+// the identity owns it or has explicit permission to list it. It is an error if
+// the bucket cannot be read to decide that.
+func (s3a *S3ApiServer) bucketVisibleToIdentity(r *http.Request, bucket, owner string, identity *Identity) (bool, error) {
 	if !s3a.iam.isEnabled() {
-		return true
+		return true, nil
 	}
 	if !identity.allowsPermissionBoundary(r, s3_constants.ACTION_LIST, bucket, "") {
-		return false
+		return false, nil
 	}
 	if isBucketOwnedByIdentity(owner, identity) {
-		return true
+		return true, nil
 	}
-	return s3a.iam.VerifyActionPermission(r, identity, s3_constants.ACTION_LIST, bucket, "") == s3err.ErrNone
+	errCode := s3a.iam.VerifyActionPermission(r, identity, s3_constants.ACTION_LIST, bucket, "")
+	if errCode == s3err.ErrInternalError {
+		return false, fmt.Errorf("bucket %s cannot be read to check the access to it", bucket)
+	}
+	return errCode == s3err.ErrNone, nil
 }
 
 // scanVisibleBuckets pages through /buckets and collects up to maxBuckets
@@ -186,7 +193,11 @@ func (s3a *S3ApiServer) scanVisibleBuckets(r *http.Request, identity *Identity, 
 			if !entry.IsDirectory || strings.HasPrefix(entry.Name, ".") {
 				continue
 			}
-			if !s3a.bucketVisibleToIdentity(r, entry.Name, bucketEntryOwner(entry), identity) {
+			visible, err := s3a.bucketVisibleToIdentity(r, entry.Name, bucketEntryOwner(entry), identity)
+			if err != nil {
+				return nil, "", err
+			}
+			if !visible {
 				continue
 			}
 			buckets = append(buckets, ListAllMyBucketsEntry{
@@ -213,7 +224,7 @@ func (s3a *S3ApiServer) scanVisibleBuckets(r *http.Request, identity *Identity, 
 //
 // Ownership rules:
 // - Admin users: considered owners of all buckets
-// - Non-admin users: own buckets whose owner id matches identity.Name
+// - Non-admin users: own buckets whose owner id matches identity.Name or formerOwnerID
 // - Buckets without owner metadata are not owned by anyone (except admins)
 func isBucketOwnedByIdentity(owner string, identity *Identity) bool {
 	if identity == nil {
@@ -227,7 +238,7 @@ func isBucketOwnedByIdentity(owner string, identity *Identity) bool {
 
 	// Non-admin users with no name cannot own buckets.
 	// This prevents misconfigured identities from matching buckets with empty owner IDs.
-	return identity.Name != "" && identity.Name == owner
+	return owner != "" && (owner == identity.Name || owner == identity.formerOwnerID)
 }
 
 func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request) {
@@ -256,6 +267,11 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	// Get authenticated identity from context (secure, cannot be spoofed)
 	currentIdentityId := s3_constants.GetIdentityNameFromContext(r)
 
+	if _, errCode := putObjectACLValue(r, nil, s3_constants.AmzCannedAcl); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
 	// Parse any requested bucket ACL (canned ACL or grant headers) up front so it
 	// can be validated, persisted on creation, and factored into the already-exists
 	// response. A "private" canned ACL is the default and counts as no explicit ACL.
@@ -274,6 +290,11 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidBucketAclWithObjectOwnership)
 		return
 	}
+	tags, errCode := newBucketTags(r)
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	// As in AWS, s3:CreateBucket alone does not allow these settings.
 	var subresources []string
 	if ownership != "" {
@@ -284,6 +305,9 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	}
 	if objectLockEnabled {
 		subresources = append(subresources, "object-lock", "versioning")
+	}
+	if len(tags) > 0 {
+		subresources = append(subresources, "tagging")
 	}
 	if s3a.iam.isEnabled() {
 		for _, subresource := range subresources {
@@ -310,6 +334,15 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			aclGrantsBytes = grantsBytes
+		}
+	}
+
+	var metadataBytes []byte
+	if len(tags) > 0 {
+		if metadataBytes, err = (&BucketMetadata{Tags: tags}).marshal(); err != nil {
+			glog.Errorf("PutBucketHandler: tags of %s: %v", bucket, err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+			return
 		}
 	}
 
@@ -357,8 +390,10 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 
 	// If collection exists but bucket directory doesn't, this is an inconsistent state
 	// that can occur when a previous bucket deletion partially completed (collection
-	// deletion failed but directory deletion succeeded, or volumes were recreated).
-	// Recover by proceeding to create the missing bucket directory.
+	// deletion failed but directory deletion succeeded, or volumes were recreated),
+	// or another client uses a collection of that name.
+	// Proceed to create the missing bucket directory. The filer keeps the collection
+	// when this bucket is deleted.
 	if collectionExists {
 		glog.Warningf("PutBucketHandler: collection exists but bucket directory missing for %s, recovering by creating bucket directory", bucket)
 	}
@@ -391,6 +426,10 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 				entry.Extended = make(map[string][]byte)
 			}
 			entry.Extended[s3_constants.ExtOwnershipKey] = []byte(ownership)
+		}
+
+		if len(metadataBytes) > 0 {
+			entry.Content = metadataBytes
 		}
 
 		// Set Object Lock configuration atomically during bucket creation
@@ -555,9 +594,31 @@ func (s3a *S3ApiServer) DeleteBucketHandler(w http.ResponseWriter, r *http.Reque
 	}
 	// The filer resolves and drops the bucket's collection inside the delete;
 	// it keeps a shared one rather than risk another bucket's volumes.
-	err := s3a.rm(r.Context(), s3a.option.BucketsPath, bucket, false, true)
+	holdsLockedObject := false
+	err := retryFilerOp(r.Context(), "rm bucket "+bucket, func() error {
+		return s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			_, err := filer_pb.DoRemoveRequest(r.Context(), client, &filer_pb.DeleteEntryRequest{
+				Directory:            s3a.option.BucketsPath,
+				Name:                 bucket,
+				IsDeleteData:         true, // what a kept collection would hold on to
+				IsRecursive:          true,
+				IgnoreRecursiveError: true,
+				// one can be stored behind the checks above
+				RefuseObjectLocked: true,
+			})
+			if holdsLockedObject = status.Code(err) == codes.FailedPrecondition; holdsLockedObject {
+				return nil // an answer: neither sent again nor to another filer
+			}
+			return err
+		})
+	})
 	if err != nil {
+		glog.Errorf("DeleteBucketHandler: delete bucket %s: %v", bucket, err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		return
+	}
+	if holdsLockedObject {
+		s3err.WriteErrorResponse(w, r, s3err.ErrBucketNotEmpty)
 		return
 	}
 
@@ -722,7 +783,7 @@ func (s3a *S3ApiServer) existingBucketError(r *http.Request, bucket, currentIden
 	}
 
 	// Different owner: the name is taken in the shared namespace.
-	if existingOwnerId != "" && existingOwnerId != currentIdentityId {
+	if existingOwnerId != "" && existingOwnerId != currentIdentityId && !isFormerOwner(r, existingOwnerId) {
 		glog.V(3).Infof("PutBucketHandler: bucket %s owned by %s, requested by %s", bucket, existingOwnerId, currentIdentityId)
 		return s3err.ErrBucketAlreadyExists
 	}
@@ -1003,6 +1064,13 @@ func (s3a *S3ApiServer) verifyBucketAdmin(r *http.Request, identity *Identity, b
 		query := adminReq.URL.Query()
 		query.Set(subresource, "")
 		adminReq.URL.RawQuery = query.Encode()
+	} else {
+		// These headers are for the object of the upload, not for the bucket it creates.
+		adminReq.Header = r.Header.Clone()
+		for _, name := range []string{s3_constants.AmzCannedAcl, s3_constants.AmzAclFullControl, s3_constants.AmzAclRead, s3_constants.AmzAclReadAcp,
+			s3_constants.AmzAclWrite, s3_constants.AmzAclWriteAcp, s3_constants.AmzObjectOwnership, s3_constants.AmzBucketObjectLockEnabled} {
+			adminReq.Header.Del(name)
+		}
 	}
 	return s3a.iam.VerifyActionPermission(adminReq, identity, s3_constants.ACTION_ADMIN, bucket, "") == s3err.ErrNone
 }
@@ -1056,6 +1124,7 @@ func buildResourceARN(bucket, object string) string {
 // caller with credentials that allow no more may read what everyone may.
 func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Action) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		scrubInternalHeaders(r)
 		bucket, object := s3_constants.GetBucketAndObject(r)
 		if objectRequest, deferred := s3a.deferAnonymousObjectRead(r, action, bucket, object); deferred {
 			handler(w, objectRequest)
@@ -1066,11 +1135,19 @@ func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Acti
 
 		glog.V(4).Infof("AuthWithPublicRead: bucket=%s, object=%s, authType=%v, isAnonymous=%v", bucket, object, authType, isAnonymous)
 
+		// An object read that was not deferred names a subresource: what its bucket
+		// grants to the public says nothing about it.
+		decidedOnEntry := object != "" && s3a.iam.isEnabled() && !isSOSAPIObject(strings.TrimPrefix(object, "/"))
+
 		// For anonymous requests, check if bucket allows public read via bucket policies or ACLs
-		if isAnonymous {
+		if isAnonymous && !decidedOnEntry {
 			// Loading the bucket config on a cache miss also refreshes the
 			// compiled policy, so a remotely deleted policy cannot leave a
 			// stale verdict in the engine.
+			if errCode := s3a.iam.loadBucketPolicy(bucket); errCode != s3err.ErrNone {
+				s3err.WriteErrorResponse(w, r, errCode)
+				return
+			}
 			isPublic := s3a.isBucketPublicRead(bucket)
 			glog.V(4).Infof("AuthWithPublicRead: bucket=%s, isPublicACL=%v", bucket, isPublic)
 

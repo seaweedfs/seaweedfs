@@ -1175,6 +1175,8 @@ func (fs *WebDavFileSystem) removeAll(ctx context.Context, fullFilePath string, 
 			IsRecursive:      recursive,
 			Signatures:       []int32{fs.signature},
 			ExpectedExtended: s3_objectlock.ObjectLockState(entry),
+			// an object can be stored behind the check above
+			RefuseObjectLocked: true,
 		})
 		return err
 	})
@@ -1238,6 +1240,7 @@ func (fs *WebDavFileSystem) rename(ctx context.Context, oldName, newName string,
 			NewDirectory:       newDir,
 			NewName:            newBaseName,
 			FailIfTargetExists: failIfExists,
+			RefuseObjectLocked: true,
 		}
 
 		_, err := client.AtomicRenameEntry(ctx, request)

@@ -25,7 +25,7 @@ type requestSignature struct {
 	signedAt          time.Time // zero if the signature does not tell
 }
 
-type formUploadKey struct{}
+type signatureKey struct{}
 
 // WithFormUpload marks a signed browser-based POST upload, whose signature is a
 // form field that RequestConditionValues cannot see. signedAt is zero for a
@@ -35,15 +35,23 @@ func WithFormUpload(ctx context.Context, signedAt time.Time) context.Context {
 	if signedAt.IsZero() {
 		signature.version = signatureV2
 	}
-	return context.WithValue(ctx, formUploadKey{}, signature)
+	return context.WithValue(ctx, signatureKey{}, signature)
+}
+
+// WithSignatureOf makes a request under ctx, made on behalf of r, have the signature of r.
+func WithSignatureOf(ctx context.Context, r *http.Request) context.Context {
+	if signature, signed := signatureOf(r); signed {
+		return context.WithValue(ctx, signatureKey{}, signature)
+	}
+	return ctx
 }
 
 // signatureOf returns the signature that the request is authenticated with. A request can
 // come with several, of which authentication checks one and ignores the others, so they
 // are looked for in its order. Else a header that nobody checks would decide a policy.
 func signatureOf(r *http.Request) (signature requestSignature, signed bool) {
-	if form, ok := r.Context().Value(formUploadKey{}).(requestSignature); ok {
-		return form, true
+	if given, ok := r.Context().Value(signatureKey{}).(requestSignature); ok {
+		return given, true
 	}
 	header, query := r.Header.Get("Authorization"), r.URL.Query()
 	inHeader := strings.HasPrefix(header, signatureV4)

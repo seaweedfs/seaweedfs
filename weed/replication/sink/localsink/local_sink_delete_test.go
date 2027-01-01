@@ -346,3 +346,22 @@ func TestReplayedEventsBelowAFile(t *testing.T) {
 		})
 	}
 }
+
+// The source can have an older null object at the path of a key whose latest
+// version is a delete marker.
+func TestDeleteEntryLatestDoesNotAskTheSource(t *testing.T) {
+	dir := t.TempDir()
+	localSink := &LocalSink{}
+	localSink.initialize(dir, false)
+	localSink.SetSourceFiler(startLiveSourceFiler(t, &liveSourceFiler{live: stampedEntry("x", 300, 30, false)}))
+	key := filepath.Join(dir, "x")
+	if err := os.WriteFile(key, []byte("version"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := localSink.DeleteEntryLatest(key, 200, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(key); !os.IsNotExist(err) {
+		t.Fatalf("destination kept: %v", err)
+	}
+}

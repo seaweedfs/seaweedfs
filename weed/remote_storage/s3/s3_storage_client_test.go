@@ -24,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/require"
 )
 
@@ -401,6 +402,10 @@ func TestS3WriteFileSendsStoredHeadersAndMetadata(t *testing.T) {
 			stored: map[string]string{"X-Amz-Meta-City": "Zürich"},
 			want:   map[string]string{"X-Amz-Meta-City": "=?utf-8?q?Z=C3=BCrich?="},
 		},
+		"archive that is uploaded as one object": {
+			stored: map[string]string{s3_constants.AmzMetaSnowballAutoExtract: "true", "X-Amz-Meta-Project": "alpha"},
+			want:   map[string]string{s3_constants.AmzMetaSnowballAutoExtract: "", "X-Amz-Meta-Project": "alpha"},
+		},
 		"one header too long": {
 			stored: map[string]string{"Content-Disposition": strings.Repeat("x", remote_storage.MaxMetadataSize)},
 			want:   map[string]string{"Content-Disposition": ""},
@@ -739,5 +744,29 @@ func TestS3CreateBucketThatIsOursAlreadySucceeds(t *testing.T) {
 				require.Equal(t, refused == tt.refused, errors.Is(err, refused), "%v: %v", refused, err)
 			}
 		})
+	}
+}
+
+type listKeysMock struct {
+	s3iface.S3API
+	keys []string
+}
+
+func (m *listKeysMock) ListObjectsV2(input *awss3.ListObjectsV2Input) (*awss3.ListObjectsV2Output, error) {
+	var found []string
+	for _, key := range m.keys {
+		if strings.HasPrefix(key, *input.Prefix) && len(found) < int(*input.MaxKeys) {
+			found = append(found, key)
+		}
+	}
+	return listPage(found...), nil
+}
+
+func TestS3StoresKey(t *testing.T) {
+	client := &s3RemoteStorageClient{conn: &listKeysMock{keys: []string{"a/b", `c\d`, `c\d2`, `e\f2`}}}
+	for path, want := range map[string]bool{"/a/b": true, `/a\b`: false, `/c\d`: true, `/e\f`: false} {
+		stored, err := client.StoresKey(&remote_pb.RemoteStorageLocation{Name: "test", Bucket: "bucket", Path: path})
+		require.NoError(t, err)
+		require.Equal(t, want, stored, path)
 	}
 }

@@ -357,6 +357,9 @@ func (fs *FilerServer) detectStorageOption(ctx context.Context, requestURI, qCol
 	}
 
 	collection := util.Nvl(qCollection, rule.Collection, bucketDefaultCollection, fs.option.Collection)
+	if err := fs.filer.NoteNamedCollection(ctx, util.FullPath(requestURI), qCollection); err != nil {
+		return nil, err
+	}
 
 	// A placement overlay steers a bound collection's new volumes onto a tier.
 	// It sits between the explicit request and the filer.conf rule: it overrides

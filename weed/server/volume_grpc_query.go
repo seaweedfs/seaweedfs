@@ -41,20 +41,20 @@ func (vs *VolumeServer) Query(req *volume_server_pb.QueryRequest, stream volume_
 			return err
 		}
 
-		if req.InputSerialization.CsvInput != nil {
+		if req.InputSerialization.GetCsvInput() != nil {
 
 		}
 
-		if req.InputSerialization.JsonInput != nil {
+		if req.InputSerialization.GetJsonInput() != nil {
 
 			stripe := &volume_server_pb.QueriedStripe{
 				Records: nil,
 			}
 
 			filter := json.Query{
-				Field: req.Filter.Field,
-				Op:    req.Filter.Operand,
-				Value: req.Filter.Value,
+				Field: req.Filter.GetField(),
+				Op:    req.Filter.GetOperand(),
+				Value: req.Filter.GetValue(),
 			}
 			gjson.ForEachLine(string(n.Data), func(line gjson.Result) bool {
 				passedFilter, values := json.QueryJson(line.Raw, req.Selections, filter)

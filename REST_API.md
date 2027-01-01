@@ -63,6 +63,7 @@ Query parameters:
 | `mode` | unix permission bits, e.g. `0644` | `0660` |
 | `op` | `append` appends to an existing file | overwrite |
 | `skipCheckParentDir` | `true` skips the parent-directory existence check | false |
+| `refuseObjectLocked` | `true` answers `403` instead of changing a file that is under S3 Object Lock by the time the upload is stored | false |
 
 ### Create a directory
 
@@ -214,6 +215,7 @@ curl "http://localhost:9333/dir/lookup?volumeId=3"
 | `fileId` | like `volumeId`, but also returns a write JWT when security is on | empty |
 | `collection` | speeds up the lookup | empty |
 | `read` | `yes` generates a read JWT instead of a write JWT | empty |
+| `cm` | `true` generates a write JWT that also allows storing the file as a chunk manifest. It covers the listed chunks too, so give it to trusted uploaders only | empty |
 
 ### Store a file in one call
 
@@ -318,7 +320,9 @@ curl -F file=@/home/chris/myphoto.jpg "http://127.0.0.1:8080/3,01637037d6"
 ```
 
 PUT or POST the body (or a multipart `file` part) to `/{vid},{fid}`.
-`?ts=<unix>` sets the stored modification time.
+`?ts=<unix>` sets the stored modification time. `?cm=true` stores the body as
+a chunk manifest, which with security on needs the JWT of
+`dir/lookup?fileId=...&cm=true`.
 
 `201 Created` returns a JSON object with these fields. The server omits
 optional fields when their values are empty.

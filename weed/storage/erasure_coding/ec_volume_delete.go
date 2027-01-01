@@ -87,11 +87,16 @@ func (ev *EcVolume) DeleteNeedleFromEcx(needleId types.NeedleId) (err error) {
 
 // appendJournalLocked appends whole records to .ecj and syncs them. A partial
 // write is truncated back to the known-good size so the on-disk journal and
-// deletedNeedles cannot drift. Callers hold ecjFileAccessLock and have checked
-// that ecjFile is open.
+// deletedNeedles cannot drift. That size is the file's own: volumes on other
+// disks may hold the same journal, and ecjFileSize misses what they appended.
+// Callers hold ecjFileAccessLock and have checked that ecjFile is open.
 func (ev *EcVolume) appendJournalLocked(b []byte) error {
-	prevEcjSize := ev.ecjFileSize
-	if _, seekErr := ev.ecjFile.Seek(0, io.SeekEnd); seekErr != nil {
+	if ev.ecjHold != nil {
+		ev.ecjHold.appendLock.Lock()
+		defer ev.ecjHold.appendLock.Unlock()
+	}
+	prevEcjSize, seekErr := ev.ecjFile.Seek(0, io.SeekEnd)
+	if seekErr != nil {
 		return fmt.Errorf("seek ecj: %w", seekErr)
 	}
 	n, writeErr := ev.ecjFile.Write(b)
@@ -107,7 +112,7 @@ func (ev *EcVolume) appendJournalLocked(b []byte) error {
 		}
 		return fmt.Errorf("sync ecj: %w", syncErr)
 	}
-	ev.ecjFileSize += int64(n)
+	ev.ecjFileSize = prevEcjSize + int64(n)
 	return nil
 }
 

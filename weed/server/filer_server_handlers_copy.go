@@ -237,7 +237,10 @@ func (fs *FilerServer) commitCopiedEntry(ctx context.Context, newEntry, readDstE
 func (fs *FilerServer) tryCommitCopiedEntry(ctx context.Context, newEntry, readDstEntry *filer.Entry, overwrite, dataOnly bool, preconditions copyRequestPreconditions, ttlSeconds int32) (code int, stored bool, err error) {
 	// The path is not resolved again: the lock covers the request's path, and
 	// the check refuses a destination that became a directory since.
-	unlock, _, err := fs.lockEntryWrite("copy", newEntry.FullPath)
+	unlock, _, err := fs.lockEntryCreate(ctx, "copy", newEntry.FullPath)
+	if errors.Is(err, filer_pb.ErrBucketDeleted) {
+		return http.StatusNotFound, false, err
+	}
 	if err != nil {
 		return http.StatusServiceUnavailable, false, err
 	}
@@ -248,6 +251,14 @@ func (fs *FilerServer) tryCommitCopiedEntry(ctx context.Context, newEntry, readD
 	dstEntry, code, err := fs.checkCopyDestination(ctx, newEntry.FullPath, overwrite, preconditions)
 	if err != nil {
 		return code, false, err
+	}
+	if readDstEntry != nil && dstEntry == nil {
+		// Its bucket can be gone too, without a wait for the lock above.
+		if err = fs.checkBucketStillThere(ctx, newEntry.FullPath); errors.Is(err, filer_pb.ErrBucketDeleted) {
+			return http.StatusNotFound, false, err
+		} else if err != nil {
+			return http.StatusServiceUnavailable, false, err
+		}
 	}
 	if dataOnly && dstEntry != nil {
 		preserveDestinationMetadataForDataCopy(dstEntry, newEntry)
@@ -269,7 +280,11 @@ func (fs *FilerServer) tryCommitCopiedEntry(ctx context.Context, newEntry, readD
 
 	// Pass o_excl = !overwrite so the default copy refuses to replace an
 	// existing destination, while overwrite=true updates the pre-created target.
-	if _, err = fs.createEntryOverLinkable(ctx, unlockPath, newEntry, dstEntry, !overwrite, false, fs.filer.MaxFilenameLength); err != nil {
+	if unlocked, err := fs.createEntryOverLinkable(ctx, unlockPath, newEntry, dstEntry, !overwrite, false, fs.filer.MaxFilenameLength); err != nil {
+		if errors.Is(err, filer_pb.ErrBucketDeleted) {
+			// refused here, nothing was stored; an earlier try at the owner can have
+			return http.StatusNotFound, unlocked, err
+		}
 		if filer_pb.IsLockUnsettled(err) {
 			return http.StatusServiceUnavailable, true, err
 		}
