@@ -537,6 +537,18 @@ func (s3a *S3ApiServer) copyObjectPartViaReencryption(
 		sliceLen = endOffset - startOffset + 1
 	}
 
+	// The part is stored as an upload, in chunk buffers.
+	limit := s3a.option.ConcurrentUploadLimit
+	charged := util.GatewayUploadCharge(sliceLen, int64(s3a.uploadChunkSize()), limit)
+	release, err := s3a.holdCopyBuffer(r.Context(), charged)
+	defer release()
+	if err != nil {
+		return "", SSEResponseMetadata{}, s3a.mapCopyErrorToS3Error(err)
+	}
+	if limit > 0 {
+		r = r.WithContext(util.WithUploadCharge(r.Context(), charged))
+	}
+
 	srcReader, err := s3a.openSourcePlaintextReader(r.Context(), srcEntry, r.Header, startOffset, endOffset)
 	if err != nil {
 		glog.Errorf("UploadPartCopy: open source plaintext reader: %v", err)
