@@ -249,6 +249,34 @@ func TestDetectProposesAJobPerBucket(t *testing.T) {
 	}
 }
 
+// The configuration is for all filer groups, and a detection is for one of them.
+func TestDetectLeavesBucketsOfOtherFilerGroups(t *testing.T) {
+	c := startCluster(t, "here")
+	clusterContext := c.context()
+	clusterContext.FilerGroup = "g1"
+	for name, tc := range map[string]struct {
+		context *plugin_pb.ClusterContext
+		want    []string
+	}{
+		"of a group":             {clusterContext, []string{"s3_bucket_trim:here"}},
+		"the filer is not known": {nil, []string{"s3_bucket_trim:elsewhere", "s3_bucket_trim:here"}},
+	} {
+		r := &recorder{}
+		request := &plugin_pb.RunDetectionRequest{JobType: jobType, ClusterContext: tc.context,
+			AdminConfigValues: configOf("-name=here -keepNewestMB=1", "-name=elsewhere -keepNewestMB=1")}
+		if err := testHandler().Detect(t.Context(), request, r); err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, proposal := range r.proposals {
+			got = append(got, proposal.DedupeKey)
+		}
+		if !slices.Equal(got, tc.want) || !r.detected.Success || int(r.detected.TotalProposals) != len(tc.want) {
+			t.Errorf("%s: proposed %v, want %v: %v", name, got, tc.want, r.detected)
+		}
+	}
+}
+
 func TestDetectReportsTheLinesItCannotRun(t *testing.T) {
 	r := detect(t,
 		"-name=cache -keepNewestMB=100 -apply",
