@@ -29,6 +29,9 @@ type WalkCheckpoint struct {
 	// When the walk that began this record started; every bucket in it
 	// was listed after that.
 	StartedAt time.Time
+	// Unresolved describes an object that the walk passed without removing
+	// it. The walk that completes this record reports it.
+	Unresolved string
 	// Set by LoadWalk; SaveWalk stamps the current time.
 	SavedAt time.Time
 }
@@ -40,13 +43,14 @@ type WalkCheckpointPersister interface {
 }
 
 type walkCheckpointFile struct {
-	Version   int               `json:"version"`
-	Shards    []int             `json:"shards"`
-	ViewHash  []byte            `json:"view_hash,omitempty"`
-	Done      []string          `json:"done,omitempty"`
-	Resume    map[string]string `json:"resume,omitempty"`
-	StartedNs int64             `json:"started_ns,omitempty"`
-	SavedNs   int64             `json:"saved_ns,omitempty"`
+	Version    int               `json:"version"`
+	Shards     []int             `json:"shards"`
+	ViewHash   []byte            `json:"view_hash,omitempty"`
+	Done       []string          `json:"done,omitempty"`
+	Resume     map[string]string `json:"resume,omitempty"`
+	StartedNs  int64             `json:"started_ns,omitempty"`
+	SavedNs    int64             `json:"saved_ns,omitempty"`
+	Unresolved string            `json:"unresolved,omitempty"`
 }
 
 // WalkCheckpointPrefix starts the name of every walk checkpoint in CursorDir.
@@ -88,7 +92,7 @@ func (p *FilerCursorPersister) LoadWalk(ctx context.Context, shards []int) (Walk
 	if len(f.ViewHash) != 0 && len(f.ViewHash) != 32 {
 		return WalkCheckpoint{}, false, fmt.Errorf("walk checkpoint view_hash: got %d bytes, want 32", len(f.ViewHash))
 	}
-	cp := WalkCheckpoint{Shards: f.Shards, Done: f.Done, Resume: f.Resume, SavedAt: time.Unix(0, f.SavedNs)}
+	cp := WalkCheckpoint{Shards: f.Shards, Done: f.Done, Resume: f.Resume, Unresolved: f.Unresolved, SavedAt: time.Unix(0, f.SavedNs)}
 	if f.StartedNs != 0 {
 		cp.StartedAt = time.Unix(0, f.StartedNs)
 	}
@@ -100,7 +104,7 @@ func (p *FilerCursorPersister) SaveWalk(ctx context.Context, cp WalkCheckpoint) 
 	if p.Store == nil {
 		return errors.New("FilerCursorPersister: nil Store")
 	}
-	f := walkCheckpointFile{Version: cursorFileVersion, Shards: cp.Shards, Done: cp.Done, Resume: cp.Resume, SavedNs: time.Now().UnixNano()}
+	f := walkCheckpointFile{Version: cursorFileVersion, Shards: cp.Shards, Done: cp.Done, Resume: cp.Resume, Unresolved: cp.Unresolved, SavedNs: time.Now().UnixNano()}
 	if !cp.StartedAt.IsZero() {
 		f.StartedNs = cp.StartedAt.UnixNano()
 	}
@@ -140,6 +144,7 @@ type walkProgress struct {
 	resumed    bool
 	progressed bool
 	savedAt    time.Time
+	timeouts   timeoutRun
 }
 
 func loadWalkProgress(ctx context.Context, store WalkCheckpointPersister, view *engine.Snapshot, shards []int, buckets []string) *walkProgress {
@@ -188,6 +193,7 @@ func loadWalkProgress(ctx context.Context, store WalkCheckpointPersister, view *
 	if w.resumed {
 		w.savedAt = now
 		w.cp.StartedAt = saved.StartedAt
+		w.cp.Unresolved = saved.Unresolved
 		glog.V(0).Infof("walker: shards %v resume with %d bucket(s) done and %d partly walked", sorted, len(w.done), len(w.cp.Resume))
 	}
 	return w
@@ -269,6 +275,7 @@ func (w *walkProgress) finish(ctx context.Context, walkErr error) error {
 	if reset {
 		clear(w.done)
 		clear(w.cp.Resume)
+		w.cp.Unresolved = ""
 	}
 	if !w.onDisk && len(w.done) == 0 && len(w.cp.Resume) == 0 {
 		return nil

@@ -155,6 +155,7 @@ func (fs *FilerServer) GetFilerConfiguration(ctx context.Context, req *filer_pb.
 		MetricsIntervalSec: int32(fs.metricsIntervalSec),
 		Version:            version.Version(),
 		FilerGroup:         fs.option.FilerGroup,
+		MetaLogCollection:  fs.filer.MetaLogCollection(),
 		MajorVersion:       version.MAJOR_VERSION,
 		MinorVersion:       version.MINOR_VERSION,
 		Digest:             util.Digest(),

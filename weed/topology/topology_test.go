@@ -391,6 +391,44 @@ func TestUnRegisterVolumeLayoutClearsReplicaPlacementMismatchMetric(t *testing.T
 	}
 }
 
+// ec.encode mounts the shards before it deletes the replicas. Without a
+// collection, Lookup then answers with the servers that hold the shards.
+func TestUnRegisterVolumeLayoutClearsReplicaPlacementMismatchMetricOfEncodedVolume(t *testing.T) {
+	stats.MasterReplicaPlacementMismatch.Reset()
+	t.Cleanup(stats.MasterReplicaPlacementMismatch.Reset)
+
+	topo := NewTopology("weedfs", sequence.NewMemorySequencer(), 32*1024, 5, false)
+	rack := topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1")
+	dn := rack.GetOrCreateDataNode("127.0.0.1", 34534, 0, "127.0.0.1", "", map[string]uint32{"": 25})
+
+	rp, err := super_block.NewReplicaPlacementFromString("001")
+	if err != nil {
+		t.Fatalf("NewReplicaPlacementFromString: %v", err)
+	}
+	v := storage.VolumeInfo{
+		Id:               needle.VolumeId(42),
+		Size:             100,
+		ReplicaPlacement: rp,
+		Ttl:              needle.EMPTY_TTL,
+	}
+	dn.UpdateVolumes([]storage.VolumeInfo{v})
+	topo.RegisterVolumeLayout(v, dn)
+	stats.MasterReplicaPlacementMismatch.WithLabelValues(v.Collection, v.Id.String()).Set(1)
+
+	shards := erasure_coding.NewShardsInfo()
+	shards.Set(erasure_coding.ShardInfo{Id: 0, Size: 10})
+	topo.RegisterEcShards(&erasure_coding.EcVolumeInfo{VolumeId: v.Id, Collection: v.Collection, ShardsInfo: shards}, dn)
+
+	topo.UnRegisterVolumeLayout(v, dn)
+
+	if len(topo.Lookup(v.Collection, v.Id)) == 0 {
+		t.Fatal("the shards are not registered")
+	}
+	if n := testutil.CollectAndCount(stats.MasterReplicaPlacementMismatch); n != 0 {
+		t.Errorf("%d replica_placement_mismatch series left after the volume was encoded", n)
+	}
+}
+
 func TestUnRegisterVolumeLayoutKeepsReplicaPlacementMismatchMetricWhilePlacementsRemain(t *testing.T) {
 	stats.MasterReplicaPlacementMismatch.Reset()
 	t.Cleanup(stats.MasterReplicaPlacementMismatch.Reset)

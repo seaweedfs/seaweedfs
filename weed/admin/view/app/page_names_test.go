@@ -20,16 +20,7 @@ func TestPagesFilledByScriptShowNamesAsText(t *testing.T) {
 	if err != nil {
 		t.Skip("node is not installed")
 	}
-	script, err := os.ReadFile("../../static/js/admin.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, escape, found := strings.Cut(string(script), "\nfunction escapeHtml(")
-	escape, _, closed := strings.Cut(escape, "\n}\n")
-	if !found || !closed {
-		t.Fatal("no escapeHtml in admin.js")
-	}
-	escape = "function escapeHtml(" + escape + "\n}"
+	escape := escapeHtmlScript(t)
 
 	const name = `<u class="x">name</u>`
 	type object = map[string]any
@@ -105,4 +96,19 @@ func TestPagesFilledByScriptShowNamesAsText(t *testing.T) {
 			}
 		})
 	}
+}
+
+// escapeHtmlScript returns the function that the pages take from admin.js.
+func escapeHtmlScript(t *testing.T) string {
+	t.Helper()
+	script, err := os.ReadFile("../../static/js/admin.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, escape, found := strings.Cut(string(script), "\nfunction escapeHtml(")
+	escape, _, closed := strings.Cut(escape, "\n}\n")
+	if !found || !closed {
+		t.Fatal("no escapeHtml in admin.js")
+	}
+	return "function escapeHtml(" + escape + "\n}"
 }

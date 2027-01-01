@@ -493,6 +493,34 @@ func (fs *FilerServer) deleteTusSession(ctx context.Context, uploadID string) er
 	return nil
 }
 
+// isTusFileMade reports whether an upload that has all its data already made its
+// file, which may have been replaced since. Making it again would bring back
+// chunks that were freed with it.
+func (fs *FilerServer) isTusFileMade(ctx context.Context, session *TusSession) (bool, error) {
+	entry, err := fs.findEntryAtOwner(ctx, util.FullPath(session.TargetPath))
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	lastUploadAt := session.CreatedAt.UnixNano()
+	uploaded := make(map[string]bool, len(session.Chunks))
+	for _, chunk := range session.Chunks {
+		lastUploadAt = max(lastUploadAt, chunk.UploadAt)
+		uploaded[chunk.FileId] = true
+	}
+	for _, chunk := range entry.GetChunks() {
+		if uploaded[chunk.GetFileIdString()] {
+			return true, nil
+		}
+	}
+	if entry.Attr.Mtime.UnixNano() <= lastUploadAt {
+		return false, nil
+	}
+	return fs.isTusSessionConsumed(ctx, session.ID)
+}
+
 // completeTusUpload assembles all chunks and creates the final file
 func (fs *FilerServer) completeTusUpload(ctx context.Context, session *TusSession) error {
 	if session.Offset != session.Size {

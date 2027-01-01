@@ -329,7 +329,7 @@ func TestDrainStopsWaitingForQuietVolume(t *testing.T) {
 		{"about to be deleted", (*VolumeLayout).MarkDeleting, nil, maxDrainWait},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, vl := setupPickTest(t, layout, 10000)
+			_, vl := setupPickTest(t, layout, 1<<30)
 			synctest.Test(t, func(t *testing.T) {
 				vl.RecordAssign(1, 1<<30)
 

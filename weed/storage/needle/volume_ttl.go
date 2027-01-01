@@ -43,12 +43,6 @@ func ReadTTLSeconds(ttlString string) (int32, error) {
 	if err != nil {
 		return 0, err
 	}
-	if ttlString != "" && unit == Empty {
-		return 0, fmt.Errorf("unknown ttl unit")
-	}
-	if count < 0 {
-		return 0, fmt.Errorf("negative ttl count")
-	}
 	// Check before multiplication and before fitTtlCount can round down or
 	// turn an unrepresentable duration into an empty TTL.
 	if scale := ToSeconds(1, unit); scale != 0 && uint64(count) > math.MaxInt32/scale {
@@ -68,7 +62,14 @@ func parseTTL(ttlString string) (int, byte, error) {
 		ttlString = ttlString[:len(ttlString)-1]
 	}
 	count, err := strconv.Atoi(ttlString)
-	return count, toStoredByte(unit), err
+	stored := toStoredByte(unit)
+	if err == nil && stored == Empty {
+		err = fmt.Errorf("unknown ttl unit %q, want one of m, h, d, w, M, y", unit)
+	}
+	if err == nil && count < 0 {
+		err = fmt.Errorf("negative ttl count")
+	}
+	return count, stored, err
 }
 
 func fitTtlCount(count int, unit byte) *TTL {

@@ -29,13 +29,7 @@ fn field(key: &str, language: &str) -> pb::TextSearchField {
 
 impl Fixture {
     async fn new(fields: Vec<pb::TextSearchField>) -> Result<Self, tonic::Status> {
-        let bucket = format!(
-            "ts-{:x}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
+        let bucket = format!("ts-{}", uuid::Uuid::new_v4().simple());
         let fixture = Self {
             server: VectorServer::new().with_schemes(&["shared-memory"]),
             table: pb::Table {

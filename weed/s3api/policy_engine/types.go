@@ -1075,6 +1075,8 @@ func (cs *CompiledStatement) EvaluateStatement(args *PolicyEvaluationArgs) bool 
 		if !args.namedIn(cs.Statement.Effect, matches) {
 			return false
 		}
+	} else if cs.Statement.Principal != nil && cs.Statement.Effect == PolicyEffectAllow {
+		return false // stored with an empty Principal, which names nobody
 	}
 
 	return true

@@ -14,6 +14,7 @@ func sessionTokenForTest(t testing.TB, generator *TokenGenerator, lifetime time.
 	claims := NewSTSSessionClaims("session", generator.issuer, time.Now().Add(lifetime)).
 		WithRoleInfo("arn:aws:iam::role/reader", "reader:me", "arn:aws:sts::assumed-role/reader/me").
 		WithPolicies([]string{"read", "list"}).
+		WithKeyExpiration(time.Now().Add(2 * time.Hour)).
 		WithSessionPolicy(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}`)
 	claims.RequestContext = map[string]interface{}{"jwt:preferred_username": "me", "jwt:groups": []string{"readers"}}
 	token, err := generator.GenerateJWTWithClaims(claims)
@@ -40,6 +41,7 @@ func TestClaimsOfAVerifiedToken(t *testing.T) {
 		claims.ExpiresAt.Time = claims.ExpiresAt.Add(time.Hour)
 		claims.NotBefore.Time = claims.NotBefore.Add(-time.Hour)
 		claims.IssuedAt.Time = claims.IssuedAt.Add(-time.Hour)
+		claims.KeyExpiresAt.Time = claims.KeyExpiresAt.Add(time.Hour)
 		claims.SessionPolicy = ""
 	}
 	assert.Equal(t, 1, generator.verified.Len())

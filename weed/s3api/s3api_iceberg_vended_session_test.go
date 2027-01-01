@@ -271,6 +271,31 @@ func TestVendedSessionEndsWithTheCallersCredential(t *testing.T) {
 	assert.Nil(t, creds, "less than the shortest STS session remains")
 }
 
+// A catalog token may be all that its client has, so it gets a session until the
+// token ends, also when that is soon.
+func TestVendedSessionEndsWithTheCatalogToken(t *testing.T) {
+	s3a := vendingServer(t)
+	now := time.Now()
+	for name, tc := range map[string]struct{ token, key, want time.Duration }{
+		"token ends soon":        {token: 5 * time.Minute, want: 5 * time.Minute},
+		"token ends later":       {token: 3 * time.Hour, want: time.Hour},
+		"credential ends first":  {token: 40 * time.Minute, key: 30 * time.Minute, want: 30 * time.Minute},
+		"token before the other": {token: 5 * time.Minute, key: 30 * time.Minute, want: 5 * time.Minute},
+	} {
+		r := s3_constants.EnsureIdentityHolder(httptest.NewRequest(http.MethodGet, "/", nil))
+		ctx := r.Context()
+		s3_constants.RecordCatalogTokenExpiration(ctx, now.Add(tc.token).Unix())
+		if tc.key > 0 {
+			s3_constants.RecordCredentialExpiration(ctx, now.Add(tc.key).Unix())
+		}
+		creds, err := s3a.VendTableCredentials(forTable(ctx), "alice", "warehouse", "ns/t", false, 0)
+		require.NoError(t, err, name)
+		require.NotNil(t, creds, name)
+		assert.WithinDuration(t, now.Add(tc.want), creds.Expiration, 5*time.Second, name)
+		assert.Equal(t, s3err.ErrNone, use(t, s3a, creds), name)
+	}
+}
+
 // A vend the caller shortened below 900 s needs only the catalog's floor of
 // the caller's credential to remain.
 func TestShortenedVendFitsTheCallersRemainingCredential(t *testing.T) {

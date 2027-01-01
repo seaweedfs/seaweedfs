@@ -856,12 +856,17 @@ func (s *AdminServer) DeleteS3TablesBucket(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusBadRequest, "Bucket ARN is required")
 		return
 	}
+	bucketName, err := s3tables.ParseBucketNameFromARN(bucketArn)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	req := &s3tables.DeleteTableBucketRequest{TableBucketARN: bucketArn}
 	if err := s.executeS3TablesOperation(r.Context(), "DeleteTableBucket", req, nil); err != nil {
 		writeS3TablesError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"message": "Bucket deleted"})
+	s.writeBucketDeleted(w, r, bucketName, "Bucket deleted")
 }
 
 func (s *AdminServer) ListS3TablesNamespacesAPI(w http.ResponseWriter, r *http.Request) {

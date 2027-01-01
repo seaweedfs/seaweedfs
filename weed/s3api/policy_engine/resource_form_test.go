@@ -36,7 +36,7 @@ func TestStoredResourceWithoutARN(t *testing.T) {
 	}
 	for _, resource := range []string{
 		"shared/finance/*", "/shared/finance/*", "s3://shared/finance/*", "s3:::shared/finance/*", "arn:aws:s3::shared/finance/*",
-		"arn:aws-cn:s3:::shared/finance/*", "shared/fin${aws:username}nce/*", "shared/finance/?4.txt",
+		"arn:aws-cn:s3:::shared/finance/*", "sh${aws:username}red/finance/*", "shared/finance/?4.txt",
 		"arn:aws:s3::share*/finance/*", "arn:aws:s3::sh${aws:username}red/finance/*",
 	} {
 		for _, element := range []string{"Resource", "NotResource"} {
