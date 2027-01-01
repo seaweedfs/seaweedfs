@@ -40,6 +40,8 @@ type inFlightRequests struct {
 	// generation counts scheduled re-checks, so a request whose access changed
 	// while it was being admitted is checked again once it is tracked.
 	generation atomic.Uint64
+	// A request that cannot be decided again within checkTimeout is aborted.
+	checkTimeout time.Duration
 }
 
 // identitySource is how a re-check finds a request's identity again.
@@ -58,7 +60,7 @@ const (
 
 type inFlightRequest struct {
 	// req is a copy taken before the handler ran, which may change the
-	// original, and judged as of admitted. Only revalidateLoop uses it.
+	// original, and judged as of admitted. Only revalidate uses it.
 	req      *http.Request
 	admitted time.Time
 	identity *Identity
@@ -75,12 +77,16 @@ type inFlightRequest struct {
 	conn   net.Conn
 	body   io.Closer
 	stream *http.ResponseController
+	// due counts the re-checks that are asked for and not done yet, so that one
+	// revalidate at a time uses req.
+	due atomic.Int64
 }
 
 func newInFlightRequests() *inFlightRequests {
 	return &inFlightRequests{
-		requests: make(map[*inFlightRequest]struct{}),
-		kick:     make(chan struct{}, 1),
+		requests:     make(map[*inFlightRequest]struct{}),
+		kick:         make(chan struct{}, 1),
+		checkTimeout: 30 * time.Second,
 	}
 }
 
@@ -269,8 +275,9 @@ func (iam *IdentityAccessManagement) scheduleRevalidation(bucket string, changed
 }
 
 // revalidateLoop runs the re-checks outside their callers, which can hold
-// locks that authorization takes itself. It holds reloadMu, so it never sees a
-// reload halfway, with identities installed but their policies not yet synced.
+// locks that authorization takes itself. Each request has its own goroutine: a
+// bucket policy and the requests on the bucket decide how long a check takes,
+// and that must not hold up the other requests.
 func (iam *IdentityAccessManagement) revalidateLoop() {
 	t := iam.inFlight
 	for {
@@ -279,16 +286,41 @@ func (iam *IdentityAccessManagement) revalidateLoop() {
 			return
 		case <-t.kick:
 		}
-		iam.reloadMu.Lock()
 		for _, req := range t.pending() {
-			if identity := iam.currentIdentity(req); identity != nil && iam.authorizeRequest(req.req, identity, req.action) == s3err.ErrNone {
-				continue
-			}
-			if t.abort(req) {
-				glog.V(0).Infof("aborted %s %s of %s: its access was revoked", req.req.Method, req.req.URL.Path, req.identity.Name)
+			if req.due.Add(1) == 1 {
+				go iam.revalidate(req)
 			}
 		}
-		iam.reloadMu.Unlock()
+	}
+}
+
+// revalidate aborts req when its access was revoked. A denial counts when it is
+// repeated: the first can be of a reload halfway, with identities installed but
+// their policies not yet synced.
+func (iam *IdentityAccessManagement) revalidate(req *inFlightRequest) {
+	for due := req.due.Load(); due > 0; due = req.due.Add(-due) {
+		if iam.deniesInFlight(req) && iam.deniesInFlight(req) {
+			iam.inFlight.abortBecause(req, "its access was revoked")
+		}
+	}
+}
+
+// deniesInFlight lets a running reload finish, but does not keep the next one
+// waiting while it decides.
+func (iam *IdentityAccessManagement) deniesInFlight(req *inFlightRequest) bool {
+	iam.reloadMu.Lock()
+	iam.reloadMu.Unlock()
+	overdue := time.AfterFunc(iam.inFlight.checkTimeout, func() {
+		iam.inFlight.abortBecause(req, "its access could not be checked again in time")
+	})
+	defer overdue.Stop()
+	identity := iam.currentIdentity(req)
+	return identity == nil || iam.authorizeRequest(req.req, identity, req.action) != s3err.ErrNone
+}
+
+func (t *inFlightRequests) abortBecause(req *inFlightRequest, reason string) {
+	if t.abort(req) {
+		glog.V(0).Infof("aborted %s %s of %s: %s", req.req.Method, req.req.URL.Path, req.identity.Name, reason)
 	}
 }
 

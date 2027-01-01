@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -459,4 +460,129 @@ func TestAbortRevokedHTTP2DownloadBlockedWriting(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("bob's download is still blocked writing")
 	}
+}
+
+// slowRecheck makes the checks on slowBucket wait for release once slow is set, and
+// reports each on checking.
+func slowRecheck(t *testing.T, iam *IdentityAccessManagement, slowBucket string) (slow *atomic.Bool, checking <-chan struct{}, release func()) {
+	t.Helper()
+	slow = &atomic.Bool{}
+	entered, released := make(chan struct{}, 10), make(chan struct{})
+	release = sync.OnceFunc(func() { close(released) })
+	t.Cleanup(release)
+	iam.policyEngine = NewBucketPolicyEngine()
+	iam.primeBucketForIAM = func(bucket string) s3err.ErrorCode {
+		if bucket == slowBucket && slow.Load() {
+			entered <- struct{}{}
+			<-released
+		}
+		return s3err.ErrNone
+	}
+	return slow, entered, release
+}
+
+// A slow re-check holds up neither a change to identities nor the re-checks of
+// other requests.
+func TestSlowRecheckHoldsUpNothingElse(t *testing.T) {
+	iam := newRevokeIAM(t,
+		revokeIdentity("bob", revokeKeyB, revokeSecretB, "Read"),
+		revokeIdentity("carol", revokeKeyC, revokeSecretC, "Read"),
+	)
+	slow, checking, _ := slowRecheck(t, iam, "slow")
+	started := make(chan struct{}, 2)
+	base := serveRevokeS3(t, started, authRead(iam))
+	download(t, base+"/slow/object", revokeKeyB, revokeSecretB)
+	carol := download(t, base+"/other/object", revokeKeyC, revokeSecretC)
+	waitStarted(t, started, 2)
+	slow.Store(true)
+	iam.revalidateBucketInFlight("slow")
+	waitStarted(t, checking, 1)
+
+	upserted := make(chan error, 1)
+	go func() { upserted <- iam.UpsertIdentity(revokeIdentity("carol", revokeKeyC, revokeSecretC)) }()
+	require.NoError(t, downloadResult(t, upserted, time.Second), "the change waited for the re-check")
+	assert.Error(t, downloadResult(t, carol, time.Second), "carol lost Read")
+}
+
+// A re-check that takes too long aborts its request, which would outlive every
+// change made until then.
+func TestAbortRequestWhoseRecheckTakesTooLong(t *testing.T) {
+	iam := newRevokeIAM(t, revokeIdentity("bob", revokeKeyB, revokeSecretB, "Read"))
+	iam.inFlight.checkTimeout = 100 * time.Millisecond
+	slow, _, _ := slowRecheck(t, iam, "bkt")
+	started := make(chan struct{}, 1)
+	bob := download(t, serveRevokeS3(t, started, authRead(iam))+"/bkt/object", revokeKeyB, revokeSecretB)
+	waitStarted(t, started, 1)
+
+	slow.Store(true)
+	iam.revalidateInFlight()
+
+	assert.Error(t, downloadResult(t, bob, time.Second))
+}
+
+// A change made while a request is checked again is checked after that.
+func TestChangeDuringRecheckIsChecked(t *testing.T) {
+	iam := newRevokeIAM(t, revokeIdentity("bob", revokeKeyB, revokeSecretB, "Read"))
+	slow, checking, release := slowRecheck(t, iam, "bkt")
+	started := make(chan struct{}, 1)
+	bob := download(t, serveRevokeS3(t, started, authRead(iam))+"/bkt/object", revokeKeyB, revokeSecretB)
+	waitStarted(t, started, 1)
+	slow.Store(true)
+	iam.revalidateInFlight()
+	waitStarted(t, checking, 1)
+
+	require.NoError(t, iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
+		revokeIdentity("bob", revokeKeyB, revokeSecretB),
+	}}))
+	release()
+
+	assert.Error(t, downloadResult(t, bob, time.Second), "bob lost Read")
+}
+
+// A denial by a reload that is halfway does not abort a request which the
+// finished reload allows.
+func TestRecheckIgnoresReloadHalfway(t *testing.T) {
+	iam := newRevokeIAM(t, revokeIdentity("bob", revokeKeyB, revokeSecretB, "Read"))
+	iam.policyEngine = NewBucketPolicyEngine()
+	var reload atomic.Bool
+	iam.primeBucketForIAM = func(bucket string) s3err.ErrorCode {
+		if reload.CompareAndSwap(true, false) {
+			iam.reloadMu.Lock()
+			assert.NoError(t, iam.policyEngine.engine.SetBucketPolicy(bucket,
+				`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::bkt/*"}]}`))
+			time.AfterFunc(200*time.Millisecond, func() {
+				_ = iam.policyEngine.DeleteBucketPolicy(bucket)
+				iam.reloadMu.Unlock()
+			})
+		}
+		return s3err.ErrNone
+	}
+	started := make(chan struct{}, 1)
+	bob := download(t, serveRevokeS3(t, started, authRead(iam))+"/bkt/object", revokeKeyB, revokeSecretB)
+	waitStarted(t, started, 1)
+
+	reload.Store(true)
+	iam.revalidateInFlight()
+
+	assert.NoError(t, downloadResult(t, bob, 5*time.Second))
+	assert.False(t, reload.Load(), "the request was not checked again")
+}
+
+// Unsigned requests are looked up and authorized from the same copy of the
+// request, also when changes arrive faster than the checks.
+func TestRecheckUnsignedRequestUnderManyChanges(t *testing.T) {
+	iam := newRevokeIAM(t, revokeIdentity("bob", revokeKeyB, revokeSecretB, "Read"))
+	iam.policyEngine = NewBucketPolicyEngine()
+	require.NoError(t, iam.policyEngine.engine.SetBucketPolicy("bkt",
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::bkt/*"}]}`))
+	started := make(chan struct{}, 1)
+	anonymous := download(t, serveRevokeS3(t, started, authRead(iam))+"/bkt/object", "", "")
+	waitStarted(t, started, 1)
+
+	for range 2000 {
+		iam.revalidateInFlight()
+		time.Sleep(50 * time.Microsecond)
+	}
+
+	assert.NoError(t, downloadResult(t, anonymous, 5*time.Second))
 }
