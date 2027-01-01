@@ -246,7 +246,7 @@ func (f *uploadFiler) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntry
 	}
 	for _, clause := range req.GetCondition().GetClauses() {
 		current, _ := f.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: req.Directory, Name: req.Entry.Name})
-		if clause.Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL || !proto.Equal(current.GetEntry(), clause.ExpectedEntry) {
+		if clause.Kind == filer_pb.WriteCondition_IF_ENTRY_EQUAL && !proto.Equal(current.GetEntry(), clause.ExpectedEntry) {
 			return nil, status.Error(codes.FailedPrecondition, "precondition failed")
 		}
 	}

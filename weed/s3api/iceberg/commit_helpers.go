@@ -328,11 +328,7 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 	// below without deleting the one the winner's record points at.
 	metadataFileName, newMetadataLocation, stageToken, err := s.stageOwnedMetadata(ctx, metadataBucket, metadataPath, input.location, metadataFileName, metadataBytes)
 	if err != nil {
-		return nil, &icebergRequestError{
-			status:  http.StatusInternalServerError,
-			errType: "InternalServerError",
-			message: "Failed to save metadata file: " + err.Error(),
-		}
+		return nil, saveMetadataError("metadata file", err)
 	}
 
 	createReq := &s3tables.CreateTableRequest{

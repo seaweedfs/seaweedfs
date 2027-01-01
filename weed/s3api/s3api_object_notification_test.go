@@ -803,7 +803,7 @@ func TestPostPolicyBucketHandlerPublishesObjectCreatedPost(t *testing.T) {
 	publisher := withNotifications(t, s3a, &BucketConfig{})
 
 	now := time.Now().UTC()
-	policy := fmt.Sprintf(`{"expiration":"%s","conditions":[["eq","$key","in/post.txt"]]}`, now.Add(time.Hour).Format("2006-01-02T15:04:05.000Z"))
+	policy := fmt.Sprintf(`{"expiration":"%s","conditions":[{"bucket":"b"},["eq","$key","in/post.txt"]]}`, now.Add(time.Hour).Format("2006-01-02T15:04:05.000Z"))
 	var buf bytes.Buffer
 	form := multipart.NewWriter(&buf)
 	for name, value := range map[string]string{

@@ -415,7 +415,8 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 		}
 		metadataFileName, newMetadataLocation, stageToken, err := s.stageOwnedMetadata(r.Context(), metadataBucket, metadataPath, location, metadataFileName, metadataBytes)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save metadata file: "+err.Error())
+			reqErr := saveMetadataError("metadata file", err)
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
 

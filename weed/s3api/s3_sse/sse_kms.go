@@ -5,16 +5,12 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"sort"
 	"strings"
-	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/kms"
@@ -52,9 +48,6 @@ const (
 	// Default data key size (256 bits)
 	DataKeySize = 32
 )
-
-// Bucket key cache TTL (moved to be used with per-bucket cache)
-const BucketKeyCacheTTL = time.Hour
 
 // CreateSSEKMSEncryptedReaderWithBucketKey creates an encrypted reader with optional S3 Bucket Keys optimization
 func CreateSSEKMSEncryptedReaderWithBucketKey(r io.Reader, keyID string, encryptionContext map[string]string, bucketKeyEnabled bool) (io.Reader, *SSEKMSKey, error) {
@@ -138,156 +131,6 @@ func CreateSSEKMSEncryptedReaderWithBaseIVAndOffset(r io.Reader, keyID string, e
 	encryptedReader := &cipher.StreamReader{S: stream, R: r}
 
 	return encryptedReader, sseKey, nil
-}
-
-// hashEncryptionContext creates a deterministic hash of the encryption context
-func hashEncryptionContext(encryptionContext map[string]string) string {
-	if len(encryptionContext) == 0 {
-		return "empty"
-	}
-
-	// Create a deterministic representation of the context
-	hash := sha256.New()
-
-	// Sort keys to ensure deterministic hash
-	keys := make([]string, 0, len(encryptionContext))
-	for k := range encryptionContext {
-		keys = append(keys, k)
-	}
-
-	sort.Strings(keys)
-
-	// Hash the sorted key-value pairs
-	for _, k := range keys {
-		hash.Write([]byte(k))
-		hash.Write([]byte("="))
-		hash.Write([]byte(encryptionContext[k]))
-		hash.Write([]byte(";"))
-	}
-
-	return hex.EncodeToString(hash.Sum(nil))[:16] // Use first 16 chars for brevity
-}
-
-// getBucketDataKey retrieves or creates a cached bucket-level data key for SSE-KMS
-// This is a simplified implementation that demonstrates the per-bucket caching concept
-// In a full implementation, this would integrate with the actual bucket configuration system
-func getBucketDataKey(bucketName, keyID string, encryptionContext map[string]string, bucketCache *BucketKMSCache) (*kms.GenerateDataKeyResponse, error) {
-	// Create context hash for cache key
-	contextHash := hashEncryptionContext(encryptionContext)
-	cacheKey := fmt.Sprintf("%s:%s", keyID, contextHash)
-
-	// Try to get from cache first if cache is available
-	if bucketCache != nil {
-		if cacheEntry, found := bucketCache.Get(cacheKey); found {
-			if dataKey, ok := cacheEntry.DataKey.(*kms.GenerateDataKeyResponse); ok {
-				glog.V(3).Infof("Using cached bucket key for bucket %s, keyID %s", bucketName, keyID)
-				return dataKey, nil
-			}
-		}
-	}
-
-	// Cache miss - generate new data key
-	kmsProvider := kms.GetGlobalKMS()
-	if kmsProvider == nil {
-		return nil, fmt.Errorf("KMS is not configured: %w", ErrEncryptionNotConfigured)
-	}
-
-	dataKeyReq := &kms.GenerateDataKeyRequest{
-		KeyID:             keyID,
-		KeySpec:           kms.KeySpecAES256,
-		EncryptionContext: encryptionContext,
-	}
-
-	ctx := context.Background()
-	dataKeyResp, err := kmsProvider.GenerateDataKey(ctx, dataKeyReq)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate bucket data key: %w", err)
-	}
-
-	// Cache the data key for future use if cache is available
-	if bucketCache != nil {
-		bucketCache.Set(cacheKey, keyID, dataKeyResp, BucketKeyCacheTTL)
-		glog.V(2).Infof("Generated and cached new bucket key for bucket %s, keyID %s", bucketName, keyID)
-	} else {
-		glog.V(2).Infof("Generated new bucket key for bucket %s, keyID %s (caching disabled)", bucketName, keyID)
-	}
-
-	return dataKeyResp, nil
-}
-
-// CreateSSEKMSEncryptedReaderForBucket creates an encrypted reader for an
-// object in bucketName. With bucketKeyEnabled, the data key comes from
-// bucketCache (the S3 Bucket Keys optimization) and a fresh one is cached
-// there on a miss; if that fails, it falls back to a per-object data key.
-// bucketCache may be nil, which disables caching.
-func CreateSSEKMSEncryptedReaderForBucket(r io.Reader, bucketName, keyID string, encryptionContext map[string]string, bucketKeyEnabled bool, bucketCache *BucketKMSCache) (io.Reader, *SSEKMSKey, error) {
-	var dataKeyResp *kms.GenerateDataKeyResponse
-	var err error
-
-	if bucketKeyEnabled {
-		// Use S3 Bucket Keys optimization with persistent per-bucket caching
-		dataKeyResp, err = getBucketDataKey(bucketName, keyID, encryptionContext, bucketCache)
-		if err != nil {
-			// Fall back to per-object key generation if bucket key fails
-			glog.V(2).Infof("Bucket key generation failed for bucket %s, falling back to per-object key: %v", bucketName, err)
-			bucketKeyEnabled = false
-		}
-	}
-
-	if !bucketKeyEnabled {
-		// Generate a per-object data encryption key using KMS
-		kmsProvider := kms.GetGlobalKMS()
-		if kmsProvider == nil {
-			return nil, nil, fmt.Errorf("KMS is not configured: %w", ErrEncryptionNotConfigured)
-		}
-
-		dataKeyReq := &kms.GenerateDataKeyRequest{
-			KeyID:             keyID,
-			KeySpec:           kms.KeySpecAES256,
-			EncryptionContext: encryptionContext,
-		}
-
-		ctx := context.Background()
-		dataKeyResp, err = kmsProvider.GenerateDataKey(ctx, dataKeyReq)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to generate data key: %w", err)
-		}
-	}
-
-	// Ensure we clear the plaintext data key from memory when done
-	defer kms.ClearSensitiveData(dataKeyResp.Plaintext)
-
-	// Create AES cipher with the data key
-	block, err := aes.NewCipher(dataKeyResp.Plaintext)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create AES cipher: %v", err)
-	}
-
-	// Generate a random IV for CTR mode
-	iv := make([]byte, 16) // AES block size
-	if _, err := io.ReadFull(rand.Reader, iv); err != nil {
-		return nil, nil, fmt.Errorf("failed to generate IV: %v", err)
-	}
-
-	// Create CTR mode cipher stream
-	stream := cipher.NewCTR(block, iv)
-
-	// Create the encrypting reader. Compute the HMAC commitment alongside
-	// every other field so this bucket-scoped path is on the same downgrade-
-	// resistant footing as the helper-driven paths above. Store the KMS
-	// response's KeyID rather than the request's; CreateSSEKMSDecryptedReader
-	// compares against decryptResp.KeyID, and a request alias would mismatch
-	// the resolved ARN the response carries.
-	sseKey := &SSEKMSKey{
-		KeyID:             dataKeyResp.KeyID,
-		EncryptedDataKey:  dataKeyResp.CiphertextBlob,
-		EncryptionContext: encryptionContext,
-		BucketKeyEnabled:  bucketKeyEnabled,
-		IV:                iv,
-		KeyCommitment:     ComputeKeyCommitment(dataKeyResp.Plaintext, iv, s3_constants.SSEAlgorithmKMS),
-	}
-
-	return &cipher.StreamReader{S: stream, R: r}, sseKey, nil
 }
 
 // CreateSSEKMSDecryptedReader creates a decrypted reader using KMS envelope encryption

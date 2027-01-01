@@ -92,7 +92,7 @@ func (s3a *S3ApiServer) PutBucketPolicyHandler(w http.ResponseWriter, r *http.Re
 	}
 
 	// Parse and validate policy document
-	var submitted policy_engine.SubmittedPolicy
+	submitted := policy_engine.SubmittedPolicy{Bucket: bucket}
 	policyDoc := &submitted.PolicyDocument
 	err = json.Unmarshal(body, &submitted)
 	if err == nil {

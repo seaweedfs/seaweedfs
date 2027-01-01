@@ -7,6 +7,7 @@ import (
 	"github.com/arangodb/go-driver"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
 var _ filer.BucketAware = (*ArangodbStore)(nil)
@@ -24,6 +25,9 @@ func (store *ArangodbStore) OnBucketCreation(bucket string) {
 func (store *ArangodbStore) OnBucketDeletion(bucket string) {
 	timeout, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if err := store.findBucket(timeout, bucket); err == filer_pb.ErrNotFound {
+		return
+	}
 	collection, err := store.ensureBucket(timeout, bucket)
 	if err != nil {
 		glog.Errorf("bucket delete %s: %v", bucket, err)

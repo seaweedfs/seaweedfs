@@ -15,6 +15,15 @@ var errNotFound = errors.New("not found")
 type mapStore struct {
 	values map[string]string
 	err    error
+	// whenRead is called once, when a read has its result and has not returned it yet.
+	whenRead func()
+}
+
+func (s *mapStore) read() {
+	if whenRead := s.whenRead; whenRead != nil {
+		s.whenRead = nil
+		whenRead()
+	}
 }
 
 func (s *mapStore) Get(_ context.Context, _ string, key string) (string, error) {
@@ -22,6 +31,7 @@ func (s *mapStore) Get(_ context.Context, _ string, key string) (string, error) 
 		return "", s.err
 	}
 	value, found := s.values[key]
+	s.read()
 	if !found {
 		return "", errNotFound
 	}
@@ -47,6 +57,7 @@ func (s *mapStore) List(context.Context, string) ([]string, error) {
 	for key := range s.values {
 		keys = append(keys, key)
 	}
+	s.read()
 	return keys, nil
 }
 
@@ -134,6 +145,61 @@ func TestCachedStoreFailedWriteReadsItemAgain(t *testing.T) {
 			value, err = cached.Get(ctx, "", "a")
 			require.NoError(t, err)
 			require.Equal(t, "2", value)
+		})
+	}
+}
+
+// What a read returns that was under way during a change can be from before the change.
+func TestCachedStoreKeepsNoReadFromBeforeAChange(t *testing.T) {
+	ctx := context.Background()
+	unavailable := errors.New("unavailable")
+	for name, change := range map[string]func(*testing.T, *CachedStore[string], *mapStore){
+		"store": func(t *testing.T, cached *CachedStore[string], _ *mapStore) {
+			require.NoError(t, cached.Store(ctx, "", "b", "2"))
+			require.NoError(t, cached.Store(ctx, "", "a", "2"))
+		},
+		"delete": func(t *testing.T, cached *CachedStore[string], _ *mapStore) {
+			require.NoError(t, cached.Delete(ctx, "", "a"))
+		},
+		"write that is stored and fails": func(t *testing.T, cached *CachedStore[string], base *mapStore) {
+			base.values["a"], base.values["b"] = "2", "2"
+			base.err = unavailable
+			require.ErrorIs(t, cached.Store(ctx, "", "a", "2"), unavailable)
+			base.err = nil
+		},
+		"delete by another server": func(_ *testing.T, cached *CachedStore[string], base *mapStore) {
+			delete(base.values, "a")
+			cached.ClearCache()
+		},
+		"update by another server": func(_ *testing.T, cached *CachedStore[string], base *mapStore) {
+			base.values["a"], base.values["b"] = "2", "2"
+			cached.ExpireCache()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cached, base := newTestCachedStore(time.Hour)
+			base.whenRead = func() { change(t, cached, base) }
+			value, err := cached.Get(ctx, "", "a")
+			require.NoError(t, err)
+			require.Equal(t, "1", value, "the read began before the change")
+
+			want, stored := base.values["a"]
+			value, err = cached.Get(ctx, "", "a")
+			if stored {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, errNotFound)
+			}
+			require.Equal(t, want, value)
+
+			cached, base = newTestCachedStore(time.Hour)
+			base.whenRead = func() { change(t, cached, base) }
+			keys, err := cached.List(ctx, "")
+			require.NoError(t, err)
+			require.Equal(t, []string{"a"}, keys)
+			keys, err = cached.List(ctx, "")
+			require.NoError(t, err)
+			require.Len(t, keys, len(base.values))
 		})
 	}
 }

@@ -165,7 +165,7 @@ func TestWriteToInlineFileKeepsTheBytesItLeavesAlone(t *testing.T) {
 
 			// read back through the handle before anything is stored
 			buff := make([]byte, len(tc.want))
-			if n, err := readDataByFileHandle(buff, w.GetHandle(FileHandleId(handle)), 0); err != nil || string(buff[:n]) != tc.want {
+			if n, err := readDataByFileHandleWithContext(context.Background(), buff, w.GetHandle(FileHandleId(handle)), 0); err != nil || string(buff[:n]) != tc.want {
 				t.Fatalf("the handle reads %q (%v), want %q", buff[:n], err, tc.want)
 			}
 			if got := storedInlineFile(t, w, handle, peer); string(got) != tc.want {
@@ -230,7 +230,7 @@ func TestCopyFileRangeIntoInlineFileKeepsItsContent(t *testing.T) {
 		t.Fatalf("copy: %d %v", written, code)
 	}
 	buff := make([]byte, len(inlineTestContent))
-	if n, err := readDataByFileHandle(buff, dst, 0); err != nil || string(buff[:n]) != "0123bcd789" {
+	if n, err := readDataByFileHandleWithContext(context.Background(), buff, dst, 0); err != nil || string(buff[:n]) != "0123bcd789" {
 		t.Fatalf("the destination reads %q (%v), want %q", buff[:n], err, "0123bcd789")
 	}
 	if content := dst.GetEntry().GetEntry().GetContent(); len(content) != 0 {

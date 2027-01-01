@@ -530,6 +530,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 			// Initialize STS HTTP handlers for AssumeRoleWithWebIdentity endpoint
 			if stsService := iamManager.GetSTSService(); stsService != nil {
 				s3ApiServer.stsHandlers = NewSTSHandlers(stsService, iam)
+				s3ApiServer.applySTSSigningKeys()
 				glog.V(1).Infof("STS HTTP handlers initialized for AssumeRoleWithWebIdentity")
 			}
 
@@ -568,6 +569,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		util.LoadConfiguration("security", false)
 		v := util.GetViper()
 		s3ApiServer.filerGuard.ReloadSigningKeys("jwt.filer_signing")
+		s3ApiServer.applySTSSigningKeys()
 		s3ApiServer.applyTrustedProxies(v)
 		util_http.ReloadJwtSigningReadConfig()
 	})
@@ -596,24 +598,10 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 
 	s3ApiServer.registerRouter(router)
 
-	watched := []string{
-		option.BucketsPath,
-		filer.IamConfigDirectory,
-		filer.IamConfigDirectory + "/identities",
-		filer.IamConfigDirectory + "/policies",
-		filer.IamConfigDirectory + "/service_accounts",
-		filer.IamConfigDirectory + "/groups",
-		filer.IamConfigDirectory + "/oidc-providers",
-		filer.IamConfigDirectory + "/roles",
-	}
-	// A role store configured with its own basePath is watched there too.
-	if dir := s3ApiServer.roleStoreDir(); !slices.Contains(watched, dir) {
-		watched = append(watched, dir)
-	}
 	s3ApiServer.notificationPublisher = s3ApiServer.newNotificationPublisher()
 	s3ApiServer.notificationForwarder = s3ApiServer.newNotificationForwarder()
 	s3ApiServer.loadNotificationTargets()
-	go s3ApiServer.subscribeMetaEvents("s3", startTsNs, filer.DirectoryEtcRoot, watched)
+	go s3ApiServer.subscribeMetaEvents("s3", startTsNs, filer.DirectoryEtcRoot, s3ApiServer.watchedDirectories())
 
 	// Start bucket size metrics collection in background
 	go s3ApiServer.startBucketSizeMetricsLoop(context.Background())
@@ -637,12 +625,10 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 // engine, and the IAM integration so aws:SourceIp honors forwarded headers
 // only from configured trusted proxies.
 func (s3a *S3ApiServer) applyTrustedProxies(v util.Configuration) {
-	whiteList := util.StringSplit(v.GetString("s3.trusted_proxies.white_list"), ",")
-	tp := policy_engine.NewTrustedProxies(whiteList)
+	tp := s3a.iam.LoadTrustedProxies(v)
 	if s3a.policyEngine != nil {
 		s3a.policyEngine.engine.SetTrustedProxies(tp)
 	}
-	s3a.iam.SetTrustedProxies(tp)
 	if s3a.iamIntegration != nil {
 		s3a.iamIntegration.SetTrustedProxies(tp)
 	}
@@ -913,12 +899,15 @@ func (s3a *S3ApiServer) recheckTagConditionedPolicyWithLookup(r *http.Request, b
 	return s3a.recheckPolicyWithObjectEntry(r, bucket, object, action, entry.Extended, handlerName)
 }
 
-// checkVersionFileWrite refuses a write whose key is a stored version's
+// checkVersionFileWrite refuses a write whose key is too long, is a stored version's
 // physical path, which would replace that version's content in place, or lies
 // below one, which would turn the version into a directory. Nothing may lie below
 // v_null either, where a delete of the null version stores its marker.
 func (s3a *S3ApiServer) checkVersionFileWrite(bucket, object, handlerName string) s3err.ErrorCode {
 	key := NormalizeObjectKey(object)
+	if len(key) > MaxS3ObjectKeyLength {
+		return s3err.ErrKeyTooLongError
+	}
 	if !strings.Contains(key, VersionsFolder+"/"+s3a.getVersionFileName("")) {
 		return s3err.ErrNone
 	}
@@ -1590,6 +1579,22 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 	return mounted
 }
 
+// applySTSSigningKeys gives the sessions the keys of jwt.filer_signing, unless the
+// IAM config file has one for them.
+func (s3a *S3ApiServer) applySTSSigningKeys() {
+	s := s3a.stsService()
+	if s == nil || s.Config == nil || !s.Config.SigningKeyIsDefault {
+		return
+	}
+	signingKey, previousKey := s3a.filerGuard.VerificationKeys(true)
+	if len(signingKey) == 0 {
+		return
+	}
+	if err := s.SetSigningKeys(signingKey, previousKey); err != nil {
+		glog.Errorf("STS sessions keep the signing key in effect, because jwt.filer_signing.key is not usable for them: %v", err)
+	}
+}
+
 // loadIAMManagerFromConfig loads the advanced IAM manager from configuration file
 func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() string, getFilerSigningKey func() string) (*integration.IAMManager, error) {
 	var configRoot struct {
@@ -1676,6 +1681,7 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 
 	// Apply default signing key if not present in config
 	if iamConfig.STS != nil && len(iamConfig.STS.SigningKey) == 0 {
+		iamConfig.STS.SigningKeyIsDefault = true
 		// 1. Try server-configured signing key (security.toml / CLI)
 		if key := getFilerSigningKey(); key != "" {
 			iamConfig.STS.SigningKey = []byte(key)
@@ -1717,6 +1723,13 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 			glog.Warningf("Skipping provider with invalid or missing name: %+v", providerConfig)
 			continue
 		}
+		// As in the sts section, in any case and for true only. Here it can be left out.
+		enabled := true
+		for key, value := range providerConfig {
+			if strings.EqualFold(key, "enabled") {
+				enabled = enabled && value == true
+			}
+		}
 		providerType, ok := providerConfig["type"].(string)
 		if !ok || providerType == "" {
 			glog.Warningf("Skipping provider %s with invalid or missing type", name)
@@ -1738,7 +1751,7 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 		provider, err := providerFactory.CreateProvider(&sts.ProviderConfig{
 			Name:    name,
 			Type:    providerType,
-			Enabled: true,
+			Enabled: enabled,
 			Config:  configMap,
 		})
 		if err != nil {
@@ -1784,6 +1797,22 @@ func (s3a *S3ApiServer) AuthenticateRequest(r *http.Request) (string, interface{
 		return identity.Name, identity, err
 	}
 	return "", nil, err
+}
+
+// ClientAddress is the address that a limit for each client counts r for: its
+// IP address, as trusted proxies forward it, or the /64 network of an IPv6 one.
+func (s3a *S3ApiServer) ClientAddress(r *http.Request) string {
+	var proxies *policy_engine.TrustedProxies
+	if s3a.iam != nil {
+		s3a.iam.m.RLock()
+		proxies = s3a.iam.trustedProxies
+		s3a.iam.m.RUnlock()
+	}
+	address := proxies.ExtractSourceIP(r)
+	if ip := net.ParseIP(address); ip != nil && ip.To4() == nil {
+		return ip.Mask(net.CIDRMask(64, 128)).String()
+	}
+	return address
 }
 
 // FilerSigningKey is the current jwt.filer_signing.key, which follows a

@@ -156,6 +156,52 @@ func TestIamGrpcStore_DeleteAccessKeyNotFound(t *testing.T) {
 	}
 }
 
+// TestIamGrpcStore_DeleteUserErrors: callers tell these apart with errors.Is, as
+// with the other stores.
+func TestIamGrpcStore_DeleteUserErrors(t *testing.T) {
+	const goodKey = "iam-admin-itest-key"
+
+	cm, err := credential.NewCredentialManager(credential.StoreTypeMemory, nil, "")
+	if err != nil {
+		t.Fatalf("NewCredentialManager: %v", err)
+	}
+	defer cm.Shutdown()
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	grpcSrv := grpc.NewServer()
+	iam_pb.RegisterSeaweedIdentityAccessManagementServer(grpcSrv, weed_server.NewIamGrpcServer(cm, security.NewGuard(nil, goodKey, 0, "", 0, "", "")))
+	go func() { _ = grpcSrv.Serve(lis) }()
+	t.Cleanup(grpcSrv.Stop)
+
+	serverAddr := pb.ServerAddress(fmt.Sprintf("127.0.0.1:0.%d", lis.Addr().(*net.TCPAddr).Port))
+	store := &IamGrpcStore{}
+	store.SetFilerAddressFunc(func() pb.ServerAddress { return serverAddr }, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	store.SetAdminSigning(security.SigningKey(goodKey), 0)
+
+	ctx := context.Background()
+	if err := store.DeleteUser(ctx, "alice"); !errors.Is(err, credential.ErrUserNotFound) {
+		t.Fatalf("DeleteUser of a missing user: got %v", err)
+	}
+	if err := store.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err := cm.CreateServiceAccount(ctx, &iam_pb.ServiceAccount{Id: "sa:alice:1", ParentUser: "alice"}); err != nil {
+		t.Fatalf("CreateServiceAccount: %v", err)
+	}
+	if err := store.DeleteUser(ctx, "alice"); !errors.Is(err, credential.ErrUserHasServiceAccounts) || !strings.Contains(err.Error(), "sa:alice:1") {
+		t.Fatalf("DeleteUser with a service account: got %v", err)
+	}
+	if err := cm.DeleteServiceAccount(ctx, "sa:alice:1"); err != nil {
+		t.Fatalf("DeleteServiceAccount: %v", err)
+	}
+	if err := store.DeleteUser(ctx, "alice"); err != nil {
+		t.Fatalf("DeleteUser: %v", err)
+	}
+}
+
 func TestIamGrpcStore_ServiceAccountNotFound(t *testing.T) {
 	const goodKey = "iam-admin-itest-key"
 

@@ -27,6 +27,8 @@ func CredentialErrToIamErrCode(err error) string {
 		errors.Is(err, credential.ErrAccessKeyNotFound),
 		errors.Is(err, credential.ErrGroupNotFound):
 		return iam.ErrCodeNoSuchEntityException
+	case errors.Is(err, credential.ErrUserHasServiceAccounts):
+		return iam.ErrCodeDeleteConflictException
 	case errors.Is(err, credential.ErrInvalidName):
 		return "ValidationError"
 	case errors.Is(err, errRevokedCaller):

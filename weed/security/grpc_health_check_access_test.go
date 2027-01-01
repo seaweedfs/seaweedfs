@@ -3,6 +3,8 @@ package security
 import (
 	"context"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"net"
 	"testing"
 	"time"
@@ -135,6 +137,58 @@ func TestHealthCheckCommonNamesWithoutAllowlist(t *testing.T) {
 	}
 	if got := status.Code(callOther(t, addr, LoadClientTLS(v, "grpc.volume"))); got != codes.Unimplemented {
 		t.Fatalf("component other RPC: got %v, want Unimplemented", got)
+	}
+}
+
+// crypto/x509 leaves a common name in a string type it does not decode out of
+// Subject.CommonName.
+func TestHealthCheckUnreadableCommonNameReachesOnlyHealth(t *testing.T) {
+	dir := t.TempDir()
+	ca := newTestCA(t, dir)
+	clientEku := []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+	serverCert, serverKey := ca.issue(t, dir, "master", []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
+
+	v := util.NewViperProxy(viper.New())
+	v.Set("grpc.ca", ca.file)
+	v.Set("grpc.master.cert", serverCert)
+	v.Set("grpc.master.key", serverKey)
+	v.Set("grpc.health_check_commonNames", "blackbox")
+	addr := startServerWithAllOptions(t, v, "grpc.master")
+
+	const tagUniversalString = 28
+	encoded := func(tag, bytesPerChar int) pkix.AttributeTypeAndValue {
+		value := make([]byte, 0, len("blackbox")*bytesPerChar)
+		for _, c := range []byte("blackbox") {
+			value = append(append(value, make([]byte, bytesPerChar-1)...), c)
+		}
+		return pkix.AttributeTypeAndValue{Type: oidCommonName, Value: asn1.RawValue{Tag: tag, Bytes: value}}
+	}
+	volume := pkix.AttributeTypeAndValue{Type: oidCommonName, Value: "volume"}
+	tests := []struct {
+		name  string
+		names []pkix.AttributeTypeAndValue
+		code  codes.Code
+	}{
+		{"t61", []pkix.AttributeTypeAndValue{encoded(asn1.TagT61String, 1)}, codes.PermissionDenied},
+		{"bmp", []pkix.AttributeTypeAndValue{encoded(asn1.TagBMPString, 2)}, codes.PermissionDenied},
+		{"universal", []pkix.AttributeTypeAndValue{encoded(tagUniversalString, 4)}, codes.PermissionDenied},
+		{"universal-then-utf8", []pkix.AttributeTypeAndValue{encoded(tagUniversalString, 4), volume}, codes.PermissionDenied},
+		{"no-common-name", nil, codes.Unimplemented},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			subject := pkix.Name{Organization: []string{"test"}, ExtraNames: tt.names}
+			cert, key := ca.issueWithSubject(t, dir, tt.name, subject, clientEku, nil, nil)
+			v.Set("grpc."+tt.name+".cert", cert)
+			v.Set("grpc."+tt.name+".key", key)
+			dial := LoadClientTLS(v, "grpc."+tt.name)
+			if err := healthCheck(t, addr, dial); err != nil {
+				t.Fatalf("health check: %v", err)
+			}
+			if err := callOther(t, addr, dial); status.Code(err) != tt.code {
+				t.Fatalf("other RPC: got %v, want %v", err, tt.code)
+			}
+		})
 	}
 }
 
