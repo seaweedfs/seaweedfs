@@ -247,13 +247,9 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 	// authorizeMember applies to a member key the same checks a standalone
 	// PutObject of that key would face: IAM, its ACL, table layout, bucket policy,
 	// object-lock header permissions, and existing-entry protections.
-	authorizeMember := func(r *http.Request, memberKey string) s3err.ErrorCode {
+	authorizeMember := func(r *http.Request, identity *Identity, memberKey string) s3err.ErrorCode {
 		if !s3_constants.IsValidObjectKey(memberKey) {
 			return s3err.ErrInvalidRequest
-		}
-		r, identity, code := s3a.iam.refreshIdentity(r, identity)
-		if code != s3err.ErrNone {
-			return code
 		}
 		// The policies see the ACL as it counts, also one that is in the signed query.
 		policyReq, code := putObjectACLPolicyRequest(r, s3_constants.ACTION_WRITE, bucket, memberKey)
@@ -328,7 +324,11 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 	}
 	writeMember := func(r *http.Request, rel string, memberReader io.Reader, memberSize int64) {
 		memberKey := join(rel)
-		if authCode := authorizeMember(r, memberKey); authCode != s3err.ErrNone {
+		r, identity, authCode := s3a.iam.refreshIdentity(r, identity)
+		if authCode == s3err.ErrNone {
+			authCode = authorizeMember(r, identity, memberKey)
+		}
+		if authCode != s3err.ErrNone {
 			fail(memberKey, authCode)
 			return
 		}
@@ -370,8 +370,12 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		created(s3notification.Event{Key: memberKey, ETag: etag, VersionID: versionId, Size: size, LogTsNs: logTsNs})
 	}
 	mkdirMember := func(memberKey string) {
-		// Policies see a directory marker under its S3 key, which ends with a slash.
-		if authCode := authorizeMember(r, memberKey+"/"); authCode != s3err.ErrNone {
+		r, identity, authCode := s3a.iam.refreshIdentity(r, identity)
+		if authCode == s3err.ErrNone {
+			// Policies see a directory marker under its S3 key, which ends with a slash.
+			authCode = authorizeMember(r, identity, memberKey+"/")
+		}
+		if authCode != s3err.ErrNone {
 			fail(memberKey, authCode)
 			return
 		}

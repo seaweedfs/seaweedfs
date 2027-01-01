@@ -536,6 +536,7 @@ func TestBodyIsAuthorizedWithCurrentPermissions(t *testing.T) {
 		s3_constants.ExtObjectLockModeKey:     []byte(s3_constants.RetentionModeGovernance),
 		s3_constants.ExtRetentionUntilDateKey: []byte(fmt.Sprint(time.Now().Add(24 * time.Hour).Unix())),
 	}}
+	lockConfig := &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled, ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled}}
 	deletes := `<Delete><Object><Key>k</Key></Object></Delete>`
 	for _, tc := range []struct {
 		name, method, target, object string
@@ -559,9 +560,16 @@ func TestBodyIsAuthorizedWithCurrentPermissions(t *testing.T) {
 			refused: "up/m: AccessDenied", done: `"name":"up/m"`,
 		},
 		{
+			name: "extract a directory", method: http.MethodPut, target: "/b/up/a.zip?extract=zip", object: "up/a.zip", body: string(makeZipArchive(t, map[string]string{"locked/": ""})),
+			config:  lockConfig,
+			handler: func(s *S3ApiServer) http.HandlerFunc { return s.PutObjectHandler }, action: s3_constants.ACTION_WRITE,
+			before: []string{"Write:b", "BypassGovernanceRetention:b"}, after: []string{"Write:b"},
+			refused: "up/locked: AccessDenied",
+		},
+		{
 			name: "PutObjectRetention", method: http.MethodPut, target: "/b/locked?retention", object: "locked",
 			body:    `<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>` + until(time.Hour) + `</RetainUntilDate></Retention>`,
-			config:  &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled, ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled}},
+			config:  lockConfig,
 			handler: func(s *S3ApiServer) http.HandlerFunc { return s.PutObjectRetentionHandler }, action: s3_constants.ACTION_PUT_OBJECT_RETENTION,
 			before: []string{"PutObjectRetention:b", "BypassGovernanceRetention:b"}, after: []string{"PutObjectRetention:b"},
 			refused: "<Code>AccessDenied</Code>",
@@ -573,6 +581,9 @@ func TestBodyIsAuthorizedWithCurrentPermissions(t *testing.T) {
 				filer.entries["/buckets/b"] = &filer_pb.Entry{Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
 				filer.entries["/buckets/b/k"] = &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{Mtime: 1}}
 				filer.entries["/buckets/b/locked"] = proto.Clone(locked).(*filer_pb.Entry)
+				lockedDir := proto.Clone(locked).(*filer_pb.Entry)
+				lockedDir.IsDirectory, lockedDir.Attributes.Mime = true, s3_constants.FolderMimeType
+				filer.entries["/buckets/b/up/locked"] = lockedDir
 				if tc.config != nil {
 					s3a.bucketConfigCache.Set("b", tc.config)
 				}
