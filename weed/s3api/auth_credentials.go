@@ -160,6 +160,7 @@ type Identity struct {
 	IsStatic             bool                   // Whether identity was loaded from static config (immutable)
 	IdentityClaim        string                 // Authoritative OIDC identity claim for audit logging (preferred_username/email/sub); empty for non-federated sessions
 	Certificates         []*iam_pb.CertificateMatch
+	formerOwnerID        string // what earlier versions recorded as the owner for an OIDC bearer token: its bare subject
 }
 
 const principalTagPrefix = "aws:PrincipalTag/"
@@ -3051,6 +3052,14 @@ func (iam *IdentityAccessManagement) authenticateJWTWithIAM(r *http.Request) (*I
 		PolicyNames:   iamIdentity.PolicyNames,
 		Claims:        iamIdentity.Claims,
 		IdentityClaim: iamIdentity.IdentityClaim,
+	}
+	subject, _ := iamIdentity.Claims["sub"].(string)
+	issuers, _ := iamIdentity.Claims["seaweed:oidc-issuers"].(string)
+	if s3tables.IsLegacyOwner(subject, identity.Name, &s3tables.PolicyContext{
+		TrustedIssuers:   strings.Fields(issuers),
+		IsLocalAccountID: iam.IsConfiguredAccountID,
+	}) {
+		identity.formerOwnerID = subject
 	}
 
 	// Store session info in request headers for later authorization

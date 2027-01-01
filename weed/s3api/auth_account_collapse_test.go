@@ -5,8 +5,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -66,6 +68,27 @@ func TestCheckAccessByOwnershipDeniesNonOwner(t *testing.T) {
 	owner := httptest.NewRequest(http.MethodGet, "/b?ownershipControls=", nil)
 	owner.Header.Set(s3_constants.AmzAccountId, AccountAdmin.Id)
 	assert.Equal(t, s3err.ErrNone, s3a.checkAccessByOwnership(owner, "b"), "the actual owner is still allowed")
+}
+
+// A bucket recorded under the caller's bare subject is the caller's own when it
+// is created again.
+func TestExistingBucketOfFormerOwner(t *testing.T) {
+	s3a := newHeadBucketTestServer(t, &fakeLookupFiler{entry: &filer_pb.Entry{
+		Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{},
+		Extended: map[string][]byte{s3_constants.AmzIdentityId: []byte("carol")},
+	}})
+	s3a.iam = &IdentityAccessManagement{isAuthEnabled: true}
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b"})
+	for formerOwner, want := range map[string]s3err.ErrorCode{
+		"carol": s3err.ErrBucketAlreadyOwnedByYou,
+		"dave":  s3err.ErrBucketAlreadyExists,
+		"":      s3err.ErrBucketAlreadyExists,
+	} {
+		r := httptest.NewRequest(http.MethodPut, "/b", nil)
+		r = r.WithContext(recordIdentityInContext(r, &Identity{Name: "subject-hash", formerOwnerID: formerOwner}))
+		assert.Equal(t, want, s3a.existingBucketError(r, "b", "subject-hash", false), "former owner %q", formerOwner)
+	}
 }
 
 // With auth off nobody has an account id, so the owner check must not deny:
