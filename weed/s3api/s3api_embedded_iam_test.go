@@ -3352,7 +3352,7 @@ func TestEmbeddedIamRenameTakesNoAccountAndNoStaticUser(t *testing.T) {
 		{Name: "alice"}, {Name: "bob", Account: &iam_pb.Account{Id: "team-account"}},
 	}}
 	api.credentialManager.SetStaticIdentities([]*iam_pb.Identity{{Name: "root", Actions: []string{"Admin"}, IsStatic: true}})
-	api.iam.accounts = map[string]*Account{"team-account": {Id: "team-account"}}
+	api.iam.accounts = map[string]*Account{"team-account": {Id: "team-account", declared: true}}
 
 	rename := func(name, newName string) *iamError {
 		_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"UpdateUser"}, "UserName": {name}, "NewUserName": {newName}}, false, "")

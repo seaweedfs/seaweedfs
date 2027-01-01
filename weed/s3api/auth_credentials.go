@@ -1873,7 +1873,9 @@ func (iam *IdentityAccessManagement) IsConfiguredAccountID(id string) bool {
 	if _, ok := iam.nameToIdentity[id]; ok {
 		return true
 	}
-	if _, ok := iam.accounts[id]; ok {
+	// An undeclared account counts by its identity below: a merge keeps the
+	// accounts of users that are gone.
+	if account, ok := iam.accounts[id]; ok && account.declared {
 		return true
 	}
 	for _, identity := range iam.identities {

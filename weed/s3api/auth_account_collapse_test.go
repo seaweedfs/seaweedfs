@@ -333,4 +333,16 @@ func TestIsConfiguredAccountID(t *testing.T) {
 	for _, id := range []string{"mallory", "alice-sub", "000000000042"} {
 		assert.False(t, iam.IsConfiguredAccountID(id), "%q is not a configured local account", id)
 	}
+
+	// The names of stored users are free again once the users are gone.
+	require.NoError(t, iam.MergeS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
+		{Name: "carol"}, {Name: "dave", Account: &iam_pb.Account{Id: "100000000003"}},
+	}}, false, true))
+	for _, id := range []string{"carol", "dave", "100000000003"} {
+		assert.True(t, iam.IsConfiguredAccountID(id), id)
+	}
+	require.NoError(t, iam.MergeS3ApiConfiguration(&iam_pb.S3ApiConfiguration{}, false, true))
+	for _, id := range []string{"carol", "dave", "100000000003"} {
+		assert.False(t, iam.IsConfiguredAccountID(id), id)
+	}
 }
