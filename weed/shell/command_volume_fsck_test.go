@@ -514,6 +514,36 @@ func TestVolumeFsckCollectFilerFileIdsReachesOutsideBucket(t *testing.T) {
 	}
 }
 
+// Hard links of a metadata log have the same chunks, and each is an entry to purge.
+func TestVolumeFsckReportsEveryLogFileWithAMissingChunk(t *testing.T) {
+	directory := &filer_pb.Entry{IsDirectory: true}
+	log := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{Size: 1, Fid: &filer_pb.FileId{VolumeId: 8, FileKey: 44, Cookie: 1}}}}
+	stub := &stubFilerServer{entries: map[string]*filer_pb.Entry{
+		"/":                     directory,
+		"/topics":               directory,
+		"/topics/.system":       directory,
+		"/topics/.system/log":   directory,
+		"/topics/.system/log/a": log,
+		"/topics/.system/log/b": log,
+	}}
+	verbose, findMissing := false, true
+	c := &commandVolumeFsck{
+		tempFolder:               t.TempDir(),
+		verbose:                  &verbose,
+		findMissingChunksInFiler: &findMissing,
+		writer:                   io.Discard,
+		env:                      startStubFiler(t, stub),
+	}
+	var queued []string
+	if err := c.collectFilerFileIdAndPaths(nil, true, func(item purgeItem) { queued = append(queued, string(item.path)) }, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(queued)
+	if want := []string{"/topics/.system/log/a", "/topics/.system/log/b"}; !slices.Equal(queued, want) {
+		t.Errorf("queued %v, want %v", queued, want)
+	}
+}
+
 // Orphans found by the per-volume check go through the same purge queue as
 // the missing-volume path, and the fid file keeps each entry's hard link id
 // so same-id deletes still land on one worker.

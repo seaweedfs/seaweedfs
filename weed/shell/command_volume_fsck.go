@@ -597,7 +597,7 @@ func (c *commandVolumeFsck) collectFileIdsFrom(env *CommandEnv, path string, wri
 						keys = make(map[uint64]bool)
 						c.metaLogFileKeys[i.vid] = keys
 					}
-					if keys[i.fileKey] {
+					if keys[i.fileKey] && !*c.findMissingChunksInFiler {
 						continue // also listed by another filer with the same store
 					}
 					keys[i.fileKey] = true
