@@ -180,7 +180,7 @@ func splitPolicyClaimString(s string) []string {
 // though the original casing is preserved on the value side). Without this
 // an IDP whose claim casing drifts from the operator's allowlist string
 // would fail in surprising ways.
-func filterPrincipalTags(tags map[string]string, allowed []string) map[string]string {
+func filterPrincipalTags(tags map[string]interface{}, allowed []string) map[string]interface{} {
 	if len(tags) == 0 {
 		return nil
 	}
@@ -191,7 +191,7 @@ func filterPrincipalTags(tags map[string]string, allowed []string) map[string]st
 	for _, k := range allowed {
 		allowSet[strings.ToLower(k)] = struct{}{}
 	}
-	out := make(map[string]string, len(tags))
+	out := make(map[string]interface{}, len(tags))
 	for k, v := range tags {
 		if _, ok := allowSet[strings.ToLower(k)]; ok {
 			out[k] = v
@@ -204,10 +204,10 @@ func filterPrincipalTags(tags map[string]string, allowed []string) map[string]st
 }
 
 // extractPrincipalTags pulls the principal-tags namespace claim out of the
-// JWT claim map. Only string values survive — everything else is dropped to
-// avoid surfacing structured data into a flat policy condition key. Returns
-// nil when the claim is absent or empty.
-func extractPrincipalTags(claims map[string]interface{}) map[string]string {
+// JWT claim map. AWS has one value for a tag, which a token can have in a list.
+// A tag with several keeps each of them: a Deny can be for any. Returns nil when
+// the claim is absent or empty.
+func extractPrincipalTags(claims map[string]interface{}) map[string]interface{} {
 	raw, ok := claims[PrincipalTagsClaim]
 	if !ok {
 		return nil
@@ -216,21 +216,18 @@ func extractPrincipalTags(claims map[string]interface{}) map[string]string {
 	if !ok || len(obj) == 0 {
 		return nil
 	}
-	out := make(map[string]string, len(obj))
+	out := make(map[string]interface{}, len(obj))
 	for k, v := range obj {
-		switch s := v.(type) {
-		case string:
-			out[k] = s
-		case []interface{}:
-			// Multi-value tag: AWS condition keys carry only a single value, so
-			// take the first stringy element. Multi-value matching can land
-			// later if a real customer needs it.
-			for _, e := range s {
-				if str, ok := e.(string); ok {
-					out[k] = str
-					break
-				}
+		switch tag := ClaimAttribute(v).(type) {
+		case nil:
+		case []string:
+			if len(tag) == 1 {
+				out[k] = tag[0]
+			} else {
+				out[k] = tag
 			}
+		default:
+			out[k] = tag
 		}
 	}
 	if len(out) == 0 {
