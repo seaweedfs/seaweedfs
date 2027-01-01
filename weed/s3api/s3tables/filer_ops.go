@@ -146,32 +146,13 @@ func (h *S3TablesHandler) mutateEntryAsserting(
 	if isCatalogEntryPath(path) {
 		return mutateCatalogEntry(ctx, client, path, nil, absent, mutate)
 	}
+	// A bucket has settings of the S3 API next to those of this package.
 	dir, name := splitPath(path)
-
-	for attempt := 0; attempt < extendedAttributeUpdateAttempts; attempt++ {
-		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-			Directory: dir,
-			Name:      name,
-		})
-		if err != nil {
-			return err
-		}
-
-		entry := resp.Entry
-		expected := snapshotExtended(entry.Extended, absent...)
-		if entry.Extended == nil {
-			entry.Extended = make(map[string][]byte)
-		}
-		if err := mutate(entry); err != nil {
-			return err
-		}
-		// Only a catalog entry takes a lock, so a lock refusal is final here.
-		if retry, err := updateEntryIfUnchanged(ctx, client, path, entry, expected); !retry || err != nil {
-			return err
-		}
+	err := filer_pb.MutateEntry(ctx, client, dir, name, mutate)
+	if status.Code(err) == codes.FailedPrecondition {
+		return fmt.Errorf("%w: %s", ErrConcurrentUpdate, path)
 	}
-
-	return fmt.Errorf("%w: %s", ErrConcurrentUpdate, path)
+	return err
 }
 
 // setExtendedAttribute sets an extended attribute on an existing entry
