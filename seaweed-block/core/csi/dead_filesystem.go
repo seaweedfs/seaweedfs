@@ -31,19 +31,24 @@ type DeadFilesystemPods struct {
 	lstat     func(string) error // tests replace it
 	ext4      ext4Errors
 	told      map[string]bool         // pods without an owner that were logged
-	deleted   map[string]podDeletions // by device number, while it is dead
+	deleted   map[string]podDeletions // by volume
 }
 
-// podDeletions counts the deletions for one dead filesystem. Kubelet keeps a
-// mount as long as a pod on the node wants the volume, so a new pod that comes
-// to the node before the last one is gone gets the dead mount again. A
-// ReplicaSet makes such pods. They are deleted ever more rarely.
+// podDeletions counts the deletions for one volume, which come ever more
+// rarely. A new pod does not help when it gets the dead mount again: kubelet
+// keeps a mount as long as a pod on the node wants the volume, and a ReplicaSet
+// makes the new pod before the last one is gone. Nor does it when the volume
+// takes no writes for long, as on a full disk: a new mount works for a moment.
 type podDeletions struct {
 	n    int
 	next time.Time // none before
+	dead time.Time // when the filesystem was last seen dead
 }
 
-const maxPodDeletionPause = 5 * time.Minute
+const (
+	maxPodDeletionPause = 5 * time.Minute
+	podDeletionsKept    = 10 * time.Minute // since the filesystem was last seen dead
+)
 
 // NodePod is what is needed of a pod to decide on it.
 type NodePod struct {
@@ -94,7 +99,15 @@ func (d *DeadFilesystemPods) look(ctx context.Context, now time.Time) error {
 		return err
 	}
 	dead, on := podsOnDeadFilesystems(string(raw), lstat, d.ext4.stopped)
-	maps.DeleteFunc(d.deleted, func(device string, _ podDeletions) bool { return dead[device] == "" })
+	maps.DeleteFunc(d.deleted, func(volume string, c podDeletions) bool {
+		return dead[volume] == "" && now.Sub(c.dead) >= podDeletionsKept
+	})
+	for volume, c := range d.deleted {
+		if dead[volume] != "" {
+			c.dead = now
+			d.deleted[volume] = c
+		}
+	}
 	if len(on) == 0 {
 		d.told = nil
 		return nil
@@ -112,8 +125,8 @@ func (d *DeadFilesystemPods) look(ctx context.Context, now time.Time) error {
 	before := maps.Clone(d.deleted) // two pods can share a mount
 	var errs []error
 	for _, pod := range pods {
-		device, ok := on[pod.UID]
-		why, last := dead[device], before[device]
+		volume, ok := on[pod.UID]
+		why, last := dead[volume], before[volume]
 		switch {
 		case !ok || pod.Ending || now.Before(last.next):
 		case !pod.Replaced:
@@ -126,26 +139,27 @@ func (d *DeadFilesystemPods) look(ctx context.Context, now time.Time) error {
 				errs = append(errs, fmt.Errorf("delete pod %s/%s: %w", pod.Namespace, pod.Name, err))
 				continue
 			}
-			d.deleted[device] = podDeletions{n: last.n + 1, next: now.Add(min(d.Interval<<min(last.n, 10), maxPodDeletionPause))}
+			d.deleted[volume] = podDeletions{n: last.n + 1, next: now.Add(min(d.Interval<<min(last.n, 10), maxPodDeletionPause)), dead: now}
 			d.Logger.Printf("DeadFilesystemPods: deleted pod %s/%s: %s", pod.Namespace, pod.Name, why)
 			if last.n >= 2 {
-				d.Logger.Printf("DeadFilesystemPods: that was deletion %d for this mount: each new pod is on this node before the last one is gone, and gets the same mount. Scale what owns it to 0 and back", last.n+1)
+				d.Logger.Printf("DeadFilesystemPods: that was deletion %d for this volume. Either each new pod is on this node before the last one is gone and gets the same mount: scale what owns it to 0 and back. Or the volume stops again on each new mount: look at the disks of its replicas", last.n+1)
 			}
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// podsOnDeadFilesystems returns, per device number, why the filesystem of a
-// volume of this driver is dead, and per pod UID the dead one that it has
-// mounted. Kubelet mounts a volume at
-// plugins/kubernetes.io/csi/<driver>/<hash>/globalmount and binds that to
-// pods/<uid>/volumes/kubernetes.io~csi/<pv>/mount.
+// podsOnDeadFilesystems returns, per volume of this driver, why its filesystem
+// is dead, and per pod UID the volume with a dead one that it has mounted.
+// Kubelet mounts a volume at plugins/kubernetes.io/csi/<driver>/<hash>/globalmount
+// and binds that to pods/<uid>/volumes/kubernetes.io~csi/<pv>/mount. The first
+// path names the volume: each mount of it on this node has the same.
 func podsOnDeadFilesystems(mountinfo string, lstat func(string) error, diskSays func(device, filesystem string) string) (dead, on map[string]string) {
 	const podVolume = "/volumes/kubernetes.io~csi/"
 	type mount struct{ device, point string }
 	var mounts []mount
 	dead, on = map[string]string{}, map[string]string{}
+	deadAt := map[string]string{} // the volume, by device number
 	for _, line := range strings.Split(mountinfo, "\n") {
 		f := strings.Fields(line)
 		sep := slices.Index(f, "-")
@@ -162,13 +176,14 @@ func podsOnDeadFilesystems(mountinfo string, lstat func(string) error, diskSays 
 			why = says
 		}
 		if why != "" {
-			dead[m.device] = why
+			dead[m.point] = why
+			deadAt[m.device] = m.point
 		}
 	}
 	for _, m := range mounts {
 		before, _, ok := strings.Cut(m.point, podVolume)
-		if ok && dead[m.device] != "" {
-			on[before[strings.LastIndex(before, "/")+1:]] = m.device
+		if ok && deadAt[m.device] != "" {
+			on[before[strings.LastIndex(before, "/")+1:]] = deadAt[m.device]
 		}
 	}
 	return dead, on

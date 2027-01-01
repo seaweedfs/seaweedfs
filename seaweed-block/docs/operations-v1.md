@@ -665,8 +665,16 @@ it gives the CSI service account the right to list and delete pods in every
 namespace. Kubelet keeps a mount as long as a pod on the
 node wants the volume. A StatefulSet makes its new pod when the old one is gone.
 A Deployment makes it before that: when it comes to the same node, it gets the
-stopped mount again. The plugin then deletes ever more rarely, up to every five
-minutes, and says so in its log: scale the Deployment to 0 and back. How soon the filesystem stops is up to the initiator: at once when
+stopped mount again: scale the Deployment to 0 and back. Nor does a new pod help
+when the cause is the volume itself, for example a single copy on a full or
+failing disk: its filesystem stops too. In both cases the plugin deletes ever
+more rarely, up to every five minutes, and says so in its log. It counts for each
+volume and forgets the count ten minutes after it last saw the filesystem
+stopped. The whole pod ends, also when it has other volumes that are healthy.
+What it keeps in an `emptyDir` or in the layer of its container is lost, also
+when the filesystem of the volume is only read-only and could still be read. It
+is a delete, not an eviction, so a PodDisruptionBudget does not stop it. The CSI
+controller has the same service account, so it gets the two rights too. How soon the filesystem stops is up to the initiator: at once when
 the old server answers that it serves no more, else after the initiator's own
 timeout.
 

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -70,7 +71,7 @@ func TestPodsOnDeadFilesystems(t *testing.T) {
 	if uids := slices.Sorted(maps.Keys(got)); !slices.Equal(uids, want) {
 		t.Fatalf("pods %v, want %v", uids, want)
 	}
-	if got["uid-xfs-down"] != "8:16" || dead["8:16"] == "" || len(dead) != len(want) {
+	if v := testStagingDir + "xfs-down/globalmount"; got["uid-xfs-down"] != v || dead[v] == "" || len(dead) != len(want) {
 		t.Fatalf("dead %v, pods on them %v", dead, got)
 	}
 }
@@ -244,14 +245,16 @@ func TestDeadFilesystemPodsAreDeletedWhenAControllerReplacesThem(t *testing.T) {
 
 // A new pod that is on the node before the last one is gone gets the same dead
 // mount. It is deleted too, after a pause that doubles up to five minutes, and
-// the log says what to do. A mount that works again ends the count.
+// the log says what to do. So it is when each new mount works for a moment: the
+// count is the volume's, and ends when it was not seen dead for ten minutes.
 func TestPodsThatGetTheSameDeadMountAreDeletedEverMoreRarely(t *testing.T) {
 	info := filepath.Join(t.TempDir(), "mountinfo")
+	device := "8:16"
 	write := func(state, pod string, more ...string) {
 		t.Helper()
-		out := "100 22 8:16 / " + testStagingDir + "v/globalmount rw - ext4 /dev/sdb " + state + "\n"
+		out := "100 22 " + device + " / " + testStagingDir + "v/globalmount rw - ext4 /dev/sdb " + state + "\n"
 		for _, name := range append(more, pod) {
-			out += "101 22 8:16 / " + testPodsDir + name + "/volumes/kubernetes.io~csi/pv/mount rw - ext4 /dev/sdb " + state + "\n"
+			out += "101 22 " + device + " / " + testPodsDir + name + "/volumes/kubernetes.io~csi/pv/mount rw - ext4 /dev/sdb " + state + "\n"
 		}
 		if err := os.WriteFile(info, []byte(out), 0o600); err != nil {
 			t.Fatal(err)
@@ -279,7 +282,7 @@ func TestPodsThatGetTheSameDeadMountAreDeletedEverMoreRarely(t *testing.T) {
 	if got, want := run(1300), []int{0, 10, 30, 70, 150, 310, 610, 910, 1210}; !slices.Equal(got, want) {
 		t.Fatalf("deleted at %v s, want %v", got, want)
 	}
-	if got := strings.Count(buf.String(), "Scale what owns it to 0 and back"); got != 7 {
+	if got := strings.Count(buf.String(), "scale what owns it to 0 and back"); got != 7 {
 		t.Errorf("the log says %d times what to do, want from the third deletion on, 7:\n%s", got, buf.String())
 	}
 	// Between two pods only the staging mount is there: the count stays.
@@ -292,16 +295,40 @@ func TestPodsThatGetTheSameDeadMountAreDeletedEverMoreRarely(t *testing.T) {
 		t.Errorf("deleted at %v s although the pause is not over", got)
 	}
 	write("rw", "b")
-	run(10)
+	run(590)
+	write("ro", "b")
+	if got := run(20); !slices.Equal(got, []int{0}) {
+		t.Errorf("after 590 s with a mount that worked: deleted at %v s, want 0: the next pause is 5 minutes", got)
+	}
+	write("rw", "b")
+	run(600)
 	write("ro", "b", "a")
 	pods.deleted = nil
 	if got := run(20); !slices.Equal(got, []int{0, 10}) {
-		t.Errorf("after a mount that worked: deleted at %v s, want 0 and 10", got)
+		t.Errorf("after ten minutes with a mount that worked: deleted at %v s, want 0 and 10", got)
 	}
 	if want := []string{"a", "b", "a", "b"}; !slices.Equal(pods.deleted, want) {
 		t.Errorf("two pods on one mount: deleted %v, want %v", pods.deleted, want)
 	}
+
+	// Each new pod gets a new mount, which works for one look.
+	d.deleted, pods.deleted = nil, nil
+	var got []int
+	for s := 0; s < 1300; s += 10 {
+		write("ro", "a")
+		if n := len(pods.deleted); n > 0 && len(got) < n {
+			got = append(got, s-10)
+			device = "8:" + strconv.Itoa(16*(n+1))
+			write("rw", "a")
+		}
+		run(10)
+	}
+	if want := []int{0, 20, 40, 80, 160, 320, 620, 920, 1220}; !slices.Equal(got, want) {
+		t.Errorf("a volume that stops again on each new mount: deleted at %v s, want %v", got, want)
+	}
+
 	pods.fail = errors.New("no")
+	write("ro", "a")
 	now = now.Add(time.Hour)
 	for range 2 {
 		if err := d.look(context.Background(), now); err == nil {

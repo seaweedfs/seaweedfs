@@ -260,7 +260,19 @@ restart until someone deletes the pod. `csiNode.deleteDeadFilesystemPods: true`
 has the CSI node plugin delete it, if a controller makes a new one (a Job may
 not, so its pods are left alone). It lets the
 CSI service account list and delete pods in every namespace, so it is off by
-default. See "Mounted Recovery ACK Profiles" in `docs/operations-v1.md`.
+default. The CSI controller has the same service account, so it gets the two
+rights too.
+
+Before you turn it on:
+
+- The whole pod ends, also when it has other volumes that are healthy. What it
+  keeps in an `emptyDir` or in the layer of its container is lost, also when the
+  filesystem of the volume is only read-only and could still be read.
+- It is a delete, not an eviction: a PodDisruptionBudget does not stop it.
+- It does not help when the cause is the volume itself, for example a single copy
+  on a full or failing disk: the new pod stops too.
+
+See "Mounted Recovery ACK Profiles" in `docs/operations-v1.md`.
 
 ## Current Boundary
 
