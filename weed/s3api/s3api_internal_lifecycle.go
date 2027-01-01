@@ -157,17 +157,13 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 			if entry.IsPrefixObject() {
 				return s3a.lifecycleDeletePrefixObject(ctx, req, entry), nil
 			}
-			err := s3a.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
-				return s3a.deleteUnversionedObjectWithClient(ctx, c, req.Bucket, req.ObjectPath, metadataOnly)
-			})
-			if err != nil {
-				if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrObjectNotFound) {
-					return noopResolved("NOT_FOUND_AT_DELETE"), nil
-				}
-				return retryLater("TRANSPORT_ERROR: deleteUnversioned: " + err.Error()), nil
+			// A PUT can replace the object after the checks above.
+			logTsNs, resp := s3a.lifecycleDeleteNullVersion(ctx, req, entry, metadataOnly)
+			if resp != nil {
+				return resp, nil
 			}
 			recordMetadataOnlyIf(metadataOnly, req)
-			s3a.publishEvents(ctx, lifecycleOrigin(), s3notification.Event{Name: s3notification.EventLifecycleExpirationDelete, Bucket: req.Bucket, Key: req.ObjectPath})
+			s3a.publishEvents(ctx, lifecycleOrigin(), s3notification.Event{Name: s3notification.EventLifecycleExpirationDelete, Bucket: req.Bucket, Key: req.ObjectPath, LogTsNs: logTsNs})
 			return done(), nil
 		}
 
