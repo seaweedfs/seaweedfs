@@ -475,17 +475,22 @@ async function deleteBucket() {
         const result = await response.json();
 
         if (response.ok) {
-            // Success
-            showAlert(`Bucket "${bucketToDelete}" deleted successfully!`, 'success');
-
             // Close modal
             const modal = bootstrap.Modal.getInstance(document.getElementById('deleteBucketModal'));
             modal.hide();
 
-            // Refresh the page after a short delay
-            setTimeout(() => {
-                location.reload();
-            }, 1500);
+            if (result.users_with_permissions?.length) {
+                offerToRemoveBucketPermissions(bucketToDelete, result.users_with_permissions);
+            } else if (result.warning) {
+                showAlertThenReload(`Bucket "${bucketToDelete}" is deleted. ${result.warning}`, 'warning');
+            } else {
+                showAlert(`Bucket "${bucketToDelete}" deleted successfully!`, 'success');
+
+                // Refresh the page after a short delay
+                setTimeout(() => {
+                    location.reload();
+                }, 1500);
+            }
         } else {
             // Error
             showAlert(result.error || 'Failed to delete bucket', 'danger');
@@ -496,6 +501,40 @@ async function deleteBucket() {
     }
 
     bucketToDelete = '';
+}
+
+function showAlertThenReload(message, options) {
+    showAlert(message, options);
+    document.getElementById('globalAlertModal').addEventListener('hidden.bs.modal', () => location.reload(), { once: true });
+}
+
+// The permissions of users that name a deleted bucket stay unless they are removed here
+function offerToRemoveBucketPermissions(bucketName, users) {
+    const list = users => '<ul class="text-break">' + users.map(user =>
+        `<li><strong>${escapeHtml(user.username)}</strong>: ${escapeHtml(user.actions.join(', '))}` +
+        (user.is_static ? ' (set in the configuration file of the S3 server, change it there)' : '') + '</li>').join('') + '</ul>';
+    const message = `<p>Bucket "${escapeHtml(bucketName)}" is deleted. These users still have permissions that name it, and have them for a new bucket with this name too:</p>` + list(users);
+
+    if (users.every(user => user.is_static)) {
+        showAlertThenReload(message, { type: 'warning', isHtml: true });
+        return;
+    }
+    showConfirm(message + '<p class="mb-0">Remove these permissions? Policies are not changed.</p>', async () => {
+        try {
+            const response = await fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucketName)}/permissions`), { method: 'DELETE' });
+            const result = await response.json();
+            if (!response.ok) {
+                showAlertThenReload(result.error || 'Failed to remove the permissions', 'error');
+            } else if (result.users_with_permissions?.length) {
+                showAlertThenReload('<p>These permissions are still there:</p>' + list(result.users_with_permissions), { type: 'warning', isHtml: true });
+            } else {
+                location.reload();
+            }
+        } catch (error) {
+            console.error('Error removing permissions:', error);
+            showAlertThenReload('Network error occurred while removing the permissions', 'error');
+        }
+    }, { isHtml: true, title: 'Permissions for a deleted bucket', onCancel: () => location.reload() });
 }
 
 // Refresh buckets list
