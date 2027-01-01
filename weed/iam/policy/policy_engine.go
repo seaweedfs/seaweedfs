@@ -1573,6 +1573,17 @@ func (e *PolicyEngine) EvaluateStringCondition(block map[string]interface{}, eva
 // jwt:, oidc:, saml: and the name of a provider.
 var serviceKeyPrefixes = []string{"aws", "s3", "s3tables", "s3vectors", "sts", "iam", "kms"}
 
+// isSubjectKey reports whether a key has the subject of a token: sub, jwt:sub, oidc:sub or that of
+// a provider, whose name can have a port. Another claim can end in :sub too, such as oidc:custom:sub.
+func isSubjectKey(key string) bool {
+	name, found := strings.CutSuffix(key, ":sub")
+	if !found {
+		return key == "sub"
+	}
+	_, port, found := strings.Cut(name, ":")
+	return !found || port != "" && port[0] >= '0' && port[0] <= '9'
+}
+
 // isRoundedIn reports whether a policy has the value of a claim as a number that lost digits: one
 // without quotes is a float64, and is stored as one. Other values, and the subject of a token, are text and not numbers.
 func isRoundedIn(key, value string, expectedValues interface{}) bool {
@@ -1580,7 +1591,7 @@ func isRoundedIn(key, value string, expectedValues interface{}) bool {
 	key = strings.ToLower(key)
 	service, _, _ := strings.Cut(key, ":")
 	if slices.Contains(serviceKeyPrefixes, service) && !strings.HasPrefix(key, "aws:principaltag/") ||
-		key == "sub" || strings.HasSuffix(key, ":sub") || strings.Trim(value, "0123456789+-.eE") != "" {
+		isSubjectKey(key) || strings.Trim(value, "0123456789+-.eE") != "" {
 		return false
 	}
 	return slices.ContainsFunc(conditionItems(expectedValues), func(expected interface{}) bool {
