@@ -270,10 +270,17 @@ func (wfs *WFS) lockKey(ctx context.Context, key string, holder lockHolder, lk p
 	// One at a time for an owner number: each has to know what the others locked.
 	defer wfs.keyTurn(fmt.Sprintf("%d %t %s", holder.owner, holder.flock, key), util.ExclusiveLock)()
 	defer wfs.keyTurn(key, util.SharedLock)()
-	asked := wfs.posixKeys.asked(holder, key, lk)
+	asked, lowered := wfs.posixKeys.asked(holder, key, lk)
+	needed := len(asked)
+	asked = append(asked, lowered...)
 	for n, part := range asked {
 		resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, part)
 		if resp.GetGranted() {
+			continue
+		}
+		if n >= needed && !resp.GetHasConflict() {
+			// The write lock there does as well, and the next renewal lowers it.
+			glog.V(1).Infof("lower the lock on %s: %v", key, err)
 			continue
 		}
 		if err != nil {

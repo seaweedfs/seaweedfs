@@ -169,9 +169,10 @@ func overlapOf(lk posixlock.Range, ranges ...posixlock.Range) (posixlock.Range, 
 
 // asked is what to ask the filer for when holder locks lk. A read lock would take the
 // place of a write lock that the same number has on key through another file, so that
-// part stays a write lock. What lowers a write lock of holder itself comes last: no one
-// can be in the way there, and a part that is refused before leaves that lock as it was.
-func (h *heldLockKeys) asked(holder lockHolder, key string, lk posixlock.Range) []posixlock.Range {
+// part stays a write lock. Of a lock in parts, lowered has those that only lower a write
+// lock of holder itself. They are for last: a part that is refused before leaves that
+// lock as it was.
+func (h *heldLockKeys) asked(holder lockHolder, key string, lk posixlock.Range) (ask, lowered []posixlock.Range) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	var parts posixlock.Set
@@ -183,9 +184,8 @@ func (h *heldLockKeys) asked(holder lockHolder, key string, lk posixlock.Range) 
 	}
 	set := h.m[holder].keys[key]
 	if len(parts.Locks()) == 1 || set == nil {
-		return slices.Clone(parts.Locks())
+		return slices.Clone(parts.Locks()), nil
 	}
-	var lowered []posixlock.Range
 	for _, part := range slices.Clone(parts.Locks()) {
 		for _, own := range set.Locks() {
 			if low, ok := overlapOf(part, own); ok && part.Type == posixlock.Read && own.Type == posixlock.Write {
@@ -194,7 +194,7 @@ func (h *heldLockKeys) asked(holder lockHolder, key string, lk posixlock.Range) 
 			}
 		}
 	}
-	return append(slices.Clone(parts.Locks()), lowered...)
+	return slices.Clone(parts.Locks()), lowered
 }
 
 // unclaimed is the part of lk that neither holder nor another file's has locked.

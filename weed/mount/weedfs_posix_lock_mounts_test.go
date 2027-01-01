@@ -786,6 +786,68 @@ func TestRefusedReadLockLeavesTheWriteLock(t *testing.T) {
 	wantHeld("renewed", lowered...)
 }
 
+// A call that fails once the lock is the process's, and only lowers its write lock, does
+// not fail the request: part of the write lock would be lowered already, and another
+// mount could read there. The next renewal lowers the rest.
+func TestReadLockWhoseLastPartsFail(t *testing.T) {
+	defer func(wait time.Duration) { posixLockUnsettledWait = wait }(posixLockUnsettledWait)
+	posixLockUnsettledWait = 0
+	const key = posixLockKeyPrefix + "/new"
+	for name, answer := range map[string]func() (*filer_pb.PosixLockResponse, error){
+		"with an error": func() (*filer_pb.PosixLockResponse, error) {
+			return nil, status.Error(codes.Internal, "connection lost")
+		},
+		"as the filer can't tell": func() (*filer_pb.PosixLockResponse, error) { return &filer_pb.PosixLockResponse{}, nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake, a, _ := openLockTestFile(t)
+			inode := a.inodeToPath.Lookup("/new", 2, false, false, a.fh.inode+1, true)
+			replaced := a
+			replaced.fh, _, _, _ = a.fhMap.AcquireFileHandle(a.WFS, inode, &filer_pb.Entry{Name: "new", Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600}}, 0, 0)
+			replaced.fh.RememberPath("/new")
+			wantStatus(t, "lock the file to replace", replaced.lockf(f_WRLCK, 7, 10, 19), fuse.OK)
+			a.inodeToPath.MovePath("/tmp", "/new", 0)
+			a.fh.RememberPath("/new")
+			wantStatus(t, "lock", a.lockf(f_WRLCK, 7, 0, 5), fuse.OK)
+			wantStatus(t, "lock", a.lockf(f_WRLCK, 7, 22, 24), fuse.OK)
+
+			fake.set(func() {
+				fake.before = func(r *filer_pb.PosixLockRequest) (*filer_pb.PosixLockResponse, error) {
+					if r.Op == filer_pb.PosixLockOp_TRY_LOCK && r.Lock.Start == 22 {
+						return answer()
+					}
+					return nil, nil
+				}
+			})
+			wantStatus(t, "make it a read lock", a.lockf(f_RDLCK, 7, 0, 29), fuse.OK)
+
+			tryOther := func(typ uint32, start, end uint64) bool {
+				other := posixlock.Range{Start: start, End: end, Type: typ, Sid: 99, Owner: 1}
+				_, granted, _ := fake.locks.TryLock(key, other, testLease)
+				fake.locks.Unlock(key, other)
+				return granted
+			}
+			for _, renewed := range []bool{false, true} {
+				for start := uint64(0); start < 30; start++ {
+					if tryOther(posixlock.Write, start, start) {
+						t.Errorf("another mount can write at %d (renewed %v)", start, renewed)
+					}
+				}
+				if tryOther(posixlock.Read, 10, 19) {
+					t.Errorf("another mount can read what the replaced file has locked (renewed %v)", renewed)
+				}
+				if got := tryOther(posixlock.Read, 22, 24); got != renewed {
+					t.Errorf("another mount can read the last part: %v (renewed %v)", got, renewed)
+				}
+				a.renewPosixLeases()
+			}
+			wantStatus(t, "unlock", a.lockf(f_UNLCK, 7, 0, 99), fuse.OK)
+			wantStatus(t, "unlock the replaced file", replaced.lockf(f_UNLCK, 7, 0, 99), fuse.OK)
+			wantLocksOn(t, "after both", fake, a)
+		})
+	}
+}
+
 // A handover from an earlier release tells a key's locks but not which of the files of that name has them.
 // Nobody closes the others with that number, so they do not keep a lock.
 func TestCloseAfterAHandoverGivesTheLockUp(t *testing.T) {
