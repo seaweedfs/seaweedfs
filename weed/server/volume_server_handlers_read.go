@@ -698,7 +698,9 @@ func (vs *VolumeServer) writeFromEcShards(volumeId needle.VolumeId, n *needle.Ne
 	if _, err := vs.store.ReadEcShardNeedle(volumeId, encoded, nil); err != nil {
 		return err
 	}
-	if encoded.Cookie != n.Cookie || encoded.Checksum != n.Checksum || int64(len(encoded.Data)) < offset+size {
+	// The metadata read keeps a pre-3.09 checksum as it is stored.
+	sameChecksum := encoded.Checksum == n.Checksum || encoded.Checksum.Value() == uint32(n.Checksum)
+	if encoded.Cookie != n.Cookie || !sameChecksum || int64(len(encoded.Data)) < offset+size {
 		return storage.ErrorNotFound
 	}
 	_, err := writer.Write(encoded.Data[offset : offset+size])

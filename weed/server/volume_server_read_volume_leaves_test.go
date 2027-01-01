@@ -144,11 +144,13 @@ func TestLargeReadGoesOnWhenItsVolumeIsEncoded(t *testing.T) {
 	for _, tc := range []struct {
 		name, byteRange string
 		midway          bool
+		oldChecksum     bool
 	}{
-		{"before the first byte", "", false},
-		{"midway", "", true},
-		{"range, before the first byte", "bytes=100-2000099", false},
-		{"range, midway", "bytes=100-2000099", true},
+		{"before the first byte", "", false, false},
+		{"midway", "", true, false},
+		{"midway, checksum from before 3.09", "", true, true},
+		{"range, before the first byte", "bytes=100-2000099", false, false},
+		{"range, midway", "bytes=100-2000099", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vs := newDownloadLimitedServer(t)
@@ -157,6 +159,9 @@ func TestLargeReadGoesOnWhenItsVolumeIsEncoded(t *testing.T) {
 			n := &needle.Needle{Id: 0x77, Cookie: 0x89abcdef, Data: data, LastModified: 1}
 			n.SetHasLastModifiedDate()
 			n.Checksum = needle.NewCRC(data)
+			if tc.oldChecksum {
+				n.Checksum = needle.CRC(n.Checksum.Value())
+			}
 			_, err := vs.store.WriteVolumeNeedle(vid, n, true, false)
 			require.NoError(t, err)
 			encodeVolume(t, vs, vid)
