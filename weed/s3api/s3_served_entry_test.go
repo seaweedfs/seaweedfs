@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -191,4 +192,42 @@ func TestRecheckDecidesOnTheEntryOfTheRequest(t *testing.T) {
 		assert.Equal(t, s3err.ErrNone, recheckAsBob(t, s3a, r), "the source of a copy is not its destination")
 	})
 	assert.Equal(t, 3, ran)
+}
+
+// A part is read from the version that its upload became, which is the one to
+// decide on again, not the latest version of the key.
+func TestRecheckOfGetPartDecidesOnTheVersionOfTheUpload(t *testing.T) {
+	const own = `{"Principal":"*","Action":["s3:GetObject","s3:GetObjectVersion"],` + ownObjectsStatement
+	s3a, f := newVersionsOwnedByTagServer(t, own, "")
+	uploadId := s3a.generateUploadID("o")
+	boundaries, err := json.Marshal([]PartBoundaryInfo{{PartNumber: 1, ETag: "d41d8cd98f00b204e9800998ecf8427e"}})
+	require.NoError(t, err)
+	f.mu.Lock()
+	part := f.entries["/buckets/b/o.versions"]["v_"+newVersion]
+	part.Extended[s3_constants.SeaweedFSUploadId] = []byte(uploadId)
+	part.Extended[s3_constants.SeaweedFSMultipartPartBoundaries] = boundaries
+	f.mu.Unlock()
+
+	answered := false
+	req := mustNewRequest(http.MethodGet, "http://127.0.0.1:9000/b/o?part&uploadId="+uploadId+"&partNumber=1", 0, nil, t)
+	w := serveAsBob(t, s3a, req, s3_constants.ACTION_READ, func(w http.ResponseWriter, r *http.Request) {
+		s3a.getCompletedUploadPart(onWriteHeader{w, func() {
+			answered = true
+			// Another version is the latest one now.
+			s3a.iam.objectEntryForPolicy = func(*http.Request, string, string) (map[string][]byte, bool) { return ownerTags("alice"), true }
+			assert.Equal(t, s3err.ErrNone, recheckAsBob(t, s3a, r))
+		}}, r, "b", "o", uploadId, 1)
+	})
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.True(t, answered)
+}
+
+type onWriteHeader struct {
+	http.ResponseWriter
+	call func()
+}
+
+func (w onWriteHeader) WriteHeader(code int) {
+	w.call()
+	w.ResponseWriter.WriteHeader(code)
 }
