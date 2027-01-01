@@ -225,3 +225,32 @@ func TestLevelDbIndexOnABrokenDisk(t *testing.T) {
 	v.Volume.Close()
 	assert.ErrorIs(t, v.load(v.dir), syscall.EIO)
 }
+
+// A database that was closed while idle needs room to be opened again.
+func TestIdleLevelDbIndexGoesToMemoryWithoutRoom(t *testing.T) {
+	v := newLevelDbVolume(t, 10)
+	v.write(1, 2, 3)
+	v.remove(2)
+	m := v.nm.(*LevelDbNeedleMap)
+	require.NoError(t, unloadLdb(m))
+	openLevelDb = func(string, *opt.Options) (*leveldb.DB, error) {
+		return nil, &os.PathError{Op: "write", Path: "a file of the database", Err: syscall.ENOSPC}
+	}
+	var readers sync.WaitGroup
+	for range 8 {
+		readers.Go(func() {
+			_, found, err := m.lookup(1)
+			assert.NoError(t, err)
+			assert.True(t, found)
+		})
+	}
+	readers.Wait()
+	v.expect(true, 1, 3)
+	v.write(4)
+	v.remove(1)
+	v.expect(true, 3, 4)
+
+	v.diskFails(0)
+	v.reload()
+	v.expect(false, 3, 4)
+}

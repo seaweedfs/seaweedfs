@@ -648,18 +648,18 @@ func (m *LevelDbNeedleMap) ensureLdbLoaded() error {
 }
 
 func reloadLdb(m *LevelDbNeedleMap) (err error) {
-	if m.db != nil {
+	if m.db != nil || m.inMemory.Load() != nil {
 		return nil
 	}
 	glog.V(1).Infof("reloading leveldb %s", m.dbFileName)
 	m.accessFlag = 1
-	if m.db, err = leveldb.OpenFile(m.dbFileName, m.ldbOpts); err != nil {
+	if m.db, err = openLevelDb(m.dbFileName, m.ldbOpts); err != nil {
 		if errors.IsCorrupted(err) {
 			m.db, err = leveldb.RecoverFile(m.dbFileName, m.ldbOpts)
 		}
 		if err != nil {
 			m.db = nil // tried again at the next access
-			return fmt.Errorf("reload %s: %w", m.dbFileName, err)
+			return m.useMemory(fmt.Errorf("reload %s: %w", m.dbFileName, err))
 		}
 	}
 	return nil
