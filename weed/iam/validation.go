@@ -3,6 +3,9 @@ package iam
 import (
 	"crypto/fips140"
 	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 )
@@ -36,8 +39,12 @@ var fips140Enforced = fips140.Enforced
 
 // ValidateCallerSuppliedSecretAccessKey checks that a caller-supplied
 // SecretAccessKey is 8 to 128 characters, or 10 to 128 under
-// GODEBUG=fips140=only. Returns nil if valid.
+// GODEBUG=fips140=only, and has no control characters, which the XML of a
+// response cannot return as they are. Returns nil if valid.
 func ValidateCallerSuppliedSecretAccessKey(secretAccessKey string) error {
+	if !utf8.ValidString(secretAccessKey) || strings.ContainsFunc(secretAccessKey, unicode.IsControl) {
+		return fmt.Errorf("SecretAccessKey must be UTF-8 without control characters")
+	}
 	if fips140Enforced() {
 		if len(secretAccessKey) < Fips140MinSecretAccessKeyLength || len(secretAccessKey) > 128 {
 			return fmt.Errorf("SecretAccessKey must be between %d and 128 characters under GODEBUG=fips140=only", Fips140MinSecretAccessKeyLength)

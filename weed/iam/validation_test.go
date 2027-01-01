@@ -58,6 +58,11 @@ func TestValidateCallerSuppliedSecretAccessKey(t *testing.T) {
 		{"128 chars ok", strings.Repeat("a", 128), false},
 		{"129 chars too long", strings.Repeat("a", 129), true},
 		{"non-alnum allowed in secret", "sec/ret=1", false},
+		{"spaces and other letters allowed", "sécret key", false},
+		{"line feed", "abcdefgh\n", true},
+		{"zero byte", "abcd\x00efgh", true},
+		{"C1 control character", "abcd\u0085efgh", true},
+		{"not UTF-8", "abcd\xffefgh", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -81,6 +86,7 @@ func TestValidateCallerSuppliedSecretAccessKeyFIPS140(t *testing.T) {
 		{"eight chars", "abcdefgh", true},
 		{"nine chars", "abcdefghi", true},
 		{"ten chars ok", "abcdefghij", false},
+		{"tab", "abcdefghij\t", true},
 		{"128 chars ok", strings.Repeat("a", 128), false},
 		{"129 chars too long", strings.Repeat("a", 129), true},
 	}
