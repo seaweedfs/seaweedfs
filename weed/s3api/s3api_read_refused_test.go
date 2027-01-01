@@ -158,7 +158,7 @@ func TestPartCopyAnswersSlowDownWhenVolumeServersRefuseTheRead(t *testing.T) {
 		}))
 		defer volume.Close()
 		s3a := newPutTestServer(t, startFakeFiler(t, &volumeLookupFiler{volumeServer: strings.TrimPrefix(volume.URL, "http://")}))
-		_, err := s3a.createEncryptedChunkReader(context.Background(), &filer_pb.FileChunk{FileId: "1,0123456789ab", Size: 10})
+		_, err := s3a.createEncryptedChunkReader(context.Background(), &filer.ChunkView{FileId: "1,0123456789ab", ViewSize: 10, ChunkSize: 10})
 		require.Error(t, err)
 		err = fmt.Errorf("read chunk at offset 0 (got 0 bytes): %w", err)
 		assert.Equal(t, want, mapChunkedUploadErrorToS3Error(context.Background(), err), "volume status %d", status)

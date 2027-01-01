@@ -3,6 +3,7 @@ package gcs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -178,7 +179,17 @@ func TestGCSDeleteBucketOfAMissingBucketSucceeds(t *testing.T) {
 			client := (&fakeGCS{readStatus: tt.status}).client(t)
 			err := client.DeleteBucket("bucket")
 			require.Equal(t, tt.wantErr, err != nil, "DeleteBucket: %v", err)
+			require.Equal(t, tt.status == http.StatusConflict, errors.Is(err, remote_storage.ErrBucketNotEmpty))
 		})
+	}
+}
+
+func TestGCSListDirectoryOfAMissingBucket(t *testing.T) {
+	for status, missing := range map[int]bool{http.StatusNotFound: true, http.StatusForbidden: false} {
+		client := (&fakeGCS{listStatus: status, listBody: fmt.Sprintf(`{"error":{"code":%d}}`, status)}).client(t)
+		err := client.ListDirectory(context.Background(), &remote_pb.RemoteStorageLocation{Bucket: "bucket", Path: "/"}, nil)
+		require.Error(t, err)
+		require.Equal(t, missing, errors.Is(err, remote_storage.ErrBucketNotFound), "%v", err)
 	}
 }
 

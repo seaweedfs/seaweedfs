@@ -9,14 +9,14 @@ use rustls::pki_types::CertificateDer;
 use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
 use tower::{Layer, Service};
 
-use super::tls::parse_common_name;
+use super::tls::{has_unreadable_common_name, parse_common_name};
 
 const GRPC_HEALTH_SERVICE_PREFIX: &str = "/grpc.health.v1.Health/";
 
 /// Confines clients whose certificate common name is in
 /// grpc.health_check_commonNames to the gRPC health service, like the Go
 /// servers' healthCheckOnlyTap. A name on allowed_commonNames too stays
-/// confined.
+/// confined, and so does a certificate with a common name that cannot be read.
 #[derive(Clone, Debug, Default)]
 pub struct HealthCheckOnlyLayer {
     names: Arc<HashSet<String>>,
@@ -88,8 +88,9 @@ fn health_check_confined(
     if names.is_empty() || path.starts_with(GRPC_HEALTH_SERVICE_PREFIX) {
         return None;
     }
-    let common_name = parse_common_name(peer_certs?.first()?).ok()?;
-    names.contains(&common_name).then_some(common_name)
+    let cert = peer_certs?.first()?;
+    let common_name = parse_common_name(cert).unwrap_or_default();
+    (names.contains(&common_name) || has_unreadable_common_name(cert)).then_some(common_name)
 }
 
 #[cfg(test)]
@@ -111,5 +112,61 @@ mod tests {
         assert_eq!(confined("probe", delete).as_deref(), Some("probe"));
         assert_eq!(confined("probe", "/grpc.health.v1.Health/Check"), None);
         assert_eq!(confined("Users", delete), None);
+    }
+
+    /// TWO_CN_PEM with the two CNs of its subject overwritten.
+    fn cert_with_names(rdns: &[u8; 32]) -> CertificateDer<'static> {
+        let mut der = rustls_pemfile::certs(&mut TWO_CN_PEM.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let original = b"\x31\x0e\x30\x0c\x06\x03\x55\x04\x03\x0c\x05Users\x31\x0e\x30\x0c\x06\x03\x55\x04\x03\x0c\x05probe";
+        let at = der.windows(32).rposition(|w| w == original).unwrap();
+        der[at..at + 32].copy_from_slice(rdns);
+        der.into()
+    }
+
+    #[test]
+    fn test_common_names_are_read_like_go() {
+        for (rdns, name) in [
+            // T61String
+            (b"\x31\x0e\x30\x0c\x06\x03\x55\x04\x03\x0c\x05Users\x31\x0e\x30\x0c\x06\x03\x55\x04\x03\x14\x05prob\xe9", "prob\u{e9}"),
+            // BMPString, then an empty O
+            (b"\x31\x13\x30\x11\x06\x03\x55\x04\x03\x1e\x0a\0p\0r\0o\0b\0e\x31\x09\x30\x07\x06\x03\x55\x04\x0a\x0c\x00", "probe"),
+            // BMPString with a terminator
+            (b"\x31\x13\x30\x11\x06\x03\x55\x04\x03\x1e\x0a\0p\0r\0o\0b\0\0\x31\x09\x30\x07\x06\x03\x55\x04\x0a\x0c\x00", "prob"),
+            // two empty RDNs, then UTF8String
+            (b"\x31\x00\x31\x00\x31\x1a\x30\x18\x06\x03\x55\x04\x03\x0c\x11blackbox-exporter", "blackbox-exporter"),
+        ] {
+            let certs = [cert_with_names(rdns)];
+            let confined = |listed: &str| {
+                let names = HashSet::from([listed.to_string()]);
+                health_check_confined(&names, "/volume_server_pb.VolumeServer/CopyFile", Some(&certs))
+            };
+            assert_eq!(confined(name).as_deref(), Some(name));
+            assert_eq!(confined("other"), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_an_unreadable_common_name_is_confined() {
+        for rdns in [
+            // UniversalString, last and first
+            b"\x31\x0e\x30\x0c\x06\x03\x55\x04\x03\x0c\x05Users\x31\x0e\x30\x0c\x06\x03\x55\x04\x03\x1c\x05probe",
+            b"\x31\x0e\x30\x0c\x06\x03\x55\x04\x03\x1c\x05probe\x31\x0e\x30\x0c\x06\x03\x55\x04\x03\x0c\x05Users",
+            // constructed UTF8String
+            b"\x31\x0e\x30\x0c\x06\x03\x55\x04\x03\x0c\x05Users\x31\x0e\x30\x0c\x06\x03\x55\x04\x03\x2c\x05\x0c\x03pro",
+            // BMPString of odd length
+            b"\x31\x0e\x30\x0c\x06\x03\x55\x04\x03\x0c\x05Users\x31\x0e\x30\x0c\x06\x03\x55\x04\x03\x1e\x05probe",
+            // RDN of indefinite length
+            b"\x31\x0e\x30\x0c\x06\x03\x55\x04\x03\x0c\x05Users\x31\x80\x30\x0a\x06\x03\x55\x04\x03\x0c\x03pro\0\0",
+        ] {
+            let certs = [cert_with_names(rdns)];
+            let names = HashSet::from(["probe".to_string()]);
+            let confined = |path: &str| health_check_confined(&names, path, Some(&certs)).is_some();
+            assert!(confined("/volume_server_pb.VolumeServer/CopyFile"), "{rdns:x?}");
+            assert!(!confined("/grpc.health.v1.Health/Check"));
+        }
     }
 }

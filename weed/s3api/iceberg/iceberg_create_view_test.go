@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -50,6 +51,19 @@ func newMemFiler() *memFiler {
 
 func (m *memFiler) WithFilerClient(_ bool, fn func(client filer_pb.SeaweedFilerClient) error) error {
 	return fn(m)
+}
+
+func (m *memFiler) AdjustedUrl(location *filer_pb.Location) string { return location.Url }
+
+func (m *memFiler) GetDataCenter() string { return "" }
+
+// serveVolumes gives the filer a volume server for files that are too large to
+// stay inline.
+func (m *memFiler) serveVolumes(t *testing.T) (*s3tablestest.Volume, string) {
+	cluster := s3tablestest.Start(t)
+	m.SeaweedFilerClient = cluster.Client
+	volume := cluster.ServeVolumes(t)
+	return volume, cluster.VolumeURL
 }
 
 func (m *memFiler) seed(p string, entry *filer_pb.Entry) {
@@ -335,7 +349,7 @@ func (f *metadataWriteFiler) WithFilerClient(_ bool, fn func(client filer_pb.Sea
 }
 
 func (f *metadataWriteFiler) CreateEntry(ctx context.Context, in *filer_pb.CreateEntryRequest, opts ...grpc.CallOption) (*filer_pb.CreateEntryResponse, error) {
-	if !in.Entry.IsDirectory {
+	if strings.HasSuffix(in.Entry.Name, ".metadata.json") {
 		if err := f.onMetadataWrite(); err != nil {
 			return nil, err
 		}

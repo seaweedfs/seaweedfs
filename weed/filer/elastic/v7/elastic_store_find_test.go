@@ -62,6 +62,32 @@ func TestFindEntryReportsAMissingEntryAsNotFound(t *testing.T) {
 	}
 }
 
+func TestListingMakesNoIndex(t *testing.T) {
+	var asked []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"error":{"type":"index_not_found_exception","reason":"no such index"},"status":404}`)
+	}))
+	t.Cleanup(server.Close)
+	client, err := elastic.NewClient(elastic.SetURL(server.URL), elastic.SetSniff(false), elastic.SetHealthcheck(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &ElasticStore{client: client}
+
+	if _, err := store.ListDirectoryEntries(context.Background(), "/unknown", "", false, 10, func(*filer.Entry) (bool, error) {
+		t.Error("listed an entry")
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(asked) != 1 || asked[0] != "POST /.seaweedfs_unknown/_refresh" {
+		t.Fatalf("the listing asked for %v", asked)
+	}
+}
+
 func TestKvGetReportsAValueItCannotDecodeAsAnError(t *testing.T) {
 	store := storeAnswering(t, http.StatusOK, `{"_index":".seaweedfs_kv_entries","_type":"_doc","_id":"k","found":true,"_source":"not an object"}`)
 

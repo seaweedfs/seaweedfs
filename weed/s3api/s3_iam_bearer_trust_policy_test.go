@@ -465,7 +465,7 @@ func TestOIDCBearerHasTheTagsAndRolesOfItsSession(t *testing.T) {
 		{
 			"no tags and no roles",
 			jwt.MapClaims{},
-			[]string{"all-but-team-blue", "all-but-role-blue", "all-with-tag-not-allowed", "not-team-blue", "not-role-blue", "mapped-role"},
+			[]string{"all-but-team-blue", "all-but-role-blue", "all-with-tag-not-allowed", "not-team-blue", "not-role-blue"},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

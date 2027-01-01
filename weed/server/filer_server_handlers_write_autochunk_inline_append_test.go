@@ -24,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -526,6 +527,71 @@ func TestFilerPartialWriteRefusesRemoteOnlyEntry(t *testing.T) {
 			}
 			if !proto.Equal(unchanged.ToProtoEntry(), want) || !unchanged.IsInRemoteOnly() {
 				t.Fatalf("refused write changed the remote-only entry: %v", unchanged.ToProtoEntry())
+			}
+		})
+	}
+}
+
+// The data would be stored plain in an object that is read as encrypted.
+func TestFilerPartialWriteRefusesEncryptedEntry(t *testing.T) {
+	ctx := context.Background()
+	const filePath = "/encrypted.txt"
+	chunked := &filer.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "1,00000001", Size: 4, SseType: filer_pb.SSEType_SSE_KMS}}}
+	byKeyOnly := &filer.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "1,00000001", Size: 4}}, Extended: map[string][]byte{
+		s3_constants.SeaweedFSSSEIV:                           []byte("iv"),
+		s3_constants.AmzServerSideEncryptionCustomerAlgorithm: []byte("AES256"),
+	}}
+	inline := &filer.Entry{Content: []byte("old-"), Extended: map[string][]byte{
+		s3_constants.SeaweedFSSSES3Key:       []byte("key"),
+		s3_constants.AmzServerSideEncryption: []byte("AES256"),
+	}}
+	appended := []*filer_pb.FileChunk{{FileId: "1,00000002", Size: 4}}
+	for _, tc := range []struct {
+		name    string
+		stored  *filer.Entry
+		query   string
+		chunks  []*filer_pb.FileChunk
+		content []byte
+		size    int64
+	}{
+		{name: "append", stored: chunked, query: "?op=append", chunks: appended, size: 4},
+		{name: "append, chunks without a type", stored: byKeyOnly, query: "?op=append", chunks: appended, size: 4},
+		{name: "append to inline content", stored: inline, query: "?op=append", content: []byte("new-"), size: 4},
+		{name: "offset write", stored: chunked, query: "?offset=2", chunks: []*filer_pb.FileChunk{{FileId: "1,00000002", Offset: 2, Size: 2}}, size: 4},
+		{name: "empty append", stored: chunked, query: "?op=append"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newRenameTestStore()
+			f := newRenameTestFiler(t, store)
+			stored := tc.stored.ShallowClone()
+			stored.FullPath = util.FullPath(filePath)
+			stored.Attr = filer.Attr{Mtime: time.Unix(1, 0), Crtime: time.Unix(1, 0), Mode: 0644, FileSize: 4}
+			if err := store.InsertEntry(ctx, stored); err != nil {
+				t.Fatalf("insert encrypted entry: %v", err)
+			}
+			want := stored.ToProtoEntry()
+
+			fs := &FilerServer{filer: f, option: &FilerOption{SaveToFilerLimit: 12, MaxMB: 1}}
+			r := httptest.NewRequest(http.MethodPut, filePath+tc.query, nil)
+			_, err, cleanupChunks := fs.saveMetaData(ctx, r, "encrypted.txt", "", &operation.StorageOption{}, 4, nil, tc.chunks, tc.size, tc.content)
+			if tc.size == 0 {
+				if err != nil {
+					t.Fatalf("an empty append stores no data, got %v", err)
+				}
+				return
+			}
+			if err == nil || err.Error() != constants.ErrMsgPartialWriteEncrypted {
+				t.Fatalf("partial write error = %v, want %q", err, constants.ErrMsgPartialWriteEncrypted)
+			}
+			if len(cleanupChunks) != len(tc.chunks) {
+				t.Fatalf("refused write returned %d cleanup chunks, want %d", len(cleanupChunks), len(tc.chunks))
+			}
+			unchanged, err := f.FindEntry(ctx, util.FullPath(filePath))
+			if err != nil {
+				t.Fatalf("find encrypted entry: %v", err)
+			}
+			if !proto.Equal(unchanged.ToProtoEntry(), want) {
+				t.Fatalf("refused write changed the encrypted entry: %v", unchanged.ToProtoEntry())
 			}
 		})
 	}

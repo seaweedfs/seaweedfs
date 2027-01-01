@@ -415,9 +415,6 @@ func writeZeros(w io.Writer, size int64) error {
 }
 
 func (fs *SftpServer) removeEntry(absPath string) error {
-	if err := fs.requireEntry(absPath, false); err != nil {
-		return err
-	}
 	return fs.deleteEntry(absPath, false)
 }
 
@@ -962,10 +959,7 @@ func (fs *SftpServer) requireParentDir(absPath string) error {
 
 // removeDir deletes a directory.
 func (fs *SftpServer) removeDir(absPath string) error {
-	if err := fs.requireEntry(absPath, true); err != nil {
-		return err
-	}
-	return fs.deleteEntry(absPath, false)
+	return fs.deleteEntry(absPath, true)
 }
 
 // requireEntry fails unless absPath exists and is a directory exactly when
@@ -976,6 +970,10 @@ func (fs *SftpServer) requireEntry(absPath string, isDir bool) error {
 	if err != nil {
 		return err
 	}
+	return requireKind(absPath, entry, isDir)
+}
+
+func requireKind(absPath string, entry *filer_pb.Entry, isDir bool) error {
 	if isDir && !entry.IsDirectory {
 		return os.ErrNotExist
 	}
@@ -1140,27 +1138,13 @@ func (fs *SftpServer) ownerHoldsUpload(absPath, uploadId string) (held bool, err
 // applyBucketDefaultRetention gives a new object its bucket's default Object
 // Lock retention, as an S3 PutObject would.
 func (fs *SftpServer) applyBucketDefaultRetention(absPath string, header http.Header) error {
-	if fs.bucketsDir == "" {
-		return nil
-	}
-	root := strings.TrimSuffix(path.Clean("/"+fs.bucketsDir), "/")
-	rel, inBuckets := strings.CutPrefix(absPath, root+"/")
-	bucket, _, isObject := strings.Cut(rel, "/")
-	if !inBuckets || !isObject || bucket == "" {
-		return nil
-	}
-	bucketEntry, err := fs.getEntry(root + "/" + bucket)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("read bucket %s: %w", bucket, err)
-	}
-	if mode, retainUntil, ok := s3_objectlock.DefaultRetention(bucketEntry, time.Now()); ok {
-		header.Set(s3_constants.ExtObjectLockModeKey, mode)
-		header.Set(s3_constants.ExtRetentionUntilDateKey, strconv.FormatInt(retainUntil.Unix(), 10))
-	}
-	return nil
+	return fs.withTimeoutContext(func(ctx context.Context) error {
+		retention, err := s3_objectlock.NewObjectRetention(ctx, fs, fs.bucketsDir, absPath)
+		for key, value := range retention {
+			header.Set(key, string(value))
+		}
+		return err
+	})
 }
 
 // ==================== Common Arguments Helpers ====================
@@ -1183,9 +1167,14 @@ func (fs *SftpServer) checkedEntry(p string, perm string) (*filer_pb.Entry, erro
 	return entry, err
 }
 
-func (fs *SftpServer) deleteEntry(p string, recursive bool) error {
+// deleteEntry looks at what p is only once the user may delete it, so that a
+// refusal does not tell whether p exists.
+func (fs *SftpServer) deleteEntry(p string, isDir bool) error {
 	entry, err := fs.checkedEntry(p, "delete")
 	if err != nil {
+		return err
+	}
+	if err := requireKind(p, entry, isDir); err != nil {
 		return err
 	}
 	if err := fs.checkEntryProtected(p, entry); err != nil {
@@ -1193,7 +1182,15 @@ func (fs *SftpServer) deleteEntry(p string, recursive bool) error {
 	}
 	dir, name := util.FullPath(p).DirAndName()
 	return fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-		r, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: dir, Name: name, IsDeleteData: true, IsRecursive: recursive, ExpectedExtended: s3_objectlock.ObjectLockState(entry)})
+		r, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: dir, Name: name, IsDeleteData: true, ExpectedExtended: s3_objectlock.ObjectLockState(entry), RefuseObjectLocked: true})
+		if status.Code(err) == codes.FailedPrecondition {
+			// protected since it was looked up
+			if entry, lookupErr := fs.getEntry(p); lookupErr == nil {
+				if denied := fs.checkEntryProtected(p, entry); denied != nil {
+					return denied
+				}
+			}
+		}
 		if err != nil {
 			return err
 		}

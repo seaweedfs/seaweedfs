@@ -2,14 +2,17 @@ package s3api
 
 import (
 	"bytes"
+	"crypto/md5"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -400,7 +403,7 @@ func newPostPolicyOnlyServer(t *testing.T) *S3ApiServer {
 }
 
 // postFormValues canonicalizes the signed request's multipart fields the way
-// extractPostPolicyFormValues does, for driving doesPolicySignatureMatch.
+// readPostPolicyForm does, for driving doesPolicySignatureMatch.
 func postFormValues(t *testing.T, r *http.Request) http.Header {
 	t.Helper()
 	require.NoError(t, r.ParseMultipartForm(1<<20))
@@ -550,6 +553,66 @@ func TestPostPolicyBucketHandlerRefusedFieldsDoNotCreateBucket(t *testing.T) {
 		filer.mu.Lock()
 		assert.Empty(t, filer.entries, "fields %v", fields)
 		filer.mu.Unlock()
+	}
+}
+
+// Encryption fields that PutObject refuses are refused here too: the policies and
+// the upload would read them differently.
+func TestPostPolicyBucketHandlerChecksEncryptionFields(t *testing.T) {
+	kmsKey := SetupTestKMS(t)
+	t.Cleanup(kmsKey.Cleanup)
+	initSSES3KeyManagerForTest(t)
+	const sse, keyID = "x-amz-server-side-encryption", "x-amz-server-side-encryption-aws-kms-key-id"
+	sum := md5.Sum(make([]byte, 32))
+	customerKey := map[string]string{
+		sse + "-customer-algorithm": "AES256",
+		sse + "-customer-key":       base64.StdEncoding.EncodeToString(make([]byte, 32)),
+		sse + "-customer-key-md5":   base64.StdEncoding.EncodeToString(sum[:]),
+	}
+	customerKeyAndKMS := maps.Clone(customerKey)
+	customerKeyAndKMS[sse] = "aws:kms"
+
+	for _, tc := range []struct {
+		name   string
+		fields map[string]string
+		code   string // empty: stored
+		want   filer_pb.SSEType
+	}{
+		{"method in upper case", map[string]string{sse: "AWS:KMS"}, "InvalidArgument", 0},
+		{"method in lower case", map[string]string{sse: "aes256"}, "InvalidArgument", 0},
+		{"unknown method", map[string]string{sse: "other"}, "InvalidArgument", 0},
+		{"key without a method", map[string]string{keyID: kmsKey.KeyID}, "InvalidArgument", 0},
+		{"two methods", customerKeyAndKMS, "InvalidArgument", 0},
+		{"SSE-KMS", map[string]string{sse: "aws:kms", keyID: kmsKey.KeyID}, "", filer_pb.SSEType_SSE_KMS},
+		{"SSE-S3", map[string]string{sse: "AES256"}, "", filer_pb.SSEType_SSE_S3},
+		{"SSE-C", customerKey, "", filer_pb.SSEType_SSE_C},
+		{"none", nil, "", filer_pb.SSEType_NONE},
+	} {
+		for _, key := range []string{"uploads/pic.png", "uploads/dir/"} {
+			t.Run(tc.name+" "+key, func(t *testing.T) {
+				filer := &ambiguousPutFiler{volume: startFakeVolumeServer(t), entries: map[string]*filer_pb.Entry{}, apply: true}
+				s3a := newPostAutoCreateServer(t, filer)
+				rec := httptest.NewRecorder()
+				s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, key, postAdminAccessKey, postAdminSecretKey, tc.fields))
+
+				filer.mu.Lock()
+				defer filer.mu.Unlock()
+				if tc.code != "" {
+					assert.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
+					assert.Contains(t, rec.Body.String(), "<Code>"+tc.code+"</Code>")
+					assert.Empty(t, filer.entries, "not even the bucket")
+					return
+				}
+				require.Equal(t, http.StatusNoContent, rec.Code, "body: %s", rec.Body.String())
+				if strings.HasSuffix(key, "/") {
+					return // kept in the entry, without chunks
+				}
+				entry := filer.entries["/buckets/"+postAuthzBucket+"/"+key]
+				require.NotNil(t, entry)
+				require.Len(t, entry.Chunks, 1)
+				assert.Equal(t, tc.want, entry.Chunks[0].GetSseType())
+			})
+		}
 	}
 }
 

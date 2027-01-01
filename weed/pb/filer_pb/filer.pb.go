@@ -3686,8 +3686,9 @@ type DeleteEntryRequest struct {
 	LockName         string            `protobuf:"bytes,14,opt,name=lock_name,json=lockName,proto3" json:"lock_name,omitempty"` // see UpdateEntryRequest.lock_name
 	LockToken        string            `protobuf:"bytes,15,opt,name=lock_token,json=lockToken,proto3" json:"lock_token,omitempty"`
 	// Fail with FailedPrecondition, before anything is deleted, if the entry or,
-	// in a recursive delete, one below it is under S3 Object Lock. Checked under
-	// the filer's per-path lock.
+	// in a recursive delete, one below it is under S3 Object Lock or, unless
+	// is_from_other_cluster is set, write-once by a rule of filer.conf. Checked
+	// under the filer's per-path lock.
 	RefuseObjectLocked bool `protobuf:"varint,16,opt,name=refuse_object_locked,json=refuseObjectLocked,proto3" json:"refuse_object_locked,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
@@ -3900,7 +3901,7 @@ type AtomicRenameEntryRequest struct {
 	LockName  string `protobuf:"bytes,8,opt,name=lock_name,json=lockName,proto3" json:"lock_name,omitempty"` // see UpdateEntryRequest.lock_name
 	LockToken string `protobuf:"bytes,9,opt,name=lock_token,json=lockToken,proto3" json:"lock_token,omitempty"`
 	// Fail with FailedPrecondition, before anything moves, if the source, an
-	// entry below it or the target is under S3 Object Lock.
+	// entry below it or the target is under S3 Object Lock or write-once.
 	RefuseObjectLocked bool `protobuf:"varint,10,opt,name=refuse_object_locked,json=refuseObjectLocked,proto3" json:"refuse_object_locked,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
@@ -5237,8 +5238,9 @@ type GetFilerConfigurationResponse struct {
 	FilerGroup         string                 `protobuf:"bytes,13,opt,name=filer_group,json=filerGroup,proto3" json:"filer_group,omitempty"`
 	MajorVersion       int32                  `protobuf:"varint,14,opt,name=major_version,json=majorVersion,proto3" json:"major_version,omitempty"`
 	MinorVersion       int32                  `protobuf:"varint,15,opt,name=minor_version,json=minorVersion,proto3" json:"minor_version,omitempty"`
-	Digest             string                 `protobuf:"bytes,16,opt,name=digest,proto3" json:"digest,omitempty"`             // "md5" or "sha256": the hash behind ETags and chunk digests
-	Capabilities       []string               `protobuf:"bytes,17,rep,name=capabilities,proto3" json:"capabilities,omitempty"` // guarantees a caller may require of the filer, such as "lock-required-mark"
+	Digest             string                 `protobuf:"bytes,16,opt,name=digest,proto3" json:"digest,omitempty"`                                                  // "md5" or "sha256": the hash behind ETags and chunk digests
+	Capabilities       []string               `protobuf:"bytes,17,rep,name=capabilities,proto3" json:"capabilities,omitempty"`                                      // guarantees a caller may require of the filer, such as "lock-required-mark"
+	MetaLogCollection  string                 `protobuf:"bytes,18,opt,name=meta_log_collection,json=metaLogCollection,proto3" json:"meta_log_collection,omitempty"` // where this filer keeps its metadata logs
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -5383,6 +5385,13 @@ func (x *GetFilerConfigurationResponse) GetCapabilities() []string {
 		return x.Capabilities
 	}
 	return nil
+}
+
+func (x *GetFilerConfigurationResponse) GetMetaLogCollection() string {
+	if x != nil {
+		return x.MetaLogCollection
+	}
+	return ""
 }
 
 type SubscribeMetadataRequest struct {
@@ -8772,9 +8781,11 @@ type FilerConf_PathConf struct {
 	WormRetentionTimeSeconds uint64 `protobuf:"varint,16,opt,name=worm_retention_time_seconds,json=wormRetentionTimeSeconds,proto3" json:"worm_retention_time_seconds,omitempty"`
 	// how many copies of the bucket, besides its owner filer, have a change
 	// before it is answered; unset inherits from the enclosing path rule
-	FilerCopies   *uint32 `protobuf:"varint,17,opt,name=filer_copies,json=filerCopies,proto3,oneof" json:"filer_copies,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	FilerCopies *uint32 `protobuf:"varint,17,opt,name=filer_copies,json=filerCopies,proto3,oneof" json:"filer_copies,omitempty"`
+	// read_only was set with fs.configure: bucket quotas do not clear it
+	ReadOnlyLocked bool `protobuf:"varint,18,opt,name=read_only_locked,json=readOnlyLocked,proto3" json:"read_only_locked,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *FilerConf_PathConf) Reset() {
@@ -8924,6 +8935,13 @@ func (x *FilerConf_PathConf) GetFilerCopies() uint32 {
 		return *x.FilerCopies
 	}
 	return 0
+}
+
+func (x *FilerConf_PathConf) GetReadOnlyLocked() bool {
+	if x != nil {
+		return x.ReadOnlyLocked
+	}
+	return false
 }
 
 var File_filer_proto protoreflect.FileDescriptor
@@ -9459,7 +9477,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x0eremote_time_ns\x18\x02 \x01(\x03R\fremoteTimeNs\x12 \n" +
 	"\fstop_time_ns\x18\x03 \x01(\x03R\n" +
 	"stopTimeNs\"\x1e\n" +
-	"\x1cGetFilerConfigurationRequest\"\xa4\x04\n" +
+	"\x1cGetFilerConfigurationRequest\"\xd4\x04\n" +
 	"\x1dGetFilerConfigurationResponse\x12\x18\n" +
 	"\amasters\x18\x01 \x03(\tR\amasters\x12 \n" +
 	"\vreplication\x18\x02 \x01(\tR\vreplication\x12\x1e\n" +
@@ -9482,7 +9500,8 @@ const file_filer_proto_rawDesc = "" +
 	"\rmajor_version\x18\x0e \x01(\x05R\fmajorVersion\x12#\n" +
 	"\rminor_version\x18\x0f \x01(\x05R\fminorVersion\x12\x16\n" +
 	"\x06digest\x18\x10 \x01(\tR\x06digest\x12\"\n" +
-	"\fcapabilities\x18\x11 \x03(\tR\fcapabilities\"\xfd\x03\n" +
+	"\fcapabilities\x18\x11 \x03(\tR\fcapabilities\x12.\n" +
+	"\x13meta_log_collection\x18\x12 \x01(\tR\x11metaLogCollection\"\xfd\x03\n" +
 	"\x18SubscribeMetadataRequest\x12\x1f\n" +
 	"\vclient_name\x18\x01 \x01(\tR\n" +
 	"clientName\x12\x1f\n" +
@@ -9565,10 +9584,10 @@ const file_filer_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\fR\x05value\x12\x1c\n" +
 	"\tdirectory\x18\x03 \x01(\tR\tdirectory\"%\n" +
 	"\rKvPutResponse\x12\x14\n" +
-	"\x05error\x18\x01 \x01(\tR\x05error\"\x88\x06\n" +
+	"\x05error\x18\x01 \x01(\tR\x05error\"\xb2\x06\n" +
 	"\tFilerConf\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\x05R\aversion\x12:\n" +
-	"\tlocations\x18\x02 \x03(\v2\x1c.filer_pb.FilerConf.PathConfR\tlocations\x1a\xa4\x05\n" +
+	"\tlocations\x18\x02 \x03(\v2\x1c.filer_pb.FilerConf.PathConfR\tlocations\x1a\xce\x05\n" +
 	"\bPathConf\x12'\n" +
 	"\x0flocation_prefix\x18\x01 \x01(\tR\x0elocationPrefix\x12\x1e\n" +
 	"\n" +
@@ -9590,7 +9609,8 @@ const file_filer_proto_rawDesc = "" +
 	"\x04worm\x18\x0e \x01(\bH\x01R\x04worm\x88\x01\x01\x129\n" +
 	"\x19worm_grace_period_seconds\x18\x0f \x01(\x04R\x16wormGracePeriodSeconds\x12=\n" +
 	"\x1bworm_retention_time_seconds\x18\x10 \x01(\x04R\x18wormRetentionTimeSeconds\x12&\n" +
-	"\ffiler_copies\x18\x11 \x01(\rH\x02R\vfilerCopies\x88\x01\x01B\b\n" +
+	"\ffiler_copies\x18\x11 \x01(\rH\x02R\vfilerCopies\x88\x01\x01\x12(\n" +
+	"\x10read_only_locked\x18\x12 \x01(\bR\x0ereadOnlyLockedB\b\n" +
 	"\x06_fsyncB\a\n" +
 	"\x05_wormB\x0f\n" +
 	"\r_filer_copies\"\xd5\x01\n" +

@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_lifecycle_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/bootstrap"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/reader"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/router"
@@ -193,7 +194,7 @@ func Run(ctx context.Context, cfg Config) error {
 			if err := runShard(ctx, cfg, snap, runNow, sh, ch, walks); err != nil {
 				errCh <- err
 			}
-			// A halted dispatch returns runShard mid-stream. Keep
+			// A failed dispatch returns runShard mid-stream. Keep
 			// discarding, or the fan-out blocks on this shard's full
 			// buffer and starves every other drain.
 			if ch != nil {
@@ -555,6 +556,9 @@ func runShard(ctx context.Context, cfg Config, snap *engine.Snapshot, runNow tim
 	// where two distinct passes happen to share a UnixNano.
 	lastWalkedNs := persisted.LastWalkedNs
 	walkedThisPass := false
+	// A steady walk that failed, or left objects behind, does not hold up the
+	// replay, which finds objects of its own.
+	var walkErr error
 
 	if rsh == [32]byte{} {
 		// No replay-eligible rules. Walker-only rules
@@ -566,8 +570,11 @@ func runShard(ctx context.Context, cfg Config, snap *engine.Snapshot, runNow tim
 		// the bug TestLifecycleExpirationDateInThePast caught.
 		if cfg.Walker != nil && walkerDue(lastWalkedNs, runNow, cfg.WalkerInterval) {
 			if _, walkView := snap.RulesForShard(shardID, retentionWindow); walkView != nil && len(walkView.AllActions()) > 0 {
-				if _, werr := walkForShard(ctx, cfg.Walker, walks, shardID, false, walkView); werr != nil {
-					return fmt.Errorf("shard=%d: steady walk (empty replay): %w", shardID, werr)
+				if _, walkErr = walkForShard(ctx, cfg.Walker, walks, shardID, false, walkView); walkErr != nil {
+					walkErr = fmt.Errorf("shard=%d: steady walk (empty replay): %w", shardID, walkErr)
+					if !errors.Is(walkErr, bootstrap.ErrUnresolved) {
+						return walkErr
+					}
 				}
 				lastWalkedNs = runNow.UnixNano()
 				walkedThisPass = true
@@ -576,12 +583,12 @@ func runShard(ctx context.Context, cfg Config, snap *engine.Snapshot, runNow tim
 			countDeferredWalk(cfg.Stats, snap, shardID, retentionWindow)
 		}
 		_ = walkedThisPass // empty-replay branch returns; no downstream walker.
-		return saveCursorAndPublish(ctx, cfg.Persister, shardID, Cursor{
+		return errors.Join(walkErr, saveCursorAndPublish(ctx, cfg.Persister, shardID, Cursor{
 			TsNs:         0,
 			RuleSetHash:  rsh,
 			PromotedHash: promoted,
 			LastWalkedNs: lastWalkedNs,
-		})
+		}))
 	}
 
 	// Recovery / cold-start walker:
@@ -602,6 +609,8 @@ func runShard(ctx context.Context, cfg Config, snap *engine.Snapshot, runNow tim
 		if cfg.Walker != nil {
 			since, werr := walkForShard(ctx, cfg.Walker, walks, shardID, true, engine.RecoveryView(snap))
 			if werr != nil {
+				// Also for an object left behind: the replay may not reach
+				// back to it, so the next pass has to walk again.
 				return fmt.Errorf("shard=%d: recovery walk: %w", shardID, werr)
 			}
 			if !since.IsZero() && since.Before(replayFrom) {
@@ -641,10 +650,15 @@ func runShard(ctx context.Context, cfg Config, snap *engine.Snapshot, runNow tim
 	// where this is a normal pass that didn't trigger cold-start.
 	if cfg.Walker != nil && !walkedThisPass && walkerDue(lastWalkedNs, runNow, cfg.WalkerInterval) {
 		if _, walkView := snap.RulesForShard(shardID, retentionWindow); walkView != nil && len(walkView.AllActions()) > 0 {
-			if _, werr := walkForShard(ctx, cfg.Walker, walks, shardID, false, walkView); werr != nil {
-				return fmt.Errorf("shard=%d: steady walk: %w", shardID, werr)
+			if _, walkErr = walkForShard(ctx, cfg.Walker, walks, shardID, false, walkView); walkErr != nil {
+				walkErr = fmt.Errorf("shard=%d: steady walk: %w", shardID, walkErr)
+				if ctx.Err() != nil {
+					return walkErr
+				}
 			}
-			lastWalkedNs = runNow.UnixNano()
+			if walkErr == nil || errors.Is(walkErr, bootstrap.ErrUnresolved) {
+				lastWalkedNs = runNow.UnixNano()
+			}
 		}
 	} else if cfg.Walker != nil && !walkedThisPass {
 		countDeferredWalk(cfg.Stats, snap, shardID, retentionWindow)
@@ -668,7 +682,7 @@ func runShard(ctx context.Context, cfg Config, snap *engine.Snapshot, runNow tim
 	// out of the drain so their matches don't pin the cursor.
 	replayView := snap.ReplayView(retentionWindow)
 	lastOK, halted, drainErr := drainShardEvents(ctx, cfg, runNow, shardID, replayView, startTsNs, events)
-	if halted && drainErr == nil {
+	if halted {
 		cfg.Stats.shardHalted()
 	}
 	// Fresh ctx: a wall-clock cap on the pass (the shell driver's
@@ -682,17 +696,17 @@ func runShard(ctx context.Context, cfg Config, snap *engine.Snapshot, runNow tim
 		// cursor above carries progress forward. A timed-out delete
 		// attempt also wraps DeadlineExceeded, so judge by ctx itself.
 		if ctx.Err() != nil {
-			return nil
+			return walkErr
 		}
-		return fmt.Errorf("shard=%d: drain: %w", shardID, drainErr)
+		return errors.Join(walkErr, fmt.Errorf("shard=%d: drain: %w", shardID, drainErr))
 	}
 
-	return saveCursorAndPublish(saveCtx, cfg.Persister, shardID, Cursor{
+	return errors.Join(walkErr, saveCursorAndPublish(saveCtx, cfg.Persister, shardID, Cursor{
 		TsNs:         lastOK,
 		RuleSetHash:  rsh,
 		PromotedHash: promoted,
 		LastWalkedNs: lastWalkedNs,
-	})
+	}))
 }
 
 // saveCursorAndPublish persists the cursor and, on success, updates the
@@ -745,8 +759,8 @@ func walkerDue(lastWalkedNs int64, runNow time.Time, interval time.Duration) boo
 // drainShardEvents reads pre-fanned-out events for this shard from the
 // shared meta-log subscription and dispatches matches whose due_time is
 // past runNow. cursorAdvanceTo stops growing at the first event with a
-// not-yet-due match so that event is re-scanned in a later run.
-// halted=true marks an unresolved dispatch outcome.
+// not-yet-due match, or one that could not be removed, so that event is
+// re-scanned in a later run. halted=true marks an unresolved dispatch outcome.
 //
 // The subscription itself lives at the Run() level — one filer stream
 // fans out to per-shard channels via shardEventDispatcher. Each shard
@@ -763,7 +777,7 @@ drain:
 	for {
 		select {
 		case <-ctx.Done():
-			return cursorAdvanceTo, true, ctx.Err()
+			return cursorAdvanceTo, halted, ctx.Err()
 		case ev, ok := <-events:
 			if !ok {
 				break drain
@@ -783,14 +797,15 @@ drain:
 			matches := router.Route(ctx, snap, ev, runNow, lister)
 			eventSkipped, eventHalted, eventErr := processMatches(ctx, cfg, runNow, ev, matches)
 			if eventErr != nil {
-				return cursorAdvanceTo, true, eventErr
+				return cursorAdvanceTo, halted, eventErr
 			}
 			if lister.err != nil {
 				return cursorAdvanceTo, true, fmt.Errorf("look up versions of %s/%s: %w", ev.Bucket, ev.Key, lister.err)
 			}
 			if eventHalted {
 				halted = true
-				break drain
+				stuck = true
+				continue
 			}
 			if eventSkipped {
 				stuck = true
@@ -874,12 +889,12 @@ func processMatches(ctx context.Context, cfg Config, runNow time.Time, ev *reade
 			s3_lifecycle_pb.LifecycleDeleteOutcome_BLOCKED:
 			glog.V(1).Infof("daily_run: %s %s on %s/%s %s",
 				resp.Outcome, resp.Reason, m.Bucket, m.ObjectKey, m.Key.ActionKind)
-			return skippedAny, true, nil
+			halted = true
 		default:
 			glog.V(1).Infof("daily_run: unknown outcome %v on %s/%s", resp.Outcome, m.Bucket, m.ObjectKey)
-			return skippedAny, true, nil
+			halted = true
 		}
 		_ = ev
 	}
-	return skippedAny, false, nil
+	return skippedAny, halted, nil
 }

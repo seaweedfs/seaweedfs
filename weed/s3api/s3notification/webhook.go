@@ -19,11 +19,14 @@ const (
 	// webhookErrorBodyLimit is how much of a refusal's body is kept for the log.
 	webhookErrorBodyLimit = 256
 	maxWebhookRedirects   = 10
+	// webhookBodyLimit is the largest body to post, as for an AWS event: an
+	// endpoint may also close the connection on a larger one, without a 413.
+	webhookBodyLimit = 256 << 10
 )
 
 // destination delivers a batch of records in order; nil means the
-// destination took all of them, and an *unrenderableError names records it
-// never will.
+// destination took all of them, an *unrenderableError names records it never
+// will, and a *refusedError means that it may take a part of them.
 type destination interface {
 	Send(ctx context.Context, records []*schema_pb.RecordValue) error
 }
@@ -143,6 +146,11 @@ func (w *webhook) Send(ctx context.Context, records []*schema_pb.RecordValue) er
 		return unrenderable
 	}
 	for _, body := range bodies {
+		if len(body) > webhookBodyLimit {
+			return oversized(fmt.Errorf("a body of %d bytes", len(body)))
+		}
+	}
+	for _, body := range bodies {
 		if err := w.post(ctx, body); err != nil {
 			return err
 		}
@@ -162,6 +170,21 @@ func (e *unrenderableError) Error() string {
 }
 
 func (e *unrenderableError) Unwrap() error { return e.err }
+
+// refusedError means the destination refuses at least one of the records for
+// good: sent again, the same records are refused again.
+type refusedError struct {
+	reason string // as skipped records are counted
+	err    error
+}
+
+func (e *refusedError) Error() string { return e.err.Error() }
+
+func (e *refusedError) Unwrap() error { return e.err }
+
+func oversized(err error) error { return &refusedError{reason: "oversized", err: err} }
+
+func refused(err error) error { return &refusedError{reason: "refused", err: err} }
 
 // renderEach renders each record as its own body, or names the ones it cannot
 // render in an *unrenderableError.
@@ -205,5 +228,13 @@ func (w *webhook) post(ctx context.Context, body []byte) error {
 		return nil
 	}
 	detail, _ := io.ReadAll(io.LimitReader(resp.Body, webhookErrorBodyLimit))
-	return fmt.Errorf("endpoint answered %s: %s", resp.Status, bytes.TrimSpace(detail))
+	err = fmt.Errorf("endpoint answered %s: %s", resp.Status, bytes.TrimSpace(detail))
+	switch resp.StatusCode {
+	case http.StatusRequestEntityTooLarge:
+		return oversized(err)
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		// about the body; the other 4xx are about the endpoint or its credentials
+		return refused(err)
+	}
+	return err
 }

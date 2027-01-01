@@ -30,6 +30,8 @@ service SeaweedIdentityAccessManagement {
     rpc GetPolicy (GetPolicyRequest) returns (GetPolicyResponse);
     rpc ListPolicies (ListPoliciesRequest) returns (ListPoliciesResponse);
     rpc DeletePolicy (DeletePolicyRequest) returns (DeletePolicyResponse);
+    rpc ListUserInlinePolicies (ListUserInlinePoliciesRequest) returns (ListPoliciesResponse);
+    rpc ListGroupInlinePolicies (ListGroupInlinePoliciesRequest) returns (ListPoliciesResponse);
 
     // Service Account Management
     rpc CreateServiceAccount (CreateServiceAccountRequest) returns (CreateServiceAccountResponse);
@@ -268,6 +270,14 @@ message ListPoliciesRequest {
 
 message ListPoliciesResponse {
     repeated Policy policies = 1;
+}
+
+message ListUserInlinePoliciesRequest {
+    string username = 1;
+}
+
+message ListGroupInlinePoliciesRequest {
+    string group_name = 1;
 }
 
 message DeletePolicyRequest {

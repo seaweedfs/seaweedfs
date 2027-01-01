@@ -64,6 +64,14 @@ fn main() {
     let config = config::parse_cli();
     install_crypto_provider_for_fips_mode(&config);
     check_jwt_keys_for_fips_mode(&config);
+    if !config.invalid_settings.is_empty() {
+        error!(
+            "{} in {} has to be text, or a list of text where a list is taken",
+            config.invalid_settings.join(", "),
+            config.security_file_name
+        );
+        std::process::exit(1);
+    }
     seaweed_volume::server::server_stats::init_process_start();
     #[cfg(unix)]
     let cpu_profile = match CpuProfileSession::start(&config) {
@@ -421,6 +429,7 @@ async fn run(
         SigningKey(config.jwt_read_signing_key.clone()),
         config.jwt_read_signing_expires_seconds,
     );
+    guard.check_whitelist_entries()?;
     let master_url = config.masters.first().cloned().unwrap_or_default();
     // Defensive-copy the configured seed masters before freezing the lookup
     // set, so any later mutation of config.masters cannot desync them.
@@ -432,7 +441,7 @@ async fn run(
     let outgoing_grpc_tls = load_outgoing_grpc_tls(&config)?;
 
     let security_file = config.security_file.clone();
-    let cli_white_list = config.white_list.clone();
+    let cli_white_list = config.cli_white_list.clone();
     guard.previous_signing_key = SigningKey(config.jwt_previous_signing_key.clone());
     guard.previous_read_signing_key = SigningKey(config.jwt_previous_read_signing_key.clone());
 
@@ -720,26 +729,7 @@ async fn run(
                 }
 
                 // 2. Reload security config (Go's Reload)
-                'security: {
-                    info!("Reloading security config...");
-                    let sec = config::parse_security_config(&state_reload.security_file);
-                    if !sec.file_read {
-                        warn!("SIGHUP: security config cannot be read, keeping the keys in effect");
-                        break 'security;
-                    }
-                    let mut whitelist = state_reload.cli_white_list.clone();
-                    whitelist.extend(sec.guard_white_list.iter().cloned());
-                    let mut guard = state_reload.guard.write().unwrap();
-                    guard.update_whitelist(&whitelist);
-                    guard.update_signing_keys(
-                        SigningKey(sec.jwt_signing_key),
-                        sec.jwt_signing_expires,
-                        SigningKey(sec.jwt_read_signing_key),
-                        sec.jwt_read_signing_expires,
-                        SigningKey(sec.jwt_previous_signing_key),
-                        SigningKey(sec.jwt_previous_read_signing_key),
-                    );
-                }
+                state_reload.reload_security_config();
 
                 // Trigger heartbeat to report new volumes
                 state_reload.volume_state_notify.notify_one();

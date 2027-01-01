@@ -29,8 +29,10 @@ func TestAuthBearerRecordsTheTokensAccessKey(t *testing.T) {
 	now := time.Now()
 	token := mintTestToken(t, "AKID123", "secret456", now, now.Add(time.Hour))
 
+	var gotEnd int64
 	var gotKey, gotName string
 	handler := s.Auth(func(w http.ResponseWriter, r *http.Request) {
+		gotEnd = s3_constants.CatalogTokenExpirationFromContext(r.Context())
 		gotKey = s3_constants.GetAccessKeyIdFromContext(r)
 		gotName = s3_constants.GetIdentityNameFromContext(r)
 		w.WriteHeader(http.StatusOK)
@@ -48,6 +50,9 @@ func TestAuthBearerRecordsTheTokensAccessKey(t *testing.T) {
 	}
 	if gotKey != "AKID123" {
 		t.Errorf("access key in context = %q, want AKID123", gotKey)
+	}
+	if want := now.Add(time.Hour).Unix(); gotEnd != want {
+		t.Errorf("end of the token in context = %d, want %d", gotEnd, want)
 	}
 }
 
