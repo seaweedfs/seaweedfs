@@ -248,6 +248,25 @@ func TestGetPartOfAnOpenUploadIsDecidedOnItsTags(t *testing.T) {
 	}
 }
 
+// A part that is now in a version needs both grants for it: that of the route, and
+// that of the version.
+func TestGetPartOfAVersionIsDecidedOnItsTags(t *testing.T) {
+	for _, action := range []string{"s3:GetObject", "s3:GetObjectVersion"} {
+		for _, policyOf := range []string{"bucket", "user", "session"} {
+			t.Run(action+", policy of the "+policyOf, func(t *testing.T) {
+				s3a, filer, reader := tagPolicyServer(t, s3_constants.VersioningEnabled, policyOf, allowBucketReads+`,`+tagStatement("Deny", action, classIsSecret))
+				for class, want := range map[string]bool{"secret": false, "public": true} {
+					uploadID, etag := startTaggedUpload(t, s3a, filer, class, class)
+					completeTaggedUpload(t, s3a, class, uploadID, etag)
+					assert.Equal(t, want, reader.reads(t, s3a, class, uploadID), "latest, tagged %q", class)
+					putAsTagDenyWriter(t, s3a, class)
+					assert.Equal(t, want, reader.reads(t, s3a, class, uploadID), "not the latest, tagged %q", class)
+				}
+			})
+		}
+	}
+}
+
 // An open upload is no existing object to the requests that write, list or end it.
 func TestOpenUploadIsContinuedWhateverItsTags(t *testing.T) {
 	for _, policyOf := range []string{"bucket", "user", "session"} {

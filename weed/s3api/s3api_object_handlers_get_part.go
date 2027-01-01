@@ -113,11 +113,9 @@ func (s3a *S3ApiServer) getCompletedUploadPart(w http.ResponseWriter, r *http.Re
 	}
 
 	versionId := string(entry.Extended[s3_constants.ExtVersionIdKey])
-	var errCode s3err.ErrorCode
-	if versionId != "" {
+	errCode := s3a.recheckPolicyWithObjectEntry(r, bucket, object, string(s3_constants.ACTION_READ), entry.Extended, "GetPartHandler")
+	if errCode == s3err.ErrNone && versionId != "" {
 		errCode = s3a.checkVersionReadGrant(r, bucket, object, versionId, entry.Extended)
-	} else {
-		errCode = s3a.recheckPolicyWithObjectEntry(r, bucket, object, string(s3_constants.ACTION_READ), entry.Extended, "GetPartHandler")
 	}
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
