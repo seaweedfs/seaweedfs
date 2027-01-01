@@ -20,10 +20,11 @@ const (
 	vendedRecordGoneFor = 10 * time.Second
 )
 
-// foundRecord is where a vended session's record was last seen: nowhere if
-// path is empty.
+// foundRecord is where a vended session's record was last seen. A staged create
+// that is not committed has no path, but is not gone.
 type foundRecord struct {
 	path string
+	gone bool
 	at   time.Time
 }
 
@@ -40,7 +41,7 @@ func newVendedRecordCheck(withFilerClient func(context.Context, bool, func(filer
 			return s3err.ErrAccessDenied
 		}
 		last, known := seen.Get(boundRecord)
-		if known && last.path == "" && time.Since(last.at) < vendedRecordGoneFor {
+		if known && last.gone && time.Since(last.at) < vendedRecordGoneFor {
 			return s3err.ErrAccessDenied
 		}
 		var recordPath string
@@ -53,7 +54,7 @@ func newVendedRecordCheck(withFilerClient func(context.Context, bool, func(filer
 			return s3err.ErrInternalError
 		}
 		if !live || recordPath != last.path {
-			seen.Add(boundRecord, foundRecord{path: recordPath, at: time.Now()})
+			seen.Add(boundRecord, foundRecord{path: recordPath, gone: !live, at: time.Now()})
 		}
 		if !live {
 			return s3err.ErrAccessDenied

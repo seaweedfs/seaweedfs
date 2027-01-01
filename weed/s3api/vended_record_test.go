@@ -9,6 +9,7 @@ import (
 	"path"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/require"
@@ -300,4 +301,29 @@ func TestVendedSessionOfAnUnreadableTable(t *testing.T) {
 
 	_, err := c.s3a.VendTableCredentials(context.Background(), "writer", rowsTestBucket, "ns/events", false, 0)
 	require.ErrorContains(t, err, "no table to vend credentials for")
+}
+
+// The marker of a stage can stay after the commit. It is then found where the
+// record was, which does not make the record a missing one.
+func TestVendedSessionWithALeftStageMarker(t *testing.T) {
+	c := newVendingCatalogs(t)
+	dir := path.Join(s3tables.TablesPath, rowsTestBucket, "ns")
+	session := c.call(c.iceberg, http.MethodPost, icebergTables, createAt("first", paidLocation, ""))
+	var stored struct {
+		CreatedAt time.Time `json:"createdAt"`
+	}
+	require.NoError(t, json.Unmarshal(c.fs.Get(dir, "first").Extended[s3tables.ExtendedKeyMetadata], &stored))
+	require.False(t, stored.CreatedAt.IsZero())
+	require.Equal(t, s3err.ErrNone, c.use(session, http.MethodPut))
+
+	record, err := json.Marshal(s3tables.VendedRecord{Bucket: rowsTestBucket, Namespace: "ns", Name: "first", CreatedAt: stored.CreatedAt,
+		Stage: "stage.json", Prefix: strings.TrimPrefix(paidLocation, "s3://"+rowsTestBucket+"/")})
+	require.NoError(t, err)
+	live := newVendedRecordCheck(c.s3a.withFilerClient)
+	require.Equal(t, s3err.ErrNone, live(t.Context(), string(record)))
+	c.fs.Put(path.Join(s3tables.TablesPath, rowsTestBucket), "stage.json", nil)
+	c.renameIceberg("tables")
+	for range 2 {
+		require.Equal(t, s3err.ErrNone, live(t.Context(), string(record)))
+	}
 }
