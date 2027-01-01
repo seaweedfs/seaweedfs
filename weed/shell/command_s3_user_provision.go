@@ -6,10 +6,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -121,18 +123,22 @@ func (c *commandS3UserProvision) Do(args []string, commandEnv *CommandEnv, write
 		}
 
 		// Step 1: Create policy
-		_, err := client.PutPolicy(ctx, &iam_pb.PutPolicyRequest{
-			Name:    policyName,
-			Content: string(policyJSON),
-		})
+		policyCreated, err := createPolicy(ctx, client, policyName, policyJSON)
 		if err != nil {
-			return fmt.Errorf("create policy: %v", err)
+			return fmt.Errorf("create policy: %w", err)
 		}
-		fmt.Fprintf(writer, "Created policy %q\n", policyName)
+		if policyCreated {
+			fmt.Fprintf(writer, "Created policy %q\n", policyName)
+		} else {
+			fmt.Fprintf(writer, "Policy %q already exists\n", policyName)
+		}
 
 		// rollbackPolicy removes the policy we just created. Used when a later
 		// step fails, to avoid leaving the policy orphaned.
 		rollbackPolicy := func() {
+			if !policyCreated {
+				return
+			}
 			if _, delErr := client.DeletePolicy(ctx, &iam_pb.DeletePolicyRequest{Name: policyName}); delErr != nil {
 				fmt.Fprintf(writer, "Warning: failed to rollback policy %q: %v\n", policyName, delErr)
 			}
@@ -200,4 +206,28 @@ func (c *commandS3UserProvision) Do(args []string, commandEnv *CommandEnv, write
 		fmt.Fprintln(writer, "Save these credentials - the secret key cannot be retrieved later.")
 	}
 	return nil
+}
+
+// createPolicy creates a policy. It accepts one that exists with the same document, and
+// reports false for it.
+func createPolicy(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient, name string, document []byte) (created bool, err error) {
+	_, err = client.PutPolicy(ctx, &iam_pb.PutPolicyRequest{Name: name, Content: string(document), CreateOnly: true})
+	if status.Code(err) != codes.AlreadyExists {
+		return err == nil, err
+	}
+	resp, err := client.GetPolicy(ctx, &iam_pb.GetPolicyRequest{Name: name})
+	if err != nil {
+		return false, err
+	}
+	var stored, wanted policy_engine.PolicyDocument
+	if err := json.Unmarshal([]byte(resp.Content), &stored); err != nil {
+		return false, fmt.Errorf("policy %q: %w", name, err)
+	}
+	if err := json.Unmarshal(document, &wanted); err != nil {
+		return false, err
+	}
+	if !reflect.DeepEqual(stored, wanted) {
+		return false, fmt.Errorf("policy %q already exists with another document: change it with s3.policy -put, or delete it first", name)
+	}
+	return false, nil
 }

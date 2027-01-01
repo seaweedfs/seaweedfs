@@ -135,3 +135,20 @@ func TestUserCreatedByTwoServers(t *testing.T) {
 		assert.Equal(t, 1, created)
 	}
 }
+
+// A policy is created only if there is none of the name.
+func TestCreatePolicyKeepsTheOneThatIsStored(t *testing.T) {
+	store := newTestStore(t, store_test.NewPostgresTestDatabase(t))
+	ctx := context.Background()
+	first, second := policy_engine.PolicyDocument{Version: "2012-10-17"}, policy_engine.PolicyDocument{Version: "2008-10-17"}
+	require.NoError(t, store.CreatePolicy(ctx, "p", first))
+	require.ErrorIs(t, store.CreatePolicy(ctx, "p", second), credential.ErrPolicyAlreadyExists)
+	stored, err := store.GetPolicy(ctx, "p")
+	require.NoError(t, err)
+	require.Equal(t, first.Version, stored.Version)
+
+	require.NoError(t, store.PutPolicy(ctx, "p", second))
+	stored, err = store.GetPolicy(ctx, "p")
+	require.NoError(t, err)
+	require.Equal(t, second.Version, stored.Version)
+}

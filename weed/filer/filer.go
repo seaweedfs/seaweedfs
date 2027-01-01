@@ -353,6 +353,9 @@ func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAdd
 			return err
 		}
 		return filer_pb.StreamBfs(f.peerCallContext(ctx), client, "/", snapshotTime.UnixNano(), func(parentPath util.FullPath, pbEntry *filer_pb.Entry, entryTsNs int64) error {
+			if !pbEntry.IsCleanlyPlaced(string(parentPath)) {
+				return nil
+			}
 			entry := FromPbEntry(string(parentPath), pbEntry)
 			peerTsNs := entryTsNs
 			if peerTsNs == 0 {
@@ -1299,6 +1302,12 @@ func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 	}
 	if entry.Attr.Atime.IsZero() {
 		entry.Attr.Atime = entryInitialAtime(entry.Attr)
+	}
+	if ctx.Value(storeTransactionKey{}) == nil { // its commit can be refused: the caller does this after it
+		if err := f.DeleteRemovedPrefixObject(ctx, oldEntry, entry, isFromOtherCluster); err != nil {
+			return err
+		}
+		f.NoteRemovedPrefixObject(oldEntry, entry, isFromOtherCluster)
 	}
 	if oldFromStore {
 		return f.Store.UpdateEntryReplaces(ctx, entry, oldEntry)

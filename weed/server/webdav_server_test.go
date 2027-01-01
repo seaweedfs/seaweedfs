@@ -12,6 +12,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -2944,4 +2946,42 @@ func TestConditionalDeleteRemovesOnlyTheCheckedFile(t *testing.T) {
 			assert.Nil(t, filer.deleted, "conditional delete")
 		})
 	}
+}
+
+func TestWebDavCacheDirectoryIsPrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no mode bits to check")
+	}
+	option := &WebDavOption{
+		Filer: "127.0.0.1:8888", GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		CacheDir: t.TempDir(), CacheSizeMB: 1,
+	}
+	start := func() {
+		t.Helper()
+		davFs, err := NewWebDavFileSystem(option)
+		assert.NoError(t, err)
+		davFs.(*WebDavFileSystem).filerClient.Close()
+		davFs.(*WebDavFileSystem).chunkCache.Shutdown()
+	}
+	start()
+	made, err := filepath.Glob(filepath.Join(option.CacheDir, "*"))
+	assert.NoError(t, err)
+	if !assert.Len(t, made, 1) {
+		return
+	}
+	fi, err := os.Stat(made[0])
+	assert.NoError(t, err)
+	assert.Equal(t, os.FileMode(0700), fi.Mode().Perm())
+	files, err := os.ReadDir(made[0])
+	assert.NoError(t, err)
+	assert.NotEmpty(t, files)
+
+	// a link in its place is not followed, and WebDAV goes on without it
+	elsewhere := t.TempDir()
+	assert.NoError(t, os.RemoveAll(made[0]))
+	assert.NoError(t, os.Symlink(elsewhere, made[0]))
+	start()
+	files, err = os.ReadDir(elsewhere)
+	assert.NoError(t, err)
+	assert.Empty(t, files)
 }

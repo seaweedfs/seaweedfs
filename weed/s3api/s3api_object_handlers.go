@@ -744,9 +744,10 @@ func (s3a *S3ApiServer) decryptDirectoryContent(r *http.Request, entry *filer_pb
 	return content, s3err.ErrNone
 }
 
-// checkDirectorySSEAccess runs the request-level checks a HEAD of an encrypted
-// marker or object needs: SSE-C requires the customer key to parse and to match
-// the key it was written with; SSE-KMS and SSE-S3 need nothing from the caller.
+// checkDirectorySSEAccess runs the request-level checks an answer about an
+// encrypted marker or object needs: SSE-C requires the customer key to parse and
+// to match the key it was written with, as the stored checksum is one of the
+// plaintext; SSE-KMS and SSE-S3 need nothing from the caller.
 func (s3a *S3ApiServer) checkDirectorySSEAccess(r *http.Request, entry *filer_pb.Entry, sseType string) s3err.ErrorCode {
 	if sseType != s3_constants.SSETypeC {
 		return s3err.ErrNone
@@ -921,6 +922,11 @@ func (s3a *S3ApiServer) processConditionalHeaders(w http.ResponseWriter, r *http
 	}
 	if result.ErrorCode != s3err.ErrNone {
 		glog.V(3).Infof("%s: Conditional header check failed for %s/%s with error %v", handlerName, bucket, object, result.ErrorCode)
+
+		if code := s3a.checkDirectorySSEAccess(r, result.Entry, s3a.detectPrimarySSEType(result.Entry)); code != s3err.ErrNone {
+			s3err.WriteErrorResponse(w, r, code)
+			return result, true
+		}
 
 		// For 304 Not Modified responses, include the ETag header
 		if result.ErrorCode == s3err.ErrNotModified && result.ETag != "" {
@@ -2401,12 +2407,17 @@ func (s3a *S3ApiServer) fetchChunkData(ctx context.Context, fileId string, ciphe
 		if err != nil || len(urlStrings) == 0 {
 			return nil, fmt.Errorf("failed to lookup chunk %s: %w", fileId, err)
 		}
-		buffer := make([]byte, size)
-		n, err := util_http.RetriedFetchChunkData(ctx, buffer, urlStrings, cipherKey, isCompressed, isFullChunk, offset, fileId, nil)
+		if size < 0 || size > util_http.MaxChunkBuffer {
+			return nil, fmt.Errorf("failed to fetch chunk %s: invalid size %d", fileId, size)
+		}
+		buffer, err := util_http.ReadChunkInSteps(make([]byte, min(size, util_http.ChunkBufferAhead)), int(size), func(part []byte, at int) error {
+			_, err := util_http.RetriedFetchChunkData(ctx, part, urlStrings, cipherKey, isCompressed, isFullChunk && int64(len(part)) == size, offset+int64(at), fileId, nil)
+			return err
+		})
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch chunk %s: %w", fileId, err)
 		}
-		return io.NopCloser(bytes.NewReader(buffer[:n])), nil
+		return io.NopCloser(bytes.NewReader(buffer)), nil
 	}
 	return s3a.readChunkRange(ctx, fileId, offset, size, isFullChunk)
 }

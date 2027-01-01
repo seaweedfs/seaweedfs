@@ -339,11 +339,19 @@ func GrpcDial(ctx context.Context, address string, waitForReady bool, opts ...gr
 
 	// Route through Unix socket if one is registered for this address's port.
 	// The socket file can vanish under a running server (temp cleaners age
-	// /tmp), so a failed socket dial falls back to TCP.
+	// /tmp), so a failed socket dial falls back to TCP. So does a socket that
+	// someone else has at the path, where this process could not bind its own.
 	if socketPath := resolveLocalGrpcSocket(address); socketPath != "" {
 		options = append(options, grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
-			d := net.Dialer{Control: setLocalSocketBuffers}
-			conn, err := d.DialContext(ctx, "unix", socketPath)
+			fi, err := os.Lstat(socketPath)
+			if err == nil && (fi.Mode().Type() != os.ModeSocket || !util.DirOwnedBySelf(fi)) {
+				err = errors.New("not a socket of this process")
+			}
+			var conn net.Conn
+			if err == nil {
+				d := net.Dialer{Control: setLocalSocketBuffers}
+				conn, err = d.DialContext(ctx, "unix", socketPath)
+			}
 			if err != nil && ctx.Err() == nil {
 				glog.V(1).Infof("dial unix %s: %v, dialing %s over TCP", socketPath, err, addr)
 				return dialGrpcTcp(ctx, addr)

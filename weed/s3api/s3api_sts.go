@@ -23,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/ldap"
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -523,6 +524,8 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	// trustedPrincipal is the caller a named role's trust policy admitted;
 	// issuance evaluates that trust again on the definition it binds.
 	var trustedPrincipal string
+	// trustErrCode is what the caller's policies answer for a role that trusts its account.
+	trustErrCode := s3err.ErrNone
 
 	// A named role is authorized by its trust policy, which declares which
 	// principals may assume it, so no separate identity-side sts:AssumeRole allow
@@ -546,19 +549,24 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 		roleArn, err := h.policyARN(r.Context(), requestedArn)
 		if err == nil {
 			r = r.WithContext(sts.WithAccountTrust(r.Context(), sync.OnceValue(func() bool {
-				return h.iam.verifyActionBeyondS3(r, identity, Action(sts.ActionAssumeRole), roleArn) == s3err.ErrNone
+				trustErrCode = h.iam.verifyActionBeyondS3(r, identity, Action(sts.ActionAssumeRole), roleArn)
+				return trustErrCode == s3err.ErrNone
 			})))
 			err = h.iam.ValidateTrustPolicyForPrincipal(r.Context(), requestedArn, callerArn)
 		}
 		if err != nil {
 			glog.V(2).Infof("AssumeRole: %s not authorized to assume %s: %v", identity.Name, requestedArn, err)
-			h.writeSTSErrorResponse(w, r, STSErrAccessDenied,
+			h.writePolicyErrorResponse(w, r, trustErrCode,
 				fmt.Errorf("user %s is not authorized to assume role %s", identity.Name, requestedArn))
 			return
 		}
-		if !identity.allowsPermissionBoundary(r, Action(sts.ActionAssumeRole), "", "") || h.iam.isActionExplicitlyDeniedByIAM(r, identity, callerArn, sts.ActionAssumeRole, roleArn, false) {
+		errCode := s3err.ErrAccessDenied
+		if identity.allowsPermissionBoundary(r, Action(sts.ActionAssumeRole), "", "") {
+			errCode = h.iam.explicitDenyByIAM(r, identity, callerArn, sts.ActionAssumeRole, roleArn, false)
+		}
+		if errCode != s3err.ErrNone {
 			glog.V(2).Infof("AssumeRole: identity policy denies %s assuming %s", identity.Name, roleArn)
-			h.writeSTSErrorResponse(w, r, STSErrAccessDenied,
+			h.writePolicyErrorResponse(w, r, errCode,
 				fmt.Errorf("user %s is not authorized to assume role %s", identity.Name, roleArn))
 			return
 		}
@@ -583,9 +591,13 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 			roleArn = callerSession.RoleArn
 		}
 		policyArn, err := h.policyARN(r.Context(), roleArn)
-		if err != nil || len(identity.permissionBoundary) > 0 || h.iam.VerifyActionPermission(r, identity, Action(sts.ActionAssumeRole), policyArn, "") != s3err.ErrNone {
+		errCode := s3err.ErrAccessDenied
+		if err == nil && len(identity.permissionBoundary) == 0 {
+			errCode = h.iam.VerifyActionPermission(r, identity, Action(sts.ActionAssumeRole), policyArn, "")
+		}
+		if errCode != s3err.ErrNone {
 			glog.Warningf("AssumeRole: caller %s attempted to assume role without RoleArn and lacks sts:AssumeRole permission on %s", identity.Name, roleArn)
-			h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("access denied"))
+			h.writePolicyErrorResponse(w, r, errCode, fmt.Errorf("access denied"))
 			return
 		}
 	}
@@ -615,6 +627,9 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	sessionUser, parentUser := identity.Name, ""
 	if strings.HasPrefix(identity.PrincipalArn, "arn:aws:sts::") {
 		sessionUser, parentUser = identity.policyUser()
+		if callerSession != nil {
+			sessionUser = callerSession.ExternalUserId
+		}
 	}
 	sessionIsAdmin := assumesSelf && identity.isAdmin()
 	modifyClaims := func(claims *sts.STSSessionClaims) {
@@ -622,6 +637,10 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 			claims.WithOriginOf(callerSession)
 		} else {
 			claims.WithUser(sessionUser, parentUser)
+			if callerSession != nil {
+				claims.IdentityProvider, claims.ProviderIssuer = callerSession.IdentityProvider, callerSession.ProviderIssuer
+				claims.FromLDAP = callerSession.FromLDAP
+			}
 		}
 		if assumesSelf && !callerIsSession {
 			// The user's own, not those of a role that has the user's name.
@@ -642,7 +661,7 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, integration.ErrTrustPolicyDenied) {
 		// The role was replaced after its trust check by one that does not
 		// trust the caller.
-		h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("trust policy denies access"))
+		h.writePolicyErrorResponse(w, r, trustErrCode, fmt.Errorf("trust policy denies access"))
 		return
 	}
 	if err != nil {
@@ -662,6 +681,10 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 
 	s3err.WriteXMLResponse(w, r, http.StatusOK, xmlResponse)
 }
+
+// ldapUsernameKey is the condition key with the name that an LDAP provider has for the
+// user who logged in.
+const ldapUsernameKey = "ldap:username"
 
 // handleAssumeRoleWithLDAPIdentity handles the AssumeRoleWithLDAPIdentity API action
 func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r *http.Request) {
@@ -768,10 +791,12 @@ func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r 
 	}
 
 	// Verify that the identity is allowed to assume the role by checking the Trust Policy
-	// The LDAP user doesn't have identity policies, so we strictly check if the Role trusts this principal.
+	// The LDAP user doesn't have identity policies, so we strictly check if the Role trusts the provider.
+	// A statement for the local user of that name can deny, but not allow.
 	trustedPrincipal := ldapUserIdentity.PrincipalArn
 	trustConditions := sts.TrustRequest(r.Context())
-	trustConditions["aws:FederatedProvider"] = identity.Provider
+	trustConditions[policy.FederatedProviderKey] = identity.Provider
+	trustConditions[ldapUsernameKey] = identity.UserID
 	r = r.WithContext(sts.WithTrustRequest(r.Context(), trustConditions))
 	if err := h.iam.ValidateTrustPolicyForPrincipal(r.Context(), roleArn, trustedPrincipal); err != nil {
 		glog.V(2).Infof("AssumeRoleWithLDAPIdentity: trust policy validation failed for %s to assume %s: %v", ldapUsername, roleArn, err)
@@ -788,7 +813,8 @@ func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r 
 
 	// Generate common STS components with LDAP-specific claims
 	modifyClaims := func(claims *sts.STSSessionClaims) {
-		claims.WithIdentityProvider("ldap", identity.UserID, identity.Provider)
+		claims.WithIdentityProvider(sts.ProviderTypeLDAP, identity.UserID, identity.Provider)
+		claims.FromLDAP = true
 	}
 
 	stsCreds, assumedUser, err := h.prepareSTSCredentials(r.Context(), roleArn, trustedPrincipal, roleSessionName, durationSeconds, sessionPolicyJSON, modifyClaims)
@@ -896,11 +922,16 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 
 	// Check if the caller is authorized to call GetFederationToken for this name.
 	// The Admin action answers before the policies, so ask for a Deny as well.
-	if len(identity.permissionBoundary) > 0 ||
-		h.iam.verifyActionBeyondS3(r, identity, Action(sts.ActionGetFederationToken), federatedUserArn) != s3err.ErrNone ||
-		h.iam.isActionExplicitlyDeniedByApplicablePolicies(r, identity, Action(sts.ActionGetFederationToken), federatedUserArn, "") {
+	policyErrCode := s3err.ErrAccessDenied
+	if len(identity.permissionBoundary) == 0 {
+		policyErrCode = h.iam.verifyActionBeyondS3(r, identity, Action(sts.ActionGetFederationToken), federatedUserArn)
+	}
+	if policyErrCode == s3err.ErrNone {
+		policyErrCode = h.iam.explicitDenyByApplicablePolicies(r, identity, Action(sts.ActionGetFederationToken), federatedUserArn, "")
+	}
+	if policyErrCode != s3err.ErrNone {
 		glog.V(2).Infof("GetFederationToken: caller %s is not authorized to call GetFederationToken", identity.Name)
-		h.writeSTSErrorResponse(w, r, STSErrAccessDenied,
+		h.writePolicyErrorResponse(w, r, policyErrCode,
 			fmt.Errorf("user %s is not authorized to call GetFederationToken", identity.Name))
 		return
 	}
@@ -1096,8 +1127,10 @@ func (h *STSHandlers) prepareSTSCredentials(ctx context.Context, roleArn, princi
 	// Extract role name from ARN for proper response formatting
 	roleName := utils.ExtractRoleNameFromPrincipal(roleArn)
 	if roleName == "" {
-		// Try to extract user name if it's a user ARN (for "User Context" assumption)
-		roleName = utils.ExtractUserNameFromPrincipal(roleArn)
+		// A session that a user assumes for itself
+		if userName := utils.ExtractUserNameFromPrincipal(roleArn); userName != "" {
+			roleName = sts.UserSessionRoleName(userName)
+		}
 	}
 
 	if roleName == "" {
@@ -1124,8 +1157,8 @@ func (h *STSHandlers) prepareSTSCredentials(ctx context.Context, roleArn, princi
 		WithRoleInfo(effectiveRoleArn, fmt.Sprintf("%s:%s", roleName, roleSessionName), assumedRoleArn).
 		WithRoleId(roleID)
 
-	// If IAM integration is available, embed the role's attached policies into the session token.
-	// This makes the token self-sufficient for authorization even when role lookup is unavailable.
+	// The names of the role's attached policies are for gateways of earlier versions. This
+	// one reads them from the role for each request.
 	var policyManager *integration.IAMManager
 	if h.iam != nil && h.iam.iamIntegration != nil {
 		if provider, ok := h.iam.iamIntegration.(IAMManagerProvider); ok {
@@ -1378,6 +1411,16 @@ type STSErrorResponse struct {
 		Message string `xml:"Message"`
 	} `xml:"Error"`
 	RequestId string `xml:"RequestId"`
+}
+
+// writePolicyErrorResponse answers a request that the policies of its caller do not
+// allow with denied, or with an internal error if one of them could not be loaded.
+func (h *STSHandlers) writePolicyErrorResponse(w http.ResponseWriter, r *http.Request, errCode s3err.ErrorCode, denied error) {
+	if errCode == s3err.ErrInternalError {
+		h.writeSTSErrorResponse(w, r, STSErrInternalError, errors.New("the policies of the caller cannot be loaded"))
+		return
+	}
+	h.writeSTSErrorResponse(w, r, STSErrAccessDenied, denied)
 }
 
 // writeSTSErrorResponse writes an STS error response

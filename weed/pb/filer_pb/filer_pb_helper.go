@@ -149,6 +149,7 @@ func (entry *Entry) ClearDirectoryKeyObject() {
 	entry.Attributes.FileSize = 0
 	entry.Content = nil
 	entry.Chunks = nil
+	entry.RemoteEntry = nil // tells the filer that the object is deleted, not uncached
 
 	if len(entry.Extended) == 0 {
 		return
@@ -642,6 +643,20 @@ func MetadataEventSourceDirectory(event *SubscribeMetadataResponse) string {
 		return ""
 	}
 	return event.Directory
+}
+
+// IsCleanlyPlaced reports whether dir and the name of entry are the one spelling
+// of its path. Earlier filers took an upload to "/a/%2Fb" as an entry "b" of
+// "/a/", which dir and name would bring to "/a/b" elsewhere.
+func (entry *Entry) IsCleanlyPlaced(dir string) bool {
+	return util.FullPath(dir).IsClean() && (entry.GetName() != "" || dir == "/")
+}
+
+// HasCleanPaths reports whether the entries of an event are cleanly placed.
+func HasCleanPaths(event *SubscribeMetadataResponse) bool {
+	message := event.GetEventNotification()
+	return (message.GetOldEntry() == nil || message.OldEntry.IsCleanlyPlaced(event.Directory)) &&
+		(message.GetNewEntry() == nil || message.NewEntry.IsCleanlyPlaced(MetadataEventTargetDirectory(event)))
 }
 
 func MetadataEventTargetDirectory(event *SubscribeMetadataResponse) string {

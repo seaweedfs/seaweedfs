@@ -113,6 +113,18 @@ func (s3a *S3ApiServer) getCompletedUploadPart(w http.ResponseWriter, r *http.Re
 	}
 
 	versionId := string(entry.Extended[s3_constants.ExtVersionIdKey])
+	if versionId == "" {
+		// An object from before versioning is the null version, current or not.
+		versioned, err := s3a.isVersioningConfigured(bucket)
+		if err != nil {
+			glog.Errorf("GetPart %s/%s upload %s versioning: %v", bucket, object, uploadID, err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+			return
+		}
+		if versioned {
+			versionId = "null"
+		}
+	}
 	errCode := s3a.recheckPolicyWithObjectEntry(r, bucket, object, string(s3_constants.ACTION_READ), entry.Extended, "GetPartHandler")
 	if errCode == s3err.ErrNone && versionId != "" {
 		errCode = s3a.checkVersionReadGrant(r, bucket, object, versionId, entry.Extended)

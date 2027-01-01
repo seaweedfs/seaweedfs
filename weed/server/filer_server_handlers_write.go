@@ -294,7 +294,12 @@ func (fs *FilerServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = fs.filer.DeleteEntryMetaAndData(context.Background(), fullPath, isRecursive, ignoreRecursiveError, !skipChunkDeletion, false, nil, time.Time{})
+	deleteCtx := context.Background()
+	if !fullPath.IsClean() {
+		// Its event would name an entry with the clean path to everyone else.
+		deleteCtx = filer.WithSuppressedMetadataEvents(deleteCtx)
+	}
+	err = fs.filer.DeleteEntryMetaAndData(deleteCtx, fullPath, isRecursive, ignoreRecursiveError, !skipChunkDeletion, false, nil, time.Time{})
 	if err != nil && err != filer_pb.ErrNotFound {
 		glog.V(1).Infoln("deleting", objectPath, ":", err.Error())
 		writeJsonError(w, r, http.StatusInternalServerError, err)

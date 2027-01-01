@@ -22,7 +22,20 @@ const policyDetailsKey = "Seaweed-Iam-Policy-Details"
 
 // CreatePolicyWithDetails implements credential.PolicyDetailsStore
 func (store *FilerEtcStore) CreatePolicyWithDetails(ctx context.Context, name string, document policy_engine.PolicyDocument, details credential.PolicyDetails) error {
+	if err := validatePolicyName(name); err != nil {
+		return err
+	}
+	legacy, _, err := store.loadLegacyPoliciesCollection(ctx)
+	if err != nil {
+		return err
+	}
+	if _, found := legacy.Policies[name]; found {
+		return credential.ErrPolicyAlreadyExists
+	}
 	return store.changePolicyFile(ctx, name, func(entry *filer_pb.Entry) error {
+		if entry.Attributes != nil {
+			return credential.ErrPolicyAlreadyExists
+		}
 		if err := setPolicyDocument(entry, document); err != nil {
 			return err
 		}
