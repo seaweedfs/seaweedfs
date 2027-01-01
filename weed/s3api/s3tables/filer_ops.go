@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1324,6 +1325,10 @@ func (m *tableMetadataInternal) requireLocation(location, bucketName, namespaceN
 // gives it and, while an update moves it, the one it moves to. A renamed record
 // keeps the directory of its old name. A live stage-create counts under its
 // marker, holding its location and the path of the record it would commit to.
+//
+// The directories are listed one after the other, so a record renamed meanwhile
+// can be missed, unless the caller has written its own claim on the root first:
+// the rename then finds that and gives way, see checkRootUncontested.
 func CatalogRecordRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string) (map[string][]string, error) {
 	var namespaces []string
 	if err := eachDirEntry(ctx, client, GetTableBucketPath(bucketName), func(entry *filer_pb.Entry) bool {
@@ -1335,6 +1340,10 @@ func CatalogRecordRoots(ctx context.Context, client filer_pb.SeaweedFilerClient,
 		return nil, err
 	}
 	roots := map[string][]string{}
+	// Stages first: a commit writes the record before it removes the marker.
+	if err := AddStagedRoots(ctx, client, bucketName, roots); err != nil {
+		return nil, err
+	}
 	for _, namespace := range namespaces {
 		namespacePath := GetNamespacePath(bucketName, namespace)
 		if err := eachDirEntry(ctx, client, namespacePath, func(entry *filer_pb.Entry) bool {
@@ -1344,20 +1353,25 @@ func CatalogRecordRoots(ctx context.Context, client filer_pb.SeaweedFilerClient,
 			return nil, err
 		}
 	}
-	if err := AddStagedRoots(ctx, client, bucketName, roots); err != nil {
-		return nil, err
-	}
 	return roots, nil
 }
 
 // AppendCatalogRecordRoots adds the roots of entry, listed under namespacePath,
 // to roots if it is a catalog record: the one its metadata gives it and, while
-// an update moves it, the one it moves to.
+// an update moves it, the one it moves to. An old name that an unfinished
+// rename has cleared counts for the record at the new name.
 func AppendCatalogRecordRoots(roots map[string][]string, bucketName, namespacePath string, entry *filer_pb.Entry) {
-	if _, ok := entry.Extended[ExtendedKeyMetadata]; !ok || !entry.IsDirectory {
+	if !entry.IsDirectory {
 		return
 	}
 	recordPath := path.Join(namespacePath, entry.Name)
+	if _, ok := entry.Extended[ExtendedKeyMetadata]; !ok {
+		var moved tableMetadataInternal
+		if json.Unmarshal(entry.Extended[ExtendedKeyMoving], &moved) != nil || moved.Name == "" {
+			return
+		}
+		recordPath = GetTablePath(bucketName, moved.Namespace, moved.Name)
+	}
 	for _, key := range []string{ExtendedKeyMetadata, ExtendedKeyMoving} {
 		data, ok := entry.Extended[key]
 		if !ok {
@@ -1536,6 +1550,52 @@ func checkLocationUnclaimed(ctx context.Context, client filer_pb.SeaweedFilerCli
 	}
 	if RootClaimed(roots, recordPath, root) {
 		return ErrLocationInUse
+	}
+	return nil
+}
+
+// checkRootUncontested returns ErrLocationInUse when a record or a stage-create
+// that is not one of self is being written, moved or deleted and has its files
+// where root is. A rename asks between writing the new name and clearing the old
+// one. Whoever claimed root before that may have listed the new name too early
+// and will list the old one too late to see the record, so the rename gives way.
+// Whoever claims it later finds the record. Records at rest that share root do
+// not count, and neither does the stage that the record, created at createdAt,
+// was committed from.
+func (h *S3TablesHandler) checkRootUncontested(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, root string, createdAt time.Time, self ...string) error {
+	roots, err := CatalogRecordRoots(ctx, client, bucketName)
+	if err != nil {
+		return err
+	}
+	stagedDir := path.Join(GetTableBucketPath(bucketName), StagedTablesDirName) + "/"
+	for holder, held := range roots {
+		staged := strings.HasPrefix(holder, stagedDir)
+		if staged {
+			held = held[:1]
+		}
+		if slices.Contains(self, holder) || !slices.ContainsFunc(held, func(other string) bool { return PathsOverlap(other, root) }) {
+			continue
+		}
+		entry, err := h.lookupEntry(ctx, client, holder)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if staged {
+			var marker struct {
+				CreatedAt time.Time `json:"created_at"`
+			}
+			if json.Unmarshal(entry.Content, &marker) == nil && marker.CreatedAt.Equal(createdAt) {
+				continue
+			}
+			return ErrLocationInUse
+		}
+		_, claimed := entry.Extended[ExtendedKeyDeleting]
+		if _, moving := entry.Extended[ExtendedKeyMoving]; claimed || moving {
+			return ErrLocationInUse
+		}
 	}
 	return nil
 }
