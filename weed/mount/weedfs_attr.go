@@ -633,15 +633,17 @@ func withPeersMode(input *fuse.SetAttrIn, was uint32, entry *filer_pb.Entry) *fu
 }
 
 func (wfs *WFS) setRootAttr(out *fuse.AttrOut) {
-	now := uint64(time.Now().Unix())
+	// To the nanosecond: to an NFS client, two changes at the same time are one.
+	now := time.Now()
+	sec, nsec := uint64(now.Unix()), uint32(now.Nanosecond())
 	out.AttrValid = 119
 	out.Ino = 1
 	setBlksize(&out.Attr, blockSize)
 	out.Uid = wfs.option.MountUid
 	out.Gid = wfs.option.MountGid
-	out.Mtime = now
-	out.Ctime = now
-	out.Atime = now
+	out.Mtime, out.Mtimensec = sec, nsec
+	out.Ctime, out.Ctimensec = sec, nsec
+	out.Atime, out.Atimensec = sec, nsec
 	out.Mode = toSyscallType(os.ModeDir) | uint32(wfs.option.MountMode)
 	out.Nlink = 2
 }

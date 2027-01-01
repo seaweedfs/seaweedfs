@@ -93,3 +93,12 @@ func TestPeerChangeShowsAfterTheKernelForgotTheDirectory(t *testing.T) {
 		})
 	}
 }
+
+func TestRootTimesTellChangesWithinASecondApart(t *testing.T) {
+	wfs, _, _ := newDirTimesWFS(t)
+	first := dirAttr(t, wfs, 1)
+	time.Sleep(2 * time.Millisecond)
+	if second := dirAttr(t, wfs, 1); !movedSince(second, time.Unix(int64(first.Mtime), int64(first.Mtimensec)+1)) {
+		t.Fatalf("the root shows mtime %d.%09d, then %d.%09d", first.Mtime, first.Mtimensec, second.Mtime, second.Mtimensec)
+	}
+}
