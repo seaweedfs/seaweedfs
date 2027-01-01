@@ -608,7 +608,7 @@ fn decode_path(path: &str) -> Option<String> {
 /// - `/vid/fid/filename.ext` (Go case 3): the filename carries the extension
 ///   and the fid is left intact.
 /// - `/vid/fid.ext` (Go case 2): the extension is split off the fid.
-/// - `/vid,fid.ext` (Go's default): the last path segment is split on its last
+/// - `/vid,fid.ext` (Go's default): the last path segment is split on its first
 ///   comma, then on its last dot.
 ///
 /// The leading slash is optional, so chunk manifest entries ("3,01637037d6")
@@ -643,13 +643,12 @@ pub(crate) fn parse_needle_path(path: &str) -> Option<NeedlePath<'_>> {
             })
         }
         _ => {
-            // Go looks only after the last slash, so a deeper path has no
-            // comma to find and falls out as invalid.
+            // Go looks only after the last slash.
             let segment = trimmed.rsplit_once('/').map_or(trimmed, |(_, last)| last);
-            let comma = segment.rfind(',')?;
-            let (fid, ext) = split_extension(&segment[comma + 1..]);
+            let (vid, fid) = segment.split_once(',')?;
+            let (fid, ext) = split_extension(fid);
             Some(NeedlePath {
-                vid: &segment[..comma],
+                vid,
                 fid,
                 ext,
                 filename: None,
@@ -3669,22 +3668,7 @@ fn is_image_crop_ext(ext: &str) -> bool {
 }
 
 fn extract_extension_from_path(path: &str) -> String {
-    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    if parts.len() >= 3 {
-        // 3-segment path: /vid/fid/filename.ext
-        let filename = parts[2];
-        if let Some(dot_pos) = filename.rfind('.') {
-            return filename[dot_pos..].to_lowercase();
-        }
-    } else if !parts.is_empty() {
-        // 2-segment path: /vid,fid.ext or /vid/fid.ext
-        // Go's parseURLPath extracts ext from the full path for all formats
-        let last = parts[parts.len() - 1];
-        if let Some(dot_pos) = last.rfind('.') {
-            return last[dot_pos..].to_lowercase();
-        }
-    }
-    String::new()
+    parse_needle_path(path).map_or_else(String::new, |parsed| parsed.ext.to_lowercase())
 }
 
 fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
@@ -8123,6 +8107,10 @@ pub(crate) mod tests {
             ("/3,01637037d6.jpg", "3", "01637037d6", ".jpg", None),
             ("/3,01637037d6_1", "3", "01637037d6_1", "", None),
             ("/3,01637037d6_1.jpg", "3", "01637037d6_1", ".jpg", None),
+            ("/3,01637037d6.tar,gz", "3", "01637037d6", ".tar,gz", None),
+            ("/a/b/c/3,01637037d6", "3", "01637037d6", "", None),
+            ("/a/b/c/3,01637037d6.jpg", "3", "01637037d6", ".jpg", None),
+            ("/a/b/c.jpg/3,01637037d6.tar,gz", "3", "01637037d6", ".tar,gz", None),
             // "vid/fid" — Go's case 2.
             ("/3/01637037d6", "3", "01637037d6", "", None),
             ("/3/01637037d6.jpg", "3", "01637037d6", ".jpg", None),
@@ -8208,6 +8196,7 @@ pub(crate) mod tests {
                 "path {}",
                 unrooted
             );
+            assert_eq!(extract_extension_from_path(path), ext, "path {}", path);
         }
     }
 
