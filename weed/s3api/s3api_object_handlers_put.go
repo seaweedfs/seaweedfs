@@ -2055,13 +2055,29 @@ func detectRequestedChecksumAlgorithm(r *http.Request) (ChecksumAlgorithm, strin
 
 // detectRequestedChecksumAlgorithmQ is the pre-parsed-query variant of
 // detectRequestedChecksumAlgorithm. Pass nil for `query` when the caller has
-// no parsed query to reuse. SHA-1 and MD5 are refused under fips140=only.
+// no parsed query to reuse. SHA-1 and MD5 are refused under fips140=only. A
+// checksum value of another algorithm is refused too: only the value of the
+// returned one is compared with the body.
 func detectRequestedChecksumAlgorithmQ(r *http.Request, query url.Values) (ChecksumAlgorithm, string, s3err.ErrorCode) {
 	alg, name, code := detectAnyChecksumAlgorithm(r, query)
 	if alg.refusedByFips140() {
 		return ChecksumAlgorithmNone, "", s3err.ErrNotImplemented
 	}
+	if code == s3err.ErrNone && hasOtherChecksumValue(r, query, alg) {
+		return ChecksumAlgorithmNone, "", s3err.ErrInvalidRequest
+	}
 	return alg, name, code
+}
+
+// hasOtherChecksumValue reports whether the request carries a checksum value of
+// an algorithm other than alg.
+func hasOtherChecksumValue(r *http.Request, query url.Values, alg ChecksumAlgorithm) bool {
+	for _, entry := range checksumHeaders {
+		if entry.alg != alg && lookupHeaderOrQuery(r, query, entry.header) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // detectAnyChecksumAlgorithm reads the requested checksum algorithm from the
