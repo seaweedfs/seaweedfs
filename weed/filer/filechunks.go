@@ -179,6 +179,9 @@ func FindGarbageChunks(visibles *IntervalList[*VisibleInterval], start int64, st
 func MinusChunks(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, as, bs []*filer_pb.FileChunk, invalidator CacheInvalidator) (delta []*filer_pb.FileChunk, err error) {
 
 	as, bs, shared := splitSharedManifests(as, bs)
+	if len(as) == 0 {
+		return nil, nil // as for a new file: it does not matter what the manifests in bs hold
+	}
 
 	aData, aMeta, aErr := ResolveChunkManifest(ctx, lookupFileIdFn, as, 0, math.MaxInt64, invalidator, false)
 	if aErr != nil {
