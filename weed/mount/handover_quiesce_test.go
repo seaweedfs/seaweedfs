@@ -141,6 +141,17 @@ func TestCacheDirectoryIsPrivate(t *testing.T) {
 		}
 	}
 
+	// with no room for another one beside it, the directory for reads has both
+	if os.Getuid() != 0 {
+		if err := os.Chmod(write, 0500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(write, 0700) })
+		if dirs := used(); dirs[1] != dirs[0] {
+			t.Fatalf("swap directory in %s, want it in %s", dirs[1], dirs[0])
+		}
+	}
+
 	option.CacheDirForWrite = read
 	option.setupUniqueCacheDirectory()
 	if r, w := option.getUniqueCacheDirForRead(), option.getUniqueCacheDirForWrite(); w != filepath.Join(r, "swap") {

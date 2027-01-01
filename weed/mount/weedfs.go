@@ -2576,10 +2576,10 @@ func (option *Option) setupUniqueCacheDirectory() {
 	}
 	writeDir := option.uniqueCacheDirForRead
 	if option.CacheDirForWrite != option.CacheDirForRead {
-		if writeDir, err = privateCacheDir(option.CacheDirForWrite, cacheUniqueId); err != nil {
-			// the mount works without swap files
-			glog.Errorf("write cache directory: %v", err)
-			writeDir = filepath.Join(option.CacheDirForWrite, cacheUniqueId)
+		if dir, err := privateCacheDir(option.CacheDirForWrite, cacheUniqueId); err != nil {
+			glog.Errorf("write cache directory, using the one for reads instead: %v", err)
+		} else {
+			writeDir = dir
 		}
 	}
 	option.uniqueCacheDirForWrite = filepath.Join(writeDir, "swap")
