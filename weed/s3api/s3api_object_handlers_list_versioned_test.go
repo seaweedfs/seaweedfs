@@ -835,18 +835,17 @@ func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
 	}
 
 	// only a bucket without versioning or .versions entries is listed from the store
-	plainFiler := &recursiveFakeFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: map[string][]*filer_pb.Entry{
-		"/buckets": buckets, "/buckets/test": objects,
-	}}}
-	plain := newFailoverTestServer(t, startFakeFiler(t, plainFiler))
-	plain.option.BucketsPath = "/buckets"
-	plain.bucketConfigCache = NewBucketConfigCache(time.Minute)
-	plain.bucketConfigCache.Set("test", &BucketConfig{Name: "test"})
 	for _, fromStore := range []bool{false, true} {
-		walks, ranges := plainFiler.directoryCalls.Load(), plainFiler.recursiveCalls.Load()
+		plainFiler := &recursiveFakeFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: map[string][]*filer_pb.Entry{
+			"/buckets": buckets, "/buckets/test": objects,
+		}}}
+		plain := newFailoverTestServer(t, startFakeFiler(t, plainFiler))
+		plain.option.BucketsPath = "/buckets"
+		plain.bucketConfigCache = NewBucketConfigCache(time.Minute)
+		plain.bucketConfigCache.Set("test", &BucketConfig{Name: "test"})
 		assert.Equal(t, want, listObjects(plain, fromStore), "ListObjectsV2 fromStore=%v", fromStore)
-		assert.Equal(t, fromStore, plainFiler.recursiveCalls.Load() > ranges, "store asked, fromStore=%v", fromStore)
-		assert.Equal(t, !fromStore, plainFiler.directoryCalls.Load() > walks, "directories walked, fromStore=%v", fromStore)
+		assert.Equal(t, fromStore, plainFiler.recursiveCalls.Load() > 0, "store asked, fromStore=%v", fromStore)
+		assert.Equal(t, !fromStore, plainFiler.directoryCalls.Load() > 0, "directories walked, fromStore=%v", fromStore)
 	}
 
 	objects = append(objects, versionedDir("inline", "67127da8ee8502364d1a8a3dc0e500e5"), pointed,
