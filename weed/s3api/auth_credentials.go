@@ -188,6 +188,14 @@ func principalTags(claims map[string]interface{}) map[string]interface{} {
 	return tags
 }
 
+// policyUser returns the aws:username and the aws:userid of a session or of an OIDC token,
+// which authentication put in the claims. Other identities have none there.
+func (identity *Identity) policyUser() (name, id string) {
+	name, _ = identity.Claims["aws:username"].(string)
+	id, _ = identity.Claims["aws:userid"].(string)
+	return name, id
+}
+
 func identityForServiceAccount(parent *Identity, sa *iam_pb.ServiceAccount, credential *Credential) *Identity {
 	if len(sa.Actions) == 0 {
 		return parent
