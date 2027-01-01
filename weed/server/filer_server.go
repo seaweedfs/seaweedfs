@@ -475,6 +475,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 		return pb.ServerAddress(shard.GetOwner()), leased
 	}
 	fs.filer.HoldDeletions = fs.holdDeletions
+	fs.filer.EndMountsUnder = fs.endMountsUnder
 	fs.startBucketLease(fs.masterCtx)
 	go fs.followBucketOwners(fs.masterCtx)
 	go fs.keepBucketCopies(fs.masterCtx)

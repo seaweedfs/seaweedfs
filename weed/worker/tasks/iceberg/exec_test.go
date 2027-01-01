@@ -46,8 +46,10 @@ type fakeFilerServer struct {
 	beforeDelete func(*fakeFilerServer, *filer_pb.DeleteEntryRequest)
 	// runs before a create applies, without the lock, so it can change entries
 	beforeCreate func(*fakeFilerServer, *filer_pb.CreateEntryRequest)
-	// applies the next update but answers with an error, as a lost reply does
+	// applies the next update but answers with an error, as a lost reply does,
+	// and so does the lookup after it, which would find the update applied
 	loseUpdateReply bool
+	loseLookupReply bool
 
 	// Set by enableAssign to serve AssignVolume against a fake volume server.
 	assignVolumeServer string
@@ -107,7 +109,12 @@ func (f *fakeFilerServer) listDir(dir string) []*filer_pb.Entry {
 func (f *fakeFilerServer) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	beforeLookup := f.beforeLookup
+	lost := f.loseLookupReply
+	f.loseLookupReply = false
 	f.mu.Unlock()
+	if lost {
+		return nil, status.Error(codes.Unavailable, "reply lost")
+	}
 	if beforeLookup != nil {
 		beforeLookup(f, req)
 	}
@@ -205,6 +212,7 @@ func (f *fakeFilerServer) UpdateEntry(_ context.Context, req *filer_pb.UpdateEnt
 	dirEntries[req.Entry.Name] = req.Entry
 	if f.loseUpdateReply {
 		f.loseUpdateReply = false
+		f.loseLookupReply = true
 		return nil, status.Error(codes.Unavailable, "connection reset after the update applied")
 	}
 	return &filer_pb.UpdateEntryResponse{}, nil
@@ -2946,6 +2954,48 @@ func TestMetadataXattrRefusesReplacedTable(t *testing.T) {
 	same := []byte(fmt.Sprintf(`{"format-version":2,"table-uuid":%q}`, strings.ToUpper(meta.TableUUID().String())))
 	if err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, same, "metadata/v2.metadata.json", ""); err != nil {
 		t.Fatalf("update with the table's own metadata: %v", err)
+	}
+}
+
+// The record of a table whose metadata is over the request limit names the
+// metadata file only, as after a commit of the catalog.
+func TestMetadataXattrLeavesOutLargeMetadata(t *testing.T) {
+	const tableUUID = "00000000-0000-0000-0000-000000000001"
+	metadata := func(size int) []byte {
+		data := fmt.Appendf(nil, `{"format-version":2,"table-uuid":%q,"padding":"`, tableUUID)
+		data = append(data, bytes.Repeat([]byte("x"), size-len(data)-2)...)
+		return append(data, `"}`...)
+	}
+	for _, stored := range []string{`{"metadataVersion":1}`, `{"metadataVersion":1,"metadata":{"iceberg":{"schema":{"fields":[{"name":"a","type":"int"}]}},"fullMetadata":{}}}`,
+		`{"metadataVersion":1,"metadata":{"iceberg":{"tableUuid":"00000000-0000-0000-0000-000000000002","schema":{"fields":[{"name":"a","type":"int"}]}},"fullMetadata":{"table-uuid":"` + tableUUID + `"}}}`,
+	} {
+		for _, size := range []int{s3tables.MaxRequestBodySize, s3tables.MaxRequestBodySize + 1} {
+			entry := &filer_pb.Entry{Name: "tbl", Extended: map[string][]byte{
+				s3tables.ExtendedKeyMetadata: []byte(stored),
+			}}
+			full := metadata(size)
+			if err := setTableMetadata(entry, 1, "", full, "s3://b/ns/tbl/metadata/v2.metadata.json"); err != nil {
+				t.Fatal(err)
+			}
+			var record struct {
+				Metadata s3tables.TableMetadata `json:"metadata"`
+			}
+			if err := json.Unmarshal(entry.Extended[s3tables.ExtendedKeyMetadata], &record); err != nil {
+				t.Fatal(err)
+			}
+			if size <= s3tables.MaxRequestBodySize {
+				if !bytes.Equal(record.Metadata.FullMetadata, full) {
+					t.Errorf("%d bytes: stored %d bytes", size, len(record.Metadata.FullMetadata))
+				}
+				continue
+			}
+			if len(record.Metadata.FullMetadata) != 0 || record.Metadata.Iceberg == nil || record.Metadata.Iceberg.TableUUID != tableUUID {
+				t.Errorf("%d bytes: stored %d bytes and %+v", size, len(record.Metadata.FullMetadata), record.Metadata.Iceberg)
+			}
+			if strings.Contains(stored, "schema") && len(record.Metadata.Iceberg.Schema.Fields) != 1 {
+				t.Errorf("%d bytes: lost the schema of the record", size)
+			}
+		}
 	}
 }
 

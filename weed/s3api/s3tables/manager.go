@@ -91,6 +91,7 @@ func (m *Manager) PrincipalFor(r *http.Request) string {
 // action scoped to that bucket apply, as the handlers do; ownerIdentity is the
 // BucketOwnerIdentity of that bucket.
 func (m *Manager) PolicyContext(r *http.Request, bucket, ownerIdentity string) *PolicyContext {
+	r = r.WithContext(s3_constants.WithOneIdentity(r.Context()))
 	ctx := &PolicyContext{IsLocalAccountID: m.handler.localAccountIDs, IdentityActions: getIdentityActions(r), ActionBoundary: m.handler.actionBoundaryFor(r),
 		TrustedIssuers: m.handler.trustedIssuers(r), Subject: callerSubject(r), CallerArns: callerArns(r), TableBucketName: bucket,
 		isOwner: m.handler.ownerCheck(r, ownerIdentity)}
@@ -153,6 +154,18 @@ func otherTableBucket(ctx context.Context, createdAt time.Time) bool {
 	return ok && !createdAt.Equal(want)
 }
 
+// AbortWhenIdentityGone has authenticator, if it can, abort the request that handler
+// serves once its identity is gone, and keep the identity in its context up to date.
+// It is called before the request authenticates.
+func AbortWhenIdentityGone(authenticator any, handler http.HandlerFunc) http.HandlerFunc {
+	if tracker, ok := authenticator.(interface {
+		AbortWhenIdentityGone(http.HandlerFunc) http.HandlerFunc
+	}); ok {
+		return tracker.AbortWhenIdentityGone(handler)
+	}
+	return handler
+}
+
 // Execute runs an S3 Tables operation and decodes the response into resp (if provided).
 func (m *Manager) Execute(ctx context.Context, filerClient FilerClient, operation string, req interface{}, resp interface{}, identity string) error {
 	body, err := json.Marshal(req)
@@ -202,9 +215,9 @@ func (m *Manager) AuthorizeCreateTable(ctx context.Context, filerClient FilerCli
 			return target.namespaceCreatedAt, nil
 		}
 		tablePath := GetTablePath(target.bucketName, target.namespaceName, target.tableName)
-		if authErr = ValidateMetadataLocation(req.MetadataLocation, target.bucketName, target.namespaceName); authErr != nil {
+		if authErr = ValidateMetadataLocation(req.Format, req.MetadataLocation, target.bucketName, target.namespaceName); authErr != nil {
 			m.handler.writeError(recorder, http.StatusBadRequest, ErrCodeInvalidRequest, authErr.Error())
-		} else if authErr = m.handler.refuseClaimedLocation(recorder, httpReq, filerClient, target.bucketName, tablePath, CatalogRecordRoot(target.bucketName, tablePath, req.MetadataLocation, "")); authErr == nil {
+		} else if authErr = m.handler.refuseClaimedLocation(recorder, httpReq, filerClient, target.bucketName, tablePath, CatalogRecordRoot(target.bucketName, tablePath, req.Format, req.MetadataLocation, "")); authErr == nil {
 			return target.namespaceCreatedAt, nil
 		}
 	}
@@ -217,13 +230,8 @@ func (m *Manager) AuthorizeCreateTable(ctx context.Context, filerClient FilerCli
 // AuthorizeRegisterTable checks that identity may register the table the
 // request describes, without registering anything: that it may create the table
 // and read the files there. A catalog asks before it reads any of them.
-func (m *Manager) AuthorizeRegisterTable(ctx context.Context, filerClient FilerClient, req *RegisterTableRequest, identity string) error {
-	if _, err := m.AuthorizeCreateTable(ctx, filerClient, &CreateTableRequest{
-		TableBucketARN:   req.TableBucketARN,
-		Namespace:        req.Namespace,
-		Name:             req.Name,
-		MetadataLocation: req.MetadataLocation,
-	}, identity); err != nil {
+func (m *Manager) AuthorizeRegisterTable(ctx context.Context, filerClient FilerClient, req *CreateTableRequest, identity string) error {
+	if _, err := m.AuthorizeCreateTable(ctx, filerClient, req, identity); err != nil {
 		return err
 	}
 	bucketName, err := parseBucketNameFromARN(req.TableBucketARN)
@@ -235,7 +243,7 @@ func (m *Manager) AuthorizeRegisterTable(ctx context.Context, filerClient FilerC
 		return err
 	}
 	recorder := httptest.NewRecorder()
-	root := CatalogRecordRoot(bucketName, "", req.MetadataLocation, "")
+	root := CatalogRecordRoot(bucketName, "", req.Format, req.MetadataLocation, "")
 	if authErr := m.handler.refuseUnreadableFiles(recorder, httpReq, bucketName, root, req.MetadataLocation); authErr != nil {
 		return decodeS3TablesHTTPResponse(recorder, nil)
 	}
@@ -275,9 +283,9 @@ func (m *Manager) AuthorizeCreateView(ctx context.Context, filerClient FilerClie
 	target, authErr := m.handler.authorizeCreateView(recorder, httpReq, filerClient, req)
 	if authErr == nil {
 		viewPath := GetTablePath(target.bucketName, target.namespaceName, target.viewName)
-		if authErr = ValidateMetadataLocation(req.MetadataLocation, target.bucketName, target.namespaceName); authErr != nil {
+		if authErr = ValidateMetadataLocation(FormatIceberg, req.MetadataLocation, target.bucketName, target.namespaceName); authErr != nil {
 			m.handler.writeError(recorder, http.StatusBadRequest, ErrCodeInvalidRequest, authErr.Error())
-		} else if authErr = m.handler.refuseClaimedLocation(recorder, httpReq, filerClient, target.bucketName, viewPath, CatalogRecordRoot(target.bucketName, viewPath, req.MetadataLocation, "")); authErr == nil {
+		} else if authErr = m.handler.refuseClaimedLocation(recorder, httpReq, filerClient, target.bucketName, viewPath, CatalogRecordRoot(target.bucketName, viewPath, FormatIceberg, req.MetadataLocation, "")); authErr == nil {
 			return target.namespaceCreatedAt, nil
 		}
 	}
@@ -385,7 +393,7 @@ func WithCallerSession(ctx context.Context, r *http.Request) context.Context {
 }
 
 func newManagerRequest(ctx context.Context, operation string, body []byte, identity string) (*http.Request, error) {
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(s3_constants.WithOneIdentity(ctx), http.MethodPost, "/", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

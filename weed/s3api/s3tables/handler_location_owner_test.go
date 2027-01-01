@@ -54,7 +54,7 @@ func TestLocationOwnedByOneRecord(t *testing.T) {
 			{"ns/metadata/v1.metadata.json", http.StatusBadRequest, ErrCodeInvalidRequest},
 		} {
 			location := c.location
-			refused(t, c.status, c.code, "CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "alias", Format: FormatLance, MetadataLocation: renameLocation(location)})
+			refused(t, c.status, c.code, "CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "alias", Format: FormatIceberg, MetadataLocation: renameLocation(location)})
 			refused(t, c.status, c.code, "RegisterTable", &RegisterTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "alias", MetadataLocation: renameLocation(location)})
 			refused(t, c.status, c.code, "CreateView", &CreateViewRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "alias", MetadataLocation: renameLocation(location)})
 			// the catalog refuses any update that moves a record's root (ErrLocationMove), before it looks at who holds the new one
@@ -224,7 +224,7 @@ func TestLocationRaceBacksOut(t *testing.T) {
 			// the catalog refuses the move before it writes anything (ErrLocationMove): the old root stays the record's
 			assert.Equal(t, http.StatusBadRequest, status, "%+v", resp)
 			require.False(t, client.planted)
-			assert.ErrorIs(t, checkLocationUnclaimed(context.Background(), fs.Client, renameTestBucket, path.Join(nsPath, "b"), CatalogRecordRoot(renameTestBucket, path.Join(nsPath, "b"), oldLocation, "")), ErrLocationInUse)
+			assert.ErrorIs(t, checkLocationUnclaimed(context.Background(), fs.Client, renameTestBucket, path.Join(nsPath, "b"), CatalogRecordRoot(renameTestBucket, path.Join(nsPath, "b"), FormatIceberg, oldLocation, "")), ErrLocationInUse)
 			assert.Equal(t, string(before), string(fs.Get(nsPath, "a").Extended[ExtendedKeyMetadata]))
 			assert.NotContains(t, fs.Get(nsPath, "a").Extended, ExtendedKeyMoving)
 		})
@@ -520,6 +520,46 @@ func TestALiveStageHoldsItsLocation(t *testing.T) {
 	assert.Equal(t, http.StatusOK, status, "%+v", resp)
 }
 
+// putLiveStage writes a live stage-create marker the way the catalog does,
+// under the namespace's key as it is spelled on disk.
+func putLiveStage(t *testing.T, fs *s3tablestest.MemFiler, namespaceKey, table, location string) {
+	t.Helper()
+	content, err := json.Marshal(map[string]string{"location": renameLocation(location), "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})
+	require.NoError(t, err)
+	stagedDir := path.Join(GetTableBucketPath(renameTestBucket), StagedTablesDirName)
+	fs.Put(GetTableBucketPath(renameTestBucket), StagedTablesDirName, nil)
+	fs.Put(stagedDir, namespaceKey, nil)
+	fs.Put(path.Join(stagedDir, namespaceKey), table, nil)
+	_, err = fs.Client.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: path.Join(stagedDir, namespaceKey, table), Entry: &filer_pb.Entry{Name: "s.json", Content: content}})
+	require.NoError(t, err)
+}
+
+// A stage holds the location it was given and nothing at the path of its name:
+// when that name is the directory another table keeps its files in, the table
+// can still be updated and dropped.
+func TestAStageNamedAfterAnotherTablesDirectoryHoldsNothingThere(t *testing.T) {
+	fs, m := renamedAcrossNamespaces(t)
+	putLiveStage(t, fs, "ns", "t", "ns/t-fresh")
+	require.True(t, RootClaimed(mustRoots(t, fs), "", path.Join(GetNamespacePath(renameTestBucket, "ns"), "t-fresh")), "the stage is live")
+
+	require.NoError(t, updateTableAt(context.Background(), t, m, fs, "ns2", renameLocation("ns/t/metadata/v4.metadata.json")))
+	requireOK(t, m, fs, "DeleteTable", &DeleteTableRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns2"}, Name: "t"})
+}
+
+// A stage gives its location up only to the staged commit of the record it was
+// made for: not to another name, another namespace, or a plain request.
+func TestAStagedCommitTakesOnlyItsOwnStagesLocation(t *testing.T) {
+	fs, _ := startRenameManager(t)
+	putLiveStage(t, fs, "a%1Fb", "u", "a.b/u-fresh")
+	root := GetTablePath(renameTestBucket, "a.b", "u-fresh")
+	staged := WithTableStagedAt(context.Background(), time.Now())
+
+	assert.NoError(t, checkLocationUnclaimed(staged, fs.Client, renameTestBucket, GetTablePath(renameTestBucket, "a.b", "u"), root))
+	assert.ErrorIs(t, checkLocationUnclaimed(staged, fs.Client, renameTestBucket, GetTablePath(renameTestBucket, "a.b", "v"), root), ErrLocationInUse)
+	assert.ErrorIs(t, checkLocationUnclaimed(staged, fs.Client, renameTestBucket, GetTablePath(renameTestBucket, "ns", "u"), root), ErrLocationInUse)
+	assert.ErrorIs(t, checkLocationUnclaimed(context.Background(), fs.Client, renameTestBucket, GetTablePath(renameTestBucket, "a.b", "u"), root), ErrLocationInUse)
+}
+
 // An update may not move a table's root: its older snapshots keep naming files
 // under the root it has, which a move would leave to no record. A table then
 // registered over that root would load them, and its drop would purge them.
@@ -552,4 +592,28 @@ func TestUpdateCannotMoveATablesRoot(t *testing.T) {
 	// positive control: an update under the root u has works
 	requireOK(t, m, fs, "UpdateTable", &UpdateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "u",
 		MetadataVersion: 2, MetadataLocation: renameLocation("ns/udir/metadata/v2.metadata.json")})
+}
+
+// A namespace called metadata is a namespace like any other.
+func TestLocationMoveInANamespaceCalledMetadata(t *testing.T) {
+	for _, format := range []string{FormatIceberg, FormatLance} {
+		t.Run(format, func(t *testing.T) {
+			fs, m := startRenameManager(t)
+			requireOK(t, m, fs, "CreateNamespace", &CreateNamespaceRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"metadata"}})
+			for _, name := range []string{"orders", "own"} {
+				location := renameLocation("metadata/" + name)
+				if format == FormatIceberg {
+					location += "/metadata/v1.metadata.json"
+				}
+				requireOK(t, m, fs, "CreateTable", &CreateTableRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"metadata"}, Name: name, Format: format, MetadataLocation: location})
+			}
+			for _, location := range []string{"metadata/orders/v2.metadata.json", "metadata/orders/data/x", "metadata///"} {
+				status, resp := runHandler(t, m, fs.Client, "UpdateTable", &UpdateTableRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"metadata"}, Name: "own", MetadataVersion: 2, MetadataLocation: renameLocation(location)})
+				assert.Equal(t, http.StatusBadRequest, status, "%s: %+v", location, resp)
+			}
+			if format == FormatIceberg {
+				requireOK(t, m, fs, "UpdateTable", &UpdateTableRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"metadata"}, Name: "own", MetadataVersion: 2, MetadataLocation: renameLocation("metadata/own/metadata/v2.metadata.json")})
+			}
+		})
+	}
 }

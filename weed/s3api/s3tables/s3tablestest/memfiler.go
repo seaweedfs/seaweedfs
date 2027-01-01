@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
@@ -378,6 +379,11 @@ func (f *MemFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryReque
 	}
 	// The real filer validates ExpectedExtended under the per-path lock; without
 	// it here a lost update would look like a success.
+	for _, clause := range req.GetCondition().GetClauses() {
+		if clause.Kind == filer_pb.WriteCondition_IF_ENTRY_EQUAL && !proto.Equal(existing, clause.ExpectedEntry) {
+			return nil, status.Error(codes.FailedPrecondition, "precondition failed")
+		}
+	}
 	for key, expected := range req.ExpectedExtended {
 		actual := existing.Extended[key]
 		if !bytes.Equal(actual, expected) {
@@ -497,12 +503,13 @@ func Start(t testing.TB) *MemFiler {
 		t.Fatalf("start filer: %v", err)
 	}
 
-	server := grpc.NewServer()
+	server := grpc.NewServer(grpc.MaxRecvMsgSize(pb.Max_Message_Size))
 	filer_pb.RegisterSeaweedFilerServer(server, fs)
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.GracefulStop)
 
-	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(pb.Max_Message_Size)))
 	if err != nil {
 		t.Fatalf("start filer: %v", err)
 	}

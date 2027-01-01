@@ -10,6 +10,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
 )
 
 // handleCreateTableBucket creates a new table bucket
@@ -22,6 +23,11 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 
 	// Validate bucket name
 	if err := validateBucketName(req.Name); err != nil {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+		return err
+	}
+	// Not in validateBucketName, which the ARNs of existing buckets go through too.
+	if err := s3bucket.VerifyS3BucketName(req.Name); err != nil {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
 		return err
 	}
@@ -40,6 +46,11 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 	}
 
 	if err := ValidateEncryptionConfiguration(req.EncryptionConfiguration, "sseAlgorithm"); err != nil {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+		return err
+	}
+
+	if err := ValidateTagsWithLimit(req.Tags, MaxResourceTags); err != nil {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
 		return err
 	}
@@ -163,7 +174,7 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 		OwnerAccountID:          principal,
 		OwnerIdentity:           creatorIdentity(r),
 		Format:                  bucketFormat,
-		EncryptionConfiguration: req.EncryptionConfiguration,
+		EncryptionConfiguration: storedEncryption(req.EncryptionConfiguration),
 	}
 
 	metadataBytes, err := json.Marshal(metadata)

@@ -6,7 +6,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/s3_lifecycle_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
@@ -554,6 +558,115 @@ func TestBucketPolicyMirrorEndsWithNewestVersion(t *testing.T) {
 			wrote, err := mirror.EnsureBucketPolicy(context.Background(), "a", []byte(copiesTestPolicy))
 			require.NoError(t, err)
 			require.True(t, wrote, "the older policy is in the IAM mirror")
+		})
+	}
+}
+
+// A gateway that is behind with the events of a bucket asks the filer for the Object
+// Lock before it removes anything for good.
+func TestObjectLockOfBucketWithEventsPending(t *testing.T) {
+	f := &versionsFiler{}
+	s3a, _ := newBucketCopiesTestServer(t, f)
+	f.store("/buckets", newerVersion)
+	loadBothCaches(t, s3a)
+	tagged := f.store("/buckets", newerVersion)
+	locked := proto.Clone(newerVersion).(*filer_pb.Entry)
+	require.NoError(t, StoreObjectLockConfigurationInExtended(locked, &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled}))
+	f.store("/buckets", locked)
+	versionId := generateVersionId(true)
+	f.store("/buckets/a/k"+s3_constants.VersionsFolder, &filer_pb.Entry{Name: s3a.getVersionFileName(versionId), Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+		s3_constants.ExtVersionIdKey:          []byte(versionId),
+		s3_constants.ExtObjectLockModeKey:     []byte(s3_constants.RetentionModeCompliance),
+		s3_constants.ExtRetentionUntilDateKey: []byte(strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)),
+	}})
+	deliverBucketEvent(t, s3a, tagged)
+	enabled, err := s3a.isObjectLockEnabled("a")
+	require.NoError(t, err)
+	require.False(t, enabled, "the event of the lock has not been handled")
+
+	f.setLookupErr(status.Error(codes.Internal, "the store is busy"))
+	require.Error(t, s3a.enforceObjectLockProtections(nil, "a", "k", versionId, false))
+	f.setLookupErr(nil)
+	require.ErrorIs(t, s3a.enforceObjectLockProtections(nil, "a", "k", versionId, false), ErrComplianceModeActive)
+}
+
+func TestObjectLockIsNotReadForEachObject(t *testing.T) {
+	f := &versionsFiler{}
+	s3a, _ := newBucketCopiesTestServer(t, f)
+	deliverBucketEvent(t, s3a, f.store("/buckets", newerVersion))
+	for range 100 {
+		enabled, err := s3a.isObjectLockEnabledOnFiler("a")
+		require.NoError(t, err)
+		require.False(t, enabled)
+	}
+	require.Less(t, f.lookups, 20)
+}
+
+// A delete that cannot read the Object Lock again right before it removes a version
+// fails: the ways to delete that are left do not check the lock.
+func TestVersionStaysWhenObjectLockCannotBeRead(t *testing.T) {
+	for name, remove := range map[string]func(s3a *S3ApiServer, versionId string) bool{
+		"null version": func(s3a *S3ApiServer, _ string) bool {
+			_, code := s3a.deleteVersionedObject(httptest.NewRequest(http.MethodDelete, "/b/k", nil), "b", "k", "null", s3_constants.VersioningSuspended, nil)
+			return code == s3err.ErrInternalError
+		},
+		"suspended": func(s3a *S3ApiServer, _ string) bool {
+			return deleteSuspendedK(s3a) == s3err.ErrInternalError
+		},
+		"lifecycle": func(s3a *S3ApiServer, versionId string) bool {
+			return lifecycleExpire(t, s3a, "k", versionId, s3_lifecycle_pb.ActionKind_NONCURRENT_DAYS) == s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s3a, atOwner, atDefault := suspendedDeleteServer(t)
+			s3a.bucketConfigCache.Remove("b")
+			var versionId string
+			for key, entry := range atDefault.entries {
+				if strings.HasPrefix(key, "/buckets/b/k.versions/") {
+					versionId = string(entry.Extended[s3_constants.ExtVersionIdKey])
+				}
+			}
+			var reads atomic.Int32
+			for _, f := range []*ambiguousPutFiler{atOwner, atDefault} {
+				bucket := f.entries["/buckets/b"]
+				bucket.Extended = map[string][]byte{s3_constants.ExtVersioningKey: []byte(s3_constants.VersioningSuspended)}
+				require.NoError(t, StoreObjectLockConfigurationInExtended(bucket, &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled}))
+				f.beforeLookup = func(key string) {
+					if key != "/buckets/b" {
+						s3a.bucketConfigCache.Remove("b")
+					} else if reads.Add(1) > 1 {
+						f.lookupErr, f.lookupFailKey = status.Error(codes.Internal, "the store is busy"), key
+					}
+				}
+			}
+			require.True(t, remove(s3a, versionId))
+			require.Greater(t, reads.Load(), int32(1))
+			for _, f := range []*ambiguousPutFiler{atOwner, atDefault} {
+				require.Contains(t, f.entries, "/buckets/b/k")
+				require.Contains(t, f.entries, "/buckets/b/k.versions/v_"+versionId)
+				require.NotContains(t, f.entries, "/buckets/b/k.versions/v_null")
+			}
+		})
+	}
+}
+
+// A lock that cannot be read is an error of the server, not a refusal.
+func TestDeleteTellsFailedLockCheckFromLock(t *testing.T) {
+	for _, versionId := range []string{"", "null"} {
+		t.Run("version "+versionId, func(t *testing.T) {
+			s3a, atOwner, atDefault := suspendedDeleteServer(t)
+			remove := func() s3err.ErrorCode {
+				_, code := s3a.deleteVersionedObject(httptest.NewRequest(http.MethodDelete, "/b/k", nil), "b", "k", versionId, s3_constants.VersioningSuspended, nil)
+				return code
+			}
+			for _, f := range []*ambiguousPutFiler{atOwner, atDefault} {
+				f.lookupErr, f.lookupFailKey = status.Error(codes.Internal, "the store is busy"), "/buckets/b"
+				f.entries["/buckets/b/k"].Extended[s3_constants.ExtLegalHoldKey] = []byte(s3_constants.LegalHoldOn)
+			}
+			require.Equal(t, s3err.ErrInternalError, remove())
+
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended, ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled}})
+			require.Equal(t, s3err.ErrAccessDenied, remove())
 		})
 	}
 }

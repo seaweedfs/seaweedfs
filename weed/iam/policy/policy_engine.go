@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -43,6 +45,7 @@ var (
 		"aws:principaltype":        true,
 		"aws:FederatedProvider":    true,
 		"aws:PrincipalServiceName": true,
+		"ldap:username":            true,
 		// AWS request context (not from headers)
 		"aws:SourceIp":        true,
 		"aws:SecureTransport": true,
@@ -77,6 +80,9 @@ type PolicyEngine struct {
 	store       PolicyStore
 	// runtimePolicies are the policies this server holds itself, by name
 	runtimePolicies atomic.Pointer[map[string]*PolicyDocument]
+	// unstorablePolicies are the documents of the config file, by name, that were logged because
+	// the store will never take them
+	unstorablePolicies sync.Map
 }
 
 // PolicyEngineConfig holds policy engine configuration
@@ -163,6 +169,29 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 	for i, statement := range p.Statement {
 		for operator := range statement.Condition {
 			if err := policy_engine.CheckOperator(operator); err != nil {
+				return fmt.Errorf("statement %d: %w", i, err)
+			}
+			for key, values := range statement.Condition[operator] {
+				if hasIncomparable(values) {
+					return fmt.Errorf("statement %d: condition %s on %q: a value must be a string, a number or a boolean", i, operator, key)
+				}
+				for _, value := range conditionStrings(values) {
+					if err := policy_engine.CheckConditionValue(operator, value); err != nil {
+						return fmt.Errorf("statement %d: %w", i, err)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// CheckResources fails for a Resource that is no ARN. It is not for a trust policy, in which
+// the Resource means nothing.
+func (p *SubmittedPolicy) CheckResources() error {
+	for i, statement := range p.Statement {
+		for _, resource := range slices.Concat(statement.Resource, statement.NotResource) {
+			if err := policy_engine.CheckResource(resource); err != nil {
 				return fmt.Errorf("statement %d: %w", i, err)
 			}
 		}
@@ -319,6 +348,9 @@ func (c *EvaluationContext) withValue(key, value string) *EvaluationContext {
 // withOriginalGrants returns the context with the grants also as the client
 // wrote them.
 func (c *EvaluationContext) withOriginalGrants() *EvaluationContext {
+	if len(c.OriginalGrants) == 0 {
+		return c
+	}
 	both := *c
 	both.RequestContext = maps.Clone(c.RequestContext)
 	for key, values := range c.OriginalGrants {
@@ -508,6 +540,14 @@ func (e *PolicyEngine) DefaultAllow() bool {
 
 // AddPolicy adds a policy to the engine (filerAddress ignored for memory stores)
 func (e *PolicyEngine) AddPolicy(filerAddress string, name string, policy *PolicyDocument) error {
+	if err := e.checkPolicy(name, policy); err != nil {
+		return err
+	}
+	return e.store.StorePolicy(context.Background(), filerAddress, name, policy)
+}
+
+// checkPolicy refuses what cannot be stored.
+func (e *PolicyEngine) checkPolicy(name string, policy *PolicyDocument) error {
 	if !e.initialized {
 		return fmt.Errorf("policy engine not initialized")
 	}
@@ -523,9 +563,11 @@ func (e *PolicyEngine) AddPolicy(filerAddress string, name string, policy *Polic
 	if err := ValidatePolicyDocument(policy); err != nil {
 		return fmt.Errorf("invalid policy document: %w", err)
 	}
-
-	return e.store.StorePolicy(context.Background(), filerAddress, name, policy)
+	return nil
 }
+
+// UnusablePolicy is evaluated in the place of a policy that cannot be read or is not valid.
+const UnusablePolicy = `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}`
 
 // SetRuntimePolicies installs the policies this server holds itself. They go ahead of
 // the store, which does not get them and whose cached policies are read again. A nil
@@ -540,13 +582,58 @@ func (e *PolicyEngine) SetRuntimePolicies(policies map[string]*PolicyDocument) {
 // SetFilerClient makes a filer policy store use the connections of this server, which
 // move on to another filer when one is down.
 func (e *PolicyEngine) SetFilerClient(client WithFilerClientFunc) {
+	if filerStore := e.filerStore(); filerStore != nil {
+		filerStore.filerClient = client
+	}
+}
+
+// filerStore returns the store if it is a filer, cached or not.
+func (e *PolicyEngine) filerStore() *FilerPolicyStore {
 	store := e.store
 	if cached, ok := store.(*GenericCachedPolicyStore); ok {
 		store = cached.adapter.store
 	}
-	if filerStore, ok := store.(*FilerPolicyStore); ok {
-		filerStore.filerClient = client
+	filerStore, _ := store.(*FilerPolicyStore)
+	return filerStore
+}
+
+// StoreConfigPolicies puts the policies of an IAM config file into the store. A filer keeps
+// them. It also has those of the files of other servers, which nobody can tell from what an
+// earlier version of this file had put there: they stay, and are logged. An error means that it
+// is of use to try again. Policies that cannot be stored are logged once instead.
+func (e *PolicyEngine) StoreConfigPolicies(ctx context.Context, policies map[string]*PolicyDocument) error {
+	filerStore := e.filerStore()
+	var failed []error
+	for name, document := range policies {
+		err := e.checkPolicy(name, document)
+		isUnstorable := err != nil
+		if err == nil && filerStore != nil {
+			err = filerStore.storeConfigPolicy(ctx, name, document)
+			isUnstorable = isRefusedForGood(err)
+		} else if err == nil {
+			err = e.store.StorePolicy(ctx, "", name, document)
+		}
+		if err == nil {
+			continue
+		}
+		if !isUnstorable {
+			failed = append(failed, fmt.Errorf("store policy %s: %w", name, err))
+		} else if logged, _ := e.unstorablePolicies.Swap(name, document); logged != document {
+			glog.Warningf("policy %s of the config file is not stored: %v", name, err)
+		}
 	}
+	if filerStore != nil {
+		others, err := filerStore.otherConfigPolicies(ctx, policies)
+		if err != nil {
+			failed = append(failed, err)
+		} else if len(others) > 0 && len(failed) == 0 {
+			glog.Warningf("%s on the filer has policies of a config file that are not in the one of this server, and they are in effect: %q. If no server has them in its file any more, delete them with the IAM API, or the .json file of a name that it does not take.", filerStore.basePath, others)
+		}
+		if cached, ok := e.store.(interface{ ExpireCache() }); ok {
+			cached.ExpireCache()
+		}
+	}
+	return errors.Join(failed...)
 }
 
 func (e *PolicyEngine) lookupPolicy(ctx context.Context, runtime *map[string]*PolicyDocument, filerAddress string, name string) (*PolicyDocument, error) {
@@ -810,7 +897,7 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 	if !e.statementApplies(statement, evalCtx) {
 		return false
 	}
-	if statement.Effect == "Deny" && len(evalCtx.OriginalGrants) > 0 {
+	if statement.Effect == "Deny" {
 		deny := *evalCtx
 		deny.denies = true
 		evalCtx = &deny
@@ -865,7 +952,8 @@ func (e *PolicyEngine) statementApplies(statement *Statement, evalCtx *Evaluatio
 	stsAction := strings.HasPrefix(evalCtx.Action, "sts:")
 	trustStatement := stsAction && statement.Principal != nil
 	deniesRoles := stsAction && statement.Effect == "Deny" && !strings.EqualFold(evalCtx.Action, "sts:GetFederationToken")
-	if !trustStatement && !deniesRoles && len(statement.Resource) > 0 && !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
+	if !trustStatement && !deniesRoles && len(statement.Resource) > 0 && !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) &&
+		!(statement.Effect == "Deny" && namesResource(statement.Resource, evalCtx)) {
 		return false
 	}
 	return trustStatement || len(statement.NotResource) == 0 || !e.excludedByNotResource(statement, evalCtx)
@@ -882,7 +970,7 @@ func (e *PolicyEngine) excludedByNotPrincipal(statement *Statement, evalCtx *Eva
 	for principalType, value := range principals {
 		contextKey := getPrincipalContextKey(principalType)
 		callers := conditionStrings(evalCtx.RequestContext[contextKey])
-		if contextKey == federatedProviderKey {
+		if contextKey == FederatedProviderKey {
 			callers = slices.Concat(callers, evalCtx.FederatedProviders)
 		}
 		if principalType == "AWS" && allow {
@@ -916,25 +1004,29 @@ func (e *PolicyEngine) excludedByNotAction(statement *Statement, evalCtx *Evalua
 
 // excludedByNotResource reports whether NotResource takes the resource out of
 // the statement. An Allow whose NotResource names a variable the request does
-// not supply grants nothing.
+// not supply grants nothing, and neither does one with a NotResource that is no ARN.
 func (e *PolicyEngine) excludedByNotResource(statement *Statement, evalCtx *EvaluationContext) bool {
-	if statement.Effect == "Allow" && hasUnresolvedVariable(statement.NotResource, evalCtx) {
+	if statement.Effect == "Allow" && (hasUnresolvedVariable(statement.NotResource, evalCtx) ||
+		slices.ContainsFunc(statement.NotResource, func(resource string) bool { return policy_engine.CheckResource(resource) != nil })) {
 		return true
 	}
 	return e.matchesResources(statement.NotResource, evalCtx.Resource, evalCtx)
 }
 
+// namesResource reports whether a Deny names the resource without the ARN of it.
+func namesResource(resources []string, evalCtx *EvaluationContext) bool {
+	return slices.ContainsFunc(resources, func(resource string) bool {
+		return policy_engine.NamesResource(resource, evalCtx.Resource, func(pattern, name string) bool {
+			return awsIAMResourceMatch(pattern, name, evalCtx)
+		})
+	})
+}
+
 // hasUnresolvedVariable reports whether a pattern names a variable the request
 // does not supply.
 func hasUnresolvedVariable(patterns []string, evalCtx *EvaluationContext) bool {
-	for _, pattern := range patterns {
-		for _, variable := range policyVariablePattern.FindAllString(pattern, -1) {
-			if expandPolicyVariables(variable, evalCtx) == variable {
-				return true
-			}
-		}
-	}
-	return false
+	expand := policyVariableLookup(evalCtx)
+	return slices.ContainsFunc(patterns, func(pattern string) bool { return policy_engine.HasMissingVariable(pattern, expand) })
 }
 
 // multipartActionSet contains lowercased S3 multipart upload actions that are
@@ -1002,7 +1094,8 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, effect string, ev
 	if principalMap, ok := principal.(map[string]interface{}); ok {
 		// It is for each principal that it names, whatever the type (Federated, AWS,
 		// Service, etc.): a caller is only one of them. A "*" beside another type is for
-		// the callers of its own type, unless every type matches.
+		// the callers of its own type, unless every type matches. A Deny takes the "*" of
+		// AWS as AWS does, for everybody.
 		matchesAll := len(principalMap) > 0
 		for principalType, principalValue := range principalMap {
 			// Get the context key for this principal type
@@ -1013,9 +1106,20 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, effect string, ev
 			if _, ofType := evalCtx.RequestContext[contextKey]; matches && ofType {
 				return true
 			}
+			if effect == "Deny" && principalType == "AWS" && principalHasName(principalValue, "*") {
+				return true
+			}
 			matchesAll = matchesAll && matches
 		}
 		return matchesAll
+	}
+
+	// A list without a type is refused by now. One that is stored denies those it names.
+	if principals, ok := principal.([]interface{}); ok && effect == "Deny" {
+		return slices.ContainsFunc(principals, func(principal interface{}) bool {
+			return e.matchesPrincipal(principal, effect, evalCtx) ||
+				e.matchesPrincipal(map[string]interface{}{"Federated": principal}, effect, evalCtx)
+		})
 	}
 
 	// Unknown principal format
@@ -1042,7 +1146,7 @@ func (e *PolicyEngine) evaluatePrincipalValue(principalValue interface{}, evalCt
 	if name, ok := evalCtx.RequestContext[contextKey].(string); ok {
 		names = append(names, name)
 	}
-	if contextKey == federatedProviderKey {
+	if contextKey == FederatedProviderKey {
 		names = append(names, evalCtx.FederatedProviders...)
 	}
 	matches := func(principal string) bool {
@@ -1063,9 +1167,9 @@ func (e *PolicyEngine) evaluatePrincipalValue(principalValue interface{}, evalCt
 	return false
 }
 
-// federatedProviderKey is the condition key with the identity provider of a
+// FederatedProviderKey is the condition key with the identity provider of a
 // federated principal.
-const federatedProviderKey = "aws:FederatedProvider"
+const FederatedProviderKey = "aws:FederatedProvider"
 
 // getPrincipalContextKey returns the context key for a given principal type
 // Uses AWS-compatible context keys for maximum compatibility
@@ -1074,7 +1178,7 @@ func getPrincipalContextKey(principalType string) string {
 	case "Federated":
 		// For federated identity (OIDC/SAML), use the standard AWS context key
 		// This is typically populated with the identity provider ARN or URL
-		return federatedProviderKey
+		return FederatedProviderKey
 	case "AWS":
 		// For AWS principals (IAM users/roles), use the principal ARN
 		return "aws:PrincipalArn"
@@ -1094,12 +1198,29 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 	}
 
 	for conditionType, conditionBlock := range conditions {
+		readable := withReadableValues(conditionBlock, evalCtx)
+		if len(readable) != len(conditionBlock) && effect != "Deny" {
+			return false
+		}
+		conditionBlock = readable
+
 		if err := policy_engine.CheckOperator(conditionType); err != nil {
 			glog.Warningf("%s statement: %v", effect, err)
 			if effect == "Deny" {
 				continue // the other conditions decide
 			}
 			return false
+		}
+		for key, value := range conditionBlock {
+			values := conditionStrings(value)
+			supplied, usable := policy_engine.SuppliedValues(conditionType, values, policyVariableLookup(evalCtx), effect == "Deny")
+			if !usable {
+				return false
+			}
+			if len(supplied) != len(values) {
+				conditionBlock = maps.Clone(conditionBlock)
+				conditionBlock[key] = supplied
+			}
 		}
 		for key, value := range conditionBlock {
 			if evalCtx.Principal == policy_engine.AnonymousPrincipal {
@@ -1136,8 +1257,22 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 	return true
 }
 
+// withReadableValues leaves out the keys whose values have variables that stand for too much text.
+func withReadableValues(block map[string]interface{}, evalCtx *EvaluationContext) map[string]interface{} {
+	for key, value := range block {
+		if policy_engine.VariablesTooLong(conditionStrings(value), policyVariableLookup(evalCtx)) {
+			block = maps.Clone(block)
+			delete(block, key)
+		}
+	}
+	return block
+}
+
 // matchesCopySource checks a condition on the object that a request copies.
 func (e *PolicyEngine) matchesCopySource(conditionType string, value interface{}, evalCtx *EvaluationContext, effect string) bool {
+	if hasIncomparable(value) && policy_engine.UnusableValueDecides(conditionType, effect == "Deny") {
+		return e.evaluateConditionBlock(conditionType, map[string]interface{}{policy_engine.CopySourceKey: value}, evalCtx)
+	}
 	version, _ := evalCtx.contextValue(policy_engine.CopySourceVersionKey)
 	patterns := policy_engine.CopySourcePatterns(conditionType, conditionStrings(value), conditionStrings(version), func(v string) string {
 		return expandPolicyVariables(v, evalCtx)
@@ -1177,6 +1312,19 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 		conditionType = strings.TrimPrefix(conditionType, "ForAnyValue:")
 		// ForAnyValue is the default behavior (Any context value matches Any condition value),
 		// so we just strip the prefix
+	}
+
+	for key, value := range block {
+		if !hasIncomparable(value) || !policy_engine.UnusableValueDecides(conditionType, evalCtx.denies) {
+			continue
+		}
+		if contextValue, _ := evalCtx.contextValue(key); conditionType == "Null" || len(conditionStrings(contextValue)) > 0 {
+			if !evalCtx.denies {
+				return false
+			}
+			block = maps.Clone(block)
+			delete(block, key)
+		}
 	}
 
 	for key, value := range block {
@@ -1359,6 +1507,22 @@ func conditionItems(value interface{}) []interface{} {
 	return items
 }
 
+// hasIncomparable reports whether a value of a policy is, or has in its list, a null, an object
+// or another list, which no value of a request can be compared with.
+func hasIncomparable(value interface{}) bool {
+	items, isList := value.([]interface{})
+	if !isList {
+		items = []interface{}{value}
+	}
+	return slices.ContainsFunc(items, func(item interface{}) bool {
+		switch item.(type) {
+		case nil, map[string]interface{}, []interface{}:
+			return true
+		}
+		return false
+	})
+}
+
 // conditionStrings returns the values of conditionItems as strings.
 func conditionStrings(value interface{}) []string {
 	var values []string
@@ -1385,16 +1549,16 @@ func valuesSatisfy[T any](values []T, forAllValues bool, satisfies func(T) bool)
 func (e *PolicyEngine) evaluateIPCondition(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, forAllValues bool) bool {
 	for conditionKey, conditionValue := range block {
 		contextValue, _ := evalCtx.contextValue(conditionKey)
-		ranges := conditionStrings(conditionValue)
+		ranges, unreadable := parseExpected(conditionValue, evalCtx, parseIPRange)
+		if unreadable && shouldMatch == evalCtx.denies {
+			if evalCtx.denies {
+				continue
+			}
+			return false
+		}
 		if !valuesSatisfy(conditionStrings(contextValue), forAllValues, func(value string) bool {
 			ip := net.ParseIP(value)
-			return shouldMatch == (ip != nil && slices.ContainsFunc(ranges, func(ipRange string) bool {
-				if !strings.Contains(ipRange, "/") {
-					return value == ipRange
-				}
-				_, cidr, err := net.ParseCIDR(ipRange)
-				return err == nil && cidr.Contains(ip)
-			}))
+			return shouldMatch == (ip != nil && slices.ContainsFunc(ranges, func(ipRange *net.IPNet) bool { return ipRange.Contains(ip) }))
 		}) {
 			return false
 		}
@@ -1402,22 +1566,69 @@ func (e *PolicyEngine) evaluateIPCondition(block map[string]interface{}, evalCtx
 	return true
 }
 
+func parseIPRange(value interface{}) (*net.IPNet, error) {
+	str, _ := value.(string)
+	return policy_engine.ParseIPRange(str)
+}
+
 // EvaluateStringCondition evaluates string-based conditions
 func (e *PolicyEngine) EvaluateStringCondition(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, useWildcard bool, forAllValues bool) bool {
-	return evaluateStrings(block, evalCtx, shouldMatch, forAllValues, func(expected, value string) bool {
+	return evaluateStrings(block, evalCtx, shouldMatch, useWildcard, forAllValues, func(expected, value string) bool {
 		if useWildcard {
 			return awsIAMResourceMatch(expected, value, evalCtx)
 		}
-		return expandPolicyVariables(expected, evalCtx) == value
+		return expected == value
 	})
 }
 
-func evaluateStrings(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch, forAllValues bool, matches func(expected, value string) bool) bool {
+// serviceKeyPrefixes have the keys with what a request says of itself. The others are for claims:
+// jwt:, oidc:, saml: and the name of a provider.
+var serviceKeyPrefixes = []string{"aws", "s3", "s3tables", "s3vectors", "sts", "iam", "kms"}
+
+// isSubjectKey reports whether a key has the subject of a token: sub, jwt:sub, oidc:sub or that of
+// a provider, whose name can have a port. Another claim can end in :sub too, such as oidc:custom:sub.
+func isSubjectKey(key string) bool {
+	name, found := strings.CutSuffix(key, ":sub")
+	if !found {
+		return key == "sub"
+	}
+	_, port, found := strings.Cut(name, ":")
+	return !found || port != "" && port[0] >= '0' && port[0] <= '9' && !strings.Contains(port, ":")
+}
+
+// isRoundedIn reports whether a policy has the value of a claim as a number that lost digits: one
+// without quotes is a float64, and is stored as one. Other values, and the subject of a token, are text and not numbers.
+func isRoundedIn(key, value string, expectedValues interface{}) bool {
+	const exactBelow = 1 << 53
+	key = strings.ToLower(key)
+	service, _, _ := strings.Cut(key, ":")
+	if slices.Contains(serviceKeyPrefixes, service) && !strings.HasPrefix(key, "aws:principaltag/") ||
+		isSubjectKey(key) || strings.Trim(value, "0123456789+-.eE") != "" {
+		return false
+	}
+	return slices.ContainsFunc(conditionItems(expectedValues), func(expected interface{}) bool {
+		number, ok := expected.(float64)
+		if !ok || math.Abs(number) < exactBelow {
+			return false
+		}
+		parsed, err := strconv.ParseFloat(value, 64)
+		return err == nil && parsed == number
+	})
+}
+
+func evaluateStrings(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch, useWildcard, forAllValues bool, matches func(expected, value string) bool) bool {
 	for key, expectedValues := range block {
 		contextValue, _ := evalCtx.contextValue(key)
 		expected := conditionStrings(expectedValues)
+		if !useWildcard {
+			// once, not for each value of the request
+			for i, pattern := range expected {
+				expected[i] = expandPolicyVariables(pattern, evalCtx)
+			}
+		}
 		if !valuesSatisfy(conditionStrings(contextValue), forAllValues, func(value string) bool {
-			return shouldMatch == slices.ContainsFunc(expected, func(pattern string) bool { return matches(pattern, value) })
+			return shouldMatch == (slices.ContainsFunc(expected, func(pattern string) bool { return matches(pattern, value) }) ||
+				isRoundedIn(key, value, expectedValues))
 		}) {
 			return false
 		}
@@ -1552,7 +1763,8 @@ func expandPolicyVariables(pattern string, evalCtx *EvaluationContext) string {
 func policyVariableLookup(evalCtx *EvaluationContext) func(string) string {
 	return func(match string) string {
 		// Extract variable name from ${variable}
-		variable := policy_engine.CanonicalConditionKey(match[2 : len(match)-1])
+		variable, fallback := policy_engine.CutVariableDefault(match)
+		variable = policy_engine.CanonicalConditionKey(variable)
 		if policy_engine.IsEscapedCharacter(variable) {
 			return variable
 		}
@@ -1560,13 +1772,13 @@ func policyVariableLookup(evalCtx *EvaluationContext) func(string) string {
 		// Only substitute if the variable is in the allowlist or is a dynamic
 		// identity-claim variable (jwt:/saml:/oidc:)
 		if evalCtx == nil || !isSafePolicyVariable(variable) {
-			return match // Leave unrecognised variables as-is
+			return fallback // Leave unrecognised variables as-is
 		}
 
 		// Get value from request context
 		value, exists := evalCtx.RequestContext[variable]
 		if !exists {
-			return match // Variable not supplied: leave placeholder so statement won't match
+			return fallback // Variable not supplied: leave placeholder so statement won't match
 		}
 
 		if str, ok := stringifyClaimValue(value); ok {
@@ -1628,11 +1840,11 @@ func stringifyClaimValue(value interface{}) (string, bool) {
 
 // evaluateStringConditionIgnoreCase evaluates string conditions with case insensitivity
 func (e *PolicyEngine) evaluateStringConditionIgnoreCase(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, useWildcard bool, forAllValues bool) bool {
-	return evaluateStrings(block, evalCtx, shouldMatch, forAllValues, func(expected, value string) bool {
+	return evaluateStrings(block, evalCtx, shouldMatch, useWildcard, forAllValues, func(expected, value string) bool {
 		if useWildcard {
 			return awsIAMMatch(expected, value, evalCtx)
 		}
-		return strings.EqualFold(expandPolicyVariables(expected, evalCtx), value)
+		return strings.EqualFold(expected, value)
 	})
 }
 
@@ -1660,17 +1872,37 @@ func evaluateParsed[T any](block map[string]interface{}, evalCtx *EvaluationCont
 	}
 	for key, expectedValues := range block {
 		contextValue, _ := evalCtx.contextValue(key)
+		expected, unreadable := parseExpected(expectedValues, evalCtx, parse)
+		if unreadable && negated != evalCtx.denies {
+			if evalCtx.denies {
+				continue
+			}
+			return false
+		}
 		if !valuesSatisfy(conditionItems(contextValue), forAllValues, func(item interface{}) bool {
 			value, err := parse(item)
-			return negated != (err == nil && slices.ContainsFunc(conditionItems(expectedValues), func(expected interface{}) bool {
-				expectedValue, err := parse(expected)
-				return err == nil && compare(value, expectedValue, operator)
+			return negated != (err == nil && slices.ContainsFunc(expected, func(expectedValue T) bool {
+				return compare(value, expectedValue, operator)
 			}))
 		}) {
 			return false
 		}
 	}
 	return true
+}
+
+// parseExpected parses the values of a policy, and reports whether one does not parse. Left
+// out, that one would make a Deny apply to less, and an Allow with a negated operator to more.
+func parseExpected[T any](expectedValues interface{}, evalCtx *EvaluationContext, parse func(interface{}) (T, error)) (parsed []T, unreadable bool) {
+	for _, text := range conditionStrings(expectedValues) {
+		value, err := parse(expandPolicyVariables(text, evalCtx))
+		if err != nil {
+			unreadable = true
+			continue
+		}
+		parsed = append(parsed, value)
+	}
+	return parsed, unreadable
 }
 
 // evaluateNullCondition evaluates null conditions
@@ -1681,9 +1913,11 @@ func (e *PolicyEngine) evaluateNullCondition(block map[string]interface{}, evalC
 
 		// As for the other operators, one of the values has to match: "true" a missing
 		// key, "false" one that the request has.
-		if !slices.ContainsFunc(conditionStrings(expectedValues), func(expected string) bool {
-			return strings.EqualFold(expected, "true") != exists
-		}) {
+		expected, unreadable := parseExpected(expectedValues, evalCtx, parseBool)
+		if unreadable && evalCtx.denies {
+			continue
+		}
+		if !slices.Contains(expected, !exists) {
 			return false
 		}
 	}
@@ -1694,20 +1928,11 @@ func (e *PolicyEngine) evaluateNullCondition(block map[string]interface{}, evalC
 
 // parseNumeric parses a value as a float64
 func parseNumeric(value interface{}) (float64, error) {
-	switch v := value.(type) {
-	case float64:
-		return v, nil
-	case float32:
-		return float64(v), nil
-	case int:
-		return float64(v), nil
-	case int64:
-		return float64(v), nil
-	case string:
-		return strconv.ParseFloat(v, 64)
-	default:
+	str, ok := stringifyClaimValue(value)
+	if !ok {
 		return 0, fmt.Errorf("cannot parse %T as numeric", value)
 	}
+	return policy_engine.ParseNumber(str)
 }
 
 // compareNumbers compares two numbers using the given operator
@@ -1732,27 +1957,14 @@ func compareNumbers(a, b float64, operator string) bool {
 
 // parseDateTime parses a value as a time.Time
 func parseDateTime(value interface{}) (time.Time, error) {
-	switch v := value.(type) {
-	case string:
-		// Try common date formats
-		formats := []string{
-			time.RFC3339,
-			"2006-01-02T15:04:05Z",
-			"2006-01-02T15:04:05",
-			"2006-01-02 15:04:05",
-			"2006-01-02",
-		}
-		for _, format := range formats {
-			if t, err := time.Parse(format, v); err == nil {
-				return t, nil
-			}
-		}
-		return time.Time{}, fmt.Errorf("cannot parse date: %s", v)
-	case time.Time:
-		return v, nil
-	default:
+	if t, ok := value.(time.Time); ok {
+		return t, nil
+	}
+	str, ok := stringifyClaimValue(value)
+	if !ok {
 		return time.Time{}, fmt.Errorf("cannot parse %T as date", value)
 	}
+	return policy_engine.ParseDate(str)
 }
 
 // compareDates compares two dates using the given operator
@@ -1781,7 +1993,7 @@ func parseBool(value interface{}) (bool, error) {
 	case bool:
 		return v, nil
 	case string:
-		return strconv.ParseBool(v)
+		return policy_engine.ParseBool(v)
 	default:
 		return false, fmt.Errorf("cannot parse %T as boolean", value)
 	}

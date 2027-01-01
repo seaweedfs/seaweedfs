@@ -512,8 +512,8 @@ func TestCommitTransactionRollbackAfterSessionEnded(t *testing.T) {
 	if w.Code == http.StatusNoContent || !session.ended {
 		t.Fatalf("the flip of other did not fail: status = %d, session ended %t", w.Code, session.ended)
 	}
-	if strings.Contains(w.Body.String(), "CommitStateUnknownException") {
-		t.Errorf("not rolled back: %s", w.Body.String())
+	if !strings.Contains(w.Body.String(), "table finance.other may have been committed") {
+		t.Errorf("only the failed table is in doubt: %s", w.Body.String())
 	}
 
 	w = httptest.NewRecorder()
@@ -529,6 +529,7 @@ func TestCommitTransactionRollbackAfterSessionEnded(t *testing.T) {
 // holds no stored copy that would shadow the staged file.
 func TestCommitTransactionOnOversizedRegistration(t *testing.T) {
 	fc := newMemFiler()
+	fc.serveVolumes(t)
 	seedNamespace(fc, registerTestBucket, "finance", "alice")
 	s := NewServer(fc, nil)
 	location, registered := seedOversizedMetadata(t, fc, "events")

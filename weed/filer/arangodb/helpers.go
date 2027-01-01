@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/arangodb/go-driver"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -48,11 +49,17 @@ func arrayToBytes(xs []uint64) []byte {
 	return out[:first]
 }
 
-// gets the collection the bucket points to from filepath
-func (store *ArangodbStore) extractBucketCollection(ctx context.Context, fullpath util.FullPath) (c driver.Collection, err error) {
+// gets the collection the bucket points to from filepath. Any name can be read
+// or deleted from, so only a write makes the collection: without one the others
+// get filer_pb.ErrNotFound.
+func (store *ArangodbStore) extractBucketCollection(ctx context.Context, fullpath util.FullPath, isWrite bool) (c driver.Collection, err error) {
 	bucket, _ := extractBucket(fullpath)
 	if bucket == "" {
 		bucket = DEFAULT_COLLECTION
+	} else if !isWrite {
+		if err = store.findBucket(ctx, bucket); err != nil {
+			return nil, err
+		}
 	}
 	c, err = store.ensureBucket(ctx, bucket)
 	if err != nil {
@@ -83,6 +90,28 @@ func extractBucket(fullpath util.FullPath) (string, string) {
 		return "", string(fullpath)
 	}
 	return bucket, shortPath
+}
+
+// findBucket returns filer_pb.ErrNotFound for a bucket without a collection of the filer.
+func (store *ArangodbStore) findBucket(ctx context.Context, bucket string) error {
+	name := bucketToCollectionName(bucket)
+	store.mu.RLock()
+	used := store.buckets[name] != nil
+	store.mu.RUnlock()
+	if used {
+		return nil
+	}
+	c, err := store.database.Collection(ctx, name)
+	if driver.IsNotFound(err) {
+		return filer_pb.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if ok, err := store.isFilerCollection(ctx, c); err != nil || ok {
+		return err
+	}
+	return filer_pb.ErrNotFound
 }
 
 // get bucket collection from cache. if not exist, creates the buckets collection and grab it

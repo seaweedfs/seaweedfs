@@ -438,6 +438,7 @@ func runFiler(cmd *Command, args []string) bool {
 		filerIamOptions.filer = &filerAddress
 		filerIamOptions.masters = f.mastersString
 		filerIamOptions.listenOnLocalhost = &filerBindIpUnset
+		filerIamOptions.s3ConfigFile = filerS3Options.config
 		go func(delay time.Duration) {
 			time.Sleep(delay * time.Second)
 			filerIamOptions.startIamServer()
@@ -626,7 +627,11 @@ func (fo *FilerOptions) startFiler() {
 		if roleStore, err := integration.NewFilerRoleStore(nil, selfAddress); err != nil {
 			glog.Warningf("IAM gRPC: role RPCs disabled: %v", err)
 		} else {
-			iamGrpcServer.SetSTSStores(integration.NewFilerOIDCProviderStore(nil, selfAddress), roleStore)
+			providerStore := integration.NewFilerOIDCProviderStore(nil, selfAddress)
+			dialOption := security.LoadClientTLS(util.GetViper(), "grpc.filer")
+			roleStore.SetGrpcDialOption(dialOption)
+			providerStore.SetGrpcDialOption(dialOption)
+			iamGrpcServer.SetSTSStores(providerStore, roleStore)
 		}
 		iam_pb.RegisterSeaweedIdentityAccessManagementServer(grpcS, iamGrpcServer)
 		if len(fs.FilerGuard().SigningKey()) == 0 {

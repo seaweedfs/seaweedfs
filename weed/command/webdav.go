@@ -141,6 +141,7 @@ func (wo *WebDavOption) startWebDav() bool {
 
 	var cipher bool
 	var digest string
+	var bucketsPath string
 	// connect to filer
 	for {
 		err := pb.WithGrpcFilerClient(false, 0, filerAddress, grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
@@ -150,6 +151,7 @@ func (wo *WebDavOption) startWebDav() bool {
 			}
 			cipher = resp.Cipher
 			digest = resp.Digest
+			bucketsPath = resp.DirBuckets
 			return nil
 		})
 		if err != nil {
@@ -165,6 +167,7 @@ func (wo *WebDavOption) startWebDav() bool {
 	ws, webdavServer_err := weed_server.NewWebDavServer(&weed_server.WebDavOption{
 		Filer:          filerAddress,
 		FilerRootPath:  *wo.filerRootPath,
+		BucketsPath:    bucketsPath,
 		GrpcDialOption: grpcDialOption,
 		Collection:     *wo.collection,
 		Replication:    *wo.replication,

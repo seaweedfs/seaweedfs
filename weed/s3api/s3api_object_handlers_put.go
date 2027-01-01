@@ -46,6 +46,7 @@ import (
 // Object lock validation errors
 var (
 	ErrObjectLockVersioningRequired          = errors.New("object lock headers can only be used on buckets with Object Lock enabled")
+	ErrObjectLockInQuery                     = errors.New("object lock parameters in the query need a presigned request of signature V4")
 	ErrInvalidObjectLockMode                 = errors.New("invalid object lock mode")
 	ErrInvalidLegalHoldStatus                = errors.New("invalid legal hold status")
 	ErrInvalidRetentionDateFormat            = errors.New("invalid retention until date format")
@@ -132,12 +133,6 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Check conditional headers
-	if errCode := s3a.checkConditionalHeaders(r, bucket, object); errCode != s3err.ErrNone {
-		s3err.WriteErrorResponse(w, r, errCode)
-		return
-	}
-
 	if errCode := s3a.checkVersionFileWrite(bucket, object, "PutObjectHandler"); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -158,6 +153,15 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
+	}
+
+	if errCode := s3a.checkConditionalHeaders(r, bucket, object); errCode != s3err.ErrNone {
+		// The answer tells what is stored now, so the policy is asked about that, too.
+		if code := s3a.recheckTagConditionedPolicyWithLookup(r, bucket, object, "", string(s3_constants.ACTION_WRITE), "PutObjectHandler"); code != s3err.ErrNone {
+			errCode = code
+		}
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
 	}
 
 	if errCode := ValidateRequestEncryption(r.Header); errCode != s3err.ErrNone {
@@ -240,7 +244,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			return
 		}
 
-		objectLockEnabled, lockErr := s3a.isObjectLockEnabled(bucket)
+		objectLockEnabled, lockErr := s3a.isObjectLockEnabledOnFiler(bucket)
 		if lockErr != nil && !errors.Is(lockErr, filer_pb.ErrNotFound) {
 			glog.Errorf("PutObjectHandler: failed to check object lock for bucket %s: %v", bucket, lockErr)
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
@@ -327,7 +331,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, object)
 			if err := s3a.enforceObjectLockProtections(r, bucket, object, "", governanceBypassAllowed); err != nil {
 				glog.V(2).Infof("PutObjectHandler: object lock permissions check failed for %s/%s: %v", bucket, object, err)
-				s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+				s3err.WriteErrorResponse(w, r, objectLockErrorCode(err))
 				return
 			}
 		}
@@ -617,17 +621,16 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 
 	// Read any content through dataReader (handles chunked encoding properly),
 	// never more than a marker holds plus the byte that proves it too large.
-	var dirContent []byte
-	if r.ContentLength != 0 {
-		var readErr error
-		dirContent, readErr = io.ReadAll(io.LimitReader(dataReader, maxDirectoryMarkerContentSize+1))
-		if readErr != nil {
-			glog.Errorf("PutObjectHandler: failed to read directory marker content %s/%s: %v", bucket, object, readErr)
-			return "", mapChunkedUploadErrorToS3Error(r.Context(), readErr), SSEResponseMetadata{}
+	dirContent, readErr := io.ReadAll(io.LimitReader(dataReader, maxDirectoryMarkerContentSize+1))
+	if readErr != nil {
+		glog.Errorf("PutObjectHandler: failed to read directory marker content %s/%s: %v", bucket, object, readErr)
+		if errors.Is(readErr, io.ErrUnexpectedEOF) {
+			readErr = operation.ErrTruncatedBody // as the chunked upload of an object names it
 		}
-		if len(dirContent) > maxDirectoryMarkerContentSize {
-			return "", s3err.ErrEntityTooLarge, SSEResponseMetadata{}
-		}
+		return "", mapChunkedUploadErrorToS3Error(r.Context(), readErr), SSEResponseMetadata{}
+	}
+	if len(dirContent) > maxDirectoryMarkerContentSize {
+		return "", s3err.ErrEntityTooLarge, SSEResponseMetadata{}
 	}
 
 	// ETag of the marker content, empty or not
@@ -654,7 +657,6 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 			return "", s3err.ErrBadDigest, SSEResponseMetadata{}
 		}
 	}
-	dirEtag := fmt.Sprintf("%x", dirMd5)
 	markerSize := int64(len(dirContent))
 
 	// SSE applies to marker content too — it is stored in entry.Content
@@ -675,8 +677,13 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 		glog.Errorf("PutObjectHandler: failed to encrypt directory marker content %s/%s: %v", bucket, object, err)
 		return "", s3err.ErrInternalError, SSEResponseMetadata{}
 	}
+	if sseResult.CustomerKey != nil {
+		// As in putToFiler, the ETag of an SSE-C object is not about its plaintext.
+		dirMd5 = util.Md5(dirContent)
+	}
+	dirEtag := fmt.Sprintf("%x", dirMd5)
 
-	glog.Infof("PutObjectHandler: explicit directory marker %s/%s (contentType=%q, len=%d)",
+	glog.V(2).Infof("PutObjectHandler: explicit directory marker %s/%s (contentType=%q, len=%d)",
 		bucket, object, objectContentType, r.ContentLength)
 	markerStorageClass, scCode := s3a.objectStorageClass(r.Header, bucket)
 	if scCode != s3err.ErrNone {
@@ -909,7 +916,8 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		glog.V(4).Infof("putToFiler: no explicit encryption detected, checking for bucket default encryption")
 
 		// Apply bucket default encryption and get the result
-		encryptionResult, applyErr := s3a.applyBucketDefaultEncryption(bucket, r, dataReader)
+		_, requestObject := s3_constants.GetBucketAndObject(r)
+		encryptionResult, applyErr := s3a.applyBucketDefaultEncryption(bucket, requestObject, dataReader)
 		if applyErr != nil {
 			glog.Errorf("Failed to apply bucket default encryption: %v", applyErr)
 			return "", MapKMSErrorToS3Error(applyErr), SSEResponseMetadata{}
@@ -1031,6 +1039,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	if dataReader == plainReader && len(ranges) == 0 {
 		chunkOption.BodyMd5 = func() []byte { return plaintextHash.Sum(nil) }
 	}
+	chunkOption.SkipMd5Hash = customerKey == nil
 	chunkResult, err := stages.uploadRanges(r.Context(), dataReader, chunkOption, ranges)
 	if err != nil {
 		if errors.Is(r.Context().Err(), context.Canceled) {
@@ -1080,6 +1089,11 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			return "", s3err.ErrBadDigest, SSEResponseMetadata{}
 		}
 	}
+	if customerKey != nil {
+		// Listings show the ETag to callers without the key, so that of an SSE-C
+		// object is the MD5 of its ciphertext.
+		md5Sum = chunkResult.Md5Hash.Sum(nil)
+	}
 	glog.V(4).Infof("putToFiler: Chunked upload SUCCESS - path=%s, chunks=%d, size=%d",
 		filePath, len(chunkResult.FileChunks), chunkResult.TotalSize)
 
@@ -1120,16 +1134,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		case sseKMSKey != nil:
 			// SSE-KMS: Create per-chunk metadata with chunk-specific offsets
 			// Each chunk needs its own metadata with ChunkOffset set for proper IV calculation during decryption
-			// Create a copy of the SSE-KMS key with chunk-specific offset
-			chunkSSEKey := &SSEKMSKey{
-				KeyID:             sseKMSKey.KeyID,
-				EncryptedDataKey:  sseKMSKey.EncryptedDataKey,
-				EncryptionContext: sseKMSKey.EncryptionContext,
-				BucketKeyEnabled:  sseKMSKey.BucketKeyEnabled,
-				IV:                sseKMSKey.IV,
-				ChunkOffset:       chunk.Offset, // Set chunk-specific offset for IV calculation
-				KeyCommitment:     sseKMSKey.KeyCommitment,
-			}
+			chunkSSEKey := s3_sse.SSEKMSChunkKey(sseKMSKey, chunk.Offset)
 
 			// Serialize per-chunk metadata
 			if serErr := s3_sse.StampChunkSSEKMS(chunk, chunkSSEKey); serErr != nil {
@@ -1253,6 +1258,15 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	} {
 		if value := r.Header.Get(metadataHeader); value != "" {
 			entry.Extended[metadataHeader] = []byte(value)
+		}
+	}
+	// Read after the body, which can take long to arrive: the default in force
+	// when the object is created counts. Parts get it when they are completed.
+	if object != "" && !hasExplicitRetention(r) {
+		if err := s3a.applyBucketDefaultRetention(bucket, entry); err != nil {
+			glog.Errorf("putToFiler: default retention for %s: %v", filePath, err)
+			s3a.deleteOrphanedChunksAfterAnswer(chunkResult.FileChunks)
+			return "", s3err.ErrInternalError, SSEResponseMetadata{}
 		}
 	}
 
@@ -1620,7 +1634,8 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			refused := lockCond != nil && errors.Is(createErr, filer_pb.ErrPreconditionFailed) ||
 				!routedAmbiguous && !answerLost && mountCreateRefused(createErr) || errors.Is(createErr, filer_pb.ErrEntryNameTooLong)
 			reclaim := createCond == nil || createErr == nil || refused
-			if createCode != s3err.ErrNone && (refused || absent && reclaim) {
+			overMarker := !answerLost && errors.Is(createErr, filer_pb.ErrExistingIsDirectory)
+			if createCode != s3err.ErrNone && (refused || overMarker || absent && reclaim) {
 				orphaned := chunkResult.FileChunks
 				if manifestChunks, _ := filer.SeparateManifestChunks(entry.GetChunks()); len(manifestChunks) > 0 {
 					orphaned = append(manifestChunks, orphaned...)
@@ -2660,23 +2675,6 @@ func (s3a *S3ApiServer) putSuspendedVersioningObject(r *http.Request, bucket, ob
 		}
 	}
 
-	// Apply bucket default retention if no explicit retention was provided
-	if explicitMode == "" && explicitRetainUntilDate == "" {
-		// Create a temporary entry to apply defaults
-		tempEntry := &filer_pb.Entry{Extended: make(map[string][]byte)}
-		if err := s3a.applyBucketDefaultRetention(bucket, tempEntry); err == nil {
-			// Copy default retention headers from temp entry
-			if modeBytes, ok := tempEntry.Extended[s3_constants.ExtObjectLockModeKey]; ok {
-				r.Header.Set(s3_constants.ExtObjectLockModeKey, string(modeBytes))
-				glog.V(2).Infof("putSuspendedVersioningObject: applied bucket default retention mode: %s", string(modeBytes))
-			}
-			if dateBytes, ok := tempEntry.Extended[s3_constants.ExtRetentionUntilDateKey]; ok {
-				r.Header.Set(s3_constants.ExtRetentionUntilDateKey, string(dateBytes))
-				glog.V(2).Infof("putSuspendedVersioningObject: applied bucket default retention date")
-			}
-		}
-	}
-
 	// Versioned/suspended bucket → resolver returns 0; pass it directly.
 	// afterCreate retires the null delete marker a preceding DELETE left, clears the
 	// prior latest pointer and stamps the displaced version with NoncurrentSinceNs
@@ -2849,19 +2847,6 @@ func (s3a *S3ApiServer) putVersionedObject(r *http.Request, bucket, object strin
 		r.Header.Set(s3_constants.ExtLegalHoldKey, legalHold)
 		defer r.Header.Del(s3_constants.ExtLegalHoldKey)
 	}
-	if explicitMode == "" && explicitRetainUntilDate == "" {
-		tempEntry := &filer_pb.Entry{Extended: make(map[string][]byte)}
-		if err := s3a.applyBucketDefaultRetention(bucket, tempEntry); err == nil {
-			if modeBytes, ok := tempEntry.Extended[s3_constants.ExtObjectLockModeKey]; ok {
-				r.Header.Set(s3_constants.ExtObjectLockModeKey, string(modeBytes))
-				defer r.Header.Del(s3_constants.ExtObjectLockModeKey)
-			}
-			if dateBytes, ok := tempEntry.Extended[s3_constants.ExtRetentionUntilDateKey]; ok {
-				r.Header.Set(s3_constants.ExtRetentionUntilDateKey, string(dateBytes))
-				defer r.Header.Del(s3_constants.ExtRetentionUntilDateKey)
-			}
-		}
-	}
 
 	// Versioned bucket: resolver returns 0 by construction. Pass 0
 	// directly — versioned objects sit on regular volumes and the
@@ -2960,6 +2945,12 @@ func (s3a *S3ApiServer) updateLatestVersionInDirectory(bucket, object, versionId
 	return nil
 }
 
+// hasExplicitRetention reports whether the request names a retention, which
+// then takes the place of the bucket's default.
+func hasExplicitRetention(r *http.Request) bool {
+	return r.Header.Get(s3_constants.AmzObjectLockMode) != "" || r.Header.Get(s3_constants.AmzObjectLockRetainUntilDate) != ""
+}
+
 // extractObjectLockMetadataFromRequest extracts object lock headers from PUT requests
 // and applies bucket default retention if no explicit retention is provided
 func (s3a *S3ApiServer) extractObjectLockMetadataFromRequest(r *http.Request, entry *filer_pb.Entry) error {
@@ -3001,7 +2992,7 @@ func (s3a *S3ApiServer) extractObjectLockMetadataFromRequest(r *http.Request, en
 
 	// Apply bucket default retention if no explicit retention was provided
 	// This implements AWS S3 behavior where bucket default retention automatically applies to new objects
-	if explicitMode == "" && explicitRetainUntilDate == "" {
+	if !hasExplicitRetention(r) {
 		bucket, _ := s3_constants.GetBucketAndObject(r)
 		if err := s3a.applyBucketDefaultRetention(bucket, entry); err != nil {
 			glog.V(2).Infof("extractObjectLockMetadataFromRequest: skipping bucket default retention for %s: %v", bucket, err)
@@ -3016,7 +3007,7 @@ func (s3a *S3ApiServer) extractObjectLockMetadataFromRequest(r *http.Request, en
 // This implements AWS S3 behavior where bucket default encryption automatically applies to new objects
 // when no explicit encryption headers are provided in the upload request.
 // Returns the modified dataReader and encryption keys instead of using pointer parameters for better code clarity.
-func (s3a *S3ApiServer) applyBucketDefaultEncryption(bucket string, r *http.Request, dataReader io.Reader) (*BucketDefaultEncryptionResult, error) {
+func (s3a *S3ApiServer) applyBucketDefaultEncryption(bucket, object string, dataReader io.Reader) (*BucketDefaultEncryptionResult, error) {
 	// Check if bucket has default encryption configured
 	encryptionConfig, err := s3a.GetBucketEncryptionConfig(bucket)
 	if err != nil {
@@ -3047,7 +3038,7 @@ func (s3a *S3ApiServer) applyBucketDefaultEncryption(bucket string, r *http.Requ
 
 	case EncryptionTypeKMS:
 		// Apply SSE-KMS encryption
-		return s3a.applySSEKMSDefaultEncryption(bucket, r, dataReader, encryptionConfig)
+		return s3a.applySSEKMSDefaultEncryption(bucket, object, dataReader, encryptionConfig)
 
 	default:
 		return nil, fmt.Errorf("unsupported default encryption algorithm: %s", encryptionConfig.SseAlgorithm)
@@ -3083,15 +3074,13 @@ func (s3a *S3ApiServer) applySSES3DefaultEncryption(dataReader io.Reader) (*Buck
 }
 
 // applySSEKMSDefaultEncryption applies SSE-KMS encryption as bucket default
-func (s3a *S3ApiServer) applySSEKMSDefaultEncryption(bucket string, r *http.Request, dataReader io.Reader, encryptionConfig *s3_pb.EncryptionConfiguration) (*BucketDefaultEncryptionResult, error) {
+func (s3a *S3ApiServer) applySSEKMSDefaultEncryption(bucket, object string, dataReader io.Reader, encryptionConfig *s3_pb.EncryptionConfiguration) (*BucketDefaultEncryptionResult, error) {
 	keyID := sseKMSKeyIDOrDefault(encryptionConfig.KmsKeyId)
 
 	// Check if bucket key is enabled in configuration
 	bucketKeyEnabled := encryptionConfig.BucketKeyEnabled
 
 	// Build encryption context for KMS
-	// Use bucket parameter passed to function (not from request parsing)
-	_, object := s3_constants.GetBucketAndObject(r)
 	encryptionContext := BuildEncryptionContext(bucket, object, bucketKeyEnabled)
 
 	// Create SSE-KMS encrypted reader
@@ -3139,11 +3128,13 @@ func (s3a *S3ApiServer) applyBucketDefaultRetention(bucket string, entry *filer_
 
 	// Validate default retention has required fields
 	if defaultRetention.Mode == "" {
-		return fmt.Errorf("default retention missing mode")
+		glog.Warningf("applyBucketDefaultRetention: ignoring default retention of bucket %s: no mode", bucket)
+		return nil
 	}
 
 	if !defaultRetention.DaysSet && !defaultRetention.YearsSet {
-		return fmt.Errorf("default retention missing period")
+		glog.Warningf("applyBucketDefaultRetention: ignoring default retention of bucket %s: no period", bucket)
+		return nil
 	}
 
 	// Calculate retention until date based on default retention period
@@ -3194,6 +3185,10 @@ func (s3a *S3ApiServer) checkObjectLockHeaderPermission(r *http.Request, bucket,
 // validateObjectLockHeaders validates object lock headers in PUT requests
 // objectLockEnabled should be true only if the bucket has Object Lock configured
 func (s3a *S3ApiServer) validateObjectLockHeaders(r *http.Request, bucket, object string, objectLockEnabled bool) error {
+	if onlyInQuery(r, s3_constants.AmzObjectLockMode, s3_constants.AmzObjectLockRetainUntilDate, s3_constants.AmzObjectLockLegalHold) {
+		return ErrObjectLockInQuery
+	}
+
 	// Extract object lock headers from request
 	mode := r.Header.Get(s3_constants.AmzObjectLockMode)
 	retainUntilDateStr := r.Header.Get(s3_constants.AmzObjectLockRetainUntilDate)
@@ -3273,6 +3268,8 @@ func mapValidationErrorToS3Error(err error) s3err.ErrorCode {
 	case errors.Is(err, ErrObjectLockVersioningRequired):
 		// For object lock operations on non-versioned buckets, return InvalidRequest
 		// This matches the test expectations
+		return s3err.ErrInvalidRequest
+	case errors.Is(err, ErrObjectLockInQuery):
 		return s3err.ErrInvalidRequest
 	case errors.Is(err, ErrInvalidObjectLockMode):
 		// For invalid object lock mode, return InvalidRequest

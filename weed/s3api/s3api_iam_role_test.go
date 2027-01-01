@@ -10,14 +10,22 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/service/iam"
 	iamlib "github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 const spiffeTrustPolicy = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow",` +
@@ -49,6 +57,8 @@ func newRoleTestAPI(t *testing.T) (*EmbeddedIamApiForTest, *integration.IAMManag
 		Action:   policy_engine.NewStringOrStringSlice("s3:GetObject"),
 		Resource: policy_engine.NewStringOrStringSlicePtr("arn:aws:s3:::bucket/*"),
 	}}}
+	// The first load of the configuration replaces what is in the store with mockConfig.
+	require.NoError(t, api.GetS3ApiConfiguration(&iam_pb.S3ApiConfiguration{}))
 	require.NoError(t, api.credentialManager.CreatePolicy(context.Background(), "read-bucket", doc))
 	return api, mgr
 }
@@ -357,13 +367,6 @@ func TestRoleActionsTreatAnUnreadableStoreAsAFailureNotAnAbsence(t *testing.T) {
 // refused, as for users and groups.
 func TestDeletePolicyAttachedToARoleIsAConflict(t *testing.T) {
 	api, _ := newRoleTestAPI(t)
-	// The test API replaces the credential store with mockConfig on the first
-	// action that loads the configuration, so the policy has to be declared
-	// there too.
-	api.mockConfig.Policies = append(api.mockConfig.Policies, &iam_pb.Policy{
-		Name:    "read-bucket",
-		Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"]}]}`,
-	})
 	_, iamErr := roleAction(t, api, map[string]string{"Action": actionCreateRole, "RoleName": "app", "AssumeRolePolicyDocument": spiffeTrustPolicy})
 	require.Nil(t, iamErr)
 	_, iamErr = roleAction(t, api, map[string]string{"Action": actionAttachRolePolicy, "RoleName": "app", "PolicyArn": "arn:aws:iam:::policy/read-bucket"})
@@ -696,6 +699,66 @@ func TestRoleChangesAreWatchedInTheRoleStoresDirectory(t *testing.T) {
 	require.NoError(t, err)
 	mgr.SetRoleStore(store)
 	assert.Equal(t, "/custom/roles", s3a.roleStoreDir())
+	s3a.option = &S3ApiServerOption{BucketsPath: "/buckets"}
+	assert.Contains(t, s3a.watchedDirectories(), "/custom/roles")
+}
+
+// A provider that another server deletes is not trusted any more, in whichever directory
+// the store keeps its providers.
+func TestOIDCProviderChangesAreWatchedInTheStoresDirectory(t *testing.T) {
+	const issuer = "https://idp.example.com"
+	ctx := context.Background()
+	for name, tc := range map[string]struct{ basePath, dir string }{
+		"default directory": {"", oidcProvidersDir},
+		"own directory":     {"/custom/idp", "/custom/idp"},
+		"trailing slashes":  {"/custom/idp//", "/custom/idp"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, port, _ := strings.Cut(s3tablestest.Start(t).Address, ":")
+			address := pb.ServerAddress("127.0.0.1:1." + port)
+			pb.InvalidateGrpcConnection(address.ToGrpcAddress())
+			// The stores use the connection that the server has to its filer.
+			insecureOption := grpc.WithTransportCredentials(insecure.NewCredentials())
+			require.NoError(t, pb.WithGrpcFilerClient(false, 0, address, insecureOption, nil, func(filer_pb.SeaweedFilerClient) error { return nil }))
+			filerAddress := func() string { return string(address) }
+			newStore := func() *integration.FilerOIDCProviderStore {
+				return integration.NewFilerOIDCProviderStore(map[string]interface{}{"basePath": tc.basePath}, filerAddress)
+			}
+			peer := newStore()
+			record := &integration.OIDCProviderRecord{ARN: "arn:aws:iam::111122223333:oidc-provider/idp.example.com", URL: issuer, ClientIDs: []string{"app"}}
+			require.NoError(t, peer.StoreProvider(ctx, "", record))
+
+			mgr := integration.NewIAMManager()
+			require.NoError(t, mgr.Initialize(&integration.IAMConfig{
+				STS: &sts.STSConfig{
+					TokenDuration:    sts.FlexibleDuration{Duration: time.Hour},
+					MaxSessionLength: sts.FlexibleDuration{Duration: time.Hour},
+					Issuer:           "test-sts",
+					SigningKey:       []byte("test-signing-key-32-characters-long"),
+				},
+				Policy: &policy.PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "memory"},
+				Roles:  &integration.RoleStoreConfig{StoreType: "memory"},
+			}, filerAddress))
+			s3a := &S3ApiServer{
+				iam:    &IdentityAccessManagement{iamIntegration: NewS3IAMIntegration(mgr, "")},
+				option: &S3ApiServerOption{BucketsPath: "/buckets"},
+			}
+			mgr.SetOIDCProviderStore(newStore())
+			require.NoError(t, mgr.RefreshOIDCProvidersFromStore(ctx))
+			trusted := func() bool {
+				_, ok := mgr.GetSTSService().WebIdentityProvider(issuer, "")
+				return ok
+			}
+			require.True(t, trusted())
+
+			assert.Contains(t, s3a.watchedDirectories(), tc.dir)
+			require.NoError(t, peer.DeleteProvider(ctx, "", record.ARN))
+			require.NoError(t, s3a.onOIDCProviderChange(tc.dir+"-other", nil, nil))
+			assert.True(t, trusted(), "a change in another directory")
+			require.NoError(t, s3a.onOIDCProviderChange(tc.dir, nil, nil))
+			assert.False(t, trusted())
+		})
+	}
 }
 
 func TestCreateRoleTakesASingleStatement(t *testing.T) {

@@ -82,21 +82,20 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	body, err := readBody(w, r)
+	// As for tables, only the name is decoded until the caller is authorized.
 	var req CreateViewRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body")
+	if err == nil {
+		err = decodeJSON(body, &struct {
+			Name *string `json:"name"`
+		}{&req.Name})
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+err.Error())
 		return
 	}
 	if req.Name == "" {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "view name is required")
-		return
-	}
-	if req.Schema == nil {
-		writeError(w, http.StatusBadRequest, "BadRequestException", "view schema is required")
-		return
-	}
-	if req.ViewVersion == nil {
-		writeError(w, http.StatusBadRequest, "BadRequestException", "view-version is required")
 		return
 	}
 
@@ -122,19 +121,8 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	metadata, err := view.NewMetadata(req.ViewVersion, req.Schema, location, viewProperties(req.Properties))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "BadRequestException", "Failed to build view metadata: "+err.Error())
-		return
-	}
-
 	metadataFileName := "v1.metadata.json"
 	metadataLocation := fmt.Sprintf("%s/metadata/%s", location, metadataFileName)
-	metadataBytes, err := json.Marshal(metadata)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to serialize view metadata: "+err.Error())
-		return
-	}
 
 	// Authoritative existence check before touching storage, so we never
 	// overwrite the persisted metadata of an existing view.
@@ -171,13 +159,9 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 	}
 
 	createReq := &s3tables.CreateViewRequest{
-		TableBucketARN: bucketARN,
-		Namespace:      namespace,
-		Name:           req.Name,
-		Metadata: &s3tables.TableMetadata{
-			Iceberg:      &s3tables.IcebergMetadata{TableUUID: metadata.ViewUUID().String()},
-			FullMetadata: metadataBytes,
-		},
+		TableBucketARN:   bucketARN,
+		Namespace:        namespace,
+		Name:             req.Name,
 		MetadataLocation: metadataLocation,
 		MetadataVersion:  1,
 	}
@@ -192,11 +176,43 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := decodeJSON(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+err.Error())
+		return
+	}
+	if req.Schema == nil {
+		writeError(w, http.StatusBadRequest, "BadRequestException", "view schema is required")
+		return
+	}
+	if req.ViewVersion == nil {
+		writeError(w, http.StatusBadRequest, "BadRequestException", "view-version is required")
+		return
+	}
+	metadata, err := view.NewMetadata(req.ViewVersion, req.Schema, location, viewProperties(req.Properties))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "BadRequestException", "Failed to build view metadata: "+err.Error())
+		return
+	}
+	metadataBytes, err := json.Marshal(metadata)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to serialize view metadata: "+err.Error())
+		return
+	}
+	if err := s3tables.CheckMetadataNesting(metadataBytes); err != nil {
+		writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
+		return
+	}
+	createReq.Metadata = &s3tables.TableMetadata{
+		Iceberg:      &s3tables.IcebergMetadata{TableUUID: metadata.ViewUUID().String()},
+		FullMetadata: metadataBytes,
+	}
+
 	// As for tables, the file is written before the catalog names it, so a
 	// registered view always has its metadata file.
 	metadataFileName, metadataLocation, stageToken, err := s.stageOwnedMetadata(r.Context(), metadataBucket, metadataPath, location, metadataFileName, metadataBytes)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save view metadata file: "+err.Error())
+		reqErr := saveMetadataError("view metadata file", err)
+		writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 		return
 	}
 	createReq.MetadataLocation = metadataLocation
@@ -370,7 +386,7 @@ func (s *Server) buildViewResponse(r *http.Request, getResp s3tables.GetViewResp
 		return ViewResponse{}, fmt.Errorf("view %s has no metadata", viewName)
 	}
 	r = vendingFor(r, bucketName, namespace, viewName, getResp.CreatedAt, "")
-	metadata, err := view.ParseMetadataBytes(getResp.Metadata.FullMetadata)
+	metadata, err := s3tables.ParseViewMetadata(getResp.Metadata.FullMetadata)
 	if err != nil {
 		return ViewResponse{}, fmt.Errorf("failed to parse view metadata: %w", err)
 	}
@@ -427,7 +443,7 @@ func isViewAlreadyExists(err error) bool {
 // the view counterpart of POST /v1/{prefix}/tables/rename.
 func (s *Server) handleRenameView(w http.ResponseWriter, r *http.Request) {
 	var req RenameTableRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body")
 		return
 	}

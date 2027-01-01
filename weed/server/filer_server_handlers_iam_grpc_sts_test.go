@@ -33,7 +33,7 @@ func newSTSTestServer(t *testing.T) (*IamGrpcServer, context.Context, *integrati
 		Action:   policy_engine.NewStringOrStringSlice("s3:GetObject"),
 		Resource: policy_engine.NewStringOrStringSlicePtr("arn:aws:s3:::bucket/*"),
 	}}}
-	require.NoError(t, s.credentialManager.CreatePolicy(context.Background(), "read-bucket", doc))
+	require.NoError(t, s.credentialManager.PutPolicy(context.Background(), "read-bucket", doc))
 	ctx := ctxWithBearer(string(security.GenJwtForFilerAdmin(security.SigningKey(testIamSigningKey), 60)))
 	return s, ctx, providers, roles
 }
@@ -327,6 +327,24 @@ func TestIamGrpc_DeletePolicyAttachedToARoleIsRefused(t *testing.T) {
 	require.NoError(t, err)
 	_, err = s.DeletePolicy(ctx, &iam_pb.DeletePolicyRequest{Name: "read-bucket"})
 	assert.NoError(t, err, "a policy no role attaches could not be deleted")
+}
+
+func TestIamGrpc_DeletePolicyAttachedToAUserOrGroupIsRefused(t *testing.T) {
+	s, ctx, _, _ := newSTSTestServer(t)
+	cm := s.credentialManager
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	t.Cleanup(func() { assert.NoError(t, cm.DeleteUser(ctx, "alice")) }) // the tests share the memory store
+	require.NoError(t, cm.AttachUserPolicy(ctx, "alice", "read-bucket"))
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "readers", PolicyNames: []string{"read-bucket"}}))
+
+	_, err := s.DeletePolicy(ctx, &iam_pb.DeletePolicyRequest{Name: "read-bucket"})
+	requireCode(t, err, codes.FailedPrecondition)
+	require.NoError(t, cm.DetachUserPolicy(ctx, "alice", "read-bucket"))
+	_, err = s.DeletePolicy(ctx, &iam_pb.DeletePolicyRequest{Name: "read-bucket"})
+	requireCode(t, err, codes.FailedPrecondition)
+	require.NoError(t, cm.DeleteGroup(ctx, "readers"))
+	_, err = s.DeletePolicy(ctx, &iam_pb.DeletePolicyRequest{Name: "read-bucket"})
+	require.NoError(t, err)
 }
 
 func TestIamGrpc_PutOIDCProviderRequiresHTTPSExceptOnLoopback(t *testing.T) {

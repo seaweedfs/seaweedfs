@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -676,6 +677,29 @@ func TestS3ReadIfMatch(t *testing.T) {
 	}
 }
 
+// endlessRoundTripper answers any range with a body that does not end.
+type endlessRoundTripper struct{ read int64 }
+
+func (e *endlessRoundTripper) Read(p []byte) (int, error) {
+	e.read += int64(len(p))
+	if e.read > 64<<20 {
+		return 0, errors.New("read on and on")
+	}
+	return len(p), nil
+}
+
+func (e *endlessRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusPartialContent, Body: io.NopCloser(e), Header: http.Header{}, Request: req}, nil
+}
+
+func TestS3ReadFileStopsAtTheRange(t *testing.T) {
+	store := &endlessRoundTripper{}
+	loc := &remote_pb.RemoteStorageLocation{Name: "test", Bucket: "bucket", Path: "/obj.bin"}
+	_, err := newS3ClientWithTransport(t, store, false).ReadFile(loc, 2, 10)
+	require.ErrorContains(t, err, "more than the 10 bytes of the range")
+	require.Less(t, store.read, int64(1<<20))
+}
+
 func TestIsNoSuchKey(t *testing.T) {
 	require.True(t, isNoSuchKey(fmt.Errorf("download: %w", awserr.New(awss3.ErrCodeNoSuchKey, "missing", nil))))
 	require.False(t, isNoSuchKey(awserr.New(awss3.ErrCodeNoSuchBucket, "missing", nil)))
@@ -718,7 +742,17 @@ func TestS3DeleteBucketOfAMissingBucketSucceeds(t *testing.T) {
 			client := newS3ClientWithTransport(t, &errorRoundTripper{statusCode: tt.statusCode, code: tt.code}, false)
 			err := client.DeleteBucket("bucket")
 			require.Equal(t, tt.wantErr, err != nil, "DeleteBucket: %v", err)
+			require.Equal(t, tt.code == "BucketNotEmpty", errors.Is(err, remote_storage.ErrBucketNotEmpty))
 		})
+	}
+}
+
+func TestS3ListDirectoryOfAMissingBucket(t *testing.T) {
+	for code, missing := range map[string]bool{"NoSuchBucket": true, "AccessDenied": false} {
+		client := newS3ClientWithTransport(t, &errorRoundTripper{statusCode: http.StatusNotFound, code: code}, false)
+		err := client.ListDirectory(context.Background(), &remote_pb.RemoteStorageLocation{Bucket: "bucket", Path: "/"}, nil)
+		require.Error(t, err)
+		require.Equal(t, missing, errors.Is(err, remote_storage.ErrBucketNotFound), "%v", err)
 	}
 }
 
@@ -768,5 +802,44 @@ func TestS3StoresKey(t *testing.T) {
 		stored, err := client.StoresKey(&remote_pb.RemoteStorageLocation{Name: "test", Bucket: "bucket", Path: path})
 		require.NoError(t, err)
 		require.Equal(t, want, stored, path)
+	}
+}
+
+func TestS3PartSizeHoldsTheWholeFile(t *testing.T) {
+	const gib, tib = 1 << 30, 1 << 40
+	for _, size := range []uint64{0, 1, 8 * gib, 9 * gib, 3 * tib, 5 * tib, 48 * tib, 10000 * 5 * gib} {
+		partSize, err := uploadPartSize(size)
+		require.NoError(t, err, size)
+		require.LessOrEqual(t, partSize, int64(5*gib), size)
+		require.LessOrEqual(t, size, uint64(partSize)*10000, size)
+	}
+	for _, size := range []uint64{10000*5*gib + 1, 1 << 62, math.MaxInt64, math.MaxUint64} {
+		_, err := uploadPartSize(size)
+		require.ErrorIs(t, err, remote_storage.ErrFileTooLarge, size)
+	}
+}
+
+// tooLargeRoundTripper refuses the size of every upload.
+type tooLargeRoundTripper struct{}
+
+func (tooLargeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		_, _ = io.Copy(io.Discard, req.Body)
+		_ = req.Body.Close()
+	}
+	status, body := http.StatusBadRequest, "<Error><Code>EntityTooLarge</Code></Error>"
+	if req.Method == http.MethodPost && req.URL.Query().Has("uploads") {
+		status, body = http.StatusOK, "<InitiateMultipartUploadResult><UploadId>1</UploadId></InitiateMultipartUploadResult>"
+	}
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}, Request: req}, nil
+}
+
+func TestS3WriteFileTooLargeForTheRemote(t *testing.T) {
+	client := newS3ClientWithTransport(t, tooLargeRoundTripper{}, false)
+	loc := &remote_pb.RemoteStorageLocation{Name: "test", Bucket: "bucket", Path: "/a"}
+	for _, size := range []int{1, 9 << 20} {
+		entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileSize: uint64(size)}}
+		_, err := client.WriteFile(loc, entry, bytes.NewReader(make([]byte, size)))
+		require.ErrorIs(t, err, remote_storage.ErrFileTooLarge, size)
 	}
 }

@@ -30,6 +30,7 @@ const (
 	ExtMultipartCommitTarget        = "Seaweed-Multipart-Commit-Target"
 	ExtMultipartFileMode            = "Seaweed-X-Amz-Multipart-File-Mode"
 	ExtMultipartInitiator           = "Seaweed-X-Amz-Multipart-Initiator"
+	ExtMultipartDefaultRetention    = "Seaweed-X-Amz-Multipart-Default-Retention"
 	// Wall-clock nanoseconds (int64 as decimal string) captured at the
 	// moment a versioned entry was demoted from current to noncurrent
 	// by a later PUT or delete marker. Read by the s3 lifecycle engine
@@ -42,6 +43,10 @@ const (
 	// the directory becomes current. Unlike an absent latest pointer, which a
 	// replica may simply not have received yet, this is an explicit signal.
 	ExtNullVersionIsLatestKey = "Seaweed-X-Amz-Null-Version-Is-Latest"
+
+	// Set on a null object that a multipart completion wrote before it retired
+	// the latest pointer: the version file the pointer named at that time.
+	ExtMultipartDisplacedVersionKey = "Seaweed-X-Amz-Multipart-Displaced-Version"
 
 	// Per-bucket opt-in for the PutObject lifecycle TTL fast path ("true"
 	// to enable). When on, an Expiration.Days rule is stamped as a volume

@@ -270,7 +270,7 @@ func isDirectoryMarkerEntry(entry *filer_pb.Entry) bool {
 // and reports whether the object it is about is gone.
 func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object string, expiration *s3_lifecycle_pb.LifecycleDeleteRequest, check func() (gone bool, code s3err.ErrorCode)) s3err.ErrorCode {
 	governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, object)
-	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
+	objectLockEnabled, err := s3a.isObjectLockEnabledOnFiler(bucket)
 	if err != nil {
 		glog.Errorf("deleteDirectoryMarker: cannot read the object lock of %s: %v", bucket, err)
 		return s3err.ErrInternalError
@@ -364,7 +364,7 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 					refused = code
 					return nil
 				}
-				err := s3a.removeDirectoryMarker(r.Context(), client, routeKey, dir, name, resp.Entry, guard)
+				err := s3a.removeDirectoryMarker(r.Context(), client, routeKey, dir, name, resp.Entry, guard, "")
 				switch {
 				case errors.Is(err, errNoObjectTransaction) && expiration != nil:
 					// The plain delete relies on the object write lock, which an
@@ -435,8 +435,9 @@ var errNoObjectTransaction = errors.New("the filer has no object transactions")
 // The entry read also keeps a filer without it, such as the owner a transaction is
 // passed on to from a failover filer that read it, from deleting nothing and
 // reporting success. A marker other keys are nested under is demoted instead,
-// under the same condition.
-func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_pb.SeaweedFilerClient, routeKey, dir, name string, marker *filer_pb.Entry, guard *filer_pb.WriteCondition) error {
+// under the same condition. The object that the remote storage keptOnRemote has for
+// the marker stays.
+func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_pb.SeaweedFilerClient, routeKey, dir, name string, marker *filer_pb.Entry, guard *filer_pb.WriteCondition, keptOnRemote string) error {
 	lockKey := string(util.NewFullPath(dir, name))
 	asRead := &filer_pb.WriteCondition{Clauses: append(slices.Clone(guard.GetClauses()),
 		&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: marker})}
@@ -444,7 +445,7 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 		RequestId: uuid.NewString(),
 		LockKey:   lockKey,
 		RouteKey:  routeKey,
-		Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: true, Condition: asRead}},
+		Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: true, KeepRemoteObject: keptOnRemote != "", Condition: asRead}},
 	})
 	switch {
 	case err != nil:
@@ -464,6 +465,9 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 
 	demoted := proto.Clone(marker).(*filer_pb.Entry)
 	demoted.ClearDirectoryKeyObject()
+	if keptOnRemote != "" {
+		demoted.RemoteEntry = &filer_pb.RemoteEntry{StorageName: keptOnRemote} // as a plain directory has it
+	}
 	resp, err = sendObjectTransaction(ctx, client, &filer_pb.ObjectTransactionRequest{
 		RequestId: uuid.NewString(),
 		LockKey:   lockKey,
@@ -585,11 +589,8 @@ func (s3a *S3ApiServer) removableHistory(r *http.Request, bucket, object string,
 				continue
 			}
 			if err := s3a.enforceObjectLockProtections(r, bucket, key, string(versionId), governanceBypassAllowed); err != nil {
-				if !isObjectLocked(err) {
-					return nil, false, s3err.ErrInternalError
-				}
-				glog.V(2).Infof("deleteDirectoryMarker: version %s of %s/%s is locked: %v", versionId, bucket, key, err)
-				return nil, false, s3err.ErrAccessDenied
+				glog.V(2).Infof("deleteDirectoryMarker: object lock check failed for %s/%s version %s: %v", bucket, key, versionId, err)
+				return nil, false, objectLockErrorCode(err)
 			}
 		}
 		if isLast || len(entries) == 0 {

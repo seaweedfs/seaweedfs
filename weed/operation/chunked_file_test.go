@@ -294,8 +294,42 @@ func TestChunkedFileReaderStopsWhenTheClientGoesAway(t *testing.T) {
 	}
 }
 
+// A reader that has started on a chunk goes back to the exact byte it is asked for.
+func TestChunkedFileReaderSeeksWithinAChunk(t *testing.T) {
+	const vid = "91211"
+	data := testChunkData(200 * 1024)
+	replica := newChunkReplica(t, data, -1)
+	vc.Set(vid, []Location{{Url: replica.host()}}, time.Minute)
+	t.Cleanup(func() { InvalidateVolumeIdLocationCache(vid) })
+
+	chunks := []*ChunkInfo{{Fid: vid + ",01637037d6", Size: int64(len(data))}}
+	reader := NewChunkedFileReader(chunks, pb.ServerAddress("127.0.0.1:1"), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	defer reader.Close()
+	head := make([]byte, 100)
+	if _, err := io.ReadFull(reader, head); err != nil || !bytes.Equal(head, data[:100]) {
+		t.Fatalf("first read: %v", err)
+	}
+	if pos, err := reader.Seek(0, io.SeekCurrent); err != nil || pos != 100 {
+		t.Fatalf("position %d, %v; want 100", pos, err)
+	}
+	for _, start := range []int64{0, 50} {
+		if _, err := reader.Seek(start, io.SeekStart); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := io.ReadAll(reader); err != nil || !bytes.Equal(got, data[start:]) {
+			t.Fatalf("read %d bytes from %d, %v; want %d", len(got), start, err, int64(len(data))-start)
+		}
+	}
+	reader.Seek(0, io.SeekStart)
+	io.ReadFull(reader, head)
+	var rest bytes.Buffer
+	if _, err := reader.WriteTo(&rest); err != nil || !bytes.Equal(rest.Bytes(), data[100:]) {
+		t.Fatalf("copied %d bytes, %v; want the %d after the first 100", rest.Len(), err, len(data)-100)
+	}
+}
+
 func TestChunkedFileReaderReadsEachRangeFromItsStart(t *testing.T) {
-	const vid = "91207"
+	const vid = "91212"
 	data := testChunkData(200)
 	replica := newChunkReplica(t, data, -1)
 	vc.Set(vid, []Location{{Url: replica.host()}}, time.Minute)

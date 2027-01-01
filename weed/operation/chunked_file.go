@@ -66,6 +66,9 @@ func LoadChunkManifest(buffer []byte, isCompressed bool) (*ChunkManifest, error)
 		var err error
 		if buffer, err = util.DecompressData(buffer); err != nil {
 			glog.V(0).Infof("fail to decompress chunk manifest: %v", err)
+			if errors.Is(err, util.ErrOverSizeLimit) {
+				return nil, err
+			}
 		}
 	}
 	cm := ChunkManifest{}
@@ -170,12 +173,15 @@ func (cf *ChunkedFileReader) Seek(offset int64, whence int) (int64, error) {
 }
 
 func (cf *ChunkedFileReader) WriteTo(w io.Writer) (n int64, err error) {
+	// What an open pipe has read ahead is not part of this copy.
+	cf.Close()
 	n, err = cf.writeFrom(w, cf.pos)
 	cf.pos += n
 	return n, err
 }
 
-// writeFrom leaves cf.pos alone: behind Read it runs on after a Seek.
+// writeFrom leaves cf.pos alone: it also runs behind the pipe, ahead of the
+// reader and possibly past a Seek.
 func (cf *ChunkedFileReader) writeFrom(w io.Writer, pos int64) (n int64, err error) {
 	chunkIndex := -1
 	chunkStartOffset := int64(0)

@@ -82,3 +82,13 @@ func TestInsertIntoTableNamedExcluded(t *testing.T) {
 		}
 	}
 }
+
+func TestBucketTables(t *testing.T) {
+	store := &PostgresStore2{}
+	conn := postgres.Connection{DSNOptions: store_test.NewPostgresTestDatabase(t), MaxIdle: 1, MaxOpen: 1, MaxLifetimeSeconds: 60}
+	if err := store.initialize("", "", true, conn); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	store_test.TestBucketTables(t, store, store.DB)
+}

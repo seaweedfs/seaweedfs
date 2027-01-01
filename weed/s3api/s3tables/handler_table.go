@@ -53,6 +53,11 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
+	if err := ValidateTagsWithLimit(req.Tags, MaxResourceTags); err != nil {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+		return err
+	}
+
 	target, err := h.authorizeCreateTable(w, r, filerClient, req.TableBucketARN, req.Namespace, req.Name, req.Tags, false)
 	if err != nil {
 		return err
@@ -142,7 +147,7 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 		return err
 	}
 
-	if err := ValidateMetadataLocation(req.MetadataLocation, bucketName, namespaceName); err != nil {
+	if err := ValidateMetadataLocation(req.Format, req.MetadataLocation, bucketName, namespaceName); err != nil {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
 		return err
 	}
@@ -176,7 +181,7 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 			}
 		}
 	}
-	root := CatalogRecordRoot(bucketName, tablePath, metadataLocation, warehouseLocation)
+	root := CatalogRecordRoot(bucketName, tablePath, req.Format, metadataLocation, warehouseLocation)
 	if err := h.refuseClaimedLocation(w, r, filerClient, bucketName, tablePath, root); err != nil {
 		return err
 	}
@@ -220,9 +225,9 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 		WarehouseLocation: warehouseLocation,
 	}
 
-	metadataBytes, err := json.Marshal(metadata)
+	metadataBytes, err := marshalRecord(metadata, nil)
 	if err != nil {
-		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to marshal table metadata")
+		h.writeRecordError(w, err, "failed to marshal table metadata")
 		return fmt.Errorf("failed to marshal metadata: %w", err)
 	}
 
@@ -356,7 +361,7 @@ func (h *S3TablesHandler) handleRegisterTable(w http.ResponseWriter, r *http.Req
 	}
 	bucketName, namespaceName, tableName := target.bucketName, target.namespaceName, target.tableName
 
-	if err := ValidateMetadataLocation(req.MetadataLocation, bucketName, namespaceName); err != nil {
+	if err := ValidateMetadataLocation(FormatIceberg, req.MetadataLocation, bucketName, namespaceName); err != nil {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
 		return err
 	}
@@ -386,7 +391,7 @@ func (h *S3TablesHandler) handleRegisterTable(w http.ResponseWriter, r *http.Req
 		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to check table: %v", err))
 		return err
 	}
-	root := CatalogRecordRoot(bucketName, tablePath, req.MetadataLocation, "")
+	root := CatalogRecordRoot(bucketName, tablePath, FormatIceberg, req.MetadataLocation, "")
 	if err := h.refuseClaimedLocation(w, r, filerClient, bucketName, tablePath, root); err != nil {
 		return err
 	}
@@ -409,9 +414,9 @@ func (h *S3TablesHandler) handleRegisterTable(w http.ResponseWriter, r *http.Req
 		Metadata:         req.Metadata,
 	}
 
-	metadataBytes, err := json.Marshal(metadata)
+	metadataBytes, err := marshalRecord(metadata, nil)
 	if err != nil {
-		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to marshal table metadata")
+		h.writeRecordError(w, err, "failed to marshal table metadata")
 		return fmt.Errorf("failed to marshal metadata: %w", err)
 	}
 
@@ -815,7 +820,7 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 
 			bucketARN := h.generateTableBucketARN(bucketMeta.OwnerAccountID, bucketName)
 			identityActions := getIdentityActions(r)
-			if !CheckPermissionWithContext("ListTables", accountID, bucketMeta.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
+			policyCtx := PolicyContext{
 				TrustedIssuers:   h.trustedIssuers(r),
 				Subject:          callerSubject(r),
 				CallerArns:       callerArns(r),
@@ -828,11 +833,24 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 				IdentityPolicy:   h.identityPolicyFor(r),
 				isOwner:          h.ownerCheck(r, bucketMeta.OwnerIdentity),
 				DefaultAllow:     h.defaultAllowFor(r),
-			}) {
+			}
+			if !CheckPermissionWithContext("ListTables", accountID, bucketMeta.OwnerAccountID, bucketPolicy, bucketARN, &policyCtx) {
 				return ErrAccessDenied
 			}
+			// That check was for no namespace; each one is decided as if it was named.
+			mayList := func(namespace *filer_pb.Entry) bool {
+				var nsMeta namespaceMetadata
+				if data, err := extendedAttr(namespace, ExtendedKeyMetadata); err != nil || json.Unmarshal(data, &nsMeta) != nil {
+					return false
+				}
+				nsCtx := policyCtx
+				nsCtx.Namespace = namespace.Name
+				return CheckTableOrBucketPermission("ListTables", accountID,
+					nsMeta.OwnerAccountID, policyFromEntry(namespace), bucketARN,
+					bucketMeta.OwnerAccountID, bucketPolicy, bucketARN, &nsCtx)
+			}
 
-			tables, paginationToken, err = h.listTablesInAllNamespaces(r, client, bucketName, req.Prefix, req.ContinuationToken, maxTables)
+			tables, paginationToken, err = h.listTablesInAllNamespaces(r, client, bucketName, req.Prefix, req.ContinuationToken, maxTables, mayList)
 			if err != nil {
 				return fmt.Errorf("list tables in all namespaces: %w", err)
 			}
@@ -972,7 +990,8 @@ func (h *S3TablesHandler) listTablesWithClient(r *http.Request, client filer_pb.
 	return tables, lastFileName, nil
 }
 
-func (h *S3TablesHandler) listTablesInAllNamespaces(r *http.Request, client filer_pb.SeaweedFilerClient, bucketName, prefix, continuationToken string, maxTables int) ([]TableSummary, string, error) {
+// listTablesInAllNamespaces lists the tables of the namespaces that mayList accepts.
+func (h *S3TablesHandler) listTablesInAllNamespaces(r *http.Request, client filer_pb.SeaweedFilerClient, bucketName, prefix, continuationToken string, maxTables int, mayList func(namespace *filer_pb.Entry) bool) ([]TableSummary, string, error) {
 	bucketPath := GetTableBucketPath(bucketName)
 	ctx := r.Context()
 
@@ -989,17 +1008,21 @@ func (h *S3TablesHandler) listTablesInAllNamespaces(r *http.Request, client file
 
 	var tables []TableSummary
 	lastNamespace := continuationNamespace
+	// A token with a table part resumes inside the entry it names. Only the first
+	// batch includes that entry, which need not be a namespace.
+	inclusive := startTableName != ""
 	for {
 		// List namespaces in batches
 		resp, err := client.ListEntries(ctx, &filer_pb.ListEntriesRequest{
 			Directory:          bucketPath,
 			Limit:              100,
 			StartFromFileName:  lastNamespace,
-			InclusiveStartFrom: (lastNamespace == continuationNamespace && startTableName != "") || (lastNamespace == "" && continuationNamespace == ""),
+			InclusiveStartFrom: inclusive,
 		})
 		if err != nil {
 			return nil, "", err
 		}
+		inclusive = false
 
 		hasMore := false
 		for {
@@ -1017,7 +1040,7 @@ func (h *S3TablesHandler) listTablesInAllNamespaces(r *http.Request, client file
 			hasMore = true
 			lastNamespace = entry.Entry.Name
 
-			if !entry.Entry.IsDirectory || strings.HasPrefix(entry.Entry.Name, ".") {
+			if !entry.Entry.IsDirectory || strings.HasPrefix(entry.Entry.Name, ".") || !mayList(entry.Entry) {
 				continue
 			}
 
@@ -1033,10 +1056,6 @@ func (h *S3TablesHandler) listTablesInAllNamespaces(r *http.Request, client file
 			}
 
 			tables = append(tables, nsTables...)
-
-			if namespace == continuationNamespace {
-				startTableName = ""
-			}
 
 			if len(tables) >= maxTables {
 				paginationToken := namespace + "/" + nsToken
@@ -2012,9 +2031,9 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 	metadata.Namespace = destNamespace
 	metadata.ModifiedAt = time.Now()
 
-	metadataBytes, err := json.Marshal(&metadata)
+	metadataBytes, err := marshalRecord(&metadata, srcExtended[ExtendedKeyMetadata])
 	if err != nil {
-		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to marshal "+kind.noun+" metadata")
+		h.writeRecordError(w, err, "failed to marshal "+kind.noun+" metadata")
 		return fmt.Errorf("failed to marshal metadata: %w", err)
 	}
 
@@ -2033,16 +2052,22 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 	// destination entry exists — instead of leaving one behind pointing at
 	// data a delete already removed.
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		if err := h.claimCatalogRecord(r.Context(), client, srcPath, snapshotExtended(srcExtended), "rename"); err != nil {
-			return markSourceGone(err)
-		}
+		commitCtx := context.WithoutCancel(r.Context())
 		claimed := snapshotExtended(srcExtended)
 		claimed[ExtendedKeyDeleting] = []byte("rename")
 		releaseClaim := func(err error) error {
-			if relErr := h.releaseCatalogRecord(context.WithoutCancel(r.Context()), client, srcPath, claimed); relErr != nil {
+			if relErr := h.releaseCatalogRecord(commitCtx, client, srcPath, claimed); relErr != nil {
 				glog.Warningf("rename %s: release claim: %v", srcPath, relErr)
 			}
 			return err
+		}
+		// Each step below records whether it may have taken effect although it failed.
+		step := &markRemovalWrites{SeaweedFilerClient: client}
+		if err := h.claimCatalogRecord(r.Context(), step, srcPath, snapshotExtended(srcExtended), "rename"); err != nil {
+			if step.uncertain {
+				return releaseClaim(err)
+			}
+			return markSourceGone(err)
 		}
 		if err := h.ensureDirectory(r.Context(), client, destPath); err != nil {
 			return releaseClaim(err)
@@ -2079,29 +2104,44 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 				written[key] = data
 			}
 		}
+		// The destination stays marked — and so invisible to every other
+		// operation — until the source clears. Confirming it first would publish
+		// a record that a failed source clear would then remove from under
+		// callers that already saw it. It is removed, marked or confirmed, only
+		// while the source is known to hold the record.
+		removeDest := func() {
+			if backErr := h.mutateEntryExtended(commitCtx, client, destPath, func(extended map[string][]byte) error {
+				held := maps.Clone(written)
+				if _, marked := extended[ExtendedKeyDeleting]; !marked {
+					held[ExtendedKeyDeleting] = nil
+				}
+				if err := claimedRecordHeld(extended, held, destPath); err != nil {
+					return err
+				}
+				for key := range written {
+					delete(extended, key)
+				}
+				return nil
+			}); backErr != nil && !errors.Is(backErr, filer_pb.ErrNotFound) {
+				glog.Warningf("rename %s: back out destination: %v", destPath, backErr)
+			}
+			h.removeLeftoverDirectory(commitCtx, client, destPath)
+		}
+		backOutDest := func(err error) error {
+			removeDest()
+			return releaseClaim(err)
+		}
 		// The destination goes up marked like a create, but under the rename's
 		// own claim so a create cannot adopt a record the rename still owes a
 		// publish or a keep. It is confirmed only while its namespace stays
 		// open: a delete that claims the namespace during the rename must find
 		// this record refused, not take a renamed table whose source the
 		// soft-delete below already released.
-		if err := h.claimCatalogEntry(r.Context(), client, destPath, written); err != nil {
-			return releaseClaim(err)
-		}
-		// The destination stays marked — and so invisible to every other
-		// operation — until the source clears. Confirming it first would publish
-		// a record that a failed source clear would then remove from under
-		// callers that already saw it.
-		backOutDest := func(err error) error {
-			ctx := context.WithoutCancel(r.Context())
-			keys := make([]string, 0, len(written))
-			for key := range written {
-				keys = append(keys, key)
+		step = &markRemovalWrites{SeaweedFilerClient: client}
+		if err := h.claimCatalogEntry(r.Context(), step, destPath, written); err != nil {
+			if step.uncertain {
+				return backOutDest(err)
 			}
-			if backErr := h.removeClaimedAttributesIf(ctx, client, destPath, written, keys...); backErr != nil && !errors.Is(backErr, filer_pb.ErrNotFound) {
-				glog.Warningf("rename %s: back out destination: %v", destPath, backErr)
-			}
-			h.removeLeftoverDirectory(ctx, client, destPath)
 			return releaseClaim(err)
 		}
 		if err := checkLocationUnclaimed(r.Context(), client, bucketName, destPath, destPath, srcPath); err != nil {
@@ -2111,54 +2151,58 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		if err != nil {
 			return backOutDest(err)
 		}
+		if err := h.checkRootUncontested(r.Context(), client, bucketName, metadata.root(bucketName, destPath), metadata.CreatedAt, srcPath, destPath); err != nil {
+			return backOutDest(err)
+		}
 		// Soft-delete the source catalog identity in place: drop its catalog xattrs
 		// so the name stops resolving while the metadata/ and data/ children stay put
 		// (manifests embed absolute paths, so the data must not move). The rename's
 		// claim stays on the cleared record until the commit lands: a namespace
 		// delete scanning it in between must still refuse, or it removes the
-		// directory the destination keeps pointing at.
-		err = h.removeExtendedAttributesIf(r.Context(), client, srcPath, claimed, renamedTableAttributes...)
-		if err != nil {
-			return backOutDest(markSourceGone(err))
+		// directory the destination keeps pointing at. So does the record's hold
+		// on its files: a rename that fails from here on puts the source back,
+		// behind a scan that may have passed it already.
+		step = &markRemovalWrites{SeaweedFilerClient: client}
+		err = markSourceGone(h.mutateEntryExtended(r.Context(), step, srcPath, func(extended map[string][]byte) error {
+			for key, want := range claimed {
+				if !bytes.Equal(extended[key], want) {
+					return fmt.Errorf("%w: %s changed on %s", ErrConcurrentUpdate, key, srcPath)
+				}
+			}
+			for _, key := range renamedTableAttributes {
+				delete(extended, key)
+			}
+			extended[ExtendedKeyMoving] = metadataBytes
+			return nil
+		}))
+		if err != nil && !step.uncertain {
+			return backOutDest(err)
 		}
 		// Commit on an uncanceled context so a client cancel cannot wedge the
 		// record half-published. Only this rename can touch its marked record,
 		// so the compare cannot lose; the namespace check then runs once more,
 		// since a delete claiming it after the first check scans the still-
 		// marked destination, skips it, and removes it under a rename that
-		// already answered success. On a filer error the source's cleared
-		// attributes go back rather than dropping the table's catalog identity
-		// entirely.
-		commitCtx := context.WithoutCancel(r.Context())
-		destConfirmed := false
-		if err = h.removeClaimedAttributesIf(commitCtx, client, destPath, written, ExtendedKeyDeleting); err == nil {
-			destConfirmed = true
+		// already answered success. On a filer error, a source clear of unknown
+		// outcome included, the source gets its record back before the
+		// destination, which may be the only copy, is removed.
+		if err == nil {
+			err = h.removeClaimedAttributesIf(commitCtx, client, destPath, written, ExtendedKeyDeleting)
+		}
+		if err == nil {
 			err = h.parentStillOpen(commitCtx, client, destNamespacePath, isDestNamespace, destParent)
 		}
 		if err != nil {
-			if destConfirmed {
-				// The recheck failed after the record went live: strip it, so
-				// the failed rename leaves no confirmed destination behind.
-				confirmed := make(map[string][]byte, len(written))
-				keys := make([]string, 0, len(written))
-				for key, data := range written {
-					if key == ExtendedKeyDeleting {
-						continue
-					}
-					confirmed[key] = data
-					keys = append(keys, key)
-				}
-				if backErr := h.removeClaimedAttributesIf(commitCtx, client, destPath, confirmed, keys...); backErr != nil && !errors.Is(backErr, filer_pb.ErrNotFound) {
-					glog.Warningf("rename %s: remove confirmed destination: %v", destPath, backErr)
-				} else {
-					h.removeLeftoverDirectory(commitCtx, client, destPath)
-				}
-			}
 			cleared := snapshotExtended(claimed)
 			for _, key := range renamedTableAttributes {
 				delete(cleared, key)
 			}
 			if rErr := h.mutateEntryExtended(commitCtx, client, srcPath, func(extended map[string][]byte) error {
+				if claimedRecordHeld(extended, claimed, srcPath) == nil {
+					// Never cleared. Lifting the claim also refuses a clear still on its way.
+					delete(extended, ExtendedKeyDeleting)
+					return nil
+				}
 				for key, want := range cleared {
 					if !bytes.Equal(extended[key], want) {
 						return fmt.Errorf("%w: %s changed on %s", ErrConcurrentUpdate, key, srcPath)
@@ -2167,34 +2211,27 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 				// A create that reused the name since the clear owns it now:
 				// restoring over its attributes would clobber a live table.
 				for _, key := range renamedTableAttributes {
-					if _, ok := extended[key]; ok {
+					if data, ok := extended[key]; ok && !(key == ExtendedKeyMoving && bytes.Equal(data, metadataBytes)) {
 						return fmt.Errorf("%w: %s recreated on %s", ErrConcurrentUpdate, key, srcPath)
 					}
 				}
 				for key, data := range srcExtended {
-					if key != ExtendedKeyDeleting && key != ExtendedKeyMoving {
+					if key != ExtendedKeyDeleting {
 						extended[key] = data
 					}
 				}
+				delete(extended, ExtendedKeyMoving)
 				delete(extended, ExtendedKeyDeleting)
 				return nil
 			}); rErr != nil {
-				glog.Warningf("rename %s: restore source record: %v", srcPath, rErr)
-			} else if !destConfirmed {
-				// Source restored: drop the unfinished destination too, since a
-				// marked record reads as absent but still refuses its name to
-				// later creates. When the restore fails the marked record is
-				// the only catalog identity left — keep it for recovery. The
-				// compare keeps a record that moved on since the failed publish.
-				keys := make([]string, 0, len(written))
-				for key := range written {
-					keys = append(keys, key)
-				}
-				if backErr := h.removeClaimedAttributesIf(commitCtx, client, destPath, written, keys...); backErr != nil && !errors.Is(backErr, filer_pb.ErrNotFound) {
-					glog.Warningf("rename %s: remove unfinished destination: %v", destPath, backErr)
-				} else {
-					h.removeLeftoverDirectory(commitCtx, client, destPath)
-				}
+				glog.Warningf("rename %s: restore source record, keep the one at %s: %v", srcPath, destPath, rErr)
+			} else {
+				// Source restored: drop the destination too, since a marked
+				// record reads as absent but still refuses its name to later
+				// creates. When the restore fails it is the only catalog
+				// identity left — keep it for recovery. The compare keeps a
+				// record that moved on since the publish.
+				removeDest()
 			}
 			return err
 		}
@@ -2206,7 +2243,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		var relErr error
 		for attempt := 0; attempt < extendedAttributeUpdateAttempts; attempt++ {
 			if relErr = h.removeExtendedAttributesIf(commitCtx, client, srcPath,
-				map[string][]byte{ExtendedKeyDeleting: []byte("rename")}, ExtendedKeyDeleting); relErr == nil {
+				map[string][]byte{ExtendedKeyDeleting: []byte("rename")}, ExtendedKeyDeleting, ExtendedKeyMoving); relErr == nil {
 				break
 			}
 			if errors.Is(relErr, filer_pb.ErrNotFound) || errors.Is(relErr, ErrConcurrentUpdate) {
@@ -2482,7 +2519,7 @@ func (h *S3TablesHandler) updateTable(w http.ResponseWriter, r *http.Request, fi
 	if req.ClearFullMetadata && metadata.Metadata != nil {
 		metadata.Metadata.FullMetadata = nil
 	}
-	newRoot := CatalogRecordRoot(target.bucketName, target.tablePath, req.MetadataLocation, metadata.WarehouseLocation)
+	newRoot := CatalogRecordRoot(target.bucketName, target.tablePath, metadata.Format, req.MetadataLocation, metadata.WarehouseLocation)
 	movesRoot := req.MetadataLocation != "" && newRoot != metadata.root(target.bucketName, target.tablePath)
 	if movesRoot {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, ErrLocationMove.Error())
@@ -2499,9 +2536,9 @@ func (h *S3TablesHandler) updateTable(w http.ResponseWriter, r *http.Request, fi
 	metadata.ModifiedAt = time.Now()
 	metadata.VersionToken = generateVersionToken()
 
-	metadataBytes, err := json.Marshal(metadata)
+	metadataBytes, err := marshalRecord(&metadata, target.storedMetadata)
 	if err != nil {
-		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to marshal metadata")
+		h.writeRecordError(w, err, "failed to marshal metadata")
 		return err
 	}
 
@@ -2590,7 +2627,7 @@ func (h *S3TablesHandler) checkMetadataFile(w http.ResponseWriter, r *http.Reque
 	if IsCatalogOnlyFormat(current.Format) {
 		return invalid(fmt.Errorf("table %s is a %s table, not an Iceberg table", target.tableName, current.Format))
 	}
-	location := TableLocation(GetTableResponse{MetadataLocation: current.MetadataLocation, WarehouseLocation: current.WarehouseLocation},
+	location := TableLocation(GetTableResponse{Format: current.Format, MetadataLocation: current.MetadataLocation, WarehouseLocation: current.WarehouseLocation},
 		target.bucketName, []string{target.namespaceName}, target.tableName)
 	name, ok := strings.CutPrefix(metadataLocation, location+"/metadata/")
 	if !ok || strings.Contains(name, "/") || !strings.HasSuffix(name, ".metadata.json") {

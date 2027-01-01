@@ -77,8 +77,11 @@ func decodeBody(r *http.Request, into interface{}) error {
 // routeIdentifier parses the {id} route variable, writing the error response
 // itself when the identifier is malformed.
 func routeIdentifier(w http.ResponseWriter, r *http.Request) (identifier, string, bool) {
-	delimiter := requestDelimiter(r)
-	id, err := parseIdentifier(mux.Vars(r)["id"], delimiter)
+	delimiter, err := requestDelimiter(r)
+	var id identifier
+	if err == nil {
+		id, err = parseIdentifier(mux.Vars(r)["id"], delimiter)
+	}
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, codeInvalidInput, err.Error())
 		return nil, delimiter, false
@@ -137,7 +140,7 @@ func tableLocation(bucket string, ns []string, name string) string {
 
 // confineLocation rejects a client-supplied table location that does not resolve
 // inside the caller's own bucket, the way the Iceberg gateway confines the same
-// field. The location feeds TableDataDirFromMetadataLocation, which joins it
+// field. The location feeds datasetDir, which joins it
 // under /buckets and collapses any "../" segments; an unconfined location lets a
 // marker write escape into another tenant's namespace.
 func confineLocation(bucket, location string) error {
@@ -148,6 +151,9 @@ func confineLocation(bucket, location string) error {
 	name, keys, _ := strings.Cut(rest, "/")
 	if name != bucket {
 		return fmt.Errorf("location must be within bucket %s", bucket)
+	}
+	if len(keys) > s3_constants.MaxS3ObjectKeyLength {
+		return fmt.Errorf("location must not be longer than %d bytes", s3_constants.MaxS3ObjectKeyLength)
 	}
 	for _, segment := range strings.Split(keys, "/") {
 		switch {

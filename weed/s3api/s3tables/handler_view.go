@@ -179,7 +179,7 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 		return err
 	}
 
-	if err := ValidateMetadataLocation(req.MetadataLocation, bucketName, namespaceName); err != nil {
+	if err := ValidateMetadataLocation(FormatIceberg, req.MetadataLocation, bucketName, namespaceName); err != nil {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
 		return err
 	}
@@ -189,7 +189,7 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 	if req.MetadataLocation == "" {
 		warehouseLocation = fmt.Sprintf("s3://%s/%s/%s-%s", bucketName, namespaceName, viewName, uuid.NewString())
 	}
-	root := CatalogRecordRoot(bucketName, viewPath, req.MetadataLocation, warehouseLocation)
+	root := CatalogRecordRoot(bucketName, viewPath, FormatIceberg, req.MetadataLocation, warehouseLocation)
 	if err := h.refuseClaimedLocation(w, r, filerClient, bucketName, viewPath, root); err != nil {
 		return err
 	}
@@ -211,9 +211,9 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 		WarehouseLocation: warehouseLocation,
 	}
 
-	metadataBytes, err := json.Marshal(metadata)
+	metadataBytes, err := marshalRecord(metadata, nil)
 	if err != nil {
-		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to marshal view metadata")
+		h.writeRecordError(w, err, "failed to marshal view metadata")
 		return err
 	}
 
@@ -648,7 +648,7 @@ func (h *S3TablesHandler) handleUpdateView(w http.ResponseWriter, r *http.Reques
 			metadata.Metadata.FullMetadata = req.Metadata.FullMetadata
 		}
 	}
-	newRoot := CatalogRecordRoot(target.bucketName, viewPath, req.MetadataLocation, metadata.WarehouseLocation)
+	newRoot := CatalogRecordRoot(target.bucketName, viewPath, metadata.Format, req.MetadataLocation, metadata.WarehouseLocation)
 	movesRoot := req.MetadataLocation != "" && newRoot != metadata.root(target.bucketName, viewPath)
 	if movesRoot {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, ErrLocationMove.Error())
@@ -665,9 +665,9 @@ func (h *S3TablesHandler) handleUpdateView(w http.ResponseWriter, r *http.Reques
 	metadata.ModifiedAt = time.Now()
 	metadata.VersionToken = generateVersionToken()
 
-	metadataBytes, err := json.Marshal(metadata)
+	metadataBytes, err := marshalRecord(&metadata, target.storedMetadata)
 	if err != nil {
-		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to marshal metadata")
+		h.writeRecordError(w, err, "failed to marshal metadata")
 		return err
 	}
 
@@ -851,7 +851,7 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 			return err
 		}
 		if purgeDir != "" {
-			if err := h.deleteDirectory(r.Context(), client, purgeDir); err != nil {
+			if err := h.purgeRecordRoot(r.Context(), client, bucketName, viewPath, purgeDir, claimed); err != nil {
 				return release(err)
 			}
 		}
@@ -868,7 +868,7 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, "view changed during delete, retry the request")
 			return err
 		}
-		if errors.Is(err, ErrObjectLocked) {
+		if errors.Is(err, ErrLocationInUse) || errors.Is(err, ErrObjectLocked) {
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, err.Error())
 			return err
 		}

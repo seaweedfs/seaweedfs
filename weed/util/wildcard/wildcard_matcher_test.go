@@ -3,6 +3,7 @@ package wildcard
 import (
 	"math/rand"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -248,7 +249,8 @@ func TestMatchesExpandedWildcard(t *testing.T) {
 		{"home/${q}/*", "home/alice/x", false, false},
 		{"home/${q}/*", "home/?lice/x", false, true},
 		{"home/${user}*", "home/anyone", false, true},
-		{"home/${unset}/*", "home/${unset}/x", false, true},
+		{"home/${unset}/*", "home/${unset}/x", false, false},
+		{"*${unset}", "home/${unset}", false, false},
 		{"home/${unset}/*", "home/alice/x", false, false},
 		{"Home/${mixed}/?", "home/al*/x", true, true},
 		{"Home/${mixed}/?", "home/alice/x", true, false},
@@ -266,7 +268,7 @@ func matchesBacktracking(pattern string, literal []bool, str string) bool {
 	if pattern == "" {
 		return str == ""
 	}
-	if isWildcardAt(pattern, literal, 0, '*') {
+	if isWildcardAt([]byte(pattern), literal, 0, '*') {
 		for i := 0; i <= len(str); i++ {
 			if matchesBacktracking(pattern[1:], literal[1:], str[i:]) {
 				return true
@@ -274,7 +276,7 @@ func matchesBacktracking(pattern string, literal []bool, str string) bool {
 		}
 		return false
 	}
-	return str != "" && (isWildcardAt(pattern, literal, 0, '?') || pattern[0] == str[0]) &&
+	return str != "" && (isWildcardAt([]byte(pattern), literal, 0, '?') || pattern[0] == str[0]) &&
 		matchesBacktracking(pattern[1:], literal[1:], str[1:])
 }
 
@@ -324,5 +326,103 @@ func TestMatchesExpandedWildcardCostIsLinear(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Errorf("took %v", elapsed)
+	}
+}
+
+// A '?' stands for one character, whatever its number of bytes.
+func TestQuestionMarkMatchesOneCharacter(t *testing.T) {
+	vars := regexp.MustCompile(`\$\{([^}]+)\}`)
+	for _, tt := range []struct {
+		pattern, str string
+		want         bool
+	}{
+		{"b/?.txt", "b/\u00e9.txt", true},
+		{"b/?.txt", "b/\u65e5.txt", true},
+		{"b/?.txt", "b/\U0001f600.txt", true},
+		{"b/??.txt", "b/\u00e9.txt", false},
+		{"b/?.txt", "b/e\u0301.txt", false}, // two characters
+		{"b/?.txt", "b/\n.txt", true},
+		{"b/?.txt", "b/\xff.txt", true},
+		{"b/?.txt", "b/\xff\xfe.txt", false},
+		{"b/?\u00e9*", "b/\u65e5\u00e9x", true},
+		{"*/?\u00e9?*", "\u00e9/\u00e9\u00e9/\u65e5\u00e9x", true},
+		{"b/?\ufffd", "b/\u00e9\xff", false},
+		{"b/?${v}", "b/\u00e9?", true}, // ${v} has the value ?
+		{"b/?${v}", "b/\u00e9\u00e9", false},
+		{"b/*\u00e9", "b/\u00e9", true},
+	} {
+		regex, err := CompileWildcardPattern(tt.pattern)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(tt.pattern, "$") {
+			if got := MatchesExpandedWildcard(tt.pattern, vars, func(string) string { return "?" }, tt.str, false); got != tt.want {
+				t.Errorf("%q on %q: got %v", tt.pattern, tt.str, got)
+			}
+			continue
+		}
+		if got := MatchesWildcard(tt.pattern, tt.str); got != tt.want {
+			t.Errorf("%q on %q: got %v", tt.pattern, tt.str, got)
+		}
+		if got := regex.MatchString(tt.str); got != tt.want && !strings.Contains(tt.pattern, "\ufffd") {
+			t.Errorf("as a regular expression, %q on %q: got %v", tt.pattern, tt.str, got)
+		}
+	}
+}
+
+// Both searches of findSegment find the first place, also for segments of several words.
+func TestFindBitParallelAgreesWithEachOffset(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	found := 0
+	for range 20000 {
+		alphabet := []rune("ab\u00e9?")[rng.Intn(3):]
+		str := make([]rune, 1+rng.Intn(400))
+		for i := range str {
+			str[i] = alphabet[rng.Intn(len(alphabet))]
+		}
+		// A piece of str, mostly, with some characters replaced.
+		from := rng.Intn(len(str))
+		pattern := slices.Clone(str[from : from+1+rng.Intn(len(str)-from)])
+		literal := make([]bool, len(pattern))
+		for i := range pattern {
+			literal[i] = rng.Intn(3) > 0
+			if rng.Intn(3) == 0 {
+				pattern[i], literal[i] = '?', false
+			} else if rng.Intn(300) == 0 {
+				pattern[i] = 'a'
+			}
+		}
+		pos := rng.Intn(len(str) - len(pattern) + 1)
+		want := -1
+		for at := pos; at <= len(str)-len(pattern) && want < 0; at++ {
+			if segmentMatchesAt(pattern, literal, 0, len(pattern), str, at) {
+				want = at
+			}
+		}
+		if got := findBitParallel(pattern, literal, 0, len(pattern), str, pos); got != want {
+			t.Fatalf("findBitParallel(%q, %v, %q, %d) = %d, want %d", string(pattern), literal, string(str), pos, got, want)
+		}
+		if got := findSegment(pattern, literal, 0, len(pattern), str, pos); got != want {
+			t.Fatalf("findSegment(%q, %v, %q, %d) = %d, want %d", string(pattern), literal, string(str), pos, got, want)
+		}
+		if want >= 0 {
+			found++
+		}
+	}
+	if found < 5000 {
+		t.Errorf("only %d of the segments are found", found)
+	}
+}
+
+// Each text between two '?' used to be searched for on its own in the whole value.
+func TestManyQuestionMarksOnALongValue(t *testing.T) {
+	const n = 4500
+	pattern := "*" + strings.Repeat("a?", n) + "b" + strings.Repeat("?a", n) + "*"
+	value := strings.Repeat("a", 2*n) + strings.Repeat("ab", 1<<19)
+	if MatchesWildcard(pattern, value) {
+		t.Error("matches without a b in the middle of the a")
+	}
+	if !MatchesWildcard(pattern, value+strings.Repeat("a", 2*n)+"b"+strings.Repeat("a", 2*n)) {
+		t.Error("does not match at the end")
 	}
 }

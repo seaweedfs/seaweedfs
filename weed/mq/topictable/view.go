@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -499,10 +500,13 @@ func readFile(ctx context.Context, filers filer_pb.FilerClient, filePath string)
 	if err != nil {
 		return nil, err
 	}
-	if len(entry.Content) > 0 {
-		return entry.Content, nil
+	content := entry.Content
+	if len(content) == 0 {
+		reader := filer.NewChunkStreamReaderFromLookup(ctx, filer.LookupFn(filers), entry.GetChunks())
+		defer reader.Close()
+		if content, err = io.ReadAll(reader); err != nil {
+			return nil, err
+		}
 	}
-	reader := filer.NewChunkStreamReaderFromLookup(ctx, filer.LookupFn(filers), entry.GetChunks())
-	defer reader.Close()
-	return io.ReadAll(reader)
+	return repl_util.DecryptContent(filers, content, entry)
 }

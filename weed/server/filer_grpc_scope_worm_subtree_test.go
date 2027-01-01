@@ -42,7 +42,7 @@ func TestScopeWormDirectoryMutationsRespectConfiguredSubtrees(t *testing.T) {
 		{name: "sibling prefix does not block directory mutation", rules: []*filer_pb.FilerConf_PathConf{rule(aliceWS+"/dir-other", true)}},
 		{name: "disabled inherited WORM allows directory mutation", rules: []*filer_pb.FilerConf_PathConf{rule(aliceWS, true), rule(aliceWS+"/dir/", false), rule(aliceWS+"/moved/", false)}},
 		{name: "nested enable overrides disabled inherited rule", rules: []*filer_pb.FilerConf_PathConf{rule(aliceWS, true), rule(aliceWS+"/dir/", false), rule(aliceWS+"/dir/locked", true)}, denied: true},
-		{name: "tokenless directory mutation unchanged", rules: []*filer_pb.FilerConf_PathConf{rule(aliceWS, true)}, tokenless: true},
+		{name: "tokenless directory mutation unchanged except for mounts", rules: []*filer_pb.FilerConf_PathConf{rule(aliceWS, true)}, tokenless: true},
 		{name: "empty directory nonrecursive delete allowed under WORM", rules: []*filer_pb.FilerConf_PathConf{rule(aliceWS, true)}, emptyNonrecursive: true, unmarked: true},
 	} {
 		for _, operation := range []string{"recursive delete", "atomic rename", "stream rename"} {
@@ -72,7 +72,8 @@ func TestScopeWormDirectoryMutationsRespectConfiguredSubtrees(t *testing.T) {
 					}
 				}
 				err := runWormDirectoryMutation(t, fs, scope, operation, !tc.tokenless, !tc.emptyNonrecursive)
-				denied := tc.denied && !(tc.destinationOnly && operation == "recursive delete")
+				denied := tc.denied && !(tc.destinationOnly && operation == "recursive delete") ||
+					tc.tokenless && operation == "stream rename" // what mounts call
 				if denied {
 					if status.Code(err) != codes.PermissionDenied {
 						t.Errorf("error=%v, want PermissionDenied", err)

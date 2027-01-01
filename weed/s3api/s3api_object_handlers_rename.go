@@ -159,6 +159,9 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 				return errCode
 			}
 		}
+		if errCode := s3a.authorizeRenamedObject(r, bucket, dstObject, entry, dstEntry); errCode != s3err.ErrNone {
+			return errCode
+		}
 		if errCode := validateSourceConditionalHeaders(r, entry, renameSourceConditionalHeaders); errCode != s3err.ErrNone {
 			return errCode
 		}
@@ -577,7 +580,7 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 	chunks, err := s3a.copyChunks(context.Background(), srcEntry, string(dstPath))
 	if err != nil {
 		glog.Errorf("RenameObject %s: copy chunks of %s: %v", bucket, srcObject, err)
-		return s3err.ErrInternalError
+		return s3a.mapCopyErrorToS3Error(err)
 	}
 	keepChunkPrecedence(chunks, srcEntry.GetChunks())
 	entryChunks := s3a.manifestizeChunks(string(dstPath), bucket, 0, chunks)
@@ -614,6 +617,18 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 func (s3a *S3ApiServer) removeRenamedSource(bucket, srcObject string, stored *filer_pb.Entry) error {
 	ctx := context.Background()
 	dir, name := util.FullPath(s3a.toFilerPath(bucket, srcObject)).DirAndName()
+	// The object of a folder stays on the remote, which may not have the new one. One
+	// written since the last upload has no remote entry.
+	keptOnRemote := ""
+	if stored.IsDirectory {
+		if keptOnRemote = stored.GetRemoteEntry().GetStorageName(); keptOnRemote == "" {
+			_, mounted, err := s3a.findMountedRemoteMapping(ctx, dir)
+			if err != nil && !errors.Is(err, filer.ErrNotMounted) && !errors.Is(err, filer_pb.ErrNotFound) {
+				return err
+			}
+			keptOnRemote = mounted.GetName()
+		}
+	}
 	remove := func(owner pb.ServerAddress) (missing bool, err error) {
 		routeKey := ""
 		if owner != "" {
@@ -621,7 +636,7 @@ func (s3a *S3ApiServer) removeRenamedSource(bucket, srcObject string, stored *fi
 		}
 		var changed bool
 		err = s3a.withWriteOwnerFilerClient(owner, func(client filer_pb.SeaweedFilerClient) error {
-			removeErr := s3a.removeDirectoryMarker(ctx, client, routeKey, dir, name, stored, nil)
+			removeErr := s3a.removeDirectoryMarker(ctx, client, routeKey, dir, name, stored, nil, keptOnRemote)
 			if changed = errors.Is(removeErr, errDirectoryMarkerChanged); !changed {
 				return removeErr
 			}

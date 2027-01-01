@@ -182,3 +182,20 @@ func TestS3BackendStorageConcurrencyConfigRoundTrip(t *testing.T) {
 		t.Fatalf("ToProperties: %v", props)
 	}
 }
+
+func TestUploadPartSizeIsWithinTheLimitsOfS3(t *testing.T) {
+	for fileSize, want := range map[int64]int64{
+		0:               64 << 20,
+		64_000 << 20:    64 << 20,
+		64_000<<20 + 1:  256 << 20,
+		1 << 40:         4 << 30,
+		4000 << 30:      4 << 30,
+		4000<<30 + 1:    4 << 30,
+		8<<40 + 512<<20: 4 << 30, // a volume with 5-byte offsets
+	} {
+		got := uploadPartSize(fileSize)
+		if got != want || got > 5<<30 || got*10000 < fileSize {
+			t.Errorf("%d bytes are uploaded in parts of %d, want %d", fileSize, got, want)
+		}
+	}
+}

@@ -39,6 +39,7 @@ var catalogKeyNames = map[string]bool{
 // entryWriteCalls are the filer calls that store an entry's attributes.
 var entryWriteCalls = map[string]bool{
 	"UpdateEntry":              true,
+	"MutateEntry":              true,
 	"CreateEntry":              true,
 	"CreateEntryWithResponse":  true,
 	"ObjectTransaction":        true,
@@ -50,7 +51,6 @@ var entryWriteCalls = map[string]bool{
 // attribute and write an entry: writers of table bucket entries, which carry
 // no table lock.
 var allowedCatalogWriters = map[string]string{
-	"weed/s3api/s3vectors/handlers.go:Server.mutateVectorPolicy":             "writes the table bucket entry",
 	"weed/admin/dash/s3tables_management.go:AdminServer.SetTableBucketOwner": "writes the table bucket entry",
 }
 

@@ -71,6 +71,9 @@ func requestSession(t *testing.T, h *STSHandlers, caller STSCredentials, form ur
 	req, err := newTestRequest(http.MethodPost, "http://sts.seaweedfs.test/", int64(len(body)), strings.NewReader(body))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if caller.SessionToken != "" {
+		req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
+	}
 	require.NoError(t, signRequestV4(req, caller.AccessKeyId, caller.SecretAccessKey))
 
 	rec := httptest.NewRecorder()
@@ -79,10 +82,14 @@ func requestSession(t *testing.T, h *STSHandlers, caller STSCredentials, form ur
 	var resp struct {
 		Federated *STSCredentials `xml:"GetFederationTokenResult>Credentials"`
 		Assumed   *STSCredentials `xml:"AssumeRoleResult>Credentials"`
+		LDAP      *STSCredentials `xml:"AssumeRoleWithLDAPIdentityResult>Credentials"`
 	}
 	require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
 	if resp.Federated != nil {
 		return *resp.Federated
+	}
+	if resp.LDAP != nil {
+		return *resp.LDAP
 	}
 	require.NotNil(t, resp.Assumed)
 	return *resp.Assumed

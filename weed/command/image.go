@@ -20,7 +20,8 @@ Source access is checked before every cache read. Processed images remain in a
 bounded memory cache and are never written to S3 or the Filer.
 Encoding runs in a separate imgproxy service; configure its pixel, file size,
 and process resource limits. This public endpoint does not accept S3 signatures
-or read private objects.`,
+or read private objects. For policies with aws:SourceIp, list this server in
+[s3.trusted_proxies] of the S3 servers.`,
 }
 
 var imageOptions struct {
