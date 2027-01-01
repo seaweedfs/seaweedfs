@@ -9136,10 +9136,10 @@ pub(crate) mod tests {
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             addr.to_string()
         }
-        let down = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap().to_string()
-        };
+        // bound but not listening: refuses connections, and no other server gets the port
+        let down_socket = tokio::net::TcpSocket::new_v4().unwrap();
+        down_socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let down = down_socket.local_addr().unwrap().to_string();
         // a server without volume 3
         let moved = serve(super::super::volume_server::build_public_router(
             streaming_test_state(),
