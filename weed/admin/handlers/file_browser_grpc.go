@@ -39,12 +39,9 @@ func (h *FileBrowserHandlers) fetchFileContentGrpc(ctx context.Context, filePath
 		return nil, false, err
 	}
 
-	entry, err := h.lookupEntry(ctx, cleanFilePath)
+	entry, _, err := h.lookupFileToRead(ctx, cleanFilePath, maxViewFileSize)
 	if err != nil {
 		return nil, false, err
-	}
-	if entry.IsDirectory {
-		return nil, false, fmt.Errorf("path is a directory")
 	}
 
 	return h.adminServer.ReadEntryContent(ctx, entry, maxBytes)
@@ -60,15 +57,10 @@ func (h *FileBrowserHandlers) downloadFileGrpc(ctx context.Context, filePath str
 		return err
 	}
 
-	entry, err := h.lookupEntry(ctx, cleanFilePath)
+	entry, size, err := h.lookupFileToRead(ctx, cleanFilePath, 0)
 	if err != nil {
 		return err
 	}
-	if entry.IsDirectory {
-		return fmt.Errorf("path is a directory")
-	}
-
-	size := int64(filer.FileSize(entry))
 
 	fileName := path.Base(cleanFilePath)
 
@@ -263,19 +255,28 @@ func (h *FileBrowserHandlers) lookupEntry(ctx context.Context, cleanFilePath str
 	return entry, err
 }
 
-func (h *FileBrowserHandlers) streamEntryContent(ctx context.Context, entry *filer_pb.Entry, size int64, w io.Writer) error {
-	if size == 0 {
-		// Inline content (small files stored directly on the entry) skip the
-		// chunk pipeline entirely.
-		if len(entry.Content) > 0 {
-			_, err := w.Write(entry.Content)
-			return err
-		}
-		return nil
+// lookupFileToRead looks up a file, caches it first if its data is only in a
+// mounted remote and not above maxCacheSize, 0 for any size, and returns how
+// much to read of it.
+func (h *FileBrowserHandlers) lookupFileToRead(ctx context.Context, cleanFilePath string, maxCacheSize int64) (entry *filer_pb.Entry, size int64, err error) {
+	entry, err = h.lookupEntry(ctx, cleanFilePath)
+	if err != nil {
+		return nil, 0, err
 	}
-	if len(entry.Content) > 0 && len(entry.GetChunks()) == 0 {
-		_, err := w.Write(entry.Content)
-		return err
+	if entry.IsDirectory {
+		return nil, 0, fmt.Errorf("path is a directory")
+	}
+	err = h.adminServer.WithFilerClient(func(client filer_pb.SeaweedFilerClient) (cacheErr error) {
+		entry, size, cacheErr = filer.CacheToRead(ctx, client, path.Dir(cleanFilePath), entry, maxCacheSize)
+		return cacheErr
+	})
+	return entry, size, err
+}
+
+func (h *FileBrowserHandlers) streamEntryContent(ctx context.Context, entry *filer_pb.Entry, size int64, w io.Writer) error {
+	// inline content, with zeros past its end if the file was grown
+	if size == int64(len(entry.Content)) || entry.IsInlineFile() {
+		return filer.WriteInlineContent(w, entry.Content, 0, size)
 	}
 
 	streamFn, err := filer.PrepareStreamContentWithThrottler(
