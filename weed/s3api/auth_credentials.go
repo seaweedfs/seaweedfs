@@ -136,7 +136,7 @@ type IdentityAccessManagement struct {
 	iamConfigPolicies map[string]*iam_pb.Policy
 
 	// shadowedPolicyNames are the stored policies reported as unused, because a
-	// config file has their name. Guarded by reloadMu.
+	// config file has their name
 	shadowedPolicyNames map[string]bool
 
 	// reloadCh coalesces failed-reload retries handled by reloadRetryLoop
@@ -2898,7 +2898,9 @@ func (iam *IdentityAccessManagement) LoadS3ApiConfigurationFromCredentialManager
 		glog.Errorf("Failed to hydrate runtime IAM policies: %v", err)
 		return err
 	}
-	iam.reportShadowedPolicies(s3ApiConfiguration.Policies)
+	iam.m.Lock()
+	iam.reportShadowedPoliciesLocked(s3ApiConfiguration.Policies)
+	iam.m.Unlock()
 
 	// Install the loaded config into iam.policies first, then resync the advanced
 	// IAM manager from that committed map. Syncing before the load would leave a
@@ -2948,7 +2950,12 @@ func (iam *IdentityAccessManagement) SetIAMIntegration(integration *S3IAMIntegra
 	iam.m.Lock()
 	iam.iamIntegration = integration
 	if integration != nil && integration.iamManager != nil {
+		// The store may have been loaded before the -iam.config policies are known.
+		stored := slices.DeleteFunc(iam.collectPoliciesLocked(), func(policy *iam_pb.Policy) bool {
+			return iam.staticPolicies[policy.Name] != nil
+		})
 		iam.setStaticPoliciesLocked(iam.filePolicies, integration.iamManager.StaticPolicies())
+		iam.reportShadowedPoliciesLocked(stored)
 		iam.rebuildIAMPolicyEngineLocked()
 		iam.recheckAdminActionsLocked()
 	}
@@ -3807,11 +3814,11 @@ func (iam *IdentityAccessManagement) setStaticPoliciesLocked(filePolicies, iamCo
 	}
 }
 
-// reportShadowedPolicies warns once about each stored policy that a config file's
-// policy of the same name replaces.
-func (iam *IdentityAccessManagement) reportShadowedPolicies(stored []*iam_pb.Policy) {
+// reportShadowedPoliciesLocked warns once about each stored policy that a config
+// file's policy of the same name replaces. Must be called with iam.m held.
+func (iam *IdentityAccessManagement) reportShadowedPoliciesLocked(stored []*iam_pb.Policy) {
 	for _, policy := range stored {
-		if !iam.isStaticPolicy(policy.Name) || iam.shadowedPolicyNames[policy.Name] {
+		if iam.staticPolicies[policy.Name] == nil || iam.shadowedPolicyNames[policy.Name] {
 			continue
 		}
 		if iam.shadowedPolicyNames == nil {

@@ -194,3 +194,21 @@ func TestReloadedConfigKeepsIamConfigPolicies(t *testing.T) {
 	s.requireReads(true, false, "removed from -config")
 	requireIamErrorCode(t, s.create("file-policy"), iam.ErrCodeEntityAlreadyExistsException)
 }
+
+// A stored policy that gives way to a config file is reported, whether the store
+// was loaded before or after the policies of -iam.config were known.
+func TestStoredPolicyWithConfigFileNameIsReported(t *testing.T) {
+	s := newConfigPolicyTest(t, `{`+configIdentities+`}`, `{`+configSTS+`}`)
+	s.store(readPicsDocument)
+	require.Empty(t, s.iam.shadowedPolicyNames)
+
+	mgr, err := loadIAMManagerFromConfig(writeTempIamConfig(t, `{`+configSTS+`,`+configPolicies+`}`), func() string { return "" }, func() string { return "" })
+	require.NoError(t, err)
+	s.iam.SetIAMIntegration(NewS3IAMIntegration(mgr, ""))
+	require.Equal(t, map[string]bool{"file-policy": true}, s.iam.shadowedPolicyNames)
+
+	s = newConfigPolicyTest(t, `{`+configIdentities+`}`, `{`+configSTS+`,`+configPolicies+`}`)
+	require.Empty(t, s.iam.shadowedPolicyNames)
+	s.store(readPicsDocument)
+	require.Equal(t, map[string]bool{"file-policy": true}, s.iam.shadowedPolicyNames)
+}
