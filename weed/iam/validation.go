@@ -3,12 +3,26 @@ package iam
 import (
 	"crypto/fips140"
 	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 )
 
+// TemporaryAccessKeyIdPrefix starts the access key ids of sessions, as in AWS.
+const TemporaryAccessKeyIdPrefix = "ASIA"
+
+// IsTemporaryAccessKeyId reports whether an access key id has the form of a session's: the
+// prefix and 8 bytes in lower-case hex.
+func IsTemporaryAccessKeyId(accessKeyId string) bool {
+	suffix, ok := strings.CutPrefix(accessKeyId, TemporaryAccessKeyIdPrefix)
+	return ok && len(suffix) == 16 && strings.Trim(suffix, "0123456789abcdef") == ""
+}
+
 // ValidateCallerSuppliedAccessKeyId checks that a caller-supplied AccessKeyId
-// is 4 to 128 ASCII alphanumeric characters. Returns nil if valid.
+// is 4 to 128 ASCII alphanumeric characters, and not one that a session could
+// have. Returns nil if valid.
 //
 // The alphanumeric restriction avoids characters that would break SigV4
 // canonicalization (e.g. '/' and '=' appear as delimiters in Credential
@@ -21,6 +35,9 @@ func ValidateCallerSuppliedAccessKeyId(accessKeyId string) error {
 		if !((r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) {
 			return fmt.Errorf("AccessKeyId must be 4 to 128 alphanumeric characters")
 		}
+	}
+	if IsTemporaryAccessKeyId(accessKeyId) {
+		return fmt.Errorf("AccessKeyId has the form of a session's temporary access key")
 	}
 	return nil
 }
@@ -36,8 +53,14 @@ var fips140Enforced = fips140.Enforced
 
 // ValidateCallerSuppliedSecretAccessKey checks that a caller-supplied
 // SecretAccessKey is 8 to 128 characters, or 10 to 128 under
-// GODEBUG=fips140=only. Returns nil if valid.
+// GODEBUG=fips140=only, and has no control characters, U+FFFE or U+FFFF, which
+// the XML of a response cannot return as they are. Returns nil if valid.
 func ValidateCallerSuppliedSecretAccessKey(secretAccessKey string) error {
+	if !utf8.ValidString(secretAccessKey) || strings.ContainsFunc(secretAccessKey, func(r rune) bool {
+		return unicode.IsControl(r) || r == '\uFFFE' || r == '\uFFFF'
+	}) {
+		return fmt.Errorf("SecretAccessKey must be UTF-8 without control characters, U+FFFE and U+FFFF")
+	}
 	if fips140Enforced() {
 		if len(secretAccessKey) < Fips140MinSecretAccessKeyLength || len(secretAccessKey) > 128 {
 			return fmt.Errorf("SecretAccessKey must be between %d and 128 characters under GODEBUG=fips140=only", Fips140MinSecretAccessKeyLength)

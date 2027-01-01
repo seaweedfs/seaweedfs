@@ -32,7 +32,7 @@ func (f *ProviderFactory) CreateProvider(config *ProviderConfig) (providers.Iden
 	}
 
 	if !config.Enabled {
-		glog.V(2).Infof("Provider %s is disabled, skipping", config.Name)
+		glog.V(0).Infof("Identity provider %s is not enabled", config.Name)
 		return nil, nil
 	}
 
@@ -232,7 +232,7 @@ func (f *ProviderFactory) LoadProvidersFromConfig(configs []*ProviderConfig) (ma
 			config.Name, config.Type, config.Enabled)
 
 		if !config.Enabled {
-			glog.V(2).Infof("Provider %s is disabled, skipping", config.Name)
+			glog.V(0).Infof("Identity provider %s is not enabled", config.Name)
 			continue
 		}
 

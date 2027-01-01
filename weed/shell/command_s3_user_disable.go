@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 )
 
@@ -47,27 +48,13 @@ func (c *commandS3UserDisable) Do(args []string, commandEnv *CommandEnv, writer 
 	}
 
 	err := commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
-		resp, err := client.GetUser(ctx, &iam_pb.GetUserRequest{Username: *name})
-		if err != nil {
-			return fmt.Errorf("get user %q: %w", *name, err)
-		}
-		if resp.Identity == nil {
-			return fmt.Errorf("user %q returned empty identity", *name)
-		}
-
-		if resp.Identity.Disabled {
+		return credential.ChangeUserOfFiler(ctx, client, *name, func(identity *iam_pb.Identity) error {
+			identity.Disabled = true
 			return nil
-		}
-
-		resp.Identity.Disabled = true
-		_, err = client.UpdateUser(ctx, &iam_pb.UpdateUserRequest{
-			Username: *name,
-			Identity: resp.Identity,
 		})
-		return err
 	})
 	if err != nil {
-		return err
+		return fmt.Errorf("disable user %q: %w", *name, err)
 	}
 
 	return json.NewEncoder(writer).Encode(map[string]string{"name": *name, "status": "disabled"})

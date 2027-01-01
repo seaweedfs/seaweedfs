@@ -2,6 +2,7 @@ package app
 
 import (
     "fmt"
+    "net/url"
     "strings"
     "github.com/seaweedfs/seaweedfs/weed/admin/dash"
 )
@@ -345,7 +346,7 @@ templ ClusterVolumes(data dash.ClusterVolumesData) {
                                                         <span class="badge bg-secondary">default</span>
                                                     </a>
                                                 } else {
-                                                    <a href={ dash.PUrl(ctx, fmt.Sprintf("/storage/volumes?collection=%s", volume.Collection)) } class="text-decoration-none">
+                                                    <a href={ dash.PUrl(ctx, fmt.Sprintf("/storage/volumes?collection=%s", url.QueryEscape(volume.Collection))) } class="text-decoration-none">
                                                         <span class="badge bg-secondary">{volume.Collection}</span>
                                                     </a>
                                                 }

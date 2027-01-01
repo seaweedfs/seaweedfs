@@ -5,6 +5,7 @@ import (
 	"crypto/fips140"
 	"crypto/md5"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"hash"
 	"hash/crc32"
@@ -90,7 +91,7 @@ func ParseUpload(r *http.Request, sizeLimit int64, bytesBuffer *bytes.Buffer) (p
 	pu = &ParsedUpload{bytesBuffer: bytesBuffer}
 	pu.PairMap = make(map[string]string)
 	for k, v := range r.Header {
-		if len(v) > 0 && strings.HasPrefix(k, PairNamePrefix) {
+		if len(v) > 0 && strings.HasPrefix(k, PairNamePrefix) && !IsFramingPair(k[len(PairNamePrefix):]) {
 			pu.PairMap[k] = v[0]
 		}
 	}
@@ -118,7 +119,9 @@ func ParseUpload(r *http.Request, sizeLimit int64, bytesBuffer *bytes.Buffer) (p
 	} else if expectedMd5 != "" && !fips140.Enforced() {
 		digest = md5.New()
 	}
-	pu.OriginalDataSize = digestUpload(pu.Data, pu.IsGzipped, digest)
+	if pu.OriginalDataSize, e = digestUpload(pu.Data, pu.IsGzipped, sizeLimit, digest); e != nil {
+		return
+	}
 
 	// println("received data", len(pu.Data), "isGzipped", pu.IsGzipped, "mime", pu.MimeType, "name", pu.FileName)
 	if !pu.IsGzipped && r.FormValue("type") != "replicate" {
@@ -163,22 +166,27 @@ func ParseUpload(r *http.Request, sizeLimit int64, bytesBuffer *bytes.Buffer) (p
 
 // digestUpload returns the size of an upload's uncompressed bytes and feeds
 // them to digest, if any, without holding them: a small gzipped body can
-// expand to any size. Data that is not valid gzip counts as it is.
-func digestUpload(data []byte, isGzipped bool, digest hash.Hash) int {
+// expand to any size, and is refused past sizeLimit. Data that is not valid
+// gzip counts as it is.
+func digestUpload(data []byte, isGzipped bool, sizeLimit int64, digest hash.Hash) (int, error) {
 	var w io.Writer = io.Discard
 	if digest != nil {
 		w = digest
 	}
 	if isGzipped {
-		if n, err := util.GunzipStream(w, bytes.NewReader(data)); err == nil {
-			return int(n)
+		n, err := util.GunzipStream(w, bytes.NewReader(data), sizeLimit)
+		if err == nil {
+			return int(n), nil
+		}
+		if errors.Is(err, util.ErrOverSizeLimit) {
+			return 0, fmt.Errorf("file over the limited %d bytes", sizeLimit)
 		}
 		if digest != nil {
 			digest.Reset()
 		}
 	}
 	w.Write(data)
-	return len(data)
+	return len(data), nil
 }
 
 func parseUpload(r *http.Request, sizeLimit int64, pu *ParsedUpload) (e error) {

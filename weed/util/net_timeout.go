@@ -51,6 +51,28 @@ func (l *Listener) Accept() (net.Conn, error) {
 	return tc, nil
 }
 
+// AcceptEach passes every connection to handle until the listener is closed. It
+// waits and goes on after any other error, as net/http does: they pass, like a
+// lack of file descriptors.
+func AcceptEach(l net.Listener, handle func(net.Conn)) error {
+	var wait time.Duration
+	for {
+		conn, err := l.Accept()
+		if err == nil {
+			wait = 0
+			handle(conn)
+			continue
+		}
+		if errors.Is(err, net.ErrClosed) {
+			return err
+		}
+		wait = min(max(2*wait, 5*time.Millisecond), time.Second)
+		// not as an error: glog could need a descriptor for the file of that level
+		glog.V(0).Infof("accept on %s: %v; next try in %v", l.Addr(), err, wait)
+		time.Sleep(wait)
+	}
+}
+
 // Conn wraps a net.Conn and implements a "no activity timeout".
 // Any activity (read or write) resets the deadline, so the connection
 // only times out when there's no activity in either direction.
@@ -289,8 +311,10 @@ func PauseIdleTimeoutWhileHandling(h http.Handler) http.Handler {
 				}
 			}(r)
 			r = withBody
-			if r.ProtoMajor == 2 && r.ContentLength == 0 {
-				// An HTTP/2 request has a Body even without one.
+			if r.ProtoMajor == 2 && r.ContentLength == 0 && len(r.Trailer) == 0 {
+				// An HTTP/2 request has a Body even without one. The read
+				// that ends it also fills in the declared trailers, which
+				// the handler must not see change, so it is left to the handler.
 				body.peekEnd()
 			}
 		}
@@ -342,8 +366,8 @@ type pauseAtBodyEnd struct {
 }
 
 // peekEnd reads one byte ahead in the background, for an HTTP/2 request that
-// declared no body: it gets io.EOF, and begins the pause, once the client has
-// ended the stream. A stream left open stays under the timeout.
+// declared no body and no trailers: it gets io.EOF, and begins the pause, once
+// the client has ended the stream. A stream left open stays under the timeout.
 func (b *pauseAtBodyEnd) peekEnd() {
 	b.peeked = make(chan struct{})
 	go func() {

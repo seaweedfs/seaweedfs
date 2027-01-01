@@ -23,7 +23,7 @@ templ S3ObjectInspector(data dash.S3ObjectInspectorData) {
 			</nav>
 		</div>
 	</div>
-	<form class="row g-2 mb-4" method="get" action={ dash.PUrl(ctx, fmt.Sprintf("/object-store/buckets/%s/inspect", data.Bucket)) }>
+	<form class="row g-2 mb-4" method="get" action={ dash.PUrl(ctx, fmt.Sprintf("/object-store/buckets/%s/inspect", url.PathEscape(data.Bucket))) }>
 		<div class="col-md-8">
 			<input type="text" class="form-control" name="key" placeholder="object key, e.g. backups/2026/db.tar" value={ data.Key } required/>
 		</div>
@@ -32,7 +32,7 @@ templ S3ObjectInspector(data dash.S3ObjectInspectorData) {
 		</div>
 		if data.Key != "" {
 			<div class="col-md-2">
-				<a class="btn btn-outline-secondary w-100" href={ dash.PUrl(ctx, fmt.Sprintf("/api/s3/buckets/%s/objects/inspect?key=%s", data.Bucket, url.QueryEscape(data.Key))) }><i class="bi bi-filetype-json me-1"></i>JSON</a>
+				<a class="btn btn-outline-secondary w-100" href={ dash.PUrl(ctx, fmt.Sprintf("/api/s3/buckets/%s/objects/inspect?key=%s", url.PathEscape(data.Bucket), url.QueryEscape(data.Key))) }><i class="bi bi-filetype-json me-1"></i>JSON</a>
 			</div>
 		}
 	</form>
@@ -205,7 +205,7 @@ func s3ObjectVolumeLink(vol dash.S3ObjectVolumeHealth) string {
 	case vol.Kind == "ec":
 		return fmt.Sprintf("/storage/ec-volumes/%d", vol.VolumeId)
 	case vol.Kind == "replicated" && len(vol.Servers) > 0:
-		return fmt.Sprintf("/storage/volumes/%d/%s", vol.VolumeId, vol.Servers[0])
+		return fmt.Sprintf("/storage/volumes/%d/%s", vol.VolumeId, url.PathEscape(vol.Servers[0]))
 	}
 	return ""
 }

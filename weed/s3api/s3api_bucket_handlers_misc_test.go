@@ -185,6 +185,19 @@ func TestPutBucketKeepsTheObjectOwnership(t *testing.T) {
 	}
 }
 
+// Object Lock that is asked for in the query without a presigned signature is not left out.
+func TestPutBucketObjectLockInTheQuery(t *testing.T) {
+	f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+	s3a := newPutTestServer(t, startFakeFiler(t, f))
+	s3a.iam = &IdentityAccessManagement{}
+	s3a.bucketRegistry = NewBucketRegistry(s3a)
+	w := httptest.NewRecorder()
+	s3a.PutBucketHandler(w, newBucketRequest(http.MethodPut, "locked", "x-amz-bucket-object-lock-enabled=true", ""))
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body)
+	require.Contains(t, w.Body.String(), "InvalidRequest")
+	require.Empty(t, f.entries)
+}
+
 // The ownership header needs s3:PutBucketOwnershipControls besides
 // s3:CreateBucket, as PUT ?ownershipControls does.
 func TestPutBucketObjectOwnershipNeedsItsPermission(t *testing.T) {
@@ -288,6 +301,38 @@ func TestPutBucketSettingsNeedTheirPermissions(t *testing.T) {
 			for name, value := range tc.headers {
 				r.Header.Set(name, value)
 			}
+			require.Equal(t, s3err.ErrNone, s3a.iam.authorizeRequest(r, identity, s3_constants.ACTION_ADMIN))
+			w := httptest.NewRecorder()
+			s3a.PutBucketHandler(w, r.WithContext(recordIdentityInContext(r, identity)))
+			require.Equal(t, tc.status, w.Code, "%s", w.Body)
+			require.Equal(t, tc.status == http.StatusOK, f.entries["/buckets/"+bucket] != nil)
+		})
+	}
+}
+
+// Policies decide on every x-amz-acl header and the bucket gets one ACL, so CreateBucket
+// refuses a second header as the other operations do.
+func TestPutBucketRefusesTwoCannedACLs(t *testing.T) {
+	const bucket = "app-uploads"
+	for _, tc := range []struct {
+		acls   []string
+		status int
+	}{
+		{[]string{"private"}, http.StatusOK},
+		{[]string{"public-read", "private"}, http.StatusBadRequest},
+		{[]string{"private", "public-read"}, http.StatusBadRequest},
+		{[]string{"", "private"}, http.StatusBadRequest},
+	} {
+		t.Run(strings.Join(tc.acls, ","), func(t *testing.T) {
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			s3a.iam = &IdentityAccessManagement{isAuthEnabled: true, accounts: map[string]*Account{AccountAdmin.Id: &AccountAdmin}}
+			s3a.bucketRegistry = NewBucketRegistry(s3a)
+			require.NoError(t, s3a.iam.PutPolicy("app-policy", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:CreateBucket","s3:PutBucketAcl"],
+				"Resource":"arn:aws:s3:::app-*","Condition":{"StringEquals":{"s3:x-amz-acl":"private"}}}]}`))
+			identity := &Identity{Name: "app", Account: &AccountAdmin, PolicyNames: []string{"app-policy"}}
+			r := newBucketRequest(http.MethodPut, bucket, "", "")
+			r.Header[s3_constants.AmzCannedAcl] = tc.acls
 			require.Equal(t, s3err.ErrNone, s3a.iam.authorizeRequest(r, identity, s3_constants.ACTION_ADMIN))
 			w := httptest.NewRecorder()
 			s3a.PutBucketHandler(w, r.WithContext(recordIdentityInContext(r, identity)))

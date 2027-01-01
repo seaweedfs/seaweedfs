@@ -43,9 +43,11 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	weed_iam "github.com/seaweedfs/seaweedfs/weed/iam"
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
@@ -58,7 +60,15 @@ func (iam *IdentityAccessManagement) reqSignatureV4Verify(r *http.Request) (*Ide
 	if errCode != s3err.ErrNone {
 		return identity, errCode
 	}
-	return identity, bindSignedPayload(r, authInfo.HashedPayload)
+	hashedPayload := authInfo.HashedPayload
+	if hashedPayload == unsignedPayload && authInfo.signsHeader("X-Amz-Content-Sha256") {
+		// A presigned URL can have the hash in a header only.
+		hashedPayload = payloadHashHeader(r)
+	}
+	if signedHash, _ := decodeContentSha256(hashedPayload); signedHash == nil {
+		s3_constants.RecordUnsignedBody(r.Context())
+	}
+	return identity, bindSignedPayload(r, hashedPayload)
 }
 
 // Constants specific to this file
@@ -264,6 +274,13 @@ type v4AuthInfo struct {
 	IsPresigned   bool
 }
 
+// signsHeader reports whether SignedHeaders has the header of that canonical name.
+func (a *v4AuthInfo) signsHeader(canonicalName string) bool {
+	return slices.ContainsFunc(a.SignedHeaders, func(name string) bool {
+		return http.CanonicalHeaderKey(name) == canonicalName
+	})
+}
+
 // verifyV4Signature is the single entry point for verifying any AWS Signature V4 request.
 // It handles standard requests, presigned URLs, and the seed signature for streaming uploads.
 func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCheckPermissions bool) (identity *Identity, credential *Credential, calculatedSignature string, authInfo *v4AuthInfo, errCode s3err.ErrorCode) {
@@ -272,20 +289,27 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 	if errCode != s3err.ErrNone {
 		return nil, nil, "", nil, errCode
 	}
+	if bucket, _ := s3_constants.GetBucketAndObject(r); bucket != "" {
+		if errCode = checkSigningService(authInfo.Service, authInfo.IsPresigned); errCode != s3err.ErrNone {
+			return nil, nil, "", nil, errCode
+		}
+	}
 	if errCode = iam.checkSigningRegion(authInfo.Region, authInfo.Service, authInfo.IsPresigned); errCode != s3err.ErrNone {
 		return nil, nil, "", nil, errCode
 	}
 
 	var cred *Credential
 
-	// 2. Resolve the credential. A configured access key wins over a session
-	// token: credential vendors like Unity Catalog emit a token with static
+	// 2. Resolve the credential. An access key id is the session's when its token says
+	// so, also if a configured key has the same id. Any other token is ignored for a
+	// configured key: credential vendors like Unity Catalog emit one with static
 	// credentials too, and it adds nothing the signature does not prove.
-	// STS-issued access keys are never registered in the static map, so they
-	// still land on session-token validation.
 	sessionToken := extractSessionToken(r)
 	var found bool
-	identity, cred, found = iam.lookupByAccessKey(authInfo.AccessKey)
+	identity, cred, found, errCode = iam.lookupSessionOrStoredKey(r, sessionToken, authInfo.AccessKey)
+	if errCode != s3err.ErrNone {
+		return nil, nil, "", nil, errCode
+	}
 	switch {
 	case found:
 		// Check service account expiration
@@ -298,11 +322,7 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 			*r = *r.WithContext(s3_constants.IgnoreSessionTokenInContext(r.Context()))
 		}
 	case sessionToken != "":
-		// Validate STS session token
-		identity, cred, errCode = iam.validateSTSSessionToken(r, sessionToken, authInfo.AccessKey)
-		if errCode != s3err.ErrNone {
-			return nil, nil, "", nil, errCode
-		}
+		// The session's.
 	default:
 		// Log detailed error information for InvalidAccessKeyId (avoid slice allocation for performance)
 		iam.m.RLock()
@@ -349,10 +369,22 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 		return nil, nil, "", nil, errCode
 	}
 
+	// 5b. Clients send this one to every catalog, so it is ignored unless signed, not refused.
+	if _, sent := r.Header[s3_constants.IcebergAccessDelegation]; sent && !authInfo.signsHeader(s3_constants.IcebergAccessDelegation) {
+		glog.V(2).Infof("%s %s: ignore %s, which is not in SignedHeaders", r.Method, r.URL.Path, s3_constants.IcebergAccessDelegation)
+		r.Header.Del(s3_constants.IcebergAccessDelegation)
+	}
+
 	// 6. Get the query string for the canonical request
 	queryStr := getCanonicalQueryString(r, authInfo.IsPresigned)
 
 	if errCode = refuseFips140ShortSecret(r.Context(), s3err.RemoteIP(r), identity, cred); errCode != s3err.ErrNone {
+		return nil, nil, "", nil, errCode
+	}
+
+	// The body comes after all that the headers alone can refuse, such as an
+	// unknown access key.
+	if errCode = hashUndeclaredPayload(r, authInfo); errCode != s3err.ErrNone {
 		return nil, nil, "", nil, errCode
 	}
 
@@ -390,11 +422,15 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 	if trustedPeer {
 		forwardedPrefix = r.Header.Get("X-Forwarded-Prefix")
 	}
-	// 9. Candidate paths: the escaped path as sent, then the decoded path that
-	// an S3 client encodes once when signing; each with the forwarded prefix first.
+	// 9. Candidate paths: the decoded path that an S3 client encodes once when
+	// signing, and the escaped path that clients of other services encode again;
+	// each with the forwarded prefix first.
 	signaturePaths := []string{pathForSignature}
 	if decodedPath, decodeErr := url.PathUnescape(pathForSignature); decodeErr == nil && decodedPath != pathForSignature {
-		signaturePaths = append(signaturePaths, decodedPath)
+		signaturePaths = []string{decodedPath}
+		if mayEncodePathTwice(r, authInfo, pathForSignature) {
+			signaturePaths = append(signaturePaths, pathForSignature)
+		}
 	}
 	if forwardedPrefix != "" {
 		prefixedPaths := make([]string, 0, 2*len(signaturePaths))
@@ -442,6 +478,30 @@ hostCandidates:
 	return nil, nil, "", nil, errCode
 }
 
+// mayEncodePathTwice reports whether the signer may have encoded the escaped path
+// again. On an object that would be the signature of another key, the one with
+// literal percent signs: %2541 is how a client signs the key %41.
+func mayEncodePathTwice(r *http.Request, authInfo *v4AuthInfo, escapedPath string) bool {
+	if bucket, _ := s3_constants.GetBucketAndObject(r); bucket != "" {
+		return false
+	}
+	if authInfo.Service != "s3" {
+		return true
+	}
+	// Catalog clients sign for s3 too. They escape the separator of a namespace, for
+	// one, but nothing that a route or a name is made of.
+	if authInfo.IsPresigned || !strings.HasPrefix(escapedPath, "/v1/") {
+		return false
+	}
+	for _, escaped := range strings.Split(escapedPath, "%")[1:] {
+		c, err := strconv.ParseUint(escaped[:2], 16, 8)
+		if err != nil || c != '.' && c != '~' && isPathUnreservedChar(rune(c)) {
+			return false
+		}
+	}
+	return true
+}
+
 func replaceSignedHostHeader(headers http.Header, host string) bool {
 	replaced := false
 	for name := range headers {
@@ -451,6 +511,21 @@ func replaceSignedHostHeader(headers http.Header, host string) bool {
 		}
 	}
 	return replaced
+}
+
+// lookupSessionOrStoredKey finds the credential of accessKey: the temporary one that
+// sessionToken carries, or else the configured one, for which stored is true. Without
+// either, the error is that of the token, or none if there is no token.
+func (iam *IdentityAccessManagement) lookupSessionOrStoredKey(r *http.Request, sessionToken, accessKey string) (identity *Identity, cred *Credential, stored bool, errCode s3err.ErrorCode) {
+	if sessionToken != "" {
+		if identity, cred, errCode = iam.validateSTSSessionToken(r, sessionToken, accessKey); errCode == s3err.ErrNone {
+			return identity, cred, false, s3err.ErrNone
+		}
+	}
+	if identity, cred, stored = iam.lookupByAccessKey(accessKey); stored {
+		errCode = s3err.ErrNone
+	}
+	return identity, cred, stored, errCode
 }
 
 // validateSTSSessionToken validates an STS session token and extracts temporary credentials
@@ -518,10 +593,41 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	// deactivating the key, or deleting or disabling its identity, ends the
 	// session at its next request instead of at its expiry. Sessions minted
 	// before the binding existed carry only the audit field and stay unbound.
+	// What a policy denies that identity is denied to the session, too.
+	var vendedTo *Identity
 	if sessionInfo.IdentityProvider == icebergVendedCredentialsProvider && sessionInfo.BoundAccessKeyId != "" {
 		if errCode := iam.sessionKeyLive(sessionInfo.ExternalUserId, sessionInfo.BoundAccessKeyId, sessionInfo.BoundAccessKeyFingerprint); errCode != s3err.ErrNone {
 			glog.V(2).Infof("vended STS session %s: identity %q or the access key it was vended for is gone, disabled or inactive",
 				sessionInfo.SessionId, sessionInfo.ExternalUserId)
+			return nil, nil, errCode
+		}
+		if vendedTo = iam.lookupByIdentityName(sessionInfo.ExternalUserId); vendedTo == nil {
+			return nil, nil, s3err.ErrInvalidAccessKeyID
+		}
+	}
+
+	// One that was vended for a client certificate or an anonymous request ends with
+	// that identity in the same way.
+	if sessionInfo.BoundIdentity != "" && !iam.unsignedIdentityLive(sessionInfo.BoundIdentity, sessionInfo.BoundCertificate) {
+		glog.V(2).Infof("vended STS session %s: identity %q or its certificate entry is gone or disabled", sessionInfo.SessionId, sessionInfo.BoundIdentity)
+		return nil, nil, s3err.ErrInvalidAccessKeyID
+	}
+
+	// It is bound to the table or view it was vended for as well, whose location
+	// can go to another one after a drop.
+	if sessionInfo.IdentityProvider == icebergVendedCredentialsProvider && sessionInfo.BoundResource != "" {
+		errCode := s3err.ErrAccessDenied
+		if iam.vendedRecordLive != nil {
+			errCode = iam.vendedRecordLive(ctx, sessionInfo.BoundResource)
+		}
+		if errCode != s3err.ErrNone {
+			glog.V(2).Infof("vended STS session %s: refused for the record %s", sessionInfo.SessionId, sessionInfo.BoundResource)
+			// Spark's DROP TABLE ... PURGE looks for the metadata file after
+			// the drop, and only a miss tells it that the files are gone.
+			if _, object := s3_constants.GetBucketAndObject(r); errCode == s3err.ErrAccessDenied && object != "" &&
+				(r.Method == http.MethodGet || r.Method == http.MethodHead) {
+				errCode = s3err.ErrNoSuchKey
+			}
 			return nil, nil, errCode
 		}
 	}
@@ -530,6 +636,7 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	// where others have a role. It has the rights the user has now, and ends
 	// with the user or the key it was requested with.
 	policyNames, userIsAdmin := sessionInfo.Policies, false
+	var sessionUser *Identity
 	owner := utils.ExtractUserNameFromPrincipal(sessionInfo.RoleArn)
 	if owner != "" {
 		user := iam.lookupByIdentityName(owner)
@@ -545,6 +652,7 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 			}
 		}
 		policyNames, userIsAdmin = iam.attachedPolicyNames(user), user.isAdmin()
+		sessionUser = user
 	}
 
 	// Validate required credential fields
@@ -585,12 +693,33 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 			claims["is_admin"] = true
 		}
 	}
-	if integration, ok := iam.iamIntegration.(*S3IAMIntegration); ok {
-		claims[s3_constants.SessionOwnersClaim] = integration.stsService.SessionOwners(sessionInfo)
+	if s3iam, ok := iam.iamIntegration.(*S3IAMIntegration); ok && s3iam.iamManager != nil {
+		names, owners, err := s3iam.iamManager.SessionPolicies(ctx, sessionInfo)
+		if errors.Is(err, integration.ErrSessionRoleGone) {
+			glog.V(2).Infof("STS session %s: %v", sessionInfo.SessionId, err)
+			return nil, nil, s3err.ErrAccessDenied
+		}
+		if err != nil {
+			glog.Errorf("STS session %s: %v", sessionInfo.SessionId, err)
+			return nil, nil, s3err.ErrInternalError
+		}
+		if owner == "" {
+			policyNames = names
+		}
+		claims[s3_constants.SessionOwnersClaim] = owners
 	}
 	// The session's user is the one it was issued to, never a claim the
-	// identity provider forwarded.
-	if sessionInfo.ExternalUserId != "" {
+	// identity provider forwarded. A name from a provider is not that of the
+	// local user who has it too.
+	if sessionInfo.ProviderIssuer != "" {
+		claims["iss"] = sessionInfo.ProviderIssuer
+	}
+	if sessionInfo.FromLDAP {
+		claims[policy_engine.LDAPUsernameKey] = sessionInfo.ExternalUserId
+	} else {
+		delete(claims, policy_engine.LDAPUsernameKey) // a session from before it was left out
+	}
+	if sessionInfo.ExternalUserId != "" && !sessionInfo.HasNameOfLocalUser {
 		claims["aws:username"] = sessionInfo.ExternalUserId
 	} else {
 		delete(claims, "aws:username")
@@ -599,6 +728,14 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 		claims["aws:userid"] = sessionInfo.ParentUser
 	} else {
 		delete(claims, "aws:userid")
+	}
+	// A federation token, or a session a user assumed for itself, has the user
+	// where others have a role. It has the tags the user has now.
+	// The ARN of a user without a name ends in :user/.
+	if userName := utils.ExtractUserNameFromPrincipal(sessionInfo.RoleArn); userName != "" || strings.HasSuffix(sessionInfo.RoleArn, ":user/") {
+		if user := iam.lookupByIdentityName(userName); user != nil {
+			maps.Copy(claims, principalTags(user.Claims))
+		}
 	}
 
 	// Key the principal on the OIDC subject so a session resolves to the same
@@ -615,6 +752,9 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 		PrincipalArn: sessionInfo.Principal,
 		PolicyNames:  policyNames, // Populate PolicyNames for IAM authorization
 		Claims:       claims,      // Populate Claims for policy variable substitution
+		sessionUser:  sessionUser,
+		sessionKey:   sessionInfo.BoundAccessKeyId,
+		vendedTo:     vendedTo,
 	}
 	// ParentUser is set only for OIDC-federated sessions (see
 	// AssumeRoleWithWebIdentity), so it gates the audit identity claim: without
@@ -640,7 +780,7 @@ func (iam *IdentityAccessManagement) sessionKeyLive(owner, accessKey, fingerprin
 	if owner == "" || accessKey == "" {
 		return s3err.ErrInvalidAccessKeyID
 	}
-	fingerprintKey := iam.stsSigningKey()
+	signingKey, previousKey := iam.stsSigningKeys()
 	iam.m.RLock()
 	defer iam.m.RUnlock()
 	identity, ok := iam.nameToIdentity[owner]
@@ -654,7 +794,10 @@ func (iam *IdentityAccessManagement) sessionKeyLive(owner, accessKey, fingerprin
 		if credential.Status == iamAccessKeyStatusInactive || credential.isCredentialExpired() {
 			return s3err.ErrInvalidAccessKeyID
 		}
-		if fingerprint != "" && s3_constants.StoredCredentialFingerprint(fingerprintKey, accessKey, credential.SecretKey) != fingerprint {
+		matches := func(key []byte) bool {
+			return s3_constants.StoredCredentialFingerprint(key, accessKey, credential.SecretKey) == fingerprint
+		}
+		if fingerprint != "" && !matches(signingKey) && !(len(previousKey) > 0 && matches(previousKey)) {
 			return s3err.ErrInvalidAccessKeyID
 		}
 		return s3err.ErrNone
@@ -676,6 +819,7 @@ func calculateAndVerifySignature(secretKey, method, urlPath, queryStr string, ex
 		stringToSign = getStringToSign(canonicalRequest, authInfo.Date, authInfo.Scope)
 		newSignature = getSignature(signingKey, stringToSign)
 		if compareSignatureV4(newSignature, authInfo.Signature) {
+			keepSignedValues(extractedSignedHeaders, trim)
 			return newSignature, s3err.ErrNone
 		}
 	}
@@ -733,22 +877,9 @@ func extractV4AuthInfoFromHeader(r *http.Request) (*v4AuthInfo, s3err.ErrorCode)
 		return nil, errCode
 	}
 
-	hashedPayload := getContentSha256Cksum(r)
-	if signV4Values.Credential.scope.service != "s3" && hashedPayload == emptySHA256 && r.Body != nil {
-		sizeLimit := s3_constants.GetRequestBodyLimitFromContext(r, iamRequestBodyLimit)
-		var hashErr error
-		hashedPayload, hashErr = streamHashRequestBody(r, sizeLimit)
-		if errors.Is(hashErr, errRequestBodyTooLarge) {
-			return nil, s3err.ErrEntityTooLarge
-		}
-		if hashErr != nil {
-			return nil, s3err.ErrInternalError
-		}
-	}
-
 	// Normalize payload hash to hex format for canonical request
 	// AWS SigV4 canonical requests always use hex-encoded SHA256
-	normalizedPayload := normalizePayloadHash(hashedPayload)
+	normalizedPayload := normalizePayloadHash(getContentSha256Cksum(r))
 
 	return &v4AuthInfo{
 		Signature:     signV4Values.Signature,
@@ -761,6 +892,23 @@ func extractV4AuthInfoFromHeader(r *http.Request) (*v4AuthInfo, s3err.ErrorCode)
 		HashedPayload: normalizedPayload,
 		IsPresigned:   false,
 	}, s3err.ErrNone
+}
+
+// hashUndeclaredPayload puts the hash of the body into authInfo for a request
+// to a service other than s3 that is signed in its header and declares none.
+func hashUndeclaredPayload(r *http.Request, authInfo *v4AuthInfo) s3err.ErrorCode {
+	if authInfo.IsPresigned || authInfo.Service == "s3" || authInfo.HashedPayload != emptySHA256 || r.Body == nil {
+		return s3err.ErrNone
+	}
+	hashedPayload, err := streamHashRequestBody(r, s3_constants.GetRequestBodyLimitFromContext(r, iamRequestBodyLimit))
+	if errors.Is(err, errRequestBodyTooLarge) {
+		return s3err.ErrEntityTooLarge
+	}
+	if err != nil {
+		return s3err.ErrInternalError
+	}
+	authInfo.HashedPayload = hashedPayload
+	return s3err.ErrNone
 }
 
 func extractV4AuthInfoFromQuery(r *http.Request) (*v4AuthInfo, s3err.ErrorCode) {
@@ -793,7 +941,8 @@ func extractV4AuthInfoFromQuery(r *http.Request) (*v4AuthInfo, s3err.ErrorCode) 
 	// Parse date
 	dateStr := query.Get("X-Amz-Date")
 	t, err := time.Parse(iso8601Format, dateStr)
-	if err != nil {
+	// Parse also takes a fraction of a second, of any length.
+	if err != nil || len(dateStr) != len(iso8601Format) {
 		return nil, s3err.ErrMalformedDate
 	}
 
@@ -875,6 +1024,18 @@ func (iam *IdentityAccessManagement) doesPresignedSignatureMatch(r *http.Request
 	return identity, calculatedSignature, errCode
 }
 
+// checkSigningService refuses a signature for another service on a bucket or an
+// object, as AWS does. The routes of IAM, STS, tables and vectors have no bucket.
+func checkSigningService(service string, credentialParam bool) s3err.ErrorCode {
+	if service == "s3" {
+		return s3err.ErrNone
+	}
+	if credentialParam {
+		return s3err.ErrAuthorizationQueryWrongService
+	}
+	return s3err.ErrAuthorizationHeaderWrongService
+}
+
 // checkSigningRegion refuses an s3 signature scoped to a region other than the
 // configured one, as AWS does, so a client missing its region setting fails
 // here instead of only against AWS. IAM and STS signatures are left alone:
@@ -922,6 +1083,10 @@ func (c credentialHeader) getScope() string {
 	}, "/")
 }
 
+// maxCredentialScopeName is the longest region or service a credential may be scoped to. Each
+// chunk of an upload in signed chunks is verified over the scope again.
+const maxCredentialScopeName = 128
+
 // parse credentialHeader string into its structured form.
 func parseCredentialHeader(credElement string) (ch credentialHeader, aec s3err.ErrorCode) {
 	creds := strings.SplitN(strings.TrimSpace(credElement), "=", 2)
@@ -947,6 +1112,9 @@ func parseCredentialHeader(credElement string) (ch credentialHeader, aec s3err.E
 
 	cred.scope.region = credElements[2]
 	cred.scope.service = credElements[3] // "s3"
+	if len(cred.scope.region) > maxCredentialScopeName || len(cred.scope.service) > maxCredentialScopeName {
+		return ch, s3err.ErrCredMalformed
+	}
 	cred.scope.request = credElements[4] // "aws4_request"
 	return cred, s3err.ErrNone
 }
@@ -997,6 +1165,9 @@ func (iam *IdentityAccessManagement) doesPolicySignatureV4Match(ctx context.Cont
 	// Parse credential tag.
 	credHeader, err := parseCredentialHeader("Credential=" + formValues.Get("X-Amz-Credential"))
 	if err != s3err.ErrNone {
+		return nil, err
+	}
+	if err = checkSigningService(credHeader.scope.service, true); err != s3err.ErrNone {
 		return nil, err
 	}
 	if err = iam.checkSigningRegion(credHeader.scope.region, credHeader.scope.service, true); err != s3err.ErrNone {
@@ -1089,13 +1260,24 @@ var presignedQueryHeaderNames = map[string]bool{
 	s3_constants.AmzObjectLockLegalHold:                  true,
 }
 
+// presignedBucketQueryHeaderNames are those of CreateBucket.
+var presignedBucketQueryHeaderNames = map[string]bool{
+	s3_constants.AmzBucketObjectLockEnabled: true,
+	s3_constants.AmzObjectOwnership:         true,
+}
+
 // presignedQueryHeaders returns the request headers carried by a presigned
 // URL's query string.
 func presignedQueryHeaders(r *http.Request) http.Header {
+	_, object := s3_constants.GetBucketAndObject(r)
 	headers := make(http.Header)
 	for key, values := range parseRequestQuery(r) {
 		name := http.CanonicalHeaderKey(key)
-		if presignedQueryHeaderNames[name] || hasPrefixFold(name, s3_constants.AmzUserMetaPrefix) {
+		taken := presignedBucketQueryHeaderNames[name]
+		if object != "" {
+			taken = presignedQueryHeaderNames[name] || hasPrefixFold(name, s3_constants.AmzUserMetaPrefix)
+		}
+		if taken {
 			headers[name] = append(headers[name], values...)
 		}
 	}
@@ -1107,11 +1289,15 @@ func presignedQueryHeaders(r *http.Request) http.Header {
 }
 
 // takesPresignedQueryHeaders reports whether the request is a PutObject,
-// CopyObject or CreateMultipartUpload. A part upload or completion uses the
-// settings of its upload, and subresource, STS or bucket requests store none.
+// CopyObject, CreateMultipartUpload or CreateBucket. A part upload or completion
+// uses the settings of its upload, and subresource or STS requests store none.
 func takesPresignedQueryHeaders(r *http.Request) bool {
 	query := r.URL.Query()
-	if _, object := s3_constants.GetBucketAndObject(r); object == "" || query.Has("uploadId") {
+	bucket, object := s3_constants.GetBucketAndObject(r)
+	if object == "" {
+		return bucket != "" && r.Method == http.MethodPut
+	}
+	if query.Has("uploadId") {
 		return false
 	}
 	switch r.Method {
@@ -1143,11 +1329,23 @@ func applyPresignedQueryHeaders(r *http.Request) s3err.ErrorCode {
 			return s3err.ErrInvalidRequest
 		}
 	}
-	if !validHeaderValues(headers) {
+	if settleHeaderLines(headers) != "" || !validHeaderValues(headers) {
 		return s3err.ErrInvalidRequest
 	}
 	maps.Copy(r.Header, headers)
 	return s3err.ErrNone
+}
+
+// onlyInQuery reports whether the query has a value for one of the headers that the
+// request does not have as a header, nor got from a presigned query.
+func onlyInQuery(r *http.Request, names ...string) bool {
+	for key, values := range parseRequestQuery(r) {
+		name := http.CanonicalHeaderKey(key)
+		if slices.Contains(names, name) && r.Header.Get(name) == "" && strings.Join(values, "") != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // verifySignedHeadersCoverage checks x-amz-* headers, the vector search mode
@@ -1155,11 +1353,17 @@ func applyPresignedQueryHeaders(r *http.Request) s3err.ErrorCode {
 // requires every x-amz-* header present in the request to be covered by the
 // signature; without this check a presigned-URL holder can add unsigned headers
 // (ACL, tagging, storage class, user metadata, encryption options, object lock)
-// that the server still persists to object metadata.
+// that the server still persists to object metadata. Host has to be signed as well.
 func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPresigned bool) s3err.ErrorCode {
+	// The names are compared as extractSignedHeaders does, for what it took from the
+	// request is what is signed. strings.ToLower makes ASCII of some other letters.
 	signedSet := make(map[string]struct{}, len(signedHeaders))
 	for _, h := range signedHeaders {
-		signedSet[strings.ToLower(h)] = struct{}{}
+		signedSet[http.CanonicalHeaderKey(h)] = struct{}{}
+	}
+	if _, ok := signedSet["Host"]; !ok {
+		glog.V(2).Infof("reject %s %s: host not in SignedHeaders", r.Method, r.URL.Path)
+		return s3err.ErrUnsignedHeaders
 	}
 	var queryHeaders http.Header
 	if isPresigned && takesPresignedQueryHeaders(r) {
@@ -1170,7 +1374,7 @@ func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPres
 		if !strings.HasPrefix(lower, "x-amz-") && lower != s3_constants.SeaweedFSVectorSearchMode && !strings.EqualFold(name, s3_constants.SeaweedFSExtract) {
 			continue
 		}
-		if _, ok := signedSet[lower]; ok {
+		if _, ok := signedSet[name]; ok {
 			continue
 		}
 		if lower == sigV4PayloadHashHeader {
@@ -1178,7 +1382,7 @@ func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPres
 		}
 		if isPresigned {
 			// A header repeating a signed query value adds nothing.
-			if values, ok := queryHeaders[name]; ok && slices.Equal(values, slices.Sorted(slices.Values(r.Header[name]))) {
+			if values, ok := queryHeaders[name]; ok && sameHeaderValues(name, values, r.Header[name]) {
 				continue
 			}
 			if _, exempt := presignedSigV4ProtocolHeaders[lower]; exempt {
@@ -1194,6 +1398,20 @@ func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPres
 	return s3err.ErrNone
 }
 
+// sameHeaderValues compares a header with the query values of that name, which are
+// signed in sorted order only. The header is settled already (settleHeaderLines).
+func sameHeaderValues(name string, queryValues, sent []string) bool {
+	queryValues = slices.Clone(queryValues)
+	for i, value := range queryValues {
+		queryValues[i] = strings.Trim(value, " \t")
+	}
+	if len(queryValues) > 1 && isListHeader(name) {
+		queryValues = strings.Split(strings.Join(queryValues, ","), ",")
+		sent = strings.Split(strings.Join(sent, ","), ",")
+	}
+	return slices.Equal(slices.Sorted(slices.Values(queryValues)), slices.Sorted(slices.Values(sent)))
+}
+
 // Verify if extracted signed headers are not properly signed.
 func extractSignedHeaders(signedHeaders []string, r *http.Request, externalHost string) (http.Header, s3err.ErrorCode) {
 	reqHeaders := r.Header
@@ -1202,11 +1420,11 @@ func extractSignedHeaders(signedHeaders []string, r *http.Request, externalHost 
 		return nil, s3err.ErrMissingFields
 	}
 	extractedSignedHeaders := make(http.Header)
+	// The client can name host any number of times, before its signature is checked.
+	hostHeaderValue := extractHostHeader(r, externalHost)
 	for _, header := range signedHeaders {
 		// `host` is not a case-sensitive header, unlike other headers such as `x-amz-date`.
 		if strings.ToLower(header) == "host" {
-			// Get host value.
-			hostHeaderValue := extractHostHeader(r, externalHost)
 			extractedSignedHeaders[header] = []string{hostHeaderValue}
 			continue
 		}
@@ -1514,7 +1732,7 @@ func getCanonicalHeaders(signedHeaders http.Header, trim func(string) string) st
 			if idx > 0 {
 				buf.WriteByte(',')
 			}
-			buf.WriteString(trim(v))
+			buf.WriteString(canonicalHeaderValue(k, v, trim))
 		}
 		buf.WriteByte('\n')
 	}

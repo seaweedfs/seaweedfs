@@ -262,6 +262,42 @@ func TestVerifySignedHeadersCoverage_Unit(t *testing.T) {
 	}
 }
 
+// A name in SignedHeaders covers only the header that it names. U+0130 and U+212A
+// are letters of their own, although they lowercase to i and k.
+func TestSignedHeaderNamesAreASCII(t *testing.T) {
+	for _, tc := range []struct{ header, listed string }{
+		{s3_constants.AmzObjectTagging, "x-amz-tagg\u0130ng"},
+		{s3_constants.AmzServerSideEncryptionCustomerAlgorithm, "x-amz-server-s\u0130de-encryption-customer-algorithm"},
+		{s3_constants.AmzObjectLockMode, "x-amz-object-loc\u212a-mode"},
+	} {
+		iam := newTestIAM()
+		req, err := newTestRequest(http.MethodPut, "http://127.0.0.1:9000/bucket/key", 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := signRequestV4(req, "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"); err != nil {
+			t.Fatal(err)
+		}
+		// A listed header that the request does not have is not in the signature.
+		req.Header.Set("Authorization", strings.Replace(req.Header.Get("Authorization"), "SignedHeaders=", "SignedHeaders="+tc.listed+";", 1))
+		if _, got := iam.reqSignatureV4Verify(req); got != s3err.ErrNone {
+			t.Fatalf("%q without its header: %v, want none", tc.listed, got)
+		}
+		req.Header.Set(tc.header, "value")
+		if _, got := iam.reqSignatureV4Verify(req); got != s3err.ErrSignatureDoesNotMatch {
+			t.Errorf("%s with %q in SignedHeaders: %v, want ErrSignatureDoesNotMatch", tc.header, tc.listed, got)
+		}
+		for _, presigned := range []bool{false, true} {
+			if got := verifySignedHeadersCoverage(req, []string{"host", "x-amz-date", tc.listed}, presigned); got != s3err.ErrSignatureDoesNotMatch {
+				t.Errorf("presigned %v, %s covered by %q: %v", presigned, tc.header, tc.listed, got)
+			}
+			if got := verifySignedHeadersCoverage(req, []string{"host", "X-AMZ-Date", strings.ToUpper(tc.header)}, presigned); got != s3err.ErrNone {
+				t.Errorf("presigned %v, %s not covered by its name in upper case: %v", presigned, tc.header, got)
+			}
+		}
+	}
+}
+
 // TestPresignedPutRejectsUnsignedTagging exercises the full verification path
 // through reqSignatureV4Verify for a presigned URL that signs only `host` but
 // whose caller attached an x-amz-tagging header after-the-fact.

@@ -29,10 +29,13 @@ const (
 	SeaweedIdentityAccessManagement_CreateAccessKey_FullMethodName              = "/iam_pb.SeaweedIdentityAccessManagement/CreateAccessKey"
 	SeaweedIdentityAccessManagement_DeleteAccessKey_FullMethodName              = "/iam_pb.SeaweedIdentityAccessManagement/DeleteAccessKey"
 	SeaweedIdentityAccessManagement_GetUserByAccessKey_FullMethodName           = "/iam_pb.SeaweedIdentityAccessManagement/GetUserByAccessKey"
+	SeaweedIdentityAccessManagement_ChangeGroup_FullMethodName                  = "/iam_pb.SeaweedIdentityAccessManagement/ChangeGroup"
 	SeaweedIdentityAccessManagement_PutPolicy_FullMethodName                    = "/iam_pb.SeaweedIdentityAccessManagement/PutPolicy"
 	SeaweedIdentityAccessManagement_GetPolicy_FullMethodName                    = "/iam_pb.SeaweedIdentityAccessManagement/GetPolicy"
 	SeaweedIdentityAccessManagement_ListPolicies_FullMethodName                 = "/iam_pb.SeaweedIdentityAccessManagement/ListPolicies"
 	SeaweedIdentityAccessManagement_DeletePolicy_FullMethodName                 = "/iam_pb.SeaweedIdentityAccessManagement/DeletePolicy"
+	SeaweedIdentityAccessManagement_ListUserInlinePolicies_FullMethodName       = "/iam_pb.SeaweedIdentityAccessManagement/ListUserInlinePolicies"
+	SeaweedIdentityAccessManagement_ListGroupInlinePolicies_FullMethodName      = "/iam_pb.SeaweedIdentityAccessManagement/ListGroupInlinePolicies"
 	SeaweedIdentityAccessManagement_CreateServiceAccount_FullMethodName         = "/iam_pb.SeaweedIdentityAccessManagement/CreateServiceAccount"
 	SeaweedIdentityAccessManagement_UpdateServiceAccount_FullMethodName         = "/iam_pb.SeaweedIdentityAccessManagement/UpdateServiceAccount"
 	SeaweedIdentityAccessManagement_DeleteServiceAccount_FullMethodName         = "/iam_pb.SeaweedIdentityAccessManagement/DeleteServiceAccount"
@@ -66,11 +69,15 @@ type SeaweedIdentityAccessManagementClient interface {
 	CreateAccessKey(ctx context.Context, in *CreateAccessKeyRequest, opts ...grpc.CallOption) (*CreateAccessKeyResponse, error)
 	DeleteAccessKey(ctx context.Context, in *DeleteAccessKeyRequest, opts ...grpc.CallOption) (*DeleteAccessKeyResponse, error)
 	GetUserByAccessKey(ctx context.Context, in *GetUserByAccessKeyRequest, opts ...grpc.CallOption) (*GetUserByAccessKeyResponse, error)
+	// Group Management. GetConfiguration returns the groups.
+	ChangeGroup(ctx context.Context, in *ChangeGroupRequest, opts ...grpc.CallOption) (*ChangeGroupResponse, error)
 	// Policy Management
 	PutPolicy(ctx context.Context, in *PutPolicyRequest, opts ...grpc.CallOption) (*PutPolicyResponse, error)
 	GetPolicy(ctx context.Context, in *GetPolicyRequest, opts ...grpc.CallOption) (*GetPolicyResponse, error)
 	ListPolicies(ctx context.Context, in *ListPoliciesRequest, opts ...grpc.CallOption) (*ListPoliciesResponse, error)
 	DeletePolicy(ctx context.Context, in *DeletePolicyRequest, opts ...grpc.CallOption) (*DeletePolicyResponse, error)
+	ListUserInlinePolicies(ctx context.Context, in *ListUserInlinePoliciesRequest, opts ...grpc.CallOption) (*ListPoliciesResponse, error)
+	ListGroupInlinePolicies(ctx context.Context, in *ListGroupInlinePoliciesRequest, opts ...grpc.CallOption) (*ListPoliciesResponse, error)
 	// Service Account Management
 	CreateServiceAccount(ctx context.Context, in *CreateServiceAccountRequest, opts ...grpc.CallOption) (*CreateServiceAccountResponse, error)
 	UpdateServiceAccount(ctx context.Context, in *UpdateServiceAccountRequest, opts ...grpc.CallOption) (*UpdateServiceAccountResponse, error)
@@ -200,6 +207,16 @@ func (c *seaweedIdentityAccessManagementClient) GetUserByAccessKey(ctx context.C
 	return out, nil
 }
 
+func (c *seaweedIdentityAccessManagementClient) ChangeGroup(ctx context.Context, in *ChangeGroupRequest, opts ...grpc.CallOption) (*ChangeGroupResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ChangeGroupResponse)
+	err := c.cc.Invoke(ctx, SeaweedIdentityAccessManagement_ChangeGroup_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *seaweedIdentityAccessManagementClient) PutPolicy(ctx context.Context, in *PutPolicyRequest, opts ...grpc.CallOption) (*PutPolicyResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(PutPolicyResponse)
@@ -234,6 +251,26 @@ func (c *seaweedIdentityAccessManagementClient) DeletePolicy(ctx context.Context
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(DeletePolicyResponse)
 	err := c.cc.Invoke(ctx, SeaweedIdentityAccessManagement_DeletePolicy_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *seaweedIdentityAccessManagementClient) ListUserInlinePolicies(ctx context.Context, in *ListUserInlinePoliciesRequest, opts ...grpc.CallOption) (*ListPoliciesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListPoliciesResponse)
+	err := c.cc.Invoke(ctx, SeaweedIdentityAccessManagement_ListUserInlinePolicies_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *seaweedIdentityAccessManagementClient) ListGroupInlinePolicies(ctx context.Context, in *ListGroupInlinePoliciesRequest, opts ...grpc.CallOption) (*ListPoliciesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListPoliciesResponse)
+	err := c.cc.Invoke(ctx, SeaweedIdentityAccessManagement_ListGroupInlinePolicies_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -397,11 +434,15 @@ type SeaweedIdentityAccessManagementServer interface {
 	CreateAccessKey(context.Context, *CreateAccessKeyRequest) (*CreateAccessKeyResponse, error)
 	DeleteAccessKey(context.Context, *DeleteAccessKeyRequest) (*DeleteAccessKeyResponse, error)
 	GetUserByAccessKey(context.Context, *GetUserByAccessKeyRequest) (*GetUserByAccessKeyResponse, error)
+	// Group Management. GetConfiguration returns the groups.
+	ChangeGroup(context.Context, *ChangeGroupRequest) (*ChangeGroupResponse, error)
 	// Policy Management
 	PutPolicy(context.Context, *PutPolicyRequest) (*PutPolicyResponse, error)
 	GetPolicy(context.Context, *GetPolicyRequest) (*GetPolicyResponse, error)
 	ListPolicies(context.Context, *ListPoliciesRequest) (*ListPoliciesResponse, error)
 	DeletePolicy(context.Context, *DeletePolicyRequest) (*DeletePolicyResponse, error)
+	ListUserInlinePolicies(context.Context, *ListUserInlinePoliciesRequest) (*ListPoliciesResponse, error)
+	ListGroupInlinePolicies(context.Context, *ListGroupInlinePoliciesRequest) (*ListPoliciesResponse, error)
 	// Service Account Management
 	CreateServiceAccount(context.Context, *CreateServiceAccountRequest) (*CreateServiceAccountResponse, error)
 	UpdateServiceAccount(context.Context, *UpdateServiceAccountRequest) (*UpdateServiceAccountResponse, error)
@@ -461,6 +502,9 @@ func (UnimplementedSeaweedIdentityAccessManagementServer) DeleteAccessKey(contex
 func (UnimplementedSeaweedIdentityAccessManagementServer) GetUserByAccessKey(context.Context, *GetUserByAccessKeyRequest) (*GetUserByAccessKeyResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetUserByAccessKey not implemented")
 }
+func (UnimplementedSeaweedIdentityAccessManagementServer) ChangeGroup(context.Context, *ChangeGroupRequest) (*ChangeGroupResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ChangeGroup not implemented")
+}
 func (UnimplementedSeaweedIdentityAccessManagementServer) PutPolicy(context.Context, *PutPolicyRequest) (*PutPolicyResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method PutPolicy not implemented")
 }
@@ -472,6 +516,12 @@ func (UnimplementedSeaweedIdentityAccessManagementServer) ListPolicies(context.C
 }
 func (UnimplementedSeaweedIdentityAccessManagementServer) DeletePolicy(context.Context, *DeletePolicyRequest) (*DeletePolicyResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DeletePolicy not implemented")
+}
+func (UnimplementedSeaweedIdentityAccessManagementServer) ListUserInlinePolicies(context.Context, *ListUserInlinePoliciesRequest) (*ListPoliciesResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ListUserInlinePolicies not implemented")
+}
+func (UnimplementedSeaweedIdentityAccessManagementServer) ListGroupInlinePolicies(context.Context, *ListGroupInlinePoliciesRequest) (*ListPoliciesResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ListGroupInlinePolicies not implemented")
 }
 func (UnimplementedSeaweedIdentityAccessManagementServer) CreateServiceAccount(context.Context, *CreateServiceAccountRequest) (*CreateServiceAccountResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method CreateServiceAccount not implemented")
@@ -717,6 +767,24 @@ func _SeaweedIdentityAccessManagement_GetUserByAccessKey_Handler(srv interface{}
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SeaweedIdentityAccessManagement_ChangeGroup_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ChangeGroupRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SeaweedIdentityAccessManagementServer).ChangeGroup(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SeaweedIdentityAccessManagement_ChangeGroup_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SeaweedIdentityAccessManagementServer).ChangeGroup(ctx, req.(*ChangeGroupRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _SeaweedIdentityAccessManagement_PutPolicy_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(PutPolicyRequest)
 	if err := dec(in); err != nil {
@@ -785,6 +853,42 @@ func _SeaweedIdentityAccessManagement_DeletePolicy_Handler(srv interface{}, ctx 
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(SeaweedIdentityAccessManagementServer).DeletePolicy(ctx, req.(*DeletePolicyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SeaweedIdentityAccessManagement_ListUserInlinePolicies_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListUserInlinePoliciesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SeaweedIdentityAccessManagementServer).ListUserInlinePolicies(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SeaweedIdentityAccessManagement_ListUserInlinePolicies_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SeaweedIdentityAccessManagementServer).ListUserInlinePolicies(ctx, req.(*ListUserInlinePoliciesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SeaweedIdentityAccessManagement_ListGroupInlinePolicies_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListGroupInlinePoliciesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SeaweedIdentityAccessManagementServer).ListGroupInlinePolicies(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SeaweedIdentityAccessManagement_ListGroupInlinePolicies_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SeaweedIdentityAccessManagementServer).ListGroupInlinePolicies(ctx, req.(*ListGroupInlinePoliciesRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1089,6 +1193,10 @@ var SeaweedIdentityAccessManagement_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _SeaweedIdentityAccessManagement_GetUserByAccessKey_Handler,
 		},
 		{
+			MethodName: "ChangeGroup",
+			Handler:    _SeaweedIdentityAccessManagement_ChangeGroup_Handler,
+		},
+		{
 			MethodName: "PutPolicy",
 			Handler:    _SeaweedIdentityAccessManagement_PutPolicy_Handler,
 		},
@@ -1103,6 +1211,14 @@ var SeaweedIdentityAccessManagement_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeletePolicy",
 			Handler:    _SeaweedIdentityAccessManagement_DeletePolicy_Handler,
+		},
+		{
+			MethodName: "ListUserInlinePolicies",
+			Handler:    _SeaweedIdentityAccessManagement_ListUserInlinePolicies_Handler,
+		},
+		{
+			MethodName: "ListGroupInlinePolicies",
+			Handler:    _SeaweedIdentityAccessManagement_ListGroupInlinePolicies_Handler,
 		},
 		{
 			MethodName: "CreateServiceAccount",

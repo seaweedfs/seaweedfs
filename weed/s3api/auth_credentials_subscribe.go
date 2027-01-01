@@ -1,12 +1,15 @@
 package s3api
 
 import (
+	"bytes"
 	"context"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
@@ -19,6 +22,27 @@ const oidcProvidersDir = filer.IamConfigDirectory + "/oidc-providers"
 
 // rolesDir is the filer role store's default base path (sts.DefaultRoleBasePath).
 const rolesDir = filer.IamConfigDirectory + "/roles"
+
+// watchedDirectories are the directories of the metadata subscription.
+func (s3a *S3ApiServer) watchedDirectories() []string {
+	watched := []string{
+		s3a.option.BucketsPath,
+		filer.IamConfigDirectory,
+		filer.IamConfigDirectory + "/identities",
+		filer.IamConfigDirectory + "/policies",
+		filer.IamConfigDirectory + "/service_accounts",
+		filer.IamConfigDirectory + "/groups",
+		oidcProvidersDir,
+		rolesDir,
+	}
+	// A role or OIDC provider store configured with its own basePath is watched there too.
+	for _, dir := range []string{s3a.roleStoreDir(), s3a.oidcProviderStoreDir()} {
+		if !slices.Contains(watched, dir) {
+			watched = append(watched, dir)
+		}
+	}
+	return watched
+}
 
 func (s3a *S3ApiServer) subscribeMetaEvents(clientName string, lastTsNs int64, prefix string, directoriesToWatch []string) {
 
@@ -159,7 +183,7 @@ func (s3a *S3ApiServer) onIamConfigChange(dir string, oldEntry *filer_pb.Entry, 
 }
 
 // onOIDCProviderChange refreshes the IAM-managed OIDC provider runtime view
-// whenever the persisted store under /etc/iam/oidc-providers changes — both
+// whenever the directory of the persisted store changes — both
 // for mutations originated on this S3 server (the local IAM API also calls
 // RefreshOIDCProvidersFromStore inline, but the subscribe path costs nothing
 // extra) and for mutations originated on peer S3 servers, which this is the
@@ -167,7 +191,7 @@ func (s3a *S3ApiServer) onIamConfigChange(dir string, oldEntry *filer_pb.Entry, 
 // delete, and rename because the store is small and a full reload is the
 // safest way to reach a consistent view.
 func (s3a *S3ApiServer) onOIDCProviderChange(dir string, oldEntry *filer_pb.Entry, newEntry *filer_pb.Entry) error {
-	if dir != oidcProvidersDir && !strings.HasPrefix(dir, oidcProvidersDir+"/") {
+	if base := s3a.oidcProviderStoreDir(); dir != base && !strings.HasPrefix(dir, base+"/") {
 		return nil
 	}
 	if s3a.iam == nil || s3a.iam.iamIntegration == nil {
@@ -188,16 +212,25 @@ func (s3a *S3ApiServer) onOIDCProviderChange(dir string, oldEntry *filer_pb.Entr
 // roleStoreDir is the directory the persisted role store keeps roles in: its
 // configured basePath, else the default. The metadata subscription watches it.
 func (s3a *S3ApiServer) roleStoreDir() string {
+	return s3a.iamStoreDir((*integration.IAMManager).RoleStoreDirectory, rolesDir)
+}
+
+// oidcProviderStoreDir is roleStoreDir for the OIDC provider store.
+func (s3a *S3ApiServer) oidcProviderStoreDir() string {
+	return s3a.iamStoreDir((*integration.IAMManager).OIDCProviderStoreDirectory, oidcProvidersDir)
+}
+
+func (s3a *S3ApiServer) iamStoreDir(configured func(*integration.IAMManager) string, otherwise string) string {
 	if s3a.iam != nil {
 		if provider, ok := s3a.iam.iamIntegration.(IAMManagerProvider); ok {
 			if mgr := provider.GetIAMManager(); mgr != nil {
-				if dir := mgr.RoleStoreDirectory(); dir != "" {
+				if dir := configured(mgr); dir != "" {
 					return dir
 				}
 			}
 		}
 	}
-	return rolesDir
+	return otherwise
 }
 
 // onRoleChange drops the cached role definitions when the persisted role
@@ -245,66 +278,32 @@ func (s3a *S3ApiServer) onCircuitBreakerConfigChange(dir string, oldEntry *filer
 func (s3a *S3ApiServer) onBucketMetadataChange(dir string, oldEntry *filer_pb.Entry, newEntry *filer_pb.Entry) error {
 	if dir == s3a.option.BucketsPath {
 		s3a.maintainBucketOwnerIndex(oldEntry, newEntry)
-		s3a.mirrorBucketPolicyToIAM(oldEntry, newEntry)
-		if newEntry != nil {
-			// Update bucket registry (existing functionality)
-			s3a.bucketRegistry.LoadBucketMetadata(newEntry)
-			glog.V(1).Infof("updated bucketMetadata %s/%s", dir, newEntry.Name)
-
-			// Update bucket configuration cache with new entry
-			s3a.updateBucketConfigCacheFromEntry(newEntry)
-		} else if oldEntry != nil {
-			// Remove from bucket registry (existing functionality)
-			s3a.bucketRegistry.RemoveBucketMetadata(oldEntry)
-			glog.V(1).Infof("remove bucketMetadata %s/%s", dir, oldEntry.Name)
-
-			// Remove from bucket configuration cache
-			s3a.invalidateBucketConfigCache(oldEntry.Name)
-			s3a.recursiveListDeclined.Delete(oldEntry.Name)
+		changed := newEntry
+		if newEntry == nil {
+			changed = oldEntry
+		}
+		if changed != nil {
+			c, outcome := s3a.applyBucketEvent(changed, newEntry == nil)
+			glog.V(1).Infof("bucket event for %s/%s, deleted=%v: outcome %d", dir, changed.Name, newEntry == nil, outcome)
+			removeName, updateName, _ := bucketPolicyMirrorOps(oldEntry, newEntry)
+			if outcome == bucketEventApplied {
+				s3a.mirrorBucketPolicyToIAM(oldEntry, newEntry)
+				s3a.settleBucketPolicyMirror(changed.Name, c)
+			} else if (changed.Name == removeName || changed.Name == updateName) && (outcome == bucketEventUnordered || s3a.bucketPolicyIAMManager() != nil) {
+				s3a.mirrorNewestBucketPolicy(changed.Name)
+			}
+			if newEntry == nil {
+				s3a.recursiveListDeclined.Delete(oldEntry.Name)
+			}
 		}
 		// A bucket policy change can deny requests already being served.
 		removeName, updateName, _ := bucketPolicyMirrorOps(oldEntry, newEntry)
 		s3a.iam.revalidateBucketInFlight(removeName)
 		s3a.iam.revalidateBucketInFlight(updateName)
+		// So can a change to its public access block.
+		if !bytes.Equal(oldEntry.GetExtended()[s3_constants.ExtPublicAccessBlockKey], newEntry.GetExtended()[s3_constants.ExtPublicAccessBlockKey]) {
+			s3a.iam.revalidateBucketInFlight(newEntry.GetName())
+		}
 	}
 	return nil
-}
-
-// updateBucketConfigCacheFromEntry updates the bucket config cache when a bucket entry changes
-func (s3a *S3ApiServer) updateBucketConfigCacheFromEntry(entry *filer_pb.Entry) {
-	if s3a.bucketConfigCache == nil {
-		return
-	}
-
-	bucket := entry.Name
-
-	// Remove from negative cache since bucket now exists
-	// This is important for buckets created via weed shell or other external means
-	s3a.bucketConfigCache.RemoveNegativeCache(bucket)
-
-	// Only refresh buckets already resident in the cache; cold buckets
-	// lazy-load on first access so the cache holds this gateway's working
-	// set, not every bucket in the cluster.
-	if !s3a.bucketConfigCache.Contains(bucket) {
-		return
-	}
-
-	// newBucketConfigFromEntry is the single source of truth for mapping
-	// Entry.Extended → cached fields (incl. LifecycleTTL), so a meta-log
-	// Put/DeleteBucketLifecycle here can't leave a stale resolver in cache.
-	config := s3a.newBucketConfigFromEntry(bucket, entry)
-
-	glog.V(3).Infof("updateBucketConfigCacheFromEntry: refreshing cache for bucket %s, ObjectLockConfig=%+v", bucket, config.ObjectLockConfig)
-	s3a.bucketConfigCache.Set(bucket, config)
-}
-
-// invalidateBucketConfigCache removes a bucket from the configuration cache
-func (s3a *S3ApiServer) invalidateBucketConfigCache(bucket string) {
-	if s3a.bucketConfigCache == nil {
-		return
-	}
-
-	s3a.bucketConfigCache.Remove(bucket)
-	s3a.bucketConfigCache.RemoveNegativeCache(bucket) // Also remove from negative cache
-	glog.V(2).Infof("invalidateBucketConfigCache: removed bucket %s from cache", bucket)
 }

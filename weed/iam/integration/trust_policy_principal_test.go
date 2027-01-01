@@ -363,7 +363,8 @@ func TestTrustPolicyWithSeveralKindsOfPrincipals(t *testing.T) {
 		{"any user and another provider", principals{"AWS": "*", "Federated": "https://other.example"}, nil, true, true, false},
 		{"any user and a provider", principals{"AWS": []interface{}{"*"}, "Federated": issuer}, nil, true, true, true},
 		{"a denied user and any denied provider", principals{"AWS": "*", "Federated": "*"}, principals{"AWS": dev, "Federated": "*"}, false, true, false},
-		{"any denied user and another denied provider", principals{"AWS": "*", "Federated": "*"}, principals{"AWS": "*", "Federated": "https://other.example"}, false, false, true},
+		{"any denied user and another denied provider", principals{"AWS": "*", "Federated": "*"}, principals{"AWS": "*", "Federated": "https://other.example"}, false, false, false},
+		{"another denied user and any denied provider", principals{"AWS": "*", "Federated": "*"}, principals{"AWS": other, "Federated": "*"}, true, false, false},
 
 		// Alone, or beside another "*", it is for everybody.
 		{"any user", principals{"AWS": "*"}, nil, true, true, true},
@@ -387,6 +388,63 @@ func TestTrustPolicyWithSeveralKindsOfPrincipals(t *testing.T) {
 			assert.Equal(t, tc.otherAssumes, err == nil, "another user: %v", err)
 			err = iamManager.ValidateTrustPolicyForWebIdentity(ctx, roleArn, signed, nil)
 			assert.Equal(t, tc.tokenAssume, err == nil, "a token of the provider: %v", err)
+		})
+	}
+}
+
+// A Deny for the account is for everyone in it. An Allow leaves it to the policies of
+// the caller who may assume the role.
+func TestTrustPolicyThatNamesTheAccount(t *testing.T) {
+	iamManager := setupIntegratedIAMSystem(t)
+	iamManager.stsService.Config.AccountId = "111122223333"
+	const (
+		roleArn = "arn:aws:iam::role/trusts-the-account"
+		user    = "arn:aws:iam::000000000000:user/dev"
+		session = "arn:aws:sts::111122223333:assumed-role/Other/session"
+		root    = "arn:aws:iam::111122223333:root"
+		foreign = "arn:aws:iam::999999999999:root"
+	)
+	type principals = map[string]interface{}
+	allow := func(principal interface{}) policy.Statement {
+		return policy.Statement{Effect: "Allow", Principal: principal, Action: []string{"sts:AssumeRole"}}
+	}
+	deny := func(principal interface{}) policy.Statement {
+		return policy.Statement{Effect: "Deny", Principal: principal, Action: []string{"sts:AssumeRole"}}
+	}
+	for _, tc := range []struct {
+		name       string
+		statements []policy.Statement
+		// Whether the caller assumes the role if its own policies do not allow that, and if they do.
+		without, with bool
+	}{
+		{"the root", []policy.Statement{allow(principals{"AWS": root})}, false, true},
+		{"the id", []policy.Statement{allow(principals{"AWS": "111122223333"})}, false, true},
+		{"the placeholder", []policy.Statement{allow(principals{"AWS": "arn:aws:iam::000000000000:root"})}, false, true},
+		{"in a list", []policy.Statement{allow(principals{"AWS": []interface{}{foreign, root}})}, false, true},
+		{"beside a service", []policy.Statement{allow(principals{"AWS": root, "Service": "ec2.amazonaws.com"})}, false, true},
+		{"a plain string", []policy.Statement{allow(root)}, false, true},
+		{"another account", []policy.Statement{allow(principals{"AWS": foreign})}, false, false},
+		{"another kind of principal", []policy.Statement{allow(principals{"Federated": root})}, false, false},
+		{"everybody", []policy.Statement{allow(principals{"AWS": "*"})}, true, true},
+		{"the root and the callers", []policy.Statement{allow(principals{"AWS": root}), allow(principals{"AWS": []interface{}{user, session}})}, true, true},
+		{"a denied root", []policy.Statement{allow(principals{"AWS": "*"}), deny(principals{"AWS": root})}, false, false},
+		{"a denied id in a list", []policy.Statement{allow(principals{"AWS": "*"}), deny(principals{"AWS": []interface{}{foreign, "000000000000"}})}, false, false},
+		{"another denied account", []policy.Statement{allow(principals{"AWS": "*"}), deny(principals{"AWS": foreign})}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, iamManager.CreateRole(context.Background(), "", "trusts-the-account", &RoleDefinition{
+				RoleName:    "trusts-the-account",
+				TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: tc.statements},
+			}))
+			for _, caller := range []string{user, session} {
+				err := iamManager.ValidateTrustPolicyForPrincipal(context.Background(), roleArn, caller)
+				assert.Equal(t, tc.without, err == nil, "%s, policies unknown: %v", caller, err)
+				for _, allowed := range []bool{false, true} {
+					ctx := sts.WithAccountTrust(context.Background(), func() bool { return allowed })
+					err := iamManager.ValidateTrustPolicyForPrincipal(ctx, roleArn, caller)
+					assert.Equal(t, allowed && tc.with || tc.without, err == nil, "%s, allowed by its policies %v: %v", caller, allowed, err)
+				}
+			}
 		})
 	}
 }
@@ -419,6 +477,45 @@ func TestStoredDenyWithEmptyPrincipalDeniesEverybody(t *testing.T) {
 		},
 	}}))
 	assert.ErrorIs(t, iamManager.ValidateTrustPolicyForPrincipal(ctx, "arn:aws:iam::role/closed", "arn:aws:iam::000000000000:user/dev"), ErrTrustPolicyDenied)
+}
+
+func TestStoredPrincipalListWithoutAType(t *testing.T) {
+	iamManager := setupIntegratedIAMSystem(t)
+	ctx := context.Background()
+	const role, dev = "arn:aws:iam::role/listed", "arn:aws:iam::000000000000:user/dev"
+	for _, tc := range []struct {
+		allow, deny interface{}
+		assumes     bool
+	}{
+		{"*", []interface{}{"arn:aws:iam::000000000000:user/other", dev}, false},
+		{"*", []interface{}{"*"}, false},
+		{"*", []interface{}{map[string]interface{}{"AWS": dev}}, false},
+		{"*", []interface{}{"arn:aws:iam::000000000000:user/other"}, true},
+		{[]interface{}{dev}, nil, false},
+	} {
+		statements := []policy.Statement{{Effect: "Allow", Principal: tc.allow, Action: []string{"sts:AssumeRole"}}}
+		if tc.deny != nil {
+			statements = append(statements, policy.Statement{Effect: "Deny", Principal: tc.deny, Action: []string{"sts:AssumeRole"}})
+		}
+		require.NoError(t, iamManager.GetRoleStore().StoreRole(ctx, "", "listed", &RoleDefinition{RoleName: "listed",
+			TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: statements}}))
+		err := iamManager.ValidateTrustPolicyForPrincipal(ctx, role, dev)
+		assert.Equal(t, tc.assumes, err == nil, "%v, %v: %v", tc.allow, tc.deny, err)
+	}
+
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"iss": "https://idp.example", "sub": "app", "exp": time.Now().Add(time.Hour).Unix(),
+	}).SignedString([]byte("key"))
+	require.NoError(t, err)
+	for issuer, assumes := range map[string]bool{"https://idp.example": false, "https://other.example": true} {
+		action := []string{"sts:AssumeRoleWithWebIdentity"}
+		require.NoError(t, iamManager.GetRoleStore().StoreRole(ctx, "", "listed", &RoleDefinition{RoleName: "listed",
+			TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{
+				{Effect: "Allow", Principal: "*", Action: action}, {Effect: "Deny", Principal: []interface{}{issuer}, Action: action},
+			}}}))
+		err := iamManager.ValidateTrustPolicyForWebIdentity(ctx, role, token, nil)
+		assert.Equal(t, assumes, err == nil, "%s: %v", issuer, err)
+	}
 }
 
 func TestUpdateRoleWithAStoredTrustPolicyThatIsRefusedNow(t *testing.T) {

@@ -1,8 +1,9 @@
 package s3api
 
 import (
+	"bytes"
 	"encoding/json"
-	"encoding/xml"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -17,6 +18,13 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
+
+// maxAclGrants is how many grants S3 allows in an ACL. A stored ACL is read
+// for every request of its bucket or object, also for anonymous ones.
+const maxAclGrants = 100
+
+// maxAclBodyBytes has room for maxAclGrants grants with all their fields.
+const maxAclBodyBytes = 64 << 10
 
 type AccountManager interface {
 	GetAccountNameById(canonicalId string) string
@@ -55,8 +63,12 @@ func ExtractAcl(r *http.Request, accountManager AccountManager, ownership, bucke
 			return nil, s3err.ErrUnexpectedContent
 		}
 
+		body, err := readRequestBody(r, maxAclBodyBytes)
+		if err != nil {
+			return nil, requestBodyErrorCode(err, s3err.ErrInvalidRequest)
+		}
 		var acp s3.AccessControlPolicy
-		err := xmlutil.UnmarshalXML(&acp, xml.NewDecoder(r.Body), "")
+		err = xmlutil.UnmarshalXML(&acp, newXMLDecoder(body, maxAclGrants), "")
 		if err != nil || acp.Owner == nil || acp.Owner.ID == nil {
 			return nil, s3err.ErrInvalidRequest
 		}
@@ -255,8 +267,13 @@ func ParseCannedAclHeader(bucketOwnership, bucketOwnerId, accountId, cannedAcl s
 	return
 }
 
-// ValidateAndTransferGrants validate grant & transfer Email-Grant to Id-Grant
+// ValidateAndTransferGrants validate grant & transfer Email-Grant to Id-Grant.
+// Of a grantee it keeps what was validated, not a DisplayName of any length.
 func ValidateAndTransferGrants(accountManager AccountManager, grants []*s3.Grant) ([]*s3.Grant, s3err.ErrorCode) {
+	if len(grants) > maxAclGrants {
+		glog.Warningf("invalid acl! %d grants, more than %d", len(grants), maxAclGrants)
+		return nil, s3err.ErrMalformedACL
+	}
 	var result []*s3.Grant
 	for _, grant := range grants {
 		grantee := grant.Grantee
@@ -276,7 +293,10 @@ func ValidateAndTransferGrants(accountManager AccountManager, grants []*s3.Grant
 				glog.Warningf("invalid group grantee! group name[%s] is not valid", *grantee.URI)
 				return nil, s3err.ErrInvalidRequest
 			}
-			result = append(result, grant)
+			result = append(result, &s3.Grant{
+				Grantee:    &s3.Grantee{Type: grantee.Type, URI: grantee.URI},
+				Permission: grant.Permission,
+			})
 		case s3_constants.GrantTypeCanonicalUser:
 			if grantee.ID == nil {
 				glog.Warning("invalid canonical grantee! account id is nil")
@@ -287,7 +307,10 @@ func ValidateAndTransferGrants(accountManager AccountManager, grants []*s3.Grant
 				glog.Warningf("invalid canonical grantee! account id[%s] is not exists", *grantee.ID)
 				return nil, s3err.ErrInvalidRequest
 			}
-			result = append(result, grant)
+			result = append(result, &s3.Grant{
+				Grantee:    &s3.Grantee{Type: grantee.Type, ID: grantee.ID},
+				Permission: grant.Permission,
+			})
 		case s3_constants.GrantTypeAmazonCustomerByEmail:
 			if grantee.EmailAddress == nil {
 				glog.Warning("invalid email grantee! email address is nil")
@@ -349,8 +372,8 @@ func buildAccessControlList(accountManager AccountManager, grants []*s3.Grant, o
 		localGrant := Grant{Permission: Permission(*grant.Permission)}
 		if grant.Grantee != nil {
 			localGrant.Grantee = Grantee{
-				Type:   *grant.Grantee.Type,
-				XMLXSI: *grant.Grantee.Type,
+				Type:   aws.StringValue(grant.Grantee.Type),
+				XMLXSI: aws.StringValue(grant.Grantee.Type),
 				XMLNS:  "http://www.w3.org/2001/XMLSchema-instance",
 			}
 			if grant.Grantee.ID != nil {
@@ -380,15 +403,34 @@ func GetAcpGrants(entryExtended map[string][]byte) []*s3.Grant {
 	return parseAclGrants(entryExtended[s3_constants.ExtAmzAclKey])
 }
 
+// parseAclGrants reads a stored ACL. One that cannot be read grants nothing,
+// and neither does a null in it, nor an ACL with more than maxAclGrants grants,
+// which an earlier version stored: it is read on each request, so only up to there.
 func parseAclGrants(acpBytes []byte) []*s3.Grant {
 	if len(acpBytes) == 0 {
 		return nil
 	}
-	var grants []*s3.Grant
-	if err := json.Unmarshal(acpBytes, &grants); err == nil {
-		return grants
+	decoder := json.NewDecoder(bytes.NewReader(acpBytes))
+	if start, err := decoder.Token(); err != nil || start != json.Delim('[') {
+		return nil
 	}
-	return nil
+	grants := []*s3.Grant{}
+	for read := 0; decoder.More(); read++ {
+		var grant *s3.Grant
+		if read == maxAclGrants || decoder.Decode(&grant) != nil {
+			return nil
+		}
+		if grant != nil {
+			grants = append(grants, grant)
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil
+	}
+	return grants
 }
 
 // AssembleEntryWithAcp fill entry with owner and grants
@@ -403,16 +445,16 @@ func AssembleEntryWithAcp(objectEntry *filer_pb.Entry, objectOwner string, grant
 		delete(objectEntry.Extended, s3_constants.ExtAmzOwnerKey)
 	}
 
-	if len(grants) > 0 {
-		grantsBytes, err := json.Marshal(grants)
-		if err != nil {
-			glog.Warning("assemble acp to entry:", err)
-			return s3err.ErrInvalidRequest
-		}
-		objectEntry.Extended[s3_constants.ExtAmzAclKey] = grantsBytes
-	} else {
-		delete(objectEntry.Extended, s3_constants.ExtAmzAclKey)
+	// Without the key an object follows the ACL of its bucket, so no grants are stored as "[]".
+	if grants == nil {
+		grants = []*s3.Grant{}
 	}
+	grantsBytes, err := json.Marshal(grants)
+	if err != nil {
+		glog.Warning("assemble acp to entry:", err)
+		return s3err.ErrInvalidRequest
+	}
+	objectEntry.Extended[s3_constants.ExtAmzAclKey] = grantsBytes
 
 	return s3err.ErrNone
 }

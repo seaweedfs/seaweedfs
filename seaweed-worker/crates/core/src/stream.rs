@@ -296,7 +296,10 @@ fn spawn_preview(
                 error_message: format!("this worker does not read {} objects", request.format),
                 ..Default::default()
             },
-            Some(provider) => match provider.preview(&request.object_id, limit).await {
+            Some(provider) => match provider
+                .preview(request.cluster_context.as_ref(), &request.object_id, limit)
+                .await
+            {
                 Ok(preview) => ObjectPreviewResponse {
                     request_id,
                     success: true,

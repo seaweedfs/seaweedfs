@@ -66,6 +66,15 @@ func TestWholeFileServerCopyCandidate(t *testing.T) {
 		t.Fatal("server copy would miss unflushed SSE-S3 bytes")
 	}
 	srcHandle.sseStage = nil
+	srcHandle.GetEntry().RemoteEntry = &filer_pb.RemoteEntry{RemoteSize: 5}
+	if _, ok := wholeFileServerCopyCandidate(srcHandle, dstHandle, in); !ok {
+		t.Fatal("no server copy of a remote file with its content in the entry")
+	}
+	srcHandle.GetEntry().Content = nil
+	if _, ok := wholeFileServerCopyCandidate(srcHandle, dstHandle, in); ok {
+		t.Fatal("server copy of a file that is only on the remote")
+	}
+	srcHandle.GetEntry().Content, srcHandle.GetEntry().RemoteEntry = []byte("hello"), nil
 	if copyRequest.srcPath != srcPath {
 		t.Fatalf("source path = %q, want %q", copyRequest.srcPath, srcPath)
 	}
@@ -418,6 +427,41 @@ func TestStreamingCopyMarksOnlyAcceptedContentDirty(t *testing.T) {
 				t.Fatalf("dirtyContent = %v, want %v", dstHandle.dirtyContent, c.wantDirty)
 			}
 		})
+	}
+}
+
+// A copy into an existing file moves its times, or a backup that goes by them
+// passes the changed file over.
+func TestStreamingCopyMovesTheTimesOfTheTarget(t *testing.T) {
+	wfs := newCopyRangeTestWFS()
+	srcInode := wfs.inodeToPath.Lookup(util.FullPath("/src.txt"), 1, false, false, 0, true)
+	dstInode := wfs.inodeToPath.Lookup(util.FullPath("/dst.txt"), 1, false, false, 0, true)
+	srcHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, srcInode, &filer_pb.Entry{
+		Name:       "src.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, FileSize: 5, Inode: srcInode},
+		Content:    []byte("hello"),
+	}, 0, 0)
+	dstHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, dstInode, &filer_pb.Entry{
+		Name:       "dst.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, FileSize: 5, Mtime: 1000, Ctime: 1000, Inode: dstInode},
+		Content:    []byte("world"),
+	}, 0, 0)
+	t.Cleanup(dstHandle.dirtyPages.Destroy)
+
+	before := time.Now()
+	if written, status := wfs.CopyFileRange(make(chan struct{}), &fuse.CopyFileRangeIn{
+		FhIn:  uint64(srcHandle.fh),
+		FhOut: uint64(dstHandle.fh),
+		Len:   5,
+	}); status != fuse.OK || written != 5 {
+		t.Fatalf("CopyFileRange = %d, %v; want 5", written, status)
+	}
+	attributes := dstHandle.GetEntry().GetEntry().GetAttributes()
+	if mtime := time.Unix(attributes.Mtime, int64(attributes.MtimeNs)); mtime.Before(before) {
+		t.Errorf("mtime = %v after a copy at %v", mtime, before)
+	}
+	if ctime := time.Unix(attributes.Ctime, int64(attributes.CtimeNs)); ctime.Before(before) {
+		t.Errorf("ctime = %v after a copy at %v", ctime, before)
 	}
 }
 
@@ -873,4 +917,45 @@ func waitForBlockedCopyFileRange(t *testing.T, n int) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("%d CopyFileRange calls never blocked on a handle lock", n)
+}
+
+// countingDirtyPages counts the bytes it is given and keeps none.
+type countingDirtyPages struct {
+	page_writer.DirtyPages
+	bytes int64
+}
+
+func (p *countingDirtyPages) AddPage(offset int64, data []byte, isSequential bool, tsNs int64) (int, error) {
+	p.bytes += int64(len(data))
+	return len(data), nil
+}
+
+// Asked for 4 GiB or more at once, a copy reports what it has copied.
+func TestStreamingCopyOfMoreThan4GiBReportsWhatIsCopied(t *testing.T) {
+	const size = 5 << 30
+	wfs := newCopyRangeTestWFS()
+	wfs.option.ChunkSizeLimit = 1 << 20
+	wfs.copyBufferPool.New = func() any { return make([]byte, 1<<20) }
+	srcInode := wfs.inodeToPath.Lookup(util.FullPath("/src.txt"), 1, false, false, 0, true)
+	dstInode := wfs.inodeToPath.Lookup(util.FullPath("/dst.txt"), 1, false, false, 0, true)
+	srcHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, srcInode, &filer_pb.Entry{
+		Name:       "src.txt", // a hole from end to end
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, FileSize: size, Inode: srcInode},
+	}, 0, 0)
+	dstHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, dstInode, &filer_pb.Entry{
+		Name:       "dst.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, Inode: dstInode},
+	}, 0, 0)
+	t.Cleanup(dstHandle.dirtyPages.Destroy)
+	pages := &countingDirtyPages{DirtyPages: dstHandle.dirtyPages.randomWriter}
+	dstHandle.dirtyPages.randomWriter = pages
+
+	written, status := wfs.CopyFileRange(make(chan struct{}), &fuse.CopyFileRangeIn{
+		FhIn:  uint64(srcHandle.fh),
+		FhOut: uint64(dstHandle.fh),
+		Len:   size,
+	})
+	if status != fuse.OK || written == 0 || int64(written) != pages.bytes {
+		t.Fatalf("CopyFileRange = %d, %v after copying %d bytes", written, status, pages.bytes)
+	}
 }

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	stdpath "path"
+	"slices"
+	"strings"
 
 	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -85,6 +87,9 @@ func (fs *SftpServer) CheckFilePermission(path string, perm string) error {
 			if parentPath == path {
 				return errPermissionDenied
 			}
+			if err := fs.checkBackslashRule(path, perm, false); err != nil {
+				return err
+			}
 			if !p.Superuser() && matchingAclPrefix(p, path) != matchingAclPrefix(p, parentPath) && !p.Allowed(path, perm, false) {
 				glog.V(0).Infof("permission denied for user %s on absent path %s for permission %s", p.Name(), path, perm)
 				return errPermissionDenied
@@ -96,8 +101,13 @@ func (fs *SftpServer) CheckFilePermission(path string, perm string) error {
 
 	// Handle symlinks by resolving them
 	if target := entry.Attributes.GetSymlinkTarget(); target != "" && !entry.IsDirectory {
+		link := entry
 		entry, err = fs.getEntry(target)
 		if err != nil {
+			// only who may use the link learns where it points
+			if denied := fs.checkEntryPermission(path, link, perm); denied != nil {
+				return denied
+			}
 			return fmt.Errorf("failed to get entry for resolved path %s: %w", target, err)
 		}
 	}
@@ -117,6 +127,9 @@ func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, p
 	// Special case: root user always has permission
 	if p.Superuser() {
 		return nil
+	}
+	if err := fs.checkBackslashRule(path, perm, entry.IsDirectory); err != nil {
+		return err
 	}
 
 	// Check if path is within user's home directory and has explicit permissions
@@ -142,6 +155,37 @@ func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, p
 		}
 	}
 	glog.V(0).Infof("permission denied for user %s on path %s for permission %s", p.Name(), path, perm)
+	return errPermissionDenied
+}
+
+// backslashRuleAllows holds a name with "\" to the rule for the path it spells
+// with "/": the remote of a mounted directory may store the file there.
+func backslashRuleAllows(p user.Principal, path, perm string, isDir bool) bool {
+	if p.Superuser() || !strings.Contains(path, `\`) {
+		return true
+	}
+	// A "\" that the matching rule itself spells out is meant literally.
+	rule := matchingAclPrefix(p, path)
+	rest := slashPath(path[len(rule):])
+	// With ".." the rule would depend on where the directory of the name is.
+	if slices.Contains(strings.Split(rest, "/"), "..") {
+		return false
+	}
+	slashed := stdpath.Clean(rule + rest)
+	return matchingAclPrefix(p, slashed) == rule || p.Allowed(slashed, perm, isDir)
+}
+
+func slashPath(path string) string { return strings.ReplaceAll(path, `\`, "/") }
+
+func (fs *SftpServer) checkBackslashRule(path string, perm string, isDir bool) error {
+	p := fs.currentPrincipal()
+	if p == nil {
+		return errPermissionDenied
+	}
+	if backslashRuleAllows(p, path, perm, isDir) {
+		return nil
+	}
+	glog.V(0).Infof("permission denied for user %s on path %s for permission %s: the rule for %s applies", p.Name(), path, perm, slashPath(path))
 	return errPermissionDenied
 }
 

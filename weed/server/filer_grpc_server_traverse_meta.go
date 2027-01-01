@@ -26,7 +26,9 @@ func (fs *FilerServer) TraverseBfsMetadata(req *filer_pb.TraverseBfsMetadataRequ
 
 	excludedTrie := ptrie.New[bool]()
 	for _, excluded := range req.ExcludedPrefixes {
-		excludedTrie.Put([]byte(excluded), true)
+		if excluded != "" { // names no path, and the trie panics on it
+			excludedTrie.Put([]byte(excluded), true)
+		}
 	}
 
 	ctx := stream.Context()

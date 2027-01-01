@@ -4,11 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"google.golang.org/protobuf/proto"
 )
 
 func (store *PostgresStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiConfiguration, error) {
@@ -70,7 +74,7 @@ func (store *PostgresStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3Ap
 			}
 		}
 
-		credRows, err := store.db.QueryContext(ctx, "SELECT access_key, secret_key, status FROM credentials WHERE username = $1", username)
+		credRows, err := store.db.QueryContext(ctx, "SELECT access_key, secret_key, status FROM credentials WHERE username = $1 ORDER BY id", username)
 		if err != nil {
 			return nil, fmt.Errorf("failed to query credentials for user %s: %v", username, err)
 		}
@@ -428,6 +432,11 @@ func (store *PostgresStore) CreateUser(ctx context.Context, identity *iam_pb.Ide
 		"INSERT INTO users (username, email, account_data, actions, policy_names, certificates, disabled, tags) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
 		identity.Name, "", jsonbParam(accountDataJSON), jsonbParam(actionsJSON), jsonbParam(policyNamesJSON), jsonbParam(certificatesJSON), identity.Disabled, jsonbParam(tagsJSON))
 	if err != nil {
+		// Another server was first, after the check above.
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return credential.ErrUserAlreadyExists
+		}
 		glog.Errorf("credential postgres: CreateUser insert failed user=%s: %v", identity.Name, err)
 		return fmt.Errorf("failed to insert user: %w", err)
 	}
@@ -455,13 +464,26 @@ func (store *PostgresStore) GetUser(ctx context.Context, username string) (*iam_
 	if !store.configured {
 		return nil, fmt.Errorf("store not configured")
 	}
+	return getUser(ctx, store.db, username, "")
+}
 
+// querier is a database or a transaction.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// forUpdate locks the row that a query reads until the end of the transaction. The access keys of
+// a user need no lock of their own: to add or to delete one takes a lock on the row of the user.
+const forUpdate = " FOR UPDATE"
+
+func getUser(ctx context.Context, db querier, username, lock string) (*iam_pb.Identity, error) {
 	var email string
 	var accountDataJSON, actionsJSON, policyNamesJSON, certificatesJSON, tagsJSON []byte
 	var disabled bool
 
-	err := store.db.QueryRowContext(ctx,
-		"SELECT email, account_data, actions, policy_names, certificates, disabled, tags FROM users WHERE username = $1",
+	err := db.QueryRowContext(ctx,
+		"SELECT email, account_data, actions, policy_names, certificates, disabled, tags FROM users WHERE username = $1"+lock,
 		username).Scan(&email, &accountDataJSON, &actionsJSON, &policyNamesJSON, &certificatesJSON, &disabled, &tagsJSON)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -507,7 +529,7 @@ func (store *PostgresStore) GetUser(ctx context.Context, username string) (*iam_
 		}
 	}
 
-	rows, err := store.db.QueryContext(ctx, "SELECT access_key, secret_key, status FROM credentials WHERE username = $1", username)
+	rows, err := db.QueryContext(ctx, "SELECT access_key, secret_key, status FROM credentials WHERE username = $1 ORDER BY id", username)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query credentials: %w", err)
 	}
@@ -528,35 +550,96 @@ func (store *PostgresStore) GetUser(ctx context.Context, username string) (*iam_
 		return nil, fmt.Errorf("failed iterating credential rows: %w", err)
 	}
 
+	accountRows, err := db.QueryContext(ctx, "SELECT id FROM service_accounts WHERE content->>'parent_user' = $1 ORDER BY created_at, id", username)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query service accounts: %w", err)
+	}
+	defer accountRows.Close()
+	for accountRows.Next() {
+		var id string
+		if err := accountRows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("failed to scan service account: %w", err)
+		}
+		identity.ServiceAccountIds = append(identity.ServiceAccountIds, id)
+	}
+	if err := accountRows.Err(); err != nil {
+		return nil, fmt.Errorf("failed iterating service account rows: %w", err)
+	}
+
 	glog.V(2).Infof("credential postgres: GetUser user=%s credentials=%d actions=%d", username, len(identity.Credentials), len(identity.Actions))
 	return identity, nil
 }
 
 func (store *PostgresStore) UpdateUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
+	_, err := store.replaceUser(ctx, username, nil, identity)
+	return err
+}
+
+// ChangeUser implements credential.RecordChanger
+func (store *PostgresStore) ChangeUser(ctx context.Context, username string, change func(identity *iam_pb.Identity) error) error {
+	stored, err := store.GetUser(ctx, username)
+	if err != nil {
+		return err
+	}
+	return changeRecord(stored, change, func(read, changed *iam_pb.Identity) (*iam_pb.Identity, error) {
+		return store.replaceUser(ctx, username, read, changed)
+	})
+}
+
+// maxChangeAttempts bounds how often changeRecord starts over. Each time another server has
+// saved a change.
+const maxChangeAttempts = 30
+
+// changeRecord applies change to a record that was read, and has replace save the result over
+// that. If replace returns another record, which is stored by then, it starts over from that.
+// No transaction is open while change runs, which may use the store.
+func changeRecord[T proto.Message](stored T, change func(T) error, replace func(read, changed T) (current T, err error)) error {
+	for range maxChangeAttempts {
+		changed := proto.Clone(stored).(T)
+		if err := change(changed); err != nil {
+			return err
+		}
+		current, err := replace(stored, changed)
+		if err != nil || !current.ProtoReflect().IsValid() { // nil: it is saved
+			return err
+		}
+		stored = current
+	}
+	return fmt.Errorf("gave up after %d attempts, the record keeps changing", maxChangeAttempts)
+}
+
+// replaceUser writes a user. If read is given and the user is not like that any more, it writes
+// nothing and returns the user as it is stored now.
+func (store *PostgresStore) replaceUser(ctx context.Context, username string, read, identity *iam_pb.Identity) (current *iam_pb.Identity, err error) {
 	if !store.configured {
-		return fmt.Errorf("store not configured")
+		return nil, fmt.Errorf("store not configured")
 	}
 
 	tx, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
+		return nil, fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer tx.Rollback()
 
-	var count int
-	err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM users WHERE username = $1", username).Scan(&count)
+	current, err = getUser(ctx, tx, username, forUpdate)
 	if err != nil {
-		return fmt.Errorf("failed to check user existence: %w", err)
+		return nil, err
 	}
-	if count == 0 {
-		return credential.ErrUserNotFound
+	if read != nil && !proto.Equal(read, current) {
+		return current, nil
+	}
+	if newName := identity.Name; newName != "" && newName != username {
+		if err := renameUser(ctx, tx, username, newName); err != nil {
+			return nil, err
+		}
+		username = newName
 	}
 
 	var accountDataJSON []byte
 	if identity.Account != nil {
 		accountDataJSON, err = json.Marshal(identity.Account)
 		if err != nil {
-			return fmt.Errorf("failed to marshal account data: %w", err)
+			return nil, fmt.Errorf("failed to marshal account data: %w", err)
 		}
 	}
 
@@ -564,7 +647,7 @@ func (store *PostgresStore) UpdateUser(ctx context.Context, username string, ide
 	if identity.Actions != nil {
 		actionsJSON, err = json.Marshal(identity.Actions)
 		if err != nil {
-			return fmt.Errorf("failed to marshal actions: %w", err)
+			return nil, fmt.Errorf("failed to marshal actions: %w", err)
 		}
 	}
 
@@ -572,7 +655,7 @@ func (store *PostgresStore) UpdateUser(ctx context.Context, username string, ide
 	if identity.PolicyNames != nil {
 		policyNamesJSON, err = json.Marshal(identity.PolicyNames)
 		if err != nil {
-			return fmt.Errorf("failed to marshal policy names: %w", err)
+			return nil, fmt.Errorf("failed to marshal policy names: %w", err)
 		}
 	}
 
@@ -580,7 +663,7 @@ func (store *PostgresStore) UpdateUser(ctx context.Context, username string, ide
 	if identity.Certificates != nil {
 		certificatesJSON, err = json.Marshal(identity.Certificates)
 		if err != nil {
-			return fmt.Errorf("failed to marshal certificates: %w", err)
+			return nil, fmt.Errorf("failed to marshal certificates: %w", err)
 		}
 	}
 
@@ -588,7 +671,7 @@ func (store *PostgresStore) UpdateUser(ctx context.Context, username string, ide
 	if identity.Tags != nil {
 		tagsJSON, err = json.Marshal(identity.Tags)
 		if err != nil {
-			return fmt.Errorf("failed to marshal tags: %w", err)
+			return nil, fmt.Errorf("failed to marshal tags: %w", err)
 		}
 	}
 
@@ -597,12 +680,12 @@ func (store *PostgresStore) UpdateUser(ctx context.Context, username string, ide
 		username, "", jsonbParam(accountDataJSON), jsonbParam(actionsJSON), jsonbParam(policyNamesJSON), jsonbParam(certificatesJSON), identity.Disabled, jsonbParam(tagsJSON))
 	if err != nil {
 		glog.Errorf("credential postgres: UpdateUser failed user=%s: %v", username, err)
-		return fmt.Errorf("failed to update user: %w", err)
+		return nil, fmt.Errorf("failed to update user: %w", err)
 	}
 
 	_, err = tx.ExecContext(ctx, "DELETE FROM credentials WHERE username = $1", username)
 	if err != nil {
-		return fmt.Errorf("failed to delete existing credentials: %w", err)
+		return nil, fmt.Errorf("failed to delete existing credentials: %w", err)
 	}
 
 	for _, cred := range identity.Credentials {
@@ -610,17 +693,17 @@ func (store *PostgresStore) UpdateUser(ctx context.Context, username string, ide
 			"INSERT INTO credentials (username, access_key, secret_key, status) VALUES ($1, $2, $3, $4)",
 			username, cred.AccessKey, cred.SecretKey, cred.Status)
 		if err != nil {
-			return fmt.Errorf("failed to insert credential: %w", err)
+			return nil, fmt.Errorf("failed to insert credential: %w", err)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		glog.Errorf("credential postgres: UpdateUser commit failed user=%s: %v", username, err)
-		return fmt.Errorf("failed to commit update user %s: %w", username, err)
+		return nil, fmt.Errorf("failed to commit update user %s: %w", username, err)
 	}
 
 	glog.V(0).Infof("credential postgres: UpdateUser user=%s credentials=%d", username, len(identity.Credentials))
-	return nil
+	return nil, nil
 }
 
 func (store *PostgresStore) DeleteUser(ctx context.Context, username string) error {
@@ -674,16 +757,26 @@ func (store *PostgresStore) RenameUser(ctx context.Context, oldName, newName str
 	}
 	defer tx.Rollback()
 
+	if err := renameUser(ctx, tx, oldName, newName); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		glog.Errorf("credential postgres: RenameUser commit failed %s -> %s: %v", oldName, newName, err)
+		return fmt.Errorf("failed to commit rename %s -> %s: %w", oldName, newName, err)
+	}
+
+	glog.V(0).Infof("credential postgres: RenameUser %s -> %s", oldName, newName)
+	return nil
+}
+
+func renameUser(ctx context.Context, tx *sql.Tx, oldName, newName string) error {
 	// Refuse if oldName is missing or newName already exists, so the
 	// caller surfaces a recognisable error instead of a constraint
 	// violation midway through.
-	var oldExists, newExists bool
-	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM users WHERE username = $1)", oldName).Scan(&oldExists); err != nil {
-		return fmt.Errorf("failed to check old user %s: %w", oldName, err)
+	if _, err := getUser(ctx, tx, oldName, forUpdate); err != nil {
+		return err
 	}
-	if !oldExists {
-		return credential.ErrUserNotFound
-	}
+	var newExists bool
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM users WHERE username = $1)", newName).Scan(&newExists); err != nil {
 		return fmt.Errorf("failed to check new user %s: %w", newName, err)
 	}
@@ -696,6 +789,10 @@ func (store *PostgresStore) RenameUser(ctx context.Context, oldName, newName str
 		 SELECT $1, email, account_data, actions, policy_names, certificates, disabled, tags, created_at, CURRENT_TIMESTAMP
 		 FROM users WHERE username = $2`,
 		newName, oldName); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return credential.ErrUserAlreadyExists
+		}
 		return fmt.Errorf("failed to insert renamed user %s: %w", newName, err)
 	}
 
@@ -713,13 +810,6 @@ func (store *PostgresStore) RenameUser(ctx context.Context, oldName, newName str
 		"DELETE FROM users WHERE username = $1", oldName); err != nil {
 		return fmt.Errorf("failed to drop old user %s: %w", oldName, err)
 	}
-
-	if err := tx.Commit(); err != nil {
-		glog.Errorf("credential postgres: RenameUser commit failed %s -> %s: %v", oldName, newName, err)
-		return fmt.Errorf("failed to commit rename %s -> %s: %w", oldName, newName, err)
-	}
-
-	glog.V(0).Infof("credential postgres: RenameUser %s -> %s", oldName, newName)
 	return nil
 }
 
@@ -802,7 +892,17 @@ func (store *PostgresStore) DeleteAccessKey(ctx context.Context, username string
 		return fmt.Errorf("store not configured")
 	}
 
-	result, err := store.db.ExecContext(ctx,
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	// A change of the user that has read the key writes it again.
+	if _, err := getUser(ctx, tx, username, forUpdate); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx,
 		"DELETE FROM credentials WHERE username = $1 AND access_key = $2",
 		username, accessKey)
 	if err != nil {
@@ -816,15 +916,10 @@ func (store *PostgresStore) DeleteAccessKey(ctx context.Context, username string
 	}
 
 	if rowsAffected == 0 {
-		var count int
-		err = store.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM users WHERE username = $1", username).Scan(&count)
-		if err != nil {
-			return fmt.Errorf("failed to check user existence: %w", err)
-		}
-		if count == 0 {
-			return credential.ErrUserNotFound
-		}
 		return credential.ErrAccessKeyNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit the delete of access key %s: %w", accessKey, err)
 	}
 
 	glog.V(0).Infof("credential postgres: DeleteAccessKey user=%s accessKey=%s", username, accessKey)
@@ -832,31 +927,21 @@ func (store *PostgresStore) DeleteAccessKey(ctx context.Context, username string
 }
 
 func (store *PostgresStore) AttachUserPolicy(ctx context.Context, username string, policyName string) error {
-	if !store.configured {
-		return fmt.Errorf("store not configured")
-	}
-
-	identity, err := store.GetUser(ctx, username)
-	if err != nil {
-		return err
-	}
-
-	policy, err := store.GetPolicy(ctx, policyName)
-	if err != nil {
-		return err
-	}
-	if policy == nil {
-		return credential.ErrPolicyNotFound
-	}
-
-	for _, p := range identity.PolicyNames {
-		if p == policyName {
+	err := store.ChangeUser(ctx, username, func(identity *iam_pb.Identity) error {
+		policy, err := store.GetPolicy(ctx, policyName)
+		if err != nil {
+			return err
+		}
+		if policy == nil {
+			return credential.ErrPolicyNotFound
+		}
+		if slices.Contains(identity.PolicyNames, policyName) {
 			return credential.ErrPolicyAlreadyAttached
 		}
-	}
-
-	identity.PolicyNames = append(identity.PolicyNames, policyName)
-	if err := store.UpdateUser(ctx, username, identity); err != nil {
+		identity.PolicyNames = append(identity.PolicyNames, policyName)
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 
@@ -865,31 +950,14 @@ func (store *PostgresStore) AttachUserPolicy(ctx context.Context, username strin
 }
 
 func (store *PostgresStore) DetachUserPolicy(ctx context.Context, username string, policyName string) error {
-	if !store.configured {
-		return fmt.Errorf("store not configured")
-	}
-
-	identity, err := store.GetUser(ctx, username)
-	if err != nil {
-		return err
-	}
-
-	found := false
-	var newPolicyNames []string
-	for _, p := range identity.PolicyNames {
-		if p == policyName {
-			found = true
-		} else {
-			newPolicyNames = append(newPolicyNames, p)
+	err := store.ChangeUser(ctx, username, func(identity *iam_pb.Identity) error {
+		if !slices.Contains(identity.PolicyNames, policyName) {
+			return credential.ErrPolicyNotAttached
 		}
-	}
-
-	if !found {
-		return credential.ErrPolicyNotAttached
-	}
-
-	identity.PolicyNames = newPolicyNames
-	if err := store.UpdateUser(ctx, username, identity); err != nil {
+		identity.PolicyNames = slices.DeleteFunc(identity.PolicyNames, func(name string) bool { return name == policyName })
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 

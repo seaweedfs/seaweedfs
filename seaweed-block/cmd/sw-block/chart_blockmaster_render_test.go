@@ -159,6 +159,9 @@ func renderChartText(t *testing.T, name string, edit func(values map[string]any)
 			return v, nil
 		},
 		"add": func(a, b any) int { return toInt(a) + toInt(b) },
+		"kindIs": func(kind string, v any) bool {
+			return (kind == "invalid" && v == nil) || v != nil && reflect.TypeOf(v).Kind().String() == kind
+		},
 		"hasKey": func(m map[string]any, k string) bool {
 			_, ok := m[k]
 			return ok

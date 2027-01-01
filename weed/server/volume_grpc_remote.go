@@ -38,6 +38,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/netguard"
 )
 
+// maxRemoteCacheChunkSize is the largest chunk that the filer caches a remote
+// object in. A volume server holds it in memory; -fileSizeLimitMB has this default.
+const maxRemoteCacheChunkSize = 256 << 20
+
 // validateRemoteEndpoint returns an error if the supplied S3 endpoint is not
 // safe to dial from a server that has network access to cluster-internal
 // hosts. It rejects empty/non-http(s) schemes, loopback/link-local/
@@ -539,8 +543,9 @@ func (vs *VolumeServer) FetchAndWriteNeedle(ctx context.Context, req *volume_ser
 
 	// The remote clients allocate size bytes up front, read the whole object for
 	// size 0, and index into the path.
-	if req.Offset < 0 || req.Size <= 0 || req.Size > needle.MaxNeedleDataSize {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid read range: offset %d size %d", req.Offset, req.Size)
+	sizeLimit := min(max(vs.fileSizeLimitBytes, maxRemoteCacheChunkSize), needle.MaxNeedleDataSize)
+	if req.Offset < 0 || req.Size <= 0 || req.Size > sizeLimit {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid read range: offset %d size %d, limit %d", req.Offset, req.Size, sizeLimit)
 	}
 	remoteStorageLocation := req.RemoteLocation
 	if remoteStorageLocation.GetPath() == "" {

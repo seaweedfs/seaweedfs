@@ -290,7 +290,7 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 	// 1. Check if user is admin (admins can modify any ACL)
 	if !isAdmin {
 		// 2. Check object ownership - only object owner can modify ACL (unless admin)
-		if objectOwner != amzAccountId && !aclsDisabled {
+		if objectOwner != amzAccountId && !isFormerOwner(r, objectOwner) && !aclsDisabled {
 			glog.V(3).Infof("PutObjectAclHandler: Access denied - user %s is not owner of object %s/%s (owner: %s)",
 				amzAccountId, bucket, object, objectOwner)
 			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
@@ -319,9 +319,6 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 	grants, errCode := ExtractAcl(r, s3a.iam, bucketOwnership, bucketOwnerId, objectOwner, amzAccountId)
 	if errCode == s3err.ErrNone && aclsDisabled {
 		errCode = s3err.ErrAccessControlListNotSupported
-	}
-	if errCode == s3err.ErrNone {
-		errCode = rejectPublicGrants(bucketConfig, grants)
 	}
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
@@ -359,6 +356,9 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 			return false, errObjectWrittenDuringUpdate
 		}
 		if err := refusal(s3a.recheckPolicyWithObjectEntry(r, bucket, object, putAction, current.Extended, "PutObjectAclHandler")); err != nil {
+			return false, err
+		}
+		if err := refusal(s3a.mayStoreGrants(bucket, grants)); err != nil {
 			return false, err
 		}
 		previousACL = append([]byte(nil), current.GetExtended()[s3_constants.ExtAmzAclKey]...)

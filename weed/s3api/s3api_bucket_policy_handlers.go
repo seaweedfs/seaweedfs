@@ -25,7 +25,8 @@ const BUCKET_POLICY_METADATA_KEY = "s3-bucket-policy"
 
 // Sentinel errors for bucket policy operations
 var (
-	ErrPolicyNotFound = errors.New("bucket policy not found")
+	ErrPolicyNotFound   = errors.New("bucket policy not found")
+	errPolicyUnreadable = errors.New("failed to parse stored bucket policy")
 	// ErrBucketNotFound is already defined in s3api_object_retention.go
 )
 
@@ -91,7 +92,7 @@ func (s3a *S3ApiServer) PutBucketPolicyHandler(w http.ResponseWriter, r *http.Re
 	}
 
 	// Parse and validate policy document
-	var submitted policy_engine.SubmittedPolicy
+	submitted := policy_engine.SubmittedPolicy{Bucket: bucket}
 	policyDoc := &submitted.PolicyDocument
 	err = json.Unmarshal(body, &submitted)
 	if err == nil {
@@ -124,23 +125,6 @@ func (s3a *S3ApiServer) PutBucketPolicyHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// Immediately load into policy engine to avoid race condition
-	// (The subscription system will also do this async, but we want immediate effect)
-	if s3a.policyEngine != nil {
-		if err := s3a.policyEngine.LoadBucketPolicyFromCache(bucket, policyDoc); err != nil {
-			glog.Warningf("Failed to immediately load bucket policy into engine for %s: %v", bucket, err)
-			// Don't fail the request since the subscription will eventually sync it
-		}
-	}
-
-	// Update IAM integration with new bucket policy
-	if s3a.iam != nil && s3a.iam.iamIntegration != nil {
-		if err := s3a.updateBucketPolicyInIAM(bucket, policyDoc); err != nil {
-			glog.Errorf("Failed to update IAM with bucket policy: %v", err)
-			// Don't fail the request, but log the warning
-		}
-	}
-
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -163,7 +147,7 @@ func (s3a *S3ApiServer) DeleteBucketPolicyHandler(w http.ResponseWriter, r *http
 	}
 
 	// Check if bucket policy exists
-	if _, err := s3a.getBucketPolicy(bucket); err != nil {
+	if _, err := s3a.getBucketPolicy(bucket); err != nil && !errors.Is(err, errPolicyUnreadable) {
 		if errors.Is(err, ErrPolicyNotFound) {
 			w.WriteHeader(http.StatusNoContent)
 		} else if errors.Is(err, ErrBucketNotFound) {
@@ -186,23 +170,6 @@ func (s3a *S3ApiServer) DeleteBucketPolicyHandler(w http.ResponseWriter, r *http
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		}
 		return
-	}
-
-	// Immediately remove from policy engine to avoid race condition
-	// (The subscription system will also do this async, but we want immediate effect)
-	if s3a.policyEngine != nil {
-		if err := s3a.policyEngine.DeleteBucketPolicy(bucket); err != nil {
-			glog.Warningf("Failed to immediately remove bucket policy from engine for %s: %v", bucket, err)
-			// Don't fail the request since the subscription will eventually sync it
-		}
-	}
-
-	// Update IAM integration to remove bucket policy
-	if s3a.iam != nil && s3a.iam.iamIntegration != nil {
-		if err := s3a.removeBucketPolicyFromIAM(bucket); err != nil {
-			glog.Errorf("Failed to remove bucket policy from IAM: %v", err)
-			// Don't fail the request, but log the warning
-		}
 	}
 
 	w.WriteHeader(http.StatusNoContent)
@@ -232,7 +199,7 @@ func (s3a *S3ApiServer) getBucketPolicy(bucket string) (*policy_engine.PolicyDoc
 		}
 
 		if err := json.Unmarshal(policyJSON, &policyDoc); err != nil {
-			return fmt.Errorf("failed to parse stored bucket policy: %v", err)
+			return fmt.Errorf("%w: %v", errPolicyUnreadable, err)
 		}
 
 		return nil
@@ -294,54 +261,75 @@ func (s3a *S3ApiServer) updateBucketPolicyInIAM(bucket string, policyDoc *policy
 // ensureBucketPolicyInIAM backfills the IAM mirror for a policy the
 // subscription never saw change (one that predates the IAM integration).
 // Called from the lazy bucket-config load; a mirror of the same policy is left alone.
-func (s3a *S3ApiServer) ensureBucketPolicyInIAM(bucket string, policyJSON []byte) {
+// A mirror of a bucket without a policy is removed: kept on the filer, it outlives
+// what was deleted while no gateway ran. Reports whether that worked.
+func (s3a *S3ApiServer) ensureBucketPolicyInIAM(bucket string, c *bucketCopy) bool {
 	iamManager := s3a.bucketPolicyIAMManager()
 	if iamManager == nil {
-		return
+		return true
 	}
 
-	wrote, err := iamManager.EnsureBucketPolicy(context.Background(), bucket, policyJSON)
+	wrote, err := iamManager.EnsureBucketPolicy(context.Background(), bucket, c.entry.Extended[BUCKET_POLICY_METADATA_KEY])
 	if err != nil {
 		glog.Warningf("backfill bucket policy for %s into IAM: %v", bucket, err)
-		return
+		return false
 	}
-	if !wrote {
-		return
+	if wrote {
+		s3a.settleBucketPolicyMirror(bucket, c)
 	}
+	return true
+}
 
-	// The check-then-write above can race a concurrent policy change or
-	// delete: the event-driven mirror may have landed in between, and this
-	// write would then have re-stored bytes that are already stale - with
-	// no later event to heal it. Reconcile against a fresh entry read,
-	// which is authoritative; anything changing after this read fires its
-	// own event, and the mirror for it finds this write already present.
-	entry, err := s3a.getBucketEntry(bucket)
-	if err != nil {
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			if err := s3a.removeBucketPolicyFromIAM(bucket); err != nil {
-				glog.Warningf("remove bucket policy for %s from IAM: %v", bucket, err)
+// settleBucketPolicyMirror follows each write of the mirror, which was made for
+// mirrored. Another goroutine may have mirrored a newer version before that
+// write landed; the newest one is then written again, and read first if it is not
+// at hand.
+func (s3a *S3ApiServer) settleBucketPolicyMirror(bucket string, mirrored *bucketCopy) {
+	if s3a.bucketPolicyIAMManager() == nil {
+		return
+	}
+	for c := s3a.bucketCopies.get(bucket); c != mirrored; c = s3a.bucketCopies.get(bucket) {
+		if !c.atHand() {
+			// What was read counts, as there may be no room to keep it.
+			var read *bucketCopy
+			if err := s3a.loadBucket(bucket, func(c *bucketCopy) { read = c }); err != nil {
+				glog.Warningf("read bucket %s to mirror its policy to IAM: %v", bucket, err)
+				return
+			}
+			if c = read; c == nil {
+				if c = s3a.bucketCopies.get(bucket); c != nil && !c.atHand() {
+					continue // it was changed again
+				}
 			}
 		}
-		return
-	}
-	current := entry.Extended[BUCKET_POLICY_METADATA_KEY]
-	if bytes.Equal(current, policyJSON) {
-		return
-	}
-	if len(current) == 0 {
-		if err := s3a.removeBucketPolicyFromIAM(bucket); err != nil {
-			glog.Warningf("remove bucket policy for %s from IAM: %v", bucket, err)
+		if err := s3a.writeBucketPolicyMirror(bucket, c); err != nil {
+			glog.Warningf("mirror bucket policy for %s to IAM: %v", bucket, err)
 		}
-		return
+		mirrored = c
+	}
+}
+
+// mirrorNewestBucketPolicy mirrors the policy after an event that could not be
+// taken as the newest version.
+func (s3a *S3ApiServer) mirrorNewestBucketPolicy(bucket string) {
+	if !s3a.bucketCopies.get(bucket).atHand() {
+		if err := s3a.loadBucket(bucket, nil); err != nil {
+			glog.Warningf("read bucket %s after its policy changed: %v", bucket, err)
+			return
+		}
+	}
+	s3a.settleBucketPolicyMirror(bucket, &bucketCopy{})
+}
+
+func (s3a *S3ApiServer) writeBucketPolicyMirror(bucket string, c *bucketCopy) error {
+	if !c.hasPolicy() {
+		return s3a.removeBucketPolicyFromIAM(bucket)
 	}
 	var policyDoc policy_engine.PolicyDocument
-	if err := json.Unmarshal(current, &policyDoc); err != nil {
-		glog.Warningf("backfill bucket policy for %s into IAM: parse: %v", bucket, err)
-		return
+	if err := json.Unmarshal(c.entry.Extended[BUCKET_POLICY_METADATA_KEY], &policyDoc); err != nil {
+		return err
 	}
-	if err := s3a.updateBucketPolicyInIAM(bucket, &policyDoc); err != nil {
-		glog.Warningf("backfill bucket policy for %s into IAM: %v", bucket, err)
-	}
+	return s3a.updateBucketPolicyInIAM(bucket, &policyDoc)
 }
 
 // removeBucketPolicyFromIAM removes the bucket policy from the IAM system
@@ -467,6 +455,9 @@ func (s3a *S3ApiServer) PutPublicAccessBlockHandler(w http.ResponseWriter, r *ht
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return
 	}
+	if !s3a.iam.untrackInFlight(r) {
+		return
+	}
 	if errCode := s3a.updateBucketConfig(bucket, func(bucketConfig *BucketConfig) error {
 		bucketConfig.PublicAccessBlock = config
 		return nil
@@ -480,6 +471,9 @@ func (s3a *S3ApiServer) PutPublicAccessBlockHandler(w http.ResponseWriter, r *ht
 // DeletePublicAccessBlockHandler https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeletePublicAccessBlock.html
 func (s3a *S3ApiServer) DeletePublicAccessBlockHandler(w http.ResponseWriter, r *http.Request) {
 	bucket, _ := s3_constants.GetBucketAndObject(r)
+	if !s3a.iam.untrackInFlight(r) {
+		return
+	}
 	if errCode := s3a.updateBucketConfig(bucket, func(bucketConfig *BucketConfig) error {
 		bucketConfig.PublicAccessBlock = nil
 		return nil

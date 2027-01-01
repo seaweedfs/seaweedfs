@@ -60,6 +60,8 @@ message Identity {
     // the access ACL set for the mount's root, as the last chmod left it; the
     // root's permission bits go with it. Empty if there is none.
     bytes root_acl = 10;
+    // the last round of renewals of its routed locks: the next one is later
+    int64 posix_round = 11;
 }
 
 message Inode {
@@ -97,6 +99,8 @@ message Forgotten {
 message OpenFh {
     uint64 fh = 1;
     bool append = 2;
+    // the next close or fsync is to report that an append gave bytes up
+    bool append_lost = 3;
 }
 
 message BaseMark {
@@ -136,6 +140,12 @@ message FileHandle {
     // the commit stamp of the last rename made through this mount, which the
     // base does not have
     int64 renamed_ts_ns = 24;
+    // where the program has the end of what it appended last, and whether others
+    // were found to append the same bytes, or something else. 0 where that is
+    // not known, as once another open with O_APPEND has come since
+    uint64 appended_to = 25;
+    bool appended_same = 26;
+    bool appended_apart = 27;
 }
 
 message StreamEntry {
@@ -187,6 +197,18 @@ message RoutedRange {
 message RoutedKey {
     string key = 1;
     repeated RoutedRange ranges = 2;
+    // who has them, by file: empty from an earlier release
+    repeated RoutedHolder holders = 3;
+}
+
+message RoutedHolder {
+    uint64 inode = 1;
+    uint64 owner = 2;
+    bool is_flock = 3;
+    uint64 fh = 4;
+    repeated RoutedRange ranges = 5;
+    // the filer did not hear of an unlock on the key
+    bool unsettled = 6;
 }
 
 message NfsRecord {

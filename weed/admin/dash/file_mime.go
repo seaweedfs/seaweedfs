@@ -31,7 +31,8 @@ func init() {
 	// Register code and scripting languages
 	mime.AddExtensionType(".js", "application/javascript")
 	mime.AddExtensionType(".mjs", "application/javascript")
-	mime.AddExtensionType(".ts", "text/typescript")
+	// the filer and the S3 gateway answer with this table too, and there it is video
+	mime.AddExtensionType(".ts", "video/mp2t")
 	mime.AddExtensionType(".py", "text/x-python")
 	mime.AddExtensionType(".go", "text/x-go")
 	mime.AddExtensionType(".java", "text/x-java")
@@ -140,6 +141,9 @@ func normalizeMimeType(value string) string {
 
 func inferMimeTypeFromName(filename string) string {
 	ext := path.Ext(filename)
+	if strings.EqualFold(ext, ".ts") {
+		return "text/typescript"
+	}
 	if mimeType := mime.TypeByExtension(ext); mimeType != "" {
 		// mime.TypeByExtension can include parameters (e.g., charset), so we parse just the media type.
 		if mediaType, _, err := mime.ParseMediaType(mimeType); err == nil {

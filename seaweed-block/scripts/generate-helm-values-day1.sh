@@ -234,7 +234,7 @@ mkdir -p "$(dirname "$OUT")"
     echo "    internalIP: $(yaml_quote "$ip")"
     echo "    dataPort: $data_port"
     echo "    controlPort: $ctrl_port"
-    echo "    pool: $(yaml_quote "pool-a")"
+    echo "    totalBytes: 1073741824 # a larger volume gets no replica on this node"
     idx=$((idx + 1))
   done
 } >"$TMP_OUT"

@@ -84,29 +84,60 @@ func TestSTSActionDenyIgnoresRoleArnSpelling(t *testing.T) {
 	}
 }
 
-// Self-assumption and federation name no role, so an sts: Allow's Resource
-// does not narrow them.
-func TestSTSActionAllowWithoutRoleIgnoresResource(t *testing.T) {
+// An action on a federated user or on the caller itself is for the Resource that the
+// statement has. Only a Deny of sts:AssumeRole is for all of them.
+func TestSTSActionWithoutRoleMatchesResource(t *testing.T) {
 	engine := newMemoryPolicyEngine(t)
-	doc := &PolicyDocument{
-		Version: "2012-10-17",
-		Statement: []Statement{{
-			Effect:   "Allow",
-			Action:   []string{"sts:GetFederationToken"},
-			Resource: []string{"arn:aws:sts::000000000000:federated-user/alice"},
-		}},
-	}
-	res, err := engine.EvaluatePolicyDocument(context.Background(), &EvaluationContext{
-		Principal:      "arn:aws:iam::000000000000:user/alice",
-		Action:         "sts:GetFederationToken",
-		Resource:       "arn:aws:s3:::*",
-		RequestContext: map[string]interface{}{},
-	}, "identity-policy", doc, EffectDeny)
-	if err != nil {
-		t.Fatalf("evaluate: %v", err)
-	}
-	if res.Effect != EffectAllow {
-		t.Errorf("got %s", res.Effect)
+	const (
+		federation = "sts:GetFederationToken"
+		assume     = "sts:AssumeRole"
+		app        = "arn:aws:sts::000000000000:federated-user/app"
+		alice      = "arn:aws:iam::000000000000:user/alice"
+	)
+	for _, tt := range []struct {
+		effect, action   string
+		resource         string
+		not, app, itself bool
+	}{
+		{effect: "Allow", action: federation, resource: app, app: true},
+		{effect: "Allow", action: federation, resource: "arn:aws:sts::*:federated-user/a*", app: true},
+		{effect: "Allow", action: federation, resource: "arn:aws:sts::000000000000:federated-user/application"},
+		{effect: "Allow", action: federation, resource: "arn:aws:sts::000000000000:assumed-role/app"},
+		{effect: "Allow", action: federation, resource: app, not: true},
+		{effect: "Allow", action: "*", resource: "*", app: true, itself: true},
+		{effect: "Allow", action: "*", resource: "arn:aws:s3:::*"},
+		{effect: "Allow", action: "*", resource: "arn:aws:s3:::*", not: true, app: true, itself: true},
+		{effect: "Allow", action: assume, resource: alice, itself: true},
+		{effect: "Allow", action: assume, resource: "arn:aws:iam::000000000000:role/Reader"},
+		{effect: "Deny", action: federation, resource: app, app: true},
+		{effect: "Deny", action: federation, resource: "arn:aws:sts::federated-user/app", app: true},
+		{effect: "Deny", action: federation, resource: "arn:aws:sts::000000000000:federated-user/other"},
+		{effect: "Deny", action: federation, resource: app, not: true},
+		{effect: "Deny", action: "*", resource: "arn:aws:s3:::secret/*", itself: true},
+	} {
+		statement := Statement{Effect: tt.effect, Action: []string{tt.action}}
+		if tt.not {
+			statement.NotResource = []string{tt.resource}
+		} else {
+			statement.Resource = []string{tt.resource}
+		}
+		for _, request := range []struct {
+			action, resource string
+			want             bool
+		}{{federation, app, tt.app}, {assume, alice, tt.itself}} {
+			res, err := engine.EvaluatePolicyDocument(context.Background(), &EvaluationContext{
+				Principal:      alice,
+				Action:         request.action,
+				Resource:       request.resource,
+				RequestContext: map[string]interface{}{},
+			}, "identity-policy", &PolicyDocument{Version: "2012-10-17", Statement: []Statement{statement}}, EffectDeny)
+			if err != nil {
+				t.Fatalf("evaluate: %v", err)
+			}
+			if got := len(res.MatchingStatements) > 0; got != request.want {
+				t.Errorf("%+v on %s %s: matches %v", tt, request.action, request.resource, got)
+			}
+		}
 	}
 }
 

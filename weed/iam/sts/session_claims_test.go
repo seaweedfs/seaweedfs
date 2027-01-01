@@ -285,3 +285,18 @@ func TestSecretAccessKeyDeterminism(t *testing.T) {
 	assert.NotEqual(t, cred1.SessionToken, credOther.SessionToken,
 		"different session IDs must produce different session tokens")
 }
+
+// Sessions of earlier versions that a user assumed for itself look like those of a role
+// with the name of the user.
+func TestPrincipalOfUserSession(t *testing.T) {
+	for _, tt := range []struct{ roleArn, principal, want string }{
+		{"arn:aws:iam::000000000000:user/app", "arn:aws:sts::000000000000:assumed-role/app/s1", "arn:aws:sts::000000000000:assumed-role/user~app/s1"},
+		{"arn:aws:iam::000000000000:user/team/app", "arn:aws:sts::000000000000:assumed-role/team/app/s1", "arn:aws:sts::000000000000:assumed-role/user~team/app/s1"},
+		{"arn:aws:iam::000000000000:user/app", "arn:aws:sts::000000000000:assumed-role/user~app/s1", "arn:aws:sts::000000000000:assumed-role/user~app/s1"},
+		{"arn:aws:iam::000000000000:user/app", "arn:aws:sts::000000000000:federated-user/app", "arn:aws:sts::000000000000:federated-user/app"},
+		{"arn:aws:iam::000000000000:role/app", "arn:aws:sts::000000000000:assumed-role/app/s1", "arn:aws:sts::000000000000:assumed-role/app/s1"},
+	} {
+		claims := NewSTSSessionClaims("id", "issuer", time.Now().Add(time.Hour)).WithRoleInfo(tt.roleArn, "app:s1", tt.principal)
+		assert.Equal(t, tt.want, claims.ToSessionInfo(nil).Principal)
+	}
+}

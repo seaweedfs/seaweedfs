@@ -147,7 +147,7 @@ func streamChunksPrefetched(
 			gap := chunkView.ViewOffset - offset
 			remaining -= gap
 			glog.V(4).InfofCtx(ctx, "prefetch zero [%d,%d)", offset, chunkView.ViewOffset)
-			if err := writeZero(writer, gap); err != nil {
+			if err := writeZero(ctx, writer, gap); err != nil {
 				consumeErr = fmt.Errorf("write zero [%d,%d): %w", offset, chunkView.ViewOffset, err)
 				result.reader.Close()
 				break
@@ -223,7 +223,7 @@ func streamChunksPrefetched(
 	// Handle trailing zero-fill
 	if remaining > 0 {
 		glog.V(4).InfofCtx(ctx, "prefetch zero [%d,%d)", offset, offset+remaining)
-		if err := writeZero(writer, remaining); err != nil {
+		if err := writeZero(ctx, writer, remaining); err != nil {
 			return fmt.Errorf("write zero [%d,%d): %w", offset, offset+remaining, err)
 		}
 	}

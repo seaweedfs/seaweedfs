@@ -2,10 +2,14 @@ package weed_server
 
 import (
 	"encoding/hex"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestScopePosixLockOperationsUseReadWriteGrants(t *testing.T) {
@@ -64,11 +68,11 @@ func TestScopePosixLockOperationsUseReadWriteGrants(t *testing.T) {
 }
 
 func TestScopePosixLockHardLinkOperationsRequireWriteGrant(t *testing.T) {
-	id := []byte("known-hard-link")
+	id, record := scopeLinkRecord(t)
 	key := scopePosixLockKeyPrefix + "hl:" + hex.EncodeToString(id)
 
 	readOnly := newScopeHarness(t)
-	readOnly.fake.putKV(id, []byte("/buckets/t1/users/alice/workspace/file"))
+	readOnly.fake.putKV(id, record)
 	readOnlyClient := readOnly.client(scopedToken("alice", time.Hour, nil, []string{aliceWS}))
 	expectScopeForwarded(t, readOnly, "PosixLock", "GET_LK on a known hard link with a read-only grant", func() error {
 		_, err := readOnlyClient.PosixLock(scopeCtx(t), &filer_pb.PosixLockRequest{
@@ -88,7 +92,7 @@ func TestScopePosixLockHardLinkOperationsRequireWriteGrant(t *testing.T) {
 	})
 
 	write := newScopeHarness(t)
-	write.fake.putKV(id, []byte("/buckets/t1/users/alice/workspace/file"))
+	write.fake.putKV(id, record)
 	writeClient := write.client(scopedToken("alice", time.Hour, []string{aliceWS}, nil))
 	expectScopeForwarded(t, write, "PosixLock", "mutating a hard-link lock with a write grant", func() error {
 		_, err := writeClient.PosixLock(scopeCtx(t), &filer_pb.PosixLockRequest{
@@ -98,4 +102,54 @@ func TestScopePosixLockHardLinkOperationsRequireWriteGrant(t *testing.T) {
 		})
 		return err
 	})
+}
+
+func scopeLinkRecord(t *testing.T) (id, record []byte) {
+	t.Helper()
+	id = filer.NewHardLinkId()
+	record, err := (&filer.Entry{FullPath: "/buckets/t2/linked", HardLinkId: id, HardLinkCounter: 2}).EncodeAttributesAndChunks()
+	if err != nil {
+		t.Fatalf("encode link record: %v", err)
+	}
+	return id, record
+}
+
+// Stores keep entries next to key-value records, so a key that is no link gets
+// one answer whether or not something is stored under it.
+func TestScopePosixLockHardLinkIdOfSomethingElse(t *testing.T) {
+	entryRecord, err := (&filer.Entry{FullPath: "/buckets/t2/file"}).EncodeAttributesAndChunks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, otherLink := scopeLinkRecord(t)
+	for name, tc := range map[string]struct {
+		stored, missing string
+		value           []byte
+	}{
+		"entry key":             {"/buckets/t2\x00file", "/buckets/t2\x00none", entryRecord},
+		"entry key like an id":  {"/buckets/t2/abcd\x01", "/buckets/t2/efgh\x01", entryRecord},
+		"record of another id":  {"/buckets/t2/abcd\x01", "/buckets/t2/efgh\x01", otherLink},
+		"value that is no link": {"/buckets/t2/abcd\x01", "/buckets/t2/efgh\x01", []byte("value")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newScopeHarness(t)
+			h.fake.putKV([]byte(tc.stored), tc.value)
+			client := h.client(scopedToken("alice", time.Hour, nil, []string{aliceWS}))
+			answer := func(id string) string {
+				key := scopePosixLockKeyPrefix + "hl:" + hex.EncodeToString([]byte(id))
+				_, err := client.PosixLock(scopeCtx(t), &filer_pb.PosixLockRequest{
+					Key:  key,
+					Op:   filer_pb.PosixLockOp_GET_LK,
+					Lock: &filer_pb.PosixLockRange{},
+				})
+				if status.Code(err) != codes.PermissionDenied {
+					t.Errorf("%q: got %v, want a refusal", id, err)
+				}
+				return strings.ReplaceAll(status.Convert(err).Message(), hex.EncodeToString([]byte(id)), "ID")
+			}
+			if stored, missing := answer(tc.stored), answer(tc.missing); stored != missing {
+				t.Errorf("stored key is answered %q, missing one %q", stored, missing)
+			}
+		})
+	}
 }

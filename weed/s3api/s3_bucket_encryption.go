@@ -4,11 +4,11 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -112,16 +112,16 @@ func (s3a *S3ApiServer) PutBucketEncryptionHandler(w http.ResponseWriter, r *htt
 	bucket, _ := s3_constants.GetBucketAndObject(r)
 
 	// Read and parse the request body
-	body, err := io.ReadAll(r.Body)
+	body, err := readRequestBody(r, putBucketMiscConfigMaxBodyBytes)
 	if err != nil {
 		glog.Errorf("Failed to read request body: %v", err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+		s3err.WriteErrorResponse(w, r, requestBodyErrorCode(err, s3err.ErrInvalidRequest))
 		return
 	}
 	defer r.Body.Close()
 
 	var xmlConfig ServerSideEncryptionConfiguration
-	if err := xml.Unmarshal(body, &xmlConfig); err != nil {
+	if err := unmarshalXML(body, &xmlConfig); err != nil {
 		glog.Errorf("Failed to parse bucket encryption configuration: %v", err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return
@@ -151,6 +151,16 @@ func (s3a *S3ApiServer) PutBucketEncryptionHandler(w http.ResponseWriter, r *htt
 		}
 	}
 
+	// With a default that this server cannot do, the bucket would refuse every upload.
+	if !canEncryptWith(rule.ApplyServerSideEncryptionByDefault.SSEAlgorithm) {
+		errCode := s3err.ErrEncryptionNotConfigured
+		if _, bucketErr := s3a.getBucketConfig(bucket); bucketErr != s3err.ErrNone {
+			errCode = bucketErr
+		}
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
 	// Convert XML to protobuf configuration
 	encryptionConfig := encryptionConfigFromXML(&xmlConfig)
 
@@ -162,6 +172,15 @@ func (s3a *S3ApiServer) PutBucketEncryptionHandler(w http.ResponseWriter, r *htt
 	}
 
 	w.WriteHeader(http.StatusOK)
+}
+
+// canEncryptWith reports whether this server has what an algorithm needs: a key for SSE-S3, or
+// a KMS provider.
+func canEncryptWith(sseAlgorithm string) bool {
+	if sseAlgorithm == EncryptionTypeKMS {
+		return kms.IsKMSEnabled()
+	}
+	return GetSSES3KeyManager().IsConfigured()
 }
 
 // DeleteBucketEncryptionHandler handles DELETE bucket encryption requests
@@ -193,7 +212,7 @@ func (s3a *S3ApiServer) GetBucketEncryptionConfig(bucket string) (*s3_pb.Encrypt
 // directory that does not exist (directly, via the negative cache, or as a gRPC
 // NotFound from the filer writing to the vanished entry).
 func isBucketNotFoundErr(err error) bool {
-	return errors.Is(err, filer_pb.ErrNotFound) ||
+	return errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrBucketNotFound) ||
 		status.Code(err) == codes.NotFound ||
 		strings.Contains(err.Error(), "bucket directory not found")
 }
@@ -238,7 +257,7 @@ func (s3a *S3ApiServer) declaredEncryption(bucket string) (*s3_pb.EncryptionConf
 // updateEncryptionConfiguration updates the encryption configuration for a bucket
 func (s3a *S3ApiServer) updateEncryptionConfiguration(bucket string, encryptionConfig *s3_pb.EncryptionConfiguration) s3err.ErrorCode {
 	// Update using structured API
-	// Note: UpdateBucketEncryption -> UpdateBucketMetadata -> setBucketMetadata
+	// Note: UpdateBucketEncryption -> UpdateBucketMetadata
 	// already invalidates the cache synchronously after successful update
 	err := s3a.UpdateBucketEncryption(bucket, encryptionConfig)
 	if err != nil {
@@ -270,14 +289,14 @@ func (s3a *S3ApiServer) removeEncryptionConfiguration(bucket string) s3err.Error
 		case s3err.ErrNone:
 			return s3err.ErrMethodNotAllowed
 		case s3err.ErrNoSuchBucketEncryptionConfiguration:
-			return s3err.ErrNone
+			// Another gateway can have set one that is not in the cache here yet.
 		default:
 			return errCode
 		}
 	}
 
 	// Update using structured API
-	// Note: ClearBucketEncryption -> UpdateBucketMetadata -> setBucketMetadata
+	// Note: ClearBucketEncryption -> UpdateBucketMetadata
 	// already invalidates the cache synchronously after successful update
 	err = s3a.ClearBucketEncryption(bucket)
 	if err != nil {

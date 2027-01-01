@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
@@ -47,7 +48,7 @@ func writeJSON(w http.ResponseWriter, status int, body interface{}) {
 func writeError(w http.ResponseWriter, r *http.Request, status, code int, message string) {
 	instance := ""
 	if r != nil {
-		instance = r.URL.Path
+		instance = s3err.ErrorText(r.URL.Path)
 	}
 	writeJSON(w, status, errorResponse{Error: message, Code: code, Instance: instance})
 }

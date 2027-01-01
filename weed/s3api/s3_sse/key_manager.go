@@ -2,6 +2,7 @@ package s3_sse
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -29,7 +30,8 @@ import (
 // SSES3KeyManager manages SSE-S3 encryption keys using envelope encryption
 // Instead of storing keys in memory, it uses a super key (KEK) to encrypt/decrypt DEKs
 type SSES3KeyManager struct {
-	mu            sync.RWMutex
+	initMu        sync.Mutex           // held while the KEK is loaded, guards the fields below superKey
+	mu            sync.RWMutex         // guards superKey
 	superKey      []byte               // 256-bit master key (KEK - Key Encryption Key)
 	filerClient   filer_pb.FilerClient // Filer client for KEK persistence
 	kekPath       string               // Path in filer where KEK is stored (e.g., /etc/s3/sse_kek)
@@ -183,18 +185,15 @@ func deriveKeyFromSecret(secret string) ([]byte, error) {
 // loadFilerKEK tries to load the KEK from /etc/s3/sse_kek on the filer.
 // Returns the key bytes on success, nil if the file does not exist or filer
 // is not configured, or an error on transient failures (retries internally).
-func (km *SSES3KeyManager) loadFilerKEK() ([]byte, error) {
+// With rewrap, a file that is not in the current format is written in it.
+func (km *SSES3KeyManager) loadFilerKEK(rewrap bool) ([]byte, error) {
 	if km.filerClient == nil {
 		return nil, nil // no filer configured
 	}
 	var lastErr error
 	for i := 0; i < 10; i++ {
-		err := km.loadSuperKeyFromFiler()
+		key, err := km.loadSuperKeyFromFiler(rewrap)
 		if err == nil {
-			// loadSuperKeyFromFiler sets km.superKey; grab a copy
-			key := make([]byte, len(km.superKey))
-			copy(key, km.superKey)
-			km.superKey = nil // will be set by caller
 			return key, nil
 		}
 		if errors.Is(err, filer_pb.ErrNotFound) {
@@ -217,11 +216,27 @@ func (km *SSES3KeyManager) loadFilerKEK() ([]byte, error) {
 //  3. Existing /etc/s3/sse_kek on the filer (backward compat).
 //  4. SSE-S3 disabled (fail on first encrypt/decrypt attempt).
 func (km *SSES3KeyManager) InitializeWithFiler(filerClient filer_pb.FilerClient) error {
-	// Set filerClient under lock, then release — the rest may do slow I/O
-	// (filer retries with sleep) and must not block encrypt/decrypt callers.
-	km.mu.Lock()
+	km.initMu.Lock()
+	defer km.initMu.Unlock()
+	return km.initialize(filerClient, true)
+}
+
+// InitializeForReading initializes the key manager of a process that only
+// decrypts: with the configured passphrase, and without changing the file that
+// holds the KEK, which the S3 gateways have to be able to read.
+func (km *SSES3KeyManager) InitializeForReading(filerClient filer_pb.FilerClient) error {
+	km.initMu.Lock()
+	defer km.initMu.Unlock()
+	if passphrase := configuredKEKPassphrase(); passphrase != "" {
+		km.kekPassphrase = passphrase
+	}
+	return km.initialize(filerClient, false)
+}
+
+// initialize runs with initMu, and takes mu only to set the key: loading it may
+// do slow I/O (filer retries with sleep) and must not block encrypt/decrypt callers.
+func (km *SSES3KeyManager) initialize(filerClient filer_pb.FilerClient, rewrap bool) error {
 	km.filerClient = filerClient
-	km.mu.Unlock()
 
 	v := util.GetViper()
 	cfgKEK := v.GetString(SSES3KEKConfigKey) // hex-encoded, drop-in for filer file
@@ -240,7 +255,7 @@ func (km *SSES3KeyManager) InitializeWithFiler(filerClient filer_pb.FilerClient)
 		// Best-effort consistency check: if the filer file exists, warn on
 		// mismatch. A temporarily unreachable filer must not block startup
 		// when the operator has explicitly provided a KEK.
-		filerKey, err := km.loadFilerKEK()
+		filerKey, err := km.loadFilerKEK(rewrap)
 		if err != nil {
 			glog.Warningf("SSE-S3 KeyManager: could not reach filer to verify %s against %s: %v (proceeding with configured KEK)",
 				SSES3KEKConfigKey, km.kekPath, err)
@@ -259,7 +274,7 @@ func (km *SSES3KeyManager) InitializeWithFiler(filerClient filer_pb.FilerClient)
 		// If the filer still has a legacy KEK file, the operator must migrate
 		// existing data first — using a derived key would silently orphan
 		// objects encrypted with the old KEK.
-		filerKey, err := km.loadFilerKEK()
+		filerKey, err := km.loadFilerKEK(rewrap)
 		if err != nil {
 			glog.Warningf("SSE-S3 KeyManager: could not reach filer to check for legacy %s: %v (proceeding with configured key)",
 				km.kekPath, err)
@@ -275,7 +290,7 @@ func (km *SSES3KeyManager) InitializeWithFiler(filerClient filer_pb.FilerClient)
 
 	// --- Case 3: Load existing filer KEK (backward compatibility) ---
 	default:
-		filerKey, err := km.loadFilerKEK()
+		filerKey, err := km.loadFilerKEK(rewrap)
 		if err != nil {
 			return err
 		}
@@ -298,20 +313,20 @@ func (km *SSES3KeyManager) InitializeWithFiler(filerClient filer_pb.FilerClient)
 }
 
 // loadSuperKeyFromFiler loads the KEK from the filer
-func (km *SSES3KeyManager) loadSuperKeyFromFiler() error {
+func (km *SSES3KeyManager) loadSuperKeyFromFiler(rewrap bool) ([]byte, error) {
 	if km.filerClient == nil {
-		return fmt.Errorf("filer client not initialized")
+		return nil, fmt.Errorf("filer client not initialized")
 	}
 
 	// Get the entry from filer
 	entry, _, _, err := filer_pb.GetEntry(context.Background(), km.filerClient, util.FullPath(km.kekPath))
 	if err != nil {
-		return fmt.Errorf("failed to get KEK entry from filer: %w", err)
+		return nil, fmt.Errorf("failed to get KEK entry from filer: %w", err)
 	}
 
 	// Read the content
 	if len(entry.Content) == 0 {
-		return fmt.Errorf("KEK entry is empty")
+		return nil, fmt.Errorf("KEK entry is empty")
 	}
 
 	var key []byte
@@ -325,7 +340,7 @@ func (km *SSES3KeyManager) loadSuperKeyFromFiler() error {
 			// salt so the next restart picks up the stronger format. The
 			// version flag comes straight out of unwrapKEK, avoiding a second
 			// base64 decode pass over the same content.
-			if !wasV2 {
+			if !wasV2 && rewrap {
 				if rewrapped, wrapErr := km.wrapKEK(key); wrapErr != nil {
 					glog.Warningf("SSE-S3 KeyManager: failed to rewrap legacy fixed-salt KEK to v2: %v", wrapErr)
 				} else if updErr := km.updateKEKContent(rewrapped); updErr != nil {
@@ -338,10 +353,13 @@ func (km *SSES3KeyManager) loadSuperKeyFromFiler() error {
 			// Fall back: maybe this is a legacy plaintext hex KEK — try to decode and re-wrap
 			legacyKey, hexErr := hex.DecodeString(string(entry.Content))
 			if hexErr != nil || len(legacyKey) != SSES3KeySize {
-				return fmt.Errorf("failed to unwrap KEK: %w", err)
+				return nil, fmt.Errorf("failed to unwrap KEK: %w", err)
+			}
+			key = legacyKey
+			if !rewrap {
+				return key, nil
 			}
 			glog.Warningf("SSE-S3 KeyManager: migrating plaintext KEK to encrypted storage")
-			key = legacyKey
 			// Re-save in encrypted form. Both failure modes used to be swallowed,
 			// which left the KEK on disk in plaintext while startup proceeded —
 			// an operator setting a passphrase saw a silent no-op and no signal
@@ -360,16 +378,15 @@ func (km *SSES3KeyManager) loadSuperKeyFromFiler() error {
 		glog.Warningf("SSE-S3 KeyManager: KEK stored in plaintext — set a KEK passphrase for encrypted storage")
 		key, err = hex.DecodeString(string(entry.Content))
 		if err != nil {
-			return fmt.Errorf("failed to decode KEK: %w", err)
+			return nil, fmt.Errorf("failed to decode KEK: %w", err)
 		}
 	}
 
 	if len(key) != SSES3KeySize {
-		return fmt.Errorf("invalid KEK size: expected %d bytes, got %d", SSES3KeySize, len(key))
+		return nil, fmt.Errorf("invalid KEK size: expected %d bytes, got %d", SSES3KeySize, len(key))
 	}
 
-	km.superKey = key
-	return nil
+	return key, nil
 }
 
 // updateKEKContent overwrites the existing KEK file content in the filer.
@@ -519,8 +536,8 @@ var globalSSES3KeyManager = NewSSES3KeyManager()
 // before InitializeWithFiler — the load path reads the passphrase to decide
 // whether to attempt unwrap or fall back to plaintext-hex parsing.
 func (km *SSES3KeyManager) SetKEKPassphrase(passphrase string) {
-	km.mu.Lock()
-	defer km.mu.Unlock()
+	km.initMu.Lock()
+	defer km.initMu.Unlock()
 	km.kekPassphrase = passphrase
 }
 
@@ -547,6 +564,10 @@ func (k *KeyManagerFilerClient) WithFilerClient(streamingMode bool, fn func(file
 	return pb.WithGrpcFilerClient(streamingMode, 0, filerAddress, k.grpcDialOption, security.FilerAdminToken, fn)
 }
 
+func configuredKEKPassphrase() string {
+	return cmp.Or(util.GetViper().GetString(SSES3KEKPassphraseConfigKey), os.Getenv(SSES3KEKPassphraseEnv))
+}
+
 // InitializeGlobalSSES3KeyManager initializes the global key manager with
 // filer access. The KEK-wrapping passphrase is sourced from the Viper
 // config key s3.sse.kek.passphrase (matching the s3.sse.kek and
@@ -556,11 +577,7 @@ func (k *KeyManagerFilerClient) WithFilerClient(streamingMode bool, fn func(file
 // existed. If neither is set the KEK falls back to plaintext at-rest
 // storage (with a startup warning).
 func InitializeGlobalSSES3KeyManager(filerClient *wdclient.FilerClient, grpcDialOption grpc.DialOption) error {
-	passphrase := util.GetViper().GetString(SSES3KEKPassphraseConfigKey)
-	if passphrase == "" {
-		passphrase = os.Getenv(SSES3KEKPassphraseEnv)
-	}
-	if passphrase != "" {
+	if passphrase := configuredKEKPassphrase(); passphrase != "" {
 		globalSSES3KeyManager.SetKEKPassphrase(passphrase)
 	} else {
 		glog.Warningf("SSE-S3 KeyManager: neither %s nor %s is set; the KEK will be stored on the filer in plaintext. Set one to enable encrypted-at-rest KEK storage.", SSES3KEKPassphraseConfigKey, SSES3KEKPassphraseEnv)

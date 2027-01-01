@@ -41,7 +41,7 @@ func TestAttachedPolicyWithExcludingElements(t *testing.T) {
 		{Name: "deny-not-action", Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","NotAction":"s3:GetObject","Resource":"*"}]}`},
 		{Name: "deny-not-principal", Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","NotPrincipal":{"AWS":"` + alice + `"},"Action":"s3:*","Resource":"*"}]}`},
 		{Name: "allow-not-principal", Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","NotPrincipal":{"AWS":"` + alice + `"},"Action":"s3:*","Resource":"*"}]}`},
-	}))
+	}, nil))
 
 	for _, tc := range []struct {
 		principal, action, resource string

@@ -24,7 +24,9 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/gorilla/mux"
 )
@@ -37,6 +39,10 @@ const (
 // S3 object key limits
 const (
 	MaxS3ObjectKeyLength = 1024
+
+	// MaxBucketNameLength is the default limit of the filer for a name, as a bucket
+	// that was not created through S3 can have more than the 63 bytes of S3.
+	MaxBucketNameLength = 255
 )
 
 // Standard S3 HTTP request constants
@@ -65,6 +71,7 @@ const (
 	SeaweedFSUploadHeaders           = "X-Seaweedfs-Upload-Headers" // of CreateMultipartUpload, for the policies on its parts
 	SeaweedFSExtract                 = "X-Seaweedfs-Extract"
 	SeaweedFSExtractedCount          = "X-Seaweedfs-Extracted-Count"
+	IcebergAccessDelegation          = "X-Iceberg-Access-Delegation"
 	AmzMetaSnowballAutoExtract       = "X-Amz-Meta-Snowball-Auto-Extract"
 	AmzMetaSnowballPrefix            = "X-Amz-Meta-Minio-Snowball-Prefix"
 	AmzMetaSnowballIgnoreDirs        = "X-Amz-Meta-Minio-Snowball-Ignore-Dirs"
@@ -310,13 +317,14 @@ func IsValidBucketName(bucket string) bool {
 }
 
 // IsValidPathSegment reports whether value is safe to use as one filer path
-// component. It intentionally does not enforce any application-specific
-// format; callers can layer stricter checks on top.
+// component, which has to be valid UTF-8 for gRPC. It intentionally does not
+// enforce any application-specific format; callers can layer stricter checks on
+// top.
 func IsValidPathSegment(value string) bool {
 	if value == "" || value == "." || value == ".." {
 		return false
 	}
-	return !strings.ContainsAny(value, "/\\\x00")
+	return !strings.ContainsAny(value, "/\\\x00") && utf8.ValidString(value)
 }
 
 // NormalizeObjectKey normalizes object keys by removing duplicate slashes and converting backslashes.
@@ -435,7 +443,10 @@ type identityHolder struct {
 	identityClaim    atomic.Pointer[string]
 	accessKeyId      atomic.Pointer[string]
 	storedCredential atomic.Pointer[storedCredential]
+	unsignedIdentity atomic.Pointer[unsignedIdentity]
 	credentialExpiry atomic.Int64
+	tokenExpiry      atomic.Int64
+	unsignedBody     atomic.Bool
 }
 
 // storedCredential is the stored-identity credential a request authenticated
@@ -444,6 +455,13 @@ type identityHolder struct {
 type storedCredential struct {
 	accessKeyId string
 	secretKey   string
+}
+
+// unsignedIdentity is the identity of a request without a key or token, and the entry
+// that its client certificate matched, which is empty for the anonymous identity.
+type unsignedIdentity struct {
+	name        string
+	certificate string
 }
 
 // StoredCredentialFingerprint identifies one credential instance. The key id
@@ -666,6 +684,26 @@ func AccessKeyIdFromContext(ctx context.Context) string {
 	return ""
 }
 
+// RecordUnsignedIdentity stores the identity that a request without a key or token has,
+// and the entry its client certificate matched, so a credential vendor can bind what it
+// mints to them. A no-op without a holder.
+func RecordUnsignedIdentity(ctx context.Context, name, certificate string) {
+	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
+		h.unsignedIdentity.Store(&unsignedIdentity{name: name, certificate: certificate})
+	}
+}
+
+// UnsignedIdentityFromContext returns what RecordUnsignedIdentity stored, or "" for any
+// other request.
+func UnsignedIdentityFromContext(ctx context.Context) (name, certificate string) {
+	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
+		if identity := h.unsignedIdentity.Load(); identity != nil {
+			return identity.name, identity.certificate
+		}
+	}
+	return "", ""
+}
+
 // RecordCredentialExpiration stores when the credential a verifier just
 // matched expires (Unix seconds), so a credential vendor never mints a session
 // that outlives it. A no-op without a holder or without an expiry.
@@ -676,6 +714,36 @@ func RecordCredentialExpiration(ctx context.Context, expiresAtUnix int64) {
 	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
 		h.credentialExpiry.Store(expiresAtUnix)
 	}
+}
+
+// RecordCatalogTokenExpiration stores when the OAuth token of a table catalog
+// that the request came with expires (Unix seconds). A no-op without a holder.
+func RecordCatalogTokenExpiration(ctx context.Context, expiresAtUnix int64) {
+	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
+		h.tokenExpiry.Store(expiresAtUnix)
+	}
+}
+
+// CatalogTokenExpirationFromContext returns what RecordCatalogTokenExpiration
+// stored, or 0 for a request without such a token.
+func CatalogTokenExpirationFromContext(ctx context.Context) int64 {
+	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
+		return h.tokenExpiry.Load()
+	}
+	return 0
+}
+
+// RecordUnsignedBody notes that the request's signature does not cover its body.
+func RecordUnsignedBody(ctx context.Context) {
+	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
+		h.unsignedBody.Store(true)
+	}
+}
+
+// IsBodyUnsigned reports what RecordUnsignedBody noted.
+func IsBodyUnsigned(ctx context.Context) bool {
+	h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder)
+	return ok && h != nil && h.unsignedBody.Load()
 }
 
 // CredentialExpirationFromContext returns the Unix second the request's
@@ -782,5 +850,27 @@ func SetIdentityInContext(ctx context.Context, identity interface{}) context.Con
 // GetIdentityFromContext retrieves the full identity object from the request context
 // Returns nil if no identity is set (unauthenticated request)
 func GetIdentityFromContext(r *http.Request) interface{} {
-	return r.Context().Value(contextKeyIdentityObject)
+	return IdentityFromContext(r.Context())
+}
+
+// CurrentIdentity is an identity for SetIdentityInContext that is looked up each time a
+// handler asks for it.
+type CurrentIdentity func() interface{}
+
+// WithOneIdentity returns a context that keeps the identity it is first asked for, for a
+// decision that asks several times and must not mix what two of them may do.
+func WithOneIdentity(ctx context.Context) context.Context {
+	if current, ok := ctx.Value(contextKeyIdentityObject).(CurrentIdentity); ok {
+		return SetIdentityInContext(ctx, CurrentIdentity(sync.OnceValue(current)))
+	}
+	return ctx
+}
+
+// IdentityFromContext is GetIdentityFromContext where there is no request at hand.
+func IdentityFromContext(ctx context.Context) interface{} {
+	identity := ctx.Value(contextKeyIdentityObject)
+	if current, ok := identity.(CurrentIdentity); ok {
+		return current()
+	}
+	return identity
 }

@@ -10,6 +10,13 @@ func SplitScriptCommand(chunk string) (name string, args []string, ok bool) {
 	return parts[0], parts[1:], true
 }
 
+// HasOpenQuote reports whether a command ends inside quotes, or with a backslash
+// that escapes nothing.
+func HasOpenQuote(chunk string) bool {
+	_, unbalanced := parseShellInput(chunk, false)
+	return unbalanced
+}
+
 // SplitCommands splits a line into the commands separated by ";". A ";" that is
 // escaped, or inside a pair of quotes, belongs to its argument. A quote that is
 // never closed holds nothing together.

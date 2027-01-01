@@ -1,6 +1,7 @@
 package master
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -130,6 +131,7 @@ func (h *Host) RunLifecycleProductTick() (LifecycleProductTickResult, error) {
 		// isolation; existing placements still verify against every node.
 		reconciled := h.reconcilePlacements(stores, nodes)
 		reconcileFailed = reconcileWriteFailed(reconciled)
+		h.noteUnplaced(reconciled)
 		placements = h.readyPlacements(stores.Placements.ListPlacements())
 		verified = h.verifyPlacements(placements, nodes)
 		result = LifecycleProductTickResult{
@@ -549,7 +551,10 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		if kept && !bootGrace && refresh() {
 			replaceWanted = result.CurrentKnown && !result.Current.Ready
 		}
-		replacing := replaceWanted && !bootGrace
+		// The primary of a new line answers not ready until it has the line and
+		// has asked its peers, while the other replicas read ready.
+		takingOver := replaceWanted && !bootGrace && h.takingOver(vol.VolumeID, vol.Authority)
+		replacing := replaceWanted && !bootGrace && !takingOver
 		// decision names, on the gate's line, the branch this tick took, so a
 		// volume that keeps a lost primary says why.
 		decision := ""
@@ -559,6 +564,8 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 			decision = "keep_current(" + gateAcceptance(vol.Slots[currentIdx], servers, h.placementEligible(vol.Slots[currentIdx].ServerID)) + ")"
 		case bootGrace:
 			decision = "keep_current(boot_grace)"
+		case takingOver:
+			decision = "keep_current(taking_over)"
 		}
 		// A survivor answering above the line was fenced by a round that
 		// published nothing (e.g. before a master restart): heal.
@@ -616,7 +623,7 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 				return c.ReplicaID == slot.ReplicaID && countsInFence(c, result.FencedEpoch)
 			})
 			if allowed[slot.ReplicaID] {
-				slot.ReadyForPrimary = true
+				slot.ReadyForPrimary = !takingOver // the controller keeps the primary, too
 				slot.PromotionEvidence = promotionEvidenceFor(result, slot.ReplicaID)
 				slot.PlannedMoveAllowed = plannedMoveAllowed(result.AckProfile, len(vol.Slots)) == nil
 				enabledCandidate = true
@@ -643,7 +650,7 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		// taken before the probe.
 		if enabledCandidate && result.CurrentKnown && !result.Current.Ready && h.primaryBootGraceHoldsNow(vol.VolumeID, vol.Authority.ReplicaID) {
 			h.log.Printf("blockmaster: promotion gate volume=%s current=%s not ready but in boot grace; no direct reassign", vol.VolumeID, vol.Authority.ReplicaID)
-		} else if enabledCandidate && result.CurrentKnown && !result.Current.Ready {
+		} else if enabledCandidate && result.CurrentKnown && !result.Current.Ready && !takingOver {
 			current := &vol.Slots[currentIdx]
 			current.Reachable = false
 			current.ReadyForPrimary = false
@@ -1056,8 +1063,8 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 				h.log.Printf("blockmaster: promotion gate unsupported volume=%s authority moved during the probe; no direct reassign", vol.VolumeID)
 				return out
 			}
-			if h.primaryBootGraceHoldsNow(vol.VolumeID, current.ReplicaID) {
-				h.log.Printf("blockmaster: promotion gate unsupported volume=%s current=%s not ready but in boot grace; no direct reassign", vol.VolumeID, current.ReplicaID)
+			if h.primaryBootGraceHoldsNow(vol.VolumeID, current.ReplicaID) || h.takingOver(vol.VolumeID, current) {
+				h.log.Printf("blockmaster: promotion gate unsupported volume=%s current=%s not ready but in boot grace or taking over; no direct reassign", vol.VolumeID, current.ReplicaID)
 				return out
 			}
 			// One decision function: the failover is read from a fencing
@@ -1125,6 +1132,36 @@ func (h *Host) noteGate(kind, why string) {
 	if changed && why != "" {
 		h.log.Printf("blockmaster: promotion gate tick: %s (logged once until it changes)", why)
 	}
+}
+
+// noteUnplaced logs why a volume got no placement, once until its reason
+// changes: its PVC is bound and its pod waits, and only this says for what. A
+// failed write counts as one reason: its text can name a new temporary file.
+func (h *Host) noteUnplaced(results []lifecycle.ReconcileResult) {
+	h.gateNoteMu.Lock()
+	last := h.unplacedLast
+	h.gateNoteMu.Unlock()
+	now := map[string]string{}
+	for _, r := range results {
+		if r.Err == nil {
+			continue
+		}
+		why, reason := r.Err.Error(), "failed"
+		if errors.Is(r.Err, lifecycle.ErrInsufficientPlacementCandidates) {
+			why = fmt.Sprintf("%d of the %d servers that it needs can take it", len(r.Plan.Candidates), r.Plan.DesiredRF)
+			for _, c := range r.Plan.Conflicts {
+				why += fmt.Sprintf("; %s: %s", c.ServerID, c.Reason)
+			}
+			reason = why
+		}
+		now[r.VolumeID] = reason
+		if reason != last[r.VolumeID] {
+			h.log.Printf("blockmaster: volume %s is not placed: %s (logged once until it changes)", r.VolumeID, why)
+		}
+	}
+	h.gateNoteMu.Lock()
+	h.unplacedLast = now
+	h.gateNoteMu.Unlock()
 }
 
 func supportedSnapshotVolumes(snap authority.ClusterSnapshot) map[string]bool {
@@ -1548,6 +1585,14 @@ func (h *Host) primaryBootGraceHoldsNow(volumeID, replicaID string) bool {
 	return h.ctrl.PrimaryBootGraceHolds(volumeID, cur)
 }
 
+// takingOver reports whether volumeID's primary may not serve yet because its
+// line is new: this master moved the volume to it less than a boot grace ago,
+// and the primary's newest report is healthy.
+func (h *Host) takingOver(volumeID string, line authority.AuthorityBasis) bool {
+	return h.ctrl != nil && h.freshPrimaryAcceptable(volumeID, line.ReplicaID) &&
+		time.Since(h.Publisher().ReassignedAt(volumeID, line.ReplicaID, line.Epoch)) < h.ctrl.PrimaryBootGrace()
+}
+
 // recordCurrentBootFact records the current primary's own fresh slot
 // fact for the volume, if it has an authority line and a fresh slot.
 func (h *Host) recordCurrentBootFact(volumeID string) {
@@ -1593,7 +1638,7 @@ func (h *Host) freshCurrentSlot(volumeID, replicaID string) (authority.ReplicaCa
 	if h.obs == nil {
 		return authority.ReplicaCandidate{}, false
 	}
-	return h.obs.Store().Snapshot().FreshSlotCandidate(volumeID, replicaID)
+	return h.obs.Store().FreshSlotCandidate(volumeID, replicaID)
 }
 
 // inCreationPhase is the one decision of the creation phase, which every

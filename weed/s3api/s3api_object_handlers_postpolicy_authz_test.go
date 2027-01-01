@@ -2,14 +2,17 @@ package s3api
 
 import (
 	"bytes"
+	"crypto/md5"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -247,11 +250,24 @@ func TestAuthorizeObjectWrite(t *testing.T) {
 	assert.Equal(t, s3err.ErrNone,
 		s3a.iam.AuthorizeObjectWrite(req, tester, postAuthzBucket, "allowed/report.txt"),
 		"a key the policy does not deny must clear on the coarse Write grant")
+	assert.Equal(t, s3err.ErrAccessDenied,
+		s3a.iam.AuthorizeObjectWrite(req, tester, postAuthzBucket, ""),
+		"without a key there is nothing to allow")
 
 	admin := &Identity{Name: "admin", Actions: []Action{s3_constants.ACTION_ADMIN}}
 	assert.Equal(t, s3err.ErrNone,
 		s3a.iam.AuthorizeObjectWrite(req, admin, postAuthzBucket, "denied/secret.txt"),
 		"an admin is not confined by the bucket policy")
+}
+
+// A key of slashes alone names no object, so a form that carries one is refused.
+func TestPostPolicyBucketHandlerRefusesAKeyOfSlashes(t *testing.T) {
+	s3a := newPostAuthzServer(t)
+	for _, key := range []string{"/", "//", `\`} {
+		rec := httptest.NewRecorder()
+		s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, key, postAuthzAccessKey, postAuthzSecretKey, nil))
+		assert.Equal(t, http.StatusBadRequest, rec.Code, "key %q: %s", key, rec.Body.String())
+	}
 }
 
 // TestPostPolicyBucketHandlerGatesAclFields drives signed POST uploads carrying
@@ -283,16 +299,16 @@ func TestPostPolicyBucketHandlerGatesAclFields(t *testing.T) {
 	}
 }
 
-func TestPostRequestsAcl(t *testing.T) {
+func TestRequestsAcl(t *testing.T) {
 	for _, header := range []string{
 		s3_constants.AmzCannedAcl, s3_constants.AmzAclFullControl, s3_constants.AmzAclRead,
 		s3_constants.AmzAclReadAcp, s3_constants.AmzAclWrite, s3_constants.AmzAclWriteAcp,
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/"+postAuthzBucket, nil)
 		req.Header.Set(header, "x")
-		assert.True(t, postRequestsAcl(req), "%s must trip the ACL gate", header)
+		assert.True(t, requestsAcl(req), "%s must trip the ACL gate", header)
 	}
-	assert.False(t, postRequestsAcl(httptest.NewRequest(http.MethodPost, "/"+postAuthzBucket, nil)))
+	assert.False(t, requestsAcl(httptest.NewRequest(http.MethodPost, "/"+postAuthzBucket, nil)))
 }
 
 // TestAuthorizeObjectAclWrite covers the acl authorization decision at the
@@ -315,6 +331,9 @@ func TestAuthorizeObjectAclWrite(t *testing.T) {
 	assert.Equal(t, s3err.ErrAccessDenied,
 		s3a.iam.AuthorizeObjectAclWrite(req, aclwriter, postAuthzBucket, "acl-denied/secret.txt"),
 		"a bucket-policy PutObjectAcl deny must block the ACL-bearing upload")
+	assert.Equal(t, s3err.ErrAccessDenied,
+		s3a.iam.AuthorizeObjectAclWrite(req, aclwriter, postAuthzBucket, ""),
+		"without a key there is nothing to allow")
 
 	admin := &Identity{Name: "admin", Actions: []Action{s3_constants.ACTION_ADMIN}}
 	assert.Equal(t, s3err.ErrNone,
@@ -384,7 +403,7 @@ func newPostPolicyOnlyServer(t *testing.T) *S3ApiServer {
 }
 
 // postFormValues canonicalizes the signed request's multipart fields the way
-// extractPostPolicyFormValues does, for driving doesPolicySignatureMatch.
+// readPostPolicyForm does, for driving doesPolicySignatureMatch.
 func postFormValues(t *testing.T, r *http.Request) http.Header {
 	t.Helper()
 	require.NoError(t, r.ParseMultipartForm(1<<20))
@@ -534,6 +553,66 @@ func TestPostPolicyBucketHandlerRefusedFieldsDoNotCreateBucket(t *testing.T) {
 		filer.mu.Lock()
 		assert.Empty(t, filer.entries, "fields %v", fields)
 		filer.mu.Unlock()
+	}
+}
+
+// Encryption fields that PutObject refuses are refused here too: the policies and
+// the upload would read them differently.
+func TestPostPolicyBucketHandlerChecksEncryptionFields(t *testing.T) {
+	kmsKey := SetupTestKMS(t)
+	t.Cleanup(kmsKey.Cleanup)
+	initSSES3KeyManagerForTest(t)
+	const sse, keyID = "x-amz-server-side-encryption", "x-amz-server-side-encryption-aws-kms-key-id"
+	sum := md5.Sum(make([]byte, 32))
+	customerKey := map[string]string{
+		sse + "-customer-algorithm": "AES256",
+		sse + "-customer-key":       base64.StdEncoding.EncodeToString(make([]byte, 32)),
+		sse + "-customer-key-md5":   base64.StdEncoding.EncodeToString(sum[:]),
+	}
+	customerKeyAndKMS := maps.Clone(customerKey)
+	customerKeyAndKMS[sse] = "aws:kms"
+
+	for _, tc := range []struct {
+		name   string
+		fields map[string]string
+		code   string // empty: stored
+		want   filer_pb.SSEType
+	}{
+		{"method in upper case", map[string]string{sse: "AWS:KMS"}, "InvalidArgument", 0},
+		{"method in lower case", map[string]string{sse: "aes256"}, "InvalidArgument", 0},
+		{"unknown method", map[string]string{sse: "other"}, "InvalidArgument", 0},
+		{"key without a method", map[string]string{keyID: kmsKey.KeyID}, "InvalidArgument", 0},
+		{"two methods", customerKeyAndKMS, "InvalidArgument", 0},
+		{"SSE-KMS", map[string]string{sse: "aws:kms", keyID: kmsKey.KeyID}, "", filer_pb.SSEType_SSE_KMS},
+		{"SSE-S3", map[string]string{sse: "AES256"}, "", filer_pb.SSEType_SSE_S3},
+		{"SSE-C", customerKey, "", filer_pb.SSEType_SSE_C},
+		{"none", nil, "", filer_pb.SSEType_NONE},
+	} {
+		for _, key := range []string{"uploads/pic.png", "uploads/dir/"} {
+			t.Run(tc.name+" "+key, func(t *testing.T) {
+				filer := &ambiguousPutFiler{volume: startFakeVolumeServer(t), entries: map[string]*filer_pb.Entry{}, apply: true}
+				s3a := newPostAutoCreateServer(t, filer)
+				rec := httptest.NewRecorder()
+				s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, key, postAdminAccessKey, postAdminSecretKey, tc.fields))
+
+				filer.mu.Lock()
+				defer filer.mu.Unlock()
+				if tc.code != "" {
+					assert.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
+					assert.Contains(t, rec.Body.String(), "<Code>"+tc.code+"</Code>")
+					assert.Empty(t, filer.entries, "not even the bucket")
+					return
+				}
+				require.Equal(t, http.StatusNoContent, rec.Code, "body: %s", rec.Body.String())
+				if strings.HasSuffix(key, "/") {
+					return // kept in the entry, without chunks
+				}
+				entry := filer.entries["/buckets/"+postAuthzBucket+"/"+key]
+				require.NotNil(t, entry)
+				require.Len(t, entry.Chunks, 1)
+				assert.Equal(t, tc.want, entry.Chunks[0].GetSseType())
+			})
+		}
 	}
 }
 
@@ -803,6 +882,71 @@ func TestPostPolicyBucketHandlerAclPolicyWithAuthDisabled(t *testing.T) {
 	rec = httptest.NewRecorder()
 	s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, key, postAdminAccessKey, postAdminSecretKey, nil))
 	assert.Equal(t, http.StatusNoContent, rec.Code, "an upload without an ACL is not a PutObjectAcl, body: %s", rec.Body.String())
+}
+
+// As for a PutObject with an ACL, a Deny in the bucket policy holds for administrators too.
+func TestPostPolicyBucketHandlerAclPolicyForAdministrator(t *testing.T) {
+	const key = "uploads/pic.png"
+	s3a, filer := newColdPostAclWriterServer(t, fmt.Sprintf(`{
+		"Version": "2012-10-17",
+		"Statement": [{"Effect": "Deny", "Principal": "*", "Action": ["s3:PutObjectAcl"], "Resource": ["arn:aws:s3:::%s/*"]}]
+	}`, postAuthzBucket))
+	require.NoError(t, s3a.iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{{
+			Name:        "admin",
+			Account:     &iam_pb.Account{Id: "000000000000", DisplayName: "admin"},
+			Credentials: []*iam_pb.Credential{{AccessKey: postAdminAccessKey, SecretKey: postAdminSecretKey}},
+			Actions:     []string{s3_constants.ACTION_ADMIN},
+		}},
+	}))
+
+	rec := httptest.NewRecorder()
+	s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, key, postAdminAccessKey, postAdminSecretKey, map[string]string{"acl": "public-read"}))
+	assert.Equal(t, http.StatusForbidden, rec.Code, "body: %s", rec.Body.String())
+	assert.NotContains(t, filer.entries, "/buckets/"+postAuthzBucket+"/"+key)
+
+	rec = httptest.NewRecorder()
+	s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, key, postAdminAccessKey, postAdminSecretKey, nil))
+	assert.Equal(t, http.StatusNoContent, rec.Code, "body: %s", rec.Body.String())
+}
+
+// A Deny on the tags of an object is decided on those that the replaced object has.
+func TestPostPolicyBucketHandlerAclPolicyOnStoredTags(t *testing.T) {
+	const key = "uploads/pic.png"
+	for _, auth := range []string{"writer", "administrator", "off"} {
+		for class, want := range map[string]int{"public": http.StatusNoContent, "private": http.StatusForbidden} {
+			t.Run(auth+"/"+class, func(t *testing.T) {
+				s3a, filer := newColdPostAclWriterServer(t, fmt.Sprintf(`{
+					"Version": "2012-10-17",
+					"Statement": [{"Effect": "Deny", "Principal": "*", "Action": ["s3:PutObjectAcl"], "Resource": ["arn:aws:s3:::%s/*"],
+						"Condition": {"StringNotEquals": {"s3:ExistingObjectTag/class": "public"}}}]
+				}`, postAuthzBucket))
+				s3a.iam.objectEntryForPolicy = s3a.objectEntryForPolicy
+				accessKey, secretKey := postAclAccessKey, postAclSecretKey
+				switch auth {
+				case "administrator":
+					accessKey, secretKey = postAdminAccessKey, postAdminSecretKey
+					require.NoError(t, s3a.iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+						Identities: []*iam_pb.Identity{{
+							Name:        "admin",
+							Credentials: []*iam_pb.Credential{{AccessKey: accessKey, SecretKey: secretKey}},
+							Actions:     []string{s3_constants.ACTION_ADMIN},
+						}},
+					}))
+				case "off":
+					s3a.iam.isAuthEnabled = false
+				}
+				filer.mu.Lock()
+				filer.entries["/buckets/"+postAuthzBucket+"/"+key] = &filer_pb.Entry{Name: "pic.png", Attributes: &filer_pb.FuseAttributes{},
+					Extended: map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "class": []byte(class)}}
+				filer.mu.Unlock()
+
+				rec := httptest.NewRecorder()
+				s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, key, accessKey, secretKey, map[string]string{"acl": "public-read"}))
+				assert.Equal(t, want, rec.Code, "body: %s", rec.Body.String())
+			})
+		}
+	}
 }
 
 // A POST upload is authenticated by its form, so s3:authType is POST for bucket

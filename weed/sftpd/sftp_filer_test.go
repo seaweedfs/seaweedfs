@@ -53,7 +53,7 @@ func TestPutFileEscapesQueryInjection(t *testing.T) {
 		t.Fatalf("putFile: %v", err)
 	}
 
-	if gotRawQuery != "mode=644" {
+	if gotRawQuery != "mode=644&refuseObjectLocked=true" {
 		t.Errorf("filename leaked into query string: RawQuery=%q", gotRawQuery)
 	}
 	if gotPath != malicious {
@@ -122,18 +122,30 @@ func sftpTestSigningKey(t *testing.T) security.SigningKey {
 	return security.SigningKey(hex.EncodeToString(bytes))
 }
 
-func newListTestServer(t *testing.T, filer *fakeListFiler) *SftpServer {
+// serveGrpc serves filer on a fresh port until the test ends. It then drops the
+// cached connection, which a later server on the same port would otherwise get.
+func serveGrpc(t *testing.T, filer filer_pb.SeaweedFilerServer) pb.ServerAddress {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("listen: %v", err)
 	}
 	srv := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(srv, filer)
-	go srv.Serve(lis)
-	t.Cleanup(srv.Stop)
+	go func() { _ = srv.Serve(lis) }()
+	address := lis.Addr().String()
+	t.Cleanup(func() {
+		srv.Stop()
+		pb.InvalidateGrpcConnection(address)
+	})
+	_, port, _ := net.SplitHostPort(address)
+	return pb.ServerAddress("127.0.0.1:0." + port)
+}
+
+func newListTestServer(t *testing.T, filer *fakeListFiler) *SftpServer {
+	t.Helper()
 	return &SftpServer{
-		filerAddr:      pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", lis.Addr().(*net.TCPAddr).Port)),
+		filerAddr:      serveGrpc(t, filer),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
 			Username: "alice",
@@ -407,7 +419,7 @@ func TestSetstatOnBufferingUpload(t *testing.T) {
 		body, _ := io.ReadAll(r.Body)
 		gotMode, gotBody = r.URL.Query().Get("mode"), string(body)
 		fake.mu.Lock()
-		entry := lockedEntry(path.Base(r.URL.Path), map[string]string{s3_constants.ExtObjectLockModeKey: s3_constants.RetentionModeCompliance, s3_constants.ExtRetentionUntilDateKey: retainUntil(time.Hour)})
+		entry := lockedEntry(path.Base(r.URL.Path), map[string]string{s3_constants.ExtObjectLockModeKey: s3_constants.RetentionModeCompliance, s3_constants.ExtRetentionUntilDateKey: retainUntil(time.Hour), extUploadIdKey: r.Header.Get(extUploadIdKey)})
 		entry.Attributes = &filer_pb.FuseAttributes{FileMode: 0644, FileSize: uint64(len(body)), MtimeNs: 123}
 		fake.entries[r.URL.Path] = entry
 		fake.mu.Unlock()

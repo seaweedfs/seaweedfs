@@ -47,6 +47,10 @@ func (m *fakeMaster) LookupEcVolume(_ context.Context, req *master_pb.LookupEcVo
 	return resp, nil
 }
 
+// refusedPort stands for a server that is down. The port of a listener that was
+// closed does not: a server started later can get it.
+const refusedPort = 1
+
 // serveGrpc registers register(s) on a fresh localhost listener and returns its
 // grpc port, stopping the server on test cleanup.
 func serveGrpc(t *testing.T, register func(*grpc.Server)) int {

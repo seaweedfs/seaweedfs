@@ -32,9 +32,6 @@ func (s3a *S3ApiServer) PutObjectRetentionHandler(w http.ResponseWriter, r *http
 		return
 	}
 
-	// Evaluate governance bypass request (header + permission validation)
-	governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, object)
-
 	// Parse retention configuration from request body
 	retention, err := parseObjectRetention(r)
 	if err != nil {
@@ -49,6 +46,15 @@ func (s3a *S3ApiServer) PutObjectRetentionHandler(w http.ResponseWriter, r *http
 		s3err.WriteErrorResponse(w, r, mapValidationErrorToS3Error(err))
 		return
 	}
+
+	// Evaluate governance bypass request (header + permission validation), with the body read
+	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
+	r, _, errCode := s3a.iam.refreshIdentity(r, identity)
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+	governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, object)
 
 	// Set retention on the object
 	// Each entry the update reads is checked again, as the one above was.

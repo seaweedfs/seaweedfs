@@ -93,7 +93,7 @@ func presignV2ForRoute(method, resource string) url.Values {
 }
 
 func TestSignatureV4BindsRoute(t *testing.T) {
-	const ok, denied = s3err.ErrNone, s3err.ErrAccessDenied
+	const ok, denied, notSigned = s3err.ErrNone, s3err.ErrAccessDenied, s3err.ErrSignatureDoesNotMatch
 	tests := []struct {
 		name      string
 		want      s3err.ErrorCode
@@ -125,9 +125,9 @@ func TestSignatureV4BindsRoute(t *testing.T) {
 		{name: "virtual host to path style", want: denied, method: "PUT", signed: "alpha.s3.test/alpha/key", host: "s3.test", forwarded: "alpha.s3.test"},
 		{name: "virtual host to path style by case", want: denied, method: "PUT", signed: "alpha.s3.test/alpha/key", host: "alpha.S3.test", forwarded: "alpha.s3.test"},
 		{name: "virtual host with a space before the port", want: denied, method: "PUT", signed: "alpha.s3.test/beta/key", host: "s3.test", forwarded: "alpha.s3.test :80"},
-		{name: "virtual host with a tab before the port", want: denied, method: "PUT", signed: "alpha.s3.test/beta/key", host: "s3.test", forwarded: "alpha.s3.test\t:80"},
+		{name: "virtual host with a tab before the port", want: notSigned, method: "PUT", signed: "alpha.s3.test/beta/key", host: "s3.test", forwarded: "alpha.s3.test\t:80"},
 		{name: "virtual host with a space in brackets", want: denied, method: "PUT", signed: "alpha.s3.test:8333/beta/key", host: "s3.test:8333", forwarded: "[ alpha.s3.test:8333 ]:80", domain: "s3.test:8333"},
-		{name: "virtual host with a space after the port", want: denied, method: "PUT", signed: "alpha.s3.test:8333/beta/key", host: "s3.test:8333", forwarded: "alpha.s3.test", port: "8333\u00a0", domain: "s3.test:8333"},
+		{name: "virtual host with a space after the port", want: notSigned, method: "PUT", signed: "alpha.s3.test:8333/beta/key", host: "s3.test:8333", forwarded: "alpha.s3.test", port: "8333\u00a0", domain: "s3.test:8333"},
 		{name: "virtual host to list buckets", want: denied, method: "GET", signed: "alpha.s3.test/", host: "s3.test", forwarded: "alpha.s3.test"},
 		{name: "virtual host to iam", want: denied, method: "POST", signed: "alpha.s3.test/?delete", host: "s3.test", forwarded: "alpha.s3.test"},
 	}
@@ -167,6 +167,68 @@ func TestPresignedS3RequestOnServiceRoute(t *testing.T) {
 			require.Equal(t, tt.want,
 				verifyOnRoute(t, s3a.registerRouter, signatureOnly(s3a), http.MethodPost, signed.URL.RequestURI(), signed.URL.Host, signed.Header),
 				"domain %q service %s presigned %v", domain, tt.service, tt.presigned)
+		}
+	}
+}
+
+// signWithoutHost is signForRoute with a host that is not in SignedHeaders.
+func signWithoutHost(t *testing.T, method, path, service string, presigned bool) *http.Request {
+	t.Helper()
+	now := time.Now().UTC()
+	scope := getScope(now, "us-east-1", service)
+	r := httptest.NewRequest(method, "http://s3.test:8333"+path, nil)
+	r.Header.Set("X-Amz-Date", now.Format(iso8601Format))
+	signed, payload := http.Header{"x-amz-date": r.Header["X-Amz-Date"]}, emptySHA256
+	if presigned {
+		payload = unsignedPayload
+		r.URL.RawQuery = url.Values{
+			"X-Amz-Algorithm":     {signV4Algorithm},
+			"X-Amz-Credential":    {routingTestAccessKey + "/" + scope},
+			"X-Amz-Date":          r.Header["X-Amz-Date"],
+			"X-Amz-Expires":       {"600"},
+			"X-Amz-SignedHeaders": {"x-amz-date"},
+		}.Encode()
+	}
+	canonical := getCanonicalRequest(signed, payload, r.URL.RawQuery, path, method, strings.TrimSpace)
+	signature := getSignature(getSigningKey(routingTestSecretKey, now.Format(yyyymmdd), "us-east-1", service), getStringToSign(canonical, now, scope))
+	if presigned {
+		r.URL.RawQuery += "&X-Amz-Signature=" + signature
+	} else {
+		r.Header.Set("X-Amz-Content-Sha256", payload)
+		r.Header.Set("Authorization", signV4Algorithm+" Credential="+routingTestAccessKey+"/"+scope+", SignedHeaders=x-amz-date, Signature="+signature)
+	}
+	return r
+}
+
+func TestSignatureV4NeedsSignedHost(t *testing.T) {
+	s3a := setupDomainTestServer(t, "s3.test")
+	for _, tt := range []struct{ method, path, host, service string }{
+		{http.MethodGet, "/alpha/key", "s3.test:8333", "s3"},
+		{http.MethodGet, "/key", "alpha.s3.test:8333", "s3"},
+		{http.MethodGet, "/", "s3.test:8333", "s3"},
+		{http.MethodPost, "/", "s3.test:8333", "iam"},
+		{http.MethodGet, "/buckets", "s3.test:8333", "s3tables"},
+	} {
+		for _, presigned := range []bool{true, false} {
+			signed := signWithoutHost(t, tt.method, tt.path, tt.service, presigned)
+			require.Equal(t, s3err.ErrUnsignedHeaders,
+				verifyOnRoute(t, s3a.registerRouter, signatureOnly(s3a), tt.method, signed.URL.RequestURI(), tt.host, signed.Header),
+				"%s %s on %s for %s, presigned %v", tt.method, tt.path, tt.host, tt.service, presigned)
+		}
+	}
+}
+
+func TestBucketRouteTakesS3SignatureOnly(t *testing.T) {
+	s3a := setupDomainTestServer(t, "s3.test")
+	s3a.iam.region = "eu-west-1" // the region is checked for s3 only
+	for _, target := range []string{"s3.test:8333/alpha", "s3.test:8333/alpha/key", "alpha.s3.test:8333/key"} {
+		for _, service := range []string{"ec2", "iam", "sts", "S3"} {
+			for presigned, want := range map[bool]s3err.ErrorCode{true: s3err.ErrAuthorizationQueryWrongService, false: s3err.ErrAuthorizationHeaderWrongService} {
+				signed := signForRoute(t, http.MethodGet, "http://"+target, service, presigned)
+				require.Equal(t, want,
+					verifyOnRoute(t, s3a.registerRouter, signatureOnly(s3a), http.MethodGet, signed.URL.RequestURI(), signed.URL.Host, signed.Header),
+					"%s for %s, presigned %v", target, service, presigned)
+			}
 		}
 	}
 }
