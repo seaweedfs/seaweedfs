@@ -118,6 +118,17 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 			glog.V(3).InfofCtx(ctx, "maybeLazyFetchFromRemote: %s StatFile returned nil entry", p)
 			return lazyFetchResult{}, nil
 		}
+		// Some remotes take "\" for "/" and answer for an object of another
+		// directory, which this name must not stand for.
+		if checker, ok := client.(remote_storage.RemoteStorageKeyChecker); ok && strings.Contains(relPath, "\\") {
+			stored, checkErr := checker.StoresKey(objectLoc)
+			if checkErr != nil {
+				glog.Warningf("maybeLazyFetchFromRemote: look up the key of %s: %v", p, checkErr)
+			}
+			if !stored {
+				return lazyFetchResult{}, nil
+			}
+		}
 		if noWrites {
 			return lazyFetchResult{needsWrite: true}, nil
 		}

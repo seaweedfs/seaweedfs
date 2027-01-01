@@ -2104,3 +2104,53 @@ func TestDeleteEntryMetaAndData_RecursiveRemoteChildDeleteErrorKeepsFolder(t *te
 	}
 	require.Empty(t, stub.removeCalls)
 }
+
+// slashingRemoteClient looks up a key with "\" as the one with "/", and lists
+// the keys it really holds.
+type slashingRemoteClient struct {
+	pathStatRemoteClient
+	listErr error
+}
+
+func (c *slashingRemoteClient) StatFile(loc *remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
+	if remoteEntry, found := c.objects[loc.Path]; found {
+		return remoteEntry, nil
+	}
+	return c.pathStatRemoteClient.StatFile(&remote_pb.RemoteStorageLocation{Path: strings.ReplaceAll(loc.Path, "\\", "/")})
+}
+
+func (c *slashingRemoteClient) StoresKey(loc *remote_pb.RemoteStorageLocation) (bool, error) {
+	_, found := c.objects[loc.Path]
+	return found && c.listErr == nil, c.listErr
+}
+
+func TestMaybeLazyFetchFromRemote_BackslashName(t *testing.T) {
+	newClient := func() *slashingRemoteClient {
+		return &slashingRemoteClient{pathStatRemoteClient: pathStatRemoteClient{objects: map[string]*filer_pb.RemoteEntry{
+			"/a/file.bin":   {RemoteMtime: 1700000000, RemoteSize: 1234},
+			"/a\\kept.bin":  {RemoteMtime: 1700000000, RemoteSize: 5678},
+			"/a\\sub/f.bin": {RemoteMtime: 1700000000, RemoteSize: 9},
+		}}}
+	}
+	f, store := newPathStatFiler(t, "stub_lazy_backslash", newClient())
+	for name, size := range map[string]uint64{"a/file.bin": 1234, "a\\kept.bin": 5678, "a\\sub/f.bin": 9} {
+		entry, err := f.FindEntry(context.Background(), util.FullPath("/buckets/mybucket/"+name))
+		require.NoError(t, err, name)
+		assert.Equal(t, size, entry.FileSize, name)
+	}
+
+	const other = "/buckets/mybucket/a\\file.bin"
+	for _, ctx := range []context.Context{context.Background(), context.WithValue(context.Background(), lookupWritesContextKey{}, true)} {
+		_, err := f.FindEntry(ctx, other)
+		require.ErrorIs(t, err, filer_pb.ErrNotFound, "the object has another name")
+	}
+	assert.Nil(t, store.getEntry(other))
+
+	unlisted := newClient()
+	unlisted.listErr = errors.New("access denied")
+	f, store = newPathStatFiler(t, "stub_lazy_backslash_unlisted", unlisted)
+	_, err := f.FindEntry(context.Background(), "/buckets/mybucket/a\\kept.bin")
+	require.ErrorIs(t, err, filer_pb.ErrNotFound, "the name of the object is unknown")
+	_, err = f.FindEntry(context.Background(), "/buckets/mybucket/a/file.bin")
+	require.NoError(t, err, "a name without a backslash needs no listing")
+}
