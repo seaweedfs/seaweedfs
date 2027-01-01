@@ -151,8 +151,9 @@ func TestOverQuotaCutFlushStoresOnlyTheCut(t *testing.T) {
 		{"the cut alone, more chunks than a manifest batch", many, func(*WFS, *FileHandle) {}, fuse.OK},
 		{"a write after the cut", overlapping, func(_ *WFS, fh *FileHandle) { fh.pageWrites.Add(1) }, fuse.Status(syscall.ENOSPC)},
 		{"a fallocate after the cut, back under quota for it", overlapping, func(wfs *WFS, fh *FileHandle) {
-			wfs.IsOverQuota = false
-			defer func() { wfs.IsOverQuota = true }()
+			quota := wfs.option.Quota
+			wfs.IsOverQuota, wfs.option.Quota = false, 1<<20
+			defer func() { wfs.IsOverQuota, wfs.option.Quota = true, quota }()
 			in := &fuse.FallocateIn{Fh: uint64(fh.fh), Length: 4096}
 			in.NodeId = 42
 			if got := wfs.Fallocate(nil, in); got != fuse.OK {
@@ -215,5 +216,29 @@ func TestTruncateByPathOverQuotaAllowsShrink(t *testing.T) {
 				t.Fatalf("stored size: got %d, want %d", got, tc.kept)
 			}
 		})
+	}
+}
+
+// Like a truncate, a fallocate past the quota is refused before it uses the
+// quota up for every other file of the mount.
+func TestFallocatePastTheQuotaIsRefused(t *testing.T) {
+	wfs, fh, _ := overQuotaHandle(t, true, attributeAppendEntry(0))
+	wfs.IsOverQuota = false
+	wfs.option.Quota = 1 << 20
+	wfs.ResetUncommittedBytes()
+	t.Cleanup(wfs.ResetUncommittedBytes)
+	size := filer.FileSize(fh.GetEntry().GetEntry())
+
+	in := &fuse.FallocateIn{Fh: uint64(fh.fh), Length: size + 1<<20 + 1}
+	in.NodeId = 42
+	if got := wfs.Fallocate(nil, in); got != fuse.Status(syscall.ENOSPC) {
+		t.Errorf("one byte past the quota: %v, want ENOSPC", got)
+	}
+	if got := filer.FileSize(fh.GetEntry().GetEntry()); got != size || wfs.IsOverQuotaWithUncommitted() {
+		t.Errorf("after the refusal the file has %d bytes, want %d, and the mount is over quota: %t", got, size, wfs.IsOverQuotaWithUncommitted())
+	}
+	in.Length--
+	if got := wfs.Fallocate(nil, in); got != fuse.OK {
+		t.Errorf("up to the quota: %v", got)
 	}
 }
