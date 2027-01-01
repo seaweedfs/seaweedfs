@@ -8,7 +8,7 @@ pub mod health_check_access;
 pub mod tls;
 
 use std::collections::HashSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::errors::ErrorKind;
@@ -295,9 +295,10 @@ impl Guard {
                 } else {
                     tracing::error!("Parse CIDR {} in whitelist failed", entry);
                 }
+            } else if let Some(ip) = canonical_ip(entry) {
+                self.whitelist_ips.insert(ip);
             } else {
-                // Exact IP/hostname
-                self.whitelist_ips.insert(entry.to_string());
+                tracing::error!("Parse IP address {} in whitelist failed", entry);
             }
         }
 
@@ -518,6 +519,15 @@ fn extract_host(addr: &str) -> String {
         return addr[..pos].to_string();
     }
     addr.to_string()
+}
+
+/// The form in which a remote address is compared. An IPv6 address can have a zone.
+fn canonical_ip(entry: &str) -> Option<String> {
+    match entry.split_once('%') {
+        Some((_, "")) => None,
+        Some((ip, zone)) => Some(format!("{}%{}", ip.parse::<Ipv6Addr>().ok()?, zone)),
+        None => Some(entry.parse::<IpAddr>().ok()?.to_string()),
+    }
 }
 
 /// Parse CIDR notation "192.168.1.0/24" into (IpAddr, prefix_len).
@@ -769,7 +779,12 @@ mod tests {
             let entries: Vec<String> = entries.iter().map(|entry| entry.to_string()).collect();
             Guard::new(&entries, SigningKey(vec![]), 0, SigningKey(vec![]), 0)
         };
-        for invalid in [&["10.0.0.0/x"][..], &["10.0.0.0/33", "::/129"], &[""]] {
+        for invalid in [
+            &["10.0.0.0/x"][..],
+            &["10.0.0.0/33", "::/129"],
+            &[""],
+            &["999.999.999.999", "localhost", "fe80::1%", "10.0.0.1%1"],
+        ] {
             let guard = guard(invalid);
             assert!(!guard.check_whitelist("10.0.0.1:8080"), "{invalid:?}");
             assert!(guard.check_whitelist_entries().is_err(), "{invalid:?}");
@@ -780,6 +795,30 @@ mod tests {
                 .check_whitelist_entries()
                 .is_ok()
         );
+    }
+
+    /// TestWhiteListAddressForms in weed/security holds the same entries.
+    #[test]
+    fn test_guard_whitelist_address_forms() {
+        for (entry, remote) in [
+            ("10.0.0.1", "10.0.0.1:1"),
+            (" 10.0.0.1 ", "10.0.0.1:1"),
+            ("::1", "[::1]:1"),
+            ("2001:DB8:0::1", "[2001:db8::1]:1"),
+            ("::ffff:10.0.0.1", "[::ffff:10.0.0.1]:1"),
+            ("fe80::1%7", "[fe80::1%7]:1"),
+        ] {
+            let remote: std::net::SocketAddr = remote.parse().unwrap();
+            let guard = Guard::new(
+                &[entry.to_string()],
+                SigningKey(vec![]),
+                0,
+                SigningKey(vec![]),
+                0,
+            );
+            assert!(guard.check_whitelist(&remote.to_string()), "{entry:?}");
+            assert!(!guard.check_whitelist("10.0.0.2:1"), "{entry:?}");
+        }
     }
 
     #[test]
