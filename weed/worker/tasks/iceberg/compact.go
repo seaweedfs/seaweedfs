@@ -268,6 +268,9 @@ func (h *Handler) compactPass(
 
 		if len(posDeleteEntries) > 0 {
 			positionDeletes, err = collectPositionDeletes(ctx, filerClient, bucketName, dataPath, posDeleteEntries)
+			if errors.Is(err, errOutsideTable) {
+				return fmt.Sprintf("compaction skipped: %v", err), nil, nil
+			}
 			if err != nil {
 				return "", nil, fmt.Errorf("collect position deletes: %w", err)
 			}
@@ -275,6 +278,9 @@ func (h *Handler) compactPass(
 
 		if len(eqDeleteEntries) > 0 {
 			eqDeleteGroups, err = collectEqualityDeletes(ctx, filerClient, bucketName, dataPath, eqDeleteEntries, manifestsSchema, specsByID)
+			if errors.Is(err, errOutsideTable) {
+				return fmt.Sprintf("compaction skipped: %v", err), nil, nil
+			}
 			if err != nil {
 				return "", nil, fmt.Errorf("collect equality deletes: %w", err)
 			}
