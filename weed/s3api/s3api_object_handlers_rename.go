@@ -141,6 +141,12 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 		if errCode := s3a.recheckPolicyWithObjectEntry(objectKeyPolicyRequest(renameSourceRequest(r), http.MethodDelete, bucket, srcObject, ""), bucket, srcObject, string(s3_constants.ACTION_WRITE), entry.Extended, "RenameObjectHandler"); errCode != s3err.ErrNone {
 			return errCode
 		}
+		// The rename replaces the destination, as a PUT of that key does.
+		if dstEntry != nil {
+			if errCode := s3a.recheckPolicyWithObjectEntry(r, bucket, dstObject, string(s3_constants.ACTION_WRITE), dstEntry.Extended, "RenameObjectHandler"); errCode != s3err.ErrNone {
+				return errCode
+			}
+		}
 		if errCode := validateSourceConditionalHeaders(r, entry, renameSourceConditionalHeaders); errCode != s3err.ErrNone {
 			return errCode
 		}

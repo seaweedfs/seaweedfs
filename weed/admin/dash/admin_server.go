@@ -177,6 +177,9 @@ type AdminServer struct {
 	// (s3.public_endpoint); discovered S3 servers are the fallback.
 	s3PublicEndpoint string
 
+	loginLimiter   loginLimiter
+	portalSessions portalSessions
+
 	// uploadMaxSize caps the total bytes of one file browser upload; 0 means no limit.
 	uploadMaxSize int64
 }
@@ -1589,8 +1592,8 @@ func (s *AdminServer) GetClusterS3Servers() (*ClusterS3ServersData, error) {
 }
 
 // GetS3Endpoint returns the configured address clients reach the S3 gateway
-// at, or "". S3 servers register only their gRPC address with the master, so
-// the client-facing address cannot be discovered and must be configured.
+// at, or "". The address an S3 server reports to the master may only be
+// reachable inside the cluster, so it is not offered to clients.
 func (s *AdminServer) GetS3Endpoint() string {
 	return s.s3PublicEndpoint
 }

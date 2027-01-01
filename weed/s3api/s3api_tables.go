@@ -802,30 +802,8 @@ func buildUntagResourceRequest(r *http.Request) (interface{}, error) {
 // internal test harnesses running against a default-allow server —
 // must sign with SERVICE=s3tables.
 func isS3TablesSignedRequest(r *http.Request) bool {
-	// AK/DATE/REGION/SERVICE/aws4_request, split the way parseCredentialHeader
-	// does: a region named s3tables must not match.
-	parts := strings.Split(extractCredentialScope(r), "/")
-	return len(parts) == 5 && parts[3] == "s3tables"
-}
-
-// extractCredentialScope returns the raw credential value from either the
-// Authorization header or the X-Amz-Credential query parameter, without the
-// "Credential=" prefix. Returns the empty string when neither is present.
-func extractCredentialScope(r *http.Request) string {
-	if auth := r.Header.Get("Authorization"); auth != "" {
-		idx := strings.Index(auth, "Credential=")
-		if idx >= 0 {
-			tail := auth[idx+len("Credential="):]
-			if comma := strings.IndexByte(tail, ','); comma >= 0 {
-				tail = tail[:comma]
-			}
-			return strings.TrimSpace(tail)
-		}
-	}
-	if cred := r.URL.Query().Get("X-Amz-Credential"); cred != "" {
-		return cred
-	}
-	return ""
+	_, service := RequestSigningScope(r)
+	return service == "s3tables"
 }
 
 // authenticateS3Tables wraps the handler with IAM authentication using AuthSignatureOnly

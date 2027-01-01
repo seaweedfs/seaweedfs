@@ -1044,7 +1044,7 @@ func (s3a *S3ApiServer) UnifiedPostHandler(w http.ResponseWriter, r *http.Reques
 	// unless the request was actually signed for s3.
 	r, reqID := request_id.Ensure(r)
 	writeQueryError := func(iamCode string, s3Code s3err.ErrorCode) {
-		if _, service := requestSigningScope(r); service == "s3" {
+		if _, service := RequestSigningScope(r); service == "s3" {
 			s3err.WriteErrorResponse(w, r, s3Code)
 			return
 		}
@@ -1191,8 +1191,9 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 
 		// Register virtual-host style domains
 		for _, virtualHost := range virtualHostDomains {
-			routers = append(routers, apiRouter.Host(
-				fmt.Sprintf("%s.%s", "{bucket:.+}", virtualHost)).Subrouter())
+			bucket := apiRouter.Host(fmt.Sprintf("%s.%s", "{bucket:.+}", virtualHost)).Subrouter()
+			bucket.Use(markVirtualHostRoute)
+			routers = append(routers, bucket)
 		}
 	}
 	// Always register a Host-less path-style catch-all last so requests that
@@ -1741,10 +1742,15 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 	return iamManager, nil
 }
 
-// AuthenticateRequest authenticates the request and returns the identity name and object
+// AuthenticateRequest authenticates a request to the catalog and vector servers and
+// returns the identity name and object
 func (s3a *S3ApiServer) AuthenticateRequest(r *http.Request) (string, interface{}, s3err.ErrorCode) {
 	if s3a.iam == nil {
 		return "", nil, s3err.ErrAccessDenied
+	}
+	// Signature V2 names no service, so one made for an S3 object would pass here.
+	if authType := getRequestAuthType(r); s3a.iam.isEnabled() && (authType == authTypeSignedV2 || authType == authTypePresignedV2) {
+		return "", nil, s3err.ErrSignatureVersionNotSupported
 	}
 	identity, err := s3a.iam.AuthenticateRequest(r)
 	if identity != nil {

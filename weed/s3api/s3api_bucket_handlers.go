@@ -274,6 +274,11 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidBucketAclWithObjectOwnership)
 		return
 	}
+	tags, errCode := newBucketTags(r)
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	// As in AWS, s3:CreateBucket alone does not allow these settings.
 	var subresources []string
 	if ownership != "" {
@@ -284,6 +289,9 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	}
 	if objectLockEnabled {
 		subresources = append(subresources, "object-lock", "versioning")
+	}
+	if len(tags) > 0 {
+		subresources = append(subresources, "tagging")
 	}
 	if s3a.iam.isEnabled() {
 		for _, subresource := range subresources {
@@ -310,6 +318,15 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			aclGrantsBytes = grantsBytes
+		}
+	}
+
+	var metadataBytes []byte
+	if len(tags) > 0 {
+		if metadataBytes, err = (&BucketMetadata{Tags: tags}).marshal(); err != nil {
+			glog.Errorf("PutBucketHandler: tags of %s: %v", bucket, err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+			return
 		}
 	}
 
@@ -391,6 +408,10 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 				entry.Extended = make(map[string][]byte)
 			}
 			entry.Extended[s3_constants.ExtOwnershipKey] = []byte(ownership)
+		}
+
+		if len(metadataBytes) > 0 {
+			entry.Content = metadataBytes
 		}
 
 		// Set Object Lock configuration atomically during bucket creation
@@ -1056,6 +1077,7 @@ func buildResourceARN(bucket, object string) string {
 // caller with credentials that allow no more may read what everyone may.
 func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Action) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		scrubInternalHeaders(r)
 		bucket, object := s3_constants.GetBucketAndObject(r)
 		if objectRequest, deferred := s3a.deferAnonymousObjectRead(r, action, bucket, object); deferred {
 			handler(w, objectRequest)
@@ -1066,8 +1088,12 @@ func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Acti
 
 		glog.V(4).Infof("AuthWithPublicRead: bucket=%s, object=%s, authType=%v, isAnonymous=%v", bucket, object, authType, isAnonymous)
 
+		// An object read that was not deferred names a subresource: what its bucket
+		// grants to the public says nothing about it.
+		decidedOnEntry := object != "" && s3a.iam.isEnabled() && !isSOSAPIObject(strings.TrimPrefix(object, "/"))
+
 		// For anonymous requests, check if bucket allows public read via bucket policies or ACLs
-		if isAnonymous {
+		if isAnonymous && !decidedOnEntry {
 			// Loading the bucket config on a cache miss also refreshes the
 			// compiled policy, so a remotely deleted policy cannot leave a
 			// stale verdict in the engine.

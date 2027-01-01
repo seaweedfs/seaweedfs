@@ -51,10 +51,23 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to create table buckets")
 		return NewAuthError("CreateTableBucket", principal, "not authorized to create table buckets")
 	}
+	// Static actions and a group's policies do not lead to the IAM path below.
+	sseAlgorithm, _ := req.EncryptionConfiguration["sseAlgorithm"].(string)
+	policyContext := &PolicyContext{
+		TableBucketName: req.Name,
+		RequestTags:     req.Tags,
+		TagKeys:         mapKeys(req.Tags),
+		SSEAlgorithm:    sseAlgorithm,
+		IdentityPolicy:  h.identityPolicyFor(r),
+	}
+	if identityPolicyDenies("CreateTableBucket", h.generateTableBucketARN(principal, req.Name), policyContext) {
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to create table buckets")
+		return NewAuthError("CreateTableBucket", principal, "not authorized to create table buckets")
+	}
 	useIAM := h.shouldUseIAM(r, identityActions, identityPolicyNames)
 	useLegacy := !useIAM
 	if useIAM {
-		allowed, err := h.authorizeIAMAction(r, identityPolicyNames, "CreateTableBucket", req.Tags, nil, h.generateTableBucketARN(principal, req.Name), h.generateS3BucketARN(req.Name))
+		allowed, err := h.authorizeIAMAction(r, identityPolicyNames, "CreateTableBucket", req.Tags, policyContext, h.generateTableBucketARN(principal, req.Name), h.generateS3BucketARN(req.Name))
 		if err != nil {
 			h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to create table buckets")
 			return NewAuthError("CreateTableBucket", principal, "not authorized to create table buckets")

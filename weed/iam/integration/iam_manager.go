@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -1447,11 +1448,12 @@ func (m *IAMManager) UpdateBucketPolicy(ctx context.Context, bucketName string, 
 	return m.policyEngine.AddPolicy(m.getFilerAddress(), policyName, &policyDoc)
 }
 
-// EnsureBucketPolicy stores the policy for a bucket only when no mirror is
-// stored yet, backfilling policies that predate the IAM integration (the
-// metadata subscription only sees changes). A present mirror is left alone,
-// so repeat calls cost one cached read. Returns whether a write happened,
-// so the caller can reconcile a write that raced a concurrent change.
+// EnsureBucketPolicy stores the policy for a bucket unless its mirror is the
+// same already, backfilling policies that predate the IAM integration (the
+// metadata subscription only sees changes) and replacing a mirror that an
+// update did not reach. Repeat calls cost one cached read. Returns whether a
+// write happened, so the caller can reconcile a write that raced a concurrent
+// change.
 func (m *IAMManager) EnsureBucketPolicy(ctx context.Context, bucketName string, policyJSON []byte) (bool, error) {
 	if !m.initialized {
 		return false, fmt.Errorf("IAM manager not initialized")
@@ -1462,7 +1464,18 @@ func (m *IAMManager) EnsureBucketPolicy(ctx context.Context, bucketName string, 
 	}
 
 	if existing, err := m.policyEngine.GetPolicy(ctx, m.getFilerAddress(), "bucket-policy:"+bucketName); err == nil && existing != nil {
-		return false, nil
+		var wanted policy.PolicyDocument
+		if err := json.Unmarshal(policyJSON, &wanted); err != nil {
+			return false, fmt.Errorf("invalid policy JSON: %w", err)
+		}
+		// Compared as JSON: a stored list can be nil or empty.
+		mirrored, err := json.Marshal(existing)
+		if err != nil {
+			return false, err
+		}
+		if stored, err := json.Marshal(&wanted); err != nil || bytes.Equal(mirrored, stored) {
+			return false, err
+		}
 	}
 
 	if err := m.UpdateBucketPolicy(ctx, bucketName, policyJSON); err != nil {
@@ -1978,9 +1991,10 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 		if role, err = m.roleOfPrincipal(ctx, principal); err != nil {
 			return false, err
 		}
-		if role != nil {
-			policyNames = slices.Concat(policyNames, role.AttachedPolicies)
-		}
+	}
+	// A session from a web identity does not carry the names of these.
+	if role != nil {
+		policyNames = slices.Concat(policyNames, role.AttachedPolicies)
 	}
 
 	if requestContext == nil {

@@ -198,6 +198,9 @@ func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 		case s3err.ErrEntityTooLarge:
 			writeError(w, http.StatusBadRequest, "ValidationException", errRequestBodyTooLarge.Error())
 			return
+		case s3err.ErrSignatureVersionNotSupported:
+			writeError(w, http.StatusBadRequest, "ValidationException", s3err.GetAPIError(errCode).Description)
+			return
 		default:
 			writeError(w, http.StatusForbidden, "AccessDenied", "authentication failed")
 			return

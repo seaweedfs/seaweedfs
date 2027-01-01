@@ -84,6 +84,10 @@ func (h *AdminHandlers) SetupRoutes(r *mux.Router, authRequired bool, adminUser,
 		r.Handle("/login", h.authHandlers.HandleLogin(adminUser, adminPassword, readOnlyUser, readOnlyPassword)).Methods(http.MethodPost)
 		r.HandleFunc("/logout", h.authHandlers.HandleLogout).Methods(http.MethodGet)
 
+		portal := r.PathPrefix("/portal").Subrouter()
+		portal.Use(h.adminServer.RequirePortalSession(h.sessionStore))
+		h.registerPortalRoutes(portal)
+
 		protected := r.NewRoute().Subrouter()
 		protected.Use(dash.RequireAuth(h.sessionStore))
 		h.registerUIRoutes(protected)
