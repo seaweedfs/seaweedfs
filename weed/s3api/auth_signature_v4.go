@@ -670,6 +670,9 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	// The session's user is the one it was issued to, never a claim the
 	// identity provider forwarded. A name from a provider is not that of the
 	// local user who has it too.
+	if sessionInfo.ProviderIssuer != "" {
+		claims["iss"] = sessionInfo.ProviderIssuer
+	}
 	if sessionInfo.FromLDAP {
 		claims[ldapUsernameKey] = sessionInfo.ExternalUserId
 	}
