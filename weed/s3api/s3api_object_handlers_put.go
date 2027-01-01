@@ -240,7 +240,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			return
 		}
 
-		objectLockEnabled, lockErr := s3a.isObjectLockEnabled(bucket)
+		objectLockEnabled, lockErr := s3a.isObjectLockEnabledOnFiler(bucket)
 		if lockErr != nil && !errors.Is(lockErr, filer_pb.ErrNotFound) {
 			glog.Errorf("PutObjectHandler: failed to check object lock for bucket %s: %v", bucket, lockErr)
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
@@ -327,7 +327,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, object)
 			if err := s3a.enforceObjectLockProtections(r, bucket, object, "", governanceBypassAllowed); err != nil {
 				glog.V(2).Infof("PutObjectHandler: object lock permissions check failed for %s/%s: %v", bucket, object, err)
-				s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+				s3err.WriteErrorResponse(w, r, objectLockErrorCode(err))
 				return
 			}
 		}

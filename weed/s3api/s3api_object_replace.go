@@ -243,7 +243,7 @@ func (s3a *S3ApiServer) mayReplaceMarker(c *replaceCheck) (guard replaceGuard, o
 	if guard, code = s3a.mayReplace(c, false); code != s3err.ErrNone {
 		return guard, false, code
 	}
-	objectLockEnabled, err := s3a.isObjectLockEnabled(c.bucket)
+	objectLockEnabled, err := s3a.isObjectLockEnabledOnFiler(c.bucket)
 	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 		glog.Errorf("object lock of bucket %s before %s is replaced: %v", c.bucket, c.object, err)
 		return guard, false, s3err.ErrInternalError
