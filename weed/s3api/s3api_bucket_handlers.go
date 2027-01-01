@@ -163,6 +163,9 @@ func (s3a *S3ApiServer) bucketVisibleToIdentity(r *http.Request, bucket, owner s
 	if !s3a.iam.isEnabled() {
 		return true, nil
 	}
+	// The query of ListBuckets is not about the bucket: ?location would name
+	// another action, and its prefix is not one of keys.
+	r = objectKeyPolicyRequest(r, http.MethodGet, bucket, "", "")
 	if !identity.allowsPermissionBoundary(r, s3_constants.ACTION_LIST, bucket, "") {
 		return false, nil
 	}
