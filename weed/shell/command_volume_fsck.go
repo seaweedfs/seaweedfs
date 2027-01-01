@@ -58,13 +58,13 @@ type commandVolumeFsck struct {
 	writer                    io.Writer
 	bucketsPath               string
 	filerEnvs                 []*CommandEnv // one per filer group, to look for orphans
-	otherStoreEnvs            []*CommandEnv // the filers with metadata logs that filerEnvs do not have
+	otherFilerEnvs            []*CommandEnv // the other filers, which can have metadata logs of their own
 	collection                *string
 	collectionMatcher         *wildcard.CollectionMatcher
 	knownVolumeIds            map[uint32]bool
-	knownCollections          map[uint32]string // of all volumes, also those this run leaves out
-	metaLogVolumeIds          map[uint32]bool   // with metadata logs of the filers read
-	logCollections            map[string]bool   // that running filers keep metadata logs in
+	knownCollections          map[uint32]string          // of all volumes, also those this run leaves out
+	metaLogFileKeys           map[uint32]map[uint64]bool // by volume, of the filers read
+	logCollections            map[string]bool            // that running filers keep metadata logs in
 	volumeIds                 map[uint32]bool
 	tempFolder                string
 	verbose                   *bool
@@ -135,7 +135,8 @@ func (c *commandVolumeFsck) Help() string {
 	collection are not purged. The filers of a group that have a store each keep
 	metadata logs of their own, which are read from every filer that is running;
 	orphans in their collection, "_meta" or "<filerGroup>__meta" unless configured,
-	are purged only if -collection names it.
+	are purged only if -collection names it. So are those in the collection with
+	no name, by -collection=` + CollectionDefault + `, if a filer has put some of its logs there.
 	With -findMissingChunksInFiler only the files of
 	the filer group that the shell was started with are checked.
 
@@ -234,7 +235,7 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 		}
 	}
 	c.env = commandEnv
-	c.filerEnvs, c.otherStoreEnvs = nil, nil
+	c.filerEnvs, c.otherFilerEnvs = nil, nil
 	c.writer = &lockedWriter{w: writer}
 
 	if c.collectionMatcher, err = wildcard.CompileCollectionMatcher(*c.collection); err != nil {
@@ -381,7 +382,7 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 		if c.filerEnvs, err = commandEnv.filerGroupEnvs(context.Background()); err != nil {
 			return err
 		}
-		if c.otherStoreEnvs, c.logCollections, err = commandEnv.otherStoreEnvs(context.Background(), c.filerEnvs); err != nil {
+		if c.otherFilerEnvs, c.logCollections, err = commandEnv.otherFilerEnvs(context.Background(), c.filerEnvs); err != nil {
 			return err
 		}
 		if len(c.filerEnvs) > 1 {
@@ -426,7 +427,7 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 		fmt.Fprintf(c.writer, "checking each file from filer path /...\n")
 	}
 
-	c.metaLogVolumeIds = make(map[uint32]bool)
+	c.metaLogFileKeys = make(map[uint32]map[uint64]bool)
 	files := make(map[uint32]*os.File)
 	writers := make(map[uint32]*bufio.Writer)
 	defer func() {
@@ -477,7 +478,7 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 			return fmt.Errorf("filer group %q: %w", env.FilerGroup(), err)
 		}
 	}
-	for _, env := range c.otherStoreEnvs {
+	for _, env := range c.otherFilerEnvs {
 		if err := c.collectFileIdsFrom(env, filer.SystemLogDir, writers, checked, purgeAbsent, queuePurge, collectModifyFromAtNs, cutoffFromAtNs); err != nil {
 			return fmt.Errorf("metadata logs of filer %s: %w", env.FilerAddress(), err)
 		}
@@ -591,7 +592,15 @@ func (c *commandVolumeFsck) collectFileIdsFrom(env *CommandEnv, path string, wri
 			for item := range outputChan {
 				i := item.(*Item)
 				if strings.HasPrefix(string(i.path), filer.SystemLogDir+"/") {
-					c.metaLogVolumeIds[i.vid] = true
+					keys := c.metaLogFileKeys[i.vid]
+					if keys == nil {
+						keys = make(map[uint64]bool)
+						c.metaLogFileKeys[i.vid] = keys
+					}
+					if keys[i.fileKey] {
+						continue // also listed by another filer with the same store
+					}
+					keys[i.fileKey] = true
 				}
 				if w, ok := writers[i.vid]; ok {
 					if err := i.writeTo(w, buffer); err != nil {
@@ -700,7 +709,7 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 		for _, env := range c.filerEnvs {
 			filerGroups[env.FilerGroup()] = true
 		}
-		metaLogs, loggedGroups := metaLogCollections(c.logCollections, c.metaLogVolumeIds, c.knownCollections)
+		metaLogs, loggedGroups := metaLogCollections(c.logCollections, c.metaLogFileKeys, c.knownCollections)
 		// All groups keep the files outside of buckets in the collection with no
 		// name, so its orphans are only known with every group running.
 		groupMissing := !filerGroups[""]
@@ -841,13 +850,14 @@ func unreadFilerGroup(collection string, inUse bool, read, loggedGroups map[stri
 }
 
 // metaLogCollections returns the collections of metadata logs: those named so by
-// default, those configured, and those of the logs on logVolumeIds. The named
-// filer groups that have one by its default name are returned too.
-func metaLogCollections(configured map[string]bool, logVolumeIds map[uint32]bool, volumeCollections map[uint32]string) (collections, filerGroups map[string]bool) {
+// default, those configured, and those of the volumes with logs, as a filer uses
+// another one while its own has no volume for them. The named filer groups that
+// have one by its default name are returned too.
+func metaLogCollections(configured map[string]bool, logFileKeys map[uint32]map[uint64]bool, volumeCollections map[uint32]string) (collections, filerGroups map[string]bool) {
 	collections, filerGroups = make(map[string]bool), make(map[string]bool)
 	for volumeId, collection := range volumeCollections {
 		filerGroup, byDefault := filer.MetaLogCollectionGroup(collection)
-		if byDefault || configured[collection] || logVolumeIds[volumeId] && collection != "" {
+		if byDefault || configured[collection] || len(logFileKeys[volumeId]) > 0 {
 			collections[collection] = true
 		}
 		if byDefault && filerGroup != "" {

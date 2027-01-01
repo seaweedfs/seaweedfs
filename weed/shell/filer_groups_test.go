@@ -134,20 +134,28 @@ func topologyOfVolumeWithThreeNeedles(t *testing.T) *master_pb.TopologyInfo {
 }
 
 // Filers of a group with a store each keep metadata logs of their own. Those
-// that share a store have the same signature, and it is read once.
-func TestVolumeFsckReadsTheLogsOfEveryStore(t *testing.T) {
+// with the same signature share the default store, but not always that of the logs.
+func TestVolumeFsckReadsTheLogsOfEveryFiler(t *testing.T) {
 	topology := topologyOfVolumeWithThreeNeedles(t)
 	fileWithChunk := func(fileKey uint64) *filer_pb.Entry {
 		return &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Chunks: []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: fileKey}, Size: 10}}}
 	}
-	first := string(startStubFiler(t, &stubFilerServer{signature: 1, entries: map[string]*filer_pb.Entry{"/file": fileWithChunk(1)}}).option.FilerAddress)
 	for _, tc := range []struct {
 		signature int32
+		firstLog  uint64
 		want      string
 	}{
-		{2, "entries:3\torphan:1\t"},
-		{1, "entries:3\torphan:2\t"},
+		{2, 3, "entries:3\torphan:0\t"},
+		{1, 3, "entries:3\torphan:0\t"},
+		{1, 2, "entries:3\torphan:1\t"}, // the same logs, counted once
 	} {
+		first := string(startStubFiler(t, &stubFilerServer{signature: 1, entries: map[string]*filer_pb.Entry{
+			"/topics":                   {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+			"/topics/.system":           {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+			filer.SystemLogDir:          {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+			"/file":                     fileWithChunk(1),
+			filer.SystemLogDir + "/log": fileWithChunk(tc.firstLog),
+		}}).option.FilerAddress)
 		second := string(startStubFiler(t, &stubFilerServer{signature: tc.signature, entries: map[string]*filer_pb.Entry{
 			filer.SystemLogDir + "/log": fileWithChunk(2),
 		}}).option.FilerAddress)

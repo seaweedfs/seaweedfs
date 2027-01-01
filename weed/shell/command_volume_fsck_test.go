@@ -484,8 +484,8 @@ func TestVolumeFsckCollectFilerFileIdsReachesOutsideBucket(t *testing.T) {
 	if err := c.collectFilerFileIdAndPaths(vinfo, false, func(purgeItem) {}, 0, 0); err != nil {
 		t.Fatalf("collect filer file ids: %v", err)
 	}
-	if want := map[uint32]bool{8: true}; !maps.Equal(c.metaLogVolumeIds, want) {
-		t.Errorf("volumes with metadata logs: %v, want %v", c.metaLogVolumeIds, want)
+	if len(c.metaLogFileKeys) != 1 || len(c.metaLogFileKeys[8]) == 0 {
+		t.Errorf("metadata logs: %v, want them on volume 8 alone", c.metaLogFileKeys)
 	}
 
 	db := needle_map.NewMemDb()
@@ -841,6 +841,9 @@ func TestWhyNotPurge(t *testing.T) {
 		{collection: "west_photos", named: true, inUse: true, read: set("", "east")},
 		{collection: "", groupMissing: true, read: set("west"), want: "-collection=_default"},
 		{collection: "", named: true, groupMissing: true, read: set("west")},
+		// where a filer puts its logs while their collection has no volume for them
+		{collection: "", metaLogs: set(""), read: set(""), want: "-collection=_default"},
+		{collection: "", named: true, metaLogs: set(""), read: set("")},
 	} {
 		got := whyNotPurge(tc.collection, tc.named, tc.inUse, tc.groupMissing, tc.metaLogs, tc.read, tc.logged)
 		if (got == "") != (tc.want == "") || !strings.Contains(got, tc.want) {
@@ -882,10 +885,10 @@ func TestAdvisedCollectionFlagNamesTheCollection(t *testing.T) {
 }
 
 func TestMetaLogCollections(t *testing.T) {
-	collections, filerGroups := metaLogCollections(map[string]bool{"west_audit": true}, map[uint32]bool{1: true, 2: true}, map[uint32]string{
+	collections, filerGroups := metaLogCollections(map[string]bool{"west_audit": true}, map[uint32]map[uint64]bool{1: {5: true}, 2: {6: true}}, map[uint32]string{
 		1: "", 2: "west_logs", 3: "west_logs", 4: "_meta", 5: "east__meta", 6: "photos", 7: "west_audit",
 	})
-	if want := map[string]bool{"west_logs": true, "west_audit": true, "_meta": true, "east__meta": true}; !maps.Equal(collections, want) {
+	if want := map[string]bool{"": true, "west_logs": true, "west_audit": true, "_meta": true, "east__meta": true}; !maps.Equal(collections, want) {
 		t.Errorf("collections %v, want %v", collections, want)
 	}
 	if want := map[string]bool{"east": true}; !maps.Equal(filerGroups, want) {
