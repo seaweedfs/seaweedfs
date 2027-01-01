@@ -1917,8 +1917,16 @@ func (iam *IdentityAccessManagement) authOrPublic(f http.HandlerFunc, action Act
 		// no identity at all.
 		since := iam.inFlightGeneration()
 		identity, errCode, _ := iam.authenticateRequestInternal(r)
-		if errCode == s3err.ErrNone {
-			r, errCode = withBodyConditions(r, action)
+		var anyone *Identity
+		if errCode != s3err.ErrNone {
+			anyone = iam.asEveryone(r)
+		}
+		if errCode == s3err.ErrNone || anyone != nil {
+			// The policies cannot be decided without the body.
+			var bodyErr s3err.ErrorCode
+			if r, bodyErr = withBodyConditions(r, action); bodyErr != s3err.ErrNone {
+				errCode, anyone = bodyErr, nil
+			}
 		}
 		if errCode == s3err.ErrNone {
 			errCode = iam.authorizeRequest(r, identity, action)
@@ -1928,7 +1936,7 @@ func (iam *IdentityAccessManagement) authOrPublic(f http.HandlerFunc, action Act
 					return
 				}
 			}
-		} else if anyone := iam.ifAllowedToEveryone(r, action); anyone != nil {
+		} else if anyone != nil && iam.authorizeRequest(r, anyone, action) == s3err.ErrNone {
 			identity, errCode = anyone, s3err.ErrNone
 		}
 		errCode = iam.refineDenialForBucketName(r, identity, errCode)
