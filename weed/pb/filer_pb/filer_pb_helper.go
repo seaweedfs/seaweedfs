@@ -441,8 +441,11 @@ func UpdateEntryWithResponse(ctx context.Context, client SeaweedFilerClient, req
 	return resp, nil
 }
 
-// maxMutateEntryAttempts is enough for a few dozen writers of one entry.
-const maxMutateEntryAttempts = 30
+const (
+	// maxMutateEntryAttempts is enough for a few dozen writers of one entry.
+	maxMutateEntryAttempts = 30
+	maxMutateEntryWait     = 500 * time.Millisecond
+)
 
 // MutateEntry applies mutate to an entry and writes it back. The write lands only
 // over the entry that mutate was given, its content and quota included; if another
@@ -460,7 +463,9 @@ func MutateEntry(ctx context.Context, client SeaweedFilerClient, dir, name strin
 		if err := mutate(entry); err != nil {
 			return err
 		}
-		if proto.Equal(entry, resp.Entry) {
+		// Without a log position the entry may come from a replica that is behind:
+		// the write finds out whether it is the current one.
+		if proto.Equal(entry, resp.Entry) && resp.LogTsNs != 0 {
 			return nil
 		}
 		err = UpdateEntry(ctx, client, &UpdateEntryRequest{
@@ -480,9 +485,11 @@ func MutateEntry(ctx context.Context, client SeaweedFilerClient, dir, name strin
 			if attempt == maxMutateEntryAttempts {
 				return fmt.Errorf("%s/%s keeps changing: %w", dir, name, err)
 			}
-			// Those that failed together would read and fail together again.
+			// Those that failed together would read and fail together again. Longer
+			// each time, for a replica that is behind.
+			wait := min(time.Millisecond<<attempt, maxMutateEntryWait)
 			select {
-			case <-time.After(rand.N(time.Duration(attempt) * time.Millisecond)):
+			case <-time.After(wait/2 + rand.N(wait/2)):
 			case <-ctx.Done():
 				return ctx.Err()
 			}

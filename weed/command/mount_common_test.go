@@ -131,7 +131,7 @@ type allowEmptyFoldersInnerClient struct {
 
 func (c *allowEmptyFoldersInnerClient) LookupDirectoryEntry(_ context.Context, _ *filer_pb.LookupDirectoryEntryRequest, _ ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	c.lookups++
-	return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(c.entry).(*filer_pb.Entry)}, nil
+	return &filer_pb.LookupDirectoryEntryResponse{LogTsNs: 1, Entry: proto.Clone(c.entry).(*filer_pb.Entry)}, nil
 }
 
 func (c *allowEmptyFoldersInnerClient) UpdateEntry(_ context.Context, in *filer_pb.UpdateEntryRequest, _ ...grpc.CallOption) (*filer_pb.UpdateEntryResponse, error) {
@@ -287,7 +287,7 @@ func (f *mountRootFiler) LookupDirectoryEntry(_ context.Context, _ *filer_pb.Loo
 	if f.entry == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
-	return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(f.entry).(*filer_pb.Entry)}, nil
+	return &filer_pb.LookupDirectoryEntryResponse{LogTsNs: 1, Entry: proto.Clone(f.entry).(*filer_pb.Entry)}, nil
 }
 
 func (f *mountRootFiler) CreateEntry(_ context.Context, in *filer_pb.CreateEntryRequest, _ ...grpc.CallOption) (*filer_pb.CreateEntryResponse, error) {
