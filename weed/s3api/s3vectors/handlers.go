@@ -315,7 +315,7 @@ func (s *Server) handleCreateVectorBucket(w http.ResponseWriter, r *http.Request
 		if bucket != "" {
 			resource = s.vectorBucketArn(bucket)
 		}
-		return s.checkPermission(r, action, principal, s.tables.PrincipalFor(nil), "", resource, s.policyContext(r, bucket, nil, nil, setTags(req.Tags)))
+		return s.checkPermission(r, action, principal, s.tables.PrincipalFor(nil), "", resource, s.policyContext(r, bucket, "", nil, nil, setTags(req.Tags)))
 	}
 	// Tagging names the new bucket, so a grant scoped to it applies.
 	if !allowed("s3vectors:CreateVectorBucket", "") ||
@@ -413,14 +413,14 @@ func (s *Server) handleListVectorBuckets(w http.ResponseWriter, r *http.Request)
 		if !IsVectorBucketFormat(b.Format) {
 			continue
 		}
-		owner, policy, tags, err := s.vectorPolicyView(r.Context(), b.Name)
+		owner, ownerIdentity, policy, tags, err := s.vectorPolicyView(r.Context(), b.Name)
 		if err != nil {
 			// A bucket that vanished mid-list drops out of the page rather
 			// than failing the whole listing.
 			continue
 		}
 		arn := s.vectorBucketArn(b.Name)
-		pctx := s.policyContext(r, b.Name, tags, tags, tagRequest{})
+		pctx := s.policyContext(r, b.Name, ownerIdentity, tags, tags, tagRequest{})
 		if !s.checkPermission(r, "s3vectors:ListVectorBuckets", principal, owner, policy, arn, pctx) &&
 			!s.checkPermission(r, "s3vectors:GetVectorBucket", principal, owner, policy, arn, pctx) {
 			continue
@@ -822,8 +822,8 @@ func setTags(tags map[string]string) tagRequest {
 // policyContext is the catalog's evaluation context plus the tag condition
 // keys: aws:ResourceTag reads the target's tags and s3vectors:VectorBucketTag
 // the bucket's.
-func (s *Server) policyContext(r *http.Request, bucket string, bucketTags, resourceTags map[string]string, req tagRequest) *s3tables.PolicyContext {
-	pctx := s.tables.PolicyContext(r, bucket)
+func (s *Server) policyContext(r *http.Request, bucket, ownerIdentity string, bucketTags, resourceTags map[string]string, req tagRequest) *s3tables.PolicyContext {
+	pctx := s.tables.PolicyContext(r, bucket, ownerIdentity)
 	pctx.TableBucketTags = bucketTags
 	pctx.ResourceTags = resourceTags
 	pctx.RequestTags = req.tags
@@ -833,7 +833,7 @@ func (s *Server) policyContext(r *http.Request, bucket string, bucketTags, resou
 
 // vectorPolicyView resolves a bucket's owner, stored s3vectors policy and
 // tags in one filer lookup — the per-bucket check the vector listing runs.
-func (s *Server) vectorPolicyView(ctx context.Context, bucket string) (owner, policy string, tags map[string]string, err error) {
+func (s *Server) vectorPolicyView(ctx context.Context, bucket string) (owner, ownerIdentity, policy string, tags map[string]string, err error) {
 	dir, name := splitEntryPath(s3tables.GetTableBucketPath(bucket))
 	err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
@@ -850,11 +850,12 @@ func (s *Server) vectorPolicyView(ctx context.Context, bucket string) (owner, po
 			_ = json.Unmarshal(raw, &meta)
 		}
 		owner = meta.OwnerAccountID
+		ownerIdentity = s3tables.BucketOwnerIdentity(resp.Entry.Extended)
 		policy = vectorPolicyFromExt(resp.Entry.Extended)
 		tags, err = tagsFromExt(resp.Entry.Extended)
 		return err
 	})
-	return owner, policy, tags, err
+	return owner, ownerIdentity, policy, tags, err
 }
 
 // mutateVectorPolicy applies a change to the bucket's vector-policy
@@ -933,7 +934,7 @@ func (s *Server) checkVectorPolicyDoc(r *http.Request, action, bucket string, re
 	}
 	principal := s.tables.PrincipalFor(r)
 	if !s.checkPermission(r, action, principal, record.OwnerAccountID,
-		vectorPolicyFromExt(ext), s.vectorBucketArn(bucket), s.policyContext(r, bucket, tags, tags, tagRequest{})) {
+		vectorPolicyFromExt(ext), s.vectorBucketArn(bucket), s.policyContext(r, bucket, s3tables.BucketOwnerIdentity(ext), tags, tags, tagRequest{})) {
 		return errVectorDenied
 	}
 	authorizeRequest(r, bucket, "")
@@ -982,7 +983,7 @@ func (s *Server) authorizeVectorPolicy(ctx context.Context, r *http.Request, act
 	}
 	principal := s.tables.PrincipalFor(r)
 	if !s.checkPermission(r, action, principal, record.OwnerAccountID, policy, resourceARN,
-		s.policyContext(r, bucket, bucketTags, resourceTags, req)) {
+		s.policyContext(r, bucket, s3tables.BucketOwnerIdentity(ext), bucketTags, resourceTags, req)) {
 		return nil, "", &s3tables.S3TablesError{Type: s3tables.ErrCodeAccessDenied, Message: "access denied"}
 	}
 	if !isVectorBucket(record) {

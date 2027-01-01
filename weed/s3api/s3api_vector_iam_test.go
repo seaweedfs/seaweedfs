@@ -116,7 +116,7 @@ func TestTablePolicyForARoleKeepsTheSessionPolicy(t *testing.T) {
 		identity, errCode := iam.AuthenticateRequest(r)
 		require.Equal(t, s3err.ErrNone, errCode)
 		r = r.WithContext(s3_constants.SetIdentityNameInContext(s3_constants.SetIdentityInContext(r.Context(), identity), identity.Name))
-		ctx := s3tables.NewManager().PolicyContext(r, "warehouse")
+		ctx := s3tables.NewManager().PolicyContext(r, "warehouse", "")
 		ctx.IdentityPolicy = func(action, resource string, ctx *s3tables.PolicyContext) (bool, bool) {
 			return server.EvaluateIAMPolicy(r, action, resource, ctx)
 		}

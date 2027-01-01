@@ -238,3 +238,28 @@ func TestBucketScopedIdentityActions(t *testing.T) {
 		t.Fatalf("GetIndex under a deny: %d, want 403", code)
 	}
 }
+
+// A vector bucket belongs to the identity that created it, not to every
+// identity of its account.
+func TestAccountMemberNeedsGrantOnVectorBucket(t *testing.T) {
+	e := newAuthTestEnv(t)
+	account := &s3api.Account{Id: "team1"}
+	creator := &s3api.Identity{Name: "creator", Account: account, Actions: createActions}
+	member := &s3api.Identity{Name: "member", Account: account, Actions: []s3api.Action{"Read:public"}}
+	e.createBuckets(creator, "lake")
+
+	for ident, owns := range map[*s3api.Identity]bool{member: false, creator: true} {
+		if table, vector := e.canGet(ident, "lake"); table != owns || vector != owns {
+			t.Fatalf("%s: table=%v vector=%v, want %v", ident.Name, table, vector, owns)
+		}
+		if listed := len(e.listedVectorBuckets(ident)) == 1; listed != owns {
+			t.Fatalf("%s: listed=%v, want %v", ident.Name, listed, owns)
+		}
+		code := e.vector(ident, e.s.handlePutVectorBucketPolicy, &PutVectorBucketPolicyRequest{
+			VectorBucketName: "v-lake", Policy: denyPolicy("s3vectors", "someone"),
+		})
+		if (code == http.StatusOK) != owns {
+			t.Fatalf("%s: PutVectorBucketPolicy %d, want allowed=%v", ident.Name, code, owns)
+		}
+	}
+}

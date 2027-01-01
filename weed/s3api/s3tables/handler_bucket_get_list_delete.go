@@ -106,6 +106,7 @@ func (h *S3TablesHandler) getTableBucket(w http.ResponseWriter, r *http.Request,
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
+		isOwner:          h.ownerCheck(r, metadata.OwnerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchBucket, fmt.Sprintf("table bucket %s not found", bucketName))
@@ -224,7 +225,7 @@ func (h *S3TablesHandler) handleListTableBuckets(w http.ResponseWriter, r *http.
 
 				bucketARN := h.generateTableBucketARN(metadata.OwnerAccountID, entry.Entry.Name)
 				identityActions := getIdentityActions(r)
-				if !CheckPermissionWithContext("GetTableBucket", accountID, metadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
+				ctx := &PolicyContext{
 					TrustedIssuers:   h.trustedIssuers(r),
 					Subject:          callerSubject(r),
 					CallerArns:       callerArns(r),
@@ -235,8 +236,13 @@ func (h *S3TablesHandler) handleListTableBuckets(w http.ResponseWriter, r *http.
 					IdentityActions:  identityActions,
 					ActionBoundary:   h.actionBoundaryFor(r),
 					IdentityPolicy:   h.identityPolicyFor(r),
+					isOwner:          h.ownerCheck(r, metadata.OwnerIdentity),
 					DefaultAllow:     h.defaultAllowFor(r),
-				}) {
+				}
+				// A grant to list table buckets covers those of the caller's own account.
+				if !CheckPermissionWithContext("GetTableBucket", accountID, metadata.OwnerAccountID, bucketPolicy, bucketARN, ctx) &&
+					(accountID != metadata.OwnerAccountID || deniedByPolicy("GetTableBucket", accountID, bucketPolicy, bucketARN, ctx) ||
+						!CheckPermissionWithContext("ListTableBuckets", accountID, metadata.OwnerAccountID, bucketPolicy, bucketARN, ctx)) {
 					continue
 				}
 
@@ -376,6 +382,7 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 			IdentityActions:  identityActions,
 			ActionBoundary:   h.actionBoundaryFor(r),
 			IdentityPolicy:   h.identityPolicyFor(r),
+			isOwner:          h.ownerCheck(r, metadata.OwnerIdentity),
 			DefaultAllow:     h.defaultAllowFor(r),
 		}) {
 			return NewAuthError("DeleteTableBucket", principal, fmt.Sprintf("not authorized to delete bucket %s", bucketName))
