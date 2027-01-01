@@ -52,7 +52,7 @@ import (
 // is at replica protocol layer, substrate-independent).
 func TestT4c_QA_ProbeCrossFlowWithRebuild_NonMutating(t *testing.T) {
 	component.RunMatrix(t, func(t *testing.T, c *component.Cluster) {
-		c.WithReplicas(1).Start()
+		c.WithReplicas(1).WithPrimaryStorageWrap(retainWAL).Start()
 		c.PrimaryWriteN(5)
 		c.PrimarySync()
 
@@ -104,7 +104,7 @@ func TestT4c_QA_ProbeCrossFlowWithRebuild_NonMutating(t *testing.T) {
 func TestT4c_QA_RetryBudget_RecycledFailureSentinelStable(t *testing.T) {
 	component.RunSubstrate(t, "walstore", component.Walstore,
 		func(t *testing.T, c *component.Cluster) {
-			c.WithReplicas(1).Start()
+			c.WithReplicas(1).WithPrimaryStorageWrap(retainWAL).Start()
 			c.PrimaryWriteN(2) // make H>0 so probe doesn't reject
 			c.PrimarySync()
 
@@ -163,7 +163,7 @@ func TestT4c_QA_RetryBudget_RecycledFailureSentinelStable(t *testing.T) {
 // surface is alive on every run.
 func TestT4c_QA_ModeLabelObservability_BothSubstrates(t *testing.T) {
 	component.RunMatrix(t, func(t *testing.T, c *component.Cluster) {
-		c.WithReplicas(1).Start()
+		c.WithReplicas(1).WithPrimaryStorageWrap(retainWAL).Start()
 		c.PrimaryWriteN(3)
 		c.PrimarySync()
 
@@ -209,7 +209,7 @@ func TestT4c_QA_BarrierAchievedLSN_PartialProgress_DistinctFromCompletion(t *tes
 		const severAfter = 4
 
 		c.WithReplicas(1).
-			WithPrimaryStorageWrap(component.NewSeverDuringScanWrap(severAfter, nil)).
+			WithPrimaryStorageWrap(retainWALUnder(component.NewSeverDuringScanWrap(severAfter, nil))).
 			Start()
 		c.PrimaryWriteN(totalWrites)
 		c.PrimarySync()
@@ -309,7 +309,7 @@ func TestT4c_QA_LastSentMonotonic_WithinCall(t *testing.T) {
 		const writes = 8
 		count := new(atomic.Int32)
 		c.WithReplicas(1).
-			WithPrimaryStorageWrap(component.NewObservedScanWrap(count)).
+			WithPrimaryStorageWrap(retainWALUnder(component.NewObservedScanWrap(count))).
 			Start()
 		c.PrimaryWriteN(writes)
 		c.PrimarySync()

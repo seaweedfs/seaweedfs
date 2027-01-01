@@ -17,7 +17,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 )
 
 // IamGrpcServer implements the IAM gRPC service on the filer.
@@ -325,9 +324,10 @@ func (s *IamGrpcServer) removeUserReferences(ctx context.Context, username strin
 		if !slices.Contains(g.Members, username) {
 			continue
 		}
-		updated := proto.Clone(g).(*iam_pb.Group)
-		updated.Members = slices.DeleteFunc(updated.Members, func(m string) bool { return m == username })
-		if err := s.credentialManager.UpdateGroup(ctx, updated); err != nil {
+		if err := s.credentialManager.ChangeGroup(ctx, groupName, func(stored *iam_pb.Group) error {
+			stored.Members = slices.DeleteFunc(stored.Members, func(m string) bool { return m == username })
+			return nil
+		}); err != nil {
 			return removed, fmt.Errorf("remove %s from group %s: %w", username, groupName, err)
 		}
 		removed = true

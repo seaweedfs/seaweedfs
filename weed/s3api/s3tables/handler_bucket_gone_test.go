@@ -42,7 +42,7 @@ func TestABucketDeletedDuringARequestReadsAsAnAbsentTarget(t *testing.T) {
 		{"UpdateTable", "UpdateTable", &UpdateTableRequest{TableBucketARN: arn, Namespace: ns, Name: "t", MetadataVersion: 4,
 			MetadataLocation: "s3://" + renameTestBucket + "/ns/t/metadata/v4.metadata.json"}, http.StatusNotFound, http.StatusNotFound},
 		{"DeleteTable", "DeleteTable", deleteTableRequest(t, "t"), http.StatusNotFound, http.StatusNotFound},
-		{"CreateView", "CreateView", createViewRequest(t, "new"), http.StatusNotFound, http.StatusNotFound},
+		{"CreateView", "CreateView", createViewRequest(t, "new"), http.StatusNotFound, http.StatusForbidden},
 		{"GetView", "GetView", getViewRequest(t, "v"), http.StatusNotFound, http.StatusNotFound},
 		{"ListViews", "ListViews", &ListViewsRequest{TableBucketARN: arn, Namespace: ns}, http.StatusOK, http.StatusForbidden},
 		{"UpdateView", "UpdateView", &UpdateViewRequest{TableBucketARN: arn, Namespace: ns, Name: "v",

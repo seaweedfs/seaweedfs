@@ -473,6 +473,16 @@ func extendedAttr(entry *filer_pb.Entry, key string) ([]byte, error) {
 	return data, nil
 }
 
+// bucketMetadataAttr returns the metadata xattr of a table bucket's entry. A
+// plain bucket has none and reads as a missing entry.
+func bucketMetadataAttr(entry *filer_pb.Entry) ([]byte, error) {
+	data, err := extendedAttr(entry, ExtendedKeyMetadata)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", filer_pb.ErrNotFound, err)
+	}
+	return data, nil
+}
+
 // readNamespaceMetadataAttr returns the namespace-metadata xattr at
 // namespacePath. A directory without it is not a namespace — a delete that kept
 // the data under it leaves one — so its absence reads as a missing entry. So
@@ -688,21 +698,28 @@ func (h *S3TablesHandler) deleteDirectoryIfMatches(ctx context.Context, client f
 // it was asked to delete without its contents.
 var errDirNotEmpty = errors.New("directory is not empty")
 
+// objectOnDirectoryKeys are attributes an S3 object leaves on the directory entry
+// it is stored on: the mark of an empty object, and what a "dir/" marker has.
+var objectOnDirectoryKeys = []string{s3_constants.SeaweedFSPrefixObject, s3_constants.ExtETagKey, s3_constants.ExtAmzOwnerKey}
+
 // deleteEmptyDirectoryIfMatches deletes a directory without its contents, only
 // while it still carries the extended attributes the caller captured. The
 // filer checks both under the path lock, in the one delete: a changed
 // attribute is ErrConcurrentUpdate, and an entry that appeared in the
 // directory is errDirNotEmpty, so neither a directory taken back since the
-// caller looked at it nor a file written into it since is lost. The mark of an
-// empty S3 object stored on the directory is asserted absent too, so one
-// written since is kept the same way.
+// caller looked at it nor a file written into it since is lost. What an
+// S3 object stored on the directory carries is asserted absent too, so one
+// written since is kept the same way. An entry that was put under Object Lock
+// since is a changed one.
 func (h *S3TablesHandler) deleteEmptyDirectoryIfMatches(ctx context.Context, client filer_pb.SeaweedFilerClient, path string, expected *filer_pb.Entry) error {
 	dir, name := splitPath(path)
 	resp, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{
 		Directory:        dir,
 		Name:             name,
 		IsDeleteData:     true,
-		ExpectedExtended: snapshotExtended(expected.Extended, s3_constants.SeaweedFSPrefixObject),
+		ExpectedExtended: snapshotExtended(expected.Extended, objectOnDirectoryKeys...),
+
+		RefuseObjectLocked: true,
 	})
 	if status.Code(err) == codes.FailedPrecondition {
 		return fmt.Errorf("%w: %s", ErrConcurrentUpdate, path)
@@ -1225,6 +1242,20 @@ func (m *tableMetadataInternal) root(bucketName, recordPath string) string {
 	return CatalogRecordRoot(bucketName, recordPath, m.MetadataLocation, m.WarehouseLocation)
 }
 
+// requireLocation returns a conflict unless the record at the given name keeps
+// its files at location, an s3:// directory. A rename or a commit never moves
+// them, so the location tells records apart that held one name in turn.
+func (m *tableMetadataInternal) requireLocation(location, bucketName, namespaceName, name string) error {
+	own := TableLocation(GetTableResponse{MetadataLocation: m.MetadataLocation, WarehouseLocation: m.WarehouseLocation}, bucketName, []string{namespaceName}, name)
+	location = strings.TrimRight(location, "/")
+	// a Lance reader takes the stored location as it is, also from a record
+	// without a format
+	if location == strings.TrimRight(own, "/") || (location != "" && location == strings.TrimRight(m.MetadataLocation, "/")) {
+		return nil
+	}
+	return &S3TablesError{Type: ErrCodeConflict, Message: fmt.Sprintf("%s was replaced by another table or view, retry the request", name)}
+}
+
 // CatalogRecordRoots maps every table and view record of the bucket, in any
 // namespace, to the directories it keeps its files under: the one its metadata
 // gives it and, while an update moves it, the one it moves to. A renamed record
@@ -1512,12 +1543,12 @@ func (h *S3TablesHandler) refuseUpdatedMetadataLocation(w http.ResponseWriter, r
 // refuses since it never writes a directory entry over a file. One that takes
 // the place after the write lacks the claim, so the delete is refused instead.
 // An S3 object landing on the directory between the read and the write carries
-// the prefix-object mark, which the write asserts absent, so the write fails
-// instead of putting the bare directory back over the object.
+// one of objectOnDirectoryKeys, which the write asserts absent, so the write
+// fails instead of putting the bare directory back over the object.
 func (h *S3TablesHandler) claimTreeDirectory(ctx context.Context, client filer_pb.SeaweedFilerClient, dirPath string, expected map[string][]byte) (string, map[string][]byte, error) {
 	claim := generateVersionToken()
 	var claimed map[string][]byte
-	err := h.mutateEntryAsserting(ctx, client, dirPath, []string{s3_constants.SeaweedFSPrefixObject}, func(entry *filer_pb.Entry) error {
+	err := h.mutateEntryAsserting(ctx, client, dirPath, objectOnDirectoryKeys, func(entry *filer_pb.Entry) error {
 		if !entry.IsDirectory || entry.IsDirectoryKeyObject() {
 			return fmt.Errorf("%w: %s is an object", errDirNotEmpty, dirPath)
 		}
@@ -1588,7 +1619,14 @@ func (h *S3TablesHandler) removeEmptyTree(ctx context.Context, client filer_pb.S
 			h.releaseDeleteClaim(ctx, client, dirPath, claim)
 		}
 	}()
+	return h.removeClaimedTree(ctx, client, dirPath, claimed)
+}
 
+// removeClaimedTree does the work of removeEmptyTree on a dirPath whose
+// attributes, claimed, already single it out: the walk, the removal deepest
+// first, and the delete of dirPath that requires claimed. It writes no claim
+// and lifts none.
+func (h *S3TablesHandler) removeClaimedTree(ctx context.Context, client filer_pb.SeaweedFilerClient, dirPath string, claimed map[string][]byte) error {
 	type listedDir struct {
 		path  string
 		entry *filer_pb.Entry
@@ -1651,6 +1689,41 @@ func (h *S3TablesHandler) removeEmptyTree(ctx context.Context, client filer_pb.S
 		}
 	}
 	return h.deleteEmptyDirectoryIfMatches(ctx, client, dirPath, &filer_pb.Entry{Extended: claimed})
+}
+
+// removeEmptyNamespace removes what a scan of the namespace found that is no
+// child, leftovers, and then the namespace itself while it still holds claimed.
+// No delete is recursive, so the filer refuses one that would take a file
+// written since the scan: that is errDirNotEmpty, and the file stays.
+func (h *S3TablesHandler) removeEmptyNamespace(ctx context.Context, client filer_pb.SeaweedFilerClient, namespacePath string, claimed map[string][]byte, leftovers []*filer_pb.Entry) error {
+	// A locked hidden file refuses the delete before anything goes.
+	for _, leftover := range leftovers {
+		if !leftover.IsDirectory {
+			if err := CheckNoObjectLock(ctx, client, path.Join(namespacePath, leftover.Name), leftover); err != nil {
+				return err
+			}
+		}
+	}
+	for _, leftover := range leftovers {
+		leftoverPath := path.Join(namespacePath, leftover.Name)
+		var err error
+		switch {
+		case !leftover.IsDirectory:
+			err = h.deleteEmptyDirectoryIfMatches(ctx, client, leftoverPath, leftover)
+		case isUnfinishedCreate(leftover.Extended):
+			// The record's own mark is the claim: replacing and lifting it would
+			// leave the record confirmed.
+			err = h.removeClaimedTree(ctx, client, leftoverPath, leftover.Extended)
+		default:
+			err = h.removeEmptyTree(ctx, client, leftoverPath, leftover)
+		}
+		// One that changed or holds a file by now stays, and the filer then
+		// refuses the last delete. One that is gone is not in its way.
+		if err != nil && !errors.Is(err, errDirNotEmpty) && !errors.Is(err, ErrConcurrentUpdate) {
+			return err
+		}
+	}
+	return h.deleteEmptyDirectoryIfMatches(ctx, client, namespacePath, &filer_pb.Entry{Extended: claimed})
 }
 
 // keepAsLeftover clears a namespace's catalog attributes and the delete's

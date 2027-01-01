@@ -223,8 +223,9 @@ func isS3TablesAlreadyExists(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "already exists")
 }
 
-func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommitInput) (*CommitTableResponse, *icebergRequestError) {
-	builder, err := table.MetadataBuilderFromBase(input.baseMetadata, input.baseMetadataLoc)
+// buildCommitMetadata applies a commit's updates to the metadata it builds on.
+func buildCommitMetadata(base table.Metadata, baseLocation string, updates table.Updates) (table.Metadata, *icebergRequestError) {
+	builder, err := table.MetadataBuilderFromBase(base, baseLocation)
 	if err != nil {
 		return nil, &icebergRequestError{
 			status:  http.StatusInternalServerError,
@@ -232,7 +233,7 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 			message: "Failed to create metadata builder: " + err.Error(),
 		}
 	}
-	for _, update := range input.updates {
+	for _, update := range updates {
 		if err := update.Apply(builder); err != nil {
 			return nil, &icebergRequestError{
 				status:  http.StatusBadRequest,
@@ -249,6 +250,14 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 			errType: "BadRequestException",
 			message: "Failed to build new metadata: " + err.Error(),
 		}
+	}
+	return newMetadata, nil
+}
+
+func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommitInput) (*CommitTableResponse, *icebergRequestError) {
+	newMetadata, reqErr := buildCommitMetadata(input.baseMetadata, input.baseMetadataLoc, input.updates)
+	if reqErr != nil {
+		return nil, reqErr
 	}
 
 	metadataVersion := input.baseMetadataVer + 1
@@ -409,15 +418,16 @@ func fitUpdateTableRequest(req *s3tables.UpdateTableRequest) {
 // the caller may update the table. Both commit paths stage the new metadata
 // file in the table's directory before UpdateTable authorizes the pointer
 // flip, so without this gate a caller who may only read the table could still
-// make the server write and delete files under it. UpdateTable decides again
-// when the pointer flips.
-func (s *Server) authorizeCommit(ctx context.Context, bucketARN string, namespace []string, tableName, identityName string) *icebergRequestError {
+// make the server write and delete files under it. location is the directory the
+// commit stages in, so the answer is for the table that was read. UpdateTable
+// decides again when the pointer flips.
+func (s *Server) authorizeCommit(ctx context.Context, bucketARN string, namespace []string, tableName, location, identityName string) *icebergRequestError {
 	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		return s.tablesManager.AuthorizeUpdateTable(ctx, s3tables.NewManagerClient(client), &s3tables.UpdateTableRequest{
 			TableBucketARN: bucketARN,
 			Namespace:      namespace,
 			Name:           tableName,
-		}, identityName)
+		}, location, identityName)
 	})
 	if err == nil {
 		bucketName, _ := s3tables.ParseBucketNameFromARN(bucketARN)
@@ -433,6 +443,8 @@ func (s *Server) authorizeCommit(ctx context.Context, bucketARN string, namespac
 			return &icebergRequestError{http.StatusForbidden, "ForbiddenException", fmt.Sprintf("Not authorized to commit to table %s", tableName)}
 		case s3tables.ErrCodeNoSuchTable, s3tables.ErrCodeNoSuchNamespace:
 			return &icebergRequestError{http.StatusNotFound, "NoSuchTableException", "Table does not exist: " + fullName(namespace, tableName)}
+		case s3tables.ErrCodeConflict:
+			return &icebergRequestError{http.StatusConflict, "CommitFailedException", tableErr.Message}
 		}
 	}
 	glog.V(1).Infof("Iceberg: commit authorization for %s failed: %v", tableName, err)
@@ -441,13 +453,13 @@ func (s *Server) authorizeCommit(ctx context.Context, bucketARN string, namespac
 
 // authorizeViewCommit is authorizeCommit for a view, whose update path stages
 // its metadata file before UpdateView authorizes the pointer flip.
-func (s *Server) authorizeViewCommit(ctx context.Context, bucketARN string, namespace []string, viewName, identityName string) *icebergRequestError {
+func (s *Server) authorizeViewCommit(ctx context.Context, bucketARN string, namespace []string, viewName, location, identityName string) *icebergRequestError {
 	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		return s.tablesManager.AuthorizeUpdateView(ctx, s3tables.NewManagerClient(client), &s3tables.UpdateViewRequest{
 			TableBucketARN: bucketARN,
 			Namespace:      namespace,
 			Name:           viewName,
-		}, identityName)
+		}, location, identityName)
 	})
 	if err == nil {
 		return nil
@@ -459,6 +471,8 @@ func (s *Server) authorizeViewCommit(ctx context.Context, bucketARN string, name
 			return &icebergRequestError{http.StatusForbidden, "ForbiddenException", fmt.Sprintf("Not authorized to commit to view %s", viewName)}
 		case s3tables.ErrCodeNoSuchView, s3tables.ErrCodeNoSuchNamespace:
 			return &icebergRequestError{http.StatusNotFound, "NoSuchViewException", "View does not exist: " + fullName(namespace, viewName)}
+		case s3tables.ErrCodeConflict:
+			return &icebergRequestError{http.StatusConflict, "CommitFailedException", tableErr.Message}
 		}
 	}
 	glog.V(1).Infof("Iceberg: view commit authorization for %s failed: %v", viewName, err)

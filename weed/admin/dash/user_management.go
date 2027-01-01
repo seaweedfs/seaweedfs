@@ -90,41 +90,37 @@ func (s *AdminServer) UpdateObjectStoreUser(username string, req UpdateUserReque
 
 	ctx := context.Background()
 
-	// Get existing user
-	identity, err := s.credentialManager.GetUser(ctx, username)
-	if err != nil {
-		if err == credential.ErrUserNotFound {
-			return nil, fmt.Errorf("user %s not found", username)
-		}
-		return nil, fmt.Errorf("failed to get user: %w", err)
-	}
-
 	// Everything the request does not name stays, such as the user's status,
 	// tags and service accounts.
+	var identity *iam_pb.Identity
+	err := s.credentialManager.ChangeUser(ctx, username, func(stored *iam_pb.Identity) error {
+		identity = stored
 
-	// Update actions if provided
-	if req.Actions != nil {
-		identity.Actions = req.Actions
-	}
-	// Always update policy names when present in request (even if empty to allow clearing)
-	if req.PolicyNames != nil {
-		identity.PolicyNames = req.PolicyNames
-	}
-
-	// Update email if provided
-	if req.Email != "" {
-		if identity.Account == nil {
-			identity.Account = &iam_pb.Account{
-				Id:          generateAccountId(),
-				DisplayName: username,
-			}
+		// Update actions if provided
+		if req.Actions != nil {
+			identity.Actions = req.Actions
 		}
-		identity.Account.EmailAddress = req.Email
-	}
+		// Always update policy names when present in request (even if empty to allow clearing)
+		if req.PolicyNames != nil {
+			identity.PolicyNames = req.PolicyNames
+		}
 
-	// Update user using credential manager
-	err = s.credentialManager.UpdateUser(ctx, username, identity)
+		// Update email if provided
+		if req.Email != "" {
+			if identity.Account == nil {
+				identity.Account = &iam_pb.Account{
+					Id:          generateAccountId(),
+					DisplayName: username,
+				}
+			}
+			identity.Account.EmailAddress = req.Email
+		}
+		return nil
+	})
 	if err != nil {
+		if errors.Is(err, credential.ErrUserNotFound) {
+			return nil, fmt.Errorf("user %s not found", username)
+		}
 		return nil, fmt.Errorf("failed to update user: %w", err)
 	}
 
@@ -358,32 +354,22 @@ func (s *AdminServer) UpdateAccessKeyStatus(username, accessKeyId, status string
 
 	ctx := context.Background()
 
-	// Get user using credential manager
-	identity, err := s.credentialManager.GetUser(ctx, username)
-	if err != nil {
-		if err == credential.ErrUserNotFound {
-			return fmt.Errorf("user %s not found", username)
-		}
-		return fmt.Errorf("failed to get user: %w", err)
-	}
-
 	// Find and update the access key status
-	found := false
-	for _, cred := range identity.Credentials {
-		if cred.AccessKey == accessKeyId {
-			cred.Status = status
-			found = true
-			break
+	err := s.credentialManager.ChangeUser(ctx, username, func(identity *iam_pb.Identity) error {
+		for _, cred := range identity.Credentials {
+			if cred.AccessKey == accessKeyId {
+				cred.Status = status
+				return nil
+			}
 		}
-	}
-
-	if !found {
+		return credential.ErrAccessKeyNotFound
+	})
+	switch {
+	case errors.Is(err, credential.ErrUserNotFound):
+		return fmt.Errorf("user %s not found", username)
+	case errors.Is(err, credential.ErrAccessKeyNotFound):
 		return fmt.Errorf("access key %s not found for user %s", accessKeyId, username)
-	}
-
-	// Update user using credential manager
-	err = s.credentialManager.UpdateUser(ctx, username, identity)
-	if err != nil {
+	case err != nil:
 		return fmt.Errorf("failed to update user access key status: %w", err)
 	}
 
@@ -418,20 +404,14 @@ func (s *AdminServer) UpdateUserPolicies(username string, actions []string) erro
 
 	ctx := context.Background()
 
-	// Get existing user
-	identity, err := s.credentialManager.GetUser(ctx, username)
+	err := s.credentialManager.ChangeUser(ctx, username, func(identity *iam_pb.Identity) error {
+		identity.Actions = actions
+		return nil
+	})
 	if err != nil {
-		if err == credential.ErrUserNotFound {
+		if errors.Is(err, credential.ErrUserNotFound) {
 			return fmt.Errorf("user %s not found", username)
 		}
-		return fmt.Errorf("failed to get user: %w", err)
-	}
-
-	identity.Actions = actions
-
-	// Update user using credential manager
-	err = s.credentialManager.UpdateUser(ctx, username, identity)
-	if err != nil {
 		return fmt.Errorf("failed to update user policies: %w", err)
 	}
 

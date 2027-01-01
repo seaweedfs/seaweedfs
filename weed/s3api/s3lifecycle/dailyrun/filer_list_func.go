@@ -328,6 +328,9 @@ func expandVersionsDir(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 	// As for a GET, the ids tell which is the newest, and for a null one its time. A
 	// null delete marker next to the null object is one the object's write replaced.
 	latestID := string(versionsEntry.Extended[s3_constants.ExtLatestVersionIdKey])
+	if name := string(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]); name != "" && !s3_constants.IsValidPathSegment(name) {
+		latestID = name // the id beside it is void, and no version has this one
+	}
 	latestPos, newest, nullMarker, null := -1, -1, -1, -1
 	for i, it := range items {
 		if latestID == "" && it.versionID == "null" && it.isExplicitNull ||

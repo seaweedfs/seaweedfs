@@ -52,8 +52,8 @@ func TestTableReadsAnswerFromTheRecordTheyRead(t *testing.T) {
 			"GetTableMaintenanceConfiguration": http.StatusOK, "GetTableMaintenanceJobStatus": http.StatusOK}},
 		{"a denied table recreated as allowed", deny, allow, map[string]int{
 			"ListTagsForResource": http.StatusForbidden,
-			"GetTable":            http.StatusNotFound, "GetTablePolicy": http.StatusForbidden,
-			"GetTableMaintenanceConfiguration": http.StatusForbidden, "GetTableMaintenanceJobStatus": http.StatusForbidden}},
+			"GetTable":            http.StatusNotFound, "GetTablePolicy": http.StatusNotFound,
+			"GetTableMaintenanceConfiguration": http.StatusNotFound, "GetTableMaintenanceJobStatus": http.StatusNotFound}},
 	} {
 		for _, op := range []struct {
 			operation string

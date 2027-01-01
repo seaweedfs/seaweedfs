@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -303,4 +304,44 @@ func TestPrefixFilterEntriesOnUnorderedStore(t *testing.T) {
 	require.Equal(t, []string{"apricot", "alpha"}, delivered)
 	// One raw page per call, plus the empty page that ends the listing.
 	require.Equal(t, 4, store.scans)
+}
+
+// A path-specific store is called without the default store's transaction, and
+// with everything else its caller put into the context, before or since.
+func TestPathSpecificStoreIsOutsideTheTransaction(t *testing.T) {
+	store, other := newVersionedStore(), newVersionedStore()
+	wrapper := NewFilerStoreWrapper(store)
+	seen := &contextStore{versionedStore: other}
+	wrapper.AddPathSpecificStore("/s/", "s", seen)
+	type before struct{}
+	type since struct{}
+
+	ctx, err := wrapper.BeginTransaction(context.WithValue(context.Background(), before{}, 1))
+	require.NoError(t, err)
+	ctx = context.WithValue(ctx, since{}, 2)
+	require.NoError(t, wrapper.InsertEntry(ctx, &Entry{FullPath: "/s/a"}))
+	require.NoError(t, wrapper.InsertEntry(ctx, &Entry{FullPath: "/a", Attr: Attr{Mtime: time.Unix(7, 0)}}))
+	require.Nil(t, seen.ctx.Value(versionedTxnKey{}))
+	require.Equal(t, 1, seen.ctx.Value(before{}))
+	require.Equal(t, 2, seen.ctx.Value(since{}))
+
+	found, err := wrapper.FindEntry(ctx, "/s/a")
+	require.NoError(t, err)
+	require.True(t, found.Mtime.IsZero())
+	require.NoError(t, wrapper.RollbackTransaction(ctx))
+	_, err = other.FindEntry(context.Background(), "/a")
+	require.NoError(t, err)
+	_, err = store.FindEntry(context.Background(), "/a")
+	require.ErrorIs(t, err, filer_pb.ErrNotFound)
+}
+
+// contextStore keeps the context of its last insert.
+type contextStore struct {
+	*versionedStore
+	ctx context.Context
+}
+
+func (s *contextStore) InsertEntry(ctx context.Context, entry *Entry) error {
+	s.ctx = ctx
+	return s.versionedStore.InsertEntry(ctx, entry)
 }
