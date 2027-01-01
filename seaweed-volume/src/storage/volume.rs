@@ -4377,11 +4377,13 @@ impl Volume {
             // volume taking writes. So the entries after it are refused the
             // way a lone write would be.
             let mut refused: Option<VolumeError> = None;
+            let mut may_take_back = true;
             for (i, ((n, fsync), r)) in run.iter().zip(staged.iter_mut()).enumerate() {
                 if let Some(e) = &refused {
                     *r = Err(self.check_writable().err().unwrap_or_else(|| run_error(e)));
                 } else if let Ok(Some(offset)) = *r {
-                    if let Err(e) = self.publish_write(&mut io, n, offset, states[i], *fsync) {
+                    let before = may_take_back.then_some(states[i]);
+                    if let Err(e) = self.publish_write(&mut io, n, offset, before, *fsync) {
                         if *fsync || matches!(&e, VolumeError::Io(e) if is_full_disk(e)) {
                             refused = Some(run_error(&e));
                         }
@@ -4393,6 +4395,9 @@ impl Volume {
                         &(offset, n.size, false),
                     ) {
                         took_back |= matches!(e, VolumeError::Deleted);
+                        // Its tombstone is behind the records of the run, so
+                        // those stay.
+                        may_take_back = false;
                         *r = Err(e);
                     }
                 }
@@ -4602,7 +4607,7 @@ impl Volume {
         io.last_write_needle_key = n.id;
         io.last_write_deleted = false;
 
-        self.publish_write(io, n, offset, before, fsync)?;
+        self.publish_write(io, n, offset, Some(before), fsync)?;
 
         if fsync {
             self.flush_idx(io)?;
@@ -4760,20 +4765,22 @@ impl Volume {
                 volume_id = self.id.0,
                 "failed to truncate the .dat back to {}: {}", offset, e
             );
+            self.set_no_write_flag(NO_WRITE_OR_DELETE, true);
             return false;
         }
         io.set_append_state(before);
         true
     }
 
-    /// Index an appended needle. `fsync` means its record is already down,
-    /// `before` is the state before the append.
+    /// Index an appended needle. `fsync` means its record is already down.
+    /// `before` is the state before the append, or None if the record has to
+    /// stay.
     fn publish_write(
         &self,
         io: &mut VolumeIo,
         n: &Needle,
         offset: u64,
-        before: AppendState,
+        before: Option<AppendState>,
         fsync: bool,
     ) -> Result<(), VolumeError> {
         // Update needle map (uses n.size = full body size, matching Go's nm.Put)
@@ -4808,7 +4815,10 @@ impl Volume {
             };
             if let Err(e) = indexed {
                 self.check_read_only_disk(&e);
-                if is_full_disk(&e) && self.take_back(io, offset, before) {
+                if let Some(before) = before
+                    && is_full_disk(&e)
+                    && self.take_back(io, offset, before)
+                {
                     return Err(VolumeError::Io(e));
                 }
                 if fsync {
@@ -11844,6 +11854,7 @@ mod tests {
     struct FullDiskIdxWriter {
         file: File,
         room: usize,
+        fail_truncates: bool,
     }
 
     impl Write for FullDiskIdxWriter {
@@ -11873,12 +11884,19 @@ mod tests {
         }
 
         fn truncate_to(&mut self, len: u64) -> io::Result<()> {
+            if self.fail_truncates {
+                return Err(io::Error::other("injected trim failure"));
+            }
             self.file.set_len(len)
         }
     }
 
     /// Lets the disk of the index take `room` more rows.
     fn set_index_room(v: &Volume, room: usize) {
+        set_index_disk(v, room, false);
+    }
+
+    fn set_index_disk(v: &Volume, room: usize, fail_truncates: bool) {
         let file = OpenOptions::new()
             .write(true)
             .open(v.file_name(".idx"))
@@ -11886,7 +11904,14 @@ mod tests {
         let mut io = v.io.write().unwrap();
         let nm = io.nm.as_mut().unwrap();
         let idx_len = nm.index_file_size();
-        nm.set_idx_file(Box::new(FullDiskIdxWriter { file, room }), idx_len);
+        nm.set_idx_file(
+            Box::new(FullDiskIdxWriter {
+                file,
+                room,
+                fail_truncates,
+            }),
+            idx_len,
+        );
     }
 
     /// Needles 1, 2, ... read as `want`, an empty one is not there.
@@ -12024,25 +12049,99 @@ mod tests {
         assert!(v.read_needle(&mut got).is_err() || got.data.is_empty());
     }
 
-    /// A record that cannot be cut off again still stops the volume, and
-    /// nothing is cut off a tiered volume, where a delete has no record.
+    /// The tombstone of a write cancelled in a run is behind the records of
+    /// that, and its row must not outlive it. So a later entry without room
+    /// does not cut anything off. Mirrors Go's
+    /// TestBatchWithACancelledWriteFillsTheIndexDisk.
     #[test]
-    fn test_delete_on_a_full_index_disk_without_taking_back() {
-        for tiered in [false, true] {
+    fn test_run_with_a_cancelled_write_fills_the_index_disk() {
+        for room in [2, 1] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            let v = make_test_volume(dir);
+            let n = pending_needle(1, b"one");
+            let pending = v.track_pending_write(&n);
+            let (id, cookie) = (n.id, n.cookie);
+            *v.on_flush_dat_for_test.lock().unwrap() = Some(Box::new(move |v: &Volume| {
+                v.cancel_pending_writes(id, cookie);
+            }));
+            set_index_room(&v, room);
+            let results = v.write_pending_needles(
+                &mut [(n, true), (pending_needle(2, b"two"), true)],
+                &[Some(pending)],
+            );
+            if room == 2 {
+                assert!(matches!(results[0], Err(VolumeError::Deleted)));
+            } else {
+                assert!(is_disk_full_error(&results[0]));
+            }
+            assert!(results[1].is_err());
+            assert!(v.is_no_write_or_delete());
+            drop(v);
+
+            let v = make_test_volume(dir);
+            assert!(!v.is_read_only());
+            let mut got = pending_needle(1, b"");
+            assert!(v.read_needle(&mut got).is_err() || got.data.is_empty());
+        }
+    }
+
+    /// A record that cannot be cut off again, or a row that cannot be trimmed,
+    /// stops the volume. Mirrors Go's TestFullIndexDiskWhenTheRecordStays.
+    #[test]
+    fn test_full_index_disk_when_something_stays() {
+        type Change = fn(&Volume) -> Result<(), VolumeError>;
+        let changes: [Change; 3] = [
+            |v| {
+                v.write_needle(&mut batch_needle(2, 7, b"two"), true, false)
+                    .map(|_| ())
+            },
+            |v| {
+                v.delete_needle(&mut batch_needle(1, 7, b""), false)
+                    .map(|_| ())
+            },
+            |v| {
+                let mut n = batch_needle(2, 7, b"two");
+                let blob = n.write_bytes(v.version());
+                v.write_needle_blob_and_index(n.id, &blob, n.size)
+            },
+        ];
+        for change in changes {
             let tmp = TempDir::new().unwrap();
             let v = make_test_volume(tmp.path().to_str().unwrap());
             v.write_needle(&mut batch_needle(1, 7, b"one"), true, false)
                 .unwrap();
             v.io.write().unwrap().fail_truncate_for_test = true;
-            if tiered {
-                let mut info = v.volume_info.write().unwrap();
-                info.files.push(Default::default());
-            }
             set_index_room(&v, 0);
-            let deleted = v.delete_needle(&mut batch_needle(1, 7, b""), false);
-            assert!(is_disk_full_error(&deleted));
-            assert_eq!(v.is_no_write_or_delete(), !tiered);
+            assert!(is_disk_full_error(&change(&v)));
+            assert!(v.is_no_write_or_delete());
         }
+
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        set_index_disk(&v, 0, true);
+        let written = v.write_needle(&mut batch_needle(1, 7, b"one"), true, true);
+        assert!(written.is_err() && !is_disk_full_error(&written));
+        assert!(v.is_no_write_or_delete());
+    }
+
+    /// A delete in a tiered volume has no record, so nothing is cut off.
+    #[test]
+    fn test_delete_in_a_tiered_volume_on_a_full_index_disk() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        v.write_needle(&mut batch_needle(1, 7, b"one"), true, false)
+            .unwrap();
+        v.io.write().unwrap().fail_truncate_for_test = true;
+        v.volume_info
+            .write()
+            .unwrap()
+            .files
+            .push(Default::default());
+        set_index_room(&v, 0);
+        let deleted = v.delete_needle(&mut batch_needle(1, 7, b""), false);
+        assert!(is_disk_full_error(&deleted));
+        assert!(!v.is_no_write_or_delete());
     }
 
     /// A durable entry whose index update fails stops the volume taking

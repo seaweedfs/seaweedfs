@@ -231,26 +231,83 @@ func TestCancelledWriteFillsTheIndexDisk(t *testing.T) {
 	assert.False(t, err == nil && len(got.Data) > 0, "the deleted needle is back")
 }
 
-// A record that cannot be cut off again still stops the volume, and nothing is cut off a
-// tiered volume, where a delete has no record.
-func TestDeleteOnAFullIndexDiskWithoutTakingBack(t *testing.T) {
-	for name, tiered := range map[string]bool{"the .dat cannot be cut": false, "tiered": true} {
+// The tombstone of a write cancelled in a batch is behind the records of that, and its row
+// must not outlive it. So a later request without room does not cut anything off.
+func TestBatchWithACancelledWriteFillsTheIndexDisk(t *testing.T) {
+	for name, room := range map[string]int{"the tombstone is indexed": 2, "the tombstone is not indexed": 1} {
+		t.Run(name, func(t *testing.T) {
+			v, _ := newCountingVolume(t)
+			synced := &syncedSizeBackend{BackendStorageFile: v.DataBackend}
+			v.DataBackend = synced
+			cancelled := fixedNeedle(1, "one")
+			t.Cleanup(v.TrackPendingWrite(cancelled).Untrack)
+			synced.onSync = func() { v.CancelPendingWrites(cancelled.Id, cancelled.Cookie) }
+			index := v.nm
+			v.nm = &fullIndexDisk{NeedleMapper: index, room: room}
+			requests := []*needle.AsyncRequest{needle.NewAsyncRequest(cancelled, true), needle.NewAsyncRequest(fixedNeedle(2, "two"), true)}
+			v.processBatch(requests)
+			_, _, _, err := requests[0].WaitComplete()
+			if room == 2 {
+				assert.ErrorIs(t, err, ErrorDeleted)
+			} else {
+				assert.ErrorIs(t, err, errIndexDiskFull)
+			}
+			_, _, _, err = requests[1].WaitComplete()
+			assert.ErrorIs(t, err, errIndexDiskFull)
+			v.nm = index
+			assert.True(t, v.IsReadOnly())
+
+			v = reopenCountingVolume(t, v)
+			assert.False(t, v.IsReadOnly())
+			got := fixedNeedle(1, "")
+			_, err = v.readNeedle(got, nil, nil)
+			assert.False(t, err == nil && len(got.Data) > 0, "the deleted needle is back")
+		})
+	}
+}
+
+// A record that cannot be cut off again stops the volume.
+func TestFullIndexDiskWhenTheRecordStays(t *testing.T) {
+	for name, do := range map[string]func(v *Volume) error{
+		"write": func(v *Volume) error {
+			_, _, _, err := v.writeNeedle2(fixedNeedle(2, "two"), true, false, false)
+			return err
+		},
+		"delete": func(v *Volume) error {
+			_, err := v.deleteNeedle2(fixedNeedle(1, ""), false)
+			return err
+		},
+		"copy from a replica": func(v *Volume) error {
+			nv, _ := v.nm.Get(1)
+			record, err := needle.ReadNeedleBlob(v.DataBackend, nv.Offset.ToActualOffset(), nv.Size, v.Version())
+			require.NoError(t, err)
+			types.NeedleIdToBytes(record[types.CookieSize:], 2)
+			return v.WriteNeedleBlob(2, record, nv.Size)
+		},
+	} {
 		t.Run(name, func(t *testing.T) {
 			v, counting := newCountingVolume(t)
 			_, _, _, err := v.writeNeedle2(fixedNeedle(1, "one"), true, false, false)
 			require.NoError(t, err)
 			counting.truncateErr = syscall.EIO
-			v.hasRemoteFile.Store(tiered)
-			index := v.nm
-			v.nm = &fullIndexDisk{NeedleMapper: index}
-			_, err = v.deleteNeedle2(fixedNeedle(1, ""), false)
-			assert.ErrorIs(t, err, errIndexDiskFull)
-			v.nm = index
-			v.hasRemoteFile.Store(false)
-			if tiered {
-				assert.Zero(t, counting.truncateCount)
-			}
-			assert.Equal(t, !tiered, v.IsReadOnly())
+			v.nm = &fullIndexDisk{NeedleMapper: v.nm}
+			assert.ErrorIs(t, do(v), errIndexDiskFull)
+			assert.Equal(t, 1, counting.truncateCount)
+			assert.True(t, v.IsReadOnly())
 		})
 	}
+}
+
+// A delete in a tiered volume has no record, so nothing is cut off.
+func TestDeleteInATieredVolumeOnAFullIndexDisk(t *testing.T) {
+	v, counting := newCountingVolume(t)
+	_, _, _, err := v.writeNeedle2(fixedNeedle(1, "one"), true, false, false)
+	require.NoError(t, err)
+	v.hasRemoteFile.Store(true)
+	v.nm = &fullIndexDisk{NeedleMapper: v.nm}
+	_, err = v.deleteNeedle2(fixedNeedle(1, ""), false)
+	assert.ErrorIs(t, err, errIndexDiskFull)
+	v.hasRemoteFile.Store(false)
+	assert.Zero(t, counting.truncateCount)
+	assert.False(t, v.IsReadOnly())
 }
