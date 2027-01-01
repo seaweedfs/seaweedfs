@@ -527,6 +527,18 @@ func TestAnonymousObjectACLDoesNotReplaceAuthentication(t *testing.T) {
 	require.Equal(t, 200, rr.Code, rr.Body.String())
 }
 
+// HEAD has no subresource routes: it is the same read whatever the query names.
+func TestAnonymousHeadWithSubresource(t *testing.T) {
+	s3a, f := newAnonymousReadTestServer(t)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Ownership: s3_constants.OwnershipObjectWriter, IsPublicRead: true})
+	f.entries["/buckets/b/private"] = anonymousReadEntry([]byte(`[]`))
+	f.entries["/buckets/b/public"] = anonymousReadEntry(anonymousReadGrant("READ"))
+	for _, query := range []string{"", "uploads", "uploadId=u", "acl", "tagging", "attributes", "retention", "legal-hold"} {
+		require.Equal(t, 403, serveAnonymousRead(s3a, http.MethodHead, "private", query, nil).Code, query)
+		require.Equal(t, 200, serveAnonymousRead(s3a, http.MethodHead, "public", query, nil).Code, query)
+	}
+}
+
 func TestAnonymousObjectACLMetadataFailure(t *testing.T) {
 	s3a, f := newAnonymousReadTestServer(t)
 	f.lookupErr = status.Error(codes.Internal, "metadata unavailable")
