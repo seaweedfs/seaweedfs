@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 func makeZipArchive(t *testing.T, members map[string]string) []byte {
@@ -504,6 +505,7 @@ func TestExtractZipMembersNeedPermissionForTheirACL(t *testing.T) {
 				s3a.policyEngine = NewBucketPolicyEngine()
 				s3a.iam.policyEngine = s3a.policyEngine
 				s3a.iam.objectEntryForPolicy = s3a.objectEntryForPolicy
+				before := map[string]*filer_pb.Entry{}
 				for name, class := range tc.stored {
 					marker := !strings.Contains(name, ".")
 					entry := &filer_pb.Entry{Name: name, IsDirectory: marker, Attributes: &filer_pb.FuseAttributes{},
@@ -512,6 +514,7 @@ func TestExtractZipMembersNeedPermissionForTheirACL(t *testing.T) {
 						entry.Attributes.Mime = s3_constants.FolderMimeType
 					}
 					filerImpl.entries["/buckets/b/dir/"+name] = entry
+					before[name] = proto.Clone(entry).(*filer_pb.Entry)
 				}
 				if tc.bucketPolicy != "" {
 					statement := strings.Replace(tc.bucketPolicy, `{"Effect"`, `{"Principal":"*","Effect"`, 1)
@@ -547,9 +550,13 @@ func TestExtractZipMembersNeedPermissionForTheirACL(t *testing.T) {
 				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 				for key, written := range map[string]bool{"open.txt": true, "opened": true, "private.txt": acl == "none", "privates": acl == "none"} {
 					entry := filerImpl.entries["/buckets/b/dir/"+key]
-					// What was stored before has the tag, and what replaces it has none.
-					_, kept := entry.GetExtended()[s3_constants.AmzObjectTaggingPrefix+"class"]
-					require.Equal(t, written, entry != nil && !kept, "%s: %s", key, rec.Body.String())
+					if written {
+						// It replaces what was stored before, and has no tags.
+						require.NotNil(t, entry, "%s: %s", key, rec.Body.String())
+						require.NotContains(t, entry.Extended, s3_constants.AmzObjectTaggingPrefix+"class", key)
+					} else {
+						require.True(t, proto.Equal(before[key], entry), "%s changed to %v: %s", key, entry, rec.Body.String())
+					}
 				}
 			})
 		}
