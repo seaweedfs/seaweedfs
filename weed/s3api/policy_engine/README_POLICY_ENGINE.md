@@ -167,6 +167,12 @@ You can control access based on object tags using `s3:ExistingObjectTag/<tag-key
 
 This allows anonymous access only to objects that have a tag `status=public`.
 
+Requests without credentials are allowed by `"Principal": "*"`, and by an `Allow` with a `NotPrincipal` that does not
+name them. Their ARN in a `Principal` allows nothing. It is the one that the IAM API has for the anonymous identity,
+`arn:aws:iam::000000000000:user/anonymous`. A `Deny` can name them by it, or with a condition on `aws:username`
+(`anonymous`) or `aws:PrincipalType` (`Anonymous`), and an `Allow` can leave them out with `NotPrincipal` or
+`StringNotEquals`.
+
 **Deny access to confidential objects:**
 
 ```json
@@ -198,6 +204,7 @@ This allows anonymous access only to objects that have a tag `status=public`.
 
 Tag-based conditions (`s3:ExistingObjectTag/<key>`) are evaluated for the following operations:
 - `s3:GetObject` / `s3:GetObjectVersion` / `s3:HeadObject` (object reads, including the source of CopyObject, UploadPartCopy and RenameObject)
+- `s3:GetObject` / `s3:GetIncompleteUpload` of GetPart. A part of an open upload has the tags that CreateMultipartUpload set, not those of the object stored at the key. Requests that write, list, complete or abort the upload do not see them as existing tags.
 - `s3:DeleteObject` / `s3:DeleteObjectVersion` (single and batch deletes)
 - `s3:GetObjectAcl` / `s3:PutObjectAcl`
 - `s3:GetObjectTagging` / `s3:PutObjectTagging` / `s3:DeleteObjectTagging`

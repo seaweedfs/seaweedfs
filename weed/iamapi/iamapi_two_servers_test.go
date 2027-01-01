@@ -132,7 +132,7 @@ func TestChangesKeepThoseOfAnotherServer(t *testing.T) {
 		{url.Values{"Action": {"PutGroupPolicy"}, "GroupName": {"ops"}, "PolicyName": {"new"}, "PolicyDocument": {readAll}},
 			func(t *testing.T, cm *credential.CredentialManager) {
 				assert.Contains(t, policies(t, cm), "ops/new")
-				assert.Contains(t, user(t, cm, "carol").Actions, "Read", "the members get their actions")
+				assert.Empty(t, user(t, cm, "carol").Actions, "the S3 servers evaluate the policy")
 			}},
 		{url.Values{"Action": {"DeleteGroupPolicy"}, "GroupName": {"ops"}, "PolicyName": {"old"}},
 			func(t *testing.T, cm *credential.CredentialManager) {
@@ -213,7 +213,7 @@ func TestChangesKeepThoseOfAnotherServer(t *testing.T) {
 }
 
 // Another server changes the policies of a user after a request has read them. The actions of
-// the user are those of the policies that it has in the end.
+// the user are those of the inline policies that it has in the end.
 func TestActionsOfPoliciesChangedByTwoServers(t *testing.T) {
 	ctx := context.Background()
 	const readAll = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::*"}]}`
@@ -230,18 +230,18 @@ func TestActionsOfPoliciesChangedByTwoServers(t *testing.T) {
 		{url.Values{"Action": {"PutUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"new"}, "PolicyDocument": {readAll}},
 			func(cm *credential.CredentialManager) error {
 				return cm.PutUserInlinePolicy(ctx, "alice", "theirs", document("s3:PutObject"))
-			}, []string{"Read", "Write", "Tagging", "List"}},
+			}, []string{"Read", "Write", "List"}},
 		{url.Values{"Action": {"DeleteUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"old"}},
 			func(cm *credential.CredentialManager) error {
 				return cm.DeleteUserInlinePolicy(ctx, "alice", "older")
-			}, []string{"Tagging"}},
+			}, nil},
 		{url.Values{"Action": {"CreatePolicyVersion"}, "PolicyArn": {policyArnPrefix + "attached"}, "PolicyDocument": {readAll}, "SetAsDefault": {"true"}},
 			func(cm *credential.CredentialManager) error {
 				return cm.ChangeUser(ctx, "alice", func(alice *iam_pb.Identity) error {
 					alice.PolicyNames = append(alice.PolicyNames, "theirs")
 					return nil
 				})
-			}, []string{"Read", "Write", "List"}},
+			}, nil},
 	} {
 		t.Run(tt.values.Get("Action"), func(t *testing.T) {
 			store := &sharedStore{MemoryStore: &memory.MemoryStore{}}

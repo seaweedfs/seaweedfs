@@ -310,6 +310,26 @@ func (cm *CredentialManager) CreatePolicy(ctx context.Context, name string, docu
 	return cm.Store.PutPolicy(ctx, name, document)
 }
 
+// CreatePolicyWithDetails creates a policy that has a description or tags. A store that does not
+// keep these creates it without them.
+func (cm *CredentialManager) CreatePolicyWithDetails(ctx context.Context, name string, document policy_engine.PolicyDocument, details PolicyDetails) error {
+	if store, ok := cm.Store.(PolicyDetailsStore); ok {
+		return store.CreatePolicyWithDetails(ctx, name, document, details)
+	}
+	return cm.CreatePolicy(ctx, name, document)
+}
+
+// GetPolicyDetails returns the description and the tags of a policy, none if the store does not
+// keep them.
+func (cm *CredentialManager) GetPolicyDetails(ctx context.Context, name string) (PolicyDetails, error) {
+	return getPolicyDetails(ctx, cm.Store, name)
+}
+
+// ChangePolicyDetails saves what change makes of the description and the tags of a policy.
+func (cm *CredentialManager) ChangePolicyDetails(ctx context.Context, name string, change func(details *PolicyDetails) error) error {
+	return changePolicyDetails(ctx, cm.Store, name, change)
+}
+
 // UpdatePolicy updates an existing policy (if supported by the store)
 func (cm *CredentialManager) UpdatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
 	// Check if the store implements PolicyManager interface with UpdatePolicy
@@ -385,14 +405,25 @@ func (cm *CredentialManager) LoadAllInlinePolicies(ctx context.Context) (map[str
 	return nil, nil
 }
 
-// PutGroupInlinePolicy stores a per-group inline policy document.
-// Returns nil without error if the underlying store does not support
-// group inline policies.
-func (cm *CredentialManager) PutGroupInlinePolicy(ctx context.Context, groupName, policyName string, document policy_engine.PolicyDocument) error {
-	if store, ok := cm.Store.(GroupInlinePolicyStore); ok {
-		return store.PutGroupInlinePolicy(ctx, groupName, policyName, document)
+// CheckGroupInlinePolicies answers ErrGroupPolicyNotKept if the store keeps no
+// inline policies of groups. Unlike those of a user, no actions stand in for them.
+func (cm *CredentialManager) CheckGroupInlinePolicies() error {
+	store := cm.Store
+	if propagating, ok := store.(*PropagatingCredentialStore); ok {
+		store = propagating.CredentialStore
 	}
-	return unkeptPolicyError(document)
+	if _, ok := store.(GroupInlinePolicyStore); !ok {
+		return ErrGroupPolicyNotKept
+	}
+	return nil
+}
+
+// PutGroupInlinePolicy stores a per-group inline policy document.
+func (cm *CredentialManager) PutGroupInlinePolicy(ctx context.Context, groupName, policyName string, document policy_engine.PolicyDocument) error {
+	if err := cm.CheckGroupInlinePolicies(); err != nil {
+		return err
+	}
+	return cm.Store.(GroupInlinePolicyStore).PutGroupInlinePolicy(ctx, groupName, policyName, document)
 }
 
 // GetGroupInlinePolicy retrieves a per-group inline policy document.

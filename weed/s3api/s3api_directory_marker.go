@@ -51,12 +51,12 @@ import (
 // what the directory's own entry stores. A delete marker there is from an older
 // build and leaves the key to the directory.
 func directoryKeyHoldsVersion(directory, versionsEntry *filer_pb.Entry) bool {
-	if versionsEntry == nil || string(versionsEntry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true" {
+	if versionsEntry == nil || deleteMarkerIsLatest(versionsEntry) {
 		return false
 	}
 	if !hasLatestVersionPointer(versionsEntry) {
-		// The pointer can be lost, or replicate after the versions. A marker wins
-		// then, as a null version does for any other key.
+		// The pointer can be lost, name no file of the folder, or replicate after the
+		// versions. A marker wins then.
 		return !isDirectoryMarkerOnly(directory) && !nullVersionIsLatest(versionsEntry)
 	}
 	if !isDirectoryMarkerOnly(directory) || len(directory.Extended[s3_constants.ExtVersionIdKey]) > 0 {
@@ -209,10 +209,11 @@ func (s3a *S3ApiServer) updateDirectoryMarker(bucket, object, dir string, update
 		// marker is what the key holds whether or not the update succeeds.
 		return 0, err
 	}
-	if logTsNs, err = s3a.conditionalUpdateEntry(context.Background(), dir, updated, current); err == nil && holdsVersion {
+	resp, err := s3a.conditionalUpdateEntry(context.Background(), dir, updated, current)
+	if err == nil && holdsVersion {
 		err = s3a.makeDirectoryMarkerCurrentOver(bucket, object, versionsEntry)
 	}
-	return logTsNs, err
+	return resp.GetLogTsNs(), err
 }
 
 // makeDirectoryMarkerCurrentOver makes the marker just written what its key holds, as
@@ -543,7 +544,7 @@ func (s3a *S3ApiServer) dropDirectoryKeyHistory(r *http.Request, bucket, object 
 				}
 				_, err = s3a.conditionalUpdateEntry(r.Context(), s3a.toFilerPath(bucket, object), updated, history)
 			} else if err == nil {
-				err = s3a.rmFolderNotModified(r.Context(), s3a.toFilerPath(bucket, object), s3_constants.VersionsFolder, history)
+				err = s3a.rmNotModified(r.Context(), s3a.toFilerPath(bucket, object), s3_constants.VersionsFolder, history)
 			}
 			if err == nil {
 				return false, s3err.ErrNone

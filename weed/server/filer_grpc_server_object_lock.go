@@ -15,6 +15,7 @@ import (
 )
 
 // errObjectLocked names no path: callers look for other errors in its text.
+// sw-client tells it from other refusals by "Object Lock".
 var errObjectLocked = status.Error(codes.FailedPrecondition, "the entry is or holds an object under Object Lock")
 
 // checkObjectUnlocked refuses a change of the entry at p that is under Object

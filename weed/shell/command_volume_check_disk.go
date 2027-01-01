@@ -74,6 +74,7 @@ func (c *commandVolumeCheckDisk) Help() string {
 		for the pair volume A and B
 			append entries in A and not in B to B
 			append entries in B and not in A to A
+		go on with the other replicas, and over all of them again if that changed any
 
 	optionally, for each non-writable volume replica A
 		select a writable volume replica B
@@ -187,37 +188,56 @@ func (vcd *volumeCheckDisk) checkWritableVolumes(volumeReplicas map[uint32][]*Vo
 		slices.SortFunc(writableReplicas, func(a, b *VolumeReplica) int {
 			return int(b.info.FileCount - a.info.FileCount)
 		})
-		for len(writableReplicas) >= 2 {
-			a, b := writableReplicas[0], writableReplicas[1]
+		// What a replica gets from a later one has not reached those checked before
+		// it: go over all of them again when something changed. The first pass may
+		// have skipped pairs, so that takes up to one pass for each replica.
+		passes := len(writableReplicas)
+		if passes == 2 {
+			passes = 1 // a single pair is already synced until nothing changes
+		}
+		for pass := 1; pass <= passes; pass++ {
+			if modified := vcd.syncWritableReplicas(slices.Clone(writableReplicas), pass == 1); !modified {
+				break
+			}
+		}
+	}
+
+	return nil
+}
+
+// syncWritableReplicas syncs the replicas of a volume, sorted by file count, pair by pair. It returns whether one
+// was modified. Once one was, the file counts no longer tell which pairs may be skipped.
+func (vcd *volumeCheckDisk) syncWritableReplicas(replicas []*VolumeReplica, maySkip bool) (modified bool) {
+	for len(replicas) >= 2 {
+		a, b := replicas[0], replicas[1]
+		if maySkip && !modified {
 			shouldSkip, err := vcd.shouldSkipVolume(a, b)
 			if err != nil {
 				vcd.write("error checking if volume %d should be skipped: %v", a.info.Id, err)
 				// Continue with sync despite error to be safe
 			} else if shouldSkip {
 				// always choose the larger volume to be the source
-				writableReplicas = append(writableReplicas[:1], writableReplicas[2:]...)
+				replicas = append(replicas[:1], replicas[2:]...)
 				continue
 			}
+		}
 
-			modified, err := vcd.syncTwoReplicas(a, b, true)
-			if err != nil {
-				vcd.write("failed to sync volumes %d on %s and %s: %v", a.info.Id, a.location.dataNode.Id, b.location.dataNode.Id, err)
-			} else {
-				if modified {
-					vcd.write("synced %s and %s for volume %d", a.location.dataNode.Id, b.location.dataNode.Id, a.info.Id)
-				}
-			}
+		synced, err := vcd.syncTwoReplicas(a, b, true)
+		modified = modified || synced
+		if err != nil {
+			vcd.write("failed to sync volumes %d on %s and %s: %v", a.info.Id, a.location.dataNode.Id, b.location.dataNode.Id, err)
+		} else if synced {
+			vcd.write("synced %s and %s for volume %d", a.location.dataNode.Id, b.location.dataNode.Id, a.info.Id)
+		}
 
-			// always choose the larger volume to be the source
-			if a.info.FileCount > b.info.FileCount {
-				writableReplicas = append(writableReplicas[:1], writableReplicas[2:]...)
-			} else {
-				writableReplicas = writableReplicas[1:]
-			}
+		// always choose the larger volume to be the source
+		if a.info.FileCount > b.info.FileCount {
+			replicas = append(replicas[:1], replicas[2:]...)
+		} else {
+			replicas = replicas[1:]
 		}
 	}
-
-	return nil
+	return modified
 }
 
 // makeVolumeWritable flags a volume as writable, by volume ID.
@@ -472,10 +492,11 @@ func (vcd *volumeCheckDisk) syncTwoReplicas(source, target *VolumeReplica, bidi 
 		vcd.writeVerbose("sync iteration %d/%d for volume %d", iteration, maxIterations, source.info.Id)
 
 		prevSourceHasChanges, prevTargetHasChanges := sourceHasChanges, targetHasChanges
-		if sourceHasChanges, targetHasChanges, err = vcd.checkBoth(source, target, bidi); err != nil {
+		sourceHasChanges, targetHasChanges, err = vcd.checkBoth(source, target, bidi)
+		modified = modified || sourceHasChanges || targetHasChanges
+		if err != nil {
 			return modified, err
 		}
-		modified = modified || sourceHasChanges || targetHasChanges
 
 		// Detect if we're stuck in a loop with no progress
 		if iteration > 1 && prevSourceHasChanges == sourceHasChanges && prevTargetHasChanges == targetHasChanges && (sourceHasChanges || targetHasChanges) {
@@ -508,10 +529,10 @@ func (vcd *volumeCheckDisk) checkBoth(source, target *VolumeReplica, bidi bool) 
 
 	// read index db
 	if err = vcd.readIndexDatabase(sourceDB, source.info.Collection, source.info.Id, pb.NewServerAddressFromDataNode(source.location.dataNode)); err != nil {
-		return true, true, fmt.Errorf("readIndexDatabase %s volume %d: %w", source.location.dataNode.Id, source.info.Id, err)
+		return false, false, fmt.Errorf("readIndexDatabase %s volume %d: %w", source.location.dataNode.Id, source.info.Id, err)
 	}
 	if err := vcd.readIndexDatabase(targetDB, target.info.Collection, target.info.Id, pb.NewServerAddressFromDataNode(target.location.dataNode)); err != nil {
-		return true, true, fmt.Errorf("readIndexDatabase %s volume %d: %w", target.location.dataNode.Id, target.info.Id, err)
+		return false, false, fmt.Errorf("readIndexDatabase %s volume %d: %w", target.location.dataNode.Id, target.info.Id, err)
 	}
 
 	// Resurrection is gated per direction on what the receiving replica's
@@ -525,12 +546,12 @@ func (vcd *volumeCheckDisk) checkBoth(source, target *VolumeReplica, bidi bool) 
 	var targetVacuumedMaxKey, sourceVacuumedMaxKey uint64
 	if vcd.resurrectMissingNeedles {
 		if targetRevision, targetVacuumedMaxKey, err = vcd.vacuumRecord(target); err != nil {
-			return true, true, fmt.Errorf("compactionRevision %s volume %d: %w", target.location.dataNode.Id, target.info.Id, err)
+			return false, false, fmt.Errorf("compactionRevision %s volume %d: %w", target.location.dataNode.Id, target.info.Id, err)
 		}
 		resurrectIntoTarget = targetRevision == 0
 		if bidi {
 			if sourceRevision, sourceVacuumedMaxKey, err = vcd.vacuumRecord(source); err != nil {
-				return true, true, fmt.Errorf("compactionRevision %s volume %d: %w", source.location.dataNode.Id, source.info.Id, err)
+				return false, false, fmt.Errorf("compactionRevision %s volume %d: %w", source.location.dataNode.Id, source.info.Id, err)
 			}
 			resurrectIntoSource = sourceRevision == 0
 		}
@@ -786,17 +807,20 @@ func (vcd *volumeCheckDisk) doVolumeCheckDisk(minuend, subtrahend *needle_map.Me
 			pb.NewServerAddressFromDataNode(target.location.dataNode),
 			vcd.grpcDialOption(), fidList, false, false)
 
-		// Check for errors in results
+		// one needle that fails does not stop the others from being deleted
 		for _, deleteResult := range deleteResults {
 			if deleteResult.Error != "" && deleteResult.Error != "not found" {
-				return hasChanges, fmt.Errorf("delete file %s: %v", deleteResult.FileId, deleteResult.Error)
+				if err == nil {
+					err = fmt.Errorf("delete file %s: %v", deleteResult.FileId, deleteResult.Error)
+				}
+				continue
 			}
 			if deleteResult.Status == http.StatusAccepted && deleteResult.Size > 0 {
 				hasChanges = true
 			}
 		}
 	}
-	return hasChanges, nil
+	return hasChanges, err
 }
 
 func (vcd *volumeCheckDisk) readSourceNeedleBlob(sourceVolumeServer pb.ServerAddress, volumeId uint32, needleValue needle_map.NeedleValue) (needleBlob []byte, err error) {

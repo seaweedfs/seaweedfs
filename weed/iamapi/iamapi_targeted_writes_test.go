@@ -23,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -245,7 +246,7 @@ func TestIamApiInlinePolicyKeepsTheDocument(t *testing.T) {
 					require.Equal(t, http.StatusOK, resp.Code, "%s", resp.Body)
 					ident, err := cm.GetUser(ctx, "alice")
 					require.NoError(t, err)
-					assert.Equal(t, i == 0, len(ident.Actions) > 0, "%v", ident.Actions)
+					assert.Equal(t, i == 0 && owner == "user", len(ident.Actions) > 0, "%v", ident.Actions)
 				}
 
 				kept := saver.policies.InlinePolicies["alice"]["p"]
@@ -375,6 +376,10 @@ func TestIamApiDeletePolicyAgainAfterAFailure(t *testing.T) {
 				return alice.Actions
 			}
 			require.Equal(t, http.StatusOK, post("Put"))
+			if tc.kind == "Group" {
+				// as an earlier version stored the user
+				require.NoError(t, cm.UpdateUser(ctx, "alice", &iam_pb.Identity{Name: "alice", Actions: []string{"Read:bench/*"}}))
+			}
 			require.NotEmpty(t, actions())
 
 			store.failing = tc.write
@@ -705,40 +710,40 @@ func renameGroupWithInlinePolicy(t *testing.T, refusePolicy, cancelRequest bool)
 }
 
 func TestIamApiUpdateGroupRenameMovesInlinePolicies(t *testing.T) {
-	resp, cm, counter := renameGroupWithInlinePolicy(t, false, false)
-	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
-	ctx := context.Background()
+	for _, cancelRequest := range []bool{false, true} {
+		resp, cm, counter := renameGroupWithInlinePolicy(t, false, cancelRequest)
+		require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+		ctx := context.Background()
 
-	assert.Equal(t, 0, counter.putCalled, "a group rename must not PutS3ApiConfiguration")
-	g, err := cm.GetGroup(ctx, "admins")
-	require.NoError(t, err)
-	assert.Equal(t, []string{"alice"}, g.Members)
-	_, err = cm.GetGroup(ctx, "devs")
-	require.ErrorIs(t, err, credential.ErrGroupNotFound)
-	names, err := cm.ListGroupInlinePolicies(ctx, "admins")
-	require.NoError(t, err)
-	assert.Equal(t, []string{"guard"}, names)
-	names, err = cm.ListGroupInlinePolicies(ctx, "devs")
-	require.NoError(t, err)
-	assert.Empty(t, names)
+		assert.Equal(t, 0, counter.putCalled, "a group rename must not PutS3ApiConfiguration")
+		g, err := cm.GetGroup(ctx, "admins")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"alice"}, g.Members)
+		_, err = cm.GetGroup(ctx, "devs")
+		require.ErrorIs(t, err, credential.ErrGroupNotFound)
+		names, err := cm.ListGroupInlinePolicies(ctx, "admins")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"guard"}, names)
+		names, err = cm.ListGroupInlinePolicies(ctx, "devs")
+		require.NoError(t, err)
+		assert.Empty(t, names)
+	}
 }
 
 func TestIamApiUpdateGroupFailedRenameKeepsGroup(t *testing.T) {
-	for _, cancelRequest := range []bool{false, true} {
-		resp, cm, counter := renameGroupWithInlinePolicy(t, !cancelRequest, cancelRequest)
-		require.NotEqual(t, http.StatusOK, resp.Code)
-		ctx := context.Background()
+	resp, cm, counter := renameGroupWithInlinePolicy(t, true, false)
+	require.NotEqual(t, http.StatusOK, resp.Code)
+	ctx := context.Background()
 
-		assert.Equal(t, 0, counter.putCalled)
-		g, err := cm.GetGroup(ctx, "devs")
-		require.NoError(t, err)
-		assert.Equal(t, []string{"alice"}, g.Members)
-		names, err := cm.ListGroupInlinePolicies(ctx, "devs")
-		require.NoError(t, err)
-		assert.Equal(t, []string{"guard"}, names)
-		_, err = cm.GetGroup(ctx, "admins")
-		require.ErrorIs(t, err, credential.ErrGroupNotFound, "cancelRequest=%v", cancelRequest)
-	}
+	assert.Equal(t, 0, counter.putCalled)
+	g, err := cm.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alice"}, g.Members)
+	names, err := cm.ListGroupInlinePolicies(ctx, "devs")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"guard"}, names)
+	_, err = cm.GetGroup(ctx, "admins")
+	require.ErrorIs(t, err, credential.ErrGroupNotFound)
 }
 
 func TestIamApiCreateGroupDropsPoliciesLeftUnderItsName(t *testing.T) {
@@ -761,4 +766,46 @@ func TestIamApiCreateGroupDropsPoliciesLeftUnderItsName(t *testing.T) {
 	names, err := cm.ListGroupInlinePolicies(ctx, "devs")
 	require.NoError(t, err)
 	assert.Empty(t, names, "a new group must not get the policies of an earlier one")
+}
+
+// The server reads a user of its configuration from there alone. A key that it "deleted" went on
+// working, and a new one never did.
+func TestIamApiRefusesToChangeStaticUsers(t *testing.T) {
+	srv, cm, counter, _ := targetedIamApiServer()
+	cm.SetStaticIdentities([]*iam_pb.Identity{{Name: "static", Credentials: []*iam_pb.Credential{{AccessKey: "AKSTATIC", SecretKey: "secret"}}}})
+	for _, form := range []url.Values{
+		{"Action": {"CreateAccessKey"}, "UserName": {"static"}},
+		{"Action": {"CreateAccessKey"}}, // for the caller
+		{"Action": {"DeleteAccessKey"}, "UserName": {"static"}, "AccessKeyId": {"AKSTATIC"}},
+		{"Action": {"PutUserPolicy"}, "UserName": {"static"}, "PolicyName": {"p"}, "PolicyDocument": {targetedTestPolicy}},
+	} {
+		action := form.Get("Action")
+		for _, target := range []string{"/", "/?Action=" + action} {
+			if target != "/" {
+				form.Del("Action")
+			}
+			req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(form.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req = req.WithContext(s3_constants.SetIdentityNameInContext(req.Context(), "static"))
+			rr := httptest.NewRecorder()
+			srv.DoActions(rr, req)
+			assert.Equal(t, http.StatusBadRequest, rr.Code, "%s %s", target, action)
+			assert.Contains(t, rr.Body.String(), iam.ErrCodeUnmodifiableEntityException)
+		}
+	}
+	assert.Zero(t, counter.putCalled)
+}
+
+// A stored user with the name of a static one is never read, so the name is taken.
+func TestIamApiRefusesToCreateAUserWithTheNameOfAStaticOne(t *testing.T) {
+	srv, cm, _, _ := targetedIamApiServer()
+	cm.SetStaticIdentities([]*iam_pb.Identity{{Name: "static"}})
+	form := url.Values{"Action": {"CreateUser"}, "UserName": {"static"}}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr := httptest.NewRecorder()
+	srv.DoActions(rr, req)
+	assert.Equal(t, http.StatusConflict, rr.Code)
+	_, err := cm.GetUser(context.Background(), "static")
+	assert.ErrorIs(t, err, credential.ErrUserNotFound)
 }

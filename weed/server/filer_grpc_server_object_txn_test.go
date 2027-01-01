@@ -1317,11 +1317,20 @@ func TestObjectTransactionConditionPreferAltHonorsNullIsLatest(t *testing.T) {
 // A .versions directory from before the null-is-latest stamp has neither the
 // stamp nor a pointer. S3 reads answer with the null object then, so the
 // condition holds for it too; without a null object nothing tells what is current.
+// A pointer that names no file of the directory is as none.
 func TestObjectTransactionConditionPreferAltWithoutAPointer(t *testing.T) {
 	now := time.Unix(1700000000, 0)
-	for _, hasNull := range []bool{true, false} {
+	for _, tc := range []struct {
+		pointer string
+		hasNull bool
+	}{{"", true}, {"", false}, {"v_1/", true}, {"v_1/", false}} {
+		hasNull := tc.hasNull
 		seed := map[string]*filer.Entry{
 			"/buckets/bkt/obj.versions": {Attr: filer.Attr{Inode: 2, Mtime: now, Crtime: now, Mode: os.ModeDir | 0755}},
+		}
+		if tc.pointer != "" {
+			seed["/buckets/bkt/obj.versions"].Extended = map[string][]byte{s3_constants.ExtLatestVersionFileNameKey: []byte(tc.pointer)}
+			seed["/buckets/bkt/obj.versions/v_1"] = &filer.Entry{Attr: filer.Attr{Inode: 3, Mtime: now.Add(-time.Hour), Crtime: now, Mode: 0644}}
 		}
 		if hasNull {
 			seed["/buckets/bkt/obj"] = &filer.Entry{
@@ -1346,9 +1355,9 @@ func TestObjectTransactionConditionPreferAltWithoutAPointer(t *testing.T) {
 		stored := store.entries["/buckets/bkt/obj"]
 		switch {
 		case hasNull && (err != nil || resp.Error != "" || resp.ErrorCode != filer_pb.FilerError_OK || len(stored.Extended) != 0):
-			t.Errorf("with a null object: resp = %v, err = %v, stored %+v, want it replaced", resp, err, stored)
+			t.Errorf("pointer %q with a null object: resp = %v, err = %v, stored %+v, want it replaced", tc.pointer, resp, err, stored)
 		case !hasNull && (err == nil || stored != nil):
-			t.Errorf("without a null object: resp = %v, err = %v, stored %+v, want an error", resp, err, stored)
+			t.Errorf("pointer %q without a null object: resp = %v, err = %v, stored %+v, want an error", tc.pointer, resp, err, stored)
 		}
 	}
 }

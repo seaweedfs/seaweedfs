@@ -1,7 +1,6 @@
 package dash
 
 import (
-	"crypto/subtle"
 	"errors"
 	"net/http"
 	"net/url"
@@ -18,7 +17,7 @@ func (s *AdminServer) ShowLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 // HandleLogin handles login form submission.
-func (s *AdminServer) HandleLogin(store sessions.Store, adminUser, adminPassword, readOnlyUser, readOnlyPassword string) http.HandlerFunc {
+func (s *AdminServer) HandleLogin(store sessions.Store, credentials Credentials) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		prefix := URLPrefixFromContext(r.Context())
 		if err := r.ParseForm(); err != nil {
@@ -46,34 +45,13 @@ func (s *AdminServer) HandleLogin(store sessions.Store, adminUser, adminPassword
 			return
 		}
 
-		var role string
-		var authenticated bool
-
-		// Check admin credentials.
-		if adminPassword != "" && loginUsername == adminUser && subtle.ConstantTimeCompare([]byte(loginPassword), []byte(adminPassword)) == 1 {
-			role = "admin"
-			authenticated = true
-		} else if readOnlyPassword != "" && loginUsername == readOnlyUser && subtle.ConstantTimeCompare([]byte(loginPassword), []byte(readOnlyPassword)) == 1 {
-			// Check read-only credentials.
-			role = RoleReadOnly
-			authenticated = true
-		}
-
-		if authenticated {
+		if credentials.check(loginUsername, loginPassword) {
 			s.loginLimiter.reset(attempt)
 			s.EndPortalSession(store, w, r)
-			for key := range session.Values {
-				delete(session.Values, key)
-			}
-			session.Values["authenticated"] = true
-			session.Values["username"] = loginUsername
-			session.Values["role"] = role
-			csrfToken, err := generateCSRFToken()
-			if err != nil {
+			if err := credentials.startSession(session, loginUsername); err != nil {
 				http.Redirect(w, r, prefix+"/login?error=Unable to create session. Please try again or contact administrator.", http.StatusSeeOther)
 				return
 			}
-			session.Values[sessionCSRFTokenKey] = csrfToken
 			if err := session.Save(r, w); err != nil {
 				// Log the detailed error server-side for diagnostics.
 				glog.Errorf("Failed to save session for user %s: %v", loginUsername, err)
@@ -86,7 +64,7 @@ func (s *AdminServer) HandleLogin(store sessions.Store, adminUser, adminPassword
 		}
 
 		// A mistyped admin password must not reach the S3 gateway, not even as a signature.
-		if strings.EqualFold(loginUsername, adminUser) || strings.EqualFold(loginUsername, readOnlyUser) {
+		if strings.EqualFold(loginUsername, credentials.AdminUser) || strings.EqualFold(loginUsername, credentials.ReadOnlyUser) {
 			http.Redirect(w, r, prefix+"/login?error=Invalid credentials", http.StatusSeeOther)
 			return
 		}

@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 )
@@ -127,7 +128,8 @@ func MatchesWildcard(pattern, str string) bool {
 
 // MatchesExpandedWildcard matches str against pattern after replacing each
 // match of vars with expand(match). The replacement text is matched literally,
-// so only '*' and '?' written in pattern itself act as wildcards.
+// so only '*' and '?' written in pattern itself act as wildcards. It runs for
+// every value of a request: expand should return a stored string, not a copy.
 func MatchesExpandedWildcard(pattern string, vars *regexp.Regexp, expand func(string) string, str string, ignoreCase bool) bool {
 	if ignoreCase {
 		str = strings.ToLower(str)
@@ -150,10 +152,16 @@ func MatchesExpandedWildcard(pattern string, vars *regexp.Regexp, expand func(st
 			literal = append(literal, isLiteral)
 		}
 	}
-	prev := 0
+	prev, replaced := 0, 0
 	for _, loc := range locs {
+		value := expand(pattern[loc[0]:loc[1]])
+		// Text that str has no room for never matches, so do not copy it.
+		// Lowercasing leaves at least one byte of each rune.
+		if replaced += len(value); replaced > utf8.UTFMax*len(str) {
+			return false
+		}
 		add(pattern[prev:loc[0]], false)
-		add(expand(pattern[loc[0]:loc[1]]), true)
+		add(value, true)
 		prev = loc[1]
 	}
 	add(pattern[prev:], false)
@@ -187,35 +195,119 @@ func matchWildcardString(pattern string, literal []bool, str string) bool {
 		return true
 	}
 
-	targetIndex := 0
-	patternIndex := 0
-	lastStarIndex := -1
-	lastStarMatchIndex := 0
-
-	for targetIndex < len(str) {
+	// The stars cut the pattern into segments: the first one starts str, the last
+	// one ends it, and each one between takes the first place left. Trying the rest
+	// of the pattern at every offset would cost pattern times str, and one request
+	// can supply both through policy variables.
+	pos := 0
+	for start := 0; ; {
+		end := start
+		for end < len(pattern) && !isWildcardAt(pattern, literal, end, '*') {
+			end++
+		}
+		lastPos := len(str) - (end - start)
 		switch {
-		// '*' must be checked before literal equality so a '*' in the target
-		// cannot consume the pattern wildcard without a backtrack point
-		case patternIndex < len(pattern) && isWildcardAt(pattern, literal, patternIndex, '*'):
-			lastStarIndex = patternIndex
-			lastStarMatchIndex = targetIndex
-			patternIndex++
-		case patternIndex < len(pattern) && (isWildcardAt(pattern, literal, patternIndex, '?') || pattern[patternIndex] == str[targetIndex]):
-			targetIndex++
-			patternIndex++
-		case lastStarIndex != -1:
-			patternIndex = lastStarIndex + 1
-			lastStarMatchIndex++
-			targetIndex = lastStarMatchIndex
+		case lastPos < pos:
+			return false
+		case end == len(pattern):
+			return (start > 0 || lastPos == 0) && segmentMatchesAt(pattern, literal, start, end, str, lastPos)
+		case start == 0:
+			if !segmentMatchesAt(pattern, literal, start, end, str, 0) {
+				return false
+			}
 		default:
+			if pos = findSegment(pattern, literal, start, end, str, pos); pos < 0 {
+				return false
+			}
+		}
+		pos += end - start
+		start = end + 1
+	}
+}
+
+func segmentMatchesAt(pattern string, literal []bool, start, end int, str string, pos int) bool {
+	for i := start; i < end; i++ {
+		if pattern[i] != str[pos+i-start] && !isWildcardAt(pattern, literal, i, '?') {
 			return false
 		}
 	}
+	return true
+}
 
-	for patternIndex < len(pattern) && isWildcardAt(pattern, literal, patternIndex, '*') {
-		patternIndex++
+// findSegment returns the first offset of str from pos on where pattern[start:end],
+// which has no star, matches, or -1. The text between two '?' is searched as one
+// run, and no run reads a byte of str twice.
+func findSegment(pattern string, literal []bool, start, end int, str string, pos int) int {
+	var runs []textRun
+	for i := start; i < end; i++ {
+		runStart := i
+		for i < end && !isWildcardAt(pattern, literal, i, '?') {
+			i++
+		}
+		if i > runStart {
+			runs = append(runs, newTextRun(pattern[runStart:i], runStart-start))
+		}
 	}
-	return patternIndex == len(pattern)
+	lastPos := len(str) - (end - start)
+	for agreed, i := 0, 0; agreed < len(runs); i = (i + 1) % len(runs) {
+		next := runs[i].index(str, pos+runs[i].offset) - runs[i].offset
+		if next > lastPos {
+			return -1
+		}
+		if next > pos {
+			pos, agreed = next, 0
+		}
+		agreed++
+	}
+	return pos
+}
+
+// textRun finds text with Knuth-Morris-Pratt and keeps its place between calls.
+// strings.Index can fall back to a hash of a known base, which a client can
+// make collide at every offset.
+type textRun struct {
+	text    string
+	offset  int   // of text in its segment
+	border  []int // border[i] is the length of the longest proper prefix of text[:i+1] that also ends it
+	read    int   // how much of the target is read
+	matched int   // how much of text the target has just before read
+}
+
+func newTextRun(text string, offset int) textRun {
+	border := make([]int, len(text))
+	for i, k := 1, 0; i < len(text); i++ {
+		for k > 0 && text[i] != text[k] {
+			k = border[k-1]
+		}
+		if text[i] == text[k] {
+			k++
+		}
+		border[i] = k
+	}
+	return textRun{text: text, offset: offset, border: border}
+}
+
+// index returns where text first occurs in str from from on, or len(str).
+// from must not decrease between calls.
+func (r *textRun) index(str string, from int) int {
+	if r.read < from {
+		r.read, r.matched = from, 0
+	}
+	for r.read-r.matched < from {
+		r.matched = r.border[r.matched-1]
+	}
+	for ; r.matched < len(r.text); r.read++ {
+		if r.read == len(str) {
+			return len(str)
+		}
+		for r.matched > 0 && r.text[r.matched] != str[r.read] {
+			r.matched = r.border[r.matched-1]
+		}
+		if r.text[r.matched] == str[r.read] {
+			r.matched++
+		}
+	}
+	return r.read - r.matched
 }
 
 func compileWildcardPattern(pattern string) (*regexp.Regexp, error) {

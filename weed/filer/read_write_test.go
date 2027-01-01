@@ -217,7 +217,7 @@ func TestUpdateInsideFilerGivesUp(t *testing.T) {
 			return []byte("mine"), nil
 		})
 		assert.ErrorIs(t, err, filer_pb.ErrPreconditionFailed)
-		assert.Equal(t, updateInsideFilerAttempts, attempts)
+		assert.Equal(t, maxChangeAttempts, attempts)
 		assert.Equal(t, fmt.Sprint(attempts), string(client.entries[client.key(DirectoryEtcSeaweedFS, "a")].Content))
 	})
 }
