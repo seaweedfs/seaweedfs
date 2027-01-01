@@ -1088,7 +1088,7 @@ func TestFetchedBytesInDoubt(t *testing.T) {
 					p.writes(file[:6000])
 					losses := 1
 					if flushes > 1 {
-						losses = appendResendAttempts
+						losses = unansweredAppends
 					}
 					sends := 0
 					s.hook = func(call string, through bool) error {
