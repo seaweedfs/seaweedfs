@@ -734,6 +734,7 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 		},
 	}
 
+	inheritGroup(parentEntry, newEntry)
 	wfs.markIndexed(newEntry.Attributes)
 
 	if deferFilerCreate || wfs.option.WritebackCache {
