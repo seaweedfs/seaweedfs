@@ -16,6 +16,9 @@ const (
 	portalSessionIDKey    = "id"
 	portalSessionLifetime = 24 * time.Hour
 
+	maxPortalSessionsPerKey = 20
+	maxPortalSessions       = 10000
+
 	contextPortalSessionKey contextKey = "portal.session"
 )
 
@@ -34,6 +37,8 @@ type portalSessions struct {
 	byID map[string]*PortalSession
 }
 
+// add makes room by ending the oldest session, of the same key if that key
+// already has its share.
 func (p *portalSessions) add(session *PortalSession, now time.Time) (string, error) {
 	id, err := generateCSRFToken()
 	if err != nil {
@@ -44,10 +49,27 @@ func (p *portalSessions) add(session *PortalSession, now time.Time) (string, err
 	if p.byID == nil {
 		p.byID = make(map[string]*PortalSession)
 	}
+	var oldest, oldestOfKey string
+	ofKey := 0
 	for oldID, old := range p.byID {
 		if !now.Before(old.expiresAt) {
 			delete(p.byID, oldID)
+			continue
 		}
+		if oldest == "" || old.expiresAt.Before(p.byID[oldest].expiresAt) {
+			oldest = oldID
+		}
+		if old.AccessKey == session.AccessKey {
+			ofKey++
+			if oldestOfKey == "" || old.expiresAt.Before(p.byID[oldestOfKey].expiresAt) {
+				oldestOfKey = oldID
+			}
+		}
+	}
+	if ofKey >= maxPortalSessionsPerKey {
+		delete(p.byID, oldestOfKey)
+	} else if len(p.byID) >= maxPortalSessions {
+		delete(p.byID, oldest)
 	}
 	session.expiresAt = now.Add(portalSessionLifetime)
 	p.byID[id] = session
