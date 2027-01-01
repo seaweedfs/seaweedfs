@@ -494,7 +494,12 @@ func (s *Store) addVolume(vid needle.VolumeId, collection string, needleMapKind 
 			location.Directory, diskId, vid, collection, replicaPlacement, ttl)
 		dataBase := VolumeFileName(location.Directory, collection, int(vid))
 		indexBase := VolumeFileName(location.IdxDirectory, collection, int(vid))
-		hadFiles := util.FileExists(dataBase+".dat") || util.FileExists(dataBase+".vif") || util.FileExists(indexBase+".idx")
+		hadFiles := false
+		for _, base := range []string{dataBase, indexBase} {
+			for _, ext := range []string{".dat", ".idx", ".vif"} {
+				hadFiles = hadFiles || util.FileExists(base+ext)
+			}
+		}
 		if volume, err := NewVolume(location.Directory, location.IdxDirectory, collection, vid, needleMapKind, replicaPlacement, ttl, preallocate, ver, memoryMapMaxSizeMb, ldbTimeout); err == nil {
 			volume.diskId = diskId // Set the disk ID
 			location.SetVolume(vid, volume)

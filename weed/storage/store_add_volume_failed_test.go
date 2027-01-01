@@ -41,15 +41,28 @@ func TestAddVolumeThatFailsLeavesNoFiles(t *testing.T) {
 		t.Fatalf("the failed volume left %v", left)
 	}
 
-	// what was there before the attempt stays
-	kept := filepath.Join(dir, "2.dat")
-	if err := os.WriteFile(kept, []byte("other data"), 0644); err != nil {
+	// what was there before the attempt stays, also beside the index
+	if err := os.Mkdir(idxDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := add(2); err == nil {
-		t.Fatal("a volume without an index was created")
+	earlier := []string{filepath.Join(dir, "2.dat"), filepath.Join(idxDir, "3.vif")}
+	for _, name := range earlier {
+		if err := os.WriteFile(name, []byte("other data"), 0644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if !util.FileExists(kept) {
-		t.Fatal("a .dat from before the attempt was removed")
+	for vid, index := range map[needle.VolumeId]string{2: "2.idx", 3: "3.idx"} {
+		// an index that cannot be made
+		if err := os.Symlink(filepath.Join(idxDir, "gone", index), filepath.Join(idxDir, index)); err != nil {
+			t.Fatal(err)
+		}
+		if err := add(vid); err == nil {
+			t.Fatalf("volume %d was created without an index", vid)
+		}
+	}
+	for _, name := range earlier {
+		if !util.FileExists(name) {
+			t.Errorf("%s from before the attempt was removed", name)
+		}
 	}
 }
