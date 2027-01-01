@@ -5,6 +5,7 @@ package mount
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -92,5 +93,22 @@ func TestXAttrChangeMovesCtime(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The time that a directory shows since a name was made in it is stored with the
+// attribute, whose own time hides it.
+func TestXAttrKeepsTheTimeOfADirectory(t *testing.T) {
+	for name, change := range map[string]func(*WFS) fuse.Status{"set": staleSetXAttr, "remove": staleRemoveXAttr} {
+		t.Run(name, func(t *testing.T) {
+			a := newACLTest(t, "directory", 0o700, nil)
+			a.wfs.setDirMtime(42, time.Unix(100, 5))
+			if code := change(a.wfs); code != fuse.OK {
+				t.Fatal(code)
+			}
+			if e := a.fake.entry.Attributes; e.Mtime != 100 || e.MtimeNs != 5 || e.Ctime <= 100 {
+				t.Errorf("stored mtime %d.%d, ctime %d", e.Mtime, e.MtimeNs, e.Ctime)
+			}
+		})
 	}
 }

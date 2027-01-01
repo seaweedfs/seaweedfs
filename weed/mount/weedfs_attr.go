@@ -229,7 +229,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	if snapshot, ok := wfs.attributeEntrySnapshot(fh, entry); ok && (!sizeSet || fh == nil) && path != "" {
 		var grown uint64
 		entry, status = wfs.saveEntryAttributes(ctx, path, snapshot, input.Valid&(fuse.FATTR_UID|fuse.FATTR_GID), func(next *filer_pb.Entry) fuse.Status {
-			wfs.keepDirMtime(input, next)
+			wfs.keepDirMtime(input.NodeId, next)
 			// An S3-encrypted file that long already has nothing to cut.
 			if size, ok := input.GetSize(); ok && (size == 0 || !isSSEAtSize(nil, next, size)) {
 				if wormEnforced, _ := wfs.wormEnforcedForEntry(path, next); wormEnforced {
@@ -920,15 +920,15 @@ func (wfs *WFS) inodeMtimeOverlay(inode uint64) (t time.Time, ok bool) {
 }
 
 // keepDirMtime gives a directory the mtime the mount shows for it
-// (dirMtimeOverlay) in the entry a SetAttr saves, before applySetAttr sets the
-// SetAttr's own mtime, if any, over it: the ctime the SetAttr sets hides the
+// (dirMtimeOverlay) in the entry an attribute change saves, before a SetAttr
+// sets its own mtime, if any, over it: the ctime of the change hides the
 // overlay from then on, and makes the save in the background skip the
 // directory.
-func (wfs *WFS) keepDirMtime(input *fuse.SetAttrIn, entry *filer_pb.Entry) {
+func (wfs *WFS) keepDirMtime(inode uint64, entry *filer_pb.Entry) {
 	if !entry.GetIsDirectory() {
 		return
 	}
-	if t, ok := wfs.dirMtimeOverlay(input.NodeId); ok && changedBefore(entry, t) {
+	if t, ok := wfs.dirMtimeOverlay(inode); ok && changedBefore(entry, t) {
 		entry.Attributes.Mtime, entry.Attributes.MtimeNs = t.Unix(), int32(t.Nanosecond())
 	}
 }

@@ -128,6 +128,7 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 	}
 
 	change := func(path util.FullPath, entry *filer_pb.Entry) fuse.Status {
+		wfs.keepDirMtime(input.NodeId, entry)
 		return applyXAttr(entry, input.Flags, attr, data)
 	}
 	retain := func(live, acked *filer_pb.Entry) {
@@ -304,6 +305,7 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 	}
 	if snapshot, ok := wfs.attributeEntrySnapshot(fh, entry); ok && path != "" {
 		_, code := wfs.saveEntryAttributes(ctx, path, snapshot, 0, func(next *filer_pb.Entry) fuse.Status {
+			wfs.keepDirMtime(header.NodeId, next)
 			return removeXAttr(next, attr)
 		}, func(live, acked *filer_pb.Entry) {
 			delete(live.Extended, XATTR_PREFIX+attr)
@@ -326,6 +328,7 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 		entry = fh.entry.Entry
 	}
 
+	wfs.keepDirMtime(header.NodeId, entry)
 	if code := removeXAttr(entry, attr); code != fuse.OK {
 		return code
 	}
