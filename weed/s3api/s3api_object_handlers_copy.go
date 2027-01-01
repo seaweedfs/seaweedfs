@@ -2388,7 +2388,13 @@ func (s3a *S3ApiServer) decryptChunkVolumeCipher(data []byte, chunk *filer_pb.Fi
 		return nil, fmt.Errorf("decrypt volume cipher: %w", err)
 	}
 	if chunk.IsCompressed {
-		if decrypted, err = util.DecompressData(decrypted); err != nil {
+		gz, err := util.NewGzipReader(bytes.NewReader(decrypted), math.MaxUint32)
+		if err != nil {
+			return nil, fmt.Errorf("decompress chunk: %w", err)
+		}
+		defer gz.Close()
+		// a truncated chunk's needle can hold more than the chunk's recorded size
+		if decrypted, err = io.ReadAll(io.LimitReader(gz, int64(min(chunk.Size, math.MaxUint32)))); err != nil {
 			return nil, fmt.Errorf("decompress chunk: %w", err)
 		}
 	}
@@ -2421,6 +2427,14 @@ func (s3a *S3ApiServer) downloadChunkData(srcUrls []string, fileId string, offse
 	if len(srcUrls) == 0 {
 		return nil, fmt.Errorf("download chunk %s: no source location", fileId)
 	}
+	if len(cipherKey) > 0 {
+		// an encrypted chunk is one needle, never a list of others
+		needleUrls := make([]string, len(srcUrls))
+		for i, srcUrl := range srcUrls {
+			needleUrls[i] = util_http.AppendQueryParameter(srcUrl, "cm", "false")
+		}
+		srcUrls = needleUrls
+	}
 	var errs []error
 	for len(srcUrls) > 0 {
 		chunkData, srcUrl, err := downloadChunkDataFrom(srcUrls, fileId, offset, size, cipherKey)
@@ -2442,7 +2456,7 @@ func downloadChunkDataFrom(srcUrls []string, fileId string, offset, size int64, 
 	header, wanted := copySourceRange(offset, size), size
 	if len(cipherKey) > 0 {
 		// Only the replica knows how long the ciphertext is.
-		header, wanted = nil, 0
+		header, wanted = http.Header{"Accept-Encoding": {"gzip"}}, 0
 	}
 	resp, srcUrl, err := openCopySource(context.Background(), srcUrls, filer.JwtForVolumeServer(fileId), header, wanted)
 	if err != nil {
@@ -2469,6 +2483,11 @@ func downloadChunkDataFrom(srcUrls []string, fileId string, offset, size int64, 
 	// A compressed ciphertext has no expected length; the GCM tag catches a
 	// truncated or diverged needle instead.
 	if len(cipherKey) > 0 {
+		if resp.Header.Get("Content-Encoding") == "gzip" {
+			if chunkData, err = util_http.GunzipCiphertext(chunkData); err != nil {
+				return nil, srcUrl, fmt.Errorf("download chunk %s: %w", srcUrl, err)
+			}
+		}
 		if _, err := util.Decrypt(chunkData, util.CipherKey(cipherKey)); err != nil {
 			return nil, srcUrl, fmt.Errorf("download chunk %s: %d encrypted bytes do not decrypt: %w", srcUrl, len(chunkData), err)
 		}
