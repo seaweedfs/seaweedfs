@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/stats"
@@ -643,32 +644,34 @@ func TestPauseUnderConcurrentRequests(t *testing.T) {
 // begins: the pause lifts its deadline, and its end puts the read back
 // under the timeout.
 func TestPauseHoldsAWaitingRead(t *testing.T) {
-	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
-	c := &Conn{Conn: a, Timeout: testIdleTimeout}
-	readErr := make(chan error, 1)
-	go func() {
-		_, err := c.Read(make([]byte, 1))
-		readErr <- err
-	}()
-	time.Sleep(testIdleTimeout / 4)
-	p := &idleTimeoutPause{conn: c}
-	p.begin()
-	select {
-	case err := <-readErr:
-		t.Fatalf("read ended while the pause held it: %v", err)
-	case <-time.After(3 * testIdleTimeout):
-	}
-	p.end()
-	select {
-	case err := <-readErr:
-		if !errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatalf("read ended with %v, want %v", err, os.ErrDeadlineExceeded)
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		defer a.Close()
+		defer b.Close()
+		c := &Conn{Conn: a, Timeout: testIdleTimeout}
+		readErr := make(chan error, 1)
+		go func() {
+			_, err := c.Read(make([]byte, 1))
+			readErr <- err
+		}()
+		time.Sleep(testIdleTimeout / 4)
+		p := &idleTimeoutPause{conn: c}
+		p.begin()
+		select {
+		case err := <-readErr:
+			t.Fatalf("read ended while the pause held it: %v", err)
+		case <-time.After(3 * testIdleTimeout):
 		}
-	case <-time.After(10 * testIdleTimeout):
-		t.Fatal("read still waiting after the pause ended")
-	}
+		p.end()
+		select {
+		case err := <-readErr:
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("read ended with %v, want %v", err, os.ErrDeadlineExceeded)
+			}
+		case <-time.After(10 * testIdleTimeout):
+			t.Fatal("read still waiting after the pause ended")
+		}
+	})
 }
 
 // TestConnPauseRacesWithReadsAndWrites exercises pauseIdleTimeout and
