@@ -57,7 +57,7 @@ type BudgetedBody struct {
 }
 
 // Wrap makes r's body count in the budget, for client, while it is read. The
-// caller runs Release once the request is over or counts elsewhere.
+// caller runs Release once the request is over.
 func (b *BodyBudget) Wrap(w http.ResponseWriter, r *http.Request, client string) *BudgetedBody {
 	body := &BudgetedBody{budget: b, ctx: r.Context(), controller: http.NewResponseController(w), client: client}
 	if r.Body == nil || r.Body == http.NoBody {
@@ -69,7 +69,7 @@ func (b *BodyBudget) Wrap(w http.ResponseWriter, r *http.Request, client string)
 	}
 	body.deadline = time.Now().Add(b.readGrace + time.Duration(size/bodyReadBytesPerSecond)*time.Second)
 	_ = body.controller.SetReadDeadline(body.deadline)
-	body.rest = min(size, b.clientLimit)
+	body.rest = min(size, b.limit)
 	body.ReadCloser = r.Body
 	r.Body = body
 	return body
@@ -101,7 +101,12 @@ func (c *BudgetedBody) charge(n int64) error {
 	b.cond.L.Lock()
 	defer b.cond.L.Unlock()
 	err := WaitUntil(c.ctx, b.cond, max(time.Until(c.deadline), 1), func() bool {
-		return c.rest <= b.limit-b.inUse && (c.checked || c.rest <= b.clientLimit-b.unchecked[c.client])
+		if c.rest > b.limit-b.inUse {
+			return false
+		}
+		// a body over the share of its client is read when it is the only one
+		others := b.unchecked[c.client] - c.held
+		return c.checked || others == 0 || c.held+c.rest+others <= b.clientLimit
 	})
 	if err != nil {
 		return err
@@ -144,9 +149,15 @@ func (c *BudgetedBody) leaveClient() {
 	b.cond.Broadcast()
 }
 
-// Release gives back what the body holds. What is read later does not count.
+// Release gives back what the body holds and ends its deadline.
 func (c *BudgetedBody) Release() {
 	c.stopDeadline()
+	c.HandOver()
+}
+
+// HandOver gives back what the body holds, for a caller that counts it
+// elsewhere. What is read later does not count, but has the same deadline.
+func (c *BudgetedBody) HandOver() {
 	c.budget.cond.L.Lock()
 	defer c.budget.cond.L.Unlock()
 	c.leaveClient()

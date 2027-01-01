@@ -176,10 +176,11 @@ func TestVectorAdmissionBoundsRequestsAndBytes(t *testing.T) {
 		name            string
 		requests, bytes int64
 		chunked         bool
+		refusal         string
 	}{
-		{"request count", 1, 100, false},
-		{"byte count", 2, 2, false},
-		{"chunked body", 2, 2, true},
+		{"request count", 1, 100, false, context.Canceled.Error()},
+		{"byte count", 2, 2, false, errRequestBodyTimeout.Error()},
+		{"chunked body", 2, 2, true, errRequestBodyTimeout.Error()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := NewServer(nil, bodyAuth{}, nil)
@@ -196,7 +197,7 @@ func TestVectorAdmissionBoundsRequestsAndBytes(t *testing.T) {
 				}
 				w.WriteHeader(http.StatusNoContent)
 			})
-			serve := func(ctx context.Context, header string) int {
+			serve := func(ctx context.Context, header string) (int, string) {
 				r := httptest.NewRequest(http.MethodPost, "/PutVectors", strings.NewReader("{}")).WithContext(ctx)
 				r.Header.Set(header, "true")
 				if tc.chunked {
@@ -204,20 +205,20 @@ func TestVectorAdmissionBoundsRequestsAndBytes(t *testing.T) {
 				}
 				w := httptest.NewRecorder()
 				handler(w, r)
-				return w.Code
+				return w.Code, w.Body.String()
 			}
 			done := make(chan struct{})
 			go func() { defer close(done); serve(t.Context(), "Read") }()
 			<-started
-			if code := serve(ended, "Read"); code != http.StatusRequestTimeout || calls.Load() != 1 {
-				t.Errorf("a request over the limit: status %d, calls %d", code, calls.Load())
+			if code, body := serve(ended, "Read"); code != http.StatusRequestTimeout || calls.Load() != 1 || !strings.Contains(body, tc.refusal) {
+				t.Errorf("a request over the limit: status %d, calls %d, %s", code, calls.Load(), body)
 			}
 			close(release)
 			<-done
-			if code := serve(ended, "Deny"); code != http.StatusForbidden {
+			if code, _ := serve(ended, "Deny"); code != http.StatusForbidden {
 				t.Errorf("denied request: status %d", code)
 			}
-			if code := serve(t.Context(), "Read"); code != http.StatusNoContent {
+			if code, _ := serve(t.Context(), "Read"); code != http.StatusNoContent {
 				t.Errorf("request after the others: status %d", code)
 			}
 		})

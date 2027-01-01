@@ -74,7 +74,7 @@ func (s3a *S3ApiServer) rowsRoute(operation, action string, bodyLimit int64, han
 		defer body.Release()
 		r, errCode := s3a.authenticateS3TablesRequest(r)
 		if body.TimedOut() {
-			writeRowsError(w, operation, &rowsError{status: http.StatusRequestTimeout, code: "RequestTimeout", message: "the request body did not arrive in time"})
+			writeRowsError(w, operation, errRowsBodyTimeout)
 			return
 		}
 		if errCode != s3err.ErrNone {
@@ -102,7 +102,7 @@ func (s3a *S3ApiServer) rowsRoute(operation, action string, bodyLimit int64, han
 			writeRowsError(w, operation, rowsErrorFromS3(errCode))
 			return
 		}
-		body.Release()
+		body.HandOver()
 		handle(w, r, target)
 	}
 }

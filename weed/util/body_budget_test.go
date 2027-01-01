@@ -83,6 +83,28 @@ func TestBodyBudgetLeavesRoomForOtherClients(t *testing.T) {
 	}
 }
 
+// A client may send a body over its part, one at a time, and it counts whole.
+func TestBodyBudgetCountsABodyOverThePartOfItsClient(t *testing.T) {
+	ended, end := context.WithCancel(t.Context())
+	end()
+	b := NewBodyBudget(100, 80)
+	first, err := readAs(ended, b, "a", 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, client := range []string{"a", "b"} {
+		if _, err := readAs(ended, b, client, 80); err == nil {
+			t.Fatalf("client %s got 80 bytes beside %d of 100", client, b.inUse)
+		}
+	}
+	first.Release()
+	again, err := readAs(ended, b, "a", 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again.Release()
+}
+
 func TestBodyBudgetReadsManyBodiesAByteAtATime(t *testing.T) {
 	b := NewBodyBudget(16, 8)
 	var readers sync.WaitGroup

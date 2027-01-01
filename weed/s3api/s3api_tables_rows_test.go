@@ -3,12 +3,15 @@ package s3api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -774,6 +777,45 @@ func TestRowsUploadSlotIsNotHeldForABodyOnItsWay(t *testing.T) {
 	_, _ = sender.Write(body[1:])
 	sender.Close()
 	requireRowsResponse(t, <-answered, http.StatusBadRequest, s3tables.ErrCodeBadRequestException, "not enabled")
+}
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (d *deadlineRecorder) SetReadDeadline(deadline time.Time) error {
+	d.deadline = deadline
+	return nil
+}
+
+// The body of a put that declares its hash is read by the handler, after the
+// signature is checked.
+func TestRowsBodyKeepsItsDeadlineInTheHandler(t *testing.T) {
+	s3a, _ := newRowsTestServer(t)
+	addRowsIdentity(s3a, "full", rowsTestPutActions...)
+	body := []byte("{\"id\":1}\n")
+	r := newSignedPutRows(t, "full", rowsQuery(rowsTestTableARN), body)
+	sum := sha256.Sum256(body)
+	r.Header.Set("X-Amz-Content-Sha256", hex.EncodeToString(sum[:]))
+	signRowsRequest(t, r, "full", bytes.NewReader(body))
+	w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	handled := false
+	s3a.rowsRoute("PutRows", s3_constants.ACTION_WRITE, maxRowsPayloadBytes, func(http.ResponseWriter, *http.Request, rowsTarget) {
+		handled = true
+		if w.deadline.IsZero() {
+			t.Error("the handler reads the body without a deadline")
+		}
+	})(w, r)
+	if !handled {
+		t.Fatalf("the put was refused: %d %s", w.Code, w.Body)
+	}
+	if !w.deadline.IsZero() {
+		t.Error("the deadline is left on the connection")
+	}
+	if err := rowsBodyError(fmt.Errorf("read: %w", os.ErrDeadlineExceeded)); err.status != http.StatusRequestTimeout {
+		t.Errorf("a body that is late answers %d", err.status)
+	}
 }
 
 func TestBodyIsNotReadForAnUnknownAccessKey(t *testing.T) {
