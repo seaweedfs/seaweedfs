@@ -134,7 +134,7 @@ func (s3a *S3ApiServer) PutBucketCorsHandler(w http.ResponseWriter, r *http.Requ
 	// This handles both cache update and persistent storage through the unified bucket config system
 	if err := s3a.updateCORSConfiguration(bucket, &config); err != s3err.ErrNone {
 		glog.Errorf("Failed to update CORS configuration: %v", err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		s3err.WriteErrorResponse(w, r, err)
 		return
 	}
 
@@ -157,7 +157,7 @@ func (s3a *S3ApiServer) DeleteBucketCorsHandler(w http.ResponseWriter, r *http.R
 	// This handles both cache invalidation and persistent storage cleanup through the unified bucket config system
 	if err := s3a.removeCORSConfiguration(bucket); err != s3err.ErrNone {
 		glog.Errorf("Failed to remove CORS configuration: %v", err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		s3err.WriteErrorResponse(w, r, err)
 		return
 	}
 
