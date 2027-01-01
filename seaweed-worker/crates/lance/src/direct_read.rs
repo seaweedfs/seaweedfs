@@ -17,7 +17,7 @@ use crate::digest::ContentDigest;
 use anyhow::{Context, bail};
 use base64::prelude::{BASE64_STANDARD, Engine};
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Days, Months, Utc};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
@@ -66,6 +66,67 @@ fn copy_part(chunk_size: usize) -> u64 {
 /// The S3 Tables record of a table bucket, on the bucket's entry.
 const TABLE_BUCKET_METADATA: &str = "s3tables.metadata";
 
+/// The Object Lock configuration on a bucket's entry.
+const OBJECT_LOCK_ENABLED: &str = "Seaweed-X-Amz-Object-Lock-Enabled";
+const LOCK_DEFAULT_MODE: &str = "Lock-Default-Mode";
+const LOCK_DEFAULT_DAYS: &str = "Lock-Default-Days";
+const LOCK_DEFAULT_YEARS: &str = "Lock-Default-Years";
+/// The retention on an object's entry.
+const OBJECT_LOCK_MODE: &str = "Seaweed-X-Amz-Object-Lock-Mode";
+const RETENTION_UNTIL_DATE: &str = "Seaweed-X-Amz-Retention-Until-Date";
+
+/// The retention a bucket gives a new object by default, read as Go's
+/// `s3_objectlock.DefaultRetention` does.
+#[derive(Clone, Debug)]
+struct DefaultRetention {
+    mode: String,
+    days: u64,
+    years: u32,
+}
+
+impl DefaultRetention {
+    fn of(bucket: &Entry) -> Option<Self> {
+        let text = |key: &str| {
+            let value = bucket.extended.get(key)?;
+            std::str::from_utf8(value).ok()
+        };
+        let enabled = matches!(text(OBJECT_LOCK_ENABLED), Some("Enabled" | "true"));
+        let mode = text(LOCK_DEFAULT_MODE).filter(|mode| !mode.is_empty())?;
+        let days = text(LOCK_DEFAULT_DAYS).and_then(|days| days.parse().ok());
+        let years = text(LOCK_DEFAULT_YEARS).and_then(|years| years.parse().ok());
+        let retention = Self {
+            mode: mode.to_string(),
+            days: days.unwrap_or(0),
+            years: years.unwrap_or(0),
+        };
+        (enabled && (retention.days > 0 || retention.years > 0)).then_some(retention)
+    }
+
+    /// When the retention of an object written at `now` ends.
+    fn until(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        let end = if self.days > 0 {
+            now.checked_add_days(Days::new(self.days))
+        } else {
+            now.checked_add_months(Months::new(self.years.saturating_mul(12)))
+                .and_then(|end| {
+                    // February 29 becomes March 1, as in Go.
+                    let missing = (end.day() != now.day()) as u64;
+                    end.checked_add_days(Days::new(missing))
+                })
+        };
+        end.unwrap_or(DateTime::<Utc>::MAX_UTC)
+    }
+
+    /// What the entry of an object written at `now` records.
+    fn attributes(&self, now: DateTime<Utc>) -> [(String, Vec<u8>); 2] {
+        let until = self.until(now).timestamp().to_string();
+        [
+            (OBJECT_LOCK_MODE.to_string(), self.mode.clone().into_bytes()),
+            (RETENTION_UNTIL_DATE.to_string(), until.into_bytes()),
+        ]
+    }
+}
+
 #[derive(Clone)]
 pub struct DirectReads {
     shared: Arc<Shared>,
@@ -73,6 +134,8 @@ pub struct DirectReads {
     filers: Option<Arc<Filers>>,
     /// Objects written are encrypted with SSE-S3, as the bucket asks.
     sse_s3: bool,
+    /// The retention objects written get, as the bucket asks.
+    retention: Option<DefaultRetention>,
 }
 
 /// A chunk uploaded to the volume server the filer assigned.
@@ -592,29 +655,38 @@ impl DirectReads {
             }),
             filers: None,
             sse_s3: false,
+            retention: None,
         }
     }
 
-    /// Whether `bucket` declares SSE-S3 for the files its clients write, as
-    /// the S3 write path decides it from the table bucket's record: a Lance
-    /// bucket with `sseAlgorithm` AES256. Read from the filer each time, so a
-    /// bucket recreated with another setting is written as it now declares.
-    pub async fn bucket_encrypts(&self, bucket: &str) -> anyhow::Result<bool> {
+    /// The same storage, writing objects into `bucket` as an S3 PutObject
+    /// would: encrypted with SSE-S3 when a Lance bucket's record has
+    /// `sseAlgorithm` AES256, and under the default Object Lock retention.
+    /// Read from the filer each time, so a bucket recreated with another
+    /// setting is written as it now declares.
+    pub async fn for_bucket(&self, bucket: &str) -> anyhow::Result<Self> {
         let entry = self
             .shared
             .source
             .lookup(&self.shared.buckets_dir, bucket)
             .await
-            .with_context(|| format!("looking up bucket {bucket}"))?;
-        let Some(record) =
-            entry.and_then(|entry| entry.extended.get(TABLE_BUCKET_METADATA).cloned())
-        else {
-            return Ok(false);
+            .with_context(|| format!("looking up bucket {bucket}"))?
+            .unwrap_or_default();
+        let sse_s3 = match entry.extended.get(TABLE_BUCKET_METADATA) {
+            None => false,
+            Some(record) => {
+                let record: serde_json::Value =
+                    serde_json::from_slice(record).with_context(|| {
+                        format!("bucket {bucket} has an unreadable S3 Tables record")
+                    })?;
+                record["format"] == "LANCE"
+                    && record["encryptionConfiguration"]["sseAlgorithm"] == "AES256"
+            }
         };
-        let record: serde_json::Value = serde_json::from_slice(&record)
-            .with_context(|| format!("bucket {bucket} has an unreadable S3 Tables record"))?;
-        Ok(record["format"] == "LANCE"
-            && record["encryptionConfiguration"]["sseAlgorithm"] == "AES256")
+        Ok(Self {
+            retention: DefaultRetention::of(&entry),
+            ..self.encrypting(sse_s3)
+        })
     }
 
     /// The same storage, writing objects encrypted with SSE-S3 when `sse_s3`,
@@ -624,6 +696,7 @@ impl DirectReads {
             shared: self.shared.clone(),
             filers: self.filers.clone(),
             sse_s3,
+            retention: self.retention.clone(),
         }
     }
 
@@ -717,6 +790,7 @@ impl WrappingObjectStore for DirectReads {
                 bucket: bucket.into(),
                 reads: self.shared.clone(),
                 sse_s3: self.sse_s3,
+                retention: self.retention.clone(),
             }),
             _ => original,
         }
@@ -878,6 +952,7 @@ struct DirectStore {
     bucket: Arc<str>,
     reads: Arc<Shared>,
     sse_s3: bool,
+    retention: Option<DefaultRetention>,
 }
 
 impl fmt::Display for DirectStore {
@@ -1461,6 +1536,9 @@ impl Upload {
         }
         let attributes = self.encoder.attributes().map_err(generic)?;
         entry.extended.extend(attributes);
+        if let Some(retention) = &self.store.retention {
+            entry.extended.extend(retention.attributes(Utc::now()));
+        }
         let e_tag = etag(&entry, self.store.reads.digest);
         let created = self.store.reads.source.create(dir, entry, exclusive).await;
         if let Err(err) = created {
@@ -2039,6 +2117,7 @@ mod tests {
                 bucket: "vb".into(),
                 reads: reads.shared.clone(),
                 sse_s3: false,
+                retention: None,
             };
             assert_eq!(
                 store.filer_path(&Path::from("vector/idx/data/a.lance")),
@@ -3270,11 +3349,11 @@ mod tests {
             e.extended
                 .insert(TABLE_BUCKET_METADATA.into(), b"{not json".to_vec());
         });
-        assert!(!reads.bucket_encrypts("missing").await.unwrap());
-        assert!(!reads.bucket_encrypts("plain").await.unwrap());
-        assert!(!reads.bucket_encrypts("iceberg").await.unwrap());
-        assert!(reads.bucket_encrypts("lance").await.unwrap());
-        reads.bucket_encrypts("bad").await.unwrap_err();
+        assert!(!reads.for_bucket("missing").await.unwrap().sse_s3);
+        assert!(!reads.for_bucket("plain").await.unwrap().sse_s3);
+        assert!(!reads.for_bucket("iceberg").await.unwrap().sse_s3);
+        assert!(reads.for_bucket("lance").await.unwrap().sse_s3);
+        reads.for_bucket("bad").await.err().unwrap();
 
         fake.add("/buckets/lance", b"", |e| {
             e.is_directory = true;
@@ -3282,9 +3361,113 @@ mod tests {
                 .insert(TABLE_BUCKET_METADATA.into(), record("LANCE", ""));
         });
         assert!(
-            !reads.bucket_encrypts("lance").await.unwrap(),
+            !reads.for_bucket("lance").await.unwrap().sse_s3,
             "recreated bucket"
         );
+    }
+
+    /// Every object written into a bucket with a default retention gets it,
+    /// and can still be written again and, before it is committed, removed.
+    #[tokio::test]
+    async fn writes_get_the_buckets_default_retention() {
+        let fake = Arc::new(Fake::default());
+        let configure = |days: &str| {
+            fake.add("/buckets/vb", b"", |e| {
+                e.is_directory = true;
+                for (key, value) in [
+                    (OBJECT_LOCK_ENABLED, "Enabled"),
+                    (LOCK_DEFAULT_MODE, "COMPLIANCE"),
+                    (LOCK_DEFAULT_DAYS, days),
+                ] {
+                    e.extended.insert(key.into(), value.into());
+                }
+            });
+        };
+        let reads = DirectReads::new(fake.clone(), "", no_keys());
+        let store = async || {
+            let reads = reads.for_bucket("vb").await.unwrap();
+            reads.wrap("s3$vb", Arc::new(InMemory::new()))
+        };
+        let days_left = |path: &str| {
+            let entry = entry_of(&fake, path);
+            assert_eq!(entry.extended[OBJECT_LOCK_MODE], b"COMPLIANCE", "{path}");
+            let until = str::from_utf8(&entry.extended[RETENTION_UNTIL_DATE]).unwrap();
+            let left = until.parse::<i64>().unwrap() - Utc::now().timestamp();
+            (left + 3600) / 86400
+        };
+        let (put, part, copy) = ("vector/idx/a", "vector/idx/b", "vector/idx/c");
+
+        configure("30");
+        let thirty = store().await;
+        let body = Bytes::from_static(b"bytes");
+        let at = Path::from(put);
+        thirty.put(&at, body.clone().into()).await.unwrap();
+        let mut upload = thirty.put_multipart(&Path::from(part)).await.unwrap();
+        upload.put_part(body.clone().into()).await.unwrap();
+        upload.complete().await.unwrap();
+        thirty.copy(&at, &Path::from(copy)).await.unwrap();
+        for path in [put, part, copy] {
+            assert_eq!(days_left(path), 30, "{path}");
+        }
+
+        configure("60");
+        store().await.put(&at, body.clone().into()).await.unwrap();
+        assert_eq!(days_left(put), 60);
+        thirty.delete(&at).await.unwrap();
+        assert!(
+            !fake
+                .entries
+                .lock()
+                .unwrap()
+                .contains_key("/buckets/vb/vector/idx/a")
+        );
+    }
+
+    #[test]
+    fn default_retention_is_read_as_go_reads_it() {
+        let bucket = |values: &[(&str, &str)]| Entry {
+            extended: values
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.as_bytes().to_vec()))
+                .collect(),
+            ..Default::default()
+        };
+        let (on, mode) = (
+            (OBJECT_LOCK_ENABLED, "Enabled"),
+            (LOCK_DEFAULT_MODE, "GOVERNANCE"),
+        );
+        let leap_day = DateTime::parse_from_rfc3339("2028-02-29T10:00:00Z")
+            .unwrap()
+            .to_utc();
+        for (values, until) in [
+            (vec![on, mode, (LOCK_DEFAULT_DAYS, "1")], "2028-03-01"),
+            (vec![on, mode, (LOCK_DEFAULT_YEARS, "1")], "2029-03-01"),
+            (vec![on, mode, (LOCK_DEFAULT_YEARS, "4")], "2032-02-29"),
+            (
+                vec![
+                    on,
+                    mode,
+                    (LOCK_DEFAULT_DAYS, "0"),
+                    (LOCK_DEFAULT_YEARS, "1"),
+                ],
+                "2029-03-01",
+            ),
+        ] {
+            let retention = DefaultRetention::of(&bucket(&values)).unwrap();
+            let end = retention.until(leap_day).format("%Y-%m-%d").to_string();
+            assert_eq!(end, until, "{values:?}");
+        }
+        for values in [
+            vec![],
+            vec![on, mode],
+            vec![on, (LOCK_DEFAULT_DAYS, "1")],
+            vec![mode, (LOCK_DEFAULT_DAYS, "1")],
+        ] {
+            assert!(
+                DefaultRetention::of(&bucket(&values)).is_none(),
+                "{values:?}"
+            );
+        }
     }
 
     /// A table path is removed only when every component is a plain name.
