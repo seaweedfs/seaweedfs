@@ -389,7 +389,7 @@ func TestBucketWithItsOwnFolderStaysABucket(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "_Main"), 0755); err != nil {
 		t.Skipf("the disk ignores case: %v", err)
 	}
-	if _, bucket, _, err := store.findDB("/buckets/_Main/a", false); err != nil || bucket != "_Main" {
+	if _, bucket, _, err := store.findDB("/buckets/_Main/a", false, true); err != nil || bucket != "_Main" {
 		t.Fatalf("entries of _Main are in %q: %v", bucket, err)
 	}
 }
