@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestInDifferentBuckets(t *testing.T) {
@@ -108,5 +109,23 @@ func TestLinkBetweenBucketsIsCrossDevice(t *testing.T) {
 	}
 	if entry, _, err := wfs.metaCache.FindEntry(context.Background(), "/buckets/a/f"); err != nil || len(entry.HardLinkId) != 0 || len(refusing.records) != 0 {
 		t.Errorf("link between buckets changed the source: %v, %d records", err, len(refusing.records))
+	}
+}
+
+func TestRenameOntoWriteOnceFile(t *testing.T) {
+	wfs, refusing, inodes := newBucketsTestWFS(t)
+	wfs.FilerConf = filer.NewFilerConf()
+	if err := wfs.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/a/", Worm: proto.Bool(true)}); err != nil {
+		t.Fatal(err)
+	}
+	for i, file := range []util.FullPath{"/buckets/a/new", "/buckets/a/final"} {
+		entry := &filer.Entry{FullPath: file, Attr: filer.Attr{Mode: 0666, Uid: 1, Inode: uint64(300 + i)}, WORMEnforcedAtTsNs: int64(i)}
+		if err := wfs.metaCache.InsertEntry(context.Background(), entry, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	in := &fuse.RenameIn{InHeader: fuse.InHeader{NodeId: inodes["/buckets/a"], Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1}}}, Newdir: inodes["/buckets/a"]}
+	if got := wfs.Rename(make(chan struct{}), in, "new", "final"); got != fuse.EPERM || refusing.asked.Load() != 0 {
+		t.Errorf("rename over a write-once file: %v, filer asked %d times", got, refusing.asked.Load())
 	}
 }

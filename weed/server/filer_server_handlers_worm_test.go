@@ -2,13 +2,17 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -152,25 +156,30 @@ func TestWriteOnceCheckRunsUnderThePathLocks(t *testing.T) {
 		name   string
 		method string
 		target string
+		body   string
 	}{
 		{name: "delete file", method: http.MethodDelete, target: locked},
 		{name: "delete directory", method: http.MethodDelete, target: "/b/keep?recursive=true"},
 		{name: "move file", method: http.MethodPost, target: "/out/moved?mv.from=" + locked},
 		{name: "move directory", method: http.MethodPost, target: "/out/moved?mv.from=/b/keep"},
 		{name: "move over file", method: http.MethodPost, target: locked + "?mv.from=/b/open.txt"},
+		{name: "upload", method: http.MethodPut, target: locked, body: "new"},
+		{name: "append", method: http.MethodPut, target: locked + "?op=append", body: "new"},
+		{name: "copy over file", method: http.MethodPost, target: locked + "?cp.from=/b/open.txt&overwrite=true"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, store := newWormTreeServer(t, time.Time{}, 0)
+			server.option.SaveToFilerLimit = 1024
 			rec := httptest.NewRecorder()
 
 			held := server.entryLockTable.AcquireLock("test", "/b", util.ExclusiveLock)
 			var change racingCall
 			change.start(t, func() error {
-				req := httptest.NewRequest(tc.method, tc.target, http.NoBody)
+				req := httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))
 				if tc.method == http.MethodDelete {
 					server.DeleteHandler(rec, req)
 				} else {
-					server.PostHandler(rec, req, 0)
+					server.PostHandler(rec, req, int64(len(tc.body)))
 				}
 				return nil
 			})
@@ -229,5 +238,110 @@ func TestWormCheckKeepsRulesAcrossReload(t *testing.T) {
 	}
 	if enforced, err := server.wormEnforcedForEntry(ctx, path); err != nil || enforced {
 		t.Fatalf("after reload, wormEnforcedForEntry = %v, %v", enforced, err)
+	}
+}
+
+func TestNoEntryBelowWriteOnceFile(t *testing.T) {
+	const locked = "/b/keep/sub/locked.txt"
+	archive := buildTestZip(t, map[string]string{"child": "new"}, nil, nil)
+	for _, tc := range []struct {
+		name   string
+		method string
+		target string
+		body   string
+	}{
+		{name: "upload", method: http.MethodPut, target: locked + "/child", body: "new"},
+		{name: "upload deeper", method: http.MethodPut, target: locked + "/a/b/child", body: "new"},
+		{name: "mkdir", method: http.MethodPost, target: locked + "/child/"},
+		{name: "copy", method: http.MethodPost, target: locked + "/child?cp.from=/b/open.txt"},
+		{name: "move", method: http.MethodPost, target: locked + "/child?mv.from=/b/open.txt"},
+		{name: "extract", method: http.MethodPut, target: locked + "/a.zip?extract=zip", body: string(archive)},
+	} {
+		for _, enforced := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, write-once %v", tc.name, enforced), func(t *testing.T) {
+				var since time.Time
+				if enforced {
+					since = time.Now()
+				}
+				server, store := newWormTreeServer(t, since, 0)
+				server.option.SaveToFilerLimit = 1024
+				rec := httptest.NewRecorder()
+				server.PostHandler(rec, httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body)), int64(len(tc.body)))
+
+				entry, err := store.FindEntry(context.Background(), locked)
+				if err != nil || string(entry.Content) != "kept" || entry.IsDirectory() == enforced {
+					t.Errorf("%s = %d %q, file after it: %+v, %v", tc.name, rec.Code, rec.Body.String(), entry, err)
+				}
+			})
+		}
+	}
+}
+
+// Mounts rename with StreamRenameEntry.
+func TestStreamRenameKeepsWriteOnceFiles(t *testing.T) {
+	const locked = "/b/keep/sub/locked.txt"
+	for _, tc := range []struct {
+		name   string
+		source util.FullPath
+		target util.FullPath
+	}{
+		{name: "file", source: locked, target: "/out/moved"},
+		{name: "directory above it", source: "/b/keep/sub", target: "/b/keep/other"},
+		{name: "directory above the rule", source: "/b", target: "/out/moved"},
+		{name: "over it", source: "/b/open.txt", target: locked},
+	} {
+		for _, enforced := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, write-once %v", tc.name, enforced), func(t *testing.T) {
+				var since time.Time
+				if enforced {
+					since = time.Now()
+				}
+				server, store := newWormTreeServer(t, since, 0)
+				oldDir, oldName := tc.source.DirAndName()
+				newDir, newName := tc.target.DirAndName()
+				err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+					OldDirectory: oldDir, OldName: oldName, NewDirectory: newDir, NewName: newName,
+				}, &renameTestStream{})
+				if !enforced {
+					if err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+				if status.Code(err) != codes.PermissionDenied {
+					t.Errorf("rename: %v, want PermissionDenied", err)
+				}
+				for _, path := range []util.FullPath{"/b/open.txt", locked} {
+					if entry, err := store.FindEntry(context.Background(), path); err != nil || string(entry.Content) != "kept" {
+						t.Errorf("%s after a refused rename: %v, %v", path, entry, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestRefuseObjectLockedKeepsWriteOnceFiles(t *testing.T) {
+	const locked = "/b/keep/sub/locked.txt"
+	for name, call := range map[string]func(*FilerServer) error{
+		"delete file":      func(server *FilerServer) error { return deleteRefusingLocked(server, locked) },
+		"delete directory": func(server *FilerServer) error { return deleteRefusingLocked(server, "/b") },
+		"rename file":      func(server *FilerServer) error { return renameRefusingLocked(server, locked, "/out/f") },
+		"rename directory": func(server *FilerServer) error { return renameRefusingLocked(server, "/b", "/out/b") },
+		"rename over file": func(server *FilerServer) error { return renameRefusingLocked(server, "/b/open.txt", locked) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, store := newWormTreeServer(t, time.Now(), 0)
+			if err := call(server); status.Code(err) != codes.FailedPrecondition {
+				t.Errorf("got %v, want FailedPrecondition", err)
+			}
+			if entry, err := store.FindEntry(context.Background(), locked); err != nil || string(entry.Content) != "kept" {
+				t.Errorf("write-once file after it: %v, %v", entry, err)
+			}
+			server, _ = newWormTreeServer(t, time.Time{}, 0)
+			if err := call(server); err != nil {
+				t.Errorf("before the file is write-once: %v", err)
+			}
+		})
 	}
 }

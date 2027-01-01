@@ -244,6 +244,10 @@ func (fs *FilerServer) createEntryAtOwner(ctx context.Context, entry *filer.Entr
 		if err != nil {
 			return err
 		}
+		if err := fs.checkNotWriteOnce(ctx, entry.FullPath, false); err != nil {
+			unlock()
+			return err
+		}
 		unlockPath := sync.OnceFunc(unlock)
 		defer unlockPath()
 		if _, err := fs.createEntryOverLinkable(ctx, unlockPath, entry, nil, false, false, maxFilenameLength); err != nil {
