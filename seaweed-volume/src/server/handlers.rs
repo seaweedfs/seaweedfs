@@ -6349,27 +6349,33 @@ async fn try_expand_chunk_manifest(
     method: &Method,
     track_download: bool,
 ) -> Option<ControlFlow<Response, (Vec<u8>, HeaderMap)>> {
-    let data = if n.is_compressed() {
-        match maybe_decompress_gzip(&n.data) {
-            Ok(d) => d,
-            Err(GunzipError::TooLarge) => {
-                return Some(ControlFlow::Break(
-                    (
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "compressed manifest exceeds decompression limit",
-                    )
-                        .into_response(),
-                ));
-            }
-            Err(GunzipError::Decode) => return None,
+    let (data, compressed) = (n.data.clone(), n.is_compressed());
+    let parsed = disk_io::run(None, move || {
+        let data = if compressed {
+            maybe_decompress_gzip(&data)?
+        } else {
+            data
+        };
+        serde_json::from_slice::<ChunkManifest>(&data).map_err(|_| GunzipError::Decode)
+    })
+    .await;
+    let manifest = match parsed {
+        Ok(Ok(m)) => m,
+        Ok(Err(GunzipError::TooLarge)) => {
+            return Some(ControlFlow::Break(
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "compressed manifest exceeds decompression limit",
+                )
+                    .into_response(),
+            ));
         }
-    } else {
-        n.data.clone()
-    };
-
-    let manifest: ChunkManifest = match serde_json::from_slice(&data) {
-        Ok(m) => m,
-        Err(_) => return None,
+        Ok(Err(GunzipError::Decode)) => return None,
+        Err(e) => {
+            return Some(ControlFlow::Break(read_internal_error(format!(
+                "read manifest: {e}"
+            ))));
+        }
     };
 
     if let Some(flow) = reject_bad_chunks(&manifest.chunks) {
@@ -6679,23 +6685,27 @@ async fn read_chunk_needle(
 
     match placement {
         Placement::Local(vol) => {
-            let mut n = Needle {
-                id: nid,
-                cookie,
-                ..Needle::default()
-            };
-            vol.read_needle(&mut n)
-                .map_err(|e| format!("{}", e))
-                .and_then(|_| cookie_checked_chunk(n, cookie))
-                .inspect(|_| {
-                    // The Go server fetches every chunk with an HTTP GET, which
-                    // counts as a client read of the chunk's volume.
-                    vol.note_client_read();
-                })
+            let volume = vol.clone();
+            let n = disk_io::run(vol.disk(), move || {
+                let mut n = Needle {
+                    id: nid,
+                    cookie,
+                    ..Needle::default()
+                };
+                volume.read_needle(&mut n).map(|_| n)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            let chunk = cookie_checked_chunk(n, cookie).await?;
+            // The Go server fetches every chunk with an HTTP GET, which
+            // counts as a client read of the chunk's volume.
+            vol.note_client_read();
+            Ok(chunk)
         }
         Placement::Ec => {
             match crate::server::store_ec::read_ec_shard_needle_distributed(state, vid, nid).await {
-                Ok(Some(n)) => cookie_checked_chunk(n, cookie),
+                Ok(Some(n)) => cookie_checked_chunk(n, cookie).await,
                 Ok(None) => Err("not found".to_string()),
                 Err(e) => Err(format!("{}", e)),
             }
@@ -6710,11 +6720,16 @@ async fn read_chunk_needle(
 /// Validate a locally-read chunk's cookie against the one in its fid, then return
 /// its content bytes. The main GET paths check the cookie after a read; a chunk
 /// read must do the same so a stale/guessed id can't serve another needle's data.
-fn cookie_checked_chunk(n: Needle, cookie: Cookie) -> Result<ChunkBytes, String> {
+async fn cookie_checked_chunk(n: Needle, cookie: Cookie) -> Result<ChunkBytes, String> {
     if n.cookie != cookie {
         return Err("not found".to_string());
     }
-    decompress_chunk(n)
+    if !n.is_compressed() {
+        return decompress_chunk(n);
+    }
+    disk_io::run(None, move || decompress_chunk(n))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Return a needle's content bytes, decompressing gzip payloads the way the read
@@ -13927,6 +13942,44 @@ pub(crate) mod tests {
         let (status, _, _) = send_read(&state, Method::GET, &path, Some(range.as_bytes())).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(taken(&reads), vec![0]);
+    }
+
+    /// Reading a manifest's chunks leaves the async worker to other requests.
+    #[tokio::test]
+    async fn test_chunk_manifest_reads_do_not_block_the_worker() {
+        use crate::storage::volume::needle_read_hook;
+        use std::time::Duration;
+
+        const ID: u64 = 0x6e7a_0941;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let chunk = put_test_needle(&state, ID, b"AAAAAAAA");
+        let json = format!(
+            r#"{{"chunks":[{{"fid":"{}","offset":0,"size":8}}]}}"#,
+            &chunk[1..]
+        );
+        let path = put_manifest(&state, 0x6e7a_0942, &json);
+
+        let (reading_tx, reading_rx) = tokio::sync::oneshot::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let hook = std::sync::Mutex::new((Some(reading_tx), go_rx));
+        let _hook = needle_read_hook::register(NeedleId(ID), move |_| {
+            let mut hook = hook.lock().unwrap();
+            if let Some(reading) = hook.0.take() {
+                reading.send(()).unwrap();
+                hook.1
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("no other task ran during the chunk read");
+            }
+        });
+        let other = async {
+            reading_rx.await.unwrap();
+            go_tx.send(()).unwrap();
+        };
+        let ((status, _, body), ()) =
+            tokio::join!(send_read(&state, Method::GET, &path, None), other);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"AAAAAAAA");
     }
 
     /// Ranges served from fetched chunks read what assembly would: clamped
