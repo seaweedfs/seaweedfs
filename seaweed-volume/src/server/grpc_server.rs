@@ -10927,6 +10927,11 @@ mod tests {
             ("[jwt.signing]\n", ("a", 30, "b", 40)),
             ("", ("a", 30, "b", 40)),
             ("[jwt.signing]\nkey = [\"c\"]\n", ("a", 30, "b", 40)),
+            (
+                "[jwt.signing]\nkey = [\"c\"]\n[jwt.signing.read]\nkey = \"c\"\n",
+                ("a", 30, "b", 40),
+            ),
+            ("[jwt]\nsigning = \"c\"\n", ("a", 30, "b", 40)),
             ("[jwt.signing]\nkey = \"\"\nnot toml\n", ("a", 30, "b", 40)),
             (
                 "[jwt.signing]\nexpires_after_seconds = 20\n[jwt.signing.read]\nkey = \"c\"\n",

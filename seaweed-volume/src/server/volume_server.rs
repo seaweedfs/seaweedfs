@@ -185,6 +185,12 @@ impl VolumeServerState {
             );
             return;
         }
+        if let Some(key) = sec.invalid_settings.iter().find(|s| s.starts_with("jwt.")) {
+            tracing::error!(
+                "SIGHUP: {key} is not text, keeping the whitelist and the keys in effect"
+            );
+            return;
+        }
         let mut guard = self.guard.write().unwrap();
         if sec.invalid_settings.contains(&"guard.white_list") {
             tracing::error!(
