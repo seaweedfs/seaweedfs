@@ -3,6 +3,7 @@ package command
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -401,6 +402,22 @@ func (worker *FileCopyWorker) uploadFileAsOne(task FileCopyTask, f *os.File) err
 	}
 
 	if err := pb.WithGrpcFilerClient(false, worker.signature, worker.filerAddress, worker.options.grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
+		if task.fileMode.IsDir() {
+			// A folder that is there keeps the rest of its entry: a bucket has its settings in it.
+			err := filer_pb.MutateEntry(context.Background(), client, task.destinationUrlPath, fileName, func(entry *filer_pb.Entry) error {
+				if !entry.IsDirectory {
+					return filer_pb.ErrExistingIsFile
+				}
+				now := time.Now()
+				entry.Attributes.Mtime, entry.Attributes.MtimeNs = now.Unix(), int32(now.Nanosecond())
+				entry.Attributes.Uid, entry.Attributes.Gid = task.uid, task.gid
+				entry.Attributes.FileMode = uint32(task.fileMode)
+				return nil
+			})
+			if !errors.Is(err, filer_pb.ErrNotFound) {
+				return err
+			}
+		}
 		request := &filer_pb.CreateEntryRequest{
 			Directory: task.destinationUrlPath,
 			Entry: &filer_pb.Entry{
