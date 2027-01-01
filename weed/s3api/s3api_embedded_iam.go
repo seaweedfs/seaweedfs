@@ -97,6 +97,57 @@ func StaticUserError(cm *credential.CredentialManager, action string, values url
 	return fmt.Errorf("user %s is in the configuration of the server, and is changed there", userName)
 }
 
+// errRevokedCaller is for a request whose access key stopped working after it was authenticated.
+var errRevokedCaller = errors.New("the access key that signed the request does not work any more")
+
+// RevokedCallerError returns an error if the access key that signed an IAM request does not work
+// by s3cfg. Requests are carried out one after another: an earlier one may have disabled or
+// deleted the caller, and this one must not undo that.
+func RevokedCallerError(ctx context.Context, cm *credential.CredentialManager, s3cfg *iam_pb.S3ApiConfiguration) error {
+	caller, accessKey := callerAndKey(ctx)
+	if accessKey == "" || caller == nil || caller.IsStatic || cm != nil && cm.IsStaticIdentity(caller.Name) {
+		return nil
+	}
+	for _, ident := range s3cfg.Identities {
+		if keyWorks(ident, s3cfg.ServiceAccounts, accessKey) {
+			return nil
+		}
+	}
+	return errRevokedCaller
+}
+
+// RevokedByChangeError is RevokedCallerError for a change of the caller's own user: the access key
+// worked for the user as loaded with s3cfg, and may not for the user as stored by now.
+func RevokedByChangeError(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, loaded, stored *iam_pb.Identity) error {
+	_, accessKey := callerAndKey(ctx)
+	if accessKey == "" || !keyWorks(loaded, s3cfg.ServiceAccounts, accessKey) || keyWorks(stored, s3cfg.ServiceAccounts, accessKey) {
+		return nil
+	}
+	return errRevokedCaller
+}
+
+// callerAndKey returns the identity that signed a request and the stored access key it did so
+// with. For a session of a user, these are the user and the key it was requested with.
+func callerAndKey(ctx context.Context) (*Identity, string) {
+	caller, _ := s3_constants.IdentityFromContext(ctx).(*Identity)
+	if caller != nil && caller.sessionUser != nil {
+		return caller.sessionUser, caller.sessionKey
+	}
+	return caller, s3_constants.StoredAccessKeyIdFromContext(ctx)
+}
+
+// keyWorks reports whether an access key, of the user or of one of its service accounts, can
+// sign requests.
+func keyWorks(ident *iam_pb.Identity, accounts []*iam_pb.ServiceAccount, accessKey string) bool {
+	works := func(cred *iam_pb.Credential) bool {
+		return cred.GetAccessKey() == accessKey && cred.Status != iamAccessKeyStatusInactive
+	}
+	return !ident.Disabled && (slices.ContainsFunc(ident.Credentials, works) ||
+		slices.ContainsFunc(accounts, func(sa *iam_pb.ServiceAccount) bool {
+			return sa.ParentUser == ident.Name && !sa.Disabled && works(sa.Credential)
+		}))
+}
+
 // groupsWithMember returns the groups in s3cfg that list userName as a member. Taken before a
 // handler renames or removes the user, it names the group records that handler will change.
 func groupsWithMember(s3cfg *iam_pb.S3ApiConfiguration, userName string) []*iam_pb.Group {
@@ -131,8 +182,12 @@ func (e *EmbeddedIamApi) changeIdentity(ctx context.Context, s3cfg *iam_pb.S3Api
 	if i < 0 {
 		return handler() // it says which entity is missing
 	}
+	loaded := s3cfg.Identities[i]
 	var refused *iamError
 	err := e.credentialManager.ChangeUser(ctx, userName, func(stored *iam_pb.Identity) error {
+		if err := RevokedByChangeError(ctx, s3cfg, loaded, stored); err != nil {
+			return err
+		}
 		s3cfg.Identities[i] = stored
 		if refused = handler(); refused != nil {
 			return refused.Error
@@ -3465,6 +3520,7 @@ func (iam *IdentityAccessManagement) AuthIamManagement(f http.HandlerFunc) http.
 		// The streamHashRequestBody function in auth_signature_v4.go preserves the body
 		// after reading it, so ParseForm() will work correctly after authentication.
 		r, reqID := request_id.Ensure(r)
+		r = s3_constants.EnsureIdentityHolder(r) // for the access key
 		identity, errCode := iam.AuthSignatureOnly(r)
 		if errCode != s3err.ErrNone {
 			writeIamErrorResponse(w, r, reqID, &iamError{
@@ -3541,8 +3597,17 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		return nil, &iamError{Code: iam.ErrCodeUnmodifiableEntityException, Error: err}
 	}
 
+	s3cfg := &iam_pb.S3ApiConfiguration{}
+	if err := e.GetS3ApiConfiguration(s3cfg); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return nil, &iamError{Code: s3err.GetAPIError(s3err.ErrInternalError).Code, Error: fmt.Errorf("failed to get s3 api configuration: %v", err)}
+	}
+
+	if err := RevokedCallerError(ctx, e.credentialManager, s3cfg); err != nil {
+		return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+	}
+
 	// OIDC provider actions don't operate on S3ApiConfiguration; dispatch
-	// before the unrelated config load + reload churn.
+	// before the unrelated reload churn.
 	if response, iamErr, ok := e.dispatchOIDCProviderAction(ctx, values); ok {
 		if iamErr != nil {
 			return nil, iamErr
@@ -3558,11 +3623,6 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		}
 		response.SetRequestId(reqID)
 		return response, nil
-	}
-
-	s3cfg := &iam_pb.S3ApiConfiguration{}
-	if err := e.GetS3ApiConfiguration(s3cfg); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-		return nil, &iamError{Code: s3err.GetAPIError(s3err.ErrInternalError).Code, Error: fmt.Errorf("failed to get s3 api configuration: %v", err)}
 	}
 
 	if KeyOwnerChanged(s3cfg, action, values) {
@@ -3675,25 +3735,12 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 			changed = false
 		}
 	case "CreateAccessKey":
-		userName := values.Get("UserName")
-		resp, iamErr := e.CreateAccessKey(s3cfg, values)
-		if iamErr != nil {
+		if iamErr := changeUser(values.Get("UserName"), func() (iamErr *iamError) {
+			response, iamErr = e.CreateAccessKey(s3cfg, values)
+			return iamErr
+		}); iamErr != nil {
 			glog.Errorf("CreateAccessKey: %+v", iamErr.Error)
 			return nil, iamErr
-		}
-		response = resp
-		// Targeted write: credentialManager.CreateAccessKey adds the key to the one identity
-		// and propagates that identity alone.
-		if e.canPersistIdentity(skipPersist, userName) {
-			cred := &iam_pb.Credential{
-				AccessKey: *resp.CreateAccessKeyResult.AccessKey.AccessKeyId,
-				SecretKey: *resp.CreateAccessKeyResult.AccessKey.SecretAccessKey,
-				Status:    iamAccessKeyStatusActive,
-			}
-			if err := e.credentialManager.CreateAccessKey(ctx, userName, cred); err != nil {
-				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
-			}
-			changed = false
 		}
 	case "DeleteAccessKey":
 		userName, accessKeyId := values.Get("UserName"), values.Get("AccessKeyId")

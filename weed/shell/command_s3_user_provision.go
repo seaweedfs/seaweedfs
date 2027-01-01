@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -152,8 +153,10 @@ func (c *commandS3UserProvision) Do(args []string, commandEnv *CommandEnv, write
 					return nil
 				}
 			}
-			existingIdentity.PolicyNames = append(existingIdentity.PolicyNames, policyName)
-			_, err = client.UpdateUser(ctx, &iam_pb.UpdateUserRequest{Username: *name, Identity: existingIdentity})
+			err = credential.ChangeUserOfFiler(ctx, client, *name, func(stored *iam_pb.Identity) error {
+				stored.PolicyNames = addUniqueToSlice(stored.PolicyNames, []string{policyName})
+				return nil
+			})
 			if err != nil {
 				rollbackPolicy()
 				return fmt.Errorf("attach policy to existing user: %w", err)

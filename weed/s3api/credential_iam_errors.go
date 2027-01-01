@@ -5,6 +5,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
 // CredentialErrToIamErrCode maps a credential store error to the appropriate
@@ -26,6 +27,8 @@ func CredentialErrToIamErrCode(err error) string {
 		return iam.ErrCodeNoSuchEntityException
 	case errors.Is(err, credential.ErrInvalidName):
 		return "ValidationError"
+	case errors.Is(err, errRevokedCaller):
+		return iamAuthErrorCode(s3err.ErrInvalidAccessKeyID)
 	default:
 		return iam.ErrCodeServiceFailureException
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // IamGrpcServer implements the IAM gRPC service on the filer.
@@ -228,6 +229,31 @@ func (s *IamGrpcServer) GetUser(ctx context.Context, req *iam_pb.GetUserRequest)
 	}, nil
 }
 
+// updateUserIfStored updates a user that is stored as the request says.
+func (s *IamGrpcServer) updateUserIfStored(ctx context.Context, req *iam_pb.UpdateUserRequest) (*iam_pb.UpdateUserResponse, error) {
+	if req.Identity.Name != req.Username {
+		return nil, status.Errorf(codes.InvalidArgument, "user %s cannot be renamed by a conditional update", req.Username)
+	}
+	err := s.credentialManager.ChangeUser(ctx, req.Username, func(stored *iam_pb.Identity) error {
+		if !proto.Equal(stored, req.Stored) {
+			return status.Errorf(codes.Aborted, "user %s was changed meanwhile", req.Username)
+		}
+		proto.Reset(stored)
+		proto.Merge(stored, req.Identity)
+		return nil
+	})
+	switch {
+	case err == nil:
+		return &iam_pb.UpdateUserResponse{}, nil
+	case status.Code(err) == codes.Aborted:
+		return nil, err
+	case errors.Is(err, credential.ErrUserNotFound):
+		return nil, status.Errorf(codes.NotFound, "user %s not found", req.Username)
+	}
+	glog.Errorf("Failed to update user %s: %v", req.Username, err)
+	return nil, status.Errorf(codes.Internal, "failed to update user: %v", err)
+}
+
 func (s *IamGrpcServer) UpdateUser(ctx context.Context, req *iam_pb.UpdateUserRequest) (*iam_pb.UpdateUserResponse, error) {
 	if err := s.checkAdminAuth(ctx); err != nil {
 		return nil, err
@@ -239,6 +265,9 @@ func (s *IamGrpcServer) UpdateUser(ctx context.Context, req *iam_pb.UpdateUserRe
 
 	if s.credentialManager == nil {
 		return nil, status.Errorf(codes.FailedPrecondition, "credential manager is not configured")
+	}
+	if req.Stored != nil {
+		return s.updateUserIfStored(ctx, req)
 	}
 
 	err := s.credentialManager.UpdateUser(ctx, req.Username, req.Identity)

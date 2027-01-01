@@ -1361,8 +1361,12 @@ func changeIdentity(ctx context.Context, cm *credential.CredentialManager, s3cfg
 	if i < 0 {
 		return handler() // it says which entity is missing
 	}
+	loaded := s3cfg.Identities[i]
 	var refused *IamError
 	err := cm.ChangeUser(ctx, userName, func(stored *iam_pb.Identity) error {
+		if err := s3api.RevokedByChangeError(ctx, s3cfg, loaded, stored); err != nil {
+			return err
+		}
 		s3cfg.Identities[i] = stored
 		if refused = handler(); refused != nil {
 			return refused.Error
@@ -1620,6 +1624,12 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if iama.iam != nil {
+		if err := s3api.RevokedCallerError(r.Context(), iama.iam.GetCredentialManager(), s3cfg); err != nil {
+			writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
+			return
+		}
+	}
 	if s3api.KeyOwnerChanged(s3cfg, r.Form.Get("Action"), values) {
 		writeIamErrorResponse(w, r, reqID, &IamError{Code: iam.ErrCodeConcurrentModificationException, Error: errors.New("the user was renamed meanwhile, try again")})
 		return
@@ -1756,6 +1766,16 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		}
 	case "CreateAccessKey":
 		iama.handleImplicitUsername(r, values)
+		if findIdentityByName(s3cfg, values.Get("UserName")) != nil {
+			if err := changeUser(func() (err *IamError) {
+				response, err = iama.CreateAccessKey(s3cfg, values)
+				return err
+			}); err != nil {
+				writeIamErrorResponse(w, r, reqID, err)
+				return
+			}
+			break
+		}
 		userName := values.Get("UserName")
 		resp, err := iama.CreateAccessKey(s3cfg, values)
 		if err != nil {
