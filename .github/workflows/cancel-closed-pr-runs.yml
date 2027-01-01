@@ -32,19 +32,23 @@ jobs:
               -H "Accept: application/vnd.github+json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1" "${@:2}"
           }
           # pages <path with a query> <jq filter> <jq filter that counts the items>
+          # Fails if any page fails: with a partial list of PRs, the runs of the
+          # missing ones would be cancelled. set -e does not apply inside $(...).
           pages() {
-            local page body
+            local page body count
             for ((page = 1; ; page++)); do
-              body=$(api "$1&per_page=100&page=$page")
-              jq -r "$2" <<<"$body"
-              [ "$(jq "$3" <<<"$body")" -eq 100 ] || break
+              body=$(api "$1&per_page=100&page=$page") || return 1
+              jq -r "$2" <<<"$body" || return 1
+              count=$(jq "$3" <<<"$body") || return 1
+              [ -n "$count" ] || return 1
+              [ "$count" -eq 100 ] || return 0
             done
           }
           # List the runs before the PRs, so a PR opened in between keeps its runs.
           runs=$(for status in queued in_progress waiting pending requested; do
             pages "actions/runs?event=pull_request&status=$status" \
               '.workflow_runs[] | select(.head_repository) | "\(.id) \(.head_repository.owner.login):\(.head_branch)"' \
-              '.workflow_runs | length'
+              '.workflow_runs | length' || exit 1
           done)
           open=$(pages "pulls?state=open" '.[].head.label' 'length')
           [ -n "$open" ] || { echo "no open PR found, which is unlikely: cancelling nothing"; exit 1; }
