@@ -3,6 +3,7 @@
 package mount
 
 import (
+	"math/rand/v2"
 	"slices"
 	"syscall"
 	"testing"
@@ -120,8 +121,64 @@ func TestHeldLockKeys(t *testing.T) {
 	keys.release(fcntl, "s3.fuse.lock:/d/f", fcntl.everyLock(0))
 	keys.dropEmpty(fcntl, "s3.fuse.lock:/d/f")
 	keys.dropAll(flock)
-	if len(keys.m) != 0 {
-		t.Fatalf("%v is kept of holders without a lock", keys.m)
+	if len(keys.m) != 0 || len(keys.sharers) != 0 {
+		t.Fatalf("%v and %v are kept of holders without a lock", keys.m, keys.sharers)
+	}
+}
+
+// What one owner number has locked through several files is found by key, whatever
+// was added and dropped before.
+func TestHeldLockKeysOfOtherFiles(t *testing.T) {
+	var keys heldLockKeys
+	names := []string{"s3.fuse.lock:/a", "s3.fuse.lock:/b", "s3.fuse.lock:/c"}
+	random := rand.New(rand.NewPCG(1, 2))
+	anyHolder := func() lockHolder {
+		return lockHolder{inode: random.Uint64N(4), owner: random.Uint64N(2), flock: random.IntN(2) == 0}
+	}
+	found := 0
+	for step := range 5000 {
+		holder, key := anyHolder(), names[random.IntN(len(names))]
+		switch random.IntN(6) {
+		case 0, 1, 2:
+			lk := holder.everyLock(0)
+			lk.Type, lk.Pid = posixlock.Read, uint32(holder.inode)
+			keys.add(holder, key, random.Uint64N(3), lk)
+		case 3:
+			keys.release(holder, key, holder.everyLock(0))
+			keys.dropEmpty(holder, key)
+		case 4:
+			keys.dropAll(holder)
+		case 5:
+			keys.adopt(holder)
+		}
+		holder = anyHolder()
+		var want []uint32
+		for other, held := range keys.m {
+			if set := held.keys[key]; set != nil && other != holder && other.on(key) == holder.on(key) && held.fh != 0 {
+				for _, lk := range set.Locks() {
+					want = append(want, lk.Pid)
+				}
+			}
+		}
+		var got []uint32
+		for _, lk := range keys.ofOthers(holder, key) {
+			got = append(got, lk.Pid)
+		}
+		slices.Sort(want)
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Fatalf("step %d: locks of files %v on %s beside %+v, want %v", step, got, key, holder, want)
+		}
+		found += len(got)
+	}
+	if found == 0 {
+		t.Fatal("no number had locks through two files")
+	}
+	for holder := range keys.m {
+		keys.dropAll(holder)
+	}
+	if len(keys.sharers) != 0 {
+		t.Fatalf("%v is kept of holders without a lock", keys.sharers)
 	}
 }
 

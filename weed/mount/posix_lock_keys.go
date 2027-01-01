@@ -30,6 +30,18 @@ func (holder lockHolder) everyLock(sid uint64) posixlock.Range {
 type heldLockKeys struct {
 	mu sync.Mutex
 	m  map[lockHolder]heldKeys
+	// sharers has the holders in m with each key, by the number the filer knows them by.
+	sharers map[numberOnKey][]lockHolder
+}
+
+type numberOnKey struct {
+	key   string
+	owner uint64
+	flock bool
+}
+
+func (holder lockHolder) on(key string) numberOnKey {
+	return numberOnKey{key: key, owner: holder.owner, flock: holder.flock}
 }
 
 // heldKeys are the keys of one holder with its locks there, and the handle of the
@@ -43,23 +55,47 @@ type heldKeys struct {
 func (h *heldLockKeys) add(holder lockHolder, key string, fh uint64, granted ...posixlock.Range) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.grant(holder, key, granted)
+	if fh != 0 {
+		held := h.m[holder]
+		held.fh = fh
+		h.m[holder] = held
+	}
+}
+
+func (h *heldLockKeys) grant(holder lockHolder, key string, granted []posixlock.Range) {
 	held := h.m[holder]
 	if held.keys == nil {
 		held.keys = make(map[string]*posixlock.Set)
+		if h.m == nil {
+			h.m, h.sharers = make(map[lockHolder]heldKeys), make(map[numberOnKey][]lockHolder)
+		}
+		h.m[holder] = held
 	}
-	if held.keys[key] == nil {
-		held.keys[key] = &posixlock.Set{}
+	set := held.keys[key]
+	if set == nil {
+		set = &posixlock.Set{}
+		held.keys[key] = set
+		h.sharers[holder.on(key)] = append(h.sharers[holder.on(key)], holder)
 	}
 	for _, lk := range granted {
-		held.keys[key].Grant(lk)
+		set.Grant(lk)
 	}
-	if fh != 0 {
-		held.fh = fh
+}
+
+// forget drops key for holder, and holder with its last key.
+func (h *heldLockKeys) forget(holder lockHolder, key string) {
+	held := h.m[holder]
+	delete(held.keys, key)
+	if len(held.keys) == 0 {
+		delete(h.m, holder)
 	}
-	if h.m == nil {
-		h.m = make(map[lockHolder]heldKeys)
+	sharers := slices.DeleteFunc(h.sharers[holder.on(key)], func(other lockHolder) bool { return other == holder })
+	if len(sharers) == 0 {
+		delete(h.sharers, holder.on(key))
+		return
 	}
-	h.m[holder] = held
+	h.sharers[holder.on(key)] = sharers
 }
 
 // adopt gives holder the flocks of its number that have no file, with inode 0: a
@@ -73,20 +109,10 @@ func (h *heldLockKeys) adopt(holder lockHolder) {
 	if !ok || !holder.flock || holder == nameless {
 		return
 	}
-	held := h.m[holder]
-	if held.keys == nil {
-		held.keys = make(map[string]*posixlock.Set)
-	}
 	for key, set := range found.keys {
-		if held.keys[key] == nil {
-			held.keys[key] = &posixlock.Set{}
-		}
-		for _, lk := range set.Locks() {
-			held.keys[key].Grant(lk)
-		}
+		h.grant(holder, key, set.Locks())
+		h.forget(nameless, key)
 	}
-	h.m[holder] = held
-	delete(h.m, nameless)
 }
 
 func (h *heldLockKeys) of(holder lockHolder) []string {
@@ -146,9 +172,9 @@ func (h *heldLockKeys) release(holder lockHolder, key string, lk posixlock.Range
 
 // ofOthers lists the locks that the number of holder has on key through other files.
 func (h *heldLockKeys) ofOthers(holder lockHolder, key string) (locks []posixlock.Range) {
-	for other, held := range h.m {
-		if set := held.keys[key]; set != nil && other != holder && other.owner == holder.owner && other.flock == holder.flock && held.fh != 0 {
-			locks = append(locks, set.Locks()...)
+	for _, other := range h.sharers[holder.on(key)] {
+		if held := h.m[other]; other != holder && held.fh != 0 {
+			locks = append(locks, held.keys[key].Locks()...)
 		}
 	}
 	return locks
@@ -223,13 +249,8 @@ func (h *heldLockKeys) leftover(holder lockHolder, key string, sid uint64) []pos
 func (h *heldLockKeys) dropEmpty(holder lockHolder, key string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	held := h.m[holder]
-	if set := held.keys[key]; set == nil || !set.Empty() {
-		return
-	}
-	delete(held.keys, key)
-	if len(held.keys) == 0 {
-		delete(h.m, holder)
+	if set := h.m[holder].keys[key]; set != nil && set.Empty() {
+		h.forget(holder, key)
 	}
 }
 
@@ -243,7 +264,9 @@ func (h *heldLockKeys) openFile(holder lockHolder) uint64 {
 func (h *heldLockKeys) dropAll(holder lockHolder) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	delete(h.m, holder)
+	for key := range h.m[holder].keys {
+		h.forget(holder, key)
+	}
 }
 
 // keyOfHolder is a key and one who has locks on it.
