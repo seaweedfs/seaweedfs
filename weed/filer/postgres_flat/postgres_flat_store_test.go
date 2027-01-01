@@ -29,6 +29,7 @@ func TestStoreConformance(t *testing.T) {
 	store := newTestStore(t, store_test.NewPostgresTestDatabase(t))
 	defer abstract_sql.SetScanPageSizeForTest(abstract_sql.SetScanPageSizeForTest(3))
 	store_test.TestFilerStoreConformance(t, store)
+	store_test.TestLockedRead(t, store)
 }
 
 func TestRowsAreKeyedByObjectKey(t *testing.T) {

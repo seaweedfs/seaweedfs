@@ -57,6 +57,7 @@ func (store *PostgresFlatStore) initialize(createTable, upsertQuery string, enab
 		UpsertQueryTemplate:    upsertQuery,
 	}}
 	store.SqlGenerator = gen
+	store.LocksReads = true
 	store.KvSqlGenerator = &postgres.SqlGenPostgres{
 		CreateTableSqlTemplate: postgres.DefaultCreateTableQuery,
 		UpsertQueryTemplate:    postgres.DefaultUpsertQuery,

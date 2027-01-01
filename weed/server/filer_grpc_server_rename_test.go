@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"slices"
 	"sort"
@@ -197,7 +198,9 @@ func (s *renameTestStore) FindEntry(ctx context.Context, p util.FullPath) (*file
 	if !found {
 		return nil, filer_pb.ErrNotFound
 	}
-	return entry.ShallowClone(), nil
+	entry = entry.ShallowClone()
+	entry.Extended = maps.Clone(entry.Extended) // the filer writes to it
+	return entry, nil
 }
 
 func (s *renameTestStore) DeleteEntry(ctx context.Context, p util.FullPath) error {

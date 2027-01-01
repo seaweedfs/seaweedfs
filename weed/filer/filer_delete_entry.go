@@ -250,6 +250,14 @@ func (f *Filer) DeleteMultipartUpload(ctx context.Context, p util.FullPath, name
 	}, err
 }
 
+type knownEntryKey struct{}
+
+// WithKnownEntry has a delete go by entry, which its caller has just read, and not
+// read it again.
+func WithKnownEntry(ctx context.Context, entry *Entry) context.Context {
+	return context.WithValue(ctx, knownEntryKey{}, entry)
+}
+
 func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isRecursive, ignoreRecursiveError, shouldDeleteChunks, isFromOtherCluster bool, signatures []int32, notModifiedAfter time.Time, children *multipartRemoval) (err error) {
 	if p == "/" {
 		return nil
@@ -257,9 +265,11 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 
 	ctx = f.syncWriteContext(ctx, p)
 
-	entry, findErr := f.FindEntryForOverwrite(ctx, p)
-	if findErr != nil {
-		return findErr
+	entry, known := ctx.Value(knownEntryKey{}).(*Entry)
+	if !known {
+		if entry, err = f.FindEntryForOverwrite(ctx, p); err != nil {
+			return err
+		}
 	}
 	ctx, entry, release, err := f.Store.(*FilerStoreWrapper).holdLinkOfName(ctx, p, entry)
 	if err != nil {
