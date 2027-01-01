@@ -537,6 +537,25 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 		}
 	}
 
+	// It is bound to the table or view it was vended for as well, whose location
+	// can go to another one after a drop.
+	if sessionInfo.IdentityProvider == icebergVendedCredentialsProvider && sessionInfo.BoundResource != "" {
+		errCode := s3err.ErrAccessDenied
+		if iam.vendedRecordLive != nil {
+			errCode = iam.vendedRecordLive(ctx, sessionInfo.BoundResource)
+		}
+		if errCode != s3err.ErrNone {
+			glog.V(2).Infof("vended STS session %s: refused for the record %s", sessionInfo.SessionId, sessionInfo.BoundResource)
+			// Spark's DROP TABLE ... PURGE looks for the metadata file after
+			// the drop, and only a miss tells it that the files are gone.
+			if _, object := s3_constants.GetBucketAndObject(r); errCode == s3err.ErrAccessDenied && object != "" &&
+				(r.Method == http.MethodGet || r.Method == http.MethodHead) {
+				errCode = s3err.ErrNoSuchKey
+			}
+			return nil, nil, errCode
+		}
+	}
+
 	// A federation token, or a session a user assumed for itself, has the user
 	// where others have a role. It has the rights the user has now, and ends
 	// with the user or the key it was requested with.

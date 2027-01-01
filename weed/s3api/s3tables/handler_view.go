@@ -167,6 +167,8 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 			return fmt.Errorf("view %s already exists", viewName)
 		}
 		h.writeJSON(w, http.StatusOK, &CreateViewResponse{
+			CreatedAt: existingMetadata.CreatedAt,
+
 			ViewARN:          viewARN,
 			VersionToken:     existingMetadata.VersionToken,
 			MetadataLocation: existingMetadata.MetadataLocation,
@@ -255,6 +257,8 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 
 	viewARN := h.generateViewARN(metadata.OwnerAccountID, bucketName, namespaceName+"/"+viewName)
 	h.writeJSON(w, http.StatusOK, &CreateViewResponse{
+		CreatedAt: metadata.CreatedAt,
+
 		ViewARN:          viewARN,
 		VersionToken:     versionToken,
 		MetadataLocation: metadata.MetadataLocation,
