@@ -443,7 +443,7 @@ func (h *Host) rebuildRetainedBase() bool {
 func (h *Host) StoreStopped() string {
 	s, ok := h.getReplication().(interface {
 		LocalStoreStopped() error
-		AnotherCanTakeOver() bool
+		AnotherCanTakeOver(replicas int) bool
 	})
 	if !ok {
 		return ""
@@ -453,7 +453,7 @@ func (h *Host) StoreStopped() string {
 		return ""
 	}
 	if !h.steppedDown.Load() {
-		if !h.supporting.Load() && !s.AnotherCanTakeOver() {
+		if !h.supporting.Load() && !s.AnotherCanTakeOver(int(h.replicaCount.Load())) {
 			return ""
 		}
 		if h.steppedDown.CompareAndSwap(false, true) {

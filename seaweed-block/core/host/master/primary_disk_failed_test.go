@@ -4,6 +4,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/seaweedfs/seaweed-block/core/adapter"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 )
 
@@ -129,5 +130,17 @@ func TestAReplicaWithAFailedDiskDoesNotMoveThePrimary(t *testing.T) {
 				t.Errorf("a round fenced at epoch %d; want none", e)
 			}
 		})
+	}
+}
+
+// An assignment counts the replicas that are no peers yet: blockmaster needs
+// them too when it replaces the primary.
+func TestAssignmentFactCountsTheReplicasWithoutAnAddress(t *testing.T) {
+	h := newTestMaster(t, t.TempDir())
+	defer closeTestMaster(t, h)
+	seedRF3Placement(t, h)
+	f := newServices(h).assignmentFact(adapter.AssignmentInfo{VolumeID: "vol-rf3", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1})
+	if f.GetReplicaCount() != 3 || len(f.GetPeers()) != 0 {
+		t.Fatalf("replica_count %d with %d peers; want 3 with none, before any heartbeat", f.GetReplicaCount(), len(f.GetPeers()))
 	}
 }

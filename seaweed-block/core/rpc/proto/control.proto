@@ -395,6 +395,9 @@ message AssignmentFact {
     // only at level 1; absent (an older master, or no assignment yet) means
     // level 0.
     uint32 format_level = 19;
+    // How many replicas the volume has, the primary included. peers leaves out
+    // one that has no address yet. 0: an older master.
+    uint32 replica_count = 20;
 }
 
 // PrimaryKind is how a line made its primary the primary.

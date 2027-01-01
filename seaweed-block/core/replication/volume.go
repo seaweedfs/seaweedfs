@@ -1769,12 +1769,14 @@ func (v *ReplicationVolume) LocalStoreStopped() error {
 
 // AnotherCanTakeOver reports whether so many peers are up to date that
 // blockmaster, which asks the peers alone, finds every acknowledged write on one
-// of them (its unknownFrontierSurvivorsNeeded). It is false where no peer has to
-// acknowledge a write: a volume's only copy, and best-effort.
-func (v *ReplicationVolume) AnotherCanTakeOver() bool {
+// of them (its unknownFrontierSurvivorsNeeded). It counts all replicas of the
+// volume, so also one that is no peer yet because it has no address. It is false
+// where no peer has to acknowledge a write: a volume's only copy, and
+// best-effort.
+func (v *ReplicationVolume) AnotherCanTakeOver(replicas int) bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	n, acks := len(v.peers), 0
+	n, acks := max(len(v.peers), replicas-1), 0
 	switch v.durabilityMode {
 	case DurabilitySyncAll:
 		acks = n

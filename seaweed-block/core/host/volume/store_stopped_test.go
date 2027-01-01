@@ -25,7 +25,9 @@ type storeOfReplication struct {
 }
 
 func (r storeOfReplication) LocalStoreStopped() error { return r.volume.LocalStoreStopped() }
-func (r storeOfReplication) AnotherCanTakeOver() bool { return r.takeOver.Load() }
+func (r storeOfReplication) AnotherCanTakeOver(replicas int) bool {
+	return r.takeOver.Load() && replicas == 2
+}
 
 // hostOverAStore is a host whose replica rB is healthy at epoch 2, over a real store.
 func hostOverAStore(t *testing.T) (*Host, *storage.WALStore, *durable.StorageBackend, *atomic.Bool) {
@@ -84,6 +86,7 @@ func TestAPrimaryWhoseDiskFailedStepsDown(t *testing.T) {
 			h.SetProbeRoleSource(status.ProbeRoles)
 			takeOver.Store(c.steps)
 			fact := selfFact(2)
+			fact.ReplicaCount = 2
 			fact.Peers = []*control.ReplicaDescriptor{{ReplicaId: "rC", Epoch: 2, EndpointVersion: 1, DataAddr: "127.0.0.1:3", CtrlAddr: "127.0.0.1:4"}}
 			h.applyFixtureFact(fact)
 			if err := write(b); err != nil {

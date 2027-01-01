@@ -1331,6 +1331,7 @@ func (s *services) assignmentFact(info adapter.AssignmentInfo) *control.Assignme
 	// durable authority facts preserved across master restart.
 	fact.Peers = s.collectPeers(info.VolumeID, info)
 	fact.PeerSetGeneration = (info.Epoch << 32) | info.EndpointVersion
+	fact.ReplicaCount = uint32(len(s.host.replicaSlotsFor(info.VolumeID)))
 	if s.host.attest != nil {
 		waiting, initial := s.host.attest.awaited(info.VolumeID, s.host.replicaSlotsFor(info.VolumeID))
 		fact.ReplicaStoresAwaited, fact.ReplicaStoresInitial = uint32(waiting), uint32(initial)
