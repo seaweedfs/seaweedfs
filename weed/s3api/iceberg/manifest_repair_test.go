@@ -767,23 +767,31 @@ func TestRepairWaitingForASlotEndsWithTheRequest(t *testing.T) {
 
 func TestRepairStopsWhenTheListIsReplaced(t *testing.T) {
 	dir := relTableLocation + "/metadata/"
-	store := &sharedManifestStore{fakeManifestStore: newFakeManifestStore()}
-	store.files[dir+"m.avro"] = loadFixture(t, "clickhouse_rel", relManifestName)
-	store.files[dir+"list.avro"] = manifestListNaming(t, dir+"m.avro")
-	other := manifestListNaming(t, dir+"other.avro")
-	store.onLoad = func() {
-		if len(store.loads) == 1 {
-			store.files[dir+"list.avro"] = other
-		}
-	}
-	repair := newManifestRepair(store, relTableLocation)
-	if location, changed, err := repair.repairManifestList(context.Background(), dir+"list.avro"); err == nil || changed || location != dir+"list.avro" {
-		t.Errorf("repairManifestList = %s, %v, %v", location, changed, err)
-	}
-	repair.keep()
-	repair.discard(context.Background())
-	if len(store.saved) != 0 {
-		t.Errorf("%d files are left", len(store.saved))
+	for name, manifest := range map[string]string{
+		"by one with another manifest":      dir + "other.avro",
+		"by one with some of its manifests": dir + "m.avro",
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &sharedManifestStore{fakeManifestStore: newFakeManifestStore()}
+			store.files[dir+"m.avro"] = loadFixture(t, "clickhouse_rel", relManifestName)
+			store.files[dir+"m2.avro"] = store.files[dir+"m.avro"]
+			store.files[dir+"list.avro"] = manifestListNaming(t, dir+"m.avro", dir+"m2.avro")
+			replacement := manifestListNaming(t, manifest)
+			store.onLoad = func() {
+				if len(store.loads) == 1 {
+					store.files[dir+"list.avro"] = replacement
+				}
+			}
+			repair := newManifestRepair(store, relTableLocation)
+			if location, changed, err := repair.repairManifestList(context.Background(), dir+"list.avro"); err == nil || changed || location != dir+"list.avro" {
+				t.Errorf("repairManifestList = %s, %v, %v", location, changed, err)
+			}
+			repair.keep()
+			repair.discard(context.Background())
+			if len(store.saved) != 0 {
+				t.Errorf("%d files are left", len(store.saved))
+			}
+		})
 	}
 }
 

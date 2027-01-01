@@ -3,6 +3,7 @@ package iceberg
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -490,7 +491,9 @@ func (m *manifestRepair) repairManifestList(ctx context.Context, listLocation st
 
 	compliant := false
 	var unrepaired []manifestUse
+	var digest [sha256.Size]byte
 	err := m.withFile(ctx, absListLocation, func(_ context.Context, raw []byte, _ map[string][]byte) (err error) {
+		digest = sha256.Sum256(raw)
 		if compliant = absListLocation == listLocation && hasFieldIDAnnotations(raw); !compliant {
 			unrepaired, err = m.unrepairedManifests(raw)
 		}
@@ -515,7 +518,9 @@ func (m *manifestRepair) repairManifestList(ctx context.Context, listLocation st
 	// Only the pointer may be relative; the file itself is fine then.
 	newLocation := absListLocation
 	err = m.withFile(ctx, absListLocation, func(ctx context.Context, raw []byte, access map[string][]byte) error {
-		var manifestErr error
+		if sha256.Sum256(raw) != digest {
+			return errors.New("replaced during its repair")
+		}
 		needed := map[string]bool{}
 		repairedList, changed, err := transcodeManifestAvro(raw, manifestListFieldIDs(), func(record map[string]any) bool {
 			manifestPath, _ := record["manifest_path"].(string)
@@ -525,14 +530,8 @@ func (m *manifestRepair) repairManifestList(ctx context.Context, listLocation st
 				record["manifest_path"] = absManifest
 			}
 			use, ok := manifestUseOfRecord(record, tableLocation)
-			if !ok || manifestErr != nil {
-				return recordChanged
-			}
-			repaired, done := m.manifests[use]
-			if manifestErr = repaired.err; !done {
-				manifestErr = errors.New("replaced during its repair")
-			}
-			if manifestErr != nil || repaired.location == "" {
+			repaired := m.manifests[use]
+			if !ok || repaired.location == "" {
 				return recordChanged
 			}
 			needed[repaired.location] = true
@@ -540,9 +539,6 @@ func (m *manifestRepair) repairManifestList(ctx context.Context, listLocation st
 			record["manifest_length"] = repaired.length
 			return true
 		}, nil)
-		if err == nil {
-			err = manifestErr
-		}
 		if err != nil || !changed {
 			return err
 		}
