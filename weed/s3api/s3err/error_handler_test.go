@@ -6,10 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
@@ -29,6 +32,23 @@ func TestWriteErrorResponseReusesRequestID(t *testing.T) {
 
 	assert.Equal(t, "req-123", rr.Header().Get(request_id.AmzRequestIDHeader))
 	assert.Equal(t, "req-123", extractRequestIDFromBody(rr.Body.String()))
+}
+
+func TestErrorResponseCutsLongNames(t *testing.T) {
+	long := strings.Repeat("\u00e9", 64<<10)
+	r := mux.SetURLVars(&http.Request{URL: &url.URL{Path: "/" + long}}, map[string]string{"bucket": long, "object": "/" + long})
+	resp := ErrorResponseFor(r, ErrAccessDenied)
+	for _, got := range []string{resp.Resource, resp.BucketName, resp.Key} {
+		assert.Less(t, len(got), 2048)
+		assert.True(t, utf8.ValidString(got))
+	}
+
+	// The longest key that S3 has, in a bucket with the longest name.
+	bucket, key := strings.Repeat("b", 63), strings.Repeat("k", 1024)
+	r = mux.SetURLVars(&http.Request{URL: &url.URL{Path: "/" + bucket + "/" + key}}, map[string]string{"bucket": bucket, "object": "/" + key})
+	resp = ErrorResponseFor(r, ErrNoSuchKey)
+	assert.Equal(t, r.URL.Path, resp.Resource)
+	assert.Equal(t, key, resp.Key)
 }
 
 func TestWriteErrorResponseDrainsRequestBodyBeforeWriting(t *testing.T) {

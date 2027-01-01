@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -16,75 +15,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
-
-// CreateSSEKMSEncryptedReaderForBucket creates an encrypted reader with bucket-specific caching
-// This method is part of S3ApiServer to access bucket configuration and caching
-func (s3a *S3ApiServer) CreateSSEKMSEncryptedReaderForBucket(r io.Reader, bucketName, keyID string, encryptionContext map[string]string, bucketKeyEnabled bool) (io.Reader, *SSEKMSKey, error) {
-	var bucketCache *BucketKMSCache
-	if bucketKeyEnabled {
-		// Use S3 Bucket Keys optimization with persistent per-bucket caching
-		var err error
-		bucketCache, err = s3a.getBucketKMSCache(bucketName)
-		if err != nil {
-			glog.V(2).Infof("Failed to get bucket KMS cache for %s, falling back to per-object key: %v", bucketName, err)
-			bucketKeyEnabled = false
-		}
-	}
-	return s3_sse.CreateSSEKMSEncryptedReaderForBucket(r, bucketName, keyID, encryptionContext, bucketKeyEnabled, bucketCache)
-}
-
-// getBucketKMSCache gets or creates the persistent KMS cache for a bucket
-func (s3a *S3ApiServer) getBucketKMSCache(bucketName string) (*BucketKMSCache, error) {
-	// Get bucket configuration
-	bucketConfig, errCode := s3a.getBucketConfig(bucketName)
-	if errCode != s3err.ErrNone {
-		if errCode == s3err.ErrNoSuchBucket {
-			return nil, fmt.Errorf("bucket %s does not exist", bucketName)
-		}
-		return nil, fmt.Errorf("failed to get bucket config: %v", errCode)
-	}
-
-	// Initialize KMS cache if it doesn't exist
-	if bucketConfig.KMSKeyCache == nil {
-		bucketConfig.KMSKeyCache = NewBucketKMSCache(bucketName, BucketKeyCacheTTL)
-		glog.V(3).Infof("Initialized new KMS cache for bucket %s", bucketName)
-	}
-
-	return bucketConfig.KMSKeyCache, nil
-}
-
-// CleanupBucketKMSCache performs cleanup of expired KMS keys for a specific bucket
-func (s3a *S3ApiServer) CleanupBucketKMSCache(bucketName string) int {
-	bucketCache, err := s3a.getBucketKMSCache(bucketName)
-	if err != nil {
-		glog.V(3).Infof("Could not get KMS cache for bucket %s: %v", bucketName, err)
-		return 0
-	}
-
-	cleaned := bucketCache.CleanupExpired()
-	if cleaned > 0 {
-		glog.V(2).Infof("Cleaned up %d expired KMS keys for bucket %s", cleaned, bucketName)
-	}
-	return cleaned
-}
-
-// CleanupAllBucketKMSCaches performs cleanup of expired KMS keys for all buckets
-func (s3a *S3ApiServer) CleanupAllBucketKMSCaches() int {
-	totalCleaned := 0
-
-	if s3a.bucketConfigCache != nil {
-		// Clean up each cached bucket's KMS cache
-		for _, bucketName := range s3a.bucketConfigCache.cache.Keys() {
-			cleaned := s3a.CleanupBucketKMSCache(bucketName)
-			totalCleaned += cleaned
-		}
-	}
-
-	if totalCleaned > 0 {
-		glog.V(2).Infof("Cleaned up %d expired KMS keys across %d bucket caches", totalCleaned, s3a.bucketConfigCache.cache.Len())
-	}
-	return totalCleaned
-}
 
 // BuildEncryptionContext creates the encryption context for S3 objects
 func BuildEncryptionContext(bucketName, objectKey string, useBucketKey bool) map[string]string {

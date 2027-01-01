@@ -324,8 +324,11 @@ func (r *ReplicaListener) acceptLoop() {
 			case <-r.stopCh:
 				return
 			default:
+				// Out of file descriptors or of memory, for example. The next call can
+				// succeed, and nobody would start this loop again.
 				log.Printf("replica: accept error: %v", err)
-				return
+				time.Sleep(time.Second)
+				continue
 			}
 		}
 		r.mu.Lock()

@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
@@ -383,7 +384,13 @@ func (s *AdminServer) readFilerFileContent(ctx context.Context, fullPath string)
 	if tooLarge {
 		return nil, fmt.Errorf("file too large to load (%d bytes)", filer.FileSize(entry))
 	}
-	return content, nil
+	return repl_util.DecryptContent(keyFiler{s}, content, entry)
+}
+
+type keyFiler struct{ s *AdminServer }
+
+func (f keyFiler) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	return f.s.WithFilerClient(fn)
 }
 
 func (s *AdminServer) readParquetRows(ctx context.Context, fullPath string, want int) (*parquetPreviewRows, error) {

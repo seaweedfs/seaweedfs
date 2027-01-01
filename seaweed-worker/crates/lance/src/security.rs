@@ -92,17 +92,6 @@ fn candidates(current_dir: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
     found
 }
 
-/// A comma-separated list such as `allowed_commonNames`, trimmed, without
-/// empties.
-fn names(list: Option<String>) -> Vec<String> {
-    list.unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
 // viper keys are case-insensitive; of two spellings, a set value wins over an
 // empty one
 fn entry<'a>(table: &'a toml::Table, key: &str) -> Option<&'a toml::Value> {
@@ -144,7 +133,11 @@ impl Security {
                 .with_context(|| format!("parsing {}", path.display()))?,
             None => toml::Table::new(),
         };
-        Ok(Self { path, table, env })
+        let security = Self { path, table, env };
+        for setting in jwt_keys::JWT_KEY_SETTINGS {
+            security.text(setting)?;
+        }
+        Ok(security)
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -177,18 +170,26 @@ impl Security {
         Ok(())
     }
 
-    fn raw(&self, key: &str) -> Option<String> {
-        let env_name = format!("WEED_{}", key.to_uppercase().replace('.', "_"));
-        // viper treats an empty variable as unset
-        if let Some(value) = (self.env)(&env_name).filter(|v| !v.is_empty()) {
-            return Some(value);
-        }
+    // viper treats an empty variable as unset
+    fn env_value(&self, key: &str) -> Option<String> {
+        (self.env)(&format!("WEED_{}", key.to_uppercase().replace('.', "_")))
+            .filter(|v| !v.is_empty())
+    }
+
+    fn file_value(&self, key: &str) -> Option<&toml::Value> {
         let mut parts = key.split('.');
         let mut value = entry(&self.table, parts.next()?)?;
         for part in parts {
             value = entry(value.as_table()?, part)?;
         }
-        match value {
+        Some(value)
+    }
+
+    fn raw(&self, key: &str) -> Option<String> {
+        if let Some(value) = self.env_value(key) {
+            return Some(value);
+        }
+        match self.file_value(key)? {
             toml::Value::String(s) => Some(s.clone()),
             toml::Value::Boolean(b) => Some(b.to_string()),
             toml::Value::Integer(i) => Some(i.to_string()),
@@ -196,16 +197,49 @@ impl Security {
         }
     }
 
+    /// `get` for a setting that turns a check on: a value that `get` would read
+    /// as unset, such as an array, is an error.
+    fn text(&self, key: &str) -> Result<Option<String>> {
+        if self.env_value(key).is_none() {
+            let parents = key.match_indices('.').map(|(i, _)| &key[..i]);
+            for parent in parents {
+                if self.file_value(parent).is_some_and(|v| !v.is_table()) {
+                    bail!("{parent} in {FILE_NAME} has to be a table");
+                }
+            }
+            if self.file_value(key).is_some() && self.raw(key).is_none() {
+                bail!("{key} in {FILE_NAME} has to be text");
+            }
+        }
+        Ok(self.get(key))
+    }
+
+    /// The entries of a list such as `allowed_commonNames`, comma separated text
+    /// or an array of it, trimmed, without empties.
+    fn list(&self, key: &str) -> Result<Vec<String>> {
+        let array = self.file_value(key).and_then(|v| v.as_array());
+        let text = match array.filter(|_| self.env_value(key).is_none()) {
+            Some(array) => array
+                .iter()
+                .map(|v| v.as_str())
+                .collect::<Option<Vec<_>>>()
+                .with_context(|| format!("{key} in {FILE_NAME} has an entry that is not text"))?
+                .join(","),
+            None => self.text(key)?.unwrap_or_default(),
+        };
+        Ok(text
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
     /// A dotted key such as `fips.mode` as the file alone sets it, without
     /// the environment: a string as written, any other value as its TOML
     /// text, so a caller can refuse it; empty counts as unset.
     pub fn file_setting(&self, key: &str) -> Option<String> {
-        let mut parts = key.split('.');
-        let mut value = entry(&self.table, parts.next()?)?;
-        for part in parts {
-            value = entry(value.as_table()?, part)?;
-        }
-        match value {
+        match self.file_value(key)? {
             toml::Value::String(s) => Some(s.clone()).filter(|s| !s.is_empty()),
             other => Some(other.to_string()),
         }
@@ -269,22 +303,31 @@ impl Security {
         } else {
             format!("{}_", target.trim_start_matches("grpc."))
         };
-        let first = |suffix: &str| {
+        let keys = |suffix: &str| {
             [
                 format!("{component}.{prefix}{suffix}"),
                 format!("{component}.{suffix}"),
                 format!("grpc.{suffix}"),
             ]
-            .iter()
-            .find_map(|key| self.get(key))
         };
+        let mut allowed_server_names = Vec::new();
+        for key in keys("allowed_server_commonNames") {
+            if allowed_server_names.is_empty() {
+                allowed_server_names = self.list(&key)?;
+            }
+        }
+        let mut allowed_server_wildcard_domain = None;
+        for key in keys("allowed_server_wildcard_domain") {
+            if allowed_server_wildcard_domain.is_none() {
+                allowed_server_wildcard_domain = self.text(&key)?;
+            }
+        }
         Ok(Some(GrpcTls {
             ca_path: ca,
             cert_path: cert,
             key_path: key,
-            allowed_server_names: names(first("allowed_server_commonNames")),
-            allowed_server_wildcard_domain: first("allowed_server_wildcard_domain")
-                .unwrap_or_default(),
+            allowed_server_names,
+            allowed_server_wildcard_domain: allowed_server_wildcard_domain.unwrap_or_default(),
         }))
     }
 
@@ -295,10 +338,11 @@ impl Security {
     /// [`crate::tls::ServerTls`], which keeps re-reading them.
     pub fn grpc_server_tls(&self, component: &str) -> Result<Option<GrpcServerTls>> {
         let allowed = format!("{component}.allowed_commonNames");
+        let allowed_common_names = self.list(&allowed)?;
         let Some((cert_path, key_path)) =
             self.pair(&format!("{component}.cert"), &format!("{component}.key"))?
         else {
-            if self.get(&allowed).is_some() {
+            if !allowed_common_names.is_empty() {
                 bail!("{allowed} is set but {component}.cert and {component}.key are not");
             }
             return Ok(None);
@@ -310,8 +354,10 @@ impl Security {
             cert_path,
             key_path,
             ca_path,
-            allowed_common_names: names(self.get(&allowed)),
-            allowed_wildcard_domain: self.get("grpc.allowed_wildcard_domain").unwrap_or_default(),
+            allowed_common_names,
+            allowed_wildcard_domain: self
+                .text("grpc.allowed_wildcard_domain")?
+                .unwrap_or_default(),
         }))
     }
 }
@@ -419,6 +465,74 @@ mod tests {
             check_signing_key_flag(FipsMode::Off, "--filer-signing-key", Some("short")).is_ok()
         );
         assert!(check_signing_key_flag(FipsMode::Strict, "--filer-signing-key", None).is_ok());
+    }
+
+    #[test]
+    fn a_signing_key_that_is_not_text_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |content: &str, env: Option<&'static str>| {
+            let path = dir.path().join(FILE_NAME);
+            std::fs::write(&path, content).unwrap();
+            Security::from_file(
+                Some(path),
+                Box::new(move |name| env.filter(|e| *e == name).map(|_| "secret".to_string())),
+            )
+        };
+        for (content, names) in [
+            (
+                "[jwt.filer_signing]\nkey = [\"secret\"]\n",
+                "jwt.filer_signing.key",
+            ),
+            (
+                "[jwt.signing.read]\nkey = {a = \"secret\"}\n",
+                "jwt.signing.read.key",
+            ),
+            ("[jwt]\nfiler_signing = \"secret\"\n", "jwt.filer_signing"),
+        ] {
+            let err = load(content, None).unwrap_err().to_string();
+            assert!(err.starts_with(names) && !err.contains("secret"), "{err}");
+        }
+        let array = "[jwt.filer_signing]\nkey = [\"other\"]\n";
+        let security = load(array, Some("WEED_JWT_FILER_SIGNING_KEY")).unwrap();
+        assert_eq!(
+            security.get("jwt.filer_signing.key").as_deref(),
+            Some("secret")
+        );
+    }
+
+    #[test]
+    fn allowed_names_can_be_an_array() {
+        let (_dir, ca, cert, key, _) = files();
+        let tls = |allow: &str| {
+            let security = security(
+                &format!(
+                    "[grpc]\nca = {ca:?}\n[grpc.vector]\ncert = {cert:?}\nkey = {key:?}\n{allow}\n"
+                ),
+                &[],
+            );
+            security.grpc_server_tls("grpc.vector").and_then(|server| {
+                let client = security.grpc_client_tls("grpc.vector", "grpc.filer")?;
+                Ok((server.unwrap(), client.unwrap()))
+            })
+        };
+        let (server, _) = tls(r#"allowed_commonNames = ["admin", " filer, s3"]"#).unwrap();
+        assert_eq!(server.allowed_common_names, ["admin", "filer", "s3"]);
+        for name in [
+            "filer_allowed_server_commonNames",
+            "allowed_server_commonNames",
+        ] {
+            let (_, client) = tls(&format!("{name} = [\"filer\"]")).unwrap();
+            assert_eq!(client.allowed_server_names, ["filer"]);
+        }
+        for allow in [
+            r#"allowed_commonNames = {name = "admin"}"#,
+            r#"allowed_commonNames = [["admin"]]"#,
+            r#"allowed_server_commonNames = [{name = "filer"}]"#,
+            r#"allowed_server_wildcard_domain = [".example.com"]"#,
+        ] {
+            let err = tls(allow).unwrap_err().to_string();
+            assert!(err.starts_with("grpc.vector.allowed_"), "{err}");
+        }
     }
 
     fn security(toml: &str, env: &[(&str, &str)]) -> Security {

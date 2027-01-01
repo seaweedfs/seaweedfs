@@ -2,6 +2,7 @@ package util
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -28,6 +29,34 @@ var jwtSigningKeySettings = []string{
 	"jwt.filer_signing.grpc_key",
 	"jwt.filer_signing.grpc_previous_key",
 	"jwt.filer_signing.subscribe.key",
+}
+
+// checkJwtKeysAreText returns an error naming the first JWT key setting in v that
+// is an array or a table, or is below something that is no table. Viper reads
+// each of them as "", which means no check. The value is left out.
+func checkJwtKeysAreText(v *ViperProxy) error {
+	for _, setting := range jwtSigningKeySettings {
+		switch value := v.Get(setting); reflect.ValueOf(value).Kind() {
+		case reflect.Slice, reflect.Map:
+			return &jwtKeyShapeError{setting, "text"}
+		case reflect.Invalid:
+			for i, c := range setting {
+				if c != '.' {
+					continue
+				}
+				if parent := v.Get(setting[:i]); parent != nil && reflect.ValueOf(parent).Kind() != reflect.Map {
+					return &jwtKeyShapeError{setting[:i], "a table"}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+type jwtKeyShapeError struct{ setting, want string }
+
+func (e *jwtKeyShapeError) Error() string {
+	return fmt.Sprintf("%s in security.toml has to be %s", e.setting, e.want)
 }
 
 // CheckFips140HmacKey returns an error naming setting when GODEBUG=fips140=only

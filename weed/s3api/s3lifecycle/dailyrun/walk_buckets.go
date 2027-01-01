@@ -1,6 +1,7 @@
 package dailyrun
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +18,9 @@ import (
 // Returns the first bucket error; remaining buckets log and continue
 // so one bucket's filer error doesn't kill the whole walk. Every
 // bucket's result goes to runStats when it is non-nil.
+//
+// Objects that could not be removed are passed: the walk completes, and
+// returns bootstrap.ErrUnresolved if nothing else failed.
 //
 // A non-nil progress keeps an unfinished walk's finished buckets and
 // positions, and the next call for the same view and shards resumes
@@ -57,7 +61,12 @@ func WalkBuckets(ctx context.Context, view *engine.Snapshot, shards []int, bucke
 			continue
 		}
 		runStats.startBucket(b)
-		_, err := bootstrap.Walk(ctx, view, b, walk.track(b, filtered), dispatch, bootstrap.WalkOptions{Resume: walk.cp.Resume[b]})
+		unresolved := &unresolvedObjects{Dispatcher: dispatch, walk: walk}
+		_, err := bootstrap.Walk(ctx, view, b, walk.track(b, filtered), unresolved, bootstrap.WalkOptions{Resume: walk.cp.Resume[b]})
+		if unresolved.count > 0 {
+			glog.Warningf("walker: bucket %s: left %d object(s) for a later walk, first: %v", b, unresolved.count, unresolved.first)
+			runStats.finishBucket(b, bucketFailed, unresolved.first)
+		}
 		switch {
 		case err == nil:
 			runStats.finishBucket(b, bucketWalked, nil)
@@ -74,10 +83,37 @@ func WalkBuckets(ctx context.Context, view *engine.Snapshot, shards []int, bucke
 			glog.V(1).Infof("walker: additional bucket %s: %v", b, err)
 		}
 	}
+	left := walk.cp.Unresolved
 	if err := walk.finish(ctx, firstErr); err != nil {
 		return walk.cp.StartedAt, err
 	}
+	if firstErr == nil && left != "" {
+		firstErr = fmt.Errorf("%w: %s", bootstrap.ErrUnresolved, left)
+	}
 	return walk.cp.StartedAt, firstErr
+}
+
+// unresolvedObjects counts the objects of a bucket that could not be removed,
+// and notes the first for the walk.
+type unresolvedObjects struct {
+	bootstrap.Dispatcher
+	walk  *walkProgress
+	count int
+	first error
+}
+
+func (u *unresolvedObjects) Delete(ctx context.Context, action *engine.CompiledAction, entry *bootstrap.Entry) error {
+	err := u.Dispatcher.Delete(ctx, action, entry)
+	if u.walk.timeouts.passes(err) {
+		err = fmt.Errorf("%w: %w", bootstrap.ErrUnresolved, err)
+	}
+	if errors.Is(err, bootstrap.ErrUnresolved) {
+		if u.count++; u.count == 1 {
+			u.first = err
+		}
+		u.walk.cp.Unresolved = cmp.Or(u.walk.cp.Unresolved, err.Error())
+	}
+	return err
 }
 
 // perShardListFunc wraps an inner ListFunc so only entries whose
