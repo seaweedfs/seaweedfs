@@ -128,6 +128,8 @@ Support for all AWS condition operators:
 - **Set qualifiers**: `ForAllValues:` and `ForAnyValue:` before any of the above, for multi-valued keys such as `s3:RequestObjectTagKeys`
 - **IfExists**: after any of the above except `Null`, e.g. `StringEqualsIfExists`: a request that does not carry the key matches. Table and vector bucket policies do not accept it
 
+A policy with another operator is refused when it is set. In a policy that is stored already, an `Allow` with such a condition grants nothing, and a `Deny` applies as if the condition were met. IAM policies also have `StringLikeIgnoreCase` and `StringNotLikeIgnoreCase`, without `IfExists`.
+
 ### 4. Condition Keys
 
 Standard AWS condition keys are supported:

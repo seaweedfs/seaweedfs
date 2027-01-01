@@ -27,6 +27,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -303,6 +305,10 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 		return iama.writeLegacyPolicies(ctx, &legacy)
 	}
 
+	// Documents from before that the store cannot keep stay in the bundle; a
+	// request that brings one is refused by its handler.
+	unkept := Policies{Policies: map[string]policy_engine.PolicyDocument{}}
+
 	// Managed delta.
 	currentManaged, gErr := iama.credentialManager.GetPolicies(ctx)
 	if gErr != nil {
@@ -312,6 +318,10 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 		existing, found := currentManaged[name]
 		if !found {
 			if cErr := iama.credentialManager.CreatePolicy(ctx, name, doc); cErr != nil {
+				if status.Code(cErr) == codes.InvalidArgument && !acceptable(doc) {
+					unkept.Policies[name] = doc
+					continue
+				}
 				return fmt.Errorf("create policy %s in credential store: %w", name, cErr)
 			}
 			continue
@@ -329,10 +339,6 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 			}
 		}
 	}
-
-	// Documents from before that the store cannot keep stay in the bundle; a
-	// request that brings one is refused by its handler.
-	var unkept Policies
 
 	// User-inline delta.
 	currentInline, iErr := iama.credentialManager.LoadAllInlinePolicies(ctx)
@@ -404,6 +410,17 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 		return nil
 	}
 	return iama.writeLegacyPolicies(ctx, &unkept)
+}
+
+// acceptable reports whether a request could bring this policy.
+func acceptable(doc policy_engine.PolicyDocument) bool {
+	content, err := json.Marshal(doc)
+	if err != nil {
+		return false
+	}
+	text := string(content)
+	_, err = GetPolicyDocument(&text)
+	return err == nil
 }
 
 // writeLegacyPolicies serializes the given Policies struct to the legacy

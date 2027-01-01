@@ -58,6 +58,9 @@ type FilerOperations interface {
 	IsDirectoryKeyObject(ctx context.Context, p util.FullPath) (bool, error)
 	DirectoryAttributes(ctx context.Context, p util.FullPath) (DirectoryAttributes, error)
 	EnsureDirectoryEntry(ctx context.Context, p util.FullPath, attrs DirectoryAttributes) error
+	// TryLockEntryPath keeps writers away from p until unlock, which may be
+	// called more than once. It does not wait for a path that is in use.
+	TryLockEntryPath(intention string, p util.FullPath) (unlock func(), acquired bool)
 	// BucketOwner is the filer that owns the bucket of p, or empty, and whether
 	// this filer has its lease.
 	BucketOwner(p util.FullPath) (owner pb.ServerAddress, leased bool)
@@ -159,18 +162,29 @@ func (efc *EmptyFolderCleaner) IsEnabled() bool {
 	return efc.enabled
 }
 
-// ownsFolder checks if this filer owns the folder via consistent hashing
+// ownsFolder checks if this filer owns the folder via consistent hashing. The
+// key is the one writes of the path are routed by, so they meet its lock here.
 func (efc *EmptyFolderCleaner) ownsFolder(folder string) bool {
 	if efc.filer != nil {
 		if owner, leased := efc.filer.BucketOwner(util.FullPath(folder)); owner != "" {
 			return leased && owner.Equals(efc.host)
 		}
 	}
-	primary := efc.lockRing.GetPrimary(folder)
+	primary := efc.lockRing.GetPrimary(s3_constants.ObjectWriteRouteKeyPrefix + folder)
 	if primary == "" {
 		return true // Single filer case or no servers
 	}
 	return primary == efc.host
+}
+
+// takesWrites reports whether writes of folder's path are routed to this filer,
+// its owner, already: for a moment after a ring change they go to the prior one.
+func (efc *EmptyFolderCleaner) takesWrites(folder string) bool {
+	if owner, _ := efc.filer.BucketOwner(util.FullPath(folder)); owner != "" {
+		return true
+	}
+	writeOwner := efc.lockRing.WriteOwner(s3_constants.ObjectWriteRouteKeyPrefix + folder)
+	return writeOwner == "" || writeOwner == efc.host
 }
 
 // OnDeleteEvent is called when a file or directory is deleted
@@ -600,6 +614,25 @@ func (efc *EmptyFolderCleaner) executeCleanup(folder string, triggeredBy string)
 		return
 	}
 
+	// What is stored at the path can change, so the checks below and the delete
+	// share its lock. Not waited for: a long rename or delete above would hold up
+	// the restores, which this goroutine does too.
+	var unlock func()
+	acquired := efc.takesWrites(folder)
+	if acquired {
+		unlock, acquired = efc.filer.TryLockEntryPath("EmptyFolderCleaner", util.FullPath(folder))
+	}
+	if !acquired {
+		glog.V(3).Infof("EmptyFolderCleaner: %s (triggered by %s) is in use, trying again later", folder, triggeredBy)
+		efc.mu.Lock()
+		if efc.enabled {
+			efc.cleanupQueue.Add(folder, triggeredBy, time.Now())
+		}
+		efc.mu.Unlock()
+		return
+	}
+	defer unlock()
+
 	// Skip explicitly created directory markers (e.g., PUT /bucket/folder/)
 	// These have a MIME type set and should be preserved even when empty
 	if isKeyObj, err := efc.filer.IsDirectoryKeyObject(ctx, util.FullPath(folder)); err != nil {
@@ -656,6 +689,7 @@ func (efc *EmptyFolderCleaner) executeCleanup(folder string, triggeredBy string)
 	if efc.restoreIfWrittenTo(ctx, folder, attrs) {
 		return
 	}
+	unlock()
 
 	// After deleting this folder, immediately try to clean the parent.
 	// Relying solely on cascading metadata events would re-enter the full

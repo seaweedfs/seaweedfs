@@ -98,6 +98,10 @@ type Statement struct {
 	Action    interface{}                       `json:"Action"`    // Can be string or []string
 	Resource  interface{}                       `json:"Resource"`  // Can be string or []string
 	Condition map[string]map[string]interface{} `json:"Condition,omitempty"`
+	// These are refused in a submitted policy, and read for the stored ones.
+	NotPrincipal interface{} `json:"NotPrincipal,omitempty"`
+	NotAction    interface{} `json:"NotAction,omitempty"`
+	NotResource  interface{} `json:"NotResource,omitempty"`
 	// nullCondition records a literal "Condition": null, which decodes the
 	// same as no Condition.
 	nullCondition bool
@@ -138,6 +142,60 @@ func (s *Statement) SplitCondition() bool {
 	return s.splitCondition
 }
 
+// absent reports whether an element has no value that a request can match.
+func absent(element interface{}) bool {
+	return !slices.ContainsFunc(statementActions(element), func(value string) bool { return value != "" })
+}
+
+// principalAbsent is absent for a Principal, which can be a map with the values under AWS.
+func principalAbsent(principal interface{}) bool {
+	for {
+		types, ok := principal.(map[string]interface{})
+		if !ok {
+			return absent(principal)
+		}
+		principal = types["AWS"]
+	}
+}
+
+// deniesCaller reports whether the statement, as a Deny, is for the caller: one that
+// Principal names or, without a Principal, one that NotPrincipal does not name.
+func (s *Statement) deniesCaller(principal string, ctx *PolicyContext) bool {
+	if !principalAbsent(s.Principal) || s.NotPrincipal == nil {
+		return matchesDenyCaller(s.Principal, principal, ctx)
+	}
+	// As in bucket policies, the role of a session does not except it from a Deny.
+	if ctx != nil && len(ctx.CallerArns) > 1 {
+		own := *ctx
+		own.CallerArns = ctx.CallerArns[:1]
+		ctx = &own
+	}
+	return !matchesCaller(s.NotPrincipal, principal, ctx)
+}
+
+// deniesAction is deniesCaller for Action and NotAction.
+func (s *Statement) deniesAction(action string) bool {
+	if !absent(s.Action) || s.NotAction == nil {
+		return matchesAction(s.Action, action)
+	}
+	return !matchesAction(s.NotAction, action)
+}
+
+// CheckApplies fails for a statement that the evaluator skips for every request: one
+// with another Effect than Allow or Deny, and a Deny without a Principal or an Action.
+func (s *Statement) CheckApplies() error {
+	if s.Effect != "Allow" && s.Effect != "Deny" {
+		return fmt.Errorf("invalid policy document: Effect %q must be Allow or Deny", s.Effect)
+	}
+	if s.Effect == "Deny" && principalAbsent(s.Principal) {
+		return errors.New("invalid policy document: a Deny statement needs a Principal")
+	}
+	if s.Effect == "Deny" && absent(s.Action) {
+		return errors.New("invalid policy document: a Deny statement needs an Action")
+	}
+	return nil
+}
+
 type PolicyContext struct {
 	Namespace       string
 	TableName       string
@@ -154,6 +212,9 @@ type PolicyContext struct {
 	KMSKeyArn       string
 	StorageClass    string
 	DefaultAllow    bool
+	// anyRequestTags takes the conditions on request tags as met: the question is
+	// whether a Deny can apply to a later request, with tags that are not known.
+	anyRequestTags bool
 	// TrustedIssuers lists the OIDC issuers the deployment is configured to
 	// trust, used to re-anchor owners/principals written before issuer-scoped
 	// account IDs. A bare subject is only resolvable when exactly one issuer
@@ -164,8 +225,8 @@ type PolicyContext struct {
 	// be re-anchored; a nil predicate exempts nothing beyond the built-in
 	// reserved, ARN, and scoped-id checks.
 	IsLocalAccountID func(string) bool
-	// CallerArns are the caller's ARN and, for a session, those of the role or the
-	// user whose session it is. A policy that names one of them names the caller.
+	// CallerArns are the caller's ARN, which is first, and, for a session, those of the
+	// role or the user whose session it is. A policy that names one of them names the caller.
 	CallerArns []string
 	// Subject is the caller's OIDC subject, matched against subject patterns
 	// written before issuer scoping once it is shown to hash to the principal.
@@ -173,6 +234,9 @@ type PolicyContext struct {
 	// IdentityPolicy judges an action on a resource under the IAM policies
 	// attached to the caller and its groups; nil when none can apply.
 	IdentityPolicy func(action, resource string, ctx *PolicyContext) (allowed, denied bool)
+	// isOwner tells the owner of the table bucket from the other identities of
+	// its account; nil when the principal stands for the caller alone.
+	isOwner func(principal string) bool
 }
 
 // CheckPermissionWithContext checks permission with optional resource and condition context.
@@ -192,9 +256,21 @@ func CheckPermissionWithContext(operation, principal, owner, resourcePolicy, res
 	return checkPermission(operation, principal, owner, resourcePolicy, resourceARN, ctx)
 }
 
+// checkCreatePermission is CheckTableOrBucketPermission for adding a table or
+// view at entryARN. The bucket grants the create, and a Deny may name either.
+// entryTags are the aws:ResourceTag values for the Deny on entryARN.
+func checkCreatePermission(operation, principal, namespaceOwner, namespacePolicy, entryARN string, entryTags map[string]string, bucketOwner, bucketPolicy, bucketARN string, ctx *PolicyContext) bool {
+	entryCtx := *ctx
+	entryCtx.ResourceTags = entryTags
+	return !deniedByPolicy(operation, principal, bucketPolicy, entryARN, &entryCtx) &&
+		CheckTableOrBucketPermission(operation, principal, namespaceOwner, namespacePolicy, bucketARN,
+			bucketOwner, bucketPolicy, bucketARN, ctx)
+}
+
 // CheckTableOrBucketPermission combines a table or namespace policy with its
 // table bucket's policy into one decision: a matching Deny on either policy
-// vetoes the request even when the other policy would allow it.
+// vetoes the request even when the other policy would allow it. A Deny in the
+// bucket policy may name the bucket or the resource in it.
 func CheckTableOrBucketPermission(operation, principal, resourceOwner, resourcePolicy, resourceARN, bucketOwner, bucketPolicy, bucketARN string, ctx *PolicyContext) bool {
 	if principal == "" {
 		return false
@@ -207,7 +283,8 @@ func CheckTableOrBucketPermission(operation, principal, resourceOwner, resourceP
 		return true
 	}
 	if matchesDenyStatement(operation, principal, resourcePolicy, resourceARN, ctx) ||
-		matchesDenyStatement(operation, principal, bucketPolicy, bucketARN, ctx) {
+		matchesDenyStatement(operation, principal, bucketPolicy, bucketARN, ctx) ||
+		matchesDenyStatement(operation, principal, bucketPolicy, resourceARN, ctx) {
 		return false
 	}
 	// Each side fails closed when its owner is unknown, matching
@@ -219,9 +296,9 @@ func CheckTableOrBucketPermission(operation, principal, resourceOwner, resourceP
 	return resourceOK || bucketOK
 }
 
-// CheckPolicyElements fails at an element of a submitted policy that Statement
-// does not hold: dropped, a misspelt Condition or a NotPrincipal would leave a
-// rule that allows more than its author wrote.
+// CheckPolicyElements fails at an element of a submitted policy that is not
+// supported: without a misspelt Condition or a NotPrincipal, a rule could allow
+// more than its author wrote.
 func CheckPolicyElements(raw string) error {
 	var doc struct {
 		Version, Id json.RawMessage
@@ -267,6 +344,9 @@ func validatePolicyDocument(raw string) error {
 		return fmt.Errorf("invalid policy document: %w", err)
 	}
 	for _, stmt := range doc.Statement {
+		if err := stmt.CheckApplies(); err != nil {
+			return err
+		}
 		// A null Condition on a Deny only widens the veto, so it stays allowed.
 		if stmt.Effect == "Allow" && stmt.nullCondition {
 			return fmt.Errorf("invalid policy document: an Allow statement's Condition must not be null")
@@ -453,7 +533,8 @@ func withinActionBoundary(operation string, ctx *PolicyContext) bool {
 // matching this request with Effect Deny. Malformed policies return false;
 // the caller's normal evaluation still denies them. A Deny whose condition
 // cannot be evaluated applies: it was written to protect the resource, and
-// dropping it would widen access.
+// dropping it would widen access. So does one with a NotResource, to every
+// resource: a bucket policy is matched on the bucket for its tables, too.
 func matchesDenyStatement(operation, principal, resourcePolicy, resourceARN string, ctx *PolicyContext) bool {
 	if resourcePolicy == "" {
 		return false
@@ -468,8 +549,8 @@ func matchesDenyStatement(operation, principal, resourcePolicy, resourceARN stri
 	}
 	for _, stmt := range policy.Statement {
 		if stmt.Effect != "Deny" ||
-			!matchesDenyCaller(stmt.Principal, principal, ctx) ||
-			!matchesAction(stmt.Action, fullAction) ||
+			!stmt.deniesCaller(principal, ctx) ||
+			!stmt.deniesAction(fullAction) ||
 			(resourceARN != "" && !matchesResource(stmt.Resource, resourceARN)) {
 			continue
 		}
@@ -483,6 +564,118 @@ func matchesDenyStatement(operation, principal, resourcePolicy, resourceARN stri
 		}
 	}
 	return false
+}
+
+// movedPolicy returns the policy of a table or view with its ARN in the Resource
+// elements replaced by the one it is renamed to, whatever region and account they
+// give. The rest of the text stays as it was put.
+func movedPolicy(policy, srcARN, destARN string) string {
+	src, dest := srcARN[strings.LastIndex(srcARN, ":bucket/"):], destARN[strings.LastIndex(destARN, ":bucket/"):]
+	moved := func(value interface{}) (interface{}, bool) {
+		if arn, ok := value.(string); ok && strings.HasSuffix(arn, src) {
+			return strings.TrimSuffix(arn, src) + dest, true
+		}
+		return value, false
+	}
+	moveResource := func(raw []byte) []byte {
+		var resource interface{}
+		if json.Unmarshal(raw, &resource) != nil {
+			return raw
+		}
+		resource, changed := moved(resource)
+		if list, ok := resource.([]interface{}); ok {
+			for i := range list {
+				var ok bool
+				list[i], ok = moved(list[i])
+				changed = changed || ok
+			}
+		}
+		if !changed {
+			return raw
+		}
+		data, err := json.Marshal(resource)
+		if err != nil {
+			return raw
+		}
+		return data
+	}
+	moveStatement := func(raw []byte) []byte { return replaceValues(raw, "Resource", moveResource) }
+	return string(replaceValues([]byte(policy), "Statement", func(raw []byte) []byte {
+		if raw[0] == '[' {
+			return replaceValues(raw, "", moveStatement)
+		}
+		return moveStatement(raw)
+	}))
+}
+
+// replaceValues returns the JSON in data with replace applied to the values under
+// name, or to every element if data is an array, and with no other byte changed.
+func replaceValues(data []byte, name string, replace func([]byte) []byte) []byte {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	open, err := dec.Token()
+	if err != nil || (open != json.Delim('{') && open != json.Delim('[')) {
+		return data
+	}
+	var out []byte
+	copied := 0
+	for dec.More() {
+		selected := true
+		if open == json.Delim('{') {
+			key, err := dec.Token()
+			if err != nil {
+				return data
+			}
+			spelling, _ := key.(string)
+			selected = strings.EqualFold(spelling, name) // as json.Unmarshal reads it
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return data
+		}
+		if selected {
+			end := int(dec.InputOffset())
+			out = append(append(out, data[copied:end-len(value)]...), replace(value)...)
+			copied = end
+		}
+	}
+	return append(out, data[copied:]...)
+}
+
+// denyLeftBehind reports whether a Deny in the policy of a table or view, for any
+// caller, covers it under the name in src but, in destPolicy, not under the one in dest.
+func denyLeftBehind(srcPolicy, srcARN string, src *PolicyContext, destPolicy, destARN string, dest *PolicyContext) bool {
+	var before, after PolicyDocument
+	if json.Unmarshal([]byte(srcPolicy), &before) != nil || json.Unmarshal([]byte(destPolicy), &after) != nil {
+		return false // not enforced under either name
+	}
+	for i, stmt := range before.Statement {
+		if stmt.Effect == "Deny" && coversName(stmt, srcARN, src) && !coversName(after.Statement[i], destARN, dest) {
+			return true
+		}
+	}
+	return false
+}
+
+// coversName reports whether a Deny can apply to the table or view that ctx names,
+// going by its Resource and its conditions on the namespace and the name.
+func coversName(stmt Statement, resourceARN string, ctx *PolicyContext) bool {
+	if !matchesResource(stmt.Resource, resourceARN) {
+		return false
+	}
+	if _, usable := matchesConditions(stmt.Condition, ctx); !usable || stmt.splitCondition {
+		return true // matchesDenyStatement applies it, too
+	}
+	for operator, values := range stmt.Condition {
+		for key, value := range values {
+			switch policy_engine.CanonicalConditionKey(key) {
+			case "s3tables:namespace", "s3tables:tableName":
+				if matched, _ := matchesConditionOperator(operator, map[string]interface{}{key: value}, ctx); !matched {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 func checkPermission(operation, principal, owner, resourcePolicy, resourceARN string, ctx *PolicyContext) bool {
@@ -500,8 +693,9 @@ func checkPermission(operation, principal, owner, resourcePolicy, resourceARN st
 		return false
 	}
 
-	// Owner always has permission.
-	if principal == owner || matchesLegacySubject(owner, principal, ctx) {
+	// Owner always has permission. Being in the owner's account is not enough.
+	if principal == owner && (ctx == nil || ctx.isOwner == nil || ctx.isOwner(principal)) ||
+		matchesLegacySubject(owner, principal, ctx) {
 		return true
 	}
 
@@ -550,9 +744,11 @@ func checkPermission(operation, principal, owner, resourcePolicy, resourceARN st
 			continue
 		}
 
-		// A condition that cannot be evaluated never grants, nor does a null
-		// or split one stored before validatePolicyDocument refused it.
-		if stmt.Effect == "Allow" && (stmt.nullCondition || stmt.splitCondition) {
+		// A condition that cannot be evaluated never grants, nor does a null or
+		// split one or a NotPrincipal, NotAction or NotResource stored before
+		// validatePolicyDocument refused it.
+		if stmt.Effect == "Allow" && (stmt.nullCondition || stmt.splitCondition ||
+			stmt.NotPrincipal != nil || stmt.NotAction != nil || stmt.NotResource != nil) {
 			continue
 		}
 		if matched, usable := matchesConditions(stmt.Condition, ctx); !usable || !matched {
@@ -612,7 +808,7 @@ func hasIdentityPermission(operation string, ctx *PolicyContext) bool {
 // hasAdminAction reports whether the action list grants blanket admin access.
 // Legacy static identities may use broad markers or s3 wildcards; s3:* is treated
 // as s3tables:* so shared admin policies still permit table access.
-func hasAdminAction(actions []string) bool {
+func hasAdminAction[A ~string](actions []A) bool {
 	for _, action := range actions {
 		if action == "*" || action == s3_constants.ACTION_ADMIN || action == "s3:*" || action == "s3tables:*" {
 			return true
@@ -855,12 +1051,21 @@ func matchesConditionOperator(operator string, conditionValues map[string]interf
 	}
 
 	for key, value := range conditionValues {
+		if ctx.anyRequestTags && requestTagKey(key) {
+			continue
+		}
 		contextVals := getConditionContextValues(key, ctx)
 		if !evaluator.Evaluate(value, contextVals) {
 			return false, true
 		}
 	}
 	return true, true
+}
+
+// requestTagKey reports whether the value of key comes from the tags in a request.
+func requestTagKey(key string) bool {
+	key = policy_engine.CanonicalConditionKey(key)
+	return key == "aws:TagKeys" || strings.HasPrefix(key, "aws:RequestTag/")
 }
 
 // tableConditionKey reports whether getConditionContextValues supplies key.

@@ -163,7 +163,7 @@ func (s *Server) handleDeclareTable(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	options, err := s.storageOptions(r, bucket, location, wants(r, "vend_credentials", req.VendCredentials), func() bool { return writable })
+	options, err := s.storageOptions(r, bucket, location, wantsCredentials(r, req.VendCredentials), func() bool { return writable })
 	if err != nil {
 		// The table is declared by now, so answer for it without credentials.
 		glog.Warningf("lance: failed to vend credentials for %s: %v", location, err)
@@ -267,7 +267,7 @@ func (s *Server) handleDescribeTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	options, err := s.storageOptions(r, bucket, location, wants(r, "vend_credentials", req.VendCredentials), func() bool {
+	options, err := s.storageOptions(r, bucket, location, wantsCredentials(r, req.VendCredentials), func() bool {
 		return s.mayUpdateTable(r, bucket, ns, name)
 	})
 	if err != nil {

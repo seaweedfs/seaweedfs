@@ -193,7 +193,7 @@ func (s3a *S3ApiServer) GetBucketEncryptionConfig(bucket string) (*s3_pb.Encrypt
 // directory that does not exist (directly, via the negative cache, or as a gRPC
 // NotFound from the filer writing to the vanished entry).
 func isBucketNotFoundErr(err error) bool {
-	return errors.Is(err, filer_pb.ErrNotFound) ||
+	return errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrBucketNotFound) ||
 		status.Code(err) == codes.NotFound ||
 		strings.Contains(err.Error(), "bucket directory not found")
 }
@@ -238,7 +238,7 @@ func (s3a *S3ApiServer) declaredEncryption(bucket string) (*s3_pb.EncryptionConf
 // updateEncryptionConfiguration updates the encryption configuration for a bucket
 func (s3a *S3ApiServer) updateEncryptionConfiguration(bucket string, encryptionConfig *s3_pb.EncryptionConfiguration) s3err.ErrorCode {
 	// Update using structured API
-	// Note: UpdateBucketEncryption -> UpdateBucketMetadata -> setBucketMetadata
+	// Note: UpdateBucketEncryption -> UpdateBucketMetadata
 	// already invalidates the cache synchronously after successful update
 	err := s3a.UpdateBucketEncryption(bucket, encryptionConfig)
 	if err != nil {
@@ -270,14 +270,14 @@ func (s3a *S3ApiServer) removeEncryptionConfiguration(bucket string) s3err.Error
 		case s3err.ErrNone:
 			return s3err.ErrMethodNotAllowed
 		case s3err.ErrNoSuchBucketEncryptionConfiguration:
-			return s3err.ErrNone
+			// Another gateway can have set one that is not in the cache here yet.
 		default:
 			return errCode
 		}
 	}
 
 	// Update using structured API
-	// Note: ClearBucketEncryption -> UpdateBucketMetadata -> setBucketMetadata
+	// Note: ClearBucketEncryption -> UpdateBucketMetadata
 	// already invalidates the cache synchronously after successful update
 	err = s3a.ClearBucketEncryption(bucket)
 	if err != nil {

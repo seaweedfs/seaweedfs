@@ -153,6 +153,9 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 								// the other names share this copy
 								return nil
 							}
+							if NeedsLocalCopy(existingEntry.ToProtoEntry()) {
+								return nil
+							}
 							// the local copy is the previous remote object
 							staleCopy = existingEntry.ShallowClone()
 							existingEntry.Chunks = nil

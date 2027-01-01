@@ -48,3 +48,29 @@ func TestValidatePolicyDocumentRejectsUnknownElements(t *testing.T) {
 		t.Error("an unknown element of the document was accepted")
 	}
 }
+
+func TestValidatePolicyDocumentRejectsStatementsThatNeverApply(t *testing.T) {
+	for statement, want := range map[string]string{
+		`{"Effect":"deny","Principal":"bob","Action":"s3tables:*","Resource":"*"}`:                 "Effect",
+		`{"effect":"deny","Effect":"Deny","Principal":"bob","Action":"s3tables:*","Resource":"*"}`: "Effect",
+		`{"Principal":"bob","Action":"s3tables:*","Resource":"*"}`:                                 "Effect",
+		`{"Effect":"Deny","Action":"s3tables:*","Resource":"*"}`:                                   "Principal",
+		`{"Effect":"Deny","Principal":[],"Action":"s3tables:*","Resource":"*"}`:                    "Principal",
+		`{"Effect":"Deny","Principal":{"AWS":[]},"Action":"s3tables:*","Resource":"*"}`:            "Principal",
+		`{"Effect":"Deny","Principal":{"Service":"x"},"Action":"s3tables:*","Resource":"*"}`:       "Principal",
+		`{"Effect":"Deny","Principal":["",1],"Action":"s3tables:*","Resource":"*"}`:                "Principal",
+		`{"Effect":"Deny","Principal":"bob","Action":"","Resource":"*"}`:                           "Action",
+		`{"Effect":"Deny","Principal":"bob","Action":{"AWS":"s3tables:*"},"Resource":"*"}`:         "Action",
+		`{"Effect":"Deny","Principal":{"AWS":["bob"]},"Action":["s3tables:*"]}`:                    "",
+		`{"Effect":"Deny","Principal":"bob","Resource":"*"}`:                                       "Action",
+		`{"Effect":"Deny","Principal":"bob","Action":[],"Resource":"*"}`:                           "Action",
+		`{"Effect":"Deny","Principal":"bob","Action":"s3tables:*"}`:                                "",
+	} {
+		for _, statements := range []string{statement, "[" + statement + "]"} {
+			err := validatePolicyDocument(`{"Statement":` + statements + `}`)
+			if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+				t.Errorf("%s: got %v, want an error with %q", statements, err, want)
+			}
+		}
+	}
+}
