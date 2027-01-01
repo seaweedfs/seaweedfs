@@ -39,7 +39,12 @@ func TestAVanishedHostIsConnectedFor30Seconds(t *testing.T) {
 		Provider: testback.NewStaticProvider(testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1", ReplicaID: "r1"}))})
 	defer tg.Close()
 	ln := acceptedConns{waits.Listen(t), make(chan net.Conn, 1)}
-	go tg.acceptLoop(ln)
+	tg.ln = ln
+	tg.sessions.Add(1) // Close then does not race with the start of the session
+	go func() {
+		defer tg.sessions.Done()
+		tg.acceptLoop(ln)
+	}()
 	host, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)

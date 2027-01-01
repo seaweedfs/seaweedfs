@@ -65,6 +65,22 @@ func TestG15d_K8sRenderer_RendersBlockVolumeDeploymentArgs(t *testing.T) {
 	}
 }
 
+func TestK8sRendererLetsOneHostAtATimeHaveTheVolumeOfAPVC(t *testing.T) {
+	for _, pvc := range []string{"demo-pvc", ""} {
+		plan := sampleWorkloadPlan()
+		plan.PVCName = pvc
+		manifests, err := RenderBlockVolumeDeployments(plan, K8sRenderConfig{MasterAddr: "m:9333"})
+		if err != nil {
+			t.Fatalf("RenderBlockVolumeDeployments: %v", err)
+		}
+		for _, m := range manifests {
+			if got, want := strings.Contains(string(m.YAML), "--iscsi-one-host"), pvc != ""; got != want {
+				t.Errorf("PVC %q, %s: --iscsi-one-host is there: %v, want %v", pvc, m.Name, got, want)
+			}
+		}
+	}
+}
+
 func TestPhase150_K8sRenderer_RendersWALMultiBlockOptIn(t *testing.T) {
 	manifests, err := RenderBlockVolumeDeployments(sampleWorkloadPlan(), K8sRenderConfig{
 		MasterAddr:           "m:9333",
@@ -325,6 +341,7 @@ func TestG15d_K8sRenderer_RendersNVMeBlockVolumeArgs(t *testing.T) {
 	for _, forbidden := range []string{
 		"--iscsi-listen=",
 		"--iscsi-iqn=",
+		"--iscsi-one-host",
 		"--nvme-max-h2c-data-length=",
 	} {
 		if strings.Contains(raw, forbidden) {

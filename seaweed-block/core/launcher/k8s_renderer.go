@@ -361,6 +361,12 @@ func blockVolumeArgs(plan lifecycle.BlockVolumeWorkloadPlan, replica lifecycle.B
 			"--iscsi-listen="+iscsiListen,
 			"--iscsi-iqn="+replica.ISCSIQualifiedName,
 		)
+		if plan.PVCName != "" {
+			// The CSI driver takes ReadWriteOnce only: one node has the volume
+			// of a PVC. A volume without a PVC can be the disk of a virtual
+			// machine, which two hosts have while it is migrated live.
+			args = append(args, "--iscsi-one-host")
+		}
 	}
 	return args, nil
 }

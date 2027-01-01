@@ -127,7 +127,7 @@ systemd and root access.
    volume restarted with a fresh root while live HEAD still names its assigned holder at the same epoch exits 78
    `missing_local_root`.
 
-4. **This manual is for one host.** Everything listens on loopback, and nothing needs a firewall port. Three limits
+4. **This manual is for one host.** Everything listens on loopback, and nothing needs a firewall port. Four limits
    apply to any layout:
    - **Guests attach on the volume's own host.** A standalone volume's NVMe/TCP and iSCSI targets bind loopback only;
      a non-loopback `--nvme-listen` is refused. Do not change the guest listeners to a host address.
@@ -136,7 +136,7 @@ systemd and root access.
      connections, waits until the commands they had accepted have ended, and then lets it in. If they do not end within
      5 seconds, the new connection is refused as busy. That limit decides who gets in; it does not promise an answer
      within 5 seconds. NVMe multipath to one volume is not supported: a second path of the same host ends the first.
-     This holds for NVMe/TCP only, not for iSCSI or NVMe/RDMA.
+     iSCSI has this rule only with `--iscsi-one-host` (below), and NVMe/RDMA does not have it.
      A host that vanished without closing its connection keeps its place until TCP gives it up: on Linux 30 seconds,
      and up to 35 with nothing on the way to it.
      **This rule does not keep out a host that was only cut off.** It can still have its file system mounted. If
@@ -184,6 +184,14 @@ systemd and root access.
      in the kernel: do not try to open this copy. A restore on another host is the last resort: only after this
      host is fenced, and only if you accept that writes after the last checkpoint are given up
      ([the restore](#a-named-volume-whose-holder-is-gone-the-restore)).
+   - **One host at a time over iSCSI, with `--iscsi-one-host`** (in `SWB_VOLUME_EXTRA_ARGS`). Without it, a second
+     host can log in and write while the first one has the file system mounted. With it, another host (another
+     initiator name) is refused and can try again: open-iscsi does so every 2 seconds, and `iscsiadm --login` gives up
+     after 2 minutes. The volume is free once the sessions of the first host have ended and none of its commands
+     runs any more. Each host needs an initiator name of its own. Do not use it for a volume that two hosts need at
+     once, such as the disk of a virtual machine that is migrated live. As over NVMe/TCP, a host that vanished keeps
+     its place until its connection ends, and a host that was only cut off gets in again when no other host is
+     logged in.
    - **blockmaster on another host needs mutual TLS.** blockmaster refuses a non-loopback `SWB_MASTER_LISTEN`
      without it. Set up the certificates and roles first, as
      [appendix B](#appendix-b-two-hosts-and-a-planned-move) shows; changing the address alone does not work. The holders then also reach SeaweedFS (its master, filer and volume servers) over the network.

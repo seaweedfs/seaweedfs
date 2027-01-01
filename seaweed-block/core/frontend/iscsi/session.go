@@ -234,7 +234,15 @@ func (s *Session) loginPhase(ctx context.Context) error {
 			free := true
 			if s.ports != nil {
 				r := neg.Result()
-				s.leavePort, free = s.ports.take(initiatorPort{r.InitiatorName, r.ISID}, s.end)
+				var holder string
+				s.leavePort, holder, free = s.ports.take(initiatorPort{r.InitiatorName, r.ISID}, s.end)
+				if holder != "" {
+					setLoginReject(resp, LoginStatusTargetErr, LoginDetailServiceUnavailable) // the initiator tries again
+					if err := WritePDU(s.conn, resp); err != nil {
+						return err
+					}
+					return fmt.Errorf("%q is refused: %q has the volume", r.InitiatorName, holder)
+				}
 			}
 			if !free {
 				// The initiator tries again.

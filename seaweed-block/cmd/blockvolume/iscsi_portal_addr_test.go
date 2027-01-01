@@ -482,6 +482,22 @@ func TestParseFlags_IscsiDataOutTimeoutPlumbed(t *testing.T) {
 	}
 }
 
+func TestParseFlags_IscsiOneHost(t *testing.T) {
+	args := append(requiredBlockvolumeArgs(), "--iscsi-one-host")
+	if _, err := parseFlags(args); err == nil || !strings.Contains(err.Error(), "--iscsi-one-host requires --iscsi-listen") {
+		t.Fatalf("without --iscsi-listen: %v", err)
+	}
+	for _, want := range []bool{true, false} {
+		args := append(requiredBlockvolumeArgs(), "--iscsi-listen", "127.0.0.1:3260", "--iscsi-iqn", "iqn.2026-05.io.seaweedfs:test-v1")
+		if want {
+			args = append(args, "--iscsi-one-host")
+		}
+		if got, err := parseFlags(args); err != nil || got.iscsiOneHost != want {
+			t.Fatalf("iscsiOneHost = %v, %v; want %v", got.iscsiOneHost, err, want)
+		}
+	}
+}
+
 func TestParseFlags_IscsiCHAPRequiresListen(t *testing.T) {
 	args := append(requiredBlockvolumeArgs(),
 		"--iscsi-chap-username", "user1",

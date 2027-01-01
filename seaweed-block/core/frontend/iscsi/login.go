@@ -536,6 +536,7 @@ func parseCHAPHex(value string) (string, bool) {
 func setLoginReject(resp *PDU, class, detail uint8) {
 	resp.SetLoginStatus(class, detail)
 	resp.SetLoginTransit(false)
+	resp.DataSegment = nil
 }
 
 // LoginResult is the final negotiated state after Done()=true.

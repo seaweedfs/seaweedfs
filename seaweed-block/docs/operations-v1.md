@@ -156,6 +156,33 @@ root:
 4. Disconnect its target: `nvme disconnect -n <NQN>` or `iscsiadm -m node -T <IQN> --logout`.
 5. Remove `<file>`, the record named in the error. kubelet then stages the volume again when a workload needs it.
 
+### One Node at a Time
+
+An iSCSI volume that blockmaster creates for a PVC takes the logins of one node at a time (`--iscsi-one-host`). A node
+that Kubernetes has lost can still reach the storage network, and its pod goes on writing. If Kubernetes then gives the
+volume to another node, that one is refused: its pod waits in `ContainerCreating`, and blockvolume logs
+`"<initiator name>" is refused: "<initiator name>" has the volume`. It gets in once the sessions of the first node have
+ended.
+
+To let it in:
+
+1. While the first node runs, unmount the volume there and run `iscsiadm -m node -T <IQN> --logout`, or switch the node
+   off.
+2. A node that lost its power or its network does not close its connection. blockvolume keeps the session until TCP
+   gives the connection up, and refuses the next node until then. How long that can take is under "One host at a
+   time over NVMe/TCP" in the [operations manual](operations-manual.md).
+3. If that is too long, make sure first that the node is off: a node that still runs can log in again. Then delete the
+   pod of the blockvolume that logs the refusal. Its sessions end with the process, and the next login gets in. The
+   volume does no I/O until a primary serves again.
+
+- Nodes are told apart by `/etc/iscsi/initiatorname.iscsi`. Nodes with the same name count as one.
+- A volume that was created without a PVC takes every host. It can be the disk of a virtual machine, which two hosts
+  have while it is migrated live.
+- A node that was only cut off gets in again when no other node is logged in.
+- A volume that exists keeps the arguments that its Deployments were created with. To turn it on there, scale the
+  workload down and add `--iscsi-one-host` to the arguments of each of its `sw-blockvolume-<volume>-<replica>`
+  Deployments.
+
 ### Same-Node Placement Control
 
 The alpha iSCSI frontend is loopback by default:
