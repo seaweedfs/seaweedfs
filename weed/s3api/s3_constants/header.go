@@ -441,6 +441,7 @@ type identityHolder struct {
 	identityClaim    atomic.Pointer[string]
 	accessKeyId      atomic.Pointer[string]
 	storedCredential atomic.Pointer[storedCredential]
+	unsignedIdentity atomic.Pointer[unsignedIdentity]
 	credentialExpiry atomic.Int64
 	unsignedBody     atomic.Bool
 }
@@ -451,6 +452,13 @@ type identityHolder struct {
 type storedCredential struct {
 	accessKeyId string
 	secretKey   string
+}
+
+// unsignedIdentity is the identity of a request without a key or token, and the entry
+// that its client certificate matched, which is empty for the anonymous identity.
+type unsignedIdentity struct {
+	name        string
+	certificate string
 }
 
 // StoredCredentialFingerprint identifies one credential instance. The key id
@@ -671,6 +679,26 @@ func AccessKeyIdFromContext(ctx context.Context) string {
 		}
 	}
 	return ""
+}
+
+// RecordUnsignedIdentity stores the identity that a request without a key or token has,
+// and the entry its client certificate matched, so a credential vendor can bind what it
+// mints to them. A no-op without a holder.
+func RecordUnsignedIdentity(ctx context.Context, name, certificate string) {
+	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
+		h.unsignedIdentity.Store(&unsignedIdentity{name: name, certificate: certificate})
+	}
+}
+
+// UnsignedIdentityFromContext returns what RecordUnsignedIdentity stored, or "" for any
+// other request.
+func UnsignedIdentityFromContext(ctx context.Context) (name, certificate string) {
+	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
+		if identity := h.unsignedIdentity.Load(); identity != nil {
+			return identity.name, identity.certificate
+		}
+	}
+	return "", ""
 }
 
 // RecordCredentialExpiration stores when the credential a verifier just

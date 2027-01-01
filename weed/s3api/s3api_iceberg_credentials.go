@@ -175,6 +175,7 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 		signingKey, _ := s3a.iam.stsSigningKeys()
 		request.BoundAccessKeyFingerprint = s3_constants.StoredCredentialFingerprint(signingKey, storedKey, storedSecret)
 	}
+	request.BoundIdentity, request.BoundCertificate = s3_constants.UnsignedIdentityFromContext(ctx)
 	duration, shortened := s3a.icebergVendDuration(stsService, requestedSeconds)
 	if duration > 0 {
 		request.DurationSeconds = &duration

@@ -400,6 +400,11 @@ type SessionInfo struct {
 	// BoundResource is what the session was issued for, when the minting
 	// service recorded it (AssumeRoleForPrincipal).
 	BoundResource string `json:"boundResource,omitempty"`
+
+	// BoundIdentity and BoundCertificate are the identity of a request without a key
+	// that the session was issued for, and the entry its client certificate matched.
+	BoundIdentity    string `json:"boundIdentity,omitempty"`
+	BoundCertificate string `json:"boundCertificate,omitempty"`
 }
 
 // IsClaimBased reports whether the session comes from claim-based policy mode. A session
@@ -1046,6 +1051,10 @@ type AssumeRoleForPrincipalRequest struct {
 	// to the service, which checks it when the session is used.
 	BoundResource string
 
+	// BoundIdentity binds the session to the identity of a request without a key, and
+	// BoundCertificate to the entry that its client certificate matched.
+	BoundIdentity, BoundCertificate string
+
 	// NotAfter, when set, is the latest the session may expire, such as when
 	// the caller's own credential does.
 	NotAfter time.Time
@@ -1099,6 +1108,7 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 			c.WithKeyExpiration(request.NotAfter)
 			c.WithBoundAccessKey(request.BoundAccessKeyId, request.BoundAccessKeyFingerprint)
 			c.WithBoundResource(request.BoundResource)
+			c.WithBoundIdentity(request.BoundIdentity, request.BoundCertificate)
 			if request.UserName != "" {
 				c.WithUser(request.UserName, request.ParentUser)
 			}
