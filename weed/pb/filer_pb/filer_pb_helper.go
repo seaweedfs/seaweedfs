@@ -800,6 +800,7 @@ const PlacementOnlyKey = "weed-placement-only"
 
 // RequireBucketKey has CreateEntry and ObjectTransaction answer BUCKET_DELETED
 // when the bucket of a new entry is missing, instead of making the bucket.
+// Nothing was stored then.
 // Older filers ignore it.
 const RequireBucketKey = "weed-require-bucket"
 

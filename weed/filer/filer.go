@@ -866,8 +866,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 				// stores, so a failed write would land on all of them rather than on the
 				// one filer whose next write into that folder repairs it.
 				glog.ErrorfCtx(ctx, "create parent directories of %s: %v", entry.FullPath, err)
-				if errors.Is(err, filer_pb.ErrBucketDeleted) {
-					f.dropFromDeletedBucket(ctx, entry.FullPath)
+				if errors.Is(err, filer_pb.ErrBucketDeleted) && ctx.Value(storeTransactionKey{}) == nil {
+					// ErrBucketDeleted tells the caller that nothing was stored.
+					return fmt.Errorf("%s was stored while its bucket was deleted", entry.FullPath)
 				}
 				return err
 			}
@@ -1011,11 +1012,7 @@ func (f *Filer) lockDirectoryCreate(ctx context.Context, p util.FullPath) (unloc
 func (f *Filer) EnsureParentDirectories(ctx context.Context, entry *Entry, isFromOtherCluster bool) error {
 	ctx = f.syncWriteContext(ctx, entry.FullPath)
 	dirParts := strings.Split(string(entry.FullPath), "/")
-	err := f.ensureParentDirectoryEntry(ctx, entry, dirParts, len(dirParts)-1, isFromOtherCluster)
-	if errors.Is(err, filer_pb.ErrBucketDeleted) {
-		f.dropFromDeletedBucket(ctx, entry.FullPath)
-	}
-	return err
+	return f.ensureParentDirectoryEntry(ctx, entry, dirParts, len(dirParts)-1, isFromOtherCluster)
 }
 
 func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, dirParts []string, level int, isFromOtherCluster bool) (err error) {

@@ -1039,9 +1039,13 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 // failedMutation answers a transaction whose mutation i failed with err.
 func failedMutation(i int, err error) *filer_pb.ObjectTransactionResponse {
 	failed := int32(i)
+	code := filerErrorCode(err)
+	if i > 0 && code == filer_pb.FilerError_BUCKET_DELETED {
+		code = filer_pb.FilerError_OK // an earlier mutation may be stored
+	}
 	return &filer_pb.ObjectTransactionResponse{
 		Error:          fmt.Sprintf("mutation %d: %v", i, err),
-		ErrorCode:      filerErrorCode(err),
+		ErrorCode:      code,
 		FailedMutation: &failed,
 	}
 }

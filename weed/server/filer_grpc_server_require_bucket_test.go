@@ -66,7 +66,8 @@ func TestRequiredBucketIsMissing(t *testing.T) {
 	}
 }
 
-// The path locks do not keep out a filer that shares the store.
+// The path locks do not keep out a filer that shares the store. What was stored
+// by then stays: that filer may have put a new bucket and object there since.
 func TestRequiredBucketIsDeletedByAnotherFiler(t *testing.T) {
 	for _, how := range requireBucketWrites {
 		t.Run(how, func(t *testing.T) {
@@ -82,12 +83,12 @@ func TestRequiredBucketIsDeletedByAnotherFiler(t *testing.T) {
 					c.store.mu.Unlock()
 				}
 			}
-			if err := c.writeFile(filer_pb.WithBucketRequired(context.Background()), how, "/test-buckets/b/dir/k"); !errors.Is(err, filer_pb.ErrBucketDeleted) {
-				t.Errorf("the write was answered with %v", err)
+			if err := c.writeFile(filer_pb.WithBucketRequired(context.Background()), how, "/test-buckets/b/dir/k"); err == nil || errors.Is(err, filer_pb.ErrBucketDeleted) {
+				t.Errorf("the write was answered with %v, which says that nothing was stored", err)
 			}
-			for _, p := range []string{"/test-buckets/b", "/test-buckets/b/dir", "/test-buckets/b/dir/k"} {
-				if raceTestHas(c.store, p) {
-					t.Errorf("%s is in the store", p)
+			for p, want := range map[string]bool{"/test-buckets/b": false, "/test-buckets/b/dir": false, "/test-buckets/b/dir/k": true} {
+				if raceTestHas(c.store, p) != want {
+					t.Errorf("%s in the store: %v, want %v", p, !want, want)
 				}
 			}
 		})

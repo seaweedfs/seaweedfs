@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -72,14 +71,6 @@ func (f *Filer) checkExistingBucket(ctx context.Context, p util.FullPath) error 
 		return nil
 	}
 	return err
-}
-
-// dropFromDeletedBucket removes an entry that was stored while another filer
-// deleted its bucket, or a new bucket of that name would list it.
-func (f *Filer) dropFromDeletedBucket(ctx context.Context, p util.FullPath) {
-	if err := f.Store.DeleteEntry(ctx, p); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-		glog.WarningfCtx(ctx, "remove %s of a deleted bucket: %v", p, err)
-	}
 }
 
 // bucketLogHas reports whether the store has a change below dir at tsNs from the
