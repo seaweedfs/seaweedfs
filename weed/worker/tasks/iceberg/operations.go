@@ -301,13 +301,17 @@ func collectSnapshotFiles(
 ) (map[string]struct{}, error) {
 	files := make(map[string]struct{})
 	var reader s3tables.ManifestReader
-	// Snapshots share most of their manifests.
-	read := make(map[string]struct{})
+	// Snapshots share most of their manifests, and may share a list.
+	readLists, read := make(map[string]struct{}), make(map[string]struct{})
 	for _, snap := range snapshots {
 		if snap.ManifestList == "" {
 			continue
 		}
 		files[snap.ManifestList] = struct{}{}
+		if _, ok := readLists[snap.ManifestList]; ok {
+			continue
+		}
+		readLists[snap.ManifestList] = struct{}{}
 
 		manifestListData, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, snap.ManifestList)
 		if err != nil {

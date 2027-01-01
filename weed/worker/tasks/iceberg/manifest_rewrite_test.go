@@ -181,6 +181,9 @@ func TestCollectSnapshotFilesReadsASharedManifestOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if lookups["snap-1.avro"] != 1 {
+		t.Errorf("the manifest list was read %d times", lookups["snap-1.avro"])
+	}
 	for i := 1; i <= 5; i++ {
 		manifest := fmt.Sprintf("small-manifest-%d.avro", i)
 		if lookups[manifest] != 1 {
