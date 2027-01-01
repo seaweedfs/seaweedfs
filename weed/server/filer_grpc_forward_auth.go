@@ -4,14 +4,19 @@ import (
 	"context"
 	"net/http"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc/metadata"
 )
 
 // withCallerAuthContext carries the caller's bearer to the next filer hop.
-// It deliberately copies only authorization; filer-owned calls use
+// It deliberately copies only authorization, and RequireBucketKey, which can
+// only refuse a write; filer-owned calls use
 // peerContext instead and therefore never inherit a caller's authority.
 func withCallerAuthContext(ctx context.Context) context.Context {
+	if filer_pb.BucketRequired(ctx) {
+		ctx = filer_pb.WithBucketRequired(ctx)
+	}
 	incoming, _ := metadata.FromIncomingContext(ctx)
 	return withAuthorizationValues(ctx, incoming.Get("authorization"))
 }

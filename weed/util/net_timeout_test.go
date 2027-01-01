@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/stats"
@@ -36,6 +37,9 @@ const (
 	// testQuietFor is how long the quiet handlers work without reading or
 	// writing: well past the idle timeout.
 	testQuietFor = 3 * testIdleTimeout
+	// h2FramesIdleTimeout is the idle timeout for h2Frames. It also runs during
+	// the handshake, so a stall of the machine must not use it up.
+	h2FramesIdleTimeout = time.Second
 )
 
 // countingListener counts the connections it accepts.
@@ -158,6 +162,15 @@ func newIdleTimeoutTestServerWith(t *testing.T, mode string, pause bool, idle, q
 			return
 		}
 		fmt.Fprint(w, pausedRequests(tc))
+	})
+	// /trailer answers the X-T trailer before and after it reads the body, and
+	// the connection's paused requests.
+	mux.HandleFunc("/trailer", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(testIdleTimeout / 4)
+		before := r.Clone(r.Context()).Trailer.Get("X-T")
+		io.Copy(io.Discard, r.Body)
+		tc := r.Context().Value(connContextKey{}).(*Conn)
+		fmt.Fprintf(w, "%q %q %d", before, r.Trailer.Get("X-T"), pausedRequests(tc))
 	})
 	// /headers-quiet sends an interim 103 and the status line, but no data,
 	// before it works quietly.
@@ -427,9 +440,19 @@ func h2Frames(t *testing.T, s *idleTimeoutTestServer) (*tls.Conn, *http2.Framer)
 // endStream says whether the HEADERS frame also ends the stream.
 func writeH2Get(t *testing.T, fr *http2.Framer, path string, endStream bool) {
 	t.Helper()
+	writeH2Headers(t, fr, endStream, h2GetFields(path)...)
+}
+
+func h2GetFields(path string) [][2]string {
+	return [][2]string{{":method", "GET"}, {":scheme", "https"}, {":authority", "x"}, {":path", path}, {"content-length", "0"}}
+}
+
+// writeH2Headers sends a HEADERS frame on stream 1, as headers or as trailers.
+func writeH2Headers(t *testing.T, fr *http2.Framer, endStream bool, fields ...[2]string) {
+	t.Helper()
 	var hb bytes.Buffer
 	enc := hpack.NewEncoder(&hb)
-	for _, f := range [][2]string{{":method", "GET"}, {":scheme", "https"}, {":authority", "x"}, {":path", path}, {"content-length", "0"}} {
+	for _, f := range fields {
 		if err := enc.WriteField(hpack.HeaderField{Name: f[0], Value: f[1]}); err != nil {
 			t.Fatal(err)
 		}
@@ -475,11 +498,11 @@ func readH2Answer(fr *http2.Framer) (string, error) {
 // paused: when the client sends nothing more, the timeout closes the
 // connection, as before the pause covered HTTP/2.
 func TestHTTP2StreamLeftOpenIsNotPaused(t *testing.T) {
-	s := newIdleTimeoutTestServer(t, "h2", true)
+	s := newIdleTimeoutTestServerWith(t, "h2", true, h2FramesIdleTimeout, 2*h2FramesIdleTimeout)
 	c, fr := h2Frames(t, s)
 	writeH2Get(t, fr, "/quiet", false)
 	start := time.Now()
-	c.SetReadDeadline(start.Add(10 * testIdleTimeout))
+	c.SetReadDeadline(start.Add(10 * h2FramesIdleTimeout))
 	got, err := readH2Answer(fr)
 	if err == nil {
 		t.Fatalf("stream answered %q: its handler was not ended with the connection", got)
@@ -487,7 +510,7 @@ func TestHTTP2StreamLeftOpenIsNotPaused(t *testing.T) {
 	if errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatal("the server kept the connection of a stream that never ended")
 	}
-	if waited := time.Since(start); waited < testIdleTimeout/2 {
+	if waited := time.Since(start); waited < h2FramesIdleTimeout/2 {
 		t.Fatalf("the server ended the connection after %v (%v), before the idle timeout", waited, err)
 	}
 }
@@ -495,14 +518,14 @@ func TestHTTP2StreamLeftOpenIsNotPaused(t *testing.T) {
 // Once the client ends such a stream, the request is paused like one whose
 // HEADERS ended it: the quiet handler answers past the idle timeout.
 func TestHTTP2StreamEndedLaterIsPaused(t *testing.T) {
-	s := newIdleTimeoutTestServer(t, "h2", true)
+	s := newIdleTimeoutTestServerWith(t, "h2", true, h2FramesIdleTimeout, 2*h2FramesIdleTimeout)
 	c, fr := h2Frames(t, s)
 	writeH2Get(t, fr, "/quiet", false)
-	time.Sleep(testIdleTimeout / 2)
+	time.Sleep(testIdleTimeout)
 	if err := fr.WriteData(1, true, nil); err != nil {
 		t.Fatal(err)
 	}
-	c.SetReadDeadline(time.Now().Add(10 * testIdleTimeout))
+	c.SetReadDeadline(time.Now().Add(10 * h2FramesIdleTimeout))
 	got, err := readH2Answer(fr)
 	if err != nil {
 		t.Fatalf("answer %q, connection ended: %v", got, err)
@@ -516,20 +539,37 @@ func TestHTTP2StreamEndedLaterIsPaused(t *testing.T) {
 // the open stream gets the body's end from that read, not by reading beside
 // it, and the request is paused once the stream ends.
 func TestHTTP2BodyReadWaitsForTheBackgroundRead(t *testing.T) {
-	s := newIdleTimeoutTestServer(t, "h2", true)
+	s := newIdleTimeoutTestServerWith(t, "h2", true, 10*h2FramesIdleTimeout, 0)
 	c, fr := h2Frames(t, s)
 	writeH2Get(t, fr, "/handling", false)
 	time.Sleep(testIdleTimeout / 4)
 	if err := fr.WriteData(1, true, nil); err != nil {
 		t.Fatal(err)
 	}
-	c.SetReadDeadline(time.Now().Add(10 * testIdleTimeout))
+	c.SetReadDeadline(time.Now().Add(10 * h2FramesIdleTimeout))
 	got, err := readH2Answer(fr)
 	if err != nil {
 		t.Fatalf("answer %q, connection ended: %v", got, err)
 	}
 	if got != "1" {
 		t.Fatalf("%s requests paused once the body ended, want 1", got)
+	}
+}
+
+// net/http stores trailers in r.Trailer during the read that ends the body. In
+// the background, that write beside a handler's r.Clone stops the process.
+func TestHTTP2TrailersComeWithTheHandlersOwnRead(t *testing.T) {
+	s := newIdleTimeoutTestServer(t, "h2", true)
+	c, fr := h2Frames(t, s)
+	writeH2Headers(t, fr, false, append(h2GetFields("/trailer"), [2]string{"trailer", "x-t"})...)
+	writeH2Headers(t, fr, true, [2]string{"x-t", "v"})
+	c.SetReadDeadline(time.Now().Add(10 * testIdleTimeout))
+	got, err := readH2Answer(fr)
+	if err != nil {
+		t.Fatalf("answer %q, connection ended: %v", got, err)
+	}
+	if want := `"" "v" 1`; got != want {
+		t.Fatalf("trailer before and after the body read, paused requests: %s, want %s", got, want)
 	}
 }
 
@@ -643,32 +683,34 @@ func TestPauseUnderConcurrentRequests(t *testing.T) {
 // begins: the pause lifts its deadline, and its end puts the read back
 // under the timeout.
 func TestPauseHoldsAWaitingRead(t *testing.T) {
-	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
-	c := &Conn{Conn: a, Timeout: testIdleTimeout}
-	readErr := make(chan error, 1)
-	go func() {
-		_, err := c.Read(make([]byte, 1))
-		readErr <- err
-	}()
-	time.Sleep(testIdleTimeout / 4)
-	p := &idleTimeoutPause{conn: c}
-	p.begin()
-	select {
-	case err := <-readErr:
-		t.Fatalf("read ended while the pause held it: %v", err)
-	case <-time.After(3 * testIdleTimeout):
-	}
-	p.end()
-	select {
-	case err := <-readErr:
-		if !errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatalf("read ended with %v, want %v", err, os.ErrDeadlineExceeded)
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		defer a.Close()
+		defer b.Close()
+		c := &Conn{Conn: a, Timeout: testIdleTimeout}
+		readErr := make(chan error, 1)
+		go func() {
+			_, err := c.Read(make([]byte, 1))
+			readErr <- err
+		}()
+		time.Sleep(testIdleTimeout / 4)
+		p := &idleTimeoutPause{conn: c}
+		p.begin()
+		select {
+		case err := <-readErr:
+			t.Fatalf("read ended while the pause held it: %v", err)
+		case <-time.After(3 * testIdleTimeout):
 		}
-	case <-time.After(10 * testIdleTimeout):
-		t.Fatal("read still waiting after the pause ended")
-	}
+		p.end()
+		select {
+		case err := <-readErr:
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("read ended with %v, want %v", err, os.ErrDeadlineExceeded)
+			}
+		case <-time.After(10 * testIdleTimeout):
+			t.Fatal("read still waiting after the pause ended")
+		}
+	})
 }
 
 // TestConnPauseRacesWithReadsAndWrites exercises pauseIdleTimeout and
@@ -795,4 +837,46 @@ func TestPauseRemovesMultipartTempFiles(t *testing.T) {
 	for _, e := range entries {
 		t.Errorf("left behind %s", e.Name())
 	}
+}
+
+type scriptedListener struct {
+	net.Listener
+	accept func() (net.Conn, error)
+}
+
+func (l scriptedListener) Accept() (net.Conn, error) { return l.accept() }
+func (l scriptedListener) Addr() net.Addr            { return &net.UnixAddr{Name: "test", Net: "unix"} }
+
+func TestAcceptEachWaitsAfterErrors(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const failures = 12
+		last, accepts, handled := time.Now(), 0, 0
+		err := AcceptEach(scriptedListener{accept: func() (net.Conn, error) {
+			accepts++
+			waited := time.Since(last)
+			last = time.Now()
+			switch {
+			case accepts <= failures:
+				if waited > time.Second {
+					t.Errorf("waited %v before accept %d", waited, accepts)
+				}
+				return nil, errors.New("too many open files")
+			case accepts == failures+1:
+				if waited != time.Second {
+					t.Errorf("waited %v after %d failures", waited, failures)
+				}
+				return nil, nil
+			case accepts == failures+2:
+				return nil, errors.New("too many open files")
+			case accepts == failures+3:
+				if waited != 5*time.Millisecond {
+					t.Errorf("waited %v after the first failure behind a connection", waited)
+				}
+			}
+			return nil, net.ErrClosed
+		}}, func(net.Conn) { handled++ })
+		if !errors.Is(err, net.ErrClosed) || handled != 1 {
+			t.Errorf("ended with %v after %d connections", err, handled)
+		}
+	})
 }

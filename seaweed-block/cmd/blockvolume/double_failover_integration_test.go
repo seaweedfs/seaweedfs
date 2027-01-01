@@ -154,6 +154,29 @@ func runDoubleFailover(t *testing.T, recoveryMode string) {
 
 	// 1. r1 serves at epoch 1 with both replicas healthy; A is acknowledged.
 	p1 := hosts[0]
+	again := 0
+	poll(t, 2*time.Minute, "s1 never became primary at epoch 1 with both replicas healthy", func() bool {
+		ready := statusIsPrimaryAt(p1.status, 1)
+		for _, b := range hosts {
+			select {
+			case <-b.d.done:
+				// 75 asks for another start, for example when the master did not answer.
+				if code := exitCode(b.d.err); code != 75 {
+					t.Fatalf("%s exited %d in the setup; its log ends:\n%s", b.id, code, b.d.tail(40))
+				}
+				t.Logf("%s exited 75 in the setup, starting it again; its log ends:\n%s", b.id, b.d.tail(3))
+				again++
+				b.d = h.start(t, fmt.Sprintf("blockvolume-%s-again%d", b.id, again), bins.volume, b.args...)
+				ready = false
+			default:
+			}
+			if b != p1 {
+				state, _ := peerStatusAt(p1.status, b.rid)
+				ready = ready && state == "healthy"
+			}
+		}
+		return ready
+	})
 	h.waitPrimaryAt(t, p1.status, 1)
 	waitPeersHealthyAt(t, p1.status, 1, rids(others(p1))...)
 	acked := writeAcked(p1, 0, 0xa1)

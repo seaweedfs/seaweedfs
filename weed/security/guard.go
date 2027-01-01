@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -79,6 +81,7 @@ func NewGuard(whiteList []string, signingKey string, expiresAfterSec int, readSi
 		readExpiresAfterSec:    readExpiresAfterSec,
 		previousSigningKey:     SigningKey(previousSigningKey),
 		previousReadSigningKey: SigningKey(previousReadSigningKey),
+		isEmptyWhiteList:       true,
 	})
 	g.UpdateWhiteList(whiteList)
 	return g
@@ -99,11 +102,20 @@ func (g *Guard) VerificationKeys(isWrite bool) (signingKey, previousSigningKey S
 	return st.readSigningKey, st.previousReadSigningKey
 }
 
-func (g *Guard) WhiteList(f http.HandlerFunc) http.HandlerFunc {
-	if !g.state.Load().isWriteActive {
-		//if no security needed, just skip all checking
-		return f
+// ChunkManifestKeys returns what signs and verifies a JWT for storing a chunk
+// manifest: the write keys, or the read keys when only those are set, since a
+// read of the manifest also reads the chunks it lists.
+func (g *Guard) ChunkManifestKeys() (signingKey, previousSigningKey SigningKey, expiresAfterSec int) {
+	st := g.state.Load()
+	if len(st.signingKey) == 0 {
+		return st.readSigningKey, st.previousReadSigningKey, st.readExpiresAfterSec
 	}
+	return st.signingKey, st.previousSigningKey, st.expiresAfterSec
+}
+
+// WhiteList wraps f with the check of the whitelist in effect at each request:
+// a reload can turn it on.
+func (g *Guard) WhiteList(f http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if err := g.checkWhiteList(w, r); err != nil {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -238,10 +250,55 @@ func freshKey(fresh *util.ViperProxy, name string) string {
 	return util.GetViper().GetString(name)
 }
 
+// ReloadWhiteList makes the whitelist that of the command line plus
+// guard.white_list as security.toml sets it now. Like ReloadSigningKeys it reads
+// the file anew. An empty whitelist admits every host, so without one on the
+// command line only a white_list that is set to "" ends the one in effect.
+func (g *Guard) ReloadWhiteList(flagList []string) {
+	fresh, used, _ := util.ReadConfiguration("security", "")
+	if used == "" {
+		glog.Warningf("reload guard.white_list: security.toml cannot be read, keeping the whitelist in effect")
+		return
+	}
+	if len(flagList) == 0 && !fresh.IsSet("guard.white_list") {
+		if !g.state.Load().isEmptyWhiteList {
+			glog.Warningf("reload guard.white_list: %s does not set it, keeping the whitelist in effect", used)
+		}
+		return
+	}
+	list, err := WhiteListSetting(fresh)
+	if err != nil {
+		glog.Errorf("reload guard.white_list: keeping the whitelist in effect, because %v", err)
+		return
+	}
+	g.UpdateWhiteList(append(slices.Clone(flagList), list...))
+}
+
+// WhiteListSetting returns the entries of guard.white_list, which is a comma
+// separated string or an array.
+func WhiteListSetting(v *util.ViperProxy) ([]string, error) {
+	return listSetting(v, "guard.white_list")
+}
+
+// CheckWhiteList returns an error when the whitelist has entries and none of
+// them is valid. A server does not start with one.
+func (g *Guard) CheckWhiteList() error {
+	if st := g.state.Load(); st.isEmptyWhiteList || len(st.whiteListIp)+len(st.whiteListCIDR) > 0 {
+		return nil
+	}
+	return errors.New("-whiteList and guard.white_list in security.toml have no valid entry; fix them, or leave both empty to admit every host")
+}
+
+// UpdateWhiteList replaces the whitelist. Without entries it admits every host.
+// Entries of which none is valid keep the one in effect, or admit no host when
+// there is none.
 func (g *Guard) UpdateWhiteList(whiteList []string) {
 	whiteListIp := make(map[string]struct{})
 	whiteListCIDR := make(map[string]*net.IPNet)
 	for _, ip := range whiteList {
+		if ip = strings.TrimSpace(ip); ip == "" {
+			continue
+		}
 		if strings.Contains(ip, "/") {
 			_, cidrnet, err := net.ParseCIDR(ip)
 			if err != nil {
@@ -250,13 +307,26 @@ func (g *Guard) UpdateWhiteList(whiteList []string) {
 			}
 			whiteListCIDR[ip] = cidrnet
 		} else {
-			whiteListIp[ip] = struct{}{}
+			// Unlike net.ParseIP it takes the zone of a link-local address.
+			addr, err := netip.ParseAddr(ip)
+			if err != nil {
+				glog.Errorf("Parse IP address %s in whitelist failed: %v", ip, err)
+				continue
+			}
+			whiteListIp[addr.Unmap().String()] = struct{}{}
 		}
 	}
 	g.updateMu.Lock()
 	defer g.updateMu.Unlock()
 	next := *g.state.Load()
-	next.isEmptyWhiteList = len(whiteListIp) == 0 && len(whiteListCIDR) == 0
+	if len(whiteList) > 0 && len(whiteListIp)+len(whiteListCIDR) == 0 {
+		if !next.isEmptyWhiteList {
+			glog.Errorf("no valid entry in the new whitelist %q, keeping the one in effect", whiteList)
+			return
+		}
+		glog.Errorf("no valid entry in the whitelist %q, no host is admitted", whiteList)
+	}
+	next.isEmptyWhiteList = len(whiteList) == 0
 	next.isWriteActive = !next.isEmptyWhiteList || len(next.signingKey) != 0
 	next.whiteListIp = whiteListIp
 	next.whiteListCIDR = whiteListCIDR

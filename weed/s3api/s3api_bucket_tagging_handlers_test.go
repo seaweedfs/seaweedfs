@@ -4,12 +4,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -39,10 +43,9 @@ func TestPutBucketTaggingTagCountLimit(t *testing.T) {
 			name += " with an empty key"
 		}
 		t.Run(name, func(t *testing.T) {
-			filer := &fakeTxnFiler{}
-			s3a := newHeadBucketTestServer(t, filer)
+			filer := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{"/buckets/" + bucket: {Name: bucket, IsDirectory: true}}}
+			s3a := newPutTestServer(t, startFakeFiler(t, filer))
 			s3a.iam = &IdentityAccessManagement{isAuthEnabled: true}
-			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
 			s3a.bucketConfigCache.Set(bucket, &BucketConfig{Name: bucket})
 
 			var body strings.Builder
@@ -71,16 +74,13 @@ func TestPutBucketTaggingTagCountLimit(t *testing.T) {
 				if !strings.Contains(rr.Body.String(), "<Code>InvalidTag</Code>") {
 					t.Fatalf("body = %s, want InvalidTag", rr.Body.String())
 				}
-				if filer.lastReq != nil {
+				if len(filer.entries["/buckets/"+bucket].Content) > 0 {
 					t.Fatalf("rejected tag set was written to the filer")
 				}
 				return
 			}
-			if filer.lastReq == nil || len(filer.lastReq.Mutations) != 1 {
-				t.Fatalf("expected one bucket metadata write, got %+v", filer.lastReq)
-			}
 			var stored s3_pb.BucketMetadata
-			if err := proto.Unmarshal(filer.lastReq.Mutations[0].Content, &stored); err != nil {
+			if err := proto.Unmarshal(filer.entries["/buckets/"+bucket].Content, &stored); err != nil {
 				t.Fatalf("decode stored bucket metadata: %v", err)
 			}
 			if len(stored.Tags) != tc.tags {
@@ -88,4 +88,113 @@ func TestPutBucketTaggingTagCountLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The tags, the CORS and the encryption configuration are stored together. Terraform sets
+// and removes them at the same time, and each request has to leave those of the others.
+func TestBucketSettingsChangedAtTheSameTime(t *testing.T) {
+	setSSES3SuperKeyForTest(t, make([]byte, 32)) // for PutBucketEncryption
+	type change struct {
+		name     string
+		handler  func(*S3ApiServer) http.HandlerFunc
+		method   string
+		resource string
+		body     string
+	}
+	set := []change{
+		{"tags", func(s *S3ApiServer) http.HandlerFunc { return s.PutBucketTaggingHandler }, http.MethodPut, "tagging",
+			`<Tagging><TagSet><Tag><Key>team</Key><Value>a</Value></Tag></TagSet></Tagging>`},
+		{"CORS", func(s *S3ApiServer) http.HandlerFunc { return s.PutBucketCorsHandler }, http.MethodPut, "cors",
+			`<CORSConfiguration><CORSRule><AllowedMethod>GET</AllowedMethod><AllowedOrigin>*</AllowedOrigin></CORSRule></CORSConfiguration>`},
+		{"encryption", func(s *S3ApiServer) http.HandlerFunc { return s.PutBucketEncryptionHandler }, http.MethodPut, "encryption",
+			`<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>`},
+	}
+	remove := []change{
+		{"tags", func(s *S3ApiServer) http.HandlerFunc { return s.DeleteBucketTaggingHandler }, http.MethodDelete, "tagging", ""},
+		{"CORS", func(s *S3ApiServer) http.HandlerFunc { return s.DeleteBucketCorsHandler }, http.MethodDelete, "cors", ""},
+		{"encryption", func(s *S3ApiServer) http.HandlerFunc { return s.DeleteBucketEncryptionHandler }, http.MethodDelete, "encryption", ""},
+	}
+	for i := range set {
+		for j := range set {
+			if i == j {
+				continue
+			}
+			t.Run(set[i].name+" during "+set[j].name, func(t *testing.T) {
+				filer := &changingFiler{stampingFiler: newStampingFiler(t)}
+				s3a := newPutTestServer(t, startFakeFiler(t, filer))
+				s3a.iam = &IdentityAccessManagement{}
+				apply := func(c change) {
+					rr := httptest.NewRecorder()
+					c.handler(s3a)(rr, newBucketRequest(c.method, "b", c.resource, c.body))
+					assert.Less(t, rr.Code, 300, "%s %s: %s", c.method, c.name, rr.Body)
+				}
+				stored := func() (names []string) {
+					metadata, err := bucketMetadataOf("b", filer.entries["/buckets/b"])
+					require.NoError(t, err)
+					if len(metadata.Tags) > 0 {
+						names = append(names, "tags")
+					}
+					if metadata.CORS != nil {
+						names = append(names, "CORS")
+					}
+					if metadata.Encryption != nil {
+						names = append(names, "encryption")
+					}
+					return names
+				}
+				filer.change = func() { apply(set[i]) }
+				apply(set[j])
+				require.ElementsMatch(t, []string{set[i].name, set[j].name}, stored())
+				filer.change = func() { apply(remove[i]) }
+				apply(remove[j])
+				require.Empty(t, stored())
+			})
+		}
+	}
+
+	t.Run("after ten other changes", func(t *testing.T) {
+		filer := &changingFiler{stampingFiler: newStampingFiler(t)}
+		s3a := newPutTestServer(t, startFakeFiler(t, filer))
+		s3a.iam = &IdentityAccessManagement{}
+		others := 0
+		var other func()
+		other = func() {
+			if others++; others < 10 {
+				filer.change = other
+			}
+			filer.entries["/buckets/b"].Extended = map[string][]byte{s3_constants.ExtVersioningKey: []byte(strconv.Itoa(others))}
+		}
+		filer.change = other
+		rr := httptest.NewRecorder()
+		s3a.PutBucketTaggingHandler(rr, newBucketRequest(http.MethodPut, "b", "tagging", set[0].body))
+		require.Equal(t, http.StatusOK, rr.Code, "%s", rr.Body)
+		metadata, err := bucketMetadataOf("b", filer.entries["/buckets/b"])
+		require.NoError(t, err)
+		require.Equal(t, map[string]string{"team": "a"}, metadata.Tags)
+		require.Equal(t, "10", string(filer.entries["/buckets/b"].Extended[s3_constants.ExtVersioningKey]), "the other changes are kept")
+	})
+
+	t.Run("an internal directory", func(t *testing.T) {
+		filer := newStampingFiler(t)
+		filer.entries["/buckets/.system"] = &filer_pb.Entry{Name: ".system", IsDirectory: true}
+		s3a := newPutTestServer(t, startFakeFiler(t, filer))
+		s3a.iam = &IdentityAccessManagement{}
+		for _, c := range set {
+			rr := httptest.NewRecorder()
+			c.handler(s3a)(rr, newBucketRequest(c.method, ".system", c.resource, c.body))
+			require.Equal(t, http.StatusNotFound, rr.Code, "%s: %s", c.name, rr.Body)
+			require.Empty(t, filer.entries["/buckets/.system"].Content, c.name)
+		}
+	})
+
+	t.Run("a bucket that is gone", func(t *testing.T) {
+		filer := &changingFiler{stampingFiler: newStampingFiler(t)}
+		s3a := newPutTestServer(t, startFakeFiler(t, filer))
+		s3a.iam = &IdentityAccessManagement{}
+		filer.change = func() { delete(filer.entries, "/buckets/b") }
+		rr := httptest.NewRecorder()
+		s3a.PutBucketTaggingHandler(rr, newBucketRequest(http.MethodPut, "b", "tagging", set[0].body))
+		require.Equal(t, http.StatusNotFound, rr.Code, "%s", rr.Body)
+		require.Contains(t, rr.Body.String(), "NoSuchBucket")
+	})
 }

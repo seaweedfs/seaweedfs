@@ -71,6 +71,15 @@ blockmaster:
     kubernetes.io/hostname: node-a   # the node label of the node that keeps blockmaster's stores
 ```
 
+That directory has the record of every volume. A blockmaster that starts on an
+empty one, for example on another node, knows none of them. It leaves their
+replicas running and logs `has replicas in Kubernetes and no record here` once
+for each volume. Until it runs on its own directory again, no host can attach
+those volumes, they have no failover, and no replica of a new volume starts.
+Never start it on an older copy of the directory
+([why](../../docs/volume-lifecycle.md#do-not)): for a volume that is in the copy
+it takes the replicas of that time for the right ones, and ends the others.
+
 Install into the namespace that holds the TLS Secrets:
 
 ```bash
@@ -83,6 +92,12 @@ when set, blockvolume `data_addr` and NVMe/TCP or iSCSI publish targets use
 that address while `ctrl_addr` remains on `internalIP`. Use
 `frontendNetworkClass: 100gbe_tcp` for a TCP frontend on the lab 100GbE data
 network.
+
+`totalBytes` is the size of the node's storage pool, 1 GiB by default. A volume
+larger than that gets no replica on the node: its PVC is Bound and its pod does
+not start. `freeBytes` is `totalBytes` when you do not set it; if your values
+have both, raise both. `freeBytes: 0` keeps new volumes off the node. The chart does not compare either with the node's disk,
+and volumes do not use them up.
 
 The source-gated NVMe/RDMA path is explicit and remains off by default:
 
@@ -108,14 +123,16 @@ This supported-lab
 path does not claim RDMA multipath, failover, performance improvement, or an
 SLO.
 
-`network.rejectLoopbackPublishTargets` records the intended safety boundary.
+`network.rejectLoopbackPublishTargets` has the CSI plugins refuse a loopback
+address as a publish target. `compat.launcherRejectLoopbackFlag` has no effect:
+blockmaster has no such flag.
+
 Some blockmaster launcher flags are gated by `compat.*` settings because older
 published alpha images do not accept every v0.3 flag. Keep
-`compat.launcherDurableImplFlag`, `compat.launcherReplicationAckFlag`, and
-`compat.launcherRejectLoopbackFlag` false unless the selected image is known to
-support the corresponding flag. The default durable implementation is still
-`walstore` because that is the blockmaster binary default when the
-`--launcher-durable-impl` flag is omitted.
+`compat.launcherDurableImplFlag` and `compat.launcherReplicationAckFlag` false
+unless the selected image is known to support the corresponding flag. The
+default durable implementation is still `walstore` because that is the
+blockmaster binary default when the `--launcher-durable-impl` flag is omitted.
 
 For source-gated NVMe/TCP write-path experiments, `nvme.maxH2CDataLength` can
 be set explicitly. The chart default is `32768`; `65536` has a supported-lab
@@ -249,6 +266,10 @@ When `blockmaster.stateHostPath` is empty, the state is ephemeral:
 stores its local state in an `emptyDir`, not in a node directory that you can
 mount. That state is discarded when the Pod is removed from its node or
 replaced. It survives a container restart within the same Pod.
+Blockmaster's records go with its Pod in the same way, and when they are gone
+blockmaster starts no replica while those of the old volumes are there: delete
+their Deployments (label `app=sw-blockvolume`). Do the same after a switch from
+ephemeral state to a state path.
 
 ## Current Boundary
 
@@ -276,5 +297,13 @@ replaced. It survives a container restart within the same Pod.
   directory and that no file in it has a second name elsewhere, and give the
   files to 65532:65532.
 - Dynamic node discovery/onboarding is not yet handled by this chart. For now,
-  update `blockNodes` and run `helm upgrade`.
+  update `blockNodes` and run `helm upgrade`. blockmaster reads `blockNodes`
+  only at its start, and the upgrade does not start it again. First check, on
+  blockmaster's node, that the directory of `blockmaster.stateHostPath` is there
+  and holds the state of this blockmaster; its disk may not be mounted, or the
+  node may have been replaced. Then restart blockmaster yourself:
+  `kubectl -n <namespace> rollout restart deployment/sw-blockmaster`. With
+  `blockmaster.stateHostPath: ""` a restart loses the volumes. A node that you
+  take out of the list stays known to blockmaster: its volumes stay, and new ones
+  can still go to it.
 - Operator-managed node discovery, repair, and upgrade flows are future work.

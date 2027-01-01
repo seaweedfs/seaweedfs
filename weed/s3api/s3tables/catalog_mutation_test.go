@@ -595,3 +595,23 @@ func TestCatalogMutationRetriesALockHandoff(t *testing.T) {
 	assert.Equal(t, 1, calls)
 	assert.Equal(t, 1, counterOf(fs))
 }
+
+// A catalog write outlives its client, but not its deadline, and has one when
+// the request set none.
+func TestWriteContextIsAlwaysLimited(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	writeCtx, done := WriteContext(ctx)
+	defer done()
+	_, limited := writeCtx.Deadline()
+	assert.True(t, limited)
+	assert.NoError(t, writeCtx.Err())
+
+	deadline := time.Now().Add(time.Hour)
+	ctx, cancel = context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	writeCtx, done = WriteContext(ctx)
+	defer done()
+	kept, _ := writeCtx.Deadline()
+	assert.Equal(t, deadline, kept)
+}

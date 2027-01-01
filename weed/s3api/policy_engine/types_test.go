@@ -69,6 +69,40 @@ func TestSubmittedPolicyRefusesUnknownElements(t *testing.T) {
 	}
 }
 
+// An empty name and an operator that no engine has match no request. A policy
+// that is stored already is still read, for its other statements.
+func TestSubmittedPolicyRefusesWhatNeverMatches(t *testing.T) {
+	const resource, condition = `"Resource":"arn:aws:s3:::b/*"`, `"Action":"s3:*","Resource":"*","Condition":`
+	for _, tc := range []struct{ elements, want string }{
+		{`"Action":["s3:GetObject","s3:PutObject"],` + resource, ""},
+		{`"Action":"s3:*","Resource":null,"NotResource":"arn:aws:s3:::b/*"`, ""},
+		{condition + `{"StringNotEqualsIfExists":{"aws:username":"a"},"ForAnyValue:StringLike":{"aws:username":"a*"}}`, ""},
+		{condition + `{"StringLikeIgnoreCase":{"aws:username":"a*"},"StringNotLikeIgnoreCase":{"aws:username":"b*"}}`, ""},
+		{resource, "action"},
+		{`"Action":null,` + resource, "Action"},
+		{`"Action":["s3:GetObject",""],` + resource, "Action"},
+		{`"Action":"s3:*","Resource":""`, "Resource"},
+		{`"Action":"s3:*","NotResource":["arn:aws:s3:::b/*",""]`, "NotResource"},
+		{condition + `{"StringEqual":{"aws:username":"a"}}`, "StringEqual"},
+		{condition + `{"StringLikeIgnoreCaseIfExists":{"aws:username":"a*"}}`, "StringLikeIgnoreCaseIfExists"},
+		{condition + `{"BoolIgnoreCase":{"aws:SecureTransport":"false"}}`, "BoolIgnoreCase"},
+	} {
+		policy := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny",` + tc.elements + `}]}`
+		var submitted SubmittedPolicy
+		err := json.Unmarshal([]byte(policy), &submitted)
+		if err == nil {
+			err = ValidatePolicy(&submitted.PolicyDocument)
+		}
+		if tc.want == "" {
+			assert.NoError(t, err, policy)
+		} else {
+			assert.ErrorContains(t, err, tc.want, policy)
+		}
+		var stored PolicyDocument
+		assert.NoError(t, json.Unmarshal([]byte(policy), &stored), policy)
+	}
+}
+
 func TestPolicyDocumentRejectsNull(t *testing.T) {
 	var document PolicyDocument
 	assert.Error(t, json.Unmarshal([]byte("null"), &document))

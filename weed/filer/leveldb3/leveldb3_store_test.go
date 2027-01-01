@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/store_test"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -314,6 +315,82 @@ func TestFolderNamedLikeTheDefaultDatabase(t *testing.T) {
 	}
 	if names := list("/"); !slices.Equal(names, []string{"buckets", "etc"}) {
 		t.Errorf("the root holds %v after %s was emptied", names, folder)
+	}
+}
+
+// Where the disk takes another spelling for the folder of the default database,
+// a bucket of that name does not stand for the root either.
+func TestFolderThatLeadsToTheDefaultDatabase(t *testing.T) {
+	for _, bucket := range []string{"_MAIN", "link"} {
+		t.Run(bucket, func(t *testing.T) {
+			dir := t.TempDir()
+			store := &LevelDB3Store{}
+			if err := store.initialize(dir); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { store.Shutdown() }()
+			if bucket == "link" {
+				if err := os.Symlink(DEFAULT, filepath.Join(dir, bucket)); err != nil {
+					t.Skipf("symlink: %v", err)
+				}
+			}
+			ctx := context.Background()
+			folder := util.FullPath("/buckets/" + bucket)
+			assertFound := func(path util.FullPath, want bool) {
+				t.Helper()
+				if _, err := store.FindEntry(ctx, path); want && err != nil || !want && !errors.Is(err, filer_pb.ErrNotFound) {
+					t.Fatalf("find %s: %v, want found %v", path, err, want)
+				}
+			}
+			insert := func(path util.FullPath, mode os.FileMode) {
+				t.Helper()
+				if err := store.InsertEntry(ctx, &filer.Entry{FullPath: path, Attr: filer.Attr{Mode: mode}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			insert("/etc/conf", 0644)
+			assertFound(folder.Child("etc").Child("conf"), false)
+			store.OnBucketCreation(bucket)
+			insert(folder.Child("a"), os.ModeDir|0755)
+			insert(folder.Child("a").Child("b"), 0644)
+			assertFound(folder.Child("a").Child("b"), true)
+			assertFound("/a/b", false)
+
+			if err := store.DeleteFolderChildren(ctx, folder); err != nil {
+				t.Fatal(err)
+			}
+			store.OnBucketDeletion(bucket)
+			assertFound(folder.Child("a").Child("b"), false)
+			assertFound("/etc/conf", true)
+			if _, err := os.Stat(filepath.Join(dir, DEFAULT, "CURRENT")); err != nil {
+				t.Fatalf("the default database after %s was deleted: %v", folder, err)
+			}
+
+			// A store that only reads can open one folder twice.
+			store.Shutdown()
+			store = &LevelDB3Store{ReadOnly: true}
+			if err := store.initialize(dir); err != nil {
+				t.Fatal(err)
+			}
+			assertFound("/etc/conf", true)
+			assertFound(folder.Child("etc").Child("conf"), false)
+		})
+	}
+}
+
+func TestBucketWithItsOwnFolderStaysABucket(t *testing.T) {
+	dir := t.TempDir()
+	store := &LevelDB3Store{}
+	if err := store.initialize(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	if err := os.Mkdir(filepath.Join(dir, "_Main"), 0755); err != nil {
+		t.Skipf("the disk ignores case: %v", err)
+	}
+	if _, bucket, _, err := store.findDB("/buckets/_Main/a", false, true); err != nil || bucket != "_Main" {
+		t.Fatalf("entries of _Main are in %q: %v", bucket, err)
 	}
 }
 

@@ -2,6 +2,7 @@ package mount
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	hpb "github.com/seaweedfs/seaweedfs/weed/pb/mount_handover_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // Handover state: what a new `weed mount` process needs, beyond the FUSE
@@ -183,12 +185,17 @@ func (wfs *WFS) ExportHandoverState(w io.Writer) (err error) {
 		Signature: wfs.signature,
 		PosixSid:  wfs.posixSid,
 
+		PosixRound:                 wfs.posixRound.Load(),
 		MetaResumeTsNs:             metaResumeTsNs,
 		MetaResumeIsStreamPosition: wfs.handoverMetaTsNs == 0 || wfs.handoverMetaIsStreamPosition,
 		RoutedLocks:                wfs.crossMountLocks(),
 	}
 	if wfs.exportedHandles != nil {
 		identity.NfsOwner = wfs.exportedHandles.owner
+	}
+	if wfs.rootACL.Load() != nil {
+		root, _, _ := wfs.maybeLoadEntry(context.Background(), util.FullPath(wfs.option.FilerMountRootPath))
+		identity.RootAcl = root.GetExtended()[accessACLKey]
 	}
 	if err := e.write(&hpb.HandoverFrame{Body: &hpb.HandoverFrame_Identity{Identity: identity}}); err != nil {
 		return err
@@ -217,6 +224,10 @@ func (wfs *WFS) ExportHandoverState(w io.Writer) (err error) {
 	}
 	return bw.Flush()
 }
+
+// handoverRoundMargin is for the rounds of renewals that the old mount still begins
+// once it has written the last one down.
+const handoverRoundMargin = time.Minute
 
 // handoverEventSettleWait bounds how long an export waits for the metadata
 // events already received to reach the open files. A variable for tests.
@@ -436,6 +447,10 @@ func (wfs *WFS) installHandover(imp *handoverImport) error {
 
 	wfs.signature = imp.identity.Signature
 	wfs.posixSid = imp.identity.PosixSid
+	wfs.posixRound.Store(imp.identity.PosixRound + int64(handoverRoundMargin))
+	if _, ok := aclMode(imp.identity.RootAcl); ok {
+		wfs.keepRootACL(imp.identity.RootAcl)
+	}
 	wfs.handoverMetaTsNs = imp.identity.MetaResumeTsNs
 	wfs.handoverMetaIsStreamPosition = imp.identity.MetaResumeIsStreamPosition
 	if wfs.metaCache != nil {

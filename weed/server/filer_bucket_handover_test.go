@@ -167,7 +167,12 @@ func TestBucketIsHandedOverAndGivenBack(t *testing.T) {
 	require.Eventually(t, func() bool { return len(bucketContents(t, other)) == len(want) }, 5*time.Second, 20*time.Millisecond)
 	require.Equal(t, want, bucketContents(t, other))
 	for _, fs := range filers {
-		require.Empty(t, fs.bucketShards.uses)
+		// a hand-over ends a little after the master names the new owner
+		require.Eventually(t, func() bool {
+			fs.bucketShards.usesMu.Lock()
+			defer fs.bucketShards.usesMu.Unlock()
+			return len(fs.bucketShards.uses) == 0
+		}, 20*time.Second, 20*time.Millisecond)
 	}
 
 	// a copy that can not be asked leaves the bucket where it is

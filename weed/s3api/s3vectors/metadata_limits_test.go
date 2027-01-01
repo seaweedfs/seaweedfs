@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -180,7 +181,9 @@ func TestFilterConstraints(t *testing.T) {
 				map[string]interface{}{"year": map[string]interface{}{"$eq": 1990}},
 				map[string]interface{}{"label": map[string]interface{}{"$in": []interface{}{"a", "b"}}},
 			}},
-		}}, 3},
+		}}, 4},
+		{"list of values", map[string]interface{}{"region": map[string]interface{}{"$in": []interface{}{"a", "b", "c"}}}, 3},
+		{"empty list", map[string]interface{}{"region": map[string]interface{}{"$nin": []interface{}{}}}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := filterConstraints(tc.filter); got != tc.want {
@@ -220,6 +223,54 @@ func TestQueryVectorsFilterConstraintLimit(t *testing.T) {
 	}
 	if w := query(orFilter(queryFilterMaxConstraints)); strings.Contains(w.Body.String(), "constraints") {
 		t.Fatalf("%d constraints refused: %d %s", queryFilterMaxConstraints, w.Code, w.Body.String())
+	}
+}
+
+func TestFilterLimits(t *testing.T) {
+	field := func(key, op string, operand interface{}) map[string]interface{} {
+		return map[string]interface{}{key: map[string]interface{}{op: operand}}
+	}
+	values := func(n int, text string) []interface{} {
+		return slices.Repeat([]interface{}{text}, n)
+	}
+	nested := func(filter map[string]interface{}, depth int) map[string]interface{} {
+		for range depth {
+			filter = map[string]interface{}{"$and": []interface{}{filter}}
+		}
+		return filter
+	}
+	longestKey := strings.Repeat("k", queryFilterKeyMaxLength)
+	for _, tc := range []struct {
+		name   string
+		filter map[string]interface{}
+		want   string
+	}{
+		{"none", nil, ""},
+		{"most values", field("k", "$in", values(queryFilterMaxConstraints, "v")), ""},
+		{"longest values", field("k", "$nin", values(queryFilterMaxConstraints, strings.Repeat("v", filterableStringMaxBytes))), ""},
+		{"longest key", field(longestKey, "$eq", "v"), ""},
+		{"deepest", nested(field("k", "$in", values(1, "v")), queryFilterMaxDepth), ""},
+		{"too many values", field("k", "$in", values(queryFilterMaxConstraints+1, "v")), "constraints"},
+		{"too many values in two lists", map[string]interface{}{"$or": []interface{}{
+			field("a", "$in", values(queryFilterMaxConstraints, "v")), field("b", "$nin", values(1, "v")),
+		}}, "constraints"},
+		{"too long a key", field(longestKey+"k", "$eq", "v"), "key"},
+		{"too long", field("k", "$eq", strings.Repeat("v", queryFilterMaxBytes)), "bytes"},
+		{"too deep", nested(field("k", "$in", values(1, "v")), queryFilterMaxDepth+1), "nested"},
+	} {
+		err := checkFilterConstraints(tc.filter)
+		if tc.want != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s: %v, want an error on %s", tc.name, err, tc.want)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+		if _, err := translateFilter(tc.filter); err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+		}
 	}
 }
 
@@ -267,5 +318,26 @@ func TestMetadataSizeCountsHTMLCharactersOnce(t *testing.T) {
 	}
 	if err := checkVectorMetadata("a", filterable, nil); err != nil {
 		t.Fatalf("%d bytes of filterable metadata as sent: %v", sent, err)
+	}
+}
+
+func TestQueryFilterLengthIsCheckedBeforeDecoding(t *testing.T) {
+	var req QueryVectorsRequest
+	long := `{"filter":{"$and":[` + strings.Repeat(`{"":0},`, 6*queryFilterMaxBytes/7) + `{}]}}`
+	if err := json.Unmarshal([]byte(long), &req); err == nil || !strings.Contains(err.Error(), "filter is longer") {
+		t.Errorf("long filter: %v", err)
+	}
+
+	// the most text that checkFilterConstraints takes, with every character escaped
+	values := make([]string, queryFilterMaxConstraints)
+	for i := range values {
+		values[i] = `"` + strings.Repeat(`\u0022`, filterableStringMaxBytes) + `"`
+	}
+	full := `{"filter":{"a":{"$in":[` + strings.Join(values, ",") + `]}}}`
+	if err := json.Unmarshal([]byte(full), &req); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkFilterConstraints(req.Filter); err != nil {
+		t.Error(err)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"path"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -346,12 +347,17 @@ func compactGeo(t *testing.T, client filer_pb.SeaweedFilerClient, setup tableSet
 	return result
 }
 
-// compactedFiles is every compact-*.parquet in the table's data directory.
+// isCompacted tells by a data file's name that compaction wrote it.
+func isCompacted(name string) bool {
+	return strings.HasPrefix(name, "compact-") || strings.HasPrefix(name, "spatial-v1-")
+}
+
+// compactedFiles is every file compaction wrote in the table's data directory.
 func compactedFiles(t *testing.T, fs *fakeFilerServer, setup tableSetup) map[string][]byte {
 	t.Helper()
 	out := map[string][]byte{}
 	for _, e := range fs.listDir(path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath(), "data")) {
-		if strings.HasPrefix(e.Name, "compact-") {
+		if isCompacted(e.Name) {
 			out[e.Name] = e.Content
 		}
 	}
@@ -389,4 +395,60 @@ func currentDataEntries(t *testing.T, client filer_pb.SeaweedFilerClient, setup 
 		out = append(out, entries...)
 	}
 	return out
+}
+
+// writeGeoRowGroups is writeGeoParquet with row groups of a fixed number of rows.
+func writeGeoRowGroups(t *testing.T, rows []geoRow, rowGroupRows int64) []byte {
+	t.Helper()
+	data := writeGeoParquet(t, rows, "")
+	f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	w := parquet.NewWriter(&out, f.Schema(), parquet.MaxRowsPerRowGroup(rowGroupRows))
+	if _, err := parquet.CopyRows(w, parquet.NewReader(f)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+func sortGeoRows(rows []geoRow, keys map[int64]int64) []geoRow {
+	sort.Slice(rows, func(i, j int) bool { return keys[rows[i].ID] < keys[rows[j].ID] })
+	return rows
+}
+
+// addColumn rewrites a Parquet file with one more, all-null, column at the end.
+func addColumn(t *testing.T, data []byte) []byte {
+	t.Helper()
+	f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaves := len(f.Schema().Columns())
+	extra := lineageField{Node: parquet.FieldID(parquet.Optional(parquet.Leaf(parquet.Int64Type)), 99), name: "extra"}
+	fields := &orderedGroup{Node: parquet.Group{}, fields: append(append([]parquet.Field{}, f.Schema().Fields()...), extra)}
+	var out bytes.Buffer
+	w := parquet.NewWriter(&out, parquet.NewSchema("table", fields))
+	rows := make([]parquet.Row, 100)
+	reader := parquet.NewReader(f)
+	for {
+		n, err := reader.ReadRows(rows)
+		for i := range rows[:n] {
+			rows[i] = append(rows[i], parquet.NullValue().Level(0, 0, leaves))
+		}
+		if _, werr := w.WriteRows(rows[:n]); werr != nil {
+			t.Fatal(werr)
+		}
+		if err != nil {
+			break
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
 }

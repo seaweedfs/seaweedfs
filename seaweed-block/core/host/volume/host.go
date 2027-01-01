@@ -323,6 +323,18 @@ type Host struct {
 	loops int
 }
 
+// supportsLine tells whether this host has the replica role under the line of
+// fact, where before is the last line of another primary that it knew. A master
+// that has just started leaves a replica out of the set until it has heard its
+// address. The set of a line does not change without a new epoch or endpoint
+// version, as on the primary (UpdateReplicaSet): nobody was excluded.
+func (h *Host) supportsLine(before, fact *control.AssignmentFact) bool {
+	h.selfFenceMu.Lock()
+	defer h.selfFenceMu.Unlock()
+	return h.selfRole == selfRoleReplica && h.selfEpoch == fact.GetEpoch() &&
+		before.GetReplicaId() == fact.GetReplicaId() && before.GetEndpointVersion() == fact.GetEndpointVersion()
+}
+
 // LastOtherLine returns the most recent VOLUME authority fact
 // that names a replica other than self. Operators can use this
 // to detect "this volume process has been superseded" without
@@ -1383,7 +1395,16 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 		// Another replica is authoritative for this volume line. Record that
 		// line first so AdapterProjectionView can keep this replica frontend-
 		// unhealthy even if its local engine is otherwise caught up.
+		before := h.LastOtherLine()
 		h.recordOtherLine(fact)
+		// The frontend admits no more writes, but one that it admitted before
+		// may still be on its way to the log. It must not take an LSN there:
+		// the other replica numbers the entries now. Before the role call,
+		// which lets that replica's entries in, or records its epoch from the
+		// next LSN on.
+		if f, ok := h.getReplication().(storage.LocalWriteFencer); ok {
+			f.FenceLocalWrites()
+		}
 		if info, ok := decodeSelfPeerAssignment(fact, h.cfg.ReplicaID); ok {
 			if blocked, reason := h.deferIfReadinessBlocked(fact, applySeq); blocked {
 				h.log.Printf("blockvolume: volume %s local readiness blocked (%s); NOT admitting supporting replica %s at epoch=%d EV=%d",
@@ -1418,6 +1439,11 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 			}
 			h.completeSupportingIfCurrentLocked(info, fact.ReplicaId)
 			h.selfFenceMu.Unlock()
+			return
+		}
+		if h.supportsLine(before, fact) {
+			h.log.Printf("blockvolume: volume %s the line %s@%d (EV=%d) came again without this replica %s: its role under that line stays",
+				h.cfg.VolumeID, fact.ReplicaId, fact.Epoch, fact.EndpointVersion, h.cfg.ReplicaID)
 			return
 		}
 		// The new authoritative set excludes us: close assignment-gated
@@ -1547,6 +1573,10 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 		h.log.Printf("blockvolume: volume %s could not fence its own replica listener at epoch %d: %v — NOT applying to adapter (fail-closed)",
 			h.cfg.VolumeID, info.Epoch, err)
 		return
+	}
+	// No replicated entry lands any more: this node numbers the entries again.
+	if f, ok := rv.(storage.LocalWriteFencer); ok {
+		f.AdmitLocalWrites()
 	}
 	// A node taking the primary role from another role holds entries it
 	// applied as a replica, which never passed its own ship order: move the

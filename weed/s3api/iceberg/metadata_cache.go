@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/apache/iceberg-go/table"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
 // tableMetadataCache keeps the parsed and rendered forms of recently read table
@@ -77,7 +78,7 @@ func newMetadataCache(maxBytes int) *metadataCache {
 func (c *metadataCache) parse(bucket, location string, source []byte) (*cachedMetadata, error) {
 	cost := len(source) * metadataCostFactor
 	if location == "" || cost > c.max/4 {
-		md, err := table.ParseMetadataBytes(source)
+		md, err := s3tables.ParseTableMetadata(source)
 		if err != nil {
 			return nil, err
 		}
@@ -98,7 +99,7 @@ func (c *metadataCache) parse(bucket, location string, source []byte) (*cachedMe
 
 	// parse a private copy: the parsed form may keep slices of its input
 	own := bytes.Clone(source)
-	md, err := table.ParseMetadataBytes(own)
+	md, err := s3tables.ParseTableMetadata(own)
 	if err != nil {
 		return nil, err
 	}

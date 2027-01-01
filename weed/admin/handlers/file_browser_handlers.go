@@ -467,13 +467,16 @@ func exportExcludedPrefixes(r *http.Request) []string {
 	return prefixes
 }
 
-// fetchFileContent fetches file content via the filer gRPC service. It is
-// used for the "view as text" path, so the maxBytes cap matches the 1 MB
-// limit the caller already applies before invoking us.
-func (h *FileBrowserHandlers) fetchFileContent(filePath string, timeout time.Duration) (string, error) {
+// fetchFileContent fetches a text file to view. more is true if it is larger
+// than the viewer shows: it can have grown since the caller looked at its size.
+func (h *FileBrowserHandlers) fetchFileContent(filePath string, timeout time.Duration) (content string, more bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return h.fetchFileContentGrpc(ctx, filePath, 0)
+	data, more, err := h.fetchFileContentGrpc(ctx, filePath, maxViewFileSize)
+	if err != nil || more {
+		return "", more, err
+	}
+	return string(data), false, nil
 }
 
 // DownloadFile streams a file straight from the volume servers via the filer
@@ -592,18 +595,18 @@ func (h *FileBrowserHandlers) ViewFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isKnownTextType {
-		// Limit text file size for viewing (max 1MB)
-		if fileEntry.Size > 1024*1024 {
-			viewable = false
-			reason = "File too large for viewing (>1MB)"
-		} else {
+		tooLarge := fileEntry.Size > maxViewFileSize
+		if !tooLarge {
 			// Fetch file content from filer
 			var err error
-			content, err = h.fetchFileContent(filePath, 30*time.Second)
+			content, tooLarge, err = h.fetchFileContent(filePath, 30*time.Second)
 			if err != nil {
 				reason = err.Error()
 			}
-			viewable = (err == nil)
+			viewable = err == nil && !tooLarge
+		}
+		if tooLarge {
+			reason = "File too large for viewing (>1MB)"
 		}
 	} else {
 		// Not a text file, but might be viewable as image or PDF
@@ -826,14 +829,14 @@ func (h *FileBrowserHandlers) formatBytes(bytes int64) string {
 func (h *FileBrowserHandlers) isLikelyTextFile(filePath string, maxCheckSize int64) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	content, err := h.fetchFileContentGrpc(ctx, filePath, int(maxCheckSize))
+	content, _, err := h.fetchFileContentGrpc(ctx, filePath, maxCheckSize)
 	if err != nil {
 		return false
 	}
 	if len(content) == 0 {
 		return true
 	}
-	return h.isPrintableText([]byte(content))
+	return h.isPrintableText(content)
 }
 
 // Helper function to check if content is printable text

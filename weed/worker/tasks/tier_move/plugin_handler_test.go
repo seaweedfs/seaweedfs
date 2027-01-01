@@ -132,9 +132,9 @@ func TestBuildProposalNamesTheVolume(t *testing.T) {
 	if proposal.Parameters["volume_id"].GetInt64Value() != 7 || proposal.Parameters["collection"].GetStringValue() != "logs" {
 		t.Errorf("parameters = %v", proposal.Parameters)
 	}
-	// two 300 MiB copies at the default 20 MiB/s, and five minutes more
-	if got := proposal.Parameters["estimated_runtime_seconds"].GetInt64Value(); got != 330 {
-		t.Errorf("estimated_runtime_seconds = %d, want 330", got)
+	// two reads and two copies of 300 MiB at the default 20 MiB/s, and five minutes more
+	if got := proposal.Parameters["estimated_runtime_seconds"].GetInt64Value(); got != 360 {
+		t.Errorf("estimated_runtime_seconds = %d, want 360", got)
 	}
 	if proposal.Summary != "Move volume 7 from ssd to hdd" {
 		t.Errorf("summary = %q", proposal.Summary)
@@ -187,7 +187,8 @@ func TestEstimatedRuntimeCountsTheCopiesTheMoveMakes(t *testing.T) {
 	}{
 		"to_replication 002 adds two copies": {single, shell.TierMoveOptions{IoBytePerSecond: 10 * mib, ToReplication: "002"}, 3*3072 + 300},
 		"same replication":                   {single, shell.TierMoveOptions{IoBytePerSecond: 10 * mib}, 3072 + 300},
-		"two replicas at the default rate":   {volumeFact{size: uint64(30 * gib), replicas: 2, copies: 2}, shell.TierMoveOptions{}, 2*1536 + 300},
+		"two replicas at the default rate":   {volumeFact{size: uint64(30 * gib), replicas: 2, copies: 2}, shell.TierMoveOptions{}, 2*1536 + 2*1536 + 300},
+		"the reads have no configured rate":  {volumeFact{size: uint64(30 * gib), replicas: 2, copies: 2}, shell.TierMoveOptions{IoBytePerSecond: 10 * mib}, 2*1536 + 2*3072 + 300},
 	} {
 		if got := estimatedRuntimeSeconds(tc.fact, tc.options); got != tc.want {
 			t.Errorf("%s: estimatedRuntimeSeconds = %d, want %d", name, got, tc.want)

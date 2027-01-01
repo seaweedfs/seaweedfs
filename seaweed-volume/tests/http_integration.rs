@@ -284,6 +284,45 @@ async fn metrics_router_serves_metrics() {
 }
 
 #[tokio::test]
+async fn unknown_method_is_no_metric_label() {
+    seaweed_volume::metrics::register_metrics();
+    let (state, _tmp) = test_state();
+    for (app, method) in [
+        (build_admin_router(state.clone()), "BREWADMIN"),
+        (build_public_router(state.clone()), "BREWPUBLIC"),
+    ] {
+        app.oneshot(
+            Request::builder()
+                .method(method)
+                .uri("/1,0000000001")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+
+    let response = build_metrics_router()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let text = String::from_utf8(body_bytes(response).await).unwrap();
+    assert!(!text.contains("BREW"), "{text}");
+    for metric in ["in_flight_requests", "request_total", "request_seconds_count"] {
+        assert!(
+            text.lines()
+                .any(|line| line.contains(metric) && line.contains("type=\"INVALID\"")),
+            "no INVALID in {metric}: {text}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn admin_router_rejects_non_whitelisted_uploads() {
     let (state, _tmp) = test_state_with_whitelist(vec!["127.0.0.1".to_string()]);
     let app = build_admin_router(state);

@@ -26,7 +26,7 @@ import (
 // ~10 lines of scenario logic.
 func TestComponent_HappyCatchUp(t *testing.T) {
 	component.RunMatrix(t, func(t *testing.T, c *component.Cluster) {
-		c.WithReplicas(1).Start()
+		c.WithReplicas(1).WithPrimaryStorageWrap(retainWAL).Start()
 		c.PrimaryWriteN(20)
 		c.PrimarySync()
 
@@ -160,7 +160,7 @@ func TestComponent_TwoReplicas_BothConverge(t *testing.T) {
 // the rest of the way.
 func TestComponent_PartialReplicaThenCatchUp(t *testing.T) {
 	component.RunMatrix(t, func(t *testing.T, c *component.Cluster) {
-		c.WithReplicas(1).WithApplyGate().Start()
+		c.WithReplicas(1).WithApplyGate().WithPrimaryStorageWrap(retainWAL).Start()
 		// Stage 1: primary + replica both have LBAs 0..4.
 		for i := 0; i < 5; i++ {
 			data := make([]byte, component.DefaultBlockSize)
@@ -190,7 +190,7 @@ func TestComponent_PartialReplicaThenCatchUp(t *testing.T) {
 // per-substrate label assertion.
 func TestComponent_RecoveryModeLabel_Walstore(t *testing.T) {
 	component.RunSubstrate(t, "walstore", component.Walstore, func(t *testing.T, c *component.Cluster) {
-		c.WithReplicas(1).Start()
+		c.WithReplicas(1).WithPrimaryStorageWrap(retainWAL).Start()
 		c.PrimaryWriteN(3)
 		c.PrimarySync()
 

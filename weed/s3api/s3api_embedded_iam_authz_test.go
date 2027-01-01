@@ -2,19 +2,23 @@ package s3api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -405,11 +409,11 @@ func testIamActionsMatchWhatTheyName(t *testing.T, account string) {
 		{"user", "UserName", "CreateUser GetUser UpdateUser DeleteUser SetUserStatus TagUser UntagUser ListUserTags " +
 			"CreateAccessKey UpdateAccessKey DeleteAccessKey ListAccessKeys PutUserPolicy GetUserPolicy DeleteUserPolicy ListUserPolicies " +
 			"AttachUserPolicy DetachUserPolicy ListAttachedUserPolicies ListGroupsForUser"},
-		{"user", "ParentUser", "CreateServiceAccount"},
+		{"user", "ParentUser", "CreateServiceAccount ListServiceAccounts"},
 		{"group", "GroupName", "CreateGroup GetGroup UpdateGroup DeleteGroup AddUserToGroup RemoveUserFromGroup " +
 			"PutGroupPolicy GetGroupPolicy DeleteGroupPolicy ListGroupPolicies AttachGroupPolicy DetachGroupPolicy ListAttachedGroupPolicies"},
-		{"role", "RoleName", "CreateRole GetRole DeleteRole UpdateAssumeRolePolicy AttachRolePolicy DetachRolePolicy ListAttachedRolePolicies " +
-			"PutRolePolicy GetRolePolicy DeleteRolePolicy ListRolePolicies ListInstanceProfilesForRole"},
+		{"role", "RoleName", "CreateRole GetRole DeleteRole UpdateAssumeRolePolicy UpdateRole UpdateRoleDescription AttachRolePolicy DetachRolePolicy ListAttachedRolePolicies " +
+			"PutRolePolicy GetRolePolicy DeleteRolePolicy ListRolePolicies TagRole UntagRole ListRoleTags ListInstanceProfilesForRole"},
 		{"policy", "PolicyName", "CreatePolicy"},
 		{"policy", "PolicyArn", "GetPolicy DeletePolicy ListEntitiesForPolicy CreatePolicyVersion GetPolicyVersion DeletePolicyVersion ListPolicyVersions"},
 	} {
@@ -426,6 +430,105 @@ func testIamActionsMatchWhatTheyName(t *testing.T, account string) {
 			assert.Equal(t, s3err.ErrAccessDenied, authorize(c.kind+"-not", "alice"), action)
 			assert.Equal(t, s3err.ErrNone, authorize(c.kind+"-not", "bob"), action)
 			assert.Equal(t, s3err.ErrNone, authorize("any", "alice"), action)
+		}
+	}
+}
+
+// configStore is a store that loads s3cfg, or fails without one.
+type configStore struct {
+	credential.CredentialStore
+	s3cfg *iam_pb.S3ApiConfiguration
+}
+
+func (s *configStore) GetName() credential.CredentialStoreTypeName { return credential.StoreTypeMemory }
+
+func (s *configStore) LoadConfiguration(context.Context) (*iam_pb.S3ApiConfiguration, error) {
+	if s.s3cfg == nil {
+		return nil, errors.New("not available")
+	}
+	return s.s3cfg, nil
+}
+
+// An action on an access key or a service account is for the user that has it,
+// whatever user the request names besides.
+func TestAuthorizeIamActionMatchesTheOwnerOfAKey(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	s3cfg := &iam_pb.S3ApiConfiguration{}
+	for _, name := range []string{"alice", "bob"} {
+		s3cfg.Identities = append(s3cfg.Identities, &iam_pb.Identity{Name: name, Credentials: []*iam_pb.Credential{{AccessKey: "key-" + name}}})
+		// the id keeps the name that the parent had when the account was made
+		s3cfg.ServiceAccounts = append(s3cfg.ServiceAccounts, &iam_pb.ServiceAccount{Id: "sa:before:" + name, ParentUser: name,
+			Credential: &iam_pb.Credential{AccessKey: "sa-key-" + name}})
+	}
+	iam.credentialManager = &credential.CredentialManager{Store: &configStore{s3cfg: s3cfg}}
+	require.NoError(t, iam.PutPolicy("only", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"arn:aws:iam:::user/alice"}]}`))
+	require.NoError(t, iam.PutPolicy("not", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"*"},{"Effect":"Deny","Action":"iam:*","Resource":"arn:aws:iam:::user/alice"}]}`))
+	require.NoError(t, iam.PutPolicy("any", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"arn:aws:iam:::*"}]}`))
+
+	for _, c := range []struct{ action, param, prefix string }{
+		{"GetAccessKeyLastUsed", "AccessKeyId", "key-"},
+		{"GetAccessKeyLastUsed", "AccessKeyId", "sa-key-"},
+		{"GetServiceAccount", "ServiceAccountId", "sa:before:"},
+		{"UpdateServiceAccount", "ServiceAccountId", "sa:before:"},
+		{"DeleteServiceAccount", "ServiceAccountId", "sa:before:"},
+	} {
+		authorize := func(policyName, owner, userName string) s3err.ErrorCode {
+			r := iamFormRequest(t, url.Values{"Action": {c.action}, c.param: {c.prefix + owner}, "UserName": {userName}})
+			return iam.AuthorizeIamAction(r, &Identity{Name: "operator", PolicyNames: []string{policyName}}, c.action, iamTargetUserName(c.action, r))
+		}
+		assert.Equal(t, s3err.ErrNone, authorize("only", "alice", "bob"), c.action)
+		assert.Equal(t, s3err.ErrAccessDenied, authorize("only", "bob", "alice"), c.action)
+		assert.Equal(t, s3err.ErrAccessDenied, authorize("not", "alice", "bob"), c.action)
+		assert.Equal(t, s3err.ErrNone, authorize("not", "bob", "alice"), c.action)
+		assert.Equal(t, s3err.ErrNone, authorize("any", "alice", ""), c.action)
+		// one that is not there is left to the action, which answers NoSuchEntity
+		assert.Equal(t, s3err.ErrNone, authorize("not", "nobody", ""), c.action)
+	}
+
+	iam.credentialManager.Store = &configStore{}
+	r := iamFormRequest(t, url.Values{"Action": {"GetServiceAccount"}, "ServiceAccountId": {"sa:before:bob"}})
+	assert.Equal(t, s3err.ErrInternalError, iam.AuthorizeIamAction(r, &Identity{Name: "operator", PolicyNames: []string{"any"}}, "GetServiceAccount", ""))
+}
+
+// A user that is renamed after the authorization takes its keys and service accounts
+// along, and the action must not go on for the new name.
+func TestIamActionOnAKeyIsForTheAuthorizedOwner(t *testing.T) {
+	for action, param := range map[string]url.Values{
+		"GetAccessKeyLastUsed": {"AccessKeyId": {"sa-key"}},
+		"GetServiceAccount":    {"ServiceAccountId": {"sa:alice:1"}},
+		"UpdateServiceAccount": {"ServiceAccountId": {"sa:alice:1"}, "Status": {"Inactive"}},
+		"DeleteServiceAccount": {"ServiceAccountId": {"sa:alice:1"}},
+	} {
+		for _, renamed := range []bool{false, true} {
+			s3cfg := &iam_pb.S3ApiConfiguration{
+				Identities:      []*iam_pb.Identity{{Name: "alice"}},
+				ServiceAccounts: []*iam_pb.ServiceAccount{{Id: "sa:alice:1", ParentUser: "alice", Credential: &iam_pb.Credential{AccessKey: "sa-key"}}},
+			}
+			api := NewEmbeddedIamApiForTest()
+			api.iam.credentialManager = &credential.CredentialManager{Store: &configStore{s3cfg: s3cfg}}
+			require.NoError(t, api.iam.PutPolicy("alice-only", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"arn:aws:iam:::user/alice"}]}`))
+			api.getS3ApiConfigurationFunc = func(loaded *iam_pb.S3ApiConfiguration) error {
+				proto.Merge(loaded, s3cfg)
+				return nil
+			}
+			api.reloadConfigurationFunc = func() error { return nil }
+
+			form := url.Values{"Action": {action}, iamAuthorizedOwner: {"bob"}} // what a client sends there does not count
+			for name, value := range param {
+				form[name] = value
+			}
+			r := iamFormRequest(t, form)
+			require.Equal(t, s3err.ErrNone, api.iam.AuthorizeIamAction(r, &Identity{Name: "operator", PolicyNames: []string{"alice-only"}}, action, ""), action)
+			if renamed {
+				s3cfg.Identities[0].Name, s3cfg.ServiceAccounts[0].ParentUser = "bob", "bob"
+			}
+			_, iamErr := api.ExecuteAction(context.Background(), r.PostForm, true, "")
+			if renamed {
+				require.NotNil(t, iamErr, action)
+				assert.Equal(t, "ConcurrentModification", iamErr.Code, action)
+			} else {
+				assert.Nil(t, iamErr, action)
+			}
 		}
 	}
 }
@@ -510,6 +613,35 @@ func TestAuthorizeIamActionMatchesRequestTagConditions(t *testing.T) {
 	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(untag("env"), identity, "UntagUser", "carol"))
 }
 
+// Roles get and lose their tags under the conditions that there are for users.
+func TestAuthorizeIamActionForTagsOfRoles(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	require.NoError(t, iam.PutPolicy("CreateOnly", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:CreateRole","Resource":"*"}]}`))
+	require.NoError(t, iam.PutPolicy("TagButNotProd", `{"Version":"2012-10-17","Statement":[`+
+		`{"Effect":"Allow","Action":["iam:CreateRole","iam:TagRole","iam:UntagRole"],"Resource":"*"},`+
+		`{"Effect":"Deny","Action":"iam:TagRole","Resource":"*","Condition":{"StringEquals":{"aws:RequestTag/env":"prod"}}},`+
+		`{"Effect":"Deny","Action":"iam:UntagRole","Resource":"*","Condition":{"ForAnyValue:StringEquals":{"aws:TagKeys":["owner"]}}}]}`))
+	authorize := func(policyName, action, parameter, value string) s3err.ErrorCode {
+		form := url.Values{"Action": {action}, "RoleName": {"app"}}
+		if parameter == "env" {
+			form.Set("Tags.member.1.Key", "env")
+			form.Set("Tags.member.1.Value", value)
+		} else if parameter != "" {
+			form.Set("TagKeys.member.1", value)
+		}
+		return iam.AuthorizeIamAction(iamFormRequest(t, form), &Identity{Name: "operator", PolicyNames: []string{policyName}}, action, "")
+	}
+
+	assert.Equal(t, s3err.ErrNone, authorize("CreateOnly", "CreateRole", "", ""))
+	assert.Equal(t, s3err.ErrAccessDenied, authorize("CreateOnly", "CreateRole", "env", "dev"), "tags need iam:TagRole")
+	assert.Equal(t, s3err.ErrNone, authorize("TagButNotProd", "CreateRole", "env", "dev"))
+	assert.Equal(t, s3err.ErrAccessDenied, authorize("TagButNotProd", "CreateRole", "env", "prod"))
+	assert.Equal(t, s3err.ErrNone, authorize("TagButNotProd", "TagRole", "env", "dev"))
+	assert.Equal(t, s3err.ErrAccessDenied, authorize("TagButNotProd", "TagRole", "env", "prod"))
+	assert.Equal(t, s3err.ErrNone, authorize("TagButNotProd", "UntagRole", "key", "env"))
+	assert.Equal(t, s3err.ErrAccessDenied, authorize("TagButNotProd", "UntagRole", "key", "owner"))
+}
+
 func TestAuthorizeIamActionTagConditionsComeFromTheActionsOwnFields(t *testing.T) {
 	iam := newIamAuthzTestIam(t)
 	require.NoError(t, iam.PutPolicy("TagOnlyTeam", `{"Version":"2012-10-17","Statement":[`+
@@ -537,12 +669,30 @@ func TestAuthorizeIamActionIgnoresAdminOfBuckets(t *testing.T) {
 		"Admin:?*":       s3err.ErrAccessDenied,
 		"Admin:*a*":      s3err.ErrAccessDenied,
 		"Admin:archive":  s3err.ErrAccessDenied,
+		"Admin:*-prod":   s3err.ErrAccessDenied,
+		"Admin:*user*":   s3err.ErrAccessDenied,
+		"*":              s3err.ErrNone,
+		"*:*":            s3err.ErrNone,
+		"*:a*":           s3err.ErrAccessDenied,
+		"*:*-prod":       s3err.ErrAccessDenied,
+		"*:*user*":       s3err.ErrAccessDenied,
+		"Adm*:a*":        s3err.ErrAccessDenied,
+
+		"iam:*":                                 s3err.ErrNone,
+		"iam:*:arn:aws:iam:::user/*-prod":       s3err.ErrNone,
+		"iam:CreateUser:arn:aws:iam:::user/new": s3err.ErrAccessDenied,
+		"*:arn:aws:iam:::user/*-prod":           s3err.ErrNone,
 	} {
 		identity := &Identity{Name: "dev", Account: &AccountAdmin, Actions: []Action{action}}
-		assert.Equal(t, want, iam.AuthorizeIamAction(iamPostRequest(""), identity, "CreateUser", "new"), action)
+		assert.Equal(t, want, iam.AuthorizeIamAction(iamPostRequest(""), identity, "CreateUser", "new-prod"), action)
+		serviceAccount := &Identity{Name: "root", Account: &AccountAdmin, Actions: []Action{s3_constants.ACTION_ADMIN}, permissionBoundary: []Action{action}}
+		assert.Equal(t, want, iam.AuthorizeIamAction(iamPostRequest(""), serviceAccount, "CreateUser", "new-prod"), "service account limited to %s", action)
 	}
-	identity := &Identity{Name: "dev", Account: &AccountAdmin, Actions: []Action{"Admin:a*"}}
-	assert.True(t, identity.CanDo(s3_constants.ACTION_WRITE, "archive", "key"), "the buckets themselves")
+	for _, action := range []Action{"Admin:a*", "*:a*"} {
+		identity := &Identity{Name: "dev", Account: &AccountAdmin, Actions: []Action{action}}
+		assert.True(t, identity.CanDo(s3_constants.ACTION_WRITE, "archive", "key"), "%s: the buckets themselves", action)
+		assert.False(t, identity.CanDo(s3_constants.ACTION_WRITE, "backup", "key"), "%s: other buckets", action)
+	}
 }
 
 // PutUserPolicy stores s3:* on every resource as the Admin action. An inline
@@ -588,6 +738,95 @@ func TestAuthorizeIamActionReadsInlinePolicies(t *testing.T) {
 				}
 				assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), dev, "CreateAccessKey", "dev"), "own keys")
 				assert.Equal(t, s3err.ErrNone, iam.VerifyActionPermission(httptest.NewRequest(http.MethodPut, "/bucket/key", nil), dev, s3_constants.ACTION_WRITE, "bucket", "key"), "s3")
+			})
+		}
+	}
+}
+
+// Inline policies of a user take effect as they are written, like attached ones.
+func TestInlineUserPolicyIsKeptAsWritten(t *testing.T) {
+	policy := func(statements ...string) string {
+		return `{"Version":"2012-10-17","Statement":[` + strings.Join(statements, ",") + `]}`
+	}
+	const (
+		allowS3     = `{"Effect":"Allow","Action":"s3:*","Resource":"*"}`
+		allowAll    = `{"Effect":"Allow","Action":"*","Resource":"*"}`
+		denyDelete  = `{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}`
+		denySecrets = `{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/secret/*"}`
+		allowRole   = `{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"arn:aws:iam:::role/deploy"}`
+		allowCreate = `{"Effect":"Allow","Action":["s3:CreateBucket","s3:GetBucketLocation"],"Resource":"arn:aws:s3:::app-*"}`
+		allowUsers  = `{"Effect":"Allow","Action":"iam:CreateUser","Resource":"*"}`
+		allowRead   = `{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}`
+		readOthers  = `{"Effect":"Allow","Action":"s3:GetObject","NotResource":"arn:aws:s3:::bucket/secret/*"}`
+	)
+	type check struct {
+		name           string
+		method         string
+		action         Action
+		bucket, object string
+	}
+	read := check{"read", http.MethodGet, s3_constants.ACTION_READ, "bucket", "key"}
+	readSecret := check{"read a secret", http.MethodGet, s3_constants.ACTION_READ, "bucket", "secret/key"}
+	write := check{"write", http.MethodPut, s3_constants.ACTION_WRITE, "bucket", "key"}
+	remove := check{"delete", http.MethodDelete, s3_constants.ACTION_WRITE, "bucket", "key"}
+	create := check{"create a bucket", http.MethodPut, s3_constants.ACTION_ADMIN, "app-1", ""}
+	createOther := check{"create another bucket", http.MethodPut, s3_constants.ACTION_ADMIN, "other", ""}
+	assume := check{"assume the role", http.MethodPost, Action("sts:AssumeRole"), "arn:aws:iam:::role/deploy", ""}
+	all := []check{read, readSecret, write, remove, create, createOther, assume}
+
+	for _, tt := range []struct {
+		name         string
+		policies     []string
+		allowed      []check
+		createsUsers bool
+	}{
+		{"all of S3 but deletes", []string{policy(allowS3, denyDelete)}, []check{read, readSecret, write, create, createOther}, false},
+		{"all but deletes", []string{policy(allowAll, denyDelete)}, []check{read, readSecret, write, create, createOther, assume}, true},
+		{"the denial first", []string{policy(denySecrets, allowS3)}, []check{read, write, remove, create, createOther}, false},
+		// s3:* alone is the Admin action, too, and that answers for roles here
+		{"the denial in another policy", []string{policy(allowS3), policy(denyDelete)}, []check{read, readSecret, write, create, createOther, assume}, false},
+		{"a denial alone", []string{policy(denyDelete)}, nil, false},
+		{"a role", []string{policy(allowRole)}, []check{assume}, false},
+		{"reads and a role", []string{policy(allowRead, allowRole)}, []check{read, readSecret, assume}, false},
+		{"some buckets to create", []string{policy(allowCreate)}, []check{create}, false},
+		{"users", []string{policy(allowUsers)}, nil, true},
+		{"all objects but some", []string{policy(readOthers)}, []check{read}, false},
+	} {
+		for _, integrated := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s integrated=%v", tt.name, integrated), func(t *testing.T) {
+				ctx := context.Background()
+				iam := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{{Name: "dev"}}).iam
+				if integrated {
+					iam.SetIAMIntegration(NewS3IAMIntegration(newTestIAMManager(t), ""))
+				}
+				api := NewEmbeddedIamApi(iam.credentialManager, iam, false)
+				// What a policy allowed before goes when it is replaced.
+				for i, document := range append([]string{policy(allowS3)}, tt.policies...) {
+					_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"PutUserPolicy"}, "UserName": {"dev"},
+						"PolicyName": {fmt.Sprint("p", max(i, 1))}, "PolicyDocument": {document}}, false, "")
+					require.Nil(t, iamErr)
+				}
+				require.NoError(t, iam.LoadS3ApiConfigurationFromCredentialManager())
+
+				dev := iam.lookupByIdentityName("dev")
+				require.NotNil(t, dev)
+				for _, c := range all {
+					want := s3err.ErrAccessDenied
+					if slices.Contains(tt.allowed, c) {
+						want = s3err.ErrNone
+					}
+					r := httptest.NewRequest(c.method, "/"+c.bucket+"/"+c.object, nil)
+					assert.Equal(t, want, iam.VerifyActionPermission(r, dev, c.action, c.bucket, c.object), c.name)
+				}
+				want := s3err.ErrAccessDenied
+				if tt.createsUsers {
+					want = s3err.ErrNone
+				}
+				assert.Equal(t, want, iam.AuthorizeIamAction(iamPostRequest(""), dev, "CreateUser", "new"), "create a user")
+
+				resp, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"GetUserPolicy"}, "UserName": {"dev"}, "PolicyName": {"p1"}}, false, "")
+				require.Nil(t, iamErr)
+				assert.JSONEq(t, tt.policies[0], resp.(*iamGetUserPolicyResponse).GetUserPolicyResult.PolicyDocument)
 			})
 		}
 	}

@@ -175,6 +175,7 @@ func (c *commandS3TablesBucket) Do(args []string, commandEnv *CommandEnv, writer
 			return parseS3TablesError(err)
 		}
 		fmt.Fprintln(writer, "Deleted table bucket")
+		listUsersOfDeletedBucket(commandEnv, writer, *name)
 	case *putPolicy:
 		if *name == "" {
 			return fmt.Errorf("-name is required")

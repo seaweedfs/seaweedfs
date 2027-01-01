@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -63,6 +64,9 @@ func TestPutObjectUploadACL(t *testing.T) {
 		{name: "custom owner read retains full control", grantHeader: s3_constants.AmzAclRead, grant: `id="upload-writer"`, grantees: []string{writer}, status: 200},
 		{name: "custom dynamic writer keeps full control", grantHeader: s3_constants.AmzAclRead, grant: `id="bucket-owner"`, unregisteredWriter: true, status: 200},
 		{name: "unknown grantee", grantHeader: s3_constants.AmzAclRead, grant: `id="unknown"`, status: 400, errorCode: "InvalidRequest"},
+		{name: "most grants with the owner's", grantHeader: s3_constants.AmzAclRead, grant: strings.Repeat(`id="bucket-owner",`, maxAclGrants-2) + `id="bucket-owner"`, grantees: slices.Repeat([]string{bucketOwner}, maxAclGrants-1), status: 200},
+		{name: "too many grants with the owner's", grantHeader: s3_constants.AmzAclRead, grant: strings.Repeat(`id="bucket-owner",`, maxAclGrants-1) + `id="bucket-owner"`, status: 400, errorCode: "MalformedACLError"},
+		{name: "too many grants", grantHeader: s3_constants.AmzAclRead, grant: strings.Repeat(`id="bucket-owner",`, maxAclGrants) + `id="bucket-owner"`, status: 400, errorCode: "MalformedACLError"},
 		{name: "unknown canned acl", acl: "invalid", status: 400, errorCode: "InvalidRequest"},
 		{name: "conflicting acl headers", acl: "public-read", grantHeader: s3_constants.AmzAclRead, grant: `id="bucket-owner"`, status: 400, errorCode: "InvalidRequest"},
 		{name: "bucket owner read", acl: "bucket-owner-read", status: 200},
@@ -391,7 +395,7 @@ func TestPutObjectUploadACL(t *testing.T) {
 			}
 			s3a.bucketConfigCache.Set(bucket, bucketConfig)
 			s3a.bucketRegistry = NewBucketRegistry(s3a)
-			s3a.bucketRegistry.LoadBucketMetadata(bucketEntry)
+			s3a.bucketRegistry.setMetadataCache(buildBucketMetadata(s3a.iam, bucketEntry))
 			if tt.versioning == s3_constants.VersioningEnabled {
 				filer.entries["/buckets/"+bucket+"/"+key+s3_constants.VersionsFolder] = &filer_pb.Entry{Name: "image.png.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
 			}

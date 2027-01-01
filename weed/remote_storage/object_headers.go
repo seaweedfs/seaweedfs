@@ -142,6 +142,10 @@ func ToMetadata(extended map[string][]byte) map[string]*string {
 			glog.Warningf("skip metadata %q: not a valid header name", k)
 			continue
 		}
+		// On a PUT it asks for the body to be unpacked, and an entry is one object.
+		if strings.EqualFold(k, s3_constants.AmzMetaSnowballAutoExtract) {
+			continue
+		}
 		name := strings.ToLower(k[len(prefix):])
 		if seen, found := sourceKeys[name]; found && seen < k {
 			continue

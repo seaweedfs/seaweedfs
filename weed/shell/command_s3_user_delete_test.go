@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -78,6 +79,9 @@ func newUserDeleteTestCommandEnv(t *testing.T, iamServer iam_pb.SeaweedIdentityA
 
 	grpcServer := grpc.NewServer()
 	iam_pb.RegisterSeaweedIdentityAccessManagementServer(grpcServer, iamServer)
+	if filerServer, ok := iamServer.(filer_pb.SeaweedFilerServer); ok {
+		filer_pb.RegisterSeaweedFilerServer(grpcServer, filerServer)
+	}
 	go func() {
 		_ = grpcServer.Serve(listener)
 	}()

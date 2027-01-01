@@ -2,11 +2,15 @@ package gcssink
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"cloud.google.com/go/storage"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/api/option"
 )
@@ -47,5 +51,17 @@ func TestDeleteEntry(t *testing.T) {
 			}
 			require.Equal(t, []string{"DELETE /storage/v1/b/bucket/o/" + object}, requests)
 		})
+	}
+}
+
+// The store is not asked for a key that it cannot hold.
+func TestGcsSinkRefusesTooLongKeys(t *testing.T) {
+	key := strings.Repeat("\u00e9", sink.MaxObjectKeyLength/2) + "k"
+	s := new(GcsSink)
+	if err := s.CreateEntry(key, &filer_pb.Entry{Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}}, nil); !errors.Is(err, filer_pb.ErrEntryNameTooLong) {
+		t.Errorf("CreateEntry = %v, want %v", err, filer_pb.ErrEntryNameTooLong)
+	}
+	if err := s.DeleteEntry(key, false, true, nil); err != nil {
+		t.Errorf("DeleteEntry = %v", err)
 	}
 }

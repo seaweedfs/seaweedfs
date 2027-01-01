@@ -144,6 +144,17 @@ func TestSnowflakeFileIdsRecordNoCeiling(t *testing.T) {
 	if got := topo.FileIdCeiling(); got != 0 {
 		t.Fatalf("ceiling %d recorded for a snowflake id", got)
 	}
+	// The ids of the largest batch are not in the next one. Those of a larger one would be.
+	first, err := topo.nextFileId(sequence.MaxSnowflakeCount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id := handOut(t, topo); id < first+sequence.MaxSnowflakeCount {
+		t.Fatalf("handed out id %d of the batch from %d again", id, first)
+	}
+	if first, err := topo.nextFileId(sequence.MaxSnowflakeCount + 1); err == nil {
+		t.Fatalf("handed out %d ids from %d, and then %d", sequence.MaxSnowflakeCount+1, first, handOut(t, topo))
+	}
 }
 
 // Assignments run side by side: no id goes out twice or at the ceiling, and
@@ -252,22 +263,23 @@ func TestFileIdDrawNearTheLargestId(t *testing.T) {
 // A needle id no master hands out, such as one under a fid a client made up,
 // pinned the sequence at the largest id, and every assignment after it failed.
 func TestOutOfRangeReportedFileKeyKeepsFileIdsComing(t *testing.T) {
-	for _, bad := range []uint64{math.MaxUint64, math.MaxUint64 - unrecordedFileIdMargin, fileIdLimit, fileIdLimit - 1, fileIdLimit - unrecordedFileIdMargin - fileIdCeilingStep} {
-		topo := newFileIdTestTopology()
+	for _, bad := range []uint64{math.MaxUint64, math.MaxUint64 - unrecordedFileIdMargin, fileIdLimit, fileIdLimit - 1, fileIdLimit - unrecordedFileIdMargin - fileIdCeilingStep, fileIdLimit - unrecordedFileIdMargin - 4*fileIdCeilingStep, fileIdLimit - reservedFileIds} {
+		topo, good := newFileIdTestTopology(), newFileIdTestTopology()
+		good.ReportMaxFileKey("good:8080", 1000)
 		topo.ReportMaxFileKey("good:8080", 1000)
 		topo.ReportMaxFileKey("bad:8080", bad)
 		topo.ReportMaxFileKey("bad:8080", bad)
 		for i := 0; i < 3; i++ {
-			if id := handOut(t, topo); id <= 1000 || id >= fileIdLimit {
-				t.Fatalf("file id %d handed out after a report of %d, want one past 1000 and below %d", id, bad, uint64(fileIdLimit))
+			if id, want := handOut(t, topo), handOut(t, good); id != want || id <= 1000 {
+				t.Fatalf("file id %d handed out after a report of %d, want %d as without it", id, bad, want)
 			}
 		}
 	}
 
 	topo := newFileIdTestTopology()
-	topo.ReportMaxFileKey("good:8080", fileIdLimit-unrecordedFileIdMargin-4*fileIdCeilingStep)
-	if _, err := topo.nextFileId(1); err != nil {
-		t.Fatalf("a report just under the limit: %v", err)
+	topo.ReportMaxFileKey("good:8080", fileIdLimit-reservedFileIds-1)
+	if id := handOut(t, topo); id < fileIdLimit-reservedFileIds {
+		t.Fatalf("file id %d handed out after a report just under the limit, want one past it", id)
 	}
 }
 

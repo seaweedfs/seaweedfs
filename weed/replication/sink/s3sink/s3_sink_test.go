@@ -61,6 +61,7 @@ func TestBuildTaggingString_ShouldURLEncodeValues(t *testing.T) {
 type capturePutRoundTripper struct {
 	uploadReq *http.Request
 	requests  []string
+	refusal   string // the error code of every answer
 }
 
 func (c *capturePutRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -71,6 +72,13 @@ func (c *capturePutRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 	if req.Body != nil {
 		_, _ = io.Copy(io.Discard, req.Body)
 		_ = req.Body.Close()
+	}
+	if c.refusal != "" {
+		return &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Body:       io.NopCloser(strings.NewReader("<Error><Code>" + c.refusal + "</Code></Error>")),
+			Request:    req,
+		}, nil
 	}
 	return &http.Response{
 		StatusCode: http.StatusOK,
@@ -269,6 +277,23 @@ func TestS3SinkCreateEntryForwardsUserMetadata(t *testing.T) {
 	require.Equal(t, "env=prod", rt.uploadReq.Header.Get("X-Amz-Tagging"))
 }
 
+func TestS3SinkCreateEntryUploadsAnArchiveAsOneObject(t *testing.T) {
+	sink, rt := newCapturingS3Sink(t)
+	entry := &filer_pb.Entry{
+		Attributes: &filer_pb.FuseAttributes{},
+		Content:    []byte("data"),
+		Extended: map[string][]byte{
+			s3_constants.AmzMetaSnowballAutoExtract: []byte("true"),
+			"X-Amz-Meta-Project":                    []byte("alpha"),
+		},
+	}
+	require.NoError(t, sink.CreateEntry("/dir/a.zip", entry, nil))
+
+	require.Equal(t, []string{"PUT /bucket/dir/a.zip"}, rt.requests)
+	require.Equal(t, "alpha", rt.uploadReq.Header.Get("X-Amz-Meta-Project"))
+	require.Empty(t, rt.uploadReq.Header.Values(s3_constants.AmzMetaSnowballAutoExtract))
+}
+
 func TestS3SinkCreateEntryLeavesEntryExtendedUnchanged(t *testing.T) {
 	sink, rt := newCapturingS3Sink(t)
 	entry := &filer_pb.Entry{
@@ -407,4 +432,18 @@ func TestS3SinkObjectsHeldByFolders(t *testing.T) {
 			require.Equal(t, tc.want, rt.requests)
 		})
 	}
+}
+
+func TestS3SinkTellsATooLongKey(t *testing.T) {
+	s, rt := newCapturingS3Sink(t)
+	entry := &filer_pb.Entry{Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}}
+	rt.refusal = "KeyTooLongError"
+	require.ErrorIs(t, s.CreateEntry("/a", entry, nil), filer_pb.ErrEntryNameTooLong)
+	require.NoError(t, s.DeleteEntry("/a", false, true, nil))
+
+	rt.refusal = "AccessDenied"
+	err := s.CreateEntry("/a", entry, nil)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, filer_pb.ErrEntryNameTooLong)
+	require.Error(t, s.DeleteEntry("/a", false, true, nil))
 }

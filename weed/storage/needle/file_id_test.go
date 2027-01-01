@@ -91,8 +91,8 @@ func TestNeedleIdFileId(t *testing.T) {
 
 func TestFileIdString(t *testing.T) {
 	for want, fid := range map[string]*FileId{
-		"0,00000000":                          NewFileId(0, 0, 0),
-		"3,0000000a":                          NewFileId(3, 0, 10),
+		"0,0000000000":                        NewFileId(0, 0, 0),
+		"3,000000000a":                        NewFileId(3, 0, 10),
 		"3,01637037d6":                        NewFileId(3, 1, 0x637037d6),
 		"3,012300000000":                      NewFileId(3, 0x123, 0),
 		"4294967295,ffffffffffffffffffffffff": NewFileId(math.MaxUint32, math.MaxUint64, math.MaxUint32),
@@ -102,6 +102,9 @@ func TestFileIdString(t *testing.T) {
 		}
 		if _, want, _ := strings.Cut(want, ","); fid.GetNeedleIdCookie() != want {
 			t.Errorf("GetNeedleIdCookie() = %s, want %s", fid.GetNeedleIdCookie(), want)
+		}
+		if parsed, err := ParseFileIdFromString(want); err != nil || *parsed != *fid {
+			t.Errorf("ParseFileIdFromString(%s) = %v, %v", want, parsed, err)
 		}
 	}
 }

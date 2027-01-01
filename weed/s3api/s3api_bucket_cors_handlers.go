@@ -1,7 +1,6 @@
 package s3api
 
 import (
-	"encoding/xml"
 	"net/http"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -117,9 +116,9 @@ func (s3a *S3ApiServer) PutBucketCorsHandler(w http.ResponseWriter, r *http.Requ
 
 	// Parse CORS configuration from request body
 	var config cors.CORSConfiguration
-	if err := xml.NewDecoder(r.Body).Decode(&config); err != nil {
+	if err := readXMLBody(r, putBucketMiscConfigMaxBodyBytes, &config); err != nil {
 		glog.V(1).Infof("Failed to parse CORS configuration: %v", err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+		s3err.WriteErrorResponse(w, r, requestBodyErrorCode(err, s3err.ErrMalformedXML))
 		return
 	}
 
@@ -134,7 +133,7 @@ func (s3a *S3ApiServer) PutBucketCorsHandler(w http.ResponseWriter, r *http.Requ
 	// This handles both cache update and persistent storage through the unified bucket config system
 	if err := s3a.updateCORSConfiguration(bucket, &config); err != s3err.ErrNone {
 		glog.Errorf("Failed to update CORS configuration: %v", err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		s3err.WriteErrorResponse(w, r, err)
 		return
 	}
 
@@ -157,7 +156,7 @@ func (s3a *S3ApiServer) DeleteBucketCorsHandler(w http.ResponseWriter, r *http.R
 	// This handles both cache invalidation and persistent storage cleanup through the unified bucket config system
 	if err := s3a.removeCORSConfiguration(bucket); err != s3err.ErrNone {
 		glog.Errorf("Failed to remove CORS configuration: %v", err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		s3err.WriteErrorResponse(w, r, err)
 		return
 	}
 

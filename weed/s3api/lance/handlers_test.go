@@ -259,6 +259,39 @@ func TestRegisterOverwriteKeepsTheOldDataset(t *testing.T) {
 		`{"location":"`+declared.Location+`","mode":"Overwrite"}`, http.StatusOK)
 }
 
+// A namespace or a bucket named metadata puts /metadata/ into every dataset
+// location below it, and the location is still the dataset's root: a table
+// there cannot be repointed at, or registered on, a sibling's dataset or the
+// namespace directory, and its markers are kept beside its own dataset.
+func TestLocationUnderANameOfMetadata(t *testing.T) {
+	for _, tc := range []struct{ bucket, ns string }{{"analytics", "metadata"}, {"metadata", "sales"}} {
+		t.Run(tc.bucket+"/"+tc.ns, func(t *testing.T) {
+			h := newTestHarness(t)
+			h.createBucket(t, tc.bucket, s3tables.FormatLance)
+			h.mustDo(t, http.MethodPost, "/v1/namespace/"+tc.bucket+"$"+tc.ns+"/create", `{}`, http.StatusOK)
+			table := "/v1/table/" + tc.bucket + "$" + tc.ns + "$"
+			nsLocation := "s3://" + tc.bucket + "/" + tc.ns
+
+			addVersions(h, s3tables.GetNamespacePath(tc.bucket, tc.ns))
+			h.mustDo(t, http.MethodPost, table+"other/register", `{"location":"`+nsLocation+`///"}`, http.StatusBadRequest)
+
+			addVersions(h, declareLanceTable(t, h, tc.bucket+"$"+tc.ns+"$payroll"))
+			declareLanceTable(t, h, tc.bucket+"$"+tc.ns+"$mine")
+			for _, location := range []string{nsLocation + "/payroll", nsLocation + "///"} {
+				h.mustDo(t, http.MethodPost, table+"mine/register", `{"location":"`+location+`","mode":"Overwrite"}`, http.StatusBadRequest)
+			}
+			h.mustDo(t, http.MethodPost, table+"other/register", `{"location":"`+nsLocation+`/payroll"}`, http.StatusConflict)
+
+			h.mustDo(t, http.MethodPost, table+"mine/deregister", `{}`, http.StatusOK)
+			h.mustDo(t, http.MethodPost, table+"payroll/describe", `{}`, http.StatusOK)
+
+			// the dataset stays claimed by its table after the table is renamed
+			h.mustDo(t, http.MethodPost, table+"payroll/rename", `{"new_table_name":"salaries"}`, http.StatusOK)
+			h.mustDo(t, http.MethodPost, table+"other/register", `{"location":"`+nsLocation+`/payroll"}`, http.StatusConflict)
+		})
+	}
+}
+
 // A required list field answers empty rather than null, which a generated
 // client may decode differently.
 func TestListAllTablesIsNeverNull(t *testing.T) {
@@ -406,7 +439,7 @@ func TestLocationOutsideBucketIsRejected(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := s3tables.TableDataDirFromMetadataLocation(tc.location)
+			dir := datasetDir(tc.location)
 			body := `{"location":"` + tc.location + `"}`
 
 			// declare writes .lance-reserved at the location: rejection must leave
@@ -624,6 +657,27 @@ func TestDeclareAnswersWithoutCredentialsWhenTheVendIsRefused(t *testing.T) {
 	}
 	if h.filer.Get("/buckets/lnc/ns/t", reservedMarker) == nil {
 		t.Error("the declare did not reserve the table")
+	}
+}
+
+// A registered table whose location gets no credentials can still be described.
+func TestDescribeAnswersWithoutCredentialsWhenNothingIsVended(t *testing.T) {
+	h := newTestHarness(t)
+	h.server.SetCredentialVendor(emptyVendor{})
+	h.createBucket(t, "lnc", s3tables.FormatLance)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/lnc$ns/create", `{}`, http.StatusOK)
+	h.filer.Put("/buckets/lnc/ns", "events-${name}", nil)
+	h.filer.Put("/buckets/lnc/ns/events-${name}", versionsDir, nil)
+	h.filer.PutFile("/buckets/lnc/ns/events-${name}/"+versionsDir, "1.manifest", time.Now())
+	h.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$t/register", `{"location":"s3://lnc/ns/events-${name}"}`, http.StatusOK)
+
+	resp := decode[DescribeTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$t/describe", `{"vend_credentials":true}`, http.StatusOK))
+	if resp.Location != "s3://lnc/ns/events-${name}" || resp.StorageOptions["aws_endpoint"] != "http://127.0.0.1:8333" {
+		t.Fatalf("described %q %v", resp.Location, resp.StorageOptions)
+	}
+	if got, ok := resp.StorageOptions["aws_access_key_id"]; ok {
+		t.Errorf("vended %q", got)
 	}
 }
 

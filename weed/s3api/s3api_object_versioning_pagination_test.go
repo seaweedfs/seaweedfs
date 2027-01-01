@@ -185,6 +185,9 @@ func TestListObjectVersionsNullObjectSiblingReadError(t *testing.T) {
 						return nil, false, nil
 					},
 					getEntry: func(dir, name string) (*filer_pb.Entry, error) {
+						if name == "a" { // no pointer says which one is current
+							return tc.file, nil
+						}
 						require.Equal(t, "a.versions", name)
 						if tc.lookupErr {
 							return nil, readErr

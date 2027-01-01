@@ -445,7 +445,14 @@ func (f contentTypeFS) OpenFile(ctx context.Context, name string, flag int, perm
 	}
 	served := servedFile{WebDavFile: wf, fi: toFileInfo(util.FullPath(wf.name), entry)}
 	if !served.fi.IsDir() {
-		f.header.Set("Content-Type", served.fi.contentType())
+		contentType := served.fi.contentType()
+		f.header.Set("Content-Type", contentType)
+		f.header.Set("X-Content-Type-Options", "nosniff")
+		// A browser runs no script of a stored page. A PDF cannot script the
+		// page, so its viewer gets no sandbox.
+		if mediaType, _, err := mime.ParseMediaType(contentType); err != nil || mediaType != "application/pdf" {
+			f.header.Set("Content-Security-Policy", "sandbox")
+		}
 	}
 	return served, nil
 }
@@ -805,8 +812,14 @@ func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
 	cacheUniqueId := util.Md5String([]byte("webdav" + string(option.Filer) + version.Version()))[0:8]
 	cacheDir := path.Join(option.CacheDir, cacheUniqueId)
 
-	os.MkdirAll(cacheDir, os.FileMode(0755))
-	chunkCache := chunk_cache.NewTieredChunkCache(256<<20, cacheDir, option.CacheSizeMB, 1024*1024, nil)
+	cacheSizeMB := option.CacheSizeMB
+	if err := util.EnsurePrivateDir(cacheDir); err != nil {
+		if cacheSizeMB > 0 {
+			glog.Warningf("webdav: no cache on disk: %v; remove it or choose another cache directory", err)
+		}
+		cacheDir, cacheSizeMB = "", 0
+	}
+	chunkCache := chunk_cache.NewTieredChunkCache(256<<20, cacheDir, cacheSizeMB, 1024*1024, nil)
 	t := &WebDavFileSystem{
 		option:     option,
 		chunkCache: chunkCache,
@@ -1175,6 +1188,8 @@ func (fs *WebDavFileSystem) removeAll(ctx context.Context, fullFilePath string, 
 			IsRecursive:      recursive,
 			Signatures:       []int32{fs.signature},
 			ExpectedExtended: s3_objectlock.ObjectLockState(entry),
+			// an object can be stored behind the check above
+			RefuseObjectLocked: true,
 		})
 		return err
 	})
@@ -1238,6 +1253,7 @@ func (fs *WebDavFileSystem) rename(ctx context.Context, oldName, newName string,
 			NewDirectory:       newDir,
 			NewName:            newBaseName,
 			FailIfTargetExists: failIfExists,
+			RefuseObjectLocked: true,
 		}
 
 		_, err := client.AtomicRenameEntry(ctx, request)
@@ -1354,7 +1370,7 @@ func (fs *WebDavFileSystem) Stat(ctx context.Context, name string) (os.FileInfo,
 	return fs.stat(ctx, name)
 }
 
-func (f *WebDavFile) saveDataAsChunk(reader io.Reader, name string, offset int64, tsNs int64, _ uint64) (chunk *filer_pb.FileChunk, err error) {
+func (f *WebDavFile) saveDataAsChunk(reader io.Reader, name string, offset int64, tsNs int64, cipher bool) (chunk *filer_pb.FileChunk, err error) {
 	// Delegate to the shared filer-gateway helper so WebDAV, NFS, and
 	// any future filer-backed protocols go through one implementation of
 	// AssignVolume + volume-server upload.
@@ -1368,7 +1384,7 @@ func (f *WebDavFile) saveDataAsChunk(reader io.Reader, name string, offset int64
 		Collection:  f.fs.option.Collection,
 		Replication: f.fs.option.Replication,
 		DiskType:    f.fs.option.DiskType,
-		Cipher:      f.fs.option.Cipher,
+		Cipher:      cipher,
 	})
 	if err != nil {
 		glog.V(0).Infof("upload data %v: %v", f.name, err)
@@ -1406,7 +1422,7 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 		f.bufWriter.FlushFunc = func(data []byte, offset int64) (flushErr error) {
 
 			var chunk *filer_pb.FileChunk
-			chunk, flushErr = f.saveDataAsChunk(util.NewBytesReader(data), f.name, offset, time.Now().UnixNano(), uint64(len(data)))
+			chunk, flushErr = f.saveDataAsChunk(util.NewBytesReader(data), f.name, offset, time.Now().UnixNano(), f.fs.option.Cipher)
 
 			if flushErr != nil {
 				if f.created {
@@ -1436,8 +1452,9 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 			}
 
 			var manifests []*filer_pb.FileChunk
-			saveManifest := func(reader io.Reader, name string, offset int64, tsNs int64, size uint64) (*filer_pb.FileChunk, error) {
-				chunk, err := f.saveDataAsChunk(reader, name, offset, tsNs, size)
+			cipher := f.fs.option.Cipher || filer.HasCipherKey(f.entry.GetChunks())
+			saveManifest := func(reader io.Reader, name string, offset int64, tsNs int64, _ uint64) (*filer_pb.FileChunk, error) {
+				chunk, err := f.saveDataAsChunk(reader, name, offset, tsNs, cipher)
 				if err == nil {
 					manifests = append(manifests, chunk)
 				}
@@ -1460,6 +1477,12 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 			if err == nil && byCreate {
 				// the create below would bring back a folder deleted meanwhile
 				err = f.fs.checkParentDir(ctx, dir)
+			}
+			if err == nil {
+				err = f.fs.applyDefaultRetention(ctx, f.name, f.entry)
+			}
+			if err == nil && f.keptOver != nil && f.entry.Extended[s3_constants.ExtRetentionUntilDateKey] != nil {
+				err = errPartRetained // the default came after closeCutShort looked
 			}
 			if err != nil {
 				f.fs.deleteChunks(append(f.saved, manifests...))
@@ -1495,10 +1518,10 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 						Directory:  dir,
 						Entry:      f.entry,
 						Signatures: []int32{f.fs.signature},
+						Condition:  notLockedCondition(),
 					}
 					if outcome != nil && outcome.copying {
 						request.OExcl = outcome.noOverwrite
-						request.Condition = notLockedCondition()
 					}
 					// a conditional PUT stores only over the file it checked,
 					// or over the placeholder it created
@@ -1538,6 +1561,7 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 					Directory:  dir,
 					Entry:      f.entry,
 					Signatures: []int32{f.fs.signature},
+					Condition:  notLockedCondition(),
 				}
 
 				if f.keptOver != nil {
@@ -1548,11 +1572,9 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 					}}}
 				}
 				if _, err := client.UpdateEntry(ctx, request); err != nil {
-					if f.keptOver != nil {
-						switch status.Code(err) {
-						case codes.FailedPrecondition, codes.NotFound:
-							f.fs.deleteChunks(append(f.saved, manifests...))
-						}
+					switch status.Code(err) {
+					case codes.FailedPrecondition, codes.NotFound:
+						f.fs.deleteChunks(append(f.saved, manifests...))
 					}
 					return fmt.Errorf("update %s: %v", f.name, err)
 				}
@@ -1613,6 +1635,10 @@ func (f *WebDavFile) Close() error {
 	return err
 }
 
+// errPartRetained refuses to store a part of a file under a default retention,
+// which would refuse the retry.
+var errPartRetained = errors.New("the bucket has a default retention")
+
 // closeCutShort ends a PUT whose body did not arrive or could not be stored
 // in full. A PUT truncates, so a file it replaces is kept as it was. A failed
 // upload keeps nothing: the flush removed the file this open created, and
@@ -1620,7 +1646,8 @@ func (f *WebDavFile) Close() error {
 // A file it created whose body ended early keeps the bytes that arrived (a
 // body arrives in order, so they have no gap) unless another writer stored
 // over it since, and without the client's X-OC-Mtime, which describes the
-// finished file.
+// finished file. Where the bucket has a default retention it keeps nothing, as
+// the retention of a part would refuse the retry.
 func (f *WebDavFile) closeCutShort(outcome *putOutcome) error {
 	cause := f.writeErr
 	if cause == nil {
@@ -1646,6 +1673,14 @@ func (f *WebDavFile) closeCutShort(outcome *putOutcome) error {
 		f.fs.deleteChunks(f.saved)
 		return cause
 	}
+	if retention, err := s3_objectlock.NewObjectRetention(context.Background(), f.fs, f.fs.option.BucketsPath, f.name); err != nil || retention != nil {
+		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): keeping nothing of it under the bucket's default retention", f.name, f.off, cause)
+		f.fs.deleteChunks(f.saved)
+		if err := f.fs.deletePlaceholder(context.Background(), util.FullPath(f.name), stored); err != nil {
+			glog.Errorf("webdav: remove %s: %v", f.name, err)
+		}
+		return cause
+	}
 	outcome.mtime = 0
 	f.keptOver = stored
 	_, err = f.Write(nil) // sets up the upload when nothing arrived
@@ -1654,6 +1689,11 @@ func (f *WebDavFile) closeCutShort(outcome *putOutcome) error {
 	}
 	if err != nil {
 		glog.Errorf("webdav: PUT %s ended after %d bytes (%v): keeping them failed: %v", f.name, f.off, cause, err)
+		if errors.Is(err, errPartRetained) {
+			if err := f.fs.deletePlaceholder(context.Background(), util.FullPath(f.name), stored); err != nil {
+				glog.Errorf("webdav: remove %s: %v", f.name, err)
+			}
+		}
 	} else {
 		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): keeping them", f.name, f.off, cause)
 	}

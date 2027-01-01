@@ -103,37 +103,40 @@ func TestSnapshotLadderA2IncrementalSnapshot(t *testing.T) {
 // then a last snapshot is taken. Each snapshot taken during the writes is
 // one point in time: of those writes it holds a prefix (every write up to
 // some point, none after). The last snapshot holds them all. A run where
-// every snapshot landed before or after all of its writes proves nothing
-// about the middle and fails as inconclusive.
+// every snapshot landed before or after all the writes made while it ran
+// proves nothing about the middle and fails as inconclusive.
 func TestSnapshotLadderA3WritesDuringASnapshot(t *testing.T) {
-	const n = 400
+	const most = 4000           // blocks each snapshot has for its writes
 	starts := []int{0, 40, 120} // writes issued before each snapshot starts
+	written := make([]int, len(starts))
 	env := startLadderEnv(t, "v2", "v3", "v4", "v5")
 	blockAt := func(lba uint64) []byte { return pattern(fmt.Sprintf("a3-lba-%08d!", lba)[:16]) }
 	inconclusive := true
 	all := map[uint64][]byte{}
 	for rep, startAfter := range starts {
-		first := uint64(100 + rep*1000)
+		first := uint64(100 + rep*most)
 		name := fmt.Sprintf("during-%d", rep+1)
-		env.writeDuringSnapshot(t, name, first, n, startAfter, blockAt)
-		for i := uint64(0); i < n; i++ {
+		n := env.writeDuringSnapshot(t, name, first, most, startAfter, blockAt)
+		written[rep] = n
+		for i := uint64(0); i < uint64(n); i++ {
 			all[first+i] = blockAt(first + i)
 		}
 		target := fmt.Sprintf("v%d", rep+2)
 		env.restoreInto(t, "v1", name, target)
 		k := env.prefixLength(t, "n-"+target, first, n, blockAt)
 		t.Logf("snapshot %s (started after %d writes) holds the first %d of %d writes", name, startAfter, k, n)
-		if k > 0 && k < n {
+		// The last write followed the snapshot.
+		if k > startAfter && k < n-1 {
 			inconclusive = false
 		}
 	}
 	if inconclusive {
-		t.Fatal("inconclusive: every snapshot landed before or after all of its writes")
+		t.Fatal("inconclusive: every snapshot landed before or after all the writes made while it ran")
 	}
 	env.snapshot(t, "s1", "v1", "after")
 	env.restoreInto(t, "v1", "after", "v5")
-	for rep := range starts {
-		first := uint64(100 + rep*1000)
+	for rep, n := range written {
+		first := uint64(100 + rep*most)
 		env.requireBlocks(t, "n-v5", first, n, all)
 	}
 }
@@ -156,10 +159,11 @@ func TestSnapshotLadderA4ContentReturnsToAnOldValue(t *testing.T) {
 	}
 }
 
-// writeDuringSnapshot writes n blocks from first one after another on v1
-// and starts snapshot name after startAfter of them, so that the snapshot
-// runs while the rest are written. It fails the test if the snapshot fails.
-func (env *handoffEnv) writeDuringSnapshot(t *testing.T, name string, first uint64, n, startAfter int, blockAt func(uint64) []byte) {
+// writeDuringSnapshot writes blocks from first one after another on v1 and
+// starts snapshot name after startAfter of them. It goes on until the snapshot
+// has ended, and writes one more, or until it has written most. It returns how
+// many it wrote, and fails the test if the snapshot fails.
+func (env *handoffEnv) writeDuringSnapshot(t *testing.T, name string, first uint64, most, startAfter int, blockAt func(uint64) []byte) int {
 	t.Helper()
 	type result struct {
 		out, errOut string
@@ -168,21 +172,33 @@ func (env *handoffEnv) writeDuringSnapshot(t *testing.T, name string, first uint
 	done := make(chan result, 1)
 	c := dialNVMe(t, env.hosts["s1"].nvme, plannedHandoffNQN)
 	defer c.close()
-	for i := 0; i < n; i++ {
-		if i == startAfter {
+	n, ended := 0, false
+	var r result
+	for ; n < most && !ended; n++ {
+		if n == startAfter {
 			go func() {
 				o, e, code := env.h.run(t, "ops", "chunk", "snapshot", "--volume", "v1", "--status-addr", env.hosts["s1"].status, "--name", name)
 				done <- result{o, e, code}
 			}()
 		}
-		lba := first + uint64(i)
+		if n >= startAfter {
+			select {
+			case r = <-done:
+				ended = true
+			case <-time.After(time.Millisecond):
+			}
+		}
+		lba := first + uint64(n)
 		c.write(t, lba, blockAt(lba))
 	}
 	c.flush(t)
-	r := <-done
+	if !ended {
+		r = <-done
+	}
 	if r.code != 0 {
 		t.Fatalf("snapshot %s during the writes: exit %d\n%s\n%s", name, r.code, r.out, r.errOut)
 	}
+	return n
 }
 
 // snapshotInfo is what a snapshot's answer and its list entry say about it.

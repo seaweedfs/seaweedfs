@@ -22,6 +22,10 @@ type exclusiveCreateFiler struct {
 	req  *filer_pb.CreateEntryRequest
 }
 
+func (s *exclusiveCreateFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest, ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	return nil, filer_pb.ErrNotFound
+}
+
 func (s *exclusiveCreateFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest, _ ...grpc.CallOption) (*filer_pb.CreateEntryResponse, error) {
 	s.req = req
 	return s.resp, nil
@@ -253,6 +257,7 @@ func TestPullMetadataDirectoryReportsAKeptEntry(t *testing.T) {
 	directory := &filer_pb.Entry{Name: "f", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 10}, RemoteEntry: &filer_pb.RemoteEntry{StorageName: "r"}}
 	deleted := &filer_pb.ObjectTransactionResponse{}
 	changed := &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}
+	writeOnce := &filer_pb.ObjectTransactionResponse{Error: "mutation 0: read only", ErrorCode: filer_pb.FilerError_READ_ONLY}
 	notEmpty := &filer_pb.ObjectTransactionResponse{Error: "mutation 0: " + filer.MsgFailDelNonEmptyFolder + ": /buckets/b/f"}
 	for _, tc := range []struct {
 		name        string
@@ -264,6 +269,7 @@ func TestPullMetadataDirectoryReportsAKeptEntry(t *testing.T) {
 		creates     int
 	}{
 		{"stale file kept", file, map[string]bool{}, true, changed, "/buckets/b/f (skip, changed since listed)\n", 0},
+		{"stale write-once file kept", file, map[string]bool{}, true, writeOnce, "/buckets/b/f (skip, write-once)\n", 0},
 		{"stale file deleted", file, map[string]bool{}, true, deleted, "/buckets/b/f (delete)\n", 0},
 		{"file replaced by a remote directory kept", file, map[string]bool{"f": true}, false, changed, "/buckets/b/f (skip, changed since listed)\n", 0},
 		{"file replaced by a remote directory deleted", file, map[string]bool{"f": true}, false, deleted, "/buckets/b/f (delete)\n/buckets/b/f (skip, created since listed)\n", 1},

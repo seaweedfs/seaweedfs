@@ -33,6 +33,15 @@ const formatVersionKey = "format-version"
 // writer embedded — the fields it carries say which version wrote it — and add
 // it to the header before handing the bytes to iceberg-go.
 func ReadManifestList(manifestList []byte) ([]iceberg.ManifestFile, error) {
+	return new(ManifestReader).ReadManifestList(manifestList)
+}
+
+// ReadManifestList is like the function ReadManifestList, for a list that is kept
+// together with the files r read before.
+func (r *ManifestReader) ReadManifestList(manifestList []byte) ([]iceberg.ManifestFile, error) {
+	if err := r.check(manifestList); err != nil {
+		return nil, err
+	}
 	if patched, ok := withFormatVersion(manifestList); ok {
 		manifestList = patched
 	}
@@ -125,6 +134,9 @@ func readAvroFileMetadata(data []byte) (map[string][]byte, int, error) {
 			value, next, err := readAvroBytes(data, next)
 			if err != nil {
 				return nil, 0, err
+			}
+			if _, ok := metadata[string(key)]; ok {
+				return nil, 0, fmt.Errorf("avro header repeats %.32q", key)
 			}
 			metadata[string(key)] = value
 			pos = next

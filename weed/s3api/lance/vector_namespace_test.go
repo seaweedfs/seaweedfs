@@ -100,6 +100,13 @@ func (refusingVendor) VendTableCredentials(context.Context, string, string, stri
 	return nil, errors.New("trust policy refused the role")
 }
 
+// emptyVendor has nothing to vend, as for a location no policy can be limited to.
+type emptyVendor struct{}
+
+func (emptyVendor) VendTableCredentials(context.Context, string, string, string, bool) (*VendedCredentials, error) {
+	return nil, nil
+}
+
 func (h *testHarness) vendedKey(t *testing.T, target, token string) string {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{"vend_credentials":true}`))

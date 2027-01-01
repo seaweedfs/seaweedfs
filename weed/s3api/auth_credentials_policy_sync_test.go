@@ -6,14 +6,25 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
+	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
 	"github.com/stretchr/testify/require"
 )
 
 func newTestIAMManager(t *testing.T) *integration.IAMManager {
+	t.Helper()
+	return newTestIAMManagerWithPolicyStore(t, "memory")
+}
+
+// newTestIAMManagerWithPolicyStore has a filer without policies, for a filer policy store.
+func newTestIAMManagerWithPolicyStore(t *testing.T, storeType string) *integration.IAMManager {
 	t.Helper()
 	mgr := integration.NewIAMManager()
 	require.NoError(t, mgr.Initialize(&integration.IAMConfig{
@@ -24,9 +35,13 @@ func newTestIAMManager(t *testing.T) *integration.IAMManager {
 			SigningKey:       []byte("test-signing-key-32-characters!!"),
 			AccountId:        "111122223333",
 		},
-		Policy: &policy.PolicyEngineConfig{DefaultEffect: "Allow", StoreType: "memory"},
+		Policy: &policy.PolicyEngineConfig{DefaultEffect: "Allow", StoreType: storeType},
 		Roles:  &integration.RoleStoreConfig{StoreType: "memory"},
-	}, func() string { return "localhost:8888" }))
+	}, func() string { return "filer:8888" }))
+	filer := s3tablestest.Start(t)
+	mgr.SetFilerClient(func(_ context.Context, _ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+		return fn(filer.Client)
+	})
 	return mgr
 }
 
@@ -283,4 +298,86 @@ func TestResync_NotResourceDenyIsEnforced(t *testing.T) {
 	}
 	require.False(t, allows("protected"))
 	require.True(t, allows("other"))
+}
+
+// Group inline, managed and -config policies take effect with every policy store.
+func TestResync_EveryPolicyStore(t *testing.T) {
+	const (
+		allowAll  = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}`
+		denyAll   = `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:*","Resource":"*"}]}`
+		principal = "arn:aws:iam::111122223333:user/test"
+		resource  = "arn:aws:s3:::docs/key"
+	)
+	for _, storeType := range []string{"memory", "filer", "cached-filer"} {
+		t.Run(storeType, func(t *testing.T) {
+			ctx := context.Background()
+			mgr := newTestIAMManagerWithPolicyStore(t, storeType)
+			store := &memory.MemoryStore{}
+			require.NoError(t, store.Initialize(nil, ""))
+			iam := &IdentityAccessManagement{
+				credentialManager: &credential.CredentialManager{Store: store},
+				groups:            make(map[string]*iam_pb.Group),
+				userGroups:        make(map[string][]string),
+			}
+			iam.SetIAMIntegration(NewS3IAMIntegration(mgr, ""))
+
+			requireEffect := func(allows, denies bool, step string, names ...string) {
+				t.Helper()
+				allowed, err := mgr.IsActionAllowed(ctx, &integration.ActionRequest{
+					Principal: principal, Action: "s3:GetObject", Resource: resource, PolicyNames: names,
+				})
+				require.NoError(t, err)
+				require.Equal(t, allows, allowed, step)
+				denied, err := mgr.IsPrincipalActionExplicitlyDenied(ctx, principal, "s3:GetObject", resource, names, "", nil, nil)
+				require.NoError(t, err)
+				require.Equal(t, denies, denied, step)
+			}
+
+			require.NoError(t, iam.PutPolicy("managed", allowAll))
+			requireEffect(true, false, "managed policy", "managed")
+
+			var deny policy_engine.PolicyDocument
+			require.NoError(t, json.Unmarshal([]byte(denyAll), &deny))
+			require.NoError(t, store.PutGroupInlinePolicy(ctx, "staff", "deny", deny))
+			require.NoError(t, iam.PutGroup(&iam_pb.Group{Name: "staff", Members: []string{"test"}}))
+			names := iam.attachedPolicyNames(&Identity{Name: "test", PolicyNames: []string{"managed"}})
+			require.Len(t, names, 2)
+			requireEffect(false, true, "group inline policy", names...)
+
+			require.NoError(t, iam.PutPolicy("managed", denyAll))
+			requireEffect(false, true, "changed policy", "managed")
+			require.NoError(t, iam.DeletePolicy("managed"))
+			requireEffect(false, false, "deleted policy", "managed")
+
+			for _, content := range []string{allowAll, denyAll} {
+				config, err := json.Marshal(map[string]any{"policies": []map[string]string{{"name": "static", "content": content}}})
+				require.NoError(t, err)
+				require.NoError(t, iam.loadS3ApiConfigurationFromFile(writeTempIamConfig(t, string(config))))
+				requireEffect(content == allowAll, content == denyAll, "policy of the -config file", "static")
+			}
+		})
+	}
+}
+
+// The mirror of a bucket policy follows the bucket. A filer policy store keeps it
+// beside the managed policies, and the copy loaded with those can be older.
+func TestResync_LeavesBucketPolicyMirrorAlone(t *testing.T) {
+	ctx := context.Background()
+	for _, storeType := range []string{"memory", "filer"} {
+		t.Run(storeType, func(t *testing.T) {
+			mgr := newTestIAMManagerWithPolicyStore(t, storeType)
+			iam := &IdentityAccessManagement{}
+			iam.SetIAMIntegration(NewS3IAMIntegration(mgr, ""))
+
+			require.NoError(t, iam.PutPolicy("bucket-policy:docs", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}`))
+			allowed, err := mgr.IsActionAllowed(ctx, &integration.ActionRequest{
+				Principal:   "arn:aws:iam::111122223333:user/test",
+				Action:      "s3:GetObject",
+				Resource:    "arn:aws:s3:::docs/key",
+				PolicyNames: []string{"none"},
+			})
+			require.NoError(t, err)
+			require.False(t, allowed)
+		})
+	}
 }

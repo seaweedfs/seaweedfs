@@ -138,7 +138,7 @@ func WriteInlineContent(w io.Writer, content []byte, offset, size int64) error {
 		}
 		size -= n
 	}
-	return writeZero(w, size)
+	return writeZero(context.Background(), w, size)
 }
 
 // StreamFile writes a whole file, and caches it from its remote first if it has no
@@ -335,9 +335,9 @@ func PrepareStreamContentWithThrottler(ctx context.Context, masterClient wdclien
 				gap := chunkView.ViewOffset - offset
 				remaining -= gap
 				glog.V(4).InfofCtx(ctx, "zero [%d,%d)", offset, chunkView.ViewOffset)
-				err := writeZero(writer, gap)
+				err := writeZero(ctx, writer, gap)
 				if err != nil {
-					return fmt.Errorf("write zero [%d,%d)", offset, chunkView.ViewOffset)
+					return fmt.Errorf("write zero [%d,%d): %w", offset, chunkView.ViewOffset, err)
 				}
 				offset = chunkView.ViewOffset
 			}
@@ -375,9 +375,9 @@ func PrepareStreamContentWithThrottler(ctx context.Context, masterClient wdclien
 		}
 		if remaining > 0 {
 			glog.V(4).InfofCtx(ctx, "zero [%d,%d)", offset, offset+remaining)
-			err := writeZero(writer, remaining)
+			err := writeZero(ctx, writer, remaining)
 			if err != nil {
-				return fmt.Errorf("write zero [%d,%d)", offset, offset+remaining)
+				return fmt.Errorf("write zero [%d,%d): %w", offset, offset+remaining, err)
 			}
 		}
 
@@ -459,10 +459,13 @@ func StreamContent(masterClient wdclient.HasLookupFileIdFunction, writer io.Writ
 
 // ----------------  ReadAllReader ----------------------------------
 
-func writeZero(w io.Writer, size int64) (err error) {
+func writeZero(ctx context.Context, w io.Writer, size int64) (err error) {
 	zeroPadding := make([]byte, 1024)
 	var written int
 	for size > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if size > 1024 {
 			written, err = w.Write(zeroPadding)
 		} else {
@@ -723,8 +726,15 @@ func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
 		glog.V(1).Infof("operation LookupFileId %s failed, err: %v", chunkView.FileId, err)
 		return c.rememberSourceError(err)
 	}
-	buffer := make([]byte, chunkView.ViewSize)
-	if err = util_http.ReadChunk(ctx, buffer, urlStrings, ChunkReadJwt(urlStrings, chunkView.FileId), chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk); err != nil {
+	if chunkView.ViewSize > util_http.MaxChunkBuffer {
+		return c.rememberSourceError(fmt.Errorf("read chunk %s: invalid size %d", chunkView.FileId, chunkView.ViewSize))
+	}
+	size := int(chunkView.ViewSize)
+	buffer, err := util_http.ReadChunkInSteps(make([]byte, min(int64(size), util_http.ChunkBufferAhead)), size, func(part []byte, at int) error {
+		isFullChunk := chunkView.IsFullChunk() && len(part) == size
+		return util_http.ReadChunk(ctx, part, urlStrings, ChunkReadJwt(urlStrings, chunkView.FileId), chunkView.CipherKey, chunkView.IsGzipped, isFullChunk, chunkView.OffsetInChunk+int64(at))
+	})
+	if err != nil {
 		// Wrapped, as a bare io.ErrUnexpectedEOF ends a log file for its readers.
 		return c.rememberSourceError(fmt.Errorf("read chunk %s: %w", chunkView.FileId, err))
 	}

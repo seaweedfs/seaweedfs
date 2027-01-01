@@ -41,6 +41,9 @@ const (
 	// retryPause spaces the retries of a write the filer could not apply
 	// while the table lock moved between primaries.
 	retryPause = 200 * time.Millisecond
+	// writeLimit ends a catalog write that its caller set no deadline for. It
+	// leaves time to wait for the table lock and for an ingest fence.
+	writeLimit = 3 * time.Minute
 )
 
 // isCatalogEntryPath reports whether p is where a table or view record
@@ -81,7 +84,9 @@ func mutateCatalogEntry(ctx context.Context, client filer_pb.SeaweedFilerClient,
 	defer locks.release()
 	var refused, unavailable error
 	for attempt := 0; attempt < 2*extendedAttributeUpdateAttempts; attempt++ {
-		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+		readCtx, cancel := context.WithTimeout(ctx, writeLimit)
+		resp, err := filer_pb.LookupEntry(readCtx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+		cancel()
 		if err != nil {
 			return err
 		}
@@ -145,11 +150,25 @@ func pauseForRetry(ctx context.Context, err error) error {
 	}
 }
 
+// WriteContext is ctx for one change of the catalog. It drops the cancel, which
+// would fail the call but not a write the filer already has, and keeps the
+// deadline, or sets one when ctx has none. A write that the deadline ends may
+// still land.
+func WriteContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(writeLimit)
+	}
+	return context.WithDeadline(context.WithoutCancel(ctx), deadline)
+}
+
 // updateEntryIfUnchanged writes entry while the stored attributes are still
 // expected, and asks for a retry when they are not.
 func updateEntryIfUnchanged(ctx context.Context, client filer_pb.SeaweedFilerClient, p string, entry *filer_pb.Entry, expected map[string][]byte) (retry bool, err error) {
-	dir, _ := splitPath(p)
-	_, err = client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
+	dir, name := splitPath(p)
+	writeCtx, cancel := WriteContext(ctx)
+	defer cancel()
+	_, err = client.UpdateEntry(writeCtx, &filer_pb.UpdateEntryRequest{
 		Directory:        dir,
 		Entry:            entry,
 		ExpectedExtended: expected,
@@ -171,6 +190,9 @@ func updateEntryIfUnchanged(ctx context.Context, client filer_pb.SeaweedFilerCli
 			return true, fmt.Errorf("write %s: %w", p, coded)
 		}
 		return true, nil
+	}
+	if writeLanded(ctx, client, dir, name, entry) {
+		return false, nil
 	}
 	return false, err
 }
@@ -234,7 +256,9 @@ func (l *tableLocks) write(ctx context.Context, p, lockName string, expected, en
 		return false, err
 	}
 	dir, name := splitPath(p)
-	created, err := l.client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
+	writeCtx, cancel := WriteContext(ctx)
+	defer cancel()
+	created, err := l.client.CreateEntry(writeCtx, &filer_pb.CreateEntryRequest{
 		Directory: dir,
 		Entry:     entry,
 		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
@@ -284,6 +308,8 @@ func (l *tableLocks) write(ctx context.Context, p, lockName string, expected, en
 // writeLanded reads the entry after a write whose reply was lost, and
 // reports whether it holds the attributes the write carried.
 func writeLanded(ctx context.Context, client filer_pb.SeaweedFilerClient, dir, name string, written *filer_pb.Entry) bool {
+	ctx, cancel := context.WithTimeout(ctx, writeLimit)
+	defer cancel()
 	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 	return err == nil && extendedEqual(resp.Entry.Extended, written.Extended)
 }

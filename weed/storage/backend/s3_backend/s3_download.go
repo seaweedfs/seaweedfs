@@ -19,9 +19,9 @@ func downloadFromS3(sess s3iface.S3API, destFileName string, sourceBucket string
 		concurrency = defaultDownloadConcurrency
 	}
 
-	fileSize, err = getFileSize(sess, sourceBucket, sourceKey)
+	remoteSize, err := getFileSize(sess, sourceBucket, sourceKey)
 	if err != nil {
-		return
+		return 0, err
 	}
 
 	//open the file
@@ -39,7 +39,7 @@ func downloadFromS3(sess s3iface.S3API, destFileName string, sourceBucket string
 
 	fileWriter := &s3DownloadProgressedWriter{
 		fp:      f,
-		size:    fileSize,
+		size:    remoteSize,
 		written: 0,
 		fn:      fn,
 	}
@@ -51,6 +51,10 @@ func downloadFromS3(sess s3iface.S3API, destFileName string, sourceBucket string
 	})
 	if err != nil {
 		return fileSize, fmt.Errorf("failed to download /buckets/%s/%s to %s: %v", sourceBucket, sourceKey, destFileName, err)
+	}
+	// the downloader does not notice a range that was answered short
+	if fileSize != remoteSize {
+		return fileSize, fmt.Errorf("downloaded %d bytes of /buckets/%s/%s to %s, expected %d", fileSize, sourceBucket, sourceKey, destFileName, remoteSize)
 	}
 
 	// fsync the downloaded .dat so its content is durable before the caller trims the

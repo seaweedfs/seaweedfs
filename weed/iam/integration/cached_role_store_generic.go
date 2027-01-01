@@ -2,12 +2,11 @@ package integration
 
 import (
 	"context"
-	"encoding/json"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/util"
 )
 
@@ -85,6 +84,7 @@ func NewGenericCachedRoleStore(config map[string]interface{}, filerAddressProvid
 			TTL:          cacheTTL,
 			ListTTL:      listTTL,
 			MaxCacheSize: maxCacheSize,
+			NotFound:     ErrRoleNotFound,
 		},
 	)
 
@@ -141,20 +141,7 @@ func genericCopyRoleDefinition(role *RoleDefinition) *RoleDefinition {
 		RoleId:             role.RoleId,
 	}
 
-	// Deep copy trust policy if it exists
-	if role.TrustPolicy != nil {
-		trustPolicyData, err := json.Marshal(role.TrustPolicy)
-		if err != nil {
-			glog.Errorf("Failed to marshal trust policy for deep copy: %v", err)
-			return nil
-		}
-		var trustPolicyCopy policy.PolicyDocument
-		if err := json.Unmarshal(trustPolicyData, &trustPolicyCopy); err != nil {
-			glog.Errorf("Failed to unmarshal trust policy for deep copy: %v", err)
-			return nil
-		}
-		result.TrustPolicy = &trustPolicyCopy
-	}
+	result.TrustPolicy = role.TrustPolicy.Clone()
 
 	// Deep copy attached policies slice
 	if role.AttachedPolicies != nil {
@@ -162,6 +149,7 @@ func genericCopyRoleDefinition(role *RoleDefinition) *RoleDefinition {
 		copy(result.AttachedPolicies, role.AttachedPolicies)
 	}
 	result.InlinePolicies = maps.Clone(role.InlinePolicies)
+	result.Tags = slices.Clone(role.Tags)
 
 	return result
 }

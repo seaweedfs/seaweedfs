@@ -36,10 +36,14 @@ func (wfs *WFS) maybeManifestize(fullPath util.FullPath, chunks []*filer_pb.File
 	if wfs.chunkProofs != nil && wfs.filerTokenScoped() {
 		return chunks, nil
 	}
-	return filer.MaybeManifestize(wfs.saveDataAsChunk(fullPath), nil, chunks)
+	return filer.MaybeManifestize(wfs.uploadAsChunk(fullPath, wfs.option.Cipher || filer.HasCipherKey(chunks)), nil, chunks)
 }
 
 func (wfs *WFS) saveDataAsChunk(fullPath util.FullPath) filer.SaveDataAsChunkFunctionType {
+	return wfs.uploadAsChunk(fullPath, wfs.option.Cipher)
+}
+
+func (wfs *WFS) uploadAsChunk(fullPath util.FullPath, cipher bool) filer.SaveDataAsChunkFunctionType {
 
 	// Backstop: FUSE entry points sanitize names before they reach
 	// inodeToPath, but async flush paths (e.g. writebackCache, handles whose
@@ -60,7 +64,7 @@ func (wfs *WFS) saveDataAsChunk(fullPath util.FullPath) filer.SaveDataAsChunkFun
 		// WantMd5 gives mount writes a real filer.ETag (server echoes Content-MD5 back).
 		uploadOption := &operation.UploadOption{
 			Filename:          filename,
-			Cipher:            wfs.option.Cipher,
+			Cipher:            cipher,
 			IsInputCompressed: false,
 			MimeType:          "",
 			PairMap:           nil,

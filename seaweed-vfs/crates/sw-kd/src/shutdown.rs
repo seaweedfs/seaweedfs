@@ -1,5 +1,6 @@
 //! Saves what writers have not synced yet when the daemon is told to stop.
 
+use std::collections::HashMap;
 use std::io::Write;
 
 use anyhow::{Context, Result};
@@ -35,12 +36,15 @@ pub(crate) fn spawn(rt: &tokio::runtime::Handle, st: State, mut dev: std::fs::Fi
 }
 
 /// Wait until the requests that run are answered and start no more, save the write
-/// buffers, and tell the kernel module of each file saved: it takes the others for lost.
-async fn save_all(st: &State, dev: &mut std::fs::File) -> bool {
+/// buffers, and tell the kernel module of each inode saved: it takes the others for lost.
+pub(crate) async fn save_all(st: &State, dev: &mut std::fs::File) -> bool {
     std::mem::forget(st.serving.clone().write_owned().await);
     let mut files = Vec::new();
+    // The write buffers left to save: a file and its copy have the same inode.
+    let mut left: HashMap<u64, usize> = HashMap::new();
     for (file, buf) in st.bufs.lock().unwrap().iter() {
         files.push((*file, buf.names.first().cloned().unwrap_or_default()));
+        *left.entry(file.ino).or_default() += 1;
     }
     let mut files = files.into_iter();
     let mut flushes = JoinSet::new();
@@ -58,6 +62,11 @@ async fn save_all(st: &State, dev: &mut std::fs::File) -> bool {
         }
         match flushes.join_next().await {
             Some(Ok((ino, true))) => {
+                let left = left.entry(ino).or_default();
+                *left -= 1;
+                if *left > 0 {
+                    continue;
+                }
                 let mut msg = st.tell_saved(SwvfsReply::ok(0), "", ino);
                 msg.attr.ino = ino;
                 if let Err(e) = dev.write_all(proto::as_bytes(&msg)) {
