@@ -27,6 +27,10 @@ func TestConditionOnKeyWithoutValue(t *testing.T) {
 			{"StringNotLike", "*", true, false},
 			{"ForAllValues:StringEquals", "x", true, true},
 			{"ForAnyValue:StringNotEquals", "y", false, true},
+			{"StringEqualsIfExists", "x", true, true},
+			{"StringEqualsIfExists", "y", true, false},
+			{"StringNotEqualsIfExists", "x", true, false},
+			{"ForAnyValue:StringEqualsIfExists", "y", true, false},
 		} {
 			policy := func(effect string) string {
 				return fmt.Sprintf(`{"Statement":[{"Effect":%q,"Principal":"*","Action":"s3tables:*","Resource":"*","Condition":{%q:{%q:%q}}}]}`,

@@ -557,7 +557,8 @@ func validateVectorPolicy(raw string) error {
 			return fmt.Errorf("invalid policy document: a statement's Condition must be under one key")
 		}
 		for operator, keys := range stmt.Condition {
-			if _, err := policy_engine.GetConditionEvaluator(operator); err != nil {
+			base, _ := policy_engine.CutIfExists(operator)
+			if _, err := policy_engine.GetConditionEvaluator(base); err != nil {
 				return fmt.Errorf("invalid policy document: condition operator %q is not supported", operator)
 			}
 			if len(keys) == 0 {
