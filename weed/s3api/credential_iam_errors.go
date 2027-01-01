@@ -17,6 +17,8 @@ import (
 // embedded IAM handler (weed/s3api) so error granularity stays in sync.
 func CredentialErrToIamErrCode(err error) string {
 	switch {
+	case errors.Is(err, credential.ErrAccessKeyInUse):
+		return iam.ErrCodeEntityAlreadyExistsException
 	case errors.Is(err, credential.ErrUserAlreadyExists),
 		errors.Is(err, credential.ErrGroupAlreadyExists),
 		errors.Is(err, credential.ErrPolicyAlreadyExists):

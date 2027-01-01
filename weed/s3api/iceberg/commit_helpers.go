@@ -287,6 +287,9 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 	// v{N}.metadata.json files written through this create-on-commit path are
 	// also readable by strict Iceberg clients reading directly from S3.
 	metadataBytes = ensureMetadataSpecCompliance(metadataBytes)
+	if err := s3tables.CheckMetadataNesting(metadataBytes); err != nil {
+		return nil, &icebergRequestError{http.StatusBadRequest, "BadRequestException", err.Error()}
+	}
 	newMetadata, err = table.ParseMetadataBytes(metadataBytes)
 	if err != nil {
 		return nil, &icebergRequestError{

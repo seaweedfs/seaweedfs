@@ -253,19 +253,15 @@ func parseURLPath(path string) (vid, fid, filename, ext string, isVolumeIdOnly b
 			fid = fid[0:dotIndex]
 		}
 	default:
-		sepIndex := strings.LastIndex(path, "/")
-		commaIndex := strings.LastIndex(path[sepIndex:], ",")
-		if commaIndex <= 0 {
-			vid, isVolumeIdOnly = path[sepIndex+1:], true
+		// The path is whatever a client sent: any number of slashes, commas and dots.
+		name := path[strings.LastIndex(path, "/")+1:]
+		var hasComma bool
+		if vid, fid, hasComma = strings.Cut(name, ","); !hasComma {
+			isVolumeIdOnly = true
 			return
 		}
-		dotIndex := strings.LastIndex(path[sepIndex:], ".")
-		vid = path[sepIndex+1 : commaIndex]
-		fid = path[commaIndex+1:]
-		ext = ""
-		if dotIndex > 0 {
-			fid = path[commaIndex+1 : dotIndex]
-			ext = path[dotIndex:]
+		if dotIndex := strings.LastIndex(fid, "."); dotIndex >= 0 {
+			fid, ext = fid[:dotIndex], fid[dotIndex:]
 		}
 	}
 	return

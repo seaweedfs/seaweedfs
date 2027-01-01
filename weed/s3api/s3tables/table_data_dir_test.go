@@ -5,19 +5,30 @@ import (
 	"testing"
 )
 
-func TestTableDataDirFromMetadataLocation(t *testing.T) {
-	cases := []struct {
-		loc  string
-		want string
-	}{
-		{"s3://warehouse/sales/orders/metadata/v1.metadata.json", path.Join(TablesPath, "warehouse/sales/orders")},
-		{"s3://warehouse/sales/orders/metadata/00003-9f1c.metadata.json", path.Join(TablesPath, "warehouse/sales/orders")},
-		{"s3://warehouse/ns/tbl", path.Join(TablesPath, "warehouse/ns/tbl")},
-		{"", ""},
-	}
-	for _, c := range cases {
-		if got := TableDataDirFromMetadataLocation(c.loc); got != c.want {
-			t.Errorf("TableDataDirFromMetadataLocation(%q) = %q, want %q", c.loc, got, c.want)
+func TestTableDataDir(t *testing.T) {
+	for _, c := range []struct{ format, loc, want string }{
+		{FormatIceberg, "s3://warehouse/sales/orders/metadata/v1.metadata.json", "warehouse/sales/orders"},
+		{FormatIceberg, "s3://warehouse/sales/orders/metadata/00003-9f1c.metadata.json", "warehouse/sales/orders"},
+		{FormatIceberg, "s3://warehouse/ns/tbl", "warehouse/ns/tbl"},
+		{FormatIceberg, "s3://warehouse/custom/metadata/v1.metadata.json", "warehouse/custom"},
+		{FormatIceberg, "", ""},
+		// buckets, namespaces and tables may be called metadata
+		{FormatIceberg, "s3://metadata/metadata/metadata/metadata/v1.metadata.json", "metadata/metadata/metadata"},
+		{FormatIceberg, "s3://metadata/sales/orders", "metadata/sales/orders"},
+		{FormatIceberg, "s3://warehouse/metadata/orders/v1.metadata.json", "warehouse/metadata/orders/v1.metadata.json"},
+		{FormatIceberg, "s3://warehouse/metadata//", "warehouse/metadata"},
+		{"", "s3://warehouse/metadata/orders/data/x", "warehouse/metadata/orders/data/x"},
+		{FormatLance, "s3://warehouse/metadata/orders", "warehouse/metadata/orders"},
+		{FormatLance, "s3://warehouse/sales/metadata/orders/", "warehouse/sales/metadata/orders"},
+		{FormatLance, "s3://warehouse/metadata///", "warehouse/metadata"},
+		{FormatLance, "s3://metadata/sales/orders", "metadata/sales/orders"},
+	} {
+		want := c.want
+		if want != "" {
+			want = path.Join(TablesPath, want)
+		}
+		if got := TableDataDir(c.format, c.loc); got != want {
+			t.Errorf("TableDataDir(%q, %q) = %q, want %q", c.format, c.loc, got, want)
 		}
 	}
 }
@@ -49,6 +60,7 @@ func TestTableLocation(t *testing.T) {
 		// directory; the bucket root holds every table's files.
 		"bucket root": {GetTableResponse{MetadataLocation: "s3://b/metadata/custom.json"}, "s3://b/ns/t"},
 		"dataset":     {GetTableResponse{MetadataLocation: "s3://b/ns/vectors"}, "s3://b/ns/vectors"},
+		"lance":       {GetTableResponse{Format: FormatLance, MetadataLocation: "s3://b/metadata/t"}, "s3://b/metadata/t"},
 	} {
 		if got := TableLocation(tc.resp, "b", []string{"ns"}, "t"); got != tc.want {
 			t.Errorf("%s: TableLocation = %q, want %q", name, got, tc.want)

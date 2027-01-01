@@ -561,40 +561,21 @@ func (s *AdminServer) SetBucketOwner(bucketName string, owner string) error {
 		return err
 	}
 	return s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
-		// Get the current bucket entry
-		lookupResp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
-			Directory: filerConfig.BucketsPath,
-			Name:      bucketName,
+		err := filer_pb.MutateEntry(context.Background(), client, filerConfig.BucketsPath, bucketName, func(bucketEntry *filer_pb.Entry) error {
+			// Set or remove the owner. The account id recorded by the S3 API goes with
+			// it: the S3 API derives it from the owning identity when it is absent, so
+			// leaving the old one behind would keep the previous owner of the objects.
+			delete(bucketEntry.Extended, s3_constants.ExtAmzOwnerKey)
+			if owner == "" {
+				delete(bucketEntry.Extended, s3_constants.AmzIdentityId)
+			} else {
+				bucketEntry.Extended[s3_constants.AmzIdentityId] = []byte(owner)
+			}
+			return nil
 		})
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			return fmt.Errorf("%w: %s", ErrBucketNotFound, bucketName)
 		}
-		if err != nil {
-			return fmt.Errorf("lookup bucket %s: %w", bucketName, err)
-		}
-
-		bucketEntry := lookupResp.Entry
-
-		// Initialize Extended map if nil
-		if bucketEntry.Extended == nil {
-			bucketEntry.Extended = make(map[string][]byte)
-		}
-
-		// Set or remove the owner. The account id recorded by the S3 API goes with
-		// it: the S3 API derives it from the owning identity when it is absent, so
-		// leaving the old one behind would keep the previous owner of the objects.
-		delete(bucketEntry.Extended, s3_constants.ExtAmzOwnerKey)
-		if owner == "" {
-			delete(bucketEntry.Extended, s3_constants.AmzIdentityId)
-		} else {
-			bucketEntry.Extended[s3_constants.AmzIdentityId] = []byte(owner)
-		}
-
-		// Update the entry
-		_, err = client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
-			Directory: filerConfig.BucketsPath,
-			Entry:     bucketEntry,
-		})
 		if err != nil {
 			return fmt.Errorf("failed to update bucket owner: %w", err)
 		}
@@ -659,20 +640,6 @@ func (s *AdminServer) SetBucketQuota(bucketName string, quotaBytes int64, quotaE
 		return err
 	}
 	return s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
-		// Get the current bucket entry
-		lookupResp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
-			Directory: filerConfig.BucketsPath,
-			Name:      bucketName,
-		})
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			return fmt.Errorf("%w: %s", ErrBucketNotFound, bucketName)
-		}
-		if err != nil {
-			return fmt.Errorf("look up bucket %s: %w", bucketName, err)
-		}
-
-		bucketEntry := lookupResp.Entry
-
 		// Determine quota value (negative if disabled)
 		var quota int64
 		if quotaEnabled && quotaBytes > 0 {
@@ -683,14 +650,13 @@ func (s *AdminServer) SetBucketQuota(bucketName string, quotaBytes int64, quotaE
 			quota = 0
 		}
 
-		// Update the quota
-		bucketEntry.Quota = quota
-
-		// Update the entry
-		_, err = client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
-			Directory: filerConfig.BucketsPath,
-			Entry:     bucketEntry,
+		err := filer_pb.MutateEntry(context.Background(), client, filerConfig.BucketsPath, bucketName, func(bucketEntry *filer_pb.Entry) error {
+			bucketEntry.Quota = quota
+			return nil
 		})
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return fmt.Errorf("%w: %s", ErrBucketNotFound, bucketName)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to update bucket quota: %w", err)
 		}

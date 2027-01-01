@@ -60,6 +60,25 @@ func TestFilerConf(t *testing.T) {
 
 }
 
+// The file is also written by hand. A rule that names no place is skipped, and
+// the others stay in force.
+func TestFilerConfSkipsARuleWithoutLocationPrefix(t *testing.T) {
+	fc := NewFilerConf()
+	require.NoError(t, fc.LoadFromBytes([]byte(`{"version": 2, "locations": [
+		{"locationPrefix": "/buckets/a/", "collection": "a"},
+		{"collection": "nowhere", "readOnly": true},
+		{"locationPrefix": "", "collection": "nowhere"},
+		{"locationPrefix": "/buckets/b/", "collection": "b"}
+	]}`)))
+
+	for path, collection := range map[string]string{"/buckets/a/f": "a", "/buckets/b/f": "b", "/buckets/c/f": ""} {
+		rule := fc.MatchStorageRule(path)
+		assert.Equal(t, collection, rule.Collection, path)
+		assert.False(t, rule.ReadOnly, path)
+	}
+	assert.Len(t, fc.ToProto().Locations, 2)
+}
+
 func TestWormInheritance(t *testing.T) {
 	fc := NewFilerConf()
 	fc.doLoadConf(&filer_pb.FilerConf{

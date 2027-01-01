@@ -1,9 +1,16 @@
 package s3api
 
 import (
+	"context"
+	"errors"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func bucketEntryWithPolicy(name, policy string) *filer_pb.Entry {
@@ -111,4 +118,71 @@ func TestBucketPolicyMirrorOps(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The IAM mirror can be kept on the filer. Loading a bucket makes it the policy
+// of the bucket as it is now, whatever happened to it while no gateway ran.
+func TestLoadedBucketReplacesFormerPolicyInIAM(t *testing.T) {
+	policyFor := func(user string) string {
+		return `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111122223333:user/` + user + `"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::team-1/*"}]}`
+	}
+	version := func(stampNs int64, policy string) *filer_pb.Entry {
+		entry := bucketEntryWithPolicy(policyLoadBucket, policy)
+		entry.IsDirectory, entry.Attributes, entry.CommitTsNs = true, &filer_pb.FuseAttributes{}, stampNs
+		return entry
+	}
+	for _, tc := range []struct {
+		name, policy, changed, allowed string
+	}{
+		{name: "no policy"},
+		{name: "another policy", policy: policyFor("carol"), allowed: "carol"},
+		{name: "a policy set before the former one is removed", changed: policyFor("carol"), allowed: "carol"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, filer := newPolicyLoadTestServer(t)
+			s3a.bucketRegistry = NewBucketRegistry(s3a)
+			manager := newTestIAMManager(t)
+			s3a.iam.SetIAMIntegration(NewS3IAMIntegration(manager, ""))
+			require.NoError(t, manager.UpdateBucketPolicy(context.Background(), policyLoadBucket, []byte(policyFor("bob"))))
+			loaded := version(1, tc.policy)
+			filer.entries["/buckets/"+policyLoadBucket] = loaded
+
+			_, code := s3a.getBucketConfig(policyLoadBucket)
+			require.Equal(t, s3err.ErrNone, code)
+			require.True(t, s3a.bucketConfigCache.Contains(policyLoadBucket))
+			if tc.changed != "" {
+				c := s3a.bucketCopies.get(policyLoadBucket)
+				require.NoError(t, s3a.onBucketMetadataChange("/buckets", loaded, version(2, tc.changed)))
+				require.True(t, s3a.ensureBucketPolicyInIAM(policyLoadBucket, c))
+			}
+			for _, user := range []string{"bob", "carol"} {
+				allowed, err := manager.IsActionAllowed(context.Background(), &integration.ActionRequest{
+					Principal:   "arn:aws:iam::111122223333:user/" + user,
+					Action:      "s3:GetObject",
+					Resource:    "arn:aws:s3:::team-1/key",
+					PolicyNames: []string{"none"},
+				})
+				require.NoError(t, err)
+				assert.Equal(t, user == tc.allowed, allowed, user)
+			}
+		})
+	}
+
+	t.Run("the store does not answer", func(t *testing.T) {
+		s3a, filer := newPolicyLoadTestServer(t)
+		manager := newTestIAMManagerWithPolicyStore(t, "filer")
+		s3a.iam.SetIAMIntegration(NewS3IAMIntegration(manager, ""))
+		filer.entries["/buckets/"+policyLoadBucket] = version(1, "")
+		load := func() (cached bool) {
+			_, code := s3a.getBucketConfig(policyLoadBucket)
+			require.Equal(t, s3err.ErrNone, code)
+			return s3a.bucketConfigCache.Contains(policyLoadBucket)
+		}
+		manager.SetFilerClient(func(context.Context, bool, func(filer_pb.SeaweedFilerClient) error) error {
+			return errors.New("filer is away")
+		})
+		require.False(t, load(), "the next request tries again")
+		manager.SetFilerClient((&policyFiler{}).withFilerClient)
+		require.True(t, load())
+	})
 }

@@ -527,6 +527,14 @@ func WithRequestObjectTags(ctx context.Context, tags map[string]string) context.
 	return context.WithValue(ctx, requestObjectTagsKey{}, tags)
 }
 
+type copiedHeadersKey struct{}
+
+// WithCopiedHeaders makes RequestConditionValues report header as if it was sent, for
+// the settings that a copy takes from its source.
+func WithCopiedHeaders(ctx context.Context, header http.Header) context.Context {
+	return context.WithValue(ctx, copiedHeadersKey{}, header)
+}
+
 type requestVersionIdKey struct{}
 
 // WithRequestVersionId makes RequestVersionId return versionId, for a key that
@@ -615,7 +623,7 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 	values["s3:RequestMethod"] = []string{r.Method}
 
 	// Extract custom headers with s3: prefix for AWS-compatible condition keys
-	used := usedHeaders(r)
+	used := UsedHeaders(r)
 	for key, headerValues := range r.Header {
 		lowerKey := strings.ToLower(key)
 		if strings.HasPrefix(lowerKey, "x-amz-") && used(lowerKey) {
@@ -623,11 +631,20 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 			if (isGrant || lowerKey == "x-amz-acl") && strings.Join(headerValues, "") == "" {
 				continue // sets no ACL
 			}
+			if strings.HasPrefix(lowerKey, "x-amz-server-side-encryption") && strings.Join(headerValues, "") == "" {
+				continue // encrypts nothing
+			}
 			if isGrant {
 				// The same grantees can be written in several ways, on one line or more.
 				headerValues = []string{CanonicalGrants(strings.Join(headerValues, ","))}
 			}
 			values["s3:"+lowerKey] = headerValues
+		}
+	}
+
+	if copied, ok := r.Context().Value(copiedHeadersKey{}).(http.Header); ok {
+		for key, headerValues := range copied {
+			values["s3:"+strings.ToLower(key)] = headerValues
 		}
 	}
 
@@ -799,16 +816,18 @@ func namesObject(r *http.Request) bool {
 	return object != "" && object != "/"
 }
 
-// usedHeaders returns whether the operation that r is for uses an x-amz- header. A
+// UsedHeaders returns whether the operation that r is for uses an x-amz- header. A
 // client can send it with any other one too, where it must not satisfy a policy.
 // Headers that no condition key of S3 is about always count. What the operation is
 // takes a parse of the query, so it is found out once for all headers.
-func usedHeaders(r *http.Request) func(lowerKey string) bool {
+func UsedHeaders(r *http.Request) func(lowerKey string) bool {
 	stores := sync.OnceValue(func() bool { return storesObjectHeaders(r) || writesForMount(r) })
 	takesKey := sync.OnceValue(func() bool { return stores() || uploadsPart(r) })
 	acl := sync.OnceValue(func() bool { return setsACL(r) })
 	creates := sync.OnceValue(func() bool { return createsBucket(r) })
 	copies := sync.OnceValue(func() bool { return copiesObject(r) })
+	// A copy takes these from its source unless told to replace them.
+	replaces := func(directive string) bool { return !copies() || r.Header.Get(directive) == "REPLACE" }
 	return func(lowerKey string) bool {
 		switch {
 		case lowerKey == "x-amz-acl", IsGrantConditionKey("s3:" + lowerKey):
@@ -819,9 +838,12 @@ func usedHeaders(r *http.Request) func(lowerKey string) bool {
 			return copies()
 		case strings.HasPrefix(lowerKey, "x-amz-server-side-encryption-customer-"):
 			return takesKey()
-		case lowerKey == "x-amz-storage-class", lowerKey == "x-amz-tagging", lowerKey == "x-amz-website-redirect-location",
-			strings.HasPrefix(lowerKey, "x-amz-server-side-encryption"), strings.HasPrefix(lowerKey, "x-amz-object-lock-"),
-			strings.HasPrefix(lowerKey, "x-amz-meta-"):
+		case strings.HasPrefix(lowerKey, "x-amz-meta-"):
+			return stores() && replaces(s3_constants.AmzUserMetaDirective)
+		case lowerKey == "x-amz-tagging":
+			return stores() && replaces(s3_constants.AmzObjectTaggingDirective)
+		case lowerKey == "x-amz-storage-class", lowerKey == "x-amz-website-redirect-location",
+			strings.HasPrefix(lowerKey, "x-amz-server-side-encryption"), strings.HasPrefix(lowerKey, "x-amz-object-lock-"):
 			return stores()
 		}
 		return true
