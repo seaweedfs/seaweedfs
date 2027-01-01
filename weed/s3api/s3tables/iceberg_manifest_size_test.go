@@ -66,6 +66,7 @@ func TestCheckManifestDecodedSizeRefuses(t *testing.T) {
 		"many large blocks":  avroFile(t, manifestListSchema(""), 1, zeros(appendAvroLong(nil, 1<<20), 1<<20+2), 10),
 		"large value":        avroFile(t, manifestListSchema(""), 1, zeros(appendAvroLong(nil, 2<<20), 2<<20+2), 1),
 		"large array":        avroFile(t, manifestListSchema(summaries), 1, zeros(appendAvroLong(zeros(nil, 3), 1<<20), 1<<20+1), 1),
+		"large record":       avroFile(t, manifestListSchema(summaries), 1, zeros(appendAvroLong(zeros(nil, 3), 100_000), 100_001), 1),
 		"array without data": avroFile(t, manifestListSchema(summaries), 1, appendAvroLong(zeros(nil, 3), math.MaxInt32), 1),
 		"items of no bytes":  avroFile(t, manifestListSchema(`,{"name":"x","type":{"type":"array","items":"null"}}`), 1, []byte{0, 0, 0, 100, 0}, 1),
 		// The item takes 2 bytes, the array says 1.
@@ -153,6 +154,13 @@ func TestReadManifestAcceptsWideTables(t *testing.T) {
 	entries, err := ReadManifest(mf, data, false, nil, nil)
 	if err != nil || len(entries) != 2000 {
 		t.Fatalf("got %d entries, %v", len(entries), err)
+	}
+}
+
+func TestCheckManifestDecodedSizeAcceptsOneWideRecord(t *testing.T) {
+	_, data := wideManifest(t, 2, 10_000)
+	if err := CheckManifestDecodedSize(data, 32<<20); err != nil {
+		t.Errorf("%d bytes: %v", len(data), err)
 	}
 }
 

@@ -39,7 +39,9 @@ const (
 var errManifestTooLarge = errors.New("too large once decoded")
 
 // CheckManifestDecodedSize returns an error if decoding a manifest or manifest
-// list takes more than about limit bytes of memory.
+// list takes more than about limit bytes of memory, or one record more than an
+// eighth of that: a reader that handles one record at a time still holds all
+// of that record.
 //
 // The stored size does not tell: blocks are compressed, and the writer's own
 // schema can make a record as small as a few bytes, or expand without end. The
@@ -105,11 +107,15 @@ func CheckManifestDecodedSize(data []byte, limit int64) error {
 			return err
 		}
 		for blockPos := 0; count > 0; count-- {
+			before := budget
 			if err = budget.charge(manifestRecordCost); err != nil {
 				return err
 			}
 			if blockPos, err = budget.skip(root, block, blockPos, manifestValueCost); err != nil {
 				return err
+			}
+			if int64(before-budget) > limit/8 {
+				return fmt.Errorf("avro record: %w", errManifestTooLarge)
 			}
 		}
 	}
