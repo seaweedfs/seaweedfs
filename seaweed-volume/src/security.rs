@@ -25,9 +25,14 @@ use serde::{Deserialize, Serialize};
 /// Matches Go's `SeaweedFileIdClaims`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FileIdClaims {
-    /// File ID this token grants access to (e.g., "3,01637037d6").
+    /// First file ID this token grants access to (e.g., "3,01637037d6").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fid: Option<String>,
+
+    /// How many file ids the token holds for: `fid`, and `fid_1` up to
+    /// `fid_<cnt-1>`. Signers of older versions leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cnt: Option<u64>,
 
     /// Allows storing `fid` as a chunk manifest. The volume server reads and
     /// deletes the file ids a manifest lists on its own authority.
@@ -41,6 +46,29 @@ pub struct FileIdClaims {
     /// Not before (Unix timestamp), possibly fractional.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nbf: Option<serde_json::Number>,
+}
+
+/// Mirrors Go's `SeaweedFileIdClaims.Covers`: without a `cnt` a token holds for
+/// as many file ids as a master hands out at once.
+fn covers(fid: &str, cnt: Option<u64>, file_id: &str) -> bool {
+    let limit = match cnt {
+        None | Some(0) => MAX_ASSIGN_COUNT,
+        Some(cnt) => cnt,
+    };
+    split_delta(file_id).is_some_and(|(base, delta)| base == fid && delta < limit)
+}
+
+const MAX_ASSIGN_COUNT: u64 = u32::MAX as u64;
+
+/// Cuts the `_<delta>` off a file id, as `parse_needle_id_cookie` does.
+fn split_delta(file_id: &str) -> Option<(&str, u64)> {
+    match file_id.rfind('_') {
+        Some(sep) if sep > 0 => match &file_id[sep + 1..] {
+            "" => Some((&file_id[..sep], 0)),
+            delta => Some((&file_id[..sep], delta.parse().ok()?)),
+        },
+        _ => Some((file_id, 0)),
+    }
 }
 
 /// Signing key wrapper (empty = security disabled).
@@ -57,7 +85,8 @@ impl SigningKey {
     }
 }
 
-/// Generate a JWT token for file access.
+/// Generate a JWT token for file access. For a file id with a `_<delta>` it also
+/// holds for the file ids of the assignment before that one.
 pub fn gen_jwt(
     signing_key: &SigningKey,
     expires_after_sec: i64,
@@ -91,8 +120,13 @@ fn sign_file_id_claims(
         .unwrap_or_default()
         .as_secs();
 
+    let (fid, cnt) = match split_delta(file_id) {
+        Some((base, delta)) if delta < MAX_ASSIGN_COUNT => (base, delta + 1),
+        _ => (file_id, 1),
+    };
     let claims = FileIdClaims {
-        fid: Some(file_id.to_string()),
+        fid: Some(fid.to_string()),
+        cnt: Some(cnt),
         cm,
         exp: if expires_after_sec > 0 {
             Some((now + expires_after_sec as u64).into())
@@ -194,6 +228,7 @@ pub fn is_expired_volume_jwt(
     #[derive(Deserialize)]
     struct ExpiredClaims {
         fid: Option<String>,
+        cnt: Option<u64>,
         iat: Option<f64>,
         nbf: Option<f64>,
     }
@@ -208,7 +243,9 @@ pub fn is_expired_volume_jwt(
         return false;
     };
     let now = unix_now();
-    data.claims.fid.as_deref() == Some(expected_fid)
+    data.claims
+        .fid
+        .is_some_and(|fid| covers(&fid, data.claims.cnt, expected_fid))
         && check_times(None, data.claims.nbf, now).is_ok()
         && data.claims.iat.is_none_or(|iat| iat.floor() <= now)
 }
@@ -452,7 +489,7 @@ impl Guard {
             None => {
                 return Err(JwtError::MissingFileIdClaim);
             }
-            Some(ref fid) if fid != expected_fid => {
+            Some(ref fid) if !covers(fid, claims.cnt, expected_fid) => {
                 return Err(JwtError::FileIdMismatch {
                     expected: expected_fid.to_string(),
                     got: fid.to_string(),
@@ -689,6 +726,72 @@ mod tests {
         ] {
             let checked = check_times(exp, nbf, now);
             assert_eq!(checked.is_ok(), ok, "exp {exp:?} nbf {nbf:?} at {now}");
+        }
+    }
+
+    /// Mirrors Go's TestVolumeTokenHoldsForTheAssignedFileIds.
+    #[test]
+    fn test_token_holds_for_the_assigned_file_ids() {
+        let key = SigningKey::from_string("write-key");
+        let guard = Guard::new(&[], key.clone(), 60, SigningKey(vec![]), 0);
+        let fid = "7,01637037d6";
+        let signed = |claims: serde_json::Value| {
+            encode(
+                &Header::new(Algorithm::HS256),
+                &claims,
+                &EncodingKey::from_secret(&key.0),
+            )
+            .unwrap()
+        };
+        let past = unix_now() as u64 - 60;
+
+        for (name, signed_for, cnt, held, not_held) in [
+            (
+                "one",
+                Some(fid.to_string()),
+                Some(1),
+                vec!["", "_0"],
+                vec!["_1", "_9223372036854775807", "_x"],
+            ),
+            (
+                "three",
+                Some(format!("{fid}_2")),
+                Some(3),
+                vec!["", "_1", "_2"],
+                vec!["_3", "_18446744073709551616"],
+            ),
+            (
+                "uncounted",
+                None,
+                None,
+                vec!["", "_1", "_4294967294"],
+                vec!["_4294967295", "_x"],
+            ),
+        ] {
+            let mut claims = serde_json::json!({ "fid": fid });
+            if let Some(cnt) = cnt {
+                claims["cnt"] = cnt.into();
+            }
+            let token = signed(claims.clone());
+            if let Some(signed_for) = signed_for {
+                // what the signer makes of it, next to what a master sends
+                let own = decode_jwt(&key, &gen_jwt(&key, 0, &signed_for).unwrap(), &[]).unwrap();
+                assert_eq!((own.fid.as_deref(), own.cnt), (Some(fid), cnt), "{name}");
+            }
+            claims["exp"] = past.into();
+            let expired = signed(claims);
+            for (suffixes, want) in [(held, true), (not_held, false)] {
+                for suffix in suffixes {
+                    let file_id = format!("{fid}{suffix}");
+                    let checked = guard.check_jwt_for_file(Some(&token), &file_id, true);
+                    assert_eq!(checked.is_ok(), want, "{name} token for {file_id}");
+                    assert_eq!(
+                        is_expired_volume_jwt(&key, &expired, &file_id, &[]),
+                        want,
+                        "expired {name} token for {file_id}"
+                    );
+                }
+            }
         }
     }
 
