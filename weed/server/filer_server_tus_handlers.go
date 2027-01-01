@@ -149,7 +149,13 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				defer fs.unlockTusUpload(uploadID)
-				if !fs.finishTusUpload(context.WithoutCancel(ctx), w, session) {
+				made, err := fs.isTusFileMade(ctx, session)
+				if err != nil {
+					glog.Errorf("Failed to look up the file of TUS session %s: %v", uploadID, err)
+					http.Error(w, "Failed to load upload state", http.StatusInternalServerError)
+					return
+				}
+				if !made && !fs.finishTusUpload(context.WithoutCancel(ctx), w, session) {
 					return
 				}
 			}

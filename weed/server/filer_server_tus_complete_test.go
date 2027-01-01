@@ -134,6 +134,57 @@ func TestFilerServer_tusHeadHandler_FinishesUpload(t *testing.T) {
 	}
 }
 
+// The session of a finished upload stays if it could not be removed. HEAD must
+// not put the file of the upload in place of a later one.
+func TestFilerServer_tusHeadHandler_KeepsLaterFile(t *testing.T) {
+	uploadedAt := time.Unix(1700000000, 0) // of seedTusChunk
+	for name, tc := range map[string]struct {
+		fileId   string
+		mtime    time.Time
+		consumed bool
+		replaced bool
+	}{
+		"the file of the upload":                   {fileId: "3,01637037d6", mtime: uploadedAt, consumed: true},
+		"a later file":                             {fileId: "4,02637037d6", mtime: uploadedAt.Add(time.Hour), consumed: true},
+		"an earlier file":                          {fileId: "4,02637037d6", mtime: uploadedAt.Add(-time.Hour), consumed: true, replaced: true},
+		"a later file, the upload was not claimed": {fileId: "4,02637037d6", mtime: uploadedAt.Add(time.Hour), replaced: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs, store := newTusTestServer(t, nil)
+			targetPath := util.FullPath("/docs/later.bin")
+			seedTusSession(t, fs, store, TusSession{ID: tusTestUploadID, TargetPath: string(targetPath), Size: 12, CreatedAt: uploadedAt.Add(-time.Minute)})
+			seedTusChunk(t, fs, store, tusTestUploadID, 0, 12, "3,01637037d6")
+			if tc.consumed {
+				if err := fs.markTusSessionConsumed(context.Background(), tusTestUploadID, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := store.InsertEntry(context.Background(), &filer.Entry{
+				FullPath: targetPath,
+				Attr:     filer.Attr{Mode: 0600, Mtime: tc.mtime},
+				Chunks:   []*filer_pb.FileChunk{{FileId: tc.fileId, Size: 12}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			rec := httptest.NewRecorder()
+			fs.tusHandler(rec, tusRequest(http.MethodHead, "/.tus/.uploads/"+tusTestUploadID, map[string]string{
+				"Authorization": "Bearer " + signFilerToken(t, tusTestReadKey, nil, nil),
+			}, ""))
+			if rec.Code != http.StatusOK || rec.Header().Get("Upload-Offset") != "12" {
+				t.Errorf("HEAD = %d, Upload-Offset %q, want 200 and 12", rec.Code, rec.Header().Get("Upload-Offset"))
+			}
+			entry, err := store.FindEntry(context.Background(), targetPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if replaced := entry.Mode != 0600; replaced != tc.replaced {
+				t.Errorf("file replaced = %t, want %t", replaced, tc.replaced)
+			}
+		})
+	}
+}
+
 // TestFilerServer_completeTusUpload_GapRejected verifies records that do not
 // cover the full size still fail completion.
 func TestFilerServer_completeTusUpload_GapRejected(t *testing.T) {
