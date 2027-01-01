@@ -143,18 +143,35 @@ func TestFixReplicationFailsWhenASurplusReplicaStays(t *testing.T) {
 	if testing.Short() {
 		t.Skip("collects the topology after 15 seconds")
 	}
-	servers := []*refusingTrimServer{{}, {}}
-	var nodes []*master_pb.DataNodeInfo
-	for _, server := range servers {
-		nodes = append(nodes, startConfigureReplicationTestVolumeServer(t, server, 1, 2))
-	}
-	commandEnv, cancel := discoveryEnv(startFakeDiscoveryMaster(t, &scrubTestMaster{nodes: nodes}), 10*time.Second)
-	defer cancel()
-	commandEnv.ForceNoLock()
+	for _, tt := range []struct {
+		name    string
+		missing bool // volume 3 has no second replica, and no server has room for one
+	}{{"alone", false}, {"with a volume that cannot be copied", true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			servers := []*refusingTrimServer{{}, {}}
+			var nodes []*master_pb.DataNodeInfo
+			for _, server := range servers {
+				nodes = append(nodes, startConfigureReplicationTestVolumeServer(t, server, 1, 2))
+			}
+			if tt.missing {
+				disk := nodes[0].DiskInfos[""]
+				disk.VolumeInfos = disk.VolumeInfos[:1]
+				nodes[1].DiskInfos[""].VolumeInfos = append(nodes[1].DiskInfos[""].VolumeInfos[:1], &master_pb.VolumeInformationMessage{Id: 3, ReplicaPlacement: 1})
+			}
+			commandEnv, cancel := discoveryEnv(startFakeDiscoveryMaster(t, &scrubTestMaster{nodes: nodes}), 10*time.Second)
+			defer cancel()
+			commandEnv.ForceNoLock()
 
-	var out bytes.Buffer
-	err := (&commandVolumeFixReplication{}).Do([]string{"-apply"}, commandEnv, &out)
-	require.ErrorContains(t, err, "surplus replica of volume 1 on ", out.String())
-	assert.NotContains(t, err.Error(), "volume 2")
-	assert.EqualValues(t, 1, servers[0].deletes.Load()+servers[1].deletes.Load(), "volume 2 is trimmed")
+			var out bytes.Buffer
+			err := (&commandVolumeFixReplication{}).Do([]string{"-apply"}, commandEnv, &out)
+			require.ErrorContains(t, err, "surplus replica of volume 1 on ", out.String())
+			if tt.missing {
+				assert.ErrorContains(t, err, "no progress made on 1 under replicated volumes")
+				return
+			}
+			assert.NotContains(t, err.Error(), "volume 2")
+			assert.EqualValues(t, 1, servers[0].deletes.Load()+servers[1].deletes.Load(), "volume 2 is trimmed")
+		})
+	}
 }

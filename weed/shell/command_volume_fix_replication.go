@@ -108,7 +108,8 @@ func (c *commandVolumeFixReplication) Do(args []string, commandEnv *CommandEnv, 
 	}
 
 	ewg := NewErrorWaitGroup(*maxParallelization)
-	var trimErr error // of the last pass: each pass tries again what the one before left
+	var passErr error // of the last pass: each pass tries again what the one before left
+	defer func() { err = errors.Join(passErr, err) }()
 	underReplicatedVolumeIdsCount := 1
 	for underReplicatedVolumeIdsCount > 0 {
 		fixedVolumeReplicas := map[string]int{}
@@ -211,7 +212,7 @@ func (c *commandVolumeFixReplication) Do(args []string, commandEnv *CommandEnv, 
 				return err
 			})
 		}
-		trimErr = ewg.Wait()
+		passErr = ewg.Wait()
 
 		if !*applyChanges {
 			break
@@ -254,7 +255,7 @@ func (c *commandVolumeFixReplication) Do(args []string, commandEnv *CommandEnv, 
 			return fmt.Errorf("no progress made on %d under replicated volumes, stopping; free up capacity or adjust replica placement, then re-run", underReplicatedVolumeIdsCount)
 		}
 	}
-	return trimErr
+	return nil
 }
 
 // replicaFix is the single next action volume.fix.replication takes on one
