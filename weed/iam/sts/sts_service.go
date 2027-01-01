@@ -756,8 +756,10 @@ func WebIdentityRequestContext(externalIdentity *providers.ExternalIdentity) map
 		// Surface as aws:userid so policies can reference it directly without
 		// caring about token-rotation churn.
 		requestContext["aws:userid"] = parentUser
+		requestContext["aws:username"] = externalIdentity.UserID
 	} else {
 		delete(requestContext, "aws:userid")
+		delete(requestContext, "aws:username")
 	}
 
 	// Surface principal session tags as aws:PrincipalTag/<key>. The OIDC
@@ -923,6 +925,10 @@ type AssumeRoleForPrincipalRequest struct {
 	// Principal identifies the already-authenticated caller.
 	Principal string
 
+	// UserName and ParentUser are the aws:username and the aws:userid that policies
+	// know the caller by, if it is a session or an OIDC user.
+	UserName, ParentUser string
+
 	// RoleSessionName names the session.
 	RoleSessionName string
 
@@ -1006,6 +1012,9 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 		func(c *STSSessionClaims) {
 			c.WithSourceAccessKeyId(request.SourceAccessKeyId)
 			c.WithBoundAccessKey(request.BoundAccessKeyId, request.BoundAccessKeyFingerprint)
+			if request.UserName != "" {
+				c.WithUser(request.UserName, request.ParentUser)
+			}
 		})
 }
 

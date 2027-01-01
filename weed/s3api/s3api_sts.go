@@ -590,16 +590,17 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	// The session name is the caller's choice, so the session records the
 	// caller itself as the user it was issued to; an STS session caller
 	// passes on its own user, if it has one.
-	sessionUser := identity.Name
+	sessionUser, parentUser := identity.Name, ""
 	if strings.HasPrefix(identity.PrincipalArn, "arn:aws:sts::") {
-		sessionUser, _ = identity.Claims["aws:username"].(string)
+		sessionUser, parentUser = identity.policyUser()
 	}
 	sessionIsAdmin := assumesSelf && identity.isAdmin()
 	modifyClaims := func(claims *sts.STSSessionClaims) {
 		if callerIsSession {
 			claims.WithOriginOf(callerSession)
+		} else {
+			claims.WithUser(sessionUser, parentUser)
 		}
-		claims.ExternalUserId = sessionUser
 		if assumesSelf && !callerIsSession {
 			// The user's own, not those of a role that has the user's name.
 			claims.Policies = h.iam.attachedPolicyNames(identity)
