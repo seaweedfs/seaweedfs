@@ -1,6 +1,7 @@
 package s3tables
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -606,7 +607,13 @@ func (h *S3TablesHandler) readRequestBody(r *http.Request, v interface{}) error 
 	case *UpdateViewRequest:
 		metadata = req.Metadata
 	}
-	if metadata != nil {
+	if metadata != nil && len(metadata.FullMetadata) > 0 {
+		// as it is stored, which is without its white space
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, metadata.FullMetadata); err != nil {
+			return fmt.Errorf("invalid metadata: %w", err)
+		}
+		metadata.FullMetadata = compact.Bytes()
 		if err := CheckMetadataNesting(metadata.FullMetadata); err != nil {
 			return fmt.Errorf("invalid metadata: %w", err)
 		}

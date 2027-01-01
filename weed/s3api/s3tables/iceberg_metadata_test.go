@@ -142,6 +142,9 @@ func TestPartitionFieldLimit(t *testing.T) {
 	for _, doc := range []string{
 		`{"format-version":2,"partition-specs":[{"fields":[` + field + `]},{"fields":[` + fields + `]}]}`,
 		`{"format-version":1,"partition-spec":[` + fields + `]}`,
+		// A key that comes again, in any case, takes nothing off the count.
+		`{"format-version":2,"partition-specs":[{"fields":[` + fields + `]}],"PARTITION-SPECS":[]}`,
+		`{"format-version":2,"partition-specs":[{"fields":[` + fields + `],"Fields":[]}]}`,
 	} {
 		if _, err := ParseTableMetadata([]byte(doc)); !errors.Is(err, table.ErrInvalidMetadata) || !strings.Contains(err.Error(), "partition fields") {
 			t.Errorf("%.40s: %v", doc, err)
@@ -164,6 +167,32 @@ func TestReadRequestBodyChecksMetadata(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(metadata))
 		if err := NewS3TablesHandler().readRequestBody(r, request); !errors.Is(err, ErrMetadataNesting) {
 			t.Errorf("%T: err = %v, want %v", request, err, ErrMetadataNesting)
+		}
+	}
+}
+
+// The metadata is stored without its white space, so it is checked without.
+func TestWhiteSpaceAllowsNoMoreItems(t *testing.T) {
+	doc := `{"metadata":{"fullMetadata":{` + strings.Repeat(" ", 400_000) + `"a":[{}` + strings.Repeat(",{}", 119_999) + `]}}}`
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(doc))
+	if err := NewS3TablesHandler().readRequestBody(r, &UpdateTableRequest{}); !errors.Is(err, ErrMetadataItems) {
+		t.Errorf("err = %v, want %v", err, ErrMetadataItems)
+	}
+}
+
+func TestEveryListItemCounts(t *testing.T) {
+	for doc, want := range map[string]int64{
+		`[]`:                       0,
+		`[ ]`:                      0,
+		`[1]`:                      1,
+		`[[0],[0]]`:                4,
+		`[{},{}]`:                  2,
+		`[ {"a":[ "x", "y" ]} ]`:   3,
+		`{"a":{},"b":[{"c":[]}]}`:  3,
+		`{"a":"[1,2,3]","b":[[]]}`: 2,
+	} {
+		if items, err := countMetadataItems([]byte(doc)); err != nil || items != want {
+			t.Errorf("%s has %d items (%v), want %d", doc, items, err, want)
 		}
 	}
 }

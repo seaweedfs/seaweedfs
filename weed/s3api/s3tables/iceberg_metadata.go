@@ -50,7 +50,7 @@ func countMetadataItems(data []byte) (items int64, err error) {
 	type level struct {
 		name       int // bytes of this object's own "name"
 		valueNames bool
-		list, more bool  // whether this is a list, and not at its first item
+		list       bool
 		fields     int64 // named objects inside, and the bytes of their dotted names
 		pathBytes  int64
 	}
@@ -81,7 +81,7 @@ func countMetadataItems(data []byte) (items int64, err error) {
 			top.valueNames = isName
 		case ',':
 			top.valueNames = false
-			if top.more = top.list; top.more {
+			if top.list {
 				items++
 			}
 		case '{', '[', '}', ']':
@@ -90,7 +90,8 @@ func countMetadataItems(data []byte) (items int64, err error) {
 			if nested > maxNested {
 				return items, ErrMetadataNesting
 			}
-			if data[i] == '{' && !top.more {
+			// the first item of a list counts with the list, the others with their comma
+			if data[i] == '{' && !top.list || data[i] == '[' && !bytes.HasPrefix(bytes.TrimLeft(data[i+1:], " \t\r\n"), []byte("]")) {
 				items++
 			}
 			if items > maxItems {
@@ -138,21 +139,40 @@ func endOfString(data []byte, start int) int {
 	}
 }
 
+// itemCount adds up the items of every list that is decoded into it. A key that
+// comes again, perhaps in other case, adds to it instead of replacing it.
+type itemCount int
+
+func (c *itemCount) UnmarshalJSON(data []byte) error {
+	// Items that are no objects count as well, and only fail the real parse.
+	var items []struct{}
+	_ = json.Unmarshal(data, &items)
+	*c += itemCount(len(items))
+	return nil
+}
+
+// specFieldCount adds up the partition fields of every list of specs.
+type specFieldCount int
+
+func (c *specFieldCount) UnmarshalJSON(data []byte) error {
+	var specs []struct {
+		Fields itemCount `json:"fields"`
+	}
+	_ = json.Unmarshal(data, &specs)
+	for _, spec := range specs {
+		*c += specFieldCount(spec.Fields)
+	}
+	return nil
+}
+
 // checkPartitionFields bounds the partition fields of all specs together.
 func checkPartitionFields(data []byte) error {
 	var metadata struct {
-		Spec  []struct{} `json:"partition-spec"`
-		Specs []struct {
-			Fields []struct{} `json:"fields"`
-		} `json:"partition-specs"`
+		Spec  itemCount      `json:"partition-spec"`
+		Specs specFieldCount `json:"partition-specs"`
 	}
-	// Items that are no objects count as well, and only fail the real parse.
 	_ = json.Unmarshal(data, &metadata)
-	fields := len(metadata.Spec)
-	for _, spec := range metadata.Specs {
-		fields += len(spec.Fields)
-	}
-	if fields > maxPartitionFields {
+	if int(metadata.Spec)+int(metadata.Specs) > maxPartitionFields {
 		return fmt.Errorf("more than %d partition fields", maxPartitionFields)
 	}
 	return nil
