@@ -325,7 +325,10 @@ func TestClientSendsNothingForMessagesItGets(t *testing.T) {
 	}
 	receive := func() {
 		t.Helper()
-		events <- struct{}{}
+		select {
+		case events <- struct{}{}:
+		case <-stream.Context().Done():
+		}
 		if err := stream.RecvMsg(&emptypb.Empty{}); err != nil {
 			t.Fatal(err)
 		}
