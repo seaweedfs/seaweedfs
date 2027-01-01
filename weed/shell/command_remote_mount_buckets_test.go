@@ -73,13 +73,14 @@ func TestRemoteMountBucketsKeepsExistingMounts(t *testing.T) {
 	commandEnv := newRemoteCopyLocalTestEnv(t, remoteName, map[string]*remote_pb.RemoteStorageLocation{
 		"/buckets/logs":   {Name: remoteName, Bucket: "logs-2023", Path: "/"},
 		"/buckets/photos": {Name: "elsewhere", Bucket: "photos", Path: "/"},
+		"/buckets/docs":   {Name: remoteName, Bucket: "docs", Path: "/archive"},
 	})
-	remote.names = []string{"logs-2023", "logs-2024", "photos", "videos-0427"}
+	remote.names = []string{"logs-2023", "logs-2024", "photos", "docs", "videos-0427"}
 
 	for _, tc := range []struct{ pattern, want, refused string }{
 		{"logs-2023", "mount bucket logs-2023 as logs\n", ""},
 		{"logs-2024", "bucket logs-2024\n", ""},
-		{"*s*", "mount bucket videos-0427 as videos\n", "photos"},
+		{"*s*", "mount bucket videos-0427 as videos\n", "photos, docs"},
 	} {
 		var out strings.Builder
 		err := (&commandRemoteMountBuckets{}).Do([]string{"-remote=" + remoteName, "-bucketPattern=" + tc.pattern}, commandEnv, &out)
