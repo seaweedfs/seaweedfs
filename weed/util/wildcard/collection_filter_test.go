@@ -141,4 +141,23 @@ func TestCollectionMatcherNames(t *testing.T) {
 	if matcher.Names("west_logs2024") {
 		t.Error("a match of the regex is taken as its name")
 	}
+
+	for filter, want := range map[string]bool{
+		`logs\(2024`:            true,
+		`photos, ^logs\(2024$`:  true,
+		`logs\(2024|logs\(2025`: false,
+		`logs\(\d+`:             false,
+		`(?i)logs\(2024`:        false,
+		`^logs\(2024`:           false,
+		`logs\(2024$`:           false,
+		`logs\(202`:             false,
+	} {
+		matcher, err := CompileCollectionMatcher(filter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := matcher.Names("logs(2024"); got != want {
+			t.Errorf("filter %q names logs(2024: %v, want %v", filter, got, want)
+		}
+	}
 }

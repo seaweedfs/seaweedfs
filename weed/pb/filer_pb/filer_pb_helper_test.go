@@ -89,6 +89,49 @@ func TestIsDirectoryKeyObject(t *testing.T) {
 	}
 }
 
+func TestIsVersionsFolder(t *testing.T) {
+	folder := func(mime string, keys ...string) *Entry {
+		e := &Entry{IsDirectory: true, Attributes: &FuseAttributes{Mime: mime}, Extended: map[string][]byte{}}
+		for _, key := range keys {
+			e.Extended[key] = []byte("x")
+		}
+		return e
+	}
+	pointer := []string{s3_constants.ExtLatestVersionIdKey, s3_constants.ExtLatestVersionFileNameKey, s3_constants.ExtLatestVersionETagKey}
+	withContent := folder(s3_constants.FolderMimeType)
+	withContent.Content = []byte("abc")
+
+	cases := []struct {
+		name                string
+		e                   *Entry
+		want, wantIfHeldOne bool
+	}{
+		{"nothing there", nil, false, false},
+		{"file", &Entry{Attributes: &FuseAttributes{}}, false, false},
+		{"folder", folder(""), true, true},
+		{"folder with a pointer", folder("", pointer...), true, true},
+		{"folder of 3.98 to 4.03", folder(s3_constants.FolderMimeType), false, true},
+		{"folder of 3.98 to 4.03 with a pointer", folder(s3_constants.FolderMimeType, pointer...), false, true},
+		{"marker", folder(s3_constants.FolderMimeType, s3_constants.ExtETagKey), false, false},
+		{"marker with a pointer", folder(s3_constants.FolderMimeType, append(pointer, s3_constants.ExtAmzOwnerKey)...), false, false},
+		{"marker with a retention only", folder(s3_constants.FolderMimeType, s3_constants.ExtRetentionUntilDateKey), false, false},
+		{"marker with a type of its own", folder("text/plain"), false, false},
+		{"marker with content", withContent, false, false},
+		{"empty prefix object", folder("", s3_constants.SeaweedFSPrefixObject), false, false},
+		{"namespace named like a folder of versions", folder("", s3_constants.ExtS3TablesPrefix+"metadata"), false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := c.e.IsVersionsFolder(false); got != c.want {
+				t.Errorf("IsVersionsFolder(false) = %v, want %v", got, c.want)
+			}
+			if got := c.e.IsVersionsFolder(true); got != c.wantIfHeldOne {
+				t.Errorf("IsVersionsFolder(true) = %v, want %v", got, c.wantIfHeldOne)
+			}
+		})
+	}
+}
+
 // A promotion before promotions were marked left the file's data on the directory.
 // A directory has no chunks of its own, so chunks are the object of the key without
 // the slash, as the mark says on a promotion since. Inline content stays ambiguous,

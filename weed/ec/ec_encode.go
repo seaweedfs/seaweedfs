@@ -1,6 +1,7 @@
 package ec
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -456,25 +457,37 @@ func doEcEncode(env *Env, writer io.Writer, volumeIdToCollection map[needle.Volu
 	// subset — a filtered-out replica with a divergent live set still gets
 	// deleted below, so it must refuse encode here. The generation host
 	// must come from filteredLocations, so those replicas are listed first.
+	// The data of the source is read as well, which takes minutes for a full volume.
 	bestReplicas := make(map[needle.VolumeId]wdclient.Location)
+	var bestReplicasLock sync.Mutex
+	ewg.Reset()
 	for _, vid := range volumeIds {
-		collection := volumeIdToCollection[vid]
-		prefer := filteredLocations[vid][0].Url
-		compared := slices.Clone(filteredLocations[vid])
-		for _, l := range locations[vid] {
-			if !slices.ContainsFunc(filteredLocations[vid], func(f wdclient.Location) bool { return f.Url == l.Url }) {
-				compared = append(compared, l)
+		ewg.Add(func() error {
+			collection := volumeIdToCollection[vid]
+			prefer := filteredLocations[vid][0].Url
+			compared := slices.Clone(filteredLocations[vid])
+			for _, l := range locations[vid] {
+				if !slices.ContainsFunc(filteredLocations[vid], func(f wdclient.Location) bool { return f.Url == l.Url }) {
+					compared = append(compared, l)
+				}
 			}
-		}
-		bestLoc, selectErr := volume_replica.SelectSourceIfIndexesMatch(env.GrpcDialOption, vid, collection, compared, prefer, writer)
-		if selectErr != nil {
-			return nil, fmt.Errorf("failed to compare replica indexes for volume %d: %v", vid, selectErr)
-		}
-		bestLoc, capErr := volume_replica.RequireCapacitySource(vid, bestLoc, filteredLocations[vid])
-		if capErr != nil {
-			return nil, capErr
-		}
-		bestReplicas[vid] = bestLoc
+			var output bytes.Buffer
+			bestLoc, err := volume_replica.SelectSourceIfIndexesMatch(context.Background(), env.GrpcDialOption, vid, collection, compared, prefer, true, &output)
+			bestReplicasLock.Lock()
+			defer bestReplicasLock.Unlock()
+			output.WriteTo(writer)
+			if err != nil {
+				return fmt.Errorf("failed to compare the replicas of volume %d: %v", vid, err)
+			}
+			if bestLoc, err = volume_replica.RequireCapacitySource(vid, bestLoc, filteredLocations[vid]); err != nil {
+				return err
+			}
+			bestReplicas[vid] = bestLoc
+			return nil
+		})
+	}
+	if err := ewg.Wait(); err != nil {
+		return nil, err
 	}
 
 	// Re-attempt the orphan sweep on the nodes skipped as unreachable, now that

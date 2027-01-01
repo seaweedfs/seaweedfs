@@ -424,6 +424,7 @@ enum FilerError {
     TTL_NOT_ALLOWED       = 8; // require_no_ttl and the path resolves to a TTL
     LOCK_NOT_HELD         = 9; // lock_token does not hold lock_name
     STORE_NOT_SHARED      = 10; // a lock_name write while a lock ring peer may run on another store
+    BUCKET_DELETED        = 12; // the bucket was deleted while the write waited
 }
 
 // ObjectMutation is one entry-level change applied by ObjectTransaction. All
@@ -687,6 +688,12 @@ message AppendToEntryRequest {
     // resend_checked in the reply.
     repeated FileChunk resend_chunks = 9;
     repeated string resend_base_file_ids = 10;
+    // Refuse the append, storing nothing, with OutOfRange unless the file ends
+    // at this offset, where the first of the chunks goes. Those of the chunks
+    // that an earlier send has stored do not count as the file's. An earlier
+    // filer does not know the field and appends at the end that it finds: the
+    // entry in its reply has where that was.
+    optional uint64 expected_offset = 11;
 }
 message AppendToEntryResponse {
     // Set when the filer checked must_exist and expected_inode.
@@ -718,6 +725,11 @@ message DeleteEntryRequest {
     bool is_moved = 13;             // set on a forwarded request so the owner applies it locally
     string lock_name = 14; // see UpdateEntryRequest.lock_name
     string lock_token = 15;
+    // Fail with FailedPrecondition, before anything is deleted, if the entry or,
+    // in a recursive delete, one below it is under S3 Object Lock or, unless
+    // is_from_other_cluster is set, write-once by a rule of filer.conf. Checked
+    // under the filer's per-path lock.
+    bool refuse_object_locked = 16;
 }
 
 message DeleteEntryResponse {
@@ -735,11 +747,17 @@ message AtomicRenameEntryRequest {
     // already exists. Lets a caller that authorized the rename without delete
     // access on an absent target stay safe if one is created concurrently.
     bool fail_if_target_exists = 6;
+    // When true, the rename fails with FailedPrecondition, before anything moves,
+    // if the source is a directory. Creating an entry below a file turns it into one.
+    bool fail_if_source_is_directory = 11;
     // Set on a rename forwarded to the source's write owner, so it is not
     // forwarded again.
     bool is_moved = 7;
     string lock_name = 8; // see UpdateEntryRequest.lock_name
     string lock_token = 9;
+    // Fail with FailedPrecondition, before anything moves, if the source, an
+    // entry below it or the target is under S3 Object Lock or write-once.
+    bool refuse_object_locked = 10;
 }
 
 message AtomicRenameEntryResponse {
@@ -1032,6 +1050,8 @@ message FilerConf {
         // how many copies of the bucket, besides its owner filer, have a change
         // before it is answered; unset inherits from the enclosing path rule
         optional uint32 filer_copies = 17;
+        // read_only was set with fs.configure: bucket quotas do not clear it
+        bool read_only_locked = 18;
     }
     repeated PathConf locations = 2;
 }

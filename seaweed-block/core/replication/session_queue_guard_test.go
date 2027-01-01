@@ -20,7 +20,8 @@ func TestPeerSessionExchangesHaveOnlyQueuedOwners(t *testing.T) {
 		"peer.go:Barrier:barrier", "peer.go:Fence:fence",
 		"peer.go:barrier:Barrier", "peer.go:fence:FenceSync", "peer.go:learnStore:Barrier",
 		"peer.go:shipEntry:FeedLiveWrite",
-		"peer_work_queue.go:newPeerWorkQueue:barrier", "peer_work_queue.go:newPeerWorkQueue:shipEntry",
+		"peer.go:syncBarrier:barrier", "peer.go:syncBarrier:barrier", "peer.go:syncBarrier:resumeLive",
+		"peer_work_queue.go:newPeerWorkQueue:syncBarrier", "peer_work_queue.go:newPeerWorkQueue:shipEntry",
 		"peer_work_queue.go:newPeerWorkQueue:learnStore",
 		"peer_work_queue.go:run:barrier", "peer_work_queue.go:run:learnStore", "peer_work_queue.go:run:learnStore",
 		"peer.go:exchange:exchange", "peer_work_queue.go:run:exchange",
@@ -74,7 +75,7 @@ func sessionExchangeSites(name string, source []byte) ([]string, error) {
 			}
 			tracked := false
 			switch sel.Sel.Name {
-			case "barrier", "shipEntry", "learnStore", "fence", "FeedLiveWrite", "FenceSync", "resumeLive", "ResumeLive":
+			case "barrier", "syncBarrier", "shipEntry", "learnStore", "fence", "FeedLiveWrite", "FenceSync", "resumeLive", "ResumeLive":
 				tracked = true
 			case "exchange":
 				tracked = true

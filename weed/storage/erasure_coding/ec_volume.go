@@ -49,6 +49,9 @@ const ecjCompactRatio = 4
 // its volume.
 const EcjCompactTmpExt = ".ecj.compact.tmp"
 
+// EcVolume readers may outlive the location lookup. ShardsLock protects
+// Shards and its backing array. DiskLocation takes ecVolumesLock first:
+// its readers can use that lock alone, but writers must take both.
 type EcVolume struct {
 	VolumeId                  needle.VolumeId
 	Collection                string
@@ -59,6 +62,7 @@ type EcVolume struct {
 	ecxFileSize               int64
 	ecxCreatedAt              time.Time
 	Shards                    []*EcVolumeShard
+	ShardsLock                sync.RWMutex
 	ShardLocations            map[ShardId][]pb.ServerAddress
 	ShardLocationsRefreshTime time.Time
 	// ShardReadHints keeps the holders a complete lookup stopped placing a shard
@@ -528,6 +532,9 @@ func newEcVolumeWith(diskType types.DiskType, dir string, dirIdx string, collect
 var ErrShortShard = errors.New("partial write, not a mountable shard")
 
 func (ev *EcVolume) AddEcVolumeShard(ecVolumeShard *EcVolumeShard) (bool, error) {
+	ev.ShardsLock.Lock()
+	defer ev.ShardsLock.Unlock()
+
 	for _, s := range ev.Shards {
 		if s.ShardId == ecVolumeShard.ShardId {
 			return false, nil
@@ -564,6 +571,9 @@ func (ev *EcVolume) AddEcVolumeShard(ecVolumeShard *EcVolumeShard) (bool, error)
 }
 
 func (ev *EcVolume) DeleteEcVolumeShard(shardId ShardId) (ecVolumeShard *EcVolumeShard, deleted bool) {
+	ev.ShardsLock.Lock()
+	defer ev.ShardsLock.Unlock()
+
 	foundPosition := -1
 	for i, s := range ev.Shards {
 		if s.ShardId == shardId {
@@ -581,6 +591,9 @@ func (ev *EcVolume) DeleteEcVolumeShard(shardId ShardId) (ecVolumeShard *EcVolum
 }
 
 func (ev *EcVolume) FindEcVolumeShard(shardId ShardId) (ecVolumeShard *EcVolumeShard, found bool) {
+	ev.ShardsLock.RLock()
+	defer ev.ShardsLock.RUnlock()
+
 	for _, s := range ev.Shards {
 		if s.ShardId == shardId {
 			return s, true
@@ -589,8 +602,16 @@ func (ev *EcVolume) FindEcVolumeShard(shardId ShardId) (ecVolumeShard *EcVolumeS
 	return nil, false
 }
 
+// ShardSnapshot copies the mounted shard list, not the shards. Like a
+// resolved shard, a snapshot does not keep the underlying files open.
+func (ev *EcVolume) ShardSnapshot() []*EcVolumeShard {
+	ev.ShardsLock.RLock()
+	defer ev.ShardsLock.RUnlock()
+	return slices.Clone(ev.Shards)
+}
+
 func (ev *EcVolume) Close() {
-	for _, s := range ev.Shards {
+	for _, s := range ev.ShardSnapshot() {
 		s.Close()
 	}
 	ev.ecjFileAccessLock.Lock()
@@ -634,7 +655,7 @@ func (ev *EcVolume) Sync() {
 func (ev *EcVolume) Destroy() {
 	ev.Close()
 
-	for _, s := range ev.Shards {
+	for _, s := range ev.ShardSnapshot() {
 		s.Destroy()
 	}
 	// Sweep the EC-only index files from BOTH the data directory and the shared
@@ -713,6 +734,9 @@ func (ev *EcVolume) EcIndexBaseFileName() string {
 }
 
 func (ev *EcVolume) ShardSize() uint64 {
+	ev.ShardsLock.RLock()
+	defer ev.ShardsLock.RUnlock()
+
 	if shards := ev.Shards; len(shards) > 0 {
 		return uint64(shards[0].Size())
 	}
@@ -794,6 +818,9 @@ func (ev *EcVolume) encodedShardSize() int64 {
 }
 
 func (ev *EcVolume) Size() (size uint64) {
+	ev.ShardsLock.RLock()
+	defer ev.ShardsLock.RUnlock()
+
 	for _, shard := range ev.Shards {
 		if shardSize := shard.Size(); shardSize > 0 {
 			size += uint64(shardSize)
@@ -807,6 +834,9 @@ func (ev *EcVolume) CreatedAt() time.Time {
 }
 
 func (ev *EcVolume) ShardIdList() (shardIds []ShardId) {
+	ev.ShardsLock.RLock()
+	defer ev.ShardsLock.RUnlock()
+
 	for _, s := range ev.Shards {
 		shardIds = append(shardIds, s.ShardId)
 	}
@@ -817,6 +847,9 @@ func (ev *EcVolume) ToVolumeEcShardInformationMessage(diskId uint32) (messages [
 	ecInfoPerVolume := map[needle.VolumeId]*master_pb.VolumeEcShardInformationMessage{}
 
 	fileCount, deleteCount := ev.FileAndDeleteCount()
+
+	ev.ShardsLock.RLock()
+	defer ev.ShardsLock.RUnlock()
 
 	for _, s := range ev.Shards {
 		m, ok := ecInfoPerVolume[s.VolumeId]
@@ -1184,11 +1217,13 @@ func (ev *EcVolume) LocateEcShardNeedleInterval(version needle.Version, offset i
 		// A reader can still hold this EcVolume after its last shard was
 		// unmounted, so the slice may be empty. Return no intervals then;
 		// LocateEcShardNeedle reports it as an error.
-		shards := ev.Shards
-		if len(shards) == 0 {
+		ev.ShardsLock.RLock()
+		if len(ev.Shards) == 0 {
+			ev.ShardsLock.RUnlock()
 			return nil
 		}
-		shardSize = shards[0].ecdFileSize - 1
+		shardSize = ev.Shards[0].ecdFileSize - 1
+		ev.ShardsLock.RUnlock()
 	}
 	// calculate the locations in the ec shards
 	intervals = LocateData(ev.ECContext.LargeBlockSize(), ev.ECContext.SmallBlockSize(), shardSize, offset, types.Size(needle.GetActualSize(size, version)))

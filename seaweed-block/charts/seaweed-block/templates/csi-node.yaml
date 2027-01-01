@@ -19,6 +19,15 @@ spec:
         {{- include "seaweed-block.labels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "seaweed-block.fullname" . }}-csi
+      {{- with .Values.csiNode.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.csiNode.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      nodeSelector:
+        kubernetes.io/os: linux
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       hostPID: true
@@ -69,8 +78,9 @@ spec:
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
+            # At the path it has on the node: kubelet names the paths to mount at.
             - name: kubelet-dir
-              mountPath: /var/lib/kubelet
+              mountPath: {{ .Values.csiNode.kubeletPath | quote }}
               mountPropagation: Bidirectional
             # The node's records of staged volumes; a hostPath so they
             # survive plugin restarts.

@@ -1,6 +1,7 @@
 package policy_engine
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -354,12 +355,7 @@ func TestPatternMatching(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiled, err := compilePattern(tt.pattern)
-			if err != nil {
-				t.Fatalf("Failed to compile pattern %s: %v", tt.pattern, err)
-			}
-
-			result := compiled.MatchString(tt.value)
+			result := wildcard.MatchesWildcard(tt.pattern, tt.value)
 			if result != tt.expected {
 				t.Errorf("Pattern %s against %s: expected %v, got %v", tt.pattern, tt.value, tt.expected, result)
 			}
@@ -367,13 +363,32 @@ func TestPatternMatching(t *testing.T) {
 	}
 }
 
+// Every gateway sets the policy again with each event of the bucket, one event
+// after the other, so its owner must not decide how long that takes.
+func TestSetBucketPolicyWithManyWildcards(t *testing.T) {
+	for _, wildcards := range []string{strings.Repeat("*", 19000), strings.Repeat("?", 19000), strings.Repeat("*a", 9500)} {
+		for name, form := range map[string]string{
+			"Principal": `"Principal":{"AWS":"arn:aws:iam::000000000000:user/%s"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"`,
+			"Action":    `"Principal":"*","Action":"s3:%s","Resource":"arn:aws:s3:::b/*"`,
+			"Resource":  `"Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/%s"`,
+		} {
+			policy := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow",` + fmt.Sprintf(form, wildcards) + `}]}`
+			engine := NewPolicyEngine()
+			var err error
+			if allocs := testing.AllocsPerRun(3, func() { err = engine.SetBucketPolicy("b", policy) }); err != nil || allocs > 1000 {
+				t.Errorf("%s with %s...: %v, %v allocations", name, wildcards[:3], err, allocs)
+			}
+		}
+	}
+}
+
 func TestExtractConditionValuesFromRequest(t *testing.T) {
 	// Create a test request
 	req := &http.Request{
-		Method: "GET",
+		Method: "PUT",
 		URL: &url.URL{
 			Path:     "/test-bucket/test-object",
-			RawQuery: "prefix=test&delimiter=/",
+			RawQuery: "prefix=test&delimiter=/&max-keys=5",
 		},
 		Header: map[string][]string{
 			"User-Agent":        {"test-agent"},
@@ -393,16 +408,14 @@ func TestExtractConditionValuesFromRequest(t *testing.T) {
 		t.Errorf("Expected UserAgent to be test-agent, got %v", values["aws:UserAgent"])
 	}
 
-	if len(values["s3:prefix"]) != 1 || values["s3:prefix"][0] != "test" {
-		t.Errorf("Expected prefix to be test, got %v", values["s3:prefix"])
+	for _, key := range []string{"s3:prefix", "s3:delimiter", "s3:max-keys"} {
+		if got, ok := values[key]; ok {
+			t.Errorf("Expected no %s, which the caller adds for a listing, got %v", key, got)
+		}
 	}
 
-	if len(values["s3:delimiter"]) != 1 || values["s3:delimiter"][0] != "/" {
-		t.Errorf("Expected delimiter to be /, got %v", values["s3:delimiter"])
-	}
-
-	if len(values["s3:RequestMethod"]) != 1 || values["s3:RequestMethod"][0] != "GET" {
-		t.Errorf("Expected RequestMethod to be GET, got %v", values["s3:RequestMethod"])
+	if len(values["s3:RequestMethod"]) != 1 || values["s3:RequestMethod"][0] != "PUT" {
+		t.Errorf("Expected RequestMethod to be PUT, got %v", values["s3:RequestMethod"])
 	}
 
 	if len(values["s3:x-amz-copy-source"]) != 1 || values["s3:x-amz-copy-source"][0] != "source-bucket/source-object" {
@@ -417,22 +430,6 @@ func TestExtractConditionValuesFromRequest(t *testing.T) {
 	// Check that aws:RequestTime is still available for backward compatibility
 	if len(values["aws:RequestTime"]) != 1 {
 		t.Errorf("Expected aws:RequestTime to be set for backward compatibility, got %v", values["aws:RequestTime"])
-	}
-}
-
-func TestExtractConditionValuesFromRequestMaxKeys(t *testing.T) {
-	for _, tt := range []struct {
-		query string
-		want  []string
-	}{
-		{"list-type=2&max-keys=5", []string{"5"}},
-		{"versions&max-keys=5", []string{"5"}},
-		{"uploads&max-uploads=1000&max-keys=5", nil},
-	} {
-		req := &http.Request{Method: "GET", URL: &url.URL{Path: "/test-bucket", RawQuery: tt.query}, RemoteAddr: "10.0.0.5:54321"}
-		if got := NewPolicyEngine().ExtractConditionValuesFromRequest(req)["s3:max-keys"]; !slices.Equal(got, tt.want) {
-			t.Errorf("%s: s3:max-keys = %v, want %v", tt.query, got, tt.want)
-		}
 	}
 }
 
@@ -845,12 +842,12 @@ func TestCompilePolicy(t *testing.T) {
 	}
 
 	stmt := compiled.Statements[0]
-	if len(stmt.ActionPatterns) != 2 {
-		t.Errorf("Expected 2 action patterns, got %d", len(stmt.ActionPatterns))
+	if len(stmt.ActionMatchers) != 2 {
+		t.Errorf("Expected 2 action patterns, got %d", len(stmt.ActionMatchers))
 	}
 
-	if len(stmt.ResourcePatterns) != 1 {
-		t.Errorf("Expected 1 resource pattern, got %d", len(stmt.ResourcePatterns))
+	if len(stmt.ResourceMatchers) != 1 {
+		t.Errorf("Expected 1 resource pattern, got %d", len(stmt.ResourceMatchers))
 	}
 }
 
@@ -1484,5 +1481,20 @@ func TestRequestConditionValuesReportExistingObjectTags(t *testing.T) {
 	}
 	if _, found := values[ExistingObjectTagPrefix+"Other"]; found {
 		t.Error("user metadata reported as an object tag")
+	}
+}
+
+// A ? in a resource is one character, however many bytes that takes.
+func TestDenyWithQuestionMarkAppliesToAnyCharacter(t *testing.T) {
+	engine := NewPolicyEngine()
+	if err := engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"},
+		{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/private/?"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]PolicyEvaluationResult{"private/a": PolicyResultDeny, "private/é": PolicyResultDeny, "private/ab": PolicyResultAllow} {
+		if got := engine.EvaluatePolicy("b", &PolicyEvaluationArgs{Action: "s3:GetObject", Resource: "arn:aws:s3:::b/" + key, Principal: "*"}); got != want {
+			t.Errorf("%s: %v, want %v", key, got, want)
+		}
 	}
 }

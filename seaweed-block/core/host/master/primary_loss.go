@@ -20,6 +20,7 @@ type primaryLoss struct {
 	replica string
 	epoch   uint64
 	seen    time.Time // when the master first saw this line
+	heard   bool      // a report of its slot arrived since its silence began to count
 	lost    bool
 	silent  time.Time // the instant the window is measured from, when lost last changed
 	at      time.Time // when lost last changed
@@ -97,13 +98,15 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 			l = primaryLoss{replica: cur.ReplicaID, epoch: cur.Epoch, seen: now} // an older line's loss never acts on this one
 			L.lines[vol.VolumeID] = l
 		}
-		silent := receipts.SlotSilentSince(vol.Slots[idx].ServerID, vol.VolumeID, cur.ReplicaID)
-		if silent.Before(l.seen) {
-			silent = l.seen
+		silent, floor := receipts.SlotSilentSince(vol.Slots[idx].ServerID, vol.VolumeID, cur.ReplicaID), l.seen
+		if floor.Before(resume) {
+			floor = resume
 		}
-		if silent.Before(resume) {
-			silent = resume
+		l.heard = silent.After(floor)
+		if !l.heard {
+			silent = floor
 		}
+		L.lines[vol.VolumeID] = l
 		lost := now.Sub(silent) >= window
 		if lost == l.lost {
 			continue
@@ -131,6 +134,16 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 		h.log.Printf("blockmaster: promotion gate volume=%s current=%s epoch=%d: primary lost: no report of its slot received for %v (since %s); the gate replaces it (a fencing round, or too-few)",
 			r.volume, r.loss.replica, r.loss.epoch, r.loss.at.Sub(r.loss.silent).Round(time.Millisecond), r.loss.silent.UTC().Format(time.RFC3339Nano))
 	}
+}
+
+// primaryHeardAt reports whether a report of replica arrived since the master
+// started, resumed or first saw it as volume's primary at epoch. The report
+// may read as expired: its freshness is on the sender's clock.
+func (h *Host) primaryHeardAt(volume, replica string, epoch uint64) bool {
+	h.primaryLossMu.Lock()
+	defer h.primaryLossMu.Unlock()
+	l, ok := h.primaryLoss.lines[volume]
+	return ok && l.heard && l.replica == replica && l.epoch == epoch
 }
 
 // primaryLostAt reports whether replica is lost as volume's primary at

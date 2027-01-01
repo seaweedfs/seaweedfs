@@ -60,8 +60,8 @@ type RunSummary struct {
 	// NOOP_RESOLVED outcomes keyed by the server's reason.
 	NoopReasons map[string]int64
 	ShardErrors int
-	// Shards whose replay stopped on an unresolved delete; their due
-	// events wait for a later pass.
+	// Shards whose replay met an unresolved delete; a later pass replays
+	// from that event.
 	ShardsHalted int
 	// Shards whose walk-only rules waited for WalkerInterval.
 	WalksDeferred int

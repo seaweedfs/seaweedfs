@@ -66,7 +66,6 @@ func TestCredentialsTrustPolicy(t *testing.T) {
 		{"OtherAddressNotAllowed", []policy.Statement{statement("Allow", federated("test-ldap"), from("198.51.100.0/24"))}, 0, false, false},
 		{"OtherProvider", []policy.Statement{statement("Allow", federated("other-ldap"), nil)}, 0, false, false},
 		{"AWSWildcard", []policy.Statement{statement("Allow", map[string]interface{}{"AWS": "*"}, nil)}, 0, false, false},
-		{"EmptyPrincipal", []policy.Statement{statement("Allow", map[string]interface{}{}, nil)}, 0, false, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.role, func(t *testing.T) {

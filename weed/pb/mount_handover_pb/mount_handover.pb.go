@@ -347,8 +347,11 @@ type Identity struct {
 	// meta_resume_ts_ns is where the stream would resume. Unset by older builds,
 	// some of which hand over the last event under mount_root instead.
 	MetaResumeIsStreamPosition bool `protobuf:"varint,9,opt,name=meta_resume_is_stream_position,json=metaResumeIsStreamPosition,proto3" json:"meta_resume_is_stream_position,omitempty"`
-	unknownFields              protoimpl.UnknownFields
-	sizeCache                  protoimpl.SizeCache
+	// the access ACL set for the mount's root, as the last chmod left it; the
+	// root's permission bits go with it. Empty if there is none.
+	RootAcl       []byte `protobuf:"bytes,10,opt,name=root_acl,json=rootAcl,proto3" json:"root_acl,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Identity) Reset() {
@@ -442,6 +445,13 @@ func (x *Identity) GetMetaResumeIsStreamPosition() bool {
 		return x.MetaResumeIsStreamPosition
 	}
 	return false
+}
+
+func (x *Identity) GetRootAcl() []byte {
+	if x != nil {
+		return x.RootAcl
+	}
+	return nil
 }
 
 type Inode struct {
@@ -747,9 +757,11 @@ func (x *Forgotten) GetPath() string {
 }
 
 type OpenFh struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Fh            uint64                 `protobuf:"varint,1,opt,name=fh,proto3" json:"fh,omitempty"`
-	Append        bool                   `protobuf:"varint,2,opt,name=append,proto3" json:"append,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Fh     uint64                 `protobuf:"varint,1,opt,name=fh,proto3" json:"fh,omitempty"`
+	Append bool                   `protobuf:"varint,2,opt,name=append,proto3" json:"append,omitempty"`
+	// the next close or fsync is to report that an append gave bytes up
+	AppendLost    bool `protobuf:"varint,3,opt,name=append_lost,json=appendLost,proto3" json:"append_lost,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -794,6 +806,13 @@ func (x *OpenFh) GetFh() uint64 {
 func (x *OpenFh) GetAppend() bool {
 	if x != nil {
 		return x.Append
+	}
+	return false
+}
+
+func (x *OpenFh) GetAppendLost() bool {
+	if x != nil {
+		return x.AppendLost
 	}
 	return false
 }
@@ -882,7 +901,13 @@ type FileHandle struct {
 	LinkedAt string `protobuf:"bytes,23,opt,name=linked_at,json=linkedAt,proto3" json:"linked_at,omitempty"`
 	// the commit stamp of the last rename made through this mount, which the
 	// base does not have
-	RenamedTsNs   int64 `protobuf:"varint,24,opt,name=renamed_ts_ns,json=renamedTsNs,proto3" json:"renamed_ts_ns,omitempty"`
+	RenamedTsNs int64 `protobuf:"varint,24,opt,name=renamed_ts_ns,json=renamedTsNs,proto3" json:"renamed_ts_ns,omitempty"`
+	// where the program has the end of what it appended last, and whether others
+	// were found to append the same bytes, or something else. 0 where that is
+	// not known, as once another open with O_APPEND has come since
+	AppendedTo    uint64 `protobuf:"varint,25,opt,name=appended_to,json=appendedTo,proto3" json:"appended_to,omitempty"`
+	AppendedSame  bool   `protobuf:"varint,26,opt,name=appended_same,json=appendedSame,proto3" json:"appended_same,omitempty"`
+	AppendedApart bool   `protobuf:"varint,27,opt,name=appended_apart,json=appendedApart,proto3" json:"appended_apart,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1083,6 +1108,27 @@ func (x *FileHandle) GetRenamedTsNs() int64 {
 		return x.RenamedTsNs
 	}
 	return 0
+}
+
+func (x *FileHandle) GetAppendedTo() uint64 {
+	if x != nil {
+		return x.AppendedTo
+	}
+	return 0
+}
+
+func (x *FileHandle) GetAppendedSame() bool {
+	if x != nil {
+		return x.AppendedSame
+	}
+	return false
+}
+
+func (x *FileHandle) GetAppendedApart() bool {
+	if x != nil {
+		return x.AppendedApart
+	}
+	return false
 }
 
 type StreamEntry struct {
@@ -1875,7 +1921,7 @@ const file_mount_handover_proto_rawDesc = "" +
 	"removedDir\x12F\n" +
 	"\rcontent_error\x18\x0f \x01(\v2\x1f.mount_handover_pb.ContentErrorH\x00R\fcontentError\x12*\n" +
 	"\x03end\x18d \x01(\v2\x16.mount_handover_pb.EndH\x00R\x03endB\x06\n" +
-	"\x04body\"\xd0\x02\n" +
+	"\x04body\"\xeb\x02\n" +
 	"\bIdentity\x12\x1d\n" +
 	"\n" +
 	"mount_root\x18\x01 \x01(\tR\tmountRoot\x12\x1c\n" +
@@ -1887,7 +1933,9 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\x11meta_resume_ts_ns\x18\x06 \x01(\x03R\x0emetaResumeTsNs\x12!\n" +
 	"\frouted_locks\x18\a \x01(\bR\vroutedLocks\x12\x1b\n" +
 	"\tnfs_owner\x18\b \x01(\rR\bnfsOwner\x12B\n" +
-	"\x1emeta_resume_is_stream_position\x18\t \x01(\bR\x1ametaResumeIsStreamPosition\"\xeb\x01\n" +
+	"\x1emeta_resume_is_stream_position\x18\t \x01(\bR\x1ametaResumeIsStreamPosition\x12\x19\n" +
+	"\broot_acl\x18\n" +
+	" \x01(\fR\arootAcl\"\xeb\x01\n" +
 	"\x05Inode\x12\x14\n" +
 	"\x05inode\x18\x01 \x01(\x04R\x05inode\x12\x18\n" +
 	"\anlookup\x18\x02 \x01(\x04R\anlookup\x12\x12\n" +
@@ -1908,13 +1956,15 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\"5\n" +
 	"\tForgotten\x12\x14\n" +
 	"\x05inode\x18\x01 \x01(\x04R\x05inode\x12\x12\n" +
-	"\x04path\x18\x02 \x01(\tR\x04path\"0\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\"Q\n" +
 	"\x06OpenFh\x12\x0e\n" +
 	"\x02fh\x18\x01 \x01(\x04R\x02fh\x12\x16\n" +
-	"\x06append\x18\x02 \x01(\bR\x06append\"G\n" +
+	"\x06append\x18\x02 \x01(\bR\x06append\x12\x1f\n" +
+	"\vappend_lost\x18\x03 \x01(\bR\n" +
+	"appendLost\"G\n" +
 	"\bBaseMark\x12!\n" +
 	"\ftruncated_to\x18\x01 \x01(\x03R\vtruncatedTo\x12\x18\n" +
-	"\arewrote\x18\x02 \x01(\bR\arewrote\"\xd8\x06\n" +
+	"\arewrote\x18\x02 \x01(\bR\arewrote\"\xc5\a\n" +
 	"\n" +
 	"FileHandle\x12\x0e\n" +
 	"\x02fh\x18\x01 \x01(\x04R\x02fh\x12\x14\n" +
@@ -1945,7 +1995,11 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\x15pending_append_offset\x18\x15 \x01(\x04R\x13pendingAppendOffset\x12!\n" +
 	"\fappends_only\x18\x16 \x01(\bR\vappendsOnly\x12\x1b\n" +
 	"\tlinked_at\x18\x17 \x01(\tR\blinkedAt\x12\"\n" +
-	"\rrenamed_ts_ns\x18\x18 \x01(\x03R\vrenamedTsNs\"F\n" +
+	"\rrenamed_ts_ns\x18\x18 \x01(\x03R\vrenamedTsNs\x12\x1f\n" +
+	"\vappended_to\x18\x19 \x01(\x04R\n" +
+	"appendedTo\x12#\n" +
+	"\rappended_same\x18\x1a \x01(\bR\fappendedSame\x12%\n" +
+	"\x0eappended_apart\x18\x1b \x01(\bR\rappendedApart\"F\n" +
 	"\vStreamEntry\x12\x10\n" +
 	"\x03dir\x18\x01 \x01(\tR\x03dir\x12%\n" +
 	"\x05entry\x18\x02 \x01(\v2\x0f.filer_pb.EntryR\x05entry\"\x8c\x02\n" +

@@ -210,6 +210,9 @@ func (gcs *gcsRemoteStorageClient) ListDirectory(ctx context.Context, loc *remot
 			if iterErr == iterator.Done {
 				return nil
 			}
+			if isBucketNotFound(iterErr) {
+				return fmt.Errorf("list directory %s%s: %w: %w", loc.Bucket, loc.Path, remote_storage.ErrBucketNotFound, iterErr)
+			}
 			return fmt.Errorf("list directory %s%s: %w", loc.Bucket, loc.Path, iterErr)
 		}
 
@@ -351,8 +354,14 @@ func (gcs *gcsRemoteStorageClient) RemoveDirectory(loc *remote_pb.RemoteStorageL
 	}
 }
 
+// maxObjectSize is the 5 TiB that an object in Cloud Storage can have.
+const maxObjectSize = 5 << 40
+
 func (gcs *gcsRemoteStorageClient) WriteFile(loc *remote_pb.RemoteStorageLocation, entry *filer_pb.Entry, reader io.Reader) (remoteEntry *filer_pb.RemoteEntry, err error) {
 
+	if size := filer.FileSize(entry); size > maxObjectSize {
+		return nil, fmt.Errorf("upload to gcs %s/%s%s: %w: %d bytes", loc.Name, loc.Bucket, loc.Path, remote_storage.ErrFileTooLarge, size)
+	}
 	key := loc.Path[1:]
 
 	metadata := toMetadata(entry.Extended)
@@ -516,12 +525,21 @@ func (gcs *gcsRemoteStorageClient) hasBucket(name string) (bool, error) {
 	return err == nil && first.Name == name, err
 }
 
+// isBucketNotFound reads the error of a request for a bucket.
+func isBucketNotFound(err error) bool {
+	var gerr *googleapi.Error
+	return errors.Is(err, storage.ErrBucketNotExist) || errors.As(err, &gerr) && gerr.Code == http.StatusNotFound
+}
+
 func (gcs *gcsRemoteStorageClient) DeleteBucket(name string) (err error) {
 	err = gcs.client.Bucket(name).Delete(context.Background())
 	if err != nil {
-		var gerr *googleapi.Error
-		if errors.Is(err, storage.ErrBucketNotExist) || (errors.As(err, &gerr) && gerr.Code == http.StatusNotFound) {
+		if isBucketNotFound(err) {
 			return nil
+		}
+		var gerr *googleapi.Error
+		if errors.As(err, &gerr) && gerr.Code == http.StatusConflict {
+			return fmt.Errorf("delete bucket %s: %w: %v", name, remote_storage.ErrBucketNotEmpty, err)
 		}
 		return fmt.Errorf("delete bucket %s: %v", name, err)
 	}

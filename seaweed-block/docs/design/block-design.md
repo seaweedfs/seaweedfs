@@ -60,7 +60,7 @@ flowchart TD
 
 The NVMe and ublk frontends advertise a volatile write cache, so the guest sends flushes and FUA writes; nothing is acknowledged as durable before `Sync` returns. ublk is created without user recovery: if the server process dies, the kernel fails outstanding and new I/O on the device (`core/frontend/ublk/doc.go`).
 
-Before every `Read`, `Write` and `Sync`, `durable.StorageBackend.admit` checks that the backend is open and ready, that an attached chunk layer is not fenced, and that the current projection still has the same `{volume, replica, epoch, endpoint version}` and is healthy (`core/frontend/durable/storage_adapter.go` `admit`, `gate`, `lineageCheck`). Any drift returns `ErrStalePrimary` with no partial I/O. A deposed primary is refused on its next I/O, not on its next notification.
+Before every `Read`, `Write` and `Sync`, `durable.StorageBackend.admit` checks that the backend is open and ready, that an attached chunk layer is not fenced, and that the current projection still has the same `{volume, replica, epoch, endpoint version}` and is healthy (`core/frontend/durable/storage_adapter.go` `admit`, `gate`, `lineageCheck`). Any drift returns `ErrStalePrimary` with no partial I/O. A deposed primary is refused on its next I/O, not on its next notification. A write that was admitted before, and still waits for its place in the log, ends with `ErrStalePrimary` too: the host fences the store (`storage.LocalWriteFencer`) before it takes the role that the other primary's assignment gives it.
 
 ```mermaid
 stateDiagram-v2
@@ -68,6 +68,7 @@ stateDiagram-v2
   NotReady --> Serving: operational and lineage matches the projection
   Serving --> Serving: Read / Write / Sync admitted
   Serving --> StalePrimary: projection epoch, replica or endpoint changed, or unhealthy
+  Serving --> StalePrimary: another replica is the primary, an admitted write has no LSN yet
   Serving --> StalePrimary: chunk layer fenced
   StalePrimary --> [*]: provider reopens for the new lineage
   Serving --> Closed: Close (owned by the provider)
@@ -216,7 +217,7 @@ stateDiagram-v2
   Unbound --> Bound: IntentBind (epoch 1)
   Bound --> Bound: same assignment republished
   Bound --> Bound: IntentRefreshEndpoint (endpoint version + 1), only on the line it was decided against
-  Bound --> Reassigned: IntentReassign (max epoch + 1)
+  Bound --> Reassigned: IntentReassign (max epoch + 1), also to the same replica when its process restarted (replicated volumes)
   Reassigned --> Bound: new primary serves at the new epoch
   Bound --> Deleting: deletion reservation (id never reused)
   Deleting --> [*]
@@ -237,7 +238,7 @@ stateDiagram-v2
 
 This section is the replication engine as a core component. Kubernetes volumes use it when their StorageClass sets `replicationFactor` to 2 or 3 (the default is 1); agent workspaces do not use it (they run RF=1). The product view (StorageClass and Helm settings, failure detection, the promotion gate, multipath, readiness) is in the [Kubernetes block design](kubernetes-block-design.md).
 
-**Shipping.** The primary writes locally first, then ships each write to every replica in LSN order (`core/replication/volume.go` `OnLocalWrite`), through a per-peer FIFO.
+**Shipping.** The primary writes locally first, then ships each write to every replica in LSN order (`core/replication/volume.go` `OnLocalWrite`), through a per-peer FIFO. A write is sent from memory. The log is read only for what the FIFO did not bring: a gap below a write, an unsent write that a sync finds missing on a healthy replica (one that was sent and is missing degrades the replica), or a debt that nothing reduces for 8 ticks of 5 ms. A sync sends up to its own LSN, the other two up to the end of the log (`core/transport/wal_shipper.go` `driveLocked`, `tick`; `core/replication/peer.go` `syncBarrier`).
 
 **Durable acknowledgement.** `ReplicationVolume.Sync` enqueues a barrier for the target LSN on every peer queue, runs the local `fsync` in parallel, and judges the result by mode (`core/replication/durability.go`):
 - `best_effort`: the local `fsync` is enough; a failed peer barrier degrades that peer;
@@ -259,18 +260,20 @@ stateDiagram-v2
   Healthy --> Degraded: barrier or ship failure
   Healthy --> Degraded: peer queue saturated, an enqueue to a full queue saw no job taken or frame written for 10 s
   Healthy --> NeedsRebuild: seed barrier finds diverged history (another epoch at the same LSNs, or a tail above the frontier), via Degraded
-  Degraded --> CatchingUp: next LSN R + 1 at or above the WAL's first LSN S
+  Degraded --> CatchingUp: next LSN R + 1 at or above the WAL's first LSN S, and in sync at the seed, at this epoch already, or R not above the primary's frontier read when the peer was added (not checked if that read failed)
   CatchingUp --> CatchingUp: identical recovery facts retain the prepared session
   CatchingUp --> CatchingUp: active session refuses promotion readiness
   Healthy --> Healthy: delayed probe retains completed durable R
   Healthy --> Healthy: completed recovery certifies P, prune version suffix
   Healthy --> Healthy: live entry at the store's next LSN over a valid epoch table advances P to it, prune versions through P
-  Healthy --> Healthy: live ship moves the shipper cursor only over an LSN written or acknowledged
+  Healthy --> Healthy: live ship sends each write from memory in LSN order, and moves the shipper cursor only over an LSN written or acknowledged
+  Healthy --> Healthy: an LSN above the shipper cursor is sent from the log if it is below an offered write or a sync, or unsent for 8 timer ticks
   CatchingUp --> Healthy: caught up to the target and reconciled in sync by (epoch, LSN)
   CatchingUp --> Degraded: catch-up fails, or the replica's history is not the primary's (the engine pins a rebuild)
   Degraded --> Healthy: recovers and reconciles in sync by (epoch, LSN), never by length, with no degrade since the heal began
   Degraded --> NeedsRebuild: a heal's reconciliation finds diverged history
   Degraded --> NeedsRebuild: R + 1 below S (beyond WAL retention) or retries exhausted
+  Degraded --> NeedsRebuild: not in sync at the seed, not at this epoch yet, and R above the primary's frontier read when the peer was added
   CatchingUp --> NeedsRebuild: WAL recycled
   NeedsRebuild --> CatchingUp: the probe loop reports it diverged, the engine starts a rebuild (dual-lane only)
 ```
@@ -408,7 +411,7 @@ HTTP control use an inactivity window, not a total duration limit. Completed
 chunk compares (read and hashed, equal or not), payload uploads and successful ownership/adoption checks of own-plan objects
 renew it. A per-call deadline cancels an unanswered upload or verification
 read; retrying the same immutable payload does not renew progress. A silent
-cut returns `cut_stalled` and retains completed immutable work for retry,
+cut returns `cut_stalled` and its session ends, so a retry uploads again,
 unless the error chain contains a full-store cause: that answers `remote_full`
 so the operator can add capacity,
 provided no publication is uncertain. An observed manual worker settles a
@@ -432,7 +435,7 @@ stateDiagram-v2
     Verifying --> Stalled: W without a completed object step
     Uploading --> Uploading: per-call timeout / cancel call, retry without renewal
     Uploading --> Stalled: W without completed upload
-    Stalled --> Uploading: retry / keep completed payloads
+    Stalled --> Uploading: retry / new session, upload again
     Verifying --> Published: all objects proved, HEAD publication confirmed
     Verifying --> Settling: publish answer lost
     Settling --> Published: read-back proves own proposal landed

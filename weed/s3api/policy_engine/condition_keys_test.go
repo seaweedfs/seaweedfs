@@ -2,6 +2,7 @@ package policy_engine
 
 import (
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -256,5 +257,99 @@ func TestCopySourceHeaderCanRefuseACopy(t *testing.T) {
 		if got := engine.EvaluatePolicyForRequest("b", "key", "PutObject", "*", r); got != want {
 			t.Errorf("a copy of %s: %v, want %v", source, got, want)
 		}
+	}
+}
+
+// The flag that the gateway sets for an administrator is not a claim of a token.
+func TestAdminFlagIsNotAClaim(t *testing.T) {
+	ctx := make(map[string]interface{})
+	AddIdentityClaims(ctx, map[string]interface{}{"is_admin": true})
+	if _, exists := ctx["jwt:is_admin"]; exists || ctx["is_admin"] != true {
+		t.Errorf("unexpected context %v", ctx)
+	}
+}
+
+func TestAddIdentityClaims(t *testing.T) {
+	for _, tt := range []struct {
+		claim       string
+		also        map[string]interface{}
+		want, unset []string
+	}{
+		{claim: "email", want: []string{"email", "jwt:email"}},
+		{claim: "is_admin", want: []string{"is_admin", "jwt:is_admin"}},
+		{claim: "cognito:groups", want: []string{"cognito:groups", "jwt:cognito:groups"}},
+		{claim: "custom:dept", want: []string{"custom:dept", "jwt:custom:dept"}},
+		{claim: "custom:dept", also: map[string]interface{}{"jwt:custom:dept": "other"}, want: []string{"custom:dept", "jwt:custom:dept"}},
+		{claim: "sub", also: map[string]interface{}{"jwt:sub": "other"}, want: []string{"sub", "jwt:sub"}},
+		{claim: "jwt:team", want: []string{"jwt:team"}},
+		{claim: "jwt:custom:dept", want: []string{"jwt:custom:dept"}},
+		{claim: "https://aws.amazon.com/tags", want: []string{"https://aws.amazon.com/tags", "jwt:https://aws.amazon.com/tags"}},
+		{claim: "accounts.example.com:sub", want: []string{"accounts.example.com:sub", "jwt:accounts.example.com:sub"}},
+		{claim: "aws:PrincipalTag/team", want: []string{"aws:PrincipalTag/team", "jwt:aws:PrincipalTag/team"}},
+		{claim: "aws:userid", want: []string{"aws:userid", "jwt:aws:userid"}},
+		{claim: "aws:username", want: []string{"aws:username"}},
+		{claim: "aws:SourceIdentity", want: []string{"aws:SourceIdentity"}},
+		{claim: "aws:MultiFactorAuthPresent", want: []string{"aws:MultiFactorAuthPresent"}},
+		{claim: "aws:SourceIp", want: []string{"jwt:aws:SourceIp"}, unset: []string{"aws:SourceIp"}},
+		{claim: "AWS:SOURCEIP", want: []string{"jwt:AWS:SOURCEIP"}, unset: []string{"AWS:SOURCEIP"}},
+		{claim: "aws:PrincipalAccount", want: []string{"jwt:aws:PrincipalAccount"}, unset: []string{"aws:PrincipalAccount"}},
+		{claim: "aws:FederatedProvider", unset: []string{"aws:FederatedProvider"}},
+		{claim: "s3:prefix", unset: []string{"s3:prefix"}},
+		{claim: "s3tables:namespace", unset: []string{"s3tables:namespace"}},
+		{claim: "sts:ExternalId", unset: []string{"sts:ExternalId"}},
+	} {
+		// The order of a map must not decide.
+		for range 20 {
+			claims := map[string]interface{}{tt.claim: "value"}
+			for name, value := range tt.also {
+				claims[name] = value
+			}
+			ctx := map[string]interface{}{"userAgent": "client"}
+			AddIdentityClaims(ctx, claims)
+			for _, key := range tt.want {
+				if ctx[key] != "value" {
+					t.Fatalf("claim %s, also %v: %s is %v", tt.claim, tt.also, key, ctx[key])
+				}
+			}
+			for _, key := range tt.unset {
+				if value, found := ctx[key]; found {
+					t.Fatalf("claim %s set %s to %v", tt.claim, key, value)
+				}
+			}
+		}
+	}
+
+	ctx := map[string]interface{}{"userAgent": "client"}
+	AddIdentityClaims(ctx, map[string]interface{}{"userAgent": "claimed"})
+	if ctx["userAgent"] != "client" || ctx["jwt:userAgent"] != "claimed" {
+		t.Errorf("a claim replaced a value of the request: %v", ctx)
+	}
+}
+
+// A condition compares each value of a claim that is a list. A policy variable has none of them.
+func TestClaimValues(t *testing.T) {
+	for _, tt := range []struct {
+		claim    interface{}
+		values   []string
+		variable string
+	}{
+		{"blue", []string{"blue"}, "blue"},
+		{float64(1700000000), []string{"1700000000"}, "1700000000"},
+		{0.5, []string{"0.5"}, "0.5"},
+		{true, []string{"true"}, "true"},
+		{[]string{"a", "b"}, []string{"a", "b"}, "${jwt:claim}"},
+		{[]interface{}{"a", float64(1700000000)}, []string{"a", "1700000000"}, "${jwt:claim}"},
+	} {
+		values := ClaimValues(tt.claim)
+		if !slices.Equal(values, tt.values) {
+			t.Errorf("%v: values %q, want %q", tt.claim, values, tt.values)
+		}
+		got := SubstituteVariables("${jwt:claim}", map[string][]string{"jwt:claim": values}, map[string]interface{}{"claim": tt.claim})
+		if got != tt.variable {
+			t.Errorf("%v: variable %q, want %q", tt.claim, got, tt.variable)
+		}
+	}
+	if values := ClaimValues(nil); len(values) != 0 {
+		t.Errorf("a claim without a value has %q", values)
 	}
 }

@@ -16,12 +16,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/apache/iceberg-go/table"
 	"github.com/parquet-go/parquet-go"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -169,7 +169,7 @@ func loadCurrentMetadata(ctx context.Context, client filer_pb.SeaweedFilerClient
 
 // metadataFileMaxBytes bounds the chunked read a location-only record may
 // trigger: the location comes from the catalog record and can name any file
-// in the bucket, not only ones a commit wrote. Inline content is exempt —
+// of the table, not only ones a commit wrote. Inline content is exempt —
 // the REST load path accepts it unbounded and the lookup already holds it in
 // memory, so refusing it would only strand a table that loads fine.
 var metadataFileMaxBytes int64 = 64 << 20
@@ -204,7 +204,10 @@ func (s *tableState) loadMetadata(ctx context.Context, client filer_pb.SeaweedFi
 	if err != nil {
 		return fmt.Errorf("load metadata file %s: %w", s.MetadataLocation, err)
 	}
-	meta, err := table.ParseMetadataBytes(content)
+	if content, err = repl_util.DecryptContent(singleFilerClient{client: client}, content, entry); err != nil {
+		return fmt.Errorf("decrypt metadata file %s: %w", s.MetadataLocation, err)
+	}
+	meta, err := s3tables.ParseTableMetadata(content)
 	if err != nil {
 		return fmt.Errorf("parse iceberg metadata at %s: %w", s.MetadataLocation, err)
 	}
@@ -233,36 +236,55 @@ func isFilerNotFound(err error) bool {
 	return errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound
 }
 
-// resolveFilerPath returns the filer path that actually holds a referenced
-// file: the verbatim spelling first, then the percent-decoded one. Writers
-// may record a path with escaped segments while the S3 layer decoded the key
-// before storing the object.
-func resolveFilerPath(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, dataPath, icebergPath string) (string, error) {
-	_, fullPath, err := lookupResolvedEntry(ctx, client, bucketName, dataPath, icebergPath)
-	return fullPath, err
-}
+// errOutsideTable is the answer for a reference to a file that is not below
+// the table's directory.
+var errOutsideTable = errors.New("outside the table's directory")
 
 // lookupResolvedEntry returns the entry and filer path holding an
-// Iceberg-style reference under the verbatim-first rule.
+// Iceberg-style reference under the verbatim-first rule. Only files below
+// dataPath are looked up, whichever spelling names them: the references are
+// the table writer's, the read is the worker's.
 func lookupResolvedEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, dataPath, icebergPath string) (*filer_pb.Entry, string, error) {
 	fullPath, err := icebergFilerPath(bucketName, dataPath, icebergPath)
 	if err != nil {
 		return nil, "", err
 	}
-	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-		Directory: path.Dir(fullPath),
-		Name:      path.Base(fullPath),
-	})
-	if err == nil {
-		return resp.Entry, fullPath, nil
-	}
-	if !isFilerNotFound(err) {
-		return nil, "", err
+	if belowTable(bucketName, dataPath, fullPath) {
+		resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
+			Directory: path.Dir(fullPath),
+			Name:      path.Base(fullPath),
+		})
+		if lookupErr == nil {
+			return resp.Entry, fullPath, nil
+		}
+		if !isFilerNotFound(lookupErr) {
+			return nil, "", lookupErr
+		}
+		err = lookupErr
+	} else {
+		err = fmt.Errorf("%s: %w", icebergPath, errOutsideTable)
 	}
 	if decoded, decErr := url.PathUnescape(icebergPath); decErr == nil && decoded != icebergPath {
 		return lookupResolvedEntry(ctx, client, bucketName, dataPath, decoded)
 	}
 	return nil, "", err
+}
+
+func belowTable(bucketName, dataPath, filerPath string) bool {
+	return strings.HasPrefix(filerPath, path.Join(s3tables.TablesPath, bucketName, dataPath)+"/")
+}
+
+// outsideTable reports whether lookupResolvedEntry would refuse every spelling
+// of a reference.
+func outsideTable(bucketName, dataPath, icebergPath string) bool {
+	spellings := map[string]struct{}{}
+	addFilerPathSpellings(spellings, bucketName, dataPath, icebergPath)
+	for filerPath := range spellings {
+		if belowTable(bucketName, dataPath, filerPath) {
+			return false
+		}
+	}
+	return true
 }
 
 // addFilerPathSpellings records every filer path lookupResolvedEntry can
@@ -404,10 +426,20 @@ func (r readerWithContext) Read(p []byte) (int, error) {
 // parquetSchemaByIcebergPath reads a file's parquet schema from its footer,
 // so the file's body is never fetched: a chunked file's ReadAt pulls only the
 // chunks the footer spans.
-func parquetSchemaByIcebergPath(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, dataPath, icebergPath string) (*parquet.Schema, error) {
+func parquetSchemaByIcebergPath(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, dataPath, icebergPath string) (schema *parquet.Schema, err error) {
+	err = withParquetFooter(ctx, client, bucketName, dataPath, icebergPath, func(f *parquet.File) error {
+		schema = f.Schema()
+		return nil
+	})
+	return schema, err
+}
+
+// withParquetFooter hands use a file opened by its footer; its body can be
+// read only while use runs.
+func withParquetFooter(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, dataPath, icebergPath string, use func(*parquet.File) error) error {
 	entry, err := lookupFileByIcebergPath(ctx, client, bucketName, dataPath, icebergPath)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	var readerAt io.ReaderAt
@@ -422,16 +454,16 @@ func parquetSchemaByIcebergPath(ctx context.Context, client filer_pb.SeaweedFile
 		readerAt = reader
 		if size <= 0 {
 			if size, err = reader.Seek(0, io.SeekEnd); err != nil {
-				return nil, fmt.Errorf("size of %s: %w", icebergPath, err)
+				return fmt.Errorf("size of %s: %w", icebergPath, err)
 			}
 		}
 	}
 
 	f, err := parquet.OpenFile(readerAt, size)
 	if err != nil {
-		return nil, fmt.Errorf("open parquet file %s: %w", icebergPath, err)
+		return fmt.Errorf("open parquet file %s: %w", icebergPath, err)
 	}
-	return f.Schema(), nil
+	return use(f)
 }
 
 // newParquetReader opens data as a parquet file. parquet.NewReader panics on
@@ -537,7 +569,7 @@ type saveOptions struct {
 }
 
 // saveFilerFile saves a file to the filer, inline when it is small and as
-// volume chunks when it is not.
+// volume chunks when it is not, under the bucket's default Object Lock retention.
 func saveFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, dir, fileName string, content []byte) error {
 	return saveFilerFileWith(ctx, client, dir, fileName, content, saveOptions{})
 }
@@ -551,6 +583,9 @@ func saveFilerFileWith(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 			FileMode: uint32(0644),
 			FileSize: uint64(len(content)),
 		},
+	}
+	if err := s3tables.ApplyDefaultRetention(ctx, client, dir, entry); err != nil {
+		return fmt.Errorf("create entry %s/%s: %w", dir, fileName, err)
 	}
 	if len(content) <= inlineContentLimit {
 		entry.Content = content
@@ -761,6 +796,24 @@ func setTableMetadata(entry *filer_pb.Entry, expectedVersion int, expectedToken 
 		return fmt.Errorf("table %s is now table %s, not %s", entry.Name, stored, staged)
 	}
 	metadataObj["fullMetadata"] = newFullMetadata
+	if len(newFullMetadata) > s3tables.MaxRequestBodySize {
+		// As in a commit of the catalog, the record names the file only.
+		delete(metadataObj, "fullMetadata")
+		if id := icebergTableUUID(newFullMetadata); id != "" && !s3tables.SameTableUUID(storedTableUUID(metadataObj), id) {
+			var iceberg s3tables.IcebergMetadata
+			if raw, ok := metadataObj["iceberg"]; ok {
+				if err := json.Unmarshal(raw, &iceberg); err != nil {
+					return fmt.Errorf("unmarshal metadata object: %w", err)
+				}
+			}
+			iceberg.TableUUID = id
+			raw, err := json.Marshal(iceberg)
+			if err != nil {
+				return fmt.Errorf("marshal metadata object: %w", err)
+			}
+			metadataObj["iceberg"] = raw
+		}
+	}
 	metadataJSON, err := json.Marshal(metadataObj)
 	if err != nil {
 		return fmt.Errorf("marshal metadata object: %w", err)

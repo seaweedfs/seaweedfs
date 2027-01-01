@@ -75,7 +75,7 @@ func holdOpenTimePartitions(bins []compactionBin, specs map[int]iceberg.Partitio
 			continue
 		}
 		if plan.spatial != nil {
-			if _, ok := plan.spatial.extent(bin.Entries); !ok {
+			if _, ok := plan.spatial.extent(); !ok {
 				kept = append(kept, bin)
 				continue
 			}

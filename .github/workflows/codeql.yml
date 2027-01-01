@@ -1,7 +1,12 @@
 name: "Code Scanning - Action"
 
 on:
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '33 10 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - '**/*.go'
       - 'go.mod'
@@ -16,6 +21,7 @@ jobs:
   CodeQL-Build:
     # CodeQL runs on ubuntu-latest, windows-latest, and macos-latest
     runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     permissions:
       # required for all workflows

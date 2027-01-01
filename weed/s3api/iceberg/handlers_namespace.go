@@ -148,7 +148,7 @@ func (s *Server) handleCreateNamespace(w http.ResponseWriter, r *http.Request) {
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 
 	var req CreateNamespaceRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body")
 		return
 	}
@@ -257,7 +257,7 @@ func (s *Server) handleUpdateNamespaceProperties(w http.ResponseWriter, r *http.
 	}
 
 	var req UpdateNamespacePropertiesRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body")
 		return
 	}
@@ -311,8 +311,8 @@ func (s *Server) handleUpdateNamespaceProperties(w http.ResponseWriter, r *http.
 
 // writeNamespaceManagerError maps an s3tables manager error to the matching
 // Iceberg REST response. A namespace dropped between read and write surfaces
-// as 404, a denied caller as 403 and a write that found the namespace changed
-// as 503; anything else is a 500.
+// as 404, a denied caller as 403, a refused request as 400 and a write that
+// found the namespace changed as 503; anything else is a 500.
 func writeNamespaceManagerError(w http.ResponseWriter, err error, namespace Namespace) {
 	var s3Err *s3tables.S3TablesError
 	if errors.As(err, &s3Err) {
@@ -322,6 +322,9 @@ func writeNamespaceManagerError(w http.ResponseWriter, err error, namespace Name
 			return
 		case s3tables.ErrCodeAccessDenied:
 			writeError(w, http.StatusForbidden, "ForbiddenException", "Not authorized to update namespace properties")
+			return
+		case s3tables.ErrCodeInvalidRequest:
+			writeError(w, http.StatusBadRequest, "BadRequestException", s3Err.Message)
 			return
 		case s3tables.ErrCodeConflict:
 			// Other writers won every attempt, or the namespace was created

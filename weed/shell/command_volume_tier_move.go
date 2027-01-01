@@ -32,8 +32,9 @@ func init() {
 }
 
 type volumeTierMoveJob struct {
-	src pb.ServerAddress
-	vid needle.VolumeId
+	src        pb.ServerAddress
+	vid        needle.VolumeId
+	collection string
 	// replica already on target: skip the copy, just fulfill replication and clean up
 	alreadyPlaced bool
 	// servers (urls) of the replicas reconciled into src when the move was queued;
@@ -83,6 +84,10 @@ func (c *commandVolumeTierMove) Help() string {
 	before deleting old replicas. This prevents data loss if a destination disk fails
 	before replication repair completes. A volume with fewer replicas than its
 	replication asks for is not moved; run volume.fix.replication first.
+
+	One replica is copied. If there are others, its data is read before that, and the
+	volume is not moved if a needle is damaged on it that another replica has intact;
+	run volume.scrub -repair first.
 
 	When -toReplication is specified, the moved volume is reconfigured with the new
 	replication setting. Otherwise, the volume's existing replication is preserved.
@@ -316,7 +321,7 @@ func (c *commandVolumeTierMove) moveVolumes(ctx context.Context, commandEnv *Com
 				fail("volume %d not moved: %w", job.vid, ctx.Err())
 				return
 			}
-			if err := c.doMoveOneVolume(ctx, commandEnv, writer, job.vid, opts.ToDiskType, opts.ToDataCenter, locations, job.src, dst, opts.IoBytePerSecond, &opts.ToReplication, job.alreadyPlaced); err != nil {
+			if err := c.doMoveOneVolume(ctx, commandEnv, writer, job.vid, job.collection, opts.ToDiskType, opts.ToDataCenter, locations, job.src, dst, opts.IoBytePerSecond, &opts.ToReplication, job.alreadyPlaced); err != nil {
 				fail("move volume %d %s => %s: %w", job.vid, job.src, dst.dataNode.Id, err)
 			} else {
 				movedLock.Lock()
@@ -551,7 +556,7 @@ func (c *commandVolumeTierMove) doVolumeTierMove(commandEnv *CommandEnv, writer 
 			}
 		}
 		fmt.Fprintf(writer, "volume %d is already on %s, will complete replication and cleanup\n", vid, anchor.location.dataNode.Id)
-		queue <- volumeTierMoveJob{src: anchorAddress, vid: vid, alreadyPlaced: true, reconciled: locationUrls(locations)}
+		queue <- volumeTierMoveJob{src: anchorAddress, vid: vid, collection: collection, alreadyPlaced: true, reconciled: locationUrls(locations)}
 		return nil
 	}
 
@@ -595,7 +600,7 @@ func (c *commandVolumeTierMove) doVolumeTierMove(commandEnv *CommandEnv, writer 
 			addVolumeCount(dst.dataNode.DiskInfos[string(toDiskType)], 1)
 
 			destServerAddress := pb.NewServerAddressFromDataNode(dst.dataNode)
-			c.queues[destServerAddress] <- volumeTierMoveJob{src: sourceVolumeServer, vid: vid, reconciled: locationUrls(locations)}
+			c.queues[destServerAddress] <- volumeTierMoveJob{src: sourceVolumeServer, vid: vid, collection: collection, reconciled: locationUrls(locations)}
 		}
 	}
 
@@ -606,7 +611,7 @@ func (c *commandVolumeTierMove) doVolumeTierMove(commandEnv *CommandEnv, writer 
 	return nil
 }
 
-func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv *CommandEnv, writer io.Writer, vid needle.VolumeId, toDiskType types.DiskType, toDataCenter string, locations []wdclient.Location, sourceVolumeServer pb.ServerAddress, dst location, ioBytePerSecond int64, replicationString *string, alreadyPlaced bool) (err error) {
+func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv *CommandEnv, writer io.Writer, vid needle.VolumeId, collection string, toDiskType types.DiskType, toDataCenter string, locations []wdclient.Location, sourceVolumeServer pb.ServerAddress, dst location, ioBytePerSecond int64, replicationString *string, alreadyPlaced bool) (err error) {
 
 	if !commandEnv.isLocked() {
 		return fmt.Errorf("lock is lost")
@@ -626,6 +631,10 @@ func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv 
 		// the failed replica may be half-marked
 		restoreErr := restoreSurvivingReplicasWritable(commandEnv, vid, locations[:len(marked)+1], saved, "")
 		return errors.Join(fmt.Errorf("mark volume %d as readonly on %s: %v", vid, locations[len(marked)].Url, markErr), restoreErr)
+	}
+	if checkErr := requireIntactMoveSource(ctx, commandEnv, writer, vid, collection, sourceVolumeServer, locations, saved); checkErr != nil {
+		restoreErr := restoreSurvivingReplicasWritable(commandEnv, vid, locations, saved, "")
+		return errors.Join(fmt.Errorf("not moved: %w", checkErr), restoreErr)
 	}
 	newAddress := pb.NewServerAddressFromDataNode(dst.dataNode)
 
@@ -685,6 +694,22 @@ func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv 
 		}
 	}
 	return restoreErr
+}
+
+// requireIntactMoveSource fails if the source has a needle damaged that another replica
+// has intact: the move deletes the others and keeps copies of the source.
+func requireIntactMoveSource(ctx context.Context, commandEnv *CommandEnv, writer io.Writer, vid needle.VolumeId, collection string, source pb.ServerAddress, locations []wdclient.Location, saved map[string]*volume_server_pb.VolumeInfo) error {
+	at := slices.IndexFunc(locations, func(loc wdclient.Location) bool { return loc.ServerAddress() == source })
+	// Remote-tiered replicas share one cloud object: there is no other data to give up.
+	local := slices.ContainsFunc(locations, func(loc wdclient.Location) bool { return len(saved[loc.Url].GetFiles()) == 0 })
+	if len(locations) < 2 || !local {
+		return nil
+	}
+	if at < 0 {
+		return fmt.Errorf("volume %d has no replica on %s", vid, source)
+	}
+	others := slices.Delete(slices.Clone(locations), at, at+1)
+	return volume_replica.RequireIntactSource(ctx, commandEnv.option.GrpcDialOption, vid, collection, locations[at], others, writer)
 }
 
 // sortOldReplicas splits the replicas a finished move started from. Those on

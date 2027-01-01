@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -28,35 +27,27 @@ const adminUploadChunkSize = 8 * 1024 * 1024
 // with -disableHttp=true; chunk bytes still flow through the volume server
 // HTTP endpoints (which run on their own ports).
 
+// maxViewFileSize is the size up to which the viewer shows a text file.
+const maxViewFileSize = 1024 * 1024
+
 // fetchFileContentGrpc reads file content via the filer gRPC service, looking
 // the entry up and then streaming the chunks straight from the volume servers.
-// When maxBytes > 0 the stream is truncated to that many bytes — used by the
-// "is this text?" sniff so unknown-MIME files don't get fully downloaded.
-func (h *FileBrowserHandlers) fetchFileContentGrpc(ctx context.Context, filePath string, maxBytes int) (string, error) {
+// It reads at most maxBytes and reports whether the file has more.
+func (h *FileBrowserHandlers) fetchFileContentGrpc(ctx context.Context, filePath string, maxBytes int64) (content []byte, more bool, err error) {
 	cleanFilePath, err := h.validateAndCleanFilePath(filePath)
 	if err != nil {
-		return "", err
+		return nil, false, err
 	}
 
 	entry, err := h.lookupEntry(ctx, cleanFilePath)
 	if err != nil {
-		return "", err
+		return nil, false, err
 	}
 	if entry.IsDirectory {
-		return "", fmt.Errorf("path is a directory")
+		return nil, false, fmt.Errorf("path is a directory")
 	}
 
-	size := int64(filer.FileSize(entry))
-	streamSize := size
-	if maxBytes > 0 && streamSize > int64(maxBytes) {
-		streamSize = int64(maxBytes)
-	}
-
-	var buf bytes.Buffer
-	if err := h.streamEntryContent(ctx, entry, streamSize, &buf); err != nil {
-		return "", err
-	}
-	return buf.String(), nil
+	return h.adminServer.ReadEntryContent(ctx, entry, maxBytes)
 }
 
 // downloadFileGrpc streams a file via gRPC + volume server HTTP. The
@@ -184,7 +175,7 @@ func (h *FileBrowserHandlers) uploadFileGrpc(ctx context.Context, filePath strin
 		Digest:     conf.Digest,
 		Cipher:     conf.Cipher,
 		LookupJwtFunc: func(lookupCtx context.Context, fileId string) security.EncodedJwt {
-			return operation.LookupJwt(lookupCtx, h.adminServer.GetMasterClient().GetMaster(lookupCtx), h.adminServer.GetGrpcDialOption(), fileId)
+			return operation.LookupJwt(lookupCtx, h.adminServer.GetMasterClient().GetMaster(lookupCtx), h.adminServer.GetGrpcDialOption(), fileId, false)
 		},
 	})
 	if err != nil {
@@ -217,7 +208,8 @@ func (h *FileBrowserHandlers) uploadFileGrpc(ctx context.Context, filePath strin
 		return createErr
 	})
 	if err != nil {
-		if len(chunkResult.FileChunks) > 0 {
+		// After any other failure the filer may have stored the entry.
+		if filer_pb.IsFilerVerdict(err) {
 			h.deleteOrphanedChunks(chunkResult.FileChunks)
 		}
 		return fmt.Errorf("create entry: %w", err)

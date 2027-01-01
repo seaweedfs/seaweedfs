@@ -262,9 +262,9 @@ func TestUploadQueueTimeAdmitsOnceTheQueueDrains(t *testing.T) {
 // forward, which is done by the time it is answered.
 func TestUploadQueueTimeAdmitsAndMarksPrimaryForwards(t *testing.T) {
 	vs := newPacedVolumeServer(1500, 100) // 15 s held
-	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
-	// Not a volume id, so PostHandler answers 400 without a store.
-	r, _ := uploadRequest(context.Background(), "/notavolume,0123456789abcdef?type=replicate", 100)
+	mountUploadTestVolume(t, vs)
+	// PostHandler answers 400 to the malformed query.
+	r, _ := uploadRequest(context.Background(), "/1,0123456789abcdef?type=replicate&%zz", 100)
 	w := httptest.NewRecorder()
 
 	vs.handleUploadRequest(w, r)
@@ -300,8 +300,8 @@ func TestUploadQueueTimeMarksNothingWithinTheTarget(t *testing.T) {
 		"within the target": newPacedVolumeServer(100, 100),
 		"no byte limit":     newUploadLimitVolumeServer(0, 1<<30, 5*time.Second),
 	} {
-		vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
-		r, _ := uploadRequest(context.Background(), "/notavolume,0123456789abcdef?type=replicate", 100)
+		mountUploadTestVolume(t, vs)
+		r, _ := uploadRequest(context.Background(), "/1,0123456789abcdef?type=replicate&%zz", 100)
 		w := httptest.NewRecorder()
 
 		vs.handleUploadRequest(w, r)

@@ -99,6 +99,11 @@ func (s3a *S3ApiServer) ListObjectsV2Handler(w http.ResponseWriter, r *http.Requ
 
 	// collect parameters
 	bucket, _ := s3_constants.GetBucketAndObject(r)
+	if !utf8.ValidString(bucket) {
+		// no bucket has such a name, and the filer cannot be asked for it
+		s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchBucket)
+		return
+	}
 	originalPrefix, startAfter, delimiter, continuationToken, encodingTypeUrl, fetchOwner, maxKeys, allowUnordered, errCode := getListObjectsV2Args(r.URL.Query())
 
 	glog.V(2).Infof("ListObjectsV2Handler bucket=%s prefix=%s marker=%s", bucket, originalPrefix, continuationToken.string)
@@ -277,6 +282,11 @@ func (s3a *S3ApiServer) ListObjectsV1Handler(w http.ResponseWriter, r *http.Requ
 
 	// collect parameters
 	bucket, _ := s3_constants.GetBucketAndObject(r)
+	if !utf8.ValidString(bucket) {
+		// no bucket has such a name, and the filer cannot be asked for it
+		s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchBucket)
+		return
+	}
 	originalPrefix, listMarker, delimiter, encodingTypeUrl, maxKeys, allowUnordered, errCode := getListObjectsV1Args(r.URL.Query())
 
 	glog.V(2).Infof("ListObjectsV1Handler bucket=%s prefix=%s marker=%s delimiter=%s maxKeys=%d", bucket, originalPrefix, listMarker, delimiter, maxKeys)
@@ -1297,6 +1307,25 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 		_, recvErr := stream.Recv()
 		return recvErr == nil
 	}
+	// hasName reports whether dir holds a name that starts with namePrefix.
+	hasName := func(namePrefix string) (bool, error) {
+		probeCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stream, lerr := client.ListEntries(probeCtx, &filer_pb.ListEntriesRequest{Directory: dir, Prefix: namePrefix, Limit: 1, OmitChunks: true})
+		if lerr == nil {
+			_, lerr = stream.Recv()
+		}
+		if lerr == io.EOF || errors.Is(lerr, filer_pb.ErrNotFound) {
+			return false, nil
+		}
+		return lerr == nil, lerr
+	}
+	// isVersionFile reports whether e is a version of a key: only ListObjectVersions lists
+	// those, but a prefix or marker can lead this walk into their folder.
+	isVersionFile := func(e *filer_pb.Entry) bool {
+		return len(e.Extended[s3_constants.ExtVersionIdKey]) > 0 &&
+			s3a.isStoredVersion(strings.TrimPrefix(dir+"/"+e.Name, s3a.bucketPrefix(bucket)), e.Extended)
+	}
 	emitDir := func(e *filer_pb.Entry, matchedPrefixDir bool) error {
 		blockKey := e.Name + "/"
 		var subMarker string
@@ -1418,9 +1447,21 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 	// A remote mount has nothing to add: what it holds at a name is a file.
 	if marker != "" && !cursor.resumesOwnPass {
 		markerName, _, _ := strings.Cut(marker, "/")
-		for i := 1; i <= len(markerName); i++ {
+		// names up to this length are looked up without a check that any is as long
+		checkedLength := s3_constants.MaxS3ObjectKeyLength
+		for i := max(1, len(prefix)); i <= len(markerName); i++ {
 			if i == len(markerName) || markerName[i] <= '/' {
 				candidate := markerName[:i]
+				if i > checkedLength {
+					found, probeErr := hasName(candidate)
+					if probeErr != nil {
+						return "", fmt.Errorf("list marker candidate in %s: %w", dir, probeErr)
+					}
+					if !found {
+						break
+					}
+					checkedLength = 2 * i
+				}
 				blockKey := candidate + "/"
 				if strings.HasPrefix(candidate, prefix) && (blockKey > marker || strings.HasPrefix(marker, blockKey)) && !util.FullPath(candidate).HasDotSegment() {
 					resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: candidate, SkipRemoteFetch: true})
@@ -1431,7 +1472,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 						return "", fmt.Errorf("lookup marker candidate %s/%s: %w", dir, candidate, lookupErr)
 					}
 					entry := resp.Entry
-					if cursor.descends(entry) {
+					if cursor.descends(entry) && !isVersionFile(entry) {
 						matchedPrefixDir := cursor.prefixEndsOnDelimiter && entry.Name == prefix
 						queueDir(pendingDir{e: entry, matchedPrefixDir: matchedPrefixDir})
 					}
@@ -1518,6 +1559,10 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 				} else if entry.Name <= marker {
 					continue
 				}
+			}
+			// Before the quota check, as IsTruncated would tell of it too.
+			if isVersionFile(entry) {
+				continue
 			}
 
 			// The .versions sibling of the key just emitted still decides that key's
@@ -1813,7 +1858,7 @@ func (s3a *S3ApiServer) dirHoldsOnlyHiddenEntriesInner(ctx context.Context, clie
 				// written on the key's owner filer and may not have reached the filer
 				// serving this list - and an unknown object keeps its prefix rather than
 				// turning one listing into a version rescan per object.
-				if isDeleteMarker, stamped := entry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]; stamped && string(isDeleteMarker) == "true" {
+				if deleteMarkerIsLatest(entry) {
 					// The marker also hides the null object the key left at the base path.
 					base := strings.TrimSuffix(entry.Name, s3_constants.VersionsFolder)
 					kept := pendingFiles[:0]

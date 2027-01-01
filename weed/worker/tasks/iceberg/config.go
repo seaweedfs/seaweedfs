@@ -146,7 +146,8 @@ type Config struct {
 	RowGroupSizeBytes int64
 	RowGroupRowLimit  int64
 	// SpatialClustering (off by default) writes a v3 table with one geometry column and no declared sort order in the
-	// spatial order of its geometries (spatial_order.go), in row groups of about SpatialRowGroupSizeBytes.
+	// spatial order of its geometries (spatial_order.go), in row groups of about SpatialRowGroupSizeBytes. Files past the
+	// target size are merged too, where they overlap (spatial_tiers.go).
 	SpatialClustering        bool
 	SpatialRowGroupSizeBytes int64
 	// SpatialHoldOpenPartitions leaves a day or hour partition in write (time) order until it has closed and

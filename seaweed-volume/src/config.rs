@@ -32,6 +32,14 @@ fn parse_common_names(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Blank entries are left to the guard: a list of nothing else is not an empty one.
+fn parse_white_list(value: &str) -> Vec<String> {
+    if value.is_empty() {
+        return vec![];
+    }
+    value.split(',').map(|s| s.trim().to_string()).collect()
+}
+
 /// Whether a setting is on, in the spellings viper's GetBool takes.
 fn is_true(value: &str) -> bool {
     matches!(value, "1" | "t" | "T" | "true" | "TRUE" | "True")
@@ -356,6 +364,8 @@ pub struct VolumeServerConfig {
     pub disk_types: Vec<String>,
     pub idx_folder: String,
     pub white_list: Vec<String>,
+    /// The entries of --whiteList alone, which a reload starts from.
+    pub cli_white_list: Vec<String>,
     pub fix_jpg_orientation: bool,
     pub read_mode: ReadMode,
     pub dat_read_mode: DatReadMode,
@@ -413,6 +423,8 @@ pub struct VolumeServerConfig {
     /// Every JWT key setting, from `SecurityConfig::jwt_keys`, for the strict
     /// mode check at startup.
     pub jwt_keys: Vec<(&'static str, Vec<u8>)>,
+    /// From `SecurityConfig::invalid_settings`; the server does not start with one.
+    pub invalid_settings: Vec<&'static str>,
     /// The FIPS mode, from the same read of security.toml as `jwt_keys`.
     pub fips_setting: Result<seaweed_common::fips::Setting, seaweed_common::fips::FipsModeError>,
     /// If true, FetchAndWriteNeedle skips remote S3 endpoint validation
@@ -1100,13 +1112,9 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
     let fips_setting = resolve_fips_setting_with_env(&cli.security_file, &sec, env);
 
     // Parse whitelist: merge CLI --whiteList with guard.white_list from security.toml
-    let mut white_list: Vec<String> = cli
-        .white_list
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    white_list.extend(sec.guard_white_list.iter().cloned());
+    let cli_white_list = parse_white_list(&cli.white_list);
+    let mut white_list = cli_white_list.clone();
+    white_list.extend(sec.guard_white_list.iter().flatten().cloned());
 
     VolumeServerConfig {
         port: cli.port,
@@ -1130,6 +1138,7 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
         disk_types,
         idx_folder: cli.dir_idx,
         white_list,
+        cli_white_list,
         fix_jpg_orientation: cli.fix_jpg_orientation,
         read_mode,
         dat_read_mode,
@@ -1158,6 +1167,7 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
         ui_enabled: sec.jwt_signing_key.is_empty() || sec.access_ui,
         security_file_name: sec.file_name(),
         jwt_keys: sec.jwt_keys(),
+        invalid_settings: sec.invalid_settings.clone(),
         fips_setting,
         jwt_signing_key: sec.jwt_signing_key,
         jwt_signing_expires_seconds: sec.jwt_signing_expires,
@@ -1190,6 +1200,31 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
 fn default_volume_dir() -> String {
     std::env::temp_dir().to_string_lossy().into_owned()
 }
+
+/// The settings that take a list, as comma separated text or an array.
+const LIST_SETTINGS: [&str; 6] = [
+    "guard.white_list",
+    "tls.cipher_suites",
+    "grpc.health_check_commonNames",
+    "grpc.allowed_server_commonNames",
+    "grpc.volume.allowed_commonNames",
+    "grpc.volume.allowed_server_commonNames",
+];
+
+/// The settings that turn a check on and take one text.
+const DOMAIN_SETTINGS: [&str; 3] = [
+    "grpc.allowed_wildcard_domain",
+    "grpc.allowed_server_wildcard_domain",
+    "grpc.volume.allowed_server_wildcard_domain",
+];
+
+/// The settings that stay in effect when a reload does not find them.
+const RELOADED_JWT_SETTINGS: [&str; 4] = [
+    "jwt.signing.key",
+    "jwt.signing.expires_after_seconds",
+    "jwt.signing.read.key",
+    "jwt.signing.read.expires_after_seconds",
+];
 
 /// The WEED_ variable that overrides `setting`, as Go's viper names it:
 /// `jwt.filer_signing.key` is `WEED_JWT_FILER_SIGNING_KEY`.
@@ -1233,8 +1268,12 @@ pub struct SecurityConfig {
     /// use them; they are read so strict mode refuses a short one, as every Go
     /// process that reads the same security.toml does.
     pub filer_jwt_keys: Vec<(&'static str, Vec<u8>)>,
-    /// IPs from [guard] white_list in security.toml
-    pub guard_white_list: Vec<String>,
+    /// IPs from [guard] white_list in security.toml, None when it is not set
+    pub guard_white_list: Option<Vec<String>>,
+    /// The settings of a check whose value is neither text nor a list of it.
+    pub invalid_settings: Vec<&'static str>,
+    /// Those of `RELOADED_JWT_SETTINGS` that the file or a WEED_ variable sets.
+    pub jwt_settings: Vec<&'static str>,
     /// `[fips] mode` as the file sets it, read like every other key here;
     /// `WEED_FIPS_MODE` is applied by `seaweed_common::fips::resolve`.
     pub fips_mode: Option<String>,
@@ -1356,12 +1395,15 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
         }
     };
 
-    let table = lowercase_keys(
-        content
-            .parse::<toml::Table>()
-            .unwrap_or_else(|_| lenient_toml_table(&content)),
-    );
-    let setting = |name: &str| toml_setting(&table, name);
+    let parsed = content.parse::<toml::Table>();
+    let valid = parsed.is_ok();
+    let table = lowercase_keys(parsed.unwrap_or_else(|_| lenient_toml_table(&content)));
+    let setting = |name: &str| {
+        if LIST_SETTINGS.contains(&name) {
+            return toml_list(&table, name).ok()?.map(|list| list.join(","));
+        }
+        toml_setting(&table, name)
+    };
     let text = |name: &str| setting(name).unwrap_or_default();
     let flag = |name: &str| {
         let lower = name.to_lowercase();
@@ -1378,8 +1420,13 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
         allowed_common_names: text(&format!("{section}.allowed_server_commonNames")),
         allowed_wildcard_domain: text(&format!("{section}.allowed_server_wildcard_domain")),
         unapplied_allowlist: target_allowlist(toml_keys(&table).into_iter().filter_map(|key| {
-            let name = key.strip_prefix("grpc.volume.")?;
-            (!name.contains('.')).then(|| (name.to_string(), text(&key)))
+            // A table is listed by the keys in it.
+            let name = key.strip_prefix("grpc.volume.")?.split('.').next()?;
+            let value = match toml_list(&table, &format!("grpc.volume.{name}")) {
+                Ok(list) => list.unwrap_or_default().join(","),
+                Err(e) => e,
+            };
+            Some((name.to_string(), value))
         })),
     };
 
@@ -1407,19 +1454,18 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
         grpc_client_cert_file: text("grpc.volume.client_cert"),
         grpc_client_key_file: text("grpc.volume.client_key"),
         // Go only reads CA from [grpc], not [grpc.volume]
-        grpc_volume_allowed_common_names: setting("grpc.volume.allowed_commonNames")
-            .map(|names| names.split(',').map(String::from).collect())
-            .unwrap_or_default(),
+        grpc_volume_allowed_common_names: parse_common_names(&text(
+            "grpc.volume.allowed_commonNames",
+        )),
         tls_policy: TlsPolicy {
             min_version: text("tls.min_version"),
             max_version: text("tls.max_version"),
             cipher_suites: text("tls.cipher_suites"),
         },
-        guard_white_list: text("guard.white_list")
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
+        // An empty one admits everyone, which a broken file does not ask for.
+        guard_white_list: toml_list(&table, "guard.white_list")
+            .unwrap_or_default()
+            .filter(|list| valid || !list.is_empty()),
         access_ui: flag("access.ui"),
         fips_mode: toml_entry(&table, &["fips", "mode"]).map(toml_text),
         ..SecurityConfig::default()
@@ -1446,6 +1492,35 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
     // prefix WEED_, uppercase, replace . with _).
     // e.g. WEED_JWT_SIGNING_KEY overrides [jwt.signing] key
     apply_env_overrides(&mut cfg, env);
+
+    let in_env = |name: &str| env_string(env, &env_name(name)).is_some();
+    let uses_tls = [
+        &cfg.grpc_cert_file,
+        &cfg.grpc_client_cert_file,
+        &cfg.https_cert_file,
+    ]
+    .iter()
+    .any(|file| !file.is_empty());
+    let lists = LIST_SETTINGS
+        .into_iter()
+        .filter(|name| toml_list(&table, name).is_err());
+    let domains = DOMAIN_SETTINGS
+        .into_iter()
+        .filter(|name| toml_has_no_text(&table, name));
+    let keys = seaweed_common::jwt_keys::JWT_KEY_SETTINGS
+        .into_iter()
+        .filter(|name| toml_has_no_text(&table, name));
+    cfg.invalid_settings = lists
+        .chain(domains)
+        .filter(|name| uses_tls || *name == "guard.white_list")
+        .chain(keys)
+        .filter(|name| !in_env(name))
+        .collect();
+    // An empty key turns the check off, which a broken file does not ask for.
+    cfg.jwt_settings = RELOADED_JWT_SETTINGS
+        .into_iter()
+        .filter(|name| in_env(name) || setting(name).is_some_and(|v| valid || !v.is_empty()))
+        .collect();
     cfg.file_read = true;
     cfg.file_used = Some(config_path);
 
@@ -1476,6 +1551,50 @@ fn toml_setting(table: &toml::Table, setting: &str) -> Option<String> {
         toml::Value::Array(_) | toml::Value::Table(_) => None,
         value => Some(toml_text(value)),
     }
+}
+
+/// Whether `setting` has a value that `toml_setting` reads as unset, or is
+/// below something that is no table.
+fn toml_has_no_text(table: &toml::Table, setting: &str) -> bool {
+    let lower = setting.to_lowercase();
+    let path: Vec<&str> = lower.split('.').collect();
+    match toml_entry(table, &path) {
+        Some(value) => value.is_array() || value.is_table(),
+        None => (1..path.len())
+            .filter_map(|n| toml_entry(table, &path[..n]))
+            .any(|parent| !parent.is_table()),
+    }
+}
+
+/// The entries of `setting`, which is comma separated text or an array, or
+/// `None` when it is not set. Another shape is an error, as it must not read
+/// like an empty list. Mirrors Go's `listSetting`.
+fn toml_list(table: &toml::Table, setting: &str) -> Result<Option<Vec<String>>, String> {
+    let split = |text: &str| text.split(',').map(String::from).collect::<Vec<_>>();
+    if let Some(text) = toml_setting(table, setting) {
+        return Ok(Some(if text.is_empty() {
+            vec![]
+        } else {
+            split(&text)
+        }));
+    }
+    let lower = setting.to_lowercase();
+    let list = match toml_entry(table, &lower.split('.').collect::<Vec<_>>()) {
+        None => return Ok(None),
+        Some(toml::Value::Array(list))
+            if !list
+                .iter()
+                .any(|entry| entry.is_array() || entry.is_table()) =>
+        {
+            list
+        }
+        Some(_) => return Err(format!("{setting} is not a list of text")),
+    };
+    Ok(Some(
+        list.iter()
+            .flat_map(|entry| split(&toml_text(entry)))
+            .collect(),
+    ))
 }
 
 fn toml_text(value: &toml::Value) -> String {
@@ -1560,10 +1679,7 @@ fn lenient_toml_table(content: &str) -> toml::Table {
             continue;
         }
         if let Some((key, value)) = trimmed.split_once('=') {
-            table.insert(
-                format!("{section}{}", key.trim()),
-                toml::Value::String(toml_value_text(value)),
-            );
+            table.insert(format!("{section}{}", key.trim()), toml_line_value(value));
         }
     }
     table
@@ -1572,15 +1688,12 @@ fn lenient_toml_table(content: &str) -> toml::Table {
 /// Reads the right-hand side of `key = value` the way TOML (and so Go) does:
 /// escapes decoded, literal strings kept as written, a trailing comment
 /// dropped. Text TOML rejects keeps the plain quote trimming.
-fn toml_value_text(raw: &str) -> String {
-    match format!("v = {raw}").parse::<toml::Table>() {
-        Ok(mut table) => match table.remove("v") {
-            Some(toml::Value::String(text)) => text,
-            Some(other) => other.to_string(),
-            None => String::new(),
-        },
-        Err(_) => raw.trim().trim_matches('"').to_string(),
-    }
+fn toml_line_value(raw: &str) -> toml::Value {
+    format!("v = {raw}")
+        .parse::<toml::Table>()
+        .ok()
+        .and_then(|mut table| table.remove("v"))
+        .unwrap_or_else(|| toml::Value::String(raw.trim().trim_matches('"').to_string()))
 }
 
 /// The FIPS mode this volume server runs in: `WEED_FIPS_MODE`, else
@@ -1701,7 +1814,7 @@ fn apply_env_overrides(cfg: &mut SecurityConfig, env: EnvLookup<'_>) {
         cfg.grpc_allowed_wildcard_domain = v;
     }
     if let Some(v) = env_string(env, "WEED_GRPC_VOLUME_ALLOWED_COMMONNAMES") {
-        cfg.grpc_volume_allowed_common_names = v.split(',').map(|name| name.to_string()).collect();
+        cfg.grpc_volume_allowed_common_names = parse_common_names(&v);
     }
     if let Some(v) = env_string(env, "WEED_GRPC_HEALTH_CHECK_COMMONNAMES") {
         cfg.grpc_health_check_common_names = parse_common_names(&v);
@@ -1740,11 +1853,7 @@ fn apply_env_overrides(cfg: &mut SecurityConfig, env: EnvLookup<'_>) {
         cfg.tls_policy.cipher_suites = v;
     }
     if let Some(v) = env_string(env, "WEED_GUARD_WHITE_LIST") {
-        cfg.guard_white_list = v
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        cfg.guard_white_list = Some(parse_white_list(&v));
     }
     if let Some(v) = env_string(env, "WEED_ACCESS_UI") {
         cfg.access_ui = is_true(&v);
@@ -2563,6 +2672,39 @@ allowed_commonNames = "volume-a.internal,volume-b.internal"
     }
 
     #[test]
+    fn test_grpc_allowed_common_names_are_trimmed_and_never_empty() {
+        for (value, want) in [
+            ("", vec![]),
+            (" , ", vec![]),
+            ("a.internal,", vec!["a.internal"]),
+            (
+                ",a.internal,, b.internal ",
+                vec!["a.internal", "b.internal"],
+            ),
+        ] {
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(
+                tmp.path(),
+                format!("[grpc.volume]\nallowed_commonNames = \"{value}\"\n"),
+            )
+            .unwrap();
+            let from_file = parse_security_config_with_env(tmp.path().to_str().unwrap(), &|_| None);
+            assert_eq!(
+                from_file.grpc_volume_allowed_common_names, want,
+                "file {value:?}"
+            );
+
+            let from_env = parse_security_config_with_env("", &|key| {
+                (key == "WEED_GRPC_VOLUME_ALLOWED_COMMONNAMES").then(|| value.into())
+            });
+            assert_eq!(
+                from_env.grpc_volume_allowed_common_names, want,
+                "env {value:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_security_config_uses_https_client_settings() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
@@ -3155,12 +3297,136 @@ key = "file-secret"
     }
 
     #[test]
+    fn test_resolve_config_keeps_the_cli_white_list_apart() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_str().unwrap();
+        std::fs::write(path, "[guard]\nwhite_list = \"10.0.0.2\"\n").unwrap();
+        let cli = Cli::parse_from(["bin", "--whiteList", "10.0.0.1", "--securityFile", path]);
+        let cfg = resolve_config_with_env(cli, &|_| None);
+        assert_eq!(cfg.white_list, vec!["10.0.0.1", "10.0.0.2"]);
+        assert_eq!(cfg.cli_white_list, vec!["10.0.0.1"]);
+    }
+
+    fn security_config(content: &str, env: &[(&str, &str)]) -> SecurityConfig {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), content).unwrap();
+        parse_security_config_with_env(tmp.path().to_str().unwrap(), &fake_env(env))
+    }
+
+    #[test]
+    fn test_lists_as_arrays() {
+        // The last line makes the file one that is read line by line.
+        for end in ["", "\nnot toml\n"] {
+            let cfg = security_config(
+                &format!(
+                    r#"
+                    [guard]
+                    white_list = ["10.0.0.1", " 10.0.0.2"]
+                    [tls]
+                    cipher_suites = ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384"]
+                    [grpc]
+                    allowed_server_commonNames = ["master", "filer"]
+                    health_check_commonNames = ["blackbox", "probe"]
+                    [grpc.volume]
+                    cert = "volume.crt"
+                    allowed_commonNames = ["master", " filer"]
+                    allowed_server_commonNames = ["volume"]
+                    master_allowed_server_commonNames = ["master"]
+                    {end}"#
+                ),
+                &[],
+            );
+            let guard = crate::security::Guard::new(
+                &cfg.guard_white_list.unwrap(),
+                crate::security::SigningKey(vec![]),
+                0,
+                crate::security::SigningKey(vec![]),
+                0,
+            );
+            assert!(guard.check_whitelist("10.0.0.2"));
+            assert!(!guard.check_whitelist("10.0.0.3"));
+            assert_eq!(
+                cfg.tls_policy.cipher_suites,
+                "TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384"
+            );
+            assert_eq!(cfg.grpc_server_auth.allowed_common_names, "master,filer");
+            assert_eq!(cfg.grpc_health_check_common_names, ["blackbox", "probe"]);
+            assert_eq!(cfg.grpc_volume_allowed_common_names, ["master", "filer"]);
+            assert_eq!(cfg.grpc_volume_server_auth.allowed_common_names, "volume");
+            assert_eq!(
+                cfg.grpc_volume_server_auth.unapplied_allowlist.as_deref(),
+                Some("grpc.volume.master_allowed_server_commonnames")
+            );
+            assert!(cfg.invalid_settings.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_settings_of_another_shape_are_invalid() {
+        for value in [r#"{name = "a"}"#, "{}", r#"[["a"]]"#, r#"[{name = "a"}]"#] {
+            for setting in LIST_SETTINGS.into_iter().chain(DOMAIN_SETTINGS) {
+                let line = format!("{setting} = {value}\n");
+                let with_tls = format!("grpc.volume.cert = \"volume.crt\"\n{line}");
+                assert_eq!(
+                    security_config(&with_tls, &[]).invalid_settings,
+                    [setting],
+                    "{line}"
+                );
+                let env = [(env_name(setting), "a")];
+                let env = [(env[0].0.as_str(), env[0].1)];
+                assert!(security_config(&with_tls, &env).invalid_settings.is_empty());
+                // Without TLS nothing reads the settings of it.
+                assert_eq!(
+                    security_config(&line, &[]).invalid_settings.is_empty(),
+                    setting != "guard.white_list",
+                    "{line}"
+                );
+            }
+            let target = format!("grpc.volume.master_allowed_server_commonNames = {value}\n");
+            let cfg = security_config(&target, &[]);
+            assert_eq!(
+                cfg.grpc_volume_server_auth.unapplied_allowlist.is_some(),
+                value != "{}",
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_jwt_keys_that_are_not_text_are_invalid() {
+        for setting in seaweed_common::jwt_keys::JWT_KEY_SETTINGS {
+            for value in [r#"["secret"]"#, "[]", r#"{value = "secret"}"#] {
+                let line = format!("{setting} = {value}\n");
+                let cfg = security_config(&line, &[]);
+                assert_eq!(cfg.invalid_settings, [setting], "{line}");
+                let name = env_name(setting);
+                let cfg = security_config(&line, &[(name.as_str(), "secret")]);
+                assert!(cfg.invalid_settings.is_empty(), "{line}");
+            }
+            for value in ["\"secret\"", "\"\"", "12345"] {
+                let line = format!("{setting} = {value}\n");
+                assert!(security_config(&line, &[]).invalid_settings.is_empty());
+            }
+        }
+        for content in [
+            "[jwt]\nsigning = \"secret\"\n",
+            "[[jwt.signing]]\nkey = \"secret\"\n",
+        ] {
+            let invalid = security_config(content, &[]).invalid_settings;
+            assert!(invalid.contains(&"jwt.signing.key"), "{content}");
+        }
+    }
+
+    #[test]
     fn test_env_override_guard_white_list() {
         // No file path, so the search reads the working directory.
         let _guard = process_state_lock();
         let env = fake_env(&[("WEED_GUARD_WHITE_LIST", "10.0.0.0/8, 192.168.1.0/24")]);
         let cfg = parse_security_config_with_env("", &env);
-        assert_eq!(cfg.guard_white_list, vec!["10.0.0.0/8", "192.168.1.0/24"]);
+        assert_eq!(
+            cfg.guard_white_list.unwrap(),
+            vec!["10.0.0.0/8", "192.168.1.0/24"]
+        );
     }
 
     #[test]

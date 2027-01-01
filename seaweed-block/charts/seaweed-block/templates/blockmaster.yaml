@@ -133,9 +133,6 @@ spec:
             {{- if .Values.network.externalNVMe }}
             - "--launcher-external-nvme"
             {{- end }}
-            {{- if and .Values.network.rejectLoopbackPublishTargets .Values.compat.launcherRejectLoopbackFlag }}
-            - "--launcher-reject-loopback-publish-targets"
-            {{- end }}
             - "--launcher-kubernetes-apply"
             - "--listen=0.0.0.0:{{ .Values.blockmaster.listenPort }}"
             - "--tls-cert=/etc/sw-block/tls/tls.crt"

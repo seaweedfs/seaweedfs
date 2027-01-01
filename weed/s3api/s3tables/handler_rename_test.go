@@ -575,3 +575,18 @@ func TestRenameRefusesARecordWithoutAStoredLocation(t *testing.T) {
 	// positive control: a table with a stored location renames
 	requireOK(t, m, fs, "RenameTable", &RenameTableRequest{TableBucketARN: bucketARN, SourceNamespace: []string{"ns"}, SourceName: "t", DestNamespace: []string{"ns2"}, DestName: "t"})
 }
+
+// What a table's compaction remembers goes with it to the new name, and one left behind does not keep the name taken.
+func TestCompactionMemoryGoesWithTheTable(t *testing.T) {
+	fs, m := startRenameManager(t)
+	remembered := []byte(`{"grid":"ll"}`)
+	source := fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t")
+	source.Extended[ExtendedKeyCompactionKeyRanges] = remembered
+	fs.Put(GetNamespacePath(renameTestBucket, "ns"), "t", source.Extended)
+	fs.Put(GetNamespacePath(renameTestBucket, "ns"), "t2", map[string][]byte{ExtendedKeyCompactionKeyRanges: []byte("of a table that is gone")})
+	require.NoError(t, runRename(t, m, fs, &RenameTableRequest{
+		TableBucketARN: mustBucketARN(t), SourceNamespace: []string{"ns"}, SourceName: "t", DestNamespace: []string{"ns"}, DestName: "t2",
+	}))
+	assert.Equal(t, remembered, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t2").Extended[ExtendedKeyCompactionKeyRanges])
+	assert.NotContains(t, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t").Extended, ExtendedKeyCompactionKeyRanges)
+}

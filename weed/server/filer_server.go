@@ -230,6 +230,7 @@ type FilerServer struct {
 	// the distributed lock for that key. Idle keys are evicted automatically, so
 	// the table stays bounded.
 	entryLockTable *util.LockTable[util.FullPath]
+	sentWrites     sentWrites
 
 	// linkLockTable serializes the writes that go through the names of one
 	// hard-linked file, by its link id. See lockLinkWrite.
@@ -474,6 +475,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 		return pb.ServerAddress(shard.GetOwner()), leased
 	}
 	fs.filer.HoldDeletions = fs.holdDeletions
+	fs.filer.EndMountsUnder = fs.endMountsUnder
 	fs.startBucketLease(fs.masterCtx)
 	go fs.followBucketOwners(fs.masterCtx)
 	go fs.keepBucketCopies(fs.masterCtx)

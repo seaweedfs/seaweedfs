@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 )
 
@@ -56,15 +58,7 @@ func (store *MemoryStore) GetPolicy(ctx context.Context, name string) (*policy_e
 
 // CreatePolicy creates a new IAM policy in memory
 func (store *MemoryStore) CreatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-
-	if !store.initialized {
-		return fmt.Errorf("store not initialized")
-	}
-
-	store.policies[name] = document
-	return nil
+	return store.CreatePolicyWithDetails(ctx, name, document, credential.PolicyDetails{})
 }
 
 // UpdatePolicy updates an existing IAM policy in memory
@@ -103,6 +97,60 @@ func (store *MemoryStore) DeletePolicy(ctx context.Context, name string) error {
 	}
 
 	delete(store.policies, name)
+	delete(store.policyDetails, name)
+	return nil
+}
+
+func clonePolicyDetails(details credential.PolicyDetails) credential.PolicyDetails {
+	var tags []*iam_pb.UserTag
+	for _, tag := range details.Tags {
+		tags = append(tags, &iam_pb.UserTag{Key: tag.Key, Value: tag.Value})
+	}
+	details.Tags = tags
+	return details
+}
+
+// CreatePolicyWithDetails implements credential.PolicyDetailsStore
+func (store *MemoryStore) CreatePolicyWithDetails(ctx context.Context, name string, document policy_engine.PolicyDocument, details credential.PolicyDetails) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	if !store.initialized {
+		return fmt.Errorf("store not initialized")
+	}
+
+	if _, exists := store.policies[name]; exists {
+		return credential.ErrPolicyAlreadyExists
+	}
+	store.policies[name] = document
+	store.policyDetails[name] = clonePolicyDetails(details)
+	return nil
+}
+
+// GetPolicyDetails implements credential.PolicyDetailsStore
+func (store *MemoryStore) GetPolicyDetails(ctx context.Context, name string) (credential.PolicyDetails, error) {
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+
+	if _, exists := store.policies[name]; !exists {
+		return credential.PolicyDetails{}, credential.ErrPolicyNotFound
+	}
+	return clonePolicyDetails(store.policyDetails[name]), nil
+}
+
+// ChangePolicyDetails implements credential.PolicyDetailsStore
+func (store *MemoryStore) ChangePolicyDetails(ctx context.Context, name string, change func(details *credential.PolicyDetails) error) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	if _, exists := store.policies[name]; !exists {
+		return credential.ErrPolicyNotFound
+	}
+	details := clonePolicyDetails(store.policyDetails[name])
+	if err := change(&details); err != nil {
+		return err
+	}
+	store.policyDetails[name] = details
 	return nil
 }
 

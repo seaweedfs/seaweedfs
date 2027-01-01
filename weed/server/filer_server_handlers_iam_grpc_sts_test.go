@@ -33,7 +33,7 @@ func newSTSTestServer(t *testing.T) (*IamGrpcServer, context.Context, *integrati
 		Action:   policy_engine.NewStringOrStringSlice("s3:GetObject"),
 		Resource: policy_engine.NewStringOrStringSlicePtr("arn:aws:s3:::bucket/*"),
 	}}}
-	require.NoError(t, s.credentialManager.CreatePolicy(context.Background(), "read-bucket", doc))
+	require.NoError(t, s.credentialManager.PutPolicy(context.Background(), "read-bucket", doc))
 	ctx := ctxWithBearer(string(security.GenJwtForFilerAdmin(security.SigningKey(testIamSigningKey), 60)))
 	return s, ctx, providers, roles
 }
@@ -106,12 +106,13 @@ func TestIamGrpc_RolePutGetListDelete(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, got.Role.TrustPolicy, "spiffe://example.org/ns/app/sa/app")
 
-	// Replacing keeps CreatedAt, and the inline policies, which it has no field for.
+	// Replacing keeps CreatedAt, and the inline policies and the tags, which it has no fields for.
 	inline := map[string]*policy.PolicyDocument{"p": {Version: "2012-10-17", Statement: []policy.Statement{{
 		Effect: "Deny", Action: []string{"s3:*"}, Resource: []string{"arn:aws:s3:::secret/*"},
 	}}}}
 	require.NoError(t, roles.UpdateRole(context.Background(), "", "app", func(role *integration.RoleDefinition) (*integration.RoleDefinition, error) {
 		role.InlinePolicies = inline
+		role.Tags = []*iam_pb.UserTag{{Key: "team", Value: "infra"}}
 		return role, nil
 	}))
 	_, err = s.PutRole(ctx, &iam_pb.PutRoleRequest{Role: &iam_pb.Role{RoleName: "app", TrustPolicy: stsTestTrust}})
@@ -121,6 +122,8 @@ func TestIamGrpc_RolePutGetListDelete(t *testing.T) {
 	assert.True(t, replaced.CreatedAt.Equal(stored.CreatedAt))
 	assert.Empty(t, replaced.AttachedPolicies)
 	assert.Equal(t, inline, replaced.InlinePolicies)
+	require.Len(t, replaced.Tags, 1)
+	assert.Equal(t, "infra", replaced.Tags[0].Value)
 	assert.NotEmpty(t, stored.RoleId, "a created role has an ID")
 	assert.Equal(t, stored.RoleId, replaced.RoleId, "replacing a role changed its ID")
 
@@ -141,6 +144,7 @@ func TestIamGrpc_RolePutGetListDelete(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEqual(t, stored.RoleId, recreated.RoleId, "a role created again under a deleted role's name reuses its ID")
 	assert.Empty(t, recreated.InlinePolicies)
+	assert.Empty(t, recreated.Tags)
 }
 
 // Replacing a role that was stored with another form of ARN does not rename it.
@@ -186,6 +190,14 @@ func TestIamGrpc_STSRefusals(t *testing.T) {
 		}, codes.InvalidArgument},
 		{"policy with a misspelt condition", func() error {
 			_, err := s.PutPolicy(ctx, &iam_pb.PutPolicyRequest{Name: "p", Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*","Conditions":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}]}`})
+			return err
+		}, codes.InvalidArgument},
+		{"policy without a version", func() error {
+			_, err := s.PutPolicy(ctx, &iam_pb.PutPolicyRequest{Name: "p", Content: `{"Statement":[{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}`})
+			return err
+		}, codes.InvalidArgument},
+		{"policy without an action", func() error {
+			_, err := s.PutPolicy(ctx, &iam_pb.PutPolicyRequest{Name: "p", Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":null,"Resource":"*"}]}`})
 			return err
 		}, codes.InvalidArgument},
 		{"role with session out of bounds", func() error {
@@ -315,6 +327,24 @@ func TestIamGrpc_DeletePolicyAttachedToARoleIsRefused(t *testing.T) {
 	require.NoError(t, err)
 	_, err = s.DeletePolicy(ctx, &iam_pb.DeletePolicyRequest{Name: "read-bucket"})
 	assert.NoError(t, err, "a policy no role attaches could not be deleted")
+}
+
+func TestIamGrpc_DeletePolicyAttachedToAUserOrGroupIsRefused(t *testing.T) {
+	s, ctx, _, _ := newSTSTestServer(t)
+	cm := s.credentialManager
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	t.Cleanup(func() { assert.NoError(t, cm.DeleteUser(ctx, "alice")) }) // the tests share the memory store
+	require.NoError(t, cm.AttachUserPolicy(ctx, "alice", "read-bucket"))
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "readers", PolicyNames: []string{"read-bucket"}}))
+
+	_, err := s.DeletePolicy(ctx, &iam_pb.DeletePolicyRequest{Name: "read-bucket"})
+	requireCode(t, err, codes.FailedPrecondition)
+	require.NoError(t, cm.DetachUserPolicy(ctx, "alice", "read-bucket"))
+	_, err = s.DeletePolicy(ctx, &iam_pb.DeletePolicyRequest{Name: "read-bucket"})
+	requireCode(t, err, codes.FailedPrecondition)
+	require.NoError(t, cm.DeleteGroup(ctx, "readers"))
+	_, err = s.DeletePolicy(ctx, &iam_pb.DeletePolicyRequest{Name: "read-bucket"})
+	require.NoError(t, err)
 }
 
 func TestIamGrpc_PutOIDCProviderRequiresHTTPSExceptOnLoopback(t *testing.T) {

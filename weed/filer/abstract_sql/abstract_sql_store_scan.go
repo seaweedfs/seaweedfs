@@ -46,9 +46,14 @@ func SetScanPageSizeForTest(n int) int {
 // entries go to fn, so fn may read the store through the context it receives
 // (which carries the transaction) on the same connection.
 func (store *AbstractSqlStore) ScanEntries(ctx context.Context, dirPath util.FullPath, fn func(ctx context.Context, entry *filer.Entry) error) error {
-	// Read before the transaction holds a connection: OnBucketCreation keeps
-	// dbsLock while it waits for a connection of its own, so taking the lock
-	// while holding a connection could deadlock on an exhausted pool.
+	if store.ScanDB == nil && store.scanSlots != nil {
+		select {
+		case store.scanSlots <- struct{}{}:
+			defer func() { <-store.scanSlots }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	cachedBuckets := store.cachedBucketNames()
 
 	tx, err := store.beginSnapshotTx(ctx)
@@ -83,8 +88,7 @@ func (store *AbstractSqlStore) ScanEntries(ctx context.Context, dirPath util.Ful
 }
 
 // readRowInSnapshot reads one entry's row inside the transaction, routing to
-// the table getTxOrDB would use but without its bucket-table creation. A
-// missing row is nil.
+// the table getTxOrDB would use, which has to be there. A missing row is nil.
 func (store *AbstractSqlStore) readRowInSnapshot(ctx context.Context, tx *sql.Tx, p util.FullPath) (*filer.Entry, error) {
 	if p == "/" {
 		return nil, nil

@@ -57,3 +57,35 @@ func TestFolderEventReportsLookupErrors(t *testing.T) {
 		t.Error("folder in an unreadable folder: no error, want one to retry")
 	}
 }
+
+func TestLocalSinkKeepsPermissionBitsOnly(t *testing.T) {
+	dir := t.TempDir()
+	localSink := &LocalSink{}
+	if err := localSink.initialize(dir, false); err != nil {
+		t.Fatal(err)
+	}
+	// without content: a write by an ordinary user clears setuid and setgid
+	entry := &filer_pb.Entry{
+		Name:       "tool",
+		Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSetuid | os.ModeSetgid | os.ModeSticky | 0751)},
+	}
+	key := filepath.Join(dir, "tool")
+	checkMode := func(step string) {
+		t.Helper()
+		fi, err := os.Stat(key)
+		if err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		if fi.Mode() != 0751 {
+			t.Errorf("%s: mode %v, want %v", step, fi.Mode(), os.FileMode(0751))
+		}
+	}
+	if err := localSink.CreateEntry(key, entry, nil); err != nil {
+		t.Fatal(err)
+	}
+	checkMode("create")
+	if _, err := localSink.UpdateEntry(key, entry, dir, entry, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	checkMode("update")
+}

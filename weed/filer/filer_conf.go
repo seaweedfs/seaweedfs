@@ -35,6 +35,10 @@ const (
 	IamConfigDirectory    = "/etc/iam"
 	IamIdentityFile       = "identity.json"
 	IamPoliciesFile       = "policies.json"
+
+	// IamPolicyMigratedKey is an extended attribute of the file of a policy, as it was made
+	// for a policy of IamPoliciesFile. Whoever writes the file after that takes it away.
+	IamPolicyMigratedKey = "Seaweed-Iam-Policy-Migrated"
 )
 
 // FilerConfVersion is stamped into every configuration this build writes.
@@ -153,6 +157,12 @@ func (fc *FilerConf) LoadFromBytes(data []byte) (err error) {
 
 func (fc *FilerConf) doLoadConf(conf *filer_pb.FilerConf) (err error) {
 	for _, location := range conf.Locations {
+		if location.LocationPrefix == "" {
+			// The trie panics on an empty key. Every filer and mount reads this
+			// file, so a rule somebody left the prefix out of would end them all.
+			glog.Errorf("%s: skip a rule without a locationPrefix: %v", FilerConfName, location)
+			continue
+		}
 		if conf.Version < 1 && location.Worm != nil && !*location.Worm {
 			location.Worm = nil
 		}
@@ -259,6 +269,18 @@ func (rules StorageRules) WormEnforced(path string, enforcedAtTsNs int64) bool {
 	return time.Since(time.Unix(0, enforcedAtTsNs)).Seconds() < float64(rule.WormRetentionTimeSeconds)
 }
 
+// WormFrom returns the length from which on a parent of path, or path, can be
+// under a WORM rule, and false if none is.
+func (rules StorageRules) WormFrom(path string) (length int, found bool) {
+	rules.trie.MatchPrefix([]byte(path), func(_ []byte, rule *filer_pb.FilerConf_PathConf) bool {
+		if n := len(rule.LocationPrefix); rule.GetWorm() && (!found || n < length) {
+			length, found = n, true
+		}
+		return true
+	})
+	return length, found
+}
+
 // IntersectsWorm reports whether a WORM rule covers dir or anything below it.
 func (fc *FilerConf) IntersectsWorm(dir string) bool {
 	return fc.Snapshot().IntersectsWorm(dir)
@@ -361,18 +383,20 @@ func ClonePathConf(src *filer_pb.FilerConf_PathConf) *filer_pb.FilerConf_PathCon
 		WormGracePeriodSeconds:   src.WormGracePeriodSeconds,
 		WormRetentionTimeSeconds: src.WormRetentionTimeSeconds,
 		FilerCopies:              filerCopies,
+		ReadOnlyLocked:           src.ReadOnlyLocked,
 	}
 }
 
 // ApplyBucketQuotaReadOnly sets read-only when usedSize exceeds quota and clears it
-// once back under, reporting whether the flag changed. A non-positive quota is left
-// untouched so a manually locked bucket is never reopened.
+// once back under, reporting whether the flag changed. Without a quota, or with a lock
+// that an operator has set, nothing changes.
 func (fc *FilerConf) ApplyBucketQuotaReadOnly(locationPrefix string, usedSize, quota float64) (readOnly, changed bool) {
-	if quota <= 0 {
-		return fc.MatchStorageRule(locationPrefix).ReadOnly, false
+	rule := fc.MatchStorageRule(locationPrefix)
+	if quota <= 0 || rule.ReadOnlyLocked {
+		return rule.ReadOnly, false
 	}
 
-	locConf := ClonePathConf(fc.MatchStorageRule(locationPrefix))
+	locConf := ClonePathConf(rule)
 	locConf.LocationPrefix = locationPrefix
 	wasReadOnly := locConf.ReadOnly
 
@@ -408,10 +432,11 @@ func (rules StorageRules) ReadOnlyOnlyAt(path, locationPrefix string) (only bool
 
 // ClearReadOnly clears the read-only flag on the rule at exactly locationPrefix,
 // reporting whether the flag was set. This is the explicit unlock for a flag that
-// ApplyBucketQuotaReadOnly can no longer clear once the quota is gone.
+// ApplyBucketQuotaReadOnly can no longer clear once the quota is gone, and not for
+// a lock that an operator has set.
 func (fc *FilerConf) ClearReadOnly(locationPrefix string) (changed bool) {
 	locConf, found := fc.GetLocationConf(locationPrefix)
-	if !found || !locConf.ReadOnly {
+	if !found || !locConf.ReadOnly || locConf.ReadOnlyLocked {
 		return false
 	}
 	locConf.ReadOnly = false
@@ -689,6 +714,7 @@ func mergePathConf(a, b *filer_pb.FilerConf_PathConf) {
 		a.VolumeGrowthCount = b.VolumeGrowthCount
 	}
 	a.ReadOnly = b.ReadOnly || a.ReadOnly
+	a.ReadOnlyLocked = b.ReadOnlyLocked || a.ReadOnlyLocked
 	if b.MaxFileNameLength > 0 {
 		a.MaxFileNameLength = b.MaxFileNameLength
 	}

@@ -229,7 +229,7 @@ func (c *commandFsDistributeChunks) Do(args []string, commandEnv *CommandEnv, wr
 			}
 			deleteOrphanedNeedles(commandEnv, util.FullPath(path), blobs, true)
 		}
-		saveAsChunk := newShellSaveAsChunk(commandEnv, manifestRequest)
+		saveAsChunk := newShellSaveAsChunk(commandEnv, manifestRequest, hasCipherKey(entry.Chunks) || hasCipherKey(chunks))
 		remanifested, manErr := filer.MaybeManifestize(saveAsChunk, dropSaved, chunks)
 		if manErr != nil {
 			fmt.Fprintf(writer, "WARNING: re-manifestize failed: %v. Writing flat chunk list.\n", manErr)
@@ -961,7 +961,8 @@ func manifestAssignRequest(volumeInfoMap map[uint32]*master_pb.VolumeInformation
 // newShellSaveAsChunk returns a SaveDataAsChunk function for use with
 // filer.MaybeManifestize from shell context. The master picks the node:
 // manifest chunks are metadata and don't need fan-out distribution.
-func newShellSaveAsChunk(commandEnv *CommandEnv, request *operation.VolumeAssignRequest) filer.SaveDataAsChunkFunctionType {
+// cipher encrypts the manifests it saves.
+func newShellSaveAsChunk(commandEnv *CommandEnv, request *operation.VolumeAssignRequest, cipher bool) filer.SaveDataAsChunkFunctionType {
 	return filer.SaveDataAsChunkFunctionType(func(reader io.Reader, name string, offset int64, tsNs int64, _ uint64) (*filer_pb.FileChunk, error) {
 		uploader, err := operation.NewUploader()
 		if err != nil {
@@ -989,6 +990,7 @@ func newShellSaveAsChunk(commandEnv *CommandEnv, request *operation.VolumeAssign
 		uploadResult, uploadErr, _ := uploader.Upload(context.Background(), bytes.NewReader(data), &operation.UploadOption{
 			UploadUrl: fmt.Sprintf("http://%s/%s", assignResult.Url, assignResult.Fid),
 			Filename:  name,
+			Cipher:    cipher,
 			Jwt:       jwt,
 		})
 		if uploadErr != nil {
@@ -999,6 +1001,13 @@ func newShellSaveAsChunk(commandEnv *CommandEnv, request *operation.VolumeAssign
 		}
 		return uploadResult.ToPbFileChunk(assignResult.Fid, offset, tsNs), nil
 	})
+}
+
+// hasCipherKey reports whether any of the chunks is encrypted. A manifest carries
+// the cipher key of every chunk it lists, so one that lists such a chunk must not
+// reach a volume server in the clear.
+func hasCipherKey(chunks []*filer_pb.FileChunk) bool {
+	return slices.ContainsFunc(chunks, func(chunk *filer_pb.FileChunk) bool { return len(chunk.CipherKey) > 0 })
 }
 
 // planOwnerMoves generates moves to balance owner-based chunk distribution.

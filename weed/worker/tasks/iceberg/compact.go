@@ -40,6 +40,8 @@ type compactionBin struct {
 	// DropOnly: every row of every file is deleted; the files
 	// leave the table without being read and nothing is written for them.
 	DropOnly bool
+	// Tier: a set of overlapping files of any size (spatial_tiers.go), written as several files of the target size.
+	Tier bool
 }
 
 // sortOldestFirst puts the bins with the oldest data first: by the data sequence
@@ -77,14 +79,66 @@ func (b compactionBin) full(targetSize int64) bool {
 	return n >= 2 && b.TotalSize > targetSize-b.TotalSize/n && b.TotalSize/5*3 >= largest
 }
 
-// compactDataFiles reads manifests to find small Parquet data files, groups
-// them by partition, reads and merges them using parquet-go, and commits new
-// manifest entries.
+// compactDataFiles merges a table's small files and then, in a spatial
+// table, one set of the files that overlap in space whatever their size. Each is
+// a commit of its own: the second reads and writes much more, and losing it to
+// another writer must not lose the first. It waits while the first has bins
+// left for the next job: it would take their files, past the job's limit.
 func (h *Handler) compactDataFiles(
 	ctx context.Context,
 	filerClient filer_pb.SeaweedFilerClient,
 	bucketName, tablePath string,
 	config Config,
+	onProgress func(binIdx, totalBins int),
+) (string, map[string]int64, error) {
+	result, metrics, err := h.compactPass(ctx, filerClient, bucketName, tablePath, config, false, onProgress)
+	if err != nil || !config.SpatialClustering || strings.HasSuffix(result, leftForNextRun) {
+		return result, metrics, err
+	}
+	tierResult, tierMetrics, err := h.compactPass(ctx, filerClient, bucketName, tablePath, config, true, onProgress)
+	if err != nil {
+		if len(metrics) > 0 && errors.Is(err, errStalePlan) {
+			// the first pass is committed, and the tiers wait for a later job
+			return result + "; spatial tiers: given up, the table changed", metrics, nil
+		}
+		if len(metrics) > 0 {
+			err = fmt.Errorf("%w (after: %s)", err, result)
+		}
+		return "", metrics, fmt.Errorf("spatial tiers: %w", err)
+	}
+	if len(tierMetrics) == 0 {
+		if strings.HasPrefix(tierResult, noBinsCompacted) || strings.HasPrefix(tierResult, tiersWaiting) {
+			result += "; spatial tiers: " + tierResult
+		}
+		return result, metrics, nil
+	}
+	if len(metrics) == 0 {
+		return "spatial tiers: " + tierResult, tierMetrics, nil
+	}
+	for name, value := range tierMetrics {
+		metrics[name] += value
+	}
+	return result + "; spatial tiers: " + tierResult, metrics, nil
+}
+
+const (
+	// noBinsCompacted starts the result of a pass whose merges all failed.
+	noBinsCompacted = "no bins successfully compacted"
+	// leftForNextRun ends the result of a pass that stopped at CompactMaxInputBytes.
+	leftForNextRun = "left for the next run"
+	// tiersWaiting starts the result of a tier pass that found nothing to do but has partitions on hold.
+	tiersWaiting = "waiting"
+)
+
+// compactPass reads manifests to find the data files to merge (small ones by
+// partition, or with tier the set of a spatial tier merge), reads and merges
+// them using parquet-go, and commits new manifest entries.
+func (h *Handler) compactPass(
+	ctx context.Context,
+	filerClient filer_pb.SeaweedFilerClient,
+	bucketName, tablePath string,
+	config Config,
+	tier bool,
 	onProgress func(binIdx, totalBins int),
 ) (string, map[string]int64, error) {
 	start := time.Now()
@@ -113,13 +167,17 @@ func (h *Handler) compactDataFiles(
 	if err != nil {
 		return "", nil, fmt.Errorf("resolve rewrite strategy: %w", err)
 	}
+	if tier && rewritePlan.tiers() == nil {
+		return "no spatial tiers on this table", nil, nil
+	}
 
 	// Read manifest list
 	manifestListData, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, currentSnap.ManifestList)
 	if err != nil {
 		return "", nil, fmt.Errorf("read manifest list: %w", err)
 	}
-	manifests, err := s3tables.ReadManifestList(manifestListData)
+	var reader s3tables.ManifestReader
+	manifests, err := reader.ReadManifestList(manifestListData)
 	if err != nil {
 		return "", nil, fmt.Errorf("parse manifest list: %w", err)
 	}
@@ -155,11 +213,28 @@ func (h *Handler) compactDataFiles(
 		if err != nil {
 			return "", nil, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
 		}
-		entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
+		entries, err := reader.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
 		if err != nil {
 			return "", nil, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
 		}
 		allEntries = append(allEntries, entries...)
+	}
+	rewritePlan.layGrid(allEntries)
+
+	// Detection does not read the delete manifests, so it learns from the
+	// planning index that this snapshot has nothing to compact.
+	skipOutsideDeletes := func(cause error) (string, map[string]int64, error) {
+		if err := persistPlanningIndex(ctx, filerClient, bucketName, tablePath, state.VersionToken, &planningIndex{
+			Version:           planningIndexVersion,
+			SnapshotID:        currentSnap.SnapshotID,
+			ManifestList:      currentSnap.ManifestList,
+			UpdatedAtMs:       time.Now().UnixMilli(),
+			DataManifestCount: countDataManifests(writableManifests(manifests, meta)),
+			Compaction:        &planningIndexCompaction{ConfigHash: compactionPlanningConfigHash(config)},
+		}); err != nil {
+			glog.V(2).Infof("iceberg compact: unable to persist planning index for %s/%s: %v", bucketName, tablePath, err)
+		}
+		return fmt.Sprintf("compaction skipped: %v", cause), nil, nil
 	}
 
 	// Collect delete entries if we need to apply deletes
@@ -173,7 +248,7 @@ func (h *Handler) compactDataFiles(
 			if err != nil {
 				return "", nil, fmt.Errorf("read delete manifest %s: %w", mf.FilePath(), err)
 			}
-			entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
+			entries, err := reader.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
 			if err != nil {
 				return "", nil, fmt.Errorf("parse delete manifest %s: %w", mf.FilePath(), err)
 			}
@@ -210,6 +285,9 @@ func (h *Handler) compactDataFiles(
 
 		if len(posDeleteEntries) > 0 {
 			positionDeletes, err = collectPositionDeletes(ctx, filerClient, bucketName, dataPath, posDeleteEntries)
+			if errors.Is(err, errOutsideTable) {
+				return skipOutsideDeletes(err)
+			}
 			if err != nil {
 				return "", nil, fmt.Errorf("collect position deletes: %w", err)
 			}
@@ -217,6 +295,9 @@ func (h *Handler) compactDataFiles(
 
 		if len(eqDeleteEntries) > 0 {
 			eqDeleteGroups, err = collectEqualityDeletes(ctx, filerClient, bucketName, dataPath, eqDeleteEntries, manifestsSchema, specsByID)
+			if errors.Is(err, errOutsideTable) {
+				return skipOutsideDeletes(err)
+			}
 			if err != nil {
 				return "", nil, fmt.Errorf("collect equality deletes: %w", err)
 			}
@@ -246,7 +327,7 @@ func (h *Handler) compactDataFiles(
 	// vector cannot be read stays out of every bin. The merge skips the rows
 	// a vector names, besides the Parquet position deletes.
 	targetSize := compactionTargetSizeForPlan(config, rewritePlan)
-	if dvs != nil && len(dvs.entries) > 0 {
+	if !tier && dvs != nil && len(dvs.entries) > 0 {
 		covered := map[string]int64{}
 		for _, entry := range candidateEntries {
 			df := entry.DataFile()
@@ -278,24 +359,61 @@ func (h *Handler) compactDataFiles(
 	// files in the order of their bounds so the merged file keeps the
 	// ordering its inputs had. Files with many deleted rows get bins of
 	// their own, whatever min_input_files says.
-	bins := buildPlannedCompactionBins(candidateEntries, targetSize, minInputFiles, meta, rewritePlan)
-	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, deleteHeavyInputCapForPlan(config, rewritePlan), meta, rewritePlan, bucketName, dataPath)
-	if err != nil {
-		return "", nil, err
+	var bins []compactionBin
+	ranges := newKeyRangeSource(filerClient, bucketName, tablePath, dataPath, allEntries, config.registration)
+	ranges.refused = func(bin compactionBin) error {
+		return checkNullPartitions(eqDeleteGroups, bin, specsByID, schema, manifestsSchema)
 	}
-	bins = append(bins, heavyBins...)
+	reached := 0     // the bin the run is at: those after it have not been tried
+	settled := false // the pass came to an end of its own: a commit, or nothing to commit
+	stopping := func() bool { return errors.Is(ctx.Err(), context.Canceled) && time.Since(start) < tierSlowMerge }
+	if tier {
+		defer func() {
+			// a run that ended in an error would be planned again as it was at the next detection
+			for i, bin := range bins {
+				if settled || i > reached {
+					break
+				}
+				if ctx.Err() != nil && i < reached {
+					continue // merged: it is the next one that took too long, and without it this one is committed
+				}
+				if stopping() {
+					ranges.stopped(bin)
+				} else {
+					ranges.hold(bin, tierHoldAfterConflict)
+				}
+			}
+			ranges.save(ctx)
+		}()
+		if bins, err = planTierBinsWithDeletes(ctx, candidateEntries, rewritePlan, specsByID, config, dvs, ranges); err != nil {
+			return "", nil, err
+		}
+	} else {
+		bins = buildPlannedCompactionBins(candidateEntries, targetSize, minInputFiles, meta, rewritePlan)
+		heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, deleteHeavyInputCapForPlan(config, rewritePlan), meta, rewritePlan, bucketName, dataPath)
+		if err != nil {
+			return "", nil, err
+		}
+		bins = append(bins, heavyBins...)
+	}
 	initialBinCount := len(bins)
 	bins = filterCompactionBinsByPlan(bins, config, rewritePlan)
 	beforeHold := len(bins)
 	bins, _ = holdOpenTimePartitions(bins, specsByID, rewritePlan, config, time.Now())
 	if len(bins) == 0 {
+		settled = true
 		if beforeHold > 0 {
 			return fmt.Sprintf("no files eligible for compaction: %d bin(s) in open time partitions, left in write order until they close", beforeHold), nil, nil
+		}
+		if held := len(ranges.remembered.Held); held > 0 {
+			// a detection that ran beside the merge that failed may have cached "eligible" after it
+			ranges.replan = true
+			return fmt.Sprintf("%s: %d partition(s), after a merge that failed", tiersWaiting, held), nil, nil
 		}
 		return compactionNoEligibleMessage(config, rewritePlan, initialBinCount), nil, nil
 	}
 
-	if config.CompactMaxInputBytes > 0 {
+	if !tier && config.CompactMaxInputBytes > 0 {
 		// Oldest data first: in any fixed order, a bin behind one that new files
 		// keep filling would wait for ever.
 		sortOldestFirst(bins, meta)
@@ -324,6 +442,7 @@ func (h *Handler) compactDataFiles(
 	totalMerged := 0
 	var mergedBytes int64 // read by the bins that were merged; one that fails does not use up the job
 	binsLeft := 0         // for the next job: this one has merged CompactMaxInputBytes
+	var binFailure error  // the last bin that could not be merged
 	// written bins of a spatial plan: in spatial order, and bin-packed because the order could not be laid over them
 	spatialBins, spatialFallbackBins := 0, 0
 
@@ -388,7 +507,11 @@ func (h *Handler) compactDataFiles(
 		}
 	}()
 
+	cutShort := false // the last merge failed in a run that was over
 	for binIdx, bin := range bins {
+		if !cutShort {
+			reached = binIdx
+		}
 		select {
 		case <-ctx.Done():
 			return "", nil, ctx.Err()
@@ -404,7 +527,7 @@ func (h *Handler) compactDataFiles(
 			continue
 		}
 
-		if config.CompactMaxInputBytes > 0 && mergedBytes > 0 && mergedBytes+bin.TotalSize > config.CompactMaxInputBytes {
+		if !tier && config.CompactMaxInputBytes > 0 && mergedBytes > 0 && mergedBytes+bin.TotalSize > config.CompactMaxInputBytes {
 			binsLeft++
 			if onProgress != nil {
 				onProgress(binIdx, len(bins))
@@ -423,6 +546,14 @@ func (h *Handler) compactDataFiles(
 			mergedFileName := fmt.Sprintf("compact-%d-%d-%s-%d.parquet", snapshotID, newSnapID, artifactSuffix, binIdx)
 			if n := len(binEntries); n > 0 {
 				mergedFileName = fmt.Sprintf("compact-%d-%d-%s-%d-%d.parquet", snapshotID, newSnapID, artifactSuffix, binIdx, n)
+			}
+			if rewritePlan.tiers() != nil && rewritePlan.spatial.grid != nil && !fellBack {
+				merged, err := parquet.OpenFile(bytes.NewReader(piece.data), int64(len(piece.data)))
+				if err != nil {
+					return fmt.Errorf("open merged file: %w", err)
+				}
+				mergedFileName = formatSpatialFileName(rewritePlan.spatial.grid, keyRange{lo: piece.lo, hi: piece.hi, schema: schemaFingerprint(merged.Schema()),
+					merge: fmt.Sprintf("%d-%s-%d", newSnapID, artifactSuffix, binIdx)}, len(binEntries))
 			}
 			mergedData := piece.data
 			// A default-CRS geometry column declares no CRS (geometry_crs.go). A
@@ -493,6 +624,22 @@ func (h *Handler) compactDataFiles(
 			))
 			return nil
 		}
+		// failBin leaves the bin's files as they are. The next detection would find the same tier merge again: its partition
+		// waits, unless this worker is only being stopped (keyRangeSource.stopped).
+		failBin := func(err error, wait time.Duration) {
+			glog.Warningf("iceberg compact: %s/%s bin %d (%d files) not compacted: %v", bucketName, tablePath, binIdx, len(bin.Entries), err)
+			binFailure = err
+			cutShort = ctx.Err() != nil
+			if bin.Tier && stopping() {
+				ranges.stopped(bin)
+			} else if bin.Tier {
+				ranges.hold(bin, wait)
+			}
+		}
+		pieceSize := int64(0)
+		if bin.Tier {
+			pieceSize = targetSize
+		}
 		rowGroupRows := rowsPerRowGroupFor(bin, config, rewritePlan)
 		identity := identitySources(specsByID[int(bin.SpecID)])
 		var mergeUnsorted func(rowGroupRows int64) (int64, error)
@@ -504,8 +651,14 @@ func (h *Handler) compactDataFiles(
 			scopeErr = checkNullPartitions(eqDeleteGroups, bin, specsByID, schema, manifestsSchema)
 		}
 		if scopeErr != nil {
-			glog.Warningf("iceberg compact: bin %d (%d files) not compacted: %v", binIdx, len(bin.Entries), scopeErr)
+			failBin(scopeErr, tierHoldAfterFailure)
 			goto binDone
+		}
+		if bin.Tier {
+			if short := tierSpaceShort(rewritePlan, bin); short != "" {
+				failBin(errors.New(short), tierHoldAfterConflict)
+				goto binDone
+			}
 		}
 		mergeUnsorted = func(rowGroupRows int64) (int64, error) {
 			data, rows, err := mergeParquetFiles(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rowGroupRows, lineage, identity...)
@@ -515,11 +668,12 @@ func (h *Handler) compactDataFiles(
 			return rows, writePiece(mergedPiece{data: data, rows: rows})
 		}
 		if rewritePlan.sorts() {
-			recordCount, err = mergeParquetFilesSorted(ctx, filerClient, bucketName, dataPath, bin, positionDeletes, dvs, binEqDeleteGroups, schema, rewritePlan, rowGroupRows, lineage, 0, writePiece, identity...)
+			recordCount, err = mergeParquetFilesSorted(ctx, filerClient, bucketName, dataPath, bin, positionDeletes, dvs, binEqDeleteGroups, schema, rewritePlan, rowGroupRows, lineage, pieceSize, writePiece, identity...)
 			// a bin the spatial order cannot be laid over (a projected column
 			// whose files carry no bounds, a geometry column the merge cannot
-			// find) is bin-packed, in bin-pack row groups
-			if errors.Is(err, errSpatialOrderUnavailable) {
+			// find) is bin-packed, in bin-pack row groups; a tier merge has
+			// nothing to give without the order
+			if errors.Is(err, errSpatialOrderUnavailable) && !bin.Tier {
 				glog.V(1).Infof("iceberg compact: bin %d bin-packed: %v", binIdx, err)
 				fellBack = true
 				recordCount, err = mergeUnsorted(rowsPerRowGroup(bin, config))
@@ -532,7 +686,7 @@ func (h *Handler) compactDataFiles(
 			if fatal != nil {
 				return "", nil, fatal
 			}
-			glog.Warningf("iceberg compact: failed to merge bin %d (%d files): %v", binIdx, len(bin.Entries), err)
+			failBin(err, tierHoldAfterFailure)
 			goto binDone
 		}
 		// when the deletes left no row, no file was written
@@ -558,7 +712,11 @@ func (h *Handler) compactDataFiles(
 	}
 
 	if totalMerged == 0 {
-		return "no bins successfully compacted", nil, nil
+		settled = true
+		if binFailure != nil {
+			return fmt.Sprintf("%s: %v", noBinsCompacted, binFailure), nil, nil
+		}
+		return noBinsCompacted, nil, nil
 	}
 
 	// Build entries for the new manifests:
@@ -788,7 +946,12 @@ func (h *Handler) compactDataFiles(
 		return "", nil, err
 	}
 
-	keepArtifacts = true
+	keepArtifacts, settled = true, true
+	if tier {
+		for _, bin := range bins {
+			ranges.finished(bin)
+		}
+	}
 	metrics := map[string]int64{
 		MetricFilesMerged:  int64(totalMerged),
 		MetricFilesWritten: int64(len(newManifestEntries)),
@@ -800,7 +963,7 @@ func (h *Handler) compactDataFiles(
 		result = fmt.Sprintf("%s using %s", result, rewritePlan.summaryLabel())
 	}
 	if binsLeft > 0 {
-		result = fmt.Sprintf("%s, %d bin(s) left for the next run", result, binsLeft)
+		result = fmt.Sprintf("%s, %d bin(s) %s", result, binsLeft, leftForNextRun)
 	}
 	return result, metrics, nil
 }
@@ -830,6 +993,7 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 	worth := func(bin compactionBin) bool {
 		return len(bin.Entries) >= minFiles || fullBins && bin.full(targetSize)
 	}
+	smallSize := smallFileLimit(targetSize, plan)
 
 	// Group entries by spec ID + partition key so that files from different
 	// partition specs are never mixed in the same compaction bin.
@@ -841,7 +1005,7 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 		partKey := partitionKey(df.Partition())
 		groupKey := fmt.Sprintf("spec%d\x00%s", df.SpecID(), partKey)
 		// DuckDB writes "parquet" lowercase.
-		if !strings.EqualFold(string(df.FileFormat()), string(iceberg.ParquetFile)) || df.FileSizeBytes() >= targetSize {
+		if !strings.EqualFold(string(df.FileFormat()), string(iceberg.ParquetFile)) || df.FileSizeBytes() >= smallSize {
 			outside[groupKey] = append(outside[groupKey], entry)
 			continue
 		}
@@ -870,7 +1034,11 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 		}
 		order := compactionOrderFor(meta, bin.Entries, plan)
 		order.sortEntries(bin.Entries)
-		cuts := order.cutsAround(bin.Entries, outside[groupKey])
+		// In a spatial plan a merged file may span a larger one: the tier merges take them apart.
+		var cuts map[int]bool
+		if plan.tiers() == nil {
+			cuts = order.cutsAround(bin.Entries, outside[groupKey])
+		}
 		if bin.TotalSize <= targetSize && len(cuts) == 0 {
 			if worth(*bin) {
 				result = append(result, *bin)
@@ -1973,7 +2141,7 @@ func mergeParquetFilesSortedInto(
 	var extent geoBox4
 	if spatial {
 		var ok bool
-		if extent, ok = rewritePlan.spatial.extent(entries); !ok {
+		if extent, ok = rewritePlan.spatial.extent(); !ok {
 			// a projected column whose files carry no geometry bounds: nothing to lay the grid over
 			return 0, fmt.Errorf("%w: no geometry bounds on the bin's files", errSpatialOrderUnavailable)
 		}

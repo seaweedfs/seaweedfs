@@ -225,7 +225,7 @@ func (t *ErasureCodingTask) Execute(ctx context.Context, params *worker_pb.TaskP
 		t.rollbackReadonly(ctx)
 		return fmt.Errorf("failed to mark volume readonly: %w", err)
 	}
-	if err := t.syncAndSelectSourceReplica(); err != nil {
+	if err := t.syncAndSelectSourceReplica(ctx); err != nil {
 		t.rollbackReadonly(ctx)
 		return fmt.Errorf("failed to sync and select source replica: %w", err)
 	}
@@ -480,9 +480,10 @@ func (t *ErasureCodingTask) checkReplicasUnchanged(ctx context.Context) error {
 }
 
 // syncAndSelectSourceReplica compares live .idx sets after every replica is
-// readonly. Matching sets late-bind the encode source; a mismatch or idx RPC
-// error aborts without unioning replicas.
-func (t *ErasureCodingTask) syncAndSelectSourceReplica() error {
+// readonly. Matching sets late-bind the encode source, to a replica that has
+// the needles intact; a mismatch or idx RPC error aborts without unioning
+// replicas.
+func (t *ErasureCodingTask) syncAndSelectSourceReplica(ctx context.Context) error {
 	locs := t.replicaLocations()
 	workerAddr := strings.TrimSpace(t.workerAddress)
 	if workerAddr == "" {
@@ -490,7 +491,7 @@ func (t *ErasureCodingTask) syncAndSelectSourceReplica() error {
 	}
 	prefer := lateBindSourceToWorkerHost(t.server, workerAddr, locs)
 	var buf bytes.Buffer
-	best, err := volume_replica.SelectSourceIfIndexesMatch(t.grpcDialOption, needle.VolumeId(t.volumeID), t.collection, locs, prefer, &buf)
+	best, err := volume_replica.SelectSourceIfIndexesMatch(ctx, t.grpcDialOption, needle.VolumeId(t.volumeID), t.collection, locs, prefer, true, &buf)
 	if out := strings.TrimSpace(buf.String()); out != "" {
 		glog.Infof("EC encode replica idx compare for volume %d:\n%s", t.volumeID, out)
 	}

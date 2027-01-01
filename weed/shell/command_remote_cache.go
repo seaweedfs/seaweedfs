@@ -202,7 +202,7 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 	// Find files to update/cache (exist remotely)
 	for remotePath, remoteEntry := range remoteFiles {
 		localEntry, exists := localFiles[remotePath]
-		if exists && hasLocalChange(localEntry) {
+		if exists && (hasLocalChange(localEntry) || filer.NeedsLocalCopy(localEntry)) {
 			continue
 		}
 		if !exists ||
@@ -239,13 +239,27 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 		for _, path := range filesToDelete {
 			fmt.Fprintf(writer, "DELETE: %s\n", path)
 		}
-		for _, path := range filesToUpdate {
-			fmt.Fprintf(writer, "UPDATE: %s\n", path)
-		}
-		for _, path := range filesToCache {
-			fmt.Fprintf(writer, "CACHE: %s\n", path)
-		}
-		return nil
+		return commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			skipped := make(map[string]bool)
+			for _, path := range filesToUpdate {
+				versioned, err := filer.HasVersions(context.Background(), client, util.FullPath(path))
+				if err != nil {
+					return fmt.Errorf("failed to find versions of %s: %w", path, err)
+				}
+				if versioned {
+					skipped[path] = true
+					fmt.Fprintf(writer, "SKIP (has versions): %s\n", path)
+					continue
+				}
+				fmt.Fprintf(writer, "UPDATE: %s\n", path)
+			}
+			for _, path := range filesToCache {
+				if !skipped[path] {
+					fmt.Fprintf(writer, "CACHE: %s\n", path)
+				}
+			}
+			return nil
+		})
 	}
 
 	// Step 3: Execute actions
@@ -264,7 +278,7 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 					return err
 				}
 				if kept {
-					fmt.Fprintf(writer, "skipped (changed since it was listed)\n")
+					fmt.Fprintf(writer, "skipped (write-once, or changed since it was listed)\n")
 					continue
 				}
 				fmt.Fprintf(writer, "done\n")
@@ -317,6 +331,13 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 
 			isDirectory := remoteEntry.RemoteSize == 0 && remoteEntry.RemoteMtime == 0
 			if lookupErr != nil {
+				if versioned, err := filer.HasVersions(ctx, client, util.FullPath(pathToUpdate)); err != nil {
+					failed(pathToUpdate, "find versions of", err)
+					continue
+				} else if versioned {
+					fmt.Fprintf(writer, "skipped (has versions)\n")
+					continue
+				}
 				// Create new entry
 				createErr := filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{
 					Directory: string(localDir),

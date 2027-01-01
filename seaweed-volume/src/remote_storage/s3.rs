@@ -114,13 +114,21 @@ impl RemoteStorageClient for S3RemoteStorageClient {
             return Err(changed());
         }
 
-        let data = resp
-            .body
-            .collect()
+        // A store that ignores the range can send any amount. The caller refuses
+        // a wrong length, so stop once there is more than it asked for.
+        let mut body = resp.body;
+        let mut data = Vec::new();
+        while let Some(part) = body
+            .try_next()
             .await
-            .map_err(|e| RemoteStorageError::Other(format!("s3 read body: {}", e)))?;
-
-        Ok(data.into_bytes().to_vec())
+            .map_err(|e| RemoteStorageError::Other(format!("s3 read body: {}", e)))?
+        {
+            data.extend_from_slice(&part);
+            if size > 0 && data.len() as i64 > size {
+                break;
+            }
+        }
+        Ok(data)
     }
 
     async fn write_file(

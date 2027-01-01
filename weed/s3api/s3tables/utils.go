@@ -1,6 +1,7 @@
 package s3tables
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 const (
@@ -117,20 +119,35 @@ func GetTablePath(bucketName, namespace, tableName string) string {
 	return path.Join(TablesPath, bucketName, namespace, tableName)
 }
 
-// TableDataDirFromMetadataLocation maps a table's s3:// metadata location to the
-// filer directory holding its data. A renamed table is catalog-only, so its data
-// stays at the original location while its catalog entry moves; this lets a drop
-// purge the real data instead of the now-empty catalog path.
-func TableDataDirFromMetadataLocation(metadataLocation string) string {
-	loc := strings.TrimSuffix(metadataLocation, "/")
-	if idx := strings.LastIndex(loc, "/metadata/"); idx != -1 {
-		loc = loc[:idx]
+// LocationRoot returns the s3:// directory that the location a record of the
+// given format stores stands for. A catalog-only table stores the directory
+// itself, an Iceberg one a file in the directory's metadata/.
+func LocationRoot(format, location string) string {
+	rest := strings.TrimPrefix(location, "s3://")
+	scheme := location[:len(location)-len(rest)]
+	rest = strings.TrimRight(rest, "/")
+	if IsCatalogOnlyFormat(format) {
+		return scheme + rest
 	}
-	loc = strings.TrimPrefix(loc, "s3://")
-	if loc == "" {
-		return ""
+	bucket, key, _ := strings.Cut(rest, "/")
+	key = "/" + strings.TrimLeft(key, "/")
+	dir, file := key, ""
+	if idx := strings.LastIndex(key, "/metadata/"); idx != -1 {
+		dir, file = key[:idx], key[idx+len("/metadata/"):]
 	}
-	return path.Join(TablesPath, loc)
+	if dir == "" && strings.Contains(file, "/") {
+		// a namespace has the name metadata
+		dir = key
+	}
+	return scheme + bucket + strings.TrimRight(dir, "/")
+}
+
+// TableDataDir is LocationRoot as a filer directory. A renamed table is
+// catalog-only, so its data stays at the original location while its catalog
+// entry moves; this lets a drop purge the real data instead of the now-empty
+// catalog path.
+func TableDataDir(format, location string) string {
+	return warehouseDir(LocationRoot(format, location))
 }
 
 // TableLocation is where the table GetTable answered for keeps its files: the
@@ -138,10 +155,7 @@ func TableDataDirFromMetadataLocation(metadataLocation string) string {
 // without a location, else its name path. A bucket root holds every table's
 // files, so like CatalogRecordRoot it is never taken as one table's.
 func TableLocation(getResp GetTableResponse, bucketName string, namespace []string, tableName string) string {
-	location := strings.TrimSuffix(getResp.MetadataLocation, "/")
-	if idx := strings.LastIndex(location, "/metadata/"); idx != -1 {
-		location = location[:idx]
-	}
+	location := LocationRoot(getResp.Format, getResp.MetadataLocation)
 	if isBucketRoot(location) {
 		location = strings.TrimSuffix(getResp.WarehouseLocation, "/")
 	}
@@ -164,7 +178,7 @@ func isBucketRoot(location string) bool {
 // directory and DeleteTable would purge it. Empty locations are allowed (the
 // catalog derives one). A non-empty location must include a table path so its
 // metadata directory is table-specific, not shared at the bucket level.
-func ValidateMetadataLocation(metadataLocation, bucketName, namespace string) error {
+func ValidateMetadataLocation(format, metadataLocation, bucketName, namespace string) error {
 	if metadataLocation == "" {
 		return nil
 	}
@@ -172,11 +186,18 @@ func ValidateMetadataLocation(metadataLocation, bucketName, namespace string) er
 	if err != nil {
 		return err
 	}
+	if len(tablePath) > s3_constants.MaxS3ObjectKeyLength {
+		return fmt.Errorf("metadata location must not be longer than %d bytes", s3_constants.MaxS3ObjectKeyLength)
+	}
+	return validateLocationInNamespace(format, metadataLocation, tablePath, bucketName, namespace)
+}
+
+func validateLocationInNamespace(format, metadataLocation, tablePath, bucketName, namespace string) error {
 	if !strings.HasPrefix(tablePath, namespace+"/") {
 		return fmt.Errorf("metadata location must be within namespace %s", namespace)
 	}
 	// files at the namespace's own directory would hold every other record's
-	if TableDataDirFromMetadataLocation(metadataLocation) == path.Join(GetTableBucketPath(bucketName), namespace) {
+	if TableDataDir(format, metadataLocation) == GetNamespacePath(bucketName, namespace) {
 		return fmt.Errorf("metadata location must be a directory within namespace %s", namespace)
 	}
 	return nil
@@ -192,21 +213,26 @@ func ValidateMetadataLocation(metadataLocation, bucketName, namespace string) er
 // that moves the record to another directory must lie inside the namespace,
 // and the update still refuses one another record claims.
 func validateUpdatedMetadataLocation(metadataLocation, bucketName, namespace, recordPath string, current *tableMetadataInternal, rootShared func(root string) (bool, error)) error {
-	err := ValidateMetadataLocation(metadataLocation, bucketName, namespace)
+	err := ValidateMetadataLocation(current.Format, metadataLocation, bucketName, namespace)
 	if err == nil {
 		return nil
 	}
 	// A malformed location is refused whatever directory it cleans up to.
-	if _, shapeErr := validateMetadataLocationShape(metadataLocation, bucketName); shapeErr != nil {
+	tablePath, shapeErr := validateMetadataLocationShape(metadataLocation, bucketName)
+	if shapeErr != nil {
 		return shapeErr
 	}
 	// The directory the location itself names, with no fallback: CatalogRecordRoot
-	// replaces a directory outside the bucket subtree (s3://bucket/metadata/...)
-	// with the record's warehouse or name path, which would match the current
-	// root and let a location no load can resolve skip the namespace check.
-	dir := TableDataDirFromMetadataLocation(metadataLocation)
+	// replaces a directory outside the bucket subtree with the record's warehouse
+	// or name path, which would match the current root and let a location no load
+	// can resolve skip the namespace check.
+	dir := TableDataDir(current.Format, metadataLocation)
 	if !strings.HasPrefix(dir, GetTableBucketPath(bucketName)+"/") || dir != current.root(bucketName, recordPath) {
 		return err
+	}
+	// A record from before the length limit keeps its directory in the namespace.
+	if validateLocationInNamespace(current.Format, metadataLocation, tablePath, bucketName, namespace) == nil {
+		return nil
 	}
 	if shared, sharedErr := rootShared(dir); sharedErr != nil {
 		return sharedErr
@@ -222,6 +248,9 @@ func validateUpdatedMetadataLocation(metadataLocation, bucketName, namespace, re
 func validateMetadataLocationShape(metadataLocation, bucketName string) (string, error) {
 	if metadataLocation == "" {
 		return "", nil
+	}
+	if utf8.RuneCountInString(metadataLocation) > maxMetadataLocationLength {
+		return "", fmt.Errorf("metadata location is longer than %d characters", maxMetadataLocationLength)
 	}
 	bucket, tablePath, err := parseS3Location(metadataLocation)
 	if err != nil {
@@ -270,6 +299,9 @@ func ValidateEncryptionConfiguration(cfg map[string]interface{}, sseField string
 	}
 	if _, ok := cfg["kmsKeyArn"]; ok {
 		return fmt.Errorf("kmsKeyArn is not supported")
+	}
+	if len(cfg) > 1 {
+		return fmt.Errorf("encryptionConfiguration takes only %s", sseField)
 	}
 	return nil
 }
@@ -334,11 +366,41 @@ func GetTableObjectBucketPath(bucketName string) string {
 // Metadata structures
 
 type tableBucketMetadata struct {
-	Name                    string                 `json:"name"`
-	CreatedAt               time.Time              `json:"createdAt"`
-	OwnerAccountID          string                 `json:"ownerAccountId"`
-	Format                  string                 `json:"format,omitempty"`
-	EncryptionConfiguration map[string]interface{} `json:"encryptionConfiguration,omitempty"`
+	Name                    string           `json:"name"`
+	CreatedAt               time.Time        `json:"createdAt"`
+	OwnerAccountID          string           `json:"ownerAccountId"`
+	OwnerIdentity           string           `json:"ownerIdentity,omitempty"` // the identity of that account that created the bucket
+	Format                  string           `json:"format,omitempty"`
+	EncryptionConfiguration storedEncryption `json:"encryptionConfiguration,omitempty"`
+}
+
+// storedEncryption is the configuration in a bucket's record. Older records can
+// hold any other fields with it, which are not decoded.
+type storedEncryption map[string]interface{}
+
+func (c *storedEncryption) UnmarshalJSON(data []byte) error {
+	var known struct {
+		SSEAlgorithm, SSEType, KMSKeyArn string
+	}
+	// data is valid JSON here: the error is for a field that is not a string.
+	_ = json.Unmarshal(data, &known)
+	*c = storedEncryption{}
+	for name, value := range map[string]string{"sseAlgorithm": known.SSEAlgorithm, "sseType": known.SSEType, "kmsKeyArn": known.KMSKeyArn} {
+		if value != "" {
+			(*c)[name] = value
+		}
+	}
+	return nil
+}
+
+// BucketOwnerIdentity returns the identity a table bucket entry records as its
+// creator, which also owns the namespaces, tables and views in it.
+func BucketOwnerIdentity(extended map[string][]byte) string {
+	var metadata tableBucketMetadata
+	if json.Unmarshal(extended[ExtendedKeyMetadata], &metadata) != nil {
+		return ""
+	}
+	return metadata.OwnerIdentity
 }
 
 // namespaceMetadata stores metadata for a namespace
@@ -361,9 +423,56 @@ type tableMetadataInternal struct {
 	MetadataVersion  int            `json:"metadataVersion"`
 	MetadataLocation string         `json:"metadataLocation,omitempty"`
 	Metadata         *TableMetadata `json:"metadata,omitempty"`
-	// WarehouseLocation is where a table created without a location keeps
+	// WarehouseLocation is where a table or view created without a location keeps
 	// its files. Records written before it existed keep them under their path.
 	WarehouseLocation string `json:"warehouseLocation,omitempty"`
+}
+
+// maxMetadataLocationLength is the limit of the S3 Tables API.
+const maxMetadataLocationLength = 2048
+
+// maxRecordSize bounds the stored record of a table or view: a request of the
+// largest size, and room for the fields the catalog adds.
+const maxRecordSize = MaxRequestBodySize + 1<<20
+
+// ErrRecordTooLarge is a table or view record over maxRecordSize that was not
+// written.
+var ErrRecordTooLarge = fmt.Errorf("the metadata takes more than %d bytes in the catalog", maxRecordSize)
+
+// marshalRecord encodes a table or view record that replaces stored. Characters
+// of HTML are not escaped, which takes six bytes for each. A record that is over
+// the limit already can change as long as its metadata does not grow.
+func marshalRecord(record *tableMetadataInternal, stored []byte) ([]byte, error) {
+	data, err := marshalUnescaped(record)
+	if err != nil || len(data) <= maxRecordSize {
+		return data, err
+	}
+	var current tableMetadataInternal
+	if json.Unmarshal(stored, &current) != nil {
+		return nil, ErrRecordTooLarge
+	}
+	before, err := marshalUnescaped(current.Metadata)
+	if err != nil {
+		return nil, err
+	}
+	after, err := marshalUnescaped(record.Metadata)
+	if err != nil {
+		return nil, err
+	}
+	if len(after) > len(before) {
+		return nil, ErrRecordTooLarge
+	}
+	return data, nil
+}
+
+func marshalUnescaped(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 // IsTableBucketEntry returns true when the entry is marked as a table bucket.

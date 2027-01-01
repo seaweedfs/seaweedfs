@@ -2,9 +2,10 @@ package s3api
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/aws/aws-sdk-go/service/s3"
-	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -13,13 +14,23 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-var loadBucketMetadataFromFiler = func(r *BucketRegistry, bucketName string) (*BucketMetaData, error) {
-	entry, err := r.s3a.getBucketEntry(bucketName)
-	if err != nil {
-		return nil, err
+var loadBucketMetadataFromFiler = func(r *BucketRegistry, bucketName string) (metadata *BucketMetaData, err error) {
+	err = r.s3a.loadBucket(bucketName, func(c *bucketCopy) {
+		if c == nil {
+			// The bucket doesn't actually exist and should no longer loaded from the filer
+			if len(bucketName) <= s3_constants.MaxBucketNameLength {
+				r.notFound.Add(strings.Clone(bucketName), struct{}{})
+			}
+			return
+		}
+		metadata = buildBucketMetadata(r.s3a.iam, c.entry)
+		r.setMetadataCache(metadata)
+		r.unMarkNotFound(bucketName)
+	})
+	if err == nil && metadata == nil {
+		err = filer_pb.ErrNotFound
 	}
-
-	return buildBucketMetadata(r.s3a.iam, entry), nil
+	return metadata, err
 }
 
 type BucketMetaData struct {
@@ -44,9 +55,9 @@ type BucketMetaData struct {
 }
 
 type BucketRegistry struct {
-	metadataCache *lru.Cache[string, *BucketMetaData]
+	metadataCache *expirable.LRU[string, *BucketMetaData]
 
-	notFound *lru.Cache[string, struct{}]
+	notFound *expirable.LRU[string, struct{}]
 	// loadGroup deduplicates concurrent filer loads of the same bucket
 	// without serializing loads of different buckets
 	loadGroup singleflight.Group
@@ -57,17 +68,15 @@ type BucketRegistry struct {
 // buckets load from the filer on first access and stay fresh via the
 // metadata subscription.
 func NewBucketRegistry(s3a *S3ApiServer) *BucketRegistry {
-	metadataCache, _ := lru.New[string, *BucketMetaData](bucketCacheCapacity)
-	notFound, _ := lru.New[string, struct{}](bucketCacheCapacity)
 	return &BucketRegistry{
-		metadataCache: metadataCache,
-		notFound:      notFound,
+		metadataCache: expirable.NewLRU[string, *BucketMetaData](bucketCacheCapacity, nil, bucketCopyTTL),
+		notFound:      expirable.NewLRU[string, struct{}](bucketCacheCapacity, nil, bucketDeletedTTL),
 		s3a:           s3a,
 	}
 }
 
-// LoadBucketMetadata refreshes a bucket already resident in the cache from a
-// subscription event. Cold buckets are left to lazy-load on first access so
+// LoadBucketMetadata refreshes a bucket already resident in the cache from its
+// newest entry. Cold buckets are left to lazy-load on first access so
 // the cache holds only this gateway's working set.
 func (r *BucketRegistry) LoadBucketMetadata(entry *filer_pb.Entry) {
 	if r.metadataCache.Contains(entry.Name) {
@@ -94,8 +103,10 @@ func bucketOwnerAccountId(accountManager AccountManager, entry *filer_pb.Entry) 
 }
 
 func buildBucketMetadata(accountManager AccountManager, entry *filer_pb.Entry) *BucketMetaData {
-	entryJson, _ := json.Marshal(filer_pb.ScrubCipherKeys(entry))
-	glog.V(3).Infof("build bucket metadata,entry=%s", entryJson)
+	if glog.V(3) {
+		entryJson, _ := json.Marshal(filer_pb.ScrubCipherKeys(entry))
+		glog.V(3).Infof("build bucket metadata,entry=%s", entryJson)
+	}
 	bucketMetadata := &BucketMetaData{
 		Name:          entry.Name,
 		IsTableBucket: s3tables.IsTableBucketEntry(entry),
@@ -135,21 +146,18 @@ func buildBucketMetadata(accountManager AccountManager, entry *filer_pb.Entry) *
 		//grants
 		acpGrantsBytes, ok := entry.Extended[s3_constants.ExtAmzAclKey]
 		if ok && len(acpGrantsBytes) > 0 {
-			var grants []*s3.Grant
-			err := json.Unmarshal(acpGrantsBytes, &grants)
-			if err == nil {
-				bucketMetadata.Acl = grants
-			} else {
-				glog.Warningf("Unmarshal ACP grants: %s(%v), bucket: %s", string(acpGrantsBytes), err, bucketMetadata.Name)
+			bucketMetadata.Acl = parseAclGrants(acpGrantsBytes)
+			if bucketMetadata.Acl == nil {
+				glog.Warningf("bucket %s: an ACL of %d bytes cannot be read, or has more than %d grants", bucketMetadata.Name, len(acpGrantsBytes), maxAclGrants)
 			}
 		}
 	}
 	return bucketMetadata
 }
 
-func (r *BucketRegistry) RemoveBucketMetadata(entry *filer_pb.Entry) {
-	r.removeMetadataCache(entry.Name)
-	r.unMarkNotFound(entry.Name)
+func (r *BucketRegistry) RemoveBucketMetadata(bucketName string) {
+	r.removeMetadataCache(bucketName)
+	r.unMarkNotFound(bucketName)
 }
 
 func (r *BucketRegistry) GetBucketMetadata(bucketName string) (*BucketMetaData, s3err.ErrorCode) {
@@ -176,17 +184,7 @@ func (r *BucketRegistry) LoadBucketMetadataFromFiler(bucketName string) (*Bucket
 		}
 
 		//if not exists, load from filer
-		bucketMetadata, err := loadBucketMetadataFromFiler(r, bucketName)
-		if err != nil {
-			if err == filer_pb.ErrNotFound {
-				// The bucket doesn't actually exist and should no longer loaded from the filer
-				r.notFound.Add(bucketName, struct{}{})
-			}
-			return nil, err
-		}
-		r.setMetadataCache(bucketMetadata)
-		r.unMarkNotFound(bucketName)
-		return bucketMetadata, nil
+		return loadBucketMetadataFromFiler(r, bucketName)
 	})
 	if err != nil {
 		if err == filer_pb.ErrNotFound {
