@@ -47,7 +47,8 @@ const (
 // filer can tell whether it is free: the one that has the lock table is gone, or
 // started a moment ago and waits for the mounts to name their locks. It outlasts
 // both. "Not now" would be for the program to believe that another one is at work,
-// and an error would fail it.
+// and an error would fail it. The last call is not cut short: the filer could grant
+// a lock then that nobody holds.
 var posixLockUnsettledWait = 15 * time.Second
 
 // posixLockKeyForInode resolves a FUSE inode to its cluster-stable lock identity:
@@ -209,6 +210,7 @@ func (wfs *WFS) routedLock(cancel <-chan struct{}, in *fuse.LkIn, wait bool) fus
 	refused := false
 	var unsettled time.Time // since when no filer can tell
 	status := posixPollAcquire(cancel, func() (bool, error) {
+		asked := time.Now()
 		resp, err := wfs.tryRoutedLock(ctx, holder, lk, in.Fh)
 		if resp.GetGranted() {
 			return true, nil
@@ -218,7 +220,7 @@ func (wfs *WFS) routedLock(cancel <-chan struct{}, in *fuse.LkIn, wait bool) fus
 			return refused, nil
 		}
 		if unsettled.IsZero() {
-			unsettled = time.Now()
+			unsettled = asked
 		}
 		if time.Since(unsettled) < posixLockUnsettledWait && (err == nil || isRetryableFilerError(err)) {
 			return false, nil

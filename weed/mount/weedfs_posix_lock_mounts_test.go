@@ -396,6 +396,21 @@ func TestLockWhileNoFilerCanTell(t *testing.T) {
 	}
 }
 
+// The time that an answer takes counts as well.
+func TestLockCountsTheTimeOfTheFirstAnswer(t *testing.T) {
+	defer func(wait time.Duration) { posixLockUnsettledWait = wait }(posixLockUnsettledWait)
+	posixLockUnsettledWait = 50 * time.Millisecond
+	fake, a, _ := openLockTestFile(t)
+	fake.before = func(*filer_pb.PosixLockRequest) (*filer_pb.PosixLockResponse, error) {
+		time.Sleep(posixLockUnsettledWait)
+		return &filer_pb.PosixLockResponse{}, nil
+	}
+	wantStatus(t, "lock", a.flock(f_WRLCK, 7), fuse.EAGAIN)
+	if asked := fake.asked(); len(asked) != 1 {
+		t.Errorf("asked %d times, want once", len(asked))
+	}
+}
+
 // A filer may grant a lock whose answer the mount never gets. The program is told
 // of an error, and nobody holds the lock: it is given up with the file.
 func TestLockGrantedWithoutAnAnswerIsGivenUp(t *testing.T) {
