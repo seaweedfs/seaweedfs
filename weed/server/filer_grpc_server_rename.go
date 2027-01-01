@@ -564,6 +564,11 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 			if err := fs.checkObjectUnlocked(ctx, oldParent.Child(req.OldName), true); err != nil {
 				return false, err
 			}
+			if err := fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName)); errors.Is(err, ErrWormEnforced) {
+				return false, errWriteOnce
+			} else if err != nil {
+				return false, err
+			}
 			// what is at the target is replaced: a file, or an empty directory
 			if err := fs.checkObjectUnlocked(ctx, newParent.Child(req.NewName), false); err != nil {
 				return false, err
@@ -701,6 +706,12 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 		}
 		if err := fs.checkScopeWorm(ctx, string(newParent.Child(req.NewName))); err != nil {
 			return false, err
+		}
+		// For every caller: mounts rename with this, and they keep write-once files.
+		if err := fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName)); errors.Is(err, ErrWormEnforced) {
+			return false, status.Errorf(codes.PermissionDenied, "%s: %v", newParent.Child(req.NewName), err)
+		} else if err != nil {
+			return true, err
 		}
 		if oldEntry.IsDirectory() {
 			if err := fs.checkRenameTarget(newParent.Child(req.NewName), true); err != nil {

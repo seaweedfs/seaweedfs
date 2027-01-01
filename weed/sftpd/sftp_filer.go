@@ -1193,7 +1193,15 @@ func (fs *SftpServer) deleteEntry(p string, recursive bool) error {
 	}
 	dir, name := util.FullPath(p).DirAndName()
 	return fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-		r, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: dir, Name: name, IsDeleteData: true, IsRecursive: recursive, ExpectedExtended: s3_objectlock.ObjectLockState(entry)})
+		r, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: dir, Name: name, IsDeleteData: true, IsRecursive: recursive, ExpectedExtended: s3_objectlock.ObjectLockState(entry), RefuseObjectLocked: true})
+		if status.Code(err) == codes.FailedPrecondition {
+			// protected since it was looked up
+			if entry, lookupErr := fs.getEntry(p); lookupErr == nil {
+				if denied := fs.checkEntryProtected(p, entry); denied != nil {
+					return denied
+				}
+			}
+		}
 		if err != nil {
 			return err
 		}

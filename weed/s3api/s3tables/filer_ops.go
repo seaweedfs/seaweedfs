@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -39,6 +40,8 @@ var (
 	// it — updated it, or renamed it away — before the create could back it
 	// out. Whatever the create staged for that record may still be in use.
 	ErrPublishedRecordChanged = fmt.Errorf("published record changed before the create could back it out: %w", ErrConcurrentUpdate)
+	// errHoldsWriteOnce is ErrObjectLocked for a file kept by a WORM rule.
+	errHoldsWriteOnce = fmt.Errorf("%w, or write-once files", ErrObjectLocked)
 )
 
 // extendedAttributeUpdateAttempts bounds the read-modify-write retry loop in
@@ -631,7 +634,10 @@ func RemoveUnlocked(ctx context.Context, client filer_pb.SeaweedFilerClient, pat
 		return fmt.Errorf("delete %s: %w", path, coded)
 	}
 	if status.Code(err) == codes.FailedPrecondition {
-		// the filer has one code for both
+		if status.Convert(err).Message() == constants.ErrMsgHoldsWriteOnce {
+			return errHoldsWriteOnce
+		}
+		// the filer has one code for these
 		resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 		if errors.Is(lookupErr, filer_pb.ErrNotFound) {
 			return nil
@@ -742,6 +748,9 @@ func (h *S3TablesHandler) deleteDirectoryIfMatches(ctx context.Context, client f
 		return fmt.Errorf("delete %s: %w", path, coded)
 	}
 	if status.Code(err) == codes.FailedPrecondition {
+		if status.Convert(err).Message() == constants.ErrMsgHoldsWriteOnce {
+			return errHoldsWriteOnce
+		}
 		// the filer has one code for a changed entry and for a lock
 		if lockErr := CheckNoObjectLock(ctx, client, path, nil); errors.Is(lockErr, ErrObjectLocked) {
 			return lockErr
