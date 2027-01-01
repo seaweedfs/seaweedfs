@@ -224,7 +224,7 @@ func (c *STSSessionClaims) clone() *STSSessionClaims {
 	copied.Policies = slices.Clone(c.Policies)
 	copied.RequestContext, _ = policy.CloneValue(c.RequestContext).(map[string]interface{})
 	copied.issuedContext, _ = policy.CloneValue(c.issuedContext).(map[string]interface{})
-	for _, date := range []**jwt.NumericDate{&copied.ExpiresAt, &copied.NotBefore, &copied.IssuedAt} {
+	for _, date := range []**jwt.NumericDate{&copied.ExpiresAt, &copied.NotBefore, &copied.IssuedAt, &copied.KeyExpiresAt} {
 		if *date != nil {
 			*date = &jwt.NumericDate{Time: (*date).Time}
 		}
