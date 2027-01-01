@@ -1043,6 +1043,8 @@ message FilerConf {
         // how many copies of the bucket, besides its owner filer, have a change
         // before it is answered; unset inherits from the enclosing path rule
         optional uint32 filer_copies = 17;
+        // read_only was set with fs.configure: bucket quotas do not clear it
+        bool read_only_locked = 18;
     }
     repeated PathConf locations = 2;
 }
