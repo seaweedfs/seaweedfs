@@ -1457,13 +1457,8 @@ func changeError(refused *IamError, err error) *IamError {
 // credential manager, which propagates the user. What else the user has stays as it is stored by
 // now. Without policies it takes those that are stored by then, which another server may change too.
 func (iama *IamApiServer) persistIdentity(ctx context.Context, cm *credential.CredentialManager, userName string, policies *Policies) error {
-	return cm.ChangeUser(ctx, userName, func(stored *iam_pb.Identity) error {
-		actions, err := computeAggregatedActionsForUser(iama, userName, policies)
-		if err != nil {
-			return err
-		}
-		stored.Actions = actions
-		return nil
+	return cm.ChangeUserActions(ctx, userName, func(*iam_pb.Identity) ([]string, error) {
+		return computeAggregatedActionsForUser(iama, userName, policies)
 	})
 }
 
