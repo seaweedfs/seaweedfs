@@ -19,11 +19,35 @@ type IAMTag struct {
 	Value string `xml:"Value"`
 }
 
+// IAMTags is the Tags element of what can have tags. Without any, AWS leaves the element
+// out, which omitempty does not do for a path such as Tags>member.
+type IAMTags []*IAMTag
+
+type iamTagList struct {
+	Member []*IAMTag `xml:"member"`
+}
+
+func (tags IAMTags) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	if len(tags) == 0 {
+		return nil
+	}
+	return e.EncodeElement(iamTagList{tags}, start)
+}
+
+func (tags *IAMTags) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	var list iamTagList
+	if err := d.DecodeElement(&list, &start); err != nil {
+		return err
+	}
+	*tags = list.Member
+	return nil
+}
+
 // IAMUser is the User element of CreateUser and GetUser. The actions that list
 // users return them without their tags, as AWS does.
 type IAMUser struct {
 	iam.User
-	Tags []*IAMTag `xml:"Tags>member,omitempty"`
+	Tags IAMTags `xml:"Tags"`
 }
 
 // OpenIDConnectProviderListEntry is one element of ListOpenIDConnectProviders.
@@ -565,15 +589,15 @@ type ListUserTagsResponse struct {
 // IAMRole is the Role element returned by the role actions. ListRoles returns the
 // roles without their tags, as AWS does.
 type IAMRole struct {
-	Path                     string    `xml:"Path"`
-	RoleName                 string    `xml:"RoleName"`
-	RoleId                   string    `xml:"RoleId"`
-	Arn                      string    `xml:"Arn"`
-	CreateDate               string    `xml:"CreateDate,omitempty"`
-	AssumeRolePolicyDocument string    `xml:"AssumeRolePolicyDocument,omitempty"`
-	Description              string    `xml:"Description,omitempty"`
-	MaxSessionDuration       int64     `xml:"MaxSessionDuration,omitempty"`
-	Tags                     []*IAMTag `xml:"Tags>member,omitempty"`
+	Path                     string  `xml:"Path"`
+	RoleName                 string  `xml:"RoleName"`
+	RoleId                   string  `xml:"RoleId"`
+	Arn                      string  `xml:"Arn"`
+	CreateDate               string  `xml:"CreateDate,omitempty"`
+	AssumeRolePolicyDocument string  `xml:"AssumeRolePolicyDocument,omitempty"`
+	Description              string  `xml:"Description,omitempty"`
+	MaxSessionDuration       int64   `xml:"MaxSessionDuration,omitempty"`
+	Tags                     IAMTags `xml:"Tags"`
 }
 
 // IAMAttachedPolicy is one element of ListAttachedRolePolicies.
