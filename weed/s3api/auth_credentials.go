@@ -187,6 +187,9 @@ type Identity struct {
 	// The user of a session that has a user instead of a role, and the access key it was requested with.
 	sessionUser *Identity
 	sessionKey  string
+
+	// The user that a table catalog handed this session out to.
+	vendedTo *Identity
 }
 
 const principalTagPrefix = "aws:PrincipalTag/"
@@ -3432,12 +3435,29 @@ func (iam *IdentityAccessManagement) explicitDenyByApplicablePolicies(r *http.Re
 	if identity == nil {
 		return s3err.ErrNone
 	}
+	if errCode := iam.explicitDenyForVendedTo(r, identity, action, bucket, object); errCode != s3err.ErrNone {
+		return errCode
+	}
 	if iam.evaluateAttachedIAMPolicies(r, identity, action, bucket, object) == attachedIAMPolicyDeny {
 		return s3err.ErrAccessDenied
 	}
 	s3Action, resourceArn := resolveS3AuthTarget(action, bucket, object, r)
 	principal := buildPrincipalARN(identity, r)
 	return iam.explicitDenyByIAM(r, identity, principal, s3Action, resourceArn, isBucketListingRequest(r, action))
+}
+
+// explicitDenyForVendedTo answers whether the user that a table catalog handed
+// this session out to has a policy that denies the action. What the user only
+// has no Allow for, it gets from the catalog. Bucket policies are left to the
+// session's own principal: they often keep all but the catalog's role away.
+func (iam *IdentityAccessManagement) explicitDenyForVendedTo(r *http.Request, identity *Identity, action Action, bucket, object string) s3err.ErrorCode {
+	if identity.vendedTo == nil {
+		return s3err.ErrNone
+	}
+	// The token of the request is that of the session, not one of the user.
+	r = r.Clone(s3_constants.IgnoreSessionTokenInContext(r.Context()))
+	scrubInternalHeaders(r)
+	return iam.explicitDenyByApplicablePolicies(r, identity.vendedTo, action, bucket, object)
 }
 
 // authorizationRoute is the mechanism that decides a request/identity pair's
@@ -3544,6 +3564,9 @@ func (iam *IdentityAccessManagement) VerifyActionPermission(r *http.Request, ide
 	}
 	if !identity.allowsPermissionBoundary(r, action, bucket, object) {
 		return s3err.ErrAccessDenied
+	}
+	if errCode := iam.explicitDenyForVendedTo(r, identity, action, bucket, object); errCode != s3err.ErrNone {
+		return errCode
 	}
 
 	switch iam.authorizationRoute(r, identity) {
