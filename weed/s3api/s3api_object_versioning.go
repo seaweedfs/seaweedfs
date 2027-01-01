@@ -2995,14 +2995,16 @@ func (s3a *S3ApiServer) rmVersionsDir(ctx context.Context, bucket, object string
 	}
 }
 
-// rmFolderNotModified removes the empty folder name in dir on a filer without
-// transactions, which keeps it, without an error, when it was modified in a later
-// second than read.
-func (s3a *S3ApiServer) rmFolderNotModified(ctx context.Context, dir, name string, read *filer_pb.Entry) error {
+// rmNotModified removes the file or empty folder name in dir on a filer without
+// transactions, which keeps it, without an error, when it was modified later than
+// read. A filer that knows no nanoseconds goes by the second.
+func (s3a *S3ApiServer) rmNotModified(ctx context.Context, dir, name string, read *filer_pb.Entry) error {
+	mtime := time.Unix(read.GetAttributes().GetMtime(), int64(read.GetAttributes().GetMtimeNs()))
 	return retryFilerOp(ctx, "rm "+dir+"/"+name, func() error {
 		return s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 			resp, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{
 				Directory: dir, Name: name, IsDeleteData: true, IfNotModifiedAfter: read.GetAttributes().GetMtime(),
+				IfNotModifiedAfterNs: mtime.UnixNano(),
 			})
 			if err != nil {
 				return err
@@ -3091,7 +3093,7 @@ func (s3a *S3ApiServer) removeVersionsDirAsRead(ctx context.Context, owner pb.Se
 			return err
 		})
 		if errors.Is(err, errNoObjectTransaction) {
-			return s3a.rmFolderNotModified(ctx, dir, name, read)
+			return s3a.rmNotModified(ctx, dir, name, read)
 		}
 	}
 	if err == nil && ownerRefusedNonEmpty(resp) {

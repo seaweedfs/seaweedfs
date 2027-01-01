@@ -158,6 +158,22 @@ func TestSuspendedDeleteStepsKeepALaterPut(t *testing.T) {
 	require.False(t, requireNullOrDeleted(t, s3a, "after the PUT"))
 }
 
+// Nor is one that lands just before the null version goes, in the same second.
+func TestSuspendedDeleteStepsKeepAPutJustBefore(t *testing.T) {
+	s3a, _, f := suspendedDeleteServer(t)
+	s3a.objectWriteLockClient = nil
+	f.txnNoApply, f.txnErr = true, status.Error(codes.Unimplemented, "unknown method")
+	f.entries["/buckets/b/k"].Attributes.Mtime, f.entries["/buckets/b/k"].Attributes.MtimeNs = 100, 5
+	f.beforeDelete = func() {
+		suspendedPutDone(f.entries, 2)
+		f.entries["/buckets/b/k"].Attributes.Mtime, f.entries["/buckets/b/k"].Attributes.MtimeNs = 100, 6
+	}
+	require.Equal(t, s3err.ErrNone, deleteSuspendedK(s3a))
+	f.beforeDelete = nil
+	require.False(t, requireNullOrDeleted(t, s3a, "after the PUT"))
+	require.Contains(t, f.entries, "/buckets/b/k")
+}
+
 // A read that began before another write of the key answers with what is there
 // before or after it, not with the version that the null version displaced.
 func TestReadOfASuspendedKeyBetweenItsWrites(t *testing.T) {

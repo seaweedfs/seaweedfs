@@ -422,7 +422,12 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		}
 		// The null version goes after its marker, which a PUT since then has retired.
 		if current, err := s3a.getEntry(s3a.bucketDir(bucket), normalizedObject); err == nil && proto.Equal(nullEntry, current) {
-			err = s3a.deleteSpecificObjectVersion(r.Context(), bucket, object, "null", false)
+			if current.IsDirectory {
+				err = s3a.deleteSpecificObjectVersion(r.Context(), bucket, object, "null", false)
+			} else {
+				dir, name := util.NewFullPath(s3a.bucketDir(bucket), normalizedObject).DirAndName()
+				err = s3a.rmNotModified(r.Context(), dir, name, current)
+			}
 			if err != nil {
 				glog.Errorf("deleteVersionedObject: failed to delete null version for %s/%s: %v", bucket, object, err)
 				return result, s3err.ErrInternalError
