@@ -294,14 +294,16 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 
 	var cred *Credential
 
-	// 2. Resolve the credential. A configured access key wins over a session
-	// token: credential vendors like Unity Catalog emit a token with static
+	// 2. Resolve the credential. An access key id is the session's when its token says
+	// so, also if a configured key has the same id. Any other token is ignored for a
+	// configured key: credential vendors like Unity Catalog emit one with static
 	// credentials too, and it adds nothing the signature does not prove.
-	// STS-issued access keys are never registered in the static map, so they
-	// still land on session-token validation.
 	sessionToken := extractSessionToken(r)
 	var found bool
-	identity, cred, found = iam.lookupByAccessKey(authInfo.AccessKey)
+	identity, cred, found, errCode = iam.lookupSessionOrStoredKey(r, sessionToken, authInfo.AccessKey)
+	if errCode != s3err.ErrNone {
+		return nil, nil, "", nil, errCode
+	}
 	switch {
 	case found:
 		// Check service account expiration
@@ -314,11 +316,7 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 			*r = *r.WithContext(s3_constants.IgnoreSessionTokenInContext(r.Context()))
 		}
 	case sessionToken != "":
-		// Validate STS session token
-		identity, cred, errCode = iam.validateSTSSessionToken(r, sessionToken, authInfo.AccessKey)
-		if errCode != s3err.ErrNone {
-			return nil, nil, "", nil, errCode
-		}
+		// The session's.
 	default:
 		// Log detailed error information for InvalidAccessKeyId (avoid slice allocation for performance)
 		iam.m.RLock()
@@ -507,6 +505,21 @@ func replaceSignedHostHeader(headers http.Header, host string) bool {
 		}
 	}
 	return replaced
+}
+
+// lookupSessionOrStoredKey finds the credential of accessKey: the temporary one that
+// sessionToken carries, or else the configured one, for which stored is true. Without
+// either, the error is that of the token, or none if there is no token.
+func (iam *IdentityAccessManagement) lookupSessionOrStoredKey(r *http.Request, sessionToken, accessKey string) (identity *Identity, cred *Credential, stored bool, errCode s3err.ErrorCode) {
+	if sessionToken != "" {
+		if identity, cred, errCode = iam.validateSTSSessionToken(r, sessionToken, accessKey); errCode == s3err.ErrNone {
+			return identity, cred, false, s3err.ErrNone
+		}
+	}
+	if identity, cred, stored = iam.lookupByAccessKey(accessKey); stored {
+		errCode = s3err.ErrNone
+	}
+	return identity, cred, stored, errCode
 }
 
 // validateSTSSessionToken validates an STS session token and extracts temporary credentials
