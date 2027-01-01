@@ -4604,7 +4604,7 @@ impl Volume {
     /// matches the stored copy and there is nothing to append.
     fn prepare_write(
         &self,
-        io: &VolumeIo,
+        io: &mut VolumeIo,
         n: &mut Needle,
         check_cookie: bool,
         pending: Option<&PendingWrite>,
@@ -4625,8 +4625,11 @@ impl Volume {
             n.checksum = crate::storage::needle::crc::CRC::new(&n.data);
         }
 
-        let indexed = match io.nm.as_ref() {
-            Some(nm) => self.lookup(nm, n.id),
+        let indexed = match io.nm.as_mut() {
+            Some(nm) => {
+                nm.retry_use_memory()?;
+                self.lookup(nm, n.id)
+            }
             None => Ok(None),
         };
         // The comparison the write made before the locks, if it still
@@ -5313,7 +5316,8 @@ impl Volume {
         io: &mut VolumeIo,
         n: &mut Needle,
     ) -> Result<Option<(u64, Size)>, VolumeError> {
-        let (found, size, _stored_offset) = if let Some(nm) = &io.nm {
+        let (found, size, _stored_offset) = if let Some(nm) = &mut io.nm {
+            nm.retry_use_memory()?;
             // Propagate: acknowledging the delete as a no-op because the index
             // could not be read would drop the tombstone on the floor while the
             // caller believes the needle is gone.
@@ -6278,6 +6282,7 @@ impl Volume {
         let _guard = self.data_file_access_control.write_lock();
         let mut io = self.io.write().unwrap();
         if let Some(ref mut nm) = io.nm {
+            nm.retry_use_memory()?;
             nm.put(key, offset, size).map_err(VolumeError::Io)?;
         }
         self.maybe_checkpoint_index(&mut io, false);
@@ -7354,8 +7359,11 @@ impl Volume {
 
         // Dedup check: if the same needle already exists with matching content, skip the write.
         // Matches Go's WriteNeedleBlob which reads existing needle and compares cookie+checksum+data.
-        let found = match &io.nm {
-            Some(nm) => self.lookup(nm, needle_id)?,
+        let found = match &mut io.nm {
+            Some(nm) => {
+                nm.retry_use_memory()?;
+                self.lookup(nm, needle_id)?
+            }
             None => None,
         };
         if repair {
@@ -11888,11 +11896,11 @@ mod tests {
     }
 
     /// An .idx writer on a disk that takes `room` more rows and half of the
-    /// next one.
+    /// next one. The next `failed_trims` trims fail.
     struct FullDiskIdxWriter {
         file: File,
         room: usize,
-        fail_truncates: bool,
+        failed_trims: usize,
     }
 
     impl Write for FullDiskIdxWriter {
@@ -11922,7 +11930,8 @@ mod tests {
         }
 
         fn truncate_to(&mut self, len: u64) -> io::Result<()> {
-            if self.fail_truncates {
+            if self.failed_trims > 0 {
+                self.failed_trims -= 1;
                 return Err(io::Error::other("injected trim failure"));
             }
             self.file.set_len(len)
@@ -11931,10 +11940,10 @@ mod tests {
 
     /// Lets the disk of the index take `room` more rows.
     fn set_index_room(v: &Volume, room: usize) {
-        set_index_disk(v, room, false);
+        set_index_disk(v, room, 0);
     }
 
-    fn set_index_disk(v: &Volume, room: usize, fail_truncates: bool) {
+    fn set_index_disk(v: &Volume, room: usize, failed_trims: usize) {
         let file = OpenOptions::new()
             .write(true)
             .open(v.file_name(".idx"))
@@ -11946,7 +11955,7 @@ mod tests {
             Box::new(FullDiskIdxWriter {
                 file,
                 room,
-                fail_truncates,
+                failed_trims,
             }),
             idx_len,
         );
@@ -12172,6 +12181,93 @@ mod tests {
         assert_index(&v, true, &["one", "two"]);
     }
 
+    fn write_or_delete(v: &Volume, write: bool) -> Result<(), VolumeError> {
+        if write {
+            v.write_needle(&mut batch_needle(3, 7, b"three"), true, false)
+                .map(|_| ())
+        } else {
+            v.delete_needle(&mut batch_needle(1, 7, b""), false)
+                .map(|_| ())
+        }
+    }
+
+    /// The row of the write without room stays in the .idx while trims fail. Nothing lands
+    /// behind it, and the volume goes on once it is gone.
+    #[test]
+    fn test_redb_index_without_room_and_failed_trims() {
+        for failed_trims in 1..=3 {
+            for write in [true, false] {
+                let tmp = TempDir::new().unwrap();
+                let dir = tmp.path().to_str().unwrap();
+                let disk = RedbDisk::new();
+                let v = redb_volume(dir).unwrap();
+                write_all(&v, &[(1, b"one"), (2, b"two")]);
+                let idx_len = v.index_file_size();
+                set_index_disk(&v, 9, failed_trims);
+                disk.fail(io::ErrorKind::StorageFull);
+
+                // Each of these tries a trim, the first one two.
+                for _ in 1..failed_trims {
+                    let r = v.write_needle(&mut batch_needle(3, 7, b"lost"), true, false);
+                    assert!(r.is_err() && !is_disk_full_error(&r));
+                    assert_contents(&v, &["one", "two", ""], "with a torn row");
+                    let on_disk = fs::metadata(v.file_name(".idx")).unwrap().len();
+                    assert_eq!(on_disk, idx_len + NEEDLE_MAP_ENTRY_SIZE as u64);
+                }
+                write_or_delete(&v, write).unwrap();
+                let want = if write {
+                    ["one", "two", "three"]
+                } else {
+                    ["", "two", ""]
+                };
+                assert_index(&v, true, &want);
+                drop(v);
+                disk.fail(None);
+                assert_index(&redb_volume(dir).unwrap(), false, &want);
+            }
+        }
+    }
+
+    /// A move to memory that failed comes again with the next write or delete.
+    #[test]
+    fn test_redb_index_without_room_moves_to_memory_later() {
+        for checkpoint in [true, false] {
+            for write in [true, false] {
+                let tmp = TempDir::new().unwrap();
+                let dir = tmp.path().to_str().unwrap();
+                let disk = RedbDisk::new();
+                let v = redb_volume(dir).unwrap();
+                write_all(&v, &[(1, b"one"), (2, b"two")]);
+                let (idx, hidden) = (v.file_name(".idx"), v.file_name(".hidden"));
+                fs::rename(&idx, &hidden).unwrap();
+                disk.fail(io::ErrorKind::StorageFull);
+                if checkpoint {
+                    let mut io = v.io.write().unwrap();
+                    io.nm.as_mut().unwrap().checkpoint(true).unwrap_err();
+                } else {
+                    v.write_needle(&mut batch_needle(3, 7, b"lost"), true, false)
+                        .unwrap_err();
+                }
+                let size = dat_len(&v);
+                write_or_delete(&v, write).unwrap_err();
+                assert_eq!(dat_len(&v), size);
+                assert!(!v.is_read_only());
+
+                fs::rename(&hidden, &idx).unwrap();
+                write_or_delete(&v, write).unwrap();
+                let want = if write {
+                    ["one", "two", "three"]
+                } else {
+                    ["", "two", ""]
+                };
+                assert_index(&v, true, &want);
+                drop(v);
+                disk.fail(None);
+                assert_index(&redb_volume(dir).unwrap(), false, &want);
+            }
+        }
+    }
+
     /// Any other failure of the database is one of the volume.
     #[test]
     fn test_redb_index_on_a_broken_disk() {
@@ -12312,7 +12408,7 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let v = make_test_volume(tmp.path().to_str().unwrap());
-        set_index_disk(&v, 0, true);
+        set_index_disk(&v, 0, usize::MAX);
         let written = v.write_needle(&mut batch_needle(1, 7, b"one"), true, true);
         assert!(written.is_err() && !is_disk_full_error(&written));
         assert!(v.is_no_write_or_delete());

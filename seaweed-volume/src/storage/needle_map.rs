@@ -607,6 +607,8 @@ pub struct RedbNeedleMap {
     idx_torn: bool,
     /// Puts/deletes since the last durable checkpoint.
     writes_since_checkpoint: u32,
+    /// What redb found no room for, if the map could not move to memory then.
+    without_room: Option<String>,
 }
 
 /// redb found no room for a write, and refuses everything until it is opened again. The
@@ -758,6 +760,7 @@ impl RedbNeedleMap {
             idx_file_offset: 0,
             idx_torn: false,
             writes_since_checkpoint: 0,
+            without_room: None,
         })
     }
 
@@ -981,6 +984,7 @@ impl RedbNeedleMap {
             idx_file_offset: 0,
             idx_torn: false,
             writes_since_checkpoint: 0,
+            without_room: None,
         };
 
         let stored_idx_size = nm
@@ -1446,16 +1450,17 @@ impl RedbNeedleMap {
             })
     }
 
-    /// Load the .idx, which has every row, into a map that takes over its writer, and
-    /// remove the database.
+    /// Load the .idx up to `idx_file_offset` into a map that takes over its writer, and
+    /// what is still to be trimmed, and remove the database.
     fn move_to_memory(&mut self) -> io::Result<CompactNeedleMap> {
         let idx_path = self.idx_path()?;
-        if self.idx_torn || self.idx_file.is_none() {
+        let rows = std::fs::File::open(&idx_path)?.take(self.idx_file_offset);
+        let mut nm = CompactNeedleMap::load_from_idx(&mut io::BufReader::new(rows), self.version)?;
+        if self.idx_file.is_none() || nm.idx_file_offset != self.idx_file_offset {
             return Err(io::Error::other(format!("{idx_path} may lack rows")));
         }
-        let mut reader = io::BufReader::new(std::fs::File::open(&idx_path)?);
-        let mut nm = CompactNeedleMap::load_from_idx(&mut reader, self.version)?;
         nm.idx_file = self.idx_file.take();
+        nm.idx_torn = self.idx_torn;
         self.db = None;
         if let Err(e) = std::fs::remove_file(&self.rdb_path) {
             tracing::warn!("remove {}: {}", self.rdb_path, e);
@@ -1642,9 +1647,10 @@ impl NeedleMap {
         if !is_redb_without_room(&e) {
             return Err(e);
         }
-        let in_memory = nm
-            .move_to_memory()
-            .map_err(|load_err| io::Error::other(format!("{e}; load to memory: {load_err}")))?;
+        let in_memory = nm.move_to_memory().map_err(|load_err| {
+            nm.without_room = Some(e.to_string());
+            io::Error::other(format!("{e}; load to memory: {load_err}"))
+        })?;
         tracing::warn!(
             "{} has no room, its index is kept in memory until the volume is loaded again: {}",
             nm.rdb_path,
@@ -1652,6 +1658,21 @@ impl NeedleMap {
         );
         *self = NeedleMap::InMemory(in_memory);
         Ok(())
+    }
+
+    /// Move to memory if that failed when redb found no room. redb refuses lookups since
+    /// then, too, so a write calls this before its first one.
+    pub fn retry_use_memory(&mut self) -> io::Result<()> {
+        match self {
+            NeedleMap::Redb(RedbNeedleMap {
+                without_room: Some(message),
+                ..
+            }) => {
+                let e = io::Error::other(NoRoomForRedb(message.clone()));
+                self.use_memory(e)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Insert or update an entry.
