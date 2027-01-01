@@ -50,3 +50,27 @@ func TestErrorResponseXMLUsesTopLevelRequestId(t *testing.T) {
 	assert.Less(t, errorIndex, requestIDIndex,
 		"RequestId should appear after Error at the root level")
 }
+
+// A user or a role without tags has no Tags element, as in AWS.
+func TestTagsElement(t *testing.T) {
+	for _, tags := range []IAMTags{nil, {}, {{Key: "team", Value: "a b"}, {Key: "env"}}} {
+		for _, element := range []any{IAMUser{Tags: tags}, IAMRole{Tags: tags}} {
+			text, err := xml.Marshal(element)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(string(text), "<Tags>"); got != (len(tags) > 0) {
+				t.Errorf("%d tags: %s", len(tags), text)
+			}
+			var read struct {
+				Tags IAMTags `xml:"Tags"`
+			}
+			if err := xml.Unmarshal(text, &read); err != nil {
+				t.Fatal(err)
+			}
+			if len(read.Tags) != len(tags) || len(tags) > 0 && (*read.Tags[0] != *tags[0] || *read.Tags[1] != *tags[1]) {
+				t.Errorf("read back %v from %s", read.Tags, text)
+			}
+		}
+	}
+}
