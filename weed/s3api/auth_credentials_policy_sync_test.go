@@ -21,7 +21,7 @@ func newTestIAMManager(t *testing.T) *integration.IAMManager {
 	return newTestIAMManagerWithPolicyStore(t, "memory")
 }
 
-// newTestIAMManagerWithPolicyStore has no filer: a filer policy store finds nothing.
+// newTestIAMManagerWithPolicyStore has a filer without policies, for a filer policy store.
 func newTestIAMManagerWithPolicyStore(t *testing.T, storeType string) *integration.IAMManager {
 	t.Helper()
 	mgr := integration.NewIAMManager()
@@ -35,7 +35,8 @@ func newTestIAMManagerWithPolicyStore(t *testing.T, storeType string) *integrati
 		},
 		Policy: &policy.PolicyEngineConfig{DefaultEffect: "Allow", StoreType: storeType},
 		Roles:  &integration.RoleStoreConfig{StoreType: "memory"},
-	}, func() string { return "" }))
+	}, func() string { return "filer:8888" }))
+	mgr.SetFilerClient(&policyFiler{})
 	return mgr
 }
 

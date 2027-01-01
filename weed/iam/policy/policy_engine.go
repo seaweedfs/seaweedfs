@@ -631,8 +631,13 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 	runtime := e.runtimePolicies.Load()
 	for _, policyName := range policyNames {
 		policy, err := e.lookupPolicy(ctx, runtime, filerAddress, policyName)
+		if policyName == "" || errors.Is(err, errPolicyNotFound) {
+			glog.V(3).Infof("skipping policy %q: it does not exist", policyName)
+			continue
+		}
 		if err != nil {
-			continue // Skip policies that can't be loaded
+			// It can be the one that denies.
+			return nil, fmt.Errorf("%w: %s: %w", ErrPolicyNotLoaded, policyName, err)
 		}
 		evaluate(policyName, policy)
 	}

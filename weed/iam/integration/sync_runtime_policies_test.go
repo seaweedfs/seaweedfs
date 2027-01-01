@@ -3,6 +3,7 @@ package integration
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
@@ -14,6 +15,15 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// roleStoreFiler reaches the filer of a role store.
+type roleStoreFiler struct{ *FilerRoleStore }
+
+func (f roleStoreFiler) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	return f.withFilerClient(f.filerAddressProvider(), fn)
+}
+func (f roleStoreFiler) AdjustedUrl(*filer_pb.Location) string { return "" }
+func (f roleStoreFiler) GetDataCenter() string                 { return "" }
+
 // The policies the S3 server holds are evaluated next to those in the filer, which
 // does not get them.
 func TestSyncRuntimePoliciesWithFilerPolicyStore(t *testing.T) {
@@ -23,16 +33,13 @@ func TestSyncRuntimePoliciesWithFilerPolicyStore(t *testing.T) {
 	)
 	ctx := context.Background()
 	roles, filer := newTestFilerRoleStore(t)
-	// The policy store has no dial option of its own and uses the connection this opens.
-	_, err := roles.GetRole(ctx, "", "none")
-	require.ErrorIs(t, err, ErrRoleNotFound)
-
 	m := NewIAMManager()
 	require.NoError(t, m.Initialize(&IAMConfig{
 		STS:    &sts.STSConfig{Issuer: "test", SigningKey: []byte("test-signing-key-32-characters!!")},
 		Policy: &policy.PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "filer"},
 		Roles:  &RoleStoreConfig{StoreType: "memory"},
 	}, roles.filerAddressProvider))
+	m.SetFilerClient(roleStoreFiler{roles})
 
 	sync := func(contents map[string]string) {
 		t.Helper()
@@ -50,7 +57,9 @@ func TestSyncRuntimePoliciesWithFilerPolicyStore(t *testing.T) {
 			Resource:    "arn:aws:s3:::" + bucket + "/key",
 			PolicyNames: names,
 		})
-		require.NoError(t, err)
+		if !errors.Is(err, policy.ErrPolicyNotLoaded) {
+			require.NoError(t, err)
+		}
 		require.Equal(t, want, allowed, step)
 	}
 

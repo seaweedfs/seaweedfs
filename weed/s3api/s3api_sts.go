@@ -535,7 +535,15 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 				fmt.Errorf("user %s is not authorized to assume role %s", identity.Name, roleArn))
 			return
 		}
-		if !identity.allowsPermissionBoundary(r, Action(sts.ActionAssumeRole), "", "") || h.iam.isActionExplicitlyDeniedByIAM(r, identity, callerArn, sts.ActionAssumeRole, roleArn) {
+		errCode := s3err.ErrAccessDenied
+		if identity.allowsPermissionBoundary(r, Action(sts.ActionAssumeRole), "", "") {
+			errCode = h.iam.explicitDenyByIAM(r, identity, callerArn, sts.ActionAssumeRole, roleArn)
+		}
+		if errCode == s3err.ErrInternalError {
+			h.writeSTSErrorResponse(w, r, STSErrInternalError, fmt.Errorf("the policies of user %s cannot be loaded", identity.Name))
+			return
+		}
+		if errCode != s3err.ErrNone {
 			glog.V(2).Infof("AssumeRole: identity policy denies %s assuming %s", identity.Name, roleArn)
 			h.writeSTSErrorResponse(w, r, STSErrAccessDenied,
 				fmt.Errorf("user %s is not authorized to assume role %s", identity.Name, roleArn))

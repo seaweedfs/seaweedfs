@@ -21,7 +21,12 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// errPolicyNotFound is the error of GetPolicy for a policy that does not exist. Any
+// other error tells nothing about the policy.
 var errPolicyNotFound = errors.New("policy not found")
+
+// ErrPolicyNotLoaded is the error of an evaluation that could not read one of its policies.
+var ErrPolicyNotLoaded = errors.New("policy cannot be loaded")
 
 // MemoryPolicyStore implements PolicyStore using in-memory storage
 type MemoryPolicyStore struct {
@@ -260,8 +265,11 @@ func (s *FilerPolicyStore) GetPolicy(ctx context.Context, filerAddress string, n
 		return nil, fmt.Errorf("policy name cannot be empty")
 	}
 
+	found := false
 	var policyData []byte
 	err := s.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
+		ctx, cancel := iamutil.DetachedLookup(ctx)
+		defer cancel()
 		for _, fileName := range s.getPolicyLookupFileNames(name) {
 			// The filer resolves "..", so the name could leave basePath.
 			if !util.JoinPath(s.basePath, fileName).IsUnder(util.JoinPath(s.basePath)) {
@@ -273,27 +281,25 @@ func (s *FilerPolicyStore) GetPolicy(ctx context.Context, filerAddress string, n
 			}
 
 			glog.V(3).Infof("Looking up policy %s as %s", name, fileName)
-			response, err := client.LookupDirectoryEntry(ctx, request)
-			if err != nil {
-				if isNotFoundPolicyStoreError(err) {
-					continue
-				}
-				return fmt.Errorf("policy lookup failed: %v", err)
-			}
-
-			if response.Entry == nil {
+			response, err := filer_pb.LookupEntry(ctx, client, request)
+			if errors.Is(err, filer_pb.ErrNotFound) {
 				continue
 			}
+			if err != nil {
+				return fmt.Errorf("policy lookup failed: %w", err)
+			}
 
-			policyData = response.Entry.Content
+			found, policyData = true, response.Entry.Content
 			return nil
 		}
-
-		return errPolicyNotFound
+		return nil
 	})
 
 	if err != nil {
 		return nil, err
+	}
+	if !found {
+		return nil, errPolicyNotFound
 	}
 
 	// Deserialize policy from JSON
