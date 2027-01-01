@@ -2130,6 +2130,7 @@ func TestMaybeLazyFetchFromRemote_BackslashName(t *testing.T) {
 			"/a/file.bin":   {RemoteMtime: 1700000000, RemoteSize: 1234},
 			"/a\\kept.bin":  {RemoteMtime: 1700000000, RemoteSize: 5678},
 			"/a\\sub/f.bin": {RemoteMtime: 1700000000, RemoteSize: 9},
+			"/a/sub/g.bin":  {RemoteMtime: 1700000000, RemoteSize: 10},
 		}}}
 	}
 	f, store := newPathStatFiler(t, "stub_lazy_backslash", newClient())
@@ -2146,10 +2147,18 @@ func TestMaybeLazyFetchFromRemote_BackslashName(t *testing.T) {
 	}
 	assert.Nil(t, store.getEntry(other))
 
+	// the mounted folder can have a backslash in its own name
+	f.RemoteStorage.mapDirectoryToRemoteStorage("/buckets/folder", &remote_pb.RemoteStorageLocation{Name: "mystore", Bucket: "mybucket", Path: "/a\\sub"})
+	entry, err := f.FindEntry(context.Background(), "/buckets/folder/f.bin")
+	require.NoError(t, err)
+	assert.Equal(t, uint64(9), entry.FileSize)
+	_, err = f.FindEntry(context.Background(), "/buckets/folder/g.bin")
+	require.ErrorIs(t, err, filer_pb.ErrNotFound, "the object is in another folder")
+
 	unlisted := newClient()
 	unlisted.listErr = errors.New("access denied")
 	f, store = newPathStatFiler(t, "stub_lazy_backslash_unlisted", unlisted)
-	_, err := f.FindEntry(context.Background(), "/buckets/mybucket/a\\kept.bin")
+	_, err = f.FindEntry(context.Background(), "/buckets/mybucket/a\\kept.bin")
 	require.ErrorIs(t, err, filer_pb.ErrNotFound, "the name of the object is unknown")
 	_, err = f.FindEntry(context.Background(), "/buckets/mybucket/a/file.bin")
 	require.NoError(t, err, "a name without a backslash needs no listing")
