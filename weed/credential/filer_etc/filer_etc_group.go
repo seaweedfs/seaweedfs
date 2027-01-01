@@ -72,13 +72,20 @@ func (store *FilerEtcStore) loadGroupsFromMultiFile(ctx context.Context, s3cfg *
 	})
 }
 
-func (store *FilerEtcStore) saveGroup(ctx context.Context, group *iam_pb.Group) error {
+func (store *FilerEtcStore) saveGroup(ctx context.Context, group *iam_pb.Group, onlyNew bool) error {
 	if group == nil {
 		return fmt.Errorf("group is nil")
 	}
 	group.Name = strings.TrimSpace(group.Name)
 	if group.Name == "" {
 		return fmt.Errorf("group name is required")
+	}
+	if onlyNew {
+		err := store.createIfAbsent(ctx, IamGroupsDirectory, group.Name, group)
+		if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+			return credential.ErrGroupAlreadyExists
+		}
+		return err
 	}
 	return store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		data, err := json.MarshalIndent(group, "", "  ")
@@ -118,15 +125,7 @@ func (store *FilerEtcStore) CreateGroup(ctx context.Context, group *iam_pb.Group
 	if group == nil || group.Name == "" {
 		return fmt.Errorf("group name is required")
 	}
-	existing, err := store.GetGroup(ctx, group.Name)
-	if err != nil {
-		if !errors.Is(err, credential.ErrGroupNotFound) {
-			return err
-		}
-	} else if existing != nil {
-		return credential.ErrGroupAlreadyExists
-	}
-	return store.saveGroup(ctx, group)
+	return store.saveGroup(ctx, group, true)
 }
 
 func (store *FilerEtcStore) GetGroup(ctx context.Context, groupName string) (*iam_pb.Group, error) {
@@ -185,5 +184,5 @@ func (store *FilerEtcStore) UpdateGroup(ctx context.Context, group *iam_pb.Group
 	if _, err := store.GetGroup(ctx, group.Name); err != nil {
 		return err
 	}
-	return store.saveGroup(ctx, group)
+	return store.saveGroup(ctx, group, false)
 }
