@@ -71,6 +71,7 @@ func TestRemoteUnmountKeepsTheRemote(t *testing.T) {
 		{name: "another mount is added meanwhile", mounts: map[string]string{"/buckets/a": "a"}, meanwhile: map[string]string{"/buckets/a": "a", "/buckets/b": "b"}, left: []string{"/buckets/b"}, purged: true},
 		{name: "mounted elsewhere meanwhile", mounts: map[string]string{"/buckets/a": "a"}, meanwhile: map[string]string{"/buckets/a": "other"}, left: []string{"/buckets/a"}, refused: true},
 		{name: "another mount inside", mounts: map[string]string{"/buckets/a": "a", "/buckets/a/sub": "sub"}, left: []string{"/buckets/a", "/buckets/a/sub"}, refused: true},
+		{name: "another mount is made inside meanwhile", mounts: map[string]string{"/buckets/a": "a"}, meanwhile: map[string]string{"/buckets/a": "a", "/buckets/a/sub": "sub"}, left: []string{"/buckets/a", "/buckets/a/sub"}, refused: true},
 		{name: "another mount beside", mounts: map[string]string{"/buckets/a": "a", "/buckets/ab": "ab"}, left: []string{"/buckets/ab"}, purged: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

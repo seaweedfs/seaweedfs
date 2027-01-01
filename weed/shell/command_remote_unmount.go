@@ -10,6 +10,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -65,21 +66,23 @@ func (c *commandRemoteUnmount) Do(args []string, commandEnv *CommandEnv, writer 
 	if !found {
 		return fmt.Errorf("directory %s is not mounted", *dir)
 	}
-	for other := range mappings.Mappings {
-		if strings.HasPrefix(other, strings.TrimSuffix(*dir, "/")+"/") && other != *dir {
-			return fmt.Errorf("%s is mounted inside %s, unmount it first", other, *dir)
-		}
-	}
 
 	// delete the mount mapping first: what is read while the data below is
 	// purged would come back from the remote
 	fmt.Fprintf(writer, "deleting mount for %s ...\n", *dir)
-	unmounted, err := filer.DeleteMountMapping(commandEnv, *dir, location)
-	if err != nil {
+	if err = filer.UpdateMountMappings(commandEnv, func(mounts map[string]*remote_pb.RemoteStorageLocation) error {
+		if !filer.IsSameRemoteLocation(mounts[*dir], location) {
+			return fmt.Errorf("the mount of %s has changed meanwhile, nothing is unmounted", *dir)
+		}
+		for other := range mounts {
+			if strings.HasPrefix(other, strings.TrimSuffix(*dir, "/")+"/") && other != *dir {
+				return fmt.Errorf("%s is mounted inside %s, unmount it first", other, *dir)
+			}
+		}
+		delete(mounts, *dir)
+		return nil
+	}); err != nil {
 		return fmt.Errorf("delete mount mapping: %w", err)
-	}
-	if !unmounted {
-		return fmt.Errorf("the mount of %s has changed meanwhile, nothing is unmounted", *dir)
 	}
 
 	// purge mounted data
