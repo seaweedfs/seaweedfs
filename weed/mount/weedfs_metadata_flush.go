@@ -122,7 +122,8 @@ func (wfs *WFS) forEachOpenHandle(dirtyOnly bool, fn func(fh *FileHandle)) {
 var errFilerAppends = errors.New("the filer is to append the records")
 
 // flushFileMetadata is the periodic flush of fh. Records that the filer is to append
-// go the way of an fsync. If they are given up, the next close or fsync reports it.
+// go the way of an fsync, and so does a handle that has to read first what became of its
+// last append. If records are given up, the next close or fsync reports it.
 func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	err := wfs.publishFileMetadata(fh)
 	if !errors.Is(err, errFilerAppends) {
@@ -181,6 +182,10 @@ func (wfs *WFS) publishOnce(fh *FileHandle, raced bool) error {
 
 	if fh.GetEntry() == nil {
 		return nil
+	}
+	if fh.appendUnsettled {
+		// The entry lacks a record that the file may have: published, it would take it away.
+		return errFilerAppends
 	}
 	if fh.linkRefresh != nil {
 		defer fh.lookAgain()

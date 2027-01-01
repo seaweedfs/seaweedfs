@@ -1198,6 +1198,39 @@ func TestPeriodicFlushAfterJoiningAFile(t *testing.T) {
 	}
 }
 
+// A periodic flush stores a record, and its answer is lost. The fsync after it finds the record
+// stored, and cannot look at the file. The next periodic flush leaves the record there.
+func TestPeriodicFlushOfAnAppendThatIsNotSettled(t *testing.T) {
+	quickFlushRetries(t)
+	const first, own, more = "first\n", "a line\n", "and another\n"
+	s := newSharedFile(t)
+	s.put(t, 0, first, 0, true)
+	p := s.mount(t).mustOpen()
+	p.writes(own)
+	if err := p.handle().dirtyPages.FlushData(); err != nil {
+		t.Fatal(err)
+	}
+	s.hook = func(call string, through bool) error {
+		if call == "create" && through || call == "lookup" && s.count("append") > 0 {
+			return status.Error(codes.DataLoss, "the answer is lost")
+		}
+		return nil
+	}
+	if err := p.flushFileMetadata(p.handle()); err == nil {
+		t.Fatal("the periodic flush is a success without an answer")
+	}
+	p.mustStore(first + own)
+	if code := p.fsync(); code != fuse.EIO || !p.handle().appendUnsettled {
+		t.Fatalf("fsync = %v, unsettled %v", code, p.handle().appendUnsettled)
+	}
+	s.hook = nil
+	p.flushesPeriodically()
+	p.mustStore(first + own)
+	p.writes(more)
+	p.mustFsync()
+	p.wants(first + own + more)
+}
+
 // A periodic flush leaves in memory what fills no chunk yet, unless it has to compare it.
 func TestPeriodicFlushWithBytesInMemory(t *testing.T) {
 	const first, start = "first\n", len("first\n")

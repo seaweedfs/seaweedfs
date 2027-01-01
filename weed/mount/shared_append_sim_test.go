@@ -337,10 +337,11 @@ type logged struct{ program, start, n int }
 
 // Programs on several mounts log to one file. Whatever happens, each line is there once, if at
 // all, and it is there if a flush after it was a success. Those that a program writes from one
-// start of it on are in their order.
+// start of it on are in their order, but for those that it was told are given up: their
+// append can still be on its way, and comes after the next ones.
 func TestLogSim(t *testing.T) {
 	eachSim(t, 12, func(s *appendSim, seed int) {
-		flushed := map[logged]bool{}
+		flushed, lost := map[logged]bool{}, map[logged]bool{}
 		stored := func() string {
 			if !s.exists() {
 				return ""
@@ -357,10 +358,17 @@ func TestLogSim(t *testing.T) {
 					s.fails("nobody has written the line of %d bytes %.40q", len(text), text)
 				}
 				from := logged{program: line.program, start: line.start}
-				if line.n <= last[from] {
+				if found[line] {
+					s.fails("the line %+v is there twice", line)
+				}
+				found[line] = true
+				if lost[line] {
+					continue
+				}
+				if line.n < last[from] {
 					s.fails("the line %+v comes after the line %d", line, last[from])
 				}
-				last[from], found[line] = line.n, true
+				last[from] = line.n
 			}
 			for line := range flushed {
 				if !found[line] {
@@ -381,8 +389,11 @@ func TestLogSim(t *testing.T) {
 		}
 		settles := func(p *simProgram, code fuse.Status) {
 			for ; p.unflushed > 0; p.unflushed-- {
-				if code == fuse.OK { // else they may be there
-					flushed[logged{p.id, p.start, p.next - p.unflushed + 1}] = true
+				line := logged{p.id, p.start, p.next - p.unflushed + 1}
+				if code == fuse.OK {
+					flushed[line] = true
+				} else { // it may be there
+					lost[line] = true
 				}
 			}
 		}
