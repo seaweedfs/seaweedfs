@@ -152,6 +152,50 @@ type PolicyManager interface {
 	GetPolicy(ctx context.Context, name string) (*policy_engine.PolicyDocument, error)
 }
 
+// ErrPolicyDetailsNotKept answers for a store that is no PolicyDetailsStore.
+var ErrPolicyDetailsNotKept = errors.New("the credential store does not keep the description and the tags of policies")
+
+// getPolicyDetails returns the details of a policy, none if the store does not keep them.
+func getPolicyDetails(ctx context.Context, store CredentialStore, name string) (PolicyDetails, error) {
+	if store, ok := store.(PolicyDetailsStore); ok {
+		return store.GetPolicyDetails(ctx, name)
+	}
+	document, err := store.GetPolicy(ctx, name)
+	if err == nil && document == nil {
+		err = ErrPolicyNotFound
+	}
+	return PolicyDetails{}, err
+}
+
+func changePolicyDetails(ctx context.Context, store CredentialStore, name string, change func(details *PolicyDetails) error) error {
+	if store, ok := store.(PolicyDetailsStore); ok {
+		return store.ChangePolicyDetails(ctx, name, change)
+	}
+	if _, err := getPolicyDetails(ctx, store, name); err != nil {
+		return err
+	}
+	return ErrPolicyDetailsNotKept
+}
+
+// PolicyDetails is what a managed policy has besides its document.
+type PolicyDetails struct {
+	Description string            `json:"description,omitempty"`
+	Tags        []*iam_pb.UserTag `json:"tags,omitempty"`
+}
+
+// PolicyDetailsStore is an optional interface for credential stores that keep the details of
+// managed policies. A policy keeps them when its document is replaced, and they go with it when
+// it is deleted.
+type PolicyDetailsStore interface {
+	// CreatePolicyWithDetails stores a policy together with its details.
+	CreatePolicyWithDetails(ctx context.Context, name string, document policy_engine.PolicyDocument, details PolicyDetails) error
+	// GetPolicyDetails answers ErrPolicyNotFound if there is no such policy.
+	GetPolicyDetails(ctx context.Context, name string) (PolicyDetails, error)
+	// ChangePolicyDetails saves what change makes of the details of a policy. change runs again
+	// if another server was faster, and must not use the store.
+	ChangePolicyDetails(ctx context.Context, name string, change func(details *PolicyDetails) error) error
+}
+
 // unkeptPolicyError answers for a store that cannot keep an inline policy
 // document. The actions an identity gets from the document stand in for it, and
 // they hold no conditions and no denials, so a document with one must be refused.
