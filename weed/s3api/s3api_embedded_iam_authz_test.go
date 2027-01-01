@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -405,7 +407,7 @@ func testIamActionsMatchWhatTheyName(t *testing.T, account string) {
 		{"user", "UserName", "CreateUser GetUser UpdateUser DeleteUser SetUserStatus TagUser UntagUser ListUserTags " +
 			"CreateAccessKey UpdateAccessKey DeleteAccessKey ListAccessKeys PutUserPolicy GetUserPolicy DeleteUserPolicy ListUserPolicies " +
 			"AttachUserPolicy DetachUserPolicy ListAttachedUserPolicies ListGroupsForUser"},
-		{"user", "ParentUser", "CreateServiceAccount"},
+		{"user", "ParentUser", "CreateServiceAccount ListServiceAccounts"},
 		{"group", "GroupName", "CreateGroup GetGroup UpdateGroup DeleteGroup AddUserToGroup RemoveUserFromGroup " +
 			"PutGroupPolicy GetGroupPolicy DeleteGroupPolicy ListGroupPolicies AttachGroupPolicy DetachGroupPolicy ListAttachedGroupPolicies"},
 		{"role", "RoleName", "CreateRole GetRole DeleteRole UpdateAssumeRolePolicy AttachRolePolicy DetachRolePolicy ListAttachedRolePolicies " +
@@ -428,6 +430,60 @@ func testIamActionsMatchWhatTheyName(t *testing.T, account string) {
 			assert.Equal(t, s3err.ErrNone, authorize("any", "alice"), action)
 		}
 	}
+}
+
+// configStore is a store that loads s3cfg, or fails without one.
+type configStore struct {
+	credential.CredentialStore
+	s3cfg *iam_pb.S3ApiConfiguration
+}
+
+func (s *configStore) LoadConfiguration(context.Context) (*iam_pb.S3ApiConfiguration, error) {
+	if s.s3cfg == nil {
+		return nil, errors.New("not available")
+	}
+	return s.s3cfg, nil
+}
+
+// An action on an access key or a service account is for the user that has it,
+// whatever user the request names besides.
+func TestAuthorizeIamActionMatchesTheOwnerOfAKey(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	s3cfg := &iam_pb.S3ApiConfiguration{}
+	for _, name := range []string{"alice", "bob"} {
+		s3cfg.Identities = append(s3cfg.Identities, &iam_pb.Identity{Name: name, Credentials: []*iam_pb.Credential{{AccessKey: "key-" + name}}})
+		// the id keeps the name that the parent had when the account was made
+		s3cfg.ServiceAccounts = append(s3cfg.ServiceAccounts, &iam_pb.ServiceAccount{Id: "sa:before:" + name, ParentUser: name,
+			Credential: &iam_pb.Credential{AccessKey: "sa-key-" + name}})
+	}
+	iam.credentialManager = &credential.CredentialManager{Store: &configStore{s3cfg: s3cfg}}
+	require.NoError(t, iam.PutPolicy("only", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"arn:aws:iam:::user/alice"}]}`))
+	require.NoError(t, iam.PutPolicy("not", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"*"},{"Effect":"Deny","Action":"iam:*","Resource":"arn:aws:iam:::user/alice"}]}`))
+	require.NoError(t, iam.PutPolicy("any", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"arn:aws:iam:::*"}]}`))
+
+	for _, c := range []struct{ action, param, prefix string }{
+		{"GetAccessKeyLastUsed", "AccessKeyId", "key-"},
+		{"GetAccessKeyLastUsed", "AccessKeyId", "sa-key-"},
+		{"GetServiceAccount", "ServiceAccountId", "sa:before:"},
+		{"UpdateServiceAccount", "ServiceAccountId", "sa:before:"},
+		{"DeleteServiceAccount", "ServiceAccountId", "sa:before:"},
+	} {
+		authorize := func(policyName, owner, userName string) s3err.ErrorCode {
+			r := iamFormRequest(t, url.Values{"Action": {c.action}, c.param: {c.prefix + owner}, "UserName": {userName}})
+			return iam.AuthorizeIamAction(r, &Identity{Name: "operator", PolicyNames: []string{policyName}}, c.action, iamTargetUserName(c.action, r))
+		}
+		assert.Equal(t, s3err.ErrNone, authorize("only", "alice", "bob"), c.action)
+		assert.Equal(t, s3err.ErrAccessDenied, authorize("only", "bob", "alice"), c.action)
+		assert.Equal(t, s3err.ErrAccessDenied, authorize("not", "alice", "bob"), c.action)
+		assert.Equal(t, s3err.ErrNone, authorize("not", "bob", "alice"), c.action)
+		assert.Equal(t, s3err.ErrNone, authorize("any", "alice", ""), c.action)
+		// one that is not there is left to the action, which answers NoSuchEntity
+		assert.Equal(t, s3err.ErrNone, authorize("not", "nobody", ""), c.action)
+	}
+
+	iam.credentialManager.Store = &configStore{}
+	r := iamFormRequest(t, url.Values{"Action": {"GetServiceAccount"}, "ServiceAccountId": {"sa:before:bob"}})
+	assert.Equal(t, s3err.ErrInternalError, iam.AuthorizeIamAction(r, &Identity{Name: "operator", PolicyNames: []string{"any"}}, "GetServiceAccount", ""))
 }
 
 // The role actions leave out white space around the name, which must not hide the

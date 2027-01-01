@@ -2987,6 +2987,41 @@ func iamActsOnCaller(action string) bool {
 	return iamSelfServiceActions[action] || action == "ListUserPolicies"
 }
 
+// iamActsOnKeyOwner returns true if the action names an access key or a service
+// account, and no user.
+func iamActsOnKeyOwner(action string) bool {
+	switch action {
+	case "GetAccessKeyLastUsed", "GetServiceAccount", "UpdateServiceAccount", "DeleteServiceAccount":
+		return true
+	}
+	return false
+}
+
+// iamKeyOwner returns the user that has the access key or the service account the
+// request names, "" if there is none. The id of a service account does not tell: it
+// keeps the name its parent had.
+func (iam *IdentityAccessManagement) iamKeyOwner(ctx context.Context, action string, form url.Values) (string, error) {
+	if iam.credentialManager == nil {
+		return "", nil
+	}
+	s3cfg, err := iam.credentialManager.LoadConfiguration(ctx)
+	if err != nil {
+		return "", err
+	}
+	if action == "GetAccessKeyLastUsed" {
+		if owner := iamlib.FindAccessKeyOwner(s3cfg, form.Get("AccessKeyId")); owner != nil {
+			return owner.UserName(), nil
+		}
+		return "", nil
+	}
+	for _, sa := range s3cfg.ServiceAccounts {
+		if sa.Id == form.Get("ServiceAccountId") {
+			return sa.ParentUser, nil
+		}
+	}
+	return "", nil
+}
+
 // iamActionResources are the ARNs an action is authorized against, all of them: the
 // user, group, role or policy it names, as in AWS, so that a policy can say which ones a
 // grant or a denial is for (arn:aws:iam:::user/team-parent), and the name a rename
@@ -3002,7 +3037,8 @@ func iamActionResources(action, targetUserName string, form url.Values) []string
 		"CreateAccessKey", "UpdateAccessKey", "DeleteAccessKey", "ListAccessKeys",
 		"PutUserPolicy", "GetUserPolicy", "DeleteUserPolicy", "ListUserPolicies",
 		"AttachUserPolicy", "DetachUserPolicy", "ListAttachedUserPolicies",
-		"ListGroupsForUser", "CreateServiceAccount":
+		"ListGroupsForUser", "CreateServiceAccount", "ListServiceAccounts",
+		"GetAccessKeyLastUsed", "GetServiceAccount", "UpdateServiceAccount", "DeleteServiceAccount":
 		kind, names = "user/", []string{targetUserName}
 		if action == "UpdateUser" {
 			names = append(names, form.Get("NewUserName"))
@@ -3075,11 +3111,12 @@ func withIamRequestTagConditions(r *http.Request, action string) *http.Request {
 }
 
 // iamTargetUserName returns the request's target identity for authorization.
-// Most IAM actions target UserName; CreateServiceAccount targets ParentUser.
+// Most IAM actions target UserName; CreateServiceAccount and ListServiceAccounts
+// target ParentUser.
 // Both IAM dispatch surfaces (AuthIamManagement and UnifiedPostHandler) use
 // this so the authorized target and the acted-on target cannot differ.
 func iamTargetUserName(action string, r *http.Request) string {
-	if action == "CreateServiceAccount" {
+	if action == "CreateServiceAccount" || action == "ListServiceAccounts" {
 		return r.PostForm.Get("ParentUser")
 	}
 	return r.PostForm.Get("UserName")
@@ -3087,7 +3124,8 @@ func iamTargetUserName(action string, r *http.Request) string {
 
 // AuthorizeIamAction authorizes an IAM management action for identity, with
 // targetUserName taken from the request's target parameter (UserName, or
-// ParentUser for CreateServiceAccount).
+// ParentUser for CreateServiceAccount and ListServiceAccounts). An action on an
+// access key or a service account is for the user that has it.
 //
 // IAM management is not part of the S3 data plane, so the grant is checked as
 // iam:<Action>. A coarse S3 action would instead be matched by an ordinary
@@ -3115,6 +3153,14 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 	}
 	if targetUserName == "" && iamActsOnCaller(action) {
 		targetUserName = identity.Name
+	}
+	if iamActsOnKeyOwner(action) {
+		owner, err := iam.iamKeyOwner(r.Context(), action, r.PostForm)
+		if err != nil {
+			glog.Errorf("%s: find the user: %v", action, err)
+			return s3err.ErrInternalError
+		}
+		targetUserName = owner
 	}
 	for _, resource := range iamActionResources(action, targetUserName, r.PostForm) {
 		if errCode := iam.authorizeIamActionOn(r, identity, action, targetUserName, resource); errCode != s3err.ErrNone {
