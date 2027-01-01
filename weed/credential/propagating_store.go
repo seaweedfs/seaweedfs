@@ -278,6 +278,22 @@ func (s *PropagatingCredentialStore) UpdateUser(ctx context.Context, username st
 	return nil
 }
 
+func (s *PropagatingCredentialStore) ChangeUser(ctx context.Context, username string, change func(identity *iam_pb.Identity) error) error {
+	glog.V(4).Infof("IAM: PropagatingCredentialStore.ChangeUser %s", username)
+	var changed *iam_pb.Identity
+	if err := changeUser(ctx, s.CredentialStore, username, func(identity *iam_pb.Identity) error {
+		changed = identity
+		return change(identity)
+	}); err != nil {
+		return err
+	}
+	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
+		_, err := client.PutIdentity(tx, &iam_pb.PutIdentityRequest{Identity: changed})
+		return err
+	})
+	return nil
+}
+
 func (s *PropagatingCredentialStore) DeleteUser(ctx context.Context, username string) error {
 	glog.V(4).Infof("IAM: PropagatingCredentialStore.DeleteUser %s", username)
 	if err := s.CredentialStore.DeleteUser(ctx, username); err != nil {
@@ -600,6 +616,22 @@ func (s *PropagatingCredentialStore) UpdateGroup(ctx context.Context, group *iam
 	}
 	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
 		_, err := client.PutGroup(tx, &iam_pb.PutGroupRequest{Group: group})
+		return err
+	})
+	return nil
+}
+
+func (s *PropagatingCredentialStore) ChangeGroup(ctx context.Context, groupName string, change func(group *iam_pb.Group) error) error {
+	glog.V(4).Infof("IAM: PropagatingCredentialStore.ChangeGroup %s", groupName)
+	var changed *iam_pb.Group
+	if err := changeGroup(ctx, s.CredentialStore, groupName, func(group *iam_pb.Group) error {
+		changed = group
+		return change(group)
+	}); err != nil {
+		return err
+	}
+	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
+		_, err := client.PutGroup(tx, &iam_pb.PutGroupRequest{Group: changed})
 		return err
 	})
 	return nil
