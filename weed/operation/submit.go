@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 
@@ -250,9 +251,11 @@ func (fi *FilePart) Upload(maxMB int, masterFn GetMasterFn, usePublicUrl bool, j
 			retSize += count
 		}
 		// the JWT of the assignment does not cover a manifest
-		if manifestJwt := LookupJwt(context.Background(), masterFn(context.Background()), grpcDialOption, fi.Fid, true); manifestJwt != "" {
+		lookupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if manifestJwt := LookupJwt(lookupCtx, masterFn(lookupCtx), grpcDialOption, fi.Fid, true); manifestJwt != "" {
 			jwt = manifestJwt
 		}
+		cancel()
 		err = uploadChunkedFileManifest(fileUrl, &cm, jwt)
 		if err != nil {
 			// delete all uploaded chunks
