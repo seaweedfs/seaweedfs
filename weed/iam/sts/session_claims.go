@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -187,6 +188,16 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 		Subject:     c.Subject,
 		Credentials: credentials,
 	}
+}
+
+// clone returns a copy whose lists and maps the caller may change.
+func (c *STSSessionClaims) clone() *STSSessionClaims {
+	copied := *c
+	copied.Audience = slices.Clone(c.Audience)
+	copied.Policies = slices.Clone(c.Policies)
+	copied.RequestContext = maps.Clone(c.RequestContext)
+	copied.issuedContext = maps.Clone(c.issuedContext)
+	return &copied
 }
 
 // IsValid checks if the session claims are valid (not expired, etc.)

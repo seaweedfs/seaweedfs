@@ -1755,20 +1755,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	// in between.
 	var sessionRole *RoleDefinition
 	if request.SessionToken != "" {
-		// Parse unverified to check issuer
-		parsed, _, err := new(jwt.Parser).ParseUnverified(request.SessionToken, jwt.MapClaims{})
-		isInternal := false
-		if err == nil {
-			if claims, ok := parsed.Claims.(jwt.MapClaims); ok {
-				if issuer, ok := claims["iss"].(string); ok && m.stsService != nil && m.stsService.Config != nil {
-					if issuer == m.stsService.Config.Issuer {
-						isInternal = true
-					}
-				}
-			}
-		}
-
-		if isInternal || !isOIDCToken(request.SessionToken) {
+		if m.stsService.IsIssuer(request.SessionToken) || !isOIDCToken(request.SessionToken) {
 			var err error
 			sessionInfo, err = m.stsService.ValidateSessionToken(ctx, request.SessionToken)
 			if err != nil {
@@ -1952,14 +1939,11 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 
 	// If there's a session policy, it must also allow the action
 	if sessionInfo != nil && sessionInfo.SessionPolicy != "" {
-		var sessionPolicy policy.PolicyDocument
-		if err := json.Unmarshal([]byte(sessionInfo.SessionPolicy), &sessionPolicy); err != nil {
-			return false, fmt.Errorf("invalid session policy JSON: %w", err)
+		sessionPolicy, err := sts.ParseSessionPolicy(sessionInfo.SessionPolicy)
+		if err != nil {
+			return false, err
 		}
-		if err := policy.ValidatePolicyDocument(&sessionPolicy); err != nil {
-			return false, fmt.Errorf("invalid session policy document: %w", err)
-		}
-		sessionResult, err := m.policyEngine.EvaluatePolicyDocument(ctx, evalCtx, "session-policy", &sessionPolicy, policy.EffectDeny)
+		sessionResult, err := m.policyEngine.EvaluatePolicyDocument(ctx, evalCtx, "session-policy", sessionPolicy, policy.EffectDeny)
 		if err != nil {
 			return false, fmt.Errorf("session policy evaluation failed: %w", err)
 		}
@@ -2130,11 +2114,11 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 
 	// The session's inline policy must allow the action.
 	if sessionInfo != nil && sessionInfo.SessionPolicy != "" {
-		var sessionPolicy policy.PolicyDocument
-		if err := json.Unmarshal([]byte(sessionInfo.SessionPolicy), &sessionPolicy); err != nil {
-			return false, fmt.Errorf("invalid session policy JSON: %w", err)
+		sessionPolicy, err := sts.ParseSessionPolicy(sessionInfo.SessionPolicy)
+		if err != nil {
+			return false, err
 		}
-		result, err := m.policyEngine.EvaluatePolicyDocument(ctx, evalCtx, "session-policy", &sessionPolicy, policy.EffectDeny)
+		result, err := m.policyEngine.EvaluatePolicyDocument(ctx, evalCtx, "session-policy", sessionPolicy, policy.EffectDeny)
 		if err != nil {
 			return false, fmt.Errorf("session policy evaluation failed: %w", err)
 		}
