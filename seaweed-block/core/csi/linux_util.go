@@ -89,6 +89,14 @@ func (r *realISCSIUtil) Discovery(ctx context.Context, portal string) error {
 	if err != nil {
 		return fmt.Errorf("iscsiadm discovery: %s: %w", string(out), err)
 	}
+	// A node that boots logs in to every "automatic" target it has a record of.
+	// The pod of this volume may run on another node by then. Set here, so that
+	// no stage that fails before its login leaves such a record.
+	cmd = r.iscsiadm(ctx, "-m", "node", "-p", portal, "--op=update", "-n", "node.startup", "-v", "manual")
+	out, err = cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("iscsiadm set node.startup: %s: %w", string(out), err)
+	}
 	return nil
 }
 
@@ -112,15 +120,8 @@ func (r *realISCSIUtil) ConfigureCHAP(ctx context.Context, iqn, portal string, a
 }
 
 func (r *realISCSIUtil) Login(ctx context.Context, iqn, portal string) error {
-	// A node that boots logs in to every "automatic" target it has a record of.
-	// The pod of this volume may run on another node by then.
-	cmd := r.iscsiadm(ctx, "-m", "node", "-T", iqn, "-p", portal, "--op=update", "-n", "node.startup", "-v", "manual")
+	cmd := r.iscsiadm(ctx, "-m", "node", "-T", iqn, "-p", portal, "--login")
 	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("iscsiadm set node.startup: %s: %w", string(out), err)
-	}
-	cmd = r.iscsiadm(ctx, "-m", "node", "-T", iqn, "-p", portal, "--login")
-	out, err = cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("iscsiadm login: %s: %w", string(out), err)
 	}

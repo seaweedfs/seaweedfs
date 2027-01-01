@@ -17,15 +17,17 @@ func TestANodeThatBootsLogsInToNoVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
-	if err := (&realISCSIUtil{}).Login(context.Background(), "iqn.2026-05.example.v3:v1", "192.0.2.1:3260"); err != nil {
+	// An empty proc, so that the stub runs also where the test sees a node's processes.
+	if err := (&realISCSIUtil{procRoot: t.TempDir()}).Discovery(context.Background(), "192.0.2.1:3260"); err != nil {
 		t.Fatal(err)
 	}
 	ran, err := os.ReadFile(calls)
 	if err != nil {
 		t.Fatal(err)
 	}
-	const target = "-m node -T iqn.2026-05.example.v3:v1 -p 192.0.2.1:3260 "
-	if want := target + "--op=update -n node.startup -v manual\n" + target + "--login\n"; string(ran) != want {
+	const want = "-m discovery -t sendtargets -p 192.0.2.1:3260\n" +
+		"-m node -p 192.0.2.1:3260 --op=update -n node.startup -v manual\n"
+	if string(ran) != want {
 		t.Fatalf("iscsiadm ran as %q, want %q", ran, want)
 	}
 }
