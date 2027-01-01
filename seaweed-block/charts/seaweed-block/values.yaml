@@ -30,8 +30,9 @@ appNamespace: default
 blockmaster:
   replicas: 1
   nodeSelector: {}
-  # Of blockmaster's own pod. The pods of the volumes tolerate every taint: each
-  # can run only on the node that has its data.
+  # Of blockmaster's own pod. The pods of the volumes tolerate every taint, since
+  # each can run only on the node that has its data, unless priorityClassName is
+  # not a system class: then no NoSchedule taint but that of memory pressure.
   tolerations: []
   # Of blockmaster's pod and of the pods of new volumes: a node that is short of
   # memory or disk keeps them. A cluster may allow this class in kube-system

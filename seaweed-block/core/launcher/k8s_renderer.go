@@ -179,9 +179,8 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 							VolumeMounts:    volumeMounts,
 							SecurityContext: securityContext,
 						}},
-						Volumes: volumes,
-						// The node with the data is the only one that it can run on.
-						Tolerations:       []toleration{{Operator: "Exists"}},
+						Volumes:           volumes,
+						Tolerations:       replicaTolerations(cfg.PriorityClassName),
 						PriorityClassName: cfg.PriorityClassName,
 					},
 				},
@@ -195,6 +194,20 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 		out = append(out, RenderedManifest{Name: name, YAML: raw})
 	}
 	return out, nil
+}
+
+// replicaTolerations is for a pod that can run only on the node with its data.
+// On a node that is short of disk, kubelet refuses a pod that is not critical
+// to the system. If such a pod tolerated that taint, its ReplicaSet would make
+// another one at once, many times a second, until the disk has space again.
+func replicaTolerations(priorityClass string) []toleration {
+	if priorityClass == "system-node-critical" || priorityClass == "system-cluster-critical" {
+		return []toleration{{Operator: "Exists"}}
+	}
+	return []toleration{
+		{Operator: "Exists", Effect: "NoExecute"},
+		{Key: "node.kubernetes.io/memory-pressure", Operator: "Exists", Effect: "NoSchedule"},
+	}
 }
 
 const masterTLSMountPath = "/etc/sw-block/master-tls"
@@ -576,7 +589,9 @@ type podSpec struct {
 }
 
 type toleration struct {
+	Key      string `yaml:"key,omitempty"`
 	Operator string `yaml:"operator"`
+	Effect   string `yaml:"effect,omitempty"`
 }
 
 type container struct {
