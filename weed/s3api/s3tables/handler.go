@@ -617,11 +617,22 @@ func (h *S3TablesHandler) readRequestBody(r *http.Request, v interface{}) error 
 
 // Response writing helpers
 
+// writeRecordError answers the error of marshalRecord.
+func (h *S3TablesHandler) writeRecordError(w http.ResponseWriter, err error, message string) {
+	if errors.Is(err, ErrRecordTooLarge) {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+		return
+	}
+	h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, message)
+}
+
 func (h *S3TablesHandler) writeJSON(w http.ResponseWriter, status int, data interface{}) {
 	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 	w.WriteHeader(status)
 	if data != nil {
-		if err := json.NewEncoder(w).Encode(data); err != nil {
+		encoder := json.NewEncoder(w)
+		encoder.SetEscapeHTML(false) // as records are stored
+		if err := encoder.Encode(data); err != nil {
 			glog.Errorf("S3Tables: failed to encode response: %v", err)
 		}
 	}

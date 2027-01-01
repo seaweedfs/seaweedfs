@@ -1,6 +1,7 @@
 package s3tables
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -235,6 +236,9 @@ func validateMetadataLocationShape(metadataLocation, bucketName string) (string,
 	if metadataLocation == "" {
 		return "", nil
 	}
+	if len(metadataLocation) > maxMetadataLocationLength {
+		return "", fmt.Errorf("metadata location is longer than %d characters", maxMetadataLocationLength)
+	}
 	bucket, tablePath, err := parseS3Location(metadataLocation)
 	if err != nil {
 		return "", err
@@ -390,6 +394,53 @@ type tableMetadataInternal struct {
 	// WarehouseLocation is where a table or view created without a location keeps
 	// its files. Records written before it existed keep them under their path.
 	WarehouseLocation string `json:"warehouseLocation,omitempty"`
+}
+
+// maxMetadataLocationLength is the limit of the S3 Tables API.
+const maxMetadataLocationLength = 2048
+
+// maxRecordSize bounds the stored record of a table or view: a request of the
+// largest size, and room for the fields the catalog adds.
+const maxRecordSize = MaxRequestBodySize + 1<<20
+
+// ErrRecordTooLarge is a table or view record over maxRecordSize that was not
+// written.
+var ErrRecordTooLarge = fmt.Errorf("the metadata takes more than %d bytes in the catalog", maxRecordSize)
+
+// marshalRecord encodes a table or view record that replaces stored. Characters
+// of HTML are not escaped, which takes six bytes for each. A record that is over
+// the limit already can change as long as its metadata does not grow.
+func marshalRecord(record *tableMetadataInternal, stored []byte) ([]byte, error) {
+	data, err := marshalUnescaped(record)
+	if err != nil || len(data) <= maxRecordSize {
+		return data, err
+	}
+	var current tableMetadataInternal
+	if json.Unmarshal(stored, &current) != nil {
+		return nil, ErrRecordTooLarge
+	}
+	before, err := marshalUnescaped(current.Metadata)
+	if err != nil {
+		return nil, err
+	}
+	after, err := marshalUnescaped(record.Metadata)
+	if err != nil {
+		return nil, err
+	}
+	if len(after) > len(before) {
+		return nil, ErrRecordTooLarge
+	}
+	return data, nil
+}
+
+func marshalUnescaped(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 // IsTableBucketEntry returns true when the entry is marked as a table bucket.

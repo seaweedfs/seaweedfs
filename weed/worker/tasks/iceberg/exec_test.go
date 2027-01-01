@@ -2957,6 +2957,46 @@ func TestMetadataXattrRefusesReplacedTable(t *testing.T) {
 	}
 }
 
+// The record of a table whose metadata is over the request limit names the
+// metadata file only, as after a commit of the catalog.
+func TestMetadataXattrLeavesOutLargeMetadata(t *testing.T) {
+	const tableUUID = "00000000-0000-0000-0000-000000000001"
+	metadata := func(size int) []byte {
+		data := fmt.Appendf(nil, `{"format-version":2,"table-uuid":%q,"padding":"`, tableUUID)
+		data = append(data, bytes.Repeat([]byte("x"), size-len(data)-2)...)
+		return append(data, `"}`...)
+	}
+	for _, stored := range []string{`{"metadataVersion":1}`, `{"metadataVersion":1,"metadata":{"iceberg":{"schema":{"fields":[{"name":"a","type":"int"}]}},"fullMetadata":{}}}`} {
+		for _, size := range []int{s3tables.MaxRequestBodySize, s3tables.MaxRequestBodySize + 1} {
+			entry := &filer_pb.Entry{Name: "tbl", Extended: map[string][]byte{
+				s3tables.ExtendedKeyMetadata: []byte(stored),
+			}}
+			full := metadata(size)
+			if err := setTableMetadata(entry, 1, "", full, "s3://b/ns/tbl/metadata/v2.metadata.json"); err != nil {
+				t.Fatal(err)
+			}
+			var record struct {
+				Metadata s3tables.TableMetadata `json:"metadata"`
+			}
+			if err := json.Unmarshal(entry.Extended[s3tables.ExtendedKeyMetadata], &record); err != nil {
+				t.Fatal(err)
+			}
+			if size <= s3tables.MaxRequestBodySize {
+				if !bytes.Equal(record.Metadata.FullMetadata, full) {
+					t.Errorf("%d bytes: stored %d bytes", size, len(record.Metadata.FullMetadata))
+				}
+				continue
+			}
+			if len(record.Metadata.FullMetadata) != 0 || record.Metadata.Iceberg == nil || record.Metadata.Iceberg.TableUUID != tableUUID {
+				t.Errorf("%d bytes: stored %d bytes and %+v", size, len(record.Metadata.FullMetadata), record.Metadata.Iceberg)
+			}
+			if strings.Contains(stored, "schema") && len(record.Metadata.Iceberg.Schema.Fields) != 1 {
+				t.Errorf("%d bytes: lost the schema of the record", size)
+			}
+		}
+	}
+}
+
 func cloneEntryForTest(t *testing.T, entry *filer_pb.Entry) *filer_pb.Entry {
 	t.Helper()
 
