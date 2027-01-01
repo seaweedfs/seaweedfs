@@ -7,7 +7,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"path/filepath"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -560,6 +560,11 @@ func (s3a *S3ApiServer) patchBucketEntry(bucket string, m *filer_pb.ObjectMutati
 	})
 }
 
+// maxBucketEntryAttempts is how often updateBucketEntry tries. Each time that it fails
+// another change was stored, so this is about how many of them can come at the same
+// moment. Terraform sends up to ten.
+const maxBucketEntryAttempts = 30
+
 // updateBucketEntry applies change to the bucket's entry and stores it. The write
 // lands only over the entry that change was given, so a bucket setting written
 // since is not lost. After a conflict the entry is read from the owner filer,
@@ -579,10 +584,12 @@ func (s3a *S3ApiServer) updateBucketEntry(ctx context.Context, bucket string, ch
 			}
 			_, err = s3a.conditionalUpdateEntry(ctx, s3a.bucketRoot(bucket), entry, expected)
 		}
-		if status.Code(err) == codes.FailedPrecondition && attempt < 3 {
+		if status.Code(err) == codes.FailedPrecondition && attempt < maxBucketEntryAttempts {
 			if s3a.objectWriteLockClient != nil {
 				owner = s3a.objectWriteLockClient.PrimaryForKey(objectWriteRouteKeyPrefix + s3a.bucketDir(bucket))
 			}
+			// Those that failed together would read and fail together again.
+			time.Sleep(rand.N(time.Duration(attempt) * time.Millisecond))
 			continue
 		}
 		if err != nil && isBucketNotFoundErr(err) {
@@ -780,7 +787,7 @@ func (s3a *S3ApiServer) getCORSConfiguration(bucket string) (*cors.CORSConfigura
 // updateCORSConfiguration updates the CORS configuration for a bucket
 func (s3a *S3ApiServer) updateCORSConfiguration(bucket string, corsConfig *cors.CORSConfiguration) s3err.ErrorCode {
 	// Update using structured API
-	// Note: UpdateBucketCORS -> UpdateBucketMetadata -> setBucketMetadata
+	// Note: UpdateBucketCORS -> UpdateBucketMetadata
 	// already invalidates the cache synchronously after successful update
 	err := s3a.UpdateBucketCORS(bucket, corsConfig)
 	if err != nil {
@@ -797,7 +804,7 @@ func (s3a *S3ApiServer) updateCORSConfiguration(bucket string, corsConfig *cors.
 // removeCORSConfiguration removes the CORS configuration for a bucket
 func (s3a *S3ApiServer) removeCORSConfiguration(bucket string) s3err.ErrorCode {
 	// Update using structured API
-	// Note: ClearBucketCORS -> UpdateBucketMetadata -> setBucketMetadata
+	// Note: ClearBucketCORS -> UpdateBucketMetadata
 	// already invalidates the cache synchronously after successful update
 	err := s3a.ClearBucketCORS(bucket)
 	if err != nil {
@@ -934,16 +941,8 @@ func (s3a *S3ApiServer) getBucketMetadata(bucket string) (*BucketMetadata, error
 
 // loadBucketMetadataFromFiler loads bucket metadata directly from the filer
 func (s3a *S3ApiServer) loadBucketMetadataFromFiler(bucket string) (*BucketMetadata, error) {
-	// Validate bucket name to prevent path traversal attacks
-	if bucket == "" || strings.Contains(bucket, "/") || strings.Contains(bucket, "\\") ||
-		strings.Contains(bucket, "..") || strings.Contains(bucket, "~") {
-		return nil, fmt.Errorf("invalid bucket name: %s", bucket)
-	}
-
-	// Clean the bucket name further to prevent any potential path traversal
-	bucket = filepath.Clean(bucket)
-	if bucket == "." || bucket == ".." {
-		return nil, fmt.Errorf("invalid bucket name: %s", bucket)
+	if err := checkBucketPathName(bucket); err != nil {
+		return nil, err
 	}
 
 	// Get bucket directory entry to access its content
@@ -966,7 +965,11 @@ func (s3a *S3ApiServer) loadBucketMetadataFromFiler(bucket string) (*BucketMetad
 		return nil, fmt.Errorf("bucket directory not found %s", bucket)
 	}
 
-	// If no content, return empty metadata
+	return bucketMetadataOf(bucket, entry)
+}
+
+// bucketMetadataOf returns the metadata that a bucket's entry holds in its content.
+func bucketMetadataOf(bucket string, entry *filer_pb.Entry) (*BucketMetadata, error) {
 	if len(entry.Content) == 0 {
 		return NewBucketMetadata(), nil
 	}
@@ -1004,44 +1007,12 @@ func (metadata *BucketMetadata) marshal() ([]byte, error) {
 	return metadataBytes, nil
 }
 
-// setBucketMetadata stores bucket metadata from a structured object
-func (s3a *S3ApiServer) setBucketMetadata(bucket string, metadata *BucketMetadata) error {
-	// Validate bucket name to prevent path traversal attacks
-	if bucket == "" || strings.Contains(bucket, "/") || strings.Contains(bucket, "\\") ||
-		strings.Contains(bucket, "..") || strings.Contains(bucket, "~") {
+// checkBucketPathName refuses a name that leads out of the directory of the buckets.
+func checkBucketPathName(bucket string) error {
+	if bucket == "" || bucket == "." || strings.ContainsAny(bucket, `/\~`) || strings.Contains(bucket, "..") {
 		return fmt.Errorf("invalid bucket name: %s", bucket)
 	}
-
-	// Clean the bucket name further to prevent any potential path traversal
-	bucket = filepath.Clean(bucket)
-	if bucket == "." || bucket == ".." {
-		return fmt.Errorf("invalid bucket name: %s", bucket)
-	}
-
-	// Default to empty metadata if nil
-	if metadata == nil {
-		metadata = NewBucketMetadata()
-	}
-
-	metadataBytes, err := metadata.marshal()
-	if err != nil {
-		return err
-	}
-
-	// Patch only Entry.content so a concurrent extended-attribute write
-	// (e.g. versioning) is preserved.
-	err = s3a.patchBucketEntry(bucket, &filer_pb.ObjectMutation{
-		SetContent: true,
-		Content:    metadataBytes,
-	})
-
-	// Invalidate cache after successful update
-	if err == nil && s3a.bucketConfigCache != nil {
-		s3a.bucketConfigCache.Remove(bucket)
-		s3a.bucketConfigCache.RemoveNegativeCache(bucket) // Remove from negative cache too
-	}
-
-	return err
+	return nil
 }
 
 // New structured API functions using BucketMetadata
@@ -1051,42 +1022,29 @@ func (s3a *S3ApiServer) GetBucketMetadata(bucket string) (*BucketMetadata, error
 	return s3a.getBucketMetadata(bucket)
 }
 
-// SetBucketMetadata stores complete bucket metadata from a structured object
-func (s3a *S3ApiServer) SetBucketMetadata(bucket string, metadata *BucketMetadata) error {
-	return s3a.setBucketMetadata(bucket, metadata)
-}
-
-// UpdateBucketMetadata updates specific parts of bucket metadata while preserving others
-//
-// DISTRIBUTED SYSTEM DESIGN NOTE:
-// This function implements a read-modify-write pattern with "last write wins" semantics.
-// In the rare case of concurrent updates to different parts of bucket metadata
-// (e.g., simultaneous tag and CORS updates), the last write may overwrite previous changes.
-//
-// This is an acceptable trade-off because:
-//  1. Bucket metadata updates are infrequent in typical S3 usage
-//  2. Traditional locking doesn't work in distributed systems across multiple nodes
-//  3. The complexity of distributed consensus (e.g., Raft) for metadata updates would
-//     be disproportionate to the low frequency of bucket configuration changes
-//  4. Most bucket operations (tags, CORS, encryption) are typically configured once
-//     during setup rather than being frequently modified
-//
-// If stronger consistency is required, consider implementing optimistic concurrency
-// control with version numbers or ETags at the storage layer.
+// UpdateBucketMetadata changes the tags, the CORS or the encryption configuration of a
+// bucket, which are stored together. The write lands only over those that update was
+// given, so what another request changes at the same time is not lost.
 func (s3a *S3ApiServer) UpdateBucketMetadata(bucket string, update func(*BucketMetadata) error) error {
-	// Get current metadata
-	metadata, err := s3a.GetBucketMetadata(bucket)
-	if err != nil {
-		return fmt.Errorf("failed to get current bucket metadata: %w", err)
+	if err := checkBucketPathName(bucket); err != nil {
+		return err
 	}
-
-	// Apply update function
-	if err := update(metadata); err != nil {
-		return fmt.Errorf("failed to apply metadata update: %w", err)
+	err := s3a.updateBucketEntry(context.Background(), bucket, func(entry *filer_pb.Entry) error {
+		metadata, err := bucketMetadataOf(bucket, entry)
+		if err != nil {
+			return fmt.Errorf("failed to get current bucket metadata: %w", err)
+		}
+		if err := update(metadata); err != nil {
+			return fmt.Errorf("failed to apply metadata update: %w", err)
+		}
+		entry.Content, err = metadata.marshal()
+		return err
+	})
+	if s3a.bucketConfigCache != nil {
+		s3a.bucketConfigCache.Remove(bucket)
+		s3a.bucketConfigCache.RemoveNegativeCache(bucket)
 	}
-
-	// Store updated metadata (last write wins)
-	return s3a.SetBucketMetadata(bucket, metadata)
+	return err
 }
 
 // Helper functions for specific metadata operations using structured API

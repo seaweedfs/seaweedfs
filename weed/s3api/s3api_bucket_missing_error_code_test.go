@@ -122,7 +122,7 @@ func TestBucketSubresourceWritesOnFilerFailureMidRequest(t *testing.T) {
 	})
 
 	t.Run("put bucket encryption", func(t *testing.T) {
-		code, body := writeSubresource(t, &fakeLookupFiler{entry: entry, txnErr: filerError},
+		code, body := writeSubresource(t, &fakeLookupFiler{entry: entry, updateErr: filerError},
 			http.MethodPut, bucket, testEncryptionBody,
 			func(s3a *S3ApiServer) http.HandlerFunc { return s3a.PutBucketEncryptionHandler })
 		if code != http.StatusInternalServerError || !strings.Contains(body, "InternalError") {
