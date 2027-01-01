@@ -87,8 +87,8 @@ func TestRecomputeLatestDemotesOnlyChildren(t *testing.T) {
 	server := &FilerServer{filer: newRenameTestFiler(t, store)}
 
 	_, _, err := server.latestVersionedConditionEntry(t.Context(), dir)
-	if !errors.Is(err, errNoLatestVersionPointer) {
-		t.Errorf("latestVersionedConditionEntry: %v, want no pointer", err)
+	if err == nil || errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, errNoLatestVersionPointer) {
+		t.Errorf("latestVersionedConditionEntry: %v, want an error that decides nothing", err)
 	}
 	if _, err := server.applyObjectMutation(t.Context(), &filer_pb.ObjectMutation{
 		Type:      filer_pb.ObjectMutation_RECOMPUTE_LATEST,

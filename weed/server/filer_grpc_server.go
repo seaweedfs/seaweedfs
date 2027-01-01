@@ -1474,6 +1474,9 @@ func (fs *FilerServer) latestVersionedConditionEntry(ctx context.Context, versio
 		if string(versionsEntry.Extended[s3_constants.ExtNullVersionIsLatestKey]) == "true" {
 			return nil, versionsDir, filer_pb.ErrNotFound
 		}
+		if stored := versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]; len(stored) > 0 {
+			return nil, versionsDir, fmt.Errorf("latest-version pointer %q of %s names no file there", stored, versionsDir)
+		}
 		return nil, versionsDir, fmt.Errorf("%s: %w", versionsDir, errNoLatestVersionPointer)
 	}
 	latestPath := util.NewFullPath(string(versionsDir), latestName)

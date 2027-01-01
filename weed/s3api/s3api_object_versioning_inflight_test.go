@@ -528,21 +528,59 @@ func TestLatestPointerNamesFileOfItsFolder(t *testing.T) {
 			entry, err := s3a.getLatestVersionEntryFromDirectoryEntry("b", "k", stored, false)
 			require.NoError(t, err)
 			require.Equal(t, present, string(entry.Extended[s3_constants.ExtVersionIdKey]))
+			if name != "" {
+				latest, err := s3a.isCurrentLatestVersion("b", "k", present)
+				require.NoError(t, err)
+				require.True(t, latest, "lifecycle")
+			}
 
 			entry, err = s3a.getLatestObjectVersion("b", "k")
 			require.NoError(t, err)
 			require.Equal(t, "v_"+present, entry.Name)
 			require.Equal(t, "v_"+present, string(f.entries["/buckets/b/k.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey]), "the pointer is repaired")
 		})
-		t.Run(name+" with a null version", func(t *testing.T) {
-			s3a, f, stored := newServer(t, "")
-			f.entries["/buckets/b/k"] = &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{Mtime: old.Unix()}}
-			entry, err := s3a.getLatestObjectVersion("b", "k")
-			require.NoError(t, err)
-			require.Equal(t, "k", entry.Name)
-			entry, err = s3a.getLatestVersionEntryFromDirectoryEntry("b", "k", stored, false)
-			require.NoError(t, err)
-			require.Equal(t, "k", entry.Name)
-		})
+		for _, tc := range []struct {
+			name      string
+			version   bool
+			nullMtime time.Time
+			want      string
+		}{
+			{"with a null version", false, old, "k"},
+			{"with an older null version", true, old.Add(-time.Hour), "v_" + present},
+			{"with a newer null version", true, old.Add(time.Hour), "k"},
+		} {
+			if name == "" {
+				continue // no pointer at all
+			}
+			t.Run(name+" "+tc.name, func(t *testing.T) {
+				s3a, f, _ := newServer(t, "")
+				if tc.version {
+					f.entries["/buckets/b/k.versions/v_"+present] = versionEntry(present)
+				}
+				f.entries["/buckets/b/k"] = &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{Mtime: tc.nullMtime.Unix()}}
+				// What is cached beside the name does not count either.
+				stored := f.entries["/buckets/b/k.versions"]
+				stored.Extended[s3_constants.ExtLatestVersionIsDeleteMarker] = []byte("true")
+				stored.Extended[s3_constants.ExtLatestVersionSizeKey] = []byte("7")
+				stored.Extended[s3_constants.ExtLatestVersionMtimeKey] = []byte("7")
+				stored.Extended[s3_constants.ExtLatestVersionETagKey] = []byte(`"e"`)
+				stored = proto.Clone(stored).(*filer_pb.Entry)
+				wantId := "null"
+				if tc.want != "k" {
+					wantId = present
+				}
+
+				entry, err := s3a.getLatestVersionEntryFromDirectoryEntry("b", "k", stored, true)
+				require.NoError(t, err)
+				require.Equal(t, wantId, versionIdOrNull(entry), "listing")
+				latest, err := s3a.isCurrentLatestVersion("b", "k", wantId)
+				require.NoError(t, err)
+				require.True(t, latest, "lifecycle")
+				entry, err = s3a.getLatestObjectVersion("b", "k")
+				require.NoError(t, err)
+				require.Equal(t, tc.want, entry.Name, "read")
+				require.True(t, directoryKeyHoldsVersion(&filer_pb.Entry{IsDirectory: true}, stored))
+			})
+		}
 	}
 }

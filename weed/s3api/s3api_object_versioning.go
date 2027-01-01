@@ -2610,6 +2610,21 @@ func hasLatestVersionPointer(versionsEntry *filer_pb.Entry) bool {
 	return len(extended[s3_constants.ExtLatestVersionIdKey]) > 0 && s3_constants.LatestVersionFileName(extended) != ""
 }
 
+// storesLatestVersionFile reports whether a .versions entry stores a latest pointer,
+// be it one that names no file of the folder. Only without any does the null version
+// count as the latest whatever its time.
+func storesLatestVersionFile(versionsEntry *filer_pb.Entry) bool {
+	return len(versionsEntry.GetExtended()[s3_constants.ExtLatestVersionFileNameKey]) > 0
+}
+
+// deleteMarkerIsLatest reports whether a .versions entry records a delete marker as the
+// latest version. What is cached beside a name that is no file of the folder is void.
+func deleteMarkerIsLatest(versionsEntry *filer_pb.Entry) bool {
+	extended := versionsEntry.GetExtended()
+	return string(extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true" &&
+		(!storesLatestVersionFile(versionsEntry) || s3_constants.LatestVersionFileName(extended) != "")
+}
+
 // recoverLatestVersionWithoutPointer handles a .versions directory that exists
 // but has no usable latest-version pointer. An absent pointer is the legitimate
 // signal that a pre-versioning or suspended-versioning "null" object at the
@@ -2622,10 +2637,10 @@ func (s3a *S3ApiServer) recoverLatestVersionWithoutPointer(bucket, normalizedObj
 		return nil, fmt.Errorf("failed to get null version of %s/%s: %w", bucket, normalizedObject, regularErr)
 	}
 	if regularErr == nil && isNullVersionObject(regularEntry, normalizedObject) {
-		if !hasLatestVersionPointer(versionsEntry) || nullVersionIsLatest(versionsEntry) {
+		if !storesLatestVersionFile(versionsEntry) || nullVersionIsLatest(versionsEntry) {
 			return regularEntry, nil
 		}
-		// The pointer names the object of another key, which says nothing about this one.
+		// The pointer names no version of this key, which says nothing about the null object.
 		latest, _, _, _, err := scanLatestVersionEntry(s3a.objectScopedLister(bucket, normalizedObject), s3a.toFilerPath(bucket, normalizedObject+s3_constants.VersionsFolder))
 		if err != nil {
 			return nil, err
@@ -2815,7 +2830,7 @@ func (s3a *S3ApiServer) healStaleLatestVersionPointer(bucket, normalizedObject s
 	if latestEntry == nil {
 		var ownerEntry *filer_pb.Entry
 		if owner != "" && liveErr == nil {
-			ownerEntry, _, liveErr = s3a.latestVersionOnOwner(owner, bucket, normalizedObject, !hasLatestVersionPointer(liveEntry))
+			ownerEntry, _, liveErr = s3a.latestVersionOnOwner(owner, bucket, normalizedObject, !storesLatestVersionFile(liveEntry))
 		}
 		if ownerEntry != nil {
 			versioningHealInfof("abandoned", "bucket=%s key=%s mode=owner_not_empty", bucket, normalizedObject)
@@ -2833,7 +2848,7 @@ func (s3a *S3ApiServer) healStaleLatestVersionPointer(bucket, normalizedObject s
 		// non-recursive rm makes this safe against a concurrent PUT — a new
 		// child fails the rm, and a directory removed just before that PUT's
 		// version file lands is recreated by the create's parent handling.
-		if rmErr := s3a.removeEmptyVersionsDir(context.Background(), owner, bucket, normalizedObject, liveEntry, hasLatestVersionPointer(liveEntry)); rmErr == nil {
+		if rmErr := s3a.removeEmptyVersionsDir(context.Background(), owner, bucket, normalizedObject, liveEntry, storesLatestVersionFile(liveEntry)); rmErr == nil {
 			versioningHealInfof("healed", "bucket=%s key=%s mode=empty_dir_removed", bucket, normalizedObject)
 		} else if errors.Is(rmErr, errVersionsPathUnsettled) {
 			versioningHealInfof("deferred", "bucket=%s key=%s mode=path_unsettled err=%v", bucket, normalizedObject, rmErr)
@@ -2887,7 +2902,7 @@ func (s3a *S3ApiServer) healStaleLatestVersionPointer(bucket, normalizedObject s
 
 	// Asked after the re-fetch, so that a later write fails the precondition.
 	if owner != "" {
-		ownerEntry, ownerFile, ownerErr := s3a.latestVersionOnOwner(owner, bucket, normalizedObject, !hasLatestVersionPointer(liveEntry))
+		ownerEntry, ownerFile, ownerErr := s3a.latestVersionOnOwner(owner, bucket, normalizedObject, !storesLatestVersionFile(liveEntry))
 		if ownerErr != nil {
 			versioningHealInfof("deferred", "bucket=%s key=%s mode=owner_unconfirmed err=%v", bucket, normalizedObject, ownerErr)
 			return latestEntry, nil
@@ -3263,7 +3278,7 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 	}
 
 	// Check if this is a delete marker (should not be shown in regular list)
-	if isDeleteMarker, exists := versionsDirEntry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]; exists && string(isDeleteMarker) == "true" {
+	if deleteMarkerIsLatest(versionsDirEntry) {
 		return nil, ErrDeleteMarker
 	}
 
@@ -3388,6 +3403,12 @@ func nullObjectWins(regular, latest *filer_pb.Entry) bool {
 		return true
 	}
 	return regular.GetAttributes().GetMtime() > latest.GetAttributes().GetMtime()
+}
+
+// NullObjectWins exposes nullObjectWins to callers outside this package that resolve
+// the current version without a pointer.
+func NullObjectWins(regular, latest *filer_pb.Entry) bool {
+	return nullObjectWins(regular, latest)
 }
 
 // nullVersionIsLatest reports the explicit signal a suspended-versioning write
