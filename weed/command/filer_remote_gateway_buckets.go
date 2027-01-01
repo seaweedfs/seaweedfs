@@ -249,7 +249,13 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			return nil
 		}
 		glog.V(0).Infof("delete remote bucket %s", mounted.Bucket)
-		if err := client.DeleteBucket(mounted.Bucket); err != nil {
+		err = client.DeleteBucket(mounted.Bucket)
+		if errors.Is(err, remote_storage.ErrBucketNotEmpty) {
+			// It would be refused again, and hold up the other buckets.
+			glog.Warningf("%s was deleted, remote bucket %s stays: %v", bucketPath, mounted.Bucket, err)
+			return nil
+		}
+		if err != nil {
 			return fmt.Errorf("delete remote bucket %s: %w", mounted.Bucket, err)
 		}
 		return nil

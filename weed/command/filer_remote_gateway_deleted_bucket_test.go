@@ -3,6 +3,7 @@ package command
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -142,6 +143,28 @@ func TestRemoteBucketWithRetainedObjectsStays(t *testing.T) {
 	remote_storage.RemoteStorageClientMakers[tableStorage] = remote
 	require.NoError(t, process(unmountedBucketEvent(t, "gold", gold)))
 	require.Contains(t, remote.objects, "gold")
+}
+
+// versionedRemote lists nothing of a bucket with old versions, and refuses to delete it.
+type versionedRemote struct{ keptBuckets }
+
+func (r versionedRemote) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, error) {
+	return r, nil
+}
+func (r versionedRemote) ListDirectory(context.Context, *remote_pb.RemoteStorageLocation, remote_storage.VisitFunc) error {
+	return nil
+}
+func (r versionedRemote) DeleteBucket(name string) error {
+	return fmt.Errorf("delete bucket %s: %w", name, remote_storage.ErrBucketNotEmpty)
+}
+
+// An event that fails is tried again for ever, and the other buckets wait for it.
+func TestRemoteBucketWithOldVersionsDoesNotHoldUpTheOthers(t *testing.T) {
+	gold := &remote_pb.RemoteStorageLocation{Name: tableStorage, Bucket: "gold", Path: "/", MountedAtNs: 1}
+	option, _, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{"/buckets/gold": gold})
+	remote_storage.RemoteStorageClientMakers[tableStorage] = versionedRemote{}
+	require.NoError(t, process(unmountedBucketEvent(t, "gold", gold)))
+	require.Nil(t, option.mountOf("/buckets/gold"))
 }
 
 // brokenRemote has no client.
