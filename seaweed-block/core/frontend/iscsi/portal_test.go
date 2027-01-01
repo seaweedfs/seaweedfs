@@ -1,10 +1,12 @@
 package iscsi_test
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log"
 	"net"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -166,5 +168,64 @@ func TestPortalAnswersWhileOtherConnectionsSendNothing(t *testing.T) {
 	}
 	if resp := loginAtPortal(t, portal, loginOptions{}); resp.LoginStatusClass() != iscsi.LoginStatusTargetErr {
 		t.Errorf("status class %#x", resp.LoginStatusClass())
+	}
+}
+
+// A login that still waits for its answer stays open, however many others came
+// and had theirs since.
+func TestPortalKeepsALoginThatWaitsWhileOthersHaveTheirAnswer(t *testing.T) {
+	const slow = "iqn.2026-04.example.v3:slow"
+	asked := waits.NewGate(t)
+	portal := servePortal(t, waits.Listen(t), func(target string) (string, bool) {
+		if target == slow {
+			asked.Arrive()
+		}
+		return "", true
+	})
+	ctx, cancel := waits.Deadline(t, t.Context(), 30*time.Second)
+	defer cancel()
+	cli := dialAndRequestLogin(t, portal, loginOptions{TargetName: slow})
+	defer cli.conn.Close()
+	if err := asked.Arrived(ctx, "the login that waits"); err != nil {
+		t.Fatal(err)
+	}
+	for range 300 { // more than it keeps open
+		loginAtPortal(t, portal, loginOptions{})
+	}
+	asked.Release()
+	if _, err := iscsi.ReadPDU(cli.conn); err != nil {
+		t.Errorf("the login that waited: %v", err)
+	}
+}
+
+// Locate waits while blockmaster writes its store. Logins that come then do not
+// pile up behind it, and the portal answers again when the write is done.
+func TestPortalBoundsTheLoginsThatWaitForTheirAddress(t *testing.T) {
+	const most = 256
+	var waiting atomic.Int32
+	written := make(chan struct{})
+	portal := servePortal(t, waits.Listen(t), func(string) (string, bool) {
+		waiting.Add(1)
+		<-written
+		return "", true
+	})
+	ctx, cancel := waits.Deadline(t, t.Context(), 30*time.Second)
+	defer cancel()
+	release := sync.OnceFunc(func() { close(written) })
+	defer release()
+	for range most + 44 {
+		defer dialAndRequestLogin(t, portal, loginOptions{}).conn.Close()
+	}
+	if err := waits.Poll(ctx, "as many logins as the portal takes", time.Millisecond, func(context.Context) (bool, error) {
+		return waiting.Load() >= most, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := waits.Absent(ctx, "one login more", 200*time.Millisecond, func() bool { return waiting.Load() > most }); err != nil {
+		t.Error(err)
+	}
+	release()
+	if resp := loginAtPortal(t, portal, loginOptions{}); resp.LoginStatusClass() != iscsi.LoginStatusTargetErr {
+		t.Errorf("status class %#x after the write", resp.LoginStatusClass())
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"slices"
 	"sync"
 	"time"
 )
@@ -45,9 +46,11 @@ type Portal struct {
 func (p *Portal) Serve(ln net.Listener) {
 	var logins sync.WaitGroup
 	defer logins.Wait()
-	// The connections that came last. A login has its answer within a second or so:
-	// when another one comes, the oldest has its answer too, or sends nothing.
-	latest := make(chan net.Conn, portalLogins)
+	// A login has its place until it ends: one that waits in Locate does not end
+	// when its connection is closed.
+	places := make(chan struct{}, portalLogins)
+	var mu sync.Mutex
+	var open []net.Conn // the oldest first
 	for {
 		conn, err := ln.Accept()
 		if errors.Is(err, net.ErrClosed) {
@@ -59,12 +62,31 @@ func (p *Portal) Serve(ln net.Listener) {
 			<-time.After(portalAcceptPause)
 			continue
 		}
-		if len(latest) == portalLogins {
-			_ = (<-latest).Close()
+		select {
+		case places <- struct{}{}:
+		default:
+			// The oldest had time for its answer, or sends nothing.
+			mu.Lock()
+			if len(open) > 0 {
+				_ = open[0].Close()
+				open = open[1:]
+			}
+			mu.Unlock()
+			places <- struct{}{}
 		}
-		latest <- conn
+		mu.Lock()
+		open = append(open, conn)
+		mu.Unlock()
 		logins.Go(func() {
-			defer conn.Close()
+			defer func() {
+				_ = conn.Close()
+				mu.Lock()
+				if i := slices.Index(open, conn); i >= 0 {
+					open = slices.Delete(open, i, i+1)
+				}
+				mu.Unlock()
+				<-places
+			}()
 			if err := p.login(conn); err != nil && !errors.Is(err, io.EOF) {
 				log.Printf("iscsi: portal: login from %s: %v", conn.RemoteAddr(), err)
 			}
