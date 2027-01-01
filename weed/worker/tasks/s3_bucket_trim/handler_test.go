@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
@@ -22,11 +23,14 @@ import (
 )
 
 // testCluster is a master, a filer and an S3 server at one address. The filer
-// has the directories of dirs, with the objects in them.
+// has the directories of dirs, with the objects in them, and never answers a
+// lookup of stuck. The S3 server cannot delete the object refused.
 type testCluster struct {
 	address string // host:port
 	mu      sync.Mutex
 	dirs    map[string]map[string]*filer_pb.Entry
+	stuck   string
+	refused string
 }
 
 type testMaster struct {
@@ -113,11 +117,17 @@ func (m testMaster) ListClusterNodes(_ context.Context, req *master_pb.ListClust
 	return resp, nil
 }
 
-func (f testFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+func (f testFiler) GetFilerConfiguration(ctx context.Context, _ *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	if f.stuck == "configuration" {
+		<-ctx.Done()
+	}
 	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets", FilerGroup: "group"}, nil
 }
 
-func (f testFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+func (f testFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if f.stuck == req.Name {
+		<-ctx.Done()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	entry := f.dirs[req.Directory][req.Name]
@@ -148,6 +158,9 @@ func (s testS3) LifecycleReady(context.Context, *s3_lifecycle_pb.LifecycleReadyR
 func (s testS3) LifecycleDelete(_ context.Context, req *s3_lifecycle_pb.LifecycleDeleteRequest) (*s3_lifecycle_pb.LifecycleDeleteResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if req.ObjectPath == s.refused {
+		return &s3_lifecycle_pb.LifecycleDeleteResponse{Outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_BLOCKED}, nil
+	}
 	dir, name := path.Split(path.Join("/buckets", req.Bucket, req.ObjectPath))
 	delete(s.dirs[path.Clean(dir)], name)
 	return &s3_lifecycle_pb.LifecycleDeleteResponse{Outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE}, nil
@@ -199,13 +212,13 @@ func detect(t *testing.T, lines ...string) *recorder {
 	return r
 }
 
-// execute runs the job of a line while lines are configured.
-func execute(t *testing.T, c *testCluster, line string, lines ...string) *recorder {
+// execute runs the job of a bucket with these lines configured.
+func execute(ctx context.Context, t *testing.T, c *testCluster, bucket string, lines ...string) *recorder {
 	t.Helper()
 	r := &recorder{}
-	if err := testHandler().Execute(t.Context(), &plugin_pb.ExecuteJobRequest{
+	if err := testHandler().Execute(ctx, &plugin_pb.ExecuteJobRequest{
 		Job: &plugin_pb.JobSpec{JobId: "1", JobType: jobType, Parameters: map[string]*plugin_pb.ConfigValue{
-			trimParam: {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: line}},
+			bucketParam: {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: bucket}},
 		}},
 		AdminConfigValues: configOf(lines...), ClusterContext: c.context(),
 	}, r); err != nil {
@@ -214,22 +227,23 @@ func execute(t *testing.T, c *testCluster, line string, lines ...string) *record
 	return r
 }
 
-func TestDetectProposesAJobPerLine(t *testing.T) {
+func TestDetectProposesAJobPerBucket(t *testing.T) {
 	r := detect(t,
 		"# the caches",
-		"  -name=cache -keepNewestMB=1024 -apply\r",
+		"  -name=main -keepNewestMB=1024 -apply\r",
 		"",
 		`-name=main -prefix="my dir/" -keepNewestMB=10 -minAge=0s`,
+		"-name=cache -keepNewestMB=1 -apply",
 	)
-	want := []struct{ line, key, summary string }{
-		{`-name=main -prefix="my dir/" -keepNewestMB=10 -minAge=0s`, "s3_bucket_trim:main/my dir/", "Keep the newest 10.00 MiB of main/my dir/ (simulation)"},
-		{"-name=cache -keepNewestMB=1024 -apply", "s3_bucket_trim:cache/", "Keep the newest 1.00 GiB of cache/"},
+	want := []struct{ bucket, key, summary string }{
+		{"cache", "s3_bucket_trim:cache", "Keep the newest objects of cache/: 1.00 MiB"},
+		{"main", "s3_bucket_trim:main", "Keep the newest objects of main/my dir/: 10.00 MiB (simulation), main/: 1.00 GiB"},
 	}
 	if len(r.proposals) != len(want) || len(r.activities) != 0 || !r.detected.Success || r.detected.TotalProposals != 2 || r.detected.ErrorMessage != "" {
 		t.Fatalf("proposals %v, activities %q, detection %v", r.proposals, r.activities, r.detected)
 	}
 	for i, w := range want {
-		if p := r.proposals[i]; p.Parameters[trimParam].GetStringValue() != w.line || p.DedupeKey != w.key || p.Summary != w.summary {
+		if p := r.proposals[i]; p.Parameters[bucketParam].GetStringValue() != w.bucket || p.DedupeKey != w.key || p.Summary != w.summary {
 			t.Errorf("proposal %v, want %v", p, w)
 		}
 	}
@@ -243,12 +257,12 @@ func TestDetectReportsTheLinesItCannotRun(t *testing.T) {
 		"-name=twice -keepNewestMB=200 -apply",
 		"-name=twice -prefix=tmp/ -keepNewestMB=100 -apply",
 	)
-	var keys []string
+	var summaries []string
 	for _, p := range r.proposals {
-		keys = append(keys, p.DedupeKey)
+		summaries = append(summaries, p.Summary)
 	}
-	if want := []string{"s3_bucket_trim:twice/tmp/", "s3_bucket_trim:cache/"}; !slices.Equal(keys, want) {
-		t.Errorf("proposals %q, want %q", keys, want)
+	if want := []string{"Keep the newest objects of cache/: 100.00 MiB", "Keep the newest objects of twice/tmp/: 100.00 MiB"}; !slices.Equal(summaries, want) {
+		t.Errorf("proposals %q, want %q", summaries, want)
 	}
 	want := []string{
 		`config: -name=main -keepNewestMB=10 GB -prefix=tmp/ -apply: unexpected argument "GB"`,
@@ -291,7 +305,7 @@ func TestExecuteKeepsTheNewest(t *testing.T) {
 	c.put("/buckets/cache/tmp/c", 10, time.Hour)
 	line := "-name=cache -prefix=tmp/ -keepNewestMB=20"
 
-	r := execute(t, c, line, "-name=main -keepNewestMB=1", line)
+	r := execute(t.Context(), t, c, "cache", "-name=main -keepNewestMB=1", line)
 	c.expect(t, "/buckets/cache/tmp", "a", "b", "c")
 	if got := r.completed; !got.Success || got.JobId != "1" || got.JobType != jobType ||
 		!strings.HasPrefix(got.Result.Summary, "cache/tmp/ has 3 objects of 30.00 MiB, 20.00 MiB may stay; would delete 1 objects of 10.00 MiB, last modified until ") {
@@ -302,25 +316,52 @@ func TestExecuteKeepsTheNewest(t *testing.T) {
 	}
 
 	line += " -apply"
-	if r = execute(t, c, line, line); !r.completed.Success || !strings.Contains(r.completed.Result.Summary, "; deleted 1 objects of 10.00 MiB, ") {
+	if r = execute(t.Context(), t, c, "cache", line); !r.completed.Success || !strings.Contains(r.completed.Result.Summary, "; deleted 1 objects of 10.00 MiB, ") {
 		t.Errorf("completed %v", r.completed)
 	}
 	c.expect(t, "/buckets/cache/tmp", "b", "c")
 	c.expect(t, "/buckets/cache", "outside", "tmp")
 
-	if r = execute(t, c, line, line); !r.completed.Success || r.completed.Result.Summary != "cache/tmp/ has 2 objects of 20.00 MiB, 20.00 MiB may stay" {
+	if r = execute(t.Context(), t, c, "cache", line); !r.completed.Success || r.completed.Result.Summary != "cache/tmp/ has 2 objects of 20.00 MiB, 20.00 MiB may stay" {
 		t.Errorf("again: completed %v", r.completed)
 	}
 	c.expect(t, "/buckets/cache/tmp", "b", "c")
 }
 
+func TestExecuteTrimsADirectoryBeforeItsBucket(t *testing.T) {
+	lines := []string{"-name=main -keepNewestMB=20 -apply", "-name=main -prefix=tmp/ -keepNewestMB=10 -apply"}
+	for _, refused := range []string{"", "tmp/a"} {
+		c := startCluster(t, "main")
+		c.refused = refused
+		c.add("/buckets/main/tmp", &filer_pb.Entry{IsDirectory: true})
+		c.put("/buckets/main/old", 10, 90*time.Hour)
+		c.put("/buckets/main/tmp/a", 10, 50*time.Hour)
+		c.put("/buckets/main/tmp/b", 10, 40*time.Hour)
+		r := execute(t.Context(), t, c, "main", lines...)
+		c.expect(t, "/buckets/main", "old", "tmp")
+		if refused == "" {
+			c.expect(t, "/buckets/main/tmp", "b")
+		}
+		if r.completed.Success != (refused == "") || strings.Contains(r.completed.Result.Summary, "main/ has") != (refused == "") {
+			t.Errorf("refused %q: completed %v", refused, r.completed)
+		}
+	}
+}
+
 func TestExecuteGoesByTheCurrentConfiguration(t *testing.T) {
 	c := startCluster(t, "cache")
 	c.put("/buckets/cache/a", 10, 50*time.Hour)
-	for _, now := range []string{"", "-name=cache -keepNewestMB=10 -apply"} {
-		r := execute(t, c, "-name=cache -keepNewestMB=1 -apply", now)
-		if !r.completed.Success || !strings.Contains(r.completed.Result.Summary, "no longer configured") {
-			t.Errorf("with %q configured: %v", now, r.completed)
+	for _, tc := range []struct {
+		lines []string
+		want  string
+	}{
+		{nil, `nothing is configured for bucket "cache"`},
+		{[]string{"-name=main -keepNewestMB=1 -apply"}, `nothing is configured for bucket "cache"`},
+		{[]string{"-name=cache -keepNewestMB=1 -apply", "-name=cache -keepNewestMB=10 -apply"}, `nothing is configured for bucket "cache"`},
+		{[]string{"-name=cache -keepNewestMB=10 -apply"}, "10.00 MiB may stay"},
+	} {
+		if r := execute(t.Context(), t, c, "cache", tc.lines...); !r.completed.Success || !strings.Contains(r.completed.Result.Summary, tc.want) {
+			t.Errorf("with %q configured: %v", tc.lines, r.completed)
 		}
 	}
 	c.expect(t, "/buckets/cache", "a")
@@ -331,10 +372,28 @@ func TestExecuteFailsForABucketItCannotTrim(t *testing.T) {
 	c.add("/buckets/versioned", &filer_pb.Entry{IsDirectory: true, Extended: map[string][]byte{s3_constants.ExtVersioningKey: []byte(s3_constants.VersioningEnabled)}})
 	c.put("/buckets/versioned/a", 10, 50*time.Hour)
 	for bucket, want := range map[string]string{"versioned": "versioning Enabled", "missing": "lookup bucket missing"} {
-		line := "-name=" + bucket + " -keepNewestMB=1 -apply"
-		if r := execute(t, c, line, line); r.completed.Success || !strings.Contains(r.completed.ErrorMessage, want) {
+		if r := execute(t.Context(), t, c, bucket, "-name="+bucket+" -keepNewestMB=1 -apply"); r.completed.Success || !strings.Contains(r.completed.ErrorMessage, want) {
 			t.Errorf("completed %v", r.completed)
 		}
 	}
 	c.expect(t, "/buckets/versioned", "a")
+}
+
+func TestExecuteEndsWithItsContext(t *testing.T) {
+	for _, stuck := range []string{"configuration", "cache", filer.REMOTE_STORAGE_MOUNT_FILE} {
+		c := startCluster(t, "cache")
+		c.stuck = stuck
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		done := make(chan *recorder, 1)
+		go func() { done <- execute(ctx, t, c, "cache", "-name=cache -keepNewestMB=1 -apply") }()
+		select {
+		case r := <-done:
+			if r.completed.Success {
+				t.Errorf("%s: completed %v", stuck, r.completed)
+			}
+		case <-time.After(10 * time.Second):
+			t.Errorf("%s: a filer that does not answer holds the job", stuck)
+		}
+		cancel()
+	}
 }

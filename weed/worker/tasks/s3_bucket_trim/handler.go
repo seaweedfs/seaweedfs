@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -21,8 +22,8 @@ import (
 const (
 	jobType = "s3_bucket_trim"
 
-	trimsField = "trims" // in the configuration: a trim per line
-	trimParam  = "trim"  // in a job: its line
+	trimsField  = "trims"  // in the configuration: a trim per line
+	bucketParam = "bucket" // in a job: whose trims it runs
 
 	defaultDetectionMinutes = 24 * 60
 )
@@ -38,9 +39,10 @@ func init() {
 	})
 }
 
-// Handler keeps buckets, or directories in them, within a size. For each line
-// of its configuration a job runs s3.bucket.trim, which deletes the objects
-// that were modified longest ago and keeps the newest that fit.
+// Handler keeps buckets, or directories in them, within a size. A job per
+// bucket runs s3.bucket.trim for each line that its configuration has for the
+// bucket, which deletes the objects that were modified longest ago and keeps
+// the newest that fit.
 type Handler struct {
 	grpcDialOption grpc.DialOption
 }
@@ -77,7 +79,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 				{
 					SectionId:   "trims",
 					Title:       "Trims",
-					Description: "Each line runs as a job of its own.",
+					Description: "A job per bucket runs the lines for it, the longest prefix first.",
 					Fields: []*plugin_pb.ConfigField{
 						{
 							Name:        trimsField,
@@ -108,20 +110,46 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 	}
 }
 
-// trimLines are the configured trims, without empty lines and comments.
-func trimLines(config map[string]*plugin_pb.ConfigValue) (lines []string) {
-	for line := range strings.Lines(pluginworker.ReadStringConfig(config, trimsField, "")) {
-		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
-			lines = append(lines, line)
-		}
-	}
-	return lines
+// trim is a line of the configuration.
+type trim struct {
+	line    string
+	target  string // bucket and prefix
+	options shell.BucketTrimOptions
 }
 
-// parseTrim reads a line as weed shell reads the options of s3.bucket.trim.
-func parseTrim(line string) (shell.BucketTrimOptions, error) {
-	_, args, _ := shell.SplitScriptCommand("s3.bucket.trim " + line)
-	return shell.ParseBucketTrimOptions(args, io.Discard)
+// readTrims reads the configured trims by bucket, and tells what is wrong with
+// the lines that do not count.
+func readTrims(config map[string]*plugin_pb.ConfigValue) (byBucket map[string][]trim, problems []string) {
+	var trims []trim
+	count := make(map[string]int) // by target
+	for line := range strings.Lines(pluginworker.ReadStringConfig(config, trimsField, "")) {
+		if line = strings.TrimSpace(line); line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		_, args, _ := shell.SplitScriptCommand("s3.bucket.trim " + line)
+		options, err := shell.ParseBucketTrimOptions(args, io.Discard)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("%s: %v", line, err))
+			continue
+		}
+		target := options.Bucket + "/" + options.Prefix
+		count[target]++
+		trims = append(trims, trim{line, target, options})
+	}
+
+	byBucket = make(map[string][]trim)
+	for _, t := range trims {
+		if count[t.target] > 1 {
+			problems = append(problems, fmt.Sprintf("%s: there is more than one line for %s", t.line, t.target))
+			continue
+		}
+		byBucket[t.options.Bucket] = append(byBucket[t.options.Bucket], t)
+	}
+	for _, trims := range byBucket {
+		// what goes from a directory makes room in its bucket too
+		slices.SortStableFunc(trims, func(a, b trim) int { return cmp.Compare(len(b.options.Prefix), len(a.options.Prefix)) })
+	}
+	return byBucket, problems
 }
 
 func (h *Handler) Detect(ctx context.Context, request *plugin_pb.RunDetectionRequest, sender pluginworker.DetectionSender) error {
@@ -131,50 +159,30 @@ func (h *Handler) Detect(ctx context.Context, request *plugin_pb.RunDetectionReq
 	if request.JobType != "" && request.JobType != jobType {
 		return fmt.Errorf("job type %q is not handled by s3 bucket trim handler", request.JobType)
 	}
-	lines := trimLines(request.GetAdminConfigValues())
-	if len(lines) == 0 {
+	byBucket, problems := readTrims(request.GetAdminConfigValues())
+	if len(byBucket) == 0 && len(problems) == 0 {
 		_ = sender.SendActivity(pluginworker.BuildDetectorActivity("skipped", "no bucket is configured", nil))
 		return sender.SendComplete(&plugin_pb.DetectionComplete{JobType: jobType, Success: true})
 	}
 
-	type trim struct {
-		line, target string
-		options      shell.BucketTrimOptions
-	}
-	var trims []trim
-	var problems []string
-	count := make(map[string]int) // by target
-	for _, line := range lines {
-		options, err := parseTrim(line)
-		if err != nil {
-			problems = append(problems, fmt.Sprintf("%s: %v", line, err))
-			continue
-		}
-		target := options.Bucket + "/" + options.Prefix
-		count[target]++
-		trims = append(trims, trim{line, target, options})
-	}
-	// What goes from a directory also makes room in its bucket, so it goes first.
-	slices.SortStableFunc(trims, func(a, b trim) int { return cmp.Compare(len(b.options.Prefix), len(a.options.Prefix)) })
-
 	var proposals []*plugin_pb.JobProposal
-	for _, trim := range trims {
-		if count[trim.target] > 1 {
-			problems = append(problems, fmt.Sprintf("%s: there is more than one line for %s", trim.line, trim.target))
-			continue
-		}
-		summary := fmt.Sprintf("Keep the newest %s of %s", util.BytesToHumanReadable(uint64(trim.options.KeepNewestMB)<<20), trim.target)
-		if !trim.options.Apply {
-			summary += " (simulation)"
+	for _, bucket := range slices.Sorted(maps.Keys(byBucket)) {
+		var keep []string
+		for _, t := range byBucket[bucket] {
+			size := util.BytesToHumanReadable(uint64(t.options.KeepNewestMB) << 20)
+			if !t.options.Apply {
+				size += " (simulation)"
+			}
+			keep = append(keep, fmt.Sprintf("%s: %s", t.target, size))
 		}
 		proposals = append(proposals, &plugin_pb.JobProposal{
 			JobType:    jobType,
-			ProposalId: fmt.Sprintf("s3-bucket-trim-%s-%d", trim.target, time.Now().UnixNano()),
-			DedupeKey:  fmt.Sprintf("%s:%s", jobType, trim.target),
+			ProposalId: fmt.Sprintf("s3-bucket-trim-%s-%d", bucket, time.Now().UnixNano()),
+			DedupeKey:  fmt.Sprintf("%s:%s", jobType, bucket),
 			Priority:   plugin_pb.JobPriority_JOB_PRIORITY_LOW,
-			Summary:    summary,
+			Summary:    "Keep the newest objects of " + strings.Join(keep, ", "),
 			Parameters: map[string]*plugin_pb.ConfigValue{
-				trimParam: {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: trim.line}},
+				bucketParam: {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: bucket}},
 			},
 		})
 	}
@@ -202,11 +210,7 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 	if request.Job.JobType != "" && request.Job.JobType != jobType {
 		return fmt.Errorf("job type %q is not handled by s3 bucket trim handler", request.Job.JobType)
 	}
-	line := pluginworker.ReadStringConfig(request.Job.Parameters, trimParam, "")
-	options, err := parseTrim(line)
-	if err != nil {
-		return fmt.Errorf("execute: %q: %w", line, err)
-	}
+	bucket := pluginworker.ReadStringConfig(request.Job.Parameters, bucketParam, "")
 	complete := func(summary string, err error) error {
 		completed := &plugin_pb.JobCompleted{
 			JobId:   request.Job.JobId,
@@ -219,19 +223,12 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 		}
 		return sender.SendCompleted(completed)
 	}
-	// A job can wait behind others, and more may have to stay by now.
-	if !slices.Contains(trimLines(request.GetAdminConfigValues()), line) {
-		return complete(fmt.Sprintf("%s is no longer configured, nothing deleted", line), nil)
+	// A job can wait behind others, so it goes by what is configured now.
+	byBucket, _ := readTrims(request.GetAdminConfigValues())
+	trims := byBucket[bucket]
+	if len(trims) == 0 {
+		return complete(fmt.Sprintf("nothing is configured for bucket %q any more", bucket), nil)
 	}
-
-	options.Progress = func(message string) {
-		_ = sender.SendProgress(&plugin_pb.JobProgressUpdate{
-			JobId: request.Job.JobId, JobType: jobType,
-			State: plugin_pb.JobState_JOB_STATE_RUNNING, Stage: "trimming",
-			Message: fmt.Sprintf("%s/%s: %s", options.Bucket, options.Prefix, message),
-		})
-	}
-	options.Progress("listing")
 
 	commandEnv, cancel, err := pluginworker.NewShellCommandEnv(ctx, request.GetClusterContext(), h.grpcDialOption)
 	if err != nil {
@@ -239,7 +236,20 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 	}
 	defer cancel()
 	var out bytes.Buffer
-	err = shell.TrimBucket(ctx, commandEnv, &out, options)
+	for _, t := range trims {
+		t.options.Progress = func(message string) {
+			_ = sender.SendProgress(&plugin_pb.JobProgressUpdate{
+				JobId: request.Job.JobId, JobType: jobType,
+				State: plugin_pb.JobState_JOB_STATE_RUNNING, Stage: "trimming",
+				Message: fmt.Sprintf("%s: %s", t.target, message),
+			})
+		}
+		t.options.Progress("listing")
+		// The next one counts on what this one deletes, so a failure ends the job.
+		if err = shell.TrimBucket(ctx, commandEnv, &out, t.options); err != nil {
+			break
+		}
+	}
 	return complete(strings.ReplaceAll(strings.TrimSpace(out.String()), "\n", "; "), err)
 }
 

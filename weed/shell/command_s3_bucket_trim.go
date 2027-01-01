@@ -143,23 +143,28 @@ func ParseBucketTrimOptions(args []string, usage io.Writer) (options BucketTrimO
 // TrimBucket does what s3.bucket.trim does with these options, and writes to
 // writer what it found and deleted.
 func TrimBucket(ctx context.Context, commandEnv *CommandEnv, writer io.Writer, options BucketTrimOptions) error {
-	bucketsPath, err := readFilerBucketsPath(commandEnv)
-	if err != nil {
-		return fmt.Errorf("read buckets: %w", err)
-	}
-	bucket, _, _, err := filer_pb.GetEntry(ctx, commandEnv, util.NewFullPath(bucketsPath, options.Bucket))
-	if err != nil {
-		return fmt.Errorf("lookup bucket %s: %w", options.Bucket, err)
-	}
-	mappings, err := filer.ReadMountMappings(commandEnv.option.GrpcDialOption, commandEnv.FilerAddress(), commandEnv.option.FilerTokenSource)
-	if err != nil {
-		return fmt.Errorf("read remote mounts: %w", err)
-	}
-	if err = checkTrimmable(bucket, bucketsPath, slices.Collect(maps.Keys(mappings.GetMappings()))); err != nil {
-		return err
-	}
-
 	return commandEnv.WithFilerClient(true, func(filerClient filer_pb.SeaweedFilerClient) error {
+		conf, err := filerClient.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+		if err != nil {
+			return fmt.Errorf("get filer configuration: %w", err)
+		}
+		bucketsPath := conf.DirBuckets
+		found, err := filer_pb.LookupEntry(ctx, filerClient, &filer_pb.LookupDirectoryEntryRequest{Directory: bucketsPath, Name: options.Bucket})
+		if err != nil {
+			return fmt.Errorf("lookup bucket %s: %w", options.Bucket, err)
+		}
+		mounts, err := filer.ReadInsideFiler(ctx, filerClient, filer.DirectoryEtcRemote, filer.REMOTE_STORAGE_MOUNT_FILE)
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			return fmt.Errorf("read remote mounts: %w", err)
+		}
+		mappings, err := filer.UnmarshalRemoteStorageMappings(mounts)
+		if err != nil {
+			return fmt.Errorf("read remote mounts: %w", err)
+		}
+		if err = checkTrimmable(found.Entry, bucketsPath, slices.Collect(maps.Keys(mappings.GetMappings()))); err != nil {
+			return err
+		}
+
 		t := &bucketTrim{
 			filerClient: filerClient,
 			bucketsPath: bucketsPath,
@@ -186,10 +191,6 @@ func TrimBucket(ctx context.Context, commandEnv *CommandEnv, writer io.Writer, o
 		remove := func(*bootstrap.Entry) (bool, error) { return true, nil }
 		t.verb = "would delete"
 		if options.Apply {
-			conf, err := filerClient.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
-			if err != nil {
-				return fmt.Errorf("get filer configuration: %w", err)
-			}
 			client, closeConn, err := connectS3Lifecycle(ctx, commandEnv, conf.FilerGroup)
 			if err != nil {
 				return err
