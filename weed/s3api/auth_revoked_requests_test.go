@@ -221,52 +221,74 @@ func TestAbortRevokedRequestsCarryingSessionToken(t *testing.T) {
 	assert.Error(t, downloadResult(t, sigV2, time.Second), "SigV2: bob lost Read")
 }
 
-// A request whose access is revoked after it authenticated, but before it is
-// tracked, is still aborted.
-func TestAbortRequestRevokedBeforeItIsTracked(t *testing.T) {
-	iam := newRevokeIAM(t, revokeIdentity("bob", revokeKeyB, revokeSecretB, "Read:bkt"))
-	bob := iam.lookupByIdentityName("bob")
-	since := iam.inFlightGeneration()
-	started := make(chan struct{}, 1)
-	// As if Auth had admitted bob just before the change below.
-	url := serveRevokeS3(t, started, func(f http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			r.Header.Set(s3_constants.AmzAuthType, "SigV4")
-			r = r.WithContext(s3_constants.SetAccessKeyIdInContext(r.Context(), revokeKeyB))
-			iam.abortWhenRevoked(f, bob, s3_constants.ACTION_READ, since)(w, r)
-		}
-	}) + "/bkt/object"
-	require.NoError(t, iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
-		revokeIdentity("bob", revokeKeyB, revokeSecretB),
-	}}))
-	// Let the re-check the change scheduled pass before bob is tracked, so only
-	// the generation check can catch him.
-	require.Eventually(t, func() bool {
-		iam.inFlight.mu.Lock()
-		defer iam.inFlight.mu.Unlock()
-		return !iam.inFlight.all
-	}, 5*time.Second, time.Millisecond)
-
-	done := download(t, url, "", "")
-	waitStarted(t, started, 1)
-	assert.Error(t, downloadResult(t, done, time.Second))
+// admitBob runs a request of bob that authenticated at the generation since, and
+// returns what its handler got, or nil if it did not run.
+func admitBob(iam *IdentityAccessManagement, bob *Identity, since uint64) (*Identity, int) {
+	r := httptest.NewRequest(http.MethodDelete, "/bkt/object", nil)
+	r.Header.Set(s3_constants.AmzAuthType, "SigV4")
+	r = mux.SetURLVars(r, map[string]string{"bucket": "bkt", "object": "object"})
+	r = r.WithContext(s3_constants.SetAccessKeyIdInContext(recordIdentityInContext(r, bob), revokeKeyB))
+	var served *Identity
+	rec := httptest.NewRecorder()
+	iam.abortWhenRevoked(func(w http.ResponseWriter, r *http.Request) {
+		served, _ = s3_constants.GetIdentityFromContext(r).(*Identity)
+	}, bob, s3_constants.ACTION_WRITE, since)(rec, r)
+	return served, rec.Code
 }
 
-// A catch-up re-check of a request that authenticated before a change is not
-// a change itself, so it leaves the generation as it is.
-func TestCatchUpRecheckKeepsTheGeneration(t *testing.T) {
-	iam := newRevokeIAM(t, revokeIdentity("bob", revokeKeyB, revokeSecretB, "Read:bkt"))
-	bob := iam.lookupByIdentityName("bob")
-	since := iam.inFlightGeneration()
-	iam.revalidateInFlight()
-	changed := iam.inFlightGeneration()
-	require.NotEqual(t, since, changed)
+// A request whose access is revoked after it authenticated, but before it is
+// tracked, does not reach its handler.
+func TestRefuseRequestRevokedBeforeItIsTracked(t *testing.T) {
+	for name, now := range map[string][]*iam_pb.Identity{
+		"lost the action": {revokeIdentity("bob", revokeKeyB, revokeSecretB, "Read:bkt")},
+		"lost the key":    {revokeIdentity("bob", revokeKeyC, revokeSecretC, "Write:bkt")},
+		"deleted":         {revokeIdentity("carol", revokeKeyC, revokeSecretC, "Write:bkt")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			iam := newRevokeIAM(t, revokeIdentity("bob", revokeKeyB, revokeSecretB, "Write:bkt"))
+			bob, since := iam.lookupByIdentityName("bob"), iam.inFlightGeneration()
+			require.NoError(t, iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: now}))
 
-	r := httptest.NewRequest(http.MethodGet, "/bkt/object", nil)
-	r.Header.Set(s3_constants.AmzAuthType, "SigV4")
-	r = r.WithContext(s3_constants.SetAccessKeyIdInContext(r.Context(), revokeKeyB))
-	iam.abortWhenRevoked(func(http.ResponseWriter, *http.Request) {}, bob, s3_constants.ACTION_READ, since)(httptest.NewRecorder(), r)
-	assert.Equal(t, changed, iam.inFlightGeneration())
+			served, status := admitBob(iam, bob, since)
+			assert.Nil(t, served, "the handler ran")
+			assert.Equal(t, http.StatusForbidden, status)
+		})
+	}
+}
+
+// A request that a change leaves allowed runs as its identity is by then, which
+// its handler authorizes the source of a copy with.
+func TestRequestAdmittedAcrossChangeHasTheCurrentIdentity(t *testing.T) {
+	iam := newRevokeIAM(t, revokeIdentity("bob", revokeKeyB, revokeSecretB, "Write:bkt", "Read:source"))
+	bob, since := iam.lookupByIdentityName("bob"), iam.inFlightGeneration()
+	require.NoError(t, iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
+		revokeIdentity("bob", revokeKeyB, revokeSecretB, "Write:bkt"),
+	}}))
+
+	served, status := admitBob(iam, bob, since)
+	require.NotNil(t, served)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, []Action{"Write:bkt"}, served.Actions)
+}
+
+// A change made while a request is checked before its handler is checked too.
+func TestRefuseRequestRevokedWhileAdmitted(t *testing.T) {
+	iam := newRevokeIAM(t, revokeIdentity("bob", revokeKeyB, revokeSecretB, "Write:bkt"))
+	slow, checking, release := slowRecheck(t, iam, "bkt")
+	bob, since := iam.lookupByIdentityName("bob"), iam.inFlightGeneration()
+	iam.revalidateInFlight()
+	slow.Store(true)
+	go func() {
+		<-checking
+		assert.NoError(t, iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
+			revokeIdentity("bob", revokeKeyB, revokeSecretB),
+		}}))
+		release()
+	}()
+
+	served, status := admitBob(iam, bob, since)
+	assert.Nil(t, served, "the handler ran")
+	assert.Equal(t, http.StatusForbidden, status)
 }
 
 // A bucket policy that starts denying aborts the requests on its bucket only.
