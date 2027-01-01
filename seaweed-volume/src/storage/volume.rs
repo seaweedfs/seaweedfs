@@ -97,6 +97,9 @@ pub enum VolumeError {
     #[error("volume not initialized")]
     NotInitialized,
 
+    #[error("volume {0} has no index until it is loaded again")]
+    NoIndex(VolumeId),
+
     #[error("needle error: {0}")]
     Needle(#[from] NeedleError),
 
@@ -3236,11 +3239,18 @@ impl Volume {
         Ok(())
     }
 
-    fn nm_or_not_found<'a>(&self, io: &'a VolumeIo) -> Result<&'a NeedleMap, VolumeError> {
-        io.nm.as_ref().ok_or_else(|| {
-            tracing::warn!(volume_id = self.id.0, "needle map not loaded");
+    fn loaded_nm<'a>(&self, io: &'a VolumeIo) -> Result<&'a NeedleMap, VolumeError> {
+        io.nm.as_ref().ok_or_else(|| self.no_index_error())
+    }
+
+    /// The answer of a volume without an index. A closed volume is gone from this
+    /// server, while one that failed to load still has its files.
+    fn no_index_error(&self) -> VolumeError {
+        if self.is_closed() {
             VolumeError::NotFound
-        })
+        } else {
+            VolumeError::NoIndex(self.id)
+        }
     }
 
     /// `nm.get`, with an I/O error of the index counted for the volume like
@@ -3742,7 +3752,7 @@ impl Volume {
             return Err(e);
         }
         let io = self.io.read().unwrap();
-        let nm = self.nm_or_not_found(&io)?;
+        let nm = self.loaded_nm(&io)?;
         let nv = self.lookup(nm, n.id)?.ok_or(VolumeError::NotFound)?;
 
         if nv.offset.is_zero() {
@@ -3812,9 +3822,7 @@ impl Volume {
             return Err(e);
         }
         let io = self.io.read().unwrap();
-        let Some(nm) = io.nm.as_ref() else {
-            return Ok(None);
-        };
+        let nm = self.loaded_nm(&io)?;
         Ok(self
             .lookup(nm, id)?
             .filter(|nv| !nv.offset.is_zero())
@@ -3837,7 +3845,7 @@ impl Volume {
         }
         let io = self.io.read().unwrap();
         let nv = self
-            .lookup(self.nm_or_not_found(&io)?, id)?
+            .lookup(self.loaded_nm(&io)?, id)?
             .filter(|nv| !nv.offset.is_zero())
             .ok_or(VolumeError::NotFound)?;
         let mut size = nv.size;
@@ -4097,7 +4105,7 @@ impl Volume {
             return Err(e);
         }
         let io = self.io.read().unwrap();
-        let nm = self.nm_or_not_found(&io)?;
+        let nm = self.loaded_nm(&io)?;
         let nv = self.lookup(nm, id)?.ok_or(VolumeError::NotFound)?;
 
         if nv.offset.is_zero() {
@@ -5012,6 +5020,7 @@ impl Volume {
         io: &mut VolumeIo,
         n: &mut Needle,
     ) -> Result<(u64, Size, i64), VolumeError> {
+        self.loaded_nm(io)?;
         let version = self.version();
         needle::check_needle_record_size(n, version)
             .map_err(|e| VolumeError::Io(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
@@ -5242,26 +5251,13 @@ impl Volume {
         io: &mut VolumeIo,
         n: &mut Needle,
     ) -> Result<Option<(u64, Size)>, VolumeError> {
-        let (found, size, _stored_offset) = if let Some(nm) = &io.nm {
-            // Propagate: acknowledging the delete as a no-op because the index
-            // could not be read would drop the tombstone on the floor while the
-            // caller believes the needle is gone.
-            if let Some(nv) = self.lookup(nm, n.id)? {
-                if !nv.size.is_deleted() {
-                    (true, nv.size, nv.offset)
-                } else {
-                    (false, Size(0), Offset::default())
-                }
-            } else {
-                (false, Size(0), Offset::default())
-            }
-        } else {
-            return Ok(None);
+        // Propagate: acknowledging the delete as a no-op because the index
+        // could not be read would drop the tombstone on the floor while the
+        // caller believes the needle is gone.
+        let size = match self.lookup(self.loaded_nm(io)?, n.id)? {
+            Some(nv) if !nv.size.is_deleted() => nv.size,
+            _ => return Ok(None),
         };
-
-        if !found {
-            return Ok(None);
-        }
 
         // Write tombstone: append needle with empty data
         n.data = vec![];
@@ -6168,7 +6164,7 @@ impl Volume {
     ) -> Result<bool, VolumeError> {
         self.check_plan_source(plan)?;
         let io = self.io.read().unwrap();
-        let nv = self.lookup(self.nm_or_not_found(&io)?, key)?;
+        let nv = self.lookup(self.loaded_nm(&io)?, key)?;
         Ok(nv.is_some_and(|nv| {
             !nv.size.is_deleted() && nv.offset.to_actual_offset() == offset as i64
         }))
@@ -7276,10 +7272,7 @@ impl Volume {
 
         // Dedup check: if the same needle already exists with matching content, skip the write.
         // Matches Go's WriteNeedleBlob which reads existing needle and compares cookie+checksum+data.
-        let found = match &io.nm {
-            Some(nm) => self.lookup(nm, needle_id)?,
-            None => None,
-        };
+        let found = self.lookup(self.loaded_nm(&io)?, needle_id)?;
         if repair {
             self.check_repair(&io, needle_id, needle_blob, size, found)?;
         } else if let Some(nv) = found
@@ -15988,6 +15981,41 @@ mod tests {
                 let live: Vec<u64> = (1..=4).filter(|&id| is_live(&v, id)).collect();
                 assert_eq!(live, [1, 3, 4], "{kind:?}, reloaded: {reloaded}");
             }
+        }
+    }
+
+    /// A volume that lost its index still has its files: no answer may say otherwise.
+    #[test]
+    fn test_volume_without_an_index() {
+        let tmp = TempDir::new().unwrap();
+        let mut v = make_test_volume(tmp.path().to_str().unwrap());
+        write_test_needle(&mut v, 1, b"data");
+        let size = v.dat_file_size().unwrap();
+        v.io.write().unwrap().nm = None;
+
+        let needle = || Needle {
+            id: NeedleId(1),
+            cookie: Cookie(0x12345678),
+            data: b"new".to_vec(),
+            data_size: 3,
+            ..Needle::default()
+        };
+        let errors = || {
+            [
+                v.read_needle(&mut needle()).err(),
+                v.lookup_needle(NeedleId(1)).err(),
+                v.delete_needle(&mut needle(), false).err(),
+                v.write_needle(&mut needle(), true, false).err(),
+                v.write_needle(&mut needle(), true, true).err(),
+            ]
+        };
+        for (i, err) in errors().into_iter().enumerate() {
+            assert!(matches!(err, Some(VolumeError::NoIndex(_))), "{i}: {err:?}");
+        }
+        assert_eq!(v.dat_file_size().unwrap(), size);
+        v.close();
+        for (i, err) in errors().into_iter().enumerate() {
+            assert!(matches!(err, Some(VolumeError::NotFound)), "{i}: {err:?}");
         }
     }
 

@@ -583,7 +583,7 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 	}
 
 	if v.nm == nil {
-		return 0, nil
+		return 0, v.noIndexError()
 	}
 
 	if !fsync {
