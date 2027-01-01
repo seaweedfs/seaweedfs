@@ -124,7 +124,11 @@ func (h *FileBrowserHandlers) DeleteFile(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{"message": "File deleted successfully"})
+	response := map[string]interface{}{"message": "File deleted successfully"}
+	if buckets := h.adminServer.DeletedBucketFolders(r.Context(), request.Path); len(buckets) > 0 {
+		response["buckets"] = buckets
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 // DeleteMultipleFiles handles multiple file deletion API requests
@@ -150,7 +154,7 @@ func (h *FileBrowserHandlers) DeleteMultipleFiles(w http.ResponseWriter, r *http
 		}
 	}
 
-	var deletedCount int
+	var deleted []string
 	var failedCount int
 	var errors []string
 
@@ -164,11 +168,12 @@ func (h *FileBrowserHandlers) DeleteMultipleFiles(w http.ResponseWriter, r *http
 			failedCount++
 			errors = append(errors, fmt.Sprintf("%s: %v", p, err))
 		} else {
-			deletedCount++
+			deleted = append(deleted, p)
 		}
 	}
 
 	// Prepare response
+	deletedCount := len(deleted)
 	response := map[string]interface{}{
 		"deleted": deletedCount,
 		"failed":  failedCount,
@@ -180,6 +185,9 @@ func (h *FileBrowserHandlers) DeleteMultipleFiles(w http.ResponseWriter, r *http
 	}
 
 	if deletedCount > 0 {
+		if buckets := h.adminServer.DeletedBucketFolders(r.Context(), deleted...); len(buckets) > 0 {
+			response["buckets"] = buckets
+		}
 		if failedCount == 0 {
 			response["message"] = fmt.Sprintf("Successfully deleted %d item(s)", deletedCount)
 		} else {

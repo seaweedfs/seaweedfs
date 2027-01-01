@@ -482,7 +482,7 @@ async function deleteBucket() {
             modal.hide();
 
             if (result.users_with_permissions?.length) {
-                offerToRemoveBucketPermissions(bucketName, result.users_with_permissions);
+                offerToRemoveBucketPermissions([result]);
             } else if (result.warning) {
                 showAlertThenReload(`Bucket "${bucketName}" is deleted. ${result.warning}`, 'warning');
             } else {
@@ -512,33 +512,58 @@ function showAlertThenReload(message, options) {
     document.getElementById('globalAlertModal').addEventListener('hidden.bs.modal', () => location.reload(), { once: true });
 }
 
+// Shows what the file browser was told about deleted folders that are buckets, then
+// reloads the page. Returns false if there is nothing to show.
+function showDeletedBucketFolders(buckets, message) {
+    if (!buckets?.length) {
+        return false;
+    }
+    const named = buckets.filter(bucket => bucket.users_with_permissions?.length);
+    if (named.length) {
+        offerToRemoveBucketPermissions(named, message);
+    } else {
+        showAlertThenReload(`${message}. ${buckets[0].warning}`, 'warning');
+    }
+    return true;
+}
+
 // The permissions of users that name a deleted bucket stay unless they are removed here
-function offerToRemoveBucketPermissions(bucketName, users) {
+function offerToRemoveBucketPermissions(buckets, note) {
     const list = users => '<ul class="text-break">' + users.map(user =>
         `<li><strong>${escapeHtml(user.username)}</strong>: ${escapeHtml(user.actions.join(', '))}` +
         (user.is_static ? ' (set in the configuration file of the S3 server, change it there)' : '') + '</li>').join('') + '</ul>';
-    const message = `<p>Bucket "${escapeHtml(bucketName)}" is deleted. These users still have permissions that name it, and have them for a new bucket with this name too:</p>` + list(users);
+    const message = (note ? `<p>${escapeHtml(note)}.</p>` : '') + buckets.map(({ bucket, users_with_permissions: users }) =>
+        `<p>Bucket "${escapeHtml(bucket)}" is deleted. These users still have permissions that name it, and have them for a new bucket with this name too:</p>` + list(users)).join('');
 
-    if (users.every(user => user.is_static)) {
+    const removable = buckets.filter(bucket => bucket.users_with_permissions.some(user => !user.is_static));
+    if (!removable.length) {
         showAlertThenReload(message, { type: 'warning', isHtml: true });
         return;
     }
     let confirmed = false;
     showConfirm(message + '<p class="mb-0">Remove these permissions? Policies are not changed.</p>', async () => {
         confirmed = true;
-        try {
-            const response = await fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucketName)}/permissions`), { method: 'DELETE' });
-            const result = await response.json();
-            if (!response.ok) {
-                showAlertThenReload(result.error || 'Failed to remove the permissions', 'error');
-            } else if (result.users_with_permissions?.length) {
-                showAlertThenReload('<p>These permissions are still there:</p>' + list(result.users_with_permissions), { type: 'warning', isHtml: true });
-            } else {
-                location.reload();
+        const errors = [];
+        const left = [];
+        for (const { bucket } of removable) {
+            try {
+                const response = await fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucket)}/permissions`), { method: 'DELETE' });
+                const result = await response.json();
+                if (!response.ok) {
+                    errors.push(result.error || 'Failed to remove the permissions');
+                } else {
+                    left.push(...(result.users_with_permissions || []));
+                }
+            } catch (error) {
+                console.error('Error removing permissions:', error);
+                errors.push('Network error occurred while removing the permissions');
             }
-        } catch (error) {
-            console.error('Error removing permissions:', error);
-            showAlertThenReload('Network error occurred while removing the permissions', 'error');
+        }
+        if (errors.length || left.length) {
+            const text = errors.map(error => `<p>${escapeHtml(error)}</p>`).join('') + (left.length ? '<p>These permissions are still there:</p>' + list(left) : '');
+            showAlertThenReload(text, { type: errors.length ? 'error' : 'warning', isHtml: true });
+        } else {
+            location.reload();
         }
     }, { isHtml: true, title: 'Permissions for a deleted bucket' });
     // Closed in any other way. The dialog can be hidden before the confirmation runs.
@@ -988,14 +1013,17 @@ async function deleteSelectedFiles(filePaths) {
         if (response.ok) {
             const result = await response.json();
 
+            if (result.errors?.length) {
+                console.warn('Deletion errors:', result.errors);
+            }
+            if (showDeletedBucketFolders(result.buckets, result.message)) {
+                return;
+            }
             if (result.deleted > 0) {
                 if (result.failed === 0) {
                     showAlert(`Successfully deleted ${result.deleted} item(s)`, 'success');
                 } else {
                     showAlert(`Deleted ${result.deleted} item(s), failed to delete ${result.failed} item(s)`, 'warning');
-                    if (result.errors && result.errors.length > 0) {
-                        console.warn('Deletion errors:', result.errors);
-                    }
                 }
 
                 // Reload the page to update the file list
@@ -1394,9 +1422,12 @@ async function deleteFile(filePath) {
         });
 
         if (response.ok) {
-            showAlert(`Successfully deleted "${filePath}"`, 'success');
-            // Reload the page to update the file list
-            window.location.reload();
+            const result = await response.json();
+            if (!showDeletedBucketFolders(result.buckets, `Successfully deleted "${filePath}"`)) {
+                showAlert(`Successfully deleted "${filePath}"`, 'success');
+                // Reload the page to update the file list
+                window.location.reload();
+            }
         } else {
             const error = await response.json();
             showAlert(`Failed to delete file: ${error.error || 'Unknown error'}`, 'error');

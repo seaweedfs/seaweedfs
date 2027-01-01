@@ -29,11 +29,13 @@ func TestDeleteBucketOffersToRemovePermissions(t *testing.T) {
 	stored := credential.BucketUser{Username: "<u>alice</u>", Actions: []string{"Read:b"}}
 	inFile := credential.BucketUser{Username: "file", Actions: []string{"Read:b"}, IsStatic: true}
 	deletedTable := "DELETE /api/s3tables/buckets?bucket=arn%3Ab"
+	deletedFolder, deletedFolders := "DELETE /api/files/delete", "DELETE /api/files/delete-multiple"
 	deleted, removed := "DELETE /api/s3/buckets/b", "DELETE /api/s3/buckets/b/permissions"
 	for name, tc := range map[string]struct {
 		users       []credential.BucketUser
 		confirm     bool
 		tableBucket bool
+		folders     []string // deleted in the file browser
 		requests    []string
 	}{
 		"no user":         {confirm: true, requests: []string{deleted}},
@@ -43,9 +45,14 @@ func TestDeleteBucketOffersToRemovePermissions(t *testing.T) {
 		"table, yes":      {users: []credential.BucketUser{stored}, confirm: true, tableBucket: true, requests: []string{deletedTable, removed}},
 		"table, no":       {users: []credential.BucketUser{stored}, tableBucket: true, requests: []string{deletedTable}},
 		"users of a file": {users: []credential.BucketUser{inFile}, confirm: true, requests: []string{deleted}},
+		"folder, no user": {folders: []string{"b"}, confirm: true, requests: []string{deletedFolder}},
+		"folder, yes":     {folders: []string{"b"}, users: []credential.BucketUser{stored}, confirm: true, requests: []string{deletedFolder, removed}},
+		"folder, no":      {folders: []string{"b"}, users: []credential.BucketUser{stored}, requests: []string{deletedFolder}},
+		"folders, yes":    {folders: []string{"b", "c"}, users: []credential.BucketUser{stored}, confirm: true, requests: []string{deletedFolders, removed, "DELETE /api/s3/buckets/c/permissions"}},
+		"folders, no":     {folders: []string{"b", "c"}, users: []credential.BucketUser{stored}, requests: []string{deletedFolders}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			input, err := json.Marshal(map[string]any{"script": string(script), "users": tc.users, "confirm": tc.confirm, "tableBucket": tc.tableBucket})
+			input, err := json.Marshal(map[string]any{"script": string(script), "users": tc.users, "confirm": tc.confirm, "tableBucket": tc.tableBucket, "folders": tc.folders})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -1,7 +1,7 @@
 // Deletes a bucket with the functions of the pages on a small stand-in for the DOM.
-// stdin: {script, users, confirm, tableBucket}, stdout: {requests, shown, reloads}.
+// stdin: {script, users, confirm, tableBucket, folders}, stdout: {requests, shown, reloads}.
 const vm = require('node:vm');
-const { script, users, confirm, tableBucket } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const { script, users, confirm, tableBucket, folders } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 
 const nothing = () => {};
 const requests = [];
@@ -26,6 +26,7 @@ Object.assign(globalThis, {
     fetch: async (path, options) => {
         requests.push(options.method + ' ' + path);
         if (!path.endsWith('/permissions')) confirmDeleteBucket('picked-meanwhile');
+        if (path.startsWith('/api/files/')) return { ok: true, json: async () => ({ deleted: folders.length, failed: 0, message: 'Deleted', buckets: users && folders.map(bucket => ({ bucket, users_with_permissions: users })) }) };
         return { ok: true, json: async () => path.endsWith('/permissions') ? {} : { bucket: 'b', message: 'Bucket deleted', users_with_permissions: users } };
     },
 });
@@ -35,6 +36,10 @@ confirmDeleteBucket('b');
     if (tableBucket) {
         vm.runInThisContext('s3tablesBucketDeleteModal = new bootstrap.Modal()');
         await deleteS3TablesBucket();
+    } else if (folders?.length === 1) {
+        await deleteFile('/buckets/' + folders[0]);
+    } else if (folders) {
+        await deleteSelectedFiles(folders.map(name => '/buckets/' + name));
     } else {
         await deleteBucket();
     }

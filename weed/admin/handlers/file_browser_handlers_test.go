@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -522,6 +524,88 @@ func TestViewFileOfAFileThatGrows(t *testing.T) {
 			}
 			if got.Viewable != (tc.reason == "") || len(got.Content) != tc.length || got.Reason != tc.reason {
 				t.Errorf("viewable %v with %d bytes, reason %q", got.Viewable, len(got.Content), got.Reason)
+			}
+		})
+	}
+}
+
+type deletingFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+}
+
+func (*deletingFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	if req.Name == "stays" {
+		return &filer_pb.DeleteEntryResponse{Error: "it stays"}, nil
+	}
+	return &filer_pb.DeleteEntryResponse{}, nil
+}
+
+func (*deletingFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/objects"}, nil
+}
+
+type usersOfBuckets struct {
+	iam_pb.UnimplementedSeaweedIdentityAccessManagementServer
+}
+
+func (usersOfBuckets) GetConfiguration(context.Context, *iam_pb.GetConfigurationRequest) (*iam_pb.GetConfigurationResponse, error) {
+	return &iam_pb.GetConfigurationResponse{Configuration: &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
+		{Name: "alice", Actions: []string{"Read:photos", "Write:lake", "List:stays", "Read:other"}},
+	}}}, nil
+}
+
+// A folder that is a bucket is deleted here too, and its users keep their permissions.
+func TestDeletedFolderOfABucketNamesItsUsers(t *testing.T) {
+	filerAddress := serveCreateFolderTest(t, func(s *grpc.Server) {
+		filer_pb.RegisterSeaweedFilerServer(s, &deletingFiler{})
+		iam_pb.RegisterSeaweedIdentityAccessManagementServer(s, usersOfBuckets{})
+	})
+	masterAddress := serveCreateFolderTest(t, func(s *grpc.Server) {
+		master_pb.RegisterSeaweedServer(s, &createFolderMaster{filer: filerAddress})
+	})
+	adminServer := dash.NewAdminServer(masterAddress, "", nil, "", 0, 0, "")
+	t.Cleanup(adminServer.Shutdown)
+	h := &FileBrowserHandlers{adminServer: adminServer}
+
+	type bucket struct {
+		Bucket string
+		Users  []struct{ Actions []string } `json:"users_with_permissions"`
+	}
+	for _, tc := range []struct {
+		name string
+		path any
+		want map[string]string
+	}{
+		{"bucket", "/objects/photos", map[string]string{"photos": "Read:photos"}},
+		{"table bucket", "/buckets/lake", map[string]string{"lake": "Write:lake"}},
+		{"bucket nobody can use", "/objects/unused", nil},
+		{"folder in a bucket", "/objects/unused/photos", nil},
+		{"folder elsewhere", "/home/photos", nil},
+		{"several", []string{"/objects/photos", "/objects/stays", "/buckets/lake", "/objects/photos/a"}, map[string]string{"photos": "Read:photos", "lake": "Write:lake"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			field, handler := "path", h.DeleteFile
+			if _, several := tc.path.([]string); several {
+				field, handler = "paths", h.DeleteMultipleFiles
+			}
+			body, err := json.Marshal(map[string]any{field: tc.path})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := httptest.NewRecorder()
+			handler(w, httptest.NewRequest(http.MethodDelete, "/", bytes.NewReader(body)))
+			var answer struct{ Buckets []bucket }
+			if err := json.Unmarshal(w.Body.Bytes(), &answer); err != nil || w.Code != http.StatusOK {
+				t.Fatalf("status %d, %v: %s", w.Code, err, w.Body)
+			}
+			got := map[string]string{}
+			for _, b := range answer.Buckets {
+				for _, user := range b.Users {
+					got[b.Bucket] += strings.Join(user.Actions, ",")
+				}
+			}
+			if !maps.Equal(got, tc.want) {
+				t.Errorf("buckets %v, want %v", got, tc.want)
 			}
 		})
 	}

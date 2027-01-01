@@ -5,17 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
+	"slices"
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
 var errBucketInUse = errors.New("the bucket exists, so its permissions are in use")
 
-// GetBucketUsers returns the users whose own actions name the bucket.
-func (s *AdminServer) GetBucketUsers(ctx context.Context, bucketName string) ([]credential.BucketUser, error) {
+func (s *AdminServer) loadBucketUsers(ctx context.Context) (*iam_pb.S3ApiConfiguration, error) {
 	if s.credentialManager == nil {
 		return nil, errors.New("credential manager not available")
 	}
@@ -23,7 +26,64 @@ func (s *AdminServer) GetBucketUsers(ctx context.Context, bucketName string) ([]
 	if err != nil {
 		return nil, fmt.Errorf("read the users: %w", err)
 	}
+	return config, nil
+}
+
+// GetBucketUsers returns the users whose own actions name the bucket.
+func (s *AdminServer) GetBucketUsers(ctx context.Context, bucketName string) ([]credential.BucketUser, error) {
+	config, err := s.loadBucketUsers(ctx)
+	if err != nil {
+		return nil, err
+	}
 	return credential.UsersOfBucket(config, bucketName), nil
+}
+
+// DeletedBucket names the users whose permissions name a deleted bucket: one
+// that gets this name later is open to them.
+type DeletedBucket struct {
+	Bucket  string                  `json:"bucket"`
+	Users   []credential.BucketUser `json:"users_with_permissions,omitempty"`
+	Warning string                  `json:"warning,omitempty"`
+}
+
+func (s *AdminServer) usersOfDeletedBuckets(ctx context.Context, bucketNames ...string) []DeletedBucket {
+	config, err := s.loadBucketUsers(ctx)
+	if err != nil {
+		glog.Warningf("users with permissions for the deleted buckets %q: %v", bucketNames, err)
+	}
+	var deleted []DeletedBucket
+	for _, bucketName := range bucketNames {
+		bucket := DeletedBucket{Bucket: bucketName}
+		if err != nil {
+			bucket.Warning = "Cannot tell which users still have permissions that name the bucket: " + err.Error()
+		} else {
+			bucket.Users = credential.UsersOfBucket(config, bucketName)
+		}
+		deleted = append(deleted, bucket)
+	}
+	return deleted
+}
+
+// DeletedBucketFolders returns the buckets among deleted paths that users still
+// have permissions for, or may have if the users cannot be read.
+func (s *AdminServer) DeletedBucketFolders(ctx context.Context, paths ...string) []DeletedBucket {
+	filerConfig, err := s.getFilerConfig()
+	if err != nil {
+		glog.Warningf("look for buckets in the deleted paths: %v", err)
+	}
+	var bucketNames []string
+	for _, p := range paths {
+		dir, name := path.Dir(p), path.Base(p)
+		if (dir == path.Clean(filerConfig.BucketsPath) || dir == s3tables.TablesPath) && !slices.Contains(bucketNames, name) {
+			bucketNames = append(bucketNames, name)
+		}
+	}
+	if len(bucketNames) == 0 {
+		return nil
+	}
+	return slices.DeleteFunc(s.usersOfDeletedBuckets(ctx, bucketNames...), func(bucket DeletedBucket) bool {
+		return len(bucket.Users) == 0 && bucket.Warning == ""
+	})
 }
 
 // RemoveDeletedBucketFromUsers removes the actions that name a bucket which no
