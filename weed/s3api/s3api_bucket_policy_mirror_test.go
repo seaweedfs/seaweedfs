@@ -1,9 +1,15 @@
 package s3api
 
 import (
+	"context"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func bucketEntryWithPolicy(name, policy string) *filer_pb.Entry {
@@ -108,6 +114,55 @@ func TestBucketPolicyMirrorOps(t *testing.T) {
 			}
 			if string(updatePolicy) != tc.updatePolicy {
 				t.Errorf("updatePolicy = %q, want %q", updatePolicy, tc.updatePolicy)
+			}
+		})
+	}
+}
+
+// The IAM mirror can be kept on the filer. Loading a bucket makes it the policy
+// of the bucket as it is now, whatever happened to it while no gateway ran.
+func TestLoadedBucketReplacesFormerPolicyInIAM(t *testing.T) {
+	policyFor := func(user string) []byte {
+		return []byte(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111122223333:user/` + user + `"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::team-1/*"}]}`)
+	}
+	for _, tc := range []struct {
+		name            string
+		policy, changed []byte // changed is set while the former policy is removed
+		allowed         string
+	}{
+		{name: "no policy"},
+		{name: "another policy", policy: policyFor("carol"), allowed: "carol"},
+		{name: "a policy set meanwhile", changed: policyFor("carol"), allowed: "carol"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, filer := newPolicyLoadTestServer(t)
+			manager := newTestIAMManager(t)
+			s3a.iam.SetIAMIntegration(NewS3IAMIntegration(manager, ""))
+			require.NoError(t, manager.UpdateBucketPolicy(context.Background(), policyLoadBucket, policyFor("bob")))
+
+			entry := filer.entries["/buckets/"+policyLoadBucket]
+			entry.Extended = map[string][]byte{}
+			if tc.policy != nil {
+				entry.Extended[BUCKET_POLICY_METADATA_KEY] = tc.policy
+			}
+			lookups := 0
+			filer.onLookup = func() {
+				if lookups++; lookups == 2 && tc.changed != nil {
+					entry.Extended[BUCKET_POLICY_METADATA_KEY] = tc.changed
+				}
+			}
+
+			_, code := s3a.getBucketConfig(policyLoadBucket)
+			require.Equal(t, s3err.ErrNone, code)
+			for _, user := range []string{"bob", "carol"} {
+				allowed, err := manager.IsActionAllowed(context.Background(), &integration.ActionRequest{
+					Principal:   "arn:aws:iam::111122223333:user/" + user,
+					Action:      "s3:GetObject",
+					Resource:    "arn:aws:s3:::team-1/key",
+					PolicyNames: []string{"none"},
+				})
+				require.NoError(t, err)
+				assert.Equal(t, user == tc.allowed, allowed, user)
 			}
 		})
 	}

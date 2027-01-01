@@ -261,6 +261,10 @@ func (s3a *S3ApiServer) getBucketConfig(bucket string) (*BucketConfig, s3err.Err
 
 	config := s3a.newBucketConfigFromEntry(bucket, entry)
 
+	if config.BucketPolicy == nil {
+		s3a.removeFormerBucketPolicyFromIAM(bucket)
+	}
+
 	// A cold load is the first time this gateway learns the bucket's policy
 	// exists, and the metadata subscription only mirrors changes - a policy
 	// that predates the IAM integration would otherwise never reach the
