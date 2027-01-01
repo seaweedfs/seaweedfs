@@ -80,6 +80,8 @@ type inFlightRequest struct {
 	// due counts the re-checks that are asked for and not done yet, so that one
 	// revalidate at a time uses req.
 	due atomic.Int64
+	// served is what recordServedObjectEntry keeps.
+	served atomic.Pointer[map[string][]byte]
 }
 
 func newInFlightRequests() *inFlightRequests {
@@ -115,7 +117,6 @@ func (iam *IdentityAccessManagement) abortWhenRevoked(f http.HandlerFunc, identi
 		}
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
-		ctx = context.WithValue(ctx, servedObjectEntriesKey{}, &sync.Map{})
 		r = r.WithContext(ctx)
 		bucket, _ := s3_constants.GetBucketAndObject(r)
 		admitted := time.Now()
@@ -141,33 +142,29 @@ func (iam *IdentityAccessManagement) abortWhenRevoked(f http.HandlerFunc, identi
 
 type inFlightRequestKey struct{}
 
-type servedObjectEntriesKey struct{}
-
 // recordServedObjectEntry keeps the entry a tracked request was authorized
 // against, so a re-check decides tag conditions on the version being served
-// rather than on the one current by then.
-func recordServedObjectEntry(r *http.Request, bucket, object string, extended map[string][]byte) {
-	if served, ok := r.Context().Value(servedObjectEntriesKey{}).(*sync.Map); ok {
-		served.Store(servedObjectKey(r, bucket, object), maps.Clone(extended))
+// rather than on the one current by then. An entry the handler authorizes for
+// anything else, such as the source of a copy, is not the one to check again.
+func recordServedObjectEntry(r *http.Request, bucket, object string, action Action, extended map[string][]byte) {
+	req, ok := r.Context().Value(inFlightRequestKey{}).(*inFlightRequest)
+	if !ok || action != req.action || policy_engine.RequestVersionId(r) != policy_engine.RequestVersionId(req.req) {
+		return
 	}
+	if ownBucket, ownObject := s3_constants.GetBucketAndObject(req.req); bucket != ownBucket || object != ownObject {
+		return
+	}
+	extended = maps.Clone(readObjectEntry(extended))
+	req.served.Store(&extended)
 }
 
-// servedObjectKey names the version too: a DeleteObjects request can have
-// several versions of a key.
-func servedObjectKey(r *http.Request, bucket, object string) string {
-	return bucket + "/" + object + "?versionId=" + r.URL.Query().Get("versionId")
-}
-
-func servedObjectEntry(r *http.Request, bucket, object string) (map[string][]byte, bool) {
-	served, ok := r.Context().Value(servedObjectEntriesKey{}).(*sync.Map)
-	if !ok {
-		return nil, false
+// recheckRequest returns the request to authorize again, with the tags of the
+// entry it serves once there is one.
+func (req *inFlightRequest) recheckRequest() *http.Request {
+	if served := req.served.Load(); served != nil {
+		return req.req.WithContext(policy_engine.WithExistingObjectTags(req.req.Context(), *served))
 	}
-	extended, found := served.Load(servedObjectKey(r, bucket, object))
-	if !found {
-		return nil, false
-	}
-	return extended.(map[string][]byte), true
+	return req.req
 }
 
 // untrackInFlight stops re-checking r before it stores a change to access,
@@ -315,7 +312,7 @@ func (iam *IdentityAccessManagement) deniesInFlight(req *inFlightRequest) bool {
 	})
 	defer overdue.Stop()
 	identity := iam.currentIdentity(req)
-	return identity == nil || iam.authorizeRequest(req.req, identity, req.action) != s3err.ErrNone
+	return identity == nil || iam.authorizeRequest(req.recheckRequest(), identity, req.action) != s3err.ErrNone
 }
 
 func (t *inFlightRequests) abortBecause(req *inFlightRequest, reason string) {
