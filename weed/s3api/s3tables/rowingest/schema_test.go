@@ -146,10 +146,10 @@ func TestWidthLimit(t *testing.T) {
 		{"column", []iceberg.Type{fixed(MaxSchemaWidth + 1)}, "c0", "is wider than"},
 		{"columns whose sum wraps", []iceberg.Type{fixed(8), fixed(math.MaxInt), fixed(math.MaxInt), fixed(2)}, "c1", "is wider than"},
 		{"list element", []iceberg.Type{list(101, fixed(math.MaxInt))}, "c0.element", "is wider than"},
-		{"columns", []iceberg.Type{fixed(half), fixed(half + 1)}, "", "in total"},
-		{"struct in a list", []iceberg.Type{list(101, &iceberg.StructType{FieldList: fields(102, fixed(half), fixed(half+1))})}, "c0.element", "in total"},
-		{"lists", []iceberg.Type{list(101, fixed(half)), list(102, list(103, fixed(half)))}, "", "in total"},
-		{"map", []iceberg.Type{&iceberg.MapType{KeyID: 101, KeyType: fixed(half), ValueID: 102, ValueType: fixed(half)}}, "", "in total"},
+		{"columns", []iceberg.Type{fixed(half), fixed(half + 1)}, "c1", "in total"},
+		{"struct in a list", []iceberg.Type{list(101, &iceberg.StructType{FieldList: fields(102, fixed(half), fixed(half+1))})}, "c0.element.c1", "in total"},
+		{"lists", []iceberg.Type{list(101, fixed(half)), list(102, list(103, fixed(half)))}, "c1", "in total"},
+		{"map", []iceberg.Type{&iceberg.MapType{KeyID: 101, KeyType: fixed(half), ValueID: 102, ValueType: fixed(half)}}, "c0", "in total"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

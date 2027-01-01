@@ -84,7 +84,7 @@ func compileStruct(f *field, fields []iceberg.NestedField, depth int) (*field, e
 		f.byID[child.id] = child
 		f.slot += child.slot
 		if f.width += child.width; f.width > MaxSchemaWidth {
-			return nil, &Error{Path: f.path, Reason: fmt.Sprintf("columns are wider than %d bytes in total", MaxSchemaWidth)}
+			return nil, &Error{Path: child.path, Reason: fmt.Sprintf("columns are wider than %d bytes in total", MaxSchemaWidth)}
 		}
 	}
 	return f, nil
