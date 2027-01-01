@@ -2,6 +2,7 @@ package app
 
 import (
     "fmt"
+    "net/url"
     "github.com/seaweedfs/seaweedfs/weed/admin/dash"
 )
 
@@ -205,7 +206,7 @@ templ ClusterEcShards(data dash.ClusterEcShardsData) {
                         if data.ShowCollectionColumn {
                             <td>
                                 if shard.Collection != "" {
-                                    <a href={ dash.PUrl(ctx, "/storage/ec-shards?collection=" + shard.Collection) } class="text-decoration-none">
+                                    <a href={ dash.PUrl(ctx, "/storage/ec-shards?collection=" + url.QueryEscape(shard.Collection)) } class="text-decoration-none">
                                         <span class="badge bg-info text-white">{shard.Collection}</span>
                                     </a>
                                 } else {
