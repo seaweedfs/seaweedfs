@@ -21,6 +21,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var (
@@ -238,6 +240,9 @@ func (fs *FilerServer) move(ctx context.Context, w http.ResponseWriter, r *http.
 	if err != nil {
 		if filer_pb.IsLockUnsettled(err) {
 			failedStatus = http.StatusServiceUnavailable
+		}
+		if status.Code(err) == codes.PermissionDenied {
+			failedStatus = http.StatusForbidden
 		}
 		err = fmt.Errorf("failed to move entry from '%s' to '%s', err: %s", src, dst, err)
 		writeJsonError(w, r, failedStatus, err)

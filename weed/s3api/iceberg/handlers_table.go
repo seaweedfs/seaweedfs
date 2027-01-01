@@ -840,6 +840,9 @@ func (s *Server) vendCredentials(r *http.Request, location string, access func()
 	}
 
 	bucket, prefix, err := parseS3Location(location)
+	if err == nil && bucket != getBucketFromPrefix(r) {
+		err = errors.New("the location is outside the table bucket of the request")
+	}
 	if err != nil {
 		glog.V(1).Infof("Iceberg: cannot vend credentials for %s: %v", location, err)
 		return nil
@@ -1031,10 +1034,10 @@ func (s *Server) handleDropTable(w http.ResponseWriter, r *http.Request) {
 	// subsequent CREATE TABLE at the same name (issue #9074) does not trip
 	// Trino's "non-empty location" pre-check. We only purge when the catalog
 	// told us a location: if GetTable above failed, there is no mapping to
-	// trust and we leave storage alone.
+	// trust and we leave storage alone, as we do for one in another bucket.
 	if storedMetadataLocation != "" {
 		if tableLoc := tableLocationFromMetadataLocation(storedMetadataLocation); tableLoc != "" {
-			if dataBucket, dataPath, parseErr := parseS3Location(tableLoc); parseErr == nil {
+			if dataBucket, dataPath, parseErr := parseS3Location(tableLoc); parseErr == nil && dataBucket == bucketName {
 				var holdsFiles func(filer_pb.SeaweedFilerClient, string) (bool, error)
 				if !storedCreatedAt.IsZero() {
 					holdsFiles = func(client filer_pb.SeaweedFilerClient, dir string) (bool, error) {

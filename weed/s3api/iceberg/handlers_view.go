@@ -319,7 +319,7 @@ func (s *Server) handleDropView(w http.ResponseWriter, r *http.Request) {
 
 	if storedMetadataLocation != "" {
 		if viewLoc := tableLocationFromMetadataLocation(storedMetadataLocation); viewLoc != "" {
-			if dataBucket, dataPath, parseErr := parseS3Location(viewLoc); parseErr == nil {
+			if dataBucket, dataPath, parseErr := parseS3Location(viewLoc); parseErr == nil && dataBucket == getBucketFromPrefix(r) {
 				holdsFiles := func(client filer_pb.SeaweedFilerClient, dir string) (bool, error) {
 					return s3tables.ViewHoldsFiles(r.Context(), client, dir, storedCreatedAt)
 				}
