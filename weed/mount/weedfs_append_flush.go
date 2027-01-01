@@ -80,7 +80,8 @@ func isAppendOutcomeError(err error) bool {
 // storing anything: the file was deleted, or deleted and created again, since
 // the handle read it. The record is not in the file and the handle keeps its
 // bytes; every later flush is refused the same way. It reaches the
-// application as EIO and is not retried.
+// application as EIO and is not retried, unless it is that no filer answered
+// (errAppendUnanswered).
 type appendRefusedError struct{ err error }
 
 func (e *appendRefusedError) Error() string {
@@ -346,7 +347,7 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	if capErr != nil {
 		// Whether the filer checks the conditions is not known: neither path
 		// is safe, so the flush fails with the handle keeping its bytes.
-		return true, &appendRefusedError{err: fmt.Errorf("read the filer's capabilities: %w", capErr)}
+		return true, &appendRefusedError{err: fmt.Errorf("%w about the filer's capabilities: %w", errAppendUnanswered, capErr)}
 	}
 	if !hasConditions {
 		// A filer that does not check must_exist would create a deleted file

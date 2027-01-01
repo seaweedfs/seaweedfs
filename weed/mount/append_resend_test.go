@@ -80,11 +80,21 @@ func (s *resendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToE
 	return resp, err
 }
 
+// unansweredAppends is how often a flush sends its record if no filer answers.
+const unansweredAppends = (metadataFlushRetries + 1) * appendResendAttempts
+
+// shortenAppendPauses has the flushes of a test try again at once.
+func shortenAppendPauses(t *testing.T) {
+	t.Helper()
+	pause, sleep := appendResendPause, metadataFlushSleep
+	appendResendPause = time.Millisecond
+	metadataFlushSleep = func(context.Context, time.Duration) {}
+	t.Cleanup(func() { appendResendPause, metadataFlushSleep = pause, sleep })
+}
+
 func newResendFlush(t *testing.T) (*WFS, *FileHandle, *resendFiler) {
 	t.Helper()
-	pause := appendResendPause
-	appendResendPause = time.Millisecond
-	t.Cleanup(func() { appendResendPause = pause })
+	shortenAppendPauses(t)
 	wfs, fh, fake := newAppendFlush(t, true)
 	fake.capabilities = append(fake.capabilities, filer_pb.CapabilityAppendResend)
 	resend := &resendFiler{appendFiler: fake}
@@ -193,7 +203,7 @@ func TestAppendThatGotNoLockIsSentAgainAsNew(t *testing.T) {
 // record as one that was never stored, for a file a peer rewrites meanwhile.
 func TestAppendKeptForWantOfALockIsSentAsNew(t *testing.T) {
 	wfs, fh, fake := newResendFlush(t)
-	fake.refuse, fake.refused = appendResendAttempts, filer_pb.LockUnsettledError("no lock")
+	fake.refuse, fake.refused = unansweredAppends, filer_pb.LockUnsettledError("no lock")
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("fsync = %v, want EIO", got)
 	}
@@ -232,7 +242,7 @@ func TestAppendWithALostReplyStaysAResendWithoutALock(t *testing.T) {
 // flush neither loses it nor stores it twice.
 func TestAppendWithoutAnAnswerIsKeptForTheNextFlush(t *testing.T) {
 	wfs, fh, fake := newResendFlush(t)
-	fake.dropReplies = appendResendAttempts
+	fake.dropReplies = unansweredAppends
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("fsync = %v, want EIO", got)
 	}
@@ -246,6 +256,47 @@ func TestAppendWithoutAnAnswerIsKeptForTheNextFlush(t *testing.T) {
 		t.Fatalf("the kept record went out as a new append: %v", fake.lastAppend)
 	}
 	wantFileOfThreeRecords(t, fh, fake.appendFiler)
+}
+
+// A filer that restarts can be away for longer than a record is sent again in one go. The
+// flush does not fail for that: one without an append goes on for longer, too.
+func TestAppendOutlastsAFilerThatIsAwayForAWhile(t *testing.T) {
+	wfs, fh, fake := newResendFlush(t)
+	fake.dropReplies = unansweredAppends - 1
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK", got)
+	}
+	wantAppends(t, fake, unansweredAppends)
+	wantFileOfThreeRecords(t, fh, fake.appendFiler)
+}
+
+// -retryTimeLimit says how long a program is to wait for a filer that is away.
+func TestAppendIsSentAgainUntilTheRetryTimeLimit(t *testing.T) {
+	limit, flushTimeout := util.RetryTotalTime, metadataFlushTimeout
+	t.Cleanup(func() { util.RetryTotalTime, metadataFlushTimeout = limit, flushTimeout })
+
+	metadataFlushTimeout, util.RetryTotalTime = 50*time.Millisecond, time.Minute
+	wfs, fh, fake := newResendFlush(t)
+	fake.dropReplies = unansweredAppends + 8
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake.appendFiler)
+
+	// Not for longer: the pauses count as well.
+	util.RetryTotalTime = 300 * time.Millisecond
+	wfs, fh, fake = newResendFlush(t)
+	fake.dropReplies = 1 << 20
+	start := time.Now()
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("close = %v, want EIO", got)
+	}
+	if took := time.Since(start); took < util.RetryTotalTime/2 || took > 2*util.RetryTotalTime {
+		t.Fatalf("the flush took %v with a limit of %v", took, util.RetryTotalTime)
+	}
+	if !fh.dirtyMetadata.Load() {
+		t.Fatal("the handle gave the record up")
+	}
 }
 
 // A refusal is not sent again.
@@ -327,7 +378,7 @@ func TestAppendIsNotSentAgainOverAPeersRewrite(t *testing.T) {
 // resend is refused, and the record is not placed twice.
 func TestKeptAppendIsNotSentAgainOverAPeersRewrite(t *testing.T) {
 	wfs, fh, fake := newResendFlush(t)
-	fake.dropReplies = appendResendAttempts
+	fake.dropReplies = unansweredAppends
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("fsync = %v, want EIO", got)
 	}
@@ -371,7 +422,7 @@ func TestAppendIsKeptWhileItsBaseCannotBeChecked(t *testing.T) {
 func TestKeptAppendAPeerEventShowsStoredTakesTheFilersOffset(t *testing.T) {
 	wfs, fh, fake := newResendFlush(t)
 	wfs.option.ConcurrentWriteMerge = true
-	fake.dropReplies = appendResendAttempts
+	fake.dropReplies = unansweredAppends
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("fsync = %v, want EIO", got)
 	}
@@ -407,9 +458,6 @@ func TestKeptAppendAPeerEventShowsStoredTakesTheFilersOffset(t *testing.T) {
 // filer has the record is then no sign that the handle has cut it since: an event that shows
 // it leaves it in the handle's entry, and neither flush takes it out of the file.
 func TestKeptAppendThatAPeriodicFlushSentToo(t *testing.T) {
-	sleep := metadataFlushSleep
-	metadataFlushSleep = func(context.Context, time.Duration) {}
-	t.Cleanup(func() { metadataFlushSleep = sleep })
 	for i := range 8 {
 		merge, periodic, behind := i&1 != 0, i&2 != 0, i&4 != 0
 		t.Run(fmt.Sprintf("merge %v periodic %v behind a peer's %v", merge, periodic, behind), func(t *testing.T) {
@@ -425,7 +473,7 @@ func TestKeptAppendThatAPeriodicFlushSentToo(t *testing.T) {
 				peerAppendsRecord(fake.appendFiler, "7,01637037d7", peerRecord)
 				want++
 			}
-			fake.dropReplies = appendResendAttempts
+			fake.dropReplies = unansweredAppends
 			if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 				t.Fatalf("fsync = %v, want EIO", got)
 			}
@@ -471,7 +519,7 @@ func TestPeriodicFlushLeavesAKeptAppendWhereTheFilerPutIt(t *testing.T) {
 			}
 			writeRecordAt(t, fh, int64(fake.entry().Attributes.FileSize), laterRecord)
 			peerAppendsRecord(fake.appendFiler, "7,01637037d7", peerRecord)
-			fake.dropReplies = appendResendAttempts
+			fake.dropReplies = unansweredAppends
 			if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 				t.Fatalf("fsync = %v, want EIO", got)
 			}
@@ -524,7 +572,7 @@ func TestKeptAppendKeepsALaterTruncate(t *testing.T) {
 			if behind {
 				peerAppendsRecord(fake.appendFiler, "7,01637037d7", peerRecord)
 			}
-			fake.dropReplies = appendResendAttempts
+			fake.dropReplies = unansweredAppends
 			if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 				t.Fatalf("fsync = %v, want EIO", got)
 			}

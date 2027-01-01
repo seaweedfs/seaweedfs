@@ -448,13 +448,11 @@ func TestNewFileWhoseRecordsAreNotAppended(t *testing.T) {
 // The filer appends the records to the other client's file, and none of its answers
 // arrives. The flush fails. The next one finds the records in the file.
 func TestAppendToANewFileWithoutAnAnswer(t *testing.T) {
-	pause := appendResendPause
-	appendResendPause = time.Millisecond
-	t.Cleanup(func() { appendResendPause = pause })
+	shortenAppendPauses(t)
 	wfs := newInvalidateTestWFS(t)
 	fake := attachAppendFiler(t, wfs)
 	fake.capabilities = append(fake.capabilities, filer_pb.CapabilityAppendResend)
-	startFakeFiler(t, wfs, &resendFiler{appendFiler: fake, dropReplies: appendResendAttempts})
+	startFakeFiler(t, wfs, &resendFiler{appendFiler: fake, dropReplies: unansweredAppends})
 	wfs.option.VolumeServerAccess = "direct"
 	peer := peerLog(nil)
 	fake.stored = proto.Clone(peer).(*filer_pb.Entry)

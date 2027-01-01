@@ -295,16 +295,21 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 		return fuse.Status(syscall.ENOSPC)
 	}
 
-	// The attempts share one budget, charged only for their filer calls.
+	// The attempts share one budget, charged only for their filer calls. It
+	// has room for a call that is retried until -retryTimeLimit.
 	var commit *commitBudget
 	if metadataTimeout > 0 {
 		commit = &commitBudget{left: metadataTimeout}
+		if commit.left < util.RetryTotalTime {
+			commit.left = util.RetryTotalTime
+		}
 	}
 
 	if err := retryMetadataFlushIf(ctx, func() error {
 		return wfs.flushMetadataToFiler(ctx, fh, dir, name, uid, gid, commit, publication)
 	}, func(err error) bool {
-		return !commit.spent() && !isPageUploadError(err) && !isAppendOutcomeError(err) && !isAppendRefusedError(err) && !errors.Is(err, errFlushOverQuota) && isRetryableFilerError(err)
+		refused := isAppendRefusedError(err) && !errors.Is(err, errAppendUnanswered)
+		return !commit.spent() && !isPageUploadError(err) && !isAppendOutcomeError(err) && !refused && !errors.Is(err, errFlushOverQuota) && isRetryableFilerError(err)
 	}, func(nextAttempt, totalAttempts int, backoff time.Duration, err error) {
 		glog.Warningf("%v fh %d flush: retrying metadata flush (attempt %d/%d) after %v: %v",
 			fileFullPath, fh.fh, nextAttempt, totalAttempts, backoff, err)
