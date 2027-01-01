@@ -37,6 +37,9 @@ const (
 	// testQuietFor is how long the quiet handlers work without reading or
 	// writing: well past the idle timeout.
 	testQuietFor = 3 * testIdleTimeout
+	// h2FramesIdleTimeout is the idle timeout for h2Frames. It also runs during
+	// the handshake, so a stall of the machine must not use it up.
+	h2FramesIdleTimeout = time.Second
 )
 
 // countingListener counts the connections it accepts.
@@ -476,11 +479,11 @@ func readH2Answer(fr *http2.Framer) (string, error) {
 // paused: when the client sends nothing more, the timeout closes the
 // connection, as before the pause covered HTTP/2.
 func TestHTTP2StreamLeftOpenIsNotPaused(t *testing.T) {
-	s := newIdleTimeoutTestServer(t, "h2", true)
+	s := newIdleTimeoutTestServerWith(t, "h2", true, h2FramesIdleTimeout, 2*h2FramesIdleTimeout)
 	c, fr := h2Frames(t, s)
 	writeH2Get(t, fr, "/quiet", false)
 	start := time.Now()
-	c.SetReadDeadline(start.Add(10 * testIdleTimeout))
+	c.SetReadDeadline(start.Add(10 * h2FramesIdleTimeout))
 	got, err := readH2Answer(fr)
 	if err == nil {
 		t.Fatalf("stream answered %q: its handler was not ended with the connection", got)
@@ -488,7 +491,7 @@ func TestHTTP2StreamLeftOpenIsNotPaused(t *testing.T) {
 	if errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatal("the server kept the connection of a stream that never ended")
 	}
-	if waited := time.Since(start); waited < testIdleTimeout/2 {
+	if waited := time.Since(start); waited < h2FramesIdleTimeout/2 {
 		t.Fatalf("the server ended the connection after %v (%v), before the idle timeout", waited, err)
 	}
 }
@@ -496,14 +499,14 @@ func TestHTTP2StreamLeftOpenIsNotPaused(t *testing.T) {
 // Once the client ends such a stream, the request is paused like one whose
 // HEADERS ended it: the quiet handler answers past the idle timeout.
 func TestHTTP2StreamEndedLaterIsPaused(t *testing.T) {
-	s := newIdleTimeoutTestServer(t, "h2", true)
+	s := newIdleTimeoutTestServerWith(t, "h2", true, h2FramesIdleTimeout, 2*h2FramesIdleTimeout)
 	c, fr := h2Frames(t, s)
 	writeH2Get(t, fr, "/quiet", false)
-	time.Sleep(testIdleTimeout / 2)
+	time.Sleep(testIdleTimeout)
 	if err := fr.WriteData(1, true, nil); err != nil {
 		t.Fatal(err)
 	}
-	c.SetReadDeadline(time.Now().Add(10 * testIdleTimeout))
+	c.SetReadDeadline(time.Now().Add(10 * h2FramesIdleTimeout))
 	got, err := readH2Answer(fr)
 	if err != nil {
 		t.Fatalf("answer %q, connection ended: %v", got, err)
@@ -517,14 +520,14 @@ func TestHTTP2StreamEndedLaterIsPaused(t *testing.T) {
 // the open stream gets the body's end from that read, not by reading beside
 // it, and the request is paused once the stream ends.
 func TestHTTP2BodyReadWaitsForTheBackgroundRead(t *testing.T) {
-	s := newIdleTimeoutTestServer(t, "h2", true)
+	s := newIdleTimeoutTestServerWith(t, "h2", true, 10*h2FramesIdleTimeout, 0)
 	c, fr := h2Frames(t, s)
 	writeH2Get(t, fr, "/handling", false)
 	time.Sleep(testIdleTimeout / 4)
 	if err := fr.WriteData(1, true, nil); err != nil {
 		t.Fatal(err)
 	}
-	c.SetReadDeadline(time.Now().Add(10 * testIdleTimeout))
+	c.SetReadDeadline(time.Now().Add(10 * h2FramesIdleTimeout))
 	got, err := readH2Answer(fr)
 	if err != nil {
 		t.Fatalf("answer %q, connection ended: %v", got, err)
