@@ -208,3 +208,24 @@ func TestPosixLockLeaseStartsWithTheGrant(t *testing.T) {
 		}
 	}
 }
+
+// A mount tries an unlock again that took too long, and may lock again after that.
+// The first one must not take the new lock away when it goes on. A mount of an
+// earlier release does not try again.
+func TestPosixLockLateUnlock(t *testing.T) {
+	late, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	gone, leave := context.WithCancel(context.Background())
+	leave()
+	for name, ctx := range map[string]context.Context{"late": late, "cancelled": gone} {
+		for _, leased := range []bool{true, false} {
+			fs := newPosixTestServer(t)
+			lk := pbLock(0, 99, posixlock.Write, 1, 1, 7, false)
+			posixOp(t, fs, filer_pb.PosixLockOp_TRY_LOCK, lk)
+			_, err := fs.PosixLock(ctx, &filer_pb.PosixLockRequest{Key: "s3.fuse.lock:/x", Op: filer_pb.PosixLockOp_UNLOCK, Lock: lk, Leased: leased})
+			if held := len(fs.posixLocks.Held("s3.fuse.lock:/x")) == 1; held != leased || (err != nil) != leased {
+				t.Errorf("%s, leased %v: still locked %v, %v", name, leased, held, err)
+			}
+		}
+	}
+}

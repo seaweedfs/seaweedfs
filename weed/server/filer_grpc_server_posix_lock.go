@@ -124,6 +124,10 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 	lk.Principal = principal
 	session := lk.Session()
 
+	if req.Leased && callerGaveUp(ctx) {
+		return &filer_pb.PosixLockResponse{}, status.Errorf(codes.DeadlineExceeded, "posix lock %s: %v came too late", req.Key, req.Op)
+	}
+
 	resp := &filer_pb.PosixLockResponse{}
 	switch req.Op {
 	case filer_pb.PosixLockOp_TRY_LOCK:
@@ -191,6 +195,14 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 		return &filer_pb.PosixLockResponse{}, fmt.Errorf("unknown posix lock op %v", req.Op)
 	}
 	return resp, nil
+}
+
+// callerGaveUp reports whether the caller of ctx does not wait for the answer any
+// more. A mount with leases tries an unlock again then, and may have got a new lock
+// in the meantime, which the late call would take away.
+func callerGaveUp(ctx context.Context) bool {
+	deadline, limited := ctx.Deadline()
+	return ctx.Err() != nil || limited && !time.Now().Before(deadline)
 }
 
 // posixLockAuthority derives who a PosixLock request acts for. A request the
