@@ -30,6 +30,7 @@ var gatewayAttributeSamples = []string{
 	s3_constants.AmzObjectTaggingPrefix + "team",
 	s3_constants.AmzIdentityId,
 	"s3-bucket-policy",
+	"s3vectors-policy",
 }
 
 func scopedWrites(fs *FilerServer) map[string]func(ctx context.Context, dir string, entry *filer_pb.Entry) error {
@@ -309,5 +310,32 @@ func TestUploadDoesNotReplaceDirectory(t *testing.T) {
 	servePathScoped(t, fs, http.StatusInternalServerError, true, r)
 	if got := store.entries["/buckets/b"]; got == nil || got.Quota != 1<<20 {
 		t.Fatalf("bucket entry = %+v", got)
+	}
+}
+
+// An upload that ends keeps the attributes of the file as they are then, also if
+// the owner changes them while it is finished.
+func TestPathScopedTusUploadKeepsAnACLSetMeanwhile(t *testing.T) {
+	const path = "/buckets/b/f.txt"
+	fs, store := newPathScopeServer(t)
+	store.entries[path] = newFileEntry(path, 3)
+	store.entries[path].Extended = map[string][]byte{s3_constants.ExtAmzAclKey: []byte("before")}
+	store.afterOp = func(op string, p util.FullPath) {
+		if _, name := p.DirAndName(); op == "insert" && name == TusConsumedFileName {
+			store.mu.Lock()
+			store.entries[path].Extended = map[string][]byte{s3_constants.ExtAmzAclKey: []byte("since")}
+			store.mu.Unlock()
+		}
+	}
+	r := httptest.NewRequest(http.MethodPost, "/.tus"+path, http.NoBody)
+	r.Header.Set("Tus-Resumable", TusVersion)
+	r.Header.Set("Upload-Length", "0")
+	servePathScoped(t, fs, http.StatusCreated, false, r)
+	got, err := store.FindEntry(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acl := string(got.Extended[s3_constants.ExtAmzAclKey]); acl != "since" || got.FileSize != 0 {
+		t.Errorf("acl = %q, size = %d, want the ACL set meanwhile on the new file", acl, got.FileSize)
 	}
 }

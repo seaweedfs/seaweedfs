@@ -119,6 +119,7 @@ var gatewayAttributePrefixes = []string{
 	ExtAmzPrefix,
 	ExtS3TablesPrefix,
 	AmzObjectTaggingPrefix,
+	"s3vectors-",
 	"s3-", // the owner, the policy and the lifecycle configuration of a bucket
 	"Lock-Default-",
 }
