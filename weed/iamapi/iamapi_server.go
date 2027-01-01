@@ -27,6 +27,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -316,12 +318,7 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 		existing, found := currentManaged[name]
 		if !found {
 			if cErr := iama.credentialManager.CreatePolicy(ctx, name, doc); cErr != nil {
-				text, mErr := json.Marshal(doc)
-				if mErr != nil {
-					return fmt.Errorf("marshal policy %s: %w", name, mErr)
-				}
-				content := string(text)
-				if _, refused := GetPolicyDocument(&content); refused != nil {
+				if status.Code(cErr) == codes.InvalidArgument && !acceptable(doc) {
 					unkept.Policies[name] = doc
 					continue
 				}
@@ -413,6 +410,17 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 		return nil
 	}
 	return iama.writeLegacyPolicies(ctx, &unkept)
+}
+
+// acceptable reports whether a request could bring this policy.
+func acceptable(doc policy_engine.PolicyDocument) bool {
+	content, err := json.Marshal(doc)
+	if err != nil {
+		return false
+	}
+	text := string(content)
+	_, err = GetPolicyDocument(&text)
+	return err == nil
 }
 
 // writeLegacyPolicies serializes the given Policies struct to the legacy

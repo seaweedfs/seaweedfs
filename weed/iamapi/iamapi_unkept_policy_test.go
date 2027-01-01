@@ -76,13 +76,8 @@ func (s *strictStore) CreatePolicy(ctx context.Context, name string, document po
 	if s.down {
 		return status.Error(codes.Unavailable, "no filer")
 	}
-	content, err := json.Marshal(document)
-	if err != nil {
-		return err
-	}
-	text := string(content)
-	if _, err := GetPolicyDocument(&text); err != nil {
-		return status.Error(codes.InvalidArgument, err.Error())
+	if !acceptable(document) {
+		return status.Error(codes.InvalidArgument, "unsupported policy version: ")
 	}
 	return s.MemoryStore.CreatePolicy(ctx, name, document)
 }
@@ -112,6 +107,10 @@ func TestRefusedManagedPolicyDoesNotFailOtherWrites(t *testing.T) {
 	policies = Policies{}
 	require.NoError(t, configure.GetPolicies(&policies))
 	assert.Contains(t, policies.Policies, "old")
+
+	store.down = true
+	assert.Error(t, configure.PutPolicies(&policies), "the filer did not refuse the old policy")
+	store.down = false
 
 	delete(policies.Policies, "old")
 	require.NoError(t, configure.PutPolicies(&policies))
