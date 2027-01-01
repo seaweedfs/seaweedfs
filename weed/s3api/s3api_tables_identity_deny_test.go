@@ -125,3 +125,27 @@ func TestS3TablesSessionOfTheOwner(t *testing.T) {
 		})
 	}
 }
+
+// A Deny on the encryption of a new table bucket is judged by the one in the request.
+func TestCreateTableBucketDenyOnEncryption(t *testing.T) {
+	const aes256 = `,"encryptionConfiguration":{"sseAlgorithm":"AES256"}`
+	for name, tt := range map[string]struct {
+		operator, encryption string
+		code                 int
+		message              string
+	}{
+		"required and requested":     {"StringNotEquals", aes256, http.StatusOK, ""},
+		"required and not requested": {"StringNotEquals", "", http.StatusForbidden, "not authorized to create table buckets"},
+		"refused and requested":      {"StringEquals", aes256, http.StatusForbidden, "not authorized to create table buckets"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s3a, router, _ := newRowsTestServerOnFiler(t)
+			require.NoError(t, s3a.iam.PutPolicy("encryption", `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3tables:CreateTableBucket","Resource":"*",`+
+				`"Condition":{"`+tt.operator+`":{"s3tables:SSEAlgorithm":"AES256"}}}]}`))
+			require.NoError(t, s3a.iam.UpsertIdentity(&iam_pb.Identity{Name: "ops", Actions: []string{"Admin"}, PolicyNames: []string{"encryption"},
+				Account: &iam_pb.Account{Id: "admin"}, Credentials: []*iam_pb.Credential{{AccessKey: "ops", SecretKey: "ops-secret"}}}))
+			ops := credentials.NewStaticCredentials("ops", "ops-secret", "")
+			requireTables(t, tt.code, tt.message, router, ops, http.MethodPut, "/buckets", `{"name":"another-bucket"`+tt.encryption+`}`)
+		})
+	}
+}
