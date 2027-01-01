@@ -212,8 +212,10 @@ func TestAuthBearerRunsHandler(t *testing.T) {
 	fresh := mintTestToken(t, "AKID123", "secret456", now, now.Add(time.Hour))
 
 	var gotIdentity string
+	var gotEnd int64
 	handler := s.Auth(func(w http.ResponseWriter, r *http.Request) {
 		gotIdentity = s3_constants.GetIdentityNameFromContext(r)
+		gotEnd = s3_constants.CatalogTokenExpirationFromContext(r.Context())
 		w.WriteHeader(http.StatusOK)
 	})
 
@@ -230,6 +232,9 @@ func TestAuthBearerRunsHandler(t *testing.T) {
 	}
 	if gotIdentity != "testuser" {
 		t.Fatalf("identity in context = %q, want testuser", gotIdentity)
+	}
+	if want := now.Add(time.Hour).Unix(); gotEnd != want {
+		t.Fatalf("end of the token in context = %d, want %d", gotEnd, want)
 	}
 }
 
