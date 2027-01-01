@@ -247,7 +247,7 @@ func (store *ElasticStore) listDirectoryEntries(
 	ctx context.Context, fullpath weed_util.FullPath, startFileName string, inclusive bool, limit int64, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
 	first := true
 	index := getIndex(fullpath, true)
-	nextStart := ""
+	after := ""
 	parentId := weed_util.Md5String([]byte(fullpath))
 	if _, err = store.client.Refresh(index).Do(ctx); err != nil {
 		if elastic.IsNotFound(err) {
@@ -259,17 +259,15 @@ func (store *ElasticStore) listDirectoryEntries(
 	}
 	for {
 		result := &elastic.SearchResult{}
-		if (startFileName == "" && first) || inclusive {
+		if first && (startFileName == "" || inclusive) {
 			if result, err = store.search(ctx, index, parentId); err != nil {
 				glog.ErrorfCtx(ctx, "search (%s,%s,%t,%d) %v.", string(fullpath), startFileName, inclusive, limit, err)
 				return
 			}
 		} else {
-			fullPath := string(fullpath) + "/" + startFileName
-			if !first {
-				fullPath = nextStart
+			if first {
+				after = weed_util.Md5String([]byte(string(fullpath) + "/" + startFileName))
 			}
-			after := weed_util.Md5String([]byte(fullPath))
 			if result, err = store.searchAfter(ctx, index, parentId, after); err != nil {
 				glog.ErrorfCtx(ctx, "searchAfter (%s,%s,%t,%d) %v.", string(fullpath), startFileName, inclusive, limit, err)
 				return
@@ -277,6 +275,7 @@ func (store *ElasticStore) listDirectoryEntries(
 		}
 		first = false
 		for _, hit := range result.Hits.Hits {
+			after = hit.Id
 			esEntry := &ESEntry{
 				ParentId: "",
 				Entry:    &filer.Entry{},
@@ -286,7 +285,6 @@ func (store *ElasticStore) listDirectoryEntries(
 				if limit < 0 {
 					return lastFileName, nil
 				}
-				nextStart = string(esEntry.Entry.FullPath)
 				fileName := esEntry.Entry.FullPath.Name()
 				if fileName == startFileName && !inclusive {
 					continue
