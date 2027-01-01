@@ -292,11 +292,12 @@ func (f *s3VersionFlattener) uploadNullLatest(objectKey, versionsDir util.FullPa
 
 // latestVersionFileName returns the name of the newest version file under
 // versionsDir by version-id order — delete markers included, the upload
-// resolves them to a flat delete — or "" when no version entry remains. It
+// resolves them to a flat delete — or "" when no version entry remains. A null
+// delete marker has no time in its id, so its mtime is compared instead. It
 // paginates: the filer caps one request at DirListingLimit, and old-format
 // version names sort oldest-first, so a single page can miss the true latest.
 func latestVersionFileName(ctx context.Context, filerClient filer_pb.FilerClient, versionsDir util.FullPath) (string, error) {
-	var latestName, latestId string
+	var latest, nullMarker *filer_pb.Entry
 	err := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		startFrom := ""
 		for {
@@ -309,8 +310,12 @@ func latestVersionFileName(ctx context.Context, filerClient filer_pb.FilerClient
 				}
 				lastName = entry.Name
 				versionId := s3api.VersionIdFromEntry(entry)
-				if versionId != "" && (latestId == "" || s3api.CompareVersionIds(versionId, latestId) < 0) {
-					latestId, latestName = versionId, entry.Name
+				switch {
+				case versionId == "":
+				case versionId == "null":
+					nullMarker = entry
+				case latest == nil || s3api.CompareVersionIds(versionId, s3api.VersionIdFromEntry(latest)) < 0:
+					latest = entry
 				}
 				return nil
 			}, startFrom, false, filer.PaginationSize); err != nil {
@@ -322,7 +327,10 @@ func latestVersionFileName(ctx context.Context, filerClient filer_pb.FilerClient
 			startFrom = lastName
 		}
 	})
-	return latestName, err
+	if s3api.SelectLatestVersionId([]*filer_pb.Entry{latest, nullMarker}) == "null" {
+		latest = nullMarker
+	}
+	return latest.GetName(), err
 }
 
 func (f *s3VersionFlattener) uploadLatest(objectKey, sourceKey util.FullPath, signatures []int32) error {
