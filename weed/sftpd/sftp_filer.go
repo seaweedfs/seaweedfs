@@ -1067,32 +1067,69 @@ const extUploadIdKey = needle.PairNamePrefix + "X-Sftp-Upload-Id"
 // setUploadedStat sets the owner and the attributes of the upload uploadId that
 // the filer has stored. The entry is written back whole, so it is read again if
 // it changed since the read, by a legal hold for one. A file that replaced the
-// upload is left alone.
+// upload is left alone; a filer that does not show the upload yet is asked again.
 func (fs *SftpServer) setUploadedStat(absPath, uploadId string, principal user.Principal, stats []fileStat) error {
 	dir, _ := util.FullPath(absPath).DirAndName()
 	for attempt := 1; ; attempt++ {
 		entry, err := fs.getEntry(absPath)
-		if err != nil {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if string(entry.Extended[extUploadIdKey]) != uploadId {
-			return nil
+		if err != nil || string(entry.Extended[extUploadIdKey]) != uploadId {
+			stored, askErr := fs.ownerHoldsUpload(absPath, uploadId)
+			if askErr != nil {
+				return askErr
+			}
+			if !stored {
+				return err
+			}
+			err = errUploadNotShown
+		} else {
+			read := proto.Clone(entry).(*filer_pb.Entry)
+			delete(entry.Extended, extUploadIdKey)
+			if principal != nil {
+				entry.Attributes.Uid = principal.Uid()
+				entry.Attributes.Gid = principal.Gid()
+			}
+			for _, st := range stats {
+				applyFileStat(entry, st.flags, st.attrs)
+			}
+			if err = fs.updateEntry(dir, entry, read); !errors.Is(err, errEntryChanged) {
+				return err
+			}
 		}
-		read := proto.Clone(entry).(*filer_pb.Entry)
-		delete(entry.Extended, extUploadIdKey)
-		if principal != nil {
-			entry.Attributes.Uid = principal.Uid()
-			entry.Attributes.Gid = principal.Gid()
-		}
-		for _, st := range stats {
-			applyFileStat(entry, st.flags, st.attrs)
-		}
-		err = fs.updateEntry(dir, entry, read)
-		if !errors.Is(err, errEntryChanged) || attempt == setUploadedStatAttempts {
+		if attempt == setUploadedStatAttempts {
 			return err
 		}
 		time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
 	}
+}
+
+var errUploadNotShown = errors.New("the filer does not show the upload yet")
+
+// ownerHoldsUpload asks the filer that owns the writes of absPath whether the
+// path still holds the upload. Another filer may not have replayed it yet.
+func (fs *SftpServer) ownerHoldsUpload(absPath, uploadId string) (held bool, err error) {
+	err = fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
+			LockKey:  absPath,
+			RouteKey: s3_constants.ObjectWriteRouteKeyPrefix + absPath,
+			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+				Kind:     filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL,
+				ExtKey:   extUploadIdKey,
+				ExtValue: uploadId,
+			}}},
+		})
+		if err != nil {
+			return err
+		}
+		held = resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED
+		if resp.Error != "" && !held {
+			return errors.New(resp.Error)
+		}
+		return nil
+	})
+	return held, err
 }
 
 // applyBucketDefaultRetention gives a new object its bucket's default Object

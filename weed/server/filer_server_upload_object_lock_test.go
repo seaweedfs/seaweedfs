@@ -122,6 +122,31 @@ func TestUploadRefusesEntryLockedAtItsWriteOwner(t *testing.T) {
 	}
 }
 
+// A filer with its own store answers a transaction that is only a condition from
+// the entry of the write owner.
+func TestConditionIsCheckedAtTheWriteOwner(t *testing.T) {
+	c := newTwoFilers(t)
+	own := newRenameTestFiler(t, newRenameTestStore())
+	own.Dlm = c.fsA.filer.Dlm
+	c.fsA.filer = own
+	sharedWriteRing(c)
+	p := c.keyOwnedBy(t, c.addrB, c.addrB)
+	stored := newFileEntry(string(p), 7)
+	stored.Extended = map[string][]byte{"id": []byte("mine")}
+	require.NoError(t, c.store.InsertEntry(t.Context(), stored))
+	for id, want := range map[string]filer_pb.FilerError{"mine": filer_pb.FilerError_PRECONDITION_FAILED, "other": filer_pb.FilerError_OK} {
+		resp, err := c.fsA.ObjectTransaction(t.Context(), &filer_pb.ObjectTransactionRequest{
+			LockKey:  string(p),
+			RouteKey: entryRouteKey(p),
+			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+				Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: "id", ExtValue: id,
+			}}},
+		})
+		require.NoError(t, err)
+		require.Equal(t, want, resp.ErrorCode, id)
+	}
+}
+
 // handedOverStore refuses the first insert, as the copy of a bucket that got
 // another owner does, after calling onRefusal.
 type handedOverStore struct {

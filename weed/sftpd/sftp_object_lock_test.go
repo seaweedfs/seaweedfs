@@ -47,6 +47,8 @@ type lockTestFiler struct {
 	beforeUpdate func()
 	// afterLookup runs under mu once a lookup of key has been answered.
 	afterLookup func(key string)
+	// atOwner holds what the write owner stored and this filer lacks so far.
+	atOwner map[string]*filer_pb.Entry
 }
 
 func (f *lockTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -257,6 +259,24 @@ func (f *lockTestFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntry
 	f.updates++
 	f.lastUpdate = req
 	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+func (f *lockTestFiler) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(req.Mutations) > 0 || req.RouteKey != s3_constants.ObjectWriteRouteKeyPrefix+req.LockKey {
+		return &filer_pb.ObjectTransactionResponse{Error: "want only a condition, at the write owner"}, nil
+	}
+	current, ok := f.atOwner[req.LockKey]
+	if !ok {
+		current = f.entries[req.LockKey]
+	}
+	for _, c := range req.GetCondition().GetClauses() {
+		if v, ok := current.GetExtended()[c.ExtKey]; ok && string(v) == c.ExtValue {
+			return &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+		}
+	}
+	return &filer_pb.ObjectTransactionResponse{}, nil
 }
 
 func TestWriteAndSetstatRefuseProtectedEntries(t *testing.T) {
@@ -635,6 +655,92 @@ func TestUploadedStatKeepsLaterChanges(t *testing.T) {
 				t.Fatalf("the id of the upload stays on the entry")
 			}
 		})
+	}
+}
+
+// A filer can show the entry from before an upload that the write owner has
+// stored. That is not a file that replaced the upload.
+func TestUploadedStatWaitsForTheUpload(t *testing.T) {
+	const p = "/buckets/b/f"
+	upload := func(id string) *filer_pb.Entry {
+		e := lockedEntry("f", map[string]string{extUploadIdKey: id})
+		e.Attributes = &filer_pb.FuseAttributes{FileMode: 0644}
+		return e
+	}
+	for _, c := range []struct {
+		name    string
+		shown   *filer_pb.Entry // by the filer, before it has replayed the owner
+		atOwner *filer_pb.Entry
+		arrives bool
+		updates int
+		wantErr error
+	}{
+		{"over a file", lockedEntry("f", nil), upload("mine"), true, 1, nil},
+		{"over an upload", upload("earlier"), upload("mine"), true, 1, nil},
+		{"new file", nil, upload("mine"), true, 1, nil},
+		{"never shown", lockedEntry("f", nil), upload("mine"), false, 0, errUploadNotShown},
+		{"new file never shown", nil, upload("mine"), false, 0, errUploadNotShown},
+		{"replaced at the owner", lockedEntry("f", nil), upload("later"), false, 0, nil},
+		{"removed", nil, nil, false, 0, os.ErrNotExist},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			entries := map[string]*filer_pb.Entry{}
+			if c.shown != nil {
+				entries[p] = c.shown
+			}
+			fs, fake := newLockTestServer(t, entries)
+			if c.atOwner != nil {
+				fake.atOwner = map[string]*filer_pb.Entry{p: c.atOwner}
+			}
+			lookups := 0
+			fake.afterLookup = func(string) {
+				if lookups++; c.arrives && lookups == 2 {
+					fake.entries[p] = c.atOwner
+				}
+			}
+			if err := fs.setUploadedStat(p, "mine", fs.currentPrincipal(), nil); !errors.Is(err, c.wantErr) {
+				t.Fatalf("got %v, want %v", err, c.wantErr)
+			}
+			if fake.updates != c.updates {
+				t.Fatalf("%d updates, want %d", fake.updates, c.updates)
+			}
+			if c.updates > 0 && fake.lastUpdate.Entry.Attributes.Uid != 1000 {
+				t.Fatalf("stored %v, want the new owner", fake.lastUpdate.Entry)
+			}
+		})
+	}
+}
+
+// The data of a sparse upload ends before the file does. Close fails if that
+// size could not be stored.
+func TestSparseUploadFailsWithoutItsSize(t *testing.T) {
+	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+		"/buckets/b":   {Name: "b", IsDirectory: true},
+		"/buckets/b/f": {Name: "f"},
+	})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		fake.mu.Lock()
+		fake.atOwner = map[string]*filer_pb.Entry{r.URL.Path: lockedEntry("f", map[string]string{extUploadIdKey: r.Header.Get(extUploadIdKey)})}
+		fake.mu.Unlock()
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(ts.Close)
+	_, grpcPort, _ := net.SplitHostPort(fs.filerAddr.ToGrpcAddress())
+	fs.filerAddr = pb.ServerAddress(strings.TrimPrefix(ts.URL, "http://") + "." + grpcPort)
+
+	w, err := fs.newFileWriter(uploadRequest("/b/f"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := w.WriteAt([]byte("x"), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := w.(*SeaweedSftpFileWriter).tmpFile.Truncate(1 << 20); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	if err := w.(io.Closer).Close(); !errors.Is(err, errUploadNotShown) {
+		t.Fatalf("close: got %v, want %v", err, errUploadNotShown)
 	}
 }
 
