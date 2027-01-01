@@ -779,7 +779,6 @@ func processCreateEvent(
 	// RemoteEntry for the logical key is semantically wrong.
 	// Replay is safe because S3 PutObject is idempotent.
 	if isRewrittenVersion {
-		versionUploads.remember(dest, remoteEntry, true)
 		return nil
 	}
 	return updateLocalEntry(filerClient, message.NewParentPath, message.NewEntry, remoteEntry, client, dest)
@@ -803,17 +802,11 @@ func processDeleteEvent(
 ) error {
 	message := resp.EventNotification
 	// Skip deletion of internal version files; individual version
-	// deletes should not propagate to the remote object, but for the last one
+	// deletes should not propagate to the remote object
 	if isVersionedPath(resp.Directory, message.OldEntry) {
-		if newParent, newName, ok := rewriteVersionedSourcePath(resp.Directory, message.OldEntry); ok {
-			key := util.NewFullPath(newParent, newName)
-			dest := toRemoteStorageLocation(util.FullPath(mountedDir), key, remoteStorageMountLocation)
-			if releasesVersionLock(message.OldEntry, nil) {
-				if err := syncKeptDeleteMarker(client, filerSource, resp.Directory, dest); err != nil {
-					return err
-				}
-			}
-			return syncLastVersionDelete(client, filerSource, key, resp, dest)
+		if newParent, newName, ok := rewriteVersionedSourcePath(resp.Directory, message.OldEntry); ok && releasesVersionLock(message.OldEntry, nil) {
+			dest := toRemoteStorageLocation(util.FullPath(mountedDir), util.NewFullPath(newParent, newName), remoteStorageMountLocation)
+			return syncKeptDeleteMarker(client, filerSource, resp.Directory, dest)
 		}
 		glog.V(2).Infof("skipping delete of internal version path: %s/%s", resp.Directory, message.OldEntry.Name)
 		return nil
@@ -2102,67 +2095,6 @@ func syncKeptDeleteMarker(
 		return err
 	}
 	return syncDeleteMarker(client, filerClient, &filer_pb.EventNotification{NewParentPath: versionsDir, NewEntry: marker}, dest)
-}
-
-// versionUploads remembers the versions this process wrote to their key. The
-// record is apart from recentUploads: a delete of the null version goes by that
-// one, and leaves the object of a version.
-var versionUploads = newUploadTracker()
-
-// syncLastVersionDelete deletes the remote object of key once resp has deleted
-// the last version: a mount would read it as an object that is still there.
-// One from before that version or after its delete is not a version, and stays,
-// as does the object of an entry at key.
-func syncLastVersionDelete(
-	client remote_storage.RemoteStorageClient,
-	filerClient filer_pb.FilerClient,
-	key util.FullPath,
-	resp *filer_pb.SubscribeMetadataResponse,
-	dest *remote_pb.RemoteStorageLocation,
-) error {
-	version := resp.EventNotification.OldEntry
-	if isDeleteMarker(version) || filer.IsMetadataOnlyDelete(version) {
-		return nil
-	}
-	var versioned bool
-	var null *filer_pb.Entry
-	if err := filerClient.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) (err error) {
-		ctx, cancel := lookupContext()
-		defer cancel()
-		if versioned, err = filer.HasVersions(ctx, c, key); versioned || err != nil {
-			return err
-		}
-		dir, name := util.FullPath(strings.TrimSuffix(string(key), "/")).DirAndName()
-		// a fetch would import the remote object as the null version
-		resp, err := filer_pb.LookupEntry(ctx, c, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name, SkipRemoteFetch: true})
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			return nil
-		}
-		null = resp.GetEntry()
-		return err
-	}); err != nil || versioned {
-		return err
-	}
-	live, err := client.StatFile(dest)
-	if errors.Is(err, remote_storage.ErrRemoteObjectNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	uploaded := versionUploads.remembered(dest)
-	isVersion := uploaded != nil && remote_storage.StillCurrent(uploaded, live) ||
-		live.RemoteMtime >= version.GetAttributes().GetMtime() && live.RemoteMtime <= time.Unix(0, eventTimeNs(resp)).Unix()
-	if !isVersion || null != nil && (!isRemoteOnly(null) || remote_storage.StillCurrent(null.RemoteEntry, live)) {
-		glog.V(0).Infof("keep %s: it is not the deleted version", remote_storage.FormatLocation(dest))
-		return nil
-	}
-	glog.V(0).Infof("delete %s: the last version is deleted", remote_storage.FormatLocation(dest))
-	if err := deleteRemoteFileIfUnchanged(client, dest, live); err != nil {
-		return err
-	}
-	versionUploads.forget(dest)
-	return nil
 }
 
 // releasesVersionLock reports an update or delete of a version that carried a

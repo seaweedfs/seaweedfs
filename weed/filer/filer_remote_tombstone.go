@@ -415,11 +415,6 @@ func (f *Filer) isRemoteDeletionPending(ctx context.Context, p util.FullPath, mo
 			return true
 		}
 	}
-	return f.isRemoteDeletionRecorded(ctx, p, mountDir)
-}
-
-// isRemoteDeletionRecorded is isRemoteDeletionPending for the recorded deletes.
-func (f *Filer) isRemoteDeletionRecorded(ctx context.Context, p util.FullPath, mountDir util.FullPath) bool {
 	streamTsNs, commitTsNs, pending := f.remoteTombstones.blockedSince(string(p))
 	if commitTsNs == 0 {
 		return false
@@ -577,7 +572,7 @@ func (f *Filer) onRemoteDeletionEvents(event *filer_pb.SubscribeMetadataResponse
 		if message.NewEntry == nil || sourcePath != filer_pb.MetadataEventTargetFullPath(event) {
 			if f.RemoteStorage != nil && f.remoteTombstones != nil {
 				if _, remoteLoc := f.RemoteStorage.FindMountDirectory(util.FullPath(sourcePath)); remoteLoc != nil {
-					f.remoteTombstones.addFromEvent(string(remoteObjectPath(util.FullPath(sourcePath), message.OldEntry.Extended)), message.OldEntry.IsDirectory, commitTsNs, event.TsNs)
+					f.remoteTombstones.addFromEvent(sourcePath, message.OldEntry.IsDirectory, commitTsNs, event.TsNs)
 				}
 			}
 		}

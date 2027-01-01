@@ -501,9 +501,6 @@ func (fs *FilerServer) followRemoteObject(ctx context.Context, p util.FullPath, 
 	if !isPrunableRemoteEntry(fetched) || fetched.FileSize != uint64(fetched.Remote.RemoteSize) || len(fetched.Extended[filer.ExtRemoteRenameSourceKey]) > 0 {
 		return errors.New("it is more than a view of the object")
 	}
-	if fs.filer.RemoteDeletionOwed(ctx, p) {
-		return errors.New("a delete is yet to reach the remote")
-	}
 	if versioned, err := fs.filer.HasVersions(ctx, p); err != nil {
 		return err
 	} else if versioned {

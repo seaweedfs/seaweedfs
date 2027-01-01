@@ -136,7 +136,7 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 				if err != nil {
 					glog.Warningf("maybeLazyListFromRemote: find versions of %s: %v", childPath, err)
 				}
-				if err != nil || versioned || f.RemoteDeletionOwed(persistCtx, childPath) {
+				if err != nil || versioned {
 					return nil
 				}
 			}

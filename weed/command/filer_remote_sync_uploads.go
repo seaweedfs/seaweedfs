@@ -144,8 +144,7 @@ func (t *uploadTracker) supersedes(dest *remote_pb.RemoteStorageLocation, stamp 
 	return ok && !u.stamped && !remote_storage.StillCurrent(stamp, u.written)
 }
 
-// remembered returns the object this process last wrote at dest, nil when it
-// does not remember one.
+// remembered reports dest's record, for tests.
 func (t *uploadTracker) remembered(dest *remote_pb.RemoteStorageLocation) *filer_pb.RemoteEntry {
 	t.mu.Lock()
 	defer t.mu.Unlock()

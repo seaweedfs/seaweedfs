@@ -35,27 +35,6 @@ func versionsFolderOf(p util.FullPath) util.FullPath {
 	return p + s3_constants.VersionsFolder
 }
 
-// remoteObjectPath returns the path whose remote object holds the entry at p:
-// for a version, its key.
-func remoteObjectPath(p util.FullPath, extended map[string][]byte) util.FullPath {
-	dir, name := p.DirAndName()
-	key, found := strings.CutSuffix(dir, s3_constants.VersionsFolder)
-	if !found || versionsFolderOf(util.FullPath(key)) == "" || !IsVersionFile(name, extended) {
-		return p
-	}
-	return util.FullPath(strings.TrimSuffix(key, "/"))
-}
-
-// RemoteDeletionOwed reports a delete of p, or of a version of it, that the
-// write-back is yet to take to the remote, whose object is then out of date.
-func (f *Filer) RemoteDeletionOwed(ctx context.Context, p util.FullPath) bool {
-	if f.RemoteStorage == nil || f.remoteTombstones == nil {
-		return false
-	}
-	mountDir, remoteLoc := f.RemoteStorage.FindMountDirectory(p)
-	return remoteLoc != nil && f.isRemoteDeletionRecorded(ctx, p, mountDir)
-}
-
 // HasVersions reports whether the filer holds a version of the key at p.
 func (f *Filer) HasVersions(ctx context.Context, p util.FullPath) (found bool, err error) {
 	folder := versionsFolderOf(p)

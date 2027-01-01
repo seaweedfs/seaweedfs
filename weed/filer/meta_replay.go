@@ -456,7 +456,7 @@ func (f *Filer) deleteSweptChild(ctx context.Context, sub *Entry, message *filer
 	}
 	if !keepRemote && f.RemoteStorage != nil && f.remoteTombstones != nil {
 		if _, remoteLoc := f.RemoteStorage.FindMountDirectory(sub.FullPath); remoteLoc != nil {
-			f.remoteTombstones.addFromEvent(string(remoteObjectPath(sub.FullPath, sub.Extended)), sub.IsDirectory(), commitTsNs, streamTsNs)
+			f.remoteTombstones.addFromEvent(string(sub.FullPath), sub.IsDirectory(), commitTsNs, streamTsNs)
 		}
 	}
 	if deleteRemote && !sub.IsDirectory() {

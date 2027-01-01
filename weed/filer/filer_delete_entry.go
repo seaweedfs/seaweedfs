@@ -524,7 +524,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 					continue
 				}
 				if !keepsRemoteObject(ctx) {
-					f.noteRemoteDeletion(remoteObjectPath(sub.FullPath, sub.Extended), sub.IsDirectory(), f.LogFenceTsNs())
+					f.noteRemoteDeletion(sub.FullPath, sub.IsDirectory(), f.LogFenceTsNs())
 				}
 				if sub.IsDirectory() {
 					subIsDeletingBucket := f.IsBucket(sub)
@@ -635,7 +635,7 @@ func (f *Filer) doDeleteEntryMetaAndData(ctx context.Context, entry *Entry, shou
 
 	// A metadata-only delete owes the remote nothing, so lazy reads stay open.
 	if !keepsRemoteObject(ctx) {
-		f.noteRemoteDeletion(remoteObjectPath(entry.FullPath, entry.Extended), entry.IsDirectory(), f.LogFenceTsNs())
+		f.noteRemoteDeletion(entry.FullPath, entry.IsDirectory(), f.LogFenceTsNs())
 	}
 
 	if storeDeletionErr := f.deleteStoredEntry(ctx, entry); storeDeletionErr != nil {
