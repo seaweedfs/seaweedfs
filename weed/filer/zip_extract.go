@@ -39,9 +39,9 @@ const (
 // binary over its 4 GiB address space.
 var zipSpoolMemoryLimit int64 = 32 << 20 // 32 MiB
 
-// ErrZipTooLarge marks a spool failure caused by the archive exceeding the
+// ErrZipTooLarge marks a spool failure caused by the body exceeding the
 // caller's size limit, so handlers can answer 4xx instead of 5xx.
-var ErrZipTooLarge = errors.New("zip archive too large")
+var ErrZipTooLarge = errors.New("upload too large")
 
 // ZipSpoolCharge is how much memory the spool of an archive of the declared
 // length takes, or may take when the length is unknown (negative).
@@ -77,21 +77,28 @@ func WithZipMemberCharge(ctx context.Context, size int64) context.Context {
 // a non-positive limit falls back to ZipExtractMaxArchiveBytes. The returned
 // cleanup releases the spool.
 func SpoolZipReader(r io.Reader, maxArchiveBytes int64) (ra io.ReaderAt, n int64, cleanup func(), err error) {
-	nop := func() {}
 	if maxArchiveBytes <= 0 {
 		maxArchiveBytes = ZipExtractMaxArchiveBytes
 	}
-	head, err := io.ReadAll(io.LimitReader(r, zipSpoolMemoryLimit+1))
+	return SpoolReader(r, zipSpoolMemoryLimit, maxArchiveBytes)
+}
+
+// SpoolReader buffers at most maxBytes of r, up to memoryLimit in memory and
+// more in a temp file, and fails with ErrZipTooLarge for a longer r. The returned
+// cleanup releases the spool.
+func SpoolReader(r io.Reader, memoryLimit, maxBytes int64) (ra io.ReaderAt, n int64, cleanup func(), err error) {
+	nop := func() {}
+	head, err := io.ReadAll(io.LimitReader(r, memoryLimit+1))
 	if err != nil {
 		return nil, 0, nop, err
 	}
-	if int64(len(head)) > maxArchiveBytes {
-		return nil, 0, nop, fmt.Errorf("%w: exceeds %d bytes", ErrZipTooLarge, maxArchiveBytes)
+	if int64(len(head)) > maxBytes {
+		return nil, 0, nop, fmt.Errorf("%w: exceeds %d bytes", ErrZipTooLarge, maxBytes)
 	}
-	if int64(len(head)) <= zipSpoolMemoryLimit {
+	if int64(len(head)) <= memoryLimit {
 		return bytes.NewReader(head), int64(len(head)), nop, nil
 	}
-	f, err := os.CreateTemp("", "seaweedfs-extract-*.zip")
+	f, err := os.CreateTemp("", "seaweedfs-upload-*")
 	if err != nil {
 		return nil, 0, nop, err
 	}
@@ -102,14 +109,14 @@ func SpoolZipReader(r io.Reader, maxArchiveBytes int64) (ra io.ReaderAt, n int64
 	}
 	if _, err = f.Write(head); err == nil {
 		var rest int64
-		// One byte past the limit so an oversized archive errors out instead
+		// One byte past the limit so an oversized body errors out instead
 		// of being silently truncated.
-		if rest, err = io.Copy(f, io.LimitReader(r, maxArchiveBytes+1-int64(len(head)))); err == nil {
+		if rest, err = io.Copy(f, io.LimitReader(r, maxBytes+1-int64(len(head)))); err == nil {
 			n = int64(len(head)) + rest
 		}
 	}
-	if err == nil && n > maxArchiveBytes {
-		err = fmt.Errorf("%w: exceeds %d bytes", ErrZipTooLarge, maxArchiveBytes)
+	if err == nil && n > maxBytes {
+		err = fmt.Errorf("%w: exceeds %d bytes", ErrZipTooLarge, maxBytes)
 	}
 	if err != nil {
 		cleanup()

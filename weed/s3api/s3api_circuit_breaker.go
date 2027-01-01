@@ -201,10 +201,13 @@ func declaredUploadSize(r *http.Request) int64 {
 }
 
 // uploadCharge is the bytes r reserves against the in-flight upload budget;
-// see util.GatewayUploadCharge and filer.ZipExtractUploadCharge.
+// see util.GatewayUploadCharge, filer.ZipExtractUploadCharge and formUploadCharge.
 func (cb *CircuitBreaker) uploadCharge(r *http.Request) int64 {
 	charge := util.GatewayUploadCharge
-	if isExtractZip(r) {
+	switch {
+	case isFormUpload(r):
+		charge = formUploadCharge
+	case isExtractZip(r):
 		charge = filer.ZipExtractUploadCharge
 	}
 	return charge(declaredUploadSize(r), int64(cb.s3a.uploadChunkSize()), cb.s3a.option.ConcurrentUploadLimit)
