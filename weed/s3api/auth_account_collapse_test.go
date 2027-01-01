@@ -328,9 +328,9 @@ func TestIsConfiguredAccountID(t *testing.T) {
 	iam := NewIdentityAccessManagementWithStore(&S3ApiServerOption{Config: tmp.Name()}, nil, "memory")
 
 	for _, id := range []string{"admin", "anonymous", "alice", "bob", "100000000002"} {
-		assert.True(t, iam.isConfiguredAccountID(id), "%q is a configured local account", id)
+		assert.True(t, iam.IsConfiguredAccountID(id), "%q is a configured local account", id)
 	}
 	for _, id := range []string{"mallory", "alice-sub", "000000000042"} {
-		assert.False(t, iam.isConfiguredAccountID(id), "%q is not a configured local account", id)
+		assert.False(t, iam.IsConfiguredAccountID(id), "%q is not a configured local account", id)
 	}
 }

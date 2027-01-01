@@ -1861,10 +1861,10 @@ func (iam *IdentityAccessManagement) GetAccountIdByEmail(email string) string {
 	return ""
 }
 
-// isConfiguredAccountID reports whether id names a configured local identity
+// IsConfiguredAccountID reports whether id names a configured local identity
 // or account — the reserved accounts included — i.e. an owner string that was
 // never an OIDC subject.
-func (iam *IdentityAccessManagement) isConfiguredAccountID(id string) bool {
+func (iam *IdentityAccessManagement) IsConfiguredAccountID(id string) bool {
 	if id == "" || id == s3_constants.AccountAdminId || id == s3_constants.AccountAnonymousId {
 		return true
 	}

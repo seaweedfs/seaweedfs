@@ -3344,3 +3344,31 @@ func TestEmbeddedIamPolicyDocumentsSurviveURLDecoding(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedIamRenameTakesNoAccountAndNoStaticUser(t *testing.T) {
+	ctx := context.Background()
+	api := NewEmbeddedIamApiForTest()
+	api.mockConfig = &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
+		{Name: "alice"}, {Name: "bob", Account: &iam_pb.Account{Id: "team-account"}},
+	}}
+	api.credentialManager.SetStaticIdentities([]*iam_pb.Identity{{Name: "root", Actions: []string{"Admin"}, IsStatic: true}})
+	api.iam.accounts = map[string]*Account{"team-account": {Id: "team-account"}}
+
+	rename := func(name, newName string) *iamError {
+		_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"UpdateUser"}, "UserName": {name}, "NewUserName": {newName}}, false, "")
+		return iamErr
+	}
+	for _, newName := range []string{"anonymous", "admin", "team-account"} {
+		iamErr := rename("alice", newName)
+		require.NotNil(t, iamErr, newName)
+		assert.Equal(t, iam.ErrCodeEntityAlreadyExistsException, iamErr.Code, newName)
+	}
+	iamErr := rename("root", "carol")
+	require.NotNil(t, iamErr)
+	assert.Equal(t, iam.ErrCodeUnmodifiableEntityException, iamErr.Code)
+
+	names, err := api.credentialManager.ListUsers(ctx)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"alice", "bob"}, names)
+	assert.Nil(t, rename("alice", "carol"))
+}

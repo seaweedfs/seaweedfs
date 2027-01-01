@@ -332,6 +332,11 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 	if nameErr := credential.ValidateUserOrGroupName(newUserName); nameErr != nil {
 		return resp, &IamError{Code: "ValidationError", Error: nameErr}
 	}
+	if iama.iam != nil {
+		if cm := iama.iam.GetCredentialManager(); cm != nil && cm.IsStaticIdentity(userName) {
+			return resp, &IamError{Code: iam.ErrCodeUnmodifiableEntityException, Error: fmt.Errorf("user %s is in the configuration of the server, and is renamed there", userName)}
+		}
+	}
 
 	// Check for name collision before renaming
 	for _, ident := range s3cfg.Identities {
@@ -341,6 +346,11 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 				Error: fmt.Errorf("user %s already exists", newUserName),
 			}
 		}
+	}
+	// A user with the name of an account would be taken for it: for everyone if it
+	// is "anonymous", or for the owner of the account's table buckets.
+	if iama.iam != nil && iama.iam.IsConfiguredAccountID(newUserName) {
+		return resp, &IamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("%s is the name of an account", newUserName)}
 	}
 	// Check for inline policy collision
 	policies := Policies{}

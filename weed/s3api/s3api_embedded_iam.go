@@ -723,12 +723,20 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 	if err := credential.ValidateUserOrGroupName(newUserName); err != nil {
 		return resp, &iamError{Code: "ValidationError", Error: err}
 	}
+	if e.credentialManager != nil && e.credentialManager.IsStaticIdentity(userName) {
+		return resp, &iamError{Code: iam.ErrCodeUnmodifiableEntityException, Error: fmt.Errorf("user %s is in the configuration of the server, and is renamed there", userName)}
+	}
 
 	// Check for name collision before renaming
 	for _, ident := range s3cfg.Identities {
 		if ident.Name == newUserName {
 			return resp, &iamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("user %s already exists", newUserName)}
 		}
+	}
+	// A user with the name of an account would be taken for it: for everyone if it
+	// is "anonymous", or for the owner of the account's table buckets.
+	if e.iam != nil && e.iam.IsConfiguredAccountID(newUserName) {
+		return resp, &iamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("%s is the name of an account", newUserName)}
 	}
 
 	// Migrate the credential store's view of this user before the rename
