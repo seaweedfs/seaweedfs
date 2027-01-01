@@ -138,6 +138,10 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 		Policy:            &policy,
 		SourceAccessKeyId: accessKey,
 	}
+	// The name of a session or an OIDC token is not what policies know its user by.
+	if identity, _ := s3_constants.IdentityFromContext(ctx).(*Identity); identity != nil {
+		request.UserName, request.ParentUser = identity.policyUser()
+	}
 	// Bind the session to the caller's key when the caller authenticated with a
 	// stored identity's key — a marker its verifier records, so a caller that
 	// signed with an STS session key or OIDC token stays unbound even when its

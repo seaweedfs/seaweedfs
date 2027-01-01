@@ -107,8 +107,7 @@ func TestStageOwnedMetadataFallsBackToAUniqueName(t *testing.T) {
 	}
 }
 
-// Paths that legitimately rewrite a file, such as manifest repair, keep the
-// overwriting behaviour.
+// Without the exclusive flag a write still replaces what is there.
 func TestSaveMetadataFileOverwrites(t *testing.T) {
 	client := newStubFilerClient()
 	s := &Server{filerClient: client}

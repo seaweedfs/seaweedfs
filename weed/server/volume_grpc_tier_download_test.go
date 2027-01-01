@@ -506,3 +506,77 @@ func TestTierMoveConcurrencyPlumbing(t *testing.T) {
 		t.Fatalf("CopyFile concurrency = %d (download=%d), want 3/4", up, down)
 	}
 }
+
+// cutTierBackend fails every download after the first bytes.
+type cutTierBackend struct{ *tierTestBackend }
+
+func (b cutTierBackend) DownloadFile(fileName string, key string, fn func(progressed int64, percentage float32) error, concurrency int) (int64, error) {
+	if err := os.WriteFile(fileName, []byte("cut"), 0644); err != nil {
+		return 0, err
+	}
+	return 3, fmt.Errorf("connection reset")
+}
+
+// A .dat that the upload kept can be the last good copy, so only a complete
+// download replaces it.
+func TestTierMoveDatFromRemote_LeftoverDat(t *testing.T) {
+	b := &tierTestBackend{root: t.TempDir()}
+	backend.BackendStorages[tierTestBackendName] = cutTierBackend{b}
+	t.Cleanup(func() { delete(backend.BackendStorages, tierTestBackendName) })
+
+	dir := t.TempDir()
+	const vid = needle.VolumeId(74)
+	key, localDat := tierUpVolumeOnDisk(t, dir, vid, b)
+	store := newTierTestStore(t, dir)
+	v := store.GetVolume(vid)
+	if v == nil {
+		t.Fatal("tiered volume not loaded by store")
+	}
+	datPath := v.FileName(".dat")
+	kept := []byte("kept by the upload")
+	if err := os.WriteFile(datPath, kept, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	vs := &VolumeServer{store: store}
+	req := &volume_server_pb.VolumeTierMoveDatFromRemoteRequest{VolumeId: uint32(vid), KeepRemoteDatFile: true}
+	check := func(want []byte) {
+		t.Helper()
+		if got, err := os.ReadFile(datPath); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("local .dat has %d bytes, %v; want %d", len(got), err, len(want))
+		}
+		if _, err := os.Stat(datPath + ".tmp"); !os.IsNotExist(err) {
+			t.Errorf("the staged download is still there: %v", err)
+		}
+	}
+	if err := vs.VolumeTierMoveDatFromRemote(req, &fakeTierStream{}); err == nil {
+		t.Fatal("a cut download succeeded")
+	}
+	check(kept)
+	if !v.HasRemoteFile() {
+		t.Error("the volume left the remote object after a cut download")
+	}
+
+	// Another object took the key: it is shorter than what was uploaded.
+	backend.BackendStorages[tierTestBackendName] = b
+	object := filepath.Join(b.root, key)
+	if err := os.WriteFile(object, localDat[:len(localDat)-8], 0644); err != nil {
+		t.Fatal(err)
+	}
+	last := &volume_server_pb.VolumeTierMoveDatFromRemoteRequest{VolumeId: uint32(vid)}
+	if err := vs.VolumeTierMoveDatFromRemote(last, &fakeTierStream{}); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("download of a shorter object: %v, want FailedPrecondition", err)
+	}
+	check(kept)
+	if !v.HasRemoteFile() || !b.objectExists(key) {
+		t.Error("the volume left the remote object, or deleted it, after a download of another size")
+	}
+
+	if err := os.WriteFile(object, localDat, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := vs.VolumeTierMoveDatFromRemote(req, &fakeTierStream{}); err != nil {
+		t.Fatal(err)
+	}
+	check(localDat)
+}

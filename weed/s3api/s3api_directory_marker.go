@@ -51,12 +51,12 @@ import (
 // what the directory's own entry stores. A delete marker there is from an older
 // build and leaves the key to the directory.
 func directoryKeyHoldsVersion(directory, versionsEntry *filer_pb.Entry) bool {
-	if versionsEntry == nil || string(versionsEntry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true" {
+	if versionsEntry == nil || deleteMarkerIsLatest(versionsEntry) {
 		return false
 	}
 	if !hasLatestVersionPointer(versionsEntry) {
-		// The pointer can be lost, or replicate after the versions. A marker wins
-		// then, as a null version does for any other key.
+		// The pointer can be lost, name no file of the folder, or replicate after the
+		// versions. A marker wins then.
 		return !isDirectoryMarkerOnly(directory) && !nullVersionIsLatest(versionsEntry)
 	}
 	if !isDirectoryMarkerOnly(directory) || len(directory.Extended[s3_constants.ExtVersionIdKey]) > 0 {
@@ -466,7 +466,7 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 	}
 
 	demoted := proto.Clone(marker).(*filer_pb.Entry)
-	clearDirectoryMarkerMetadata(demoted)
+	demoted.ClearDirectoryKeyObject()
 	resp, err = sendObjectTransaction(ctx, client, &filer_pb.ObjectTransactionRequest{
 		RequestId: uuid.NewString(),
 		LockKey:   lockKey,
@@ -741,7 +741,7 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 				return 0, nil
 			}
 			demoted := proto.Clone(entry).(*filer_pb.Entry)
-			clearDirectoryMarkerMetadata(demoted)
+			demoted.ClearDirectoryKeyObject()
 			updated, updateErr := filer_pb.UpdateEntryWithResponse(ctx, client, &filer_pb.UpdateEntryRequest{Directory: dir, Entry: demoted, Condition: guard})
 			switch status.Code(updateErr) {
 			case codes.OK:

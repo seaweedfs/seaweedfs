@@ -244,8 +244,7 @@ func (s3a *S3ApiServer) authorizeArchiveRead(r *http.Request, bucket, archive, v
 	// Tag conditions are decided on the entry that is served, not on one looked
 	// up again, and a Deny on tags only by the second check.
 	keyReq := objectKeyPolicyRequest(r, http.MethodGet, bucket, archive, versionId)
-	keyReq = keyReq.WithContext(context.WithValue(r.Context(), servedObjectEntriesKey{}, &sync.Map{}))
-	recordServedObjectEntry(keyReq, bucket, archive, entry.Extended)
+	keyReq = keyReq.WithContext(policy_engine.WithExistingObjectTags(keyReq.Context(), readObjectEntry(entry.Extended)))
 	if code := s3a.authorizeCopySource(keyReq, bucket, archive, versionId); code != s3err.ErrNone {
 		return code
 	}
@@ -253,8 +252,26 @@ func (s3a *S3ApiServer) authorizeArchiveRead(r *http.Request, bucket, archive, v
 }
 
 // objectEntryForPolicy returns the attributes that conditions on the tags of a
-// key are decided on before the key is read. A member has those of its archive.
+// key are decided on before the key is read. A member has those of its archive,
+// and a part that GetPart reads those of the upload, or of what it became.
 func (s3a *S3ApiServer) objectEntryForPolicy(r *http.Request, bucket, object string) (map[string][]byte, bool) {
+	if query := r.URL.Query(); r.Method == http.MethodGet && query.Has("part") && query.Has("uploadId") &&
+		s3a.checkUploadId(object, query.Get("uploadId")) == nil {
+		upload, err := s3a.uploadFiler(bucket, object).getEntry(s3a.genUploadsFolder(bucket), query.Get("uploadId"))
+		if err != nil && !isFilerNotFound(err) {
+			return nil, false
+		}
+		if isMultipartUploadEntry(upload) {
+			return upload.Extended, true
+		}
+		completed, err := s3a.uploadCompleted(bucket, query.Get("uploadId"), object)
+		if err != nil {
+			return nil, false
+		}
+		if completed != nil {
+			return completed.Extended, true
+		}
+	}
 	versionId := policy_engine.RequestVersionId(r)
 	entry, err := s3a.resolveObjectEntry(bucket, object, versionId)
 	if namesZipExtract(r) && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&

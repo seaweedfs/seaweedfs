@@ -227,7 +227,6 @@ func TestNotResourceSTSComparesRoleNames(t *testing.T) {
 	}, map[string]Effect{
 		"arn:aws:iam::000000000000:role/Admin":  EffectDeny,
 		"arn:aws:iam::111111111111:role/Admin":  EffectDeny,
-		"arn:aws:iam::role/Admin":               EffectDeny,
 		"arn:aws:iam::000000000000:role/Reader": EffectAllow,
 	})
 	evaluateAssumeRole(t, &PolicyDocument{

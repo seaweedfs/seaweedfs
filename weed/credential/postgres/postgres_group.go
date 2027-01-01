@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"google.golang.org/protobuf/proto"
 )
 
 func (store *PostgresStore) CreateGroup(ctx context.Context, group *iam_pb.Group) error {
@@ -39,10 +40,14 @@ func (store *PostgresStore) CreateGroup(ctx context.Context, group *iam_pb.Group
 }
 
 func (store *PostgresStore) GetGroup(ctx context.Context, groupName string) (*iam_pb.Group, error) {
+	return getGroup(ctx, store.db, groupName, "")
+}
+
+func getGroup(ctx context.Context, db querier, groupName, lock string) (*iam_pb.Group, error) {
 	var membersJSON, policyNamesJSON []byte
 	var disabled bool
-	err := store.db.QueryRowContext(ctx,
-		`SELECT members, policy_names, disabled FROM groups WHERE name = $1`, groupName).
+	err := db.QueryRowContext(ctx,
+		`SELECT members, policy_names, disabled FROM groups WHERE name = $1`+lock, groupName).
 		Scan(&membersJSON, &policyNamesJSON, &disabled)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -101,27 +106,52 @@ func (store *PostgresStore) UpdateGroup(ctx context.Context, group *iam_pb.Group
 	if group == nil || group.Name == "" {
 		return fmt.Errorf("group name is required")
 	}
+	_, err := store.replaceGroup(ctx, nil, group)
+	return err
+}
+
+// ChangeGroup implements credential.RecordChanger
+func (store *PostgresStore) ChangeGroup(ctx context.Context, groupName string, change func(group *iam_pb.Group) error) error {
+	stored, err := store.GetGroup(ctx, groupName)
+	if err != nil {
+		return err
+	}
+	return changeRecord(stored, change, func(read, changed *iam_pb.Group) (*iam_pb.Group, error) {
+		return store.replaceGroup(ctx, read, changed)
+	})
+}
+
+// replaceGroup is replaceUser for a group.
+func (store *PostgresStore) replaceGroup(ctx context.Context, read, group *iam_pb.Group) (current *iam_pb.Group, err error) {
 	membersJSON, err := json.Marshal(group.Members)
 	if err != nil {
-		return fmt.Errorf("failed to marshal members: %w", err)
+		return nil, fmt.Errorf("failed to marshal members: %w", err)
 	}
 	policyNamesJSON, err := json.Marshal(group.PolicyNames)
 	if err != nil {
-		return fmt.Errorf("failed to marshal policy_names: %w", err)
+		return nil, fmt.Errorf("failed to marshal policy_names: %w", err)
 	}
 
-	result, err := store.db.ExecContext(ctx,
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	current, err = getGroup(ctx, tx, group.Name, forUpdate)
+	if err != nil {
+		return nil, err
+	}
+	if read != nil && !proto.Equal(read, current) {
+		return current, nil
+	}
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE groups SET members = $1, policy_names = $2, disabled = $3, updated_at = CURRENT_TIMESTAMP WHERE name = $4`,
-		jsonbParam(membersJSON), jsonbParam(policyNamesJSON), group.Disabled, group.Name)
-	if err != nil {
-		return fmt.Errorf("failed to update group: %w", err)
+		jsonbParam(membersJSON), jsonbParam(policyNamesJSON), group.Disabled, group.Name); err != nil {
+		return nil, fmt.Errorf("failed to update group: %w", err)
 	}
-	rows, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("failed to get rows affected: %w", err)
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to commit group %s: %w", group.Name, err)
 	}
-	if rows == 0 {
-		return credential.ErrGroupNotFound
-	}
-	return nil
+	return nil, nil
 }

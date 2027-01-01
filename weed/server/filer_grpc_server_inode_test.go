@@ -289,7 +289,7 @@ func testInodeIndex(t *testing.T, store filer.FilerStore) {
 			require.Equal(t, "/buckets/scratch/x", h.find(701, "/buckets/scratch"))
 			if store := h.fs.filer.Store; store.CanDropWholeBucket() {
 				require.NoError(t, store.DeleteFolderChildren(context.Background(), "/buckets/scratch"))
-				store.OnBucketDeletion("scratch")
+				store.DropBucket("scratch")
 			} else {
 				h.fs.filer.DirBucketsPath = "" // no master here to drop the collection
 				h.remove("/buckets/scratch")
@@ -360,7 +360,7 @@ func TestInodeIndexOfAPeer(t *testing.T) {
 	require.Equal(t, b+"/e/new", peer.find(801, b))
 	require.Equal(t, b+"/e/new", peer.find(801, "/"))
 	require.Equal(t, b+"/e/old", peer.find(802, b))
-	peer.fs.filer.Store.OnBucketDeletion("photos") // comes before the replay
+	peer.fs.filer.Store.DropBucket("photos") // comes before the replay
 	require.False(t, peer.hasRow(801, "/"))
 	h.remove(b + "/e")
 	replay()

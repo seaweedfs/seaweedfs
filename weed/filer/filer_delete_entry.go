@@ -500,6 +500,18 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 	var chunksToDelete, fsyncChunksToDelete []*filer_pb.FileChunk
 	// the children behind those chunks, for a store that fails half way
 	var chunkOwners []chunkOwner
+	collectChunks := func(sub *Entry) {
+		subRule := f.FilerConf.MatchStorageRule(string(sub.FullPath))
+		if !shouldDeleteChunks || subRule.DisableChunkDeletion || len(sub.GetChunks()) == 0 {
+			return
+		}
+		if subRule.GetFsync() {
+			fsyncChunksToDelete = append(fsyncChunksToDelete, sub.GetChunks()...)
+		} else {
+			chunksToDelete = append(chunksToDelete, sub.GetChunks()...)
+		}
+		chunkOwners = append(chunkOwners, chunkOwner{sub.FullPath, sub.GetChunks(), subRule.GetFsync()})
+	}
 	// the children whose inode rows the store does not delete with them
 	var indexed []*Entry
 	noteIndexed := func(sub *Entry) {
@@ -547,6 +559,11 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 					if leftBelow == nil {
 						leftBelow = err
 					}
+					// An object with keys below it has chunks. With a link id, other
+					// names can have the same ones, and no count says so.
+					if err == nil && len(sub.HardLinkId) == 0 {
+						collectChunks(sub)
+					}
 				} else {
 					if !isFromOtherCluster && !keepsRemoteObject(ctx) {
 						if _, remoteErr := f.maybeDeleteFromRemote(ctx, sub); remoteErr != nil {
@@ -575,11 +592,6 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 					if len(sub.HardLinkId) == 0 {
 						f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, sub), nil, shouldDeleteChunks, isFromOtherCluster, nil)
 					}
-					subRule := f.FilerConf.MatchStorageRule(string(sub.FullPath))
-					subChunksToDelete := &chunksToDelete
-					if shouldDeleteChunks && subRule.GetFsync() {
-						subChunksToDelete = &fsyncChunksToDelete
-					}
 					if len(sub.HardLinkId) != 0 {
 						// it goes now, the way a single delete takes it;
 						// DeleteFolderChildren below takes the other children
@@ -590,10 +602,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 						}
 					} else {
 						noteIndexed(sub)
-						if shouldDeleteChunks && !subRule.DisableChunkDeletion {
-							*subChunksToDelete = append(*subChunksToDelete, sub.GetChunks()...)
-							chunkOwners = append(chunkOwners, chunkOwner{sub.FullPath, sub.GetChunks(), subRule.GetFsync()})
-						}
+						collectChunks(sub)
 					}
 				}
 				if err != nil && !ignoreRecursiveError {
