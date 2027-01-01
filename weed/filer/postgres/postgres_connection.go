@@ -17,8 +17,7 @@ type Connection struct {
 func ReadConnection(configuration util.Configuration, prefix string) Connection {
 	// Fewer idle slots than concurrent operations means a fresh connection per
 	// operation, until the filer runs out of ephemeral ports. connection_max_open
-	// stays unset: a listing runs a second query from its own callback, so a
-	// bounded pool deadlocks once the concurrency reaches it.
+	// stays unset: the number of connections follows the load.
 	configuration.SetDefault(prefix+"connection_max_idle", 50)
 	configuration.SetDefault(prefix+"connection_max_lifetime_seconds", 300)
 	return Connection{
