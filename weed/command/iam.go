@@ -70,6 +70,9 @@ var cmdIam = &Command{
 	  weed s3 -iam=false          # Run S3 without IAM
 	  weed iam -port=8111         # Run IAM separately (deprecated)
 
+	Every request has to be signed, also when there are no identities yet. Create the first admin
+	with s3.configure in "weed shell", or set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+
 	Multiple filer addresses can be specified for high availability, separated by commas.`,
 }
 
