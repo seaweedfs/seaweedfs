@@ -25,6 +25,12 @@ type FilerAddressSetter interface {
 	SetFilerAddressFunc(getFiler func() pb.ServerAddress, grpcDialOption grpc.DialOption)
 }
 
+// perManagerStore is a store that keeps the filer it was given. Each manager gets
+// one of its own, since another in the process may use a different filer group.
+type perManagerStore interface {
+	NewStore() CredentialStore
+}
+
 // CredentialManager manages user credentials using a configurable store
 type CredentialManager struct {
 	Store CredentialStore
@@ -56,6 +62,10 @@ func NewCredentialManager(storeName CredentialStoreTypeName, configuration util.
 	if store == nil {
 		return nil, fmt.Errorf("credential store '%s' not found. Available stores: %s",
 			storeName, getAvailableStores())
+	}
+
+	if s, ok := store.(perManagerStore); ok {
+		store = s.NewStore()
 	}
 
 	// Initialize the store

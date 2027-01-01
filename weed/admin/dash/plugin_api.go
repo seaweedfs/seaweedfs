@@ -887,6 +887,9 @@ func keepFilerGroup(clusterContext *plugin_pb.ClusterContext, filerGroup string)
 }
 
 func (s *AdminServer) buildDefaultPluginClusterContext() *plugin_pb.ClusterContext {
+	if s.clusterServer != nil {
+		return s.clusterServer.buildDefaultPluginClusterContext()
+	}
 	clusterContext := &plugin_pb.ClusterContext{
 		MasterGrpcAddresses: make([]string, 0),
 		FilerAddresses:      make([]string, 0),
