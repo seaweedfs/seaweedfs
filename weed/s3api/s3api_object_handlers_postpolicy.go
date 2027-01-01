@@ -152,7 +152,7 @@ func (s3a *S3ApiServer) storePostObject(w http.ResponseWriter, r *http.Request, 
 	defer cleanup()
 	switch {
 	case errors.Is(err, filer.ErrZipTooLarge):
-		s3err.WriteErrorResponse(w, r, s3err.ErrEntityTooLarge)
+		rejectUnread(w, r, s3err.ErrEntityTooLarge)
 		return
 	case err != nil:
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedPOSTRequest)

@@ -226,16 +226,20 @@ func (cb *CircuitBreaker) waitForUploadSlot(w http.ResponseWriter, r *http.Reque
 	if errCode == s3err.ErrNone {
 		return true
 	}
-	// Reject without reading the body: draining it would send an
-	// Expect: 100-continue client the go-ahead, and closing an HTTP/1
-	// connection stops net/http from reading it before the reply.
+	rejectUnread(w, r, errCode)
+	return false
+}
+
+// rejectUnread writes the error without reading the body: draining it would
+// send an Expect: 100-continue client the go-ahead, and closing an HTTP/1
+// connection stops net/http from reading it before the reply.
+func rejectUnread(w http.ResponseWriter, r *http.Request, errCode s3err.ErrorCode) {
 	if r.ProtoMajor == 1 {
 		w.Header().Set("Connection", "close")
 	}
 	rejected := r.WithContext(r.Context())
 	rejected.Body = http.NoBody
 	s3err.WriteErrorResponse(w, rejected, errCode)
-	return false
 }
 
 // acquireUploadSlot is waitForUploadSlot for a caller that answers the

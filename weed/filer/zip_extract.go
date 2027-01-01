@@ -88,7 +88,7 @@ func SpoolZipReader(r io.Reader, maxArchiveBytes int64) (ra io.ReaderAt, n int64
 // cleanup releases the spool.
 func SpoolReader(r io.Reader, memoryLimit, maxBytes int64) (ra io.ReaderAt, n int64, cleanup func(), err error) {
 	nop := func() {}
-	head, err := io.ReadAll(io.LimitReader(r, memoryLimit+1))
+	head, err := io.ReadAll(io.LimitReader(r, min(memoryLimit, maxBytes)+1))
 	if err != nil {
 		return nil, 0, nop, err
 	}

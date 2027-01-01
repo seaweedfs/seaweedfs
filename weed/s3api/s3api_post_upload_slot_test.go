@@ -156,6 +156,27 @@ func TestPostPolicyBucketHandlerChecksTheLengthRange(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, post(t, int(postFileMemory)+1, 1, 1<<30))
 }
 
+// A file over the limit of the policy is refused without the rest of it.
+func TestPostPolicyBucketHandlerStopsAtTheLimit(t *testing.T) {
+	s3a, _ := newPostAclWriterServer(t)
+	s3a.iam = &IdentityAccessManagement{}
+	var form bytes.Buffer
+	writer := multipart.NewWriter(&form)
+	require.NoError(t, writer.WriteField("key", "a.txt"))
+	require.NoError(t, writer.WriteField("policy", lengthRangePolicy(0, 10)))
+	_, err := writer.CreateFormFile("file", "a.txt")
+	require.NoError(t, err)
+	const size = 1 << 20
+	rest := &io.LimitedReader{R: strings.NewReader(strings.Repeat("x", size)), N: size}
+
+	rec := httptest.NewRecorder()
+	s3a.PostPolicyBucketHandler(rec, newPostFormRequest(io.MultiReader(&form, rest), writer.FormDataContentType()))
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "EntityTooLarge")
+	assert.Equal(t, "close", rec.Header().Get("Connection"))
+	assert.Greater(t, rest.N, int64(size/2))
+}
+
 func lengthRangePolicy(minSize, maxSize int) string {
 	return base64.StdEncoding.EncodeToString(fmt.Appendf(nil,
 		`{"expiration":"2099-01-01T00:00:00.000Z","conditions":[["eq","$key","a.txt"],["content-length-range",%d,%d]]}`, minSize, maxSize))
