@@ -1162,7 +1162,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 	// names, so their preflight is registered ahead of each one
 	const healthProbePath = "/{probe:status|healthz|readyz}"
 
-	var routers []*mux.Router
+	routers := []*mux.Router{apiRouter.MatcherFunc(matchForwardedHost).Subrouter()}
 	if s3a.option.DomainName != "" {
 		domainNames := strings.Split(s3a.option.DomainName, ",")
 		pathStyleDomains, virtualHostDomains := classifyDomainNames(domainNames)
@@ -1180,7 +1180,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 		// Register virtual-host style domains
 		for _, virtualHost := range virtualHostDomains {
 			routers = append(routers, apiRouter.Host(
-				fmt.Sprintf("%s.%s", "{bucket:.+}", virtualHost)).Subrouter())
+				fmt.Sprintf("%s.%s", "{bucket:.+}", virtualHost)).MatcherFunc(isNotForwarded).Subrouter())
 		}
 	}
 	// Always register a Host-less path-style catch-all last so requests that

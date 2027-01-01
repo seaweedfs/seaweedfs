@@ -38,7 +38,7 @@ import (
 
 const (
 	// forwardedHeader has what the forwarding gateway knows of the client:
-	// address,TLS version,unix time,signature
+	// address,TLS version,unix time,signature,external host,domain names
 	forwardedHeader = "X-Seaweedfs-Forwarded"
 	// misdirectedHeader is set on the answer of a gateway whose filer group does
 	// not have the bucket. It has not read the body.
@@ -60,6 +60,41 @@ const (
 var errMisdirected = errors.New("the filer group of the gateway does not have the bucket")
 
 type forwardedKey struct{}
+
+// hostNames is how a gateway reads the host that a client signed.
+type hostNames struct {
+	external string // of -externalUrl
+	domains  string // of -domainName
+}
+
+// hostNamesOf are the ones of the gateway that the client sent the request to:
+// another filer group may have others.
+func (iam *IdentityAccessManagement) hostNamesOf(r *http.Request) hostNames {
+	if names, isForwarded := r.Context().Value(forwardedKey{}).(hostNames); isForwarded {
+		return names
+	}
+	return hostNames{external: iam.externalHost, domains: iam.domain}
+}
+
+func isForwarded(r *http.Request, _ *mux.RouteMatch) bool {
+	return r.Header.Get(forwardedHeader) != ""
+}
+
+func isNotForwarded(r *http.Request, match *mux.RouteMatch) bool { return !isForwarded(r, match) }
+
+// matchForwardedHost finds the bucket in the host name as the forwarding gateway
+// did. Routes are matched before acceptForwarded refuses what is not trusted.
+func matchForwardedHost(r *http.Request, match *mux.RouteMatch) bool {
+	parts := strings.SplitN(r.Header.Get(forwardedHeader), ",", 6)
+	if len(parts) != 6 {
+		return false
+	}
+	bucket, found := bucketFromVirtualHost(r.Host, parts[5])
+	if found {
+		match.Vars = map[string]string{"bucket": bucket}
+	}
+	return found
+}
 
 // requestForwarder sends requests for buckets of other filer groups to gateways
 // of those groups. The owner checks signature and policies, as users are
@@ -395,15 +430,19 @@ func (f *requestForwarder) describeClient(r *http.Request) string {
 		tlsVersion = int(r.TLS.Version)
 	}
 	client := fmt.Sprintf("%s,%d,%d", r.RemoteAddr, tlsVersion, time.Now().Unix())
-	return client + "," + signForwarded(f.s3a.FilerSigningKey(), client, r)
+	var names hostNames
+	if f.s3a.iam != nil {
+		names = f.s3a.iam.hostNamesOf(r)
+	}
+	return strings.Join([]string{client, signForwarded(f.s3a.FilerSigningKey(), client, names, r), names.external, names.domains}, ",")
 }
 
-func signForwarded(key []byte, client string, r *http.Request) string {
+func signForwarded(key []byte, client string, names hostNames, r *http.Request) string {
 	if len(key) == 0 {
 		return ""
 	}
 	mac := hmac.New(sha256.New, key)
-	fmt.Fprintf(mac, "forwarded\n%s\n%s\n%s\n%s", client, r.Method, r.Host, r.URL.Path)
+	fmt.Fprintf(mac, "forwarded\n%s\n%s\n%s\n%s\n%s\n%s", client, names.external, names.domains, r.Method, r.Host, r.URL.Path)
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
@@ -431,10 +470,11 @@ func (s3a *S3ApiServer) trustForwarded(r *http.Request, header string) (*http.Re
 	if s3a.forwarder == nil {
 		return nil, errors.New("this gateway has no masters")
 	}
-	parts := strings.Split(header, ",")
-	if len(parts) != 4 {
+	parts := strings.SplitN(header, ",", 6)
+	if len(parts) != 6 {
 		return nil, errors.New("malformed")
 	}
+	names := hostNames{external: parts[4], domains: parts[5]}
 	tlsVersion, err := strconv.ParseUint(parts[1], 10, 16)
 	if err != nil {
 		return nil, err
@@ -446,7 +486,7 @@ func (s3a *S3ApiServer) trustForwarded(r *http.Request, header string) (*http.Re
 	if key, previous := s3a.filerGuard.VerificationKeys(true); len(key) > 0 {
 		client := strings.Join(parts[:3], ",")
 		isSignedWith := func(key []byte) bool {
-			return len(key) > 0 && hmac.Equal([]byte(signForwarded(key, client, r)), []byte(parts[3]))
+			return len(key) > 0 && hmac.Equal([]byte(signForwarded(key, client, names, r)), []byte(parts[3]))
 		}
 		if !isSignedWith(key) && !isSignedWith(previous) {
 			return nil, errors.New("not signed with jwt.filer_signing.key of this gateway")
@@ -458,7 +498,7 @@ func (s3a *S3ApiServer) trustForwarded(r *http.Request, header string) (*http.Re
 		return nil, err
 	}
 
-	accepted := r.WithContext(context.WithValue(r.Context(), forwardedKey{}, true))
+	accepted := r.WithContext(context.WithValue(r.Context(), forwardedKey{}, names))
 	accepted.Header = r.Header.Clone()
 	accepted.Header.Del(forwardedHeader)
 	accepted.RemoteAddr, accepted.TLS = parts[0], nil

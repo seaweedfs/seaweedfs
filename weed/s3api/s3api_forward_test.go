@@ -3,8 +3,11 @@ package s3api
 import (
 	"bufio"
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -145,7 +148,7 @@ func TestForwardedRequestArrivesAsItWasSent(t *testing.T) {
 func TestForwardedByAnybodyIsRefused(t *testing.T) {
 	m := &forwardingMaster{buckets: map[string]string{}, gateways: map[string][]string{"west": {"10.0.0.1:8333"}}}
 	signed := func(key, client string) string {
-		return client + "," + signForwarded([]byte(key), client, httptest.NewRequest(http.MethodGet, "http://s3/photos/a", nil))
+		return client + "," + signForwarded([]byte(key), client, hostNames{domains: "a,b"}, httptest.NewRequest(http.MethodGet, "http://s3/photos/a", nil)) + ",,a,b"
 	}
 	now, old := time.Now().Unix(), time.Now().Add(-time.Hour).Unix()
 	for _, tc := range []struct {
@@ -154,11 +157,12 @@ func TestForwardedByAnybodyIsRefused(t *testing.T) {
 	}{
 		{"signed", "key", "10.9.9.9:1", signed("key", fmt.Sprintf("9.9.9.9:5,772,%d", now)), http.StatusOK},
 		{"another key", "key", "10.0.0.1:1", signed("other", fmt.Sprintf("9.9.9.9:5,0,%d", now)), http.StatusForbidden},
-		{"not signed", "key", "10.0.0.1:1", fmt.Sprintf("9.9.9.9:5,0,%d,", now), http.StatusForbidden},
+		{"not signed", "key", "10.0.0.1:1", fmt.Sprintf("9.9.9.9:5,0,%d,,,", now), http.StatusForbidden},
 		{"another client", "key", "10.0.0.1:1", "1.1.1.1:5" + strings.TrimPrefix(signed("key", fmt.Sprintf("9.9.9.9:5,0,%d", now)), "9.9.9.9:5"), http.StatusForbidden},
+		{"other domain names", "key", "10.0.0.1:1", signed("key", fmt.Sprintf("9.9.9.9:5,0,%d", now)) + ",c", http.StatusForbidden},
 		{"long ago", "key", "10.0.0.1:1", signed("key", fmt.Sprintf("9.9.9.9:5,0,%d", old)), http.StatusForbidden},
-		{"no key, a gateway", "", "10.0.0.1:1", fmt.Sprintf("9.9.9.9:5,772,%d,", now), http.StatusOK},
-		{"no key, another address", "", "10.0.0.2:1", fmt.Sprintf("9.9.9.9:5,0,%d,", now), http.StatusForbidden},
+		{"no key, a gateway", "", "10.0.0.1:1", fmt.Sprintf("9.9.9.9:5,772,%d,,,", now), http.StatusOK},
+		{"no key, another address", "", "10.0.0.2:1", fmt.Sprintf("9.9.9.9:5,0,%d,,,", now), http.StatusForbidden},
 		{"malformed", "", "10.0.0.1:1", "1", http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -298,7 +302,7 @@ func TestForwardedForABucketNotSeenYet(t *testing.T) {
 	get := func() int {
 		r := httptest.NewRequest(http.MethodGet, "http://s3/new/a", nil)
 		client := fmt.Sprintf("9.9.9.9:5,0,%d", time.Now().Unix())
-		r.Header.Set(forwardedHeader, client+","+signForwarded([]byte("key"), client, r))
+		r.Header.Set(forwardedHeader, client+","+signForwarded([]byte("key"), client, hostNames{}, r)+",,")
 		w := httptest.NewRecorder()
 		eastHandler.ServeHTTP(w, r)
 		return w.Code
@@ -309,6 +313,63 @@ func TestForwardedForABucketNotSeenYet(t *testing.T) {
 	m.isDown.Store(false)
 	require.Equal(t, http.StatusOK, get())
 	require.False(t, east.bucketConfigCache.IsNegativelyCached("new"), "the handler looks again")
+}
+
+// The gateways of another filer group can have other domain names and another
+// external URL. The client signed for the ones of the gateway it asked.
+func TestForwardBetweenGatewaysOfOtherHostNames(t *testing.T) {
+	signV4 := func(r *http.Request) { signRoutingTestRequest(t, r, "", "s3") }
+	signV2 := func(r *http.Request) {
+		r.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+		mac := hmac.New(sha1.New, []byte(routingTestSecretKey))
+		fmt.Fprintf(mac, "GET\n\n\n%s\n/docs/?location", r.Header.Get("Date"))
+		r.Header.Set("Authorization", "AWS "+routingTestAccessKey+":"+base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+	}
+	for _, tc := range []struct {
+		name, url    string
+		receivedHost string
+		sign         func(*http.Request)
+		west, east   S3ApiServerOption
+	}{
+		{"bucket in the host name", "http://docs.west.example/?location", "", signV4,
+			S3ApiServerOption{DomainName: "west.example"}, S3ApiServerOption{DomainName: "east.example"}},
+		{"bucket in the host name, signature V2", "http://docs.west.example/?location", "", signV2,
+			S3ApiServerOption{DomainName: "west.example"}, S3ApiServerOption{}},
+		{"bucket in the path, of a host that looks like a bucket there", "http://s3.east.example/docs?location", "", signV4,
+			S3ApiServerOption{}, S3ApiServerOption{DomainName: "east.example"}},
+		{"external URL", "http://s3.west.example/docs?location", "10.0.0.7:8333", signV4,
+			S3ApiServerOption{ExternalUrl: "http://s3.west.example"}, S3ApiServerOption{ExternalUrl: "http://s3.east.example"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &forwardingMaster{buckets: map[string]string{"docs": "east"}, gateways: map[string][]string{}}
+			gateway := func(group string, option S3ApiServerOption, has []string) http.Handler {
+				s3a := setupRoutingTestServer(t)
+				s3a.iam.identities[0].Account = &AccountAdmin
+				names, _ := gatewayOf(m, group, "key", has, nil)
+				external, err := parseExternalUrlToHost(option.ExternalUrl)
+				require.NoError(t, err)
+				s3a.option.FilerGroup, s3a.option.DomainName = group, option.DomainName
+				s3a.iam.domain, s3a.iam.externalHost = option.DomainName, external
+				s3a.bucketConfigCache, s3a.filerGuard = names.bucketConfigCache, names.filerGuard
+				s3a.cb, s3a.policyEngine = NewCircuitBreaker(s3a.option), NewBucketPolicyEngine()
+				s3a.forwarder = newRequestForwarder(s3a)
+				s3a.forwarder.ask = m.ask
+				router := mux.NewRouter().SkipClean(true)
+				s3a.registerRouter(router)
+				return router
+			}
+			m.gateways["east"] = []string{serve(t, gateway("east", tc.east, []string{"docs"}))}
+			r := httptest.NewRequest(http.MethodGet, tc.url, nil)
+			tc.sign(r)
+			if tc.receivedHost != "" {
+				r.Host = tc.receivedHost
+			}
+			w := httptest.NewRecorder()
+			gateway("west", tc.west, nil).ServeHTTP(w, r)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Contains(t, w.Body.String(), "LocationConstraint")
+		})
+	}
 }
 
 func TestForwardDoesNotRepeatAWrite(t *testing.T) {
