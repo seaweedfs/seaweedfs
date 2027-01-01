@@ -83,18 +83,9 @@ func (s *resendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToE
 // unansweredAppends is how often a flush sends its record if no filer answers.
 const unansweredAppends = (metadataFlushRetries + 1) * appendResendAttempts
 
-// shortenAppendPauses has the flushes of a test try again at once.
-func shortenAppendPauses(t *testing.T) {
-	t.Helper()
-	pause, sleep := appendResendPause, metadataFlushSleep
-	appendResendPause = time.Millisecond
-	metadataFlushSleep = func(context.Context, time.Duration) {}
-	t.Cleanup(func() { appendResendPause, metadataFlushSleep = pause, sleep })
-}
-
 func newResendFlush(t *testing.T) (*WFS, *FileHandle, *resendFiler) {
 	t.Helper()
-	shortenAppendPauses(t)
+	quickFlushRetries(t)
 	wfs, fh, fake := newAppendFlush(t, true)
 	fake.capabilities = append(fake.capabilities, filer_pb.CapabilityAppendResend)
 	resend := &resendFiler{appendFiler: fake}

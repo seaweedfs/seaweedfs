@@ -455,7 +455,7 @@ func TestNewFileWhoseRecordsAreNotAppended(t *testing.T) {
 // The filer appends the records to the other client's file, and none of its answers
 // arrives. The flush fails. The next one finds the records in the file.
 func TestAppendToANewFileWithoutAnAnswer(t *testing.T) {
-	shortenAppendPauses(t)
+	quickFlushRetries(t)
 	wfs := newInvalidateTestWFS(t)
 	fake := attachAppendFiler(t, wfs)
 	fake.capabilities = append(fake.capabilities, filer_pb.CapabilityAppendResend)
@@ -482,7 +482,7 @@ func TestAppendToANewFileWithoutAnAnswer(t *testing.T) {
 // As above, and the periodic flush comes before the next one. The handle has the records where
 // the kernel put them, from the start of the file, and the filer appends them: once.
 func TestPeriodicFlushOfRecordsKeptForANewFile(t *testing.T) {
-	shortenAppendPauses(t)
+	quickFlushRetries(t)
 	for name, filer := range map[string]*resendFiler{
 		"the filer has them": {dropReplies: unansweredAppends},
 		"it does not":        {refuse: unansweredAppends, refused: status.Error(codes.Unavailable, "connection reset")},
