@@ -142,16 +142,26 @@ func (s *Statement) SplitCondition() bool {
 	return s.splitCondition
 }
 
-// absent reports whether an element is missing, null or an empty list.
+// absent reports whether an element has no value that a request can match.
 func absent(element interface{}) bool {
-	list, ok := element.([]interface{})
-	return element == nil || ok && len(list) == 0
+	return !slices.ContainsFunc(statementActions(element), func(value string) bool { return value != "" })
+}
+
+// principalAbsent is absent for a Principal, which can be a map with the values under AWS.
+func principalAbsent(principal interface{}) bool {
+	for {
+		types, ok := principal.(map[string]interface{})
+		if !ok {
+			return absent(principal)
+		}
+		principal = types["AWS"]
+	}
 }
 
 // deniesCaller reports whether the statement, as a Deny, is for the caller: one that
 // Principal names or, without a Principal, one that NotPrincipal does not name.
 func (s *Statement) deniesCaller(principal string, ctx *PolicyContext) bool {
-	if !absent(s.Principal) || s.NotPrincipal == nil {
+	if !principalAbsent(s.Principal) || s.NotPrincipal == nil {
 		return matchesDenyCaller(s.Principal, principal, ctx)
 	}
 	// As in bucket policies, the role of a session does not except it from a Deny.
@@ -177,7 +187,7 @@ func (s *Statement) CheckApplies() error {
 	if s.Effect != "Allow" && s.Effect != "Deny" {
 		return fmt.Errorf("invalid policy document: Effect %q must be Allow or Deny", s.Effect)
 	}
-	if s.Effect == "Deny" && absent(s.Principal) {
+	if s.Effect == "Deny" && principalAbsent(s.Principal) {
 		return errors.New("invalid policy document: a Deny statement needs a Principal")
 	}
 	if s.Effect == "Deny" && absent(s.Action) {

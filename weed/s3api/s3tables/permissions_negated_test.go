@@ -1,6 +1,10 @@
 package s3tables
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+)
 
 // Policies stored before these elements were refused are still evaluated. A Deny applies
 // to what NotPrincipal and NotAction do not name, and an Allow with one of them or with
@@ -14,7 +18,9 @@ func TestStoredPolicyWithNegatedElements(t *testing.T) {
 		session  = "arn:aws:sts::000000000000:assumed-role/app/s"
 		allow    = `{"Effect":"Allow","Principal":"*","Action":"s3tables:*","Resource":"*"},`
 	)
-	arns := map[string][]string{"owner": {ownerArn}, "session-id": {session, role}}
+	// An OIDC user has no identity but the id, which is also what the user owns tables under.
+	oidcUser := sts.ComputeParentUser("alice-sub", "corp-idp")
+	arns := map[string][]string{"owner": {ownerArn}, "session-id": {session, role}, oidcUser: {session, role}}
 	for _, tc := range []struct {
 		statements, principal, operation string
 		want                             bool
@@ -34,6 +40,8 @@ func TestStoredPolicyWithNegatedElements(t *testing.T) {
 		// As in bucket policies, a session has to be named itself.
 		{allow + `{"Effect":"Deny","NotPrincipal":"` + role + `","Action":"s3tables:*","Resource":"*"}`, "session-id", "DeleteTable", false},
 		{allow + `{"Effect":"Deny","NotPrincipal":["` + role + `","` + session + `"],"Action":"s3tables:*","Resource":"*"}`, "session-id", "DeleteTable", true},
+		{allow + `{"Effect":"Deny","NotPrincipal":"` + role + `","Action":"s3tables:*","Resource":"*"}`, oidcUser, "DeleteTable", false},
+		{allow + `{"Effect":"Deny","NotPrincipal":"` + oidcUser + `","Action":"s3tables:*","Resource":"*"}`, oidcUser, "DeleteTable", true},
 		{allow + `{"Effect":"Deny","NotPrincipal":"owner","NotAction":"s3tables:Get*","Resource":"*"}`, "bob", "DeleteTable", false},
 		{allow + `{"Effect":"Deny","NotPrincipal":"owner","NotAction":"s3tables:Get*","Resource":"*"}`, "bob", "GetTable", true},
 		{allow + `{"Effect":"Deny","Principal":"bob","Action":"s3tables:*","NotResource":"` + table + `"}`, "bob", "DeleteTable", false},
