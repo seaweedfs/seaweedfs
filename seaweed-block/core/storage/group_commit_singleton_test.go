@@ -167,6 +167,48 @@ func TestGroupCommitWaitsForTheCallerItJustAnswered(t *testing.T) {
 	}
 }
 
+// Two of three callers are back before the committer looks. The third stays
+// away, and they wait for it no longer than a part of the last sync.
+func TestGroupCommitWaitForAMissingCallerIsShort(t *testing.T) {
+	var calls atomic.Int32
+	gc := NewGroupCommitter(GroupCommitterConfig{MaxDelay: 30 * time.Second, SyncFunc: func() error {
+		if calls.Add(1) == 1 {
+			<-time.NewTimer(400 * time.Millisecond).C
+		}
+		return nil
+	}})
+	enqueue := func(n int) []chan error {
+		waiters := make([]chan error, n)
+		gc.mu.Lock()
+		for i := range waiters {
+			waiters[i] = make(chan error, 1)
+			gc.pending = append(gc.pending, commitWaiter{done: waiters[i], queued: time.Now()})
+		}
+		gc.mu.Unlock()
+		gc.notifyCh <- struct{}{}
+		return waiters
+	}
+	gc.maxBatch = 3
+	first := enqueue(3)
+	go gc.Run()
+	defer gc.Stop()
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	for _, w := range first {
+		if err := receiveCommitResult(t, w, deadline.C); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, w := range enqueue(2) {
+		if err := receiveCommitResult(t, w, deadline.C); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("%d physical syncs, want 2", n)
+	}
+}
+
 func TestGroupCommitQD1EveryAckFollowsPhysicalSync(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "wal")
 	f, err := os.Create(path)
