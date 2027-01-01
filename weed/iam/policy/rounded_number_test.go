@@ -10,6 +10,7 @@ import (
 func TestUnquotedNumberStandsForAClaimOnly(t *testing.T) {
 	for key, want := range map[string]bool{
 		"jwt:account": true, "oidc:account": true, "aws:PrincipalTag/account": true,
+		"localhost:8080:account": true, "sts:RoleSessionName": false, "s3tables:namespace": false,
 		"s3:prefix": false, "S3:Prefix": false, "aws:username": false,
 	} {
 		conditions := map[string]map[string]interface{}{"StringEquals": {key: float64(9007199254740992)}}

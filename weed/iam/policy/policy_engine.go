@@ -1413,12 +1413,17 @@ func (e *PolicyEngine) EvaluateStringCondition(block map[string]interface{}, eva
 	})
 }
 
+// serviceKeyPrefixes have the keys with what a request says of itself. The others are for claims:
+// jwt:, oidc:, saml: and the name of a provider.
+var serviceKeyPrefixes = []string{"aws", "s3", "s3tables", "s3vectors", "sts", "iam", "kms"}
+
 // isRoundedIn reports whether a policy has the value of a claim as a number that lost digits: one
 // without quotes is a float64, and is stored as one. Other values are text and not numbers.
 func isRoundedIn(key, value string, expectedValues interface{}) bool {
 	const exactBelow = 1 << 53
 	key = strings.ToLower(key)
-	if strings.HasPrefix(key, "s3:") || strings.HasPrefix(key, "aws:") && !strings.HasPrefix(key, "aws:principaltag/") ||
+	service, _, _ := strings.Cut(key, ":")
+	if slices.Contains(serviceKeyPrefixes, service) && !strings.HasPrefix(key, "aws:principaltag/") ||
 		strings.Trim(value, "0123456789+-.eE") != "" {
 		return false
 	}
