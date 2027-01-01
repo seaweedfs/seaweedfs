@@ -176,13 +176,13 @@ func TestMiniChunkFlagsAreDocumented(t *testing.T) {
 }
 
 func TestMiniSize(t *testing.T) {
-	for in, want := range map[string]uint64{"256MiB": 256 << 20, "1GiB": 1 << 30, "4096": 4096, "2M": 2 << 20} {
-		if got, err := parseSize(in); err != nil || got != want {
+	for in, want := range map[string]uint64{"256MiB": 256 << 20, "1GiB": 1 << 30, "4096": 4096, "2M": 2 << 20, "2TiB": 2 << 40, "3T": 3 << 40} {
+		if got, err := parseSize("--size", in); err != nil || got != want {
 			t.Errorf("parseSize(%q) = %d %v, want %d", in, got, err, want)
 		}
 	}
-	for _, in := range []string{"", "0", "-1MiB", "100", "1.5GiB", "abc", "17179869184GiB", "17179869185GiB", "18446744073709551615K"} {
-		if _, err := parseSize(in); err == nil {
+	for _, in := range []string{"", "0", "-1MiB", "100", "1.5GiB", "abc", "17179869184GiB", "17179869185GiB", "16777216TiB", "18446744073709551615K"} {
+		if _, err := parseSize("--size", in); err == nil {
 			t.Errorf("parseSize(%q) accepted", in)
 		}
 	}

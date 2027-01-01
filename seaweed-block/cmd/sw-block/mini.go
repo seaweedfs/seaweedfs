@@ -264,25 +264,26 @@ sw-block mini: get weed from https://github.com/seaweedfs/seaweedfs/releases and
 `
 }
 
-func parseSize(s string) (uint64, error) {
+// parseSize reads the size given to the flag named flag.
+func parseSize(flag, s string) (uint64, error) {
 	units := []struct {
 		suffix string
 		mult   uint64
-	}{{"GiB", 1 << 30}, {"MiB", 1 << 20}, {"KiB", 1 << 10}, {"G", 1 << 30}, {"M", 1 << 20}, {"K", 1 << 10}, {"", 1}}
+	}{{"TiB", 1 << 40}, {"GiB", 1 << 30}, {"MiB", 1 << 20}, {"KiB", 1 << 10}, {"T", 1 << 40}, {"G", 1 << 30}, {"M", 1 << 20}, {"K", 1 << 10}, {"", 1}}
 	for _, u := range units {
 		if strings.HasSuffix(s, u.suffix) {
 			n, err := strconv.ParseUint(strings.TrimSuffix(s, u.suffix), 10, 64)
 			if err != nil || n == 0 || n > ^uint64(0)/u.mult {
-				return 0, fmt.Errorf("invalid --size %q", s)
+				return 0, fmt.Errorf("invalid %s %q", flag, s)
 			}
 			b := n * u.mult
 			if b%miniBlockSize != 0 {
-				return 0, fmt.Errorf("--size %q is not a multiple of %d bytes", s, miniBlockSize)
+				return 0, fmt.Errorf("%s %q is not a multiple of %d bytes", flag, s, miniBlockSize)
 			}
 			return b, nil
 		}
 	}
-	return 0, fmt.Errorf("invalid --size %q", s)
+	return 0, fmt.Errorf("invalid %s %q", flag, s)
 }
 
 // miniChild is one started process.
@@ -474,7 +475,7 @@ func runMini(args []string, stdout, stderr io.Writer) int {
 	cfg.Explicit = map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { cfg.Explicit[f.Name] = true })
 	var err error
-	if cfg.SizeBytes, err = parseSize(size); err != nil {
+	if cfg.SizeBytes, err = parseSize("--size", size); err != nil {
 		fmt.Fprintf(stderr, "sw-block mini: %v\n", err)
 		return ops.VolumeStatusExitInvalid
 	}
