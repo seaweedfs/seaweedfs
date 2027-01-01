@@ -54,101 +54,61 @@ func firstTokenSource(sources []security.FilerTokenSource) security.FilerTokenSo
 	return sources[0]
 }
 
-func InsertMountMapping(filerClient filer_pb.FilerClient, dir string, remoteStorageLocation *remote_pb.RemoteStorageLocation) (err error) {
-
-	// read current mapping
-	var oldContent, newContent []byte
-	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		oldContent, err = ReadInsideFiler(context.Background(), client, DirectoryEtcRemote, REMOTE_STORAGE_MOUNT_FILE)
-		return err
-	})
-	if err != nil {
-		if err != filer_pb.ErrNotFound {
-			return fmt.Errorf("read existing mapping: %w", err)
+// InsertMountMapping mounts dir at remoteStorageLocation. Mounted over itself, as
+// to change a setting, it is as old as it was.
+func InsertMountMapping(filerClient filer_pb.FilerClient, dir string, remoteStorageLocation *remote_pb.RemoteStorageLocation) error {
+	return UpdateMountMapping(filerClient, dir, func(mounted *remote_pb.RemoteStorageLocation) *remote_pb.RemoteStorageLocation {
+		location := proto.Clone(remoteStorageLocation).(*remote_pb.RemoteStorageLocation)
+		if IsSameRemoteLocation(mounted, location) {
+			location.MountedAtNs = mounted.MountedAtNs
 		}
-	}
+		return location
+	})
+}
 
-	// add new mapping
-	newContent, err = addRemoteStorageMapping(oldContent, dir, remoteStorageLocation)
-	if err != nil {
-		return fmt.Errorf("add mapping %s~%s: %v", dir, remoteStorageLocation, err)
-	}
+// DeleteMountMapping unmounts dir if it is still mounted at location, and reports
+// whether it was.
+func DeleteMountMapping(filerClient filer_pb.FilerClient, dir string, location *remote_pb.RemoteStorageLocation) (unmounted bool, err error) {
+	err = UpdateMountMapping(filerClient, dir, func(mounted *remote_pb.RemoteStorageLocation) *remote_pb.RemoteStorageLocation {
+		if unmounted = IsSameRemoteLocation(mounted, location); unmounted {
+			return nil
+		}
+		return mounted
+	})
+	return unmounted && err == nil, err
+}
 
-	// save back
-	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return SaveInsideFiler(context.Background(), client, DirectoryEtcRemote, REMOTE_STORAGE_MOUNT_FILE, newContent)
+// UpdateMountMapping mounts dir where update says, given where it is mounted now;
+// nil is for not mounted. It starts over when somebody else saved the mount table
+// in between, so update can run more than once.
+func UpdateMountMapping(filerClient filer_pb.FilerClient, dir string, update func(mounted *remote_pb.RemoteStorageLocation) *remote_pb.RemoteStorageLocation) error {
+	err := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		return UpdateInsideFiler(context.Background(), client, DirectoryEtcRemote, REMOTE_STORAGE_MOUNT_FILE, func(content []byte) ([]byte, error) {
+			mappings, err := UnmarshalRemoteStorageMappings(content)
+			if err != nil {
+				return nil, fmt.Errorf("unmarshal mappings: %w", err)
+			}
+			mounted := mappings.Mappings[dir]
+			location := update(proto.Clone(mounted).(*remote_pb.RemoteStorageLocation))
+			if proto.Equal(mounted, location) {
+				return nil, nil
+			}
+			if location == nil {
+				delete(mappings.Mappings, dir)
+			} else {
+				mappings.Mappings[dir] = location
+			}
+			return proto.Marshal(mappings)
+		})
 	})
 	if err != nil {
-		return fmt.Errorf("save mapping: %w", err)
+		return fmt.Errorf("save the mount of %s: %w", dir, err)
 	}
-
 	return nil
 }
 
-func DeleteMountMapping(filerClient filer_pb.FilerClient, dir string) (err error) {
-
-	// read current mapping
-	var oldContent, newContent []byte
-	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		oldContent, err = ReadInsideFiler(context.Background(), client, DirectoryEtcRemote, REMOTE_STORAGE_MOUNT_FILE)
-		return err
-	})
-	if err != nil {
-		if err != filer_pb.ErrNotFound {
-			return fmt.Errorf("read existing mapping: %w", err)
-		}
-	}
-
-	// add new mapping
-	newContent, err = removeRemoteStorageMapping(oldContent, dir)
-	if err != nil {
-		return fmt.Errorf("delete mount %s: %v", dir, err)
-	}
-
-	// save back
-	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return SaveInsideFiler(context.Background(), client, DirectoryEtcRemote, REMOTE_STORAGE_MOUNT_FILE, newContent)
-	})
-	if err != nil {
-		return fmt.Errorf("save mapping: %w", err)
-	}
-
-	return nil
-}
-
-func addRemoteStorageMapping(oldContent []byte, dir string, storageLocation *remote_pb.RemoteStorageLocation) (newContent []byte, err error) {
-	mappings, unmarshalErr := UnmarshalRemoteStorageMappings(oldContent)
-	if unmarshalErr != nil {
-		// skip
-	}
-
-	// Mounted over itself, as to change a setting, it is as old as it was.
-	if old := mappings.Mappings[dir]; old != nil && old.Name == storageLocation.Name && old.Bucket == storageLocation.Bucket && old.Path == storageLocation.Path {
-		storageLocation.MountedAtNs = old.MountedAtNs
-	}
-
-	// set the new mapping
-	mappings.Mappings[dir] = storageLocation
-
-	if newContent, err = proto.Marshal(mappings); err != nil {
-		return oldContent, fmt.Errorf("marshal mappings: %w", err)
-	}
-
-	return
-}
-
-func removeRemoteStorageMapping(oldContent []byte, dir string) (newContent []byte, err error) {
-	mappings, unmarshalErr := UnmarshalRemoteStorageMappings(oldContent)
-	if unmarshalErr != nil {
-		return nil, unmarshalErr
-	}
-
-	// set the new mapping
-	delete(mappings.Mappings, dir)
-
-	if newContent, err = proto.Marshal(mappings); err != nil {
-		return oldContent, fmt.Errorf("marshal mappings: %w", err)
-	}
-
-	return
+// IsSameRemoteLocation reports whether two mounts are of the same place, whatever
+// their settings.
+func IsSameRemoteLocation(a, b *remote_pb.RemoteStorageLocation) bool {
+	return a != nil && b != nil && a.Name == b.Name && a.Bucket == b.Bucket && a.Path == b.Path
 }

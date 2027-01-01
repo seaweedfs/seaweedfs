@@ -329,7 +329,7 @@ func (option *RemoteSyncOptions) resumeFor(dir, mountKey string, mountLoc *remot
 	}
 	loc := dirRemoteLocation(mountKey, dir, mountLoc)
 	switch {
-	case !sameMountLocation(option.resumeLoc, loc):
+	case !filer.IsSameRemoteLocation(option.resumeLoc, loc):
 		glog.V(0).Infof("%s: mounted at %+v now, not %+v where it stopped: not resuming from %d", dir, loc, option.resumeLoc, option.resumeTsNs)
 		option.clearResume()
 	case storedNs != option.resumeStoredNs && storedNs != option.resumeTsNs:
@@ -440,7 +440,7 @@ func mountTableEnds(mountedDir, mountKey string, loc *remote_pb.RemoteStorageLoc
 		if readErr != nil {
 			return false, nil, fmt.Errorf("unmarshal mappings: %w", readErr)
 		}
-		if key == mountKey && sameMountLocation(newLoc, loc) {
+		if key == mountKey && filer.IsSameRemoteLocation(newLoc, loc) {
 			return false, nil, nil
 		}
 		moved = newLoc
@@ -484,10 +484,6 @@ func mountOf(table *filer_pb.Entry, dir string) (string, *remote_pb.RemoteStorag
 // renamed away, deleted, or written anywhere else no longer counts.
 func isMountTable(dir string, entry *filer_pb.Entry) bool {
 	return entry != nil && dir == filer.DirectoryEtcRemote && entry.Name == filer.REMOTE_STORAGE_MOUNT_FILE
-}
-
-func sameMountLocation(a, b *remote_pb.RemoteStorageLocation) bool {
-	return a != nil && b != nil && a.Name == b.Name && a.Bucket == b.Bucket && a.Path == b.Path
 }
 
 func (option *RemoteSyncOptions) makeEventProcessor(remoteStorage *remote_pb.RemoteConf, mountedDir string, remoteStorageMountLocation *remote_pb.RemoteStorageLocation, filerSource *source.FilerSource) (pb.ProcessMetadataFunc, error) {
@@ -1950,7 +1946,7 @@ func updateLocalEntry(filerClient filer_pb.FilerClient, dir string, entry *filer
 		if readErr != nil {
 			return readErr
 		}
-		if mountDir, loc, _ := filer.FindMountedRemoteMapping(mappings, dir); loc == nil || !sameMountLocation(toRemoteStorageLocation(util.FullPath(mountDir), util.NewFullPath(dir, entry.Name), loc), dest) {
+		if mountDir, loc, _ := filer.FindMountedRemoteMapping(mappings, dir); loc == nil || !filer.IsSameRemoteLocation(toRemoteStorageLocation(util.FullPath(mountDir), util.NewFullPath(dir, entry.Name), loc), dest) {
 			glog.V(0).Infof("keep %s: its mount ended before the entry was deleted", remote_storage.FormatLocation(dest))
 			return nil
 		}

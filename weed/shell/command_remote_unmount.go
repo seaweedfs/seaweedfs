@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -60,16 +61,25 @@ func (c *commandRemoteUnmount) Do(args []string, commandEnv *CommandEnv, writer 
 		return jsonPrintln(writer, mappings)
 	}
 
-	_, found := mappings.Mappings[*dir]
+	location, found := mappings.Mappings[*dir]
 	if !found {
 		return fmt.Errorf("directory %s is not mounted", *dir)
 	}
+	for other := range mappings.Mappings {
+		if strings.HasPrefix(other, strings.TrimSuffix(*dir, "/")+"/") && other != *dir {
+			return fmt.Errorf("%s is mounted inside %s, unmount it first", other, *dir)
+		}
+	}
 
-	// delete the mount mapping first: the filer reloads it on the spot, so the
-	// purge below stays local instead of deleting the remote objects
+	// delete the mount mapping first: what is read while the data below is
+	// purged would come back from the remote
 	fmt.Fprintf(writer, "deleting mount for %s ...\n", *dir)
-	if err = filer.DeleteMountMapping(commandEnv, *dir); err != nil {
+	unmounted, err := filer.DeleteMountMapping(commandEnv, *dir, location)
+	if err != nil {
 		return fmt.Errorf("delete mount mapping: %w", err)
+	}
+	if !unmounted {
+		return fmt.Errorf("the mount of %s has changed meanwhile, nothing is unmounted", *dir)
 	}
 
 	// purge mounted data
@@ -102,7 +112,15 @@ func (c *commandRemoteUnmount) purgeMountedData(commandEnv *CommandEnv, dir stri
 
 		oldEntry := lookupResp.Entry
 
-		deleteError := filer_pb.DoRemove(ctx, client, parent, name, true, true, true, false, nil)
+		// A filer or a gateway that still has the mount leaves the remote objects alone too.
+		_, deleteError := filer_pb.DoRemoveRequest(ctx, client, &filer_pb.DeleteEntryRequest{
+			Directory:            parent,
+			Name:                 name,
+			IsDeleteData:         true,
+			IsRecursive:          true,
+			IgnoreRecursiveError: true,
+			KeepRemoteObject:     true,
+		})
 		if deleteError != nil {
 			return fmt.Errorf("delete %s: %v", dir, deleteError)
 		}

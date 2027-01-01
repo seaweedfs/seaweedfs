@@ -194,13 +194,16 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 
 		option.mountTableLock.Lock()
 		defer option.mountTableLock.Unlock()
-		if err := filer.DeleteMountMapping(option, string(bucketPath)); err != nil {
+		removed, err := filer.DeleteMountMapping(option, string(bucketPath), remoteStorageMountLocation)
+		if err != nil {
 			// Mounted again for the next try, unless the table without it has come
 			// or the stream has started again.
 			option.dropOwnMount(string(bucketPath), unmounted, remoteStorageMountLocation)
-			return err
+		} else if !removed {
+			// somebody else has written the table that will come
+			option.dropOwnMount(string(bucketPath), unmounted, nil)
 		}
-		return nil
+		return err
 	}
 
 	handleEtcRemoteChanges := func(resp *filer_pb.SubscribeMetadataResponse) error {

@@ -1,6 +1,7 @@
 package command
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -57,7 +58,7 @@ func (f *tableFiler) ListEntries(*filer_pb.ListEntriesRequest, grpc.ServerStream
 	return nil
 }
 
-func (f *tableFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+func (f *tableFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.full {
@@ -66,11 +67,14 @@ func (f *tableFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryReq
 		}
 		return nil, errors.New("no space left on device")
 	}
+	if !bytes.Equal(f.table, req.Condition.GetClauses()[0].ExpectedEntry.Content) {
+		return &filer_pb.CreateEntryResponse{Error: "changed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+	}
 	f.table = req.Entry.Content
 	if f.lost {
 		return nil, errors.New("connection reset by peer")
 	}
-	return &filer_pb.UpdateEntryResponse{}, nil
+	return &filer_pb.CreateEntryResponse{}, nil
 }
 
 type bucketRemote struct{ *recordingRemote }
