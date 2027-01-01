@@ -201,9 +201,12 @@ func (bcc *BucketConfigCache) IsNegativelyCached(bucket string) bool {
 	return false
 }
 
-// SetNegativeCache marks a bucket as non-existent in the negative cache
+// SetNegativeCache marks a bucket as non-existent in the negative cache. The name is
+// copied, as it can be a part of a request, and one too long for a bucket is left out.
 func (bcc *BucketConfigCache) SetNegativeCache(bucket string) {
-	bcc.negativeCache.Add(bucket, time.Now())
+	if len(bucket) <= s3_constants.MaxBucketNameLength {
+		bcc.negativeCache.Add(strings.Clone(bucket), time.Now())
+	}
 }
 
 // RemoveNegativeCache removes a bucket from the negative cache
