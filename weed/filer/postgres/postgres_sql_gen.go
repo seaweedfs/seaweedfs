@@ -25,11 +25,14 @@ type SqlGenPostgres struct {
 // can have the same hash: only a row of the same one changes.
 const DefaultUpsertQuery = `INSERT INTO "%[1]s" (dirhash,name,directory,meta) VALUES($1,$2,$3,$4) ON CONFLICT (dirhash, name) DO UPDATE SET meta=EXCLUDED.meta WHERE "%[1]s".directory=EXCLUDED.directory`
 
-var (
-	upsertQueryForm = regexp.MustCompile(`(?is)^(\s*INSERT\s+INTO\s+"?%(?:\[1\])?s"?\s*(?:AS\s+("?\w+"?)\s*)?\(.*?\bON\s+CONFLICT\b.*?\bDO\s+UPDATE\s+SET\b)(.*?);?\s*$`)
-	// where a condition cannot simply follow the columns an upsert sets
-	upsertQueryTail = regexp.MustCompile(`(?i)\b(WHERE|RETURNING)\b|;|--|/\*`)
-)
+// upsertQueryForm is the form of upsertQuery that takes the condition: the one
+// of filer.toml, which may also set other columns from the new row or to the
+// current time.
+var upsertQueryForm = regexp.MustCompile(`(?i)^(\s*INSERT\s+INTO\s+"%(?:\[1\])?s"\s*` +
+	`\(\s*dirhash\s*,\s*name\s*,\s*directory\s*,\s*meta\s*\)\s*VALUES\s*\(\s*\$1\s*,\s*\$2\s*,\s*\$3\s*,\s*\$4\s*\)\s*` +
+	`ON\s+CONFLICT\s*\(\s*dirhash\s*,\s*name\s*\)\s*DO\s+UPDATE\s+SET\s` + upsertAssignment + `(?:,` + upsertAssignment + `)*);?\s*$`)
+
+const upsertAssignment = `\s*"?\w+"?\s*=\s*(?:EXCLUDED\."?\w+"?|NOW\(\)|CURRENT_TIMESTAMP)\s*`
 
 // ResolveUpsertQuery returns the template to insert with, empty for a plain
 // INSERT. A configured upsertQuery gets the condition of DefaultUpsertQuery,
@@ -42,15 +45,11 @@ func ResolveUpsertQuery(upsertQuery string, enableUpsert bool) string {
 		return DefaultUpsertQuery
 	}
 	form := upsertQueryForm.FindStringSubmatch(upsertQuery)
-	if form == nil || upsertQueryTail.MatchString(form[3]) {
+	if form == nil {
 		glog.Warningf("postgres: using the built-in upsertQuery, for the configured one cannot be limited to rows of the same directory: %s", upsertQuery)
 		return DefaultUpsertQuery
 	}
-	table := `"%[1]s"`
-	if form[2] != "" {
-		table = form[2]
-	}
-	return form[1] + form[3] + " WHERE " + table + ".directory=EXCLUDED.directory"
+	return form[1] + ` WHERE "%[1]s".directory=EXCLUDED.directory`
 }
 
 // DefaultCreateTableQuery is used when createTable is left unset; an empty

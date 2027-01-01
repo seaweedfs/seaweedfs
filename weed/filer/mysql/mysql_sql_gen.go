@@ -30,9 +30,15 @@ type SqlGenMysql struct {
 // Two directories can have the same hash: only a row of the same one changes.
 const DefaultUpsertQuery = "INSERT INTO `%[1]s` (`dirhash`,`name`,`directory`,`meta`) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE `meta` = IF(`%[1]s`.`directory` = VALUES(`directory`), VALUES(`meta`), `%[1]s`.`meta`)"
 
+// The forms of upsertQuery that take the condition: those filer.toml has had,
+// which may also set other columns from the new row or to the current time.
 var (
-	upsertQueryForm  = regexp.MustCompile("(?is)^(\\s*INSERT\\s+INTO\\s+`?%(?:\\[1\\])?s`?\\s*\\(.*?\\)\\s*(?:AS\\s+(`?\\w+`?)\\s+)?ON\\s+DUPLICATE\\s+KEY\\s+UPDATE\\s)(.*?);?\\s*$")
-	upsertAssignment = regexp.MustCompile("(?i)^\\s*(`?\\w+`?)\\s*=\\s*(VALUES\\s*\\(\\s*`?\\w+`?\\s*\\)|`?\\w+`?\\.`?\\w+`?|\\w+(?:\\(\\d*\\))?)\\s*$")
+	upsertQueryForm = regexp.MustCompile("(?i)^(\\s*INSERT\\s+INTO\\s+`?%(?:\\[1\\])?s`?\\s*" +
+		"\\(\\s*`?dirhash`?\\s*,\\s*`?name`?\\s*,\\s*`?directory`?\\s*,\\s*`?meta`?\\s*\\)\\s*" +
+		"VALUES\\s*\\(\\s*\\?\\s*,\\s*\\?\\s*,\\s*\\?\\s*,\\s*\\?\\s*\\)\\s*" +
+		"(?:AS\\s+`?(\\w+)`?\\s+)?ON\\s+DUPLICATE\\s+KEY\\s+UPDATE\\s)([^;]*);?\\s*$")
+	upsertAssignment = regexp.MustCompile("(?i)^\\s*(`?\\w+`?)\\s*=\\s*" +
+		"(VALUES\\s*\\(\\s*`?\\w+`?\\s*\\)|`?(\\w+)`?\\.`?\\w+`?|(?:NOW|CURRENT_TIMESTAMP)\\(\\d*\\)|CURRENT_TIMESTAMP)\\s*$")
 )
 
 // ResolveUpsertQuery returns the template to insert with, empty for a plain
@@ -59,13 +65,14 @@ func limitToSameDirectory(upsertQuery string) (query string, ok bool) {
 		return "", false
 	}
 	directory := "VALUES(`directory`)"
-	if rowAlias := form[2]; rowAlias != "" {
-		directory = rowAlias + ".`directory`"
+	rowAlias := form[2]
+	if rowAlias != "" {
+		directory = "`" + rowAlias + "`.`directory`"
 	}
 	assignments := strings.Split(form[3], ",")
 	for i, assignment := range assignments {
 		set := upsertAssignment.FindStringSubmatch(assignment)
-		if set == nil {
+		if set == nil || set[3] != "" && set[3] != rowAlias {
 			return "", false
 		}
 		assignments[i] = fmt.Sprintf("%s = IF(`%%[1]s`.`directory` = %s, %s, `%%[1]s`.%s)", set[1], directory, set[2], set[1])

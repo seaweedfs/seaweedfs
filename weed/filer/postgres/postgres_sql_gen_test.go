@@ -30,11 +30,14 @@ func TestResolveUpsertQuery(t *testing.T) {
 	for query, want := range map[string]string{
 		"":                                     DefaultUpsertQuery,
 		`INSERT INTO "%[1]s"` + update + ";\n": `INSERT INTO "%[1]s"` + update + ` WHERE "%[1]s".directory=EXCLUDED.directory`,
-		`INSERT INTO "%s" AS t` + update:       `INSERT INTO "%s" AS t` + update + ` WHERE t.directory=EXCLUDED.directory`,
-		`INSERT INTO "%s"` + update + ` WHERE true`: DefaultUpsertQuery,
-		`INSERT INTO "%s"` + update + ` -- all`:     DefaultUpsertQuery,
-		`INSERT INTO "%s"` + columns + `DO NOTHING`: DefaultUpsertQuery,
-		`UPSERT INTO "%s" VALUES($1,$2,$3,$4)`:      DefaultUpsertQuery,
+		"\n  INSERT INTO \"%[1]s\" (dirhash, name, directory, meta)\n    VALUES($1, $2, $3, $4)\n    ON CONFLICT (dirhash, name) DO UPDATE SET\n      directory=EXCLUDED.directory,\n      meta=EXCLUDED.meta\n": "\n  INSERT INTO \"%[1]s\" (dirhash, name, directory, meta)\n    VALUES($1, $2, $3, $4)\n    ON CONFLICT (dirhash, name) DO UPDATE SET\n      directory=EXCLUDED.directory,\n      meta=EXCLUDED.meta\n WHERE \"%[1]s\".directory=EXCLUDED.directory",
+		`INSERT INTO "%s" AS t` + update:                    DefaultUpsertQuery,
+		`INSERT INTO "%s"` + update + `, updated = NOW()`:   `INSERT INTO "%s"` + update + `, updated = NOW() WHERE "%[1]s".directory=EXCLUDED.directory`,
+		`INSERT INTO "%s"` + update + `, updated = DEFAULT`: DefaultUpsertQuery,
+		`INSERT INTO "%s"` + update + ` WHERE true`:         DefaultUpsertQuery,
+		`INSERT INTO "%s"` + update + ` -- all`:             DefaultUpsertQuery,
+		`INSERT INTO "%s"` + columns + `DO NOTHING`:         DefaultUpsertQuery,
+		`UPSERT INTO "%s" VALUES($1,$2,$3,$4)`:              DefaultUpsertQuery,
 	} {
 		if got := ResolveUpsertQuery(query, true); got != want {
 			t.Errorf("ResolveUpsertQuery(%q) =\n%s, want\n%s", query, got, want)

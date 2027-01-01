@@ -36,17 +36,18 @@ func TestInsertKeepsRowOfAnotherDirectory(t *testing.T) {
 	if err := config.ReadConfig(strings.NewReader(scaffold.Filer)); err != nil {
 		t.Fatal(err)
 	}
+	createTable := strings.Replace(postgres.DefaultCreateTableQuery, "meta bytea,", "meta bytea, updated TIMESTAMPTZ,", 1)
 	for name, upsertQuery := range map[string]string{
 		"default":  "",
 		"scaffold": config.GetString("postgres2.upsertQuery"),
-		"alias":    `INSERT INTO "%s" AS t (dirhash,name,directory,meta) VALUES($1,$2,$3,$4) ON CONFLICT (dirhash,name) DO UPDATE SET directory=EXCLUDED.directory, meta=EXCLUDED.meta`,
+		"time":     config.GetString("postgres2.upsertQuery") + ", updated = NOW()",
 		"where":    `INSERT INTO "%s" (dirhash,name,directory,meta) VALUES($1,$2,$3,$4) ON CONFLICT (dirhash,name) DO UPDATE SET directory=EXCLUDED.directory, meta=EXCLUDED.meta WHERE true`,
 		"disabled": "disabled",
 	} {
 		t.Run(name, func(t *testing.T) {
 			store := &PostgresStore2{}
 			conn := postgres.Connection{DSNOptions: store_test.NewPostgresTestDatabase(t), MaxIdle: 10, MaxLifetimeSeconds: 60}
-			if err := store.initialize("", upsertQuery, name != "disabled", conn); err != nil {
+			if err := store.initialize(createTable, upsertQuery, name != "disabled", conn); err != nil {
 				t.Fatal(err)
 			}
 			defer store.Shutdown()
