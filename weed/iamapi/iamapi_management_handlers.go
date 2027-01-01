@@ -349,7 +349,7 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 	}
 	// A user with the name of an account would be taken for it: for everyone if it
 	// is "anonymous", or for the owner of the account's table buckets.
-	if iama.iam != nil && iama.iam.IsConfiguredAccountID(newUserName) {
+	if iama.iam != nil && iama.iam.IsAccountInUse(newUserName) {
 		return resp, &IamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("%s is the name of an account", newUserName)}
 	}
 	// Check for inline policy collision

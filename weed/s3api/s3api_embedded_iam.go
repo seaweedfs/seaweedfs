@@ -735,7 +735,7 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 	}
 	// A user with the name of an account would be taken for it: for everyone if it
 	// is "anonymous", or for the owner of the account's table buckets.
-	if e.iam != nil && e.iam.IsConfiguredAccountID(newUserName) {
+	if e.iam != nil && e.iam.IsAccountInUse(newUserName) {
 		return resp, &iamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("%s is the name of an account", newUserName)}
 	}
 

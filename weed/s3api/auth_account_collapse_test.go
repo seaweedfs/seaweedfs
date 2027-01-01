@@ -334,15 +334,20 @@ func TestIsConfiguredAccountID(t *testing.T) {
 		assert.False(t, iam.IsConfiguredAccountID(id), "%q is not a configured local account", id)
 	}
 
-	// The names of stored users are free again once the users are gone.
+	// Once stored users are gone their names are free again, but an owner string
+	// with the id of their account is still not an OIDC subject.
 	require.NoError(t, iam.MergeS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
 		{Name: "carol"}, {Name: "dave", Account: &iam_pb.Account{Id: "100000000003"}},
 	}}, false, true))
 	for _, id := range []string{"carol", "dave", "100000000003"} {
 		assert.True(t, iam.IsConfiguredAccountID(id), id)
+		assert.True(t, iam.IsAccountInUse(id), id)
 	}
 	require.NoError(t, iam.MergeS3ApiConfiguration(&iam_pb.S3ApiConfiguration{}, false, true))
 	for _, id := range []string{"carol", "dave", "100000000003"} {
-		assert.False(t, iam.IsConfiguredAccountID(id), id)
+		assert.False(t, iam.IsAccountInUse(id), id)
+	}
+	for _, id := range []string{"carol", "100000000003"} {
+		assert.True(t, iam.IsConfiguredAccountID(id), id)
 	}
 }
