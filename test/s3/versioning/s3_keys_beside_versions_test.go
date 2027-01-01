@@ -9,6 +9,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -32,6 +33,14 @@ func readKey(client *s3.Client, bucket, key string) (string, error) {
 	defer out.Body.Close()
 	body, err := io.ReadAll(out.Body)
 	return string(body), err
+}
+
+func assertAccessDenied(t *testing.T, err error, request string) {
+	t.Helper()
+	var apiErr smithy.APIError
+	if assert.ErrorAs(t, err, &apiErr, request) {
+		assert.Equal(t, "AccessDenied", apiErr.ErrorCode(), request)
+	}
 }
 
 // keyWriters are the ways to store body under a key. The source of the copy and of the
@@ -92,6 +101,26 @@ func TestKeyNamedLikeAVersionIsNotOne(t *testing.T) {
 	}
 }
 
+func TestRenameBetweenKeysNamedLikeVersions(t *testing.T) {
+	client := getS3Client(t)
+	bucket := getNewBucketName()
+	createBucket(t, client, bucket)
+	defer deleteBucket(t, client, bucket)
+
+	keys := []string{"k.versions/v_null", "k.versions/v_400000000000000100000000000000ab", "l.versions/v_null", "plain"}
+	_, err := putKey(client, bucket, keys[0], "x")
+	require.NoError(t, err)
+	for i, key := range keys[1:] {
+		_, err := client.RenameObject(context.TODO(), &s3.RenameObjectInput{Bucket: &bucket, Key: &key, RenameSource: &keys[i]})
+		require.NoError(t, err, key)
+		body, err := readKey(client, bucket, key)
+		require.NoError(t, err, key)
+		assert.Equal(t, "x", body, key)
+		_, err = readKey(client, bucket, keys[i])
+		require.Error(t, err, keys[i])
+	}
+}
+
 func TestNothingIsStoredBelowAVersion(t *testing.T) {
 	client := getS3Client(t)
 	bucket := getNewBucketName()
@@ -108,12 +137,12 @@ func TestNothingIsStoredBelowAVersion(t *testing.T) {
 
 	below := "k.versions/v_" + latest + "/x"
 	for name, write := range keyWriters {
-		assert.Error(t, write(client, bucket, below, "x"), name)
+		assertAccessDenied(t, write(client, bucket, below, "x"), name)
 	}
 	_, err = putKey(client, bucket, below+"/", "")
-	assert.Error(t, err)
+	assertAccessDenied(t, err, "marker")
 	_, err = client.DeleteObject(context.TODO(), &s3.DeleteObjectInput{Bucket: &bucket, Key: &below})
-	assert.Error(t, err)
+	assertAccessDenied(t, err, "delete")
 
 	body, err := readKey(client, bucket, "k")
 	require.NoError(t, err)
