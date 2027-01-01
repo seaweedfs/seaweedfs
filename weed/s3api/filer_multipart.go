@@ -571,6 +571,12 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 	partEntries := make(map[int][]*filer_pb.Entry, len(entries))
 	entityTooSmall := false
 	entityWithTtl := false
+	// The client decides how many attempts are stored and how many ETags it lists:
+	// an entry takes one lookup, and no line of the log at the usual levels.
+	requested := make(map[completedPartAttempt]bool, len(parts.Parts))
+	for _, part := range parts.Parts {
+		requested[completedPartAttempt{part.PartNumber, normalizeCompletePartETag(part.ETag)}] = true
+	}
 	for _, entry := range entries {
 		foundEntry := false
 		glog.V(4).Infof("completeMultipartUpload part entries %s", entry.Name)
@@ -580,37 +586,28 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 		partNumber, parseErr := filer.ParseMultipartPartNumber(entry.Name)
 		if parseErr != nil {
 			stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedPartNumber).Inc()
-			glog.Errorf("completeMultipartUpload failed to parse partNumber %s:%s", entry.Name, parseErr)
+			glog.V(3).Infof("completeMultipartUpload failed to parse partNumber %s:%s", entry.Name, parseErr)
 			continue
 		}
-		completedPartsByNumber, ok := completedPartMap[partNumber]
-		if !ok {
+		if _, ok := completedPartMap[partNumber]; !ok {
 			unrequestedParts = append(unrequestedParts, entry)
 			continue
 		}
-		for _, partETag := range completedPartsByNumber {
-			match, invalid, normalizedPartETag, normalizedEntryETag := validateCompletePartETag(partETag, entry)
-			if invalid {
-				glog.Warningf("invalid complete etag %s, storedEtag %s", normalizedPartETag, normalizedEntryETag)
-				stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedEtagInvalid).Inc()
-				continue
-			}
-			if !match {
-				glog.Errorf("completeMultipartUpload %s ETag mismatch stored: %s part: %s", entry.Name, normalizedEntryETag, normalizedPartETag)
-				stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedEtagMismatch).Inc()
-				continue
-			}
-			if filer.FileSize(entry) == 0 && partNumber != maxPartNo {
-				glog.Warningf("completeMultipartUpload %s empty part", entry.Name)
-				stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedPartEmpty).Inc()
-				continue
-			}
+		stored := completedPartAttempt{partNumber, normalizeCompletePartETag(getEtagFromEntry(entry))}
+		switch {
+		case stored.etag == "":
+			glog.V(3).Infof("completeMultipartUpload %s has no ETag", entry.Name)
+			stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedEtagInvalid).Inc()
+		case !requested[stored]:
+			glog.V(3).Infof("completeMultipartUpload %s ETag %s is not listed", entry.Name, stored.etag)
+			stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedEtagMismatch).Inc()
+		case filer.FileSize(entry) == 0 && partNumber != maxPartNo:
+			glog.V(3).Infof("completeMultipartUpload %s empty part", entry.Name)
+			stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedPartEmpty).Inc()
+		default:
 			partEntries[partNumber] = append(partEntries[partNumber], entry)
 			foundEntry = true
-			if len(completedPartsByNumber) > 1 {
-				delete(unmatched, completedPartAttempt{partNumber, normalizedPartETag})
-			}
-			break
+			delete(unmatched, stored)
 		}
 		if foundEntry {
 			if !entityWithTtl && entry.Attributes != nil && entry.Attributes.TtlSec > 0 {
@@ -618,7 +615,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 			}
 			if len(completedPartNumbers) > 1 && partNumber != completedPartNumbers[len(completedPartNumbers)-1] &&
 				entry.Attributes.FileSize < multiPartMinSize {
-				glog.Warningf("completeMultipartUpload %s part file size less 5mb", entry.Name)
+				glog.V(3).Infof("completeMultipartUpload %s part file size less 5mb", entry.Name)
 				entityTooSmall = true
 			}
 		} else {
@@ -626,6 +623,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 		}
 	}
 	if len(unmatched) != 0 {
+		glog.Errorf("completeMultipartUpload %s %s: %d listed parts have no entry with their ETag", *input.Bucket, *input.UploadId, len(unmatched))
 		return nil, nil, s3err.ErrInvalidPartOrder
 	}
 	if entityTooSmall {
@@ -650,7 +648,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 	for _, partNumber := range completedPartNumbers {
 		partEntriesByNumber, ok := partEntries[partNumber]
 		if !ok {
-			glog.Errorf("part %d has no entry", partNumber)
+			glog.Errorf("completeMultipartUpload %s %s: part %d has no entry with a listed ETag", *input.Bucket, *input.UploadId, partNumber)
 			stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedPartNotFound).Inc()
 			return nil, nil, s3err.ErrInvalidPart
 		}
@@ -2831,20 +2829,6 @@ func getEtagFromEntry(entry *filer_pb.Entry) string {
 
 func normalizeCompletePartETag(partETag string) string {
 	return strings.Trim(strings.TrimSpace(partETag), `"`)
-}
-
-func validateCompletePartETag(partETag string, entry *filer_pb.Entry) (match bool, invalid bool, normalizedPartETag string, normalizedEntryETag string) {
-	normalizedPartETag = normalizeCompletePartETag(partETag)
-	if normalizedPartETag == "" {
-		return false, true, normalizedPartETag, ""
-	}
-
-	normalizedEntryETag = strings.Trim(getEtagFromEntry(entry), `"`)
-	if normalizedEntryETag == "" {
-		return false, true, normalizedPartETag, normalizedEntryETag
-	}
-
-	return normalizedPartETag == normalizedEntryETag, false, normalizedPartETag, normalizedEntryETag
 }
 
 type checksumTypeSupport struct {
