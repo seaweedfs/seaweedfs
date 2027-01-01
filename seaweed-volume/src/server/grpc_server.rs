@@ -11134,8 +11134,11 @@ mod tests {
             .remove("s3.tier_down_delete");
     }
 
-    /// An S3 endpoint that answers every request 404 with no body.
-    fn spawn_s3_not_found_server() -> (String, tokio::sync::oneshot::Sender<()>) {
+    /// An S3 endpoint that answers every request 404 with no body, except a HEAD
+    /// when `head_size` is the size to report.
+    fn spawn_s3_not_found_server(
+        head_size: Option<usize>,
+    ) -> (String, tokio::sync::oneshot::Sender<()>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -11147,9 +11150,19 @@ mod tests {
                 .build()
                 .unwrap();
             runtime.block_on(async move {
-                let app = axum::Router::new().fallback(axum::routing::any(|| async {
-                    axum::http::StatusCode::NOT_FOUND
-                }));
+                use axum::response::IntoResponse;
+                let app = axum::Router::new().fallback(axum::routing::any(
+                    move |method: axum::http::Method| async move {
+                        match head_size {
+                            Some(size) if method == axum::http::Method::HEAD => (
+                                axum::http::StatusCode::OK,
+                                [(axum::http::header::CONTENT_LENGTH, size.to_string())],
+                            )
+                                .into_response(),
+                            _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+                        }
+                    },
+                ));
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 let _ = ready_tx.send(());
                 axum::serve(listener, app)
@@ -11168,7 +11181,7 @@ mod tests {
     async fn test_tier_move_from_remote_missing_object_is_not_found() {
         let (service, tmp, shutdown_tx, _dat_bytes, _super_block_size, _delete_count) =
             make_remote_only_service("tier_down_missing");
-        let (endpoint, missing_shutdown_tx) = spawn_s3_not_found_server();
+        let (endpoint, missing_shutdown_tx) = spawn_s3_not_found_server(None);
         global_s3_tier_registry().write().unwrap().register(
             "s3.tier_down_missing".to_string(),
             S3TierBackend::new(&S3TierConfig {
@@ -11367,7 +11380,7 @@ mod tests {
     async fn test_failed_tier_move_from_remote_keeps_a_leftover_dat() {
         let (service, tmp, shutdown_tx, dat_bytes, _super_block_size, _delete_count) =
             make_remote_only_service("tier_down_kept");
-        let (endpoint, missing_shutdown_tx) = spawn_s3_not_found_server();
+        let (endpoint, missing_shutdown_tx) = spawn_s3_not_found_server(Some(dat_bytes.len()));
         global_s3_tier_registry().write().unwrap().register(
             "s3.tier_down_kept".to_string(),
             S3TierBackend::new(&S3TierConfig {
@@ -11398,8 +11411,9 @@ mod tests {
             .next()
             .await
             .expect("the stream must carry the failure")
-            .expect_err("a missing remote object must fail the tier-down");
+            .expect_err("a failed GET must fail the tier-down");
         assert_eq!(std::fs::read(&dat_path).unwrap(), dat_bytes);
+        assert!(!std::path::Path::new(&format!("{dat_path}.tmp")).exists());
 
         let _ = shutdown_tx.send(());
         let _ = missing_shutdown_tx.send(());
