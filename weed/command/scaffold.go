@@ -2,6 +2,7 @@ package command
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -63,7 +64,11 @@ func runScaffold(cmd *Command, args []string) bool {
 	}
 
 	if *outputPath != "" {
-		util.WriteFile(filepath.Join(util.ResolvePath(*outputPath), *config+".toml"), []byte(content), 0644)
+		file := filepath.Join(util.ResolvePath(*outputPath), *config+".toml")
+		if err := util.WriteFile(file, []byte(content), 0644); err != nil {
+			fmt.Fprintf(os.Stderr, "write %s: %v\n", file, err)
+			SetCommandExitStatus(1)
+		}
 	} else {
 		fmt.Println(content)
 	}

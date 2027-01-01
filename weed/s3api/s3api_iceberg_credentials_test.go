@@ -141,7 +141,7 @@ func TestIcebergSessionNameIsBounded(t *testing.T) {
 // telling clients to use their own credentials.
 func TestVendTableCredentialsDisabledWithoutRole(t *testing.T) {
 	s3a := &S3ApiServer{}
-	credentials, err := s3a.VendTableCredentials(context.Background(), "admin", "warehouse", "ns/t", false, 0)
+	credentials, err := s3a.VendTableCredentials(forTable(context.Background()), "admin", "warehouse", "ns/t", false, 0)
 	if err != nil {
 		t.Fatalf("VendTableCredentials() error = %v, want nil", err)
 	}
@@ -154,7 +154,7 @@ func TestVendTableCredentialsNeedsSTS(t *testing.T) {
 	s3a := &S3ApiServer{}
 	s3a.SetIcebergCredentialRole("arn:aws:iam::role/IcebergTableAccess", 3600)
 
-	if _, err := s3a.VendTableCredentials(context.Background(), "admin", "warehouse", "ns/t", false, 0); err == nil {
+	if _, err := s3a.VendTableCredentials(forTable(context.Background()), "admin", "warehouse", "ns/t", false, 0); err == nil {
 		t.Error("VendTableCredentials() error = nil, want an error when STS is not configured")
 	}
 }
@@ -226,7 +226,7 @@ func vendLifetime(t *testing.T, s3a *S3ApiServer, requestedSeconds int64) int64 
 	t.Helper()
 	ctx := s3_constants.SetAccessKeyIdInContext(context.Background(), sharedKeyA)
 	ctx = s3_constants.SetStoredAccessKeyIdInContext(ctx, sharedKeyA, sharedSecretA)
-	creds, err := s3a.VendTableCredentials(ctx, "shared-user", "warehouse", "ns/t", false, requestedSeconds)
+	creds, err := s3a.VendTableCredentials(forTable(ctx), "shared-user", "warehouse", "ns/t", false, requestedSeconds)
 	require.NoError(t, err)
 	require.NotNil(t, creds)
 
@@ -319,7 +319,7 @@ func TestVendFloorDoesNotAdmitAConfiguredDurationBelow900(t *testing.T) {
 	s3a.SetIcebergCredentialMinDuration(60)
 	ctx := s3_constants.SetAccessKeyIdInContext(context.Background(), sharedKeyA)
 	ctx = s3_constants.SetStoredAccessKeyIdInContext(ctx, sharedKeyA, sharedSecretA)
-	_, err := s3a.VendTableCredentials(ctx, "shared-user", "warehouse", "ns/t", false, 0)
+	_, err := s3a.VendTableCredentials(forTable(ctx), "shared-user", "warehouse", "ns/t", false, 0)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "DurationSeconds must be between 900 and")
 	assert.Equal(t, int64(60), vendLifetime(t, s3a, 60), "control: a requested 60 s is shorter and admitted")

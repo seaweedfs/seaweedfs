@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"time"
@@ -245,66 +246,32 @@ func (s3a *S3ApiServer) onCircuitBreakerConfigChange(dir string, oldEntry *filer
 func (s3a *S3ApiServer) onBucketMetadataChange(dir string, oldEntry *filer_pb.Entry, newEntry *filer_pb.Entry) error {
 	if dir == s3a.option.BucketsPath {
 		s3a.maintainBucketOwnerIndex(oldEntry, newEntry)
-		s3a.mirrorBucketPolicyToIAM(oldEntry, newEntry)
-		if newEntry != nil {
-			// Update bucket registry (existing functionality)
-			s3a.bucketRegistry.LoadBucketMetadata(newEntry)
-			glog.V(1).Infof("updated bucketMetadata %s/%s", dir, newEntry.Name)
-
-			// Update bucket configuration cache with new entry
-			s3a.updateBucketConfigCacheFromEntry(newEntry)
-		} else if oldEntry != nil {
-			// Remove from bucket registry (existing functionality)
-			s3a.bucketRegistry.RemoveBucketMetadata(oldEntry)
-			glog.V(1).Infof("remove bucketMetadata %s/%s", dir, oldEntry.Name)
-
-			// Remove from bucket configuration cache
-			s3a.invalidateBucketConfigCache(oldEntry.Name)
-			s3a.recursiveListDeclined.Delete(oldEntry.Name)
+		changed := newEntry
+		if newEntry == nil {
+			changed = oldEntry
+		}
+		if changed != nil {
+			c, outcome := s3a.applyBucketEvent(changed, newEntry == nil)
+			glog.V(1).Infof("bucket event for %s/%s, deleted=%v: outcome %d", dir, changed.Name, newEntry == nil, outcome)
+			removeName, updateName, _ := bucketPolicyMirrorOps(oldEntry, newEntry)
+			if outcome == bucketEventApplied {
+				s3a.mirrorBucketPolicyToIAM(oldEntry, newEntry)
+				s3a.settleBucketPolicyMirror(changed.Name, c)
+			} else if (changed.Name == removeName || changed.Name == updateName) && (outcome == bucketEventUnordered || s3a.bucketPolicyIAMManager() != nil) {
+				s3a.mirrorNewestBucketPolicy(changed.Name)
+			}
+			if newEntry == nil {
+				s3a.recursiveListDeclined.Delete(oldEntry.Name)
+			}
 		}
 		// A bucket policy change can deny requests already being served.
 		removeName, updateName, _ := bucketPolicyMirrorOps(oldEntry, newEntry)
 		s3a.iam.revalidateBucketInFlight(removeName)
 		s3a.iam.revalidateBucketInFlight(updateName)
+		// So can a change to its public access block.
+		if !bytes.Equal(oldEntry.GetExtended()[s3_constants.ExtPublicAccessBlockKey], newEntry.GetExtended()[s3_constants.ExtPublicAccessBlockKey]) {
+			s3a.iam.revalidateBucketInFlight(newEntry.GetName())
+		}
 	}
 	return nil
-}
-
-// updateBucketConfigCacheFromEntry updates the bucket config cache when a bucket entry changes
-func (s3a *S3ApiServer) updateBucketConfigCacheFromEntry(entry *filer_pb.Entry) {
-	if s3a.bucketConfigCache == nil {
-		return
-	}
-
-	bucket := entry.Name
-
-	// Remove from negative cache since bucket now exists
-	// This is important for buckets created via weed shell or other external means
-	s3a.bucketConfigCache.RemoveNegativeCache(bucket)
-
-	// Only refresh buckets already resident in the cache; cold buckets
-	// lazy-load on first access so the cache holds this gateway's working
-	// set, not every bucket in the cluster.
-	if !s3a.bucketConfigCache.Contains(bucket) {
-		return
-	}
-
-	// newBucketConfigFromEntry is the single source of truth for mapping
-	// Entry.Extended → cached fields (incl. LifecycleTTL), so a meta-log
-	// Put/DeleteBucketLifecycle here can't leave a stale resolver in cache.
-	config := s3a.newBucketConfigFromEntry(bucket, entry)
-
-	glog.V(3).Infof("updateBucketConfigCacheFromEntry: refreshing cache for bucket %s, ObjectLockConfig=%+v", bucket, config.ObjectLockConfig)
-	s3a.bucketConfigCache.Set(bucket, config)
-}
-
-// invalidateBucketConfigCache removes a bucket from the configuration cache
-func (s3a *S3ApiServer) invalidateBucketConfigCache(bucket string) {
-	if s3a.bucketConfigCache == nil {
-		return
-	}
-
-	s3a.bucketConfigCache.Remove(bucket)
-	s3a.bucketConfigCache.RemoveNegativeCache(bucket) // Also remove from negative cache
-	glog.V(2).Infof("invalidateBucketConfigCache: removed bucket %s from cache", bucket)
 }

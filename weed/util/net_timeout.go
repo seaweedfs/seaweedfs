@@ -289,8 +289,10 @@ func PauseIdleTimeoutWhileHandling(h http.Handler) http.Handler {
 				}
 			}(r)
 			r = withBody
-			if r.ProtoMajor == 2 && r.ContentLength == 0 {
-				// An HTTP/2 request has a Body even without one.
+			if r.ProtoMajor == 2 && r.ContentLength == 0 && len(r.Trailer) == 0 {
+				// An HTTP/2 request has a Body even without one. The read
+				// that ends it also fills in the declared trailers, which
+				// the handler must not see change, so it is left to the handler.
 				body.peekEnd()
 			}
 		}
@@ -342,8 +344,8 @@ type pauseAtBodyEnd struct {
 }
 
 // peekEnd reads one byte ahead in the background, for an HTTP/2 request that
-// declared no body: it gets io.EOF, and begins the pause, once the client has
-// ended the stream. A stream left open stays under the timeout.
+// declared no body and no trailers: it gets io.EOF, and begins the pause, once
+// the client has ended the stream. A stream left open stays under the timeout.
 func (b *pauseAtBodyEnd) peekEnd() {
 	b.peeked = make(chan struct{})
 	go func() {
