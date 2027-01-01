@@ -8,23 +8,40 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 var (
 	ErrUserNotFound           = errors.New("user not found")
 	ErrUserAlreadyExists      = errors.New("user already exists")
+	ErrUserHasServiceAccounts = errors.New("user has service accounts")
 	ErrAccessKeyNotFound      = errors.New("access key not found")
+	ErrAccessKeyInUse         = errors.New("access key id is already in use")
 	ErrServiceAccountNotFound = errors.New("service account not found")
 	ErrPolicyNotFound         = errors.New("policy not found")
+	ErrPolicyAlreadyExists    = errors.New("policy already exists")
 	ErrPolicyAlreadyAttached  = errors.New("policy already attached")
 	ErrPolicyNotAttached      = errors.New("policy not attached to user")
 	ErrGroupNotFound          = errors.New("group not found")
 	ErrGroupAlreadyExists     = errors.New("group already exists")
+	ErrGroupPolicyNotKept     = errors.New("the credential store does not keep inline policies of groups. A managed policy can be attached to the group instead")
 	ErrGroupNotEmpty          = errors.New("group is not empty")
 	ErrUserNotInGroup         = errors.New("user is not a member of the group")
 	ErrInvalidName            = errors.New("invalid name")
-	ErrPolicyNotKept          = errors.New("the credential store does not keep inline policy documents, so a Condition or a Deny would not be applied")
+	ErrPolicyNotKept          = errors.New("the credential store does not keep inline policy documents, so a Condition, a Deny or an action that is not one of S3 would not be applied")
 )
+
+// UnreadableIdentitiesError is returned by LoadConfiguration together with a
+// configuration that lacks only the identities of these files, whose names may
+// differ. That configuration must not be saved: saving it deletes the files.
+type UnreadableIdentitiesError struct {
+	Files []string
+	Err   error
+}
+
+func (e *UnreadableIdentitiesError) Error() string { return e.Err.Error() }
+
+func (e *UnreadableIdentitiesError) Unwrap() error { return e.Err }
 
 // CredentialStoreTypeName represents the type name of a credential store
 type CredentialStoreTypeName string
@@ -133,10 +150,56 @@ type UserCredentials struct {
 // PolicyManager interface for managing IAM policies
 type PolicyManager interface {
 	GetPolicies(ctx context.Context) (map[string]policy_engine.PolicyDocument, error)
+	// CreatePolicy answers ErrPolicyAlreadyExists, and changes nothing, if there is one of the name.
 	CreatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error
 	UpdatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error
 	DeletePolicy(ctx context.Context, name string) error
 	GetPolicy(ctx context.Context, name string) (*policy_engine.PolicyDocument, error)
+}
+
+// ErrPolicyDetailsNotKept answers for a store that is no PolicyDetailsStore.
+var ErrPolicyDetailsNotKept = errors.New("the credential store does not keep the description and the tags of policies")
+
+// getPolicyDetails returns the details of a policy, none if the store does not keep them.
+func getPolicyDetails(ctx context.Context, store CredentialStore, name string) (PolicyDetails, error) {
+	if store, ok := store.(PolicyDetailsStore); ok {
+		return store.GetPolicyDetails(ctx, name)
+	}
+	document, err := store.GetPolicy(ctx, name)
+	if err == nil && document == nil {
+		err = ErrPolicyNotFound
+	}
+	return PolicyDetails{}, err
+}
+
+func changePolicyDetails(ctx context.Context, store CredentialStore, name string, change func(details *PolicyDetails) error) error {
+	if store, ok := store.(PolicyDetailsStore); ok {
+		return store.ChangePolicyDetails(ctx, name, change)
+	}
+	if _, err := getPolicyDetails(ctx, store, name); err != nil {
+		return err
+	}
+	return ErrPolicyDetailsNotKept
+}
+
+// PolicyDetails is what a managed policy has besides its document.
+type PolicyDetails struct {
+	Description string            `json:"description,omitempty"`
+	Tags        []*iam_pb.UserTag `json:"tags,omitempty"`
+}
+
+// PolicyDetailsStore is an optional interface for credential stores that keep the details of
+// managed policies. A policy keeps them when its document is replaced, and they go with it when
+// it is deleted.
+type PolicyDetailsStore interface {
+	// CreatePolicyWithDetails stores a policy together with its details. It answers
+	// ErrPolicyAlreadyExists if there is one of the name, which stays as it is.
+	CreatePolicyWithDetails(ctx context.Context, name string, document policy_engine.PolicyDocument, details PolicyDetails) error
+	// GetPolicyDetails answers ErrPolicyNotFound if there is no such policy.
+	GetPolicyDetails(ctx context.Context, name string) (PolicyDetails, error)
+	// ChangePolicyDetails saves what change makes of the details of a policy. change runs again
+	// if another server was faster, and must not use the store.
+	ChangePolicyDetails(ctx context.Context, name string, change func(details *PolicyDetails) error) error
 }
 
 // unkeptPolicyError answers for a store that cannot keep an inline policy
@@ -149,6 +212,44 @@ func unkeptPolicyError(document policy_engine.PolicyDocument) error {
 		}
 	}
 	return nil
+}
+
+// RecordChanger is an optional interface for credential stores that several servers write.
+// change gets a user or a group as it is stored, and what it makes of it is saved only over
+// that: if another server has changed the record meanwhile, change runs again on the new one.
+type RecordChanger interface {
+	ChangeUser(ctx context.Context, username string, change func(identity *iam_pb.Identity) error) error
+	ChangeGroup(ctx context.Context, groupName string, change func(group *iam_pb.Group) error) error
+}
+
+func changeUser(ctx context.Context, store CredentialStore, username string, change func(identity *iam_pb.Identity) error) error {
+	if changer, ok := store.(RecordChanger); ok {
+		return changer.ChangeUser(ctx, username, change)
+	}
+	stored, err := store.GetUser(ctx, username)
+	if err != nil {
+		return err
+	}
+	identity := proto.Clone(stored).(*iam_pb.Identity)
+	if err := change(identity); err != nil {
+		return err
+	}
+	return store.UpdateUser(ctx, username, identity)
+}
+
+func changeGroup(ctx context.Context, store CredentialStore, groupName string, change func(group *iam_pb.Group) error) error {
+	if changer, ok := store.(RecordChanger); ok {
+		return changer.ChangeGroup(ctx, groupName, change)
+	}
+	stored, err := store.GetGroup(ctx, groupName)
+	if err != nil {
+		return err
+	}
+	group := proto.Clone(stored).(*iam_pb.Group)
+	if err := change(group); err != nil {
+		return err
+	}
+	return store.UpdateGroup(ctx, group)
 }
 
 // InlinePolicyStore is an optional interface for credential stores that support

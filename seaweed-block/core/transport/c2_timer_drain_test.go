@@ -21,6 +21,8 @@ package transport
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -275,6 +277,44 @@ func TestC2_DenseLSNEdge_TimerWinsRace_ShipsOnce(t *testing.T) {
 	last := emits[10]
 	if last.lba != 99 || last.lsn != lsn || last.kind != EmitKindBacklog {
 		t.Errorf("last emit lba=%d lsn=%d kind=%d want 99/%d/EmitKindBacklog", last.lba, last.lsn, last.kind, lsn)
+	}
+}
+
+// The timer leaves a debt alone that the live lane is reducing, and reads the
+// log once nothing has for debtTicksToScan ticks. The next debt starts anew.
+func TestC2_TimerScansOnlyForADebtThatStands(t *testing.T) {
+	s, store, emit := liveShipper(t, 6)
+	ticks := func(n, wantScans int) {
+		t.Helper()
+		for range n {
+			s.tick()
+		}
+		if store.scans != wantScans {
+			t.Fatalf("cursor %d: the log was read %d times, want %d", s.Cursor(), store.scans, wantScans)
+		}
+	}
+	for lsn := uint64(1); lsn <= 3; lsn++ {
+		ticks(debtTicksToScan-1, 0)
+		if _, err := s.NotifyAppend(uint32(lsn), lsn, liveBytes(lsn)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ticks(debtTicksToScan-1, 0)
+	ticks(1, 1)
+	if got := emittedLSNs(emit); !slices.Equal(got, []uint64{1, 2, 3, 4, 5, 6}) {
+		t.Fatalf("sent %v, want 1 to 6", got)
+	}
+	ticks(3*debtTicksToScan+2, 1) // no debt: nothing is counted
+	if _, err := store.Write(7, liveBytes(7)); err != nil {
+		t.Fatal(err)
+	}
+	store.fail = errors.New("a read error")
+	ticks(debtTicksToScan-1, 1)
+	ticks(debtTicksToScan, 2) // the debt stands: the next read is as many ticks away
+	store.fail = nil
+	ticks(1, 3)
+	if s.Cursor() != 7 {
+		t.Fatalf("cursor %d after the timer's read, want 7", s.Cursor())
 	}
 }
 

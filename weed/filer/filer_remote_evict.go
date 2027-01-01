@@ -25,9 +25,17 @@ func chunksEqual(a, b []*filer_pb.FileChunk) bool {
 	return true
 }
 
+// NeedsLocalCopy reports an entry that the remote object cannot restore: of an
+// S3 SSE object the remote has the ciphertext, and only the chunks have the IVs
+// and data keys of its parts.
+func NeedsLocalCopy(entry *filer_pb.Entry) bool {
+	return (len(entry.GetChunks()) > 0 || len(entry.GetContent()) > 0) && entry.SSEType() != filer_pb.SSEType_NONE
+}
+
 // IsEvictableRemoteEntry reports whether an entry's local chunks are backed by
 // a synchronized remote copy, mirroring the checks remote.uncache applies:
-// remote-backed, chunks present, and not ahead of the remote version.
+// remote-backed, chunks present, not ahead of the remote version, and not
+// encrypted.
 func IsEvictableRemoteEntry(entry *Entry) bool {
 	if entry.IsDirectory() || entry.Remote == nil {
 		return false
@@ -38,7 +46,7 @@ func IsEvictableRemoteEntry(entry *Entry) bool {
 	if entry.Remote.LastLocalSyncTsNs < entry.Mtime.UnixNano() {
 		return false
 	}
-	return true
+	return !NeedsLocalCopy(entry.ToProtoEntry())
 }
 
 // ListEvictableRemoteEntries walks every mounted directory and returns

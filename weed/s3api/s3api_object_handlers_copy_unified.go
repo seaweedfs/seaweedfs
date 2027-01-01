@@ -36,7 +36,7 @@ func (s3a *S3ApiServer) executeUnifiedCopyStrategy(entry *filer_pb.Entry, r *htt
 	s3a.applyCopyBucketDefaultEncryption(state, dstBucket)
 
 	// Determine copy strategy
-	strategy, err := DetermineUnifiedCopyStrategy(state, entry.Extended, r)
+	strategy, err := determineEntryCopyStrategy(state, entry, r)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -75,6 +75,35 @@ func (s3a *S3ApiServer) executeUnifiedCopyStrategy(entry *filer_pb.Entry, r *htt
 	return dstChunks, dstMetadata, nil
 }
 
+// determineEntryCopyStrategy is DetermineUnifiedCopyStrategy for an entry whose
+// chunks may not all be encrypted alike. Copied as they are, or as the entry is
+// encrypted, some would stay in plain in an encrypted object.
+func determineEntryCopyStrategy(state *EncryptionState, entry *filer_pb.Entry, r *http.Request) (UnifiedCopyStrategy, error) {
+	strategy, err := DetermineUnifiedCopyStrategy(state, entry.Extended, r)
+	if err == nil && state.IsTargetEncrypted() && hasMixedSSEChunks(entry) {
+		return CopyStrategyReencrypt, nil
+	}
+	return strategy, err
+}
+
+// hasMixedSSEChunks reports whether the data chunks of entry differ in their
+// encryption type. Plain ones get beside encrypted ones by writes that do not
+// go through S3: the filer appends to an object as it is.
+func hasMixedSSEChunks(entry *filer_pb.Entry) bool {
+	var first *filer_pb.FileChunk
+	for _, chunk := range entry.GetChunks() {
+		if chunk.IsChunkManifest {
+			continue
+		}
+		if first == nil {
+			first = chunk
+		} else if chunk.GetSseType() != first.GetSseType() {
+			return true
+		}
+	}
+	return false
+}
+
 // isDirectCopy reports whether executeUnifiedCopyStrategy will copy the chunks as
 // they are stored, under the data keys they have.
 func (s3a *S3ApiServer) isDirectCopy(entry *filer_pb.Entry, r *http.Request, srcBucket, srcObject, dstBucket, dstObject string) bool {
@@ -82,7 +111,7 @@ func (s3a *S3ApiServer) isDirectCopy(entry *filer_pb.Entry, r *http.Request, src
 	dstPath := fmt.Sprintf("%s/%s", s3a.bucketDir(dstBucket), dstObject)
 	state := DetectEncryptionStateWithEntry(entry, r, srcPath, dstPath)
 	s3a.applyCopyBucketDefaultEncryption(state, dstBucket)
-	strategy, err := DetermineUnifiedCopyStrategy(state, entry.Extended, r)
+	strategy, err := determineEntryCopyStrategy(state, entry, r)
 	return err == nil && strategy == CopyStrategyDirect
 }
 
@@ -98,6 +127,10 @@ func (s3a *S3ApiServer) mapCopyErrorToS3Error(err error) s3err.ErrorCode {
 
 	if errors.Is(err, errCopySourceNotCached) {
 		return s3err.ErrServiceUnavailable
+	}
+
+	if errors.Is(err, errCopySourceSparse) {
+		return s3err.ErrEntityTooLarge
 	}
 
 	// Check for read-only errors (quota enforcement)
@@ -119,7 +152,7 @@ func (s3a *S3ApiServer) mapCopyErrorToS3Error(err error) s3err.ErrorCode {
 	// So is a source the volume servers refused to read for load: a streamed
 	// copy marks it itself, a buffered one (encrypted or rewritten chunks)
 	// carries the volume servers' 429 or 503.
-	if errors.Is(err, errCopySourceOverloaded) || isVolumeReadRefused(err) {
+	if errors.Is(err, errCopyOverUploadBudget) || errors.Is(err, errCopySourceOverloaded) || isVolumeReadRefused(err) {
 		return s3err.ErrTooManyRequest
 	}
 	// So is a cluster with no writable volume to offer the copy in time.
@@ -185,18 +218,20 @@ func (s3a *S3ApiServer) executeDecryptCopy(entry *filer_pb.Entry, r *http.Reques
 // executeReencryptCopy handles encrypted → encrypted copies with different keys/methods
 func (s3a *S3ApiServer) executeReencryptCopy(entry *filer_pb.Entry, r *http.Request, state *EncryptionState, dstBucket, dstPath string) ([]*filer_pb.FileChunk, map[string][]byte, error) {
 	// Use chunk-by-chunk approach for all cross-encryption scenarios (consistent behavior)
-	if state.SrcSSEC && state.DstSSEC {
+	mixed := hasMixedSSEChunks(entry)
+	if state.SrcSSEC && state.DstSSEC && !mixed {
 		return s3a.copyChunksWithSSEC(entry, r, dstPath)
 	}
 
-	if state.SrcSSEKMS && state.DstSSEKMS {
+	if state.SrcSSEKMS && state.DstSSEKMS && !mixed {
 		// Use existing SSE-KMS copy logic - metadata is now generated internally
 		chunks, dstMetadata, err := s3a.copyChunksWithSSEKMS(entry, r, dstBucket, dstPath)
 		return chunks, dstMetadata, err
 	}
 
 	// All other cross-encryption scenarios use unified multipart copy
-	// This includes: SSE-C↔SSE-KMS, SSE-C↔SSE-S3, SSE-KMS↔SSE-S3, SSE-S3↔SSE-S3
+	// This includes: SSE-C↔SSE-KMS, SSE-C↔SSE-S3, SSE-KMS↔SSE-S3, SSE-S3↔SSE-S3,
+	// and a source with mixed chunks, each of which is read by its own type
 	glog.V(2).Infof("Cross-encryption copy: using unified multipart copy")
 	return s3a.copyMultipartCrossEncryption(entry, r, state, dstBucket, dstPath)
 }

@@ -2,6 +2,8 @@ package grpc
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -33,12 +35,16 @@ func (store *IamGrpcStore) SaveConfiguration(ctx context.Context, config *iam_pb
 }
 
 func (store *IamGrpcStore) CreateUser(ctx context.Context, identity *iam_pb.Identity) error {
-	return store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
+	err := store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
 		_, err := client.CreateUser(ctx, &iam_pb.CreateUserRequest{
 			Identity: identity,
 		})
 		return err
 	})
+	if status.Code(err) == codes.AlreadyExists {
+		return credential.ErrUserAlreadyExists
+	}
+	return err
 }
 
 func (store *IamGrpcStore) GetUser(ctx context.Context, username string) (*iam_pb.Identity, error) {
@@ -63,22 +69,46 @@ func (store *IamGrpcStore) GetUser(ctx context.Context, username string) (*iam_p
 }
 
 func (store *IamGrpcStore) UpdateUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
-	return store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
+	err := store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
 		_, err := client.UpdateUser(ctx, &iam_pb.UpdateUserRequest{
 			Username: username,
 			Identity: identity,
 		})
 		return err
 	})
+	switch status.Code(err) {
+	case codes.NotFound:
+		return credential.ErrUserNotFound
+	case codes.AlreadyExists:
+		return credential.ErrUserAlreadyExists
+	}
+	return err
+}
+
+// ChangeUser implements credential.RecordChanger.
+func (store *IamGrpcStore) ChangeUser(ctx context.Context, username string, change func(identity *iam_pb.Identity) error) error {
+	return store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
+		return credential.ChangeUserOfFiler(ctx, client, username, change)
+	})
 }
 
 func (store *IamGrpcStore) DeleteUser(ctx context.Context, username string) error {
-	return store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
+	err := store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
 		_, err := client.DeleteUser(ctx, &iam_pb.DeleteUserRequest{
 			Username: username,
 		})
 		return err
 	})
+	switch status.Code(err) {
+	case codes.NotFound:
+		return credential.ErrUserNotFound
+	case codes.FailedPrecondition:
+		// The filer uses this code for other reasons too.
+		if detail, ok := strings.CutPrefix(status.Convert(err).Message(), credential.ErrUserHasServiceAccounts.Error()); ok {
+			return fmt.Errorf("%w%s", credential.ErrUserHasServiceAccounts, detail)
+		}
+	}
+	return err
 }
 
 func (store *IamGrpcStore) ListUsers(ctx context.Context) ([]string, error) {

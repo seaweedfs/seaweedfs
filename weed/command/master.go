@@ -453,7 +453,7 @@ func copyDirForReadOnly(src string) (string, error) {
 	h := util.NewSha1()
 	h.Write([]byte(abs))
 	dst := filepath.Join(os.TempDir(), fmt.Sprintf("weed-master-ro-%x", h.Sum(nil)[:8]))
-	if fi, err := os.Stat(dst); err == nil && fi.IsDir() &&
+	if fi, err := os.Lstat(dst); err == nil && fi.IsDir() &&
 		fi.Mode().Perm() == 0700 && util.DirOwnedBySelf(fi) {
 		if !newestMtime(dst).Before(newestMtime(src)) {
 			return dst, nil

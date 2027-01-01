@@ -79,8 +79,8 @@ func (b compactionBin) full(targetSize int64) bool {
 	return n >= 2 && b.TotalSize > targetSize-b.TotalSize/n && b.TotalSize/5*3 >= largest
 }
 
-// compactDataFiles merges a table's small files and then, with spatial tiers
-// on, one set of the files that overlap in space whatever their size. Each is
+// compactDataFiles merges a table's small files and then, in a spatial
+// table, one set of the files that overlap in space whatever their size. Each is
 // a commit of its own: the second reads and writes much more, and losing it to
 // another writer must not lose the first. It waits while the first has bins
 // left for the next job: it would take their files, past the job's limit.
@@ -92,7 +92,7 @@ func (h *Handler) compactDataFiles(
 	onProgress func(binIdx, totalBins int),
 ) (string, map[string]int64, error) {
 	result, metrics, err := h.compactPass(ctx, filerClient, bucketName, tablePath, config, false, onProgress)
-	if err != nil || !config.SpatialClustering || config.SpatialTierMinFiles < 2 || strings.HasSuffix(result, leftForNextRun) {
+	if err != nil || !config.SpatialClustering || strings.HasSuffix(result, leftForNextRun) {
 		return result, metrics, err
 	}
 	tierResult, tierMetrics, err := h.compactPass(ctx, filerClient, bucketName, tablePath, config, true, onProgress)
@@ -176,7 +176,8 @@ func (h *Handler) compactPass(
 	if err != nil {
 		return "", nil, fmt.Errorf("read manifest list: %w", err)
 	}
-	manifests, err := s3tables.ReadManifestList(manifestListData)
+	var reader s3tables.ManifestReader
+	manifests, err := reader.ReadManifestList(manifestListData)
 	if err != nil {
 		return "", nil, fmt.Errorf("parse manifest list: %w", err)
 	}
@@ -212,13 +213,29 @@ func (h *Handler) compactPass(
 		if err != nil {
 			return "", nil, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
 		}
-		entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
+		entries, err := reader.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
 		if err != nil {
 			return "", nil, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
 		}
 		allEntries = append(allEntries, entries...)
 	}
 	rewritePlan.layGrid(allEntries)
+
+	// Detection does not read the delete manifests, so it learns from the
+	// planning index that this snapshot has nothing to compact.
+	skipOutsideDeletes := func(cause error) (string, map[string]int64, error) {
+		if err := persistPlanningIndex(ctx, filerClient, bucketName, tablePath, state.VersionToken, &planningIndex{
+			Version:           planningIndexVersion,
+			SnapshotID:        currentSnap.SnapshotID,
+			ManifestList:      currentSnap.ManifestList,
+			UpdatedAtMs:       time.Now().UnixMilli(),
+			DataManifestCount: countDataManifests(writableManifests(manifests, meta)),
+			Compaction:        &planningIndexCompaction{ConfigHash: compactionPlanningConfigHash(config)},
+		}); err != nil {
+			glog.V(2).Infof("iceberg compact: unable to persist planning index for %s/%s: %v", bucketName, tablePath, err)
+		}
+		return fmt.Sprintf("compaction skipped: %v", cause), nil, nil
+	}
 
 	// Collect delete entries if we need to apply deletes
 	var positionDeletes map[string][]int64
@@ -231,7 +248,7 @@ func (h *Handler) compactPass(
 			if err != nil {
 				return "", nil, fmt.Errorf("read delete manifest %s: %w", mf.FilePath(), err)
 			}
-			entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
+			entries, err := reader.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
 			if err != nil {
 				return "", nil, fmt.Errorf("parse delete manifest %s: %w", mf.FilePath(), err)
 			}
@@ -268,6 +285,9 @@ func (h *Handler) compactPass(
 
 		if len(posDeleteEntries) > 0 {
 			positionDeletes, err = collectPositionDeletes(ctx, filerClient, bucketName, dataPath, posDeleteEntries)
+			if errors.Is(err, errOutsideTable) {
+				return skipOutsideDeletes(err)
+			}
 			if err != nil {
 				return "", nil, fmt.Errorf("collect position deletes: %w", err)
 			}
@@ -275,6 +295,9 @@ func (h *Handler) compactPass(
 
 		if len(eqDeleteEntries) > 0 {
 			eqDeleteGroups, err = collectEqualityDeletes(ctx, filerClient, bucketName, dataPath, eqDeleteEntries, manifestsSchema, specsByID)
+			if errors.Is(err, errOutsideTable) {
+				return skipOutsideDeletes(err)
+			}
 			if err != nil {
 				return "", nil, fmt.Errorf("collect equality deletes: %w", err)
 			}
@@ -1011,7 +1034,7 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 		}
 		order := compactionOrderFor(meta, bin.Entries, plan)
 		order.sortEntries(bin.Entries)
-		// With tiers a merged file may span a larger one: the tier merges take them apart.
+		// In a spatial plan a merged file may span a larger one: the tier merges take them apart.
 		var cuts map[int]bool
 		if plan.tiers() == nil {
 			cuts = order.cutsAround(bin.Entries, outside[groupKey])
@@ -2118,7 +2141,7 @@ func mergeParquetFilesSortedInto(
 	var extent geoBox4
 	if spatial {
 		var ok bool
-		if extent, ok = rewritePlan.spatial.extent(entries); !ok {
+		if extent, ok = rewritePlan.spatial.extent(); !ok {
 			// a projected column whose files carry no geometry bounds: nothing to lay the grid over
 			return 0, fmt.Errorf("%w: no geometry bounds on the bin's files", errSpatialOrderUnavailable)
 		}

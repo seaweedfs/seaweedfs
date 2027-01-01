@@ -95,6 +95,11 @@ func (v *Volume) put(off int64, data []byte, cipher bool) *filer_pb.FileChunk {
 	return chunk
 }
 
+// Plain stores data as a chunk that S3 did not encrypt.
+func (v *Volume) Plain(off int64, data []byte) *filer_pb.FileChunk {
+	return v.put(off, data, false)
+}
+
 // Stored is what the volume holds for the chunk.
 func (v *Volume) Stored(fileID string) []byte {
 	v.mu.Lock()

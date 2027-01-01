@@ -2,10 +2,12 @@ package postgres
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/seaweedfs/seaweedfs/weed/filer/abstract_sql"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -19,8 +21,37 @@ type SqlGenPostgres struct {
 
 // DefaultUpsertQuery keeps INSERTs idempotent so a duplicate-key failure
 // (23505) cannot poison the surrounding transaction (25P02). Used when the
-// user enables upsert but does not provide their own template.
-const DefaultUpsertQuery = `INSERT INTO "%s" (dirhash,name,directory,meta) VALUES($1,$2,$3,$4) ON CONFLICT (dirhash, name) DO UPDATE SET directory=EXCLUDED.directory, meta=EXCLUDED.meta`
+// user enables upsert but does not provide their own template. Two directories
+// can have the same hash: only a row of the same one changes. The table has an
+// alias as "excluded", a name that a bucket can have, means the new row.
+const DefaultUpsertQuery = `INSERT INTO "%[1]s" AS t (dirhash,name,directory,meta) VALUES($1,$2,$3,$4) ON CONFLICT (dirhash, name) DO UPDATE SET meta=EXCLUDED.meta WHERE t.directory=EXCLUDED.directory`
+
+// upsertQueryForm is the form of upsertQuery that takes the condition: the one
+// of filer.toml, which may also set other columns from the new row or to the
+// current time.
+var upsertQueryForm = regexp.MustCompile(`(?i)^(\s*INSERT\s+INTO\s+"%(?:\[1\])?s")(\s*` +
+	`\(\s*dirhash\s*,\s*name\s*,\s*directory\s*,\s*meta\s*\)\s*VALUES\s*\(\s*\$1\s*,\s*\$2\s*,\s*\$3\s*,\s*\$4\s*\)\s*` +
+	`ON\s+CONFLICT\s*\(\s*dirhash\s*,\s*name\s*\)\s*DO\s+UPDATE\s+SET\s` + upsertAssignment + `(?:,` + upsertAssignment + `)*);?\s*$`)
+
+const upsertAssignment = `\s*"?\w+"?\s*=\s*(?:EXCLUDED\."?\w+"?|NOW\(\)|CURRENT_TIMESTAMP)\s*`
+
+// ResolveUpsertQuery returns the template to insert with, empty for a plain
+// INSERT. A configured upsertQuery gets the condition of DefaultUpsertQuery,
+// or gives way to that one.
+func ResolveUpsertQuery(upsertQuery string, enableUpsert bool) string {
+	if !enableUpsert {
+		return ""
+	}
+	if upsertQuery == "" {
+		return DefaultUpsertQuery
+	}
+	form := upsertQueryForm.FindStringSubmatch(upsertQuery)
+	if form == nil {
+		glog.Warningf("postgres: using the built-in upsertQuery, for the configured one cannot be limited to rows of the same directory: %s", upsertQuery)
+		return DefaultUpsertQuery
+	}
+	return form[1] + ` AS t` + form[2] + ` WHERE t.directory=EXCLUDED.directory`
+}
 
 // DefaultCreateTableQuery is used when createTable is left unset; an empty
 // template would otherwise render as %!(EXTRA ...) garbage SQL.
@@ -76,6 +107,10 @@ func (gen *SqlGenPostgres) GetSqlDelete(tableName string, key abstract_sql.RowKe
 
 func (gen *SqlGenPostgres) GetSqlDeleteFolderChildren(tableName string, dir string) (string, []interface{}) {
 	return fmt.Sprintf(`DELETE FROM "%s" WHERE dirhash=$1 AND directory=$2`, tableIdent(tableName)), []interface{}{util.HashStringToLong(dir), dir}
+}
+
+func (gen *SqlGenPostgres) GetSqlDeleteAll(tableName string) string {
+	return fmt.Sprintf(`DELETE FROM "%s"`, tableIdent(tableName))
 }
 
 func (gen *SqlGenPostgres) GetSqlDeleteInodePointers(kvTable, bucketTable string, pointer []byte) (string, []interface{}) {

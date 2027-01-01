@@ -268,11 +268,13 @@ impl GrpcTls {
             .map_err(|e| rustls::Error::General(format!("server certificate: {e}")))?;
         let listed = |name: &str| self.allowed_names.iter().any(|allowed| allowed == name);
         let allowed = |name: &str| listed(name) || in_domain(name, &self.allowed_wildcard_domain);
-        let common_name = cert.subject().iter_common_name().next();
-        if common_name
-            .and_then(|name| name.as_str().ok())
-            .is_some_and(allowed)
-        {
+        // Go's Subject.CommonName: the last CN of the subject.
+        let common_name = cert
+            .subject()
+            .iter_common_name()
+            .filter_map(|name| name.as_str().ok())
+            .last();
+        if common_name.is_some_and(allowed) {
             return Ok(true);
         }
         let Ok(Some(others)) = cert.subject_alternative_name() else {
@@ -301,7 +303,31 @@ fn in_domain(name: &str, domain: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{in_domain, Identity};
+    use super::{in_domain, GrpcTls, Identity};
+    use std::path::PathBuf;
+
+    #[test]
+    fn the_last_common_name_counts() {
+        // CN=probe,CN=Users,DC=example,DC=com
+        const TWO_CN_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIB9DCCAZmgAwIBAgIUHlmLNmRTpTrMiLHfr8hyU/fCDhEwCgYIKoZIzj0EAwIw\nTjETMBEGCgmSJomT8ixkARkWA2NvbTEXMBUGCgmSJomT8ixkARkWB2V4YW1wbGUx\nDjAMBgNVBAMMBVVzZXJzMQ4wDAYDVQQDDAVwcm9iZTAgFw0yNjEyMzEyMzE3NDJa\nGA8yMTI2MTIwNzIzMTc0MlowTjETMBEGCgmSJomT8ixkARkWA2NvbTEXMBUGCgmS\nJomT8ixkARkWB2V4YW1wbGUxDjAMBgNVBAMMBVVzZXJzMQ4wDAYDVQQDDAVwcm9i\nZTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABNqH6vDl8rjTWl4J1hn+E6EWMIxe\n0Um25CWWddDNF5Mc5S4Tq1f9vR01K1O5/iJ8teql/od+WEyYI+CC1B9/T7qjUzBR\nMB0GA1UdDgQWBBTu5681Z5b8vl/1+um3sdsLDVtWMjAfBgNVHSMEGDAWgBTu5681\nZ5b8vl/1+um3sdsLDVtWMjAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kA\nMEYCIQDzkaI2w7ucoqWMEnsGhv+U6wbnXSPLRT4uUc/avacrQAIhAPSHC7N1ldWW\nzkLykPEmtrYx9ZfU54PhiIrQwl+x52YG\n-----END CERTIFICATE-----\n";
+        let cert = rustls_pemfile::certs(&mut TWO_CN_PEM.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        let allows = |name: &str| {
+            let tls = GrpcTls {
+                ca: PathBuf::new(),
+                cert: PathBuf::new(),
+                key: PathBuf::new(),
+                verify_host: false,
+                allowed_names: vec![name.to_string()],
+                allowed_wildcard_domain: String::new(),
+            };
+            tls.allows(&cert).unwrap()
+        };
+        assert!(allows("probe"));
+        assert!(!allows("Users"));
+    }
 
     #[test]
     fn a_renewed_certificate_is_taken_up() {

@@ -53,8 +53,8 @@ func (c *chunkControl) runningDetachLocked() *manualCutHandle {
 // answer beside the new one, and the new one asks the provider again. At detachHandleLimit
 // kept handles a new detach is refused and none is removed early. Its window
 // starts at admission. A
-// running scheduled cut is preempted (its staged uploads are reused by the
-// detach's final cut); a running manual cut is never preempted: the detach
+// running scheduled cut is preempted (the detach's final cut uploads its
+// chunks again); a running manual cut is never preempted: the detach
 // queues behind it, and its sequence rises with each of that cut's completed
 // steps and once at that cut's end, then with its own final cut's steps. The
 // detach runs in a worker the control owns, bounded only by deadline.

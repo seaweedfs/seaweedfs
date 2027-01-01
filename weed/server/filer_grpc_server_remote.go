@@ -165,11 +165,7 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 	// adaptive chunk size: target ~32 chunks per file to balance
 	// per-chunk overhead (volume assign, gRPC, needle write) against parallelism
 	chunkSize := int64(5 * 1024 * 1024) // 5MB floor
-	maxChunkSize := int64(fs.option.MaxMB) * 1024 * 1024
-	if maxChunkSize < chunkSize {
-		maxChunkSize = chunkSize
-	}
-	maxChunkSize = min(maxChunkSize, needle.MaxNeedleDataSize)
+	maxChunkSize := min(max(int64(fs.option.MaxMB)*1024*1024, chunkSize), maxRemoteCacheChunkSize)
 	targetChunks := int64(32)
 	if entry.Remote.RemoteSize/targetChunks > chunkSize {
 		chunkSize = entry.Remote.RemoteSize / targetChunks
@@ -177,11 +173,8 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 			chunkSize = maxChunkSize
 		}
 	}
-	// final safety check: no more than 1000 chunks, unless a needle cannot hold
-	// a thousandth of the object
-	if (entry.Remote.RemoteSize+chunkSize-1)/chunkSize > 1000 {
-		chunkSize = min((entry.Remote.RemoteSize+999)/1000, needle.MaxNeedleDataSize)
-	}
+	// no more than 1000 chunks, unless a thousandth of the object is over the limit
+	chunkSize = max(chunkSize, min((entry.Remote.RemoteSize-1)/1000+1, maxRemoteCacheChunkSize))
 
 	// Now that chunkSize is known, hint it to the master so per-chunk
 	// assigns don't fall back to the 1 MB default estimate. Slightly over-
@@ -210,8 +203,16 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 		downloadConcurrency = 1024
 	}
 
+	// A failed chunk fails the object, so none is started after it. Those that
+	// start side by side can still find the object replaced.
+	goesOn := func(offset int64) bool {
+		chunksMu.Lock()
+		defer chunksMu.Unlock()
+		return fetchAndWriteErr == nil || offset/chunkSize < int64(chunkConcurrency)
+	}
+
 	limitedConcurrentExecutor := util.NewLimitedConcurrentExecutor(chunkConcurrency)
-	for offset := int64(0); offset < entry.Remote.RemoteSize; offset += chunkSize {
+	for offset := int64(0); offset < entry.Remote.RemoteSize && goesOn(offset); offset += chunkSize {
 		localOffset := offset
 
 		wg.Add(1)
@@ -223,10 +224,7 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 			if replaced {
 				return // the remote refuses the other chunks just the same
 			}
-			size := chunkSize
-			if localOffset+chunkSize > entry.Remote.RemoteSize {
-				size = entry.Remote.RemoteSize - localOffset
-			}
+			size := min(chunkSize, entry.Remote.RemoteSize-localOffset)
 
 			// assign one volume server
 			assignResult, err := operation.Assign(ctx, fs.filer.GetMaster, fs.masterGrpcDialOption(), assignRequest, altRequest)
@@ -347,8 +345,8 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 			switch followErr := fs.followRemoteObject(ctx, lockPath, entry, storageConf, remoteLocation); {
 			case followErr == nil:
 				return nil, errRemoteEntryFollowed
-			case errors.Is(followErr, remote_storage.ErrRemoteObjectNotFound):
-				err = followErr // deleted by now
+			case errors.Is(followErr, remote_storage.ErrRemoteObjectNotFound), errors.Is(followErr, filer_pb.ErrNotFound):
+				err = followErr // deleted by now, or overwritten for good
 			default:
 				err = fmt.Errorf("%w, and its entry does not follow: %v", err, followErr)
 			}
@@ -357,11 +355,20 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 		return nil, err
 	}
 
+	chunks, err = filer.MaybeManifestize(fs.saveAsChunk(ctx, so, false), fs.filer.DeleteChunksNotRecursive, chunks)
+	if err != nil {
+		glog.V(0).InfofCtx(ctx, "MaybeManifestize %s: %v", lockPath, err) // the flat list is correct too
+	}
+
 	// Commit under the mutation path lock so a fenced lookup cannot land
 	// between the store update and its notification, handing out
 	// under-versioned state. Re-read under it: the entry may have changed
 	// during the unlocked download, and the stale base would clobber it.
-	unlock, _ := fs.lockEntryWrite("CacheRemoteObjectToLocalCluster", lockPath)
+	unlock, _, err := fs.lockEntryWrite("CacheRemoteObjectToLocalCluster", lockPath)
+	if err != nil {
+		fs.filer.DeleteUncommittedChunks(ctx, chunks)
+		return nil, err
+	}
 	// with its ancestors: a rename above would move the entry it listed uncached
 	defer unlock()
 
@@ -497,6 +504,11 @@ func (fs *FilerServer) followRemoteObject(ctx context.Context, p util.FullPath, 
 	if !isPrunableRemoteEntry(fetched) || fetched.FileSize != uint64(fetched.Remote.RemoteSize) || len(fetched.Extended[filer.ExtRemoteRenameSourceKey]) > 0 {
 		return errors.New("it is more than a view of the object")
 	}
+	if versioned, err := fs.filer.HasVersions(ctx, p); err != nil {
+		return err
+	} else if versioned {
+		return fmt.Errorf("a version of %s has taken its remote object: %w", p, filer_pb.ErrNotFound)
+	}
 	client, err := BuildGuardedRemoteStorageClient(ctx, storageConf, fs.option.AllowUntrustedRemoteEndpoints)
 	if err != nil {
 		return err
@@ -582,4 +594,14 @@ func isPrunableRemoteEntry(entry *filer.Entry) bool {
 		return false
 	}
 	return !s3_objectlock.EntryHasActiveLock(entry.ToProtoEntry(), time.Now())
+}
+
+// endMountsUnder calls this filer like any other writer of the mount table does,
+// so the write goes to the filer that decides on it.
+func (fs *FilerServer) endMountsUnder(ctx context.Context, bucket util.FullPath) (location *remote_pb.RemoteStorageLocation, err error) {
+	err = pb.WithFilerClient(false, 0, fs.option.Host, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		location, err = filer.EndMountsUnder(fs.peerContext(ctx), client, string(bucket))
+		return err
+	})
+	return location, err
 }

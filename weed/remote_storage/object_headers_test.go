@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 func TestToMetadataSkipsInvalidHeaderNames(t *testing.T) {
@@ -25,5 +27,20 @@ func TestToMetadataPrefersCanonicalKeyOnCaseCollision(t *testing.T) {
 		})
 		require.Len(t, metadata, 1)
 		require.Equal(t, "canonical", *metadata["project"])
+	}
+}
+
+func TestToMetadataLeavesOutTheExtractRequest(t *testing.T) {
+	for _, key := range []string{
+		s3_constants.AmzMetaSnowballAutoExtract,
+		"x-amz-meta-snowball-auto-extract",
+		"X-Amz-Meta-snowball-Auto-extract",
+	} {
+		metadata := ToMetadata(map[string][]byte{
+			key:                  []byte("true"),
+			"X-Amz-Meta-Project": []byte("alpha"),
+		})
+		require.Len(t, metadata, 1, key)
+		require.Equal(t, "alpha", *metadata["project"])
 	}
 }

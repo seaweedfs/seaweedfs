@@ -5,6 +5,7 @@ package constants
 // errors cannot be used. Keeping the strings in one place prevents mismatches.
 const (
 	ErrMsgOperationNotPermitted = "operation not permitted"
+	ErrMsgHoldsWriteOnce        = "the entry is or holds a write-once file"
 	ErrMsgBadDigest             = "The Content-Md5 you specified did not match what we received."
 	ErrMsgEntryNameTooLong      = "entry name too long"
 	// Unsupported write-mode combinations; deterministic client errors.

@@ -20,7 +20,7 @@ import (
 )
 
 // putToFiler skips the chunked upload's own content digest. The ETag is still
-// the MD5 of the whole plaintext body, whatever the chunking or encryption,
+// the MD5 of the whole plaintext body, whatever the chunking and with SSE-S3,
 // and Content-Md5 and the checksum headers are still checked against the body.
 func TestPutToFilerETagAndContentMd5(t *testing.T) {
 	if util.DigestIsSha256() {

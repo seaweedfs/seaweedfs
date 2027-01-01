@@ -15,6 +15,10 @@ import (
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
+// errNotUploadable marks an upload that no try can complete. It is logged, and
+// the event counts as handled.
+var errNotUploadable = errors.New("cannot be written back")
+
 // errSourceGone marks an upload whose source data no longer exists in this
 // cluster: a volume server answered 404 for one of the entry's chunks (read
 // with readDeleted=true, so not even a deleted needle is left), the filer
@@ -24,7 +28,7 @@ import (
 // past the event instead of holding the directory's offset on it forever.
 // A volume lost with its disk (a server restored from a metadata-only
 // backup) leaves entries like this behind.
-var errSourceGone = errors.New("source data gone")
+var errSourceGone = fmt.Errorf("source data gone, %w", errNotUploadable)
 
 // A 404 can also come from a volume server that has not loaded the volume
 // yet, or from a stale location right after a move; neither lasts. Only a

@@ -60,5 +60,8 @@ func (store *LevelDB2Store) KvDelete(ctx context.Context, key []byte) (err error
 }
 
 func bucketKvKey(key []byte, dbCount int) (partitionId int) {
+	if len(key) == 0 {
+		return 0
+	}
 	return int(key[len(key)-1]) % dbCount
 }

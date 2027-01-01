@@ -20,6 +20,20 @@ const (
 	PairNamePrefix     = "Seaweed-"
 )
 
+// framingPairs are the response headers that only the server sets.
+var framingPairs = map[string]bool{
+	"Content-Length": true, "Content-Range": true, "Transfer-Encoding": true,
+	"Connection": true, "Keep-Alive": true, "Te": true, "Trailer": true, "Upgrade": true,
+	"Proxy-Connection": true, "Proxy-Authenticate": true, "Proxy-Authorization": true,
+}
+
+// IsFramingPair reports whether a pair, named without PairNamePrefix, would
+// frame the response or control its connection. Such a pair is neither stored
+// nor returned.
+func IsFramingPair(name string) bool {
+	return framingPairs[http.CanonicalHeaderKey(name)]
+}
+
 /*
 * A Needle means a uploaded and stored file.
 * Needle file size is limited to 4GB for now.
@@ -110,15 +124,7 @@ func CreateNeedleFromRequest(r *http.Request, fixJpgOrientation bool, sizeLimit 
 
 	n.Checksum = NewCRC(n.Data)
 
-	commaSep := strings.LastIndex(r.URL.Path, ",")
-	dotSep := strings.LastIndex(r.URL.Path, ".")
-	fid := r.URL.Path[commaSep+1:]
-	// dot must be after comma; otherwise path[commaSep+1:dotSep] panics
-	if dotSep > commaSep {
-		fid = r.URL.Path[commaSep+1 : dotSep]
-	}
-
-	if e = n.ParsePath(fid); e != nil {
+	if e = n.ParseUploadPath(r.URL.Path); e != nil {
 		return
 	}
 	e = n.checkDataSize()
@@ -134,7 +140,7 @@ func isJpeg(fileName, mimeType string) bool {
 // Decompress replaces gzipped data with the bytes it holds, at most sizeLimit
 // of them, and fixes the orientation that could not be read before.
 func (n *Needle) Decompress(fixJpgOrientation bool, sizeLimit int64) error {
-	reader, err := util.NewGzipReader(bytes.NewReader(n.Data))
+	reader, err := util.NewGzipReader(bytes.NewReader(n.Data), sizeLimit+1)
 	if err != nil {
 		return fmt.Errorf("decompress needle %s: %w", n.Id, err)
 	}
@@ -154,6 +160,15 @@ func (n *Needle) Decompress(fixJpgOrientation bool, sizeLimit int64) error {
 	n.Checksum = NewCRC(n.Data)
 	n.Flags &^= FlagIsCompressed
 	return n.checkDataSize()
+}
+
+// ParseUploadPath takes the file id after the last comma of an upload's URL path.
+func (n *Needle) ParseUploadPath(urlPath string) error {
+	fid := urlPath[strings.LastIndex(urlPath, ",")+1:]
+	if dotSep := strings.LastIndex(fid, "."); dotSep >= 0 {
+		fid = fid[:dotSep]
+	}
+	return n.ParsePath(fid)
 }
 
 func (n *Needle) ParsePath(fid string) (err error) {

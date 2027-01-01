@@ -1331,6 +1331,7 @@ func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer
 		glog.Warningf("lookupEntry GetEntry %s: %v", fullpath, err)
 		return nil, entryVersion{}, fuse.EIO
 	}
+	noteFound(ctx, entry)
 	// The filer reads its store, which is ahead of the events applied here, so
 	// the cache must not answer the next lookup with an older entry than this
 	// one. It takes the answer with the filer's ids, as it holds every entry,
@@ -1462,8 +1463,16 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	had, _ := wfs.inodeToPath.GetInode(invalidation.Path)
 	losing := wfs.losingName(invalidation, had)
 	wfs.inodeToPath.LoseName(losing...)
-	if invalidation.RenamedTo != "" && !wfs.ownEvent(invalidation) {
-		wfs.inodeToPath.NoteChanged(invalidation.Path)
+	if !wfs.ownEvent(invalidation) {
+		switch {
+		case invalidation.RenamedTo != "":
+			wfs.inodeToPath.NoteChanged(invalidation.Path)
+			if n := len(losing); n > 0 && losing[n-1] != had {
+				wfs.inodeToPath.NoteNameTaken(invalidation.RenamedTo)
+			}
+		case invalidation.Deleted && !invalidation.WasDirectory, replacedByAnotherFile(invalidation.Entry, invalidation.Replaced):
+			wfs.inodeToPath.NoteNameTaken(invalidation.Path)
+		}
 	}
 	parent, _ := invalidation.Path.DirAndName()
 	wfs.invalidateKernelDirListing(util.FullPath(parent))
@@ -1862,7 +1871,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			}
 			wfs.followRename(fh, invalidation.RenamedTo, eventTsNs)
 			if wfs.fhMap.IsRenamedTo(fh) {
-				wfs.noteRenamedTo(fh, invalidation.RenamedTo, eventTsNs)
+				wfs.noteRenamedTo(fh, invalidation)
 			}
 		}
 	}
@@ -1962,9 +1971,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			if detached = wfs.inodeToPath.RemovePathOf(inode, filePath); !detached || wfs.leaveLastName(fh, invalidation.LiveHardLinkId) {
 				return
 			}
-			fh.isDeleted = true
-			fh.deleteEpoch++
-			wfs.dropNameLease(fh)
+			wfs.endHandle(fh, filePath, invalidation)
 		}
 		if !fh.dirtyMetadata.Load() {
 			fh.dirtyPages.Destroy()
@@ -1993,9 +2000,8 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	}
 	// The event says that the handle's file is gone, and the cache is ahead of it:
 	// it has the next file at the name. What was written ends with the file, as when
-	// the event comes first, unless a program may have meant the next one.
+	// the event comes first.
 	gone := invalidation.Deleted && replacedByAnotherFile(candidate, base) && invalidation.FileInode() == base.GetAttributes().GetInode()
-	ended := gone && fh.opensToWrite.Load() == 0 && fh.openedToWrite.Load() == 0
 	// A dirty handle replays its own changes onto the peer's entry, keeping
 	// its pages. An unmergeable change or a replaced file keeps the writes;
 	// the flush reports the conflict.
@@ -2023,19 +2029,13 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		}
 		return
 	}
-	if fh.dirtyMetadata.Load() && base != nil && !ended {
+	if fh.dirtyMetadata.Load() && base != nil && !gone {
 		if sameContentFile(candidate, base) && fh.mergePeerContent(candidate, base) {
 			fh.adoptPeerBase(proto.Clone(candidate).(*filer_pb.Entry))
 			fh.advanceEntryVersion(candidateTsNs, 0)
 		}
 		if replacedByAnotherFile(candidate, base) {
 			fh.takenName.Store(filePath)
-			if gone {
-				// No other event takes the name from it: the next open is of the next file.
-				fh.RememberPath(filePath)
-				detached = wfs.inodeToPath.RemovePathOf(inode, filePath)
-				wfs.dropNameLease(fh)
-			}
 		} else {
 			fh.takenName.Store(util.FullPath(""))
 		}
@@ -2068,9 +2068,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			return
 		}
 		// No name left here: the handle's file is gone, as after a delete.
-		fh.isDeleted = true
-		fh.deleteEpoch++
-		wfs.dropNameLease(fh)
+		wfs.endHandle(fh, filePath, invalidation)
 		fh.advanceEntryVersion(candidateTsNs, 0)
 		return
 	}
@@ -2146,15 +2144,13 @@ func (wfs *WFS) followFromNote(fh *FileHandle, invalidation meta_cache.EntryInva
 		return false
 	}
 	if invalidation.Deleted {
-		fh.isDeleted = true
-		fh.deleteEpoch++
-		wfs.dropNameLease(fh)
+		wfs.endHandle(fh, invalidation.Path, invalidation)
 		return true
 	}
 	wfs.followRename(fh, invalidation.RenamedTo, invalidation.TsNs)
 	// A file that came there since keeps the name. This one has left it again, as
 	// an event that is still to come tells of the one noted there.
-	if !wfs.noteRenamedTo(fh, invalidation.RenamedTo, invalidation.TsNs) || later {
+	if !wfs.noteRenamedTo(fh, invalidation) || later {
 		return true
 	}
 	// The rename destroyed a file looked up at the new name, as MovePath has
@@ -2168,16 +2164,14 @@ func (wfs *WFS) followFromNote(fh *FileHandle, invalidation meta_cache.EntryInva
 	return true
 }
 
-// noteRenamedTo notes the handle by the name the rename at tsNs brought its file
-// to. A later rename that brought another file there destroyed this one, which
-// it marks deleted, reporting false. Caller holds fh's lock.
-func (wfs *WFS) noteRenamedTo(fh *FileHandle, name util.FullPath, tsNs int64) bool {
-	if wfs.fhMap.SetRenamedTo(name, fh, tsNs, nil) {
+// noteRenamedTo notes the handle by the name the rename brought its file to. A later
+// rename that brought another file there destroyed this one: it ends the handle,
+// reporting false. Caller holds fh's lock.
+func (wfs *WFS) noteRenamedTo(fh *FileHandle, rename meta_cache.EntryInvalidation) bool {
+	if wfs.fhMap.SetRenamedTo(rename.RenamedTo, fh, rename.TsNs, nil) {
 		return true
 	}
-	fh.isDeleted = true
-	fh.deleteEpoch++
-	wfs.dropNameLease(fh)
+	wfs.endHandle(fh, rename.RenamedTo, rename)
 	return false
 }
 
@@ -2576,10 +2570,37 @@ func (option *Option) setupUniqueCacheDirectory() {
 		// takeover generations that crashed are stale.
 		option.removeStaleTakeoverCacheDirs(cacheUniqueId)
 	}
-	option.uniqueCacheDirForRead = path.Join(option.CacheDirForRead, cacheUniqueId)
-	os.MkdirAll(option.uniqueCacheDirForRead, os.FileMode(0777)&^option.Umask)
-	option.uniqueCacheDirForWrite = filepath.Join(path.Join(option.CacheDirForWrite, cacheUniqueId), "swap")
-	os.MkdirAll(option.uniqueCacheDirForWrite, os.FileMode(0777)&^option.Umask)
+	var err error
+	if option.uniqueCacheDirForRead, err = privateCacheDir(option.CacheDirForRead, cacheUniqueId); err != nil {
+		glog.Fatalf("cache directory: %v", err)
+	}
+	writeDir := option.uniqueCacheDirForRead
+	if option.CacheDirForWrite != option.CacheDirForRead {
+		if dir, err := privateCacheDir(option.CacheDirForWrite, cacheUniqueId); err != nil {
+			glog.Errorf("write cache directory, using the one for reads instead: %v", err)
+		} else {
+			writeDir = dir
+		}
+	}
+	option.uniqueCacheDirForWrite = filepath.Join(writeDir, "swap")
+	os.MkdirAll(option.uniqueCacheDirForWrite, 0700)
+}
+
+// privateCacheDir returns base/id or, when that is not this user's alone, a new
+// directory beside it. That one has the takeover suffix, so that the next normal
+// start removes it if this process does not.
+func privateCacheDir(base, id string) (string, error) {
+	dir := filepath.Join(base, id)
+	refused := util.EnsurePrivateDir(dir)
+	if refused == nil {
+		return dir, nil
+	}
+	other, err := os.MkdirTemp(filepath.Dir(dir), id+takeoverCacheSuffix+"*")
+	if err != nil {
+		return "", fmt.Errorf("%w; %w", refused, err)
+	}
+	glog.Warningf("cache directory: %v, using %s instead", refused, other)
+	return other, nil
 }
 
 // takeoverCacheSuffix separates the instance of a process that took a mount

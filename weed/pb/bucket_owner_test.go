@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -24,6 +25,8 @@ type namingFiler struct {
 	server    *grpc.Server
 	calls     atomic.Int32
 	failing   atomic.Bool // streams end before their first answer
+	changes   atomic.Int32
+	refusal   atomic.Pointer[status.Status] // of changes, once made
 
 	mu    sync.Mutex
 	owner *namingFiler
@@ -57,6 +60,22 @@ func (f *namingFiler) ListEntries(_ *filer_pb.ListEntriesRequest, stream filer_p
 		return status.Error(codes.Unavailable, "going away")
 	}
 	return stream.Send(&filer_pb.ListEntriesResponse{SnapshotTsNs: int64(f.signature)})
+}
+
+func (f *namingFiler) change() error {
+	f.changes.Add(1)
+	return f.refusal.Load().Err()
+}
+
+func (f *namingFiler) LinkEntry(context.Context, *filer_pb.LinkEntryRequest) (*filer_pb.LinkEntryResponse, error) {
+	return &filer_pb.LinkEntryResponse{}, f.change()
+}
+
+func (f *namingFiler) StreamRenameEntry(_ *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer) error {
+	if err := f.change(); err != nil {
+		return err
+	}
+	return stream.Send(&filer_pb.StreamRenameEntryResponse{})
 }
 
 func startNamingFiler(t *testing.T, signature int32) *namingFiler {
@@ -172,6 +191,61 @@ func TestClientListsAtTheFilerOnceTheOwnerIsOutOfReach(t *testing.T) {
 		by, err := list()
 		require.NoError(t, err)
 		require.Equal(t, int64(filer.signature), by)
+	}
+}
+
+// The owner may have made a change before its answer got lost. Only the caller
+// can tell its own change from another client's.
+func TestClientSendsAChangeAgainOnlyIfTheOwnerDidNotGetIt(t *testing.T) {
+	refused, err := status.New(codes.Unavailable, filer_pb.NotWriteOwnerMessage+"/buckets/b").WithDetails(&errdetails.ErrorInfo{Reason: filer_pb.NotWriteOwnerReason})
+	require.NoError(t, err)
+	changes := map[string]func(client filer_pb.SeaweedFilerClient) error{
+		"unary": func(client filer_pb.SeaweedFilerClient) error {
+			_, err := client.LinkEntry(context.Background(), &filer_pb.LinkEntryRequest{OldDirectory: "/buckets/b", OldName: "f", NewDirectory: "/buckets/b", NewName: "g"})
+			return err
+		},
+		"stream": func(client filer_pb.SeaweedFilerClient) error {
+			stream, err := client.StreamRenameEntry(context.Background(), &filer_pb.StreamRenameEntryRequest{OldDirectory: "/buckets/b", OldName: "f", NewDirectory: "/buckets/b", NewName: "g"})
+			if err == nil {
+				_, err = stream.Recv()
+			}
+			return err
+		},
+	}
+	for name, change := range changes {
+		for _, tc := range []struct {
+			name           string
+			fail           func(owner *namingFiler)
+			byOwner, again int32
+		}{
+			{"the answer is lost", func(owner *namingFiler) { owner.refusal.Store(status.New(codes.Unavailable, "going away")) }, 1, 0},
+			{"it is not the owner", func(owner *namingFiler) { owner.refusal.Store(refused) }, 1, 1},
+			{"it is down", func(owner *namingFiler) {
+				owner.server.Stop()
+				InvalidateGrpcConnection(owner.address.ToGrpcAddress()) // a call on it may count as sent
+			}, 0, 1},
+		} {
+			t.Run(name+", "+tc.name, func(t *testing.T) {
+				owner, filer := startNamingFiler(t, 1), startNamingFiler(t, 2)
+				filer.setOwner(owner, owner.signature)
+				require.Eventually(t, func() bool {
+					by, err := lookupAt(filer, "/buckets/b", "f")
+					return err == nil && by == owner.signature
+				}, 5*time.Second, 5*time.Millisecond)
+				tc.fail(owner)
+				send := func() error {
+					return WithFilerClient(false, 0, filer.address, grpc.WithTransportCredentials(insecure.NewCredentials()), change)
+				}
+				err := send()
+				require.Equal(t, tc.again == 1, err == nil, "%v", err)
+				require.Equal(t, tc.byOwner, owner.changes.Load())
+				require.Equal(t, tc.again, filer.changes.Load())
+
+				require.NoError(t, send(), "the next change goes to the filer")
+				require.Equal(t, tc.byOwner, owner.changes.Load())
+				require.Equal(t, tc.again+1, filer.changes.Load())
+			})
+		}
 	}
 }
 

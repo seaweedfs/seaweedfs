@@ -3,12 +3,15 @@ package s3tables
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
+	"path"
 	"reflect"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
@@ -17,9 +20,11 @@ type IAMAuthorizer interface {
 	IsActionAllowed(ctx context.Context, request *integration.ActionRequest) (bool, error)
 }
 
-// SetIAMAuthorizer injects the IAM authorizer for policy-based access checks.
-func (h *S3TablesHandler) SetIAMAuthorizer(authorizer IAMAuthorizer) {
+// SetIAMAuthorizer injects the IAM authorizer for policy-based access checks, and what
+// yields the values that a request itself has for the conditions of these policies.
+func (h *S3TablesHandler) SetIAMAuthorizer(authorizer IAMAuthorizer, requestConditions func(*http.Request) map[string]interface{}) {
 	h.iamAuthorizer = authorizer
+	h.requestConditions = requestConditions
 }
 
 // IAMPolicyEvaluator judges an action on a resource under the IAM policies
@@ -42,6 +47,50 @@ func (h *S3TablesHandler) identityPolicyFor(r *http.Request) func(action, resour
 	return func(action, resource string, ctx *PolicyContext) (bool, bool) {
 		return h.iamPolicy.EvaluateIAMPolicy(r, action, resource, ctx)
 	}
+}
+
+// ObjectReader answers for the S3 grants of a caller.
+type ObjectReader interface {
+	// MayReadObject reports whether the caller of r may get the object over S3.
+	MayReadObject(r *http.Request, bucket, object string) bool
+}
+
+type objectReaderKey struct{}
+
+// WithObjectReader lets the operations run for r, an authenticated request, ask
+// gateway what its caller may read. The grants are judged on r itself, as the
+// request a Manager builds carries only a part of it.
+func WithObjectReader(r *http.Request, gateway any) *http.Request {
+	reader, ok := gateway.(ObjectReader)
+	if !ok {
+		return r
+	}
+	return r.WithContext(context.WithValue(r.Context(), objectReaderKey{}, func(bucket, object string) bool {
+		return reader.MayReadObject(r, bucket, object)
+	}))
+}
+
+// refuseUnreadableFiles answers a request whose record would take over the files
+// under root, unless its caller may read them over S3: whoever may load the
+// table gets them, and a permission to create tables says nothing about files
+// that are there already. A key that no policy can name stands for everything
+// under root, so a grant on some of the files is not enough.
+func (h *S3TablesHandler) refuseUnreadableFiles(w http.ResponseWriter, r *http.Request, bucketName, root, metadataLocation string) error {
+	mayRead, ok := r.Context().Value(objectReaderKey{}).(func(bucket, object string) bool)
+	if h.trusted || !ok && h.defaultAllow {
+		return nil
+	}
+	objects := []string{path.Join(root, generateVersionToken())}
+	if file := warehouseDir(metadataLocation); file != "" && file != root {
+		objects = append(objects, file)
+	}
+	for _, object := range objects {
+		if !ok || !mayRead(bucketName, strings.TrimPrefix(object, GetTableBucketPath(bucketName)+"/")) {
+			h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to read the files at this location")
+			return ErrAccessDenied
+		}
+	}
+	return nil
 }
 
 // readsBucketTags reports whether checking r may read the table bucket's tags:
@@ -77,8 +126,7 @@ func (h *S3TablesHandler) shouldUseIAM(r *http.Request, identityActions, identit
 }
 
 // iamGrant reports whether the caller's IAM policies allow action on resource,
-// whose tags and bucket tags ctx carries for aws:ResourceTag and
-// s3tables:TableBucketTag conditions.
+// whose tags and names ctx carries for conditions.
 type iamGrant func(action, resource string, ctx *PolicyContext) bool
 
 // iamGrantFor is the caller's IAM grant, or nil for a caller shouldUseIAM keeps
@@ -167,8 +215,7 @@ func extractSessionToken(r *http.Request) string {
 }
 
 // authorizeIAMAction judges action on resources under the caller's IAM
-// policies; resourceCtx, when set, carries the tags aws:ResourceTag and
-// s3tables:TableBucketTag conditions read.
+// policies; resourceCtx, when set, carries what conditions on the resource read.
 func (h *S3TablesHandler) authorizeIAMAction(r *http.Request, identityPolicyNames []string, action string, requestTags map[string]string, resourceCtx *PolicyContext, resources ...string) (bool, error) {
 	if h.iamAuthorizer == nil {
 		err := fmt.Errorf("nil iamAuthorizer in authorizeIAMAction")
@@ -186,18 +233,14 @@ func (h *S3TablesHandler) authorizeIAMAction(r *http.Request, identityPolicyName
 
 	sessionToken := extractSessionToken(r)
 
-	requestContext := buildIAMRequestContext(r, getIdentityClaims(r), requestTags)
-	if resourceCtx != nil {
-		if requestContext == nil {
-			requestContext = make(map[string]interface{})
-		}
-		for key, value := range resourceCtx.ResourceTags {
-			requestContext["aws:ResourceTag/"+key] = value
-		}
-		for key, value := range resourceCtx.TableBucketTags {
-			requestContext["s3tables:TableBucketTag/"+key] = value
-		}
+	conditions := make(map[string]interface{})
+	if h.requestConditions != nil {
+		maps.Copy(conditions, h.requestConditions(r))
 	}
+	for key, values := range resourceCtx.IAMConditions("s3tables") {
+		conditions[key] = values
+	}
+	requestContext := buildIAMRequestContext(conditions, getIdentityClaims(r), requestTags)
 	policyNames := identityPolicyNames
 	if len(policyNames) == 0 {
 		policyNames = getIdentityPolicyNames(r)
@@ -319,43 +362,18 @@ func getIdentityClaims(r *http.Request) map[string]interface{} {
 	return claims
 }
 
-func buildIAMRequestContext(r *http.Request, claims map[string]interface{}, requestTags map[string]string) map[string]interface{} {
+// buildIAMRequestContext adds the tags in the request and the claims of the caller to
+// conditions. A tag is a string there, which a policy variable needs.
+func buildIAMRequestContext(conditions, claims map[string]interface{}, requestTags map[string]string) map[string]interface{} {
 	ctx := make(map[string]interface{})
+	maps.Copy(ctx, conditions)
 	for key, value := range requestTags {
 		ctx["aws:RequestTag/"+key] = value
 	}
 	if keys := mapKeys(requestTags); len(keys) > 0 {
 		ctx["aws:TagKeys"] = keys
 	}
-	if ua := r.Header.Get("User-Agent"); ua != "" {
-		ctx["userAgent"] = ua
-	}
-	if referer := r.Header.Get("Referer"); referer != "" {
-		ctx["referer"] = referer
-	}
-	for k, v := range claims {
-		if strings.HasPrefix(k, "jwt:") {
-			if _, exists := ctx[k]; !exists {
-				ctx[k] = v
-			}
-		}
-	}
-	for k, v := range claims {
-		if strings.HasPrefix(k, "jwt:") {
-			continue
-		}
-		// A claim may not stand in for a key the request or catalog lacks.
-		if _, exists := ctx[k]; !exists && !tableConditionKey(k) {
-			ctx[k] = v
-		}
-		jwtKey := "jwt:" + k
-		if _, exists := ctx[jwtKey]; !exists {
-			ctx[jwtKey] = v
-		}
-	}
-	if len(ctx) == 0 {
-		return nil
-	}
+	policy_engine.AddIdentityClaims(ctx, claims)
 	return ctx
 }
 

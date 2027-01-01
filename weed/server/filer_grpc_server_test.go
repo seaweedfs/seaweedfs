@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -285,6 +286,9 @@ func TestResolveAssignStorageOptionKeepsScopedCallerInPathCollection(t *testing.
 	if resp, err := fs.AssignVolume(scoped, &filer_pb.AssignVolumeRequest{Path: path, Collection: "other", Count: 1}); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("scoped AssignVolume into another collection: resp=%v err=%v, want PermissionDenied", resp, err)
 	}
+	store := newRenameTestStore()
+	fs.filer = newRenameTestFiler(t, store)
+	fs.filer.DirBucketsPath = "/buckets"
 	so, err := fs.resolveAssignStorageOption(context.Background(), &filer_pb.AssignVolumeRequest{Path: path, Collection: "other"})
 	if err != nil || so.Collection != "other" {
 		t.Fatalf("unscoped assign: so=%+v err=%v, want collection other", so, err)
@@ -297,5 +301,126 @@ func TestAssignVolumePlacementOnly(t *testing.T) {
 	resp, err := fs.AssignVolume(ctx, &filer_pb.AssignVolumeRequest{Path: "/buckets/zot/alice/file", Count: 1})
 	if err != nil || resp.GetCollection() != "zot" || resp.GetFileId() != "" || resp.GetLocation() != nil {
 		t.Fatalf("placement-only response %v, %v", resp, err)
+	}
+}
+
+// A bucket of that name keeps the collection when it is deleted.
+func TestAssignMarksACollectionNamedOutsideItsBucket(t *testing.T) {
+	store := newRenameTestStore()
+	fs := newAssignTestServer(filer.NewFilerConf(), "")
+	fs.filer = newRenameTestFiler(t, store)
+	fs.filer.DirBucketsPath = "/buckets"
+	fs.filer.MasterClient.FilerGroup = ""
+	for _, tc := range []struct {
+		path, collection string
+		marked           bool
+	}{
+		{"/share/plan.txt", "", false},
+		{"/buckets/zot/plan.txt", "", false},
+		{"/buckets/zot/plan.txt", "zot", false},
+		{"/share/plan.txt", "zot", true},
+	} {
+		if _, err := fs.resolveAssignStorageOption(context.Background(), &filer_pb.AssignVolumeRequest{Path: tc.path, Collection: tc.collection}); err != nil {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+		_, err := fs.filer.FindEntry(context.Background(), filer.SharedCollectionsDir+"/zot")
+		if marked := err == nil; marked != tc.marked {
+			t.Errorf("%+v: marked %v (%v)", tc, marked, err)
+		}
+	}
+}
+
+// S3 makes its buckets exclusively, which is a transaction on some stores.
+func TestExclusiveCreateOfABucketMarksACollectionThatIsThere(t *testing.T) {
+	for name, newStore := range map[string]func(t *testing.T) filer.FilerStore{
+		"map":      func(t *testing.T) filer.FilerStore { return newRenameTestStore() },
+		"leveldb2": newLevelDB2Store,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs, _ := newReuseManifestServer(t, newStore(t))
+			fs.filer.DirBucketsPath = "/buckets"
+			fs.filer.MasterClient.FilerGroup = ""
+			for _, bucket := range []string{"there-first", "normal"} {
+				now := time.Now().Unix()
+				resp, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+					Directory: "/buckets",
+					OExcl:     true,
+					Entry:     &filer_pb.Entry{Name: bucket, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755), Crtime: now, Mtime: now}},
+				})
+				if err != nil || resp.Error != "" {
+					t.Fatalf("make %s: %v %v", bucket, resp, err)
+				}
+				_, err = fs.filer.FindEntry(context.Background(), util.NewFullPath(filer.SharedCollectionsDir, bucket))
+				if marked := err == nil; marked != (bucket == "there-first") {
+					t.Errorf("%s: marked %v (%v)", bucket, marked, err)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateOfABucketDoesNotMarkItsCollection(t *testing.T) {
+	now := time.Now().Unix()
+	ifExists := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_EXISTS}}}
+	// the fake master lists its collection
+	bucket := func(how string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "there-first", IsDirectory: true, Extended: map[string][]byte{"how": []byte(how)},
+			Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755), Crtime: now, Mtime: now}}
+	}
+	create := func(req *filer_pb.CreateEntryRequest) func(*FilerServer, string) (string, error) {
+		return func(fs *FilerServer, how string) (string, error) {
+			req.Directory, req.Entry = "/buckets", bucket(how)
+			resp, err := fs.CreateEntry(context.Background(), req)
+			return resp.GetError(), err
+		}
+	}
+	mutate := func(req *filer_pb.ObjectTransactionRequest, m *filer_pb.ObjectMutation) func(*FilerServer, string) (string, error) {
+		return func(fs *FilerServer, how string) (string, error) {
+			m.Directory = "/buckets"
+			if m.Type == filer_pb.ObjectMutation_PUT {
+				m.Entry = bucket(how)
+			} else {
+				m.Name, m.SetExtended = "there-first", map[string][]byte{"how": []byte(how)}
+			}
+			req.LockKey, req.Mutations = "/buckets/there-first", []*filer_pb.ObjectMutation{m}
+			resp, err := fs.ObjectTransaction(context.Background(), req)
+			return resp.GetError(), err
+		}
+	}
+	updates := map[string]func(*FilerServer, string) (string, error){
+		"create":             create(&filer_pb.CreateEntryRequest{}),
+		"conditional create": create(&filer_pb.CreateEntryRequest{Condition: ifExists}),
+		"update": func(fs *FilerServer, how string) (string, error) {
+			_, err := fs.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{Directory: "/buckets", Entry: bucket(how)})
+			return "", err
+		},
+		"put":             mutate(&filer_pb.ObjectTransactionRequest{}, &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT}),
+		"conditional put": mutate(&filer_pb.ObjectTransactionRequest{Condition: ifExists}, &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT}),
+		"patch":           mutate(&filer_pb.ObjectTransactionRequest{}, &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PATCH_EXTENDED}),
+	}
+	for store, newStore := range map[string]func(t *testing.T) filer.FilerStore{
+		"map":      func(t *testing.T) filer.FilerStore { return newRenameTestStore() },
+		"leveldb2": newLevelDB2Store,
+	} {
+		for how, update := range updates {
+			t.Run(store+"/"+how, func(t *testing.T) {
+				fs, _ := newReuseManifestServer(t, newStore(t))
+				fs.filer.DirBucketsPath = "/buckets"
+				fs.filer.MasterClient.FilerGroup = ""
+				ctx := context.Background()
+				if err := fs.filer.Store.InsertEntry(ctx, filer.FromPbEntry("/buckets", bucket(""))); err != nil {
+					t.Fatal(err)
+				}
+				if refused, err := update(fs, how); err != nil || refused != "" {
+					t.Fatalf("update: %v %v", refused, err)
+				}
+				if entry, err := fs.filer.FindEntry(ctx, "/buckets/there-first"); err != nil || string(entry.Extended["how"]) != how {
+					t.Fatalf("not updated: %v %v", entry, err)
+				}
+				if _, err := fs.filer.FindEntry(ctx, filer.SharedCollectionsDir+"/there-first"); !errors.Is(err, filer_pb.ErrNotFound) {
+					t.Errorf("the collection is marked (%v)", err)
+				}
+			})
+		}
 	}
 }

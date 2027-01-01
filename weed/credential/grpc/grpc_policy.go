@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"google.golang.org/grpc/codes"
@@ -12,9 +13,27 @@ import (
 )
 
 func (store *IamGrpcStore) GetPolicies(ctx context.Context) (map[string]policy_engine.PolicyDocument, error) {
+	return store.readPolicies(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) (*iam_pb.ListPoliciesResponse, error) {
+		return client.ListPolicies(ctx, &iam_pb.ListPoliciesRequest{})
+	})
+}
+
+func (store *IamGrpcStore) ReadUserInlinePolicies(ctx context.Context, userName string) (map[string]policy_engine.PolicyDocument, error) {
+	return store.readPolicies(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) (*iam_pb.ListPoliciesResponse, error) {
+		return client.ListUserInlinePolicies(ctx, &iam_pb.ListUserInlinePoliciesRequest{Username: userName})
+	})
+}
+
+func (store *IamGrpcStore) ReadGroupInlinePolicies(ctx context.Context, groupName string) (map[string]policy_engine.PolicyDocument, error) {
+	return store.readPolicies(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) (*iam_pb.ListPoliciesResponse, error) {
+		return client.ListGroupInlinePolicies(ctx, &iam_pb.ListGroupInlinePoliciesRequest{GroupName: groupName})
+	})
+}
+
+func (store *IamGrpcStore) readPolicies(ctx context.Context, list func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) (*iam_pb.ListPoliciesResponse, error)) (map[string]policy_engine.PolicyDocument, error) {
 	policies := make(map[string]policy_engine.PolicyDocument)
 	err := store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
-		resp, err := client.ListPolicies(ctx, &iam_pb.ListPoliciesRequest{})
+		resp, err := list(ctx, client)
 		if err != nil {
 			return err
 		}
@@ -31,15 +50,23 @@ func (store *IamGrpcStore) GetPolicies(ctx context.Context) (map[string]policy_e
 }
 
 func (store *IamGrpcStore) PutPolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
+	return store.putPolicy(ctx, name, document, false)
+}
+
+func (store *IamGrpcStore) putPolicy(ctx context.Context, name string, document policy_engine.PolicyDocument, createOnly bool) error {
 	content, err := json.Marshal(document)
 	if err != nil {
 		return err
 	}
 	return store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
 		_, err := client.PutPolicy(ctx, &iam_pb.PutPolicyRequest{
-			Name:    name,
-			Content: string(content),
+			Name:       name,
+			Content:    string(content),
+			CreateOnly: createOnly,
 		})
+		if createOnly && status.Code(err) == codes.AlreadyExists {
+			return credential.ErrPolicyAlreadyExists
+		}
 		return err
 	})
 }
@@ -74,9 +101,9 @@ func (store *IamGrpcStore) GetPolicy(ctx context.Context, name string) (*policy_
 	return &doc, nil
 }
 
-// CreatePolicy creates a new policy (delegates to PutPolicy)
+// CreatePolicy creates a new policy
 func (store *IamGrpcStore) CreatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
-	return store.PutPolicy(ctx, name, document)
+	return store.putPolicy(ctx, name, document, true)
 }
 
 // ListPolicyNames retrieves names of all IAM policies via gRPC.

@@ -2,6 +2,7 @@ package iceberg
 
 import (
 	"context"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -213,7 +214,7 @@ func filesByDay(t *testing.T, client filer_pb.SeaweedFilerClient, setup tableSet
 			t.Fatalf("%s: partition %v has no day", df.FilePath(), df.Partition())
 		}
 		all[int32(n)]++
-		if strings.Contains(df.FilePath(), "/compact-") {
+		if isCompacted(path.Base(df.FilePath())) {
 			compacted[int32(n)]++
 		}
 	}

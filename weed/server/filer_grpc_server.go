@@ -50,7 +50,9 @@ func (fs *FilerServer) fencedFindEntry(ctx context.Context, path util.FullPath) 
 		// This lookup writes: it takes the path to itself, and its ancestors,
 		// as any write of an entry does.
 		unlock()
-		unlock, _ = fs.lockEntryWrite("fencedFindEntry", path)
+		if unlock, _, err = fs.lockEntryWrite("fencedFindEntry", path); err != nil {
+			return nil, logTsNs, err
+		}
 		entry, err = fs.filer.FindEntry(ctx, path)
 	}
 	unlock()
@@ -266,6 +268,9 @@ func (fs *FilerServer) lookupFileId(ctx context.Context, fileId string) (targetU
 }
 
 func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (resp *filer_pb.CreateEntryResponse, err error) {
+	if req.Entry == nil {
+		return nil, status.Error(codes.InvalidArgument, "an entry is required")
+	}
 
 	glog.V(4).InfofCtx(ctx, "CreateEntry %v/%v", req.Directory, req.Entry.Name)
 	if len(req.Entry.HardLinkId) > 0 {
@@ -280,41 +285,54 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 	// lock below only makes atomic on this filer, while the store's insert is an
 	// upsert. Route it to the entry's ring owner so one filer's lock arbitrates
 	// every creator cluster-wide; is_moved bounds this to one hop. Plain creates
-	// are upserts either way and stay local.
+	// are upserts either way and stay local, unless linkablesAtOwner has them go.
 	routed := req.OExcl || conditionIsSet(req.Condition)
-	if !req.IsMoved && routed {
-		fullpath := util.NewFullPath(req.Directory, req.Entry.Name)
-		key := entryRouteKey(fullpath)
-		// Held apart from the named resp, which the local path below writes into:
-		// a failed forward must not leave it nil.
-		var ownerResp *filer_pb.CreateEntryResponse
-		// A scoped caller's token goes along (withCallerAuthContext), and the
-		// owner runs every scope check again before it applies the create.
-		handled, forwardErr := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
-			glog.V(2).InfofCtx(ctx, "CreateEntry %s: forwarding to owner %s", fullpath, owner)
-			fs.moveCreate(req, owner)
-			return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
-				forwarded, e := client.CreateEntry(withCallerAuthContext(ctx), req)
-				if e != nil {
-					return e
-				}
-				fs.awaitOwnerEvents(ctx, owner, forwardedWriteTsNs(forwarded.GetMetadataEvent(), forwarded.GetLogTsNs()))
-				ownerResp = forwarded
-				return nil
-			})
-		})
-		if handled {
-			if forwardErr != nil {
-				return &filer_pb.CreateEntryResponse{}, forwardErr
-			}
-			return ownerResp, nil
+	fullpath := util.NewFullPath(req.Directory, req.Entry.Name)
+	if !routed && !req.IsMoved {
+		resp, err = fs.applyCreateEntry(fs.linkablesAtOwner(ctx, fullpath, filer_pb.SeaweedFiler_CreateEntry_FullMethodName), req, false)
+		if !errors.Is(err, filer.ErrReplacesLinkable) {
+			return resp, err
 		}
-	} else if req.IsMoved && routed {
-		if err := fs.checkForwardedWrite(ctx, entryRouteKey(util.NewFullPath(req.Directory, req.Entry.Name))); err != nil {
+	}
+	if req.IsMoved {
+		if err := fs.checkForwardedWrite(ctx, entryRouteKey(fullpath)); err != nil {
 			return &filer_pb.CreateEntryResponse{}, err
+		}
+	} else {
+		sendCtx, answered := ctx, func(error) {}
+		if !routed {
+			sendCtx, answered = context.WithoutCancel(ctx), fs.noteSentWrite(fullpath)
+		}
+		ownerResp, handled, err := fs.forwardCreateEntry(sendCtx, req, fullpath)
+		answered(err)
+		if handled {
+			return ownerResp, err
 		}
 	}
 	return fs.applyCreateEntry(ctx, req, routed)
+}
+
+// forwardCreateEntry sends the create to its write owner. handled=false means
+// this filer is the owner and applies it.
+func (fs *FilerServer) forwardCreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest, fullpath util.FullPath) (*filer_pb.CreateEntryResponse, bool, error) {
+	ownerResp := &filer_pb.CreateEntryResponse{}
+	key := entryRouteKey(fullpath)
+	// A scoped caller's token goes along (withCallerAuthContext), and the
+	// owner runs every scope check again before it applies the create.
+	handled, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
+		glog.V(2).InfofCtx(ctx, "CreateEntry %s: forwarding to owner %s", fullpath, owner)
+		fs.moveCreate(req, owner)
+		return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
+			forwarded, e := client.CreateEntry(withCallerAuthContext(ctx), req)
+			if e != nil {
+				return e
+			}
+			fs.awaitOwnerEvents(ctx, owner, forwardedWriteTsNs(forwarded.GetMetadataEvent(), forwarded.GetLogTsNs()))
+			ownerResp = forwarded
+			return nil
+		})
+	})
+	return ownerResp, handled, err
 }
 
 func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest, routed bool) (resp *filer_pb.CreateEntryResponse, err error) {
@@ -341,7 +359,10 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	// read (existence/condition) and the write are atomic. Callers route a
 	// key's writes to this owner filer, making this local lock sufficient.
 	fullpath := newEntry.FullPath
-	unlock, waited := fs.lockEntryWrite("CreateEntry", fullpath)
+	unlock, waited, err := fs.lockEntryWrite("CreateEntry", fullpath)
+	if err != nil {
+		return &filer_pb.CreateEntryResponse{}, err
+	}
 	defer unlock()
 	ctx, unlockLink, err := fs.lockWrittenLink(ctx, "CreateEntry", req.Entry.HardLinkId, fullpath)
 	if err != nil {
@@ -356,6 +377,13 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 			return &filer_pb.CreateEntryResponse{}, err
 		}
 		req.SkipCheckParentDirectory = false
+	}
+	if waited {
+		if err := fs.checkBucketStillThere(ctx, fullpath); err != nil && !errors.Is(err, filer_pb.ErrBucketDeleted) {
+			return &filer_pb.CreateEntryResponse{}, err
+		} else if err != nil {
+			return &filer_pb.CreateEntryResponse{Error: err.Error(), ErrorCode: filer_pb.FilerError_BUCKET_DELETED}, nil
+		}
 	}
 
 	// Fence stamped under the lock: a no-op create returns no event, but the
@@ -431,6 +459,11 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	}
 	if err := checkScopeRetainedData(ctx, string(fullpath), existing, req.Entry, req.GetChunkAuth(), false, fs.newScopeManifestReader()); err != nil {
 		return &filer_pb.CreateEntryResponse{}, err
+	}
+	if existing == nil || !req.OExcl { // else it answers that the entry exists
+		if err := fs.keepGatewayAttributes(ctx, existing, newEntry); err != nil {
+			return &filer_pb.CreateEntryResponse{}, err
+		}
 	}
 	// Lookups inside the transaction read the store only, so remote parents
 	// are fetched first and get promoted rather than hidden by a directory.
@@ -518,6 +551,15 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		fs.filer.DeleteReplacedChunks(newEntry.FullPath, garbage)
 	} else {
 		glog.V(3).InfofCtx(ctx, "CreateEntry %s: %v", filepath.Join(req.Directory, req.Entry.Name), createErr)
+		if errors.Is(createErr, filer.ErrReplacesLinkable) {
+			// the owner folds the chunks again
+			kept := req.Entry.GetChunks()
+			if replaced != nil {
+				kept = slices.Concat(kept, replaced.GetChunks())
+			}
+			fs.filer.DeleteChunksNotRecursive(filer.DoMinusChunks(chunks, kept))
+			return nil, createErr
+		}
 		if errors.Is(createErr, filer.ErrFollowsLog) {
 			return nil, createErr // bucketUnary sends it to the new owner
 		}
@@ -554,6 +596,9 @@ func (fs *FilerServer) lookUpDirectoryOf(ctx context.Context, path util.FullPath
 // only over that same entry. Events and chunk deletion wait for the commit.
 // On error, uncertain is true if the commit's outcome is unknown.
 func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_pb.CreateEntryRequest, newEntry, existing *filer.Entry, maxFilenameLength uint32) (uncertain bool, err error) {
+	if err := fs.filer.NoteNewBucket(ctx, newEntry); err != nil {
+		return false, err
+	}
 	keepsManifests := mayReuseManifests(existing, req.Entry) && len(req.Entry.GetChunks()) >= filer.SmallChunkManifestBatch
 	var observed *filer_pb.WriteCondition_Clause
 	if scopeKeepOnly(ctx) || keepsManifests {
@@ -649,9 +694,11 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 	if replaced == nil && !req.SkipCheckParentDirectory {
 		fs.ensureParentsAfterCommit(ctx, newEntry, req.IsFromOtherCluster)
 	}
+	fs.filer.NoteRemovedPrefixObject(replaced, newEntry, req.IsFromOtherCluster)
 	fs.filer.NotifyUpdateEvent(ctx, replaced, newEntry, true, req.IsFromOtherCluster, req.Signatures)
 	fs.filer.DeleteChunksIfNotNew(ctx, replaced, newEntry)
-	return false, nil
+	err = fs.filer.DeleteRemovedPrefixObject(ctx, replaced, newEntry, req.IsFromOtherCluster)
+	return err != nil, err
 }
 
 // ensureParentsAfterCommit makes the directories missing above entry, which a
@@ -776,16 +823,34 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		}
 	}
 	// A recompute under a condition writes the pointer entry it was checked on:
-	// lock that too, or a plain write of it lands between check and write.
+	// lock that too, or a plain write of it lands between check and write. So
+	// does the removal of an empty parent.
 	var pointerPath util.FullPath
 	for _, m := range req.Mutations {
 		if m.Type == filer_pb.ObjectMutation_RECOMPUTE_LATEST && conditionIsSet(m.Condition) {
 			pointerPath = util.JoinPath(m.Directory, m.Name)
+		} else if m.RemoveEmptyParent {
+			pointerPath = util.FullPath(m.Directory)
 		}
 	}
 	lockPath := util.FullPath(req.LockKey)
-	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", uploadPath, lockPath, util.FullPath(req.ConditionKey), pointerPath)
+	locked := []util.FullPath{uploadPath, lockPath, util.FullPath(req.ConditionKey), pointerPath}
+	// The entries the mutations write may have other directories above them than
+	// these paths: a version goes into <key>.versions, a sibling of the key. Without
+	// their locks a delete or rename of such a directory does not wait for the write.
+	mutated, written := slices.Clone(locked), util.FullPath("")
+	for _, m := range req.Mutations {
+		p := mutationPath(m)
+		if m.Type == filer_pb.ObjectMutation_PUT {
+			written = p
+		}
+		mutated = append(mutated, p)
+	}
+	unlock, waited := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", mutated...)
 	defer unlock()
+	if err := fs.sentWrites.wait(locked...); err != nil {
+		return nil, err
+	}
 
 	// Under the same lock the first application committed with, a failover
 	// replay of the same request replays its recorded outcome instead of
@@ -814,15 +879,24 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	// Outcomes are replayed rather than re-run: a mutation error may follow a
 	// partial apply, and a retry that re-runs could write the stale mutation
 	// over whatever superseded it, while replaying the recorded failure at
-	// least matches what the first attempt reported. The one exception is the
-	// condition lookup below: it fails before any mutation runs, so the retry
-	// must re-evaluate rather than replay an empty outcome.
+	// least matches what the first attempt reported. The exceptions are the
+	// lookups below: they fail before any mutation runs, so the retry must
+	// re-evaluate rather than replay an empty outcome.
 	record := true
 	defer func() {
 		if record {
 			fs.rememberObjectTxn(req.RequestId, lockPath, resp)
 		}
 	}()
+	if waited && written != "" {
+		if err := fs.checkBucketStillThere(ctx, written); err != nil && !errors.Is(err, filer_pb.ErrBucketDeleted) {
+			record = false // as the condition lookup below
+			return nil, err
+		} else if err != nil {
+			resp.Error = err.Error()
+			return resp, nil
+		}
+	}
 
 	var checked *filer.Entry
 	if conditionIsSet(req.Condition) {
@@ -1186,6 +1260,30 @@ func (fs *FilerServer) patchEntryInTransaction(ctx context.Context, m *filer_pb.
 	return uncertain, err
 }
 
+// mutationPath is the entry a mutation changes.
+func mutationPath(m *filer_pb.ObjectMutation) util.FullPath {
+	name := m.Name
+	if m.Type == filer_pb.ObjectMutation_PUT && m.Entry != nil {
+		name = m.Entry.Name
+	}
+	return util.JoinPath(m.Directory, name)
+}
+
+// checkBucketStillThere refuses a write of p that waited for a path lock while
+// its bucket was deleted: the data it refers to went with the bucket.
+func (fs *FilerServer) checkBucketStillThere(ctx context.Context, p util.FullPath) error {
+	bucket := fs.filer.DetectBucket(p)
+	bucketPath := util.NewFullPath(fs.filer.DirBucketsPath, bucket)
+	if bucket == "" || strings.HasPrefix(bucket, ".") || p == bucketPath {
+		return nil
+	}
+	_, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, bucketPath)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return fmt.Errorf("%w: %s", filer_pb.ErrBucketDeleted, bucket)
+	}
+	return err
+}
+
 // checkMutationCondition evaluates a mutation's optional precondition under the
 // transaction's lock, against condition_key when set or the mutation's target
 // (the PUT's entry path, else directory/name). Unlike the request-level
@@ -1199,11 +1297,7 @@ func (fs *FilerServer) checkMutationCondition(ctx context.Context, m, removal *f
 	}
 	target := util.FullPath(m.ConditionKey)
 	if target == "" {
-		name := m.Name
-		if m.Type == filer_pb.ObjectMutation_PUT && m.Entry != nil {
-			name = m.Entry.Name
-		}
-		target = util.JoinPath(m.Directory, name)
+		target = mutationPath(m)
 	}
 	current, err := fs.filer.FindEntry(ctx, target)
 	if err != nil && err != filer_pb.ErrNotFound {
@@ -1435,7 +1529,7 @@ func (fs *FilerServer) latestVersionedConditionEntry(ctx context.Context, versio
 	if versionsEntry == nil {
 		return nil, versionsDir, filer_pb.ErrNotFound
 	}
-	latestName := string(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey])
+	latestName := s3_constants.LatestVersionFileName(versionsEntry.Extended)
 	if latestName == "" {
 		if string(versionsEntry.Extended[s3_constants.ExtNullVersionIsLatestKey]) == "true" {
 			return nil, versionsDir, filer_pb.ErrNotFound
@@ -1583,8 +1677,11 @@ func (fs *FilerServer) applyObjectMutation(ctx context.Context, m *filer_pb.Obje
 			// directory losing its last version) is torn down in the same locked
 			// transaction. Best-effort: a non-empty or already-removed parent is
 			// the expected no-op, and a failed teardown must not fail the
-			// already-applied delete.
-			parentErr := fs.filer.DeleteEntryMetaAndData(ctx, util.FullPath(m.Directory), false, false, false, fromOtherCluster, signatures, time.Time{})
+			// already-applied delete. An object stored at the parent's path stays.
+			parent, parentErr := fs.filer.FindEntry(ctx, util.FullPath(m.Directory))
+			if parentErr == nil && parent.ToProtoEntry().IsVersionsFolder(err == nil) {
+				parentErr = fs.filer.DeleteEntryMetaAndData(ctx, util.FullPath(m.Directory), false, false, false, fromOtherCluster, signatures, time.Time{})
+			}
 			if parentErr != nil && parentErr != filer_pb.ErrNotFound && !errors.Is(parentErr, filer.ErrNonEmptyFolder) {
 				glog.V(1).InfofCtx(ctx, "remove empty parent %s: %v", m.Directory, parentErr)
 			}
@@ -1834,7 +1931,7 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 		newName = chosen.Name()
 	}
 	var stampErr error
-	if rc.DemoteKey != "" && priorName != "" && priorName != newName && (priorName != rc.ExcludeName || retainMarker) {
+	if rc.DemoteKey != "" && s3_constants.IsValidPathSegment(priorName) && priorName != newName && (priorName != rc.ExcludeName || retainMarker) {
 		stampRetry, stampErr = fs.setDemoteStamp(ctx, pointerPath, rc, priorName, rc.DemoteValue, newName, fromOtherCluster, signatures)
 	}
 
@@ -1972,8 +2069,11 @@ func (fs *FilerServer) patchDemoteStamp(ctx context.Context, path util.FullPath,
 }
 
 func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	if req.Entry == nil {
+		return nil, status.Error(codes.InvalidArgument, "an entry is required")
+	}
 
-	glog.V(4).InfofCtx(ctx, "UpdateEntry %s/%s", req.GetDirectory(), req.GetEntry().GetName())
+	glog.V(4).InfofCtx(ctx, "UpdateEntry %s/%s", req.Directory, req.Entry.Name)
 	if len(req.Entry.HardLinkId) > 0 {
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s/%s with HardLinkId %x counter=%d", req.Directory, req.Entry.Name, req.Entry.HardLinkId, req.Entry.HardLinkCounter)
 	}
@@ -1987,15 +2087,31 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	// per-path lock below only makes atomic on this filer. Route it to the
 	// entry's ring owner so one filer's lock arbitrates every writer
 	// cluster-wide; is_moved bounds this to one hop.
+	// Others stay local, unless linkablesAtOwner has them go.
 	routed := conditionIsSet(req.Condition) || len(req.ExpectedExtended) > 0
-	if !req.IsMoved && routed {
+	apply := func(ctx context.Context) (*filer_pb.UpdateEntryResponse, error) {
+		return fs.updateEntry(ctx, req, fullpath, func(ctx context.Context, fullpath string, existing *filer.Entry, entry *filer_pb.Entry) (chunks, garbage []*filer_pb.FileChunk, err error) {
+			return fs.cleanupChunks(ctx, fullpath, existing, existing, entry, "")
+		})
+	}
+	if !routed && !req.IsMoved {
+		resp, err := apply(fs.linkablesAtOwner(ctx, util.FullPath(fullpath), filer_pb.SeaweedFiler_UpdateEntry_FullMethodName))
+		if !errors.Is(err, filer.ErrReplacesLinkable) {
+			return resp, lockRefusalStatus(err)
+		}
+	}
+	if !req.IsMoved {
 		var ownerResp *filer_pb.UpdateEntryResponse
 		key := entryRouteKey(util.FullPath(fullpath))
-		handled, forwardErr := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
+		sendCtx, answered := ctx, func(error) {}
+		if !routed {
+			sendCtx, answered = context.WithoutCancel(ctx), fs.noteSentWrite(util.FullPath(fullpath))
+		}
+		handled, forwardErr := fs.forwardToWriteOwner(sendCtx, key, func(owner pb.ServerAddress) error {
 			glog.V(2).InfofCtx(ctx, "UpdateEntry %s: forwarding to owner %s", fullpath, owner)
 			req.IsMoved = true
-			return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
-				forwarded, e := client.UpdateEntry(withCallerAuthContext(ctx), req)
+			return fs.callWriteOwner(sendCtx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
+				forwarded, e := client.UpdateEntry(withCallerAuthContext(sendCtx), req)
 				if e != nil {
 					return e
 				}
@@ -2004,21 +2120,18 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 				return nil
 			})
 		})
+		answered(forwardErr)
 		if handled {
 			if forwardErr != nil {
 				return &filer_pb.UpdateEntryResponse{}, forwardErr
 			}
 			return ownerResp, nil
 		}
-	} else if req.IsMoved && routed {
-		if err := fs.checkForwardedWrite(ctx, entryRouteKey(util.FullPath(fullpath))); err != nil {
-			return &filer_pb.UpdateEntryResponse{}, err
-		}
+	} else if err := fs.checkForwardedWrite(ctx, entryRouteKey(util.FullPath(fullpath))); err != nil {
+		return &filer_pb.UpdateEntryResponse{}, err
 	}
 
-	resp, err := fs.updateEntry(ctx, req, fullpath, func(ctx context.Context, fullpath string, existing *filer.Entry, entry *filer_pb.Entry) (chunks, garbage []*filer_pb.FileChunk, err error) {
-		return fs.cleanupChunks(ctx, fullpath, existing, existing, entry, "")
-	})
+	resp, err := apply(ctx)
 	return resp, lockRefusalStatus(err)
 }
 
@@ -2029,7 +2142,10 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	// of a directory above it moves each child as it listed it: the update
 	// waits for the rename and then finds the path gone, or lands before it.
 	lockPath := util.FullPath(fullpath)
-	unlock, _ := fs.lockEntryWrite("UpdateEntry", lockPath)
+	unlock, _, err := fs.lockEntryWrite("UpdateEntry", lockPath)
+	if err != nil {
+		return &filer_pb.UpdateEntryResponse{}, err
+	}
 	defer unlock()
 	ctx, unlockLink, err := fs.lockWrittenLink(ctx, "UpdateEntry", req.Entry.HardLinkId, lockPath)
 	if err != nil {
@@ -2129,11 +2245,22 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	if err := checkScopeRetainedData(ctx, string(lockPath), entry, req.Entry, req.GetChunkAuth(), false, manifests); err != nil {
 		return &filer_pb.UpdateEntryResponse{}, err
 	}
+	if isPathScoped(ctx) {
+		kept := filer.FromPbEntry(req.Directory, req.Entry)
+		if err := fs.keepGatewayAttributes(ctx, entry, kept); err != nil {
+			return &filer_pb.UpdateEntryResponse{}, err
+		}
+		req.Entry.Extended, req.Entry.Quota, req.Entry.Content = kept.Extended, kept.Quota, kept.Content
+	}
 
 	prepared := entry
 	chunks, garbage, err := prepareChunks(ctx, fullpath, prepared, req.Entry)
 	if err != nil {
 		return &filer_pb.UpdateEntryResponse{}, fmt.Errorf("UpdateEntry cleanupChunks %s: %w", fullpath, err)
+	}
+	if err := filer.CheckLinkableRefused(ctx, entry, chunks); err != nil {
+		fs.filer.DeleteChunksNotRecursive(filer.DoMinusChunks(chunks, slices.Concat(req.Entry.GetChunks(), entry.GetChunks())))
+		return &filer_pb.UpdateEntryResponse{}, err
 	}
 
 	var newEntry *filer.Entry
@@ -2192,8 +2319,16 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	fs.filer.DeleteReplacedChunks(newEntry.FullPath, garbage)
 
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
+	if transactional {
+		fs.filer.NoteRemovedPrefixObject(entry, newEntry, req.IsFromOtherCluster)
+	}
 	fs.filer.NotifyUpdateEvent(ctx, entry, newEntry, true, req.IsFromOtherCluster, req.Signatures)
 	resp.MetadataEvent = eventSink.Last()
+	if transactional {
+		if err := fs.filer.DeleteRemovedPrefixObject(ctx, entry, newEntry, req.IsFromOtherCluster); err != nil {
+			return &filer_pb.UpdateEntryResponse{}, err
+		}
+	}
 
 	return resp, nil
 }
@@ -2470,7 +2605,10 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	// The cluster lock serializes appenders across filers; the path lock makes
 	// this read-modify-write atomic against conditional updates and deletes on
 	// the owner filer, and its ancestors' against a rename of a directory above.
-	unlock, _ := fs.lockEntryWrite("AppendToEntry", fullpath)
+	unlock, _, err := fs.lockEntryCreate(ctx, "AppendToEntry", fullpath)
+	if err != nil {
+		return nil, err
+	}
 	defer unlock()
 	// The ring may have moved the entry while this filer waited for the locks:
 	// its new owner may have extended it since on a store of its own, and takes
@@ -2781,7 +2919,10 @@ func (fs *FilerServer) applyDeleteEntry(ctx context.Context, req *filer_pb.Delet
 	// interleave with a conditional update's check-then-write on the same
 	// path: the update would pass its precondition and then resurrect fids
 	// that are already on the deletion queue.
-	unlock, _ := fs.lockEntryWrite("DeleteEntry", fullpath)
+	unlock, _, err := fs.lockEntryWrite("DeleteEntry", fullpath)
+	if err != nil {
+		return &filer_pb.DeleteEntryResponse{}, err
+	}
 	// The ancestors' locks go with it: a rename of a directory above moves the
 	// entry it listed, fids and all, and fails on the path the delete emptied.
 	unlockPath := sync.OnceFunc(unlock)
@@ -2825,6 +2966,19 @@ func (fs *FilerServer) applyDeleteEntry(ctx context.Context, req *filer_pb.Delet
 			return &filer_pb.DeleteEntryResponse{}, err
 		}
 		checked = entry
+	}
+	if req.RefuseObjectLocked {
+		if err := fs.checkObjectUnlocked(ctx, fullpath, req.IsRecursive); err != nil {
+			return &filer_pb.DeleteEntryResponse{}, err
+		}
+		// A replica follows its source, whose own rules let the delete pass.
+		if !req.IsFromOtherCluster {
+			if err := fs.checkNotWriteOnce(ctx, fullpath, req.IsRecursive); errors.Is(err, ErrWormEnforced) {
+				return &filer_pb.DeleteEntryResponse{}, errWriteOnce
+			} else if err != nil {
+				return &filer_pb.DeleteEntryResponse{}, err
+			}
+		}
 	}
 
 	if req.KeepRemoteObject {
@@ -2995,17 +3149,9 @@ func (fs *FilerServer) AssignVolume(ctx context.Context, req *filer_pb.AssignVol
 }
 
 func (fs *FilerServer) resolveAssignStorageOption(ctx context.Context, req *filer_pb.AssignVolumeRequest) (*operation.StorageOption, error) {
-	// A scoped caller writes into the collection of its path, never another's.
-	collection := req.Collection
-	if scopeKeepOnly(ctx) {
-		collection = ""
-	}
-	so, err := fs.detectStorageOption(ctx, req.Path, collection, req.Replication, req.TtlSec, req.DiskType, req.DataCenter, req.Rack, req.DataNode)
+	so, err := fs.detectStorageOption(ctx, req.Path, req.Collection, req.Replication, req.TtlSec, req.DiskType, req.DataCenter, req.Rack, req.DataNode)
 	if err != nil {
 		return nil, err
-	}
-	if collection != req.Collection && req.Collection != so.Collection {
-		return nil, status.Errorf(codes.PermissionDenied, "filer: scoped assign: collection %q is not %q of %s", req.Collection, so.Collection, req.Path)
 	}
 	if req.RequireNoTtl && so.TtlSeconds != 0 {
 		return nil, fmt.Errorf("%w: %s resolves to ttl %ds", filer_pb.ErrTtlNotAllowed, req.Path, so.TtlSeconds)

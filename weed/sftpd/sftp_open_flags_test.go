@@ -208,7 +208,7 @@ func TestReadCreateOpenOfMissingFileCreates(t *testing.T) {
 // finds it fails the read's permission check rather than reporting not-exist.
 func TestReadCreateOpenCreatesFileRemovedAfterLookup(t *testing.T) {
 	rw := newRWTest(t, PermWrite)
-	rw.fs.user.Permissions["/buckets/b/rw.txt"] = []string{PermRead}
+	rw.fs.user.Permissions["/buckets/b/rw.txt"] = []string{PermRead, PermWrite}
 	removed := false
 	rw.fake.afterLookup = func(key string) {
 		if key == "/buckets/b/rw.txt" && !removed {

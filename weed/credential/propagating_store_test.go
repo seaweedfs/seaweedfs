@@ -3,10 +3,13 @@ package credential_test
 import (
 	"context"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -61,4 +64,22 @@ func TestSaveConfigurationDiffSnapshotTakenBeforeWrite(t *testing.T) {
 	users, err := upstream.ListUsers(ctx)
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"alice"}, users)
+}
+
+// The IAM API holds its lock while a change is propagated, so without a master the change may not
+// wait for one for ever.
+func TestPropagationDoesNotWaitForeverForAMaster(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+		defer cancel()
+		upstream := &memory.MemoryStore{}
+		require.NoError(t, upstream.Initialize(nil, ""))
+		ps := credential.NewPropagatingCredentialStore(upstream, &wdclient.MasterClient{}, nil)
+
+		start := time.Now()
+		require.NoError(t, ps.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+		assert.LessOrEqual(t, time.Since(start), time.Minute)
+		_, err := upstream.GetUser(ctx, "alice")
+		require.NoError(t, err)
+	})
 }

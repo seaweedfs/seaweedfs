@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
@@ -171,4 +172,38 @@ func TestUpdateNamespacePropertyChangesAnswerHidesStoredProperties(t *testing.T)
 	assert.Empty(t, resp.Properties)
 	assert.Equal(t, []string{"drop"}, resp.Removed)
 	assert.Equal(t, map[string]string{"stored": "1"}, namespaceMetadataOf(t, fs, "ns").Properties)
+}
+
+// Whichever way properties arrive, a namespace's record stays within its bound,
+// and a record that is over it already can still drop properties.
+func TestNamespacePropertiesAreBounded(t *testing.T) {
+	fs, m := startEmptyBucket(t)
+	requireOK(t, m, fs, "CreateNamespace", createNamespaceNsRequest(t))
+	half := strings.Repeat("a", maxNamespaceRecord/2)
+	change := func(changes NamespacePropertyChanges) *UpdateNamespaceRequest {
+		return &UpdateNamespaceRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, PropertyChanges: &changes}
+	}
+	refused := func(operation string, req interface{}) {
+		t.Helper()
+		code, resp := runHandler(t, m, fs.Client, operation, req)
+		assert.Equal(t, http.StatusBadRequest, code, "%s: %+v", operation, resp)
+		assert.Equal(t, ErrCodeInvalidRequest, resp.Type, operation)
+	}
+
+	tooLarge := map[string]string{"a": half, "b": half}
+	refused("CreateNamespace", &CreateNamespaceRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"other"}, Properties: tooLarge})
+	assert.Nil(t, fs.Get(GetTableBucketPath(renameTestBucket), "other"))
+	refused("UpdateNamespace", &UpdateNamespaceRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Properties: tooLarge})
+	requireOK(t, m, fs, "UpdateNamespace", change(NamespacePropertyChanges{Updates: map[string]string{"a": half}}))
+	refused("UpdateNamespace", change(NamespacePropertyChanges{Updates: map[string]string{"b": half}}))
+	assert.Equal(t, map[string]string{"a": half}, namespaceMetadataOf(t, fs, "ns").Properties)
+
+	oversized := namespaceMetadataOf(t, fs, "ns")
+	oversized.Properties = map[string]string{"a": half, "b": half, "c": half}
+	data, err := json.Marshal(&oversized)
+	require.NoError(t, err)
+	fs.Put(GetTableBucketPath(renameTestBucket), "ns", map[string][]byte{ExtendedKeyMetadata: data})
+	refused("UpdateNamespace", change(NamespacePropertyChanges{Updates: map[string]string{"d": "1"}}))
+	requireOK(t, m, fs, "UpdateNamespace", change(NamespacePropertyChanges{Removals: []string{"c"}}))
+	assert.Equal(t, tooLarge, namespaceMetadataOf(t, fs, "ns").Properties)
 }

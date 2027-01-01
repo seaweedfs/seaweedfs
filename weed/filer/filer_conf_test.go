@@ -60,6 +60,25 @@ func TestFilerConf(t *testing.T) {
 
 }
 
+// The file is also written by hand. A rule that names no place is skipped, and
+// the others stay in force.
+func TestFilerConfSkipsARuleWithoutLocationPrefix(t *testing.T) {
+	fc := NewFilerConf()
+	require.NoError(t, fc.LoadFromBytes([]byte(`{"version": 2, "locations": [
+		{"locationPrefix": "/buckets/a/", "collection": "a"},
+		{"collection": "nowhere", "readOnly": true},
+		{"locationPrefix": "", "collection": "nowhere"},
+		{"locationPrefix": "/buckets/b/", "collection": "b"}
+	]}`)))
+
+	for path, collection := range map[string]string{"/buckets/a/f": "a", "/buckets/b/f": "b", "/buckets/c/f": ""} {
+		rule := fc.MatchStorageRule(path)
+		assert.Equal(t, collection, rule.Collection, path)
+		assert.False(t, rule.ReadOnly, path)
+	}
+	assert.Len(t, fc.ToProto().Locations, 2)
+}
+
 func TestWormInheritance(t *testing.T) {
 	fc := NewFilerConf()
 	fc.doLoadConf(&filer_pb.FilerConf{
@@ -108,6 +127,12 @@ func TestWormEnforcedAndIntersectsWorm(t *testing.T) {
 	assert.True(t, fc.IntersectsWorm("/buckets/open/"), "trailing slash")
 	assert.False(t, fc.IntersectsWorm("/buckets/open/other"))
 	assert.False(t, fc.IntersectsWorm("/buckets/op"), "a name prefix is not a directory prefix")
+
+	from, found := fc.Snapshot().WormFrom("/buckets/open/deep/a/b")
+	assert.True(t, found)
+	assert.Equal(t, len("/buckets/open/deep/"), from)
+	_, found = fc.Snapshot().WormFrom("/buckets/open/a/b")
+	assert.False(t, found, "no parent can be write-once")
 }
 
 // TestWormLegacyFalseIsNotAnOverride pins that the explicit "worm": false every
@@ -235,6 +260,7 @@ func TestClonePathConf(t *testing.T) {
 		WormGracePeriodSeconds:   3600,
 		WormRetentionTimeSeconds: 86400,
 		FilerCopies:              proto.Uint32(2),
+		ReadOnlyLocked:           true,
 	}
 
 	clone := ClonePathConf(src)
@@ -351,6 +377,22 @@ func TestClearReadOnly(t *testing.T) {
 	assert.Equal(t, "7d", rule.Ttl)
 }
 
+// What an operator has locked, at the bucket or above it, no quota opens.
+func TestQuotaKeepsLockOfOperator(t *testing.T) {
+	const prefix = "/buckets/b/"
+	for _, locked := range []string{prefix, "/buckets/"} {
+		fc := NewFilerConf()
+		assert.NoError(t, fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: locked, ReadOnly: true, ReadOnlyLocked: true}))
+		for _, quota := range []float64{100, 1000, 0, -100} {
+			readOnly, changed := fc.ApplyBucketQuotaReadOnly(prefix, 150, quota)
+			assert.True(t, readOnly)
+			assert.False(t, changed)
+		}
+		assert.False(t, fc.ClearReadOnly(prefix))
+		assert.True(t, fc.MatchStorageRule(prefix).ReadOnly)
+	}
+}
+
 // fakeFilerConfClient is a minimal in-memory filer_pb.SeaweedFilerClient that
 // only supports the single-file round trip ReadInsideFiler/SaveInsideFiler
 // need: lookup, create-if-absent, update. Embedding the interface satisfies
@@ -431,7 +473,7 @@ func (c *fakeFilerConfClient) UpdateEntry(_ context.Context, in *filer_pb.Update
 
 // conditionHoldsLocked is a minimal stand-in for the filer server's
 // writeConditionSatisfied (weed/server/filer_grpc_server_condition.go),
-// covering just the clause kinds saveFilerConfConditionally uses, so tests
+// covering just the clause kinds that this package's conditional saves use, so tests
 // can exercise the CAS path without a real filer server.
 func conditionHoldsLocked(cond *filer_pb.WriteCondition, current *filer_pb.Entry) bool {
 	if cond == nil {
@@ -441,6 +483,10 @@ func conditionHoldsLocked(cond *filer_pb.WriteCondition, current *filer_pb.Entry
 		switch clause.Kind {
 		case filer_pb.WriteCondition_IF_NOT_EXISTS:
 			if current != nil {
+				return false
+			}
+		case filer_pb.WriteCondition_IF_ENTRY_EQUAL:
+			if !proto.Equal(current, clause.ExpectedEntry) {
 				return false
 			}
 		case filer_pb.WriteCondition_IF_ETAG_MATCH:

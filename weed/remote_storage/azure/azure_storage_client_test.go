@@ -633,6 +633,31 @@ func TestAzureCreateBucketOfAnExistingContainer(t *testing.T) {
 	}
 }
 
+func TestAzureIsBucketEmpty(t *testing.T) {
+	const noBlobs, oneBlob = "<Blobs></Blobs>", "<Blobs><Blob><Name>b</Name></Blob></Blobs>"
+	for _, tt := range []struct {
+		name, code, blobs, retained string
+		empty, fails                bool
+	}{
+		{name: "no blobs", blobs: noBlobs, empty: true},
+		{name: "a blob", blobs: oneBlob},
+		{name: "an old version", blobs: oneBlob, retained: "versions"},
+		{name: "a deleted blob", blobs: oneBlob, retained: "deleted"},
+		{name: "an upload that is not complete", blobs: oneBlob, retained: "uncommittedblobs"},
+		{name: "no container", code: "ContainerNotFound", empty: true},
+		{name: "no permission", code: "AuthorizationFailure", fails: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			conf := &remote_pb.RemoteConf{Name: "test", AzureAccountName: "testaccount", AzureAccountKey: "dGVzdGtleQ=="}
+			rs, err := MakeWithHTTPClient(conf, &http.Client{Transport: &existingContainer{azureErrorRoundTripper{http.StatusForbidden, tt.code}, tt.blobs, tt.retained}})
+			require.NoError(t, err)
+			empty, err := rs.(remote_storage.RemoteStorageBucketChecker).IsBucketEmpty("container")
+			require.Equal(t, tt.fails, err != nil, "%v", err)
+			require.Equal(t, tt.empty, empty)
+		})
+	}
+}
+
 // oneBlobContainer answers for a container with one blob as Azure does: the ETag
 // of a listing has no quotes, that of a response header has.
 type oneBlobContainer struct {
@@ -698,5 +723,16 @@ func TestAzureDeletesABlobStampedByAListing(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, deleted && blob.deleted, "the blob that was listed is deleted")
 		})
+	}
+}
+
+func TestAzureStoresKey(t *testing.T) {
+	conf := &remote_pb.RemoteConf{Name: "test", AzureAccountName: "testaccount", AzureAccountKey: "dGVzdGtleQ=="}
+	rs, err := MakeWithHTTPClient(conf, &http.Client{Transport: &oneBlobContainer{etag: "0x8CBFF45D8A29A19"}})
+	require.NoError(t, err)
+	for path, want := range map[string]bool{"/dir/blob": true, `/dir\blob`: false} {
+		stored, err := rs.(remote_storage.RemoteStorageKeyChecker).StoresKey(&remote_pb.RemoteStorageLocation{Name: "test", Bucket: "container", Path: path})
+		require.NoError(t, err)
+		require.Equal(t, want, stored, path)
 	}
 }

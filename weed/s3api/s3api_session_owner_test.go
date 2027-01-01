@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -24,24 +25,30 @@ import (
 
 // A policy that names a role is for the sessions of the role, and one that names a user
 // for the session that the user assumes for itself. There are a role and a user "app"
-// here, whose sessions have the same principal, and a role with the name that claim-based
-// sessions have in their ARN.
+// here, a role with the name that claim-based
+// sessions have in their ARN, and one that is stored with an ARN of another account.
 func TestPoliciesAreForTheSessionsOfWhomTheyName(t *testing.T) {
-	for _, role := range []string{"app", "sts-claim-based"} {
-		t.Run(role, func(t *testing.T) { testPoliciesAreForTheSessionsOfWhomTheyName(t, role) })
+	for _, roleArn := range []string{"arn:aws:iam:::role/app", "arn:aws:iam:::role/sts-claim-based", "arn:aws:iam::123456789012:role/app"} {
+		t.Run(roleArn, func(t *testing.T) { testPoliciesAreForTheSessionsOfWhomTheyName(t, roleArn) })
 	}
 }
 
-func testPoliciesAreForTheSessionsOfWhomTheyName(t *testing.T, roleName string) {
+func testPoliciesAreForTheSessionsOfWhomTheyName(t *testing.T, appRole string) {
+	roleName := utils.ExtractRoleNameFromArn(appRole)
 	ctx := context.Background()
 	manager := newTestSTSIntegrationManager(t)
 	require.NoError(t, manager.CreatePolicy(ctx, "", "all", &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
 		Effect: "Allow", Action: []string{"s3:*", "sts:AssumeRole"}, Resource: []string{"*"},
 	}}}))
-	appRole := "arn:aws:iam:::role/" + roleName
 	const appUser, devUser = "arn:aws:iam::" + defaultAccountID + ":user/app", "arn:aws:iam::" + defaultAccountID + ":user/dev"
-	for name, trusted := range map[string]string{roleName: devUser, "trusts-role": appRole, "trusts-user": appUser} {
+	roleSession := "arn:aws:sts::" + defaultAccountID + ":assumed-role/" + roleName + "/session"
+	for name, trusted := range map[string]string{roleName: devUser, "trusts-role": appRole, "trusts-user": appUser, "trusts-session": roleSession} {
+		storedArn := ""
+		if name == roleName {
+			storedArn = appRole
+		}
 		require.NoError(t, manager.CreateRole(ctx, "", name, &integration.RoleDefinition{
+			RoleArn:          storedArn,
 			AttachedPolicies: []string{"all"},
 			TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
 				Effect: "Allow", Principal: map[string]interface{}{"AWS": trusted}, Action: []string{"sts:AssumeRole"},
@@ -71,7 +78,7 @@ func testPoliciesAreForTheSessionsOfWhomTheyName(t *testing.T, roleName string) 
 		var resp AssumeRoleResponse
 		if rec.Code == http.StatusOK {
 			require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
-			require.Regexp(t, `:assumed-role/[a-z-]+/session$`, resp.Result.AssumedRoleUser.Arn)
+			require.Regexp(t, `:assumed-role/(user~)?[a-z-]+/session$`, resp.Result.AssumedRoleUser.Arn)
 		}
 		return rec.Code, resp.Result.Credentials
 	}
@@ -101,10 +108,14 @@ func testPoliciesAreForTheSessionsOfWhomTheyName(t *testing.T, roleName string) 
 	isRole := map[string]bool{"session of role app": true, "session that it assumed for itself": true}
 	isUser := map[string]bool{"user app": true, "session of user app": true}
 	for denied, owns := range map[string]map[string]bool{
-		appRole: isRole,
+		appRole:                          isRole,
+		"arn:aws:iam:::role/" + roleName: isRole,
 		"arn:aws:iam::" + defaultAccountID + ":role/" + roleName: isRole,
+		roleSession: isRole,
+		"arn:aws:sts::" + defaultAccountID + ":assumed-role/user~app/session": {"session of user app": true},
 		appUser:                    isUser,
 		"arn:aws:iam:::role/other": nil,
+		"arn:aws:iam::999999999999:role/" + roleName: nil,
 	} {
 		require.NoError(t, iam.policyEngine.engine.SetBucketPolicy("bucket", `{"Version":"2012-10-17","Statement":[
 		  {"Effect":"Deny","Principal":{"AWS":"`+denied+`"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*"}]}`))
@@ -118,7 +129,7 @@ func testPoliciesAreForTheSessionsOfWhomTheyName(t *testing.T, roleName string) 
 	}
 	require.NoError(t, iam.policyEngine.engine.DeleteBucketPolicy("bucket"))
 
-	for role, trusts := range map[string]map[string]bool{"arn:aws:iam:::role/trusts-role": isRole, "arn:aws:iam:::role/trusts-user": isUser} {
+	for role, trusts := range map[string]map[string]bool{"arn:aws:iam:::role/trusts-role": isRole, "arn:aws:iam:::role/trusts-session": isRole, "arn:aws:iam:::role/trusts-user": isUser} {
 		for name, caller := range callers {
 			code, _ := assume(caller, role)
 			assert.Equal(t, trusts[name], code == http.StatusOK, "%s assumes %s: %d", name, role, code)
@@ -135,9 +146,12 @@ func testPoliciesAreForTheSessionsOfWhomTheyName(t *testing.T, roleName string) 
 // Whose session it is comes from the session alone. An attribute that an identity
 // provider put into the token does not count.
 func TestSessionOwnersAreNotTakenFromTheToken(t *testing.T) {
-	stsService, config := setupTestSTSService(t)
+	manager := newTestSTSIntegrationManager(t)
+	require.NoError(t, manager.CreateRole(context.Background(), "", "testRole", &integration.RoleDefinition{}))
+	stsService := manager.GetSTSService()
+	config := stsService.Config
 	iam := NewIdentityAccessManagementWithStore(&S3ApiServerOption{}, nil, "memory")
-	iam.SetIAMIntegration(&S3IAMIntegration{stsService: stsService})
+	iam.SetIAMIntegration(NewS3IAMIntegration(manager, ""))
 	const session = "arn:aws:sts::assumed-role/testRole/alice"
 	token, err := sts.NewTokenGenerator(config.SigningKey, config.Issuer).GenerateJWTWithClaims(
 		sts.NewSTSSessionClaims("owners", config.Issuer, time.Now().Add(time.Hour)).

@@ -382,3 +382,14 @@ func TestListObjectsV2ResumeXMLUnsafePrefixWithSiblingDir(t *testing.T) {
 	assert.Equal(t, "x/a\x01b/0", got)
 	assert.True(t, result.IsTruncated)
 }
+
+func TestListObjectsOfABucketNameThatIsNotUTF8(t *testing.T) {
+	s3a := newListTokenTestServer(t, nil)
+	for version, list := range map[string]http.HandlerFunc{"V1": s3a.ListObjectsV1Handler, "V2": s3a.ListObjectsV2Handler} {
+		r := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/%FF", nil), map[string]string{"bucket": "\xff"})
+		w := httptest.NewRecorder()
+		list(w, r)
+		assert.Equal(t, http.StatusNotFound, w.Code, version)
+		assert.Contains(t, w.Body.String(), "<Code>NoSuchBucket</Code>", version)
+	}
+}

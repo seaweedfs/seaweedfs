@@ -14,9 +14,10 @@ import (
 )
 
 func Cropped(ext string, read io.ReadSeeker, x1, y1, x2, y2 int) (cropped io.ReadSeeker, err error) {
-	srcImage, _, err := image.Decode(read)
+	srcImage, err := decodeImage(read)
 	if err != nil {
 		glog.Error(err)
+		read.Seek(0, 0)
 		return read, err
 	}
 

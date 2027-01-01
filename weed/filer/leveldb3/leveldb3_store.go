@@ -18,7 +18,6 @@ import (
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/filter"
 	"github.com/syndtr/goleveldb/leveldb/opt"
-	"github.com/syndtr/goleveldb/leveldb/storage"
 	leveldb_util "github.com/syndtr/goleveldb/leveldb/util"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -54,7 +53,6 @@ type LevelDB3Store struct {
 	hasOldLinks func() bool
 
 	ReadOnly bool
-	emptyDB  *leveldb_handle.DB
 
 	// with another buckets_folder, files may be renamed between what are buckets here
 	linksInDefaultDB bool
@@ -159,7 +157,7 @@ func (store *LevelDB3Store) initialize(dir string) (err error) {
 func (store *LevelDB3Store) loadDB(name string) (*leveldb_handle.DB, error) {
 	opts := store.buildOptions(name)
 
-	dbFolder := fmt.Sprintf("%s/%s", store.dir, name)
+	dbFolder := store.dbFolder(name)
 	os.MkdirAll(dbFolder, 0755)
 	db, dbErr := leveldb_handle.OpenFile(dbFolder, opts)
 	if dbErr != nil {
@@ -173,7 +171,20 @@ func (store *LevelDB3Store) loadDB(name string) (*leveldb_handle.DB, error) {
 	return db, nil
 }
 
-func (store *LevelDB3Store) findDB(fullpath weed_util.FullPath, isForChildren bool) (*leveldb_handle.DB, string, weed_util.FullPath, error) {
+func (store *LevelDB3Store) dbFolder(name string) string {
+	return fmt.Sprintf("%s/%s", store.dir, name)
+}
+
+// isMissing has dbsLock held: swapDB moves the folders of a bucket.
+func (store *LevelDB3Store) isMissing(bucket string) bool {
+	_, err := os.Lstat(store.dbFolder(bucket))
+	return os.IsNotExist(err)
+}
+
+// findDB returns the db that has fullpath. The first write to a bucket makes its
+// db. Any name can be read or deleted from, so these make none for a bucket
+// without a folder and get one that stands for it.
+func (store *LevelDB3Store) findDB(fullpath weed_util.FullPath, isForChildren, isWrite bool) (*leveldb_handle.DB, string, weed_util.FullPath, error) {
 
 	store.dbsLock.RLock()
 
@@ -207,32 +218,19 @@ func (store *LevelDB3Store) findDB(fullpath weed_util.FullPath, isForChildren bo
 		return db, bucket, shortPath, nil
 	}
 
+	missing := !isWrite && store.isMissing(bucket)
 	store.dbsLock.RUnlock()
 
-	// A bucket with no db directory has no entries. Opening it read-only
-	// cannot create the directory, so serve its reads from an empty
-	// in-memory db; the store's write methods refuse mutations.
-	if store.ReadOnly && !weed_util.FolderExists(fmt.Sprintf("%s/%s", store.dir, bucket)) {
-		db, err := store.emptyBucketDB()
-		return db, bucket, shortPath, err
+	if missing {
+		return leveldb_handle.Missing(store.dbFolder(bucket)), bucket, shortPath, nil
+	}
+	if store.isDefaultFolder(bucket) {
+		return defaultDB, DEFAULT, fullpath, nil
 	}
 
-	db, err := store.createDB(bucket)
+	db, err := store.openDB(bucket, isWrite)
 
 	return db, bucket, shortPath, err
-}
-
-func (store *LevelDB3Store) emptyBucketDB() (*leveldb_handle.DB, error) {
-	store.dbsLock.Lock()
-	defer store.dbsLock.Unlock()
-	if store.emptyDB == nil {
-		db, err := leveldb_handle.Open(storage.NewMemStorage(), nil)
-		if err != nil {
-			return nil, err
-		}
-		store.emptyDB = db
-	}
-	return store.emptyDB, nil
 }
 
 // Dot-prefixed entries directly under /buckets (e.g. .system) are internal
@@ -244,7 +242,29 @@ func isBucketFolder(bucket string) bool {
 	return bucket != DEFAULT && !strings.HasPrefix(bucket, ".") && filepath.IsLocal(bucket) && !strings.ContainsAny(bucket, "/"+string(os.PathSeparator))
 }
 
-func (store *LevelDB3Store) createDB(bucket string) (*leveldb_handle.DB, error) {
+// isDefaultFolder tells whether the disk takes the name for the folder of the
+// default DB, as one that ignores case does with "_MAIN".
+func (store *LevelDB3Store) isDefaultFolder(name string) bool {
+	folder, err := os.Stat(filepath.Join(store.dir, name))
+	if err != nil {
+		return false
+	}
+	defaultFolder, err := os.Stat(filepath.Join(store.dir, DEFAULT))
+	return err == nil && os.SameFile(folder, defaultFolder)
+}
+
+// isBucket tells whether the entries below /buckets/<name> are in a DB of their own.
+func (store *LevelDB3Store) isBucket(name string) bool {
+	if !isBucketFolder(name) {
+		return false
+	}
+	store.dbsLock.RLock()
+	_, found := store.dbs[name]
+	store.dbsLock.RUnlock()
+	return found || !store.isDefaultFolder(name)
+}
+
+func (store *LevelDB3Store) openDB(bucket string, isWrite bool) (*leveldb_handle.DB, error) {
 
 	store.dbsLock.Lock()
 	defer store.dbsLock.Unlock()
@@ -254,7 +274,10 @@ func (store *LevelDB3Store) createDB(bucket string) (*leveldb_handle.DB, error) 
 		return db, nil
 	}
 
-	// create db
+	if !isWrite && store.isMissing(bucket) { // dropped meanwhile
+		return leveldb_handle.Missing(store.dbFolder(bucket)), nil
+	}
+
 	db, err := store.loadDB(bucket)
 	if err != nil {
 		return nil, err
@@ -323,7 +346,14 @@ func (store *LevelDB3Store) closeUnusedBucketsOver(limit int) {
 	}
 }
 
-func (store *LevelDB3Store) closeDB(bucket string) {
+// dropDB takes the folder of a bucket away while no other request can open it, as
+// that one would keep a db without files. Removing the files can take long.
+func (store *LevelDB3Store) dropDB(bucket string) {
+	if !isBucketFolder(bucket) { // just to make sure
+		return
+	}
+	dir, old := filepath.Join(store.dir, bucket), filepath.Join(store.dir, oldCopyPrefix+bucket)
+	defer os.RemoveAll(old)
 
 	store.dbsLock.Lock()
 	defer store.dbsLock.Unlock()
@@ -332,7 +362,9 @@ func (store *LevelDB3Store) closeDB(bucket string) {
 		db.Close()
 		delete(store.dbs, bucket)
 	}
-
+	if err := os.Rename(dir, old); err != nil {
+		os.RemoveAll(dir)
+	}
 }
 
 func (store *LevelDB3Store) InsertEntry(ctx context.Context, entry *filer.Entry) (err error) {
@@ -340,7 +372,7 @@ func (store *LevelDB3Store) InsertEntry(ctx context.Context, entry *filer.Entry)
 	if store.ReadOnly {
 		return fmt.Errorf("filer store leveldb3 is read-only")
 	}
-	db, _, shortPath, err := store.findDB(entry.FullPath, false)
+	db, _, shortPath, err := store.findDB(entry.FullPath, false, true)
 	if err != nil {
 		return fmt.Errorf("findDB %s : %v", entry.FullPath, err)
 	}
@@ -375,7 +407,7 @@ func (store *LevelDB3Store) UpdateEntry(ctx context.Context, entry *filer.Entry)
 
 func (store *LevelDB3Store) FindEntry(ctx context.Context, fullpath weed_util.FullPath) (entry *filer.Entry, err error) {
 
-	db, _, shortPath, err := store.findDB(fullpath, false)
+	db, _, shortPath, err := store.findDB(fullpath, false, false)
 	if err != nil {
 		return nil, fmt.Errorf("findDB %s : %v", fullpath, err)
 	}
@@ -410,7 +442,7 @@ func (store *LevelDB3Store) DeleteEntry(ctx context.Context, fullpath weed_util.
 	if store.ReadOnly {
 		return fmt.Errorf("filer store leveldb3 is read-only")
 	}
-	db, _, shortPath, err := store.findDB(fullpath, false)
+	db, _, shortPath, err := store.findDB(fullpath, false, false)
 	if err != nil {
 		return fmt.Errorf("findDB %s : %v", fullpath, err)
 	}
@@ -418,7 +450,11 @@ func (store *LevelDB3Store) DeleteEntry(ctx context.Context, fullpath weed_util.
 	dir, name := shortPath.DirAndName()
 	key := genKey(dir, name)
 
-	err = store.Write(ctx, db, [][]byte{key, leveldb_handle.ChangedDirKey(dir)}, [][]byte{nil, []byte(dir)})
+	keys, values := [][]byte{key, leveldb_handle.ChangedDirKey(dir)}, [][]byte{nil, []byte(dir)}
+	if db.IsMissing() {
+		keys, values = keys[:1], values[:1]
+	}
+	err = store.Write(ctx, db, keys, values)
 	if err != nil {
 		return fmt.Errorf("delete %s : %w", fullpath, err)
 	}
@@ -453,22 +489,21 @@ func (store *LevelDB3Store) DeleteFolderChildren(ctx context.Context, fullpath w
 	if store.ReadOnly {
 		return fmt.Errorf("filer store leveldb3 is read-only")
 	}
-	db, bucket, shortPath, err := store.findDB(fullpath, true)
+	db, bucket, shortPath, err := store.findDB(fullpath, true, false)
 	if err != nil {
 		return fmt.Errorf("findDB %s : %v", fullpath, err)
 	}
 
-	if bucket != DEFAULT && shortPath == "/" {
-		store.closeDB(bucket)
-		if bucket != "" { // just to make sure
-			os.RemoveAll(store.dir + "/" + bucket)
-		}
+	isBucketRoot := bucket != DEFAULT && shortPath == "/"
+	if isBucketRoot && !store.InTransaction(ctx) {
+		store.dropDB(bucket)
 		return nil
 	}
 
 	// The filer does not walk a folder in /buckets, because the store drops a
-	// bucket whole. This one is no bucket to the store.
-	if parent, _ := fullpath.DirAndName(); bucket == DEFAULT && parent == "/buckets" {
+	// bucket whole. This one is no bucket to the store, or the transaction still
+	// uses its DB.
+	if parent, _ := fullpath.DirAndName(); isBucketRoot || bucket == DEFAULT && parent == "/buckets" {
 		if err := store.deleteBelowSubfolders(ctx, fullpath); err != nil {
 			return err
 		}
@@ -508,7 +543,7 @@ func (store *LevelDB3Store) ListDirectoryEntries(ctx context.Context, dirPath we
 
 func (store *LevelDB3Store) ListDirectoryPrefixedEntries(ctx context.Context, dirPath weed_util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
 
-	db, _, shortPath, err := store.findDB(dirPath, true)
+	db, _, shortPath, err := store.findDB(dirPath, true, false)
 	if err != nil {
 		return lastFileName, fmt.Errorf("findDB %s : %v", dirPath, err)
 	}
@@ -598,8 +633,5 @@ func (store *LevelDB3Store) Shutdown() {
 	}
 	for _, db := range store.dbs {
 		db.Close()
-	}
-	if store.emptyDB != nil {
-		store.emptyDB.Close()
 	}
 }
