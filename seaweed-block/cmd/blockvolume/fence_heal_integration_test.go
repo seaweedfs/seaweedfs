@@ -155,7 +155,9 @@ func fencingRoundHeal(t *testing.T, rejoin bool, recoveryMode string) {
 		t.Fatal(err)
 	}
 	round := master.fencedTooFew(t, 60*time.Second, before)
-	master.waitLog(t, 30*time.Second, "heal: primary r1 did not answer ready")
+	poll(t, 30*time.Second, "the round did not ask r1", func() bool {
+		return bytes.Contains(master.logFrom(before), []byte("heal: primary r1 did not answer ready"))
+	})
 	r3.d.waitLog(t, 30*time.Second, "fencing round=")
 	healed := fmt.Sprintf("heal: continuing r1 at epoch %d", round)
 	if master.has(healed) || master.has("direct_reassign") {
@@ -256,6 +258,12 @@ func (d *daemon) logSize(t *testing.T) int64 {
 	return st.Size()
 }
 
+// logFrom is what the child logged after the first from bytes.
+func (d *daemon) logFrom(from int64) []byte {
+	data, _ := os.ReadFile(d.log)
+	return data[min(from, int64(len(data))):]
+}
+
 var tooFewFenced = regexp.MustCompile(`fencing round at (\d+): 1 fenced survivors, need 2`)
 
 // fencedTooFew waits for a fencing round that got one survivor of the two it
@@ -265,11 +273,7 @@ func (d *daemon) fencedTooFew(t *testing.T, timeout time.Duration, from int64) u
 	t.Helper()
 	var epoch uint64
 	poll(t, timeout, "no fencing round with one survivor", func() bool {
-		data, _ := os.ReadFile(d.log)
-		if int64(len(data)) < from {
-			return false
-		}
-		m := tooFewFenced.FindSubmatch(data[from:])
+		m := tooFewFenced.FindSubmatch(d.logFrom(from))
 		if m == nil {
 			return false
 		}
