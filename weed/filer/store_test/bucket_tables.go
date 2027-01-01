@@ -154,7 +154,9 @@ func TestBucketTables(t *testing.T, store filer.FilerStore, db *sql.DB) {
 			require.NoError(t, store.RollbackTransaction(txCtx))
 			wait(changed)
 			insert(ctx, "/buckets/known/c")
+			if name == "deletion" {
+				require.False(t, hasTable("dropped"))
+			}
 		})
 	}
-	require.False(t, hasTable("dropped"))
 }
