@@ -2817,8 +2817,8 @@ func (iam *IdentityAccessManagement) resyncIAMManagerPolicies() {
 // configuration. Wildcarded resources and global actions are preserved because
 // they may cover other buckets. Static (read-only) identities are not touched.
 //
-// Updates are applied per-identity via the credential store's UpdateUser path,
-// which rewrites only the affected user record. This avoids a full-config
+// Updates are applied per-identity via the credential store's ChangeUser path,
+// which changes only the actions of the affected user records. This avoids a
 // read-modify-write cycle that could clobber unrelated concurrent IAM edits.
 // Returns true if any identity was updated.
 func (iam *IdentityAccessManagement) PruneBucketFromConfiguration(ctx context.Context, bucket string) (bool, error) {
@@ -2829,6 +2829,7 @@ func (iam *IdentityAccessManagement) PruneBucketFromConfiguration(ctx context.Co
 	if err != nil {
 		return false, err
 	}
+	scoped := func(action string) bool { return actionScopedToBucket(action, bucket) }
 	changed := false
 	var firstErr error
 	for _, username := range usernames {
@@ -2845,23 +2846,13 @@ func (iam *IdentityAccessManagement) PruneBucketFromConfiguration(ctx context.Co
 			}
 			continue
 		}
-		if ident == nil || ident.IsStatic {
+		if ident == nil || ident.IsStatic || !slices.ContainsFunc(ident.Actions, scoped) {
 			continue
 		}
-		kept := ident.Actions[:0]
-		pruned := false
-		for _, a := range ident.Actions {
-			if actionScopedToBucket(a, bucket) {
-				pruned = true
-				continue
-			}
-			kept = append(kept, a)
-		}
-		if !pruned {
-			continue
-		}
-		ident.Actions = kept
-		if err := iam.credentialManager.UpdateUser(ctx, username, ident); err != nil {
+		if err := iam.credentialManager.ChangeUser(ctx, username, func(stored *iam_pb.Identity) error {
+			stored.Actions = slices.DeleteFunc(stored.Actions, scoped)
+			return nil
+		}); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}

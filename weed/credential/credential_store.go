@@ -8,6 +8,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 var (
@@ -149,6 +150,44 @@ func unkeptPolicyError(document policy_engine.PolicyDocument) error {
 		}
 	}
 	return nil
+}
+
+// RecordChanger is an optional interface for credential stores that several servers write.
+// change gets a user or a group as it is stored, and what it makes of it is saved only over
+// that: if another server has changed the record meanwhile, change runs again on the new one.
+type RecordChanger interface {
+	ChangeUser(ctx context.Context, username string, change func(identity *iam_pb.Identity) error) error
+	ChangeGroup(ctx context.Context, groupName string, change func(group *iam_pb.Group) error) error
+}
+
+func changeUser(ctx context.Context, store CredentialStore, username string, change func(identity *iam_pb.Identity) error) error {
+	if changer, ok := store.(RecordChanger); ok {
+		return changer.ChangeUser(ctx, username, change)
+	}
+	stored, err := store.GetUser(ctx, username)
+	if err != nil {
+		return err
+	}
+	identity := proto.Clone(stored).(*iam_pb.Identity)
+	if err := change(identity); err != nil {
+		return err
+	}
+	return store.UpdateUser(ctx, username, identity)
+}
+
+func changeGroup(ctx context.Context, store CredentialStore, groupName string, change func(group *iam_pb.Group) error) error {
+	if changer, ok := store.(RecordChanger); ok {
+		return changer.ChangeGroup(ctx, groupName, change)
+	}
+	stored, err := store.GetGroup(ctx, groupName)
+	if err != nil {
+		return err
+	}
+	group := proto.Clone(stored).(*iam_pb.Group)
+	if err := change(group); err != nil {
+		return err
+	}
+	return store.UpdateGroup(ctx, group)
 }
 
 // InlinePolicyStore is an optional interface for credential stores that support

@@ -59,6 +59,17 @@ func TestChangesOfAnotherServerAreKept(t *testing.T) {
 		}
 		return keys
 	}
+	membersOf := func(t *testing.T, store *FilerEtcStore) []string {
+		ops, err := store.GetGroup(ctx, "ops")
+		require.NoError(t, err)
+		return ops.Members
+	}
+	addMember := func(name string) func(group *iam_pb.Group) error {
+		return func(group *iam_pb.Group) error {
+			group.Members = append(group.Members, name)
+			return nil
+		}
+	}
 	attachedTo := func(t *testing.T, store *FilerEtcStore) []string {
 		names, err := store.ListAttachedUserPolicies(ctx, "alice")
 		require.NoError(t, err)
@@ -109,6 +120,10 @@ func TestChangesOfAnotherServerAreKept(t *testing.T) {
 			func(s *FilerEtcStore) error { return s.AttachUserPolicy(ctx, "alice", "write") },
 			func(s *FilerEtcStore) error { return s.DetachUserPolicy(ctx, "alice", "read") },
 			attachedTo, []string{"write"}},
+		{"members of a group",
+			func(s *FilerEtcStore) error { return s.ChangeGroup(ctx, "ops", addMember("bob")) },
+			func(s *FilerEtcStore) error { return s.ChangeGroup(ctx, "ops", addMember("carol")) },
+			membersOf, []string{"alice", "carol", "bob"}},
 		{"a detached policy",
 			func(s *FilerEtcStore) error { return s.DetachUserPolicy(ctx, "alice", "read") },
 			func(s *FilerEtcStore) error { return s.AttachUserPolicy(ctx, "alice", "write") },
@@ -125,6 +140,8 @@ func TestChangesOfAnotherServerAreKept(t *testing.T) {
 			require.NoError(t, store.PutPolicy(ctx, "read", read))
 			require.NoError(t, store.PutPolicy(ctx, "write", write))
 			require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "alice", PolicyNames: []string{"read"}, Credentials: []*iam_pb.Credential{{AccessKey: "old"}}}))
+
+			require.NoError(t, store.CreateGroup(ctx, &iam_pb.Group{Name: "ops", Members: []string{"alice"}}))
 
 			beforeWrite(server, func() { assert.NoError(t, tt.another(other)) })
 			require.NoError(t, tt.change(store))

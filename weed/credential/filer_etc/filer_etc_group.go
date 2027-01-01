@@ -185,3 +185,23 @@ func (store *FilerEtcStore) UpdateGroup(ctx context.Context, group *iam_pb.Group
 	}
 	return store.putRecord(ctx, IamGroupsDirectory, group.Name, group, nil, credential.ErrGroupNotFound)
 }
+
+// ChangeGroup implements credential.RecordChanger
+func (store *FilerEtcStore) ChangeGroup(ctx context.Context, groupName string, change func(group *iam_pb.Group) error) error {
+	if checkFileName(groupName) != nil {
+		return credential.ErrGroupNotFound
+	}
+	return store.updateInsideFiler(ctx, filer.IamConfigDirectory+"/"+IamGroupsDirectory, groupName+".json", func(content []byte) ([]byte, error) {
+		if len(content) == 0 {
+			return nil, credential.ErrGroupNotFound
+		}
+		group := &iam_pb.Group{}
+		if err := json.Unmarshal(content, group); err != nil {
+			return nil, err
+		}
+		if err := change(group); err != nil {
+			return nil, err
+		}
+		return json.MarshalIndent(group, "", "  ")
+	})
+}

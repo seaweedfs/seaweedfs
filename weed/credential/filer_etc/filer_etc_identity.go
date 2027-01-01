@@ -572,7 +572,7 @@ func (store *FilerEtcStore) GetUserByAccessKey(ctx context.Context, accessKey st
 }
 
 func (store *FilerEtcStore) CreateAccessKey(ctx context.Context, username string, cred *iam_pb.Credential) error {
-	return store.updateIdentity(ctx, username, func(identity *iam_pb.Identity) error {
+	return store.ChangeUser(ctx, username, func(identity *iam_pb.Identity) error {
 		for _, existing := range identity.Credentials {
 			if existing.AccessKey == cred.AccessKey {
 				return fmt.Errorf("access key %s already exists", cred.AccessKey)
@@ -588,7 +588,7 @@ func (store *FilerEtcStore) DeleteAccessKey(ctx context.Context, username string
 	if err := checkFileName(username); err != nil {
 		return err
 	}
-	return store.updateIdentity(ctx, username, func(identity *iam_pb.Identity) error {
+	return store.ChangeUser(ctx, username, func(identity *iam_pb.Identity) error {
 		for i, cred := range identity.Credentials {
 			if cred.AccessKey == accessKey {
 				identity.Credentials = append(identity.Credentials[:i], identity.Credentials[i+1:]...)
@@ -610,9 +610,8 @@ func checkFileName(name string) error {
 	return nil
 }
 
-// updateIdentity applies change to a user as it is stored now, and again if another server
-// changes the user before that is saved.
-func (store *FilerEtcStore) updateIdentity(ctx context.Context, username string, change func(identity *iam_pb.Identity) error) error {
+// ChangeUser implements credential.RecordChanger
+func (store *FilerEtcStore) ChangeUser(ctx context.Context, username string, change func(identity *iam_pb.Identity) error) error {
 	if checkFileName(username) != nil {
 		return credential.ErrUserNotFound
 	}
@@ -723,7 +722,7 @@ func listEntries(ctx context.Context, client filer_pb.SeaweedFilerClient, dir st
 
 // AttachUserPolicy attaches a managed policy to a user by policy name
 func (store *FilerEtcStore) AttachUserPolicy(ctx context.Context, username string, policyName string) error {
-	return store.updateIdentity(ctx, username, func(identity *iam_pb.Identity) error {
+	return store.ChangeUser(ctx, username, func(identity *iam_pb.Identity) error {
 		policy, err := store.GetPolicy(ctx, policyName)
 		if err != nil {
 			return err
@@ -741,7 +740,7 @@ func (store *FilerEtcStore) AttachUserPolicy(ctx context.Context, username strin
 
 // DetachUserPolicy detaches a managed policy from a user
 func (store *FilerEtcStore) DetachUserPolicy(ctx context.Context, username string, policyName string) error {
-	return store.updateIdentity(ctx, username, func(identity *iam_pb.Identity) error {
+	return store.ChangeUser(ctx, username, func(identity *iam_pb.Identity) error {
 		if !slices.Contains(identity.PolicyNames, policyName) {
 			return credential.ErrPolicyNotAttached
 		}
