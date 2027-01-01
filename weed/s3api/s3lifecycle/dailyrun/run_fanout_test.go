@@ -181,11 +181,18 @@ func TestRun_UnremovableObjectDoesNotHoldUpItsShard(t *testing.T) {
 	assert.Equal(t, evTime.UnixNano(), cursorOf(t, cfg, 0).TsNs, "the cursor waits before the event")
 	assert.Equal(t, 1, cfg.Stats.Summary().ShardsHalted)
 
+	// It counts as well if a later delete ends the replay.
+	client.failObject = keys[2]
+	cfg.FilerClient, cfg.Stats = &scriptedSubscribeClient{responses: responses}, &RunStats{}
+	require.Error(t, Run(context.Background(), cfg))
+	assert.Equal(t, 1, cfg.Stats.Summary().ShardsHalted)
+
 	// The next run tries again, and moves on.
-	client.outcomeByObject = nil
+	client = &recordingClient{}
+	cfg.Client = client
 	cfg.FilerClient = &scriptedSubscribeClient{responses: responses}
 	require.NoError(t, Run(context.Background(), cfg))
-	assert.Equal(t, append(keys, keys[1:]...), client.seenObjects())
+	assert.Equal(t, keys[1:], client.seenObjects())
 	assert.Equal(t, evTime.UnixNano()+2, cursorOf(t, cfg, 0).TsNs)
 }
 

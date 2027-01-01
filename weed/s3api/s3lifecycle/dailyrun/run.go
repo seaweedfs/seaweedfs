@@ -682,7 +682,7 @@ func runShard(ctx context.Context, cfg Config, snap *engine.Snapshot, runNow tim
 	// out of the drain so their matches don't pin the cursor.
 	replayView := snap.ReplayView(retentionWindow)
 	lastOK, halted, drainErr := drainShardEvents(ctx, cfg, runNow, shardID, replayView, startTsNs, events)
-	if halted && drainErr == nil {
+	if halted {
 		cfg.Stats.shardHalted()
 	}
 	// Fresh ctx: a wall-clock cap on the pass (the shell driver's
@@ -777,7 +777,7 @@ drain:
 	for {
 		select {
 		case <-ctx.Done():
-			return cursorAdvanceTo, true, ctx.Err()
+			return cursorAdvanceTo, halted, ctx.Err()
 		case ev, ok := <-events:
 			if !ok {
 				break drain
@@ -796,7 +796,7 @@ drain:
 			matches := router.Route(ctx, snap, ev, runNow, cfg.Lister)
 			eventSkipped, eventHalted, eventErr := processMatches(ctx, cfg, runNow, ev, matches)
 			if eventErr != nil {
-				return cursorAdvanceTo, true, eventErr
+				return cursorAdvanceTo, halted, eventErr
 			}
 			if eventHalted {
 				halted = true
