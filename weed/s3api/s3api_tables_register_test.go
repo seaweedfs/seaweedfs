@@ -87,6 +87,9 @@ func TestTableOverExistingFilesNeedsReadPermission(t *testing.T) {
 		"may read the files": {create + "," + statement("Allow", "s3:GetObject", "arn:aws:s3:::*/ns/files/*"), http.StatusOK, http.StatusOK},
 		"may read the metadata alone": {create + "," + statement("Allow", "s3:GetObject", "arn:aws:s3:::*/ns/files/metadata/*"),
 			http.StatusForbidden, http.StatusForbidden},
+		"may read the directory and the files by name": {create + "," + statement("Allow", "s3:GetObject", "arn:aws:s3:::*/ns/files/") + "," +
+			statement("Allow", "s3:GetObject", "arn:aws:s3:::*/ns/files/metadata/*") + "," + statement("Allow", "s3:GetObject", "arn:aws:s3:::*/ns/files/_versions/*"),
+			http.StatusForbidden, http.StatusForbidden},
 		"may read all but the metadata": {create + "," + statement("Allow", "s3:GetObject", "*") + "," + statement("Deny", "s3:GetObject", "arn:aws:s3:::*/ns/files/metadata/*"),
 			http.StatusOK, http.StatusForbidden},
 		"may write the files":     {create + "," + statement("Allow", "s3:PutObject", "*"), http.StatusForbidden, http.StatusForbidden},

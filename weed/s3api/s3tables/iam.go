@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"path"
 	"reflect"
 	"strings"
 
@@ -69,13 +70,14 @@ func WithObjectReader(r *http.Request, gateway any) *http.Request {
 // refuseUnreadableFiles answers a request whose record would take over the files
 // under root, unless its caller may read them over S3: whoever may load the
 // table gets them, and a permission to create tables says nothing about files
-// that are there already.
+// that are there already. A key that no policy can name stands for everything
+// under root, so a grant on some of the files is not enough.
 func (h *S3TablesHandler) refuseUnreadableFiles(w http.ResponseWriter, r *http.Request, bucketName, root, metadataLocation string) error {
 	mayRead, ok := r.Context().Value(objectReaderKey{}).(func(bucket, object string) bool)
 	if h.trusted || !ok && h.defaultAllow {
 		return nil
 	}
-	objects := []string{root + "/"}
+	objects := []string{path.Join(root, generateVersionToken())}
 	if file := warehouseDir(metadataLocation); file != "" && file != root {
 		objects = append(objects, file)
 	}
