@@ -769,7 +769,7 @@ func whyNotPurge(collection string, named, inUse, groupMissing bool, metaLogs, r
 	}
 	filerGroup, unread, unsure := unreadFilerGroup(collection, inUse, read, loggedGroups)
 	// Only a name kept for metadata logs cannot be a bucket of that group, too.
-	if _, onlyLogs := filer.MetaLogCollectionGroup(collection); unread && !onlyLogs {
+	if logGroup, isMetaLog := filer.MetaLogCollectionGroup(collection); unread && !(isMetaLog && logGroup == filerGroup) {
 		advice := "use collection.delete if it is gone"
 		if inUse || metaLogs[collection] {
 			advice = "start one to purge it, as a running filer uses the collection, too"
@@ -777,7 +777,7 @@ func whyNotPurge(collection string, named, inUse, groupMissing bool, metaLogs, r
 		return fmt.Sprintf("collection %s looks like a bucket of filer group %q, which has no filer running; %s", collection, filerGroup, advice)
 	}
 	if unsure && !named {
-		return fmt.Sprintf("collection %s is in use, but may also be a bucket of filer group %q, which has no filer running; if there is no such group, purge it with %s", collection, filerGroup, collectionFlag(collection))
+		return fmt.Sprintf("collection %s may also be a bucket of filer group %q, which has no filer running; if it is not, purge it with %s", collection, filerGroup, collectionFlag(collection))
 	}
 	if collection == "" && groupMissing && !named {
 		return fmt.Sprintf("its files outside of buckets may be those of a filer group that is not running; with all filers running, purge them with -collection=%s", CollectionDefault)
@@ -798,10 +798,24 @@ func collectionFlag(collection string) string {
 // read, so that what its files refer to is not known. It is unsure about one in
 // use by the groups that were read: a file of any group can be put into it, but
 // its name may as well just contain an underscore. That is taken for granted
-// only in a cluster without a sign of named groups.
+// only in a cluster without a sign of named groups. It is also unsure about one
+// that would be of a group with metadata logs if its bucket had an underscore:
+// S3 has no such bucket, but a folder written through a filer can be named so.
 func unreadFilerGroup(collection string, inUse bool, read, loggedGroups map[string]bool) (filerGroup string, unread, unsure bool) {
+	lastSplit := strings.LastIndexByte(collection, '_')
+	// "g__meta" has the metadata logs of g, and the bucket "meta" of "g_".
+	if _, isMetaLog := filer.MetaLogCollectionGroup(collection); isMetaLog && lastSplit > 0 {
+		if group := collection[:lastSplit]; loggedGroups[group] && !read[group] {
+			return group, true, false
+		}
+	}
 	filerGroup, missing := missingFilerGroup(collection, read)
 	if !missing {
+		for i := lastSplit; i > 0; i = strings.LastIndexByte(collection[:i], '_') {
+			if group := collection[:i]; loggedGroups[group] && !read[group] {
+				return group, false, true
+			}
+		}
 		return filerGroup, false, false
 	}
 	if !inUse || loggedGroups[filerGroup] {

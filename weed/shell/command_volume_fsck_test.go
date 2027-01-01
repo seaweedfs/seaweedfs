@@ -791,6 +791,16 @@ func TestUnreadFilerGroup(t *testing.T) {
 		{"photos", true, groups("west"), nil, false, true},
 		{"photos", true, groups(""), groups("west"), false, false},
 		{"", true, groups("west"), nil, false, false},
+		// a folder written through a filer of west can have an underscore
+		{"west_team_photos", false, groups("west_team"), groups("west", "west_team"), false, true},
+		{"west_team_photos", true, groups("west_team"), groups("west"), false, true},
+		{"west_team_photos", true, groups("west_team", "west"), groups("west"), false, false},
+		{"west_team_photos", false, groups("west"), groups("west_team"), true, false},
+		// west keeps its logs where "west_" has its bucket "meta"
+		{"west__meta", true, groups("west"), groups("west", "west_"), true, false},
+		{"west__meta", true, groups("west"), groups("west"), false, false},
+		{"west__meta", true, groups("west", "west_"), groups("west", "west_"), false, false},
+		{"west__meta", false, groups(""), groups("west", "west_"), true, false},
 	} {
 		_, unread, unsure := unreadFilerGroup(tc.collection, tc.inUse, tc.read, tc.logged)
 		if unread != tc.unread || unsure != tc.unsure {
@@ -819,6 +829,10 @@ func TestWhyNotPurge(t *testing.T) {
 		{collection: "west__meta", metaLogs: set("west__meta"), read: set(""), logged: set("west"), want: "-collection=west__meta"},
 		{collection: "west__meta", named: true, metaLogs: set("west__meta"), read: set(""), logged: set("west")},
 		{collection: "west_photos", named: true, read: set(""), logged: set("west"), want: "collection.delete"},
+		{collection: "west__meta", named: true, metaLogs: set("west__meta"), read: set("west"), logged: set("west", "west_"), want: `filer group "west_"`},
+		{collection: "west__meta", named: true, metaLogs: set("west__meta"), read: set(""), logged: set("west", "west_"), want: `filer group "west_"`},
+		{collection: "west_team_photos", read: set("west_team"), logged: set("west"), want: "-collection=west_team_photos"},
+		{collection: "west_team_photos", named: true, read: set("west_team"), logged: set("west")},
 		// The default group keeps its logs in the collection of a bucket of west.
 		{collection: "west_photos", named: true, metaLogs: set("west_photos"), read: set(""), logged: set("west"), want: "start one"},
 		{collection: "west_photos", named: true, inUse: true, metaLogs: set("west_photos"), read: set(""), logged: set("west"), want: "start one"},
