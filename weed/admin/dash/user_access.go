@@ -128,8 +128,8 @@ func (s *AdminServer) accessLeft(ctx context.Context, identity *iam_pb.Identity,
 		}
 		granted := parseUserAction(action)
 		add("permission "+action, func(target accessTarget) []string {
-			// What names the bucket or is asked for instead was chosen in this change.
-			if target.bucket == "" || granted.bucket == target.bucket || !granted.covers(target) {
+			// What is for the same buckets or a part of them was chosen in this change.
+			if granted.within(target) || !granted.covers(target) {
 				return nil
 			}
 			return []string{action}
@@ -161,7 +161,8 @@ func countsBesidePolicies(action string) bool {
 	return action == s3_constants.ACTION_ADMIN || parseUserAction(action).service != "s3"
 }
 
-// accessTarget is a bucket of a service, or all of them without a bucket.
+// accessTarget is a bucket of a service, those that a pattern names, or all of
+// them without a bucket.
 type accessTarget struct {
 	service, bucket string
 }
@@ -178,7 +179,7 @@ func (t accessTarget) label() string {
 type userAction struct {
 	service, resource string
 	everyService      bool
-	bucket            string // if it names just one
+	bucket            string // can be a pattern, and is empty for all of them
 }
 
 func parseUserAction(action string) userAction {
@@ -194,12 +195,29 @@ func parseUserAction(action string) userAction {
 	parsed.resource = resource
 	path := resource
 	if strings.HasPrefix(path, "arn:") {
-		_, path = splitResourceARN(path)
+		var service string
+		service, path = splitResourceARN(path)
+		path = trimResourceType(service, path)
 	}
-	if bucket, _, _ := strings.Cut(path, "/"); !strings.ContainsAny(bucket, "*?") {
+	if bucket, _, _ := strings.Cut(path, "/"); strings.Trim(bucket, "*") != "" {
 		parsed.bucket = bucket
 	}
 	return parsed
+}
+
+// within reports whether the action is for no bucket that the target does not have.
+func (a userAction) within(target accessTarget) bool {
+	if target.bucket == "" || a.bucket == "" {
+		return target.bucket == ""
+	}
+	// Only a wildcard of the target matches what a * of the action stands for:
+	// nothing, or more than a bucket name can hold.
+	for _, text := range []string{"", strings.Repeat("\x00", 64)} {
+		if !wildcard.MatchesWildcard(target.bucket, strings.ReplaceAll(a.bucket, "*", text)) {
+			return false
+		}
+	}
+	return true
 }
 
 func (a userAction) covers(target accessTarget) bool {
@@ -257,7 +275,16 @@ func splitResourceARN(resource string) (service, path string) {
 		}
 		return "", ""
 	}
-	return parts[2], strings.TrimPrefix(parts[5], "bucket/")
+	return parts[2], parts[5]
+}
+
+// trimResourceType leaves the path of a resource from its bucket on. An S3 ARN
+// starts with that, the others name the type first.
+func trimResourceType(service, path string) string {
+	if service == "s3tables" || service == "s3vectors" {
+		return strings.TrimPrefix(path, "bucket/")
+	}
+	return path
 }
 
 // resourceCovers reports whether the resource has anything of the target.
@@ -269,23 +296,41 @@ func resourceCovers(resource string, target accessTarget) bool {
 		if !wildcard.MatchesWildcard(service, target.service) {
 			return false
 		}
+		path = trimResourceType(target.service, path)
 	}
 	if path == "" || target.bucket == "" {
 		return path != ""
 	}
-	// The pattern is compared up to its first *, which matches all that is left.
-	name := target.bucket + "/"
-	for i := range len(name) {
-		switch {
-		case i == len(path):
-			return i == len(target.bucket)
-		case path[i] == '*':
-			return true
-		case path[i] != '?' && path[i] != name[i]:
-			return false
+	return patternsMeet(path, target.bucket) || patternsMeet(path, target.bucket+"/*")
+}
+
+// patternsMeet reports whether there is a text that both patterns match.
+func patternsMeet(a, b string) bool {
+	// met[j] is whether the first i bytes of a and the first j of b match the same text.
+	met := make([]bool, len(b)+1)
+	met[0] = true
+	for i := 0; ; i++ {
+		next := make([]bool, len(b)+1)
+		for j := range met {
+			if !met[j] {
+				continue
+			}
+			star := i < len(a) && a[i] == '*' || j < len(b) && b[j] == '*'
+			if star && j < len(b) {
+				met[j+1] = true
+			}
+			if star && i < len(a) {
+				next[j] = true
+			}
+			if i < len(a) && j < len(b) && (a[i] == b[j] || a[i] == '?' || b[j] == '?') {
+				next[j+1] = true
+			}
 		}
+		if i == len(a) {
+			return met[len(b)]
+		}
+		met = next
 	}
-	return true
 }
 
 // setAccessLeft runs once the change is stored, so its error is only told.
