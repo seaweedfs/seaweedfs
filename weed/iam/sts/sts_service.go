@@ -189,6 +189,8 @@ type STSConfig struct {
 
 	// MaxSessionLength is the maximum duration for any session
 	MaxSessionLength FlexibleDuration `json:"maxSessionLength"`
+	// maxSessionLengthUnset is set if MaxSessionLength is only the default.
+	maxSessionLengthUnset bool
 
 	// Issuer is the STS issuer identifier
 	Issuer string `json:"issuer"`
@@ -368,6 +370,9 @@ type SessionInfo struct {
 	// ExpiresAt is when the session expires
 	ExpiresAt time.Time `json:"expiresAt"`
 
+	// KeyExpiresAt is the end of the access key that the session goes back to, or zero
+	KeyExpiresAt time.Time `json:"keyExpiresAt,omitzero"`
+
 	// Credentials are the temporary credentials for this session
 	Credentials *Credentials `json:"credentials"`
 
@@ -395,6 +400,11 @@ type SessionInfo struct {
 	// BoundResource is what the session was issued for, when the minting
 	// service recorded it (AssumeRoleForPrincipal).
 	BoundResource string `json:"boundResource,omitempty"`
+
+	// BoundIdentity and BoundCertificate are the identity of a request without a key
+	// that the session was issued for, and the entry its client certificate matched.
+	BoundIdentity    string `json:"boundIdentity,omitempty"`
+	BoundCertificate string `json:"boundCertificate,omitempty"`
 }
 
 // IsClaimBased reports whether the session comes from claim-based policy mode. A session
@@ -448,11 +458,18 @@ func (c *STSConfig) ApplyDefaults() {
 
 	if c.MaxSessionLength.Duration <= 0 {
 		c.MaxSessionLength.Duration = time.Duration(DefaultMaxSessionLength) * time.Second
+		c.maxSessionLengthUnset = true
 	}
 
 	if c.Issuer == "" {
 		c.Issuer = DefaultIssuer
 	}
+}
+
+// ConfiguredMaxSessionLength returns MaxSessionLength, and false if the configuration
+// has none. The default is for the AssumeRole actions, where AWS has the same.
+func (c *STSConfig) ConfiguredMaxSessionLength() (time.Duration, bool) {
+	return c.MaxSessionLength.Duration, c.MaxSessionLength.Duration > 0 && !c.maxSessionLengthUnset
 }
 
 // validateConfig validates the STS configuration
@@ -1034,6 +1051,10 @@ type AssumeRoleForPrincipalRequest struct {
 	// to the service, which checks it when the session is used.
 	BoundResource string
 
+	// BoundIdentity binds the session to the identity of a request without a key, and
+	// BoundCertificate to the entry that its client certificate matched.
+	BoundIdentity, BoundCertificate string
+
 	// NotAfter, when set, is the latest the session may expire, such as when
 	// the caller's own credential does.
 	NotAfter time.Time
@@ -1084,8 +1105,10 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 		request.DurationSeconds, request.NotAfter, request.ProviderName, request.Principal,
 		func(c *STSSessionClaims) {
 			c.WithSourceAccessKeyId(request.SourceAccessKeyId)
+			c.WithKeyExpiration(request.NotAfter)
 			c.WithBoundAccessKey(request.BoundAccessKeyId, request.BoundAccessKeyFingerprint)
 			c.WithBoundResource(request.BoundResource)
+			c.WithBoundIdentity(request.BoundIdentity, request.BoundCertificate)
 			if request.UserName != "" {
 				c.WithUser(request.UserName, request.ParentUser)
 			}

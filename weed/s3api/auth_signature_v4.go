@@ -574,12 +574,24 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	// deactivating the key, or deleting or disabling its identity, ends the
 	// session at its next request instead of at its expiry. Sessions minted
 	// before the binding existed carry only the audit field and stay unbound.
+	// What a policy denies that identity is denied to the session, too.
+	var vendedTo *Identity
 	if sessionInfo.IdentityProvider == icebergVendedCredentialsProvider && sessionInfo.BoundAccessKeyId != "" {
 		if errCode := iam.sessionKeyLive(sessionInfo.ExternalUserId, sessionInfo.BoundAccessKeyId, sessionInfo.BoundAccessKeyFingerprint); errCode != s3err.ErrNone {
 			glog.V(2).Infof("vended STS session %s: identity %q or the access key it was vended for is gone, disabled or inactive",
 				sessionInfo.SessionId, sessionInfo.ExternalUserId)
 			return nil, nil, errCode
 		}
+		if vendedTo = iam.lookupByIdentityName(sessionInfo.ExternalUserId); vendedTo == nil {
+			return nil, nil, s3err.ErrInvalidAccessKeyID
+		}
+	}
+
+	// One that was vended for a client certificate or an anonymous request ends with
+	// that identity in the same way.
+	if sessionInfo.BoundIdentity != "" && !iam.unsignedIdentityLive(sessionInfo.BoundIdentity, sessionInfo.BoundCertificate) {
+		glog.V(2).Infof("vended STS session %s: identity %q or its certificate entry is gone or disabled", sessionInfo.SessionId, sessionInfo.BoundIdentity)
+		return nil, nil, s3err.ErrInvalidAccessKeyID
 	}
 
 	// It is bound to the table or view it was vended for as well, whose location
@@ -721,6 +733,7 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 		Claims:       claims,      // Populate Claims for policy variable substitution
 		sessionUser:  sessionUser,
 		sessionKey:   sessionInfo.BoundAccessKeyId,
+		vendedTo:     vendedTo,
 	}
 	// ParentUser is set only for OIDC-federated sessions (see
 	// AssumeRoleWithWebIdentity), so it gates the audit identity claim: without
@@ -907,7 +920,8 @@ func extractV4AuthInfoFromQuery(r *http.Request) (*v4AuthInfo, s3err.ErrorCode) 
 	// Parse date
 	dateStr := query.Get("X-Amz-Date")
 	t, err := time.Parse(iso8601Format, dateStr)
-	if err != nil {
+	// Parse also takes a fraction of a second, of any length.
+	if err != nil || len(dateStr) != len(iso8601Format) {
 		return nil, s3err.ErrMalformedDate
 	}
 

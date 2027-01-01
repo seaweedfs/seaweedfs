@@ -175,6 +175,7 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 		signingKey, _ := s3a.iam.stsSigningKeys()
 		request.BoundAccessKeyFingerprint = s3_constants.StoredCredentialFingerprint(signingKey, storedKey, storedSecret)
 	}
+	request.BoundIdentity, request.BoundCertificate = s3_constants.UnsignedIdentityFromContext(ctx)
 	duration, shortened := s3a.icebergVendDuration(stsService, requestedSeconds)
 	if duration > 0 {
 		request.DurationSeconds = &duration
@@ -190,7 +191,14 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 	// The vended session must not outlive the caller's own credential. When
 	// too little of it remains for the shortest session this vend may get,
 	// vend nothing: the client keeps using its own credentials until they expire.
-	if expiresAt := s3_constants.CredentialExpirationFromContext(ctx); expiresAt > 0 {
+	expiresAt := s3_constants.CredentialExpirationFromContext(ctx)
+	if expiresAt == 0 && request.BoundAccessKeyId != "" {
+		// A catalog token or an API key does not tell when the key behind it ends.
+		if _, key, found := s3a.iam.lookupByAccessKey(request.BoundAccessKeyId); found {
+			expiresAt = key.Expiration
+		}
+	}
+	if expiresAt > 0 {
 		request.NotAfter = time.Unix(expiresAt, 0)
 		if time.Until(request.NotAfter) < time.Duration(floor)*time.Second {
 			return nil, nil

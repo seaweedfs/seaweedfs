@@ -283,6 +283,8 @@ type responseWriter struct {
 	statusCode int
 }
 
+func (w *responseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *responseWriter) WriteHeader(code int) {
 	w.statusCode = code
 	w.ResponseWriter.WriteHeader(code)
@@ -296,6 +298,7 @@ func (s *Server) authEnabled() bool {
 
 func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		handler := s3tables.AbortWhenIdentityGone(s.authenticator, handler)
 		r = r.WithContext(s3tables.WithCaller(r.Context(), r))
 		if r.Body != nil {
 			r.Body = http.MaxBytesReader(w, r.Body, s3tables.MaxRequestBodySize)

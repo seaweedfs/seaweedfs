@@ -11,8 +11,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// maxChangeAttempts bounds how often ChangeUserOfFiler and ChangeGroupOfFiler start over. Each time
-// somebody else has changed the user or group.
+// maxChangeAttempts bounds how often ChangeUserOfFiler, ChangeUserActions and ChangeGroupOfFiler
+// start over. Each time somebody else has changed the user, its policies or the group.
 const maxChangeAttempts = 30
 
 // ChangeUserOfFiler is ChangeUser through the IAM service of a filer. If somebody else changes the

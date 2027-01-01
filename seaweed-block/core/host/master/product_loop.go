@@ -1583,7 +1583,7 @@ func (h *Host) freshCurrentSlot(volumeID, replicaID string) (authority.ReplicaCa
 	if h.obs == nil {
 		return authority.ReplicaCandidate{}, false
 	}
-	return h.obs.Store().Snapshot().FreshSlotCandidate(volumeID, replicaID)
+	return h.obs.Store().FreshSlotCandidate(volumeID, replicaID)
 }
 
 // inCreationPhase is the one decision of the creation phase, which every

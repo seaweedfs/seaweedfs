@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 // sharedStore is a store that another server changes as soon as a request has loaded it.
@@ -246,6 +248,106 @@ func TestActionsOfInlinePoliciesChangedByTwoServers(t *testing.T) {
 			alice, err := cm.GetUser(ctx, "alice")
 			require.NoError(t, err)
 			assert.ElementsMatch(t, tt.want, alice.Actions)
+		})
+	}
+}
+
+// comparingStore saves a user only if it is still as it was read, as the filer and the Postgres
+// stores do. afterRead runs once, between the two.
+type comparingStore struct {
+	*memory.MemoryStore
+	beforeDelete, afterRead, afterPolicyRead func()
+}
+
+func runOnce(change *func()) {
+	if run := *change; run != nil {
+		*change = nil
+		run()
+	}
+}
+
+func (s *comparingStore) ChangeUser(ctx context.Context, username string, change func(identity *iam_pb.Identity) error) error {
+	for {
+		read, err := s.GetUser(ctx, username)
+		if err != nil {
+			return err
+		}
+		changed := proto.Clone(read).(*iam_pb.Identity)
+		if err := change(changed); err != nil {
+			return err
+		}
+		runOnce(&s.afterRead)
+		if stored, err := s.GetUser(ctx, username); err != nil {
+			return err
+		} else if proto.Equal(stored, read) {
+			return s.UpdateUser(ctx, username, changed)
+		}
+	}
+}
+
+func (s *comparingStore) ChangeGroup(ctx context.Context, groupName string, change func(group *iam_pb.Group) error) error {
+	return errors.New("not used")
+}
+
+func (s *comparingStore) GetUserInlinePolicy(ctx context.Context, userName, policyName string) (*policy_engine.PolicyDocument, error) {
+	defer runOnce(&s.afterPolicyRead)
+	return s.MemoryStore.GetUserInlinePolicy(ctx, userName, policyName)
+}
+
+func (s *comparingStore) DeleteUserInlinePolicy(ctx context.Context, userName, policyName string) error {
+	runOnce(&s.beforeDelete)
+	return s.MemoryStore.DeleteUserInlinePolicy(ctx, userName, policyName)
+}
+
+// One server stores an inline policy while another one deletes it. The user does not keep the
+// actions of a policy that is gone.
+func TestActionsOfAnInlinePolicyStoredAndDeletedByTwoServers(t *testing.T) {
+	ctx := context.Background()
+	put := url.Values{"Action": {"PutUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"},
+		"PolicyDocument": {`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::*"}]}`}}
+	remove := url.Values{"Action": {"DeleteUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"}}
+
+	for name, run := range map[string]func(store *comparingStore, execute func(values url.Values)){
+		"deleted before the user is read": func(store *comparingStore, execute func(values url.Values)) {
+			store.afterPolicyRead = func() { execute(remove) }
+			execute(put)
+		},
+		"deleted before the user is saved": func(store *comparingStore, execute func(values url.Values)) {
+			execute(put)
+			read, deleted, saved := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			store.beforeDelete = func() {
+				store.afterRead = func() {
+					close(read)
+					<-deleted
+				}
+				go func() {
+					defer close(saved)
+					execute(put)
+				}()
+				<-read
+			}
+			execute(remove)
+			close(deleted)
+			<-saved
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &comparingStore{MemoryStore: &memory.MemoryStore{}}
+			require.NoError(t, store.Initialize(nil, ""))
+			cm := &credential.CredentialManager{Store: store}
+			require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+
+			run(store, func(values url.Values) {
+				server := &EmbeddedIamApi{credentialManager: cm, reloadConfigurationFunc: func() error { return nil }}
+				_, iamErr := server.ExecuteAction(ctx, values, false, "")
+				assert.Nil(t, iamErr)
+			})
+			names, err := cm.ListUserInlinePolicies(ctx, "alice")
+			require.NoError(t, err)
+			require.Empty(t, names)
+			alice, err := cm.GetUser(ctx, "alice")
+			require.NoError(t, err)
+			assert.Empty(t, alice.Actions)
 		})
 	}
 }
