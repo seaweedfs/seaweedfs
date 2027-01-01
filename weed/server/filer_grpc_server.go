@@ -376,7 +376,9 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		req.SkipCheckParentDirectory = false
 	}
 	if waited {
-		if err := fs.checkBucketStillThere(ctx, fullpath); err != nil {
+		if err := fs.checkBucketStillThere(ctx, fullpath); err != nil && !errors.Is(err, errBucketDeleted) {
+			return &filer_pb.CreateEntryResponse{}, err
+		} else if err != nil {
 			return &filer_pb.CreateEntryResponse{Error: err.Error()}, nil
 		}
 	}
@@ -864,9 +866,9 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	// Outcomes are replayed rather than re-run: a mutation error may follow a
 	// partial apply, and a retry that re-runs could write the stale mutation
 	// over whatever superseded it, while replaying the recorded failure at
-	// least matches what the first attempt reported. The one exception is the
-	// condition lookup below: it fails before any mutation runs, so the retry
-	// must re-evaluate rather than replay an empty outcome.
+	// least matches what the first attempt reported. The exceptions are the
+	// lookups below: they fail before any mutation runs, so the retry must
+	// re-evaluate rather than replay an empty outcome.
 	record := true
 	defer func() {
 		if record {
@@ -874,7 +876,10 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		}
 	}()
 	if waited && written != "" {
-		if err := fs.checkBucketStillThere(ctx, written); err != nil {
+		if err := fs.checkBucketStillThere(ctx, written); err != nil && !errors.Is(err, errBucketDeleted) {
+			record = false // as the condition lookup below
+			return nil, err
+		} else if err != nil {
 			resp.Error = err.Error()
 			return resp, nil
 		}

@@ -113,7 +113,8 @@ func TestRefuseObjectLockedRenameTarget(t *testing.T) {
 func putVersion(server *FilerServer, key util.FullPath) error {
 	dir := key + s3_constants.VersionsFolder
 	resp, err := server.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
-		LockKey: string(key),
+		LockKey:   string(key),
+		RequestId: "put " + string(key),
 		Mutations: []*filer_pb.ObjectMutation{{
 			Type:      filer_pb.ObjectMutation_PUT,
 			Directory: string(dir),
@@ -231,5 +232,32 @@ func TestWriteThatWaitedForTheDeleteOfItsBucketFails(t *testing.T) {
 				t.Errorf("the write was answered with %v, want 404", refusal)
 			}
 		})
+	}
+}
+
+// A store that cannot tell whether the bucket is there decides nothing: the
+// same request sent again runs, and does not get the recorded failure.
+func TestTransactionRunsAgainAfterAFailedLookupOfItsBucket(t *testing.T) {
+	const bucket = "/test-buckets/b"
+	store := newRenameTestStore()
+	store.entries["/test-buckets"] = newDirectoryEntry("/test-buckets", 100)
+	store.entries[bucket] = newDirectoryEntry(bucket, 101)
+	server := newRaceTestServer(t, store)
+
+	unlock, _ := filer.LockEntryPaths(server.entryLockTable, "test", bucket)
+	var put racingCall
+	put.start(t, func() error { return putVersion(server, bucket+"/k") })
+	store.findErr = errors.New("store unavailable")
+	unlock()
+	put.wait(t)
+	if put.err == nil {
+		t.Fatal("the write was answered as stored")
+	}
+	store.findErr = nil
+	if err := putVersion(server, bucket+"/k"); err != nil {
+		t.Fatalf("sent again: %v", err)
+	}
+	if !raceTestHas(store, bucket+"/k.versions/v_1") {
+		t.Fatal("the version is not stored")
 	}
 }
