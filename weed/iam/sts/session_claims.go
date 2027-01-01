@@ -95,6 +95,9 @@ type STSSessionClaims struct {
 	IdentityProvider string `json:"idp"`      // identity_provider
 	ExternalUserId   string `json:"ext_uid"`  // external_user_id
 	ProviderIssuer   string `json:"prov_iss"` // provider_issuer
+	// FromLDAP is set for a user of an LDAP provider. The name of a provider does not
+	// tell its kind.
+	FromLDAP bool `json:"ldap,omitempty"`
 
 	// Request context (optional, for policy evaluation)
 	RequestContext map[string]interface{} `json:"req_ctx,omitempty"`
@@ -187,6 +190,7 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 		IdentityProvider: c.IdentityProvider,
 		ExternalUserId:   c.ExternalUserId,
 		ProviderIssuer:   c.ProviderIssuer,
+		FromLDAP:         c.FromLDAP,
 		RequestContext:   c.RequestContext,
 		IssuedContext:    c.issuedContext,
 		ParentUser:       c.ParentUser,
@@ -284,6 +288,7 @@ func (c *STSSessionClaims) WithOriginOf(session *SessionInfo) *STSSessionClaims 
 	if session.RoleId != "" {
 		c.RoleId = session.RoleId
 	}
+	c.FromLDAP = session.FromLDAP
 	return c.WithIdentityProvider(session.IdentityProvider, session.ExternalUserId, session.ProviderIssuer).
 		WithParentUser(session.ParentUser).
 		WithRequestContext(maps.Clone(session.IssuedContext)).

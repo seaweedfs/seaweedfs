@@ -163,6 +163,9 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 		}
 		claims[s3_constants.SessionOwnersClaim] = owners
 		claims["iss"] = identity.Issuer
+		if s3iam.stsService.IsLocalUser(identity.UserID) {
+			delete(claims, "aws:username")
+		}
 
 		if issuers := s3iam.trustedOIDCIssuers(ctx); len(issuers) > 0 {
 			claims["seaweed:oidc-issuers"] = strings.Join(issuers, " ")
