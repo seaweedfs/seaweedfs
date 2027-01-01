@@ -1289,7 +1289,7 @@ func (s3a *S3ApiServer) canUseMetadataOnlySelfCopy(entry *filer_pb.Entry, r *htt
 	srcPath := fmt.Sprintf("%s/%s", s3a.bucketDir(bucket), s3_constants.NormalizeObjectKey(object))
 	state := DetectEncryptionStateWithEntry(entry, r, srcPath, srcPath)
 	s3a.applyCopyBucketDefaultEncryption(state, bucket)
-	strategy, err := DetermineUnifiedCopyStrategy(state, entry.Extended, r)
+	strategy, err := determineEntryCopyStrategy(state, entry, r)
 	return err == nil && strategy == CopyStrategyDirect
 }
 
