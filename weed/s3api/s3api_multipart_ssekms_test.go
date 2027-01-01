@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -55,7 +57,7 @@ func TestBuildMultipartSSEKMSReader_RejectsBadIVBeforeAnyFetch(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fetchCalled := false
-			fetch := func(c *filer_pb.FileChunk) (io.ReadCloser, error) {
+			fetch := func(c *filer.ChunkView) (io.ReadCloser, error) {
 				fetchCalled = true
 				return io.NopCloser(bytes.NewReader([]byte("ignored"))), nil
 			}
@@ -70,7 +72,7 @@ func TestBuildMultipartSSEKMSReader_RejectsBadIVBeforeAnyFetch(t *testing.T) {
 				},
 			}
 
-			_, err := buildMultipartSSEKMSReader(chunks, nil, fetch)
+			_, err := buildMultipartSSEKMSReader(context.Background(), chunks, 0, int64(filer.TotalSize(chunks)), nil, fetch)
 			if err == nil {
 				t.Fatal("expected error for invalid SSE-KMS IV, got nil")
 			}
@@ -92,8 +94,8 @@ func TestBuildMultipartSSEKMSReader_RejectsBadIVBeforeAnyFetch(t *testing.T) {
 // by TestBuildMultipartSSES3Reader_RejectsBadChunkBeforeAnyFetch.
 func TestBuildMultipartSSEKMSReader_RejectsMissingMetadataBeforeAnyFetch(t *testing.T) {
 	fetched := map[string]int{}
-	fetch := func(c *filer_pb.FileChunk) (io.ReadCloser, error) {
-		fetched[c.GetFileIdString()]++
+	fetch := func(c *filer.ChunkView) (io.ReadCloser, error) {
+		fetched[c.FileId]++
 		return io.NopCloser(bytes.NewReader([]byte("ignored"))), nil
 	}
 
@@ -131,7 +133,7 @@ func TestBuildMultipartSSEKMSReader_RejectsMissingMetadataBeforeAnyFetch(t *test
 		},
 	}
 
-	_, err = buildMultipartSSEKMSReader(chunks, nil, fetch)
+	_, err = buildMultipartSSEKMSReader(context.Background(), chunks, 0, int64(filer.TotalSize(chunks)), nil, fetch)
 	if err == nil {
 		t.Fatal("expected error from missing chunk metadata, got nil")
 	}
@@ -149,7 +151,7 @@ func TestBuildMultipartSSEKMSReader_RejectsMissingMetadataBeforeAnyFetch(t *test
 // fetch fires.
 func TestBuildMultipartSSEKMSReader_RejectsUnparseableMetadataBeforeAnyFetch(t *testing.T) {
 	fetchCalled := false
-	fetch := func(c *filer_pb.FileChunk) (io.ReadCloser, error) {
+	fetch := func(c *filer.ChunkView) (io.ReadCloser, error) {
 		fetchCalled = true
 		return io.NopCloser(bytes.NewReader([]byte("ignored"))), nil
 	}
@@ -164,7 +166,7 @@ func TestBuildMultipartSSEKMSReader_RejectsUnparseableMetadataBeforeAnyFetch(t *
 		},
 	}
 
-	_, err := buildMultipartSSEKMSReader(chunks, nil, fetch)
+	_, err := buildMultipartSSEKMSReader(context.Background(), chunks, 0, int64(filer.TotalSize(chunks)), nil, fetch)
 	if err == nil {
 		t.Fatal("expected error from unparseable SSE-KMS metadata, got nil")
 	}
@@ -215,12 +217,12 @@ func TestBuildMultipartSSEKMSReader_SortsByOffset(t *testing.T) {
 	}
 
 	fetchCalled := false
-	fetch := func(c *filer_pb.FileChunk) (io.ReadCloser, error) {
+	fetch := func(c *filer.ChunkView) (io.ReadCloser, error) {
 		fetchCalled = true
 		return nil, fmt.Errorf("fetch must not be called: ordering is checked via prepared chunks")
 	}
 
-	reader, err := buildMultipartSSEKMSReader(chunks, nil, fetch)
+	reader, err := buildMultipartSSEKMSReader(context.Background(), chunks, 0, int64(filer.TotalSize(chunks)), nil, fetch)
 	if err != nil {
 		t.Fatalf("buildMultipartSSEKMSReader: %v", err)
 	}

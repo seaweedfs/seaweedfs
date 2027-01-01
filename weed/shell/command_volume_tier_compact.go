@@ -302,6 +302,17 @@ func doVolumeTierCompact(commandEnv *CommandEnv, writer io.Writer, topoInfo *mas
 		return nil
 	}
 
+	// A replica whose server is away still reads the old object, which goes below.
+	// A server can list the volume on two disks, which is one replica.
+	listed := make(map[pb.ServerAddress]bool)
+	for _, loc := range locations {
+		listed[loc.ServerAddress()] = true
+	}
+	if _, _, copies := collectVolumeTierDownloadLocations(topoInfo, rv.vid, rv.collection); len(listed) < copies {
+		return fmt.Errorf("only %d of %d replicas of volume %d are listed, rerun volume.tier.compact when they all are",
+			len(listed), copies, rv.vid)
+	}
+
 	fmt.Fprintf(writer, "volume %d garbage ratio %.4f, starting compaction...\n", rv.vid, garbageRatio)
 
 	// step 2: freeze every replica. The mark is persisted because the download

@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -293,6 +294,8 @@ func renameErrno(err error) int32 {
 		return int32(syscall.ENOTEMPTY)
 	case strings.Contains(msg, "not directory"):
 		return int32(syscall.ENOTDIR)
+	case strings.Contains(msg, constants.ErrMsgOperationNotPermitted):
+		return int32(syscall.EPERM)
 	default:
 		return int32(syscall.EIO)
 	}

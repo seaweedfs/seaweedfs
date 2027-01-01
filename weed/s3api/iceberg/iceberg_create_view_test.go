@@ -335,7 +335,7 @@ func (f *metadataWriteFiler) WithFilerClient(_ bool, fn func(client filer_pb.Sea
 }
 
 func (f *metadataWriteFiler) CreateEntry(ctx context.Context, in *filer_pb.CreateEntryRequest, opts ...grpc.CallOption) (*filer_pb.CreateEntryResponse, error) {
-	if !in.Entry.IsDirectory {
+	if strings.HasSuffix(in.Entry.Name, ".metadata.json") {
 		if err := f.onMetadataWrite(); err != nil {
 			return nil, err
 		}

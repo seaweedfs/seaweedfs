@@ -133,25 +133,18 @@ func (dr *DefaultRetention) UnmarshalXML(d *xml.Decoder, start xml.StartElement)
 }
 
 // parseXML is a generic helper function to parse XML from an HTTP request body.
-// It uses xml.Decoder for streaming XML parsing, which is more memory-efficient
-// and avoids loading the entire request body into memory.
 //
 // The function assumes:
 // - The request body is not nil (returns error if it is)
 // - The request body will be closed after parsing (deferred close)
 // - The XML content matches the structure of the provided result type T
-//
-// This approach is optimized for small XML payloads typical in S3 API requests
-// (retention configurations, legal hold settings, etc.) where the overhead of
-// streaming parsing is acceptable for the memory efficiency benefits.
 func parseXML[T any](request *http.Request, result *T) error {
 	if request.Body == nil {
 		return fmt.Errorf("error parsing XML: empty request body")
 	}
 	defer request.Body.Close()
 
-	decoder := xml.NewDecoder(request.Body)
-	if err := decoder.Decode(result); err != nil {
+	if err := readXMLBody(request, putBucketMiscConfigMaxBodyBytes, result); err != nil {
 		return fmt.Errorf("error parsing XML: %w", err)
 	}
 

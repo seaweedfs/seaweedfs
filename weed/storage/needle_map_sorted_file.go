@@ -167,7 +167,7 @@ func (m *SortedFileNeedleMap) appendToIndexFile(key NeedleId, offset Offset, siz
 
 	m.indexFileAccessLock.Lock()
 	defer m.indexFileAccessLock.Unlock()
-	written, err := f.file.WriteAt(bytes, m.indexFileOffset)
+	written, err := writeIndexRow(f.file, bytes, m.indexFileOffset)
 	if err == nil {
 		m.indexFileOffset += int64(written)
 		m.indexNeedsSync = true

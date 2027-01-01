@@ -43,7 +43,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 		Requirements json.RawMessage   `json:"requirements"`
 		Updates      []json.RawMessage `json:"updates"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+	if err := decodeBody(w, r, &raw); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+err.Error())
 		return
 	}
@@ -62,13 +62,16 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if len(raw.Updates) > 0 {
-		var err error
-		req.Updates, statisticsUpdates, err = parseCommitUpdates(raw.Updates)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid updates: "+err.Error())
-			return
+	// Called once the caller is known to be allowed to commit.
+	parseUpdates := func() *icebergRequestError {
+		if len(raw.Updates) == 0 || len(req.Updates)+len(statisticsUpdates) > 0 {
+			return nil
 		}
+		var err error
+		if req.Updates, statisticsUpdates, err = parseCommitUpdates(raw.Updates); err != nil {
+			return &icebergRequestError{http.StatusBadRequest, "BadRequestException", "Invalid updates: " + err.Error()}
+		}
+		return nil
 	}
 	// Manifest repair runs once, as soon as the table location is known; on
 	// commit retries the updates already reference the repaired files. Repair
@@ -200,6 +203,10 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 					writeManagerError(w, authErr)
 					return
 				}
+				if reqErr := parseUpdates(); reqErr != nil {
+					writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+					return
+				}
 
 				for _, requirement := range req.Requirements {
 					validateAgainst := table.Metadata(nil)
@@ -269,6 +276,10 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if reqErr := refuseCatalogOnlyCommit(getResp, tableName); reqErr != nil {
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+			return
+		}
+		if reqErr := parseUpdates(); reqErr != nil {
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
@@ -367,6 +378,10 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 		// strict Iceberg clients reading directly from S3, and that the
 		// FullMetadata persisted in S3Tables stays consistent.
 		metadataBytes = ensureMetadataSpecCompliance(metadataBytes)
+		if err := s3tables.CheckMetadataNesting(metadataBytes); err != nil {
+			writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
+			return
+		}
 		newMetadata, err = table.ParseMetadataBytes(metadataBytes)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to parse committed metadata: "+err.Error())

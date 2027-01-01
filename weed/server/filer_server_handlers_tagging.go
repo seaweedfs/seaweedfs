@@ -49,6 +49,10 @@ func (fs *FilerServer) PutTaggingHandler(w http.ResponseWriter, r *http.Request)
 		writeJsonError(w, r, http.StatusForbidden, errors.New(constants.ErrMsgOperationNotPermitted))
 		return
 	}
+	if err := checkScopeHardLinkWrite(ctx, existingEntry, existingEntry.ToProtoEntry()); err != nil {
+		writeJsonError(w, r, http.StatusForbidden, err)
+		return
+	}
 
 	if existingEntry.Extended == nil {
 		existingEntry.Extended = make(map[string][]byte)
@@ -111,6 +115,10 @@ func (fs *FilerServer) DeleteTaggingHandler(w http.ResponseWriter, r *http.Reque
 	}
 	if fs.filer.FilerConf.WormEnforced(path, existingEntry.WORMEnforcedAtTsNs) {
 		writeJsonError(w, r, http.StatusForbidden, errors.New(constants.ErrMsgOperationNotPermitted))
+		return
+	}
+	if err := checkScopeHardLinkWrite(ctx, existingEntry, existingEntry.ToProtoEntry()); err != nil {
+		writeJsonError(w, r, http.StatusForbidden, err)
 		return
 	}
 

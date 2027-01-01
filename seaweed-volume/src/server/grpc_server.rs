@@ -16,6 +16,7 @@ use crate::pb::filer_pb;
 use crate::pb::master_pb;
 use crate::pb::volume_server_pb;
 use crate::pb::volume_server_pb::volume_server_server::VolumeServer;
+use crate::security::remote_host;
 use crate::storage::erasure_coding::ec_bitrot;
 use crate::storage::erasure_coding::ec_shard::{ShardId, shard_id_try_from};
 use crate::storage::erasure_coding::ecj_merge::EcjIdDecoder;
@@ -432,7 +433,8 @@ impl VolumeGrpcService {
                 return Err(Status::permission_denied("no peer info"));
             }
         };
-        let host = remote.ip().to_string();
+        // Without the zone, as in Go.
+        let host = remote_host(&std::net::SocketAddr::new(remote.ip(), 0));
         let guard = self.state.guard.read().unwrap();
         if !guard.check_whitelist(&host) {
             tracing::warn!(
@@ -5832,13 +5834,16 @@ impl VolumeServer for VolumeGrpcService {
                 .ok_or_else(|| Status::not_found(format!("not found volume id {}", vid)))?;
         }
 
-        if req.offset < 0
-            || req.size <= 0
-            || req.size > crate::storage::needle::needle::MAX_NEEDLE_DATA_SIZE as i64
-        {
+        // The data is held in memory. Mirrors Go's FetchAndWriteNeedle.
+        let size_limit = self
+            .state
+            .file_size_limit_bytes
+            .max(MAX_REMOTE_CACHE_CHUNK_SIZE)
+            .min(crate::storage::needle::needle::MAX_NEEDLE_DATA_SIZE as i64);
+        if req.offset < 0 || req.size <= 0 || req.size > size_limit {
             return Err(Status::invalid_argument(format!(
-                "invalid read range: offset {} size {}",
-                req.offset, req.size
+                "invalid read range: offset {} size {}, limit {}",
+                req.offset, req.size, size_limit
             )));
         }
         let remote_location = req
@@ -9516,6 +9521,10 @@ impl EcDecodeJob {
     }
 }
 
+/// The largest chunk that the filer caches a remote object in. Mirrors Go's
+/// maxRemoteCacheChunkSize.
+const MAX_REMOTE_CACHE_CHUNK_SIZE: i64 = 256 << 20;
+
 /// The base bound on one `fetch_and_write_needle` replica write, from connect to
 /// the response status. Mirrors the Go volume server's fetchAndWriteReplicaTimeout.
 const FETCH_AND_WRITE_REPLICA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -10341,6 +10350,75 @@ mod tests {
         http.abort();
     }
 
+    /// A chunk over the limit is refused before the remote is asked for it, and
+    /// a store that answers with more than the range is not read to the end.
+    #[tokio::test]
+    async fn fetch_and_write_needle_bounds_what_it_reads() {
+        use crate::pb::remote_pb::{RemoteConf, RemoteStorageLocation};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const PART: usize = 64 * 1024;
+        const PARTS: usize = 4096;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let (asked, parts_sent) = (requests.clone(), sent.clone());
+        let http = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                let parts_sent = parts_sent.clone();
+                async move {
+                    axum::body::Body::from_stream(futures::stream::iter((0..PARTS).map(
+                        move |_| {
+                            parts_sent.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, std::io::Error>(bytes::Bytes::from_static(&[0u8; PART]))
+                        },
+                    )))
+                }
+            });
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let fetch = async |size: i64| {
+            service
+                .fetch_and_write_needle(Request::new(
+                    volume_server_pb::FetchAndWriteNeedleRequest {
+                        volume_id: 1,
+                        needle_id: 777,
+                        cookie: 0xaa,
+                        size,
+                        remote_conf: Some(RemoteConf {
+                            r#type: "s3".into(),
+                            name: "bounded".into(),
+                            s3_endpoint: endpoint.clone(),
+                            s3_force_path_style: true,
+                            s3_access_key: "fixture".into(),
+                            s3_secret_key: "fixture".into(),
+                            ..Default::default()
+                        }),
+                        remote_location: Some(RemoteStorageLocation {
+                            bucket: "bucket".into(),
+                            path: "object".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .unwrap_err()
+        };
+
+        let err = fetch(MAX_REMOTE_CACHE_CHUNK_SIZE + 1).await;
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+        assert_eq!(requests.load(Ordering::SeqCst), 0, "the remote was asked");
+
+        let err = fetch(10).await;
+        assert!(err.message().contains("bytes, want 10"), "{err}");
+        let sent = sent.load(Ordering::SeqCst);
+        assert!(sent < PARTS, "all {sent} parts were read");
+        http.abort();
+    }
+
     /// A replica that says another needle has the file id is reported over a
     /// local failure, so the filer leaves that needle alone.
     #[tokio::test]
@@ -10637,6 +10715,71 @@ mod tests {
         });
         let status = service.volume_ec_shards_copy(ec_req).await.err().unwrap();
         assert_eq!(status.code(), tonic::Code::InvalidArgument, "{}", status);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_whitelist_matches_peer_addresses_like_go() {
+        let (service, _tmp) = make_local_service_with_volume("whitelist_peers", None);
+        #[cfg(unix)]
+        let loopback = if cfg!(target_os = "macos") {
+            "fe80::1%lo0"
+        } else {
+            "fe80::1%lo"
+        };
+        // TestWhiteListPeerAddresses in weed/server holds the same table.
+        for (entry, peer, grpc, http) in [
+            ("fd00::/64", "[fd00::5]:1", true, true),
+            ("fd00::/64", "[fd00::a:b:c:d]:1", true, true),
+            ("fd00::/64", "[fd00:0:0:0:1:2:3:4]:1", true, true),
+            ("fd00::/64", "[fd00::5:1:2:3:4]:1", false, false),
+            ("fd00:1::/96", "[fd00:1::5:a:b]:1", false, false),
+            ("fd00::10", "[fd00::10]:1", true, true),
+            ("fd00::10", "[fd00::10:1]:1", false, false),
+            ("10.0.0.0/8", "10.1.2.3:1", true, true),
+            ("10.0.0.0/8", "[::ffff:10.1.2.3]:1", true, true),
+            ("10.1.2.3", "[::ffff:10.1.2.3]:1", true, true),
+            ("10.1.2.3", "[::ffff:10.1.2.4]:1", false, false),
+            ("::ffff:10.0.0.0/104", "[::ffff:10.1.2.3]:1", true, true),
+            ("::ffff:10.0.0.0/104", "10.1.2.3:1", true, true),
+            ("::ffff:10.0.0.0/104", "11.1.2.3:1", false, false),
+            ("::/0", "10.1.2.3:1", false, false),
+            // Only HTTP looks at the zone.
+            ("fe80::/10", "[fe80::1%1]:1", true, false),
+            ("fe80::1", "[fe80::1%1]:1", true, false),
+            #[cfg(unix)]
+            (loopback, "[fe80::1%1]:1", false, true),
+        ] {
+            let remote: std::net::SocketAddr = peer.parse().unwrap();
+            service
+                .state
+                .guard
+                .write()
+                .unwrap()
+                .update_whitelist(&[entry.to_string()]);
+
+            let mut request = Request::new(());
+            request
+                .extensions_mut()
+                .insert(tonic::transport::server::TcpConnectInfo {
+                    local_addr: None,
+                    remote_addr: Some(remote),
+                });
+            assert_eq!(
+                service.check_grpc_admin_auth(&request).is_ok(),
+                grpc,
+                "gRPC: {entry} {peer}"
+            );
+
+            let mut request = axum::extract::Request::new(axum::body::Body::empty());
+            request
+                .extensions_mut()
+                .insert(axum::extract::ConnectInfo(remote));
+            assert_eq!(
+                crate::server::volume_server::request_is_whitelisted(&service.state, &request),
+                http,
+                "HTTP: {entry} {peer}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
