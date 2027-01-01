@@ -61,13 +61,16 @@ const MIN_CHUNK_READ_WORK: u64 = 4096;
 /// each chunk is compared with each range.
 const MAX_MANIFEST_RANGE_CHECKS: usize = 1 << 24;
 
+/// How many times its size deflated data can expand to.
+const MAX_DEFLATE_RATIO: u64 = 1032;
+
 /// Why `maybe_decompress_gzip` failed, so callers can distinguish a recoverable
 /// "not valid gzip, use the raw bytes" from "the bomb cap was hit, reject it".
 #[derive(Debug)]
 enum GunzipError {
     /// Input was not valid gzip / decode failed — callers may fall back to raw.
     Decode,
-    /// Decompressed output would exceed `MAX_EXPANSION_BYTES` — must be rejected.
+    /// Decompressed output would exceed the limit — must be rejected.
     TooLarge,
 }
 
@@ -4779,17 +4782,21 @@ async fn store_upload(
         )
     };
     let mut digest = new_digest();
+    let gunzip_limit = match state.file_size_limit_bytes {
+        limit if limit > 0 => (limit as u64).min(MAX_EXPANSION_BYTES),
+        _ => MAX_EXPANSION_BYTES,
+    };
     let gunzipped = if is_gzipped {
-        gunzip_to(&body_data_raw, &mut digest)
+        gunzip_to(&body_data_raw, &mut digest, gunzip_limit)
     } else {
         Err(GunzipError::Decode)
     };
     match gunzipped {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(GunzipError::TooLarge) => {
             return write_failure(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "compressed object exceeds decompression limit",
+                StatusCode::BAD_REQUEST,
+                format!("file over the limited {gunzip_limit} bytes"),
                 Some(&query),
             );
         }
@@ -4828,15 +4835,7 @@ async fn store_upload(
             .is_some_and(|(_, v)| v.version() == VERSION_1)
     };
     let (body_data_raw, is_gzipped) = if is_gzipped && is_version1 {
-        let limit = state.file_size_limit_bytes;
-        if gunzipped.is_ok() && limit > 0 && digest.size as i64 > limit {
-            return write_failure(
-                StatusCode::BAD_REQUEST,
-                format!("file over the limited {limit} bytes"),
-                Some(&query),
-            );
-        }
-        let Ok(data) = gunzipped.and_then(|()| maybe_decompress_gzip(&body_data_raw)) else {
+        let Ok(data) = gunzipped.and_then(|_| maybe_decompress_gzip(&body_data_raw)) else {
             return write_failure(
                 StatusCode::BAD_REQUEST,
                 format!("decompress needle {needle_id}: not valid gzip data"),
@@ -6797,10 +6796,10 @@ fn decompress_chunk(n: Needle) -> Result<ChunkBytes, String> {
     let mut read = data.len();
     if compressed {
         let mut decompressed = Vec::new();
-        let gunzipped = gunzip_to(&data, &mut decompressed);
+        let gunzipped = gunzip_to_vec(&data, &mut decompressed);
         read = read.max(decompressed.len());
         match gunzipped {
-            Ok(()) => data = decompressed,
+            Ok(_) => data = decompressed,
             Err(GunzipError::TooLarge) => {
                 return Err("compressed chunk exceeds decompression limit".to_string());
             }
@@ -7176,27 +7175,44 @@ fn try_gzip_data(data: &[u8]) -> Option<Vec<u8>> {
 
 fn maybe_decompress_gzip(data: &[u8]) -> Result<Vec<u8>, GunzipError> {
     let mut decompressed = Vec::new();
-    gunzip_to(data, &mut decompressed)?;
+    gunzip_to_vec(data, &mut decompressed)?;
     Ok(decompressed)
 }
 
-fn gunzip_to(data: &[u8], out: &mut impl std::io::Write) -> Result<(), GunzipError> {
+/// On a decode error `out` holds what came before it.
+fn gunzip_to_vec(data: &[u8], out: &mut Vec<u8>) -> Result<u64, GunzipError> {
+    // Data that can be over the limit is measured before any of it is kept.
+    if data.len() as u64 > MAX_EXPANSION_BYTES / MAX_DEFLATE_RATIO {
+        match gunzip_to(data, &mut std::io::sink(), MAX_EXPANSION_BYTES) {
+            Ok(size) => out.reserve_exact(size as usize),
+            Err(GunzipError::TooLarge) => return Err(GunzipError::TooLarge),
+            Err(GunzipError::Decode) => {}
+        }
+    }
+    gunzip_to(data, out, MAX_EXPANSION_BYTES)
+}
+
+fn gunzip_to(
+    data: &[u8],
+    out: &mut impl std::io::Write,
+    limit: u64,
+) -> Result<u64, GunzipError> {
     use flate2::read::MultiGzDecoder;
     use std::io::Read;
     // Cap the output so a crafted, highly-compressible (gzip-bomb) needle cannot
     // OOM the server when decompressed on read. take(limit+1) lets us
     // tell "exactly at the limit" apart from "over it", which we reject as
     // TooLarge so callers fail the request instead of silently using raw bytes.
-    let mut decoder = MultiGzDecoder::new(data).take(MAX_EXPANSION_BYTES + 1);
+    let mut decoder = MultiGzDecoder::new(data).take(limit + 1);
     let n = std::io::copy(&mut decoder, out).map_err(|_| GunzipError::Decode)?;
-    if n > MAX_EXPANSION_BYTES {
+    if n > limit {
         return Err(GunzipError::TooLarge);
     }
-    Ok(())
+    Ok(n)
 }
 
 /// The size and checksum of an upload's uncompressed bytes, taken without
-/// holding them: a small gzipped body can expand to `MAX_EXPANSION_BYTES`.
+/// holding them: a small gzipped body can expand to the file size limit.
 struct UploadDigest {
     size: u64,
     md5: Option<md5::Md5>,
@@ -8637,6 +8653,50 @@ pub(crate) mod tests {
             maybe_decompress_gzip(data),
             Err(GunzipError::Decode)
         ));
+    }
+
+    #[tokio::test]
+    async fn http_upload_limits_what_a_gzipped_body_expands_to() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        Arc::get_mut(&mut state).unwrap().file_size_limit_bytes = 1 << 20;
+        for (id, size, stored) in [
+            (0x6e7a_0c50u64, 1 << 20, true),
+            (0x6e7a_0c51, (1 << 20) + 1, false),
+            (0x6e7a_0c52, 16 << 20, false),
+        ] {
+            let data = vec![0u8; size];
+            for md5 in [None, Some(compute_md5_base64(&data))] {
+                let mut request = Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::CONTENT_ENCODING, "gzip");
+                if let Some(md5) = &md5 {
+                    request = request.header("Content-MD5", md5.as_str());
+                }
+                let body = Body::from(try_gzip_data(&data).unwrap());
+                let response = super::super::volume_server::build_admin_router(state.clone())
+                    .oneshot(request.body(body).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body = String::from_utf8_lossy(&body);
+                if stored {
+                    assert!(status.is_success(), "{size} bytes: {status} {body}");
+                } else {
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{size} bytes: {body}");
+                    assert!(
+                        body.contains("file over the limited 1048576 bytes"),
+                        "{size} bytes: {body}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
