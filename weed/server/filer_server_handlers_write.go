@@ -19,7 +19,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -226,21 +225,13 @@ func (fs *FilerServer) move(ctx context.Context, w http.ResponseWriter, r *http.
 		NewDirectory: newDir,
 		NewName:      newName,
 	}, false, func(ctx context.Context, oldEntry *filer.Entry) error {
-		wormEnforced, err := fs.wormEnforcedForEntry(ctx, src)
-		if err == nil && !wormEnforced && oldEntry.IsDirectory() {
-			wormEnforced, err = fs.wormEnforcedUnder(ctx, srcPath)
-		}
-		if err == nil && !wormEnforced {
-			wormEnforced, err = fs.wormEnforcedForEntry(ctx, string(newPath))
-		}
-		if err != nil {
-			failedStatus = http.StatusInternalServerError
-			return err
-		} else if wormEnforced {
+		err := fs.checkRenameWriteOnce(ctx, oldEntry, newPath)
+		if errors.Is(err, ErrWormEnforced) {
 			failedStatus = http.StatusForbidden
-			return errors.New(constants.ErrMsgOperationNotPermitted)
+		} else if err != nil {
+			failedStatus = http.StatusInternalServerError
 		}
-		return nil
+		return err
 	})
 	if err != nil {
 		if filer_pb.IsLockUnsettled(err) {
@@ -287,15 +278,11 @@ func (fs *FilerServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	defer unlock()
 
-	wormEnforced, err := fs.wormEnforcedForEntry(context.TODO(), objectPath)
-	if err == nil && !wormEnforced && isRecursive {
-		wormEnforced, err = fs.wormEnforcedUnder(r.Context(), fullPath)
-	}
-	if err != nil {
-		writeJsonError(w, r, http.StatusInternalServerError, err)
+	if err = fs.checkNotWriteOnce(r.Context(), fullPath, isRecursive); errors.Is(err, ErrWormEnforced) {
+		writeJsonError(w, r, http.StatusForbidden, err)
 		return
-	} else if wormEnforced {
-		writeJsonError(w, r, http.StatusForbidden, errors.New(constants.ErrMsgOperationNotPermitted))
+	} else if err != nil {
+		writeJsonError(w, r, http.StatusInternalServerError, err)
 		return
 	}
 

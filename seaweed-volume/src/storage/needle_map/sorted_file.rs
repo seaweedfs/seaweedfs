@@ -453,6 +453,9 @@ fn write_sorted_file_from_idx(
         .open(&tmp_name)?;
     let write_result = nm
         .ascending_visit(|id, nv| {
+            if nv.size.is_deleted() {
+                return Ok(());
+            }
             idx::write_index_entry(&mut out, id, nv.offset, nv.size).map_err(|e| e.to_string())
         })
         .map_err(io::Error::other)

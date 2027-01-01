@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"time"
 
@@ -37,6 +38,24 @@ func (fs *WebDavFileSystem) checkWritable(ctx context.Context, p string) (*filer
 		return nil, nil
 	}
 	return entry, fs.checkEntryProtected(ctx, p, entry)
+}
+
+// applyDefaultRetention gives the file that is about to be stored at p the
+// default retention of its bucket, as an S3 PutObject would. A file without
+// content gets none: clients create one, or LOCK does, and then PUT over it.
+func (fs *WebDavFileSystem) applyDefaultRetention(ctx context.Context, p string, entry *filer_pb.Entry) error {
+	if filer.FileSize(entry) == 0 {
+		return nil
+	}
+	retention, err := s3_objectlock.NewObjectRetention(ctx, fs, fs.option.BucketsPath, p)
+	if err != nil {
+		return err
+	}
+	if entry.Extended == nil {
+		entry.Extended = make(map[string][]byte)
+	}
+	maps.Copy(entry.Extended, retention)
+	return nil
 }
 
 // notLockedCondition has the filer refuse a write over an entry that came

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -628,4 +629,99 @@ func TestServiceAccountWithoutKeyDoesNotAuthenticate(t *testing.T) {
 		require.NoError(t, s3a.iam.MergeS3ApiConfiguration(config(), false, true))
 		check(t)
 	})
+}
+
+// hookedPolicyStore calls whenRead when a load has read the store and not installed it yet.
+type hookedPolicyStore struct {
+	credential.CredentialStore
+	whenRead func()
+}
+
+func (s *hookedPolicyStore) GetPolicies(ctx context.Context) (map[string]policy_engine.PolicyDocument, error) {
+	policies, err := s.CredentialStore.GetPolicies(ctx)
+	if whenRead := s.whenRead; whenRead != nil {
+		s.whenRead = nil
+		whenRead()
+	}
+	return policies, err
+}
+
+// waitsForReload tells whether a goroutine that runs the named method waits for reloadMu.
+func waitsForReload(method string) bool {
+	stacks := make([]byte, 1<<20)
+	for {
+		if n := runtime.Stack(stacks, true); n < len(stacks) {
+			stacks = stacks[:n]
+			break
+		}
+		stacks = make([]byte, 2*len(stacks))
+	}
+	for _, stack := range strings.Split(string(stacks), "\n\n") {
+		if strings.Contains(stack, "(*reloadLock).Lock") && strings.Contains(stack, ")."+method+"(") {
+			return true
+		}
+	}
+	return false
+}
+
+func TestPushDuringAReloadIsKept(t *testing.T) {
+	ctx := context.Background()
+	const readAll = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}`
+	const listAll = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"*"}]}`
+	s3a := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{{Name: "alice"}, {Name: "bob"}})
+	iam := s3a.iam
+	store := &hookedPolicyStore{CredentialStore: iam.credentialManager.GetStore()}
+	iam.credentialManager.Store = store
+	require.NoError(t, store.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"bob"}}))
+	var document policy_engine.PolicyDocument
+	require.NoError(t, document.UnmarshalJSON([]byte(readAll)))
+	for _, name := range []string{"deleted", "changed"} {
+		require.NoError(t, store.PutPolicy(ctx, name, document))
+	}
+	require.NoError(t, iam.LoadS3ApiConfigurationFromCredentialManager())
+	groupExists := func() bool {
+		iam.m.RLock()
+		defer iam.m.RUnlock()
+		return iam.groups["devs"] != nil
+	}
+	require.NotNil(t, iam.lookupByIdentityName("alice"))
+	require.True(t, groupExists())
+
+	for method, push := range map[string]func(){
+		"RemoveIdentity": func() { iam.RemoveIdentity("alice") },
+		"RemoveGroup":    func() { iam.RemoveGroup("devs") },
+		"DeletePolicy":   func() { assert.NoError(t, iam.DeletePolicy("deleted")) },
+		"PutPolicy":      func() { assert.NoError(t, iam.PutPolicy("changed", listAll)) },
+	} {
+		done := make(chan struct{})
+		store.whenRead = func() {
+			go func() {
+				defer close(done)
+				push()
+			}()
+			for !waitsForReload(method) {
+				select {
+				case <-done:
+					return
+				default:
+					runtime.Gosched()
+				}
+			}
+		}
+		require.NoError(t, iam.LoadS3ApiConfigurationFromCredentialManager())
+		<-done
+		switch method {
+		case "RemoveIdentity":
+			assert.Nil(t, iam.lookupByIdentityName("alice"))
+		case "RemoveGroup":
+			assert.False(t, groupExists())
+		case "DeletePolicy":
+			_, err := iam.GetPolicy("deleted")
+			assert.Error(t, err)
+		case "PutPolicy":
+			changed, err := iam.GetPolicy("changed")
+			require.NoError(t, err)
+			assert.Equal(t, listAll, changed.Content)
+		}
+	}
 }

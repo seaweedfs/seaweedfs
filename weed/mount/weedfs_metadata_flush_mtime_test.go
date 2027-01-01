@@ -23,6 +23,7 @@ import (
 func TestFlushFileMetadataPreservesUserMtime(t *testing.T) {
 	wfs := &WFS{
 		inodeToPath: NewInodeToPath(util.FullPath("/"), 0),
+		fhMap:       NewFileHandleToInode(),
 		fhLockTable: util.NewLockTable[FileHandleId](),
 		option:      &Option{},
 	}

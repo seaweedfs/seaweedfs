@@ -53,7 +53,7 @@ func TestSSEKMSChunksUseEntryKeyCommitment(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	reader, err := s3a.createMultipartSSEKMSDecryptedReaderDirect(ctx, nil, entry)
+	reader, err := s3a.createMultipartSSEKMSDecryptedReaderDirect(ctx, nil, entry, 0, int64(len(plaintext)))
 	if err != nil {
 		t.Fatal(err)
 	}

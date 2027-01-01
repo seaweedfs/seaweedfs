@@ -16,6 +16,7 @@ use crate::pb::filer_pb;
 use crate::pb::master_pb;
 use crate::pb::volume_server_pb;
 use crate::pb::volume_server_pb::volume_server_server::VolumeServer;
+use crate::security::remote_host;
 use crate::storage::erasure_coding::ec_bitrot;
 use crate::storage::erasure_coding::ec_shard::{ShardId, shard_id_try_from};
 use crate::storage::erasure_coding::ecj_merge::EcjIdDecoder;
@@ -432,7 +433,8 @@ impl VolumeGrpcService {
                 return Err(Status::permission_denied("no peer info"));
             }
         };
-        let host = remote.ip().to_string();
+        // Without the zone, as in Go.
+        let host = remote_host(&std::net::SocketAddr::new(remote.ip(), 0));
         let guard = self.state.guard.read().unwrap();
         if !guard.check_whitelist(&host) {
             tracing::warn!(
@@ -10716,6 +10718,71 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_whitelist_matches_peer_addresses_like_go() {
+        let (service, _tmp) = make_local_service_with_volume("whitelist_peers", None);
+        #[cfg(unix)]
+        let loopback = if cfg!(target_os = "macos") {
+            "fe80::1%lo0"
+        } else {
+            "fe80::1%lo"
+        };
+        // TestWhiteListPeerAddresses in weed/server holds the same table.
+        for (entry, peer, grpc, http) in [
+            ("fd00::/64", "[fd00::5]:1", true, true),
+            ("fd00::/64", "[fd00::a:b:c:d]:1", true, true),
+            ("fd00::/64", "[fd00:0:0:0:1:2:3:4]:1", true, true),
+            ("fd00::/64", "[fd00::5:1:2:3:4]:1", false, false),
+            ("fd00:1::/96", "[fd00:1::5:a:b]:1", false, false),
+            ("fd00::10", "[fd00::10]:1", true, true),
+            ("fd00::10", "[fd00::10:1]:1", false, false),
+            ("10.0.0.0/8", "10.1.2.3:1", true, true),
+            ("10.0.0.0/8", "[::ffff:10.1.2.3]:1", true, true),
+            ("10.1.2.3", "[::ffff:10.1.2.3]:1", true, true),
+            ("10.1.2.3", "[::ffff:10.1.2.4]:1", false, false),
+            ("::ffff:10.0.0.0/104", "[::ffff:10.1.2.3]:1", true, true),
+            ("::ffff:10.0.0.0/104", "10.1.2.3:1", true, true),
+            ("::ffff:10.0.0.0/104", "11.1.2.3:1", false, false),
+            ("::/0", "10.1.2.3:1", false, false),
+            // Only HTTP looks at the zone.
+            ("fe80::/10", "[fe80::1%1]:1", true, false),
+            ("fe80::1", "[fe80::1%1]:1", true, false),
+            #[cfg(unix)]
+            (loopback, "[fe80::1%1]:1", false, true),
+        ] {
+            let remote: std::net::SocketAddr = peer.parse().unwrap();
+            service
+                .state
+                .guard
+                .write()
+                .unwrap()
+                .update_whitelist(&[entry.to_string()]);
+
+            let mut request = Request::new(());
+            request
+                .extensions_mut()
+                .insert(tonic::transport::server::TcpConnectInfo {
+                    local_addr: None,
+                    remote_addr: Some(remote),
+                });
+            assert_eq!(
+                service.check_grpc_admin_auth(&request).is_ok(),
+                grpc,
+                "gRPC: {entry} {peer}"
+            );
+
+            let mut request = axum::extract::Request::new(axum::body::Body::empty());
+            request
+                .extensions_mut()
+                .insert(axum::extract::ConnectInfo(remote));
+            assert_eq!(
+                crate::server::volume_server::request_is_whitelisted(&service.state, &request),
+                http,
+                "HTTP: {entry} {peer}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_volume_consolidate_index_rpc() {
         let (service, _tmp) = make_local_service_with_volume("consolidate_rpc", None);
 
@@ -10737,6 +10804,155 @@ mod tests {
         let store = service.state.store.read().unwrap();
         let (_, v) = store.find_volume(VolumeId(1)).unwrap();
         assert_eq!(v.file_count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_reload_replaces_the_whitelist() {
+        let (mut service, tmp) = make_local_service_with_volume("whitelist_reload", None);
+        let security_file = tmp.path().join("security.toml");
+        // TestReloadWhiteList in weed/security holds the same steps.
+        for (cli, start, steps) in [
+            (
+                "",
+                "10.0.0.1,10.0.0.2",
+                vec![
+                    ("[guard]\nwhite_list = \"10.0.0.1,10.0.0.3\"\n", "1,3"),
+                    ("[guard]\n", "1,3"),
+                    ("[guard\nwhite_list = ", "1,3"),
+                    ("[guard]\nwhite_list = \"\"\n", "1,2,3,4"),
+                ],
+            ),
+            ("", "", vec![("[guard]\nwhite_list = \"10.0.0.1\"\n", "1")]),
+            (
+                "10.0.0.4",
+                "10.0.0.2",
+                vec![
+                    ("[guard]\nwhite_list = \"10.0.0.1\"\n", "1,4"),
+                    ("[guard]\n", "4"),
+                    ("[guard]\nwhite_list = \"10.0.0.0/x\"\n", "4"),
+                ],
+            ),
+            // Entries of which none is valid never admit everyone.
+            (
+                "",
+                "10.0.0.1,10.0.0.2",
+                vec![
+                    ("[guard]\nwhite_list = \"10.0.0.0/x\"\n", "1,2"),
+                    ("[guard]\nwhite_list = \"10.0.0.0/33,10.0.0.1/\"\n", "1,2"),
+                    (
+                        "[guard]\nwhite_list = \"999.999.999.999,localhost\"\n",
+                        "1,2",
+                    ),
+                    ("[guard]\nwhite_list = \" \"\n", "1,2"),
+                    ("[guard]\nwhite_list = \",\"\n", "1,2"),
+                    ("[guard]\nwhite_list = [\"10.0.0.0/x\"]\n", "1,2"),
+                    ("[guard]\nwhite_list = \"10.0.0.0/x,10.0.0,10.0.0.1,\"\n", "1"),
+                    (
+                        "[guard]\nwhite_list = [\"10.0.0.2\", \"10.0.0.3\"]\n",
+                        "2,3",
+                    ),
+                    ("[guard]\nwhite_list = [[\"10.0.0.1\"]]\n", "2,3"),
+                    ("[guard]\nwhite_list.ip = \"10.0.0.1\"\n", "2,3"),
+                    ("[guard]\nwhite_list = []\n", "1,2,3,4"),
+                    ("[guard]\nwhite_list = \"10.0.0.0/x\"\n", ""),
+                    ("[guard]\n", ""),
+                    ("[guard]\nwhite_list = \"10.0.0.1\"\n", "1"),
+                ],
+            ),
+        ] {
+            let list = |entries: &str| -> Vec<String> {
+                entries
+                    .split(',')
+                    .filter(|entry| !entry.is_empty())
+                    .map(String::from)
+                    .collect()
+            };
+            let state = Arc::get_mut(&mut service.state).unwrap();
+            state.security_file = security_file.to_str().unwrap().to_string();
+            state.cli_white_list = list(cli);
+            state
+                .guard
+                .write()
+                .unwrap()
+                .update_whitelist(&[list(cli), list(start)].concat());
+
+            for (content, want) in steps {
+                std::fs::write(&security_file, content).unwrap();
+                service.state.reload_security_config();
+
+                let admitted = |http: bool| {
+                    (1..=4)
+                        .filter(|host| {
+                            let remote = std::net::SocketAddr::from(([10, 0, 0, *host], 1));
+                            if http {
+                                let mut request =
+                                    axum::extract::Request::new(axum::body::Body::empty());
+                                request
+                                    .extensions_mut()
+                                    .insert(axum::extract::ConnectInfo(remote));
+                                return crate::server::volume_server::request_is_whitelisted(
+                                    &service.state,
+                                    &request,
+                                );
+                            }
+                            let mut request = Request::new(());
+                            request.extensions_mut().insert(
+                                tonic::transport::server::TcpConnectInfo {
+                                    local_addr: None,
+                                    remote_addr: Some(remote),
+                                },
+                            );
+                            service.check_grpc_admin_auth(&request).is_ok()
+                        })
+                        .map(|host| host.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                assert_eq!(admitted(true), want, "HTTP after {content:?}");
+                assert_eq!(admitted(false), want, "gRPC after {content:?}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_reload_keeps_a_signing_key_that_the_file_does_not_set() {
+        let (mut service, tmp) = make_local_service_with_volume("reload_signing_keys", None);
+        let security_file = tmp.path().join("security.toml");
+        let state = Arc::get_mut(&mut service.state).unwrap();
+        state.security_file = security_file.to_str().unwrap().to_string();
+
+        for (content, want) in [
+            ("[jwt.signing]\nkey = \"a\"\n", ("a", 10, "", 0)),
+            (
+                "[jwt.signing]\nkey = \"a\"\nexpires_after_seconds = 30\n\
+                 [jwt.signing.read]\nkey = \"b\"\nexpires_after_seconds = 40\n",
+                ("a", 30, "b", 40),
+            ),
+            ("[jwt.signing]\n", ("a", 30, "b", 40)),
+            ("", ("a", 30, "b", 40)),
+            ("[jwt.signing]\nkey = [\"c\"]\n", ("a", 30, "b", 40)),
+            ("[jwt.signing]\nkey = \"\"\nnot toml\n", ("a", 30, "b", 40)),
+            (
+                "[jwt.signing]\nexpires_after_seconds = 20\n[jwt.signing.read]\nkey = \"c\"\n",
+                ("a", 20, "c", 40),
+            ),
+            ("[jwt.signing]\nkey = \"\"\n", ("", 20, "c", 40)),
+        ] {
+            std::fs::write(&security_file, content).unwrap();
+            service.state.reload_security_config();
+            let guard = service.state.guard.read().unwrap();
+            assert_eq!(
+                (
+                    std::str::from_utf8(&guard.signing_key.0).unwrap(),
+                    guard.expires_after_sec,
+                    std::str::from_utf8(&guard.read_signing_key.0).unwrap(),
+                    guard.read_expires_after_sec,
+                ),
+                want,
+                "after {content:?}"
+            );
+            assert_eq!(guard.is_write_active(), !want.0.is_empty());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

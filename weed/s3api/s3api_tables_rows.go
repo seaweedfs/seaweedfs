@@ -10,6 +10,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 const rowsDefaultChannelID = "default"
@@ -50,17 +51,20 @@ func parseRowsTarget(r *http.Request) (rowsTarget, error) {
 	return rowsTarget{tableARN: arns[0], bucket: bucket, channelID: channelID}, nil
 }
 
-// rowsRoute resolves the table bucket from tableArn and charges it, and a put
-// to the upload limits, before authenticating, since authenticating an s3tables
-// request without x-amz-content-sha256 buffers its body, up to bodyLimit when
-// that is set.
+// rowsRoute authenticates and then charges the table bucket of tableArn, and a
+// put to the upload limits. Authenticating an s3tables request without
+// x-amz-content-sha256 buffers its body, up to bodyLimit when that is set, so
+// until then the body counts in a budget of its own.
 func (s3a *S3ApiServer) rowsRoute(operation, action string, bodyLimit int64, handle func(http.ResponseWriter, *http.Request, rowsTarget)) http.HandlerFunc {
+	bodies := util.NewBodyBudget(8*max(bodyLimit, iamRequestBodyLimit), max(bodyLimit, iamRequestBodyLimit))
 	return func(w http.ResponseWriter, r *http.Request) {
 		target, err := parseRowsTarget(r)
 		if err != nil {
 			writeRowsError(w, operation, err)
 			return
 		}
+		serve := s3a.AbortWhenIdentityGone(func(w http.ResponseWriter, r *http.Request) { handle(w, r, target) })
+		handle := func(w http.ResponseWriter, r *http.Request, _ rowsTarget) { serve(w, r) }
 		if bodyLimit > 0 {
 			if !isRowsAwsChunked(r) && r.ContentLength > bodyLimit {
 				writeRowsError(w, operation, badRowsRequest("%s", errRowsPayloadTooLarge))
@@ -68,6 +72,18 @@ func (s3a *S3ApiServer) rowsRoute(operation, action string, bodyLimit int64, han
 			}
 			r = r.WithContext(s3_constants.SetRequestBodyLimitInContext(r.Context(), bodyLimit))
 		}
+		body := bodies.Wrap(w, r, s3a.ClientAddress(r))
+		defer body.Release()
+		r, errCode := s3a.authenticateS3TablesRequest(r)
+		if body.TimedOut() {
+			writeRowsError(w, operation, errRowsBodyTimeout)
+			return
+		}
+		if errCode != s3err.ErrNone {
+			writeRowsError(w, operation, rowsErrorFromS3(errCode))
+			return
+		}
+		body.Checked()
 		if action == s3_constants.ACTION_WRITE && s3a.cb.uploadLimited() {
 			charged := rowsRequestCharge(r)
 			if limit := s3a.option.ConcurrentUploadLimit; limit > 0 {
@@ -88,11 +104,7 @@ func (s3a *S3ApiServer) rowsRoute(operation, action string, bodyLimit int64, han
 			writeRowsError(w, operation, rowsErrorFromS3(errCode))
 			return
 		}
-		r, errCode = s3a.authenticateS3TablesRequest(r)
-		if errCode != s3err.ErrNone {
-			writeRowsError(w, operation, rowsErrorFromS3(errCode))
-			return
-		}
+		body.HandOver()
 		handle(w, r, target)
 	}
 }
@@ -103,6 +115,7 @@ func (st *S3TablesApiServer) handlePutRows(w http.ResponseWriter, r *http.Reques
 		writeRowsError(w, "PutRows", err)
 		return
 	}
+	since := st.s3a.iam.inFlightGeneration()
 	table, err := st.authorizeRowsTable(r, "PutRows", target, s3tables.PutRowsActions)
 	if err != nil {
 		writeRowsError(w, "PutRows", err)
@@ -112,6 +125,13 @@ func (st *S3TablesApiServer) handlePutRows(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		writeRowsError(w, "PutRows", err)
 		return
+	}
+	if st.s3a.iam.inFlightGeneration() != since {
+		// Access changed while the rows arrived.
+		if table, err = st.authorizeRowsTable(r, "PutRows", target, s3tables.PutRowsActions); err != nil {
+			writeRowsError(w, "PutRows", err)
+			return
+		}
 	}
 	accepted, err := st.rows.PutRows(r, table, target.channelID, spec.format, payload)
 	if err != nil {

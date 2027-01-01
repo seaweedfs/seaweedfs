@@ -38,6 +38,9 @@ func (store *PostgresStore) GetPolicies(ctx context.Context) (map[string]policy_
 
 		policies[name] = document
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed iterating policy rows: %w", err)
+	}
 
 	return policies, nil
 }
@@ -62,6 +65,9 @@ func (store *PostgresStore) ListPolicyNames(ctx context.Context) ([]string, erro
 		}
 		names = append(names, name)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed iterating policy names: %w", err)
+	}
 
 	return names, nil
 }
@@ -73,7 +79,23 @@ func (store *PostgresStore) CreatePolicy(ctx context.Context, name string, docum
 
 // PutPolicy creates or updates an IAM policy in PostgreSQL
 func (store *PostgresStore) PutPolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
-	return store.CreatePolicy(ctx, name, document)
+	if !store.configured {
+		return fmt.Errorf("store not configured")
+	}
+
+	documentJSON, err := json.Marshal(document)
+	if err != nil {
+		return fmt.Errorf("failed to marshal policy document: %w", err)
+	}
+
+	_, err = store.db.ExecContext(ctx,
+		"INSERT INTO policies (name, document) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET document = $2, updated_at = CURRENT_TIMESTAMP",
+		name, jsonbParam(documentJSON))
+	if err != nil {
+		return fmt.Errorf("failed to put policy: %w", err)
+	}
+
+	return nil
 }
 
 // UpdatePolicy updates an existing IAM policy in PostgreSQL

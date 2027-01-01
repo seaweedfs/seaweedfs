@@ -2,34 +2,25 @@ package images
 
 import (
 	"bytes"
+	"context"
+	"encoding/binary"
 	"image"
 	"image/draw"
 	"image/jpeg"
 	"log"
-
-	"github.com/seaweedfs/goexif/exif"
 )
 
 // many code is copied from http://camlistore.org/pkg/images/images.go
-func FixJpgOrientation(data []byte) (oriented []byte) {
-	ex, err := exif.Decode(bytes.NewReader(data))
-	if err != nil {
-		return data
-	}
-	tag, err := ex.Get(exif.Orientation)
-	if err != nil {
-		return data
-	}
+
+// FixJpgOrientation returns data itself when there is nothing to fix or it cannot be
+// decoded. The only error is that ctx ended while it waited for its turn.
+func FixJpgOrientation(ctx context.Context, data []byte) (oriented []byte, err error) {
 	angle := 0
 	flipMode := FlipDirection(0)
-	orient, err := tag.Int(0)
-	if err != nil {
-		return data
-	}
-	switch orient {
+	switch readOrientation(data) {
 	case topLeftSide:
 		// do nothing
-		return data
+		return data, nil
 	case topRightSide:
 		flipMode = 2
 	case bottomRightSide:
@@ -47,16 +38,73 @@ func FixJpgOrientation(data []byte) (oriented []byte) {
 		flipMode = 2
 	case leftSideBottom:
 		angle = 90
+	default:
+		return data, nil
 	}
 
-	if srcImage, _, err := image.Decode(bytes.NewReader(data)); err == nil {
+	if srcImage, done, err := decodeImage(ctx, bytes.NewReader(data)); err == nil {
+		defer done()
 		dstImage := flip(rotate(srcImage, angle), flipMode)
 		var buf bytes.Buffer
 		jpeg.Encode(&buf, dstImage, nil)
-		return buf.Bytes()
+		return buf.Bytes(), nil
 	}
 
-	return data
+	return data, ctx.Err()
+}
+
+// readOrientation returns the Exif orientation of a JPEG, or 0 without one. No
+// length, count or offset in the data is used for more than slicing it.
+func readOrientation(data []byte) int {
+	data, isJpeg := bytes.CutPrefix(data, []byte{0xff, 0xd8})
+	// A segment is 0xff, a marker, a two-byte length that counts itself, and
+	// the payload. The pixels come after the last one.
+	for isJpeg && len(data) >= 4 && data[0] == 0xff && data[1] != 0xda {
+		if data[1] == 0xff { // padding before a marker
+			data = data[1:]
+			continue
+		}
+		end := 2 + int(binary.BigEndian.Uint16(data[2:]))
+		if end < 4 || end > len(data) {
+			return 0
+		}
+		if tiff, isExif := bytes.CutPrefix(data[4:end], []byte("Exif\x00\x00")); isExif && data[1] == 0xe1 {
+			return readTiffOrientation(tiff)
+		}
+		data = data[end:]
+	}
+	return 0
+}
+
+// readTiffOrientation looks for the orientation in the first IFD only.
+func readTiffOrientation(tiff []byte) int {
+	var order binary.ByteOrder = binary.BigEndian
+	if bytes.HasPrefix(tiff, []byte("II*\x00")) {
+		order = binary.LittleEndian
+	} else if !bytes.HasPrefix(tiff, []byte("MM\x00*")) {
+		return 0
+	}
+	if len(tiff) < 8 {
+		return 0
+	}
+	offset := int64(order.Uint32(tiff[4:]))
+	if offset+2 > int64(len(tiff)) {
+		return 0
+	}
+	// An entry is a tag, a type, a count and a value of 2, 2, 4 and 4 bytes.
+	entries := tiff[offset+2:]
+	for n := order.Uint16(tiff[offset:]); n > 0 && len(entries) >= 12; n, entries = n-1, entries[12:] {
+		if order.Uint16(entries) != 0x0112 || order.Uint32(entries[4:]) != 1 {
+			continue
+		}
+		switch order.Uint16(entries[2:]) {
+		case 3: // SHORT
+			return int(order.Uint16(entries[8:]))
+		case 4: // LONG
+			return int(order.Uint32(entries[8:]))
+		}
+	}
+	return 0
 }
 
 // Exif Orientation Tag values

@@ -250,7 +250,7 @@ func TestStoredPolicyActionsGoAtStart(t *testing.T) {
 	require.NoError(t, s.cm.PutGroupInlinePolicy(ctx, "inline", "p", policyDocument(t, readWritePolicy)))
 	require.NoError(t, s.cm.PutUserInlinePolicy(ctx, "inline too", "upload", policyDocument(t, uploadPolicy)))
 
-	s.dropStoredPolicyActions(ctx)
+	s.updateStoredPolicies(ctx)
 
 	for user, want := range map[string][]string{
 		"member":     {"Admin", "List"},
@@ -312,7 +312,7 @@ func newChangingServer(t *testing.T, actions []string) (*policyActionsServer, *c
 func TestRemovingActionsKeepsOtherChanges(t *testing.T) {
 	ctx := context.Background()
 	requests := map[string]func(*policyActionsServer){
-		"start": func(s *policyActionsServer) { s.dropStoredPolicyActions(ctx) },
+		"start": func(s *policyActionsServer) { s.updateStoredPolicies(ctx) },
 	}
 	for _, request := range []string{
 		"Action=UpdateGroup&GroupName=uploaders&Disabled=true",
@@ -364,7 +364,7 @@ func TestStartRemovesActionsOfAPolicyTakenMeanwhile(t *testing.T) {
 	store.meanwhile = func() {
 		require.NoError(t, store.UpdateGroup(context.Background(), &iam_pb.Group{Name: "uploaders"}))
 	}
-	s.dropStoredPolicyActions(context.Background())
+	s.updateStoredPolicies(context.Background())
 	require.Empty(t, s.actions())
 }
 

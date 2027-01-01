@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 )
@@ -485,5 +487,17 @@ func TestAzureSinkRefusesSSECBeforeTouchingTheBlob(t *testing.T) {
 		Extended: map[string][]byte{s3_constants.SeaweedFSSSEIV: []byte("0123456789abcdef")}}
 	if err := new(AzureSink).CreateEntry("/secret", entry, nil); !errors.Is(err, s3_sse.ErrSSECNotDecryptable) {
 		t.Errorf("CreateEntry = %v, want the SSE-C refusal", err)
+	}
+}
+
+// The store is not asked for a key that it cannot hold.
+func TestAzureSinkRefusesTooLongKeys(t *testing.T) {
+	key := strings.Repeat("\u00e9", sink.MaxObjectKeyLength+1)
+	s := new(AzureSink)
+	if err := s.CreateEntry(key, &filer_pb.Entry{Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}}, nil); !errors.Is(err, filer_pb.ErrEntryNameTooLong) {
+		t.Errorf("CreateEntry = %v, want %v", err, filer_pb.ErrEntryNameTooLong)
+	}
+	if err := s.DeleteEntry(key, false, true, nil); err != nil {
+		t.Errorf("DeleteEntry = %v", err)
 	}
 }

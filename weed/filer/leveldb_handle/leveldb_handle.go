@@ -22,6 +22,7 @@ package leveldb_handle
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -52,6 +53,7 @@ var (
 // nests another one delays the reopen instead of deadlocking.
 type DB struct {
 	name        string
+	missing     bool
 	stor        storage.Storage
 	ownsStorage bool
 	opts        *opt.Options
@@ -93,6 +95,16 @@ func OpenFile(path string, o *opt.Options) (*DB, error) {
 	return d, nil
 }
 
+// Missing stands for the database at path, which does not exist: it reads as
+// empty and takes no value.
+func Missing(path string) *DB {
+	return &DB{name: path, missing: true, openErr: fmt.Errorf("leveldb %s does not exist", path)}
+}
+
+func (d *DB) IsMissing() bool {
+	return d.missing
+}
+
 func Open(stor storage.Storage, o *opt.Options) (*DB, error) {
 	o = withoutBatchTransactions(o)
 	db, err := open(stor, o, nil)
@@ -127,6 +139,9 @@ func open(stor storage.Storage, o *opt.Options, cause error) (*leveldb.DB, error
 }
 
 func (d *DB) Get(key []byte, ro *opt.ReadOptions) ([]byte, error) {
+	if d.missing {
+		return nil, leveldb.ErrNotFound
+	}
 	db, err := d.acquire()
 	if err != nil {
 		return nil, err
@@ -136,6 +151,9 @@ func (d *DB) Get(key []byte, ro *opt.ReadOptions) ([]byte, error) {
 }
 
 func (d *DB) NewIterator(slice *leveldb_util.Range, ro *opt.ReadOptions) iterator.Iterator {
+	if d.missing {
+		return iterator.NewEmptyIterator(nil)
+	}
 	db, err := d.acquire()
 	if err != nil {
 		return iterator.NewEmptyIterator(err)
@@ -277,6 +295,9 @@ func (d *DB) call(db *leveldb.DB, fn func(*leveldb.DB) error) error {
 
 // acquire returns the open database with mu held shared.
 func (d *DB) acquire() (*leveldb.DB, error) {
+	if d.missing {
+		return nil, d.openErr
+	}
 	if !d.used.Load() {
 		d.used.Store(true)
 	}

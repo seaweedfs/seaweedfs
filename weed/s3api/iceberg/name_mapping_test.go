@@ -3,6 +3,7 @@ package iceberg
 import (
 	"encoding/json"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -209,5 +210,49 @@ func TestCreateTableSetsDefaultNameMapping(t *testing.T) {
 		if mapping[i].ID() != field.ID || mapping[i].Names[0] != field.Name {
 			t.Fatalf("mapping entry %d = %v, want id %d name %s", i, mapping[i], field.ID, field.Name)
 		}
+	}
+}
+
+// Each stored name is looked at once. Comparing it with all names before it
+// takes hours for this many.
+func TestMergeMappedFieldsManyNames(t *testing.T) {
+	const count = 2_000_000
+	id := 1
+	names := make([]string, 0, count+2)
+	names = append(names, "id", "0000000")
+	for i := range count {
+		names = append(names, strconv.Itoa(1_000_000+i))
+	}
+	merged := mergeMappedFields(
+		[]iceberg.MappedField{{Names: append(names, names...), FieldID: &id}},
+		[]iceberg.MappedField{{Names: []string{"id"}, FieldID: &id}},
+	)
+	if !slices.Equal(merged[0].Names, names) {
+		t.Fatalf("merged %d names, want %d", len(merged[0].Names), len(names))
+	}
+}
+
+func TestMergeMappedFieldsSharedFieldID(t *testing.T) {
+	inner := &iceberg.StructType{FieldList: []iceberg.NestedField{
+		{ID: 0, Name: "x", Type: iceberg.PrimitiveTypes.Int64},
+		{ID: 0, Name: "y", Type: iceberg.PrimitiveTypes.Int64},
+	}}
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 0, Name: "a", Type: inner},
+		iceberg.NestedField{ID: 0, Name: "b", Type: inner},
+	)
+	var existing iceberg.NameMapping
+	if err := json.Unmarshal([]byte(`[{"names":["old"],"field-id":0,"fields":[{"names":["oldx"],"field-id":0}]}]`), &existing); err != nil {
+		t.Fatalf("parse stored mapping: %v", err)
+	}
+
+	got, err := json.Marshal(mergeMappedFields(existing, nameMappingFromSchema(schema)))
+	if err != nil {
+		t.Fatalf("marshal mapping: %v", err)
+	}
+	want := `[{"names":["a","old"],"field-id":0,"fields":[{"names":["x","oldx"],"field-id":0},{"names":["y"],"field-id":0}]},` +
+		`{"names":["b"],"field-id":0,"fields":[{"names":["x"],"field-id":0},{"names":["y"],"field-id":0}]}]`
+	if string(got) != want {
+		t.Fatalf("mapping = %s\nwant %s", got, want)
 	}
 }

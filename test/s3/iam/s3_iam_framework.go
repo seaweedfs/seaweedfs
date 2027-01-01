@@ -399,9 +399,10 @@ func (f *S3IAMTestFramework) generateSTSSessionToken(username, roleName string, 
 		"max_dur":    int64(validDuration.Seconds()), // MaxDuration
 	}
 
-	// Add custom claims (e.g., for ldap:* or jwt:* testing)
-	for k, v := range customClaims {
-		sessionClaims[k] = v
+	// What policies can know of the user, and whether an LDAP provider has it
+	if len(customClaims) > 0 {
+		sessionClaims["req_ctx"] = customClaims
+		_, sessionClaims["ldap"] = customClaims["ldap:username"]
 	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, sessionClaims)
