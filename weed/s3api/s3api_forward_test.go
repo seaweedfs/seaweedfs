@@ -292,6 +292,25 @@ func TestForwardWithoutMasters(t *testing.T) {
 	require.EqualValues(t, 3, m.asked.Load(), "a request does not wait for the masters each time")
 }
 
+func TestForwardedForABucketNotSeenYet(t *testing.T) {
+	m := &forwardingMaster{buckets: map[string]string{"new": "east"}, gateways: map[string][]string{}}
+	east, eastHandler := gatewayOf(m, "east", "key", nil, says("east"))
+	get := func() int {
+		r := httptest.NewRequest(http.MethodGet, "http://s3/new/a", nil)
+		client := fmt.Sprintf("9.9.9.9:5,0,%d", time.Now().Unix())
+		r.Header.Set(forwardedHeader, client+","+signForwarded([]byte("key"), client, r))
+		w := httptest.NewRecorder()
+		eastHandler.ServeHTTP(w, r)
+		return w.Code
+	}
+	m.isDown.Store(true)
+	require.Equal(t, http.StatusServiceUnavailable, get(), "not a 404: another group may have it")
+	require.True(t, east.bucketConfigCache.IsNegativelyCached("new"))
+	m.isDown.Store(false)
+	require.Equal(t, http.StatusOK, get())
+	require.False(t, east.bucketConfigCache.IsNegativelyCached("new"), "the handler looks again")
+}
+
 func TestForwardDoesNotRepeatAWrite(t *testing.T) {
 	m := &forwardingMaster{buckets: map[string]string{"photos": "east"}, gateways: map[string][]string{}}
 	var requests atomic.Int32

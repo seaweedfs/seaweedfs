@@ -131,12 +131,19 @@ func (s3a *S3ApiServer) forwardToFilerGroup(next http.Handler) http.Handler {
 			return
 		}
 		if r.Context().Value(forwardedKey{}) != nil {
-			if owner, found, err := s3a.forwarder.findOwner(r.Context(), bucket); err == nil && found && owner != s3a.option.FilerGroup {
+			owner, found, err := s3a.forwarder.findOwner(r.Context(), bucket)
+			if err != nil {
+				glog.Warningf("forwarded %s %s: %v", r.Method, r.URL.Path, err)
+				s3err.WriteErrorResponse(w, r, s3err.ErrServiceUnavailable)
+				return
+			}
+			if found && owner != s3a.option.FilerGroup {
 				w.Header().Set(misdirectedHeader, "1")
 				w.Header().Set("Connection", "close")        // or the other gateway sends the body to keep it open
 				w.WriteHeader(http.StatusMisdirectedRequest) // an S3 error would read the body first
 				return
 			}
+			s3a.bucketConfigCache.RemoveNegativeCache(bucket) // it may have just been made
 			next.ServeHTTP(w, r)
 			return
 		}
