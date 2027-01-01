@@ -173,6 +173,11 @@ func ValidateMetadataLocation(metadataLocation, bucketName, namespace string) er
 	if err != nil {
 		return err
 	}
+	// Only here, where a location is new: a record that has a longer one is
+	// still read and committed to.
+	if len(tablePath) > s3_constants.MaxS3ObjectKeyLength {
+		return fmt.Errorf("metadata location must not be longer than %d bytes", s3_constants.MaxS3ObjectKeyLength)
+	}
 	if !strings.HasPrefix(tablePath, namespace+"/") {
 		return fmt.Errorf("metadata location must be within namespace %s", namespace)
 	}
@@ -230,9 +235,6 @@ func validateMetadataLocationShape(metadataLocation, bucketName string) (string,
 	}
 	if bucket != bucketName {
 		return "", fmt.Errorf("metadata location must be within bucket %s", bucketName)
-	}
-	if len(tablePath) > s3_constants.MaxS3ObjectKeyLength {
-		return "", fmt.Errorf("metadata location must not be longer than %d bytes", s3_constants.MaxS3ObjectKeyLength)
 	}
 	hasSegment := false
 	for _, segment := range strings.Split(tablePath, "/") {

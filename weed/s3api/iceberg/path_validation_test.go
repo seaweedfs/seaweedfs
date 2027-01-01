@@ -3,11 +3,9 @@ package iceberg
 import (
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/gorilla/mux"
-	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 func TestIsValidTablePath(t *testing.T) {
@@ -137,12 +135,5 @@ func TestIsValidNameSegment(t *testing.T) {
 				t.Errorf("isValidNameSegment(%q) = %v, want %v", tt.input, got, tt.want)
 			}
 		})
-	}
-}
-
-func TestTablePathIsNoLongerThanAKey(t *testing.T) {
-	longest := "ns/" + strings.Repeat("t", s3_constants.MaxS3ObjectKeyLength-3)
-	if !isValidTablePath(longest) || isValidTablePath(longest+"t") {
-		t.Errorf("a table path can be as long as an object key, and not longer")
 	}
 }

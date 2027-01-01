@@ -8,10 +8,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestMetadataLocationIsNoLongerThanAKey(t *testing.T) {
-	longest := "s3://bucket/ns/" + strings.Repeat("t", s3_constants.MaxS3ObjectKeyLength-3)
-	_, err := validateMetadataLocationShape(longest, "bucket")
-	require.NoError(t, err)
-	_, err = validateMetadataLocationShape(longest+"t", "bucket")
-	require.Error(t, err)
+func TestNewMetadataLocationIsNoLongerThanAKey(t *testing.T) {
+	const file = "/metadata/v1.metadata.json"
+	longest := "s3://bucket/ns/" + strings.Repeat("t", s3_constants.MaxS3ObjectKeyLength-len("ns/"+file))
+	require.NoError(t, ValidateMetadataLocation(longest+file, "bucket", "ns"))
+	require.Error(t, ValidateMetadataLocation(longest+"t"+file, "bucket", "ns"))
+
+	// a table that is already at a longer location stays there, and moves to no other
+	stored := &tableMetadataInternal{MetadataLocation: longest + "t" + file}
+	alone := func(string) (bool, error) { return false, nil }
+	update := func(location string) error {
+		return validateUpdatedMetadataLocation(location, "bucket", "ns", "/buckets/bucket/ns/name", stored, alone)
+	}
+	require.NoError(t, update(longest+"t/metadata/v2.metadata.json"))
+	require.Error(t, update(longest+"u/metadata/v2.metadata.json"))
 }
