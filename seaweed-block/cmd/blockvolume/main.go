@@ -187,6 +187,7 @@ type flags struct {
 	namedAt              string
 	namedOpen            layout.At
 	durableGeometryGiven bool
+	durableBlocksGiven   bool   // --durable-blocks itself
 	expectSize           uint64 // of its wish: what `sw-block host` has counted for it
 	// The operator's RESTORE of a named volume whose holder is gone,
 	// given instead of --at: the record's version as shown, the holder it
@@ -391,6 +392,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.Visit(func(fl *flag.Flag) {
 		if fl.Name == "durable-blocks" || fl.Name == "durable-blocksize" {
 			f.durableGeometryGiven = true
+			f.durableBlocksGiven = f.durableBlocksGiven || fl.Name == "durable-blocks"
 		}
 		if fl.Name == "memory-limit-mib" {
 			memoryFlagSet = true
@@ -811,18 +813,14 @@ func durableCreateGeometry(f flags) (uint32, int, error) {
 	return uint32(f.durableBlocks), int(f.durableBlockSize), nil
 }
 
-// durableGrowBytes is the size that a smaller existing volume is given: that of
-// the flags, or 0, it keeps its size, without them. Flags that no volume can
-// have (they are not checked for an existing one) give a size that is refused.
-func durableGrowBytes(f flags) uint64 {
-	blocks, blockSize := uint64(f.durableBlocks), uint64(f.durableBlockSize)
-	switch {
-	case !f.durableGeometryGiven:
+// durableGrowBlocks is the number of blocks that a smaller existing volume is
+// given, or 0, it keeps its size, without --durable-blocks: the block size is
+// that of the volume, so --durable-blocksize asks for no other size.
+func durableGrowBlocks(f flags) uint64 {
+	if !f.durableBlocksGiven {
 		return 0
-	case geometry.ValidateBlockGeometry(blocks, blockSize) != nil:
-		return math.MaxUint64
 	}
-	return blocks * blockSize
+	return uint64(f.durableBlocks)
 }
 
 func runVolume(f flags, exits *processExit) int {
@@ -931,7 +929,7 @@ func runVolume(f flags, exits *processExit) int {
 			StorageRoot:                   f.durableRoot,
 			BlockSize:                     blockSize,
 			NumBlocks:                     blocks,
-			GrowToBytes:                   durableGrowBytes(f),
+			GrowToBlocks:                  durableGrowBlocks(f),
 			AckNeedsReplicas:              f.replicationAck != "best-effort",
 			ChunkBlocks:                   durable.DefaultChunkBlocks,
 			WALRetentionLSNs:              f.walRetentionLSNs,

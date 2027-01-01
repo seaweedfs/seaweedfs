@@ -181,8 +181,10 @@ type WALStore struct {
 	// onFault is told of the first such fault before anybody else learns of it:
 	// until it returns no caller has the error and the store does not say that
 	// it stopped. A second fault waits for the same call (WALStoreOptions.OnFault).
-	onFault   func(error)
-	faultOnce sync.Once
+	onFault func(error)
+	// onProgress is told of the slices a Grow has synced (WALStoreOptions.RecoveryProgress).
+	onProgress func(RecoveryPhase, uint64)
+	faultOnce  sync.Once
 	// recordSyncStops: a failed sync of another local file of the copy is such a
 	// fault too (WALStoreOptions.RecordSyncStops).
 	recordSyncStops bool

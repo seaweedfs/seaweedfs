@@ -23,6 +23,20 @@ func TestRecoveryProgress_CountingEntriesOutliveTheTotalWindow(t *testing.T) {
 	}
 }
 
+// A volume that is made larger at its start is recovered already.
+func TestRecoveryProgress_AGrowAfterTheRecoveryRenews(t *testing.T) {
+	h, clk := watchdogHost(t, 30*time.Second)
+	h.applyFixtureFact(selfPrimaryFact(1))
+	h.ReportRecoveryProgress(storage.RecoveryReclaim, 1)
+	for done := uint64(1); done <= 4; done++ {
+		clk.advance(20 * time.Second)
+		h.ReportRecoveryProgress(storage.RecoveryGrow, done)
+	}
+	if got := h.UnhealthyReason(); got != "" {
+		t.Fatalf("a grow that goes on reads as %q", got)
+	}
+}
+
 func TestRecoveryProgress_RepeatedAttachPreparationDoesNotRenew(t *testing.T) {
 	h, clk := watchdogHost(t, 30*time.Second)
 	h.applyFixtureFact(selfPrimaryFact(1))

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -118,7 +119,7 @@ func (s *WALStore) lengthenFile(from, to int64) error {
 		}
 	}
 	sync := func() error { return s.syncFile(nil, func() error { return prezeroSync(s.fd) }) }
-	if err := prezeroNewStore(s.fd, sync, from, to, nil); err != nil {
+	if err := prezeroNewStore(s.fd, sync, from, to, newRecoveryReporter(WithRecoveryProgress(context.Background(), s.onProgress), RecoveryGrow)); err != nil {
 		return err
 	}
 	return s.syncFile(nil, s.fd.Sync)

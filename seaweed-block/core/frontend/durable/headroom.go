@@ -63,13 +63,14 @@ func (p *DurableProvider) lowHeadroom(path string, size int64) error {
 	return fmt.Errorf("%s has %d bytes free, less than the volume's remaining growth %d + WAL %d", p.cfg.StorageRoot, have, growth, storage.DefaultWALBytes)
 }
 
-// growToConfigured makes a store that is smaller than cfg.GrowToBytes that
-// large. When it cannot, the volume is served at the size it has.
-func (p *DurableProvider) growToConfigured(volumeID string, ws *storage.WALStore) {
+// growToConfigured gives a store that has fewer than cfg.GrowToBlocks blocks that
+// many. When it cannot, the volume is served at the size it has. An error says
+// that the store has stopped, because a sync failed: it cannot serve.
+func (p *DurableProvider) growToConfigured(volumeID string, ws *storage.WALStore) error {
 	blockSize := uint64(ws.BlockSize())
-	have, want := uint64(ws.NumBlocks()), p.cfg.GrowToBytes/blockSize
+	have, want := uint64(ws.NumBlocks()), p.cfg.GrowToBlocks
 	if want <= have {
-		return
+		return nil
 	}
 	err := geometry.ValidateBlockGeometry(want, blockSize)
 	if err == nil && p.cfg.AckNeedsReplicas {
@@ -81,9 +82,13 @@ func (p *DurableProvider) growToConfigured(volumeID string, ws *storage.WALStore
 	if err == nil {
 		err = ws.Grow(uint32(want))
 	}
+	if stopped := ws.Stopped(); stopped != nil {
+		return fmt.Errorf("durable: volume %s could not get %d blocks, it has %d: %w", volumeID, want, have, stopped)
+	}
 	if err != nil {
 		log.Printf("durable: WARNING volume %s stays at %d blocks, not the %d it was started with: %v", volumeID, have, want, err)
-		return
+		return nil
 	}
 	log.Printf("durable: volume %s is larger: %d blocks, it had %d", volumeID, want, have)
+	return nil
 }

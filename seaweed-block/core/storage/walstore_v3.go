@@ -475,7 +475,7 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 		}
 	}
 	s, err := openInitializedV3(path, f, &sb, metadata, opts.SpaceBack, func(s *WALStore) error {
-		s.onFault, s.recordSyncStops = opts.OnFault, opts.RecordSyncStops
+		s.onFault, s.recordSyncStops, s.onProgress = opts.OnFault, opts.RecordSyncStops, opts.RecoveryProgress
 		v := &walStoreV3State{}
 		v.layoutFresh.Store(d.LayoutSet && d.LayoutFresh)
 		v.pub = newDescriptorPublisherV3(d, id, other, descriptorIOV3{

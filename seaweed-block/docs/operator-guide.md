@@ -243,8 +243,8 @@ SeaweedFS on a trusted network; blockmaster's mTLS covers its own control API on
 
 ## Size a host
 
-- **Geometry:** a volume's size is `--durable-blocks` x `--durable-blocksize` on `blockvolume`. It must equal
-  `size_bytes` in the cluster spec (for example 65536 x 4096 = 268435456). A `walstore` volume can get larger later:
+- **Geometry:** a volume's size is `--durable-blocks` x `--durable-blocksize` on `blockvolume`. At the first start it must
+  equal `size_bytes` in the cluster spec (for example 65536 x 4096 = 268435456). A `walstore` volume can get larger later:
   see [Make a volume larger](standalone-deployment.md#make-a-volume-larger).
   A first start whose `--durable-blocks` or `--durable-blocksize` disagrees with the volume record is refused before
   any local store is created: it exits 78 (the unit does not restart it) with a line `geometry_mismatch: --durable-blocks

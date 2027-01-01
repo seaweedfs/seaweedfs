@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -138,8 +137,9 @@ func TestExistingDurableVolumeDisappearsDoesNotCreateFromIgnoredFlags(t *testing
 	}
 }
 
-// A smaller existing volume is given the size of the flags only when they are
-// given: their default is no size anyone asked for.
+// A smaller existing volume is given the blocks of --durable-blocks, and only if
+// that is given: its default is no size anyone asked for, and a block size asks
+// for none either.
 func TestAnExistingVolumeGrowsToTheFlagsThatAreGiven(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "v1.bin"), nil, 0o600); err != nil {
@@ -150,17 +150,18 @@ func TestAnExistingVolumeGrowsToTheFlagsThatAreGiven(t *testing.T) {
 		want uint64
 	}{
 		{nil, 0},
-		{[]string{"--durable-blocks=65536"}, 256 << 20},
-		{[]string{"--durable-blocks=65536", "--durable-blocksize=512"}, 32 << 20},
+		{[]string{"--durable-blocks=65536"}, 65536},
+		{[]string{"--durable-blocksize=4096"}, 0},
+		{[]string{"--durable-blocks=65536", "--durable-blocksize=512"}, 65536},
 		{[]string{"--durable-blocks=0"}, 0},
-		{[]string{"--durable-blocks=4294967295", "--durable-blocksize=4294967295"}, math.MaxUint64},
+		{[]string{"--durable-blocks=4294967296"}, 1 << 32},
 	} {
 		f, err := parseFlags(append(append(phase150RequiredBlockvolumeArgs(), "--volume-id=v1", "--durable-root="+root), c.args...))
 		if err != nil {
 			t.Fatalf("%v: %v", c.args, err)
 		}
-		if got := durableGrowBytes(f); got != c.want {
-			t.Errorf("%v: %d bytes, want %d", c.args, got, c.want)
+		if got := durableGrowBlocks(f); got != c.want {
+			t.Errorf("%v: %d blocks, want %d", c.args, got, c.want)
 		}
 	}
 }

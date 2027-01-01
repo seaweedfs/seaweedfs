@@ -12,15 +12,14 @@ import (
 // FIEMAP with SYNC resolves delayed allocation before inspecting the mapping.
 // Reject holes, unknown/delayed mappings and unwritten extents; fallocate alone
 // does not satisfy the initialized-file experiment's precondition.
-// verifyInitializedFile refuses a file with a hole or an unwritten extent at or
-// above from.
-func verifyInitializedFile(f *os.File, from int64) error { return verifyAllocatedFile(f, from, true) }
+// verifyInitializedFile refuses a file with a hole or an unwritten extent in
+// [from, to). What is above to is not looked at: a longer Grow that failed can
+// have left a hole there.
+func verifyInitializedFile(f *os.File, from, to int64) error {
+	return verifyAllocatedFile(f, from, to, true)
+}
 
-func verifyAllocatedFile(f *os.File, from int64, written bool) error {
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
+func verifyAllocatedFile(f *os.File, from, to int64, written bool) error {
 	type extent struct {
 		Logical, Physical, Length uint64
 		Reserved                  [2]uint64
@@ -32,8 +31,7 @@ func verifyAllocatedFile(f *os.File, from int64, written bool) error {
 		Flags, Mapped, Count, Reserved uint32
 		Extents                        [128]extent
 	}
-	end := uint64(info.Size())
-	covered := uint64(from)
+	covered, end := uint64(from), uint64(to)
 	for covered < end {
 		m := mapping{Start: covered, Length: end - covered, Flags: 1, Count: 128}
 		_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), 0xc020660b, uintptr(unsafe.Pointer(&m)))

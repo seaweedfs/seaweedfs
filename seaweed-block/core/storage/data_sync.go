@@ -136,7 +136,7 @@ func prezeroNewStore(f *os.File, sync func() error, from, size int64, progress *
 	if err != nil {
 		return err
 	}
-	if err := verifyInitializedFile(f, from); err != nil {
+	if err := verifyInitializedFile(f, from, size); err != nil {
 		return fmt.Errorf("storage: prezero verification: %w", err)
 	}
 	log.Printf("storage: prezero FIEMAP verified initialized file=%s bytes=%d", f.Name(), size-from)
