@@ -146,13 +146,14 @@ From the checkout's `seaweed-block` directory:
 sw-block ops generate-helm-values \
   --out values.day1.yaml \
   --image ghcr.io/seaweedfs/seaweed-block:$TAG \
-  --csi-image ghcr.io/seaweedfs/seaweed-block-csi:$TAG \
-  --pool-size 100GiB
+  --csi-image ghcr.io/seaweedfs/seaweed-block-csi:$TAG
 ```
 
-`--pool-size` is the largest volume that a node takes, 1 GiB without it. A
-larger PVC is Bound, but its volume gets no replica and its pod does not start.
-The size is not checked against the disk.
+The largest volume that a node takes is 1 GiB. A larger PVC is Bound, but its
+volume gets no replica and its pod does not start. For another size add, for
+example, `--pool-size 100GiB` with a release after v1.3.2. Up to v1.3.2 set
+`totalBytes` and `freeBytes`, in bytes, of each of `blockNodes` in
+`values.day1.yaml`. The size is not checked against the disk.
 
 From v1.3.0 on you can leave out `--image` and `--csi-image`: the chart then starts the images of its own release.
 
