@@ -21,10 +21,18 @@ import (
 type filerGroupMaster struct {
 	createFolderMaster
 	filers map[string]string // by group
+	s3     map[string]string // endpoint by group
 }
 
 func (m *filerGroupMaster) ListClusterNodes(_ context.Context, req *master_pb.ListClusterNodesRequest) (*master_pb.ListClusterNodesResponse, error) {
 	resp := &master_pb.ListClusterNodesResponse{}
+	if req.ClientType == cluster.S3Type {
+		for filerGroup, endpoint := range m.s3 {
+			if req.AllFilerGroups || req.FilerGroup == filerGroup {
+				resp.ClusterNodes = append(resp.ClusterNodes, &master_pb.ListClusterNodesResponse_ClusterNode{Address: "127.0.0.1:1", FilerGroup: filerGroup, S3Endpoint: endpoint})
+			}
+		}
+	}
 	if req.ClientType != cluster.FilerType {
 		return resp, nil
 	}
@@ -118,6 +126,53 @@ func TestFilerGroupPagesNeedALogin(t *testing.T) {
 	}
 	if len(filers["g1"].entries) != 0 {
 		t.Error("written without a login")
+	}
+}
+
+// S3 users belong to a filer group, and the admin password to the cluster.
+func TestLoginsAcrossFilerGroups(t *testing.T) {
+	master := &filerGroupMaster{filers: map[string]string{}, s3: map[string]string{}}
+	gateways := map[string]*fakeS3Gateway{}
+	for i := range maxFilerGroupViews + 2 {
+		master.filers[fmt.Sprintf("g%d", i)] = "127.0.0.1:1"
+	}
+	for _, filerGroup := range []string{"g0", "g1"} {
+		gateways[filerGroup] = newFakeS3Gateway(t)
+		master.s3[filerGroup] = gateways[filerGroup].URL
+	}
+	gateways["g1"].setSecrets(map[string]string{portalTestKey: "another-secret"})
+	masterAddress := serveCreateFolderTest(t, func(s *grpc.Server) { master_pb.RegisterSeaweedServer(s, master) })
+	adminServer := dash.NewAdminServer(masterAddress, "", nil, "", 0, 0, "")
+	t.Cleanup(adminServer.Shutdown)
+	router := mux.NewRouter()
+	NewAdminHandlers(adminServer, sessions.NewCookieStore([]byte("a-32-byte-key-for-session-tests!"))).SetupRoutes(router, true, "admin", "password", "", "", true)
+	browser := func() *portalBrowser {
+		return &portalBrowser{t: t, handler: router, cookies: map[string]*http.Cookie{}}
+	}
+
+	user := browser()
+	if target := user.login("/filer-group/g1", portalTestKey, portalTestSecret); !strings.HasPrefix(target, "/filer-group/g1/login?error=") {
+		t.Errorf("a key of g0 in g1 leads to %s", target)
+	}
+	if target := user.login("/filer-group/g0", portalTestKey, portalTestSecret); target != "/filer-group/g0/portal" {
+		t.Fatalf("a login in g0 leads to %s", target)
+	}
+	if w := user.get("/filer-group/g1/portal"); w.Code != http.StatusSeeOther {
+		t.Errorf("a session of g0 opens the portal of g1: %d", w.Code)
+	}
+	for i := 1; i < maxFilerGroupViews+2; i++ {
+		browser().get(fmt.Sprintf("/filer-group/g%d/login", i))
+	}
+	if w := user.get("/filer-group/g0/portal"); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `href="/filer-group/g0/portal/buckets/app-a"`) {
+		t.Errorf("the session is gone with the view: %d %s", w.Code, w.Body)
+	}
+
+	guesser := browser()
+	for i := range 10 {
+		guesser.login(fmt.Sprintf("/filer-group/g%d", i), "admin", "wrong")
+	}
+	if target := guesser.login("/filer-group/g11", "admin", "password"); !strings.Contains(target, "Too+many") {
+		t.Errorf("after 10 wrong admin passwords in 10 groups, the next login leads to %s", target)
 	}
 }
 

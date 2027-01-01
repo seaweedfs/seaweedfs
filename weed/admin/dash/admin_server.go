@@ -112,6 +112,12 @@ func getCollectionName(filerGroup, bucketName string) string {
 	return bucketName
 }
 
+// signInState is what the server remembers about logins.
+type signInState struct {
+	loginLimiter   loginLimiter
+	portalSessions portalSessions
+}
+
 type AdminServer struct {
 	// clusterServer is set in a view of one filer group, see ForFilerGroup.
 	clusterServer *AdminServer
@@ -186,8 +192,7 @@ type AdminServer struct {
 	// (s3.public_endpoint); discovered S3 servers are the fallback.
 	s3PublicEndpoint string
 
-	loginLimiter   loginLimiter
-	portalSessions portalSessions
+	signInState
 
 	// uploadMaxSize caps the total bytes of one file browser upload; 0 means no limit.
 	uploadMaxSize int64

@@ -86,6 +86,15 @@ func (s *AdminServer) ForFilerGroup(filerGroup string) *AdminServer {
 	return view
 }
 
+// signIns returns the logins that all views share: a view can be built again at
+// any time, and the admin password has one limit, not one per filer group.
+func (s *AdminServer) signIns() *signInState {
+	if s.clusterServer != nil {
+		return s.clusterServer.signIns()
+	}
+	return &s.signInState
+}
+
 // clusterNodesRequest asks for the nodes of every filer group this server
 // manages, where listClusterNodesRequest asks for those of its own group.
 func (s *AdminServer) clusterNodesRequest(clientType string) *master_pb.ListClusterNodesRequest {

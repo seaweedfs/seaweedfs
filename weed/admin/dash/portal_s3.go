@@ -54,7 +54,7 @@ func (s *AdminServer) signInWithS3Key(r *http.Request, accessKey, secretKey stri
 	if err != nil {
 		return nil, err
 	}
-	session := &PortalSession{AccessKey: accessKey, secretKey: secretKey}
+	session := &PortalSession{AccessKey: accessKey, filerGroup: s.filerGroup, secretKey: secretKey}
 	if err := probeS3Key(ctx, r, endpoint, region, session); err != nil {
 		return nil, err
 	}
