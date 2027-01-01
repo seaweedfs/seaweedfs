@@ -526,7 +526,7 @@ func TestTierMoveDatFromRemote_LeftoverDat(t *testing.T) {
 
 	dir := t.TempDir()
 	const vid = needle.VolumeId(74)
-	_, localDat := tierUpVolumeOnDisk(t, dir, vid, b)
+	key, localDat := tierUpVolumeOnDisk(t, dir, vid, b)
 	store := newTierTestStore(t, dir)
 	v := store.GetVolume(vid)
 	if v == nil {
@@ -557,7 +557,24 @@ func TestTierMoveDatFromRemote_LeftoverDat(t *testing.T) {
 		t.Error("the volume left the remote object after a cut download")
 	}
 
+	// Another object took the key: it is shorter than what was uploaded.
 	backend.BackendStorages[tierTestBackendName] = b
+	object := filepath.Join(b.root, key)
+	if err := os.WriteFile(object, localDat[:len(localDat)-8], 0644); err != nil {
+		t.Fatal(err)
+	}
+	last := &volume_server_pb.VolumeTierMoveDatFromRemoteRequest{VolumeId: uint32(vid)}
+	if err := vs.VolumeTierMoveDatFromRemote(last, &fakeTierStream{}); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("download of a shorter object: %v, want FailedPrecondition", err)
+	}
+	check(kept)
+	if !v.HasRemoteFile() || !b.objectExists(key) {
+		t.Error("the volume left the remote object, or deleted it, after a download of another size")
+	}
+
+	if err := os.WriteFile(object, localDat, 0644); err != nil {
+		t.Fatal(err)
+	}
 	if err := vs.VolumeTierMoveDatFromRemote(req, &fakeTierStream{}); err != nil {
 		t.Fatal(err)
 	}

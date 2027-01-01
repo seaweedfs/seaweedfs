@@ -14,6 +14,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // VolumeTierMoveDatFromRemote copy dat file from a remote tier to local volume server
@@ -78,10 +81,14 @@ func (vs *VolumeServer) VolumeTierMoveDatFromRemote(req *volume_server_pb.Volume
 	// only replaced by a complete one.
 	datFileName := v.FileName(".dat")
 	stagedDatFileName := datFileName + ".tmp"
-	_, err = backendStorage.DownloadFile(stagedDatFileName, storageKey, fn, clampTierConcurrency(int(req.Concurrency)))
+	size, err := backendStorage.DownloadFile(stagedDatFileName, storageKey, fn, clampTierConcurrency(int(req.Concurrency)))
 	if err != nil {
 		os.Remove(stagedDatFileName)
 		return fmt.Errorf("backend %s copy file %s: %v", storageName, datFileName, err)
+	}
+	if want := files[0].GetFileSize(); want > 0 && uint64(size) != want {
+		os.Remove(stagedDatFileName)
+		return status.Errorf(codes.FailedPrecondition, "volume %d: %s on %s has %d bytes, the volume has %d", v.Id, storageKey, storageName, size, want)
 	}
 	if remoteFileModifiedTime > 0 {
 		modifiedTime := time.Unix(int64(remoteFileModifiedTime), 0)
