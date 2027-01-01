@@ -538,21 +538,13 @@ func (p *OIDCProvider) Authenticate(ctx context.Context, token string) (*provide
 	// Map claims to roles using configured role mapping
 	roles := p.mapClaimsToRolesWithConfig(claims)
 
-	// Create attributes map and add roles
-	attributes := make(map[string]string)
-	if len(roles) > 0 {
-		// Store roles as a comma-separated string in attributes
-		attributes["roles"] = strings.Join(roles, ",")
-	}
-
 	// Store all additional claims as attributes
+	attributes := make(map[string]interface{})
 	processedClaims := map[string]struct{}{
 		// user / business claims already handled elsewhere
-		"sub":    {},
-		"email":  {},
-		"name":   {},
-		"groups": {},
-		"roles":  {},
+		"sub":   {},
+		"email": {},
+		"name":  {},
 		// standard structural OIDC/JWT claims that should not be exposed as attributes
 		"iss": {},
 		"aud": {},
@@ -567,12 +559,8 @@ func (p *OIDCProvider) Authenticate(ctx context.Context, token string) (*provide
 			continue
 		}
 		if _, isProcessed := processedClaims[key]; !isProcessed {
-			if strValue, ok := value.(string); ok {
-				attributes[key] = strValue
-			} else if jsonValue, err := json.Marshal(value); err == nil {
-				attributes[key] = string(jsonValue)
-			} else {
-				glog.Warningf("failed to marshal claim %q to JSON for OIDC attributes: %v", key, err)
+			if attribute := ClaimAttribute(value); attribute != nil {
+				attributes[key] = attribute
 			}
 		}
 	}
@@ -598,6 +586,65 @@ func (p *OIDCProvider) Authenticate(ctx context.Context, token string) (*provide
 	}
 
 	return identity, nil
+}
+
+// ClaimAttribute returns a claim as policies compare it: as text, a list as the text of each of its
+// values, and nil if it has none. It is never a bool, which would pass for a flag that the server
+// sets. Objects, and lists in a list, are JSON. Numbers have to be a json.Number to be exact.
+func ClaimAttribute(claim interface{}) interface{} {
+	switch v := claim.(type) {
+	case nil:
+		return nil
+	case string:
+		return v
+	case []interface{}:
+		var values []string
+		for _, item := range v {
+			switch item := item.(type) {
+			case nil:
+			case string:
+				values = append(values, item)
+			default:
+				values = append(values, claimJSON(item))
+			}
+		}
+		if len(values) == 0 {
+			return nil
+		}
+		return values
+	}
+	return claimJSON(claim)
+}
+
+// claimJSON returns a claim, which was decoded from JSON, as JSON. A number such as 1e6 or 7.0 is
+// written as encoding/json writes it, a whole number with each of its digits.
+func claimJSON(claim interface{}) string {
+	text, _ := json.Marshal(plainNumbers(claim))
+	return string(text)
+}
+
+func plainNumbers(claim interface{}) interface{} {
+	switch v := claim.(type) {
+	case json.Number:
+		if strings.ContainsAny(v.String(), ".eE") {
+			if value, err := v.Float64(); err == nil {
+				return value
+			}
+		}
+	case []interface{}:
+		items := make([]interface{}, len(v))
+		for i, item := range v {
+			items[i] = plainNumbers(item)
+		}
+		return items
+	case map[string]interface{}:
+		members := make(map[string]interface{}, len(v))
+		for name, member := range v {
+			members[name] = plainNumbers(member)
+		}
+		return members
+	}
+	return claim
 }
 
 // GetUserInfo retrieves user information from the UserInfo endpoint
@@ -663,7 +710,9 @@ func (p *OIDCProvider) getUserInfoWithToken(ctx context.Context, userID, accessT
 
 	// Parse JSON response
 	var userInfo map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&userInfo); err != nil {
+	decoder := json.NewDecoder(resp.Body)
+	decoder.UseNumber()
+	if err := decoder.Decode(&userInfo); err != nil {
 		return nil, fmt.Errorf("failed to decode UserInfo response: %v", err)
 	}
 
@@ -720,7 +769,7 @@ func (p *OIDCProvider) ValidateToken(ctx context.Context, token string) (*provid
 		default:
 			return nil, fmt.Errorf("unsupported signing method: %v", token.Header["alg"])
 		}
-	}, jwt.WithExpirationRequired())
+	}, jwt.WithExpirationRequired(), jwt.WithJSONNumber())
 
 	if err != nil {
 		// Use JWT library's typed errors for robust error checking
@@ -804,8 +853,8 @@ func (p *OIDCProvider) ValidateToken(ctx context.Context, token string) (*provid
 			case float64:
 				*target = time.Unix(int64(v), 0)
 			case json.Number:
-				if intVal, err := v.Int64(); err == nil {
-					*target = time.Unix(intVal, 0)
+				if seconds, err := v.Float64(); err == nil {
+					*target = time.Unix(int64(seconds), 0)
 				}
 			}
 		}
@@ -1170,7 +1219,7 @@ func (p *OIDCProvider) parseECKey(key *JWK) (*ecdsa.PublicKey, error) {
 func (p *OIDCProvider) mapUserInfoToIdentity(userInfo map[string]interface{}) *providers.ExternalIdentity {
 	identity := &providers.ExternalIdentity{
 		Provider:   p.name,
-		Attributes: make(map[string]string),
+		Attributes: make(map[string]interface{}),
 	}
 
 	// Map standard OIDC claims
@@ -1234,10 +1283,8 @@ func (p *OIDCProvider) mapUserInfoToIdentity(userInfo map[string]interface{}) *p
 	// Store all additional claims as attributes
 	for key, value := range userInfo {
 		if key != "sub" && key != "email" && key != "name" && key != "groups" {
-			if strValue, ok := value.(string); ok {
-				identity.Attributes[key] = strValue
-			} else if jsonValue, err := json.Marshal(value); err == nil {
-				identity.Attributes[key] = string(jsonValue)
+			if attribute := ClaimAttribute(value); attribute != nil {
+				identity.Attributes[key] = attribute
 			}
 		}
 	}

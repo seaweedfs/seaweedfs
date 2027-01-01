@@ -309,6 +309,7 @@ func TestG15e_BlockmasterLauncherTickRemovesManifestAfterVolumeDelete(t *testing
 	if err := runLifecycleLauncherTick(h, f); err != nil {
 		t.Fatalf("first launcher tick: %v", err)
 	}
+	launcherLeavesUnknownVolumes(t, h, f)
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("manifest missing before delete: %v", err)
 	}

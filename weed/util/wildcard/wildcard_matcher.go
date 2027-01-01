@@ -2,6 +2,7 @@ package wildcard
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -268,7 +269,8 @@ func segmentMatchesAt[C character](pattern []C, literal []bool, start, end int, 
 
 // findSegment returns the first offset of str from pos on where pattern[start:end],
 // which has no star, matches, or -1. The text between two '?' is searched as one
-// run, and no run reads a byte of str twice.
+// run, and no run reads a byte of str twice. With many runs, all characters of the
+// segment are followed together, 64 to a word.
 func findSegment[C character](pattern []C, literal []bool, start, end int, str []C, pos int) int {
 	var runs []textRun[C]
 	for i := start; i < end; i++ {
@@ -279,6 +281,9 @@ func findSegment[C character](pattern []C, literal []bool, start, end int, str [
 		if i > runStart {
 			runs = append(runs, newTextRun(pattern[runStart:i], runStart-start))
 		}
+	}
+	if len(runs) > wordsFor(end-start) {
+		return findBitParallel(pattern, literal, start, end, str, pos)
 	}
 	lastPos := len(str) - (end - start)
 	for agreed, i := 0, 0; agreed < len(runs); i = (i + 1) % len(runs) {
@@ -292,6 +297,57 @@ func findSegment[C character](pattern []C, literal []bool, start, end int, str [
 		agreed++
 	}
 	return pos
+}
+
+func wordsFor(bits int) int { return (bits + 63) / 64 }
+
+// findBitParallel is findSegment with the Shift-And algorithm: bit i of state tells
+// that the last i+1 characters of str match the first i+1 of the segment.
+func findBitParallel[C character](pattern []C, literal []bool, start, end int, str []C, pos int) int {
+	words := wordsFor(end - start)
+	wild := make([]uint64, words)
+	places := make(map[C][]int)
+	for i := start; i < end; i++ {
+		if bit := i - start; isWildcardAt(pattern, literal, i, '?') {
+			wild[bit/64] |= 1 << (bit % 64)
+		} else {
+			places[pattern[i]] = append(places[pattern[i]], bit)
+		}
+	}
+	// Only characters with more places than words, at most 64, get a mask of their own,
+	// so the masks do not take more room than the segment.
+	masks := make(map[C][]uint64)
+	for c, bits := range places {
+		if len(bits) > words {
+			mask := slices.Clone(wild)
+			for _, bit := range bits {
+				mask[bit/64] |= 1 << (bit % 64)
+			}
+			masks[c] = mask
+			delete(places, c)
+		}
+	}
+	state, shifted := make([]uint64, words), make([]uint64, words)
+	lastBit := end - start - 1
+	for i := pos; i < len(str); i++ {
+		mask, found := masks[str[i]]
+		if !found {
+			mask = wild
+		}
+		carry := uint64(1)
+		for w, bits := range state {
+			shifted[w] = bits<<1 | carry
+			carry = bits >> 63
+			state[w] = shifted[w] & mask[w]
+		}
+		for _, bit := range places[str[i]] {
+			state[bit/64] |= shifted[bit/64] & (1 << (bit % 64))
+		}
+		if state[lastBit/64]&(1<<(lastBit%64)) != 0 {
+			return i - lastBit
+		}
+	}
+	return -1
 }
 
 // textRun finds text with Knuth-Morris-Pratt and keeps its place between calls.

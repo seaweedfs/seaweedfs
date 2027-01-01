@@ -3,6 +3,7 @@ package s3tables
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -17,10 +18,30 @@ type TableBucket struct {
 	Format         string    `json:"format,omitempty"`
 }
 
+// maxEncryptionConfigurationSize has room for an algorithm and a key ARN.
+const maxEncryptionConfigurationSize = 1024
+
+// EncryptionConfiguration is the encryptionConfiguration of a request. Its
+// length is checked before it is decoded: nested JSON takes many times its
+// length in memory.
+type EncryptionConfiguration map[string]interface{}
+
+func (c *EncryptionConfiguration) UnmarshalJSON(data []byte) error {
+	if len(data) > maxEncryptionConfigurationSize {
+		return fmt.Errorf("encryptionConfiguration is longer than %d bytes", maxEncryptionConfigurationSize)
+	}
+	var cfg map[string]interface{} // a repeated field replaces the one before
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return err
+	}
+	*c = cfg
+	return nil
+}
+
 type CreateTableBucketRequest struct {
-	Name                    string                 `json:"name"`
-	Tags                    map[string]string      `json:"tags,omitempty"`
-	EncryptionConfiguration map[string]interface{} `json:"encryptionConfiguration,omitempty"`
+	Name                    string                  `json:"name"`
+	Tags                    map[string]string       `json:"tags,omitempty"`
+	EncryptionConfiguration EncryptionConfiguration `json:"encryptionConfiguration,omitempty"`
 	// Format is the table format this bucket holds. A bucket is a catalog and a
 	// catalog serves one protocol, so declaring it here is what lets a caller be
 	// told where to connect. Empty means ICEBERG, which is what AWS S3 Tables

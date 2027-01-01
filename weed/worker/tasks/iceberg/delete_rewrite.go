@@ -91,6 +91,7 @@ func collectDeleteRewriteGroups(
 ) (map[string]*deleteRewriteGroup, []iceberg.ManifestEntry, error) {
 	groups := make(map[string]*deleteRewriteGroup)
 	var allPositionEntries []iceberg.ManifestEntry
+	var reader s3tables.ManifestReader
 
 	for _, mf := range manifests {
 		if mf.ManifestContent() != iceberg.ManifestContentDeletes {
@@ -101,7 +102,7 @@ func collectDeleteRewriteGroups(
 		if err != nil {
 			return nil, nil, fmt.Errorf("read delete manifest %s: %w", mf.FilePath(), err)
 		}
-		entries, err := s3tables.ReadManifest(mf, manifestData, true, specs, schema)
+		entries, err := reader.ReadManifest(mf, manifestData, true, specs, schema)
 		if err != nil {
 			return nil, nil, fmt.Errorf("parse delete manifest %s: %w", mf.FilePath(), err)
 		}
@@ -303,7 +304,8 @@ func (h *Handler) rewritePositionDeleteFiles(
 	if err != nil {
 		return "", nil, fmt.Errorf("read manifest list: %w", err)
 	}
-	manifests, err := s3tables.ReadManifestList(manifestListData)
+	var reader s3tables.ManifestReader
+	manifests, err := reader.ReadManifestList(manifestListData)
 	if err != nil {
 		return "", nil, fmt.Errorf("parse manifest list: %w", err)
 	}
@@ -325,7 +327,7 @@ func (h *Handler) rewritePositionDeleteFiles(
 			if readErr != nil {
 				return "", nil, fmt.Errorf("read delete manifest %s: %w", mf.FilePath(), readErr)
 			}
-			entries, parseErr := s3tables.ReadManifest(mf, manifestData, true, specs, schema)
+			entries, parseErr := reader.ReadManifest(mf, manifestData, true, specs, schema)
 			if parseErr != nil {
 				return "", nil, fmt.Errorf("parse delete manifest %s: %w", mf.FilePath(), parseErr)
 			}

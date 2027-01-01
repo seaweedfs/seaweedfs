@@ -48,7 +48,7 @@ func TestRepairReadsSchemaNamesLikeOtherReaders(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newFakeManifestStore()
 			store.files[location] = tc.list
-			_, changed, err := repairManifestList(context.Background(), store, relTableLocation, location)
+			_, changed, err := newManifestRepair(store, relTableLocation).repairManifestList(context.Background(), location)
 			if changed != tc.ok || (err == nil) != tc.ok {
 				t.Errorf("changed=%v err=%v, want repaired=%v", changed, err, tc.ok)
 			}

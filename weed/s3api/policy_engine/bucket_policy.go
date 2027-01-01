@@ -2,6 +2,7 @@ package policy_engine
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -26,6 +27,9 @@ func ValidateBucketPolicy(policyDoc *PolicyDocument, bucket string) error {
 		// Bucket policies must have Principal
 		if statement.Principal == nil {
 			return fmt.Errorf("statement %d: bucket policies must specify a Principal", i)
+		}
+		if principals := statement.Principal.Strings(); len(principals) == 0 || slices.Contains(principals, "") {
+			return fmt.Errorf("statement %d: Principal must not be empty", i)
 		}
 
 		// Validate resources refer to this bucket

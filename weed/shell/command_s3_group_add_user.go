@@ -6,8 +6,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func init() {
@@ -47,42 +51,24 @@ func (c *commandS3GroupAddUser) Do(args []string, commandEnv *CommandEnv, writer
 	}
 
 	return commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
-		resp, err := client.GetConfiguration(ctx, &iam_pb.GetConfigurationRequest{})
+		err := credential.ChangeGroupOfFiler(ctx, client, *group, func(stored *iam_pb.Group) (*iam_pb.Group, error) {
+			if _, err := client.GetUser(ctx, &iam_pb.GetUserRequest{Username: *user}); status.Code(err) == codes.NotFound {
+				return nil, fmt.Errorf("user %s not found", *user)
+			} else if err != nil {
+				return nil, err
+			}
+			if stored == nil {
+				return nil, fmt.Errorf("group %s not found", *group)
+			}
+			if slices.Contains(stored.Members, *user) {
+				return nil, fmt.Errorf("user %s is already a member of group %s", *user, *group)
+			}
+			stored.Members = append(stored.Members, *user)
+			return stored, nil
+		})
 		if err != nil {
 			return err
 		}
-		cfg := resp.GetConfiguration()
-		if cfg == nil {
-			return fmt.Errorf("no IAM configuration found")
-		}
-
-		// Verify user exists
-		userFound := false
-		for _, id := range cfg.Identities {
-			if id.Name == *user {
-				userFound = true
-				break
-			}
-		}
-		if !userFound {
-			return fmt.Errorf("user %s not found", *user)
-		}
-
-		for _, g := range cfg.Groups {
-			if g.Name == *group {
-				// Check if already a member
-				for _, m := range g.Members {
-					if m == *user {
-						return fmt.Errorf("user %s is already a member of group %s", *user, *group)
-					}
-				}
-				g.Members = append(g.Members, *user)
-				if _, err := client.PutConfiguration(ctx, &iam_pb.PutConfigurationRequest{Configuration: cfg}); err != nil {
-					return err
-				}
-				return json.NewEncoder(writer).Encode(map[string]string{"group": *group, "user": *user})
-			}
-		}
-		return fmt.Errorf("group %s not found", *group)
+		return json.NewEncoder(writer).Encode(map[string]string{"group": *group, "user": *user})
 	})
 }

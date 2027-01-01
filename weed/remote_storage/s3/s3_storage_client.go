@@ -649,13 +649,39 @@ func (s *s3RemoteStorageClient) RemoveDirectory(loc *remote_pb.RemoteStorageLoca
 	return nil
 }
 
-func (s *s3RemoteStorageClient) WriteFile(loc *remote_pb.RemoteStorageLocation, entry *filer_pb.Entry, reader io.Reader) (remoteEntry *filer_pb.RemoteEntry, err error) {
-
-	fileSize := int64(filer.FileSize(entry))
-
-	partSize := int64(8 * 1024 * 1024) // The minimum/default allowed part size is 5MB
+// uploadPartSize returns the size of the parts of an upload, within what S3
+// allows: 10000 parts of 5 MiB to 5 GiB.
+func uploadPartSize(fileSize uint64) (int64, error) {
+	const maxPartSize = 5 << 30
+	if fileSize > s3manager.MaxUploadParts*maxPartSize {
+		return 0, fmt.Errorf("%w: %d bytes", remote_storage.ErrFileTooLarge, fileSize)
+	}
+	partSize := uint64(8 * 1024 * 1024)
 	for partSize*1000 < fileSize {
 		partSize *= 4
+	}
+	return int64(min(partSize, maxPartSize)), nil
+}
+
+// isEntityTooLarge looks for the answer of S3 below the error of a multipart upload too.
+func isEntityTooLarge(err error) bool {
+	for {
+		var aerr awserr.Error
+		if !errors.As(err, &aerr) {
+			return false
+		}
+		if aerr.Code() == "EntityTooLarge" {
+			return true
+		}
+		err = aerr.OrigErr()
+	}
+}
+
+func (s *s3RemoteStorageClient) WriteFile(loc *remote_pb.RemoteStorageLocation, entry *filer_pb.Entry, reader io.Reader) (remoteEntry *filer_pb.RemoteEntry, err error) {
+
+	partSize, err := uploadPartSize(filer.FileSize(entry))
+	if err != nil {
+		return nil, fmt.Errorf("upload to %s/%s%s: %w", loc.Name, loc.Bucket, loc.Path, err)
 	}
 
 	// Create an uploader with the session and custom options
@@ -700,6 +726,9 @@ func (s *s3RemoteStorageClient) WriteFile(loc *remote_pb.RemoteStorageLocation, 
 	_, err = uploader.Upload(uploadInput)
 
 	//in case it fails to upload
+	if isEntityTooLarge(err) {
+		return nil, fmt.Errorf("upload to %s/%s%s: %w: %v", loc.Name, loc.Bucket, loc.Path, remote_storage.ErrFileTooLarge, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("upload to %s/%s%s: %v", loc.Name, loc.Bucket, loc.Path, err)
 	}

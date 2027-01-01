@@ -14,7 +14,7 @@ func (store *LevelDB3Store) OnBucketCreation(bucket string) {
 	if !store.isBucket(bucket) {
 		return
 	}
-	store.createDB(bucket)
+	store.openDB(bucket, true)
 }
 
 func (store *LevelDB3Store) OnBucketDeletion(bucket string) {

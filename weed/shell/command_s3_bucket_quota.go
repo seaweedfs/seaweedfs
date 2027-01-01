@@ -28,7 +28,8 @@ func (c *commandS3BucketQuota) Help() string {
 		s3.bucket.quota -name=<bucket_name> -op=set -sizeMB=1024
 
 	Removing or disabling the quota also clears the read-only flag that
-	s3.bucket.quota.enforce may have set on the bucket.
+	s3.bucket.quota.enforce may have set on the bucket, but not one that was
+	set with fs.configure.
 `
 }
 

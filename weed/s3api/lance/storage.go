@@ -77,8 +77,11 @@ func decodeBody(r *http.Request, into interface{}) error {
 // routeIdentifier parses the {id} route variable, writing the error response
 // itself when the identifier is malformed.
 func routeIdentifier(w http.ResponseWriter, r *http.Request) (identifier, string, bool) {
-	delimiter := requestDelimiter(r)
-	id, err := parseIdentifier(mux.Vars(r)["id"], delimiter)
+	delimiter, err := requestDelimiter(r)
+	var id identifier
+	if err == nil {
+		id, err = parseIdentifier(mux.Vars(r)["id"], delimiter)
+	}
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, codeInvalidInput, err.Error())
 		return nil, delimiter, false

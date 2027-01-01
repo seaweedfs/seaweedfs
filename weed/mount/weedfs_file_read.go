@@ -153,28 +153,6 @@ func (wfs *WFS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buff []byte) (fuse
 	return fuse.ReadResultData(buff[:totalRead]), fuse.OK
 }
 
-func readDataByFileHandle(buff []byte, fhIn *FileHandle, offset int64) (int64, error) {
-	// read data from source file
-	size := len(buff)
-	fhIn.lockForRead(offset, size)
-	defer fhIn.unlockForRead(offset, size)
-
-	n, tsNs, err := fhIn.readFromChunks(buff, offset)
-	if err == nil || err == io.EOF {
-		maxStop, dirtyErr := fhIn.readFromDirtyPages(buff, offset, tsNs)
-		if dirtyErr != nil {
-			// Buffered bytes of this range cannot be read back: the read
-			// must fail rather than return the stored chunks or zeros.
-			return 0, dirtyErr
-		}
-		n = max(maxStop-offset, n)
-	}
-	if err == io.EOF {
-		err = nil
-	}
-	return n, err
-}
-
 func readDataByFileHandleWithContext(ctx context.Context, buff []byte, fhIn *FileHandle, offset int64) (int64, error) {
 	// read data from source file
 	size := len(buff)

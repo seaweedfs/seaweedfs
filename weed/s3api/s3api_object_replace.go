@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -24,11 +25,13 @@ const replaceAttempts = 10
 // replaceCheck decides, when a write commits, whether it may still replace what
 // its key holds. The handlers decide that before the data arrives, which can take
 // long: meanwhile the object can come under Object Lock, or get tags that a policy
-// looks at.
+// looks at, and the bucket can block public ACLs.
 type replaceCheck struct {
 	bucket, object string
 	// path is the entry the write replaces, empty if it replaces none.
 	path string
+	// grants are those of the new object.
+	grants []*s3.Grant
 	// policyReq is set if a policy looks at the tags of the object, and decided are
 	// the tags of the last decision, nil without an object.
 	policyReq *http.Request
@@ -84,7 +87,7 @@ func bothHold(a, b *filer_pb.WriteCondition) *filer_pb.WriteCondition {
 
 // newReplaceCheck decides on the tags of the object as it is now.
 func (s3a *S3ApiServer) newReplaceCheck(r *http.Request, bucket, object, path string) (*replaceCheck, s3err.ErrorCode) {
-	c := &replaceCheck{bucket: bucket, object: object, path: path}
+	c := &replaceCheck{bucket: bucket, object: object, path: path, grants: uploadGrants(r)}
 	bucketPolicyOnTags := s3a.policyEngine != nil && (s3a.policyEngine.HasExistingObjectTagCondition(bucket, policy_engine.PolicyEffectDeny) ||
 		s3a.policyEngine.HasExistingObjectTagCondition(bucket, policy_engine.PolicyEffectAllow))
 	if policyReq, ok := r.Context().Value(policyRequestKey{}).(*http.Request); ok {
@@ -202,6 +205,9 @@ func (s3a *S3ApiServer) checkInPlaceWrite(bucket string) s3err.ErrorCode {
 // exact makes the guard on the replaced entry the entry as it is now, which also lets
 // a write replace one with lock attributes in a bucket without Object Lock.
 func (s3a *S3ApiServer) mayReplace(c *replaceCheck, exact bool) (guard replaceGuard, code s3err.ErrorCode) {
+	if code = s3a.mayStoreGrants(c.bucket, c.grants); code != s3err.ErrNone {
+		return guard, code
+	}
 	if c.policyReq != nil {
 		if guard, code = s3a.decideOnCurrentTags(c); code != s3err.ErrNone {
 			return guard, code
@@ -243,7 +249,7 @@ func (s3a *S3ApiServer) mayReplaceMarker(c *replaceCheck) (guard replaceGuard, o
 	if guard, code = s3a.mayReplace(c, false); code != s3err.ErrNone {
 		return guard, false, code
 	}
-	objectLockEnabled, err := s3a.isObjectLockEnabled(c.bucket)
+	objectLockEnabled, err := s3a.isObjectLockEnabledOnFiler(c.bucket)
 	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 		glog.Errorf("object lock of bucket %s before %s is replaced: %v", c.bucket, c.object, err)
 		return guard, false, s3err.ErrInternalError

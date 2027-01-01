@@ -183,8 +183,19 @@ func unwrapSignedPayload(body *io.ReadCloser) []byte {
 	return nil
 }
 
-// bindSignedPayload ties the request body to hashedPayload, the payload hash a
-// V4 signature covered (UNSIGNED-PAYLOAD for V2), and to any Content-MD5.
+// payloadHashHeader returns the payload hash in x-amz-content-sha256, or
+// UNSIGNED-PAYLOAD when the header has none. It is for a signature that covers it.
+func payloadHashHeader(r *http.Request) string {
+	switch hash := r.Header.Get("X-Amz-Content-Sha256"); hash {
+	case "", streamingContentSHA256, streamingContentSHA256Trailer, streamingUnsignedPayload:
+		return unsignedPayload
+	default:
+		return hash
+	}
+}
+
+// bindSignedPayload ties the request body to hashedPayload, the payload hash the
+// signature covered (UNSIGNED-PAYLOAD for none), and to any Content-MD5.
 // Uploads read through getRequestDataReader, which verifies the body as it
 // streams instead.
 func bindSignedPayload(r *http.Request, hashedPayload string) s3err.ErrorCode {

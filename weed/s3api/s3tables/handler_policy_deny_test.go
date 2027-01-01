@@ -215,3 +215,50 @@ func TestBucketPolicyDenyVetoesPolicyReplacement(t *testing.T) {
 	require.NotNil(t, entry)
 	assert.Equal(t, denyReplace, string(entry.Extended[ExtendedKeyPolicy]), "bucket policy must be unchanged")
 }
+
+// ListTables over a whole bucket must not show the tables of a namespace that
+// the same caller is refused when asking for it by name.
+func TestListTablesWithoutNamespaceSkipsRefusedNamespaces(t *testing.T) {
+	const allowAll = `{"Effect":"Allow","Principal":"writer","Action":"s3tables:ListTables","Resource":"*"}`
+	const denyAll = `{"Effect":"Deny","Principal":"writer","Action":"s3tables:*","Resource":"*"}`
+	bucketARN := policyDenyBucketARN(t)
+
+	for _, tc := range []struct {
+		name, bucketPolicy, salesPolicy string
+	}{
+		{name: "bucket policy Deny", bucketPolicy: `{"Statement":[` + allowAll + `,{"Effect":"Deny","Principal":"writer","Action":"s3tables:*","Resource":"*","Condition":{"StringEquals":{"s3tables:namespace":"sales"}}}]}`},
+		{name: "bucket policy Allow with an exception", bucketPolicy: `{"Statement":[{"Effect":"Allow","Principal":"writer","Action":"s3tables:ListTables","Resource":"*","Condition":{"StringNotEquals":{"s3tables:namespace":"sales"}}}]}`},
+		{name: "namespace policy Deny", bucketPolicy: `{"Statement":[` + allowAll + `]}`, salesPolicy: `{"Statement":[` + denyAll + `]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, m := startPolicyDenyManager(t)
+			fs.Get(TablesPath, policyDenyBucket).Extended[ExtendedKeyPolicy] = []byte(tc.bucketPolicy)
+			nsMeta, _ := json.Marshal(namespaceMetadata{Namespace: []string{"sales"}, OwnerAccountID: DefaultAccountID})
+			sales := map[string][]byte{ExtendedKeyMetadata: nsMeta}
+			if tc.salesPolicy != "" {
+				sales[ExtendedKeyPolicy] = []byte(tc.salesPolicy)
+			}
+			fs.Put(GetTableBucketPath(policyDenyBucket), "sales", sales)
+			tableMeta, _ := json.Marshal(tableMetadataInternal{Name: "orders", Namespace: "sales", OwnerAccountID: DefaultAccountID})
+			fs.Put(GetNamespacePath(policyDenyBucket, "sales"), "orders", map[string][]byte{ExtendedKeyMetadata: tableMeta})
+
+			list := func(identity, token string) []string {
+				var resp ListTablesResponse
+				require.NoError(t, m.Execute(assignedCtx(), NewManagerClient(fs.Client), "ListTables",
+					&ListTablesRequest{TableBucketARN: bucketARN, ContinuationToken: token}, &resp, identity))
+				var names []string
+				for _, table := range resp.Tables {
+					names = append(names, table.Name)
+				}
+				return names
+			}
+
+			require.Error(t, runPolicyOp(t, m, fs, "ListTables", &ListTablesRequest{
+				TableBucketARN: bucketARN, Namespace: []string{"sales"},
+			}, policyDenyWriter))
+			assert.Equal(t, []string{"t"}, list(policyDenyWriter, ""))
+			assert.Empty(t, list(policyDenyWriter, "sales/a"), "a token into the refused namespace lists nothing")
+			assert.Equal(t, []string{"t", "orders"}, list(DefaultAccountID, ""), "the owner still lists every namespace")
+		})
+	}
+}

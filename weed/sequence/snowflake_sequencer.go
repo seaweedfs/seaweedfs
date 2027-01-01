@@ -9,6 +9,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 )
 
+// MaxSnowflakeCount is how many ids a millisecond has. A batch takes no more.
+const MaxSnowflakeCount = 1 << 22
+
 // a simple snowflake Sequencer
 type SnowflakeSequencer struct {
 	node *snowflake.Node
@@ -48,8 +51,8 @@ func (m *SnowflakeSequencer) NextFileId(count uint64) uint64 {
 	for id < m.next {
 		id = uint64(m.node.Generate().Int64())
 	}
-	// a millisecond has 1<<22 ids, so the next call never waits longer
-	m.next = id + min(count, 1<<22)
+	// the next call waits for a millisecond at most
+	m.next = id + min(count, MaxSnowflakeCount)
 	return id
 }
 
