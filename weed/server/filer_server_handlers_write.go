@@ -142,11 +142,6 @@ func (fs *FilerServer) PostHandler(w http.ResponseWriter, r *http.Request, conte
 		return
 	}
 
-	// When DiskType is empty,use filer's -disk
-	if so.DiskType == "" {
-		so.DiskType = fs.option.DiskType
-	}
-
 	if util.IsEqualOrUnder(r.URL.Path, filer.DirectoryEtcRoot) {
 		so.SaveInside = true
 	}
@@ -407,7 +402,7 @@ func (fs *FilerServer) detectStorageOption(ctx context.Context, requestURI, qCol
 		Rack:              util.Nvl(rack, rule.Rack, fs.option.Rack),
 		DataNode:          util.Nvl(dataNode, rule.DataNode, fs.option.DataNode),
 		TtlSeconds:        ttlSeconds,
-		DiskType:          util.Nvl(diskType, overlayDisk, rule.DiskType),
+		DiskType:          util.Nvl(diskType, overlayDisk, rule.DiskType, fs.option.DiskType),
 		Fsync:             rule.GetFsync(),
 		VolumeGrowthCount: rule.VolumeGrowthCount,
 		MaxFileNameLength: maxFileNameLength,

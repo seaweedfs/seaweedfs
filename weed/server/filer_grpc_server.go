@@ -3157,12 +3157,6 @@ func (fs *FilerServer) resolveAssignStorageOption(ctx context.Context, req *file
 		return nil, fmt.Errorf("%w: %s resolves to ttl %ds", filer_pb.ErrTtlNotAllowed, req.Path, so.TtlSeconds)
 	}
 
-	// Mirror the HTTP write path: only apply the filer's default disk when the
-	// matched locationPrefix rule did not already select one.
-	if so.DiskType == "" {
-		so.DiskType = fs.option.DiskType
-	}
-
 	return so, nil
 }
 
