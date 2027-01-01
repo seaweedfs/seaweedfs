@@ -911,6 +911,10 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 			glog.V(3).InfofCtx(ctx, "EEXIST: entry %s already exists", entry.FullPath)
 			return fmt.Errorf("%s: %w", entry.FullPath, filer_pb.ErrEntryAlreadyExists)
 		}
+		updateCtx, gone, sent := ctx, false, *entry
+		if isPlainFile(oldEntry) && isPlainFile(entry) {
+			updateCtx = WithUpdateOnly(ctx, &gone)
+		}
 		// An object landing on a directory (prefix object) replaces the object
 		// data only: the directory keeps its own mode, owner and xattrs. Only
 		// xattr- keys merge — FUSE stores them on the directory itself — while a
@@ -941,8 +945,7 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s: old entry: %v", entry.FullPath, oldEntry.Name())
 		f.stampEntryCommitTsNs(entry)
 		stamped = true
-		gone := false
-		if err := f.updateEntry(WithUpsert(ctx, &gone), oldEntry, entry, isFromOtherCluster, oldFromStore); err != nil {
+		if err := f.updateEntry(updateCtx, oldEntry, entry, isFromOtherCluster, oldFromStore); err != nil {
 			if errors.Is(err, filer_pb.ErrExistingIsDirectory) || errors.Is(err, filer_pb.ErrExistingIsFile) {
 				glog.V(2).InfofCtx(ctx, "update entry %s: %v", entry.FullPath, err)
 			} else {
@@ -951,16 +954,19 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 			return fmt.Errorf("update entry %s: %w", entry.FullPath, err)
 		}
 		if gone {
-			// Another filer has renamed what was here, which has its chunks under the
-			// new name, or has deleted it and sees to them. The directory can be gone
-			// with it.
-			oldEntry = nil
-			if !skipCreateParentDir {
-				if err := f.EnsureParentDirectories(ctx, entry, isFromOtherCluster); err != nil {
-					glog.ErrorfCtx(ctx, "create parent directories of %s: %v", entry.FullPath, err)
-					return err
-				}
+			// Another filer has deleted or renamed the file since it was looked up.
+			// Its chunks belong to the new name, or whoever deleted it sees to them.
+			noteTakenAway(ctx)
+			f.releaseEntryCommitTsNs(entry.CommitTsNs)
+			stamped = false
+			*entry = sent
+			if chunksEqual(oldEntry.GetChunks(), entry.GetChunks()) && bytes.Equal(oldEntry.Content, entry.Content) {
+				return nil // a change of attributes, and the file is gone
 			}
+			if mayReuseChunks(oldEntry, entry) {
+				return fmt.Errorf("%s was deleted or renamed while it was written: %w", entry.FullPath, filer_pb.ErrPreconditionFailed)
+			}
+			return f.CreateEntry(ctx, entry, nil, o_excl, isFromOtherCluster, signatures, skipCreateParentDir, maxFilenameLength)
 		}
 	}
 
@@ -974,6 +980,22 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	glog.V(4).InfofCtx(ctx, "CreateEntry %s: created", entry.FullPath)
 
 	return nil
+}
+
+func isPlainFile(entry *Entry) bool {
+	return !entry.IsDirectory() && len(entry.HardLinkId) == 0 && entry.Remote == nil
+}
+
+// mayReuseChunks reports whether entry has chunks of old, as after an append, or a
+// manifest that can have some.
+func mayReuseChunks(old, entry *Entry) bool {
+	had := make(map[string]bool, len(old.GetChunks()))
+	for _, chunk := range old.GetChunks() {
+		had[chunk.GetFileIdString()] = true
+	}
+	return len(had) > 0 && slices.ContainsFunc(entry.GetChunks(), func(chunk *filer_pb.FileChunk) bool {
+		return chunk.IsChunkManifest || had[chunk.GetFileIdString()]
+	})
 }
 
 // ReplaceFileForRename stores a file renamed over an existing file at the

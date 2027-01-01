@@ -140,7 +140,7 @@ func (store *UniversalRedis3Store) UpdateEntry(ctx context.Context, entry *filer
 	if err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
 	}
-	if updated {
+	if updated || filer.NoteGone(ctx) {
 		return nil
 	}
 
@@ -148,7 +148,6 @@ func (store *UniversalRedis3Store) UpdateEntry(ctx context.Context, entry *filer
 	// have taken its name out of the directory since. The name is listed before
 	// the value is written back, under the lock such a removal takes, so a failure
 	// leaves the value missing and a retry lists the name again.
-	filer.UpsertsGone(ctx)
 	dir, name := entry.FullPath.DirAndName()
 	if name == "" {
 		return store.doInsertEntry(ctx, entry)

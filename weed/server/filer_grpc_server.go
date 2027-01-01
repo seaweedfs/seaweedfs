@@ -542,6 +542,8 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
 	}
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
+	takenAway := false
+	ctx = filer.WithTakenAwayNoted(ctx, &takenAway)
 	var createErr error
 	if transactional {
 		_, createErr = fs.createEntryInTransaction(ctx, req, newEntry, existing, so.MaxFileNameLength)
@@ -551,6 +553,12 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 
 	if createErr == nil {
 		resp.MetadataEvent = eventSink.Last()
+		if takenAway {
+			garbage = nil // the file can have it under its new name
+			if req.SkipCheckParentDirectory && resp.MetadataEvent != nil {
+				directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
+			}
+		}
 		// The scope is checked on what the store has: a lookup on a remote mount
 		// would make the directories before the grant is known to cover them.
 		if directoryMissing != nil && directoryMissing() && checkScopeAncestors(filer.WithoutRemoteFetch(ctx), "CreateEntry", string(fullpath)) == nil {

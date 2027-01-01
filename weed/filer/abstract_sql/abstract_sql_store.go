@@ -538,20 +538,22 @@ func (store *AbstractSqlStore) UpdateEntry(ctx context.Context, entry *filer.Ent
 			return fmt.Errorf("encode %s: %w", entry.FullPath, err)
 		}
 
-		sqlText, args := store.GetSqlUpdate(bucket, EntryRowKey(dir, name), meta)
+		key := EntryRowKey(dir, name)
+		sqlText, args := store.GetSqlUpdate(bucket, key, meta)
 		res, err := db.ExecContext(ctx, sqlText, args...)
 		if err != nil {
 			return fmt.Errorf("update %s: %w", entry.FullPath, err)
 		}
 
-		affected, err := res.RowsAffected()
+		err = checkStored(ctx, db, store.SqlGenerator, bucket, key, res)
+		if errors.Is(err, ErrRowOfAnotherDirectory) {
+			// The row is gone: another filer has deleted or renamed the entry since
+			// the caller read it.
+			filer.NoteGone(ctx)
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("update %s but no rows affected: %w", entry.FullPath, err)
-		}
-		if affected == 0 && filer.UpsertsGone(ctx) {
-			// Another filer has deleted or renamed the entry since the caller read
-			// it. MySQL also counts no row when the value was the same.
-			return store.InsertEntry(ctx, entry)
 		}
 		return nil
 	}

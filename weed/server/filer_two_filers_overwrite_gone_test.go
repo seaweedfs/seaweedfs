@@ -6,7 +6,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // updatingStore is the shared store as one filer sees it. Like a SQL store it updates
@@ -23,69 +22,105 @@ func (s *updatingStore) UpdateEntry(ctx context.Context, entry *filer.Entry) err
 		act()
 	}
 	if _, err := s.racingStore.FindEntry(ctx, entry.FullPath); err != nil {
-		if !filer.UpsertsGone(ctx) {
-			return nil
-		}
-		return s.racingStore.InsertEntry(ctx, entry)
+		filer.NoteGone(ctx)
+		return nil
 	}
 	return s.racingStore.UpdateEntry(ctx, entry)
 }
 
 // A file is written over one that another filer renames or deletes at that moment,
-// by itself or with its folder. What was written is found at the name, and the chunk
-// of the renamed file stays.
+// together with its folder. What is new is stored at the name, as by a create that
+// comes later. What goes on with the old chunks is refused: they belong to the renamed
+// file, which keeps them.
 func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 	const first, second = "3,01637037d6", "4,02637037d6"
 	swapNotificationQueue(t, &captureQueue{})
-	rename := func(h *racingFilers, from, to string) error {
-		_, err := h.a.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{OldDirectory: "/ckpt", OldName: from, NewDirectory: "/ckpt", NewName: to})
+	ctx := context.Background()
+	rename := func(h *racingFilers) error {
+		_, err := h.a.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: "/ckpt", OldName: "old", NewDirectory: "/ckpt", NewName: "new"})
 		return err
 	}
-	for _, tc := range []struct {
-		name, moved string
-		take        func(h *racingFilers) error
-	}{
-		{"its folder is renamed", "/ckpt/new/f", func(h *racingFilers) error { return rename(h, "old", "new") }},
-		{"its folder is deleted", "", func(h *racingFilers) error {
-			_, err := h.a.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: "/ckpt", Name: "old", IsRecursive: true, IsDeleteData: true})
-			return err
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			shared := newRenameTestStore()
-			h := newRacingFilers(t, shared)
-			write := func(chunk string) {
-				req := raceTestCreateRequest("/ckpt/old/f", false)
-				req.Entry.Chunks = raceChunk(chunk)
-				if resp, err := h.b.CreateEntry(context.Background(), req); err != nil || resp.GetError() != "" {
-					t.Fatalf("write %s: %v %s", chunk, err, resp.GetError())
+	remove := func(h *racingFilers) error {
+		_, err := h.a.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: "/ckpt", Name: "old", IsRecursive: true, IsDeleteData: true})
+		return err
+	}
+	for _, take := range []struct {
+		name    string
+		by      func(h *racingFilers) error
+		renames bool
+	}{{"renamed", rename, true}, {"deleted", remove, false}} {
+		for _, tc := range []struct {
+			name      string
+			chunks    []string
+			appends   bool
+			mount     bool // does not ask for the folder
+			stored    bool
+			errorCode filer_pb.FilerError
+		}{
+			{name: "all new", chunks: []string{second}, stored: true},
+			{name: "all new, by a mount", chunks: []string{second}, mount: true, stored: true},
+			{name: "all new over the old, by a mount", chunks: []string{first, second}, mount: true, stored: true},
+			{name: "an append", chunks: []string{first, second}, appends: true, errorCode: filer_pb.FilerError_PRECONDITION_FAILED},
+			{name: "a change of attributes", chunks: []string{first}},
+		} {
+			t.Run(take.name+"/"+tc.name, func(t *testing.T) {
+				shared := newRenameTestStore()
+				h := newRacingFilers(t, shared)
+				write := func(chunks []string, skipParents bool, expected *filer_pb.Entry) *filer_pb.CreateEntryResponse {
+					req := raceTestCreateRequest("/ckpt/old/f", skipParents)
+					req.Entry.Attributes.Inode = 0
+					for i, chunk := range chunks {
+						req.Entry.Chunks = append(req.Entry.Chunks, raceChunk(chunk)...)
+						if tc.appends {
+							req.Entry.Chunks[i].Offset = int64(4 * i)
+						}
+					}
+					if expected != nil {
+						req.Entry.Chunks[0].ModifiedTsNs = expected.Chunks[0].ModifiedTsNs
+						req.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}}}
+					}
+					resp, err := h.b.CreateEntry(ctx, req)
+					if err != nil {
+						t.Fatalf("write %v: %v", chunks, err)
+					}
+					return resp
 				}
-			}
-			write(first)
-			h.b.filer.Store = filer.NewFilerStoreWrapper(&updatingStore{racingStore: &racingStore{shared}, act: func() {
-				if err := tc.take(h); err != nil {
-					t.Errorf("the other filer: %v", err)
+				if resp := write([]string{first}, false, nil); resp.Error != "" {
+					t.Fatal(resp.Error)
 				}
-			}})
-			write(second)
+				was, err := h.a.filer.FindEntry(ctx, "/ckpt/old/f")
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.b.filer.Store = filer.NewFilerStoreWrapper(&updatingStore{racingStore: &racingStore{shared}, act: func() {
+					if err := take.by(h); err != nil {
+						t.Errorf("the other filer: %v", err)
+					}
+				}})
+				if resp := write(tc.chunks, tc.mount, was.ToProtoEntry()); resp.ErrorCode != tc.errorCode || tc.errorCode == 0 && resp.Error != "" {
+					t.Errorf("the write is answered with %v %q, want %v", resp.ErrorCode, resp.Error, tc.errorCode)
+				}
 
-			requireNoOrphans(t, shared)
-			if entry, err := h.a.filer.FindEntry(context.Background(), "/ckpt/old/f"); err != nil || !readsChunk(entry, second) {
-				t.Errorf("/ckpt/old/f is %v (%v), want what was written", entry, err)
-			}
-			h.drainDeletions()
-			if tc.moved == "" {
-				if !h.deleted[first] {
-					t.Error("the chunk of the deleted file stays")
+				requireNoOrphans(t, shared)
+				written, err := h.a.filer.FindEntry(ctx, "/ckpt/old/f")
+				if stored := err == nil && readsChunk(written, second); stored != tc.stored || !stored && err == nil {
+					t.Errorf("/ckpt/old/f is %v (%v), stored: want %v", written, err, tc.stored)
 				}
-				return
-			}
-			if entry, err := h.a.filer.FindEntry(context.Background(), util.FullPath(tc.moved)); err != nil || !readsChunk(entry, first) {
-				t.Errorf("%s is %v (%v), want the renamed file", tc.moved, entry, err)
-			}
-			if h.deleted[first] {
-				t.Errorf("the chunk of %s is deleted", tc.moved)
-			}
-		})
+				h.drainDeletions()
+				if h.deleted[first] == take.renames {
+					t.Errorf("the chunk of the file that was %s is deleted: %v", take.name, h.deleted[first])
+				}
+				if !take.renames {
+					return
+				}
+				moved, err := h.a.filer.FindEntry(ctx, "/ckpt/new/f")
+				if err != nil || !readsChunk(moved, first) {
+					t.Fatalf("/ckpt/new/f is %v (%v), want the renamed file", moved, err)
+				}
+				if tc.stored && moved.Inode == written.Inode {
+					t.Errorf("both files have the inode number %d", moved.Inode)
+				}
+			})
+		}
 	}
 }

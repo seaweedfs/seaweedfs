@@ -705,18 +705,22 @@ func TestKvPutReportsARefusedInsert(t *testing.T) {
 	}
 }
 
-// An update finds no row if another filer has deleted or renamed the entry since
-// it was looked up. A create stores the entry then: its client is told that it did.
-func TestUpdateOfARowThatIsGone(t *testing.T) {
+type foundGen struct{ conflictGen }
+
+func (foundGen) GetSqlFind(string, RowKey) (string, []interface{}) { return "FIND entry", nil }
+
+// An update finds no row if another filer has deleted or renamed the entry since it
+// was looked up. MySQL counts none either if the row has that value already.
+func TestUpdateTellsThatTheEntryIsGone(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		create  bool
 		updated int64
-		inserts bool
+		found   bool
+		gone    bool
 	}{
-		{name: "the row is there", create: true, updated: 1},
-		{name: "the row is gone", create: true, inserts: true},
-		{name: "the row is gone, and it is no create"},
+		{name: "the row is updated", updated: 1},
+		{name: "the row has this value", found: true},
+		{name: "the row is gone", gone: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
@@ -725,16 +729,16 @@ func TestUpdateOfARowThatIsGone(t *testing.T) {
 			}
 			defer db.Close()
 			mock.ExpectExec("UPDATE entry").WillReturnResult(sqlmock.NewResult(0, tc.updated))
-			if tc.inserts {
-				mock.ExpectExec("INSERT entry").WillReturnResult(sqlmock.NewResult(0, 1))
+			if tc.updated == 0 {
+				rows := sqlmock.NewRows([]string{"1"})
+				if tc.found {
+					rows.AddRow(1)
+				}
+				mock.ExpectQuery("FIND entry").WillReturnRows(rows)
 			}
-			store := &AbstractSqlStore{SqlGenerator: conflictGen{}, DB: db}
-			ctx, gone := context.Background(), false
-			if tc.create {
-				ctx = filer.WithUpsert(ctx, &gone)
-			}
-			if err := store.UpdateEntry(ctx, &filer.Entry{FullPath: "/dir/f"}); err != nil || gone != tc.inserts {
-				t.Errorf("UpdateEntry: %v, gone = %v, want %v", err, gone, tc.inserts)
+			store, gone := &AbstractSqlStore{SqlGenerator: foundGen{}, DB: db}, false
+			if err := store.UpdateEntry(filer.WithUpdateOnly(context.Background(), &gone), &filer.Entry{FullPath: "/dir/f"}); err != nil || gone != tc.gone {
+				t.Errorf("UpdateEntry: %v, gone = %v, want %v", err, gone, tc.gone)
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Error(err)

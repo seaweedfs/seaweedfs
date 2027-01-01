@@ -130,7 +130,7 @@ func (store *UniversalRedisStore) UpdateEntry(ctx context.Context, entry *filer.
 	if err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
 	}
-	if updated {
+	if updated || filer.NoteGone(ctx) {
 		return nil
 	}
 
@@ -139,7 +139,6 @@ func (store *UniversalRedisStore) UpdateEntry(ctx context.Context, entry *filer.
 	// leaves the name alone, so listing it must not depend on a retry. The value
 	// is stored once doInsertEntry returns: a caller told otherwise would drop the
 	// chunks it references, so a failed listing only goes on in the background.
-	filer.UpsertsGone(ctx)
 	if err = store.doInsertEntry(ctx, entry); err != nil {
 		return err
 	}

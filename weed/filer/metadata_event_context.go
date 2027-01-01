@@ -67,6 +67,21 @@ func replacedChunksKept(ctx context.Context) bool {
 	return kept
 }
 
+type takenAwayKey struct{}
+
+// WithTakenAwayNoted has CreateEntry set takenAway if another filer deletes or renames
+// the file that it was about to replace. Chunks of that file which the caller holds are
+// not its to delete then, and the directory can be gone as well.
+func WithTakenAwayNoted(ctx context.Context, takenAway *bool) context.Context {
+	return context.WithValue(ctx, takenAwayKey{}, takenAway)
+}
+
+func noteTakenAway(ctx context.Context) {
+	if takenAway, _ := ctx.Value(takenAwayKey{}).(*bool); takenAway != nil {
+		*takenAway = true
+	}
+}
+
 type linkableRefusedKey struct{}
 
 // ErrReplacesLinkable is of a write that WithLinkableRefused has refused.
