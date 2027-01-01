@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -461,6 +462,39 @@ func (fs *FilerServer) awaitOwnerEvents(ctx context.Context, owner pb.ServerAddr
 			return
 		}
 	}
+}
+
+// awaitForwarderEvents waits, at the write owner of a create that another filer
+// passed on, for the changes the create builds on: the client made the directory
+// or freed the name at that filer, and this one may still have to replay that.
+// outdated reports whether the create would not go through as things are here;
+// it is the answer once all that the filers with other stores changed arrived.
+func (fs *FilerServer) awaitForwarderEvents(ctx context.Context, outdated func() bool) {
+	ma := fs.filer.MetaAggregator
+	if ma == nil || fs.filer.Dlm == nil || ma.PeerOnOtherStore() == "" || !outdated() {
+		return
+	}
+	peers := slices.DeleteFunc(slices.Clone(fs.filer.Dlm.LockRing.GetSnapshot()), ma.SharesStore)
+	ctx, cancel := context.WithTimeout(ctx, ownerEventsCatchUpCap)
+	defer cancel()
+	arrived := make(chan error, 1)
+	go func() { arrived <- fs.awaitEventsOf(ctx, peers) }()
+	for outdated() {
+		select {
+		case err := <-arrived:
+			if err != nil {
+				glog.WarningfCtx(ctx, "applying a forwarded create without all changes of other filers: %v", err)
+			}
+			return
+		case <-time.After(ownerEventsPollInterval):
+		}
+	}
+}
+
+// lacksEntry reports whether this filer's store has nothing at path.
+func (fs *FilerServer) lacksEntry(ctx context.Context, path util.FullPath) bool {
+	_, err := fs.filer.FindEntry(ctx, path)
+	return errors.Is(err, filer_pb.ErrNotFound)
 }
 
 // forwardedWriteTsNs is the owner's log position a forwarded write's answer

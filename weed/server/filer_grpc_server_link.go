@@ -35,6 +35,9 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 		if err := fs.checkForwardedWrite(ctx, entryRouteKey(oldPath)); err != nil {
 			return nil, err
 		}
+		fs.awaitForwarderEvents(ctx, func() bool {
+			return fs.lacksEntry(ctx, util.FullPath(req.NewDirectory)) || fs.lacksEntry(ctx, oldPath) || !fs.lacksEntry(ctx, newPath)
+		})
 	} else {
 		var ownerResp *filer_pb.LinkEntryResponse
 		key := entryRouteKey(oldPath)
