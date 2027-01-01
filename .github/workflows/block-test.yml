@@ -25,11 +25,14 @@ defaults:
 permissions:
   contents: read
 
-# One run per PR (or per commit for pushes). A new push to a PR cancels the
-# superseded run; a queued master run would be replaced by a newer one in a
-# shared group, so each merge gets its own group and its own result.
+# One run per PR: a new push to a PR cancels the superseded run. On master one
+# first attempt runs, which a later push does not cancel, and one waits. The run
+# that reaches the queue later replaces the waiting one; that is normally, not
+# always, the newer commit. A dropped run is no result: re-run it. A re-run is
+# grouped by its commit: it does not replace a waiting first attempt, and it may
+# run beside one. A release needs a full green run of exactly its commit.
 concurrency:
-  group: block-test-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  group: block-test-${{ github.workflow }}-${{ github.event.pull_request.number || (github.run_attempt > 1 && github.sha) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
