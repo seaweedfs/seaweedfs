@@ -610,6 +610,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	dstWantsSSEC := IsSSECRequest(r)
 	dstWantsSSEKMS := IsSSEKMSRequest(r)
 	dstWantsSSES3 := IsSSES3RequestInternal(r)
+	// The ETag of an SSE-C object is about its ciphertext, and that of any other
+	// about its data, so a copy from or to SSE-C has one of its own.
+	newETag := srcHasSSEC || dstWantsSSEC
 
 	// dstMeta carries the destination's metadata, tags and lock fields; they
 	// come from the source's metadata and the request, which a remote fill
@@ -624,6 +627,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		// metadata: the copy takes its own lock headers or the destination
 		// bucket's default instead.
 		if isCopyLockKey(k) {
+			continue
+		}
+		if newETag && k == s3_constants.ExtETagKey {
 			continue
 		}
 		// Skip encryption-specific headers that might conflict with destination encryption type
@@ -791,6 +797,10 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			errCode := s3a.mapCopyErrorToS3Error(copyErr)
 			keepAlive.writeError(errCode)
 			return
+		}
+
+		if newETag {
+			dstEntry.Extended[s3_constants.ExtETagKey] = []byte(filer.ETagChunks(dstChunks))
 		}
 
 		// re-fold a large copied chunk list, mirroring the PutObject path
@@ -2917,6 +2927,8 @@ func (s3a *S3ApiServer) copyMultipartSSECChunk(chunk *filer_pb.FileChunk, copySo
 		glog.V(4).Infof("Re-encrypted multipart SSE-C chunk: %d bytes → %d bytes", originalSize, len(finalData))
 	}
 
+	dstChunk.ETag = util.Base64Encode(util.Md5(finalData))
+
 	// Upload the final data
 	var uploadResult *operation.UploadResult
 	err = s3a.uploadCopiedChunk(dstChunk, assignResult, dstPath, uint64(len(finalData)), func(target *filer_pb.AssignVolumeResponse) (uploadErr error) {
@@ -3183,6 +3195,7 @@ func (s3a *S3ApiServer) copyCrossEncryptionChunk(chunk *filer_pb.FileChunk, sour
 			return nil, fmt.Errorf("decrypt SSE-C chunk data: %w", readErr)
 		}
 		finalData = decryptedData
+		dstChunk.ETag = util.Base64Encode(util.Md5(finalData))
 
 	} else if chunk.GetSseType() == filer_pb.SSEType_SSE_KMS {
 		// Decrypt SSE-KMS source
@@ -3248,6 +3261,7 @@ func (s3a *S3ApiServer) copyCrossEncryptionChunk(chunk *filer_pb.FileChunk, sour
 			return nil, fmt.Errorf("re-encrypt with SSE-C: %w", readErr)
 		}
 		finalData = reencryptedData
+		dstChunk.ETag = util.Base64Encode(util.Md5(finalData))
 
 		// Create per-chunk SSE-C metadata (offset=0 for cross-encryption copies)
 		ssecMetadata, err := SerializeSSECMetadata(iv, destSSECKey.KeyMD5, 0)
@@ -3518,6 +3532,8 @@ func (s3a *S3ApiServer) copyChunkWithReencryption(chunk *filer_pb.FileChunk, cop
 		dstChunk.SseType = filer_pb.SSEType_SSE_C
 		dstChunk.SseMetadata = ssecMetadata
 	}
+
+	dstChunk.ETag = util.Base64Encode(util.Md5(finalData))
 
 	// Upload the processed data
 	var uploadResult *operation.UploadResult

@@ -744,9 +744,10 @@ func (s3a *S3ApiServer) decryptDirectoryContent(r *http.Request, entry *filer_pb
 	return content, s3err.ErrNone
 }
 
-// checkDirectorySSEAccess runs the request-level checks a HEAD of an encrypted
-// marker or object needs: SSE-C requires the customer key to parse and to match
-// the key it was written with; SSE-KMS and SSE-S3 need nothing from the caller.
+// checkDirectorySSEAccess runs the request-level checks an answer about an
+// encrypted marker or object needs: SSE-C requires the customer key to parse and
+// to match the key it was written with, as the stored checksum is one of the
+// plaintext; SSE-KMS and SSE-S3 need nothing from the caller.
 func (s3a *S3ApiServer) checkDirectorySSEAccess(r *http.Request, entry *filer_pb.Entry, sseType string) s3err.ErrorCode {
 	if sseType != s3_constants.SSETypeC {
 		return s3err.ErrNone
@@ -921,6 +922,11 @@ func (s3a *S3ApiServer) processConditionalHeaders(w http.ResponseWriter, r *http
 	}
 	if result.ErrorCode != s3err.ErrNone {
 		glog.V(3).Infof("%s: Conditional header check failed for %s/%s with error %v", handlerName, bucket, object, result.ErrorCode)
+
+		if code := s3a.checkDirectorySSEAccess(r, result.Entry, s3a.detectPrimarySSEType(result.Entry)); code != s3err.ErrNone {
+			s3err.WriteErrorResponse(w, r, code)
+			return result, true
+		}
 
 		// For 304 Not Modified responses, include the ETag header
 		if result.ErrorCode == s3err.ErrNotModified && result.ETag != "" {

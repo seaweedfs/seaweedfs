@@ -654,7 +654,6 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 			return "", s3err.ErrBadDigest, SSEResponseMetadata{}
 		}
 	}
-	dirEtag := fmt.Sprintf("%x", dirMd5)
 	markerSize := int64(len(dirContent))
 
 	// SSE applies to marker content too — it is stored in entry.Content
@@ -675,6 +674,11 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 		glog.Errorf("PutObjectHandler: failed to encrypt directory marker content %s/%s: %v", bucket, object, err)
 		return "", s3err.ErrInternalError, SSEResponseMetadata{}
 	}
+	if sseResult.CustomerKey != nil {
+		// As in putToFiler, the ETag of an SSE-C object is not about its plaintext.
+		dirMd5 = util.Md5(dirContent)
+	}
+	dirEtag := fmt.Sprintf("%x", dirMd5)
 
 	glog.Infof("PutObjectHandler: explicit directory marker %s/%s (contentType=%q, len=%d)",
 		bucket, object, objectContentType, r.ContentLength)
@@ -1031,6 +1035,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	if dataReader == plainReader && len(ranges) == 0 {
 		chunkOption.BodyMd5 = func() []byte { return plaintextHash.Sum(nil) }
 	}
+	chunkOption.SkipMd5Hash = customerKey == nil
 	chunkResult, err := stages.uploadRanges(r.Context(), dataReader, chunkOption, ranges)
 	if err != nil {
 		if errors.Is(r.Context().Err(), context.Canceled) {
@@ -1079,6 +1084,11 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			s3a.deleteOrphanedChunksAfterAnswer(chunkResult.FileChunks)
 			return "", s3err.ErrBadDigest, SSEResponseMetadata{}
 		}
+	}
+	if customerKey != nil {
+		// Listings show the ETag to callers without the key, so that of an SSE-C
+		// object is the MD5 of its ciphertext.
+		md5Sum = chunkResult.Md5Hash.Sum(nil)
 	}
 	glog.V(4).Infof("putToFiler: Chunked upload SUCCESS - path=%s, chunks=%d, size=%d",
 		filePath, len(chunkResult.FileChunks), chunkResult.TotalSize)
