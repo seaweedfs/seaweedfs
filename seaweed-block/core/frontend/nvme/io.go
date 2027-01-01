@@ -303,7 +303,7 @@ func (h *IOHandler) write(ctx context.Context, cmd IOCommand) IOResult {
 	if rec, ok := h.backend.(targetWriteRecorder); ok {
 		rec.RecordTargetWrite(n, time.Since(start))
 	}
-	if cmd.FUA {
+	if cmd.FUA && !h.writeThrough() {
 		if err := h.backend.Sync(ctx); err != nil {
 			return mapBackendError(ctx, err, "FUA sync")
 		}

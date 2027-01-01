@@ -1,6 +1,7 @@
 package nvme_test
 
 import (
+	"context"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
@@ -32,6 +33,16 @@ func TestAVolumeThatWritesThroughHasNoVolatileWriteCache(t *testing.T) {
 		if status, value := cli.adminFeature(t, cmd); status != want || value != 0 {
 			t.Errorf("%s the volatile write cache: status=0x%04x value=0x%x, want 0x%04x 0", name, status, value, want)
 		}
+	}
+}
+
+// Its writes are synced when the backend returns, so a FUA write adds no Sync.
+func TestAFUAWriteOfAVolumeThatWritesThroughAddsNoSync(t *testing.T) {
+	b := writeThroughBackend{newWriteCacheBackend()}
+	h := nvme.NewIOHandler(nvme.HandlerConfig{Backend: b})
+	r := h.Handle(context.Background(), nvme.IOCommand{Opcode: 0x01, NSID: 1, NLB: 1, FUA: true, Data: make([]byte, nvme.DefaultBlockSize)})
+	if r.SC != nvme.SCSuccess || b.WriteCount() != 1 || b.SyncCount() != 0 {
+		t.Errorf("status 0x%02x (%s), %d writes, %d Syncs; want success, 1 and 0", r.SC, r.Reason, b.WriteCount(), b.SyncCount())
 	}
 }
 

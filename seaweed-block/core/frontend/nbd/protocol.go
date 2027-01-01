@@ -99,7 +99,7 @@ func (s protocolServer) serve(ctx context.Context, rw io.ReadWriter) error {
 			writeCtx, cancel := frontend.WithLegacyWriteBudget(ctx, time.Now())
 			n, err := s.backend.Write(writeCtx, int64(offset), data)
 			cancel()
-			if err == nil && n == len(data) && command&nbdCmdFUA != 0 {
+			if err == nil && n == len(data) && command&nbdCmdFUA != 0 && !frontend.WritesThrough(s.backend) {
 				err = s.backend.Sync(ctx)
 			}
 			if err != nil || n != len(data) {

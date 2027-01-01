@@ -68,6 +68,24 @@ func TestDispatch_WriteFUASyncsBeforeCompleting(t *testing.T) {
 	}
 }
 
+type writeThroughBackend struct{ *testback.RecordingBackend }
+
+func (writeThroughBackend) WriteThrough() bool { return true }
+
+// The writes of a volume that writes through are synced when the backend
+// returns, so a FUA write adds no Sync.
+func TestDispatch_WriteFUAAddsNoSyncToAWriteThroughVolume(t *testing.T) {
+	rb := testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"})
+	h := newTestHandler(writeThroughBackend{rb})
+	data := make([]byte, 4096)
+	if got := h.handle(context.Background(), request{op: ioOpWrite, flags: ioFlagFUA, nrSectors: sectors(len(data))}, data); got != int32(len(data)) {
+		t.Fatalf("FUA write result %d", got)
+	}
+	if rb.WriteCount() != 1 || rb.SyncCount() != 0 {
+		t.Fatalf("FUA write: %d writes %d syncs, want 1 and 0", rb.WriteCount(), rb.SyncCount())
+	}
+}
+
 // failingBackend fails the selected operation.
 type failingBackend struct {
 	failRead, failWrite, failSync, shortRead bool

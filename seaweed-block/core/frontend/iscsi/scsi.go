@@ -318,7 +318,7 @@ func (h *SCSIHandler) doWrite(ctx context.Context, lba uint64, transferLen uint3
 	}
 	writeCtx, trace := frontend.BeginDurabilityRequest(ctx, h.backend, kind)
 	_, err := h.backend.Write(writeCtx, int64(lba)*int64(h.blockSize), dataOut[:expectedBytes])
-	if err == nil && fua {
+	if err == nil && fua && !frontend.WritesThrough(h.backend) {
 		if err = h.backend.Sync(writeCtx); err != nil {
 			trace.Finish(true)
 			log.Printf("iscsi: SCSI WRITE FUA backend.Sync FAILED lba=%d: %v", lba, err)

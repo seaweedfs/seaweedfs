@@ -73,6 +73,37 @@ func TestProtocolServerWriteReadFlushAndDisconnect(t *testing.T) {
 	}
 }
 
+type writeThroughBackend struct{ *memoryBackend }
+
+func (writeThroughBackend) WriteThrough() bool { return true }
+
+// The writes of a volume that writes through are synced when the backend
+// returns, so a FUA write adds no Sync.
+func TestProtocolServerFUAAddsNoSyncToAWriteThroughVolume(t *testing.T) {
+	backend := &memoryBackend{data: make([]byte, 4096)}
+	serverSide, clientSide := io.Pipe()
+	replyRead, replyWrite := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- protocolServer{backend: writeThroughBackend{backend}, size: uint64(len(backend.data))}.serve(
+			context.Background(), struct {
+				io.Reader
+				io.Writer
+			}{Reader: serverSide, Writer: replyWrite},
+		)
+	}()
+	handle := [8]byte{1}
+	writeRequest(t, clientSide, nbdCmdWrite|nbdCmdFUA, handle, 0, []byte("data"))
+	readReply(t, replyRead, handle, nil)
+	writeRequest(t, clientSide, nbdCmdDisc, handle, 0, nil)
+	if err := <-done; err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if string(backend.data[:4]) != "data" || backend.syncs != 0 {
+		t.Fatalf("data=%q syncs=%d, want the write and no Sync", backend.data[:4], backend.syncs)
+	}
+}
+
 func TestProtocolServerRejectsOutOfRangeWithoutBackendIO(t *testing.T) {
 	backend := &memoryBackend{data: make([]byte, 1024)}
 	request := new(bytes.Buffer)

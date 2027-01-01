@@ -38,3 +38,17 @@ func TestAVolumeThatWritesThroughHasNoWriteCache(t *testing.T) {
 		t.Errorf("MODE SELECT that sets WCE: status 0x%02x sense 0x%02x asc 0x%02x; want INVALID FIELD IN PARAMETER LIST", r.Status, r.SenseKey, r.ASC)
 	}
 }
+
+// Its writes are synced when the backend returns, so a FUA write adds no Sync.
+func TestAFUAWriteOfAVolumeThatWritesThroughAddsNoSync(t *testing.T) {
+	for _, op := range []uint8{0x2a, 0x8a} {
+		b := writeThroughBackend{testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"})}
+		h := iscsi.NewSCSIHandler(iscsi.HandlerConfig{Backend: b})
+		if r := h.HandleCommand(context.Background(), fuaWriteCDB(op, true), make([]byte, iscsi.DefaultBlockSize)); r.AsError() != nil {
+			t.Fatalf("op 0x%02x: %v", op, r.AsError())
+		}
+		if b.WriteCount() != 1 || b.SyncCount() != 0 {
+			t.Errorf("op 0x%02x: %d writes, %d Syncs; want 1 and 0", op, b.WriteCount(), b.SyncCount())
+		}
+	}
+}
