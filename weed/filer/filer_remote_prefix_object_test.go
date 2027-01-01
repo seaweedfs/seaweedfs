@@ -372,12 +372,13 @@ func TestPrefixObjectStaysOnTheRemote(t *testing.T) {
 				isFromOtherCluster := strings.HasPrefix(writer, "filer.sync:")
 				message := &filer_pb.EventNotification{OldEntry: oldEntry.ToProtoEntry(), NewEntry: newEntry.ToProtoEntry(),
 					NewParentPath: "/buckets/mybucket/d", IsFromOtherCluster: isFromOtherCluster}
+				written := proto.Clone(message.NewEntry)
 
 				require.NoError(t, f.UpdateEntry(ctx, oldEntry, newEntry, isFromOtherCluster))
 				require.Empty(t, remote.deleteCalls)
 				require.Empty(t, remote.removeCalls)
 				require.False(t, RemovesPrefixObject(message))
-				require.True(t, proto.Equal(message.NewEntry, newEntry.ToProtoEntry()), "the entry is stored as it was written")
+				require.True(t, proto.Equal(written, store.getEntry(string(prefixObjectPath)).ToProtoEntry()), "the entry is stored as it was written")
 
 				event := &filer_pb.SubscribeMetadataResponse{Directory: "/buckets/mybucket/d", TsNs: time.Now().UnixNano(), EventNotification: message}
 				require.NoError(t, f.replay("peer:8888", event, nil))
