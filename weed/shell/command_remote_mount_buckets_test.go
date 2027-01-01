@@ -1,8 +1,10 @@
 package shell
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
@@ -27,11 +29,16 @@ func (r *bucketListRemote) ListBuckets() (buckets []*remote_storage.Bucket, err 
 	return buckets, nil
 }
 
+func newBucketListRemote(t *testing.T) (name string, remote *bucketListRemote) {
+	// a name of its own, as the client of a configuration is cached
+	name, remote = fmt.Sprintf("bucketlist%d", time.Now().UnixNano()), &bucketListRemote{}
+	remote_storage.RemoteStorageClientMakers[name] = remote
+	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, name) })
+	return name, remote
+}
+
 func TestRemoteMountBucketsGivesEachBucketItsOwnDirectory(t *testing.T) {
-	const remoteName = "bucketnamestest"
-	remote := &bucketListRemote{}
-	remote_storage.RemoteStorageClientMakers[remoteName] = remote
-	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, remoteName) })
+	remoteName, remote := newBucketListRemote(t)
 	commandEnv := newRemoteCopyLocalTestEnv(t, remoteName, nil)
 
 	for _, tc := range []struct {
@@ -57,5 +64,31 @@ func TestRemoteMountBucketsGivesEachBucketItsOwnDirectory(t *testing.T) {
 			}
 		}
 		require.Equal(t, tc.local, strings.Join(local, " "), "%s %v", tc.remote, tc.args)
+	}
+}
+
+// The mount of another bucket, which an earlier run made, is left alone.
+func TestRemoteMountBucketsKeepsExistingMounts(t *testing.T) {
+	remoteName, remote := newBucketListRemote(t)
+	commandEnv := newRemoteCopyLocalTestEnv(t, remoteName, map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/logs":   {Name: remoteName, Bucket: "logs-2023", Path: "/"},
+		"/buckets/photos": {Name: "elsewhere", Bucket: "photos", Path: "/"},
+	})
+	remote.names = []string{"logs-2023", "logs-2024", "photos", "videos-0427"}
+
+	for _, tc := range []struct{ pattern, want, refused string }{
+		{"logs-2023", "mount bucket logs-2023 as logs\n", ""},
+		{"logs-2024", "bucket logs-2024\n", ""},
+		{"*s*", "mount bucket videos-0427 as videos\n", "photos"},
+	} {
+		var out strings.Builder
+		err := (&commandRemoteMountBuckets{}).Do([]string{"-remote=" + remoteName, "-bucketPattern=" + tc.pattern}, commandEnv, &out)
+		if tc.refused == "" {
+			require.NoError(t, err, tc.pattern)
+		} else {
+			require.ErrorContains(t, err, tc.refused)
+		}
+		require.Contains(t, out.String(), tc.want, tc.pattern)
+		require.NotContains(t, out.String(), "logs-2024 as", tc.pattern)
 	}
 }

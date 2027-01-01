@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
@@ -101,16 +102,34 @@ func (c *commandRemoteMountBuckets) Do(args []string, commandEnv *CommandEnv, wr
 		claims[bucket.Name]++
 		claims[trimmedName(bucket.Name)]++
 	}
+	mounts, err := filer.ReadMountMappings(commandEnv.option.GrpcDialOption, commandEnv.FilerAddress(), commandEnv.option.FilerTokenSource)
+	if err != nil {
+		return fmt.Errorf("read mount mappings: %w", err)
+	}
+	// mountOfAnother returns what is mounted at the directory from elsewhere, if anything.
+	mountOfAnother := func(localName, bucketName string) *remote_pb.RemoteStorageLocation {
+		mounted := mounts.GetMappings()[string(util.FullPath(fillerBucketsPath).Child(localName))]
+		if mounted == nil || mounted.Name == *remote && mounted.Bucket == bucketName {
+			return nil
+		}
+		return mounted
+	}
 
+	var refused []string
 	for _, bucket := range buckets {
 
 		fmt.Fprintf(writer, "bucket %s\n", bucket.Name)
 		localBucketName := bucket.Name
 		if *trimBucketSuffix {
-			if trimmed := trimmedName(bucket.Name); trimmed != bucket.Name && claims[trimmed] == 1 {
+			if trimmed := trimmedName(bucket.Name); trimmed != bucket.Name && claims[trimmed] == 1 && mountOfAnother(trimmed, bucket.Name) == nil {
 				localBucketName = trimmed
 				fmt.Fprintf(writer, "  mount bucket %s as %s\n", bucket.Name, localBucketName)
 			}
+		}
+		if mounted := mountOfAnother(localBucketName, bucket.Name); mounted != nil {
+			fmt.Fprintf(writer, "  not mounted: %s/%s has bucket %s of %s already\n", fillerBucketsPath, localBucketName, mounted.Bucket, mounted.Name)
+			refused = append(refused, bucket.Name)
+			continue
 		}
 		if *apply {
 
@@ -137,5 +156,8 @@ func (c *commandRemoteMountBuckets) Do(args []string, commandEnv *CommandEnv, wr
 		}
 	}
 
+	if len(refused) > 0 {
+		return fmt.Errorf("other buckets are mounted at the directories of: %s", strings.Join(refused, ", "))
+	}
 	return nil
 }
