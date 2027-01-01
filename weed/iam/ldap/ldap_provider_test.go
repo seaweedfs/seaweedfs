@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-ldap/ldap/v3"
 	"github.com/stretchr/testify/assert"
@@ -152,5 +153,39 @@ func TestEntryUserID(t *testing.T) {
 			assert.Equal(t, tt.want, userID)
 			assert.Equal(t, tt.want == "", err != nil, "error: %v", err)
 		})
+	}
+}
+
+func TestAuthenticateGivesUpOnASilentServer(t *testing.T) {
+	// the kernel takes the connection, and nobody answers
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lis.Close()
+
+	p := NewLDAPProvider("test")
+	if err := p.Initialize(&LDAPConfig{
+		Server:            "ldap://" + lis.Addr().String(),
+		BindDN:            "cn=admin",
+		BindPassword:      "admin",
+		BaseDN:            "dc=example",
+		ConnectionTimeout: 100 * time.Millisecond,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Authenticate(context.Background(), "alice:secret")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("authenticated without an answer")
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("still waits for the server")
 	}
 }

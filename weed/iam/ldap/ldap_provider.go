@@ -51,7 +51,7 @@ type LDAPConfig struct {
 	// InsecureSkipVerify skips TLS certificate verification
 	InsecureSkipVerify bool `json:"insecureSkipVerify,omitempty"`
 
-	// ConnectionTimeout is the connection timeout
+	// ConnectionTimeout bounds the connect, and the wait for each answer
 	ConnectionTimeout time.Duration `json:"connectionTimeout,omitempty"`
 
 	// PoolSize is the number of connections in the pool (default: 10)
@@ -270,6 +270,7 @@ func (p *LDAPProvider) createConnection() (*ldap.Conn, error) {
 		// LDAP connection
 		conn, err = ldap.DialURL(p.config.Server, ldap.DialWithDialer(dialer))
 		if err == nil && p.config.UseTLS {
+			conn.SetTimeout(p.config.ConnectionTimeout)
 			// StartTLS
 			tlsConfig := &tls.Config{
 				InsecureSkipVerify: p.config.InsecureSkipVerify,
@@ -286,6 +287,8 @@ func (p *LDAPProvider) createConnection() (*ldap.Conn, error) {
 		return nil, fmt.Errorf("failed to connect to LDAP server: %w", err)
 	}
 
+	// by default a request waits for ever
+	conn.SetTimeout(p.config.ConnectionTimeout)
 	return conn, nil
 }
 
