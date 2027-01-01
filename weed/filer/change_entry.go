@@ -3,6 +3,7 @@ package filer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 )
 
 // maxChangeAttempts bounds how often ChangeEntry starts over. Each time another writer has
-// changed the entry.
+// changed the entry, so this is about how many can come at once.
 const maxChangeAttempts = 30
 
 // ChangeEntry writes what change makes of an entry on the filer, or of an empty one without
@@ -26,11 +27,14 @@ func ChangeEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, dir, n
 		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 		if err == nil {
 			entry = resp.Entry
-			unchanged = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: proto.Clone(entry).(*filer_pb.Entry)}
 		} else if !errors.Is(err, filer_pb.ErrNotFound) {
-			return err
+			return fmt.Errorf("read %s/%s: %w", dir, name, err)
 		}
-		if err := change(entry); err != nil || proto.Equal(entry, unchanged.ExpectedEntry) {
+		before := proto.Clone(entry).(*filer_pb.Entry)
+		if err == nil {
+			unchanged = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: before}
+		}
+		if err := change(entry); err != nil || proto.Equal(entry, before) {
 			return err
 		}
 		err = filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{
@@ -38,14 +42,18 @@ func ChangeEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, dir, n
 			Entry:     entry,
 			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{unchanged}},
 		})
-		conflict := errors.Is(err, filer_pb.ErrPreconditionFailed) || status.Code(err) == codes.FailedPrecondition
-		if !conflict || attempt == maxChangeAttempts {
+		if !errors.Is(err, filer_pb.ErrPreconditionFailed) && status.Code(err) != codes.FailedPrecondition {
 			return err
 		}
+		if attempt == maxChangeAttempts {
+			return fmt.Errorf("gave up after %d attempts, %s/%s keeps changing: %w", attempt, dir, name, err)
+		}
+		// Those that came together would read and fail together again. A filer with its
+		// own store may still have to receive the change that landed.
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(rand.N(time.Duration(attempt) * 10 * time.Millisecond)):
+		case <-time.After(time.Duration(attempt)*time.Millisecond + rand.N(time.Duration(attempt)*10*time.Millisecond)):
 		}
 	}
 }
