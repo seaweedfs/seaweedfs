@@ -1786,6 +1786,22 @@ func (s3a *S3ApiServer) AuthenticateRequest(r *http.Request) (string, interface{
 	return "", nil, err
 }
 
+// ClientAddress is the address that a limit for each client counts r for: its
+// IP address, as trusted proxies forward it, or the /64 network of an IPv6 one.
+func (s3a *S3ApiServer) ClientAddress(r *http.Request) string {
+	var proxies *policy_engine.TrustedProxies
+	if s3a.iam != nil {
+		s3a.iam.m.RLock()
+		proxies = s3a.iam.trustedProxies
+		s3a.iam.m.RUnlock()
+	}
+	address := proxies.ExtractSourceIP(r)
+	if ip := net.ParseIP(address); ip != nil && ip.To4() == nil {
+		return ip.Mask(net.CIDRMask(64, 128)).String()
+	}
+	return address
+}
+
 // FilerSigningKey is the current jwt.filer_signing.key, which follows a
 // security.toml reload.
 func (s3a *S3ApiServer) FilerSigningKey() security.SigningKey {

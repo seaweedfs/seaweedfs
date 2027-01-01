@@ -368,6 +368,12 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 		return nil, nil, "", nil, errCode
 	}
 
+	// The body comes after all that the headers alone can refuse, such as an
+	// unknown access key.
+	if errCode = hashUndeclaredPayload(r, authInfo); errCode != s3err.ErrNone {
+		return nil, nil, "", nil, errCode
+	}
+
 	// 7. Define a closure for the core verification logic to avoid repetition
 	verify := func(urlPath string) (string, s3err.ErrorCode) {
 		return calculateAndVerifySignature(
@@ -821,22 +827,9 @@ func extractV4AuthInfoFromHeader(r *http.Request) (*v4AuthInfo, s3err.ErrorCode)
 		return nil, errCode
 	}
 
-	hashedPayload := getContentSha256Cksum(r)
-	if signV4Values.Credential.scope.service != "s3" && hashedPayload == emptySHA256 && r.Body != nil {
-		sizeLimit := s3_constants.GetRequestBodyLimitFromContext(r, iamRequestBodyLimit)
-		var hashErr error
-		hashedPayload, hashErr = streamHashRequestBody(r, sizeLimit)
-		if errors.Is(hashErr, errRequestBodyTooLarge) {
-			return nil, s3err.ErrEntityTooLarge
-		}
-		if hashErr != nil {
-			return nil, s3err.ErrInternalError
-		}
-	}
-
 	// Normalize payload hash to hex format for canonical request
 	// AWS SigV4 canonical requests always use hex-encoded SHA256
-	normalizedPayload := normalizePayloadHash(hashedPayload)
+	normalizedPayload := normalizePayloadHash(getContentSha256Cksum(r))
 
 	return &v4AuthInfo{
 		Signature:     signV4Values.Signature,
@@ -849,6 +842,23 @@ func extractV4AuthInfoFromHeader(r *http.Request) (*v4AuthInfo, s3err.ErrorCode)
 		HashedPayload: normalizedPayload,
 		IsPresigned:   false,
 	}, s3err.ErrNone
+}
+
+// hashUndeclaredPayload puts the hash of the body into authInfo for a request
+// to a service other than s3 that is signed in its header and declares none.
+func hashUndeclaredPayload(r *http.Request, authInfo *v4AuthInfo) s3err.ErrorCode {
+	if authInfo.IsPresigned || authInfo.Service == "s3" || authInfo.HashedPayload != emptySHA256 || r.Body == nil {
+		return s3err.ErrNone
+	}
+	hashedPayload, err := streamHashRequestBody(r, s3_constants.GetRequestBodyLimitFromContext(r, iamRequestBodyLimit))
+	if errors.Is(err, errRequestBodyTooLarge) {
+		return s3err.ErrEntityTooLarge
+	}
+	if err != nil {
+		return s3err.ErrInternalError
+	}
+	authInfo.HashedPayload = hashedPayload
+	return s3err.ErrNone
 }
 
 func extractV4AuthInfoFromQuery(r *http.Request) (*v4AuthInfo, s3err.ErrorCode) {
