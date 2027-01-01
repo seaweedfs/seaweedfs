@@ -680,8 +680,27 @@ func (vs *VolumeServer) streamWriteResponseContent(filename string, mimeType str
 
 	ProcessRangeRequest(r, w, totalSize, mimeType, func(offset int64, size int64) (filer.DoStreamContent, error) {
 		return func(writer io.Writer) error {
-			return vs.store.ReadVolumeNeedleDataInto(volumeId, n, readOption, writer, offset, size)
+			var sent countingWriter
+			err := vs.store.ReadVolumeNeedleDataInto(volumeId, n, readOption, io.MultiWriter(writer, &sent), offset, size)
+			if err != nil && r.Context().Err() == nil && !vs.store.HasVolume(volumeId) && vs.hasVolume(volumeId) {
+				return vs.writeFromEcShards(volumeId, n, writer, offset+int64(sent), size-int64(sent))
+			}
+			return err
 		}, nil
 	})
 
+}
+
+// writeFromEcShards writes a part of n, which was read from a volume that
+// ec.encode has deleted since.
+func (vs *VolumeServer) writeFromEcShards(volumeId needle.VolumeId, n *needle.Needle, writer io.Writer, offset int64, size int64) error {
+	encoded := &needle.Needle{Id: n.Id}
+	if _, err := vs.store.ReadEcShardNeedle(volumeId, encoded, nil); err != nil {
+		return err
+	}
+	if encoded.Cookie != n.Cookie || encoded.Checksum != n.Checksum || int64(len(encoded.Data)) < offset+size {
+		return storage.ErrorNotFound
+	}
+	_, err := writer.Write(encoded.Data[offset : offset+size])
+	return err
 }

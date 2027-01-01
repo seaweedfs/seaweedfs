@@ -1,10 +1,12 @@
 package weed_server
 
 import (
+	"bytes"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -110,4 +112,77 @@ func TestReadOfAMissingFileIsNotRepeated(t *testing.T) {
 	vs.GetOrHeadHandler(w, httptest.NewRequest(http.MethodGet, "/1,0923456789abcdef", nil))
 	require.Equal(t, http.StatusNotFound, w.Code)
 	require.Empty(t, w.Header().Get(respVolumeNotLocal))
+}
+
+// hookedResponse runs a function at the first use of its headers or the first
+// write of its body.
+type hookedResponse struct {
+	*httptest.ResponseRecorder
+	onHeader, onWrite func()
+}
+
+func (w *hookedResponse) Header() http.Header {
+	w.onHeader()
+	return w.ResponseRecorder.Header()
+}
+
+func (w *hookedResponse) Write(p []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(p)
+	w.onWrite()
+	return n, err
+}
+
+// A file over 1 MiB is sent after its metadata was read. The rest of it comes
+// from the shards when the volume is deleted by then.
+func TestLargeReadGoesOnWhenItsVolumeIsEncoded(t *testing.T) {
+	const vid = needle.VolumeId(1)
+	data := make([]byte, 3<<20+77)
+	for i := range data {
+		data[i] = byte(i * 7 / 5)
+	}
+	nothing := func() {}
+	for _, tc := range []struct {
+		name, byteRange string
+		midway          bool
+	}{
+		{"before the first byte", "", false},
+		{"midway", "", true},
+		{"range, before the first byte", "bytes=100-2000099", false},
+		{"range, midway", "bytes=100-2000099", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs := newDownloadLimitedServer(t)
+			vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+			vs.hasSlowRead, vs.readBufferSizeMB = true, 1
+			n := &needle.Needle{Id: 0x77, Cookie: 0x89abcdef, Data: data, LastModified: 1}
+			n.SetHasLastModifiedDate()
+			n.Checksum = needle.NewCRC(data)
+			_, err := vs.store.WriteVolumeNeedle(vid, n, true, false)
+			require.NoError(t, err)
+			encodeVolume(t, vs, vid)
+
+			deleted := false
+			deleteVolume := func() {
+				if !deleted {
+					deleted = true
+					require.NoError(t, vs.store.DeleteVolume(vid, false, false, false))
+				}
+			}
+			w := &hookedResponse{httptest.NewRecorder(), deleteVolume, nothing}
+			if tc.midway {
+				w.onHeader, w.onWrite = nothing, deleteVolume
+			}
+			r := httptest.NewRequest(http.MethodGet, "/1,7789abcdef", nil)
+			want, code := data, http.StatusOK
+			if tc.byteRange != "" {
+				r.Header.Set("Range", tc.byteRange)
+				want, code = data[100:2000100], http.StatusPartialContent
+			}
+			vs.GetOrHeadHandler(w, r)
+			require.True(t, deleted)
+			require.Equal(t, code, w.Code)
+			require.Equal(t, strconv.Itoa(len(want)), w.ResponseRecorder.Header().Get("Content-Length"))
+			require.True(t, bytes.Equal(want, w.Body.Bytes()), "%d bytes of %d, or other ones", w.Body.Len(), len(want))
+		})
+	}
 }
