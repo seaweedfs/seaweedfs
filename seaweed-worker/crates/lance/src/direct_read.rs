@@ -121,7 +121,8 @@ trait Source: Send + Sync {
     /// with [`sw_client::EntryExists`].
     async fn create(&self, dir: &str, entry: Entry, exclusive: bool) -> anyhow::Result<()>;
     /// Removes `name` in `dir` and its data, a directory's content too when
-    /// `recursive`; a missing entry is no error.
+    /// `recursive`; a missing entry is no error, one under S3 Object Lock is
+    /// kept and fails with [`sw_client::ObjectLocked`].
     async fn delete(&self, dir: &str, name: &str, recursive: bool) -> anyhow::Result<()>;
     /// Removes a needle whose entry was never created.
     async fn discard(&self, assignment: &Assignment) -> anyhow::Result<()>;
@@ -857,6 +858,22 @@ fn generic(err: anyhow::Error) -> Error {
     }
 }
 
+/// The source of the [`Error::PermissionDenied`] a delete fails with when the
+/// object is under S3 Object Lock.
+#[derive(Debug)]
+pub struct Locked {
+    /// The object's size, 0 when unknown.
+    pub size: u64,
+}
+
+impl fmt::Display for Locked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the object is under S3 Object Lock")
+    }
+}
+
+impl std::error::Error for Locked {}
+
 /// Lance commits with a conditional put and never renames.
 fn not_implemented(operation: &str) -> Error {
     Error::NotImplemented {
@@ -1068,20 +1085,25 @@ impl DirectStore {
         Ok(objects)
     }
 
-    /// Removes the object at `location`; a missing one is no error.
+    /// Removes the object at `location`; a missing one is no error, one under
+    /// S3 Object Lock fails with [`Locked`].
     async fn remove(&self, location: &Path) -> Result<()> {
         let path = self.filer_path(location);
         let (dir, name) = path.rsplit_once('/').expect("paths are absolute");
         self.reads.stats.deletes.fetch_add(1, Ordering::Relaxed);
-        self.reads
-            .source
-            .delete(dir, name, false)
-            .await
-            .inspect_err(|_| {
-                self.reads.stats.failures.fetch_add(1, Ordering::Relaxed);
-            })
-            .with_context(|| format!("deleting {path}"))
-            .map_err(generic)?;
+        if let Err(err) = self.reads.source.delete(dir, name, false).await {
+            if sw_client::is_object_locked(&err) {
+                let entry = self.reads.source.lookup(dir, name).await.ok().flatten();
+                return Err(Error::PermissionDenied {
+                    path: location.to_string(),
+                    source: Box::new(Locked {
+                        size: entry.as_ref().map_or(0, entry_size),
+                    }),
+                });
+            }
+            self.reads.stats.failures.fetch_add(1, Ordering::Relaxed);
+            return Err(generic(err.context(format!("deleting {path}"))));
+        }
         self.reads.objects.invalidate(&path);
         Ok(())
     }
@@ -1725,7 +1747,7 @@ impl VolumeTransport for JwtTransport {
 
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn a_copy_part_stays_within_one_read() {
         assert_eq!(super::copy_part(16 << 20), 64 << 20);
@@ -1740,11 +1762,12 @@ mod tests {
     use object_store::memory::InMemory;
     use std::collections::HashMap;
     use std::sync::Mutex;
+    use sw_client::ObjectLocked;
     use sw_client::filer_pb::{FileChunk, FuseAttributes, RemoteEntry};
 
     #[derive(Default)]
-    struct Fake {
-        entries: Mutex<HashMap<String, Entry>>,
+    pub(crate) struct Fake {
+        pub(crate) entries: Mutex<HashMap<String, Entry>>,
         bytes: Mutex<HashMap<String, Vec<u8>>>,
         /// Needles uploaded through [`Source::upload`], by file id.
         needles: Mutex<HashMap<String, Vec<u8>>>,
@@ -1766,6 +1789,8 @@ mod tests {
         /// answering.
         stall_writes: bool,
         fail_deletes: bool,
+        /// The paths of entries under Object Lock.
+        pub(crate) locked: Mutex<std::collections::HashSet<String>>,
         /// This many discards fail before any succeeds.
         failing_discards: AtomicU64,
         /// The collections uploads named.
@@ -1922,6 +1947,13 @@ mod tests {
             }
             let path = format!("{dir}/{name}");
             let under = format!("{path}/");
+            let locked = self.locked.lock().unwrap();
+            if locked
+                .iter()
+                .any(|l| *l == path || recursive && l.starts_with(&under))
+            {
+                return Err(anyhow::anyhow!("DeleteEntry RPC failed").context(ObjectLocked));
+            }
             self.entries
                 .lock()
                 .unwrap()
@@ -1983,6 +2015,11 @@ mod tests {
 
     const DATA: &str = "vector/idx/data/0101abcd.lance";
     const MANIFEST: &str = "vector/idx/_versions/1.manifest";
+
+    /// Storage on `fake`.
+    pub(crate) fn reads(fake: Arc<Fake>) -> DirectReads {
+        DirectReads::new(fake, "", no_keys())
+    }
 
     fn no_keys() -> Arc<SseS3Keys> {
         Arc::new(SseS3Keys::load(&SseConfig::default(), None).unwrap())
@@ -3008,6 +3045,38 @@ mod tests {
             let err = store.get(&Path::from(name)).await.unwrap_err();
             assert!(matches!(err, Error::NotFound { .. }), "{name}: {err}");
         }
+    }
+
+    /// A delete the filer refuses because of Object Lock says so with the
+    /// object's size, and a table with such an object is not removed.
+    #[tokio::test]
+    async fn a_locked_object_is_not_deleted() {
+        let fake = Arc::new(Fake {
+            locked: Mutex::new(["/buckets/vb/vector/idx/data/a.lance".to_string()].into()),
+            ..Default::default()
+        });
+        let reads = DirectReads::new(fake.clone(), "", no_keys());
+        let store = reads.wrap("s3$vb", Arc::new(InMemory::new()));
+        let (locked, other) = (
+            Path::from("vector/idx/data/a.lance"),
+            Path::from("vector/idx/data/b.lance"),
+        );
+        for location in [&locked, &other] {
+            store
+                .put(location, Bytes::from_static(b"bytes").into())
+                .await
+                .unwrap();
+        }
+        match store.delete(&locked).await.unwrap_err() {
+            Error::PermissionDenied { source, .. } => {
+                assert_eq!(source.downcast_ref::<Locked>().unwrap().size, 5)
+            }
+            err => panic!("{err}"),
+        }
+        reads.remove_table("s3://vb/vector/idx").await.unwrap_err();
+        assert_eq!(fake.entries.lock().unwrap().len(), 2);
+        store.delete(&other).await.unwrap();
+        assert_eq!(fake.entries.lock().unwrap().len(), 1);
     }
 
     /// A create the filer saved but did not answer keeps its chunks and
