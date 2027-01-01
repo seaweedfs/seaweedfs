@@ -27,6 +27,11 @@ import (
 // other error tells nothing about the policy.
 var errPolicyNotFound = errors.New("policy not found")
 
+// IsPolicyNotFound tells a policy that does not exist from one that could not be read.
+func IsPolicyNotFound(err error) bool {
+	return errors.Is(err, errPolicyNotFound)
+}
+
 // ErrPolicyNotLoaded is the error of an evaluation that could not read one of its policies.
 var ErrPolicyNotLoaded = errors.New("policy cannot be loaded")
 
