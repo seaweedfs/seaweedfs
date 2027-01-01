@@ -62,7 +62,6 @@ type BucketConfig struct {
 	Tags                       map[string]string              // parsed from entry content
 	Encryption                 *s3_pb.EncryptionConfiguration // parsed from entry content
 	DeclaredEncryption         *s3_pb.EncryptionConfiguration // declared by a table bucket's record
-	KMSKeyCache                *BucketKMSCache                // Per-bucket KMS key cache for SSE-KMS operations
 	LastModified               time.Time
 	PublicAccessBlock          *PublicAccessBlockConfiguration
 	// NotificationXML is the stored notification configuration as served by
