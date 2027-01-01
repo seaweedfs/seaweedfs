@@ -9,7 +9,14 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 )
+
+// UserSessionRoleName is what the session that a user assumes for itself has in its
+// principal where others have the name of their role. No role can have such a name.
+func UserSessionRoleName(userName string) string {
+	return "user~" + userName
+}
 
 // ComputeParentUser returns a stable per-identity hash derived from the OIDC
 // (sub, iss) tuple. Only the (sub, iss) pair is guaranteed stable across token
@@ -157,13 +164,19 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 		}
 	}
 
+	principal := c.Principal
+	if user := utils.ExtractUserNameFromPrincipal(c.RoleArn); user != "" {
+		// Earlier versions wrote the name of the user as if it was that of a role.
+		principal = strings.Replace(principal, ":assumed-role/"+user+"/", ":assumed-role/"+UserSessionRoleName(user)+"/", 1)
+	}
+
 	return &SessionInfo{
 		SessionId:        c.SessionId,
 		SessionName:      c.SessionName,
 		RoleArn:          c.RoleArn,
 		RoleId:           c.RoleId,
 		AssumedRoleUser:  c.AssumedRole,
-		Principal:        c.Principal,
+		Principal:        principal,
 		Policies:         c.Policies,
 		SessionPolicy:    c.SessionPolicy,
 		ExpiresAt:        expiresAt,
