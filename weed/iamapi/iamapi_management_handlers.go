@@ -171,6 +171,8 @@ type Policies struct {
 	// stored is what the credential store had when GetPolicies read these. PutPolicies
 	// saves what differs from it.
 	stored *Policies
+	// bundled is what the legacy bundle had then. It is nil if the store reads the bundle itself.
+	bundled *Policies
 }
 
 func Hash(s *string) string {
@@ -480,9 +482,12 @@ func (iama *IamApiServer) CreatePolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 	if policies.Policies == nil {
 		policies.Policies = make(map[string]policy_engine.PolicyDocument)
 	}
+	if _, found := policies.Policies[policyName]; found {
+		return resp, &IamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("policy %s already exists", policyName)}
+	}
 	policies.Policies[policyName] = policyDocument
 	if err = iama.s3ApiConfig.PutPolicies(&policies); err != nil {
-		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		return resp, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
 	}
 	return resp, nil
 }
@@ -1384,8 +1389,12 @@ func changeIdentity(ctx context.Context, cm *credential.CredentialManager, s3cfg
 	if i < 0 {
 		return handler() // it says which entity is missing
 	}
+	loaded := s3cfg.Identities[i]
 	var refused *IamError
 	err := cm.ChangeUser(ctx, userName, func(stored *iam_pb.Identity) error {
+		if err := s3api.RevokedByChangeError(ctx, s3cfg, loaded, stored); err != nil {
+			return err
+		}
 		s3cfg.Identities[i] = stored
 		if refused = handler(); refused != nil {
 			return refused.Error
@@ -1624,6 +1633,12 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if iama.iam != nil {
+		if err := s3api.RevokedCallerError(r.Context(), iama.iam.GetCredentialManager(), s3cfg); err != nil {
+			writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
+			return
+		}
+	}
 	if s3api.KeyOwnerChanged(s3cfg, r.Form.Get("Action"), values) {
 		writeIamErrorResponse(w, r, reqID, &IamError{Code: iam.ErrCodeConcurrentModificationException, Error: errors.New("the user was renamed meanwhile, try again")})
 		return
@@ -1769,6 +1784,16 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		}
 	case "CreateAccessKey":
 		iama.handleImplicitUsername(r, values)
+		if findIdentityByName(s3cfg, values.Get("UserName")) != nil {
+			if err := changeUser(func() (err *IamError) {
+				response, err = iama.CreateAccessKey(s3cfg, values)
+				return err
+			}); err != nil {
+				writeIamErrorResponse(w, r, reqID, err)
+				return
+			}
+			break
+		}
 		userName := values.Get("UserName")
 		isNewUser := findIdentityByName(s3cfg, userName) == nil
 		resp, err := iama.CreateAccessKey(s3cfg, values)

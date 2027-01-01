@@ -85,6 +85,13 @@ func (store *IamGrpcStore) UpdateUser(ctx context.Context, username string, iden
 	return err
 }
 
+// ChangeUser implements credential.RecordChanger.
+func (store *IamGrpcStore) ChangeUser(ctx context.Context, username string, change func(identity *iam_pb.Identity) error) error {
+	return store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
+		return credential.ChangeUserOfFiler(ctx, client, username, change)
+	})
+}
+
 func (store *IamGrpcStore) DeleteUser(ctx context.Context, username string) error {
 	err := store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
 		_, err := client.DeleteUser(ctx, &iam_pb.DeleteUserRequest{

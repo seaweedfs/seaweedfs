@@ -104,18 +104,12 @@ func (c *commandS3BucketVersioning) Do(args []string, commandEnv *CommandEnv, wr
 			return nil
 		}
 
-		if lockEnabled && desiredStatus == s3_constants.VersioningSuspended {
-			return fmt.Errorf("cannot suspend versioning on bucket %s: Object Lock is enabled", *bucketName)
-		}
-
-		if entry.Extended == nil {
-			entry.Extended = make(map[string][]byte)
-		}
-		entry.Extended[s3_constants.ExtVersioningKey] = []byte(desiredStatus)
-
-		if _, err := client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
-			Directory: filerBucketsPath,
-			Entry:     entry,
+		if err := filer_pb.MutateEntry(context.Background(), client, filerBucketsPath, *bucketName, func(entry *filer_pb.Entry) error {
+			if _, lockEnabled := getBucketVersioningState(entry); lockEnabled && desiredStatus == s3_constants.VersioningSuspended {
+				return fmt.Errorf("cannot suspend versioning on bucket %s: Object Lock is enabled", *bucketName)
+			}
+			entry.Extended[s3_constants.ExtVersioningKey] = []byte(desiredStatus)
+			return nil
 		}); err != nil {
 			return fmt.Errorf("failed to update bucket: %w", err)
 		}

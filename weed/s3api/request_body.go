@@ -19,6 +19,7 @@ import (
 
 var (
 	errRequestBodyTooLarge   = errors.New("request body too large")
+	errXMLTooComplex         = errors.New("the XML document is nested too deeply or has too many elements")
 	errContentSha256Mismatch = errors.New(s3err.ErrMsgContentSha256Mismatch)
 	errContentMd5Mismatch    = errors.New("the Content-MD5 you specified did not match what was received")
 )
@@ -35,6 +36,77 @@ func readRequestBody(r *http.Request, limit int64) ([]byte, error) {
 		return nil, errRequestBodyTooLarge
 	}
 	return body, nil
+}
+
+const (
+	// maxXMLDepth is several times the nesting of the deepest S3 document.
+	maxXMLDepth = 32
+	// xmlNodesPerItem is for the elements and attributes of one part, key or rule.
+	xmlNodesPerItem = 16
+	// maxXMLTokenBytes is for one tag, comment or run of text.
+	maxXMLTokenBytes = 64 << 10
+)
+
+// xmlTokens is what the decoder of a client's XML document reads through.
+// Decoded, an element takes many times the three bytes it can have in the
+// document, and each level of nesting a stack frame in xmlutil.
+type xmlTokens struct {
+	raw        *xml.Decoder
+	body       *bytes.Reader
+	tokenBytes int
+	nodes      int
+	depth      int
+}
+
+// newXMLDecoder decodes a document that a client sent, which can list up to
+// maxItems parts, keys or rules.
+func newXMLDecoder(body []byte, maxItems int) *xml.Decoder {
+	t := &xmlTokens{body: bytes.NewReader(body), nodes: maxItems * xmlNodesPerItem}
+	t.raw = xml.NewDecoder(t)
+	// Text that is not UTF-8 is refused whatever encoding the document names.
+	t.raw.CharsetReader = func(_ string, input io.Reader) (io.Reader, error) { return input, nil }
+	return xml.NewTokenDecoder(t)
+}
+
+// Read stops a tag in the middle: RawToken collects all of its attributes
+// before Token can count them.
+func (t *xmlTokens) Read(p []byte) (int, error) {
+	if t.tokenBytes > maxXMLTokenBytes {
+		return 0, errXMLTooComplex
+	}
+	n, err := t.body.Read(p)
+	t.tokenBytes += n
+	return n, err
+}
+
+func (t *xmlTokens) Token() (xml.Token, error) {
+	t.tokenBytes = 0
+	token, err := t.raw.RawToken()
+	switch tag := token.(type) {
+	case xml.StartElement:
+		t.depth++
+		t.nodes -= 1 + len(tag.Attr)
+		if t.depth > maxXMLDepth || t.nodes < 0 {
+			return nil, errXMLTooComplex
+		}
+	case xml.EndElement:
+		t.depth--
+	}
+	return token, err
+}
+
+// unmarshalXML is xml.Unmarshal for a document that a client sent.
+func unmarshalXML(body []byte, v any) error {
+	return newXMLDecoder(body, s3_constants.MaxS3MultipartParts).Decode(v)
+}
+
+// readXMLBody reads a request body of up to limit bytes into v.
+func readXMLBody(r *http.Request, limit int64, v any) error {
+	body, err := readRequestBody(r, limit)
+	if err != nil {
+		return err
+	}
+	return unmarshalXML(body, v)
 }
 
 // signedPayloadBody hands out a signed request body only after all of it has
@@ -187,7 +259,7 @@ func withBodyConditions(r *http.Request, action Action) (*http.Request, s3err.Er
 		return r, requestBodyErrorCode(err, s3err.ErrMalformedXML)
 	}
 	ctx := r.Context()
-	if xml.Unmarshal(body, settings) == nil {
+	if unmarshalXML(body, settings) == nil {
 		switch set := settings.(type) {
 		case *Tagging:
 			ctx = policy_engine.WithRequestObjectTags(ctx, set.ToTags())

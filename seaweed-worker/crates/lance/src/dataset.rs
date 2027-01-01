@@ -56,8 +56,7 @@ impl Storage {
             .strip_prefix("s3://")
             .and_then(|rest| rest.split('/').next())
             .with_context(|| format!("{location} names no bucket"))?;
-        let sse_s3 = direct.bucket_encrypts(bucket).await?;
-        Ok(Some(Arc::new(direct.encrypting(sse_s3))))
+        Ok(Some(Arc::new(direct.for_bucket(bucket).await?)))
     }
 }
 

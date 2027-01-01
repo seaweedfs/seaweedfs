@@ -105,7 +105,7 @@ func TestEmbeddedIamCreateAccessKeyTargeted(t *testing.T) {
 	}, false, "")
 	require.Nil(t, iamErr)
 	require.Equal(t, 0, rec.saves, "CreateAccessKey must not SaveConfiguration")
-	require.Equal(t, 1, rec.createAccessKeys)
+	require.Equal(t, 1, rec.updateUsers)
 
 	out := resp.(*iamCreateAccessKeyResponse)
 	ident, err := api.credentialManager.GetUser(ctx, "alice")

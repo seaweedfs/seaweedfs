@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // IamGrpcServer implements the IAM gRPC service on the filer.
@@ -116,6 +117,9 @@ func (s *IamGrpcServer) PutConfiguration(ctx context.Context, req *iam_pb.PutCon
 
 	err := s.credentialManager.SaveConfiguration(ctx, req.Configuration)
 	if err != nil {
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
+		}
 		glog.Errorf("Failed to save configuration: %v", err)
 		return nil, err
 	}
@@ -221,6 +225,9 @@ func (s *IamGrpcServer) CreateUser(ctx context.Context, req *iam_pb.CreateUserRe
 		if errors.Is(err, credential.ErrInvalidName) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
+		}
 		glog.Errorf("Failed to create user %s: %v", req.Identity.Name, err)
 		return nil, status.Errorf(codes.Internal, "failed to create user: %v", err)
 	}
@@ -259,6 +266,31 @@ func (s *IamGrpcServer) GetUser(ctx context.Context, req *iam_pb.GetUserRequest)
 	}, nil
 }
 
+// updateUserIfStored updates a user that is stored as the request says.
+func (s *IamGrpcServer) updateUserIfStored(ctx context.Context, req *iam_pb.UpdateUserRequest) (*iam_pb.UpdateUserResponse, error) {
+	if req.Identity.Name != req.Username {
+		return nil, status.Errorf(codes.InvalidArgument, "user %s cannot be renamed by a conditional update", req.Username)
+	}
+	err := s.credentialManager.ChangeUser(ctx, req.Username, func(stored *iam_pb.Identity) error {
+		if !proto.Equal(stored, req.Stored) {
+			return status.Errorf(codes.Aborted, "user %s was changed meanwhile", req.Username)
+		}
+		proto.Reset(stored)
+		proto.Merge(stored, req.Identity)
+		return nil
+	})
+	switch {
+	case err == nil:
+		return &iam_pb.UpdateUserResponse{}, nil
+	case status.Code(err) == codes.Aborted:
+		return nil, err
+	case errors.Is(err, credential.ErrUserNotFound):
+		return nil, status.Errorf(codes.NotFound, "user %s not found", req.Username)
+	}
+	glog.Errorf("Failed to update user %s: %v", req.Username, err)
+	return nil, status.Errorf(codes.Internal, "failed to update user: %v", err)
+}
+
 func (s *IamGrpcServer) UpdateUser(ctx context.Context, req *iam_pb.UpdateUserRequest) (*iam_pb.UpdateUserResponse, error) {
 	if err := s.checkAdminAuth(ctx); err != nil {
 		return nil, err
@@ -270,6 +302,9 @@ func (s *IamGrpcServer) UpdateUser(ctx context.Context, req *iam_pb.UpdateUserRe
 
 	if s.credentialManager == nil {
 		return nil, status.Errorf(codes.FailedPrecondition, "credential manager is not configured")
+	}
+	if req.Stored != nil {
+		return s.updateUserIfStored(ctx, req)
 	}
 
 	var err error
@@ -289,6 +324,9 @@ func (s *IamGrpcServer) UpdateUser(ctx context.Context, req *iam_pb.UpdateUserRe
 		}
 		if errors.Is(err, credential.ErrInvalidName) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
 		}
 		glog.Errorf("Failed to update user %s: %v", req.Username, err)
 		return nil, status.Errorf(codes.Internal, "failed to update user: %v", err)
@@ -434,6 +472,9 @@ func (s *IamGrpcServer) CreateAccessKey(ctx context.Context, req *iam_pb.CreateA
 		if err == credential.ErrUserNotFound {
 			return nil, status.Errorf(codes.NotFound, "user %s not found", req.Username)
 		}
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
+		}
 		glog.Errorf("Failed to create access key for user %s: %v", req.Username, err)
 		return nil, status.Errorf(codes.Internal, "failed to create access key: %v", err)
 	}
@@ -532,7 +573,14 @@ func (s *IamGrpcServer) PutPolicy(ctx context.Context, req *iam_pb.PutPolicyRequ
 		return nil, status.Errorf(codes.InvalidArgument, "policy %s: %v", req.Name, err)
 	}
 
-	err = s.credentialManager.PutPolicy(ctx, req.Name, policy.PolicyDocument)
+	put := s.credentialManager.PutPolicy
+	if req.CreateOnly {
+		put = s.credentialManager.CreatePolicy
+	}
+	err = put(ctx, req.Name, policy.PolicyDocument)
+	if errors.Is(err, credential.ErrPolicyAlreadyExists) {
+		return nil, status.Errorf(codes.AlreadyExists, "policy %s already exists", req.Name)
+	}
 	if err != nil {
 		glog.Errorf("Failed to put policy %s: %v", req.Name, err)
 		return nil, err
@@ -667,6 +715,9 @@ func (s *IamGrpcServer) CreateServiceAccount(ctx context.Context, req *iam_pb.Cr
 
 	err := s.credentialManager.CreateServiceAccount(ctx, req.ServiceAccount)
 	if err != nil {
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
+		}
 		glog.Errorf("Failed to create service account %s: %v", req.ServiceAccount.Id, err)
 		return nil, status.Errorf(codes.Internal, "failed to create service account: %v", err)
 	}
@@ -689,6 +740,9 @@ func (s *IamGrpcServer) UpdateServiceAccount(ctx context.Context, req *iam_pb.Up
 
 	err := s.credentialManager.UpdateServiceAccount(ctx, req.Id, req.ServiceAccount)
 	if err != nil {
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
+		}
 		glog.Errorf("Failed to update service account %s: %v", req.Id, err)
 		return nil, status.Errorf(codes.Internal, "failed to update service account: %v", err)
 	}

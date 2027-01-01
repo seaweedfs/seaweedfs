@@ -200,10 +200,8 @@ func (s *AdminServer) GetObjectStoreUserDetails(username string) (*UserDetails, 
 	// legacy Actions list). Surface their names alongside attached policies so
 	// the admin reflects the user's actual permissions rather than only the
 	// (potentially overridden) Actions.
-	if inlinePolicyNames, err := s.credentialManager.ListUserInlinePolicies(ctx, username); err != nil {
+	if details.InlinePolicyNames, err = s.credentialManager.ListUserInlinePolicies(ctx, username); err != nil {
 		glog.Warningf("failed to list inline policies for user %s: %v", username, err)
-	} else if len(inlinePolicyNames) > 0 {
-		details.PolicyNames = append(details.PolicyNames, inlinePolicyNames...)
 	}
 
 	// Set email from account if available
@@ -298,14 +296,17 @@ func (s *AdminServer) CreateAccessKey(username string, req *CreateAccessKeyReque
 		return nil, fmt.Errorf("failed to check access key uniqueness: %w", err)
 	}
 
-	credential := &iam_pb.Credential{
+	newKey := &iam_pb.Credential{
 		AccessKey: accessKey,
 		SecretKey: secretKey,
 		Status:    AccessKeyStatusActive,
 	}
 
 	// Create access key using credential manager
-	err = s.credentialManager.CreateAccessKey(ctx, username, credential)
+	err = s.credentialManager.CreateAccessKey(ctx, username, newKey)
+	if errors.Is(err, credential.ErrAccessKeyInUse) {
+		return nil, ErrAccessKeyInUse
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to create access key: %w", err)
 	}

@@ -529,8 +529,7 @@ func TestProxyReqToTargetServerMarksALocallyMountedVolumeNotLocalOnly(t *testing
 // server that the master lists then. A 404 for the file itself is the answer.
 func TestProxiedReadFollowsTheVolume(t *testing.T) {
 	const volumeID = "849300109"
-	down := newProxyTestHTTPServer(t, http.NotFoundHandler())
-	down.Close()
+	down := fmt.Sprintf("http://127.0.0.1:%d", refusedPort)
 	asked := make(map[string]int)
 	peer := func(name string, code int, notLocal bool) string {
 		server := newProxyTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -554,14 +553,14 @@ func TestProxiedReadFollowsTheVolume(t *testing.T) {
 		body           string
 		notLocal       string
 	}{
-		{name: "a replica is down", cached: []string{down.URL, holder}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
+		{name: "a replica is down", cached: []string{down, holder}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
 		{name: "a replica has moved", cached: []string{moved, holder}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
 		{name: "the volume has moved", cached: []string{moved}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
-		{name: "the server is down, the volume is elsewhere", cached: []string{down.URL}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
+		{name: "the server is down, the volume is elsewhere", cached: []string{down}, listed: []string{holder}, status: http.StatusOK, body: "holder"},
 		{name: "the file has the header", cached: []string{marked}, listed: []string{moved}, status: http.StatusOK, body: "marked", notLocal: "true"},
 		{name: "the file does not exist", cached: []string{empty}, listed: []string{holder}, status: http.StatusNotFound, body: "empty"},
 		{name: "the listed server answers a marked 404", cached: []string{moved}, listed: []string{moved}, status: http.StatusNotFound, notLocal: "true"},
-		{name: "every server is down", cached: []string{down.URL}, listed: []string{down.URL}, status: http.StatusInternalServerError},
+		{name: "every server is down", cached: []string{down}, listed: []string{down}, status: http.StatusInternalServerError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			locations := func(urls []string) (list []*master_pb.Location) {

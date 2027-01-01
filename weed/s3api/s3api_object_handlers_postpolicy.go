@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -182,6 +181,9 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	// The checks at the commit look at the tags again if a policy of the identity does.
+	tagUseCtx, _ := policy_engine.WithObjectTagUse(policyReq.Context())
+	policyReq = policyReq.WithContext(tagUseCtx)
 	if errCode := s3a.iam.AuthorizeObjectWrite(policyReq, identity, bucket, object); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, errCode))
 		return
@@ -234,6 +236,7 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	r = withPolicyRequest(r, policyReq)
 	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
 	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 		glog.Errorf("PostPolicyBucketHandler: object lock state for bucket %s: %v", bucket, err)
@@ -258,7 +261,7 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	case isDirectoryMarker:
 		var tagSet map[string]string
 		if tagSet, errCode = validatePutHeaders(r); errCode == s3err.ErrNone {
-			etag, errCode, sseMetadata = s3a.putDirectoryMarker(r, bucket, object, fileBody, tagSet, objectLockEnabled)
+			etag, errCode, sseMetadata = s3a.putDirectoryMarker(r, bucket, object, fileBody, tagSet)
 		}
 	case versioningState == s3_constants.VersioningEnabled:
 		versionId, etag, errCode, sseMetadata = s3a.putVersionedObject(r, bucket, object, fileBody, contentType)
@@ -391,7 +394,7 @@ func applyPostPolicyFormHeaders(r *http.Request, formValues http.Header) s3err.E
 		tags := url.Values{}
 		if value := formValues.Get("Tagging"); value != "" {
 			tagging := &Tagging{}
-			if err := xml.Unmarshal([]byte(value), tagging); err != nil {
+			if err := unmarshalXML([]byte(value), tagging); err != nil {
 				return s3err.ErrMalformedXML
 			}
 			// Add keeps a repeated key, which the upload then rejects.
