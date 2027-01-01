@@ -554,6 +554,10 @@ func (p *OIDCProvider) Authenticate(ctx context.Context, token string) (*provide
 		"jti": {},
 	}
 	for key, value := range claims.Claims {
+		// Tags come from PrincipalTagsClaim only, where the allowlist applies.
+		if strings.HasPrefix(strings.ToLower(key), "aws:principaltag/") {
+			continue
+		}
 		if _, isProcessed := processedClaims[key]; !isProcessed {
 			if strValue, ok := value.(string); ok {
 				attributes[key] = strValue
