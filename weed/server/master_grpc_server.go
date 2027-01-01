@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"slices"
 	"sync"
@@ -11,8 +12,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
-
-	"github.com/seaweedfs/seaweedfs/weed/cluster/maintenance"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/server/constants"
@@ -1117,10 +1116,8 @@ func (ms *MasterServer) GetMasterConfiguration(ctx context.Context, req *master_
 	// MIGRATION: expose maintenance scripts for admin server seeding. Remove after March 2027.
 	v := util.GetViper()
 	maintenanceScripts := v.GetString("master.maintenance.scripts")
-	maintenanceSleepMinutes := v.GetInt("master.maintenance.sleep_minutes")
-	if maintenanceSleepMinutes <= 0 {
-		maintenanceSleepMinutes = maintenance.DefaultMaintenanceSleepMinutes
-	}
+	// Whole minutes only: a fraction is rounded up, or half a minute would be none.
+	maintenanceSleepMinutes := math.Ceil(adminScriptsSleep(v).Minutes())
 
 	resp := &master_pb.GetMasterConfigurationResponse{
 		MetricsAddress:          ms.option.MetricsAddress,
