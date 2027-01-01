@@ -119,14 +119,20 @@ func TestCatalogDeletesKeepLockedObjects(t *testing.T) {
 		assert.NotContains(t, ns.Extended, ExtendedKeyDeleting)
 	})
 
-	t.Run("bucket with a hidden file", func(t *testing.T) {
+	t.Run("bucket with hidden files", func(t *testing.T) {
 		fs, m := startEmptyBucket(t)
-		putLockedFile(t, fs, GetTableBucketPath(renameTestBucket), ".hidden", lock)
+		bucketPath := GetTableBucketPath(renameTestBucket)
+		objectsDir, objectsName := splitPath(GetTableObjectBucketPath(renameTestBucket))
+		fs.PutFile(objectsDir, objectsName, time.Now())
+		fs.PutFile(bucketPath, ".a", time.Now())
+		putLockedFile(t, fs, bucketPath, ".z", lock)
 
 		status, resp := runHandler(t, m, fs.Client, "DeleteTableBucket", deleteTableBucketRequest(t))
 		require.Equal(t, http.StatusConflict, status)
 		assert.Equal(t, ErrCodeBucketNotEmpty, resp.Type)
-		assert.NotNil(t, fs.Get(GetTableBucketPath(renameTestBucket), ".hidden"))
+		assert.NotNil(t, fs.Get(objectsDir, objectsName))
+		assert.NotNil(t, fs.Get(bucketPath, ".a"))
+		assert.NotNil(t, fs.Get(bucketPath, ".z"))
 	})
 }
 
