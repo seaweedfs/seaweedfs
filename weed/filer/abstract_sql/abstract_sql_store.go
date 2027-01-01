@@ -68,6 +68,7 @@ type AbstractSqlStore struct {
 	// ScanDB, when set, is the pool snapshot scans run on (SQLite's main pool
 	// is a single connection that a long scan must not hold).
 	ScanDB             *sql.DB
+	scanSlots          chan struct{} // of the scans on DB, nil for no limit
 	SupportBucketTable bool
 	SkipDDL            bool
 	// KvSqlGenerator, when set, keeps the key-value records in KvTable, out
@@ -314,6 +315,8 @@ func (store *AbstractSqlStore) UseConnectionPools(db *sql.DB, openKv func() (*sq
 	if kvOpen == 0 {
 		return nil
 	}
+	// A scan keeps its connection for as long as its client reads.
+	store.scanSlots = make(chan struct{}, max(mainOpen/2, 1))
 
 	kvDB, err := openKv()
 	if err != nil {
