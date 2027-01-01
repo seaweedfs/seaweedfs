@@ -1838,6 +1838,9 @@ func catalogCallerRequest(r *http.Request) *http.Request {
 // has read.
 func (s3a *S3ApiServer) MayReadEntry(r *http.Request, bucket, object string, extended map[string][]byte) bool {
 	r = catalogCallerRequest(r)
+	// What the first decision notes tells the second whether the tags matter.
+	ctx, _ := policy_engine.WithObjectTagUse(r.Context())
+	r = r.WithContext(ctx)
 	return s3a.authorizeCopySource(r, bucket, object, "") == s3err.ErrNone &&
 		s3a.recheckCopySourcePolicy(r, bucket, object, "", extended, "MayReadEntry") == s3err.ErrNone
 }

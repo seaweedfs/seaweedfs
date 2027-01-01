@@ -154,6 +154,19 @@ func TestRecheckDecidesIdentityPolicyOnServedObjectTags(t *testing.T) {
 	assert.Equal(t, s3err.ErrAccessDenied, s3a.recheckPolicyWithObjectEntry(req, identityTagBucket, "public.txt", string(s3_constants.ACTION_READ), statusTags("private"), "test"))
 }
 
+// A table catalog decides on the tags of the entry that it has read, whose
+// request carries no note of its own.
+func TestMayReadEntryDecidesOnTheTagsOfTheEntry(t *testing.T) {
+	iam := newIdentityTagIAM(t, identityTagStatements["Deny StringEquals"].statements)
+	iam.isAuthEnabled = true
+	s3a := &S3ApiServer{iam: iam}
+	req := identityTagRequest(t, http.MethodGet, "public.txt")
+	req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), iam.lookupByIdentityName("reader")))
+
+	assert.True(t, s3a.MayReadEntry(req, identityTagBucket, "public.txt", statusTags("public")))
+	assert.False(t, s3a.MayReadEntry(req, identityTagBucket, "public.txt", statusTags("private")))
+}
+
 // Policies evaluated through the IAM integration decide on the tags too.
 func TestIAMIntegrationPolicyDecidesExistingObjectTagOnObjectTags(t *testing.T) {
 	for name, tc := range identityTagStatements {
