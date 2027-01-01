@@ -261,6 +261,30 @@ func TestCacheRemoteObjectFoldsManyChunks(t *testing.T) {
 	require.True(t, chunks[0].IsChunkManifest || chunks[1].IsChunkManifest)
 }
 
+// Chunks that are folded into a manifest count for the volumes that hold them.
+func TestEvictionFindsTheChunksOfAManifest(t *testing.T) {
+	fs, _ := newReuseManifestServer(t, newRenameTestStore())
+	ctx := context.Background()
+	entry := walEntry(filer.SmallChunkManifestBatch)
+	entry.RemoteEntry = &filer_pb.RemoteEntry{RemoteSize: int64(entry.Attributes.FileSize), LastLocalSyncTsNs: time.Now().UnixNano()}
+	resp, err := fs.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: "/test", Entry: entry, SkipCheckParentDirectory: true})
+	require.NoError(t, err)
+	require.Empty(t, resp.Error)
+	stored, err := fs.filer.FindEntry(ctx, "/test/wal.log")
+	require.NoError(t, err)
+	require.Len(t, stored.GetChunks(), 1)
+	require.True(t, stored.GetChunks()[0].IsChunkManifest)
+
+	// the manifest is on volume 1, its chunks are on volume 3
+	freed, err := fs.uncacheRemoteEntry(ctx, "/test/wal.log", 0, map[uint32]struct{}{2: {}})
+	require.NoError(t, err)
+	require.Zero(t, freed)
+	freed, err = fs.uncacheRemoteEntry(ctx, "/test/wal.log", 0, map[uint32]struct{}{3: {}})
+	require.NoError(t, err)
+	require.Equal(t, int64(entry.Attributes.FileSize), freed)
+	require.Equal(t, map[uint32]struct{}{1: {}, 3: {}}, fs.pendingRemoteCacheVids())
+}
+
 // No chunk is started after a failed one: a remote can report any size.
 func TestCacheRemoteObjectStopsAtAFailedChunk(t *testing.T) {
 	for _, remoteSize := range []int64{1 << 60, math.MaxInt64} {
