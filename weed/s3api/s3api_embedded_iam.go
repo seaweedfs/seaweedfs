@@ -162,14 +162,14 @@ func (e *EmbeddedIamApi) persistIdentity(ctx context.Context, s3cfg *iam_pb.S3Ap
 }
 
 // persistInlineActions writes the actions that the inline policies of a user give by now, or
-// otherwise if it has none. Another server may store or delete one until the user is written.
+// otherwise if the store does not keep them. Another server may store or delete one until then.
 func (e *EmbeddedIamApi) persistInlineActions(ctx context.Context, userName string, otherwise []string) error {
 	return e.credentialManager.ChangeUser(ctx, userName, func(stored *iam_pb.Identity) error {
 		actions, err := e.recomputeActions(ctx, userName, "")
 		if err != nil {
 			return err
 		}
-		if actions == nil {
+		if !e.credentialManager.KeepsInlinePolicies() {
 			actions = otherwise
 		}
 		stored.Actions = actions
