@@ -252,7 +252,7 @@ func TestFileIdDrawNearTheLargestId(t *testing.T) {
 // A needle id no master hands out, such as one under a fid a client made up,
 // pinned the sequence at the largest id, and every assignment after it failed.
 func TestOutOfRangeReportedFileKeyKeepsFileIdsComing(t *testing.T) {
-	for _, bad := range []uint64{math.MaxUint64, math.MaxUint64 - unrecordedFileIdMargin, fileIdLimit, fileIdLimit - 1, fileIdLimit - unrecordedFileIdMargin - fileIdCeilingStep} {
+	for _, bad := range []uint64{math.MaxUint64, math.MaxUint64 - unrecordedFileIdMargin, fileIdLimit, fileIdLimit - 1, fileIdLimit - unrecordedFileIdMargin - fileIdCeilingStep, fileIdLimit - unrecordedFileIdMargin - 4*fileIdCeilingStep, fileIdLimit - reservedFileIds} {
 		topo := newFileIdTestTopology()
 		topo.ReportMaxFileKey("good:8080", 1000)
 		topo.ReportMaxFileKey("bad:8080", bad)
@@ -265,9 +265,9 @@ func TestOutOfRangeReportedFileKeyKeepsFileIdsComing(t *testing.T) {
 	}
 
 	topo := newFileIdTestTopology()
-	topo.ReportMaxFileKey("good:8080", fileIdLimit-unrecordedFileIdMargin-4*fileIdCeilingStep)
-	if _, err := topo.nextFileId(1); err != nil {
-		t.Fatalf("a report just under the limit: %v", err)
+	topo.ReportMaxFileKey("good:8080", fileIdLimit-reservedFileIds-1)
+	if id := handOut(t, topo); id < fileIdLimit-reservedFileIds {
+		t.Fatalf("file id %d handed out after a report just under the limit, want one past it", id)
 	}
 }
 
