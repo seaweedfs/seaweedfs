@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -26,6 +27,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -129,10 +131,12 @@ type stubFilerServer struct {
 	deleted            []string
 	// volumeUrls locates volumes for LookupVolume; other volumes are not found.
 	volumeUrls map[string]string
+	filerGroup string
+	signature  int32
 }
 
 func (s *stubFilerServer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets"}, nil
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets", FilerGroup: s.filerGroup, Signature: s.signature}, nil
 }
 
 func (s *stubFilerServer) LookupVolume(ctx context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
@@ -216,22 +220,27 @@ func (s *stubFilerServer) DeleteEntry(ctx context.Context, req *filer_pb.DeleteE
 // environment whose filer client reaches it.
 func startStubFiler(t *testing.T, stub *stubFilerServer) *CommandEnv {
 	t.Helper()
+	return &CommandEnv{
+		option: &ShellOptions{
+			FilerAddress:   startFiler(t, stub),
+			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		},
+		MasterClient: wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "", "shell", "", "", "", pb.ServerDiscovery{}),
+	}
+}
+
+func startFiler(t *testing.T, server filer_pb.SeaweedFilerServer) pb.ServerAddress {
+	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	srv := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(srv, stub)
+	filer_pb.RegisterSeaweedFilerServer(srv, server)
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
 	pb.InvalidateGrpcConnection(lis.Addr().String())
-	return &CommandEnv{
-		option: &ShellOptions{
-			FilerAddress:   pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", lis.Addr().(*net.TCPAddr).Port)),
-			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
-		},
-		MasterClient: wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "", "shell", "", "", "", pb.ServerDiscovery{}),
-	}
+	return pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", lis.Addr().(*net.TCPAddr).Port))
 }
 
 // startStubManifestVolume serves each manifest's chunks as its blob and returns
@@ -453,12 +462,15 @@ func TestVolumeFsckCollectFilerFileIdsReachesOutsideBucket(t *testing.T) {
 	}
 	directory := &filer_pb.Entry{IsDirectory: true}
 	stub := &stubFilerServer{entries: map[string]*filer_pb.Entry{
-		"/":                    directory,
-		"/buckets":             directory,
-		"/buckets/col1":        directory,
-		"/buckets/col1/object": {Chunks: []*filer_pb.FileChunk{chunk(11)}},
-		"/topics":              directory,
-		"/topics/system-log":   {Chunks: []*filer_pb.FileChunk{chunk(22)}},
+		"/":                     directory,
+		"/buckets":              directory,
+		"/buckets/col1":         directory,
+		"/buckets/col1/object":  {Chunks: []*filer_pb.FileChunk{chunk(11)}},
+		"/topics":               directory,
+		"/topics/system-log":    {Chunks: []*filer_pb.FileChunk{chunk(22)}},
+		"/topics/.system":       directory,
+		"/topics/.system/log":   directory,
+		"/topics/.system/log/a": {Chunks: []*filer_pb.FileChunk{{Size: 1, Fid: &filer_pb.FileId{VolumeId: 8, FileKey: 44, Cookie: 1}}}},
 	}}
 
 	verbose, findMissing, verify, force := false, false, false, false
@@ -476,6 +488,9 @@ func TestVolumeFsckCollectFilerFileIdsReachesOutsideBucket(t *testing.T) {
 	vinfo := map[string]map[uint32]VInfo{"dn1": {7: {collection: "col1"}}}
 	if err := c.collectFilerFileIdAndPaths(vinfo, false, func(purgeItem) {}, 0, 0); err != nil {
 		t.Fatalf("collect filer file ids: %v", err)
+	}
+	if len(c.metaLogFileKeys) != 1 || len(c.metaLogFileKeys[8]) == 0 {
+		t.Errorf("metadata logs: %v, want them on volume 8 alone", c.metaLogFileKeys)
 	}
 
 	db := needle_map.NewMemDb()
@@ -501,6 +516,36 @@ func TestVolumeFsckCollectFilerFileIdsReachesOutsideBucket(t *testing.T) {
 	}
 	if want := types.NeedleId(33).FileId(7); orphanFileIds[0] != want {
 		t.Fatalf("orphan %s, want the unreferenced needle %s", orphanFileIds[0], want)
+	}
+}
+
+// Hard links of a metadata log have the same chunks, and each is an entry to purge.
+func TestVolumeFsckReportsEveryLogFileWithAMissingChunk(t *testing.T) {
+	directory := &filer_pb.Entry{IsDirectory: true}
+	log := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{Size: 1, Fid: &filer_pb.FileId{VolumeId: 8, FileKey: 44, Cookie: 1}}}}
+	stub := &stubFilerServer{entries: map[string]*filer_pb.Entry{
+		"/":                     directory,
+		"/topics":               directory,
+		"/topics/.system":       directory,
+		"/topics/.system/log":   directory,
+		"/topics/.system/log/a": log,
+		"/topics/.system/log/b": log,
+	}}
+	verbose, findMissing := false, true
+	c := &commandVolumeFsck{
+		tempFolder:               t.TempDir(),
+		verbose:                  &verbose,
+		findMissingChunksInFiler: &findMissing,
+		writer:                   io.Discard,
+		env:                      startStubFiler(t, stub),
+	}
+	var queued []string
+	if err := c.collectFilerFileIdAndPaths(nil, true, func(item purgeItem) { queued = append(queued, string(item.path)) }, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(queued)
+	if want := []string{"/topics/.system/log/a", "/topics/.system/log/b"}; !slices.Equal(queued, want) {
+		t.Errorf("queued %v, want %v", queued, want)
 	}
 }
 
@@ -758,6 +803,134 @@ func TestVolumeFsckHttpDeleteBatchDeduplicatesAndRecordsDirs(t *testing.T) {
 	}
 }
 
+func TestUnreadFilerGroup(t *testing.T) {
+	groups := func(names ...string) map[string]bool {
+		set := make(map[string]bool)
+		for _, name := range names {
+			set[name] = true
+		}
+		return set
+	}
+	for _, tc := range []struct {
+		collection     string
+		inUse          bool
+		read, logged   map[string]bool
+		unread, unsure bool
+	}{
+		{"west_photos", false, groups(""), nil, true, false},
+		{"west_photos", true, groups(""), nil, false, false}, // no named group in sight
+		{"west_photos", true, groups("", "east"), nil, false, true},
+		{"west_photos", true, groups(""), groups("east"), false, true},
+		{"west_photos", true, groups(""), groups("west"), true, false},
+		{"west_photos", true, groups("", "west"), groups("west"), false, false},
+		{"photos", true, groups("west"), nil, false, true},
+		{"photos", true, groups(""), groups("west"), false, false},
+		{"", true, groups("west"), nil, false, false},
+		// a folder written through a filer of west can have an underscore
+		{"west_team_photos", false, groups("west_team"), groups("west", "west_team"), false, true},
+		{"west_team_photos", true, groups("west_team"), groups("west"), false, true},
+		{"west_team_photos", true, groups("west_team", "west"), groups("west"), false, false},
+		{"west_team_photos", false, groups("west"), groups("west_team"), true, false},
+		// west keeps its logs where "west_" has its bucket "meta"
+		{"west__meta", true, groups("west"), groups("west", "west_"), true, false},
+		{"west__meta", true, groups("west"), groups("west"), false, false},
+		{"west__meta", true, groups("west", "west_"), groups("west", "west_"), false, false},
+		{"west__meta", false, groups(""), groups("west", "west_"), true, false},
+	} {
+		_, unread, unsure := unreadFilerGroup(tc.collection, tc.inUse, tc.read, tc.logged)
+		if unread != tc.unread || unsure != tc.unsure {
+			t.Errorf("collection %q, in use %v, read %v, logged %v: unread %v unsure %v", tc.collection, tc.inUse, tc.read, tc.logged, unread, unsure)
+		}
+	}
+}
+
+func TestWhyNotPurge(t *testing.T) {
+	set := func(names ...string) map[string]bool {
+		set := make(map[string]bool)
+		for _, name := range names {
+			set[name] = true
+		}
+		return set
+	}
+	for _, tc := range []struct {
+		collection                 string
+		named, inUse, groupMissing bool
+		metaLogs, read, logged     map[string]bool
+		want                       string // part of the reason
+	}{
+		{collection: "photos", read: set("")},
+		{collection: "logs", metaLogs: set("logs"), read: set(""), want: "-collection=logs"},
+		{collection: "logs", named: true, metaLogs: set("logs"), read: set("")},
+		{collection: "west__meta", metaLogs: set("west__meta"), read: set(""), logged: set("west"), want: "-collection=west__meta"},
+		{collection: "west__meta", named: true, metaLogs: set("west__meta"), read: set(""), logged: set("west")},
+		{collection: "west_photos", named: true, read: set(""), logged: set("west"), want: "collection.delete"},
+		{collection: "west__meta", named: true, metaLogs: set("west__meta"), read: set("west"), logged: set("west", "west_"), want: `filer group "west_"`},
+		{collection: "west__meta", named: true, metaLogs: set("west__meta"), read: set(""), logged: set("west", "west_"), want: `filer group "west_"`},
+		{collection: "west_team_photos", read: set("west_team"), logged: set("west"), want: "-collection=west_team_photos"},
+		{collection: "west_team_photos", named: true, read: set("west_team"), logged: set("west")},
+		// The default group keeps its logs in the collection of a bucket of west.
+		{collection: "west_photos", named: true, metaLogs: set("west_photos"), read: set(""), logged: set("west"), want: "start one"},
+		{collection: "west_photos", named: true, inUse: true, metaLogs: set("west_photos"), read: set(""), logged: set("west"), want: "start one"},
+		{collection: "west_photos", named: true, inUse: true, metaLogs: set("west_photos"), read: set("", "west"), logged: set("west")},
+		{collection: "west_photos", inUse: true, read: set("", "east"), want: "-collection=west_photos"},
+		{collection: "west_photos", named: true, inUse: true, read: set("", "east")},
+		{collection: "", groupMissing: true, read: set("west"), want: "-collection=_default"},
+		{collection: "", named: true, groupMissing: true, read: set("west")},
+		// where a filer puts its logs while their collection has no volume for them
+		{collection: "", metaLogs: set(""), read: set(""), want: "-collection=_default"},
+		{collection: "", named: true, metaLogs: set(""), read: set("")},
+	} {
+		got := whyNotPurge(tc.collection, tc.named, tc.inUse, tc.groupMissing, tc.metaLogs, tc.read, tc.logged)
+		if (got == "") != (tc.want == "") || !strings.Contains(got, tc.want) {
+			t.Errorf("%+v: got %q", tc, got)
+		}
+	}
+}
+
+func TestAdvisedCollectionFlagNamesTheCollection(t *testing.T) {
+	for collection, want := range map[string]string{
+		"logs":       "-collection=logs",
+		"logs(2024)": "-collection=logs(2024)",
+		"logs(2024":  `-collection='logs\(2024'`,
+		"logs 2024":  `-collection='logs\x202024'`,
+		" logs":      `-collection='\x20logs'`,
+		"logs,2024":  `-collection='logs\x2c2024'`,
+		"logs;2024":  `-collection='logs\x3b2024'`,
+		`o'logs"`:    `-collection='o\x27logs\x22'`,
+		"":           "-collection=_default",
+
+		"_default":        `-collection='\x5fdefault'`,
+		"ALL_COLLECTIONS": `-collection='\x41LL_COLLECTIONS'`,
+		"EACH_COLLECTION": `-collection='\x45ACH_COLLECTION'`,
+	} {
+		flag := collectionFlag(collection)
+		if flag != want {
+			t.Errorf("collection %q: got %s, want %s", collection, flag, want)
+		}
+		_, args, _ := SplitScriptCommand("volume.fsck " + flag)
+		if len(args) != 1 {
+			t.Errorf("%s is %d arguments", flag, len(args))
+			continue
+		}
+		matcher, err := wildcard.CompileCollectionMatcher(strings.TrimPrefix(args[0], "-collection="))
+		if err != nil || !matcher.Names(collection) {
+			t.Errorf("%s does not name collection %q: %v", flag, collection, err)
+		}
+	}
+}
+
+func TestMetaLogCollections(t *testing.T) {
+	collections, filerGroups := metaLogCollections(map[string]bool{"west_audit": true}, map[uint32]map[uint64]bool{1: {5: true}, 2: {6: true}}, map[uint32]string{
+		1: "", 2: "west_logs", 3: "west_logs", 4: "_meta", 5: "east__meta", 6: "photos", 7: "west_audit",
+	})
+	if want := map[string]bool{"": true, "west_logs": true, "west_audit": true, "_meta": true, "east__meta": true}; !maps.Equal(collections, want) {
+		t.Errorf("collections %v, want %v", collections, want)
+	}
+	if want := map[string]bool{"east": true}; !maps.Equal(filerGroups, want) {
+		t.Errorf("filer groups %v, want %v", filerGroups, want)
+	}
+}
+
 func TestVolumeFsckCollectFilerFileIdsReportsFailedFlush(t *testing.T) {
 	if _, err := os.Stat("/dev/full"); err != nil {
 		t.Skip("needs /dev/full")
@@ -850,6 +1023,7 @@ func TestVolumeFsckChecksAnEcVolumeOnceWithEveryDeleteJournal(t *testing.T) {
 			env.option.FilerAddress = startStubFiler(t, &stubFilerServer{entries: map[string]*filer_pb.Entry{
 				"/file": {Attributes: &filer_pb.FuseAttributes{}, Chunks: []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: 1}, Size: 10}}},
 			}}).option.FilerAddress
+			master.filer = env.option.FilerAddress
 
 			var output bytes.Buffer
 			err := (&commandVolumeFsck{}).Do(nil, env, &output)

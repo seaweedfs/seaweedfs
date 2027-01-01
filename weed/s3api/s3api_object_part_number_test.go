@@ -24,7 +24,8 @@ func TestRequestedPartNumber(t *testing.T) {
 	for query, want := range map[string]int{
 		"":                 0,
 		"partNumber=1":     1,
-		"PartNumber=2":     2,
+		"PartNumber=2":     0,
+		"partnumber=2":     0,
 		"partNumber=0":     0,
 		"partNumber=-1":    0,
 		"partNumber=abc":   0,
@@ -42,7 +43,7 @@ func TestRangeWithPartNumber(t *testing.T) {
 		want               bool
 	}{
 		{"partNumber=1", "bytes=0-9", true},
-		{"PartNumber=2", "bytes=5-", true},
+		{"PartNumber=2", "bytes=5-", false},
 		{"partNumber=1", "", false},
 		{"", "bytes=0-9", false},
 		{"partNumber=0", "bytes=0-9", false},

@@ -335,6 +335,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	entry, err := s3a.resolveCopySourceEntry(srcBucket, srcObject, srcVersionId, srcVersioningState)
+	storedSource := cloneProtoEntry(entry) // the copy changes entry, for one to read a manifest
 	entry = prefixObjectSource(entry, srcObject)
 	sameDestination := srcBucket == dstBucket && srcObject == dstObject
 	if srcVersionId == "" || srcVersionId == "null" {
@@ -428,7 +429,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
-		entry, remoteOnly = cachedEntry, false
+		entry, storedSource, remoteOnly = cachedEntry, cloneProtoEntry(cachedEntry), false
 		if err := s3a.validateConditionalCopyHeaders(r, entry); err != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, err)
 			return
@@ -529,6 +530,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			if err := checksum.compute(s3a, r, currentEntry); err != nil {
 				glog.Errorf("CopyObjectHandler: checksum of %s/%s: %v", srcBucket, srcObject, err)
 				return s3a.mapCopyErrorToS3Error(err)
+			}
+			if errCode = s3a.mayStoreGrants(dstBucket, uploadGrants(r)); errCode != s3err.ErrNone {
+				return errCode
 			}
 			checksum.apply(updatedEntry)
 			if updatedEntry.Attributes == nil {
@@ -711,7 +715,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			keepAlive.writeErrorHeaders(errCode, func(h http.Header) { h.Set("Retry-After", "5") })
 			return
 		}
-		entry = cachedEntry
+		entry, storedSource = cachedEntry, cloneProtoEntry(cachedEntry)
 		if err := s3a.validateConditionalCopyHeaders(r, entry); err != s3err.ErrNone {
 			keepAlive.writeError(err)
 			return
@@ -847,6 +851,10 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		if guard, errCode = s3a.mayReplace(replace, checkAgain); errCode != s3err.ErrNone {
 			return errCode
 		}
+		if replacesSource {
+			// What was written since the source was read stays.
+			guard.replaced = entryUnchanged(storedSource)
+		}
 		return s3a.checkConditionalHeaders(r, dstBucket, dstObject)
 	}
 	commit := func() s3err.ErrorCode {
@@ -858,6 +866,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			delete(dstEntry.Extended, s3_constants.ExtRetentionUntilDateKey)
 			if err := s3a.applyBucketDefaultRetention(dstBucket, dstEntry); err != nil {
 				glog.Errorf("CopyObjectHandler: default retention for %s/%s: %v", dstBucket, dstObject, err)
+				if errors.Is(err, filer_pb.ErrBucketDeleted) {
+					return s3err.ErrNoSuchBucket
+				}
 				return s3err.ErrInternalError
 			}
 		}
@@ -867,6 +878,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			// Either the request's condition failed or the guard.
 			if errCode := s3a.checkConditionalHeaders(r, dstBucket, dstObject); errCode != s3err.ErrNone {
 				return errCode
+			}
+			if replacesSource {
+				return s3err.ErrConditionalRequestConflict
 			}
 			replacedChanged = true
 			return s3err.ErrServiceUnavailable
@@ -1299,8 +1313,27 @@ func (s3a *S3ApiServer) authorizeCopiedSettings(r *http.Request, bucket, object 
 }
 
 func (s3a *S3ApiServer) canUseMetadataOnlySelfCopy(entry *filer_pb.Entry, r *http.Request, bucket, object string) bool {
-	strategy, err := determineEntryCopyStrategy(s3a.selfCopyEncryptionState(entry, r, bucket, object), entry, r)
-	return err == nil && strategy == CopyStrategyDirect
+	// The age of an object starts again with a copy, but that of its chunks does
+	// not: with a TTL they would be gone before the object is.
+	if entry.GetAttributes().GetTtlSec() > 0 && len(entry.GetChunks()) > 0 {
+		return false
+	}
+	state := s3a.selfCopyEncryptionState(entry, r, bucket, object)
+	strategy, err := determineEntryCopyStrategy(state, entry, r)
+	if err != nil || strategy != CopyStrategyDirect {
+		return false
+	}
+	if !state.IsTargetEncrypted() || !filer.HasChunkManifest(entry.GetChunks()) {
+		return true
+	}
+	// Only the chunks in the manifests tell whether all are encrypted alike.
+	// The copy that moves the data reports a manifest that cannot be read.
+	flat := &filer_pb.Entry{Chunks: entry.Chunks}
+	if _, err := s3a.flattenManifestChunks(r.Context(), flat); err != nil {
+		glog.Warningf("self-copy of %s/%s: resolve chunk manifests: %v", bucket, object, err)
+		return false
+	}
+	return !hasMixedSSEChunks(flat)
 }
 
 // selfCopyKeepsEncryption reports whether the object is encrypted after a copy
@@ -1925,6 +1958,13 @@ func processMetadataBytes(reqHeader http.Header, existing map[string][]byte, rep
 func (s3a *S3ApiServer) copyChunks(ctx context.Context, entry *filer_pb.Entry, dstPath string) ([]*filer_pb.FileChunk, error) {
 	chunks := entry.GetChunks()
 	return s3a.copyChunksConcurrently(ctx, len(chunks), func(i int) (*filer_pb.FileChunk, error) {
+		if !canStreamCopyChunk(chunks[i]) {
+			release, err := s3a.holdCopyBuffer(ctx, int64(chunks[i].Size))
+			defer release()
+			if err != nil {
+				return nil, err
+			}
+		}
 		return s3a.copySingleChunk(chunks[i], dstPath)
 	})
 }
@@ -2207,6 +2247,13 @@ func (s3a *S3ApiServer) copyChunksForRange(ctx context.Context, entry *filer_pb.
 
 	// Copy the relevant chunks using a specialized method for range copies
 	dstChunks, err := s3a.copyChunksConcurrently(ctx, len(relevantChunks), func(i int) (*filer_pb.FileChunk, error) {
+		if !canStreamCopyChunk(originalChunks[i]) {
+			release, err := s3a.holdCopyBuffer(ctx, int64(relevantChunks[i].Size))
+			defer release()
+			if err != nil {
+				return nil, err
+			}
+		}
 		return s3a.copySingleChunkForRange(originalChunks[i], relevantChunks[i], startOffset, endOffset, dstPath)
 	})
 	if err != nil {
@@ -2627,6 +2674,12 @@ func (s3a *S3ApiServer) copyMultipartSSECChunks(ctx context.Context, entry *file
 	rollback := s3a.newChunkCopyRollback()
 	defer rollback.release()
 
+	release, err := s3a.holdLargestChunk(ctx, entry.GetChunks())
+	defer release()
+	if err != nil {
+		return nil, nil, err
+	}
+
 	for _, chunk := range entry.GetChunks() {
 		if err := copyAbandoned(ctx); err != nil {
 			return nil, nil, err
@@ -2689,6 +2742,12 @@ func (s3a *S3ApiServer) copyMultipartSSEKMSChunks(ctx context.Context, entry *fi
 	// A failure part-way leaves the chunks already copied unreferenced.
 	rollback := s3a.newChunkCopyRollback()
 	defer rollback.release()
+
+	release, err := s3a.holdLargestChunk(ctx, entry.GetChunks())
+	defer release()
+	if err != nil {
+		return nil, nil, err
+	}
 
 	for _, chunk := range entry.GetChunks() {
 		if err := copyAbandoned(ctx); err != nil {
@@ -3022,6 +3081,12 @@ func (s3a *S3ApiServer) copyMultipartCrossEncryption(entry *filer_pb.Entry, r *h
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to parse source SSE-C headers: %w", err)
 		}
+	}
+
+	release, err := s3a.holdLargestChunk(r.Context(), entry.GetChunks())
+	defer release()
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// Process each chunk with unified cross-encryption logic
@@ -3452,6 +3517,11 @@ func (s3a *S3ApiServer) copyChunksWithReencryption(ctx context.Context, entry *f
 	}
 
 	dstChunks, err := s3a.copyChunksConcurrently(ctx, len(chunks), func(i int) (*filer_pb.FileChunk, error) {
+		release, err := s3a.holdCopyBuffer(ctx, int64(chunks[i].Size))
+		defer release()
+		if err != nil {
+			return nil, err
+		}
 		return s3a.copyChunkWithReencryption(chunks[i], copySourceKey, destKey, dstPath, entry.Extended, destIVs[i])
 	})
 	if err != nil {
@@ -3759,6 +3829,12 @@ func (s3a *S3ApiServer) copyChunksWithSSEKMSReencryption(ctx context.Context, en
 	// A failure part-way leaves the chunks already copied unreferenced.
 	rollback := s3a.newChunkCopyRollback()
 	defer rollback.release()
+
+	release, err := s3a.holdLargestChunk(ctx, entry.GetChunks())
+	defer release()
+	if err != nil {
+		return nil, nil, err
+	}
 
 	// Process chunks
 	for _, chunk := range entry.GetChunks() {

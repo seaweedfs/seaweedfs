@@ -151,8 +151,9 @@ impl JobHandler for VectorIndexHandler {
             MIN_ROWS_CEILING,
         ) as usize;
         let max_results = usize::try_from(request.max_results).unwrap_or(0);
-        let client = self.cluster.client()?;
-        let storage = self.cluster.storage()?;
+        let cluster = self.cluster.of(request.cluster_context.as_ref());
+        let client = cluster.client()?;
+        let storage = cluster.storage()?;
         let tables = client.list_all_tables().await?;
 
         let mut proposals = Vec::new();
@@ -254,8 +255,9 @@ impl JobHandler for VectorIndexHandler {
         let id = table_id(&job.parameters)
             .ok_or_else(|| anyhow!("job {} carried no table_id", job.job_id))?;
 
-        let client = self.cluster.client()?;
-        let storage = self.cluster.storage()?;
+        let cluster = self.cluster.of(request.cluster_context.as_ref());
+        let client = cluster.client()?;
+        let storage = cluster.storage()?;
         let mut table = dataset::open(&client, &id, &storage).await?;
         let rows = table.dataset.count_rows(None).await?;
         let partitions = partitions_for(rows);

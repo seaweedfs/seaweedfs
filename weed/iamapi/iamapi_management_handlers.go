@@ -389,9 +389,18 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 	// Both names have the policies while the user is renamed: the actions of a user
 	// without its policies allow more than the policies did.
 	if hasPolicies {
-		policies.InlinePolicies[newUserName] = userPolicies
+		var pErr error
+		if cm := iama.targetedCredentialManager(userName); cm != nil && cm.GetStoreName() == string(credential.StoreTypePostgres) {
+			// It takes no policies for a name without a user, and moves those it has with the user.
+			if configure, ok := iama.s3ApiConfig.(*IamS3ApiConfigure); ok {
+				pErr = configure.moveLegacyPolicies(context.Background(), userName)
+			}
+		} else {
+			policies.InlinePolicies[newUserName] = userPolicies
+			pErr = iama.s3ApiConfig.PutPolicies(&policies)
+		}
 		defer func() { err = iama.dropPoliciesOfRenamedUser(userName, newUserName, userPolicies, err) }()
-		if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
+		if pErr != nil {
 			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
 		}
 	}
@@ -1457,13 +1466,8 @@ func changeError(refused *IamError, err error) *IamError {
 // credential manager, which propagates the user. What else the user has stays as it is stored by
 // now. Without policies it takes those that are stored by then, which another server may change too.
 func (iama *IamApiServer) persistIdentity(ctx context.Context, cm *credential.CredentialManager, userName string, policies *Policies) error {
-	return cm.ChangeUser(ctx, userName, func(stored *iam_pb.Identity) error {
-		actions, err := computeAggregatedActionsForUser(iama, userName, policies)
-		if err != nil {
-			return err
-		}
-		stored.Actions = actions
-		return nil
+	return cm.ChangeUserActions(ctx, userName, func(*iam_pb.Identity) ([]string, error) {
+		return computeAggregatedActionsForUser(iama, userName, policies)
 	})
 }
 

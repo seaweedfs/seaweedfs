@@ -16,7 +16,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential/filer_etc"
 	credential_grpc "github.com/seaweedfs/seaweedfs/weed/credential/grpc"
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
+	"github.com/seaweedfs/seaweedfs/weed/credential/postgres"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/store_test"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
@@ -24,6 +26,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -168,11 +171,25 @@ func newLeftoverTest(t *testing.T, storeName string) *leftoverTest {
 	etc.SetFilerAddressFunc(getFiler, dialOption)
 	memoryStore := &memory.MemoryStore{}
 	require.NoError(t, memoryStore.Initialize(nil, ""))
+	postgresStore := &postgres.PostgresStore{}
+	if strings.HasSuffix(storeName, "postgres") {
+		db := store_test.NewPostgresTestDatabase(t)
+		config := viper.New()
+		for key, value := range map[string]any{
+			"hostname": db.Hostname, "port": db.Port, "username": db.User, "password": db.Password,
+			"database": db.Database, "schema": db.Schema, "sslmode": db.SSLMode,
+		} {
+			config.Set(key, value)
+		}
+		require.NoError(t, postgresStore.Initialize(config, ""))
+		t.Cleanup(postgresStore.Shutdown)
+	}
 	remote := &credential_grpc.IamGrpcStore{}
 	remote.SetFilerAddressFunc(getFiler, dialOption)
 
 	ofFiler := map[string]credential.CredentialStore{
 		"filer_etc": etc, "memory": memoryStore, "grpc over filer_etc": etc, "grpc over memory": memoryStore,
+		"postgres": postgresStore, "grpc over postgres": postgresStore,
 	}[storeName]
 	ofIam := ofFiler
 	lt := &leftoverTest{t: t}
@@ -286,7 +303,7 @@ func (lt *leftoverTest) belongings(name string) []string {
 
 func TestUsersGetAndKeepWhatIsTheirs(t *testing.T) {
 	ofAlice := []string{"deny-alice", "allow-alice", "devs"}
-	for _, storeName := range []string{"filer_etc", "memory", "grpc over filer_etc", "grpc over memory"} {
+	for _, storeName := range []string{"filer_etc", "memory", "grpc over filer_etc", "grpc over memory", "postgres", "grpc over postgres"} {
 		for name, tc := range map[string]struct {
 			run  func(lt *leftoverTest)
 			want map[string][]string
@@ -309,6 +326,13 @@ func TestUsersGetAndKeepWhatIsTheirs(t *testing.T) {
 			},
 			"rename": {
 				func(lt *leftoverTest) { lt.do(http.StatusOK, "UpdateUser", "alice", "NewUserName", "carol") },
+				map[string][]string{"alice": {}, "carol": ofAlice},
+			},
+			"start and rename": {
+				func(lt *leftoverTest) {
+					require.NoError(lt.t, lt.srv.moveLegacyPolicies(context.Background()))
+					lt.do(http.StatusOK, "UpdateUser", "alice", "NewUserName", "carol")
+				},
 				map[string][]string{"alice": {}, "carol": ofAlice},
 			},
 			"rename that fails, and again": {
@@ -348,7 +372,7 @@ func TestUsersGetAndKeepWhatIsTheirs(t *testing.T) {
 				tc.run(lt)
 				tc.want["bob"] = []string{"deny-bob", "ops"}
 				for userName, want := range tc.want {
-					if storeName == "grpc over memory" && strings.HasPrefix(name, "rename") {
+					if storeName == "grpc over memory" && strings.HasPrefix(name, "rename") || storeName == "grpc over memory" && name == "start and rename" {
 						// The grpc store saves groups with the configuration, and the memory store
 						// takes none from that.
 						want = slices.DeleteFunc(slices.Clone(want), func(what string) bool { return what == "devs" })

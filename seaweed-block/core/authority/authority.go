@@ -26,6 +26,7 @@ type subKey struct {
 type assignmentState struct {
 	info    adapter.AssignmentInfo
 	present bool
+	moved   time.Time // see ReassignedAt
 }
 
 // PublishEvent is emitted only after Publisher successfully mints and commits
@@ -443,6 +444,19 @@ func (p *Publisher) LastPublished(volumeID, replicaID string) (adapter.Assignmen
 	return st.info, true
 }
 
+// ReassignedAt returns when this process moved volumeID to replicaID, its
+// primary at epoch. A new endpoint version and a heal, which continues the same
+// primary, do not change it. It is zero for a volume's first line, and for one
+// that this process loaded or does not have.
+func (p *Publisher) ReassignedAt(volumeID, replicaID string, epoch uint64) time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if st := p.state[subKey{volumeID: volumeID, replicaID: replicaID}]; st.info.Epoch == epoch {
+		return st.moved
+	}
+	return time.Time{}
+}
+
 // Run drives the publisher. Loops: Directive.Next → apply → fan out.
 // Exits on ctx cancellation or when Directive.Next returns a
 // non-nil error. Returns the terminating error.
@@ -753,7 +767,11 @@ func (p *Publisher) applyWithWorkspaceMove(ask AssignmentAsk, grant *workspaceGr
 		p.workspace[ask.VolumeID] = issuedWorkspace
 	}
 
-	p.setStateLocked(k, assignmentState{info: next, present: true})
+	moved := p.state[k].moved
+	if ask.Intent == IntentReassign && ask.Evidence.Basis != adapter.BasisHeal {
+		moved = time.Now()
+	}
+	p.setStateLocked(k, assignmentState{info: next, present: true, moved: moved})
 	if issuedWorkspace != nil {
 		// The issued move starts the new holder's lease (issuedAt+TTL grant).
 		p.publishIssuedLeaseLocked(ask.VolumeID, issuedAt.Add(p.workspaceTTL))

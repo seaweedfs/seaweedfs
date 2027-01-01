@@ -2,8 +2,11 @@ package erasure_coding_test
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +18,7 @@ import (
 
 // setupScrubLocalVolume seeds one live .ecx entry and a shard 0 whose bytes form
 // the needle's on-disk header, then returns a loaded EcVolume with shard 0 added.
+// Two more needles are in shard 1, which is not there.
 func setupScrubLocalVolume(t *testing.T, shard0 []byte) *erasure_coding.EcVolume {
 	t.Helper()
 	dir := t.TempDir()
@@ -22,7 +26,12 @@ func setupScrubLocalVolume(t *testing.T, shard0 []byte) *erasure_coding.EcVolume
 	vid := needle.VolumeId(1)
 	base := filepath.Join(dir, collection+"_1")
 
-	if err := os.WriteFile(base+".ecx", makeNeedleMapEntry(types.NeedleId(1), types.ToOffset(0), types.Size(100)), 0644); err != nil {
+	ecx := makeNeedleMapEntry(types.NeedleId(1), types.ToOffset(0), types.Size(100))
+	for i := range 2 {
+		offset := types.ToOffset(erasure_coding.ErasureCodingSmallBlockSize + int64(i)*136)
+		ecx = append(ecx, makeNeedleMapEntry(types.NeedleId(2+i), offset, types.Size(100))...)
+	}
+	if err := os.WriteFile(base+".ecx", ecx, 0644); err != nil {
 		t.Fatalf("write ecx: %v", err)
 	}
 	if err := os.WriteFile(base+".ecj", []byte{}, 0644); err != nil {
@@ -87,5 +96,41 @@ func TestScrubLocal_DoesNotBlameAShardOfADiskThatHangs(t *testing.T) {
 	}
 	if !errors.Is(errors.Join(errs...), backend.ErrDiskHangs) {
 		t.Fatalf("the refused read must be reported, got %v", errs)
+	}
+}
+
+// A needle that cannot be read does not end the scrub: the shards of the needles
+// after it are looked at too, and each broken one is reported once.
+func TestScrubLocal_ReportsEveryBrokenShard(t *testing.T) {
+	short := make([]byte, 8)
+	ecv := setupScrubLocalVolume(t, short)
+	base := ecv.Shards[0].FileName()
+	if err := os.WriteFile(base+".ec01", short, 0644); err != nil {
+		t.Fatal(err)
+	}
+	shard, err := erasure_coding.NewEcVolumeShard("hdd", filepath.Dir(base), "test", 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ecv.AddEcVolumeShard(shard); err != nil {
+		t.Fatal(err)
+	}
+	needles, broken, errs := ecv.ScrubLocal()
+	if needles != 3 || len(broken) != 2 || len(errs) != 2 {
+		t.Fatalf("scrubbed %d needles and found the broken shards %v, want 3 and both: %v", needles, broken, errs)
+	}
+}
+
+// An index entry with a size that no needle can have has no part in any shard, so
+// no shard is to blame: the entry itself is reported.
+func TestScrubLocal_ReportsAnEntryOfImpossibleSize(t *testing.T) {
+	ecv := setupScrubLocalVolume(t, make([]byte, 8))
+	ecx := makeNeedleMapEntry(types.NeedleId(1), types.ToOffset(0), types.Size(math.MaxInt32))
+	if err := os.WriteFile(ecv.IndexBaseFileName()+".ecx", ecx, 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, broken, errs := ecv.ScrubLocal()
+	if len(broken) != 0 || !strings.Contains(fmt.Sprint(errs), "for needle 1 on volume 1, got 0") {
+		t.Fatalf("broken shards %v, errors %v", broken, errs)
 	}
 }

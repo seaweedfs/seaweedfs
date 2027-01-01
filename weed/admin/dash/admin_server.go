@@ -132,7 +132,13 @@ type AdminServer struct {
 	// Filer discovery and caching
 	cachedFilers         []string
 	lastFilerUpdate      time.Time
+	filersRetryAt        time.Time
 	filerCacheExpiration time.Duration
+
+	filerGroups           []*plugin_pb.FilerGroupNodes
+	lastFilerGroupsUpdate time.Time
+	filerGroupsRetryAt    time.Time
+	filerGroupsMu         sync.Mutex
 
 	// Volume server version reporting: the heartbeat topology carries no
 	// version, so versions are collected per server over VolumeServerStatus

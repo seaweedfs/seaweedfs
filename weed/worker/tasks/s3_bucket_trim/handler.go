@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 	pluginworker "github.com/seaweedfs/seaweedfs/weed/plugin/worker"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -28,6 +29,7 @@ const (
 	bucketParam = "bucket" // in a job: whose trims it runs
 
 	defaultDetectionMinutes = 24 * 60
+	lookupTimeout           = 10 * time.Second
 )
 
 func init() {
@@ -189,6 +191,15 @@ func (h *Handler) Detect(ctx context.Context, request *plugin_pb.RunDetectionReq
 		return sender.SendComplete(&plugin_pb.DetectionComplete{JobType: jobType, Success: true})
 	}
 
+	// The configuration is for all filer groups, and a request for one of them.
+	absent := h.absentBuckets(ctx, request.GetClusterContext(), slices.Sorted(maps.Keys(byBucket)))
+	for _, bucket := range absent {
+		delete(byBucket, bucket)
+	}
+	if len(absent) > 0 {
+		_ = sender.SendActivity(pluginworker.BuildDetectorActivity("skipped", fmt.Sprintf("not in filer group %q: %s", request.GetClusterContext().GetFilerGroup(), strings.Join(absent, ", ")), nil))
+	}
+
 	var proposals []*plugin_pb.JobProposal
 	for _, bucket := range slices.Sorted(maps.Keys(byBucket)) {
 		var keep []string
@@ -225,6 +236,35 @@ func (h *Handler) Detect(ctx context.Context, request *plugin_pb.RunDetectionReq
 		ErrorMessage:   strings.Join(problems, "; "),
 		TotalProposals: int32(len(proposals)),
 	})
+}
+
+// absentBuckets returns the buckets that the filer does not have. One that cannot
+// be looked up is not among them: its job tells what is wrong.
+func (h *Handler) absentBuckets(ctx context.Context, clusterContext *plugin_pb.ClusterContext, buckets []string) (absent []string) {
+	if len(buckets) == 0 || len(clusterContext.GetFilerAddresses()) == 0 {
+		return nil
+	}
+	ctx, cancelLookup := context.WithTimeout(ctx, lookupTimeout)
+	defer cancelLookup()
+	commandEnv, cancel, err := pluginworker.NewShellCommandEnv(ctx, clusterContext, h.grpcDialOption)
+	if err != nil {
+		return nil
+	}
+	defer cancel()
+	_ = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		conf, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+		if err != nil {
+			return err
+		}
+		for _, bucket := range buckets {
+			_, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: conf.DirBuckets, Name: bucket})
+			if errors.Is(err, filer_pb.ErrNotFound) {
+				absent = append(absent, bucket)
+			}
+		}
+		return nil
+	})
+	return absent
 }
 
 func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequest, sender pluginworker.ExecutionSender) error {

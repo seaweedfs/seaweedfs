@@ -2,6 +2,7 @@ package policy_engine
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -27,6 +28,9 @@ func ValidateBucketPolicy(policyDoc *PolicyDocument, bucket string) error {
 		if statement.Principal == nil {
 			return fmt.Errorf("statement %d: bucket policies must specify a Principal", i)
 		}
+		if principals := statement.Principal.Strings(); len(principals) == 0 || slices.Contains(principals, "") {
+			return fmt.Errorf("statement %d: Principal must not be empty", i)
+		}
 
 		// Validate resources refer to this bucket
 		for _, resource := range statement.Resource.Strings() {
@@ -46,7 +50,7 @@ func ValidateBucketPolicy(policyDoc *PolicyDocument, bucket string) error {
 
 		// Validate actions are S3 actions
 		for _, action := range statement.Action.Strings() {
-			if action != "*" && !strings.HasPrefix(action, "s3:") {
+			if action != "*" && !strings.HasPrefix(strings.ToLower(action), "s3:") {
 				return fmt.Errorf("statement %d: bucket policies only support S3 actions, got %s", i, action)
 			}
 		}

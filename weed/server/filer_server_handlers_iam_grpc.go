@@ -200,6 +200,70 @@ func (s *IamGrpcServer) clearNewUsers(ctx context.Context, identities []*iam_pb.
 }
 
 //////////////////////////////////////////////////
+// Group Management
+
+// ChangeGroup creates, changes or deletes one group, if it is stored as the caller has read it.
+func (s *IamGrpcServer) ChangeGroup(ctx context.Context, req *iam_pb.ChangeGroupRequest) (*iam_pb.ChangeGroupResponse, error) {
+	if err := s.checkAdminAuth(ctx); err != nil {
+		return nil, err
+	}
+	stored, group := req.GetStored(), req.GetGroup()
+	name := stored.GetName()
+	if stored == nil {
+		name = group.GetName()
+	}
+	if name == "" {
+		return nil, status.Errorf(codes.InvalidArgument, "a group with a name is required")
+	}
+	if group != nil && group.Name != name {
+		return nil, status.Errorf(codes.InvalidArgument, "group %s cannot be renamed", name)
+	}
+	glog.V(4).Infof("IAM: Filer.ChangeGroup %s", name)
+
+	if s.credentialManager == nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "credential manager is not configured")
+	}
+
+	s.groupMu.Lock()
+	defer s.groupMu.Unlock()
+	errChanged := status.Errorf(codes.Aborted, "group %s was changed meanwhile", name)
+	var err error
+	switch {
+	case stored == nil:
+		if err = s.clearNewGroups(ctx, []*iam_pb.Group{group}); err == nil {
+			err = s.credentialManager.CreateGroup(ctx, group)
+		}
+	case group == nil:
+		var current *iam_pb.Group
+		if current, err = s.credentialManager.GetGroup(ctx, name); err == nil {
+			if !proto.Equal(current, stored) {
+				return nil, errChanged
+			}
+			err = s.credentialManager.DeleteGroup(ctx, name)
+		}
+	default:
+		err = s.credentialManager.ChangeGroup(ctx, name, func(current *iam_pb.Group) error {
+			if !proto.Equal(current, stored) {
+				return errChanged
+			}
+			proto.Reset(current)
+			proto.Merge(current, group)
+			return nil
+		})
+	}
+	switch {
+	case err == nil:
+		return &iam_pb.ChangeGroupResponse{}, nil
+	case errors.Is(err, credential.ErrGroupAlreadyExists), errors.Is(err, credential.ErrGroupNotFound), status.Code(err) == codes.Aborted:
+		return nil, errChanged
+	case errors.Is(err, credential.ErrInvalidName):
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	glog.Errorf("Failed to change group %s: %v", name, err)
+	return nil, status.Errorf(codes.Internal, "failed to change group %s: %v", name, err)
+}
+
+//////////////////////////////////////////////////
 // User Management
 
 func (s *IamGrpcServer) CreateUser(ctx context.Context, req *iam_pb.CreateUserRequest) (*iam_pb.CreateUserResponse, error) {
@@ -642,7 +706,10 @@ func (s *IamGrpcServer) ListPolicies(ctx context.Context, req *iam_pb.ListPolici
 		glog.Errorf("Failed to list policies: %v", err)
 		return nil, err
 	}
+	return policiesResponse(policiesData)
+}
 
+func policiesResponse(policiesData map[string]policy_engine.PolicyDocument) (*iam_pb.ListPoliciesResponse, error) {
 	var policies []*iam_pb.Policy
 	for name, policy := range policiesData {
 		jsonBytes, err := json.Marshal(policy)
@@ -658,6 +725,32 @@ func (s *IamGrpcServer) ListPolicies(ctx context.Context, req *iam_pb.ListPolici
 	return &iam_pb.ListPoliciesResponse{
 		Policies: policies,
 	}, nil
+}
+
+func (s *IamGrpcServer) ListUserInlinePolicies(ctx context.Context, req *iam_pb.ListUserInlinePoliciesRequest) (*iam_pb.ListPoliciesResponse, error) {
+	return s.listInlinePolicies(ctx, req.GetUsername(), s.credentialManager.ReadUserInlinePolicies)
+}
+
+func (s *IamGrpcServer) ListGroupInlinePolicies(ctx context.Context, req *iam_pb.ListGroupInlinePoliciesRequest) (*iam_pb.ListPoliciesResponse, error) {
+	return s.listInlinePolicies(ctx, req.GetGroupName(), s.credentialManager.ReadGroupInlinePolicies)
+}
+
+func (s *IamGrpcServer) listInlinePolicies(ctx context.Context, owner string, read func(ctx context.Context, owner string) (map[string]policy_engine.PolicyDocument, error)) (*iam_pb.ListPoliciesResponse, error) {
+	if err := s.checkAdminAuth(ctx); err != nil {
+		return nil, err
+	}
+	if owner == "" {
+		return nil, status.Errorf(codes.InvalidArgument, "name is required")
+	}
+	if s.credentialManager == nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "credential manager is not configured")
+	}
+	policiesData, err := read(ctx, owner)
+	if err != nil {
+		glog.Errorf("Failed to list inline policies of %s: %v", owner, err)
+		return nil, status.Errorf(codes.Internal, "failed to list inline policies: %v", err)
+	}
+	return policiesResponse(policiesData)
 }
 
 func (s *IamGrpcServer) DeletePolicy(ctx context.Context, req *iam_pb.DeletePolicyRequest) (*iam_pb.DeletePolicyResponse, error) {

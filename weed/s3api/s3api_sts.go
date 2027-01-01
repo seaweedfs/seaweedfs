@@ -27,6 +27,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
@@ -165,6 +166,34 @@ func (h *STSHandlers) parseDurationSeconds(r *http.Request) (*int64, STSErrorCod
 	return parseDurationSecondsWithBounds(r, minDurationSeconds, maxSec)
 }
 
+// federationLimit is the longest session that GetFederationToken issues: that of
+// AWS, or the configured maxSessionLength if it is shorter.
+func (h *STSHandlers) federationLimit() time.Duration {
+	limit := time.Duration(maxFederationDurationSeconds) * time.Second
+	if h.stsService != nil && h.stsService.Config != nil {
+		if configured, ok := h.stsService.Config.ConfiguredMaxSessionLength(); ok {
+			limit = min(limit, configured)
+		}
+	}
+	return limit
+}
+
+// sessionExpiration is the end of a session that starts now. It is not later than
+// that of the key that the request is signed with, which is returned as well. For a
+// session, that is the key it goes back to: it can get a next one that ends later.
+func sessionExpiration(ctx context.Context, duration time.Duration) (expiration, keyEnd time.Time) {
+	if caller := sts.CallerSession(ctx); caller != nil {
+		keyEnd = caller.KeyExpiresAt
+	} else if expiresAt := s3_constants.CredentialExpirationFromContext(ctx); expiresAt > 0 {
+		keyEnd = time.Unix(expiresAt, 0)
+	}
+	expiration = time.Now().Add(duration)
+	if !keyEnd.IsZero() && keyEnd.Before(expiration) {
+		expiration = keyEnd
+	}
+	return expiration, keyEnd
+}
+
 // Removed generateSecureCredentials - now using STS service's JWT token generation
 // The STS service generates proper JWT tokens with embedded claims that can be validated
 // across distributed instances without shared state.
@@ -243,6 +272,7 @@ func (h *STSHandlers) assumeRoleWithWebIdentity(ctx context.Context, request *st
 // HandleSTSRequest is the main entry point for STS requests
 // It routes requests based on the Action parameter
 func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
+	r = s3_constants.EnsureIdentityHolder(r) // for the end of the key
 	// The STS routes have no Auth wrapper that does this.
 	scrubInternalHeaders(r)
 	r, _ = request_id.Ensure(r)
@@ -713,10 +743,6 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	s3err.WriteXMLResponse(w, r, http.StatusOK, xmlResponse)
 }
 
-// ldapUsernameKey is the condition key with the name that an LDAP provider has for the
-// user who logged in.
-const ldapUsernameKey = "ldap:username"
-
 // handleAssumeRoleWithLDAPIdentity handles the AssumeRoleWithLDAPIdentity API action
 func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r *http.Request) {
 	r = h.withTrustConditions(r, "")
@@ -827,7 +853,7 @@ func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r 
 	trustedPrincipal := ldapUserIdentity.PrincipalArn
 	trustConditions := sts.TrustRequest(r.Context())
 	trustConditions[policy.FederatedProviderKey] = identity.Provider
-	trustConditions[ldapUsernameKey] = identity.UserID
+	trustConditions[policy_engine.LDAPUsernameKey] = identity.UserID
 	r = r.WithContext(sts.WithTrustRequest(r.Context(), trustConditions))
 	if err := h.iam.ValidateTrustPolicyForPrincipal(r.Context(), roleArn, trustedPrincipal); err != nil {
 		glog.V(2).Infof("AssumeRoleWithLDAPIdentity: trust policy validation failed for %s to assume %s: %v", ldapUsername, roleArn, err)
@@ -899,8 +925,12 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// Parse and validate DurationSeconds (GetFederationToken allows up to 36 hours)
-	durationSeconds, errCode, err := parseDurationSecondsWithBounds(r, minDurationSeconds, maxFederationDurationSeconds)
+	// Parse and validate DurationSeconds (up to 36 hours if maxSessionLength allows it)
+	maxSec, limit := maxFederationDurationSeconds, h.federationLimit()
+	if limitSec := int64(limit / time.Second); limitSec >= minDurationSeconds {
+		maxSec = limitSec
+	}
+	durationSeconds, errCode, err := parseDurationSecondsWithBounds(r, minDurationSeconds, maxSec)
 	if err != nil {
 		h.writeSTSErrorResponse(w, r, errCode, err)
 		return
@@ -980,6 +1010,7 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 	if durationSeconds != nil {
 		duration = time.Duration(*durationSeconds) * time.Second
 	}
+	duration = min(duration, limit)
 
 	// Generate session ID
 	sessionId, err := sts.GenerateSessionId()
@@ -989,14 +1020,15 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	expiration := time.Now().Add(duration)
+	expiration, keyEnd := sessionExpiration(r.Context(), duration)
 	federatedUserId := fmt.Sprintf("%s:%s", accountID, name)
 
 	// Create session claims — use the caller's principal ARN as the RoleArn
 	// so that policy evaluation resolves the caller's attached policies
 	claims := sts.NewSTSSessionClaims(sessionId, h.stsService.Config.Issuer, expiration).
 		WithSessionName(name).
-		WithRoleInfo(identity.PrincipalArn, federatedUserId, federatedUserArn)
+		WithRoleInfo(identity.PrincipalArn, federatedUserId, federatedUserArn).
+		WithKeyExpiration(keyEnd)
 	h.bindToAccessKey(claims, cred)
 
 	// Embed the caller's effective policies into the token.
@@ -1154,7 +1186,7 @@ func (h *STSHandlers) prepareSTSCredentials(ctx context.Context, roleArn, princi
 		return STSCredentials{}, nil, fmt.Errorf("failed to generate session ID: %w", err)
 	}
 
-	expiration := time.Now().Add(duration)
+	expiration, keyEnd := sessionExpiration(ctx, duration)
 
 	// Extract role name from ARN for proper response formatting
 	roleName := utils.ExtractRoleNameFromPrincipal(roleArn)
@@ -1187,7 +1219,8 @@ func (h *STSHandlers) prepareSTSCredentials(ctx context.Context, roleArn, princi
 	claims := sts.NewSTSSessionClaims(sessionId, h.stsService.Config.Issuer, expiration).
 		WithSessionName(roleSessionName).
 		WithRoleInfo(effectiveRoleArn, fmt.Sprintf("%s:%s", roleName, roleSessionName), assumedRoleArn).
-		WithRoleId(roleID)
+		WithRoleId(roleID).
+		WithKeyExpiration(keyEnd)
 
 	// The names of the role's attached policies are for gateways of earlier versions. This
 	// one reads them from the role for each request.
@@ -1464,7 +1497,7 @@ func (h *STSHandlers) writeSTSErrorResponse(w http.ResponseWriter, r *http.Reque
 
 	message := errInfo.Message
 	if err != nil {
-		message = err.Error()
+		message = s3err.ErrorText(err.Error())
 	}
 
 	response := STSErrorResponse{

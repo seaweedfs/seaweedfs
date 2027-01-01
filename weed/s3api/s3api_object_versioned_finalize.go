@@ -115,9 +115,11 @@ func (s3a *S3ApiServer) routedVersionedFinalize(owner pb.ServerAddress, bucket, 
 		return 0, s3err.ErrInternalError
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
 		return 0, s3err.ErrPreconditionFailed
+	case resp.ErrorCode == filer_pb.FilerError_BUCKET_DELETED:
+		return 0, s3err.ErrNoSuchBucket
 	case resp.Error != "":
 		glog.Errorf("routedVersionedFinalize: %s/%s: %s", bucket, object, resp.Error)
-		return 0, s3err.ErrInternalError
+		return 0, failedChangeCode(transactionError(resp))
 	default:
 		return resp.LogTsNs, s3err.ErrNone
 	}
@@ -227,6 +229,8 @@ func (s3a *S3ApiServer) routedMultipartFinalize(owner pb.ServerAddress, bucket, 
 		return 0, s3err.ErrNoSuchUpload
 	case resp.ErrorCode == filer_pb.FilerError_READ_ONLY:
 		return 0, s3err.ErrAccessDenied
+	case resp.ErrorCode == filer_pb.FilerError_BUCKET_DELETED:
+		return 0, s3err.ErrNoSuchBucket
 	case resp.Error != "":
 		glog.Errorf("routedMultipartFinalize: %s/%s upload %s: %s", bucket, object, uploadID, resp.Error)
 		return 0, s3err.ErrInternalError
@@ -363,7 +367,7 @@ func (s3a *S3ApiServer) routedDeleteVersionFile(owner pb.ServerAddress, bucket, 
 		return 0, s3err.ErrAccessDenied
 	case resp.Error != "":
 		glog.Errorf("routedDeleteSpecificVersion: %s/%s %s: %s", bucket, object, versionId, resp.Error)
-		return 0, s3err.ErrInternalError
+		return 0, failedChangeCode(transactionError(resp))
 	default:
 		return resp.LogTsNs, s3err.ErrNone
 	}
@@ -399,7 +403,8 @@ func (s3a *S3ApiServer) routedDeleteNullVersion(owner pb.ServerAddress, bucket, 
 	case err != nil:
 		glog.Warningf("routedDeleteNullVersion: %s/%s on %s, falling back to lock: %v", bucket, object, owner, err)
 		return 0, s3err.ErrNone, false
-	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && resp.FailedMutation == nil:
+	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && resp.FailedMutation == nil,
+		resp.ErrorCode == filer_pb.FilerError_READ_ONLY:
 		return 0, s3err.ErrAccessDenied, true
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && star:
 		// A filer that predates IF_OBJECT_EXISTS fails it closed.
@@ -508,10 +513,14 @@ func (s3a *S3ApiServer) routedSuspendedDelete(ctx context.Context, owner pb.Serv
 		case txnErr != nil:
 			glog.Errorf("routedSuspendedDelete: %s/%s on %s: %v", bucket, object, owner, txnErr)
 			return 0, s3err.ErrInternalError, true
+		case resp.ErrorCode == filer_pb.FilerError_READ_ONLY:
+			return 0, s3err.ErrAccessDenied, true
 		case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && resp.FailedMutation == nil:
 			return 0, s3err.ErrPreconditionFailed, true
 		case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && resp.GetFailedMutation() == 0:
 			// The entry changed or is locked; the owner's entry tells below.
+		case resp.ErrorCode == filer_pb.FilerError_BUCKET_DELETED:
+			return 0, s3err.ErrNoSuchBucket, true
 		case resp.Error != "" && ifMatch == nil && resp.GetFailedMutation() == 0:
 			glog.Warningf("routedSuspendedDelete: %s/%s returned %q, falling back to lock", bucket, object, resp.Error)
 			return 0, s3err.ErrNone, false
@@ -666,7 +675,7 @@ func (s3a *S3ApiServer) routedDemoteNullVersion(owner pb.ServerAddress, bucket, 
 		return 0, s3err.ErrAccessDenied
 	case resp.Error != "":
 		glog.Errorf("routedDemoteNullVersion: %s/%s on %s returned %q", bucket, object, owner, resp.Error)
-		return 0, s3err.ErrInternalError
+		return 0, failedChangeCode(transactionError(resp))
 	default:
 		return resp.LogTsNs, s3err.ErrNone
 	}

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
-	"github.com/seaweedfs/seaweedfs/weed/filer/posixlock"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
@@ -171,7 +170,7 @@ type lockFiler struct {
 func (f *lockFiler) PosixLock(ctx context.Context, _ *filer_pb.PosixLockRequest) (*filer_pb.PosixLockResponse, error) {
 	f.calls.Add(1)
 	f.wait(ctx)
-	return &filer_pb.PosixLockResponse{Granted: f.granted}, nil
+	return &filer_pb.PosixLockResponse{Granted: f.granted, HasConflict: !f.granted}, nil
 }
 
 // A lock that the filer grants is the program's, although a signal came while
@@ -193,9 +192,9 @@ func TestSignalDuringALockCall(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			wfs, store, _, inode := openPeerUnlinkTestFile(t)
-			wfs.posixHint, wfs.posixOwn = newPosixLockHint(), posixlock.NewManager()
 			fake := &lockFiler{hardLinkFiler: store, slowAnswer: slowAnswer{cancel: make(chan struct{})}, granted: c.granted}
 			startFakeFiler(t, wfs, fake)
+			shareFileLocks(wfs)
 			in := &fuse.LkIn{InHeader: rootCaller(), Owner: 7, Lk: fuse.FileLock{End: 99, Typ: f_WRLCK, Pid: 7}}
 			in.NodeId = inode
 			if got := c.request(wfs, fake.cancel, in); got != c.want {
@@ -204,7 +203,7 @@ func TestSignalDuringALockCall(t *testing.T) {
 			if calls := fake.calls.Load(); calls != 1 {
 				t.Errorf("%d calls, want 1", calls)
 			}
-			if held := wfs.posixHint.has(inode, 7); held != (c.granted && c.want == fuse.OK) {
+			if held := wfs.hasPosixOwner(inode, 7); held != (c.granted && c.want == fuse.OK) {
 				t.Errorf("the mount holds the lock: %v", held)
 			}
 		})
@@ -274,9 +273,9 @@ func TestStuckLockCallEndsInterrupted(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			wfs, store, _, inode := openPeerUnlinkTestFile(t)
-			wfs.posixHint, wfs.posixOwn = newPosixLockHint(), posixlock.NewManager()
 			fake := &stuckLockFiler{hardLinkFiler: store, asked: make(chan struct{})}
 			startFakeFiler(t, wfs, fake)
+			shareFileLocks(wfs)
 			in := &fuse.LkIn{InHeader: rootCaller(), Owner: 7, Lk: fuse.FileLock{End: 99, Typ: f_WRLCK, Pid: 7}}
 			in.NodeId = inode
 			cancel := make(chan struct{})

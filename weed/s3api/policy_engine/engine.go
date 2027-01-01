@@ -201,6 +201,17 @@ func (engine *PolicyEngine) matchesDynamicPatterns(patterns []string, value stri
 	return false
 }
 
+// matchesAction reports whether a statement names an action, in whatever case.
+func (engine *PolicyEngine) matchesAction(stmt *CompiledStatement, action string, args *PolicyEvaluationArgs) bool {
+	if engine.matchesPatterns(stmt.ActionMatchers, strings.ToLower(action)) {
+		return true
+	}
+	expand := policyVariableLookup(args.Conditions, args.Claims)
+	return slices.ContainsFunc(stmt.DynamicActionPatterns, func(pattern string) bool {
+		return wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, action, true)
+	})
+}
+
 // hasUnresolvedVariable reports whether a pattern names a variable the request
 // does not supply.
 func hasUnresolvedVariable(patterns []string, args *PolicyEvaluationArgs) bool {
@@ -211,19 +222,13 @@ func hasUnresolvedVariable(patterns []string, args *PolicyEvaluationArgs) bool {
 // evaluateStatement evaluates a single policy statement
 func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *PolicyEvaluationArgs) bool {
 	// Check if action matches
-	matchedAction := engine.matchesPatterns(stmt.ActionMatchers, args.Action)
-	if !matchedAction {
-		matchedAction = engine.matchesDynamicPatterns(stmt.DynamicActionPatterns, args.Action, args)
-	}
+	matchedAction := engine.matchesAction(stmt, args.Action, args)
 	// Multipart upload actions (CreateMultipartUpload, UploadPart, CompleteMultipartUpload, etc.)
 	// are implicitly allowed by s3:PutObject, since multipart upload is an implementation
 	// detail of putting objects. Check if this is a multipart action and the statement
 	// grants s3:PutObject.
 	if !matchedAction && multipartActionSet[args.Action] {
-		matchedAction = engine.matchesPatterns(stmt.ActionMatchers, "s3:PutObject")
-		if !matchedAction {
-			matchedAction = engine.matchesDynamicPatterns(stmt.DynamicActionPatterns, "s3:PutObject", args)
-		}
+		matchedAction = engine.matchesAction(stmt, "s3:PutObject", args)
 	}
 	if !matchedAction {
 		return false
@@ -272,6 +277,8 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 		if !args.namedIn(stmt.Statement.Effect, matches) {
 			return false
 		}
+	} else if stmt.Statement.Principal != nil && stmt.Statement.Effect == PolicyEffectAllow {
+		return false // stored with an empty Principal, which names nobody
 	}
 
 	// Check NotPrincipal (statement applies to everyone EXCEPT these principals).
@@ -380,7 +387,9 @@ func policyVariableLookup(context map[string][]string, claims map[string]interfa
 			// Try prefixed key first (e.g., "ldap:username"), then unprefixed
 			var claimValue interface{}
 			var ok bool
-			if claimValue, ok = claims[variable]; !ok {
+			if CanonicalConditionKey(variable) == LDAPUsernameKey {
+				claimValue, ok = claims[LDAPUsernameKey] // a claim username can be one of OIDC
+			} else if claimValue, ok = claims[variable]; !ok {
 				claimValue, ok = claims[claimName]
 			}
 			if ok {
@@ -479,6 +488,14 @@ type requestTimeKey struct{}
 // when it was admitted.
 func WithRequestTime(ctx context.Context, t time.Time) context.Context {
 	return context.WithValue(ctx, requestTimeKey{}, t)
+}
+
+// RequestTime is the time that r is judged at: now, unless WithRequestTime set another.
+func RequestTime(r *http.Request) time.Time {
+	if t, ok := r.Context().Value(requestTimeKey{}).(time.Time); ok {
+		return t
+	}
+	return time.Now()
 }
 
 type existingObjectTagsKey struct{}
@@ -585,10 +602,7 @@ func RequestVersionId(r *http.Request) string {
 func RequestConditionValues(r *http.Request) map[string][]string {
 	values := make(map[string][]string)
 
-	now := time.Now()
-	if t, ok := r.Context().Value(requestTimeKey{}).(time.Time); ok {
-		now = t
-	}
+	now := RequestTime(r)
 	// AWS condition keys
 	values["aws:SecureTransport"] = []string{fmt.Sprintf("%t", r.TLS != nil)}
 	// Use AWS standard condition key for current time

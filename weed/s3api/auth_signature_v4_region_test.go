@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -79,6 +80,31 @@ func TestPostPolicyWrongRegion(t *testing.T) {
 	form.Set("X-Amz-Credential", regionTestAccessKey+"/"+time.Now().UTC().Format(yyyymmdd)+"/us-east-1/s3/aws4_request")
 	_, errCode := iam.doesPolicySignatureV4Match(context.Background(), form)
 	assert.Equal(t, s3err.ErrAuthorizationQueryWrongRegion, errCode)
+}
+
+func TestPostPolicyWrongService(t *testing.T) {
+	form := http.Header{}
+	form.Set("X-Amz-Credential", regionTestAccessKey+"/"+time.Now().UTC().Format(yyyymmdd)+"/us-east-1/ec2/aws4_request")
+	_, errCode := newTestIAM().doesPolicySignatureV4Match(context.Background(), form)
+	assert.Equal(t, s3err.ErrAuthorizationQueryWrongService, errCode)
+}
+
+func TestCredentialScopeNameLength(t *testing.T) {
+	iam := newTestIAM()
+	for length, want := range map[int]s3err.ErrorCode{
+		maxCredentialScopeName:     s3err.ErrNone,
+		maxCredentialScopeName + 1: s3err.ErrCredMalformed,
+	} {
+		name := strings.Repeat("r", length)
+		for kind, req := range map[string]*http.Request{"header": headerSignedForRegion(t, name), "presigned": presignedForRegion(t, name)} {
+			_, _, _, _, errCode := iam.verifyV4Signature(req, false)
+			assert.Equal(t, want, errCode, "%s, region of %d bytes", kind, length)
+		}
+		for _, scope := range []string{name + "/s3", "us-east-1/" + name} {
+			_, errCode := parseCredentialHeader("Credential=" + regionTestAccessKey + "/20270101/" + scope + "/aws4_request")
+			assert.Equal(t, want, errCode, "%d bytes", length)
+		}
+	}
 }
 
 func TestOpenModeStillChecksSigningRegion(t *testing.T) {

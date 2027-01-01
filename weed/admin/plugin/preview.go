@@ -20,7 +20,7 @@ const maxPreviewRows = 200
 // one that last looked at this object is the one that can read it, and it says
 // so by having reported. That also means a preview is only available once
 // detection has run, which the caller should surface rather than hide.
-func (r *Plugin) RequestObjectPreview(ctx context.Context, objectID []string, format string, rowLimit int) (*plugin_pb.ObjectPreviewResponse, error) {
+func (r *Plugin) RequestObjectPreview(ctx context.Context, filerGroup string, objectID []string, format string, rowLimit int) (*plugin_pb.ObjectPreviewResponse, error) {
 	if len(objectID) == 0 {
 		return nil, fmt.Errorf("preview needs an object id")
 	}
@@ -31,7 +31,7 @@ func (r *Plugin) RequestObjectPreview(ctx context.Context, objectID []string, fo
 		requestedRows = int32(rowLimit)
 	}
 
-	observed, ok := r.observations.GetFormat(objectID, format)
+	observed, ok := r.observations.GetFormat(filerGroup, objectID, format)
 	if !ok {
 		return nil, fmt.Errorf("no worker has described this object as %s yet", format)
 	}
@@ -58,7 +58,12 @@ func (r *Plugin) RequestObjectPreview(ctx context.Context, objectID []string, fo
 	// cluster until a request tells it.
 	clusterContext, err := r.loadSchedulerClusterContext(ctx)
 	if err != nil {
+		if filerGroup != "" {
+			return nil, fmt.Errorf("no cluster context for filer group %q: %w", filerGroup, err)
+		}
 		glog.V(1).Infof("preview %s: no cluster context: %v", requestID, err)
+	} else if clusterContext, err = clusterContextOf(clusterContext, filerGroup); err != nil {
+		return nil, err
 	}
 
 	request := &plugin_pb.AdminToWorkerMessage{

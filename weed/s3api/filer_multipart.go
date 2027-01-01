@@ -757,17 +757,21 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 		}
 		checksumType = resolvedType
 
-		provided := make(map[int]string, len(parts.Parts))
+		provided := make(map[int]ChecksumResult, len(parts.Parts))
 		for _, part := range parts.Parts {
-			provided[part.PartNumber] = part.GetChecksum(checksumHeaderName)
+			provided[part.PartNumber] = part.ChecksumResult
 		}
 		for _, partNumber := range completedPartNumbers {
-			providedChecksum := provided[partNumber]
+			partChecksums := provided[partNumber]
+			providedChecksum := partChecksums.GetChecksum(checksumHeaderName)
 			if providedChecksum == "" {
 				// COMPOSITE uploads must carry every part checksum in the
 				// request; FULL_OBJECT uploads instead carry the whole-object
 				// checksum in a request header.
 				if checksumType == s3_constants.ChecksumTypeComposite {
+					if partChecksums != (ChecksumResult{}) {
+						return nil, nil, s3err.ErrBadDigest
+					}
 					return nil, nil, s3err.ErrInvalidRequest
 				}
 				continue
@@ -793,6 +797,10 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 			return nil, nil, s3err.ErrInvalidPart
 		}
 		if objectChecksum := lookupHeaderOrQuery(r, query, checksumHeaderName); objectChecksum != "" && !matchesObjectChecksum(objectChecksum, checksumValue) {
+			return nil, nil, s3err.ErrBadDigest
+		}
+		// S3 answers the value of another algorithm as one that does not match.
+		if hasOtherChecksumValue(r, query, algo) {
 			return nil, nil, s3err.ErrBadDigest
 		}
 	} else if hasUndeclaredChecksum(r, parseRequestQuery(r)) {
@@ -942,6 +950,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 		// Completion creates the object, so the default in force now counts,
 		// unless the upload names a retention.
 		upload := completionState.pentry
+		if errCode := s3a.mayStoreGrants(*input.Bucket, GetAcpGrants(upload.Extended)); errCode != s3err.ErrNone {
+			return errCode
+		}
 		if len(upload.Extended[s3_constants.ExtMultipartDefaultRetention]) > 0 {
 			delete(upload.Extended, s3_constants.ExtObjectLockModeKey)
 			delete(upload.Extended, s3_constants.ExtRetentionUntilDateKey)
@@ -949,6 +960,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 		if len(upload.Extended[s3_constants.ExtObjectLockModeKey]) == 0 && len(upload.Extended[s3_constants.ExtRetentionUntilDateKey]) == 0 {
 			if err := s3a.applyBucketDefaultRetention(*input.Bucket, upload); err != nil {
 				glog.Errorf("completeMultipartUpload: default retention for %s/%s: %v", *input.Bucket, *input.Key, err)
+				if errors.Is(err, filer_pb.ErrBucketDeleted) {
+					return s3err.ErrNoSuchBucket
+				}
 				return s3err.ErrInternalError
 			}
 		}
@@ -1043,7 +1057,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			if owner != "" || s3a.filerClient != nil {
 				logTsNs, code := s3a.routedMultipartFinalize(owner, *input.Bucket, *input.Key, useInvertedFormat, versionDir, versionFileName, completionState.finalParts, decorateVersionEntry, *input.UploadId, cond, completionState.partEntries)
 				if code != s3err.ErrNone {
-					if code == s3err.ErrNoSuchUpload {
+					if code == s3err.ErrNoSuchUpload || code == s3err.ErrNoSuchBucket {
 						return code
 					}
 					// Roll back only while the upload is still an active multipart
@@ -1182,6 +1196,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				if errors.Is(err, filer_pb.ErrEntryNameTooLong) {
 					return s3err.ErrKeyTooLongError
 				}
+				if errors.Is(err, filer_pb.ErrBucketDeleted) {
+					return s3err.ErrNoSuchBucket
+				}
 				if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
 					return s3err.ErrExistingObjectIsDirectory
 				}
@@ -1289,6 +1306,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			}
 			if errors.Is(err, filer_pb.ErrEntryNameTooLong) {
 				return s3err.ErrKeyTooLongError
+			}
+			if errors.Is(err, filer_pb.ErrBucketDeleted) {
+				return s3err.ErrNoSuchBucket
 			}
 			if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
 				return s3err.ErrExistingObjectIsDirectory
