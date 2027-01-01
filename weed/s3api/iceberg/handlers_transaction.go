@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
@@ -33,6 +32,7 @@ type preparedTableCommit struct {
 	tableName        string
 	tableUUID        uuid.UUID
 	versionToken     string
+	recordPath       string
 	metadataBucket   string
 	metadataPath     string
 	location         string
@@ -40,6 +40,7 @@ type preparedTableCommit struct {
 	metadataBytes    []byte
 	metadataVersion  int
 	newMetadataLoc   string
+	stageToken       string
 
 	// prior table state captured before the flip, so a rollback can revert
 	// every field handleUpdateTable would have mutated (not just the location).
@@ -88,15 +89,16 @@ func (s *Server) handleCommitTransaction(w http.ResponseWriter, r *http.Request)
 	// writer's metadata, and the pointer flip below decides who won.
 	for i := range prepared {
 		pc := &prepared[i]
-		fileName, location, err := s.stageCommitMetadata(r.Context(), pc.metadataBucket, pc.metadataPath, pc.location, pc.metadataFileName, pc.metadataBytes)
+		fileName, location, token, err := s.stageOwnedMetadata(r.Context(), pc.metadataBucket, pc.metadataPath, pc.location, pc.metadataFileName, pc.metadataBytes)
 		if err != nil {
-			// No pointer flipped yet, so every written file is safe to delete.
-			s.cleanupPreparedMetadata(r.Context(), prepared[:i+1], nil)
+			// No pointer flipped yet, so every file staged so far is safe to delete.
+			s.cleanupPreparedMetadata(r.Context(), prepared[:i], nil)
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save metadata file: "+err.Error())
 			return
 		}
 		pc.metadataFileName = fileName
 		pc.newMetadataLoc = location
+		pc.stageToken = token
 	}
 
 	// Phase 3: flip each table's pointer xattr; on failure roll back prior flips.
@@ -107,6 +109,7 @@ func (s *Server) handleCommitTransaction(w http.ResponseWriter, r *http.Request)
 		if err := s.flipTablePointer(ctx, bucketARN, identityName, pc); err != nil {
 			rolledBack := s.rollbackTablePointers(ctx, bucketARN, identityName, prepared[:i])
 			safe := cleanupSafeMetadata(prepared, i, rolledBack)
+			// After any other failure this flip may have landed.
 			safe[i] = registrationRefused(err)
 			s.cleanupPreparedMetadata(ctx, prepared, safe)
 			// 409 would have the client apply a change a table kept once more.
@@ -239,7 +242,6 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 
 	metadataVersion := getResp.MetadataVersion + 1
 	metadataFileName := fmt.Sprintf("v%d.metadata.json", metadataVersion)
-	newMetadataLocation := fmt.Sprintf("%s/metadata/%s", strings.TrimSuffix(location, "/"), metadataFileName)
 
 	metadataBytes, err := json.Marshal(newMetadata)
 	if err != nil {
@@ -276,13 +278,13 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 		tableName:           tableName,
 		tableUUID:           tableUUID,
 		versionToken:        getResp.VersionToken,
+		recordPath:          s3tables.GetTablePath(bucketName, flattenNamespacePath(namespace), tableName),
 		metadataBucket:      metadataBucket,
 		metadataPath:        metadataPath,
 		location:            location,
 		metadataFileName:    metadataFileName,
 		metadataBytes:       metadataBytes,
 		metadataVersion:     metadataVersion,
-		newMetadataLoc:      newMetadataLocation,
 		prevMetadataLoc:     getResp.MetadataLocation,
 		prevMetadataVersion: getResp.MetadataVersion,
 		prevMetadata:        prevMetadata,
@@ -350,6 +352,15 @@ func (s *Server) flipTablePointer(ctx context.Context, bucketARN, identityName s
 	})
 	if err == nil {
 		pc.flippedVersionToken = updateResp.VersionToken
+		return nil
+	}
+	if !registrationRefused(err) {
+		// The flip may have landed: no other request names this file.
+		bucketName, _ := s3tables.ParseBucketNameFromARN(bucketARN)
+		if current, readErr := s.getTable(ctx, bucketName, pc.namespace, pc.tableName, identityName); readErr == nil && current.MetadataLocation == pc.newMetadataLoc {
+			pc.flippedVersionToken = current.VersionToken
+			return nil
+		}
 	}
 	return err
 }
@@ -405,7 +416,7 @@ func buildTableRestoreRequest(bucketARN string, pc *preparedTableCommit) *s3tabl
 // cleanupSafeMetadata reports, per prepared table, whether deleting its newly
 // written metadata file is safe after a flip failed at failedIndex. A file is
 // safe to delete only when its table's pointer no longer references it: tables
-// at or past failedIndex were never flipped, and earlier tables are safe only
+// at or past failedIndex were not flipped, and earlier tables are safe only
 // if their rollback succeeded. A table whose rollback failed still points at the
 // new metadata, so deleting it would strand the pointer on a missing file.
 func cleanupSafeMetadata(prepared []preparedTableCommit, failedIndex int, rolledBack []bool) []bool {
@@ -421,9 +432,9 @@ func cleanupSafeMetadata(prepared []preparedTableCommit, failedIndex int, rolled
 	return safe
 }
 
-// cleanupPreparedMetadata deletes the newly written metadata file for each
-// prepared table flagged safe; unflagged tables are left in place because a
-// still-flipped pointer references them.
+// cleanupPreparedMetadata discards the file this request staged for each
+// prepared table flagged safe; the others are left in place because the
+// table's pointer may reference them.
 func (s *Server) cleanupPreparedMetadata(ctx context.Context, prepared []preparedTableCommit, safe []bool) {
 	for i := range prepared {
 		pc := &prepared[i]
@@ -431,9 +442,7 @@ func (s *Server) cleanupPreparedMetadata(ctx context.Context, prepared []prepare
 			glog.Errorf("Iceberg: CommitTransaction keeping metadata %s; %s may still reference it", pc.newMetadataLoc, pc.tableName)
 			continue
 		}
-		if cleanupErr := s.deleteMetadataFile(ctx, pc.metadataBucket, pc.metadataPath, pc.metadataFileName); cleanupErr != nil {
-			glog.V(1).Infof("Iceberg: failed to cleanup metadata file %s: %v", pc.newMetadataLoc, cleanupErr)
-		}
+		s.discardStagedMetadata(ctx, pc.recordPath, pc.metadataBucket, pc.metadataPath, pc.metadataFileName, pc.newMetadataLoc, pc.stageToken)
 	}
 }
 

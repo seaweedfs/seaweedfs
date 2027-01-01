@@ -19,12 +19,14 @@ import (
 )
 
 // unansweredFiler applies the update of the record at path and then loses the
-// reply and the lookup after it. Calls on a cancelled context fail.
+// reply and the next lostLookups lookups of it. Calls on a cancelled context
+// fail.
 type unansweredFiler struct {
 	*memFiler
-	path     string
-	blind    bool
-	onUpdate func(path string)
+	path        string
+	lostLookups int
+	landed      bool
+	onUpdate    func(path string)
 }
 
 func (f *unansweredFiler) WithFilerClient(_ bool, fn func(client filer_pb.SeaweedFilerClient) error) error {
@@ -41,7 +43,7 @@ func (f *unansweredFiler) UpdateEntry(ctx context.Context, in *filer_pb.UpdateEn
 		return nil, status.FromContextError(ctx.Err()).Err()
 	}
 	if err == nil && p == f.path {
-		f.blind = true
+		f.landed = true
 		return nil, status.Error(codes.Unavailable, "reply lost")
 	}
 	return resp, err
@@ -51,8 +53,8 @@ func (f *unansweredFiler) LookupDirectoryEntry(ctx context.Context, in *filer_pb
 	if ctx.Err() != nil {
 		return nil, status.FromContextError(ctx.Err()).Err()
 	}
-	if f.blind {
-		f.blind = false
+	if f.landed && f.lostLookups > 0 && path.Join(in.Directory, in.Name) == f.path {
+		f.lostLookups--
 		return nil, status.Error(codes.Unavailable, "connection lost")
 	}
 	return f.memFiler.LookupDirectoryEntry(ctx, in, opts...)
@@ -115,7 +117,7 @@ func TestUnansweredCommitKeepsItsMetadataFile(t *testing.T) {
 	t.Run("table", func(t *testing.T) {
 		fc, s := startUnansweredCatalog(t, "a")
 		before := requireRecordFile(t, fc.memFiler, "a")
-		fc.path = s3tables.GetTablePath(registerTestBucket, "finance", "a")
+		fc.path, fc.lostLookups = s3tables.GetTablePath(registerTestBucket, "finance", "a"), 1
 		w := httptest.NewRecorder()
 		s.handleUpdateTable(w, catalogRequest("/v1/tables/a", `{`+setCommitted, map[string]string{"namespace": "finance", "table": "a"}))
 		if w.Code != http.StatusInternalServerError {
@@ -135,7 +137,7 @@ func TestUnansweredCommitKeepsItsMetadataFile(t *testing.T) {
 			t.Fatalf("create view: %d (%s)", w.Code, w.Body.String())
 		}
 		before := requireRecordFile(t, fc.memFiler, "v")
-		fc.path = s3tables.GetTablePath(registerTestBucket, "finance", "v")
+		fc.path, fc.lostLookups = s3tables.GetTablePath(registerTestBucket, "finance", "v"), 1
 		w = httptest.NewRecorder()
 		s.handleUpdateView(w, catalogRequest("/v1/views/v", `{`+setCommitted, map[string]string{"namespace": "finance", "view": "v"}))
 		if w.Code != http.StatusInternalServerError {
@@ -148,7 +150,7 @@ func TestUnansweredCommitKeepsItsMetadataFile(t *testing.T) {
 	t.Run("transaction", func(t *testing.T) {
 		fc, s := startUnansweredCatalog(t, "a", "b")
 		beforeA, beforeB := requireRecordFile(t, fc.memFiler, "a"), requireRecordFile(t, fc.memFiler, "b")
-		fc.path = s3tables.GetTablePath(registerTestBucket, "finance", "b")
+		fc.path, fc.lostLookups = s3tables.GetTablePath(registerTestBucket, "finance", "b"), 1<<30
 		w := httptest.NewRecorder()
 		s.handleCommitTransaction(w, transactionRequest())
 		if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "CommitStateUnknownException") {
@@ -161,6 +163,22 @@ func TestUnansweredCommitKeepsItsMetadataFile(t *testing.T) {
 			t.Fatal("the commit of b did not land")
 		}
 	})
+}
+
+// A lost answer does not fail the transaction when its table is then found
+// committed.
+func TestTransactionFindsAnUnansweredUpdateCommitted(t *testing.T) {
+	fc, s := startUnansweredCatalog(t, "a", "b")
+	beforeA, beforeB := requireRecordFile(t, fc.memFiler, "a"), requireRecordFile(t, fc.memFiler, "b")
+	fc.path, fc.lostLookups = s3tables.GetTablePath(registerTestBucket, "finance", "b"), 1
+	w := httptest.NewRecorder()
+	s.handleCommitTransaction(w, transactionRequest())
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status = %d (%s), want a committed transaction", w.Code, w.Body.String())
+	}
+	if requireRecordFile(t, fc.memFiler, "a") == beforeA || requireRecordFile(t, fc.memFiler, "b") == beforeB {
+		t.Error("the transaction was committed for a part of its tables")
+	}
 }
 
 // A client that leaves while the first table is committed does not leave half

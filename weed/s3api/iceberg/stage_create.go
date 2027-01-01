@@ -86,7 +86,7 @@ func (s *Server) pruneExpiredStageCreateMarkers(ctx context.Context, bucketName 
 			}
 
 			for _, name := range []string{resp.Entry.Name, strings.TrimSuffix(resp.Entry.Name, ".json")} {
-				if err := filer_pb.DoRemove(opCtx, client, markerDir, name, true, true, true, false, nil); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+				if err := s3tables.RemoveUnlocked(opCtx, client, path.Join(markerDir, name)); err != nil && !errors.Is(err, filer_pb.ErrNotFound) && !errors.Is(err, s3tables.ErrObjectLocked) {
 					return err
 				}
 			}
@@ -270,7 +270,7 @@ func (s *Server) deleteStageCreate(ctx context.Context, bucketName string, names
 	markerDir := stageCreateMarkerDir(bucketName, namespace, tableName)
 	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		for _, name := range []string{tableUUID.String() + ".json", tableUUID.String()} {
-			if err := filer_pb.DoRemove(opCtx, client, markerDir, name, true, true, true, false, nil); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			if err := s3tables.RemoveUnlocked(opCtx, client, path.Join(markerDir, name)); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 				return err
 			}
 		}

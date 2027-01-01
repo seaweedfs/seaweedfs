@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -26,21 +27,15 @@ func sleepBeforeCommitRetry(attempt int) {
 	time.Sleep(time.Duration(50*attempt)*time.Millisecond + jitter)
 }
 
-// stageCommitMetadata writes the metadata file a commit will point the catalog
-// at, returning the name and location it landed on. The exclusive create keeps
+// stageOwnedMetadata writes the metadata file a commit will point the catalog
+// at, returning the name and location it landed on and the token it was tagged
+// with, which discardStagedMetadata needs to remove it. The exclusive create keeps
 // one writer from overwriting another's file; when the name is already taken
 // the metadata goes to a unique one instead of failing, because the file there
 // may be an orphan left by an interrupted commit, and refusing would wedge the
 // table until an orphan sweep ran. The catalog pointer, not the file name,
 // decides which commit won. This mirrors how the maintenance worker stages its
 // own metadata.
-func (s *Server) stageCommitMetadata(ctx context.Context, metadataBucket, metadataPath, location, metadataFileName string, metadataBytes []byte) (string, string, error) {
-	name, metadataLocation, _, err := s.stageOwnedMetadata(ctx, metadataBucket, metadataPath, location, metadataFileName, metadataBytes)
-	return name, metadataLocation, err
-}
-
-// stageOwnedMetadata is stageCommitMetadata that also returns the token the
-// file was tagged with, which discardStagedMetadata needs to remove it.
 func (s *Server) stageOwnedMetadata(ctx context.Context, metadataBucket, metadataPath, location, metadataFileName string, metadataBytes []byte) (string, string, string, error) {
 	token := uuid.NewString()
 	extended := map[string][]byte{stageTokenKey: []byte(token)}
@@ -59,17 +54,29 @@ func (s *Server) stageOwnedMetadata(ctx context.Context, metadataBucket, metadat
 }
 
 // discardStagedMetadata removes a metadata file this request staged and the
-// catalog will never point at. metadataFileName and token must be what
+// catalog will never point at; call it only once the catalog refused the file
+// (registrationRefused). metadataFileName and token must be what
 // stageOwnedMetadata returned. The name alone does not identify the file: the
 // path can be reused once this request's file is gone — the table dropped and
 // its directory purged, then a new create staging the same v1.metadata.json —
 // so the delete goes through only while the entry still carries this
-// request's token, and a replacement is left alone. A client that disconnected
+// request's token, and a replacement is left alone. So are a file under Object
+// Lock and one that the record at recordPath names. A client that disconnected
 // does not stop it.
-func (s *Server) discardStagedMetadata(ctx context.Context, metadataBucket, metadataPath, metadataFileName, metadataLocation, token string) {
-	err := s.deleteStagedMetadataFile(context.WithoutCancel(ctx), metadataBucket, metadataPath, metadataFileName, token)
-	if errors.Is(err, errStagedFileReplaced) {
-		glog.V(1).Infof("Iceberg: keeping metadata file %s, it is no longer the one this request staged: %v", metadataLocation, err)
+func (s *Server) discardStagedMetadata(ctx context.Context, recordPath, metadataBucket, metadataPath, metadataFileName, metadataLocation, token string) {
+	ctx = context.WithoutCancel(ctx)
+	named, err := s.recordNames(ctx, recordPath, metadataLocation)
+	if err != nil {
+		glog.Warningf("Iceberg: keeping metadata file %s, cannot read %s: %v", metadataLocation, recordPath, err)
+		return
+	}
+	if named {
+		glog.Warningf("Iceberg: keeping metadata file %s, %s points at it", metadataLocation, recordPath)
+		return
+	}
+	err = s.deleteStagedMetadataFile(ctx, metadataBucket, metadataPath, metadataFileName, token)
+	if errors.Is(err, errStagedFileKept) {
+		glog.V(1).Infof("Iceberg: keeping metadata file %s: %v", metadataLocation, err)
 		return
 	}
 	if err != nil {
@@ -77,8 +84,39 @@ func (s *Server) discardStagedMetadata(ctx context.Context, metadataBucket, meta
 	}
 }
 
-// registrationRefused reports whether a failed registration, or a commit that
-// repoints a record, was refused before any record pointing at the staged file
+// recordNames reports whether the catalog record at recordPath points at
+// metadataLocation.
+func (s *Server) recordNames(ctx context.Context, recordPath, metadataLocation string) (bool, error) {
+	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var data []byte
+	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := filer_pb.LookupEntry(opCtx, client, &filer_pb.LookupDirectoryEntryRequest{
+			Directory: path.Dir(recordPath),
+			Name:      path.Base(recordPath),
+		})
+		if err == nil {
+			data = resp.Entry.Extended[s3tables.ExtendedKeyMetadata]
+		}
+		return err
+	})
+	if errors.Is(err, filer_pb.ErrNotFound) || err == nil && len(data) == 0 {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var record struct {
+		MetadataLocation string `json:"metadataLocation"`
+	}
+	if err := json.Unmarshal(data, &record); err != nil {
+		return false, err
+	}
+	return record.MetadataLocation == metadataLocation, nil
+}
+
+// registrationRefused reports whether a failed registration, or a failed
+// update of a record, was refused before any record pointing at the staged file
 // became visible, so the file can go. A name already taken, a conflict, and any other 4xx are refused that way:
 // the create wrote nothing, or backed out what it wrote, or lost its
 // still-hidden record to another create. One conflict is not: a create whose
@@ -311,9 +349,10 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 		errType: "CommitFailedException",
 		message: "Table was created concurrently",
 	}
+	recordPath := s3tables.GetTablePath(input.markerBucket, flattenNamespacePath(input.namespace), input.tableName)
 	if createErr != nil {
 		if registrationRefused(createErr) {
-			s.discardStagedMetadata(ctx, metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken)
+			s.discardStagedMetadata(ctx, recordPath, metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken)
 		}
 		var tableErr *s3tables.S3TablesError
 		if errors.As(createErr, &tableErr) && strings.HasPrefix(tableErr.Message, "a view named ") {
@@ -333,7 +372,7 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 	// location rather than an error: another creator won the race. That
 	// location is empty for a table registered without one.
 	if createResp.MetadataLocation != newMetadataLocation {
-		s.discardStagedMetadata(ctx, metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken)
+		s.discardStagedMetadata(ctx, recordPath, metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken)
 		return nil, tableCreatedConcurrently
 	}
 

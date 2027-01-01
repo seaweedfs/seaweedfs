@@ -416,9 +416,10 @@ func (s *Server) registerCreateTable(ctx context.Context, plan *createTablePlan,
 		return &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Failed to save metadata file: " + err.Error()}
 	}
 	plan.metadataFileName, plan.metadataLocation = metadataFileName, metadataLocation
+	recordPath := s3tables.GetTablePath(bucketName, flattenNamespacePath(namespace), tableName)
 	if plan.clientLocation != "" {
 		if reqErr := s.checkFreshLocation(ctx, bucketName, namespace, tableName, metadataPath, location, "", false); reqErr != nil {
-			s.discardStagedMetadata(ctx, metadataBucket, metadataPath, metadataFileName, metadataLocation, stageToken)
+			s.discardStagedMetadata(ctx, recordPath, metadataBucket, metadataPath, metadataFileName, metadataLocation, stageToken)
 			return reqErr
 		}
 	}
@@ -457,7 +458,7 @@ func (s *Server) registerCreateTable(ctx context.Context, plan *createTablePlan,
 		// under this name or one it was renamed to, could point at it, and
 		// removing it would leave the table unreadable.
 		if registrationRefused(err) {
-			s.discardStagedMetadata(ctx, metadataBucket, metadataPath, metadataFileName, metadataLocation, stageToken)
+			s.discardStagedMetadata(ctx, recordPath, metadataBucket, metadataPath, metadataFileName, metadataLocation, stageToken)
 		}
 		if isS3TablesAlreadyExists(err) {
 			if strings.HasSuffix(metadataPath, plan.tablePath) {
