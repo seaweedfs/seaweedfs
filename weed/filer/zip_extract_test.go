@@ -143,6 +143,38 @@ func TestCheckZipLimits(t *testing.T) {
 	}
 }
 
+// A directory of few members can be large too. What is read after it is not
+// counted.
+func TestOpenZipLimitsTheDirectory(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for range archiveMaxDirectoryBytes/math.MaxUint16 + 2 {
+		if _, err := zw.CreateRaw(&zip.FileHeader{Name: "a", Comment: strings.Repeat("c", math.MaxUint16)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenZip(bytes.NewReader(buf.Bytes()), int64(buf.Len())); err == nil {
+		t.Error("opened a zip with a large directory")
+	}
+
+	content := make([]byte, archiveMaxDirectoryBytes+1)
+	archive := zipOf(t, zip.Store, testMember{"large", string(content)})
+	zr, err := OpenZip(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := zr.File[0].Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := io.Copy(io.Discard, member); err != nil || n != int64(len(content)) {
+		t.Errorf("read %d bytes of %d: %v", n, len(content), err)
+	}
+}
+
 func TestSpoolZipReaderRoundTrip(t *testing.T) {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
@@ -155,7 +187,7 @@ func TestSpoolZipReaderRoundTrip(t *testing.T) {
 		t.Fatalf("spool: %v", err)
 	}
 	defer cleanup()
-	zr, err := zip.NewReader(ra, n)
+	zr, err := OpenZip(ra, n)
 	if err != nil {
 		t.Fatalf("open zip: %v", err)
 	}
@@ -293,6 +325,7 @@ func TestIsTarArchive(t *testing.T) {
 		"empty tar":            {make([]byte, 1024), true},
 		"zip":                  {zipped.Bytes(), false},
 		"zip behind zeros":     {append(make([]byte, 1024), zipped.Bytes()...), false},
+		"damaged zip":          {append(make([]byte, 1024), zipped.Bytes()[zipped.Len()-zipEndLen:]...), false},
 		"something else":       {bytes.Repeat([]byte("text"), 500), false},
 		"gzip, tar or nothing": {[]byte{0x1f, 0x8b, 8, 0}, true},
 	} {

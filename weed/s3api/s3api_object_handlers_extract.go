@@ -197,8 +197,8 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		if err == nil {
 			tarStream, err = filer.OpenTarArchive(r.Context(), ra, size)
 		}
-	} else if zr, err = zip.NewReader(ra, size); err == nil {
-		err = filer.CheckZipLimits(zr)
+	} else {
+		zr, err = filer.OpenZip(ra, size)
 	}
 	if err != nil {
 		glog.V(1).Infof("extractZipObject: archive for %s/%s: %v", bucket, object, err)

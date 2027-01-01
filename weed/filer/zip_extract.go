@@ -118,6 +118,24 @@ func SpoolZipReader(r io.Reader, maxArchiveBytes int64) (ra io.ReaderAt, n int64
 	return f, n, cleanup, nil
 }
 
+// OpenZip opens an archive of size bytes that is within the limits. Its entries
+// are counted first: archive/zip keeps all that an archive has or claims to have.
+func OpenZip(ra io.ReaderAt, size int64) (*zip.Reader, error) {
+	if err := walkZipDirectory(&archiveSource{ra: ra, left: archiveMaxDirectoryBytes}, size, nil); err != nil {
+		return nil, fmt.Errorf("zip archive: %w", err)
+	}
+	source := &archiveSource{ra: ra, left: archiveMaxDirectoryBytes}
+	zr, err := zip.NewReader(source, size)
+	if err != nil {
+		return nil, err
+	}
+	source.opened = true
+	if err := CheckZipLimits(zr); err != nil {
+		return nil, err
+	}
+	return zr, nil
+}
+
 // CheckZipLimits enforces the member-count and total-size caps on an opened archive.
 func CheckZipLimits(zr *zip.Reader) error {
 	if len(zr.File) > ZipExtractMaxMembers {
@@ -155,7 +173,7 @@ func IsTarArchive(ctx context.Context, ra io.ReaderAt, size int64) bool {
 	_, err := tar.NewReader(contextReader{ctx, capped}).Next()
 	if err == io.EOF && size > 0 {
 		// Zeros are an empty tar, unless a zip follows them.
-		_, zipErr := zip.NewReader(ra, size)
+		_, _, zipErr := readZipEnd(ra, size)
 		return zipErr != nil
 	}
 	return err == nil
