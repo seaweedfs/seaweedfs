@@ -557,12 +557,19 @@ impl State {
     /// The files with a write buffer that a request works on: the one with the inode
     /// `ino` and the name `path`, or those written through `path` if the kernel did
     /// not send `ino`.
-    async fn buffered(&self, path: &str, ino: u64) -> Result<Vec<FileKey>> {
+    async fn buffered(&self, path: &str, mut ino: u64) -> Result<Vec<FileKey>> {
         if ino <= 1 {
             let mut files = written_through(&self.bufs, path);
-            let bufs = self.bufs.lock().unwrap();
-            files.retain(|f| bufs.get(f).is_some_and(|b| b.is_named(path)));
-            return Ok(files);
+            let written = !files.is_empty();
+            {
+                let bufs = self.bufs.lock().unwrap();
+                files.retain(|f| bufs.get(f).is_some_and(|b| b.is_named(path)));
+            }
+            if !written || !files.is_empty() {
+                return Ok(files);
+            }
+            // The event of another file can have marked the name.
+            ino = self.inode(path, ino).await?;
         }
         let mut names_settled = None;
         'lookup: loop {
@@ -630,14 +637,18 @@ impl State {
 
     /// As `buffered`, but with the inode of the entry if the kernel did not send `ino`,
     /// to find a file written through another name.
-    async fn buffered_by_inode(&self, path: &str, mut ino: u64) -> Result<Vec<FileKey>> {
-        if ino <= 1 {
-            let (dir, name) = split_path(path);
-            if let Some(entry) = self.client.clone().lookup_entry(dir, name).await? {
-                ino = ino_for_entry(path, &entry);
-            }
+    async fn buffered_by_inode(&self, path: &str, ino: u64) -> Result<Vec<FileKey>> {
+        self.buffered(path, self.inode(path, ino).await?).await
+    }
+
+    /// `ino`, or the inode of the entry at `path` if the kernel did not send it.
+    async fn inode(&self, path: &str, ino: u64) -> Result<u64> {
+        if ino > 1 {
+            return Ok(ino);
         }
-        self.buffered(path, ino).await
+        let (dir, name) = split_path(path);
+        let entry = self.client.clone().lookup_entry(dir, name).await?;
+        Ok(entry.map_or(ino, |e| ino_for_entry(path, &e)))
     }
 
     /// The entry at `path` if it has the inode `ino`.
@@ -4451,7 +4462,7 @@ mod setattr_tests {
 
     #[tokio::test]
     async fn an_event_during_the_first_write_counts() {
-        let write_while = |entry: Entry, copy: Option<Entry>| async move {
+        let write_while = |entry: Entry, copy: Option<Entry>, ino: u64| async move {
             let (filer, client) = FakeFiler::serve(entry.clone(), |_| ()).await;
             let mut st = state(client);
             let (has_read, answer) = filer.hold_next_lookup();
@@ -4465,15 +4476,23 @@ mod setattr_tests {
             tell_replaced(&st, linked("a", "other id"));
             answer.send(()).unwrap();
             assert_eq!(written.await.unwrap(), 0);
+            let found = st.buffered("/a", ino).await.unwrap().len();
             assert_eq!(ask(&mut st, OP_WRITE, "/a", b"C").await.error, 0);
-            names(&st)
+            (found, names(&st))
         };
-        let copy = Some(linked("a", "other id"));
-        let two = [vec![], vec!["/a"]];
-        assert_eq!(write_while(linked("a", "id"), copy).await, two);
-        // The file is still there.
-        assert_eq!(write_while(linked("a", "id"), None).await, [["/a"]]);
-        assert_eq!(write_while(file("a", 9, &["1,a"]), None).await, [["/a"]]);
+        let (original, plain) = (linked("a", "id"), file("a", 9, &["1,a"]));
+        let copy = linked("a", "other id");
+        for ino in [0, 9] {
+            let (found, files) = write_while(original.clone(), Some(copy.clone()), ino).await;
+            assert_eq!(found, 0, "{ino}");
+            assert_eq!(files, [vec![], vec!["/a"]], "{ino}");
+            for entry in [&original, &plain] {
+                // The file is still there.
+                let (found, files) = write_while(entry.clone(), None, ino).await;
+                assert_eq!(found, 1, "{ino}");
+                assert_eq!(files, [["/a"]], "{ino}");
+            }
+        }
     }
 
     #[tokio::test]
