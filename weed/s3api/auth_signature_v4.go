@@ -402,11 +402,15 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 	if trustedPeer {
 		forwardedPrefix = r.Header.Get("X-Forwarded-Prefix")
 	}
-	// 9. Candidate paths: the escaped path as sent, then the decoded path that
-	// an S3 client encodes once when signing; each with the forwarded prefix first.
+	// 9. Candidate paths: the decoded path that an S3 client encodes once when
+	// signing, and the escaped path that clients of other services encode again;
+	// each with the forwarded prefix first.
 	signaturePaths := []string{pathForSignature}
 	if decodedPath, decodeErr := url.PathUnescape(pathForSignature); decodeErr == nil && decodedPath != pathForSignature {
-		signaturePaths = append(signaturePaths, decodedPath)
+		signaturePaths = []string{decodedPath}
+		if mayEncodePathTwice(r, authInfo, pathForSignature) {
+			signaturePaths = append(signaturePaths, pathForSignature)
+		}
 	}
 	if forwardedPrefix != "" {
 		prefixedPaths := make([]string, 0, 2*len(signaturePaths))
@@ -452,6 +456,30 @@ hostCandidates:
 	}
 
 	return nil, nil, "", nil, errCode
+}
+
+// mayEncodePathTwice reports whether the signer may have encoded the escaped path
+// again. On an object that would be the signature of another key, the one with
+// literal percent signs: %2541 is how a client signs the key %41.
+func mayEncodePathTwice(r *http.Request, authInfo *v4AuthInfo, escapedPath string) bool {
+	if bucket, _ := s3_constants.GetBucketAndObject(r); bucket != "" {
+		return false
+	}
+	if authInfo.Service != "s3" {
+		return true
+	}
+	// Catalog clients sign for s3 too. They escape the separator of a namespace, for
+	// one, but nothing that a route or a name is made of.
+	if authInfo.IsPresigned || !strings.HasPrefix(escapedPath, "/v1/") {
+		return false
+	}
+	for _, escaped := range strings.Split(escapedPath, "%")[1:] {
+		c, err := strconv.ParseUint(escaped[:2], 16, 8)
+		if err != nil || c != '.' && c != '~' && isPathUnreservedChar(rune(c)) {
+			return false
+		}
+	}
+	return true
 }
 
 func replaceSignedHostHeader(headers http.Header, host string) bool {
