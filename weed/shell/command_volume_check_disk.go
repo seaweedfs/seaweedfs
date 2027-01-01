@@ -205,7 +205,7 @@ func (vcd *volumeCheckDisk) checkWritableVolumes(volumeReplicas map[uint32][]*Vo
 func (vcd *volumeCheckDisk) syncWritableReplicas(replicas []*VolumeReplica, maySkip bool) (modified bool) {
 	for len(replicas) >= 2 {
 		a, b := replicas[0], replicas[1]
-		if maySkip {
+		if maySkip && !modified {
 			shouldSkip, err := vcd.shouldSkipVolume(a, b)
 			if err != nil {
 				vcd.write("error checking if volume %d should be skipped: %v", a.info.Id, err)
