@@ -22,6 +22,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -126,6 +128,8 @@ type healPointerFiler struct {
 	*anonymousReadFiler
 	updates []*filer_pb.UpdateEntryRequest
 	deletes []*filer_pb.DeleteEntryRequest
+
+	updateErr error
 }
 
 func (f *healPointerFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
@@ -161,6 +165,9 @@ func (f *healPointerFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEn
 func (f *healPointerFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.updateErr != nil {
+		return nil, f.updateErr
+	}
 	f.updates = append(f.updates, req)
 	f.entries[path.Join(req.Directory, req.Entry.Name)] = proto.Clone(req.Entry).(*filer_pb.Entry)
 	return &filer_pb.UpdateEntryResponse{}, nil
@@ -625,4 +632,27 @@ func TestHealVersionsPointerKeepsANewerNullDeleteMarker(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A repair that could not be stored stays queued. With a current null object there is
+// nothing to store.
+func TestHealVersionsPointerRetriesAFailedRepair(t *testing.T) {
+	old := time.Now().Add(-2 * staleVersionPointerGrace)
+	id := invertedVersionId(old)
+	stored := committedAt(&filer_pb.Entry{Extended: map[string][]byte{
+		s3_constants.ExtLatestVersionIdKey:       []byte(id),
+		s3_constants.ExtLatestVersionFileNameKey: []byte("../k2.versions/v_" + id),
+	}}, old)
+	s3a, f := newHealPointerServer(t, stored, id)
+	f.entries["/buckets/b/k.versions/v_"+id].Attributes = &filer_pb.FuseAttributes{Mtime: old.Unix()}
+	f.updateErr = status.Error(codes.Internal, "store is down")
+	require.Error(t, s3a.healVersionsPointer("b", "k"))
+
+	f.entries["/buckets/b/k"] = &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{Mtime: old.Add(time.Hour).Unix()}}
+	require.NoError(t, s3a.healVersionsPointer("b", "k"), "the null object is current")
+	delete(f.entries, "/buckets/b/k")
+
+	f.updateErr = nil
+	require.NoError(t, s3a.healVersionsPointer("b", "k"))
+	require.Equal(t, "v_"+id, string(f.entries["/buckets/b/k.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey]))
 }
