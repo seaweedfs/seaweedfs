@@ -1,6 +1,7 @@
 package iceberg
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -129,6 +130,16 @@ func TestCommitUpdateLimit(t *testing.T) {
 	updates := commit("[]", repeat(maxCommitUpdates+1, property))
 	requirements := commit(repeat(maxCommitUpdates+1, `{"type":"assert-current-schema-id","current-schema-id":0}`), "[]")
 	viewRequirements := commit(repeat(maxCommitUpdates+1, `{"type":"assert-view-uuid","uuid":"00000000-0000-0000-0000-000000000001"}`), "["+property+"]")
+	numbered := func(n int, item string) string {
+		items := make([]string, n)
+		for i := range items {
+			items[i] = fmt.Sprintf(item, i)
+		}
+		return commit("[]", "["+strings.Join(items, ",")+"]")
+	}
+	schema := `{"action":"add-schema","schema":{"type":"struct","fields":[{"id":1,"name":"c%d","required":false,"type":"int"}]}}`
+	remove := `{"action":"remove-snapshots","snapshot-ids":[%d]}`
+	version := `{"action":"add-view-version","view-version":{"version-id":1,"schema-id":0,"timestamp-ms":1,"summary":{},"representations":[{"type":"sql","sql":"select %d","dialect":"spark"}],"default-namespace":["finance"]}}`
 	onlyRequirements := strings.Replace(viewRequirements, `,"updates":[`+property+`]`, "", 1)
 	for name, tc := range map[string]struct {
 		path, body string
@@ -143,6 +154,19 @@ func TestCommitUpdateLimit(t *testing.T) {
 		"view updates":             {view, updates, true},
 		"view requirements":        {view, viewRequirements, true},
 		"view without updates":     {view, onlyRequirements, true},
+		"schemas at the limit":     {table, numbered(maxComparedUpdates, schema), false},
+		"schemas":                  {table, numbered(maxComparedUpdates+1, schema), true},
+		"specs":                    {table, numbered(maxComparedUpdates+1, `{"action":"add-spec","spec":{"spec-id":%d,"fields":[]}}`), true},
+		"sort orders":              {table, numbered(maxComparedUpdates+1, `{"action":"add-sort-order","sort-order":{"order-id":%d,"fields":[]}}`), true},
+		"schema removals":          {table, numbered(maxComparedUpdates+1, `{"action":"remove-schemas","schema-ids":[%d]}`), true},
+		"spec removals":            {table, numbered(maxComparedUpdates+1, `{"action":"remove-partition-specs","spec-ids":[%d]}`), true},
+		"removals and statistics":  {table, numbered(maxComparedUpdates+1, remove+`,{"action":"remove-partition-statistics","snapshot-id":1}`), false},
+		"removals apart":           {table, numbered(maxComparedUpdates+1, remove+`,`+property), true},
+		"transaction schemas":      {transaction, `{"table-changes":[` + numbered(maxComparedUpdates+1, schema) + `]}`, true},
+		"view schemas at limit":    {view, numbered(maxComparedUpdates, schema), false},
+		"view schemas":             {view, numbered(maxComparedUpdates+1, schema), true},
+		"view versions at limit":   {view, numbered(maxComparedUpdates, version), false},
+		"view versions":            {view, numbered(maxComparedUpdates+1, version), true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fc := newMemFiler()
@@ -152,10 +176,27 @@ func TestCommitUpdateLimit(t *testing.T) {
 
 			w := postAs(NewServer(fc, actionsOf("alice")), "/v1/"+bucket+tc.path, tc.body)
 
-			if refused := strings.Contains(w.Body.String(), errTooManyUpdates.Error()); refused != tc.refused || refused == (w.Code == http.StatusOK) {
+			if refused := strings.Contains(w.Body.String(), "for one table or view"); refused != tc.refused || refused == (w.Code == http.StatusOK) {
 				t.Errorf("status = %d, want refused = %v (body: %.300s)", w.Code, tc.refused, w.Body.String())
 			}
 		})
+	}
+}
+
+func TestSnapshotRemovalsAreMerged(t *testing.T) {
+	remove := func(ids string) string { return `{"action":"remove-snapshots","snapshot-ids":[` + ids + `]}` }
+	const statistics, ref = `{"action":"remove-partition-statistics","snapshot-id":1}`, `{"action":"remove-snapshot-ref","ref-name":"r"}`
+	var raw []json.RawMessage
+	for _, update := range []string{remove("1"), statistics, `{"action":"remove-statistics","snapshot-id":1}`, remove("2,9007199254740993"), ref, remove("4")} {
+		raw = append(raw, json.RawMessage(update))
+	}
+	updates, removedStatistics, err := parseCommitUpdates(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := json.Marshal(updates)
+	if want := "[" + strings.Join([]string{remove("1,2,9007199254740993"), statistics, ref, remove("4")}, ",") + "]"; string(got) != want || len(removedStatistics) != 1 {
+		t.Errorf("updates = %s and %d of statistics, want %s and 1", got, len(removedStatistics), want)
 	}
 }
 
