@@ -171,7 +171,12 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 		// Set critical claims explicitly, overwriting any from attributes to ensure correctness.
 		claims["sub"] = identity.UserID
 		claims["role"] = identity.RoleArn
-		claims[s3_constants.SessionOwnersClaim] = s3iam.stsService.RoleARNs(identity.RoleArn)
+		owners, err := s3iam.iamManager.SessionOwners(ctx, nil, identity.RoleArn)
+		if err != nil {
+			glog.Errorf("OIDC bearer token: %v", err)
+			return nil, s3err.ErrInternalError
+		}
+		claims[s3_constants.SessionOwnersClaim] = owners
 		claims["iss"] = identity.Issuer
 
 		// The bare sub collides across issuers; aws:userid carries the same
