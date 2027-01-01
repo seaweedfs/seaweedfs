@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/gorilla/mux"
 )
@@ -311,13 +312,14 @@ func IsValidBucketName(bucket string) bool {
 }
 
 // IsValidPathSegment reports whether value is safe to use as one filer path
-// component. It intentionally does not enforce any application-specific
-// format; callers can layer stricter checks on top.
+// component, which has to be valid UTF-8 for gRPC. It intentionally does not
+// enforce any application-specific format; callers can layer stricter checks on
+// top.
 func IsValidPathSegment(value string) bool {
 	if value == "" || value == "." || value == ".." {
 		return false
 	}
-	return !strings.ContainsAny(value, "/\\\x00")
+	return !strings.ContainsAny(value, "/\\\x00") && utf8.ValidString(value)
 }
 
 // NormalizeObjectKey normalizes object keys by removing duplicate slashes and converting backslashes.
