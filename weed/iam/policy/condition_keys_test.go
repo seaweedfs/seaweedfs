@@ -219,6 +219,7 @@ func TestConditionWithTooMuchVariableText(t *testing.T) {
 		{policy_engine.CopySourceKey, "src/${aws:username}/a"},
 		{policy_engine.CopySourceKey, "src/${aws:user%6eame}/a"},
 		{policy_engine.CopySourceKey, "src/a?versionId=${jwt:a+name}"},
+		{policy_engine.CopySourceKey, "src/${aws:user%6eame}?versionId=1&${%zz}"},
 		{policy_engine.PrincipalArnKey, "${aws:username}"},
 		{"s3:prefix", "${aws:username}/"},
 	} {
