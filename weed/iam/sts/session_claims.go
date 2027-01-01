@@ -101,8 +101,8 @@ type STSSessionClaims struct {
 
 	// Request context (optional, for policy evaluation)
 	RequestContext map[string]interface{} `json:"req_ctx,omitempty"`
-	// issuedContext is the req_ctx of a validated token, whose RequestContext
-	// also gets the other claims.
+	// issuedContext is the req_ctx of a validated token, for the next session of
+	// its user.
 	issuedContext map[string]interface{}
 
 	// Session metadata
