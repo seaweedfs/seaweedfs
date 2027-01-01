@@ -367,7 +367,7 @@ func policyVariableLookup(context map[string][]string, claims map[string]interfa
 		if strings.HasPrefix(variable, "jwt:") {
 			claimName := variable[4:] // Remove "jwt:" prefix
 			if claimValue, ok := claims[claimName]; ok {
-				return claimString(claimValue)
+				return claimVariable(claimValue, match)
 			}
 		}
 
@@ -385,13 +385,23 @@ func policyVariableLookup(context map[string][]string, claims map[string]interfa
 				claimValue, ok = claims[claimName]
 			}
 			if ok {
-				return claimString(claimValue)
+				return claimVariable(claimValue, match)
 			}
 		}
 
 		// Variable not found, leave as-is, which the callers take as no value
 		return fallback
 	}
+}
+
+// claimVariable returns the text of a claim for a variable. A list is no value of one, as in AWS,
+// so the variable stays as it is.
+func claimVariable(claim interface{}, variable string) string {
+	switch claim.(type) {
+	case []string, []interface{}:
+		return variable
+	}
+	return claimString(claim)
 }
 
 // ExtractPrincipalVariables extracts policy variables from a principal ARN

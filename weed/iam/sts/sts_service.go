@@ -750,23 +750,15 @@ func WebIdentityRequestContext(externalIdentity *providers.ExternalIdentity) map
 	// Add sub as well since it's commonly used
 	requestContext["sub"] = externalIdentity.UserID
 
-	// Surface federated group memberships so resource (permission) policies can do
-	// group-based ABAC - not just role trust policies. Stored as a []string; the
-	// string-condition evaluator already handles multi-valued context keys, and the
-	// S3 middleware additionally exposes it as jwt:groups. Without this, "groups"
-	// was excluded from the OIDC attributes (see oidc_provider processedClaims) and
-	// so only usable at assume-time (trust policy), never at request-time - meaning
-	// a single role's permission policy could not scope access by the caller's
-	// groups (aggregate/ABAC).
-	if len(externalIdentity.Groups) > 0 {
+	// Surface federated group memberships, if not already present, so resource
+	// (permission) policies can do group-based ABAC - not just role trust policies.
+	// The S3 middleware additionally exposes them as jwt:groups.
+	if _, ok := requestContext["groups"]; !ok && len(externalIdentity.Groups) > 0 {
 		requestContext["groups"] = externalIdentity.Groups
 	}
 
-	// Same for the caller's roles (the `roles` claim). Surfaced as a []string so a
-	// resource policy can gate on jwt:roles - the S3 middleware exposes it that way.
-	// Without this, "roles" was excluded from the OIDC attributes (processedClaims)
-	// and so unusable in a request-time permission policy.
-	if len(externalIdentity.Roles) > 0 {
+	// Same for the caller's roles (the `roles` claim), as jwt:roles.
+	if _, ok := requestContext["roles"]; !ok && len(externalIdentity.Roles) > 0 {
 		requestContext["roles"] = externalIdentity.Roles
 	}
 
