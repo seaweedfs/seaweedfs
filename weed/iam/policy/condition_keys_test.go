@@ -215,11 +215,13 @@ func TestCopySourceHeaderCanRefuseACopy(t *testing.T) {
 
 // A condition whose variables stand for too much text holds in a Deny, not in an Allow.
 func TestConditionWithTooMuchVariableText(t *testing.T) {
-	for key, pattern := range map[string]string{
-		policy_engine.CopySourceKey:   "src/${aws:username}/a",
-		policy_engine.PrincipalArnKey: "${aws:username}",
-		"s3:prefix":                   "${aws:username}/",
+	for _, condition := range [][2]string{
+		{policy_engine.CopySourceKey, "src/${aws:username}/a"},
+		{policy_engine.CopySourceKey, "src/${aws:user%6eame}/a"},
+		{policy_engine.PrincipalArnKey, "${aws:username}"},
+		{"s3:prefix", "${aws:username}/"},
 	} {
+		key, pattern := condition[0], condition[1]
 		for _, operator := range []string{"StringEquals", "StringNotEquals", "StringEqualsIgnoreCase", "StringLike", "StringNotLike", "ArnLike"} {
 			for size, want := range map[int]map[string]bool{
 				6 << 10:  {"Allow": strings.Contains(operator, "Not"), "Deny": strings.Contains(operator, "Not")},
@@ -231,7 +233,7 @@ func TestConditionWithTooMuchVariableText(t *testing.T) {
 				conditions := map[string]map[string]interface{}{operator: {key: slices.Repeat([]string{pattern}, 100)}}
 				for effect := range want {
 					if got := NewPolicyEngine().matchesConditions(conditions, evalCtx, effect); got != want[effect] {
-						t.Errorf("%s %s %s with %d bytes: got %v, want %v", effect, operator, key, size, got, want[effect])
+						t.Errorf("%s %s %s %s with %d bytes: got %v, want %v", effect, operator, key, pattern, size, got, want[effect])
 					}
 				}
 			}

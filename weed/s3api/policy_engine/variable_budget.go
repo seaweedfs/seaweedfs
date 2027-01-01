@@ -1,5 +1,7 @@
 package policy_engine
 
+import "net/url"
+
 // maxSubstitutedBytes limits the text that the variables in the values of one condition key
 // stand for: the policy has the number of them and the request the length of each.
 const maxSubstitutedBytes = 1 << 20
@@ -10,11 +12,18 @@ const maxSubstitutedBytes = 1 << 20
 func VariablesTooLong(values []string, expand func(string) string) bool {
 	total := 0
 	for _, value := range values {
-		for _, variable := range PolicyVariableRegex.FindAllString(value, -1) {
-			if total += len(expand(variable)); total > maxSubstitutedBytes {
-				return true
+		longest := 0
+		// a copy source is compared decoded too, which can complete the name of a variable
+		for _, form := range percentDecoded(value, url.PathUnescape) {
+			size := 0
+			for _, variable := range PolicyVariableRegex.FindAllString(form, -1) {
+				if size += len(expand(variable)); total+size > maxSubstitutedBytes {
+					return true
+				}
 			}
+			longest = max(longest, size)
 		}
+		total += longest
 	}
 	return false
 }
