@@ -515,6 +515,12 @@ func TestRecursiveDeleteFreesObjectsWithKeysBelow(t *testing.T) {
 	}
 	require.True(t, store.entries["/d/a"].IsDirectory())
 	require.NotEmpty(t, store.entries["/d/a"].GetChunks())
+	store.entries["/d/linked"] = &Entry{
+		FullPath:   "/d/linked",
+		Attr:       Attr{Mode: os.ModeDir | 0755},
+		Chunks:     []*filer_pb.FileChunk{{FileId: partialDeleteChunkId(5)}},
+		HardLinkId: HardLinkId("link-0123456789"),
+	}
 
 	require.NoError(t, f.DeleteEntryMetaAndData(ctx, "/d", true, false, true, false, nil, time.Time{}))
 	require.Equal(t, map[string]bool{partialDeleteChunkId(0): true, partialDeleteChunkId(1): true, partialDeleteChunkId(2): true}, pendingDeletionIds(f))

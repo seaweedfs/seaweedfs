@@ -559,8 +559,10 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 					if leftBelow == nil {
 						leftBelow = err
 					}
-					if err == nil {
-						collectChunks(sub) // of an object with keys below it
+					// An object with keys below it has chunks. With a link id, other
+					// names can have the same ones, and no count says so.
+					if err == nil && len(sub.HardLinkId) == 0 {
+						collectChunks(sub)
 					}
 				} else {
 					if !isFromOtherCluster && !keepsRemoteObject(ctx) {
