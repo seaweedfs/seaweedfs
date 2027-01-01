@@ -168,7 +168,7 @@ func TestServiceAccountBoundaryCapsIAMGrants(t *testing.T) {
 	client := NewManagerClient(fs.Client)
 	h := NewManager().handler
 	h.SetDefaultAllow(false)
-	h.SetIAMAuthorizer(allowAllAuthorizer{})
+	h.SetIAMAuthorizer(allowAllAuthorizer{}, nil)
 	arn := mustBucketARN(t)
 
 	for _, tc := range []struct {

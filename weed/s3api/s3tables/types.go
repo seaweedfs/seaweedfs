@@ -224,6 +224,8 @@ type CreateTableResponse struct {
 	TableARN         string `json:"tableARN"`
 	VersionToken     string `json:"versionToken"`
 	MetadataLocation string `json:"metadataLocation,omitempty"`
+	// Created is false when the name already held the table answered for.
+	Created bool `json:"created,omitempty"`
 }
 
 type RegisterTableRequest struct {

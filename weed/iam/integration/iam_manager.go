@@ -2,6 +2,7 @@ package integration
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/oidc"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
@@ -579,6 +581,46 @@ func (m *IAMManager) roleOfPrincipal(ctx context.Context, principal string) (*Ro
 		return nil, fmt.Errorf("resolve role %s: %w", roleName, err)
 	}
 	return role, nil
+}
+
+// requestedRole returns the role that a caller asks for. One stored with another account
+// than roleArn has does not exist, unless roleArn has none or the placeholder for it.
+func (m *IAMManager) requestedRole(ctx context.Context, roleArn string) (*RoleDefinition, error) {
+	requested := utils.ParseRoleARN(roleArn)
+	role, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), requested.RoleName)
+	if err != nil {
+		return nil, err
+	}
+	stored := m.roleAccountID(role)
+	switch requested.AccountID {
+	case "", iam.DefaultAccountID, stored:
+		return role, nil
+	}
+	if stored != "" {
+		glog.V(1).Infof("role %s is stored as %s, not as %s", requested.RoleName, role.RoleArn, roleArn)
+		return nil, ErrRoleNotFound
+	}
+	return role, nil
+}
+
+// roleAccountID returns the account that a role is stored with, that of this server for
+// the placeholder, and none for a role without one.
+func (m *IAMManager) roleAccountID(role *RoleDefinition) string {
+	account := utils.ParseRoleARN(role.RoleArn).AccountID
+	if account == iam.DefaultAccountID {
+		return m.accountID()
+	}
+	return account
+}
+
+// RoleARN returns the ARN of the role that roleArn names, with the account that the role
+// is stored with. Without one, as CreateRole stores it, the role is of this server's.
+func (m *IAMManager) RoleARN(roleArn string, role *RoleDefinition) string {
+	account := m.roleAccountID(role)
+	if account == "" {
+		account = m.accountID()
+	}
+	return fmt.Sprintf("arn:aws:iam::%s:role/%s", account, utils.ExtractRoleNameFromArn(roleArn))
 }
 
 // checkSessionRoleBinding refuses a session issued for a role that has since
@@ -1523,19 +1565,16 @@ func (m *IAMManager) AssumeRoleWithWebIdentity(ctx context.Context, request *sts
 		return m.stsService.AssumeRoleWithWebIdentity(ctx, request)
 	}
 
-	// Extract role name from ARN
-	roleName := utils.ExtractRoleNameFromArn(request.RoleArn)
-
-	// Get role definition
-	roleDef, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
+	roleDef, err := m.requestedRole(ctx, request.RoleArn)
 	if err != nil {
-		return nil, fmt.Errorf("role not found: %s", roleName)
+		return nil, fmt.Errorf("role not found: %s", utils.ExtractRoleNameFromArn(request.RoleArn))
 	}
+	// STS takes the account whose provider validates the token from the ARN.
+	request.RoleArn = m.RoleARN(request.RoleArn, roleDef)
 
 	// Account scoping: when the role lives in account A, the OIDC provider
 	// validating the token must be either global (AccountID="") or also live
-	// in account A. Skip when we can't resolve account context; fall through
-	// to the existing trust-policy enforcement.
+	// in account A.
 	if err := m.enforceProviderAccountScope(ctx, request); err != nil {
 		return nil, err
 	}
@@ -1567,10 +1606,6 @@ func (m *IAMManager) enforceProviderAccountScope(ctx context.Context, request *s
 		return nil
 	}
 	roleAccount := utils.ParseRoleARN(request.RoleArn).AccountID
-	if roleAccount == "" {
-		// Legacy ARN form (no account): nothing to enforce.
-		return nil
-	}
 	issuer, err := extractIssuerFromJWT(request.WebIdentityToken)
 	if err != nil {
 		return nil // signature validation will reject, no need to fail twice
@@ -1595,14 +1630,15 @@ func (m *IAMManager) enforceProviderAccountScope(ctx context.Context, request *s
 	}
 	// No allowed match. Distinguish "issuer entirely unknown" (let the STS
 	// layer reject with the existing not-registered error) from "issuer is
-	// registered but only in a different account" (surface a precise error
-	// so the operator knows the call was cross-account).
+	// registered but only in a different account". The caller is not known
+	// yet, so only the log names the accounts.
 	other, err := m.oidcProviderStore.GetProviderByIssuer(ctx, m.getFilerAddress(), issuer)
 	if err != nil {
 		other = static
 	}
 	if other != nil {
-		return fmt.Errorf("OIDC provider for issuer %s is registered in account %s; cannot be used to assume a role in account %s", issuer, other.AccountID, roleAccount)
+		glog.V(1).Infof("OIDC provider for issuer %s is registered in account %s, not in account %s of role %s", issuer, other.AccountID, roleAccount, request.RoleArn)
+		return fmt.Errorf("OIDC provider for issuer %s is not registered in the account of the role", issuer)
 	}
 	return nil
 }
@@ -1683,14 +1719,11 @@ func (m *IAMManager) AssumeRoleWithCredentials(ctx context.Context, request *sts
 		return nil, fmt.Errorf("IAM manager not initialized")
 	}
 
-	// Extract role name from ARN
-	roleName := utils.ExtractRoleNameFromArn(request.RoleArn)
-
-	// Get role definition
-	roleDef, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
+	roleDef, err := m.requestedRole(ctx, request.RoleArn)
 	if err != nil {
-		return nil, fmt.Errorf("role not found: %s", roleName)
+		return nil, fmt.Errorf("role not found: %s", utils.ExtractRoleNameFromArn(request.RoleArn))
 	}
+	request.RoleArn = m.RoleARN(request.RoleArn, roleDef)
 
 	// Validate trust policy
 	ctx = sts.WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
@@ -1976,23 +2009,29 @@ func (m *IAMManager) sessionOwners(session *sts.SessionInfo, principal string, r
 // into requestContext. sessionInfo is the principal's validated session, if any.
 func setPrincipalContext(requestContext map[string]interface{}, principal string, sessionInfo *sts.SessionInfo) {
 	arnInfo := utils.ParsePrincipalARN(principal)
-	if arnInfo.RoleName != "" && strings.HasPrefix(principal, "arn:aws:sts::") {
-		// An assumed-role ARN ends in the session name the caller chose; the
-		// session's user is the one it was issued to.
-		if sessionInfo != nil && sessionInfo.ExternalUserId != "" {
-			requestContext["aws:username"] = sessionInfo.ExternalUserId
+	if arnInfo.RoleName != "" {
+		// Many users share a role. The session knows the one it was issued to; for an
+		// OIDC token used without a session, the gateway put its user in the context.
+		// The session name in the ARN is the caller's choice.
+		user, userID := "", ""
+		if sessionInfo != nil {
+			user, userID = sessionInfo.ExternalUserId, sessionInfo.ParentUser
+		} else if id, _ := requestContext["aws:userid"].(string); sts.IsParentUserID(id) {
+			user, _ = requestContext["aws:username"].(string)
+			userID = id
+		}
+		requestContext["aws:userid"] = cmp.Or(userID, user, arnInfo.RoleName)
+		if user == "" && !strings.HasPrefix(principal, "arn:aws:sts::") {
+			user = arnInfo.RoleName
+			if idx := strings.LastIndex(principal, "/"); idx != -1 && idx < len(principal)-1 {
+				user = principal[idx+1:]
+			}
+		}
+		if user != "" {
+			requestContext["aws:username"] = user
 		} else {
 			delete(requestContext, "aws:username")
 		}
-		requestContext["aws:userid"] = arnInfo.RoleName
-	} else if arnInfo.RoleName != "" {
-		awsUsername := arnInfo.RoleName
-		if idx := strings.LastIndex(principal, "/"); idx != -1 && idx < len(principal)-1 {
-			awsUsername = principal[idx+1:]
-		}
-
-		requestContext["aws:username"] = awsUsername
-		requestContext["aws:userid"] = arnInfo.RoleName
 	} else if userName := utils.ExtractUserNameFromPrincipal(principal); userName != "" {
 		requestContext["aws:username"] = userName
 		requestContext["aws:userid"] = userName

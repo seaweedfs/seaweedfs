@@ -1198,6 +1198,20 @@ func (m *tableMetadataInternal) root(bucketName, recordPath string) string {
 	return CatalogRecordRoot(bucketName, recordPath, m.MetadataLocation, m.WarehouseLocation)
 }
 
+// requireLocation returns a conflict unless the record at the given name keeps
+// its files at location, an s3:// directory. A rename or a commit never moves
+// them, so the location tells records apart that held one name in turn.
+func (m *tableMetadataInternal) requireLocation(location, bucketName, namespaceName, name string) error {
+	own := TableLocation(GetTableResponse{MetadataLocation: m.MetadataLocation, WarehouseLocation: m.WarehouseLocation}, bucketName, []string{namespaceName}, name)
+	location = strings.TrimRight(location, "/")
+	// a Lance reader takes the stored location as it is, also from a record
+	// without a format
+	if location == strings.TrimRight(own, "/") || (location != "" && location == strings.TrimRight(m.MetadataLocation, "/")) {
+		return nil
+	}
+	return &S3TablesError{Type: ErrCodeConflict, Message: fmt.Sprintf("%s was replaced by another table or view, retry the request", name)}
+}
+
 // CatalogRecordRoots maps every table and view record of the bucket, in any
 // namespace, to the directories it keeps its files under: the one its metadata
 // gives it and, while an update moves it, the one it moves to. A renamed record

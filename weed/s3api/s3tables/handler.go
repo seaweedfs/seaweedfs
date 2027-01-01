@@ -83,17 +83,18 @@ const (
 
 // S3TablesHandler handles S3 Tables API requests
 type S3TablesHandler struct {
-	region          string
-	accountID       string
-	defaultAllow    bool // Whether to allow access by default (for zero-config IAM)
-	trusted         bool // Trusted local tooling (shell/admin) bypasses authorization
-	iamAuthorizer   IAMAuthorizer
-	iamPolicy       IAMPolicyEvaluator
-	localAccountIDs func(string) bool
-	sharedPrincipal func(principal, name string) bool
-	oidcIssuers     func(context.Context) []string
-	canEncrypt      func() bool
-	readMetadata    func(ctx context.Context, bucketName, metadataLocation string) ([]byte, error)
+	region            string
+	accountID         string
+	defaultAllow      bool // Whether to allow access by default (for zero-config IAM)
+	trusted           bool // Trusted local tooling (shell/admin) bypasses authorization
+	iamAuthorizer     IAMAuthorizer
+	requestConditions func(*http.Request) map[string]interface{}
+	iamPolicy         IAMPolicyEvaluator
+	localAccountIDs   func(string) bool
+	sharedPrincipal   func(principal, name string) bool
+	oidcIssuers       func(context.Context) []string
+	canEncrypt        func() bool
+	readMetadata      func(ctx context.Context, bucketName, metadataLocation string) ([]byte, error)
 }
 
 // NewS3TablesHandler creates a new S3 Tables handler
