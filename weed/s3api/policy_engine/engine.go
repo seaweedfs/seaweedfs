@@ -381,7 +381,9 @@ func policyVariableLookup(context map[string][]string, claims map[string]interfa
 			// Try prefixed key first (e.g., "ldap:username"), then unprefixed
 			var claimValue interface{}
 			var ok bool
-			if claimValue, ok = claims[variable]; !ok {
+			if CanonicalConditionKey(variable) == LDAPUsernameKey {
+				claimValue, ok = claims[LDAPUsernameKey] // a claim username can be one of OIDC
+			} else if claimValue, ok = claims[variable]; !ok {
 				claimValue, ok = claims[claimName]
 			}
 			if ok {

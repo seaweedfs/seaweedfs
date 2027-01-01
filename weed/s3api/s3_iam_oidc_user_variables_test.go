@@ -49,7 +49,7 @@ func oidcIssuer(t *testing.T) (issuer string, sign func(sub string) string) {
 		token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
 			"iss": server.URL, "aud": "test-client", "sub": sub,
 			"exp": time.Now().Add(time.Hour).Unix(), "iat": time.Now().Unix(),
-			"aws:username": "claimed", "aws:userid": "claimed",
+			"aws:username": "claimed", "aws:userid": "claimed", "ldap:username": sub, "username": sub,
 		})
 		token.Header["kid"] = "k"
 		signed, err := token.SignedString(key)

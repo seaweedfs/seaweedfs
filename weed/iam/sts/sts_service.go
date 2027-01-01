@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 )
 
 // TrustPolicyValidator interface for validating trust policies during role assumption
@@ -778,6 +779,9 @@ func WebIdentityRequestContext(externalIdentity *providers.ExternalIdentity) map
 		delete(requestContext, "aws:userid")
 		delete(requestContext, "aws:username")
 	}
+
+	// A claim of that name does not make the user one of an LDAP provider.
+	delete(requestContext, policy_engine.LDAPUsernameKey)
 
 	// Surface principal session tags as aws:PrincipalTag/<key>. The OIDC
 	// provider has already filtered the claim namespace through its

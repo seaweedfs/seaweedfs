@@ -47,6 +47,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
@@ -684,7 +685,9 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 		claims["iss"] = sessionInfo.ProviderIssuer
 	}
 	if sessionInfo.FromLDAP {
-		claims[ldapUsernameKey] = sessionInfo.ExternalUserId
+		claims[policy_engine.LDAPUsernameKey] = sessionInfo.ExternalUserId
+	} else {
+		delete(claims, policy_engine.LDAPUsernameKey) // a session from before it was left out
 	}
 	if sessionInfo.ExternalUserId != "" && !sessionInfo.HasNameOfLocalUser {
 		claims["aws:username"] = sessionInfo.ExternalUserId
