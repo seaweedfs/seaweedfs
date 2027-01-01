@@ -28,10 +28,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
-// A condition on what is known of the caller gives the same answer in the policy of a
-// bucket, in the policy of a role and in the trust policy of the next role.
-func TestPoliciesKnowTheSameOfAWebIdentity(t *testing.T) {
-	ctx := context.Background()
+// signedWebIdentity returns a token with the claims, and the issuer that signs it.
+func signedWebIdentity(t *testing.T, claims jwt.MapClaims) (issuer, signed string) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -40,17 +38,26 @@ func TestPoliciesKnowTheSameOfAWebIdentity(t *testing.T) {
 			"n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
 		}}})
 	}))
-	defer server.Close()
-	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
-		"iss": server.URL, "aud": "test-client", "sub": "alice", "email": "alice@example.com",
-		"iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(),
+	t.Cleanup(server.Close)
+	claims["iss"], claims["aud"] = server.URL, "test-client"
+	claims["iat"], claims["exp"] = time.Now().Unix(), time.Now().Add(time.Hour).Unix()
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	token.Header["kid"] = "k"
+	signed, err = token.SignedString(key)
+	require.NoError(t, err)
+	return server.URL, signed
+}
+
+// A condition on what is known of the caller gives the same answer in the policy of a
+// bucket, in the policy of a role and in the trust policy of the next role.
+func TestPoliciesKnowTheSameOfAWebIdentity(t *testing.T) {
+	ctx := context.Background()
+	issuer, signed := signedWebIdentity(t, jwt.MapClaims{
+		"sub": "alice", "email": "alice@example.com",
 		"groups": []string{"staff", "guests"}, "roles": []string{"reader"}, "level": 7, "external": true,
 		"custom:dept": "blue", "jwt:sub": "claimed", "aws:username": "claimed", "aws:Referer": "claimed",
 		oidc.PrincipalTagsClaim: map[string]string{"team": "blue"},
 	})
-	token.Header["kid"] = "k"
-	signed, err := token.SignedString(key)
-	require.NoError(t, err)
 
 	const everyone = `"Principal":"*"`
 	for _, tt := range []struct {
@@ -96,7 +103,7 @@ func TestPoliciesKnowTheSameOfAWebIdentity(t *testing.T) {
 					manager := newTestSTSIntegrationManager(t)
 					provider := oidc.NewOIDCProvider("test-oidc")
 					require.NoError(t, provider.Initialize(&oidc.OIDCConfig{
-						Issuer: server.URL, ClientID: "test-client", JWKSUri: server.URL + "/jwks",
+						Issuer: issuer, ClientID: "test-client", JWKSUri: issuer + "/jwks",
 						AllowedPrincipalTagKeys: []string{"team"},
 						RoleMapping:             &providers.RoleMapping{DefaultRole: roleArn},
 					}))
@@ -162,5 +169,53 @@ func TestPoliciesKnowTheSameOfAWebIdentity(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The roles that the provider's mapping gives are not the roles claim of the token, and a role
+// with a comma in its name is one role.
+func TestMappedRolesAreNotTheRolesClaim(t *testing.T) {
+	ctx := context.Background()
+	const mapped = "arn:aws:iam::role/Staff,Lead"
+	for name, claims := range map[string]jwt.MapClaims{
+		"no claim":   {"sub": "alice"},
+		"null":       {"sub": "alice", "roles": nil},
+		"empty list": {"sub": "alice", "roles": []string{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			issuer, signed := signedWebIdentity(t, claims)
+			for _, mapping := range []*providers.RoleMapping{nil, {DefaultRole: " " + mapped}} {
+				manager := newTestSTSIntegrationManager(t)
+				provider := oidc.NewOIDCProvider("test-oidc")
+				require.NoError(t, provider.Initialize(&oidc.OIDCConfig{
+					Issuer: issuer, ClientID: "test-client", JWKSUri: issuer + "/jwks", RoleMapping: mapping,
+				}))
+				require.NoError(t, manager.RegisterIdentityProvider(provider))
+				for _, role := range []string{"Staff", "Staff,Lead"} {
+					require.NoError(t, manager.CreateRole(ctx, "", role, &integration.RoleDefinition{TrustPolicy: &policy.PolicyDocument{
+						Version: "2012-10-17", Statement: []policy.Statement{{
+							Effect: "Allow", Principal: map[string]interface{}{"Federated": "test-oidc"}, Action: []string{"sts:AssumeRoleWithWebIdentity"},
+						}},
+					}}))
+				}
+				response, err := manager.AssumeRoleWithWebIdentity(ctx, &sts.AssumeRoleWithWebIdentityRequest{
+					RoleArn: mapped, WebIdentityToken: signed, RoleSessionName: "app",
+				})
+				require.NoError(t, err)
+				session, err := manager.GetSTSService().ValidateSessionToken(ctx, response.Credentials.SessionToken)
+				require.NoError(t, err)
+				assert.NotContains(t, session.RequestContext, "roles")
+
+				if mapping == nil {
+					continue
+				}
+				r := httptest.NewRequest(http.MethodGet, "/b/file.txt", nil)
+				r.Header.Set("Authorization", "Bearer "+signed)
+				identity, errCode := NewS3IAMIntegration(manager, "").AuthenticateJWT(ctx, r)
+				require.Equal(t, s3err.ErrNone, errCode)
+				assert.Equal(t, mapped, identity.Principal)
+				assert.NotContains(t, identity.Claims, "roles")
+			}
+		})
 	}
 }

@@ -538,14 +538,8 @@ func (p *OIDCProvider) Authenticate(ctx context.Context, token string) (*provide
 	// Map claims to roles using configured role mapping
 	roles := p.mapClaimsToRolesWithConfig(claims)
 
-	// Create attributes map and add roles
-	attributes := make(map[string]string)
-	if len(roles) > 0 {
-		// Store roles as a comma-separated string in attributes
-		attributes["roles"] = strings.Join(roles, ",")
-	}
-
 	// Store all additional claims as attributes
+	attributes := make(map[string]string)
 	processedClaims := map[string]struct{}{
 		// user / business claims already handled elsewhere
 		"sub":    {},
