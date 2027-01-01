@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -534,6 +535,8 @@ func TestGatewayKeepsTheOrderAroundAnUnmount(t *testing.T) {
 	processor.Drain()
 	require.Len(t, done, 101)
 	require.Equal(t, int64(100), done[50])
+	require.Less(t, slices.Max(done[:50]), int64(100), "the changes before the unmount")
+	require.Greater(t, slices.Min(done[51:]), int64(100), "the changes after it")
 }
 
 func TestTablesThatEndAMount(t *testing.T) {
