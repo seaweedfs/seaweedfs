@@ -364,6 +364,9 @@ func TestPutBucketKeepsTheTags(t *testing.T) {
 		{name: "a long value", body: configuration(`<Tags>` + tag("team", strings.Repeat("a", 257)) + `</Tags>`), code: "InvalidTag"},
 		{name: "51 tags", body: configuration(`<Tags>` + many + `</Tags>`), code: "InvalidTag"},
 		{name: "cut off", body: configuration(`<Tags>` + tag("team", "a") + `</Tags>`)[:120], code: "MalformedXML"},
+		{name: "cut off after the end", body: configuration(`<Tags>`+tag("team", "a")+`</Tags>`) + `<`, code: "MalformedXML"},
+		{name: "a second element", body: configuration(location) + configuration(`<Tags>`+tag("team", "a")+`</Tags>`), code: "MalformedXML"},
+		{name: "a comment after the end", body: configuration(location) + "\n<!-- -->\n"},
 		{name: "too long", body: configuration(strings.Repeat(" ", maxCreateBucketConfigurationSize)), code: "EntityTooLarge"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

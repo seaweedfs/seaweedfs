@@ -122,7 +122,8 @@ func newBucketTags(r *http.Request) (map[string]string, s3err.ErrorCode) {
 		XMLName xml.Name `xml:"CreateBucketConfiguration"`
 		Tags    TagSet   `xml:"Tags"`
 	}
-	if err := xml.Unmarshal(body, &config); err != nil {
+	dec := xml.NewDecoder(bytes.NewReader(body))
+	if err := dec.Decode(&config); err != nil || !xmlEndsCleanly(dec) {
 		glog.Errorf("CreateBucket Unmarshal %s: %v", r.URL, err)
 		return nil, s3err.ErrMalformedXML
 	}
