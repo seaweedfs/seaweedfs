@@ -156,6 +156,16 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 
 		if versionId != "" {
 			entry, err = s3a.getSpecificObjectVersion(bucket, object, versionId)
+			if versionId == "null" && errors.Is(err, filer_pb.ErrNotFound) {
+				marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object)
+				if markerErr != nil {
+					s3err.WriteErrorResponse(w, r, failedLookupCode(markerErr))
+					return
+				}
+				if marker != nil {
+					entry, err = marker, nil
+				}
+			}
 			if err != nil {
 				s3err.WriteErrorResponse(w, r, s3a.versionMissCode(bucket, object, versionId, err))
 				return
@@ -176,8 +186,13 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 		// Check for delete marker
 		if entry.Extended != nil {
 			if deleteMarker, exists := entry.Extended[s3_constants.ExtDeleteMarkerKey]; exists && string(deleteMarker) == "true" {
-				w.Header().Set(s3_constants.AmzDeleteMarker, "true")
-				s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
+				if versionId != "" {
+					if errCode := s3a.checkVersionReadGrant(r, bucket, object, versionId, entry.Extended); errCode != s3err.ErrNone {
+						s3err.WriteErrorResponse(w, r, errCode)
+						return
+					}
+				}
+				s3a.writeDeleteMarkerResponse(w, r, bucket, object, "GetObjectAttributesHandler", entry, targetVersionId, versionId)
 				return
 			}
 		}
@@ -266,7 +281,11 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 	}
 
 	if _, ok := requestedAttrs["Checksum"]; ok {
-		resp.Checksum = objectAttributesChecksum(entry)
+		if resp.Checksum = objectAttributesChecksum(entry); resp.Checksum != nil {
+			// Only the other answers end a composite checksum with the number of parts ("...==-3").
+			value, _, _ := strings.Cut(string(entry.Extended[s3_constants.ExtChecksumValue]), "-")
+			resp.Checksum.SetChecksum(string(entry.Extended[s3_constants.ExtChecksumAlgorithm]), value)
+		}
 	}
 
 	if _, ok := requestedAttrs["ObjectSize"]; ok {
