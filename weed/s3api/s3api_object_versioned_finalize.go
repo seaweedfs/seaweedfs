@@ -614,7 +614,7 @@ func (s3a *S3ApiServer) suspendedDeleteMutations(bucket, object string, entry *f
 	case deletesNull && entry.IsDirectory:
 		// Other keys may be nested under it.
 		stripped := proto.Clone(entry).(*filer_pb.Entry)
-		clearDirectoryMarkerMetadata(stripped)
+		stripped.ClearDirectoryKeyObject()
 		stripped.CommitTsNs = 0
 		mutations = append(mutations, &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Directory: dir, Entry: stripped})
 	case deletesNull:
