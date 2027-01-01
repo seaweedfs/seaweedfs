@@ -249,6 +249,7 @@ func (i *FileHandleToInode) acquireFileHandle(wfs *WFS, inode uint64, entry *fil
 		fh = newFileHandle(wfs, FileHandleId(util.RandomUint64()), inode, entry)
 		fh.writebackContentError = writebackError
 		fh.fhs[fh.fh] = appendMode
+		fh.openedToAppend.Store(appendMode)
 		fh.entryVersionTsNs.Store(versionTsNs)
 		fh.entryVersionSignature.Store(signature)
 		if prepare != nil && !prepare(fh) {
@@ -264,6 +265,9 @@ func (i *FileHandleToInode) acquireFileHandle(wfs *WFS, inode uint64, entry *fil
 	fh.counter++
 	openFh := FileHandleId(util.RandomUint64())
 	fh.fhs[openFh] = appendMode
+	if appendMode {
+		fh.openedToAppend.Store(true)
+	}
 	i.fh2inode[openFh] = inode
 	return fh, openFh, true, false
 }

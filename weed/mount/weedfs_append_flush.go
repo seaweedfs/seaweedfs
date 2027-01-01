@@ -48,6 +48,9 @@ import (
 // (util.FullPath.AsInode), so a file created again that way at the name within
 // the same second as the first gets the same inode and takes the record.
 //
+// The bytes that others have stored as well, where the program has these, are the
+// exception: see appendUnlessThere.
+//
 // The condition this rests on: one filer. AppendToEntry's own store write is
 // not conditional, so across filers a lapse of its cluster lock still goes
 // unnoticed.
@@ -285,6 +288,11 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 		reapplyPendingAttrs(fh, &filer_pb.Entry{}, own, pending, mark)
 	}
 	handled, err = wfs.flushAppendToFiler(ctx, fh, dir, name, commit, publication)
+	if publication.overlaid {
+		// The file has them already, and the handle goes on from it.
+		publication.refused = false
+		return true, &flushAgainError{refused: refusal}
+	}
 	if fh.baseEntry.Load() == stored && !fh.appendUnsettled && fh.appendKept == nil {
 		// The filer has none of the records. The handle is a create again, and the next
 		// flush begins anew: with that file as its base, one that is no append would
@@ -302,10 +310,15 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 
 // flushAppendToFiler publishes fh's appended bytes through AppendToEntry and
 // adopts the entry the filer then holds. handled is false when the flush is
-// not an append through the filer, and the caller flushes as before. The
-// caller holds the handle's and the publication's locks.
+// not an append through the filer, and the caller flushes as before, or
+// publishes what publication.overlaid says. The caller holds the handle's and
+// the publication's locks.
 func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, name string, commit *commitBudget, publication *contentPublication) (handled bool, err error) {
 	path := util.NewFullPath(dir, name)
+	raced := publication.overlaid && publication.refused
+	if publication.overlaid = false; raced {
+		publication.refused = false // over what others have stored since
+	}
 	if fh.appendUnsettled {
 		return wfs.settleAppend(ctx, fh, path, commit)
 	}
@@ -357,9 +370,10 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	fh.UpdateEntry(func(e *filer_pb.Entry) { entry = proto.Clone(e).(*filer_pb.Entry) })
 	pending, mark := fh.pendingAttrs, fh.markSince(base)
 	tail, empty, err := appendedChunks(base, entry)
-	if empty {
+	if empty && !raced {
 		// Nothing past the base: no bytes to place, only attributes, which
 		// the ordinary flush publishes against the base.
+		publication.overlaid = len(fh.unusedChunks) > 0
 		return false, nil
 	}
 	if err != nil {
@@ -372,7 +386,11 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	request := &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name, Chunks: tail,
 		MustExist: true, ExpectedInode: base.GetAttributes().GetInode(),
 		Signatures: []int32{wfs.signature}}
-	resp, kept, err := wfs.appendResending(ctx, fh, path, base, request, commit)
+	resp, kept, there, err := wfs.appendUnlessThere(ctx, fh, path, base, entry, request, raced, commit)
+	if there {
+		publication.overlaid = true
+		return false, nil
+	}
 	if kept {
 		glog.Errorf("append %s fh %d through the filer, kept for the next flush: %v", path, fh.fh, err)
 		return true, &appendRefusedError{err: err}
@@ -416,6 +434,11 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	fh.ResetDirtyPages()
 	wfs.dropKernelFileCache(fh.inode)
 	stored, version, lookupErr := wfs.appendedEntry(ctx, path, base, resp, err == nil, commit)
+	if err == nil && lookupErr == nil {
+		fh.stream.published(tail, stored, resp.GetEntry() != nil)
+	} else {
+		fh.stream = appendStream{}
+	}
 	if lookupErr != nil {
 		if err == nil && pending == 0 && errors.Is(lookupErr, errAppendedFileReplaced) {
 			// The record is placed, in the file the handle opened, which
@@ -556,6 +579,7 @@ func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.Full
 		fh.givenUp.Add(1)
 	}
 	fh.ResetDirtyPages()
+	fh.stream = appendStream{}
 	wfs.dropKernelFileCache(fh.inode)
 	wfs.adoptAppendedEntry(fh, path, stored, version)
 	if pending != 0 {

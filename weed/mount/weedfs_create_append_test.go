@@ -120,8 +120,8 @@ func TestAppendToANewFileThatAnotherClientMade(t *testing.T) {
 		t.Fatalf("flush = %v, want OK", code)
 	}
 	wantAppendedTo(t, fh, fake, peer, len(ownRecord)+len(laterRecord))
-	if creates, lookups, appends := fake.creates.Load(), fake.lookups.Load(), fake.appends.Load(); creates != 1 || lookups != 2 || appends != 1 {
-		t.Fatalf("%d creates, %d lookups, %d appends, want 1, 2 (is the name free, what is there) and 1", creates, lookups, appends)
+	if creates, lookups, appends := fake.creates.Load(), fake.lookups.Load(), fake.appends.Load(); creates != 1 || lookups != 3 || appends != 1 {
+		t.Fatalf("%d creates, %d lookups, %d appends, want 1, 3 (is the name free, what is there, and once more as its bytes cannot be read) and 1", creates, lookups, appends)
 	}
 	if mode := fake.entry().Attributes.FileMode & 0o777; mode != 0o644 {
 		t.Fatalf("the file has the mode %o, want the other client's 644", mode)
@@ -132,8 +132,8 @@ func TestAppendToANewFileThatAnotherClientMade(t *testing.T) {
 		t.Fatalf("second flush = %v, want OK", code)
 	}
 	wantAppendedTo(t, fh, fake, peer, 2*len(ownRecord)+len(laterRecord))
-	if creates, lookups := fake.creates.Load(), fake.lookups.Load(); creates != 1 || lookups != 2 {
-		t.Fatalf("%d creates and %d lookups after the second flush, want still 1 and 2", creates, lookups)
+	if creates, lookups := fake.creates.Load(), fake.lookups.Load(); creates != 1 || lookups != 3 {
+		t.Fatalf("%d creates and %d lookups after the second flush, want still 1 and 3", creates, lookups)
 	}
 }
 

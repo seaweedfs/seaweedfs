@@ -3200,6 +3200,11 @@ func (m *AppendToEntryRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) 
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.ExpectedOffset != nil {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(*m.ExpectedOffset))
+		i--
+		dAtA[i] = 0x58
+	}
 	if len(m.ResendBaseFileIds) > 0 {
 		for iNdEx := len(m.ResendBaseFileIds) - 1; iNdEx >= 0; iNdEx-- {
 			i -= len(m.ResendBaseFileIds[iNdEx])
@@ -9399,6 +9404,9 @@ func (m *AppendToEntryRequest) SizeVT() (n int) {
 			l = len(s)
 			n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 		}
+	}
+	if m.ExpectedOffset != nil {
+		n += 1 + protohelpers.SizeOfVarint(uint64(*m.ExpectedOffset))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -20567,6 +20575,26 @@ func (m *AppendToEntryRequest) UnmarshalVT(dAtA []byte) error {
 			}
 			m.ResendBaseFileIds = append(m.ResendBaseFileIds, string(dAtA[iNdEx:postIndex]))
 			iNdEx = postIndex
+		case 11:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ExpectedOffset", wireType)
+			}
+			var v uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.ExpectedOffset = &v
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

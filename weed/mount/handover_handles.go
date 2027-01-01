@@ -48,6 +48,10 @@ import (
 //	dirtyPages                  empty: unflushed data cannot be carried; a new page writer is built.
 //	appendUnsettled             empty: an append of unknown outcome is settled by this process first.
 //	appendKept                  dropped: it names the record of a dirty handle, which does not cross.
+//	stream                      crosses its to and same, unless openedToAppend is set: the next append
+//	                            begins anew then. The rest speaks for unpublished content.
+//	openedToAppend              dropped with it.
+//	unusedChunks                dropped: a dirty handle has them, which does not cross.
 //	nonAppendWrite              crosses as appends_only, its negation, so an absent word (an older
 //	                            sender) reads as set: not known, the ordinary flush.
 //	interruptedCopy             dropped: it only speaks for the handle's unpublished content, and a dirty
@@ -209,6 +213,9 @@ func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) err
 			PendingAppendOffset: fh.pendingAppendOffset,
 			AppendsOnly:         !fh.nonAppendWrite,
 			RenamedTsNs:         fh.renamedTsNs.Load(),
+		}
+		if !fh.openedToAppend.Load() {
+			rec.AppendedTo, rec.AppendedSame = fh.stream.to, fh.stream.same
 		}
 		for id, appendMode := range fh.fhs {
 			rec.Opens = append(rec.Opens, &hpb.OpenFh{Fh: uint64(id), Append: appendMode})
@@ -383,6 +390,7 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 	// Only a positive word keeps the append path: a record without it does
 	// not say which writes were appends.
 	fh.nonAppendWrite = !rec.AppendsOnly
+	fh.stream = appendStream{to: rec.AppendedTo, same: rec.AppendedSame}
 	fh.entryVersionTsNs.Store(rec.VersionTsNs)
 	fh.entryVersionSignature.Store(rec.VersionSignature)
 	fh.renamedTsNs.Store(rec.RenamedTsNs)

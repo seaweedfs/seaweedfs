@@ -2,7 +2,9 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -130,6 +132,18 @@ func (wfs *WFS) forEachOpenHandle(dirtyOnly bool, fn func(fh *FileHandle)) {
 // close, the publication waits for a rename of the file in flight and then
 // writes the name the rename left.
 func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
+	err := wfs.flushFileMetadataOnce(fh, false)
+	var again *flushAgainError
+	if errors.As(err, &again) {
+		err = wfs.flushFileMetadataOnce(fh, true)
+	}
+	return err
+}
+
+// flushFileMetadataOnce is one attempt of flushFileMetadata. raced says that others have
+// changed the file since the handle has heard of it, and that what it has appended may be
+// the same as theirs: see layWaitingAppends.
+func (wfs *WFS) flushFileMetadataOnce(fh *FileHandle, raced bool) error {
 	dir, name := fh.FullPath().DirAndName()
 	fileFullPath, dir, name, release, err := wfs.lockFlushTarget(fh, "flushMetadata", dir, name)
 	if err != nil {
@@ -164,6 +178,9 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	if !fh.inlineContentStored() {
 		go fh.dirtyPages.SealData() // which waits for a free upload slot
 		return nil                  // a pass after its upload publishes it
+	}
+	if err := wfs.layWaitingAppends(context.Background(), fh, fileFullPath, raced); err != nil {
+		return err
 	}
 
 	unstored := fh.unstoredRanges()
@@ -258,7 +275,7 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	// Snapshot with local ids before the request mapping mutates the clone:
 	// on ack this becomes the handle's base, judged against future events.
 	baseSnapshot := proto.Clone(requestEntry).(*filer_pb.Entry)
-	requestEntry.Chunks = append(requestEntry.Chunks, fh.unpublishedChunks(covered, requestEntry.Chunks)...)
+	requestEntry.Chunks = append(requestEntry.Chunks, slices.Concat(fh.unpublishedChunks(covered, requestEntry.Chunks), fh.hideUnused(requestEntry.Chunks))...)
 	wfs.mapPbIdFromLocalToFiler(request.Entry)
 	wfs.checkDirectoryOn(context.Background(), request)
 
@@ -266,7 +283,7 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	// the request sent again and again: it all shares the time a close has.
 	commit := &commitBudget{left: metadataFlushTimeout}
 	ctx, end := commit.begin(context.Background())
-	publication := &contentPublication{}
+	publication := &contentPublication{overlaid: wfs.mayHaveSame(fh)}
 	resp, merged, err := wfs.createContentEntry(ctx, fh, request, baseSnapshot, true, publication, fold)
 	end()
 	if hole && (err == nil || publication.mayStore) {
@@ -274,6 +291,9 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	}
 	if err != nil {
 		fold.revert(fh)
+		if publication.overlaid && publication.refused && !raced {
+			return &flushAgainError{refused: err, raced: true}
+		}
 		return err
 	}
 	if merged != nil {
@@ -286,6 +306,7 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 		acked := wfs.ackedBase(resp, baseSnapshot)
 		fh.installStoredChunks(acked, baseSnapshot)
 		fh.adoptIdentity(acked)
+		fh.unusedChunks = nil
 	}
 
 	event := resp.GetMetadataEvent()

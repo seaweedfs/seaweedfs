@@ -29,6 +29,10 @@ type contentPublication struct {
 	deferred bool
 	// mayStore: a send whose answer was lost may have stored the entry.
 	mayStore bool
+	// overlaid: the handle's appends are laid over the same bytes of others, see
+	// overlayAppends, or may be the same as those that others store. What they have
+	// stored since has to be compared before anything goes over it.
+	overlaid bool
 }
 
 // fileGrowth is the size a truncate or fallocate grew a handle's file to, cut

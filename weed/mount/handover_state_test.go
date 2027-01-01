@@ -246,7 +246,7 @@ func requireSameFileHandles(t *testing.T, src, dst *WFS) {
 			got.nameTaken != want.nameTaken || !bytes.Equal(got.linkRefresh, want.linkRefresh) || got.linkedAt != want.linkedAt ||
 			got.dirtyMetadata.Load() != want.dirtyMetadata.Load() || got.dirtyContent != want.dirtyContent ||
 			got.pendingAppend != want.pendingAppend || got.pendingAppendOffset != want.pendingAppendOffset ||
-			got.nonAppendWrite != want.nonAppendWrite {
+			got.nonAppendWrite != want.nonAppendWrite || got.stream != want.stream {
 			t.Fatalf("inode %d: flags differ:\n got %+v\nwant %+v", inode, got, want)
 		}
 		if opened := time.Unix(0, got.openedToWrite.Load()); time.Since(opened) > time.Minute {
@@ -884,7 +884,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
 			"nameTaken": "crosses", "truncatedBy": "dropped", "createFlags": "dropped", "createdIn": "dropped", "linkRefresh": "crosses", "linkedAt": "crosses", "followedRename": "dropped", "takenName": "dropped", "renamedTsNs": "crosses", "openedToWrite": "rebuilt", "pageWrites": "rebuilt", "givenUp": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
 			"entryVersionSignature": "crosses", "baseEntry": "crosses", "sinceBase": "crosses",
-			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "appendKept": "dropped", "nonAppendWrite": "crosses", "interruptedCopy": "dropped", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "dirSaved": "dropped", "writeAfterTsNs": "rebuilt", "takenOver": "rebuilt", "leftOutTsNs": "dropped", "growth": "dropped",
+			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "appendKept": "dropped", "stream": "crosses", "openedToAppend": "dropped", "unusedChunks": "dropped", "nonAppendWrite": "crosses", "interruptedCopy": "dropped", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "dirSaved": "dropped", "writeAfterTsNs": "rebuilt", "takenOver": "rebuilt", "leftOutTsNs": "dropped", "growth": "dropped",
 		},
 		"InodeToPath": {
 			"RWMutex": "rebuilt", "inodes": "rebuilt", "forgotten": "crosses", "forgottenInodes": "crosses", "elsewhere": "dropped", "removedNames": "dropped", "onDirectoryFound": "rebuilt", "dirMoves": "dropped", "dirMoved": "dropped",
@@ -1299,6 +1299,27 @@ func TestHandoverCarriesWhetherEveryWriteWasAnAppend(t *testing.T) {
 		}
 		if got.nonAppendWrite != nonAppend {
 			t.Fatalf("nonAppendWrite %v crossed as %v", nonAppend, got.nonAppendWrite)
+		}
+	}
+}
+
+// Where the program has its appends crosses, unless one has opened the file since: its next
+// append is the first of a new one then.
+func TestHandoverCarriesWhereTheAppendsAre(t *testing.T) {
+	for opened, want := range map[bool]appendStream{false: {to: 5000, same: true}, true: {}} {
+		src := newHandoverWFS(t)
+		inode := src.inodeToPath.Lookup("/log", time.Now().Unix(), false, false, 0, true)
+		fh, id, _, _ := src.fhMap.AcquireFileHandle(src, inode, testEntry("log", inode), 111, 5, true)
+		fh.RememberPath("/log")
+		fh.stream = appendStream{to: 5000, same: true, waiting: 7, elsewhere: true}
+		fh.openedToAppend.Store(opened)
+
+		dst := newHandoverWFS(t)
+		if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
+			t.Fatalf("import: %v", err)
+		}
+		if got := dst.GetHandle(id); got == nil || got.stream != want {
+			t.Fatalf("opened since: %v, the handle has %+v, want the stream %+v", opened, got, want)
 		}
 	}
 }

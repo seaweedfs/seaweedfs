@@ -74,6 +74,13 @@ type FileHandle struct {
 	// appendKept: the record a failed flush kept with its outcome unknown,
 	// which the next append flush sends only after a look at the entry.
 	appendKept *keptAppend
+	// stream is where the program has what it appends, openedToAppend that one has
+	// opened the file with O_APPEND since the last append. See appendStream.
+	stream         appendStream
+	openedToAppend atomic.Bool
+	// unusedChunks are the handle's own that no entry names or will name, as others
+	// have stored their bytes. The next flush has the filer delete them.
+	unusedChunks []*filer_pb.FileChunk
 	// pendingAttrs: the attribute changes (fuse.FATTR_MODE, _UID, _GID,
 	// _MTIME, pendingMtimeSet and pendingXattr) made while the handle was dirty, which its
 	// flush still publishes. An append flush publishes them after the append.
@@ -502,6 +509,9 @@ func (fh *FileHandle) mergePeerContent(peer, base *filer_pb.Entry) bool {
 		local = proto.Clone(e).(*filer_pb.Entry)
 	})
 	mark := fh.markSince(base)
+	if fh.wfs.mayHaveSame(fh) && peerChangedChunks(mark.unfoldOwn(peer, local), base, local) {
+		return false // the flush compares them with the handle's
+	}
 	own := local
 	placed := fh.appendKept != nil && withoutPlacedOwnChunks(peer, base, local, &own)
 	merged, ok := fh.wfs.mergeOwnContent(peer, base, own, own, mark)
@@ -761,6 +771,7 @@ func (fh *FileHandle) noteTruncate(size uint64) {
 		}
 	})
 	fh.growth.cut(int64(size))
+	fh.stream = appendStream{}
 }
 
 // noteGrow records a truncate or fallocate that grew the file to size over the
@@ -768,6 +779,7 @@ func (fh *FileHandle) noteTruncate(size uint64) {
 func (fh *FileHandle) noteGrow(size uint64) {
 	fh.markBase(func(m *baseMark) { m.grew = true })
 	fh.growth.grow(int64(size))
+	fh.stream = appendStream{}
 }
 
 // noteRewrite records that the handle's chunks were rewritten from its view
