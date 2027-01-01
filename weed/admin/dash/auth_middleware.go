@@ -40,7 +40,8 @@ func (s *AdminServer) HandleLogin(store sessions.Store, adminUser, adminPassword
 		loginPassword := r.FormValue("password")
 
 		attempt := loginAttemptKey(r, loginUsername)
-		if !s.loginLimiter.take(attempt, time.Now()) {
+		taken := s.loginLimiter.take(attempt, time.Now())
+		if taken == nil {
 			redirectToLogin(w, r, "Too many failed logins. Please try again in a minute.")
 			return
 		}
@@ -93,7 +94,7 @@ func (s *AdminServer) HandleLogin(store sessions.Store, adminUser, adminPassword
 		portalSession, err := s.signInWithS3Key(r, loginUsername, loginPassword)
 		if err != nil {
 			if !errors.Is(err, errS3LoginRefused) {
-				s.loginLimiter.giveBack(attempt)
+				s.loginLimiter.giveBack(taken)
 			}
 			redirectToLogin(w, r, portalLoginErrorMessage(err))
 			return

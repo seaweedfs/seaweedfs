@@ -21,7 +21,7 @@ func TestLoginLimiter(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 5 * loginAttemptLimit {
 		wg.Go(func() {
-			if l.take(key, now) {
+			if l.take(key, now) != nil {
 				allowed.Add(1)
 			}
 		})
@@ -35,15 +35,23 @@ func TestLoginLimiter(t *testing.T) {
 	if loginAttemptKey(r, "admin") != key {
 		t.Error("another port of the same client is counted separately")
 	}
-	if !l.take(loginAttemptKey(r, "app-a"), now) || !l.take(loginAttemptKey(other, "admin"), now) {
+	if l.take(loginAttemptKey(r, "app-a"), now) == nil || l.take(loginAttemptKey(other, "admin"), now) == nil {
 		t.Error("another username or client is refused too")
 	}
-	l.giveBack(key)
-	if !l.take(key, now) || l.take(key, now) {
+	taken := l.attempts[key]
+	l.giveBack(taken)
+	if l.take(key, now) == nil || l.take(key, now) != nil {
 		t.Error("giving back one attempt must allow exactly one more")
 	}
-	if !l.take(key, now.Add(loginAttemptWindow)) {
-		t.Error("still refused after the window")
+	next := now.Add(loginAttemptWindow)
+	for range loginAttemptLimit {
+		if l.take(key, next) == nil {
+			t.Fatal("still refused after the window")
+		}
+	}
+	l.giveBack(taken)
+	if l.take(key, next) != nil {
+		t.Error("an attempt of the last window was given back to this one")
 	}
 }
 

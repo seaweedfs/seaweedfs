@@ -31,7 +31,9 @@ func loginAttemptKey(r *http.Request, username string) [sha256.Size]byte {
 	return sha256.Sum256([]byte(remoteIP(r) + "\x00" + username))
 }
 
-func (l *loginLimiter) take(key [sha256.Size]byte, now time.Time) bool {
+// take counts an attempt and returns the window it counts in, or nil when the
+// limit is reached.
+func (l *loginLimiter) take(key [sha256.Size]byte, now time.Time) *loginAttempts {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -44,19 +46,17 @@ func (l *loginLimiter) take(key [sha256.Size]byte, now time.Time) bool {
 		l.attempts[key] = a
 	}
 	if a.count >= loginAttemptLimit {
-		return false
+		return nil
 	}
 	a.count++
-	return true
+	return a
 }
 
 // giveBack uncounts an attempt whose password could not be checked.
-func (l *loginLimiter) giveBack(key [sha256.Size]byte) {
+func (l *loginLimiter) giveBack(taken *loginAttempts) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if a := l.attempts[key]; a != nil && a.count > 0 {
-		a.count--
-	}
+	taken.count--
 }
 
 func (l *loginLimiter) reset(key [sha256.Size]byte) {
