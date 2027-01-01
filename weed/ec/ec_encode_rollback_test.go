@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -107,7 +109,8 @@ func TestFailedEcEncodeBringsBackAVolumeItsServerDidNotLoad(t *testing.T) {
 // frozenVolumeServer has a volume with a read-only mark that volume.mark saved.
 type frozenVolumeServer struct {
 	shardsOnlyVolumeServer
-	mark *volume_server_pb.VolumeInfo
+	mark  *volume_server_pb.VolumeInfo
+	marks []bool // for each time it was marked, whether it takes deletes
 }
 
 func (s *frozenVolumeServer) ReadVolumeFileStatus(context.Context, *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
@@ -115,6 +118,7 @@ func (s *frozenVolumeServer) ReadVolumeFileStatus(context.Context, *volume_serve
 }
 
 func (s *frozenVolumeServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
+	s.marks = append(s.marks, req.CanDelete)
 	s.mark = &volume_server_pb.VolumeInfo{ReadOnly: req.Persist, ReadOnlyCanDelete: req.CanDelete}
 	return &volume_server_pb.VolumeMarkReadonlyResponse{}, nil
 }
@@ -126,7 +130,7 @@ func TestFailedEcEncodeKeepsASavedReadonlyMark(t *testing.T) {
 	for _, freeVolumes := range []int64{1, 9} {
 		for _, canDelete := range []bool{false, true} {
 			t.Run(fmt.Sprintf("free volumes %d, takes deletes %v", freeVolumes, canDelete), func(t *testing.T) {
-				server := &frozenVolumeServer{shardsOnlyVolumeServer{mounted: true}, &volume_server_pb.VolumeInfo{ReadOnly: true, ReadOnlyCanDelete: canDelete}}
+				server := &frozenVolumeServer{shardsOnlyVolumeServer: shardsOnlyVolumeServer{mounted: true}, mark: &volume_server_pb.VolumeInfo{ReadOnly: true, ReadOnlyCanDelete: canDelete}}
 				lis, err := net.Listen("tcp", "127.0.0.1:0")
 				if err != nil {
 					t.Fatal(err)
@@ -152,8 +156,16 @@ func TestFailedEcEncodeKeepsASavedReadonlyMark(t *testing.T) {
 					},
 				}
 
-				if err := ProcessEcEncodeBatch(env, io.Discard, []needle.VolumeId{1}, nil, types.HardDriveType, 1, true, ""); err == nil {
-					t.Fatal("the encode did not fail")
+				wantError, wantMarks := "no healthy replicas", []bool{canDelete}
+				if freeVolumes > 1 {
+					wantError, wantMarks = "generate ec shards", []bool{false, canDelete}
+				}
+				err = ProcessEcEncodeBatch(env, io.Discard, []needle.VolumeId{1}, nil, types.HardDriveType, 1, true, "")
+				if err == nil || !strings.Contains(err.Error(), wantError) {
+					t.Fatalf("the encode returned %v, want %q", err, wantError)
+				}
+				if !slices.Equal(server.marks, wantMarks) {
+					t.Errorf("marked with deletes %v, want %v", server.marks, wantMarks)
 				}
 				if server.writable || !server.mark.ReadOnly || server.mark.ReadOnlyCanDelete != canDelete {
 					t.Errorf("made writable = %v, mark = %v; want the one from before", server.writable, server.mark)
