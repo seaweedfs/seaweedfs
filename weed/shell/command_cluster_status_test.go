@@ -347,19 +347,33 @@ func TestClusterStatusFilesOfEcVolume(t *testing.T) {
 	go srv.Serve(lis)
 	defer srv.Stop()
 
-	var buf bytes.Buffer
-	sp := &ClusterStatusPrinter{writer: &buf, topology: &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
-		RackInfos: []*master_pb.RackInfo{{DataNodeInfos: []*master_pb.DataNodeInfo{{
-			Id:        "127.0.0.1:8080",
-			GrpcPort:  uint32(lis.Addr().(*net.TCPAddr).Port),
-			DiskInfos: map[string]*master_pb.DiskInfo{"": {EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{{Id: 10}}}},
-		}}}},
-	}}}}
-	if err := sp.loadFileStats(&CommandEnv{option: &ShellOptions{GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())}}); err != nil {
-		t.Fatal(err)
-	}
-	sp.printFilesInfo()
-	if want := "EC:      5 file(s), 2 readable (40.00%), 3 deleted (60.00%)"; !strings.Contains(buf.String(), want) {
-		t.Errorf("want %q in:\n%s", want, buf.String())
+	for _, tc := range []struct {
+		name      string
+		journaled []uint64 // delete_count of each holder's heartbeat
+		want      string
+	}{
+		{"folded into .ecx", []uint64{0, 0}, "EC:      5 file(s), 2 readable (40.00%), 3 deleted (60.00%)"},
+		{"one holder journaled more", []uint64{1, 4}, "EC:      5 file(s), 1 readable (20.00%), 4 deleted (80.00%)"},
+		{"journal longer than the index", []uint64{9}, "EC:      5 file(s), 0 readable (0.00%), 5 deleted (100.00%)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rack := &master_pb.RackInfo{}
+			for _, deletes := range tc.journaled {
+				rack.DataNodeInfos = append(rack.DataNodeInfos, &master_pb.DataNodeInfo{
+					Id:        "127.0.0.1:8080",
+					GrpcPort:  uint32(lis.Addr().(*net.TCPAddr).Port),
+					DiskInfos: map[string]*master_pb.DiskInfo{"": {EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{{Id: 10, DeleteCount: deletes}}}},
+				})
+			}
+			var buf bytes.Buffer
+			sp := &ClusterStatusPrinter{writer: &buf, topology: &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{RackInfos: []*master_pb.RackInfo{rack}}}}}
+			if err := sp.loadFileStats(&CommandEnv{option: &ShellOptions{GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())}}); err != nil {
+				t.Fatal(err)
+			}
+			sp.printFilesInfo()
+			if !strings.Contains(buf.String(), tc.want) {
+				t.Errorf("want %q in:\n%s", tc.want, buf.String())
+			}
+		})
 	}
 }

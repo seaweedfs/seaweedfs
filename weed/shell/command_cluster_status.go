@@ -234,6 +234,21 @@ func (sp *ClusterStatusPrinter) loadFileStats(commandEnv *CommandEnv) error {
 		sp.write("collecting file stats: %s     \r", sp.uint64Pct(progressDone, progressTotal))
 	}
 
+	// VolumeEcShardsInfo counts only the deletes folded into .ecx. The heartbeats
+	// count those still in .ecj; holders can share records, so take the largest.
+	ecJournaledDeletes := map[uint32]uint64{}
+	for _, dci := range sp.topology.DataCenterInfos {
+		for _, ri := range dci.RackInfos {
+			for _, dni := range ri.DataNodeInfos {
+				for _, d := range dni.DiskInfos {
+					for _, eci := range d.EcShardInfos {
+						ecJournaledDeletes[eci.Id] = max(ecJournaledDeletes[eci.Id], eci.DeleteCount)
+					}
+				}
+			}
+		}
+	}
+
 	for _, dci := range sp.topology.DataCenterInfos {
 		for _, ri := range dci.RackInfos {
 			for _, dni := range ri.DataNodeInfos {
@@ -302,10 +317,11 @@ func (sp *ClusterStatusPrinter) loadFileStats(commandEnv *CommandEnv) error {
 								defer statsMu.Unlock()
 								if resp != nil {
 									// unlike VolumeStatus, this FileCount leaves out the deleted files
+									files := resp.FileCount + resp.FileDeletedCount
 									sp.ecVolumesStats[eci.Id] = &EcVolumeStats{
 										VolumeId:     eci.Id,
-										Files:        resp.FileCount + resp.FileDeletedCount,
-										FilesDeleted: resp.FileDeletedCount,
+										Files:        files,
+										FilesDeleted: min(files, max(resp.FileDeletedCount, ecJournaledDeletes[eci.Id])),
 										TotalSize:    resp.VolumeSize,
 									}
 								}
