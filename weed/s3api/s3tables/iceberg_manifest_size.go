@@ -113,14 +113,14 @@ func manifestDecodedSize(data []byte, limit int64) (int64, error) {
 			return 0, err
 		}
 		for blockPos := 0; count > 0; count-- {
-			before := budget
+			before, start := budget, blockPos
 			if err = budget.charge(manifestRecordCost); err != nil {
 				return 0, err
 			}
 			if blockPos, err = budget.skip(root, block, blockPos, manifestValueCost); err != nil {
 				return 0, err
 			}
-			if int64(before-budget) > limit/8 {
+			if int64(before-budget)+int64(blockPos-start) > limit/8 {
 				return 0, fmt.Errorf("avro record: %w", errManifestTooLarge)
 			}
 		}

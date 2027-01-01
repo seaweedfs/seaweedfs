@@ -66,6 +66,7 @@ func TestCheckManifestDecodedSizeRefuses(t *testing.T) {
 		"many large blocks":  avroFile(t, manifestListSchema(""), 1, zeros(appendAvroLong(nil, 1<<20), 1<<20+2), 10),
 		"large value":        avroFile(t, manifestListSchema(""), 1, zeros(appendAvroLong(nil, 2<<20), 2<<20+2), 1),
 		"large array":        avroFile(t, manifestListSchema(summaries), 1, zeros(appendAvroLong(zeros(nil, 3), 1<<20), 1<<20+1), 1),
+		"large values":       avroFile(t, manifestListSchema(`,{"name":"x","type":"string"}`), 1, append(zeros(appendAvroLong(nil, 600<<10), 600<<10+2), zeros(appendAvroLong(nil, 600<<10), 600<<10)...), 1),
 		"large record":       avroFile(t, manifestListSchema(summaries), 1, zeros(appendAvroLong(zeros(nil, 3), 100_000), 100_001), 1),
 		"array without data": avroFile(t, manifestListSchema(summaries), 1, appendAvroLong(zeros(nil, 3), math.MaxInt32), 1),
 		"items of no bytes":  avroFile(t, manifestListSchema(`,{"name":"x","type":{"type":"array","items":"null"}}`), 1, []byte{0, 0, 0, 100, 0}, 1),
