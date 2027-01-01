@@ -273,6 +273,8 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 		if !args.namedIn(stmt.Statement.Effect, matches) {
 			return false
 		}
+	} else if stmt.Statement.Principal != nil && stmt.Statement.Effect == PolicyEffectAllow {
+		return false // stored with an empty Principal, which names nobody
 	}
 
 	// Check NotPrincipal (statement applies to everyone EXCEPT these principals).
