@@ -211,6 +211,22 @@ func (ce *CommandEnv) otherFilerEnvs(ctx context.Context, envs []*CommandEnv) (o
 	return others, logCollections, nil
 }
 
+// formerFilerGroups returns the names that the filer groups of envs had before
+// fs.group.rename, as the filers of envs know them.
+func formerFilerGroups(ctx context.Context, envs []*CommandEnv) (former []filer.FormerFilerGroup, err error) {
+	for _, env := range envs {
+		err := env.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			names, err := readFilerGroupNames(ctx, client)
+			former = append(former, names.Former...)
+			return err
+		})
+		if err != nil {
+			return nil, fmt.Errorf("filer %s of filer group %q: %w", env.FilerAddress(), env.FilerGroup(), err)
+		}
+	}
+	return former, nil
+}
+
 // filerGroupsHint names the filer groups to choose from, for a shell whose own
 // group has no filer.
 func filerGroupsHint(nodes []*master_pb.ListClusterNodesResponse_ClusterNode) string {
