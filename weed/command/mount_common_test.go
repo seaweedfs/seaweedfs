@@ -139,10 +139,9 @@ func (c *allowEmptyFoldersInnerClient) UpdateEntry(_ context.Context, in *filer_
 	if c.beforeUpdate != nil {
 		c.beforeUpdate()
 	}
-	for key, expected := range in.ExpectedExtended {
-		actual, found := c.entry.Extended[key]
-		if found && !bytes.Equal(actual, expected) || !found && len(expected) > 0 {
-			return nil, status.Error(codes.FailedPrecondition, "extended attribute changed")
+	for _, clause := range in.GetCondition().GetClauses() {
+		if clause.Kind == filer_pb.WriteCondition_IF_ENTRY_EQUAL && !proto.Equal(c.entry, clause.ExpectedEntry) {
+			return nil, status.Error(codes.FailedPrecondition, "entry changed")
 		}
 	}
 	c.entry = proto.Clone(in.Entry).(*filer_pb.Entry)
