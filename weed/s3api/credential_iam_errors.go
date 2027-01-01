@@ -17,7 +17,8 @@ import (
 func CredentialErrToIamErrCode(err error) string {
 	switch {
 	case errors.Is(err, credential.ErrUserAlreadyExists),
-		errors.Is(err, credential.ErrGroupAlreadyExists):
+		errors.Is(err, credential.ErrGroupAlreadyExists),
+		errors.Is(err, credential.ErrPolicyAlreadyExists):
 		return iam.ErrCodeEntityAlreadyExistsException
 	case errors.Is(err, credential.ErrUserNotFound),
 		errors.Is(err, credential.ErrAccessKeyNotFound),

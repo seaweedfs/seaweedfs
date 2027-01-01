@@ -171,6 +171,8 @@ type Policies struct {
 	// stored is what the credential store had when GetPolicies read these. PutPolicies
 	// saves what differs from it.
 	stored *Policies
+	// bundled are the managed policies that GetPolicies has from the legacy bundle alone.
+	bundled map[string]policy_engine.PolicyDocument
 }
 
 func Hash(s *string) string {
@@ -475,9 +477,12 @@ func (iama *IamApiServer) CreatePolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 	if policies.Policies == nil {
 		policies.Policies = make(map[string]policy_engine.PolicyDocument)
 	}
+	if _, found := policies.Policies[policyName]; found {
+		return resp, &IamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("policy %s already exists", policyName)}
+	}
 	policies.Policies[policyName] = policyDocument
 	if err = iama.s3ApiConfig.PutPolicies(&policies); err != nil {
-		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		return resp, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
 	}
 	return resp, nil
 }

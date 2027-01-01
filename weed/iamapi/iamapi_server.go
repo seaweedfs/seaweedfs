@@ -273,6 +273,10 @@ func (iama *IamS3ApiConfigure) GetPolicies(policies *Policies) (err error) {
 	for name, doc := range legacy.Policies {
 		if _, exists := policies.Policies[name]; !exists {
 			policies.Policies[name] = doc
+			if policies.bundled == nil {
+				policies.bundled = make(map[string]policy_engine.PolicyDocument)
+			}
+			policies.bundled[name] = doc
 		}
 	}
 	mergeInlineFallback(&policies.InlinePolicies, legacy.InlinePolicies)
@@ -335,7 +339,15 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 	for name, doc := range policies.Policies {
 		existing, found := currentManaged[name]
 		if !found {
-			if cErr := iama.credentialManager.CreatePolicy(ctx, name, doc); cErr != nil {
+			cErr := iama.credentialManager.CreatePolicy(ctx, name, doc)
+			if bundled, found := policies.bundled[name]; found && errors.Is(cErr, credential.ErrPolicyAlreadyExists) {
+				// Another server has moved the bundle into the store meanwhile.
+				if reflect.DeepEqual(bundled, doc) {
+					continue
+				}
+				cErr = iama.credentialManager.UpdatePolicy(ctx, name, doc)
+			}
+			if cErr != nil {
 				if status.Code(cErr) == codes.InvalidArgument && !acceptable(doc) {
 					unkept.Policies[name] = doc
 					continue

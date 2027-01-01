@@ -1104,7 +1104,7 @@ func (e *EmbeddedIamApi) CreatePolicy(ctx context.Context, values url.Values) (*
 		return resp, iamErr
 	}
 	if err := e.credentialManager.CreatePolicyWithDetails(ctx, policyName, policyDocument, details); err != nil {
-		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		return resp, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
 	}
 
 	policyId := iamHash(&policyName)
