@@ -1545,6 +1545,17 @@ func TestDigestsOfSameChunks(t *testing.T) {
 		p.mustFsync()
 		p.wants(file[:1024] + file[1536:2048] + file[1536:] + file)
 	})
+	t.Run("of a chunk that was cut", func(t *testing.T) {
+		s := newSharedFile(t)
+		p := s.mount(t).mustOpen()
+		p.writes(file)
+		s.put(t, 0, file, 1024, true)
+		s.change(t, func(e *filer_pb.Entry) { e.Chunks[len(e.Chunks)-1].Size = 512 })
+		other := strings.Repeat("-", 512)
+		s.put(t, len(file)-512, other, 0, true)
+		p.mustFsync()
+		p.wants(file[:len(file)-512] + other + file)
+	})
 	t.Run("of volume servers", func(t *testing.T) { // tags of 4 bytes, which others can have as well
 		const tag = "a1b2c3d4"
 		if isMd5(tag) || isMd5("") || !isMd5(base64.StdEncoding.EncodeToString(make([]byte, 16))) {

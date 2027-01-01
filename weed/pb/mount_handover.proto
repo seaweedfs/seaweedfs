@@ -137,10 +137,11 @@ message FileHandle {
     // base does not have
     int64 renamed_ts_ns = 24;
     // where the program has the end of what it appended last, and whether others
-    // were found to append the same bytes. 0 where that is not known, as once
-    // another open with O_APPEND has come since
+    // were found to append the same bytes, or something else. 0 where that is
+    // not known, as once another open with O_APPEND has come since
     uint64 appended_to = 25;
     bool appended_same = 26;
+    bool appended_apart = 27;
 }
 
 message StreamEntry {

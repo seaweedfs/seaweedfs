@@ -277,7 +277,8 @@ func (wfs *WFS) othersHaveSame(ctx context.Context, fh *FileHandle, path util.Fu
 
 // holdSame reports whether theirs have the same bytes in [start, stop) as appends, which are
 // end to end. Where both have a whole chunk at one place, their digests tell: mounts cut what
-// programs fetch into the same chunks, but for where a flush came in between. One of
+// programs fetch into the same chunks, but for where a flush came in between. A chunk that was
+// cut keeps the digest of all that it had, so the sizes have to be the same as well. One of
 // appends that is not there any more, though failed flushes sent it, was stored by one of them,
 // and others have written over it since: theirs is what counts in its place.
 func (wfs *WFS) holdSame(ctx context.Context, theirs, appends []*filer_pb.FileChunk, sent *sentChunks, start, stop int64) (bool, error) {
@@ -289,10 +290,14 @@ func (wfs *WFS) holdSame(ctx context.Context, theirs, appends []*filer_pb.FileCh
 	for _, c := range theirs {
 		digests[c.GetFileIdString()] = c.ETag
 	}
-	whole, covered := make(map[int64]string), int64(0)
+	type content struct {
+		digest string
+		size   uint64
+	}
+	whole, covered := make(map[int64]content), int64(0)
 	for v := views.Front(); v != nil; v = v.Next {
 		if v.Value.ViewSize == v.Value.ChunkSize {
-			whole[v.Value.ViewOffset] = digests[v.Value.FileId]
+			whole[v.Value.ViewOffset] = content{digests[v.Value.FileId], v.Value.ChunkSize}
 		}
 		covered += int64(v.Value.ViewSize)
 	}
@@ -306,7 +311,7 @@ func (wfs *WFS) holdSame(ctx context.Context, theirs, appends []*filer_pb.FileCh
 	a, b := make([]byte, 128<<10), make([]byte, 128<<10)
 	left := maxCompared
 	for _, c := range appends {
-		if isMd5(c.ETag) && whole[c.Offset] == c.ETag {
+		if isMd5(c.ETag) && whole[c.Offset] == (content{c.ETag, c.Size}) {
 			continue
 		}
 		for at, end := c.Offset, min(c.Offset+int64(c.Size), stop); at < end && left > 0; {

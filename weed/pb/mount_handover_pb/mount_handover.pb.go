@@ -894,10 +894,11 @@ type FileHandle struct {
 	// base does not have
 	RenamedTsNs int64 `protobuf:"varint,24,opt,name=renamed_ts_ns,json=renamedTsNs,proto3" json:"renamed_ts_ns,omitempty"`
 	// where the program has the end of what it appended last, and whether others
-	// were found to append the same bytes. 0 where that is not known, as once
-	// another open with O_APPEND has come since
+	// were found to append the same bytes, or something else. 0 where that is
+	// not known, as once another open with O_APPEND has come since
 	AppendedTo    uint64 `protobuf:"varint,25,opt,name=appended_to,json=appendedTo,proto3" json:"appended_to,omitempty"`
 	AppendedSame  bool   `protobuf:"varint,26,opt,name=appended_same,json=appendedSame,proto3" json:"appended_same,omitempty"`
+	AppendedApart bool   `protobuf:"varint,27,opt,name=appended_apart,json=appendedApart,proto3" json:"appended_apart,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1110,6 +1111,13 @@ func (x *FileHandle) GetAppendedTo() uint64 {
 func (x *FileHandle) GetAppendedSame() bool {
 	if x != nil {
 		return x.AppendedSame
+	}
+	return false
+}
+
+func (x *FileHandle) GetAppendedApart() bool {
+	if x != nil {
+		return x.AppendedApart
 	}
 	return false
 }
@@ -1945,7 +1953,7 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\x06append\x18\x02 \x01(\bR\x06append\"G\n" +
 	"\bBaseMark\x12!\n" +
 	"\ftruncated_to\x18\x01 \x01(\x03R\vtruncatedTo\x12\x18\n" +
-	"\arewrote\x18\x02 \x01(\bR\arewrote\"\x9e\a\n" +
+	"\arewrote\x18\x02 \x01(\bR\arewrote\"\xc5\a\n" +
 	"\n" +
 	"FileHandle\x12\x0e\n" +
 	"\x02fh\x18\x01 \x01(\x04R\x02fh\x12\x14\n" +
@@ -1979,7 +1987,8 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\rrenamed_ts_ns\x18\x18 \x01(\x03R\vrenamedTsNs\x12\x1f\n" +
 	"\vappended_to\x18\x19 \x01(\x04R\n" +
 	"appendedTo\x12#\n" +
-	"\rappended_same\x18\x1a \x01(\bR\fappendedSame\"F\n" +
+	"\rappended_same\x18\x1a \x01(\bR\fappendedSame\x12%\n" +
+	"\x0eappended_apart\x18\x1b \x01(\bR\rappendedApart\"F\n" +
 	"\vStreamEntry\x12\x10\n" +
 	"\x03dir\x18\x01 \x01(\tR\x03dir\x12%\n" +
 	"\x05entry\x18\x02 \x01(\v2\x0f.filer_pb.EntryR\x05entry\"\x8c\x02\n" +

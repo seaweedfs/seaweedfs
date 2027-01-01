@@ -215,7 +215,7 @@ func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) err
 			RenamedTsNs:         fh.renamedTsNs.Load(),
 		}
 		if !fh.openedToAppend.Load() {
-			rec.AppendedTo, rec.AppendedSame = fh.stream.to, fh.stream.same
+			rec.AppendedTo, rec.AppendedSame, rec.AppendedApart = fh.stream.to, fh.stream.same, fh.stream.apart
 		}
 		for id, appendMode := range fh.fhs {
 			rec.Opens = append(rec.Opens, &hpb.OpenFh{Fh: uint64(id), Append: appendMode})
@@ -390,7 +390,7 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 	// Only a positive word keeps the append path: a record without it does
 	// not say which writes were appends.
 	fh.nonAppendWrite = !rec.AppendsOnly
-	fh.stream = appendStream{to: rec.AppendedTo, same: rec.AppendedSame}
+	fh.stream = appendStream{to: rec.AppendedTo, same: rec.AppendedSame, apart: rec.AppendedApart}
 	fh.entryVersionTsNs.Store(rec.VersionTsNs)
 	fh.entryVersionSignature.Store(rec.VersionSignature)
 	fh.renamedTsNs.Store(rec.RenamedTsNs)
