@@ -137,6 +137,7 @@ type S3ApiServer struct {
 	bucketRegistry        *BucketRegistry
 	credentialManager     *credential.CredentialManager
 	bucketConfigCache     *BucketConfigCache
+	bucketCopies          bucketCopies
 	policyEngine          *BucketPolicyEngine // Engine for evaluating bucket policies
 	inFlightDataSize      atomic.Int64
 	inFlightUploads       atomic.Int64
@@ -476,6 +477,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		_, errCode := s3ApiServer.getBucketConfig(bucket)
 		return errCode == s3err.ErrNoSuchBucket
 	}
+	iam.vendedRecordLive = newVendedRecordCheck(s3ApiServer.withFilerClient)
 
 	// Initialize advanced IAM system if config is provided or explicitly enabled
 	if option.IamConfig != "" || option.EnableIam {
@@ -1160,6 +1162,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 	// a request naming two subresources routes one way and authorizes another;
 	// reject it rather than guess
 	router.Use(rejectAmbiguousSubresource)
+	router.Use(OneValuePerHeader)
 	// API Router
 	apiRouter := router.PathPrefix("/").Subrouter()
 	apiRouter.Use(request_id.Middleware)

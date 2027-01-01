@@ -108,6 +108,11 @@ type IdentityAccessManagement struct {
 	// NewS3ApiServer; nil in tests, which keeps every denial 403.
 	bucketMissing func(bucket string) bool
 
+	// vendedRecordLive checks that the table or view a vended session was
+	// issued for is still there. Set by NewS3ApiServer; as long as it is nil,
+	// these sessions are refused.
+	vendedRecordLive func(ctx context.Context, boundRecord string) s3err.ErrorCode
+
 	// Cached policy engine for IAM policy fallback evaluation.
 	// Keyed by policy name, kept in sync by PutPolicy/DeletePolicy.
 	iamPolicyEngine *policy_engine.PolicyEngine
@@ -3594,8 +3599,7 @@ func (iam *IdentityAccessManagement) bucketsNamedByAttachedPolicies(r *http.Requ
 // against a synthetic <method> /<bucket>/<objectKey> request, so ResolveS3Action
 // and buildResourceARN target the object rather than whatever the real URL and
 // its query describe. versionId, when set, and the STS session token ride along
-// for policy conditions. Returns ErrNone when auth is disabled (checked by the
-// callers) or the identity is an admin.
+// for policy conditions. The callers check whether auth is enabled.
 // authQueryParams are the query keys carrying a request's authentication
 // material (SigV2 and SigV4 presign parameters). None steer ResolveS3Action,
 // so they can ride along on a synthesized request.
@@ -3691,9 +3695,6 @@ func (iam *IdentityAccessManagement) authorizeObjectKeyAction(r *http.Request, i
 	}
 	if !identity.allowsPermissionBoundary(r, action, bucket, objectKey) {
 		return s3err.ErrAccessDenied
-	}
-	if identity.isAdmin() {
-		return s3err.ErrNone
 	}
 
 	keyReq := objectKeyPolicyRequest(r, method, bucket, objectKey, versionId)

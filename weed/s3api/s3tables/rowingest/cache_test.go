@@ -1,6 +1,7 @@
 package rowingest
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"reflect"
@@ -10,18 +11,18 @@ import (
 	"github.com/apache/iceberg-go"
 )
 
-// Two tables reuse schema ID 0 and spec ID 0 with different column types and
-// transforms. Alternating requests through one cache must give each table
-// its own validation and tuples.
+// Two tables, and one table before and after a metadata change, reuse schema
+// ID 0 and spec ID 0 with different column types and transforms. Alternating
+// requests through one cache must give each its own validation and tuples.
 func TestCacheKeepsTablesApart(t *testing.T) {
 	schemaA := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "x", Type: iceberg.PrimitiveTypes.Int32, Required: true})
 	schemaB := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "x", Type: iceberg.PrimitiveTypes.String, Required: true})
-	tableA := Table{Tenant: "acct1", UUID: "uuid-a", Schema: schemaA,
+	tableA := Table{Incarnation: "a", Schema: schemaA,
 		Spec: iceberg.NewPartitionSpecID(0, pf(1, 1000, "x_bucket", iceberg.BucketTransform{NumBuckets: 4}))}
-	tableB := Table{Tenant: "acct1", UUID: "uuid-b", Schema: schemaB,
+	tableB := Table{Incarnation: "b", Schema: schemaB,
 		Spec: iceberg.NewPartitionSpecID(0, pf(1, 1000, "x_trunc", iceberg.TruncateTransform{Width: 1}))}
-	otherTenant := tableA
-	otherTenant.Tenant, otherTenant.Schema, otherTenant.Spec = "acct2", schemaB, tableB.Spec
+	redefined := tableA
+	redefined.MetadataSum, redefined.Schema, redefined.Spec = sha256.Sum256([]byte("redefined")), schemaB, tableB.Spec
 
 	cache := NewCache(DefaultCacheSize)
 	bucket := func(n int32) any {
@@ -37,13 +38,13 @@ func TestCacheKeepsTablesApart(t *testing.T) {
 		}
 		a.Release()
 
-		for _, table := range []Table{tableB, otherTenant} {
+		for _, table := range []Table{tableB, redefined} {
 			b, err := cache.Decode(table, FormatJSON, []byte(`{"x":"hello"}`))
 			if err != nil {
-				t.Fatalf("%s/%s: %v", table.Tenant, table.UUID, err)
+				t.Fatalf("%s/%x: %v", table.Incarnation, table.MetadataSum, err)
 			}
 			if want := (map[int]any{1000: "h"}); !reflect.DeepEqual(b.Partitions[0].Values, want) {
-				t.Errorf("%s/%s tuple %v, want %v", table.Tenant, table.UUID, b.Partitions[0].Values, want)
+				t.Errorf("%s/%x tuple %v, want %v", table.Incarnation, table.MetadataSum, b.Partitions[0].Values, want)
 			}
 			b.Release()
 		}
@@ -57,7 +58,7 @@ func TestCacheKeepsTablesApart(t *testing.T) {
 }
 
 func TestCacheSizeNotPositive(t *testing.T) {
-	table := Table{Tenant: "acct", UUID: "uuid", Schema: partitionSchema(), Spec: *iceberg.UnpartitionedSpec}
+	table := Table{Incarnation: "a", Schema: partitionSchema(), Spec: *iceberg.UnpartitionedSpec}
 	for _, size := range []int{0, -1} {
 		batch, err := NewCache(size).Decode(table, FormatJSON, []byte(`{"id":1}`))
 		if err != nil {
@@ -69,7 +70,7 @@ func TestCacheSizeNotPositive(t *testing.T) {
 
 func TestCacheReusesEntries(t *testing.T) {
 	schema := partitionSchema()
-	table := Table{Tenant: "acct", UUID: "uuid", Schema: schema, Spec: *iceberg.UnpartitionedSpec}
+	table := Table{Incarnation: "a", Schema: schema, Spec: *iceberg.UnpartitionedSpec}
 	cache := NewCache(1)
 	v1, _ := cache.Validator(table)
 	v2, _ := cache.Validator(table)
@@ -89,9 +90,9 @@ func TestCacheReusesEntries(t *testing.T) {
 
 func TestCacheWriterSchemas(t *testing.T) {
 	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "x", Type: iceberg.PrimitiveTypes.Int64})
-	tableA := Table{Tenant: "acct", UUID: "uuid-a", Schema: schema, Spec: *iceberg.UnpartitionedSpec}
+	tableA := Table{Incarnation: "a", Schema: schema, Spec: *iceberg.UnpartitionedSpec}
 	tableB := tableA
-	tableB.UUID = "uuid-b"
+	tableB.Incarnation = "b"
 	byName := `{"type":"record","name":"Row","fields":[{"name":"x","type":"long"}]}`
 	byID := `{"type":"record","name":"Row","fields":[{"name":"renamed","type":"long","field-id":1}]}`
 
@@ -125,7 +126,7 @@ func TestCacheWriterSchemas(t *testing.T) {
 
 func TestCacheSkipsLargeEnumSchemas(t *testing.T) {
 	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "s", Type: iceberg.PrimitiveTypes.String})
-	table := Table{Tenant: "acct", UUID: "uuid", Schema: schema, Spec: *iceberg.UnpartitionedSpec}
+	table := Table{Incarnation: "a", Schema: schema, Spec: *iceberg.UnpartitionedSpec}
 	enumSchema := func(symbols int) string {
 		names := make([]string, symbols)
 		for i := range names {

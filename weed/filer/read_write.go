@@ -5,15 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 )
 
 func ReadEntry(masterClient *wdclient.MasterClient, filerClient filer_pb.SeaweedFilerClient, dir, name string, byteBuffer *bytes.Buffer) error {
@@ -116,58 +112,20 @@ func SaveInsideFiler(ctx context.Context, client filer_pb.SeaweedFilerClient, di
 	return err
 }
 
-// updateInsideFilerAttempts bounds how often UpdateInsideFiler starts over. Each
-// time somebody else has saved a change, so this is about how many can come at once.
-const updateInsideFilerAttempts = 30
-
 // UpdateInsideFiler saves what update makes of the content the filer holds inline
-// for an entry, which is empty if there is no such entry. Nothing is saved if
-// update returns nil. When somebody else saved or deleted the file in between, it
-// starts over from what is there now instead of overwriting it.
+// for an entry, which is empty if there is no such entry, as ChangeEntry does.
+// Nothing is saved if update returns nil.
 func UpdateInsideFiler(ctx context.Context, client filer_pb.SeaweedFilerClient, dir, name string, update func(content []byte) ([]byte, error)) error {
-	for attempt := 1; ; attempt++ {
-		entry := &filer_pb.Entry{Name: name}
-		unchanged := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}
-		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-			Directory: dir,
-			Name:      name,
-		})
-		if err == nil {
-			if err := checkDataInsideFiler(resp.Entry); err != nil {
-				return fmt.Errorf("read %s/%s: %w", dir, name, err)
-			}
-			entry = resp.Entry
-			unchanged = &filer_pb.WriteCondition_Clause{
-				Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
-				ExpectedEntry: proto.Clone(entry).(*filer_pb.Entry),
-			}
-		} else if !errors.Is(err, filer_pb.ErrNotFound) {
+	return ChangeEntry(ctx, client, dir, name, func(entry *filer_pb.Entry) error {
+		if err := checkDataInsideFiler(entry); err != nil {
 			return fmt.Errorf("read %s/%s: %w", dir, name, err)
 		}
-
 		content, err := update(entry.Content)
-		if err != nil || content == nil || !SetInlineContent(entry, content, util.Md5(content)) {
-			return err
+		if err == nil && content != nil {
+			SetInlineContent(entry, content, util.Md5(content))
 		}
-		err = filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{
-			Directory: dir,
-			Entry:     entry,
-			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{unchanged}},
-		})
-		if !errors.Is(err, filer_pb.ErrPreconditionFailed) && status.Code(err) != codes.FailedPrecondition {
-			return err
-		}
-		if attempt == updateInsideFilerAttempts {
-			return fmt.Errorf("gave up after %d attempts, %s/%s keeps changing: %w", attempt, dir, name, err)
-		}
-		// Those that came together would read and fail together again. A filer with its
-		// own store may still have to receive the save that landed.
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Duration(attempt)*time.Millisecond + rand.N(time.Duration(attempt)*10*time.Millisecond)):
-		}
-	}
+		return err
+	})
 }
 
 // SetInlineContent makes content the whole of entry's data. The entry may have

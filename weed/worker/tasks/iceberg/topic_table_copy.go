@@ -100,7 +100,7 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 	if err := checkTopicTableOwner(meta, t, tt); err != nil {
 		return nil, err
 	}
-	h.sight(meta)
+	h.sight(bucket, tablePath, meta)
 	committed, err := topictable.CommittedOffsets(meta)
 	if err != nil {
 		return nil, err
@@ -204,9 +204,10 @@ func holdPastLateSnapshot(stamped, visible time.Time) {
 // which only delays its log deletes.
 var topicTableSightingsIdle = time.Hour
 
-// sight records the snapshots of meta this handler has not loaded before as
-// loaded now, and returns when it first loaded each.
-func (h *Handler) sight(meta table.Metadata) topictable.Sightings {
+// sight records the snapshots of meta, the table at tablePath in bucket, this
+// handler has not loaded before as loaded now, and returns when it first
+// loaded each. Another table may have the same UUID.
+func (h *Handler) sight(bucket, tablePath string, meta table.Metadata) topictable.Sightings {
 	now := appendClock()
 	h.sightingsMu.Lock()
 	defer h.sightingsMu.Unlock()
@@ -218,7 +219,7 @@ func (h *Handler) sight(meta table.Metadata) topictable.Sightings {
 			delete(h.sightings, key)
 		}
 	}
-	key := meta.TableUUID().String()
+	key := path.Join(bucket, tablePath, meta.TableUUID().String())
 	seen := h.sightings[key].seen.Sight(meta, now)
 	h.sightings[key] = tableSightings{seen: seen, loaded: now}
 	return seen
@@ -250,7 +251,7 @@ func (h *Handler) deleteCoveredLogs(ctx context.Context, client filer_pb.Seaweed
 		if err := checkTopicTableOwner(state.Metadata, t, tt); err != nil {
 			return nil, err
 		}
-		return topictable.DeletableOffsets(state.Metadata, h.sight(state.Metadata), now)
+		return topictable.DeletableOffsets(state.Metadata, h.sight(bucket, tablePath, state.Metadata), now)
 	}
 	marks, err := deletable()
 	if err != nil {

@@ -251,10 +251,20 @@ func principalVariables(principal string, claims map[string]interface{}) map[str
 	if owners, _ := claims[s3_constants.SessionOwnersClaim].([]string); len(vars[policy_engine.PrincipalArnKey]) > 0 {
 		vars[policy_engine.PrincipalArnKey] = append(vars[policy_engine.PrincipalArnKey], owners...)
 	}
-	for key, value := range principalTags(claims) {
-		if tag, ok := value.(string); ok {
-			vars[key] = []string{tag}
-		}
+	conditions := make(map[string]interface{})
+	addPrincipalClaims(conditions, claims)
+	for key, value := range conditions {
+		vars[key] = policy_engine.ClaimValues(value)
 	}
 	return vars
+}
+
+// addPrincipalClaims adds what the claims tell of a principal, such as its tags, to the
+// conditions that a policy is decided on. The user is left out: whether aws:username and
+// aws:userid in the claims are those of the principal depends on the kind of principal.
+func addPrincipalClaims(conditions, claims map[string]interface{}) {
+	claims = maps.Clone(claims)
+	delete(claims, "aws:username")
+	delete(claims, "aws:userid")
+	policy_engine.AddIdentityClaims(conditions, claims)
 }

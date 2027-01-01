@@ -18,7 +18,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use lance::Dataset;
-use lance::dataset::cleanup::{RemovalStats, cleanup_old_versions};
 use lance::dataset::optimize::{CompactionOptions, compact_files};
 use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
 use lance_index::metrics::NoOpMetricsCollector;
@@ -28,6 +27,7 @@ use lance_table::format::IndexMetadata;
 use tracing::warn;
 
 use crate::jobs::cleanup::retention_policy;
+use crate::object_lock::{self, Removed};
 
 pub const RETAIN_HOURS_KEY: &str = "seaweedfs.cleanup.retain_hours";
 pub const MIN_VERSIONS_KEY: &str = "seaweedfs.cleanup.min_versions";
@@ -98,7 +98,9 @@ pub struct PurgeStats {
     pub fragments_rewritten: usize,
     pub old_versions: u64,
     pub bytes_removed: u64,
-    /// False while versions from before the rebuild remain.
+    /// Files left because they are under S3 Object Lock.
+    pub files_locked: u64,
+    /// False while versions from before the rebuild remain, or a locked file.
     pub served: bool,
 }
 
@@ -109,23 +111,24 @@ pub struct PurgeStats {
 /// because compaction only remaps an index: an IVF_FLAT index keeps the
 /// deleted vector's values in its partitions under a remapped row address. It
 /// runs once per request, so a purge that has to wait for its cleanup (a
-/// version pinned by a tag, a query lease or one someone named, fails it)
-/// retries only the cleanup. Files no version references stay while Lance
-/// cannot tell them from a writer's uncommitted ones, which is up to seven
-/// days for an abandoned write.
+/// version pinned by a tag, a query lease or one someone named, fails it; a
+/// file under Object Lock leaves it pending) retries only the cleanup. Files
+/// no version references stay while Lance cannot tell them from a writer's
+/// uncommitted ones, which is up to seven days for an abandoned write.
 pub async fn purge(dataset: &mut Dataset, token: &str) -> Result<PurgeStats> {
     let fragments_rewritten = rebuild(dataset, token).await?;
     let cleanup = match retention_policy(dataset, 0, 1).await? {
-        Some(policy) => cleanup_old_versions(dataset, policy)
+        Some(policy) => object_lock::cleanup(dataset, policy, true)
             .await
             .context("remove versions older than the purge")?,
-        None => RemovalStats::default(),
+        None => Removed::default(),
     };
-    let served = finish(dataset, token).await?;
+    let served = cleanup.locked == 0 && finish(dataset, token).await?;
     Ok(PurgeStats {
         fragments_rewritten,
         old_versions: cleanup.old_versions,
-        bytes_removed: cleanup.bytes_removed,
+        bytes_removed: cleanup.bytes,
+        files_locked: cleanup.locked,
         served,
     })
 }

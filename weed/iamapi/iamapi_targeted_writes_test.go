@@ -246,7 +246,7 @@ func TestIamApiInlinePolicyKeepsTheDocument(t *testing.T) {
 					require.Equal(t, http.StatusOK, resp.Code, "%s", resp.Body)
 					ident, err := cm.GetUser(ctx, "alice")
 					require.NoError(t, err)
-					assert.Equal(t, i == 0, len(ident.Actions) > 0, "%v", ident.Actions)
+					assert.Equal(t, i == 0 && owner == "user", len(ident.Actions) > 0, "%v", ident.Actions)
 				}
 
 				kept := saver.policies.InlinePolicies["alice"]["p"]
@@ -376,6 +376,10 @@ func TestIamApiDeletePolicyAgainAfterAFailure(t *testing.T) {
 				return alice.Actions
 			}
 			require.Equal(t, http.StatusOK, post("Put"))
+			if tc.kind == "Group" {
+				// as an earlier version stored the user
+				require.NoError(t, cm.UpdateUser(ctx, "alice", &iam_pb.Identity{Name: "alice", Actions: []string{"Read:bench/*"}}))
+			}
 			require.NotEmpty(t, actions())
 
 			store.failing = tc.write

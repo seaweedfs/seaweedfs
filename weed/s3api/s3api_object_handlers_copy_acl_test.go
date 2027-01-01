@@ -245,7 +245,7 @@ func TestCopyObjectDestinationACL(t *testing.T) {
 			}
 			s3a.bucketConfigCache.Set(bucket, bucketConfig)
 			s3a.bucketRegistry = NewBucketRegistry(s3a)
-			s3a.bucketRegistry.LoadBucketMetadata(bucketEntry)
+			s3a.bucketRegistry.setMetadataCache(buildBucketMetadata(s3a.iam, bucketEntry))
 			mode := tt.sourceMode
 			if mode == 0 {
 				mode = defaultFileMode
@@ -520,7 +520,7 @@ func TestCopyObjectACLWithBucketDefaultEncryption(t *testing.T) {
 	s3a.bucketConfigCache.Set(bucket, &BucketConfig{Name: bucket, Owner: writer, Ownership: s3_constants.OwnershipObjectWriter,
 		Encryption: &s3_pb.EncryptionConfiguration{SseAlgorithm: "aws:kms", KmsKeyId: kmsKey.KeyID}})
 	s3a.bucketRegistry = NewBucketRegistry(s3a)
-	s3a.bucketRegistry.LoadBucketMetadata(bucketEntry)
+	s3a.bucketRegistry.setMetadataCache(buildBucketMetadata(s3a.iam, bucketEntry))
 	filer.entries["/buckets/"+bucket+"/source"] = &filer_pb.Entry{Name: "source", Content: []byte("data"),
 		Attributes: &filer_pb.FuseAttributes{FileMode: defaultFileMode, FileSize: 4, Mime: "text/plain"}}
 

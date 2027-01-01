@@ -118,6 +118,7 @@ func TestIsVersionsFolder(t *testing.T) {
 		{"marker with a type of its own", folder("text/plain"), false, false},
 		{"marker with content", withContent, false, false},
 		{"empty prefix object", folder("", s3_constants.SeaweedFSPrefixObject), false, false},
+		{"namespace named like a folder of versions", folder("", s3_constants.ExtS3TablesPrefix+"metadata"), false, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
