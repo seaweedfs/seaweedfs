@@ -257,7 +257,7 @@ func (fsw *FilerStoreWrapper) holdLinkOfName(ctx context.Context, p util.FullPat
 
 // holdReplacedLink is holdLinkOfName for the row that a write of entry, which
 // has no hard link, is about to replace. One that has a link is written with
-// the locks of both files held (lockLinksAt).
+// the locks of both files held (lockWrittenLink).
 func (fsw *FilerStoreWrapper) holdReplacedLink(ctx context.Context, entry, existing *Entry, existingKnown bool) (context.Context, *Entry, bool, func(), error) {
 	if len(entry.HardLinkId) > 0 || entry.IsDirectory() || !fsw.countsLinks || !fsw.sharesLinkLock(ctx) {
 		return ctx, existing, existingKnown, func() {}, nil

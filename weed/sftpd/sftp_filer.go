@@ -158,12 +158,16 @@ func (fs *SftpServer) dispatchCmd(r *sftp.Request) error {
 	case "Rmdir":
 		return fs.removeDir(absPath)
 	case "Setstat":
+		attrs := r.Attributes()
+		if attrs == nil { // shorter than the flags say
+			return fmt.Errorf("setstat %s: %w", r.Filepath, sftp.ErrSSHFxBadMessage)
+		}
 		if w := fs.openUpload(absPath); w != nil {
-			if handled, err := w.setStat(r.AttrFlags(), r.Attributes()); handled {
+			if handled, err := w.setStat(r.AttrFlags(), attrs); handled {
 				return err
 			}
 		}
-		return fs.setFileStat(absPath, r.AttrFlags(), r.Attributes())
+		return fs.setFileStat(absPath, r.AttrFlags(), attrs)
 	default:
 		return fmt.Errorf("%s: %w", r.Method, sftp.ErrSSHFxOpUnsupported)
 	}
@@ -1189,7 +1193,15 @@ func (fs *SftpServer) deleteEntry(p string, recursive bool) error {
 	}
 	dir, name := util.FullPath(p).DirAndName()
 	return fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-		r, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: dir, Name: name, IsDeleteData: true, IsRecursive: recursive, ExpectedExtended: s3_objectlock.ObjectLockState(entry)})
+		r, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: dir, Name: name, IsDeleteData: true, IsRecursive: recursive, ExpectedExtended: s3_objectlock.ObjectLockState(entry), RefuseObjectLocked: true})
+		if status.Code(err) == codes.FailedPrecondition {
+			// protected since it was looked up
+			if entry, lookupErr := fs.getEntry(p); lookupErr == nil {
+				if denied := fs.checkEntryProtected(p, entry); denied != nil {
+					return denied
+				}
+			}
+		}
 		if err != nil {
 			return err
 		}

@@ -43,6 +43,11 @@ func (s3a *S3ApiServer) listRecursiveFromStore(ctx context.Context, client filer
 	}
 	prefix := strings.TrimLeft(req.prefix, "/")
 	marker := strings.TrimLeft(req.marker, "/")
+	// Each place in them where a folder's name can end is looked up below; the walk
+	// does so only in folders that exist.
+	if len(prefix) > s3_constants.MaxS3ObjectKeyLength || len(marker) > s3_constants.MaxS3ObjectKeyLength {
+		return response, false, nil
+	}
 	// the lookups below join prefix and marker into filer paths
 	if strings.Contains(prefix, "//") || req.requestMarker != req.marker ||
 		util.FullPath(prefix).HasDotSegment() || util.FullPath(marker).HasDotSegment() {

@@ -322,7 +322,7 @@ func collectSnapshotFiles(
 			if err != nil {
 				return nil, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
 			}
-			entries, err := iceberg.ReadManifest(mf, bytes.NewReader(manifestData), false)
+			entries, err := s3tables.ReadManifest(mf, manifestData, false, nil, nil)
 			if err != nil {
 				return nil, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
 			}

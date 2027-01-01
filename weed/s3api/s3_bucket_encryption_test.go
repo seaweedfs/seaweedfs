@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -82,6 +83,7 @@ func TestBucketPolicyOpsOnVanishedUpdateEntry(t *testing.T) {
 	})
 
 	t.Run("put encryption", func(t *testing.T) {
+		setSSES3SuperKeyForTest(t, make([]byte, 32))
 		s3a := newPutTestServer(t, startFakeFiler(t, newFiler()))
 		r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/"+bucket, strings.NewReader(testEncryptionBody)), map[string]string{"bucket": bucket})
 		rec := httptest.NewRecorder()
@@ -166,4 +168,38 @@ func TestBucketConfigWritesOnVanishedPatch(t *testing.T) {
 			t.Fatal("empty patch skipped the existence-condition transaction")
 		}
 	})
+}
+
+// A default encryption that the server has no key for would have the bucket refuse every upload.
+func TestPutBucketEncryptionWithoutAKey(t *testing.T) {
+	put := func(s3a *S3ApiServer, bucket, algorithm string) *httptest.ResponseRecorder {
+		body := strings.Replace(testEncryptionBody, "AES256", algorithm, 1)
+		r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/"+bucket+"?encryption", strings.NewReader(body)), map[string]string{"bucket": bucket})
+		rec := httptest.NewRecorder()
+		s3a.PutBucketEncryptionHandler(rec, r)
+		return rec
+	}
+	newServer := func() *S3ApiServer {
+		return newPutTestServer(t, startFakeFiler(t, &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{"/buckets/b": {Name: "b", IsDirectory: true}}}))
+	}
+	kms.SetGlobalKMSProvider(nil)
+	setSSES3SuperKeyForTest(t, nil)
+	for _, algorithm := range []string{EncryptionTypeAES256, EncryptionTypeKMS} {
+		s3a := newServer()
+		rec := put(s3a, "b", algorithm)
+		if rec.Code != http.StatusNotImplemented || !strings.Contains(rec.Body.String(), "not configured on this server") {
+			t.Errorf("%s: %d %s", algorithm, rec.Code, rec.Body)
+		}
+		if _, err := s3a.GetBucketEncryptionConfig("b"); !errors.Is(err, ErrNoEncryptionConfig) {
+			t.Errorf("%s: the configuration is stored: %v", algorithm, err)
+		}
+		if rec := put(s3a, "missing-bucket", algorithm); rec.Code != http.StatusNotFound {
+			t.Errorf("%s of a bucket that is not there: %d %s", algorithm, rec.Code, rec.Body)
+		}
+	}
+
+	setSSES3SuperKeyForTest(t, make([]byte, 32))
+	if rec := put(newServer(), "b", EncryptionTypeAES256); rec.Code != http.StatusOK {
+		t.Errorf("with a key: %d %s", rec.Code, rec.Body)
+	}
 }

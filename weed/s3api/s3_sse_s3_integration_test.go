@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
@@ -385,16 +387,16 @@ func TestBuildMultipartSSES3Reader_PerChunkKeys(t *testing.T) {
 		"1,aaa": cipher1,
 		"2,bbb": cipher2,
 	}
-	fetch := func(c *filer_pb.FileChunk) (io.ReadCloser, error) {
-		fetched[c.GetFileIdString()]++
-		data, ok := chunkData[c.GetFileIdString()]
+	fetch := func(c *filer.ChunkView) (io.ReadCloser, error) {
+		fetched[c.FileId]++
+		data, ok := chunkData[c.FileId]
 		if !ok {
-			return nil, fmt.Errorf("unexpected chunk %s", c.GetFileIdString())
+			return nil, fmt.Errorf("unexpected chunk %s", c.FileId)
 		}
 		return io.NopCloser(bytes.NewReader(data)), nil
 	}
 
-	reader, err := buildMultipartSSES3Reader(shuffled, keyManager, fetch)
+	reader, err := buildMultipartSSES3Reader(context.Background(), shuffled, 0, int64(filer.TotalSize(shuffled)), keyManager, fetch)
 	if err != nil {
 		t.Fatalf("buildMultipartSSES3Reader: %v", err)
 	}
@@ -463,7 +465,7 @@ func TestBuildMultipartSSES3Reader_InvalidIVLength(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fetchCalled := false
-			fetch := func(c *filer_pb.FileChunk) (io.ReadCloser, error) {
+			fetch := func(c *filer.ChunkView) (io.ReadCloser, error) {
 				fetchCalled = true
 				return io.NopCloser(bytes.NewReader([]byte("whatever"))), nil
 			}
@@ -478,7 +480,7 @@ func TestBuildMultipartSSES3Reader_InvalidIVLength(t *testing.T) {
 				},
 			}
 
-			_, err := buildMultipartSSES3Reader(chunks, keyManager, fetch)
+			_, err := buildMultipartSSES3Reader(context.Background(), chunks, 0, int64(filer.TotalSize(chunks)), keyManager, fetch)
 			if err == nil {
 				t.Fatal("expected error for invalid IV length, got nil")
 			}
@@ -529,12 +531,12 @@ func TestBuildMultipartSSES3Reader_RejectsBadChunkBeforeAnyFetch(t *testing.T) {
 	}
 
 	fetched := map[string]int{}
-	fetch := func(c *filer_pb.FileChunk) (io.ReadCloser, error) {
-		fetched[c.GetFileIdString()]++
+	fetch := func(c *filer.ChunkView) (io.ReadCloser, error) {
+		fetched[c.FileId]++
 		return io.NopCloser(bytes.NewReader([]byte("x"))), nil
 	}
 
-	_, err := buildMultipartSSES3Reader(chunks, keyManager, fetch)
+	_, err := buildMultipartSSES3Reader(context.Background(), chunks, 0, int64(filer.TotalSize(chunks)), keyManager, fetch)
 	if err == nil {
 		t.Fatal("expected error from missing chunk metadata, got nil")
 	}

@@ -191,12 +191,6 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		s3a.writeTableLayoutDenied(w, r, dstBucket, dstObject)
 		return
 	}
-	if srcBucket != "" && srcBucket != dstBucket {
-		if err := s3a.validateTableBucketObjectPath(srcBucket, srcObject); err != nil {
-			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
-			return
-		}
-	}
 	if errCode := s3a.checkVersionFileWrite(dstBucket, dstObject, "CopyObjectHandler"); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -273,6 +267,13 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		recheck := s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, srcBucket, srcObject, srcVersionId, string(s3_constants.ACTION_READ), "CopyObjectHandler")
 		if errCode = recheckedErrorCode(errCode, recheck); errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
+			return
+		}
+	}
+	// After the authorization, as the answer tells what kind of bucket the source is.
+	if srcBucket != dstBucket {
+		if err := s3a.validateTableBucketObjectPath(srcBucket, srcObject); err != nil {
+			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
 			return
 		}
 	}
@@ -663,11 +664,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidTag)
 		return
 	}
-	if !replaceTagging {
-		if errCode := s3a.authorizeCopiedTags(dstPolicyReq, dstBucket, dstObject, processedMetadata); errCode != s3err.ErrNone {
-			s3err.WriteErrorResponse(w, r, errCode)
-			return
-		}
+	if dstPolicyReq, errCode = s3a.authorizeCopiedSettings(dstPolicyReq, dstBucket, dstObject, processedMetadata, replaceMeta, replaceTagging); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
 	}
 	if errCode := s3a.applyBucketDefaultStorageClass(r.Header, dstBucket, processedMetadata); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
@@ -878,7 +877,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		if errors.Is(finalizeErr, errLatestVersionChanged) {
 			return s3err.ErrConditionalRequestConflict
 		}
-		writeAttempted = !errors.Is(finalizeErr, errCopyVersionLookup)
+		writeAttempted = !errors.Is(finalizeErr, errCopyVersionLookup) && !errors.Is(finalizeErr, filer_pb.ErrExistingIsDirectory)
 		if finalizeErr != nil {
 			return filerErrorToS3Error(finalizeErr)
 		}
@@ -1263,26 +1262,40 @@ func (s3a *S3ApiServer) authorizeCopySource(r *http.Request, srcBucket, srcObjec
 	return s3a.iam.AuthorizeCopySource(r, identity, srcBucket, srcObject, srcVersionId)
 }
 
-// authorizeCopiedTags checks the tags a copy takes from its source, which the
-// Auth middleware does not know yet, like the tags of an upload.
-func (s3a *S3ApiServer) authorizeCopiedTags(r *http.Request, bucket, object string, metadata map[string][]byte) s3err.ErrorCode {
-	if s3a.iam == nil || !s3a.iam.isEnabled() {
-		return s3err.ErrNone
+// authorizeCopiedSettings decides on a copy again with the tags, the metadata and the
+// storage class that it takes from its source, which the Auth middleware does not know
+// yet. It returns the request that policies see them in.
+func (s3a *S3ApiServer) authorizeCopiedSettings(r *http.Request, bucket, object string, metadata map[string][]byte, replaceMeta, replaceTagging bool) (*http.Request, s3err.ErrorCode) {
+	storageClass, errCode := s3a.objectStorageClass(r.Header, bucket)
+	if errCode != s3err.ErrNone {
+		return r, errCode
 	}
-	tags := make(map[string]string)
+	tags, copied := map[string]string{}, http.Header{}
 	for k, v := range metadata {
 		if key, ok := strings.CutPrefix(k, S3TAG_PREFIX); ok {
-			tags[key] = string(v)
+			if !replaceTagging {
+				tags[key] = string(v)
+			}
+		} else if strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix) && !replaceMeta || k == s3_constants.AmzStorageClass && storageClass == "" {
+			copied[k] = []string{string(v)}
 		}
 	}
-	if len(tags) == 0 {
-		return s3err.ErrNone
+	if len(tags) == 0 && len(copied) == 0 {
+		return r, s3err.ErrNone
+	}
+	ctx := policy_engine.WithCopiedHeaders(r.Context(), copied)
+	if len(tags) > 0 {
+		ctx = policy_engine.WithRequestObjectTags(ctx, tags)
+	}
+	r = r.WithContext(ctx)
+	if s3a.iam == nil || !s3a.iam.isEnabled() {
+		return r, s3err.ErrNone
 	}
 	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
 	if identity == nil {
-		return s3err.ErrAccessDenied
+		return r, s3err.ErrAccessDenied
 	}
-	return s3a.iam.authorizeUploadTags(r.WithContext(policy_engine.WithRequestObjectTags(r.Context(), tags)), identity, bucket, object)
+	return r, s3a.iam.authorizeRequest(r, identity, s3_constants.ACTION_WRITE)
 }
 
 func (s3a *S3ApiServer) canUseMetadataOnlySelfCopy(entry *filer_pb.Entry, r *http.Request, bucket, object string) bool {
@@ -1360,12 +1373,6 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
 		return
 	}
-	if srcBucket != "" && srcBucket != dstBucket {
-		if err := s3a.validateTableBucketObjectPath(srcBucket, srcObject); err != nil {
-			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
-			return
-		}
-	}
 
 	// Validate the copy source as CopyObject does.
 	if err := validateCopySource(rawCopySource, srcBucket, srcObject, srcVersionId); err != nil {
@@ -1380,6 +1387,13 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		recheck := s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, srcBucket, srcObject, srcVersionId, string(s3_constants.ACTION_READ), "CopyObjectPartHandler")
 		if errCode = recheckedErrorCode(errCode, recheck); errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
+			return
+		}
+	}
+	// After the authorization, as the answer tells what kind of bucket the source is.
+	if srcBucket != dstBucket {
+		if err := s3a.validateTableBucketObjectPath(srcBucket, srcObject); err != nil {
+			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
 			return
 		}
 	}
@@ -1525,7 +1539,7 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return
 	}
-	if errCode := checkPartCustomerKey(r, uploadEntry); errCode != s3err.ErrNone {
+	if errCode := checkPartEncryption(r, uploadEntry); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
@@ -2874,28 +2888,9 @@ func (s3a *S3ApiServer) copyMultipartSSECChunk(chunk *filer_pb.FileChunk, copySo
 			return nil, nil, fmt.Errorf("failed to decode chunk IV: %w", err)
 		}
 
-		// Calculate the correct IV for this chunk using within-part offset
-		var chunkIV []byte
-		var ivSkip int
-		if ssecMetadata.PartOffset > 0 {
-			chunkIV, ivSkip = calculateIVWithOffset(chunkBaseIV, ssecMetadata.PartOffset)
-		} else {
-			chunkIV = chunkBaseIV
-			ivSkip = 0
-		}
-
-		// Decrypt the chunk data
-		decryptedReader, decErr := CreateSSECDecryptedReader(bytes.NewReader(encryptedData), copySourceKey, chunkIV)
+		decryptedReader, decErr := CreateSSECDecryptedReaderWithOffset(bytes.NewReader(encryptedData), copySourceKey, chunkBaseIV, uint64(ssecMetadata.PartOffset))
 		if decErr != nil {
 			return nil, nil, fmt.Errorf("create decrypted reader: %w", decErr)
-		}
-
-		// CRITICAL: Skip intra-block bytes from CTR decryption (non-block-aligned offset handling)
-		if ivSkip > 0 {
-			_, skipErr := io.CopyN(io.Discard, decryptedReader, int64(ivSkip))
-			if skipErr != nil {
-				return nil, nil, fmt.Errorf("failed to skip intra-block bytes (%d): %w", ivSkip, skipErr)
-			}
 		}
 
 		decryptedData, readErr := io.ReadAll(decryptedReader)
@@ -3185,27 +3180,9 @@ func (s3a *S3ApiServer) copyCrossEncryptionChunk(chunk *filer_pb.FileChunk, sour
 			return nil, fmt.Errorf("failed to decode chunk IV: %w", err)
 		}
 
-		// Calculate the correct IV for this chunk using within-part offset
-		var chunkIV []byte
-		var ivSkip int
-		if ssecMetadata.PartOffset > 0 {
-			chunkIV, ivSkip = calculateIVWithOffset(chunkBaseIV, ssecMetadata.PartOffset)
-		} else {
-			chunkIV = chunkBaseIV
-			ivSkip = 0
-		}
-
-		decryptedReader, decErr := CreateSSECDecryptedReader(bytes.NewReader(encryptedData), sourceSSECKey, chunkIV)
+		decryptedReader, decErr := CreateSSECDecryptedReaderWithOffset(bytes.NewReader(encryptedData), sourceSSECKey, chunkBaseIV, uint64(ssecMetadata.PartOffset))
 		if decErr != nil {
 			return nil, fmt.Errorf("create SSE-C decrypted reader: %w", decErr)
-		}
-
-		// CRITICAL: Skip intra-block bytes from CTR decryption (non-block-aligned offset handling)
-		if ivSkip > 0 {
-			_, skipErr := io.CopyN(io.Discard, decryptedReader, int64(ivSkip))
-			if skipErr != nil {
-				return nil, fmt.Errorf("failed to skip intra-block bytes (%d): %w", ivSkip, skipErr)
-			}
 		}
 
 		decryptedData, readErr := io.ReadAll(decryptedReader)
@@ -3454,23 +3431,26 @@ func (s3a *S3ApiServer) copyChunksWithSSEC(entry *filer_pb.Entry, r *http.Reques
 // copyChunksWithReencryption handles the slow path: decrypt source and re-encrypt for destination
 // Returns the destination chunks and the IV used for encryption (if any)
 func (s3a *S3ApiServer) copyChunksWithReencryption(ctx context.Context, entry *filer_pb.Entry, copySourceKey *SSECustomerKey, destKey *SSECustomerKey, dstPath string) ([]*filer_pb.FileChunk, []byte, error) {
-	// Generate a single IV for the destination object (if destination is encrypted)
-	var destIV []byte
+	chunks := entry.GetChunks()
+	// Chunks can overlap, so each gets an IV of its own. The object records the
+	// first one, with which a single chunk is read.
+	destIVs := make([][]byte, max(len(chunks), 1))
 	if destKey != nil {
-		destIV = make([]byte, s3_constants.AESBlockSize)
-		if _, err := io.ReadFull(rand.Reader, destIV); err != nil {
-			return nil, nil, fmt.Errorf("failed to generate destination IV: %w", err)
+		for i := range destIVs {
+			destIVs[i] = make([]byte, s3_constants.AESBlockSize)
+			if _, err := io.ReadFull(rand.Reader, destIVs[i]); err != nil {
+				return nil, nil, fmt.Errorf("failed to generate destination IV: %w", err)
+			}
 		}
 	}
 
-	chunks := entry.GetChunks()
 	dstChunks, err := s3a.copyChunksConcurrently(ctx, len(chunks), func(i int) (*filer_pb.FileChunk, error) {
-		return s3a.copyChunkWithReencryption(chunks[i], copySourceKey, destKey, dstPath, entry.Extended, destIV)
+		return s3a.copyChunkWithReencryption(chunks[i], copySourceKey, destKey, dstPath, entry.Extended, destIVs[i])
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	return dstChunks, destIV, nil
+	return dstChunks, destIVs[0], nil
 }
 
 // copyChunkWithReencryption copies a single chunk with decrypt/re-encrypt
@@ -3523,8 +3503,7 @@ func (s3a *S3ApiServer) copyChunkWithReencryption(chunk *filer_pb.FileChunk, cop
 
 	// Re-encrypt if destination should be encrypted
 	if destKey != nil {
-		// Use the provided destination IV with counter offset based on chunk position
-		// This ensures all chunks of the same object use the same IV with different counters
+		// The counter starts at the chunk's position, as the read of a single chunk expects.
 		encryptedReader, encErr := CreateSSECEncryptedReaderWithOffset(bytes.NewReader(finalData), destKey, destIV, uint64(chunk.Offset))
 		if encErr != nil {
 			return nil, fmt.Errorf("create encrypted reader: %w", encErr)

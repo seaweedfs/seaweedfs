@@ -468,7 +468,7 @@ async function deleteBucket() {
     }
 
     try {
-        const response = await fetch(basePath(`/api/s3/buckets/${bucketToDelete}`), {
+        const response = await fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucketToDelete)}`), {
             method: 'DELETE'
         });
 
@@ -790,7 +790,7 @@ function confirmDeleteCollection(button) {
 // Delete collection
 async function deleteCollection(collectionName) {
     try {
-        const response = await fetch(basePath(`/api/collections/${collectionName}`), {
+        const response = await fetch(basePath(`/api/collections/${encodeURIComponent(collectionName)}`), {
             method: 'DELETE',
             headers: {
                 'Content-Type': 'application/json',
@@ -1662,7 +1662,7 @@ async function handleUpdateQuota(event) {
 
     const form = event.target;
     const formData = new FormData(form);
-    const bucketName = document.getElementById('quotaBucketName').value;
+    const bucketName = form.dataset.bucketName;
 
     const quotaData = {
         quota_enabled: formData.get('quota_enabled') === 'on',
@@ -1671,7 +1671,7 @@ async function handleUpdateQuota(event) {
     };
 
     try {
-        const response = await fetch(basePath(`/api/s3/buckets/${bucketName}/quota`), {
+        const response = await fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucketName)}/quota`), {
             method: 'PUT',
             headers: {
                 'Content-Type': 'application/json',
