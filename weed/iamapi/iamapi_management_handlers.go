@@ -408,8 +408,8 @@ func (iama *IamApiServer) dropPoliciesOfRenamedUser(oldName, newName string, own
 	unused := oldName
 	if err != nil {
 		switch {
-		case iama.isUserMissing(newName):
-			unused = newName
+		case err.Code == iam.ErrCodeEntityAlreadyExistsException || iama.isUserMissing(newName):
+			unused = newName // it was free, or is somebody else's
 		case !iama.isUserMissing(oldName):
 			return err
 		}
