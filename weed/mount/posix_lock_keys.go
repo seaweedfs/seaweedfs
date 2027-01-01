@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -22,16 +23,6 @@ func (holder lockHolder) everyLock(sid uint64) posixlock.Range {
 	return posixlock.Range{End: math.MaxUint64, Type: posixlock.Unlock, Sid: sid, Owner: holder.owner, IsFlock: holder.flock}
 }
 
-// of returns the locks among locks, all of one key, that holder has.
-func (holder lockHolder) of(locks []posixlock.Range) (own []posixlock.Range) {
-	for _, lk := range locks {
-		if lk.Owner == holder.owner && lk.IsFlock == holder.flock {
-			own = append(own, lk)
-		}
-	}
-	return own
-}
-
 // heldLockKeys has the keys that the filers know each holder's locks by. The file
 // may be renamed or removed while it is locked, so its key at the time of the
 // unlock says nothing. A key without a lock costs a call that unlocks nothing; a
@@ -41,19 +32,26 @@ type heldLockKeys struct {
 	m  map[lockHolder]heldKeys
 }
 
-// heldKeys are the keys of one holder, and the handle of the open file that it
-// asked for its last lock through, or 0 if that is not known.
+// heldKeys are the keys of one holder with its locks there, and the handle of the
+// open file that it asked for its last lock through, or 0 if that is not known. A
+// key has no locks when a call for one failed, which the filer may have granted.
 type heldKeys struct {
-	keys []string
+	keys map[string]*posixlock.Set
 	fh   uint64
 }
 
-func (h *heldLockKeys) add(holder lockHolder, key string, fh uint64) {
+func (h *heldLockKeys) add(holder lockHolder, key string, fh uint64, granted ...posixlock.Range) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	held := h.m[holder]
-	if !slices.Contains(held.keys, key) {
-		held.keys = append(held.keys, key)
+	if held.keys == nil {
+		held.keys = make(map[string]*posixlock.Set)
+	}
+	if held.keys[key] == nil {
+		held.keys[key] = &posixlock.Set{}
+	}
+	for _, lk := range granted {
+		held.keys[key].Grant(lk)
 	}
 	if fh != 0 {
 		held.fh = fh
@@ -67,7 +65,17 @@ func (h *heldLockKeys) add(holder lockHolder, key string, fh uint64) {
 func (h *heldLockKeys) of(holder lockHolder) []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return slices.Clone(h.m[holder].keys)
+	return slices.Sorted(maps.Keys(h.m[holder].keys))
+}
+
+// locks returns the locks that holder has on key.
+func (h *heldLockKeys) locks(holder lockHolder, key string) []posixlock.Range {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if set := h.m[holder].keys[key]; set != nil {
+		return slices.Clone(set.Locks())
+	}
+	return nil
 }
 
 // isOf reports whether the locks of holder may be those of the open file fh, or
@@ -80,31 +88,63 @@ func (h *heldLockKeys) isOf(holder lockHolder, fh uint64) bool {
 	return fh == 0 || last == 0 || last == fh
 }
 
-// ofAnotherFile reports whether holder's number has locks on key through another
-// file: one that was removed and the next of that name have the same key, and the
-// filer knows the number only. The last of them to be closed gives the locks up.
-// A claim without an open file may be from a handover, and nobody's.
-func (h *heldLockKeys) ofAnotherFile(holder lockHolder, key string) bool {
+// release takes what lk names from holder's locks on key, and returns what the filer
+// has to give up. That leaves out the locks that the same number has on key through
+// another file: one that was removed and the next of that name have the same key,
+// and the filer knows the number only. A claim without an open file may be from a
+// handover, and nobody's.
+func (h *heldLockKeys) release(holder lockHolder, key string, lk posixlock.Range) []posixlock.Range {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for other, held := range h.m {
-		if other.inode != holder.inode && other.owner == holder.owner && other.flock == holder.flock && held.fh != 0 && slices.Contains(held.keys, key) {
-			return true
-		}
+	if set := h.m[holder].keys[key]; set != nil {
+		set.Release(lk)
 	}
-	return false
+	return h.unclaimed(holder, key, lk)
 }
 
-func (h *heldLockKeys) drop(holder lockHolder, key string) {
+// unclaimed is the part of lk that neither holder nor another file's has locked.
+func (h *heldLockKeys) unclaimed(holder lockHolder, key string, lk posixlock.Range) (free []posixlock.Range) {
+	var rest posixlock.Set
+	rest.Grant(lk)
+	for other, held := range h.m {
+		set := held.keys[key]
+		if set == nil || other.owner != holder.owner || other.flock != holder.flock || other != holder && held.fh == 0 {
+			continue
+		}
+		for _, claimed := range set.Locks() {
+			rest.Release(claimed)
+		}
+	}
+	return slices.Clone(rest.Locks())
+}
+
+// leftover is what the filer may still have on key for holder's number, though
+// nobody has it locked.
+func (h *heldLockKeys) leftover(holder lockHolder, key string, sid uint64) []posixlock.Range {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.unclaimed(holder, key, holder.everyLock(sid))
+}
+
+// dropEmpty forgets key for holder if it has no locks there.
+func (h *heldLockKeys) dropEmpty(holder lockHolder, key string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	held := h.m[holder]
-	held.keys = slices.DeleteFunc(slices.Clone(held.keys), func(k string) bool { return k == key })
-	if len(held.keys) > 0 {
-		h.m[holder] = held
-	} else {
+	if set := held.keys[key]; set == nil || !set.Empty() {
+		return
+	}
+	delete(held.keys, key)
+	if len(held.keys) == 0 {
 		delete(h.m, holder)
 	}
+}
+
+// openFile is the handle that holder asked for its last lock through, or 0.
+func (h *heldLockKeys) openFile(holder lockHolder) uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.m[holder].fh
 }
 
 func (h *heldLockKeys) dropAll(holder lockHolder) {
@@ -126,7 +166,7 @@ func (h *heldLockKeys) at(path util.FullPath) (keys []keyOfHolder) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for holder, held := range h.m {
-		for _, key := range held.keys {
+		for key := range held.keys {
 			if path == "" || key == name || strings.HasPrefix(key, name) && key[len(name)] == '/' {
 				keys = append(keys, keyOfHolder{holder, key})
 			}

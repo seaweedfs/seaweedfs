@@ -239,6 +239,8 @@ type WFS struct {
 	posixOwn          *posixlock.Manager          // mirror of locks this mount holds, re-asserted via keepalive
 	posixHolderTurns  *util.LockTable[lockHolder] // see holderTurn
 	posixKeyTurns     *util.LockTable[string]     // see keyTurn
+	posixUnsettled    sync.Map                    // keyOfHolder of each unlock that a filer did not hear of
+	posixRound        atomic.Int64                // names the latest round of renewals
 	posixLostKeys     sync.Map                    // keys whose lock loss was already reported, see notePosixLockLoss
 	// routedLockWaiters counts SetLkw calls polling the filer for a routed lock.
 	routedLockWaiters atomic.Int64

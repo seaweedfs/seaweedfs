@@ -106,12 +106,19 @@ func TestHeldLockKeys(t *testing.T) {
 			t.Errorf("%+v: the lock may go with that file: %v", lock, got)
 		}
 	}
-	keys.drop(fcntl, "s3.fuse.lock:/e")
-	keys.drop(fcntl, "s3.fuse.lock:/unknown")
+	keys.dropEmpty(fcntl, "s3.fuse.lock:/e")
+	keys.dropEmpty(fcntl, "s3.fuse.lock:/unknown")
 	if got := keys.of(fcntl); !slices.Equal(got, []string{"s3.fuse.lock:/d/f"}) {
 		t.Fatalf("keys %v after one was given up", got)
 	}
-	keys.drop(fcntl, "s3.fuse.lock:/d/f")
+	lk := posixlock.Range{Start: 5, End: 9, Type: posixlock.Write, Owner: 2}
+	keys.add(fcntl, "s3.fuse.lock:/d/f", 0, lk)
+	keys.dropEmpty(fcntl, "s3.fuse.lock:/d/f")
+	if got := keys.locks(fcntl, "s3.fuse.lock:/d/f"); !slices.Equal(got, []posixlock.Range{lk}) {
+		t.Fatalf("locks %v", got)
+	}
+	keys.release(fcntl, "s3.fuse.lock:/d/f", fcntl.everyLock(0))
+	keys.dropEmpty(fcntl, "s3.fuse.lock:/d/f")
 	keys.dropAll(flock)
 	if len(keys.m) != 0 {
 		t.Fatalf("%v is kept of holders without a lock", keys.m)

@@ -136,6 +136,7 @@ func (wfs *WFS) callPosixLock(ctx context.Context, key string, op filer_pb.Posix
 			Lock:   posixRangesToPb(lk)[0],
 			Locks:  posixRangesToPb(held...),
 			Leased: true,
+			Round:  wfs.posixRound.Load(),
 		})
 		return e
 	})
@@ -187,8 +188,8 @@ func (wfs *WFS) routedLock(cancel <-chan struct{}, in *fuse.LkIn, wait bool) fus
 	lk := wfs.posixRangeFromLkIn(in)
 	holder := lockHolder{inode: in.NodeId, owner: lk.Owner, flock: lk.IsFlock}
 	if lk.Type == posixlock.Unlock {
-		// If the filer does not hear of it, the lease on the lock ends. That is no
-		// error for the program, which is through with the lock.
+		// If the filer does not hear of it, it is told again. That is no error for the
+		// program, which is through with the lock.
 		wfs.routedUnlock(holder, lk, 0)
 		return fuse.OK
 	}
@@ -242,9 +243,10 @@ func (wfs *WFS) holderTurn(holder lockHolder) (done func()) {
 	return func() { wfs.posixHolderTurns.ReleaseLock(holder, turn) }
 }
 
-// keyTurn does the same for key: calls that lock or unlock share it, and a renewal
+// keyTurn does the same for key: calls that lock share it, and a renewal
 // has it alone. A list of locks from before a call that reached the filer after it
-// would undo the call.
+// would undo the call. An unlock has it alone as well: no lock may be under way for
+// another file with the same key and owner number.
 func (wfs *WFS) keyTurn(key string, how util.LockType) (done func()) {
 	turn := wfs.posixKeyTurns.AcquireLock("posix lock", key, how)
 	return func() { wfs.posixKeyTurns.ReleaseLock(key, turn) }
@@ -265,8 +267,8 @@ func (wfs *WFS) lockKey(ctx context.Context, key string, holder lockHolder, lk p
 	resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, lk)
 	if resp.GetGranted() {
 		wfs.posixOwn.Track(key, lk)
-	}
-	if err != nil || resp.GetGranted() {
+		wfs.posixKeys.add(holder, key, fh, lk)
+	} else if err != nil {
 		wfs.posixKeys.add(holder, key, fh)
 	}
 	return resp, err
@@ -274,8 +276,8 @@ func (wfs *WFS) lockKey(ctx context.Context, key string, holder lockHolder, lk p
 
 // routedUnlock gives up what lk names of holder's locks, and reports whether the
 // filers know. A key whose filer does not stays with holder, for the next unlock or
-// close. When the open file fh is closed, only its own locks go, and nothing tries
-// again: the leases end. fh is 0 for an unlock and the close of a descriptor.
+// close, and settlePosixUnlocks tries again. When the open file fh is closed, only
+// its own locks go. fh is 0 for an unlock and the close of a descriptor.
 func (wfs *WFS) routedUnlock(holder lockHolder, lk posixlock.Range, fh uint64) (known bool) {
 	defer wfs.holderTurn(holder)()
 	if !wfs.posixKeys.isOf(holder, fh) {
@@ -294,26 +296,44 @@ func (wfs *WFS) routedUnlock(holder lockHolder, lk posixlock.Range, fh uint64) (
 
 // unlockKey is routedUnlock for one key. The caller has the holder's turn.
 func (wfs *WFS) unlockKey(ctx context.Context, key string, holder lockHolder, lk posixlock.Range) bool {
-	if lk == holder.everyLock(wfs.posixSid) {
-		// No lock may be under way for a file that came after this one.
-		defer wfs.keyTurn(key, util.ExclusiveLock)()
-		if wfs.posixKeys.ofAnotherFile(holder, key) {
-			wfs.posixKeys.drop(holder, key)
-			return true
-		}
-	} else {
-		defer wfs.keyTurn(key, util.SharedLock)()
-	}
+	defer wfs.keyTurn(key, util.ExclusiveLock)()
 	// The renewals do not name it any more, whether or not the filer hears of this.
-	wfs.posixOwn.Unlock(key, lk)
-	if _, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_UNLOCK, lk); err != nil {
-		glog.Warningf("unlock %s: %v", key, err)
+	if !wfs.giveUp(ctx, key, wfs.posixKeys.release(holder, key, lk)) {
+		wfs.posixUnsettled.Store(keyOfHolder{holder, key}, struct{}{})
 		return false
 	}
-	if len(holder.of(wfs.posixOwn.Held(key))) == 0 {
-		wfs.posixKeys.drop(holder, key)
-	}
+	wfs.posixKeys.dropEmpty(holder, key)
 	return true
+}
+
+// giveUp unlocks ranges on key, and reports whether the filer knows. The caller has
+// key's turn alone.
+func (wfs *WFS) giveUp(ctx context.Context, key string, ranges []posixlock.Range) (known bool) {
+	known = true
+	for _, lk := range ranges {
+		wfs.posixOwn.Unlock(key, lk)
+		if _, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_UNLOCK, lk); err != nil {
+			glog.Warningf("unlock %s: %v", key, err)
+			known = false
+		}
+	}
+	return known
+}
+
+// settlePosixUnlocks tells the filers of the unlocks again that they did not hear of.
+// Where one lease is for several keys, as for a scoped mount or at an older filer,
+// that of such a lock does not end by itself.
+func (wfs *WFS) settlePosixUnlocks() {
+	wfs.posixUnsettled.Range(func(left, _ any) bool {
+		held := left.(keyOfHolder)
+		defer wfs.holderTurn(held.lockHolder)()
+		defer wfs.keyTurn(held.key, util.ExclusiveLock)()
+		if wfs.giveUp(context.Background(), held.key, wfs.posixKeys.leftover(held.lockHolder, held.key, wfs.posixSid)) {
+			wfs.posixUnsettled.Delete(left)
+			wfs.posixKeys.dropEmpty(held.lockHolder, held.key)
+		}
+		return true
+	})
 }
 
 // followFile moves the locks of holder to the key that its file goes by now, and
@@ -328,13 +348,20 @@ func (wfs *WFS) followFile(ctx context.Context, holder lockHolder) string {
 	return key
 }
 
-// moveLocks is followFile for one key. Locks stay where they are, until the next
-// time, while another holder has one in the way at the new key.
+// moveLocks is followFile for one key. A lock stays where it is, until the next
+// time, while another holder has one in the way at the new key. One that moved is
+// gone from the old key at once: the program may change it under the new one before
+// the others follow.
 func (wfs *WFS) moveLocks(ctx context.Context, holder lockHolder, from, to string) {
-	for _, lk := range holder.of(wfs.posixOwn.Held(from)) {
+	locks := wfs.posixKeys.locks(holder, from)
+	for n, lk := range locks {
 		if resp, err := wfs.lockKey(ctx, to, holder, lk, 0); !resp.GetGranted() {
 			glog.V(1).Infof("the lock on %s does not follow the file to %s yet: %v", from, to, err)
 			return
+		}
+		if n < len(locks)-1 {
+			lk.Type = posixlock.Unlock
+			wfs.unlockKey(ctx, from, holder, lk)
 		}
 	}
 	wfs.unlockKey(ctx, from, holder, holder.everyLock(wfs.posixSid))
@@ -453,16 +480,27 @@ const posixKeepaliveConcurrency = 32
 // ring change or owner restart. A dead mount stops re-asserting and the owners'
 // sweepers reclaim its locks after the TTL.
 func (wfs *WFS) loopRenewPosixLeases() {
+	go wfs.loopSettlePosixLocks()
+	ticker := time.NewTicker(posixKeepaliveInterval)
+	defer ticker.Stop()
+	for range ticker.C {
+		wfs.renewPosixLeases()
+	}
+}
+
+// loopSettlePosixLocks does what the renewals do not wait for.
+func (wfs *WFS) loopSettlePosixLocks() {
 	ticker := time.NewTicker(posixKeepaliveInterval)
 	defer ticker.Stop()
 	for range ticker.C {
 		// Other mounts may have renamed files.
 		wfs.followLockedFiles("")
-		wfs.renewPosixLeases()
+		wfs.settlePosixUnlocks()
 	}
 }
 
 func (wfs *WFS) renewPosixLeases() {
+	wfs.posixRound.Store(time.Now().UnixNano())
 	held := wfs.posixOwn.Snapshot()
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, posixKeepaliveConcurrency)

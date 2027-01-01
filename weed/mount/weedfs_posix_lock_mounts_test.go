@@ -285,12 +285,17 @@ func TestLocksWaitForANameThatIsLocked(t *testing.T) {
 		wantStatus(t, "rename", a.Rename(nil, &fuse.RenameIn{InHeader: rootCaller(), Newdir: 1}, "tmp", "new"), fuse.OK)
 	}
 	move()
-	if held := fake.locks.Held(posixLockKeyPrefix + "/tmp"); len(held) != 2 {
-		t.Fatalf("%v is left of the locks that could not follow", held)
+	if held := fake.locks.Held(posixLockKeyPrefix + "/tmp"); len(held) != 1 || held[0].Start != 20 {
+		t.Fatalf("%v is left where the file was, want the lock that could not follow", held)
 	}
+	// What the program does to the lock that did is not undone when the other follows.
+	wantStatus(t, "change the lock that followed", a.lockf(f_RDLCK, 7, 0, 9), fuse.OK)
 	fake.locks.Unlock(posixLockKeyPrefix+"/new", posixlock.Range{End: math.MaxUint64, Sid: 99, Owner: 1})
 	a.followLockedFiles("")
 	wantLocksOn(t, "once the name was free", fake, a, "/new")
+	if held := fake.locks.Held(posixLockKeyPrefix + "/new"); len(held) != 2 || held[0].Type != posixlock.Read {
+		t.Fatalf("%v is locked, want the first lock as it was changed", held)
+	}
 
 	// Given up while they are under both names.
 	fake, a, _ = openLockTestFile(t)
@@ -432,6 +437,10 @@ func TestUnlockThatFailsIsTriedAgain(t *testing.T) {
 	if asked := fake.asked(); len(asked) != 0 {
 		t.Errorf("%v renews a lock that was given up", asked)
 	}
+	a.settlePosixUnlocks()
+	if asked := fake.asked(); !slices.Equal(asked, []string{"UNLOCK /tmp"}) {
+		t.Errorf("%v, want the unlock again", asked)
+	}
 	fail := fake.before
 	fake.set(func() { fake.before = nil })
 	a.close(7)
@@ -443,6 +452,21 @@ func TestUnlockThatFailsIsTriedAgain(t *testing.T) {
 	b.close(8)
 	if keys := b.posixKeys.at(""); len(keys) != 0 {
 		t.Errorf("%v is kept of a closed file", keys)
+	}
+
+	// The next file that is opened has the number, and a lock of its own.
+	wantStatus(t, "lock of the next file", b.lockf(f_WRLCK, 8, 20, 29), fuse.OK)
+	b.settlePosixUnlocks()
+	fake.set(func() { fake.before = nil })
+	b.settlePosixUnlocks()
+	held := fake.locks.Held(posixLockKeyPrefix + "/tmp")
+	if len(held) != 1 || held[0].IsFlock || held[0].Start != 20 {
+		t.Errorf("%v is locked, want only the lock of the next file", held)
+	}
+	fake.asked()
+	b.settlePosixUnlocks()
+	if asked := fake.asked(); len(asked) != 0 {
+		t.Errorf("%v after the filer knew", asked)
 	}
 }
 
@@ -597,7 +621,41 @@ func TestLateCloseLeavesTheLockOnTheNextFileOfThatName(t *testing.T) {
 	}
 }
 
-// A handover tells a key's locks but not which of the files of that name has them.
+// A process has one number for all its files. An unlock through the removed one leaves
+// what it has locked in the next one of that name, and the other way round.
+func TestUnlockLeavesTheLockOnTheOtherFileOfThatName(t *testing.T) {
+	for _, removedFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("the removed file first %v", removedFirst), func(t *testing.T) {
+			fake, a, b := openLockTestFile(t)
+			wantStatus(t, "lock", a.lockf(f_WRLCK, 7, 0, 9), fuse.OK)
+			peerUnlink(t, a.WFS, fake.hardLinkFiler, "tmp")
+			next := a
+			inode := a.inodeToPath.Lookup("/tmp", 2, false, false, a.fh.inode+1, true)
+			next.fh, _, _, _ = a.fhMap.AcquireFileHandle(a.WFS, inode, &filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600}}, 0, 0)
+			next.fh.RememberPath("/tmp")
+			wantStatus(t, "lock on the next file", next.lockf(f_WRLCK, 7, 5, 14), fuse.OK)
+
+			first, second, left := a, next, posixlock.Range{Start: 5, End: 14}
+			if !removedFirst {
+				first, second, left = next, a, posixlock.Range{Start: 0, End: 9}
+			}
+			wantStatus(t, "unlock", first.lockf(f_UNLCK, 7, 0, 19), fuse.OK)
+			held := fake.locks.Held(posixLockKeyPrefix + "/tmp")
+			if len(held) != 1 || held[0].Start != left.Start || held[0].End != left.End {
+				t.Fatalf("%v is locked, want %d to %d", held, left.Start, left.End)
+			}
+			a.renewPosixLeases()
+			wantStatus(t, "another mount's lock", b.lockf(f_WRLCK, 8, left.Start, left.End), fuse.EAGAIN)
+			wantStatus(t, "unlock the other", second.lockf(f_UNLCK, 7, 0, 19), fuse.OK)
+			wantLocksOn(t, "after both", fake, a)
+			if keys := a.posixKeys.at(""); len(keys) != 0 {
+				t.Errorf("%v is kept of unlocked files", keys)
+			}
+		})
+	}
+}
+
+// A handover from an earlier release tells a key's locks but not which of the files of that name has them.
 // Nobody closes the others with that number, so they do not keep a lock.
 func TestCloseAfterAHandoverGivesTheLockUp(t *testing.T) {
 	fake, a, _ := openLockTestFile(t)
