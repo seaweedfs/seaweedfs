@@ -1731,7 +1731,9 @@ func TestBytesThatCannotBeCompared(t *testing.T) {
 		s.put(t, start, file[:15000], 0, false)
 		p.mustFsync()
 		p.writes(file[5000:10000])
+		s.mu.Lock()
 		blobs := maps.Clone(s.blobs)
+		s.mu.Unlock()
 		s.loses(t)
 		if err := p.handle().dirtyPages.FlushData(); err != nil {
 			t.Fatal(err)
@@ -1756,7 +1758,9 @@ func TestBytesThatCannotBeCompared(t *testing.T) {
 		p.mustFsync()
 		p.writes(file[5000:10000])
 		s.put(t, start+5000, file[10000:15000], 0, false)
+		s.mu.Lock()
 		blobs := maps.Clone(s.blobs)
+		s.mu.Unlock()
 		s.loses(t)
 		if code := p.fsync(); code != fuse.EIO {
 			t.Errorf("fsync with others' bytes unreadable = %v, want EIO", code)
