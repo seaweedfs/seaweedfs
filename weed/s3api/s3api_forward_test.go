@@ -422,3 +422,14 @@ func TestForwardOverTLS(t *testing.T) {
 	require.NoError(t, s3a.forwarder.verifyGateway(state, roots, "127.0.0.1"))
 	require.Error(t, s3a.forwarder.verifyGateway(state, roots, "10.0.0.1"), "a certificate of another host")
 }
+
+func TestForwardNeedsTLSIfServersUseIt(t *testing.T) {
+	m := &forwardingMaster{buckets: map[string]string{"photos": "east"}, gateways: map[string][]string{}}
+	_, east := gatewayOf(m, "east", "", []string{"photos"}, says("east"))
+	m.gateways["east"] = []string{serve(t, east)}
+	s3a, west := gatewayOf(m, "west", "", nil, says("west"))
+	s3a.forwarder.httpsOnly = true
+	w := httptest.NewRecorder()
+	west.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://s3/photos/a", nil))
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+}

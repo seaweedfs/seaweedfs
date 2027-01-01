@@ -103,6 +103,7 @@ type requestForwarder struct {
 	s3a       *S3ApiServer
 	transport *http.Transport
 	ownCert   atomic.Pointer[tls.Config]
+	httpsOnly bool // [https.client] is enabled
 
 	owners *lru.Cache[string, bucketOwner]
 
@@ -130,6 +131,9 @@ func newRequestForwarder(s3a *S3ApiServer) *requestForwarder {
 	owners, _ := lru.New[string, bucketOwner](100_000)
 	f := &requestForwarder{s3a: s3a, owners: owners, gateways: make(map[string]gatewayList), failed: make(map[string]time.Time)}
 	f.ask = f.askMaster
+	if client := util_http.GetGlobalHttpClient(); client != nil {
+		f.httpsOnly = client.GetHttpScheme() == "https"
+	}
 	f.transport = &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			ctx, cancel := context.WithTimeout(ctx, gatewayDialTimeout)
@@ -373,6 +377,10 @@ func (f *requestForwarder) gatewaysOf(ctx context.Context, filerGroup, bucket st
 		if err == nil {
 			list = gatewayList{at: time.Now()}
 			for _, node := range nodes {
+				if f.httpsOnly && !node.S3Tls {
+					glog.V(1).Infof("[https.client] is enabled: nothing is forwarded to gateway %s, which has no TLS", node.Address)
+					continue
+				}
 				if node.S3Port == 0 {
 					continue // of an earlier version
 				}
