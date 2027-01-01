@@ -1089,6 +1089,45 @@ func tableConditionKey(key string) bool {
 	return false
 }
 
+// IAMConditions returns the values of the condition keys that an IAM policy can have on the
+// resource and on the tags in the request. The tags of the bucket are under the key of the
+// service, s3tables or s3vectors, and its other keys are for s3tables only.
+func (ctx *PolicyContext) IAMConditions(service string) map[string][]string {
+	conditions := make(map[string][]string)
+	if ctx == nil {
+		return conditions
+	}
+	for key, value := range ctx.ResourceTags {
+		conditions["aws:ResourceTag/"+key] = []string{value}
+	}
+	bucketTagKey := "s3vectors:VectorBucketTag/"
+	if service == "s3tables" {
+		bucketTagKey = "s3tables:TableBucketTag/"
+		for key, value := range map[string]string{
+			"s3tables:namespace":       ctx.Namespace,
+			"s3tables:tableName":       ctx.TableName,
+			"s3tables:tableBucketName": ctx.TableBucketName,
+			"s3tables:SSEAlgorithm":    ctx.SSEAlgorithm,
+			"s3tables:KMSKeyArn":       ctx.KMSKeyArn,
+			"s3tables:StorageClass":    ctx.StorageClass,
+		} {
+			if value != "" {
+				conditions[key] = []string{value}
+			}
+		}
+	}
+	for key, value := range ctx.TableBucketTags {
+		conditions[bucketTagKey+key] = []string{value}
+	}
+	for key, value := range ctx.RequestTags {
+		conditions["aws:RequestTag/"+key] = []string{value}
+	}
+	if len(ctx.TagKeys) > 0 {
+		conditions["aws:TagKeys"] = ctx.TagKeys
+	}
+	return conditions
+}
+
 func getConditionContextValues(key string, ctx *PolicyContext) []string {
 	key = policy_engine.CanonicalConditionKey(key)
 	switch key {

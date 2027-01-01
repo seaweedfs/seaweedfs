@@ -312,12 +312,12 @@ func TestCompleteMultipartUploadKeepsUnrequestedPartsWhenAnotherCommitFollows(t 
 	}
 }
 
-// A key ending in "/" is written inside the directory it names: "dir/" lands at
-// dir/dir. The cleanup checks the entry the completion wrote, not what the key
-// resolves to, and frees the part it did not name.
+// An upload of "dir/" becomes a version of that key, inside the directory. The cleanup
+// checks the entry the completion wrote, not what the key resolves to, and frees the
+// part it did not name.
 func TestCompleteMultipartUploadFreesUnrequestedPartsOfASlashKey(t *testing.T) {
 	f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
-	s3a, volume := newUnrequestedPartTestServer(t, f, "")
+	s3a, volume := newUnrequestedPartTestServer(t, f, s3_constants.VersioningEnabled)
 	f.entries[s3a.genUploadsFolder("b")]["u1"].Extended[s3_constants.ExtMultipartObjectKey] = []byte("dir/")
 
 	input := &s3.CompleteMultipartUploadInput{Bucket: aws.String("b"), Key: aws.String("dir/"), UploadId: aws.String("u1")}
@@ -325,8 +325,8 @@ func TestCompleteMultipartUploadFreesUnrequestedPartsOfASlashKey(t *testing.T) {
 	if _, code := s3a.completeMultipartUpload(httptest.NewRequest("POST", "/b/dir/?uploadId=u1", nil), input, parts); code != s3err.ErrNone {
 		t.Fatalf("complete = %v", s3err.GetAPIError(code).Code)
 	}
-	if f.entries[s3a.bucketDir("b")+"/dir"]["dir"] == nil {
-		t.Fatal("the completion did not write dir/ at dir/dir")
+	if len(f.entries[s3a.bucketDir("b")+"/dir/"+s3_constants.VersionsFolder]) != 1 {
+		t.Fatal("the completion did not write a version of dir/")
 	}
 	if got := volume.deleted(); !slices.Equal(got, []string{unrequestedPartFid}) {
 		t.Errorf("deleted chunks = %v, want exactly the unrequested part's [%s]", got, unrequestedPartFid)

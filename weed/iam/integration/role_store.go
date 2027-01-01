@@ -453,23 +453,21 @@ func (f *FilerRoleStore) GetRole(ctx context.Context, filerAddress string, roleN
 
 		glog.V(3).Infof("Looking up role %s", roleName)
 		response, err := filer_pb.LookupEntry(ctx, client, request)
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			return fmt.Errorf("%w: %s", ErrRoleNotFound, roleName)
-		}
 		if err != nil {
-			return fmt.Errorf("lookup role %s: %w", roleName, err)
-		}
-
-		if response.Entry == nil {
-			return fmt.Errorf("%w: %s", ErrRoleNotFound, roleName)
+			return err
 		}
 
 		roleData = response.Entry.Content
 		return nil
 	})
 
+	// Named only out here: a name such as "transport" in the error of the
+	// callback reads like a broken connection, and would close the shared one.
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return nil, fmt.Errorf("%w: %s", ErrRoleNotFound, roleName)
+	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("lookup role %s: %w", roleName, err)
 	}
 
 	// Deserialize role from JSON

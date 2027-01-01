@@ -23,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -219,6 +220,47 @@ func TestIamApiPutUserPolicyTargeted(t *testing.T) {
 	assert.NotEmpty(t, ident.Actions, "recomputed Actions must be persisted for the one identity")
 }
 
+// The S3 servers decide by the document, so it can have what no action stands for.
+// The user gets no actions then, also not those that it had from the policy before.
+func TestIamApiInlinePolicyKeepsTheDocument(t *testing.T) {
+	for name, document := range map[string]string{
+		"a denial":                  `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::*"},{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}`,
+		"another service":           `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}`,
+		"an action without a grant": `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:CreateBucket","Resource":"arn:aws:s3:::*"}]}`,
+	} {
+		for _, owner := range []string{"user", "group"} {
+			t.Run(name+" "+owner, func(t *testing.T) {
+				srv, cm, saver, _ := targetedIamApiServer()
+				ctx := context.Background()
+				require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+				require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "ops", Members: []string{"alice"}}))
+				for i, put := range []string{targetedTestPolicy, document} {
+					api := iam.New(session.New())
+					req, _ := api.PutUserPolicyRequest(&iam.PutUserPolicyInput{UserName: aws.String("alice"), PolicyName: aws.String("p"), PolicyDocument: aws.String(put)})
+					if owner == "group" {
+						req, _ = api.PutGroupPolicyRequest(&iam.PutGroupPolicyInput{GroupName: aws.String("ops"), PolicyName: aws.String("p"), PolicyDocument: aws.String(put)})
+					}
+					_ = req.Build()
+					resp, err := executeRequestWith(srv, req.HTTPRequest, nil)
+					require.NoError(t, err)
+					require.Equal(t, http.StatusOK, resp.Code, "%s", resp.Body)
+					ident, err := cm.GetUser(ctx, "alice")
+					require.NoError(t, err)
+					assert.Equal(t, i == 0, len(ident.Actions) > 0, "%v", ident.Actions)
+				}
+
+				kept := saver.policies.InlinePolicies["alice"]["p"]
+				if owner == "group" {
+					kept = saver.policies.GroupInlinePolicies["ops"]["p"]
+				}
+				text, err := json.Marshal(kept)
+				require.NoError(t, err)
+				assert.JSONEq(t, document, string(text))
+			})
+		}
+	}
+}
+
 func TestIamApiDeleteUserPolicyTargeted(t *testing.T) {
 	srv, cm, counter, rec := targetedIamApiServer()
 	ctx := context.Background()
@@ -276,13 +318,6 @@ func (s *halfDeleteStore) UpdateUser(ctx context.Context, username string, ident
 	return s.MemoryStore.UpdateUser(ctx, username, identity)
 }
 
-func (s *halfDeleteStore) SaveConfiguration(ctx context.Context, config *iam_pb.S3ApiConfiguration) error {
-	if err := s.fail("SaveConfiguration"); err != nil {
-		return err
-	}
-	return s.MemoryStore.SaveConfiguration(ctx, config)
-}
-
 func (s *halfDeleteStore) PutUserInlinePolicy(ctx context.Context, userName, policyName string, document policy_engine.PolicyDocument) error {
 	if err := s.fail("PutUserInlinePolicy"); err != nil {
 		return err
@@ -316,7 +351,7 @@ func TestIamApiDeletePolicyAgainAfterAFailure(t *testing.T) {
 	for _, tc := range []struct{ kind, name, write string }{
 		{"User", "alice", "UpdateUser"},
 		{"User", "alice", "DeleteUserInlinePolicy"},
-		{"Group", "devs", "SaveConfiguration"},
+		{"Group", "devs", "UpdateUser"},
 		{"Group", "devs", "DeleteGroupInlinePolicy"},
 	} {
 		t.Run(tc.kind+"/"+tc.write, func(t *testing.T) {
@@ -727,4 +762,46 @@ func TestIamApiCreateGroupDropsPoliciesLeftUnderItsName(t *testing.T) {
 	names, err := cm.ListGroupInlinePolicies(ctx, "devs")
 	require.NoError(t, err)
 	assert.Empty(t, names, "a new group must not get the policies of an earlier one")
+}
+
+// The server reads a user of its configuration from there alone. A key that it "deleted" went on
+// working, and a new one never did.
+func TestIamApiRefusesToChangeStaticUsers(t *testing.T) {
+	srv, cm, counter, _ := targetedIamApiServer()
+	cm.SetStaticIdentities([]*iam_pb.Identity{{Name: "static", Credentials: []*iam_pb.Credential{{AccessKey: "AKSTATIC", SecretKey: "secret"}}}})
+	for _, form := range []url.Values{
+		{"Action": {"CreateAccessKey"}, "UserName": {"static"}},
+		{"Action": {"CreateAccessKey"}}, // for the caller
+		{"Action": {"DeleteAccessKey"}, "UserName": {"static"}, "AccessKeyId": {"AKSTATIC"}},
+		{"Action": {"PutUserPolicy"}, "UserName": {"static"}, "PolicyName": {"p"}, "PolicyDocument": {targetedTestPolicy}},
+	} {
+		action := form.Get("Action")
+		for _, target := range []string{"/", "/?Action=" + action} {
+			if target != "/" {
+				form.Del("Action")
+			}
+			req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(form.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req = req.WithContext(s3_constants.SetIdentityNameInContext(req.Context(), "static"))
+			rr := httptest.NewRecorder()
+			srv.DoActions(rr, req)
+			assert.Equal(t, http.StatusBadRequest, rr.Code, "%s %s", target, action)
+			assert.Contains(t, rr.Body.String(), iam.ErrCodeUnmodifiableEntityException)
+		}
+	}
+	assert.Zero(t, counter.putCalled)
+}
+
+// A stored user with the name of a static one is never read, so the name is taken.
+func TestIamApiRefusesToCreateAUserWithTheNameOfAStaticOne(t *testing.T) {
+	srv, cm, _, _ := targetedIamApiServer()
+	cm.SetStaticIdentities([]*iam_pb.Identity{{Name: "static"}})
+	form := url.Values{"Action": {"CreateUser"}, "UserName": {"static"}}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr := httptest.NewRecorder()
+	srv.DoActions(rr, req)
+	assert.Equal(t, http.StatusConflict, rr.Code)
+	_, err := cm.GetUser(context.Background(), "static")
+	assert.ErrorIs(t, err, credential.ErrUserNotFound)
 }

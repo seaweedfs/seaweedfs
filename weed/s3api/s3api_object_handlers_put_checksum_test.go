@@ -76,6 +76,41 @@ func TestDetectRequestedChecksumAlgorithm(t *testing.T) {
 			wantErr: s3err.ErrInvalidRequest,
 		},
 		{
+			// The query is not signed by SigV2 or a POST policy, so it must not
+			// turn off a signed checksum.
+			name: "algorithm in query, value of another one in a header",
+			setup: func(r *http.Request) {
+				r.Header.Set(s3_constants.AmzChecksumSHA256, "abc")
+				r.URL.RawQuery = "x-amz-sdk-checksum-algorithm=CRC32"
+			},
+			wantErr: s3err.ErrInvalidRequest,
+		},
+		{
+			name: "values of two algorithms",
+			setup: func(r *http.Request) {
+				r.Header.Set(s3_constants.AmzChecksumSHA256, "abc")
+				r.URL.RawQuery = "x-amz-checksum-crc32=abc"
+			},
+			wantErr: s3err.ErrInvalidRequest,
+		},
+		{
+			name: "trailer of one algorithm, value of another one",
+			setup: func(r *http.Request) {
+				r.Header.Set(s3_constants.AmzTrailer, "x-amz-checksum-crc32")
+				r.Header.Set(s3_constants.AmzChecksumSHA256, "abc")
+			},
+			wantErr: s3err.ErrInvalidRequest,
+		},
+		{
+			name: "algorithm and its value",
+			setup: func(r *http.Request) {
+				r.Header.Set(s3_constants.AmzChecksumSHA256, "abc")
+				r.URL.RawQuery = "x-amz-sdk-checksum-algorithm=sha256"
+			},
+			wantAlg:    ChecksumAlgorithmSHA256,
+			wantHeader: s3_constants.AmzChecksumSHA256,
+		},
+		{
 			name:    "no checksum",
 			setup:   func(r *http.Request) {},
 			wantAlg: ChecksumAlgorithmNone,

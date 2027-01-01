@@ -646,7 +646,7 @@ func (s3a *S3ApiServer) routedDemoteNullVersion(owner pb.ServerAddress, bucket, 
 		&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: proto.Clone(entry).(*filer_pb.Entry)})}
 	mutation := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: !metadataOnly, Condition: guard}
 	if entry.IsDirectory {
-		clearDirectoryMarkerMetadata(entry)
+		entry.ClearDirectoryKeyObject()
 		mutation = &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Directory: dir, Entry: entry, Condition: guard}
 	}
 	resp, err := s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{
@@ -755,7 +755,7 @@ func (s3a *S3ApiServer) latestDemotion(bucket, object, skip string, nowNs int64)
 	if err != nil || nullVersionIsLatest(prior) {
 		return nil
 	}
-	prev := string(prior.Extended[s3_constants.ExtLatestVersionFileNameKey])
+	prev := s3_constants.LatestVersionFileName(prior.Extended)
 	if prev == "" || prev == skip {
 		return nil
 	}
