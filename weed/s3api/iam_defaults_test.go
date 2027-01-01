@@ -350,6 +350,20 @@ func TestLoadIAMManagerFromConfig_ProviderEnabled(t *testing.T) {
 	}
 }
 
+// An entry that is not enabled may be incomplete.
+func TestLoadIAMManagerFromConfig_IncompleteProviderNotEnabled(t *testing.T) {
+	for _, config := range []string{
+		`{"sts":{"providers":[{"name":"later","enabled":false}]}}`,
+		`{"sts":{"providers":[{"type":"oidc","enabled":false}]}}`,
+		`{"providers":[{"name":"later","enabled":false},{"type":"oidc","enabled":false}]}`,
+	} {
+		configPath := filepath.Join(t.TempDir(), "iam.json")
+		assert.NoError(t, os.WriteFile(configPath, []byte(config), 0644))
+		_, err := loadIAMManagerFromConfig(configPath, func() string { return "localhost:8888" }, func() string { return "provider-enabled-signing-key" })
+		assert.NoError(t, err, config)
+	}
+}
+
 func TestLoadIAMManagerFromConfig_HonorsRoleStoreAndMarksStaticRoles(t *testing.T) {
 	cases := []struct {
 		name  string
