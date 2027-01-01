@@ -176,7 +176,7 @@ func TestFilerGroups(t *testing.T) {
 			// one. West is known to exist by its log.
 			other, skipped := "", `collection west_photos looks like a bucket of filer group "west"`
 			if group == "" {
-				other, skipped = "east", `collection photos is in use, but may also be a bucket of filer group ""`
+				other, skipped = "east", `collection photos may also be a bucket of filer group "", which has no filer running`
 			}
 			putFile(t, c.of(other)[0], "/notes/shared.txt?collection="+collectionOf(group), contentOf(other, "shared.txt"))
 			for _, s := range servers {

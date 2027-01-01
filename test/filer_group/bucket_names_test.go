@@ -128,6 +128,7 @@ func TestFilersClaimTheNamesOfTheirBuckets(t *testing.T) {
 	c.makeSameBucket(east, "docs")
 
 	// the filers of east get another name
+	c.shell("east", "lock\nfs.group.rename -to=west -apply\nunlock")
 	east.process.stop()
 	for i, arg := range east.args {
 		if arg == "-filerGroup=east" {
