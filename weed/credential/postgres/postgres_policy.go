@@ -68,40 +68,12 @@ func (store *PostgresStore) ListPolicyNames(ctx context.Context) ([]string, erro
 
 // CreatePolicy creates a new IAM policy in PostgreSQL
 func (store *PostgresStore) CreatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
-	return store.insertPolicy(ctx, name, document, "DO NOTHING")
+	return store.CreatePolicyWithDetails(ctx, name, document, credential.PolicyDetails{})
 }
 
 // PutPolicy creates or updates an IAM policy in PostgreSQL
 func (store *PostgresStore) PutPolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
-	return store.insertPolicy(ctx, name, document, "DO UPDATE SET document = $2, updated_at = CURRENT_TIMESTAMP")
-}
-
-func (store *PostgresStore) insertPolicy(ctx context.Context, name string, document policy_engine.PolicyDocument, onConflict string) error {
-	if !store.configured {
-		return fmt.Errorf("store not configured")
-	}
-
-	documentJSON, err := json.Marshal(document)
-	if err != nil {
-		return fmt.Errorf("failed to marshal policy document: %w", err)
-	}
-
-	result, err := store.db.ExecContext(ctx,
-		"INSERT INTO policies (name, document) VALUES ($1, $2) ON CONFLICT (name) "+onConflict,
-		name, jsonbParam(documentJSON))
-	if err != nil {
-		return fmt.Errorf("failed to insert policy: %w", err)
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("failed to get rows affected: %w", err)
-	}
-	if rowsAffected == 0 {
-		return credential.ErrPolicyAlreadyExists
-	}
-
-	return nil
+	return store.CreatePolicy(ctx, name, document)
 }
 
 // UpdatePolicy updates an existing IAM policy in PostgreSQL

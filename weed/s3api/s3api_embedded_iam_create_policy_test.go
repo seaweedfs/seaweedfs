@@ -19,9 +19,9 @@ type racingPolicyStore struct {
 	createByOther func()
 }
 
-func (s *racingPolicyStore) CreatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
+func (s *racingPolicyStore) CreatePolicyWithDetails(ctx context.Context, name string, document policy_engine.PolicyDocument, details credential.PolicyDetails) error {
 	s.createByOther()
-	return s.MemoryStore.CreatePolicy(ctx, name, document)
+	return s.MemoryStore.CreatePolicyWithDetails(ctx, name, document, details)
 }
 
 func TestCreatePolicyKeepsTheOneOfAnotherServer(t *testing.T) {
@@ -29,14 +29,17 @@ func TestCreatePolicyKeepsTheOneOfAnotherServer(t *testing.T) {
 	store := &racingPolicyStore{MemoryStore: &memory.MemoryStore{}}
 	require.NoError(t, store.Initialize(nil, ""))
 	store.createByOther = func() {
-		assert.NoError(t, store.PutPolicy(ctx, "p", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+		assert.NoError(t, store.MemoryStore.CreatePolicyWithDetails(ctx, "p", policy_engine.PolicyDocument{Version: "2012-10-17"}, credential.PolicyDetails{Description: "first"}))
 	}
 	api := &EmbeddedIamApi{credentialManager: &credential.CredentialManager{Store: store}}
-	_, iamErr := api.CreatePolicy(ctx, url.Values{"PolicyName": {"p"}, "PolicyDocument": {
+	_, iamErr := api.CreatePolicy(ctx, url.Values{"PolicyName": {"p"}, "Description": {"second"}, "PolicyDocument": {
 		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::*"}]}`}})
 	require.NotNil(t, iamErr)
 	assert.Equal(t, iam.ErrCodeEntityAlreadyExistsException, iamErr.Code)
 	stored, err := store.GetPolicy(ctx, "p")
 	require.NoError(t, err)
 	assert.Empty(t, stored.Statement)
+	details, err := store.GetPolicyDetails(ctx, "p")
+	require.NoError(t, err)
+	assert.Equal(t, "first", details.Description)
 }

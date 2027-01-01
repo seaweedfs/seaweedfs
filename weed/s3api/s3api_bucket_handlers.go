@@ -600,6 +600,7 @@ func (s3a *S3ApiServer) DeleteBucketHandler(w http.ResponseWriter, r *http.Reque
 			_, err := filer_pb.DoRemoveRequest(r.Context(), client, &filer_pb.DeleteEntryRequest{
 				Directory:            s3a.option.BucketsPath,
 				Name:                 bucket,
+				IsDeleteData:         true, // what a kept collection would hold on to
 				IsRecursive:          true,
 				IgnoreRecursiveError: true,
 				// one can be stored behind the checks above

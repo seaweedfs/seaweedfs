@@ -304,6 +304,7 @@ func TestDeleteBucketHandler_EmptyDirectoriesAllowedWhenNotEmptyFalse(t *testing
 	assert.Equal(t, "/buckets", f.deleteReq.Directory)
 	assert.Equal(t, "repro-bucket", f.deleteReq.Name)
 	assert.True(t, f.deleteReq.IsRecursive)
+	assert.True(t, f.deleteReq.IsDeleteData)
 }
 
 func TestDeleteBucketHandler_RefusesBucketWithFilesWhenNotEmptyFalse(t *testing.T) {

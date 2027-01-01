@@ -144,6 +144,27 @@ func TestGetOpenIDConnectProviderMissing(t *testing.T) {
 	}
 }
 
+type unreachableOIDCStore struct {
+	*integration.MemoryOIDCProviderStore
+}
+
+func (unreachableOIDCStore) GetProviderByARN(context.Context, string, string) (*integration.OIDCProviderRecord, error) {
+	return nil, fmt.Errorf("the filer does not answer")
+}
+
+func TestGetOpenIDConnectProviderWhileStoreIsUnreachable(t *testing.T) {
+	api, mgr := newOIDCTestAPI(t)
+	mgr.SetOIDCProviderStore(unreachableOIDCStore{integration.NewMemoryOIDCProviderStore()})
+	values := url.Values{}
+	values.Set("Action", actionGetOpenIDConnectProvider)
+	values.Set("OpenIDConnectProviderArn", "arn:aws:iam::111122223333:oidc-provider/accounts.google.com")
+
+	_, iamErr := api.ExecuteAction(context.Background(), values, true, "test-req-5")
+	if iamErr == nil || iamErr.Code != iam.ErrCodeServiceFailureException {
+		t.Fatalf("expected ServiceFailure, got %+v", iamErr)
+	}
+}
+
 func TestGetOpenIDConnectProviderRequiresArn(t *testing.T) {
 	api, _ := newOIDCTestAPI(t)
 	values := url.Values{}

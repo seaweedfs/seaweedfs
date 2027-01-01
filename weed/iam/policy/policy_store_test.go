@@ -3,13 +3,14 @@ package policy
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"maps"
 	"net"
 	"sort"
 	"strconv"
 	"sync"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/stretchr/testify/assert"
@@ -23,8 +24,9 @@ import (
 
 type policyStoreTestFilerServer struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	mu      sync.RWMutex
-	entries map[string]*filer_pb.Entry
+	mu           sync.RWMutex
+	entries      map[string]*filer_pb.Entry
+	beforeCreate func() // runs once, holding mu
 }
 
 func newPolicyStoreTestFilerServer() *policyStoreTestFilerServer {
@@ -49,9 +51,15 @@ func (s *policyStoreTestFilerServer) CreateEntry(_ context.Context, req *filer_p
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if beforeCreate := s.beforeCreate; beforeCreate != nil {
+		s.beforeCreate = nil
+		beforeCreate()
+	}
 	key := policyStoreTestEntryKey(req.Directory, req.Entry.Name)
-	if _, found := s.entries[key]; found {
-		return nil, status.Error(codes.AlreadyExists, "entry already exists")
+	for _, c := range req.GetCondition().GetClauses() {
+		if !proto.Equal(s.entries[key], c.ExpectedEntry) {
+			return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrPreconditionFailed.Error(), ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+		}
 	}
 
 	s.entries[key] = clonePolicyStoreEntry(req.Entry)
@@ -247,6 +255,26 @@ func TestFilerPolicyStoreStorePolicyWritesCanonicalFileAndRemovesLegacyTwin(t *t
 	assert.Equal(t, "s3:GetObject", document.Statement[0].Action[0])
 }
 
+// The credential store keeps the description and the tags of a policy with its file.
+func TestFilerPolicyStoreStorePolicyKeepsExtendedAttributes(t *testing.T) {
+	store, server := newTestFilerPolicyStore(t)
+	server.putPolicyFile(t, store.basePath, "tagged.json", testPolicyDocument("s3:PutObject", "arn:aws:s3:::tagged/*"))
+	key := policyStoreTestEntryKey(store.basePath, "tagged.json")
+	extended := map[string][]byte{"Seaweed-Iam-Policy-Details": []byte(`{"description":"writes"}`)}
+	// It gets them when this store has read the file, and has not written it yet.
+	server.beforeCreate = func() {
+		server.entries[key].Extended = maps.Clone(extended)
+		server.entries[key].Extended[filer.IamPolicyMigratedKey] = []byte("the store that made the file may still take it back")
+	}
+
+	require.NoError(t, store.StorePolicy(context.Background(), "", "tagged", testPolicyDocument("s3:GetObject", "arn:aws:s3:::tagged/*")))
+
+	server.mu.RLock()
+	defer server.mu.RUnlock()
+	assert.Contains(t, string(server.entries[key].Content), "s3:GetObject")
+	assert.Equal(t, extended, server.entries[key].Extended)
+}
+
 func TestFilerPolicyStoreStorePolicyUpdatesExistingCanonicalFile(t *testing.T) {
 	ctx := context.Background()
 	store, server := newTestFilerPolicyStore(t)
@@ -292,11 +320,6 @@ func TestCopyPolicyDocumentClonesConditionState(t *testing.T) {
 
 	assert.Equal(t, []string{"public/", "private/"}, copied.Statement[0].Condition["StringEquals"]["s3:prefix"])
 	assert.Equal(t, "false", copied.Statement[0].Condition["Null"]["aws:PrincipalArn"])
-}
-
-func TestIsAlreadyExistsPolicyStoreErrorUsesStatusCode(t *testing.T) {
-	assert.True(t, isAlreadyExistsPolicyStoreError(status.Error(codes.AlreadyExists, "entry already exists")))
-	assert.False(t, isAlreadyExistsPolicyStoreError(fmt.Errorf("entry already exists")))
 }
 
 func testPolicyDocument(action string, resource string) *PolicyDocument {

@@ -1010,6 +1010,14 @@ func (cs *CompiledStatement) matchesPrincipalSet(args *PolicyEvaluationArgs, pri
 	return false
 }
 
+// NamedBy reports whether a statement with the effect and these principals, which can be
+// patterns, is for the caller. It is for policies that are not compiled.
+func (args *PolicyEvaluationArgs) NamedBy(effect PolicyEffect, principals []string) bool {
+	return args.namedIn(effect, func(name string) bool {
+		return slices.ContainsFunc(principals, func(principal string) bool { return FastMatchesWildcard(principal, name) })
+	})
+}
+
 // EvaluateStatement evaluates a compiled statement against the given arguments
 func (cs *CompiledStatement) EvaluateStatement(args *PolicyEvaluationArgs) bool {
 	// Check if action matches
