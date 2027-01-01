@@ -565,13 +565,18 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 			if err := fs.checkObjectUnlocked(ctx, oldParent.Child(req.OldName), true); err != nil {
 				return false, err
 			}
-			if err := fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName)); errors.Is(err, ErrWormEnforced) {
+			if err := fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName), keptWriteOnce); errors.Is(err, ErrWormEnforced) {
 				return false, errWriteOnce
 			} else if err != nil {
 				return false, err
 			}
 			// what is at the target is replaced: a file, or an empty directory
 			if err := fs.checkObjectUnlocked(ctx, newParent.Child(req.NewName), false); err != nil {
+				return false, err
+			}
+		} else if newParent.Child(req.NewName) != oldParent.Child(req.OldName) && len(req.Signatures) == 0 {
+			// Only filer.sync and its like sign this call, and a replica follows its source.
+			if err := writeOnceStatus(fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName), keptReadOnly)); err != nil {
 				return false, err
 			}
 		}
@@ -710,7 +715,7 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 			return false, err
 		}
 		// For every caller: mounts rename with this, and they keep write-once files.
-		if err := fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName)); errors.Is(err, ErrWormEnforced) {
+		if err := fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName), keptWriteOnce); errors.Is(err, ErrWormEnforced) {
 			return false, status.Errorf(codes.PermissionDenied, "%s: %v", newParent.Child(req.NewName), err)
 		} else if err != nil {
 			return true, err
