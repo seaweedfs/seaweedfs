@@ -1,6 +1,7 @@
 package policy_engine
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -354,16 +355,30 @@ func TestPatternMatching(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiled, err := compilePattern(tt.pattern)
-			if err != nil {
-				t.Fatalf("Failed to compile pattern %s: %v", tt.pattern, err)
-			}
-
-			result := compiled.MatchString(tt.value)
+			result := wildcard.MatchesWildcard(tt.pattern, tt.value)
 			if result != tt.expected {
 				t.Errorf("Pattern %s against %s: expected %v, got %v", tt.pattern, tt.value, tt.expected, result)
 			}
 		})
+	}
+}
+
+// Every gateway sets the policy again with each event of the bucket, one event
+// after the other, so its owner must not decide how long that takes.
+func TestSetBucketPolicyWithManyWildcards(t *testing.T) {
+	for _, wildcards := range []string{strings.Repeat("*", 19000), strings.Repeat("?", 19000), strings.Repeat("*a", 9500)} {
+		for name, form := range map[string]string{
+			"Principal": `"Principal":{"AWS":"arn:aws:iam::000000000000:user/%s"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"`,
+			"Action":    `"Principal":"*","Action":"s3:%s","Resource":"arn:aws:s3:::b/*"`,
+			"Resource":  `"Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/%s"`,
+		} {
+			policy := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow",` + fmt.Sprintf(form, wildcards) + `}]}`
+			engine := NewPolicyEngine()
+			var err error
+			if allocs := testing.AllocsPerRun(3, func() { err = engine.SetBucketPolicy("b", policy) }); err != nil || allocs > 1000 {
+				t.Errorf("%s with %s...: %v, %v allocations", name, wildcards[:3], err, allocs)
+			}
+		}
 	}
 }
 
@@ -827,12 +842,12 @@ func TestCompilePolicy(t *testing.T) {
 	}
 
 	stmt := compiled.Statements[0]
-	if len(stmt.ActionPatterns) != 2 {
-		t.Errorf("Expected 2 action patterns, got %d", len(stmt.ActionPatterns))
+	if len(stmt.ActionMatchers) != 2 {
+		t.Errorf("Expected 2 action patterns, got %d", len(stmt.ActionMatchers))
 	}
 
-	if len(stmt.ResourcePatterns) != 1 {
-		t.Errorf("Expected 1 resource pattern, got %d", len(stmt.ResourcePatterns))
+	if len(stmt.ResourceMatchers) != 1 {
+		t.Errorf("Expected 1 resource pattern, got %d", len(stmt.ResourceMatchers))
 	}
 }
 

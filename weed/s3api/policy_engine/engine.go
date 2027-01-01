@@ -6,7 +6,6 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -218,7 +217,7 @@ func hasUnresolvedVariable(patterns []string, args *PolicyEvaluationArgs) bool {
 // evaluateStatement evaluates a single policy statement
 func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *PolicyEvaluationArgs) bool {
 	// Check if action matches
-	matchedAction := engine.matchesPatterns(stmt.ActionPatterns, args.Action)
+	matchedAction := engine.matchesPatterns(stmt.ActionMatchers, args.Action)
 	if !matchedAction {
 		matchedAction = engine.matchesDynamicPatterns(stmt.DynamicActionPatterns, args.Action, args)
 	}
@@ -227,7 +226,7 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 	// detail of putting objects. Check if this is a multipart action and the statement
 	// grants s3:PutObject.
 	if !matchedAction && multipartActionSet[args.Action] {
-		matchedAction = engine.matchesPatterns(stmt.ActionPatterns, "s3:PutObject")
+		matchedAction = engine.matchesPatterns(stmt.ActionMatchers, "s3:PutObject")
 		if !matchedAction {
 			matchedAction = engine.matchesDynamicPatterns(stmt.DynamicActionPatterns, "s3:PutObject", args)
 		}
@@ -237,11 +236,11 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 	}
 
 	// Check if resource matches
-	hasResource := len(stmt.ResourcePatterns) > 0 || len(stmt.DynamicResourcePatterns) > 0
-	hasNotResource := len(stmt.NotResourcePatterns) > 0 || len(stmt.DynamicNotResourcePatterns) > 0
+	hasResource := len(stmt.ResourceMatchers) > 0 || len(stmt.DynamicResourcePatterns) > 0
+	hasNotResource := len(stmt.NotResourceMatchers) > 0 || len(stmt.DynamicNotResourcePatterns) > 0
 	if hasResource {
 		matchedResource := MatchesResourceARN(args.Resource, func(resource string) bool {
-			return engine.matchesPatterns(stmt.ResourcePatterns, resource) ||
+			return engine.matchesPatterns(stmt.ResourceMatchers, resource) ||
 				engine.matchesDynamicPatterns(stmt.DynamicResourcePatterns, resource, args)
 		})
 		if !matchedResource {
@@ -251,7 +250,7 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 
 	if hasNotResource {
 		matchedNotResource := MatchesResourceARN(args.Resource, func(resource string) bool {
-			return engine.matchesPatterns(stmt.NotResourcePatterns, resource) ||
+			return engine.matchesPatterns(stmt.NotResourceMatchers, resource) ||
 				engine.matchesDynamicPatterns(stmt.DynamicNotResourcePatterns, resource, args)
 		})
 		if !matchedNotResource && stmt.Statement.Effect == PolicyEffectAllow {
@@ -264,9 +263,9 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 	}
 
 	// Check if the statement is for the principal
-	if len(stmt.PrincipalPatterns) > 0 || len(stmt.DynamicPrincipalPatterns) > 0 {
+	if len(stmt.PrincipalMatchers) > 0 || len(stmt.DynamicPrincipalPatterns) > 0 {
 		matches := func(principal string) bool {
-			return engine.matchesPatterns(stmt.PrincipalPatterns, principal) ||
+			return engine.matchesPatterns(stmt.PrincipalMatchers, principal) ||
 				engine.matchesDynamicPatterns(stmt.DynamicPrincipalPatterns, principal, args)
 		}
 		if !args.namedIn(stmt.Statement.Effect, matches) {
@@ -276,9 +275,9 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 
 	// Check NotPrincipal (statement applies to everyone EXCEPT these principals).
 	// As in AWS, it has to name the session: the role of it alone does not except it.
-	if len(stmt.NotPrincipalPatterns) > 0 || len(stmt.DynamicNotPrincipalPatterns) > 0 {
+	if len(stmt.NotPrincipalMatchers) > 0 || len(stmt.DynamicNotPrincipalPatterns) > 0 {
 		matches := func(principal string) bool {
-			return engine.matchesPatterns(stmt.NotPrincipalPatterns, principal) ||
+			return engine.matchesPatterns(stmt.NotPrincipalMatchers, principal) ||
 				engine.matchesDynamicPatterns(stmt.DynamicNotPrincipalPatterns, principal, args)
 		}
 		if args.exceptedIn(stmt.Statement.Effect, matches) {
@@ -323,9 +322,9 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 }
 
 // matchesPatterns checks if a value matches any of the compiled patterns
-func (engine *PolicyEngine) matchesPatterns(patterns []*regexp.Regexp, value string) bool {
+func (engine *PolicyEngine) matchesPatterns(patterns []*wildcard.WildcardMatcher, value string) bool {
 	for _, pattern := range patterns {
-		if pattern.MatchString(value) {
+		if pattern.Match(value) {
 			return true
 		}
 	}
