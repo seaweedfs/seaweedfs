@@ -1681,10 +1681,15 @@ func (s3a *S3ApiServer) checkSuspendedCommitCurrent(input *s3.CompleteMultipartU
 		glog.Errorf("completeMultipartUpload %s/%s: read the latest version pointer: %v", *input.Bucket, *input.Key, err)
 		return s3err.ErrInternalError
 	}
-	if latest != "" && latest != string(entry.Extended[s3_constants.ExtMultipartDisplacedVersionKey]) {
-		return s3err.ErrNoSuchUpload
+	switch latest {
+	case "", string(entry.Extended[s3_constants.ExtMultipartDisplacedVersionKey]):
+		return s3err.ErrNone
+	case s3a.getVersionFileName("null"):
+		// A suspended delete removes the null object before it writes this
+		// marker, so an object that is still there was stored after it.
+		return s3err.ErrNone
 	}
-	return s3err.ErrNone
+	return s3err.ErrNoSuchUpload
 }
 
 // latestVersionFileName returns the version file the latest pointer of an

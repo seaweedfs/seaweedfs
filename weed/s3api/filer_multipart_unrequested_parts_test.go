@@ -1081,6 +1081,35 @@ func TestCompleteMultipartUploadSuspendedReplayAfterLaterDelete(t *testing.T) {
 	}
 }
 
+// A suspended delete that lands between the read of the latest pointer and the
+// commit is older than the stored object, so the retry finishes the upload.
+func TestCompleteMultipartUploadSuspendedRetryAfterInterposedNullDelete(t *testing.T) {
+	s3a, store, _ := newRealOwnerCompleteTestServer(t, s3_constants.VersioningSuspended)
+	versionsDir := util.FullPath(s3a.bucketDir("b") + "/a.bin" + s3_constants.VersionsFolder)
+	if err := s3a.mkdir(s3a.bucketDir("b"), versionsDir.Name(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s3a.createDeleteMarker("b", "a.bin"); err != nil {
+		t.Fatal(err)
+	}
+	store.setUpdateFault(versionsDir)
+	if _, code := completeU1(s3a); code != s3err.ErrInternalError {
+		t.Fatalf("completion = %v, want InternalError", code)
+	}
+	store.setUpdateFault("")
+	// The stored object names the older marker, as after a stale read.
+	if err := s3a.createNullDeleteMarker("b", "a.bin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, code := completeU1(s3a); code != s3err.ErrNone {
+		t.Fatalf("retry = %v, want the object of the upload", code)
+	}
+	obj, err := s3a.resolveObjectEntry("b", "a.bin", "")
+	if err != nil || string(obj.GetExtended()[s3_constants.SeaweedFSUploadId]) != "u1" {
+		t.Fatalf("object after the retry = %v, %v", obj, err)
+	}
+}
+
 // A delete of a key with others below it leaves a directory with the upload id.
 func TestCompleteMultipartUploadSuspendedReplayOnBareDirectory(t *testing.T) {
 	s3a, store, _ := newRealOwnerCompleteTestServer(t, s3_constants.VersioningSuspended)
