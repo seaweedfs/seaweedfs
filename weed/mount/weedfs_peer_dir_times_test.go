@@ -9,6 +9,7 @@ import (
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 const peerSignature = 99
@@ -91,6 +92,24 @@ func TestPeerChangeShowsAfterTheKernelForgotTheDirectory(t *testing.T) {
 				t.Fatalf("the directory shows mtime %d ctime %d, want the change at %d", attr.Mtime, attr.Ctime, before.Unix())
 			}
 		})
+	}
+}
+
+func TestPeerChangeOfForgottenDirectoryFollowsItsRename(t *testing.T) {
+	wfs, fake, dir := newDirTimesWFS(t)
+	wfs.option.NfsExport = true
+	stored, _ := storedDir(fake)
+	before := time.Now()
+	wfs.Forget(dir, 1)
+	deliverInDir(t, wfs, peerSignature, &filer_pb.EventNotification{NewEntry: fileOfPeer(7, 200)})
+	moved := proto.Clone(stored).(*filer_pb.Entry)
+	moved.Name = "moved"
+	deliverPeerDelete(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: time.Now().UnixNano(), EventNotification: &filer_pb.EventNotification{
+		OldEntry: stored, NewEntry: moved, NewParentPath: "/", Signatures: []int32{peerSignature},
+	}})
+	again := wfs.inodeToPath.Lookup(util.FullPath("/moved"), 100, true, false, dir, true)
+	if attr := dirAttr(t, wfs, again); !movedSince(attr, before) {
+		t.Fatalf("the renamed directory shows mtime %d ctime %d, want the change at %d", attr.Mtime, attr.Ctime, before.Unix())
 	}
 }
 

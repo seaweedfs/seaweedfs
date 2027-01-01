@@ -967,10 +967,10 @@ func keepDirTime[K comparable](times map[K]time.Time, key K, t time.Time) {
 	times[key] = t
 }
 
-// touchDirForPeer shows now as the times of a directory in which another client
-// added or removed a name. An NFS client keeps a listing until the directory's
-// times move, and the filer moves them for no such change. They are not saved:
-// every mount that exports the directory would write them.
+// touchDirForPeer moves the times of a directory in which another client added
+// or removed a name, by the event at tsNs. An NFS client keeps a listing until
+// the directory's times move, and the filer moves them for no such change. They
+// are not saved: every mount that exports the directory would write them.
 func (wfs *WFS) touchDirForPeer(dirPath util.FullPath) {
 	now := time.Now()
 	inodes := wfs.inodeToPath.InodesOf(dirPath)
@@ -988,6 +988,17 @@ func (wfs *WFS) touchDirForPeer(dirPath util.FullPath) {
 		wfs.peerDirTimes = make(map[util.FullPath]time.Time)
 	}
 	keepDirTime(wfs.peerDirTimes, dirPath, now)
+}
+
+// movePeerDirTime is for a renamed directory. Those below it have events of
+// their own.
+func (wfs *WFS) movePeerDirTime(from, to util.FullPath) {
+	wfs.dirMtimeMu.Lock()
+	defer wfs.dirMtimeMu.Unlock()
+	if t, found := wfs.peerDirTimes[from]; found {
+		delete(wfs.peerDirTimes, from)
+		keepDirTime(wfs.peerDirTimes, to, t)
+	}
 }
 
 // applyInMemoryDirMtime overlays the in-memory mtime/ctime onto fuse.Attr

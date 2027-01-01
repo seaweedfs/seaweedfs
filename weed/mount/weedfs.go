@@ -1483,6 +1483,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		// Before the notify, so the kernel finds the new times when it asks again.
 		wfs.touchDirForPeer(util.FullPath(parent))
 	}
+	if invalidation.RenamedTo != "" {
+		wfs.movePeerDirTime(invalidation.Path, invalidation.RenamedTo)
+	}
 	wfs.invalidateKernelDirListing(util.FullPath(parent))
 	if invalidation.WasDirectory && invalidation.Entry == nil {
 		// A directory made at the name since can list a row the event took out.
