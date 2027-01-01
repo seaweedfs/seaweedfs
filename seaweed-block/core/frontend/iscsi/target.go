@@ -190,8 +190,11 @@ func (t *Target) acceptLoop(ln net.Listener) {
 			case <-t.closed:
 				return
 			default:
+				// Out of file descriptors or of memory, for example. The next call can
+				// succeed, and nobody would start this loop again.
 				t.logger.Printf("iscsi: accept: %v", err)
-				return
+				time.Sleep(time.Second)
+				continue
 			}
 		}
 		t.sessions.Add(1)
