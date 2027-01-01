@@ -152,7 +152,7 @@ func (fs *FilerServer) claimNamesOfBuckets(ctx context.Context, reported map[str
 			names = append(names, claimed...)
 		}
 		for _, name := range names {
-			if name.FilerGroup != fs.option.FilerGroup && reported[name.Bucket] != name.FilerGroup {
+			if owner, isReported := reported[name.Bucket]; name.FilerGroup != fs.option.FilerGroup && (!isReported || owner != name.FilerGroup) {
 				reported[name.Bucket] = name.FilerGroup
 				glog.Warningf("bucket %s of filer group %q: filer group %q has the name, see s3.bucket.names in weed shell", name.Bucket, fs.option.FilerGroup, name.FilerGroup)
 			}
@@ -171,8 +171,10 @@ func (fs *FilerServer) releaseUnusedBucketNames(ctx context.Context, before time
 		if claimed.at.After(before) {
 			return true
 		}
-		_, findErr := fs.filer.FindEntry(ctx, util.FullPath(fs.filer.DirBucketsPath).Child(claimed.name.Bucket))
+		entry, findErr := fs.filer.FindEntry(ctx, util.FullPath(fs.filer.DirBucketsPath).Child(claimed.name.Bucket))
 		switch {
+		case findErr == nil && !entry.IsDirectory(): // a file, in place of the bucket
+			unused = append(unused, claimed.name)
 		case findErr == nil:
 			fs.claimedBucketNames.CompareAndDelete(bucket, value)
 		case errors.Is(findErr, filer_pb.ErrNotFound):
@@ -209,7 +211,9 @@ func (fs *FilerServer) holdBucketName(ctx context.Context, bucket string) (relea
 			return
 		}
 		if err := fs.releaseBucketNames(ctx, held); err != nil {
-			glog.Warningf("bucket %s is deleted, its name stays with filer group %q: %v", bucket, fs.option.FilerGroup, err)
+			glog.Warningf("bucket %s is deleted, its name stays with filer group %q for now: %v", bucket, fs.option.FilerGroup, err)
+			// keepBucketNames tries again, unless the bucket was made again
+			fs.claimedBucketNames.LoadOrStore(bucket, claimedBucketName{name: held[0], at: time.Now()})
 		}
 	}
 }

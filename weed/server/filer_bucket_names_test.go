@@ -80,6 +80,22 @@ func TestNamesWithoutABucketAreReleased(t *testing.T) {
 		return true
 	})
 
+	// a file is no bucket
+	claim("file")
+	require.NoError(t, fs.filer.Store.InsertEntry(ctx, &filer.Entry{FullPath: "/buckets/file", Attr: filer.Attr{Mode: 0644}}))
+	release(time.Now())
+	require.Empty(t, master.names.Get("file"))
+
+	// a deletion that could not give the name back
+	claim("deleted")
+	deleted := fs.holdBucketName(ctx, "deleted")
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	deleted(canceled)
+	require.Len(t, master.names.Get("deleted"), 1)
+	release(time.Now())
+	require.Empty(t, master.names.Get("deleted"))
+
 	// a deletion decides about the name itself
 	claim("kept")
 	fs.holdBucketName(ctx, "kept")
