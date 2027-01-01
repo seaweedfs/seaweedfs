@@ -2,6 +2,7 @@ package filer
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1283,10 +1284,14 @@ func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 	if entry.Attr.Atime.IsZero() {
 		entry.Attr.Atime = entryInitialAtime(entry.Attr)
 	}
-	if oldEntry != nil && takesPrefixObjectOff(oldEntry, entry) {
-		if err := f.takeOffPrefixObject(ctx, oldEntry, entry, isFromOtherCluster); err != nil {
+	if oldEntry != nil && f.holdsRemotePrefixObject(oldEntry) && RemovesPrefixObject(&filer_pb.EventNotification{
+		OldEntry: oldEntry.ToProtoEntry(), NewEntry: entry.ToProtoEntry(), IsFromOtherCluster: isFromOtherCluster,
+	}) {
+		if err := f.deletePrefixObjectFromRemote(ctx, oldEntry); err != nil {
 			return err
 		}
+		// the event has the stamp of entry
+		f.noteRemoteDeletion(entry.FullPath, false, cmp.Or(entry.CommitTsNs, f.LogFenceTsNs()))
 	}
 	if oldFromStore {
 		return f.Store.UpdateEntryReplaces(ctx, entry, oldEntry)

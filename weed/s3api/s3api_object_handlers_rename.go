@@ -614,7 +614,7 @@ func (s3a *S3ApiServer) removeRenamedSource(bucket, srcObject string, stored *fi
 		}
 		var changed bool
 		err = s3a.withWriteOwnerFilerClient(owner, func(client filer_pb.SeaweedFilerClient) error {
-			removeErr := s3a.removeDirectoryMarker(ctx, client, routeKey, dir, name, stored, nil)
+			removeErr := s3a.removeDirectoryMarker(ctx, client, routeKey, dir, name, stored, nil, stored.IsDirectory && stored.RemoteEntry != nil)
 			if changed = errors.Is(removeErr, errDirectoryMarkerChanged); !changed {
 				return removeErr
 			}

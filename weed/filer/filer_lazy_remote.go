@@ -393,12 +393,9 @@ func deleteRemoteFileIfUnchanged(ctx context.Context, client remote_storage.Remo
 	return nil
 }
 
-// DeleteFromRemote deletes the object the entry maps to on its mounted remote
-// storage: of a directory the one at its own key, not those below it.
+// DeleteFromRemote deletes the object, or for a directory every object, the
+// entry maps to on its mounted remote storage.
 func (f *Filer) DeleteFromRemote(ctx context.Context, entry *Entry) error {
-	if entry.IsDirectory() {
-		return f.deletePrefixObjectFromRemote(ctx, entry)
-	}
 	_, err := f.maybeDeleteFromRemote(ctx, entry)
 	return err
 }
@@ -466,7 +463,7 @@ func (f *Filer) CopyRemoteOnlyEntry(ctx context.Context, entry *Entry, oldPath, 
 // it. A nil copier means the entry needs no copy; an error means it needs one
 // that cannot be served, which a rename must refuse before committing.
 func (f *Filer) RemoteCopyLocations(ctx context.Context, entry *Entry, oldPath, newPath util.FullPath) (src, dst *remote_pb.RemoteStorageLocation, copier remote_storage.RemoteStorageObjectCopier, err error) {
-	if f.RemoteStorage == nil || !entry.IsInRemoteOnly() || len(entry.Content) > 0 {
+	if f.RemoteStorage == nil || entry.IsDirectory() || !entry.IsInRemoteOnly() || len(entry.Content) > 0 {
 		return nil, nil, nil, nil
 	}
 

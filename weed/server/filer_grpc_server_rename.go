@@ -1460,7 +1460,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	// the way leaves those of what it has done (endFailedRename).
 	targetGone := func() {
 		*metadataEvents = append(*metadataEvents, metadataEvent{
-			oldEntry:        fs.filer.ReplacedForEvent(ctx, existingTarget),
+			oldEntry:        existingTarget,
 			deleteChunks:    true,
 			deleteOldRemote: existingTarget.Remote != nil && copiedRemote == nil && !deferredCopy,
 			// no event is sent of a rename out of the folder of the metadata log
@@ -1473,7 +1473,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		// A remote delete cannot be rolled back with the target's metadata.
 		// The queued target event performs it after commit unless a remote
 		// copy replaces that object (in which case it must be kept).
-		if existingTarget.Remote != nil {
+		if existingTarget.Remote != nil || existingTarget.IsDirectory() {
 			targetCtx = filer.WithKeepRemoteObject(targetCtx)
 		}
 		if copiedRemote != nil || deferredCopy {
@@ -1661,11 +1661,22 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 			return err
 		}
 	}
-	keepOldRemote := copiedRemote != nil || deferredCopy
+	// Nothing writes a folder's own object to its new key, so the old one stays.
+	keepOldRemote := copiedRemote != nil || deferredCopy || entry.IsDirectory()
 
 	if moveFolderSubEntries != nil {
 		if moveChildrenErr := moveFolderSubEntries(); moveChildrenErr != nil {
 			return moveChildrenErr
+		}
+		// removing the old directory on the remote removes every object under
+		// its prefix, the copied children's old keys included, which must wait
+		// for the commit. Those are deleted one by one after it instead, and
+		// nothing else under the prefix is touched.
+		for _, event := range (*metadataEvents)[selfEvent+1:] {
+			if event.deleteOldRemote {
+				keepOldRemote = true
+				break
+			}
 		}
 	}
 

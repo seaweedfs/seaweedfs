@@ -830,16 +830,8 @@ func processDeleteEvent(
 		return nil
 	}
 	glog.V(2).Infof("delete: %s/%s ts_ns=%d", resp.Directory, message.GetOldEntry().GetName(), resp.TsNs)
-	if !message.OldEntry.IsDirectory {
+	if !message.OldEntry.IsDirectory || filer.KeepsRemoteFolder(message.OldEntry) {
 		return deleteEntryObject(filerSource, client, mountedDir, remoteStorageMountLocation, resp)
-	}
-	if filer.HoldsPrefixObject(message.OldEntry) {
-		if err := deleteEntryObject(filerSource, client, mountedDir, remoteStorageMountLocation, resp); err != nil {
-			return err
-		}
-	}
-	if filer.KeepsRemoteFolder(message.OldEntry) {
-		return nil
 	}
 	dest := toRemoteStorageLocation(util.FullPath(mountedDir), util.NewFullPath(resp.Directory, message.OldEntry.Name), remoteStorageMountLocation)
 	glog.V(0).Infof("rmdir  %s", remote_storage.FormatLocation(dest))
@@ -990,7 +982,7 @@ func processUpdateEvent(
 		}
 		return fallback
 	}
-	if proto.Equal(oldDest, dest) && filer.RemovesPrefixObject(message.OldEntry, message.NewEntry) {
+	if proto.Equal(oldDest, dest) && filer.RemovesPrefixObject(message) {
 		return deleteEntryObject(filerSource, client, mountedDir, remoteStorageMountLocation, resp)
 	}
 	if proto.Equal(oldDest, dest) && !shouldSendToRemote(message.NewEntry) {

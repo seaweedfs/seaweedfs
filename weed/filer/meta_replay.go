@@ -460,7 +460,7 @@ func (f *Filer) deleteSweptChild(ctx context.Context, sub *Entry, message *filer
 			f.remoteTombstones.addFromEvent(string(sub.FullPath), sub.IsDirectory(), commitTsNs, streamTsNs)
 		}
 	}
-	if deleteRemote && (!sub.IsDirectory() || sub.holdsPrefixObject()) {
+	if deleteRemote && !sub.IsDirectory() {
 		if remoteErr := f.deleteSweptEntryRemote(ctx, sub); remoteErr != nil {
 			return false, fmt.Errorf("remote delete %s: %w", sub.FullPath, remoteErr)
 		}

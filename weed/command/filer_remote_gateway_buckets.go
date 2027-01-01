@@ -426,7 +426,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					return err
 				}
 				if resp.Directory == message.NewParentPath && message.OldEntry.Name == message.NewEntry.Name {
-					if filer.RemovesPrefixObject(message.OldEntry, message.NewEntry) {
+					if filer.RemovesPrefixObject(message) {
 						return deleteEntryObject(option, client, string(oldBucket), oldRemoteStorageMountLocation, resp)
 					}
 					// update the same entry; the sync-stamp check holds only

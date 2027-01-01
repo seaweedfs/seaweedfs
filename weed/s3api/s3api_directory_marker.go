@@ -367,7 +367,7 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 					refused = code
 					return nil
 				}
-				err := s3a.removeDirectoryMarker(r.Context(), client, routeKey, dir, name, resp.Entry, guard)
+				err := s3a.removeDirectoryMarker(r.Context(), client, routeKey, dir, name, resp.Entry, guard, false)
 				switch {
 				case errors.Is(err, errNoObjectTransaction) && expiration != nil:
 					// The plain delete relies on the object write lock, which an
@@ -438,8 +438,9 @@ var errNoObjectTransaction = errors.New("the filer has no object transactions")
 // The entry read also keeps a filer without it, such as the owner a transaction is
 // passed on to from a failover filer that read it, from deleting nothing and
 // reporting success. A marker other keys are nested under is demoted instead,
-// under the same condition.
-func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_pb.SeaweedFilerClient, routeKey, dir, name string, marker *filer_pb.Entry, guard *filer_pb.WriteCondition) error {
+// under the same condition. A rename keeps the object that a remote mount has for the
+// marker, as the remote may not have the new one.
+func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_pb.SeaweedFilerClient, routeKey, dir, name string, marker *filer_pb.Entry, guard *filer_pb.WriteCondition, keepRemoteObject bool) error {
 	lockKey := string(util.NewFullPath(dir, name))
 	asRead := &filer_pb.WriteCondition{Clauses: append(slices.Clone(guard.GetClauses()),
 		&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: marker})}
@@ -447,7 +448,7 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 		RequestId: uuid.NewString(),
 		LockKey:   lockKey,
 		RouteKey:  routeKey,
-		Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: true, Condition: asRead}},
+		Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: true, KeepRemoteObject: keepRemoteObject, Condition: asRead}},
 	})
 	switch {
 	case err != nil:
@@ -467,6 +468,9 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 
 	demoted := proto.Clone(marker).(*filer_pb.Entry)
 	clearDirectoryMarkerMetadata(demoted)
+	if keepRemoteObject {
+		demoted.RemoteEntry = &filer_pb.RemoteEntry{StorageName: marker.GetRemoteEntry().GetStorageName()} // as a plain directory has it
+	}
 	resp, err = sendObjectTransaction(ctx, client, &filer_pb.ObjectTransactionRequest{
 		RequestId: uuid.NewString(),
 		LockKey:   lockKey,

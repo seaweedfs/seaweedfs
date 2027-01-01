@@ -510,6 +510,33 @@ func TestRenameBesideNestedKeysInARemoteMount(t *testing.T) {
 	}
 }
 
+// A folder that loses its object to a delete has no remote entry any more, by which the
+// filer deletes the remote object. A rename leaves it one: the remote object stays.
+func TestRemoteEntryOfAFolderThatLosesItsObject(t *testing.T) {
+	for name, renamed := range map[string]bool{"deleted": false, "renamed": true} {
+		t.Run(name, func(t *testing.T) {
+			filer := newStampingFiler(t)
+			s3a := newPutTestServer(t, startFakeFiler(t, filer))
+			src := &filer_pb.Entry{Name: "src", Attributes: &filer_pb.FuseAttributes{FileSize: 5}, Content: []byte("local"),
+				RemoteEntry: &filer_pb.RemoteEntry{StorageName: "cloud", RemoteSize: 5}}
+			src.MarkPrefixObject()
+			filer.entries["/buckets/b/src"] = cloneProtoEntry(src)
+			filer.entries["/buckets/b/src/x"] = &filer_pb.Entry{Name: "x", Attributes: &filer_pb.FuseAttributes{}}
+			if renamed {
+				require.NoError(t, s3a.removeRenamedSource("b", "src", src))
+			} else {
+				require.NoError(t, s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+					return demoteDirectoryMarkerToImplicitDirectory(context.Background(), client, "/buckets/b", "src")
+				}))
+			}
+			folder := filer.entries["/buckets/b/src"]
+			require.NotNil(t, folder)
+			require.False(t, folder.IsDirectoryKeyObject())
+			require.Equal(t, renamed, folder.RemoteEntry != nil)
+		})
+	}
+}
+
 // A source that its write owner does not have yet is removed from the default filer.
 func TestRenameRemovesASourceTheOwnerMisses(t *testing.T) {
 	gateway, owner := newStampingFiler(t), newStampingFiler(t)

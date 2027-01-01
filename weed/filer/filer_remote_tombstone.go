@@ -571,7 +571,7 @@ func (f *Filer) onRemoteDeletionEvents(event *filer_pb.SubscribeMetadataResponse
 	if message.OldEntry != nil && !IsMetadataOnlyDelete(message.OldEntry) {
 		sourcePath := filer_pb.MetadataEventSourceFullPath(event)
 		gone := message.NewEntry == nil || sourcePath != filer_pb.MetadataEventTargetFullPath(event)
-		if gone || RemovesPrefixObject(message.OldEntry, message.NewEntry) {
+		if gone || RemovesPrefixObject(message) {
 			if f.RemoteStorage != nil && f.remoteTombstones != nil {
 				if _, remoteLoc := f.RemoteStorage.FindMountDirectory(util.FullPath(sourcePath)); remoteLoc != nil {
 					goneFolder := gone && message.OldEntry.IsDirectory && !KeepsRemoteFolder(message.OldEntry)

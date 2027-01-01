@@ -478,73 +478,32 @@ func TestRenameCachedEntryIsNoLongerSynced(t *testing.T) {
 	assert.Equal(t, []string{"delete origin/src/a.jpg"}, client.recorded())
 }
 
-// prefixObjectAt is entry as a directory that other keys are below.
-func prefixObjectAt(entry *filer.Entry) *filer.Entry {
-	entry.Mode |= os.ModeDir | 0111
-	entry.Extended = map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")}
-	return entry
-}
-
-func TestRenamedFolderTakesItsObjectAlong(t *testing.T) {
-	for name, cached := range map[string]bool{"remote only": false, "cached": true} {
+// Nothing writes the object of a folder to its new key, so a rename leaves what the
+// remote has at the old key and at that of a folder it replaces.
+func TestRenameKeepsTheRemoteObjectOfAFolder(t *testing.T) {
+	folder := func(path string, inode uint64, stamped bool) *filer.Entry {
+		entry := remoteOnlyRenameEntry(path, inode)
+		entry.Mode |= os.ModeDir | 0111
+		entry.Extended = map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")}
+		entry.Chunks = []*filer_pb.FileChunk{{FileId: "1,ab", Size: 10}}
+		if !stamped {
+			entry.Remote = nil
+		}
+		return entry
+	}
+	for name, stamped := range map[string]bool{"uploaded": true, "written since": false} {
 		t.Run(name, func(t *testing.T) {
 			client := copyingRenameRemoteClient{&renameRemoteClient{}}
 			server, store := newRenameRemoteTestServer(t, client)
-			object := prefixObjectAt(remoteOnlyRenameEntry("/buckets/b/src/key", 101))
-			if cached {
-				object.Chunks = []*filer_pb.FileChunk{{FileId: "1,ab", Size: 10}}
-			}
-			store.entries["/buckets/b/src/key"] = object
+			store.entries["/buckets/b/src/key"] = folder("/buckets/b/src/key", 101, stamped)
 			store.entries["/buckets/b/src/key/a.jpg"] = remoteOnlyRenameEntry("/buckets/b/src/key/a.jpg", 102)
+			store.entries["/buckets/b/dst/key"] = folder("/buckets/b/dst/key", 103, stamped)
 
 			require.NoError(t, renameFile(server, "/buckets/b/src/key", "/buckets/b/dst/key"))
 
-			want := []string{
-				"copy origin/src/key/a.jpg origin/dst/key/a.jpg",
-				"delete origin/src/key",
-				"delete origin/src/key/a.jpg",
-			}
-			if !cached {
-				want = append(want, "copy origin/src/key origin/dst/key")
-			}
-			assert.ElementsMatch(t, want, client.recorded())
-			moved, err := store.FindEntry(context.Background(), "/buckets/b/dst/key")
-			require.NoError(t, err)
-			assert.Equal(t, cached, len(moved.GetChunks()) > 0)
-			if !cached {
-				assert.Equal(t, `"copy"`, moved.Remote.RemoteETag)
-			}
-		})
-	}
-}
-
-func TestRenameOverAnEmptyFolderKeepsWhatTheRemoteHasBelowIt(t *testing.T) {
-	plain := newDirectoryEntry("/buckets/b/dst/key", 103)
-	plain.Remote = &filer_pb.RemoteEntry{StorageName: "r1"} // as remote.meta.sync stores it
-	for name, tt := range map[string]struct {
-		target *filer.Entry
-		want   []string
-	}{
-		"plain":      {plain, nil},
-		"its object": {prefixObjectAt(remoteOnlyRenameEntry("/buckets/b/dst/key", 103)), []string{"delete origin/dst/key"}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			client := &renameRemoteClient{}
-			server, store := newRenameRemoteTestServer(t, client)
-			store.entries["/buckets/b/src/key"] = newDirectoryEntry("/buckets/b/src/key", 101)
-			store.entries["/buckets/b/dst/key"] = tt.target
-
-			queue := &captureQueue{}
-			swapNotificationQueue(t, queue)
-
-			require.NoError(t, renameFile(server, "/buckets/b/src/key", "/buckets/b/dst/key"))
-
-			assert.Equal(t, tt.want, client.recorded())
-			events := queue.snapshot()
-			require.Len(t, events, 2)
-			replaced := events[0].notification.OldEntry
-			assert.True(t, filer.KeepsRemoteFolder(replaced) && filer.IsEmptyFolderDelete(replaced))
-			assert.Equal(t, tt.want == nil, filer.IsMetadataOnlyDelete(replaced))
+			assert.NotContains(t, client.recorded(), "delete origin/src/key")
+			assert.NotContains(t, client.recorded(), "delete origin/dst/key")
+			assert.Contains(t, client.recorded(), "copy origin/src/key/a.jpg origin/dst/key/a.jpg")
 		})
 	}
 }

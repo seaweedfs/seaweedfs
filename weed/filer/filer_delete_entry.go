@@ -152,18 +152,6 @@ func (f *Filer) folderDeleteContext(ctx context.Context, folder *Entry) context.
 	return f.emptyFolderDeleteContext(ctx, folder.FullPath)
 }
 
-// ReplacedForEvent returns entry, which a rename replaced, for the event of its
-// delete: a folder was empty, and what the remote has below it stays.
-func (f *Filer) ReplacedForEvent(ctx context.Context, entry *Entry) *Entry {
-	if !entry.IsDirectory() || !f.IsUnderRemoteMount(entry.FullPath) {
-		return entry
-	}
-	if _, marked := entry.Extended[ExtKeepRemoteObjectKey]; !marked {
-		entry = deleteEventEntry(f.folderDeleteContext(ctx, entry), entry)
-	}
-	return MarkedForEvent(entry, ExtEmptyFolderDeleteKey)
-}
-
 // IsUnderRemoteMount reports whether p is a remote mount directory or lies under one.
 func (f *Filer) IsUnderRemoteMount(p util.FullPath) bool {
 	if f.RemoteStorage == nil {

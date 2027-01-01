@@ -1,7 +1,6 @@
 package filer
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -20,59 +19,38 @@ func HoldsPrefixObject(entry *filer_pb.Entry) bool {
 }
 
 func (entry *Entry) holdsPrefixObject() bool {
-	return entry.keepsPrefixObject() || entry.IsDirectory() && entry.IsInRemoteOnly()
-}
-
-// keepsPrefixObject leaves out an object that only its remote stamp tells of.
-func (entry *Entry) keepsPrefixObject() bool {
 	_, marked := entry.Extended[s3_constants.SeaweedFSPrefixObject]
-	return entry.IsDirectory() && (marked || len(entry.GetChunks()) > 0)
+	return entry.IsDirectory() && (marked || len(entry.GetChunks()) > 0 || entry.IsInRemoteOnly())
 }
 
-// takesPrefixObjectOff reports whether writing newEntry over oldEntry deletes the
-// object of a directory that stays. The S3 gateway leaves the remote stamp of that
-// object on newEntry, but not its size.
-func takesPrefixObjectOff(oldEntry, newEntry *Entry) bool {
-	if !oldEntry.holdsPrefixObject() || !newEntry.IsDirectory() || newEntry.keepsPrefixObject() {
+// RemovesPrefixObject reports whether the change of a directory in place deleted the
+// object at its key. An object that is uncached or refreshed from the remote loses its
+// chunks too, but not its remote entry. What filer.sync brings does not say so: the
+// other cluster may have had no object there. In doubt the remote object stays.
+func RemovesPrefixObject(message *filer_pb.EventNotification) bool {
+	oldEntry, newEntry := message.OldEntry, message.NewEntry
+	if message.IsFromOtherCluster || !HoldsPrefixObject(oldEntry) || !newEntry.GetIsDirectory() {
 		return false
 	}
-	return oldEntry.keepsPrefixObject() || !newEntry.IsInRemoteOnly() || newEntry.FileSize == 0
+	_, marked := oldEntry.Extended[s3_constants.SeaweedFSPrefixObject]
+	return (marked || oldEntry.RemoteEntry != nil) &&
+		newEntry.RemoteEntry == nil && !newEntry.IsPrefixObject() && len(newEntry.Content) == 0
 }
 
-// RemovesPrefixObject reports whether a change from oldEntry to newEntry, nil for a
-// delete, leaves no object at the key of the directory oldEntry was.
-func RemovesPrefixObject(oldEntry, newEntry *filer_pb.Entry) bool {
-	return HoldsPrefixObject(oldEntry) && !HoldsPrefixObject(newEntry)
-}
-
-// takeOffPrefixObject completes the write of newEntry, which takes the object off
-// the directory oldEntry: the remote object goes first, as with a file.
-func (f *Filer) takeOffPrefixObject(ctx context.Context, oldEntry, newEntry *Entry, isFromOtherCluster bool) error {
-	if !isFromOtherCluster {
-		if err := f.deletePrefixObjectFromRemote(ctx, oldEntry); err != nil {
-			return err
-		}
-	}
-	// the event has the stamp of newEntry
-	f.noteRemoteDeletion(newEntry.FullPath, false, cmp.Or(newEntry.CommitTsNs, f.LogFenceTsNs()))
-	newEntry.Remote, newEntry.FileSize = nil, 0
-	return nil
-}
-
-// holdsRemotePrefixObject reports a directory under a remote mount, and not the
-// mount directory, that holds an object.
+// holdsRemotePrefixObject reports a directory under a remote mount that holds an
+// object. A mount directory has no key on its remote, nor on that of a mount around it.
 func (f *Filer) holdsRemotePrefixObject(entry *Entry) bool {
 	if f.RemoteStorage == nil || !entry.holdsPrefixObject() {
 		return false
 	}
-	_, remoteLoc := f.RemoteStorage.FindMountDirectory(entry.FullPath)
-	return remoteLoc != nil
+	mountDir, remoteLoc := f.RemoteStorage.FindMountDirectory(entry.FullPath + "/")
+	return remoteLoc != nil && mountDir != entry.FullPath
 }
 
 // dropRemoteObject leaves the directory entry with what the filer has of its
 // object, which is nothing if only the remote had it.
 func (entry *Entry) dropRemoteObject() {
-	if entry.IsInRemoteOnly() {
+	if entry.IsInRemoteOnly() && len(entry.Content) == 0 {
 		entry.Extended = maps.Clone(entry.Extended)
 		delete(entry.Extended, s3_constants.SeaweedFSPrefixObject)
 		entry.FileSize, entry.Mime, entry.Md5 = 0, "", nil
@@ -84,7 +62,7 @@ func (entry *Entry) dropRemoteObject() {
 // that holds one, and nothing below it. Unlike a file, such an entry is not
 // uploaded again when it is written, so it can have an object without a stamp.
 func (f *Filer) deletePrefixObjectFromRemote(ctx context.Context, entry *Entry) error {
-	if f.RemoteStorage == nil || !entry.holdsPrefixObject() {
+	if !f.holdsRemotePrefixObject(entry) {
 		return nil
 	}
 	client, objectLoc, err := f.remoteStorageObject(ctx, entry)

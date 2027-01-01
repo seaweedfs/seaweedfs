@@ -300,6 +300,7 @@ func clearDirectoryMarkerMetadata(entry *filer_pb.Entry) {
 	entry.Attributes.FileSize = 0
 	entry.Content = nil
 	entry.Chunks = nil
+	entry.RemoteEntry = nil // tells the filer that the object is deleted, not uncached
 
 	if len(entry.Extended) == 0 {
 		return

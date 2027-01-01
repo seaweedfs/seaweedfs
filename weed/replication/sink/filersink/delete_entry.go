@@ -57,7 +57,8 @@ func (fs *FilerSink) deleteEntry(key string, oldEntry *filer_pb.Entry, deleteInc
 		IgnoreRecursiveError: true,
 		IsFromOtherCluster:   true,
 		Signatures:           signatures,
-		KeepRemoteObject:     keepRemoteObject,
+		// the folder that was empty on the source can be an object here
+		KeepRemoteObject: keepRemoteObject || filer.IsEmptyFolderDelete(oldEntry) && !filer.HoldsPrefixObject(oldEntry),
 	}
 	changedMeanwhile := func(err error) bool {
 		return errors.Is(err, errGoneMeanwhile) || len(request.ExpectedExtended) > 0 && status.Code(err) == codes.FailedPrecondition

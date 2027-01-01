@@ -51,6 +51,10 @@ func TestDeletedPrefixObjectIsWrittenBack(t *testing.T) {
 	}
 	rewritten := proto.Clone(object).(*filer_pb.Entry)
 	rewritten.RemoteEntry = nil
+	unmarked := proto.Clone(object).(*filer_pb.Entry)
+	unmarked.Extended, unmarked.Chunks = nil, []*filer_pb.FileChunk{{FileId: "1,01", Size: 1}}
+	refreshed := proto.Clone(unmarked).(*filer_pb.Entry)
+	refreshed.Chunks, refreshed.RemoteEntry = nil, &filer_pb.RemoteEntry{RemoteETag: "etag"}
 	plain := &filer_pb.Entry{Name: "key", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
 
 	for name, tt := range map[string]struct {
@@ -62,11 +66,12 @@ func TestDeletedPrefixObjectIsWrittenBack(t *testing.T) {
 		"empty":                        {marked("folder"), nil, "etag", true, nil},
 		"empty, changed on the remote": {marked("folder"), nil, "other", false, nil},
 		"empty, metadata only":         {marked("true"), nil, "etag", false, nil},
-		"with what was in it":          {object, nil, "etag", true, []string{key}},
+		"with what was in it":          {object, nil, "etag", false, []string{key}},
 		"plain folder":                 {plain, nil, "etag", false, []string{key}},
 		"folder stays":                 {object, plain, "etag", true, nil},
 		"folder stays, no stamp":       {rewritten, plain, "etag", false, nil},
 		"still an object":              {object, rewritten, "etag", false, nil},
+		"refreshed, no mark":           {unmarked, refreshed, "etag", false, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			for _, daemon := range []string{"sync", "gateway"} {
@@ -115,11 +120,28 @@ func TestDeletedPrefixObjectIsWrittenBack(t *testing.T) {
 	}
 }
 
+// What filer.sync brings is not the delete of an object that only this cluster has.
+func TestFolderOfAnotherClusterDeletesNoObject(t *testing.T) {
+	object := &filer_pb.Entry{Name: "key", Attributes: &filer_pb.FuseAttributes{}, RemoteEntry: &filer_pb.RemoteEntry{RemoteETag: "etag", RemoteSize: 1}}
+	object.MarkPrefixObject()
+	remote := &folderRecordingRemote{recordingRemote: recordingRemote{objects: map[string][]byte{"/dir/key": []byte("x")}, statETag: "etag"}}
+	event := &filer_pb.SubscribeMetadataResponse{Directory: "/buckets/b/dir", EventNotification: &filer_pb.EventNotification{
+		OldEntry: object, NewEntry: &filer_pb.Entry{Name: "key", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+		NewParentPath: "/buckets/b/dir", IsFromOtherCluster: true}}
+	if err := processUpdateEvent(&stubFilerClient{}, &stubFilerClient{}, "", remote, "/buckets/b", &remote_pb.RemoteStorageLocation{Name: "r", Bucket: "b", Path: "/"}, event); err != nil {
+		t.Fatal(err)
+	}
+	if len(remote.deletes) != 0 {
+		t.Errorf("deletes = %v, want none", remote.deletes)
+	}
+}
+
 // The folder that is mounted has no key on the remote.
 func TestDeletedMountFolderHasNoObject(t *testing.T) {
 	remote := &folderRecordingRemote{}
 	entry := &filer_pb.Entry{Name: "mnt"}
 	entry.MarkPrefixObject()
+	entry.Extended[filer.ExtKeepRemoteObjectKey] = []byte("folder")
 	event := &filer_pb.SubscribeMetadataResponse{Directory: "/data", EventNotification: &filer_pb.EventNotification{OldEntry: entry}}
 	location := &remote_pb.RemoteStorageLocation{Name: "r", Bucket: "b", Path: "/prefix"}
 	if err := processDeleteEvent(&stubFilerClient{}, remote, "/data/mnt", location, event); err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"strings"
 	"testing"
@@ -12,8 +13,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 // keyedRemoteClient holds objects by path, and deletes them as the S3 client does.
@@ -143,7 +146,7 @@ func TestPrefixObjectStaysWhenTheRemoteDeleteFails(t *testing.T) {
 // has other keys below it.
 func plainFolder(store *stubFilerStore) *Entry {
 	stored := store.getEntry(string(prefixObjectPath))
-	return &Entry{FullPath: stored.FullPath, Attr: Attr{Mode: stored.Mode, Mtime: stored.Mtime, Crtime: stored.Crtime}, Remote: stored.Remote}
+	return &Entry{FullPath: stored.FullPath, Attr: Attr{Mode: stored.Mode, Mtime: stored.Mtime, Crtime: stored.Crtime}}
 }
 
 func TestPrefixObjectTakenOffItsFolderIsDeletedOnTheRemote(t *testing.T) {
@@ -170,6 +173,49 @@ func TestPrefixObjectTakenOffItsFolderIsDeletedOnTheRemote(t *testing.T) {
 			require.Contains(t, remote.objects, "/d/key", "an empty folder deletes nothing on the remote")
 		})
 	}
+}
+
+// An older release did not mark such an entry. One that keeps its remote entry leaves
+// open what happened to the object, which then stays.
+func TestUnmarkedPrefixObjectTakenOffItsFolder(t *testing.T) {
+	for name, gone := range map[string]bool{"without the remote entry": true, "with the remote entry": false} {
+		t.Run(name, func(t *testing.T) {
+			f, store, remote := newPrefixObjectFiler(t, nil)
+			stored := store.getEntry(string(prefixObjectPath)).ShallowClone()
+			stored.Extended = nil
+			require.NoError(t, store.InsertEntry(context.Background(), stored))
+			folder := plainFolder(store)
+			if !gone {
+				folder.Remote = stored.Remote
+			}
+			message := &filer_pb.EventNotification{OldEntry: stored.ToProtoEntry(), NewEntry: folder.ToProtoEntry()}
+			require.Equal(t, gone, RemovesPrefixObject(message))
+			require.NoError(t, f.UpdateEntry(context.Background(), stored, folder, false))
+			require.Equal(t, gone, remote.objects["/d/key"] == nil)
+		})
+	}
+}
+
+// The directory of a mount is not an object of the mount around it.
+func TestMountFolderIsNoObjectOfTheMountAroundIt(t *testing.T) {
+	f, store, remote := newPrefixObjectFiler(t, nil)
+	f.RemoteStorage.mapDirectoryToRemoteStorage(prefixObjectPath, &remote_pb.RemoteStorageLocation{Name: "tombstonestore", Bucket: "inner", Path: "/"})
+	stored := store.getEntry(string(prefixObjectPath))
+	require.NoError(t, f.UpdateEntry(context.Background(), stored, plainFolder(store), false))
+	require.NoError(t, store.InsertEntry(context.Background(), stored))
+	ctx, events := WithMetadataEventSink(context.Background())
+	require.NoError(t, f.DeleteEntryMetaAndData(ctx, prefixObjectPath, false, true, false, false, nil, time.Time{}))
+	require.Empty(t, remote.deleteCalls)
+	require.True(t, IsMetadataOnlyDelete(events.Last().EventNotification.OldEntry))
+}
+
+func TestFolderPutBackKeepsItsInlineContent(t *testing.T) {
+	entry := &Entry{FullPath: prefixObjectPath, Attr: Attr{Mode: os.ModeDir | 0750, FileSize: 3}, Content: []byte("abc"),
+		Extended: map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")}, Remote: &filer_pb.RemoteEntry{RemoteSize: 3}}
+	entry.dropRemoteObject()
+	require.Nil(t, entry.Remote)
+	require.True(t, entry.holdsPrefixObject())
+	require.EqualValues(t, 3, entry.FileSize)
 }
 
 func TestFolderUpdateKeepsThePrefixObjectOnTheRemote(t *testing.T) {
@@ -229,17 +275,6 @@ func TestPeerTakesThePrefixObjectOffTheFolderEvent(t *testing.T) {
 	requireObjectGone(t, peer)
 }
 
-func TestSweepDeletesAPrefixObjectOnTheRemote(t *testing.T) {
-	f, store, remote := newPrefixObjectFiler(t, nil)
-	f.EntryLockTable = util.NewLockTable[util.FullPath]()
-	kept, err := f.deleteReplayedFolderChildren(context.Background(), "/buckets/mybucket/d",
-		&filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: "d", IsDirectory: true}}, 0, 0, nil)
-	require.NoError(t, err)
-	require.False(t, kept)
-	require.Nil(t, store.getEntry(string(prefixObjectPath)))
-	require.NotContains(t, remote.objects, "/d/key")
-}
-
 // A folder that got a key while it was deleted is put back, without the object that
 // is no longer on the remote.
 func TestFolderPutBackHasNoPrefixObject(t *testing.T) {
@@ -264,4 +299,130 @@ func TestFolderPutBackHasNoPrefixObject(t *testing.T) {
 	require.NotNil(t, kept)
 	require.Equal(t, uint32(1001), kept.Uid)
 	require.False(t, kept.holdsPrefixObject())
+}
+
+// Only a delete takes the remote object away. Every other writer of such an entry is
+// here, with what it leaves: the object stays for the filer, its peers and the
+// daemons that write back by the events.
+func TestPrefixObjectStaysOnTheRemote(t *testing.T) {
+	const mark = s3_constants.SeaweedFSPrefixObject
+	stored := map[string]func(*Entry){
+		"cached":                      nil,
+		"remote only":                 func(e *Entry) { e.Chunks, e.Remote.LastLocalSyncTsNs = nil, 0 },
+		"empty":                       func(e *Entry) { e.Chunks, e.FileSize, e.Remote.RemoteSize = nil, 0, 0 },
+		"cached, by an older release": func(e *Entry) { delete(e.Extended, mark) },
+		"remote only, by an older release": func(e *Entry) {
+			e.Chunks, e.Remote.LastLocalSyncTsNs = nil, 0
+			delete(e.Extended, mark)
+		},
+	}
+	refreshed := func(size int64) func(*Entry) {
+		return func(e *Entry) {
+			e.Remote = &filer_pb.RemoteEntry{StorageName: "tombstonestore", RemoteMtime: 1800000000, RemoteSize: size, RemoteETag: "b"}
+			e.Chunks, e.Content, e.Md5, e.FileSize, e.Mtime = nil, nil, nil, uint64(size), time.Unix(1800000000, 0)
+		}
+	}
+	otherCluster := func(e *Entry) { e.Chunks, e.Remote, e.Extended, e.FileSize, e.Mime = nil, nil, nil, 0, "" }
+	writes := map[string]func(*Entry){
+		"remote.meta.sync, remote.mount, remote.cache: refreshed": refreshed(7),
+		"remote.meta.sync: refreshed, empty on the remote":        refreshed(0),
+		"remote.uncache, eviction":                                func(e *Entry) { e.Chunks, e.Remote.LastLocalSyncTsNs = nil, 0 },
+		"remote.cache": func(e *Entry) {
+			e.Chunks, e.Remote.LastLocalSyncTsNs = []*filer_pb.FileChunk{{FileId: "2,cd", Size: 11}}, time.Now().UnixNano()
+		},
+		"filer.remote.sync: stamped": func(e *Entry) {
+			e.Remote = &filer_pb.RemoteEntry{StorageName: "tombstonestore", RemoteSize: 11, RemoteETag: "c", LastLocalSyncTsNs: time.Now().UnixNano()}
+			delete(e.Extended, ExtRemoteRenameSourceKey)
+		},
+		"tags":         func(e *Entry) { e.Extended["X-Amz-Tagging-class"] = []byte("two") },
+		"tags removed": func(e *Entry) { delete(e.Extended, "X-Amz-Tagging-class") },
+		"ACL, owner": func(e *Entry) {
+			e.Extended[s3_constants.ExtAmzOwnerKey], e.Extended[s3_constants.ExtAmzAclKey] = []byte("me"), []byte("[]")
+		},
+		"retention, legal hold": func(e *Entry) {
+			e.Extended[s3_constants.ExtObjectLockModeKey], e.Extended[s3_constants.ExtLegalHoldKey] = []byte("GOVERNANCE"), []byte("ON")
+		},
+		"mode, times": func(e *Entry) { e.Mode, e.Uid, e.Mtime = os.ModeDir|0700, 7, time.Now() },
+		"another object put in its place": func(e *Entry) {
+			e.Chunks, e.Remote = []*filer_pb.FileChunk{{FileId: "3,ef", Size: 5}}, nil
+			e.Extended = map[string][]byte{mark: []byte("true")}
+		},
+		"an empty object put in its place": func(e *Entry) {
+			e.Chunks, e.Remote, e.FileSize = nil, nil, 0
+			e.Extended = map[string][]byte{mark: []byte("true")}
+		},
+		"filer.sync: a plain folder of the other cluster": otherCluster,
+	}
+	for storedAs, shape := range stored {
+		for writer, write := range writes {
+			t.Run(storedAs+"/"+writer, func(t *testing.T) {
+				f, store, remote := newPrefixObjectFiler(t, nil)
+				ctx := context.Background()
+				oldEntry := store.getEntry(string(prefixObjectPath)).ShallowClone()
+				oldEntry.Extended, oldEntry.Remote = maps.Clone(oldEntry.Extended), proto.Clone(oldEntry.Remote).(*filer_pb.RemoteEntry)
+				oldEntry.Remote.LastLocalSyncTsNs = time.Now().UnixNano()
+				if shape != nil {
+					shape(oldEntry)
+				}
+				require.NoError(t, store.InsertEntry(ctx, oldEntry))
+				newEntry := oldEntry.ShallowClone()
+				newEntry.Extended, newEntry.Remote = maps.Clone(oldEntry.Extended), proto.Clone(oldEntry.Remote).(*filer_pb.RemoteEntry)
+				write(newEntry)
+				isFromOtherCluster := strings.HasPrefix(writer, "filer.sync:")
+				message := &filer_pb.EventNotification{OldEntry: oldEntry.ToProtoEntry(), NewEntry: newEntry.ToProtoEntry(),
+					NewParentPath: "/buckets/mybucket/d", IsFromOtherCluster: isFromOtherCluster}
+
+				require.NoError(t, f.UpdateEntry(ctx, oldEntry, newEntry, isFromOtherCluster))
+				require.Empty(t, remote.deleteCalls)
+				require.Empty(t, remote.removeCalls)
+				require.False(t, RemovesPrefixObject(message))
+				require.True(t, proto.Equal(message.NewEntry, newEntry.ToProtoEntry()), "the entry is stored as it was written")
+
+				event := &filer_pb.SubscribeMetadataResponse{Directory: "/buckets/mybucket/d", TsNs: time.Now().UnixNano(), EventNotification: message}
+				require.NoError(t, f.replay("peer:8888", event, nil))
+				f.onMetadataChangeEvent(event)
+				require.Empty(t, remote.deleteCalls)
+				require.Contains(t, remote.objects, "/d/key")
+			})
+		}
+	}
+}
+
+func TestPrefixObjectStaysOnTheRemoteWithoutADelete(t *testing.T) {
+	deletePath := func(ctx context.Context, f *Filer, path util.FullPath, isRecursive bool) error {
+		return f.DeleteEntryMetaAndData(ctx, path, isRecursive, true, false, false, nil, time.Time{})
+	}
+	for name, act := range map[string]func(t *testing.T, f *Filer, store *stubFilerStore) error{
+		"remote.meta.sync drops what it listed": func(t *testing.T, f *Filer, store *stubFilerStore) error {
+			return deletePath(WithKeepRemoteObject(context.Background()), f, prefixObjectPath, false)
+		},
+		"remote.unmount, purge": func(t *testing.T, f *Filer, store *stubFilerStore) error {
+			f.RemoteStorage = NewFilerRemoteStorage()
+			return deletePath(context.Background(), f, "/buckets/mybucket", true)
+		},
+		"TTL": func(t *testing.T, f *Filer, store *stubFilerStore) error {
+			entry := store.getEntry(string(prefixObjectPath)).ShallowClone()
+			entry.TtlSec, entry.Crtime = 1, time.Unix(1, 0)
+			require.NoError(t, store.InsertEntry(context.Background(), entry))
+			found, err := f.FindEntry(context.Background(), prefixObjectPath)
+			require.NoError(t, err)
+			require.True(t, found.holdsPrefixObject())
+			_, _, err = f.ListDirectoryEntries(context.Background(), "/buckets/mybucket/d", "", true, 10, "", "", "")
+			return err
+		},
+		"a peer's delete, replayed": func(t *testing.T, f *Filer, store *stubFilerStore) error {
+			deleted := store.getEntry(string(prefixObjectPath))
+			return f.replay("peer:8888", &filer_pb.SubscribeMetadataResponse{
+				Directory: "/buckets/mybucket/d", TsNs: time.Now().UnixNano(),
+				EventNotification: &filer_pb.EventNotification{OldEntry: deleteEventEntry(f.folderDeleteContext(context.Background(), deleted), deleted).ToProtoEntry()},
+			}, nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, store, remote := newPrefixObjectFiler(t, nil)
+			require.NoError(t, act(t, f, store))
+			require.Empty(t, remote.deleteCalls)
+			require.Empty(t, remote.removeCalls)
+		})
+	}
 }
