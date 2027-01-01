@@ -471,6 +471,9 @@ func TestExtractZipMembersStayOutOfReservedFolders(t *testing.T) {
 func TestExtractZipMembersNeedPermissionForTheirACL(t *testing.T) {
 	const keepPrivate = `{"Effect":"Deny","Action":"s3:PutObjectAcl","Resource":"arn:aws:s3:::b/dir/private*"}`
 	const keepPrivateWrites = `{"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/dir/private*","Condition":{"StringEquals":{"s3:x-amz-acl":"public-read"}}}`
+	const keepUntagged = `{"Effect":"Deny","Action":"s3:PutObjectAcl","Resource":"arn:aws:s3:::b/dir/*","Condition":{"StringNotEquals":{"s3:ExistingObjectTag/class":"public"}}}`
+	const keepTagged = `{"Effect":"Deny","Action":"s3:PutObjectAcl","Resource":"arn:aws:s3:::b/dir/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/class":"private"}}}`
+	publicTags := map[string]string{"open.txt": "public", "opened": "public", "private.txt": "private", "privates": "private", "archive.zip": "public"}
 	allow := func(actions string) string {
 		return `{"Effect":"Allow","Action":[` + actions + `],"Resource":"arn:aws:s3:::b/*"}`
 	}
@@ -481,6 +484,7 @@ func TestExtractZipMembersNeedPermissionForTheirACL(t *testing.T) {
 		name, userPolicy, bucketPolicy string
 		actions                        []Action
 		authOff                        bool
+		stored                         map[string]string
 	}{
 		{name: "user policy", userPolicy: writes + "," + keepPrivate},
 		{name: "condition of a user policy", userPolicy: writes + "," + keepPrivateWrites},
@@ -488,6 +492,10 @@ func TestExtractZipMembersNeedPermissionForTheirACL(t *testing.T) {
 		{name: "bucket policy", actions: []Action{"Write:b", "WriteAcp:b"}, bucketPolicy: keepPrivate},
 		{name: "bucket policy for an administrator", actions: []Action{s3_constants.ACTION_ADMIN}, bucketPolicy: keepPrivate},
 		{name: "bucket policy, authentication off", authOff: true, bucketPolicy: keepPrivate},
+		{name: "tags of the stored objects", actions: []Action{"Write:b", "WriteAcp:b"}, bucketPolicy: keepUntagged, stored: publicTags},
+		{name: "denied tag of the stored objects", actions: []Action{"Write:b", "WriteAcp:b"}, bucketPolicy: keepTagged, stored: publicTags},
+		{name: "tags of the stored objects for an administrator", actions: []Action{s3_constants.ACTION_ADMIN}, bucketPolicy: keepUntagged, stored: publicTags},
+		{name: "tags of the stored objects, authentication off", authOff: true, bucketPolicy: keepUntagged, stored: publicTags},
 		{name: "actions", actions: []Action{"Write:b", "WriteAcp:b/dir/archive*", "WriteAcp:b/dir/open*"}},
 	} {
 		for _, acl := range []string{"none", "header", "query"} {
@@ -495,6 +503,16 @@ func TestExtractZipMembersNeedPermissionForTheirACL(t *testing.T) {
 				s3a, filerImpl := newExtractTestServer(t)
 				s3a.policyEngine = NewBucketPolicyEngine()
 				s3a.iam.policyEngine = s3a.policyEngine
+				s3a.iam.objectEntryForPolicy = s3a.objectEntryForPolicy
+				for name, class := range tc.stored {
+					marker := !strings.Contains(name, ".")
+					entry := &filer_pb.Entry{Name: name, IsDirectory: marker, Attributes: &filer_pb.FuseAttributes{},
+						Extended: map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "class": []byte(class)}}
+					if marker {
+						entry.Attributes.Mime = s3_constants.FolderMimeType
+					}
+					filerImpl.entries["/buckets/b/dir/"+name] = entry
+				}
 				if tc.bucketPolicy != "" {
 					statement := strings.Replace(tc.bucketPolicy, `{"Effect"`, `{"Principal":"*","Effect"`, 1)
 					require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy("b", document(statement)))
@@ -527,8 +545,11 @@ func TestExtractZipMembersNeedPermissionForTheirACL(t *testing.T) {
 				s3a.iam.Auth(s3a.PutObjectHandler, s3_constants.ACTION_WRITE)(rec, r)
 
 				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-				for key, stored := range map[string]bool{"open.txt": true, "opened": true, "private.txt": acl == "none", "privates": acl == "none"} {
-					require.Equal(t, stored, filerImpl.entries["/buckets/b/dir/"+key] != nil, "%s: %s", key, rec.Body.String())
+				for key, written := range map[string]bool{"open.txt": true, "opened": true, "private.txt": acl == "none", "privates": acl == "none"} {
+					entry := filerImpl.entries["/buckets/b/dir/"+key]
+					// What was stored before has the tag, and what replaces it has none.
+					_, kept := entry.GetExtended()[s3_constants.AmzObjectTaggingPrefix+"class"]
+					require.Equal(t, written, entry != nil && !kept, "%s: %s", key, rec.Body.String())
 				}
 			})
 		}
