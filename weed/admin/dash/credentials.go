@@ -69,7 +69,9 @@ func (c Credentials) SessionUser(store sessions.Store, r *http.Request) (usernam
 }
 
 func sessionCredential(password, username, csrfToken string) []byte {
-	mac := hmac.New(sha256.New, []byte(password))
+	// Hashed, as hmac.New panics on a short key under GODEBUG=fips140=only.
+	key := sha256.Sum256([]byte(password))
+	mac := hmac.New(sha256.New, key[:])
 	mac.Write([]byte(csrfToken + "\x00" + username))
 	return mac.Sum(nil)
 }

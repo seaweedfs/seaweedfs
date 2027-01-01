@@ -83,10 +83,10 @@ func TestSessionFollowsTheCredentials(t *testing.T) {
 
 func TestSessionOfOtherKeysIsSignedOut(t *testing.T) {
 	credentials := [4]string{"admin", "pw-a", "", ""}
-	b := &portalBrowser{t: t, handler: sessionTestServer(sessions.NewCookieStore([]byte("old-key")), credentials), cookies: map[string]*http.Cookie{}}
+	b := &portalBrowser{t: t, handler: sessionTestServer(sessions.NewCookieStore([]byte("old-session-key")), credentials), cookies: map[string]*http.Cookie{}}
 	b.login("", "admin", "pw-a")
 
-	b.handler = sessionTestServer(sessions.NewCookieStore([]byte("new-key")), credentials)
+	b.handler = sessionTestServer(sessions.NewCookieStore([]byte("new-session-key")), credentials)
 	if got := b.createBucketStatus(); got != http.StatusUnauthorized {
 		t.Errorf("status %d, want %d", got, http.StatusUnauthorized)
 	}
