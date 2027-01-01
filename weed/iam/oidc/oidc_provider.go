@@ -909,8 +909,8 @@ func (p *OIDCProvider) mapClaimsToRolesWithConfig(claims *providers.TokenClaims)
 
 // getPublicKey retrieves the public key for the given key ID from JWKS.
 // Cache hits use the read lock so concurrent token validations don't
-// serialize on JWKS lookup. Misses and expirations promote to the write
-// lock so the JWKS fetch + cache write happens once per refresh cycle.
+// serialize on JWKS lookup. Misses and expirations take the fetch lock
+// so the JWKS fetch + cache write happens once per refresh cycle.
 func (p *OIDCProvider) getPublicKey(ctx context.Context, kid string) (interface{}, error) {
 	// Fast path: read lock and look in cache.
 	p.mu.RLock()
