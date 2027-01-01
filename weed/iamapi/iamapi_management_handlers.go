@@ -1146,7 +1146,8 @@ func computeAllActionsForUser(iama *IamApiServer, userName string, policies *Pol
 		if policyDoc, exists := policies.Policies[policyName]; exists {
 			actions, err := GetActions(&policyDoc)
 			if err != nil {
-				glog.V(1).Infof("actions do not stand for all of the managed policy '%s' of user %s: %v", policyName, userName, err)
+				glog.Warningf("Failed to get actions from managed policy '%s' for user %s: %v", policyName, userName, err)
+				continue
 			}
 			addPolicyActions(actions)
 		}
@@ -1174,7 +1175,8 @@ func computeAllActionsForUser(iama *IamApiServer, userName string, policies *Pol
 				if policyDoc, exists := policies.Policies[policyName]; exists {
 					actions, err := GetActions(&policyDoc)
 					if err != nil {
-						glog.V(1).Infof("actions do not stand for all of the managed policy '%s' of group %s for user %s: %v", policyName, g.Name, userName, err)
+						glog.Warningf("Failed to get actions from group managed policy '%s' (group %s) for user %s: %v", policyName, g.Name, userName, err)
+						continue
 					}
 					addPolicyActions(actions)
 				}
@@ -1184,7 +1186,8 @@ func computeAllActionsForUser(iama *IamApiServer, userName string, policies *Pol
 				for policyName, policyDoc := range groupPolicies {
 					actions, err := GetActions(&policyDoc)
 					if err != nil {
-						glog.V(1).Infof("actions do not stand for all of the inline policy '%s' of group %s for user %s: %v", policyName, g.Name, userName, err)
+						glog.V(1).Infof("the inline policy '%s' of group %s gives user %s no actions: %v", policyName, g.Name, userName, err)
+						continue
 					}
 					addPolicyActions(actions)
 				}

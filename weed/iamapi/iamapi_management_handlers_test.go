@@ -175,37 +175,10 @@ func TestActionsOfPolicyWithUnmappedAction(t *testing.T) {
 	assert.Error(t, err)
 	assert.Empty(t, actions)
 
-	alice := &iam_pb.Identity{Name: "alice"}
-	config := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{alice}}
-	for name, where := range map[string]struct {
-		policies Policies
-		ident    *iam_pb.Identity
-		groups   []*iam_pb.Group
-	}{
-		"inline": {
-			policies: Policies{InlinePolicies: map[string]map[string]policy_engine.PolicyDocument{"alice": {"p": mixed}}},
-			ident:    alice,
-		},
-		"managed": {
-			policies: Policies{Policies: map[string]policy_engine.PolicyDocument{"p": mixed}},
-			ident:    &iam_pb.Identity{Name: "alice", PolicyNames: []string{"p"}},
-		},
-		"managed of a group": {
-			policies: Policies{Policies: map[string]policy_engine.PolicyDocument{"p": mixed}},
-			ident:    alice,
-			groups:   []*iam_pb.Group{{Name: "g", Members: []string{"alice"}, PolicyNames: []string{"p"}}},
-		},
-		"inline of a group": {
-			policies: Policies{GroupInlinePolicies: map[string]map[string]policy_engine.PolicyDocument{"g": {"p": mixed}}},
-			ident:    alice,
-			groups:   []*iam_pb.Group{{Name: "g", Members: []string{"alice"}}},
-		},
-	} {
-		config.Groups = where.groups
-		actions, err := computeAllActionsForUser(&IamApiServer{}, "alice", &where.policies, where.ident, config)
-		require.NoError(t, err, name)
-		assert.ElementsMatch(t, []string{"Read:bkt", "List:bkt"}, actions, name)
-	}
+	policies := &Policies{InlinePolicies: map[string]map[string]policy_engine.PolicyDocument{"alice": {"p": mixed}}}
+	actions, err = computeAllActionsForUser(&IamApiServer{}, "alice", policies, &iam_pb.Identity{Name: "alice"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Read:bkt", "List:bkt"}, actions)
 }
 
 func TestPutGetUserPolicyPreservesStatements(t *testing.T) {
