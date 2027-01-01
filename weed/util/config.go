@@ -50,11 +50,14 @@ func securityConfigFile() string {
 }
 
 // LoadSecurityConfiguration merges security.toml once per process and exits
-// when fips.mode does not match the fips140 GODEBUG (RequireFipsMode) or a
-// JWT signing key is too short for GODEBUG=fips140=only; outside that mode it
-// warns about such a key.
+// when a JWT signing key is not text, when fips.mode does not match the fips140
+// GODEBUG (RequireFipsMode) or a JWT signing key is too short for
+// GODEBUG=fips140=only; outside that mode it warns about such a key.
 func LoadSecurityConfiguration() {
 	loadSecurityConfigOnce.Do(func() {
+		if err := securityKeyShapeError("security"); err != nil {
+			glog.Fatal(err)
+		}
 		LoadConfiguration("security", false)
 		RequireFipsMode()
 		if err := CheckFips140SigningKeys(securityConfigFile(), GetViper()); err != nil {
@@ -72,6 +75,9 @@ var errSecurityConfigUnreadable = errors.New("security.toml exists but cannot be
 // clients that must not start without the settings a present security.toml
 // holds: a missing file is fine, an unreadable or malformed one is an error.
 func LoadSecurityConfigurationOrError() error {
+	if err := securityKeyShapeError("security"); err != nil {
+		return err
+	}
 	if _, err := LoadConfigurationOrError("security"); err != nil {
 		return errSecurityConfigUnreadable
 	}
@@ -124,7 +130,25 @@ func configurationSearchDenied(configFileName string) (candidate string, denied 
 	return "", false
 }
 
+// securityKeyShapeError is the error of a security.toml whose JWT keys are not
+// text, and nil for any other file or error.
+func securityKeyShapeError(configFileName string) error {
+	if configFileName != "security" {
+		return nil
+	}
+	var shape *jwtKeyShapeError
+	if _, _, err := ReadConfiguration(configFileName, ""); errors.As(err, &shape) {
+		return shape
+	}
+	return nil
+}
+
 func LoadConfiguration(configFileName string, required bool) (loaded bool) {
+	// Merged, such a key would replace the one in effect with "".
+	if err := securityKeyShapeError(configFileName); err != nil {
+		glog.Errorf("keeping the security settings in effect, because %v", err)
+		return false
+	}
 	// MergeInConfig mutates the shared viper that ViperProxy serializes;
 	// take the same lock so a merge cannot race a reader or SetDefault.
 	vp.Lock()
@@ -159,7 +183,8 @@ func LoadConfiguration(configFileName string, required bool) (loaded bool) {
 // environment overrides. Unlike LoadConfiguration it does not merge, so a key
 // the file no longer sets reads as unset. A non-empty configFile is read in
 // place of searching the configuration directories. used is the file read, or
-// empty when none could be; the environment still applies then. The read
+// empty when none could be; the environment still applies then. A security.toml
+// with a JWT key that is not text counts as one that cannot be read. The read
 // error is returned rather than logged: parser errors can quote values.
 func ReadConfiguration(configFileName, configFile string) (v *ViperProxy, used string, readErr error) {
 	fresh := viper.New()
@@ -172,7 +197,15 @@ func ReadConfiguration(configFileName, configFile string) (v *ViperProxy, used s
 	if err := fresh.ReadInConfig(); err != nil {
 		return NewViperProxy(fresh), "", err
 	}
-	return NewViperProxy(fresh), fresh.ConfigFileUsed(), nil
+	v = NewViperProxy(fresh)
+	if configFileName == "security" {
+		if err := checkJwtKeysAreText(v); err != nil {
+			environment := viper.New()
+			setEnvOverrides(environment)
+			return NewViperProxy(environment), "", err
+		}
+	}
+	return v, fresh.ConfigFileUsed(), nil
 }
 
 // configurationPaths are the directories searched for configuration files,
