@@ -80,8 +80,10 @@ func (fs *FilerSink) deleteEntry(key string, oldEntry *filer_pb.Entry, deleteInc
 						return nil
 					}
 					// A lock set on it from here on fails the delete, and the retry finds it.
-					// The filer does not look at the locks of what is in a folder.
 					request.ExpectedExtended = s3_objectlock.ObjectLockState(cmp.Or(existing, oldEntry))
+					// So does one set on what is in the folder. A lock of its own that is
+					// still there was ended on the source, which the filer cannot know.
+					request.RefuseObjectLocked = request.IsRecursive && !s3_objectlock.EntryHasActiveLock(existing, time.Now())
 				}
 			}
 			resp, err := filer_pb.DoRemoveRequest(context.Background(), client, request)
