@@ -909,6 +909,8 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 	// Check if namespace is empty
 	hasChildren := false
 	keepDir := false
+	// What the scan passed as no child, as it was then.
+	var leftovers []*filer_pb.Entry
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		lastFileName := ""
 		for !hasChildren {
@@ -938,7 +940,7 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 				lastFileName = entry.Entry.Name
 				// Hidden entries are never children.
 				if !strings.HasPrefix(entry.Entry.Name, ".") {
-					// The recursive delete names no table lock, so a record
+					// The delete names no table lock, so a record
 					// that requires one is a child even while unfinished.
 					if _, marked := entry.Entry.Extended[filer_pb.ExtLockRequiredKey]; marked {
 						hasChildren = true
@@ -950,18 +952,19 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 					// a file, or a directory holding a renamed-away table's data.
 					unfinished := isUnfinishedCreate(entry.Entry.Extended)
 					// Only consider it a child if it's a table (has metadata), a file,
-					// or a record an in-flight operation claimed — a rename's cleared
-					// source still holds its claim, and removing its directory takes
-					// the data the destination keeps pointing at. Bare directories
-					// left by dropped tables or S3 clients should not prevent the
-					// namespace from being deleted.
+					// or the cleared source of a rename, whose claim stays until the
+					// rename commits or puts the record back. Bare directories left
+					// by dropped tables or S3 clients should not prevent the namespace
+					// from being deleted, nor one with the claim of a delete that died
+					// while it removed it.
 					_, hasMetadata := entry.Entry.Extended[ExtendedKeyMetadata]
-					_, claimed := entry.Entry.Extended[ExtendedKeyDeleting]
-					if (!unfinished && (hasMetadata || claimed)) || !entry.Entry.IsDirectory {
+					renaming := string(entry.Entry.Extended[ExtendedKeyDeleting]) == "rename"
+					if (hasMetadata && !unfinished) || renaming || !entry.Entry.IsDirectory {
 						hasChildren = true
 						break
 					}
 				}
+				leftovers = append(leftovers, entry.Entry)
 				// A bare directory with files under it, hidden or not, is a
 				// renamed-away table's data, which the destination still points
 				// at — a table's location may sit under any directory of the
@@ -1001,10 +1004,14 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 
 	// Delete the namespace, or stop it being one while the data under it stays.
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		if keepDir {
-			return h.keepAsLeftover(r.Context(), client, namespacePath, claimed)
+		if !keepDir {
+			// An S3 write never reads the claim, so a file can arrive after the
+			// scan. It keeps the directory as one the scan saw does.
+			if err := h.removeEmptyNamespace(r.Context(), client, namespacePath, claimed, leftovers); !errors.Is(err, errDirNotEmpty) {
+				return err
+			}
 		}
-		return h.deleteDirectoryIfMatches(r.Context(), client, namespacePath, &filer_pb.Entry{Extended: claimed})
+		return h.keepAsLeftover(r.Context(), client, namespacePath, claimed)
 	})
 
 	if err != nil {
