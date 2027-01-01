@@ -981,7 +981,6 @@ func (fs *SftpServer) requireEntry(absPath string, isDir bool) error {
 // putFile uploads the file, then sets the owner to user and applies stats,
 // the attributes a client set while the upload buffered.
 func (fs *SftpServer) putFile(filepath string, reader io.Reader, principal user.Principal, mode os.FileMode, stats []fileStat) error {
-	dir, filename := util.FullPath(filepath).DirAndName()
 	// Escape the path so a "?" in the filename cannot inject filer query commands like cp.from/mv.from.
 	query := url.Values{"mode": {strconv.FormatUint(uint64(mode.Perm()), 8)}, "refuseObjectLocked": {"true"}}
 	uploadUrl := (&url.URL{Scheme: "http", Host: fs.filerAddr.ToHttpAddress(), Path: filepath, RawQuery: query.Encode()}).String()
@@ -1037,37 +1036,7 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, principal user.
 		return fmt.Errorf("filer error: %s", result.Error)
 	}
 	if principal != nil || len(stats) > 0 {
-		err := fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-			// Look up the file to get its current entry
-			lookupResp, err := client.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{
-				Directory: dir,
-				Name:      filename,
-			})
-			if err != nil {
-				return fmt.Errorf("lookup file for attribute update: %w", err)
-			}
-
-			if lookupResp.Entry == nil {
-				return fmt.Errorf("file not found after upload: %s/%s", dir, filename)
-			}
-
-			entry := lookupResp.Entry
-			if principal != nil {
-				entry.Attributes.Uid = principal.Uid()
-				entry.Attributes.Gid = principal.Gid()
-			}
-			for _, st := range stats {
-				applyFileStat(entry, st.flags, st.attrs)
-			}
-
-			// Update the entry in the filer
-			_, err = client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
-				Directory: dir,
-				Entry:     entry,
-			})
-			return err
-		})
-
+		err := fs.setUploadedStat(filepath, resp.Header.Get("Content-MD5"), principal, stats)
 		if err != nil && len(stats) > 0 {
 			return fmt.Errorf("set attributes of %s: %w", filepath, err)
 		}
@@ -1078,6 +1047,38 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, principal user.
 	}
 
 	return nil
+}
+
+const setUploadedStatAttempts = 10
+
+// setUploadedStat sets the owner and the attributes of an upload that the filer
+// has stored with the digest contentMd5, "" if it did not say. The entry is
+// written back whole, so it is read again if it changed since the read, by a
+// legal hold for one. A file that replaced the upload is left alone.
+func (fs *SftpServer) setUploadedStat(absPath, contentMd5 string, principal user.Principal, stats []fileStat) error {
+	dir, _ := util.FullPath(absPath).DirAndName()
+	for attempt := 1; ; attempt++ {
+		entry, err := fs.getEntry(absPath)
+		if err != nil {
+			return err
+		}
+		if contentMd5 != "" && contentMd5 != util.Base64Encode(entry.GetAttributes().GetMd5()) {
+			return nil
+		}
+		read := proto.Clone(entry).(*filer_pb.Entry)
+		if principal != nil {
+			entry.Attributes.Uid = principal.Uid()
+			entry.Attributes.Gid = principal.Gid()
+		}
+		for _, st := range stats {
+			applyFileStat(entry, st.flags, st.attrs)
+		}
+		err = fs.updateEntry(dir, entry, read)
+		if !errors.Is(err, errEntryChanged) || attempt == setUploadedStatAttempts {
+			return err
+		}
+		time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
+	}
 }
 
 // applyBucketDefaultRetention gives a new object its bucket's default Object

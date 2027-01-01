@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/security/user"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -602,5 +603,38 @@ func TestUploadRefusedByTheFiler(t *testing.T) {
 	}
 	if fake.updates != 0 {
 		t.Fatalf("a refused upload changed the attributes of the file")
+	}
+}
+
+// The attributes of an upload are set on the entry as it is then: a hold set
+// since it was read stays, and a file that replaced the upload is not changed.
+func TestUploadedStatKeepsLaterChanges(t *testing.T) {
+	const p = "/buckets/b/f"
+	uploaded := func(md5 string, extended map[string]string) *filer_pb.Entry {
+		entry := lockedEntry("f", extended)
+		entry.Attributes = &filer_pb.FuseAttributes{FileMode: 0644, Md5: []byte(md5)}
+		return entry
+	}
+	for _, c := range []struct {
+		name    string
+		later   *filer_pb.Entry
+		updates int
+	}{
+		{"hold", uploaded("mine", map[string]string{s3_constants.ExtLegalHoldKey: s3_constants.LegalHoldOn}), 1},
+		{"another file", uploaded("other", nil), 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{p: uploaded("mine", nil)})
+			fake.beforeUpdate = func() { fake.entries[p] = c.later }
+			if err := fs.setUploadedStat(p, util.Base64Encode([]byte("mine")), fs.currentPrincipal(), nil); err != nil {
+				t.Fatalf("set attributes: %v", err)
+			}
+			if fake.updates != c.updates {
+				t.Fatalf("%d updates, want %d", fake.updates, c.updates)
+			}
+			if got := fake.lastUpdate.GetEntry(); c.updates > 0 && (got.Attributes.Uid != 1000 || string(got.Extended[s3_constants.ExtLegalHoldKey]) != s3_constants.LegalHoldOn) {
+				t.Fatalf("stored %v, want the new owner and the hold", got)
+			}
+		})
 	}
 }
