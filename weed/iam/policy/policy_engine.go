@@ -1680,11 +1680,8 @@ func evaluateParsed[T any](block map[string]interface{}, evalCtx *EvaluationCont
 // parseExpected parses the values of a policy, and reports whether one does not parse. Left
 // out, that one would make a Deny apply to less, and an Allow with a negated operator to more.
 func parseExpected[T any](expectedValues interface{}, evalCtx *EvaluationContext, parse func(interface{}) (T, error)) (parsed []T, unreadable bool) {
-	for _, item := range conditionItems(expectedValues) {
-		if text, ok := item.(string); ok {
-			item = expandPolicyVariables(text, evalCtx)
-		}
-		value, err := parse(item)
+	for _, text := range conditionStrings(expectedValues) {
+		value, err := parse(expandPolicyVariables(text, evalCtx))
 		if err != nil {
 			unreadable = true
 			continue

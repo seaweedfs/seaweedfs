@@ -447,9 +447,12 @@ func conditionValueReadable(base string, item interface{}) bool {
 		}
 	case "DateEquals", "DateNotEquals", "DateLessThan", "DateLessThanEquals",
 		"DateGreaterThan", "DateGreaterThanEquals":
-		switch item.(type) {
-		case float64, string:
-			_, err := policy_engine.ParseDate(fmt.Sprint(item))
+		switch v := item.(type) {
+		case float64:
+			_, err := policy_engine.ParseDate(strconv.FormatFloat(v, 'f', -1, 64))
+			return err == nil
+		case string:
+			_, err := policy_engine.ParseDate(v)
 			return err == nil
 		}
 	case "Bool", "Null":

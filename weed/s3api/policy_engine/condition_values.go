@@ -29,8 +29,8 @@ func ParseDate(value string) (time.Time, error) {
 	if err != nil || isDay || strings.Trim(value, "+-.eE0123456789") != "" || math.Abs(seconds) > 253402300799 {
 		return time.Time{}, fmt.Errorf("%q is not a date such as 2006-01-02T15:04:05Z, or the seconds since 1970", value)
 	}
-	whole, fraction := math.Modf(seconds)
-	return time.Unix(int64(whole), int64(fraction*1e9)).UTC(), nil
+	// A float64 has the microseconds of these times, not their nanoseconds.
+	return time.UnixMicro(int64(math.Round(seconds * 1e6))).UTC(), nil
 }
 
 // ParseBool reads true or false in any case.

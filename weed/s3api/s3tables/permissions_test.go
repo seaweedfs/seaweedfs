@@ -699,6 +699,7 @@ func TestConditionValue(t *testing.T) {
 
 		{"DateLessThan", `"2026-01-01"`, true},
 		{"DateLessThan", `1772600767`, true},
+		{"DateLessThan", `20260131`, false},
 		{"IpAddress", `"10.0.0.0/8"`, true},
 		{"IpAddress", `"10.0.0.1"`, true},
 		{"IpAddress", `"not-an-ip"`, false},

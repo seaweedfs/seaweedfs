@@ -52,6 +52,8 @@ func TestConditionValuesInBothEngines(t *testing.T) {
 		{"Bool", "aws:SecureTransport", `"no"`, false, true},
 		{"Bool", "aws:SecureTransport", `"False"`, true, true},
 		{"Null", "aws:SecureTransport", `"no"`, false, true},
+		{"Null", "aws:SecureTransport", `0`, true, true},
+		{"Bool", "aws:SecureTransport", `[0]`, true, true},
 		{"Null", "aws:referer", `"no"`, false, true},
 		{"IpAddress", "aws:SourceIp", `"10.1.2"`, false, true},
 		{"IpAddress", "aws:SourceIp", `"::ffff:10.1.2.3"`, true, true},
