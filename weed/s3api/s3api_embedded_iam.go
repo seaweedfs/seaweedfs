@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -285,6 +286,18 @@ func (e *EmbeddedIamApi) deleteIdentity(ctx context.Context, userName string, gr
 	policyNames, err := e.credentialManager.ListUserInlinePolicies(ctx, userName)
 	if err != nil {
 		return fmt.Errorf("list inline policies for %s: %w", userName, err)
+	}
+	if len(policyNames) > 0 {
+		// If the delete fails half way, the user may not keep the actions of its policies
+		// without them.
+		stored, err := e.credentialManager.GetUser(ctx, userName)
+		if err == nil {
+			stored.Actions = nil
+			err = e.credentialManager.UpdateUser(ctx, userName, stored)
+		}
+		if err != nil && !errors.Is(err, credential.ErrUserNotFound) {
+			return err
+		}
 	}
 	for _, policyName := range policyNames {
 		if err := e.credentialManager.DeleteUserInlinePolicy(ctx, userName, policyName); err != nil {
@@ -874,6 +887,21 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 		return resp, &iamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("%s is the name of an account", newUserName)}
 	}
 
+	var userPolicies map[string]policy_engine.PolicyDocument
+	if e.credentialManager != nil {
+		var err error
+		if userPolicies, err = e.userInlinePolicies(ctx, userName); err != nil {
+			return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		}
+		existing, err := e.userInlinePolicies(ctx, newUserName)
+		if err != nil {
+			return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		}
+		if !LeftByRename(existing, userPolicies) {
+			return resp, &iamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("inline policies already exist for user %s", newUserName)}
+		}
+	}
+
 	// Migrate the credential store's view of this user before the rename
 	// takes effect. Stores with referential integrity (Postgres) MUST
 	// implement UserRenamer: per-row Put / Get / Delete migration would
@@ -893,19 +921,8 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 			// Fallback: copy the inline policies under the new name and
 			// let the subsequent SaveConfiguration prune CASCADE the old
 			// rows. Only safe for stores without FK enforcement.
-			policyNames, err := e.credentialManager.ListUserInlinePolicies(ctx, userName)
-			if err != nil {
-				return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: fmt.Errorf("list inline policies for %s: %w", userName, err)}
-			}
-			for _, policyName := range policyNames {
-				doc, err := e.credentialManager.GetUserInlinePolicy(ctx, userName, policyName)
-				if err != nil {
-					return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: fmt.Errorf("read inline policy %s for %s: %w", policyName, userName, err)}
-				}
-				if doc == nil {
-					continue
-				}
-				if err := e.credentialManager.PutUserInlinePolicy(ctx, newUserName, policyName, *doc); err != nil {
+			for policyName, doc := range userPolicies {
+				if err := e.credentialManager.PutUserInlinePolicy(ctx, newUserName, policyName, doc); err != nil {
 					return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: fmt.Errorf("copy inline policy %s to %s: %w", policyName, newUserName, err)}
 				}
 			}
@@ -929,6 +946,36 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 		}
 	}
 	return resp, nil
+}
+
+// LeftByRename reports whether the inline policies stored under the new name of a user can be
+// copies that an earlier rename left when it failed: each is one of the user's own. Others
+// would be given to the user by the rename.
+func LeftByRename(existing, own map[string]policy_engine.PolicyDocument) bool {
+	for policyName, doc := range existing {
+		if ownDoc, found := own[policyName]; !found || !reflect.DeepEqual(doc, ownDoc) {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *EmbeddedIamApi) userInlinePolicies(ctx context.Context, userName string) (map[string]policy_engine.PolicyDocument, error) {
+	policyNames, err := e.credentialManager.ListUserInlinePolicies(ctx, userName)
+	if err != nil {
+		return nil, fmt.Errorf("list inline policies for %s: %w", userName, err)
+	}
+	policies := make(map[string]policy_engine.PolicyDocument, len(policyNames))
+	for _, policyName := range policyNames {
+		doc, err := e.credentialManager.GetUserInlinePolicy(ctx, userName, policyName)
+		if err != nil {
+			return nil, fmt.Errorf("read inline policy %s for %s: %w", policyName, userName, err)
+		}
+		if doc != nil {
+			policies[policyName] = *doc
+		}
+	}
+	return policies, nil
 }
 
 // CreateAccessKey creates an access key for a user.
@@ -3476,6 +3523,8 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 	// Lock to prevent concurrent read-modify-write race conditions
 	e.policyLock.Lock()
 	defer e.policyLock.Unlock()
+	// A change takes several writes. It is completed also when the client is gone.
+	ctx = context.WithoutCancel(ctx)
 
 	action := values.Get("Action")
 	if e.readOnly {
