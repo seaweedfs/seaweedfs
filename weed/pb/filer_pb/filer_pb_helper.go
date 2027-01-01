@@ -150,11 +150,12 @@ func (entry *Entry) IsPrefixObject() bool {
 
 // IsVersionsFolder reports whether the entry at "<key>.versions" only holds the versions
 // of that key, so that it can go with the last one. The path is a key as well: a file, a
-// directory marker or an object with keys below it is there for itself. Releases 3.98 to
-// 4.03 gave the folder the type of a marker, but no owner or ETag. An empty marker of an
-// older release looks the same, so the caller tells whether the entry heldVersion.
+// directory marker or an object with keys below it is there for itself, and so is a table
+// bucket's namespace of that name. Releases 3.98 to 4.03 gave the folder the type of a
+// marker, but no owner or ETag. An empty marker of an older release looks the same, so the
+// caller tells whether the entry heldVersion.
 func (entry *Entry) IsVersionsFolder(heldVersion bool) bool {
-	if entry == nil || !entry.IsDirectory {
+	if entry == nil || !entry.IsDirectory || entry.IsCatalogRecord() {
 		return false
 	}
 	if !entry.IsDirectoryKeyObject() {
