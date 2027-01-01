@@ -184,6 +184,12 @@ func TestAccessLeftFindsTheBucket(t *testing.T) {
 		{before: []string{"Read:a"}, policy: new(allow("s3tables:*", "*"))},
 		{before: []string{"s3tables:GetTable:a"}, policy: new(allow("s3tables:*", "arn:aws:s3tables:us-east-1:1:bucket/a/table/*")), buckets: []string{"a"}, actions: []string{"s3tables:*"}},
 		{before: []string{"s3tables:GetTable:a"}, policy: new(allow("*", "arn:aws:s3:::a/*"))},
+		// What is for all of S3 is for tables and vectors too.
+		{before: []string{"s3tables:GetTable:a"}, after: []string{"s3:*"}, buckets: []string{"a"}, actions: []string{"s3:*"}},
+		{before: []string{"s3tables:GetTable:a"}, after: []string{"s3:*:a", "s3:GetObject"}},
+		{before: []string{"Admin"}, after: []string{"Read:b"}, policy: new(allow("s3tables:*", "arn:aws:s3tables:us-east-1:1:bucket/a/table/*")), buckets: []string{"*"}, actions: []string{"s3tables:*"}},
+		{before: []string{"s3:*"}, policy: new(allow("s3vectors:*", "*")), buckets: []string{"*"}, actions: []string{"s3vectors:*"}},
+		{before: []string{"Admin"}, after: []string{"Read:b"}},
 	} {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			s := newAdminServerWithMemoryStore(t)
