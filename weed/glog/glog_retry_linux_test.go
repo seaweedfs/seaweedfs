@@ -158,8 +158,15 @@ func TestLogGoesOnAfterAFailedRotation(t *testing.T) {
 	if err := os.Rename(dir, dir+".away"); err != nil {
 		t.Fatal(err)
 	}
-	later(time.Duration(LogRotateHours()) * time.Hour)
+	// The file is a little younger than the clock of the test.
+	later(time.Duration(LogRotateHours())*time.Hour + time.Second)
 	Info("no directory to rotate into")
+	logging.mu.Lock()
+	failed := !logging.filesRetryAt.IsZero()
+	logging.mu.Unlock()
+	if !failed {
+		t.Fatal("the file was not replaced, or nothing was wrong with that")
+	}
 	if err := os.Rename(dir+".away", dir); err != nil {
 		t.Fatal(err)
 	}
