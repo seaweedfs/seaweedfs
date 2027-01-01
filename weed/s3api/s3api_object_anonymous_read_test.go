@@ -467,6 +467,27 @@ func TestWriteToVersionFileKey(t *testing.T) {
 	}
 }
 
+func TestMarkNotVersion(t *testing.T) {
+	s3a, _ := newAnonymousReadTestServer(t)
+	const id = "400000000000000100000000000000ab"
+	for _, tc := range []struct{ key, stamped, want string }{
+		{"o.versions/v_" + id, "", "null"},
+		{"d/.versions/v_" + id, "", "null"},
+		{"o.versions/v_" + id, id, id},
+		{"o.versions/v_literal", "", ""},
+		{"o.versions/v_null", "", ""},
+		{"o/v_" + id, "", ""},
+		{"o", "", ""},
+	} {
+		entry := &filer_pb.Entry{}
+		if tc.stamped != "" {
+			entry.Extended = map[string][]byte{s3_constants.ExtVersionIdKey: []byte(tc.stamped)}
+		}
+		require.Equal(t, tc.want != tc.stamped, s3a.markNotVersion(tc.key, entry), tc.key)
+		require.Equal(t, tc.want, string(entry.Extended[s3_constants.ExtVersionIdKey]), tc.key)
+	}
+}
+
 func TestClearedMarkerKeepsTheLatestVersionPointer(t *testing.T) {
 	entry := &filer_pb.Entry{Name: "o.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: "text/plain"}, Extended: map[string][]byte{
 		s3_constants.ExtETagKey:                  []byte("etag"),

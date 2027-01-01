@@ -387,19 +387,20 @@ func keepRenamedContentType(srcEntry *filer_pb.Entry, dstObject string) bool {
 	return true
 }
 
-// stampRenameSource records the client token, if any, and a type that the new name
-// would change on the object about to be moved, so that the move carries them to the
-// destination.
+// stampRenameSource records the client token, if any, a type that the new name would
+// change, and that the object is no version of another key (see markNotVersion), on the
+// object about to be moved, so that the move carries them to the destination.
 //
 // They go on before the move rather than after it: a move that commits and then
 // loses them is exactly the failure to avoid, while on a move that never happened
 // they change nothing for the source. Failing to record a token costs this rename its
 // idempotency and nothing else, so the move goes ahead; without its type, the object
-// could be served as a page, so the rename fails.
+// could be served as a page, and without the mark as another key, so the rename fails.
 func (s3a *S3ApiServer) stampRenameSource(bucket, srcObject, dstObject string, srcEntry *filer_pb.Entry, clientToken, renameSource string, keyHoldsNestedKeys bool) s3err.ErrorCode {
 	current := cloneProtoEntry(srcEntry)
 
-	typeKept := keepRenamedContentType(srcEntry, dstObject)
+	required := keepRenamedContentType(srcEntry, dstObject)
+	required = s3a.markNotVersion(dstObject, srcEntry) || required
 	tokenMarked := false
 	if clientToken != "" {
 		if err := markRenameToken(srcEntry, clientToken, renameSource, dstObject); err != nil {
@@ -411,7 +412,7 @@ func (s3a *S3ApiServer) stampRenameSource(bucket, srcObject, dstObject string, s
 
 	// renameKeyHoldingNestedKeys writes the destination out of this entry, so both
 	// reach it without a write of their own.
-	if keyHoldsNestedKeys || !typeKept && !tokenMarked {
+	if keyHoldsNestedKeys || !required && !tokenMarked {
 		return s3err.ErrNone
 	}
 
@@ -431,8 +432,8 @@ func (s3a *S3ApiServer) stampRenameSource(bucket, srcObject, dstObject string, s
 	if err == nil {
 		return s3err.ErrNone
 	}
-	glog.Warningf("RenameObject %s: record token or type on %s: %v", bucket, srcObject, err)
-	if !typeKept {
+	glog.Warningf("RenameObject %s: record token, type or version id on %s: %v", bucket, srcObject, err)
+	if !required {
 		return s3err.ErrNone
 	}
 	switch status.Code(err) {

@@ -1229,6 +1229,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		entry.Extended[s3_constants.ExtVersionIdKey] = []byte(versionIdHeader)
 		glog.V(3).Infof("putToFiler: setting version ID %s for object %s", versionIdHeader, filePath)
 	}
+	s3a.markNotVersion(object, entry)
 
 	for _, metadataHeader := range []string{
 		s3_constants.ExtObjectLockModeKey,

@@ -10,9 +10,11 @@ import (
 
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 )
 
 type anonymousObjectReadContextKey struct{}
@@ -97,6 +99,21 @@ func (s3a *S3ApiServer) isVersionFileKey(object string, extended map[string][]by
 func (s3a *S3ApiServer) hasVersionFileShape(object string) bool {
 	key := strings.TrimSuffix(s3_constants.NormalizeObjectKey(object), "/")
 	return strings.HasSuffix(path.Dir(key), s3_constants.VersionsFolder) && strings.HasPrefix(path.Base(key), s3a.getVersionFileName(""))
+}
+
+// markNotVersion gives an object whose key has the name of another key's version the
+// id of an object stored without versioning. Without an id the name would count once
+// versioning is enabled (see s3lifecycle.VersionIDOfFile). It reports a change.
+func (s3a *S3ApiServer) markNotVersion(object string, entry *filer_pb.Entry) bool {
+	if len(entry.Extended[s3_constants.ExtVersionIdKey]) > 0 || !s3a.hasVersionFileShape(object) ||
+		s3lifecycle.VersionIDOfFile(path.Base(object), entry.Extended) == "" {
+		return false
+	}
+	if entry.Extended == nil {
+		entry.Extended = make(map[string][]byte)
+	}
+	entry.Extended[s3_constants.ExtVersionIdKey] = []byte("null")
+	return true
 }
 
 // authorizeAnonymousObjectRead evaluates policies and ACLs against the same
