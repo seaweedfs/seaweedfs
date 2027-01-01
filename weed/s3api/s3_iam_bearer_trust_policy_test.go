@@ -323,3 +323,122 @@ func TestTrustedOIDCIssuersFailsClosedOnStoreError(t *testing.T) {
 	assert.Empty(t, s3iam.trustedOIDCIssuers(ctx),
 		"a failed listing must report no trusted issuers, not the partial registered set")
 }
+
+// An OIDC token gives the same access whether it is sent as it is or exchanged
+// for a session: conditions see the same tags and roles.
+func TestOIDCBearerHasTheTagsAndRolesOfItsSession(t *testing.T) {
+	ctx := context.Background()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"keys": []map[string]interface{}{{
+			"kty": "RSA", "kid": "bearer-test-key", "use": "sig", "alg": "RS256", "e": "AQAB",
+			"n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+		}}})
+	}))
+	defer server.Close()
+
+	const roleArn = "arn:aws:iam::role/Staff"
+	provider := oidc.NewOIDCProvider("test-oidc")
+	require.NoError(t, provider.Initialize(&oidc.OIDCConfig{
+		Issuer: server.URL, ClientID: "test-client", JWKSUri: server.URL + "/jwks",
+		AllowedPrincipalTagKeys: []string{"team"},
+		RoleMapping:             &providers.RoleMapping{DefaultRole: roleArn},
+	}))
+	manager := newTestSTSIntegrationManager(t)
+	require.NoError(t, manager.RegisterIdentityProvider(provider))
+
+	statement := func(effect, bucket, operator, key, value string) policy.Statement {
+		return policy.Statement{
+			Effect: effect, Action: []string{"s3:GetObject"}, Resource: []string{"arn:aws:s3:::" + bucket + "/*"},
+			Condition: map[string]map[string]interface{}{operator: {key: value}},
+		}
+	}
+	require.NoError(t, manager.CreatePolicy(ctx, "", "StaffData", &policy.PolicyDocument{
+		Version: "2012-10-17",
+		Statement: []policy.Statement{
+			{Effect: "Allow", Action: []string{"s3:GetObject"}, Resource: []string{"arn:aws:s3:::all-*/*"}},
+			statement("Deny", "all-but-team-blue", "StringEquals", "aws:PrincipalTag/team", "blue"),
+			statement("Deny", "all-but-role-blue", "StringEquals", "jwt:roles", "blue"),
+			statement("Deny", "all-with-tag-not-allowed", "StringEquals", "aws:PrincipalTag/site", "blue"),
+			statement("Allow", "not-team-blue", "StringNotEquals", "aws:PrincipalTag/team", "blue"),
+			statement("Allow", "not-role-blue", "StringNotEquals", "jwt:roles", "blue"),
+			statement("Allow", "team-red", "StringEquals", "aws:PrincipalTag/team", "red"),
+			statement("Allow", "role-red", "StringEquals", "jwt:roles", "red"),
+			statement("Allow", "mapped-role", "StringEquals", "jwt:roles", roleArn),
+		},
+	}))
+	require.NoError(t, manager.CreateRole(ctx, "", "Staff", &integration.RoleDefinition{
+		RoleName: "Staff",
+		TrustPolicy: &policy.PolicyDocument{
+			Version: "2012-10-17",
+			Statement: []policy.Statement{{
+				Effect: "Allow", Principal: map[string]interface{}{"Federated": "test-oidc"}, Action: []string{"sts:AssumeRoleWithWebIdentity"},
+			}},
+		},
+		AttachedPolicies: []string{"StaffData"},
+	}))
+	s3iam := NewS3IAMIntegration(manager, "")
+
+	buckets := []string{
+		"all-but-team-blue", "all-but-role-blue", "all-with-tag-not-allowed",
+		"not-team-blue", "not-role-blue", "team-red", "role-red", "mapped-role",
+	}
+	for _, tt := range []struct {
+		name    string
+		claims  jwt.MapClaims
+		allowed []string
+	}{
+		{
+			"blue",
+			jwt.MapClaims{"roles": []string{"blue"}, oidc.PrincipalTagsClaim: map[string]string{"team": "blue", "site": "blue"}},
+			[]string{"all-with-tag-not-allowed"},
+		},
+		{
+			"red",
+			jwt.MapClaims{"roles": []string{"red"}, oidc.PrincipalTagsClaim: map[string]string{"team": "red"}},
+			[]string{"all-but-team-blue", "all-but-role-blue", "all-with-tag-not-allowed", "not-team-blue", "not-role-blue", "team-red", "role-red"},
+		},
+		{
+			"role as a string",
+			jwt.MapClaims{"roles": "blue"},
+			[]string{"all-but-team-blue", "all-with-tag-not-allowed", "not-team-blue"},
+		},
+		{
+			"no tags and no roles",
+			jwt.MapClaims{},
+			[]string{"all-but-team-blue", "all-but-role-blue", "all-with-tag-not-allowed", "not-team-blue", "not-role-blue", "mapped-role"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.claims["iss"], tt.claims["sub"], tt.claims["aud"] = server.URL, "alice", "test-client"
+			tt.claims["iat"], tt.claims["exp"] = time.Now().Unix(), time.Now().Add(time.Hour).Unix()
+			token := jwt.NewWithClaims(jwt.SigningMethodRS256, tt.claims)
+			token.Header["kid"] = "bearer-test-key"
+			signed, err := token.SignedString(key)
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+			req.Header.Set("Authorization", "Bearer "+signed)
+			bearer, errCode := s3iam.AuthenticateJWT(ctx, req)
+			require.Equal(t, s3err.ErrNone, errCode)
+
+			response, err := manager.AssumeRoleWithWebIdentity(ctx, &sts.AssumeRoleWithWebIdentityRequest{
+				RoleArn: roleArn, WebIdentityToken: signed, RoleSessionName: "app",
+			})
+			require.NoError(t, err)
+			session, errCode := authenticateSessionToken(t, s3iam, response.Credentials.SessionToken)
+			require.Equal(t, s3err.ErrNone, errCode)
+
+			for name, identity := range map[string]*IAMIdentity{"bearer": bearer, "session": session} {
+				var allowed []string
+				for _, bucket := range buckets {
+					if authorizeGet(ctx, s3iam, identity, bucket) {
+						allowed = append(allowed, bucket)
+					}
+				}
+				assert.Equal(t, tt.allowed, allowed, name)
+			}
+		})
+	}
+}
