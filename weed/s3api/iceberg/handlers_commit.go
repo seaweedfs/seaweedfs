@@ -353,7 +353,6 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 
 		metadataVersion := getResp.MetadataVersion + 1
 		metadataFileName := fmt.Sprintf("v%d.metadata.json", metadataVersion)
-		newMetadataLocation := fmt.Sprintf("%s/metadata/%s", strings.TrimSuffix(location, "/"), metadataFileName)
 
 		metadataBytes, err := json.Marshal(newMetadata)
 		if err != nil {
@@ -388,7 +387,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
 			return
 		}
-		metadataFileName, newMetadataLocation, err = s.stageCommitMetadata(r.Context(), metadataBucket, metadataPath, location, metadataFileName, metadataBytes)
+		metadataFileName, newMetadataLocation, stageToken, err := s.stageOwnedMetadata(r.Context(), metadataBucket, metadataPath, location, metadataFileName, metadataBytes)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save metadata file: "+err.Error())
 			return
@@ -424,10 +423,11 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		// After any other failure the record may point at the file.
+		if registrationRefused(err) {
+			s.discardStagedMetadata(r.Context(), s3tables.GetTablePath(bucketName, flattenNamespacePath(namespace), tableName), metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken)
+		}
 		if isS3TablesConflict(err) {
-			if cleanupErr := s.deleteMetadataFile(r.Context(), metadataBucket, metadataPath, metadataFileName); cleanupErr != nil {
-				glog.V(1).Infof("Iceberg: failed to cleanup metadata file %s on conflict: %v", newMetadataLocation, cleanupErr)
-			}
 			if attempt < maxCommitAttempts {
 				glog.V(1).Infof("Iceberg: CommitTable conflict for %s (attempt %d/%d), retrying", tableName, attempt, maxCommitAttempts)
 				sleepBeforeCommitRetry(attempt)
@@ -437,9 +437,6 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if cleanupErr := s.deleteMetadataFile(r.Context(), metadataBucket, metadataPath, metadataFileName); cleanupErr != nil {
-			glog.V(1).Infof("Iceberg: failed to cleanup metadata file %s after update failure: %v", newMetadataLocation, cleanupErr)
-		}
 		logManagerError("CommitTable UpdateTable", err)
 		writeManagerError(w, err)
 		return

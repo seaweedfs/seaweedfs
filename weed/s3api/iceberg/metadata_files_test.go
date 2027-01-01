@@ -71,12 +71,12 @@ func TestSaveMetadataFileExclusiveRefusesToOverwrite(t *testing.T) {
 // A metadata file left behind by an interrupted commit must not wedge the
 // table: the next commit stages under a unique name rather than failing or
 // overwriting, and the catalog pointer still decides the winner.
-func TestStageCommitMetadataFallsBackToAUniqueName(t *testing.T) {
+func TestStageOwnedMetadataFallsBackToAUniqueName(t *testing.T) {
 	client := newStubFilerClient()
 	s := &Server{filerClient: client}
 	ctx := context.Background()
 
-	name, location, err := s.stageCommitMetadata(ctx, "bkt", "ns/tbl", "s3://bkt/ns/tbl", "v2.metadata.json", []byte(`{"orphan":true}`))
+	name, location, _, err := s.stageOwnedMetadata(ctx, "bkt", "ns/tbl", "s3://bkt/ns/tbl", "v2.metadata.json", []byte(`{"orphan":true}`))
 	if err != nil {
 		t.Fatalf("first stage failed: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestStageCommitMetadataFallsBackToAUniqueName(t *testing.T) {
 		t.Errorf("location = %q", location)
 	}
 
-	name, location, err = s.stageCommitMetadata(ctx, "bkt", "ns/tbl", "s3://bkt/ns/tbl", "v2.metadata.json", []byte(`{"second":true}`))
+	name, location, _, err = s.stageOwnedMetadata(ctx, "bkt", "ns/tbl", "s3://bkt/ns/tbl", "v2.metadata.json", []byte(`{"second":true}`))
 	if err != nil {
 		t.Fatalf("second stage failed: %v", err)
 	}
