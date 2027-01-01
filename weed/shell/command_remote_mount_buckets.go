@@ -6,12 +6,17 @@ import (
 	"io"
 	"path/filepath"
 	"regexp"
+	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
+
+// generatedBucketSuffix is what filer.remote.gateway appends to the name of a
+// bucket that it creates.
+var generatedBucketSuffix = regexp.MustCompile("^(.+)-[0-9]{4}$")
 
 func init() {
 	Commands = append(Commands, &commandRemoteMountBuckets{})
@@ -83,20 +88,27 @@ func (c *commandRemoteMountBuckets) Do(args []string, commandEnv *CommandEnv, wr
 		return fmt.Errorf("read filer buckets path: %w", err)
 	}
 
-	hasSuffixPattern, _ := regexp.Compile(".+-[0-9][0-9][0-9][0-9]")
+	if *bucketPattern != "" {
+		buckets = slices.DeleteFunc(buckets, func(bucket *remote_storage.Bucket) bool {
+			matched, _ := filepath.Match(*bucketPattern, bucket.Name)
+			return !matched
+		})
+	}
+	// two buckets in one directory would be written to each other
+	trimmedName := func(name string) string { return generatedBucketSuffix.ReplaceAllString(name, "$1") }
+	claims := make(map[string]int)
+	for _, bucket := range buckets {
+		claims[bucket.Name]++
+		claims[trimmedName(bucket.Name)]++
+	}
 
 	for _, bucket := range buckets {
-		if *bucketPattern != "" {
-			if matched, _ := filepath.Match(*bucketPattern, bucket.Name); !matched {
-				continue
-			}
-		}
 
 		fmt.Fprintf(writer, "bucket %s\n", bucket.Name)
 		localBucketName := bucket.Name
 		if *trimBucketSuffix {
-			if hasSuffixPattern.MatchString(localBucketName) {
-				localBucketName = localBucketName[:len(localBucketName)-5]
+			if trimmed := trimmedName(bucket.Name); trimmed != bucket.Name && claims[trimmed] == 1 {
+				localBucketName = trimmed
 				fmt.Fprintf(writer, "  mount bucket %s as %s\n", bucket.Name, localBucketName)
 			}
 		}
