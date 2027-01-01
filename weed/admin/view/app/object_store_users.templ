@@ -936,9 +936,7 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                     toggleBucketList('edit');
                     document.getElementById('editUsername').value = username;
                     document.getElementById('editEmail').value = user.email || '';
-                    const note = document.getElementById('editPoliciesNote');
-                    note.textContent = policiesNote(user);
-                    note.style.display = note.textContent ? '' : 'none';
+                    showPoliciesNote(user);
 
                     // Clear selected actions
                     const actionsSelect = document.getElementById('editActions');
@@ -1130,17 +1128,19 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
             groupSelect.innerHTML = '<option value="">Add to group...</option>';
 
             try {
-                // Fetch all groups
-                const groupsResp = await fetch(basePath('/api/groups'));
-                if (!groupsResp.ok) return;
-                const groupsData = await groupsResp.json();
-                const allGroups = groupsData.groups || [];
-
                 // Fetch user details to get current groups
                 const userResp = await fetch(basePath(`/api/users/${encodeURIComponent(username)}`));
                 if (!userResp.ok) return;
                 const user = await userResp.json();
                 const userGroups = user.groups || [];
+                // The policies of a group come and go with it
+                showPoliciesNote(user);
+
+                // Fetch all groups
+                const groupsResp = await fetch(basePath('/api/groups'));
+                if (!groupsResp.ok) return;
+                const groupsData = await groupsResp.json();
+                const allGroups = groupsData.groups || [];
 
                 // Show current group badges with remove button
                 if (userGroups.length > 0) {
@@ -1295,6 +1295,12 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                 notes.push('Some policies of this user cannot be shown: ' + user.policies_error);
             }
             return notes.join(' ');
+        }
+
+        function showPoliciesNote(user) {
+            const note = document.getElementById('editPoliciesNote');
+            note.textContent = policiesNote(user);
+            note.style.display = note.textContent ? '' : 'none';
         }
 
         // Tells what a change of permissions left open, or returns false

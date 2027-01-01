@@ -25,6 +25,9 @@ type userFormCase struct {
 
 	Details map[string]any `json:"details,omitempty"` // what else the server tells of the user
 	Answer  map[string]any `json:"answer,omitempty"`  // the user in the answer to the save
+
+	// What changes of the user as it joins the group devs or leaves it.
+	Regrouped []map[string]any `json:"regrouped,omitempty"`
 }
 
 type userFormResult struct {
@@ -34,6 +37,7 @@ type userFormResult struct {
 		Permissions []string `json:"permissions"`
 		Buckets     []string `json:"buckets"`
 		Note        string   `json:"note"`
+		Regrouped   []string `json:"regrouped"` // the note after each of these changes
 	} `json:"shown"`
 	Alerts  []string `json:"alerts"`
 	Details string   `json:"details"` // the details dialog
@@ -231,5 +235,15 @@ func TestUserFormShowsPoliciesAndAccessLeft(t *testing.T) {
 	}
 	if strings.Contains(got.Details+strings.Join(got.Alerts, ""), "<u>") {
 		t.Errorf("a name is shown as HTML: %q %q", got.Details, got.Alerts)
+	}
+}
+
+// The policies of a group count as soon as the user is in it, and not any longer once it is out.
+func TestUserFormNoteFollowsTheGroups(t *testing.T) {
+	joined := map[string]any{"groups": []string{"devs"}, "policies_decide": true, "group_policies": []string{"policy shared of group devs"}}
+	left := map[string]any{"groups": []string{}, "policies_decide": false, "group_policies": []string{}}
+	shown := runUserForm(t, []userFormCase{{Actions: []string{"Read"}, Regrouped: []map[string]any{joined, left}}})[0].Shown
+	if len(shown.Regrouped) != 2 || shown.Note != "" || !strings.Contains(shown.Regrouped[0], "policy shared of group devs") || shown.Regrouped[1] != "" {
+		t.Errorf("the note is %q at first, then %q", shown.Note, shown.Regrouped)
 	}
 }

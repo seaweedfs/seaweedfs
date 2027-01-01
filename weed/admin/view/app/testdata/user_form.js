@@ -39,7 +39,7 @@ for (const [, name, id, value] of page.matchAll(/<input[^>]* type="radio" name="
     });
 }
 
-let user, answer, saved, alerts, pageLoaded;
+let user, answer, regrouped, saved, alerts, pageLoaded;
 let policies = async () => ({});
 Object.assign(globalThis, {
     window: globalThis,
@@ -61,6 +61,10 @@ Object.assign(globalThis, {
     setTimeout() {},
     fetch: async (path, request) => {
         if (request) {
+            if (path.startsWith('/api/groups/')) {
+                user = { ...user, ...regrouped };
+                return { ok: true };
+            }
             saved = JSON.parse(request.body);
             return { ok: true, json: async () => ({ user: answer }) };
         }
@@ -99,6 +103,12 @@ const selected = id => getElementById(id).selectedOptions.map(option => option.v
             if (c.slow) await new Promise(resolve => setImmediate(() => setImmediate(resolve)));
         }
         const shown = { permissions: selected('editActions'), buckets: selected('editSelectedBuckets'), note: getElementById('editPoliciesNote').textContent };
+        const note = getElementById('editPoliciesNote');
+        for (regrouped of c.regrouped || []) {
+            getElementById('editGroupSelect').value = 'devs';
+            await (regrouped.groups.length ? addUserToGroupFromEdit() : removeUserFromGroupInEdit('devs'));
+            (shown.regrouped ||= []).push(note.style.display === 'none' ? '' : note.textContent);
+        }
         if (c.permissions) {
             getElementById(edit ? 'editSpecificBuckets' : 'specificBuckets').checked = !!c.buckets;
             getElementById(edit ? 'editAllBuckets' : 'allBuckets').checked = !c.buckets;
