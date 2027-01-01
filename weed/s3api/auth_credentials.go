@@ -31,6 +31,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -1828,7 +1829,8 @@ func (iam *IdentityAccessManagement) LookupAnonymous() (identity *Identity, foun
 // authenticateUnsigned names the identity of a request that carries no
 // signature or token: the one matching the client certificate the gateway
 // verified, else the anonymous identity. It returns no identity when neither
-// applies, or when more than one identity matches the certificate.
+// applies, when more than one identity matches the certificate, or when the
+// certificate has expired.
 func (iam *IdentityAccessManagement) authenticateUnsigned(r *http.Request) (*Identity, s3err.ErrorCode, string) {
 	if identity, matches := iam.lookupByCertificate(r); matches > 0 {
 		if matches > 1 {
@@ -1836,6 +1838,10 @@ func (iam *IdentityAccessManagement) authenticateUnsigned(r *http.Request) (*Ide
 			return nil, s3err.ErrAccessDenied, "Certificate"
 		}
 		if identity.Disabled {
+			return nil, s3err.ErrAccessDenied, "Certificate"
+		}
+		if security.ClientCertificateEnd(r.TLS).Before(policy_engine.RequestTime(r)) {
+			glog.V(1).Infof("client certificate %q of %s has expired since its connection was opened", r.TLS.VerifiedChains[0][0].Subject, identity.Name)
 			return nil, s3err.ErrAccessDenied, "Certificate"
 		}
 		return identity, s3err.ErrNone, "Certificate"
