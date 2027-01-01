@@ -71,16 +71,14 @@ func (s3a *S3ApiServer) markVersionNoncurrent(bucketDir, versionsObjectPath, fil
 		return
 	}
 	versionsDir := bucketDir + "/" + versionsObjectPath
-	entry, err := s3a.getEntry(versionsDir, fileName)
-	if err != nil {
-		glog.V(2).Infof("markVersionNoncurrent: skip %s/%s: %v", versionsDir, fileName, err)
-		return
-	}
-	if entry.Extended == nil {
-		entry.Extended = make(map[string][]byte)
-	}
-	entry.Extended[s3_constants.ExtNoncurrentSinceNsKey] = []byte(strconv.FormatInt(demotionNs, 10))
-	if err := s3a.updateEntry(versionsDir, entry); err != nil {
+	// No owner: the current filer, where the caller moves the pointer next, has
+	// the stamp by the time it answers.
+	if _, err := s3a.patchVersionFile("", nil, &filer_pb.ObjectMutation{
+		Type:        filer_pb.ObjectMutation_PATCH_EXTENDED,
+		Directory:   versionsDir,
+		Name:        fileName,
+		SetExtended: map[string][]byte{s3_constants.ExtNoncurrentSinceNsKey: []byte(strconv.FormatInt(demotionNs, 10))},
+	}); err != nil {
 		glog.V(2).Infof("markVersionNoncurrent: update %s/%s: %v", versionsDir, fileName, err)
 	}
 }
@@ -101,7 +99,7 @@ func (s3a *S3ApiServer) clearVersionNoncurrent(versionsDir, fileName string) {
 		}
 		cleared := proto.Clone(entry).(*filer_pb.Entry)
 		delete(cleared.Extended, s3_constants.ExtNoncurrentSinceNsKey)
-		_, err = s3a.conditionalUpdateEntry(context.Background(), versionsDir, cleared, entry)
+		_, err = s3a.patchVersionFile("", entryUnchanged(entry), extendedPatch(versionsDir, entry, cleared))
 		if status.Code(err) != codes.FailedPrecondition {
 			if err != nil {
 				glog.V(1).Infof("clearVersionNoncurrent: update %s/%s: %v", versionsDir, fileName, err)
