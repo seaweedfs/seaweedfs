@@ -289,14 +289,21 @@ func (cm *CredentialManager) UpdatePolicy(ctx context.Context, name string, docu
 // would keep without its Condition or Deny, so a caller can refuse it before
 // writing anything.
 func (cm *CredentialManager) CheckInlinePolicy(document policy_engine.PolicyDocument) error {
+	if cm.KeepsInlinePolicies() {
+		return nil
+	}
+	return unkeptPolicyError(document)
+}
+
+// KeepsInlinePolicies reports whether the store keeps the documents of inline
+// policies. Without them, the actions of the identity are all there is of a policy.
+func (cm *CredentialManager) KeepsInlinePolicies() bool {
 	store := cm.Store
 	if propagating, ok := store.(*PropagatingCredentialStore); ok {
 		store = propagating.CredentialStore
 	}
-	if _, ok := store.(InlinePolicyStore); ok {
-		return nil
-	}
-	return unkeptPolicyError(document)
+	_, ok := store.(InlinePolicyStore)
+	return ok
 }
 
 // PutUserInlinePolicy stores a per-user inline policy document.

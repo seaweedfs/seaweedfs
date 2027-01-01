@@ -23,7 +23,7 @@ var (
 	ErrGroupNotEmpty          = errors.New("group is not empty")
 	ErrUserNotInGroup         = errors.New("user is not a member of the group")
 	ErrInvalidName            = errors.New("invalid name")
-	ErrPolicyNotKept          = errors.New("the credential store does not keep inline policy documents, so a Condition or a Deny would not be applied")
+	ErrPolicyNotKept          = errors.New("the credential store does not keep inline policy documents, so a Condition, a Deny or an action that is not one of S3 would not be applied")
 )
 
 // CredentialStoreTypeName represents the type name of a credential store

@@ -129,8 +129,8 @@ func computeAggregatedActionsForUser(iama *IamApiServer, userName string, polici
 	for policyName, policyDocument := range userPolicies {
 		actions, err := GetActions(&policyDocument)
 		if err != nil {
-			// Best-effort: policy stored successfully but failed to parse; log and skip from aggregation
-			glog.Warningf("Failed to get actions from stored policy '%s' for user %s (policy retained in storage): %v", policyName, userName, err)
+			// No actions stand for this policy. The S3 servers apply it as it is stored.
+			glog.V(1).Infof("the stored policy '%s' of user %s gives it no actions: %v", policyName, userName, err)
 			continue
 		}
 		for _, action := range actions {
@@ -427,13 +427,22 @@ type IamError struct {
 }
 
 // checkInlinePolicy refuses, before anything is written, a document that the
-// credential store would keep without its Condition or Deny.
+// credential store would not keep: the S3 servers have only the actions then.
 func (iama *IamApiServer) checkInlinePolicy(document policy_engine.PolicyDocument) *IamError {
-	if iama.iam == nil || iama.iam.GetCredentialManager() == nil {
+	var cm *credential.CredentialManager
+	if iama.iam != nil {
+		cm = iama.iam.GetCredentialManager()
+	}
+	if cm != nil && cm.KeepsInlinePolicies() {
 		return nil
 	}
-	if err := iama.iam.GetCredentialManager().CheckInlinePolicy(document); err != nil {
-		return &IamError{Code: iam.ErrCodeInvalidInputException, Error: err}
+	if _, err := GetActions(&document); err != nil {
+		return &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
+	}
+	if cm != nil {
+		if err := cm.CheckInlinePolicy(document); err != nil {
+			return &IamError{Code: iam.ErrCodeInvalidInputException, Error: err}
+		}
 	}
 	return nil
 }
@@ -446,9 +455,6 @@ func (iama *IamApiServer) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 	policyDocumentString := values.Get("PolicyDocument")
 	policyDocument, err := GetPolicyDocument(&policyDocumentString)
 	if err != nil {
-		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
-	}
-	if _, err := GetActions(&policyDocument); err != nil {
 		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
 	}
 	if iamError = iama.checkInlinePolicy(policyDocument); iamError != nil {
@@ -1169,7 +1175,7 @@ func computeAllActionsForUser(iama *IamApiServer, userName string, policies *Pol
 				for policyName, policyDoc := range groupPolicies {
 					actions, err := GetActions(&policyDoc)
 					if err != nil {
-						glog.Warningf("Failed to get actions from group inline policy '%s' (group %s) for user %s: %v", policyName, g.Name, userName, err)
+						glog.V(1).Infof("the inline policy '%s' of group %s gives user %s no actions: %v", policyName, g.Name, userName, err)
 						continue
 					}
 					addPolicyActions(actions)
