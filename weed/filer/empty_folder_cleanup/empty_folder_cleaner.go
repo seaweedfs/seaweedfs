@@ -177,6 +177,16 @@ func (efc *EmptyFolderCleaner) ownsFolder(folder string) bool {
 	return primary == efc.host
 }
 
+// takesWrites reports whether writes of folder's path are routed to this filer,
+// its owner, already: for a moment after a ring change they go to the prior one.
+func (efc *EmptyFolderCleaner) takesWrites(folder string) bool {
+	if owner, _ := efc.filer.BucketOwner(util.FullPath(folder)); owner != "" {
+		return true
+	}
+	writeOwner := efc.lockRing.WriteOwner(s3_constants.ObjectWriteRouteKeyPrefix + folder)
+	return writeOwner == "" || writeOwner == efc.host
+}
+
 // OnDeleteEvent is called when a file or directory is deleted
 // Both file and directory deletions count towards making the parent folder empty
 // eventTime is the time when the delete event occurred (for proper ordering)
@@ -607,7 +617,11 @@ func (efc *EmptyFolderCleaner) executeCleanup(folder string, triggeredBy string)
 	// What is stored at the path can change, so the checks below and the delete
 	// share its lock. Not waited for: a long rename or delete above would hold up
 	// the restores, which this goroutine does too.
-	unlock, acquired := efc.filer.TryLockEntryPath("EmptyFolderCleaner", util.FullPath(folder))
+	var unlock func()
+	acquired := efc.takesWrites(folder)
+	if acquired {
+		unlock, acquired = efc.filer.TryLockEntryPath("EmptyFolderCleaner", util.FullPath(folder))
+	}
 	if !acquired {
 		glog.V(3).Infof("EmptyFolderCleaner: %s (triggered by %s) is in use, trying again later", folder, triggeredBy)
 		efc.mu.Lock()

@@ -3,6 +3,7 @@ package empty_folder_cleanup
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -1557,6 +1558,44 @@ func TestEmptyFolderCleaner_executeCleanup_queuesAFolderInUseAgain(t *testing.T)
 	cleaner.executeCleanup(folder, "file.txt")
 	if len(deleted) != 1 || deleted[0] != folder {
 		t.Fatalf("deleted %v, want %s once it is free", deleted, folder)
+	}
+}
+
+func TestEmptyFolderCleaner_executeCleanup_waitsForWritesAfterARingChange(t *testing.T) {
+	before := []pb.ServerAddress{"filer2:8888"}
+	after := []pb.ServerAddress{"filer1:8888", "filer2:8888"}
+	changing := lock_manager.NewLockRing(time.Hour)
+	changing.SetSnapshot(before, 1)
+	changing.SetSnapshot(after, 2)
+	settled := lock_manager.NewLockRing(time.Hour)
+	settled.SetSnapshot(after, 2)
+
+	var deleted []string
+	cleaner := newEntryLockTestCleaner(&mockFilerOps{
+		deleteFn: func(path util.FullPath) error {
+			deleted = append(deleted, string(path))
+			return nil
+		},
+	})
+	cleaner.lockRing = changing
+
+	folder := ""
+	for i := 0; folder == ""; i++ {
+		if candidate := fmt.Sprintf("/buckets/mybucket/folder%d", i); cleaner.ownsFolder(candidate) {
+			folder = candidate
+		}
+	}
+
+	cleaner.OnDeleteEvent(folder, "file.txt", false, time.Now().Add(-2*time.Hour))
+	cleaner.processCleanupQueue()
+	if len(deleted) != 0 || !cleaner.cleanupQueue.Contains(folder) {
+		t.Fatalf("deleted %v, queued: %v; want the folder left for later while filer2 takes its writes", deleted, cleaner.cleanupQueue.Contains(folder))
+	}
+
+	cleaner.lockRing = settled
+	cleaner.executeCleanup(folder, "file.txt")
+	if len(deleted) != 1 || deleted[0] != folder {
+		t.Fatalf("deleted %v, want %s once its writes come here", deleted, folder)
 	}
 }
 
