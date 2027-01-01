@@ -22,8 +22,10 @@ use rustls::{
 };
 use seaweed_common::fips::FipsMode;
 use tonic::transport::Identity;
+use x509_parser::der_parser::asn1_rs::{Any, Tag};
 use x509_parser::extensions::GeneralName;
-use x509_parser::prelude::{FromDer, X509Certificate};
+use x509_parser::oid_registry::OID_X509_COMMON_NAME;
+use x509_parser::prelude::{AttributeTypeAndValue, FromDer, X509Certificate};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TlsPolicy {
@@ -989,18 +991,76 @@ fn parse_cipher_suite_name(value: &str) -> Result<CipherSuite, TlsPolicyError> {
 pub(crate) fn parse_common_name(cert: &CertificateDer<'_>) -> Result<String, TlsPolicyError> {
     let (_, certificate) = X509Certificate::from_der(cert.as_ref())
         .map_err(|e| TlsPolicyError(format!("parse X.509 certificate failed: {}", e)))?;
-    Ok(subject_common_name(&certificate))
+    subject_common_name(&certificate)
 }
 
-/// Go's Subject.CommonName: the last CN of the subject.
-fn subject_common_name(certificate: &X509Certificate<'_>) -> String {
-    certificate
-        .subject()
-        .iter_common_name()
-        .filter_map(|common_name| common_name.as_str().ok())
+/// Whether the certificate holds a common name that `parse_common_name` leaves
+/// out, like Go's hasUnreadableCommonName.
+pub(crate) fn has_unreadable_common_name(cert: &CertificateDer<'_>) -> bool {
+    let Ok((_, certificate)) = X509Certificate::from_der(cert.as_ref()) else {
+        return true;
+    };
+    subject_common_names(&certificate).map_or(true, |names| names.contains(&None))
+}
+
+/// Go's Subject.CommonName: the last CN of the subject that can be decoded.
+fn subject_common_name(certificate: &X509Certificate<'_>) -> Result<String, TlsPolicyError> {
+    Ok(subject_common_names(certificate)?
+        .into_iter()
+        .flatten()
         .last()
-        .unwrap_or_default()
-        .to_string()
+        .unwrap_or_default())
+}
+
+/// Every CN of the subject, None for one that cannot be decoded. Reads the
+/// certificate's bytes, because `X509Name` and its `as_raw` silently end at an
+/// RDN that it cannot parse.
+fn subject_common_names(
+    certificate: &X509Certificate<'_>,
+) -> Result<Vec<Option<String>>, TlsPolicyError> {
+    let invalid = |e: String| TlsPolicyError(format!("parse X.509 subject failed: {}", e));
+    let tbs: &[u8] = certificate.tbs_certificate.as_ref();
+    let start = certificate.subject().as_raw().as_ptr() as usize - tbs.as_ptr() as usize;
+    let (_, subject) = Any::from_der(&tbs[start..]).map_err(|e| invalid(e.to_string()))?;
+    let mut names = Vec::new();
+    let mut rdns = subject.data;
+    while !rdns.is_empty() {
+        let (rest, rdn) = Any::from_der(rdns).map_err(|e| invalid(e.to_string()))?;
+        rdn.tag()
+            .assert_eq(Tag::Set)
+            .map_err(|e| invalid(e.to_string()))?;
+        rdns = rest;
+        let mut attributes = rdn.data;
+        while !attributes.is_empty() {
+            let (rest, attribute) =
+                AttributeTypeAndValue::from_der(attributes).map_err(|e| invalid(e.to_string()))?;
+            attributes = rest;
+            if *attribute.attr_type() == OID_X509_COMMON_NAME {
+                names.push(decode_directory_string(&attribute));
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// The string types that Go's parseASN1String decodes: T61String as Latin-1,
+/// BMPString as UCS-2 with an optional terminator.
+fn decode_directory_string(attribute: &AttributeTypeAndValue<'_>) -> Option<String> {
+    let value = attribute.attr_value();
+    if !value.header.is_universal() || value.header.is_constructed() {
+        return None;
+    }
+    match value.tag() {
+        Tag::T61String => Some(value.data.iter().copied().map(char::from).collect()),
+        Tag::BmpString if value.data.len() % 2 == 0 => value
+            .data
+            .strip_suffix(&[0, 0])
+            .unwrap_or(value.data)
+            .chunks_exact(2)
+            .map(|unit| char::from_u32(u16::from_be_bytes([unit[0], unit[1]]).into()))
+            .collect(),
+        _ => attribute.as_str().ok().map(str::to_string),
+    }
 }
 
 /// The names a server certificate carries: the common name with the DNS names,
@@ -1010,7 +1070,7 @@ fn server_identities(
 ) -> Result<(Vec<String>, Vec<String>), TlsPolicyError> {
     let (_, certificate) = X509Certificate::from_der(cert.as_ref())
         .map_err(|e| TlsPolicyError(format!("parse X.509 certificate failed: {}", e)))?;
-    let mut names = vec![subject_common_name(&certificate)];
+    let mut names = vec![subject_common_name(&certificate)?];
     let mut uris = Vec::new();
     if let Ok(Some(san)) = certificate.subject_alternative_name() {
         for name in &san.value.general_names {

@@ -36,7 +36,10 @@ func TestRequestOfAUserThatWasDisabledMeanwhile(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	config := &iam_pb.S3ApiConfiguration{
-		Identities: []*iam_pb.Identity{{Name: "power_user", Credentials: []*iam_pb.Credential{{AccessKey: keyId, SecretKey: secret}}}},
+		// The service account needs the grant.
+		Identities: []*iam_pb.Identity{{
+			Name: "power_user", Actions: []string{"iam:*"}, Credentials: []*iam_pb.Credential{{AccessKey: keyId, SecretKey: secret}},
+		}},
 		ServiceAccounts: []*iam_pb.ServiceAccount{{
 			Id: "sa:power_user:1", ParentUser: "power_user", Credential: &iam_pb.Credential{AccessKey: accountKeyId, SecretKey: accountSecret},
 		}},
@@ -54,7 +57,8 @@ func TestRequestOfAUserThatWasDisabledMeanwhile(t *testing.T) {
 			return nil
 		})
 	}
-	deleteUser := func() error { return cm.DeleteUser(ctx, "power_user") }
+	// By an earlier version, which did not refuse a user with service accounts.
+	deleteUser := func() error { return store.DeleteUser(ctx, "power_user") }
 	for _, tt := range []struct {
 		what          string
 		keyId, secret string

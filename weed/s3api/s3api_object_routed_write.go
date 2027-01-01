@@ -57,7 +57,7 @@ func (s3a *S3ApiServer) routedObjectOwner(bucket, object string) (pb.ServerAddre
 	}
 	// An unversioned object-lock delete enforces WORM in the lock path; keep it
 	// on the lock rather than routing past the check.
-	if locked, err := s3a.isObjectLockEnabled(bucket); err != nil || locked {
+	if locked, err := s3a.isObjectLockEnabledOnFiler(bucket); err != nil || locked {
 		return "", false
 	}
 	owner := s3a.routableWriteOwner(bucket, object)

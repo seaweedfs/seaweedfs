@@ -176,7 +176,8 @@ func (h *Handler) compactPass(
 	if err != nil {
 		return "", nil, fmt.Errorf("read manifest list: %w", err)
 	}
-	manifests, err := s3tables.ReadManifestList(manifestListData)
+	var reader s3tables.ManifestReader
+	manifests, err := reader.ReadManifestList(manifestListData)
 	if err != nil {
 		return "", nil, fmt.Errorf("parse manifest list: %w", err)
 	}
@@ -212,7 +213,7 @@ func (h *Handler) compactPass(
 		if err != nil {
 			return "", nil, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
 		}
-		entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
+		entries, err := reader.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
 		if err != nil {
 			return "", nil, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
 		}
@@ -247,7 +248,7 @@ func (h *Handler) compactPass(
 			if err != nil {
 				return "", nil, fmt.Errorf("read delete manifest %s: %w", mf.FilePath(), err)
 			}
-			entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
+			entries, err := reader.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
 			if err != nil {
 				return "", nil, fmt.Errorf("parse delete manifest %s: %w", mf.FilePath(), err)
 			}

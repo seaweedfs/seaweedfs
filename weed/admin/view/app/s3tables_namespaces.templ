@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/admin/dash"
@@ -108,7 +109,7 @@ templ S3TablesNamespaces(data dash.S3TablesNamespacesData) {
 											<td>
 												<div class="btn-group btn-group-sm" role="group">
 													if parseErr == nil {
-														<a class="btn btn-outline-primary btn-sm" href={ dash.PUrl(ctx, fmt.Sprintf("/object-store/s3tables/buckets/%s/namespaces/%s/tables", bucketName, namespaceName)) } title="Tables">
+														<a class="btn btn-outline-primary btn-sm" href={ dash.PUrl(ctx, fmt.Sprintf("/object-store/s3tables/buckets/%s/namespaces/%s/tables", url.PathEscape(bucketName), url.PathEscape(namespaceName))) } title="Tables">
 															<i class="bi bi-table"></i>
 														</a>
 													} else {

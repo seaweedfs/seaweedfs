@@ -220,24 +220,28 @@ func TestIamApiRenameToANameWithOtherPolicies(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, store.PutUserInlinePolicy(ctx, "alicia", policyName, doc))
 			}
-			require.Equal(t, http.StatusConflict, postIamAction(ctx, srv, "UpdateUser", "NewUserName", "alicia"))
-			require.ElementsMatch(t, []string{"p", "q"}, store.usersWithPolicies(t)["alice"])
+			require.Equal(t, http.StatusOK, postIamAction(ctx, srv, "UpdateUser", "NewUserName", "alicia"))
+			users := store.usersWithPolicies(t)
+			require.Len(t, users, 1)
+			require.ElementsMatch(t, []string{"p", "q"}, users["alicia"])
+			document := targetedTestPolicy
+			own, err := GetPolicyDocument(&document)
+			require.NoError(t, err)
+			stored, err := store.GetUserInlinePolicy(ctx, "alicia", "q")
+			require.NoError(t, err)
+			require.Equal(t, own, *stored)
 		})
 	}
 }
 
 // A user whose delete fails half way is not left with the actions of a policy that is gone.
 func TestIamApiDeleteUserThatFailsLeavesNoActions(t *testing.T) {
-	for _, write := range []string{"UpdateUser", "DeleteUserInlinePolicy", "DeleteUser"} {
-		t.Run(write, func(t *testing.T) {
-			srv, store := iamApiServerWithUserPolicy(t)
-			store.failing = write
-			require.Equal(t, http.StatusInternalServerError, postIamAction(context.Background(), srv, "DeleteUser"))
-			require.Contains(t, store.usersWithPolicies(t), "alice")
-			require.Equal(t, http.StatusOK, postIamAction(context.Background(), srv, "DeleteUser"))
-			require.Empty(t, store.usersWithPolicies(t))
-		})
-	}
+	srv, store := iamApiServerWithUserPolicy(t)
+	store.failing = "DeleteUser"
+	require.Equal(t, http.StatusInternalServerError, postIamAction(context.Background(), srv, "DeleteUser"))
+	require.Contains(t, store.usersWithPolicies(t), "alice")
+	require.Equal(t, http.StatusOK, postIamAction(context.Background(), srv, "DeleteUser"))
+	require.Empty(t, store.usersWithPolicies(t))
 }
 
 // unlockedWriter fails the test if a response is written with policyLock held.

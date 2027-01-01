@@ -6,12 +6,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
+	"net/http"
+	"path"
 	"strings"
+	"sync"
 
+	"github.com/apache/iceberg-go"
 	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/twmb/avro"
@@ -292,11 +298,83 @@ func transcodeManifestAvro(raw []byte, ids map[string]avroFieldIDs, mutate func(
 }
 
 // manifestStore abstracts reading and writing files in a table's metadata
-// directory so the repair logic is testable without a filer. saveFile creates
-// a file and never replaces one.
+// directory so the repair logic is testable without a filer. loadFile returns
+// the attributes that decide who may read the file, for its copy to have them.
+// saveFile creates a file and never replaces one, and deleteFile removes one
+// that it created.
 type manifestStore interface {
-	loadFile(ctx context.Context, location string) ([]byte, error)
-	saveFile(ctx context.Context, location string, data []byte) error
+	loadFile(ctx context.Context, location string) (data []byte, access map[string][]byte, err error)
+	saveFile(ctx context.Context, location string, data []byte, access map[string][]byte) error
+	deleteFile(ctx context.Context, location string) error
+}
+
+// manifestRepair is the repair of one commit. However often the snapshots and
+// manifest lists of the commit name a file, it is read, repaired and written
+// once.
+type manifestRepair struct {
+	store         manifestStore
+	tableLocation string
+	manifests     map[manifestUse]manifestCopy
+	lists         map[string]string // the list to use in place of each, or the same one
+	saved         map[string]bool   // the files written, and whether a repaired list needs them
+	written       int
+	kept          bool
+}
+
+type manifestUse struct {
+	name    string
+	content int // as the manifest list has it: 1 for deletes, or else 0
+}
+
+// manifestCopy is the repaired copy of a manifest, or nothing when it needs none.
+type manifestCopy struct {
+	location string
+	length   int64
+	err      error
+}
+
+func newManifestRepair(store manifestStore, tableLocation string) *manifestRepair {
+	return &manifestRepair{
+		store:         store,
+		tableLocation: tableLocation,
+		manifests:     map[manifestUse]manifestCopy{},
+		lists:         map[string]string{},
+		saved:         map[string]bool{},
+	}
+}
+
+func (m *manifestRepair) saveFile(ctx context.Context, location string, data []byte, access map[string][]byte) error {
+	if m.written+len(data) > maxRepairedSize {
+		return fmt.Errorf("the repaired files of this commit are over the %d byte limit", maxRepairedSize)
+	}
+	m.written += len(data)
+	// Also when the save fails, as it may have taken effect.
+	m.saved[location] = false
+	return m.store.saveFile(ctx, location, data, access)
+}
+
+// keep is for a commit that the catalog has, or may have, recorded.
+func (m *manifestRepair) keep() {
+	if m != nil {
+		m.kept = true
+	}
+}
+
+// discard removes the files that no recorded commit refers to.
+func (m *manifestRepair) discard(ctx context.Context) {
+	if m == nil {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	for location, needed := range m.saved {
+		if m.kept && needed {
+			continue
+		}
+		if err := m.store.deleteFile(ctx, location); err != nil {
+			glog.Warningf("Iceberg: failed to remove repaired file %s: %v", location, err)
+		}
+	}
+	clear(m.saved)
 }
 
 // absolutizeLocation resolves a bucket-relative path against the bucket of the
@@ -337,6 +415,9 @@ func repairedLocation(metadataDir, name string) string {
 // proceeds with the writer's original files.
 const maxRepairableManifestSize = 64 << 20
 
+// maxRepairedSize bounds what the repair of one commit writes.
+const maxRepairedSize = 4 * maxRepairableManifestSize
+
 // maxRepairableDecodedSize is small because repair decodes every record into a
 // map, which takes several times what CheckManifestDecodedSize counts.
 const maxRepairableDecodedSize = 32 << 20
@@ -357,14 +438,15 @@ func hasFieldIDAnnotations(raw []byte) bool {
 // repair, rewrites it (and the manifests it references) into spec-compliant
 // copies next to the originals. Returns the manifest list location the
 // snapshot should reference.
-func repairManifestList(ctx context.Context, store manifestStore, tableLocation, listLocation string) (string, bool, error) {
+func (m *manifestRepair) repairManifestList(ctx context.Context, listLocation string) (string, bool, error) {
+	tableLocation := m.tableLocation
 	absListLocation := absolutizeLocation(listLocation, tableLocation)
 	listName, inMetadataDir := metadataFileName(tableLocation, absListLocation)
 	if !inMetadataDir {
 		return listLocation, false, nil
 	}
 
-	listBytes, err := store.loadFile(ctx, absListLocation)
+	listBytes, listAccess, err := m.store.loadFile(ctx, absListLocation)
 	if err != nil {
 		return listLocation, false, fmt.Errorf("load manifest list: %w", err)
 	}
@@ -377,6 +459,7 @@ func repairManifestList(ctx context.Context, store manifestStore, tableLocation,
 
 	metadataDir := strings.TrimSuffix(tableLocation, "/") + "/metadata/"
 	var manifestErr error
+	needed := map[string]bool{}
 	repairedList, listChanged, err := transcodeManifestAvro(listBytes, manifestListFieldIDs(), func(record map[string]any) bool {
 		manifestPath, _ := record["manifest_path"].(string)
 		if manifestPath == "" || manifestErr != nil {
@@ -392,26 +475,21 @@ func repairManifestList(ctx context.Context, store manifestStore, tableLocation,
 		if !ok {
 			return recordChanged
 		}
-		manifestBytes, err := store.loadFile(ctx, absManifest)
-		if err != nil {
-			manifestErr = fmt.Errorf("load manifest %s: %w", absManifest, err)
+		use := manifestUse{name: manifestName}
+		if manifestContentValue(record) == 1 {
+			use.content = 1
+		}
+		repaired, done := m.manifests[use]
+		if !done {
+			repaired = m.repairManifestFile(ctx, absManifest, metadataDir, use)
+			m.manifests[use] = repaired
+		}
+		if manifestErr = repaired.err; manifestErr != nil || repaired.location == "" {
 			return recordChanged
 		}
-		repaired, changed, err := repairManifest(manifestBytes, tableLocation, manifestContentValue(record))
-		if err != nil {
-			manifestErr = fmt.Errorf("repair manifest %s: %w", absManifest, err)
-			return recordChanged
-		}
-		if !changed {
-			return recordChanged
-		}
-		location := repairedLocation(metadataDir, manifestName)
-		if err := store.saveFile(ctx, location, repaired); err != nil {
-			manifestErr = fmt.Errorf("save repaired manifest %s: %w", location, err)
-			return recordChanged
-		}
-		record["manifest_path"] = location
-		record["manifest_length"] = int64(len(repaired))
+		needed[repaired.location] = true
+		record["manifest_path"] = repaired.location
+		record["manifest_length"] = repaired.length
 		return true
 	}, nil)
 	if err != nil {
@@ -426,13 +504,36 @@ func repairManifestList(ctx context.Context, store manifestStore, tableLocation,
 
 	if listChanged {
 		repairedListLocation := repairedLocation(metadataDir, listName)
-		if err := store.saveFile(ctx, repairedListLocation, repairedList); err != nil {
+		if err := m.saveFile(ctx, repairedListLocation, repairedList, listAccess); err != nil {
 			return listLocation, false, fmt.Errorf("save repaired manifest list: %w", err)
 		}
+		needed[repairedListLocation] = true
+		maps.Copy(m.saved, needed)
 		return repairedListLocation, true, nil
 	}
 	// Only the pointer was relative; the file itself is fine.
 	return absListLocation, true, nil
+}
+
+// repairManifestFile writes a repaired copy of the manifest at location if it
+// needs one.
+func (m *manifestRepair) repairManifestFile(ctx context.Context, location, metadataDir string, use manifestUse) manifestCopy {
+	raw, access, err := m.store.loadFile(ctx, location)
+	if err != nil {
+		return manifestCopy{err: fmt.Errorf("load manifest %s: %w", location, err)}
+	}
+	repaired, changed, err := repairManifest(raw, m.tableLocation, use.content)
+	if err != nil {
+		return manifestCopy{err: fmt.Errorf("repair manifest %s: %w", location, err)}
+	}
+	if !changed {
+		return manifestCopy{}
+	}
+	copied := repairedLocation(metadataDir, use.name)
+	if err := m.saveFile(ctx, copied, repaired, access); err != nil {
+		return manifestCopy{err: fmt.Errorf("save repaired manifest %s: %w", copied, err)}
+	}
+	return manifestCopy{location: copied, length: int64(len(repaired))}
 }
 
 // manifestContentValue reads the manifest-list entry's content field
@@ -517,7 +618,7 @@ func repairManifest(raw []byte, tableLocation string, listContent int) ([]byte, 
 // add-snapshot updates whose manifests need repair. Repair is best effort: on
 // any error the original update is kept and the commit proceeds as it would
 // have without repair.
-func repairAddSnapshotUpdates(ctx context.Context, store manifestStore, tableLocation string, rawUpdates []json.RawMessage) ([]json.RawMessage, bool) {
+func (m *manifestRepair) repairAddSnapshotUpdates(ctx context.Context, rawUpdates []json.RawMessage) ([]json.RawMessage, bool) {
 	changedAny := false
 	out := make([]json.RawMessage, len(rawUpdates))
 	copy(out, rawUpdates)
@@ -541,12 +642,16 @@ func repairAddSnapshotUpdates(ctx context.Context, store manifestStore, tableLoc
 			continue
 		}
 
-		repairedLocation, changed, err := repairManifestList(ctx, store, tableLocation, listLocation)
-		if err != nil {
-			glog.Warningf("Iceberg: manifest repair for %s skipped: %v", listLocation, err)
-			continue
+		repairedLocation, done := m.lists[listLocation]
+		if !done {
+			var err error
+			repairedLocation, _, err = m.repairManifestList(ctx, listLocation)
+			if err != nil {
+				glog.Warningf("Iceberg: manifest repair for %s skipped: %v", listLocation, err)
+			}
+			m.lists[listLocation] = repairedLocation
 		}
-		if !changed {
+		if repairedLocation == listLocation {
 			continue
 		}
 
@@ -572,9 +677,13 @@ func repairAddSnapshotUpdates(ctx context.Context, store manifestStore, tableLoc
 }
 
 // serverManifestStore reads and writes table metadata files through the filer.
+// The caller of a commit names the files to read, so it has to be allowed to
+// read them itself.
 type serverManifestStore struct {
 	server        *Server
 	tableLocation string
+	token         string // tells the files this store created
+	mayRead       func(bucket, object string, extended map[string][]byte) bool
 }
 
 func (st *serverManifestStore) split(location string) (bucket, tablePath, fileName string, err error) {
@@ -586,27 +695,82 @@ func (st *serverManifestStore) split(location string) (bucket, tablePath, fileNa
 	return bucket, tablePath, fileName, err
 }
 
-func (st *serverManifestStore) loadFile(ctx context.Context, location string) ([]byte, error) {
+func (st *serverManifestStore) loadFile(ctx context.Context, location string) ([]byte, map[string][]byte, error) {
 	bucket, tablePath, fileName, err := st.split(location)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return st.server.loadTableMetadataBlob(ctx, bucket, tablePath, fileName)
+	entry, err := st.server.lookupMetadataEntry(ctx, bucket, tablePath, fileName)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !st.mayRead(bucket, path.Join(tablePath, "metadata", fileName), entry.Extended) {
+		return nil, nil, fmt.Errorf("the caller may not read %s", fileName)
+	}
+	access := map[string][]byte{}
+	for key, value := range entry.Extended {
+		if strings.HasPrefix(key, s3_constants.AmzObjectTaggingPrefix) || key == s3_constants.ExtAmzAclKey || key == s3_constants.ExtAmzOwnerKey {
+			access[key] = value
+		}
+	}
+	data, err := st.server.readMetadataEntry(ctx, entry)
+	return data, access, err
 }
 
-func (st *serverManifestStore) saveFile(ctx context.Context, location string, data []byte) error {
+func (st *serverManifestStore) saveFile(ctx context.Context, location string, data []byte, access map[string][]byte) error {
 	bucket, tablePath, fileName, err := st.split(location)
 	if err != nil {
 		return err
 	}
-	return st.server.saveMetadataBlob(ctx, bucket, tablePath, fileName, data, "application/avro", true, nil)
+	extended := map[string][]byte{stageTokenKey: []byte(st.token)}
+	maps.Copy(extended, access)
+	return st.server.saveMetadataBlob(ctx, bucket, tablePath, fileName, data, "application/avro", true, extended)
 }
 
-// repairAddSnapshotManifests is the server entry point used by the commit
-// handlers.
-func (s *Server) repairAddSnapshotManifests(ctx context.Context, tableLocation string, rawUpdates []json.RawMessage) ([]json.RawMessage, bool) {
-	store := &serverManifestStore{server: s, tableLocation: tableLocation}
-	return repairAddSnapshotUpdates(ctx, store, tableLocation, rawUpdates)
+func (st *serverManifestStore) deleteFile(ctx context.Context, location string) error {
+	bucket, tablePath, fileName, err := st.split(location)
+	if err != nil {
+		return err
+	}
+	return st.server.deleteStagedMetadataFile(ctx, bucket, tablePath, fileName, st.token)
+}
+
+// newManifestRepair is the repair of a commit of r's caller, which may read
+// files with its own permissions or with the credentials that vend returns.
+func (s *Server) newManifestRepair(r *http.Request, tableLocation string, vend func() iceberg.Properties) *manifestRepair {
+	return newManifestRepair(&serverManifestStore{
+		server:        s,
+		tableLocation: tableLocation,
+		token:         uuid.NewString(),
+		mayRead:       s.fileReader(r, vend),
+	}, tableLocation)
+}
+
+// entryReader answers for the S3 grants of a caller, and for those it has with
+// credentials that the catalog vends.
+type entryReader interface {
+	MayReadEntry(r *http.Request, bucket, object string, extended map[string][]byte) bool
+	MayReadEntryAs(r *http.Request, accessKey, sessionToken, bucket, object string, extended map[string][]byte) bool
+}
+
+func (s *Server) fileReader(r *http.Request, vend func() iceberg.Properties) func(bucket, object string, extended map[string][]byte) bool {
+	reader, ok := s.authenticator.(entryReader)
+	if !ok {
+		open := s.authenticator == nil || s.authenticator.DefaultAllow()
+		return func(string, string, map[string][]byte) bool { return open }
+	}
+	vended := sync.OnceValue(vend)
+	return func(bucket, object string, extended map[string][]byte) bool {
+		if reader.MayReadEntry(r, bucket, object, extended) {
+			return true
+		}
+		if s.s3Endpoint == "" {
+			return false
+		}
+		credentials := vended()
+		return credentials != nil &&
+			reader.MayReadEntryAs(r, credentials["s3.access-key-id"], credentials["s3.session-token"], bucket, object, extended)
+	}
 }
 
 // lookupFileIDAdapter lets filer.StreamContent resolve volume locations
@@ -619,10 +783,7 @@ func (a *lookupFileIDAdapter) GetLookupFileIdFunction() wdclient.LookupFileIdFun
 	return a.fn
 }
 
-// loadTableMetadataBlob reads a file from the table's metadata directory,
-// following chunks for files that were written through the S3 gateway rather
-// than inline by the catalog itself.
-func (s *Server) loadTableMetadataBlob(ctx context.Context, bucketName, tablePath, fileName string) ([]byte, error) {
+func (s *Server) lookupMetadataEntry(ctx context.Context, bucketName, tablePath, fileName string) (*filer_pb.Entry, error) {
 	var entry *filer_pb.Entry
 	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
@@ -641,11 +802,18 @@ func (s *Server) loadTableMetadataBlob(ctx context.Context, bucketName, tablePat
 	if entry == nil {
 		return nil, fmt.Errorf("no entry for %s", fileName)
 	}
+	return entry, nil
+}
+
+// readMetadataEntry returns the content of a file, following chunks for files
+// that were written through the S3 gateway rather than inline by the catalog
+// itself.
+func (s *Server) readMetadataEntry(ctx context.Context, entry *filer_pb.Entry) ([]byte, error) {
 	if len(entry.Content) > 0 || len(entry.GetChunks()) == 0 {
 		return entry.Content, nil
 	}
 	if size := filer.FileSize(entry); size > maxRepairableManifestSize {
-		return nil, fmt.Errorf("%s is %d bytes, larger than the %d byte repair limit", fileName, size, maxRepairableManifestSize)
+		return nil, fmt.Errorf("%s is %d bytes, larger than the %d byte repair limit", entry.Name, size, maxRepairableManifestSize)
 	}
 
 	fullClient, ok := s.filerClient.(filer_pb.FilerClient)
@@ -655,7 +823,7 @@ func (s *Server) loadTableMetadataBlob(ctx context.Context, bucketName, tablePat
 	var buf bytes.Buffer
 	lookup := &lookupFileIDAdapter{fn: filer.LookupFn(fullClient)}
 	if err := filer.StreamContent(lookup, &buf, entry.GetChunks(), 0, int64(filer.FileSize(entry))); err != nil {
-		return nil, fmt.Errorf("read %s: %w", fileName, err)
+		return nil, fmt.Errorf("read %s: %w", entry.Name, err)
 	}
 	return buf.Bytes(), nil
 }

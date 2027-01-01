@@ -538,21 +538,13 @@ func (p *OIDCProvider) Authenticate(ctx context.Context, token string) (*provide
 	// Map claims to roles using configured role mapping
 	roles := p.mapClaimsToRolesWithConfig(claims)
 
-	// Create attributes map and add roles
-	attributes := make(map[string]string)
-	if len(roles) > 0 {
-		// Store roles as a comma-separated string in attributes
-		attributes["roles"] = strings.Join(roles, ",")
-	}
-
 	// Store all additional claims as attributes
+	attributes := make(map[string]interface{})
 	processedClaims := map[string]struct{}{
 		// user / business claims already handled elsewhere
-		"sub":    {},
-		"email":  {},
-		"name":   {},
-		"groups": {},
-		"roles":  {},
+		"sub":   {},
+		"email": {},
+		"name":  {},
 		// standard structural OIDC/JWT claims that should not be exposed as attributes
 		"iss": {},
 		"aud": {},
@@ -567,12 +559,8 @@ func (p *OIDCProvider) Authenticate(ctx context.Context, token string) (*provide
 			continue
 		}
 		if _, isProcessed := processedClaims[key]; !isProcessed {
-			if strValue, ok := value.(string); ok {
-				attributes[key] = strValue
-			} else if jsonValue, err := json.Marshal(value); err == nil {
-				attributes[key] = string(jsonValue)
-			} else {
-				glog.Warningf("failed to marshal claim %q to JSON for OIDC attributes: %v", key, err)
+			if attribute := claimAttribute(value); attribute != nil {
+				attributes[key] = attribute
 			}
 		}
 	}
@@ -598,6 +586,42 @@ func (p *OIDCProvider) Authenticate(ctx context.Context, token string) (*provide
 	}
 
 	return identity, nil
+}
+
+// claimAttribute returns a claim as policies compare it: as text, a list as the text of each of its
+// values, and nil if it has none. It is never a bool, which would pass for a flag that the server
+// sets. Objects, and lists that hold them, are JSON.
+func claimAttribute(claim interface{}) interface{} {
+	switch v := claim.(type) {
+	case nil:
+		return nil
+	case string:
+		return v
+	case []interface{}:
+		var values []string
+		for _, item := range v {
+			switch item := item.(type) {
+			case nil:
+			case map[string]interface{}, []interface{}:
+				return claimJSON(claim)
+			case string:
+				values = append(values, item)
+			default:
+				values = append(values, claimJSON(item))
+			}
+		}
+		if len(values) == 0 {
+			return nil
+		}
+		return values
+	}
+	return claimJSON(claim)
+}
+
+// claimJSON returns a claim, which was decoded from JSON, as JSON.
+func claimJSON(claim interface{}) string {
+	text, _ := json.Marshal(claim)
+	return string(text)
 }
 
 // GetUserInfo retrieves user information from the UserInfo endpoint
@@ -1170,7 +1194,7 @@ func (p *OIDCProvider) parseECKey(key *JWK) (*ecdsa.PublicKey, error) {
 func (p *OIDCProvider) mapUserInfoToIdentity(userInfo map[string]interface{}) *providers.ExternalIdentity {
 	identity := &providers.ExternalIdentity{
 		Provider:   p.name,
-		Attributes: make(map[string]string),
+		Attributes: make(map[string]interface{}),
 	}
 
 	// Map standard OIDC claims
@@ -1234,10 +1258,8 @@ func (p *OIDCProvider) mapUserInfoToIdentity(userInfo map[string]interface{}) *p
 	// Store all additional claims as attributes
 	for key, value := range userInfo {
 		if key != "sub" && key != "email" && key != "name" && key != "groups" {
-			if strValue, ok := value.(string); ok {
-				identity.Attributes[key] = strValue
-			} else if jsonValue, err := json.Marshal(value); err == nil {
-				identity.Attributes[key] = string(jsonValue)
+			if attribute := claimAttribute(value); attribute != nil {
+				identity.Attributes[key] = attribute
 			}
 		}
 	}

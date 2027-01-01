@@ -191,12 +191,6 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		s3a.writeTableLayoutDenied(w, r, dstBucket, dstObject)
 		return
 	}
-	if srcBucket != "" && srcBucket != dstBucket {
-		if err := s3a.validateTableBucketObjectPath(srcBucket, srcObject); err != nil {
-			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
-			return
-		}
-	}
 	if errCode := s3a.checkVersionFileWrite(dstBucket, dstObject, "CopyObjectHandler"); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -273,6 +267,13 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		recheck := s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, srcBucket, srcObject, srcVersionId, string(s3_constants.ACTION_READ), "CopyObjectHandler")
 		if errCode = recheckedErrorCode(errCode, recheck); errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
+			return
+		}
+	}
+	// After the authorization, as the answer tells what kind of bucket the source is.
+	if srcBucket != dstBucket {
+		if err := s3a.validateTableBucketObjectPath(srcBucket, srcObject); err != nil {
+			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
 			return
 		}
 	}
@@ -408,8 +409,8 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	replacesSource := copyReplacesSourceEntry(sameDestination, dstVersioningState, srcVersionId)
-	// A self-copy that only changes the storage class updates the object in
-	// place, so it is refused below unless its encryption stays as stored.
+	// A self-copy that only changes the storage class is refused below unless
+	// the object keeps its encryption.
 	storageClassOnlySelfCopy := replacesSource && changesStorageClass && !(replaceMeta || replaceTagging || requestsEncryption)
 
 	// The metadata-only self-copy moves no data and is never kept alive; it
@@ -434,7 +435,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	if storageClassOnlySelfCopy && !s3a.canUseMetadataOnlySelfCopy(entry, r, dstBucket, dstObject) {
+	if storageClassOnlySelfCopy && !s3a.selfCopyKeepsEncryption(entry, r, dstBucket, dstObject) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidCopyDest)
 		return
 	}
@@ -528,6 +529,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			if err := checksum.compute(s3a, r, currentEntry); err != nil {
 				glog.Errorf("CopyObjectHandler: checksum of %s/%s: %v", srcBucket, srcObject, err)
 				return s3a.mapCopyErrorToS3Error(err)
+			}
+			if errCode = s3a.mayStoreGrants(dstBucket, uploadGrants(r)); errCode != s3err.ErrNone {
+				return errCode
 			}
 			checksum.apply(updatedEntry)
 			if updatedEntry.Attributes == nil {
@@ -1298,11 +1302,22 @@ func (s3a *S3ApiServer) authorizeCopiedSettings(r *http.Request, bucket, object 
 }
 
 func (s3a *S3ApiServer) canUseMetadataOnlySelfCopy(entry *filer_pb.Entry, r *http.Request, bucket, object string) bool {
-	srcPath := fmt.Sprintf("%s/%s", s3a.bucketDir(bucket), s3_constants.NormalizeObjectKey(object))
-	state := DetectEncryptionStateWithEntry(entry, r, srcPath, srcPath)
-	s3a.applyCopyBucketDefaultEncryption(state, bucket)
-	strategy, err := DetermineUnifiedCopyStrategy(state, entry.Extended, r)
+	strategy, err := determineEntryCopyStrategy(s3a.selfCopyEncryptionState(entry, r, bucket, object), entry, r)
 	return err == nil && strategy == CopyStrategyDirect
+}
+
+// selfCopyKeepsEncryption reports whether the object is encrypted after a copy
+// onto itself as it is before. Its plain chunks may still have to be encrypted.
+func (s3a *S3ApiServer) selfCopyKeepsEncryption(entry *filer_pb.Entry, r *http.Request, bucket, object string) bool {
+	strategy, err := DetermineUnifiedCopyStrategy(s3a.selfCopyEncryptionState(entry, r, bucket, object), entry.Extended, r)
+	return err == nil && strategy == CopyStrategyDirect
+}
+
+func (s3a *S3ApiServer) selfCopyEncryptionState(entry *filer_pb.Entry, r *http.Request, bucket, object string) *EncryptionState {
+	path := fmt.Sprintf("%s/%s", s3a.bucketDir(bucket), s3_constants.NormalizeObjectKey(object))
+	state := DetectEncryptionStateWithEntry(entry, r, path, path)
+	s3a.applyCopyBucketDefaultEncryption(state, bucket)
+	return state
 }
 
 type CopyPartResult struct {
@@ -1372,12 +1387,6 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
 		return
 	}
-	if srcBucket != "" && srcBucket != dstBucket {
-		if err := s3a.validateTableBucketObjectPath(srcBucket, srcObject); err != nil {
-			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
-			return
-		}
-	}
 
 	// Validate the copy source as CopyObject does.
 	if err := validateCopySource(rawCopySource, srcBucket, srcObject, srcVersionId); err != nil {
@@ -1392,6 +1401,13 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		recheck := s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, srcBucket, srcObject, srcVersionId, string(s3_constants.ACTION_READ), "CopyObjectPartHandler")
 		if errCode = recheckedErrorCode(errCode, recheck); errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
+			return
+		}
+	}
+	// After the authorization, as the answer tells what kind of bucket the source is.
+	if srcBucket != dstBucket {
+		if err := s3a.validateTableBucketObjectPath(srcBucket, srcObject); err != nil {
+			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
 			return
 		}
 	}
@@ -1537,7 +1553,7 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return
 	}
-	if errCode := checkPartCustomerKey(r, uploadEntry); errCode != s3err.ErrNone {
+	if errCode := checkPartEncryption(r, uploadEntry); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
@@ -3192,10 +3208,6 @@ func (s3a *S3ApiServer) copyCrossEncryptionChunk(chunk *filer_pb.FileChunk, sour
 
 	} else if chunk.GetSseType() == filer_pb.SSEType_SSE_KMS {
 		// Decrypt SSE-KMS source
-		if len(chunk.GetSseMetadata()) == 0 {
-			return nil, fmt.Errorf("SSE-KMS chunk missing per-chunk metadata")
-		}
-
 		sourceSSEKey, err := resolveChunkSSEKMSKey(chunk, sourceEntrySSEKey)
 		if err != nil {
 			return nil, fmt.Errorf("failed to deserialize SSE-KMS metadata: %w", err)
