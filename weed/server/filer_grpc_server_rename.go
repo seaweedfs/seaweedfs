@@ -1497,6 +1497,14 @@ func (fs *FilerServer) moveFolderSubEntries(ctx context.Context, stream filer_pb
 			lastFileName = item.Name()
 			// println("processing", lastFileName)
 			newChildPath := newDirPath.Child(item.Name())
+			if again && item.IsDirectory() {
+				if moved, findErr := fs.filer.FindEntry(ctx, newChildPath); findErr == nil && moved.IsDirectory() {
+					if err := fs.moveIntoMovedFolder(ctx, stream, currentDirPath, item, newDirPath, signatures, metadataEvents, pendingChunkDeletes, pendingRemoteCopies); err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			skipTarget := !again && fs.filer.Store.SameActualStore(newDirPath, newChildPath)
 			err := fs.moveEntry(ctx, stream, currentDirPath, item, newDirPath, item.Name(), signatures, skipTarget, metadataEvents, pendingChunkDeletes, pendingRemoteCopies)
 			if err != nil {
@@ -1508,6 +1516,62 @@ func (fs *FilerServer) moveFolderSubEntries(ctx context.Context, stream filer_pb
 		}
 	}
 	return nil
+}
+
+// moveIntoMovedFolder moves what is in the folder entry into the one that has moved
+// from there already. Without a transaction that hides the move, another filer makes
+// the old one again for what it writes to it.
+func (fs *FilerServer) moveIntoMovedFolder(ctx context.Context, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, oldParent util.FullPath, entry *filer.Entry, newParent util.FullPath, signatures []int32, metadataEvents *[]metadataEvent, pendingChunkDeletes *[]*filer_pb.FileChunk, pendingRemoteCopies *[]*pendingRemoteCopy) error {
+	moveEntries := func() error {
+		return fs.moveFolderSubEntries(ctx, stream, oldParent, entry, newParent, entry.Name(), true, signatures, metadataEvents, pendingChunkDeletes, pendingRemoteCopies)
+	}
+	if err := moveEntries(); err != nil {
+		return err
+	}
+	oldPath := oldParent.Child(entry.Name())
+	deleteCtx := filer.WithKeepRemoteObject(filer.WithSuppressedMetadataEvents(context.WithValue(ctx, "OP", "MV")))
+	if err := fs.deleteMovedName(deleteCtx, oldPath, signatures, moveEntries); err != nil {
+		return err
+	}
+	*metadataEvents = append(*metadataEvents, metadataEvent{oldEntry: entry})
+	return fs.sendOldNameGone(stream, oldPath)
+}
+
+// deleteMovedName deletes the old name of what has moved. Another filer on this
+// store has its own path locks, and can write to a folder after its entries have
+// moved: moveEntries moves what has come since.
+func (fs *FilerServer) deleteMovedName(ctx context.Context, oldPath util.FullPath, signatures []int32, moveEntries func() error) error {
+	for n := 1; ; n++ {
+		err := fs.filer.DeleteEntryMetaAndData(ctx, oldPath, false, false, false, false, signatures, time.Time{})
+		if !errors.Is(err, filer.ErrNonEmptyFolder) || n == folderMoveAttempts {
+			return err
+		}
+		if err := moveEntries(); err != nil {
+			return err
+		}
+	}
+}
+
+// sendOldNameGone tells the client of a rename that oldPath is deleted.
+func (fs *FilerServer) sendOldNameGone(stream filer_pb.SeaweedFiler_StreamRenameEntryServer, oldPath util.FullPath) error {
+	if stream == nil {
+		return nil
+	}
+	dir, name := oldPath.DirAndName()
+	return stream.Send(&filer_pb.StreamRenameEntryResponse{
+		Directory: dir,
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{
+				Name: name,
+			},
+			NewEntry:           nil,
+			DeleteChunks:       false,
+			NewParentPath:      "",
+			IsFromOtherCluster: false,
+			Signatures:         nil,
+		},
+		TsNs: fs.filer.LogFenceTsNs(),
+	})
 }
 
 func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, oldParent util.FullPath, entry *filer.Entry, newParent util.FullPath, newName string, moveFolderSubEntries func(again bool) error, signatures []int32, skipTargetLookup bool, metadataEvents *[]metadataEvent, pendingChunkDeletes *[]*filer_pb.FileChunk, pendingRemoteCopies *[]*pendingRemoteCopy) (retErr error) {
@@ -1854,41 +1918,12 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		if keepOldRemote {
 			deleteCtx = filer.WithKeepRemoteObject(deleteCtx)
 		}
-		deleteErr := fs.filer.DeleteEntryMetaAndData(deleteCtx, oldPath, false, false, false, false, signatures, time.Time{})
-		for n := 1; n < folderMoveAttempts && moveFolderSubEntries != nil && errors.Is(deleteErr, filer.ErrNonEmptyFolder); n++ {
-			// Another filer on this store has its own path locks, and has written
-			// to the folder since the entries were moved: that goes along.
-			if moveErr := moveFolderSubEntries(true); moveErr != nil {
-				return moveErr
-			}
-			deleteErr = fs.filer.DeleteEntryMetaAndData(deleteCtx, oldPath, false, false, false, false, signatures, time.Time{})
-		}
-		if deleteErr != nil {
+		if deleteErr := fs.deleteMovedName(deleteCtx, oldPath, signatures, func() error { return moveFolderSubEntries(true) }); deleteErr != nil {
 			return deleteErr
 		}
 		(*metadataEvents)[selfEvent].oldStays = false
 	}
-	if stream != nil {
-		if err := stream.Send(&filer_pb.StreamRenameEntryResponse{
-			Directory: string(oldParent),
-			EventNotification: &filer_pb.EventNotification{
-				OldEntry: &filer_pb.Entry{
-					Name: entry.Name(),
-				},
-				NewEntry:           nil,
-				DeleteChunks:       false,
-				NewParentPath:      "",
-				IsFromOtherCluster: false,
-				Signatures:         nil,
-			},
-			TsNs: fs.filer.LogFenceTsNs(),
-		}); err != nil {
-			return err
-		}
-	}
-
-	return nil
-
+	return fs.sendOldNameGone(stream, oldPath)
 }
 
 // checkedRenameStream marks every response of a rename whose

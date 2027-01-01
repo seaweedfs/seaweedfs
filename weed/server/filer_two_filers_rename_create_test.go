@@ -2,8 +2,8 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -80,58 +80,63 @@ func filesBelow(t *testing.T, fs *FilerServer, dir util.FullPath) (files []strin
 
 // Filers on one store each have their own path locks, so while one of them
 // renames a folder, a mount can create a file in it through another one, at any
-// moment. The file is found afterwards, under the new name or the old one. The
-// rename fails only where mayFail says so.
-func testCreateDuringARenameThroughAnotherFiler(t *testing.T, newStore func(*testing.T) filer.FilerStore, mayFail bool) {
+// moment. The rename goes on, and the file is found afterwards, under the new name
+// or the old one. covered tells whether the store's transactions cover a rename.
+func testCreateDuringARenameThroughAnotherFiler(t *testing.T, newStore func(*testing.T) filer.FilerStore, covered bool) {
 	swapNotificationQueue(t, &captureQueue{})
 	for at, came := int64(1), true; came; at++ {
-		h := newRacingFilers(t, newStore(t))
-		for _, file := range []util.FullPath{"/ckpt/old/a", "/ckpt/old/sub/b"} {
-			if err := createOf(h.b, file, false)(); err != nil {
-				t.Fatalf("create %s: %v", file, err)
+		t.Run(fmt.Sprintf("before call %d", at), func(t *testing.T) {
+			shared := newStore(t)
+			h := newRacingFilers(t, shared)
+			for _, file := range []util.FullPath{"/ckpt/old/a", "/ckpt/old/sub/b"} {
+				if err := createOf(h.b, file, false)(); err != nil {
+					t.Fatalf("create %s: %v", file, err)
+				}
 			}
-		}
-		came = false
-		store := &interruptedStore{racingStore: &racingStore{h.a.filer.Store}, act: func() {
-			came = true
-			if err := createOf(h.b, "/ckpt/old/sub/late", true)(); err != nil {
-				t.Errorf("the create before call %d: %v", at, err)
+			came = false
+			store := &interruptedStore{racingStore: &racingStore{shared}, act: func() {
+				came = true
+				if err := createOf(h.b, "/ckpt/old/sub/late", true)(); err != nil {
+					t.Errorf("create: %v", err)
+				}
+			}}
+			h.a.filer.Store = filer.NewFilerStoreWrapper(store)
+			txCtx, err := h.a.filer.BeginTransaction(context.Background())
+			if err != nil {
+				t.Fatal(err)
 			}
-		}}
-		store.at.Store(at)
-		h.a.filer.Store = filer.NewFilerStoreWrapper(store)
-		err := h.a.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
-			OldDirectory: "/ckpt", OldName: "old", NewDirectory: "/ckpt", NewName: "new",
-		}, &renameTestStream{})
-		if err != nil && !mayFail {
-			t.Errorf("the rename, with a create before its call %d: %v", at, err)
-		}
-		want := []string{"a", "b"}
-		if came {
-			want = append(want, "late")
-		}
-		var names []string
-		files := filesBelow(t, h.b, "/")
-		for _, file := range files {
-			names = append(names, file[strings.LastIndexByte(file, '/')+1:])
-			if err == nil && !strings.HasSuffix(file, "/late") && !strings.HasPrefix(file, "/ckpt/new/") {
-				t.Errorf("a create before call %d: %s has not moved", at, file)
+			if covers := h.a.filer.TransactionCovers(txCtx, "/ckpt"); covers != covered {
+				t.Fatalf("a transaction covers the rename: %v, want %v", covers, covered)
 			}
-		}
-		if slices.Sort(names); !slices.Equal(names, want) {
-			t.Errorf("a create before call %d: found %v, want %v (the rename: %v)", at, files, want, err)
-		}
+			h.a.filer.RollbackTransaction(txCtx)
+			store.at.Store(at)
+			if err := h.a.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+				OldDirectory: "/ckpt", OldName: "old", NewDirectory: "/ckpt", NewName: "new",
+			}, &renameTestStream{}); err != nil {
+				t.Errorf("rename: %v", err)
+			}
+			want := []string{"/ckpt/new/a", "/ckpt/new/sub/b"}
+			files := filesBelow(t, h.b, "/")
+			if came {
+				late := util.FullPath("/ckpt/new/sub/late")
+				if slices.Contains(files, "/ckpt/old/sub/late") {
+					late = "/ckpt/old/sub/late"
+				}
+				want = append(want, string(late))
+			}
+			if !slices.Equal(files, want) {
+				t.Errorf("found %v, want %v", files, want)
+			}
+		})
 	}
 }
 
 func TestCreateDuringARenameThroughAnotherFiler(t *testing.T) {
 	t.Run("a store without transactions", func(t *testing.T) {
-		// A folder that has moved already can be made again for the file, and a
-		// folder is not moved onto one that is not empty.
-		testCreateDuringARenameThroughAnotherFiler(t, func(*testing.T) filer.FilerStore { return newRenameTestStore() }, true)
+		testCreateDuringARenameThroughAnotherFiler(t, func(*testing.T) filer.FilerStore { return newRenameTestStore() }, false)
 	})
 	t.Run("a store that shows a transaction what others commit", func(t *testing.T) {
-		testCreateDuringARenameThroughAnotherFiler(t, func(*testing.T) filer.FilerStore { return newTxnRenameStore() }, false)
+		testCreateDuringARenameThroughAnotherFiler(t, func(*testing.T) filer.FilerStore { return newTxnRenameStore() }, true)
 	})
 }
 

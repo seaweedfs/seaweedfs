@@ -91,5 +91,5 @@ func TestUnlinksOfAllNamesOfAFileThroughOneFilerOnTiKV(t *testing.T) {
 
 // A transaction of TiKV does not see what another filer commits after it began.
 func TestCreateDuringARenameThroughAnotherFilerOnTiKV(t *testing.T) {
-	testCreateDuringARenameThroughAnotherFiler(t, newMockTiKVStore, false)
+	testCreateDuringARenameThroughAnotherFiler(t, newMockTiKVStore, true)
 }
