@@ -684,3 +684,36 @@ func TestSyncKeepsWhatIsNotUploadedYet(t *testing.T) {
 		}
 	}
 }
+
+// The remote holds an encrypted file as ciphertext, and only its chunks here
+// say how to decrypt it.
+func TestRemoteCommandsKeepTheCopyOfAnEncryptedFile(t *testing.T) {
+	cached := func(sse filer_pb.SSEType) *filer_pb.Entry {
+		entry := mountedFile("e1", "cached")
+		entry.Chunks[0].SseType = sse
+		entry.RemoteEntry.LastLocalSyncTsNs = 101e9
+		return entry
+	}
+	for name, run := range map[string]func(*CommandEnv, *mountFiler, *remote_pb.RemoteConf, *remote_pb.RemoteStorageLocation, io.Writer) error{
+		"remote.uncache": func(env *CommandEnv, _ *mountFiler, _ *remote_pb.RemoteConf, _ *remote_pb.RemoteStorageLocation, out io.Writer) error {
+			return new(commandRemoteUncache).uncacheContentData(env, out, "/mnt", newFileFilter(flag.NewFlagSet("remote.uncache", flag.ContinueOnError)))
+		},
+		"remote.cache": func(env *CommandEnv, _ *mountFiler, conf *remote_pb.RemoteConf, loc *remote_pb.RemoteStorageLocation, out io.Writer) error {
+			return new(commandRemoteCache).doComprehensiveSync(env, out, "/mnt", loc, "/mnt", conf, false, false, 1, 0, 0, false, newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError)))
+		},
+		"remote.meta.sync": func(env *CommandEnv, fake *mountFiler, _ *remote_pb.RemoteConf, loc *remote_pb.RemoteStorageLocation, out io.Writer) error {
+			return env.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+				return pullMetadataDirectory(context.Background(), client, out, fake.remote, "/mnt", loc, false, false)
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			local := map[string]*filer_pb.Entry{"/mnt/plain": cached(filer_pb.SSEType_NONE), "/mnt/encrypted": cached(filer_pb.SSEType_SSE_C)}
+			fake, conf, loc := newMountFiler(t, local, map[string]string{"/plain": "e2", "/encrypted": "e2"})
+			var out strings.Builder
+			require.NoError(t, run(newFsDuTestCommandEnv(t, fake), fake, conf, loc, &out))
+			require.Empty(t, fake.entries["/mnt/plain"].Chunks, out.String())
+			require.Equal(t, "e1 [cached]", fake.see("/mnt/encrypted"), out.String())
+		})
+	}
+}

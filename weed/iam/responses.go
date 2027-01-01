@@ -19,11 +19,35 @@ type IAMTag struct {
 	Value string `xml:"Value"`
 }
 
+// IAMTags is the Tags element of what can have tags. Without any, AWS leaves the element
+// out, which omitempty does not do for a path such as Tags>member.
+type IAMTags []*IAMTag
+
+type iamTagList struct {
+	Member []*IAMTag `xml:"member"`
+}
+
+func (tags IAMTags) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	if len(tags) == 0 {
+		return nil
+	}
+	return e.EncodeElement(iamTagList{tags}, start)
+}
+
+func (tags *IAMTags) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	var list iamTagList
+	if err := d.DecodeElement(&list, &start); err != nil {
+		return err
+	}
+	*tags = list.Member
+	return nil
+}
+
 // IAMUser is the User element of CreateUser and GetUser. The actions that list
 // users return them without their tags, as AWS does.
 type IAMUser struct {
 	iam.User
-	Tags []*IAMTag `xml:"Tags>member"`
+	Tags IAMTags `xml:"Tags"`
 }
 
 // OpenIDConnectProviderListEntry is one element of ListOpenIDConnectProviders.
@@ -562,16 +586,18 @@ type ListUserTagsResponse struct {
 	CommonResponse
 }
 
-// IAMRole is the Role element returned by the role actions.
+// IAMRole is the Role element returned by the role actions. ListRoles returns the
+// roles without their tags, as AWS does.
 type IAMRole struct {
-	Path                     string `xml:"Path"`
-	RoleName                 string `xml:"RoleName"`
-	RoleId                   string `xml:"RoleId"`
-	Arn                      string `xml:"Arn"`
-	CreateDate               string `xml:"CreateDate,omitempty"`
-	AssumeRolePolicyDocument string `xml:"AssumeRolePolicyDocument,omitempty"`
-	Description              string `xml:"Description,omitempty"`
-	MaxSessionDuration       int64  `xml:"MaxSessionDuration,omitempty"`
+	Path                     string  `xml:"Path"`
+	RoleName                 string  `xml:"RoleName"`
+	RoleId                   string  `xml:"RoleId"`
+	Arn                      string  `xml:"Arn"`
+	CreateDate               string  `xml:"CreateDate,omitempty"`
+	AssumeRolePolicyDocument string  `xml:"AssumeRolePolicyDocument,omitempty"`
+	Description              string  `xml:"Description,omitempty"`
+	MaxSessionDuration       int64   `xml:"MaxSessionDuration,omitempty"`
+	Tags                     IAMTags `xml:"Tags"`
 }
 
 // IAMAttachedPolicy is one element of ListAttachedRolePolicies.
@@ -617,6 +643,22 @@ type DeleteRoleResponse struct {
 // UpdateAssumeRolePolicyResponse is the response for UpdateAssumeRolePolicy.
 type UpdateAssumeRolePolicyResponse struct {
 	XMLName xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ UpdateAssumeRolePolicyResponse"`
+	CommonResponse
+}
+
+// UpdateRoleResponse is the response for UpdateRole.
+type UpdateRoleResponse struct {
+	XMLName          xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ UpdateRoleResponse"`
+	UpdateRoleResult struct{} `xml:"UpdateRoleResult"`
+	CommonResponse
+}
+
+// UpdateRoleDescriptionResponse is the response for UpdateRoleDescription.
+type UpdateRoleDescriptionResponse struct {
+	XMLName                     xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ UpdateRoleDescriptionResponse"`
+	UpdateRoleDescriptionResult struct {
+		Role IAMRole `xml:"Role"`
+	} `xml:"UpdateRoleDescriptionResult"`
 	CommonResponse
 }
 
@@ -672,6 +714,28 @@ type GetRolePolicyResponse struct {
 // DeleteRolePolicyResponse is the response for DeleteRolePolicy.
 type DeleteRolePolicyResponse struct {
 	XMLName xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ DeleteRolePolicyResponse"`
+	CommonResponse
+}
+
+// TagRoleResponse is the response for TagRole.
+type TagRoleResponse struct {
+	XMLName xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ TagRoleResponse"`
+	CommonResponse
+}
+
+// UntagRoleResponse is the response for UntagRole.
+type UntagRoleResponse struct {
+	XMLName xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ UntagRoleResponse"`
+	CommonResponse
+}
+
+// ListRoleTagsResponse is the response for ListRoleTags.
+type ListRoleTagsResponse struct {
+	XMLName            xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ ListRoleTagsResponse"`
+	ListRoleTagsResult struct {
+		Tags        []*IAMTag `xml:"Tags>member"`
+		IsTruncated bool      `xml:"IsTruncated"`
+	} `xml:"ListRoleTagsResult"`
 	CommonResponse
 }
 

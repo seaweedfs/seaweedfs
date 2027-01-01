@@ -297,6 +297,38 @@ func TestPutBucketSettingsNeedTheirPermissions(t *testing.T) {
 	}
 }
 
+// Policies decide on every x-amz-acl header and the bucket gets one ACL, so CreateBucket
+// refuses a second header as the other operations do.
+func TestPutBucketRefusesTwoCannedACLs(t *testing.T) {
+	const bucket = "app-uploads"
+	for _, tc := range []struct {
+		acls   []string
+		status int
+	}{
+		{[]string{"private"}, http.StatusOK},
+		{[]string{"public-read", "private"}, http.StatusBadRequest},
+		{[]string{"private", "public-read"}, http.StatusBadRequest},
+		{[]string{"", "private"}, http.StatusBadRequest},
+	} {
+		t.Run(strings.Join(tc.acls, ","), func(t *testing.T) {
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			s3a.iam = &IdentityAccessManagement{isAuthEnabled: true, accounts: map[string]*Account{AccountAdmin.Id: &AccountAdmin}}
+			s3a.bucketRegistry = NewBucketRegistry(s3a)
+			require.NoError(t, s3a.iam.PutPolicy("app-policy", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:CreateBucket","s3:PutBucketAcl"],
+				"Resource":"arn:aws:s3:::app-*","Condition":{"StringEquals":{"s3:x-amz-acl":"private"}}}]}`))
+			identity := &Identity{Name: "app", Account: &AccountAdmin, PolicyNames: []string{"app-policy"}}
+			r := newBucketRequest(http.MethodPut, bucket, "", "")
+			r.Header[s3_constants.AmzCannedAcl] = tc.acls
+			require.Equal(t, s3err.ErrNone, s3a.iam.authorizeRequest(r, identity, s3_constants.ACTION_ADMIN))
+			w := httptest.NewRecorder()
+			s3a.PutBucketHandler(w, r.WithContext(recordIdentityInContext(r, identity)))
+			require.Equal(t, tc.status, w.Code, "%s", w.Body)
+			require.Equal(t, tc.status == http.StatusOK, f.entries["/buckets/"+bucket] != nil)
+		})
+	}
+}
+
 // The account of a session is not in the account directory. It may own a bucket
 // with an ACL all the same, but no grant may name another unknown account.
 func TestPutBucketACLOfASessionAccount(t *testing.T) {

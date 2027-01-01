@@ -40,6 +40,7 @@ import (
 	. "github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
@@ -553,13 +554,11 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 
 	if option.Config != "" {
 		grace.OnReload(func() {
-			if err := s3ApiServer.iam.loadS3ApiConfigurationFromFile(option.Config); err != nil {
+			if err := s3ApiServer.iam.reloadS3ApiConfigurationFromFile(option.Config); err != nil {
 				glog.Errorf("fail to load config file %s: %v", option.Config, err)
 			} else {
 				glog.V(1).Infof("Loaded %d identities from config file %s", len(s3ApiServer.iam.identities), option.Config)
 			}
-			// What the file no longer has goes, or gives way to what the store has.
-			s3ApiServer.iam.scheduleReload(option.Config)
 		})
 	}
 
@@ -916,33 +915,50 @@ func (s3a *S3ApiServer) recheckTagConditionedPolicyWithLookup(r *http.Request, b
 }
 
 // checkVersionFileWrite refuses a write whose key is a stored version's
-// physical path, which would replace that version's content in place. The
-// physical entry is read on the logical object's owner, where versions commit.
+// physical path, which would replace that version's content in place, or lies
+// below one, which would turn the version into a directory. Nothing may lie below
+// v_null either, where a delete of the null version stores its marker.
 func (s3a *S3ApiServer) checkVersionFileWrite(bucket, object, handlerName string) s3err.ErrorCode {
-	if !s3a.hasVersionFileShape(object) {
+	key := NormalizeObjectKey(object)
+	if !strings.Contains(key, VersionsFolder+"/"+s3a.getVersionFileName("")) {
 		return s3err.ErrNone
 	}
-	key := strings.TrimSuffix(NormalizeObjectKey(object), "/")
+	if strings.Contains(key, VersionsFolder+"/"+s3a.getVersionFileName("null")+"/") {
+		return s3err.ErrAccessDenied
+	}
+	key = strings.TrimSuffix(key, "/")
+	for end, c := range key + "/" {
+		if c != '/' || !s3a.hasVersionFileShape(key[:end]) {
+			continue
+		}
+		entry, err := s3a.lookupVersionFile(bucket, key[:end])
+		if err != nil {
+			if errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound {
+				continue
+			}
+			glog.Errorf("%s: version file lookup for %s/%s failed: %v", handlerName, bucket, object, err)
+			return s3err.ErrInternalError
+		}
+		if s3a.isVersionFileKey(key[:end], entry.GetExtended()) || end < len(key) && versionIdFromEntry(entry) != "" {
+			return s3err.ErrAccessDenied
+		}
+	}
+	return s3err.ErrNone
+}
+
+// lookupVersionFile reads the entry at a key of the shape "<object>.versions/v_<id>"
+// on the owner of <object>, where versions commit.
+func (s3a *S3ApiServer) lookupVersionFile(bucket, key string) (*filer_pb.Entry, error) {
 	dir, name := util.NewFullPath(s3a.bucketDir(bucket), key).DirAndName()
 	logicalObject := strings.TrimSuffix(strings.TrimSuffix(key, "/"+name), VersionsFolder)
 	entry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, logicalObject, dir, name)
 	if errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound {
 		// The routed lookup may have answered from a replica, whose miss proves nothing.
 		if owner := s3a.routableWriteOwner(bucket, logicalObject); owner != "" {
-			entry, err = s3a.lookupEntryOnFiler(context.Background(), owner, dir, name)
+			return s3a.lookupEntryOnFiler(context.Background(), owner, dir, name)
 		}
 	}
-	if err != nil {
-		if errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound {
-			return s3err.ErrNone
-		}
-		glog.Errorf("%s: version file lookup for %s/%s failed: %v", handlerName, bucket, object, err)
-		return s3err.ErrInternalError
-	}
-	if entry != nil && s3a.isVersionFileKey(object, entry.Extended) {
-		return s3err.ErrAccessDenied
-	}
-	return s3err.ErrNone
+	return entry, err
 }
 
 // recheckPolicyForKeyWithLookup re-decides a first-phase deny on one key for a
@@ -1046,7 +1062,7 @@ func (s3a *S3ApiServer) UnifiedPostHandler(w http.ResponseWriter, r *http.Reques
 	// unless the request was actually signed for s3.
 	r, reqID := request_id.Ensure(r)
 	writeQueryError := func(iamCode string, s3Code s3err.ErrorCode) {
-		if _, service := requestSigningScope(r); service == "s3" {
+		if _, service := RequestSigningScope(r); service == "s3" {
 			s3err.WriteErrorResponse(w, r, s3Code)
 			return
 		}
@@ -1114,8 +1130,8 @@ func (s3a *S3ApiServer) UnifiedPostHandler(w http.ResponseWriter, r *http.Reques
 
 		// UserName comes from the body only, the same place DoActions reads it
 		// from, so the authorized target and the acted-on target cannot differ.
-		if s3a.iam.AuthorizeIamAction(r, identity, action, iamTargetUserName(action, r)) != s3err.ErrNone {
-			writeQueryError("AccessDenied", s3err.ErrAccessDenied)
+		if errCode := s3a.iam.AuthorizeIamAction(r, identity, action, iamTargetUserName(action, r)); errCode != s3err.ErrNone {
+			writeQueryError(iamAuthErrorCode(errCode), errCode)
 			return
 		}
 
@@ -1193,8 +1209,9 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 
 		// Register virtual-host style domains
 		for _, virtualHost := range virtualHostDomains {
-			routers = append(routers, apiRouter.Host(
-				fmt.Sprintf("%s.%s", "{bucket:.+}", virtualHost)).Subrouter())
+			bucket := apiRouter.Host(fmt.Sprintf("%s.%s", "{bucket:.+}", virtualHost)).Subrouter()
+			bucket.Use(markVirtualHostRoute)
+			routers = append(routers, bucket)
 		}
 	}
 	// Always register a Host-less path-style catch-all last so requests that
@@ -1743,10 +1760,15 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 	return iamManager, nil
 }
 
-// AuthenticateRequest authenticates the request and returns the identity name and object
+// AuthenticateRequest authenticates a request to the catalog and vector servers and
+// returns the identity name and object
 func (s3a *S3ApiServer) AuthenticateRequest(r *http.Request) (string, interface{}, s3err.ErrorCode) {
 	if s3a.iam == nil {
 		return "", nil, s3err.ErrAccessDenied
+	}
+	// Signature V2 names no service, so one made for an S3 object would pass here.
+	if authType := getRequestAuthType(r); s3a.iam.isEnabled() && (authType == authTypeSignedV2 || authType == authTypePresignedV2) {
+		return "", nil, s3err.ErrSignatureVersionNotSupported
 	}
 	identity, err := s3a.iam.AuthenticateRequest(r)
 	if identity != nil {
@@ -1780,7 +1802,14 @@ func (s3a *S3ApiServer) DefaultAllow() bool {
 
 // IsConfiguredAccountID reports whether id is the account of a configured identity.
 func (s3a *S3ApiServer) IsConfiguredAccountID(id string) bool {
-	return s3a.iam != nil && s3a.iam.isConfiguredAccountID(id)
+	return s3a.iam != nil && s3a.iam.IsConfiguredAccountID(id)
+}
+
+var _ s3tables.SharedPrincipalChecker = (*S3ApiServer)(nil)
+
+// SharesCatalogPrincipal implements s3tables.SharedPrincipalChecker.
+func (s3a *S3ApiServer) SharesCatalogPrincipal(principal, name string) bool {
+	return s3a.iam != nil && s3a.iam.sharesCatalogPrincipal(principal, name)
 }
 
 // TrustedOIDCIssuers returns the configured OIDC issuer set.

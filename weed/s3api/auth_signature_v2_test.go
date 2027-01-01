@@ -701,6 +701,12 @@ func TestSignatureV2RejectsRepeatedSubresource(t *testing.T) {
 }
 
 func TestSignatureV2SignsVirtualHostBucket(t *testing.T) {
+	route := func(req *http.Request, bucket string) *http.Request {
+		if strings.HasSuffix(strings.Split(req.Host, ":")[0], ".s3.test") {
+			req = asVirtualHostRoute(req)
+		}
+		return mux.SetURLVars(req, map[string]string{"bucket": bucket})
+	}
 	iam := setupTestIAMForV2Auth()
 	cred := &Credential{
 		AccessKey: "AKIAIOSFODNN7EXAMPLE",
@@ -719,7 +725,7 @@ func TestSignatureV2SignsVirtualHostBucket(t *testing.T) {
 		query.Set("Expires", expires)
 		query.Set("Signature", calculateSignatureV2("GET\n\n\n"+expires+"\n"+resource, cred.SecretKey))
 		req.URL.RawQuery = query.Encode()
-		return mux.SetURLVars(req, map[string]string{"bucket": routedBucket})
+		return route(req, routedBucket)
 	}
 	signed := func(host, path, resource, routedBucket string) *http.Request {
 		req, err := http.NewRequest(http.MethodGet, "http://"+host+path, nil)
@@ -728,7 +734,7 @@ func TestSignatureV2SignsVirtualHostBucket(t *testing.T) {
 		}
 		req.Header.Set("Date", date)
 		req.Header.Set("Authorization", signV2Algorithm+" "+cred.AccessKey+":"+calculateSignatureV2("GET\n\n\n"+date+"\n"+resource, cred.SecretKey))
-		return mux.SetURLVars(req, map[string]string{"bucket": routedBucket})
+		return route(req, routedBucket)
 	}
 
 	tests := []struct {

@@ -214,7 +214,19 @@ func (store *FilerEtcStore) migrateToMultiFile(ctx context.Context, legacyConten
 		errs = append(errs, err)
 		return err != nil
 	}
+	// A name that is no file name was never read back once migrated. It stays in the renamed file.
+	unusable := func(name string) bool {
+		err := checkFileName(name)
+		if err != nil {
+			glog.Errorf("left out of the IAM migration: %v", err)
+		}
+		return err != nil
+	}
 	for _, identity := range legacy.Identities {
+		if unusable(identity.Name) {
+			remaining.Identities = append(remaining.Identities, identity)
+			continue
+		}
 		if failed(createIfAbsent(IamIdentitiesDirectory, identity.Name, identity)) {
 			remaining.Identities = append(remaining.Identities, identity)
 		}
@@ -230,6 +242,10 @@ func (store *FilerEtcStore) migrateToMultiFile(ctx context.Context, legacyConten
 	}
 	for _, g := range legacy.Groups {
 		g.Name = strings.TrimSpace(g.Name)
+		if g.Name != "" && unusable(g.Name) {
+			remaining.Groups = append(remaining.Groups, g)
+			continue
+		}
 		err := fmt.Errorf("group name is required")
 		if g.Name != "" {
 			err = createIfAbsent(IamGroupsDirectory, g.Name, g)
@@ -276,6 +292,17 @@ func (store *FilerEtcStore) migrateToMultiFile(ctx context.Context, legacyConten
 }
 
 func (store *FilerEtcStore) SaveConfiguration(ctx context.Context, config *iam_pb.S3ApiConfiguration) error {
+	for _, identity := range config.Identities {
+		if err := checkFileName(identity.Name); err != nil {
+			return err
+		}
+	}
+	for _, g := range config.Groups {
+		if err := checkFileName(g.Name); err != nil {
+			return err
+		}
+	}
+
 	// 1. Save all identities
 	for _, identity := range config.Identities {
 		if err := store.saveIdentity(ctx, identity); err != nil {
@@ -395,6 +422,9 @@ func (store *FilerEtcStore) CreateUser(ctx context.Context, identity *iam_pb.Ide
 }
 
 func (store *FilerEtcStore) GetUser(ctx context.Context, username string) (*iam_pb.Identity, error) {
+	if checkFileName(username) != nil {
+		return nil, credential.ErrUserNotFound
+	}
 	var identity *iam_pb.Identity
 	err := store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		data, err := filer.ReadInsideFiler(ctx, client, filer.IamConfigDirectory+"/"+IamIdentitiesDirectory, username+".json")
@@ -422,6 +452,9 @@ func (store *FilerEtcStore) UpdateUser(ctx context.Context, username string, ide
 	// identity.Name vs username.
 	if username != identity.Name {
 		// Rename case
+		if err := checkFileName(identity.Name); err != nil {
+			return err
+		}
 		if err := store.DeleteUser(ctx, username); err != nil {
 			return err
 		}
@@ -556,6 +589,10 @@ func (store *FilerEtcStore) CreateAccessKey(ctx context.Context, username string
 }
 
 func (store *FilerEtcStore) DeleteAccessKey(ctx context.Context, username string, accessKey string) error {
+	// The callers take "user not found" for a key that is gone.
+	if err := checkFileName(username); err != nil {
+		return err
+	}
 	identity, err := store.GetUser(ctx, username)
 	if err != nil {
 		return err
@@ -579,7 +616,19 @@ func (store *FilerEtcStore) DeleteAccessKey(ctx context.Context, username string
 
 // Helpers
 
+// checkFileName refuses the name of a user or group whose <name>.json is not a file directly
+// in its directory: the filer resolves "..", and makes a file on the way into a directory.
+func checkFileName(name string) error {
+	if name == "" || strings.Contains(name, "/") {
+		return fmt.Errorf("%w %q: it must not be empty or contain '/'", credential.ErrInvalidName, name)
+	}
+	return nil
+}
+
 func (store *FilerEtcStore) saveIdentity(ctx context.Context, identity *iam_pb.Identity) error {
+	if err := checkFileName(identity.Name); err != nil {
+		return err
+	}
 	return store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		data, err := json.MarshalIndent(identity, "", "  ")
 		if err != nil {

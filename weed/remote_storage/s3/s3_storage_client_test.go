@@ -741,3 +741,27 @@ func TestS3CreateBucketThatIsOursAlreadySucceeds(t *testing.T) {
 		})
 	}
 }
+
+type listKeysMock struct {
+	s3iface.S3API
+	keys []string
+}
+
+func (m *listKeysMock) ListObjectsV2(input *awss3.ListObjectsV2Input) (*awss3.ListObjectsV2Output, error) {
+	var found []string
+	for _, key := range m.keys {
+		if strings.HasPrefix(key, *input.Prefix) && len(found) < int(*input.MaxKeys) {
+			found = append(found, key)
+		}
+	}
+	return listPage(found...), nil
+}
+
+func TestS3StoresKey(t *testing.T) {
+	client := &s3RemoteStorageClient{conn: &listKeysMock{keys: []string{"a/b", `c\d`, `c\d2`, `e\f2`}}}
+	for path, want := range map[string]bool{"/a/b": true, `/a\b`: false, `/c\d`: true, `/e\f`: false} {
+		stored, err := client.StoresKey(&remote_pb.RemoteStorageLocation{Name: "test", Bucket: "bucket", Path: path})
+		require.NoError(t, err)
+		require.Equal(t, want, stored, path)
+	}
+}

@@ -3,12 +3,16 @@ package s3api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/service/iam"
+	"github.com/seaweedfs/seaweedfs/weed/credential"
+	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -283,4 +287,100 @@ func TestStoredPolicyWithConfigFileNameIsReported(t *testing.T) {
 	require.Empty(t, s.iam.shadowedPolicyNames)
 	s.store(readPicsDocument)
 	require.Equal(t, map[string]bool{"file-policy": true}, s.iam.shadowedPolicyNames)
+}
+
+type unreadablePolicyStore struct {
+	*memory.MemoryStore
+	err error
+}
+
+func (s *unreadablePolicyStore) GetPolicies(ctx context.Context) (map[string]policy_engine.PolicyDocument, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.MemoryStore.GetPolicies(ctx)
+}
+
+// A policy stays in force until it is known what the store has under its name: the
+// -config file and the store can both define it.
+func TestConfigFilePoliciesBesideStoredOnes(t *testing.T) {
+	const (
+		allowAll = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}`
+		denyAll  = `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:*","Resource":"*"}]}`
+		user     = `{"name":"file-user","credentials":[{"accessKey":"AKIAITEST","secretKey":"c2VjcmV0"}]}`
+	)
+	for _, storeType := range []string{"memory", "filer"} {
+		for _, identities := range []string{user, ""} {
+			t.Run(storeType+" store, identities "+strconv.FormatBool(identities != ""), func(t *testing.T) {
+				ctx := context.Background()
+				mgr := newTestIAMManagerWithPolicyStore(t, storeType)
+				store := &unreadablePolicyStore{MemoryStore: &memory.MemoryStore{}}
+				require.NoError(t, store.Initialize(nil, ""))
+				iam := &IdentityAccessManagement{
+					credentialManager: &credential.CredentialManager{Store: store},
+					reloadCh:          make(chan struct{}, 1),
+				}
+				iam.SetIAMIntegration(NewS3IAMIntegration(mgr, ""))
+				loadFile := func(contents map[string]string) {
+					t.Helper()
+					policies := []map[string]string{}
+					for name, content := range contents {
+						policies = append(policies, map[string]string{"name": name, "content": content})
+					}
+					list, err := json.Marshal(policies)
+					require.NoError(t, err)
+					require.NoError(t, iam.reloadS3ApiConfigurationFromFile(writeTempIamConfig(t, `{"identities":[`+identities+`],"policies":`+string(list)+`}`)))
+				}
+				// requireAllowed checks the IAM manager and the gateway's own engine.
+				requireAllowed := func(want bool, step string, names ...string) {
+					t.Helper()
+					allowed, err := mgr.IsActionAllowed(ctx, &integration.ActionRequest{
+						Principal:   "arn:aws:iam::111122223333:user/test",
+						Action:      "s3:GetObject",
+						Resource:    "arn:aws:s3:::docs/key",
+						PolicyNames: names,
+					})
+					require.NoError(t, err)
+					require.Equal(t, want, allowed, "IAM manager: %s", step)
+					r := httptest.NewRequest("GET", "/docs/key", nil)
+					result := iam.evaluateAttachedIAMPolicies(r, &Identity{Name: "test", PolicyNames: names}, s3_constants.ACTION_READ, "docs", "key")
+					require.Equal(t, want, result == attachedIAMPolicyAllow, "gateway: %s", step)
+				}
+
+				var allow, deny policy_engine.PolicyDocument
+				require.NoError(t, json.Unmarshal([]byte(allowAll), &allow))
+				require.NoError(t, json.Unmarshal([]byte(denyAll), &deny))
+				require.NoError(t, store.CreatePolicy(ctx, "stored", allow))
+				require.NoError(t, store.CreatePolicy(ctx, "shared", deny))
+				loadFile(map[string]string{"kept": allowAll, "gone": allowAll, "shared": denyAll})
+				require.NoError(t, iam.LoadS3ApiConfigurationFromCredentialManager())
+				requireAllowed(true, "in the file", "gone")
+				loadFile(map[string]string{"kept": allowAll, "gone": allowAll, "shared": denyAll})
+				require.Empty(t, iam.reloadCh)
+
+				// The file drops two policies, and the store cannot be read at first.
+				store.err = errors.New("unavailable")
+				loadFile(map[string]string{"kept": allowAll})
+				require.Len(t, iam.reloadCh, 1, "the store has to be read again")
+				requireAllowed(false, "before the store is read", "stored", "shared")
+				require.ErrorIs(t, iam.LoadS3ApiConfigurationFromCredentialManager(), store.err)
+				requireAllowed(false, "store cannot be read", "stored", "shared")
+				requireAllowed(true, "store cannot be read", "gone")
+
+				store.err = nil
+				require.NoError(t, iam.LoadS3ApiConfigurationFromCredentialManager())
+				requireAllowed(false, "the store has it", "stored", "shared")
+				requireAllowed(false, "the store does not have it", "gone")
+				requireAllowed(true, "still in the file", "kept")
+
+				// The other way round, the file keeps a policy that the store loses.
+				loadFile(map[string]string{"kept": allowAll, "shared": denyAll})
+				require.NoError(t, store.MemoryStore.DeletePolicy(ctx, "shared"))
+				require.NoError(t, iam.DeletePolicy("shared"))
+				requireAllowed(false, "deleted from the store", "stored", "shared")
+				require.NoError(t, iam.LoadS3ApiConfigurationFromCredentialManager())
+				requireAllowed(false, "deleted from the store, after a reload", "stored", "shared")
+			})
+		}
+	}
 }

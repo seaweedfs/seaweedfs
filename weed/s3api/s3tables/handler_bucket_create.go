@@ -92,6 +92,7 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 			CallerArns:       callerArns(r),
 			IsLocalAccountID: h.localAccountIDs,
 			IdentityActions:  identityActions,
+			isOwner:          h.ownerCheck(r, ""),
 			DefaultAllow:     h.defaultAllowFor(r),
 		}) {
 			h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to create table buckets")
@@ -160,6 +161,7 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 		Name:                    req.Name,
 		CreatedAt:               now,
 		OwnerAccountID:          principal,
+		OwnerIdentity:           creatorIdentity(r),
 		Format:                  bucketFormat,
 		EncryptionConfiguration: req.EncryptionConfiguration,
 	}

@@ -202,7 +202,7 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 	// Find files to update/cache (exist remotely)
 	for remotePath, remoteEntry := range remoteFiles {
 		localEntry, exists := localFiles[remotePath]
-		if exists && hasLocalChange(localEntry) {
+		if exists && (hasLocalChange(localEntry) || filer.NeedsLocalCopy(localEntry)) {
 			continue
 		}
 		if !exists ||

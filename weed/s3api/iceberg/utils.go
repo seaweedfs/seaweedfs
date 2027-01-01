@@ -119,7 +119,7 @@ func legacyTableSchema(getResp s3tables.GetTableResponse) *iceberg.Schema {
 
 // accessDelegationHeader is how a client asks the catalog to hand back storage
 // credentials along with the table metadata.
-const accessDelegationHeader = "X-Iceberg-Access-Delegation"
+const accessDelegationHeader = s3_constants.IcebergAccessDelegation
 
 // wantsVendedCredentials reports whether the client asked for vended
 // credentials. The header carries a comma-separated list of mechanisms.
