@@ -3317,6 +3317,8 @@ static int seaweedvfs_release_file(struct inode *inode, struct file *file)
 	return 0;
 }
 
+static void swvfs_give_up_flock(struct file *file, struct file_lock *fl);
+
 /* Distributed advisory locks (flock + fcntl POSIX byte-range): route the lock
  * through the daemon to the filer's lock service so it is honoured across
  * mounts, then mirror it into the VFS's local lock state so the kernel releases
@@ -3420,6 +3422,8 @@ static int swvfs_dist_lock(struct file *file, struct file_lock *fl,
 			swvfs_drop_cached(file_inode(file));
 			return locks_lock_file_wait(file, fl); /* record locally */
 		}
+		if (err == -EAGAIN && is_flock)
+			swvfs_give_up_flock(file, fl);
 		if (err == -EAGAIN && blocking) {
 			if (msleep_interruptible(50))
 				return -EINTR;
@@ -3427,6 +3431,21 @@ static int swvfs_dist_lock(struct file *file, struct file_lock *fl,
 		}
 		return err; /* -EAGAIN (non-blocking) or a channel/RPC error */
 	}
+}
+
+/* A refused flock gives up the one it was to convert, as flock(2) does before it
+ * waits or fails. Two holders of a shared lock that both want it exclusive would
+ * otherwise keep each other from it for ever. */
+static void swvfs_give_up_flock(struct file *file, struct file_lock *fl)
+{
+	struct file_lock held;
+
+	locks_init_lock(&held);
+	locks_copy_lock(&held, fl);
+	SWVFS_FL_TYPE(&held) = F_UNLCK;
+	SWVFS_FL_FLAGS(&held) |= FL_EXISTS;
+	if (locks_lock_file_wait(file, &held) != -ENOENT)
+		swvfs_dist_lock(file, &held, true, false, false);
 }
 
 static int seaweedvfs_flock(struct file *file, int cmd, struct file_lock *fl)
