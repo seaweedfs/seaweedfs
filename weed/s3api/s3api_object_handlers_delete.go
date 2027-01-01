@@ -319,7 +319,10 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 			}
 			if owner != "" {
 				if worm, lockErr := s3a.isObjectLockEnabled(bucket); lockErr == nil {
-					if logTsNs, code, settled := s3a.deleteNullVersionOnOwner(r.Context(), owner, bucket, object, versionEntry, worm, worm && governanceBypassAllowed, condition); settled {
+					bypassOn := func(entry *filer_pb.Entry) bool {
+						return governanceBypassAllowed && s3a.governanceBypassAllowedOn(keyReq, entry, bucket, object)
+					}
+					if logTsNs, code, settled := s3a.deleteNullVersionOnOwner(r.Context(), owner, bucket, object, versionEntry, worm, bypassOn, condition); settled {
 						if code != s3err.ErrNone {
 							return result, code
 						}
@@ -559,7 +562,10 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 	// pass.
 	if !deleteHandled && versionId != "" {
 		worm, lockErr := s3a.isObjectLockEnabled(bucket)
-		bypass := worm && s3a.evaluateGovernanceBypassRequest(r, bucket, object)
+		bypassGranted := worm && s3a.evaluateGovernanceBypassRequest(r, bucket, object)
+		bypassOn := func(entry *filer_pb.Entry) bool {
+			return bypassGranted && s3a.governanceBypassAllowedOn(r, entry, bucket, object)
+		}
 		if lockErr == nil {
 			if owner := s3a.objectWriteOwner(bucket, object); owner != "" {
 				deleteResult.versionId = versionId
@@ -569,7 +575,7 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 					ve, vErr = s3a.nullVersionOnOwner(owner, bucket, object)
 				}
 				// The owner does not check tags, so an unread version keeps its retention.
-				bypass = bypass && vErr == nil && s3a.governanceBypassAllowedOn(r, ve, bucket, object)
+				bypass := vErr == nil && bypassOn(ve)
 				if vErr == nil && ve != nil && ve.Extended != nil {
 					if dm, ok := ve.Extended[s3_constants.ExtDeleteMarkerKey]; ok && string(dm) == "true" {
 						deleteResult.deleteMarker = true
@@ -600,7 +606,7 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 						glog.Errorf("DeleteObjectHandler: failed to look up null version of %s/%s on %s: %v", bucket, object, owner, vErr)
 						deleteCode, deleteHandled = s3err.ErrInternalError, true
 					default:
-						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.deleteNullVersionOnOwner(r.Context(), owner, bucket, object, ve, worm, bypass, condition)
+						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.deleteNullVersionOnOwner(r.Context(), owner, bucket, object, ve, worm, bypassOn, condition)
 						if deleteHandled && deleteCode == s3err.ErrNone {
 							s3a.repointAfterNullVersionDelete(bucket, object)
 						}

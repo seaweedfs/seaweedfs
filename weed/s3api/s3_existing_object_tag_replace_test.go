@@ -128,6 +128,32 @@ func TestGovernanceBypassHonorsExistingObjectTagDeny(t *testing.T) {
 		return serve(s3a.DeleteMultipleObjectsHandler, mux.SetURLVars(r, map[string]string{"bucket": "b"}))
 	}
 
+	// The delete of a null version reads it again if it changed meanwhile.
+	for _, batch := range []bool{false, true} {
+		t.Run("tagged meanwhile batch="+strconv.FormatBool(batch), func(t *testing.T) {
+			s3a, filer := server(t)
+			path := "/buckets/b/k"
+			filer.mu.Lock()
+			filer.entries[path] = &filer_pb.Entry{Name: "k", Content: []byte("null"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}}
+			filer.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+				filer.entries[path].Extended[s3_constants.AmzObjectTaggingPrefix+"protected"] = []byte("true")
+			}
+			filer.mu.Unlock()
+			filer.setExtended(path, lock)
+			var w *httptest.ResponseRecorder
+			if batch {
+				w = deleteBatch(s3a, "null")
+			} else {
+				w = serve(s3a.DeleteObjectHandler, objectRequest(http.MethodDelete, "k", "versionId=null", ""))
+			}
+			require.Contains(t, w.Body.String(), "AccessDenied")
+			require.NotNil(t, filer.entry(path))
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			require.Greater(t, filer.txnCount, 1, "the delete did not read the version again")
+		})
+	}
+
 	for _, routed := range []bool{true, false} {
 		for _, batch := range []bool{false, true} {
 			t.Run("version routed="+strconv.FormatBool(routed)+" batch="+strconv.FormatBool(batch), func(t *testing.T) {
