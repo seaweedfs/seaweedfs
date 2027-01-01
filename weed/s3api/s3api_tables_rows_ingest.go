@@ -76,7 +76,7 @@ func (ri *tableRowIngester) PutRows(r *http.Request, it *s3tables.IngestTable, _
 		return 0, admissionError(rowchannel.ErrClosed)
 	}
 	// no commit lands on a table a delete claimed, so its rows would never publish
-	if string(it.Entry.Extended[s3tables.ExtendedKeyDeleting]) == "delete" {
+	if s3tables.IsDeleteClaim(it.Entry.Extended[s3tables.ExtendedKeyDeleting]) {
 		return 0, admissionError(rowchannel.ErrClosed)
 	}
 	bucket, _, _, err := s3tables.ParseTableFromARN(it.ARN)

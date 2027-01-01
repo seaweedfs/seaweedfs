@@ -220,24 +220,29 @@ func TestDeleteNamespaceKeepsDataUnderAHiddenDirectory(t *testing.T) {
 func TestDeleteNamespaceKeepsDataUnderAnUnfinishedRecord(t *testing.T) {
 	cases := []struct {
 		operation string
+		name      string
 		input     interface{}
 	}{
-		{"CreateTable", createTableRequest(t, "ns", "t")},
-		{"RenameTable", &RenameTableRequest{
+		{"CreateTable", "t", createTableRequest(t, "ns", "t")},
+		// not onto t: a rename is refused where another table has its files
+		{"RenameTable", "upload", &RenameTableRequest{
 			TableBucketARN:  mustBucketARN(t),
 			SourceNamespace: []string{"ns2"},
 			SourceName:      "other",
 			DestNamespace:   []string{"ns"},
-			DestName:        "t",
+			DestName:        "upload",
 		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.operation, func(t *testing.T) {
 			fs, m := startRenameManager(t)
-			fs.PutFile(keptDataDir(), keptDataFile, time.Now())
 			renameTableToNs2(t, m, fs)
+			dir := GetTablePath(renameTestBucket, "ns", tc.name)
+			fs.Put(GetNamespacePath(renameTestBucket, "ns"), tc.name, nil)
+			fs.Put(dir, "data", nil)
+			fs.PutFile(path.Join(dir, "data"), keptDataFile, time.Now())
 			requireOK(t, m, fs, "CreateTable", createTableRequest(t, "ns2", "other"))
-			client := newPausedAfterWriteClient(fs.Client, GetTablePath(renameTestBucket, "ns", "t"))
+			client := newPausedAfterWriteClient(fs.Client, dir)
 			written := startHandler(t, m, client, tc.operation, tc.input)
 			waitForPause(t, client.reached, written)
 
@@ -247,8 +252,8 @@ func TestDeleteNamespaceKeepsDataUnderAnUnfinishedRecord(t *testing.T) {
 
 			require.Equal(t, http.StatusOK, status, "%+v", resp)
 			assert.Equal(t, http.StatusNotFound, write.status, "%+v", write.resp)
-			assert.NotNil(t, fs.Get(keptDataDir(), keptDataFile), "the renamed table's data must survive")
-			kept := fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t")
+			assert.NotNil(t, fs.Get(path.Join(dir, "data"), keptDataFile), "the data must survive")
+			kept := fs.Get(GetNamespacePath(renameTestBucket, "ns"), tc.name)
 			require.NotNil(t, kept, "the directory holding the data must stay")
 			assert.NotContains(t, kept.Extended, ExtendedKeyMetadata, "the write must back its record out")
 			assert.Equal(t, []string{"ns2"}, listedNamespaces(t, m, fs))
