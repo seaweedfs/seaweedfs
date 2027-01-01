@@ -123,8 +123,8 @@ func TestADroppedGateTickSaysWhyOnce(t *testing.T) {
 }
 
 // While the gate keeps the primary, a volume's line is logged once until it
-// says something else. The candidates' ends move with every write and do not
-// count. A probe that fails is something else, so the line after it is logged
+// says something else. The candidates' ends, and which one is ahead, move with
+// every write and do not count. A probe that fails is something else, so the line after it is logged
 // although it says what the one before it said. Every decision to replace the
 // primary is logged.
 func TestTheGateLogsAVolumeWhenItSaysSomethingElse(t *testing.T) {
@@ -135,10 +135,10 @@ func TestTheGateLogsAVolumeWhenItSaysSomethingElse(t *testing.T) {
 	logged := 0
 	ticks := func(what string, primaryReady bool, want int) {
 		t.Helper()
-		for range 5 {
-			r2.DurableLSN++
-			r3.DurableLSN++
-			p.plain = PromotionProbeResult{AckProfile: "sync_quorum", CurrentKnown: true, Current: PromotionCandidateEvidence{ReplicaID: "r1", Ready: primaryReady}, Candidates: []PromotionCandidateEvidence{r2, r3}}
+		for i := range 5 {
+			r2.DurableLSN += uint64(1 + i%2) // they take turns to be ahead
+			r3.DurableLSN += uint64(2 - i%2)
+			p.plain = PromotionProbeResult{AckProfile: "sync_quorum", SyncAckKnown: true, CurrentKnown: true, Current: PromotionCandidateEvidence{ReplicaID: "r1", Ready: primaryReady}, Candidates: []PromotionCandidateEvidence{r2, r3}}
 			snap := rf3DeadPrimary()
 			r1 := &snap.Volumes[0].Slots[0]
 			r1.Reachable, r1.ReadyForPrimary = primaryReady, primaryReady

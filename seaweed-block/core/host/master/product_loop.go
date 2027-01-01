@@ -571,7 +571,7 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		}
 		said := false
 		if ok {
-			said = h.logGate(vol.VolumeID, !replaceDecided, result.Candidates, func(candidates []PromotionCandidateEvidence) string {
+			said = h.logGate(vol.VolumeID, !replaceDecided, result.Candidates, allowed, func(candidates []PromotionCandidateEvidence, allowed map[string]bool) string {
 				return fmt.Sprintf("volume=%s current=%s current_known=%t current_ready=%t ack_profile=%s required_lsn=%d candidates=%v allowed=%v primary_lost=%t decision=%s",
 					vol.VolumeID, vol.Authority.ReplicaID, result.CurrentKnown, result.Current.Ready, result.AckProfile, result.SyncAckLSN, candidates, allowed, lost, decision)
 			})
@@ -932,7 +932,7 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 		allowed := promotionAllowedReplicas(result, probeOK, len(candidates), h.freshPromotionPeers(vol.VolumeID, candidates))
 		said := false
 		if probeOK {
-			said = h.logGate(vol.VolumeID, !result.CurrentKnown || result.Current.Ready, result.Candidates, func(candidates []PromotionCandidateEvidence) string {
+			said = h.logGate(vol.VolumeID, !result.CurrentKnown || result.Current.Ready, result.Candidates, allowed, func(candidates []PromotionCandidateEvidence, allowed map[string]bool) string {
 				return fmt.Sprintf("unsupported volume=%s current=%s reasons=%v current_known=%t current_ready=%t ack_profile=%s required_lsn=%d candidates=%v allowed=%v",
 					vol.VolumeID, current.ReplicaID, evidence.Reasons, result.CurrentKnown, result.Current.Ready, result.AckProfile, result.SyncAckLSN, candidates, allowed)
 			})
@@ -1015,16 +1015,16 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 
 // logGate logs what a tick's gate says of a volume, and reports whether it
 // did. While the gate keeps the primary, every tick says the same: it is said
-// once until it changes. The durable ends of the candidates move with every
-// write and do not count.
-func (h *Host) logGate(volumeID string, keeps bool, candidates []PromotionCandidateEvidence, line func([]PromotionCandidateEvidence) string) bool {
+// once until it changes. The durable ends of the candidates, and which of them
+// is ahead, move with every write and do not count.
+func (h *Host) logGate(volumeID string, keeps bool, candidates []PromotionCandidateEvidence, allowed map[string]bool, line func([]PromotionCandidateEvidence, map[string]bool) string) bool {
 	still := slices.Clone(candidates)
 	for i := range still {
 		still[i].DurableLSN = 0
 	}
-	said := h.gateSaysNew(volumeID, line(still)) || !keeps
+	said := h.gateSaysNew(volumeID, line(still, map[string]bool{"any": len(allowed) > 0})) || !keeps
 	if said {
-		h.log.Printf("blockmaster: promotion gate %s", line(candidates))
+		h.log.Printf("blockmaster: promotion gate %s", line(candidates, allowed))
 	}
 	return said
 }
