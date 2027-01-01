@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"encoding/xml"
+	"net/http"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -85,4 +86,59 @@ func TestGetObjectAttributesChecksumXML(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "<GetObjectAttributesResponse><Checksum><ChecksumCRC32>NhCmhg==</ChecksumCRC32>"+
 		"<ChecksumType>FULL_OBJECT</ChecksumType></Checksum></GetObjectAttributesResponse>", string(out))
+}
+
+// The number of parts that a composite checksum ends with elsewhere is left out.
+func TestGetObjectAttributesOfACompositeChecksum(t *testing.T) {
+	s3a, filer, _ := newHeaderTestServer(t, "")
+	object := prefixObjectEntry()
+	object.Extended[s3_constants.ExtChecksumAlgorithm] = []byte(s3_constants.AmzChecksumCRC32C)
+	object.Extended[s3_constants.ExtChecksumValue] = []byte("x3Y2bw==-3")
+	object.Extended[s3_constants.ExtChecksumType] = []byte("COMPOSITE")
+	filer.mu.Lock()
+	filer.entries["/buckets/b/o"] = object
+	filer.mu.Unlock()
+
+	rr := sendInBucketB(s3a, nil, http.MethodGet, "/b/o?attributes", "", map[string]string{s3_constants.AmzObjectAttributes: "Checksum"}, (*S3ApiServer).GetObjectAttributesHandler)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body)
+	assert.Contains(t, rr.Body.String(), "<Checksum><ChecksumCRC32C>x3Y2bw==</ChecksumCRC32C><ChecksumType>COMPOSITE</ChecksumType></Checksum>")
+
+	head := sendInBucketB(s3a, nil, http.MethodHead, "/b/o", "", map[string]string{"X-Amz-Checksum-Mode": "ENABLED"}, (*S3ApiServer).HeadObjectHandler)
+	assert.Equal(t, "x3Y2bw==-3", head.Header().Get(s3_constants.AmzChecksumCRC32C))
+}
+
+// GetObjectAttributes answers for a delete marker as GET and HEAD do: 405 if its version is
+// named, 404 if it is the current one.
+func TestGetObjectAttributesOfADeleteMarker(t *testing.T) {
+	marker := func(versionId string) *S3ApiServer {
+		name := "v_" + versionId
+		s3a := newPutTestServer(t, startFakeFiler(t, &anonymousReadFiler{entries: map[string]*filer_pb.Entry{
+			"/buckets/b/o.versions": {
+				Name: "o.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 784111700},
+				Extended: map[string][]byte{s3_constants.ExtLatestVersionIdKey: []byte(versionId), s3_constants.ExtLatestVersionFileNameKey: []byte(name)},
+			},
+			"/buckets/b/o.versions/" + name: {
+				Name: name, Attributes: &filer_pb.FuseAttributes{Mtime: 784111777},
+				Extended: map[string][]byte{s3_constants.ExtDeleteMarkerKey: []byte("true"), s3_constants.ExtVersionIdKey: []byte(versionId)},
+			},
+		}}))
+		s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+		return s3a
+	}
+	for _, versionId := range []string{"marker", "null"} {
+		for query, want := range map[string]struct {
+			status              int
+			lastModified, allow string
+		}{
+			"?attributes":                        {http.StatusNotFound, "", ""},
+			"?attributes&versionId=" + versionId: {http.StatusMethodNotAllowed, "Sun, 06 Nov 1994 08:49:37 GMT", "DELETE"},
+		} {
+			rr := sendInBucketB(marker(versionId), nil, http.MethodGet, "/b/o"+query, "", map[string]string{s3_constants.AmzObjectAttributes: "ObjectSize"}, (*S3ApiServer).GetObjectAttributesHandler)
+			assert.Equal(t, want.status, rr.Code, "%s %s", query, rr.Body)
+			assert.Equal(t, "true", rr.Header().Get(s3_constants.AmzDeleteMarker), query)
+			assert.Equal(t, versionId, rr.Header().Get("x-amz-version-id"), query)
+			assert.Equal(t, want.lastModified, rr.Header().Get("Last-Modified"), query)
+			assert.Equal(t, want.allow, rr.Header().Get("Allow"), query)
+		}
+	}
 }
