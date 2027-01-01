@@ -67,6 +67,8 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 			writeJsonError(w, r, http.StatusConflict, err)
 		case strings.HasPrefix(errStr, constants.ErrMsgSaveInsideTooLarge):
 			writeJsonError(w, r, http.StatusRequestEntityTooLarge, err)
+		case errors.Is(err, filer_pb.ErrEntryNameTooLong):
+			writeJsonError(w, r, http.StatusRequestURITooLong, err)
 		case strings.HasPrefix(errStr, constants.ErrMsgInvalidOffset),
 			errStr == constants.ErrMsgBadDigest,
 			errStr == constants.ErrMsgAppendSaveInsideChunked,
