@@ -31,8 +31,10 @@ type FileHandle struct {
 	counter int64
 	fhs     map[FileHandleId]bool // live fh values, one per open; guarded by fhMap's lock
 	holds   map[FileHandleId]bool // those of fhs that are the mount's own, see hold
-	joining atomic.Uint32         // odd while joinCreatedFile settles which file this is
-	entry   *LockedEntry
+	// appendLost: the O_APPEND opens not told yet that an append gave bytes up; guarded by fhMap's lock
+	appendLost map[FileHandleId]bool
+	joining    atomic.Uint32 // odd while joinCreatedFile settles which file this is
+	entry      *LockedEntry
 	// Nested handle lock order: wfs.fhLockTable[fh.fh] -> entryLock ->
 	// LockedEntry.RWMutex. Paths may use a subset, but must never acquire an
 	// earlier lock while holding a later one. Release in reverse order.

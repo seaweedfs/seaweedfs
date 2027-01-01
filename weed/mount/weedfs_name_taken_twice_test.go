@@ -157,7 +157,7 @@ func TestNameTakenHereAfterAnotherClientTookIt(t *testing.T) {
 							close(delivered)
 						}
 						writeChunk(fh, 3)
-						code := wfs.flushAndFollow(fh, 1000, 20, false)
+						code := wfs.flushAndFollow(fh, fh.fh, 1000, 20, false)
 						<-delivered
 						if code != fuse.OK {
 							t.Errorf("flush of the open file: %v", code)
@@ -226,7 +226,7 @@ func TestNameTakenHereFromOneFileAfterTheOther(t *testing.T) {
 					}
 					for i, fh := range []*FileHandle{first, second} {
 						writeChunk(fh, uint64(3+5*i))
-						if code := wfs.flushAndFollow(fh, 1000, 20, false); code != fuse.OK {
+						if code := wfs.flushAndFollow(fh, fh.fh, 1000, 20, false); code != fuse.OK {
 							t.Errorf("flush of open file %d: %v", i, code)
 						}
 					}
@@ -289,13 +289,13 @@ func TestHardLinkNameTakenHereAfterAnotherClientTookIt(t *testing.T) {
 						if movedTo != "" {
 							want = fuse.EIO // no name to go by yet
 						}
-						code := wfs.flushAndFollow(fh, 1000, 20, false)
+						code := wfs.flushAndFollow(fh, fh.fh, 1000, 20, false)
 						if took := time.Since(start); code != want || code == fuse.OK && took >= lostNameWait {
 							t.Errorf("flush of the open file before the event: %v after %v, want %v", code, took, want)
 						}
 					}
 					applyPeerEvent(t, wfs, event)
-					if code := wfs.flushAndFollow(fh, 1000, 20, false); code != fuse.OK {
+					if code := wfs.flushAndFollow(fh, fh.fh, 1000, 20, false); code != fuse.OK {
 						t.Errorf("flush of the open file: %v", code)
 					}
 					if movedTo != "" {
@@ -341,7 +341,7 @@ func TestNameTakenHereFromItsFile(t *testing.T) {
 			here := fake.stored("tmp")
 			start := time.Now()
 			writeChunk(fh, 3)
-			if code := wfs.flushAndFollow(fh, 1000, 20, false); code != fuse.OK || time.Since(start) >= lostNameWait {
+			if code := wfs.flushAndFollow(fh, fh.fh, 1000, 20, false); code != fuse.OK || time.Since(start) >= lostNameWait {
 				t.Errorf("flush of the removed file: %v after %v", code, time.Since(start))
 			}
 			if now := fake.stored("tmp"); !fh.isDeleted || !proto.Equal(now, here) {
@@ -371,7 +371,7 @@ func TestNameTakenHereFromAFileNotStoredYet(t *testing.T) {
 			here := fake.stored("tmp")
 			start := time.Now()
 			writeChunk(fh, 3)
-			if code := wfs.flushAndFollow(fh, 1000, 20, false); code != fuse.OK || time.Since(start) >= lostNameWait {
+			if code := wfs.flushAndFollow(fh, fh.fh, 1000, 20, false); code != fuse.OK || time.Since(start) >= lostNameWait {
 				t.Errorf("flush of the removed file: %v after %v", code, time.Since(start))
 			}
 			if now := fake.stored("tmp"); !fh.isDeleted || !proto.Equal(now, here) {
@@ -625,7 +625,7 @@ func TestRenameToATakenNameSparesTheFileThatLeft(t *testing.T) {
 				apply(moved)
 
 				writeChunk(fh, 3)
-				if code := wfs.flushAndFollow(fh, 1000, 20, false); code != fuse.OK {
+				if code := wfs.flushAndFollow(fh, fh.fh, 1000, 20, false); code != fuse.OK {
 					t.Errorf("flush of the open file: %v", code)
 				}
 				wantChunks(t, "the renamed file", fake.stored("moved"), 1, 2, 3)

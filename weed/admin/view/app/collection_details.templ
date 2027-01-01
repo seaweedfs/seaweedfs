@@ -352,7 +352,7 @@ templ CollectionDetails(data dash.CollectionDetailsData) {
 		function showVolumeDetails(event) {
 			const volumeId = event.target.closest('button').getAttribute('data-volume-id');
 			const server = event.target.closest('button').getAttribute('data-server');
-			window.location.href = (window.__BASE_PATH__ || '') + `/storage/volumes/${volumeId}/${server}`;
+			window.location.href = (window.__BASE_PATH__ || '') + `/storage/volumes/${volumeId}/${encodeURIComponent(server)}`;
 		}
 
 		// EC Volume details

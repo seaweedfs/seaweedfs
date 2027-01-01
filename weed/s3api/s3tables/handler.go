@@ -20,7 +20,8 @@ const (
 	TablesPath       = s3_constants.DefaultBucketsPath
 	DefaultAccountID = "000000000000"
 	DefaultRegion    = "us-east-1"
-	// StagedTablesDirName holds the Iceberg stage-create markers of a bucket.
+	// StagedTablesDirName holds the Iceberg stage-create markers of a bucket, and
+	// those of the locations that a drop is cleaning up.
 	StagedTablesDirName = ".iceberg_staged"
 
 	// Extended entry attributes for metadata storage

@@ -4,11 +4,11 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -112,16 +112,16 @@ func (s3a *S3ApiServer) PutBucketEncryptionHandler(w http.ResponseWriter, r *htt
 	bucket, _ := s3_constants.GetBucketAndObject(r)
 
 	// Read and parse the request body
-	body, err := io.ReadAll(r.Body)
+	body, err := readRequestBody(r, putBucketMiscConfigMaxBodyBytes)
 	if err != nil {
 		glog.Errorf("Failed to read request body: %v", err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+		s3err.WriteErrorResponse(w, r, requestBodyErrorCode(err, s3err.ErrInvalidRequest))
 		return
 	}
 	defer r.Body.Close()
 
 	var xmlConfig ServerSideEncryptionConfiguration
-	if err := xml.Unmarshal(body, &xmlConfig); err != nil {
+	if err := unmarshalXML(body, &xmlConfig); err != nil {
 		glog.Errorf("Failed to parse bucket encryption configuration: %v", err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return
@@ -151,6 +151,16 @@ func (s3a *S3ApiServer) PutBucketEncryptionHandler(w http.ResponseWriter, r *htt
 		}
 	}
 
+	// With a default that this server cannot do, the bucket would refuse every upload.
+	if !canEncryptWith(rule.ApplyServerSideEncryptionByDefault.SSEAlgorithm) {
+		errCode := s3err.ErrEncryptionNotConfigured
+		if _, bucketErr := s3a.getBucketConfig(bucket); bucketErr != s3err.ErrNone {
+			errCode = bucketErr
+		}
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
 	// Convert XML to protobuf configuration
 	encryptionConfig := encryptionConfigFromXML(&xmlConfig)
 
@@ -162,6 +172,15 @@ func (s3a *S3ApiServer) PutBucketEncryptionHandler(w http.ResponseWriter, r *htt
 	}
 
 	w.WriteHeader(http.StatusOK)
+}
+
+// canEncryptWith reports whether this server has what an algorithm needs: a key for SSE-S3, or
+// a KMS provider.
+func canEncryptWith(sseAlgorithm string) bool {
+	if sseAlgorithm == EncryptionTypeKMS {
+		return kms.IsKMSEnabled()
+	}
+	return GetSSES3KeyManager().IsConfigured()
 }
 
 // DeleteBucketEncryptionHandler handles DELETE bucket encryption requests

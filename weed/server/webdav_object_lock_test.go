@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -325,8 +326,8 @@ func TestWebDavUploadRechecksTargetAtClose(t *testing.T) {
 			}
 			continue
 		}
-		if err != nil || len(creates) != 1 || creates[0].Condition != nil {
-			t.Fatalf("close: got %v with %d filer creates, want one without a precondition", err, len(creates))
+		if err != nil || len(creates) != 1 || !proto.Equal(creates[0].Condition, notLockedCondition()) {
+			t.Fatalf("close: got %v with %d filer creates, want one that refuses locked objects", err, len(creates))
 		}
 	}
 }

@@ -158,12 +158,16 @@ func (fs *SftpServer) dispatchCmd(r *sftp.Request) error {
 	case "Rmdir":
 		return fs.removeDir(absPath)
 	case "Setstat":
+		attrs := r.Attributes()
+		if attrs == nil { // shorter than the flags say
+			return fmt.Errorf("setstat %s: %w", r.Filepath, sftp.ErrSSHFxBadMessage)
+		}
 		if w := fs.openUpload(absPath); w != nil {
-			if handled, err := w.setStat(r.AttrFlags(), r.Attributes()); handled {
+			if handled, err := w.setStat(r.AttrFlags(), attrs); handled {
 				return err
 			}
 		}
-		return fs.setFileStat(absPath, r.AttrFlags(), r.Attributes())
+		return fs.setFileStat(absPath, r.AttrFlags(), attrs)
 	default:
 		return fmt.Errorf("%s: %w", r.Method, sftp.ErrSSHFxOpUnsupported)
 	}
@@ -1136,27 +1140,13 @@ func (fs *SftpServer) ownerHoldsUpload(absPath, uploadId string) (held bool, err
 // applyBucketDefaultRetention gives a new object its bucket's default Object
 // Lock retention, as an S3 PutObject would.
 func (fs *SftpServer) applyBucketDefaultRetention(absPath string, header http.Header) error {
-	if fs.bucketsDir == "" {
-		return nil
-	}
-	root := strings.TrimSuffix(path.Clean("/"+fs.bucketsDir), "/")
-	rel, inBuckets := strings.CutPrefix(absPath, root+"/")
-	bucket, _, isObject := strings.Cut(rel, "/")
-	if !inBuckets || !isObject || bucket == "" {
-		return nil
-	}
-	bucketEntry, err := fs.getEntry(root + "/" + bucket)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("read bucket %s: %w", bucket, err)
-	}
-	if mode, retainUntil, ok := s3_objectlock.DefaultRetention(bucketEntry, time.Now()); ok {
-		header.Set(s3_constants.ExtObjectLockModeKey, mode)
-		header.Set(s3_constants.ExtRetentionUntilDateKey, strconv.FormatInt(retainUntil.Unix(), 10))
-	}
-	return nil
+	return fs.withTimeoutContext(func(ctx context.Context) error {
+		retention, err := s3_objectlock.NewObjectRetention(ctx, fs, fs.bucketsDir, absPath)
+		for key, value := range retention {
+			header.Set(key, string(value))
+		}
+		return err
+	})
 }
 
 // ==================== Common Arguments Helpers ====================
@@ -1189,7 +1179,15 @@ func (fs *SftpServer) deleteEntry(p string, recursive bool) error {
 	}
 	dir, name := util.FullPath(p).DirAndName()
 	return fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-		r, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: dir, Name: name, IsDeleteData: true, IsRecursive: recursive, ExpectedExtended: s3_objectlock.ObjectLockState(entry)})
+		r, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: dir, Name: name, IsDeleteData: true, IsRecursive: recursive, ExpectedExtended: s3_objectlock.ObjectLockState(entry), RefuseObjectLocked: true})
+		if status.Code(err) == codes.FailedPrecondition {
+			// protected since it was looked up
+			if entry, lookupErr := fs.getEntry(p); lookupErr == nil {
+				if denied := fs.checkEntryProtected(p, entry); denied != nil {
+					return denied
+				}
+			}
+		}
 		if err != nil {
 			return err
 		}
