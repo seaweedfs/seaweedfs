@@ -230,12 +230,18 @@ func TestReplayOfChangeOlderThanOwnDelete(t *testing.T) {
 		name        string
 		entry       *Entry
 		sharesStore bool
+		gone        bool
 		change      func(t *testing.T, f *Filer)
 		event       func(before, after int64) *filer_pb.SubscribeMetadataResponse
 		path        util.FullPath
 		stored      bool
 	}{
 		{name: "update from before the delete", entry: file("/d/k"),
+			change: func(t *testing.T, f *Filer) { remove(t, f, "/d/k") },
+			event: func(before, _ int64) *filer_pb.SubscribeMetadataResponse {
+				return replayEvent("/d", "k", "k", false, before)
+			}, path: "/d/k"},
+		{name: "update from before the delete, of a peer that was gone", entry: file("/d/k"), gone: true,
 			change: func(t *testing.T, f *Filer) { remove(t, f, "/d/k") },
 			event: func(before, _ int64) *filer_pb.SubscribeMetadataResponse {
 				return replayEvent("/d", "k", "k", false, before)
@@ -282,7 +288,12 @@ func TestReplayOfChangeOlderThanOwnDelete(t *testing.T) {
 			f.EntryLockTable = util.NewLockTable[util.FullPath]()
 			f.MetaAggregator = newTestAggregator()
 			f.MetaAggregator.TrackPeerForTesting(peer)
-			f.MetaAggregator.NotePeerStoreForTesting(peer, tt.sharesStore)
+			if tt.sharesStore {
+				f.MetaAggregator.notePeerReplayed(peer, f.MetaAggregator.peerChans[peer], math.MaxInt64)
+			}
+			if tt.gone {
+				f.MetaAggregator.removePeerLocked(peer)
+			}
 			if err := f.Store.InsertEntry(context.Background(), tt.entry); err != nil {
 				t.Fatal(err)
 			}

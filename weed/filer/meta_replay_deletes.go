@@ -66,10 +66,14 @@ func (f *Filer) noteOwnDelete(oldEntry, newEntry *Entry, event *filer_pb.Subscri
 	if listingExpired(oldEntry) || IsReplacedByRename(event.EventNotification.OldEntry) {
 		return
 	}
-	if f.MetaAggregator == nil || f.MetaAggregator.PeerOnOtherStore() == "" {
+	if f.MetaAggregator == nil {
 		return
 	}
-	f.replayedDeletes.add(f.MetaAggregator.self, oldEntry.FullPath, false, eventMutationTsNs(event), f.MetaAggregator.ReplayedThroughTsNs())
+	tsNs, throughTsNs := eventMutationTsNs(event), f.MetaAggregator.ReplayedThroughTsNs()
+	if tsNs <= throughTsNs {
+		return
+	}
+	f.replayedDeletes.add(f.MetaAggregator.self, oldEntry.FullPath, false, tsNs, throughTsNs)
 }
 
 // add records a delete. No peer brings a change stamped up to throughTsNs any
