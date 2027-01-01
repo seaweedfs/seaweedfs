@@ -846,10 +846,12 @@ func absentLUN(cdb [16]byte) SCSIResult {
 func mapBackendError(ctx context.Context, err error, op string) SCSIResult {
 	result := SCSIResult{Status: StatusCheckCondition, SenseKey: SenseNotReady, ASC: ASCNotReady, Reason: "backend error on " + op + ": " + err.Error()}
 	switch frontend.ClassifyBackendError(ctx, err) {
-	case frontend.BackendErrorBusy:
+	case frontend.BackendErrorBusy, frontend.BackendErrorNotReady:
+		// A transient refusal is BUSY and not NOT READY, which the initiator inside
+		// QEMU gives its guest as an I/O error. Linux waits after either, but NOT
+		// READY also uses up the command's retries: if the connection is lost after
+		// that, the command fails.
 		return SCSIResult{Status: StatusBusy, Reason: result.Reason}
-	case frontend.BackendErrorNotReady:
-		result.ASCQ = 0x01 // LOGICAL UNIT IS IN PROCESS OF BECOMING READY (T10 ASC list).
 	case frontend.BackendErrorStale:
 		result.ASC, result.ASCQ = ASCStaleLineage, ASCQStaleLineage
 	case frontend.BackendErrorClosed:
