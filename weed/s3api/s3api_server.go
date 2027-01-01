@@ -1818,9 +1818,14 @@ var _ s3tables.SharedPrincipalChecker = (*S3ApiServer)(nil)
 var _ s3tables.ObjectReader = (*S3ApiServer)(nil)
 
 // MayReadObject reports whether the caller a table catalog authenticated on r
-// may get the object over S3.
+// may get the object over S3, with the tags that it has.
 func (s3a *S3ApiServer) MayReadObject(r *http.Request, bucket, object string) bool {
-	return s3a.authorizeCopySource(catalogCallerRequest(r), bucket, object, "") == s3err.ErrNone
+	r = catalogCallerRequest(r)
+	if s3a.authorizeCopySource(r, bucket, object, "") != s3err.ErrNone {
+		return false
+	}
+	r = objectKeyPolicyRequest(r, http.MethodGet, bucket, object, "")
+	return s3a.recheckTagConditionedPolicyWithLookup(r, bucket, object, "", string(ACTION_READ), "MayReadObject") == s3err.ErrNone
 }
 
 // catalogCallerRequest is r for a decision on the caller's own permissions.
