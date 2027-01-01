@@ -20,12 +20,13 @@ func ClientCertificateFromFiles(certFile, keyFile string) (func(*tls.Certificate
 	var last atomic.Pointer[tls.Certificate]
 	last.Store(&first)
 	return func(request *tls.CertificateRequestInfo) (*tls.Certificate, error) {
-		if cert, err := tls.LoadX509KeyPair(certFile, keyFile); err != nil {
+		cert := last.Load()
+		if read, err := tls.LoadX509KeyPair(certFile, keyFile); err != nil {
 			glog.Warningf("certreload: keep the last certificate of %s: %v", certFile, err)
 		} else {
-			last.Store(&cert)
+			cert = &read
+			last.Store(cert)
 		}
-		cert := last.Load()
 		if err := request.SupportsCertificate(cert); err != nil {
 			glog.V(1).Infof("certreload: %s is not sent: %v", certFile, err)
 			return new(tls.Certificate), nil
