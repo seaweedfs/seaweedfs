@@ -571,6 +571,10 @@ const maxBucketEntryAttempts = 30
 // which refused the write: another filer may not have the newer setting yet.
 // Once ctx ends no further write is sent.
 func (s3a *S3ApiServer) updateBucketEntry(ctx context.Context, bucket string, change func(entry *filer_pb.Entry) error) error {
+	// .system and the like are no buckets, as for getBucketEntry.
+	if strings.HasPrefix(bucket, ".") {
+		return ErrBucketNotFound
+	}
 	var owner pb.ServerAddress
 	for attempt := 1; ; attempt++ {
 		entry, err := s3a.lookupEntryPreferringOwner(owner, s3a.bucketRoot(bucket), bucket)

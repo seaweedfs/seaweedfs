@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -124,7 +125,7 @@ func TestBucketSettingsChangedAtTheSameTime(t *testing.T) {
 				apply := func(c change) {
 					rr := httptest.NewRecorder()
 					c.handler(s3a)(rr, newBucketRequest(c.method, "b", c.resource, c.body))
-					require.Less(t, rr.Code, 300, "%s %s: %s", c.method, c.name, rr.Body)
+					assert.Less(t, rr.Code, 300, "%s %s: %s", c.method, c.name, rr.Body)
 				}
 				stored := func() (names []string) {
 					metadata, err := bucketMetadataOf("b", filer.entries["/buckets/b"])
@@ -170,6 +171,19 @@ func TestBucketSettingsChangedAtTheSameTime(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, map[string]string{"team": "a"}, metadata.Tags)
 		require.Equal(t, "10", string(filer.entries["/buckets/b"].Extended[s3_constants.ExtVersioningKey]), "the other changes are kept")
+	})
+
+	t.Run("an internal directory", func(t *testing.T) {
+		filer := newStampingFiler(t)
+		filer.entries["/buckets/.system"] = &filer_pb.Entry{Name: ".system", IsDirectory: true}
+		s3a := newPutTestServer(t, startFakeFiler(t, filer))
+		s3a.iam = &IdentityAccessManagement{}
+		for _, c := range set {
+			rr := httptest.NewRecorder()
+			c.handler(s3a)(rr, newBucketRequest(c.method, ".system", c.resource, c.body))
+			require.Equal(t, http.StatusNotFound, rr.Code, "%s: %s", c.name, rr.Body)
+			require.Empty(t, filer.entries["/buckets/.system"].Content, c.name)
+		}
 	})
 
 	t.Run("a bucket that is gone", func(t *testing.T) {
