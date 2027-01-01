@@ -134,6 +134,47 @@ func (entry *Entry) IsDirectoryKeyObject() bool {
 		((entry.Attributes != nil && entry.Attributes.Mime != "") || len(entry.GetChunks()) > 0 || len(entry.GetContent()) > 0 || entry.IsInRemoteOnly() || entry.IsPrefixObject())
 }
 
+// ClearDirectoryKeyObject takes the object off the entry of a directory that
+// stays for what is in it.
+func (entry *Entry) ClearDirectoryKeyObject() {
+	if entry == nil {
+		return
+	}
+	if entry.Attributes == nil {
+		entry.Attributes = &FuseAttributes{}
+	}
+
+	entry.Attributes.Mime = ""
+	entry.Attributes.Md5 = nil
+	entry.Attributes.FileSize = 0
+	entry.Content = nil
+	entry.Chunks = nil
+
+	if len(entry.Extended) == 0 {
+		return
+	}
+
+	filtered := make(map[string][]byte)
+	for k, v := range entry.Extended {
+		lowerKey := strings.ToLower(k)
+		if lowerKey == s3_constants.SeaweedFSPrefixObject {
+			// The path is a plain directory again, not a key of its own.
+			continue
+		}
+		if strings.HasPrefix(lowerKey, "xattr-") || strings.HasPrefix(lowerKey, s3_constants.SeaweedFSInternalPrefix) ||
+			// The directory of the key "k.versions" also keeps the pointer to the latest version of "k".
+			strings.HasPrefix(k, s3_constants.ExtLatestVersionPrefix) || k == s3_constants.ExtNullVersionIsLatestKey {
+			filtered[k] = v
+		}
+	}
+
+	if len(filtered) == 0 {
+		entry.Extended = nil
+		return
+	}
+	entry.Extended = filtered
+}
+
 // IsPrefixObject reports whether the directory entry also holds the object named by its
 // path without a trailing slash. The entry is marked, as an empty object leaves no other
 // trace; a file promoted to a directory before promotions were marked is recognized by

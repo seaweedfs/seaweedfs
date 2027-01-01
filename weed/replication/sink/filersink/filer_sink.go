@@ -405,6 +405,13 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 		isNewerFile := false
 		if resp, err := filer_pb.LookupEntry(context.Background(), client, lookupRequest); err == nil {
 			existing = resp.Entry
+			if !checkSourceVersion && existing.IsDirectory && !entry.IsDirectory {
+				if existing.IsDirectoryKeyObject() && !existing.IsPrefixObject() {
+					glog.Warningf("skip %s: the folder object %s/ is at its path", key, key)
+					return nil
+				}
+				entry = onFolder(entry, existing)
+			}
 			// The destination may already hold this content, with metadata the
 			// source changed in place since: an object lock, tags, a version
 			// pointer, or a chunk stored again under a new file id. Bring the
@@ -549,6 +556,18 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 		}
 		return fs.writeEntry(client, key, existing, entry, signatures, satisfied)
 	})
+}
+
+// onFolder returns the object entry as the filer stores it on a folder that other
+// keys are in: the folder keeps its mode and owner.
+func onFolder(entry, folder *filer_pb.Entry) *filer_pb.Entry {
+	entry = proto.Clone(entry).(*filer_pb.Entry)
+	entry.MarkPrefixObject()
+	if to, from := entry.Attributes, folder.Attributes; to != nil && from != nil {
+		to.FileMode, to.Uid, to.Gid, to.UserName, to.GroupName = from.FileMode, from.Uid, from.Gid, from.UserName, from.GroupName
+		to.TtlSec = 0
+	}
+	return entry
 }
 
 // writeEntry stores entry at key, which holds existing now. satisfied tells that

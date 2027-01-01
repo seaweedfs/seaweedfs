@@ -27,3 +27,24 @@ func TestTablePolicyConditionKeyNamesIgnoreCase(t *testing.T) {
 		}
 	}
 }
+
+func TestProviderClaimsDoNotSetContextKeys(t *testing.T) {
+	ctx := buildIAMRequestContext(httptest.NewRequest("GET", "/", nil), map[string]interface{}{
+		"sub": "alice", "jwt:sub": "bob", "jwt:team": "blue", "is_admin": "true", "aws:PrincipalTag/team": "blue",
+		"custom:dept": "blue", "jwt:custom:dept": "other",
+		"aws:SourceIp": "10.0.0.1", "aws:SecureTransport": "true", "aws:CurrentTime": "2020-01-01T00:00:00Z",
+		"aws:FederatedProvider": "other", "aws:PrincipalAccount": "1",
+	}, nil)
+	for _, key := range []string{"aws:SourceIp", "aws:SecureTransport", "aws:CurrentTime", "aws:FederatedProvider", "aws:PrincipalAccount"} {
+		if value, found := ctx[key]; found {
+			t.Errorf("a claim set %s to %v", key, value)
+		}
+	}
+	for key, want := range map[string]string{
+		"jwt:sub": "alice", "jwt:team": "blue", "jwt:custom:dept": "blue", "jwt:is_admin": "true", "jwt:aws:SourceIp": "10.0.0.1", "aws:PrincipalTag/team": "blue",
+	} {
+		if ctx[key] != want {
+			t.Errorf("%s is %v, want %s", key, ctx[key], want)
+		}
+	}
+}

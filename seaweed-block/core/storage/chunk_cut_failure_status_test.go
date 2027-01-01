@@ -52,20 +52,35 @@ func TestChunkCutFailureStatusNamesAFullStore(t *testing.T) {
 		f.failPut = err
 		f.mu.Unlock()
 	}
-	// A failing upload is retried until the cut's deadline: a short one keeps
-	// each failed cut brief.
-	capture := func(d time.Duration) error {
-		ctx, cancel := context.WithTimeout(context.Background(), d)
+	capture := func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		_, err := layer.Capture(ctx)
 		return err
 	}
-	const failing = 300 * time.Millisecond
+	// A failing upload is retried until the cut's context ends: end it once the
+	// store was asked, however long the local work before the upload took.
+	failingCapture := func() error {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		entered := make(chan string, 1)
+		f.mu.Lock()
+		f.putEntered = entered
+		f.mu.Unlock()
+		go func() {
+			select {
+			case <-entered:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		return capture(ctx)
+	}
 
 	// The fake remote answers as the chunkstore client does on a full store.
 	setPut(fmt.Errorf("%w: chunkstore: assign: No writable volumes and no free volumes left", ErrChunkRemoteFull))
 	for i := 0; i < 3; i++ {
-		if err := capture(failing); err == nil {
+		if err := failingCapture(); err == nil {
 			t.Fatal("a cut on a full store succeeded")
 		}
 	}
@@ -85,7 +100,7 @@ func TestChunkCutFailureStatusNamesAFullStore(t *testing.T) {
 
 	// The cause changes: one more WARN, and the status follows.
 	setPut(errFakeRemoteDown)
-	if err := capture(failing); err == nil {
+	if err := failingCapture(); err == nil {
 		t.Fatal("a cut on an unreachable store succeeded")
 	}
 	if st := layer.Stats(); st.LastCutFailure == nil || st.LastCutFailure.Code != "remote_unavailable" || st.LastCutFailure.Repeats != 1 {
@@ -97,7 +112,7 @@ func TestChunkCutFailureStatusNamesAFullStore(t *testing.T) {
 
 	// Capacity is back: the next cut succeeds and the failure is cleared.
 	setPut(nil)
-	if err := capture(20 * time.Second); err != nil {
+	if err := capture(context.Background()); err != nil {
 		t.Fatalf("cut after the store recovered: %v", err)
 	}
 	if st := layer.Stats(); st.LastCutFailure != nil {
@@ -233,7 +248,7 @@ func TestChunkCutFailureStatusKeepsFullStoreAfterProgressWindow(t *testing.T) {
 	remote.mu.Lock()
 	remote.failPut = nil
 	remote.mu.Unlock()
-	retry, release := context.WithTimeout(context.Background(), 2*time.Second)
+	retry, release := context.WithTimeout(context.Background(), 20*time.Second)
 	defer release()
 	if _, err := layer.Capture(retry); err != nil {
 		t.Fatalf("capacity restored: %v", err)

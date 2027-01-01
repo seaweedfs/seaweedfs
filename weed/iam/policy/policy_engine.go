@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -75,6 +76,8 @@ type PolicyEngine struct {
 	config      *PolicyEngineConfig
 	initialized bool
 	store       PolicyStore
+	// runtimePolicies are the policies this server holds itself, by name
+	runtimePolicies atomic.Pointer[map[string]*PolicyDocument]
 }
 
 // PolicyEngineConfig holds policy engine configuration
@@ -248,10 +251,28 @@ type EvaluationContext struct {
 	// principal is. A statement for one of them is for the session as well.
 	SessionOwners []string `json:"sessionOwners,omitempty"`
 
+	// Accounts has the names that a trust policy can have for the account of the
+	// principal: its id, and the ARN of its root. A Deny for the account holds for
+	// everyone in it. An Allow leaves it to the account who may assume the role, as
+	// in AWS: it holds if AccountTrust says that the policies of the principal do
+	// allow that.
+	Accounts     []string    `json:"accounts,omitempty"`
+	AccountTrust func() bool `json:"-"`
+
 	// FederatedProviders are other names of the identity provider that
 	// aws:FederatedProvider holds one name of, such as its ARN. A Federated
 	// principal can be any of them.
 	FederatedProviders []string `json:"federatedProviders,omitempty"`
+}
+
+// namedBeside reports whether a statement with the effect is for the principal by another
+// name than its own: that of the role or the user whose session it is, or of its account.
+// isNamed tells whether the statement has a name.
+func (c *EvaluationContext) namedBeside(effect string, isNamed func(name string) bool) bool {
+	if slices.ContainsFunc(c.SessionOwners, isNamed) {
+		return true
+	}
+	return slices.ContainsFunc(c.Accounts, isNamed) && (effect == "Deny" || c.AccountTrust != nil && c.AccountTrust())
 }
 
 // contextValue returns the value of a condition key, read only under the
@@ -493,8 +514,30 @@ func (e *PolicyEngine) AddPolicy(filerAddress string, name string, policy *Polic
 	return e.store.StorePolicy(context.Background(), filerAddress, name, policy)
 }
 
-// GetPolicy returns a stored policy document, or an error when it does not
-// exist in the configured store.
+// SetRuntimePolicies installs the policies this server holds itself. They go ahead of
+// the store, which does not get them and whose cached policies are read again. A nil
+// document grants nothing and keeps its name taken.
+func (e *PolicyEngine) SetRuntimePolicies(policies map[string]*PolicyDocument) {
+	e.runtimePolicies.Store(&policies)
+	if cached, ok := e.store.(interface{ ExpireCache() }); ok {
+		cached.ExpireCache()
+	}
+}
+
+func (e *PolicyEngine) lookupPolicy(ctx context.Context, runtime *map[string]*PolicyDocument, filerAddress string, name string) (*PolicyDocument, error) {
+	if runtime != nil {
+		if document, found := (*runtime)[name]; found {
+			if document == nil {
+				return nil, fmt.Errorf("policy %s of the config file cannot be used", name)
+			}
+			return copyPolicyDocument(document), nil
+		}
+	}
+	return e.store.GetPolicy(ctx, filerAddress, name)
+}
+
+// GetPolicy returns the policy document this server holds itself or the one of the
+// configured store, or an error when neither exists.
 func (e *PolicyEngine) GetPolicy(ctx context.Context, filerAddress string, name string) (*PolicyDocument, error) {
 	if !e.initialized {
 		return nil, fmt.Errorf("policy engine not initialized")
@@ -504,7 +547,7 @@ func (e *PolicyEngine) GetPolicy(ctx context.Context, filerAddress string, name 
 		return nil, fmt.Errorf("policy name cannot be empty")
 	}
 
-	return e.store.GetPolicy(ctx, filerAddress, name)
+	return e.lookupPolicy(ctx, e.runtimePolicies.Load(), filerAddress, name)
 }
 
 // DeletePolicy removes a policy from the configured store.
@@ -575,9 +618,10 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 		}
 	}
 
-	// Evaluate each policy
+	// Evaluate each policy, all of them as of the same SetRuntimePolicies
+	runtime := e.runtimePolicies.Load()
 	for _, policyName := range policyNames {
-		policy, err := e.store.GetPolicy(ctx, filerAddress, policyName)
+		policy, err := e.lookupPolicy(ctx, runtime, filerAddress, policyName)
 		if err != nil {
 			continue // Skip policies that can't be loaded
 		}
@@ -767,7 +811,7 @@ func (e *PolicyEngine) statementApplies(statement *Statement, evalCtx *Evaluatio
 		// A stored Deny with an empty Principal keeps denying everybody.
 		principals, isMap := statement.Principal.(map[string]interface{})
 		deniesAll := isMap && len(principals) == 0 && statement.Effect == "Deny"
-		if !deniesAll && !e.matchesPrincipal(statement.Principal, evalCtx) {
+		if !deniesAll && !e.matchesPrincipal(statement.Principal, statement.Effect, evalCtx) {
 			return false
 		}
 	}
@@ -939,7 +983,7 @@ func (e *PolicyEngine) matchesResources(resources []string, requestedResource st
 
 // matchesPrincipal checks if the principal in the statement matches the evaluation context
 // This is used for trust policy evaluation (e.g., AssumeRole, AssumeRoleWithWebIdentity)
-func (e *PolicyEngine) matchesPrincipal(principal interface{}, evalCtx *EvaluationContext) bool {
+func (e *PolicyEngine) matchesPrincipal(principal interface{}, effect string, evalCtx *EvaluationContext) bool {
 	// Handle plain string principal (e.g., "*" or "arn:aws:iam::...")
 	if principalStr, ok := principal.(string); ok {
 		// Check wildcard FIRST before context validation
@@ -950,10 +994,11 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, evalCtx *Evaluati
 
 		// For non-wildcard string principals, we'd need specific matching logic
 		// For now, treat as a match if it equals the principal in context, or
-		// whose session that is
+		// whose session that is, or its account
 		if contextPrincipal, exists := evalCtx.RequestContext["principal"]; exists {
 			if contextPrincipalStr, ok := contextPrincipal.(string); ok {
-				return principalStr == contextPrincipalStr || slices.Contains(evalCtx.SessionOwners, principalStr)
+				return principalStr == contextPrincipalStr ||
+					evalCtx.namedBeside(effect, func(name string) bool { return name == principalStr })
 			}
 		}
 		return false
@@ -970,7 +1015,7 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, evalCtx *Evaluati
 			contextKey := getPrincipalContextKey(principalType)
 
 			matches := e.evaluatePrincipalValue(principalValue, evalCtx, contextKey) ||
-				principalType == "AWS" && namesSessionOwner(principalValue, evalCtx)
+				principalType == "AWS" && evalCtx.namedBeside(effect, func(name string) bool { return principalHasName(principalValue, name) })
 			if _, ofType := evalCtx.RequestContext[contextKey]; matches && ofType {
 				return true
 			}
@@ -983,20 +1028,15 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, evalCtx *Evaluati
 	return false
 }
 
-// namesSessionOwner reports whether an AWS principal of a statement is the role or the
-// user whose session the request is made with, or a list with it.
-func namesSessionOwner(principalValue interface{}, evalCtx *EvaluationContext) bool {
-	isOwner := func(name string) bool { return slices.Contains(evalCtx.SessionOwners, name) }
+// principalHasName reports whether an AWS principal of a statement is name, or a list with it.
+func principalHasName(principalValue interface{}, name string) bool {
 	switch principals := principalValue.(type) {
 	case string:
-		return isOwner(principals)
+		return principals == name
 	case []string:
-		return slices.ContainsFunc(principals, isOwner)
+		return slices.Contains(principals, name)
 	case []interface{}:
-		return slices.ContainsFunc(principals, func(principal interface{}) bool {
-			name, ok := principal.(string)
-			return ok && isOwner(name)
-		})
+		return slices.Contains(principals, interface{}(name))
 	}
 	return false
 }

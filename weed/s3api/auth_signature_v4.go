@@ -58,6 +58,9 @@ func (iam *IdentityAccessManagement) reqSignatureV4Verify(r *http.Request) (*Ide
 	if errCode != s3err.ErrNone {
 		return identity, errCode
 	}
+	if signedHash, _ := decodeContentSha256(authInfo.HashedPayload); signedHash == nil {
+		s3_constants.RecordUnsignedBody(r.Context())
+	}
 	return identity, bindSignedPayload(r, authInfo.HashedPayload)
 }
 
@@ -347,6 +350,14 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 	// x-amz-server-side-encryption*, etc.) that downstream handlers still persist.
 	if errCode = verifySignedHeadersCoverage(r, authInfo.SignedHeaders, authInfo.IsPresigned); errCode != s3err.ErrNone {
 		return nil, nil, "", nil, errCode
+	}
+
+	// 5b. Clients send this one to every catalog, so it is ignored unless signed, not refused.
+	if _, sent := r.Header[s3_constants.IcebergAccessDelegation]; sent && !slices.ContainsFunc(authInfo.SignedHeaders, func(name string) bool {
+		return http.CanonicalHeaderKey(name) == s3_constants.IcebergAccessDelegation
+	}) {
+		glog.V(2).Infof("%s %s: ignore %s, which is not in SignedHeaders", r.Method, r.URL.Path, s3_constants.IcebergAccessDelegation)
+		r.Header.Del(s3_constants.IcebergAccessDelegation)
 	}
 
 	// 6. Get the query string for the canonical request
