@@ -160,3 +160,28 @@ func TestInsertKeepsRowOfAnotherDirectory(t *testing.T) {
 	defer store.Shutdown()
 	store_test.TestInsertKeepsRowOfAnotherDirectory(t, store, store.DB, true)
 }
+
+// In an upsert "excluded" is the new row, also when the bucket has that name.
+func TestOverwriteInBucketNamedExcluded(t *testing.T) {
+	config := viper.New()
+	config.Set("sqlite.dbFile", filepath.Join(t.TempDir(), "filer.db"))
+	store := &SqliteStore{}
+	if err := store.Initialize(config, "sqlite."); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	ctx := context.Background()
+	const path = "/buckets/excluded/file"
+	for _, size := range []uint64{1, 2} {
+		if err := store.InsertEntry(ctx, &filer.Entry{FullPath: path, Attr: filer.Attr{Mode: 0644, FileSize: size}}); err != nil {
+			t.Fatal(err)
+		}
+		found, err := store.FindEntry(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if found.FileSize != size {
+			t.Fatalf("found size %d after writing %d", found.FileSize, size)
+		}
+	}
+}

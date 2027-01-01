@@ -89,10 +89,11 @@ func (store *SqliteStore) Initialize(configuration util.Configuration, prefix st
 		meta BLOB,
 		PRIMARY KEY (dirhash, name)
 	) WITHOUT ROWID;`
-	upsertQuery := `INSERT INTO "%s"(dirhash,name,directory,meta)VALUES(?,?,?,?)
+	// The alias is for a bucket named "excluded", which would hide the new row.
+	upsertQuery := `INSERT INTO "%s" AS t(dirhash,name,directory,meta)VALUES(?,?,?,?)
 	ON CONFLICT(dirhash,name) DO UPDATE SET
 		meta=excluded.meta
-	WHERE directory=excluded.directory;
+	WHERE t.directory=excluded.directory;
 	`
 	return store.initialize(
 		dbFile,
