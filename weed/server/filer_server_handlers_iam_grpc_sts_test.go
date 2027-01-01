@@ -329,6 +329,24 @@ func TestIamGrpc_DeletePolicyAttachedToARoleIsRefused(t *testing.T) {
 	assert.NoError(t, err, "a policy no role attaches could not be deleted")
 }
 
+func TestIamGrpc_DeletePolicyAttachedToAUserOrGroupIsRefused(t *testing.T) {
+	s, ctx, _, _ := newSTSTestServer(t)
+	cm := s.credentialManager
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	t.Cleanup(func() { assert.NoError(t, cm.DeleteUser(ctx, "alice")) }) // the tests share the memory store
+	require.NoError(t, cm.AttachUserPolicy(ctx, "alice", "read-bucket"))
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "readers", PolicyNames: []string{"read-bucket"}}))
+
+	_, err := s.DeletePolicy(ctx, &iam_pb.DeletePolicyRequest{Name: "read-bucket"})
+	requireCode(t, err, codes.FailedPrecondition)
+	require.NoError(t, cm.DetachUserPolicy(ctx, "alice", "read-bucket"))
+	_, err = s.DeletePolicy(ctx, &iam_pb.DeletePolicyRequest{Name: "read-bucket"})
+	requireCode(t, err, codes.FailedPrecondition)
+	require.NoError(t, cm.DeleteGroup(ctx, "readers"))
+	_, err = s.DeletePolicy(ctx, &iam_pb.DeletePolicyRequest{Name: "read-bucket"})
+	require.NoError(t, err)
+}
+
 func TestIamGrpc_PutOIDCProviderRequiresHTTPSExceptOnLoopback(t *testing.T) {
 	s, ctx, _, _ := newSTSTestServer(t)
 	for issuer, ok := range map[string]bool{

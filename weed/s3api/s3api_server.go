@@ -598,24 +598,10 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 
 	s3ApiServer.registerRouter(router)
 
-	watched := []string{
-		option.BucketsPath,
-		filer.IamConfigDirectory,
-		filer.IamConfigDirectory + "/identities",
-		filer.IamConfigDirectory + "/policies",
-		filer.IamConfigDirectory + "/service_accounts",
-		filer.IamConfigDirectory + "/groups",
-		filer.IamConfigDirectory + "/oidc-providers",
-		filer.IamConfigDirectory + "/roles",
-	}
-	// A role store configured with its own basePath is watched there too.
-	if dir := s3ApiServer.roleStoreDir(); !slices.Contains(watched, dir) {
-		watched = append(watched, dir)
-	}
 	s3ApiServer.notificationPublisher = s3ApiServer.newNotificationPublisher()
 	s3ApiServer.notificationForwarder = s3ApiServer.newNotificationForwarder()
 	s3ApiServer.loadNotificationTargets()
-	go s3ApiServer.subscribeMetaEvents("s3", startTsNs, filer.DirectoryEtcRoot, watched)
+	go s3ApiServer.subscribeMetaEvents("s3", startTsNs, filer.DirectoryEtcRoot, s3ApiServer.watchedDirectories())
 
 	// Start bucket size metrics collection in background
 	go s3ApiServer.startBucketSizeMetricsLoop(context.Background())
@@ -639,12 +625,10 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 // engine, and the IAM integration so aws:SourceIp honors forwarded headers
 // only from configured trusted proxies.
 func (s3a *S3ApiServer) applyTrustedProxies(v util.Configuration) {
-	whiteList := util.StringSplit(v.GetString("s3.trusted_proxies.white_list"), ",")
-	tp := policy_engine.NewTrustedProxies(whiteList)
+	tp := s3a.iam.LoadTrustedProxies(v)
 	if s3a.policyEngine != nil {
 		s3a.policyEngine.engine.SetTrustedProxies(tp)
 	}
-	s3a.iam.SetTrustedProxies(tp)
 	if s3a.iamIntegration != nil {
 		s3a.iamIntegration.SetTrustedProxies(tp)
 	}
@@ -1852,13 +1836,49 @@ var _ s3tables.ObjectReader = (*S3ApiServer)(nil)
 // MayReadObject reports whether the caller a table catalog authenticated on r
 // may get the object over S3.
 func (s3a *S3ApiServer) MayReadObject(r *http.Request, bucket, object string) bool {
+	return s3a.authorizeCopySource(catalogCallerRequest(r), bucket, object, "") == s3err.ErrNone
+}
+
+// catalogCallerRequest is r for a decision on the caller's own permissions.
+func catalogCallerRequest(r *http.Request) *http.Request {
 	// A catalog checks its bearer tokens itself, so nobody has dropped the
 	// internal headers of that request. A stored key has no session.
 	if StoredAccessKeyIdFromContext(r.Context()) != "" {
 		r = r.Clone(IgnoreSessionTokenInContext(r.Context()))
 		scrubInternalHeaders(r)
 	}
-	return s3a.authorizeCopySource(r, bucket, object, "") == s3err.ErrNone
+	return r
+}
+
+// MayReadEntry is MayReadObject for an object whose attributes a table catalog
+// has read.
+func (s3a *S3ApiServer) MayReadEntry(r *http.Request, bucket, object string, extended map[string][]byte) bool {
+	r = catalogCallerRequest(r)
+	// What the first decision notes tells the second whether the tags matter.
+	ctx, _ := policy_engine.WithObjectTagUse(r.Context())
+	r = r.WithContext(ctx)
+	return s3a.authorizeCopySource(r, bucket, object, "") == s3err.ErrNone &&
+		s3a.recheckCopySourcePolicy(r, bucket, object, "", extended, "MayReadEntry") == s3err.ErrNone
+}
+
+// MayReadEntryAs is MayReadEntry for the caller of r with credentials that a
+// table catalog hands out to it. A Deny for the caller itself counts as well.
+func (s3a *S3ApiServer) MayReadEntryAs(r *http.Request, accessKey, sessionToken, bucket, object string, extended map[string][]byte) bool {
+	if s3a.iam == nil || s3a.iam.deniesObjectRead(catalogCallerRequest(r), bucket, object, extended) {
+		return false
+	}
+	// A context of its own, as that of r tells about the credential of r.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer context.AfterFunc(r.Context(), cancel)()
+	session := EnsureIdentityHolder(r.Clone(ctx))
+	scrubInternalHeaders(session)
+	session.Header.Set("X-Amz-Security-Token", sessionToken)
+	identity, _, errCode := s3a.iam.validateSTSSessionToken(session, sessionToken, accessKey)
+	if errCode != s3err.ErrNone {
+		return false
+	}
+	return s3a.MayReadEntry(session.WithContext(SetIdentityInContext(session.Context(), identity)), bucket, object, extended)
 }
 
 // SharesCatalogPrincipal implements s3tables.SharedPrincipalChecker.

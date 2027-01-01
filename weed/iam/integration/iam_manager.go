@@ -1521,6 +1521,14 @@ func (m *IAMManager) RoleStoreDirectory() string {
 	return ""
 }
 
+// OIDCProviderStoreDirectory is RoleStoreDirectory for the OIDC provider store.
+func (m *IAMManager) OIDCProviderStoreDirectory() string {
+	if filerStore, ok := m.currentOIDCProviderStore().(*FilerOIDCProviderStore); ok {
+		return filerStore.basePath
+	}
+	return ""
+}
+
 func (m *IAMManager) GetRole(ctx context.Context, roleName string) (*RoleDefinition, error) {
 	if !m.initialized {
 		return nil, fmt.Errorf("IAM manager not initialized")

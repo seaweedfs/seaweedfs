@@ -123,7 +123,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	objectLockEnabled, lockErr := s3a.isObjectLockEnabled(bucket)
+	objectLockEnabled, lockErr := s3a.isObjectLockEnabledOnFiler(bucket)
 	if lockErr != nil && !errors.Is(lockErr, filer_pb.ErrNotFound) {
 		glog.Errorf("extractZipObject: object lock state for bucket %s: %v", bucket, lockErr)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
@@ -293,7 +293,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		}
 		if !versioningConfigured {
 			if lockErr := s3a.enforceObjectLockProtections(r, bucket, memberKey, "", s3a.evaluateGovernanceBypassRequest(r, bucket, memberKey)); lockErr != nil {
-				return s3err.ErrAccessDenied
+				return objectLockErrorCode(lockErr)
 			}
 		}
 		return s3err.ErrNone

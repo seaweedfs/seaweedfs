@@ -246,7 +246,7 @@ func NewFilerOIDCProviderStore(config map[string]interface{}, filerAddressProvid
 	}
 	if config != nil {
 		if bp, ok := config["basePath"].(string); ok && bp != "" {
-			store.basePath = strings.TrimSuffix(bp, "/")
+			store.basePath = strings.TrimRight(bp, "/")
 		}
 	}
 	store.names = &storedNameRekey{
