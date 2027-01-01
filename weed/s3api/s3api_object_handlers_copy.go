@@ -878,7 +878,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		if errors.Is(finalizeErr, errLatestVersionChanged) {
 			return s3err.ErrConditionalRequestConflict
 		}
-		writeAttempted = !errors.Is(finalizeErr, errCopyVersionLookup)
+		writeAttempted = !errors.Is(finalizeErr, errCopyVersionLookup) && !errors.Is(finalizeErr, filer_pb.ErrExistingIsDirectory)
 		if finalizeErr != nil {
 			return filerErrorToS3Error(finalizeErr)
 		}
@@ -2874,28 +2874,9 @@ func (s3a *S3ApiServer) copyMultipartSSECChunk(chunk *filer_pb.FileChunk, copySo
 			return nil, nil, fmt.Errorf("failed to decode chunk IV: %w", err)
 		}
 
-		// Calculate the correct IV for this chunk using within-part offset
-		var chunkIV []byte
-		var ivSkip int
-		if ssecMetadata.PartOffset > 0 {
-			chunkIV, ivSkip = calculateIVWithOffset(chunkBaseIV, ssecMetadata.PartOffset)
-		} else {
-			chunkIV = chunkBaseIV
-			ivSkip = 0
-		}
-
-		// Decrypt the chunk data
-		decryptedReader, decErr := CreateSSECDecryptedReader(bytes.NewReader(encryptedData), copySourceKey, chunkIV)
+		decryptedReader, decErr := CreateSSECDecryptedReaderWithOffset(bytes.NewReader(encryptedData), copySourceKey, chunkBaseIV, uint64(ssecMetadata.PartOffset))
 		if decErr != nil {
 			return nil, nil, fmt.Errorf("create decrypted reader: %w", decErr)
-		}
-
-		// CRITICAL: Skip intra-block bytes from CTR decryption (non-block-aligned offset handling)
-		if ivSkip > 0 {
-			_, skipErr := io.CopyN(io.Discard, decryptedReader, int64(ivSkip))
-			if skipErr != nil {
-				return nil, nil, fmt.Errorf("failed to skip intra-block bytes (%d): %w", ivSkip, skipErr)
-			}
 		}
 
 		decryptedData, readErr := io.ReadAll(decryptedReader)
@@ -3185,27 +3166,9 @@ func (s3a *S3ApiServer) copyCrossEncryptionChunk(chunk *filer_pb.FileChunk, sour
 			return nil, fmt.Errorf("failed to decode chunk IV: %w", err)
 		}
 
-		// Calculate the correct IV for this chunk using within-part offset
-		var chunkIV []byte
-		var ivSkip int
-		if ssecMetadata.PartOffset > 0 {
-			chunkIV, ivSkip = calculateIVWithOffset(chunkBaseIV, ssecMetadata.PartOffset)
-		} else {
-			chunkIV = chunkBaseIV
-			ivSkip = 0
-		}
-
-		decryptedReader, decErr := CreateSSECDecryptedReader(bytes.NewReader(encryptedData), sourceSSECKey, chunkIV)
+		decryptedReader, decErr := CreateSSECDecryptedReaderWithOffset(bytes.NewReader(encryptedData), sourceSSECKey, chunkBaseIV, uint64(ssecMetadata.PartOffset))
 		if decErr != nil {
 			return nil, fmt.Errorf("create SSE-C decrypted reader: %w", decErr)
-		}
-
-		// CRITICAL: Skip intra-block bytes from CTR decryption (non-block-aligned offset handling)
-		if ivSkip > 0 {
-			_, skipErr := io.CopyN(io.Discard, decryptedReader, int64(ivSkip))
-			if skipErr != nil {
-				return nil, fmt.Errorf("failed to skip intra-block bytes (%d): %w", ivSkip, skipErr)
-			}
 		}
 
 		decryptedData, readErr := io.ReadAll(decryptedReader)
@@ -3454,23 +3417,26 @@ func (s3a *S3ApiServer) copyChunksWithSSEC(entry *filer_pb.Entry, r *http.Reques
 // copyChunksWithReencryption handles the slow path: decrypt source and re-encrypt for destination
 // Returns the destination chunks and the IV used for encryption (if any)
 func (s3a *S3ApiServer) copyChunksWithReencryption(ctx context.Context, entry *filer_pb.Entry, copySourceKey *SSECustomerKey, destKey *SSECustomerKey, dstPath string) ([]*filer_pb.FileChunk, []byte, error) {
-	// Generate a single IV for the destination object (if destination is encrypted)
-	var destIV []byte
+	chunks := entry.GetChunks()
+	// Chunks can overlap, so each gets an IV of its own. The object records the
+	// first one, with which a single chunk is read.
+	destIVs := make([][]byte, max(len(chunks), 1))
 	if destKey != nil {
-		destIV = make([]byte, s3_constants.AESBlockSize)
-		if _, err := io.ReadFull(rand.Reader, destIV); err != nil {
-			return nil, nil, fmt.Errorf("failed to generate destination IV: %w", err)
+		for i := range destIVs {
+			destIVs[i] = make([]byte, s3_constants.AESBlockSize)
+			if _, err := io.ReadFull(rand.Reader, destIVs[i]); err != nil {
+				return nil, nil, fmt.Errorf("failed to generate destination IV: %w", err)
+			}
 		}
 	}
 
-	chunks := entry.GetChunks()
 	dstChunks, err := s3a.copyChunksConcurrently(ctx, len(chunks), func(i int) (*filer_pb.FileChunk, error) {
-		return s3a.copyChunkWithReencryption(chunks[i], copySourceKey, destKey, dstPath, entry.Extended, destIV)
+		return s3a.copyChunkWithReencryption(chunks[i], copySourceKey, destKey, dstPath, entry.Extended, destIVs[i])
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	return dstChunks, destIV, nil
+	return dstChunks, destIVs[0], nil
 }
 
 // copyChunkWithReencryption copies a single chunk with decrypt/re-encrypt
@@ -3523,8 +3489,7 @@ func (s3a *S3ApiServer) copyChunkWithReencryption(chunk *filer_pb.FileChunk, cop
 
 	// Re-encrypt if destination should be encrypted
 	if destKey != nil {
-		// Use the provided destination IV with counter offset based on chunk position
-		// This ensures all chunks of the same object use the same IV with different counters
+		// The counter starts at the chunk's position, as the read of a single chunk expects.
 		encryptedReader, encErr := CreateSSECEncryptedReaderWithOffset(bytes.NewReader(finalData), destKey, destIV, uint64(chunk.Offset))
 		if encErr != nil {
 			return nil, fmt.Errorf("create encrypted reader: %w", encErr)

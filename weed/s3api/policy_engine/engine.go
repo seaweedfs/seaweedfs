@@ -615,7 +615,7 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 	values["s3:RequestMethod"] = []string{r.Method}
 
 	// Extract custom headers with s3: prefix for AWS-compatible condition keys
-	used := usedHeaders(r)
+	used := UsedHeaders(r)
 	for key, headerValues := range r.Header {
 		lowerKey := strings.ToLower(key)
 		if strings.HasPrefix(lowerKey, "x-amz-") && used(lowerKey) {
@@ -799,11 +799,11 @@ func namesObject(r *http.Request) bool {
 	return object != "" && object != "/"
 }
 
-// usedHeaders returns whether the operation that r is for uses an x-amz- header. A
+// UsedHeaders returns whether the operation that r is for uses an x-amz- header. A
 // client can send it with any other one too, where it must not satisfy a policy.
 // Headers that no condition key of S3 is about always count. What the operation is
 // takes a parse of the query, so it is found out once for all headers.
-func usedHeaders(r *http.Request) func(lowerKey string) bool {
+func UsedHeaders(r *http.Request) func(lowerKey string) bool {
 	stores := sync.OnceValue(func() bool { return storesObjectHeaders(r) || writesForMount(r) })
 	takesKey := sync.OnceValue(func() bool { return stores() || uploadsPart(r) })
 	acl := sync.OnceValue(func() bool { return setsACL(r) })
