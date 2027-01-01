@@ -502,6 +502,10 @@ type loggingT struct {
 	// filesRetryAt is when the log files are tried again after one of them
 	// could not be created or written. Zero while nothing is wrong with them.
 	filesRetryAt time.Time
+	// filesErr is the error that filesRetryAt was last set for.
+	filesErr error
+	// gaps holds, for a file that is not there, why lines are missing in it.
+	gaps [numSeverity]error
 }
 
 // buffer holds a byte Buffer for reuse. The zero value is ready for use.
@@ -891,7 +895,14 @@ var errFilesSuspended = errors.New("log files are left alone after an error")
 
 // writeFiles writes a message to the files of its severity and the lower ones.
 // l.mu is held.
-func (l *loggingT) writeFiles(s severity, data []byte) error {
+func (l *loggingT) writeFiles(s severity, data []byte) (err error) {
+	defer func() {
+		for i := s; err != nil && i >= infoLog; i-- {
+			if l.file[i] == nil {
+				l.gaps[i] = l.filesErr
+			}
+		}
+	}()
 	if !l.filesRetryAt.IsZero() {
 		if timeNow().Before(l.filesRetryAt) {
 			return errFilesSuspended
@@ -902,9 +913,9 @@ func (l *loggingT) writeFiles(s severity, data []byte) error {
 		l.exit(err)
 		return err
 	}
-	for ; s >= infoLog; s-- {
-		if l.file[s] != nil {
-			if _, err := l.file[s].Write(data); err != nil {
+	for i := s; i >= infoLog; i-- {
+		if l.file[i] != nil {
+			if _, err := l.file[i].Write(data); err != nil {
 				return err
 			}
 		}
@@ -931,7 +942,7 @@ func (l *loggingT) exit(err error) {
 			sb.failure = err
 		}
 	}
-	l.filesRetryAt = timeNow().Add(filesRetryInterval)
+	l.filesRetryAt, l.filesErr = timeNow().Add(filesRetryInterval), err
 }
 
 // syncBuffer joins a bufio.Writer to its underlying file, providing access to the
@@ -973,8 +984,10 @@ func (sb *syncBuffer) resume(now time.Time) error {
 		}
 	}
 	msg := fmt.Sprintf("log lines are missing here: %v", sb.failure)
-	// The file may end in the middle of a line.
-	note := []byte("\n")
+	var note []byte
+	if sb.nbytes > 0 { // The file may end in the middle of a line.
+		note = append(note, '\n')
+	}
 	if IsJSONMode() {
 		note = append(note, jsonRecord("WARNING", "glog.go", 1, msg)...)
 	} else {
@@ -1083,6 +1096,7 @@ func (l *loggingT) createFiles(sev severity) error {
 			}
 			return err
 		}
+		sb.failure, l.gaps[s] = l.gaps[s], nil
 		l.file[s] = sb
 	}
 	return nil

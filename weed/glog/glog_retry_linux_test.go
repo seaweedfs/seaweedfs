@@ -135,14 +135,21 @@ func TestLogGoesOnOnceTheDiskHasRoom(t *testing.T) {
 func TestLogStartsOnceTheDirectoryIsThere(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "logs")
 	later := useLogDir(t, dir)
+	stderr := toStderr(t)
 	Info("without a directory")
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	later(filesRetryInterval)
-	Info("with one")
-	if got := logFiles(t, dir, "INFO"); !strings.Contains(got, "with one") {
+	Error("with one")
+	if got := logFiles(t, dir, "INFO"); !strings.Contains(got, "with one") || strings.Count(got, "log lines are missing here: ") != 1 {
 		t.Errorf("the log is %q", got)
+	}
+	if got := logFiles(t, dir, "ERROR"); !strings.Contains(got, "with one") || strings.Contains(got, "log lines are missing here") {
+		t.Errorf("the log of the errors, which lacks none, is %q", got)
+	}
+	if got := stderr(); strings.Count(got, "without a directory") != 1 {
+		t.Errorf("standard error is %q", got)
 	}
 }
 
