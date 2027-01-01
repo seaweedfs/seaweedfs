@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -198,5 +200,35 @@ func TestOtherAttachment(t *testing.T) {
 			t.Errorf("%s: %q, %v; want %q, an error: %v", c.name, got, err, c.want, c.fails)
 		}
 		server.Close()
+	}
+}
+
+// Kubernetes replaces the token of the service account while the driver runs.
+func TestKubernetesRequestsSendTheCurrentToken(t *testing.T) {
+	var got []string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Header.Get("Authorization"))
+		kind := "VolumeAttachmentList"
+		if strings.HasSuffix(r.URL.Path, "/persistentvolumes") {
+			kind = "PersistentVolumeList"
+		}
+		fmt.Fprintf(w, `{"kind":%q,"items":[]}`, kind)
+	}))
+	defer api.Close()
+	path := filepath.Join(t.TempDir(), "token")
+	a := &InClusterVolumeAttachments{client: &http.Client{Transport: currentToken{path, http.DefaultTransport}}, host: api.URL, token: "first"}
+	for _, c := range []struct{ file, want string }{{"", "Bearer first"}, {"second\n", "Bearer second"}, {"third", "Bearer third"}} {
+		if c.file != "" {
+			if err := os.WriteFile(path, []byte(c.file), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got = nil
+		if _, err := a.OtherAttachment(context.Background(), "v1", "node-a"); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 || got[0] != c.want || got[1] != c.want {
+			t.Errorf("token file %q: the API server got %q; want %q twice", c.file, got, c.want)
+		}
 	}
 }

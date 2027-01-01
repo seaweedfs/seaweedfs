@@ -176,12 +176,27 @@ func newInClusterKubernetesClient() (*http.Client, string, string, error) {
 	}
 	client := &http.Client{
 		Timeout: 10 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		Transport: currentToken{serviceAccountTokenPath, &http.Transport{TLSClientConfig: &tls.Config{
 			RootCAs:    roots,
 			MinVersion: tls.VersionTLS12,
-		}},
+		}}},
 	}
 	return client, "https://" + net.JoinHostPort(host, port), strings.TrimSpace(string(tokenBytes)), nil
+}
+
+// currentToken sends the token that the file has now: Kubernetes replaces it
+// before it expires. If the file cannot be read, the request keeps its own.
+type currentToken struct {
+	path string
+	next http.RoundTripper
+}
+
+func (c currentToken) RoundTrip(req *http.Request) (*http.Response, error) {
+	if b, err := os.ReadFile(c.path); err == nil && len(bytes.TrimSpace(b)) > 0 {
+		req = req.Clone(req.Context())
+		req.Header.Set("Authorization", "Bearer "+string(bytes.TrimSpace(b)))
+	}
+	return c.next.RoundTrip(req)
 }
 
 func (r *InClusterPVCMetadataResolver) ResolvePVCUID(ctx context.Context, name, namespace string) (string, error) {
