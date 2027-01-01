@@ -1,14 +1,19 @@
 package shell
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"io"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -121,4 +126,35 @@ func TestFixUnderReplicatedVolumesRetriesTheOnlyServer(t *testing.T) {
 	if n := full.copies.Load(); len(fixed) != 0 || n != 3 {
 		t.Errorf("%d volumes fixed after %d copies, want none after 3", len(fixed), n)
 	}
+}
+
+// refusingTrimServer does not let go of volume 1.
+type refusingTrimServer struct{ trimTestVolumeServer }
+
+func (s *refusingTrimServer) VolumeDelete(ctx context.Context, req *volume_server_pb.VolumeDeleteRequest) (*volume_server_pb.VolumeDeleteResponse, error) {
+	if req.VolumeId == 1 {
+		return nil, status.Error(codes.Unavailable, "restarting")
+	}
+	return s.trimTestVolumeServer.VolumeDelete(ctx, req)
+}
+
+// A surplus replica that stays is an error, after the other volumes are trimmed.
+func TestFixReplicationFailsWhenASurplusReplicaStays(t *testing.T) {
+	if testing.Short() {
+		t.Skip("collects the topology after 15 seconds")
+	}
+	servers := []*refusingTrimServer{{}, {}}
+	var nodes []*master_pb.DataNodeInfo
+	for _, server := range servers {
+		nodes = append(nodes, startConfigureReplicationTestVolumeServer(t, server, 1, 2))
+	}
+	commandEnv, cancel := discoveryEnv(startFakeDiscoveryMaster(t, &scrubTestMaster{nodes: nodes}), 10*time.Second)
+	defer cancel()
+	commandEnv.ForceNoLock()
+
+	var out bytes.Buffer
+	err := (&commandVolumeFixReplication{}).Do([]string{"-apply"}, commandEnv, &out)
+	require.ErrorContains(t, err, "surplus replica of volume 1 on ", out.String())
+	assert.NotContains(t, err.Error(), "volume 2")
+	assert.EqualValues(t, 1, servers[0].deletes.Load()+servers[1].deletes.Load(), "volume 2 is trimmed")
 }
