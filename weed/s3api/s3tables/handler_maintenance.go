@@ -441,6 +441,7 @@ func (h *S3TablesHandler) authorizeMaintenanceTable(r *http.Request, filerClient
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	if deniedByPolicy(operation, principal, tablePolicy, tableARN, ctx) ||
+		deniedByPolicy(operation, principal, bucketPolicy, h.bucketARNFromEntry(bucket, bucketName), ctx) ||
 		!CheckPermissionWithContext(operation, principal, metadata.OwnerAccountID, bucketPolicy, tableARN, ctx) {
 		return authorizedTable{}, NewAuthError(operation, principal, "not authorized to "+operation)
 	}
