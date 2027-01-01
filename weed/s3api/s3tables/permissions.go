@@ -212,6 +212,9 @@ type PolicyContext struct {
 	KMSKeyArn       string
 	StorageClass    string
 	DefaultAllow    bool
+	// anyRequestTags takes the conditions on request tags as met: the question is
+	// whether a Deny can apply to a later request, with tags that are not known.
+	anyRequestTags bool
 	// TrustedIssuers lists the OIDC issuers the deployment is configured to
 	// trust, used to re-anchor owners/principals written before issuer-scoped
 	// account IDs. A bare subject is only resolvable when exactly one issuer
@@ -548,6 +551,118 @@ func matchesDenyStatement(operation, principal, resourcePolicy, resourceARN stri
 		}
 	}
 	return false
+}
+
+// movedPolicy returns the policy of a table or view with its ARN in the Resource
+// elements replaced by the one it is renamed to, whatever region and account they
+// give. The rest of the text stays as it was put.
+func movedPolicy(policy, srcARN, destARN string) string {
+	src, dest := srcARN[strings.LastIndex(srcARN, ":bucket/"):], destARN[strings.LastIndex(destARN, ":bucket/"):]
+	moved := func(value interface{}) (interface{}, bool) {
+		if arn, ok := value.(string); ok && strings.HasSuffix(arn, src) {
+			return strings.TrimSuffix(arn, src) + dest, true
+		}
+		return value, false
+	}
+	moveResource := func(raw []byte) []byte {
+		var resource interface{}
+		if json.Unmarshal(raw, &resource) != nil {
+			return raw
+		}
+		resource, changed := moved(resource)
+		if list, ok := resource.([]interface{}); ok {
+			for i := range list {
+				var ok bool
+				list[i], ok = moved(list[i])
+				changed = changed || ok
+			}
+		}
+		if !changed {
+			return raw
+		}
+		data, err := json.Marshal(resource)
+		if err != nil {
+			return raw
+		}
+		return data
+	}
+	moveStatement := func(raw []byte) []byte { return replaceValues(raw, "Resource", moveResource) }
+	return string(replaceValues([]byte(policy), "Statement", func(raw []byte) []byte {
+		if raw[0] == '[' {
+			return replaceValues(raw, "", moveStatement)
+		}
+		return moveStatement(raw)
+	}))
+}
+
+// replaceValues returns the JSON in data with replace applied to the values under
+// name, or to every element if data is an array, and with no other byte changed.
+func replaceValues(data []byte, name string, replace func([]byte) []byte) []byte {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	open, err := dec.Token()
+	if err != nil || (open != json.Delim('{') && open != json.Delim('[')) {
+		return data
+	}
+	var out []byte
+	copied := 0
+	for dec.More() {
+		selected := true
+		if open == json.Delim('{') {
+			key, err := dec.Token()
+			if err != nil {
+				return data
+			}
+			spelling, _ := key.(string)
+			selected = strings.EqualFold(spelling, name) // as json.Unmarshal reads it
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return data
+		}
+		if selected {
+			end := int(dec.InputOffset())
+			out = append(append(out, data[copied:end-len(value)]...), replace(value)...)
+			copied = end
+		}
+	}
+	return append(out, data[copied:]...)
+}
+
+// denyLeftBehind reports whether a Deny in the policy of a table or view, for any
+// caller, covers it under the name in src but, in destPolicy, not under the one in dest.
+func denyLeftBehind(srcPolicy, srcARN string, src *PolicyContext, destPolicy, destARN string, dest *PolicyContext) bool {
+	var before, after PolicyDocument
+	if json.Unmarshal([]byte(srcPolicy), &before) != nil || json.Unmarshal([]byte(destPolicy), &after) != nil {
+		return false // not enforced under either name
+	}
+	for i, stmt := range before.Statement {
+		if stmt.Effect == "Deny" && coversName(stmt, srcARN, src) && !coversName(after.Statement[i], destARN, dest) {
+			return true
+		}
+	}
+	return false
+}
+
+// coversName reports whether a Deny can apply to the table or view that ctx names,
+// going by its Resource and its conditions on the namespace and the name.
+func coversName(stmt Statement, resourceARN string, ctx *PolicyContext) bool {
+	if !matchesResource(stmt.Resource, resourceARN) {
+		return false
+	}
+	if _, usable := matchesConditions(stmt.Condition, ctx); !usable || stmt.splitCondition {
+		return true // matchesDenyStatement applies it, too
+	}
+	for operator, values := range stmt.Condition {
+		for key, value := range values {
+			switch policy_engine.CanonicalConditionKey(key) {
+			case "s3tables:namespace", "s3tables:tableName":
+				if matched, _ := matchesConditionOperator(operator, map[string]interface{}{key: value}, ctx); !matched {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 func checkPermission(operation, principal, owner, resourcePolicy, resourceARN string, ctx *PolicyContext) bool {
@@ -923,12 +1038,21 @@ func matchesConditionOperator(operator string, conditionValues map[string]interf
 	}
 
 	for key, value := range conditionValues {
+		if ctx.anyRequestTags && requestTagKey(key) {
+			continue
+		}
 		contextVals := getConditionContextValues(key, ctx)
 		if !evaluator.Evaluate(value, contextVals) {
 			return false, true
 		}
 	}
 	return true, true
+}
+
+// requestTagKey reports whether the value of key comes from the tags in a request.
+func requestTagKey(key string) bool {
+	key = policy_engine.CanonicalConditionKey(key)
+	return key == "aws:TagKeys" || strings.HasPrefix(key, "aws:RequestTag/")
 }
 
 // tableConditionKey reports whether getConditionContextValues supplies key.
