@@ -79,7 +79,8 @@ func createSession(awsAccessKeyId, awsSecretAccessKey, region, endpoint string, 
 	sessionsLock.Lock()
 	defer sessionsLock.Unlock()
 
-	cacheKey := fmt.Sprintf("%s|%s", region, endpoint)
+	// a client signs with the credentials it was made with
+	cacheKey := fmt.Sprintf("%s|%s|%s|%s|%t", region, endpoint, awsAccessKeyId, awsSecretAccessKey, forcePathStyle)
 	if httpOpts != (httpOptions{}) {
 		cacheKey = fmt.Sprintf("%s|%+v", cacheKey, httpOpts)
 	}

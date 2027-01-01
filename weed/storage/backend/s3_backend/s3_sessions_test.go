@@ -179,6 +179,20 @@ func TestS3BackendSessionsDifferByHTTPOptions(t *testing.T) {
 	}
 }
 
+func TestS3BackendSessionsDifferByCredentials(t *testing.T) {
+	a, err := createSession("key-a", "secret-a", "us-east-1", "http://127.0.0.1:5", true, httpOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := createSession("key-b", "secret-b", "us-east-1", "http://127.0.0.1:5", true, httpOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a == b {
+		t.Fatal("backends with different credentials share one client")
+	}
+}
+
 func TestParseNonNegative(t *testing.T) {
 	for _, c := range []struct {
 		in   string
