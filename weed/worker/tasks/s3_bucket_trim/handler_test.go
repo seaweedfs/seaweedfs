@@ -395,6 +395,16 @@ func TestExecuteKeepsTheNewest(t *testing.T) {
 		t.Errorf("with -minAge: completed %v", r.completed)
 	}
 	c.expect(t, "/buckets/cache/tmp", "c")
+
+	line = "-name=cache -prefix=tmp/ -keepNewestMB=5 -apply"
+	if r = execute(t.Context(), t, c, "cache", line); !r.completed.Success || !strings.Contains(r.completed.Result.Summary, "older than 24h0m0s; deleted 0 objects of ") {
+		t.Errorf("only an object of today: completed %v", r.completed)
+	}
+	c.expect(t, "/buckets/cache/tmp", "c")
+	if r = execute(t.Context(), t, c, "cache", line+" -minAge=0"); !r.completed.Success || !strings.Contains(r.completed.Result.Summary, "; deleted 1 objects of 10.00 MiB, ") {
+		t.Errorf("with -minAge=0: completed %v", r.completed)
+	}
+	c.expect(t, "/buckets/cache/tmp")
 }
 
 func TestExecuteTrimsADirectoryBeforeItsBucket(t *testing.T) {
@@ -512,6 +522,11 @@ func TestExecuteKeepsAPercentageOfTheQuota(t *testing.T) {
 	const line, all = "-name=main -prefix=tmp/ -quotaPercent=80 -apply", "a b c d e f"
 	dryRun := strings.TrimSuffix(line, " -apply")
 	hold := func(mib uint64) func(uint64) uint64 { return func(uint64) uint64 { return mib << 20 } }
+	filledToday := func(c *testCluster) {
+		for i, name := range strings.Fields(all) {
+			c.put("/buckets/main/tmp/"+name, 5, time.Duration(7-i)*time.Hour)
+		}
+	}
 	for _, tc := range []struct {
 		name    string
 		other   uint64 // MiB outside tmp/, the oldest
@@ -530,7 +545,9 @@ func TestExecuteKeepsAPercentageOfTheQuota(t *testing.T) {
 		{"less is used after the listing", 60, func(c *testCluster) { c.onList = func() { c.volumesHold = hold(80) } }, []string{line}, all, "main/ has 7 objects of 90.00 MiB, 90.00 MiB may stay", ""},
 		{"more quota after the listing", 60, func(c *testCluster) { c.onList = func() { c.dirs["/buckets"]["main"].Quota = 200 << 20 } }, []string{line}, all, "main/ has 7 objects of 90.00 MiB, 90.00 MiB may stay", ""},
 		{"too new", 60, nil, []string{line + " -minAge=72h"}, "b c d e f", "only 5.00 MiB are below tmp/ and older than 72h0m0s; deleted 1 objects of 5.00 MiB", "main/tmp/: the bucket stays over"},
-		{"too much elsewhere", 85, nil, []string{line}, "", "only 30.00 MiB are below tmp/ and older than 1m0s; deleted 6 objects of 30.00 MiB", "main/tmp/: the bucket stays over"},
+		{"filled within a day", 60, filledToday, []string{line}, all, "are below tmp/ and older than 24h0m0s; deleted 0 objects of ", "main/tmp/: the bucket stays over"},
+		{"filled within a day, with -minAge=0", 60, filledToday, []string{line + " -minAge=0"}, "c d e f", "deleted 2 objects of 10.00 MiB", ""},
+		{"too much elsewhere", 85, nil, []string{line}, "", "only 30.00 MiB are below tmp/ and older than 24h0m0s; deleted 6 objects of 30.00 MiB", "main/tmp/: the bucket stays over"},
 		{"then the whole bucket", 85, nil, []string{line, "-name=main -keepNewestMB=82 -apply"}, "", "; main/ has 1 objects of 85.00 MiB, 82.00 MiB may stay; deleted 1 objects of 85.00 MiB", "main/tmp/: the bucket stays over"},
 		{"not after a failed delete", 60, func(c *testCluster) { c.refused = "tmp/a" }, []string{line, "-name=main -keepNewestMB=82 -apply"}, "a c d e f", "; main/ skipped, since a trim below it failed", "main/tmp/: 1 objects could not be deleted"},
 		{"after another directory", 60, nil, []string{line, "-name=main -prefix=o -keepNewestMB=50 -apply"}, all, "deleted 1 objects of 60.00 MiB, written until ", ""},

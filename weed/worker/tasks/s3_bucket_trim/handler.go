@@ -86,7 +86,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 						{
 							Name:        trimsField,
 							Label:       "Trims",
-							Description: "One bucket or directory per line, with the options of s3.bucket.trim. Without -apply a job only tells what it would delete. End the -prefix of a directory with a slash. One line of a bucket can have -quotaPercent: choose a detection interval in which the bucket does not fill up.",
+							Description: "One bucket or directory per line, with the options of s3.bucket.trim. Without -apply a job only tells what it would delete. End the -prefix of a directory with a slash. Objects written within 24 hours stay, also in a bucket that is over its limit, unless the line has a lower -minAge. One line of a bucket can have -quotaPercent: choose a detection interval in which the bucket does not fill up.",
 							Placeholder: "-name=cache -keepNewestMB=102400 -apply\n-name=main -prefix=tmp/ -quotaPercent=80 -apply",
 							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_STRING,
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_TEXTAREA,

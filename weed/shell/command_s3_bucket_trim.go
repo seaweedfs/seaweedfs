@@ -65,11 +65,16 @@ func (c *commandS3BucketTrim) Help() string {
 		# when the bucket takes more than 80% of its quota, delete that much below tmp/
 		s3.bucket.trim -name=<bucket_name> -prefix=tmp/ -quotaPercent=80 -apply
 
-	The age of an object is the time since it was created or last modified,
+		# the same, but objects of today may go too, except for those of the last hour
+		s3.bucket.trim -name=<bucket_name> -prefix=tmp/ -quotaPercent=80 -minAge=1h -apply
+
+	Objects written within -minAge, 24 hours by default, always stay. So a bucket
+	that fills within a day can stay over its limit, and a lower -minAge changes
+	that. The age is the time since an object was created or last modified,
 	whichever was later, to the minute. A copy can have the modification time of
-	what it was copied from. A file that is still being written through a mount
-	goes too if the older ones are not enough. The filer hears of its writes
-	every two minutes, so -minAge=5m keeps it.
+	what it was copied from. The filer hears of the writes to a file that is open
+	on a mount every two minutes: with less than -minAge=5m, such a file can go
+	while it is still being written.
 
 	With -keepNewestMB the size is what the objects add up to. A bucket quota
 	goes by what the volumes hold, which can be more: unfinished uploads count
@@ -131,7 +136,7 @@ func ParseBucketTrimOptions(args []string, usage io.Writer) (options BucketTrimO
 	trimCommand.StringVar(&options.Prefix, "prefix", "", "look only at objects whose key starts with this")
 	trimCommand.Int64Var(&options.KeepNewestMB, "keepNewestMB", 0, "how much to keep, in MiB; the objects written longest ago go first")
 	trimCommand.Float64Var(&options.QuotaPercent, "quotaPercent", 0, "instead of -keepNewestMB, keep what lets the whole bucket take this percentage of its quota")
-	trimCommand.DurationVar(&options.MinAge, "minAge", 0, "keep objects written within this time, even if that is more")
+	trimCommand.DurationVar(&options.MinAge, "minAge", 24*time.Hour, "keep objects written within this time, even if that is more")
 	trimCommand.Float64Var(&options.DeletesPerSecond, "deletesPerSecond", 0, "limit the number of deletes per second, 0 for no limit")
 	trimCommand.BoolVar(&options.Apply, "apply", false, "actually delete the objects")
 	if err = trimCommand.Parse(args); err != nil {

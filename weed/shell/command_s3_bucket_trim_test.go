@@ -404,9 +404,15 @@ func TestBucketTrimRefusesBadOptions(t *testing.T) {
 	}
 }
 
-func TestBucketTrimKeepsNoMoreThanItIsTold(t *testing.T) {
-	options, err := ParseBucketTrimOptions(strings.Fields("-name=b -quotaPercent=80"), &bytes.Buffer{})
-	if want := (BucketTrimOptions{Bucket: "b", QuotaPercent: 80}); err != nil || options.Bucket != want.Bucket || options.QuotaPercent != want.QuotaPercent || options.MinAge != 0 || options.Apply {
-		t.Fatalf("got %+v, %v", options, err)
+func TestBucketTrimKeepsADayByDefault(t *testing.T) {
+	for args, want := range map[string]time.Duration{
+		"-name=b -keepNewestMB=1":            24 * time.Hour,
+		"-name=b -quotaPercent=80":           24 * time.Hour,
+		"-name=b -keepNewestMB=1 -minAge=0":  0,
+		"-name=b -quotaPercent=80 -minAge=0": 0,
+	} {
+		if options, err := ParseBucketTrimOptions(strings.Fields(args), &bytes.Buffer{}); err != nil || options.MinAge != want || options.Apply {
+			t.Errorf("%s: got %+v, %v", args, options, err)
+		}
 	}
 }
