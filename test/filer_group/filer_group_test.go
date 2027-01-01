@@ -111,6 +111,14 @@ func TestFilerGroups(t *testing.T) {
 		put(t, c.of(group)[0], "cat.jpg", contentOf(group, "cat.jpg"))
 	}
 
+	// A filer keeps its log in another collection for a while when its own is slow to grow.
+	for _, collection := range []string{"_meta", "east__meta", "west__meta"} {
+		c.askMaster(func(client master_pb.SeaweedClient) error {
+			_, err := client.VolumeGrow(context.Background(), &master_pb.VolumeGrowRequest{Collection: collection, Replication: "000", WritableVolumeCount: 2})
+			return err
+		})
+	}
+
 	t.Run("buckets of the same name", func(t *testing.T) {
 		for _, group := range groups {
 			waitFor(t, c, group, "cat.jpg", contentOf(group, "cat.jpg"))
