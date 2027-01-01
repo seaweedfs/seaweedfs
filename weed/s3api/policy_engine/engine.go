@@ -484,25 +484,11 @@ func ExtractPrincipalVariables(principal string) map[string][]string {
 	return vars
 }
 
-// ExtractConditionValuesFromRequest extracts condition values from HTTP request
+// ExtractConditionValuesFromRequest extracts condition values from HTTP request.
+// Only the caller knows whether it is a listing, so it adds the keys of those.
 func (engine *PolicyEngine) ExtractConditionValuesFromRequest(r *http.Request) map[string][]string {
 	values := RequestConditionValues(r)
 	values["aws:SourceIp"] = []string{engine.extractSourceIP(r)}
-
-	// S3 bucket-level conditions
-	if delimiter := r.URL.Query().Get("delimiter"); delimiter != "" {
-		values["s3:delimiter"] = []string{delimiter}
-	}
-
-	if prefix := r.URL.Query().Get("prefix"); prefix != "" {
-		values["s3:prefix"] = []string{prefix}
-	}
-
-	// Multipart listings use max-uploads, so max-keys cannot constrain them.
-	if maxKeys := r.URL.Query().Get("max-keys"); maxKeys != "" && !r.URL.Query().Has("uploads") {
-		values["s3:max-keys"] = []string{maxKeys}
-	}
-
 	return values
 }
 
