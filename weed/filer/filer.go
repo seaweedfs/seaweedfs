@@ -76,6 +76,9 @@ type Filer struct {
 	// calls DeleteFileIds once no filer can list them any more. False leaves
 	// them to the caller.
 	HoldDeletions func(bucket string, fsync bool, fileIds []string) bool
+	// EndMountsUnder takes the mounts on and below a bucket out of the mount table,
+	// and returns where the bucket itself was mounted.
+	EndMountsUnder func(ctx context.Context, bucket util.FullPath) (*remote_pb.RemoteStorageLocation, error)
 	// PeerContext supplies fresh per-call authentication for filer-owned RPCs.
 	// Set it before bootstrap or peer aggregation starts.
 	PeerContext func(context.Context) context.Context

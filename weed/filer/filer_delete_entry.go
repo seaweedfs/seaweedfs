@@ -96,6 +96,7 @@ func IsEmptyFolderDelete(oldEntry *filer_pb.Entry) bool {
 
 // dropEventMarks takes what is set on events only off an entry to store.
 func dropEventMarks(entry *Entry) {
+	delete(entry.Extended, ExtEndedMountKey)
 	delete(entry.Extended, ExtKeepRemoteObjectKey)
 	delete(entry.Extended, ExtReplacedByRenameKey)
 	delete(entry.Extended, ExtEmptyFolderDeleteKey)
@@ -140,7 +141,11 @@ func deleteEventEntry(ctx context.Context, entry *Entry) *Entry {
 	if !keepsRemoteObject(ctx) {
 		return entry
 	}
-	return MarkedForEvent(entry, ExtKeepRemoteObjectKey)
+	marked := MarkedForEvent(entry, ExtKeepRemoteObjectKey)
+	if ended, ok := ctx.Value(endedMountKey{}).(endedMount); ok && ended.bucket == entry.FullPath {
+		marked.Extended[ExtEndedMountKey] = ended.location
+	}
+	return marked
 }
 
 // MarkedForEvent returns a copy of entry with key set, for an event.
@@ -252,6 +257,13 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	// A preserved collection outlives the bucket, so its chunks are collected
 	// per entry rather than dropped wholesale with it.
 	dropsCollection := isDeleteCollection && collectionName != ""
+	// A rename deletes the old name inside its transaction, and its mount stays.
+	endsMounts := isDeleteCollection && ctx.Value(storeTransactionKey{}) == nil
+	if endsMounts && isRecursive {
+		if ctx, err = f.endBucketMounts(ctx, p); err != nil {
+			return err
+		}
+	}
 	if entry.IsDirectory() {
 		// delete the folder children, not including the folder itself
 		err = f.doBatchDeleteFolderMetaAndData(ctx, entry, isRecursive, ignoreRecursiveError, shouldDeleteChunks && !dropsCollection, isDeleteCollection && (dropsCollection || !shouldDeleteChunks), isFromOtherCluster, signatures, children)
@@ -261,6 +273,12 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 				return err
 			}
 			return fmt.Errorf("delete directory %s: %w", p, err)
+		}
+	}
+	// A bucket that turned out not to be empty has stayed mounted.
+	if endsMounts && !isRecursive {
+		if ctx, err = f.endBucketMounts(ctx, p); err != nil {
+			return err
 		}
 	}
 

@@ -138,7 +138,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			// this directory is imported from "remote.mount.buckets" or "remote.mount"
 			return nil
 		}
-		remoteConf, remoteLocation, err := option.mountNewBucket(entry.Name, createdAtNs)
+		remoteConf, remoteLocation, isNew, err := option.mountNewBucket(entry.Name, createdAtNs)
 		if remoteLocation == nil || err != nil {
 			return err
 		}
@@ -154,6 +154,17 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 		if err := client.CreateBucket(bucketName); err != nil {
 			option.dropOwnMount(string(bucketPath), remoteLocation, nil)
 			return fmt.Errorf("create bucket %s in %s: %w", bucketName, remoteConf.Name, err)
+		}
+		if isNew {
+			// What a deleted bucket left on the remote is not for the next one of the name.
+			empty, err := isRemoteBucketEmpty(client, remoteLocation)
+			if err == nil && !empty {
+				err = fmt.Errorf("it has objects: %w", remote_storage.ErrBucketNameTaken)
+			}
+			if err != nil {
+				option.dropOwnMount(string(bucketPath), remoteLocation, nil)
+				return fmt.Errorf("create bucket %s in %s: %w", bucketName, remoteConf.Name, err)
+			}
 		}
 
 		option.mountTableLock.Lock()
@@ -199,6 +210,42 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			// or the stream has started again.
 			option.dropOwnMount(string(bucketPath), unmounted, remoteStorageMountLocation)
 			return err
+		}
+		return nil
+	}
+
+	// handleUnmountedBucket follows the deletion of a bucket whose mount the filer
+	// has ended. Its remote bucket goes too if nothing is left in it.
+	handleUnmountedBucket := func(name string, mounted *remote_pb.RemoteStorageLocation) error {
+		bucketPath := string(util.FullPath(option.bucketsDir).Child(name))
+		option.mountsLock.Lock()
+		remoteConf, hasConf := option.remoteConfs[mounted.Name]
+		// The table without the mount can come later than the next creation.
+		if proto.Equal(option.mappings.GetMappings()[bucketPath], mounted) {
+			delete(option.mappings.Mappings, bucketPath)
+			option.addOwnMount(bucketPath, &remote_pb.RemoteStorageLocation{})
+		}
+		option.mountsLock.Unlock()
+		if !hasConf || strings.Trim(mounted.Path, "/") != "" {
+			glog.V(0).Infof("%s was deleted, %s stays", bucketPath, remote_storage.FormatLocation(mounted))
+			return nil
+		}
+
+		client, err := remote_storage.GetRemoteStorage(remoteConf)
+		if err != nil {
+			return err
+		}
+		empty, err := isRemoteBucketEmpty(client, mounted)
+		if err != nil {
+			return fmt.Errorf("list remote bucket %s: %w", mounted.Bucket, err)
+		}
+		if !empty {
+			glog.V(0).Infof("%s was deleted, remote bucket %s stays with what is in it", bucketPath, mounted.Bucket)
+			return nil
+		}
+		glog.V(0).Infof("delete remote bucket %s", mounted.Bucket)
+		if err := client.DeleteBucket(mounted.Bucket); err != nil {
+			return fmt.Errorf("delete remote bucket %s: %w", mounted.Bucket, err)
 		}
 		return nil
 	}
@@ -367,6 +414,9 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			return updateLocalEntry(option, message.NewParentPath, message.NewEntry, remoteEntry, client, dest)
 		}
 		if filer_pb.IsDelete(resp) {
+			if mounted := filer.EndedMount(message.OldEntry); mounted != nil && resp.Directory == option.bucketsDir {
+				return handleUnmountedBucket(message.OldEntry.Name, mounted)
+			}
 			if filer.IsMetadataOnlyDelete(message.OldEntry) {
 				glog.V(2).Infof("skipping remote delete of metadata-only delete: %s/%s", resp.Directory, message.OldEntry.Name)
 				return nil
@@ -762,8 +812,8 @@ func releaseGatewayRenamedSource(filerSource filer_pb.FilerClient, option *Remot
 
 // mountNewBucket mounts a bucket that was created locally, before its events
 // are followed, and returns where. A nil location means the bucket is not to be
-// created on a remote storage.
-func (option *RemoteGatewayOptions) mountNewBucket(name string, createdAtNs int64) (*remote_pb.RemoteConf, *remote_pb.RemoteStorageLocation, error) {
+// created on a remote storage. isNew is false when it was mounted already.
+func (option *RemoteGatewayOptions) mountNewBucket(name string, createdAtNs int64) (remoteConf *remote_pb.RemoteConf, remoteLocation *remote_pb.RemoteStorageLocation, isNew bool, err error) {
 	option.mountsLock.Lock()
 	defer option.mountsLock.Unlock()
 
@@ -778,27 +828,27 @@ func (option *RemoteGatewayOptions) mountNewBucket(name string, createdAtNs int6
 		}
 	}
 	if *option.createBucketAt == "" {
-		return nil, nil, nil
+		return nil, nil, false, nil
 	}
 	remoteConf, found := option.remoteConfs[*option.createBucketAt]
 	if !found {
-		return nil, nil, fmt.Errorf("un-configured remote storage %s", *option.createBucketAt)
+		return nil, nil, false, fmt.Errorf("un-configured remote storage %s", *option.createBucketAt)
 	}
 
 	bucketName := strings.ToLower(name)
 	if *option.include != "" {
 		if ok, _ := filepath.Match(*option.include, name); !ok {
-			return nil, nil, nil
+			return nil, nil, false, nil
 		}
 	}
 	if *option.exclude != "" {
 		if ok, _ := filepath.Match(*option.exclude, name); ok {
-			return nil, nil, nil
+			return nil, nil, false, nil
 		}
 	}
 
 	bucketPath := util.FullPath(option.bucketsDir).Child(name)
-	remoteLocation, found := option.mappings.Mappings[string(bucketPath)]
+	remoteLocation, found = option.mappings.Mappings[string(bucketPath)]
 	if !found {
 		if *option.createBucketRandomSuffix {
 			// https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucketnamingrules.html
@@ -820,10 +870,38 @@ func (option *RemoteGatewayOptions) mountNewBucket(name string, createdAtNs int6
 	} else if at := remoteLocation.MountedAtNs; (at == createdAtNs || at == 0) && len(option.ownMounts[string(bucketPath)]) == 0 {
 		// A replay of the creation that made this mount, which is in the table.
 		// The remote may refuse to create its bucket twice.
-		return nil, nil, nil
+		return nil, nil, false, nil
 	}
 
-	return remoteConf, remoteLocation, nil
+	return remoteConf, remoteLocation, !found, nil
+}
+
+// isRemoteBucketEmpty reports whether there is no object in a remote bucket, or no
+// such bucket any more.
+func isRemoteBucketEmpty(client remote_storage.RemoteStorageClient, mounted *remote_pb.RemoteStorageLocation) (bool, error) {
+	errNotEmpty := errors.New("not empty")
+	found := false
+	err := client.ListDirectory(context.Background(), &remote_pb.RemoteStorageLocation{Name: mounted.Name, Bucket: mounted.Bucket, Path: "/"}, func(string, string, bool, *filer_pb.RemoteEntry) error {
+		found = true
+		return errNotEmpty
+	})
+	if found {
+		return false, nil
+	}
+	if err == nil {
+		return true, nil
+	}
+	// The deletion can come twice, and its bucket is gone then.
+	buckets, listErr := client.ListBuckets()
+	if listErr != nil {
+		return false, err
+	}
+	for _, bucket := range buckets {
+		if bucket.Name == mounted.Bucket {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // addOwnMount notes that the gateway is about to write the mount of a bucket to
