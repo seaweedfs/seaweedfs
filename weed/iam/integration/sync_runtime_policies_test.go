@@ -34,13 +34,14 @@ func TestSyncRuntimePoliciesWithFilerPolicyStore(t *testing.T) {
 		Roles:  &RoleStoreConfig{StoreType: "memory"},
 	}, roles.filerAddressProvider))
 
+	static := map[string]*iam_pb.Policy{}
 	sync := func(contents map[string]string) {
 		t.Helper()
 		var policies []*iam_pb.Policy
 		for name, content := range contents {
 			policies = append(policies, &iam_pb.Policy{Name: name, Content: content})
 		}
-		require.NoError(t, m.SyncRuntimePolicies(ctx, policies))
+		require.NoError(t, m.SyncRuntimePolicies(ctx, policies, static))
 	}
 	requireAllowed := func(want bool, step, bucket string, names ...string) {
 		t.Helper()
@@ -64,19 +65,24 @@ func TestSyncRuntimePoliciesWithFilerPolicyStore(t *testing.T) {
 	sync(map[string]string{"stored": deny})
 	requireAllowed(false, "the server has another document than the cache", "docs", "stored")
 
-	// The server can have read a config-file policy or a bucket policy before it was replaced.
+	static["stored"] = &iam_pb.Policy{}
+	sync(map[string]string{"stored": "{"})
+	requireAllowed(false, "config-file policy without a usable document", "docs", "stored")
+	delete(static, "stored")
+
+	// The server can have read a bucket policy before it was replaced.
 	var document policy.PolicyDocument
 	require.NoError(t, json.Unmarshal([]byte(deny), &document))
 	require.NoError(t, m.CreatePolicy(ctx, "", "config", &document))
 	require.NoError(t, m.UpdateBucketPolicy(ctx, "pics", []byte(deny)))
-	sync(map[string]string{"config": allow, "bucket-policy:pics": allow})
-	requireAllowed(false, "config-file policy", "docs", "config")
+	sync(map[string]string{"bucket-policy:pics": allow})
+	requireAllowed(false, "policy only in the store", "docs", "config")
 	requireAllowed(false, "bucket policy", "pics", "stored")
 
 	requireAllowed(true, "stored policy again", "docs", "stored")
 	filer.lookupErr = status.Error(codes.Internal, "store error")
 	sync(map[string]string{"inline": allow})
-	requireAllowed(false, "config-file policy while the filer cannot be read", "docs", "config", "inline")
+	requireAllowed(false, "policy only in the store while the filer cannot be read", "docs", "config", "inline")
 	filer.lookupErr = nil
 	filer.entries["stored.json"] = &filer_pb.Entry{Name: "stored.json", Content: []byte(allow[:20])}
 	sync(nil)

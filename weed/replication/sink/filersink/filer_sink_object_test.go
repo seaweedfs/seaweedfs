@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 )
 
 // onePathFiler holds one entry, and refuses what a filer refuses.
@@ -160,6 +161,14 @@ func TestCreateEntryLatestOnFolder(t *testing.T) {
 	require.Equal(t, "data", string(f.entry.Content))
 	require.EqualValues(t, 7, f.entry.Attributes.Uid)
 	require.False(t, version.IsDirectory)
+
+	linked := proto.Clone(version).(*filer_pb.Entry)
+	linked.HardLinkId, linked.HardLinkCounter = []byte("0123456789abcdef\x01"), 2
+	f = &onePathFiler{entry: &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}, hasKeys: true}
+	require.NoError(t, sinkOn(t, f).CreateEntryLatest("/buckets/b/k", linked, nil))
+	require.Equal(t, "data", string(f.entry.Content))
+	require.Empty(t, f.entry.HardLinkId)
+	require.Zero(t, f.entry.HardLinkCounter)
 
 	f = &onePathFiler{entry: folderObject()}
 	require.NoError(t, sinkOn(t, f).CreateEntryLatest("/buckets/b/k", version, nil))

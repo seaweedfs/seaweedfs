@@ -580,6 +580,7 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 		copyEntryToTarget(entry, srcEntry)
 		entry.Chunks = entryChunks
 		entry.RemoteEntry = nil // describes the remote object of the source's key
+		entry.HardLinkId, entry.HardLinkCounter = nil, 0
 	}); err != nil {
 		glog.Errorf("RenameObject %s: write %s: %v", bucket, dstObject, err)
 		// Any other failure can follow a stored destination, which holds the copies.

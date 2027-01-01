@@ -268,6 +268,9 @@ func (fs *FilerServer) lookupFileId(ctx context.Context, fileId string) (targetU
 }
 
 func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (resp *filer_pb.CreateEntryResponse, err error) {
+	if req.Entry == nil {
+		return nil, status.Error(codes.InvalidArgument, "an entry is required")
+	}
 
 	glog.V(4).InfofCtx(ctx, "CreateEntry %v/%v", req.Directory, req.Entry.Name)
 	if len(req.Entry.HardLinkId) > 0 {
@@ -1520,7 +1523,7 @@ func (fs *FilerServer) latestVersionedConditionEntry(ctx context.Context, versio
 	if versionsEntry == nil {
 		return nil, versionsDir, filer_pb.ErrNotFound
 	}
-	latestName := string(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey])
+	latestName := s3_constants.LatestVersionFileName(versionsEntry.Extended)
 	if latestName == "" {
 		if string(versionsEntry.Extended[s3_constants.ExtNullVersionIsLatestKey]) == "true" {
 			return nil, versionsDir, filer_pb.ErrNotFound
@@ -1922,7 +1925,7 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 		newName = chosen.Name()
 	}
 	var stampErr error
-	if rc.DemoteKey != "" && priorName != "" && priorName != newName && (priorName != rc.ExcludeName || retainMarker) {
+	if rc.DemoteKey != "" && s3_constants.IsValidPathSegment(priorName) && priorName != newName && (priorName != rc.ExcludeName || retainMarker) {
 		stampRetry, stampErr = fs.setDemoteStamp(ctx, pointerPath, rc, priorName, rc.DemoteValue, newName, fromOtherCluster, signatures)
 	}
 
@@ -2060,8 +2063,11 @@ func (fs *FilerServer) patchDemoteStamp(ctx context.Context, path util.FullPath,
 }
 
 func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	if req.Entry == nil {
+		return nil, status.Error(codes.InvalidArgument, "an entry is required")
+	}
 
-	glog.V(4).InfofCtx(ctx, "UpdateEntry %s/%s", req.GetDirectory(), req.GetEntry().GetName())
+	glog.V(4).InfofCtx(ctx, "UpdateEntry %s/%s", req.Directory, req.Entry.Name)
 	if len(req.Entry.HardLinkId) > 0 {
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s/%s with HardLinkId %x counter=%d", req.Directory, req.Entry.Name, req.Entry.HardLinkId, req.Entry.HardLinkCounter)
 	}

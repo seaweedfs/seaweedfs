@@ -92,3 +92,12 @@ const (
 	VersioningEnabled   = "Enabled"
 	VersioningSuspended = "Suspended"
 )
+
+// LatestVersionFileName returns the name of the file that the latest pointer of a
+// .versions folder points to, or "" when it has none that can be a file of that folder.
+func LatestVersionFileName(extended map[string][]byte) string {
+	if name := string(extended[ExtLatestVersionFileNameKey]); IsValidPathSegment(name) {
+		return name
+	}
+	return ""
+}

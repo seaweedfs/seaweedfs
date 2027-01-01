@@ -472,6 +472,16 @@ func extendedAttr(entry *filer_pb.Entry, key string) ([]byte, error) {
 	return data, nil
 }
 
+// bucketMetadataAttr returns the metadata xattr of a table bucket's entry. A
+// plain bucket has none and reads as a missing entry.
+func bucketMetadataAttr(entry *filer_pb.Entry) ([]byte, error) {
+	data, err := extendedAttr(entry, ExtendedKeyMetadata)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", filer_pb.ErrNotFound, err)
+	}
+	return data, nil
+}
+
 // readNamespaceMetadataAttr returns the namespace-metadata xattr at
 // namespacePath. A directory without it is not a namespace — a delete that kept
 // the data under it leaves one — so its absence reads as a missing entry. So
@@ -1196,6 +1206,20 @@ func warehouseDir(warehouseLocation string) string {
 // root returns the directory the record at recordPath keeps its files under.
 func (m *tableMetadataInternal) root(bucketName, recordPath string) string {
 	return CatalogRecordRoot(bucketName, recordPath, m.MetadataLocation, m.WarehouseLocation)
+}
+
+// requireLocation returns a conflict unless the record at the given name keeps
+// its files at location, an s3:// directory. A rename or a commit never moves
+// them, so the location tells records apart that held one name in turn.
+func (m *tableMetadataInternal) requireLocation(location, bucketName, namespaceName, name string) error {
+	own := TableLocation(GetTableResponse{MetadataLocation: m.MetadataLocation, WarehouseLocation: m.WarehouseLocation}, bucketName, []string{namespaceName}, name)
+	location = strings.TrimRight(location, "/")
+	// a Lance reader takes the stored location as it is, also from a record
+	// without a format
+	if location == strings.TrimRight(own, "/") || (location != "" && location == strings.TrimRight(m.MetadataLocation, "/")) {
+		return nil
+	}
+	return &S3TablesError{Type: ErrCodeConflict, Message: fmt.Sprintf("%s was replaced by another table or view, retry the request", name)}
 }
 
 // CatalogRecordRoots maps every table and view record of the bucket, in any

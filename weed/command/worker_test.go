@@ -24,6 +24,7 @@ func TestWorkerDefaultJobTypes(t *testing.T) {
 		"iceberg_maintenance",
 		"meta_log_purge",
 		"mq_topic_table",
+		"s3_bucket_trim",
 		"s3_lifecycle",
 		"s3tables_row_ingest",
 		"vacuum",

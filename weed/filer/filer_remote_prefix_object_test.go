@@ -163,7 +163,7 @@ func TestPrefixObjectTakenOffItsFolderIsDeletedOnTheRemote(t *testing.T) {
 			require.NotContains(t, remote.objects, "/d/key")
 			require.Contains(t, remote.objects, "/d/key/unread")
 			folder := store.getEntry(string(prefixObjectPath))
-			require.False(t, folder.IsDirectoryKeyObject())
+			require.False(t, folder.ToProtoEntry().IsDirectoryKeyObject())
 			require.Nil(t, folder.Remote)
 
 			// an upload that was under way lands, and the folder goes as an empty one

@@ -28,12 +28,17 @@ type sbJudge struct {
 
 // sbCoverage looks for later writes first and at HEAD second: a write between
 // the two looks runs beside the question, and either answer is right for it.
+// While a checkpoint runs the answer is no: it takes the marks of a write
+// before it names the chunk in inflight. An eviction waits for it instead.
 func sbCoverage(l *chunkLayerImpl, c uint64) bool {
 	later := l.captureCandidates()[c]
 	l.stMu.Lock()
 	defer l.stMu.Unlock()
+	l.capMu.mu.Lock()
+	running := l.capMu.held
+	l.capMu.mu.Unlock()
 	_, named := l.headRef(c)
-	return !later && !named && l.head.Gen != 0 && !l.allDirty && l.hdr.Base == chunkBaseNone &&
+	return !running && !later && !named && l.head.Gen != 0 && !l.allDirty && l.hdr.Base == chunkBaseNone &&
 		!l.dirty[c] && !l.inflight[c] && l.pending == nil && !l.closed && !l.fenced && l.detached == nil
 }
 

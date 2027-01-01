@@ -74,24 +74,27 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 	// commit retries the updates already reference the repaired files. Repair
 	// is best effort end to end: the originals parsed already, so a repair
 	// that fails to re-parse is discarded rather than failing the commit.
+	// It writes files, so it waits until the updates are known to apply, and
+	// reports whether they changed.
 	manifestsRepaired := false
-	repairManifests := func(location string) {
+	repairManifests := func(location string) bool {
 		if manifestsRepaired {
-			return
+			return false
 		}
 		manifestsRepaired = true
 		repaired, changed := s.repairAddSnapshotManifests(r.Context(), location, raw.Updates)
 		if !changed {
-			return
+			return false
 		}
 		repairedUpdates, repairedStatistics, err := parseCommitUpdates(repaired)
 		if err != nil {
 			glog.Warningf("Iceberg: repaired updates failed to parse, keeping originals: %v", err)
-			return
+			return false
 		}
 		raw.Updates = repaired
 		req.Updates = repairedUpdates
 		statisticsUpdates = repairedStatistics
+		return true
 	}
 
 	maxCommitAttempts := 3
@@ -228,6 +231,10 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 
+				if _, reqErr := buildCommitMetadata(baseMetadata, baseMetadataLocation, req.Updates); reqErr != nil {
+					writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+					return
+				}
 				repairManifests(location)
 
 				result, reqErr := s.finalizeCreateOnCommit(s3tables.WithNamespaceCreatedAt(r.Context(), namespaceCreatedAt), createOnCommitInput{
@@ -256,7 +263,8 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			writeManagerError(w, err)
 			return
 		}
-		if reqErr := s.authorizeCommit(r.Context(), bucketARN, namespace, tableName, identityName); reqErr != nil {
+		location := s3tables.TableLocation(getResp, bucketName, namespace, tableName)
+		if reqErr := s.authorizeCommit(r.Context(), bucketARN, namespace, tableName, location, identityName); reqErr != nil {
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
@@ -265,7 +273,6 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		location := s3tables.TableLocation(getResp, bucketName, namespace, tableName)
 		locBucket, locPath, locErr := parseS3Location(location)
 		if locErr != nil {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Invalid table location: "+locErr.Error())
@@ -327,26 +334,14 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		repairManifests(location)
-
-		builder, err := table.MetadataBuilderFromBase(currentMetadata, getResp.MetadataLocation)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to create metadata builder: "+err.Error())
-			return
+		newMetadata, reqErr := buildCommitMetadata(currentMetadata, getResp.MetadataLocation, req.Updates)
+		if reqErr == nil {
+			reqErr = keepsLocation(currentMetadata, newMetadata)
 		}
-		for _, update := range req.Updates {
-			if err := update.Apply(builder); err != nil {
-				writeError(w, http.StatusBadRequest, "BadRequestException", "Failed to apply update: "+err.Error())
-				return
-			}
+		if reqErr == nil && repairManifests(location) {
+			newMetadata, reqErr = buildCommitMetadata(currentMetadata, getResp.MetadataLocation, req.Updates)
 		}
-
-		newMetadata, err := builder.Build()
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "BadRequestException", "Failed to build new metadata: "+err.Error())
-			return
-		}
-		if reqErr := keepsLocation(currentMetadata, newMetadata); reqErr != nil {
+		if reqErr != nil {
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
