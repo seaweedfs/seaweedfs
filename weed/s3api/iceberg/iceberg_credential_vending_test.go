@@ -103,11 +103,11 @@ func TestBuildFileIOConfigVendingReadOnlyUnlessCanWrite(t *testing.T) {
 	if !vendor.gotReadOnly {
 		t.Error("vendCredentials() passed readOnly=false for a nil canWrite, want readOnly=true")
 	}
-	s.buildFileIOConfig(r, "s3://warehouse/ns/t", func() bool { return false })
+	s.buildFileIOConfig(r, "s3://warehouse/ns/t", func() (bool, bool) { return true, false })
 	if !vendor.gotReadOnly {
 		t.Error("vendCredentials() passed readOnly=false for canWrite=false, want readOnly=true")
 	}
-	s.buildFileIOConfig(r, "s3://warehouse/ns/t", func() bool { return true })
+	s.buildFileIOConfig(r, "s3://warehouse/ns/t", func() (bool, bool) { return true, true })
 	if vendor.gotReadOnly {
 		t.Error("vendCredentials() passed readOnly=true for canWrite=true, want readOnly=false")
 	}

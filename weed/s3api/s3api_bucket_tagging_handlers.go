@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"bytes"
 	"encoding/xml"
 	"io"
 	"net/http"
@@ -9,6 +10,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
+
+// maxCreateBucketConfigurationSize is enough for 50 tags of the longest keys
+// and values, in any script.
+const maxCreateBucketConfigurationSize = 256 << 10
 
 // GetBucketTaggingHandler Returns the tag set associated with the bucket
 // https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketTagging.html
@@ -67,18 +72,9 @@ func (s3a *S3ApiServer) PutBucketTaggingHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	tags := tagging.ToTags()
-	// A key may appear only once in a tag set; the map keeps one of them.
-	if len(tags) != len(tagging.TagSet.Tag) {
-		glog.Errorf("PutBucketTagging duplicate tag keys %s", r.URL)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidTag)
-		return
-	}
-
-	err = ValidateBucketTags(tags)
-	if err != nil {
-		glog.Errorf("PutBucketTagging ValidateTags error %s: %v", r.URL, err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidTag)
+	tags, errCode := bucketTagsOf(tagging.TagSet)
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
 
@@ -94,6 +90,44 @@ func (s3a *S3ApiServer) PutBucketTaggingHandler(w http.ResponseWriter, r *http.R
 	}
 
 	writeSuccessResponseEmpty(w, r)
+}
+
+// bucketTagsOf returns the tags that a request gives to a bucket.
+func bucketTagsOf(tagSet TagSet) (map[string]string, s3err.ErrorCode) {
+	tags := (&Tagging{TagSet: tagSet}).ToTags()
+	// A key may appear only once in a tag set; the map keeps one of them.
+	if len(tags) != len(tagSet.Tag) {
+		glog.Errorf("bucket tags: a key is there twice")
+		return nil, s3err.ErrInvalidTag
+	}
+	if err := ValidateBucketTags(tags); err != nil {
+		glog.Errorf("bucket tags: %v", err)
+		return nil, s3err.ErrInvalidTag
+	}
+	return tags, s3err.ErrNone
+}
+
+// newBucketTags returns the tags in the body of a CreateBucket request. What
+// else the body can hold, such as a LocationConstraint, has no effect here.
+func newBucketTags(r *http.Request) (map[string]string, s3err.ErrorCode) {
+	body, err := readRequestBody(r, maxCreateBucketConfigurationSize)
+	if err != nil {
+		glog.Errorf("CreateBucket read input %s: %v", r.URL, err)
+		return nil, requestBodyErrorCode(err, s3err.ErrInternalError)
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil, s3err.ErrNone
+	}
+	var config struct {
+		XMLName xml.Name `xml:"CreateBucketConfiguration"`
+		Tags    TagSet   `xml:"Tags"`
+	}
+	dec := xml.NewDecoder(bytes.NewReader(body))
+	if err := dec.Decode(&config); err != nil || !xmlEndsCleanly(dec) {
+		glog.Errorf("CreateBucket Unmarshal %s: %v", r.URL, err)
+		return nil, s3err.ErrMalformedXML
+	}
+	return bucketTagsOf(config.Tags)
 }
 
 // DeleteBucketTaggingHandler Delete bucket tagging

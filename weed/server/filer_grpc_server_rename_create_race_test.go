@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,7 +35,6 @@ func (c *racingCall) start(t *testing.T, call func() error) {
 		defer close(c.done)
 		c.err = call()
 	}()
-	buf := make([]byte, 4<<20)
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 		select {
 		case <-c.done:
@@ -44,7 +42,7 @@ func (c *racingCall) start(t *testing.T, call func() error) {
 			return
 		default:
 		}
-		for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		for _, g := range strings.Split(string(goroutineStacks()), "\n\n") {
 			header, _, _ := strings.Cut(g, "\n")
 			if strings.Contains(header, "[sync.Cond.Wait") && strings.Contains(g, "filer.LockEntryPaths(") {
 				return

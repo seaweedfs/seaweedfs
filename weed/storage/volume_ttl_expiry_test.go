@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"math"
 	"os"
 	"testing"
 	"time"
@@ -316,9 +317,9 @@ func TestVolumeTtlClockCarriedAcrossVacuumCommit(t *testing.T) {
 	}
 }
 
-// TestVolumeTtlClockAtCommitUsesAppendTime covers a write whose client
-// supplied modified time does not match when it was appended: the commit
-// keeps the server-side append watermark the recovery scan would recompute.
+// TestVolumeTtlClockAtCommitUsesAppendTime covers a clock that has drifted
+// from when the last write was appended: the commit keeps the server-side
+// append watermark the recovery scan would recompute.
 func TestVolumeTtlClockAtCommitUsesAppendTime(t *testing.T) {
 	dir := t.TempDir()
 	ttl, err := needle.ReadTTL("5m")
@@ -332,15 +333,10 @@ func TestVolumeTtlClockAtCommitUsesAppendTime(t *testing.T) {
 	}
 	defer v.Close()
 
-	future := uint64(time.Now().Add(24 * time.Hour).Unix())
-	n := newRandomNeedle(1)
-	n.LastModified = future
-	if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
 		t.Fatalf("write needle: %v", err)
 	}
-	if v.lastModifiedTsSeconds < future {
-		t.Fatalf("clock %d did not follow the needle's modified time %d", v.lastModifiedTsSeconds, future)
-	}
+	v.lastModifiedTsSeconds = uint64(time.Now().Add(24 * time.Hour).Unix())
 	appendWatermarkSec := v.lastWriteAppendAtNs / uint64(time.Second)
 
 	if err := v.CompactByIndex(nil); err != nil {
@@ -352,6 +348,77 @@ func TestVolumeTtlClockAtCommitUsesAppendTime(t *testing.T) {
 
 	if got := v.lastModifiedTsSeconds; got != appendWatermarkSec {
 		t.Errorf("TTL clock after commit is %d, want the append watermark %d", got, appendWatermarkSec)
+	}
+}
+
+// The expiry of a volume counts from when its last needle was appended, not
+// from the modified time that came with the upload.
+func TestVolumeTtlClockIgnoresClientModifiedTime(t *testing.T) {
+	ttl, err := needle.ReadTTL("1y")
+	if err != nil {
+		t.Fatalf("read ttl: %v", err)
+	}
+	future := uint64(time.Now().Add(24 * time.Hour).Unix())
+
+	for _, fsync := range []bool{false, true} {
+		for _, lastModified := range []uint64{1, future, 1 << 63, math.MaxUint64} {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, ttl, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			t.Cleanup(v.Close)
+
+			n := newRandomNeedle(1)
+			n.LastModified = lastModified
+			if _, _, _, err := v.writeNeedle2(n, true, fsync, false); err != nil {
+				t.Fatalf("write needle: %v", err)
+			}
+			if got, want := v.ExpireAtSec(), n.AppendAtNs/uint64(time.Second)+ttl.ToSeconds(); got != want {
+				t.Errorf("ts %d fsync %v: expires at %d, want %d counted from the append", lastModified, fsync, got, want)
+			}
+			if v.expired(super_block.SuperBlockSize+1, 1024*1024) || v.expiredLongEnough(MAX_TTL_VOLUME_REMOVAL_DELAY) {
+				t.Errorf("ts %d fsync %v: a volume written just now must not be expired", lastModified, fsync)
+			}
+		}
+	}
+}
+
+// volume.merge fills a new volume with copied needles only.
+func TestVolumeTtlClockFollowsCopiedNeedles(t *testing.T) {
+	ttl, err := needle.ReadTTL("5m")
+	if err != nil {
+		t.Fatalf("read ttl: %v", err)
+	}
+	newVolume := func() *Volume {
+		dir := t.TempDir()
+		v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, ttl, 0, needle.GetCurrentVersion(), 0, 0)
+		if err != nil {
+			t.Fatalf("volume creation: %v", err)
+		}
+		t.Cleanup(v.Close)
+		return v
+	}
+	source, target := newVolume(), newVolume()
+	if _, _, _, err := source.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+		t.Fatalf("write needle: %v", err)
+	}
+	nv, ok := source.nm.Get(1)
+	if !ok {
+		t.Fatal("needle is not indexed")
+	}
+	blob, err := source.ReadNeedleBlob(nv.Offset.ToActualOffset(), nv.Size)
+	if err != nil {
+		t.Fatalf("read blob: %v", err)
+	}
+	if err := target.WriteNeedleBlob(1, blob, nv.Size); err != nil {
+		t.Fatalf("write blob: %v", err)
+	}
+	if got, want := target.ExpireAtSec(), target.lastWriteAppendAtNs/uint64(time.Second)+ttl.ToSeconds(); got != want {
+		t.Errorf("expires at %d, want %d counted from the append", got, want)
+	}
+	if target.expired(super_block.SuperBlockSize+1, 1024*1024) || target.expiredLongEnough(MAX_TTL_VOLUME_REMOVAL_DELAY) {
+		t.Error("a volume written just now must not be expired")
 	}
 }
 

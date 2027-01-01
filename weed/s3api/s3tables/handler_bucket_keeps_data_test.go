@@ -450,6 +450,27 @@ func TestDeleteTableBucketKeepsAFileUploadedAfterTheWalk(t *testing.T) {
 	}
 }
 
+// A hidden file becomes a directory once a key is written under its path, which
+// can happen after the scan saw it as a file. Removing the hidden file must not
+// take the key with it.
+func TestDeleteTableBucketKeepsAFileUploadedUnderAHiddenFile(t *testing.T) {
+	fs, m := startEmptyBucket(t)
+	bucketPath := GetTableBucketPath(renameTestBucket)
+	hiddenPath := path.Join(bucketPath, ".DS_Store")
+	fs.PutFile(bucketPath, ".DS_Store", time.Now())
+	client := &beforeDeleteClient{SeaweedFilerClient: fs.Client, target: hiddenPath}
+	client.before = func() {
+		markPrefixObject(fs, bucketPath, ".DS_Store")
+		fs.PutFile(hiddenPath, keptDataFile, time.Now())
+	}
+
+	status, resp := runHandler(t, m, client, "DeleteTableBucket", deleteTableBucketRequest(t))
+
+	assert.Equal(t, http.StatusConflict, status, "%+v", resp)
+	assert.NotNil(t, fs.Get(hiddenPath, keptDataFile), "the uploaded file must survive")
+	assert.NotNil(t, fs.Get(TablesPath, renameTestBucket), "the bucket must survive")
+}
+
 // A second delete can replace the first one's claim and lift it, and a create
 // then takes a leftover directory back as a namespace after the first delete
 // scanned it bare, and an empty table is created in it. Neither holds a file,

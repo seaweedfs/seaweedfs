@@ -245,7 +245,7 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 			if errCode = s3a.checkDirectoryMarkerWrite(r, bucket, object, parentDir, name, true); errCode != s3err.ErrNone {
 				return errCode
 			}
-			if err := s3a.enforceObjectLockOnEntry(current, bucket, object, "", s3a.evaluateGovernanceBypassRequest(r, bucket, object)); err != nil {
+			if err := s3a.enforceObjectLockOnEntry(r, current, bucket, object, "", s3a.evaluateGovernanceBypassRequest(r, bucket, object)); err != nil {
 				glog.V(2).Infof("CopyObjectHandler: directory marker %s/%s is locked: %v", bucket, object, err)
 				return s3err.ErrAccessDenied
 			}

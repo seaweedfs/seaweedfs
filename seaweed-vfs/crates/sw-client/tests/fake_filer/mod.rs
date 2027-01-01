@@ -10,8 +10,9 @@ use std::task::{Context, Poll};
 
 use sw_client::filer_pb::write_condition::Kind;
 use sw_client::filer_pb::{
-    Entry, FileChunk, FuseAttributes, LookupDirectoryEntryRequest, LookupDirectoryEntryResponse,
-    UpdateEntryRequest, UpdateEntryResponse,
+    AtomicRenameEntryRequest, AtomicRenameEntryResponse, Entry, FileChunk, FuseAttributes,
+    LookupDirectoryEntryRequest, LookupDirectoryEntryResponse, UpdateEntryRequest,
+    UpdateEntryResponse,
 };
 use sw_client::FilerClient;
 use tokio::sync::oneshot;
@@ -34,6 +35,8 @@ struct Stored {
     stale: Vec<Entry>,
     /// Told when the next lookup has read the entry, and what lets it answer.
     held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    /// As `held`, for the next rename.
+    held_rename: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     updates: usize,
     /// How many of the next updates are stored without an answer.
     unanswered: usize,
@@ -110,6 +113,16 @@ impl FakeFiler {
         let (answer, may_answer) = oneshot::channel();
         self.0.lock().unwrap().held = Some((read, may_answer));
         (has_read, answer)
+    }
+
+    /// The next rename completes the receiver, and answers once the sender is used. The
+    /// test changes the entries.
+    #[allow(dead_code)]
+    pub fn hold_next_rename(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (asked, is_asked) = oneshot::channel();
+        let (answer, may_answer) = oneshot::channel();
+        self.0.lock().unwrap().held_rename = Some((asked, may_answer));
+        (is_asked, answer)
     }
 
     fn lookup(
@@ -227,6 +240,22 @@ impl UnaryService<LookupDirectoryEntryRequest> for Lookup {
     }
 }
 
+struct Rename(FakeFiler);
+impl UnaryService<AtomicRenameEntryRequest> for Rename {
+    type Response = AtomicRenameEntryResponse;
+    type Future = Pin<Box<dyn Future<Output = Result<Response<Self::Response>, Status>> + Send>>;
+    fn call(&mut self, _: Request<AtomicRenameEntryRequest>) -> Self::Future {
+        let held = self.0 .0.lock().unwrap().held_rename.take();
+        Box::pin(async move {
+            if let Some((asked, may_answer)) = held {
+                let _ = asked.send(());
+                let _ = may_answer.await;
+            }
+            Ok(Response::new(AtomicRenameEntryResponse::default()))
+        })
+    }
+}
+
 struct Update(FakeFiler);
 impl UnaryService<UpdateEntryRequest> for Update {
     type Response = UpdateEntryResponse;
@@ -256,6 +285,10 @@ impl Service<http::Request<BoxBody>> for FakeFiler {
                 Some("LookupDirectoryEntry") => {
                     let mut grpc = Grpc::new(ProstCodec::default());
                     grpc.unary(Lookup(filer), req).await
+                }
+                Some("AtomicRenameEntry") => {
+                    let mut grpc = Grpc::new(ProstCodec::default());
+                    grpc.unary(Rename(filer), req).await
                 }
                 Some("UpdateEntry") => {
                     let mut grpc = Grpc::new(ProstCodec::default());

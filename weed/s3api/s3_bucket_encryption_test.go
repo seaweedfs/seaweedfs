@@ -81,6 +81,16 @@ func TestBucketPolicyOpsOnVanishedUpdateEntry(t *testing.T) {
 		}
 	})
 
+	t.Run("put encryption", func(t *testing.T) {
+		s3a := newPutTestServer(t, startFakeFiler(t, newFiler()))
+		r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/"+bucket, strings.NewReader(testEncryptionBody)), map[string]string{"bucket": bucket})
+		rec := httptest.NewRecorder()
+		s3a.PutBucketEncryptionHandler(rec, r)
+		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "NoSuchBucket") {
+			t.Fatalf("status=%d body=%s, want 404 NoSuchBucket", rec.Code, rec.Body.String())
+		}
+	})
+
 	t.Run("delete", func(t *testing.T) {
 		s3a := newPutTestServer(t, startFakeFiler(t, newFiler()))
 		r := mux.SetURLVars(httptest.NewRequest(http.MethodDelete, "/"+bucket, nil), map[string]string{"bucket": bucket})
@@ -115,23 +125,6 @@ func TestBucketConfigWritesOnVanishedPatch(t *testing.T) {
 		}
 		return f
 	}
-
-	t.Run("put bucket encryption", func(t *testing.T) {
-		var sawCondition bool
-		s3a := newPutTestServer(t, startFakeFiler(t, newFiler(&sawCondition)))
-		body := `<ServerSideEncryptionConfiguration>` +
-			`<Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm>` +
-			`</ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>`
-		r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/"+bucket, strings.NewReader(body)), map[string]string{"bucket": bucket})
-		rec := httptest.NewRecorder()
-		s3a.PutBucketEncryptionHandler(rec, r)
-		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "NoSuchBucket") {
-			t.Fatalf("status=%d body=%s, want 404 NoSuchBucket", rec.Code, rec.Body.String())
-		}
-		if !sawCondition {
-			t.Fatal("bucket patch missing the existence condition")
-		}
-	})
 
 	t.Run("update bucket config", func(t *testing.T) {
 		var sawCondition bool

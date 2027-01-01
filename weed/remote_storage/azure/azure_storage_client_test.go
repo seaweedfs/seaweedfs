@@ -700,3 +700,14 @@ func TestAzureDeletesABlobStampedByAListing(t *testing.T) {
 		})
 	}
 }
+
+func TestAzureStoresKey(t *testing.T) {
+	conf := &remote_pb.RemoteConf{Name: "test", AzureAccountName: "testaccount", AzureAccountKey: "dGVzdGtleQ=="}
+	rs, err := MakeWithHTTPClient(conf, &http.Client{Transport: &oneBlobContainer{etag: "0x8CBFF45D8A29A19"}})
+	require.NoError(t, err)
+	for path, want := range map[string]bool{"/dir/blob": true, `/dir\blob`: false} {
+		stored, err := rs.(remote_storage.RemoteStorageKeyChecker).StoresKey(&remote_pb.RemoteStorageLocation{Name: "test", Bucket: "container", Path: path})
+		require.NoError(t, err)
+		require.Equal(t, want, stored, path)
+	}
+}

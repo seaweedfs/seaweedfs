@@ -217,6 +217,49 @@ func intactSource(vid needle.VolumeId, source wdclient.Location, views []replica
 	return wdclient.Location{}, fmt.Errorf("volume %d: every replica has needles that are damaged and that another one has intact; refusing to use one of them, run volume.scrub -volumeId %d -repair first", vid, vid)
 }
 
+// RequireIntactSource fails if a needle is damaged on source that one of the other
+// replicas has intact. The caller is about to delete those, and keeps copies of source.
+func RequireIntactSource(ctx context.Context, grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, source wdclient.Location, others []wdclient.Location, writer io.Writer) error {
+	read := func(loc wdclient.Location) (index []byte, damaged map[types.NeedleId]bool, err error) {
+		if index, err = copyReplicaIndex(ctx, grpcDialOption, vid, collection, loc.ServerAddress()); err != nil {
+			return nil, nil, fmt.Errorf("read .idx from %s: %w", loc.Url, err)
+		}
+		if damaged, err = damagedNeedles(ctx, grpcDialOption, vid, replicaLiveIdx{loc: loc, rows: len(index) / types.NeedleMapEntrySize}); err != nil {
+			return nil, nil, fmt.Errorf("read the needles on %s: %w", loc.Url, err)
+		}
+		return index, damaged, nil
+	}
+	_, damaged, err := read(source)
+	if err != nil || len(damaged) == 0 {
+		return err
+	}
+	for _, loc := range others {
+		index, damagedThere, err := read(loc)
+		if err != nil {
+			return err
+		}
+		db := needle_map.NewMemDb()
+		if err = db.LoadFilterFromReaderAt(bytes.NewReader(index), true, false); err != nil {
+			db.Close()
+			return fmt.Errorf("load .idx from %s: %w", loc.Url, err)
+		}
+		intact := 0
+		for id := range damaged {
+			if nv, found := db.Get(id); found && !nv.Size.IsDeleted() && !damagedThere[id] {
+				intact++
+			}
+		}
+		db.Close()
+		if intact > 0 {
+			return fmt.Errorf("%d needle(s) are damaged on %s that %s has intact, run volume.scrub -volumeId %d -repair first", intact, source.Url, loc.Url, vid)
+		}
+	}
+	if writer != nil {
+		fmt.Fprintf(writer, "volume %d: %d needle(s) are damaged on every replica\n", vid, len(damaged))
+	}
+	return nil
+}
+
 // damagedNeedles returns the live needles of a replica whose data on the disk is damaged.
 // The volume server reads the whole volume for it. One of an earlier version names none.
 func damagedNeedles(ctx context.Context, grpcDialOption grpc.DialOption, vid needle.VolumeId, view replicaLiveIdx) (damaged map[types.NeedleId]bool, err error) {

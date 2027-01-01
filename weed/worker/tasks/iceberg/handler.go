@@ -36,7 +36,7 @@ type Handler struct {
 	grpcDialOption grpc.DialOption
 
 	// sightings are when this worker first loaded each snapshot of the
-	// topic tables it copies to, by table UUID
+	// topic tables it copies to, by table path and UUID
 	sightingsMu sync.Mutex
 	sightings   map[string]tableSightings
 }

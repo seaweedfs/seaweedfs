@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
@@ -43,6 +44,7 @@ func TestPartsAreJudgedByTheHeadersOfTheirUpload(t *testing.T) {
 		{"storage class", `"StringNotEquals":{"s3:x-amz-storage-class":"STANDARD_IA"}`, map[string]string{s3_constants.AmzStorageClass: "STANDARD_IA"}, ""},
 		{"tag", `"StringNotEquals":{"s3:RequestObjectTag/team":"a+b = c"}`, map[string]string{s3_constants.AmzObjectTagging: "team=a%2Bb+%3D+c"}, ""},
 		{"tag keys", `"Null":{"s3:RequestObjectTagKeys":"true"}`, map[string]string{s3_constants.AmzObjectTagging: "team=a"}, ""},
+		{"metadata", `"StringNotEquals":{"s3:x-amz-meta-team":"a"}`, map[string]string{s3_constants.AmzUserMetaPrefix + "Team": "a"}, ""},
 	} {
 		for _, policyOf := range []string{"bucket", "user"} {
 			for _, versioning := range []string{"", s3_constants.VersioningEnabled} {
@@ -151,5 +153,22 @@ func TestConditionsOfAnUploadWithARetention(t *testing.T) {
 		assert.Equal(t, []string{"GOVERNANCE"}, conditions["s3:object-lock-mode"], name)
 		assert.Equal(t, []string{retainUntil}, conditions["s3:object-lock-retain-until-date"], name)
 		assert.Equal(t, []string{"30"}, conditions["s3:object-lock-remaining-retention-days"], name)
+	}
+}
+
+// The entry of an upload has the values of a repeated metadata header as one.
+func TestConditionsOfAnUploadWithRepeatedMetadata(t *testing.T) {
+	r := objectRequest(http.MethodPost, "k", "uploads", "")
+	r.Header[s3_constants.AmzUserMetaPrefix+"Team"] = []string{"a", "b"}
+	r.Header.Set(s3_constants.AmzUserMetaPrefix+"Site", "x")
+	extended, errCode := ParseS3Metadata(r, nil, false)
+	require.Equal(t, s3err.ErrNone, errCode)
+	if headers := encodeUploadHeaders(r.Header); headers != "" {
+		extended[s3_constants.SeaweedFSUploadHeaders] = []byte(headers)
+	}
+	creation, conditions := policy_engine.RequestConditionValues(r), uploadEntryConditions(&filer_pb.Entry{Extended: extended}, "")
+	for _, key := range []string{"s3:x-amz-meta-team", "s3:x-amz-meta-site"} {
+		require.NotEmpty(t, creation[key])
+		assert.Equal(t, creation[key], conditions[key], key)
 	}
 }

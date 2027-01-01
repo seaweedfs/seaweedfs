@@ -201,7 +201,7 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 	}
 	createReq.MetadataLocation = metadataLocation
 	discardStaged := func() {
-		s.discardStagedMetadata(r.Context(), metadataBucket, metadataPath, metadataFileName, metadataLocation, stageToken)
+		s.discardStagedMetadata(r.Context(), s3tables.GetTablePath(bucketName, flattenNamespacePath(namespace), req.Name), metadataBucket, metadataPath, metadataFileName, metadataLocation, stageToken)
 		s.cleanupRefusedCreate(r.Context(), metadataBucket, metadataPath)
 	}
 
@@ -227,9 +227,9 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	config, _ := s.buildFileIOConfig(r, location, func() bool {
-		return s.mayUpdateView(r, bucketName, namespace, req.Name)
-	})
+	config, _ := s.buildFileIOConfig(r, location, s.dataAccess(r, bucketName, namespace, req.Name, location, func() bool {
+		return s.mayUpdateView(r, bucketName, namespace, req.Name, location)
+	}))
 	writeLoadResult(w, http.StatusOK, ViewResponse{
 		MetadataLocation: metadataLocation,
 		Metadata:         metadata,
@@ -372,9 +372,10 @@ func (s *Server) buildViewResponse(r *http.Request, getResp s3tables.GetViewResp
 	if err != nil {
 		return ViewResponse{}, fmt.Errorf("failed to parse view metadata: %w", err)
 	}
-	config, _ := s.buildFileIOConfig(r, tableLocationFromMetadataLocation(getResp.MetadataLocation), func() bool {
-		return s.mayUpdateView(r, bucketName, namespace, viewName)
-	})
+	location := tableLocationFromMetadataLocation(getResp.MetadataLocation)
+	config, _ := s.buildFileIOConfig(r, location, s.dataAccess(r, bucketName, namespace, viewName, location, func() bool {
+		return s.mayUpdateView(r, bucketName, namespace, viewName, location)
+	}))
 	return ViewResponse{
 		MetadataLocation: getResp.MetadataLocation,
 		Metadata:         metadata,
