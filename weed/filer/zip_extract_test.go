@@ -299,3 +299,20 @@ func TestIsTarArchive(t *testing.T) {
 		}
 	}
 }
+
+func TestZipExtractUploadCharge(t *testing.T) {
+	const chunk, spool = 4 << 20, 32 << 20
+	for _, tc := range []struct{ declared, limit, want int64 }{
+		{0, 0, chunk},
+		{100, 1 << 30, 100 + chunk},
+		{12 << 20, 1 << 30, 24 << 20},
+		{1 << 40, 1 << 30, spool + 4*chunk},
+		{-1, 1 << 30, spool + chunk},
+		{100, 4 << 20, 2 << 20},
+		{100, 1, 1},
+	} {
+		if got := ZipExtractUploadCharge(tc.declared, chunk, tc.limit); got != tc.want {
+			t.Errorf("ZipExtractUploadCharge(%d, %d, %d) = %d, want %d", tc.declared, chunk, tc.limit, got, tc.want)
+		}
+	}
+}
