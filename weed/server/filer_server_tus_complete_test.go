@@ -104,6 +104,36 @@ func TestFilerServer_completeTusUpload_OverlappingRecords(t *testing.T) {
 	}
 }
 
+// A filer that failed, or was stopped, after it had stored the last of the data
+// has not made the file. HEAD must not report such an upload as finished.
+func TestFilerServer_tusHeadHandler_FinishesUpload(t *testing.T) {
+	for _, readOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("readOnly=%t", readOnly), func(t *testing.T) {
+			fs, store := newTusTestServer(t, nil)
+			targetPath := "/buckets/data/cut.bin"
+			if err := fs.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/data/", ReadOnly: readOnly}); err != nil {
+				t.Fatal(err)
+			}
+			seedTusSession(t, fs, store, TusSession{ID: tusTestUploadID, TargetPath: targetPath, Size: 12})
+			seedTusChunk(t, fs, store, tusTestUploadID, 0, 12, "3,01637037d6")
+
+			rec := httptest.NewRecorder()
+			fs.tusHandler(rec, tusRequest(http.MethodHead, "/.tus/.uploads/"+tusTestUploadID, map[string]string{
+				"Authorization": "Bearer " + signFilerToken(t, tusTestReadKey, nil, nil),
+			}, ""))
+
+			_, err := store.FindEntry(context.Background(), util.FullPath(targetPath))
+			if readOnly {
+				if rec.Code != http.StatusInsufficientStorage || rec.Header().Get("Upload-Offset") != "" {
+					t.Errorf("HEAD = %d, Upload-Offset %q, want %d and no offset", rec.Code, rec.Header().Get("Upload-Offset"), http.StatusInsufficientStorage)
+				}
+			} else if rec.Code != http.StatusOK || rec.Header().Get("Upload-Offset") != "12" || err != nil {
+				t.Errorf("HEAD = %d, Upload-Offset %q, file: %v, want the full offset and the file", rec.Code, rec.Header().Get("Upload-Offset"), err)
+			}
+		})
+	}
+}
+
 // TestFilerServer_completeTusUpload_GapRejected verifies records that do not
 // cover the full size still fail completion.
 func TestFilerServer_completeTusUpload_GapRejected(t *testing.T) {

@@ -140,6 +140,19 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 
 		switch r.Method {
 		case http.MethodHead:
+			// The file was not made if the filer failed, or stopped, after it had
+			// stored the last of the data. Clients take the full offset for a
+			// finished upload, so make the file before telling them.
+			if session.Offset == session.Size && session.Concat == "" {
+				if !fs.lockTusUpload(uploadID) {
+					http.Error(w, "Upload is locked by another request", http.StatusLocked)
+					return
+				}
+				defer fs.unlockTusUpload(uploadID)
+				if !fs.finishTusUpload(context.WithoutCancel(ctx), w, session) {
+					return
+				}
+			}
 			fs.tusHeadHandler(w, session)
 		case http.MethodPatch:
 			fs.tusPatchHandler(w, r, session)
@@ -588,28 +601,37 @@ func (fs *FilerServer) tusPatchHandler(w http.ResponseWriter, r *http.Request, s
 	// Check if upload is complete; a partial upload keeps its chunks for a later
 	// concatenation instead of landing at the target path.
 	if newOffset == session.Size && !session.isPartial() {
-		// Ensure the authorized session still exists, then refresh its chunks.
-		if err = fs.refreshTusSessionChunks(ctx, session); err != nil {
-			glog.Errorf("Failed to get updated TUS session: %v", err)
-			http.Error(w, "Failed to complete upload", http.StatusInternalServerError)
-			return
-		}
-
-		if err := fs.completeTusUpload(ctx, session); err != nil {
-			if errors.Is(err, filer_pb.ErrBucketDeleted) {
-				// or a PATCH sent again would make the bucket again
-				if err := fs.deleteTusSession(ctx, session.ID); err != nil {
-					glog.Errorf("Failed to delete TUS session %s: %v", session.ID, err)
-				}
-			}
-			glog.Errorf("Failed to complete TUS upload: %v", err)
-			writeTusCompleteError(w, err)
+		if !fs.finishTusUpload(ctx, w, session) {
 			return
 		}
 	}
 
 	w.Header().Set("Upload-Offset", strconv.FormatInt(newOffset, 10))
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// finishTusUpload makes the file of an upload that has all its data, or answers
+// the failure and returns false.
+func (fs *FilerServer) finishTusUpload(ctx context.Context, w http.ResponseWriter, session *TusSession) bool {
+	// Ensure the authorized session still exists, then refresh its chunks.
+	if err := fs.refreshTusSessionChunks(ctx, session); err != nil {
+		glog.Errorf("Failed to get updated TUS session: %v", err)
+		http.Error(w, "Failed to complete upload", http.StatusInternalServerError)
+		return false
+	}
+
+	if err := fs.completeTusUpload(ctx, session); err != nil {
+		if errors.Is(err, filer_pb.ErrBucketDeleted) {
+			// or a PATCH sent again would make the bucket again
+			if err := fs.deleteTusSession(ctx, session.ID); err != nil {
+				glog.Errorf("Failed to delete TUS session %s: %v", session.ID, err)
+			}
+		}
+		glog.Errorf("Failed to complete TUS upload: %v", err)
+		writeTusCompleteError(w, err)
+		return false
+	}
+	return true
 }
 
 // tusDeleteHandler handles DELETE requests to cancel uploads
