@@ -2126,14 +2126,28 @@ func retryKeptVersion(filerClient filer_pb.FilerClient, process pb.ProcessMetada
 		}
 		versionsFolder := message.OldEntry.Name + s3_constants.VersionsFolder
 		versions, err := currentEntry(filerClient, resp.Directory, versionsFolder)
-		latestName := string(versions.GetExtended()[s3_constants.ExtLatestVersionFileNameKey])
+		if err != nil || versions == nil {
+			return err
+		}
+		if message.NewEntry != nil && string(versions.Extended[s3_constants.ExtNullVersionIsLatestKey]) == "true" {
+			return nil
+		}
+		// A kept version can be stored before the folder names it as the latest:
+		// the files tell.
+		versionsDir := string(util.NewFullPath(resp.Directory, versionsFolder))
+		ctx, cancel := lookupContext()
+		defer cancel()
+		latestName, err := latestVersionFileName(ctx, filerClient, util.FullPath(versionsDir))
 		if err != nil || latestName == "" {
 			return err
 		}
-		versionsDir := string(util.NewFullPath(resp.Directory, versionsFolder))
 		latest, err := currentEntry(filerClient, versionsDir, latestName)
 		if err != nil || latest == nil || isDeleteMarker(latest) && latest.RemoteEntry != nil {
 			return err
+		}
+		if message.NewEntry != nil && len(versions.Extended[s3_constants.ExtLatestVersionFileNameKey]) == 0 &&
+			message.NewEntry.GetAttributes().GetMtime() > latest.GetAttributes().GetMtime() {
+			return nil // the null version is the latest
 		}
 		return process(&filer_pb.SubscribeMetadataResponse{
 			Directory:         versionsDir,

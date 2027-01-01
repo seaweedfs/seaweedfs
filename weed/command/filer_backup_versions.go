@@ -280,7 +280,7 @@ func (f *s3VersionFlattener) uploadNullLatest(objectKey, versionsDir util.FullPa
 	} else if !errors.Is(err, filer_pb.ErrNotFound) {
 		return err
 	}
-	latestName, err := f.latestVersionFileName(versionsDir)
+	latestName, err := latestVersionFileName(context.Background(), f.filerSource, versionsDir)
 	if err != nil {
 		return err
 	}
@@ -295,14 +295,14 @@ func (f *s3VersionFlattener) uploadNullLatest(objectKey, versionsDir util.FullPa
 // resolves them to a flat delete — or "" when no version entry remains. It
 // paginates: the filer caps one request at DirListingLimit, and old-format
 // version names sort oldest-first, so a single page can miss the true latest.
-func (f *s3VersionFlattener) latestVersionFileName(versionsDir util.FullPath) (string, error) {
+func latestVersionFileName(ctx context.Context, filerClient filer_pb.FilerClient, versionsDir util.FullPath) (string, error) {
 	var latestName, latestId string
-	err := f.filerSource.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	err := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		startFrom := ""
 		for {
 			var lastName string
 			var pageCount uint32
-			if err := filer_pb.SeaweedList(context.Background(), client, string(versionsDir), "", func(entry *filer_pb.Entry, _ bool) error {
+			if err := filer_pb.SeaweedList(ctx, client, string(versionsDir), "", func(entry *filer_pb.Entry, _ bool) error {
 				pageCount++
 				if entry == nil {
 					return nil

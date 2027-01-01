@@ -81,6 +81,7 @@ func TestLockedNullVersionKeepsItsRemoteObject(t *testing.T) {
 		versionsDir = key + ".versions"
 		versionId   = "6761c63812bd9b64704acf08a3ba5800"
 		versionFile = "v_" + versionId
+		olderId     = "6861c63812bd9b64704acf08a3ba5800"
 	)
 	retention := func(until time.Time) map[string][]byte {
 		return map[string][]byte{
@@ -110,22 +111,33 @@ func TestLockedNullVersionKeepsItsRemoteObject(t *testing.T) {
 		return entry
 	}
 
+	newer := func(entry *filer_pb.Entry) *filer_pb.Entry {
+		entry.Attributes.Mtime++
+		return entry
+	}
+
 	for _, tc := range []struct {
 		name string
 		null *filer_pb.Entry // what the filer holds at the key
 		old  *filer_pb.Entry // the null version before the event; nil when the event is the new version
 		want bool            // the version reaches the remote
+		// what the versions folder says is the latest; the new version when nil
+		latest map[string][]byte
 	}{
-		{"legal hold", null(held), nil, false},
-		{"retention", null(retained), nil, false},
-		{"no lock", null(released), nil, true},
-		{"expired retention", null(expired), nil, true},
-		{"no null version", nil, nil, true},
-		{"hold released", null(released), null(held), true},
-		{"hold released, still retained", null(retained), null(held), false},
-		{"deleted after its retention", nil, null(expired), true},
-		{"change without a lock", null(released), null(nil), false},
-		{"deleted by an unmount", nil, null(unmounted), false},
+		{"legal hold", null(held), nil, false, nil},
+		{"retention", null(retained), nil, false, nil},
+		{"no lock", null(released), nil, true, nil},
+		{"expired retention", null(expired), nil, true, nil},
+		{"no null version", nil, nil, true, nil},
+		{"hold released", null(released), null(held), true, nil},
+		{"hold released, still retained", null(retained), null(held), false, nil},
+		{"deleted after its retention", nil, null(expired), true, nil},
+		{"change without a lock", null(released), null(nil), false, nil},
+		{"deleted by an unmount", nil, null(unmounted), false, nil},
+		{"released before the folder names a version", null(released), null(held), true, map[string][]byte{}},
+		{"released while the folder names an older version", null(released), null(held), true, map[string][]byte{s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + olderId)}},
+		{"released, the null version is the latest", null(released), null(held), false, map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")}},
+		{"released, the null version is newer", newer(null(released)), newer(null(held)), false, map[string][]byte{}},
 	} {
 		for _, isMarker := range []bool{false, true} {
 			for _, daemon := range []string{"sync", "gateway"} {
@@ -142,7 +154,12 @@ func TestLockedNullVersionKeepsItsRemoteObject(t *testing.T) {
 							s3_constants.ExtLatestVersionIsDeleteMarker: []byte(fmt.Sprint(isMarker)),
 						}},
 						versionsDir + "/" + versionFile: version(isMarker),
+						versionsDir + "/v_" + olderId: {Name: "v_" + olderId, Attributes: &filer_pb.FuseAttributes{Mtime: 1786096668},
+							Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(olderId)}, Chunks: []*filer_pb.FileChunk{chunk("3,02", "e2")}},
 					}}
+					if tc.latest != nil {
+						server.entries[versionsDir].Extended = tc.latest
+					}
 					if tc.null != nil {
 						server.entries[key] = tc.null
 					}
