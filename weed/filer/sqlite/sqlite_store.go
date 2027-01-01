@@ -91,8 +91,8 @@ func (store *SqliteStore) Initialize(configuration util.Configuration, prefix st
 	) WITHOUT ROWID;`
 	upsertQuery := `INSERT INTO "%s"(dirhash,name,directory,meta)VALUES(?,?,?,?)
 	ON CONFLICT(dirhash,name) DO UPDATE SET
-		directory=excluded.directory,
-		meta=excluded.meta;
+		meta=excluded.meta
+	WHERE directory=excluded.directory;
 	`
 	return store.initialize(
 		dbFile,

@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/store_test"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/spf13/viper"
 )
 
 const (
@@ -147,4 +148,15 @@ func TestTransactionLocksOutKvWrites(t *testing.T) {
 	if err := store.KvPut(ctx, []byte("key"), []byte("value")); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestInsertKeepsRowOfAnotherDirectory(t *testing.T) {
+	config := viper.New()
+	config.Set("sqlite.dbFile", filepath.Join(t.TempDir(), "filer.db"))
+	store := &SqliteStore{}
+	if err := store.Initialize(config, "sqlite."); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	store_test.TestInsertKeepsRowOfAnotherDirectory(t, store, store.DB, true)
 }

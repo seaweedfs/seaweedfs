@@ -2,10 +2,12 @@ package mysql
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/seaweedfs/seaweedfs/weed/filer/abstract_sql"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -25,7 +27,51 @@ type SqlGenMysql struct {
 // every mutation. The VALUES() form works on MariaDB and MySQL >=5.7;
 // the newer "AS new" alias from MySQL 8.0.19 errors on MariaDB, so it
 // is left for users to opt into via an explicit upsertQuery.
-const DefaultUpsertQuery = "INSERT INTO `%s` (`dirhash`,`name`,`directory`,`meta`) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE `meta` = VALUES(`meta`)"
+// Two directories can have the same hash: only a row of the same one changes.
+const DefaultUpsertQuery = "INSERT INTO `%[1]s` (`dirhash`,`name`,`directory`,`meta`) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE `meta` = IF(`%[1]s`.`directory` = VALUES(`directory`), VALUES(`meta`), `%[1]s`.`meta`)"
+
+var (
+	upsertQueryForm  = regexp.MustCompile("(?is)^(\\s*INSERT\\s+INTO\\s+`?%(?:\\[1\\])?s`?\\s*\\(.*?\\)\\s*(?:AS\\s+(`?\\w+`?)\\s+)?ON\\s+DUPLICATE\\s+KEY\\s+UPDATE\\s)(.*?);?\\s*$")
+	upsertAssignment = regexp.MustCompile("(?i)^\\s*(`?\\w+`?)\\s*=\\s*(VALUES\\s*\\(\\s*`?\\w+`?\\s*\\)|`?\\w+`?\\.`?\\w+`?|\\w+(?:\\(\\d*\\))?)\\s*$")
+)
+
+// ResolveUpsertQuery returns the template to insert with, empty for a plain
+// INSERT. A configured upsertQuery gets the condition of DefaultUpsertQuery
+// on each column it sets, or gives way to that one.
+func ResolveUpsertQuery(upsertQuery string, enableUpsert bool) string {
+	if !enableUpsert {
+		return ""
+	}
+	if upsertQuery == "" {
+		return DefaultUpsertQuery
+	}
+	query, ok := limitToSameDirectory(upsertQuery)
+	if !ok {
+		glog.Warningf("mysql: using the built-in upsertQuery, for the configured one cannot be limited to rows of the same directory: %s", upsertQuery)
+		return DefaultUpsertQuery
+	}
+	return query
+}
+
+func limitToSameDirectory(upsertQuery string) (query string, ok bool) {
+	form := upsertQueryForm.FindStringSubmatch(upsertQuery)
+	if form == nil {
+		return "", false
+	}
+	directory := "VALUES(`directory`)"
+	if rowAlias := form[2]; rowAlias != "" {
+		directory = rowAlias + ".`directory`"
+	}
+	assignments := strings.Split(form[3], ",")
+	for i, assignment := range assignments {
+		set := upsertAssignment.FindStringSubmatch(assignment)
+		if set == nil {
+			return "", false
+		}
+		assignments[i] = fmt.Sprintf("%s = IF(`%%[1]s`.`directory` = %s, %s, `%%[1]s`.%s)", set[1], directory, set[2], set[1])
+	}
+	return form[1] + strings.Join(assignments, ", "), true
+}
 
 // DefaultCreateTableQuery is used when createTable is left unset; an empty
 // template would otherwise render as %!(EXTRA ...) garbage SQL. name is binary:

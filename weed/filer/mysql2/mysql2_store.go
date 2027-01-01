@@ -64,15 +64,10 @@ func (store *MysqlStore2) initialize(createTable, upsertQuery string, enableUpse
 	if createTable == "" {
 		createTable = mysql.DefaultCreateTableQuery
 	}
-	if !enableUpsert {
-		upsertQuery = ""
-	} else if upsertQuery == "" {
-		upsertQuery = mysql.DefaultUpsertQuery
-	}
 	gen := &mysql.SqlGenMysql{
 		CreateTableSqlTemplate: createTable,
 		DropTableSqlTemplate:   "DROP TABLE IF EXISTS `%s`",
-		UpsertQueryTemplate:    upsertQuery,
+		UpsertQueryTemplate:    mysql.ResolveUpsertQuery(upsertQuery, enableUpsert),
 	}
 	store.SqlGenerator = gen
 

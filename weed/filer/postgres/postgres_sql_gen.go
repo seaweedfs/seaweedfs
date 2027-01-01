@@ -2,10 +2,12 @@ package postgres
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/seaweedfs/seaweedfs/weed/filer/abstract_sql"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -19,8 +21,37 @@ type SqlGenPostgres struct {
 
 // DefaultUpsertQuery keeps INSERTs idempotent so a duplicate-key failure
 // (23505) cannot poison the surrounding transaction (25P02). Used when the
-// user enables upsert but does not provide their own template.
-const DefaultUpsertQuery = `INSERT INTO "%s" (dirhash,name,directory,meta) VALUES($1,$2,$3,$4) ON CONFLICT (dirhash, name) DO UPDATE SET directory=EXCLUDED.directory, meta=EXCLUDED.meta`
+// user enables upsert but does not provide their own template. Two directories
+// can have the same hash: only a row of the same one changes.
+const DefaultUpsertQuery = `INSERT INTO "%[1]s" (dirhash,name,directory,meta) VALUES($1,$2,$3,$4) ON CONFLICT (dirhash, name) DO UPDATE SET meta=EXCLUDED.meta WHERE "%[1]s".directory=EXCLUDED.directory`
+
+var (
+	upsertQueryForm = regexp.MustCompile(`(?is)^(\s*INSERT\s+INTO\s+"?%(?:\[1\])?s"?\s*(?:AS\s+("?\w+"?)\s*)?\(.*?\bON\s+CONFLICT\b.*?\bDO\s+UPDATE\s+SET\b)(.*?);?\s*$`)
+	// where a condition cannot simply follow the columns an upsert sets
+	upsertQueryTail = regexp.MustCompile(`(?i)\b(WHERE|RETURNING)\b|;|--|/\*`)
+)
+
+// ResolveUpsertQuery returns the template to insert with, empty for a plain
+// INSERT. A configured upsertQuery gets the condition of DefaultUpsertQuery,
+// or gives way to that one.
+func ResolveUpsertQuery(upsertQuery string, enableUpsert bool) string {
+	if !enableUpsert {
+		return ""
+	}
+	if upsertQuery == "" {
+		return DefaultUpsertQuery
+	}
+	form := upsertQueryForm.FindStringSubmatch(upsertQuery)
+	if form == nil || upsertQueryTail.MatchString(form[3]) {
+		glog.Warningf("postgres: using the built-in upsertQuery, for the configured one cannot be limited to rows of the same directory: %s", upsertQuery)
+		return DefaultUpsertQuery
+	}
+	table := `"%[1]s"`
+	if form[2] != "" {
+		table = form[2]
+	}
+	return form[1] + form[3] + " WHERE " + table + ".directory=EXCLUDED.directory"
+}
 
 // DefaultCreateTableQuery is used when createTable is left unset; an empty
 // template would otherwise render as %!(EXTRA ...) garbage SQL.
