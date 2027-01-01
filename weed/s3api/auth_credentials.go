@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
@@ -159,7 +160,7 @@ type IdentityAccessManagement struct {
 	// reloadMu serializes configuration loads and pushes end-to-end (store
 	// snapshot through commit) so an older snapshot cannot overwrite a newer
 	// one
-	reloadMu sync.Mutex
+	reloadMu reloadLock
 
 	// inFlight tracks the authorized requests being served, so a change that
 	// revokes their access aborts them.
@@ -182,6 +183,10 @@ type Identity struct {
 	IdentityClaim        string                 // Authoritative OIDC identity claim for audit logging (preferred_username/email/sub); empty for non-federated sessions
 	Certificates         []*iam_pb.CertificateMatch
 	formerOwnerID        string // what earlier versions recorded as the owner for an OIDC bearer token: its bare subject
+
+	// The user of a session that has a user instead of a role, and the access key it was requested with.
+	sessionUser *Identity
+	sessionKey  string
 }
 
 const principalTagPrefix = "aws:PrincipalTag/"
@@ -1143,6 +1148,9 @@ func (iam *IdentityAccessManagement) ReplaceS3ApiConfiguration(config *iam_pb.S3
 			if len(envIdent.Credentials) == 0 {
 				continue
 			}
+			if owner := iam.accessKeyIdent[envIdent.Credentials[0].AccessKey]; owner != nil {
+				glog.Warningf("access key %s of %s is ignored: it is the one from the environment", envIdent.Credentials[0].AccessKey, owner.Name)
+			}
 			iam.identities = append(iam.identities, envIdent)
 			iam.accessKeyIdent[envIdent.Credentials[0].AccessKey] = envIdent
 			iam.nameToIdentity[envIdent.Name] = envIdent
@@ -1259,6 +1267,17 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 		emailAccount[AccountAnonymous.EmailAddress] = accounts[AccountAnonymous.Id]
 	}
 
+	// The store may have an access key id that is in the config file or the environment, for
+	// example from before it was there. It keeps its static owner.
+	hasStaticOwner := func(accessKey, name string) bool {
+		owner := accessKeyIdent[accessKey]
+		if fromStaticFile || owner == nil || !owner.IsStatic {
+			return false
+		}
+		glog.Warningf("access key %s of %s is ignored: it belongs to %s in the configuration of the server", accessKey, name, owner.Name)
+		return true
+	}
+
 	for _, ident := range config.Identities {
 		// Static identities are immutable to dynamic updates, but the config file can update them.
 		if !fromStaticFile && staticNames[ident.Name] {
@@ -1292,6 +1311,9 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 			t.Actions = append(t.Actions, Action(action))
 		}
 		for _, cred := range ident.Credentials {
+			if hasStaticOwner(cred.AccessKey, ident.Name) {
+				continue
+			}
 			t.Credentials = append(t.Credentials, &Credential{
 				AccessKey: cred.AccessKey,
 				SecretKey: cred.SecretKey,
@@ -1387,6 +1409,10 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 		// Same static-parent rule as identities above.
 		if !fromStaticFile && staticNames[sa.ParentUser] {
 			glog.V(3).Infof("Skipping service account %s for static parent %s", sa.Id, sa.ParentUser)
+			continue
+		}
+
+		if hasStaticOwner(sa.Credential.AccessKey, "service account "+sa.Id) {
 			continue
 		}
 
@@ -3097,6 +3123,12 @@ func (iam *IdentityAccessManagement) SetIAMIntegration(integration *S3IAMIntegra
 		iam.reportShadowedPoliciesLocked(stored)
 		iam.rebuildIAMPolicyEngineLocked()
 		iam.recheckAdminActionsLocked()
+		if integration.stsService != nil {
+			integration.stsService.SetLocalUsers(func(name string) bool {
+				// Any name can be one before the store was read.
+				return iam.storeUnread.Load() || iam.lookupByIdentityName(name) != nil
+			})
+		}
 	}
 	iam.m.Unlock()
 	// Config loaded before the integration was attached skipped the policy sync
@@ -4022,9 +4054,7 @@ func (iam *IdentityAccessManagement) PutPolicy(name string, content string) erro
 	iam.ensureIAMPolicyEngine()
 	// Remove old entry first so that a parse failure doesn't leave a stale allow.
 	_ = iam.iamPolicyEngine.DeleteBucketPolicy(name)
-	if err := iam.iamPolicyEngine.SetBucketPolicy(name, content); err != nil {
-		glog.Warningf("IAM policy %q is stored but could not be compiled for cache: %v", name, err)
-	}
+	iam.compileIAMPolicyLocked(iam.iamPolicyEngine, name, content)
 	iam.recheckAdminActionsLocked()
 	iam.m.Unlock()
 	// Also sync to the advanced IAM Manager's policy engine so that the
@@ -4221,11 +4251,30 @@ func (iam *IdentityAccessManagement) rebuildIAMPolicyEngineLocked() {
 	engine := policy_engine.NewPolicyEngine()
 	engine.SetTrustedProxies(iam.trustedProxies)
 	for name, p := range iam.policies {
-		if err := engine.SetBucketPolicy(name, p.Content); err != nil {
-			glog.Warningf("IAM policy cache rebuild: skipping invalid policy %q: %v", name, err)
-		}
+		iam.compileIAMPolicyLocked(engine, name, p.Content)
 	}
 	iam.iamPolicyEngine = engine
+}
+
+// compileIAMPolicyLocked puts a policy into the engine, or one that refuses everything if
+// it cannot be used. Left out are an empty policy of a config file, which only keeps its
+// name taken, and one that the IAM manager can use, as it has a NotAction: the manager
+// decides then. Must be called with iam.m held.
+func (iam *IdentityAccessManagement) compileIAMPolicyLocked(engine *policy_engine.PolicyEngine, name, content string) {
+	err := engine.SetBucketPolicy(name, content)
+	if err == nil || content == "" && iam.staticPolicies[name] != nil {
+		return
+	}
+	if iam.iamIntegration != nil {
+		var document policy.PolicyDocument
+		if json.Unmarshal([]byte(content), &document) == nil && policy.ValidatePolicyDocument(&document) == nil {
+			return
+		}
+	}
+	glog.Warningf("IAM policy %q cannot be used, requests of whom it is attached to are refused: %v", name, err)
+	if err := engine.SetBucketPolicy(name, policy.UnusablePolicy); err != nil {
+		glog.Errorf("IAM policy %q: %v", name, err)
+	}
 }
 
 // ListPolicies lists all policies

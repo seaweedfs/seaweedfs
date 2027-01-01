@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -37,6 +40,8 @@ var (
 	// it — updated it, or renamed it away — before the create could back it
 	// out. Whatever the create staged for that record may still be in use.
 	ErrPublishedRecordChanged = fmt.Errorf("published record changed before the create could back it out: %w", ErrConcurrentUpdate)
+	// errHoldsWriteOnce is ErrObjectLocked for a file kept by a WORM rule.
+	errHoldsWriteOnce = fmt.Errorf("%w, or write-once files", ErrObjectLocked)
 )
 
 // extendedAttributeUpdateAttempts bounds the read-modify-write retry loop in
@@ -145,32 +150,13 @@ func (h *S3TablesHandler) mutateEntryAsserting(
 	if isCatalogEntryPath(path) {
 		return mutateCatalogEntry(ctx, client, path, nil, absent, mutate)
 	}
+	// A bucket has settings of the S3 API next to those of this package.
 	dir, name := splitPath(path)
-
-	for attempt := 0; attempt < extendedAttributeUpdateAttempts; attempt++ {
-		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-			Directory: dir,
-			Name:      name,
-		})
-		if err != nil {
-			return err
-		}
-
-		entry := resp.Entry
-		expected := snapshotExtended(entry.Extended, absent...)
-		if entry.Extended == nil {
-			entry.Extended = make(map[string][]byte)
-		}
-		if err := mutate(entry); err != nil {
-			return err
-		}
-		// Only a catalog entry takes a lock, so a lock refusal is final here.
-		if retry, err := updateEntryIfUnchanged(ctx, client, path, entry, expected); !retry || err != nil {
-			return err
-		}
+	err := filer_pb.MutateEntry(ctx, client, dir, name, mutate)
+	if status.Code(err) == codes.FailedPrecondition {
+		return fmt.Errorf("%w: %s", ErrConcurrentUpdate, path)
 	}
-
-	return fmt.Errorf("%w: %s", ErrConcurrentUpdate, path)
+	return err
 }
 
 // setExtendedAttribute sets an extended attribute on an existing entry
@@ -575,6 +561,32 @@ func (h *S3TablesHandler) lookupEntry(ctx context.Context, client filer_pb.Seawe
 	return resp.Entry, nil
 }
 
+// ApplyDefaultRetention gives entry, a file about to be created in dir, the
+// default Object Lock retention of its bucket, as an S3 PutObject would. Every
+// file of a table that is written without the S3 API has to get it here.
+func ApplyDefaultRetention(ctx context.Context, client filer_pb.SeaweedFilerClient, dir string, entry *filer_pb.Entry) error {
+	rel, inBuckets := strings.CutPrefix(dir, TablesPath+"/")
+	if !inBuckets {
+		return nil
+	}
+	bucketName, _, _ := strings.Cut(rel, "/")
+	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: TablesPath, Name: bucketName})
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read bucket %s: %w", bucketName, err)
+	}
+	if mode, retainUntil, ok := s3_objectlock.DefaultRetention(resp.Entry, time.Now()); ok {
+		if entry.Extended == nil {
+			entry.Extended = make(map[string][]byte)
+		}
+		entry.Extended[s3_constants.ExtObjectLockModeKey] = []byte(mode)
+		entry.Extended[s3_constants.ExtRetentionUntilDateKey] = []byte(strconv.FormatInt(retainUntil.Unix(), 10))
+	}
+	return nil
+}
+
 // CheckNoObjectLock returns ErrObjectLocked while the entry at path, or one
 // below it, is under retention or a legal hold. An older filer does not check
 // that in a recursive delete. A nil entry is looked up.
@@ -622,7 +634,10 @@ func RemoveUnlocked(ctx context.Context, client filer_pb.SeaweedFilerClient, pat
 		return fmt.Errorf("delete %s: %w", path, coded)
 	}
 	if status.Code(err) == codes.FailedPrecondition {
-		// the filer has one code for both
+		if status.Convert(err).Message() == constants.ErrMsgHoldsWriteOnce {
+			return errHoldsWriteOnce
+		}
+		// the filer has one code for these
 		resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 		if errors.Is(lookupErr, filer_pb.ErrNotFound) {
 			return nil
@@ -733,6 +748,9 @@ func (h *S3TablesHandler) deleteDirectoryIfMatches(ctx context.Context, client f
 		return fmt.Errorf("delete %s: %w", path, coded)
 	}
 	if status.Code(err) == codes.FailedPrecondition {
+		if status.Convert(err).Message() == constants.ErrMsgHoldsWriteOnce {
+			return errHoldsWriteOnce
+		}
 		// the filer has one code for a changed entry and for a lock
 		if lockErr := CheckNoObjectLock(ctx, client, path, nil); errors.Is(lockErr, ErrObjectLocked) {
 			return lockErr
@@ -1103,7 +1121,7 @@ func (h *S3TablesHandler) backOutChild(ctx context.Context, client filer_pb.Seaw
 	return err
 }
 
-// markRemovalWrites passes a create's mark-removal calls through to the filer
+// markRemovalWrites passes one step of a create or a rename through to the filer
 // and records whether an UpdateEntry was sent whose outcome is not a refusal:
 // it succeeded, or it failed in a way that does not say whether it landed. A
 // compare the filer refused (FailedPrecondition) or an entry it no longer has
@@ -1273,9 +1291,9 @@ func eachDirEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, dir s
 // CatalogRecordRoot returns the directory the catalog record at recordPath
 // keeps its files under: the one its metadata location names inside the
 // bucket, else the warehouse location assigned at create, else its own path.
-func CatalogRecordRoot(bucketName, recordPath, metadataLocation, warehouseLocation string) string {
+func CatalogRecordRoot(bucketName, recordPath, format, metadataLocation, warehouseLocation string) string {
 	bucketPath := GetTableBucketPath(bucketName) + "/"
-	if dir := TableDataDirFromMetadataLocation(metadataLocation); strings.HasPrefix(dir, bucketPath) {
+	if dir := TableDataDir(format, metadataLocation); strings.HasPrefix(dir, bucketPath) {
 		return dir
 	}
 	if dir := warehouseDir(warehouseLocation); strings.HasPrefix(dir, bucketPath) {
@@ -1294,14 +1312,14 @@ func warehouseDir(warehouseLocation string) string {
 
 // root returns the directory the record at recordPath keeps its files under.
 func (m *tableMetadataInternal) root(bucketName, recordPath string) string {
-	return CatalogRecordRoot(bucketName, recordPath, m.MetadataLocation, m.WarehouseLocation)
+	return CatalogRecordRoot(bucketName, recordPath, m.Format, m.MetadataLocation, m.WarehouseLocation)
 }
 
 // requireLocation returns a conflict unless the record at the given name keeps
 // its files at location, an s3:// directory. A rename or a commit never moves
 // them, so the location tells records apart that held one name in turn.
 func (m *tableMetadataInternal) requireLocation(location, bucketName, namespaceName, name string) error {
-	own := TableLocation(GetTableResponse{MetadataLocation: m.MetadataLocation, WarehouseLocation: m.WarehouseLocation}, bucketName, []string{namespaceName}, name)
+	own := TableLocation(GetTableResponse{Format: m.Format, MetadataLocation: m.MetadataLocation, WarehouseLocation: m.WarehouseLocation}, bucketName, []string{namespaceName}, name)
 	location = strings.TrimRight(location, "/")
 	// a Lance reader takes the stored location as it is, also from a record
 	// without a format
@@ -1316,6 +1334,10 @@ func (m *tableMetadataInternal) requireLocation(location, bucketName, namespaceN
 // gives it and, while an update moves it, the one it moves to. A renamed record
 // keeps the directory of its old name. A live stage-create counts under its
 // marker, holding its location and the path of the record it would commit to.
+//
+// The directories are listed one after the other, so a record renamed meanwhile
+// can be missed, unless the caller has written its own claim on the root first:
+// the rename then finds that and gives way, see checkRootUncontested.
 func CatalogRecordRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string) (map[string][]string, error) {
 	var namespaces []string
 	if err := eachDirEntry(ctx, client, GetTableBucketPath(bucketName), func(entry *filer_pb.Entry) bool {
@@ -1327,6 +1349,10 @@ func CatalogRecordRoots(ctx context.Context, client filer_pb.SeaweedFilerClient,
 		return nil, err
 	}
 	roots := map[string][]string{}
+	// Stages first: a commit writes the record before it removes the marker.
+	if err := AddStagedRoots(ctx, client, bucketName, roots); err != nil {
+		return nil, err
+	}
 	for _, namespace := range namespaces {
 		namespacePath := GetNamespacePath(bucketName, namespace)
 		if err := eachDirEntry(ctx, client, namespacePath, func(entry *filer_pb.Entry) bool {
@@ -1336,37 +1362,81 @@ func CatalogRecordRoots(ctx context.Context, client filer_pb.SeaweedFilerClient,
 			return nil, err
 		}
 	}
-	if err := AddStagedRoots(ctx, client, bucketName, roots); err != nil {
-		return nil, err
-	}
 	return roots, nil
 }
 
 // AppendCatalogRecordRoots adds the roots of entry, listed under namespacePath,
 // to roots if it is a catalog record: the one its metadata gives it and, while
-// an update moves it, the one it moves to.
+// an update moves it, the one it moves to. An old name that an unfinished
+// rename has cleared counts for the record at the new name.
 func AppendCatalogRecordRoots(roots map[string][]string, bucketName, namespacePath string, entry *filer_pb.Entry) {
-	if _, ok := entry.Extended[ExtendedKeyMetadata]; !ok || !entry.IsDirectory {
+	if !entry.IsDirectory {
 		return
 	}
 	recordPath := path.Join(namespacePath, entry.Name)
+	if _, ok := entry.Extended[ExtendedKeyMetadata]; !ok {
+		var moved tableMetadataInternal
+		if json.Unmarshal(entry.Extended[ExtendedKeyMoving], &moved) != nil || moved.Name == "" {
+			return
+		}
+		recordPath = GetTablePath(bucketName, moved.Namespace, moved.Name)
+	}
 	for _, key := range []string{ExtendedKeyMetadata, ExtendedKeyMoving} {
 		data, ok := entry.Extended[key]
 		if !ok {
 			continue
 		}
 		var record struct {
+			Format            string `json:"format"`
 			MetadataLocation  string `json:"metadataLocation"`
 			WarehouseLocation string `json:"warehouseLocation"`
 		}
 		_ = json.Unmarshal(data, &record)
-		roots[recordPath] = append(roots[recordPath], CatalogRecordRoot(bucketName, recordPath, record.MetadataLocation, record.WarehouseLocation))
+		roots[recordPath] = append(roots[recordPath], CatalogRecordRoot(bucketName, recordPath, record.Format, record.MetadataLocation, record.WarehouseLocation))
 	}
 }
 
 // AddStagedRoots adds every live Iceberg stage-create to roots, under its
 // marker: its location and the record its commit would write.
 func AddStagedRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string, roots map[string][]string) error {
+	bucketPath := GetTableBucketPath(bucketName) + "/"
+	now := time.Now().UTC()
+	return eachStage(ctx, client, bucketName, func(markerPath, recordPath, location string, expiresAt time.Time) {
+		if root := warehouseDir(location); expiresAt.After(now) && strings.HasPrefix(root, bucketPath) {
+			roots[markerPath] = []string{root, recordPath}
+		}
+	})
+}
+
+// removeExpiredStages removes the Iceberg stage-creates of the bucket that
+// have expired, with the metadata staged for them, as the next stage of their
+// names would. One under Object Lock stays.
+func removeExpiredStages(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string) error {
+	var expired []string
+	now := time.Now().UTC()
+	if err := eachStage(ctx, client, bucketName, func(markerPath, _, _ string, expiresAt time.Time) {
+		if !expiresAt.IsZero() && expiresAt.Before(now) {
+			expired = append(expired, markerPath)
+		}
+	}); err != nil {
+		return err
+	}
+	for _, markerPath := range expired {
+		// The marker goes last: without it nothing would find the metadata.
+		for _, name := range []string{strings.TrimSuffix(markerPath, ".json"), markerPath} {
+			if err := RemoveUnlocked(ctx, client, name); errors.Is(err, ErrObjectLocked) {
+				break
+			} else if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// eachStage calls visit for every stage-create marker of the bucket, with the
+// record that its commit would write. expiresAt is zero if it cannot be read.
+func eachStage(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string, visit func(markerPath, recordPath, location string, expiresAt time.Time)) error {
 	stagedDir := path.Join(GetTableBucketPath(bucketName), StagedTablesDirName)
 	var namespaceKeys []string
 	if err := eachDirEntry(ctx, client, stagedDir, func(entry *filer_pb.Entry) bool {
@@ -1377,8 +1447,6 @@ func AddStagedRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, buc
 	}); err != nil {
 		return err
 	}
-	bucketPath := GetTableBucketPath(bucketName) + "/"
-	now := time.Now().UTC()
 	for _, key := range namespaceKeys {
 		decoded, err := url.PathUnescape(key)
 		if err != nil {
@@ -1411,12 +1479,8 @@ func AddStagedRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, buc
 				if entry.IsDirectory || json.Unmarshal(entry.Content, &marker) != nil {
 					return true
 				}
-				if expiresAt, err := time.Parse(time.RFC3339Nano, marker.ExpiresAt); err != nil || !expiresAt.After(now) {
-					return true
-				}
-				if root := warehouseDir(marker.Location); strings.HasPrefix(root, bucketPath) {
-					roots[path.Join(markerDir, entry.Name)] = []string{root, recordPath}
-				}
+				expiresAt, _ := time.Parse(time.RFC3339Nano, marker.ExpiresAt)
+				visit(path.Join(markerDir, entry.Name), recordPath, marker.Location, expiresAt)
 				return true
 			}); err != nil {
 				return err
@@ -1495,6 +1559,52 @@ func checkLocationUnclaimed(ctx context.Context, client filer_pb.SeaweedFilerCli
 	}
 	if RootClaimed(roots, recordPath, root) {
 		return ErrLocationInUse
+	}
+	return nil
+}
+
+// checkRootUncontested returns ErrLocationInUse when a record or a stage-create
+// that is not one of self is being written, moved or deleted and has its files
+// where root is. A rename asks between writing the new name and clearing the old
+// one. Whoever claimed root before that may have listed the new name too early
+// and will list the old one too late to see the record, so the rename gives way.
+// Whoever claims it later finds the record. Records at rest that share root do
+// not count, and neither does the stage that the record, created at createdAt,
+// was committed from.
+func (h *S3TablesHandler) checkRootUncontested(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, root string, createdAt time.Time, self ...string) error {
+	roots, err := CatalogRecordRoots(ctx, client, bucketName)
+	if err != nil {
+		return err
+	}
+	stagedDir := path.Join(GetTableBucketPath(bucketName), StagedTablesDirName) + "/"
+	for holder, held := range roots {
+		staged := strings.HasPrefix(holder, stagedDir)
+		if staged {
+			held = held[:1]
+		}
+		if slices.Contains(self, holder) || !slices.ContainsFunc(held, func(other string) bool { return PathsOverlap(other, root) }) {
+			continue
+		}
+		entry, err := h.lookupEntry(ctx, client, holder)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if staged {
+			var marker struct {
+				CreatedAt time.Time `json:"created_at"`
+			}
+			if json.Unmarshal(entry.Content, &marker) == nil && marker.CreatedAt.Equal(createdAt) {
+				continue
+			}
+			return ErrLocationInUse
+		}
+		_, claimed := entry.Extended[ExtendedKeyDeleting]
+		if _, moving := entry.Extended[ExtendedKeyMoving]; claimed || moving {
+			return ErrLocationInUse
+		}
 	}
 	return nil
 }

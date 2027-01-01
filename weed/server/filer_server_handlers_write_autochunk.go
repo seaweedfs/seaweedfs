@@ -255,33 +255,57 @@ func (fs *FilerServer) checkPermissions(ctx context.Context, r *http.Request, fi
 	if fs.filer.FilerConf.MatchStorageRule(fullPath).ReadOnly {
 		return fmt.Errorf("%w: %s", ErrReadOnly, fullPath)
 	}
-	enforced, err := fs.wormEnforcedForEntry(ctx, fullPath)
-	if err != nil {
-		return err
-	} else if enforced {
-		// you cannot change a worm file
-		return errors.New(constants.ErrMsgOperationNotPermitted)
-	}
+	return fs.checkNotWriteOnce(ctx, util.FullPath(fullPath), false)
+}
 
+// wormEnforcedForEntry reports whether a change at fullPath changes a write-once
+// entry: the one there or, as an entry stored below a file turns that file into
+// a directory, a file above it. Each goes by the rule of its own path.
+func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string) (bool, error) {
+	conf := fs.filer.FilerConf.Snapshot()
+	from, found := conf.WormFrom(fullPath)
+	if !found {
+		return false, nil
+	}
+	for p := fullPath; len(p) >= from && p != "/" && p != ""; p, _ = util.FullPath(p).DirAndName() {
+		if !conf.MatchStorageRule(p).GetWorm() {
+			continue
+		}
+		entry, err := fs.findEntryAtOwner(ctx, util.FullPath(p))
+		if err == nil {
+			return (p == fullPath || !entry.IsDirectory()) && conf.WormEnforced(p, entry.WORMEnforcedAtTsNs), nil
+		}
+		if !errors.Is(err, filer_pb.ErrNotFound) {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+// checkNotWriteOnce returns ErrWormEnforced if the entry at path is write-once
+// or, with subtree, holds one that is. A caller that changes the entry has path
+// locked: an entry can become write-once while an upload is read.
+func (fs *FilerServer) checkNotWriteOnce(ctx context.Context, path util.FullPath, subtree bool) error {
+	enforced, err := fs.wormEnforcedForEntry(ctx, string(path))
+	if err == nil && !enforced && subtree {
+		enforced, err = fs.wormEnforcedUnder(ctx, path)
+	}
+	if err != nil {
+		return fmt.Errorf("check worm: %w", err)
+	}
+	if enforced {
+		return ErrWormEnforced
+	}
 	return nil
 }
 
-func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string) (bool, error) {
-	conf := fs.filer.FilerConf.Snapshot()
-	if !conf.MatchStorageRule(fullPath).GetWorm() {
-		return false, nil
+// checkRenameWriteOnce is checkNotWriteOnce for what a rename of source moves
+// and for what it replaces.
+func (fs *FilerServer) checkRenameWriteOnce(ctx context.Context, source *filer.Entry, target util.FullPath) error {
+	if err := fs.checkNotWriteOnce(ctx, source.FullPath, source.IsDirectory()); err != nil {
+		return err
 	}
-
-	entry, err := fs.findEntryAtOwner(ctx, util.FullPath(fullPath))
-	if err != nil {
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			return false, nil
-		}
-
-		return false, err
-	}
-
-	return conf.WormEnforced(fullPath, entry.WORMEnforcedAtTsNs), nil
+	return fs.checkNotWriteOnce(ctx, target, false)
 }
 
 // wormEnforcedUnder reports whether any entry below dir is write-once. Only
@@ -406,6 +430,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		}
 		defer unlock()
 		skipParents = skipParents && !waited
+		if replyerr = fs.checkNotWriteOnce(ctx, util.FullPath(path), false); replyerr != nil {
+			return
+		}
 		var findErr error
 		existingEntry, findErr = fs.filer.FindEntry(ctx, util.FullPath(path))
 		if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
@@ -423,6 +450,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 				return
 			}
 			existingSnapshot = existingEntry.ToProtoEntry()
+			if replyerr = checkScopeHardLinkWrite(ctx, existingEntry, existingSnapshot); replyerr != nil {
+				return
+			}
 			entry = cloneEntryForAppend(existingEntry)
 		}
 	}
@@ -680,6 +710,10 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		unlock, waited, lockErr := fs.lockEntryCreate(ctx, "CreateEntry", util.FullPath(path))
 		if lockErr != nil {
 			replyerr = lockErr
+			return
+		}
+		if replyerr = fs.checkNotWriteOnce(ctx, util.FullPath(path), false); replyerr != nil {
+			unlock()
 			return
 		}
 		unlockPath = sync.OnceFunc(unlock)
@@ -942,6 +976,9 @@ func (fs *FilerServer) mkdir(ctx context.Context, w http.ResponseWriter, r *http
 	existingEntry, err := fs.filer.FindEntry(ctx, util.FullPath(path))
 	if err == nil && existingEntry != nil {
 		replyerr = fmt.Errorf("dir %s already exists", path)
+		return
+	}
+	if replyerr = fs.checkNotWriteOnce(ctx, util.FullPath(path), false); replyerr != nil {
 		return
 	}
 

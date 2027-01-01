@@ -22,7 +22,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 )
 
 type FilerExtractResult struct {
@@ -122,6 +121,9 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 			query.Get("dataNode"),
 			query.Get("saveInside"),
 		)
+		if detectErr == nil {
+			detectErr = fs.checkDestinationCollection(ctx, writePath, memberSO)
+		}
 		if detectErr != nil {
 			return nil, detectErr
 		}
@@ -232,6 +234,9 @@ func (fs *FilerServer) mkdirExtracted(ctx context.Context, destPath string, zf *
 	if !errors.Is(findErr, filer_pb.ErrNotFound) {
 		return findErr
 	}
+	if err := fs.checkNotWriteOnce(ctx, util.FullPath(destPath), false); err != nil {
+		return err
+	}
 	mode := os.FileMode(0660)
 	if perm := zf.Mode().Perm(); perm != 0 {
 		mode = perm
@@ -257,12 +262,8 @@ func (fs *FilerServer) saveExtractedEntry(ctx context.Context, destPath string, 
 	if fs.filer.FilerConf.MatchStorageRule(destPath).ReadOnly {
 		return nil, ErrReadOnly
 	}
-	wormEnforced, err := fs.wormEnforcedForEntry(ctx, destPath)
-	if err != nil {
+	if err := fs.checkNotWriteOnce(ctx, util.FullPath(destPath), false); err != nil {
 		return nil, err
-	}
-	if wormEnforced {
-		return nil, errors.New(constants.ErrMsgOperationNotPermitted)
 	}
 	if util.FullPath(destPath).IsLongerFileName(so.MaxFileNameLength) {
 		return nil, filer_pb.ErrEntryNameTooLong
@@ -360,6 +361,11 @@ func (fs *FilerServer) saveExtractedEntry(ctx context.Context, destPath string, 
 func (fs *FilerServer) createExtractedEntry(ctx context.Context, entry *filer.Entry, so *operation.StorageOption) error {
 	unlock, _, err := fs.lockEntryCreate(ctx, "extractZip", entry.FullPath)
 	if err != nil {
+		fs.filer.DeleteUncommittedChunks(ctx, entry.GetChunks())
+		return err
+	}
+	if err := fs.checkNotWriteOnce(ctx, entry.FullPath, false); err != nil {
+		unlock()
 		fs.filer.DeleteUncommittedChunks(ctx, entry.GetChunks())
 		return err
 	}

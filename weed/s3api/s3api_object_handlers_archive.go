@@ -44,10 +44,15 @@ var errArchiveStorage = errors.New("reading inside an encrypted or remote-only a
 // splitArchiveKey splits a key behind its first segment that is named like an
 // archive: "a/b.zip/c/d.png" is "c/d.png" in "a/b.zip".
 func splitArchiveKey(key string) (archive, member string, found bool) {
+	nameAt := 0
 	for i := 0; i < len(key); i++ {
-		if key[i] == '/' && filer.ArchiveFormatOf(path.Base(key[:i])) != filer.ArchiveNone {
+		if key[i] != '/' {
+			continue
+		}
+		if filer.ArchiveFormatOf(key[nameAt:i]) != filer.ArchiveNone {
 			return key[:i], key[i+1:], true
 		}
+		nameAt = i + 1
 	}
 	return "", "", false
 }

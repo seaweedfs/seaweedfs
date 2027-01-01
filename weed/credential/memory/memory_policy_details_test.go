@@ -28,6 +28,11 @@ func TestPolicyDetails(t *testing.T) {
 		}
 		assert.ErrorIs(t, store.ChangePolicyDetails(ctx, "p", addTag), credential.ErrPolicyNotFound)
 		require.NoError(t, store.CreatePolicyWithDetails(ctx, "p", document, credential.PolicyDetails{Description: "reads"}))
+		assert.ErrorIs(t, store.CreatePolicyWithDetails(ctx, "p", policy_engine.PolicyDocument{}, credential.PolicyDetails{Description: "other"}), credential.ErrPolicyAlreadyExists)
+		assert.ErrorIs(t, store.CreatePolicy(ctx, "p", policy_engine.PolicyDocument{}), credential.ErrPolicyAlreadyExists)
+		stored, err := store.GetPolicy(ctx, "p")
+		require.NoError(t, err)
+		assert.Equal(t, &document, stored)
 		require.NoError(t, store.ChangePolicyDetails(ctx, "p", addTag))
 		require.NoError(t, store.PutPolicy(ctx, "p", document))
 		config, err := store.LoadConfiguration(ctx)

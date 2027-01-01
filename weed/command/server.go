@@ -598,6 +598,7 @@ func runServer(cmd *Command, args []string) bool {
 	}
 
 	if *isStartingIam {
+		iamOptions.s3ConfigFile = s3Options.config
 		go func() {
 			time.Sleep(2 * time.Second)
 			iamOptions.startIamServer()

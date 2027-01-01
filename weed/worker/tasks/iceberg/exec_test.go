@@ -46,8 +46,10 @@ type fakeFilerServer struct {
 	beforeDelete func(*fakeFilerServer, *filer_pb.DeleteEntryRequest)
 	// runs before a create applies, without the lock, so it can change entries
 	beforeCreate func(*fakeFilerServer, *filer_pb.CreateEntryRequest)
-	// applies the next update but answers with an error, as a lost reply does
+	// applies the next update but answers with an error, as a lost reply does,
+	// and so does the lookup after it, which would find the update applied
 	loseUpdateReply bool
+	loseLookupReply bool
 
 	// Set by enableAssign to serve AssignVolume against a fake volume server.
 	assignVolumeServer string
@@ -107,7 +109,12 @@ func (f *fakeFilerServer) listDir(dir string) []*filer_pb.Entry {
 func (f *fakeFilerServer) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	beforeLookup := f.beforeLookup
+	lost := f.loseLookupReply
+	f.loseLookupReply = false
 	f.mu.Unlock()
+	if lost {
+		return nil, status.Error(codes.Unavailable, "reply lost")
+	}
 	if beforeLookup != nil {
 		beforeLookup(f, req)
 	}
@@ -205,6 +212,7 @@ func (f *fakeFilerServer) UpdateEntry(_ context.Context, req *filer_pb.UpdateEnt
 	dirEntries[req.Entry.Name] = req.Entry
 	if f.loseUpdateReply {
 		f.loseUpdateReply = false
+		f.loseLookupReply = true
 		return nil, status.Error(codes.Unavailable, "connection reset after the update applied")
 	}
 	return &filer_pb.UpdateEntryResponse{}, nil

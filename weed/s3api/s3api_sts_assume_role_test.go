@@ -82,9 +82,9 @@ func TestAssumeRole_CallerIdentityFallback(t *testing.T) {
 		require.NoError(t, err)
 
 		// Assertions
-		// The role name should be extracted from the user ARN ("alice")
-		assert.Contains(t, assumedUser.Arn, fmt.Sprintf("assumed-role/alice/test-session"))
-		assert.Contains(t, assumedUser.AssumedRoleId, "alice:test-session")
+		// The user name should be extracted from the user ARN ("alice")
+		assert.Contains(t, assumedUser.Arn, "assumed-role/user~alice/test-session")
+		assert.Equal(t, "user~alice:test-session", assumedUser.AssumedRoleId)
 
 		// Verify token claims using ValidateSessionToken
 		sessionInfo, err := stsService.ValidateSessionToken(context.Background(), stsCreds.SessionToken)

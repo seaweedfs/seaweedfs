@@ -137,7 +137,7 @@ func tableLocation(bucket string, ns []string, name string) string {
 
 // confineLocation rejects a client-supplied table location that does not resolve
 // inside the caller's own bucket, the way the Iceberg gateway confines the same
-// field. The location feeds TableDataDirFromMetadataLocation, which joins it
+// field. The location feeds datasetDir, which joins it
 // under /buckets and collapses any "../" segments; an unconfined location lets a
 // marker write escape into another tenant's namespace.
 func confineLocation(bucket, location string) error {

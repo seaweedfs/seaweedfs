@@ -20,7 +20,8 @@ const (
 	TablesPath       = s3_constants.DefaultBucketsPath
 	DefaultAccountID = "000000000000"
 	DefaultRegion    = "us-east-1"
-	// StagedTablesDirName holds the Iceberg stage-create markers of a bucket.
+	// StagedTablesDirName holds the Iceberg stage-create markers of a bucket, and
+	// those of the locations that a drop is cleaning up.
 	StagedTablesDirName = ".iceberg_staged"
 
 	// Extended entry attributes for metadata storage
@@ -591,6 +592,25 @@ func (h *S3TablesHandler) readRequestBody(r *http.Request, v interface{}) error 
 
 	if err := json.Unmarshal(body, v); err != nil {
 		return fmt.Errorf("failed to decode request: %w", err)
+	}
+
+	var metadata *TableMetadata
+	switch req := v.(type) {
+	case *CreateTableRequest:
+		metadata = req.Metadata
+	case *RegisterTableRequest:
+		metadata = req.Metadata
+	case *UpdateTableRequest:
+		metadata = req.Metadata
+	case *CreateViewRequest:
+		metadata = req.Metadata
+	case *UpdateViewRequest:
+		metadata = req.Metadata
+	}
+	if metadata != nil {
+		if err := CheckMetadataNesting(metadata.FullMetadata); err != nil {
+			return fmt.Errorf("invalid metadata: %w", err)
+		}
 	}
 
 	return nil

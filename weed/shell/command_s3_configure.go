@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
@@ -136,8 +137,9 @@ func (c *commandS3Configure) Do(args []string, commandEnv *CommandEnv, writer io
 				_, err := client.CreateUser(ctx, &iam_pb.CreateUserRequest{Identity: identity})
 				return err
 			} else {
-				_, err := client.UpdateUser(ctx, &iam_pb.UpdateUserRequest{Username: *user, Identity: identity})
-				return err
+				return credential.ChangeUserOfFiler(ctx, client, *user, func(stored *iam_pb.Identity) error {
+					return c.applyChanges(stored, isNewUser, actions, buckets, accessKey, secretKey, policies, isDelete, accountId, accountDisplayName, accountEmail)
+				})
 			}
 		}
 	})

@@ -49,6 +49,8 @@ func newRoleTestAPI(t *testing.T) (*EmbeddedIamApiForTest, *integration.IAMManag
 		Action:   policy_engine.NewStringOrStringSlice("s3:GetObject"),
 		Resource: policy_engine.NewStringOrStringSlicePtr("arn:aws:s3:::bucket/*"),
 	}}}
+	// The first load of the configuration replaces what is in the store with mockConfig.
+	require.NoError(t, api.GetS3ApiConfiguration(&iam_pb.S3ApiConfiguration{}))
 	require.NoError(t, api.credentialManager.CreatePolicy(context.Background(), "read-bucket", doc))
 	return api, mgr
 }
@@ -357,13 +359,6 @@ func TestRoleActionsTreatAnUnreadableStoreAsAFailureNotAnAbsence(t *testing.T) {
 // refused, as for users and groups.
 func TestDeletePolicyAttachedToARoleIsAConflict(t *testing.T) {
 	api, _ := newRoleTestAPI(t)
-	// The test API replaces the credential store with mockConfig on the first
-	// action that loads the configuration, so the policy has to be declared
-	// there too.
-	api.mockConfig.Policies = append(api.mockConfig.Policies, &iam_pb.Policy{
-		Name:    "read-bucket",
-		Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"]}]}`,
-	})
 	_, iamErr := roleAction(t, api, map[string]string{"Action": actionCreateRole, "RoleName": "app", "AssumeRolePolicyDocument": spiffeTrustPolicy})
 	require.Nil(t, iamErr)
 	_, iamErr = roleAction(t, api, map[string]string{"Action": actionAttachRolePolicy, "RoleName": "app", "PolicyArn": "arn:aws:iam:::policy/read-bucket"})
