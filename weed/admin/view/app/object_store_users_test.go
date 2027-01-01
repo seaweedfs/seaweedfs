@@ -20,6 +20,7 @@ type userFormCase struct {
 	Buckets     []string `json:"buckets,omitempty"`
 	Policies    []string `json:"policies,omitempty"` // attached ones
 	Listed      []string `json:"listed,omitempty"`   // that the form has to choose from
+	Slow        []string `json:"slow,omitempty"`     // the same, in a list that loads after the page
 }
 
 type userFormResult struct {
@@ -178,6 +179,7 @@ func TestUserFormKeepsAttachedPolicies(t *testing.T) {
 		{Policies: []string{"listed", "elsewhere"}, Listed: []string{"listed", "other"}},
 		{Policies: []string{"elsewhere"}},
 		{Listed: []string{"listed", "other"}},
+		{Policies: []string{"listed", "elsewhere"}, Slow: []string{"listed", "other"}},
 	}
 	for i := range cases {
 		cases[i].Actions = []string{"Read"}

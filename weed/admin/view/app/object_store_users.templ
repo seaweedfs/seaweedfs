@@ -526,12 +526,12 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                 }
             });
 
-            // Load policies for dropdowns
-            loadPolicies();
-
-            // Load buckets for bucket permissions
-            loadBuckets();
+            // Load policies for dropdowns and buckets for bucket permissions
+            listsLoaded = Promise.all([loadPolicies(), loadBuckets()]);
         });
+
+        // The edit form selects from these lists, and loading them clears what is selected.
+        var listsLoaded = Promise.resolve();
 
         // Global variable to store available buckets
         var availableBuckets = [];
@@ -920,6 +920,7 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
         // Edit user function
         async function editUser(username) {
             try {
+                await listsLoaded;
                 const encodedUsername = encodeURIComponent(username);
                 const response = await fetch(basePath(`/api/users/${encodedUsername}`));
                 if (response.ok) {

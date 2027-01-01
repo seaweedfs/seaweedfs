@@ -13,6 +13,8 @@ function element(id) {
         append(...nodes) { this.children.push(...nodes); },
         appendChild(node) { (node.tag === 'option' ? this.options : this.children).push(node); },
         replaceChildren(...nodes) { [this.options, this.children] = [nodes, []]; },
+        set innerHTML(html) { this.replaceChildren(); },
+        cloneNode() { return { ...this }; },
         setAttribute() {},
         addEventListener() {},
         reset() {},
@@ -37,12 +39,13 @@ for (const [, name, id, value] of page.matchAll(/<input[^>]* type="radio" name="
     });
 }
 
-let user, saved, alerts;
+let user, saved, alerts, pageLoaded;
+let policies = async () => ({});
 Object.assign(globalThis, {
     window: globalThis,
     document: {
         getElementById,
-        addEventListener() {},
+        addEventListener(type, listener) { if (type === 'DOMContentLoaded') pageLoaded = listener; },
         createElement: tag => ({ ...element(''), tag }),
         querySelector: query => radios[query.match(/^input\[name="(\w+)"\]:checked$/)[1]].checked,
         querySelectorAll: query => {
@@ -58,9 +61,11 @@ Object.assign(globalThis, {
     setTimeout() {},
     fetch: async (path, request) => {
         if (request) saved = JSON.parse(request.body);
+        if (path === '/api/object-store/policies') return { ok: true, json: () => policies() };
         return { ok: true, json: async () => path.startsWith('/api/users/') ? user : {} };
     },
 });
+console.log = () => {}; // stdout has the results
 console.error = (message, error) => { throw new Error(message, { cause: error }); };
 
 for (const [, script] of page.matchAll(/<script[^>]*>(.*?)<\/script>/gs)) {
@@ -79,7 +84,13 @@ const selected = id => getElementById(id).selectedOptions.map(option => option.v
         if (edit) {
             user = { actions: c.actions, policy_names: c.policies };
             if (c.listed) getElementById('editPolicies').options = c.listed.map(value => ({ value, selected: false }));
+            if (c.slow) {
+                // The list of policies comes when the page has nothing else to do any more.
+                policies = () => new Promise(resolve => setImmediate(() => resolve({ policies: c.slow.map(name => ({ name })) })));
+                pageLoaded();
+            }
             await editUser('dev');
+            if (c.slow) await new Promise(resolve => setImmediate(() => setImmediate(resolve)));
         }
         const shown = { permissions: selected('editActions'), buckets: selected('editSelectedBuckets') };
         if (c.permissions) {
