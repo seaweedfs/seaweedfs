@@ -29,7 +29,8 @@ func TestRestartedMasterLeadsWithoutTheWholeWarmup(t *testing.T) {
 		require.NoError(t, mc.WaitForNodeReady(i, waitTimeout))
 	}
 	time.Sleep(3 * time.Second) // to connect to the leader
-	require.Equal(t, leaderAddr, mc.NodeAddress(leader))
+	_, stillLeads := mc.FindLeader()
+	require.Equal(t, leaderAddr, stillLeads, "test setup: the leader changed")
 
 	mc.StopNode(leader)
 	next, _, err := mc.WaitForNewLeader(leaderAddr, leaderElectionTimeout)
