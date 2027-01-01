@@ -3701,7 +3701,7 @@ func (iam *IdentityAccessManagement) AuthorizeObjectWrite(r *http.Request, ident
 		return s3err.ErrNone
 	}
 	if bucket == "" || objectKey == "" {
-		return s3err.ErrNone
+		return s3err.ErrAccessDenied
 	}
 	errCode := iam.authorizeObjectKeyAction(r, identity, http.MethodPut, s3_constants.ACTION_WRITE, bucket, objectKey, "")
 	if errCode == s3err.ErrNone && len(policy_engine.RequestObjectTags(r)) > 0 {
@@ -3757,7 +3757,7 @@ func (iam *IdentityAccessManagement) AuthorizeObjectAclWrite(r *http.Request, id
 		return s3err.ErrNone
 	}
 	if bucket == "" || objectKey == "" {
-		return s3err.ErrNone
+		return s3err.ErrAccessDenied
 	}
 	return iam.authorizeObjectKeyAction(r, identity, http.MethodPut, s3_constants.ACTION_WRITE_ACP, bucket, objectKey, "")
 }
