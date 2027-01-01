@@ -78,6 +78,9 @@ func TestSyncRuntimePoliciesWithFilerPolicyStore(t *testing.T) {
 	sync(map[string]string{"inline": allow})
 	requireAllowed(false, "config-file policy while the filer cannot be read", "docs", "config", "inline")
 	filer.lookupErr = nil
+	filer.entries["stored.json"] = &filer_pb.Entry{Name: "stored.json", Content: []byte(allow[:20])}
+	sync(nil)
+	requireAllowed(false, "stored policy that cannot be decoded", "docs", "stored")
 	delete(filer.entries, "stored.json")
 	delete(filer.entries, "bucket-policy:pics.json")
 	sync(nil)

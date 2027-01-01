@@ -31,6 +31,10 @@ type CachedStore[T any] struct {
 	listTTL   time.Duration
 }
 
+// ErrUndecodable is the error of a base store for an item whose stored content
+// cannot be decoded. The cached item does not stand in for it.
+var ErrUndecodable = errors.New("stored content cannot be decoded")
+
 // CachedStoreConfig holds configuration for the generic cached store
 type CachedStoreConfig struct {
 	TTL          time.Duration
@@ -90,7 +94,7 @@ func (c *CachedStore[T]) Get(ctx context.Context, filerAddress string, key strin
 	value, err := c.baseStore.Get(ctx, filerAddress, key)
 	if err != nil {
 		if item != nil {
-			if !errors.Is(err, c.notFound) {
+			if !errors.Is(err, c.notFound) && !errors.Is(err, ErrUndecodable) {
 				glog.V(1).Infof("using the expired cache entry of %s, reading it again failed: %v", key, err)
 				return c.copyFunc(item.Value().(T)), nil
 			}

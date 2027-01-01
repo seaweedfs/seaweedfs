@@ -3,6 +3,7 @@ package util
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -89,6 +90,21 @@ func TestCachedStoreReadsExpiredItemsAgain(t *testing.T) {
 	keys, err = cached.List(ctx, "")
 	require.NoError(t, err)
 	require.Empty(t, keys)
+}
+
+// A document that was replaced with one that cannot be decoded stops applying.
+func TestCachedStoreDropsUndecodableItem(t *testing.T) {
+	ctx := context.Background()
+	cached, base := newTestCachedStore(-time.Second)
+	_, err := cached.Get(ctx, "", "a")
+	require.NoError(t, err)
+
+	base.err = fmt.Errorf("item a: %w", ErrUndecodable)
+	_, err = cached.Get(ctx, "", "a")
+	require.ErrorIs(t, err, ErrUndecodable)
+	base.err = errors.New("unavailable")
+	_, err = cached.Get(ctx, "", "a")
+	require.ErrorIs(t, err, base.err, "the earlier item does not come back")
 }
 
 // A write that fails can mean that the cached item is out of date.

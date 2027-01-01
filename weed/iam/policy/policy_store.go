@@ -11,6 +11,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	iamutil "github.com/seaweedfs/seaweedfs/weed/iam/util"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -297,7 +298,7 @@ func (s *FilerPolicyStore) GetPolicy(ctx context.Context, filerAddress string, n
 	// Deserialize policy from JSON
 	var policy PolicyDocument
 	if err := json.Unmarshal(policyData, &policy); err != nil {
-		return nil, fmt.Errorf("failed to deserialize policy: %v", err)
+		return nil, fmt.Errorf("policy %s: %w: %v", name, iamutil.ErrUndecodable, err)
 	}
 
 	return &policy, nil
