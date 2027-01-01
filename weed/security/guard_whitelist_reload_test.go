@@ -97,6 +97,8 @@ func TestReloadWhiteList(t *testing.T) {
 	}
 	reload("[guard]\nwhite_list = [\"10.0.0.2\", \"10.0.0.3\"]\n")
 	requireAdmitted("10.0.0.2", "10.0.0.3")
+	reload("[guard]\nwhite_list = \"10.0.0.1, 10.0.0.2 , 10.0.0.4/32\"\n")
+	requireAdmitted("10.0.0.1", "10.0.0.2", "10.0.0.4")
 	reload("[guard]\nwhite_list = []\n")
 	requireAdmitted(everyone...)
 	start(nil)

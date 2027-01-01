@@ -293,7 +293,7 @@ func (g *Guard) UpdateWhiteList(whiteList []string) {
 	whiteListIp := make(map[string]struct{})
 	whiteListCIDR := make(map[string]*net.IPNet)
 	for _, ip := range whiteList {
-		if strings.TrimSpace(ip) == "" {
+		if ip = strings.TrimSpace(ip); ip == "" {
 			continue
 		}
 		if strings.Contains(ip, "/") {
