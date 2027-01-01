@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"path"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/s3_lifecycle_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
@@ -597,4 +600,52 @@ func TestObjectLockIsNotReadForEachObject(t *testing.T) {
 		require.False(t, enabled)
 	}
 	require.Less(t, f.lookups, 20)
+}
+
+// A delete that cannot read the Object Lock again right before it removes a version
+// fails: the ways to delete that are left do not check the lock.
+func TestVersionStaysWhenObjectLockCannotBeRead(t *testing.T) {
+	for name, remove := range map[string]func(s3a *S3ApiServer, versionId string) bool{
+		"null version": func(s3a *S3ApiServer, _ string) bool {
+			_, code := s3a.deleteVersionedObject(httptest.NewRequest(http.MethodDelete, "/b/k", nil), "b", "k", "null", s3_constants.VersioningSuspended, nil)
+			return code == s3err.ErrInternalError
+		},
+		"suspended": func(s3a *S3ApiServer, _ string) bool {
+			return deleteSuspendedK(s3a) == s3err.ErrInternalError
+		},
+		"lifecycle": func(s3a *S3ApiServer, versionId string) bool {
+			return lifecycleExpire(t, s3a, "k", versionId, s3_lifecycle_pb.ActionKind_NONCURRENT_DAYS) == s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s3a, atOwner, atDefault := suspendedDeleteServer(t)
+			s3a.bucketConfigCache.Remove("b")
+			var versionId string
+			for key, entry := range atDefault.entries {
+				if strings.HasPrefix(key, "/buckets/b/k.versions/") {
+					versionId = string(entry.Extended[s3_constants.ExtVersionIdKey])
+				}
+			}
+			var reads atomic.Int32
+			for _, f := range []*ambiguousPutFiler{atOwner, atDefault} {
+				bucket := f.entries["/buckets/b"]
+				bucket.Extended = map[string][]byte{s3_constants.ExtVersioningKey: []byte(s3_constants.VersioningSuspended)}
+				require.NoError(t, StoreObjectLockConfigurationInExtended(bucket, &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled}))
+				f.beforeLookup = func(key string) {
+					if key != "/buckets/b" {
+						s3a.bucketConfigCache.Remove("b")
+					} else if reads.Add(1) > 1 {
+						f.lookupErr, f.lookupFailKey = status.Error(codes.Internal, "the store is busy"), key
+					}
+				}
+			}
+			require.True(t, remove(s3a, versionId))
+			require.Greater(t, reads.Load(), int32(1))
+			for _, f := range []*ambiguousPutFiler{atOwner, atDefault} {
+				require.Contains(t, f.entries, "/buckets/b/k")
+				require.Contains(t, f.entries, "/buckets/b/k.versions/v_"+versionId)
+				require.NotContains(t, f.entries, "/buckets/b/k.versions/v_null")
+			}
+		})
+	}
 }
