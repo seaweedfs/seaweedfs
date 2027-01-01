@@ -36,6 +36,9 @@ func (store *AbstractSqlStore) ListRecursivePrefixedEntries(ctx context.Context,
 		return "", nil
 	}
 	if err != nil {
+		if errors.Is(err, ErrInvalidBucketName) {
+			return "", nil
+		}
 		return "", fmt.Errorf("findDB %s : %v", dirPath, err)
 	}
 	base := ""
@@ -43,7 +46,7 @@ func (store *AbstractSqlStore) ListRecursivePrefixedEntries(ctx context.Context,
 		base = bucketBase(table)
 	}
 
-	from := strings.TrimSuffix(string(shortPath), "/") + "/" + prefix
+	from := ChildPathPrefix(string(shortPath)) + prefix
 	to, _ := PrefixEnd(from)
 	after := string(startPath)
 	if base != "" {
@@ -73,10 +76,8 @@ func (store *AbstractSqlStore) ListRecursivePrefixedEntries(ctx context.Context,
 		if err = rows.Scan(&dir, &name, &data); err != nil {
 			return lastPath, fmt.Errorf("scan %s: %v", dirPath, err)
 		}
-		if base != "" {
-			dir = base + strings.TrimSuffix(dir, "/")
-		}
-		entry := &filer.Entry{FullPath: util.NewFullPath(dir, name)}
+		// The path as it is keyed: a caller continues from the last one.
+		entry := &filer.Entry{FullPath: util.FullPath(base + ChildPathPrefix(dir) + name)}
 		if err = decode(entry, util.MaybeDecompressData(data)); err != nil {
 			return lastPath, fmt.Errorf("decode %s : %v", entry.FullPath, err)
 		}

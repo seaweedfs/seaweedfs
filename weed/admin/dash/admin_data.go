@@ -70,6 +70,10 @@ type ObjectStoreUser struct {
 	Permissions []string `json:"permissions"`
 	PolicyNames []string `json:"policy_names"`
 	IsStatic    bool     `json:"is_static"` // loaded from static config file, not editable
+
+	// AccessLeft is set by an update that takes access away.
+	AccessLeft      []AccessLeft `json:"access_left,omitempty"`
+	AccessLeftError string       `json:"access_left_error,omitempty"`
 }
 
 type ObjectStoreUsersData struct {
@@ -123,6 +127,11 @@ type UserDetails struct {
 	InlinePolicyNames []string        `json:"inline_policy_names"`
 	AccessKeys        []AccessKeyInfo `json:"access_keys"`
 	Groups            []string        `json:"groups"`
+	GroupPolicies     []string        `json:"group_policies"`
+	// PoliciesDecide is set if a policy applies. The Actions for S3 then have
+	// no effect, except Admin for all buckets.
+	PoliciesDecide bool   `json:"policies_decide"`
+	PoliciesError  string `json:"policies_error,omitempty"` // some could not be read
 }
 
 // RoleReadOnly is the session role assigned to read-only (view-only) admin

@@ -12,6 +12,7 @@ import (
 
 	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
 // OAuthTokenResponse is the response for POST /oauth/token.
@@ -162,7 +163,7 @@ func (s *Server) authenticateBearerKey(r *http.Request) (string, interface{}, st
 		return "", nil, "", "", false
 	}
 	tokenString := strings.TrimSpace(auth[7:])
-	if tokenString == "" {
+	if tokenString == "" || len(tokenString) > security.MaxTokenLength {
 		return "", nil, "", "", false
 	}
 

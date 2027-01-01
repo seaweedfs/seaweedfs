@@ -96,7 +96,7 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 	root := extractZipRoot(r)
 
 	query := r.URL.Query()
-	chunkSize := fs.requestChunkSize(query)
+	chunkSize := fs.extractChunkSize(query)
 
 	// x-seaweedfs-destination picks storage rules for a logical destination
 	// while members land under the request path, mirroring PostHandler. The

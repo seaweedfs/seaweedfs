@@ -172,7 +172,8 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 	// tokens minted before the binding existed.
 	if storedKey, storedSecret := s3_constants.StoredCredentialFromContext(ctx); storedKey != "" {
 		request.BoundAccessKeyId = storedKey
-		request.BoundAccessKeyFingerprint = s3_constants.StoredCredentialFingerprint(s3a.iam.stsSigningKey(), storedKey, storedSecret)
+		signingKey, _ := s3a.iam.stsSigningKeys()
+		request.BoundAccessKeyFingerprint = s3_constants.StoredCredentialFingerprint(signingKey, storedKey, storedSecret)
 	}
 	duration, shortened := s3a.icebergVendDuration(stsService, requestedSeconds)
 	if duration > 0 {
@@ -238,11 +239,13 @@ func (iam *IdentityAccessManagement) stsService() *sts.STSService {
 	return manager.GetSTSService()
 }
 
-func (iam *IdentityAccessManagement) stsSigningKey() []byte {
-	if s := iam.stsService(); s != nil && s.Config != nil {
-		return s.Config.SigningKey
+// stsSigningKeys returns the key that signs sessions, and the previous one if it
+// is still accepted.
+func (iam *IdentityAccessManagement) stsSigningKeys() (signingKey, previousKey []byte) {
+	if s := iam.stsService(); s != nil {
+		return s.SigningKeys()
 	}
-	return nil
+	return nil, nil
 }
 
 // tablePrefixSessionPolicy narrows a session to one table's files plus the
