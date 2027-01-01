@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/streaming"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
@@ -105,6 +106,9 @@ func (g *AzureSink) DeleteEntry(key string, isDirectory, deleteIncludeChunks boo
 	if isDirectory {
 		key = key + "/"
 	}
+	if utf8.RuneCountInString(key) > sink.MaxObjectKeyLength {
+		return nil
+	}
 
 	blobClient := g.client.ServiceClient().NewContainerClient(g.container).NewBlobClient(key)
 	ctxDelete, cancelDelete := context.WithTimeout(context.Background(), azure.DefaultAzureOpTimeout)
@@ -129,6 +133,9 @@ func (g *AzureSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []
 
 	if entry.IsDirectory {
 		return nil
+	}
+	if utf8.RuneCountInString(key) > sink.MaxObjectKeyLength {
+		return fmt.Errorf("azure %s/%s: %w", g.container, key, filer_pb.ErrEntryNameTooLong)
 	}
 	if skip, err := repl_util.SkipRemoteOnly(key, entry); skip || err != nil {
 		return err
