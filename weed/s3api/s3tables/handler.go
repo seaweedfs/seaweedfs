@@ -593,6 +593,25 @@ func (h *S3TablesHandler) readRequestBody(r *http.Request, v interface{}) error 
 		return fmt.Errorf("failed to decode request: %w", err)
 	}
 
+	var metadata *TableMetadata
+	switch req := v.(type) {
+	case *CreateTableRequest:
+		metadata = req.Metadata
+	case *RegisterTableRequest:
+		metadata = req.Metadata
+	case *UpdateTableRequest:
+		metadata = req.Metadata
+	case *CreateViewRequest:
+		metadata = req.Metadata
+	case *UpdateViewRequest:
+		metadata = req.Metadata
+	}
+	if metadata != nil {
+		if err := CheckMetadataNesting(metadata.FullMetadata); err != nil {
+			return fmt.Errorf("invalid metadata: %w", err)
+		}
+	}
+
 	return nil
 }
 

@@ -148,7 +148,7 @@ func (s *Server) handleCreateNamespace(w http.ResponseWriter, r *http.Request) {
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 
 	var req CreateNamespaceRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body")
 		return
 	}
@@ -257,7 +257,7 @@ func (s *Server) handleUpdateNamespaceProperties(w http.ResponseWriter, r *http.
 	}
 
 	var req UpdateNamespacePropertiesRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body")
 		return
 	}

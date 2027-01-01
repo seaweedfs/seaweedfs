@@ -26,7 +26,7 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req UpdateViewRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+err.Error())
 		return
 	}
@@ -35,6 +35,7 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 	bucketARN := buildTableBucketARN(bucketName)
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 
+	var updates view.Updates
 	const maxCommitAttempts = 3
 	for attempt := 1; attempt <= maxCommitAttempts; attempt++ {
 		getResp, err := s.getView(r, namespace, viewName)
@@ -52,12 +53,22 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
+		if len(req.Updates) > 0 && updates == nil {
+			if err := json.Unmarshal(req.Updates, &updates); err != nil {
+				writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+err.Error())
+				return
+			}
+		}
+		if max(len(updates), len(req.Requirements)) > maxCommitUpdates {
+			writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+errTooManyUpdates.Error())
+			return
+		}
 		if getResp.Metadata == nil || len(getResp.Metadata.FullMetadata) == 0 {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "view has no metadata")
 			return
 		}
 
-		currentMetadata, err := view.ParseMetadataBytes(getResp.Metadata.FullMetadata)
+		currentMetadata, err := s3tables.ParseViewMetadata(getResp.Metadata.FullMetadata)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to parse current view metadata: "+err.Error())
 			return
@@ -75,7 +86,7 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to create view metadata builder: "+err.Error())
 			return
 		}
-		for _, update := range req.Updates {
+		for _, update := range updates {
 			if err := update.Apply(builder); err != nil {
 				writeError(w, http.StatusBadRequest, "BadRequestException", "Failed to apply update: "+err.Error())
 				return
@@ -95,6 +106,10 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 		metadataBytes, err := json.Marshal(newMetadata)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to serialize view metadata: "+err.Error())
+			return
+		}
+		if err := s3tables.CheckMetadataNesting(metadataBytes); err != nil {
+			writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
 			return
 		}
 
