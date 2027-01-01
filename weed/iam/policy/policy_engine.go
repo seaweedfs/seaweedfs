@@ -1563,7 +1563,7 @@ func isRoundedIn(key, value string, expectedValues interface{}) bool {
 	key = strings.ToLower(key)
 	service, _, _ := strings.Cut(key, ":")
 	if slices.Contains(serviceKeyPrefixes, service) && !strings.HasPrefix(key, "aws:principaltag/") ||
-		strings.HasSuffix(key, ":sub") || strings.Trim(value, "0123456789+-.eE") != "" {
+		key == "sub" || strings.HasSuffix(key, ":sub") || strings.Trim(value, "0123456789+-.eE") != "" {
 		return false
 	}
 	return slices.ContainsFunc(conditionItems(expectedValues), func(expected interface{}) bool {
