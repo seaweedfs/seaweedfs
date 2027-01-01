@@ -1273,9 +1273,9 @@ func eachDirEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, dir s
 // CatalogRecordRoot returns the directory the catalog record at recordPath
 // keeps its files under: the one its metadata location names inside the
 // bucket, else the warehouse location assigned at create, else its own path.
-func CatalogRecordRoot(bucketName, recordPath, metadataLocation, warehouseLocation string) string {
+func CatalogRecordRoot(bucketName, recordPath, format, metadataLocation, warehouseLocation string) string {
 	bucketPath := GetTableBucketPath(bucketName) + "/"
-	if dir := TableDataDirFromMetadataLocation(metadataLocation); strings.HasPrefix(dir, bucketPath) {
+	if dir := TableDataDir(format, metadataLocation); strings.HasPrefix(dir, bucketPath) {
 		return dir
 	}
 	if dir := warehouseDir(warehouseLocation); strings.HasPrefix(dir, bucketPath) {
@@ -1294,14 +1294,14 @@ func warehouseDir(warehouseLocation string) string {
 
 // root returns the directory the record at recordPath keeps its files under.
 func (m *tableMetadataInternal) root(bucketName, recordPath string) string {
-	return CatalogRecordRoot(bucketName, recordPath, m.MetadataLocation, m.WarehouseLocation)
+	return CatalogRecordRoot(bucketName, recordPath, m.Format, m.MetadataLocation, m.WarehouseLocation)
 }
 
 // requireLocation returns a conflict unless the record at the given name keeps
 // its files at location, an s3:// directory. A rename or a commit never moves
 // them, so the location tells records apart that held one name in turn.
 func (m *tableMetadataInternal) requireLocation(location, bucketName, namespaceName, name string) error {
-	own := TableLocation(GetTableResponse{MetadataLocation: m.MetadataLocation, WarehouseLocation: m.WarehouseLocation}, bucketName, []string{namespaceName}, name)
+	own := TableLocation(GetTableResponse{Format: m.Format, MetadataLocation: m.MetadataLocation, WarehouseLocation: m.WarehouseLocation}, bucketName, []string{namespaceName}, name)
 	location = strings.TrimRight(location, "/")
 	// a Lance reader takes the stored location as it is, also from a record
 	// without a format
@@ -1356,11 +1356,12 @@ func AppendCatalogRecordRoots(roots map[string][]string, bucketName, namespacePa
 			continue
 		}
 		var record struct {
+			Format            string `json:"format"`
 			MetadataLocation  string `json:"metadataLocation"`
 			WarehouseLocation string `json:"warehouseLocation"`
 		}
 		_ = json.Unmarshal(data, &record)
-		roots[recordPath] = append(roots[recordPath], CatalogRecordRoot(bucketName, recordPath, record.MetadataLocation, record.WarehouseLocation))
+		roots[recordPath] = append(roots[recordPath], CatalogRecordRoot(bucketName, recordPath, record.Format, record.MetadataLocation, record.WarehouseLocation))
 	}
 }
 

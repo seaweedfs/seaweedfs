@@ -92,11 +92,7 @@ func parseS3Location(location string) (bucketName, tablePath string, err error) 
 }
 
 func tableLocationFromMetadataLocation(metadataLocation string) string {
-	trimmed := strings.TrimSuffix(metadataLocation, "/")
-	if idx := strings.LastIndex(trimmed, "/metadata/"); idx != -1 {
-		return trimmed[:idx]
-	}
-	return trimmed
+	return s3tables.LocationRoot(s3tables.FormatIceberg, metadataLocation)
 }
 
 // legacyTableUUID stands in for the UUID of a table whose record carries

@@ -382,7 +382,7 @@ func (s *Server) planCreateTable(ctx context.Context, bucketName string, namespa
 	}
 	// Registration confines the location to the table's namespace, but both
 	// branches write, and stage-create vends credentials, before it runs.
-	if err := s3tables.ValidateMetadataLocation(metadataLocation, bucketName, flattenNamespacePath(namespace)); err != nil {
+	if err := s3tables.ValidateMetadataLocation(s3tables.FormatIceberg, metadataLocation, bucketName, flattenNamespacePath(namespace)); err != nil {
 		return nil, &icebergRequestError{http.StatusBadRequest, "BadRequestException", err.Error()}
 	}
 	if clientLocation != "" {
@@ -529,7 +529,7 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid metadata-location: "+err.Error())
 		return
 	}
-	if authErr := s.tablesManager.AuthorizeRegisterTable(r.Context(), s.filerClient, &s3tables.RegisterTableRequest{
+	if authErr := s.tablesManager.AuthorizeRegisterTable(r.Context(), s.filerClient, &s3tables.CreateTableRequest{
 		TableBucketARN:   bucketARN,
 		Namespace:        namespace,
 		Name:             req.Name,
@@ -996,7 +996,7 @@ func (s *Server) handleDropTable(w http.ResponseWriter, r *http.Request) {
 	// delete, so we can purge data files afterwards. The catalog is the
 	// authoritative owner of this mapping — if the table is not registered,
 	// there is nothing to clean up and DeleteTable will return NoSuchTable.
-	var storedMetadataLocation, storedVersionToken string
+	var storedFormat, storedMetadataLocation, storedVersionToken string
 	var storedCreatedAt time.Time
 	lookupReq := &s3tables.GetTableRequest{
 		TableBucketARN: bucketARN,
@@ -1009,6 +1009,7 @@ func (s *Server) handleDropTable(w http.ResponseWriter, r *http.Request) {
 		return s.tablesManager.Execute(r.Context(), mgrClient, "GetTable", lookupReq, &lookupResp, identityName)
 	})
 	if lookupErr == nil {
+		storedFormat = lookupResp.Format
 		storedMetadataLocation = lookupResp.MetadataLocation
 		storedCreatedAt = lookupResp.CreatedAt
 		storedVersionToken = lookupResp.VersionToken
@@ -1042,7 +1043,7 @@ func (s *Server) handleDropTable(w http.ResponseWriter, r *http.Request) {
 	// told us a location: if GetTable above failed, there is no mapping to
 	// trust and we leave storage alone, as we do for one in another bucket.
 	if storedMetadataLocation != "" {
-		if tableLoc := tableLocationFromMetadataLocation(storedMetadataLocation); tableLoc != "" {
+		if tableLoc := s3tables.LocationRoot(storedFormat, storedMetadataLocation); tableLoc != "" {
 			if dataBucket, dataPath, parseErr := parseS3Location(tableLoc); parseErr == nil && dataBucket == bucketName {
 				var holdsFiles func(filer_pb.SeaweedFilerClient, string) (bool, error)
 				if !storedCreatedAt.IsZero() {
