@@ -303,6 +303,10 @@ type SessionInfo struct {
 	// RequestContext contains additional request context for policy evaluation
 	RequestContext map[string]interface{} `json:"requestContext,omitempty"`
 
+	// IssuedContext is the request context that the session was issued with,
+	// without the claims that describe the token itself
+	IssuedContext map[string]interface{} `json:"-"`
+
 	// CreatedAt is when the session was created
 	CreatedAt time.Time `json:"createdAt"`
 
@@ -607,9 +611,9 @@ func (s *STSService) AssumeRoleWithWebIdentity(ctx context.Context, request *Ass
 
 	// 1. Validate the web identity token with appropriate provider. The role
 	// ARN's account scopes which IAM-managed record may validate the token —
-	// see lookupOIDCProviderForAccount. ParseRoleARN returns "" when the
-	// caller passed a legacy or claim-based ARN, in which case lookup falls
-	// back to a global (account-less) record only.
+	// see lookupOIDCProviderForAccount. The IAM manager sets it to that of the
+	// stored role. A claim-based ARN has none, and lookup falls back to a
+	// global (account-less) record only.
 	roleAccountID := utils.ParseRoleARN(request.RoleArn).AccountID
 	externalIdentity, provider, err := s.validateWebIdentityToken(ctx, request.WebIdentityToken, roleAccountID)
 	if err != nil {
@@ -669,7 +673,42 @@ func (s *STSService) AssumeRoleWithWebIdentity(ctx context.Context, request *Ass
 		Subject:       externalIdentity.UserID,
 	}
 
-	// Create request context from identity attributes for policy evaluation
+	// Create rich JWT claims with all session information
+	sessionClaims := NewSTSSessionClaims(sessionId, s.Config.Issuer, expiresAt).
+		WithSessionName(request.RoleSessionName).
+		WithRoleInfo(effectiveRoleArn, assumedRoleUser.Arn, assumedRoleUser.Arn).
+		WithRoleId(request.RoleId).
+		WithIdentityProvider(provider.Name(), externalIdentity.UserID, externalIdentity.Issuer).
+		WithMaxDuration(sessionDuration).
+		WithRequestContext(WebIdentityRequestContext(externalIdentity))
+	if claimMode {
+		sessionClaims.WithPolicies(externalIdentity.ClaimPolicies)
+	}
+	if parentUser := ComputeParentUser(externalIdentity.UserID, externalIdentity.Issuer); parentUser != "" {
+		sessionClaims.WithParentUser(parentUser)
+	}
+	if sessionPolicy != "" {
+		sessionClaims.WithSessionPolicy(sessionPolicy)
+	}
+
+	// Generate self-contained JWT token with all session information
+	jwtToken, err := s.tokenGenerator.GenerateJWTWithClaims(sessionClaims)
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate JWT session token: %w", err)
+	}
+	credentials.SessionToken = jwtToken
+
+	// 6. Build and return response (no session storage needed!)
+
+	return &AssumeRoleResponse{
+		Credentials:     credentials,
+		AssumedRoleUser: assumedRoleUser,
+	}, nil
+}
+
+// WebIdentityRequestContext returns what policies can know of a web identity. It
+// is the same for a session and for a token that is used without one.
+func WebIdentityRequestContext(externalIdentity *providers.ExternalIdentity) map[string]interface{} {
 	requestContext := make(map[string]interface{}, len(externalIdentity.Attributes)+3)
 
 	// Add generic attributes (including preferred_username, etc.)
@@ -717,8 +756,10 @@ func (s *STSService) AssumeRoleWithWebIdentity(ctx context.Context, request *Ass
 		// Surface as aws:userid so policies can reference it directly without
 		// caring about token-rotation churn.
 		requestContext["aws:userid"] = parentUser
+		requestContext["aws:username"] = externalIdentity.UserID
 	} else {
 		delete(requestContext, "aws:userid")
+		delete(requestContext, "aws:username")
 	}
 
 	// Surface principal session tags as aws:PrincipalTag/<key>. The OIDC
@@ -730,37 +771,7 @@ func (s *STSService) AssumeRoleWithWebIdentity(ctx context.Context, request *Ass
 		requestContext["aws:PrincipalTag/"+k] = v
 	}
 
-	// Create rich JWT claims with all session information
-	sessionClaims := NewSTSSessionClaims(sessionId, s.Config.Issuer, expiresAt).
-		WithSessionName(request.RoleSessionName).
-		WithRoleInfo(effectiveRoleArn, assumedRoleUser.Arn, assumedRoleUser.Arn).
-		WithRoleId(request.RoleId).
-		WithIdentityProvider(provider.Name(), externalIdentity.UserID, externalIdentity.Issuer).
-		WithMaxDuration(sessionDuration).
-		WithRequestContext(requestContext)
-	if claimMode {
-		sessionClaims.WithPolicies(externalIdentity.ClaimPolicies)
-	}
-	if parentUser != "" {
-		sessionClaims.WithParentUser(parentUser)
-	}
-	if sessionPolicy != "" {
-		sessionClaims.WithSessionPolicy(sessionPolicy)
-	}
-
-	// Generate self-contained JWT token with all session information
-	jwtToken, err := s.tokenGenerator.GenerateJWTWithClaims(sessionClaims)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate JWT session token: %w", err)
-	}
-	credentials.SessionToken = jwtToken
-
-	// 6. Build and return response (no session storage needed!)
-
-	return &AssumeRoleResponse{
-		Credentials:     credentials,
-		AssumedRoleUser: assumedRoleUser,
-	}, nil
+	return requestContext
 }
 
 // AssumeRoleWithCredentials assumes a role using username/password credentials
@@ -914,6 +925,10 @@ type AssumeRoleForPrincipalRequest struct {
 	// Principal identifies the already-authenticated caller.
 	Principal string
 
+	// UserName and ParentUser are the aws:username and the aws:userid that policies
+	// know the caller by, if it is a session or an OIDC user.
+	UserName, ParentUser string
+
 	// RoleSessionName names the session.
 	RoleSessionName string
 
@@ -997,6 +1012,9 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 		func(c *STSSessionClaims) {
 			c.WithSourceAccessKeyId(request.SourceAccessKeyId)
 			c.WithBoundAccessKey(request.BoundAccessKeyId, request.BoundAccessKeyFingerprint)
+			if request.UserName != "" {
+				c.WithUser(request.UserName, request.ParentUser)
+			}
 		})
 }
 

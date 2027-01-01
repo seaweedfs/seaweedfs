@@ -116,6 +116,12 @@ func prefixObjectSource(entry *filer_pb.Entry, object string) *filer_pb.Entry {
 	return flattened
 }
 
+// PrefixObjectSource exposes prefixObjectSource to callers outside this package
+// (e.g. filer.backup's flattener).
+func PrefixObjectSource(entry *filer_pb.Entry) *filer_pb.Entry {
+	return prefixObjectSource(entry, "")
+}
+
 // classifyCopySourceError maps a copy-source lookup to an S3 error: a missing
 // or directory source is NoSuchKey like AWS, but a transient store error
 // becomes a retryable 5xx so a resumable copy/commit survives a blip.
@@ -1094,6 +1100,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 	default:
 		cleanupVersioningMetadata(dstEntry.Extended)
 		dstEntry.Extended[s3_constants.ExtETagKey] = []byte(etag)
+		s3a.markNotVersion(normalizedObject, dstEntry)
 
 		// Copy source reads resolve on the key's write owner, so a copy
 		// destination must commit there too — a destination written to the

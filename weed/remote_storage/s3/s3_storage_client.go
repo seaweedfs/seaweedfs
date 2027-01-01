@@ -335,6 +335,7 @@ func (s *s3RemoteStorageClient) downloadConcurrency() int {
 }
 
 var _ = remote_storage.RemoteStorageClient(&s3RemoteStorageClient{})
+var _ = remote_storage.RemoteStorageKeyChecker(&s3RemoteStorageClient{})
 
 func (s *s3RemoteStorageClient) Traverse(remote *remote_pb.RemoteStorageLocation, visitFn remote_storage.VisitFunc) (err error) {
 
@@ -476,6 +477,20 @@ func (s *s3RemoteStorageClient) StatFile(loc *remote_pb.RemoteStorageLocation) (
 	// a HeadObject response is authoritative: no header means no encoding
 	remoteEntry.RemoteContentEncoding = aws.String(aws.StringValue(resp.ContentEncoding))
 	return remoteEntry, nil
+}
+
+// StoresKey lists with the key as prefix: the key itself sorts first.
+func (s *s3RemoteStorageClient) StoresKey(loc *remote_pb.RemoteStorageLocation) (bool, error) {
+	key := loc.Path[1:]
+	resp, err := s.conn.ListObjectsV2(&s3.ListObjectsV2Input{
+		Bucket:  aws.String(loc.Bucket),
+		Prefix:  aws.String(key),
+		MaxKeys: aws.Int64(1),
+	})
+	if err != nil {
+		return false, fmt.Errorf("list s3 %s%s: %w", loc.Bucket, loc.Path, err)
+	}
+	return len(resp.Contents) > 0 && aws.StringValue(resp.Contents[0].Key) == key, nil
 }
 
 func (s *s3RemoteStorageClient) ReadFile(loc *remote_pb.RemoteStorageLocation, offset int64, size int64) (data []byte, err error) {

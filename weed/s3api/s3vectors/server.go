@@ -53,6 +53,9 @@ func NewServer(filerClient FilerClient, authenticator S3Authenticator, vectors v
 	if authenticator != nil {
 		manager.SetDefaultAllow(authenticator.DefaultAllow())
 	}
+	if checker, ok := authenticator.(s3tables.SharedPrincipalChecker); ok {
+		manager.SetSharedPrincipalChecker(checker.SharesCatalogPrincipal)
+	}
 	// Bookkeeping calls that ride along an operation the catalog already
 	// authorizes — format lookups, the implicit index namespace — must not
 	// demand read grants the API does not require.
@@ -197,6 +200,9 @@ func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 		case s3err.ErrNone:
 		case s3err.ErrEntityTooLarge:
 			writeError(w, http.StatusBadRequest, "ValidationException", errRequestBodyTooLarge.Error())
+			return
+		case s3err.ErrSignatureVersionNotSupported:
+			writeError(w, http.StatusBadRequest, "ValidationException", s3err.GetAPIError(errCode).Description)
 			return
 		default:
 			writeError(w, http.StatusForbidden, "AccessDenied", "authentication failed")

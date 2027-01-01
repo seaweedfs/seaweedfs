@@ -77,6 +77,11 @@ func (h *PolicyHandlers) CreatePolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := policy_engine.ValidatePolicy(&req.Document.PolicyDocument); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid policy document: "+err.Error())
+		return
+	}
+
 	// Check if policy already exists
 	existingPolicy, err := h.adminServer.GetPolicy(req.Name)
 	if err != nil {
@@ -136,6 +141,11 @@ func (h *PolicyHandlers) UpdatePolicy(w http.ResponseWriter, r *http.Request) {
 	var req dash.UpdatePolicyRequest
 	if err := decodeJSONBody(newJSONMaxReader(w, r), &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "Invalid request: "+err.Error())
+		return
+	}
+
+	if err := policy_engine.ValidatePolicy(&req.Document.PolicyDocument); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid policy document: "+err.Error())
 		return
 	}
 
@@ -252,6 +262,11 @@ func (h *PolicyHandlers) ValidatePolicy(w http.ResponseWriter, r *http.Request) 
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Statement %d: cannot specify both Principal and NotPrincipal", i+1))
 			return
 		}
+	}
+
+	if err := policy_engine.ValidatePolicy(&req.Document.PolicyDocument); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid policy document: "+err.Error())
+		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{

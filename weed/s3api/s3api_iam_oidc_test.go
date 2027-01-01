@@ -70,6 +70,21 @@ func newOIDCTestAPI(t *testing.T) (*EmbeddedIamApiForTest, *integration.IAMManag
 	return api, mgr
 }
 
+// createOIDCTestProvider adds a provider through the API, which may change it,
+// unlike those of the config file, and returns its ARN.
+func createOIDCTestProvider(t *testing.T, api *EmbeddedIamApiForTest) string {
+	t.Helper()
+	values := url.Values{}
+	values.Set("Action", actionCreateOpenIDConnectProvider)
+	values.Set("Url", "https://idp.example")
+	values.Set("ClientIDList.member.1", "client-idp")
+	resp, iamErr := api.ExecuteAction(context.Background(), values, true, "")
+	if iamErr != nil {
+		t.Fatalf("create: %v", iamErr.Error)
+	}
+	return resp.(*iamlib.CreateOpenIDConnectProviderResponse).CreateOpenIDConnectProviderResult.OpenIDConnectProviderArn
+}
+
 func TestListOpenIDConnectProviders(t *testing.T) {
 	api, _ := newOIDCTestAPI(t)
 	values := url.Values{}
@@ -263,7 +278,7 @@ func TestCreateOpenIDConnectProviderConflict(t *testing.T) {
 	api, _ := newOIDCTestAPI(t)
 	values := url.Values{}
 	values.Set("Action", actionCreateOpenIDConnectProvider)
-	values.Set("Url", "https://accounts.google.com") // already mirrored from static config
+	values.Set("Url", "https://accounts.google.com") // a provider of the static config
 	values.Set("ClientIDList.member.1", "x")
 
 	_, iamErr := api.ExecuteAction(context.Background(), values, true, "")
@@ -277,7 +292,7 @@ func TestCreateOpenIDConnectProviderConflict(t *testing.T) {
 
 func TestDeleteOpenIDConnectProvider(t *testing.T) {
 	api, _ := newOIDCTestAPI(t)
-	arn := "arn:aws:iam::111122223333:oidc-provider/accounts.google.com"
+	arn := createOIDCTestProvider(t, api)
 
 	values := url.Values{}
 	values.Set("Action", actionDeleteOpenIDConnectProvider)
@@ -301,7 +316,7 @@ func TestDeleteOpenIDConnectProvider(t *testing.T) {
 
 func TestAddRemoveClientID(t *testing.T) {
 	api, _ := newOIDCTestAPI(t)
-	arn := "arn:aws:iam::111122223333:oidc-provider/accounts.google.com"
+	arn := createOIDCTestProvider(t, api)
 
 	add := url.Values{}
 	add.Set("Action", actionAddClientIDToOpenIDConnectProvider)
@@ -338,7 +353,7 @@ func TestAddRemoveClientID(t *testing.T) {
 	}
 	resp, _ = api.ExecuteAction(context.Background(), getValues, true, "")
 	got = resp.(*iamlib.GetOpenIDConnectProviderResponse).GetOpenIDConnectProviderResult.ClientIDList
-	if len(got) != 1 || got[0] != "client-google" {
+	if len(got) != 1 || got[0] != "client-idp" {
 		t.Fatalf("unexpected clients after remove: %v", got)
 	}
 
@@ -350,7 +365,7 @@ func TestAddRemoveClientID(t *testing.T) {
 
 func TestUpdateThumbprintAndTags(t *testing.T) {
 	api, _ := newOIDCTestAPI(t)
-	arn := "arn:aws:iam::111122223333:oidc-provider/accounts.google.com"
+	arn := createOIDCTestProvider(t, api)
 
 	upd := url.Values{}
 	upd.Set("Action", actionUpdateOpenIDConnectProviderThumbprint)

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam"
 	s3const "github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
@@ -357,7 +358,7 @@ func (p *PolicyDocument) UnmarshalJSON(data []byte) error {
 // SubmittedPolicy is a policy that a caller sends to be stored. An element that
 // no policy has is an error in it, as in AWS: dropped like in a stored policy, a
 // misspelt Condition would leave a statement that allows more than its author
-// wrote.
+// wrote. So is a name or an operator with which a statement never matches.
 type SubmittedPolicy struct{ PolicyDocument }
 
 // UnmarshalJSON implements json.Unmarshaler for SubmittedPolicy
@@ -386,7 +387,35 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 			return fmt.Errorf("statement %d: %w", i, err)
 		}
 	}
+	for i := range doc.Statement {
+		if err := refuseNeverMatching(&doc.Statement[i]); err != nil {
+			return fmt.Errorf("statement %d: %w", i, err)
+		}
+	}
 	p.PolicyDocument = doc
+	return nil
+}
+
+// refuseNeverMatching is not a part of ValidatePolicy: that is for stored policies
+// too, which would be left out with their other statements.
+func refuseNeverMatching(stmt *PolicyStatement) error {
+	for _, element := range []struct {
+		name  string
+		names []string
+	}{
+		{"Action", stmt.Action.Strings()}, // "" for null, too
+		{"Resource", stmt.Resource.Strings()},
+		{"NotResource", stmt.NotResource.Strings()},
+	} {
+		if slices.Contains(element.names, "") {
+			return fmt.Errorf("%s must not be empty", element.name)
+		}
+	}
+	for operator := range stmt.Condition {
+		if err := CheckOperator(operator); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -619,6 +648,29 @@ func CanonicalIAMResource(resource string) string {
 		return "arn:aws:iam:::" + name
 	}
 	return resource
+}
+
+// MatchesResourceARN reports whether a policy names the resource, for the matcher of a
+// Resource or NotResource. The ARN of a user, role or federated user with its account is
+// also named without one or with the placeholder for it. Another account is another resource.
+func MatchesResourceARN(resource string, match func(string) bool) bool {
+	if match(resource) {
+		return true
+	}
+	isIAM := strings.HasPrefix(resource, "arn:aws:iam::")
+	if !isIAM && !strings.HasPrefix(resource, "arn:aws:sts::") {
+		return false
+	}
+	prefix, rest := resource[:len("arn:aws:iam::")], resource[len("arn:aws:iam::"):]
+	account, name, _ := strings.Cut(rest, ":")
+	named := strings.HasPrefix(name, "federated-user/")
+	if isIAM {
+		named = strings.HasPrefix(name, "user/") || strings.HasPrefix(name, "role/")
+	}
+	if account == "" || !named {
+		return false
+	}
+	return match(prefix+":"+name) || match(prefix+iam.DefaultAccountID+":"+name) || match(prefix+name)
 }
 
 // compileStatement compiles a single policy statement
@@ -949,7 +1001,7 @@ func (cs *CompiledStatement) matchesPrincipalSet(args *PolicyEvaluationArgs, pri
 			return true
 		}
 	}
-	expand := func(v string) string { return SubstituteVariables(v, args.Conditions, args.Claims) }
+	expand := policyVariableLookup(args.Conditions, args.Claims)
 	for _, pattern := range dynamic {
 		if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, principal, false) {
 			return true

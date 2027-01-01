@@ -147,7 +147,7 @@ func TestViewAuthAnswers(t *testing.T) {
 			"no namespace metadata": noNamespace, "unfinished namespace": noNamespace,
 			"corrupt namespace metadata":                 internal("failed to check namespace: failed to unmarshal namespace metadata: " + truncatedMsg),
 			"namespace policy":                           ok,
-			"corrupt namespace metadata and bucket tags": internal("failed to unmarshal namespace metadata: json: " + notObjectMsg)})},
+			"corrupt namespace metadata and bucket tags": internal("failed to fetch policies: failed to unmarshal tags: " + truncatedMsg)})},
 		{"UpdateView", func(r target) interface{} {
 			return &UpdateViewRequest{TableBucketARN: r.arn, Namespace: []string{r.namespace}, Name: r.name,
 				VersionToken: r.token, MetadataLocation: "s3://" + r.bucket + "/" + r.namespace + "/" + r.name + "/metadata/v2.metadata.json"}

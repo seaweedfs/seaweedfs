@@ -279,30 +279,45 @@ func (s3a *S3ApiServer) healVersionsPointer(bucket, object string) error {
 	if versionsEntry == nil {
 		return nil
 	}
-	fileBytes := versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]
-	if len(fileBytes) == 0 {
+	storedFile := string(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey])
+	latestFile := s3_constants.LatestVersionFileName(versionsEntry.Extended)
+	switch {
+	case storedFile == "":
 		// Left by a null version delete whose repoint failed, or the null
 		// version is current: the repoint tells.
 		return s3a.repointEmptyLatestPointer(bucket, object)
-	}
-	latestFile := string(fileBytes)
-	if _, probeErr := s3a.getEntry(bucketDir+"/"+versionsObjectPath, latestFile); probeErr == nil {
-		// Pointer is consistent.
-		return nil
-	} else if !errors.Is(probeErr, filer_pb.ErrNotFound) && status.Code(probeErr) != codes.NotFound {
-		// Transient — surface so the reconciler retries with backoff
-		// rather than invoking heal on a possibly-incomplete listing
-		// (which could rewrite the pointer to an older version).
-		return fmt.Errorf("probe latest version %s/%s/%s: %w", bucket, object, latestFile, probeErr)
-	}
-	if graceLeft := versionPointerGraceLeft(versionsEntry); graceLeft > 0 {
-		return versionPointerInFlightError{graceLeft: graceLeft}
-	}
-	// Reuse the read-path heal so behaviour stays identical: it will
-	// repair the pointer to the newest remaining version, or clear it
-	// when nothing valid remains.
-	if _, healErr := s3a.healStaleLatestVersionPointer(bucket, object, versionsEntry, latestFile); healErr != nil {
-		return healErr
+	case latestFile == "":
+		// The name is no file of the folder: repaired as by a read, which also
+		// goes by the time of a null delete marker.
+		entry, err := s3a.recoverLatestVersionWithoutPointer(bucket, object, versionsEntry)
+		if isObjectEntryMiss(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if versionIdOrNull(entry) == "null" && string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) != "true" {
+			return nil // the null object is current, which leaves the pointer alone
+		}
+	default:
+		if _, probeErr := s3a.getEntry(bucketDir+"/"+versionsObjectPath, latestFile); probeErr == nil {
+			// Pointer is consistent.
+			return nil
+		} else if !errors.Is(probeErr, filer_pb.ErrNotFound) && status.Code(probeErr) != codes.NotFound {
+			// Transient — surface so the reconciler retries with backoff
+			// rather than invoking heal on a possibly-incomplete listing
+			// (which could rewrite the pointer to an older version).
+			return fmt.Errorf("probe latest version %s/%s/%s: %w", bucket, object, latestFile, probeErr)
+		}
+		if graceLeft := versionPointerGraceLeft(versionsEntry); graceLeft > 0 {
+			return versionPointerInFlightError{graceLeft: graceLeft}
+		}
+		// Reuse the read-path heal so behaviour stays identical: it will
+		// repair the pointer to the newest remaining version, or clear it
+		// when nothing valid remains.
+		if _, healErr := s3a.healStaleLatestVersionPointer(bucket, object, versionsEntry, latestFile); healErr != nil {
+			return healErr
+		}
 	}
 	// The heal also succeeds when it answered the read but left the pointer
 	// alone, e.g. while the write owner is away.
@@ -313,8 +328,8 @@ func (s3a *S3ApiServer) healVersionsPointer(bucket, object string) error {
 		}
 		return fmt.Errorf("re-read .versions entry %s/%s: %w", bucket, object, err)
 	}
-	if string(liveEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]) == latestFile {
-		return fmt.Errorf("latest pointer of %s/%s still names the missing %s", bucket, object, latestFile)
+	if string(liveEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]) == storedFile {
+		return fmt.Errorf("latest pointer of %s/%s still names the missing %s", bucket, object, storedFile)
 	}
 	return nil
 }

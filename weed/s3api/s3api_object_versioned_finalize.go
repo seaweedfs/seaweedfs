@@ -422,12 +422,13 @@ func (s3a *S3ApiServer) routedDeleteNullVersion(owner pb.ServerAddress, bucket, 
 // deleteNullVersionOnOwner deletes the null version, read as entry, only while
 // the owner holds it as read: "k" and "k/" share a path, so what is there by
 // then may be the other key's. After a change the owner's entry decides again.
+// bypass tells for each entry read whether its GOVERNANCE retention is bypassed.
 // The returns are those of routedDeleteNullVersion.
-func (s3a *S3ApiServer) deleteNullVersionOnOwner(ctx context.Context, owner pb.ServerAddress, bucket, object string, entry *filer_pb.Entry, worm, bypass bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode, bool) {
+func (s3a *S3ApiServer) deleteNullVersionOnOwner(ctx context.Context, owner pb.ServerAddress, bucket, object string, entry *filer_pb.Entry, worm bool, bypass func(entry *filer_pb.Entry) bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode, bool) {
 	giveUpAt := time.Now().Add(busyKeyDeleteTimeout)
 	for attempt := 1; ; attempt++ {
 		guard := &filer_pb.WriteCondition{Clauses: append(slices.Clone(ifMatch.GetClauses()), entryUnchanged(entry).Clauses...)}
-		logTsNs, code, settled := s3a.routedDeleteNullVersion(owner, bucket, object, worm, bypass, false, guard)
+		logTsNs, code, settled := s3a.routedDeleteNullVersion(owner, bucket, object, worm, worm && bypass(entry), false, guard)
 		if code == s3err.ErrInternalError && ifMatch == nil {
 			return 0, s3err.ErrNone, false
 		}
@@ -622,7 +623,7 @@ func (s3a *S3ApiServer) routedDemoteNullVersion(owner pb.ServerAddress, bucket, 
 		&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: proto.Clone(entry).(*filer_pb.Entry)})}
 	mutation := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: !metadataOnly, Condition: guard}
 	if entry.IsDirectory {
-		clearDirectoryMarkerMetadata(entry)
+		entry.ClearDirectoryKeyObject()
 		mutation = &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Directory: dir, Entry: entry, Condition: guard}
 	}
 	resp, err := s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{
@@ -731,7 +732,7 @@ func (s3a *S3ApiServer) latestDemotion(bucket, object, skip string, nowNs int64)
 	if err != nil || nullVersionIsLatest(prior) {
 		return nil
 	}
-	prev := string(prior.Extended[s3_constants.ExtLatestVersionFileNameKey])
+	prev := s3_constants.LatestVersionFileName(prior.Extended)
 	if prev == "" || prev == skip {
 		return nil
 	}

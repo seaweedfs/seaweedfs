@@ -85,6 +85,44 @@ func CanonicalConditionKey(key string) string {
 	return key
 }
 
+// ServerConditionKey reports whether only the server may set key, from the request or from what it
+// knows of the caller, so a claim of that name must not fill it in. Of the aws: keys, only the
+// tags, the user and some of the session come from the identity.
+func ServerConditionKey(key string) bool {
+	lower := strings.ToLower(key)
+	for _, ns := range []string{"s3:", "s3vectors:", "s3tables:", "s3express:", "sts:"} {
+		if strings.HasPrefix(lower, ns) {
+			return true
+		}
+	}
+	if !strings.HasPrefix(lower, "aws:") {
+		return false
+	}
+	switch lower {
+	case "aws:userid", "aws:username", "aws:sourceidentity", "aws:tokenissuetime":
+		return false
+	case "aws:principalaccount", "aws:principalarn", "aws:principaltype":
+		return true
+	}
+	return !strings.HasPrefix(lower, "aws:principal") && !strings.HasPrefix(lower, "aws:multifactorauth")
+}
+
+// AddIdentityClaims adds the claims of the caller to the context that its policies are decided on:
+// under their names, unless the key is the server's or has a value, and under jwt:<name>. A claim
+// that is itself named jwt:<name> does not stand in for the claim of that name.
+func AddIdentityClaims(requestContext, claims map[string]interface{}) {
+	for name, value := range claims {
+		if _, exists := requestContext[name]; !exists && !ServerConditionKey(name) {
+			requestContext[name] = value
+		}
+	}
+	for name, value := range claims {
+		if !strings.HasPrefix(name, "jwt:") {
+			requestContext["jwt:"+name] = value
+		}
+	}
+}
+
 // CopySourceKey has the object that a request copies as its value, as bucket/key.
 // CopySourceVersionKey has the version, if the request names one, and CopySourceHeaderKey the
 // header as the client sent it. No header has a slash in its name, so a client cannot set them.

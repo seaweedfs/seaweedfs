@@ -151,8 +151,8 @@ func (fs *FilerSink) sourceFile(sourcePath util.FullPath, replayed *filer_pb.Ent
 // name that is another file by now. The name is left alone: in a two-way sync it
 // may be the target that changed it, and no event would bring it back. The file
 // is written under a name made for this and deleted after. satisfied tells that
-// the target's file needs no write.
-func (fs *FilerSink) writeLinkedFile(client filer_pb.SeaweedFilerClient, key string, entry *filer_pb.Entry, signatures []int32, satisfied func(linked *filer_pb.Entry) bool) error {
+// the target's file needs no write. oldEntry is as in keepsLinked.
+func (fs *FilerSink) writeLinkedFile(client filer_pb.SeaweedFilerClient, key string, oldEntry, entry *filer_pb.Entry, signatures []int32, satisfied func(linked *filer_pb.Entry) bool) error {
 	linkId := fs.targetLinkId(entry.HardLinkId)
 	linked, err := linkedFile(client, util.FullPath(key), linkId)
 	// without a name on the target there is nothing to write: names it gets later come with events of their own
@@ -164,7 +164,13 @@ func (fs *FilerSink) writeLinkedFile(client filer_pb.SeaweedFilerClient, key str
 	if err != nil {
 		return err
 	}
-	if !satisfied(linked) {
+	done := satisfied(linked)
+	if !done {
+		if done, err = fs.keepsLinked(client, key, linked, oldEntry, entry); err != nil {
+			return err
+		}
+	}
+	if !done {
 		if own == nil {
 			if own, err = fs.linkName(client, ownKey, nil, linkId, signatures, nil); isLinkRefused(err) {
 				glog.Warningf("skip %s, a write of a file in another bucket: %v", key, err)
@@ -178,7 +184,7 @@ func (fs *FilerSink) writeLinkedFile(client filer_pb.SeaweedFilerClient, key str
 	if own == nil {
 		return err
 	}
-	return joinCleanup(err, fs.deleteEntry(ownKey, true, false, signatures))
+	return joinCleanup(err, fs.deleteEntry(ownKey, nil, true, false, signatures))
 }
 
 // joinCleanup adds what a cleanup failed with to err. A write the sink gave up on
