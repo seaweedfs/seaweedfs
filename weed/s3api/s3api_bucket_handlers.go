@@ -919,12 +919,19 @@ func (s3a *S3ApiServer) autoCreateBucket(r *http.Request, bucket string) error {
 			// we'll set it here to ensure consistency.
 			if entry.Extended == nil || len(entry.Extended[s3_constants.AmzIdentityId]) == 0 {
 				// No owner set, assign current admin as owner
-				s3a.setBucketOwner(r, adminIdentity)(entry)
-				if updateErr := s3a.updateEntry(s3a.option.BucketsPath, entry); updateErr != nil {
+				var owner string
+				if updateErr := s3a.updateBucketEntry(r.Context(), bucket, func(entry *filer_pb.Entry) error {
+					if owner = ""; concurrentEntryIsForeign(entry, nil) || len(entry.Extended[s3_constants.AmzIdentityId]) > 0 {
+						return nil
+					}
+					s3a.setBucketOwner(r, adminIdentity)(entry)
+					owner = bucketEntryOwner(entry)
+					return nil
+				}); updateErr != nil {
 					glog.Warningf("autoCreateBucket: failed to set owner for existing bucket %s: %v", bucket, updateErr)
 				} else {
 					glog.V(1).Infof("Set owner for existing bucket %s (created by concurrent request)", bucket)
-					if owner := bucketEntryOwner(entry); owner != "" {
+					if owner != "" {
 						if indexErr := s3a.addBucketToOwnerIndex(owner, bucket, entry.Attributes.Crtime); indexErr != nil {
 							glog.Warningf("autoCreateBucket: owner index add %s/%s: %v", owner, bucket, indexErr)
 						}

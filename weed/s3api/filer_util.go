@@ -298,22 +298,6 @@ func (s3a *S3ApiServer) getEntry(parentDirectoryPath, entryName string) (entry *
 	return entry, err
 }
 
-func (s3a *S3ApiServer) updateEntry(parentDirectoryPath string, newEntry *filer_pb.Entry) error {
-	updateEntryRequest := &filer_pb.UpdateEntryRequest{
-		Directory: parentDirectoryPath,
-		Entry:     newEntry,
-	}
-
-	err := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		err := filer_pb.UpdateEntry(context.Background(), client, updateEntryRequest)
-		if err != nil {
-			return err
-		}
-		return nil
-	})
-	return err
-}
-
 func (s3a *S3ApiServer) getCollectionName(bucket string) string {
 	if s3a.option.FilerGroup != "" {
 		return fmt.Sprintf("%s_%s", s3a.option.FilerGroup, bucket)
