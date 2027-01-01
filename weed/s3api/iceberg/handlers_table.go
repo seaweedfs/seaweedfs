@@ -187,13 +187,17 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		stagedMetadataLocation := fmt.Sprintf("s3://%s/%s/metadata/%s", plan.metadataBucket, stagedTablePath, plan.metadataFileName)
+		// The commit dates the table from its stage.
+		stagedAt := time.Now()
+		r = vendingFor(r, bucketName, namespace, tableName, stagedAt, stagedTablePath+".json")
+
 		// The staged table is not registered yet, so there is nothing to
 		// authorize an update against; the create gate above is the write
 		// authority for the prefix the staged table will occupy.
 		config, storageCredentials := s.buildFileIOConfig(r, plan.location, func() bool { return true })
 		// The marker is how the commit finds the location handed out here, and
 		// holds that location for as long as the credentials can write it.
-		if markerErr := s.writeStageCreateMarker(r.Context(), bucketName, namespace, tableName, plan.tableUUID, plan.location, stagedMetadataLocation, vendedUntil(config)); markerErr != nil {
+		if markerErr := s.writeStageCreateMarker(r.Context(), bucketName, namespace, tableName, plan.tableUUID, plan.location, stagedMetadataLocation, stagedAt, vendedUntil(config)); markerErr != nil {
 			glog.V(1).Infof("Iceberg: failed to persist stage-create marker for %s.%s: %v", flattenNamespacePath(namespace), tableName, markerErr)
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save stage-create marker")
 			return
@@ -218,6 +222,7 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 		writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 		return
 	}
+	r = vendingFor(r, bucketName, namespace, tableName, plan.createdAt, "")
 
 	config, storageCredentials := s.buildFileIOConfig(r, plan.location, func() bool {
 		return s.mayUpdateTable(r, bucketName, namespace, req.Name)
@@ -268,6 +273,8 @@ type createTablePlan struct {
 	metadataLocation string
 	metadataBucket   string
 	metadataPath     string
+	// createdAt is when the catalog registered the table.
+	createdAt time.Time
 	// namespaceCreatedAt identifies the namespace the create was authorized in.
 	namespaceCreatedAt time.Time
 }
@@ -474,6 +481,7 @@ func (s *Server) registerCreateTable(ctx context.Context, plan *createTablePlan,
 		glog.V(1).Infof("Iceberg: CreateTable error: %v", err)
 		return managerRequestError(err)
 	}
+	plan.createdAt = createResp.CreatedAt
 
 	if markerErr := s.deleteStageCreateMarkers(ctx, bucketName, namespace, tableName, location); markerErr != nil {
 		glog.V(1).Infof("Iceberg: failed to cleanup stage-create markers for %s.%s after create: %v", flattenNamespacePath(namespace), tableName, markerErr)
@@ -587,6 +595,7 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 	getResp := s3tables.GetTableResponse{
 		MetadataLocation: req.MetadataLocation,
 		Metadata:         registeredMetadata,
+		CreatedAt:        registerResp.CreatedAt,
 	}
 	result, buildErr := s.buildLoadTableResult(r, getResp, bucketName, namespace, req.Name)
 	if buildErr != nil {
@@ -673,6 +682,8 @@ func (s *Server) buildLoadTableResult(r *http.Request, getResp s3tables.GetTable
 	if err != nil {
 		return LoadTableResult{}, err
 	}
+
+	r = vendingFor(r, bucketName, namespace, tableName, getResp.CreatedAt, "")
 
 	catalogOnly := s3tables.IsCatalogOnlyFormat(getResp.Format)
 	config, storageCredentials := s.buildFileIOConfig(r, location, func() bool {
@@ -808,6 +819,12 @@ func (s *Server) buildFileIOConfig(r *http.Request, location string, canWrite fu
 		credentialConfig[key] = value
 	}
 	return config, []StorageCredential{{Prefix: location, Config: credentialConfig}}
+}
+
+// vendingFor tells the credentials of the request which table or view they are
+// for.
+func vendingFor(r *http.Request, bucketName string, namespace []string, name string, createdAt time.Time, stage string) *http.Request {
+	return r.WithContext(s3tables.WithVendedRecord(r.Context(), bucketName, namespace, name, createdAt, stage))
 }
 
 // vendCredentials mints credentials limited to this table's prefix. It returns

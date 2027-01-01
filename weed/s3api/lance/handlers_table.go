@@ -3,6 +3,7 @@ package lance
 import (
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -658,6 +659,7 @@ func (s *Server) loadLanceTableVia(r *http.Request, exec func(*http.Request, str
 	if err := exec(r, "GetTable", req, &resp); err != nil {
 		return nil, err
 	}
+	vendingFor(r, bucket, ns, name, resp.CreatedAt)
 	if resp.Format != s3tables.FormatLance {
 		return nil, &s3tables.S3TablesError{
 			Type:    s3tables.ErrCodeNoSuchTable,
@@ -683,15 +685,23 @@ func (s *Server) createTable(r *http.Request, bucket string, ns []string, name, 
 		// is the dataset root itself.
 		MetadataLocation: location,
 	}
+	vending := r
 	r = r.WithContext(s3tables.WithCatalogAssignedLocation(r.Context()))
 	var resp s3tables.CreateTableResponse
 	if err := s.execute(r, "CreateTable", req, &resp); err != nil {
 		return "", err
 	}
+	vendingFor(vending, bucket, ns, name, resp.CreatedAt)
 	if resp.MetadataLocation == "" {
 		return tableLocation(bucket, ns, name), nil
 	}
 	return resp.MetadataLocation, nil
+}
+
+// vendingFor tells the credentials of the request which table they are for: the
+// one it loaded or created last.
+func vendingFor(r *http.Request, bucket string, ns []string, name string, createdAt time.Time) {
+	*r = *r.WithContext(s3tables.WithVendedRecord(r.Context(), bucket, ns, name, createdAt, ""))
 }
 
 // repointTable moves an existing entry to another dataset location without

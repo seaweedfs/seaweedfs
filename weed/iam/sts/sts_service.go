@@ -336,6 +336,10 @@ type SessionInfo struct {
 	// session is bound to, so a key re-created under the same id does not
 	// match.
 	BoundAccessKeyFingerprint string `json:"boundAccessKeyFingerprint,omitempty"`
+
+	// BoundResource is what the session was issued for, when the minting
+	// service recorded it (AssumeRoleForPrincipal).
+	BoundResource string `json:"boundResource,omitempty"`
 }
 
 // IsClaimBased reports whether the session comes from claim-based policy mode. A session
@@ -953,6 +957,10 @@ type AssumeRoleForPrincipalRequest struct {
 	// BoundAccessKeyFingerprint identifies the bound credential instance.
 	BoundAccessKeyFingerprint string
 
+	// BoundResource binds the session to what it is issued for. Its form is up
+	// to the service, which checks it when the session is used.
+	BoundResource string
+
 	// NotAfter, when set, is the latest the session may expire, such as when
 	// the caller's own credential does.
 	NotAfter time.Time
@@ -1006,6 +1014,7 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 		func(c *STSSessionClaims) {
 			c.WithSourceAccessKeyId(request.SourceAccessKeyId)
 			c.WithBoundAccessKey(request.BoundAccessKeyId, request.BoundAccessKeyFingerprint)
+			c.WithBoundResource(request.BoundResource)
 		})
 }
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
 // icebergVendedCredentialsProvider names the origin recorded on sessions the
@@ -106,6 +107,9 @@ func (s3a *S3ApiServer) WithTrustConditions(next http.Handler) http.Handler {
 // key is deleted or deactivated, or its identity removed or disabled
 // (validateSTSSessionToken).
 //
+// The session is bound to the table or view ctx names (s3tables.WithVendedRecord)
+// in the same way: it ends when that one is dropped.
+//
 // requestedSeconds > 0 asks for a shorter session than configured
 // (icebergVendDuration); it never lengthens one. 0 keeps the configured one.
 func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, bucket, prefix string, readOnly bool, requestedSeconds int64) (*VendedCredentials, error) {
@@ -129,6 +133,16 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 		return nil, err
 	}
 
+	record, ok := s3tables.VendedRecordFromContext(ctx)
+	if !ok || record.Bucket != bucket {
+		return nil, fmt.Errorf("no table to vend credentials for in s3://%s/%s", bucket, prefix)
+	}
+	record.Prefix = prefix
+	boundRecord, err := json.Marshal(record)
+	if err != nil {
+		return nil, err
+	}
+
 	accessKey := s3_constants.AccessKeyIdFromContext(ctx)
 	request := &sts.AssumeRoleForPrincipalRequest{
 		RoleArn:           s3a.icebergCredentialRole,
@@ -137,6 +151,7 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 		ProviderName:      icebergVendedCredentialsProvider,
 		Policy:            &policy,
 		SourceAccessKeyId: accessKey,
+		BoundResource:     string(boundRecord),
 	}
 	// Bind the session to the caller's key when the caller authenticated with a
 	// stored identity's key — a marker its verifier records, so a caller that

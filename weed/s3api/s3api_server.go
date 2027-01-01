@@ -480,6 +480,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		_, errCode := s3ApiServer.getBucketConfig(bucket)
 		return errCode == s3err.ErrNoSuchBucket
 	}
+	iam.vendedRecordLive = newVendedRecordCheck(s3ApiServer.withFilerClient)
 
 	// Initialize advanced IAM system if config is provided or explicitly enabled
 	if option.IamConfig != "" || option.EnableIam {

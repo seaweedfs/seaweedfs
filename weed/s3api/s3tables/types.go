@@ -221,6 +221,9 @@ type CreateTableRequest struct {
 }
 
 type CreateTableResponse struct {
+	// CreatedAt tells the table from a later one of its name.
+	CreatedAt time.Time `json:"createdAt"`
+
 	TableARN         string `json:"tableARN"`
 	VersionToken     string `json:"versionToken"`
 	MetadataLocation string `json:"metadataLocation,omitempty"`
@@ -235,6 +238,8 @@ type RegisterTableRequest struct {
 }
 
 type RegisterTableResponse struct {
+	CreatedAt time.Time `json:"createdAt"`
+
 	TableARN         string `json:"tableARN"`
 	VersionToken     string `json:"versionToken"`
 	MetadataLocation string `json:"metadataLocation,omitempty"`
@@ -354,6 +359,8 @@ type CreateViewRequest struct {
 }
 
 type CreateViewResponse struct {
+	CreatedAt time.Time `json:"createdAt"`
+
 	ViewARN          string `json:"viewARN"`
 	VersionToken     string `json:"versionToken"`
 	MetadataLocation string `json:"metadataLocation,omitempty"`

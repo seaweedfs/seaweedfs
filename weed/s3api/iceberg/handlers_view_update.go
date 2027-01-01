@@ -120,6 +120,7 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 		if tableUUID == uuid.Nil {
 			tableUUID = currentMetadata.ViewUUID()
 		}
+		r = vendingFor(r, bucketName, namespace, viewName, getResp.CreatedAt, "")
 		updateReq := &s3tables.UpdateViewRequest{
 			TableBucketARN: bucketARN,
 			Namespace:      namespace,

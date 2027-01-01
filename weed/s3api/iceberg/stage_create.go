@@ -160,11 +160,11 @@ func (s *Server) loadLatestStageCreateMarker(ctx context.Context, bucketName str
 	return latestMarker, nil
 }
 
-func (s *Server) writeStageCreateMarker(ctx context.Context, bucketName string, namespace []string, tableName string, tableUUID uuid.UUID, location string, stagedMetadataLocation string, holdUntil time.Time) error {
+func (s *Server) writeStageCreateMarker(ctx context.Context, bucketName string, namespace []string, tableName string, tableUUID uuid.UUID, location string, stagedMetadataLocation string, stagedAt, holdUntil time.Time) error {
 	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	now := time.Now().UTC()
+	now := stagedAt.UTC()
 	expiresAt := now.Add(stageCreateMarkerTTL)
 	if holdUntil.After(expiresAt) {
 		expiresAt = holdUntil.UTC()

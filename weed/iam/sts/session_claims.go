@@ -116,6 +116,10 @@ type STSSessionClaims struct {
 	// audit field, never a binding — enforcing those would break them.
 	BoundAccessKeyId          string `json:"bind_ak,omitempty"`
 	BoundAccessKeyFingerprint string `json:"bind_fp,omitempty"`
+
+	// BoundResource is what the session was issued for, as the minting service
+	// writes it. The session ends with it.
+	BoundResource string `json:"bind_res,omitempty"`
 }
 
 // NewSTSSessionClaims creates new STS session claims with all required information
@@ -178,6 +182,7 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 		// The stored credential the session is bound to, if any
 		BoundAccessKeyId:          c.BoundAccessKeyId,
 		BoundAccessKeyFingerprint: c.BoundAccessKeyFingerprint,
+		BoundResource:             c.BoundResource,
 		// Provide the Subject (sub) from registered claims
 		Subject:     c.Subject,
 		Credentials: credentials,
@@ -270,7 +275,14 @@ func (c *STSSessionClaims) WithOriginOf(session *SessionInfo) *STSSessionClaims 
 		WithParentUser(session.ParentUser).
 		WithRequestContext(maps.Clone(session.IssuedContext)).
 		WithSourceAccessKeyId(session.SourceAccessKeyId).
-		WithBoundAccessKey(session.BoundAccessKeyId, session.BoundAccessKeyFingerprint)
+		WithBoundAccessKey(session.BoundAccessKeyId, session.BoundAccessKeyFingerprint).
+		WithBoundResource(session.BoundResource)
+}
+
+// WithBoundResource binds the session to what it is issued for.
+func (c *STSSessionClaims) WithBoundResource(resource string) *STSSessionClaims {
+	c.BoundResource = resource
+	return c
 }
 
 // WithMaxDuration sets the maximum session duration

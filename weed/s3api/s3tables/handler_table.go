@@ -130,6 +130,8 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 		}
 		tableARN := h.generateTableARN(existingMetadata.OwnerAccountID, bucketName, namespaceName+"/"+tableName)
 		h.writeJSON(w, http.StatusOK, &CreateTableResponse{
+			CreatedAt: existingMetadata.CreatedAt,
+
 			TableARN:         tableARN,
 			VersionToken:     existingMetadata.VersionToken,
 			MetadataLocation: existingMetadata.MetadataLocation,
@@ -272,6 +274,8 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 	tableARN := h.generateTableARN(metadata.OwnerAccountID, bucketName, namespaceName+"/"+tableName)
 
 	resp := &CreateTableResponse{
+		CreatedAt: metadata.CreatedAt,
+
 		TableARN:         tableARN,
 		VersionToken:     versionToken,
 		MetadataLocation: metadata.MetadataLocation,
@@ -425,6 +429,8 @@ func (h *S3TablesHandler) handleRegisterTable(w http.ResponseWriter, r *http.Req
 
 	tableARN := h.generateTableARN(metadata.OwnerAccountID, bucketName, namespaceName+"/"+tableName)
 	h.writeJSON(w, http.StatusOK, &RegisterTableResponse{
+		CreatedAt: metadata.CreatedAt,
+
 		TableARN:         tableARN,
 		VersionToken:     versionToken,
 		MetadataLocation: metadata.MetadataLocation,
