@@ -253,10 +253,13 @@ func (fs *FilerServer) checkPermissions(ctx context.Context, r *http.Request, fi
 
 // wormEnforcedForEntry reports whether a change at fullPath changes a write-once
 // entry: the one there or, as an entry stored below a file turns that file into
-// a directory, a file above it.
+// a directory, a file above it. Each goes by the rule of its own path.
 func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string) (bool, error) {
 	conf := fs.filer.FilerConf.Snapshot()
-	for p := fullPath; conf.MatchStorageRule(p).GetWorm(); {
+	for p := fullPath; p != "/" && p != ""; p, _ = util.FullPath(p).DirAndName() {
+		if !conf.MatchStorageRule(p).GetWorm() {
+			continue
+		}
 		entry, err := fs.findEntryAtOwner(ctx, util.FullPath(p))
 		if err == nil {
 			return (p == fullPath || !entry.IsDirectory()) && conf.WormEnforced(p, entry.WORMEnforcedAtTsNs), nil
@@ -264,11 +267,6 @@ func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string
 		if !errors.Is(err, filer_pb.ErrNotFound) {
 			return false, err
 		}
-		parent, _ := util.FullPath(p).DirAndName()
-		if parent == p || parent == "/" {
-			return false, nil
-		}
-		p = parent
 	}
 	return false, nil
 }

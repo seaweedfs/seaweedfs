@@ -2,14 +2,18 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -257,13 +261,19 @@ func TestNoEntryBelowWriteOnceFile(t *testing.T) {
 		{name: "move", method: http.MethodPost, target: locked + "/child?mv.from=/b/open.txt"},
 		{name: "extract", method: http.MethodPut, target: locked + "/a.zip?extract=zip", body: string(archive)},
 	} {
-		for _, enforced := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s, write-once %v", tc.name, enforced), func(t *testing.T) {
+		for _, test := range []struct{ enforced, offBelow bool }{{true, false}, {true, true}, {false, false}} {
+			enforced := test.enforced
+			t.Run(fmt.Sprintf("%s, write-once %v, no rule below %v", tc.name, enforced, test.offBelow), func(t *testing.T) {
 				var since time.Time
 				if enforced {
 					since = time.Now()
 				}
 				server, store := newWormTreeServer(t, since, 0)
+				if test.offBelow {
+					if err := server.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: locked + "/", Worm: proto.Bool(false)}); err != nil {
+						t.Fatal(err)
+					}
+				}
 				server.option.SaveToFilerLimit = 1024
 				rec := httptest.NewRecorder()
 				server.PostHandler(rec, httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body)), int64(len(tc.body)))
@@ -341,6 +351,84 @@ func TestRefuseObjectLockedKeepsWriteOnceFiles(t *testing.T) {
 			server, _ = newWormTreeServer(t, time.Time{}, 0)
 			if err := call(server); err != nil {
 				t.Errorf("before the file is write-once: %v", err)
+			}
+		})
+	}
+}
+
+// beforeCreateFiler calls before on each create that it gets.
+type beforeCreateFiler struct {
+	*FilerServer
+	before func()
+}
+
+func (s *beforeCreateFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	s.before()
+	return s.FilerServer.CreateEntry(ctx, req)
+}
+
+// The file changes at the owner of the bucket after the filer with the upload
+// looked at it.
+func TestCreateAtOwnerKeepsWriteOnceFile(t *testing.T) {
+	const path = "/buckets/files/f"
+	for _, tc := range []struct {
+		name     string
+		absent   bool
+		change   func(entry *filer.Entry)
+		kept     bool
+		requests int
+	}{
+		{name: "nothing", requests: 1},
+		{name: "first upload", absent: true, requests: 1},
+		{name: "other content", change: func(entry *filer.Entry) { entry.Content = []byte("other") }, requests: 2},
+		{name: "write-once", change: func(entry *filer.Entry) { entry.WORMEnforcedAtTsNs = time.Now().UnixNano() }, kept: true, requests: 1},
+		{name: "created write-once", absent: true, change: func(entry *filer.Entry) { entry.WORMEnforcedAtTsNs = time.Now().UnixNano() }, kept: true, requests: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := newRenameTestStore()
+			owner, sender := newShardTestFilerOn(t, "127.0.0.1:1", store), newShardTestFiler(t, "127.0.0.1:1")
+			for _, fs := range []*FilerServer{owner, sender} {
+				if err := fs.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/files/", Worm: proto.Bool(true)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx := context.Background()
+			stored := func(content string) *filer.Entry {
+				return &filer.Entry{FullPath: path, Attr: filer.Attr{Mode: 0644}, Content: []byte(content)}
+			}
+			if !tc.absent {
+				if err := store.InsertEntry(ctx, stored("old")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			requests := 0
+			address := serveFiler(t, listener, &beforeCreateFiler{FilerServer: owner, before: func() {
+				if requests++; requests > 1 || tc.change == nil {
+					return
+				}
+				entry := stored("old")
+				tc.change(entry)
+				if err := store.InsertEntry(ctx, entry); err != nil {
+					t.Error(err)
+				}
+			}})
+			sender.bucketShards.version, sender.bucketShards.leaseEnd = 1, time.Now().Add(time.Hour)
+			sender.bucketShards.shards = map[string]*master_pb.BucketShard{"files": {Bucket: "files", Version: 1, Owner: string(address)}}
+
+			err = sender.createEntryAtOwner(ctx, stored("new"), 255)
+			if errors.Is(err, ErrWormEnforced) != tc.kept || !tc.kept && err != nil {
+				t.Errorf("create: %v", err)
+			}
+			want := map[bool]string{true: "old", false: "new"}[tc.kept]
+			if entry, err := store.FindEntry(ctx, path); err != nil || string(entry.Content) != want {
+				t.Errorf("stored %+v, %v, want %s", entry, err, want)
+			}
+			if requests != tc.requests {
+				t.Errorf("%d creates, want %d", requests, tc.requests)
 			}
 		})
 	}
