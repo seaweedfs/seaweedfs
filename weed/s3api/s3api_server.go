@@ -1587,12 +1587,17 @@ func (s3a *S3ApiServer) applySTSSigningKeys() {
 	if s == nil || s.Config == nil || !s.Config.SigningKeyIsDefault {
 		return
 	}
-	signingKey, previousKey := s3a.filerGuard.VerificationKeys(true)
-	if len(signingKey) == 0 {
+	filerKey, previousKey := s3a.filerGuard.VerificationKeys(true)
+	signingKey, source, err := defaultSTSSigningKey(filerKey, func() string { return string(s3a.filerClient.GetCurrentFiler()) }, s3a.option.IamConfig == "")
+	if err == nil {
+		err = s.SetSigningKeys(signingKey, previousKey)
+	}
+	if err != nil {
+		glog.Errorf("STS sessions keep the signing key in effect: %v", err)
 		return
 	}
-	if err := s.SetSigningKeys(signingKey, previousKey); err != nil {
-		glog.Errorf("STS sessions keep the signing key in effect, because jwt.filer_signing.key is not usable for them: %v", err)
+	if len(filerKey) > 0 && len(filerKey) < sts.MinSigningKeyLength {
+		glog.Warningf("jwt.filer_signing.key has %d characters and STS sessions need a key of at least %d, so they are signed with %s", len(filerKey), sts.MinSigningKeyLength, source)
 	}
 }
 
@@ -1683,30 +1688,12 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 	// Apply default signing key if not present in config
 	if iamConfig.STS != nil && len(iamConfig.STS.SigningKey) == 0 {
 		iamConfig.STS.SigningKeyIsDefault = true
-		// 1. Try server-configured signing key (security.toml / CLI)
-		if key := getFilerSigningKey(); key != "" {
-			iamConfig.STS.SigningKey = []byte(key)
-			glog.V(1).Infof("Using default filer signing key for STS service")
-		} else {
-			// 2. Try cluster-wide SSE-S3 Master Key (KEK) from Filer
-			// This ensures zero-config consistency across the cluster
-			if kek := GetSSES3KeyManager().GetMasterKey(); len(kek) > 0 {
-				iamConfig.STS.SigningKey = kek
-				glog.V(1).Infof("Using SSE-S3 Master Key (KEK) for STS service")
-			} else if persistByDefault {
-				// 3. Zero-config: a key shared through the filer
-				key, err := loadOrCreateSTSSigningKey(filerAddressProvider())
-				if err != nil {
-					return nil, fmt.Errorf("no signing key found for STS service and none could be kept on the filer at %s/%s: %w", stsSigningKeyDir, stsSigningKeyName, err)
-				}
-				iamConfig.STS.SigningKey = key
-				glog.V(0).Infof("Using the STS signing key stored on the filer at %s/%s", stsSigningKeyDir, stsSigningKeyName)
-			} else {
-				// 4. Fail if no signing key is available
-				// This ensures consistency across multiple S3 servers and secure operation
-				return nil, fmt.Errorf("no signing key found for STS service; please provide 'signingKey' in IAM config, configure 'jwt.filer_signing.key' in security.toml, or ensure SSE-S3 is initialized")
-			}
+		key, source, err := defaultSTSSigningKey([]byte(getFilerSigningKey()), filerAddressProvider, persistByDefault)
+		if err != nil {
+			return nil, err
 		}
+		iamConfig.STS.SigningKey = key
+		glog.V(1).Infof("STS sessions are signed with %s", source)
 	}
 
 	// Initialize IAM manager
