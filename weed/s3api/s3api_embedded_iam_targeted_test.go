@@ -900,3 +900,28 @@ func TestEmbeddedIamRefusedRenameLeavesNoPolicies(t *testing.T) {
 		})
 	}
 }
+
+// reusedNameStore renames a user in one step, and another server gives the old name to somebody
+// right after.
+type reusedNameStore struct {
+	*memory.MemoryStore
+}
+
+func (s *reusedNameStore) RenameUser(ctx context.Context, oldName, newName string) error {
+	if err := s.MemoryStore.RenameUser(ctx, oldName, newName); err != nil {
+		return err
+	}
+	return s.MemoryStore.CreateUser(ctx, &iam_pb.Identity{Name: oldName})
+}
+
+func TestEmbeddedIamRenameWhoseOldNameIsReused(t *testing.T) {
+	ctx := context.Background()
+	api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "alice"}}})
+	require.NoError(t, rec.MemoryStore.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice"}}))
+	api.credentialManager.Store = &reusedNameStore{MemoryStore: rec.MemoryStore}
+
+	executeAction(t, api, url.Values{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bob"}})
+	devs, err := rec.MemoryStore.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"bob"}, devs.Members)
+}

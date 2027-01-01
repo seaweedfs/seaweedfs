@@ -223,25 +223,23 @@ func (e *EmbeddedIamApi) reloadIfMissing(iamErr *iamError) {
 // persistRenamedIdentity writes a user renamed from oldName to newName by UpdateUser through the
 // credential manager: the identity, the groups that listed the old name and the service accounts
 // it parented. Where the store has RenameUser the handler already moved the record and its inline
-// policies, and the identity is written under the new name. Otherwise UpdateUser under the old
-// name moves the record in stores that treat a changed Name as a rename (filer_etc, memory), the
+// policies (moved), and the identity is written under the new name. Otherwise UpdateUser under the
+// old name moves the record in stores that treat a changed Name as a rename (filer_etc, memory), the
 // propagating store propagates the new identity and the old name's removal, and the inline policy
 // copies the handler left under the old name are removed. A store that did neither still holds
 // the user under the old name; the caller is told so (false) and keeps the full save, which is
 // what renames such a store today.
-func (e *EmbeddedIamApi) persistRenamedIdentity(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, oldName, newName string, groups []*iam_pb.Group, accounts []*iam_pb.ServiceAccount) (bool, error) {
+func (e *EmbeddedIamApi) persistRenamedIdentity(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, oldName, newName string, moved bool, groups []*iam_pb.Group, accounts []*iam_pb.ServiceAccount) (bool, error) {
 	if findIdentityByName(s3cfg, newName) == nil {
 		return false, credential.ErrUserNotFound
 	}
-	storedAs := newName
-	stored, err := e.credentialManager.GetUser(ctx, newName)
+	storedAs := oldName
+	if moved {
+		storedAs = newName
+	}
+	stored, err := e.credentialManager.GetUser(ctx, storedAs)
 	if err != nil {
-		storedAs = oldName
-		if stored, err = e.credentialManager.GetUser(ctx, oldName); err != nil {
-			return false, err
-		}
-	} else if _, err := e.credentialManager.GetUser(ctx, oldName); err == nil {
-		return false, fmt.Errorf("%w: %s", credential.ErrUserAlreadyExists, newName)
+		return false, err
 	}
 	// What another server has changed since s3cfg was loaded moves along.
 	renamed := proto.Clone(stored).(*iam_pb.Identity)
@@ -860,7 +858,7 @@ func (e *EmbeddedIamApi) GetUser(s3cfg *iam_pb.S3ApiConfiguration, userName stri
 }
 
 // UpdateUser renames an IAM user in s3cfg. It returns the inline policies that it copied to the
-// new name in the credential store.
+// new name in the credential store, or nil if the store moved the user itself.
 func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *iamUpdateUserResponse, copied map[string]policy_engine.PolicyDocument, iamErr *iamError) {
 	resp = &iamUpdateUserResponse{}
 	userName := values.Get("UserName")
@@ -3670,7 +3668,7 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 			renamed := true
 			if newUserName != "" && newUserName != userName {
 				var err error
-				renamed, err = e.persistRenamedIdentity(ctx, s3cfg, userName, newUserName, groups, accounts)
+				renamed, err = e.persistRenamedIdentity(ctx, s3cfg, userName, newUserName, copied == nil, groups, accounts)
 				if err != nil {
 					if errors.Is(err, credential.ErrUserAlreadyExists) {
 						e.undoInlinePolicyCopy(context.WithoutCancel(ctx), newUserName, copied)
