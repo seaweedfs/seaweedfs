@@ -3325,23 +3325,26 @@ func (s3a *S3ApiServer) copyChunksWithSSEC(entry *filer_pb.Entry, r *http.Reques
 // copyChunksWithReencryption handles the slow path: decrypt source and re-encrypt for destination
 // Returns the destination chunks and the IV used for encryption (if any)
 func (s3a *S3ApiServer) copyChunksWithReencryption(ctx context.Context, entry *filer_pb.Entry, copySourceKey *SSECustomerKey, destKey *SSECustomerKey, dstPath string) ([]*filer_pb.FileChunk, []byte, error) {
-	// Generate a single IV for the destination object (if destination is encrypted)
-	var destIV []byte
+	chunks := entry.GetChunks()
+	// Chunks can overlap, so each gets an IV of its own. The object records the
+	// first one, with which a single chunk is read.
+	destIVs := make([][]byte, max(len(chunks), 1))
 	if destKey != nil {
-		destIV = make([]byte, s3_constants.AESBlockSize)
-		if _, err := io.ReadFull(rand.Reader, destIV); err != nil {
-			return nil, nil, fmt.Errorf("failed to generate destination IV: %w", err)
+		for i := range destIVs {
+			destIVs[i] = make([]byte, s3_constants.AESBlockSize)
+			if _, err := io.ReadFull(rand.Reader, destIVs[i]); err != nil {
+				return nil, nil, fmt.Errorf("failed to generate destination IV: %w", err)
+			}
 		}
 	}
 
-	chunks := entry.GetChunks()
 	dstChunks, err := s3a.copyChunksConcurrently(ctx, len(chunks), func(i int) (*filer_pb.FileChunk, error) {
-		return s3a.copyChunkWithReencryption(chunks[i], copySourceKey, destKey, dstPath, entry.Extended, destIV)
+		return s3a.copyChunkWithReencryption(chunks[i], copySourceKey, destKey, dstPath, entry.Extended, destIVs[i])
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	return dstChunks, destIV, nil
+	return dstChunks, destIVs[0], nil
 }
 
 // copyChunkWithReencryption copies a single chunk with decrypt/re-encrypt
@@ -3394,8 +3397,7 @@ func (s3a *S3ApiServer) copyChunkWithReencryption(chunk *filer_pb.FileChunk, cop
 
 	// Re-encrypt if destination should be encrypted
 	if destKey != nil {
-		// Use the provided destination IV with counter offset based on chunk position
-		// This ensures all chunks of the same object use the same IV with different counters
+		// The counter starts at the chunk's position, as the read of a single chunk expects.
 		encryptedReader, encErr := CreateSSECEncryptedReaderWithOffset(bytes.NewReader(finalData), destKey, destIV, uint64(chunk.Offset))
 		if encErr != nil {
 			return nil, fmt.Errorf("create encrypted reader: %w", encErr)
