@@ -193,8 +193,14 @@ func (c *commandS3BucketNames) release(ctx context.Context, commandEnv *CommandE
 		return fmt.Errorf("the name of bucket %s is free", bucket)
 	}
 	fmt.Fprintf(writer, "%s: filer group %q => free\n", bucket, held[0].FilerGroup)
-	if apply {
-		_, err = updateBucketNames(ctx, commandEnv, &master_pb.UpdateBucketNamesRequest{Releases: held})
+	if !apply {
+		return nil
+	}
+	if _, err = updateBucketNames(ctx, commandEnv, &master_pb.UpdateBucketNamesRequest{Releases: held}); err != nil {
+		return err
+	}
+	if held, err = listBucketNames(ctx, commandEnv, bucket); err == nil && len(held) > 0 {
+		err = fmt.Errorf("the name of bucket %s was claimed again by filer group %q", bucket, held[0].FilerGroup)
 	}
 	return err
 }
@@ -224,7 +230,15 @@ func updateBucketNames(ctx context.Context, commandEnv *CommandEnv, request *mas
 }
 
 func listBuckets(ctx context.Context, commandEnv *CommandEnv) (buckets []string, err error) {
-	bucketsPath, err := readFilerBucketsPath(commandEnv)
+	bucketsPath := ""
+	err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+		if err == nil && resp.FilerGroup != commandEnv.FilerGroup() {
+			err = fmt.Errorf("filer %s is in filer group %q: start the shell with its -filerGroup", commandEnv.FilerAddress(), resp.FilerGroup)
+		}
+		bucketsPath = resp.GetDirBuckets()
+		return err
+	})
 	if err == nil {
 		err = filer_pb.List(ctx, commandEnv, bucketsPath, "", func(entry *filer_pb.Entry, _ bool) error {
 			if entry.IsDirectory && !strings.HasPrefix(entry.Name, ".") {
