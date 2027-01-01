@@ -1754,9 +1754,7 @@ func runMini(cmd *Command, args []string) bool {
 
 	// Mirror weed server: fall back to -volume.disk so the filer's default
 	// disk type still tags metadata-log assigns when only -volume.disk is set.
-	if *miniFilerOptions.diskType == "" && *miniOptions.v.diskType != "" {
-		miniFilerOptions.diskType = miniOptions.v.diskType
-	}
+	miniFilerOptions.diskType = embeddedFilerDiskType(miniFilerOptions.diskType, miniOptions.v.diskType)
 
 	// One monitor serves every server in this process, so it is started once
 	// here, before any of them; their own -memoryRefusePercent options are

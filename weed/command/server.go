@@ -553,9 +553,7 @@ func runServer(cmd *Command, args []string) bool {
 	mempressure.Start(*serverOptions.memoryRefusePercent)
 
 	if *isStartingFiler {
-		if *filerOptions.diskType == "" && *serverOptions.v.diskType != "" {
-			filerOptions.diskType = serverOptions.v.diskType
-		}
+		filerOptions.diskType = embeddedFilerDiskType(filerOptions.diskType, serverOptions.v.diskType)
 		if len(peerList) == 1 && *isStartingMasterServer {
 			// The embedded filer shares the master's process: when the master
 			// mints a fresh TopologyId its persisted state was empty, so the
@@ -640,6 +638,16 @@ func runServer(cmd *Command, args []string) bool {
 	}
 
 	select {}
+}
+
+// embeddedFilerDiskType is the default disk type of a filer that starts with a
+// volume server: its own, else that of the first data folder.
+func embeddedFilerDiskType(filerDisk, volumeDisk *string) *string {
+	if *filerDisk != "" {
+		return filerDisk
+	}
+	first, _, _ := strings.Cut(*volumeDisk, ",")
+	return &first
 }
 
 // idleTimeoutSeconds converts a seconds flag to the listener activity timeout,
