@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -43,14 +44,32 @@ func (d replayedDelete) holdsBack(peer pb.ServerAddress, tsNs int64) bool {
 	return d.otherTsNs > tsNs || d.tsNs > tsNs && d.peer.ToGrpcAddress() != peer.ToGrpcAddress()
 }
 
-// replayedDeletes holds the commit stamps of the deletes that peers sent, as a
-// deleted path has no entry to keep one. The logs of the peers are read side by
-// side, so the create of a path can come after its delete.
+// replayedDeletes holds the commit stamps of the deletes that peers sent, and of
+// the files deleted here, as a deleted path has no entry to keep one. The logs
+// of the peers are read side by side, so the create of a path can come after its
+// delete.
 type replayedDeletes struct {
 	mu       sync.Mutex
 	files    map[util.FullPath]replayedDelete
 	dirs     map[util.FullPath]replayedDelete // covers the paths below too
 	prunedAt time.Time
+}
+
+// noteOwnDelete records a file that this filer deleted or renamed, as a peer may
+// still bring an older change of it. A folder is left out: one that was empty
+// here is not deleted for the sake of a file that a peer has just put there. So
+// is an expired file, which the peer may have written anew.
+func (f *Filer) noteOwnDelete(oldEntry, newEntry *Entry, event *filer_pb.SubscribeMetadataResponse) {
+	if oldEntry == nil || oldEntry.IsDirectory() || newEntry != nil && newEntry.FullPath == oldEntry.FullPath {
+		return
+	}
+	if listingExpired(oldEntry) || IsReplacedByRename(event.EventNotification.OldEntry) {
+		return
+	}
+	if f.MetaAggregator == nil || f.MetaAggregator.PeerOnOtherStore() == "" {
+		return
+	}
+	f.replayedDeletes.add(f.MetaAggregator.self, oldEntry.FullPath, false, eventMutationTsNs(event), f.MetaAggregator.ReplayedThroughTsNs())
 }
 
 // add records a delete. No peer brings a change stamped up to throughTsNs any
