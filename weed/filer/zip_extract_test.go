@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func zipFile(t *testing.T, name string, mode os.FileMode) *zip.File {
@@ -297,5 +299,51 @@ func TestIsTarArchive(t *testing.T) {
 		if got := IsTarArchive(context.Background(), bytes.NewReader(tt.archive), int64(len(tt.archive))); got != tt.want {
 			t.Errorf("%s: IsTarArchive = %v, want %v", name, got, tt.want)
 		}
+	}
+}
+
+func TestZipExtractUploadCharge(t *testing.T) {
+	const chunk, spool = 4 << 20, 32 << 20
+	for _, tc := range []struct{ declared, limit, want int64 }{
+		{0, 0, chunk},
+		{100, 1 << 30, 100 + chunk},
+		{12 << 20, 1 << 30, 24 << 20},
+		{1 << 40, 1 << 30, spool + 4*chunk},
+		{-1, 1 << 30, spool + chunk},
+		{100, 4 << 20, 2 << 20},
+		{100, 1, 1},
+	} {
+		if got := ZipExtractUploadCharge(tc.declared, chunk, tc.limit); got != tc.want {
+			t.Errorf("ZipExtractUploadCharge(%d, %d, %d) = %d, want %d", tc.declared, chunk, tc.limit, got, tc.want)
+		}
+	}
+}
+
+// A spool in memory takes its size of the charge, one in a temp file nothing,
+// whatever length the request declared.
+func TestWithZipMemberCharge(t *testing.T) {
+	const chunk, spool = 4 << 20, 32 << 20
+	for _, tc := range []struct {
+		name           string
+		declared, size int64
+		limit          int64
+		wantBuffers    int
+	}{
+		{"small", 1000, 1000, 1 << 30, 1},
+		{"in memory", 24 << 20, 24 << 20, 1 << 30, 4},
+		{"in memory, capped charge", 24 << 20, 24 << 20, 64 << 20, 2},
+		{"in a temp file", 1 << 30, 1 << 30, 1 << 30, 4},
+		{"in a temp file, capped charge", 1 << 30, 1 << 30, 64 << 20, 4},
+		{"in memory, in a longer body", spool + 1000, spool - 1000, 64 << 20, 1},
+		{"unknown length, in memory", -1, spool, 1 << 30, 1},
+		{"unknown length, in a temp file", -1, 1 << 30, 1 << 30, 4},
+	} {
+		ctx := util.WithUploadCharge(context.Background(), ZipExtractUploadCharge(tc.declared, chunk, tc.limit))
+		if got := util.ChunkBuffers(WithZipMemberCharge(ctx, tc.size), chunk); got != tc.wantBuffers {
+			t.Errorf("%s: %d chunk buffers, want %d", tc.name, got, tc.wantBuffers)
+		}
+	}
+	if got := util.ChunkBuffers(WithZipMemberCharge(context.Background(), 1000), chunk); got != util.MaxChunkBuffers {
+		t.Errorf("without a budget: %d chunk buffers, want %d", got, util.MaxChunkBuffers)
 	}
 }
