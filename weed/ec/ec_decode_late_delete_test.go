@@ -142,7 +142,7 @@ func (s *decodingVolumeServer) VolumeEcShardsDelete(context.Context, *volume_ser
 }
 
 // startDecodingVolumeServer serves the whole volume 5 from one server.
-func startDecodingVolumeServer(t *testing.T, server *decodingVolumeServer) (*Env, *master_pb.TopologyInfo) {
+func startDecodingVolumeServer(t *testing.T, server volume_server_pb.VolumeServerServer) (*Env, *master_pb.TopologyInfo) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

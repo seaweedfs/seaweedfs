@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -196,17 +197,25 @@ func ProcessEcEncodeBatch(env *Env, writer io.Writer, volumeIds []needle.VolumeI
 // were deleted. It tears down the EC shards this run produced (so they do not
 // survive as orphans until the next encode) and restores the source volumes to
 // writable (so a failed and possibly abandoned encode does not strand them
-// readonly), or to the read-only mark they had saved before. Errors are
-// logged, not returned — we are already on the failure path. Both operations
-// are idempotent: clearPreexistingEcShards is a no-op when no shards were
-// generated, and marking an already-writable volume is a no-op, so it is safe
-// even for a failure before the volumes were marked readonly.
+// readonly), or to the read-only mark they had saved before. The files deleted
+// from the shards meanwhile are deleted from the source volumes, as the journals
+// go with the shards. Errors are logged, not returned — we are already on the
+// failure path. Both operations are idempotent: clearPreexistingEcShards is a
+// no-op when no shards were generated, and marking an already-writable volume is
+// a no-op, so it is safe even for a failure before the volumes were marked
+// readonly.
 func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.VolumeId, volumeIdToCollection map[needle.VolumeId]string, volumeLocationsMap map[needle.VolumeId][]wdclient.Location, marks savedMarks, maxParallelization int) {
 	fmt.Fprintf(writer, "rolling back failed EC encode for volumes %v...\n", volumeIds)
 
 	// Tear down any EC shards this run produced. A fresh topology snapshot finds
 	// them wherever generate/balance left them; the teardown is blanket.
 	topologyInfo, _, err := env.FetchTopology(0)
+	deleted := make(map[needle.VolumeId]map[types.NeedleId]struct{})
+	if topologyInfo != nil {
+		for _, vid := range volumeIds {
+			deleted[vid] = takeEcDeletes(env, writer, topologyInfo, volumeIdToCollection[vid], vid)
+		}
+	}
 	if err != nil {
 		fmt.Fprintf(writer, "rollback: collect topology to clear ec shards: %v\n", err)
 	} else if _, err := clearPreexistingEcShards(env, topologyInfo, volumeIds, volumeIdToCollection, maxParallelization); err != nil {
@@ -242,13 +251,38 @@ func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.Volum
 				if err := restoreVolumeReplica(env.GrpcDialOption, vid, l, marks); err != nil {
 					return fmt.Errorf("restore volume %d on %s: %w", vid, l.Url, err)
 				}
-				return nil
+				return deleteJournaledNeedles(env.GrpcDialOption, l.ServerAddress(), vid, deleted[vid])
 			})
 		}
 	}
 	if err := ewg.Wait(); err != nil {
 		fmt.Fprintf(writer, "rollback: %v\n", err)
 	}
+}
+
+// takeEcDeletes unmounts the shards of a volume, so that they take no more
+// deletes, and returns the needles deleted from them.
+func takeEcDeletes(env *Env, writer io.Writer, topologyInfo *master_pb.TopologyInfo, collection string, vid needle.VolumeId) map[types.NeedleId]struct{} {
+	deleted := make(map[types.NeedleId]struct{})
+	holders, dataShards := collectEcNodeShardsInfo(topologyInfo, vid)
+	if shardId, found := missingDataShard(holders, dataShards); found && len(holders) > 0 {
+		// The master drops a server that is down, and its shards with it.
+		fmt.Fprintf(writer, "rollback: no server has ec shard %d of volume %d: files whose delete was recorded beside it may be back\n", shardId, vid)
+	}
+	for holder, si := range holders {
+		if err := UnmountEcShards(env.GrpcDialOption, vid, holder, si.Ids()); err != nil {
+			fmt.Fprintf(writer, "rollback: unmount ec shards of volume %d on %s: %v: files deleted there from now on may be back\n", vid, holder, err)
+		}
+	}
+	for holder := range holders {
+		ids, err := readEcDeletionJournal(env.GrpcDialOption, holder, collection, vid)
+		if err != nil {
+			fmt.Fprintf(writer, "rollback: files of volume %d whose delete was recorded on %s may be back: %v\n", vid, holder, err)
+			continue
+		}
+		maps.Copy(deleted, ids)
+	}
+	return deleted
 }
 
 // savedMarks has the replicas with a read-only mark that outlasts a restart, as

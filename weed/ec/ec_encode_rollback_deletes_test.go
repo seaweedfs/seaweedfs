@@ -1,0 +1,76 @@
+package ec
+
+import (
+	"bytes"
+	"context"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
+)
+
+// encodingVolumeServer has the original, readonly, beside its mounted shards.
+type encodingVolumeServer struct {
+	decodingVolumeServer
+	writable bool
+}
+
+func (s *encodingVolumeServer) VolumeMarkWritable(context.Context, *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.writable = true
+	return &volume_server_pb.VolumeMarkWritableResponse{}, nil
+}
+
+// BatchDelete reaches the original only when its shards are gone and it is writable.
+func (s *encodingVolumeServer) BatchDelete(_ context.Context, req *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.purged && s.writable {
+		s.unsynced = append(s.unsynced, req.FileIds...)
+		if req.Fsync {
+			s.deleted, s.unsynced = append(s.deleted, s.unsynced...), nil
+		}
+	}
+	return &volume_server_pb.BatchDeleteResponse{}, nil
+}
+
+// While an encode runs, the shards take the deletes. They go when it fails, and
+// the files would be back in the original.
+func TestFailedEcEncodeKeepsTheDeletesTakenByItsShards(t *testing.T) {
+	server := &encodingVolumeServer{decodingVolumeServer: decodingVolumeServer{journal: []types.NeedleId{2}, mounted: true}}
+	env, topology := startDecodingVolumeServer(t, server)
+	node := topology.DataCenterInfos[0].RackInfos[0].DataNodeInfos[0]
+	node.DiskInfos[""].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 5}}
+	locations := []wdclient.Location{{Url: node.Id, GrpcPort: int(node.GrpcPort)}}
+	env.FetchTopology = func(time.Duration) (*master_pb.TopologyInfo, uint64, error) { return topology, 1024, nil }
+	env.GetVolumeLocations = func(uint32) ([]wdclient.Location, bool) { return locations, true }
+
+	var out bytes.Buffer
+	rollbackFailedEcEncode(env, &out, []needle.VolumeId{5}, map[needle.VolumeId]string{5: ""}, map[needle.VolumeId][]wdclient.Location{5: locations}, nil, 1)
+
+	slices.Sort(server.deleted)
+	server.deleted = slices.Compact(server.deleted) // one is deleted again, to sync the volume
+	want := []string{needle.NewFileId(5, 2, 0).String(), needle.NewFileId(5, 3, 0).String()}
+	if !slices.Equal(server.deleted, want) {
+		t.Errorf("deleted in the original on %s: %v, want %v", pb.NewServerAddressFromDataNode(node), server.deleted, want)
+	}
+	if strings.Contains(out.String(), "may be back") {
+		t.Errorf("all journals were read, but: %s", out.String())
+	}
+
+	// The server of shard 0 is down, and the master does not list it.
+	node.DiskInfos[""].EcShardInfos[0].EcIndexBits = 1<<14 - 2
+	out.Reset()
+	rollbackFailedEcEncode(env, &out, []needle.VolumeId{5}, map[needle.VolumeId]string{5: ""}, map[needle.VolumeId][]wdclient.Location{5: locations}, nil, 1)
+	if !strings.Contains(out.String(), "no server has ec shard 0 of volume 5") {
+		t.Errorf("nothing said of the journal that is away: %s", out.String())
+	}
+}
