@@ -1,11 +1,16 @@
 package s3_objectlock
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"path"
 	"strconv"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // ObjectLockState is an ExpectedExtended condition that makes the filer refuse
@@ -36,4 +41,26 @@ func DefaultRetention(bucket *filer_pb.Entry, now time.Time) (mode string, retai
 		return mode, now.AddDate(years, 0, 0), true
 	}
 	return "", time.Time{}, false
+}
+
+// NewObjectRetention returns the attributes that hold the default retention of
+// the bucket of objectPath, for an object stored there now. A path outside the
+// buckets and a bucket without a default have none.
+func NewObjectRetention(ctx context.Context, filerClient filer_pb.FilerClient, bucketsDir, objectPath string) (map[string][]byte, error) {
+	bucketPath, inBucket := util.ExtractBucketPath(path.Clean("/"+bucketsDir), objectPath, true)
+	if !inBucket {
+		return nil, nil
+	}
+	bucket, _, _, err := filer_pb.GetEntry(ctx, filerClient, util.FullPath(bucketPath))
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return nil, fmt.Errorf("read bucket %s: %w", bucketPath, err)
+	}
+	mode, retainUntil, ok := DefaultRetention(bucket, time.Now())
+	if !ok {
+		return nil, nil
+	}
+	return map[string][]byte{
+		s3_constants.ExtObjectLockModeKey:     []byte(mode),
+		s3_constants.ExtRetentionUntilDateKey: []byte(strconv.FormatInt(retainUntil.Unix(), 10)),
+	}, nil
 }

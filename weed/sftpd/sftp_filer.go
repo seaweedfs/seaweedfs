@@ -1136,27 +1136,13 @@ func (fs *SftpServer) ownerHoldsUpload(absPath, uploadId string) (held bool, err
 // applyBucketDefaultRetention gives a new object its bucket's default Object
 // Lock retention, as an S3 PutObject would.
 func (fs *SftpServer) applyBucketDefaultRetention(absPath string, header http.Header) error {
-	if fs.bucketsDir == "" {
-		return nil
-	}
-	root := strings.TrimSuffix(path.Clean("/"+fs.bucketsDir), "/")
-	rel, inBuckets := strings.CutPrefix(absPath, root+"/")
-	bucket, _, isObject := strings.Cut(rel, "/")
-	if !inBuckets || !isObject || bucket == "" {
-		return nil
-	}
-	bucketEntry, err := fs.getEntry(root + "/" + bucket)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("read bucket %s: %w", bucket, err)
-	}
-	if mode, retainUntil, ok := s3_objectlock.DefaultRetention(bucketEntry, time.Now()); ok {
-		header.Set(s3_constants.ExtObjectLockModeKey, mode)
-		header.Set(s3_constants.ExtRetentionUntilDateKey, strconv.FormatInt(retainUntil.Unix(), 10))
-	}
-	return nil
+	return fs.withTimeoutContext(func(ctx context.Context) error {
+		retention, err := s3_objectlock.NewObjectRetention(ctx, fs, fs.bucketsDir, absPath)
+		for key, value := range retention {
+			header.Set(key, string(value))
+		}
+		return err
+	})
 }
 
 // ==================== Common Arguments Helpers ====================
