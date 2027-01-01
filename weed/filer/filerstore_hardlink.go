@@ -374,8 +374,7 @@ func (fsw *FilerStoreWrapper) writeLinkPaths(ctx context.Context, hardLinkId Har
 
 // linkedPaths returns those of paths that hold the hard link in the store. A
 // path-specific store is read with outerCtx, outside the transaction of ctx; a
-// name there counts as linked when outerCtx is in a transaction itself, which
-// may be taken for one of that store.
+// name there counts as linked when outerCtx is in a transaction itself.
 func (fsw *FilerStoreWrapper) linkedPaths(ctx, outerCtx context.Context, hardLinkId HardLinkId, paths []string) (linked []string, err error) {
 	for _, path := range paths {
 		store, findCtx := fsw.getActualStore(util.FullPath(path)), ctx
@@ -672,13 +671,9 @@ func (fsw *FilerStoreWrapper) lockLinkRecord(ctx context.Context, hardLinkId Har
 // isolates them does not take it (lockLinkRecord), so the owner of such a
 // transaction may hold it around the whole transaction.
 func (fsw *FilerStoreWrapper) holdLinkRecord(hardLinkId HardLinkId) (release func()) {
-	var h uint32
-	for _, b := range hardLinkId {
-		h = h*31 + uint32(b)
-	}
-	lock := &fsw.linkLocks[h%uint32(len(fsw.linkLocks))]
-	lock.Lock()
-	return lock.Unlock
+	id := string(hardLinkId)
+	lock := fsw.linkLocks.AcquireLock("holdLinkRecord", id, util.ExclusiveLock)
+	return func() { fsw.linkLocks.ReleaseLock(id, lock) }
 }
 
 // commitLinkRecord runs change in a transaction of its own where the store

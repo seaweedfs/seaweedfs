@@ -17,6 +17,7 @@ import (
 	"github.com/karlseguin/ccache/v2"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	iamutil "github.com/seaweedfs/seaweedfs/weed/iam/util"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -452,29 +453,27 @@ func (f *FilerRoleStore) GetRole(ctx context.Context, filerAddress string, roleN
 
 		glog.V(3).Infof("Looking up role %s", roleName)
 		response, err := filer_pb.LookupEntry(ctx, client, request)
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			return fmt.Errorf("%w: %s", ErrRoleNotFound, roleName)
-		}
 		if err != nil {
-			return fmt.Errorf("lookup role %s: %w", roleName, err)
-		}
-
-		if response.Entry == nil {
-			return fmt.Errorf("%w: %s", ErrRoleNotFound, roleName)
+			return err
 		}
 
 		roleData = response.Entry.Content
 		return nil
 	})
 
+	// Named only out here: a name such as "transport" in the error of the
+	// callback reads like a broken connection, and would close the shared one.
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return nil, fmt.Errorf("%w: %s", ErrRoleNotFound, roleName)
+	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("lookup role %s: %w", roleName, err)
 	}
 
 	// Deserialize role from JSON
 	var role RoleDefinition
 	if err := json.Unmarshal(roleData, &role); err != nil {
-		return nil, fmt.Errorf("failed to deserialize role: %v", err)
+		return nil, fmt.Errorf("role %s: %w: %v", roleName, iamutil.ErrUndecodable, err)
 	}
 
 	return &role, nil

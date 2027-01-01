@@ -54,13 +54,16 @@ type MetadataOnlyDeleter interface {
 	DeleteEntryKeepingRemoteObject(key string, oldEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) error
 }
 
-// LatestVersionWriter is an optional capability for sinks whose CreateEntry
-// guards a replayed write against the live source at the key's own path. A
-// caller that already resolved the current source state — a flattened latest
-// version lives under a different source path than the key it lands on — must
-// not be skipped as stale by that check.
+// LatestVersionWriter is an optional capability for sinks whose CreateEntry and
+// DeleteEntryVersion guard a replayed event against the live source at the key's
+// own path. A caller that already resolved the current source state — a flattened
+// latest version lives under a different source path than the key it lands on —
+// must not be skipped as stale by that check.
 type LatestVersionWriter interface {
 	CreateEntryLatest(key string, entry *filer_pb.Entry, signatures []int32) error
+	// DeleteEntryLatest deletes the object at key and no other key, as one below
+	// it. tsNs is as in DeleteEntryVersion.
+	DeleteEntryLatest(key string, tsNs int64, signatures []int32) error
 }
 
 func CreateEntryLatest(s ReplicationSink, key string, entry *filer_pb.Entry, signatures []int32) error {
@@ -68,6 +71,13 @@ func CreateEntryLatest(s ReplicationSink, key string, entry *filer_pb.Entry, sig
 		return w.CreateEntryLatest(key, entry, signatures)
 	}
 	return s.CreateEntry(key, entry, signatures)
+}
+
+func DeleteEntryLatest(s ReplicationSink, key string, tsNs int64, signatures []int32) error {
+	if w, ok := s.(LatestVersionWriter); ok {
+		return w.DeleteEntryLatest(key, tsNs, signatures)
+	}
+	return s.DeleteEntry(key, false, true, signatures)
 }
 
 // VersionedDeleter is an optional capability for sinks that check what a delete

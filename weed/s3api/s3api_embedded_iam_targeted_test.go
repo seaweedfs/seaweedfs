@@ -612,27 +612,49 @@ func TestEmbeddedIamTargetedSkipPersist(t *testing.T) {
 	assert.False(t, ident.Disabled)
 }
 
-// TestEmbeddedIamStaticIdentityKeepsFullSave: static identities live outside
-// the store, so a change to one still takes the full-save path.
-func TestEmbeddedIamStaticIdentityKeepsFullSave(t *testing.T) {
+// The server reads a static user from its configuration alone. A change that is stored for such a
+// user has no effect, so it is refused.
+func TestEmbeddedIamRefusesToChangeStaticUsers(t *testing.T) {
 	api := NewEmbeddedIamApiForTest()
-	api.mockConfig = &iam_pb.S3ApiConfiguration{}
-	api.credentialManager.SetStaticIdentities([]*iam_pb.Identity{{Name: "static-admin"}})
+	ctx := context.Background()
+	api.credentialManager.SetStaticIdentities([]*iam_pb.Identity{{Name: "static", Credentials: []*iam_pb.Credential{{AccessKey: "AKSTATIC", SecretKey: "secret"}}}})
 	rec := &recordingStore{MemoryStore: api.credentialManager.Store.(*memory.MemoryStore)}
 	api.credentialManager.Store = rec
+	require.NoError(t, api.credentialManager.CreateGroup(ctx, &iam_pb.Group{Name: "ops"}))
+	require.NoError(t, api.credentialManager.PutPolicy(ctx, "p", mustParseIamTargetedTestPolicy(t)))
+	// from before these were refused
+	require.NoError(t, api.credentialManager.PutUserInlinePolicy(ctx, "static", "old", mustParseIamTargetedTestPolicy(t)))
 
-	// Seed via a read action; static identities are merged into the loaded config.
-	_, iamErr := api.ExecuteAction(context.Background(), url.Values{"Action": {"ListUsers"}}, false, "")
-	require.Nil(t, iamErr)
-	rec.saves = 0
+	for _, vals := range []url.Values{
+		{"Action": {"CreateAccessKey"}},
+		{"Action": {"UpdateAccessKey"}, "AccessKeyId": {"AKSTATIC"}, "Status": {iamAccessKeyStatusInactive}},
+		{"Action": {"DeleteAccessKey"}, "AccessKeyId": {"AKSTATIC"}},
+		{"Action": {"SetUserStatus"}, "Status": {iamAccessKeyStatusInactive}},
+		{"Action": {"PutUserPolicy"}, "PolicyName": {"p"}, "PolicyDocument": {iamTargetedTestPolicy}},
+		{"Action": {"AttachUserPolicy"}, "PolicyArn": {iamPolicyArn("p")}},
+		{"Action": {"TagUser"}, "Tags.member.1.Key": {"team"}, "Tags.member.1.Value": {"a"}},
+		{"Action": {"UntagUser"}, "TagKeys.member.1": {"team"}},
+		{"Action": {"DeleteUser"}},
+		{"Action": {"CreateServiceAccount"}, "ParentUser": {"static"}},
+	} {
+		if vals.Get("ParentUser") == "" {
+			vals.Set("UserName", "static")
+		}
+		_, iamErr := api.ExecuteAction(ctx, vals, false, "")
+		require.NotNil(t, iamErr, vals.Get("Action"))
+		assert.Equal(t, iam.ErrCodeUnmodifiableEntityException, iamErr.Code, vals.Get("Action"))
+	}
+	assert.Zero(t, rec.saves)
+	accounts, err := rec.ListServiceAccounts(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, accounts)
 
-	executeAction(t, api, url.Values{
-		"Action":   {"SetUserStatus"},
-		"UserName": {"static-admin"},
-		"Status":   {iamAccessKeyStatusInactive},
-	})
-	assert.Equal(t, 1, rec.saves, "static identity changes keep the full-save path")
-	assert.Equal(t, 0, rec.updateUsers)
+	// A group applies to a static user, and what was stored for one can go.
+	executeAction(t, api, url.Values{"Action": {"AddUserToGroup"}, "GroupName": {"ops"}, "UserName": {"static"}})
+	executeAction(t, api, url.Values{"Action": {"DeleteUserPolicy"}, "UserName": {"static"}, "PolicyName": {"old"}})
+	names, err := rec.ListUserInlinePolicies(ctx, "static")
+	require.NoError(t, err)
+	assert.Empty(t, names)
 }
 
 func mustParseIamTargetedTestPolicy(t *testing.T) (doc policy_engine.PolicyDocument) {

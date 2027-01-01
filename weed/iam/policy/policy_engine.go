@@ -12,10 +12,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
@@ -75,6 +75,8 @@ type PolicyEngine struct {
 	config      *PolicyEngineConfig
 	initialized bool
 	store       PolicyStore
+	// runtimePolicies are the policies this server holds itself, by name
+	runtimePolicies atomic.Pointer[map[string]*PolicyDocument]
 }
 
 // PolicyEngineConfig holds policy engine configuration
@@ -511,8 +513,30 @@ func (e *PolicyEngine) AddPolicy(filerAddress string, name string, policy *Polic
 	return e.store.StorePolicy(context.Background(), filerAddress, name, policy)
 }
 
-// GetPolicy returns a stored policy document, or an error when it does not
-// exist in the configured store.
+// SetRuntimePolicies installs the policies this server holds itself. They go ahead of
+// the store, which does not get them and whose cached policies are read again. A nil
+// document grants nothing and keeps its name taken.
+func (e *PolicyEngine) SetRuntimePolicies(policies map[string]*PolicyDocument) {
+	e.runtimePolicies.Store(&policies)
+	if cached, ok := e.store.(interface{ ExpireCache() }); ok {
+		cached.ExpireCache()
+	}
+}
+
+func (e *PolicyEngine) lookupPolicy(ctx context.Context, runtime *map[string]*PolicyDocument, filerAddress string, name string) (*PolicyDocument, error) {
+	if runtime != nil {
+		if document, found := (*runtime)[name]; found {
+			if document == nil {
+				return nil, fmt.Errorf("policy %s of the config file cannot be used", name)
+			}
+			return copyPolicyDocument(document), nil
+		}
+	}
+	return e.store.GetPolicy(ctx, filerAddress, name)
+}
+
+// GetPolicy returns the policy document this server holds itself or the one of the
+// configured store, or an error when neither exists.
 func (e *PolicyEngine) GetPolicy(ctx context.Context, filerAddress string, name string) (*PolicyDocument, error) {
 	if !e.initialized {
 		return nil, fmt.Errorf("policy engine not initialized")
@@ -522,7 +546,7 @@ func (e *PolicyEngine) GetPolicy(ctx context.Context, filerAddress string, name 
 		return nil, fmt.Errorf("policy name cannot be empty")
 	}
 
-	return e.store.GetPolicy(ctx, filerAddress, name)
+	return e.lookupPolicy(ctx, e.runtimePolicies.Load(), filerAddress, name)
 }
 
 // DeletePolicy removes a policy from the configured store.
@@ -593,9 +617,10 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 		}
 	}
 
-	// Evaluate each policy
+	// Evaluate each policy, all of them as of the same SetRuntimePolicies
+	runtime := e.runtimePolicies.Load()
 	for _, policyName := range policyNames {
-		policy, err := e.store.GetPolicy(ctx, filerAddress, policyName)
+		policy, err := e.lookupPolicy(ctx, runtime, filerAddress, policyName)
 		if err != nil {
 			continue // Skip policies that can't be loaded
 		}
@@ -804,17 +829,15 @@ func (e *PolicyEngine) statementApplies(statement *Statement, evalCtx *Evaluatio
 		return false
 	}
 
-	// A trust policy statement names principals, not resources. Several role
-	// ARN spellings resolve to one role, so an sts: Deny matches every role.
-	// An sts: Allow is scoped only by the role it assumes.
+	// A trust policy statement names principals, not resources. A Deny of
+	// assuming roles is for every role, whatever its Resource.
 	stsAction := strings.HasPrefix(evalCtx.Action, "sts:")
-	roleName := utils.ExtractRoleNameFromArn(evalCtx.Resource)
-	skipResource := stsAction && (statement.Principal != nil || statement.Effect == "Deny" || roleName == "")
-	if !skipResource && len(statement.Resource) > 0 && !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
+	trustStatement := stsAction && statement.Principal != nil
+	deniesRoles := stsAction && statement.Effect == "Deny" && !strings.EqualFold(evalCtx.Action, "sts:GetFederationToken")
+	if !trustStatement && !deniesRoles && len(statement.Resource) > 0 && !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
 		return false
 	}
-	checkNotResource := !stsAction || (statement.Principal == nil && roleName != "")
-	return !checkNotResource || len(statement.NotResource) == 0 || !e.excludedByNotResource(statement, evalCtx)
+	return trustStatement || len(statement.NotResource) == 0 || !e.excludedByNotResource(statement, evalCtx)
 }
 
 // excludedByNotPrincipal reports whether NotPrincipal names the caller. The name of
@@ -859,31 +882,12 @@ func (e *PolicyEngine) excludedByNotAction(statement *Statement, evalCtx *Evalua
 
 // excludedByNotResource reports whether NotResource takes the resource out of
 // the statement. An Allow whose NotResource names a variable the request does
-// not supply grants nothing. Several role ARN spellings resolve to one role,
-// so an sts: action compares role names, and a pattern that names no role or
-// an unsupplied variable excludes only an Allow.
+// not supply grants nothing.
 func (e *PolicyEngine) excludedByNotResource(statement *Statement, evalCtx *EvaluationContext) bool {
-	allow := statement.Effect == "Allow"
-	if allow && hasUnresolvedVariable(statement.NotResource, evalCtx) {
+	if statement.Effect == "Allow" && hasUnresolvedVariable(statement.NotResource, evalCtx) {
 		return true
 	}
-	if !strings.HasPrefix(evalCtx.Action, "sts:") {
-		return e.matchesResources(statement.NotResource, evalCtx.Resource, evalCtx)
-	}
-	roleName := utils.ExtractRoleNameFromArn(evalCtx.Resource)
-	for _, pattern := range statement.NotResource {
-		patternRole := roleNamePattern(pattern)
-		if patternRole == "" || hasUnresolvedVariable([]string{pattern}, evalCtx) {
-			if allow {
-				return true
-			}
-			continue
-		}
-		if awsIAMResourceMatch(patternRole, roleName, evalCtx) {
-			return true
-		}
-	}
-	return false
+	return e.matchesResources(statement.NotResource, evalCtx.Resource, evalCtx)
 }
 
 // hasUnresolvedVariable reports whether a pattern names a variable the request
@@ -897,19 +901,6 @@ func hasUnresolvedVariable(patterns []string, evalCtx *EvaluationContext) bool {
 		}
 	}
 	return false
-}
-
-// roleNamePattern extracts the role name pattern from a role ARN pattern. A
-// colon inside a policy variable such as ${aws:username} does not separate
-// ARN fields. A pattern holding the NUL used as the mask names no role.
-func roleNamePattern(pattern string) string {
-	if strings.Contains(pattern, "\x00") {
-		return ""
-	}
-	masked := policyVariablePattern.ReplaceAllStringFunc(pattern, func(variable string) string {
-		return strings.ReplaceAll(variable, ":", "\x00")
-	})
-	return strings.ReplaceAll(utils.ExtractRoleNameFromArn(masked), "\x00", ":")
 }
 
 // multipartActionSet contains lowercased S3 multipart upload actions that are
@@ -943,16 +934,11 @@ func (e *PolicyEngine) matchesActions(actions []string, requestedAction string, 
 
 // matchesResources checks if any resource in the list matches the requested resource
 func (e *PolicyEngine) matchesResources(resources []string, requestedResource string, evalCtx *EvaluationContext) bool {
-	for _, resource := range resources {
-		if awsIAMResourceMatch(policy_engine.CanonicalIAMResource(resource), requestedResource, evalCtx) {
-			return true
-		}
-		// An sts: action is authorized against the ARN that its caller has for the role.
-		if strings.HasPrefix(evalCtx.Action, "sts:") && awsIAMResourceMatch(resource, requestedResource, evalCtx) {
-			return true
-		}
-	}
-	return false
+	return policy_engine.MatchesResourceARN(requestedResource, func(requested string) bool {
+		return slices.ContainsFunc(resources, func(resource string) bool {
+			return awsIAMResourceMatch(policy_engine.CanonicalIAMResource(resource), requested, evalCtx)
+		})
+	})
 }
 
 // matchesPrincipal checks if the principal in the statement matches the evaluation context
@@ -1711,21 +1697,24 @@ func namesPrincipal(principal interface{}) bool {
 
 // awsIAMMatch performs AWS IAM-compliant pattern matching with case-insensitivity and policy variable support
 func awsIAMMatch(pattern, value string, evalCtx *EvaluationContext) bool {
-	expand := func(v string) string { return expandPolicyVariables(v, evalCtx) }
-	return wildcard.MatchesExpandedWildcard(pattern, policyVariablePattern, expand, value, true)
+	return wildcard.MatchesExpandedWildcard(pattern, policyVariablePattern, policyVariableLookup(evalCtx), value, true)
 }
 
 // awsIAMResourceMatch matches resource ARNs case-sensitively: object keys and
 // identity names that differ only in case name different resources.
 func awsIAMResourceMatch(pattern, value string, evalCtx *EvaluationContext) bool {
-	expand := func(v string) string { return expandPolicyVariables(v, evalCtx) }
-	return wildcard.MatchesExpandedWildcard(pattern, policyVariablePattern, expand, value, false)
+	return wildcard.MatchesExpandedWildcard(pattern, policyVariablePattern, policyVariableLookup(evalCtx), value, false)
 }
 
 // expandPolicyVariables substitutes AWS policy variables in the pattern
 func expandPolicyVariables(pattern string, evalCtx *EvaluationContext) string {
 	// Use pre-compiled regexp for efficient single-pass substitution
-	result := policyVariablePattern.ReplaceAllStringFunc(pattern, func(match string) string {
+	return policyVariablePattern.ReplaceAllStringFunc(pattern, policyVariableLookup(evalCtx))
+}
+
+// policyVariableLookup returns the function that gives the value of one ${variable}.
+func policyVariableLookup(evalCtx *EvaluationContext) func(string) string {
+	return func(match string) string {
 		// Extract variable name from ${variable}
 		variable := policy_engine.CanonicalConditionKey(match[2 : len(match)-1])
 		if policy_engine.IsEscapedCharacter(variable) {
@@ -1750,9 +1739,7 @@ func expandPolicyVariables(pattern string, evalCtx *EvaluationContext) string {
 
 		// Value is a non-scalar (array/object) we can't meaningfully substitute
 		return match
-	})
-
-	return result
+	}
 }
 
 // stringifyClaimValue converts a claim value to its string form for policy

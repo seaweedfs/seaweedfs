@@ -108,4 +108,21 @@ func TestTraverseBfsMetadata(t *testing.T) {
 	}
 }
 
+// An empty prefix among the excluded ones excludes nothing.
+func TestTraverseBfsMetadataWithAnEmptyExcludedPrefix(t *testing.T) {
+	store := newRenameTestStore()
+	for _, dir := range []string{"/", "/a", "/b"} {
+		store.entries[dir] = newDirectoryEntry(dir, 1)
+	}
+	server := &FilerServer{filer: newRenameTestFiler(t, store)}
+	stream := &captureTraverseStream{ctx: context.Background()}
+
+	err := server.TraverseBfsMetadata(&filer_pb.TraverseBfsMetadataRequest{
+		Directory:        "/",
+		ExcludedPrefixes: []string{"", "/b"},
+	}, stream)
+	assert.NoError(t, err)
+	assert.ElementsMatch(t, []string{"/", "/a"}, stream.visited)
+}
+
 var _ filer_pb.SeaweedFiler_TraverseBfsMetadataServer = (*captureTraverseStream)(nil)

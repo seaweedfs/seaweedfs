@@ -167,7 +167,7 @@ func TestSSENullConditionPresent(t *testing.T) {
 func TestSSECaseInsensitiveNormalizationAES256(t *testing.T) {
 	engine := newEngineWithPolicy(t, requiresAES256Policy)
 
-	req, _ := http.NewRequest(http.MethodPut, "/", nil)
+	req, _ := http.NewRequest(http.MethodPut, "/test-bucket/object.txt", nil)
 	req.RemoteAddr = "1.2.3.4:1234"
 	req.Header.Set("X-Amz-Server-Side-Encryption", "aes256") // lowercase
 
@@ -183,7 +183,7 @@ func TestSSECaseInsensitiveNormalizationAES256(t *testing.T) {
 func TestSSECaseInsensitiveNormalizationKMS(t *testing.T) {
 	engine := newEngineWithPolicy(t, requiresKMSPolicy)
 
-	req, _ := http.NewRequest(http.MethodPut, "/", nil)
+	req, _ := http.NewRequest(http.MethodPut, "/test-bucket/object.txt", nil)
 	req.RemoteAddr = "1.2.3.4:1234"
 	req.Header.Set("X-Amz-Server-Side-Encryption", "AWS:KMS") // mixed case
 

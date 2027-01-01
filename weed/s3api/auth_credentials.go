@@ -18,12 +18,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
-	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -67,6 +67,11 @@ type IdentityAccessManagement struct {
 	externalHost      string // pre-computed host tried first during S3 signature verification (from ExternalUrl)
 	region            string // the only region an s3 signature may be scoped to; empty accepts any
 	isAuthEnabled     bool
+	// storeUnread is set until the credential store was read once: it may have
+	// identities that are not known here.
+	storeUnread atomic.Bool
+	// unreadableFiles are the identity files that the configuration in use lacks. Guarded by reloadMu.
+	unreadableFiles   []string
 	credentialManager *credential.CredentialManager
 	filerClient       *wdclient.FilerClient
 	grpcDialOption    grpc.DialOption
@@ -128,9 +133,20 @@ type IdentityAccessManagement struct {
 	// file as the full set of its own identities, so this is the set it may revoke
 	fileIdentityNames map[string]bool
 
-	// staticPolicyNames tracks policy names loaded from the static config file
-	// so full-state reconciliation does not drop them
-	staticPolicyNames map[string]bool
+	// staticPolicies are the policies of the config files, by name. policies has
+	// them too, in place of stored ones of the same name. They combine those of
+	// the -config file, which a reload replaces, and of the -iam.config file. The
+	// maps are replaced, never changed.
+	staticPolicies    map[string]*iam_pb.Policy
+	filePolicies      map[string]*iam_pb.Policy
+	iamConfigPolicies map[string]*iam_pb.Policy
+
+	// sharedConfigFile is set when -config and -iam.config are the same file
+	sharedConfigFile bool
+
+	// shadowedPolicyNames are the stored policies reported as unused, because a
+	// config file has their name
+	shadowedPolicyNames map[string]bool
 
 	// reloadCh coalesces failed-reload retries handled by reloadRetryLoop
 	reloadCh chan struct{}
@@ -160,6 +176,7 @@ type Identity struct {
 	IsStatic             bool                   // Whether identity was loaded from static config (immutable)
 	IdentityClaim        string                 // Authoritative OIDC identity claim for audit logging (preferred_username/email/sub); empty for non-federated sessions
 	Certificates         []*iam_pb.CertificateMatch
+	formerOwnerID        string // what earlier versions recorded as the owner for an OIDC bearer token: its bare subject
 }
 
 const principalTagPrefix = "aws:PrincipalTag/"
@@ -186,6 +203,14 @@ func principalTags(claims map[string]interface{}) map[string]interface{} {
 		}
 	}
 	return tags
+}
+
+// policyUser returns the aws:username and the aws:userid of a session or of an OIDC token,
+// which authentication put in the claims. Other identities have none there.
+func (identity *Identity) policyUser() (name, id string) {
+	name, _ = identity.Claims["aws:username"].(string)
+	id, _ = identity.Claims["aws:userid"].(string)
+	return name, id
 }
 
 func identityForServiceAccount(parent *Identity, sa *iam_pb.ServiceAccount, credential *Credential) *Identity {
@@ -491,6 +516,7 @@ func NewIdentityAccessManagementWithStore(option *S3ApiServerOption, filerClient
 	}
 
 	iam.credentialManager = credentialManager
+	iam.storeUnread.Store(true)
 	iam.stopChan = make(chan struct{})
 	iam.reloadCh = make(chan struct{}, 1)
 	go iam.reloadRetryLoop()
@@ -503,6 +529,7 @@ func NewIdentityAccessManagementWithStore(option *S3ApiServerOption, filerClient
 	if startConfigFile == "" {
 		startConfigFile = option.IamConfig
 	}
+	iam.sharedConfigFile = isSameFile(option.Config, option.IamConfig)
 
 	if startConfigFile != "" {
 		glog.V(3).Infof("loading static config file %s", startConfigFile)
@@ -545,7 +572,7 @@ func NewIdentityAccessManagementWithStore(option *S3ApiServerOption, filerClient
 	// authentication. A file that yields no identity - an empty secret mount, a
 	// key the proto parser does not recognise - must deny everyone rather than serve
 	// the cluster to anonymous callers.
-	iam.isAuthEnabled = identityCount > 0 || startConfigFile != ""
+	iam.isAuthEnabled = iam.isAuthEnabled || identityCount > 0 || startConfigFile != ""
 	iam.m.Unlock()
 
 	switch {
@@ -554,6 +581,8 @@ func NewIdentityAccessManagementWithStore(option *S3ApiServerOption, filerClient
 		glog.V(1).Infof("S3 authentication enabled (%d identities configured)", identityCount)
 	case startConfigFile != "":
 		glog.Warningf("S3 config file %s loaded no identities - every request is denied until one is configured", startConfigFile)
+	case iam.isEnabled():
+		glog.Warningf("S3 identities could not be loaded from the credential store - every request is denied until they are")
 	default:
 		// No config file and no identities - this is the normal allow-all case
 		glog.V(1).Infof("S3 authentication disabled - no credentials configured (allowing all access)")
@@ -594,12 +623,6 @@ func (iam *IdentityAccessManagement) markStaticIdentities(config *iam_pb.S3ApiCo
 	iam.fileIdentityNames = fileNames
 	iam.staticIdentityNames = staticNames
 
-	if iam.staticPolicyNames == nil {
-		iam.staticPolicyNames = make(map[string]bool)
-	}
-	for _, policy := range config.Policies {
-		iam.staticPolicyNames[policy.Name] = true
-	}
 	for _, identity := range iam.identities {
 		if iam.staticIdentityNames[identity.Name] {
 			identity.IsStatic = true
@@ -608,13 +631,16 @@ func (iam *IdentityAccessManagement) markStaticIdentities(config *iam_pb.S3ApiCo
 	iam.useStaticConfig = len(iam.staticIdentityNames) > 0
 }
 
-var iamReloadRetryInterval = 5 * time.Second
+var (
+	iamStartupRetryInterval = 2 * time.Second
+	iamReloadRetryInterval  = 5 * time.Second
+)
 
 // scheduleReload queues a coalesced full configuration reload that retries
 // until it succeeds. Safe to call for every IAM config change event: bursts
 // collapse into a single reload via the buffered reloadCh.
 func (iam *IdentityAccessManagement) scheduleReload(reason string) {
-	glog.V(1).Infof("IAM change detected in %s, scheduling reload", reason)
+	glog.V(1).Infof("scheduling an IAM reload: %s", reason)
 	select {
 	case iam.reloadCh <- struct{}{}:
 	default:
@@ -630,7 +656,7 @@ func (iam *IdentityAccessManagement) reloadRetryLoop() {
 		}
 		for {
 			err := iam.LoadS3ApiConfigurationFromCredentialManager()
-			if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
+			if err == nil {
 				break
 			}
 			glog.Warningf("retrying IAM reload: %v", err)
@@ -763,11 +789,8 @@ func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromFiler(option *S3A
 		if err == nil {
 			return nil
 		}
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			return err
-		}
 		glog.Warningf("fail to load config from filer (attempt %d/10): %v", i+1, err)
-		time.Sleep(2 * time.Second)
+		time.Sleep(iamStartupRetryInterval)
 	}
 	return err
 }
@@ -811,10 +834,32 @@ func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromFile(fileName str
 	// later dynamic merges.
 	iam.markStaticIdentities(config)
 	iam.updateCredentialManagerStaticIdentities()
+	iam.resyncIAMManagerPolicies()
 	if kmsErr != nil {
 		return fmt.Errorf("load KMS: %w", kmsErr)
 	}
 	return nil
+}
+
+// reloadS3ApiConfigurationFromFile reads the config file again. A policy that is no
+// longer in it stays until the store is loaded, which can have one of that name.
+func (iam *IdentityAccessManagement) reloadS3ApiConfigurationFromFile(fileName string) error {
+	before := iam.currentFilePolicies()
+	err := iam.loadS3ApiConfigurationFromFile(fileName)
+	now := iam.currentFilePolicies()
+	for name := range before {
+		if now[name] == nil {
+			iam.scheduleReload(fileName)
+			break
+		}
+	}
+	return err
+}
+
+func (iam *IdentityAccessManagement) currentFilePolicies() map[string]*iam_pb.Policy {
+	iam.m.RLock()
+	defer iam.m.RUnlock()
+	return iam.filePolicies
 }
 
 // nonIdentityS3ConfigKeys are the top-level sections of a config file that
@@ -1166,10 +1211,6 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 	for k, v := range iam.fileIdentityNames {
 		fileNames[k] = v
 	}
-	staticPolicies := make(map[string]bool)
-	for k, v := range iam.staticPolicyNames {
-		staticPolicies[k] = v
-	}
 	iam.m.RUnlock()
 
 	// Process accounts from dynamic config (can add new accounts, and declare
@@ -1390,6 +1431,17 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 	for _, policy := range config.Policies {
 		iam.policies[policy.Name] = policy
 	}
+	if fromStaticFile {
+		filePolicies := make(map[string]*iam_pb.Policy, len(config.Policies))
+		for _, policy := range config.Policies {
+			filePolicies[policy.Name] = policy
+		}
+		iamConfigPolicies := iam.iamConfigPolicies
+		if iam.sharedConfigFile {
+			iamConfigPolicies = withoutRemovedPolicies(iamConfigPolicies, iam.filePolicies, filePolicies)
+		}
+		iam.setStaticPoliciesLocked(filePolicies, iamConfigPolicies)
+	}
 	// full snapshot: drop dynamic policies the store no longer has
 	if isFullState {
 		presentPolicies := make(map[string]bool, len(config.Policies))
@@ -1397,7 +1449,7 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 			presentPolicies[policy.Name] = true
 		}
 		for name := range iam.policies {
-			if !staticPolicies[name] && !presentPolicies[name] {
+			if iam.staticPolicies[name] == nil && !presentPolicies[name] {
 				delete(iam.policies, name)
 			}
 		}
@@ -1560,7 +1612,8 @@ func (iam *IdentityAccessManagement) UpsertIdentity(ident *iam_pb.Identity) erro
 
 // isEnabled reports whether S3 auth should be enforced for this server.
 //
-// Driven solely by isAuthEnabled, which is set when:
+// It is until the credential store was read once, and after that by
+// isAuthEnabled, which is set when:
 //   - any locally managed identities/credentials are loaded (file/filer/env), or
 //   - the operator names a config file, whether or not it yields an identity, or
 //   - the operator passes -s3.iam.config, which triggers EnableAuthEnforcement
@@ -1576,7 +1629,8 @@ func (iam *IdentityAccessManagement) UpsertIdentity(ident *iam_pb.Identity) erro
 // (#9557). The fix is to keep the integration available without flipping
 // enforcement; explicit setups call EnableAuthEnforcement themselves.
 func (iam *IdentityAccessManagement) isEnabled() bool {
-	return iam.isAuthEnabled
+	// In this order: a load sets isAuthEnabled before it clears storeUnread.
+	return iam.storeUnread.Load() || iam.isAuthEnabled
 }
 
 func (iam *IdentityAccessManagement) updateAuthenticationState(identitiesCount int) bool {
@@ -2155,7 +2209,7 @@ func (iam *IdentityAccessManagement) authRequest(r *http.Request, action Action)
 // AuthenticateRequest verifies the credentials in the request and returns the identity.
 // It bypasses permission checks (authorization).
 func (iam *IdentityAccessManagement) AuthenticateRequest(r *http.Request) (*Identity, s3err.ErrorCode) {
-	if !iam.isAuthEnabled {
+	if !iam.isEnabled() {
 		return &Identity{
 			Name:    "admin",
 			Account: &AccountAdmin,
@@ -2291,11 +2345,14 @@ func isBucketListingRequest(r *http.Request, action Action) bool {
 	return object == "" || object == "/"
 }
 
-// addEmptyListPrefix reports a listing that names no prefix as s3:prefix "",
-// as AWS and the advanced IAM path do.
-func addEmptyListPrefix(conditions map[string][]string, r *http.Request, action Action) {
-	if _, ok := conditions["s3:prefix"]; !ok && isBucketListingRequest(r, action) {
-		conditions["s3:prefix"] = []string{""}
+// addListingConditions adds the condition keys of a listing to those of r if it
+// is one. Other handlers ignore these parameters, which then must not satisfy a
+// policy.
+func addListingConditions(conditions map[string][]string, r *http.Request, action Action) {
+	if isBucketListingRequest(r, action) {
+		for key, value := range bucketListingConditions(r, "") {
+			conditions[key] = []string{value}
+		}
 	}
 }
 
@@ -2407,8 +2464,8 @@ func (iam *IdentityAccessManagement) authorizeRequest(r *http.Request, identity 
 			if isBucketListingRequest(r, action) {
 				policyObject = ""
 			}
-			if iam.primeBucketForIAM != nil && policyObject != "" && policyObject != "/" {
-				iam.primeBucketForIAM(bucket)
+			if errCode := iam.loadBucketPolicy(bucket); errCode != s3err.ErrNone {
+				return errCode
 			}
 			policyReq, allowed, evaluated, err := iam.evaluateBucketPolicy(bucket, policyObject, string(action), principal, r, claims)
 			r = policyReq
@@ -2517,7 +2574,7 @@ func (identity *Identity) CanDo(action Action, bucket string, objectKey string) 
 		act := string(a)
 		// What is not a bucket is named by its ARN here, such as the target of
 		// an IAM action. A pattern for bucket names like "a*" is not about it.
-		if buckets, scoped := strings.CutPrefix(act, s3_constants.ACTION_ADMIN+":"); scoped && buckets != "*" &&
+		if name, buckets, scoped := strings.Cut(act, ":"); scoped && buckets != "*" && !strings.HasPrefix(string(action), name+":") &&
 			strings.HasPrefix(bucket, "arn:") && !strings.HasPrefix(buckets, "arn:") {
 			continue
 		}
@@ -2823,7 +2880,7 @@ func (iam *IdentityAccessManagement) hydrateRuntimePolicies(ctx context.Context,
 	return nil
 }
 
-func (iam *IdentityAccessManagement) syncRuntimePoliciesToIAMManager(ctx context.Context, policies []*iam_pb.Policy) error {
+func (iam *IdentityAccessManagement) syncRuntimePoliciesToIAMManager(ctx context.Context, policies []*iam_pb.Policy, static map[string]*iam_pb.Policy) error {
 	if iam == nil || iam.iamIntegration == nil {
 		return nil
 	}
@@ -2838,7 +2895,7 @@ func (iam *IdentityAccessManagement) syncRuntimePoliciesToIAMManager(ctx context
 		return nil
 	}
 
-	return manager.SyncRuntimePolicies(ctx, policies)
+	return manager.SyncRuntimePolicies(ctx, policies, static)
 }
 
 // resyncIAMManagerPolicies pushes the current policy set into the advanced IAM
@@ -2857,8 +2914,9 @@ func (iam *IdentityAccessManagement) resyncIAMManagerPolicies() {
 	defer iam.iamManagerSyncMu.Unlock()
 	iam.m.RLock()
 	policies := iam.collectPoliciesLocked()
+	static := iam.staticPolicies
 	iam.m.RUnlock()
-	if err := iam.syncRuntimePoliciesToIAMManager(context.Background(), policies); err != nil {
+	if err := iam.syncRuntimePoliciesToIAMManager(context.Background(), policies, static); err != nil {
 		glog.Warningf("Failed to sync runtime policies to IAM Manager: %v", err)
 	}
 	iam.revalidateInFlight()
@@ -2869,8 +2927,8 @@ func (iam *IdentityAccessManagement) resyncIAMManagerPolicies() {
 // configuration. Wildcarded resources and global actions are preserved because
 // they may cover other buckets. Static (read-only) identities are not touched.
 //
-// Updates are applied per-identity via the credential store's UpdateUser path,
-// which rewrites only the affected user record. This avoids a full-config
+// Updates are applied per-identity via the credential store's ChangeUser path,
+// which changes only the actions of the affected user records. This avoids a
 // read-modify-write cycle that could clobber unrelated concurrent IAM edits.
 // Returns true if any identity was updated.
 func (iam *IdentityAccessManagement) PruneBucketFromConfiguration(ctx context.Context, bucket string) (bool, error) {
@@ -2881,6 +2939,7 @@ func (iam *IdentityAccessManagement) PruneBucketFromConfiguration(ctx context.Co
 	if err != nil {
 		return false, err
 	}
+	scoped := func(action string) bool { return actionScopedToBucket(action, bucket) }
 	changed := false
 	var firstErr error
 	for _, username := range usernames {
@@ -2897,23 +2956,13 @@ func (iam *IdentityAccessManagement) PruneBucketFromConfiguration(ctx context.Co
 			}
 			continue
 		}
-		if ident == nil || ident.IsStatic {
+		if ident == nil || ident.IsStatic || !slices.ContainsFunc(ident.Actions, scoped) {
 			continue
 		}
-		kept := ident.Actions[:0]
-		pruned := false
-		for _, a := range ident.Actions {
-			if actionScopedToBucket(a, bucket) {
-				pruned = true
-				continue
-			}
-			kept = append(kept, a)
-		}
-		if !pruned {
-			continue
-		}
-		ident.Actions = kept
-		if err := iam.credentialManager.UpdateUser(ctx, username, ident); err != nil {
+		if err := iam.credentialManager.ChangeUser(ctx, username, func(stored *iam_pb.Identity) error {
+			stored.Actions = slices.DeleteFunc(stored.Actions, scoped)
+			return nil
+		}); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -2951,9 +3000,24 @@ func (iam *IdentityAccessManagement) LoadS3ApiConfigurationFromCredentialManager
 	glog.V(1).Infof("Loading S3 API configuration from credential manager")
 
 	s3ApiConfiguration, err := iam.credentialManager.LoadConfiguration(context.Background())
+	var unreadable *credential.UnreadableIdentitiesError
+	if errors.As(err, &unreadable) || len(s3ApiConfiguration.GetIdentities()) > 0 {
+		// The store has identities, also when they do not load.
+		iam.EnableAuthEnforcement()
+	}
 	if err != nil {
 		glog.Errorf("Failed to load configuration from credential manager: %v", err)
-		return fmt.Errorf("failed to load configuration from credential manager: %w", err)
+		// An identity in use stays while its file is rewritten: one that was pushed has the
+		// name of its file, and one of the last load is in a file that was readable then.
+		if unreadable == nil || slices.ContainsFunc(unreadable.Files, func(file string) bool {
+			name := strings.TrimSuffix(file, ".json")
+			isIt := func(ident *iam_pb.Identity) bool { return ident.Name == name }
+			return iam.lookupByIdentityName(name) != nil && !iam.IsStaticIdentity(name) && !slices.ContainsFunc(s3ApiConfiguration.Identities, isIt) ||
+				!iam.storeUnread.Load() && !slices.Contains(iam.unreadableFiles, file)
+		}) {
+			return fmt.Errorf("failed to load configuration from credential manager: %w", err)
+		}
+		glog.Warningf("loading the IAM configuration without %v", unreadable.Files)
 	}
 
 	glog.V(2).Infof("Credential manager returned %d identities and %d accounts",
@@ -2963,6 +3027,9 @@ func (iam *IdentityAccessManagement) LoadS3ApiConfigurationFromCredentialManager
 		glog.Errorf("Failed to hydrate runtime IAM policies: %v", err)
 		return err
 	}
+	iam.m.Lock()
+	iam.reportShadowedPoliciesLocked(s3ApiConfiguration.Policies)
+	iam.m.Unlock()
 
 	// Install the loaded config into iam.policies first, then resync the advanced
 	// IAM manager from that committed map. Syncing before the load would leave a
@@ -2972,6 +3039,11 @@ func (iam *IdentityAccessManagement) LoadS3ApiConfigurationFromCredentialManager
 		glog.Errorf("Failed to load S3 API configuration: %v", err)
 		return err
 	}
+	iam.unreadableFiles = nil
+	if unreadable != nil {
+		iam.unreadableFiles = unreadable.Files
+	}
+	iam.storeUnread.Store(false)
 	iam.resyncIAMManagerPolicies()
 
 	glog.V(1).Infof("Successfully loaded S3 API configuration from credential manager")
@@ -3011,6 +3083,16 @@ func (iam *IdentityAccessManagement) initializeKMSFromConfig(configContent []byt
 func (iam *IdentityAccessManagement) SetIAMIntegration(integration *S3IAMIntegration) {
 	iam.m.Lock()
 	iam.iamIntegration = integration
+	if integration != nil && integration.iamManager != nil {
+		// The store may have been loaded before the -iam.config policies are known.
+		stored := slices.DeleteFunc(iam.collectPoliciesLocked(), func(policy *iam_pb.Policy) bool {
+			return iam.staticPolicies[policy.Name] != nil
+		})
+		iam.setStaticPoliciesLocked(iam.filePolicies, integration.iamManager.StaticPolicies())
+		iam.reportShadowedPoliciesLocked(stored)
+		iam.rebuildIAMPolicyEngineLocked()
+		iam.recheckAdminActionsLocked()
+	}
 	iam.m.Unlock()
 	// Config loaded before the integration was attached skipped the policy sync
 	// (syncRuntimePoliciesToIAMManager no-ops while iamIntegration is nil), so
@@ -3050,6 +3132,14 @@ func (iam *IdentityAccessManagement) authenticateJWTWithIAM(r *http.Request) (*I
 		PolicyNames:   iamIdentity.PolicyNames,
 		Claims:        iamIdentity.Claims,
 		IdentityClaim: iamIdentity.IdentityClaim,
+	}
+	subject, _ := iamIdentity.Claims["sub"].(string)
+	issuers, _ := iamIdentity.Claims["seaweed:oidc-issuers"].(string)
+	if s3tables.IsLegacyOwner(subject, identity.Name, &s3tables.PolicyContext{
+		TrustedIssuers:   strings.Fields(issuers),
+		IsLocalAccountID: iam.IsConfiguredAccountID,
+	}) {
+		identity.formerOwnerID = subject
 	}
 
 	// Store session info in request headers for later authorization
@@ -3139,7 +3229,7 @@ func (iam *IdentityAccessManagement) evaluateAttachedIAMPolicies(r *http.Request
 	principal := buildPrincipalARN(identity, r)
 	explicitAllow := false
 	conditions := engine.ExtractConditionValuesFromRequest(r)
-	addEmptyListPrefix(conditions, r, action)
+	addListingConditions(conditions, r, action)
 	maps.Copy(conditions, conditionalWriteKeys(r, s3Action))
 	if iam.policyEngine != nil {
 		addUploadConditions(conditions, r, s3Action, bucket, object, iam.policyEngine.UploadConditions)
@@ -3205,7 +3295,8 @@ func (iam *IdentityAccessManagement) evaluateIAMPolicies(r *http.Request, identi
 // static-config and runtime policies are kept in sync. Unlike VerifyActionPermission
 // it does not require an allow, so it enforces AWS deny-always-wins where the allow
 // comes from elsewhere (e.g. a role trust policy). Fails closed on evaluation error.
-func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByIAM(r *http.Request, identity *Identity, principal, action, resource string) bool {
+// listing tells that r lists a bucket: HeadBucket needs the same action, for one.
+func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByIAM(r *http.Request, identity *Identity, principal, action, resource string, listing bool) bool {
 	if identity == nil || iam.iamIntegration == nil {
 		return false
 	}
@@ -3243,13 +3334,14 @@ func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByIAM(r *http.Reque
 	if requestContext == nil {
 		requestContext = make(map[string]interface{})
 	}
-	addIdentityClaims(requestContext, identity.Claims)
+	policy_engine.AddIdentityClaims(requestContext, identity.Claims)
 	for key, values := range conditionalWriteKeys(r, action) {
 		requestContext[key] = values
 	}
-	switch action {
-	case s3_constants.S3_ACTION_LIST_BUCKET, s3_constants.S3_ACTION_LIST_BUCKET_VERSIONS, s3_constants.S3_ACTION_LIST_MULTIPART_UPLOADS:
-		addBucketListingConditions(requestContext, r, "")
+	if listing {
+		for key, value := range bucketListingConditions(r, "") {
+			requestContext[key] = value
+		}
 	}
 	denied, err := manager.IsPrincipalActionExplicitlyDenied(r.Context(), principal, action, resource, policyNames, sessionToken, requestContext, policy_engine.OriginalGrantConditionsFromRequest(r))
 	if err != nil {
@@ -3274,7 +3366,7 @@ func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByApplicablePolicie
 	}
 	s3Action, resourceArn := resolveS3AuthTarget(action, bucket, object, r)
 	principal := buildPrincipalARN(identity, r)
-	return iam.isActionExplicitlyDeniedByIAM(r, identity, principal, s3Action, resourceArn)
+	return iam.isActionExplicitlyDeniedByIAM(r, identity, principal, s3Action, resourceArn, isBucketListingRequest(r, action))
 }
 
 // authorizationRoute is the mechanism that decides a request/identity pair's
@@ -3407,7 +3499,8 @@ func (iam *IdentityAccessManagement) VerifyActionPermission(r *http.Request, ide
 		}
 	case authorizeViaLegacyActions:
 		grants := &Identity{Name: identity.Name, Actions: identity.Actions}
-		if !grants.CanDo(action, bucket, object) {
+		canDo := func(bucket string) bool { return grants.CanDo(action, bucket, object) }
+		if !policy_engine.MatchesResourceARN(bucket, canDo) {
 			// The multipart listing routes are gated on ACTION_READ, but a
 			// grant may name the listing operation itself.
 			listing := multipartListingAction(r, action)
@@ -3519,7 +3612,7 @@ var authQueryParams = []string{
 // versionId and the auth-material params ride along so auth-derived policy
 // conditions (s3:authType) evaluate as they did on the real request.
 func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionId string) *http.Request {
-	keyReq := r.WithContext(policy_engine.WithRequestVersionId(r.Context(), versionId))
+	keyReq := mux.SetURLVars(r.WithContext(policy_engine.WithRequestVersionId(r.Context(), versionId)), map[string]string{"bucket": bucket, "object": objectKey})
 	keyURL := &url.URL{
 		Scheme: r.URL.Scheme,
 		Host:   r.URL.Host,
@@ -3552,7 +3645,8 @@ func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionI
 // the object. Read that early, a negated condition on s3:ExistingObjectTag
 // sees no tag and would deny an object whose tag satisfies it, and an Allow
 // with such a condition does not count yet. If that can change the answer, the
-// policy is decided again on the tags the object has. The returned request
+// policy is decided again on the tags the object has, which the caller puts in
+// the request's context if it has read them. The returned request
 // carries those tags to the identity checks, which evaluate the mirrored
 // bucket policy again.
 func (iam *IdentityAccessManagement) evaluateBucketPolicy(bucket, object, action, principal string, r *http.Request, claims map[string]interface{}) (policyReq *http.Request, allowed, evaluated bool, err error) {
@@ -3565,7 +3659,7 @@ func (iam *IdentityAccessManagement) evaluateBucketPolicy(bucket, object, action
 		iam.objectEntryForPolicy == nil || !iam.policyEngine.HasExistingObjectTagCondition(bucket, effect) {
 		return r, allowed, evaluated, err
 	}
-	extended, known := servedObjectEntry(r, bucket, object)
+	extended, known := policy_engine.ExistingObjectTags(r.Context())
 	if !known {
 		extended, known = iam.objectEntryForPolicy(r, bucket, object)
 	}
@@ -3579,7 +3673,8 @@ func (iam *IdentityAccessManagement) evaluateBucketPolicy(bucket, object, action
 }
 
 // loadBucketPolicy brings the policy of a bucket into the policy engine. A bucket that does
-// not exist has none.
+// not exist has none. Any other failure has to end the request: to the engine, a policy
+// that is not loaded is no policy.
 func (iam *IdentityAccessManagement) loadBucketPolicy(bucket string) s3err.ErrorCode {
 	if iam.primeBucketForIAM == nil {
 		return s3err.ErrNone
@@ -3655,10 +3750,7 @@ func (iam *IdentityAccessManagement) decideOnObjectTags(r *http.Request, bucket,
 	if !used() {
 		return errCode
 	}
-	extended, found := servedObjectEntry(r, bucket, object)
-	if !found {
-		extended, found = iam.objectEntryForPolicy(r, bucket, object)
-	}
+	extended, found := iam.objectEntryForPolicy(r, bucket, object)
 	if !found {
 		return errCode
 	}
@@ -3701,7 +3793,7 @@ func (iam *IdentityAccessManagement) AuthorizeObjectWrite(r *http.Request, ident
 		return s3err.ErrNone
 	}
 	if bucket == "" || objectKey == "" {
-		return s3err.ErrNone
+		return s3err.ErrAccessDenied
 	}
 	errCode := iam.authorizeObjectKeyAction(r, identity, http.MethodPut, s3_constants.ACTION_WRITE, bucket, objectKey, "")
 	if errCode == s3err.ErrNone && len(policy_engine.RequestObjectTags(r)) > 0 {
@@ -3757,7 +3849,7 @@ func (iam *IdentityAccessManagement) AuthorizeObjectAclWrite(r *http.Request, id
 		return s3err.ErrNone
 	}
 	if bucket == "" || objectKey == "" {
-		return s3err.ErrNone
+		return s3err.ErrAccessDenied
 	}
 	return iam.authorizeObjectKeyAction(r, identity, http.MethodPut, s3_constants.ACTION_WRITE_ACP, bucket, objectKey, "")
 }
@@ -3772,8 +3864,10 @@ func (iam *IdentityAccessManagement) authorizeWithIAM(r *http.Request, identity 
 	// The evaluation below consults the bucket-policy:<bucket> mirror, so the
 	// bucket's lazy load (which backfills that mirror) must happen first -
 	// nothing earlier on a denied request's path would ever trigger it.
-	if iam.primeBucketForIAM != nil && bucket != "" && !strings.HasPrefix(string(action), "s3vectors:") && !strings.HasPrefix(string(action), "iam:") && !strings.HasPrefix(string(action), "sts:") {
-		iam.primeBucketForIAM(bucket)
+	if bucket != "" && !strings.HasPrefix(string(action), "s3vectors:") && !strings.HasPrefix(string(action), "iam:") && !strings.HasPrefix(string(action), "sts:") {
+		if errCode := iam.loadBucketPolicy(bucket); errCode != s3err.ErrNone {
+			return errCode
+		}
 	}
 
 	// JWT authentication records its token in SeaweedFSSessionTokenHeader;
@@ -3797,7 +3891,7 @@ func (iam *IdentityAccessManagement) authorizeWithIAM(r *http.Request, identity 
 	if slices.Contains(identity.Actions, s3_constants.ACTION_ADMIN) {
 		s3Action, resourceArn := resolveS3AuthTarget(action, bucket, object, r)
 		principal := buildPrincipalARN(identity, r)
-		if !iam.isActionExplicitlyDeniedByIAM(r, identity, principal, s3Action, resourceArn) {
+		if !iam.isActionExplicitlyDeniedByIAM(r, identity, principal, s3Action, resourceArn, isBucketListingRequest(r, action)) {
 			return s3err.ErrNone
 		}
 		return s3err.ErrAccessDenied
@@ -3846,9 +3940,70 @@ func resolveS3AuthTarget(action Action, bucket, object string, r *http.Request) 
 	return
 }
 
-// PutPolicy adds or updates a policy
+// isStaticPolicy reports whether a config file of this server has the policy.
+func (iam *IdentityAccessManagement) isStaticPolicy(name string) bool {
+	iam.m.RLock()
+	defer iam.m.RUnlock()
+	return iam.staticPolicies[name] != nil
+}
+
+// setStaticPoliciesLocked combines the policies of the -config file with those of
+// the -iam.config file. The former win, unless the proto parser found no document.
+// Must be called with iam.m held, and rebuildIAMPolicyEngineLocked after it.
+func (iam *IdentityAccessManagement) setStaticPoliciesLocked(filePolicies, iamConfigPolicies map[string]*iam_pb.Policy) {
+	iam.filePolicies = filePolicies
+	iam.iamConfigPolicies = iamConfigPolicies
+	iam.staticPolicies = make(map[string]*iam_pb.Policy, len(filePolicies)+len(iamConfigPolicies))
+	maps.Copy(iam.staticPolicies, iamConfigPolicies)
+	for name, policy := range filePolicies {
+		if policy.Content != "" || iamConfigPolicies[name] == nil {
+			iam.staticPolicies[name] = policy
+		}
+	}
+}
+
+// withoutRemovedPolicies returns iamConfigPolicies with an empty document for each
+// policy that the file had before and has no longer. Its name stays taken until a
+// restart: the policy store may hold the copy that was written at startup.
+func withoutRemovedPolicies(iamConfigPolicies, before, now map[string]*iam_pb.Policy) map[string]*iam_pb.Policy {
+	remaining := maps.Clone(iamConfigPolicies)
+	for name := range before {
+		if now[name] == nil && remaining[name] != nil {
+			glog.V(0).Infof("IAM policy %q is no longer in the config file, its name can be used again after a restart", name)
+			remaining[name] = &iam_pb.Policy{Name: name}
+		}
+	}
+	return remaining
+}
+
+func isSameFile(a, b string) bool {
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
+}
+
+// reportShadowedPoliciesLocked warns once about each stored policy that a config
+// file's policy of the same name replaces. Must be called with iam.m held.
+func (iam *IdentityAccessManagement) reportShadowedPoliciesLocked(stored []*iam_pb.Policy) {
+	for _, policy := range stored {
+		if iam.staticPolicies[policy.Name] == nil || iam.shadowedPolicyNames[policy.Name] {
+			continue
+		}
+		if iam.shadowedPolicyNames == nil {
+			iam.shadowedPolicyNames = make(map[string]bool)
+		}
+		iam.shadowedPolicyNames[policy.Name] = true
+		glog.Warningf("IAM policy %q is defined in a config file, the stored policy of that name is not used", policy.Name)
+	}
+}
+
+// PutPolicy adds or updates a policy. One of a config file stays as it is there.
 func (iam *IdentityAccessManagement) PutPolicy(name string, content string) error {
 	iam.m.Lock()
+	if iam.staticPolicies[name] != nil {
+		iam.m.Unlock()
+		return nil
+	}
 	if iam.policies == nil {
 		iam.policies = make(map[string]*iam_pb.Policy)
 	}
@@ -3879,9 +4034,13 @@ func (iam *IdentityAccessManagement) GetPolicy(name string) (*iam_pb.Policy, err
 	return nil, fmt.Errorf("policy not found: %s", name)
 }
 
-// DeletePolicy removes a policy
+// DeletePolicy removes a policy, unless it is one of a config file.
 func (iam *IdentityAccessManagement) DeletePolicy(name string) error {
 	iam.m.Lock()
+	if iam.staticPolicies[name] != nil {
+		iam.m.Unlock()
+		return nil
+	}
 	delete(iam.policies, name)
 	if iam.iamPolicyEngine != nil {
 		_ = iam.iamPolicyEngine.DeleteBucketPolicy(name)
@@ -4037,8 +4196,13 @@ func (iam *IdentityAccessManagement) SetTrustedProxies(tp *policy_engine.Trusted
 }
 
 // rebuildIAMPolicyEngineLocked rebuilds the entire IAM policy engine cache
-// from the current policies map. Must be called with iam.m held.
+// from the current policies map, after it put the config files' policies there.
+// Must be called with iam.m held.
 func (iam *IdentityAccessManagement) rebuildIAMPolicyEngineLocked() {
+	if iam.policies == nil {
+		iam.policies = make(map[string]*iam_pb.Policy, len(iam.staticPolicies))
+	}
+	maps.Copy(iam.policies, iam.staticPolicies)
 	if len(iam.policies) == 0 {
 		iam.iamPolicyEngine = nil
 		return

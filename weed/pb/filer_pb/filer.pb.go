@@ -3891,6 +3891,9 @@ type AtomicRenameEntryRequest struct {
 	// already exists. Lets a caller that authorized the rename without delete
 	// access on an absent target stay safe if one is created concurrently.
 	FailIfTargetExists bool `protobuf:"varint,6,opt,name=fail_if_target_exists,json=failIfTargetExists,proto3" json:"fail_if_target_exists,omitempty"`
+	// When true, the rename fails with FailedPrecondition, before anything moves,
+	// if the source is a directory. Creating an entry below a file turns it into one.
+	FailIfSourceIsDirectory bool `protobuf:"varint,11,opt,name=fail_if_source_is_directory,json=failIfSourceIsDirectory,proto3" json:"fail_if_source_is_directory,omitempty"`
 	// Set on a rename forwarded to the source's write owner, so it is not
 	// forwarded again.
 	IsMoved   bool   `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`
@@ -3971,6 +3974,13 @@ func (x *AtomicRenameEntryRequest) GetSignatures() []int32 {
 func (x *AtomicRenameEntryRequest) GetFailIfTargetExists() bool {
 	if x != nil {
 		return x.FailIfTargetExists
+	}
+	return false
+}
+
+func (x *AtomicRenameEntryRequest) GetFailIfSourceIsDirectory() bool {
+	if x != nil {
+		return x.FailIfSourceIsDirectory
 	}
 	return false
 }
@@ -9324,7 +9334,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"w\n" +
 	"\x13DeleteEntryResponse\x12\x14\n" +
 	"\x05error\x18\x01 \x01(\tR\x05error\x12J\n" +
-	"\x0emetadata_event\x18\x02 \x01(\v2#.filer_pb.SubscribeMetadataResponseR\rmetadataEvent\"\xf6\x02\n" +
+	"\x0emetadata_event\x18\x02 \x01(\v2#.filer_pb.SubscribeMetadataResponseR\rmetadataEvent\"\xb4\x03\n" +
 	"\x18AtomicRenameEntryRequest\x12#\n" +
 	"\rold_directory\x18\x01 \x01(\tR\foldDirectory\x12\x19\n" +
 	"\bold_name\x18\x02 \x01(\tR\aoldName\x12#\n" +
@@ -9333,7 +9343,8 @@ const file_filer_proto_rawDesc = "" +
 	"\n" +
 	"signatures\x18\x05 \x03(\x05R\n" +
 	"signatures\x121\n" +
-	"\x15fail_if_target_exists\x18\x06 \x01(\bR\x12failIfTargetExists\x12\x19\n" +
+	"\x15fail_if_target_exists\x18\x06 \x01(\bR\x12failIfTargetExists\x12<\n" +
+	"\x1bfail_if_source_is_directory\x18\v \x01(\bR\x17failIfSourceIsDirectory\x12\x19\n" +
 	"\bis_moved\x18\a \x01(\bR\aisMoved\x12\x1b\n" +
 	"\tlock_name\x18\b \x01(\tR\blockName\x12\x1d\n" +
 	"\n" +

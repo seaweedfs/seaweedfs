@@ -86,6 +86,7 @@ func NewGenericCachedRoleStore(config map[string]interface{}, filerAddressProvid
 			TTL:          cacheTTL,
 			ListTTL:      listTTL,
 			MaxCacheSize: maxCacheSize,
+			NotFound:     ErrRoleNotFound,
 		},
 	)
 
