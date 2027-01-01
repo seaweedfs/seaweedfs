@@ -78,85 +78,89 @@ func TestPoliciesKnowTheSameOfAWebIdentity(t *testing.T) {
 		{"claim named as the user", `"StringEquals":{"aws:username":"claimed"}`, false, ""},
 		{"user of a session", `"StringEquals":{"aws:username":"alice"}`, true, "bearer, trust policy"},
 		{"session", `"StringEquals":{"aws:PrincipalType":"AssumedRole"}`, true, "bearer"},
-		{"role", `"ArnLike":{"aws:PrincipalArn":"arn:aws:iam::*:role/Staff"}`, true, ""},
+		{"some user", `"Null":{"aws:username":"false"}`, true, "trust policy"},
+		{"role type", `"StringEquals":{"aws:PrincipalType":"IAMRole"}`, true, "session, trust policy"},
+		{"role", `"ArnLike":{"aws:PrincipalArn":["arn:aws:iam::*:role/Staff","arn:aws:iam::role/Staff"]}`, true, ""},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			statements := func(elements string) string {
-				return `{"Version":"2012-10-17","Statement":[
+		// The ARN of a role can be without an account.
+		for _, roleArn := range []string{"arn:aws:iam::000000000000:role/Staff", "arn:aws:iam::role/Staff"} {
+			t.Run(tt.name+" "+roleArn, func(t *testing.T) {
+				statements := func(elements string) string {
+					return `{"Version":"2012-10-17","Statement":[
 					{"Effect":"Allow",` + elements + `},
 					{"Effect":"Deny",` + elements + `,"Condition":{` + tt.condition + `}}]}`
-			}
-			const readAll = `"Action":"s3:GetObject","Resource":"arn:aws:s3:::*"`
-
-			for _, place := range []string{"role policy", "bucket policy", "trust policy"} {
-				manager := newTestSTSIntegrationManager(t)
-				provider := oidc.NewOIDCProvider("test-oidc")
-				const roleArn = "arn:aws:iam::000000000000:role/Staff"
-				require.NoError(t, provider.Initialize(&oidc.OIDCConfig{
-					Issuer: server.URL, ClientID: "test-client", JWKSUri: server.URL + "/jwks",
-					AllowedPrincipalTagKeys: []string{"team"},
-					RoleMapping:             &providers.RoleMapping{DefaultRole: roleArn},
-				}))
-				require.NoError(t, manager.RegisterIdentityProvider(provider))
-				role := &integration.RoleDefinition{TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
-					Effect: "Allow", Principal: map[string]interface{}{"Federated": "test-oidc"}, Action: []string{"sts:AssumeRoleWithWebIdentity"},
-				}}}}
-				iam := &IdentityAccessManagement{isAuthEnabled: true, iamIntegration: NewS3IAMIntegration(manager, "")}
-				require.NoError(t, iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{}))
-				iam.policyEngine = NewBucketPolicyEngine()
-				switch place {
-				case "role policy":
-					var document policy.PolicyDocument
-					require.NoError(t, json.Unmarshal([]byte(statements(readAll)), &document))
-					require.NoError(t, manager.CreatePolicy(ctx, "", "StaffData", &document))
-					role.AttachedPolicies = []string{"StaffData"}
-				case "bucket policy":
-					require.NoError(t, iam.policyEngine.engine.SetBucketPolicy("b", statements(everyone+`,`+readAll)))
-				case "trust policy":
-					next := &integration.RoleDefinition{TrustPolicy: &policy.PolicyDocument{}}
-					require.NoError(t, json.Unmarshal([]byte(statements(everyone+`,"Action":"sts:AssumeRole"`)), next.TrustPolicy))
-					require.NoError(t, manager.CreateRole(ctx, "", "Next", next))
 				}
-				require.NoError(t, manager.CreateRole(ctx, "", "Staff", role))
+				const readAll = `"Action":"s3:GetObject","Resource":"arn:aws:s3:::*"`
 
-				sessionOf := func(r *http.Request) {
-					response, err := manager.AssumeRoleWithWebIdentity(ctx, &sts.AssumeRoleWithWebIdentityRequest{
-						RoleArn: roleArn, WebIdentityToken: signed, RoleSessionName: "app",
-					})
-					require.NoError(t, err)
-					r.Header.Set("X-Amz-Security-Token", response.Credentials.SessionToken)
-					require.NoError(t, signRequestV4(r, response.Credentials.AccessKeyId, response.Credentials.SecretAccessKey))
-				}
-				if place == "trust policy" {
-					body := url.Values{
-						"Action": {"AssumeRole"}, "Version": {"2011-06-15"}, "RoleSessionName": {"next"},
-						"RoleArn": {"arn:aws:iam::000000000000:role/Next"},
-					}.Encode()
-					r, err := newTestRequest(http.MethodPost, "http://s3.seaweedfs.test/", int64(len(body)), strings.NewReader(body))
-					require.NoError(t, err)
-					r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-					sessionOf(r)
-					rec := httptest.NewRecorder()
-					NewSTSHandlers(manager.GetSTSService(), iam).HandleSTSRequest(rec, r)
-					if !strings.Contains(tt.skip, place) {
-						assert.Equal(t, !tt.matches, rec.Code == http.StatusOK, "%s: %s", place, rec.Body.String())
+				for _, place := range []string{"role policy", "bucket policy", "trust policy"} {
+					manager := newTestSTSIntegrationManager(t)
+					provider := oidc.NewOIDCProvider("test-oidc")
+					require.NoError(t, provider.Initialize(&oidc.OIDCConfig{
+						Issuer: server.URL, ClientID: "test-client", JWKSUri: server.URL + "/jwks",
+						AllowedPrincipalTagKeys: []string{"team"},
+						RoleMapping:             &providers.RoleMapping{DefaultRole: roleArn},
+					}))
+					require.NoError(t, manager.RegisterIdentityProvider(provider))
+					role := &integration.RoleDefinition{TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
+						Effect: "Allow", Principal: map[string]interface{}{"Federated": "test-oidc"}, Action: []string{"sts:AssumeRoleWithWebIdentity"},
+					}}}}
+					iam := &IdentityAccessManagement{isAuthEnabled: true, iamIntegration: NewS3IAMIntegration(manager, "")}
+					require.NoError(t, iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{}))
+					iam.policyEngine = NewBucketPolicyEngine()
+					switch place {
+					case "role policy":
+						var document policy.PolicyDocument
+						require.NoError(t, json.Unmarshal([]byte(statements(readAll)), &document))
+						require.NoError(t, manager.CreatePolicy(ctx, "", "StaffData", &document))
+						role.AttachedPolicies = []string{"StaffData"}
+					case "bucket policy":
+						require.NoError(t, iam.policyEngine.engine.SetBucketPolicy("b", statements(everyone+`,`+readAll)))
+					case "trust policy":
+						next := &integration.RoleDefinition{TrustPolicy: &policy.PolicyDocument{}}
+						require.NoError(t, json.Unmarshal([]byte(statements(everyone+`,"Action":"sts:AssumeRole"`)), next.TrustPolicy))
+						require.NoError(t, manager.CreateRole(ctx, "", "Next", next))
 					}
-					continue
-				}
-				for caller, authenticate := range map[string]func(r *http.Request){
-					"session": sessionOf,
-					"bearer":  func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+signed) },
-				} {
-					if strings.Contains(tt.skip, caller) {
+					require.NoError(t, manager.CreateRole(ctx, "", "Staff", role))
+
+					sessionOf := func(r *http.Request) {
+						response, err := manager.AssumeRoleWithWebIdentity(ctx, &sts.AssumeRoleWithWebIdentityRequest{
+							RoleArn: roleArn, WebIdentityToken: signed, RoleSessionName: "app",
+						})
+						require.NoError(t, err)
+						r.Header.Set("X-Amz-Security-Token", response.Credentials.SessionToken)
+						require.NoError(t, signRequestV4(r, response.Credentials.AccessKeyId, response.Credentials.SecretAccessKey))
+					}
+					if place == "trust policy" {
+						body := url.Values{
+							"Action": {"AssumeRole"}, "Version": {"2011-06-15"}, "RoleSessionName": {"next"},
+							"RoleArn": {"arn:aws:iam::000000000000:role/Next"},
+						}.Encode()
+						r, err := newTestRequest(http.MethodPost, "http://s3.seaweedfs.test/", int64(len(body)), strings.NewReader(body))
+						require.NoError(t, err)
+						r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+						sessionOf(r)
+						rec := httptest.NewRecorder()
+						NewSTSHandlers(manager.GetSTSService(), iam).HandleSTSRequest(rec, r)
+						if !strings.Contains(tt.skip, place) {
+							assert.Equal(t, !tt.matches, rec.Code == http.StatusOK, "%s: %s", place, rec.Body.String())
+						}
 						continue
 					}
-					r, err := newTestRequest(http.MethodGet, "http://s3.seaweedfs.test/b/file.txt", 0, nil)
-					require.NoError(t, err)
-					authenticate(r)
-					_, errCode := iam.authRequest(mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "file.txt"}), s3_constants.ACTION_READ)
-					assert.Equal(t, !tt.matches, errCode == s3err.ErrNone, "%s, %s", place, caller)
+					for caller, authenticate := range map[string]func(r *http.Request){
+						"session": sessionOf,
+						"bearer":  func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+signed) },
+					} {
+						if strings.Contains(tt.skip, caller) {
+							continue
+						}
+						r, err := newTestRequest(http.MethodGet, "http://s3.seaweedfs.test/b/file.txt", 0, nil)
+						require.NoError(t, err)
+						authenticate(r)
+						_, errCode := iam.authRequest(mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "file.txt"}), s3_constants.ACTION_READ)
+						assert.Equal(t, !tt.matches, errCode == s3err.ErrNone, "%s, %s", place, caller)
+					}
 				}
-			}
-		})
+			})
+		}
 	}
 }
