@@ -1092,21 +1092,22 @@ impl DirectStore {
         let (dir, name) = path.rsplit_once('/').expect("paths are absolute");
         self.reads.stats.deletes.fetch_add(1, Ordering::Relaxed);
         if let Err(err) = self.reads.source.delete(dir, name, false).await {
-            if sw_client::is_object_locked(&err) {
-                let entry = self.reads.source.lookup(dir, name).await;
-                return match entry.with_context(|| format!("looking up {path}")) {
-                    Ok(Some(entry)) => Err(Error::PermissionDenied {
-                        path: location.to_string(),
-                        source: Box::new(Locked {
-                            size: entry_size(&entry),
-                        }),
-                    }),
-                    Ok(None) => Ok(()),
-                    Err(err) => Err(generic(err)),
-                };
+            if !sw_client::is_object_locked(&err) {
+                self.reads.stats.failures.fetch_add(1, Ordering::Relaxed);
+                return Err(generic(err.context(format!("deleting {path}"))));
             }
-            self.reads.stats.failures.fetch_add(1, Ordering::Relaxed);
-            return Err(generic(err.context(format!("deleting {path}"))));
+            let entry = self.reads.source.lookup(dir, name).await;
+            if let Some(entry) = entry
+                .with_context(|| format!("looking up {path}"))
+                .map_err(generic)?
+            {
+                return Err(Error::PermissionDenied {
+                    path: location.to_string(),
+                    source: Box::new(Locked {
+                        size: entry_size(&entry),
+                    }),
+                });
+            }
         }
         self.reads.objects.invalidate(&path);
         Ok(())
@@ -3081,6 +3082,13 @@ pub(crate) mod tests {
         assert_eq!(fake.entries.lock().unwrap().len(), 2);
         store.delete(&other).await.unwrap();
         assert_eq!(fake.entries.lock().unwrap().len(), 1);
+
+        // Refused, then removed by another client before the size lookup.
+        store.get(&locked).await.unwrap();
+        fake.entries.lock().unwrap().clear();
+        store.delete(&locked).await.unwrap();
+        let err = store.get(&locked).await.unwrap_err();
+        assert!(matches!(err, Error::NotFound { .. }), "{err}");
     }
 
     /// A create the filer saved but did not answer keeps its chunks and
