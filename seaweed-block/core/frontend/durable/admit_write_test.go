@@ -7,6 +7,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
 type admittingObserver struct {
@@ -67,6 +68,33 @@ func TestAWriteThatIsNotAdmittedLeavesNothingInTheLog(t *testing.T) {
 			b.SetWriteAckPolicy(durable.WriteAckBestEffort)
 			if _, err := b.Write(ctx, 0, make([]byte, 4096)); err != nil || obs.asked != 0 {
 				t.Fatalf("a best-effort write: %v, asked %d times", err, obs.asked)
+			}
+		})
+	}
+}
+
+// A store that has stopped is no wait for the replicas: the write ends with
+// the store's fault, which a guest does not retry.
+func TestAWriteToAStoppedStoreIsNotToldToRetry(t *testing.T) {
+	for _, factory := range logicalStorageFactories() {
+		t.Run(factory.name, func(t *testing.T) {
+			b, _, s := newTestBackend(t, factory, 16, 4096)
+			obs := &admittingObserver{batchWriteObserverFunc: batchWriteObserverFunc{
+				writeObserverFunc: writeObserverFunc{observe: func(context.Context, uint32, uint64, []byte) error { return nil }},
+				observeBatch:      func(context.Context, uint32, []uint64, [][]byte) error { return nil },
+			}}
+			if err := b.SetWriteObserver(obs); err != nil {
+				t.Fatal(err)
+			}
+			b.SetWriteAckPolicy(durable.WriteAckRequireObserverAck)
+			s.(*storage.WALStore).FailWALWritesForTest(errInjected)
+			ctx := t.Context()
+			for _, refusal := range []error{nil, refusedForNow{}} { // the first write stops the store
+				obs.refusal = refusal
+				n, err := b.Write(ctx, 0, make([]byte, 4096))
+				if n != 0 || !errors.Is(err, errInjected) || frontend.ClassifyBackendError(ctx, err) != frontend.BackendErrorPermanent {
+					t.Fatalf("refusal %v: %d, %v; want 0 and the permanent fault of the store", refusal, n, err)
+				}
 			}
 		})
 	}

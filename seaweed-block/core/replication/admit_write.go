@@ -39,7 +39,7 @@ func (v *ReplicationVolume) AdmitWrite() error {
 		if peer.countsTowardAcks() {
 			ready++
 		} else if cause == nil {
-			cause = fmt.Errorf("replication: peer %s is not write-ack eligible (%s)", peer.Target().ReplicaID, peer.State())
+			cause = fmt.Errorf("replication: peer %s is not write-ack eligible", peer.Target().ReplicaID)
 		}
 	}
 	if ready >= required {

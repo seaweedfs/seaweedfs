@@ -180,6 +180,10 @@ type ReplicaPeer struct {
 	// for it (set by the volume when a host attests).
 	requireAttest bool
 	expected      storage.StoreID
+	// counts is the answer of countsTowardAcks, for readers that must not
+	// wait for mu. updateCountsLocked stores it at each change of a field
+	// that it depends on.
+	counts atomic.Bool
 	// onHealthy lets the owning ReplicationVolume reopen a terminal work
 	// queue only after recovery has returned this peer to Healthy.
 	onHealthy func()
@@ -260,6 +264,7 @@ func newReplicaPeer(target ReplicaTarget, executor *transport.BlockExecutor, dep
 		cooldownCfg: DefaultPeerProbeCooldown(),
 		expected:    target.StoreID,
 	}
+	p.updateCountsLocked()
 	p.queue = newPeerWorkQueue(p, depth)
 	return p, nil
 }
@@ -783,6 +788,7 @@ func (p *ReplicaPeer) barrier(ctx context.Context, targetLSN uint64) (transport.
 		p.target.ReplicaID, targetLSN, ack.AchievedLSN)
 	p.mu.Lock()
 	p.storeID = ack.StoreID
+	p.updateCountsLocked()
 	p.mu.Unlock()
 	return ack, nil
 }
@@ -877,6 +883,7 @@ func (p *ReplicaPeer) learnStore() bool {
 		return false
 	}
 	p.storeID = ack.StoreID
+	p.updateCountsLocked()
 	return true
 }
 
@@ -985,6 +992,7 @@ func (p *ReplicaPeer) setState(next ReplicaState, healSeen *uint64) bool {
 	} else {
 		p.rebuildRefused = ""
 	}
+	p.updateCountsLocked()
 	onHealthy := p.onHealthy
 	p.mu.Unlock()
 	log.Printf("replication: peer %s state %s → %s", p.target.ReplicaID, prev, next)
@@ -1014,19 +1022,19 @@ func (p *ReplicaPeer) AttestedStore() (storage.StoreID, bool) {
 // for it. A peer rebuilt onto a new store answers barriers (that is how its
 // store is learned) but does not count until the master records that store:
 // otherwise it could hold the only copy of an acknowledged write that no
-// promotion could verify.
-func (p *ReplicaPeer) countsTowardAcks() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed || p.state != ReplicaHealthy {
-		return false
-	}
-	return !p.requireAttest || (!p.storeID.IsZero() && p.expected == p.storeID)
+// promotion could verify. It takes no lock: RefreshLiveShipSessionAfter holds
+// p.mu while it waits for a frame on the wire, and a guest write asks this.
+func (p *ReplicaPeer) countsTowardAcks() bool { return p.counts.Load() }
+
+func (p *ReplicaPeer) updateCountsLocked() {
+	p.counts.Store(!p.closed && p.state == ReplicaHealthy &&
+		(!p.requireAttest || (!p.storeID.IsZero() && p.expected == p.storeID)))
 }
 
 func (p *ReplicaPeer) setRequireAttest() {
 	p.mu.Lock()
 	p.requireAttest = true
+	p.updateCountsLocked()
 	p.mu.Unlock()
 }
 
@@ -1036,6 +1044,7 @@ func (p *ReplicaPeer) setExpectedStore(id storage.StoreID) bool {
 	p.mu.Lock()
 	changed := p.expected != id
 	p.expected = id
+	p.updateCountsLocked()
 	p.mu.Unlock()
 	return changed
 }
@@ -1177,6 +1186,7 @@ func (p *ReplicaPeer) invalidate(reason string, rebuildRefused bool) {
 	}
 	p.state = ReplicaDegraded
 	p.storeID = storage.StoreID{}
+	p.updateCountsLocked()
 	p.mu.Unlock()
 	log.Printf("replication: peer %s invalidated (prev=%s, reason=%s)",
 		p.target.ReplicaID, prev, reason)
@@ -1203,6 +1213,7 @@ func (p *ReplicaPeer) Close() error {
 	sessionID := p.sessionID
 	replicaID := p.target.ReplicaID
 	p.state = ReplicaUnknown
+	p.updateCountsLocked()
 	p.mu.Unlock()
 	p.executor.InvalidateSession(replicaID, sessionID, "replica peer closed")
 	queue.closeAndWait()

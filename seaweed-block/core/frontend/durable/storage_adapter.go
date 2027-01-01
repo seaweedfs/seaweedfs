@@ -1143,6 +1143,13 @@ func (b *StorageBackend) writeBytes(ctx context.Context, offset int64, p []byte)
 	b.mu.Unlock()
 	if asks {
 		if err := admitter.AdmitWrite(); err != nil {
+			// A store that has stopped takes no write at all: a retryable
+			// refusal would make the guest repeat the write for nothing.
+			if s, ok := b.storage.(interface{ Stopped() error }); ok {
+				if fault := s.Stopped(); fault != nil {
+					return 0, fmt.Errorf("durable: write offset=%d: %w", offset, fault)
+				}
+			}
 			return 0, replicationWriteError(ctx, err)
 		}
 	}
