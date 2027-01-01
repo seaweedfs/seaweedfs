@@ -222,6 +222,19 @@ func (c *launcherCluster) pass(when string, want ...string) {
 	}
 }
 
+// logs checks how many lines of the blockmaster that runs have text in them.
+func (c *launcherCluster) logs(text string, want int) {
+	c.t.Helper()
+	if got := strings.Count(c.log.String(), text); got != want {
+		c.t.Fatalf("%q is %d times in the log, want %d: %s", text, got, want, c.log)
+	}
+}
+
+func (c *launcherCluster) layoutID(volume string) string {
+	r, _ := c.stores.Volumes.GetVolume(volume)
+	return r.Spec.LayoutID
+}
+
 // own is the container of a volume, as each release has written it.
 func own(args ...string) object {
 	return object{"name": "blockvolume", "command": []string{"/usr/local/bin/blockvolume"}, "args": args}
@@ -239,7 +252,7 @@ func TestTheVolumeOfAWrongDirectoryIsNotTheOneThatRuns(t *testing.T) {
 			c.open(t.TempDir())
 			c.create("a")
 			c.pass("a", "make a-r1")
-			wrong := t.TempDir()
+			ran, wrong := c.layoutID("a"), t.TempDir()
 			c.open(wrong)
 			c.create("a")
 			if !withID {
@@ -247,8 +260,13 @@ func TestTheVolumeOfAWrongDirectoryIsNotTheOneThatRuns(t *testing.T) {
 				c.forgetLayoutID(wrong, "a")
 			}
 			c.pass("on the wrong directory")
+			id := c.layoutID("a")
 			c.remove("a")
 			c.pass("the other a is deleted")
+			c.logs("volume=\"a\" has replicas in Kubernetes and no record here", 1)
+			if withID {
+				c.logs("its layout id is "+id+", that of the replica "+ran+":", 1)
+			}
 		})
 	}
 }
@@ -270,6 +288,10 @@ func TestAnOlderCopyThatKnowsEveryNameKeepsAMovedReplica(t *testing.T) {
 	for range 2 {
 		c.open(older)
 		c.pass("on the older copy")
+		c.pass("once more")
+		c.logs("volume=\"a\" has the replica sw-blockvolume-a-r2 in Kubernetes, and here is no such place for the volume", 1)
+		c.logs("look first where the volume runs now", 1)
+		c.logs("kubectl -n ns delete deployment sw-blockvolume-a-r2", 1)
 	}
 }
 
@@ -351,4 +373,122 @@ func TestAReservedDeletionWaitsForTheRecordToGo(t *testing.T) {
 	c.pass("the deletion is committed")
 	c.remove("a")
 	c.pass("the record is gone", "delete a-r1")
+}
+
+// The price: blockmaster ends between the deletion of a volume and the next
+// pass. The next start cannot tell this from records that lack the volume, so
+// somebody has to delete the replica.
+func TestAVolumeDeletedJustBeforeARestartStays(t *testing.T) {
+	c := newLauncherCluster(t)
+	dir := t.TempDir()
+	c.open(dir)
+	c.create("a")
+	c.pass("a", "make a-r1")
+	c.remove("a")
+	c.open(dir)
+	c.create("w")
+	c.pass("after the restart")
+	c.remove("a")
+	c.pass("the deletion is asked again")
+	c.logs("volume=\"a\" has replicas in Kubernetes and no record here", 1)
+	c.operatorDeletes("a-r1")
+	c.pass("a is gone", "make w-r1")
+}
+
+// The delete fails, or only its answer is lost: the next pass deletes again or
+// sees that it is gone.
+func TestADeletionThatFailsIsTriedAgain(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		c := newLauncherCluster(t)
+		c.open(t.TempDir())
+		c.create("a")
+		c.pass("a", "make a-r1")
+		c.remove("a")
+		c.api.lose, c.api.refuse = lost, !lost
+		if did, err := c.tryPass(); err == nil {
+			t.Fatalf("answer lost=%t: the pass did %q and has no error", lost, did)
+		}
+		c.api.lose, c.api.refuse = false, false
+		if !lost {
+			c.pass("the delete again", "delete a-r1")
+		}
+		c.pass("a is gone")
+	}
+}
+
+// A volume is deleted while a pass that has planned it still runs. Its replica
+// starts in that pass and goes in the next. Then nothing of it is remembered.
+func TestAVolumeDeletedDuringAPassGoesInTheNext(t *testing.T) {
+	c := newLauncherCluster(t)
+	c.open(t.TempDir())
+	c.create("a")
+	a := lifecycle.VolumeIdentity{VolumeID: "a", LayoutID: c.layoutID("a")}
+	c.api.listed = func() { c.remove("a") }
+	c.pass("a is deleted after the plan", "make a-r1")
+	c.pass("the next pass", "delete a-r1")
+	c.pass("a is gone")
+	if c.stores.Volumes.WasDeleted(a) {
+		t.Fatal("a volume that is gone is still remembered")
+	}
+}
+
+// A volume from before there were layout ids is as planned, and nothing waits
+// for it. A replica whose args name another volume than its labels is not.
+func TestADeploymentIsPlannedIfItsArgsAre(t *testing.T) {
+	c := newLauncherCluster(t)
+	dir := t.TempDir()
+	c.open(dir)
+	c.create("a", "b")
+	c.pass("a and b", "make a-r1", "make b-r1")
+	c.api.change(liveKey("a-r1"), own("--volume-id=a"))
+	c.forgetLayoutID(dir, "a")
+	c.create("w")
+	c.pass("a has no layout id", "make w-r1")
+	c.api.change(liveKey("b-r1"), own("--volume-id=c", "--layout-id="+c.layoutID("b")))
+	c.create("x")
+	c.pass("b runs c")
+	c.remove("b")
+	c.pass("b is deleted and c runs")
+}
+
+// Without a lifecycle store there are no records: nothing starts and nothing ends.
+func TestALauncherWithoutALifecycleStoreDoesNothing(t *testing.T) {
+	c := newLauncherCluster(t)
+	c.open(t.TempDir())
+	c.create("a")
+	c.pass("a", "make a-r1")
+	c.close()
+	h, err := master.New(master.Config{AuthorityStoreDir: t.TempDir(), Listen: "127.0.0.1:0"})
+	c.must(err)
+	h.Start()
+	c.h = h
+	c.pass("no lifecycle store")
+}
+
+// The launcher lists one namespace, its own, also if none is given. A manifest
+// of another one ends the pass: what runs there was not listed.
+func TestALauncherHasOneNamespace(t *testing.T) {
+	c := newLauncherCluster(t)
+	c.open(t.TempDir())
+	c.create("a")
+	c.pass("a", "make a-r1")
+	c.remove("a")
+	client, err := newDeploymentClient()
+	c.must(err)
+	c.api.did = nil
+	for _, namespace := range []string{"apps", "\"\""} {
+		manifest := launcher.RenderedManifest{Name: "w", YAML: []byte("kind: Deployment\nmetadata:\n  name: w\n  namespace: " + namespace)}
+		if _, _, err := launcherWork(c.h, client, "ns", []launcher.RenderedManifest{manifest}); err == nil || len(c.api.did) != 0 {
+			t.Fatalf("namespace %s: did %q, err %v, want an error and nothing done", namespace, c.api.did, err)
+		}
+	}
+	c.pass("a good plan", "delete a-r1")
+	c.namespace = ""
+	c.create("b")
+	c.pass("no namespace given", "make b-r1")
+	if c.api.live["kube-system/sw-blockvolume-b-r1"] == nil {
+		t.Fatalf("live: %v, want b in kube-system", c.api.live)
+	}
+	c.remove("b")
+	c.pass("nothing is planned", "delete b-r1")
 }

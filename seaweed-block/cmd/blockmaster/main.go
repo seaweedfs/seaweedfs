@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -118,7 +119,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.DurationVar(&f.lifecycleLoop, "lifecycle-product-loop-interval", 0, "optional G9G product-loop interval; disabled when 0")
 	fs.DurationVar(&f.launcherLoop, "launcher-loop-interval", 0, "optional G15d launcher planning/render loop interval; disabled when 0")
 	fs.StringVar(&f.launcherManifestDir, "launcher-manifest-dir", "", "optional G15d output directory for rendered blockvolume workload manifests")
-	fs.StringVar(&f.launcherNamespace, "launcher-namespace", "kube-system", "G15d rendered blockvolume manifest namespace")
+	fs.StringVar(&f.launcherNamespace, "launcher-namespace", launcher.DefaultNamespace, "G15d rendered blockvolume manifest namespace")
 	fs.StringVar(&f.launcherImage, "launcher-image", "sw-block:local", "G15d rendered blockvolume container image")
 	fs.StringVar(&f.launcherMasterAddr, "launcher-master-addr", "", "G15d master address used in rendered blockvolume args; defaults to listener address after bind")
 	fs.StringVar(&f.launcherDurableRoot, "launcher-durable-root", "/var/lib/sw-block", "G15d rendered blockvolume durable root base")
@@ -637,54 +638,26 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 			return err
 		}
 	}
-	if f.launcherKubernetesApply {
+	if f.launcherKubernetesApply && h.Lifecycle() != nil {
 		client, err := newDeploymentClient()
 		if err != nil {
 			return err
 		}
-		namespaces, renderedByNamespace := renderedManifestsByNamespace(rendered, f.launcherNamespace)
-		for _, namespace := range namespaces {
-			desired, existing, err := launcherWork(h, client, namespace, renderedByNamespace[namespace])
-			if err != nil {
-				return err
-			}
-			reconcileResult, err := launcher.ReconcileBlockVolumeDeployments(context.Background(), launcher.ReconcileDeploymentsInput{
-				Namespace: namespace,
-				Desired:   desired,
-				Existing:  existing,
-				Client:    client,
-			})
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(os.Stderr, "blockmaster: launcher kubernetes reconcile namespace=%s applied=%d deleted=%d skipped=%d\n", namespace, reconcileResult.Applied, reconcileResult.Deleted, reconcileResult.Skipped)
+		namespace := cmp.Or(f.launcherNamespace, launcher.DefaultNamespace)
+		desired, existing, err := launcherWork(h, client, namespace, rendered)
+		if err != nil {
+			return err
 		}
+		reconcileResult, err := launcher.ReconcileBlockVolumeDeployments(context.Background(), launcher.ReconcileDeploymentsInput{
+			Namespace: namespace,
+			Desired:   desired,
+			Existing:  existing,
+			Client:    client,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "blockmaster: launcher kubernetes reconcile namespace=%s applied=%d deleted=%d skipped=%d\n", namespace, reconcileResult.Applied, reconcileResult.Deleted, reconcileResult.Skipped)
 	}
 	return nil
-}
-
-func renderedManifestsByNamespace(rendered []launcher.RenderedManifest, fallback string) ([]string, map[string][]launcher.RenderedManifest) {
-	seen := map[string]bool{}
-	var out []string
-	byNamespace := map[string][]launcher.RenderedManifest{}
-	add := func(namespace string) {
-		if namespace == "" {
-			namespace = fallback
-		}
-		if namespace == "" || seen[namespace] {
-			return
-		}
-		seen[namespace] = true
-		out = append(out, namespace)
-	}
-	add(fallback)
-	for _, manifest := range rendered {
-		identity, err := launcher.DecodeRenderedDeploymentIdentity(manifest)
-		if err != nil {
-			continue
-		}
-		add(identity.Namespace)
-		byNamespace[identity.Namespace] = append(byNamespace[identity.Namespace], manifest)
-	}
-	return out, byNamespace
 }

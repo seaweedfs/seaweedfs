@@ -2,8 +2,13 @@ package launcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	"gopkg.in/yaml.v3"
 )
 
@@ -19,7 +24,17 @@ type DeploymentIdentity struct {
 	Name         string
 	Labels       map[string]string
 	SpecReplicas *int
+	// Of a listed one: which object it is, and in which state it was listed.
+	UID             string
+	ResourceVersion string
+	ArgsVolume      string // what its args name (workloadSpec.runs)
+	LayoutID        string
 }
+
+// ErrNotTheListed: the Deployment was not deleted, as it cannot be shown to be
+// as it was listed. That is normal now and then: each change of its status is a
+// change too. The next pass looks again.
+var ErrNotTheListed = errors.New("launcher: not the Deployment that was listed")
 
 type DeploymentClient interface {
 	ApplyDeployment(context.Context, RenderedManifest) error
@@ -49,7 +64,8 @@ type ReconcileDeploymentAction struct {
 
 // ReconcileBlockVolumeDeployments applies desired generated blockvolume
 // Deployments and deletes only stale Deployments that are clearly owned by the
-// Seaweed Block launcher identity contract.
+// Seaweed Block launcher identity contract. Existing must not have a Deployment
+// that is not desired and may not be deleted (SortLive).
 func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeploymentsInput) (ReconcileDeploymentsResult, error) {
 	if in.Client == nil {
 		return ReconcileDeploymentsResult{}, fmt.Errorf("launcher: deployment client is required")
@@ -116,7 +132,10 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 		if desiredKeys[deploymentKey(existing)] {
 			continue
 		}
-		if err := in.Client.DeleteDeployment(ctx, existing); err != nil {
+		if err := in.Client.DeleteDeployment(ctx, existing); errors.Is(err, ErrNotTheListed) {
+			result.Skipped++
+			continue
+		} else if err != nil {
 			return result, fmt.Errorf("launcher: delete %s/%s: %w", existing.Namespace, existing.Name, err)
 		}
 		result.Deleted++
@@ -128,6 +147,48 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 		})
 	}
 	return result, nil
+}
+
+// SortLive returns what a pass deletes of the live Deployments of namespace, and
+// what it can only leave as it is. live must be all of them and planned the
+// whole plan: a manifest of another namespace is an error, as what runs there
+// was not listed.
+//
+// One that is planned with the layout id in its args is as it should be. One is
+// deleted only if this process has deleted the volume that it runs
+// (lifecycle.FileStore.WasDeleted). That the plan lacks it is no reason: the
+// records can be lost, older or incomplete.
+func SortLive(volumes *lifecycle.FileStore, namespace string, live []DeploymentIdentity, planned []RenderedManifest) (deleted, unexplained []DeploymentIdentity, err error) {
+	inUse := map[lifecycle.VolumeIdentity]bool{}
+	plannedID := map[string]string{}
+	for _, manifest := range planned {
+		d, err := DecodeRenderedDeploymentIdentity(manifest)
+		if err != nil {
+			return nil, nil, err
+		}
+		if d.Namespace != namespace {
+			return nil, nil, fmt.Errorf("launcher: manifest %s is for namespace %q, and the launcher has %q only", manifest.Name, d.Namespace, namespace)
+		}
+		plannedID[deploymentKey(d)] = d.LayoutID
+		// A volume can be deleted after the plan was made: this pass may
+		// still make its Deployment, and the next one has to delete it.
+		inUse[lifecycle.VolumeIdentity{VolumeID: d.Labels[LabelVolume], LayoutID: d.LayoutID}] = true
+	}
+	for _, d := range live {
+		runs := lifecycle.VolumeIdentity{VolumeID: d.Labels[LabelVolume], LayoutID: d.LayoutID}
+		inUse[runs] = true
+		clear := skipDeleteReason("", d) == "" && d.ArgsVolume == runs.VolumeID
+		id, isPlanned := plannedID[deploymentKey(d)]
+		switch {
+		case clear && isPlanned && id == d.LayoutID:
+		case clear && volumes.WasDeleted(runs):
+			deleted = append(deleted, d)
+		default:
+			unexplained = append(unexplained, d)
+		}
+	}
+	volumes.ForgetDeleted(inUse)
+	return deleted, unexplained, nil
 }
 
 func skipDeleteReason(managedNamespace string, identity DeploymentIdentity) string {
@@ -177,6 +238,7 @@ func DecodeRenderedDeploymentIdentity(manifest RenderedManifest) (DeploymentIden
 			Namespace string            `yaml:"namespace"`
 			Labels    map[string]string `yaml:"labels"`
 		} `yaml:"metadata"`
+		Spec workloadSpec `yaml:"spec"`
 	}
 	if err := yaml.Unmarshal(manifest.YAML, &doc); err != nil {
 		return DeploymentIdentity{}, fmt.Errorf("launcher: parse manifest %s: %w", manifest.Name, err)
@@ -187,9 +249,64 @@ func DecodeRenderedDeploymentIdentity(manifest RenderedManifest) (DeploymentIden
 	if doc.Metadata.Name == "" {
 		doc.Metadata.Name = manifest.Name
 	}
-	return DeploymentIdentity{
+	d := DeploymentIdentity{
 		Namespace: doc.Metadata.Namespace,
 		Name:      doc.Metadata.Name,
 		Labels:    doc.Metadata.Labels,
-	}, nil
+	}
+	d.ArgsVolume, d.LayoutID = doc.Spec.runs()
+	return d, nil
+}
+
+// workloadSpec is the part of a Deployment's spec that is looked at, in JSON
+// from the API and in YAML from the renderer.
+type workloadSpec struct {
+	Replicas *int
+	Template struct {
+		Spec struct {
+			Containers []struct {
+				Name          string
+				Command, Args []string
+			}
+		}
+	}
+}
+
+// The container of a volume, as each release from 1.0.0 on has rendered it.
+const (
+	volumeContainer = "blockvolume"
+	volumeProgram   = "/usr/local/bin/blockvolume"
+)
+
+// runs returns the volume and the layout id in the args of the volume's own
+// container, as the renderer writes them: --name=value, each once. Without a
+// layout id that is empty. If the args are not clear, or not which container is
+// the volume's, both are.
+func (s workloadSpec) runs() (volume, layoutID string) {
+	values, own := map[string][]string{}, 0
+	for _, c := range s.Template.Spec.Containers {
+		named, program := c.Name == volumeContainer, slices.Equal(c.Command, []string{volumeProgram})
+		if !named && !program {
+			continue // another program's: its args say nothing about the volume
+		}
+		if own++; own > 1 || !named || !program {
+			return "", ""
+		}
+		for _, arg := range c.Args {
+			flag, value, _ := strings.Cut(arg, "=")
+			name := strings.TrimLeft(flag, "-")
+			values[name] = append(values[name], value)
+		}
+	}
+	volumes, ids := values["volume-id"], values["layout-id"]
+	if len(volumes) != 1 || len(ids) > 1 {
+		return "", ""
+	}
+	for _, id := range ids {
+		if _, err := layout.ParseVolumeID(id); err != nil {
+			return "", ""
+		}
+		layoutID = id
+	}
+	return volumes[0], layoutID
 }
