@@ -263,7 +263,7 @@ func (s3a *S3ApiServer) getBucketConfig(bucket string) (*BucketConfig, s3err.Err
 	// Try to get from filer
 	var c *bucketCopy
 	var config *BucketConfig
-	backfill := false
+	backfill := s3a.bucketPolicyIAMManager() != nil
 	err := s3a.loadBucket(bucket, func(newest *bucketCopy) {
 		c = newest
 		if c == nil {
@@ -271,7 +271,7 @@ func (s3a *S3ApiServer) getBucketConfig(bucket string) (*BucketConfig, s3err.Err
 			return
 		}
 		config = s3a.newBucketConfigFromEntry(bucket, c.entry)
-		if backfill = config.BucketPolicy != nil && s3a.bucketPolicyIAMManager() != nil; !backfill {
+		if !backfill {
 			s3a.bucketConfigCache.Set(bucket, config)
 		}
 	})
@@ -283,10 +283,6 @@ func (s3a *S3ApiServer) getBucketConfig(bucket string) (*BucketConfig, s3err.Err
 		return nil, s3err.ErrNoSuchBucket
 	}
 
-	if config.BucketPolicy == nil {
-		s3a.removeFormerBucketPolicyFromIAM(bucket)
-	}
-
 	// A cold load is the first time this gateway learns the bucket's policy
 	// exists, and the metadata subscription only mirrors changes - a policy
 	// that predates the IAM integration would otherwise never reach the
@@ -295,7 +291,10 @@ func (s3a *S3ApiServer) getBucketConfig(bucket string) (*BucketConfig, s3err.Err
 	// evaluating the mirror, so the backfill has to land first - a one-time
 	// cost on the load that discovers the policy.
 	if backfill {
-		s3a.ensureBucketPolicyInIAM(bucket, c)
+		if !s3a.ensureBucketPolicyInIAM(bucket, c) && config.BucketPolicy == nil {
+			// The policy of a former bucket may be left. The next request tries again.
+			return config, s3err.ErrNone
+		}
 		config = s3a.cacheBackfilledBucketConfig(bucket, c, config)
 	}
 

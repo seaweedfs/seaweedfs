@@ -261,20 +261,23 @@ func (s3a *S3ApiServer) updateBucketPolicyInIAM(bucket string, policyDoc *policy
 // ensureBucketPolicyInIAM backfills the IAM mirror for a policy the
 // subscription never saw change (one that predates the IAM integration).
 // Called from the lazy bucket-config load; a mirror of the same policy is left alone.
-func (s3a *S3ApiServer) ensureBucketPolicyInIAM(bucket string, c *bucketCopy) {
+// A mirror of a bucket without a policy is removed: kept on the filer, it outlives
+// what was deleted while no gateway ran. Reports whether that worked.
+func (s3a *S3ApiServer) ensureBucketPolicyInIAM(bucket string, c *bucketCopy) bool {
 	iamManager := s3a.bucketPolicyIAMManager()
 	if iamManager == nil {
-		return
+		return true
 	}
 
 	wrote, err := iamManager.EnsureBucketPolicy(context.Background(), bucket, c.entry.Extended[BUCKET_POLICY_METADATA_KEY])
 	if err != nil {
 		glog.Warningf("backfill bucket policy for %s into IAM: %v", bucket, err)
-		return
+		return false
 	}
 	if wrote {
 		s3a.settleBucketPolicyMirror(bucket, c)
 	}
+	return true
 }
 
 // settleBucketPolicyMirror follows each write of the mirror, which was made for
@@ -338,38 +341,6 @@ func (s3a *S3ApiServer) removeBucketPolicyFromIAM(bucket string) error {
 
 	glog.V(2).Infof("Removed bucket policy for %s from IAM system", bucket)
 	return iamManager.RemoveBucketPolicy(context.Background(), bucket)
-}
-
-// removeFormerBucketPolicyFromIAM removes the mirror of a bucket that was loaded
-// without a policy. The mirror can be kept on the filer, and then outlives a bucket
-// that was deleted, or a policy that was removed, while no gateway ran.
-func (s3a *S3ApiServer) removeFormerBucketPolicyFromIAM(bucket string) {
-	iamManager := s3a.bucketPolicyIAMManager()
-	if iamManager == nil || !iamManager.HasBucketPolicy(context.Background(), bucket) {
-		return
-	}
-	err := s3a.removeBucketPolicyFromIAM(bucket)
-	// A policy that was set meanwhile may have been mirrored before the removal.
-	for mirrored := []byte(nil); err == nil; {
-		var entry *filer_pb.Entry
-		if entry, err = s3a.getBucketEntry(bucket); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-			break
-		}
-		current := entry.GetExtended()[BUCKET_POLICY_METADATA_KEY]
-		if bytes.Equal(current, mirrored) {
-			return
-		}
-		mirrored = current
-		if len(current) == 0 {
-			err = s3a.removeBucketPolicyFromIAM(bucket)
-			continue
-		}
-		var policyDoc policy_engine.PolicyDocument
-		if err = json.Unmarshal(current, &policyDoc); err == nil {
-			err = s3a.updateBucketPolicyInIAM(bucket, &policyDoc)
-		}
-	}
-	glog.Warningf("remove the former bucket policy for %s from IAM: %v", bucket, err)
 }
 
 // bucketPolicyIAMManager returns the advanced-IAM manager the
