@@ -205,30 +205,6 @@ impl Segment {
         }
     }
 
-    fn remove(&mut self, id: NeedleId) -> Option<NeedleValue> {
-        let (i, found) = self.bsearch(id);
-        if !found {
-            return None;
-        }
-        let entry = self.list.remove(i);
-        if i < self.sorted as usize {
-            self.sorted -= 1;
-        }
-        if self.list.is_empty() {
-            self.first_key = u16::MAX;
-            self.last_key = 0;
-            return Some(entry.to_needle_value());
-        }
-        self.first_key = self.list[0].key;
-        self.last_key = self.list[self.list.len() - 1].key;
-        let head = self.sorted as usize;
-        if head > 0 && head < self.list.len() {
-            self.first_key = self.first_key.min(self.list[head].key);
-            self.last_key = self.last_key.max(self.list[head - 1].key);
-        }
-        Some(entry.to_needle_value())
-    }
-
     fn visit<E>(
         &self,
         f: &mut impl FnMut(NeedleId, &NeedleValue) -> Result<(), E>,
@@ -296,12 +272,6 @@ impl CompactMap {
     pub fn delete(&mut self, id: NeedleId) -> Option<Size> {
         let chunk = id.0 / SEGMENT_CHUNK_SIZE;
         self.segments.get_mut(&chunk)?.delete(id)
-    }
-
-    /// Remove entry entirely (used during idx loading).
-    pub fn remove(&mut self, id: NeedleId) -> Option<NeedleValue> {
-        let chunk = id.0 / SEGMENT_CHUNK_SIZE;
-        self.segments.get_mut(&chunk)?.remove(id)
     }
 
     /// Iterate all entries in ascending NeedleId order.
@@ -412,19 +382,6 @@ mod tests {
         assert_eq!(visited[0].0, NeedleId(5));
         assert_eq!(visited[1].0, NeedleId(50_005));
         assert_eq!(visited[2].0, NeedleId(100_005));
-    }
-
-    #[test]
-    fn test_compact_map_remove() {
-        let mut m = CompactMap::new();
-        m.set(NeedleId(1), offset(100), Size(50));
-        m.set(NeedleId(2), offset(200), Size(60));
-
-        let removed = m.remove(NeedleId(1)).unwrap();
-        assert_eq!(removed.size, Size(50));
-
-        assert!(m.get(NeedleId(1)).is_none());
-        assert_eq!(m.get(NeedleId(2)).unwrap().size, Size(60));
     }
 
     #[test]
@@ -555,7 +512,7 @@ mod tests {
                     );
                     reference.insert(key, e);
                 }
-                7 => {
+                7..=8 => {
                     let mut want = None;
                     if let Some((o, sz)) = existing {
                         if !Size(sz).is_deleted() {
@@ -565,10 +522,6 @@ mod tests {
                         }
                     }
                     assert_eq!(m.delete(id), want);
-                }
-                8 => {
-                    assert_eq!(m.remove(id).is_some(), existing.is_some());
-                    reference.remove(&key);
                 }
                 _ => {
                     let got = m.get(id).map(|nv| (nv.offset, nv.size.0));

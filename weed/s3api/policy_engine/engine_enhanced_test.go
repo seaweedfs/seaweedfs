@@ -270,7 +270,7 @@ func TestSubstituteVariablesWithLDAP(t *testing.T) {
 	pattern := "arn:aws:s3:::bucket/${ldap:username}/*"
 	context := map[string][]string{}
 	claims := map[string]interface{}{
-		"username": "jdoe",
+		"ldap:username": "jdoe",
 	}
 
 	result := SubstituteVariables(pattern, context, claims)
@@ -278,6 +278,13 @@ func TestSubstituteVariablesWithLDAP(t *testing.T) {
 
 	if result != expected {
 		t.Errorf("Expected %s, got %s", expected, result)
+	}
+
+	// A user of another provider can have a claim of this name.
+	for _, variable := range []string{"${ldap:username}", "${LDAP:username}"} {
+		if result := SubstituteVariables(variable, context, map[string]interface{}{"username": "jdoe", "LDAP:username": "jdoe"}); result != variable {
+			t.Errorf("Expected %s, got %s", variable, result)
+		}
 	}
 
 	// Test ldap:dn

@@ -463,6 +463,10 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 		if hasChildren {
 			return nil
 		}
+		// A stage-create that was never committed holds nothing once it expired.
+		if err := removeExpiredStages(r.Context(), client, bucketName); err != nil {
+			return err
+		}
 		for _, leftover := range leftovers {
 			holdsFiles, err := DirHoldsFiles(r.Context(), client, path.Join(bucketPath, leftover.Name), time.Time{})
 			if err != nil {
@@ -552,6 +556,9 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 		return err
 	}
 	bucketClaim = ""
+	if h.bucketDeleted != nil {
+		h.bucketDeleted(bucketName)
+	}
 
 	h.writeJSON(w, http.StatusOK, nil)
 	return nil

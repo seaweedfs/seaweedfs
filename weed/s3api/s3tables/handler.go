@@ -1,6 +1,7 @@
 package s3tables
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,7 +21,8 @@ const (
 	TablesPath       = s3_constants.DefaultBucketsPath
 	DefaultAccountID = "000000000000"
 	DefaultRegion    = "us-east-1"
-	// StagedTablesDirName holds the Iceberg stage-create markers of a bucket.
+	// StagedTablesDirName holds the Iceberg stage-create markers of a bucket, and
+	// those of the locations that a drop is cleaning up.
 	StagedTablesDirName = ".iceberg_staged"
 
 	// Extended entry attributes for metadata storage
@@ -94,6 +96,7 @@ type S3TablesHandler struct {
 	sharedPrincipal   func(principal, name string) bool
 	oidcIssuers       func(context.Context) []string
 	canEncrypt        func() bool
+	bucketDeleted     func(bucketName string)
 	readMetadata      func(ctx context.Context, bucketName, metadataLocation string) ([]byte, error)
 }
 
@@ -163,6 +166,18 @@ func (h *S3TablesHandler) SetEncryptionChecker(fn func() bool) {
 	h.canEncrypt = fn
 }
 
+// SetBucketDeleted injects what the gateway does after a table bucket is deleted.
+func (h *S3TablesHandler) SetBucketDeleted(fn func(bucketName string)) {
+	h.bucketDeleted = fn
+}
+
+// BucketActionPruner is a gateway whose users can have actions for a bucket.
+type BucketActionPruner interface {
+	// PruneBucketActions takes the actions for a deleted bucket from the users,
+	// who would have them for a new bucket of that name.
+	PruneBucketActions(bucketName string)
+}
+
 // SetMetadataReader injects the reader of a metadata file in a table bucket,
 // which UpdateTableMetadataLocation checks before taking it.
 func (h *S3TablesHandler) SetMetadataReader(fn func(ctx context.Context, bucketName, metadataLocation string) ([]byte, error)) {
@@ -176,6 +191,7 @@ type FilerClient interface {
 
 // HandleRequest is the main entry point for S3 Tables API requests
 func (h *S3TablesHandler) HandleRequest(w http.ResponseWriter, r *http.Request, filerClient FilerClient) {
+	r = r.WithContext(s3_constants.WithOneIdentity(r.Context()))
 	operation := r.Header.Get("X-Amz-Target")
 	if operation != "" {
 		if idx := strings.LastIndex(operation, "."); idx != -1 {
@@ -606,7 +622,13 @@ func (h *S3TablesHandler) readRequestBody(r *http.Request, v interface{}) error 
 	case *UpdateViewRequest:
 		metadata = req.Metadata
 	}
-	if metadata != nil {
+	if metadata != nil && len(metadata.FullMetadata) > 0 {
+		// as it is stored, which is without its white space
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, metadata.FullMetadata); err != nil {
+			return fmt.Errorf("invalid metadata: %w", err)
+		}
+		metadata.FullMetadata = compact.Bytes()
 		if err := CheckMetadataNesting(metadata.FullMetadata); err != nil {
 			return fmt.Errorf("invalid metadata: %w", err)
 		}
@@ -617,11 +639,22 @@ func (h *S3TablesHandler) readRequestBody(r *http.Request, v interface{}) error 
 
 // Response writing helpers
 
+// writeRecordError answers the error of marshalRecord.
+func (h *S3TablesHandler) writeRecordError(w http.ResponseWriter, err error, message string) {
+	if errors.Is(err, ErrRecordTooLarge) {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+		return
+	}
+	h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, message)
+}
+
 func (h *S3TablesHandler) writeJSON(w http.ResponseWriter, status int, data interface{}) {
 	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 	w.WriteHeader(status)
 	if data != nil {
-		if err := json.NewEncoder(w).Encode(data); err != nil {
+		encoder := json.NewEncoder(w)
+		encoder.SetEscapeHTML(false) // as records are stored
+		if err := encoder.Encode(data); err != nil {
 			glog.Errorf("S3Tables: failed to encode response: %v", err)
 		}
 	}

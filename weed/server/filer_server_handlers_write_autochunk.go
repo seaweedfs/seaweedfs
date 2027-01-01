@@ -70,12 +70,15 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 			writeJsonError(w, r, http.StatusConflict, err)
 		case strings.HasPrefix(errStr, constants.ErrMsgSaveInsideTooLarge):
 			writeJsonError(w, r, http.StatusRequestEntityTooLarge, err)
+		case errors.Is(err, filer_pb.ErrEntryNameTooLong):
+			writeJsonError(w, r, http.StatusRequestURITooLong, err)
 		case strings.HasPrefix(errStr, constants.ErrMsgInvalidOffset),
 			errStr == constants.ErrMsgBadDigest,
 			errStr == constants.ErrMsgAppendSaveInsideChunked,
 			errStr == constants.ErrMsgAppendInlineMode,
 			errStr == constants.ErrMsgOffsetWriteInline,
-			errStr == constants.ErrMsgPartialWriteRemoteOnly:
+			errStr == constants.ErrMsgPartialWriteRemoteOnly,
+			errStr == constants.ErrMsgPartialWriteEncrypted:
 			writeJsonError(w, r, http.StatusBadRequest, err)
 		default:
 			writeJsonError(w, r, http.StatusInternalServerError, err)
@@ -230,20 +233,35 @@ func refusesObjectLocked(r *http.Request) bool {
 	return r.URL.Query().Get("refuseObjectLocked") == "true"
 }
 
-// requestChunkSize resolves the auto-chunking size from the maxMB query param
-// or the server default, clamped so the int32 chunk size cannot overflow into
-// a non-positive value that would drop the upload's contents.
+// requestChunkSize resolves the auto-chunking size from the maxMB query param,
+// up to requestMaxChunkSizeMB or a larger -maxMB, or the server default. It is
+// never below 1 MiB nor overflows the int32: a non-positive chunk size would drop
+// the upload's contents.
 func (fs *FilerServer) requestChunkSize(query url.Values) int32 {
 	parsedMaxMB, _ := strconv.ParseInt(query.Get("maxMB"), 10, 32)
-	maxMB := parsedMaxMB
+	maxMB := min(parsedMaxMB, max(int64(fs.option.MaxMB), requestMaxChunkSizeMB))
 	if maxMB <= 0 {
 		maxMB = int64(fs.option.MaxMB)
 	}
-	const maxChunkSizeMB = math.MaxInt32 / (1024 * 1024) // 2047
-	if maxMB > maxChunkSizeMB {
-		maxMB = maxChunkSizeMB
+	if maxMB <= 0 {
+		maxMB = filerDefaultChunkSizeMB
 	}
-	return int32(maxMB) * 1024 * 1024
+	return int32(min(maxMB, filerMaxChunkSizeMB)) * 1024 * 1024
+}
+
+// extractChunkSize is requestChunkSize for the members of an archive, where
+// maxMB can only ask for less than the server default: they inflate to more than
+// the client has to send.
+func (fs *FilerServer) extractChunkSize(query url.Values) int32 {
+	return min(fs.requestChunkSize(query), fs.requestChunkSize(nil))
+}
+
+// maxChunkBuffers is how many chunks of chunkSize one upload holds at most:
+// fewer of those that are larger than the server's own, so that the size a
+// client asks for does not decide how much memory it takes.
+func (fs *FilerServer) maxChunkBuffers(chunkSize int64) int64 {
+	held := max(util.MaxChunkBuffers*int64(fs.requestChunkSize(nil)), requestMaxChunkSizeMB<<20)
+	return min(max(held/max(chunkSize, 1), 1), util.MaxChunkBuffers)
 }
 
 func (fs *FilerServer) checkPermissions(ctx context.Context, r *http.Request, fileName string) error {
@@ -255,43 +273,88 @@ func (fs *FilerServer) checkPermissions(ctx context.Context, r *http.Request, fi
 	if fs.filer.FilerConf.MatchStorageRule(fullPath).ReadOnly {
 		return fmt.Errorf("%w: %s", ErrReadOnly, fullPath)
 	}
-	enforced, err := fs.wormEnforcedForEntry(ctx, fullPath)
-	if err != nil {
-		return err
-	} else if enforced {
-		// you cannot change a worm file
-		return errors.New(constants.ErrMsgOperationNotPermitted)
-	}
+	return fs.checkNotWriteOnce(ctx, util.FullPath(fullPath), false)
+}
 
+// wormEnforcedForEntry reports whether a change at fullPath changes a write-once
+// entry: the one there or, as an entry stored below a file turns that file into
+// a directory, a file above it. Each goes by the rule of its own path.
+func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string, kept keptEntry) (bool, error) {
+	conf := fs.filer.FilerConf.Snapshot()
+	from, found := conf.WormFrom(util.Join(fullPath))
+	if !found {
+		return false, nil
+	}
+	for p := fullPath; p != "/" && p != ""; p, _ = util.FullPath(p).DirAndName() {
+		// Rules match by prefix, and go by the one spelling of a path.
+		rulePath := util.Join(p)
+		if len(rulePath) < from {
+			break
+		}
+		if !conf.MatchStorageRule(rulePath).GetWorm() {
+			continue
+		}
+		entry, err := fs.findEntryAtOwner(ctx, util.FullPath(p))
+		if err == nil {
+			return (p == fullPath || !entry.IsDirectory()) && kept(conf, entry), nil
+		}
+		if !errors.Is(err, filer_pb.ErrNotFound) {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+// checkNotWriteOnce returns ErrWormEnforced if the entry at path is write-once
+// or, with subtree, holds one that is. A caller that changes the entry has path
+// locked: an entry can become write-once while an upload is read.
+func (fs *FilerServer) checkNotWriteOnce(ctx context.Context, path util.FullPath, subtree bool) error {
+	return fs.checkNotKept(ctx, path, subtree, keptWriteOnce)
+}
+
+// checkNotKept looks at the entry that the store has at path, as it is spelled.
+func (fs *FilerServer) checkNotKept(ctx context.Context, path util.FullPath, subtree bool, kept keptEntry) error {
+	enforced, err := fs.wormEnforcedForEntry(ctx, string(path), kept)
+	if err == nil && !enforced && subtree {
+		enforced, err = fs.wormEnforcedUnder(ctx, path, kept)
+	}
+	if err != nil {
+		return fmt.Errorf("check worm: %w", err)
+	}
+	if enforced {
+		return ErrWormEnforced
+	}
 	return nil
 }
 
-func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string) (bool, error) {
-	conf := fs.filer.FilerConf.Snapshot()
-	if !conf.MatchStorageRule(fullPath).GetWorm() {
-		return false, nil
+// checkEventNotKept is checkNotKept for a change that is announced: the store may
+// have another entry where path is not clean, but the event is taken for one of the
+// entry with the clean path.
+func (fs *FilerServer) checkEventNotKept(ctx context.Context, path util.FullPath, subtree bool, kept keptEntry) error {
+	err := fs.checkNotKept(ctx, path, subtree, kept)
+	if err == nil && !path.IsClean() {
+		err = fs.checkNotKept(ctx, util.JoinPath(string(path)), subtree, kept)
 	}
+	return err
+}
 
-	entry, err := fs.findEntryAtOwner(ctx, util.FullPath(fullPath))
-	if err != nil {
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			return false, nil
-		}
-
-		return false, err
+// checkRenameWriteOnce is checkNotWriteOnce for what a rename of source moves
+// and for what it replaces.
+func (fs *FilerServer) checkRenameWriteOnce(ctx context.Context, source *filer.Entry, target util.FullPath, kept keptEntry) error {
+	if err := fs.checkEventNotKept(ctx, source.FullPath, source.IsDirectory(), kept); err != nil {
+		return err
 	}
-
-	return conf.WormEnforced(fullPath, entry.WORMEnforcedAtTsNs), nil
+	return fs.checkEventNotKept(ctx, target, false, kept)
 }
 
 // wormEnforcedUnder reports whether any entry below dir is write-once. Only
 // directories a WORM rule can reach are listed.
-func (fs *FilerServer) wormEnforcedUnder(ctx context.Context, dir util.FullPath) (bool, error) {
+func (fs *FilerServer) wormEnforcedUnder(ctx context.Context, dir util.FullPath, kept keptEntry) (bool, error) {
 	conf := fs.filer.FilerConf.Snapshot()
 	return fs.anyEntryUnder(ctx, dir, func(dir util.FullPath) bool {
-		return conf.IntersectsWorm(string(dir))
+		return conf.IntersectsWorm(util.Join(string(dir)))
 	}, func(entry *filer.Entry) bool {
-		return conf.WormEnforced(string(entry.FullPath), entry.WORMEnforcedAtTsNs)
+		return kept(conf, entry)
 	})
 }
 
@@ -406,6 +469,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		}
 		defer unlock()
 		skipParents = skipParents && !waited
+		if replyerr = fs.checkNotWriteOnce(ctx, util.FullPath(path), false); replyerr != nil {
+			return
+		}
 		var findErr error
 		existingEntry, findErr = fs.filer.FindEntry(ctx, util.FullPath(path))
 		if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
@@ -423,6 +489,10 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 				return
 			}
 			existingSnapshot = existingEntry.ToProtoEntry()
+			if (len(fileChunks) > 0 || len(content) > 0) && existingSnapshot.SSEType() != filer_pb.SSEType_NONE {
+				replyerr = errors.New(constants.ErrMsgPartialWriteEncrypted)
+				return
+			}
 			if replyerr = checkScopeHardLinkWrite(ctx, existingEntry, existingSnapshot); replyerr != nil {
 				return
 			}
@@ -685,6 +755,10 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			replyerr = lockErr
 			return
 		}
+		if replyerr = fs.checkNotWriteOnce(ctx, util.FullPath(path), false); replyerr != nil {
+			unlock()
+			return
+		}
 		unlockPath = sync.OnceFunc(unlock)
 		defer unlockPath()
 		skipParents = skipParents && !waited
@@ -945,6 +1019,9 @@ func (fs *FilerServer) mkdir(ctx context.Context, w http.ResponseWriter, r *http
 	existingEntry, err := fs.filer.FindEntry(ctx, util.FullPath(path))
 	if err == nil && existingEntry != nil {
 		replyerr = fmt.Errorf("dir %s already exists", path)
+		return
+	}
+	if replyerr = fs.checkNotWriteOnce(ctx, util.FullPath(path), false); replyerr != nil {
 		return
 	}
 

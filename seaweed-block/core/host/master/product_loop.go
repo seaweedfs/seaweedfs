@@ -1,6 +1,7 @@
 package master
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -130,6 +131,7 @@ func (h *Host) RunLifecycleProductTick() (LifecycleProductTickResult, error) {
 		// isolation; existing placements still verify against every node.
 		reconciled := h.reconcilePlacements(stores, nodes)
 		reconcileFailed = reconcileWriteFailed(reconciled)
+		h.noteUnplaced(reconciled)
 		placements = h.readyPlacements(stores.Placements.ListPlacements())
 		verified = h.verifyPlacements(placements, nodes)
 		result = LifecycleProductTickResult{
@@ -1117,6 +1119,36 @@ func (h *Host) noteGate(kind, why string) {
 	}
 }
 
+// noteUnplaced logs why a volume got no placement, once until its reason
+// changes: its PVC is bound and its pod waits, and only this says for what. A
+// failed write counts as one reason: its text can name a new temporary file.
+func (h *Host) noteUnplaced(results []lifecycle.ReconcileResult) {
+	h.gateNoteMu.Lock()
+	last := h.unplacedLast
+	h.gateNoteMu.Unlock()
+	now := map[string]string{}
+	for _, r := range results {
+		if r.Err == nil {
+			continue
+		}
+		why, reason := r.Err.Error(), "failed"
+		if errors.Is(r.Err, lifecycle.ErrInsufficientPlacementCandidates) {
+			why = fmt.Sprintf("%d of the %d servers that it needs can take it", len(r.Plan.Candidates), r.Plan.DesiredRF)
+			for _, c := range r.Plan.Conflicts {
+				why += fmt.Sprintf("; %s: %s", c.ServerID, c.Reason)
+			}
+			reason = why
+		}
+		now[r.VolumeID] = reason
+		if reason != last[r.VolumeID] {
+			h.log.Printf("blockmaster: volume %s is not placed: %s (logged once until it changes)", r.VolumeID, why)
+		}
+	}
+	h.gateNoteMu.Lock()
+	h.unplacedLast = now
+	h.gateNoteMu.Unlock()
+}
+
 func supportedSnapshotVolumes(snap authority.ClusterSnapshot) map[string]bool {
 	out := make(map[string]bool, len(snap.Volumes))
 	for _, volume := range snap.Volumes {
@@ -1583,7 +1615,7 @@ func (h *Host) freshCurrentSlot(volumeID, replicaID string) (authority.ReplicaCa
 	if h.obs == nil {
 		return authority.ReplicaCandidate{}, false
 	}
-	return h.obs.Store().Snapshot().FreshSlotCandidate(volumeID, replicaID)
+	return h.obs.Store().FreshSlotCandidate(volumeID, replicaID)
 }
 
 // inCreationPhase is the one decision of the creation phase, which every

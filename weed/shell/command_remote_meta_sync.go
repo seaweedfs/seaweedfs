@@ -404,6 +404,10 @@ func deleteLocalEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, w
 		fmt.Fprintf(writer, "%s (skip, changed since listed)\n", localPath)
 		return true, nil
 	}
+	if resp.ErrorCode == filer_pb.FilerError_READ_ONLY {
+		fmt.Fprintf(writer, "%s (skip, write-once)\n", localPath)
+		return true, nil
+	}
 	if resp.Error != "" {
 		return false, fmt.Errorf("delete %s: %s", localPath, resp.Error)
 	}

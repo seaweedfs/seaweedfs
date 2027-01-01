@@ -174,7 +174,10 @@ func TestSetBucketPolicy_RejectsMissingPrincipal(t *testing.T) {
 func TestUpdateBucketPolicyRefusesUnknownElements(t *testing.T) {
 	const statement = `{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::mybucket/*","Conditions":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}`
 	for body, want := range map[string]string{
-		`{"policy":{"Version":"2012-10-17","Statement":[` + statement + `]}}`: "Conditions",
+		`{"policy":{"Version":"2012-10-17","Statement":[` + statement + `]}}`:                                                               "Conditions",
+		`{"policy":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"other/*"}]}}`: "must be an ARN",
+		// The short name of the bucket itself is taken, so this is about the next element.
+		`{"policy":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"mybucket/*"}]}}`: "Principal",
 		`{"policy":null}`: "policy is required",
 		`{}`:              "policy is required",
 	} {

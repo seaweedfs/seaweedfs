@@ -20,9 +20,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/reflection"
-	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mount"
@@ -74,45 +72,23 @@ func ensureBucketAllowEmptyFolders(ctx context.Context, filerClient filer_pb.Fil
 	}
 
 	bucketFullPath := util.FullPath(bucketPath)
-	parent, _ := bucketFullPath.DirAndName()
+	parent, name := bucketFullPath.DirAndName()
 
-	for attempt := 0; attempt < 5; attempt++ {
-		entry, _, _, err := filer_pb.GetEntry(ctx, filerClient, util.FullPath(bucketPath))
-		if err != nil {
-			return err
-		}
-		if entry == nil {
-			return fmt.Errorf("bucket %s not found", bucketPath)
-		}
-
-		if value := strings.TrimSpace(string(entry.Extended[s3_constants.ExtAllowEmptyFolders])); value != "" {
+	return filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		// A mount that may only read starts when there is nothing to set.
+		errSet := errors.New("already set")
+		err := filer_pb.MutateEntry(ctx, client, parent, name, func(entry *filer_pb.Entry) error {
+			if strings.TrimSpace(string(entry.Extended[s3_constants.ExtAllowEmptyFolders])) != "" {
+				return errSet
+			}
+			entry.Extended[s3_constants.ExtAllowEmptyFolders] = []byte("true")
 			return nil
-		}
-
-		expected := filer_pb.SnapshotExtended(entry.Extended, s3_constants.ExtAllowEmptyFolders)
-		if entry.Extended == nil {
-			entry.Extended = make(map[string][]byte)
-		}
-		entry.Extended[s3_constants.ExtAllowEmptyFolders] = []byte("true")
-
-		err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-			_, err := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
-				Directory:        parent,
-				Entry:            entry,
-				ExpectedExtended: expected,
-			})
-			return err
 		})
-		if err == nil {
-			glog.V(3).Infof("RunMount: set bucket %s %s=true", bucketPath, s3_constants.ExtAllowEmptyFolders)
+		if errors.Is(err, errSet) {
 			return nil
 		}
-		if status.Code(err) != codes.FailedPrecondition {
-			return err
-		}
-	}
-
-	return fmt.Errorf("bucket %s attributes keep changing", bucketPath)
+		return err
+	})
 }
 
 func bucketPathForMountRoot(mountRoot, bucketRootPath string) (string, bool) {

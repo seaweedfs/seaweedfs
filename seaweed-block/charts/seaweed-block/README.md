@@ -71,6 +71,15 @@ blockmaster:
     kubernetes.io/hostname: node-a   # the node label of the node that keeps blockmaster's stores
 ```
 
+That directory has the record of every volume. A blockmaster that starts on an
+empty one, for example on another node, knows none of them. It leaves their
+replicas running and logs `has replicas in Kubernetes and no record here` once
+for each volume. Until it runs on its own directory again, no host can attach
+those volumes, they have no failover, and no replica of a new volume starts.
+Never start it on an older copy of the directory
+([why](../../docs/volume-lifecycle.md#do-not)): for a volume that is in the copy
+it takes the replicas of that time for the right ones, and ends the others.
+
 Install into the namespace that holds the TLS Secrets:
 
 ```bash
@@ -251,6 +260,10 @@ When `blockmaster.stateHostPath` is empty, the state is ephemeral:
 stores its local state in an `emptyDir`, not in a node directory that you can
 mount. That state is discarded when the Pod is removed from its node or
 replaced. It survives a container restart within the same Pod.
+Blockmaster's records go with its Pod in the same way, and when they are gone
+blockmaster starts no replica while those of the old volumes are there: delete
+their Deployments (label `app=sw-blockvolume`). Do the same after a switch from
+ephemeral state to a state path.
 
 ## Current Boundary
 

@@ -1307,6 +1307,25 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 		_, recvErr := stream.Recv()
 		return recvErr == nil
 	}
+	// hasName reports whether dir holds a name that starts with namePrefix.
+	hasName := func(namePrefix string) (bool, error) {
+		probeCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stream, lerr := client.ListEntries(probeCtx, &filer_pb.ListEntriesRequest{Directory: dir, Prefix: namePrefix, Limit: 1, OmitChunks: true})
+		if lerr == nil {
+			_, lerr = stream.Recv()
+		}
+		if lerr == io.EOF || errors.Is(lerr, filer_pb.ErrNotFound) {
+			return false, nil
+		}
+		return lerr == nil, lerr
+	}
+	// isVersionFile reports whether e is a version of a key: only ListObjectVersions lists
+	// those, but a prefix or marker can lead this walk into their folder.
+	isVersionFile := func(e *filer_pb.Entry) bool {
+		return len(e.Extended[s3_constants.ExtVersionIdKey]) > 0 &&
+			s3a.isStoredVersion(strings.TrimPrefix(dir+"/"+e.Name, s3a.bucketPrefix(bucket)), e.Extended)
+	}
 	emitDir := func(e *filer_pb.Entry, matchedPrefixDir bool) error {
 		blockKey := e.Name + "/"
 		var subMarker string
@@ -1428,9 +1447,21 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 	// A remote mount has nothing to add: what it holds at a name is a file.
 	if marker != "" && !cursor.resumesOwnPass {
 		markerName, _, _ := strings.Cut(marker, "/")
-		for i := 1; i <= len(markerName); i++ {
+		// names up to this length are looked up without a check that any is as long
+		checkedLength := s3_constants.MaxS3ObjectKeyLength
+		for i := max(1, len(prefix)); i <= len(markerName); i++ {
 			if i == len(markerName) || markerName[i] <= '/' {
 				candidate := markerName[:i]
+				if i > checkedLength {
+					found, probeErr := hasName(candidate)
+					if probeErr != nil {
+						return "", fmt.Errorf("list marker candidate in %s: %w", dir, probeErr)
+					}
+					if !found {
+						break
+					}
+					checkedLength = 2 * i
+				}
 				blockKey := candidate + "/"
 				if strings.HasPrefix(candidate, prefix) && (blockKey > marker || strings.HasPrefix(marker, blockKey)) && !util.FullPath(candidate).HasDotSegment() {
 					resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: candidate, SkipRemoteFetch: true})
@@ -1441,7 +1472,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 						return "", fmt.Errorf("lookup marker candidate %s/%s: %w", dir, candidate, lookupErr)
 					}
 					entry := resp.Entry
-					if cursor.descends(entry) {
+					if cursor.descends(entry) && !isVersionFile(entry) {
 						matchedPrefixDir := cursor.prefixEndsOnDelimiter && entry.Name == prefix
 						queueDir(pendingDir{e: entry, matchedPrefixDir: matchedPrefixDir})
 					}
@@ -1528,6 +1559,10 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 				} else if entry.Name <= marker {
 					continue
 				}
+			}
+			// Before the quota check, as IsTruncated would tell of it too.
+			if isVersionFile(entry) {
+				continue
 			}
 
 			// The .versions sibling of the key just emitted still decides that key's

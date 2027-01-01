@@ -9,6 +9,8 @@ import (
 	_ "github.com/seaweedfs/seaweedfs/weed/credential/memory" // register memory store
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func newAdminServerWithMemoryStore(t *testing.T) *AdminServer {
@@ -156,5 +158,20 @@ func TestDeletePolicySucceedsWhenNotAttached(t *testing.T) {
 		t.Fatalf("GetPolicy after delete: %v", err)
 	} else if p != nil {
 		t.Fatalf("policy should be gone after deletion, got %v", p)
+	}
+}
+
+// roleHoldsPolicyStore answers as a filer where a role has the policy.
+type roleHoldsPolicyStore struct{ credential.CredentialStore }
+
+func (roleHoldsPolicyStore) DeletePolicy(context.Context, string) error {
+	return status.Error(codes.FailedPrecondition, "policy policy_r is attached to role app")
+}
+
+func TestDeletePolicyRejectsWhenAttachedToRole(t *testing.T) {
+	server := newAdminServerWithMemoryStore(t)
+	server.credentialManager.Store = roleHoldsPolicyStore{server.credentialManager.Store}
+	if err := server.DeletePolicy("policy_r"); !errors.Is(err, ErrPolicyStillAttached) {
+		t.Fatalf("expected ErrPolicyStillAttached, got %v", err)
 	}
 }

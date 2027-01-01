@@ -33,9 +33,7 @@ const (
 	TusConcatFinalPrefix    = "final;"
 )
 
-// ErrWormEnforced marks a TUS completion rejected because the target entry is
-// WORM-protected. It shares the message the normal write path uses so it maps to
-// the same client-facing status.
+// ErrWormEnforced marks a write refused because its target is write-once.
 var ErrWormEnforced = errors.New(constants.ErrMsgOperationNotPermitted)
 
 // TusSession represents an in-progress TUS upload session
@@ -495,6 +493,34 @@ func (fs *FilerServer) deleteTusSession(ctx context.Context, uploadID string) er
 	return nil
 }
 
+// isTusFileMade reports whether an upload that has all its data already made its
+// file, which may have been replaced since. Making it again would bring back
+// chunks that were freed with it.
+func (fs *FilerServer) isTusFileMade(ctx context.Context, session *TusSession) (bool, error) {
+	entry, err := fs.findEntryAtOwner(ctx, util.FullPath(session.TargetPath))
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	lastUploadAt := session.CreatedAt.UnixNano()
+	uploaded := make(map[string]bool, len(session.Chunks))
+	for _, chunk := range session.Chunks {
+		lastUploadAt = max(lastUploadAt, chunk.UploadAt)
+		uploaded[chunk.FileId] = true
+	}
+	for _, chunk := range entry.GetChunks() {
+		if uploaded[chunk.GetFileIdString()] {
+			return true, nil
+		}
+	}
+	if entry.Attr.Mtime.UnixNano() <= lastUploadAt {
+		return false, nil
+	}
+	return fs.isTusSessionConsumed(ctx, session.ID)
+}
+
 // completeTusUpload assembles all chunks and creates the final file
 func (fs *FilerServer) completeTusUpload(ctx context.Context, session *TusSession) error {
 	if session.Offset != session.Size {
@@ -585,10 +611,8 @@ func (fs *FilerServer) completeTusUpload(ctx context.Context, session *TusSessio
 	if err != nil {
 		return err
 	}
-	if wormEnforced, err := fs.wormEnforcedForEntry(ctx, string(targetPath)); err != nil {
-		return fmt.Errorf("check worm: %w", err)
-	} else if wormEnforced {
-		return ErrWormEnforced
+	if err := fs.checkNotWriteOnce(ctx, targetPath, false); err != nil {
+		return err
 	}
 
 	// Claim the chunks for the entry before creating it: once the marker is

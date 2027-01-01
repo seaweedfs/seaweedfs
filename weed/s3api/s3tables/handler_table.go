@@ -225,9 +225,9 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 		WarehouseLocation: warehouseLocation,
 	}
 
-	metadataBytes, err := json.Marshal(metadata)
+	metadataBytes, err := marshalRecord(metadata, nil)
 	if err != nil {
-		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to marshal table metadata")
+		h.writeRecordError(w, err, "failed to marshal table metadata")
 		return fmt.Errorf("failed to marshal metadata: %w", err)
 	}
 
@@ -414,9 +414,9 @@ func (h *S3TablesHandler) handleRegisterTable(w http.ResponseWriter, r *http.Req
 		Metadata:         req.Metadata,
 	}
 
-	metadataBytes, err := json.Marshal(metadata)
+	metadataBytes, err := marshalRecord(metadata, nil)
 	if err != nil {
-		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to marshal table metadata")
+		h.writeRecordError(w, err, "failed to marshal table metadata")
 		return fmt.Errorf("failed to marshal metadata: %w", err)
 	}
 
@@ -820,7 +820,7 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 
 			bucketARN := h.generateTableBucketARN(bucketMeta.OwnerAccountID, bucketName)
 			identityActions := getIdentityActions(r)
-			if !CheckPermissionWithContext("ListTables", accountID, bucketMeta.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
+			policyCtx := PolicyContext{
 				TrustedIssuers:   h.trustedIssuers(r),
 				Subject:          callerSubject(r),
 				CallerArns:       callerArns(r),
@@ -833,11 +833,24 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 				IdentityPolicy:   h.identityPolicyFor(r),
 				isOwner:          h.ownerCheck(r, bucketMeta.OwnerIdentity),
 				DefaultAllow:     h.defaultAllowFor(r),
-			}) {
+			}
+			if !CheckPermissionWithContext("ListTables", accountID, bucketMeta.OwnerAccountID, bucketPolicy, bucketARN, &policyCtx) {
 				return ErrAccessDenied
 			}
+			// That check was for no namespace; each one is decided as if it was named.
+			mayList := func(namespace *filer_pb.Entry) bool {
+				var nsMeta namespaceMetadata
+				if data, err := extendedAttr(namespace, ExtendedKeyMetadata); err != nil || json.Unmarshal(data, &nsMeta) != nil {
+					return false
+				}
+				nsCtx := policyCtx
+				nsCtx.Namespace = namespace.Name
+				return CheckTableOrBucketPermission("ListTables", accountID,
+					nsMeta.OwnerAccountID, policyFromEntry(namespace), bucketARN,
+					bucketMeta.OwnerAccountID, bucketPolicy, bucketARN, &nsCtx)
+			}
 
-			tables, paginationToken, err = h.listTablesInAllNamespaces(r, client, bucketName, req.Prefix, req.ContinuationToken, maxTables)
+			tables, paginationToken, err = h.listTablesInAllNamespaces(r, client, bucketName, req.Prefix, req.ContinuationToken, maxTables, mayList)
 			if err != nil {
 				return fmt.Errorf("list tables in all namespaces: %w", err)
 			}
@@ -977,7 +990,8 @@ func (h *S3TablesHandler) listTablesWithClient(r *http.Request, client filer_pb.
 	return tables, lastFileName, nil
 }
 
-func (h *S3TablesHandler) listTablesInAllNamespaces(r *http.Request, client filer_pb.SeaweedFilerClient, bucketName, prefix, continuationToken string, maxTables int) ([]TableSummary, string, error) {
+// listTablesInAllNamespaces lists the tables of the namespaces that mayList accepts.
+func (h *S3TablesHandler) listTablesInAllNamespaces(r *http.Request, client filer_pb.SeaweedFilerClient, bucketName, prefix, continuationToken string, maxTables int, mayList func(namespace *filer_pb.Entry) bool) ([]TableSummary, string, error) {
 	bucketPath := GetTableBucketPath(bucketName)
 	ctx := r.Context()
 
@@ -1026,7 +1040,7 @@ func (h *S3TablesHandler) listTablesInAllNamespaces(r *http.Request, client file
 			hasMore = true
 			lastNamespace = entry.Entry.Name
 
-			if !entry.Entry.IsDirectory || strings.HasPrefix(entry.Entry.Name, ".") {
+			if !entry.Entry.IsDirectory || strings.HasPrefix(entry.Entry.Name, ".") || !mayList(entry.Entry) {
 				continue
 			}
 
@@ -2017,9 +2031,9 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 	metadata.Namespace = destNamespace
 	metadata.ModifiedAt = time.Now()
 
-	metadataBytes, err := json.Marshal(&metadata)
+	metadataBytes, err := marshalRecord(&metadata, srcExtended[ExtendedKeyMetadata])
 	if err != nil {
-		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to marshal "+kind.noun+" metadata")
+		h.writeRecordError(w, err, "failed to marshal "+kind.noun+" metadata")
 		return fmt.Errorf("failed to marshal metadata: %w", err)
 	}
 
@@ -2137,14 +2151,30 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		if err != nil {
 			return backOutDest(err)
 		}
+		if err := h.checkRootUncontested(r.Context(), client, bucketName, metadata.root(bucketName, destPath), metadata.CreatedAt, srcPath, destPath); err != nil {
+			return backOutDest(err)
+		}
 		// Soft-delete the source catalog identity in place: drop its catalog xattrs
 		// so the name stops resolving while the metadata/ and data/ children stay put
 		// (manifests embed absolute paths, so the data must not move). The rename's
 		// claim stays on the cleared record until the commit lands: a namespace
 		// delete scanning it in between must still refuse, or it removes the
-		// directory the destination keeps pointing at.
+		// directory the destination keeps pointing at. So does the record's hold
+		// on its files: a rename that fails from here on puts the source back,
+		// behind a scan that may have passed it already.
 		step = &markRemovalWrites{SeaweedFilerClient: client}
-		err = markSourceGone(h.removeExtendedAttributesIf(r.Context(), step, srcPath, claimed, renamedTableAttributes...))
+		err = markSourceGone(h.mutateEntryExtended(r.Context(), step, srcPath, func(extended map[string][]byte) error {
+			for key, want := range claimed {
+				if !bytes.Equal(extended[key], want) {
+					return fmt.Errorf("%w: %s changed on %s", ErrConcurrentUpdate, key, srcPath)
+				}
+			}
+			for _, key := range renamedTableAttributes {
+				delete(extended, key)
+			}
+			extended[ExtendedKeyMoving] = metadataBytes
+			return nil
+		}))
 		if err != nil && !step.uncertain {
 			return backOutDest(err)
 		}
@@ -2181,15 +2211,16 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 				// A create that reused the name since the clear owns it now:
 				// restoring over its attributes would clobber a live table.
 				for _, key := range renamedTableAttributes {
-					if _, ok := extended[key]; ok {
+					if data, ok := extended[key]; ok && !(key == ExtendedKeyMoving && bytes.Equal(data, metadataBytes)) {
 						return fmt.Errorf("%w: %s recreated on %s", ErrConcurrentUpdate, key, srcPath)
 					}
 				}
 				for key, data := range srcExtended {
-					if key != ExtendedKeyDeleting && key != ExtendedKeyMoving {
+					if key != ExtendedKeyDeleting {
 						extended[key] = data
 					}
 				}
+				delete(extended, ExtendedKeyMoving)
 				delete(extended, ExtendedKeyDeleting)
 				return nil
 			}); rErr != nil {
@@ -2212,7 +2243,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		var relErr error
 		for attempt := 0; attempt < extendedAttributeUpdateAttempts; attempt++ {
 			if relErr = h.removeExtendedAttributesIf(commitCtx, client, srcPath,
-				map[string][]byte{ExtendedKeyDeleting: []byte("rename")}, ExtendedKeyDeleting); relErr == nil {
+				map[string][]byte{ExtendedKeyDeleting: []byte("rename")}, ExtendedKeyDeleting, ExtendedKeyMoving); relErr == nil {
 				break
 			}
 			if errors.Is(relErr, filer_pb.ErrNotFound) || errors.Is(relErr, ErrConcurrentUpdate) {
@@ -2505,9 +2536,9 @@ func (h *S3TablesHandler) updateTable(w http.ResponseWriter, r *http.Request, fi
 	metadata.ModifiedAt = time.Now()
 	metadata.VersionToken = generateVersionToken()
 
-	metadataBytes, err := json.Marshal(metadata)
+	metadataBytes, err := marshalRecord(&metadata, target.storedMetadata)
 	if err != nil {
-		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to marshal metadata")
+		h.writeRecordError(w, err, "failed to marshal metadata")
 		return err
 	}
 
