@@ -14,6 +14,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // newLocalEcVolume builds an EC volume holding one needle spread over several shards,
@@ -173,5 +175,39 @@ func assertOnlyBrokenShard(t *testing.T, mode string, brokenShards []*volume_ser
 	t.Helper()
 	if len(brokenShards) != 1 || brokenShards[0].GetShardId() != uint32(shardId) {
 		t.Fatalf("%s reported broken shards %v, want only shard %d", mode, brokenShards, shardId)
+	}
+}
+
+// A delete is recorded at the holder of the first shard of a needle only, which
+// then answers reads of it without any bytes. The ones of the other shards are
+// not to be taken for the needle's, whose checksum they do not match.
+func TestScrubEcVolumePassesOverANeedleDeletedElsewhere(t *testing.T) {
+	store := newTestStore(t, 1)
+	store.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	const vid = needle.VolumeId(7)
+	_, ecVolume, _ := mountEcShardRange(t, store, vid, 0, 1)
+	seedShardLocations(ecVolume, startEcShardPeer(t, &deletingEcShardPeer{}))
+
+	for _, mode := range walkScrubModes {
+		if _, brokenShards, errs := store.ScrubEcVolume(vid, mode, false); len(brokenShards) > 0 || len(errs) > 0 {
+			t.Errorf("%s: broken shards %v, errors %v, want none", mode, brokenShards, errs)
+		}
+	}
+}
+
+// A map learned before ec.balance moved a shard names a server without it.
+func TestScrubEcVolumeFindsShardsThatMoved(t *testing.T) {
+	master, masterAddr := startCountingMaster(t)
+	store := newTestStore(t, 1)
+	store.MasterFn = func() pb.ServerAddress { return masterAddr }
+	store.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	const vid = needle.VolumeId(7)
+	baseFileName, ecVolume, _ := mountEcShardRange(t, store, vid, 1, erasure_coding.TotalShardsCount)
+	seedShardLocations(ecVolume, startEcShardPeer(t, volume_server_pb.UnimplementedVolumeServerServer{}))
+	rewindShardLocationsRefresh(ecVolume, time.Minute)
+	master.holder.Store(peerLocation(t, startEcShardPeer(t, &oneBadShardPeer{baseFileName: baseFileName, badShard: 13})))
+
+	if _, brokenShards, errs := store.ScrubEcVolume(vid, volume_server_pb.VolumeScrubMode_FULL, false); len(brokenShards) > 0 || len(errs) > 0 {
+		t.Errorf("broken shards %v, errors %v, want none", brokenShards, errs)
 	}
 }
