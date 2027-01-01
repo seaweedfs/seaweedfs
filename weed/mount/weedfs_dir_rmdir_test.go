@@ -35,6 +35,7 @@ func TestRmdirRefusedByTheFiler(t *testing.T) {
 	}{
 		{"store write failed", fuse.EIO},
 		{filer.MsgFailDelNonEmptyFolder + " /d/sub", fuse.Status(syscall.ENOTEMPTY)},
+		{constants.ErrMsgOperationNotPermitted, fuse.EPERM},
 	} {
 		t.Run(tc.refusal, func(t *testing.T) {
 			wfs, _ := newCreateTestWFS(t)
