@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
@@ -54,6 +55,27 @@ func TestS3BucketQuotaRefusesAnUnknownOp(t *testing.T) {
 			}
 			if len(filer.updates) != 1 || filer.updates[0].Quota != tt.quota {
 				t.Fatalf("updates %v, want one with quota %d", filer.updates, tt.quota)
+			}
+		})
+	}
+}
+
+// Without a quota, enforcing them leaves the bucket as it is, so nothing else would unlock it.
+func TestS3BucketQuotaOfZeroUnlocksTheBucket(t *testing.T) {
+	for args, unlocked := range map[string]bool{"-op=set -sizeMB=0": true, "-op=remove": true, "-op=set -sizeMB=1": false} {
+		t.Run(args, func(t *testing.T) {
+			fake := &bucketQuotaTestFiler{fsDuTestFilerServer: newFsDuTestFilerServer()}
+			fake.addDir("/buckets/b")
+			fake.addDir(filer.DirectoryEtcSeaweedFS)
+			fake.addEntry(filer.DirectoryEtcSeaweedFS, &filer_pb.Entry{Name: filer.FilerConfName, Attributes: &filer_pb.FuseAttributes{},
+				Content: []byte(`{"locations": [{"locationPrefix": "/buckets/b/", "readOnly": true}]}`)})
+
+			var out strings.Builder
+			if err := (&commandS3BucketQuota{}).Do(append([]string{"-name=b"}, strings.Fields(args)...), newFsDuTestCommandEnv(t, fake), &out); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(out.String(), "cleared read-only for bucket b"); got != unlocked {
+				t.Errorf("unlocked %v, want %v, updates %v", got, unlocked, fake.updates)
 			}
 		})
 	}

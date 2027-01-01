@@ -27,8 +27,8 @@ func (c *commandS3BucketQuota) Help() string {
 	Example:
 		s3.bucket.quota -name=<bucket_name> -op=set -sizeMB=1024
 
-	Removing or disabling the quota also clears the read-only flag that
-	s3.bucket.quota.enforce may have set on the bucket.
+	Removing or disabling the quota, or setting it to 0, also clears the
+	read-only flag that s3.bucket.quota.enforce may have set on the bucket.
 `
 }
 
@@ -78,7 +78,7 @@ func (c *commandS3BucketQuota) Do(args []string, commandEnv *CommandEnv, writer 
 			return nil
 		}
 
-		clearReadOnly := *operationName == "remove" || *operationName == "disable"
+		clearReadOnly := *operationName == "remove" || *operationName == "disable" || *operationName == "set" && *sizeMB <= 0
 		if err := filer_pb.MutateEntry(ctx, client, filerBucketsPath, *bucketName, func(bucketEntry *filer_pb.Entry) error {
 			switch *operationName {
 			case "set":
