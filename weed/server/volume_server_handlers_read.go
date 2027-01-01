@@ -270,7 +270,12 @@ func relayResponse(w http.ResponseWriter, response *http.Response) {
 	w.WriteHeader(response.StatusCode)
 	buf := mem.Allocate(128 * 1024)
 	defer mem.Free(buf)
-	io.CopyBuffer(w, response.Body, buf)
+	if _, err := io.CopyBuffer(w, response.Body, buf); err != nil && response.Request.Context().Err() == nil {
+		// Without a Content-Length, as of an answer decompressed on the way, the
+		// client would take what it got for all of it.
+		glog.V(0).Infof("relay the answer to %s: %v", redactedURL(response.Request), err)
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // notModified checks If-Modified-Since only when there is no If-None-Match
