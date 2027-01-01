@@ -84,7 +84,7 @@ func (b *trimBucket) LifecycleDelete(ctx context.Context, req *s3_lifecycle_pb.L
 // plan lists the bucket, and the returned func deletes by that plan.
 func (b *trimBucket) plan(t *testing.T, keep int64, minAge time.Duration, prefix string) (trimPlan, func() (trimResult, error)) {
 	t.Helper()
-	trim := &bucketTrim{filerClient: b, bucketsPath: "/buckets", bucket: "b", prefix: prefix, keep: keep, tooNew: trimNow.Add(-minAge).Unix() / 60}
+	trim := &bucketTrim{filerClient: b, bucketsPath: "/buckets", bucket: "b", prefix: prefix, counted: prefix, keep: keep, tooNew: trimNow.Add(-minAge).Unix() / 60}
 	plan, err := trim.plan(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +170,7 @@ func TestBucketTrimKeepsNewObjectsAndOtherPrefixes(t *testing.T) {
 
 	plan, _, err := b.trim(t, 20, 24*time.Hour, "tmp/")
 	b.expect(t, err, "keep/oldest", "tmp/new", "tmp2")
-	if plan.total != 50 || plan.oldEnough != 10 {
+	if plan.total != 50 || plan.mayGo != 10 {
 		t.Fatalf("unexpected plan %+v", plan)
 	}
 }
@@ -182,6 +182,20 @@ func TestBucketTrimAgeGoesByWholeMinutes(t *testing.T) {
 	b.put("older", 10, 24*time.Hour+time.Second)
 	_, _, err := b.trim(t, 1, 24*time.Hour, "")
 	b.expect(t, err, "in-that-minute", "just-as-old")
+}
+
+func TestBucketTrimGoesByWhenAnObjectCame(t *testing.T) {
+	b := newTrimBucket()
+	b.put("old", 10, 50*time.Hour)
+	b.put("copied-with-its-time", 10, 9000*time.Hour)
+	b.dirs["/buckets/b"]["copied-with-its-time"].Attributes.Crtime = trimNow.Add(-time.Hour).Unix()
+	b.put("written-again", 10, 2*time.Hour)
+	b.dirs["/buckets/b"]["written-again"].Attributes.Crtime = trimNow.Add(-9000 * time.Hour).Unix()
+	_, result, err := b.trim(t, 20, 0, "")
+	b.expect(t, err, "copied-with-its-time", "written-again")
+	if !result.until.Equal(trimNow.Add(-50 * time.Hour)) {
+		t.Fatalf("unexpected result %+v", result)
+	}
 }
 
 func TestBucketTrimLeavesWhatWasWrittenAgain(t *testing.T) {
@@ -376,9 +390,17 @@ func TestCheckTrimmable(t *testing.T) {
 
 func TestBucketTrimRefusesBadOptions(t *testing.T) {
 	for _, args := range []string{"-keepNewestMB=1", "-name=b", "-name=b -keepNewestMB=-1", "-name=b -keepNewestMB=9223372036854775807", "-name=b -keepNewestMB=1 -minAge=-1h",
-		"-name=b -keepNewestMB=1 MiB -prefix=tmp/", "-name=b/tmp -keepNewestMB=1"} {
+		"-name=b -keepNewestMB=1 MiB -prefix=tmp/", "-name=b/tmp -keepNewestMB=1",
+		"-name=b -keepNewestMB=1 -quotaPercent=80", "-name=b -quotaPercent=-1", "-name=b -quotaPercent=100.5", "-name=b -quotaPercent=NaN"} {
 		if err := (&commandS3BucketTrim{}).Do(strings.Fields(args), nil, &bytes.Buffer{}); err == nil {
 			t.Errorf("%q accepted", args)
 		}
+	}
+}
+
+func TestBucketTrimKeepsNoMoreThanItIsTold(t *testing.T) {
+	options, err := ParseBucketTrimOptions(strings.Fields("-name=b -quotaPercent=80"), &bytes.Buffer{})
+	if want := (BucketTrimOptions{Bucket: "b", QuotaPercent: 80}); err != nil || options.Bucket != want.Bucket || options.QuotaPercent != want.QuotaPercent || options.MinAge != 0 || options.Apply {
+		t.Fatalf("got %+v, %v", options, err)
 	}
 }

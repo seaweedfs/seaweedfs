@@ -237,13 +237,14 @@ func walkBucketTree(ctx context.Context, client filer_pb.SeaweedFilerClient, dir
 			return nil
 		}
 		entry := &bootstrap.Entry{
-			Path:     key,
-			ModTime:  time.Unix(e.Attributes.Mtime, int64(e.Attributes.MtimeNs)),
-			Size:     int64(e.Attributes.FileSize),
-			IsLatest: true, // Non-versioned default.
-			Tags:     extractTags(e.Extended),
-			Identity: router.BuildIdentityFromEntry(e),
-			Resume:   entryPos,
+			Path:       key,
+			ModTime:    time.Unix(e.Attributes.Mtime, int64(e.Attributes.MtimeNs)),
+			CreateTime: time.Unix(e.Attributes.Crtime, int64(e.Attributes.CrtimeNs)),
+			Size:       int64(e.Attributes.FileSize),
+			IsLatest:   true, // Non-versioned default.
+			Tags:       extractTags(e.Extended),
+			Identity:   router.BuildIdentityFromEntry(e),
+			Resume:     entryPos,
 		}
 		return cb(entry)
 	})

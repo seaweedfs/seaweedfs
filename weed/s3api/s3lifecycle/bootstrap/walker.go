@@ -31,6 +31,7 @@ type Entry struct {
 	Path           string
 	DestKey        string
 	ModTime        time.Time
+	CreateTime     time.Time // set for plain objects only
 	Size           int64
 	IsDirectory    bool
 	IsLatest       bool

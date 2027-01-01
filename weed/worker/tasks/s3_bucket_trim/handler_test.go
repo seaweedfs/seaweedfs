@@ -31,6 +31,12 @@ type testCluster struct {
 	dirs    map[string]map[string]*filer_pb.Entry
 	stuck   string
 	refused string
+	group   string // filer group
+	coded   bool   // the volumes are erasure coded
+	// volumesHold tells what the volumes hold of so many bytes of objects
+	volumesHold func(objects uint64) uint64
+	lists       int
+	onList      func()
 }
 
 type testMaster struct {
@@ -54,7 +60,7 @@ func startCluster(t *testing.T, buckets ...string) *testCluster {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &testCluster{address: lis.Addr().String(), dirs: map[string]map[string]*filer_pb.Entry{}}
+	c := &testCluster{address: lis.Addr().String(), group: "group", dirs: map[string]map[string]*filer_pb.Entry{}}
 	for _, bucket := range buckets {
 		c.add("/buckets/"+bucket, &filer_pb.Entry{IsDirectory: true})
 	}
@@ -111,8 +117,49 @@ func (m testMaster) KeepConnected(stream master_pb.Seaweed_KeepConnectedServer) 
 
 func (m testMaster) ListClusterNodes(_ context.Context, req *master_pb.ListClusterNodesRequest) (*master_pb.ListClusterNodesResponse, error) {
 	resp := &master_pb.ListClusterNodesResponse{}
-	if req.ClientType == cluster.S3Type && req.FilerGroup == "group" {
+	if req.ClientType == cluster.S3Type && req.FilerGroup == m.group {
 		resp.ClusterNodes = append(resp.ClusterNodes, &master_pb.ListClusterNodesResponse_ClusterNode{Address: m.address})
+	}
+	return resp, nil
+}
+
+func (m testMaster) collection(bucket string) string {
+	if m.group == "" {
+		return bucket
+	}
+	return m.group + "_" + bucket
+}
+
+func (m testMaster) CollectionList(_ context.Context, req *master_pb.CollectionListRequest) (*master_pb.CollectionListResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	resp := &master_pb.CollectionListResponse{Collections: []*master_pb.Collection{{Name: "other_main"}}}
+	for name := range m.dirs["/buckets"] {
+		if req.IncludeNormalVolumes || m.coded {
+			resp.Collections = append(resp.Collections, &master_pb.Collection{Name: m.collection(name)})
+		}
+	}
+	return resp, nil
+}
+
+func (m testMaster) CollectionStatistics(ctx context.Context, _ *master_pb.CollectionStatisticsRequest) (*master_pb.CollectionStatisticsResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	const notVacuumed = 7 << 20
+	resp := &master_pb.CollectionStatisticsResponse{Collections: []*master_pb.CollectionStatistics{{Collection: "other_main", Size: 1 << 40}}}
+	for name := range m.dirs["/buckets"] {
+		var objects uint64
+		for dir, entries := range m.dirs {
+			if strings.HasPrefix(dir+"/", "/buckets/"+name+"/") {
+				for _, entry := range entries {
+					objects += entry.Attributes.FileSize
+				}
+			}
+		}
+		if m.volumesHold != nil {
+			objects = m.volumesHold(objects)
+		}
+		resp.Collections = append(resp.Collections, &master_pb.CollectionStatistics{Collection: m.collection(name), Size: objects + notVacuumed, DeletedByteCount: notVacuumed})
 	}
 	return resp, nil
 }
@@ -121,7 +168,7 @@ func (f testFiler) GetFilerConfiguration(ctx context.Context, _ *filer_pb.GetFil
 	if f.stuck == "configuration" {
 		<-ctx.Done()
 	}
-	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets", FilerGroup: "group"}, nil
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets", FilerGroup: f.group}, nil
 }
 
 func (f testFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -140,6 +187,10 @@ func (f testFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.Looku
 func (f testFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lists++
+	if f.onList != nil {
+		f.onList()
+	}
 	for _, name := range slices.Sorted(maps.Keys(f.dirs[req.Directory])) {
 		if name <= req.StartFromFileName {
 			continue
@@ -234,9 +285,10 @@ func TestDetectProposesAJobPerBucket(t *testing.T) {
 		"",
 		`-name=main -prefix="my dir/" -keepNewestMB=10 -minAge=0s`,
 		"-name=cache -keepNewestMB=1 -apply",
+		"-name=cache -prefix=tmp/ -quotaPercent=82.5 -apply",
 	)
 	want := []struct{ bucket, key, summary string }{
-		{"cache", "s3_bucket_trim:cache", "Keep the newest objects of cache/: 1.00 MiB"},
+		{"cache", "s3_bucket_trim:cache", "Keep the newest objects of cache/tmp/: what fits 82.5% of the bucket quota, cache/: 1.00 MiB"},
 		{"main", "s3_bucket_trim:main", "Keep the newest objects of main/my dir/: 10.00 MiB (simulation), main/: 1.00 GiB"},
 	}
 	if len(r.proposals) != len(want) || len(r.activities) != 0 || !r.detected.Success || r.detected.TotalProposals != 2 || r.detected.ErrorMessage != "" {
@@ -258,6 +310,9 @@ func TestDetectReportsTheLinesItCannotRun(t *testing.T) {
 		"-name=twice -keepNewestMB=100 -apply",
 		"-name=twice -keepNewestMB=200 -apply",
 		"-name=twice -prefix=tmp/ -keepNewestMB=100 -apply",
+		"-name=full -prefix=a/ -quotaPercent=80 -apply",
+		"-name=full -prefix=b/ -quotaPercent=90 -apply",
+		"-name=full -keepNewestMB=100 -apply",
 	)
 	var summaries []string
 	for _, p := range r.proposals {
@@ -272,12 +327,15 @@ func TestDetectReportsTheLinesItCannotRun(t *testing.T) {
 		`config: -name=main -keepNewestMB=10 -apply -prefix=\: it ends inside quotes, or with a backslash`,
 		"config: -name=twice -keepNewestMB=100 -apply: there is more than one line for twice/",
 		"config: -name=twice -keepNewestMB=200 -apply: there is more than one line for twice/",
+		"config: -name=full -prefix=a/ -quotaPercent=80 -apply: there is more than one line with -quotaPercent for full",
+		"config: -name=full -prefix=b/ -quotaPercent=90 -apply: there is more than one line with -quotaPercent for full",
+		"config: bucket full is not trimmed until the lines above are right",
 		"config: bucket twice is not trimmed until the lines above are right",
 	}
 	if !slices.Equal(r.activities, want) {
 		t.Errorf("activities %q, want %q", r.activities, want)
 	}
-	if d := r.detected; !d.Success || d.TotalProposals != 1 || strings.Count(d.ErrorMessage, "; ") != 5 {
+	if d := r.detected; !d.Success || d.TotalProposals != 1 || strings.Count(d.ErrorMessage, "; ") != 8 {
 		t.Errorf("detection %v", d)
 	}
 }
@@ -313,7 +371,7 @@ func TestExecuteKeepsTheNewest(t *testing.T) {
 	r := execute(t.Context(), t, c, "cache", "-name=main -keepNewestMB=1", line)
 	c.expect(t, "/buckets/cache/tmp", "a", "b", "c")
 	if got := r.completed; !got.Success || got.JobId != "1" || got.JobType != jobType ||
-		!strings.HasPrefix(got.Result.Summary, "cache/tmp/ has 3 objects of 30.00 MiB, 20.00 MiB may stay; would delete 1 objects of 10.00 MiB, last modified until ") {
+		!strings.HasPrefix(got.Result.Summary, "cache/tmp/ has 3 objects of 30.00 MiB, 20.00 MiB may stay; would delete 1 objects of 10.00 MiB, written until ") {
 		t.Errorf("without -apply: completed %v", got)
 	}
 	if len(r.progress) == 0 || r.progress[0] != "cache/tmp/: listing" {
@@ -331,6 +389,12 @@ func TestExecuteKeepsTheNewest(t *testing.T) {
 		t.Errorf("again: completed %v", r.completed)
 	}
 	c.expect(t, "/buckets/cache/tmp", "b", "c")
+
+	line = "-name=cache -prefix=tmp/ -keepNewestMB=5 -minAge=30h -apply"
+	if r = execute(t.Context(), t, c, "cache", line); !r.completed.Success || !strings.Contains(r.completed.Result.Summary, "; only 10.00 MiB are older than 30h0m0s; deleted 1 objects of 10.00 MiB, ") {
+		t.Errorf("with -minAge: completed %v", r.completed)
+	}
+	c.expect(t, "/buckets/cache/tmp", "c")
 }
 
 func TestExecuteTrimsADirectoryBeforeItsBucket(t *testing.T) {
@@ -441,5 +505,61 @@ func TestExecuteEndsWithItsContext(t *testing.T) {
 			t.Errorf("%s: a filer that does not answer holds the job", stuck)
 		}
 		cancel()
+	}
+}
+
+func TestExecuteKeepsAPercentageOfTheQuota(t *testing.T) {
+	const line, all = "-name=main -prefix=tmp/ -quotaPercent=80 -apply", "a b c d e f"
+	dryRun := strings.TrimSuffix(line, " -apply")
+	hold := func(mib uint64) func(uint64) uint64 { return func(uint64) uint64 { return mib << 20 } }
+	for _, tc := range []struct {
+		name    string
+		other   uint64 // MiB outside tmp/, the oldest
+		with    func(c *testCluster)
+		lines   []string
+		left    string // below tmp/, which has six objects of 5 MiB
+		summary string
+		failure string
+	}{
+		{"not too much", 50, nil, []string{line}, all, "bucket main takes 80.00 MiB of its quota of 100.00 MiB, 80.00 MiB may stay", ""},
+		{"too much", 60, nil, []string{line}, "c d e f", "main/ has 7 objects of 90.00 MiB, 80.00 MiB may stay; deleted 2 objects of 10.00 MiB", ""},
+		{"no filer group", 60, func(c *testCluster) { c.group = "" }, []string{line}, "c d e f", "deleted 2 objects of 10.00 MiB", ""},
+		{"compressed", 60, func(c *testCluster) { c.volumesHold = func(objects uint64) uint64 { return objects - 5<<20 } }, []string{line}, "b c d e f", "deleted 1 objects of 5.00 MiB", ""},
+		{"deleted objects still count", 60, func(c *testCluster) { c.volumesHold = hold(99) }, []string{line}, "c d e f", "deleted 2 objects of 10.00 MiB", ""},
+		{"only deleted objects are too much", 50, func(c *testCluster) { c.volumesHold = hold(99) }, []string{line}, all, "80.00 MiB may stay; the volumes hold 19.00 MiB more, such as deleted objects that still count and unfinished uploads", ""},
+		{"less is used after the listing", 60, func(c *testCluster) { c.onList = func() { c.volumesHold = hold(80) } }, []string{line}, all, "main/ has 7 objects of 90.00 MiB, 90.00 MiB may stay", ""},
+		{"more quota after the listing", 60, func(c *testCluster) { c.onList = func() { c.dirs["/buckets"]["main"].Quota = 200 << 20 } }, []string{line}, all, "main/ has 7 objects of 90.00 MiB, 90.00 MiB may stay", ""},
+		{"too new", 60, nil, []string{line + " -minAge=72h"}, "b c d e f", "only 5.00 MiB are below tmp/ and older than 72h0m0s; deleted 1 objects of 5.00 MiB", "main/tmp/: the bucket stays over"},
+		{"too much elsewhere", 85, nil, []string{line}, "", "only 30.00 MiB are below tmp/ and older than 1m0s; deleted 6 objects of 30.00 MiB", "main/tmp/: the bucket stays over"},
+		{"then the whole bucket", 85, nil, []string{line, "-name=main -keepNewestMB=82 -apply"}, "", "; main/ has 1 objects of 85.00 MiB, 82.00 MiB may stay; deleted 1 objects of 85.00 MiB", "main/tmp/: the bucket stays over"},
+		{"not after a failed delete", 60, func(c *testCluster) { c.refused = "tmp/a" }, []string{line, "-name=main -keepNewestMB=82 -apply"}, "a c d e f", "; main/ skipped, since a trim below it failed", "main/tmp/: 1 objects could not be deleted"},
+		{"dry run", 60, nil, []string{dryRun}, all, "would delete 2 objects of 10.00 MiB", ""},
+		{"dry run with too much elsewhere", 85, nil, []string{dryRun}, all, "would delete 6 objects of 30.00 MiB", ""},
+		{"no quota", 60, func(c *testCluster) { c.dirs["/buckets"]["main"].Quota = 0 }, []string{line}, all, "", "bucket main has no quota"},
+		{"disabled quota", 60, func(c *testCluster) { c.dirs["/buckets"]["main"].Quota = -100 << 20 }, []string{line}, all, "", "bucket main has no quota"},
+		{"erasure coded", 60, func(c *testCluster) { c.coded = true }, []string{line}, all, "", "bucket main has erasure coded volumes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := startCluster(t)
+			c.add("/buckets/main", &filer_pb.Entry{IsDirectory: true, Quota: 100 << 20})
+			c.put("/buckets/main/other", tc.other, 999*time.Hour)
+			c.add("/buckets/main/tmp", &filer_pb.Entry{IsDirectory: true})
+			for i, name := range strings.Fields(all) {
+				c.put("/buckets/main/tmp/"+name, 5, time.Duration(80-10*i)*time.Hour)
+			}
+			if tc.with != nil {
+				tc.with(c)
+			}
+			got := execute(t.Context(), t, c, "main", tc.lines...).completed
+			c.expect(t, "/buckets/main/tmp", strings.Fields(tc.left)...)
+			if got.Success != (tc.failure == "") || !strings.Contains(got.Result.Summary, tc.summary) || !strings.Contains(got.ErrorMessage, tc.failure) {
+				t.Errorf("completed %v", got)
+			}
+			if c.lists == 0 != (tc.name == "not too much" || tc.summary == "") {
+				t.Errorf("%d listings", c.lists)
+			}
+			execute(t.Context(), t, c, "main", tc.lines...)
+			c.expect(t, "/buckets/main/tmp", strings.Fields(tc.left)...) // not again
+		})
 	}
 }
