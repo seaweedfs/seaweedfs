@@ -14,22 +14,41 @@ import (
 )
 
 // fullSaveStore saves the groups of a configuration, as filer_etc does and the memory store does
-// not. It keeps which inline policies each new group had at the time it was stored.
+// not. It keeps which inline policies each group had when it was last saved.
 type fullSaveStore struct {
 	*memory.MemoryStore
 	policyErr error
-	created   map[string][]string
+	loadErr   error
+	legacy    []*iam_pb.Group // groups of the legacy file, which only a full load returns
+	afterLoad func()
+	saved     map[string][]string
+}
+
+func (s *fullSaveStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiConfiguration, error) {
+	if s.loadErr != nil {
+		return nil, s.loadErr
+	}
+	config, err := s.MemoryStore.LoadConfiguration(ctx)
+	if err != nil {
+		return nil, err
+	}
+	config.Groups = append(config.Groups, s.legacy...)
+	if s.afterLoad != nil {
+		s.afterLoad()
+	}
+	return config, nil
 }
 
 func (s *fullSaveStore) SaveConfiguration(ctx context.Context, config *iam_pb.S3ApiConfiguration) error {
 	kept := map[string]bool{}
 	for _, g := range config.Groups {
 		kept[g.Name] = true
-		err := s.CreateGroup(ctx, g)
+		err := s.UpdateGroup(ctx, g)
+		if errors.Is(err, credential.ErrGroupNotFound) {
+			err = s.CreateGroup(ctx, g)
+		}
 		if err == nil {
-			s.created[g.Name], err = s.ListGroupInlinePolicies(ctx, g.Name)
-		} else if errors.Is(err, credential.ErrGroupAlreadyExists) {
-			err = s.UpdateGroup(ctx, g)
+			s.saved[g.Name], err = s.ListGroupInlinePolicies(ctx, g.Name)
 		}
 		if err != nil {
 			return err
@@ -56,50 +75,94 @@ func (s *fullSaveStore) DeleteGroupInlinePolicy(ctx context.Context, groupName, 
 	return s.MemoryStore.DeleteGroupInlinePolicy(ctx, groupName, policyName)
 }
 
-func TestIamGrpc_PutConfigurationNewGroupStartsWithoutInlinePolicies(t *testing.T) {
-	store := &fullSaveStore{MemoryStore: &memory.MemoryStore{}, created: map[string][]string{}}
+func (s *fullSaveStore) addPolicy(t *testing.T, groupName, policyName string) {
+	t.Helper()
+	require.NoError(t, s.PutGroupInlinePolicy(context.Background(), groupName, policyName, policy_engine.PolicyDocument{Version: "2012-10-17"}))
+}
+
+func (s *fullSaveStore) inline(t *testing.T, groupName string) []string {
+	t.Helper()
+	names, err := s.ListGroupInlinePolicies(context.Background(), groupName)
+	require.NoError(t, err)
+	return names
+}
+
+// newFullSaveTest returns a store, and a function that saves a configuration with the groups.
+func newFullSaveTest(t *testing.T) (*fullSaveStore, func(groups ...*iam_pb.Group) error) {
+	t.Helper()
+	store := &fullSaveStore{MemoryStore: &memory.MemoryStore{}, saved: map[string][]string{}}
 	require.NoError(t, store.Initialize(nil, ""))
 	s := newTestIamGrpcServer(t)
 	s.credentialManager = &credential.CredentialManager{Store: store}
 	ctx := ctxWithBearer(string(security.GenJwtForFilerAdmin(security.SigningKey(testIamSigningKey), 60)))
-
-	put := func(groups ...*iam_pb.Group) error {
+	return store, func(groups ...*iam_pb.Group) error {
 		_, err := s.PutConfiguration(ctx, &iam_pb.PutConfigurationRequest{Configuration: &iam_pb.S3ApiConfiguration{Groups: groups}})
 		return err
 	}
-	inline := func(groupName string) []string {
-		names, err := store.ListGroupInlinePolicies(ctx, groupName)
-		require.NoError(t, err)
-		return names
-	}
-	devs, ops := &iam_pb.Group{Name: "devs"}, &iam_pb.Group{Name: "ops"}
+}
+
+func TestIamGrpc_PutConfigurationNewGroupStartsWithoutInlinePolicies(t *testing.T) {
+	store, put := newFullSaveTest(t)
+	devs, ops := &iam_pb.Group{Name: "devs", Members: []string{"alice"}}, &iam_pb.Group{Name: "ops"}
 	require.NoError(t, put(devs, ops))
-	for _, name := range []string{"devs", "ops"} {
-		require.NoError(t, store.PutGroupInlinePolicy(ctx, name, "rw", policy_engine.PolicyDocument{Version: "2012-10-17"}))
-	}
+	store.addPolicy(t, "devs", "rw")
+	store.addPolicy(t, "ops", "rw")
 
 	// A group that is saved again keeps its policies, with other members too.
-	require.NoError(t, put(&iam_pb.Group{Name: "devs", Members: []string{"alice"}}, ops))
-	require.Equal(t, []string{"rw"}, inline("devs"))
-	require.Equal(t, []string{"rw"}, inline("ops"))
+	require.NoError(t, put(&iam_pb.Group{Name: "devs", Members: []string{"bob"}}, ops))
+	require.Equal(t, []string{"rw"}, store.inline(t, "devs"))
+	require.Equal(t, []string{"rw"}, store.inline(t, "ops"))
 
 	// A group that is deleted and created again does not get them back.
 	require.NoError(t, put(ops))
 	store.policyErr = errors.New("write refused")
 	require.ErrorIs(t, put(devs, ops), store.policyErr)
-	_, err := store.GetGroup(ctx, "devs")
+	_, err := store.GetGroup(context.Background(), "devs")
 	require.ErrorIs(t, err, credential.ErrGroupNotFound, "the group would have the old policies")
 
 	store.policyErr = nil
-	delete(store.created, "devs")
 	require.NoError(t, put(devs, ops))
-	require.Contains(t, store.created, "devs")
-	require.Empty(t, store.created["devs"], "servers are told of the group when it is stored")
-	require.Empty(t, inline("devs"))
-	require.Equal(t, []string{"rw"}, inline("ops"))
+	require.Empty(t, store.saved["devs"], "the S3 servers are told of the members when they are saved")
+	require.Empty(t, store.inline(t, "devs"))
+	require.Equal(t, []string{"rw"}, store.inline(t, "ops"))
+	group, err := store.GetGroup(context.Background(), "devs")
+	require.NoError(t, err)
+	require.Equal(t, []string{"alice"}, group.Members)
 
 	// The filer store drops the spaces around a name.
-	require.NoError(t, store.PutGroupInlinePolicy(ctx, "eng", "old", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+	store.addPolicy(t, "eng", "old")
 	require.NoError(t, put(devs, ops, &iam_pb.Group{Name: "eng "}))
-	require.Empty(t, inline("eng"))
+	require.Empty(t, store.inline(t, "eng"))
+}
+
+func TestIamGrpc_PutConfigurationKeepsInlinePoliciesOfAGroupThatMayExist(t *testing.T) {
+	devs := &iam_pb.Group{Name: "devs"}
+
+	t.Run("created by an overlapping save", func(t *testing.T) {
+		store, put := newFullSaveTest(t)
+		store.addPolicy(t, "devs", "old")
+		store.afterLoad = func() {
+			store.afterLoad = nil
+			require.NoError(t, put(devs))
+			require.Empty(t, store.inline(t, "devs"))
+			store.addPolicy(t, "devs", "new")
+			store.addPolicy(t, "devs", "old")
+		}
+		require.NoError(t, put(devs))
+		require.ElementsMatch(t, []string{"new", "old"}, store.inline(t, "devs"))
+	})
+	t.Run("still in the legacy file", func(t *testing.T) {
+		store, put := newFullSaveTest(t)
+		store.addPolicy(t, "devs", "rw")
+		store.legacy = []*iam_pb.Group{{Name: "devs"}}
+		require.NoError(t, put(devs))
+		require.Equal(t, []string{"rw"}, store.inline(t, "devs"))
+	})
+	t.Run("stored groups cannot be read", func(t *testing.T) {
+		store, put := newFullSaveTest(t)
+		store.addPolicy(t, "devs", "rw")
+		store.loadErr = errors.New("read refused")
+		require.NoError(t, put(devs))
+		require.Equal(t, []string{"rw"}, store.inline(t, "devs"))
+	})
 }

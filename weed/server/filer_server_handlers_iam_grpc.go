@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -114,28 +115,53 @@ func (s *IamGrpcServer) PutConfiguration(ctx context.Context, req *iam_pb.PutCon
 	return &iam_pb.PutConfigurationResponse{}, nil
 }
 
-// clearNewGroups removes the inline policies that earlier groups left under the names of the
-// groups that are not stored yet. It runs before the save, which tells the S3 servers of them.
+// clearNewGroups removes the inline policies that earlier groups left under the names of new
+// groups. It runs before the save, which tells the S3 servers of the groups. A group that is or
+// may be there already keeps its policies.
 func (s *IamGrpcServer) clearNewGroups(ctx context.Context, groups []*iam_pb.Group) error {
 	if len(groups) == 0 {
 		return nil
 	}
-	stored, err := s.credentialManager.ListGroups(ctx)
+	// Listed before the name is taken below: a policy that is added later is not a leftover.
+	inline, err := s.credentialManager.LoadAllGroupInlinePolicies(ctx)
 	if err != nil {
-		return fmt.Errorf("list groups: %w", err)
+		return fmt.Errorf("load group inline policies: %w", err)
 	}
+	var names []string
 	for _, g := range groups {
-		groupName := strings.TrimSpace(g.GetName()) // as the filer store saves it
-		if slices.Contains(stored, groupName) {
+		if name := strings.TrimSpace(g.GetName()); len(inline[name]) > 0 { // as the filer store saves it
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	// Unlike ListGroups, this has the groups that are still in the legacy file.
+	stored, err := s.credentialManager.LoadConfiguration(ctx)
+	if err != nil {
+		glog.Warningf("keep the inline policies of groups %v, as it is unknown which groups are new: %v", names, err)
+		return nil
+	}
+	for _, name := range names {
+		if slices.ContainsFunc(stored.Groups, func(g *iam_pb.Group) bool { return strings.TrimSpace(g.Name) == name }) {
 			continue
 		}
-		policyNames, err := s.credentialManager.ListGroupInlinePolicies(ctx, groupName)
-		if err != nil {
-			return fmt.Errorf("list inline policies of an earlier group %s: %w", groupName, err)
+		// Only the request that creates the group may clear its name.
+		err := s.credentialManager.CreateGroup(ctx, &iam_pb.Group{Name: name})
+		if errors.Is(err, credential.ErrGroupAlreadyExists) {
+			continue
 		}
-		for _, policyName := range policyNames {
-			if err := s.credentialManager.DeleteGroupInlinePolicy(ctx, groupName, policyName); err != nil {
-				return fmt.Errorf("remove inline policy %s of an earlier group %s: %w", policyName, groupName, err)
+		if err != nil {
+			return fmt.Errorf("create group %s: %w", name, err)
+		}
+		for policyName := range inline[name] {
+			if err := s.credentialManager.DeleteGroupInlinePolicy(ctx, name, policyName); err != nil {
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer cancel()
+				if cleanupErr := s.credentialManager.DeleteGroup(cleanupCtx, name); cleanupErr != nil {
+					glog.Warningf("remove group %s after a failed creation: %v", name, cleanupErr)
+				}
+				return fmt.Errorf("remove inline policy %s of an earlier group %s: %w", policyName, name, err)
 			}
 		}
 	}
