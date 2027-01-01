@@ -827,16 +827,15 @@ func (e *PolicyEngine) statementApplies(statement *Statement, evalCtx *Evaluatio
 	}
 
 	// A trust policy statement names principals, not resources. Several role
-	// ARN spellings resolve to one role, so an sts: Deny matches every role.
-	// An sts: Allow is scoped only by the role it assumes.
+	// ARN spellings resolve to one role, so a Deny of assuming roles matches
+	// every role. A federated user has one ARN.
 	stsAction := strings.HasPrefix(evalCtx.Action, "sts:")
-	roleName := utils.ExtractRoleNameFromArn(evalCtx.Resource)
-	skipResource := stsAction && (statement.Principal != nil || statement.Effect == "Deny" || roleName == "")
-	if !skipResource && len(statement.Resource) > 0 && !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
+	trustStatement := stsAction && statement.Principal != nil
+	deniesRoles := stsAction && statement.Effect == "Deny" && !strings.EqualFold(evalCtx.Action, "sts:GetFederationToken")
+	if !trustStatement && !deniesRoles && len(statement.Resource) > 0 && !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
 		return false
 	}
-	checkNotResource := !stsAction || (statement.Principal == nil && roleName != "")
-	return !checkNotResource || len(statement.NotResource) == 0 || !e.excludedByNotResource(statement, evalCtx)
+	return trustStatement || len(statement.NotResource) == 0 || !e.excludedByNotResource(statement, evalCtx)
 }
 
 // excludedByNotPrincipal reports whether NotPrincipal names the caller. The name of
@@ -882,17 +881,17 @@ func (e *PolicyEngine) excludedByNotAction(statement *Statement, evalCtx *Evalua
 // excludedByNotResource reports whether NotResource takes the resource out of
 // the statement. An Allow whose NotResource names a variable the request does
 // not supply grants nothing. Several role ARN spellings resolve to one role,
-// so an sts: action compares role names, and a pattern that names no role or
-// an unsupplied variable excludes only an Allow.
+// so an sts: action on a role compares role names, and a pattern that names no
+// role or an unsupplied variable excludes only an Allow.
 func (e *PolicyEngine) excludedByNotResource(statement *Statement, evalCtx *EvaluationContext) bool {
 	allow := statement.Effect == "Allow"
 	if allow && hasUnresolvedVariable(statement.NotResource, evalCtx) {
 		return true
 	}
-	if !strings.HasPrefix(evalCtx.Action, "sts:") {
+	roleName := utils.ExtractRoleNameFromArn(evalCtx.Resource)
+	if !strings.HasPrefix(evalCtx.Action, "sts:") || roleName == "" {
 		return e.matchesResources(statement.NotResource, evalCtx.Resource, evalCtx)
 	}
-	roleName := utils.ExtractRoleNameFromArn(evalCtx.Resource)
 	for _, pattern := range statement.NotResource {
 		patternRole := roleNamePattern(pattern)
 		if patternRole == "" || hasUnresolvedVariable([]string{pattern}, evalCtx) {
@@ -965,6 +964,7 @@ func (e *PolicyEngine) matchesActions(actions []string, requestedAction string, 
 
 // matchesResources checks if any resource in the list matches the requested resource
 func (e *PolicyEngine) matchesResources(resources []string, requestedResource string, evalCtx *EvaluationContext) bool {
+	federatedUser := federatedUserName(requestedResource)
 	for _, resource := range resources {
 		if awsIAMResourceMatch(policy_engine.CanonicalIAMResource(resource), requestedResource, evalCtx) {
 			return true
@@ -973,8 +973,22 @@ func (e *PolicyEngine) matchesResources(resources []string, requestedResource st
 		if strings.HasPrefix(evalCtx.Action, "sts:") && awsIAMResourceMatch(resource, requestedResource, evalCtx) {
 			return true
 		}
+		// The federated users are all of this server, whichever account the policy has.
+		if name := federatedUserName(resource); federatedUser != "" && name != "" && awsIAMResourceMatch(name, federatedUser, evalCtx) {
+			return true
+		}
 	}
 	return false
+}
+
+// federatedUserName returns the name in the ARN, or pattern for the ARN, of a federated user.
+func federatedUserName(arn string) string {
+	rest, _ := strings.CutPrefix(arn, "arn:aws:sts:")
+	if rest == arn {
+		return ""
+	}
+	_, name, _ := strings.Cut(rest, ":federated-user/")
+	return name
 }
 
 // matchesPrincipal checks if the principal in the statement matches the evaluation context
