@@ -941,13 +941,26 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s: old entry: %v", entry.FullPath, oldEntry.Name())
 		f.stampEntryCommitTsNs(entry)
 		stamped = true
-		if err := f.updateEntry(ctx, oldEntry, entry, isFromOtherCluster, oldFromStore); err != nil {
+		gone := false
+		if err := f.updateEntry(WithUpsert(ctx, &gone), oldEntry, entry, isFromOtherCluster, oldFromStore); err != nil {
 			if errors.Is(err, filer_pb.ErrExistingIsDirectory) || errors.Is(err, filer_pb.ErrExistingIsFile) {
 				glog.V(2).InfofCtx(ctx, "update entry %s: %v", entry.FullPath, err)
 			} else {
 				glog.ErrorfCtx(ctx, "update entry %s: %v", entry.FullPath, err)
 			}
 			return fmt.Errorf("update entry %s: %w", entry.FullPath, err)
+		}
+		if gone {
+			// Another filer has renamed what was here, which has its chunks under the
+			// new name, or has deleted it and sees to them. The directory can be gone
+			// with it.
+			oldEntry = nil
+			if !skipCreateParentDir {
+				if err := f.EnsureParentDirectories(ctx, entry, isFromOtherCluster); err != nil {
+					glog.ErrorfCtx(ctx, "create parent directories of %s: %v", entry.FullPath, err)
+					return err
+				}
+			}
 		}
 	}
 

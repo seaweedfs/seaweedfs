@@ -544,9 +544,14 @@ func (store *AbstractSqlStore) UpdateEntry(ctx context.Context, entry *filer.Ent
 			return fmt.Errorf("update %s: %w", entry.FullPath, err)
 		}
 
-		_, err = res.RowsAffected()
+		affected, err := res.RowsAffected()
 		if err != nil {
 			return fmt.Errorf("update %s but no rows affected: %w", entry.FullPath, err)
+		}
+		if affected == 0 && filer.UpsertsGone(ctx) {
+			// Another filer has deleted or renamed the entry since the caller read
+			// it. MySQL also counts no row when the value was the same.
+			return store.InsertEntry(ctx, entry)
 		}
 		return nil
 	}

@@ -194,6 +194,26 @@ type ConflictRefusingOnRequestStore interface {
 	RefusesConflictsOnRequest() bool
 }
 
+type upsertKey struct{}
+
+// WithUpsert asks UpdateEntry to store the entry also if it is gone from the store
+// by now, and to set gone then, on a store that can tell. Other stores put a value
+// by its key anyway. An update that is no write of the whole file goes without: it
+// would bring back a deleted file, whose chunks are deleted too.
+func WithUpsert(ctx context.Context, gone *bool) context.Context {
+	return context.WithValue(ctx, upsertKey{}, gone)
+}
+
+// UpsertsGone is for a store whose UpdateEntry has found no entry. It reports
+// whether ctx carries WithUpsert, and tells its caller.
+func UpsertsGone(ctx context.Context) bool {
+	gone, ok := ctx.Value(upsertKey{}).(*bool)
+	if ok {
+		*gone = true
+	}
+	return ok
+}
+
 type conflictsRefusedKey struct{}
 
 // WithConflictsRefused asks that a transaction begun under ctx refuse a

@@ -167,6 +167,7 @@ func (store *UniversalRedis2Store) UpdateEntry(ctx context.Context, entry *filer
 	// leaves the name alone, so listing it must not depend on a retry. The value
 	// is stored once doInsertEntry returns: a caller told otherwise would drop the
 	// chunks it references, so a failed listing only goes on in the background.
+	filer.UpsertsGone(ctx)
 	if err = store.doInsertEntry(ctx, entry); err != nil {
 		return err
 	}

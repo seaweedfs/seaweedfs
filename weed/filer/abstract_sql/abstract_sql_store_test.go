@@ -705,6 +705,44 @@ func TestKvPutReportsARefusedInsert(t *testing.T) {
 	}
 }
 
+// An update finds no row if another filer has deleted or renamed the entry since
+// it was looked up. A create stores the entry then: its client is told that it did.
+func TestUpdateOfARowThatIsGone(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		create  bool
+		updated int64
+		inserts bool
+	}{
+		{name: "the row is there", create: true, updated: 1},
+		{name: "the row is gone", create: true, inserts: true},
+		{name: "the row is gone, and it is no create"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			mock.ExpectExec("UPDATE entry").WillReturnResult(sqlmock.NewResult(0, tc.updated))
+			if tc.inserts {
+				mock.ExpectExec("INSERT entry").WillReturnResult(sqlmock.NewResult(0, 1))
+			}
+			store := &AbstractSqlStore{SqlGenerator: conflictGen{}, DB: db}
+			ctx, gone := context.Background(), false
+			if tc.create {
+				ctx = filer.WithUpsert(ctx, &gone)
+			}
+			if err := store.UpdateEntry(ctx, &filer.Entry{FullPath: "/dir/f"}); err != nil || gone != tc.inserts {
+				t.Errorf("UpdateEntry: %v, gone = %v, want %v", err, gone, tc.inserts)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
 // MySQL has rolled a transaction back once it answers a deadlock, so an update
 // sent after that would commit on its own.
 func TestKvPutInATransactionStopsAtALockError(t *testing.T) {

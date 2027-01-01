@@ -985,11 +985,15 @@ func TestUpdateEntryOfADeletedEntryListsItAgain(t *testing.T) {
 			store.Client.AddHook(failing)
 
 			now := time.Now()
-			if err := store.UpdateEntry(ctx, &filer.Entry{
+			gone := false
+			if err := store.UpdateEntry(filer.WithUpsert(ctx, &gone), &filer.Entry{
 				FullPath: path,
 				Attr:     filer.Attr{Crtime: now, Mtime: now, Mode: 0644, TtlSec: 7200},
 			}); err != nil {
 				t.Fatalf("UpdateEntry: %v", err)
+			}
+			if !gone {
+				t.Error("the caller is not told that the entry was gone")
 			}
 			if ttl, err := store.Client.TTL(ctx, store.getKey(string(path))).Result(); err != nil || ttl <= time.Hour || ttl > 2*time.Hour {
 				t.Fatalf("TTL = %v, %v; want the update's 2h", ttl, err)
