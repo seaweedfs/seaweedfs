@@ -822,6 +822,11 @@ func TestAccessACLMakesAFileFinal(t *testing.T) {
 			t.Errorf("%s: %v, final since %d", file, code, a.fake.entry.WormEnforcedAtTsNs)
 		}
 		named := bobsACL(4, 7, 5, 4, 4)
+		final := proto.Clone(a.fake.entry).(*filer_pb.Entry)
+		final.Attributes.Ctime = 10
+		if code := a.wfs.applyAccessACL("/dir/file", 42, named, final); code != fuse.OK || final.Attributes.Ctime == 10 {
+			t.Errorf("%s: %v, ctime %d after an ACL that keeps the mode", file, code, final.Attributes.Ctime)
+		}
 		for _, tc := range []struct {
 			acl, want []byte
 			code      fuse.Status

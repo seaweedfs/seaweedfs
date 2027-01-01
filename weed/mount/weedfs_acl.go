@@ -85,6 +85,8 @@ func (wfs *WFS) applyAccessACL(path util.FullPath, inode uint64, acl []byte, ent
 		if code := wfs.applySetAttr(path, chmod, entry); code != fuse.OK {
 			return code
 		}
+	} else {
+		stampCtime(entry)
 	}
 	if len(acl) == minimalACLSize {
 		delete(entry.Extended, accessACLKey)
