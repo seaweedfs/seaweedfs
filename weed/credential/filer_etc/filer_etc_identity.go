@@ -448,18 +448,14 @@ func (store *FilerEtcStore) UpdateUser(ctx context.Context, username string, ide
 	if _, err := store.GetUser(ctx, username); err != nil {
 		return err
 	}
-	// If username changes, we need to delete old and create new. But usually UpdateUser keeps username unless renames are allowed.
-	// identity.Name vs username.
-	if username != identity.Name {
-		// Rename case
-		if err := checkFileName(identity.Name); err != nil {
-			return err
-		}
-		if err := store.DeleteUser(ctx, username); err != nil {
-			return err
-		}
+	if err := store.saveIdentity(ctx, identity); err != nil {
+		return err
 	}
-	return store.saveIdentity(ctx, identity)
+	// A rename removes the old record last, so that a failure never loses the user.
+	if username != identity.Name {
+		return store.DeleteUser(ctx, username)
+	}
+	return nil
 }
 
 func (store *FilerEtcStore) DeleteUser(ctx context.Context, username string) error {

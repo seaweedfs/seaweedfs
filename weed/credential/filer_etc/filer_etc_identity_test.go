@@ -326,3 +326,16 @@ func TestPartialMigrationLeavesAFinishedMigrationAlone(t *testing.T) {
 	require.Len(t, cfg.Identities, 1)
 	assert.Equal(t, "alice", cfg.Identities[0].Name)
 }
+
+func TestFailedRenameKeepsTheUser(t *testing.T) {
+	ctx := context.Background()
+	store, server := newPolicyTestStoreWithServer(t)
+	setEntry(server, filer.IamConfigDirectory+"/"+IamIdentitiesDirectory, "alice.json", []byte(`{"name":"alice","credentials":[{"accessKey":"AK","secretKey":"SK"}]}`))
+	server.beforeCreate = func(string, string) error { return status.Error(codes.Unavailable, "filer is restarting") }
+
+	identity, err := store.GetUser(ctx, "alice")
+	require.NoError(t, err)
+	identity.Name = "bob"
+	require.Error(t, store.UpdateUser(ctx, "alice", identity))
+	assert.NotNil(t, storedIdentity(t, server, "alice"))
+}
