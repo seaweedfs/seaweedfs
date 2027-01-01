@@ -263,7 +263,7 @@ func TestDetectReportsTheLinesItCannotRun(t *testing.T) {
 	for _, p := range r.proposals {
 		summaries = append(summaries, p.Summary)
 	}
-	if want := []string{"Keep the newest objects of cache/: 100.00 MiB", "Keep the newest objects of twice/tmp/: 100.00 MiB"}; !slices.Equal(summaries, want) {
+	if want := []string{"Keep the newest objects of cache/: 100.00 MiB"}; !slices.Equal(summaries, want) {
 		t.Errorf("proposals %q, want %q", summaries, want)
 	}
 	want := []string{
@@ -272,11 +272,12 @@ func TestDetectReportsTheLinesItCannotRun(t *testing.T) {
 		`config: -name=main -keepNewestMB=10 -apply -prefix=\: it ends inside quotes, or with a backslash`,
 		"config: -name=twice -keepNewestMB=100 -apply: there is more than one line for twice/",
 		"config: -name=twice -keepNewestMB=200 -apply: there is more than one line for twice/",
+		"config: bucket twice is not trimmed until the lines above are right",
 	}
 	if !slices.Equal(r.activities, want) {
 		t.Errorf("activities %q, want %q", r.activities, want)
 	}
-	if d := r.detected; !d.Success || d.TotalProposals != 2 || strings.Count(d.ErrorMessage, "; ") != 4 {
+	if d := r.detected; !d.Success || d.TotalProposals != 1 || strings.Count(d.ErrorMessage, "; ") != 5 {
 		t.Errorf("detection %v", d)
 	}
 }
@@ -358,6 +359,39 @@ func TestExecuteTrimsADirectoryBeforeItsBucket(t *testing.T) {
 	}
 }
 
+func TestExecuteLeavesABucketWithARejectedLine(t *testing.T) {
+	directory := "-name=main -prefix=tmp/ -keepNewestMB=10 -apply"
+	for _, tc := range []struct {
+		lines []string
+		runs  bool
+	}{
+		{[]string{directory}, true},
+		{[]string{directory, directory}, false},
+		{[]string{"-name=main -prefix=tmp/ -keepNewest=10 -apply"}, false},
+		{[]string{"-name=main -keepNewestMB=10 MB -prefix=tmp/ -apply"}, false},
+		{[]string{`-name=main -keepNewestMB=10 -apply -prefix="tmp/`}, false},
+		{[]string{"-prefix=tmp/ -keepNewest=10 -name=main -apply"}, false},
+		{[]string{`-name=main" -prefix=tmp/ -keepNewestMB=10 -apply`}, false},
+		{[]string{directory, "-name=cache -keepNewest=10"}, true},
+	} {
+		c := startCluster(t, "main")
+		c.add("/buckets/main/tmp", &filer_pb.Entry{IsDirectory: true})
+		c.put("/buckets/main/old", 10, 90*time.Hour)
+		c.put("/buckets/main/tmp/a", 10, 50*time.Hour)
+		c.put("/buckets/main/tmp/b", 10, 40*time.Hour)
+		r := execute(t.Context(), t, c, "main", append(tc.lines, "-name=main -keepNewestMB=20 -apply")...)
+		c.expect(t, "/buckets/main", "old", "tmp")
+		left := []string{"a", "b"}
+		if tc.runs {
+			left = left[1:]
+		}
+		c.expect(t, "/buckets/main/tmp", left...)
+		if t.Failed() {
+			t.Fatalf("with %q configured: %v", tc.lines, r.completed)
+		}
+	}
+}
+
 func TestExecuteGoesByTheCurrentConfiguration(t *testing.T) {
 	c := startCluster(t, "cache")
 	c.put("/buckets/cache/a", 10, 50*time.Hour)
@@ -365,9 +399,9 @@ func TestExecuteGoesByTheCurrentConfiguration(t *testing.T) {
 		lines []string
 		want  string
 	}{
-		{nil, `nothing is configured for bucket "cache"`},
-		{[]string{"-name=main -keepNewestMB=1 -apply"}, `nothing is configured for bucket "cache"`},
-		{[]string{"-name=cache -keepNewestMB=1 -apply", "-name=cache -keepNewestMB=10 -apply"}, `nothing is configured for bucket "cache"`},
+		{nil, `no trim can run for bucket "cache"`},
+		{[]string{"-name=main -keepNewestMB=1 -apply"}, `no trim can run for bucket "cache"`},
+		{[]string{"-name=cache -keepNewestMB=1 -apply", "-name=cache -keepNewestMB=10 -apply"}, `no trim can run for bucket "cache"`},
 		{[]string{"-name=cache -keepNewestMB=10 -apply"}, "10.00 MiB may stay"},
 	} {
 		if r := execute(t.Context(), t, c, "cache", tc.lines...); !r.completed.Success || !strings.Contains(r.completed.Result.Summary, tc.want) {

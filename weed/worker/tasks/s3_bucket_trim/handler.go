@@ -15,6 +15,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 	pluginworker "github.com/seaweedfs/seaweedfs/weed/plugin/worker"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/shell"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
@@ -80,7 +81,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 				{
 					SectionId:   "trims",
 					Title:       "Trims",
-					Description: "A job per bucket runs the lines for it, the longest prefix first.",
+					Description: "A job per bucket runs the lines for it, the longest prefix first. If one of them is wrong, none of them runs.",
 					Fields: []*plugin_pb.ConfigField{
 						{
 							Name:        trimsField,
@@ -119,23 +120,29 @@ type trim struct {
 }
 
 // readTrims reads the configured trims by bucket, and tells what is wrong with
-// the lines that do not count.
+// the lines that do not count. A bucket with such a line has no trims: what the
+// line would delete from a directory counts in the bucket, and other objects
+// would go for it.
 func readTrims(config map[string]*plugin_pb.ConfigValue) (byBucket map[string][]trim, problems []string) {
 	var trims []trim
-	count := make(map[string]int) // by target
+	count := make(map[string]int)     // by target
+	rejected := make(map[string]bool) // by bucket, "" when a line does not tell it
 	for line := range strings.Lines(pluginworker.ReadStringConfig(config, trimsField, "")) {
 		if line = strings.TrimSpace(line); line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if shell.HasOpenQuote(line) {
-			// -prefix=" would stand for the whole bucket
-			problems = append(problems, line+": it ends inside quotes, or with a backslash")
-			continue
-		}
 		_, args, _ := shell.SplitScriptCommand("s3.bucket.trim " + line)
 		options, err := shell.ParseBucketTrimOptions(args, io.Discard)
+		if shell.HasOpenQuote(line) {
+			// -prefix=" would stand for the whole bucket
+			err = errors.New("it ends inside quotes, or with a backslash")
+		}
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("%s: %v", line, err))
+			if !s3_constants.IsValidBucketName(options.Bucket) {
+				options.Bucket = ""
+			}
+			rejected[options.Bucket] = true
 			continue
 		}
 		target := options.Bucket + "/" + options.Prefix
@@ -147,9 +154,16 @@ func readTrims(config map[string]*plugin_pb.ConfigValue) (byBucket map[string][]
 	for _, t := range trims {
 		if count[t.target] > 1 {
 			problems = append(problems, fmt.Sprintf("%s: there is more than one line for %s", t.line, t.target))
+			rejected[t.options.Bucket] = true
 			continue
 		}
 		byBucket[t.options.Bucket] = append(byBucket[t.options.Bucket], t)
+	}
+	for _, bucket := range slices.Sorted(maps.Keys(byBucket)) {
+		if rejected[bucket] || rejected[""] {
+			problems = append(problems, fmt.Sprintf("bucket %s is not trimmed until the lines above are right", bucket))
+			delete(byBucket, bucket)
+		}
 	}
 	for _, trims := range byBucket {
 		// what goes from a directory makes room in its bucket too
@@ -233,7 +247,7 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 	byBucket, _ := readTrims(request.GetAdminConfigValues())
 	trims := byBucket[bucket]
 	if len(trims) == 0 {
-		return complete(fmt.Sprintf("nothing is configured for bucket %q any more", bucket), nil)
+		return complete(fmt.Sprintf("no trim can run for bucket %q as it is configured now", bucket), nil)
 	}
 
 	commandEnv, cancel, err := pluginworker.NewShellCommandEnv(ctx, request.GetClusterContext(), h.grpcDialOption)
