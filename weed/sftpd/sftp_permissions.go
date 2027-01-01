@@ -149,23 +149,29 @@ func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, p
 	return errPermissionDenied
 }
 
-// checkBackslashRule holds a name with "\" to the rule for the path it spells
+// backslashRuleAllows holds a name with "\" to the rule for the path it spells
 // with "/": the remote of a mounted directory may store the file there.
+func backslashRuleAllows(p user.Principal, path, perm string, isDir bool) bool {
+	if p.Superuser() || !strings.Contains(path, `\`) {
+		return true
+	}
+	// A "\" that the matching rule itself spells out is meant literally.
+	rule := matchingAclPrefix(p, path)
+	slashed := stdpath.Clean(rule + slashPath(path[len(rule):]))
+	return matchingAclPrefix(p, slashed) == rule || p.Allowed(slashed, perm, isDir)
+}
+
+func slashPath(path string) string { return strings.ReplaceAll(path, `\`, "/") }
+
 func (fs *SftpServer) checkBackslashRule(path string, perm string, isDir bool) error {
 	p := fs.currentPrincipal()
 	if p == nil {
 		return errPermissionDenied
 	}
-	if p.Superuser() || !strings.Contains(path, `\`) {
+	if backslashRuleAllows(p, path, perm, isDir) {
 		return nil
 	}
-	// A "\" that the matching rule itself spells out is meant literally.
-	rule := matchingAclPrefix(p, path)
-	slashed := stdpath.Clean(rule + strings.ReplaceAll(path[len(rule):], `\`, "/"))
-	if matchingAclPrefix(p, slashed) == rule || p.Allowed(slashed, perm, isDir) {
-		return nil
-	}
-	glog.V(0).Infof("permission denied for user %s on path %s for permission %s: the rule for %s applies", p.Name(), path, perm, slashed)
+	glog.V(0).Infof("permission denied for user %s on path %s for permission %s: the rule for %s applies", p.Name(), path, perm, slashPath(path))
 	return errPermissionDenied
 }
 

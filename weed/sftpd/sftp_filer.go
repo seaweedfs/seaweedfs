@@ -528,7 +528,9 @@ func matchingAclPrefix(principal user.Principal, p string) string {
 // where ACLs grant the user read, list, write, or delete access the source
 // side lacked. It compares the moved root and every configured ACL path under
 // either the source or the target (mapped back to the source) so both
-// inherited restrictions and deeper destination grants are caught.
+// inherited restrictions and deeper destination grants are caught. Entries with
+// a backslash can follow a rule that is not on their path, so below a moved
+// directory each of them is compared.
 func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 	principal := fs.currentPrincipal()
 	if principal == nil {
@@ -537,18 +539,43 @@ func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 	if principal.Superuser() {
 		return nil
 	}
-	type aclPair struct {
-		src, dst string
-		isDir    bool
+	allowed := func(p, perm string, isDir bool) bool {
+		return principal.Allowed(p, perm, isDir) && backslashRuleAllows(principal, p, perm, isDir)
+	}
+	check := func(src string, srcIsDir bool) error {
+		dst := path.Join(absTarget, strings.TrimPrefix(src, absPath))
+		// A moved directory carries file children whose ACLs resolve with
+		// isDirectory=false, where list no longer counts as read. Comparing
+		// only the directory shape would miss children gaining read, so a
+		// directory is checked in the file shape too.
+		shapes := []bool{srcIsDir}
+		if srcIsDir {
+			shapes = append(shapes, false)
+		}
+		for _, isDir := range shapes {
+			for _, perm := range []string{PermRead, PermList, PermWrite, PermDelete} {
+				if !allowed(src, perm, isDir) && allowed(dst, perm, isDir) {
+					glog.V(0).Infof("permission denied for user %s: rename of %s to %s would drop the ACL on %s", principal.Name(), absPath, absTarget, src)
+					return errPermissionDenied
+				}
+			}
+		}
+		return nil
 	}
 	srcEntry, err := fs.getEntry(absPath)
 	if err != nil {
 		return err
 	}
-	pairs := []aclPair{{absPath, absTarget, srcEntry.IsDirectory}}
+	if err := check(absPath, srcEntry.IsDirectory); err != nil {
+		return err
+	}
+	ruleBelow := false
 	seen := map[string]bool{absPath: true}
 	for _, p := range principal.PermissionPaths() {
 		cleaned := path.Clean(p)
+		if cleaned != absPath && pathWithin(slashPath(absPath), slashPath(cleaned)) {
+			ruleBelow = true
+		}
 		var src string
 		switch {
 		case pathWithin(absPath, cleaned):
@@ -572,28 +599,21 @@ func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 			}
 			return err
 		}
-		relocated := path.Join(absTarget, strings.TrimPrefix(src, absPath))
-		pairs = append(pairs, aclPair{src, relocated, entry.IsDirectory})
-	}
-	for _, pair := range pairs {
-		// A moved directory carries file children whose ACLs resolve with
-		// isDirectory=false, where list no longer counts as read. Comparing
-		// only the directory shape would miss children gaining read, so a
-		// directory is checked in the file shape too.
-		shapes := []bool{pair.isDir}
-		if pair.isDir {
-			shapes = append(shapes, false)
+		if err := check(src, entry.IsDirectory); err != nil {
+			return err
 		}
-		for _, isDir := range shapes {
-			for _, perm := range []string{PermRead, PermList, PermWrite, PermDelete} {
-				if !principal.Allowed(pair.src, perm, isDir) && principal.Allowed(pair.dst, perm, isDir) {
-					glog.V(0).Infof("permission denied for user %s: rename of %s to %s would drop the ACL on %s", principal.Name(), absPath, absTarget, pair.src)
-					return errPermissionDenied
-				}
+	}
+	if !srcEntry.IsDirectory || !ruleBelow {
+		return nil
+	}
+	return fs.withTimeoutContext(func(ctx context.Context) error {
+		return filer_pb.TraverseBfs(ctx, fs, util.FullPath(absPath), func(dir util.FullPath, entry *filer_pb.Entry) error {
+			if child := string(dir.Child(entry.Name)); strings.Contains(child, `\`) {
+				return check(child, entry.IsDirectory)
 			}
-		}
-	}
-	return nil
+			return nil
+		})
+	})
 }
 
 func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attrs *sftp.FileStat) error {

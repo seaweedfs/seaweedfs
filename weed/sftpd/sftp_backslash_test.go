@@ -3,6 +3,7 @@ package sftpd
 import (
 	"errors"
 	"os"
+	"path"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -74,5 +75,67 @@ func TestBackslashInTheRuleItself(t *testing.T) {
 		if c.allowed && err != nil || !c.allowed && !errors.Is(err, os.ErrPermission) {
 			t.Errorf("%s: %v, want allowed=%v", c.path, err, c.allowed)
 		}
+	}
+}
+
+// A rename compares the permissions of names with a backslash by the rule that
+// holds for them, on both sides and for what is inside a moved directory.
+func TestRenameKeepsTheRuleOfBackslashNames(t *testing.T) {
+	writeOnly := []string{PermWrite, PermDelete, "rename"}
+	for _, c := range []struct {
+		name     string
+		rules    map[string][]string
+		dirs     []string
+		files    []string
+		from, to string
+		allowed  bool
+	}{
+		{"file", map[string][]string{"/hr": writeOnly}, nil,
+			[]string{`/hr\a.txt`}, `/hr\a.txt`, "/public.txt", false},
+		{"file that stays under the rule", map[string][]string{"/hr": writeOnly}, nil,
+			[]string{`/hr\a.txt`}, `/hr\a.txt`, `/hr\b.txt`, true},
+		{"from the folder to the name", map[string][]string{"/hr": writeOnly}, []string{"/hr"},
+			[]string{"/hr/a.txt"}, "/hr/a.txt", `/hr\a.txt`, true},
+		{"from the name to the folder", map[string][]string{"/hr": writeOnly}, []string{"/hr"},
+			[]string{`/hr\a.txt`}, `/hr\a.txt`, "/hr/a.txt", true},
+		{"into a name with a stricter rule", map[string][]string{"/hr": writeOnly}, nil,
+			[]string{"/a.txt"}, "/a.txt", `/hr\a.txt`, true},
+		{"into a name whose rule allows more", map[string][]string{"/in": writeOnly, "/in/all": {PermAll}}, []string{"/in"},
+			[]string{"/in/a.txt"}, "/in/a.txt", `/in/all\a.txt`, true},
+		{"child of a moved directory", map[string][]string{"/d/hr": writeOnly}, []string{"/d"},
+			[]string{`/d/hr\a.txt`}, "/d", "/e", false},
+		{"deeper child", map[string][]string{"/d/x/hr": writeOnly}, []string{"/d", "/d/x"},
+			[]string{"/d/a.txt", `/d/x/hr\a.txt`}, "/d", "/e", false},
+		{"child of a moved directory with such a name", map[string][]string{"/x/d/hr": writeOnly}, []string{`/x\d`, `/x\d/hr`},
+			[]string{`/x\d/hr/a.txt`}, `/x\d`, "/e", false},
+		{"child without a stricter rule", map[string][]string{"/d/hr": writeOnly}, []string{"/d"},
+			[]string{`/d/other\a.txt`}, "/d", "/e", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rw := newRWTest(t, PermAll)
+			for p, perms := range c.rules {
+				rw.fs.user.Permissions["/buckets/b"+p] = perms
+			}
+			store := func(p string, isDir bool) {
+				rw.fake.entries["/buckets/b"+p] = &filer_pb.Entry{Name: path.Base(p), IsDirectory: isDir, Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Uid: 1000}}
+			}
+			for _, p := range c.dirs {
+				store(p, true)
+			}
+			for _, p := range c.files {
+				store(p, false)
+			}
+			err := rw.client.Rename("/b"+c.from, "/b"+c.to)
+			if c.allowed && err != nil || !c.allowed && !errors.Is(err, os.ErrPermission) {
+				t.Errorf("rename = %v, want allowed=%v", err, c.allowed)
+			}
+			want := 0
+			if c.allowed {
+				want = 1
+			}
+			if got := len(rw.fake.renameRequests()); got != want {
+				t.Errorf("%d renames reached the filer, want %d", got, want)
+			}
+		})
 	}
 }
