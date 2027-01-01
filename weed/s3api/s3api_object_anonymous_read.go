@@ -214,9 +214,10 @@ func (s3a *S3ApiServer) authorizeAnonymousBucketList(r *http.Request, bucket str
 	return s3err.ErrAccessDenied
 }
 
-// writeAnonymousAwareNotFound keeps missing-bucket and missing-key misses
-// indistinguishable from denied reads for anonymous callers: a 404 only
-// reaches the wire when the bucket is anonymously listable. The denial is
+// writeAnonymousAwareNotFound keeps missing-bucket and missing-key misses, and
+// a versionId the bucket cannot have, indistinguishable from denied reads for
+// anonymous callers: the code only reaches the wire when the caller may list
+// the bucket or read the key whatever its entry holds. The denial is
 // refined like Auth's, so a malformed bucket name answers InvalidBucketName.
 func (s3a *S3ApiServer) writeAnonymousAwareNotFound(w http.ResponseWriter, r *http.Request, bucket string, code s3err.ErrorCode) {
 	if isAnonymousObjectRead(r) && s3a.authorizeAnonymousBucketList(r, bucket) != s3err.ErrNone {

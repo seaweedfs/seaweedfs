@@ -314,13 +314,17 @@ func TestSignedReadOfWhatIsPublic(t *testing.T) {
 	}
 
 	t.Run("object", func(t *testing.T) {
-		_, _, send := newServer(t, false)
+		_, identity, send := newServer(t, false)
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
 			require.Equal(t, 200, send(method, "/public", nil).Code, method)
 			require.Equal(t, 403, send(method, "/private", nil).Code, method)
 			require.Equal(t, 403, send(method, "/missing", nil).Code, method)
 		}
 		require.Equal(t, "hello world", send(http.MethodGet, "/public", nil).Body.String())
+		require.Equal(t, 403, send(http.MethodGet, "/private?versionId=x", nil).Code)
+		identity.Account, identity.Actions = &AccountAdmin, []Action{"Read:" + bucket}
+		require.Equal(t, 400, send(http.MethodGet, "/private?versionId=x", nil).Code)
+		identity.Actions = []Action{"Read:another-bucket"}
 		for _, target := range []string{"/public?acl", "/public?tagging", "/public?attributes", "/", "/?list-type=2"} {
 			require.Equal(t, 403, send(http.MethodGet, target, nil).Code, target)
 		}
