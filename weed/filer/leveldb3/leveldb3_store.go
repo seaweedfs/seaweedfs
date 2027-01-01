@@ -450,10 +450,11 @@ func (store *LevelDB3Store) DeleteEntry(ctx context.Context, fullpath weed_util.
 	dir, name := shortPath.DirAndName()
 	key := genKey(dir, name)
 
+	keys, values := [][]byte{key, leveldb_handle.ChangedDirKey(dir)}, [][]byte{nil, []byte(dir)}
 	if db.IsMissing() {
-		return nil
+		keys, values = keys[:1], values[:1]
 	}
-	err = store.Write(ctx, db, [][]byte{key, leveldb_handle.ChangedDirKey(dir)}, [][]byte{nil, []byte(dir)})
+	err = store.Write(ctx, db, keys, values)
 	if err != nil {
 		return fmt.Errorf("delete %s : %w", fullpath, err)
 	}

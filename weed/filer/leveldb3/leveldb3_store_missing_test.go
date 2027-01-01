@@ -117,3 +117,45 @@ func TestTransactionThatFoundNoBucket(t *testing.T) {
 		require.NoError(t, err)
 	}
 }
+
+// A delete is refused like any other write of an entry that another one made
+// after the transaction had not found it.
+func TestTransactionThatDeletedFromNoBucket(t *testing.T) {
+	store := &LevelDB3Store{}
+	require.NoError(t, store.initialize(t.TempDir()))
+	defer store.Shutdown()
+	ctx := context.Background()
+	for name, remove := range map[string]func(ctx context.Context, path util.FullPath) error{
+		"entry": func(ctx context.Context, path util.FullPath) error {
+			_, err := store.FindEntry(ctx, path)
+			require.ErrorIs(t, err, filer_pb.ErrNotFound)
+			return store.DeleteEntry(ctx, path)
+		},
+		"inode": func(ctx context.Context, path util.FullPath) error {
+			ctx = filer.WithKvPath(ctx, path)
+			_, err := store.KvGet(ctx, filer.InodeRowKey(7))
+			require.ErrorIs(t, err, filer.ErrKvNotFound)
+			return store.KvDelete(ctx, filer.InodeRowKey(7))
+		},
+	} {
+		path := util.FullPath("/buckets/" + name + "/a")
+		begin := func() context.Context {
+			txCtx, err := store.BeginTransaction(ctx)
+			require.NoError(t, err)
+			require.NoError(t, remove(txCtx, path))
+			return txCtx
+		}
+		txCtx := begin()
+		require.NoError(t, store.CommitTransaction(txCtx), name)
+
+		txCtx = begin()
+		require.NoError(t, store.InsertEntry(ctx, &filer.Entry{FullPath: path}))
+		if name == "entry" {
+			_, err := store.FindEntry(txCtx, path)
+			require.ErrorIs(t, err, filer_pb.ErrNotFound)
+		}
+		require.ErrorIs(t, store.CommitTransaction(txCtx), filer.ErrTransactionConflict, name)
+		_, err := store.FindEntry(ctx, path)
+		require.NoError(t, err)
+	}
+}

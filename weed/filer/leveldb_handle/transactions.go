@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"hash/maphash"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -82,16 +83,17 @@ func (s *Transactions) txnOf(ctx context.Context) *txn {
 
 func (t *txn) of(db *DB) *dbTxn {
 	for _, b := range t.dbs {
-		if b.db == db || db.missing && b.db.missing && b.db.name == db.name {
+		if b.db == db {
+			return b
+		}
+		if b.db.missing && b.db.name == db.name {
+			if !db.missing { // made meanwhile, and holds now what was not found before
+				b.db = db
+			}
 			return b
 		}
 	}
 	b := &dbTxn{db: db, reads: make(map[string]readValue), writes: make(map[string][]byte), keys: btree.NewOrderedG[string](32)}
-	for _, other := range t.dbs { // what was not found before the database was made
-		if other.db.missing && other.db.name == db.name {
-			b.reads = other.reads
-		}
-	}
 	t.dbs = append(t.dbs, b)
 	return b
 }
@@ -125,11 +127,8 @@ func (s *Transactions) Get(ctx context.Context, db *DB, key []byte) ([]byte, err
 
 // Write puts the values at keys, or deletes the keys whose value is nil.
 func (s *Transactions) Write(ctx context.Context, db *DB, keys, values [][]byte) error {
-	if db.missing {
-		if slices.ContainsFunc(values, func(value []byte) bool { return value != nil }) {
-			return db.openErr
-		}
-		return nil
+	if db.missing && slices.ContainsFunc(values, func(value []byte) bool { return value != nil }) {
+		return db.openErr
 	}
 	if t := s.txnOf(ctx); t != nil {
 		t.mu.Lock()
@@ -139,6 +138,13 @@ func (s *Transactions) Write(ctx context.Context, db *DB, keys, values [][]byte)
 		}
 		t.sync = t.sync || filer.SyncWrite(ctx)
 		b := t.of(db)
+		if db.missing { // nothing to delete, but the commit checks the keys
+			for _, key := range keys {
+				b.writes[string(key)] = nil
+				b.keys.ReplaceOrInsert(string(key))
+			}
+			return nil
+		}
 		if len(keys) > 0 && (len(t.runs) == 0 || t.runs[len(t.runs)-1].db != db) {
 			t.runs = append(t.runs, writeRun{db: db, writes: make(map[string][]byte)})
 		}
@@ -148,6 +154,9 @@ func (s *Transactions) Write(ctx context.Context, db *DB, keys, values [][]byte)
 			b.keys.ReplaceOrInsert(string(key))
 			t.runs[len(t.runs)-1].writes[string(key)] = value
 		}
+		return nil
+	}
+	if db.missing {
 		return nil
 	}
 	db.commitMu.RLock()
@@ -293,6 +302,12 @@ func (s *Transactions) CommitTransaction(ctx context.Context) error {
 		for key := range b.writes {
 			read, noted := b.reads[key]
 			if !noted {
+				continue
+			}
+			if b.db.missing {
+				if _, err := os.Lstat(b.db.name); !os.IsNotExist(err) {
+					return fmt.Errorf("%w: %s was made", filer.ErrTransactionConflict, b.db.name)
+				}
 				continue
 			}
 			value, err := b.db.Get([]byte(key), nil)
