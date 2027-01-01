@@ -768,7 +768,7 @@ func TestEmbeddedIamDeleteOfWhatIsNotThere(t *testing.T) {
 		Groups: []*iam_pb.Group{{Name: "group"}},
 	}
 	document := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:Get*","Resource":"arn:aws:s3:::b/*"}]}`
-	_, iamErr := api.PutUserPolicy(config, url.Values{"UserName": {"with-policy"}, "PolicyName": {"p"}, "PolicyDocument": {document}})
+	_, iamErr := api.PutUserPolicy(config, url.Values{"UserName": {"with-policy"}, "PolicyName": {"p"}, "PolicyDocument": {document}}, func() error { return nil })
 	require.Nil(t, iamErr)
 	_, iamErr = api.PutGroupPolicy(config, url.Values{"GroupName": {"group"}, "PolicyName": {"p"}, "PolicyDocument": {document}})
 	require.Nil(t, iamErr)
@@ -2104,7 +2104,7 @@ func TestEmbeddedIamPutGetUserPolicyRoundTrip(t *testing.T) {
 		"UserName":       []string{"steward"},
 		"PolicyName":     []string{"steward_policy"},
 		"PolicyDocument": []string{policyJSON},
-	})
+	}, func() error { return nil })
 	assert.Nil(t, iamErr)
 
 	// GetUserPolicy should return the exact document
@@ -2168,7 +2168,7 @@ func TestEmbeddedIamGetUserPolicyMissingName(t *testing.T) {
 		"UserName":       []string{"steward"},
 		"PolicyName":     []string{"read"},
 		"PolicyDocument": []string{`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}`},
-	})
+	}, func() error { return nil })
 	require.Nil(t, iamErr)
 
 	_, iamErr = api.GetUserPolicy(s3cfg, url.Values{
@@ -2192,7 +2192,7 @@ func TestEmbeddedIamGetUserPolicyStoreError(t *testing.T) {
 		"UserName":       []string{"steward"},
 		"PolicyName":     []string{"read"},
 		"PolicyDocument": []string{`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}`},
-	})
+	}, func() error { return nil })
 	require.Nil(t, iamErr)
 
 	api.credentialManager = &credential.CredentialManager{Store: &memory.MemoryStore{}}

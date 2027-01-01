@@ -1530,8 +1530,10 @@ func inlinePolicyErrCode(err error) string {
 	return iam.ErrCodeServiceFailureException
 }
 
-// PutUserPolicy attaches a policy to a user.
-func (e *EmbeddedIamApi) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (*iamPutUserPolicyResponse, *iamError) {
+// PutUserPolicy attaches a policy to a user. persist writes the identity. It runs before
+// the policy is stored if the user has the Admin action of the policy that is replaced:
+// without that policy, the action is not bound to S3 and to a condition any more.
+func (e *EmbeddedIamApi) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values url.Values, persist func() error) (*iamPutUserPolicyResponse, *iamError) {
 	resp := &iamPutUserPolicyResponse{}
 	userName := values.Get("UserName")
 	policyName := values.Get("PolicyName")
@@ -1553,9 +1555,27 @@ func (e *EmbeddedIamApi) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 			continue
 		}
 
+		ctx := context.Background()
+		if slices.Contains(ident.Actions, s3_constants.ACTION_ADMIN) && !slices.Contains(actions, s3_constants.ACTION_ADMIN) {
+			others, recomputeErr := e.recomputeActions(ctx, userName, policyName)
+			if recomputeErr != nil {
+				return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: recomputeErr}
+			}
+			if !slices.Contains(others, s3_constants.ACTION_ADMIN) {
+				if e.credentialManager != nil {
+					if err := e.credentialManager.CheckInlinePolicy(policyDocument); err != nil {
+						return resp, &iamError{Code: inlinePolicyErrCode(err), Error: err}
+					}
+				}
+				ident.Actions = append(others, actions...)
+				if err := persist(); err != nil {
+					return resp, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+				}
+			}
+		}
+
 		// Persist the original policy document for lossless round-trip via GetUserPolicy.
 		// This must succeed before updating ident.Actions to keep both in sync.
-		ctx := context.Background()
 		if e.credentialManager != nil {
 			if storeErr := e.credentialManager.PutUserInlinePolicy(ctx, userName, policyName, policyDocument); storeErr != nil {
 				return resp, &iamError{Code: inlinePolicyErrCode(storeErr), Error: storeErr}
@@ -3413,19 +3433,20 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		changed = false
 	case "PutUserPolicy":
 		userName := values.Get("UserName")
+		persist := func() error { return nil }
+		if e.canPersistIdentity(skipPersist, userName) {
+			persist, changed = func() error { return e.persistIdentity(ctx, s3cfg, userName) }, false
+		}
 		var iamErr *iamError
-		response, iamErr = e.PutUserPolicy(s3cfg, values)
+		response, iamErr = e.PutUserPolicy(s3cfg, values, persist)
 		if iamErr != nil {
 			glog.Errorf("PutUserPolicy: %+v", iamErr.Error)
 			return nil, iamErr
 		}
 		// The policy document is already stored; what remains is the identity's recomputed
 		// Actions, written and propagated for that identity alone.
-		if e.canPersistIdentity(skipPersist, userName) {
-			if err := e.persistIdentity(ctx, s3cfg, userName); err != nil {
-				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
-			}
-			changed = false
+		if err := persist(); err != nil {
+			return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
 		}
 	case "GetUserPolicy":
 		var iamErr *iamError
