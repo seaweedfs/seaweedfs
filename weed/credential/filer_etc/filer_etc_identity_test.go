@@ -449,6 +449,53 @@ func TestFailedRenameKeepsTheUser(t *testing.T) {
 	assert.NotNil(t, storedIdentity(t, server, "alice"))
 }
 
+func TestRenameThatCannotRemoveTheOldRecord(t *testing.T) {
+	ctx := context.Background()
+	identDir := filer.IamConfigDirectory + "/" + IamIdentitiesDirectory
+	unavailable := status.Error(codes.Unavailable, "filer is restarting")
+	rename := func(t *testing.T, beforeDelete func(server *policyTestFilerServer, name string) error) (*policyTestFilerServer, error) {
+		store, server := newPolicyTestStoreWithServer(t)
+		setEntry(server, identDir, "alice.json", []byte(`{"name":"alice"}`))
+		server.beforeDelete = func(_, name string) error { return beforeDelete(server, name) }
+		return server, store.UpdateUser(ctx, "alice", &iam_pb.Identity{Name: "bob"})
+	}
+	remove := func(server *policyTestFilerServer, name string) {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		delete(server.entries, filerEntryKey(identDir, name))
+	}
+
+	t.Run("the new record is taken back", func(t *testing.T) {
+		server, err := rename(t, func(_ *policyTestFilerServer, name string) error {
+			if name == "alice.json" {
+				return unavailable
+			}
+			return nil
+		})
+		require.Error(t, err)
+		assert.NotNil(t, storedIdentity(t, server, "alice"))
+		assert.Nil(t, storedIdentity(t, server, "bob"))
+	})
+
+	t.Run("the request removed it and its answer was lost", func(t *testing.T) {
+		server, err := rename(t, func(server *policyTestFilerServer, name string) error {
+			remove(server, name)
+			return unavailable
+		})
+		require.NoError(t, err)
+		assert.Nil(t, storedIdentity(t, server, "alice"))
+		assert.NotNil(t, storedIdentity(t, server, "bob"))
+	})
+
+	t.Run("another server deletes the user meanwhile", func(t *testing.T) {
+		store, server := newPolicyTestStoreWithServer(t)
+		setEntry(server, identDir, "alice.json", []byte(`{"name":"alice"}`))
+		beforeWrite(server, func() { remove(server, "alice.json") })
+		require.ErrorIs(t, store.UpdateUser(ctx, "alice", &iam_pb.Identity{Name: "bob"}), credential.ErrUserNotFound)
+		assert.Nil(t, storedIdentity(t, server, "bob"))
+	})
+}
+
 func TestRenameKeepsAUserOfTheNewName(t *testing.T) {
 	ctx := context.Background()
 	store, server := newPolicyTestStoreWithServer(t)

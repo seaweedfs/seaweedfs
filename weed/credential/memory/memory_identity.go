@@ -165,7 +165,7 @@ func (store *MemoryStore) UpdateUser(ctx context.Context, username string, ident
 	// Deep copy to avoid mutation issues
 	identityCopy := store.deepCopyIdentity(identity)
 	if identityCopy.Name != username {
-		// Rename: re-key the record, the way filer_etc does (delete old, save new).
+		// Rename: re-key the record.
 		delete(store.users, username)
 	}
 	store.users[identityCopy.Name] = identityCopy

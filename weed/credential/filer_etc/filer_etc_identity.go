@@ -477,12 +477,38 @@ func (store *FilerEtcStore) UpdateUser(ctx context.Context, username string, ide
 			return err
 		}
 		// The old record goes last, so that a failure never loses the user.
-		return store.DeleteUser(ctx, username)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		return store.removeRenamedUser(ctx, username, identity.Name)
 	}
 	if checkFileName(username) != nil {
 		return credential.ErrUserNotFound
 	}
 	return store.putRecord(ctx, IamIdentitiesDirectory, username, identity, nil, credential.ErrUserNotFound)
+}
+
+// removeRenamedUser removes the record under the old name of a user that is stored under the new
+// one. If it cannot, it takes the new record back, so that the rename can be repeated.
+func (store *FilerEtcStore) removeRenamedUser(ctx context.Context, oldName, newName string) error {
+	err := store.DeleteUser(ctx, oldName)
+	if err == nil {
+		return nil
+	}
+	var undoErr error
+	// Not found means that another server has deleted the user.
+	if !errors.Is(err, credential.ErrUserNotFound) {
+		_, undoErr = store.GetUser(ctx, oldName)
+		if errors.Is(undoErr, credential.ErrUserNotFound) {
+			return nil // the failed request did remove it
+		}
+	}
+	if undoErr == nil {
+		undoErr = store.DeleteUser(ctx, newName)
+	}
+	if undoErr != nil {
+		glog.Warningf("user %s may be stored as %s too after a failed rename; delete user %s to repeat it: %v", oldName, newName, newName, undoErr)
+	}
+	return err
 }
 
 func (store *FilerEtcStore) DeleteUser(ctx context.Context, username string) error {
