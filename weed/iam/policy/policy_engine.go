@@ -1557,13 +1557,13 @@ func (e *PolicyEngine) EvaluateStringCondition(block map[string]interface{}, eva
 var serviceKeyPrefixes = []string{"aws", "s3", "s3tables", "s3vectors", "sts", "iam", "kms"}
 
 // isRoundedIn reports whether a policy has the value of a claim as a number that lost digits: one
-// without quotes is a float64, and is stored as one. Other values are text and not numbers.
+// without quotes is a float64, and is stored as one. Other values, and the subject of a token, are text and not numbers.
 func isRoundedIn(key, value string, expectedValues interface{}) bool {
 	const exactBelow = 1 << 53
 	key = strings.ToLower(key)
 	service, _, _ := strings.Cut(key, ":")
 	if slices.Contains(serviceKeyPrefixes, service) && !strings.HasPrefix(key, "aws:principaltag/") ||
-		strings.Trim(value, "0123456789+-.eE") != "" {
+		strings.HasSuffix(key, ":sub") || strings.Trim(value, "0123456789+-.eE") != "" {
 		return false
 	}
 	return slices.ContainsFunc(conditionItems(expectedValues), func(expected interface{}) bool {
