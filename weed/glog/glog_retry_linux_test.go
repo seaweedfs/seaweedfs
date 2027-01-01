@@ -249,6 +249,40 @@ func TestLogGoesOnAfterAFailedRotation(t *testing.T) {
 	}
 }
 
+// The file is replaced when the disk has room again, and the one before is removed.
+func TestTheFileThatStaysSaysThatLinesAreMissing(t *testing.T) {
+	defer func(previous int) { MaxFileCount = previous }(MaxFileCount)
+	toStderr(t)
+	dir := t.TempDir()
+	later := useLogDir(t, dir)
+	MaxFileCount = 1
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Skip(err)
+	}
+	defer full.Close()
+	Info("before")
+	logging.lockAndFlushAll()
+	info := logging.file[infoLog].(*syncBuffer)
+	room := info.file
+	info.file = full
+	Info("lost")
+	logging.lockAndFlushAll()
+
+	info.file = room
+	later(time.Duration(LogRotateHours())*time.Hour + filesRetryInterval)
+	Info("after")
+	got := logFiles(t, dir, "INFO")
+	if strings.Contains(got, "before") {
+		t.Fatalf("the file before is still there:\n%s", got)
+	}
+	for _, want := range []string{"log lines are missing here", "after"} {
+		if strings.Count(got, want) != 1 {
+			t.Errorf("%q is %d times in the log:\n%s", want, strings.Count(got, want), got)
+		}
+	}
+}
+
 // The disk took the file of a severity, and not those of the lower ones.
 func TestLogFilesThatAreMissingAreMadeLater(t *testing.T) {
 	dir := t.TempDir()

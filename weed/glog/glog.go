@@ -1019,14 +1019,8 @@ func (sb *syncBuffer) Sync() error {
 	return sb.file.Sync()
 }
 
-// resume goes on after a failure: with a new file if there is none, and with a
-// line that says what happened.
-func (sb *syncBuffer) resume(now time.Time) error {
-	if sb.file == nil {
-		if err := sb.rotateFile(now); err != nil {
-			return err
-		}
-	}
+// resume goes on after a failure, with a line that says what happened.
+func (sb *syncBuffer) resume() error {
 	msg := fmt.Sprintf("log lines are missing here: %v", sb.failure)
 	var note []byte
 	if sb.nbytes > 0 { // The file may end in the middle of a line.
@@ -1050,12 +1044,6 @@ func (sb *syncBuffer) resume(now time.Time) error {
 
 func (sb *syncBuffer) Write(p []byte) (n int, err error) {
 	now := timeNow()
-	if sb.failure != nil {
-		if err = sb.resume(now); err != nil {
-			sb.logger.exit(err)
-			return 0, err
-		}
-	}
 	// Check if Writer is nil (can happen if rotateFile failed)
 	if sb.Writer == nil {
 		return 0, errors.New("log writer is nil")
@@ -1065,8 +1053,15 @@ func (sb *syncBuffer) Write(p []byte) (n int, err error) {
 	// Time-based rotation: rotate when the file is older than --log_rotate_hours.
 	h := LogRotateHours()
 	timeRotation := h > 0 && !sb.createdAt.IsZero() && now.Sub(sb.createdAt) >= time.Duration(h)*time.Hour
-	if sizeRotation || timeRotation {
+	if sb.file == nil || sizeRotation || timeRotation { // There is no file after a failed rotation.
 		if err := sb.rotateFile(now); err != nil {
+			sb.logger.exit(err)
+			return 0, err
+		}
+	}
+	// After the rotation, which may remove the file before.
+	if sb.failure != nil {
+		if err = sb.resume(); err != nil {
 			sb.logger.exit(err)
 			return 0, err
 		}
