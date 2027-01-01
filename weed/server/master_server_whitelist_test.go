@@ -7,6 +7,9 @@ import (
 	"testing"
 
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/sequence"
+	"github.com/seaweedfs/seaweedfs/weed/topology"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -27,11 +30,13 @@ func TestFollowerChecksWhiteListOfItsClients(t *testing.T) {
 	defer leader.Close()
 
 	r := mux.NewRouter()
-	ms := NewMasterServer(r, &MasterOption{Master: "127.0.0.1:9333", WhiteList: []string{"10.0.0.1"}}, nil)
-	defer ms.stopWritableChanges()
-	ms.Topo.RaftServerAccessLock.Lock()
+	ms := &MasterServer{
+		option: &MasterOption{Master: "127.0.0.1:9333"},
+		Topo:   topology.NewTopology("topo", sequence.NewMemorySequencer(), 1024, 5, false),
+		guard:  security.NewGuard([]string{"10.0.0.1"}, "", 0, "", 0, "", ""),
+	}
 	ms.Topo.RaftServer = ledFollowerRaftServer{leader: leader.Listener.Addr().String()}
-	ms.Topo.RaftServerAccessLock.Unlock()
+	ms.registerRoutes(r)
 
 	serve := func(path, remoteAddr string) int {
 		req := httptest.NewRequest(http.MethodDelete, path, nil)

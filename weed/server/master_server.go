@@ -2,8 +2,8 @@ package weed_server
 
 import (
 	"context"
-	"errors"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httputil"
@@ -263,6 +263,31 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 
 	ms.guard = security.NewGuard(append(ms.option.WhiteList, whiteList...), signingKey, expiresAfterSec, readSigningKey, readExpiresAfterSec, "", "")
 
+	ms.registerRoutes(r)
+
+	ms.Topo.SetAdminServerConnectedFunc(ms.isAdminServerConnectedFunc)
+	ms.Topo.StartRefreshWritableVolumes(
+		ms.grpcDialOption,
+		ms.option.GarbageThreshold,
+		ms.option.MaxParallelVacuumPerServer,
+		ms.option.MaxParallelVacuumPerRack,
+		topology.VolumeGrowStrategy.Threshold,
+		ms.preallocateSize,
+		time.Duration(ms.option.VacuumIntervalSeconds)*time.Second,
+		time.Duration(ms.option.VacuumDeleteEmptyAfterSeconds)*time.Second,
+	)
+
+	ms.ProcessGrowRequest()
+
+	if !option.IsFollower {
+		ms.startAdminScripts()
+	}
+
+	stats.MasterStartTimeSeconds.Set(float64(time.Now().Unix()))
+	return ms
+}
+
+func (ms *MasterServer) registerRoutes(r *mux.Router) {
 	handleStaticResources2(r)
 	r.HandleFunc("/healthz", requestIDMiddleware(ms.healthzHandler)).Methods(http.MethodGet, http.MethodHead)
 	r.HandleFunc("/readyz", requestIDMiddleware(ms.readyzHandler)).Methods(http.MethodGet, http.MethodHead)
@@ -285,27 +310,6 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 		*/
 		r.HandleFunc("/{fileId}", requestIDMiddleware(ms.redirectHandler))
 	}
-
-	ms.Topo.SetAdminServerConnectedFunc(ms.isAdminServerConnectedFunc)
-	ms.Topo.StartRefreshWritableVolumes(
-		ms.grpcDialOption,
-		ms.option.GarbageThreshold,
-		ms.option.MaxParallelVacuumPerServer,
-		ms.option.MaxParallelVacuumPerRack,
-		topology.VolumeGrowStrategy.Threshold,
-		ms.preallocateSize,
-		time.Duration(ms.option.VacuumIntervalSeconds)*time.Second,
-		time.Duration(ms.option.VacuumDeleteEmptyAfterSeconds)*time.Second,
-	)
-
-	ms.ProcessGrowRequest()
-
-	if !option.IsFollower {
-		ms.startAdminScripts()
-	}
-
-	stats.MasterStartTimeSeconds.Set(float64(time.Now().Unix()))
-	return ms
 }
 
 func (ms *MasterServer) healthzHandler(w http.ResponseWriter, r *http.Request) {
