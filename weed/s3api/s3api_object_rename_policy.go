@@ -56,6 +56,10 @@ func (s3a *S3ApiServer) authorizeRenamedObject(r *http.Request, bucket, dstObjec
 			}
 		}
 	}
+	// The bucket policy also counts with authentication off, as for a PUT.
+	if errCode, _ := s3a.checkPolicyWithEntry(put, bucket, dstObject, string(s3_constants.ACTION_WRITE), "", readObjectEntry(replaced.GetExtended())); errCode != s3err.ErrNone {
+		return errCode
+	}
 	if setsACL {
 		return s3a.checkPutObjectACLPolicy(put, bucket, dstObject)
 	}
