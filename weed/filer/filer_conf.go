@@ -269,6 +269,18 @@ func (rules StorageRules) WormEnforced(path string, enforcedAtTsNs int64) bool {
 	return time.Since(time.Unix(0, enforcedAtTsNs)).Seconds() < float64(rule.WormRetentionTimeSeconds)
 }
 
+// WormFrom returns the length from which on a parent of path, or path, can be
+// under a WORM rule, and false if none is.
+func (rules StorageRules) WormFrom(path string) (length int, found bool) {
+	rules.trie.MatchPrefix([]byte(path), func(_ []byte, rule *filer_pb.FilerConf_PathConf) bool {
+		if n := len(rule.LocationPrefix); rule.GetWorm() && (!found || n < length) {
+			length, found = n, true
+		}
+		return true
+	})
+	return length, found
+}
+
 // IntersectsWorm reports whether a WORM rule covers dir or anything below it.
 func (fc *FilerConf) IntersectsWorm(dir string) bool {
 	return fc.Snapshot().IntersectsWorm(dir)

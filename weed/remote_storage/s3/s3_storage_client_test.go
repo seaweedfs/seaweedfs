@@ -741,7 +741,17 @@ func TestS3DeleteBucketOfAMissingBucketSucceeds(t *testing.T) {
 			client := newS3ClientWithTransport(t, &errorRoundTripper{statusCode: tt.statusCode, code: tt.code}, false)
 			err := client.DeleteBucket("bucket")
 			require.Equal(t, tt.wantErr, err != nil, "DeleteBucket: %v", err)
+			require.Equal(t, tt.code == "BucketNotEmpty", errors.Is(err, remote_storage.ErrBucketNotEmpty))
 		})
+	}
+}
+
+func TestS3ListDirectoryOfAMissingBucket(t *testing.T) {
+	for code, missing := range map[string]bool{"NoSuchBucket": true, "AccessDenied": false} {
+		client := newS3ClientWithTransport(t, &errorRoundTripper{statusCode: http.StatusNotFound, code: code}, false)
+		err := client.ListDirectory(context.Background(), &remote_pb.RemoteStorageLocation{Bucket: "bucket", Path: "/"}, nil)
+		require.Error(t, err)
+		require.Equal(t, missing, errors.Is(err, remote_storage.ErrBucketNotFound), "%v", err)
 	}
 }
 

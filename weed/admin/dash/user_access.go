@@ -179,6 +179,7 @@ func (t accessTarget) label() string {
 type userAction struct {
 	service, resource string
 	everyService      bool
+	allOfS3           bool
 	bucket            string // can be a pattern, and is empty for all of them
 }
 
@@ -188,7 +189,8 @@ func parseUserAction(action string) userAction {
 	switch operation {
 	case "s3", "s3tables", "s3vectors", "iam", "sts":
 		parsed.service = operation
-		_, resource, _ = strings.Cut(resource, ":")
+		operation, resource, _ = strings.Cut(resource, ":")
+		parsed.allOfS3 = parsed.service == "s3" && operation == "*"
 	case "*", s3_constants.ACTION_ADMIN:
 		parsed.everyService = true
 	}
@@ -221,7 +223,9 @@ func (a userAction) within(target accessTarget) bool {
 }
 
 func (a userAction) covers(target accessTarget) bool {
-	return (a.everyService || a.service == target.service) && (a.resource == "" || resourceCovers(a.resource, target))
+	// S3 Tables and S3 Vectors take s3:* without a resource for their own.
+	everyService := a.everyService || a.allOfS3 && a.resource == ""
+	return (everyService || a.service == target.service) && (a.resource == "" || resourceCovers(a.resource, target))
 }
 
 // removedTargets returns what an action in before gives access to, if after
@@ -232,9 +236,15 @@ func removedTargets(before, after []string) (targets []accessTarget) {
 			continue
 		}
 		parsed := parseUserAction(action)
-		target := accessTarget{service: parsed.service, bucket: parsed.bucket}
-		if parsed.service != "iam" && parsed.service != "sts" && !slices.Contains(targets, target) {
-			targets = append(targets, target)
+		services := []string{parsed.service}
+		if parsed.everyService || parsed.allOfS3 && parsed.resource == "" {
+			services = []string{"s3", "s3tables", "s3vectors"}
+		}
+		for _, service := range services {
+			target := accessTarget{service: service, bucket: parsed.bucket}
+			if service != "iam" && service != "sts" && !slices.Contains(targets, target) {
+				targets = append(targets, target)
+			}
 		}
 	}
 	return targets

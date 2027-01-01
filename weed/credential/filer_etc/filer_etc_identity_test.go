@@ -454,3 +454,116 @@ func TestPartialMigrationLeavesAFinishedMigrationAlone(t *testing.T) {
 	require.Len(t, cfg.Identities, 1)
 	assert.Equal(t, "alice", cfg.Identities[0].Name)
 }
+
+func TestFailedRenameKeepsTheUser(t *testing.T) {
+	ctx := context.Background()
+	store, server := newPolicyTestStoreWithServer(t)
+	setEntry(server, filer.IamConfigDirectory+"/"+IamIdentitiesDirectory, "alice.json", []byte(`{"name":"alice","credentials":[{"accessKey":"AK","secretKey":"SK"}]}`))
+	server.beforeCreate = func(string, string) error { return status.Error(codes.Unavailable, "filer is restarting") }
+
+	identity, err := store.GetUser(ctx, "alice")
+	require.NoError(t, err)
+	identity.Name = "bob"
+	require.Error(t, store.UpdateUser(ctx, "alice", identity))
+	assert.NotNil(t, storedIdentity(t, server, "alice"))
+}
+
+func TestRenameThatCannotRemoveTheOldRecord(t *testing.T) {
+	ctx := context.Background()
+	identDir := filer.IamConfigDirectory + "/" + IamIdentitiesDirectory
+	unavailable := status.Error(codes.Unavailable, "filer is restarting")
+	rename := func(t *testing.T, beforeDelete func(server *policyTestFilerServer, name string) error) (*policyTestFilerServer, error) {
+		store, server := newPolicyTestStoreWithServer(t)
+		setEntry(server, identDir, "alice.json", []byte(`{"name":"alice"}`))
+		server.beforeDelete = func(_, name string) error { return beforeDelete(server, name) }
+		return server, store.UpdateUser(ctx, "alice", &iam_pb.Identity{Name: "bob"})
+	}
+	remove := func(server *policyTestFilerServer, name string) {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		delete(server.entries, filerEntryKey(identDir, name))
+	}
+
+	t.Run("the new record is taken back", func(t *testing.T) {
+		server, err := rename(t, func(_ *policyTestFilerServer, name string) error {
+			if name == "alice.json" {
+				return unavailable
+			}
+			return nil
+		})
+		require.Error(t, err)
+		assert.NotNil(t, storedIdentity(t, server, "alice"))
+		assert.Nil(t, storedIdentity(t, server, "bob"))
+	})
+
+	for _, when := range []string{"alice.json", "bob.json"} {
+		t.Run("another user has the new name before the delete of "+when, func(t *testing.T) {
+			server, err := rename(t, func(server *policyTestFilerServer, name string) error {
+				if name == when {
+					setEntry(server, identDir, "bob.json", []byte(`{"name":"bob","actions":["Read:b"]}`))
+				}
+				if name == "alice.json" {
+					return unavailable
+				}
+				return nil
+			})
+			require.Error(t, err)
+			assert.NotNil(t, storedIdentity(t, server, "alice"))
+			assert.Equal(t, []string{"Read:b"}, storedIdentity(t, server, "bob").GetActions())
+		})
+	}
+
+	t.Run("another server saves the same record under the new name", func(t *testing.T) {
+		server, err := rename(t, func(server *policyTestFilerServer, name string) error {
+			if name != "alice.json" {
+				return nil
+			}
+			server.mu.Lock()
+			defer server.mu.Unlock()
+			server.entries[filerEntryKey(identDir, "bob.json")].Attributes.MtimeNs++
+			return unavailable
+		})
+		require.Error(t, err)
+		assert.NotNil(t, storedIdentity(t, server, "bob"))
+	})
+
+	t.Run("the request removed it and its answer was lost", func(t *testing.T) {
+		server, err := rename(t, func(server *policyTestFilerServer, name string) error {
+			remove(server, name)
+			return unavailable
+		})
+		require.NoError(t, err)
+		assert.Nil(t, storedIdentity(t, server, "alice"))
+		assert.NotNil(t, storedIdentity(t, server, "bob"))
+	})
+
+	t.Run("another server deletes the user meanwhile", func(t *testing.T) {
+		store, server := newPolicyTestStoreWithServer(t)
+		setEntry(server, identDir, "alice.json", []byte(`{"name":"alice"}`))
+		beforeWrite(server, func() { remove(server, "alice.json") })
+		require.ErrorIs(t, store.UpdateUser(ctx, "alice", &iam_pb.Identity{Name: "bob"}), credential.ErrUserNotFound)
+		assert.Nil(t, storedIdentity(t, server, "bob"))
+	})
+}
+
+func TestRenameWhoseCreateLostItsAnswer(t *testing.T) {
+	ctx := context.Background()
+	store, server := newPolicyTestStoreWithServer(t)
+	require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "alice", Actions: []string{"Read:a"}}))
+	server.afterCreate = func(string, string) error { return status.Error(codes.Unavailable, "filer is restarting") }
+
+	require.NoError(t, store.UpdateUser(ctx, "alice", &iam_pb.Identity{Name: "bob", Actions: []string{"Read:a"}}))
+	assert.Nil(t, storedIdentity(t, server, "alice"))
+	assert.Equal(t, []string{"Read:a"}, storedIdentity(t, server, "bob").GetActions())
+}
+
+func TestRenameKeepsAUserOfTheNewName(t *testing.T) {
+	ctx := context.Background()
+	store, server := newPolicyTestStoreWithServer(t)
+	for _, name := range []string{"alice", "bob"} {
+		require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: name, Actions: []string{"Read:" + name}}))
+	}
+	require.ErrorIs(t, store.UpdateUser(ctx, "alice", &iam_pb.Identity{Name: "bob"}), credential.ErrUserAlreadyExists)
+	assert.NotNil(t, storedIdentity(t, server, "alice"))
+	assert.Equal(t, []string{"Read:bob"}, storedIdentity(t, server, "bob").GetActions())
+}

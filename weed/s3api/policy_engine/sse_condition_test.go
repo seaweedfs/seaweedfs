@@ -2,6 +2,7 @@ package policy_engine
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -157,6 +158,21 @@ func TestSSENullConditionPresent(t *testing.T) {
 	// Deny condition not matched; no explicit Allow → Indeterminate
 	if result == PolicyResultDeny {
 		t.Errorf("expected non-Deny when SSE header present, got Deny")
+	}
+}
+
+// An empty header asks for no encryption, so it is absent to the policy too.
+func TestSSEEmptyHeaderIsAbsent(t *testing.T) {
+	for _, header := range []string{"X-Amz-Server-Side-Encryption", "X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id", "X-Amz-Server-Side-Encryption-Customer-Algorithm"} {
+		engine := newEngineWithPolicy(t, strings.ReplaceAll(requiresSSEPolicy, "s3:x-amz-server-side-encryption", "s3:"+strings.ToLower(header)))
+		for value, want := range map[string]PolicyEvaluationResult{"": PolicyResultDeny, "AES256": PolicyResultIndeterminate} {
+			req, _ := http.NewRequest(http.MethodPut, "/test-bucket/object.txt", nil)
+			req.RemoteAddr = "1.2.3.4:1234"
+			req.Header.Set(header, value)
+			if got := engine.EvaluatePolicyForRequest("test-bucket", "object.txt", "PutObject", "*", req); got != want {
+				t.Errorf("%s %q: got %v, want %v", header, value, got, want)
+			}
+		}
 	}
 }
 

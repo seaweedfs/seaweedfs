@@ -34,7 +34,7 @@ import (
 )
 
 // oidcIssuer signs tokens whose claims include some named like the gateway's keys.
-func oidcIssuer(t *testing.T) (issuer string, sign func(sub string) string) {
+func oidcIssuer(t *testing.T) (issuer string, sign func(sub string, groups ...string) string) {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
@@ -45,12 +45,16 @@ func oidcIssuer(t *testing.T) (issuer string, sign func(sub string) string) {
 		}}})
 	}))
 	t.Cleanup(server.Close)
-	return server.URL, func(sub string) string {
-		token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+	return server.URL, func(sub string, groups ...string) string {
+		claims := jwt.MapClaims{
 			"iss": server.URL, "aud": "test-client", "sub": sub,
 			"exp": time.Now().Add(time.Hour).Unix(), "iat": time.Now().Unix(),
 			"aws:username": "claimed", "aws:userid": "claimed",
-		})
+		}
+		if len(groups) > 0 {
+			claims["groups"] = groups
+		}
+		token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 		token.Header["kid"] = "k"
 		signed, err := token.SignedString(key)
 		require.NoError(t, err)

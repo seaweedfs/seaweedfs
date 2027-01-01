@@ -173,7 +173,11 @@ func NewVolumeServer(adminMux, publicMux *http.ServeMux, ip string,
 		vs.vacuumCommitSlots = make(chan struct{}, maxParallelVacuumCommits)
 	}
 
-	whiteList = append(whiteList, util.StringSplit(v.GetString("guard.white_list"), ",")...)
+	whiteList = append(whiteList, security.WhiteListSetting(v)...)
+	vs.guard = security.NewGuard(whiteList, signingKey, expiresAfterSec, readSigningKey, readExpiresAfterSec, v.GetString("jwt.signing.previous_key"), v.GetString("jwt.signing.read.previous_key"))
+	if err := vs.guard.CheckWhiteList(); err != nil {
+		glog.Fatal(err)
+	}
 	// Copy the caller's slice so subsequent external mutation cannot desync
 	// SeedMasterNodes from the frozen lookup set built below.
 	seedMasters := make([]pb.ServerAddress, len(masterNodes))
@@ -190,7 +194,6 @@ func NewVolumeServer(adminMux, publicMux *http.ServeMux, ip string,
 	vs.store.SetVolumeLoadGuard(vs.volumeLoadGuard)
 	vs.store.MasterFn = vs.getCurrentMaster
 	vs.store.SetSyncBatchOption(syncBatch)
-	vs.guard = security.NewGuard(whiteList, signingKey, expiresAfterSec, readSigningKey, readExpiresAfterSec, v.GetString("jwt.signing.previous_key"), v.GetString("jwt.signing.read.previous_key"))
 
 	handleStaticResources(adminMux)
 	adminMux.HandleFunc("/status", requestIDMiddleware(vs.statusHandler))
@@ -250,8 +253,7 @@ func (vs *VolumeServer) Reload() {
 	glog.V(0).Infoln("Reload volume server...")
 
 	util.LoadConfiguration("security", false)
-	v := util.GetViper()
-	vs.guard.UpdateWhiteList(append(vs.whiteList, util.StringSplit(v.GetString("guard.white_list"), ",")...))
+	vs.guard.ReloadWhiteList(vs.whiteList)
 	vs.guard.ReloadSigningKeys("jwt.signing")
 }
 

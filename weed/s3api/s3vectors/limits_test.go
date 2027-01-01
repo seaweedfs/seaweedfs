@@ -9,9 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -150,21 +150,18 @@ func TestVectorLimitsCountChunkedBodyBytes(t *testing.T) {
 	}
 }
 
-type admissionAuth struct {
-	started, release chan struct{}
-	calls            atomic.Int32
-}
+// bodyAuth reads the body, as for a request that does not declare its hash, if
+// the request has the header Read.
+type bodyAuth struct{}
 
-func (a *admissionAuth) DefaultAllow() bool { return true }
-func (a *admissionAuth) AuthenticateRequest(r *http.Request) (string, interface{}, s3err.ErrorCode) {
-	a.calls.Add(1)
-	_, _ = io.ReadAll(r.Body)
-	if r.Header.Get("Block") != "" {
-		close(a.started)
-		select {
-		case <-a.release:
-		case <-r.Context().Done():
+func (bodyAuth) DefaultAllow() bool { return true }
+func (bodyAuth) AuthenticateRequest(r *http.Request) (string, interface{}, s3err.ErrorCode) {
+	if r.Header.Get("Read") != "" {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			return "", nil, s3err.ErrInternalError
 		}
+		r.Body = io.NopCloser(bytes.NewReader(data))
 	}
 	if r.Header.Get("Deny") != "" {
 		return "", nil, s3err.ErrSignatureDoesNotMatch
@@ -172,56 +169,92 @@ func (a *admissionAuth) AuthenticateRequest(r *http.Request) (string, interface{
 	return "tester", nil, s3err.ErrNone
 }
 
-func TestVectorAdmissionBoundsBufferingBeforeAuthentication(t *testing.T) {
+func TestVectorAdmissionBoundsRequestsAndBytes(t *testing.T) {
+	ended, end := context.WithCancel(t.Context())
+	end()
 	for _, tc := range []struct {
 		name            string
 		requests, bytes int64
 		chunked         bool
+		refusal         string
 	}{
-		{"request count", 1, 10, false},
-		{"byte count", 2, 2, false},
-		{"chunked body", 2, 2, true},
+		{"request count", 1, 100, false, context.Canceled.Error()},
+		{"byte count", 2, 2, false, errRequestBodyTimeout.Error()},
+		{"chunked body", 2, 2, true, errRequestBodyTimeout.Error()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			auth := &admissionAuth{started: make(chan struct{}), release: make(chan struct{})}
-			server := NewServer(nil, auth, nil)
+			server := NewServer(nil, bodyAuth{}, nil)
 			server.SetRequestLimits(tc.requests, tc.bytes)
-			handler := server.Auth(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
-			request := func() *http.Request {
-				r := httptest.NewRequest(http.MethodPost, "/PutVectors", strings.NewReader("{}"))
+			started, release := make(chan struct{}), make(chan struct{})
+			var calls atomic.Int32
+			handler := server.Auth(func(w http.ResponseWriter, r *http.Request) {
+				if body, _ := io.ReadAll(r.Body); string(body) != "{}" {
+					t.Errorf("the handler got the body %q", body)
+				}
+				if calls.Add(1) == 1 {
+					close(started)
+					<-release
+				}
+				w.WriteHeader(http.StatusNoContent)
+			})
+			serve := func(ctx context.Context, header string) (int, string) {
+				r := httptest.NewRequest(http.MethodPost, "/PutVectors", strings.NewReader("{}")).WithContext(ctx)
+				r.Header.Set(header, "true")
 				if tc.chunked {
 					r.ContentLength = -1
 				}
-				return r
+				w := httptest.NewRecorder()
+				handler(w, r)
+				return w.Code, w.Body.String()
 			}
-			first := request()
-			first.Header.Set("Block", "true")
-			firstCtx, cancelFirst := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancelFirst()
 			done := make(chan struct{})
-			go func() { defer close(done); handler(httptest.NewRecorder(), first.WithContext(firstCtx)) }()
-			select {
-			case <-auth.started:
-			case <-firstCtx.Done():
-				t.Fatal("first request did not enter authentication")
+			go func() { defer close(done); serve(t.Context(), "Read") }()
+			<-started
+			if code, body := serve(ended, "Read"); code != http.StatusRequestTimeout || calls.Load() != 1 || !strings.Contains(body, tc.refusal) {
+				t.Errorf("a request over the limit: status %d, calls %d, %s", code, calls.Load(), body)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-			defer cancel()
-			waiting := httptest.NewRecorder()
-			handler(waiting, request().WithContext(ctx))
-			if waiting.Code != http.StatusRequestTimeout || auth.calls.Load() != 1 {
-				t.Fatalf("waiting request buffered/authenticated: status %d, calls %d", waiting.Code, auth.calls.Load())
-			}
-			close(auth.release)
+			close(release)
 			<-done
-			denied := request()
-			denied.Header.Set("Deny", "true")
-			handler(httptest.NewRecorder(), denied.WithContext(firstCtx))
-			after := httptest.NewRecorder()
-			handler(after, request().WithContext(firstCtx))
-			if after.Code != http.StatusNoContent || auth.calls.Load() != 3 {
-				t.Fatalf("capacity leaked after success/failure: status %d, calls %d", after.Code, auth.calls.Load())
+			if code, _ := serve(ended, "Deny"); code != http.StatusForbidden {
+				t.Errorf("denied request: status %d", code)
 			}
+			if code, _ := serve(t.Context(), "Read"); code != http.StatusNoContent {
+				t.Errorf("request after the others: status %d", code)
+			}
+		})
+	}
+}
+
+// Bodies that are still on their way, more of them than there are slots and
+// with more declared bytes than the limit, leave room for a complete request.
+func TestVectorRequestsPassBodiesOnTheirWay(t *testing.T) {
+	for _, header := range []string{"Read", "Declared"} {
+		t.Run(header, func(t *testing.T) {
+			server := NewServer(nil, bodyAuth{}, nil)
+			server.SetRequestLimits(1, 1000)
+			handler := server.Auth(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+			var slow sync.WaitGroup
+			var senders []*io.PipeWriter
+			for range 5 {
+				sent, sender := io.Pipe()
+				senders = append(senders, sender)
+				r := httptest.NewRequest(http.MethodPost, "/PutVectors", sent)
+				r.ContentLength = 400
+				r.Header.Set(header, "true")
+				slow.Go(func() { handler(httptest.NewRecorder(), r) })
+				_, _ = sender.Write([]byte("{")) // returns once the server reads the body
+			}
+			r := httptest.NewRequest(http.MethodPost, "/PutVectors", strings.NewReader("{}"))
+			r.Header.Set(header, "true")
+			w := httptest.NewRecorder()
+			handler(w, r)
+			if w.Code != http.StatusNoContent {
+				t.Errorf("status %d", w.Code)
+			}
+			for _, sender := range senders {
+				sender.Close()
+			}
+			slow.Wait()
 		})
 	}
 }

@@ -159,7 +159,12 @@ func (v *Volume) dropCancelledWrite(n *needle.Needle, offset uint64) error {
 		return err
 	}
 	tombstone := &needle.Needle{Id: n.Id, Cookie: n.Cookie, LastModified: uint64(time.Now().Unix())}
-	if _, err := v.doDeleteRequest(tombstone); err != nil {
+	_, tombstoneOffset, tombstoned, err := v.appendDeleteRequest(tombstone)
+	if err == nil && tombstoned {
+		// The delete was answered already, so the tombstone stays in any case.
+		err = v.publishDeleteRequest(tombstone, tombstoneOffset, nil)
+	}
+	if err != nil {
 		return err
 	}
 	return cancelled

@@ -320,9 +320,6 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 	if errCode == s3err.ErrNone && aclsDisabled {
 		errCode = s3err.ErrAccessControlListNotSupported
 	}
-	if errCode == s3err.ErrNone {
-		errCode = rejectPublicGrants(bucketConfig, grants)
-	}
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -359,6 +356,9 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 			return false, errObjectWrittenDuringUpdate
 		}
 		if err := refusal(s3a.recheckPolicyWithObjectEntry(r, bucket, object, putAction, current.Extended, "PutObjectAclHandler")); err != nil {
+			return false, err
+		}
+		if err := refusal(s3a.mayStoreGrants(bucket, grants)); err != nil {
 			return false, err
 		}
 		previousACL = append([]byte(nil), current.GetExtended()[s3_constants.ExtAmzAclKey]...)

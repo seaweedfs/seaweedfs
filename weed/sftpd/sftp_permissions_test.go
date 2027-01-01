@@ -4,14 +4,12 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"os"
 	"path"
 	"strings"
 	"testing"
 
 	"github.com/pkg/sftp"
-	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security/user"
 	"google.golang.org/grpc"
@@ -82,10 +80,6 @@ func TestIsPathInHomeDirectorySiblingPrefix(t *testing.T) {
 // the parent directory's: a file the user cannot write stays read-only even
 // in a writable directory. Missing paths still defer to the parent directory.
 func TestNewFileWriterChecksTargetFile(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{
 		"/":                       {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
 		"/home":                   {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
@@ -95,14 +89,8 @@ func TestNewFileWriterChecksTargetFile(t *testing.T) {
 		"/home/alice/nested":      {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
 		"/home/alice/nested/ok.f": {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
 	}}
-	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	fs := &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, filer),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
 			Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice",
@@ -148,10 +136,6 @@ func TestNewFileWriterChecksTargetFile(t *testing.T) {
 // makeDir and a committed upload must refuse a parent that is missing, and a
 // parent removed while an upload buffered must fail the close too.
 func TestRequireParentDirEnforced(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{
 		"/":               {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
 		"/home":           {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
@@ -159,14 +143,8 @@ func TestRequireParentDirEnforced(t *testing.T) {
 		"/home/alice/d":   {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
 		"/home/alice/a.t": {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
 	}}
-	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	fs := &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, filer),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
 			Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice",
@@ -217,10 +195,6 @@ func TestRequireParentDirEnforced(t *testing.T) {
 // mkdir of a taken name fails instead of replacing the entry, file or
 // directory alike: the create is exclusive, so a concurrent creator wins.
 func TestMakeDirExistingPath(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{
 		"/":               {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
 		"/home":           {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
@@ -228,14 +202,8 @@ func TestMakeDirExistingPath(t *testing.T) {
 		"/home/alice/d":   {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
 		"/home/alice/a.t": {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
 	}}
-	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	fs := &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, filer),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
 			Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice",
@@ -262,10 +230,6 @@ func TestMakeDirExistingPath(t *testing.T) {
 // A request naming a path that is not valid UTF-8 fails without touching the
 // entry under the "_"-substituted name.
 func TestInvalidUTF8NameRejected(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{
 		"/":               {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
 		"/home":           {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
@@ -273,14 +237,8 @@ func TestInvalidUTF8NameRejected(t *testing.T) {
 		"/home/alice/a.t": {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
 		"/home/alice/b_":  {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
 	}}
-	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	fs := &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, filer),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
 			Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice",
@@ -321,24 +279,14 @@ func TestInvalidUTF8NameRejected(t *testing.T) {
 // over a read-only file deletes it, so it requires delete permission on the
 // target file itself, not only write permission on the target directory.
 func TestRenameEntryChecksTargetFile(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{
 		"/home/alice":            {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
 		"/home/alice/own.txt":    {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
 		"/home/alice/ok.txt":     {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
 		"/home/alice/locked.txt": {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
 	}}
-	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	fs := &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, filer),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
 			Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice",
@@ -371,23 +319,13 @@ func TestRenameEntryChecksTargetFile(t *testing.T) {
 // it: after /sub moves to /sub2, /sub/ro.txt no longer matches its read-only
 // ACL, so the move is denied unless the destination grants no new access.
 func TestRenameEntryKeepsNestedAcl(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{
 		"/home/alice":            {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
 		"/home/alice/sub":        {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
 		"/home/alice/sub/ro.txt": {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
 	}}
-	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	fs := &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, filer),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
 			Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice",
@@ -408,19 +346,9 @@ func TestRenameEntryKeepsNestedAcl(t *testing.T) {
 }
 
 func TestCheckFilePermissionMissingAncestorsTerminates(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{}}
-	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	fs := &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, filer),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user:           &user.User{Username: "alice", Uid: 1000, HomeDir: "/home/alice"},
 	}
@@ -500,10 +428,6 @@ func (f *permissionTestFiler) CreateEntry(_ context.Context, req *filer_pb.Creat
 // ACL paths configured under the destination (deeper grants), while configured
 // paths without a real entry do not block the rename.
 func TestRenameEntryKeepsInheritedAndDestinationAcl(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{
 		"/home/alice":                   {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
 		"/home/alice/restricted":        {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
@@ -513,14 +437,8 @@ func TestRenameEntryKeepsInheritedAndDestinationAcl(t *testing.T) {
 		"/home/alice/sub/locked/secret": {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
 		"/home/alice/sub3":              {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
 	}}
-	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	fs := &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, filer),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
 			Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice",
@@ -550,24 +468,14 @@ func TestRenameEntryKeepsInheritedAndDestinationAcl(t *testing.T) {
 // configured ACL restricts that name itself. Without the scoped check a user
 // holding write+rename but not delete could no longer move files to new names.
 func TestRenameEntryNewNameNeedsNoDelete(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{
 		"/home/alice":               {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
 		"/home/alice/own.txt":       {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
 		"/home/alice/existing.txt":  {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
 		"/home/alice/removable.txt": {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
 	}}
-	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	fs := &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, filer),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
 			Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice",
@@ -598,10 +506,6 @@ func TestRenameEntryNewNameNeedsNoDelete(t *testing.T) {
 // not proof that the entry is missing, so it must stop the rename instead of
 // skipping the comparison.
 func TestRenameEntryFailsClosedOnLookupError(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	filer := &permissionTestFiler{
 		entries: map[string]*filer_pb.Entry{
 			"/home/alice":            {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
@@ -612,14 +516,8 @@ func TestRenameEntryFailsClosedOnLookupError(t *testing.T) {
 			"/home/alice/sub/ro.txt": status.Error(codes.Unavailable, "filer unavailable"),
 		},
 	}
-	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	fs := &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, filer),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
 			Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice",
@@ -630,7 +528,7 @@ func TestRenameEntryFailsClosedOnLookupError(t *testing.T) {
 		},
 	}
 
-	err = fs.renameEntry("/home/alice/sub", "/home/alice/sub2", true)
+	err := fs.renameEntry("/home/alice/sub", "/home/alice/sub2", true)
 	if err == nil || errors.Is(err, os.ErrPermission) {
 		t.Errorf("expected rename to fail closed on a lookup error, got %v", err)
 	}
@@ -644,23 +542,13 @@ func TestRenameEntryFailsClosedOnLookupError(t *testing.T) {
 // directory listing: moving a subtree whose ACL withholds read/list into a
 // readable destination would expose its contents.
 func TestRenameEntryKeepsReadAndListAcl(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{
 		"/home/alice":              {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
 		"/home/alice/noread":       {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
 		"/home/alice/noread/f.txt": {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
 	}}
-	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	fs := &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, filer),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
 			Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice",
@@ -682,23 +570,13 @@ func TestRenameEntryKeepsReadAndListAcl(t *testing.T) {
 // its file children would become readable even though the directory check
 // passes.
 func TestRenameEntryKeepsFileChildAcl(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{
 		"/home/alice":                    {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
 		"/home/alice/private":            {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
 		"/home/alice/private/secret.txt": {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
 	}}
-	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	fs := &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, filer),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
 			Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice",
@@ -722,10 +600,6 @@ func TestRenameEntryKeepsFileChildAcl(t *testing.T) {
 // gap between the check and the move must not be silently overwritten: the
 // filer is asked to fail the rename when the target appears.
 func TestRenameEntryRejectsConcurrentTarget(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	filer := &permissionTestFiler{
 		entries: map[string]*filer_pb.Entry{
 			"/home/alice":         {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
@@ -735,14 +609,8 @@ func TestRenameEntryRejectsConcurrentTarget(t *testing.T) {
 			"/home/alice/taken.txt": {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
 		},
 	}
-	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	fs := &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, filer),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
 			Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice",
@@ -775,10 +643,6 @@ func TestRenameReplacesOnlyWithPosixRename(t *testing.T) {
 		{name: "posix-rename onto a file", rename: (*sftp.Client).PosixRename, target: "/data/b", replaced: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			lis, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("listen: %v", err)
-			}
 			a := &filer_pb.Entry{Name: "a", Attributes: &filer_pb.FuseAttributes{}}
 			b := &filer_pb.Entry{Name: "b", Attributes: &filer_pb.FuseAttributes{}}
 			filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{
@@ -786,14 +650,8 @@ func TestRenameReplacesOnlyWithPosixRename(t *testing.T) {
 				"/data/a": a,
 				"/data/b": b,
 			}}
-			grpcServer := grpc.NewServer()
-			filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
-			go func() { _ = grpcServer.Serve(lis) }()
-			t.Cleanup(grpcServer.Stop)
-
-			_, port, _ := net.SplitHostPort(lis.Addr().String())
 			client := newTestClient(t, &SftpServer{
-				filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+				filerAddr:      serveGrpc(t, filer),
 				grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 				user:           &user.User{Username: "root", HomeDir: "/"},
 			})
@@ -811,10 +669,6 @@ func TestRenameReplacesOnlyWithPosixRename(t *testing.T) {
 // A directory that still holds the target of a symlink it replaced is checked
 // as itself, and a dangling symlink is refused instead of panicking.
 func TestCheckFilePermissionFollowsOnlySymlinks(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{
 		"/":             {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
 		"/data":         {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
@@ -823,14 +677,8 @@ func TestCheckFilePermissionFollowsOnlySymlinks(t *testing.T) {
 		"/data/link":    {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: "/data/secret"}},
 		"/data/dangles": {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: "/data/missing"}},
 	}}
-	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	fs := &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, filer),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user:           &user.User{Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice"},
 	}

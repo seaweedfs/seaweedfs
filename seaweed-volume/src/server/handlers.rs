@@ -61,13 +61,16 @@ const MIN_CHUNK_READ_WORK: u64 = 4096;
 /// each chunk is compared with each range.
 const MAX_MANIFEST_RANGE_CHECKS: usize = 1 << 24;
 
+/// How many times its size deflated data can expand to.
+const MAX_DEFLATE_RATIO: u64 = 1032;
+
 /// Why `maybe_decompress_gzip` failed, so callers can distinguish a recoverable
 /// "not valid gzip, use the raw bytes" from "the bomb cap was hit, reject it".
 #[derive(Debug)]
 enum GunzipError {
     /// Input was not valid gzip / decode failed — callers may fall back to raw.
     Decode,
-    /// Decompressed output would exceed `MAX_EXPANSION_BYTES` — must be rejected.
+    /// Decompressed output would exceed the limit — must be rejected.
     TooLarge,
 }
 
@@ -608,7 +611,7 @@ fn decode_path(path: &str) -> Option<String> {
 /// - `/vid/fid/filename.ext` (Go case 3): the filename carries the extension
 ///   and the fid is left intact.
 /// - `/vid/fid.ext` (Go case 2): the extension is split off the fid.
-/// - `/vid,fid.ext` (Go's default): the last path segment is split on its last
+/// - `/vid,fid.ext` (Go's default): the last path segment is split on its first
 ///   comma, then on its last dot.
 ///
 /// The leading slash is optional, so chunk manifest entries ("3,01637037d6")
@@ -643,13 +646,12 @@ pub(crate) fn parse_needle_path(path: &str) -> Option<NeedlePath<'_>> {
             })
         }
         _ => {
-            // Go looks only after the last slash, so a deeper path has no
-            // comma to find and falls out as invalid.
+            // Go looks only after the last slash.
             let segment = trimmed.rsplit_once('/').map_or(trimmed, |(_, last)| last);
-            let comma = segment.rfind(',')?;
-            let (fid, ext) = split_extension(&segment[comma + 1..]);
+            let (vid, fid) = segment.split_once(',')?;
+            let (fid, ext) = split_extension(fid);
             Some(NeedlePath {
-                vid: &segment[..comma],
+                vid,
                 fid,
                 ext,
                 filename: None,
@@ -679,18 +681,13 @@ fn comma_file_id_matches(path: &str, needle_id: NeedleId, cookie: Cookie) -> boo
 
 /// Extract the file_id string (e.g., "3,01637037d6") from a URL path for JWT validation.
 ///
-/// Go compares the token's `fid` claim against `vid + "," + fid` for every URL
-/// form, after dropping an `_suffix` (`volume_server_handlers.go:361-364`), so
-/// the comma form is emitted here even when the request used slashes.
+/// Go checks the token against `vid + "," + fid` for every URL form, so the comma
+/// form is emitted here even when the request used slashes.
 fn extract_file_id(path: &str) -> String {
     let Some(parsed) = parse_needle_path(path) else {
         return path.trim_start_matches('/').to_string();
     };
-    let fid = match parsed.fid.rfind('_') {
-        Some(sep) if sep > 0 => &parsed.fid[..sep],
-        _ => parsed.fid,
-    };
-    format!("{},{}", parsed.vid, fid)
+    format!("{},{}", parsed.vid, parsed.fid)
 }
 
 fn is_multipart_form_data(headers: &HeaderMap) -> bool {
@@ -3669,22 +3666,7 @@ fn is_image_crop_ext(ext: &str) -> bool {
 }
 
 fn extract_extension_from_path(path: &str) -> String {
-    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    if parts.len() >= 3 {
-        // 3-segment path: /vid/fid/filename.ext
-        let filename = parts[2];
-        if let Some(dot_pos) = filename.rfind('.') {
-            return filename[dot_pos..].to_lowercase();
-        }
-    } else if !parts.is_empty() {
-        // 2-segment path: /vid,fid.ext or /vid/fid.ext
-        // Go's parseURLPath extracts ext from the full path for all formats
-        let last = parts[parts.len() - 1];
-        if let Some(dot_pos) = last.rfind('.') {
-            return last[dot_pos..].to_lowercase();
-        }
-    }
-    String::new()
+    parse_needle_path(path).map_or_else(String::new, |parsed| parsed.ext.to_lowercase())
 }
 
 fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
@@ -3694,7 +3676,7 @@ fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8
         return data.to_vec();
     }
 
-    let img = match image::load_from_memory(data) {
+    let img = match crate::images::decode_image(data, None) {
         Ok(img) => img,
         Err(_) => return data.to_vec(),
     };
@@ -3766,7 +3748,7 @@ fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> 
         _ => return data.to_vec(),
     };
 
-    let img = match image::load_from_memory(data) {
+    let img = match crate::images::decode_image(data, None) {
         Ok(img) => img,
         Err(_) => return data.to_vec(),
     };
@@ -4016,6 +3998,15 @@ fn upload_refused(
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, header::HeaderValue::from(retry_after));
+    leave_body_unread(response, request, declared_length)
+}
+
+/// Answers a request without reading its body.
+fn leave_body_unread(
+    mut response: Response,
+    request: Request<Body>,
+    declared_length: Option<u64>,
+) -> Response {
     if request.version() < axum::http::Version::HTTP_2
         && declared_length.is_none_or(|len| len > 256 << 10)
     {
@@ -4275,28 +4266,40 @@ async fn store_upload(
     // its PostHandler refuses one that is not the file id parsed above, so a
     // vid/fid path is no upload there and a Go replica could not commit it.
     if !comma_file_id_matches(&path, needle_id, cookie) {
-        return write_failure(
+        let refusal = write_failure(
             StatusCode::BAD_REQUEST,
             format!("ambiguous file id in path {path}"),
             Some(&query),
         );
+        let declared_length = declared_body_length(&request);
+        return leave_body_unread(refusal, request, declared_length);
     }
 
     // Tracked before the upload waits for budget or its body is read, so a
     // delete that comes in between cancels it. The copy count is read in the
-    // same lookup; a volume this server does not hold counts as one copy.
+    // same lookup.
     let (pending, local_copies) = {
         let store = state.store.read().unwrap();
         match store.find_volume(vid) {
             Some((_, vol)) => (
-                Some(vol.track_incoming_write(&Needle {
+                vol.track_incoming_write(&Needle {
                     id: needle_id,
                     cookie,
                     ..Needle::default()
-                })),
+                }),
                 u32::from(vol.super_block().replica_placement.get_copy_count()),
             ),
-            None => (None, 1),
+            // Only a mounted volume takes the write, and one mounted from now on
+            // would not know of it.
+            None => {
+                let refusal = write_failure(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    crate::storage::volume::VolumeError::NotFound.to_string(),
+                    Some(&query),
+                );
+                let declared_length = declared_body_length(&request);
+                return leave_body_unread(refusal, request, declared_length);
+            }
         }
     };
 
@@ -4439,8 +4442,7 @@ async fn store_upload(
     let expects_continue = headers
         .get(header::EXPECT)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
-    let gated =
-        expects_continue && limit == 0 && pending.is_some() && (is_replicate || local_copies == 1);
+    let gated = expects_continue && limit == 0 && (is_replicate || local_copies == 1);
     if gated {
         let ticket = state
             .upload_intakes
@@ -4795,17 +4797,21 @@ async fn store_upload(
         )
     };
     let mut digest = new_digest();
+    let gunzip_limit = match state.file_size_limit_bytes {
+        limit if limit > 0 => (limit as u64).min(MAX_EXPANSION_BYTES),
+        _ => MAX_EXPANSION_BYTES,
+    };
     let gunzipped = if is_gzipped {
-        gunzip_to(&body_data_raw, &mut digest)
+        gunzip_to(&body_data_raw, &mut digest, gunzip_limit)
     } else {
         Err(GunzipError::Decode)
     };
     match gunzipped {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(GunzipError::TooLarge) => {
             return write_failure(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "compressed object exceeds decompression limit",
+                StatusCode::BAD_REQUEST,
+                format!("file over the limited {gunzip_limit} bytes"),
                 Some(&query),
             );
         }
@@ -4844,15 +4850,7 @@ async fn store_upload(
             .is_some_and(|(_, v)| v.version() == VERSION_1)
     };
     let (body_data_raw, is_gzipped) = if is_gzipped && is_version1 {
-        let limit = state.file_size_limit_bytes;
-        if gunzipped.is_ok() && limit > 0 && digest.size as i64 > limit {
-            return write_failure(
-                StatusCode::BAD_REQUEST,
-                format!("file over the limited {limit} bytes"),
-                Some(&query),
-            );
-        }
-        let Ok(data) = gunzipped.and_then(|()| maybe_decompress_gzip(&body_data_raw)) else {
+        let Ok(data) = gunzipped.and_then(|_| maybe_decompress_gzip(&body_data_raw)) else {
             return write_failure(
                 StatusCode::BAD_REQUEST,
                 format!("decompress needle {needle_id}: not valid gzip data"),
@@ -5093,10 +5091,12 @@ async fn store_upload(
         let vol = state.store.read().unwrap().writable_volume(vid);
         vol.and_then(|v| {
             v.check_writable()?;
-            match &pending {
-                Some(p) if p.is_cancelled() => Err(crate::storage::volume::VolumeError::Deleted),
-                Some(p) if v.tracks_pending_write(p) => Ok(()),
-                _ => Err(crate::storage::volume::VolumeError::NotFound),
+            if pending.is_cancelled() {
+                Err(crate::storage::volume::VolumeError::Deleted)
+            } else if v.tracks_pending_write(&pending) {
+                Ok(())
+            } else {
+                Err(crate::storage::volume::VolumeError::NotFound)
             }
         })
         .err()
@@ -5387,24 +5387,19 @@ fn replica_queue_refused(
 }
 
 /// Durable uploads use the batching worker unless the server is stopping.
-/// Only an inner error proves refusal before append. `pending` is None when no
-/// volume was mounted as the upload came in: a delete reaching one mounted
-/// since could not cancel it. `charge` stays held by the write for as long as
-/// it carries the body, also after the handler is gone.
+/// Only an inner error proves refusal before append. `charge` stays held by the
+/// write for as long as it carries the body, also after the handler is gone.
 async fn write_upload_needle(
     state: &Arc<VolumeServerState>,
     vid: VolumeId,
     mut n: Needle,
     fsync: bool,
-    pending: Option<PendingWrite>,
+    pending: PendingWrite,
     charge: Arc<UploadCharge>,
 ) -> Result<
     Result<(u64, Size, bool), crate::storage::volume::VolumeError>,
     crate::storage::volume::VolumeError,
 > {
-    let Some(pending) = pending else {
-        return Ok(Err(crate::storage::volume::VolumeError::NotFound));
-    };
     let queued = fsync && !*state.is_stopping.read().unwrap();
     if queued && let Some(wq) = state.write_queue.get() {
         return match wq.submit(vid, n, fsync, Some(pending), charge).await {
@@ -6813,10 +6808,10 @@ fn decompress_chunk(n: Needle) -> Result<ChunkBytes, String> {
     let mut read = data.len();
     if compressed {
         let mut decompressed = Vec::new();
-        let gunzipped = gunzip_to(&data, &mut decompressed);
+        let gunzipped = gunzip_to_vec(&data, &mut decompressed);
         read = read.max(decompressed.len());
         match gunzipped {
-            Ok(()) => data = decompressed,
+            Ok(_) => data = decompressed,
             Err(GunzipError::TooLarge) => {
                 return Err("compressed chunk exceeds decompression limit".to_string());
             }
@@ -7192,27 +7187,44 @@ fn try_gzip_data(data: &[u8]) -> Option<Vec<u8>> {
 
 fn maybe_decompress_gzip(data: &[u8]) -> Result<Vec<u8>, GunzipError> {
     let mut decompressed = Vec::new();
-    gunzip_to(data, &mut decompressed)?;
+    gunzip_to_vec(data, &mut decompressed)?;
     Ok(decompressed)
 }
 
-fn gunzip_to(data: &[u8], out: &mut impl std::io::Write) -> Result<(), GunzipError> {
+/// On a decode error `out` holds what came before it.
+fn gunzip_to_vec(data: &[u8], out: &mut Vec<u8>) -> Result<u64, GunzipError> {
+    // Data that can be over the limit is measured before any of it is kept.
+    if data.len() as u64 > MAX_EXPANSION_BYTES / MAX_DEFLATE_RATIO {
+        match gunzip_to(data, &mut std::io::sink(), MAX_EXPANSION_BYTES) {
+            Ok(size) => out.reserve_exact(size as usize),
+            Err(GunzipError::TooLarge) => return Err(GunzipError::TooLarge),
+            Err(GunzipError::Decode) => {}
+        }
+    }
+    gunzip_to(data, out, MAX_EXPANSION_BYTES)
+}
+
+fn gunzip_to(
+    data: &[u8],
+    out: &mut impl std::io::Write,
+    limit: u64,
+) -> Result<u64, GunzipError> {
     use flate2::read::MultiGzDecoder;
     use std::io::Read;
     // Cap the output so a crafted, highly-compressible (gzip-bomb) needle cannot
     // OOM the server when decompressed on read. take(limit+1) lets us
     // tell "exactly at the limit" apart from "over it", which we reject as
     // TooLarge so callers fail the request instead of silently using raw bytes.
-    let mut decoder = MultiGzDecoder::new(data).take(MAX_EXPANSION_BYTES + 1);
+    let mut decoder = MultiGzDecoder::new(data).take(limit + 1);
     let n = std::io::copy(&mut decoder, out).map_err(|_| GunzipError::Decode)?;
-    if n > MAX_EXPANSION_BYTES {
+    if n > limit {
         return Err(GunzipError::TooLarge);
     }
-    Ok(())
+    Ok(n)
 }
 
 /// The size and checksum of an upload's uncompressed bytes, taken without
-/// holding them: a small gzipped body can expand to `MAX_EXPANSION_BYTES`.
+/// holding them: a small gzipped body can expand to the file size limit.
 struct UploadDigest {
     size: u64,
     md5: Option<md5::Md5>,
@@ -7450,6 +7462,19 @@ pub(crate) mod tests {
             serde_json::to_value(result).unwrap(),
             serde_json::json!({"size": 0, "eTag": "00000000"})
         );
+    }
+
+    #[test]
+    fn test_an_image_over_the_bound_is_served_as_stored() {
+        let data = crate::images::tests::png_declaring(8193, 8192);
+        let query = ReadQueryParams {
+            width: Some(1),
+            crop_x2: Some(1),
+            crop_y2: Some(1),
+            ..Default::default()
+        };
+        assert!(maybe_crop_image(&data, ".png", &query) == data);
+        assert!(maybe_resize_image(&data, ".png", &query) == data);
     }
 
     #[test]
@@ -8123,6 +8148,10 @@ pub(crate) mod tests {
             ("/3,01637037d6.jpg", "3", "01637037d6", ".jpg", None),
             ("/3,01637037d6_1", "3", "01637037d6_1", "", None),
             ("/3,01637037d6_1.jpg", "3", "01637037d6_1", ".jpg", None),
+            ("/3,01637037d6.tar,gz", "3", "01637037d6", ".tar,gz", None),
+            ("/a/b/c/3,01637037d6", "3", "01637037d6", "", None),
+            ("/a/b/c/3,01637037d6.jpg", "3", "01637037d6", ".jpg", None),
+            ("/a/b/c.jpg/3,01637037d6.tar,gz", "3", "01637037d6", ".tar,gz", None),
             // "vid/fid" — Go's case 2.
             ("/3/01637037d6", "3", "01637037d6", "", None),
             ("/3/01637037d6.jpg", "3", "01637037d6", ".jpg", None),
@@ -8208,6 +8237,7 @@ pub(crate) mod tests {
                 "path {}",
                 unrooted
             );
+            assert_eq!(extract_extension_from_path(path), ext, "path {}", path);
         }
     }
 
@@ -8220,34 +8250,24 @@ pub(crate) mod tests {
         }
     }
 
-    /// Go's `maybeCheckJwtAuthorization` compares the token's `fid` claim
-    /// against `vid + "," + fid` whatever form the URL used
-    /// (volume_server_handlers.go:361-364), so the slash form has to produce
-    /// the comma form too or a JWT-protected read of `/3/01637037d6` can never
-    /// match its own token.
+    /// Go's `maybeCheckJwtAuthorization` checks the token against
+    /// `vid + "," + fid` whatever form the URL used, so the slash form has to
+    /// produce the comma form too or a JWT-protected read of `/3/01637037d6`
+    /// can never match its own token.
     #[test]
     fn test_extract_file_id_normalizes_every_url_form() {
-        for path in [
-            "/3,01637037d6",
-            "/3,01637037d6.jpg",
-            "/3,01637037d6_1",
-            "/3/01637037d6",
-            "/3/01637037d6.jpg",
-            "/3/01637037d6_1.jpg",
-            "/3/01637037d6/report.txt",
-            "/3/01637037d6_1/report.txt",
+        for (path, want) in [
+            ("/3,01637037d6", "3,01637037d6"),
+            ("/3,01637037d6.jpg", "3,01637037d6"),
+            ("/3,01637037d6_1", "3,01637037d6_1"),
+            ("/3/01637037d6", "3,01637037d6"),
+            ("/3/01637037d6.jpg", "3,01637037d6"),
+            ("/3/01637037d6_1.jpg", "3,01637037d6_1"),
+            ("/3/01637037d6/report.txt", "3,01637037d6"),
+            ("/3/01637037d6_1/report.txt", "3,01637037d6_1"),
         ] {
-            assert_eq!(extract_file_id(path), "3,01637037d6", "path {}", path);
+            assert_eq!(extract_file_id(path), want, "path {}", path);
         }
-    }
-
-    /// Go only drops the `_suffix` when `strings.LastIndex(fid, "_") > 0`
-    /// (volume_server_handlers.go:361-364), so a file id that starts with the
-    /// separator is compared whole rather than becoming empty.
-    #[test]
-    fn test_extract_file_id_keeps_a_leading_underscore() {
-        assert_eq!(extract_file_id("/3,_5"), "3,_5");
-        assert_eq!(extract_file_id("/3/_5"), "3,_5");
     }
 
     /// Go checks the JWT before it parses the volume id
@@ -8635,6 +8655,50 @@ pub(crate) mod tests {
             maybe_decompress_gzip(data),
             Err(GunzipError::Decode)
         ));
+    }
+
+    #[tokio::test]
+    async fn http_upload_limits_what_a_gzipped_body_expands_to() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        Arc::get_mut(&mut state).unwrap().file_size_limit_bytes = 1 << 20;
+        for (id, size, stored) in [
+            (0x6e7a_0c50u64, 1 << 20, true),
+            (0x6e7a_0c51, (1 << 20) + 1, false),
+            (0x6e7a_0c52, 16 << 20, false),
+        ] {
+            let data = vec![0u8; size];
+            for md5 in [None, Some(compute_md5_base64(&data))] {
+                let mut request = Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::CONTENT_ENCODING, "gzip");
+                if let Some(md5) = &md5 {
+                    request = request.header("Content-MD5", md5.as_str());
+                }
+                let body = Body::from(try_gzip_data(&data).unwrap());
+                let response = super::super::volume_server::build_admin_router(state.clone())
+                    .oneshot(request.body(body).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body = String::from_utf8_lossy(&body);
+                if stored {
+                    assert!(status.is_success(), "{size} bytes: {status} {body}");
+                } else {
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{size} bytes: {body}");
+                    assert!(
+                        body.contains("file over the limited 1048576 bytes"),
+                        "{size} bytes: {body}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -10107,6 +10171,57 @@ pub(crate) mod tests {
         assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 11);
     }
 
+    /// An upload that cannot be stored whatever its body holds is answered while
+    /// there is no budget for it. Mirrors Go's TestUploadIsCheckedBeforeItIsCharged.
+    #[tokio::test]
+    async fn upload_is_checked_before_it_is_charged() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.concurrent_upload_limit = 10;
+            s.inflight_upload_data_timeout = std::time::Duration::from_millis(50);
+        }
+        state.inflight_upload_bytes.store(11, Ordering::Relaxed);
+
+        for (target, want) in [
+            ("/1,01637037d6", StatusCode::SERVICE_UNAVAILABLE),
+            ("/notavolume,01637037d6", StatusCode::BAD_REQUEST),
+            ("/1", StatusCode::BAD_REQUEST),
+            ("/1,0163", StatusCode::BAD_REQUEST),
+            ("/1/01637037d6/name,02637037d6", StatusCode::BAD_REQUEST),
+            ("/1/01637037d6.x,02637037d6", StatusCode::BAD_REQUEST),
+            ("/1/01637037d6_,02637037d6", StatusCode::BAD_REQUEST),
+            ("/2,01637037d6", StatusCode::INTERNAL_SERVER_ERROR),
+            (
+                "/2,01637037d6?type=replicate",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(target)
+                .header(header::CONTENT_LENGTH, "4")
+                .body(Body::from("abcd"))
+                .unwrap();
+            let resp = post_handler(State(state.clone()), request).await;
+            assert_eq!(resp.status(), want, "{target}");
+            assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 11);
+        }
+
+        // the connection of a large body closes, after the client had time to read the answer
+        for target in ["/1/01637037d6/name,02637037d6", "/2,01637037d6"] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(target)
+                .header(header::CONTENT_LENGTH, "1048576")
+                .body(Body::empty())
+                .unwrap();
+            let resp = post_handler(State(state.clone()), request).await;
+            assert_eq!(resp.headers()[header::CONNECTION], "close", "{target}");
+        }
+    }
+
     /// A gateway's fan-out write (type=replicate&src=client) waits for upload
     /// budget like any client write; a primary's own forward does not wait,
     /// and is admitted while the uploads in flight are within the limit, even
@@ -10380,8 +10495,8 @@ pub(crate) mod tests {
     /// A client write to a replicated volume is forwarded to the other
     /// copies, which admit a forward without waiting, so it reserves its
     /// length once per copy here. The forward itself, a gateway's fan-out write, and a
-    /// write to a single-copy volume or to a volume held elsewhere are charged
-    /// their length; whatever was reserved is given back in full. Mirrors Go's
+    /// write to a single-copy volume are charged their length; whatever was
+    /// reserved is given back in full. Mirrors Go's
     /// TestUploadLimitChargesAForwardedWriteForEveryCopy.
     #[tokio::test]
     async fn upload_limit_charges_a_forwarded_write_for_every_copy() {
@@ -10392,7 +10507,6 @@ pub(crate) mod tests {
             ("/1,0123456789abcdef?type=replicate", 4),
             ("/1,0123456789abcdef?type=replicate&src=client", 4),
             ("/2,0123456789abcdef", 4),
-            ("/3,0123456789abcdef", 4),
         ] {
             // The held body declares 4 bytes; admission happens before the
             // handler reads it, so the charge is in flight once it has.
@@ -10630,7 +10744,7 @@ pub(crate) mod tests {
             turn: Default::default(),
             received: Arc::default(),
         });
-        write_upload_needle(state, vid, n, fsync, Some(pending), charge).await
+        write_upload_needle(state, vid, n, fsync, pending, charge).await
     }
 
     /// Starts an upload whose body has been sent but not ended. The first
@@ -10679,12 +10793,9 @@ pub(crate) mod tests {
             ("waiting for budget", false, true, TEST_COOKIE, 500),
             ("volume remounted", false, false, TEST_COOKIE, 500),
             ("durable, remounted", true, false, TEST_COOKIE, 500),
-            ("volume mounted late", false, false, TEST_COOKIE, 500),
-            ("durable, mounted late", true, false, TEST_COOKIE, 500),
             ("other cookie", false, false, TEST_COOKIE + 1, 201),
         ] {
-            let mounted_late = name.ends_with("mounted late");
-            let remount = mounted_late || name.ends_with("remounted");
+            let remount = name.ends_with("remounted");
             let tmp = tempfile::TempDir::new().unwrap();
             let mut state = volume_test_state(&tmp);
             if no_budget {
@@ -10709,13 +10820,6 @@ pub(crate) mod tests {
             };
             let path = format!("/1,{id:x}{TEST_COOKIE:08x}?fsync={fsync}");
 
-            let unmount = || {
-                let mut store = state.store.write().unwrap();
-                assert!(store.unmount_volume(VolumeId(1)).unwrap());
-            };
-            if mounted_late {
-                unmount();
-            }
             let (read, release, upload) = start_held_upload(&state, path.clone());
             if no_budget {
                 let deadline = Instant::now() + Duration::from_secs(3);
@@ -10727,10 +10831,8 @@ pub(crate) mod tests {
                 read.await.unwrap();
             }
             if remount {
-                if !mounted_late {
-                    unmount();
-                }
                 let mut store = state.store.write().unwrap();
+                assert!(store.unmount_volume(VolumeId(1)).unwrap());
                 store.mount_volume_by_id(VolumeId(1), None).unwrap();
             }
             let delete = format!("/1,{id:x}{del_cookie:08x}?type=replicate");
@@ -16275,7 +16377,8 @@ pub(crate) mod tests {
         s.outgoing_http_scheme = "https".to_string();
         *state.current_master_url.write().await = spawn_replica_master(peer_addr).await;
         let id = 0x6e7a_0c05u64;
-        let fid = format!("1,{id:x}{TEST_COOKIE:08x}");
+        // the second file id of an assignment of two
+        let fid = format!("1,{:x}{TEST_COOKIE:08x}_1", id - 1);
         let token = gen_jwt(&key, 60, &fid).unwrap();
         // Go reads the encoded query jwt before the stale bearer.
         let query = format!(
@@ -18220,7 +18323,7 @@ Content-Type: application/octet-stream\r\n\r\n"
                 VolumeId(1),
                 upload,
                 fsync,
-                Some(incoming),
+                incoming,
                 charge,
             ));
             assert!(
@@ -18332,7 +18435,7 @@ Content-Type: application/octet-stream\r\n\r\n"
                 VolumeId(1),
                 upload,
                 fsync,
-                Some(incoming),
+                incoming,
                 charge,
             ));
             assert!(

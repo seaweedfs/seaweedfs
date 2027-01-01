@@ -92,10 +92,8 @@ func uploadEntryConditions(entry *filer_pb.Entry, uploadID string) map[string][]
 	}
 	if headers.Get(s3_constants.AmzServerSideEncryption) == "" {
 		// The default of the bucket, or the upload is from an earlier version.
-		if _, ok := entry.Extended[s3_constants.SeaweedFSSSEKMSKeyID]; ok {
-			headers.Set(s3_constants.AmzServerSideEncryption, s3_constants.SSEAlgorithmKMS)
-		} else if _, ok := entry.Extended[s3_constants.SeaweedFSSSES3Encryption]; ok {
-			headers.Set(s3_constants.AmzServerSideEncryption, s3_constants.SSEAlgorithmAES256)
+		if method := uploadEntrySSEMethod(entry); method != "" {
+			headers.Set(s3_constants.AmzServerSideEncryption, method)
 		}
 	}
 	for key, value := range entry.Extended {

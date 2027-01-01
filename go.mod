@@ -18,6 +18,7 @@ require (
 	github.com/RoaringBitmap/roaring/v2 v2.30.0
 	github.com/ThreeDotsLabs/watermill v1.5.3
 	github.com/a-h/templ v0.3.1118
+	github.com/andybalholm/brotli v1.3.0
 	github.com/apache/arrow-go/v18 v18.9.0
 	github.com/apache/cassandra-gocql-driver/v2 v2.2.0
 	github.com/apache/iceberg-go v0.8.0
@@ -88,7 +89,6 @@ require (
 	github.com/schollz/progressbar/v3 v3.19.1
 	github.com/seaweedfs/cockroachdb-parser v0.0.0-20260225204133-2f342c5ea564
 	github.com/seaweedfs/go-fuse/v2 v2.9.6
-	github.com/seaweedfs/goexif v1.0.3
 	github.com/seaweedfs/raft v1.2.6
 	github.com/shirou/gopsutil/v4 v4.26.11
 	github.com/spf13/viper v1.21.0
@@ -174,7 +174,6 @@ require (
 	github.com/a1ex3/zstd-seekable-format-go/pkg v0.10.0 // indirect
 	github.com/adrg/xdg v0.5.3 // indirect
 	github.com/anchore/go-lzo v0.1.1 // indirect
-	github.com/andybalholm/brotli v1.3.0 // indirect
 	github.com/andybalholm/cascadia v1.3.4 // indirect
 	github.com/antlr4-go/antlr/v4 v4.13.1 // indirect
 	github.com/apache/datasketches-go v0.3.0 // indirect

@@ -20,7 +20,7 @@ var (
 	ErrInvalidInput   = errors.New("invalid input")
 
 	// ErrUserHasServiceAccounts is returned when a user to be deleted still parents service accounts
-	ErrUserHasServiceAccounts = errors.New("user has service accounts")
+	ErrUserHasServiceAccounts = credential.ErrUserHasServiceAccounts
 )
 
 // CreateObjectStoreUser creates a new user using the credential manager
