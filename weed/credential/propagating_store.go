@@ -3,6 +3,8 @@ package credential
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -78,11 +80,13 @@ func (s *PropagatingCredentialStore) propagateChange(ctx context.Context, fn fun
 		return
 	}
 
-	// List S3 servers
+	// List S3 servers. The IAM API holds its lock meanwhile, so it may not wait for a master for ever.
+	listCtx, cancelList := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelList()
 	var s3Servers []string
-	err := s.masterClient.WithClient(ctx, false, func(client master_pb.SeaweedClient) error {
+	err := s.masterClient.WithClient(listCtx, false, func(client master_pb.SeaweedClient) error {
 		glog.V(4).Infof("IAM: listing S3 servers (FilerGroup: '%s')", s.masterClient.FilerGroup)
-		resp, err := client.ListClusterNodes(ctx, &master_pb.ListClusterNodesRequest{
+		resp, err := client.ListClusterNodes(listCtx, &master_pb.ListClusterNodesRequest{
 			ClientType: cluster.S3Type,
 			FilerGroup: s.masterClient.FilerGroup,
 		})
@@ -278,6 +282,22 @@ func (s *PropagatingCredentialStore) UpdateUser(ctx context.Context, username st
 	return nil
 }
 
+func (s *PropagatingCredentialStore) ChangeUser(ctx context.Context, username string, change func(identity *iam_pb.Identity) error) error {
+	glog.V(4).Infof("IAM: PropagatingCredentialStore.ChangeUser %s", username)
+	var changed *iam_pb.Identity
+	if err := changeUser(ctx, s.CredentialStore, username, func(identity *iam_pb.Identity) error {
+		changed = identity
+		return change(identity)
+	}); err != nil {
+		return err
+	}
+	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
+		_, err := client.PutIdentity(tx, &iam_pb.PutIdentityRequest{Identity: changed})
+		return err
+	})
+	return nil
+}
+
 func (s *PropagatingCredentialStore) DeleteUser(ctx context.Context, username string) error {
 	glog.V(4).Infof("IAM: PropagatingCredentialStore.DeleteUser %s", username)
 	if err := s.CredentialStore.DeleteUser(ctx, username); err != nil {
@@ -418,9 +438,31 @@ func (s *PropagatingCredentialStore) ListUserInlinePolicies(ctx context.Context,
 
 func (s *PropagatingCredentialStore) PutGroupInlinePolicy(ctx context.Context, groupName, policyName string, document policy_engine.PolicyDocument) error {
 	if store, ok := s.CredentialStore.(GroupInlinePolicyStore); ok {
-		return store.PutGroupInlinePolicy(ctx, groupName, policyName, document)
+		if err := store.PutGroupInlinePolicy(ctx, groupName, policyName, document); err != nil {
+			return err
+		}
+		s.propagateGroup(ctx, groupName)
+		return nil
 	}
 	return unkeptPolicyError(document)
+}
+
+// propagateGroup tells the S3 servers of a group whose inline policies have changed: they read
+// those when they get the group. Only with a filer store they see such a change by themselves.
+func (s *PropagatingCredentialStore) propagateGroup(ctx context.Context, groupName string) {
+	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
+		// Read only now: listing the S3 servers can take a while, and another server may have
+		// changed the group meanwhile.
+		group, err := s.CredentialStore.GetGroup(ctx, groupName)
+		if errors.Is(err, ErrGroupNotFound) {
+			return nil // the policies of a deleted group go after it
+		}
+		if err != nil {
+			return fmt.Errorf("get group %s after changing its inline policies: %w", groupName, err)
+		}
+		_, err = client.PutGroup(tx, &iam_pb.PutGroupRequest{Group: group})
+		return err
+	})
 }
 
 func (s *PropagatingCredentialStore) GetGroupInlinePolicy(ctx context.Context, groupName, policyName string) (*policy_engine.PolicyDocument, error) {
@@ -432,7 +474,10 @@ func (s *PropagatingCredentialStore) GetGroupInlinePolicy(ctx context.Context, g
 
 func (s *PropagatingCredentialStore) DeleteGroupInlinePolicy(ctx context.Context, groupName, policyName string) error {
 	if store, ok := s.CredentialStore.(GroupInlinePolicyStore); ok {
-		return store.DeleteGroupInlinePolicy(ctx, groupName, policyName)
+		if err := store.DeleteGroupInlinePolicy(ctx, groupName, policyName); err != nil {
+			return err
+		}
+		s.propagateGroup(ctx, groupName)
 	}
 	return nil
 }
@@ -470,6 +515,33 @@ func (s *PropagatingCredentialStore) CreatePolicy(ctx context.Context, name stri
 		return err
 	})
 	return nil
+}
+
+func (s *PropagatingCredentialStore) CreatePolicyWithDetails(ctx context.Context, name string, document policy_engine.PolicyDocument, details PolicyDetails) error {
+	store, ok := s.CredentialStore.(PolicyDetailsStore)
+	if !ok {
+		return s.CreatePolicy(ctx, name, document)
+	}
+	if err := store.CreatePolicyWithDetails(ctx, name, document, details); err != nil {
+		return err
+	}
+	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
+		content, err := json.Marshal(document)
+		if err != nil {
+			return err
+		}
+		_, err = client.PutPolicy(tx, &iam_pb.PutPolicyRequest{Name: name, Content: string(content)})
+		return err
+	})
+	return nil
+}
+
+func (s *PropagatingCredentialStore) GetPolicyDetails(ctx context.Context, name string) (PolicyDetails, error) {
+	return getPolicyDetails(ctx, s.CredentialStore, name)
+}
+
+func (s *PropagatingCredentialStore) ChangePolicyDetails(ctx context.Context, name string, change func(details *PolicyDetails) error) error {
+	return changePolicyDetails(ctx, s.CredentialStore, name, change)
 }
 
 func (s *PropagatingCredentialStore) UpdatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
@@ -600,6 +672,22 @@ func (s *PropagatingCredentialStore) UpdateGroup(ctx context.Context, group *iam
 	}
 	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
 		_, err := client.PutGroup(tx, &iam_pb.PutGroupRequest{Group: group})
+		return err
+	})
+	return nil
+}
+
+func (s *PropagatingCredentialStore) ChangeGroup(ctx context.Context, groupName string, change func(group *iam_pb.Group) error) error {
+	glog.V(4).Infof("IAM: PropagatingCredentialStore.ChangeGroup %s", groupName)
+	var changed *iam_pb.Group
+	if err := changeGroup(ctx, s.CredentialStore, groupName, func(group *iam_pb.Group) error {
+		changed = group
+		return change(group)
+	}); err != nil {
+		return err
+	}
+	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
+		_, err := client.PutGroup(tx, &iam_pb.PutGroupRequest{Group: changed})
 		return err
 	})
 	return nil

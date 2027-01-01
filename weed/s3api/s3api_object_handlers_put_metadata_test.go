@@ -47,3 +47,22 @@ func TestPutToFilerKeepsEmptyUserMetadata(t *testing.T) {
 		t.Errorf("an empty Cache-Control was stored")
 	}
 }
+
+// A presigned PUT signs Content-Disposition, and its holder can add a
+// Response-Content-Disposition that the signature does not cover.
+func TestStoreObjectHeadersIgnoresResponseContentDisposition(t *testing.T) {
+	for _, signed := range []string{"", "attachment"} {
+		h := http.Header{"Response-Content-Disposition": {"inline"}}
+		if signed != "" {
+			h.Set("Content-Disposition", signed)
+		}
+		// The order of a map's keys differs from one pass to the next.
+		for i := 0; i < 50; i++ {
+			extended := map[string][]byte{}
+			storeObjectHeaders(extended, h)
+			if got := string(extended["Content-Disposition"]); got != signed {
+				t.Fatalf("Content-Disposition = %q, want %q", got, signed)
+			}
+		}
+	}
+}

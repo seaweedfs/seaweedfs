@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
@@ -213,18 +214,48 @@ func (m *Manager) AuthorizeCreateTable(ctx context.Context, filerClient FilerCli
 	return time.Time{}, authErr
 }
 
+// AuthorizeRegisterTable checks that identity may register the table the
+// request describes, without registering anything: that it may create the table
+// and read the files there. A catalog asks before it reads any of them.
+func (m *Manager) AuthorizeRegisterTable(ctx context.Context, filerClient FilerClient, req *RegisterTableRequest, identity string) error {
+	if _, err := m.AuthorizeCreateTable(ctx, filerClient, &CreateTableRequest{
+		TableBucketARN:   req.TableBucketARN,
+		Namespace:        req.Namespace,
+		Name:             req.Name,
+		MetadataLocation: req.MetadataLocation,
+	}, identity); err != nil {
+		return err
+	}
+	bucketName, err := parseBucketNameFromARN(req.TableBucketARN)
+	if err != nil {
+		return err
+	}
+	httpReq, err := newManagerRequest(ctx, "RegisterTable", nil, identity)
+	if err != nil {
+		return err
+	}
+	recorder := httptest.NewRecorder()
+	root := CatalogRecordRoot(bucketName, "", req.MetadataLocation, "")
+	if authErr := m.handler.refuseUnreadableFiles(recorder, httpReq, bucketName, root, req.MetadataLocation); authErr != nil {
+		return decodeS3TablesHTTPResponse(recorder, nil)
+	}
+	return nil
+}
+
 // AuthorizeUpdateTable checks that identity may update the table the request
 // describes, without updating anything. Credential vending gates on the same
-// permission a commit needs.
-func (m *Manager) AuthorizeUpdateTable(ctx context.Context, filerClient FilerClient, req *UpdateTableRequest, identity string) error {
+// permission a commit needs. location is where the caller's earlier read of the
+// name put the table's files: a table elsewhere took the name since, and the
+// answer is a conflict.
+func (m *Manager) AuthorizeUpdateTable(ctx context.Context, filerClient FilerClient, req *UpdateTableRequest, location, identity string) error {
 	httpReq, err := newManagerRequest(ctx, "UpdateTable", nil, identity)
 	if err != nil {
 		return err
 	}
 	recorder := httptest.NewRecorder()
-	_, authErr := m.handler.authorizeUpdateTable(recorder, httpReq, filerClient, req, "UpdateTable")
+	target, authErr := m.handler.authorizeUpdateTable(recorder, httpReq, filerClient, req, "UpdateTable")
 	if authErr == nil {
-		return nil
+		return target.metadata.requireLocation(location, target.bucketName, target.namespaceName, target.tableName)
 	}
 	if decoded := decodeS3TablesHTTPResponse(recorder, nil); decoded != nil {
 		return decoded
@@ -257,21 +288,38 @@ func (m *Manager) AuthorizeCreateView(ctx context.Context, filerClient FilerClie
 }
 
 // AuthorizeUpdateView checks that identity may update the view the request
-// describes, without updating anything.
-func (m *Manager) AuthorizeUpdateView(ctx context.Context, filerClient FilerClient, req *UpdateViewRequest, identity string) error {
+// describes, without updating anything. location is as for AuthorizeUpdateTable.
+func (m *Manager) AuthorizeUpdateView(ctx context.Context, filerClient FilerClient, req *UpdateViewRequest, location, identity string) error {
 	httpReq, err := newManagerRequest(ctx, "UpdateView", nil, identity)
 	if err != nil {
 		return err
 	}
 	recorder := httptest.NewRecorder()
-	_, authErr := m.handler.authorizeUpdateView(recorder, httpReq, filerClient, req)
+	target, authErr := m.handler.authorizeUpdateView(recorder, httpReq, filerClient, req)
 	if authErr == nil {
-		return nil
+		return target.metadata.requireLocation(location, target.bucketName, target.namespaceName, target.viewName)
 	}
 	if decoded := decodeS3TablesHTTPResponse(recorder, nil); decoded != nil {
 		return decoded
 	}
 	return authErr
+}
+
+// TableDataAccess reports whether identity may read, and whether it may also
+// write, the files of a table or view as far as a Deny on GetTableData and
+// PutTableData goes. What grants access to them is GetTable and UpdateTable, so
+// no policy has to allow these two. location is as for AuthorizeUpdateTable, or
+// empty for a staged table, which has no record yet.
+func (m *Manager) TableDataAccess(ctx context.Context, filerClient FilerClient, tableBucketARN string, namespace []string, name, location, identity string) (read, write bool, err error) {
+	bucketName, namespaceName, name, err := m.handler.parseViewRef(tableBucketARN, namespace, name)
+	if err != nil {
+		return false, false, err
+	}
+	httpReq, err := newManagerRequest(ctx, "GetTableData", nil, identity)
+	if err != nil {
+		return false, false, err
+	}
+	return m.handler.tableDataAccess(httpReq, filerClient, bucketName, namespaceName, name, location)
 }
 
 // GetTableBucketEntry runs GetTableBucket and also returns the attributes of
@@ -308,15 +356,32 @@ type callerKey struct{}
 
 // WithCaller makes the requests a Manager builds under ctx carry r's client
 // address, TLS state and request headers that policy conditions read, so an
-// operation run for r is judged as r itself would be.
+// operation run for r is judged as r itself would be. All of them are judged as
+// of now.
 func WithCaller(ctx context.Context, r *http.Request) context.Context {
 	caller := &http.Request{RemoteAddr: r.RemoteAddr, TLS: r.TLS, Header: make(http.Header)}
-	for _, key := range []string{"X-Forwarded-For", "X-Real-Ip", "User-Agent", "Referer"} {
+	for _, key := range []string{"X-Forwarded-For", "X-Real-Ip", "User-Agent", "Referer", "X-Amz-Content-Sha256"} {
 		if values := r.Header.Values(key); len(values) > 0 {
 			caller.Header[key] = values
 		}
 	}
+	ctx = policy_engine.WithRequestTime(ctx, time.Now())
 	return context.WithValue(ctx, callerKey{}, caller)
+}
+
+type callerSessionKey struct{}
+
+// WithCallerSession makes the requests a Manager builds under ctx carry the
+// signature and the session token of r, so the policies of the session and its
+// role apply to them. r must have been authenticated by its signature: what an
+// authentication ignored does not count. A nil r takes the session away again.
+func WithCallerSession(ctx context.Context, r *http.Request) context.Context {
+	token := ""
+	if r != nil {
+		token = extractSessionToken(r)
+		ctx = policy_engine.WithSignatureOf(ctx, r)
+	}
+	return context.WithValue(ctx, callerSessionKey{}, token)
 }
 
 func newManagerRequest(ctx context.Context, operation string, body []byte, identity string) (*http.Request, error) {
@@ -328,6 +393,9 @@ func newManagerRequest(ctx context.Context, operation string, body []byte, ident
 		httpReq.RemoteAddr = caller.RemoteAddr
 		httpReq.TLS = caller.TLS
 		httpReq.Header = caller.Header.Clone()
+	}
+	if token, _ := ctx.Value(callerSessionKey{}).(string); token != "" {
+		httpReq.Header.Set(s3_constants.SeaweedFSSessionTokenHeader, token)
 	}
 	httpReq.Header.Set("Content-Type", "application/x-amz-json-1.1")
 	httpReq.Header.Set("X-Amz-Target", "S3Tables."+operation)

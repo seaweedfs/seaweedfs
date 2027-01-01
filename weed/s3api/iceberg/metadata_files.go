@@ -150,29 +150,20 @@ func (s *Server) saveMetadataBlob(ctx context.Context, bucketName, tablePath, me
 	})
 }
 
-func (s *Server) deleteMetadataFile(ctx context.Context, bucketName, tablePath, metadataFileName string) error {
-	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	metadataDir := metadataDirPath(bucketName, tablePath)
-	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return filer_pb.DoRemove(opCtx, client, metadataDir, metadataFileName, true, false, true, false, nil)
-	})
-}
-
-// errStagedFileReplaced reports that the entry at a staged file's path no
-// longer carries the token it was staged with: it is another writer's file.
-var errStagedFileReplaced = errors.New("staged metadata file was replaced")
+// errStagedFileKept reports that the entry at a staged file's path no longer
+// carries the token it was staged with, so it is another writer's file, or that
+// it is under Object Lock.
+var errStagedFileKept = errors.New("staged metadata file was replaced or locked")
 
 // deleteStagedMetadataFile removes a file stageOwnedMetadata wrote, only while
 // the entry at its path still carries token. The filer checks the token under
 // the path lock the delete runs under, so a file that took the path since —
 // the table was dropped and another create staged the same name — is refused
-// with errStagedFileReplaced instead of deleted. A path that holds nothing is
-// not an error.
+// with errStagedFileKept instead of deleted, and so is one put under Object
+// Lock. A path that holds nothing is not an error.
 func (s *Server) deleteStagedMetadataFile(ctx context.Context, bucketName, tablePath, metadataFileName, token string) error {
 	if token == "" {
-		return fmt.Errorf("%w: %s has no stage token", errStagedFileReplaced, metadataFileName)
+		return fmt.Errorf("%w: %s has no stage token", errStagedFileKept, metadataFileName)
 	}
 	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -185,9 +176,10 @@ func (s *Server) deleteStagedMetadataFile(ctx context.Context, bucketName, table
 			IsDeleteData:         true,
 			IgnoreRecursiveError: true,
 			ExpectedExtended:     map[string][]byte{stageTokenKey: []byte(token)},
+			RefuseObjectLocked:   true,
 		})
 		if status.Code(err) == codes.FailedPrecondition {
-			return fmt.Errorf("%w: %s/%s: %v", errStagedFileReplaced, metadataDir, metadataFileName, err)
+			return fmt.Errorf("%w: %s/%s: %v", errStagedFileKept, metadataDir, metadataFileName, err)
 		}
 		return err
 	})

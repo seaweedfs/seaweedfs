@@ -51,7 +51,7 @@ func TestG8B0_NewPrimaryCandidate_ReadsAcknowledgedWritesAfterConvergence(t *tes
 
 func TestG8B0_FailoverCandidate_NotAcceptedBeforeByteConvergence(t *testing.T) {
 	component.RunMatrix(t, func(t *testing.T, c *component.Cluster) {
-		c.WithReplicas(1).Start()
+		c.WithReplicas(1).WithPrimaryStorageWrap(retainWAL).Start()
 		c.PrimaryWriteN(8)
 		c.PrimarySync()
 

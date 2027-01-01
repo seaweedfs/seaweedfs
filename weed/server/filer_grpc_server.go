@@ -268,6 +268,9 @@ func (fs *FilerServer) lookupFileId(ctx context.Context, fileId string) (targetU
 }
 
 func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (resp *filer_pb.CreateEntryResponse, err error) {
+	if req.Entry == nil {
+		return nil, status.Error(codes.InvalidArgument, "an entry is required")
+	}
 
 	glog.V(4).InfofCtx(ctx, "CreateEntry %v/%v", req.Directory, req.Entry.Name)
 	if len(req.Entry.HardLinkId) > 0 {
@@ -457,6 +460,11 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	if err := checkScopeRetainedData(ctx, string(fullpath), existing, req.Entry, req.GetChunkAuth(), false, fs.newScopeManifestReader()); err != nil {
 		return &filer_pb.CreateEntryResponse{}, err
 	}
+	if existing == nil || !req.OExcl { // else it answers that the entry exists
+		if err := fs.keepGatewayAttributes(ctx, existing, newEntry); err != nil {
+			return &filer_pb.CreateEntryResponse{}, err
+		}
+	}
 	// Lookups inside the transaction read the store only, so remote parents
 	// are fetched first and get promoted rather than hidden by a directory.
 	if transactional && !req.SkipCheckParentDirectory {
@@ -588,6 +596,9 @@ func (fs *FilerServer) lookUpDirectoryOf(ctx context.Context, path util.FullPath
 // only over that same entry. Events and chunk deletion wait for the commit.
 // On error, uncertain is true if the commit's outcome is unknown.
 func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_pb.CreateEntryRequest, newEntry, existing *filer.Entry, maxFilenameLength uint32) (uncertain bool, err error) {
+	if err := fs.filer.NoteNewBucket(ctx, newEntry); err != nil {
+		return false, err
+	}
 	keepsManifests := mayReuseManifests(existing, req.Entry) && len(req.Entry.GetChunks()) >= filer.SmallChunkManifestBatch
 	var observed *filer_pb.WriteCondition_Clause
 	if scopeKeepOnly(ctx) || keepsManifests {
@@ -1516,7 +1527,7 @@ func (fs *FilerServer) latestVersionedConditionEntry(ctx context.Context, versio
 	if versionsEntry == nil {
 		return nil, versionsDir, filer_pb.ErrNotFound
 	}
-	latestName := string(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey])
+	latestName := s3_constants.LatestVersionFileName(versionsEntry.Extended)
 	if latestName == "" {
 		if string(versionsEntry.Extended[s3_constants.ExtNullVersionIsLatestKey]) == "true" {
 			return nil, versionsDir, filer_pb.ErrNotFound
@@ -1918,7 +1929,7 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 		newName = chosen.Name()
 	}
 	var stampErr error
-	if rc.DemoteKey != "" && priorName != "" && priorName != newName && (priorName != rc.ExcludeName || retainMarker) {
+	if rc.DemoteKey != "" && s3_constants.IsValidPathSegment(priorName) && priorName != newName && (priorName != rc.ExcludeName || retainMarker) {
 		stampRetry, stampErr = fs.setDemoteStamp(ctx, pointerPath, rc, priorName, rc.DemoteValue, newName, fromOtherCluster, signatures)
 	}
 
@@ -2056,8 +2067,11 @@ func (fs *FilerServer) patchDemoteStamp(ctx context.Context, path util.FullPath,
 }
 
 func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	if req.Entry == nil {
+		return nil, status.Error(codes.InvalidArgument, "an entry is required")
+	}
 
-	glog.V(4).InfofCtx(ctx, "UpdateEntry %s/%s", req.GetDirectory(), req.GetEntry().GetName())
+	glog.V(4).InfofCtx(ctx, "UpdateEntry %s/%s", req.Directory, req.Entry.Name)
 	if len(req.Entry.HardLinkId) > 0 {
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s/%s with HardLinkId %x counter=%d", req.Directory, req.Entry.Name, req.Entry.HardLinkId, req.Entry.HardLinkCounter)
 	}
@@ -2228,6 +2242,13 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	manifests := fs.newScopeManifestReader()
 	if err := checkScopeRetainedData(ctx, string(lockPath), entry, req.Entry, req.GetChunkAuth(), false, manifests); err != nil {
 		return &filer_pb.UpdateEntryResponse{}, err
+	}
+	if isPathScoped(ctx) {
+		kept := filer.FromPbEntry(req.Directory, req.Entry)
+		if err := fs.keepGatewayAttributes(ctx, entry, kept); err != nil {
+			return &filer_pb.UpdateEntryResponse{}, err
+		}
+		req.Entry.Extended, req.Entry.Quota, req.Entry.Content = kept.Extended, kept.Quota, kept.Content
 	}
 
 	prepared := entry

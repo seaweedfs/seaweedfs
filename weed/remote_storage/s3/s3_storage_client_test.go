@@ -24,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/require"
 )
 
@@ -400,6 +401,10 @@ func TestS3WriteFileSendsStoredHeadersAndMetadata(t *testing.T) {
 		"headers and user metadata": {
 			stored: map[string]string{"X-Amz-Meta-City": "Zürich"},
 			want:   map[string]string{"X-Amz-Meta-City": "=?utf-8?q?Z=C3=BCrich?="},
+		},
+		"archive that is uploaded as one object": {
+			stored: map[string]string{s3_constants.AmzMetaSnowballAutoExtract: "true", "X-Amz-Meta-Project": "alpha"},
+			want:   map[string]string{s3_constants.AmzMetaSnowballAutoExtract: "", "X-Amz-Meta-Project": "alpha"},
 		},
 		"one header too long": {
 			stored: map[string]string{"Content-Disposition": strings.Repeat("x", remote_storage.MaxMetadataSize)},

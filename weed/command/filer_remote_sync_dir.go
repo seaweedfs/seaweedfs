@@ -17,7 +17,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
-	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -2159,7 +2158,7 @@ func processLatestVersion(filerClient filer_pb.FilerClient, process pb.ProcessMe
 	if err != nil || latest == nil || isDeleteMarker(latest) && latest.RemoteEntry != nil {
 		return err
 	}
-	if message.NewEntry != nil && len(versions.Extended[s3_constants.ExtLatestVersionFileNameKey]) == 0 &&
+	if message.NewEntry != nil && s3_constants.LatestVersionFileName(versions.Extended) == "" &&
 		message.NewEntry.GetAttributes().GetMtime() > latest.GetAttributes().GetMtime() {
 		return nil // the null version is the latest
 	}
@@ -2184,7 +2183,7 @@ func syncKeptDeleteMarker(
 	if err != nil || versionsEntry == nil {
 		return err
 	}
-	markerName := string(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey])
+	markerName := s3_constants.LatestVersionFileName(versionsEntry.Extended)
 	if string(versionsEntry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]) != "true" || markerName == "" {
 		return nil
 	}
@@ -2209,10 +2208,9 @@ func releasesVersionLock(oldEntry, newEntry *filer_pb.Entry) bool {
 }
 
 // isVersionFile reports whether entry, in a .versions folder, is a version the
-// S3 gateway stored. "k.versions/v_1" can also be an object of its own. Only the
-// stamped id tells, since a client can choose a name that looks generated.
+// S3 gateway stored.
 func isVersionFile(entry *filer_pb.Entry) bool {
-	return len(entry.Extended[s3_constants.ExtVersionIdKey]) > 0 && s3lifecycle.VersionIDOfFile(entry.Name, entry.Extended) != ""
+	return filer.IsVersionFile(entry.Name, entry.Extended)
 }
 
 // isVersionedPath returns true if the entry in dir is an internal

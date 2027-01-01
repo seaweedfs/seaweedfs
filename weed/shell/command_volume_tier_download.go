@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/operation/volume_move"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -181,6 +182,9 @@ func downloadAndReplicateFromRemoteTier(grpcDialOption grpc.DialOption, writer i
 			if !strings.Contains(err.Error(), "already on local disk") {
 				return fmt.Errorf("download dat file for volume %d to %s: %v", vid, source, err)
 			}
+			if err = checkTierDownloadedVolume(grpcDialOption, vid, source); err != nil {
+				return err
+			}
 			fmt.Fprintf(writer, "volume %d on %s is already on local disk\n", vid, source)
 		}
 		if len(remote) == 0 {
@@ -249,6 +253,19 @@ func downloadAndReplicateFromRemoteTier(grpcDialOption grpc.DialOption, writer i
 		remote, local, copies = collectVolumeTierDownloadLocations(topoInfo, vid, collection)
 		listed, fresh = len(remote)+len(local), true
 	}
+}
+
+// checkTierDownloadedVolume fails when the volume still reads the remote object.
+// A server can refuse a download only because of a .dat file beside the volume.
+func checkTierDownloadedVolume(grpcDialOption grpc.DialOption, vid needle.VolumeId, server pb.ServerAddress) error {
+	status, err := volume_move.NewMover(grpcDialOption).ReadVolumeFileStatus(context.Background(), vid, server)
+	if err != nil {
+		return fmt.Errorf("read volume %d status on %s: %v", vid, server, err)
+	}
+	if len(status.GetVolumeInfo().GetFiles()) > 0 {
+		return fmt.Errorf("volume %d on %s still reads the remote object, but the server takes a .dat file there for the downloaded volume; upgrade the volume server, or move that file away, and try again", vid, server)
+	}
+	return nil
 }
 
 // freezeTierDownloadSource blocks deletes on the copy source: a delete applied

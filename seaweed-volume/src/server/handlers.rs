@@ -2749,6 +2749,37 @@ fn split_etag_list(header: &str) -> Vec<&str> {
     tags
 }
 
+/// Whether a pair, named without `Seaweed-`, would frame the reply or control
+/// its connection. Such a pair is neither stored nor returned.
+fn is_framing_pair(name: &str) -> bool {
+    static NAMES: std::sync::LazyLock<std::collections::HashSet<String>> =
+        std::sync::LazyLock::new(|| {
+            hop_by_hop_names(
+                &HeaderMap::new(),
+                &["content-length", "content-range", "transfer-encoding"],
+            )
+        });
+    NAMES.contains(&name.to_ascii_lowercase())
+}
+
+fn insert_pair_headers(n: &Needle, response_headers: &mut HeaderMap) {
+    if n.has_pairs()
+        && !n.pairs.is_empty()
+        && let Ok(pair_map) =
+            serde_json::from_slice::<std::collections::HashMap<String, String>>(&n.pairs)
+    {
+        for (k, v) in &pair_map {
+            if let (Ok(hname), Ok(hval)) = (
+                axum::http::HeaderName::from_bytes(k.as_bytes()),
+                axum::http::HeaderValue::from_str(v),
+            ) && !is_framing_pair(hname.as_str())
+            {
+                response_headers.insert(hname, hval);
+            }
+        }
+    }
+}
+
 /// The 200 reply headers, and the extension, which falls back to the stored name's.
 fn read_response_headers(
     n: &Needle,
@@ -2762,20 +2793,7 @@ fn read_response_headers(
     response_headers.insert(header::ETAG, etag.parse().unwrap());
 
     // H1: Emit pairs as response headers
-    if n.has_pairs()
-        && !n.pairs.is_empty()
-        && let Ok(pair_map) =
-            serde_json::from_slice::<std::collections::HashMap<String, String>>(&n.pairs)
-    {
-        for (k, v) in &pair_map {
-            if let (Ok(hname), Ok(hval)) = (
-                axum::http::HeaderName::from_bytes(k.as_bytes()),
-                axum::http::HeaderValue::from_str(v),
-            ) {
-                response_headers.insert(hname, hval);
-            }
-        }
-    }
+    insert_pair_headers(n, &mut response_headers);
 
     // H8: Use needle stored name when URL path has no filename (only vid,fid)
     let mut filename = extract_filename_from_path(path);
@@ -3225,6 +3243,17 @@ fn range_content_range(r: HttpRange, total: i64) -> String {
     format!("bytes {}-{}/{}", r.start, r.start + r.length - 1, total)
 }
 
+/// The Content-Type of every part of a multipart/byteranges reply. The reply is
+/// built in memory, so a type longer than a needle can store, from the request
+/// or a chunk manifest, is not repeated for each range.
+fn byteranges_part_content_type(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() < 256)
+        .unwrap_or("application/octet-stream")
+}
+
 fn range_error_response(mut headers: HeaderMap, msg: &str) -> Response {
     // net/http.Error resets Content-Type and sets nosniff even when a
     // caller already set the object's MIME type.
@@ -3296,11 +3325,7 @@ fn handle_range_request_with(
     } else {
         // Multi-range: build multipart/byteranges response
         let boundary = "SeaweedFSBoundary";
-        let content_type = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_string();
+        let content_type = byteranges_part_content_type(&headers).to_string();
 
         let mut body = Vec::new();
         for (i, r) in ranges.iter().enumerate() {
@@ -3439,11 +3464,7 @@ fn handle_range_request_from_source(
     }
 
     let boundary = "SeaweedFSBoundary";
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_string();
+    let content_type = byteranges_part_content_type(&headers).to_string();
 
     let mut body = Vec::new();
     for (i, r) in ranges.iter().enumerate() {
@@ -4889,7 +4910,10 @@ async fn store_upload(
         .iter()
         .filter_map(|(k, v)| {
             let key = k.as_str();
-            if key.len() > 8 && key[..8].eq_ignore_ascii_case("seaweed-") {
+            if key.len() > 8
+                && key[..8].eq_ignore_ascii_case("seaweed-")
+                && !is_framing_pair(&key[8..])
+            {
                 if let Ok(val) = v.to_str() {
                     // Store with the prefix stripped and Title-Cased (matching Go's trimmedPairMap)
                     Some((to_title_case(&key[8..]), val.to_string()))
@@ -6292,20 +6316,7 @@ fn chunk_manifest_response_headers(
         response_headers.insert(header::LAST_MODIFIED, hval);
     }
 
-    if n.has_pairs()
-        && !n.pairs.is_empty()
-        && let Ok(pair_map) =
-            serde_json::from_slice::<std::collections::HashMap<String, String>>(&n.pairs)
-    {
-        for (k, v) in &pair_map {
-            if let (Ok(hname), Ok(hval)) = (
-                axum::http::HeaderName::from_bytes(k.as_bytes()),
-                axum::http::HeaderValue::from_str(v),
-            ) {
-                response_headers.insert(hname, hval);
-            }
-        }
-    }
+    insert_pair_headers(n, &mut response_headers);
 
     if let Some(ref cc) = query.response_cache_control
         && let Ok(hval) = cc.parse()
@@ -7874,6 +7885,15 @@ pub(crate) mod tests {
         assert_eq!(err.reason, ReplicationFailure::ServerError);
     }
 
+    /// An address that refuses connections. It is bound but not listening, so
+    /// no other server gets the port while the socket is kept.
+    fn refusing_addr() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        (socket, addr)
+    }
+
     /// Tests run in parallel, so a counter can only be checked to have moved.
     #[tokio::test]
     async fn test_replications_are_counted() {
@@ -7881,9 +7901,7 @@ pub(crate) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let up = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let down = closed.local_addr().unwrap();
-        drop(closed);
+        let (_down_socket, down) = refusing_addr();
 
         for (peer, method, operation, result) in [
             (up, Method::POST, "write", "success"),
@@ -9168,10 +9186,8 @@ pub(crate) mod tests {
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             addr.to_string()
         }
-        let down = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap().to_string()
-        };
+        let (_down_socket, down) = refusing_addr();
+        let down = down.to_string();
         // a server without volume 3
         let moved = serve(super::super::volume_server::build_public_router(
             streaming_test_state(),
@@ -11520,9 +11536,7 @@ pub(crate) mod tests {
     /// silence: the next write is a probe again.
     #[tokio::test]
     async fn http_replicated_write_does_not_mark_a_refused_connection() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let peer = listener.local_addr().unwrap();
-        drop(listener);
+        let (_peer_socket, peer) = refusing_addr();
         let tmp = tempfile::TempDir::new().unwrap();
         let pace = UploadPace::new(true);
         let state = replicated_test_state(&tmp, peer, pace).await;
@@ -11885,10 +11899,7 @@ pub(crate) mod tests {
     /// not answer, the read waits here: this server has the file.
     #[tokio::test]
     async fn download_limit_waits_when_no_replica_answers() {
-        let down = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap()
-        };
+        let (_down_socket, down) = refusing_addr();
         let tmp = tempfile::TempDir::new().unwrap();
         // the master lists this server and `down`
         let mut state = replicated_test_state(&tmp, down, UploadPace::default()).await;
@@ -13870,6 +13881,45 @@ pub(crate) mod tests {
         assert_eq!(fetched(), [0, 0, 0]);
     }
 
+    /// A long Content-Type, asked for by the client or named by a manifest, is
+    /// not repeated in every part of a multi-range reply.
+    #[tokio::test]
+    async fn test_multi_range_parts_do_not_repeat_a_long_content_type() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let data = vec![b'x'; 1000];
+        let long = format!("a/{}", "b".repeat(4096));
+        let plain = put_test_needle(&state, 0x6e7a_0911, &data);
+        let gz = try_gzip_data(&data).unwrap();
+        let gzipped = put_test_needle_with(&state, 0x6e7a_0912, &gz, |n| n.set_is_compressed());
+        let manifest = |mime: &str| {
+            format!(
+                r#"{{"mime":"{mime}","size":1000,"chunks":[{{"fid":"{}","offset":0,"size":1000}}]}}"#,
+                &plain[1..]
+            )
+        };
+        let short_mime = put_manifest(&state, 0x6e7a_0913, &manifest("text/plain"));
+        let long_mime = put_manifest(&state, 0x6e7a_0914, &manifest(&long));
+        let range = format!("bytes={}", vec!["0-0"; 300].join(","));
+
+        let asked = |path: &str, ty: &str| format!("{path}?response-content-type={ty}");
+        for (path, part_type) in [
+            (asked(&plain, "text/css"), "text/css"),
+            (asked(&plain, &long), "application/octet-stream"),
+            (asked(&gzipped, &long), "application/octet-stream"),
+            (short_mime, "text/plain"),
+            (long_mime, "application/octet-stream"),
+        ] {
+            let (status, _, body) =
+                send_read(&state, Method::GET, &path, Some(range.as_bytes())).await;
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+            assert!(body.len() < 300 * 200, "{} bytes", body.len());
+            let body = String::from_utf8(body).unwrap();
+            let part = format!("Content-Type: {part_type}\r\nContent-Range: bytes 0-0/1000\r\n");
+            assert_eq!(body.matches(&part).count(), 300);
+        }
+    }
+
     /// Ranges served from fetched chunks read what assembly would: clamped
     /// chunks, later ones overwriting earlier ones, and zero-filled gaps.
     #[tokio::test]
@@ -14952,6 +15002,118 @@ pub(crate) mod tests {
         assert_eq!(body, b"AAAA");
         assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
         assert_eq!(taken(&reads), vec![1]);
+    }
+
+    const FRAMING_PAIRS: [(&str, &str); 9] = [
+        ("Content-Length", "2"),
+        ("transfer-encoding", "chunked"),
+        ("Content-Range", "bytes 0-1/2"),
+        ("Connection", "X-Extra"),
+        ("Keep-Alive", "timeout=1"),
+        ("Te", "trailers"),
+        ("Trailer", "X-Extra"),
+        ("Upgrade", "h2c"),
+        ("Proxy-Connection", "close"),
+    ];
+
+    /// Whatever a needle stores as pairs, its reply is framed by the body that
+    /// goes out, on every read path; other pairs are still returned.
+    #[tokio::test]
+    async fn test_stored_pairs_do_not_frame_the_reply() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let set_pairs = |n: &mut Needle| {
+            let mut pairs: HashMap<&str, &str> = FRAMING_PAIRS.into_iter().collect();
+            pairs.insert("Content-Encoding", "identity");
+            pairs.insert("Color", "blue");
+            n.pairs = serde_json::to_vec(&pairs).unwrap();
+            n.pairs_size = n.pairs.len() as u16;
+            n.set_has_pairs();
+        };
+        let data = b"0123456789abcdef";
+        let plain = put_test_needle_with(&state, 0x6e7a_0e31, data, set_pairs);
+        let gz = try_gzip_data(data).unwrap();
+        let gzipped = put_test_needle_with(&state, 0x6e7a_0e32, &gz, |n| {
+            n.set_is_compressed();
+            set_pairs(n);
+        });
+        let json = format!(
+            r#"{{"size":16,"chunks":[{{"fid":"{}","offset":0,"size":16}}]}}"#,
+            &plain[1..]
+        );
+        let manifest = put_test_needle_with(&state, 0x6e7a_0e33, json.as_bytes(), |n| {
+            n.set_is_chunk_manifest();
+            set_pairs(n);
+        });
+        let large = vec![b'x'; STREAMING_THRESHOLD as usize + 1];
+        let streamed = put_test_needle_with(&state, 0x6e7a_0e34, &large, set_pairs);
+
+        for (path, size) in [
+            (&plain, data.len()),
+            (&gzipped, data.len()),
+            (&manifest, data.len()),
+            (&streamed, large.len()),
+        ] {
+            for (method, range) in [
+                (Method::HEAD, None),
+                (Method::GET, None),
+                (Method::GET, Some("bytes=0-3")),
+                (Method::GET, Some("bytes=0-1,4-5")),
+                (Method::GET, Some("bytes=0-,0-")),
+                (Method::GET, Some("bytes=bad")),
+            ] {
+                let case = format!("{method} {path} {range:?}");
+                let head = method == Method::HEAD;
+                let (_, headers, body) =
+                    send_read(&state, method, path, range.map(str::as_bytes)).await;
+                let want = if head { size } else { body.len() };
+                assert_eq!(headers[header::CONTENT_LENGTH], want.to_string(), "{case}");
+                assert_eq!(
+                    headers.contains_key(header::CONTENT_RANGE),
+                    range == Some("bytes=0-3"),
+                    "{case}"
+                );
+                for (name, _) in &FRAMING_PAIRS {
+                    let framing = ["content-length", "content-range"];
+                    if !framing.contains(&name.to_ascii_lowercase().as_str()) {
+                        assert!(!headers.contains_key(*name), "{case} {name}");
+                    }
+                }
+                assert_eq!(headers["color"], "blue", "{case}");
+                assert_eq!(headers[header::CONTENT_ENCODING], "identity", "{case}");
+            }
+        }
+    }
+
+    /// An upload stores its pairs without those that would frame a reply.
+    #[tokio::test]
+    async fn test_upload_leaves_out_framing_pairs() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let id = 0x6e7a_0e41u64;
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+            .header("Seaweed-Color", "blue");
+        for (name, value) in FRAMING_PAIRS {
+            request = request.header(format!("Seaweed-{name}"), value);
+        }
+        let response = super::super::volume_server::build_admin_router(state.clone())
+            .oneshot(request.body(Body::from("0123456789")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let store = state.store.read().unwrap();
+        let (_, volume) = store.find_volume(VolumeId(1)).unwrap();
+        let mut stored = Needle {
+            id: NeedleId(id),
+            cookie: Cookie(TEST_COOKIE),
+            ..Needle::default()
+        };
+        volume.read_needle(&mut stored).unwrap();
+        assert_eq!(stored.pairs, br#"{"Color":"blue"}"#);
     }
 
     /// A proxied read forwards request headers as raw bytes, as Go does: a

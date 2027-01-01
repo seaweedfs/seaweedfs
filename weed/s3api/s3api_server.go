@@ -137,6 +137,7 @@ type S3ApiServer struct {
 	bucketRegistry        *BucketRegistry
 	credentialManager     *credential.CredentialManager
 	bucketConfigCache     *BucketConfigCache
+	bucketCopies          bucketCopies
 	policyEngine          *BucketPolicyEngine // Engine for evaluating bucket policies
 	inFlightDataSize      atomic.Int64
 	inFlightUploads       atomic.Int64
@@ -358,13 +359,9 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		iam.credentialManager.SetMasterClient(masterClient, option.GrpcDialOption)
 	}
 
-	// Keep attempting to load configuration from filer now that we have a client
-	// The initial load in NewIdentityAccessManagementWithStore might have failed if client was nil
-	go func() {
-		if err := iam.loadS3ApiConfigurationFromFiler(option); err != nil {
-			glog.Warningf("Failed to load IAM config from filer after client update: %v", err)
-		}
-	}()
+	// Load again now that we have a client, until it succeeds: the initial load in
+	// NewIdentityAccessManagementWithStore asks the first filer only.
+	iam.scheduleReload("startup")
 
 	// Shared ReaderCache for the S3 GET streaming path. Keeping this shared
 	// (rather than per-request) avoids the per-request Close(), which would
@@ -480,6 +477,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		_, errCode := s3ApiServer.getBucketConfig(bucket)
 		return errCode == s3err.ErrNoSuchBucket
 	}
+	iam.vendedRecordLive = newVendedRecordCheck(s3ApiServer.withFilerClient)
 
 	// Initialize advanced IAM system if config is provided or explicitly enabled
 	if option.IamConfig != "" || option.EnableIam {
@@ -554,7 +552,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 
 	if option.Config != "" {
 		grace.OnReload(func() {
-			if err := s3ApiServer.iam.loadS3ApiConfigurationFromFile(option.Config); err != nil {
+			if err := s3ApiServer.iam.reloadS3ApiConfigurationFromFile(option.Config); err != nil {
 				glog.Errorf("fail to load config file %s: %v", option.Config, err)
 			} else {
 				glog.V(1).Infof("Loaded %d identities from config file %s", len(s3ApiServer.iam.identities), option.Config)
@@ -785,7 +783,7 @@ func (s3a *S3ApiServer) recheckPolicyWithObjectEntry(r *http.Request, bucket, ob
 	if objectEntry == nil {
 		objectEntry = map[string][]byte{} // read, and without tags
 	}
-	recordServedObjectEntry(r, bucket, object, objectEntry)
+	recordServedObjectEntry(r, bucket, object, routeAction(action), objectEntry)
 	if isAnonymousObjectRead(r) {
 		// Refined like writeAnonymousAwareNotFound's masked miss, so a denied
 		// existing key and a missing key answer alike on a malformed name.
@@ -1164,6 +1162,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 	// a request naming two subresources routes one way and authorizes another;
 	// reject it rather than guess
 	router.Use(rejectAmbiguousSubresource)
+	router.Use(OneValuePerHeader)
 	// API Router
 	apiRouter := router.PathPrefix("/").Subrouter()
 	apiRouter.Use(request_id.Middleware)
@@ -1746,11 +1745,11 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 	}
 
 	// Load policies
+	staticPolicies := make(map[string]*policy.PolicyDocument, len(configRoot.Policies))
 	for _, policyDef := range configRoot.Policies {
-		if err := iamManager.CreatePolicy(context.Background(), "", policyDef.Name, policyDef.Document); err != nil {
-			glog.Warningf("Failed to create policy %s: %v", policyDef.Name, err)
-		}
+		staticPolicies[policyDef.Name] = policyDef.Document
 	}
+	iamManager.LoadStaticPolicies(context.Background(), staticPolicies)
 
 	// Load roles
 	iamManager.LoadStaticRoles(context.Background(), configRoot.Roles)
@@ -1806,6 +1805,19 @@ func (s3a *S3ApiServer) IsConfiguredAccountID(id string) bool {
 }
 
 var _ s3tables.SharedPrincipalChecker = (*S3ApiServer)(nil)
+var _ s3tables.ObjectReader = (*S3ApiServer)(nil)
+
+// MayReadObject reports whether the caller a table catalog authenticated on r
+// may get the object over S3.
+func (s3a *S3ApiServer) MayReadObject(r *http.Request, bucket, object string) bool {
+	// A catalog checks its bearer tokens itself, so nobody has dropped the
+	// internal headers of that request. A stored key has no session.
+	if StoredAccessKeyIdFromContext(r.Context()) != "" {
+		r = r.Clone(IgnoreSessionTokenInContext(r.Context()))
+		scrubInternalHeaders(r)
+	}
+	return s3a.authorizeCopySource(r, bucket, object, "") == s3err.ErrNone
+}
 
 // SharesCatalogPrincipal implements s3tables.SharedPrincipalChecker.
 func (s3a *S3ApiServer) SharesCatalogPrincipal(principal, name string) bool {

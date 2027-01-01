@@ -130,7 +130,9 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 
 		// A token without a subject has no issuer-scoped principal; letting it
 		// through would make the client-supplied claims below stand in for one.
-		if identity.UserID == "" {
+		// The bare subject can be the name of a user or of another provider's account.
+		principal := sts.ComputeParentUser(identity.UserID, identity.Issuer)
+		if principal == "" {
 			return nil, s3err.ErrAccessDenied
 		}
 
@@ -179,13 +181,13 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 
 		// Return IAM identity for OIDC token
 		return &IAMIdentity{
-			Name:         identity.UserID,
+			Name:         principal,
 			Principal:    identity.RoleArn,
 			SessionToken: sessionToken,
 			Account: &Account{
 				DisplayName:  displayName,
 				EmailAddress: emailAddress,
-				Id:           identity.UserID,
+				Id:           principal,
 			},
 			Claims:        claims,
 			IdentityClaim: sts.ResolveIdentityClaim(claims),
@@ -226,13 +228,15 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 	// See https://github.com/seaweedfs/seaweedfs/issues/8969
 	resourceObjectKey := objectKey
 	if isBucketListingRequest(r, action) {
-		addBucketListingConditions(requestContext, r, objectKey)
+		for key, value := range bucketListingConditions(r, objectKey) {
+			requestContext[key] = value
+		}
 		resourceObjectKey = ""
 	}
 
 	// Build resource ARN for the S3 operation
 
-	addIdentityClaims(requestContext, identity.Claims)
+	policy_engine.AddIdentityClaims(requestContext, identity.Claims)
 
 	// Determine the specific S3 action based on the HTTP request details. The
 	// prefix promoted into objectKey is not part of the URL; resolve against
@@ -269,34 +273,33 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 	return s3err.ErrNone
 }
 
-// addBucketListingConditions adds the condition keys AWS exposes for bucket
+// bucketListingConditions returns the condition keys AWS exposes for bucket
 // listing requests. An omitted prefix is the empty prefix, matching AWS; an
 // omitted delimiter or max-keys stays absent so conditions on them fail closed.
-func addBucketListingConditions(requestContext map[string]interface{}, r *http.Request, objectKey string) {
+func bucketListingConditions(r *http.Request, objectKey string) map[string]string {
 	if r == nil || r.URL == nil {
-		return
+		return nil
 	}
 	query := r.URL.Query()
+	if bucket, _ := s3_constants.GetBucketAndObject(r); bucket == "" && strings.Trim(r.URL.Path, "/") == "" {
+		// ListBuckets asks whether each bucket can be listed. Its parameters are about names of buckets.
+		query = nil
+	}
 
-	listPrefix := query.Get("prefix")
-	if listPrefix != "" {
-		requestContext["s3:prefix"] = listPrefix
-	} else if objectKey != "" && objectKey != "/" {
-		requestContext["s3:prefix"] = objectKey
-	} else {
-		requestContext["s3:prefix"] = ""
+	conditions := map[string]string{"s3:prefix": query.Get("prefix")}
+	if conditions["s3:prefix"] == "" && objectKey != "/" {
+		conditions["s3:prefix"] = objectKey
 	}
 
 	if delimiter := query.Get("delimiter"); delimiter != "" {
-		requestContext["s3:delimiter"] = delimiter
+		conditions["s3:delimiter"] = delimiter
 	}
 
 	// Multipart listings use max-uploads, so max-keys cannot constrain them.
-	if !query.Has("uploads") {
-		if maxKeys := query.Get("max-keys"); maxKeys != "" {
-			requestContext["s3:max-keys"] = maxKeys
-		}
+	if maxKeys := query.Get("max-keys"); maxKeys != "" && !query.Has("uploads") {
+		conditions["s3:max-keys"] = maxKeys
 	}
+	return conditions
 }
 
 // ValidateTrustPolicyForPrincipal delegates to IAMManager to validate trust policy
@@ -364,44 +367,6 @@ func buildS3ResourceArn(bucket string, objectKey string) string {
 	objectKey = strings.TrimPrefix(objectKey, "/")
 
 	return "arn:aws:s3:::" + bucket + "/" + objectKey
-}
-
-// addIdentityClaims adds identity claims to requestContext for policy
-// variables and conditions, without overwriting request-derived keys.
-func addIdentityClaims(requestContext map[string]interface{}, claims map[string]interface{}) {
-	for k, v := range claims {
-		if _, exists := requestContext[k]; !exists && !requestOnlyConditionKey(k) {
-			requestContext[k] = v
-		}
-
-		// An unnamespaced claim (e.g. "email") is also reachable as ${jwt:email}.
-		if !strings.Contains(k, ":") {
-			jwtKey := "jwt:" + k
-			if _, exists := requestContext[jwtKey]; !exists {
-				requestContext[jwtKey] = v
-			}
-		}
-	}
-}
-
-// requestOnlyConditionKey reports whether only the request may set key, so an
-// identity claim of that name must not fill it in. Of the aws: keys, only the
-// principal and session ones come from the identity.
-func requestOnlyConditionKey(key string) bool {
-	lower := strings.ToLower(key)
-	for _, ns := range []string{"s3:", "s3vectors:", "s3tables:", "s3express:"} {
-		if strings.HasPrefix(lower, ns) {
-			return true
-		}
-	}
-	if !strings.HasPrefix(lower, "aws:") {
-		return false
-	}
-	switch lower {
-	case "aws:userid", "aws:username", "aws:federatedprovider", "aws:sourceidentity", "aws:tokenissuetime":
-		return false
-	}
-	return !strings.HasPrefix(lower, "aws:principal") && !strings.HasPrefix(lower, "aws:multifactorauth")
 }
 
 // extractRequestContext extracts request context for policy conditions

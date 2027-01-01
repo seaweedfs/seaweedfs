@@ -445,12 +445,18 @@ func TestObjectMetadataUpdateDoesNotRetryANamedRefusal(t *testing.T) {
 // the same time.
 func TestMetadataUpdatesOfAVersionKeepEachOther(t *testing.T) {
 	for _, op := range metadataUpdates {
-		for _, key := range []string{"o", "dir/"} {
-			t.Run(op.name+" "+key, func(t *testing.T) {
+		for _, tc := range []struct {
+			name, key string
+			noOwner   bool
+		}{{name: "o", key: "o"}, {name: "dir/", key: "dir/"}, {name: "o without an owner", key: "o", noOwner: true}} {
+			t.Run(op.name+" "+tc.name, func(t *testing.T) {
+				key := tc.key
 				s3a, filer := newMetadataUpdateServer(t, metadataUpdateBuckets[2].config)
-				owner := startFakeFiler(t, filer)
-				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, owner)
-				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{owner}, 1)
+				if !tc.noOwner {
+					owner := startFakeFiler(t, filer)
+					s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, owner)
+					s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{owner}, 1)
+				}
 				versions := "/buckets/b/" + key + ".versions"
 				path := versions + "/v_v1"
 				version := objectWithData("3,0100000001", "e1", "owner")
@@ -487,43 +493,102 @@ func TestMetadataUpdatesOfAVersionKeepEachOther(t *testing.T) {
 	}
 }
 
-// Without a write owner the update of a version file stays unconditioned: a
-// condition would be evaluated on the filer the version file's own path routes
-// to, which need not have the version yet.
-func TestObjectMetadataUpdateOfAVersionFileWithoutAnOwnerStaysUnconditioned(t *testing.T) {
-	for _, op := range []struct {
-		name, target, body string
-		serve              func(*S3ApiServer, http.ResponseWriter, *http.Request)
-		check              func(t *testing.T, entry *filer_pb.Entry)
-	}{
-		{name: "PutObjectTagging", target: "/b/o?tagging&versionId=v1", body: dirKeyTagSet, serve: (*S3ApiServer).PutObjectTaggingHandler,
-			check: func(t *testing.T, entry *filer_pb.Entry) {
-				require.Equal(t, "dirkey", string(entry.Extended[S3TAG_PREFIX+"k"]))
-			}},
-		{name: "PutObjectRetention", target: "/b/o?retention&versionId=v1", serve: (*S3ApiServer).PutObjectRetentionHandler,
-			body: `<Retention xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Mode>GOVERNANCE</Mode><RetainUntilDate>` + retainUntil.Format(time.RFC3339) + `</RetainUntilDate></Retention>`,
-			check: func(t *testing.T, entry *filer_pb.Entry) {
-				require.Equal(t, s3_constants.RetentionModeGovernance, string(entry.Extended[s3_constants.ExtObjectLockModeKey]))
-			}},
-	} {
-		t.Run(op.name, func(t *testing.T) {
-			s3a, filer := newMetadataUpdateServer(t, metadataUpdateBuckets[2].config)
-			version := objectWithData("3,0100000001", "e1", "owner")
-			version.Name = "v_v1"
-			version.Extended[s3_constants.ExtVersionIdKey] = []byte("v1")
-			filer.mu.Lock()
-			filer.entries["/buckets/b/o.versions/v_v1"] = version
-			filer.mu.Unlock()
-
-			rr := sendInBucketB(s3a, nil, http.MethodPut, op.target, op.body, nil, op.serve)
-
-			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
-			filer.mu.Lock()
-			defer filer.mu.Unlock()
-			require.Equal(t, []*filer_pb.WriteCondition{nil}, filer.updateConds)
-			op.check(t, filer.entries["/buckets/b/o.versions/v_v1"])
-		})
+// A filer without transactions takes the update of a version as an UpdateEntry,
+// under the same condition.
+func TestMetadataUpdateOfAVersionOnAFilerWithoutTransactions(t *testing.T) {
+	const path = "/buckets/b/o.versions/v_v1"
+	version := objectWithData("3,0100000001", "e1", "owner")
+	version.Name = "v_v1"
+	version.Extended[s3_constants.ExtVersionIdKey] = []byte("v1")
+	filer := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{path: version}}
+	updates := 0
+	filer.beforeUpdate = func() {
+		if updates++; updates == 1 {
+			filer.entries[path].Extended[s3_constants.ExtLegalHoldKey] = []byte(s3_constants.LegalHoldOn)
+		}
 	}
+	s3a := newPutTestServer(t, startFakeFiler(t, &filerWithoutTransactions{filer}))
+
+	_, _, err := s3a.updateObjectEntry("", "/buckets/b/o.versions", "v_v1", true, func(entry *filer_pb.Entry) (bool, error) {
+		entry.Extended[S3TAG_PREFIX+"k"] = []byte("v")
+		return true, nil
+	})
+
+	require.NoError(t, err)
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	require.Equal(t, 2, updates)
+	require.Equal(t, "v", string(filer.entries[path].Extended[S3TAG_PREFIX+"k"]))
+	require.Equal(t, s3_constants.LegalHoldOn, string(filer.entries[path].Extended[s3_constants.ExtLegalHoldKey]))
+}
+
+// A new version makes the one before it noncurrent. The stamp for that leaves a
+// retention set on it at the same time, as well as its other metadata.
+func TestNoncurrentStampKeepsARetentionSetMeanwhile(t *testing.T) {
+	const versions = "/buckets/b/o.versions"
+	retention := strconv.FormatInt(retainUntil.Unix(), 10)
+	previous := objectWithData("3,0100000001", "e1", "owner")
+	previous.Name = "v_v1"
+	previous.Extended[s3_constants.ExtVersionIdKey] = []byte("v1")
+	filer := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{
+		versions: {Name: "o.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+			s3_constants.ExtLatestVersionIdKey: []byte("v1"), s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
+		}},
+		versions + "/v_v1": previous,
+	}}
+	setMeanwhile := func() {
+		filer.entries[versions+"/v_v1"].Extended[s3_constants.ExtRetentionUntilDateKey] = []byte(retention)
+	}
+	filer.beforeUpdate = setMeanwhile
+	var routes []string
+	filer.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+		setMeanwhile()
+		routes = append(routes, req.RouteKey)
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+
+	s3a.markVersionNoncurrent("/buckets/b", "o.versions", "v_v1", 7)
+	s3a.markVersionNoncurrent("/buckets/b", "o.versions", "v_gone", 7)
+
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	stored := filer.entries[versions+"/v_v1"]
+	require.Equal(t, retention, string(stored.Extended[s3_constants.ExtRetentionUntilDateKey]), "the retention is undone")
+	require.Equal(t, "7", string(stored.Extended[s3_constants.ExtNoncurrentSinceNsKey]))
+	require.Equal(t, "owner", string(stored.Extended[s3_constants.ExtAmzOwnerKey]))
+	require.Equal(t, []string{"3,0100000001"}, chunkFids(stored))
+	require.NotContains(t, filer.entries, versions+"/v_gone")
+	route := s3a.objectRouteKey("b", "o")
+	require.Equal(t, []string{route, route, ""}, routes, "a version the owner does not have is looked for on the current filer")
+}
+
+// A version just stored on the current filer may not be on the owner of the
+// object yet. It gets its noncurrent stamp all the same.
+func TestNoncurrentStampOfAVersionTheOwnerDoesNotHaveYet(t *testing.T) {
+	const path = "/buckets/b/o.versions/v_v1"
+	version := objectWithData("3,0100000001", "e1", "owner")
+	version.Name = "v_v1"
+	filer := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{path: version}}
+	filer.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+		filer.txnResp = nil
+		if req.RouteKey == "" {
+			return
+		}
+		// The owner answers: without the condition it has nothing to patch.
+		filer.txnResp = &filer_pb.ObjectTransactionResponse{}
+		if req.Condition != nil {
+			filer.txnResp.ErrorCode = filer_pb.FilerError_PRECONDITION_FAILED
+		}
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+
+	s3a.markVersionNoncurrent("/buckets/b", "o.versions", "v_v1", 7)
+
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	stored := filer.entries[path]
+	require.Equal(t, "7", string(stored.Extended[s3_constants.ExtNoncurrentSinceNsKey]))
+	require.Equal(t, []string{"3,0100000001"}, chunkFids(stored))
 }
 
 // Deleting a null version that other keys are nested under leaves its path to

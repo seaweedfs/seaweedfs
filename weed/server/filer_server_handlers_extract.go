@@ -83,6 +83,7 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 		return
 	}
 	defer cleanup()
+	ctx = filer.WithZipMemberCharge(ctx, size)
 	zr, err := zip.NewReader(ra, size)
 	if err != nil {
 		writeJsonError(w, r, http.StatusBadRequest, fmt.Errorf("extract zip: %w", err))
@@ -165,7 +166,7 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 		mode := os.FileMode(0660)
 		if modeStr := query.Get("mode"); modeStr != "" {
 			if parsed, parseErr := strconv.ParseUint(modeStr, 8, 32); parseErr == nil {
-				mode = os.FileMode(parsed)
+				mode = os.FileMode(parsed) &^ os.ModeDir
 			}
 		}
 		writeMember(archiveName, io.NewSectionReader(ra, 0, size), size, time.Now(), mode)
@@ -364,6 +365,10 @@ func (fs *FilerServer) createExtractedEntry(ctx context.Context, entry *filer.En
 	}
 	unlockPath := sync.OnceFunc(unlock)
 	defer unlockPath()
+	if err := fs.keepStoredGatewayAttributes(ctx, entry); err != nil {
+		fs.filer.DeleteUncommittedChunks(ctx, entry.GetChunks())
+		return err
+	}
 	unlocked, err := fs.createEntryOverLinkable(context.WithoutCancel(ctx), unlockPath, entry, nil, false, false, so.MaxFileNameLength)
 	if err != nil && !unlocked {
 		// The store can return an error after committing the entry. Without the

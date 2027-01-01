@@ -1386,16 +1386,53 @@ func TestHandlerForgetsTheSightingsOfATableItStoppedLoading(t *testing.T) {
 	}
 	h := &Handler{}
 	gone, kept := newTable(), newTable()
-	h.sight(gone)
-	h.sight(kept)
+	h.sight("test-bucket", "ns/tbl", gone)
+	h.sight("test-bucket", "ns/tbl", kept)
 	now = now.Add(topicTableSightingsIdle / 2)
-	h.sight(kept)
+	h.sight("test-bucket", "ns/tbl", kept)
 	now = now.Add(topicTableSightingsIdle/2 + time.Second)
-	h.sight(kept)
-	if _, ok := h.sightings[gone.TableUUID().String()]; ok {
+	h.sight("test-bucket", "ns/tbl", kept)
+	if _, ok := h.sightings["test-bucket/ns/tbl/"+gone.TableUUID().String()]; ok {
 		t.Fatalf("still holds the sightings of a table last loaded %v ago", topicTableSightingsIdle+time.Second)
 	}
-	if _, ok := h.sightings[kept.TableUUID().String()]; !ok {
+	if _, ok := h.sightings["test-bucket/ns/tbl/"+kept.TableUUID().String()]; !ok {
 		t.Fatal("forgot the table it still loads")
+	}
+}
+
+// Two tables with one UUID keep their own sightings.
+func TestHandlerKeepsTheSightingsOfTablesSharingAUUID(t *testing.T) {
+	clock := appendClock
+	t.Cleanup(func() { appendClock = clock })
+	now := time.Now()
+	appendClock = func() time.Time { return now }
+	withSnapshot := func(base table.Metadata, id int64) table.Metadata {
+		builder, err := table.MetadataBuilderFromBase(base, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := builder.AddSnapshot(&table.Snapshot{SnapshotID: id, SequenceNumber: 1, TimestampMs: now.UnixMilli(), ManifestList: "s3://test-bucket/l.avro", Summary: &table.Summary{Operation: table.OpAppend}}); err != nil {
+			t.Fatal(err)
+		}
+		meta, err := builder.Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return meta
+	}
+	base, err := table.NewMetadata(newTestSchema(), iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "s3://test-bucket/ns/tbl", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := now
+	h := &Handler{}
+	h.sight("test-bucket", "ns/a", withSnapshot(base, 1))
+	now = now.Add(time.Minute)
+	if seen := h.sight("test-bucket", "ns/b", withSnapshot(base, 1)); !seen[1].Equal(now) {
+		t.Fatalf("ns/b's snapshot sighted at %v, want its first load at %v", seen[1], now)
+	}
+	h.sight("test-bucket", "ns/b", withSnapshot(base, 2))
+	if seen := h.sight("test-bucket", "ns/a", withSnapshot(base, 1)); !seen[1].Equal(first) {
+		t.Fatalf("ns/a's snapshot sighted at %v, want %v", seen[1], first)
 	}
 }

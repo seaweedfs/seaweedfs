@@ -474,6 +474,23 @@ func TestRenameKeepsASourceWrittenMeanwhile(t *testing.T) {
 	}
 }
 
+// The copy a rename makes beside nested keys is a file of its own, not a name of the
+// source's hard link.
+func TestRenameBesideNestedKeysLeavesTheHardLink(t *testing.T) {
+	filer := newStampingFiler(t)
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+	filer.entries["/buckets/b/src"] = &filer_pb.Entry{Name: "src", Attributes: &filer_pb.FuseAttributes{FileSize: 6}, Content: []byte("linked"),
+		HardLinkId: []byte("0123456789abcdef\x01"), HardLinkCounter: 2}
+	filer.entries["/buckets/b/dst"] = &filer_pb.Entry{Name: "dst", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+
+	require.Equal(t, http.StatusOK, renameObject(s3a, "src", "dst"))
+	require.NotContains(t, filer.entries, "/buckets/b/src")
+	dst := filer.entries["/buckets/b/dst"]
+	require.Equal(t, "linked", string(dst.Content))
+	require.Empty(t, dst.HardLinkId)
+	require.Zero(t, dst.HardLinkCounter)
+}
+
 // An object whose body is only on the remote has nothing to copy to the new key. One
 // that is cached is copied, and the new key has no remote object yet.
 func TestRenameBesideNestedKeysInARemoteMount(t *testing.T) {

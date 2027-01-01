@@ -18,9 +18,17 @@ import (
 )
 
 var (
-	s3Sessions   = make(map[string]s3iface.S3API)
+	s3Sessions   = make(map[sessionKey]s3iface.S3API)
 	sessionsLock sync.Mutex
 )
+
+// sessionKey has everything a client is made with: backends share one only if all of it is the same.
+type sessionKey struct {
+	accessKeyId, secretAccessKey string
+	region, endpoint             string
+	forcePathStyle               bool
+	httpOptions                  httpOptions
+}
 
 // A tier endpoint that drops packets or accepts connections without answering
 // must not hold a read, or a volume server's startup, for minutes per request.
@@ -79,10 +87,7 @@ func createSession(awsAccessKeyId, awsSecretAccessKey, region, endpoint string, 
 	sessionsLock.Lock()
 	defer sessionsLock.Unlock()
 
-	cacheKey := fmt.Sprintf("%s|%s", region, endpoint)
-	if httpOpts != (httpOptions{}) {
-		cacheKey = fmt.Sprintf("%s|%+v", cacheKey, httpOpts)
-	}
+	cacheKey := sessionKey{awsAccessKeyId, awsSecretAccessKey, region, endpoint, forcePathStyle, httpOpts}
 	if t, found := s3Sessions[cacheKey]; found {
 		return t, nil
 	}

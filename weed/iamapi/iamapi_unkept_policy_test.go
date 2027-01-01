@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -123,6 +126,23 @@ func TestRefusedManagedPolicyDoesNotFailOtherWrites(t *testing.T) {
 	assert.Error(t, configure.PutPolicies(&policies), "a valid policy that is not stored")
 }
 
+// Nothing would evaluate the policy, so the request must not seem to have worked.
+func TestGroupPolicyThatTheStoreCannotKeepIsRefused(t *testing.T) {
+	s, store := newChangingServer(t, readWriteActions)
+	s.cm.Store = actionsOnlyStore{store}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("Action=PutGroupPolicy&GroupName=uploaders&PolicyName=p&PolicyDocument="+url.QueryEscape(uploadPolicy)))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr := httptest.NewRecorder()
+	s.DoActions(rr, req)
+	require.Equal(t, http.StatusBadRequest, rr.Code, rr.Body)
+	require.Contains(t, rr.Body.String(), "InvalidInput")
+	require.Contains(t, rr.Body.String(), "managed policy")
+	require.Empty(t, store.updated)
+	kept, err := store.GetGroupInlinePolicy(context.Background(), "uploaders", "p")
+	require.NoError(t, err)
+	require.Equal(t, policyDocument(t, readWritePolicy), *kept)
+}
+
 // A document with a Condition that is there from before does not fail the
 // writes of others, and stays; one that a request brings is refused.
 func TestUnkeptInlinePolicyDoesNotFailOtherWrites(t *testing.T) {
@@ -139,12 +159,13 @@ func TestUnkeptInlinePolicyDoesNotFailOtherWrites(t *testing.T) {
 	require.NoError(t, configure.PutPolicies(&Policies{
 		Policies:            map[string]policy_engine.PolicyDocument{"new": {Version: "2012-10-17"}},
 		InlinePolicies:      map[string]map[string]policy_engine.PolicyDocument{"alice": {"old": conditional}},
-		GroupInlinePolicies: map[string]map[string]policy_engine.PolicyDocument{"readers": {"old": conditional}},
+		GroupInlinePolicies: map[string]map[string]policy_engine.PolicyDocument{"readers": {"old": conditional, "plain": {Version: "2012-10-17"}}},
 	}))
 	var bundle Policies
 	require.NoError(t, json.Unmarshal(fake.bundle, &bundle))
 	assert.Contains(t, bundle.InlinePolicies["alice"], "old")
 	assert.Contains(t, bundle.GroupInlinePolicies["readers"], "old")
+	assert.Contains(t, bundle.GroupInlinePolicies["readers"], "plain", "no actions stand in for a policy of a group")
 	assert.Empty(t, bundle.Policies)
 
 	identities := s3api.NewIdentityAccessManagementWithStore(&s3api.S3ApiServerOption{}, nil, "memory")
@@ -163,4 +184,29 @@ func TestUnkeptInlinePolicyDoesNotFailOtherWrites(t *testing.T) {
 	assert.Equal(t, iam.ErrCodeInvalidInputException, groupErr.Code)
 	assert.Empty(t, saver.policies.InlinePolicies)
 	assert.Empty(t, saver.policies.GroupInlinePolicies)
+}
+
+// A policy that the actions do not stand for would do nothing, or only a part of what it says.
+func TestInlinePolicyThatActionsCannotSayIsRefused(t *testing.T) {
+	store := &memory.MemoryStore{}
+	require.NoError(t, store.Initialize(nil, ""))
+	identities := s3api.NewIdentityAccessManagementWithStore(&s3api.S3ApiServerOption{}, nil, "memory")
+	t.Cleanup(identities.Shutdown)
+	identities.GetCredentialManager().Store = actionsOnlyStore{store}
+	iama := &IamApiServer{iam: identities}
+	for statement, refused := range map[string]bool{
+		`"Action":"s3:GetObject","Resource":"arn:aws:s3:::bkt/*"`:                 false,
+		`"Action":"sts:AssumeRole","Resource":"*"`:                                true,
+		`"Action":["s3:GetObject","iam:GetUser"],"Resource":"arn:aws:s3:::bkt/*"`: true,
+		`"Action":"s3:GetObject","NotResource":"arn:aws:s3:::secrets/*"`:          true,
+	} {
+		submitted := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow",` + statement + `}]}`
+		document, err := GetPolicyDocument(&submitted)
+		require.NoError(t, err)
+		iamErr := iama.checkInlinePolicy(document)
+		require.Equal(t, refused, iamErr != nil, statement)
+		if refused {
+			assert.Equal(t, iam.ErrCodeInvalidInputException, iamErr.Code, statement)
+		}
+	}
 }

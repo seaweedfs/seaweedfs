@@ -69,10 +69,12 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 	}(&requestMethod)
 
 	isReadHttpCall := r.Method == http.MethodGet || r.Method == http.MethodHead
-	if !fs.maybeCheckJwtAuthorization(r, !isReadHttpCall) {
+	claims, authenticated := fs.authenticateFilerJwt(r, !isReadHttpCall)
+	if !authenticated || !authorizeFilerJwtPaths(r, claims, jwtScopedRequestPaths(r)) {
 		fs.writeUnauthorized(w, r)
 		return
 	}
+	r = withPathScope(r, claims)
 
 	// proxy to volume servers, after the gate: this is the one port operators
 	// expose, and the branch reaches any needle in the cluster by file id.
@@ -168,6 +170,9 @@ const (
 // charged the whole budget: it then runs only on an idle filer, the one place a
 // body of any size can be buffered without overshooting. With no limit the
 // charge only feeds the gauge, so the chunk-based one is kept.
+//
+// An archive to extract is charged its spool and the member being written, which
+// saveInsideEntry reads whole when it is stored inline.
 func (fs *FilerServer) uploadCharge(r *http.Request) int64 {
 	limit := fs.option.ConcurrentUploadLimit
 	query := r.URL.Query()
@@ -176,7 +181,15 @@ func (fs *FilerServer) uploadCharge(r *http.Request) int64 {
 		chunk = filerDefaultChunkSizeMB << 20
 	}
 	chunk = min(chunk, filerMaxChunkSizeMB<<20)
-	if limit > 0 && (r.Method == http.MethodPost || r.Method == http.MethodPut) && (query.Get("saveInside") == "true" || util.IsEqualOrUnder(r.URL.Path, filer.DirectoryEtcRoot)) {
+	inline := (r.Method == http.MethodPost || r.Method == http.MethodPut) && (query.Get("saveInside") == "true" || util.IsEqualOrUnder(r.URL.Path, filer.DirectoryEtcRoot))
+	if isExtractZip(r) {
+		// From the root, a member can be named etc/...
+		if root := extractZipRoot(r); inline || root == "" || util.IsEqualOrUnder(root, filer.DirectoryEtcRoot) {
+			chunk = max(chunk, saveInsideMaxBytes)
+		}
+		return filer.ZipExtractUploadCharge(r.ContentLength, chunk, limit)
+	}
+	if limit > 0 && inline {
 		if r.ContentLength >= 0 {
 			return min(r.ContentLength, limit)
 		}

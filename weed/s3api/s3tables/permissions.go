@@ -14,6 +14,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
@@ -39,8 +40,11 @@ func (pd *PolicyDocument) UnmarshalJSON(data []byte) error {
 		Alias: (*Alias)(pd),
 	}
 
-	if err := json.Unmarshal(data, &aux); err != nil {
+	if err := json.Unmarshal(data, aux); err != nil {
 		return err
+	}
+	if string(data) == "null" {
+		return errors.New("a policy must be an object")
 	}
 	var statement interface{}
 	if len(aux.Statement) > 0 {
@@ -147,12 +151,17 @@ func absent(element interface{}) bool {
 	return !slices.ContainsFunc(statementActions(element), func(value string) bool { return value != "" })
 }
 
-// principalAbsent is absent for a Principal, which can be a map with the values under AWS.
+// principalAbsent is absent for a Principal.
 func principalAbsent(principal interface{}) bool {
+	return !slices.ContainsFunc(principalValues(principal), func(value string) bool { return value != "" })
+}
+
+// principalValues returns the values of a Principal, which can be a map with them under AWS.
+func principalValues(principal interface{}) []string {
 	for {
 		types, ok := principal.(map[string]interface{})
 		if !ok {
-			return absent(principal)
+			return statementActions(principal)
 		}
 		principal = types["AWS"]
 	}
@@ -234,6 +243,9 @@ type PolicyContext struct {
 	// IdentityPolicy judges an action on a resource under the IAM policies
 	// attached to the caller and its groups; nil when none can apply.
 	IdentityPolicy func(action, resource string, ctx *PolicyContext) (allowed, denied bool)
+	// StatedDenyOnly makes only a Deny statement count as denied in
+	// IdentityPolicy, and not a session policy that leaves the action out.
+	StatedDenyOnly bool
 	// isOwner tells the owner of the table bucket from the other identities of
 	// its account; nil when the principal stands for the caller alone.
 	isOwner func(principal string) bool
@@ -336,6 +348,9 @@ func CheckPolicyElements(raw string) error {
 // ARN, an unusable condition is skipped on an Allow and vetoes everything on a
 // Deny, and a null Condition reads as none, so the Allow grants unconditionally.
 func validatePolicyDocument(raw string) error {
+	if len(raw) > policy_engine.MaxBucketPolicySize {
+		return fmt.Errorf("invalid policy document: %d bytes exceeds the %d byte limit", len(raw), policy_engine.MaxBucketPolicySize)
+	}
 	var doc PolicyDocument
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
 		return fmt.Errorf("invalid policy document: %w", err)
@@ -355,7 +370,8 @@ func validatePolicyDocument(raw string) error {
 			return fmt.Errorf("invalid policy document: a statement's Condition must be under one key, spelled Condition")
 		}
 		for operator, keys := range stmt.Condition {
-			if _, err := policy_engine.GetConditionEvaluator(operator); err != nil {
+			base, _ := policy_engine.CutIfExists(operator)
+			if _, err := policy_engine.GetConditionEvaluator(base); err != nil {
 				return fmt.Errorf("invalid policy document: condition operator %q is not supported", operator)
 			}
 			// An operator with no keys holds for every request.
@@ -394,6 +410,7 @@ func ConditionValue(operator string, v interface{}) bool {
 	if !ok {
 		list = []interface{}{v}
 	}
+	operator, _ = policy_engine.CutIfExists(operator)
 	base, qualified := strings.CutPrefix(operator, "ForAllValues:")
 	if !qualified {
 		base, _ = strings.CutPrefix(operator, "ForAnyValue:")
@@ -530,8 +547,8 @@ func withinActionBoundary(operation string, ctx *PolicyContext) bool {
 }
 
 // matchesDenyStatement reports whether the JSON policy carries a statement
-// matching this request with Effect Deny. Malformed policies return false;
-// the caller's normal evaluation still denies them. A Deny whose condition
+// matching this request with Effect Deny. So does a policy that cannot be
+// read: what it denies is not known. A Deny whose condition
 // cannot be evaluated applies: it was written to protect the resource, and
 // dropping it would widen access. So does one with a NotResource, to every
 // resource: a bucket policy is matched on the bucket for its tables, too.
@@ -545,7 +562,8 @@ func matchesDenyStatement(operation, principal, resourcePolicy, resourceARN stri
 	}
 	var policy PolicyDocument
 	if err := json.Unmarshal([]byte(resourcePolicy), &policy); err != nil {
-		return false
+		glog.Warningf("S3Tables: policy on %q cannot be read; denying %s for %s until the policy is replaced: %v", resourceARN, fullAction, principal, err)
+		return true
 	}
 	for _, stmt := range policy.Statement {
 		if stmt.Effect != "Deny" ||
@@ -646,7 +664,7 @@ func replaceValues(data []byte, name string, replace func([]byte) []byte) []byte
 func denyLeftBehind(srcPolicy, srcARN string, src *PolicyContext, destPolicy, destARN string, dest *PolicyContext) bool {
 	var before, after PolicyDocument
 	if json.Unmarshal([]byte(srcPolicy), &before) != nil || json.Unmarshal([]byte(destPolicy), &after) != nil {
-		return false // not enforced under either name
+		return false // the same under either name
 	}
 	for i, stmt := range before.Statement {
 		if stmt.Effect == "Deny" && coversName(stmt, srcARN, src) && !coversName(after.Statement[i], destARN, dest) {
@@ -693,9 +711,8 @@ func checkPermission(operation, principal, owner, resourcePolicy, resourceARN st
 		return false
 	}
 
-	// Owner always has permission. Being in the owner's account is not enough.
-	if principal == owner && (ctx == nil || ctx.isOwner == nil || ctx.isOwner(principal)) ||
-		matchesLegacySubject(owner, principal, ctx) {
+	// Owner always has permission.
+	if isOwner(principal, owner, ctx) {
 		return true
 	}
 
@@ -849,41 +866,61 @@ func matchesDenyCaller(principalSpec interface{}, principal string, ctx *PolicyC
 	return matchCaller(principalSpec, principal, ctx, true)
 }
 
-// namesArn reports whether the principal element holds arn as it is written.
-func namesArn(principalSpec interface{}, arn string) bool {
+// namesCaller reports whether the principal element has an ARN or an account of the caller,
+// by the rules for bucket policies, or for a Deny the bare name of the user.
+func namesCaller(principalSpec interface{}, principal string, ctx *PolicyContext, forDeny bool) bool {
+	if ctx == nil || len(ctx.CallerArns) == 0 {
+		return false
+	}
+	// A pattern without an ARN is for names, and must not match all ARNs.
+	names := slices.DeleteFunc(principalValues(principalSpec), func(name string) bool {
+		return !strings.HasPrefix(name, "arn:") && strings.ContainsAny(name, "*?")
+	})
+	caller := &policy_engine.PolicyEvaluationArgs{
+		Principal:     ctx.CallerArns[0],
+		SessionOwners: ctx.CallerArns[1:],
+		Accounts:      utils.AccountNames(ctx.CallerArns[0], DefaultAccountID, principal),
+	}
+	if !forDeny {
+		return caller.NamedBy(policy_engine.PolicyEffectAllow, names)
+	}
+	return caller.NamedBy(policy_engine.PolicyEffectDeny, names) ||
+		slices.ContainsFunc(ctx.CallerArns, func(arn string) bool {
+			user := utils.ExtractUserNameFromPrincipal(arn)
+			return user != "" && matchesPrincipal(principalSpec, user)
+		})
+}
+
+func matchCaller(principalSpec interface{}, principal string, ctx *PolicyContext, forDeny bool) bool {
+	// Unwrapped before matching: the matchers follow AWS keys themselves, so
+	// calling them at every level is quadratic in the depth.
+	if p, ok := principalSpec.(map[string]interface{}); ok {
+		return matchCaller(p["AWS"], principal, ctx, forDeny)
+	}
+	if matchPrincipal(principalSpec, principal, forDeny) {
+		return true
+	}
+	if namesCaller(principalSpec, principal, ctx, forDeny) {
+		return true
+	}
 	switch p := principalSpec.(type) {
 	case string:
-		return p == arn
+		return matchesLegacyPrincipal(p, principal, ctx, forDeny)
 	case []interface{}:
-		return slices.Contains(p, interface{}(arn))
-	case map[string]interface{}:
-		return namesArn(p["AWS"], arn)
+		for _, item := range p {
+			if str, ok := item.(string); ok && matchesLegacyPrincipal(str, principal, ctx, forDeny) {
+				return true
+			}
+		}
 	}
 	return false
 }
 
-func matchCaller(principalSpec interface{}, principal string, ctx *PolicyContext, forDeny bool) bool {
-	if matchPrincipal(principalSpec, principal, forDeny) {
-		return true
-	}
-	if ctx != nil && slices.ContainsFunc(ctx.CallerArns, func(arn string) bool { return namesArn(principalSpec, arn) }) {
-		return true
-	}
-	switch p := principalSpec.(type) {
-	case string:
-		return matchesLegacyPrincipal(p, principal, ctx)
-	case []interface{}:
-		for _, item := range p {
-			if str, ok := item.(string); ok && matchesLegacyPrincipal(str, principal, ctx) {
-				return true
-			}
-		}
-	case map[string]interface{}:
-		if aws, ok := p["AWS"]; ok {
-			return matchCaller(aws, principal, ctx, forDeny)
-		}
-	}
-	return false
+// isOwner reports whether principal is the stored owner, in its current or its
+// legacy form. Being in the owner's account is not enough.
+func isOwner(principal, owner string, ctx *PolicyContext) bool {
+	return principal == owner && (ctx == nil || ctx.isOwner == nil || ctx.isOwner(principal)) ||
+		matchesLegacySubject(owner, principal, ctx)
 }
 
 // matchesLegacySubject reports whether a bare subject stored before issuer
@@ -893,28 +930,38 @@ func matchCaller(principalSpec interface{}, principal string, ctx *PolicyContext
 // subject is ambiguous — matching it under the caller's own issuer would let
 // a same-sub identity from any configured issuer claim it.
 func matchesLegacySubject(legacy, principal string, ctx *PolicyContext) bool {
-	if ctx == nil || len(ctx.TrustedIssuers) != 1 {
-		return false
-	}
+	return ctx != nil && len(ctx.TrustedIssuers) == 1 && canBeSubject(legacy, ctx) &&
+		sts.ComputeParentUser(legacy, ctx.TrustedIssuers[0]) == principal
+}
+
+// canBeSubject reports whether a name without an issuer can be that of an OIDC subject.
+func canBeSubject(legacy string, ctx *PolicyContext) bool {
 	// The reserved accounts, ARN values, and already issuer-scoped ids are never
 	// OIDC subjects — or, for strings that could be either a legacy subject or a
 	// scoped id, resolving to scoped fails closed. A configured local account
 	// id is excluded the same way once the caller supplies the predicate. Any
 	// of them could otherwise be claimed by a token asserting that string as
 	// sub — including the admin account or a victim's scoped id.
-	if legacy == s3_constants.AccountAdminId || legacy == s3_constants.AccountAnonymousId ||
-		strings.HasPrefix(legacy, "arn:") || sts.IsParentUserID(legacy) ||
-		(ctx.IsLocalAccountID != nil && ctx.IsLocalAccountID(legacy)) {
-		return false
-	}
-	return sts.ComputeParentUser(legacy, ctx.TrustedIssuers[0]) == principal
+	return legacy != s3_constants.AccountAdminId && legacy != s3_constants.AccountAnonymousId &&
+		!strings.HasPrefix(legacy, "arn:") && !sts.IsParentUserID(legacy) &&
+		(ctx.IsLocalAccountID == nil || !ctx.IsLocalAccountID(legacy))
+}
+
+// IsLegacyOwner is matchesLegacySubject for the owners of buckets and objects in the S3 API.
+func IsLegacyOwner(owner, principal string, ctx *PolicyContext) bool {
+	return matchesLegacySubject(owner, principal, ctx)
 }
 
 // matchesLegacyPrincipal is matchesLegacySubject for a policy principal, which
 // may also be a subject pattern: it matches the caller's subject only when that
-// subject itself resolves to the principal.
-func matchesLegacyPrincipal(spec, principal string, ctx *PolicyContext) bool {
+// subject itself resolves to the principal. A Deny is for the subject of any issuer, as
+// it may not be known which one is meant.
+func matchesLegacyPrincipal(spec, principal string, ctx *PolicyContext, forDeny bool) bool {
 	if matchesLegacySubject(spec, principal, ctx) {
+		return true
+	}
+	if forDeny && ctx != nil && ctx.Subject != "" && canBeSubject(ctx.Subject, ctx) &&
+		wildcard.MatchesWildcard(spec, ctx.Subject) {
 		return true
 	}
 	return ctx != nil && strings.ContainsAny(spec, "*?") && !strings.HasPrefix(spec, "arn:") &&
@@ -1032,7 +1079,8 @@ func matchesConditions(conditions map[string]map[string]interface{}, ctx *Policy
 }
 
 func matchesConditionOperator(operator string, conditionValues map[string]interface{}, ctx *PolicyContext) (matched, usable bool) {
-	evaluator, err := policy_engine.GetConditionEvaluator(operator)
+	base, ifExists := policy_engine.CutIfExists(operator)
+	evaluator, err := policy_engine.GetConditionEvaluator(base)
 	if err != nil {
 		return false, false
 	}
@@ -1055,6 +1103,9 @@ func matchesConditionOperator(operator string, conditionValues map[string]interf
 			continue
 		}
 		contextVals := getConditionContextValues(key, ctx)
+		if ifExists && len(contextVals) == 0 {
+			continue
+		}
 		if !evaluator.Evaluate(value, contextVals) {
 			return false, true
 		}
@@ -1084,21 +1135,60 @@ func tableConditionKey(key string) bool {
 	return false
 }
 
+// IAMConditions returns the values of the condition keys that an IAM policy can have on the
+// resource and on the tags in the request. The tags of the bucket are under the key of the
+// service, s3tables or s3vectors, and its other keys are for s3tables only.
+func (ctx *PolicyContext) IAMConditions(service string) map[string][]string {
+	conditions := make(map[string][]string)
+	if ctx == nil {
+		return conditions
+	}
+	for key, value := range ctx.ResourceTags {
+		conditions["aws:ResourceTag/"+key] = []string{value}
+	}
+	bucketTagKey := "s3vectors:VectorBucketTag/"
+	if service == "s3tables" {
+		bucketTagKey = "s3tables:TableBucketTag/"
+		for key, value := range map[string]string{
+			"s3tables:namespace":       ctx.Namespace,
+			"s3tables:tableName":       ctx.TableName,
+			"s3tables:tableBucketName": ctx.TableBucketName,
+			"s3tables:SSEAlgorithm":    ctx.SSEAlgorithm,
+			"s3tables:KMSKeyArn":       ctx.KMSKeyArn,
+			"s3tables:StorageClass":    ctx.StorageClass,
+		} {
+			if value != "" {
+				conditions[key] = []string{value}
+			}
+		}
+	}
+	for key, value := range ctx.TableBucketTags {
+		conditions[bucketTagKey+key] = []string{value}
+	}
+	for key, value := range ctx.RequestTags {
+		conditions["aws:RequestTag/"+key] = []string{value}
+	}
+	if len(ctx.TagKeys) > 0 {
+		conditions["aws:TagKeys"] = ctx.TagKeys
+	}
+	return conditions
+}
+
 func getConditionContextValues(key string, ctx *PolicyContext) []string {
 	key = policy_engine.CanonicalConditionKey(key)
 	switch key {
 	case "s3tables:namespace":
-		return []string{ctx.Namespace}
+		return valueIfSet(ctx.Namespace)
 	case "s3tables:tableName":
-		return []string{ctx.TableName}
+		return valueIfSet(ctx.TableName)
 	case "s3tables:tableBucketName":
-		return []string{ctx.TableBucketName}
+		return valueIfSet(ctx.TableBucketName)
 	case "s3tables:SSEAlgorithm":
-		return []string{ctx.SSEAlgorithm}
+		return valueIfSet(ctx.SSEAlgorithm)
 	case "s3tables:KMSKeyArn":
-		return []string{ctx.KMSKeyArn}
+		return valueIfSet(ctx.KMSKeyArn)
 	case "s3tables:StorageClass":
-		return []string{ctx.StorageClass}
+		return valueIfSet(ctx.StorageClass)
 	case "aws:TagKeys":
 		return ctx.TagKeys
 	}
@@ -1124,6 +1214,14 @@ func getConditionContextValues(key string, ctx *PolicyContext) []string {
 		}
 	}
 	return nil
+}
+
+// valueIfSet returns no value for an empty one: the request has no such key then.
+func valueIfSet(value string) []string {
+	if value == "" {
+		return nil
+	}
+	return []string{value}
 }
 
 // matchesResource checks if the resource ARN matches the statement's resource specification

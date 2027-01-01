@@ -21,6 +21,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var (
@@ -239,6 +241,9 @@ func (fs *FilerServer) move(ctx context.Context, w http.ResponseWriter, r *http.
 		if filer_pb.IsLockUnsettled(err) {
 			failedStatus = http.StatusServiceUnavailable
 		}
+		if status.Code(err) == codes.PermissionDenied {
+			failedStatus = http.StatusForbidden
+		}
 		err = fmt.Errorf("failed to move entry from '%s' to '%s', err: %s", src, dst, err)
 		writeJsonError(w, r, failedStatus, err)
 		return
@@ -357,6 +362,9 @@ func (fs *FilerServer) detectStorageOption(ctx context.Context, requestURI, qCol
 	}
 
 	collection := util.Nvl(qCollection, rule.Collection, bucketDefaultCollection, fs.option.Collection)
+	if err := fs.filer.NoteNamedCollection(ctx, util.FullPath(requestURI), qCollection); err != nil {
+		return nil, err
+	}
 
 	// A placement overlay steers a bound collection's new volumes onto a tier.
 	// It sits between the explicit request and the filer.conf rule: it overrides
