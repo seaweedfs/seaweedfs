@@ -351,11 +351,14 @@ func (s *AdminServer) readFilerFileContent(ctx context.Context, fullPath string)
 	if err != nil {
 		return nil, err
 	}
-	content, more, err := s.ReadEntryContent(ctx, entry, icebergPreviewMaxMetaBytes)
-	if err != nil {
-		return nil, err
+	tooLarge := len(entry.Content) == 0 && filer.FileSize(entry) > icebergPreviewMaxMetaBytes
+	var content []byte
+	if !tooLarge {
+		if content, tooLarge, err = s.ReadEntryContent(ctx, entry, icebergPreviewMaxMetaBytes); err != nil {
+			return nil, err
+		}
 	}
-	if more {
+	if tooLarge {
 		return nil, fmt.Errorf("file too large to load (%d bytes)", filer.FileSize(entry))
 	}
 	return content, nil
