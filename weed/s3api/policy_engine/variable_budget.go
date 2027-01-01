@@ -4,35 +4,17 @@ package policy_engine
 // stand for: the policy has the number of them and the request the length of each.
 const maxSubstitutedBytes = 1 << 20
 
-// VariableBudget substitutes the variables in the values of one condition key. With Exceeded,
-// the values are not known: the condition then holds in a Deny, and not in an Allow.
-type VariableBudget struct {
-	expand func(string) string
-	used   int
-}
-
-func NewVariableBudget(expand func(string) string) *VariableBudget {
-	return &VariableBudget{expand: expand}
-}
-
-func (b *VariableBudget) Exceeded() bool {
-	return b.used > maxSubstitutedBytes
-}
-
-// Substitute replaces the variables in a pattern. It returns no text once the budget is exceeded.
-func (b *VariableBudget) Substitute(pattern string) string {
-	substituted := PolicyVariableRegex.ReplaceAllStringFunc(pattern, func(variable string) string {
-		if b.Exceeded() {
-			return ""
+// VariablesTooLong reports whether the variables in the values of one condition key stand for
+// more text than that. The values are then not known, whatever the operator is: the condition
+// holds in a Deny, and not in an Allow. expand returns the value of a policy variable.
+func VariablesTooLong(values []string, expand func(string) string) bool {
+	total := 0
+	for _, value := range values {
+		for _, variable := range PolicyVariableRegex.FindAllString(value, -1) {
+			if total += len(expand(variable)); total > maxSubstitutedBytes {
+				return true
+			}
 		}
-		value := b.expand(variable)
-		if b.used += len(value); b.Exceeded() {
-			return ""
-		}
-		return value
-	})
-	if b.Exceeded() {
-		return ""
 	}
-	return substituted
+	return false
 }

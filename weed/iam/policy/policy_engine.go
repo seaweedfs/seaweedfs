@@ -1094,6 +1094,12 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 	}
 
 	for conditionType, conditionBlock := range conditions {
+		readable := withReadableValues(conditionBlock, evalCtx)
+		if len(readable) != len(conditionBlock) && effect != "Deny" {
+			return false
+		}
+		conditionBlock = readable
+
 		if err := policy_engine.CheckOperator(conditionType); err != nil {
 			glog.Warningf("%s statement: %v", effect, err)
 			if effect == "Deny" {
@@ -1136,14 +1142,23 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 	return true
 }
 
+// withReadableValues leaves out the keys whose values have variables that stand for too much text.
+func withReadableValues(block map[string]interface{}, evalCtx *EvaluationContext) map[string]interface{} {
+	for key, value := range block {
+		if policy_engine.VariablesTooLong(conditionStrings(value), policyVariableLookup(evalCtx)) {
+			block = maps.Clone(block)
+			delete(block, key)
+		}
+	}
+	return block
+}
+
 // matchesCopySource checks a condition on the object that a request copies.
 func (e *PolicyEngine) matchesCopySource(conditionType string, value interface{}, evalCtx *EvaluationContext, effect string) bool {
 	version, _ := evalCtx.contextValue(policy_engine.CopySourceVersionKey)
-	budget := policy_engine.NewVariableBudget(policyVariableLookup(evalCtx))
-	patterns := policy_engine.CopySourcePatterns(conditionType, conditionStrings(value), conditionStrings(version), budget.Substitute)
-	if budget.Exceeded() {
-		return effect == "Deny"
-	}
+	patterns := policy_engine.CopySourcePatterns(conditionType, conditionStrings(value), conditionStrings(version), func(v string) string {
+		return expandPolicyVariables(v, evalCtx)
+	})
 	satisfied := e.evaluateConditionBlock(conditionType, map[string]interface{}{policy_engine.CopySourceKey: patterns}, evalCtx)
 	if _, sent := evalCtx.contextValue(policy_engine.CopySourceHeaderKey); sent && policy_engine.ComparesCopySourceHeader(conditionType, effect == "Deny", satisfied) {
 		return e.evaluateConditionBlock(conditionType, map[string]interface{}{policy_engine.CopySourceHeaderKey: value}, evalCtx)
@@ -1410,7 +1425,7 @@ func (e *PolicyEngine) EvaluateStringCondition(block map[string]interface{}, eva
 		if useWildcard {
 			return awsIAMResourceMatch(expected, value, evalCtx)
 		}
-		return wildcard.EqualsExpanded(expected, policyVariablePattern, policyVariableLookup(evalCtx), value, false)
+		return expandPolicyVariables(expected, evalCtx) == value
 	})
 }
 
@@ -1544,10 +1559,10 @@ func awsIAMResourceMatch(pattern, value string, evalCtx *EvaluationContext) bool
 	return wildcard.MatchesExpandedWildcard(pattern, policyVariablePattern, policyVariableLookup(evalCtx), value, false)
 }
 
-// expandPolicyVariables substitutes AWS policy variables in the pattern. It returns no text
-// if they stand for more than a policy_engine.VariableBudget has.
+// expandPolicyVariables substitutes AWS policy variables in the pattern
 func expandPolicyVariables(pattern string, evalCtx *EvaluationContext) string {
-	return policy_engine.NewVariableBudget(policyVariableLookup(evalCtx)).Substitute(pattern)
+	// Use pre-compiled regexp for efficient single-pass substitution
+	return policyVariablePattern.ReplaceAllStringFunc(pattern, policyVariableLookup(evalCtx))
 }
 
 // policyVariableLookup returns the function that gives the value of one ${variable}.
@@ -1634,7 +1649,7 @@ func (e *PolicyEngine) evaluateStringConditionIgnoreCase(block map[string]interf
 		if useWildcard {
 			return awsIAMMatch(expected, value, evalCtx)
 		}
-		return wildcard.EqualsExpanded(expected, policyVariablePattern, policyVariableLookup(evalCtx), value, true)
+		return strings.EqualFold(expandPolicyVariables(expected, evalCtx), value)
 	})
 }
 

@@ -213,17 +213,27 @@ func TestCopySourceHeaderCanRefuseACopy(t *testing.T) {
 	}
 }
 
-func TestCopySourceWithTooMuchVariableText(t *testing.T) {
-	patterns := slices.Repeat([]string{"${aws:username}/a"}, 100)
-	for effect, want := range map[string]bool{"Allow": false, "Deny": true} {
-		for _, operator := range []string{"StringLike", "StringNotEquals"} {
-			evalCtx := &EvaluationContext{RequestContext: map[string]interface{}{
-				"aws:username":              "/" + strings.Repeat("a", 64<<10),
-				policy_engine.CopySourceKey: "bucket/key",
-			}}
-			conditions := map[string]map[string]interface{}{operator: {policy_engine.CopySourceKey: patterns}}
-			if got := NewPolicyEngine().matchesConditions(conditions, evalCtx, effect); got != want {
-				t.Errorf("%s %s: got %v, want %v", effect, operator, got, want)
+// A condition whose variables stand for too much text holds in a Deny, not in an Allow.
+func TestConditionWithTooMuchVariableText(t *testing.T) {
+	for key, pattern := range map[string]string{
+		policy_engine.CopySourceKey:   "src/${aws:username}/a",
+		policy_engine.PrincipalArnKey: "${aws:username}",
+		"s3:prefix":                   "${aws:username}/",
+	} {
+		for _, operator := range []string{"StringEquals", "StringNotEquals", "StringEqualsIgnoreCase", "StringLike", "StringNotLike", "ArnLike"} {
+			for size, want := range map[int]map[string]bool{
+				6 << 10:  {"Allow": strings.Contains(operator, "Not"), "Deny": strings.Contains(operator, "Not")},
+				64 << 10: {"Allow": false, "Deny": true},
+			} {
+				evalCtx := &EvaluationContext{SessionOwners: []string{"arn:aws:iam::1:user/b"}, RequestContext: map[string]interface{}{
+					"aws:username": strings.Repeat("a", size), key: "bucket/key",
+				}}
+				conditions := map[string]map[string]interface{}{operator: {key: slices.Repeat([]string{pattern}, 100)}}
+				for effect := range want {
+					if got := NewPolicyEngine().matchesConditions(conditions, evalCtx, effect); got != want[effect] {
+						t.Errorf("%s %s %s with %d bytes: got %v, want %v", effect, operator, key, size, got, want[effect])
+					}
+				}
 			}
 		}
 	}

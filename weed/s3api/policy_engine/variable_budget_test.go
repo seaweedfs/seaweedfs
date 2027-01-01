@@ -23,6 +23,9 @@ func TestConditionWithTooMuchVariableText(t *testing.T) {
 		{"StringEqualsIgnoreCase", PolicyConditions{"StringEqualsIgnoreCase": {"s3:delimiter": repeated}}, false, false, false},
 		{"NumericEquals", PolicyConditions{"NumericEquals": {"s3:max-keys": repeated}}, false, false, true},
 		{"IpAddress", PolicyConditions{"IpAddress": {"aws:SourceIp": repeated}}, false, false, true},
+		{"StringLike", PolicyConditions{"StringLike": {"s3:delimiter": repeated}}, false, false, false},
+		{"StringNotLike", PolicyConditions{"StringNotLike": {"s3:delimiter": listed}}, true, false, false},
+		{"ArnLike", PolicyConditions{"ArnLike": {"aws:PrincipalArn": listed}}, false, false, false},
 		{"copy source", PolicyConditions{"StringLike": {"s3:x-amz-copy-source": listed}}, false, false, false},
 		{"another condition", PolicyConditions{"StringNotEquals": {"s3:delimiter": repeated}, "NumericEquals": {"s3:max-keys": NewStringOrStringSlice("1")}}, false, true, false},
 	} {
@@ -45,6 +48,26 @@ func TestConditionWithTooMuchVariableText(t *testing.T) {
 						t.Errorf("got %v, want %v", got, want)
 					}
 				})
+			}
+		}
+	}
+}
+
+// The limit is for the text in the values of a condition key, however often it is compared:
+// with each name of a principal, or for a copy source in more than one form.
+func TestConditionWithVariableTextUnderTheLimit(t *testing.T) {
+	values := NewStringOrStringSlice(slices.Repeat([]string{"${s3:prefix}/a"}, 100)...)
+	contextValues := map[string][]string{
+		"s3:prefix":            {strings.Repeat("a", 6<<10)},
+		PrincipalArnKey:        {"arn:aws:iam::1:user/a", "arn:aws:iam::1:user/b", "arn:aws:iam::1:user/c"},
+		"s3:x-amz-copy-source": {"bucket/key"},
+	}
+	for _, key := range []string{PrincipalArnKey, "s3:x-amz-copy-source"} {
+		for _, operator := range []string{"StringEquals", "StringLike"} {
+			for _, effect := range []PolicyEffect{PolicyEffectAllow, PolicyEffectDeny} {
+				if evaluateConditions(PolicyConditions{operator: {key: values}}, contextValues, nil, nil, nil, effect) {
+					t.Errorf("%s %s %s holds", effect, operator, key)
+				}
 			}
 		}
 	}
