@@ -101,10 +101,14 @@ func TestDecryptContentRetriesTheKMS(t *testing.T) {
 	})
 	v := util.GetViper()
 	v.Set("kms", map[string]interface{}{"default_provider": "p", "providers": map[string]interface{}{"p": map[string]interface{}{"type": "down-at-first"}}})
-	t.Cleanup(func() { v.Set("kms", nil) })
+	t.Cleanup(func() {
+		v.Set("kms", nil)
+		kms.GetKMSManager().RemoveKMSProvider("p")
+	})
 
 	// Nor does it need the SSE-S3 key, which cannot be read here.
-	fs := startWithoutKeys(t, "no key")
+	fs := startWithoutKeys(t, "")
+	t.Setenv("WEED_S3_SSE_KEK", "no key")
 	_, err := DecryptContent(fs, upload.ciphertext, entry)
 	require.Error(t, err)
 	down = false
