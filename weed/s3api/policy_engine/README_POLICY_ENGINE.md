@@ -120,7 +120,7 @@ Support for all AWS condition operators:
 
 - **String**: `StringEquals`, `StringNotEquals`, `StringLike`, `StringNotLike`
 - **Numeric**: `NumericEquals`, `NumericLessThan`, `NumericGreaterThan`, etc.
-- **Date**: `DateEquals`, `DateLessThan`, `DateGreaterThan`, etc.
+- **Date**: `DateEquals`, `DateLessThan`, `DateGreaterThan`, etc., with ISO 8601 dates such as `2026-01-31` or `2026-01-31T12:00:00Z`, or the seconds since 1970
 - **IP**: `IpAddress`, `NotIpAddress` (supports CIDR notation)
 - **Boolean**: `Bool`
 - **ARN**: `ArnEquals`, `ArnLike` (the same operator, both with wildcards), `ArnNotEquals`, `ArnNotLike`

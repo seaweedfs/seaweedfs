@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
@@ -383,7 +382,7 @@ func validatePolicyDocument(raw string) error {
 					return fmt.Errorf("invalid policy document: condition key %q is not supported in a table policy", key)
 				}
 				if !ConditionValue(operator, value) {
-					return fmt.Errorf("invalid policy document: condition %s on %q needs values %s can read (a number for Numeric*, an RFC 3339 time for Date*, true or false for Bool and Null, an IP or CIDR for IpAddress)", operator, key, operator)
+					return fmt.Errorf("invalid policy document: condition %s on %q needs values %s can read (a number for Numeric*, an ISO 8601 date or the seconds since 1970 for Date*, true or false for Bool and Null, an IP or CIDR for IpAddress)", operator, key, operator)
 				}
 			}
 		}
@@ -448,8 +447,9 @@ func conditionValueReadable(base string, item interface{}) bool {
 		}
 	case "DateEquals", "DateNotEquals", "DateLessThan", "DateLessThanEquals",
 		"DateGreaterThan", "DateGreaterThanEquals":
-		if v, ok := item.(string); ok {
-			_, err := time.Parse(time.RFC3339, v)
+		switch item.(type) {
+		case float64, string:
+			_, err := policy_engine.ParseDate(fmt.Sprint(item))
 			return err == nil
 		}
 	case "Bool", "Null":

@@ -4,9 +4,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -133,12 +131,12 @@ type NumericEqualsEvaluator struct{}
 func (e *NumericEqualsEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
 	expectedValues := normalizeToStringSlice(conditionValue)
 	for _, expected := range expectedValues {
-		expectedFloat, err := strconv.ParseFloat(expected, 64)
+		expectedFloat, err := ParseNumber(expected)
 		if err != nil {
 			continue
 		}
 		for _, contextValue := range contextValues {
-			contextFloat, err := strconv.ParseFloat(contextValue, 64)
+			contextFloat, err := ParseNumber(contextValue)
 			if err != nil {
 				continue
 			}
@@ -156,12 +154,12 @@ type NumericNotEqualsEvaluator struct{}
 func (e *NumericNotEqualsEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
 	expectedValues := normalizeToStringSlice(conditionValue)
 	for _, expected := range expectedValues {
-		expectedFloat, err := strconv.ParseFloat(expected, 64)
+		expectedFloat, err := ParseNumber(expected)
 		if err != nil {
 			continue
 		}
 		for _, contextValue := range contextValues {
-			contextFloat, err := strconv.ParseFloat(contextValue, 64)
+			contextFloat, err := ParseNumber(contextValue)
 			if err != nil {
 				continue
 			}
@@ -179,12 +177,12 @@ type NumericLessThanEvaluator struct{}
 func (e *NumericLessThanEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
 	expectedValues := normalizeToStringSlice(conditionValue)
 	for _, expected := range expectedValues {
-		expectedFloat, err := strconv.ParseFloat(expected, 64)
+		expectedFloat, err := ParseNumber(expected)
 		if err != nil {
 			continue
 		}
 		for _, contextValue := range contextValues {
-			contextFloat, err := strconv.ParseFloat(contextValue, 64)
+			contextFloat, err := ParseNumber(contextValue)
 			if err != nil {
 				continue
 			}
@@ -202,12 +200,12 @@ type NumericLessThanEqualsEvaluator struct{}
 func (e *NumericLessThanEqualsEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
 	expectedValues := normalizeToStringSlice(conditionValue)
 	for _, expected := range expectedValues {
-		expectedFloat, err := strconv.ParseFloat(expected, 64)
+		expectedFloat, err := ParseNumber(expected)
 		if err != nil {
 			continue
 		}
 		for _, contextValue := range contextValues {
-			contextFloat, err := strconv.ParseFloat(contextValue, 64)
+			contextFloat, err := ParseNumber(contextValue)
 			if err != nil {
 				continue
 			}
@@ -225,12 +223,12 @@ type NumericGreaterThanEvaluator struct{}
 func (e *NumericGreaterThanEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
 	expectedValues := normalizeToStringSlice(conditionValue)
 	for _, expected := range expectedValues {
-		expectedFloat, err := strconv.ParseFloat(expected, 64)
+		expectedFloat, err := ParseNumber(expected)
 		if err != nil {
 			continue
 		}
 		for _, contextValue := range contextValues {
-			contextFloat, err := strconv.ParseFloat(contextValue, 64)
+			contextFloat, err := ParseNumber(contextValue)
 			if err != nil {
 				continue
 			}
@@ -248,12 +246,12 @@ type NumericGreaterThanEqualsEvaluator struct{}
 func (e *NumericGreaterThanEqualsEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
 	expectedValues := normalizeToStringSlice(conditionValue)
 	for _, expected := range expectedValues {
-		expectedFloat, err := strconv.ParseFloat(expected, 64)
+		expectedFloat, err := ParseNumber(expected)
 		if err != nil {
 			continue
 		}
 		for _, contextValue := range contextValues {
-			contextFloat, err := strconv.ParseFloat(contextValue, 64)
+			contextFloat, err := ParseNumber(contextValue)
 			if err != nil {
 				continue
 			}
@@ -271,12 +269,12 @@ type DateEqualsEvaluator struct{}
 func (e *DateEqualsEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
 	expectedValues := normalizeToStringSlice(conditionValue)
 	for _, expected := range expectedValues {
-		expectedTime, err := time.Parse(time.RFC3339, expected)
+		expectedTime, err := ParseDate(expected)
 		if err != nil {
 			continue
 		}
 		for _, contextValue := range contextValues {
-			contextTime, err := time.Parse(time.RFC3339, contextValue)
+			contextTime, err := ParseDate(contextValue)
 			if err != nil {
 				continue
 			}
@@ -294,12 +292,12 @@ type DateNotEqualsEvaluator struct{}
 func (e *DateNotEqualsEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
 	expectedValues := normalizeToStringSlice(conditionValue)
 	for _, expected := range expectedValues {
-		expectedTime, err := time.Parse(time.RFC3339, expected)
+		expectedTime, err := ParseDate(expected)
 		if err != nil {
 			continue
 		}
 		for _, contextValue := range contextValues {
-			contextTime, err := time.Parse(time.RFC3339, contextValue)
+			contextTime, err := ParseDate(contextValue)
 			if err != nil {
 				continue
 			}
@@ -317,12 +315,12 @@ type DateLessThanEvaluator struct{}
 func (e *DateLessThanEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
 	expectedValues := normalizeToStringSlice(conditionValue)
 	for _, expected := range expectedValues {
-		expectedTime, err := time.Parse(time.RFC3339, expected)
+		expectedTime, err := ParseDate(expected)
 		if err != nil {
 			continue
 		}
 		for _, contextValue := range contextValues {
-			contextTime, err := time.Parse(time.RFC3339, contextValue)
+			contextTime, err := ParseDate(contextValue)
 			if err != nil {
 				continue
 			}
@@ -340,12 +338,12 @@ type DateLessThanEqualsEvaluator struct{}
 func (e *DateLessThanEqualsEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
 	expectedValues := normalizeToStringSlice(conditionValue)
 	for _, expected := range expectedValues {
-		expectedTime, err := time.Parse(time.RFC3339, expected)
+		expectedTime, err := ParseDate(expected)
 		if err != nil {
 			continue
 		}
 		for _, contextValue := range contextValues {
-			contextTime, err := time.Parse(time.RFC3339, contextValue)
+			contextTime, err := ParseDate(contextValue)
 			if err != nil {
 				continue
 			}
@@ -363,12 +361,12 @@ type DateGreaterThanEvaluator struct{}
 func (e *DateGreaterThanEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
 	expectedValues := normalizeToStringSlice(conditionValue)
 	for _, expected := range expectedValues {
-		expectedTime, err := time.Parse(time.RFC3339, expected)
+		expectedTime, err := ParseDate(expected)
 		if err != nil {
 			continue
 		}
 		for _, contextValue := range contextValues {
-			contextTime, err := time.Parse(time.RFC3339, contextValue)
+			contextTime, err := ParseDate(contextValue)
 			if err != nil {
 				continue
 			}
@@ -386,12 +384,12 @@ type DateGreaterThanEqualsEvaluator struct{}
 func (e *DateGreaterThanEqualsEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
 	expectedValues := normalizeToStringSlice(conditionValue)
 	for _, expected := range expectedValues {
-		expectedTime, err := time.Parse(time.RFC3339, expected)
+		expectedTime, err := ParseDate(expected)
 		if err != nil {
 			continue
 		}
 		for _, contextValue := range contextValues {
-			contextTime, err := time.Parse(time.RFC3339, contextValue)
+			contextTime, err := ParseDate(contextValue)
 			if err != nil {
 				continue
 			}
@@ -409,8 +407,12 @@ type BoolEvaluator struct{}
 func (e *BoolEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
 	expectedValues := normalizeToStringSlice(conditionValue)
 	for _, expected := range expectedValues {
+		expectedBool, err := ParseBool(expected)
+		if err != nil {
+			continue
+		}
 		for _, contextValue := range contextValues {
-			if strings.ToLower(expected) == strings.ToLower(contextValue) {
+			if contextBool, err := ParseBool(contextValue); err == nil && expectedBool == contextBool {
 				return true
 			}
 		}
@@ -424,35 +426,19 @@ type IpAddressEvaluator struct{}
 func (e *IpAddressEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
 	expectedValues := normalizeToStringSlice(conditionValue)
 	for _, expected := range expectedValues {
-		_, expectedNet, err := net.ParseCIDR(expected)
+		expectedNet, err := ParseIPRange(expected)
 		if err != nil {
-			// Try parsing as single IP
-			expectedIP := net.ParseIP(expected)
-			if expectedIP == nil {
-				glog.V(3).Infof("Failed to parse expected IP address: %s", expected)
+			glog.V(3).Infof("Failed to parse expected IP address: %s", expected)
+			continue
+		}
+		for _, contextValue := range contextValues {
+			contextIP := net.ParseIP(contextValue)
+			if contextIP == nil {
+				glog.V(3).Infof("Failed to parse IP address: %s", contextValue)
 				continue
 			}
-			for _, contextValue := range contextValues {
-				contextIP := net.ParseIP(contextValue)
-				if contextIP == nil {
-					glog.V(3).Infof("Failed to parse IP address: %s", contextValue)
-					continue
-				}
-				if contextIP.Equal(expectedIP) {
-					return true
-				}
-			}
-		} else {
-			// CIDR network
-			for _, contextValue := range contextValues {
-				contextIP := net.ParseIP(contextValue)
-				if contextIP == nil {
-					glog.V(3).Infof("Failed to parse IP address: %s", contextValue)
-					continue
-				}
-				if expectedNet.Contains(contextIP) {
-					return true
-				}
+			if expectedNet.Contains(contextIP) {
+				return true
 			}
 		}
 	}
@@ -463,41 +449,7 @@ func (e *IpAddressEvaluator) Evaluate(conditionValue interface{}, contextValues 
 type NotIpAddressEvaluator struct{}
 
 func (e *NotIpAddressEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
-	expectedValues := normalizeToStringSlice(conditionValue)
-	for _, expected := range expectedValues {
-		_, expectedNet, err := net.ParseCIDR(expected)
-		if err != nil {
-			// Try parsing as single IP
-			expectedIP := net.ParseIP(expected)
-			if expectedIP == nil {
-				glog.V(3).Infof("Failed to parse expected IP address: %s", expected)
-				continue
-			}
-			for _, contextValue := range contextValues {
-				contextIP := net.ParseIP(contextValue)
-				if contextIP == nil {
-					glog.V(3).Infof("Failed to parse IP address: %s", contextValue)
-					continue
-				}
-				if contextIP.Equal(expectedIP) {
-					return false
-				}
-			}
-		} else {
-			// CIDR network
-			for _, contextValue := range contextValues {
-				contextIP := net.ParseIP(contextValue)
-				if contextIP == nil {
-					glog.V(3).Infof("Failed to parse IP address: %s", contextValue)
-					continue
-				}
-				if expectedNet.Contains(contextIP) {
-					return false
-				}
-			}
-		}
-	}
-	return true
+	return !(&IpAddressEvaluator{}).Evaluate(conditionValue, contextValues)
 }
 
 // MatchArn compares an ARN with a pattern the way AWS does for ArnLike and
@@ -573,7 +525,10 @@ type NullEvaluator struct{}
 func (e *NullEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
 	expectedValues := normalizeToStringSlice(conditionValue)
 	for _, expected := range expectedValues {
-		expectedBool := strings.ToLower(expected) == "true"
+		expectedBool, err := ParseBool(expected)
+		if err != nil {
+			continue
+		}
 		contextExists := len(contextValues) > 0
 		if expectedBool && !contextExists {
 			return true // Key should be null and it is
@@ -833,6 +788,10 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 				substitutedValues := make([]string, len(expectedValues))
 				for i, v := range expectedValues {
 					substitutedValues[i] = SubstituteVariables(v, contextValues, claims)
+				}
+				// Without a value in the request, only Null depends on that of the policy.
+				if (len(contextVals) > 0 || operator == "Null") && unreadableDecides(operator, substitutedValues, effect) {
+					return effect == PolicyEffectDeny
 				}
 				return conditionEvaluator.Evaluate(substitutedValues, contextVals)
 			}

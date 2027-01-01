@@ -587,7 +587,7 @@ func TestValidatePolicyDocument(t *testing.T) {
 		{`{"NumericLessThan":{"aws:RequestTag/priority":true}}`, []string{"NumericLessThan", `"aws:RequestTag/priority"`}},
 		{`{"NumericLessThan":{"aws:RequestTag/priority":["low","10"]}}`, []string{"NumericLessThan", `"aws:RequestTag/priority"`}},
 		{`{"ForAnyValue:NumericLessThan":{"aws:RequestTag/priority":"low"}}`, []string{"ForAnyValue:NumericLessThan", `"aws:RequestTag/priority"`}},
-		{`{"DateLessThan":{"aws:ResourceTag/created":"2026-01-01"}}`, []string{"DateLessThan", `"aws:ResourceTag/created"`}},
+		{`{"DateLessThan":{"aws:ResourceTag/created":"1 January 2026"}}`, []string{"DateLessThan", `"aws:ResourceTag/created"`}},
 		{`{"Bool":{"aws:ResourceTag/is_public":"yes"}}`, []string{"Bool", `"aws:ResourceTag/is_public"`}},
 		{`{"Null":{"aws:ResourceTag/owner":"maybe"}}`, []string{"Null", `"aws:ResourceTag/owner"`}},
 		{`{"IpAddress":{"aws:ResourceTag/net":"not-an-ip"}}`, []string{"IpAddress", `"aws:ResourceTag/net"`}},
@@ -689,7 +689,7 @@ func TestConditionValue(t *testing.T) {
 		{"ForAllValues:NumericLessThan", `"10"`, true},
 
 		{"DateLessThan", `"2026-01-01T00:00:00Z"`, true},
-		{"DateLessThan", `"2026-01-01"`, false},
+		{"DateLessThan", `"1 January 2026"`, false},
 
 		{"Bool", `true`, true},
 		{"Bool", `"TRUE"`, true},
@@ -697,6 +697,8 @@ func TestConditionValue(t *testing.T) {
 		{"Null", `"false"`, true},
 		{"Null", `"maybe"`, false},
 
+		{"DateLessThan", `"2026-01-01"`, true},
+		{"DateLessThan", `1772600767`, true},
 		{"IpAddress", `"10.0.0.0/8"`, true},
 		{"IpAddress", `"10.0.0.1"`, true},
 		{"IpAddress", `"not-an-ip"`, false},
@@ -772,7 +774,7 @@ func TestUnreadableConditionDenyApplies(t *testing.T) {
 	admin := &PolicyContext{IdentityActions: []string{"Admin"}, RequestTags: ctx.RequestTags, ResourceTags: ctx.ResourceTags}
 	for _, condition := range []string{
 		`{"NumericLessThan":{"aws:RequestTag/priority":"low"}}`,
-		`{"DateLessThan":{"aws:ResourceTag/created":"2026-01-01"}}`,
+		`{"DateLessThan":{"aws:ResourceTag/created":"1 January 2026"}}`,
 		`{"Bool":{"aws:ResourceTag/is_public":"yes"}}`,
 		`{"NumericLessThan":{"aws:RequestTag/priority":"NaN"}}`,
 	} {

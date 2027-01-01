@@ -415,6 +415,13 @@ func refuseNeverMatching(stmt *PolicyStatement) error {
 		if err := CheckOperator(operator); err != nil {
 			return err
 		}
+		for _, values := range stmt.Condition[operator] {
+			for _, value := range values.Strings() {
+				if err := CheckConditionValue(operator, value); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	return nil
 }
