@@ -6455,6 +6455,10 @@ async fn try_expand_chunk_manifest(
     // The bytes of each range, which later chunks overwrite as in `result`.
     let mut parts: HashMap<(usize, usize), Vec<u8>> = HashMap::new();
     let mut work: u64 = 0;
+    let mut exceeds_work = |bytes: u64| {
+        work += bytes;
+        work > MAX_MANIFEST_WORK_BYTES
+    };
     let mut result = if wanted.is_some() {
         Vec::new()
     } else {
@@ -6480,8 +6484,7 @@ async fn try_expand_chunk_manifest(
                 ));
             }
         };
-        work += fetched.read.max(MIN_CHUNK_READ_WORK);
-        if work > MAX_MANIFEST_WORK_BYTES {
+        if exceeds_work(fetched.read.max(MIN_CHUNK_READ_WORK)) {
             return Some(manifest_too_large());
         }
         let offset = chunk.offset as usize;
@@ -6507,13 +6510,17 @@ async fn try_expand_chunk_manifest(
                 let lo = rs.max(file_lo);
                 let hi = re.min(file_hi);
                 if lo < hi {
-                    work += (hi - lo) as u64;
+                    if exceeds_work((hi - lo) as u64) {
+                        return Some(manifest_too_large());
+                    }
                     parts.entry(key(r)).or_insert_with(|| vec![0; re - rs])[lo - rs..hi - rs]
                         .copy_from_slice(&fetched.data[lo - file_lo..hi - file_lo]);
                 }
             }
         } else {
-            work += copy_len as u64;
+            if exceeds_work(copy_len as u64) {
+                return Some(manifest_too_large());
+            }
             result[file_lo..file_lo + copy_len].copy_from_slice(&fetched.data[..copy_len]);
         }
     }
@@ -13895,10 +13902,11 @@ pub(crate) mod tests {
         };
         let good = gzipped(0x6e7a_0921, &gz);
         let bad = gzipped(0x6e7a_0922, &bad);
-        let manifest = |id, fid: &str, size: usize, entries: usize| {
-            let entry = format!(r#"{{"fid":"{}","offset":0,"size":{size}}}"#, &fid[1..]);
-            let entries = vec![entry; entries].join(",");
-            put_manifest(&state, id, &format!(r#"{{"chunks":[{entries}]}}"#))
+        let manifest = |id, fid: &str, sizes: &[usize]| {
+            let entry = |size| format!(r#"{{"fid":"{}","offset":0,"size":{size}}}"#, &fid[1..]);
+            let entries: Vec<String> = sizes.iter().map(entry).collect();
+            let json = format!(r#"{{"chunks":[{}]}}"#, entries.join(","));
+            put_manifest(&state, id, &json)
         };
         let get = async |path: &str, range: Option<&[u8]>| {
             let (status, _, body) = send_read(&state, Method::GET, path, range).await;
@@ -13909,23 +13917,24 @@ pub(crate) mod tests {
             "chunk manifest exceeds expansion limit".len(),
         );
 
-        let few = manifest(0x6e7a_0923, &good, 1, 3);
+        let few = manifest(0x6e7a_0923, &good, &[1; 3]);
         assert_eq!(get(&few, None).await, (StatusCode::OK, 3));
         for (id, fid) in [(0x6e7a_0924, &good), (0x6e7a_0925, &bad)] {
-            let many = manifest(id, fid, 1, 5);
+            let many = manifest(id, fid, &[1; 5]);
             assert_eq!(get(&many, None).await, too_large);
             assert_eq!(get(&many, Some(b"bytes=0-0")).await, too_large);
         }
 
-        // Three reads are 12 MiB; copying each to two ranges is what exceeds 16 MiB.
-        let whole = manifest(0x6e7a_0926, &good, zeros.len(), 2);
+        // The reads stay below 16 MiB; the copies of the last chunk exceed it.
+        let whole = manifest(0x6e7a_0926, &good, &[zeros.len(); 2]);
         let twice = b"bytes=0-4194303,0-4194303";
         assert_eq!(
             get(&whole, Some(b"bytes=0-4194303")).await,
             (StatusCode::PARTIAL_CONTENT, zeros.len())
         );
-        let thrice = manifest(0x6e7a_0927, &good, zeros.len(), 3);
-        assert_eq!(get(&thrice, Some(twice)).await, too_large);
+        assert_eq!(get(&whole, Some(twice)).await, too_large);
+        let last = manifest(0x6e7a_0927, &good, &[1, 1, zeros.len()]);
+        assert_eq!(get(&last, None).await, too_large);
     }
 
     #[tokio::test]
