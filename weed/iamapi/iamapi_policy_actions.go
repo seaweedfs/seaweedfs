@@ -72,32 +72,113 @@ func removeActions(ctx context.Context, cm *credential.CredentialManager, userNa
 	return err
 }
 
+// heldPolicy is a policy that the S3 servers evaluate.
+type heldPolicy struct {
+	name    string
+	made    []string // as of madeOf
+	holders map[string]bool
+}
+
+// heldPolicies returns the managed and group policies of the credential store that actions were
+// made of. The S3 servers do not know those of the legacy bundle.
+func heldPolicies(ctx context.Context, cm *credential.CredentialManager, s3cfg *iam_pb.S3ApiConfiguration) (held []heldPolicy, err error) {
+	managed, err := cm.GetPolicies(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load managed policies: %w", err)
+	}
+	groupInline, err := cm.LoadAllGroupInlinePolicies(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load group inline policies: %w", err)
+	}
+	holders := make(map[string]map[string]bool) // of managed policies
+	hold := func(policyNames []string, userNames ...string) {
+		for _, policyName := range policyNames {
+			if holders[policyName] == nil {
+				holders[policyName] = make(map[string]bool)
+			}
+			for _, userName := range userNames {
+				holders[policyName][userName] = true
+			}
+		}
+	}
+	for _, ident := range s3cfg.Identities {
+		hold(ident.PolicyNames, ident.Name)
+	}
+	members := make(map[string]map[string]bool)
+	for _, group := range s3cfg.Groups {
+		if group.Disabled {
+			continue
+		}
+		hold(group.PolicyNames, group.Members...)
+		members[group.Name] = make(map[string]bool, len(group.Members))
+		for _, userName := range group.Members {
+			members[group.Name][userName] = true
+		}
+	}
+	for policyName, document := range managed {
+		for _, made := range madeOf(document) {
+			held = append(held, heldPolicy{policyName, made, holders[policyName]})
+		}
+	}
+	for groupName, documents := range groupInline {
+		for policyName, document := range documents {
+			for _, made := range madeOf(document) {
+				held = append(held, heldPolicy{policyName + " of group " + groupName, made, members[groupName]})
+			}
+		}
+	}
+	return held, nil
+}
+
+// madeForUser returns the actions made of each policy that a user has. The S3 servers do not
+// use them as long as the user has a policy, other than Admin, which is left out.
+func madeForUser(held []heldPolicy, userName string) (made [][]string) {
+	for _, policy := range held {
+		if policy.holders[userName] {
+			made = append(made, without(policy.made, []string{s3_constants.ACTION_ADMIN}))
+		}
+	}
+	return made
+}
+
 func without(actions, removed []string) []string {
 	return slices.DeleteFunc(slices.Clone(actions), func(action string) bool { return slices.Contains(removed, action) })
 }
 
 // dropPolicyActions removes from users the actions made of policies that they are about to
-// lose, except those that an inline policy of the user stands for, and stores the users.
+// lose, except those that an inline policy of the user stands for, and stores the users. The
+// actions made of their other policies go too: policies can have actions in common.
 func (iama *IamApiServer) dropPolicyActions(s3cfg *iam_pb.S3ApiConfiguration, policies *Policies, userNames []string, documents ...policy_engine.PolicyDocument) *IamError {
-	made := madeOf(documents...)
 	losing := make(map[string]bool, len(userNames))
 	for _, userName := range userNames {
 		losing[userName] = true
 	}
-	for _, ident := range s3cfg.Identities {
-		if !losing[ident.Name] || ident.IsStatic {
-			continue
+	losers := slices.DeleteFunc(slices.Clone(s3cfg.Identities), func(ident *iam_pb.Identity) bool {
+		return !losing[ident.Name] || ident.IsStatic || len(ident.Actions) == 0
+	})
+	if len(losers) == 0 {
+		return nil
+	}
+	var held []heldPolicy
+	cm := iama.targetedCredentialManager("")
+	if cm != nil {
+		var err error
+		if held, err = heldPolicies(context.Background(), cm, s3cfg); err != nil {
+			return &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 		}
+	}
+	for _, ident := range losers {
 		inlineActions, err := computeAggregatedActionsForUser(iama, ident.Name, policies)
 		if err != nil {
 			return &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 		}
+		made := append(madeOf(documents...), madeForUser(held, ident.Name)...)
 		copied := copiedActions(ident.Actions, made, inlineActions)
 		if len(copied) == 0 {
 			continue
 		}
 		ident.Actions = without(ident.Actions, copied)
-		if cm := iama.targetedCredentialManager(ident.Name); cm == nil {
+		if cm == nil {
 			if err := iama.s3ApiConfig.PutS3ApiConfiguration(s3cfg); err != nil {
 				return &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 			}
@@ -181,41 +262,10 @@ func (iama *IamApiServer) tryDropStoredPolicyActions(ctx context.Context, warned
 	if err := iama.s3ApiConfig.GetPolicies(&policies); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 		return err
 	}
-	// The S3 servers have only the policies of the credential store, not those of the legacy bundle.
-	managed, err := cm.GetPolicies(ctx)
+	held, err := heldPolicies(ctx, cm, config)
 	if err != nil {
-		return fmt.Errorf("load managed policies: %w", err)
+		return err
 	}
-	groupInline, err := cm.LoadAllGroupInlinePolicies(ctx)
-	if err != nil {
-		return fmt.Errorf("load group inline policies: %w", err)
-	}
-
-	type policyActions struct {
-		policyName, groupName string // groupName is empty for a managed policy
-		made                  [][]string
-	}
-	var all []policyActions
-	add := func(policyName, groupName string, document policy_engine.PolicyDocument) {
-		if made := madeOf(document); len(made) > 0 {
-			all = append(all, policyActions{policyName, groupName, made})
-		}
-	}
-	for policyName, document := range managed {
-		add(policyName, "", document)
-	}
-	for groupName, documents := range groupInline {
-		for policyName, document := range documents {
-			add(policyName, groupName, document)
-		}
-	}
-	enabledGroups := make(map[string]*iam_pb.Group)
-	for _, group := range config.Groups {
-		if !group.Disabled {
-			enabledGroups[group.Name] = group
-		}
-	}
-	groupsOfUser := buildUserGroupsIndex(config)
 
 	for _, ident := range config.Identities {
 		if ident.IsStatic || len(ident.Actions) == 0 {
@@ -226,33 +276,19 @@ func (iama *IamApiServer) tryDropStoredPolicyActions(ctx context.Context, warned
 			failed = append(failed, fmt.Errorf("user %s: %w", ident.Name, err))
 			continue
 		}
-		policyNames, groupNames := slices.Clone(ident.PolicyNames), map[string]bool{}
-		for _, groupName := range groupsOfUser[ident.Name] {
-			if group := enabledGroups[groupName]; group != nil {
-				policyNames = append(policyNames, group.PolicyNames...)
-				groupNames[groupName] = true
-			}
-		}
-
-		var made [][]string
 		var unclear, unclearPolicies []string
-		for _, policy := range all {
-			actions := copiedActions(ident.Actions, policy.made, inlineActions)
-			if policy.groupName != "" && groupNames[policy.groupName] || policy.groupName == "" && slices.Contains(policyNames, policy.policyName) {
-				made = append(made, policy.made...)
+		for _, policy := range held {
+			actions := copiedActions(ident.Actions, [][]string{policy.made}, inlineActions)
+			if policy.holders[ident.Name] {
 				actions = slices.DeleteFunc(actions, func(action string) bool { return action != s3_constants.ACTION_ADMIN })
 			}
 			if len(actions) > 0 {
 				unclear = append(unclear, actions...)
-				name := policy.policyName
-				if policy.groupName != "" {
-					name += " of group " + policy.groupName
-				}
-				unclearPolicies = append(unclearPolicies, name)
+				unclearPolicies = append(unclearPolicies, policy.name)
 			}
 		}
-		kept := append(inlineActions, s3_constants.ACTION_ADMIN)
-		copied := copiedActions(ident.Actions, made, kept)
+		made := madeForUser(held, ident.Name)
+		copied := copiedActions(ident.Actions, made, inlineActions)
 		if unclear = without(unclear, copied); len(unclear) > 0 && !warned[ident.Name] {
 			warned[ident.Name] = true
 			slices.Sort(unclear)
@@ -261,7 +297,7 @@ func (iama *IamApiServer) tryDropStoredPolicyActions(ctx context.Context, warned
 		if len(copied) == 0 {
 			continue
 		}
-		if err := removeActions(ctx, cm, ident.Name, made, kept); err != nil {
+		if err := removeActions(ctx, cm, ident.Name, made, inlineActions); err != nil {
 			failed = append(failed, fmt.Errorf("user %s: %w", ident.Name, err))
 		}
 	}

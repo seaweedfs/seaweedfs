@@ -183,6 +183,33 @@ func TestTakenPolicyTakesItsStoredActions(t *testing.T) {
 	}
 }
 
+// Two policies can stand for the same action. When one goes, what was made of the other does
+// not stay behind without that action, where it would look as if it was given directly.
+func TestTakenPolicyTakesTheActionsOfOtherPolicies(t *testing.T) {
+	ctx := context.Background()
+	const writeTagPolicy = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject","s3:PutObjectTagging"],"Resource":["arn:aws:s3:::backups","arn:aws:s3:::backups/*"]}]}`
+	detach := "Action=DetachUserPolicy&UserName=member&PolicyArn=" + policyArnPrefix
+	for name, takes := range map[string][]string{
+		"DetachUserPolicy": {detach + "first", detach + "second"},
+		"UpdateGroup":      {"Action=UpdateGroup&GroupName=uploaders&Disabled=true", detach + "first", detach + "second"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, store := newChangingServer(t, append([]string{"List", "Tagging:backups", "Tagging:backups/*"}, readWriteActions...))
+			require.NoError(t, s.cm.PutPolicy(ctx, "first", policyDocument(t, readWritePolicy)))
+			require.NoError(t, s.cm.PutPolicy(ctx, "second", policyDocument(t, writeTagPolicy)))
+			require.NoError(t, s.cm.AttachUserPolicy(ctx, "member", "first"))
+			require.NoError(t, s.cm.AttachUserPolicy(ctx, "member", "second"))
+			for _, take := range takes {
+				s.do(take)
+				require.Equal(t, []string{"List"}, s.actions(), take)
+			}
+			member, err := store.GetUser(ctx, "member")
+			require.NoError(t, err)
+			require.Empty(t, member.PolicyNames)
+		})
+	}
+}
+
 // A policy takes nothing from what s3.configure gave to the user.
 func TestPolicyLeavesActionsGivenDirectly(t *testing.T) {
 	given := []string{"Write:backups", "List"}
@@ -208,6 +235,10 @@ func TestStoredPolicyActionsGoAtStart(t *testing.T) {
 	require.NoError(t, s.cm.PutPolicy(ctx, "upload", policyDocument(t, uploadPolicy)))
 	require.NoError(t, s.cm.PutPolicy(ctx, "both", policyDocument(t, readWritePolicy)))
 	require.NoError(t, s.cm.AttachUserPolicy(ctx, "member", "everything"))
+	for _, user := range []string{"managed", "inline", "inline too", "disabled", "none"} {
+		require.NoError(t, s.cm.CreateUser(ctx, &iam_pb.Identity{Name: user, Actions: readWriteActions}))
+	}
+	require.NoError(t, s.cm.CreateUser(ctx, &iam_pb.Identity{Name: "direct", Actions: []string{"Read:backups"}, PolicyNames: []string{"both"}}))
 	groups := []*iam_pb.Group{
 		{Name: "managed", PolicyNames: []string{"both"}, Members: []string{"member", "managed"}},
 		{Name: "inline", Members: []string{"inline", "inline too"}},
@@ -218,10 +249,6 @@ func TestStoredPolicyActionsGoAtStart(t *testing.T) {
 	}
 	require.NoError(t, s.cm.PutGroupInlinePolicy(ctx, "inline", "p", policyDocument(t, readWritePolicy)))
 	require.NoError(t, s.cm.PutUserInlinePolicy(ctx, "inline too", "upload", policyDocument(t, uploadPolicy)))
-	for _, user := range []string{"managed", "inline", "inline too", "disabled", "none"} {
-		require.NoError(t, s.cm.CreateUser(ctx, &iam_pb.Identity{Name: user, Actions: readWriteActions}))
-	}
-	require.NoError(t, s.cm.CreateUser(ctx, &iam_pb.Identity{Name: "direct", Actions: []string{"Read:backups"}, PolicyNames: []string{"both"}}))
 
 	s.dropStoredPolicyActions(ctx)
 

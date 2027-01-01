@@ -1036,12 +1036,10 @@ func (iama *IamApiServer) DetachUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, val
 		if err := iama.s3ApiConfig.GetPolicies(&policies); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 		}
-		if policyDocument, exists := policies.Policies[policyName]; exists && !ident.IsStatic {
-			inlineActions, err := computeAggregatedActionsForUser(iama, userName, &policies)
-			if err != nil {
-				return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		if policyDocument, exists := policies.Policies[policyName]; exists {
+			if iamError = iama.dropPolicyActions(s3cfg, &policies, []string{userName}, policyDocument); iamError != nil {
+				return resp, iamError
 			}
-			ident.Actions = without(ident.Actions, copiedActions(ident.Actions, madeOf(policyDocument), inlineActions))
 		}
 		ident.PolicyNames = slices.DeleteFunc(ident.PolicyNames, func(name string) bool { return name == policyName })
 		return resp, nil
