@@ -136,7 +136,9 @@ systemd and root access.
      connections, waits until the commands they had accepted have ended, and then lets it in. If they do not end within
      5 seconds, the new connection is refused as busy. That limit decides who gets in; it does not promise an answer
      within 5 seconds. NVMe multipath to one volume is not supported: a second path of the same host ends the first.
-     iSCSI has this rule only with `--iscsi-one-host` (below), and NVMe/RDMA does not have it.
+     iSCSI lets in one host at a time only with `--iscsi-one-host`. It tells hosts apart by the initiator name, and a
+     login ends only the session with the same name and ISID, for which it waits up to 10 seconds. NVMe/RDMA has no such
+     rule.
      A host that vanished without closing its connection keeps its place until TCP gives it up: on Linux 30 seconds,
      and up to 35 with nothing on the way to it.
      **This rule does not keep out a host that was only cut off.** It can still have its file system mounted. If

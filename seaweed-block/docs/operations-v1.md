@@ -162,7 +162,8 @@ An iSCSI volume that blockmaster creates for a PVC takes the logins of one node 
 that Kubernetes has lost can still reach the storage network, and its pod goes on writing. If Kubernetes then gives the
 volume to another node, that one is refused: its pod waits in `ContainerCreating`, and blockvolume logs
 `"<initiator name>" is refused: "<initiator name>" has the volume`. It gets in once the sessions of the first node have
-ended.
+ended and the volume has finished their last command. A volume that cannot finish a write, because it lacks replicas,
+therefore keeps the next node out too.
 
 To let it in:
 
@@ -179,8 +180,9 @@ To let it in:
 - A volume that was created without a PVC takes every host. It can be the disk of a virtual machine, which two hosts
   have while it is migrated live.
 - A node that was only cut off gets in again when no other node is logged in.
-- A volume that exists keeps the arguments that its Deployments were created with. To turn it on there, scale the
-  workload down and add `--iscsi-one-host` to the arguments of each of its `sw-blockvolume-<volume>-<replica>`
+- A volume that exists keeps the arguments that its Deployments were created with. To turn it on there, check
+  first that their `blockvolume` image is of this version or a later one: an older one does not know the flag and exits.
+  Then scale the workload down and add `--iscsi-one-host` to the arguments of each of its `sw-blockvolume-<volume>-<replica>`
   Deployments.
 
 ### Same-Node Placement Control

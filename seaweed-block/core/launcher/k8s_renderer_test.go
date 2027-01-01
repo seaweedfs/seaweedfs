@@ -73,6 +73,9 @@ func TestK8sRendererLetsOneHostAtATimeHaveTheVolumeOfAPVC(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RenderBlockVolumeDeployments: %v", err)
 		}
+		if len(manifests) != 2 {
+			t.Fatalf("PVC %q: %d manifests, want one for each of the 2 replicas", pvc, len(manifests))
+		}
 		for _, m := range manifests {
 			if got, want := strings.Contains(string(m.YAML), "--iscsi-one-host"), pvc != ""; got != want {
 				t.Errorf("PVC %q, %s: --iscsi-one-host is there: %v, want %v", pvc, m.Name, got, want)
