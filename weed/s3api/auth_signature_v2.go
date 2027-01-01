@@ -62,6 +62,7 @@ var resourceList = []string{
 	"notification",
 	"object-lock",
 	"ownershipControls",
+	"part",
 	"partNumber",
 	"policy",
 	"policyStatus",
