@@ -253,7 +253,7 @@ func TestVolumeMergeNamesTheReadonlyMarksItLost(t *testing.T) {
 	broken := errors.New("disk is broken")
 	saved := &volume_server_pb.VolumeInfo{ReadOnly: true}
 	notMarked := startConfigureReplicationTestVolumeServer(t, &mergeTestServer{stuckTestServer: stuckTestServer{saved: saved, readonlyErr: broken}}, 7)
-	notCopied := startConfigureReplicationTestVolumeServer(t, &mergeTestServer{stuckTestServer: stuckTestServer{saved: saved}, copyErr: errors.New("no space")}, 7)
+	notCopied := startConfigureReplicationTestVolumeServer(t, &mergeTestServer{stuckTestServer: stuckTestServer{saved: &volume_server_pb.VolumeInfo{ReadOnly: true, ReadOnlyCanDelete: true}}, copyErr: errors.New("no space")}, 7)
 	spare := startConfigureReplicationTestVolumeServer(t, &mergeTestServer{})
 	_, topology := configureReplicationTestEnv(notMarked, notCopied, spare)
 	master := &fsckIndexMaster{topology: topology}
@@ -265,6 +265,6 @@ func TestVolumeMergeNamesTheReadonlyMarksItLost(t *testing.T) {
 	err := (&commandVolumeMerge{}).Do([]string{"-volumeId=7", "-noLock"}, env, io.Discard)
 
 	assert.ErrorContains(t, err, "no space")
-	assert.ErrorContains(t, err, "volume 7 was marked read-only on "+notCopied.Id)
-	assert.ErrorContains(t, err, "volume 7 was read-only on "+notMarked.Id)
+	assert.ErrorContains(t, err, "volume 7 was marked -readonlyCanDelete on "+notCopied.Id)
+	assert.ErrorContains(t, err, "volume 7 was marked -readonly on "+notMarked.Id)
 }
