@@ -329,6 +329,20 @@ func WithCaller(ctx context.Context, r *http.Request) context.Context {
 	return context.WithValue(policy_engine.WithRequestTime(ctx, time.Now()), callerKey{}, caller)
 }
 
+type callerSessionKey struct{}
+
+// WithCallerSession makes the requests a Manager builds under ctx carry the
+// session token of r, so the policies of the session and its role apply to them.
+// r must have passed authentication: what it ignored does not count. A nil r
+// takes the session away again.
+func WithCallerSession(ctx context.Context, r *http.Request) context.Context {
+	token := ""
+	if r != nil {
+		token = extractSessionToken(r)
+	}
+	return context.WithValue(ctx, callerSessionKey{}, token)
+}
+
 func newManagerRequest(ctx context.Context, operation string, body []byte, identity string) (*http.Request, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
 	if err != nil {
@@ -339,6 +353,9 @@ func newManagerRequest(ctx context.Context, operation string, body []byte, ident
 		httpReq.TLS = caller.TLS
 		httpReq.Header = caller.Header.Clone()
 		httpReq.URL.RawQuery = caller.URL.RawQuery
+	}
+	if token, _ := ctx.Value(callerSessionKey{}).(string); token != "" {
+		httpReq.Header.Set(s3_constants.SeaweedFSSessionTokenHeader, token)
 	}
 	httpReq.Header.Set("Content-Type", "application/x-amz-json-1.1")
 	httpReq.Header.Set("X-Amz-Target", "S3Tables."+operation)
