@@ -49,13 +49,16 @@ func (cm *CredentialManager) isStaticAccessKey(id string) bool {
 }
 
 // checkNewAccessKeys refuses the access key ids in creds that are not in known, those which the
-// user or service account has already, and that anybody has.
+// user or service account has already, and that anybody has or a session could have.
 func (cm *CredentialManager) checkNewAccessKeys(ctx context.Context, known []*iam_pb.Credential, creds ...*iam_pb.Credential) error {
 	var config *iam_pb.S3ApiConfiguration
 	for _, cred := range creds {
 		id := cred.GetAccessKey()
 		if id == "" || hasAccessKey(known, id) {
 			continue
+		}
+		if iam.IsTemporaryAccessKeyId(id) {
+			return accessKeyInUseError(id)
 		}
 		if config == nil {
 			if cm.Store.GetName() == StoreTypeGrpc {
@@ -67,18 +70,25 @@ func (cm *CredentialManager) checkNewAccessKeys(ctx context.Context, known []*ia
 			}
 		}
 		if cm.isStaticAccessKey(id) || iam.FindAccessKeyOwner(config, id) != nil {
-			return fmt.Errorf("%w: %s", ErrAccessKeyInUse, id)
+			return accessKeyInUseError(id)
 		}
 	}
 	return nil
 }
 
-// checkSavedAccessKeys refuses a configuration that gives an access key id a second owner. One
-// that is stored with two owners does not keep everything else from being saved.
+func accessKeyInUseError(id string) error {
+	if iam.IsTemporaryAccessKeyId(id) {
+		return fmt.Errorf("%w: %s has the form of a session's", ErrAccessKeyInUse, id)
+	}
+	return fmt.Errorf("%w: %s", ErrAccessKeyInUse, id)
+}
+
+// checkSavedAccessKeys refuses a configuration that gives an access key id a second owner, or
+// one to an id of a session. One that is stored like that does not keep everything else from being saved.
 func (cm *CredentialManager) checkSavedAccessKeys(ctx context.Context, config *iam_pb.S3ApiConfiguration) error {
 	var stored map[string][]string
 	for id, owners := range accessKeyOwners(config) {
-		if len(owners) < 2 && !cm.isStaticAccessKey(id) {
+		if len(owners) < 2 && !cm.isStaticAccessKey(id) && !iam.IsTemporaryAccessKeyId(id) {
 			continue
 		}
 		if stored == nil {
@@ -93,7 +103,7 @@ func (cm *CredentialManager) checkSavedAccessKeys(ctx context.Context, config *i
 		}
 		for _, owner := range owners {
 			if !slices.Contains(stored[id], owner) {
-				return fmt.Errorf("%w: %s", ErrAccessKeyInUse, id)
+				return accessKeyInUseError(id)
 			}
 		}
 	}
