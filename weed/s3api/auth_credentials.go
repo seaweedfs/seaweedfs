@@ -2947,7 +2947,8 @@ func (iam *IdentityAccessManagement) LoadS3ApiConfigurationFromCredentialManager
 		// name of its file, and one of the last load is in a file that was readable then.
 		if unreadable == nil || slices.ContainsFunc(unreadable.Files, func(file string) bool {
 			name := strings.TrimSuffix(file, ".json")
-			return iam.lookupByIdentityName(name) != nil && !iam.IsStaticIdentity(name) ||
+			isIt := func(ident *iam_pb.Identity) bool { return ident.Name == name }
+			return iam.lookupByIdentityName(name) != nil && !iam.IsStaticIdentity(name) && !slices.ContainsFunc(s3ApiConfiguration.Identities, isIt) ||
 				!iam.storeUnread.Load() && !slices.Contains(iam.unreadableFiles, file)
 		}) {
 			return fmt.Errorf("failed to load configuration from credential manager: %w", err)

@@ -167,6 +167,10 @@ func TestLoadsWithUnreadableIdentityFiles(t *testing.T) {
 			{unreadable: []string{"other.json"}, stored: []string{"alice"}, loaded: []string{"alice", "bob"}, keepsOld: true},
 			{stored: []string{"alice"}, loaded: []string{"alice"}},
 		},
+		"named after an identity that another file has": {
+			{unreadable: []string{"bob.json"}, stored: []string{"bob"}, loaded: []string{"bob"}},
+			{unreadable: []string{"bob.json"}, stored: []string{"bob", "carol"}, loaded: []string{"bob", "carol"}},
+		},
 		"one more than before": {
 			{unreadable: []string{"b.json"}, stored: []string{"alice", "carol"}, loaded: []string{"alice", "carol"}},
 			{unreadable: []string{"b.json", "c.json"}, stored: []string{"alice"}, loaded: []string{"alice", "carol"}, keepsOld: true},
