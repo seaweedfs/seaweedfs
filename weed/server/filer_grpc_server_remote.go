@@ -156,7 +156,7 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 	remoteLocation.IfMatchEtag = entry.Remote.RemoteETag
 
 	// detect storage option
-	so, err := fs.detectStorageOption(ctx, req.Directory, "", "", 0, "", "", "", "")
+	so, err := fs.detectStorageOption(ctx, string(lockPath), "", "", 0, "", "", "", "")
 	if err != nil {
 		return resp, err
 	}

@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,9 +35,11 @@ type remoteCacheMaster struct {
 	reuseManifestMaster
 	volume   pb.ServerAddress
 	grpcPort int
+	diskType atomic.Value // of the last assign
 }
 
-func (m *remoteCacheMaster) Assign(context.Context, *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
+func (m *remoteCacheMaster) Assign(_ context.Context, req *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
+	m.diskType.Store(req.DiskType)
 	id := m.next.Add(1)
 	return &master_pb.AssignResponse{
 		Fid:      fmt.Sprintf("%d,%x%08x", id, id, 0xc0de),
@@ -250,6 +253,26 @@ func TestCacheRemoteObjectChunkSizeLimit(t *testing.T) {
 			require.Equal(t, tc.remoteSize, next)
 		})
 	}
+}
+
+// The rule of a bucket, "/buckets/b/", is for the objects directly in it too.
+func TestCacheRemoteObjectFollowsTheRuleOfItsPath(t *testing.T) {
+	fs, store, _ := newRemoteMountTestServer(t)
+	fs.option.DiskType = "ssd"
+	require.NoError(t, fs.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{
+		LocationPrefix: "/buckets/b/",
+		DiskType:       "hdd",
+	}))
+	master := startRemoteCacheCluster(t, fs, remoteCacheVolume{})
+
+	obj := remoteOnlyFileEntry("/buckets/b/obj.bin")
+	store.entries[string(obj.FullPath)] = obj
+
+	_, err := fs.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
+		Directory: "/buckets/b", Name: "obj.bin",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "hdd", master.diskType.Load(), "disk type the chunks were assigned on")
 }
 
 // The chunk list of an entry stays within what its store holds.
