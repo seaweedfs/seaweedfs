@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -1581,7 +1582,8 @@ func TestDigestsOfSameChunks(t *testing.T) {
 	})
 }
 
-// What cannot be read cannot be compared. It counts for what it was before.
+// What cannot be read cannot be compared. It counts for something else, unless others were found
+// to append the same before: then the flush fails, and the handle keeps its bytes.
 func TestBytesThatCannotBeCompared(t *testing.T) {
 	quickReads(t)
 	const first, start = "first\n", len("first\n")
@@ -1699,8 +1701,8 @@ func TestBytesThatCannotBeCompared(t *testing.T) {
 		s.put(t, start, file[:15000], 0, false)
 		p.mustFsync()
 		p.writes(file[5000:10000])
+		blobs := maps.Clone(s.blobs)
 		s.loses(t)
-		// The next flush may be able to read them, the last one has to decide.
 		if err := p.handle().dirtyPages.FlushData(); err != nil {
 			t.Fatal(err)
 		}
@@ -1708,10 +1710,32 @@ func TestBytesThatCannotBeCompared(t *testing.T) {
 		if err := p.flushFileMetadata(p.handle()); err == nil || s.count("create") != creates {
 			t.Errorf("the periodic flush: %v, with %d creates", err, s.count("create")-creates)
 		}
-		p.mustFsync()
-		if !p.stream().same || p.stream().to != uint64(start+10000) || s.size() != start+15000 {
-			t.Errorf("a stream %+v and a file of %d bytes", p.stream(), s.size())
+		if code := p.fsync(); code != fuse.EIO {
+			t.Errorf("fsync with others' bytes unreadable = %v, want EIO", code)
 		}
+		s.mu.Lock()
+		maps.Copy(s.blobs, blobs)
+		s.mu.Unlock()
+		p.mustFsync()
+		p.wants(first + file[:15000])
+	})
+	t.Run("something else after the same", func(t *testing.T) {
+		s, p := begin(t)
+		p.writes(file[:5000])
+		s.put(t, start, file[:5000], 0, false)
+		p.mustFsync()
+		p.writes(file[5000:10000])
+		s.put(t, start+5000, file[10000:15000], 0, false)
+		blobs := maps.Clone(s.blobs)
+		s.loses(t)
+		if code := p.fsync(); code != fuse.EIO {
+			t.Errorf("fsync with others' bytes unreadable = %v, want EIO", code)
+		}
+		s.mu.Lock()
+		maps.Copy(s.blobs, blobs)
+		s.mu.Unlock()
+		p.mustFsync()
+		p.wants(first + file[:5000] + file[10000:15000] + file[5000:10000])
 	})
 }
 

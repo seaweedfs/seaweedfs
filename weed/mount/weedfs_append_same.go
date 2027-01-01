@@ -160,7 +160,11 @@ func (wfs *WFS) appendUnlessThere(ctx context.Context, fh *FileHandle, path util
 					continue
 				}
 				if unread != nil {
-					glog.Warningf("append %s fh %d, taking the bytes for the same: %v: %v", path, fh.fh, same, unread)
+					if same {
+						// Neither that they are in the file is known, nor that they are not.
+						return nil, true, false, unread
+					}
+					glog.Warningf("append %s fh %d, taking the bytes for others: %v", path, fh.fh, unread)
 				}
 			}
 			if same {
