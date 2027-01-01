@@ -3,6 +3,7 @@ package pb
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -27,6 +28,9 @@ type cascadeFilerServer struct {
 }
 
 func (s *cascadeFilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if req.Directory == "/refused" {
+		return nil, fmt.Errorf("find %s/%s", req.Directory, req.Name)
+	}
 	if req.Name == "slow" {
 		s.closeOnce.Do(func() { close(s.inFlight) })
 		select {
@@ -205,5 +209,62 @@ func TestWithGrpcClient_LogChunkReadFailureKeepsSharedConnection(t *testing.T) {
 	wg.Wait()
 	if concurrentErr != nil {
 		t.Fatalf("concurrent caller must survive a log chunk read failure: %v", concurrentErr)
+	}
+}
+
+// A callback, or the filer itself, names what was asked for in its error. The
+// calls of others on the connection go on, whatever the name is.
+func TestWithGrpcClient_NameInErrorKeepsSharedConnection(t *testing.T) {
+	fake, address, dialOption := startCascadeFiler(t)
+
+	slow := make(chan error, 1)
+	go func() {
+		slow <- WithGrpcClient(context.Background(), false, 0, func(connection *grpc.ClientConn) error {
+			_, err := filer_pb.NewSeaweedFilerClient(connection).LookupDirectoryEntry(context.Background(),
+				&filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/b", Name: "slow"})
+			return err
+		}, address, false, dialOption)
+	}()
+	<-fake.inFlight
+
+	for _, streamingMode := range []bool{false, true} {
+		for _, name := range []string{"transport", "dns", "connection refused"} {
+			for _, wrap := range []string{"failed to store role %s: %v", "failed to store role %s: %w"} {
+				if err := WithGrpcClient(context.Background(), streamingMode, 0, func(connection *grpc.ClientConn) error {
+					_, err := filer_pb.NewSeaweedFilerClient(connection).LookupDirectoryEntry(context.Background(),
+						&filer_pb.LookupDirectoryEntryRequest{Directory: "/refused", Name: name})
+					return fmt.Errorf(wrap, name, err)
+				}, address, false, dialOption); err == nil {
+					t.Fatal("the lookup should have failed")
+				}
+			}
+		}
+	}
+
+	close(fake.release)
+	if err := <-slow; err != nil {
+		t.Fatalf("the other caller: %v", err)
+	}
+}
+
+// A callback that formats a failure of the transport loses its status. The
+// connection to a peer that is gone is still dropped.
+func TestWithGrpcClient_FlattenedTransportErrorDropsConnection(t *testing.T) {
+	_, _, dialOption := startCascadeFiler(t)
+	const address = "127.0.0.1:1"
+
+	if err := WithGrpcClient(context.Background(), false, 0, func(connection *grpc.ClientConn) error {
+		_, err := filer_pb.NewSeaweedFilerClient(connection).LookupDirectoryEntry(context.Background(),
+			&filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/b", Name: "fast"})
+		return fmt.Errorf("lookup: %v", err)
+	}, address, false, dialOption); err == nil {
+		t.Fatal("the lookup should have failed")
+	}
+
+	grpcClientsLock.Lock()
+	_, cached := grpcClients[address]
+	grpcClientsLock.Unlock()
+	if cached {
+		t.Fatal("the connection to a peer that is gone must leave the cache")
 	}
 }
