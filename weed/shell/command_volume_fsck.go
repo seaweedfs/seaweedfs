@@ -789,19 +789,21 @@ func whyNotPurge(collection string, named, inUse, groupMissing bool, metaLogs, r
 // shell or the filter would take apart, or that would not compile as a regex, is
 // escaped, in the quotes that keep the backslash.
 func collectionFlag(collection string) string {
+	if collection == "" {
+		return "-collection=" + CollectionDefault
+	}
 	const separators = " \t\r\n,;'\""
 	if matcher, err := wildcard.CompileCollectionMatcher(collection); err == nil && matcher.Names(collection) && !strings.ContainsAny(collection, separators) {
 		return "-collection=" + collection
 	}
-	var escaped strings.Builder
-	for _, c := range regexp.QuoteMeta(collection) {
-		if strings.ContainsRune(separators, c) {
-			fmt.Fprintf(&escaped, `\x%02x`, c)
-		} else {
-			escaped.WriteRune(c)
-		}
+	escaped := regexp.QuoteMeta(collection)
+	for _, c := range separators {
+		escaped = strings.ReplaceAll(escaped, string(c), fmt.Sprintf(`\x%02x`, c))
 	}
-	return "-collection='" + escaped.String() + "'"
+	if escaped == collection { // a word with a meaning of its own, such as _default
+		escaped = fmt.Sprintf(`\x%02x`, collection[0]) + collection[1:]
+	}
+	return "-collection='" + escaped + "'"
 }
 
 // unreadFilerGroup tells whether a collection is of a filer group that was not

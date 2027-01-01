@@ -859,6 +859,11 @@ func TestAdvisedCollectionFlagNamesTheCollection(t *testing.T) {
 		"logs,2024":  `-collection='logs\x2c2024'`,
 		"logs;2024":  `-collection='logs\x3b2024'`,
 		`o'logs"`:    `-collection='o\x27logs\x22'`,
+		"":           "-collection=_default",
+
+		"_default":        `-collection='\x5fdefault'`,
+		"ALL_COLLECTIONS": `-collection='\x41LL_COLLECTIONS'`,
+		"EACH_COLLECTION": `-collection='\x45ACH_COLLECTION'`,
 	} {
 		flag := collectionFlag(collection)
 		if flag != want {
