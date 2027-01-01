@@ -312,6 +312,32 @@ func TestAVolumeMadeAgainAfterAnEmptyStartIsNotTheOneThatRuns(t *testing.T) {
 	c.pass("the old a is gone", "make w-r1")
 }
 
+// What stays is logged once, and no longer remembered when it is gone: if it
+// comes back, that is news. In turn a volume without a record, and one that has
+// the name of another.
+func TestADeploymentThatComesBackIsLoggedAgain(t *testing.T) {
+	c := newLauncherCluster(t)
+	c.open(t.TempDir())
+	c.create("a", "b")
+	c.pass("a and b", "make a-r1", "make b-r1")
+	ran := maps.Clone(c.api.live)
+	c.open(t.TempDir())
+	c.create("a")
+	for times := 1; times < 4; times++ {
+		for key, d := range ran {
+			c.api.put(key, d)
+		}
+		c.pass("both are there")
+		c.pass("still")
+		c.logs("volume=\"a\" has the replica sw-blockvolume-a-r1 in Kubernetes", times)
+		c.logs("volume=\"b\" has replicas in Kubernetes and no record here", times)
+		c.operatorDeletes("b-r1")
+		c.pass("b is gone")
+		c.operatorDeletes("a-r1")
+		c.pass("a is gone too", "make a-r1")
+	}
+}
+
 // Between the list and the delete a Deployment is replaced by one of its name,
 // or it changes and keeps its UID. Then it stays in this pass, and the next one
 // looks at it again. Nothing starts before it is gone.
@@ -354,6 +380,7 @@ func TestAVolumeThatIsOnlyNotPlannedStays(t *testing.T) {
 			c.pass("a", "make a-r1")
 			c.must(take(c.stores))
 			c.pass(what)
+			c.logs("If the volume is just being deleted, the replica can go by itself", 1)
 		})
 	}
 }
