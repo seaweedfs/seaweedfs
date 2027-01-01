@@ -52,37 +52,52 @@ func isTransientFilerError(err error) bool {
 // to decide whether UploadPartCopy must re-encrypt source bytes for the
 // destination, rather than copying them as raw bytes (the fast path).
 func uploadEntryHasSSE(uploadEntry *filer_pb.Entry) bool {
-	if uploadEntry == nil || uploadEntry.Extended == nil {
-		return false
-	}
-	if _, ok := uploadEntry.Extended[s3_constants.SeaweedFSSSEKMSKeyID]; ok {
-		return true
-	}
-	if v, ok := uploadEntry.Extended[s3_constants.SeaweedFSSSES3Encryption]; ok && string(v) == s3_constants.SSEAlgorithmAES256 {
-		return true
-	}
-	return IsSSECEncrypted(uploadEntry.Extended)
+	return uploadEntrySSEMethod(uploadEntry) != "" || IsSSECEncrypted(uploadEntry.GetExtended())
 }
 
-// checkPartCustomerKey compares the SSE-C headers of a part with the key the
-// upload was initiated with. A part under another key, or under none, would
-// complete into an object that no key reads.
-func checkPartCustomerKey(r *http.Request, uploadEntry *filer_pb.Entry) s3err.ErrorCode {
+// uploadEntrySSEMethod returns the x-amz-server-side-encryption of an upload,
+// requested or the default of the bucket, or "" if it has none.
+func uploadEntrySSEMethod(uploadEntry *filer_pb.Entry) string {
+	extended := uploadEntry.GetExtended()
+	if _, ok := extended[s3_constants.SeaweedFSSSEKMSKeyID]; ok {
+		return s3_constants.SSEAlgorithmKMS
+	}
+	if string(extended[s3_constants.SeaweedFSSSES3Encryption]) == s3_constants.SSEAlgorithmAES256 {
+		return s3_constants.SSEAlgorithmAES256
+	}
+	return ""
+}
+
+// checkPartEncryption compares the encryption headers of a part with what the
+// upload was initiated with. A part under another customer key, or under none,
+// would complete into an object that no key reads. A part with another method
+// would not be stored as policies see it, which is by the upload. The KMS
+// options always come from the upload, so those of the part are dropped.
+func checkPartEncryption(r *http.Request, uploadEntry *filer_pb.Entry) s3err.ErrorCode {
 	customerKey, err := ParseSSECHeaders(r)
 	if err != nil {
 		return MapSSECErrorToS3Error(err)
 	}
-	keyMD5 := ""
-	if customerKey != nil {
+	method := r.Header.Get(s3_constants.AmzServerSideEncryption)
+	if customerKey != nil || method != "" {
 		// Together with another method, the part would be encrypted twice.
 		if errCode := ValidateRequestEncryption(r.Header); errCode != s3err.ErrNone {
 			return errCode
 		}
+	}
+	if method != "" && method != uploadEntrySSEMethod(uploadEntry) {
+		return s3err.ErrSSEEncryptionTypeMismatch
+	}
+	keyMD5 := ""
+	if customerKey != nil {
 		keyMD5 = customerKey.KeyMD5
 	}
 	if keyMD5 != string(uploadEntry.GetExtended()[s3_constants.AmzServerSideEncryptionCustomerKeyMD5]) {
 		return s3err.ErrSSEEncryptionTypeMismatch
 	}
+	r.Header.Del(s3_constants.AmzServerSideEncryptionAwsKmsKeyId)
+	r.Header.Del(s3_constants.AmzServerSideEncryptionContext)
+	r.Header.Del(s3_constants.AmzServerSideEncryptionBucketKeyEnabled)
 	return s3err.ErrNone
 }
 
