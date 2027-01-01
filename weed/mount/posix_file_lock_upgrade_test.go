@@ -36,7 +36,7 @@ func TestFlockUpgradesDoNotWaitForEachOther(t *testing.T) {
 	for n := 1; n <= 2; n++ {
 		select {
 		case owner := <-granted:
-			if len(granted) > 0 {
+			if lockWaitersOf(plt, 1) != 2-n {
 				t.Fatal("both hold the exclusive lock")
 			}
 			plt.SetLk(1, lock(owner, syscall.F_UNLCK))
