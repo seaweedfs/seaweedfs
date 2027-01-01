@@ -391,6 +391,9 @@ func (store *FilerEtcStore) CreateUser(ctx context.Context, identity *iam_pb.Ide
 	if err == nil && existing != nil {
 		return credential.ErrUserAlreadyExists
 	}
+	if err != nil && !errors.Is(err, credential.ErrUserNotFound) {
+		return err
+	}
 	return store.saveIdentity(ctx, identity)
 }
 

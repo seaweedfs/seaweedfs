@@ -326,3 +326,18 @@ func TestPartialMigrationLeavesAFinishedMigrationAlone(t *testing.T) {
 	require.Len(t, cfg.Identities, 1)
 	assert.Equal(t, "alice", cfg.Identities[0].Name)
 }
+
+func TestCreateUserKeepsAUserItCannotRead(t *testing.T) {
+	store, server := newPolicyTestStoreWithServer(t)
+	setEntry(server, filer.IamConfigDirectory+"/"+IamIdentitiesDirectory, "alice.json", []byte(`{"name":"alice","credentials":[{"accessKey":"AK","secretKey":"SK"}]}`))
+	var lookups atomic.Int32
+	server.beforeLookup = func(context.Context, string, string) error {
+		if lookups.Add(1) == 1 {
+			return status.Error(codes.Unavailable, "filer store timeout")
+		}
+		return nil
+	}
+
+	require.Error(t, store.CreateUser(context.Background(), &iam_pb.Identity{Name: "alice"}))
+	assert.Len(t, storedIdentity(t, server, "alice").Credentials, 1)
+}
