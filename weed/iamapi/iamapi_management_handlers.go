@@ -286,10 +286,10 @@ func (iama *IamApiServer) DeleteUser(s3cfg *iam_pb.S3ApiConfiguration, userName 
 					// If the delete fails half way, the user may not keep the actions of
 					// its policies without them.
 					ident.Actions = nil
-					if iErr := iama.storeIdentity(s3cfg, userName); iErr != nil {
+					delete(policies.InlinePolicies, userName)
+					if iErr := iama.storeIdentity(s3cfg, userName, &policies); iErr != nil {
 						return resp, iErr
 					}
-					delete(policies.InlinePolicies, userName)
 					if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
 						return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
 					}
