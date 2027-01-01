@@ -344,13 +344,17 @@ func TestGatewayRenameOutKeepsRemoteOnlyObject(t *testing.T) {
 }
 
 func TestGatewayMetadataOnlyDeleteKeepsTheRemoteObject(t *testing.T) {
-	remote := &recordingRemote{}
+	remote := &recordingRemote{objects: map[string][]byte{"/dir/obj.bin": []byte("x")}, statETag: "etag"}
 	remote_storage.RemoteStorageClientMakers["gatewaytest"] = recordingRemoteMaker{client: remote}
 	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, "gatewaytest") })
+	address, dialOption := startFiler(t, &entryFilerServer{})
+	filerAddress := string(address)
 	option := &RemoteGatewayOptions{
-		bucketsDir:  "/buckets",
-		mappings:    &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{"/buckets/b": {Name: "gatewaytest", Bucket: "b", Path: "/"}}},
-		remoteConfs: map[string]*remote_pb.RemoteConf{"gatewaytest": {Name: "gatewaytest", Type: "gatewaytest"}},
+		filerAddress:   &filerAddress,
+		grpcDialOption: dialOption,
+		bucketsDir:     "/buckets",
+		mappings:       &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{"/buckets/b": {Name: "gatewaytest", Bucket: "b", Path: "/"}}},
+		remoteConfs:    map[string]*remote_pb.RemoteConf{"gatewaytest": {Name: "gatewaytest", Type: "gatewaytest"}},
 	}
 	process, err := option.makeBucketedEventProcessor(nil)
 	if err != nil {
@@ -360,7 +364,8 @@ func TestGatewayMetadataOnlyDeleteKeepsTheRemoteObject(t *testing.T) {
 		return &filer_pb.SubscribeMetadataResponse{
 			Directory: "/buckets/b/dir",
 			EventNotification: &filer_pb.EventNotification{
-				OldEntry: &filer_pb.Entry{Name: "obj.bin", Attributes: &filer_pb.FuseAttributes{}, Extended: extended},
+				OldEntry: &filer_pb.Entry{Name: "obj.bin", Attributes: &filer_pb.FuseAttributes{}, Extended: extended,
+					RemoteEntry: &filer_pb.RemoteEntry{RemoteETag: "etag", RemoteSize: 1}},
 			},
 		}
 	}
@@ -458,6 +463,8 @@ func TestGatewayDeleteOfAnAbsentObjectSucceeds(t *testing.T) {
 		delete(remote_storage.RemoteStorageClientMakers, "gatewaytest-absent-delete")
 		remote_storage.ResetRemoteStorageClients()
 	})
+	address, dialOption := startFiler(t, &entryFilerServer{})
+	*option.filerAddress, option.grpcDialOption = string(address), dialOption
 	remote.deleteErr = remote_storage.ErrRemoteObjectNotFound
 	process, err := option.makeBucketedEventProcessor(nil)
 	if err != nil {
@@ -474,6 +481,38 @@ func TestGatewayDeleteOfAnAbsentObjectSucceeds(t *testing.T) {
 	}
 	if len(remote.deletes) != 1 || remote.deletes[0].Path != "/dir/obj.bin" {
 		t.Errorf("deletes = %+v, want /dir/obj.bin", remote.deletes)
+	}
+}
+
+// In a versioned bucket the object at a key holds the version that was written
+// last, so a delete of an older null version leaves it.
+func TestGatewayDeleteOfTheNullVersionKeepsANewerVersion(t *testing.T) {
+	null := &filer_pb.RemoteEntry{RemoteETag: "null", RemoteSize: 1}
+	for etag, wantDeletes := range map[string]int{"newer version": 0, "null": 1} {
+		t.Run(etag, func(t *testing.T) {
+			option, remote := gatewayTestOption("gatewaytest-null-delete")
+			t.Cleanup(func() {
+				delete(remote_storage.RemoteStorageClientMakers, "gatewaytest-null-delete")
+				remote_storage.ResetRemoteStorageClients()
+			})
+			address, dialOption := startFiler(t, &entryFilerServer{})
+			*option.filerAddress, option.grpcDialOption = string(address), dialOption
+			remote.objects, remote.statETag = map[string][]byte{"/dir/null.bin": []byte("x")}, etag
+			process, err := option.makeBucketedEventProcessor(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := process(&filer_pb.SubscribeMetadataResponse{
+				Directory:         "/buckets/gold/dir",
+				EventNotification: &filer_pb.EventNotification{OldEntry: entryWith("null.bin", null)},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(remote.deletes) != wantDeletes {
+				t.Errorf("deletes = %+v, want %d", remote.deletes, wantDeletes)
+			}
+		})
 	}
 }
 
