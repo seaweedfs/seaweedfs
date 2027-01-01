@@ -1531,7 +1531,15 @@ impl VolumeGrpcService {
                     Some(vol) if vol.is_no_write_or_delete() => {
                         Err(crate::storage::volume::VolumeError::ReadOnly(file_id.volume_id))
                     }
-                    Some(vol) => crate::server::handlers::delete_needle(vol, n, req.fsync).await,
+                    Some(vol) => {
+                        crate::server::handlers::delete_needle(
+                            vol,
+                            n,
+                            req.appended_by_ns,
+                            req.fsync,
+                        )
+                        .await
+                    }
                 };
                 match delete_result {
                     Ok(size) => {
@@ -20672,6 +20680,7 @@ mod tests {
                 skip_cookie_check,
                 fsync: false,
                 skip_replica_check: false,
+                appended_by_ns: 0,
             }))
             .await
             .unwrap()
@@ -20692,6 +20701,7 @@ mod tests {
                 skip_cookie_check: true,
                 fsync: false,
                 skip_replica_check: false,
+                appended_by_ns: 0,
             }))
             .await
             .expect_err("a server in maintenance mode must refuse a batch delete");
@@ -20780,6 +20790,7 @@ mod tests {
             skip_cookie_check: false,
             fsync: false,
             skip_replica_check: true,
+            appended_by_ns: 0,
         }));
         assert!(futures::poll!(call.as_mut()).is_pending());
         drop(call);
@@ -20942,6 +20953,7 @@ mod tests {
                     skip_cookie_check: true,
                     fsync: false,
                     skip_replica_check: id == 3,
+                    appended_by_ns: 0,
                 }))
                 .await
                 .unwrap()
@@ -21010,6 +21022,7 @@ mod tests {
                     skip_cookie_check: true,
                     fsync,
                     skip_replica_check: false,
+                    appended_by_ns: 0,
                 }))
                 .await
                 .unwrap()
@@ -22286,6 +22299,7 @@ mod tests {
                 skip_cookie_check: false,
                 fsync: false,
                 skip_replica_check: false,
+                appended_by_ns: 0,
             }))
             .await
             .unwrap()
@@ -22370,6 +22384,7 @@ mod tests {
                 skip_cookie_check: false,
                 fsync: false,
                 skip_replica_check: false,
+                appended_by_ns: 0,
             }))
             .await
             .unwrap()
@@ -23665,6 +23680,7 @@ mod tests {
                 skip_cookie_check: false,
                 fsync: false,
                 skip_replica_check: false,
+                appended_by_ns: 0,
             })
         };
 
@@ -23716,6 +23732,7 @@ mod tests {
                     skip_cookie_check,
                     fsync: false,
                     skip_replica_check: false,
+                    appended_by_ns: 0,
                 }))
                 .await
                 .unwrap()

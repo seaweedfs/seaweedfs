@@ -685,6 +685,35 @@ func TestDurableDeleteSyncsAfterUnsyncedDelete(t *testing.T) {
 	require.Equal(t, 1, counting.syncCount, "an earlier unsynced delete must still be flushed before a durable ack")
 }
 
+func TestDeleteAppendedByKeepsALaterWrite(t *testing.T) {
+	v, counting := newCountingVolume(t)
+	appendedAt := func() uint64 {
+		v.dataFileAccessLock.RLock()
+		defer v.dataFileAccessLock.RUnlock()
+		return v.lastAppendAtNs
+	}
+
+	_, _, _, err := v.writeNeedle2(fixedNeedle(1, "payload"), true, false, false)
+	require.NoError(t, err)
+	compared := appendedAt()
+	_, _, _, err = v.writeNeedle2(fixedNeedle(1, "rewritten"), true, false, false)
+	require.NoError(t, err)
+	rewritten := appendedAt()
+
+	for _, fsync := range []bool{false, true} {
+		size, err := v.syncDeleteAppendedBy(fixedNeedle(1, ""), compared, fsync)
+		require.NoError(t, err)
+		require.Zero(t, size)
+		nv, found := v.nm.Get(types.Uint64ToNeedleId(1))
+		require.True(t, found && !nv.Size.IsDeleted(), "a write after the comparison must stay")
+	}
+	require.Equal(t, 1, counting.syncCount, "with fsync, earlier deletes are synced though the needle is kept")
+
+	size, err := v.syncDeleteAppendedBy(fixedNeedle(1, ""), rewritten, false)
+	require.NoError(t, err)
+	require.NotZero(t, size)
+}
+
 func TestAsyncRequestAppendRefusesAfterChannelClosed(t *testing.T) {
 	v, _ := newCountingVolume(t)
 

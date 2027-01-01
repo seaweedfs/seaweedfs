@@ -1097,12 +1097,21 @@ func (s *Store) WriteNeedle(v *Volume, n *needle.Needle, checkCookie bool, fsync
 }
 
 func (s *Store) DeleteVolumeNeedle(i needle.VolumeId, n *needle.Needle, fsync bool) (Size, error) {
+	return s.DeleteVolumeNeedleAppendedBy(i, n, 0, fsync)
+}
+
+// DeleteVolumeNeedleAppendedBy keeps a needle appended after appendedByNs,
+// unless that is zero.
+func (s *Store) DeleteVolumeNeedleAppendedBy(i needle.VolumeId, n *needle.Needle, appendedByNs uint64, fsync bool) (Size, error) {
 	if v := s.findVolume(i); v != nil {
 		v.noWriteLock.RLock()
 		noWriteOrDelete := v.noWriteOrDelete
 		v.noWriteLock.RUnlock()
 		if noWriteOrDelete {
 			return 0, fmt.Errorf("volume %d is read only", i)
+		}
+		if appendedByNs > 0 {
+			return v.syncDeleteAppendedBy(n, appendedByNs, fsync)
 		}
 		return v.deleteNeedle2(n, fsync)
 	}

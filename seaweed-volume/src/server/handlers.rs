@@ -922,6 +922,7 @@ async fn batch_delete_file_ids(
                 skip_cookie_check: true,
                 fsync: false,
                 skip_replica_check: false,
+                appended_by_ns: 0,
             })
             .await
             .map_err(|e| format!("batch delete {}: {}", grpc_addr, e))?
@@ -5511,14 +5512,16 @@ pub(crate) async fn read_for_delete(
     found
 }
 
-/// Appends the tombstone of a needle.
+/// Appends the tombstone of a needle, unless it was appended after a nonzero
+/// `appended_by_ns`.
 pub(crate) async fn delete_needle(
     vol: Arc<crate::storage::volume::Volume>,
     mut n: Needle,
+    appended_by_ns: u64,
     fsync: bool,
 ) -> Result<Size, crate::storage::volume::VolumeError> {
     let disk = vol.disk();
-    let delete = move || vol.delete_needle(&mut n, fsync);
+    let delete = move || vol.delete_needle_appended_by(&mut n, appended_by_ns, fsync);
     if fsync {
         disk_io::run(disk, delete).await?
     } else {
@@ -5939,7 +5942,7 @@ async fn delete_needle_and_replicas(
             Ok(vol) if vol.is_no_write_or_delete() => {
                 Err(crate::storage::volume::VolumeError::ReadOnly(vid))
             }
-            Ok(vol) => delete_needle(vol, n, fsync).await,
+            Ok(vol) => delete_needle(vol, n, 0, fsync).await,
         }
     };
 
