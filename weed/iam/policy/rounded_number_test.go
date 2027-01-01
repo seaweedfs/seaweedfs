@@ -12,6 +12,7 @@ func TestUnquotedNumberStandsForAClaimOnly(t *testing.T) {
 		"jwt:account": true, "oidc:account": true, "aws:PrincipalTag/account": true,
 		"localhost:8080:account": true, "sts:RoleSessionName": false, "s3tables:namespace": false,
 		"sub": false, "oidc:sub": false, "jwt:sub": false, "localhost:8080:sub": false,
+		"jwt:custom:sub": true, "oidc:custom:sub": true, "localhost:8080:custom:sub": true,
 		"s3:prefix": false, "S3:Prefix": false, "aws:username": false,
 	} {
 		conditions := map[string]map[string]interface{}{"StringEquals": {key: float64(9007199254740992)}}
