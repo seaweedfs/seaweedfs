@@ -64,6 +64,11 @@ func (c *bucketCopy) stamp() int64 {
 	return c.stampNs
 }
 
+// atHand reports whether the copy tells what the bucket is like.
+func (c *bucketCopy) atHand() bool {
+	return c != nil && (c.entry != nil || c.deleted)
+}
+
 func (c *bucketCopy) hasPolicy() bool {
 	return c != nil && c.entry != nil && len(c.entry.Extended[BUCKET_POLICY_METADATA_KEY]) > 0
 }
@@ -343,20 +348,19 @@ func (s3a *S3ApiServer) rereadBucket(bucket string, replacedNs int64) {
 }
 
 // removeBucketCopy is for a bucket that was deleted from here. event is the
-// filer's, if it sent one: it tells which version was deleted.
+// filer's and tells which version was deleted. Without it the bucket is read: it
+// may have been gone already, and made again since.
 func (s3a *S3ApiServer) removeBucketCopy(bucket string, event *filer_pb.SubscribeMetadataResponse) {
 	deleted := event.GetEventNotification().GetOldEntry()
-	known := deleted.GetName() == bucket && event.GetDirectory() == s3a.option.BucketsPath && deleted.CommitTsNs > 0
-	defer s3a.bucketCopies.lock(bucket)()
-	c := s3a.bucketCopies.get(bucket)
-	stampNs := c.stamp()
-	if known {
-		if stampNs > deleted.CommitTsNs {
-			return // it was made again
-		}
-		stampNs = deleted.CommitTsNs
+	if deleted.GetName() != bucket || event.GetDirectory() != s3a.option.BucketsPath || deleted.GetCommitTsNs() == 0 {
+		s3a.rereadBucket(bucket, 0)
+		return
 	}
-	s3a.installBucketCopy(bucket, &bucketCopy{stampNs: stampNs, deleted: true, change: s3a.bucketCopies.changes.Add(1), confirmed: time.Now()})
+	defer s3a.bucketCopies.lock(bucket)()
+	if s3a.bucketCopies.get(bucket).stamp() > deleted.CommitTsNs {
+		return // it was made again
+	}
+	s3a.installBucketCopy(bucket, &bucketCopy{stampNs: deleted.CommitTsNs, deleted: true, change: s3a.bucketCopies.changes.Add(1), confirmed: time.Now()})
 }
 
 type bucketEventOutcome int

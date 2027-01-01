@@ -282,6 +282,29 @@ func TestNewBucketMissingOnOneFiler(t *testing.T) {
 	requireNewerVersion(t, s3a, mirror)
 }
 
+// The filer sends no event for the delete of a bucket that is gone already. The
+// bucket can have been made again by then.
+func TestBucketDeletedWithoutEvent(t *testing.T) {
+	f := &versionsFiler{}
+	s3a, mirror := newBucketCopiesTestServer(t, f)
+	former := f.store("/buckets", olderVersion)
+	loadBothCaches(t, s3a)
+	for range 2 {
+		_, err := f.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: "/buckets", Name: "a"})
+		require.NoError(t, err)
+	}
+	s3a.removeBucketCopy("a", nil)
+	_, code := s3a.getBucketConfig("a")
+	require.Equal(t, s3err.ErrNoSuchBucket, code)
+	require.False(t, s3a.policyEngine.HasPolicyForBucket("a"))
+
+	deliverBucketEvent(t, s3a, &filer_pb.SubscribeMetadataResponse{EventNotification: &filer_pb.EventNotification{OldEntry: former.EventNotification.NewEntry}})
+	deliverBucketEvent(t, s3a, f.store("/buckets", newerVersion))
+	loadBothCaches(t, s3a)
+	s3a.removeBucketCopy("a", nil)
+	requireNewerVersion(t, s3a, mirror)
+}
+
 func TestDeletedBucketMadeAgain(t *testing.T) {
 	f := &versionsFiler{}
 	s3a, mirror := newBucketCopiesTestServer(t, f)
@@ -488,7 +511,26 @@ func TestBucketPolicyMirrorEndsWithNewestVersion(t *testing.T) {
 	older := s3a.bucketCopies.get("a")
 	deliverBucketEvent(t, s3a, f.store("/buckets", newerVersion))
 
-	require.NoError(t, s3a.writeBucketPolicyMirror("a", older))
-	s3a.settleBucketPolicyMirror("a", older)
-	requireNewerVersion(t, s3a, mirror)
+	for name, change := range map[string]func(){
+		"at hand":     func() {},
+		"not at hand": func() { s3a.rereadBucket("a", 0) },
+		"dropped":     func() { s3a.bucketCopies.newest.Remove("a") },
+		"deleted": func() {
+			_, err := f.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: "/buckets", Name: "a"})
+			require.NoError(t, err)
+			s3a.bucketCopies.newest.Remove("a")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f.store("/buckets", newerVersion)
+			s3a.rereadBucket("a", 0)
+			loadBothCaches(t, s3a)
+			require.NoError(t, s3a.writeBucketPolicyMirror("a", older))
+			change()
+			s3a.settleBucketPolicyMirror("a", older)
+			wrote, err := mirror.EnsureBucketPolicy(context.Background(), "a", []byte(copiesTestPolicy))
+			require.NoError(t, err)
+			require.True(t, wrote, "the older policy is in the IAM mirror")
+		})
+	}
 }

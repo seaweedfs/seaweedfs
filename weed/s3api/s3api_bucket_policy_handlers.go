@@ -278,12 +278,22 @@ func (s3a *S3ApiServer) ensureBucketPolicyInIAM(bucket string, c *bucketCopy) {
 
 // settleBucketPolicyMirror follows each write of the mirror, which was made for
 // mirrored. Another goroutine may have mirrored a newer version before that
-// write landed; the newest one is then written again.
+// write landed; the newest one is then written again, and read first if it is not
+// at hand.
 func (s3a *S3ApiServer) settleBucketPolicyMirror(bucket string, mirrored *bucketCopy) {
 	if s3a.bucketPolicyIAMManager() == nil {
 		return
 	}
-	for c := s3a.bucketCopies.get(bucket); c != nil && c != mirrored && (c.entry != nil || c.deleted); c = s3a.bucketCopies.get(bucket) {
+	for c := s3a.bucketCopies.get(bucket); c != mirrored; c = s3a.bucketCopies.get(bucket) {
+		if !c.atHand() {
+			if err := s3a.loadBucket(bucket, nil); err != nil {
+				glog.Warningf("read bucket %s to mirror its policy to IAM: %v", bucket, err)
+				return
+			}
+			if c = s3a.bucketCopies.get(bucket); c != nil && !c.atHand() {
+				continue // it was changed again
+			}
+		}
 		if err := s3a.writeBucketPolicyMirror(bucket, c); err != nil {
 			glog.Warningf("mirror bucket policy for %s to IAM: %v", bucket, err)
 		}
@@ -294,13 +304,13 @@ func (s3a *S3ApiServer) settleBucketPolicyMirror(bucket string, mirrored *bucket
 // mirrorNewestBucketPolicy mirrors the policy after an event that could not be
 // taken as the newest version.
 func (s3a *S3ApiServer) mirrorNewestBucketPolicy(bucket string) {
-	if c := s3a.bucketCopies.get(bucket); c == nil || c.entry == nil && !c.deleted {
+	if !s3a.bucketCopies.get(bucket).atHand() {
 		if err := s3a.loadBucket(bucket, nil); err != nil {
 			glog.Warningf("read bucket %s after its policy changed: %v", bucket, err)
 			return
 		}
 	}
-	s3a.settleBucketPolicyMirror(bucket, nil)
+	s3a.settleBucketPolicyMirror(bucket, &bucketCopy{})
 }
 
 func (s3a *S3ApiServer) writeBucketPolicyMirror(bucket string, c *bucketCopy) error {
