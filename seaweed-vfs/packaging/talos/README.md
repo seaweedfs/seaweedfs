@@ -48,15 +48,15 @@ target (e.g. `v1.10.0`) here:
 — that string is `PKGS` below.
 
 **2. Build + push `seaweedvfs-pkg`** from a `siderolabs/pkgs` fork. Add the source
-version/checksums to that repo's `Pkgfile` `vars:` (mirroring `DRBD_DRIVER_VERSION`):
+ref/checksums to that repo's `Pkgfile` `vars:` (mirroring `DRBD_DRIVER_VERSION`):
 
 ```yaml
-  seaweedvfs_version: "0.1.2"
-  seaweedvfs_sha256: "<sha256 of the v0.1.2 source tarball>"
-  seaweedvfs_sha512: "<sha512 of the v0.1.2 source tarball>"
+  seaweedvfs_ref: "<commit or release tag of seaweedfs/seaweedfs>"
+  seaweedvfs_sha256: "<sha256 of the source tarball of that ref>"
+  seaweedvfs_sha512: "<sha512 of the source tarball of that ref>"
 ```
 
-Then (tarball comes from a matching `seaweedfs/seaweedvfs-kmod` release tag):
+Then:
 
 ```bash
 make seaweedvfs PKGS=<pkgs-tag> PUSH=true REGISTRY=ghcr.io USERNAME=seaweedfs
