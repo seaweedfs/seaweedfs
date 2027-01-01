@@ -113,7 +113,7 @@ func followMountedDir(option *RemoteSyncOptions, filerSource *source.FilerSource
 	if err != nil {
 		return err
 	}
-	processor := NewMetadataProcessor(eachEntryFunc, 128, lastOffsetTs.UnixNano())
+	processor := newWriteBackProcessor(eachEntryFunc, lastOffsetTs.UnixNano())
 
 	// Only the stream goroutine reads or writes mountEnded.
 	var mountEnded bool

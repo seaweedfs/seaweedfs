@@ -207,3 +207,50 @@ func TestLockedNullVersionKeepsItsRemoteObject(t *testing.T) {
 		}
 	}
 }
+
+// All versions of a key are written to one remote object, so the write-back
+// admits their events one at a time, in the order of the log.
+func TestWriteBackOrdersTheVersionsOfAKey(t *testing.T) {
+	const bucket = "/buckets/b"
+	file := func(name string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{}}
+	}
+	create := func(dir, name string) *filer_pb.SubscribeMetadataResponse {
+		return &filer_pb.SubscribeMetadataResponse{Directory: dir, TsNs: 2, EventNotification: &filer_pb.EventNotification{
+			NewEntry: file(name), NewParentPath: dir}}
+	}
+	nullUpdated := &filer_pb.SubscribeMetadataResponse{Directory: bucket, TsNs: 1, EventNotification: &filer_pb.EventNotification{
+		OldEntry: file("k"), NewEntry: file("k"), NewParentPath: bucket}}
+	nullDeleted := &filer_pb.SubscribeMetadataResponse{Directory: bucket, TsNs: 1, EventNotification: &filer_pb.EventNotification{OldEntry: file("k")}}
+
+	for _, tc := range []struct {
+		name   string
+		active *filer_pb.SubscribeMetadataResponse
+		next   *filer_pb.SubscribeMetadataResponse
+		waits  bool
+	}{
+		{"null version updated, then a new version", nullUpdated, create(bucket+"/k.versions", "v_2"), true},
+		{"null version deleted, then a new version", nullDeleted, create(bucket+"/k.versions", "v_2"), true},
+		{"new version, then the null version updated", create(bucket+"/k.versions", "v_1"), nullUpdated, true},
+		{"two new versions", create(bucket+"/k.versions", "v_1"), create(bucket+"/k.versions", "v_2"), true},
+		{"a version of another key", nullUpdated, create(bucket+"/other.versions", "v_2"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			finish := make(chan struct{})
+			processor := newWriteBackProcessor(func(*filer_pb.SubscribeMetadataResponse) error {
+				<-finish
+				return nil
+			}, 0)
+			conflicts := func() bool {
+				processor.activeJobsLock.Lock()
+				defer processor.activeJobsLock.Unlock()
+				return processor.conflictsWith(tc.next)
+			}
+			processor.AddSyncJob(tc.active)
+			require.Equal(t, tc.waits, conflicts())
+			close(finish)
+			processor.Drain()
+			require.False(t, conflicts())
+		})
+	}
+}
