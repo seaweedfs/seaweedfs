@@ -152,6 +152,7 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 	// from the source's end never makes.
 	nowUnixNano := int64(0)
 	totalCopied := int64(0)
+	size := int64(0) // of the destination, as far as the quota has it
 	buff := wfs.copyBufferPool.Get().([]byte)
 	defer wfs.copyBufferPool.Put(buff)
 copying:
@@ -200,6 +201,14 @@ copying:
 			break
 		}
 
+		// As before each write.
+		if wfs.IsOverQuotaWithUncommitted() {
+			if totalCopied > 0 {
+				break
+			}
+			return 0, fuse.Status(syscall.ENOSPC)
+		}
+
 		if nowUnixNano == 0 {
 			if err := fhOut.cacheRemoteOnlyEntry(cancel); err != nil {
 				glog.Errorf("copy into %s: %v", fhOut.FullPath(), err)
@@ -215,6 +224,7 @@ copying:
 				glog.Errorf("%v", err)
 				return 0, writeErrorToFuseStatus(err)
 			}
+			size = int64(fhOut.entry.Attributes.FileSize)
 		}
 
 		offsetOut := int64(in.OffOut) + totalCopied
@@ -236,6 +246,10 @@ copying:
 		if buffered > 0 {
 			fhOut.pageWrites.Add(1)
 			totalCopied += buffered
+			if end := offsetOut + buffered; end > size {
+				wfs.AddUncommittedBytes(end - size)
+				size = end
+			}
 			fhOut.dirtyContent = true
 			fhOut.changedHere()
 			// Copied bytes land where they were copied, not at the stored
@@ -302,6 +316,10 @@ func (wfs *WFS) tryServerSideWholeFileCopy(cancel <-chan struct{}, in *fuse.Copy
 	if !ok {
 		return 0, false, fuse.OK
 	}
+	if wfs.isOverQuotaAfter(uint64(copyRequest.sourceSize)) {
+		glog.V(4).Infof("server-side copy: skipped (over quota with it)")
+		return 0, false, fuse.OK
+	}
 
 	glog.V(1).Infof("CopyFileRange server-side copy %s => %s (%d bytes)", copyRequest.srcPath, copyRequest.dstPath, copyRequest.sourceSize)
 
@@ -319,6 +337,7 @@ func (wfs *WFS) tryServerSideWholeFileCopy(cancel <-chan struct{}, in *fuse.Copy
 			status := wfs.emptyCopy(fhOut, copyRequest.dstPath)
 			return 0, status != fuse.OK, status
 		}
+		wfs.AddUncommittedBytes(copyRequest.sourceSize)
 		return uint32(copyRequest.sourceSize), true, fuse.OK
 	case serverSideWholeFileCopyAmbiguous:
 		glog.Warningf("CopyFileRange server-side copy %s => %s outcome ambiguous: %v", copyRequest.srcPath, copyRequest.dstPath, err)
