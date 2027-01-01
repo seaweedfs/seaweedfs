@@ -104,6 +104,9 @@ type unresolvedObjects struct {
 
 func (u *unresolvedObjects) Delete(ctx context.Context, action *engine.CompiledAction, entry *bootstrap.Entry) error {
 	err := u.Dispatcher.Delete(ctx, action, entry)
+	if u.walk.timeouts.passes(err) {
+		err = fmt.Errorf("%w: %w", bootstrap.ErrUnresolved, err)
+	}
 	if errors.Is(err, bootstrap.ErrUnresolved) {
 		if u.count++; u.count == 1 {
 			u.first = err

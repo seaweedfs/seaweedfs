@@ -182,7 +182,7 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 
 	// a version 1 record has no flag to tell that its data is compressed
 	if v := vs.store.GetVolume(volumeId); v != nil && v.Version() == needle.Version1 && reqNeedle.IsCompressed() {
-		if ne = reqNeedle.Decompress(vs.FixJpgOrientation, vs.fileSizeLimitBytes); ne != nil {
+		if ne = reqNeedle.Decompress(r.Context(), vs.FixJpgOrientation, vs.fileSizeLimitBytes); ne != nil {
 			stats.VolumeServerFileWriteFailures.Inc()
 			writeJsonError(w, r, http.StatusBadRequest, ne)
 			return

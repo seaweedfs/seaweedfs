@@ -16,20 +16,24 @@ const maxSubstitutedBytes = 1 << 20
 func VariablesTooLong(values []string, expand func(string) string) bool {
 	total := 0
 	for _, value := range values {
+		if !strings.Contains(value, "${") && !strings.Contains(value, "%") {
+			continue
+		}
+		forms := []string{value}
+		if strings.ContainsAny(value, "%+") {
+			// a copy source is compared decoded too, which can complete the name of a variable
+			decoded := encodedCharacters.Replace(value)
+			forms = append(forms, decodeEscapes(decoded), decodeEscapes(strings.ReplaceAll(decoded, "+", " ")))
+		}
 		longest := 0
-		// a copy source is compared decoded too, which can complete the name of a variable
-		decoded := encodedCharacters.Replace(value)
-		for _, form := range []string{value, decodeEscapes(decoded), decodeEscapes(strings.ReplaceAll(decoded, "+", " "))} {
+		for _, form := range forms {
 			size := 0
-			for _, variable := range PolicyVariableRegex.FindAllString(form, -1) {
+			for _, variable := range policyVariables(form) {
 				if size += len(expand(variable)); total+size > maxSubstitutedBytes {
 					return true
 				}
 			}
 			longest = max(longest, size)
-			if !strings.ContainsAny(value, "%+") {
-				break
-			}
 		}
 		total += longest
 	}

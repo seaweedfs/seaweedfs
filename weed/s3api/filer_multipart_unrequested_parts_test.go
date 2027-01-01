@@ -833,6 +833,7 @@ func newRealOwnerCompleteTestServer(t *testing.T, versioning string) (*S3ApiServ
 	})
 
 	s3a := newFailoverTestServer(t, filerAddr)
+	s3a.option.BucketsPath = "/buckets"
 	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
 	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
 	routeToOwner(s3a)

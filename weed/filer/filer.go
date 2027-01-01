@@ -61,7 +61,25 @@ type DialOptions struct {
 
 // No bucket maps to this collection: bucket names cannot contain "_", and a
 // filer group's buckets map to "<group>_<bucket>", with a "_" after the group.
-const defaultMetaLogCollection = "_meta"
+const DefaultMetaLogCollection = "_meta"
+
+// groupCollection gives each filer group its own collection for the metadata
+// logs, named the way those of its buckets are.
+func groupCollection(filerGroup, collection string) string {
+	if filerGroup == "" || collection == "" {
+		return collection
+	}
+	return filerGroup + "_" + collection
+}
+
+// MetaLogCollectionGroup returns the filer group whose metadata logs are kept in
+// a collection by default, and whether it is such a collection.
+func MetaLogCollectionGroup(collection string) (filerGroup string, ok bool) {
+	if collection == DefaultMetaLogCollection {
+		return "", true
+	}
+	return strings.CutSuffix(collection, "_"+DefaultMetaLogCollection)
+}
 
 type Filer struct {
 	UniqueFilerId       int32
@@ -225,10 +243,10 @@ func NewFiler(masters pb.ServerDiscovery, dialOptions *DialOptions, filerHost pb
 	f.metaLogReplication = replication
 
 	v := util.GetViper()
-	v.SetDefault("filer.options.metaLog.collection", defaultMetaLogCollection)
+	v.SetDefault("filer.options.metaLog.collection", DefaultMetaLogCollection)
 	v.SetDefault("filer.options.metaLog.replication", "")
 	v.SetDefault("filer.options.metaLog.volumeGrowthCount", 2)
-	f.metaLogTargetCollection = v.GetString("filer.options.metaLog.collection")
+	f.metaLogTargetCollection = groupCollection(filerGroup, v.GetString("filer.options.metaLog.collection"))
 	f.metaLogTargetReplication = v.GetString("filer.options.metaLog.replication")
 	f.metaLogVolumeGrowthCount = v.GetUint32("filer.options.metaLog.volumeGrowthCount")
 	if f.metaLogTargetCollection != "" {
@@ -558,12 +576,13 @@ const storeSignatureSettleTime = time.Second
 // use one id. Those that find none each write their own, and only the last one
 // stays. A filer that went on with another would take its peers for filers with
 // a store of their own, and replay their changes into the store it shares with
-// them. A store with entries got its id before them, and is not waited for.
-func (f *Filer) settleFilerStoreSignature(store FilerStore, isFresh bool) {
+// them. A store with entries got its id before them, and is not waited for, unless
+// this filer just set the id or the group of it.
+func (f *Filer) settleFilerStoreSignature(store FilerStore, justSet bool) {
 	if slices.Contains(localStores, store.GetName()) {
 		return
 	}
-	if !isFresh {
+	if !justSet {
 		inUse := false
 		_, err := f.Store.ListDirectoryEntries(context.Background(), "/", "", false, 1, func(*Entry) (bool, error) {
 			inUse = true

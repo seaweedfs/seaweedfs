@@ -545,7 +545,7 @@ func (s3a *S3ApiServer) renameObjectEntry(ctx context.Context, bucket, srcObject
 		}
 		// the destination's storage rule refused it, as it would a PUT there
 		switch message := status.Convert(err).Message(); {
-		case strings.HasSuffix(message, ": "+filer_pb.ErrReadOnly.Error()):
+		case keptByPathRule(err), strings.HasSuffix(message, ": "+filer_pb.ErrReadOnly.Error()):
 			return s3err.ErrAccessDenied
 		case strings.HasSuffix(message, ": "+filer_pb.ErrEntryNameTooLong.Error()):
 			return s3err.ErrKeyTooLongError
@@ -582,7 +582,7 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(ctx context.Context, bucket, 
 	chunks, err := s3a.copyChunks(context.Background(), srcEntry, string(dstPath))
 	if err != nil {
 		glog.Errorf("RenameObject %s: copy chunks of %s: %v", bucket, srcObject, err)
-		return s3err.ErrInternalError
+		return s3a.mapCopyErrorToS3Error(err)
 	}
 	keepChunkPrecedence(chunks, srcEntry.GetChunks())
 	entryChunks := s3a.manifestizeChunks(string(dstPath), bucket, 0, chunks)

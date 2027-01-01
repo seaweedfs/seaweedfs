@@ -3,11 +3,13 @@ package dailyrun
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/bootstrap"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
@@ -266,3 +268,38 @@ func TestRunShard_WalkerErrorPropagates(t *testing.T) {
 // can't be reached otherwise. Exercising it end-to-end requires the
 // full filer + lister + client harness; covered by the integration
 // tests once Phase 4b is wired into the handler.
+
+// failingLookups cannot look up the versions of "a".
+type failingLookups struct{ stubSiblingLister }
+
+func (failingLookups) LookupVersion(_ context.Context, _, objectKey, versionID string) (*filer_pb.Entry, error) {
+	if objectKey == "a" {
+		return nil, errors.New("filer is gone")
+	}
+	return fileWithExt("v_"+versionID, time.Now().Add(-72*time.Hour), 1, nil), nil
+}
+
+// The version that the event displaced is looked for again in the next pass,
+// and does not hold up the other objects.
+func TestDrainShardEvents_FailedLookupHoldsTheCursor(t *testing.T) {
+	now := time.Now().UTC()
+	snap := snapshotForBucketRules(t, "b1", true,
+		&s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, NoncurrentVersionExpirationDays: 1})
+	ts := now.Add(-48 * time.Hour)
+	events := make(chan *reader.Event, 2)
+	for i, key := range []string{"a", "b"} {
+		name := key + s3_constants.VersionsFolder
+		newEntry := versionsDir(name, "v2")
+		newEntry.Extended[s3_constants.ExtLatestVersionMtimeKey] = []byte(strconv.FormatInt(ts.Unix(), 10))
+		events <- &reader.Event{TsNs: ts.UnixNano() + int64(i), Bucket: "b1", Key: name, OldEntry: versionsDir(name, "v1"), NewEntry: newEntry}
+	}
+	close(events)
+
+	start := ts.Add(-time.Hour).UnixNano()
+	client := &recordingClient{}
+	cursor, halted, err := drainShardEvents(context.Background(), Config{Lister: failingLookups{}, Client: client}, now, 0, snap, start, events)
+	assert.ErrorContains(t, err, "filer is gone")
+	assert.True(t, halted)
+	assert.Equal(t, start, cursor)
+	assert.Equal(t, []string{"b"}, client.seenObjects())
+}

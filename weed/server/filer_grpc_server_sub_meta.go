@@ -116,10 +116,12 @@ type pipelinedSender struct {
 	sendCh   chan *filer_pb.SubscribeMetadataResponse
 	errCh    chan error
 	done     chan struct{}
-	canBatch bool   // true only if client set ClientSupportsBatching
-	scope    string // local or aggregated, for the delivery-lag metric
+	canBatch bool                // true only if client set ClientSupportsBatching
+	lag      prometheus.Observer // the delivery-lag metric of the scope
 }
 
+// newPipelinedSender starts a sender. scope is local or aggregated, for the
+// delivery-lag metric.
 func newPipelinedSender(ctx context.Context, stream metadataStreamSender, bufSize int, clientSupportsBatching bool, scope string) *pipelinedSender {
 	s := &pipelinedSender{
 		ctx:      ctx,
@@ -127,7 +129,7 @@ func newPipelinedSender(ctx context.Context, stream metadataStreamSender, bufSiz
 		errCh:    make(chan error, 1),
 		done:     make(chan struct{}),
 		canBatch: clientSupportsBatching,
-		scope:    scope,
+		lag:      stats.FilerSubscribeDeliveryLagSeconds.WithLabelValues(scope),
 	}
 	go s.sendLoop(stream)
 	return s
@@ -139,7 +141,7 @@ func newPipelinedSender(ctx context.Context, stream metadataStreamSender, bufSiz
 // carry no mutation. MutationTsNs is the original stamp (TsNs is the stream
 // position, which the buffer can move forward past a late event); payloads older
 // than the MutationTsNs field still carry the stamp in TsNs.
-func observeSubscribeDeliveryLag(scope string, msg *filer_pb.SubscribeMetadataResponse) {
+func observeSubscribeDeliveryLag(lag prometheus.Observer, msg *filer_pb.SubscribeMetadataResponse) {
 	if msg == nil || msg.EventNotification == nil || len(msg.LogFileRefs) > 0 || filer_pb.IsEmpty(msg) {
 		// Skip control messages, log-file-ref envelopes, and the empty progress
 		// markers sent after MaxUnsyncedEvents filtered entries: none is a real
@@ -154,7 +156,7 @@ func observeSubscribeDeliveryLag(scope string, msg *filer_pb.SubscribeMetadataRe
 	if stampNs <= 0 {
 		return
 	}
-	stats.FilerSubscribeDeliveryLagSeconds.WithLabelValues(scope).Observe(float64(time.Now().UnixNano()-stampNs) / 1e9)
+	lag.Observe(float64(time.Now().UnixNano()-stampNs) / 1e9)
 }
 
 func (s *pipelinedSender) sendLoop(stream metadataStreamSender) {
@@ -176,9 +178,9 @@ func (s *pipelinedSender) sendLoop(stream metadataStreamSender) {
 		// over the stream: Send() above is the real gRPC send (this loop runs
 		// off the queue), and a batched envelope carries its extra events in
 		// Events, so each one is sampled here too.
-		observeSubscribeDeliveryLag(s.scope, msg)
+		observeSubscribeDeliveryLag(s.lag, msg)
 		for _, ev := range msg.Events {
-			observeSubscribeDeliveryLag(s.scope, ev)
+			observeSubscribeDeliveryLag(s.lag, ev)
 		}
 		return true
 	}
@@ -1533,19 +1535,15 @@ func subscriptionWakeFilter(req *filer_pb.SubscribeMetadataRequest) func(key []b
 }
 
 func eachLogEntryFn(ctx context.Context, req *filer_pb.SubscribeMetadataRequest, sender metadataStreamSender, eachEventNotificationFn func(dirPath string, eventNotification *filer_pb.EventNotification, tsNs int64, mutationTsNs int64) error, filtered *int64) log_buffer.EachLogEntryFuncType {
-	// A shallow scan of the path fields skips unmarshaling chunk-heavy events
-	// this subscriber would filter out anyway; scan surprises fall back to the
-	// full decode. Only a delivery resets the shared unsynced-events counter.
-	prefilter := req.PathPrefix != "" || len(req.PathPrefixes) > 0 || len(req.Directories) > 0
+	// The directories rule out most events that this subscriber filters out. Only a
+	// delivery resets the shared unsynced-events counter.
 	mayMatch := subscriptionWakeFilter(req)
 	skip := func(data []byte) bool {
-		if mayMatch != nil {
-			if dir, target, ok := filer_pb.ScanMetadataEventDirectories(data); ok && !mayMatch(dir) && (len(target) == 0 || !mayMatch(target)) {
-				return true
-			}
+		if mayMatch == nil {
+			return false
 		}
-		skeleton, ok := filer_pb.ScanMetadataEventSkeleton(data)
-		return ok && !filer_pb.MetadataEventMatchesSubscription(skeleton, req.PathPrefix, req.PathPrefixes, req.Directories)
+		dir, target, ok := filer_pb.ScanMetadataEventDirectories(data)
+		return ok && !mayMatch(dir) && (len(target) == 0 || !mayMatch(target))
 	}
 	return func(logEntry *filer_pb.LogEntry) (bool, error) {
 		// A cancelled context ends the pass here: neither loop checks it
@@ -1553,28 +1551,31 @@ func eachLogEntryFn(ctx context.Context, req *filer_pb.SubscribeMetadataRequest,
 		if ctx.Err() != nil {
 			return true, nil
 		}
-		if prefilter {
-			if skip(logEntry.Data) {
-				*filtered++
-				if *filtered > MaxUnsyncedEvents {
-					if err := sender.Send(&filer_pb.SubscribeMetadataResponse{
-						EventNotification: &filer_pb.EventNotification{},
-						TsNs:              logEntry.TsNs,
-					}); err != nil {
-						return false, err
-					}
-					*filtered = 0
+		if skip(logEntry.Data) {
+			*filtered++
+			if *filtered > MaxUnsyncedEvents {
+				if err := sender.Send(&filer_pb.SubscribeMetadataResponse{
+					EventNotification: &filer_pb.EventNotification{},
+					TsNs:              logEntry.TsNs,
+				}); err != nil {
+					return false, err
 				}
-				return false, nil
+				*filtered = 0
 			}
+			return false, nil
 		}
-		event := &filer_pb.SubscribeMetadataResponse{}
-		// proto.Unmarshal (not UnmarshalVT) validates UTF-8 in string fields, so
-		// malformed metadata is rejected here instead of reaching path filtering
-		// and subscribers.
-		if err := proto.Unmarshal(logEntry.Data, event); err != nil {
-			glog.Errorf("unexpected unmarshal filer_pb.SubscribeMetadataResponse: %v", err)
-			return false, fmt.Errorf("unexpected unmarshal filer_pb.SubscribeMetadataResponse: %w", err)
+		// The entries are passed on as the log has them. To decode and encode their
+		// chunk lists again for every subscriber would be most of the work here.
+		event, ok := filer_pb.ScanMetadataEventSkeleton(logEntry.Data)
+		if !ok {
+			event = &filer_pb.SubscribeMetadataResponse{}
+			// proto.Unmarshal (not UnmarshalVT) validates UTF-8 in string fields, so
+			// malformed metadata is rejected here instead of reaching path filtering
+			// and subscribers.
+			if err := proto.Unmarshal(logEntry.Data, event); err != nil {
+				glog.Errorf("unexpected unmarshal filer_pb.SubscribeMetadataResponse: %v", err)
+				return false, fmt.Errorf("unexpected unmarshal filer_pb.SubscribeMetadataResponse: %w", err)
+			}
 		}
 
 		// Deliver the stream position (logEntry.TsNs), not the payload stamp:
@@ -1872,6 +1873,9 @@ func deltaLogFileRefs(refs []*filer_pb.LogFileChunkRef, sent map[string]sentRefS
 }
 
 func (fs *FilerServer) eachEventNotificationFn(req *filer_pb.SubscribeMetadataRequest, sender metadataStreamSender, clientName string, filtered *int64) func(dirPath string, eventNotification *filer_pb.EventNotification, tsNs int64, mutationTsNs int64) error {
+	// Looked up once: every subscriber does this for every event. A subscriber that
+	// was sent nothing yet has no such metric.
+	var lastSendTs prometheus.Gauge
 	return func(dirPath string, eventNotification *filer_pb.EventNotification, tsNs int64, mutationTsNs int64) error {
 		defer func() {
 			if *filtered > MaxUnsyncedEvents {
@@ -1925,7 +1929,13 @@ func (fs *FilerServer) eachEventNotificationFn(req *filer_pb.SubscribeMetadataRe
 		}
 
 		// collect timestamps for path
-		stats.FilerServerLastSendTsOfSubscribeGauge.WithLabelValues(fs.option.Host.String(), req.ClientName, req.PathPrefix).Set(float64(tsNs))
+		if lastSendTs == nil {
+			lastSendTs = stats.FilerServerLastSendTsOfSubscribeGauge.WithLabelValues(fs.option.Host.String(), req.ClientName, req.PathPrefix)
+		}
+		lastSendTs.Set(float64(tsNs))
+
+		// The entries can still be in the log buffer, and the sender has a queue.
+		filer_pb.CopyMetadataEventEntries(message)
 
 		// println("sending", dirPath, entryName)
 		if err := sender.Send(message); err != nil {

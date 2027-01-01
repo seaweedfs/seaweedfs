@@ -6,7 +6,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 )
 
@@ -47,29 +49,19 @@ func (c *commandS3GroupRemoveUser) Do(args []string, commandEnv *CommandEnv, wri
 	}
 
 	return commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
-		resp, err := client.GetConfiguration(ctx, &iam_pb.GetConfigurationRequest{})
+		err := credential.ChangeGroupOfFiler(ctx, client, *group, func(stored *iam_pb.Group) (*iam_pb.Group, error) {
+			if stored == nil {
+				return nil, fmt.Errorf("group %s not found", *group)
+			}
+			if !slices.Contains(stored.Members, *user) {
+				return nil, fmt.Errorf("user %s is not a member of group %s", *user, *group)
+			}
+			stored.Members = slices.DeleteFunc(stored.Members, func(m string) bool { return m == *user })
+			return stored, nil
+		})
 		if err != nil {
 			return err
 		}
-		cfg := resp.GetConfiguration()
-		if cfg == nil {
-			return fmt.Errorf("no IAM configuration found")
-		}
-
-		for _, g := range cfg.Groups {
-			if g.Name == *group {
-				for i, m := range g.Members {
-					if m == *user {
-						g.Members = append(g.Members[:i], g.Members[i+1:]...)
-						if _, err := client.PutConfiguration(ctx, &iam_pb.PutConfigurationRequest{Configuration: cfg}); err != nil {
-							return err
-						}
-						return json.NewEncoder(writer).Encode(map[string]string{"group": *group, "removed": *user})
-					}
-				}
-				return fmt.Errorf("user %s is not a member of group %s", *user, *group)
-			}
-		}
-		return fmt.Errorf("group %s not found", *group)
+		return json.NewEncoder(writer).Encode(map[string]string{"group": *group, "removed": *user})
 	})
 }

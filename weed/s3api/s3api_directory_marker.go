@@ -243,7 +243,7 @@ func (s3a *S3ApiServer) makeDirectoryMarkerCurrentOver(ctx context.Context, buck
 			}
 			continue
 		case resp.Error != "":
-			return errors.New(resp.Error)
+			return transactionError(resp)
 		}
 		return nil
 	}
@@ -389,7 +389,7 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 	}
 	if err := s3a.withWriteOwnerFilerClient(owner, deleteMarker(ownerRouteKey)); err != nil {
 		glog.Errorf("deleteDirectoryMarker: failed to delete %s/%s: %v", bucket, object, err)
-		return s3err.ErrInternalError
+		return failedChangeCode(err)
 	}
 	if refused != s3err.ErrNone {
 		return refused
@@ -404,7 +404,7 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 	}
 	if err := pb.WithGrpcFilerClient(false, 0, priorOwner, s3a.option.GrpcDialOption, security.FilerAdminToken, deleteMarker("")); err != nil {
 		glog.Errorf("deleteDirectoryMarker: failed to delete %s/%s on prior owner %s: %v", bucket, object, priorOwner, err)
-		return s3err.ErrInternalError
+		return failedChangeCode(err)
 	}
 	return refused
 }
@@ -458,7 +458,7 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 			return nil
 		}
 	case resp.Error != "":
-		return errors.New(resp.Error)
+		return transactionError(resp)
 	default:
 		return nil
 	}
@@ -480,7 +480,7 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
 		return errDirectoryMarkerChanged
 	case resp.Error != "":
-		return errors.New(resp.Error)
+		return transactionError(resp)
 	}
 	return nil
 }
@@ -551,7 +551,7 @@ func (s3a *S3ApiServer) dropDirectoryKeyHistory(r *http.Request, bucket, object 
 			}
 		}
 		glog.Errorf("deleteDirectoryMarker: failed to remove stale history of %s/%s/: %v", bucket, object, err)
-		return false, s3err.ErrInternalError
+		return false, failedChangeCode(err)
 	}
 }
 
@@ -640,7 +640,7 @@ func (s3a *S3ApiServer) removeStaleHistory(ctx context.Context, bucket, object s
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED, ownerRefusedNonEmpty(resp):
 		return errDirectoryMarkerChanged
 	case resp.Error != "":
-		return errors.New(resp.Error)
+		return transactionError(resp)
 	}
 	return nil
 }
@@ -751,7 +751,7 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 				return 0, updateErr
 			}
 		case resp.Error != "":
-			return 0, errors.New(resp.Error)
+			return 0, transactionError(resp)
 		default:
 			return resp.LogTsNs, nil
 		}

@@ -101,6 +101,8 @@ type Config struct {
 	// nil -> no per-pass summary. Share it with the walker's
 	// WalkBuckets and WalkerDispatcher to cover both paths.
 	Stats *RunStats
+
+	timeouts *timeoutRun // of the shard's replay
 }
 
 // Above the filer's 15m maxGapStall, so a subscriber parked on a gap is
@@ -681,6 +683,7 @@ func runShard(ctx context.Context, cfg Config, snap *engine.Snapshot, runNow tim
 	// Walk-bound rules are never due inside the retention window; keep them
 	// out of the drain so their matches don't pin the cursor.
 	replayView := snap.ReplayView(retentionWindow)
+	cfg.timeouts = &timeoutRun{}
 	lastOK, halted, drainErr := drainShardEvents(ctx, cfg, runNow, shardID, replayView, startTsNs, events)
 	if halted {
 		cfg.Stats.shardHalted()
@@ -771,6 +774,7 @@ func drainShardEvents(ctx context.Context, cfg Config, runNow time.Time, shardID
 	cursorAdvanceTo := startTsNs
 	stuck := false
 	halted := false
+	var lookupErr error // the first one
 	cfg.Stats.startReplay()
 
 drain:
@@ -793,10 +797,17 @@ drain:
 			}
 			stats.S3LifecycleDailyRunEventsScanned.WithLabelValues(strconv.Itoa(shardID)).Inc()
 			cfg.Stats.scanEvent()
-			matches := router.Route(ctx, snap, ev, runNow, cfg.Lister)
+			lister := &lookupErrors{SiblingLister: cfg.Lister}
+			matches := router.Route(ctx, snap, ev, runNow, lister)
 			eventSkipped, eventHalted, eventErr := processMatches(ctx, cfg, runNow, ev, matches)
 			if eventErr != nil {
 				return cursorAdvanceTo, halted, eventErr
+			}
+			if lister.err != nil {
+				eventHalted = true
+				if lookupErr == nil {
+					lookupErr = fmt.Errorf("look up versions of %s/%s: %w", ev.Bucket, ev.Key, lister.err)
+				}
 			}
 			if eventHalted {
 				halted = true
@@ -813,7 +824,38 @@ drain:
 		}
 	}
 
-	return cursorAdvanceTo, halted, nil
+	return cursorAdvanceTo, halted, lookupErr
+}
+
+// lookupErrors keeps the errors of its lookups: router.Route has no match
+// for an event then, as if there was nothing to do.
+type lookupErrors struct {
+	router.SiblingLister
+	err error
+}
+
+func (l *lookupErrors) Survivors(ctx context.Context, bucket, objectKey string) (router.Survivors, error) {
+	s, err := l.SiblingLister.Survivors(ctx, bucket, objectKey)
+	l.err = errors.Join(l.err, err)
+	return s, err
+}
+
+func (l *lookupErrors) LookupVersion(ctx context.Context, bucket, objectKey, versionID string) (*filer_pb.Entry, error) {
+	entry, err := l.SiblingLister.LookupVersion(ctx, bucket, objectKey, versionID)
+	l.err = errors.Join(l.err, err)
+	return entry, err
+}
+
+func (l *lookupErrors) ListVersions(ctx context.Context, bucket, objectKey string) ([]*filer_pb.Entry, error) {
+	entries, err := l.SiblingLister.ListVersions(ctx, bucket, objectKey)
+	l.err = errors.Join(l.err, err)
+	return entries, err
+}
+
+func (l *lookupErrors) LookupNullVersion(ctx context.Context, bucket, objectKey string) (*filer_pb.Entry, bool, error) {
+	entry, explicit, err := l.SiblingLister.LookupNullVersion(ctx, bucket, objectKey)
+	l.err = errors.Join(l.err, err)
+	return entry, explicit, err
 }
 
 // processMatches dispatches matches from one event. A future-DueTime
@@ -833,6 +875,7 @@ func processMatches(ctx context.Context, cfg Config, runNow time.Time, ev *reade
 			m.Key.ActionKind = s3lifecycle.ActionKindExpiredDeleteMarker
 		}
 		resp, dispatchErr := dispatchWithRetry(ctx, cfg.Client, cfg.Limiter, m, cfg.DeleteTimeout)
+		passes := cfg.timeouts.passes(dispatchErr)
 		if dispatchErr != nil {
 			glog.V(1).Infof("daily_run: transport error on %s/%s %s: %v",
 				m.Bucket, m.ObjectKey, m.Key.ActionKind, dispatchErr)
@@ -840,6 +883,10 @@ func processMatches(ctx context.Context, cfg Config, runNow time.Time, ev *reade
 			// (dispatcher/dispatcher.go) so transport failures
 			// aggregate under one outcome key across paths.
 			countDispatch(cfg.Stats, m.Bucket, m.Key.ActionKind.String(), "RPC_ERROR")
+			if passes {
+				halted = true
+				continue
+			}
 			return skippedAny, true, fmt.Errorf("%s/%s %s: %w", m.Bucket, m.ObjectKey, m.Key.ActionKind, dispatchErr)
 		}
 		countDispatch(cfg.Stats, m.Bucket, m.Key.ActionKind.String(), resp.Outcome.String())

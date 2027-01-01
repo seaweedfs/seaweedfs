@@ -96,6 +96,7 @@ type S3TablesHandler struct {
 	sharedPrincipal   func(principal, name string) bool
 	oidcIssuers       func(context.Context) []string
 	canEncrypt        func() bool
+	bucketDeleted     func(bucketName string)
 	readMetadata      func(ctx context.Context, bucketName, metadataLocation string) ([]byte, error)
 }
 
@@ -163,6 +164,18 @@ func (h *S3TablesHandler) SetTrustedIssuerSource(fn func(context.Context) []stri
 // applies is not created where every write would then fail.
 func (h *S3TablesHandler) SetEncryptionChecker(fn func() bool) {
 	h.canEncrypt = fn
+}
+
+// SetBucketDeleted injects what the gateway does after a table bucket is deleted.
+func (h *S3TablesHandler) SetBucketDeleted(fn func(bucketName string)) {
+	h.bucketDeleted = fn
+}
+
+// BucketActionPruner is a gateway whose users can have actions for a bucket.
+type BucketActionPruner interface {
+	// PruneBucketActions takes the actions for a deleted bucket from the users,
+	// who would have them for a new bucket of that name.
+	PruneBucketActions(bucketName string)
 }
 
 // SetMetadataReader injects the reader of a metadata file in a table bucket,

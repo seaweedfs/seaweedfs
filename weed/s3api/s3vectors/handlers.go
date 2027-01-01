@@ -490,6 +490,9 @@ func (s *Server) handleDeleteVectorBucket(w http.ResponseWriter, r *http.Request
 		catalogErr(w, err)
 		return
 	}
+	if gateway, ok := s.authenticator.(s3tables.BucketActionPruner); ok {
+		gateway.PruneBucketActions(arns.bucket)
+	}
 	writeJSON(w, http.StatusOK, &DeleteVectorBucketResponse{})
 }
 
@@ -1560,25 +1563,37 @@ func structToMap(s *structpb.Struct) map[string]interface{} {
 }
 
 func (s *Server) handlePutVectors(w http.ResponseWriter, r *http.Request) {
-	var req PutVectorsRequest
-	if err := readJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
-		return
-	}
-	arns, err := s.resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
+	body, err := readBody(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	if len(req.Vectors) == 0 || len(req.Vectors) > vectorsMaxPutBatch {
-		writeError(w, http.StatusBadRequest, "ValidationException",
-			fmt.Sprintf("vectors must contain between 1 and %d items", vectorsMaxPutBatch))
+	// The metadata takes many times its length once decoded, so only the names
+	// are read before the caller is authorized.
+	var target GetIndexRequest
+	if err := decodeJSON(body, &target); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	arns, err := s.resolveIndexARNs(target.VectorBucketName, target.VectorBucketArn, target.IndexName, target.IndexArn)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
 	// A read grant on the index does not carry a write: mutations require the
 	// vector write grant, the same check credential vending applies.
 	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:PutVectors", arns.bucket, arns.index); err != nil {
 		catalogErr(w, err)
+		return
+	}
+	var req PutVectorsRequest
+	if err := decodeJSON(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	if len(req.Vectors) == 0 || len(req.Vectors) > vectorsMaxPutBatch {
+		writeError(w, http.StatusBadRequest, "ValidationException",
+			fmt.Sprintf("vectors must contain between 1 and %d items", vectorsMaxPutBatch))
 		return
 	}
 	record, err := s.indexRecord(r.Context(), arns.bucket, arns.index)

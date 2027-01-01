@@ -180,7 +180,7 @@ func patchAnswer(resp *filer_pb.ObjectTransactionResponse, err error) (int64, er
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
 		return 0, status.Error(codes.FailedPrecondition, resp.Error)
 	case resp.Error != "":
-		return 0, errors.New(resp.Error)
+		return 0, transactionError(resp)
 	}
 	return resp.LogTsNs, nil
 }

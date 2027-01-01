@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -50,6 +51,12 @@ func (s *Server) saveMetadataFile(ctx context.Context, bucketName, tablePath, me
 	return s.saveMetadataBlob(ctx, bucketName, tablePath, metadataFileName, content, "application/json", exclusive, nil)
 }
 
+// tableFileEncrypter is a gateway that encrypts a file by the default encryption
+// of its bucket. record notes on the entry how, and is nil without encryption.
+type tableFileEncrypter interface {
+	EncryptTableFile(bucket, object string, content []byte) (stored []byte, record func(*filer_pb.Entry) error, err error)
+}
+
 // saveMetadataBlob saves a file into the table's metadata directory, with
 // extended stored on the entry alongside its mime type and the bucket's default
 // Object Lock retention. Small content stays inline on the entry, larger content
@@ -63,6 +70,14 @@ func (s *Server) saveMetadataBlob(ctx context.Context, bucketName, tablePath, me
 
 	if len(content) > maxMetadataFileSize {
 		return fmt.Errorf("%w: %s is %d bytes, larger than the %d byte limit", errMetadataTooLarge, metadataFileName, len(content), maxMetadataFileSize)
+	}
+	var recordEncryption func(*filer_pb.Entry) error
+	if gateway, ok := s.filerClient.(tableFileEncrypter); ok {
+		var err error
+		content, recordEncryption, err = gateway.EncryptTableFile(bucketName, path.Join(tablePath, "metadata", metadataFileName), content)
+		if err != nil {
+			return fmt.Errorf("failed to encrypt metadata file: %w", err)
+		}
 	}
 	size := len(content)
 	var chunks []*filer_pb.FileChunk
@@ -156,6 +171,11 @@ func (s *Server) saveMetadataBlob(ctx context.Context, bucketName, tablePath, me
 			Content:  content,
 			Chunks:   chunks,
 			Extended: attrs,
+		}
+		if recordEncryption != nil {
+			if err := recordEncryption(entry); err != nil {
+				return fmt.Errorf("failed to encrypt metadata file: %w", err)
+			}
 		}
 		// A staged create is scratch the catalog removes with its marker; the
 		// commit writes the table's own metadata file.
@@ -435,7 +455,7 @@ func (s *Server) readMetadataDirFile(ctx context.Context, bucketName, tablePath,
 		if uint64(len(entry.Content)) > limit {
 			return nil, fmt.Errorf("%s/%s is %d bytes, larger than the %d byte limit", metadataDir, fileName, len(entry.Content), limit)
 		}
-		return append([]byte(nil), entry.Content...), nil
+		return repl_util.DecryptContent(s.filerClient, append([]byte(nil), entry.Content...), entry)
 	}
 	if len(entry.GetChunks()) == 0 {
 		return nil, nil
@@ -458,7 +478,7 @@ func (s *Server) readMetadataDirFile(ctx context.Context, bucketName, tablePath,
 	if err != nil {
 		return nil, fmt.Errorf("read %s/%s: %w", metadataDir, fileName, err)
 	}
-	return buf.Bytes(), nil
+	return repl_util.DecryptContent(s.filerClient, buf.Bytes(), entry)
 }
 
 // remoteOnlyEntry is a file of a remote-mounted bucket that holds no bytes

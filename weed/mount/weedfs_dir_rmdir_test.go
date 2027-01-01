@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 )
 
 // refusingDeleteFiler refuses every delete in its response, as a filer does
@@ -34,6 +35,7 @@ func TestRmdirRefusedByTheFiler(t *testing.T) {
 	}{
 		{"store write failed", fuse.EIO},
 		{filer.MsgFailDelNonEmptyFolder + " /d/sub", fuse.Status(syscall.ENOTEMPTY)},
+		{constants.ErrMsgOperationNotPermitted, fuse.EPERM},
 	} {
 		t.Run(tc.refusal, func(t *testing.T) {
 			wfs, _ := newCreateTestWFS(t)
@@ -51,6 +53,29 @@ func TestRmdirRefusedByTheFiler(t *testing.T) {
 
 			if code := wfs.Rmdir(make(chan struct{}), &header, "sub"); code != tc.want {
 				t.Fatalf("Rmdir = %v, want %v", code, tc.want)
+			}
+		})
+	}
+}
+
+// A file that became write-once on another mount stays, with the same code as one
+// this mount knows to be write-once.
+func TestUnlinkRefusedByTheFiler(t *testing.T) {
+	for refusal, want := range map[string]fuse.Status{
+		"store write failed":                  fuse.EIO,
+		constants.ErrMsgOperationNotPermitted: fuse.EPERM,
+	} {
+		t.Run(refusal, func(t *testing.T) {
+			wfs, _ := newCreateTestWFS(t)
+			fake := &renameRaceFiler{entries: map[util.FullPath]*filer_pb.Entry{
+				"/d":   {Name: "d", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0o755 | 1<<31, Mtime: 1, Crtime: 1}},
+				"/d/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0o444, Mtime: 1, Crtime: 1}},
+			}}
+			startFakeFiler(t, wfs, refusingDeleteFiler{stickyDirFiler{fake}, refusal})
+			dir := wfs.inodeToPath.Lookup("/d", time.Now().Unix(), true, false, 0, true)
+			header := callerHeader(dir, 0, 0)
+			if code := wfs.Unlink(make(chan struct{}), &header, "f"); code != want {
+				t.Fatalf("Unlink = %v, want %v", code, want)
 			}
 		})
 	}
