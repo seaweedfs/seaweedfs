@@ -443,6 +443,7 @@ type identityHolder struct {
 	storedCredential atomic.Pointer[storedCredential]
 	unsignedIdentity atomic.Pointer[unsignedIdentity]
 	credentialExpiry atomic.Int64
+	tokenExpiry      atomic.Int64
 	unsignedBody     atomic.Bool
 }
 
@@ -711,6 +712,23 @@ func RecordCredentialExpiration(ctx context.Context, expiresAtUnix int64) {
 	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
 		h.credentialExpiry.Store(expiresAtUnix)
 	}
+}
+
+// RecordCatalogTokenExpiration stores when the OAuth token of a table catalog
+// that the request came with expires (Unix seconds). A no-op without a holder.
+func RecordCatalogTokenExpiration(ctx context.Context, expiresAtUnix int64) {
+	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
+		h.tokenExpiry.Store(expiresAtUnix)
+	}
+}
+
+// CatalogTokenExpirationFromContext returns what RecordCatalogTokenExpiration
+// stored, or 0 for a request without such a token.
+func CatalogTokenExpirationFromContext(ctx context.Context) int64 {
+	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
+		return h.tokenExpiry.Load()
+	}
+	return 0
 }
 
 // RecordUnsignedBody notes that the request's signature does not cover its body.
