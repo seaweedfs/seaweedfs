@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -323,8 +324,9 @@ func TestWriteOnceFilesUnderOtherSpellingsOfThePath(t *testing.T) {
 					refused := errors.Is(err, filer_pb.ErrReadOnly) || status.Code(err) == codes.PermissionDenied
 					// It deletes the file as spelled and sends no event for it.
 					free := call == "http delete" && kept != spelled
-					// It knows only the clean path.
-					free = free || call == "delete" && kept != writeOnceDir+"/"+writeOnceName
+					// These know only the clean path, a transaction unless the folder has a dot segment.
+					clean := call == "delete" || strings.HasPrefix(call, "object ") && !util.FullPath(dir).HasDotSegment()
+					free = free || clean && kept != writeOnceDir+"/"+writeOnceName
 					if refused == free || free && err != nil {
 						t.Errorf("answered with %v", err)
 					}
