@@ -33,8 +33,7 @@ import (
 // alone is not a resend but the first send again, over the file as it is then.
 
 // appendResendAttempts is how often a record is sent at most before the handle's
-// locks are released for a while. With -retryTimeLimit it is sent again for that
-// long at least.
+// locks are released for a while.
 const appendResendAttempts = 8
 
 var appendResendPause = 100 * time.Millisecond // doubles up to 20 times this
@@ -68,7 +67,7 @@ func (wfs *WFS) appendResending(ctx context.Context, fh *FileHandle, path util.F
 			fh.appendKept = &keptAppend{base: base, first: first, err: cause}
 		}
 	}()
-	pause, start := appendResendPause, time.Now()
+	pause := appendResendPause
 	for attempt := 1; ; attempt++ {
 		r := proto.Clone(request).(*filer_pb.AppendToEntryRequest)
 		if resend {
@@ -120,18 +119,13 @@ func (wfs *WFS) appendResending(ctx context.Context, fh *FileHandle, path util.F
 			// A refusal: nothing was placed by this send.
 			return nil, true, err
 		}
-		goOn := attempt < appendResendAttempts || time.Since(start)+pause <= util.RetryTotalTime
-		if goOn {
-			glog.V(0).Infof("append %s: trying again after %v: %v", path, pause, err)
-			// While a filer is away, the flush spends its time in the pauses.
-			pauseCtx, end := commit.begin(ctx)
-			select {
-			case <-time.After(pause):
-			case <-pauseCtx.Done():
-			}
-			end()
+		if attempt == appendResendAttempts || commit.spent() || ctx.Err() != nil {
+			return nil, true, fmt.Errorf("%w after %d attempts: %w", errAppendUnanswered, attempt, err)
 		}
-		if !goOn || commit.spent() || ctx.Err() != nil {
+		glog.V(0).Infof("append %s: trying again after %v: %v", path, pause, err)
+		select {
+		case <-time.After(pause):
+		case <-ctx.Done():
 			return nil, true, fmt.Errorf("%w after %d attempts: %w", errAppendUnanswered, attempt, err)
 		}
 		if pause *= 2; pause > 20*appendResendPause {

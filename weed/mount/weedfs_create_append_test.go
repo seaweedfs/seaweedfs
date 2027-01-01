@@ -475,12 +475,10 @@ func TestAppendToANewFileWithoutAnAnswer(t *testing.T) {
 // As above, and the periodic flush comes before the next one. The handle has the records where
 // the kernel put them, from the start of the file, and the filer appends them: once.
 func TestPeriodicFlushOfRecordsKeptForANewFile(t *testing.T) {
-	pause := appendResendPause
-	appendResendPause = time.Millisecond
-	t.Cleanup(func() { appendResendPause = pause })
+	shortenAppendPauses(t)
 	for name, filer := range map[string]*resendFiler{
-		"the filer has them": {dropReplies: appendResendAttempts},
-		"it does not":        {refuse: appendResendAttempts, refused: status.Error(codes.Unavailable, "connection reset")},
+		"the filer has them": {dropReplies: unansweredAppends},
+		"it does not":        {refuse: unansweredAppends, refused: status.Error(codes.Unavailable, "connection reset")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			wfs := newInvalidateTestWFS(t)

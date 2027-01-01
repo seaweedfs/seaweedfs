@@ -109,7 +109,7 @@ func newResendFlush(t *testing.T) (*WFS, *FileHandle, *resendFiler) {
 func TestPeriodicFlushOfAKeptAppendThatIsStored(t *testing.T) {
 	wfs, fh, fake := newResendFlush(t)
 	wfs.option.ConcurrentWriteMerge = true
-	fake.dropReplies = appendResendAttempts
+	fake.dropReplies = unansweredAppends
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("close = %v, want EIO", got)
 	}
@@ -270,32 +270,51 @@ func TestAppendOutlastsAFilerThatIsAwayForAWhile(t *testing.T) {
 	wantFileOfThreeRecords(t, fh, fake.appendFiler)
 }
 
-// -retryTimeLimit says how long a program is to wait for a filer that is away.
+// -retryTimeLimit says how long a program is to wait for a filer that is away. It is for all
+// attempts of a flush together, also for the flush of a release, whose commit has no budget.
 func TestAppendIsSentAgainUntilTheRetryTimeLimit(t *testing.T) {
-	limit, flushTimeout := util.RetryTotalTime, metadataFlushTimeout
-	t.Cleanup(func() { util.RetryTotalTime, metadataFlushTimeout = limit, flushTimeout })
+	limit, wait, flushTimeout := util.RetryTotalTime, util.RetryWaitTime, metadataFlushTimeout
+	t.Cleanup(func() { util.RetryTotalTime, util.RetryWaitTime, metadataFlushTimeout = limit, wait, flushTimeout })
+	metadataFlushTimeout, util.RetryWaitTime = 50*time.Millisecond, 10*time.Millisecond
 
-	metadataFlushTimeout, util.RetryTotalTime = 50*time.Millisecond, time.Minute
-	wfs, fh, fake := newResendFlush(t)
-	fake.dropReplies = unansweredAppends + 8
-	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
-		t.Fatalf("close = %v, want OK", got)
-	}
-	wantFileOfThreeRecords(t, fh, fake.appendFiler)
+	for name, flush := range map[string]func(wfs *WFS, fh *FileHandle) fuse.Status{
+		"close": flushAppendHandle,
+		"release": func(wfs *WFS, fh *FileHandle) fuse.Status {
+			return wfs.doFlush(context.Background(), fh, 0, 0, false, 0)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			util.RetryTotalTime = time.Minute
+			wfs, fh, fake := newResendFlush(t)
+			fake.dropReplies = 2 * unansweredAppends
+			if got := flush(wfs, fh); got != fuse.OK {
+				t.Fatalf("flush = %v, want OK", got)
+			}
+			wantAppends(t, fake, 2*unansweredAppends+1)
+			wantFileOfThreeRecords(t, fh, fake.appendFiler)
 
-	// Not for longer: the pauses count as well.
-	util.RetryTotalTime = 300 * time.Millisecond
-	wfs, fh, fake = newResendFlush(t)
-	fake.dropReplies = 1 << 20
-	start := time.Now()
-	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
-		t.Fatalf("close = %v, want EIO", got)
-	}
-	if took := time.Since(start); took < util.RetryTotalTime/2 || took > 2*util.RetryTotalTime {
-		t.Fatalf("the flush took %v with a limit of %v", took, util.RetryTotalTime)
-	}
-	if !fh.dirtyMetadata.Load() {
-		t.Fatal("the handle gave the record up")
+			util.RetryTotalTime = 500 * time.Millisecond
+			wfs, fh, fake = newResendFlush(t)
+			fake.dropReplies = 1 << 20
+			start := time.Now()
+			if got := flush(wfs, fh); got != fuse.EIO {
+				t.Fatalf("flush = %v, want EIO", got)
+			}
+			if took := time.Since(start); took < util.RetryTotalTime/2 || took > 3*util.RetryTotalTime {
+				t.Fatalf("the flush took %v with a limit of %v", took, util.RetryTotalTime)
+			}
+			if !fh.dirtyMetadata.Load() {
+				t.Fatal("the handle gave the record up")
+			}
+
+			util.RetryTotalTime = time.Millisecond
+			wfs, fh, fake = newResendFlush(t)
+			fake.dropReplies = 1 << 20
+			if got := flush(wfs, fh); got != fuse.EIO {
+				t.Fatalf("flush = %v, want EIO", got)
+			}
+			wantAppends(t, fake, appendResendAttempts)
+		})
 	}
 }
 

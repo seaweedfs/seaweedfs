@@ -305,14 +305,24 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 		}
 	}
 
-	if err := retryMetadataFlushIf(ctx, func() error {
-		return wfs.flushMetadataToFiler(ctx, fh, dir, name, uid, gid, commit, publication)
-	}, func(err error) bool {
+	retryable := func(err error) bool {
 		refused := isAppendRefusedError(err) && !errors.Is(err, errAppendUnanswered)
 		return !commit.spent() && !isPageUploadError(err) && !isAppendOutcomeError(err) && !refused && !errors.Is(err, errFlushOverQuota) && isRetryableFilerError(err)
-	}, func(nextAttempt, totalAttempts int, backoff time.Duration, err error) {
-		glog.Warningf("%v fh %d flush: retrying metadata flush (attempt %d/%d) after %v: %v",
-			fileFullPath, fh.fh, nextAttempt, totalAttempts, backoff, err)
+	}
+	// An append is not sent again until -retryTimeLimit by itself, as a create
+	// is. Its attempts go on until then, counted from here, and not for longer.
+	start := time.Now()
+	inTime := func(wait time.Duration) bool { return time.Since(start)+wait < util.RetryTotalTime }
+
+	if err := retryMetadataFlushUntil(ctx, func() error {
+		return wfs.flushMetadataToFiler(ctx, fh, dir, name, uid, gid, commit, publication)
+	}, func(err error) bool {
+		return retryable(err) && (!errors.Is(err, errAppendUnanswered) || util.RetryTotalTime <= 0 || inTime(0))
+	}, func(err error) bool {
+		return retryable(err) && errors.Is(err, errAppendUnanswered) && inTime(util.RetryWaitTime)
+	}, func(nextAttempt, _ int, backoff time.Duration, err error) {
+		glog.Warningf("%v fh %d flush: retrying metadata flush (attempt %d) after %v: %v",
+			fileFullPath, fh.fh, nextAttempt, backoff, err)
 	}); err != nil {
 		if errors.Is(err, errNameLost) {
 			glog.V(1).Infof("%v fh %d flush: %v", fileFullPath, fh.fh, err)
