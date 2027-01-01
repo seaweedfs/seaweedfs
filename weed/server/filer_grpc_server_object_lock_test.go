@@ -154,3 +154,46 @@ func TestVersionPutWaitsForTheCheckOfItsDirectory(t *testing.T) {
 		})
 	}
 }
+
+// The data of a write goes with the collection of its bucket: one that waited
+// for the bucket's delete must not be answered as stored.
+func TestWriteThatWaitedForTheDeleteOfItsBucketFails(t *testing.T) {
+	const bucket = "/test-buckets/b"
+	for name, write := range map[string]func(*FilerServer) error{
+		"transaction": func(server *FilerServer) error { return putVersion(server, bucket+"/k") },
+		"create":      func(server *FilerServer) error { return createOf(server, bucket+"/k", false)() },
+		"create, parent check skipped": func(server *FilerServer) error {
+			return createOf(server, bucket+"/k", true)()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newRenameTestStore()
+			store.entries["/test-buckets"] = newDirectoryEntry("/test-buckets", 100)
+			store.entries[bucket] = newDirectoryEntry(bucket, 101)
+			store.entries[bucket].Extended = map[string][]byte{s3_constants.ExtObjectLockEnabledKey: []byte(s3_constants.ObjectLockEnabled)}
+			server := newRaceTestServer(t, store)
+			// shared with another path, so the delete has no collection to drop
+			if err := server.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/other/", Collection: "test_b"}); err != nil {
+				t.Fatal(err)
+			}
+
+			var racing racingCall
+			var once sync.Once
+			store.afterList = func(dir util.FullPath) {
+				if dir == bucket {
+					once.Do(func() { racing.start(t, func() error { return write(server) }) })
+				}
+			}
+			if err := deleteRefusingLocked(server, bucket); err != nil {
+				t.Errorf("delete: %v", err)
+			}
+			racing.wait(t)
+			if racing.landed {
+				t.Error("the write ran while its bucket was being deleted")
+			}
+			if racing.err == nil || raceTestHas(store, bucket) {
+				t.Errorf("the write was answered with %v, want an error and no bucket", racing.err)
+			}
+		})
+	}
+}

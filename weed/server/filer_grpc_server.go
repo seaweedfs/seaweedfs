@@ -375,6 +375,11 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		}
 		req.SkipCheckParentDirectory = false
 	}
+	if waited {
+		if err := fs.checkBucketStillThere(ctx, fullpath); err != nil {
+			return &filer_pb.CreateEntryResponse{Error: err.Error()}, nil
+		}
+	}
 
 	// Fence stamped under the lock: a no-op create returns no event, but the
 	// acknowledged state still reflects everything at or below this.
@@ -818,11 +823,15 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	// The entries the mutations write may have other directories above them than
 	// these paths: a version goes into <key>.versions, a sibling of the key. Without
 	// their locks a delete or rename of such a directory does not wait for the write.
-	mutated := slices.Clone(locked)
+	mutated, written := slices.Clone(locked), util.FullPath("")
 	for _, m := range req.Mutations {
-		mutated = append(mutated, mutationPath(m))
+		p := mutationPath(m)
+		if m.Type == filer_pb.ObjectMutation_PUT {
+			written = p
+		}
+		mutated = append(mutated, p)
 	}
-	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", mutated...)
+	unlock, waited := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", mutated...)
 	defer unlock()
 	if err := fs.sentWrites.wait(locked...); err != nil {
 		return nil, err
@@ -864,6 +873,12 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			fs.rememberObjectTxn(req.RequestId, lockPath, resp)
 		}
 	}()
+	if waited && written != "" {
+		if err := fs.checkBucketStillThere(ctx, written); err != nil {
+			resp.Error = err.Error()
+			return resp, nil
+		}
+	}
 
 	var checked *filer.Entry
 	if conditionIsSet(req.Condition) {
@@ -1234,6 +1249,21 @@ func mutationPath(m *filer_pb.ObjectMutation) util.FullPath {
 		name = m.Entry.Name
 	}
 	return util.JoinPath(m.Directory, name)
+}
+
+// checkBucketStillThere refuses a write of p that waited for a path lock while
+// its bucket was deleted: the data it refers to went with the bucket.
+func (fs *FilerServer) checkBucketStillThere(ctx context.Context, p util.FullPath) error {
+	bucket := fs.filer.DetectBucket(p)
+	bucketPath := util.NewFullPath(fs.filer.DirBucketsPath, bucket)
+	if bucket == "" || strings.HasPrefix(bucket, ".") || p == bucketPath {
+		return nil
+	}
+	_, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, bucketPath)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return fmt.Errorf("bucket %s was deleted while the write waited", bucket)
+	}
+	return err
 }
 
 // checkMutationCondition evaluates a mutation's optional precondition under the
