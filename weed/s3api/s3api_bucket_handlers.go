@@ -213,7 +213,7 @@ func (s3a *S3ApiServer) scanVisibleBuckets(r *http.Request, identity *Identity, 
 //
 // Ownership rules:
 // - Admin users: considered owners of all buckets
-// - Non-admin users: own buckets whose owner id matches identity.Name
+// - Non-admin users: own buckets whose owner id matches identity.Name or formerOwnerID
 // - Buckets without owner metadata are not owned by anyone (except admins)
 func isBucketOwnedByIdentity(owner string, identity *Identity) bool {
 	if identity == nil {
@@ -227,7 +227,7 @@ func isBucketOwnedByIdentity(owner string, identity *Identity) bool {
 
 	// Non-admin users with no name cannot own buckets.
 	// This prevents misconfigured identities from matching buckets with empty owner IDs.
-	return identity.Name != "" && identity.Name == owner
+	return owner != "" && (owner == identity.Name || owner == identity.formerOwnerID)
 }
 
 func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request) {
@@ -743,7 +743,7 @@ func (s3a *S3ApiServer) existingBucketError(r *http.Request, bucket, currentIden
 	}
 
 	// Different owner: the name is taken in the shared namespace.
-	if existingOwnerId != "" && existingOwnerId != currentIdentityId {
+	if existingOwnerId != "" && existingOwnerId != currentIdentityId && !isFormerOwner(r, existingOwnerId) {
 		glog.V(3).Infof("PutBucketHandler: bucket %s owned by %s, requested by %s", bucket, existingOwnerId, currentIdentityId)
 		return s3err.ErrBucketAlreadyExists
 	}

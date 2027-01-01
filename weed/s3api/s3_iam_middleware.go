@@ -130,7 +130,9 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 
 		// A token without a subject has no issuer-scoped principal; letting it
 		// through would make the client-supplied claims below stand in for one.
-		if identity.UserID == "" {
+		// The bare subject can be the name of a user or of another provider's account.
+		principal := sts.ComputeParentUser(identity.UserID, identity.Issuer)
+		if principal == "" {
 			return nil, s3err.ErrAccessDenied
 		}
 
@@ -174,13 +176,13 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 
 		// Return IAM identity for OIDC token
 		return &IAMIdentity{
-			Name:         identity.UserID,
+			Name:         principal,
 			Principal:    identity.RoleArn,
 			SessionToken: sessionToken,
 			Account: &Account{
 				DisplayName:  displayName,
 				EmailAddress: emailAddress,
-				Id:           identity.UserID,
+				Id:           principal,
 			},
 			Claims:        claims,
 			IdentityClaim: sts.ResolveIdentityClaim(claims),
