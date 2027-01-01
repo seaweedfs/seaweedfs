@@ -288,6 +288,108 @@ func TestAssumeRole_NonAdminCallerAuthorizedByTrustPolicy(t *testing.T) {
 	})
 }
 
+// A trust policy that names the account, as most examples of AWS do, lets those of its
+// users and roles assume the role whose own policies allow that.
+func TestAssumeRole_TrustedAccount(t *testing.T) {
+	ctx := context.Background()
+	manager := newTestSTSIntegrationManager(t)
+	const roleArn = "arn:aws:iam::" + defaultAccountID + ":role/deploy"
+	allow := func(resource string) *policy.PolicyDocument {
+		return &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
+			Effect: "Allow", Action: []string{"sts:AssumeRole"}, Resource: []string{resource},
+		}}}
+	}
+	require.NoError(t, manager.CreatePolicy(ctx, "", "AssumeDeploy", allow(roleArn)))
+	require.NoError(t, manager.CreatePolicy(ctx, "", "AssumeDeployAsListed", allow("arn:aws:iam:::role/deploy")))
+	require.NoError(t, manager.CreatePolicy(ctx, "", "AssumeOther", allow("arn:aws:iam::"+defaultAccountID+":role/other")))
+	require.NoError(t, manager.CreatePolicy(ctx, "", "AssumeElsewhere", allow("arn:aws:iam::999999999999:role/*")))
+	require.NoError(t, manager.CreatePolicy(ctx, "", "ReadOnly", &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
+		Effect: "Allow", Action: []string{"s3:Get*"}, Resource: []string{"*"},
+	}}}))
+	require.NoError(t, manager.CreatePolicy(ctx, "", "DenyAssumeRole", &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
+		Effect: "Deny", Action: []string{"sts:AssumeRole"}, Resource: []string{"*"},
+	}}}))
+	root := map[string]interface{}{"AWS": "arn:aws:iam::" + defaultAccountID + ":root"}
+	everybody := map[string]interface{}{"AWS": "*"}
+	statement := func(effect string, principal interface{}) policy.Statement {
+		return policy.Statement{Effect: effect, Principal: principal, Action: []string{"sts:AssumeRole"}}
+	}
+	for name, statements := range map[string][]policy.Statement{
+		"deploy": {statement("Allow", root)},
+		"closed": {statement("Allow", everybody), statement("Deny", root)},
+		"chain":  {statement("Allow", everybody)},
+	} {
+		role := &integration.RoleDefinition{RoleName: name, TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: statements}}
+		if name == "chain" {
+			role.AttachedPolicies = []string{"AssumeDeploy"}
+		}
+		require.NoError(t, manager.CreateRole(ctx, "", name, role))
+	}
+
+	iam := &IdentityAccessManagement{iamIntegration: NewS3IAMIntegration(manager, "")}
+	config := &iam_pb.S3ApiConfiguration{}
+	for name, identity := range map[string]*iam_pb.Identity{
+		"admin":    {Actions: []string{"Admin"}},
+		"legacy":   {Actions: []string{"Read", "Write", "List", "Tagging"}},
+		"granted":  {Actions: []string{"Read", "sts:AssumeRole"}},
+		"allowed":  {PolicyNames: []string{"AssumeDeploy"}},
+		"listed":   {PolicyNames: []string{"AssumeDeployAsListed"}},
+		"other":    {PolicyNames: []string{"AssumeOther"}},
+		"foreign":  {PolicyNames: []string{"AssumeElsewhere"}},
+		"readonly": {PolicyNames: []string{"ReadOnly"}},
+		"denied":   {Actions: []string{"Admin"}, PolicyNames: []string{"DenyAssumeRole"}},
+	} {
+		identity.Name = name
+		identity.Credentials = []*iam_pb.Credential{{AccessKey: name + "key", SecretKey: name + "secret"}}
+		config.Identities = append(config.Identities, identity)
+	}
+	require.NoError(t, iam.loadS3ApiConfiguration(config))
+	stsHandlers := NewSTSHandlers(manager.GetSTSService(), iam)
+	assumeArn := func(t *testing.T, creds STSCredentials, arn string) *httptest.ResponseRecorder {
+		body := url.Values{
+			"Action": {"AssumeRole"}, "Version": {"2011-06-15"}, "RoleSessionName": {"session"}, "RoleArn": {arn},
+		}.Encode()
+		req, err := newTestRequest(http.MethodPost, "http://sts.seaweedfs.test/", int64(len(body)), strings.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if creds.SessionToken != "" {
+			req.Header.Set("X-Amz-Security-Token", creds.SessionToken)
+		}
+		require.NoError(t, signRequestV4(req, creds.AccessKeyId, creds.SecretAccessKey))
+		rec := httptest.NewRecorder()
+		stsHandlers.handleAssumeRole(rec, req)
+		return rec
+	}
+	assume := func(t *testing.T, creds STSCredentials, roleName string) *httptest.ResponseRecorder {
+		return assumeArn(t, creds, "arn:aws:iam::"+defaultAccountID+":role/"+roleName)
+	}
+
+	for name, status := range map[string]int{
+		"admin": http.StatusOK, "granted": http.StatusOK, "allowed": http.StatusOK, "listed": http.StatusOK,
+		"legacy": http.StatusForbidden, "other": http.StatusForbidden, "foreign": http.StatusForbidden,
+		"readonly": http.StatusForbidden, "denied": http.StatusForbidden,
+	} {
+		t.Run(name, func(t *testing.T) {
+			creds := STSCredentials{AccessKeyId: name + "key", SecretAccessKey: name + "secret"}
+			// It does not matter how the request spells the ARN of the role.
+			for _, arn := range []string{roleArn, "arn:aws:iam:::role/deploy", "arn:aws:iam::999999999999:role/deploy"} {
+				rec := assumeArn(t, creds, arn)
+				assert.Equal(t, status, rec.Code, "%s, which trusts the account: %s", arn, rec.Body)
+			}
+			rec := assume(t, creds, "closed")
+			assert.Equal(t, http.StatusForbidden, rec.Code, "a role that denies the account: %s", rec.Body)
+		})
+	}
+	t.Run("the session of a role", func(t *testing.T) {
+		rec := assume(t, STSCredentials{AccessKeyId: "legacykey", SecretAccessKey: "legacysecret"}, "chain")
+		require.Equal(t, http.StatusOK, rec.Code, "%s", rec.Body)
+		var resp AssumeRoleResponse
+		require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+		rec = assume(t, resp.Result.Credentials, "deploy")
+		assert.Equal(t, http.StatusOK, rec.Code, "the policies of its role allow it: %s", rec.Body)
+	})
+}
+
 func TestCallerPrincipalArn(t *testing.T) {
 	h := &STSHandlers{}
 	assert.Equal(t, "arn:aws:iam::"+defaultAccountID+":user/lakekeeper",

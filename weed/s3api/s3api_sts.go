@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
@@ -177,6 +179,14 @@ func (h *STSHandlers) callerPrincipalArn(identity *Identity) string {
 		return identity.PrincipalArn
 	}
 	return fmt.Sprintf("arn:aws:iam::%s:user/%s", h.getAccountID(), identity.Name)
+}
+
+// policiesAllowRole reports whether the policies of the identity allow it to assume
+// the role. They can have any of the ARNs of the role, whichever one the request has.
+func (h *STSHandlers) policiesAllowRole(r *http.Request, identity *Identity, roleArn string) bool {
+	return slices.ContainsFunc(h.stsService.RoleARNs(roleArn), func(arn string) bool {
+		return h.iam.VerifyActionPermission(r, identity, Action(sts.ActionAssumeRole), arn, "") == s3err.ErrNone
+	})
 }
 
 // assumeRoleWithWebIdentity dispatches the request through the IAMManager
@@ -448,7 +458,8 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 
 	// A named role is authorized by its trust policy, which declares which
 	// principals may assume it, so no separate identity-side sts:AssumeRole allow
-	// is required. An explicit identity-side deny still wins (deny-always-wins).
+	// is required, unless the trust policy names only the account. An explicit
+	// identity-side deny still wins (deny-always-wins).
 	// Without a RoleArn the caller assumes a session for itself.
 	if roleArn != "" {
 		// An ARN that names something other than a role can never resolve to one,
@@ -461,6 +472,9 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 		}
 		callerArn := h.callerPrincipalArn(identity)
 		trustedPrincipal = callerArn
+		r = r.WithContext(sts.WithAccountTrust(r.Context(), sync.OnceValue(func() bool {
+			return h.policiesAllowRole(r, identity, roleArn)
+		})))
 		if err := h.iam.ValidateTrustPolicyForPrincipal(r.Context(), roleArn, callerArn); err != nil {
 			glog.V(2).Infof("AssumeRole: %s not authorized to assume %s: %v", identity.Name, roleArn, err)
 			h.writeSTSErrorResponse(w, r, STSErrAccessDenied,

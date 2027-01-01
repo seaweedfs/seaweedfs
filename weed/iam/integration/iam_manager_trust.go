@@ -64,6 +64,7 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 	if caller := sts.CallerSession(ctx); caller != nil {
 		evalCtx.SessionOwners = m.sessionOwners(caller, principalArn)
 	}
+	evalCtx.Accounts, evalCtx.AccountTrust = m.accountNames(principalArn), sts.AccountTrust(ctx)
 
 	// Evaluate the trust policy
 	if !m.evaluateTrustPolicy(roleDef.TrustPolicy, evalCtx) {
@@ -71,6 +72,16 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 	}
 
 	return roleDef, nil
+}
+
+// accountNames returns the names that a trust policy can have for the account of a
+// principal.
+func (m *IAMManager) accountNames(principalArn string) []string {
+	accountID := ""
+	if m.stsService != nil && m.stsService.Config != nil {
+		accountID = m.stsService.Config.AccountId
+	}
+	return utils.AccountNames(principalArn, iam.DefaultAccountID, accountID)
 }
 
 // webIdentityProviderNames returns the names that a trust policy can have for the

@@ -5,10 +5,9 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"slices"
-	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -213,27 +212,14 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 }
 
 // accountNames returns the names that a policy can have for the account of a
-// principal, none for an anonymous one. The ARN of the principal can have the
-// placeholder for the account instead of the id that GetCallerIdentity returns,
-// or like that of a federated session no account at all. So a policy with
-// either of the two means the account.
-func (bpe *BucketPolicyEngine) accountNames(principal string) (names []string) {
-	if !strings.HasPrefix(principal, "arn:") {
-		return nil
-	}
-	ids := []string{defaultAccountID}
-	if arn := strings.Split(principal, ":"); len(arn) > 5 {
-		ids = append(ids, arn[4])
-	}
+// principal: with the placeholder for the account, or the id that GetCallerIdentity
+// returns.
+func (bpe *BucketPolicyEngine) accountNames(principal string) []string {
+	accountID := ""
 	if bpe.AccountID != nil {
-		ids = append(ids, bpe.AccountID())
+		accountID = bpe.AccountID()
 	}
-	for _, id := range ids {
-		if id != "" && !slices.Contains(names, id) {
-			names = append(names, id, "arn:aws:iam::"+id+":root")
-		}
-	}
-	return names
+	return utils.AccountNames(principal, defaultAccountID, accountID)
 }
 
 // restrictsPublicPolicy reports whether RestrictPublicBuckets denies the
