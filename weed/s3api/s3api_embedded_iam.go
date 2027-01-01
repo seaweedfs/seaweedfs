@@ -3241,6 +3241,16 @@ func iamRequiresAdminForOthers(action string) bool {
 	return iamSelfServiceActions[action]
 }
 
+// iamExtendsKeys returns true if the action makes an access key or a service account of a
+// user, or can make one work again or for longer.
+func iamExtendsKeys(action string) bool {
+	switch action {
+	case "CreateAccessKey", "UpdateAccessKey", "CreateServiceAccount", "UpdateServiceAccount":
+		return true
+	}
+	return false
+}
+
 // iamActsOnCaller returns true if the action is about the caller when it names no user.
 func iamActsOnCaller(action string) bool {
 	return iamSelfServiceActions[action] || action == "ListUserPolicies"
@@ -3460,9 +3470,19 @@ func (iam *IdentityAccessManagement) authorizeIamActionOn(r *http.Request, ident
 	if !identity.allowsPermissionBoundary(r, Action("iam:"+action), resource, "") {
 		return s3err.ErrAccessDenied
 	}
+	// The key of a service account can expire, and the keys of its user do not: it
+	// makes or extends one for its user only if it may for every user.
+	ofServiceAccount := targetUserName != "" && targetUserName == iam.serviceAccountUser(identity)
+	if ofServiceAccount && iamExtendsKeys(action) {
+		if errCode := iam.verifyActionBeyondS3(r, identity, Action("iam:"+action), "arn:aws:iam:::user/*"); errCode != s3err.ErrNone {
+			return errCode
+		}
+	}
 	// A session caller's name is a federated subject or session id, not the
-	// local user of the same name.
-	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && !hasSessionToken(r) && targetUserName == identity.Name {
+	// local user of the same name. A service account only reads without a grant.
+	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) &&
+		(!ofServiceAccount || action == "GetUser" || action == "ListAccessKeys") &&
+		!hasSessionToken(r) && targetUserName == identity.Name {
 		return iam.explicitDenyByApplicablePolicies(r, identity, Action("iam:"+action), fmt.Sprintf("arn:aws:iam:::user/%s", identity.Name), "")
 	}
 	return iam.verifyActionBeyondS3(r, identity, Action("iam:"+action), resource)

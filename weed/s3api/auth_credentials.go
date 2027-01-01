@@ -223,10 +223,9 @@ func (identity *Identity) policyUser() (name, id string) {
 	return name, id
 }
 
+// identityForServiceAccount returns the parent with the key of the service account only. Without
+// actions of its own, the service account has all rights of the parent.
 func identityForServiceAccount(parent *Identity, sa *iam_pb.ServiceAccount, credential *Credential) *Identity {
-	if len(sa.Actions) == 0 {
-		return parent
-	}
 	identity := *parent
 	identity.Credentials = []*Credential{credential}
 	identity.serviceAccountParent = parent
@@ -285,6 +284,20 @@ func (iam *IdentityAccessManagement) recheckAdminActionsLocked() {
 			iam.accessKeyIdent[accessKey] = &account
 		}
 	}
+}
+
+// serviceAccountUser returns the user of the service account whose key signed the request, or
+// requested the session that did. It is "" for other callers.
+func (iam *IdentityAccessManagement) serviceAccountUser(identity *Identity) string {
+	if identity.sessionKey != "" {
+		iam.m.RLock()
+		identity = iam.accessKeyIdent[identity.sessionKey]
+		iam.m.RUnlock()
+	}
+	if identity == nil || identity.serviceAccountParent == nil {
+		return ""
+	}
+	return identity.serviceAccountParent.Name
 }
 
 func (identity *Identity) belongsTo(parent *Identity) bool {
