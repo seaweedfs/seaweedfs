@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/admin/dash"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 const (
@@ -427,5 +429,22 @@ func TestPortalNeedsAuthentication(t *testing.T) {
 	newRouteTestAdminHandlers().SetupRoutes(router, false, "", "", "", "", true)
 	if hasRoute(router, http.MethodGet, "/portal") {
 		t.Error("/portal is served without -adminPassword")
+	}
+}
+
+func TestPortalParents(t *testing.T) {
+	parents := portalParents("docs//2026/a.txt")
+	want := []dash.PortalFolder{{Name: "docs", Prefix: "docs/"}, {Name: "", Prefix: "docs//"}, {Name: "2026", Prefix: "docs//2026/"}}
+	if !slices.Equal(parents, want) {
+		t.Errorf("parents %v, want %v", parents, want)
+	}
+	for _, prefix := range []string{strings.Repeat("/", 1<<20), strings.Repeat(strings.Repeat("a", 500)+"/", 1000)} {
+		size := 0
+		for _, parent := range portalParents(prefix) {
+			size += len(parent.Prefix)
+		}
+		if size == 0 || size > maxPortalParents*s3_constants.MaxS3ObjectKeyLength {
+			t.Errorf("the links above a prefix of %d bytes hold %d bytes", len(prefix), size)
+		}
 	}
 }

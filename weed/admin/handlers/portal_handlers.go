@@ -20,9 +20,13 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/admin/dash"
 	"github.com/seaweedfs/seaweedfs/weed/admin/view/app"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
-const portalPageSize = 200
+const (
+	portalPageSize   = 200
+	maxPortalParents = 64
+)
 
 // The SDK gives names such as ARNs a meaning of their own; those are no buckets here.
 var portalBucketName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
@@ -220,15 +224,21 @@ func decodeListedKey(encoding types.EncodingType, key string) string {
 	return decoded
 }
 
+// portalParents lists the folders above prefix. Each one carries its full
+// path, so a path that is longer than any S3 key is not followed to its end.
 func portalParents(prefix string) []dash.PortalFolder {
+	if len(prefix) > s3_constants.MaxS3ObjectKeyLength {
+		prefix = prefix[:s3_constants.MaxS3ObjectKeyLength]
+	}
 	var parents []dash.PortalFolder
-	for start := 0; ; {
+	for start := 0; len(parents) < maxPortalParents; {
 		length := strings.Index(prefix[start:], "/")
 		if length < 0 {
-			return parents
+			break
 		}
 		end := start + length
 		parents = append(parents, dash.PortalFolder{Name: prefix[start:end], Prefix: prefix[:end+1]})
 		start = end + 1
 	}
+	return parents
 }
