@@ -71,6 +71,10 @@ service Seaweed {
   }
   rpc LeaseBucketShards (LeaseBucketShardsRequest) returns (LeaseBucketShardsResponse) {
   }
+  rpc ListBucketNames (ListBucketNamesRequest) returns (ListBucketNamesResponse) {
+  }
+  rpc UpdateBucketNames (UpdateBucketNamesRequest) returns (UpdateBucketNamesResponse) {
+  }
   rpc SetBucketAssignment (SetBucketAssignmentRequest) returns (SetBucketAssignmentResponse) {
   }
 }
@@ -742,6 +746,30 @@ message UpdateBucketShardRequest {
 message UpdateBucketShardResponse {
   BucketShard shard = 1; // as stored now
   bool conflict = 2; // another change came first: this one was not stored
+}
+
+// BucketName says which filer group has the bucket of a name.
+message BucketName {
+  string bucket = 1;
+  string filer_group = 2;
+  uint64 version = 3; // of the last claim
+}
+
+message ListBucketNamesRequest {
+  repeated string buckets = 1; // all if empty
+}
+message ListBucketNamesResponse {
+  repeated BucketName names = 1; // the ones that are taken
+}
+
+message UpdateBucketNamesRequest {
+  // a name that another filer group has stays with it, unless it is released here
+  repeated BucketName claims = 1;
+  repeated BucketName releases = 2; // as listed: another version of the name is not released
+}
+message UpdateBucketNamesResponse {
+  // who has the claimed names now, none while a master is of a version without them
+  repeated BucketName names = 1;
 }
 
 // A filer serves the buckets it owns only while it has a lease.

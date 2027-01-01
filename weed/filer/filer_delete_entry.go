@@ -232,8 +232,10 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	}
 	isDeleteCollection := f.IsBucket(entry)
 	collectionName := ""
+	releaseBucketName := func(context.Context) {}
 	if isDeleteCollection {
 		collectionName = f.bucketCollection(ctx, entry.Name())
+		releaseBucketName = f.holdBucketName(ctx, entry.Name())
 	}
 	// A preserved collection outlives the bucket, so its chunks are collected
 	// per entry rather than dropped wholesale with it.
@@ -294,9 +296,11 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 			collectionCtx, cancelCollection := context.WithTimeout(context.WithoutCancel(ctx), collectionDeleteTimeout)
 			if err := f.DoDeleteCollection(collectionCtx, collectionName); err != nil {
 				glog.Warningf("bucket %s is deleted but the deletion of its collection %s is not confirmed: %v", entry.Name(), collectionName, err)
+				releaseBucketName = func(context.Context) {} // not while there are volumes of it
 			}
 			cancelCollection()
 		}
+		releaseBucketName(context.WithoutCancel(ctx))
 		// drop bucket-labeled series held by this process; the S3 gateway
 		// only cleans its own registry
 		stats.DeleteBucketMetrics(entry.Name())

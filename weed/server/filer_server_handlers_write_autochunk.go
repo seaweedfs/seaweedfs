@@ -58,7 +58,7 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 			writeJsonError(w, r, http.StatusForbidden, err)
 		case strings.HasPrefix(errStr, "read input:") || errStr == io.ErrUnexpectedEOF.Error():
 			writeJsonError(w, r, util.HttpStatusCancelled, err)
-		case strings.HasSuffix(errStr, "is a file") || strings.HasSuffix(errStr, "already exists"):
+		case strings.HasSuffix(errStr, "is a file") || strings.HasSuffix(errStr, "already exists") || errors.Is(err, filer_pb.ErrBucketNameTaken):
 			writeJsonError(w, r, http.StatusConflict, err)
 		case strings.HasPrefix(errStr, constants.ErrMsgSaveInsideTooLarge):
 			writeJsonError(w, r, http.StatusRequestEntityTooLarge, err)

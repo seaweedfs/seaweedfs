@@ -37,6 +37,9 @@ func RunsPerFilerGroup(name string, args []string) bool {
 		}
 		return findMissing
 	}
+	if name == "s3.bucket.names" {
+		return false // it covers all groups
+	}
 	for _, prefix := range []string{"fs.", "s3.", "s3tables.", "mq.", "remote."} {
 		if strings.HasPrefix(name, prefix) {
 			return true
