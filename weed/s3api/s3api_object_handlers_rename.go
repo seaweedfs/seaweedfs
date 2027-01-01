@@ -93,8 +93,11 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 		// Same tag-conditioned-Allow deferral as the copy path: the first
 		// phase ran without the source's tags, so a tag-gated Allow can still
 		// grant both the read and the delete the rename performs.
-		if s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, bucket, srcObject, "", string(s3_constants.ACTION_READ), "RenameObjectHandler") != s3err.ErrNone ||
-			s3a.recheckPolicyForKeyWithLookup(renameSourceRequest(r), http.MethodDelete, bucket, srcObject, "", string(s3_constants.ACTION_WRITE), "RenameObjectHandler") != s3err.ErrNone {
+		recheck := s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, bucket, srcObject, "", string(s3_constants.ACTION_READ), "RenameObjectHandler")
+		if recheck == s3err.ErrNone {
+			recheck = s3a.recheckPolicyForKeyWithLookup(renameSourceRequest(r), http.MethodDelete, bucket, srcObject, "", string(s3_constants.ACTION_WRITE), "RenameObjectHandler")
+		}
+		if errCode = recheckedErrorCode(errCode, recheck); errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
@@ -121,6 +124,9 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 	var renamed *filer_pb.Entry
 	var renamedTsNs int64
 	errCode = s3a.withRenameWriteLocks(bucket, srcObject, dstObject, func() s3err.ErrorCode {
+		if errCode := s3a.checkInPlaceWrite(bucket); errCode != s3err.ErrNone {
+			return errCode
+		}
 		// The move runs on the default filer, so the source is read there too —
 		// a routed read could miss an entry the rename can still reach.
 		srcDir, srcName := util.FullPath(s3a.toFilerPath(bucket, srcObject)).DirAndName()
@@ -576,7 +582,7 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 	keepChunkPrecedence(chunks, srcEntry.GetChunks())
 	entryChunks := s3a.manifestizeChunks(string(dstPath), bucket, 0, chunks)
 
-	if err := s3a.mkFileOnce(dstDir, dstName, entryChunks, func(entry *filer_pb.Entry) {
+	if err := s3a.mkFileOnce(dstDir, dstName, nil, entryChunks, func(entry *filer_pb.Entry) {
 		copyEntryToTarget(entry, srcEntry)
 		entry.Chunks = entryChunks
 		entry.RemoteEntry = nil // describes the remote object of the source's key

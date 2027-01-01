@@ -270,7 +270,22 @@ fn save_state_file(
     }
     use prost::Message;
     let buf = state.encode_to_vec();
-    std::fs::write(path, buf)
+    // Written beside it first: a write in place that is cut short loses the state.
+    let tmp = format!("{}.tmp", path);
+    let saved = std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            std::io::Write::write_all(&mut f, &buf)?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = saved {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = crate::storage::volume::fsync_dir(path) {
+        tracing::warn!("store state in {}: {}", path, e);
+    }
+    Ok(())
 }
 
 /// Load VolumeServerState from a state.pb file (matches Go's State.Load).
@@ -20137,30 +20152,62 @@ mod tests {
         assert_eq!(state.state_version.load(Ordering::Relaxed), 0);
         std::fs::remove_dir(&path).unwrap();
 
-        // Opening a FIFO to write waits for a reader, as a slow disk would.
-        let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // Opening a FIFO to write waits for a reader, as a slow disk would. It
+        // cannot be synced, so this save then fails.
+        let tmp_path = tmp.path().join("state.pb.tmp");
+        let fifo = std::ffi::CString::new(tmp_path.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
         let (finish, finished) = std::sync::mpsc::channel::<()>();
         let disk = std::thread::spawn(move || {
             let held = finished.recv_timeout(std::time::Duration::from_secs(10));
-            std::fs::read(&path).unwrap();
+            std::fs::read(&tmp_path).unwrap();
             held.is_ok()
         });
-        let saving = tokio::spawn(async move { service.set_state(enter()).await });
+        let service = Arc::new(service);
+        let saver = service.clone();
+        let saving = tokio::spawn(async move { saver.set_state(enter()).await });
         let mut published_early = false;
         for _ in 0..100 {
             published_early |= state.maintenance.load(Ordering::Relaxed);
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
         let _ = finish.send(());
-        let saved = saving.await.unwrap().unwrap().into_inner().state.unwrap();
+        saving.await.unwrap().unwrap_err();
         assert!(disk.join().unwrap(), "the save held the runtime worker");
         assert!(
-            !published_early,
+            !published_early && !state.maintenance.load(Ordering::Relaxed),
             "in maintenance before the state was saved"
         );
+        assert!(!path.exists() && !tmp.path().join("state.pb.tmp").exists());
+
+        let saved = service.set_state(enter()).await.unwrap();
+        let saved = saved.into_inner().state.unwrap();
+        assert_eq!(load_state_file(path.to_str().unwrap()), Some(saved.clone()));
         assert!(saved.maintenance && state.maintenance.load(Ordering::Relaxed));
         assert_eq!(state.state_version.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_save_replaces_the_state_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.pb");
+        let path = path.to_str().unwrap();
+        let old = volume_server_pb::VolumeServerState {
+            maintenance: true,
+            version: 1,
+        };
+        let new = volume_server_pb::VolumeServerState {
+            maintenance: false,
+            version: 2,
+        };
+        save_state_file(path, &old).unwrap();
+        let before = tmp.path().join("before");
+        std::fs::hard_link(path, &before).unwrap();
+        save_state_file(path, &new).unwrap();
+
+        assert_eq!(load_state_file(before.to_str().unwrap()), Some(old));
+        assert_eq!(load_state_file(path), Some(new));
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
     }
 
     /// A shard that fails to mount stops the batch, but the shards mounted

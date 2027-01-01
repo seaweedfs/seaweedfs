@@ -627,6 +627,27 @@ func TestDeclareAnswersWithoutCredentialsWhenTheVendIsRefused(t *testing.T) {
 	}
 }
 
+// A registered table whose location gets no credentials can still be described.
+func TestDescribeAnswersWithoutCredentialsWhenNothingIsVended(t *testing.T) {
+	h := newTestHarness(t)
+	h.server.SetCredentialVendor(emptyVendor{})
+	h.createBucket(t, "lnc", s3tables.FormatLance)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/lnc$ns/create", `{}`, http.StatusOK)
+	h.filer.Put("/buckets/lnc/ns", "events-${name}", nil)
+	h.filer.Put("/buckets/lnc/ns/events-${name}", versionsDir, nil)
+	h.filer.PutFile("/buckets/lnc/ns/events-${name}/"+versionsDir, "1.manifest", time.Now())
+	h.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$t/register", `{"location":"s3://lnc/ns/events-${name}"}`, http.StatusOK)
+
+	resp := decode[DescribeTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$t/describe", `{"vend_credentials":true}`, http.StatusOK))
+	if resp.Location != "s3://lnc/ns/events-${name}" || resp.StorageOptions["aws_endpoint"] != "http://127.0.0.1:8333" {
+		t.Fatalf("described %q %v", resp.Location, resp.StorageOptions)
+	}
+	if got, ok := resp.StorageOptions["aws_access_key_id"]; ok {
+		t.Errorf("vended %q", got)
+	}
+}
+
 // A declare may restate the dataset's own name path; any other location is refused.
 func TestDeclareTakesOnlyItsNamePath(t *testing.T) {
 	h := newTestHarness(t)

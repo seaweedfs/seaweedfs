@@ -23,6 +23,8 @@ packaging/
   modules-load.d/seaweedvfs.conf -> autoload module at boot
   modprobe.d/seaweedvfs.conf     -> module params (distributed_locks)
   scripts/                       -> package maintainer hooks (dkms add/build, etc.)
+  install.sh                     -> installs or upgrades from the newest release
+  set-version.sh                 -> sets the version of a release
   nfpm/*.yaml                    -> build deb + rpm from the same source
 ```
 
@@ -39,10 +41,36 @@ nfpm pkg -f seaweedfs-vfs-dkms.yaml -p deb -t out/   # + -p rpm
 nfpm pkg -f seaweedfs-vfs.yaml      -p deb -t out/   # + -p rpm
 ```
 
-Keep the `version` in the two nfpm specs and `dkms.conf` in sync with
-`SEAWEEDVFS_VERSION` in `kernel/seaweedvfs.c`.
+`packaging/set-version.sh X.Y.Z` writes the version into every file that carries
+it: the two nfpm specs, `dkms.conf` and `kernel/seaweedvfs.c`.
+
+## Release
+
+Push a tag:
+
+```bash
+git tag seaweed-vfs/v0.2.13 && git push origin seaweed-vfs/v0.2.13
+```
+
+[`seaweed-vfs-release.yml`](../../.github/workflows/seaweed-vfs-release.yml) takes
+the version from the tag, builds and signs the packages (module source, daemon, and
+precompiled modules for some kernels) and the node images
+`ghcr.io/seaweedfs/seaweedfs-vfs`, and publishes them as a release of this
+repository. Nothing is published unless everything was built. Started by hand, it
+only builds.
+
+Keep the `seaweed-vfs/` in the tag: a tag without a slash releases the servers.
 
 ## Install
+
+The newest release, or an upgrade to it:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/seaweedfs/seaweedfs/master/seaweed-vfs/packaging/install.sh \
+  | sudo FILER=10.0.0.1:18888 bash
+```
+
+Or from packages:
 
 ```bash
 apt install ./seaweedfs-vfs-dkms_0.1.2_all.deb ./seaweedfs-vfs_0.1.2_amd64.deb
@@ -64,9 +92,8 @@ Prereqs on the box (declared as package deps): `dkms`, `make`, `gcc`, the
 ## Source of the module
 
 The kernel module is GPL-2.0 and the daemon Apache-2.0; they talk over the
-`/dev/seaweedvfs` device, not by linking. The module is developed in
-[`seaweedfs/seaweedvfs-kmod`](https://github.com/seaweedfs/seaweedvfs-kmod),
-whose CI builds it across kernels 6.1 → current; `kernel/` is a copy of it.
+`/dev/seaweedvfs` device, not by linking. The source of the module is
+[`kernel/`](../kernel), and CI builds it across kernels 6.1 → current.
 
 ## Not done
 

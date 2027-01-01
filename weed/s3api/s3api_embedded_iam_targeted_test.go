@@ -777,14 +777,14 @@ func TestEmbeddedIamGroupRenameFailureKeepsOldGroup(t *testing.T) {
 	require.NotNil(t, iamErr)
 	assert.Equal(t, map[string][]string{"devs": {"guard"}, "eng": {"guard"}}, store.groups(t))
 
-	// A request that is gone still has its new group removed.
+	// A request that is gone is still completed.
 	api, store = newGroupWithInlinePolicy(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	store.cancelOnPolicy = cancel
 	_, iamErr = api.ExecuteAction(ctx, rename, false, "")
-	require.NotNil(t, iamErr)
-	assert.Equal(t, map[string][]string{"devs": {"guard"}}, store.groups(t))
+	require.Nil(t, iamErr)
+	assert.Equal(t, map[string][]string{"eng": {"guard"}}, store.groups(t))
 }
 
 func TestEmbeddedIamGroupNameIsReusedWithoutItsOldPolicies(t *testing.T) {

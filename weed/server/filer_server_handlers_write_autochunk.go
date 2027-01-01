@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -53,13 +54,15 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 	if err != nil {
 		errStr := err.Error()
 		switch {
+		case errors.Is(err, errScopePathNotCanonical):
+			writeJsonError(w, r, http.StatusBadRequest, err)
 		case errors.Is(err, ErrReadOnly):
 			writeJsonError(w, r, http.StatusInsufficientStorage, err)
 		case filer_pb.IsLockUnsettled(err):
 			writeJsonError(w, r, http.StatusServiceUnavailable, err)
 		case errors.Is(err, filer_pb.ErrBucketDeleted):
 			writeJsonError(w, r, http.StatusNotFound, err)
-		case errStr == constants.ErrMsgOperationNotPermitted:
+		case errStr == constants.ErrMsgOperationNotPermitted, status.Code(err) == codes.PermissionDenied:
 			writeJsonError(w, r, http.StatusForbidden, err)
 		case strings.HasPrefix(errStr, "read input:") || errStr == io.ErrUnexpectedEOF.Error():
 			writeJsonError(w, r, util.HttpStatusCancelled, err)
@@ -245,6 +248,10 @@ func (fs *FilerServer) requestChunkSize(query url.Values) int32 {
 
 func (fs *FilerServer) checkPermissions(ctx context.Context, r *http.Request, fileName string) error {
 	fullPath := fs.fixFilePath(ctx, r, fileName)
+	// a form without a usable file name
+	if fullPath == "/" || !util.FullPath(fullPath).IsClean() || !utf8.ValidString(fullPath) {
+		return fmt.Errorf("%w: %q", errScopePathNotCanonical, fullPath)
+	}
 	if fs.filer.FilerConf.MatchStorageRule(fullPath).ReadOnly {
 		return fmt.Errorf("%w: %s", ErrReadOnly, fullPath)
 	}
@@ -583,7 +590,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			Attr: filer.Attr{
 				Mtime:    time.Now(),
 				Crtime:   time.Now(),
-				Mode:     os.FileMode(mode),
+				Mode:     os.FileMode(mode) &^ os.ModeDir,
 				Uid:      OS_UID,
 				Gid:      OS_GID,
 				TtlSec:   so.TtlSeconds,
@@ -682,6 +689,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			replyerr = fmt.Errorf("entry %s changed during append; retry the request", path)
 			return
 		}
+		if replyerr = fs.keepGatewayAttributes(ctx, freshEntry, entry); replyerr != nil {
+			return
+		}
 		existingForWrite = freshEntry
 		condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
 			Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
@@ -710,6 +720,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			if replyerr != nil {
 				return
 			}
+		}
+		if replyerr = fs.keepStoredGatewayAttributes(ctx, entry); replyerr != nil {
+			return
 		}
 	}
 

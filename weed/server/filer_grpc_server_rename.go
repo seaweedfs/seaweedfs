@@ -455,6 +455,9 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 				return false, err
 			}
 		}
+		if err := fs.checkCatalogRename(ctx, oldEntry, newParent.Child(req.NewName)); err != nil {
+			return false, err
+		}
 		if err := fs.checkScopeWorm(ctx, string(oldParent.Child(req.OldName))); err != nil {
 			return false, err
 		}
@@ -620,6 +623,9 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 			} else if err != filer_pb.ErrNotFound {
 				return true, err
 			}
+		}
+		if err := fs.checkCatalogRename(ctx, oldEntry, newParent.Child(req.NewName)); err != nil {
+			return false, err
 		}
 		if err := fs.checkScopeWorm(ctx, string(oldParent.Child(req.OldName))); err != nil {
 			return false, err

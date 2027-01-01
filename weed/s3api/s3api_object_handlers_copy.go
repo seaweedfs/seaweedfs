@@ -270,7 +270,8 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	// object tags can still flip on a tag-conditioned Allow, so when a bucket
 	// policy exists the tag-aware recheck gets the last word.
 	if errCode := s3a.authorizeCopySource(r, srcBucket, srcObject, srcVersionId); errCode != s3err.ErrNone {
-		if s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, srcBucket, srcObject, srcVersionId, string(s3_constants.ACTION_READ), "CopyObjectHandler") != s3err.ErrNone {
+		recheck := s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, srcBucket, srcObject, srcVersionId, string(s3_constants.ACTION_READ), "CopyObjectHandler")
+		if errCode = recheckedErrorCode(errCode, recheck); errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
@@ -471,6 +472,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			if errCode := s3a.copySourceErrorCode(srcBucket, srcObject, srcVersionId, currentEntry, currentErr); errCode != s3err.ErrNone {
 				return errCode
 			}
+			if errCode := s3a.checkInPlaceWrite(dstBucket); errCode != s3err.ErrNone {
+				return errCode
+			}
 			// Report the snapshot this attempt actually read, not the first
 			// resolution — a retry may observe a different source entry.
 			copySourceVersionId = resolveCopySourceVersionId(srcVersionId, srcVersioningState, currentEntry)
@@ -554,26 +558,29 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 				return s3err.ErrNone
 			}
 			var finErr error
-			dstVersionId, etag, logTsNs, finErr = s3a.finalizeCopyDestination("", dstBucket, dstObject, dstVersioningState, updatedEntry, nil)
+			dstVersionId, etag, logTsNs, finErr = s3a.finalizeCopyDestination("", dstBucket, dstObject, dstVersioningState, updatedEntry, nil, replaceGuard{replaced: entryUnchanged(rawEntry)})
+			if errors.Is(finErr, errReplacedEntryChanged) {
+				return s3err.ErrConditionalRequestConflict
+			}
 			if finErr != nil {
 				return filerErrorToS3Error(finErr)
 			}
 			return s3err.ErrNone
 		}
 		var updateCode s3err.ErrorCode
-		if owner != "" {
-			// A rejected snapshot has not mutated the object. Re-read and
-			// revalidate on bounded conflicts, without an unconditional fallback.
-			for attempt := 0; attempt < 3; attempt++ {
+		// A rejected snapshot has not mutated the object. Re-read and
+		// revalidate on bounded conflicts, without an unconditional fallback.
+		for attempt := 0; attempt < 3; attempt++ {
+			if owner != "" {
 				updateCode = selfCopyBody()
-				if updateCode != s3err.ErrConditionalRequestConflict {
-					break
-				}
+			} else {
+				updateCode = s3a.withObjectWriteLock(dstBucket, dstObject, func() s3err.ErrorCode {
+					return s3a.checkConditionalHeaders(r, dstBucket, dstObject)
+				}, selfCopyBody)
 			}
-		} else {
-			updateCode = s3a.withObjectWriteLock(dstBucket, dstObject, func() s3err.ErrorCode {
-				return s3a.checkConditionalHeaders(r, dstBucket, dstObject)
-			}, selfCopyBody)
+			if updateCode != s3err.ErrConditionalRequestConflict {
+				break
+			}
 		}
 		if updateCode != s3err.ErrNone {
 			keepAlive.writeError(updateCode)
@@ -673,7 +680,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	if strings.HasSuffix(dstObject, "/") {
 		dstMime := resolveDestinationMime(r.Header, copySourceContentType(entry), replaceMeta)
 		setCopySourceVersionId(w, copySourceVersionId)
-		s3a.copyToDirectoryMarker(w, r, entry, dstMeta.Extended, dstMime, dstBucket, dstObject, t)
+		s3a.copyToDirectoryMarker(w, r, dstPolicyReq, entry, dstMeta.Extended, dstMime, dstBucket, dstObject, t)
 		return
 	}
 
@@ -812,8 +819,23 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 
 	writeAttempted := false
 	owner := s3a.objectWriteOwner(dstBucket, dstObject)
-	checkDestination := func() s3err.ErrorCode {
+	replacedPath := ""
+	if dstVersioningState != s3_constants.VersioningEnabled {
+		replacedPath = s3a.toFilerPath(dstBucket, dstObject)
+	}
+	replace, finalizeCode := s3a.newReplaceCheck(dstPolicyReq, dstBucket, dstObject, replacedPath)
+	if finalizeCode != s3err.ErrNone {
+		s3a.deleteCopiedChunks(copiedChunks)
+		keepAlive.writeError(finalizeCode)
+		return
+	}
+	var guard replaceGuard
+	checkAgain, replacedChanged := false, false
+	checkDestination := func() (errCode s3err.ErrorCode) {
 		if errCode := s3a.recheckTagConditionedPolicyWithLookup(dstPolicyReq, dstBucket, dstObject, "", string(s3_constants.ACTION_WRITE), "CopyObjectHandler"); errCode != s3err.ErrNone {
+			return errCode
+		}
+		if guard, errCode = s3a.mayReplace(replace, checkAgain); errCode != s3err.ErrNone {
 			return errCode
 		}
 		return s3a.checkConditionalHeaders(r, dstBucket, dstObject)
@@ -822,7 +844,15 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		// Headers that do not parse are refused by checkDestination.
 		cond, _ := buildWriteCondition(r)
 		var finalizeErr error
-		dstVersionId, etag, logTsNs, finalizeErr = s3a.finalizeCopyDestination(owner, dstBucket, dstObject, dstVersioningState, dstEntry, cond)
+		dstVersionId, etag, logTsNs, finalizeErr = s3a.finalizeCopyDestination(owner, dstBucket, dstObject, dstVersioningState, dstEntry, cond, guard)
+		if errors.Is(finalizeErr, errReplacedEntryChanged) || guard.isSet() && errors.Is(finalizeErr, errObjectPrecondition) {
+			// Either the request's condition failed or the guard.
+			if errCode := s3a.checkConditionalHeaders(r, dstBucket, dstObject); errCode != s3err.ErrNone {
+				return errCode
+			}
+			replacedChanged = true
+			return s3err.ErrServiceUnavailable
+		}
 		if errors.Is(finalizeErr, errObjectPrecondition) {
 			return s3err.ErrPreconditionFailed
 		}
@@ -838,11 +868,13 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	// The owner checks the condition again and commits under its lock of the key.
 	// In a suspended bucket the condition is checked here only, so copies take
 	// turns there.
-	var finalizeCode s3err.ErrorCode
-	if owner == "" || dstVersioningState == s3_constants.VersioningSuspended {
-		finalizeCode = s3a.withObjectWriteLock(dstBucket, dstObject, checkDestination, commit)
-	} else if finalizeCode = checkDestination(); finalizeCode == s3err.ErrNone {
-		finalizeCode = commit()
+	for attempt := 0; attempt == 0 || replacedChanged && attempt < replaceAttempts; attempt++ {
+		checkAgain, replacedChanged = attempt > 0, false
+		if owner == "" || dstVersioningState == s3_constants.VersioningSuspended {
+			finalizeCode = s3a.withObjectWriteLock(dstBucket, dstObject, checkDestination, commit)
+		} else if finalizeCode = checkDestination(); finalizeCode == s3err.ErrNone {
+			finalizeCode = commit()
+		}
 	}
 	if finalizeCode != s3err.ErrNone {
 		// A lock, precondition or format lookup failure precedes any entry
@@ -975,14 +1007,18 @@ func copyEntryToTarget(dst, src *filer_pb.Entry) {
 	dst.WormEnforcedAtTsNs = src.WormEnforcedAtTsNs
 }
 
+// errReplacedEntryChanged is a copy refused because the guard on the entry that it
+// replaces no longer held.
+var errReplacedEntryChanged = errors.New("replaced entry changed before the copy commit")
+
 var errCopyVersionLookup = errors.New("look up destination version format before copy commit")
 
 // finalizeCopyDestination commits the copy's destination entry on the key's
 // write owner, or without an owner under the caller's object write lock. Unless
-// versioning is suspended, cond must hold on the current object there. It
-// returns the filer's stamp of the commit, 0 when the write path does not
+// versioning is suspended, cond must hold on the current object there, and so must
+// guard. It returns the filer's stamp of the commit, 0 when the write path does not
 // return one.
-func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucket, dstObject, dstVersioningState string, dstEntry *filer_pb.Entry, cond *filer_pb.WriteCondition) (versionId string, etag string, logTsNs int64, err error) {
+func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucket, dstObject, dstVersioningState string, dstEntry *filer_pb.Entry, cond *filer_pb.WriteCondition, guard replaceGuard) (versionId string, etag string, logTsNs int64, err error) {
 	normalizedObject := s3_constants.NormalizeObjectKey(dstObject)
 	dstPath := util.FullPath(fmt.Sprintf("%s/%s", s3a.bucketDir(dstBucket), normalizedObject))
 	dstDir, dstName := dstPath.DirAndName()
@@ -1011,28 +1047,34 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 		versionFileName := s3a.getVersionFileName(versionId)
 		versionObjectPath := normalizedObject + s3_constants.VersionsFolder + "/" + versionFileName
 
-		if owner != "" {
+		// Only a transaction can check the version that is the latest, so a guard on it
+		// needs one without an owner too, where a filer forwards it.
+		if owner != "" || guard.current != nil {
 			// One transaction writes the version file and makes it the latest. A
 			// version committed since versionsEntry was read may order after this
 			// one: the commit is refused then, and repeated with a new id. A
 			// conditional copy never commits without that guard.
 			versionsDir := string(dstPath) + s3_constants.VersionsFolder
+			request, conditionKey, altKey := guard.inRequest(cond, versionsDir)
 			for attempt := 1; ; attempt++ {
 				versionEntry := &filer_pb.Entry{Name: s3a.getVersionFileName(versionId)}
 				copyEntryToTarget(versionEntry, dstEntry)
-				var guard *filer_pb.WriteCondition
+				var latestGuard *filer_pb.WriteCondition
 				if attempt <= maxLatestGuardAttempts {
-					guard = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+					latestGuard = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
 						Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: versionsEntry,
 					}}}
 				}
-				resp, err := s3a.routedPut(owner, s3a.objectRouteKey(dstBucket, normalizedObject), string(dstPath), versionsDir+"/"+versionEntry.Name, versionEntry, cond, "", versionsDir, true, guard, versionsDir, []*filer_pb.ObjectMutation{
+				resp, err := s3a.routedPut(owner, s3a.objectRouteKey(dstBucket, normalizedObject), string(dstPath), versionsDir+"/"+versionEntry.Name, versionEntry, request, conditionKey, altKey, altKey != "", latestGuard, versionsDir, []*filer_pb.ObjectMutation{
 					s3a.latestPointerRecompute(dstBucket, normalizedObject, useInvertedFormat, "", true),
 				})
+				if owner == "" && status.Code(err) == codes.Unimplemented {
+					break
+				}
 				if err != nil {
 					return "", "", 0, err
 				}
-				if guard != nil && resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && resp.FailedMutation != nil && *resp.FailedMutation == 0 {
+				if latestGuard != nil && resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && resp.FailedMutation != nil && *resp.FailedMutation == 0 {
 					if cond != nil && attempt == maxLatestGuardAttempts {
 						return "", "", 0, errLatestVersionChanged
 					}
@@ -1080,12 +1122,12 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 		if owner != "" {
 			finalize = s3a.suspendedNullFinalize(dstBucket, normalizedObject)
 		}
-		// Without cond: the owner would check it on the null object even where a
-		// version is current. The gateway has checked it on the current version.
+		// Without cond, which the gateway has checked on the current version.
+		request, conditionKey, altKey := guard.inRequest(nil, "")
 		if logTsNs, err = s3a.writeMultipartObject(owner, s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
-		}, nil, nil, "", finalize); err != nil {
-			return "", "", 0, err
+		}, &uploadRemovalTxn{conditionKey: conditionKey, putCondition: guard.replaced}, request, altKey, finalize); err != nil {
+			return "", "", 0, replacedEntryError(err)
 		}
 
 		// A routed write finalized in its transaction.
@@ -1105,14 +1147,24 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 		// Copy source reads resolve on the key's write owner, so a copy
 		// destination must commit there too — a destination written to the
 		// default filer is invisible to the next copy until replication.
+		request, replaced := joinGuard(cond, guard.replaced)
 		if logTsNs, err = s3a.writeMultipartObject(owner, s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
-		}, nil, cond, "", nil); err != nil {
-			return "", "", 0, err
+		}, &uploadRemovalTxn{putCondition: replaced}, request, "", nil); err != nil {
+			return "", "", 0, replacedEntryError(err)
 		}
 
 		return "", etag, logTsNs, nil
 	}
+}
+
+// replacedEntryError names the refused precondition of a PUT or a create for a copy,
+// which has no upload directory.
+func replacedEntryError(err error) error {
+	if errors.Is(err, errUploadRemoved) || errors.Is(err, filer_pb.ErrPreconditionFailed) {
+		return errReplacedEntryChanged
+	}
+	return err
 }
 
 func (s3a *S3ApiServer) rollbackCopyVersion(bucket, versionObjectPath string) error {
@@ -1306,7 +1358,8 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 	// UploadPartCopy requires s3:GetObject on the source. The Auth middleware
 	// only verified s3:PutObject (s3:UploadPart) on the destination.
 	if errCode := s3a.authorizeCopySource(r, srcBucket, srcObject, srcVersionId); errCode != s3err.ErrNone {
-		if s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, srcBucket, srcObject, srcVersionId, string(s3_constants.ACTION_READ), "CopyObjectPartHandler") != s3err.ErrNone {
+		recheck := s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, srcBucket, srcObject, srcVersionId, string(s3_constants.ACTION_READ), "CopyObjectPartHandler")
+		if errCode = recheckedErrorCode(errCode, recheck); errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
@@ -2388,7 +2441,13 @@ func (s3a *S3ApiServer) decryptChunkVolumeCipher(data []byte, chunk *filer_pb.Fi
 		return nil, fmt.Errorf("decrypt volume cipher: %w", err)
 	}
 	if chunk.IsCompressed {
-		if decrypted, err = util.DecompressData(decrypted); err != nil {
+		gz, err := util.NewGzipReader(bytes.NewReader(decrypted), math.MaxUint32)
+		if err != nil {
+			return nil, fmt.Errorf("decompress chunk: %w", err)
+		}
+		defer gz.Close()
+		// a truncated chunk's needle can hold more than the chunk's recorded size
+		if decrypted, err = io.ReadAll(io.LimitReader(gz, int64(min(chunk.Size, math.MaxUint32)))); err != nil {
 			return nil, fmt.Errorf("decompress chunk: %w", err)
 		}
 	}
@@ -2421,6 +2480,14 @@ func (s3a *S3ApiServer) downloadChunkData(srcUrls []string, fileId string, offse
 	if len(srcUrls) == 0 {
 		return nil, fmt.Errorf("download chunk %s: no source location", fileId)
 	}
+	if len(cipherKey) > 0 {
+		// an encrypted chunk is one needle, never a list of others
+		needleUrls := make([]string, len(srcUrls))
+		for i, srcUrl := range srcUrls {
+			needleUrls[i] = util_http.AppendQueryParameter(srcUrl, "cm", "false")
+		}
+		srcUrls = needleUrls
+	}
 	var errs []error
 	for len(srcUrls) > 0 {
 		chunkData, srcUrl, err := downloadChunkDataFrom(srcUrls, fileId, offset, size, cipherKey)
@@ -2442,7 +2509,7 @@ func downloadChunkDataFrom(srcUrls []string, fileId string, offset, size int64, 
 	header, wanted := copySourceRange(offset, size), size
 	if len(cipherKey) > 0 {
 		// Only the replica knows how long the ciphertext is.
-		header, wanted = nil, 0
+		header, wanted = http.Header{"Accept-Encoding": {"gzip"}}, 0
 	}
 	resp, srcUrl, err := openCopySource(context.Background(), srcUrls, filer.JwtForVolumeServer(fileId), header, wanted)
 	if err != nil {
@@ -2469,6 +2536,11 @@ func downloadChunkDataFrom(srcUrls []string, fileId string, offset, size int64, 
 	// A compressed ciphertext has no expected length; the GCM tag catches a
 	// truncated or diverged needle instead.
 	if len(cipherKey) > 0 {
+		if resp.Header.Get("Content-Encoding") == "gzip" {
+			if chunkData, err = util_http.GunzipCiphertext(chunkData); err != nil {
+				return nil, srcUrl, fmt.Errorf("download chunk %s: %w", srcUrl, err)
+			}
+		}
 		if _, err := util.Decrypt(chunkData, util.CipherKey(cipherKey)); err != nil {
 			return nil, srcUrl, fmt.Errorf("download chunk %s: %d encrypted bytes do not decrypt: %w", srcUrl, len(chunkData), err)
 		}

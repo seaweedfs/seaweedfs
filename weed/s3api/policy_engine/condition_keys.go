@@ -1,8 +1,10 @@
 package policy_engine
 
 import (
+	"fmt"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -121,6 +123,32 @@ func AddIdentityClaims(requestContext, claims map[string]interface{}) {
 			requestContext["jwt:"+name] = value
 		}
 	}
+}
+
+// ClaimValues returns what a condition compares for a claim: its value, or those of a list.
+func ClaimValues(claim interface{}) []string {
+	switch v := claim.(type) {
+	case nil:
+		return nil
+	case []string:
+		return v
+	case []interface{}:
+		values := make([]string, len(v))
+		for i, item := range v {
+			values[i] = claimString(item)
+		}
+		return values
+	}
+	return []string{claimString(claim)}
+}
+
+// claimString writes a claim as text, and a number, which JSON has as a float64, without
+// an exponent if it is a whole one.
+func claimString(claim interface{}) string {
+	if v, ok := claim.(float64); ok && v == float64(int64(v)) {
+		return strconv.FormatInt(int64(v), 10)
+	}
+	return fmt.Sprintf("%v", claim)
 }
 
 // CopySourceKey has the object that a request copies as its value, as bucket/key.

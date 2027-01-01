@@ -1541,13 +1541,6 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
         function showErrorMessage(message) {
             showAlert(message, 'error');
         }
-
-        function escapeHtml(text) {
-            if (!text) return '';
-            const div = document.createElement('div');
-            div.textContent = text;
-            return div.innerHTML;
-        }
     </script>
 }
 

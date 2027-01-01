@@ -679,12 +679,7 @@ func TestHeartbeatOnceRedialsPromptlyAfterLosingRegisteredStream(t *testing.T) {
 // Once the loss is a pulse old, a master that is still down is redialed at the
 // pulse pace again.
 func TestHeartbeatOnceKeepsPulseBackoffOnceLossIsOld(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	down := fakeMasterAddress(lis.Addr())
-	lis.Close()
+	down := downMaster()
 	vs := newHeartbeatTestVolumeServer(t)
 	vs.SeedMasterNodes = []pb.ServerAddress{down}
 	vs.pulsePeriod = 3 * time.Second
@@ -1108,7 +1103,7 @@ func TestHeartbeatAcceptsAnAnswerNamingAMasterWhoseSkipRanOutDuringTheLookup(t *
 // out during the lookup makes the others skipped again: an answer naming one
 // of them is passed over, not published.
 func TestHeartbeatPassesOverAMasterSkippedAgainDuringTheLookup(t *testing.T) {
-	down := downMaster(t)
+	down := downMaster()
 	slow := gatedFollower(down)
 	slowAddr := startFakeMasterServerForLeaderLookup(t, slow)
 	vs := newHeartbeatTestVolumeServer(t)
@@ -1196,15 +1191,8 @@ func TestHeartbeatDoesNotAskAMasterSkippedAgainDuringTheLookup(t *testing.T) {
 }
 
 // downMaster returns the address of a master whose port refuses connections.
-func downMaster(t *testing.T) pb.ServerAddress {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	down := fakeMasterAddress(lis.Addr())
-	lis.Close()
-	return down
+func downMaster() pb.ServerAddress {
+	return fakeMasterAddress(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: refusedPort})
 }
 
 // skipSilentMaster has vs skip silent as if a stream to it had just gone
@@ -1222,7 +1210,7 @@ func TestHeartbeatAsksAroundTheSilentMasterWhenAnotherMasterFails(t *testing.T) 
 	successor := pb.ServerAddress("successor.example.com:9333.19333")
 	knowing := &namingFollower{}
 	knowing.name(successor)
-	failing := downMaster(t)
+	failing := downMaster()
 	vs := newHeartbeatTestVolumeServer(t)
 	vs.SeedMasterNodes = []pb.ServerAddress{silentAddr, failing, startFakeMasterServerForLeaderLookup(t, knowing)}
 	vs.pulsePeriod = 5 * time.Second
@@ -1242,7 +1230,7 @@ func TestHeartbeatAsksAroundTheSilentMasterWhenAnotherMasterFails(t *testing.T) 
 // A follower that still names the master skipped for silence redirects the
 // loop to it, which then asks about it, but lookups are not sent there.
 func TestHeartbeatDoesNotPublishARedirectToTheSilentMaster(t *testing.T) {
-	silentAddr := downMaster(t)
+	silentAddr := downMaster()
 	follower := &namingFollower{}
 	follower.name(silentAddr)
 	followerAddr := startFakeMasterServerForLeaderLookup(t, follower)
@@ -1262,7 +1250,7 @@ func TestHeartbeatDoesNotPublishARedirectToTheSilentMaster(t *testing.T) {
 // A master that takes the lookup and never answers uses up only its share of
 // the time, so the master after it, which names the new leader, is asked too.
 func TestHeartbeatAsksPastAMasterThatNeverAnswersTheLookup(t *testing.T) {
-	silentAddr := downMaster(t)
+	silentAddr := downMaster()
 	successor := pb.ServerAddress("successor.example.com:9333.19333")
 	knowing := &namingFollower{}
 	knowing.name(successor)
@@ -1561,5 +1549,19 @@ func TestStuckVolumeKeepalivesStopOnLeave(t *testing.T) {
 	keepalivesWithin(master, pulse/2) // those sent before
 	if sent := keepalivesWithin(master, 4*pulse); len(sent) > 0 {
 		t.Fatalf("%d keepalives after the server left", len(sent))
+	}
+}
+
+// A volume server without masters starts, and heartbeat says that it has none.
+func TestCheckWithMasterWithoutMasters(t *testing.T) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		(&VolumeServer{}).checkWithMaster()
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("waits for a master, and has none to ask")
 	}
 }
