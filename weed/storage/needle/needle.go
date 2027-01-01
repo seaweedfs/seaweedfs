@@ -134,7 +134,7 @@ func isJpeg(fileName, mimeType string) bool {
 // Decompress replaces gzipped data with the bytes it holds, at most sizeLimit
 // of them, and fixes the orientation that could not be read before.
 func (n *Needle) Decompress(fixJpgOrientation bool, sizeLimit int64) error {
-	reader, err := util.NewGzipReader(bytes.NewReader(n.Data))
+	reader, err := util.NewGzipReader(bytes.NewReader(n.Data), sizeLimit+1)
 	if err != nil {
 		return fmt.Errorf("decompress needle %s: %w", n.Id, err)
 	}
