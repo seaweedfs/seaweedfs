@@ -693,6 +693,7 @@ func TestConcurrentProviderChangesAreAllKept(t *testing.T) {
 	created, refused := "first", errs[1]
 	if errs[0] != nil {
 		created, refused = "second", errs[0]
+		assert.NoError(t, errs[1], "neither server created the provider")
 	}
 	assert.ErrorIs(t, refused, ErrOIDCProviderAlreadyExists, "two servers created the same provider")
 
