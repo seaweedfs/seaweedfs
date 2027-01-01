@@ -3220,6 +3220,17 @@ fn range_content_range(r: HttpRange, total: i64) -> String {
     format!("bytes {}-{}/{}", r.start, r.start + r.length - 1, total)
 }
 
+/// The Content-Type of every part of a multipart/byteranges reply. The reply is
+/// built in memory, so a type longer than a needle can store, from the request
+/// or a chunk manifest, is not repeated for each range.
+fn byteranges_part_content_type(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() < 256)
+        .unwrap_or("application/octet-stream")
+}
+
 fn range_error_response(mut headers: HeaderMap, msg: &str) -> Response {
     // net/http.Error resets Content-Type and sets nosniff even when a
     // caller already set the object's MIME type.
@@ -3291,11 +3302,7 @@ fn handle_range_request_with(
     } else {
         // Multi-range: build multipart/byteranges response
         let boundary = "SeaweedFSBoundary";
-        let content_type = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_string();
+        let content_type = byteranges_part_content_type(&headers).to_string();
 
         let mut body = Vec::new();
         for (i, r) in ranges.iter().enumerate() {
@@ -3434,11 +3441,7 @@ fn handle_range_request_from_source(
     }
 
     let boundary = "SeaweedFSBoundary";
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_string();
+    let content_type = byteranges_part_content_type(&headers).to_string();
 
     let mut body = Vec::new();
     for (i, r) in ranges.iter().enumerate() {
@@ -13836,6 +13839,45 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(headers["Content-Range"], "bytes */24");
         assert_eq!(fetched(), [0, 0, 0]);
+    }
+
+    /// A long Content-Type, asked for by the client or named by a manifest, is
+    /// not repeated in every part of a multi-range reply.
+    #[tokio::test]
+    async fn test_multi_range_parts_do_not_repeat_a_long_content_type() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let data = vec![b'x'; 1000];
+        let long = format!("a/{}", "b".repeat(4096));
+        let plain = put_test_needle(&state, 0x6e7a_0911, &data);
+        let gz = try_gzip_data(&data).unwrap();
+        let gzipped = put_test_needle_with(&state, 0x6e7a_0912, &gz, |n| n.set_is_compressed());
+        let manifest = |mime: &str| {
+            format!(
+                r#"{{"mime":"{mime}","size":1000,"chunks":[{{"fid":"{}","offset":0,"size":1000}}]}}"#,
+                &plain[1..]
+            )
+        };
+        let short_mime = put_manifest(&state, 0x6e7a_0913, &manifest("text/plain"));
+        let long_mime = put_manifest(&state, 0x6e7a_0914, &manifest(&long));
+        let range = format!("bytes={}", vec!["0-0"; 300].join(","));
+
+        let asked = |path: &str, ty: &str| format!("{path}?response-content-type={ty}");
+        for (path, part_type) in [
+            (asked(&plain, "text/css"), "text/css"),
+            (asked(&plain, &long), "application/octet-stream"),
+            (asked(&gzipped, &long), "application/octet-stream"),
+            (short_mime, "text/plain"),
+            (long_mime, "application/octet-stream"),
+        ] {
+            let (status, _, body) =
+                send_read(&state, Method::GET, &path, Some(range.as_bytes())).await;
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+            assert!(body.len() < 300 * 200, "{} bytes", body.len());
+            let body = String::from_utf8(body).unwrap();
+            let part = format!("Content-Type: {part_type}\r\nContent-Range: bytes 0-0/1000\r\n");
+            assert_eq!(body.matches(&part).count(), 300);
+        }
     }
 
     /// Ranges served from fetched chunks read what assembly would: clamped
