@@ -908,7 +908,11 @@ func (s *Server) readMetadataEntry(ctx context.Context, entry *filer_pb.Entry) (
 	}
 	var buf bytes.Buffer
 	lookup := &lookupFileIDAdapter{fn: filer.LookupFn(fullClient)}
-	if err := filer.StreamContent(lookup, &buf, entry.GetChunks(), 0, int64(filer.FileSize(entry))); err != nil {
+	stream, err := filer.PrepareStreamContentWithThrottler(ctx, lookup, filer.JwtForVolumeServer, entry.GetChunks(), 0, int64(filer.FileSize(entry)), 0)
+	if err == nil {
+		err = stream(&buf)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", entry.Name, err)
 	}
 	return buf.Bytes(), nil

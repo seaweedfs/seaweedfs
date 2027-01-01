@@ -25,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/twmb/avro"
 	"github.com/twmb/avro/ocf"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -806,5 +807,49 @@ func TestRepairLimitsTheManifestsOfACommit(t *testing.T) {
 	}
 	if want := []string{dir + "small.avro", dir + "m.avro", dir + "small.avro", dir + "large.avro"}; !slices.Equal(store.loads, want) {
 		t.Errorf("loaded %v, want %v", store.loads, want)
+	}
+}
+
+// oneVolume locates every volume on one server.
+type oneVolume struct {
+	filer_pb.SeaweedFilerClient
+	url string
+}
+
+func (o oneVolume) LookupVolume(_ context.Context, in *filer_pb.LookupVolumeRequest, _ ...grpc.CallOption) (*filer_pb.LookupVolumeResponse, error) {
+	locations := map[string]*filer_pb.Locations{}
+	for _, id := range in.VolumeIds {
+		locations[id] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: o.url}}}
+	}
+	return &filer_pb.LookupVolumeResponse{LocationsMap: locations}, nil
+}
+
+func TestReadFromAHangingVolumeServerEnds(t *testing.T) {
+	finished := make(chan struct{})
+	hanging := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1000")
+		w.Write(make([]byte, 10))
+		w.(http.Flusher).Flush()
+		<-finished
+	}))
+	defer hanging.Close()
+	defer close(finished)
+	files := newMemFiler()
+	files.SeaweedFilerClient = oneVolume{url: strings.TrimPrefix(hanging.URL, "http://")}
+	server := &Server{filerClient: files}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := server.readMetadataEntry(ctx, &filer_pb.Entry{Name: "m.avro", Attributes: &filer_pb.FuseAttributes{FileSize: 1000}, Chunks: []*filer_pb.FileChunk{{FileId: "1,0100000000", Size: 1000, ModifiedTsNs: 1}}})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("readMetadataEntry: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the read goes on after its context has ended")
 	}
 }
