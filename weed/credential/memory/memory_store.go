@@ -8,6 +8,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 func init() {
@@ -110,7 +111,7 @@ func (store *MemoryStore) GetServiceAccountByAccessKey(ctx context.Context, acce
 	defer store.mu.RUnlock()
 
 	if id, ok := store.serviceAccountAccessKeys[accessKey]; ok {
-		return store.serviceAccounts[id], nil
+		return proto.Clone(store.serviceAccounts[id]).(*iam_pb.ServiceAccount), nil
 	}
 	return nil, credential.ErrAccessKeyNotFound
 }
