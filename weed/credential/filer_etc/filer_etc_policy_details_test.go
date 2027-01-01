@@ -2,6 +2,7 @@ package filer_etc
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 
@@ -194,6 +195,59 @@ func TestPolicyDetailsNextToTheDeletionFromTheOldFile(t *testing.T) {
 			names, err := store.ListPolicyNames(ctx)
 			require.NoError(t, err)
 			assert.Equal(t, []string{"other"}, names)
+		})
+	}
+}
+
+// What changeStoredPolicy finds when it looks at the file of all policies again.
+func TestPolicyDetailsAfterTheNewFileIsWritten(t *testing.T) {
+	ctx := context.Background()
+	old, replacement := testPolicyDocument("s3:GetObject", "arn:aws:s3:::b/*"), testPolicyDocument("s3:PutObject", "arn:aws:s3:::b/*")
+	failed := errors.New("no filer")
+	for name, tt := range map[string]struct {
+		meanwhile func(store *FilerEtcStore) error
+		want      error
+		document  policy_engine.PolicyDocument
+		tags      []string
+	}{
+		"a policy created in place of the deleted one stays": {
+			func(store *FilerEtcStore) error {
+				if err := store.DeletePolicy(ctx, "old"); err != nil {
+					return err
+				}
+				return store.CreatePolicyWithDetails(ctx, "old", replacement, credential.PolicyDetails{Tags: []*iam_pb.UserTag{{Key: "new"}}})
+			},
+			credential.ErrPolicyNotFound, replacement, []string{"new"},
+		},
+		"the policy is as it was if that fails": {func(*FilerEtcStore) error { return failed }, failed, old, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, server := newPolicyTestStoreWithServer(t)
+			another := &FilerEtcStore{filerAddressFunc: store.filerAddressFunc, grpcDialOption: store.grpcDialOption}
+			policies := newPoliciesCollection()
+			policies.Policies["old"] = old
+			require.NoError(t, store.saveLegacyPoliciesCollection(ctx, policies))
+			var ran atomic.Bool
+			server.mu.Lock()
+			server.beforeLookup = func(_ context.Context, _, name string) error {
+				server.mu.RLock()
+				_, written := server.entries[filerEntryKey(filer.IamConfigDirectory+"/"+IamPoliciesDirectory, "old.json")]
+				server.mu.RUnlock()
+				if name == filer.IamPoliciesFile && written && ran.CompareAndSwap(false, true) {
+					return tt.meanwhile(another)
+				}
+				return nil
+			}
+			server.mu.Unlock()
+
+			assert.ErrorContains(t, store.ChangePolicyDetails(ctx, "old", addTag("a")), tt.want.Error())
+			assert.True(t, ran.Load())
+			document, err := store.GetPolicy(ctx, "old")
+			require.NoError(t, err)
+			assert.Equal(t, &tt.document, document)
+			details, err := store.GetPolicyDetails(ctx, "old")
+			require.NoError(t, err)
+			assert.Equal(t, tt.tags, tagKeys(details))
 		})
 	}
 }
