@@ -362,7 +362,7 @@ func (s *folderSweep) flush(ctx context.Context, f *Filer) {
 // It reports whether a newer descendant keeps dir alive — the caller then
 // keeps the dir entry itself.
 func (f *Filer) sweepReplayedFolder(ctx context.Context, dir util.FullPath, message *filer_pb.EventNotification, commitTsNs, streamTsNs int64, sweep *folderSweep) (kept bool, err error) {
-	keepRemote := IsMetadataOnlyDelete(message.OldEntry)
+	keepRemote := KeepsRemoteFolder(message.OldEntry)
 	deleteRemote := !keepRemote && !message.GetIsFromOtherCluster()
 	lastFileName := ""
 	for {
@@ -460,7 +460,7 @@ func (f *Filer) deleteSweptChild(ctx context.Context, sub *Entry, message *filer
 			f.remoteTombstones.addFromEvent(string(sub.FullPath), sub.IsDirectory(), commitTsNs, streamTsNs)
 		}
 	}
-	if deleteRemote && !sub.IsDirectory() {
+	if deleteRemote && (!sub.IsDirectory() || sub.holdsPrefixObject()) {
 		if remoteErr := f.deleteSweptEntryRemote(ctx, sub); remoteErr != nil {
 			return false, fmt.Errorf("remote delete %s: %w", sub.FullPath, remoteErr)
 		}

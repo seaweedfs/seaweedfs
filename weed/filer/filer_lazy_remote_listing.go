@@ -128,7 +128,11 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 				return nil
 			}
 
-			if existingEntry == nil && f.isRemoteDeletionPending(persistCtx, childPath, mountDir) {
+			deletedPath := childPath
+			if isDirectory {
+				deletedPath += "/" // the object of the same name can be deleted by itself
+			}
+			if existingEntry == nil && f.isRemoteDeletionPending(persistCtx, deletedPath, mountDir) {
 				return nil
 			}
 
@@ -223,7 +227,7 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 				}
 				if saveErr := f.CreateEntry(persistCtx, entry, nil, false, false, nil, true, f.MaxFilenameLength); saveErr != nil {
 					glog.Warningf("maybeLazyListFromRemote: persist %s: %v", childPath, saveErr)
-				} else if f.isRemoteDeletionPending(persistCtx, childPath, mountDir) {
+				} else if f.isRemoteDeletionPending(persistCtx, deletedPath, mountDir) {
 					// a delete landed between the check above and the insert
 					f.retractLazyRemoteEntry(persistCtx, entry)
 				}

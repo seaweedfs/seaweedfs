@@ -83,6 +83,7 @@ func TestDeleteKeepsWhatOnlyTheTargetHas(t *testing.T) {
 	const later = "4070908800" // 2099
 	emptied := entryAt("d", true, 1, filer.ExtEmptyFolderDeleteKey, "true")
 	emptiedRemote := entryAt("d", true, 1, filer.ExtEmptyFolderDeleteKey, "true", filer.ExtKeepRemoteObjectKey, "true")
+	emptiedObject := entryAt("d", true, 1, filer.ExtEmptyFolderDeleteKey, "true", filer.ExtKeepRemoteObjectKey, "folder")
 	for _, test := range []struct {
 		name     string
 		deleted  *filer_pb.Entry // on the source
@@ -96,6 +97,8 @@ func TestDeleteKeepsWhatOnlyTheTargetHas(t *testing.T) {
 		{name: "folder written to", deleted: emptied, existing: entryAt("d", true, 1), child: entryAt("x", false, 2), kept: true},
 		{name: "folder written to, no Object Lock", deleted: emptied, existing: entryAt("d", true, 1), child: entryAt("x", false, 2), unlocked: true, kept: true},
 		{name: "folder under a remote mount written to", deleted: emptiedRemote, existing: entryAt("d", true, 1), child: entryAt("x", false, 2), kept: true},
+		{name: "object under a remote mount, folder written to", deleted: emptiedObject, existing: entryAt("d", true, 1), child: entryAt("x", false, 2), kept: true},
+		{name: "object under a remote mount", deleted: emptiedObject, existing: entryAt("d", true, 1)},
 		{name: "file that is a folder here", deleted: entryAt("d", false, 1), existing: entryAt("d", true, 1), child: entryAt("x", false, 2), kept: true},
 		{name: "folder with its content", deleted: entryAt("d", true, 1), existing: entryAt("d", true, 1), child: entryAt("x", false, 2)},
 		{name: "folder with a locked object", deleted: entryAt("d", true, 1), existing: entryAt("d", true, 1), child: entryAt("x", false, 2, hold, "ON"), kept: true},

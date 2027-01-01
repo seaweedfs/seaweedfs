@@ -1283,6 +1283,11 @@ func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 	if entry.Attr.Atime.IsZero() {
 		entry.Attr.Atime = entryInitialAtime(entry.Attr)
 	}
+	if oldEntry != nil && takesPrefixObjectOff(oldEntry, entry) {
+		if err := f.takeOffPrefixObject(ctx, oldEntry, entry, isFromOtherCluster); err != nil {
+			return err
+		}
+	}
 	if oldFromStore {
 		return f.Store.UpdateEntryReplaces(ctx, entry, oldEntry)
 	}
