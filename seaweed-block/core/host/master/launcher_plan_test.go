@@ -301,6 +301,45 @@ func TestAVolumeWithoutAPlanIsNamed(t *testing.T) {
 	}
 }
 
+// The Deployments of a volume without a plan stay, and with them its ports on
+// the nodes that are left: the next volume there gets others.
+func TestAVolumeWithoutAPlanKeepsItsPorts(t *testing.T) {
+	h := newTestMaster(t, t.TempDir())
+	defer closeTestMaster(t, h)
+	stores := h.Lifecycle()
+	kept := lifecycle.PlacementSlotIntent{ServerID: "m02-r1", PoolID: "default", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica,
+		DataAddr: "10.0.0.2:9201", CtrlAddr: "10.0.0.2:9101", ISCSIListenPort: 3260, NVMeListenPort: 4420}
+	gone := kept
+	gone.ServerID, gone.ReplicaID, gone.DataAddr, gone.CtrlAddr = "gone", "r2", "10.0.0.3:9201", "10.0.0.3:9101"
+	next := lifecycle.PlacementSlotIntent{ServerID: "m02-r1", PoolID: "default", Source: lifecycle.PlacementSourceBlankPool}
+	for volumeID, slots := range map[string][]lifecycle.PlacementSlotIntent{"v": {kept, gone}, "w": {next}} {
+		if _, err := stores.Volumes.CreateVolume(lifecycle.VolumeSpec{VolumeID: volumeID, SizeBytes: 1 << 20, ReplicationFactor: len(slots)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stores.Placements.ApplyPlan(placementPlanFromIntent(lifecycle.PlacementIntent{VolumeID: volumeID, DesiredRF: len(slots), Slots: slots})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := stores.Nodes.RegisterNode(lifecycle.NodeRegistration{
+		ServerID: "m02-r1", DataAddr: "10.0.0.2:9201", CtrlAddr: "10.0.0.2:9101",
+		Labels: map[string]string{lifecycle.KubernetesNodeNameLabel: "m02"},
+		Pools:  []lifecycle.StoragePool{{PoolID: "default", TotalBytes: 1 << 30, FreeBytes: 1 << 30, BlockSize: 4096}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := h.RunLifecycleWorkloadPlanTick(lifecycle.WorkloadPlanConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Plans) != 1 || result.Plans[0].VolumeID != "w" || result.Unplanned["v"] == nil {
+		t.Fatalf("plans %+v, unplanned %v", result.Plans, result.Unplanned)
+	}
+	got := result.Plans[0].Replicas[0]
+	if got.ISCSIListenPort == kept.ISCSIListenPort || got.NVMeListenPort == kept.NVMeListenPort || got.DataAddr == kept.DataAddr || got.CtrlAddr == kept.CtrlAddr {
+		t.Fatalf("w takes the ports of v: %+v", got)
+	}
+}
+
 func TestMountedFailover_WorkloadPlanAllocatesPortsByKubernetesNode(t *testing.T) {
 	h := newTestMaster(t, t.TempDir())
 	defer closeTestMaster(t, h)

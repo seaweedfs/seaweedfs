@@ -40,6 +40,7 @@ func (h *Host) RunLifecycleWorkloadPlanTick(cfg lifecycle.WorkloadPlanConfig) (L
 		materialize bool
 	}
 	result := LifecycleWorkloadPlanTickResult{Unplanned: make(map[string]error)}
+	ports := newWorkloadPortAllocator()
 	var pending []pendingPlan
 	for _, placement := range stores.Placements.ListPlacements() {
 		volume, ok := volumeByID[placement.VolumeID]
@@ -51,6 +52,7 @@ func (h *Host) RunLifecycleWorkloadPlanTick(cfg lifecycle.WorkloadPlanConfig) (L
 		if err != nil {
 			result.SkippedMissingInventory++
 			result.Unplanned[placement.VolumeID] = err
+			ports.reserve(placement, nodes)
 			continue
 		}
 		pending = append(pending, pendingPlan{
@@ -64,7 +66,7 @@ func (h *Host) RunLifecycleWorkloadPlanTick(cfg lifecycle.WorkloadPlanConfig) (L
 	for i := range pending {
 		plans = append(plans, &pending[i].plan)
 	}
-	newWorkloadPortAllocator().assignAll(plans)
+	ports.assignAll(plans)
 	for _, item := range pending {
 		result.Plans = append(result.Plans, item.plan)
 		if item.materialize {
@@ -166,6 +168,26 @@ func (a *workloadPortAllocator) assignAll(plans []*lifecycle.BlockVolumeWorkload
 			replica.CtrlAddr = addPortOffset(base.ctrl, ordinal*2)
 			a.markUsed(key, *replica)
 		}
+	}
+}
+
+// reserve keeps the ports of a volume without a plan from the others: its
+// Deployments stay and listen there.
+func (a *workloadPortAllocator) reserve(placement lifecycle.PlacementIntent, nodes []lifecycle.NodeRegistration) {
+	for _, slot := range placement.Slots {
+		replica := lifecycle.BlockVolumeReplicaWorkload{
+			ServerID:        slot.ServerID,
+			DataAddr:        slot.DataAddr,
+			CtrlAddr:        slot.CtrlAddr,
+			ISCSIListenPort: slot.ISCSIListenPort,
+			NVMeListenPort:  slot.NVMeListenPort,
+		}
+		for _, node := range nodes {
+			if node.ServerID == slot.ServerID {
+				replica.KubernetesNodeName = node.Labels[lifecycle.KubernetesNodeNameLabel]
+			}
+		}
+		a.markUsed(workloadNodeKey(replica), replica)
 	}
 }
 
