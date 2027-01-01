@@ -991,6 +991,19 @@ func (s3a *S3ApiServer) loadBucketMetadataFromFiler(bucket string) (*BucketMetad
 	return metadata, nil
 }
 
+// marshal returns the metadata as a bucket's entry holds it, in its content.
+func (metadata *BucketMetadata) marshal() ([]byte, error) {
+	metadataBytes, err := proto.Marshal(&s3_pb.BucketMetadata{
+		Tags:       metadata.Tags,
+		Cors:       corsConfigToProto(metadata.CORS),
+		Encryption: metadata.Encryption,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal bucket metadata to protobuf: %w", err)
+	}
+	return metadataBytes, nil
+}
+
 // setBucketMetadata stores bucket metadata from a structured object
 func (s3a *S3ApiServer) setBucketMetadata(bucket string, metadata *BucketMetadata) error {
 	// Validate bucket name to prevent path traversal attacks
@@ -1010,17 +1023,9 @@ func (s3a *S3ApiServer) setBucketMetadata(bucket string, metadata *BucketMetadat
 		metadata = NewBucketMetadata()
 	}
 
-	// Create protobuf metadata
-	protoMetadata := &s3_pb.BucketMetadata{
-		Tags:       metadata.Tags,
-		Cors:       corsConfigToProto(metadata.CORS),
-		Encryption: metadata.Encryption,
-	}
-
-	// Marshal metadata to protobuf
-	metadataBytes, err := proto.Marshal(protoMetadata)
+	metadataBytes, err := metadata.marshal()
 	if err != nil {
-		return fmt.Errorf("failed to marshal bucket metadata to protobuf: %w", err)
+		return err
 	}
 
 	// Patch only Entry.content so a concurrent extended-attribute write

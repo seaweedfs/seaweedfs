@@ -70,17 +70,17 @@ type EntryAttributes struct {
 //   - nil if permission is granted, error otherwise
 func (fs *SftpServer) CheckFilePermission(path string, perm string) error {
 
-	if fs.currentPrincipal() == nil {
+	p := fs.currentPrincipal()
+	if p == nil {
 		glog.V(0).Infof("permission denied. No user associated with the SftpServer.")
 		return errPermissionDenied
 	}
 
-	// Special case for "create" or "write" permissions on non-existent paths
-	// Check parent directory permissions instead
 	entry, err := fs.getEntry(path)
 	if err != nil {
-		// If the path doesn't exist and we're checking for create/write/mkdir permission,
-		// check permissions on the parent directory instead
+		// A path that doesn't exist needs the permission on its parent
+		// directory, and from a rule that names the path itself: another
+		// user may create it before the caller acts on it.
 		if err == os.ErrNotExist {
 			parentPath := stdpath.Dir(path)
 			if parentPath == path {
@@ -89,7 +89,10 @@ func (fs *SftpServer) CheckFilePermission(path string, perm string) error {
 			if err := fs.checkBackslashRule(path, perm, false); err != nil {
 				return err
 			}
-			// Check if user can write to the parent directory
+			if !p.Superuser() && matchingAclPrefix(p, path) != matchingAclPrefix(p, parentPath) && !p.Allowed(path, perm, false) {
+				glog.V(0).Infof("permission denied for user %s on absent path %s for permission %s", p.Name(), path, perm)
+				return errPermissionDenied
+			}
 			return fs.CheckFilePermission(parentPath, perm)
 		}
 		return fmt.Errorf("failed to get entry for path %s: %w", path, err)
