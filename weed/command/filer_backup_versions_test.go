@@ -307,7 +307,7 @@ func TestFlattenNullVersionDeletedRescansNewestVersion(t *testing.T) {
 	handled, err := f.process(event("/buckets/b", "/buckets/b", nil, dir))
 	require.NoError(t, err)
 	require.True(t, handled)
-	require.Same(t, newer, rs.created["/b/k"])
+	require.Equal(t, newer.Chunks[0].FileId, rs.created["/b/k"].GetChunks()[0].FileId)
 	require.Empty(t, rs.deleted)
 }
 
@@ -399,7 +399,7 @@ func TestFlattenNullVersionDeletedScansPastOnePage(t *testing.T) {
 	handled, err := f.process(event("/buckets/b", "/buckets/b", nil, dir))
 	require.NoError(t, err)
 	require.True(t, handled)
-	require.Same(t, newest, rs.created["/b/k"])
+	require.Equal(t, newest.Name, rs.created["/b/k"].GetName())
 }
 
 func TestFlattenVersionFileEventRefreshesCurrentVersion(t *testing.T) {
@@ -434,7 +434,8 @@ func TestFlattenVersionFileWithoutStamp(t *testing.T) {
 	handled, err := f.process(event("/buckets/b/k.versions", "/buckets/b/k.versions", version, version))
 	require.NoError(t, err)
 	require.True(t, handled)
-	require.Same(t, version, rs.created["/b/k"])
+	require.Equal(t, id, string(rs.created["/b/k"].Extended[s3_constants.ExtVersionIdKey]), "the sink tells a copy by its id")
+	require.Empty(t, version.Extended)
 	handled, err = f.seed("/buckets/b/k.versions", version)
 	require.NoError(t, err)
 	require.True(t, handled)

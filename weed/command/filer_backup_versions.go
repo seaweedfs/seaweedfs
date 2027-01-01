@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -520,6 +522,15 @@ func (f *s3VersionFlattener) uploadLatest(objectKey, sourceKey util.FullPath, ts
 		return false, f.deleteObject(objectKey, tsNs, signatures)
 	}
 	entry = s3api.PrefixObjectSource(entry)
+	if sourceKey != objectKey && len(entry.Extended[s3_constants.ExtVersionIdKey]) == 0 {
+		// An old version has its id in the name only. The sink tells a copy by it.
+		stamped := proto.Clone(entry).(*filer_pb.Entry)
+		if stamped.Extended == nil {
+			stamped.Extended = make(map[string][]byte)
+		}
+		stamped.Extended[s3_constants.ExtVersionIdKey] = []byte(s3api.VersionIdFromEntry(entry))
+		entry = stamped
+	}
 	var mTime int64
 	if entry.Attributes != nil {
 		mTime = entry.Attributes.Mtime
