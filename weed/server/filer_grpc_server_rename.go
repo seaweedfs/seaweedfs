@@ -1520,8 +1520,9 @@ func (fs *FilerServer) moveFolderSubEntries(ctx context.Context, stream filer_pb
 
 // moveIntoMovedFolder moves what is in the folder entry into the one that has moved
 // from there already. Without a transaction that hides the move, another filer makes
-// the old one again for what it writes to it. An S3 object that it writes at the name
-// of the folder itself is not for this.
+// the old one again for what it writes to it. An S3 object that it has written at the
+// name of the folder itself is not for this. One that comes only while the entries move
+// goes with the folder, as at the first delete of it: no store deletes conditionally.
 func (fs *FilerServer) moveIntoMovedFolder(ctx context.Context, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, oldParent util.FullPath, entry *filer.Entry, newParent util.FullPath, signatures []int32, metadataEvents *[]metadataEvent, pendingChunkDeletes *[]*filer_pb.FileChunk, pendingRemoteCopies *[]*pendingRemoteCopy) error {
 	moveEntries := func() error {
 		return fs.moveFolderSubEntries(ctx, stream, oldParent, entry, newParent, entry.Name(), true, signatures, metadataEvents, pendingChunkDeletes, pendingRemoteCopies)
