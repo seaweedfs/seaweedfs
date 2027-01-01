@@ -529,10 +529,10 @@ func TestReadKeepsAMarkerStoredOnAnotherFiler(t *testing.T) {
 	}{
 		{name: "nothing stored", removed: true, lockExpected: true},
 		{name: "nothing stored, stale pointer", pointer: true, removed: true, lockExpected: true},
-		{name: "marker stored", stored: true, lockExpected: true},
-		{name: "marker stored, stale pointer", pointer: true, stored: true, lockExpected: true},
+		{name: "marker stored", stored: true},
+		{name: "marker stored, stale pointer", pointer: true, stored: true},
 		{name: "marker being stored", duringLock: true, lockExpected: true},
-		{name: "its owner does not answer", pointer: true, lookupErr: status.Error(codes.Internal, "store"), lockExpected: true},
+		{name: "its owner does not answer", pointer: true, lookupErr: status.Error(codes.Internal, "store")},
 		{name: "another key in the folder", orphan: true},
 		{name: "its owner changes", pointer: true, handover: true},
 		{name: "its owner changes while the read waits for the lock", pointer: true, changesInLock: true, lockExpected: true},

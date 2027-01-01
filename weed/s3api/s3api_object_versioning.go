@@ -3019,17 +3019,28 @@ func (s3a *S3ApiServer) removeEmptyVersionsDir(ctx context.Context, owner pb.Ser
 	if len(children) > 0 {
 		return filer.ErrNonEmptyFolder
 	}
+	checkPathOwner := func() error {
+		stored, lookupErr := s3a.lookupEntryOnOwner(pathOwner, dir, name)
+		if lookupErr != nil && !isObjectEntryMiss(lookupErr) {
+			return fmt.Errorf("%w: %v", errVersionsPathUnsettled, lookupErr)
+		}
+		if lookupErr == nil && !stored.IsVersionsFolder(heldVersion) {
+			return errVersionsPathUnsettled
+		}
+		return nil
+	}
+	// The path owner hosts the lock too: waiting for the lock of one that is down
+	// would hold up the read for many seconds.
+	if err = checkPathOwner(); err != nil {
+		return err
+	}
 	err = errVersionsPathUnsettled
 	s3a.withObjectWriteLock(bucket, versionsKey, nil, func() s3err.ErrorCode {
 		// The path can have got another owner during the wait for the lock.
 		if s3a.routableWriteOwner(bucket, versionsKey) != pathOwner || s3a.priorWriteOwner(bucket, versionsKey) != "" {
 			return s3err.ErrNone
 		}
-		stored, lookupErr := s3a.lookupEntryOnOwner(pathOwner, dir, name)
-		switch {
-		case lookupErr != nil && !isObjectEntryMiss(lookupErr):
-			err = fmt.Errorf("%w: %v", errVersionsPathUnsettled, lookupErr)
-		case lookupErr != nil || stored.IsVersionsFolder(heldVersion):
+		if err = checkPathOwner(); err == nil {
 			err = s3a.removeVersionsDirAsRead(ctx, owner, bucket, object, dir, name, read)
 		}
 		return s3err.ErrNone
