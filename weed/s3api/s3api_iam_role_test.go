@@ -239,7 +239,13 @@ func TestRoleActionsRefuseWhatTheyCannotHonour(t *testing.T) {
 		{"malformed trust policy", map[string]string{"Action": actionCreateRole, "RoleName": "b", "AssumeRolePolicyDocument": "{"}, iam.ErrCodeMalformedPolicyDocumentException},
 		{"trust policy with a misspelt condition", map[string]string{"Action": actionCreateRole, "RoleName": "b", "AssumeRolePolicyDocument": strings.Replace(spiffeTrustPolicy, `"Condition"`, `"Conditions"`, 1)}, iam.ErrCodeMalformedPolicyDocumentException},
 		{"path", map[string]string{"Action": actionCreateRole, "RoleName": "b", "Path": "/team/", "AssumeRolePolicyDocument": spiffeTrustPolicy}, iam.ErrCodeInvalidInputException},
-		{"tags", map[string]string{"Action": actionCreateRole, "RoleName": "b", "Tags.member.1.Key": "k", "Tags.member.1.Value": "v", "AssumeRolePolicyDocument": spiffeTrustPolicy}, iam.ErrCodeInvalidInputException},
+		{"tag without a key", map[string]string{"Action": actionCreateRole, "RoleName": "b", "Tags.member.1.Value": "v", "AssumeRolePolicyDocument": spiffeTrustPolicy}, iam.ErrCodeInvalidInputException},
+		{"tag key twice", map[string]string{"Action": actionTagRole, "RoleName": "app", "Tags.member.1.Key": "k", "Tags.member.2.Key": "k"}, iam.ErrCodeInvalidInputException},
+		{"no tag to add", map[string]string{"Action": actionTagRole, "RoleName": "app"}, iam.ErrCodeInvalidInputException},
+		{"no tag to remove", map[string]string{"Action": actionUntagRole, "RoleName": "app"}, iam.ErrCodeInvalidInputException},
+		{"tag for a missing role", map[string]string{"Action": actionTagRole, "RoleName": "nope", "Tags.member.1.Key": "k"}, iam.ErrCodeNoSuchEntityException},
+		{"untag a missing role", map[string]string{"Action": actionUntagRole, "RoleName": "nope", "TagKeys.member.1": "k"}, iam.ErrCodeNoSuchEntityException},
+		{"tags of a missing role", map[string]string{"Action": actionListRoleTags, "RoleName": "nope"}, iam.ErrCodeNoSuchEntityException},
 		{"session out of bounds", map[string]string{"Action": actionCreateRole, "RoleName": "b", "MaxSessionDuration": "60", "AssumeRolePolicyDocument": spiffeTrustPolicy}, iam.ErrCodeInvalidInputException},
 		{"attach missing policy", map[string]string{"Action": actionAttachRolePolicy, "RoleName": "app", "PolicyArn": "arn:aws:iam:::policy/nope"}, iam.ErrCodeNoSuchEntityException},
 		{"detach unattached", map[string]string{"Action": actionDetachRolePolicy, "RoleName": "app", "PolicyArn": "arn:aws:iam:::policy/read-bucket"}, iam.ErrCodeNoSuchEntityException},
@@ -284,6 +290,8 @@ func TestConfigFileRolesAreUnmodifiable(t *testing.T) {
 		{"Action": actionDetachRolePolicy, "RoleName": "from-file", "PolicyArn": "arn:aws:iam:::policy/read-bucket"},
 		{"Action": actionPutRolePolicy, "RoleName": "from-file", "PolicyName": "p", "PolicyDocument": readBucketDocument},
 		{"Action": actionDeleteRolePolicy, "RoleName": "from-file", "PolicyName": "p"},
+		{"Action": actionTagRole, "RoleName": "from-file", "Tags.member.1.Key": "k"},
+		{"Action": actionUntagRole, "RoleName": "from-file", "TagKeys.member.1": "k"},
 	} {
 		t.Run(params["Action"], func(t *testing.T) {
 			_, iamErr := roleAction(t, api, params)
@@ -302,11 +310,11 @@ func TestReadOnlyAllowsRoleReadsAndDeniesMutations(t *testing.T) {
 	require.Nil(t, iamErr)
 	api.readOnly = true
 
-	for _, action := range []string{actionGetRole, actionListRoles, actionListAttachedRolePolicies, actionListRolePolicies, actionGetRolePolicy, actionListInstanceProfilesForRole} {
+	for _, action := range []string{actionGetRole, actionListRoles, actionListAttachedRolePolicies, actionListRolePolicies, actionGetRolePolicy, actionListRoleTags, actionListInstanceProfilesForRole} {
 		_, iamErr := roleAction(t, api, map[string]string{"Action": action, "RoleName": "app", "PolicyName": "p"})
 		assert.Nil(t, iamErr, "%s must be allowed in read-only mode", action)
 	}
-	for _, action := range []string{actionCreateRole, actionDeleteRole, actionUpdateAssumeRolePolicy, actionAttachRolePolicy, actionDetachRolePolicy, actionPutRolePolicy, actionDeleteRolePolicy} {
+	for _, action := range []string{actionCreateRole, actionDeleteRole, actionUpdateAssumeRolePolicy, actionAttachRolePolicy, actionDetachRolePolicy, actionPutRolePolicy, actionDeleteRolePolicy, actionTagRole, actionUntagRole} {
 		_, iamErr := roleAction(t, api, map[string]string{"Action": action, "RoleName": "app", "PolicyName": "p", "PolicyDocument": readBucketDocument})
 		requireIamCode(t, iamErr, "AccessDenied")
 	}
@@ -465,15 +473,53 @@ func TestRoleWithoutACreationTimeOmitsCreateDate(t *testing.T) {
 	assert.NotContains(t, string(out), "CreateDate")
 }
 
-// Roles take no tags, so any tag parameter is refused rather than dropped.
-func TestCreateRoleRefusesEveryTagParameter(t *testing.T) {
-	api, _ := newRoleTestAPI(t)
-	for _, key := range []string{"Tags.member.1.Key", "Tags.member.2.Key", "Tags.member.1.Value"} {
-		_, iamErr := roleAction(t, api, map[string]string{
-			"Action": actionCreateRole, "RoleName": "app", "AssumeRolePolicyDocument": spiffeTrustPolicy, key: "x",
-		})
-		requireIamCode(t, iamErr, iam.ErrCodeInvalidInputException)
+// Terraform creates a role with its tags, and changes them with TagRole and UntagRole.
+func TestRoleTags(t *testing.T) {
+	api, mgr := newRoleTestAPI(t)
+	do := func(action string, params ...string) iamlib.RequestIDSetter {
+		t.Helper()
+		values := map[string]string{"Action": action, "RoleName": "app"}
+		for i := 0; i < len(params); i += 2 {
+			values[params[i]] = params[i+1]
+		}
+		resp, iamErr := roleAction(t, api, values)
+		require.Nil(t, iamErr, "%s", action)
+		return resp
 	}
+	tag := func(key, value string) *iamlib.IAMTag { return &iamlib.IAMTag{Key: key, Value: value} }
+	listed := func() []*iamlib.IAMTag {
+		t.Helper()
+		tags := do(actionListRoleTags).(*iamlib.ListRoleTagsResponse).ListRoleTagsResult.Tags
+		assert.Equal(t, tags, do(actionGetRole).(*iamlib.GetRoleResponse).GetRoleResult.Role.Tags)
+		return tags
+	}
+
+	created := do(actionCreateRole, "AssumeRolePolicyDocument", spiffeTrustPolicy,
+		"Tags.member.1.Key", "team", "Tags.member.1.Value", "a b", "Tags.member.2.Key", "env", "Tags.member.2.Value", "")
+	assert.Equal(t, []*iamlib.IAMTag{tag("team", "a b"), tag("env", "")}, created.(*iamlib.CreateRoleResponse).CreateRoleResult.Role.Tags)
+	assert.Equal(t, []*iamlib.IAMTag{tag("team", "a b"), tag("env", "")}, listed())
+
+	do(actionTagRole, "Tags.member.1.Key", "env", "Tags.member.1.Value", "prod", "Tags.member.2.Key", "owner", "Tags.member.2.Value", "x")
+	do(actionUpdateAssumeRolePolicy, "PolicyDocument", spiffeTrustPolicy)
+	assert.Equal(t, []*iamlib.IAMTag{tag("team", "a b"), tag("env", "prod"), tag("owner", "x")}, listed())
+
+	do(actionUntagRole, "TagKeys.member.1", "team", "TagKeys.member.2", "not there")
+	assert.Equal(t, []*iamlib.IAMTag{tag("env", "prod"), tag("owner", "x")}, listed())
+
+	roles := do(actionListRoles).(*iamlib.ListRolesResponse).ListRolesResult.Roles
+	require.Len(t, roles, 1)
+	assert.Empty(t, roles[0].Tags, "as in AWS, a list of roles has no tags")
+
+	// The limit counts the tags of the role, not those of the request.
+	for i := range MaxTagsPerRole - 2 {
+		do(actionTagRole, "Tags.member.1.Key", fmt.Sprintf("key%d", i), "Tags.member.1.Value", "v")
+	}
+	_, iamErr := roleAction(t, api, map[string]string{"Action": actionTagRole, "RoleName": "app", "Tags.member.1.Key": "one more", "Tags.member.1.Value": "v"})
+	requireIamCode(t, iamErr, iam.ErrCodeLimitExceededException)
+	do(actionTagRole, "Tags.member.1.Key", "env", "Tags.member.1.Value", "test")
+	role, err := mgr.GetRole(context.Background(), "app")
+	require.NoError(t, err)
+	assert.Len(t, role.Tags, MaxTagsPerRole)
 }
 
 // unwritableRoleStore fails every write the way an unreachable filer does.

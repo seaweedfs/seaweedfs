@@ -339,6 +339,7 @@ const (
 	MaxDescriptionLength      = 1000 // Maximum description length in characters
 	MaxManagedPoliciesPerUser = 10   // Maximum managed policies attached to a user
 	MaxUserTags               = 50   // Maximum tags per user
+	MaxTagsPerRole            = 50   // Maximum tags per role
 	MaxUserTagKeyLength       = 128  // Maximum tag key length
 	MaxUserTagValueLength     = 256  // Maximum tag value length
 )
@@ -3018,7 +3019,7 @@ func iamActionResources(action, targetUserName string, form url.Values) []string
 	case actionCreateRole, actionGetRole, actionDeleteRole, actionUpdateAssumeRolePolicy,
 		actionAttachRolePolicy, actionDetachRolePolicy, actionListAttachedRolePolicies,
 		actionPutRolePolicy, actionGetRolePolicy, actionDeleteRolePolicy, actionListRolePolicies,
-		actionListInstanceProfilesForRole:
+		actionTagRole, actionUntagRole, actionListRoleTags, actionListInstanceProfilesForRole:
 		kind, names = "role/", []string{strings.TrimSpace(form.Get("RoleName"))} // as requireRole takes it
 	case "CreatePolicy":
 		kind, names = "policy/", []string{form.Get("PolicyName")}
@@ -3057,9 +3058,9 @@ func withIamRequestTagConditions(r *http.Request, action string) *http.Request {
 	var tags []*iam_pb.UserTag
 	var tagKeys []string
 	switch action {
-	case "CreateUser", "TagUser":
+	case "CreateUser", "TagUser", actionCreateRole, actionTagRole:
 		tags, _ = parseTagListParams(r.PostForm)
-	case "UntagUser":
+	case "UntagUser", actionUntagRole:
 		tagKeys, _ = parseTagKeysParams(r.PostForm)
 	}
 	if len(tags) == 0 && len(tagKeys) == 0 {
@@ -3107,9 +3108,9 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 		return s3err.ErrAccessDenied
 	}
 	r = withIamRequestTagConditions(r, action)
-	// AWS also requires iam:TagUser to create a user with tags.
-	if action == "CreateUser" && iamRequestNamesTags(r.PostForm) {
-		if errCode := iam.AuthorizeIamAction(r, identity, "TagUser", targetUserName); errCode != s3err.ErrNone {
+	// AWS also requires iam:TagUser to create a user with tags, and iam:TagRole for a role.
+	if tagAction := map[string]string{"CreateUser": "TagUser", actionCreateRole: actionTagRole}[action]; tagAction != "" && iamRequestNamesTags(r.PostForm) {
+		if errCode := iam.AuthorizeIamAction(r, identity, tagAction, targetUserName); errCode != s3err.ErrNone {
 			return errCode
 		}
 	}
@@ -3238,7 +3239,7 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 			"GetGroup", "ListGroups", "ListAttachedGroupPolicies", "GetGroupPolicy", "ListGroupPolicies", "ListGroupsForUser",
 			"ListUserTags",
 			actionListOpenIDConnectProviders, actionGetOpenIDConnectProvider,
-			actionGetRole, actionListRoles, actionListAttachedRolePolicies, actionListRolePolicies, actionGetRolePolicy, actionListInstanceProfilesForRole:
+			actionGetRole, actionListRoles, actionListAttachedRolePolicies, actionListRolePolicies, actionGetRolePolicy, actionListRoleTags, actionListInstanceProfilesForRole:
 			// Allowed read-only actions
 		default:
 			return nil, &iamError{Code: s3err.GetAPIError(s3err.ErrAccessDenied).Code, Error: fmt.Errorf("IAM write operations are disabled on this server")}

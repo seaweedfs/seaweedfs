@@ -409,7 +409,7 @@ func testIamActionsMatchWhatTheyName(t *testing.T, account string) {
 		{"group", "GroupName", "CreateGroup GetGroup UpdateGroup DeleteGroup AddUserToGroup RemoveUserFromGroup " +
 			"PutGroupPolicy GetGroupPolicy DeleteGroupPolicy ListGroupPolicies AttachGroupPolicy DetachGroupPolicy ListAttachedGroupPolicies"},
 		{"role", "RoleName", "CreateRole GetRole DeleteRole UpdateAssumeRolePolicy AttachRolePolicy DetachRolePolicy ListAttachedRolePolicies " +
-			"PutRolePolicy GetRolePolicy DeleteRolePolicy ListRolePolicies ListInstanceProfilesForRole"},
+			"PutRolePolicy GetRolePolicy DeleteRolePolicy ListRolePolicies TagRole UntagRole ListRoleTags ListInstanceProfilesForRole"},
 		{"policy", "PolicyName", "CreatePolicy"},
 		{"policy", "PolicyArn", "GetPolicy DeletePolicy ListEntitiesForPolicy CreatePolicyVersion GetPolicyVersion DeletePolicyVersion ListPolicyVersions"},
 	} {
@@ -508,6 +508,35 @@ func TestAuthorizeIamActionMatchesRequestTagConditions(t *testing.T) {
 	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(tagged("TagUser", "dev"), identity, "TagUser", "carol"))
 	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(untag("owner"), identity, "UntagUser", "carol"))
 	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(untag("env"), identity, "UntagUser", "carol"))
+}
+
+// Roles get and lose their tags under the conditions that there are for users.
+func TestAuthorizeIamActionForTagsOfRoles(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	require.NoError(t, iam.PutPolicy("CreateOnly", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:CreateRole","Resource":"*"}]}`))
+	require.NoError(t, iam.PutPolicy("TagButNotProd", `{"Version":"2012-10-17","Statement":[`+
+		`{"Effect":"Allow","Action":["iam:CreateRole","iam:TagRole","iam:UntagRole"],"Resource":"*"},`+
+		`{"Effect":"Deny","Action":"iam:TagRole","Resource":"*","Condition":{"StringEquals":{"aws:RequestTag/env":"prod"}}},`+
+		`{"Effect":"Deny","Action":"iam:UntagRole","Resource":"*","Condition":{"ForAnyValue:StringEquals":{"aws:TagKeys":["owner"]}}}]}`))
+	authorize := func(policyName, action, parameter, value string) s3err.ErrorCode {
+		form := url.Values{"Action": {action}, "RoleName": {"app"}}
+		if parameter == "env" {
+			form.Set("Tags.member.1.Key", "env")
+			form.Set("Tags.member.1.Value", value)
+		} else if parameter != "" {
+			form.Set("TagKeys.member.1", value)
+		}
+		return iam.AuthorizeIamAction(iamFormRequest(t, form), &Identity{Name: "operator", PolicyNames: []string{policyName}}, action, "")
+	}
+
+	assert.Equal(t, s3err.ErrNone, authorize("CreateOnly", "CreateRole", "", ""))
+	assert.Equal(t, s3err.ErrAccessDenied, authorize("CreateOnly", "CreateRole", "env", "dev"), "tags need iam:TagRole")
+	assert.Equal(t, s3err.ErrNone, authorize("TagButNotProd", "CreateRole", "env", "dev"))
+	assert.Equal(t, s3err.ErrAccessDenied, authorize("TagButNotProd", "CreateRole", "env", "prod"))
+	assert.Equal(t, s3err.ErrNone, authorize("TagButNotProd", "TagRole", "env", "dev"))
+	assert.Equal(t, s3err.ErrAccessDenied, authorize("TagButNotProd", "TagRole", "env", "prod"))
+	assert.Equal(t, s3err.ErrNone, authorize("TagButNotProd", "UntagRole", "key", "env"))
+	assert.Equal(t, s3err.ErrAccessDenied, authorize("TagButNotProd", "UntagRole", "key", "owner"))
 }
 
 func TestAuthorizeIamActionTagConditionsComeFromTheActionsOwnFields(t *testing.T) {

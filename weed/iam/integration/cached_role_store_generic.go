@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -162,6 +163,7 @@ func genericCopyRoleDefinition(role *RoleDefinition) *RoleDefinition {
 		copy(result.AttachedPolicies, role.AttachedPolicies)
 	}
 	result.InlinePolicies = maps.Clone(role.InlinePolicies)
+	result.Tags = slices.Clone(role.Tags)
 
 	return result
 }

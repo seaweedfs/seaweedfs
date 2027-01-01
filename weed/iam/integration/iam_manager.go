@@ -492,6 +492,10 @@ type RoleDefinition struct {
 	// the role already has. A document is not changed in place, only replaced.
 	InlinePolicies map[string]*policy.PolicyDocument `json:"inlinePolicies,omitempty"`
 
+	// Tags are the tags of the role, in the order they were added. A tag is not
+	// changed in place, only replaced.
+	Tags []*iam_pb.UserTag `json:"tags,omitempty"`
+
 	// Description is an optional description of the role
 	Description string `json:"description,omitempty"`
 

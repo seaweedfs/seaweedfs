@@ -562,16 +562,18 @@ type ListUserTagsResponse struct {
 	CommonResponse
 }
 
-// IAMRole is the Role element returned by the role actions.
+// IAMRole is the Role element returned by the role actions. ListRoles returns the
+// roles without their tags, as AWS does.
 type IAMRole struct {
-	Path                     string `xml:"Path"`
-	RoleName                 string `xml:"RoleName"`
-	RoleId                   string `xml:"RoleId"`
-	Arn                      string `xml:"Arn"`
-	CreateDate               string `xml:"CreateDate,omitempty"`
-	AssumeRolePolicyDocument string `xml:"AssumeRolePolicyDocument,omitempty"`
-	Description              string `xml:"Description,omitempty"`
-	MaxSessionDuration       int64  `xml:"MaxSessionDuration,omitempty"`
+	Path                     string    `xml:"Path"`
+	RoleName                 string    `xml:"RoleName"`
+	RoleId                   string    `xml:"RoleId"`
+	Arn                      string    `xml:"Arn"`
+	CreateDate               string    `xml:"CreateDate,omitempty"`
+	AssumeRolePolicyDocument string    `xml:"AssumeRolePolicyDocument,omitempty"`
+	Description              string    `xml:"Description,omitempty"`
+	MaxSessionDuration       int64     `xml:"MaxSessionDuration,omitempty"`
+	Tags                     []*IAMTag `xml:"Tags>member"`
 }
 
 // IAMAttachedPolicy is one element of ListAttachedRolePolicies.
@@ -672,6 +674,28 @@ type GetRolePolicyResponse struct {
 // DeleteRolePolicyResponse is the response for DeleteRolePolicy.
 type DeleteRolePolicyResponse struct {
 	XMLName xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ DeleteRolePolicyResponse"`
+	CommonResponse
+}
+
+// TagRoleResponse is the response for TagRole.
+type TagRoleResponse struct {
+	XMLName xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ TagRoleResponse"`
+	CommonResponse
+}
+
+// UntagRoleResponse is the response for UntagRole.
+type UntagRoleResponse struct {
+	XMLName xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ UntagRoleResponse"`
+	CommonResponse
+}
+
+// ListRoleTagsResponse is the response for ListRoleTags.
+type ListRoleTagsResponse struct {
+	XMLName            xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ ListRoleTagsResponse"`
+	ListRoleTagsResult struct {
+		Tags        []*IAMTag `xml:"Tags>member"`
+		IsTruncated bool      `xml:"IsTruncated"`
+	} `xml:"ListRoleTagsResult"`
 	CommonResponse
 }
 

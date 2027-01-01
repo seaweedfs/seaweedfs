@@ -18,6 +18,7 @@ import (
 	iamlib "github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 )
 
@@ -35,6 +36,9 @@ const (
 	actionPutRolePolicy            = "PutRolePolicy"
 	actionGetRolePolicy            = "GetRolePolicy"
 	actionDeleteRolePolicy         = "DeleteRolePolicy"
+	actionTagRole                  = "TagRole"
+	actionUntagRole                = "UntagRole"
+	actionListRoleTags             = "ListRoleTags"
 
 	actionListInstanceProfilesForRole = "ListInstanceProfilesForRole"
 )
@@ -45,7 +49,7 @@ func isRoleAction(action string) bool {
 	case actionCreateRole, actionGetRole, actionListRoles, actionDeleteRole,
 		actionUpdateAssumeRolePolicy, actionAttachRolePolicy, actionDetachRolePolicy,
 		actionListAttachedRolePolicies, actionListRolePolicies, actionPutRolePolicy, actionGetRolePolicy,
-		actionDeleteRolePolicy, actionListInstanceProfilesForRole:
+		actionDeleteRolePolicy, actionTagRole, actionUntagRole, actionListRoleTags, actionListInstanceProfilesForRole:
 		return true
 	default:
 		return false
@@ -101,6 +105,15 @@ func (e *EmbeddedIamApi) dispatchRoleAction(ctx context.Context, values url.Valu
 		return resp, err, true
 	case actionDeleteRolePolicy:
 		resp, err := e.deleteRolePolicy(ctx, mgr, values)
+		return resp, err, true
+	case actionTagRole:
+		resp, err := e.tagRole(ctx, mgr, values)
+		return resp, err, true
+	case actionUntagRole:
+		resp, err := e.untagRole(ctx, mgr, values)
+		return resp, err, true
+	case actionListRoleTags:
+		resp, err := e.listRoleTags(ctx, mgr, values)
 		return resp, err, true
 	case actionListInstanceProfilesForRole:
 		resp, err := e.listInstanceProfilesForRole(ctx, mgr, values)
@@ -214,6 +227,7 @@ func toIAMRole(role *integration.RoleDefinition) iamlib.IAMRole {
 		Arn:                role.RoleArn,
 		Description:        role.Description,
 		MaxSessionDuration: role.MaxSessionDuration,
+		Tags:               userTags(role.Tags),
 	}
 	if !role.CreatedAt.IsZero() {
 		out.CreateDate = role.CreatedAt.UTC().Format(time.RFC3339)
@@ -238,10 +252,12 @@ func (e *EmbeddedIamApi) createRole(ctx context.Context, mgr *integration.IAMMan
 	if path := values.Get("Path"); path != "" && path != "/" {
 		return nil, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("role paths are not supported: %s", path)}
 	}
-	for key := range values {
-		if strings.HasPrefix(key, "Tags.") {
-			return nil, &iamError{Code: iam.ErrCodeInvalidInputException, Error: errors.New("role tags are not supported")}
-		}
+	tags, iamErr := parseTagListParams(values)
+	if iamErr != nil {
+		return nil, iamErr
+	}
+	if len(tags) > MaxTagsPerRole {
+		return nil, tooManyRoleTags(name)
 	}
 	// A config-file role is served beside the store, not from it, so the
 	// store's create-if-absent cannot see it.
@@ -268,6 +284,7 @@ func (e *EmbeddedIamApi) createRole(ctx context.Context, mgr *integration.IAMMan
 	role := &integration.RoleDefinition{
 		RoleName:           name,
 		TrustPolicy:        trust,
+		Tags:               tags,
 		Description:        values.Get("Description"),
 		MaxSessionDuration: maxSession,
 		CreatedAt:          time.Now().UTC(),
@@ -315,6 +332,7 @@ func (e *EmbeddedIamApi) listRoles(ctx context.Context, mgr *integration.IAMMana
 	resp.ListRolesResult.Roles = make([]*iamlib.IAMRole, 0, len(roles))
 	for _, role := range roles {
 		view := toIAMRole(role)
+		view.Tags = nil
 		resp.ListRolesResult.Roles = append(resp.ListRolesResult.Roles, &view)
 	}
 	return resp, nil
@@ -597,6 +615,69 @@ func (e *EmbeddedIamApi) deleteRolePolicy(ctx context.Context, mgr *integration.
 
 func noSuchRolePolicy(roleName, policyName string) *iamError {
 	return &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("the role policy with name %s cannot be found on role %s", policyName, roleName)}
+}
+
+// tagRole adds tags to a role. A tag with the key of an older one replaces it.
+func (e *EmbeddedIamApi) tagRole(ctx context.Context, mgr *integration.IAMManager, values url.Values) (*iamlib.TagRoleResponse, *iamError) {
+	role, iamErr := requireMutableRole(ctx, mgr, values)
+	if iamErr != nil {
+		return nil, iamErr
+	}
+	tags, iamErr := parseTagListParams(values)
+	if iamErr != nil {
+		return nil, iamErr
+	}
+	if len(tags) == 0 {
+		return nil, &iamError{Code: iam.ErrCodeInvalidInputException, Error: errors.New("at least one tag is required")}
+	}
+	if iamErr := updateRole(ctx, mgr, role.RoleName, func(current *integration.RoleDefinition) *iamError {
+		current.Tags = mergeUserTags(current.Tags, tags)
+		if len(current.Tags) > MaxTagsPerRole {
+			return tooManyRoleTags(current.RoleName)
+		}
+		return nil
+	}); iamErr != nil {
+		return nil, iamErr
+	}
+	return &iamlib.TagRoleResponse{}, nil
+}
+
+// untagRole removes the tags with the given keys from a role. A key that the role
+// does not have is no error.
+func (e *EmbeddedIamApi) untagRole(ctx context.Context, mgr *integration.IAMManager, values url.Values) (*iamlib.UntagRoleResponse, *iamError) {
+	role, iamErr := requireMutableRole(ctx, mgr, values)
+	if iamErr != nil {
+		return nil, iamErr
+	}
+	keys, iamErr := parseTagKeysParams(values)
+	if iamErr != nil {
+		return nil, iamErr
+	}
+	if len(keys) == 0 {
+		return nil, &iamError{Code: iam.ErrCodeInvalidInputException, Error: errors.New("at least one TagKeys entry is required")}
+	}
+	if iamErr := updateRole(ctx, mgr, role.RoleName, func(current *integration.RoleDefinition) *iamError {
+		current.Tags = slices.DeleteFunc(current.Tags, func(tag *iam_pb.UserTag) bool { return slices.Contains(keys, tag.Key) })
+		return nil
+	}); iamErr != nil {
+		return nil, iamErr
+	}
+	return &iamlib.UntagRoleResponse{}, nil
+}
+
+// listRoleTags lists the tags of a role. All of them fit in one answer.
+func (e *EmbeddedIamApi) listRoleTags(ctx context.Context, mgr *integration.IAMManager, values url.Values) (*iamlib.ListRoleTagsResponse, *iamError) {
+	role, iamErr := requireRole(ctx, mgr, values)
+	if iamErr != nil {
+		return nil, iamErr
+	}
+	resp := &iamlib.ListRoleTagsResponse{}
+	resp.ListRoleTagsResult.Tags = userTags(role.Tags)
+	return resp, nil
+}
+
+func tooManyRoleTags(roleName string) *iamError {
+	return &iamError{Code: iam.ErrCodeLimitExceededException, Error: fmt.Errorf("role %s cannot have more than %d tags", roleName, MaxTagsPerRole)}
 }
 
 // listInstanceProfilesForRole lists the instance profiles that hold a role.
