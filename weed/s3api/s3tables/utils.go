@@ -173,11 +173,13 @@ func ValidateMetadataLocation(metadataLocation, bucketName, namespace string) er
 	if err != nil {
 		return err
 	}
-	// Only here, where a location is new: a record that has a longer one is
-	// still read and committed to.
 	if len(tablePath) > s3_constants.MaxS3ObjectKeyLength {
 		return fmt.Errorf("metadata location must not be longer than %d bytes", s3_constants.MaxS3ObjectKeyLength)
 	}
+	return validateLocationInNamespace(metadataLocation, tablePath, bucketName, namespace)
+}
+
+func validateLocationInNamespace(metadataLocation, tablePath, bucketName, namespace string) error {
 	if !strings.HasPrefix(tablePath, namespace+"/") {
 		return fmt.Errorf("metadata location must be within namespace %s", namespace)
 	}
@@ -203,7 +205,8 @@ func validateUpdatedMetadataLocation(metadataLocation, bucketName, namespace, re
 		return nil
 	}
 	// A malformed location is refused whatever directory it cleans up to.
-	if _, shapeErr := validateMetadataLocationShape(metadataLocation, bucketName); shapeErr != nil {
+	tablePath, shapeErr := validateMetadataLocationShape(metadataLocation, bucketName)
+	if shapeErr != nil {
 		return shapeErr
 	}
 	// The directory the location itself names, with no fallback: CatalogRecordRoot
@@ -213,6 +216,10 @@ func validateUpdatedMetadataLocation(metadataLocation, bucketName, namespace, re
 	dir := TableDataDirFromMetadataLocation(metadataLocation)
 	if !strings.HasPrefix(dir, GetTableBucketPath(bucketName)+"/") || dir != current.root(bucketName, recordPath) {
 		return err
+	}
+	// A record from before the length limit keeps its directory in the namespace.
+	if validateLocationInNamespace(metadataLocation, tablePath, bucketName, namespace) == nil {
+		return nil
 	}
 	if shared, sharedErr := rootShared(dir); sharedErr != nil {
 		return sharedErr
