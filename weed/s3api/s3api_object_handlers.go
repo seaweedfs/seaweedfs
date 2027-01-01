@@ -3714,11 +3714,7 @@ func (s3a *S3ApiServer) getMultipartInfo(entry *filer_pb.Entry, partNumber int) 
 // requestedPartNumber returns the partNumber query parameter, or 0 when it is
 // absent or not a positive integer.
 func requestedPartNumber(r *http.Request) int {
-	partNumberStr := r.URL.Query().Get("partNumber")
-	if partNumberStr == "" {
-		partNumberStr = r.URL.Query().Get("PartNumber")
-	}
-	partNumber, parseErr := strconv.Atoi(partNumberStr)
+	partNumber, parseErr := strconv.Atoi(r.URL.Query().Get("partNumber"))
 	if parseErr != nil || partNumber <= 0 {
 		return 0
 	}
