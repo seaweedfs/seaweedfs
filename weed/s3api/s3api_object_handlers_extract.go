@@ -293,7 +293,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		}
 		if !versioningConfigured {
 			if lockErr := s3a.enforceObjectLockProtections(r, bucket, memberKey, "", s3a.evaluateGovernanceBypassRequest(r, bucket, memberKey)); lockErr != nil {
-				return s3err.ErrAccessDenied
+				return objectLockErrorCode(lockErr)
 			}
 		}
 		return s3err.ErrNone

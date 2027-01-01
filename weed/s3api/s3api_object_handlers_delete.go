@@ -300,7 +300,7 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(keyReq, bucket, object)
 		if err := s3a.enforceObjectLockProtections(keyReq, bucket, object, versionId, governanceBypassAllowed); err != nil {
 			glog.V(2).Infof("deleteVersionedObject: object lock check failed for %s/%s version %s: %v", bucket, object, versionId, err)
-			return result, s3err.ErrAccessDenied
+			return result, objectLockErrorCode(err)
 		}
 		if versionId == "null" && condition != nil && versionLookupErr == nil && (nullMarker || versionEntry == nil) {
 			return result, s3err.ErrPreconditionFailed // no null version to meet it, or a delete marker since the check
@@ -390,7 +390,7 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(keyReq, bucket, object)
 		if err := s3a.enforceObjectLockProtections(keyReq, bucket, object, "null", governanceBypassAllowed); err != nil {
 			glog.V(2).Infof("deleteVersionedObject: object lock check failed for %s/%s null version: %v", bucket, object, err)
-			return result, s3err.ErrAccessDenied
+			return result, objectLockErrorCode(err)
 		}
 		// Delete the null version and write its marker on the owner the routed
 		// reads consult: on the default filer an absent entry is a successful
@@ -664,7 +664,7 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 			governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, object)
 			if err := s3a.enforceObjectLockProtections(r, bucket, object, "", governanceBypassAllowed); err != nil {
 				glog.V(2).Infof("DeleteObjectHandler: object lock check failed for %s/%s: %v", bucket, object, err)
-				return s3err.ErrAccessDenied
+				return objectLockErrorCode(err)
 			}
 
 			// The entry at the key's path may be the marker of "<object>/", which
@@ -901,7 +901,7 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 				governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(lockReq, bucket, key)
 				if err := s3a.enforceObjectLockProtections(lockReq, bucket, key, "", governanceBypassAllowed); err != nil {
 					glog.V(2).Infof("DeleteMultipleObjectsHandler: object lock check failed for %s/%s: %v", bucket, key, err)
-					return s3err.ErrAccessDenied
+					return objectLockErrorCode(err)
 				}
 
 				// The entry at the key's path may be the marker of "<key>/", which

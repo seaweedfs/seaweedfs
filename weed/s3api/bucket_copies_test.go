@@ -649,3 +649,24 @@ func TestVersionStaysWhenObjectLockCannotBeRead(t *testing.T) {
 		})
 	}
 }
+
+// A lock that cannot be read is an error of the server, not a refusal.
+func TestDeleteTellsFailedLockCheckFromLock(t *testing.T) {
+	for _, versionId := range []string{"", "null"} {
+		t.Run("version "+versionId, func(t *testing.T) {
+			s3a, atOwner, atDefault := suspendedDeleteServer(t)
+			remove := func() s3err.ErrorCode {
+				_, code := s3a.deleteVersionedObject(httptest.NewRequest(http.MethodDelete, "/b/k", nil), "b", "k", versionId, s3_constants.VersioningSuspended, nil)
+				return code
+			}
+			for _, f := range []*ambiguousPutFiler{atOwner, atDefault} {
+				f.lookupErr, f.lookupFailKey = status.Error(codes.Internal, "the store is busy"), "/buckets/b"
+				f.entries["/buckets/b/k"].Extended[s3_constants.ExtLegalHoldKey] = []byte(s3_constants.LegalHoldOn)
+			}
+			require.Equal(t, s3err.ErrInternalError, remove())
+
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended, ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled}})
+			require.Equal(t, s3err.ErrAccessDenied, remove())
+		})
+	}
+}

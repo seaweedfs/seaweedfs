@@ -668,6 +668,14 @@ func isObjectLocked(err error) bool {
 	return errors.Is(err, ErrComplianceModeActive) || errors.Is(err, ErrGovernanceModeActive) || errors.Is(err, ErrObjectUnderLegalHold)
 }
 
+// objectLockErrorCode is the answer to a request that enforceObjectLockProtections stopped.
+func objectLockErrorCode(err error) s3err.ErrorCode {
+	if isObjectLocked(err) {
+		return s3err.ErrAccessDenied
+	}
+	return s3err.ErrInternalError
+}
+
 // enforceObjectLockOnEntry reports whether a lock recorded on an entry stops the
 // operation. Callers holding the entry already -- one reached without a version id
 // of its own, or the one a write is about to replace -- use it directly, so that
