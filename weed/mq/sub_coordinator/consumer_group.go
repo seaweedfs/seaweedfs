@@ -98,6 +98,7 @@ func (cg *ConsumerGroup) AckAssignment(cgi *ConsumerGroupInstance, assignment *m
 		consumer:  cgi.InstanceId,
 		partition: topic.FromPbPartition(assignment.Partition),
 		isAssign:  true,
+		ackedBy:   cgi,
 	})
 }
 func (cg *ConsumerGroup) AckUnAssignment(cgi *ConsumerGroupInstance, assignment *mq_pb.SubscriberToSubCoordinatorRequest_AckUnAssignmentMessage) {
@@ -106,6 +107,7 @@ func (cg *ConsumerGroup) AckUnAssignment(cgi *ConsumerGroupInstance, assignment 
 		consumer:  cgi.InstanceId,
 		partition: topic.FromPbPartition(assignment.Partition),
 		isAssign:  false,
+		ackedBy:   cgi,
 	})
 }
 

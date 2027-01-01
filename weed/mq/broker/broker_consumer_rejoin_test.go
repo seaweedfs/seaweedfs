@@ -8,6 +8,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/sub_coordinator"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/stretchr/testify/require"
 )
 
 // A consumer that lost its connection comes back with its id before the broker
@@ -51,14 +52,26 @@ func TestConsumerRejoinsBeforeItsOldStreamEnds(t *testing.T) {
 		}
 	}
 
+	registered := func() *sub_coordinator.ConsumerGroupInstance {
+		if groups := b.SubCoordinator.GetTopicConsumerGroups(fenceTestTopic.ToPbTopic(), false); groups != nil {
+			if group, _ := groups.ConsumerGroups.Get("g"); group != nil {
+				instance, _ := group.ConsumerGroupInstances.Get("1")
+				return instance
+			}
+		}
+		return nil
+	}
+
 	old, leaveOld := join()
 	old.requests <- &mq_pb.SubscriberToSubCoordinatorRequest{Message: &mq_pb.SubscriberToSubCoordinatorRequest_AckAssignment{
 		AckAssignment: &mq_pb.SubscriberToSubCoordinatorRequest_AckAssignmentMessage{Partition: awaitAssignment(old).Partition},
 	}}
-	time.Sleep(100 * time.Millisecond) // the broker takes the ack
+	replaced := registered()
 	rejoined, _ := join()
-	time.Sleep(100 * time.Millisecond) // and the consumer
+	require.Eventually(t, func() bool { return registered() != replaced }, 3*time.Second, time.Millisecond)
+	current := registered()
 	leaveOld()
+	require.Same(t, current, registered(), "the end of the old stream removed the consumer")
 	awaitAssignment(rejoined)
 }
 
