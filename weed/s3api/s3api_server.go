@@ -1603,10 +1603,7 @@ func (s3a *S3ApiServer) applySTSSigningKeys() {
 		return
 	}
 	filerKey, previousKey := s3a.filerGuard.VerificationKeys(true)
-	if len(filerKey) == 0 {
-		return
-	}
-	signingKey, source, err := defaultSTSSigningKey(filerKey, func() string { return string(s3a.filerClient.GetCurrentFiler()) }, false)
+	signingKey, source, err := defaultSTSSigningKey(filerKey, func() string { return string(s3a.filerClient.GetCurrentFiler()) }, s3a.option.IamConfig == "")
 	if err == nil {
 		err = s.SetSigningKeys(signingKey, previousKey)
 	}
@@ -1614,7 +1611,7 @@ func (s3a *S3ApiServer) applySTSSigningKeys() {
 		glog.Errorf("STS sessions keep the signing key in effect: %v", err)
 		return
 	}
-	if len(filerKey) < sts.MinSigningKeyLength {
+	if len(filerKey) > 0 && len(filerKey) < sts.MinSigningKeyLength {
 		glog.Warningf("jwt.filer_signing.key has %d characters and STS sessions need a key of at least %d, so they are signed with %s", len(filerKey), sts.MinSigningKeyLength, source)
 	}
 }

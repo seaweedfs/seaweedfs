@@ -55,6 +55,7 @@ func filerKeyServerOn(t *testing.T, configPath string, filer pb.ServerAddress, k
 	iam.vendedRecordLive = func(context.Context, string) s3err.ErrorCode { return s3err.ErrNone }
 	require.NoError(t, iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{sessionUserDev()}}))
 	s3a := &S3ApiServer{
+		option:      &S3ApiServerOption{IamConfig: configPath},
 		iam:         iam,
 		filerClient: wdclient.NewFilerClient([]pb.ServerAddress{filer}, grpc.WithTransportCredentials(insecure.NewCredentials()), ""),
 		filerGuard:  security.NewGuard(nil, key, 10, "", 60, previousKey, ""),
@@ -149,6 +150,27 @@ func TestSessionsWithAFilerKeyThatIsTooShort(t *testing.T) {
 	reloadFilerKeys(t, reloaded, secondFilerKey, "short")
 	_, previousKey := reloaded.stsService().SigningKeys()
 	assert.Empty(t, previousKey)
+}
+
+// A filer key that is taken out leaves a gateway with the key it would start with.
+func TestSessionsWhenTheFilerKeyIsTakenOut(t *testing.T) {
+	if len(GetSSES3KeyManager().GetMasterKey()) > 0 {
+		t.Skip("an SSE-S3 master key takes precedence")
+	}
+	filer := &stsKeyTestFiler{entries: map[string]*filer_pb.Entry{}}
+	address := pb.ServerAddress(startSTSKeyTestFiler(t, filer))
+	started, reloaded := filerKeyServerOn(t, "", address, "", ""), filerKeyServerOn(t, "", address, firstFilerKey, "")
+	before := requestSession(t, reloaded.stsHandlers, sessionDevKey, assumeSelf)
+	reloadFilerKeys(t, reloaded, "", "")
+	assert.Equal(t, s3err.ErrInvalidAccessKeyID, readWithSession(t, reloaded.stsHandlers, before))
+	session := requestSession(t, reloaded.stsHandlers, sessionDevKey, assumeSelf)
+	assert.Equal(t, s3err.ErrNone, readWithSession(t, started.stsHandlers, session))
+
+	// With an IAM config a gateway does not start without a key, so a reload keeps the one it has.
+	configured := filerKeyServerOn(t, writeTempIamConfig(t, `{"policy":{"defaultEffect":"Deny","storeType":"memory"}}`), address, firstFilerKey, "")
+	session = requestSession(t, configured.stsHandlers, sessionDevKey, assumeSelf)
+	reloadFilerKeys(t, configured, "", "")
+	assert.Equal(t, s3err.ErrNone, readWithSession(t, configured.stsHandlers, session))
 }
 
 // Without another key to go to, a reload changes nothing.

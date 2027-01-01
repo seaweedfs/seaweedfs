@@ -1128,7 +1128,7 @@ func (s *STSService) IsIssuer(token string) bool {
 	if s == nil || s.Config == nil {
 		return false
 	}
-	if s.tokenGenerator != nil && s.tokenGenerator.verified.Contains(token) {
+	if generator := s.GetTokenGenerator(); generator != nil && generator.verified.Contains(token) {
 		return true
 	}
 	parsed, _, err := new(jwt.Parser).ParseUnverified(token, jwt.MapClaims{})
