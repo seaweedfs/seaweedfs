@@ -185,7 +185,7 @@ func (h *STSHandlers) callerPrincipalArn(identity *Identity) string {
 // the role. They can have any of the ARNs of the role, whichever one the request has.
 func (h *STSHandlers) policiesAllowRole(r *http.Request, identity *Identity, roleArn string) bool {
 	return slices.ContainsFunc(h.stsService.RoleARNs(roleArn), func(arn string) bool {
-		return h.iam.VerifyActionPermission(r, identity, Action(sts.ActionAssumeRole), arn, "") == s3err.ErrNone
+		return h.iam.verifyActionBeyondS3(r, identity, Action(sts.ActionAssumeRole), arn) == s3err.ErrNone
 	})
 }
 

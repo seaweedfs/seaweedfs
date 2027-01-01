@@ -342,7 +342,10 @@ func TestAssumeRole_TrustedAccount(t *testing.T) {
 	}
 
 	iam := &IdentityAccessManagement{iamIntegration: NewS3IAMIntegration(manager, "")}
-	config := &iam_pb.S3ApiConfiguration{}
+	config := &iam_pb.S3ApiConfiguration{Policies: []*iam_pb.Policy{
+		{Name: "AllS3", Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::*"}]}`},
+		{Name: "AssumeDeployToo", Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"` + roleArn + `"}]}`},
+	}}
 	for name, identity := range map[string]*iam_pb.Identity{
 		"admin":    {Actions: []string{"Admin"}},
 		"legacy":   {Actions: []string{"Read", "Write", "List", "Tagging"}},
@@ -358,6 +361,10 @@ func TestAssumeRole_TrustedAccount(t *testing.T) {
 		"allowed-with-another-name":    {PolicyNames: []string{"AssumeDeployAsOther"}},
 		"denied-with-any-other-name":   {PolicyNames: []string{"AssumeDeploy", "DenyAllButSession"}},
 		"denied-with-all-but-one-name": {PolicyNames: []string{"AssumeDeploy", "DenyAllButOther"}},
+
+		// The IAM API gives a user the Admin action for a policy with s3:*.
+		"all-of-s3":              {Actions: []string{"Admin"}, PolicyNames: []string{"AllS3"}},
+		"all-of-s3-and-the-role": {Actions: []string{"Admin"}, PolicyNames: []string{"AllS3", "AssumeDeployToo"}},
 	} {
 		identity.Name = name
 		identity.Credentials = []*iam_pb.Credential{{AccessKey: name + "key", SecretKey: name + "secret"}}
@@ -384,13 +391,15 @@ func TestAssumeRole_TrustedAccount(t *testing.T) {
 		return assumeArn(t, creds, "arn:aws:iam::"+defaultAccountID+":role/"+roleName)
 	}
 
-	for name, status := range map[string]int{
+	statuses := map[string]int{
 		"admin": http.StatusOK, "granted": http.StatusOK, "allowed": http.StatusOK, "listed": http.StatusOK,
 		"legacy": http.StatusForbidden, "other": http.StatusForbidden, "foreign": http.StatusForbidden,
 		"readonly": http.StatusForbidden, "denied": http.StatusForbidden,
 		"allowed-with-this-name": http.StatusOK, "allowed-with-another-name": http.StatusForbidden,
 		"denied-with-any-other-name": http.StatusOK, "denied-with-all-but-one-name": http.StatusForbidden,
-	} {
+		"all-of-s3": http.StatusForbidden, "all-of-s3-and-the-role": http.StatusOK,
+	}
+	for name, status := range statuses {
 		t.Run(name, func(t *testing.T) {
 			creds := STSCredentials{AccessKeyId: name + "key", SecretAccessKey: name + "secret"}
 			// It does not matter how the request spells the ARN of the role.
@@ -400,6 +409,16 @@ func TestAssumeRole_TrustedAccount(t *testing.T) {
 			}
 			rec := assume(t, creds, "closed")
 			assert.Equal(t, http.StatusForbidden, rec.Code, "a role that denies the account: %s", rec.Body)
+		})
+	}
+	for _, name := range []string{"admin", "all-of-s3", "all-of-s3-and-the-role"} {
+		t.Run("the session for itself of "+name, func(t *testing.T) {
+			rec := assumeArn(t, STSCredentials{AccessKeyId: name + "key", SecretAccessKey: name + "secret"}, "")
+			require.Equal(t, http.StatusOK, rec.Code, "%s", rec.Body)
+			var resp AssumeRoleResponse
+			require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+			rec = assume(t, resp.Result.Credentials, "deploy")
+			assert.Equal(t, statuses[name], rec.Code, "%s", rec.Body)
 		})
 	}
 	t.Run("the session of a role", func(t *testing.T) {
