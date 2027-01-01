@@ -204,6 +204,9 @@ func (t *Target) acceptLoop(ln net.Listener) {
 				return
 			}
 		}
+		if err := frontend.EndIfHostVanishes(conn); err != nil {
+			t.logger.Printf("iscsi: a host that vanishes will stay connected: %v", err)
+		}
 		t.sessions.Add(1)
 		go t.handleConn(conn)
 	}
