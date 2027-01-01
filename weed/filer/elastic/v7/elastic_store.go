@@ -266,7 +266,11 @@ func (store *ElasticStore) listDirectoryEntries(
 			}
 		} else {
 			if first {
-				after = weed_util.Md5String([]byte(string(fullpath) + "/" + startFileName))
+				dir := string(fullpath)
+				if dir == "/" {
+					dir = ""
+				}
+				after = weed_util.Md5String([]byte(dir + "/" + startFileName))
 			}
 			if result, err = store.searchAfter(ctx, index, parentId, after); err != nil {
 				glog.ErrorfCtx(ctx, "searchAfter (%s,%s,%t,%d) %v.", string(fullpath), startFileName, inclusive, limit, err)

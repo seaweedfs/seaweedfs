@@ -100,3 +100,38 @@ func TestListingAdvancesPageByPage(t *testing.T) {
 		}
 	}
 }
+
+// The start name of a listing is a child of the directory, of the root as well.
+func TestListingStartsAfterTheChildOfItsDirectory(t *testing.T) {
+	var after string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/_search") {
+			var search struct {
+				After []string `json:"search_after"`
+			}
+			json.NewDecoder(r.Body).Decode(&search)
+			after = strings.Join(search.After, ",")
+			fmt.Fprint(w, `{"hits":{"hits":[]}}`)
+			return
+		}
+		fmt.Fprint(w, `{}`)
+	}))
+	t.Cleanup(server.Close)
+	client, err := elastic.NewClient(elastic.SetURL(server.URL), elastic.SetSniff(false), elastic.SetHealthcheck(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &ElasticStore{client: client, maxPageSize: 2}
+
+	for dir, child := range map[util.FullPath]string{"/": "/f", "/dir": "/dir/f", "/dir/": "/dir//f"} {
+		if _, err := store.ListDirectoryEntries(context.Background(), dir, "f", false, 10, func(*filer.Entry) (bool, error) {
+			return true, nil
+		}); err != nil {
+			t.Fatalf("list %q: %v", dir, err)
+		}
+		if want := util.Md5String([]byte(child)); after != want {
+			t.Errorf("list %q continues after id %s, want %s of %q", dir, after, want, child)
+		}
+	}
+}
