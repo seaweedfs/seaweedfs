@@ -1220,8 +1220,12 @@ func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPres
 }
 
 // sameHeaderValues compares a header with the query values of that name, which are
-// signed in sorted order only. The lines of a list are joined already.
+// signed in sorted order only. The header is settled already (settleHeaderLines).
 func sameHeaderValues(name string, queryValues, sent []string) bool {
+	queryValues = slices.Clone(queryValues)
+	for i, value := range queryValues {
+		queryValues[i] = strings.Trim(value, " \t")
+	}
 	if len(queryValues) > 1 && isListHeader(name) {
 		queryValues = strings.Split(strings.Join(queryValues, ","), ",")
 		sent = strings.Split(strings.Join(sent, ","), ",")
