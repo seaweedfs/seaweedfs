@@ -295,13 +295,11 @@ one. In the terminal that runs `sw-block ops`, set the TLS variables to the
 it was set, otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/sw-block-alpha-tls`
 (do not copy the key into a report or artifact directory). Set `ARTIFACT_DIR` in that terminal
 too. First port-forward.
-On the node where blockmaster runs, leave the next command out. blockmaster uses
-that node's own network, so `127.0.0.1:9333` there already is blockmaster, and
-the port is taken. From any other machine the command is needed.
-`kubectl -n kube-system get pod -o wide` shows the node.
+`29333` can be any free port of this machine; the commands below use it. Do not
+take 9333: on the node where blockmaster runs, blockmaster itself listens there.
 
 ```bash
-kubectl -n kube-system port-forward svc/blockmaster 9333:9333
+kubectl -n kube-system port-forward svc/blockmaster 29333:9333
 ```
 
 In another terminal:
@@ -314,7 +312,7 @@ export SW_BLOCK_TLS_KEY="$TLS_DIR/operator-status.key"
 export SW_BLOCK_TLS_CA="$TLS_DIR/ca.crt"
 sw-block ops inventory \
   --namespace default \
-  --master 127.0.0.1:9333 \
+  --master 127.0.0.1:29333 \
   --out "$ARTIFACT_DIR/ops-inventory-later"
 
 cat "$ARTIFACT_DIR/ops-inventory-later/volume-inventory-summary.txt"
@@ -352,12 +350,10 @@ one. In the terminal that runs `sw-block ops`, set the TLS variables to the
 it was set, otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/sw-block-alpha-tls`
 (do not copy the key into a report or artifact directory).
 
-Port-forward blockmaster.
-On the node where blockmaster runs, leave the next command out:
-`127.0.0.1:9333` there already is blockmaster (section 5).
+Port-forward blockmaster:
 
 ```bash
-kubectl -n kube-system port-forward svc/blockmaster 9333:9333
+kubectl -n kube-system port-forward svc/blockmaster 29333:9333
 ```
 
 In another terminal, set the TLS variables, then run inventory:
@@ -369,7 +365,7 @@ export SW_BLOCK_TLS_KEY="$TLS_DIR/operator-status.key"
 export SW_BLOCK_TLS_CA="$TLS_DIR/ca.crt"
 sw-block ops inventory \
   --namespace default \
-  --master 127.0.0.1:9333 \
+  --master 127.0.0.1:29333 \
   --out /tmp/sw-block-inventory
 ```
 
@@ -424,18 +420,16 @@ dashboard, CI job, or AI assistant can read without reconstructing events from
 TestOps logs.
 
 Port-forward the running `blockmaster` Deployment (with the TLS variables of
-section 6 set in the shell that runs `sw-block ops`).
-On the node where blockmaster runs, leave the next command out:
-`127.0.0.1:9333` there already is blockmaster (section 5).
+section 6 set in the shell that runs `sw-block ops`):
 
 ```bash
-kubectl -n kube-system port-forward deploy/sw-blockmaster 9333:9333
+kubectl -n kube-system port-forward deploy/sw-blockmaster 29333:9333
 ```
 
 Then export the master-owned cluster evidence:
 
 ```bash
-sw-block ops cluster --master-api 127.0.0.1:9333 -o json \
+sw-block ops cluster --master-api 127.0.0.1:29333 -o json \
   > /tmp/sw-block-cluster-evidence.json
 ```
 
@@ -457,15 +451,15 @@ User-facing commands follow this shape:
 
 ```bash
 sw-block ops cluster
-sw-block ops cluster --master-api 127.0.0.1:9333 -o json
+sw-block ops cluster --master-api 127.0.0.1:29333 -o json
 sw-block ops volumes
 sw-block ops describe volume <volume-id>
 sw-block ops timeline volume <volume-id>
 sw-block ops timeline volume <volume-id> -o jsonl
 sw-block ops explain volume <volume-id>
-sw-block ops report --master-api 127.0.0.1:9333 --out /tmp/sw-block-report
+sw-block ops report --master-api 127.0.0.1:29333 --out /tmp/sw-block-report
 sw-block ops report --from-bundle <bundle-dir> --out /tmp/sw-block-report
-sw-block ops inventory --namespace default --master 127.0.0.1:9333 --out /tmp/sw-block-inventory
+sw-block ops inventory --namespace default --master 127.0.0.1:29333 --out /tmp/sw-block-inventory
 ```
 
 `sw-block ops cluster --master-api` reads the product-owned master API.
@@ -611,7 +605,7 @@ blockmaster reachable and the TLS variables set, both as in section 6:
 ```bash
 sw-block ops inventory \
   --namespace default \
-  --master 127.0.0.1:9333 \
+  --master 127.0.0.1:29333 \
   --out "$ARTIFACT_DIR/ops-inventory"
 ```
 
