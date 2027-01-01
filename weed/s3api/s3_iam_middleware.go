@@ -238,7 +238,9 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 	// See https://github.com/seaweedfs/seaweedfs/issues/8969
 	resourceObjectKey := objectKey
 	if isBucketListingRequest(r, action) {
-		addBucketListingConditions(requestContext, r, objectKey)
+		for key, value := range bucketListingConditions(r, objectKey) {
+			requestContext[key] = value
+		}
 		resourceObjectKey = ""
 	}
 
@@ -285,34 +287,33 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 	return s3err.ErrNone
 }
 
-// addBucketListingConditions adds the condition keys AWS exposes for bucket
+// bucketListingConditions returns the condition keys AWS exposes for bucket
 // listing requests. An omitted prefix is the empty prefix, matching AWS; an
 // omitted delimiter or max-keys stays absent so conditions on them fail closed.
-func addBucketListingConditions(requestContext map[string]interface{}, r *http.Request, objectKey string) {
+func bucketListingConditions(r *http.Request, objectKey string) map[string]string {
 	if r == nil || r.URL == nil {
-		return
+		return nil
 	}
 	query := r.URL.Query()
+	if bucket, _ := s3_constants.GetBucketAndObject(r); bucket == "" && strings.Trim(r.URL.Path, "/") == "" {
+		// ListBuckets asks whether each bucket can be listed. Its parameters are about names of buckets.
+		query = nil
+	}
 
-	listPrefix := query.Get("prefix")
-	if listPrefix != "" {
-		requestContext["s3:prefix"] = listPrefix
-	} else if objectKey != "" && objectKey != "/" {
-		requestContext["s3:prefix"] = objectKey
-	} else {
-		requestContext["s3:prefix"] = ""
+	conditions := map[string]string{"s3:prefix": query.Get("prefix")}
+	if conditions["s3:prefix"] == "" && objectKey != "/" {
+		conditions["s3:prefix"] = objectKey
 	}
 
 	if delimiter := query.Get("delimiter"); delimiter != "" {
-		requestContext["s3:delimiter"] = delimiter
+		conditions["s3:delimiter"] = delimiter
 	}
 
 	// Multipart listings use max-uploads, so max-keys cannot constrain them.
-	if !query.Has("uploads") {
-		if maxKeys := query.Get("max-keys"); maxKeys != "" {
-			requestContext["s3:max-keys"] = maxKeys
-		}
+	if maxKeys := query.Get("max-keys"); maxKeys != "" && !query.Has("uploads") {
+		conditions["s3:max-keys"] = maxKeys
 	}
+	return conditions
 }
 
 // ValidateTrustPolicyForPrincipal delegates to IAMManager to validate trust policy

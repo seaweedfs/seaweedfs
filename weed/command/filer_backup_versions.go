@@ -82,7 +82,7 @@ func latestPointer(dirEntry *filer_pb.Entry) string {
 	if len(dirEntry.GetExtended()[s3_constants.ExtLatestVersionIdKey]) == 0 {
 		return ""
 	}
-	return string(dirEntry.Extended[s3_constants.ExtLatestVersionFileNameKey])
+	return s3_constants.LatestVersionFileName(dirEntry.Extended)
 }
 
 // namesVersion reports whether the S3 gateway marked entry, a .versions directory
@@ -374,6 +374,9 @@ func (f *s3VersionFlattener) applyLatest(versionsDir util.FullPath, dirEntry *fi
 	extended := dirEntry.Extended
 	latestName := latestPointer(dirEntry)
 	switch {
+	case len(extended[s3_constants.ExtLatestVersionFileNameKey]) > 0 && s3_constants.LatestVersionFileName(extended) == "" &&
+		string(extended[s3_constants.ExtNullVersionIsLatestKey]) != "true":
+		return f.uploadNewest(objectKey, versionsDir, tsNs, signatures) // no name of a file of the folder
 	case latestName != "" && string(extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true":
 		file, _, _, err := filer_pb.GetEntry(context.Background(), f.filerSource, versionsDir.Child(latestName))
 		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {

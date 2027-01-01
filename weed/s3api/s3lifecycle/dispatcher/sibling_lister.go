@@ -150,7 +150,7 @@ func (l *filerSiblingLister) LookupNullVersion(ctx context.Context, bucket, obje
 // — the displaced version may have been hard-deleted between the
 // pointer update and the lookup.
 func (l *filerSiblingLister) LookupVersion(ctx context.Context, bucket, objectKey, versionID string) (*filer_pb.Entry, error) {
-	if versionID == "" {
+	if !s3_constants.IsValidPathSegment(versionID) {
 		return nil, nil
 	}
 	bucketPath := strings.TrimSuffix(l.bucketsPath, "/") + "/" + bucket

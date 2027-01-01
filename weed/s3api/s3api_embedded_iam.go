@@ -77,6 +77,25 @@ func (e *EmbeddedIamApi) canPersistIdentity(skipPersist bool, userName string) b
 	return e.credentialManager != nil && !skipPersist && !e.credentialManager.IsStaticIdentity(userName)
 }
 
+// StaticUserError returns an error if an IAM action changes a user of the server's configuration
+// file, or one of the environment. The server reads such a user from there alone, so a change of
+// the store would be answered with success and have no effect: a key that was deleted or
+// deactivated went on working, and a new one never did. What the user gets from a group applies.
+func StaticUserError(cm *credential.CredentialManager, action string, values url.Values) error {
+	userName := ""
+	switch action {
+	case "CreateAccessKey", "DeleteAccessKey", "UpdateAccessKey", "PutUserPolicy", "AttachUserPolicy",
+		"TagUser", "UntagUser", "SetUserStatus", "DeleteUser":
+		userName = values.Get("UserName")
+	case "CreateServiceAccount":
+		userName = values.Get("ParentUser")
+	}
+	if userName == "" || cm == nil || !cm.IsStaticIdentity(userName) {
+		return nil
+	}
+	return fmt.Errorf("user %s is in the configuration of the server, and is changed there", userName)
+}
+
 // groupsWithMember returns the groups in s3cfg that list userName as a member. Taken before a
 // handler renames or removes the user, it names the group records that handler will change.
 func groupsWithMember(s3cfg *iam_pb.S3ApiConfiguration, userName string) []*iam_pb.Group {
@@ -3444,6 +3463,10 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		default:
 			return nil, &iamError{Code: s3err.GetAPIError(s3err.ErrAccessDenied).Code, Error: fmt.Errorf("IAM write operations are disabled on this server")}
 		}
+	}
+
+	if err := StaticUserError(e.credentialManager, action, values); err != nil {
+		return nil, &iamError{Code: iam.ErrCodeUnmodifiableEntityException, Error: err}
 	}
 
 	// OIDC provider actions don't operate on S3ApiConfiguration; dispatch

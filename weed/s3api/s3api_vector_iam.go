@@ -21,7 +21,7 @@ func (s3a *S3ApiServer) EvaluateIAMPolicy(r *http.Request, action, resource stri
 	r = r.WithContext(context.WithValue(r.Context(), vectorIAMConditionsKey{}, conditions))
 
 	result := s3a.iam.evaluateAttachedIAMPolicies(r, identity, Action(action), resource, "")
-	denied = result == attachedIAMPolicyDeny || s3a.iam.isActionExplicitlyDeniedByIAM(r, identity, buildPrincipalARN(identity, r), action, resource)
+	denied = result == attachedIAMPolicyDeny || s3a.iam.isActionExplicitlyDeniedByIAM(r, identity, buildPrincipalARN(identity, r), action, resource, false)
 	if denied {
 		return false, true
 	}
