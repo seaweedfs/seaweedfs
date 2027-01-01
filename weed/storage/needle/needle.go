@@ -20,6 +20,20 @@ const (
 	PairNamePrefix     = "Seaweed-"
 )
 
+// framingPairs are the response headers that only the server sets.
+var framingPairs = map[string]bool{
+	"Content-Length": true, "Content-Range": true, "Transfer-Encoding": true,
+	"Connection": true, "Keep-Alive": true, "Te": true, "Trailer": true, "Upgrade": true,
+	"Proxy-Connection": true, "Proxy-Authenticate": true, "Proxy-Authorization": true,
+}
+
+// IsFramingPair reports whether a pair, named without PairNamePrefix, would
+// frame the response or control its connection. Such a pair is neither stored
+// nor returned.
+func IsFramingPair(name string) bool {
+	return framingPairs[http.CanonicalHeaderKey(name)]
+}
+
 /*
 * A Needle means a uploaded and stored file.
 * Needle file size is limited to 4GB for now.
@@ -134,7 +148,7 @@ func isJpeg(fileName, mimeType string) bool {
 // Decompress replaces gzipped data with the bytes it holds, at most sizeLimit
 // of them, and fixes the orientation that could not be read before.
 func (n *Needle) Decompress(fixJpgOrientation bool, sizeLimit int64) error {
-	reader, err := util.NewGzipReader(bytes.NewReader(n.Data))
+	reader, err := util.NewGzipReader(bytes.NewReader(n.Data), sizeLimit+1)
 	if err != nil {
 		return fmt.Errorf("decompress needle %s: %w", n.Id, err)
 	}

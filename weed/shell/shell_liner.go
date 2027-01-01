@@ -6,19 +6,17 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
 
 	"github.com/peterh/liner"
 	flag "github.com/seaweedfs/seaweedfs/weed/util/fla9"
 	"golang.org/x/term"
 )
-
-var historyPath = path.Join(os.TempDir(), "weed-shell")
 
 // Piped stdin returns the last command failure; an interactive session shows
 // the error to the operator and keeps going.
@@ -255,6 +253,10 @@ func setCompletionHandler(line *liner.State) {
 }
 
 func loadHistory(line *liner.State) {
+	historyPath, err := util.HistoryFile("weed-shell")
+	if err != nil {
+		return
+	}
 	if f, err := os.Open(historyPath); err == nil {
 		line.ReadHistory(f)
 		f.Close()
@@ -262,6 +264,11 @@ func loadHistory(line *liner.State) {
 }
 
 func saveHistory(line *liner.State) {
+	historyPath, err := util.HistoryFile("weed-shell")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error creating history file: %v\n", err)
+		return
+	}
 	if f, err := os.Create(historyPath); err != nil {
 		fmt.Fprintf(os.Stderr, "Error creating history file: %v\n", err)
 	} else {

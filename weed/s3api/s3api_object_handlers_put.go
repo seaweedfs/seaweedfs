@@ -2639,61 +2639,23 @@ func (s3a *S3ApiServer) removeNullVersionFile(bucket, object string) {
 	}
 }
 
-// updateIsLatestFlagsForSuspendedVersioning sets IsLatest=false on all existing versions/delete markers
-// when a new "null" version becomes the latest during suspended versioning
+// updateIsLatestFlagsForSuspendedVersioning clears the latest version metadata of
+// the .versions directory when a new "null" version becomes the latest during
+// suspended versioning. IsLatest is not stored with the versions: it follows from
+// that metadata, so all of them then show IsLatest=false.
 func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(bucket, object string) error {
 	bucketDir := s3a.bucketDir(bucket)
 	versionsObjectPath := object + s3_constants.VersionsFolder
-	versionsDir := bucketDir + "/" + versionsObjectPath
 
-	glog.V(2).Infof("updateIsLatestFlagsForSuspendedVersioning: updating flags for %s/%s", bucket, object)
-
-	// Check if .versions directory exists
-	_, err := s3a.getEntry(bucketDir, versionsObjectPath)
-	if err != nil && !isFilerNotFound(err) {
+	versionsEntry, err := s3a.getEntry(bucketDir, versionsObjectPath)
+	if err != nil {
+		if isFilerNotFound(err) {
+			glog.V(2).Infof("updateIsLatestFlagsForSuspendedVersioning: no .versions directory for %s/%s", bucket, object)
+			return nil
+		}
 		return fmt.Errorf("look up versions directory: %w", err)
 	}
-	if err != nil {
-		// No .versions directory exists, nothing to update
-		glog.V(2).Infof("updateIsLatestFlagsForSuspendedVersioning: no .versions directory for %s/%s", bucket, object)
-		return nil
-	}
-
-	// List all entries in .versions directory
-	entries, _, err := s3a.list(versionsDir, "", "", false, 1000)
-	if err != nil {
-		return fmt.Errorf("failed to list versions directory: %v", err)
-	}
-
-	glog.V(2).Infof("updateIsLatestFlagsForSuspendedVersioning: found %d entries to update", len(entries))
-
-	// Update each version/delete marker to set IsLatest=false
-	for _, entry := range entries {
-		if entry.Extended == nil {
-			continue
-		}
-
-		// Check if this entry has a version ID (it should be a version or delete marker)
-		versionIdBytes, hasVersionId := entry.Extended[s3_constants.ExtVersionIdKey]
-		if !hasVersionId {
-			continue
-		}
-
-		versionId := string(versionIdBytes)
-		glog.V(2).Infof("updateIsLatestFlagsForSuspendedVersioning: setting IsLatest=false for version %s", versionId)
-
-		// Update the entry to set IsLatest=false (we don't explicitly store this flag,
-		// it's determined by comparison with latest version metadata)
-		// We need to clear the latest version metadata from the .versions directory
-		// so that our getObjectVersionList function will correctly show IsLatest=false
-	}
-
-	// Clear the latest version metadata from .versions directory since "null" is now latest
-	versionsEntry, err := s3a.getEntry(bucketDir, versionsObjectPath)
-	if err != nil && !isFilerNotFound(err) {
-		return fmt.Errorf("look up latest version: %w", err)
-	}
-	if err == nil && versionsEntry.Extended != nil {
+	if versionsEntry.Extended != nil {
 		// Capture previously-latest filename before clearing the pointer.
 		prevLatestFileName := string(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey])
 
