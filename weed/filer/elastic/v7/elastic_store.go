@@ -250,10 +250,7 @@ func (store *ElasticStore) listDirectoryEntries(
 	nextStart := ""
 	parentId := weed_util.Md5String([]byte(fullpath))
 	if _, err = store.client.Refresh(index).Do(ctx); err != nil {
-		if elastic.IsNotFound(err) {
-			if _, err := store.client.CreateIndex(index).Do(ctx); err != nil {
-				return lastFileName, fmt.Errorf("create index(%s) %v", index, err)
-			}
+		if elastic.IsNotFound(err) { // the first write makes the index
 			return lastFileName, nil
 		}
 	}
