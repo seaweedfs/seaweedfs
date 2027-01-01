@@ -3,6 +3,7 @@ package iceberg
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -50,6 +51,46 @@ type preparedTableCommit struct {
 	flippedVersionToken string
 }
 
+// maxTransactionTables bounds the tables of one transaction.
+const maxTransactionTables = 1000
+
+// maxPreparedBytes bounds the metadata one transaction holds between validation
+// and commit: room for two tables of the largest size. Tests lower it.
+var maxPreparedBytes = 4 * maxMetadataFileSize
+
+// heldBytes is the state of the table, new and prior, that pc keeps.
+func (pc *preparedTableCommit) heldBytes() int {
+	held := len(pc.metadataBytes) + len(pc.newMetadataLoc) + len(pc.prevMetadataLoc)
+	if prev := pc.prevMetadata; prev != nil {
+		held += len(prev.FullMetadata)
+		if prev.Iceberg != nil {
+			held += len(prev.Iceberg.TableUUID)
+		}
+	}
+	return held
+}
+
+// checkTableChanges validates the tables a transaction names. A table can take
+// part once: its second change would build on the version the first replaces.
+func checkTableChanges(changes []tableChangeRequest) error {
+	if len(changes) > maxTransactionTables {
+		return fmt.Errorf("a transaction can change at most %d tables", maxTransactionTables)
+	}
+	named := make(map[string]bool, len(changes))
+	for _, change := range changes {
+		if change.Identifier == nil || len(change.Identifier.Namespace) == 0 || change.Identifier.Name == "" {
+			return errors.New("Each table change requires identifier namespace and name")
+		}
+		// ["a","b"] and ["a.b"] are one namespace
+		name := fullName(change.Identifier.Namespace, change.Identifier.Name)
+		if named[name] {
+			return fmt.Errorf("the transaction changes table %s more than once", name)
+		}
+		named[name] = true
+	}
+	return nil
+}
+
 // handleCommitTransaction commits changes to multiple tables in one request.
 // Validation is atomic (all requirements evaluated before any write); pointer
 // flips are best-effort with rollback, so this is not crash-atomic.
@@ -67,17 +108,23 @@ func (s *Server) handleCommitTransaction(w http.ResponseWriter, r *http.Request)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if err := checkTableChanges(req.TableChanges); err != nil {
+		writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
+		return
+	}
 
 	// Phase 1: resolve, load, and validate every table; build new metadata bytes.
 	prepared := make([]preparedTableCommit, 0, len(req.TableChanges))
+	heldBytes := 0
 	for _, change := range req.TableChanges {
-		if change.Identifier == nil || len(change.Identifier.Namespace) == 0 || change.Identifier.Name == "" {
-			writeError(w, http.StatusBadRequest, "BadRequestException", "Each table change requires identifier namespace and name")
-			return
-		}
 		pc, reqErr := s.prepareTableCommit(r.Context(), bucketName, bucketARN, identityName, change)
 		if reqErr != nil {
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+			return
+		}
+		if heldBytes += pc.heldBytes(); heldBytes > maxPreparedBytes {
+			writeError(w, http.StatusBadRequest, "BadRequestException",
+				fmt.Sprintf("the metadata of the transaction's tables, before and after, is over %d bytes; commit fewer tables at a time", maxPreparedBytes))
 			return
 		}
 		prepared = append(prepared, *pc)
@@ -286,14 +333,14 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 
 // cloneTableMetadata deep-copies the prior table metadata so a later rollback
 // restores the exact pre-transaction bytes without aliasing the get response.
+// It leaves out the record's schema, which UpdateTable does not apply.
 func cloneTableMetadata(m *s3tables.TableMetadata) *s3tables.TableMetadata {
 	if m == nil {
 		return nil
 	}
 	clone := &s3tables.TableMetadata{}
 	if m.Iceberg != nil {
-		iceberg := *m.Iceberg
-		clone.Iceberg = &iceberg
+		clone.Iceberg = &s3tables.IcebergMetadata{TableUUID: m.Iceberg.TableUUID}
 	}
 	if len(m.FullMetadata) > 0 {
 		clone.FullMetadata = append(json.RawMessage(nil), m.FullMetadata...)
