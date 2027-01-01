@@ -1481,6 +1481,9 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 			if err == nil {
 				err = f.fs.applyDefaultRetention(ctx, f.name, f.entry)
 			}
+			if err == nil && f.keptOver != nil && f.entry.Extended[s3_constants.ExtRetentionUntilDateKey] != nil {
+				err = errPartRetained // the default came after closeCutShort looked
+			}
 			if err != nil {
 				f.fs.deleteChunks(append(f.saved, manifests...))
 				return err
@@ -1632,6 +1635,10 @@ func (f *WebDavFile) Close() error {
 	return err
 }
 
+// errPartRetained refuses to store a part of a file under a default retention,
+// which would refuse the retry.
+var errPartRetained = errors.New("the bucket has a default retention")
+
 // closeCutShort ends a PUT whose body did not arrive or could not be stored
 // in full. A PUT truncates, so a file it replaces is kept as it was. A failed
 // upload keeps nothing: the flush removed the file this open created, and
@@ -1682,6 +1689,11 @@ func (f *WebDavFile) closeCutShort(outcome *putOutcome) error {
 	}
 	if err != nil {
 		glog.Errorf("webdav: PUT %s ended after %d bytes (%v): keeping them failed: %v", f.name, f.off, cause, err)
+		if errors.Is(err, errPartRetained) {
+			if err := f.fs.deletePlaceholder(context.Background(), util.FullPath(f.name), stored); err != nil {
+				glog.Errorf("webdav: remove %s: %v", f.name, err)
+			}
+		}
 	} else {
 		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): keeping them", f.name, f.off, cause)
 	}

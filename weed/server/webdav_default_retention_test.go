@@ -25,9 +25,13 @@ type realUploadFiler struct {
 	volumes      *uploadFiler
 	noEvent      bool   // creates answer without the entry they stored
 	beforeCommit func() // another writer, just before a file with content is stored
+	beforeUpload func() // just before a chunk is uploaded
 }
 
 func (f *realUploadFiler) AssignVolume(ctx context.Context, req *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	if f.beforeUpload != nil {
+		f.beforeUpload()
+	}
 	return f.volumes.AssignVolume(ctx, req)
 }
 
@@ -171,6 +175,29 @@ func TestWebDavCutShortUnderDefaultRetention(t *testing.T) {
 		if got := len(volume.fileIds()); got != fake.volumes.assigned {
 			t.Errorf("%d bytes: %d of %d chunks deleted", len(body), got, fake.volumes.assigned)
 		}
+	}
+}
+
+// The same when the bucket gets its default while the part is being kept.
+func TestWebDavCutShortBeforeDefaultRetention(t *testing.T) {
+	fs, fake, store, volume := newRetentionTestFS(t, nil)
+	fake.beforeUpload = func() {
+		bucket := retentionTestDir(map[string]string{s3_constants.ExtObjectLockEnabledKey: s3_constants.ObjectLockEnabled, s3_constants.ExtObjectLockDefaultModeKey: s3_constants.RetentionModeGovernance, s3_constants.ExtObjectLockDefaultDaysKey: "2"})
+		bucket.FullPath = "/buckets/plain"
+		if err := store.UpdateEntry(context.Background(), bucket); err != nil {
+			t.Error(err)
+		}
+	}
+	rec := httptest.NewRecorder()
+	davHandler(fs).ServeHTTP(rec, httptest.NewRequest("PUT", "/buckets/plain/f", &cutBody{data: "data", err: io.ErrUnexpectedEOF}))
+	if rec.Code < 400 {
+		t.Errorf("got %d", rec.Code)
+	}
+	if _, err := store.FindEntry(context.Background(), "/buckets/plain/f"); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Errorf("lookup = %v, want no file", err)
+	}
+	if got := len(volume.fileIds()); got != 1 || fake.volumes.assigned != 1 {
+		t.Errorf("%d of %d chunks deleted, want 1 of 1", got, fake.volumes.assigned)
 	}
 }
 
