@@ -942,6 +942,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 		// Completion creates the object, so the default in force now counts,
 		// unless the upload names a retention.
 		upload := completionState.pentry
+		if errCode := s3a.mayStoreGrants(*input.Bucket, GetAcpGrants(upload.Extended)); errCode != s3err.ErrNone {
+			return errCode
+		}
 		if len(upload.Extended[s3_constants.ExtMultipartDefaultRetention]) > 0 {
 			delete(upload.Extended, s3_constants.ExtObjectLockModeKey)
 			delete(upload.Extended, s3_constants.ExtRetentionUntilDateKey)
