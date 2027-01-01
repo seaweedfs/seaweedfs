@@ -1315,6 +1315,21 @@ func TestVerifySyncLeavesOutWhatIsNeverSynced(t *testing.T) {
 	if missing := result.missingCount.Load(); missing != 4 {
 		t.Errorf("missing=%d on an empty cluster, want buckets, etc and the two objects", missing)
 	}
+
+	// An empty directory next to the log is a difference on either side.
+	custom := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{
+		"/":               {verifyDirEntry("topics")},
+		"/topics":         {verifyDirEntry(".system"), verifyDirEntry("custom")},
+		"/topics/.system": {verifyDirEntry("log")},
+	}}
+	result = compare(custom, empty)
+	if missing, onlyInB := result.missingCount.Load(), result.onlyInB.Load(); missing != 1 || onlyInB != 0 {
+		t.Errorf("missing=%d onlyInB=%d, want only /topics/custom missing", missing, onlyInB)
+	}
+	result = compare(empty, custom)
+	if missing, onlyInB := result.missingCount.Load(), result.onlyInB.Load(); missing != 0 || onlyInB != 1 {
+		t.Errorf("missing=%d onlyInB=%d, want only /topics/custom on the other side", missing, onlyInB)
+	}
 }
 
 // With different roots, what one side never sends can be an entry that the other

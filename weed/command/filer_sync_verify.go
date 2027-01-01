@@ -331,6 +331,12 @@ func isNeverSynced(dir, name string) bool {
 	return util.IsEqualOrUnder(string(p), filer.SystemLogDir) || isSyncCursor(p) || isMultipartUploadDir(dir+"/")
 }
 
+// isMetadataLogParent tells the directories above the metadata log. A filer makes
+// them without an event, so only what else is below them can be missing.
+func isMetadataLogParent(dir string, entry *filer_pb.Entry) bool {
+	return entry.IsDirectory && strings.HasPrefix(filer.SystemLogDir, path.Join(dir, entry.Name)+"/")
+}
+
 // dirEntries holds one directory's entries buffered and sorted in Go byte
 // order, which the merge in compareDirectory requires (it pairs equal names and
 // uses eA.Name < eB.Name as the tie-break). The filer's own list order is not
@@ -459,17 +465,17 @@ func compareDirectory(ctx context.Context,
 			if isNeverSynced(dirA, entryA.Name) {
 				continue
 			}
+			if isMetadataLogParent(dirA, entryA) {
+				subDirs = append(subDirs, dirPair{a: path.Join(dirA, entryA.Name), b: path.Join(dirB, entryA.Name)})
+				continue
+			}
 			if entryA.IsDirectory {
 				// Always recurse for missing-in-B directories: a recent
 				// child write can bump the parent's mtime even though
 				// older missing files exist underneath. The cutoff is
 				// applied per-file inside countMissingRecursive.
-				missing := path.Join(dirA, entryA.Name)
-				// a filer makes the parents of its metadata log without an event
-				if !strings.HasPrefix(filer.SystemLogDir, missing+"/") {
-					reportDiff(diffMissing, dirA, entryA, nil, result)
-				}
-				countMissingRecursive(ctx, clientA, missing, cutoffTime, result)
+				reportDiff(diffMissing, dirA, entryA, nil, result)
+				countMissingRecursive(ctx, clientA, path.Join(dirA, entryA.Name), cutoffTime, result)
 			} else if isTooRecent(entryA, cutoffTime) {
 				result.skippedRecent.Add(1)
 			} else {
@@ -480,7 +486,9 @@ func compareDirectory(ctx context.Context,
 			// entry only in B
 			entryB := entriesB.advance()
 			if !isActivePassive && !isNeverSynced(dirB, entryB.Name) {
-				if isTooRecent(entryB, cutoffTime) {
+				if isMetadataLogParent(dirB, entryB) {
+					subDirs = append(subDirs, dirPair{a: path.Join(dirA, entryB.Name), b: path.Join(dirB, entryB.Name)})
+				} else if isTooRecent(entryB, cutoffTime) {
 					result.skippedRecent.Add(1)
 				} else {
 					reportDiff(diffOnlyInB, dirB, entryB, nil, result)
