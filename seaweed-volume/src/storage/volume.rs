@@ -2298,6 +2298,8 @@ pub(crate) struct VolumeIo {
     fail_idx_sync_for_test: bool,
     #[cfg(test)]
     fail_truncate_for_test: bool,
+    #[cfg(test)]
+    fail_redb_load_for_test: bool,
     /// Needle ids whose .dat append fails with a media error.
     #[cfg(test)]
     fail_append_for_test: HashSet<NeedleId>,
@@ -2659,6 +2661,8 @@ impl Volume {
                 #[cfg(test)]
                 fail_truncate_for_test: false,
                 #[cfg(test)]
+                fail_redb_load_for_test: false,
+                #[cfg(test)]
                 fail_append_for_test: HashSet::new(),
                 last_append_at_ns: 0,
                 last_write_append_at_ns: 0,
@@ -2729,6 +2733,8 @@ impl Volume {
                 fail_idx_sync_for_test: false,
                 #[cfg(test)]
                 fail_truncate_for_test: false,
+                #[cfg(test)]
+                fail_redb_load_for_test: false,
                 #[cfg(test)]
                 fail_append_for_test: HashSet::new(),
                 last_append_at_ns: 0,
@@ -3283,7 +3289,24 @@ impl Volume {
         if self.use_sorted_index() {
             self.load_index_sorted_file(io, &idx_path)?;
         } else if use_redb {
-            self.load_index_redb(io, &idx_path)?;
+            match self.load_index_redb(io, &idx_path) {
+                // A vacuum has swapped the files by now, and the .idx has every row.
+                // The next vacuum or load builds the database again.
+                Err(e) if self.is_compacting() => {
+                    tracing::error!(
+                        "volume {}: indexing {} in memory, as its vacuumed index failed: {}",
+                        self.id.0,
+                        idx_path,
+                        e
+                    );
+                    let rdb_path = self.file_name(".rdb");
+                    if let Err(e) = ignore_not_found(fs::remove_file(&rdb_path)) {
+                        warn!("remove {}: {}", rdb_path, e);
+                    }
+                    self.load_index_inmemory(io, &idx_path)?;
+                }
+                result => result?,
+            }
         } else {
             self.load_index_inmemory(io, &idx_path)?;
         }
@@ -3418,6 +3441,10 @@ impl Volume {
 
     /// Load index using disk-backed RedbNeedleMap.
     fn load_index_redb(&self, io: &mut VolumeIo, idx_path: &str) -> Result<(), VolumeError> {
+        #[cfg(test)]
+        if io.fail_redb_load_for_test {
+            return Err(VolumeError::Io(media_error_for_test()));
+        }
         // The redb database file is stored alongside the volume files
         let rdb_path = self.file_name(".rdb");
         // One redb database per volume: keep its page cache small, or the
@@ -15982,6 +16009,63 @@ mod tests {
                 assert_eq!(live, [1, 3, 4], "{kind:?}, reloaded: {reloaded}");
             }
         }
+    }
+
+    /// A vacuum has swapped the files when the index database fails. The volume goes on
+    /// with its index in memory, and the next vacuum builds the database again.
+    #[test]
+    fn test_vacuum_whose_index_fails_after_the_swap() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let open = || {
+            let spec = VolumeSpec::default();
+            Volume::new(dir, dir, VolumeId(1), NeedleMapKind::Redb, &spec).unwrap()
+        };
+        let live = |v: &Volume| -> Vec<u64> {
+            let read = |id: &u64| {
+                let mut n = Needle {
+                    id: NeedleId(*id),
+                    ..Needle::default()
+                };
+                v.read_needle(&mut n).is_ok()
+            };
+            (1..=5).filter(read).collect()
+        };
+        let remove = |v: &Volume, id: u64| {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0x12345678),
+                ..Needle::default()
+            };
+            v.delete_needle(&mut n, false).unwrap();
+        };
+        let in_memory =
+            |v: &Volume| matches!(v.io.read().unwrap().nm, Some(NeedleMap::InMemory(_)));
+
+        let mut v = open();
+        for id in 1..=3 {
+            write_test_needle(&mut v, id, b"data");
+        }
+        remove(&v, 1);
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        v.io.write().unwrap().fail_redb_load_for_test = true;
+        v.commit_compact().unwrap();
+        v.io.write().unwrap().fail_redb_load_for_test = false;
+
+        assert!(in_memory(&v));
+        assert!(!v.is_read_only());
+        assert_eq!(live(&v), [2, 3]);
+        write_test_needle(&mut v, 4, b"data");
+        remove(&v, 2);
+        assert_eq!(live(&v), [3, 4]);
+
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        v.commit_compact().unwrap();
+        assert!(!in_memory(&v));
+        write_test_needle(&mut v, 5, b"data");
+        assert_eq!(live(&v), [3, 4, 5]);
+        drop(v);
+        assert_eq!(live(&open()), [3, 4, 5]);
     }
 
     /// A volume that lost its index still has its files: no answer may say otherwise.
