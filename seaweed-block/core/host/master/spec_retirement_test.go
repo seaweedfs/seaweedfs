@@ -151,6 +151,9 @@ func TestSpecRetirementRequiresDeletedOrAbsentAndReadableHead(t *testing.T) {
 				}
 				return layout.Head{State: state}, nil
 			}
+			if _, err := h.nodes.attach("v", "node-a"); err != nil {
+				t.Fatal(err)
+			}
 			if err := h.ReconcileDeletedSpecVolumes(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -158,6 +161,9 @@ func TestSpecRetirementRequiresDeletedOrAbsentAndReadableHead(t *testing.T) {
 			wantKept := state != "deleted" && state != "absent"
 			if kept != wantKept {
 				t.Fatalf("state=%s record kept=%t want=%t", state, kept, wantKept)
+			}
+			if _, attached := h.nodes.vols["v"]; attached != wantKept {
+				t.Fatalf("state=%s node record kept=%t want=%t", state, attached, wantKept)
 			}
 			if state == "deleting" {
 				v := h.observationVolume("v", lifecycle.VolumeRecord{}, lifecycle.PlacementIntent{})

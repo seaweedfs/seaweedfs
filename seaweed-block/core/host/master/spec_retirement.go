@@ -202,6 +202,9 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, paced bool, now 
 				err = stores.WorkspaceBindings.DeleteVolume(id)
 			}
 			if err == nil {
+				err = h.nodes.forget(id)
+			}
+			if err == nil {
 				err = stores.Volumes.DeleteVolume(id)
 			}
 			if err == nil {
