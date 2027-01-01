@@ -1071,6 +1071,23 @@ func (s *STSService) ValidateSessionToken(ctx context.Context, sessionToken stri
 	return session, nil
 }
 
+// IsIssuer tells whether a token names this service as its issuer. That is no proof: the
+// token is not verified.
+func (s *STSService) IsIssuer(token string) bool {
+	if s == nil || s.Config == nil {
+		return false
+	}
+	if s.tokenGenerator != nil && s.tokenGenerator.verified.Contains(token) {
+		return true
+	}
+	parsed, _, err := new(jwt.Parser).ParseUnverified(token, jwt.MapClaims{})
+	if err != nil {
+		return false
+	}
+	issuer, err := parsed.Claims.GetIssuer()
+	return err == nil && issuer != "" && issuer == s.Config.Issuer
+}
+
 // SessionOwners returns the ARNs of the role or the user that a session was issued for.
 // A policy that names one of them as its principal is for the session as well, as in AWS.
 // The principal of the session does not tell whose it is: that of the session which a user

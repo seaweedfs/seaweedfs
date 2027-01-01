@@ -4,11 +4,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 )
 
@@ -204,6 +206,21 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 		Subject:     c.Subject,
 		Credentials: credentials,
 	}
+}
+
+// clone returns a copy that the caller may change.
+func (c *STSSessionClaims) clone() *STSSessionClaims {
+	copied := *c
+	copied.Audience = slices.Clone(c.Audience)
+	copied.Policies = slices.Clone(c.Policies)
+	copied.RequestContext, _ = policy.CloneValue(c.RequestContext).(map[string]interface{})
+	copied.issuedContext, _ = policy.CloneValue(c.issuedContext).(map[string]interface{})
+	for _, date := range []**jwt.NumericDate{&copied.ExpiresAt, &copied.NotBefore, &copied.IssuedAt} {
+		if *date != nil {
+			*date = &jwt.NumericDate{Time: (*date).Time}
+		}
+	}
+	return &copied
 }
 
 // IsValid checks if the session claims are valid (not expired, etc.)
