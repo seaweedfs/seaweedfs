@@ -25,6 +25,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -156,6 +157,27 @@ func prefix(tag string) string {
 	)
 }
 
+// withoutLogsInUse leaves out the files that other running processes write:
+// the newest one of each. Servers on one machine often share a log directory,
+// and removing an open file loses everything its process still writes to it.
+// names are sorted, and end in the process id.
+func withoutLogsInUse(names []string) (rest []string) {
+	newest := make(map[string]string)
+	for _, name := range names {
+		newest[name[strings.LastIndexByte(name, '.')+1:]] = name
+	}
+	for _, name := range names {
+		id := name[strings.LastIndexByte(name, '.')+1:]
+		if newest[id] == name {
+			if other, err := strconv.Atoi(id); err == nil && other != pid && isProcessRunning(other) {
+				continue
+			}
+		}
+		rest = append(rest, name)
+	}
+	return rest
+}
+
 var onceLogDirs sync.Once
 
 // create creates a new log file and returns the file and its filename, which
@@ -190,6 +212,7 @@ func create(tag string, t time.Time) (f *os.File, filename string, err error) {
 				keys = append(keys, bare)
 			}
 			sort.Strings(keys)
+			keys = withoutLogsInUse(keys)
 			for i, bare := range keys {
 				if i > len(keys)-MaxFileCount {
 					break
