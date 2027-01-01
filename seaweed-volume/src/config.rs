@@ -1407,9 +1407,9 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
         grpc_client_cert_file: text("grpc.volume.client_cert"),
         grpc_client_key_file: text("grpc.volume.client_key"),
         // Go only reads CA from [grpc], not [grpc.volume]
-        grpc_volume_allowed_common_names: setting("grpc.volume.allowed_commonNames")
-            .map(|names| names.split(',').map(String::from).collect())
-            .unwrap_or_default(),
+        grpc_volume_allowed_common_names: parse_common_names(&text(
+            "grpc.volume.allowed_commonNames",
+        )),
         tls_policy: TlsPolicy {
             min_version: text("tls.min_version"),
             max_version: text("tls.max_version"),
@@ -1701,7 +1701,7 @@ fn apply_env_overrides(cfg: &mut SecurityConfig, env: EnvLookup<'_>) {
         cfg.grpc_allowed_wildcard_domain = v;
     }
     if let Some(v) = env_string(env, "WEED_GRPC_VOLUME_ALLOWED_COMMONNAMES") {
-        cfg.grpc_volume_allowed_common_names = v.split(',').map(|name| name.to_string()).collect();
+        cfg.grpc_volume_allowed_common_names = parse_common_names(&v);
     }
     if let Some(v) = env_string(env, "WEED_GRPC_HEALTH_CHECK_COMMONNAMES") {
         cfg.grpc_health_check_common_names = parse_common_names(&v);
@@ -2560,6 +2560,39 @@ allowed_commonNames = "volume-a.internal,volume-b.internal"
             cfg.grpc_health_check_common_names,
             vec![String::from("blackbox"), String::from("probe")]
         );
+    }
+
+    #[test]
+    fn test_grpc_allowed_common_names_are_trimmed_and_never_empty() {
+        for (value, want) in [
+            ("", vec![]),
+            (" , ", vec![]),
+            ("a.internal,", vec!["a.internal"]),
+            (
+                ",a.internal,, b.internal ",
+                vec!["a.internal", "b.internal"],
+            ),
+        ] {
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(
+                tmp.path(),
+                format!("[grpc.volume]\nallowed_commonNames = \"{value}\"\n"),
+            )
+            .unwrap();
+            let from_file = parse_security_config_with_env(tmp.path().to_str().unwrap(), &|_| None);
+            assert_eq!(
+                from_file.grpc_volume_allowed_common_names, want,
+                "file {value:?}"
+            );
+
+            let from_env = parse_security_config_with_env("", &|key| {
+                (key == "WEED_GRPC_VOLUME_ALLOWED_COMMONNAMES").then(|| value.into())
+            });
+            assert_eq!(
+                from_env.grpc_volume_allowed_common_names, want,
+                "env {value:?}"
+            );
+        }
     }
 
     #[test]

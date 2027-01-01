@@ -10,12 +10,17 @@ import (
 	"cloud.google.com/go/pubsub/v2"
 	"cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
 	"google.golang.org/api/option"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 )
 
-const googlePubSubTimeout = 30 * time.Second
+const (
+	googlePubSubTimeout = 30 * time.Second
+	// googlePubSubRequestBytes is the most that Pub/Sub takes in one request.
+	googlePubSubRequestBytes = 10_000_000
+)
 
 // googlePubSubDestination publishes each record as its own message, the
 // {"Records":[...]} body a webhook gets for one event. A batch goes in one
@@ -52,7 +57,11 @@ func (g *googlePubSubDestination) Send(ctx context.Context, records []*schema_pb
 	ctx, cancel := context.WithTimeout(ctx, googlePubSubTimeout)
 	defer cancel()
 	topic := g.topicName(client)
-	if _, err := client.TopicAdminClient.Publish(ctx, &pubsubpb.PublishRequest{Topic: topic, Messages: messages}); err != nil {
+	request := &pubsubpb.PublishRequest{Topic: topic, Messages: messages}
+	if size := proto.Size(request); size > googlePubSubRequestBytes {
+		return oversized(fmt.Errorf("a request of %d bytes to %s", size, topic))
+	}
+	if _, err := client.TopicAdminClient.Publish(ctx, request); err != nil {
 		return fmt.Errorf("publish to %s: %w", topic, err)
 	}
 	return nil

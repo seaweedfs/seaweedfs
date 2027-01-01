@@ -118,6 +118,7 @@ func TestRenameErrnoTellsAMissingEntryFromAStoreError(t *testing.T) {
 		{"store error, relayed", status.Error(codes.Unknown, `look up /a: region not found for key "a"`), syscall.EIO},
 		{"not empty", errors.New("/d is not empty"), syscall.ENOTEMPTY},
 		{"not directory", errors.New("/d is not directory"), syscall.ENOTDIR},
+		{"write-once", status.Errorf(codes.PermissionDenied, "/d: %v", ErrWormEnforced), syscall.EPERM},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

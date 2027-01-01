@@ -281,6 +281,9 @@ func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
 // handlers verify the signature itself, and refuse a request without one.
 func checkSignedForm(r *http.Request, body []byte) (STSErrorCode, error) {
 	authInfo, errCode := extractV4AuthInfo(r)
+	if errCode == s3err.ErrNone {
+		errCode = hashUndeclaredPayload(r, authInfo)
+	}
 	switch errCode {
 	case s3err.ErrNone:
 	case s3err.ErrAuthHeaderEmpty, s3err.ErrSignatureVersionNotSupported:

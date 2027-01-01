@@ -2,6 +2,7 @@ package app
 
 import (
     "fmt"
+    "net/url"
     "github.com/seaweedfs/seaweedfs/weed/admin/dash"
 )
 
@@ -126,7 +127,7 @@ templ S3Buckets(data dash.S3BucketsData) {
                                     for _, bucket := range data.Buckets {
                                         <tr>
                                             <td>
-                                                <a href={dash.PUrl(ctx, fmt.Sprintf("/files?path=/buckets/%s", bucket.Name))}
+                                                <a href={dash.PUrl(ctx, fileBrowserPathURL("/buckets/"+bucket.Name))}
                                                    class="text-decoration-none text-nowrap">
                                                     <i class="bi bi-box me-2"></i>
                                                     {bucket.Name}
@@ -240,12 +241,12 @@ templ S3Buckets(data dash.S3BucketsData) {
                                             </td>
                                             <td>
                                                 <div class="btn-group btn-group-sm" role="group">
-                                                    <a href={dash.PUrl(ctx, fmt.Sprintf("/files?path=/buckets/%s", bucket.Name))}
+                                                    <a href={dash.PUrl(ctx, fileBrowserPathURL("/buckets/"+bucket.Name))}
                                                        class="btn btn-outline-success btn-sm"
                                                        title="Browse Files">
                                                         <i class="bi bi-folder2-open"></i>
                                                     </a>
-                                                    <a href={dash.PUrl(ctx, fmt.Sprintf("/object-store/buckets/%s/inspect", bucket.Name))}
+                                                    <a href={dash.PUrl(ctx, fmt.Sprintf("/object-store/buckets/%s/inspect", url.PathEscape(bucket.Name)))}
                                                        class="btn btn-outline-dark btn-sm"
                                                        title="Inspect Object">
                                                         <i class="bi bi-search"></i>
@@ -1058,7 +1059,7 @@ templ S3Buckets(data dash.S3BucketsData) {
                 quota_enabled: enabled
             };
 
-            fetch(basePath(`/api/s3/buckets/${bucketName}/quota`), {
+            fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucketName)}/quota`), {
                 method: 'PUT',
                 headers: {
                     'Content-Type': 'application/json',
@@ -1153,7 +1154,7 @@ templ S3Buckets(data dash.S3BucketsData) {
             const owner = document.getElementById('bucketOwnerSelect').value;
             const data = { owner: owner };
 
-            fetch(basePath(`/api/s3/buckets/${bucketName}/owner`), {
+            fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucketName)}/owner`), {
                 method: 'PUT',
                 headers: {
                     'Content-Type': 'application/json',
@@ -1200,7 +1201,7 @@ templ S3Buckets(data dash.S3BucketsData) {
                 detailsModalInstance.show();
                 
                 // Fetch bucket details
-                fetch(basePath('/api/s3/buckets/' + bucketName))
+                fetch(basePath('/api/s3/buckets/' + encodeURIComponent(bucketName)))
                     .then(response => response.json())
                     .then(data => {
                         if (data.error) {
@@ -1248,7 +1249,7 @@ templ S3Buckets(data dash.S3BucketsData) {
 
                 // Drop responses that arrive after another bucket was opened
                 const requestSeq = ++lifecycleRequestSeq;
-                fetch(basePath('/api/s3/buckets/' + bucketName + '/lifecycle'))
+                fetch(basePath('/api/s3/buckets/' + encodeURIComponent(bucketName) + '/lifecycle'))
                     .then(parseLifecycleResponse)
                     .then(({ ok, data }) => {
                         if (requestSeq !== lifecycleRequestSeq) return;
@@ -1287,7 +1288,7 @@ templ S3Buckets(data dash.S3BucketsData) {
                 return;
             }
 
-            fetch(basePath('/api/s3/buckets/' + lifecycleEditor.bucket + '/lifecycle'), {
+            fetch(basePath('/api/s3/buckets/' + encodeURIComponent(lifecycleEditor.bucket) + '/lifecycle'), {
                 method: 'PUT',
                 headers: csrfHeaders(),
                 body: JSON.stringify({ rules: lifecycleEditor.rules })
@@ -1314,7 +1315,7 @@ templ S3Buckets(data dash.S3BucketsData) {
             if (!lifecycleEditor.bucket) return;
             if (!confirm('Delete all lifecycle rules for ' + lifecycleEditor.bucket + '? This cannot be undone.')) return;
 
-            fetch(basePath('/api/s3/buckets/' + lifecycleEditor.bucket + '/lifecycle'), {
+            fetch(basePath('/api/s3/buckets/' + encodeURIComponent(lifecycleEditor.bucket) + '/lifecycle'), {
                 method: 'DELETE',
                 headers: csrfHeaders()
             })
@@ -1540,7 +1541,7 @@ templ S3Buckets(data dash.S3BucketsData) {
         const bucketName = document.getElementById('deleteBucketModal').dataset.bucketName;
         if (!bucketName) return;
 
-        fetch(basePath(`/api/s3/buckets/${bucketName}`), {
+        fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucketName)}`), {
             method: 'DELETE'
         })
         .then(response => response.json())
@@ -1676,15 +1677,15 @@ function cloneLifecycleRule(r) {
         status: normalizeLifecycleStatus(r.status),
         prefix: r.prefix || '',
         tags: Object.assign({}, r.tags || {}),
-        size_greater_than: r.size_greater_than || null,
+        size_greater_than: Number(r.size_greater_than) || null,
         size_greater_than_zero: !!r.size_greater_than_zero,
-        size_less_than: r.size_less_than || null,
-        expiration_days: r.expiration_days || null,
+        size_less_than: Number(r.size_less_than) || null,
+        expiration_days: Number(r.expiration_days) || null,
         expiration_date: r.expiration_date || '',
         expired_object_delete_marker: !!r.expired_object_delete_marker,
-        noncurrent_version_expiration_days: r.noncurrent_version_expiration_days || null,
-        newer_noncurrent_versions: r.newer_noncurrent_versions || null,
-        abort_multipart_days: r.abort_multipart_days || null,
+        noncurrent_version_expiration_days: Number(r.noncurrent_version_expiration_days) || null,
+        newer_noncurrent_versions: Number(r.newer_noncurrent_versions) || null,
+        abort_multipart_days: Number(r.abort_multipart_days) || null,
     };
 }
 

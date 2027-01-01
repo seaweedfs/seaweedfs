@@ -3686,8 +3686,9 @@ type DeleteEntryRequest struct {
 	LockName         string            `protobuf:"bytes,14,opt,name=lock_name,json=lockName,proto3" json:"lock_name,omitempty"` // see UpdateEntryRequest.lock_name
 	LockToken        string            `protobuf:"bytes,15,opt,name=lock_token,json=lockToken,proto3" json:"lock_token,omitempty"`
 	// Fail with FailedPrecondition, before anything is deleted, if the entry or,
-	// in a recursive delete, one below it is under S3 Object Lock. Checked under
-	// the filer's per-path lock.
+	// in a recursive delete, one below it is under S3 Object Lock or, unless
+	// is_from_other_cluster is set, write-once by a rule of filer.conf. Checked
+	// under the filer's per-path lock.
 	RefuseObjectLocked bool `protobuf:"varint,16,opt,name=refuse_object_locked,json=refuseObjectLocked,proto3" json:"refuse_object_locked,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
@@ -3900,7 +3901,7 @@ type AtomicRenameEntryRequest struct {
 	LockName  string `protobuf:"bytes,8,opt,name=lock_name,json=lockName,proto3" json:"lock_name,omitempty"` // see UpdateEntryRequest.lock_name
 	LockToken string `protobuf:"bytes,9,opt,name=lock_token,json=lockToken,proto3" json:"lock_token,omitempty"`
 	// Fail with FailedPrecondition, before anything moves, if the source, an
-	// entry below it or the target is under S3 Object Lock.
+	// entry below it or the target is under S3 Object Lock or write-once.
 	RefuseObjectLocked bool `protobuf:"varint,10,opt,name=refuse_object_locked,json=refuseObjectLocked,proto3" json:"refuse_object_locked,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache

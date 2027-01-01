@@ -260,6 +260,15 @@ func TestCopySourceHeaderCanRefuseACopy(t *testing.T) {
 	}
 }
 
+// The flag that the gateway sets for an administrator is not a claim of a token.
+func TestAdminFlagIsNotAClaim(t *testing.T) {
+	ctx := make(map[string]interface{})
+	AddIdentityClaims(ctx, map[string]interface{}{"is_admin": true})
+	if _, exists := ctx["jwt:is_admin"]; exists || ctx["is_admin"] != true {
+		t.Errorf("unexpected context %v", ctx)
+	}
+}
+
 func TestAddIdentityClaims(t *testing.T) {
 	for _, tt := range []struct {
 		claim       string

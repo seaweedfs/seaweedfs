@@ -166,6 +166,29 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 			if err := policy_engine.CheckOperator(operator); err != nil {
 				return fmt.Errorf("statement %d: %w", i, err)
 			}
+			for key, values := range statement.Condition[operator] {
+				if hasIncomparable(values) {
+					return fmt.Errorf("statement %d: condition %s on %q: a value must be a string, a number or a boolean", i, operator, key)
+				}
+				for _, value := range conditionStrings(values) {
+					if err := policy_engine.CheckConditionValue(operator, value); err != nil {
+						return fmt.Errorf("statement %d: %w", i, err)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// CheckResources fails for a Resource that is no ARN. It is not for a trust policy, in which
+// the Resource means nothing.
+func (p *SubmittedPolicy) CheckResources() error {
+	for i, statement := range p.Statement {
+		for _, resource := range slices.Concat(statement.Resource, statement.NotResource) {
+			if err := policy_engine.CheckResource(resource); err != nil {
+				return fmt.Errorf("statement %d: %w", i, err)
+			}
 		}
 	}
 	return nil
@@ -320,6 +343,9 @@ func (c *EvaluationContext) withValue(key, value string) *EvaluationContext {
 // withOriginalGrants returns the context with the grants also as the client
 // wrote them.
 func (c *EvaluationContext) withOriginalGrants() *EvaluationContext {
+	if len(c.OriginalGrants) == 0 {
+		return c
+	}
 	both := *c
 	both.RequestContext = maps.Clone(c.RequestContext)
 	for key, values := range c.OriginalGrants {
@@ -814,7 +840,7 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 	if !e.statementApplies(statement, evalCtx) {
 		return false
 	}
-	if statement.Effect == "Deny" && len(evalCtx.OriginalGrants) > 0 {
+	if statement.Effect == "Deny" {
 		deny := *evalCtx
 		deny.denies = true
 		evalCtx = &deny
@@ -869,7 +895,8 @@ func (e *PolicyEngine) statementApplies(statement *Statement, evalCtx *Evaluatio
 	stsAction := strings.HasPrefix(evalCtx.Action, "sts:")
 	trustStatement := stsAction && statement.Principal != nil
 	deniesRoles := stsAction && statement.Effect == "Deny" && !strings.EqualFold(evalCtx.Action, "sts:GetFederationToken")
-	if !trustStatement && !deniesRoles && len(statement.Resource) > 0 && !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
+	if !trustStatement && !deniesRoles && len(statement.Resource) > 0 && !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) &&
+		!(statement.Effect == "Deny" && namesResource(statement.Resource, evalCtx)) {
 		return false
 	}
 	return trustStatement || len(statement.NotResource) == 0 || !e.excludedByNotResource(statement, evalCtx)
@@ -920,25 +947,29 @@ func (e *PolicyEngine) excludedByNotAction(statement *Statement, evalCtx *Evalua
 
 // excludedByNotResource reports whether NotResource takes the resource out of
 // the statement. An Allow whose NotResource names a variable the request does
-// not supply grants nothing.
+// not supply grants nothing, and neither does one with a NotResource that is no ARN.
 func (e *PolicyEngine) excludedByNotResource(statement *Statement, evalCtx *EvaluationContext) bool {
-	if statement.Effect == "Allow" && hasUnresolvedVariable(statement.NotResource, evalCtx) {
+	if statement.Effect == "Allow" && (hasUnresolvedVariable(statement.NotResource, evalCtx) ||
+		slices.ContainsFunc(statement.NotResource, func(resource string) bool { return policy_engine.CheckResource(resource) != nil })) {
 		return true
 	}
 	return e.matchesResources(statement.NotResource, evalCtx.Resource, evalCtx)
 }
 
+// namesResource reports whether a Deny names the resource without the ARN of it.
+func namesResource(resources []string, evalCtx *EvaluationContext) bool {
+	return slices.ContainsFunc(resources, func(resource string) bool {
+		return policy_engine.NamesResource(resource, evalCtx.Resource, func(pattern, name string) bool {
+			return awsIAMResourceMatch(pattern, name, evalCtx)
+		})
+	})
+}
+
 // hasUnresolvedVariable reports whether a pattern names a variable the request
 // does not supply.
 func hasUnresolvedVariable(patterns []string, evalCtx *EvaluationContext) bool {
-	for _, pattern := range patterns {
-		for _, variable := range policyVariablePattern.FindAllString(pattern, -1) {
-			if expandPolicyVariables(variable, evalCtx) == variable {
-				return true
-			}
-		}
-	}
-	return false
+	expand := policyVariableLookup(evalCtx)
+	return slices.ContainsFunc(patterns, func(pattern string) bool { return policy_engine.HasMissingVariable(pattern, expand) })
 }
 
 // multipartActionSet contains lowercased S3 multipart upload actions that are
@@ -1106,6 +1137,17 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 			return false
 		}
 		for key, value := range conditionBlock {
+			values := conditionStrings(value)
+			supplied, usable := policy_engine.SuppliedValues(conditionType, values, policyVariableLookup(evalCtx), effect == "Deny")
+			if !usable {
+				return false
+			}
+			if len(supplied) != len(values) {
+				conditionBlock = maps.Clone(conditionBlock)
+				conditionBlock[key] = supplied
+			}
+		}
+		for key, value := range conditionBlock {
 			if evalCtx.Principal == policy_engine.AnonymousPrincipal {
 				satisfied, known := policy_engine.SatisfiedByAnonymous(conditionType, key, effect == "Deny", func(name string) bool {
 					named := evalCtx
@@ -1142,6 +1184,9 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 
 // matchesCopySource checks a condition on the object that a request copies.
 func (e *PolicyEngine) matchesCopySource(conditionType string, value interface{}, evalCtx *EvaluationContext, effect string) bool {
+	if hasIncomparable(value) && policy_engine.UnusableValueDecides(conditionType, effect == "Deny") {
+		return e.evaluateConditionBlock(conditionType, map[string]interface{}{policy_engine.CopySourceKey: value}, evalCtx)
+	}
 	version, _ := evalCtx.contextValue(policy_engine.CopySourceVersionKey)
 	patterns := policy_engine.CopySourcePatterns(conditionType, conditionStrings(value), conditionStrings(version), func(v string) string {
 		return expandPolicyVariables(v, evalCtx)
@@ -1181,6 +1226,19 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 		conditionType = strings.TrimPrefix(conditionType, "ForAnyValue:")
 		// ForAnyValue is the default behavior (Any context value matches Any condition value),
 		// so we just strip the prefix
+	}
+
+	for key, value := range block {
+		if !hasIncomparable(value) || !policy_engine.UnusableValueDecides(conditionType, evalCtx.denies) {
+			continue
+		}
+		if contextValue, _ := evalCtx.contextValue(key); conditionType == "Null" || len(conditionStrings(contextValue)) > 0 {
+			if !evalCtx.denies {
+				return false
+			}
+			block = maps.Clone(block)
+			delete(block, key)
+		}
 	}
 
 	for key, value := range block {
@@ -1363,6 +1421,22 @@ func conditionItems(value interface{}) []interface{} {
 	return items
 }
 
+// hasIncomparable reports whether a value of a policy is, or has in its list, a null, an object
+// or another list, which no value of a request can be compared with.
+func hasIncomparable(value interface{}) bool {
+	items, isList := value.([]interface{})
+	if !isList {
+		items = []interface{}{value}
+	}
+	return slices.ContainsFunc(items, func(item interface{}) bool {
+		switch item.(type) {
+		case nil, map[string]interface{}, []interface{}:
+			return true
+		}
+		return false
+	})
+}
+
 // conditionStrings returns the values of conditionItems as strings.
 func conditionStrings(value interface{}) []string {
 	var values []string
@@ -1389,21 +1463,26 @@ func valuesSatisfy[T any](values []T, forAllValues bool, satisfies func(T) bool)
 func (e *PolicyEngine) evaluateIPCondition(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, forAllValues bool) bool {
 	for conditionKey, conditionValue := range block {
 		contextValue, _ := evalCtx.contextValue(conditionKey)
-		ranges := conditionStrings(conditionValue)
+		ranges, unreadable := parseExpected(conditionValue, evalCtx, parseIPRange)
+		if unreadable && shouldMatch == evalCtx.denies {
+			if evalCtx.denies {
+				continue
+			}
+			return false
+		}
 		if !valuesSatisfy(conditionStrings(contextValue), forAllValues, func(value string) bool {
 			ip := net.ParseIP(value)
-			return shouldMatch == (ip != nil && slices.ContainsFunc(ranges, func(ipRange string) bool {
-				if !strings.Contains(ipRange, "/") {
-					return value == ipRange
-				}
-				_, cidr, err := net.ParseCIDR(ipRange)
-				return err == nil && cidr.Contains(ip)
-			}))
+			return shouldMatch == (ip != nil && slices.ContainsFunc(ranges, func(ipRange *net.IPNet) bool { return ipRange.Contains(ip) }))
 		}) {
 			return false
 		}
 	}
 	return true
+}
+
+func parseIPRange(value interface{}) (*net.IPNet, error) {
+	str, _ := value.(string)
+	return policy_engine.ParseIPRange(str)
 }
 
 // EvaluateStringCondition evaluates string-based conditions
@@ -1556,7 +1635,8 @@ func expandPolicyVariables(pattern string, evalCtx *EvaluationContext) string {
 func policyVariableLookup(evalCtx *EvaluationContext) func(string) string {
 	return func(match string) string {
 		// Extract variable name from ${variable}
-		variable := policy_engine.CanonicalConditionKey(match[2 : len(match)-1])
+		variable, fallback := policy_engine.CutVariableDefault(match)
+		variable = policy_engine.CanonicalConditionKey(variable)
 		if policy_engine.IsEscapedCharacter(variable) {
 			return variable
 		}
@@ -1564,13 +1644,13 @@ func policyVariableLookup(evalCtx *EvaluationContext) func(string) string {
 		// Only substitute if the variable is in the allowlist or is a dynamic
 		// identity-claim variable (jwt:/saml:/oidc:)
 		if evalCtx == nil || !isSafePolicyVariable(variable) {
-			return match // Leave unrecognised variables as-is
+			return fallback // Leave unrecognised variables as-is
 		}
 
 		// Get value from request context
 		value, exists := evalCtx.RequestContext[variable]
 		if !exists {
-			return match // Variable not supplied: leave placeholder so statement won't match
+			return fallback // Variable not supplied: leave placeholder so statement won't match
 		}
 
 		if str, ok := stringifyClaimValue(value); ok {
@@ -1664,17 +1744,37 @@ func evaluateParsed[T any](block map[string]interface{}, evalCtx *EvaluationCont
 	}
 	for key, expectedValues := range block {
 		contextValue, _ := evalCtx.contextValue(key)
+		expected, unreadable := parseExpected(expectedValues, evalCtx, parse)
+		if unreadable && negated != evalCtx.denies {
+			if evalCtx.denies {
+				continue
+			}
+			return false
+		}
 		if !valuesSatisfy(conditionItems(contextValue), forAllValues, func(item interface{}) bool {
 			value, err := parse(item)
-			return negated != (err == nil && slices.ContainsFunc(conditionItems(expectedValues), func(expected interface{}) bool {
-				expectedValue, err := parse(expected)
-				return err == nil && compare(value, expectedValue, operator)
+			return negated != (err == nil && slices.ContainsFunc(expected, func(expectedValue T) bool {
+				return compare(value, expectedValue, operator)
 			}))
 		}) {
 			return false
 		}
 	}
 	return true
+}
+
+// parseExpected parses the values of a policy, and reports whether one does not parse. Left
+// out, that one would make a Deny apply to less, and an Allow with a negated operator to more.
+func parseExpected[T any](expectedValues interface{}, evalCtx *EvaluationContext, parse func(interface{}) (T, error)) (parsed []T, unreadable bool) {
+	for _, text := range conditionStrings(expectedValues) {
+		value, err := parse(expandPolicyVariables(text, evalCtx))
+		if err != nil {
+			unreadable = true
+			continue
+		}
+		parsed = append(parsed, value)
+	}
+	return parsed, unreadable
 }
 
 // evaluateNullCondition evaluates null conditions
@@ -1685,9 +1785,11 @@ func (e *PolicyEngine) evaluateNullCondition(block map[string]interface{}, evalC
 
 		// As for the other operators, one of the values has to match: "true" a missing
 		// key, "false" one that the request has.
-		if !slices.ContainsFunc(conditionStrings(expectedValues), func(expected string) bool {
-			return strings.EqualFold(expected, "true") != exists
-		}) {
+		expected, unreadable := parseExpected(expectedValues, evalCtx, parseBool)
+		if unreadable && evalCtx.denies {
+			continue
+		}
+		if !slices.Contains(expected, !exists) {
 			return false
 		}
 	}
@@ -1698,20 +1800,11 @@ func (e *PolicyEngine) evaluateNullCondition(block map[string]interface{}, evalC
 
 // parseNumeric parses a value as a float64
 func parseNumeric(value interface{}) (float64, error) {
-	switch v := value.(type) {
-	case float64:
-		return v, nil
-	case float32:
-		return float64(v), nil
-	case int:
-		return float64(v), nil
-	case int64:
-		return float64(v), nil
-	case string:
-		return strconv.ParseFloat(v, 64)
-	default:
+	str, ok := stringifyClaimValue(value)
+	if !ok {
 		return 0, fmt.Errorf("cannot parse %T as numeric", value)
 	}
+	return policy_engine.ParseNumber(str)
 }
 
 // compareNumbers compares two numbers using the given operator
@@ -1736,27 +1829,14 @@ func compareNumbers(a, b float64, operator string) bool {
 
 // parseDateTime parses a value as a time.Time
 func parseDateTime(value interface{}) (time.Time, error) {
-	switch v := value.(type) {
-	case string:
-		// Try common date formats
-		formats := []string{
-			time.RFC3339,
-			"2006-01-02T15:04:05Z",
-			"2006-01-02T15:04:05",
-			"2006-01-02 15:04:05",
-			"2006-01-02",
-		}
-		for _, format := range formats {
-			if t, err := time.Parse(format, v); err == nil {
-				return t, nil
-			}
-		}
-		return time.Time{}, fmt.Errorf("cannot parse date: %s", v)
-	case time.Time:
-		return v, nil
-	default:
+	if t, ok := value.(time.Time); ok {
+		return t, nil
+	}
+	str, ok := stringifyClaimValue(value)
+	if !ok {
 		return time.Time{}, fmt.Errorf("cannot parse %T as date", value)
 	}
+	return policy_engine.ParseDate(str)
 }
 
 // compareDates compares two dates using the given operator
@@ -1785,7 +1865,7 @@ func parseBool(value interface{}) (bool, error) {
 	case bool:
 		return v, nil
 	case string:
-		return strconv.ParseBool(v)
+		return policy_engine.ParseBool(v)
 	default:
 		return false, fmt.Errorf("cannot parse %T as boolean", value)
 	}

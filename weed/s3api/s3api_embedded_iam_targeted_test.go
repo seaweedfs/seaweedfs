@@ -474,10 +474,6 @@ func TestEmbeddedIamUpdateUserRenameTargeted(t *testing.T) {
 		},
 	})
 	ctx := context.Background()
-	// Groups in the seed config must also be created in the store directly:
-	// the memory store only surfaces groups written via CreateGroup.
-	require.NoError(t, api.credentialManager.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice", "bob"}}))
-	require.NoError(t, api.credentialManager.CreateGroup(ctx, &iam_pb.Group{Name: "ops", Members: []string{"bob"}}))
 	require.NoError(t, api.credentialManager.PutUserInlinePolicy(ctx, "alice", "p1", mustParseIamTargetedTestPolicy(t)))
 
 	executeAction(t, api, url.Values{
@@ -514,7 +510,6 @@ func TestEmbeddedIamDeleteUserTargeted(t *testing.T) {
 		Groups:     []*iam_pb.Group{{Name: "devs", Members: []string{"alice", "bob"}}},
 	})
 	ctx := context.Background()
-	require.NoError(t, api.credentialManager.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice", "bob"}}))
 
 	executeAction(t, api, url.Values{
 		"Action":   {"DeleteUser"},

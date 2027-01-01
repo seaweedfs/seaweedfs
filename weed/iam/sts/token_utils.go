@@ -126,18 +126,11 @@ func (t *TokenGenerator) ValidateJWTWithClaims(tokenString string) (*STSSessionC
 		return nil, fmt.Errorf("failed to unmarshal claims: %v", err)
 	}
 
-	// 3. Ensure RequestContext contains all claims for policy evaluation
-	// This preserves custom claims (like jwt:preferred_username) that are not in the struct
+	// 3. RequestContext has the claims of the provider. The other fields of the token, such as
+	// role, are those of the session: policies would take them for claims of that name.
 	claims.issuedContext = maps.Clone(claims.RequestContext)
 	if claims.RequestContext == nil {
 		claims.RequestContext = make(map[string]interface{})
-	}
-	for k, v := range mapClaims {
-		// Add valid claim values to RequestContext
-		// We don't overwrite existing RequestContext keys if they were explicitly set
-		if _, exists := claims.RequestContext[k]; !exists {
-			claims.RequestContext[k] = v
-		}
 	}
 
 	// Validate issuer

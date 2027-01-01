@@ -27,6 +27,9 @@ func NormalizeSessionPolicy(policyJSON string) (string, error) {
 	if err := policy.ValidatePolicyDocument(&submitted.PolicyDocument); err != nil {
 		return "", fmt.Errorf("invalid session policy document: %w", err)
 	}
+	if err := submitted.CheckResources(); err != nil {
+		return "", fmt.Errorf("invalid session policy document: %w", err)
+	}
 	normalized, err := json.Marshal(&submitted.PolicyDocument)
 	if err != nil {
 		return "", fmt.Errorf("failed to normalize session policy: %w", err)

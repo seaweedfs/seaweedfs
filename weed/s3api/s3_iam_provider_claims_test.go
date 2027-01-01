@@ -52,6 +52,8 @@ func TestProviderClaimsDoNotSetGatewayContextKeys(t *testing.T) {
 		"own-admin-claim":  {"jwt:is_admin", "true"},
 		"own-prefixed":     {"jwt:team", "blue"},
 		"own-namespaced":   {"jwt:custom:dept", "blue"},
+		"own-role-claim":   {"jwt:role", "auditor"},
+		"own-issuer":       {"jwt:iss", server.URL},
 		"other-subject":    {"jwt:sub", "claimed"},
 		"other-issuer":     {"jwt:iss", "claimed"},
 		"account":          {"aws:PrincipalAccount", "claimed"},
@@ -66,7 +68,7 @@ func TestProviderClaimsDoNotSetGatewayContextKeys(t *testing.T) {
 	claims := jwt.MapClaims{
 		"iss": server.URL, "sub": "alice", "aud": "test-client",
 		"iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(),
-		"is_admin": true, "jwt:team": "blue", "custom:dept": "blue", "jwt:custom:dept": "other", "principal": "claimed", "referer": "claimed",
+		"is_admin": true, "role": "auditor", "jwt:team": "blue", "custom:dept": "blue", "jwt:custom:dept": "other", "principal": "claimed", "referer": "claimed",
 	}
 	var statements []policy.Statement
 	for bucket, condition := range conditions {
@@ -76,6 +78,14 @@ func TestProviderClaimsDoNotSetGatewayContextKeys(t *testing.T) {
 		statements = append(statements, policy.Statement{
 			Effect: "Allow", Action: []string{"s3:GetObject"}, Resource: []string{"arn:aws:s3:::" + bucket + "/*"},
 			Condition: map[string]map[string]interface{}{"StringEquals": {condition[0]: condition[1]}},
+		})
+	}
+	// The token has none of these claims, whatever fields the session has.
+	sessionFields := []string{"sid", "snam", "typ", "assumed", "idp", "ext_uid", "prov_iss", "puid", "assumed_at", "max_dur", "req_ctx", "exp", "iat", "nbf", "jti"}
+	for _, field := range sessionFields {
+		statements = append(statements, policy.Statement{
+			Effect: "Allow", Action: []string{"s3:GetObject"}, Resource: []string{"arn:aws:s3:::field-" + field + "/*"},
+			Condition: map[string]map[string]interface{}{"Null": {"jwt:" + field: "false"}},
 		})
 	}
 	require.NoError(t, manager.CreatePolicy(ctx, "", "StaffData", &policy.PolicyDocument{Version: "2012-10-17", Statement: statements}))
@@ -122,6 +132,9 @@ func TestProviderClaimsDoNotSetGatewayContextKeys(t *testing.T) {
 		assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(caller.request, caller.identity, "CreateUser", "bob"), name)
 		for bucket := range conditions {
 			assert.Equal(t, strings.HasPrefix(bucket, "own-"), allowed(bucket), "%s: %s", name, bucket)
+		}
+		for _, field := range sessionFields {
+			assert.False(t, allowed("field-"+field), "%s: %s", name, field)
 		}
 	}
 }
