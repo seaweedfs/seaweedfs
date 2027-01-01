@@ -220,7 +220,9 @@ const (
 func (s *Server) uploadChunks(ctx context.Context, fullPath string, content []byte, mimeType string) (chunks []*filer_pb.FileChunk, discard func(), err error) {
 	var conf *filer_pb.GetFilerConfigurationResponse
 	if err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
-		conf, err = client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+		confCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		conf, err = client.GetFilerConfiguration(confCtx, &filer_pb.GetFilerConfigurationRequest{})
 		return err
 	}); err != nil {
 		return nil, nil, fmt.Errorf("read filer configuration: %w", err)
