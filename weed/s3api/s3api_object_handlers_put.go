@@ -240,7 +240,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			return
 		}
 
-		objectLockEnabled, lockErr := s3a.isObjectLockEnabled(bucket)
+		objectLockEnabled, lockErr := s3a.isObjectLockEnabledOnFiler(bucket)
 		if lockErr != nil && !errors.Is(lockErr, filer_pb.ErrNotFound) {
 			glog.Errorf("PutObjectHandler: failed to check object lock for bucket %s: %v", bucket, lockErr)
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)

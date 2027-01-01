@@ -242,7 +242,7 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 			}
 			versionDeleted, logTsNs = true, tsNs
 		} else if owner != "" {
-			worm, lockErr := s3a.isObjectLockEnabled(req.Bucket)
+			worm, lockErr := s3a.isObjectLockEnabledOnFiler(req.Bucket)
 			if lockErr == nil {
 				switch tsNs, code := s3a.routedDeleteSpecificVersion(owner, req.Bucket, req.ObjectPath, req.VersionId, worm && !isDeleteMarkerEntry(entry), false, metadataOnly, nil); code {
 				case s3err.ErrNone:
@@ -455,7 +455,7 @@ func (s3a *S3ApiServer) lifecycleNullVersion(req *s3_lifecycle_pb.LifecycleDelet
 // bypasses retention.
 func (s3a *S3ApiServer) lifecycleDeleteNullVersion(ctx context.Context, req *s3_lifecycle_pb.LifecycleDeleteRequest, nullEntry *filer_pb.Entry, metadataOnly bool) (int64, *s3_lifecycle_pb.LifecycleDeleteResponse) {
 	if owner := s3a.routableWriteOwner(req.Bucket, req.ObjectPath); owner != "" {
-		worm, lockErr := s3a.isObjectLockEnabled(req.Bucket)
+		worm, lockErr := s3a.isObjectLockEnabledOnFiler(req.Bucket)
 		if lockErr != nil {
 			return 0, retryLater("TRANSPORT_ERROR: object lock lookup: " + lockErr.Error())
 		}

@@ -628,7 +628,7 @@ func (s3a *S3ApiServer) governanceBypassAllowedOn(r *http.Request, entry *filer_
 func (s3a *S3ApiServer) enforceObjectLockProtections(request *http.Request, bucket, object, versionId string, governanceBypassAllowed bool) error {
 	// Quick check: if bucket doesn't have Object Lock enabled, skip the expensive entry lookup
 	// This optimization avoids a filer gRPC call for every DELETE operation on buckets without Object Lock
-	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
+	objectLockEnabled, err := s3a.isObjectLockEnabledOnFiler(bucket)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			// Bucket does not exist, so no protections to enforce

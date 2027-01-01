@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -556,4 +557,44 @@ func TestBucketPolicyMirrorEndsWithNewestVersion(t *testing.T) {
 			require.True(t, wrote, "the older policy is in the IAM mirror")
 		})
 	}
+}
+
+// A gateway that is behind with the events of a bucket asks the filer for the Object
+// Lock before it removes anything for good.
+func TestObjectLockOfBucketWithEventsPending(t *testing.T) {
+	f := &versionsFiler{}
+	s3a, _ := newBucketCopiesTestServer(t, f)
+	f.store("/buckets", newerVersion)
+	loadBothCaches(t, s3a)
+	tagged := f.store("/buckets", newerVersion)
+	locked := proto.Clone(newerVersion).(*filer_pb.Entry)
+	require.NoError(t, StoreObjectLockConfigurationInExtended(locked, &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled}))
+	f.store("/buckets", locked)
+	versionId := generateVersionId(true)
+	f.store("/buckets/a/k"+s3_constants.VersionsFolder, &filer_pb.Entry{Name: s3a.getVersionFileName(versionId), Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+		s3_constants.ExtVersionIdKey:          []byte(versionId),
+		s3_constants.ExtObjectLockModeKey:     []byte(s3_constants.RetentionModeCompliance),
+		s3_constants.ExtRetentionUntilDateKey: []byte(strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)),
+	}})
+	deliverBucketEvent(t, s3a, tagged)
+	enabled, err := s3a.isObjectLockEnabled("a")
+	require.NoError(t, err)
+	require.False(t, enabled, "the event of the lock has not been handled")
+
+	f.setLookupErr(status.Error(codes.Internal, "the store is busy"))
+	require.Error(t, s3a.enforceObjectLockProtections(nil, "a", "k", versionId, false))
+	f.setLookupErr(nil)
+	require.ErrorIs(t, s3a.enforceObjectLockProtections(nil, "a", "k", versionId, false), ErrComplianceModeActive)
+}
+
+func TestObjectLockIsNotReadForEachObject(t *testing.T) {
+	f := &versionsFiler{}
+	s3a, _ := newBucketCopiesTestServer(t, f)
+	deliverBucketEvent(t, s3a, f.store("/buckets", newerVersion))
+	for range 100 {
+		enabled, err := s3a.isObjectLockEnabledOnFiler("a")
+		require.NoError(t, err)
+		require.False(t, enabled)
+	}
+	require.Less(t, f.lookups, 20)
 }

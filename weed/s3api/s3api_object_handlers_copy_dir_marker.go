@@ -112,7 +112,7 @@ func (s3a *S3ApiServer) copyToDirectoryMarker(w http.ResponseWriter, r *http.Req
 			put.Header.Set(s3_constants.AmzChecksumAlgorithm, name)
 		}
 	}
-	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
+	objectLockEnabled, err := s3a.isObjectLockEnabledOnFiler(bucket)
 	if err != nil {
 		glog.Errorf("CopyObjectHandler: object lock state for bucket %s: %v", bucket, err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
@@ -166,7 +166,7 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 	// The marker is found the way its HEAD and DELETE find it.
 	key := strings.TrimSuffix(strings.TrimPrefix(object, "/"), "/")
 	parentDir, name := util.FullPath(s3a.bucketDir(bucket) + "/" + key).DirAndName()
-	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
+	objectLockEnabled, err := s3a.isObjectLockEnabledOnFiler(bucket)
 	if err != nil {
 		glog.Errorf("CopyObjectHandler: object lock state for bucket %s: %v", bucket, err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)

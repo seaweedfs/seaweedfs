@@ -124,7 +124,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	objectLockEnabled, lockErr := s3a.isObjectLockEnabled(bucket)
+	objectLockEnabled, lockErr := s3a.isObjectLockEnabledOnFiler(bucket)
 	if lockErr != nil && !errors.Is(lockErr, filer_pb.ErrNotFound) {
 		glog.Errorf("extractZipObject: object lock state for bucket %s: %v", bucket, lockErr)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
