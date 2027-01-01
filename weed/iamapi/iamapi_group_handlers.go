@@ -404,6 +404,11 @@ func (iama *IamApiServer) PutGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, value
 	if iamErr := iama.checkInlinePolicy(policyDocument); iamErr != nil {
 		return resp, iamErr
 	}
+	if cm := iama.targetedCredentialManager(""); cm != nil {
+		if err := cm.CheckGroupInlinePolicies(); err != nil {
+			return resp, &IamError{Code: iam.ErrCodeInvalidInputException, Error: err}
+		}
+	}
 
 	var targetGroup *iam_pb.Group
 	for _, g := range s3cfg.Groups {

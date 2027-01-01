@@ -343,14 +343,25 @@ func (cm *CredentialManager) LoadAllInlinePolicies(ctx context.Context) (map[str
 	return nil, nil
 }
 
-// PutGroupInlinePolicy stores a per-group inline policy document.
-// Returns nil without error if the underlying store does not support
-// group inline policies.
-func (cm *CredentialManager) PutGroupInlinePolicy(ctx context.Context, groupName, policyName string, document policy_engine.PolicyDocument) error {
-	if store, ok := cm.Store.(GroupInlinePolicyStore); ok {
-		return store.PutGroupInlinePolicy(ctx, groupName, policyName, document)
+// CheckGroupInlinePolicies answers ErrGroupPolicyNotKept if the store keeps no
+// inline policies of groups. Unlike those of a user, no actions stand in for them.
+func (cm *CredentialManager) CheckGroupInlinePolicies() error {
+	store := cm.Store
+	if propagating, ok := store.(*PropagatingCredentialStore); ok {
+		store = propagating.CredentialStore
 	}
-	return unkeptPolicyError(document)
+	if _, ok := store.(GroupInlinePolicyStore); !ok {
+		return ErrGroupPolicyNotKept
+	}
+	return nil
+}
+
+// PutGroupInlinePolicy stores a per-group inline policy document.
+func (cm *CredentialManager) PutGroupInlinePolicy(ctx context.Context, groupName, policyName string, document policy_engine.PolicyDocument) error {
+	if err := cm.CheckGroupInlinePolicies(); err != nil {
+		return err
+	}
+	return cm.Store.(GroupInlinePolicyStore).PutGroupInlinePolicy(ctx, groupName, policyName, document)
 }
 
 // GetGroupInlinePolicy retrieves a per-group inline policy document.

@@ -54,6 +54,11 @@ func TestInlinePolicyConditionIsNotDropped(t *testing.T) {
 			_, iamErr := e.PutUserPolicy(s3cfg, values(plain), func() error { return nil })
 			require.Nil(t, iamErr)
 			assert.Equal(t, []string{"Read:bkt"}, s3cfg.Identities[0].Actions)
+
+			// no actions stand in for a policy of a group
+			_, iamErr = e.PutGroupPolicy(s3cfg, values(plain))
+			require.NotNil(t, iamErr)
+			assert.Equal(t, iam.ErrCodeInvalidInputException, iamErr.Code)
 		})
 	}
 }

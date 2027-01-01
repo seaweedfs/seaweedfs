@@ -384,7 +384,7 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 				continue
 			}
 			pErr := iama.credentialManager.PutGroupInlinePolicy(ctx, group, name, doc)
-			if errors.Is(pErr, credential.ErrPolicyNotKept) {
+			if errors.Is(pErr, credential.ErrGroupPolicyNotKept) {
 				unkept.getOrCreateGroupPolicies(group)[name] = doc
 			} else if pErr != nil {
 				return fmt.Errorf("put group inline policy %s/%s in credential store: %w", group, name, pErr)
