@@ -243,6 +243,12 @@ func (iama *IamS3ApiConfigure) GetPolicies(policies *Policies) (err error) {
 		mergeInline(&policies.InlinePolicies, stored.InlinePolicies)
 		mergeInline(&policies.GroupInlinePolicies, stored.GroupInlinePolicies)
 		policies.stored = stored
+
+		// filer_etc has read the legacy file itself. Read again, it may have a policy that
+		// another server has stored since, which PutPolicies would take for a new one.
+		if iama.credentialManager.GetStoreName() == string(credential.StoreTypeFilerEtc) {
+			return nil
+		}
 	}
 
 	// Legacy /etc/iam/policies.json fallback. Credential store wins on

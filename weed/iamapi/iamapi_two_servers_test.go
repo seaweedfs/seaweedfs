@@ -9,11 +9,14 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // sharedStore is a store that another server changes as soon as a request has loaded the
@@ -266,4 +269,22 @@ func TestActionsOfPoliciesChangedByTwoServers(t *testing.T) {
 			assert.ElementsMatch(t, tt.want, alice.Actions)
 		})
 	}
+}
+
+type filerEtcNamedStore struct{ *memory.MemoryStore }
+
+func (filerEtcNamedStore) GetName() credential.CredentialStoreTypeName {
+	return credential.StoreTypeFilerEtc
+}
+
+// The filer_etc store reads the legacy file itself: a second read, here of a filer that does not
+// answer, could find a policy that the first one did not.
+func TestLegacyPoliciesAreReadOnceWithFilerEtc(t *testing.T) {
+	store := filerEtcNamedStore{&memory.MemoryStore{}}
+	require.NoError(t, store.Initialize(nil, ""))
+	configure := &IamS3ApiConfigure{
+		option:            &IamServerOption{Filers: []pb.ServerAddress{"127.0.0.1:1.1"}, GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())},
+		credentialManager: &credential.CredentialManager{Store: store},
+	}
+	require.NoError(t, configure.GetPolicies(&Policies{}))
 }
