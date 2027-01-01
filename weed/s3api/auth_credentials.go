@@ -2491,6 +2491,9 @@ func (iam *IdentityAccessManagement) authRequestWithAuthType(r *http.Request, ac
 // on the request's bucket and object. A request in flight is checked with it
 // again when its access changes.
 func (iam *IdentityAccessManagement) authorizeRequest(r *http.Request, identity *Identity, action Action) s3err.ErrorCode {
+	if action == decidedByHandler {
+		return s3err.ErrNone
+	}
 	bucket, object := s3_constants.GetBucketAndObject(r)
 	// The signature was verified on the original request; evaluate policies
 	// against the effective PUT ACL, including signed query parameters hoisted

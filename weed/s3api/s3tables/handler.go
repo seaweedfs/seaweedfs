@@ -178,6 +178,7 @@ type FilerClient interface {
 
 // HandleRequest is the main entry point for S3 Tables API requests
 func (h *S3TablesHandler) HandleRequest(w http.ResponseWriter, r *http.Request, filerClient FilerClient) {
+	r = r.WithContext(s3_constants.WithOneIdentity(r.Context()))
 	operation := r.Header.Get("X-Amz-Target")
 	if operation != "" {
 		if idx := strings.LastIndex(operation, "."); idx != -1 {
