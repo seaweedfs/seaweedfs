@@ -33,6 +33,20 @@ func (fs *FilerSink) keepsOwn(client filer_pb.SeaweedFilerClient, key string, ex
 	return fs.inObjectLockBucket(client, key)
 }
 
+// keepsLinked is keepsOwn for what the names of a hard-linked file share, which
+// a write of entry under any of them replaces. oldEntry, if known, is what the
+// source had before.
+func (fs *FilerSink) keepsLinked(client filer_pb.SeaweedFilerClient, key string, linked, oldEntry, entry *filer_pb.Entry) (bool, error) {
+	if oldEntry != nil && sameWrite(linked, oldEntry) {
+		return false, nil
+	}
+	kept, err := fs.keepsOwn(client, key, linked, entry)
+	if kept {
+		glog.Errorf("skip the write of %s, it is not synced: the target keeps the linked file it has", key)
+	}
+	return kept, err
+}
+
 // keepsMoveTarget reports whether the target keeps what it has at key, where the
 // source has moved entry to. refused tells that the filer did not make the move,
 // as it does for a folder that is not empty.

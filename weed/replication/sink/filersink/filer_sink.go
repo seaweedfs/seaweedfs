@@ -541,7 +541,7 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 			}
 		}
 		if (nameReused || kept) && !fs.sameLink(existing, entry) && len(fs.targetLinkId(entry.HardLinkId)) > 0 {
-			return fs.writeLinkedFile(client, key, entry, signatures, func(linked *filer_pb.Entry) bool { return satisfied(linked, entry) })
+			return fs.writeLinkedFile(client, key, nil, entry, signatures, func(linked *filer_pb.Entry) bool { return satisfied(linked, entry) })
 		}
 		if kept {
 			glog.Errorf("skip %s, it is not synced: the target keeps what it has there", key)
@@ -565,8 +565,13 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 			linkId = nil
 		} else if err != nil {
 			return err
-		} else if linked != nil && satisfied(linked, entry) {
-			return nil
+		} else if linked != nil {
+			if satisfied(linked, entry) {
+				return nil
+			}
+			if kept, err := fs.keepsLinked(client, key, linked, nil, entry); kept || err != nil {
+				return err
+			}
 		}
 		existing, isTaken = linked, isTaken || linked != nil
 	} else {
@@ -782,7 +787,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 					nameReused = nameReused || linked != nil || bytes.Equal(oldEntry.GetHardLinkId(), newEntry.HardLinkId)
 				}
 				if nameReused {
-					return fs.writeLinkedFile(client, targetKey, newEntry, signatures, func(linked *filer_pb.Entry) bool {
+					return fs.writeLinkedFile(client, targetKey, oldEntry, newEntry, signatures, func(linked *filer_pb.Entry) bool {
 						return stale(linked) || destinationHoldsContent(linked, newEntry)
 					})
 				}
@@ -815,6 +820,13 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			}
 			if linkedAction == updateSkip && (!isLive || movingTo != "") && !unlinked || destinationHoldsContent(linked, newEntry) {
 				return true, nil
+			}
+			var kept bool
+			if err = fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+				kept, err = fs.keepsLinked(client, targetKey, linked, oldEntry, newEntry)
+				return err
+			}); kept || err != nil {
+				return true, err
 			}
 			action = updateRepair
 			if linkedAction == updateNormal && stale(linked) {

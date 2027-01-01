@@ -1,6 +1,7 @@
 package filersink
 
 import (
+	"fmt"
 	"path"
 	"testing"
 
@@ -98,30 +99,72 @@ func TestEventsOnAKeptName(t *testing.T) {
 	})
 }
 
-// The write of a hard-linked file can come with the move of one of its names.
-func TestMoveOfAHardLinkToAKeptName(t *testing.T) {
+// The write of a hard-linked file can come with another name of it, or with the
+// move of one. All its names on the target show it, unless they share a locked file.
+func TestWriteOfAHardLinkedFile(t *testing.T) {
+	const bucket = "/buckets/b"
 	linkId := filer.NewHardLinkId()
 	linked := func(entry *filer_pb.Entry, linkId []byte) *filer_pb.Entry {
 		entry = proto.Clone(entry).(*filer_pb.Entry)
 		entry.HardLinkId, entry.HardLinkCounter = linkId, 2
 		return entry
 	}
-	target, fs := newMoveCluster(t, liveAt(linked(renamed, linkId)))
-	targetId := fs.targetLinkId(linkId)
-	stale := linked(copyOf(sourceFile(".m.tmp", 40, 40, "a")), targetId)
-	target.put("/dst", stale)
-	require.NoError(t, target.putLinked(stale))
-	target.put("/dst", entryAt("m", true, 2))
-	target.put("/dst/m", entryAt("new", false, 2))
+	source := func(name string) *filer_pb.Entry { return linked(sourceFile(name, 50, 50, "abc"), linkId) }
+	for name, test := range map[string]struct {
+		event func(fs *FilerSink) error
+		names []string
+	}{
+		"moved to a kept name": {func(fs *FilerSink) error {
+			return fs.MoveEntry(bucket+"/f", bucket+"/d", source("f"), source("d"), nil)
+		}, []string{"f"}},
+		"created at a kept name": {func(fs *FilerSink) error {
+			return fs.CreateEntry(bucket+"/d", source("d"), nil)
+		}, []string{"f"}},
+		"created": {func(fs *FilerSink) error {
+			return fs.CreateEntry(bucket+"/g", source("g"), nil)
+		}, []string{"f", "g"}},
+		"a file linked since": {func(fs *FilerSink) error {
+			_, err := fs.UpdateEntry(bucket+"/h", sourceFile("h", 30, 30, "b"), bucket, source("h"), true, nil)
+			return err
+		}, []string{"f", "h"}},
+	} {
+		for _, locked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, locked=%v", name, locked), func(t *testing.T) {
+				target, fs := newMoveCluster(t, nil)
+				targetId := fs.targetLinkId(linkId)
+				stale := linked(copyOf(sourceFile("f", 40, 40, "a")), targetId)
+				if locked {
+					stale.Extended = map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn)}
+				}
+				target.put("/buckets", entryAt("b", true, 1, s3_constants.ExtObjectLockEnabledKey, s3_constants.ObjectLockEnabled))
+				target.put(bucket, stale)
+				require.NoError(t, target.putLinked(stale))
+				target.put(bucket, entryAt("d", true, 2))
+				target.put(bucket+"/d", entryAt("new", false, 2))
+				target.put(bucket, copyOf(sourceFile("h", 30, 30, "b")))
 
-	require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", linked(dated, linkId), linked(renamed, linkId), nil))
+				require.NoError(t, test.event(fs), "a failed event holds up the sync")
 
-	require.NoError(t, fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		file, err := linkedFile(client, "/dst/.m.tmp", targetId)
-		require.Len(t, file.GetChunks(), len(renamed.Chunks), "its other names show this")
-		require.Equal(t, renamed.Attributes.Mtime, file.GetAttributes().GetMtime())
-		return err
-	}))
-	require.True(t, target.at("/dst/m").GetIsDirectory())
-	require.Len(t, target.entries, 3, "the old name, the kept folder and the file in it")
+				require.NoError(t, fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+					file, err := linkedFile(client, bucket+"/f", targetId)
+					if locked {
+						require.Len(t, file.GetChunks(), 1)
+						require.Contains(t, file.GetExtended(), s3_constants.ExtLegalHoldKey)
+						require.Zero(t, target.copied)
+					} else {
+						require.Len(t, file.GetChunks(), 3)
+						require.EqualValues(t, 50, file.GetAttributes().GetMtime())
+					}
+					return err
+				}))
+				for _, name := range test.names {
+					require.Equal(t, targetId, target.at(bucket+"/"+name).GetHardLinkId(), name)
+				}
+				require.True(t, target.at(bucket+"/d").GetIsDirectory())
+				for path := range target.entries {
+					require.NotContains(t, path, ".sync-")
+				}
+			})
+		}
+	}
 }
