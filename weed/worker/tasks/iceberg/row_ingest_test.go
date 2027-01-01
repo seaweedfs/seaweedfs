@@ -432,6 +432,40 @@ func TestRowIngestCommitsAdmittedRowsOnce(t *testing.T) {
 	f.requireCommitted(t, idRange(1, 8))
 }
 
+// The first commit of a table created without a location goes to the table's
+// warehouse location and makes the metadata name it.
+func TestRowIngestFirstCommitStaysInTheWarehouseLocation(t *testing.T) {
+	f := newRowIngestFixture(t, *iceberg.UnpartitionedSpec)
+	const warehouse = "s3://" + riBucket + "/ns/created-9f1c"
+	err := s3tables.MutateCatalogEntry(context.Background(), f.fs.Client, riCatalogPath, nil, func(entry *filer_pb.Entry) error {
+		var record map[string]any
+		if err := json.Unmarshal(entry.Extended[s3tables.ExtendedKeyMetadata], &record); err != nil {
+			return err
+		}
+		delete(record, "metadataLocation")
+		record["warehouseLocation"] = warehouse
+		data, err := json.Marshal(record)
+		entry.Extended[s3tables.ExtendedKeyMetadata] = data
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.admit(t, 1, 2)
+	f.mustRun(t)
+	f.requireCommitted(t, idRange(1, 2))
+
+	state := f.metadata(t)
+	if !strings.HasPrefix(state.MetadataLocation, warehouse+"/metadata/") || state.Metadata.Location() != warehouse {
+		t.Fatalf("committed %s located at %s, want both under %s", state.MetadataLocation, state.Metadata.Location(), warehouse)
+	}
+	for _, req := range f.createRequests() {
+		if strings.HasPrefix(req.Directory+"/", riCatalogPath+"/") {
+			t.Fatalf("wrote %s/%s under the table's name path", req.Directory, req.Entry.Name)
+		}
+	}
+}
+
 // Rows land in one data file per partition value, under its partition path,
 // and a run stops at the run size, leaving the rest for the next.
 func TestRowIngestPartitionsAndRunSize(t *testing.T) {
