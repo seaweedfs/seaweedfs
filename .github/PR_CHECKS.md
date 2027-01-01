@@ -25,6 +25,10 @@ suite's own tests.
 Every night the full set also runs on `master`. A failure there that no pull request
 showed usually came from a change merged without the label.
 
+The Go and Ceph S3 workflows also run after a push to `master`. A run that has started
+there finishes, and only the newest push waits for it, so not every commit gets its own
+run. A failure can come from any commit since the last finished run.
+
 ## Moving a suite
 
 A suite belongs in the full set when it starts on most pull requests and does not test
