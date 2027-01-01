@@ -571,14 +571,14 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		}
 		said := false
 		if ok {
-			said = h.logGate(vol.VolumeID, !replaceDecided, result.Candidates, allowed, func(candidates []PromotionCandidateEvidence, allowed map[string]bool) string {
+			said = h.logGate(vol.VolumeID, !replacing, result.Candidates, allowed, func(candidates []PromotionCandidateEvidence, allowed map[string]bool) string {
 				return fmt.Sprintf("volume=%s current=%s current_known=%t current_ready=%t ack_profile=%s required_lsn=%d candidates=%v allowed=%v primary_lost=%t decision=%s",
 					vol.VolumeID, vol.Authority.ReplicaID, result.CurrentKnown, result.Current.Ready, result.AckProfile, result.SyncAckLSN, candidates, allowed, lost, decision)
 			})
 			if said {
 				h.recordPromotionEvaluationEvents(vol.VolumeID, result, allowed)
 			}
-		} else if line := fmt.Sprintf("volume=%s current=%s probe_unavailable", vol.VolumeID, vol.Authority.ReplicaID); h.gateSaysNew(vol.VolumeID, line) {
+		} else if line := fmt.Sprintf("volume=%s current=%s probe_unavailable", vol.VolumeID, vol.Authority.ReplicaID); h.gateSaysNew(vol.VolumeID, line) || replacing {
 			said = true
 			h.log.Printf("blockmaster: promotion gate %s", line)
 			h.recordPromotionProbeUnavailableEvent(vol.VolumeID, vol.Authority.ReplicaID)

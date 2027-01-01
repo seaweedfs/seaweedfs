@@ -126,19 +126,19 @@ func TestADroppedGateTickSaysWhyOnce(t *testing.T) {
 // says something else. The candidates' ends, and which one is ahead, move with
 // every write and do not count. A probe that fails is something else, so the line after it is logged
 // although it says what the one before it said. Every decision to replace the
-// primary is logged.
+// primary, or to leave that to an operator, is logged.
 func TestTheGateLogsAVolumeWhenItSaysSomethingElse(t *testing.T) {
 	h, buf := gateLogMaster(t)
 	r2, r3 := PromotionCandidateEvidence{ReplicaID: "r2", Ready: true}, PromotionCandidateEvidence{ReplicaID: "r3", Ready: true}
 	p := &fenceProbe{fenced: fencedAs(r2)}
 	h.SetPromotionEvidenceProvider(p)
-	logged := 0
+	logged, profile := 0, "sync_quorum"
 	ticks := func(what string, primaryReady bool, want int) {
 		t.Helper()
 		for i := range 5 {
 			r2.DurableLSN += uint64(1 + i%2) // they take turns to be ahead
 			r3.DurableLSN += uint64(2 - i%2)
-			p.plain = PromotionProbeResult{AckProfile: "sync_quorum", SyncAckKnown: true, CurrentKnown: true, Current: PromotionCandidateEvidence{ReplicaID: "r1", Ready: primaryReady}, Candidates: []PromotionCandidateEvidence{r2, r3}}
+			p.plain = PromotionProbeResult{AckProfile: profile, SyncAckKnown: true, CurrentKnown: true, Current: PromotionCandidateEvidence{ReplicaID: "r1", Ready: primaryReady}, Candidates: []PromotionCandidateEvidence{r2, r3}}
 			snap := rf3DeadPrimary()
 			r1 := &snap.Volumes[0].Slots[0]
 			r1.Reachable, r1.ReadyForPrimary = primaryReady, primaryReady
@@ -162,6 +162,12 @@ func TestTheGateLogsAVolumeWhenItSaysSomethingElse(t *testing.T) {
 	ticks("the probe fails", true, 1)
 	h.SetPromotionEvidenceProvider(p)
 	ticks("the probe answers as before", true, 1)
+	h.SetPromotionEvidenceProvider(staticPromotionProbe{err: errors.New("no round")})
+	ticks("the primary is to be replaced and the probe fails", false, 5)
+	h.SetPromotionEvidenceProvider(p)
+	ticks("the primary is ready once more", true, 1)
+	profile = "best_effort"
+	ticks("the primary is left to an operator", false, 5)
 
 	for range 5 {
 		h.noteCreating("vol-rf3", "r1", "the stores")
