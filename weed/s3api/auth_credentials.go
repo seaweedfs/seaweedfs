@@ -1558,10 +1558,6 @@ func (iam *IdentityAccessManagement) UpsertIdentity(ident *iam_pb.Identity) erro
 	if err := iam.MergeS3ApiConfiguration(config, false, false); err != nil {
 		return err
 	}
-	// It is in use now, and stays while its file is rewritten.
-	iam.unreadableFiles = slices.DeleteFunc(iam.unreadableFiles, func(file string) bool {
-		return file == ident.Name+".json"
-	})
 	if len(config.Policies) > 0 {
 		iam.resyncIAMManagerPolicies()
 	}
@@ -2947,10 +2943,12 @@ func (iam *IdentityAccessManagement) LoadS3ApiConfigurationFromCredentialManager
 	}
 	if err != nil {
 		glog.Errorf("Failed to load configuration from credential manager: %v", err)
-		// A file that is not known to be unreadable may have an identity in use, which stays
-		// while its file is rewritten.
-		if unreadable == nil || !iam.storeUnread.Load() && slices.ContainsFunc(unreadable.Files, func(file string) bool {
-			return !slices.Contains(iam.unreadableFiles, file)
+		// An identity in use stays while its file is rewritten: one that was pushed has the
+		// name of its file, and one of the last load is in a file that was readable then.
+		if unreadable == nil || slices.ContainsFunc(unreadable.Files, func(file string) bool {
+			name := strings.TrimSuffix(file, ".json")
+			return iam.lookupByIdentityName(name) != nil && !iam.IsStaticIdentity(name) ||
+				!iam.storeUnread.Load() && !slices.Contains(iam.unreadableFiles, file)
 		}) {
 			return fmt.Errorf("failed to load configuration from credential manager: %w", err)
 		}

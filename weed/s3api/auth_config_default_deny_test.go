@@ -198,16 +198,38 @@ func TestLoadsWithUnreadableIdentityFiles(t *testing.T) {
 	}
 }
 
-// A pushed identity is in use, also when its file was unreadable before the push.
+// A pushed identity is in use, also when its file was unreadable, or the store was not
+// read at all, before the push.
 func TestPushedIdentityStaysWhileItsFileIsUnreadable(t *testing.T) {
-	iam, store := startWithScriptedStore(t, unreadableFiles("bob.json", "broken.json"), "alice")
-	require.NoError(t, iam.UpsertIdentity(&iam_pb.Identity{Name: "bob"}))
-	require.Error(t, iam.LoadS3ApiConfigurationFromCredentialManager())
-	assert.Len(t, iam.identities, 2)
+	for name, err := range map[string]error{
+		"its file was unreadable": unreadableFiles("bob.json", "broken.json"),
+		"the store was not read":  errors.New("the store does not answer"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			iam, store := startWithScriptedStore(t, err)
+			require.NoError(t, iam.UpsertIdentity(&iam_pb.Identity{Name: "bob"}))
+			store.set(unreadableFiles("bob.json", "broken.json"), "alice")
+			require.Error(t, iam.LoadS3ApiConfigurationFromCredentialManager())
+			assert.NotNil(t, iam.lookupByIdentityName("bob"))
 
-	store.set(unreadableFiles("broken.json"), "alice", "bob", "carol")
+			if !iam.storeUnread.Load() {
+				store.set(unreadableFiles("broken.json"), "alice", "bob")
+				require.NoError(t, iam.LoadS3ApiConfigurationFromCredentialManager())
+				assert.Len(t, iam.identities, 2)
+			}
+		})
+	}
+}
+
+// An identity of the config file does not depend on a file of the store.
+func TestUnreadableFileWithTheNameOfAStaticIdentity(t *testing.T) {
+	iam, store := startWithScriptedStore(t, errors.New("the store does not answer"))
+	config := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "bob"}}}
+	require.NoError(t, iam.loadS3ApiConfiguration(config))
+	iam.markStaticIdentities(config)
+	store.set(unreadableFiles("bob.json"), "alice")
 	require.NoError(t, iam.LoadS3ApiConfigurationFromCredentialManager())
-	assert.Len(t, iam.identities, 3)
+	assert.NotNil(t, iam.lookupByIdentityName("alice"))
 }
 
 // A configuration that lacks identities is not given to what would write it back.
