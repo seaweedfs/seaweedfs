@@ -169,7 +169,7 @@ func storeSyncStatus(t *testing.T, statusAddr string) (policy, lastFailure strin
 func TestBlock12Named_StoreSyncRefusedThenRestored(t *testing.T) {
 	p := newNamedProc(t)
 	a := p.own()
-	vol := p.h.start(t, "store-sync", p.h.volume, p.args("s1", p.base, a)...)
+	vol := p.h.start(t, "store-sync", p.h.volume, p.args("s1", p.base, a, "--chunk-capture-interval", "0", "--chunk-snapshot-schedule", "off")...)
 	c := p.serve(t, vol, a.nvme)
 	defer c.close()
 	token := startIncarnation(t, vol)
@@ -187,13 +187,9 @@ func TestBlock12Named_StoreSyncRefusedThenRestored(t *testing.T) {
 	if out, errOut, code := cut(); code != 0 {
 		t.Fatalf("a cut under the store's sync rule: exit %d %s %s", code, trimTo(out, 300), trimTo(errOut, 300))
 	}
-	// The cut may first be answered cut_busy capture_held. A likely holder is
-	// the first SCHEDULED snapshot, due at once on a volume with no scheduled
-	// history (core/frontend/durable/chunk_snapshot_schedule.go,
-	// snapshotScheduleFromHead): a capture session (s-3, snapshots 0->1) does
-	// commit before this cut's own, but no busy answer has yet named its id, so
-	// the cause stays a hypothesis. The helper waits a busy answer out; then
-	// every capture session this process began must have ended.
+	// Only this test's own cuts run: the first scheduled snapshot is due at
+	// once, and its cut could commit after the record is read here. Every
+	// capture session this process began must have ended.
 	requireCaptureSessionsClosed(t, vol, 60*time.Second)
 	committed := p.record(t)
 	volumeID := committed.VolumeID.String()
