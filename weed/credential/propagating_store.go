@@ -110,34 +110,56 @@ func (s *PropagatingCredentialStore) propagateChange(ctx context.Context, fn fun
 	}
 	glog.V(1).Infof("IAM: propagating change to %d S3 servers: %v", len(s3Servers), s3Servers)
 
-	// Mint the admin token after master discovery so master retries can't burn
-	// through the token lifetime before the peer fan-out begins. Cap the
-	// propagation deadline below the token's expiry so slower peers don't see
-	// an expired token.
-	authedCtx, tokenTTL := WithS3InternalAdminAuth(ctx)
-	propagateTimeout := 10 * time.Second
-	if tokenTTL > 0 && tokenTTL < propagateTimeout {
-		propagateTimeout = tokenTTL
-	}
-	propagateCtx, cancel := context.WithTimeout(authedCtx, propagateTimeout)
-	defer cancel()
-
 	var wg sync.WaitGroup
 	for _, server := range s3Servers {
 		wg.Add(1)
 		go func(server string) {
 			defer wg.Done()
-			err := pb.WithGrpcClient(context.Background(), false, 0, func(conn *grpc.ClientConn) error {
-				glog.V(4).Infof("IAM: successfully connected to S3 server %s for propagation", server)
-				client := s3_pb.NewSeaweedS3IamCacheClient(conn)
-				return fn(propagateCtx, client)
-			}, server, false, s.grpcDialOption)
-			if err != nil {
+			if err := inTurn(ctx, server, func() error { return s.tellServer(ctx, server, fn) }); err != nil {
 				glog.Warningf("failed to propagate change to s3 server %s: %v", server, err)
 			}
 		}(server)
 	}
 	wg.Wait()
+}
+
+const propagateTimeout = 10 * time.Second
+
+// s3ServerTurns has a channel for each S3 server address. Who has put a value into it tells
+// the server of a change.
+var s3ServerTurns sync.Map
+
+// inTurn runs fn, which reads what is stored and sends it, when no other change of this
+// process is on its way to the server. What was read before a change can not arrive after it.
+func inTurn(ctx context.Context, server string, fn func() error) error {
+	value, _ := s3ServerTurns.LoadOrStore(server, make(chan struct{}, 1))
+	turn := value.(chan struct{})
+	// Longer than one change can take, so that only a server that does not answer is given up.
+	waitCtx, cancel := context.WithTimeout(ctx, 2*propagateTimeout)
+	defer cancel()
+	select {
+	case turn <- struct{}{}:
+		defer func() { <-turn }()
+		return fn()
+	case <-waitCtx.Done():
+		return fmt.Errorf("earlier changes are still on their way: %w", waitCtx.Err())
+	}
+}
+
+func (s *PropagatingCredentialStore) tellServer(ctx context.Context, server string, fn func(context.Context, s3_pb.SeaweedS3IamCacheClient) error) error {
+	// Mint the admin token now, so that waiting does not burn its lifetime, and stay below
+	// its expiry: a slower peer would see an expired token.
+	authedCtx, tokenTTL := WithS3InternalAdminAuth(ctx)
+	timeout := propagateTimeout
+	if tokenTTL > 0 {
+		timeout = min(timeout, tokenTTL)
+	}
+	sendCtx, cancel := context.WithTimeout(authedCtx, timeout)
+	defer cancel()
+	return pb.WithGrpcClient(context.Background(), false, 0, func(conn *grpc.ClientConn) error {
+		glog.V(4).Infof("IAM: successfully connected to S3 server %s for propagation", server)
+		return fn(sendCtx, s3_pb.NewSeaweedS3IamCacheClient(conn))
+	}, server, false, s.grpcDialOption)
 }
 
 func (s *PropagatingCredentialStore) AttachUserPolicy(ctx context.Context, username string, policyName string) error {
