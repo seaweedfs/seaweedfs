@@ -110,6 +110,7 @@ func (s3a *S3ApiServer) registerS3TablesRoutes(router *mux.Router) *mux.Router {
 	s3TablesApi.SetMetadataReader(func(ctx context.Context, bucketName, metadataLocation string) ([]byte, error) {
 		return iceberg.MetadataAtLocation(ctx, s3a, bucketName, metadataLocation)
 	})
+	s3TablesApi.handler.SetBucketDeleted(s3a.PruneBucketActions)
 	if s3a.iam != nil {
 		s3TablesApi.SetLocalAccountChecker(s3a.iam.IsConfiguredAccountID)
 		s3TablesApi.SetSharedPrincipalChecker(s3a.SharesCatalogPrincipal)

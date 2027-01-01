@@ -626,18 +626,24 @@ func (s3a *S3ApiServer) DeleteBucketHandler(w http.ResponseWriter, r *http.Reque
 	s3a.removeBucketCopy(bucket, deleted.GetMetadataEvent())
 	stats_collect.DeleteBucketMetrics(bucket)
 
-	// Prune identity actions that were scoped to this bucket via s3.configure.
-	// Use a bounded background context so the cleanup survives client disconnect;
-	// the bucket is already gone and this is best-effort bookkeeping.
-	if s3a.iam != nil {
-		pruneCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if _, err := s3a.iam.PruneBucketFromConfiguration(pruneCtx, bucket); err != nil {
-			glog.Errorf("DeleteBucketHandler: failed to prune IAM actions for bucket %s: %v", bucket, err)
-		}
-		cancel()
-	}
+	s3a.PruneBucketActions(bucket)
 
 	s3err.WriteEmptyResponse(w, r, http.StatusNoContent)
+}
+
+// PruneBucketActions removes the identity actions that were scoped to a deleted
+// bucket via s3.configure. It uses a bounded background context so the cleanup
+// survives client disconnect; the bucket is already gone and this is best-effort
+// bookkeeping.
+func (s3a *S3ApiServer) PruneBucketActions(bucket string) {
+	if s3a.iam == nil {
+		return
+	}
+	pruneCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := s3a.iam.PruneBucketFromConfiguration(pruneCtx, bucket); err != nil {
+		glog.Errorf("failed to prune IAM actions for deleted bucket %s: %v", bucket, err)
+	}
 }
 
 // bucketHasUserObjects checks whether a bucket contains any user objects.

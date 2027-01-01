@@ -24,6 +24,11 @@ func TestActionNamesBucket(t *testing.T) {
 		{"Write:buck*/x", "bucket", false},
 		{"Write:bucketother", "bucket", false},
 		{"Admin", "bucket", false},
+		{"s3tables:GetTable:bucket", "bucket", true},
+		{"s3vectors:*:bucket", "bucket", true},
+		{"s3tables:GetTable:other", "bucket", false},
+		{"s3tables:GetTable:*", "bucket", false},
+		{"s3tables:GetTable", "GetTable", false},
 	}
 	for _, c := range cases {
 		if got := ActionNamesBucket(c.action, c.bucket); got != c.want {

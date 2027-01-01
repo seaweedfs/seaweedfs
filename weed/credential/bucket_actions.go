@@ -15,7 +15,12 @@ import (
 // or "buck*/x") may cover other buckets and is never single-bucket scoped; a
 // wildcard confined to the object path stays scoped to this bucket.
 func ActionNamesBucket(action, bucket string) bool {
-	_, resource, found := strings.Cut(action, ":")
+	name, resource, found := strings.Cut(action, ":")
+	switch name {
+	case "s3", "s3tables", "s3vectors":
+		// such as "s3tables:GetTable:bucket"
+		_, resource, found = strings.Cut(resource, ":")
+	}
 	if !found {
 		return false
 	}
