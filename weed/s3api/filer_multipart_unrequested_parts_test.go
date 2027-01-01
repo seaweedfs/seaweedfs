@@ -1020,6 +1020,7 @@ func TestCompleteMultipartUploadSuspendedReplayAfterLaterDelete(t *testing.T) {
 		{name: "unfinished", commitMode: s3_constants.VersioningSuspended, priorMarker: true, failFinalize: true},
 		{name: "unfinished_unrouted", commitMode: s3_constants.VersioningSuspended, unrouted: true, priorMarker: true, failFinalize: true},
 		{name: "unfinished_then_deleted", commitMode: s3_constants.VersioningSuspended, priorMarker: true, failFinalize: true, laterMarker: true},
+		{name: "unfinished_unrouted_then_deleted", commitMode: s3_constants.VersioningSuspended, unrouted: true, priorMarker: true, failFinalize: true, laterMarker: true},
 		{name: "unfinished_removal_then_deleted", commitMode: s3_constants.VersioningSuspended, priorMarker: true, failRemoval: true, laterMarker: true},
 		{name: "unversioned_then_deleted", laterMarker: true},
 		{name: "finished_then_deleted", commitMode: s3_constants.VersioningSuspended, laterMarker: true},

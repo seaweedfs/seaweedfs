@@ -548,11 +548,10 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 	// null object hidden behind a prior version or delete marker in .versions.
 	// Finish removing the upload against that committed object's chunks (even
 	// if a late same-ETag UploadPart landed) before retiring the stale pointer.
-	if owner := s3a.objectWriteOwner(*input.Bucket, *input.Key); owner != "" {
-		if versioningState, vErr := s3a.getVersioningState(*input.Bucket); vErr == nil && versioningState == s3_constants.VersioningSuspended {
-			if state, res, code, handled := s3a.resumePendingSuspendedUpload(r, input, owner, dirName, entryName, entries); handled {
-				return state, res, code
-			}
+	if versioningState, vErr := s3a.getVersioningState(*input.Bucket); vErr == nil && versioningState == s3_constants.VersioningSuspended {
+		owner := s3a.objectWriteOwner(*input.Bucket, *input.Key)
+		if state, res, code, handled := s3a.resumePendingSuspendedUpload(r, input, owner, dirName, entryName, entries); handled {
+			return state, res, code
 		}
 	}
 
@@ -1579,6 +1578,9 @@ func (s3a *S3ApiServer) resumePendingSuspendedUpload(r *http.Request, input *s3.
 	}
 	if code := s3a.checkSuspendedCommitCurrent(input, current); code != s3err.ErrNone {
 		return nil, nil, code, true
+	}
+	if owner == "" {
+		return nil, nil, s3err.ErrNone, false // the caller writes the object again from its parts
 	}
 	parentCtx, cancel := context.WithTimeout(context.Background(), createLookupTimeout)
 	parentErr := s3a.ensureObjectParent(parentCtx, *input.Bucket, dirName)
