@@ -648,7 +648,7 @@ snapshot lifetime; local persistence does not bypass it.
   frontend.TransientRefusal: a sync_quorum quorum not met, a sync_all
   barrier not acknowledged, a replica set that is being replaced or that has
   no peer yet) classifies as not ready, so a write or flush that no replica
-  could acknowledge is retryable (NVMe DNR clear, SCSI NOT READY), never a
+  could acknowledge is retryable (NVMe DNR clear, SCSI BUSY), never a
   medium error. Unknown causes under markers do not override
   them; pressure/hydration/observer causes are not frontend classification atoms;
   (c) no marker and no known permanent cause retains the permanent default,
