@@ -88,7 +88,16 @@ func (r *realISCSIUtil) Login(ctx context.Context, iqn, portal string) error {
 }
 
 func (r *realISCSIUtil) Logout(ctx context.Context, iqn string) error {
-	cmd := exec.CommandContext(ctx, "iscsiadm", "-m", "node", "-T", iqn, "--logout")
+	return iscsiLogout(ctx, "-T", iqn)
+}
+
+func (r *realISCSIUtil) LogoutPortal(ctx context.Context, iqn, portal string) error {
+	return iscsiLogout(ctx, "-T", iqn, "-p", portal)
+}
+
+func iscsiLogout(ctx context.Context, sessions ...string) error {
+	args := append([]string{"-m", "node"}, sessions...)
+	cmd := exec.CommandContext(ctx, "iscsiadm", append(args, "--logout")...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if strings.Contains(string(out), "No matching sessions") {

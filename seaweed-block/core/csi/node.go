@@ -36,6 +36,7 @@ type ISCSIUtil interface {
 	ConfigureCHAP(ctx context.Context, iqn, portal string, auth ISCSIAuth) error
 	Login(ctx context.Context, iqn, portal string) error
 	Logout(ctx context.Context, iqn string) error
+	LogoutPortal(ctx context.Context, iqn, portal string) error
 	GetDeviceByIQN(ctx context.Context, iqn, portal string) (string, error)
 	GetMultipathDeviceByIQN(ctx context.Context, iqn string, minPaths int) (string, error)
 	IsLoggedIn(ctx context.Context, iqn, portal string) (bool, error)
@@ -399,16 +400,21 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 		loggedIn[p] = true
 	}
 	*admitted = *admitted || len(sessionsBeforeLogin) == 0
-	loginStarted := false
+	var loggedInHere []string
 	success := false
 	keepPaths := false
 	defer func() {
 		// A replicated volume's session is never logged out on failure: a
 		// session to the same IQN may not be this call's alone. The retry
-		// reuses it. Nor is any session logged out beside one that was there
-		// before, or while this stage's mount could not be undone.
-		if !success && loginStarted && len(loggedIn) == 0 && singleReplicaVolume(replicationFactor) && !keepPaths {
-			_ = s.iscsiUtil.Logout(context.Background(), iqn)
+		// reuses it. Nor is any session logged out that was there before, or
+		// while this stage's mount could not be undone.
+		if success || !singleReplicaVolume(replicationFactor) || keepPaths {
+			return
+		}
+		for _, p := range loggedInHere {
+			if logoutErr := s.iscsiUtil.LogoutPortal(context.Background(), iqn, p); logoutErr != nil {
+				s.logger.Printf("NodeStageVolume: %s rollback iSCSI logout at %s failed: %v", volumeID, p, logoutErr)
+			}
 		}
 	}()
 	for _, p := range portals {
@@ -426,7 +432,7 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 		if err := s.iscsiUtil.Login(ctx, iqn, p); err != nil {
 			return nil, status.Errorf(codes.Internal, "iscsi login: %v", err)
 		}
-		loginStarted = true
+		loggedInHere = append(loggedInHere, p)
 	}
 
 	if !singleReplicaVolume(replicationFactor) {

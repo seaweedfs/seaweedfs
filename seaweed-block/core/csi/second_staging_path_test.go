@@ -323,6 +323,32 @@ func TestAReusedSessionOrPathIsNotUnstagedBeforeItsDeviceIsKnown(t *testing.T) {
 	}
 }
 
+// A single-replica volume staged at one portal keeps that session when a stage
+// of it elsewhere, over two other portals, fails at its second login.
+func TestAFailedLoginKeepsASessionAtAnotherPortal(t *testing.T) {
+	const iqn, first, second, third = "iqn.2026-05.example.v3:v1", "127.0.0.1:3260", "127.0.0.1:3261", "127.0.0.1:3262"
+	mi := newMockISCSIUtil()
+	ns := newTestNodeWithNVMe(mi, newMockNVMeUtil(), newMockMountUtil())
+	stage := func(publish map[string]string) error {
+		publish["protocol"], publish["iqn"] = "iscsi", iqn
+		_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+			VolumeId: "v1", StagingTargetPath: t.TempDir(), VolumeCapability: testVolumeCapability(),
+			VolumeContext: map[string]string{"replicationFactor": "1"}, PublishContext: publish})
+		return err
+	}
+	if err := stage(map[string]string{"iscsiAddr": first}); err != nil {
+		t.Fatal(err)
+	}
+	mi.afterLogin = func() { mi.loginErr = errors.New("connection refused") }
+	err := stage(map[string]string{"iscsiAddrs": second + "," + third, "stage2_multipath": "true"})
+	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "connection refused") {
+		t.Fatalf("second stage: err=%v, want Internal: an unstage would drop the first one's session", err)
+	}
+	if len(mi.loggedIn) != 1 || !mi.loggedIn[iqn+"@"+first] {
+		t.Fatalf("sessions %v, want only the one at %s", mi.loggedIn, first)
+	}
+}
+
 // A single-replica stage over two portals leaves no session of its own: it
 // refuses a session it does not know before its first login, and a login that
 // fails takes back the one before it. So the retry does not find its own

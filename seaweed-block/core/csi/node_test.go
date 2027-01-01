@@ -86,6 +86,15 @@ func (m *mockISCSIUtil) Logout(_ context.Context, iqn string) error {
 	return nil
 }
 
+func (m *mockISCSIUtil) LogoutPortal(_ context.Context, iqn, portal string) error {
+	m.calls = append(m.calls, "logout:"+iqn+":"+portal)
+	if m.logoutErr != nil {
+		return m.logoutErr
+	}
+	delete(m.loggedIn, iqn+"@"+portal)
+	return nil
+}
+
 func (m *mockISCSIUtil) GetDeviceByIQN(_ context.Context, iqn, portal string) (string, error) {
 	m.calls = append(m.calls, "getdevice:"+iqn+":"+portal)
 	return m.getDeviceResult, m.getDeviceErr
@@ -1884,7 +1893,7 @@ func TestNodeStage_CleansUpLoginWhenMountFails(t *testing.T) {
 	}
 	foundLogout := false
 	for _, call := range mi.calls {
-		if call == "logout:iqn.v1" {
+		if call == "logout:iqn.v1:127.0.0.1:3260" {
 			foundLogout = true
 		}
 	}
@@ -1939,7 +1948,7 @@ func TestNodeStage_CleansUpLoginWhenGetDeviceFails(t *testing.T) {
 	}
 	foundLogout := false
 	for _, call := range mi.calls {
-		if call == "logout:iqn.v1" {
+		if call == "logout:iqn.v1:127.0.0.1:3260" {
 			foundLogout = true
 		}
 	}
@@ -1974,7 +1983,7 @@ func TestNodeStage_CleansUpLoginWhenCreateStagingDirFails(t *testing.T) {
 	}
 	foundLogout := false
 	for _, call := range mi.calls {
-		if call == "logout:iqn.v1" {
+		if call == "logout:iqn.v1:127.0.0.1:3260" {
 			foundLogout = true
 		}
 	}
