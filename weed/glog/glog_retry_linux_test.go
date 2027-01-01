@@ -1,7 +1,10 @@
 package glog
 
 import (
+	"bytes"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -262,5 +265,54 @@ func TestLogFilesThatAreMissingAreMadeLater(t *testing.T) {
 		if got := logFiles(t, dir, severity); !strings.Contains(got, "second") {
 			t.Errorf("the %s files lack the message: %q", severity, got)
 		}
+	}
+}
+
+// The dump of all goroutines is on standard error once if the INFO file does not
+// take it. Fatal exits, so it runs in a child process.
+func TestFatalDumpThatNoFileTakesIsOnStderr(t *testing.T) {
+	if mode := os.Getenv("GLOG_TEST_FATAL_DUMP"); mode != "" {
+		useLogDir(t, os.Getenv("GLOG_TEST_FATAL_DIR"))
+		if mode != "no file" {
+			Info("start")
+			logging.lockAndFlushAll()
+			full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+			if err != nil {
+				t.Skip(err)
+			}
+			logging.file[infoLog].(*syncBuffer).file = full
+		}
+		if mode == "larger than the buffer" {
+			for i := 0; i < 3000; i++ {
+				go func() { select {} }()
+			}
+		}
+		Fatal("fatal for test")
+		return
+	}
+	for _, mode := range []string{"flushed", "larger than the buffer", "no file"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			if mode == "no file" {
+				dir = filepath.Join(dir, "missing")
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestFatalDumpThatNoFileTakesIsOnStderr$")
+			cmd.Env = append(os.Environ(), "GLOG_TEST_FATAL_DUMP="+mode, "GLOG_TEST_FATAL_DIR="+dir)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			if exitErr := (*exec.ExitError)(nil); !errors.As(err, &exitErr) {
+				t.Skipf("no /dev/full: %v", err)
+			} else if exitErr.ExitCode() != 255 {
+				t.Fatalf("child exit = %v, want status 255", err)
+			}
+			// The main goroutine is in the dump of all goroutines only.
+			if n := strings.Count(stderr.String(), "goroutine 1 ["); n != 1 {
+				t.Errorf("the dump is %d times on standard error, which has %d bytes", n, stderr.Len())
+			}
+			if mode == "larger than the buffer" && stderr.Len() < bufferSize {
+				t.Errorf("the dump has %d bytes and fits into the buffer", stderr.Len())
+			}
+		})
 	}
 }

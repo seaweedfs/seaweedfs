@@ -832,8 +832,12 @@ func (l *loggingT) output(s severity, buf *buffer, file string, line int, alsoTo
 		logExitFunc = func(error) {} // If we get a write error, we'll still exit below.
 		l.onStderr = false
 		for log := fatalLog; log >= infoLog; log-- {
+			err := l.filesErr
 			if f := l.file[log]; f != nil { // Can be nil if -logtostderr is set.
-				f.Write(trace)
+				_, err = f.Write(trace)
+			}
+			if err != nil && log == infoLog {
+				os.Stderr.Write(trace) // Make sure the dump appears somewhere.
 			}
 		}
 		l.mu.Unlock()
