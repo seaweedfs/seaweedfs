@@ -129,3 +129,50 @@ func TestCatalogDeletesKeepLockedObjects(t *testing.T) {
 		assert.NotNil(t, fs.Get(GetTableBucketPath(renameTestBucket), ".hidden"))
 	})
 }
+
+// A renamed view's metadata stays at its old path. A lock there keeps the
+// view, unless the files there are not the view's alone and stay anyway.
+func TestDeleteRenamedViewWithLockedMetadata(t *testing.T) {
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	oldPath := path.Join(nsPath, "v")
+	lock := retainedUntil(s3_constants.RetentionModeCompliance, time.Now().Add(time.Hour))
+
+	for _, tc := range []struct {
+		name    string
+		prepare func(t *testing.T, fs *s3tablestest.MemFiler)
+		want    int
+	}{
+		{"own files", nil, http.StatusConflict},
+		{"older file", func(t *testing.T, fs *s3tablestest.MemFiler) {
+			fs.PutFile(oldPath, "older", time.Now().Add(-time.Hour))
+		}, http.StatusOK},
+		{"old name taken again", func(t *testing.T, fs *s3tablestest.MemFiler) {
+			meta, err := json.Marshal(tableMetadataInternal{Name: "v", Namespace: "ns", Format: FormatIceberg, CreatedAt: time.Now(),
+				OwnerAccountID: DefaultAccountID, MetadataLocation: renameLocation("ns/v-data/metadata/v1.metadata.json")})
+			require.NoError(t, err)
+			fs.Put(nsPath, "v", map[string][]byte{ExtendedKeyMetadata: meta})
+		}, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, m := startRenameManager(t)
+			requireOK(t, m, fs, "CreateView", createViewRequest(t, "v"))
+			fs.Put(oldPath, "metadata", nil)
+			putLockedFile(t, fs, path.Join(oldPath, "metadata"), "v1.metadata.json", lock)
+			require.NoError(t, runRenameView(t, m, fs, "v", "v2"))
+			if tc.prepare != nil {
+				tc.prepare(t, fs)
+			}
+
+			status, resp := runHandler(t, m, fs.Client, "DeleteView", deleteViewRequest(t, "v2", ""))
+			require.Equal(t, tc.want, status, "%+v", resp)
+			assert.NotNil(t, fs.Get(path.Join(oldPath, "metadata"), "v1.metadata.json"))
+			if tc.want != http.StatusOK {
+				assert.Equal(t, ErrObjectLocked.Error(), resp.Message)
+				requireOK(t, m, fs, "GetView", getViewRequest(t, "v2"))
+				putLockedFile(t, fs, path.Join(oldPath, "metadata"), "v1.metadata.json", nil)
+				requireOK(t, m, fs, "DeleteView", deleteViewRequest(t, "v2", ""))
+			}
+			assert.Nil(t, fs.Get(nsPath, "v2"))
+		})
+	}
+}
