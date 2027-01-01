@@ -172,3 +172,21 @@ func TestLogGoesOnAfterAFailedRotation(t *testing.T) {
 		}
 	}
 }
+
+// The disk took the file of a severity, and not those of the lower ones.
+func TestLogFilesThatAreMissingAreMadeLater(t *testing.T) {
+	dir := t.TempDir()
+	later := useLogDir(t, dir)
+	Error("first")
+	logging.mu.Lock()
+	logging.file[warningLog], logging.file[infoLog] = nil, nil
+	logging.mu.Unlock()
+
+	later(2 * time.Second)
+	Error("second")
+	for _, severity := range []string{"ERROR", "WARNING", "INFO"} {
+		if got := logFiles(t, dir, severity); !strings.Contains(got, "second") {
+			t.Errorf("the %s files lack the message: %q", severity, got)
+		}
+	}
+}

@@ -898,7 +898,8 @@ func (l *loggingT) writeFiles(s severity, data []byte) error {
 		}
 		l.filesRetryAt = time.Time{}
 	}
-	if l.file[s] == nil {
+	// The one for INFO is made last, and is missing if that failed half way.
+	if l.file[s] == nil || l.file[infoLog] == nil {
 		if err := l.createFiles(s); err != nil {
 			l.exit(err)
 			return err
@@ -1071,9 +1072,10 @@ const bufferSize = 256 * 1024
 // l.mu is held.
 func (l *loggingT) createFiles(sev severity) error {
 	now := time.Now()
-	// Files are created in decreasing severity order, so as soon as we find one
-	// has already been created, we can stop.
-	for s := sev; s >= infoLog && l.file[s] == nil; s-- {
+	for s := sev; s >= infoLog; s-- {
+		if l.file[s] != nil {
+			continue
+		}
 		sb := &syncBuffer{
 			logger: l,
 			sev:    s,
