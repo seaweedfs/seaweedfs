@@ -20,7 +20,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // bundleFiler keeps the legacy policy bundle.
@@ -46,6 +48,82 @@ func (f *bundleFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRe
 // actionsOnlyStore keeps no inline policy documents, as the gRPC store does.
 type actionsOnlyStore struct{ credential.CredentialStore }
 
+func newConfigureWithBundle(t *testing.T, store credential.CredentialStore) (*IamS3ApiConfigure, *bundleFiler) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	fake := &bundleFiler{}
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, fake)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	return &IamS3ApiConfigure{
+		option: &IamServerOption{
+			Filers:         []pb.ServerAddress{pb.ServerAddress("127.0.0.1:1." + strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))},
+			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		},
+		credentialManager: &credential.CredentialManager{Store: store},
+	}, fake
+}
+
+// strictStore refuses the managed policies that the PutPolicy of a filer refuses.
+type strictStore struct {
+	*memory.MemoryStore
+	down bool
+}
+
+func (s *strictStore) CreatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
+	if s.down {
+		return status.Error(codes.Unavailable, "no filer")
+	}
+	content, err := json.Marshal(document)
+	if err != nil {
+		return err
+	}
+	text := string(content)
+	if _, err := GetPolicyDocument(&text); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	return s.MemoryStore.CreatePolicy(ctx, name, document)
+}
+
+// A managed policy without a version, which earlier releases took, does not fail
+// the writes of others. It stays in the bundle until it is deleted.
+func TestRefusedManagedPolicyDoesNotFailOtherWrites(t *testing.T) {
+	store := &strictStore{MemoryStore: &memory.MemoryStore{}}
+	require.NoError(t, store.Initialize(nil, ""))
+	configure, fake := newConfigureWithBundle(t, store)
+	old := samplePolicyDocument("arn:aws:s3:::bkt")
+	old.Version = ""
+	bundle, err := json.Marshal(Policies{Policies: map[string]policy_engine.PolicyDocument{"old": old}})
+	require.NoError(t, err)
+	fake.bundle = bundle
+
+	var policies Policies
+	require.NoError(t, configure.GetPolicies(&policies))
+	require.Contains(t, policies.Policies, "old")
+	policies.Policies["new"] = samplePolicyDocument("arn:aws:s3:::bkt")
+	require.NoError(t, configure.PutPolicies(&policies))
+
+	stored, err := store.GetPolicies(context.Background())
+	require.NoError(t, err)
+	assert.Contains(t, stored, "new")
+	assert.NotContains(t, stored, "old")
+	policies = Policies{}
+	require.NoError(t, configure.GetPolicies(&policies))
+	assert.Contains(t, policies.Policies, "old")
+
+	delete(policies.Policies, "old")
+	require.NoError(t, configure.PutPolicies(&policies))
+	policies = Policies{}
+	require.NoError(t, configure.GetPolicies(&policies))
+	assert.NotContains(t, policies.Policies, "old")
+
+	store.down = true
+	policies.Policies["newer"] = samplePolicyDocument("arn:aws:s3:::bkt")
+	assert.Error(t, configure.PutPolicies(&policies), "a valid policy that is not stored")
+}
+
 // A document with a Condition that is there from before does not fail the
 // writes of others, and stays; one that a request brings is refused.
 func TestUnkeptInlinePolicyDoesNotFailOtherWrites(t *testing.T) {
@@ -54,23 +132,9 @@ func TestUnkeptInlinePolicyDoesNotFailOtherWrites(t *testing.T) {
 		`"Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}]}`
 	require.NoError(t, json.Unmarshal([]byte(document), &conditional))
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	fake := &bundleFiler{}
-	server := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(server, fake)
-	go server.Serve(listener)
-	t.Cleanup(server.Stop)
-
 	store := &memory.MemoryStore{}
 	require.NoError(t, store.Initialize(nil, ""))
-	configure := &IamS3ApiConfigure{
-		option: &IamServerOption{
-			Filers:         []pb.ServerAddress{pb.ServerAddress("127.0.0.1:1." + strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))},
-			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
-		},
-		credentialManager: &credential.CredentialManager{Store: actionsOnlyStore{store}},
-	}
+	configure, fake := newConfigureWithBundle(t, actionsOnlyStore{store})
 
 	// as GetPolicies hands on what the bundle holds, along with a new policy
 	require.NoError(t, configure.PutPolicies(&Policies{

@@ -303,6 +303,10 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 		return iama.writeLegacyPolicies(ctx, &legacy)
 	}
 
+	// Documents from before that the store cannot keep stay in the bundle; a
+	// request that brings one is refused by its handler.
+	unkept := Policies{Policies: map[string]policy_engine.PolicyDocument{}}
+
 	// Managed delta.
 	currentManaged, gErr := iama.credentialManager.GetPolicies(ctx)
 	if gErr != nil {
@@ -312,6 +316,15 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 		existing, found := currentManaged[name]
 		if !found {
 			if cErr := iama.credentialManager.CreatePolicy(ctx, name, doc); cErr != nil {
+				text, mErr := json.Marshal(doc)
+				if mErr != nil {
+					return fmt.Errorf("marshal policy %s: %w", name, mErr)
+				}
+				content := string(text)
+				if _, refused := GetPolicyDocument(&content); refused != nil {
+					unkept.Policies[name] = doc
+					continue
+				}
 				return fmt.Errorf("create policy %s in credential store: %w", name, cErr)
 			}
 			continue
@@ -329,10 +342,6 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 			}
 		}
 	}
-
-	// Documents from before that the store cannot keep stay in the bundle; a
-	// request that brings one is refused by its handler.
-	var unkept Policies
 
 	// User-inline delta.
 	currentInline, iErr := iama.credentialManager.LoadAllInlinePolicies(ctx)
