@@ -37,19 +37,13 @@ func newPoliciesCollection() *PoliciesCollection {
 	}
 }
 
-func (store *FilerEtcStore) loadLegacyPoliciesCollection(ctx context.Context) (*PoliciesCollection, bool, error) {
+func parsePoliciesCollection(content []byte) (*PoliciesCollection, error) {
 	policiesCollection := newPoliciesCollection()
-
-	content, foundLegacy, err := store.readInsideFiler(ctx, filer.IamConfigDirectory, filer.IamPoliciesFile)
-	if err != nil {
-		return nil, false, err
+	if len(content) == 0 {
+		return policiesCollection, nil
 	}
-	if !foundLegacy || len(content) == 0 {
-		return policiesCollection, foundLegacy, nil
-	}
-
 	if err := json.Unmarshal(content, policiesCollection); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if policiesCollection.Policies == nil {
 		policiesCollection.Policies = make(map[string]policy_engine.PolicyDocument)
@@ -60,17 +54,32 @@ func (store *FilerEtcStore) loadLegacyPoliciesCollection(ctx context.Context) (*
 	if policiesCollection.GroupInlinePolicies == nil {
 		policiesCollection.GroupInlinePolicies = make(map[string]map[string]policy_engine.PolicyDocument)
 	}
-
-	return policiesCollection, true, nil
+	return policiesCollection, nil
 }
 
-func (store *FilerEtcStore) saveLegacyPoliciesCollection(ctx context.Context, policiesCollection *PoliciesCollection) error {
-	return store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
-		content, err := json.MarshalIndent(policiesCollection, "", "  ")
-		if err != nil {
-			return err
+func (store *FilerEtcStore) loadLegacyPoliciesCollection(ctx context.Context) (*PoliciesCollection, bool, error) {
+	content, foundLegacy, err := store.readInsideFiler(ctx, filer.IamConfigDirectory, filer.IamPoliciesFile)
+	if err != nil {
+		return nil, false, err
+	}
+	policiesCollection, err := parsePoliciesCollection(content)
+	if err != nil {
+		return nil, false, err
+	}
+	return policiesCollection, foundLegacy, nil
+}
+
+// updateLegacyPoliciesCollection saves the legacy policies file if change reports that
+// it changed something. The file has the inline policies of all users and groups, so the
+// servers that change one at the same time all write this file: change runs again on
+// what another one has saved since. The caller holds policyMu.
+func (store *FilerEtcStore) updateLegacyPoliciesCollection(ctx context.Context, change func(policiesCollection *PoliciesCollection) bool) error {
+	return store.updateInsideFiler(ctx, filer.IamConfigDirectory, filer.IamPoliciesFile, func(content []byte) ([]byte, error) {
+		policiesCollection, err := parsePoliciesCollection(content)
+		if err != nil || !change(policiesCollection) {
+			return nil, err
 		}
-		return filer.SaveInsideFiler(context.Background(), client, filer.IamConfigDirectory, filer.IamPoliciesFile, content)
+		return json.MarshalIndent(policiesCollection, "", "  ")
 	})
 }
 
@@ -242,21 +251,15 @@ func (store *FilerEtcStore) DeletePolicy(ctx context.Context, name string) error
 	store.policyMu.Lock()
 	defer store.policyMu.Unlock()
 
-	policiesCollection, foundLegacy, err := store.loadLegacyPoliciesCollection(ctx)
-	if err != nil {
+	// The file of all policies comes first, see changeStoredPolicy. If it cannot be read,
+	// the delete fails before it has begun.
+	if err := store.updateLegacyPoliciesCollection(ctx, func(policiesCollection *PoliciesCollection) bool {
+		_, found := policiesCollection.Policies[name]
+		delete(policiesCollection.Policies, name)
+		return found
+	}); err != nil {
 		return err
 	}
-
-	// The file of all policies comes first, see changeStoredPolicy.
-	if foundLegacy {
-		if _, exists := policiesCollection.Policies[name]; exists {
-			delete(policiesCollection.Policies, name)
-			if err := store.saveLegacyPoliciesCollection(ctx, policiesCollection); err != nil {
-				return err
-			}
-		}
-	}
-
 	return store.deletePolicyFile(ctx, name)
 }
 
@@ -311,16 +314,13 @@ func (store *FilerEtcStore) PutUserInlinePolicy(ctx context.Context, userName, p
 	store.policyMu.Lock()
 	defer store.policyMu.Unlock()
 
-	policiesCollection, _, err := store.loadLegacyPoliciesCollection(ctx)
-	if err != nil {
-		return err
-	}
-
-	if policiesCollection.InlinePolicies[userName] == nil {
-		policiesCollection.InlinePolicies[userName] = make(map[string]policy_engine.PolicyDocument)
-	}
-	policiesCollection.InlinePolicies[userName][policyName] = document
-	return store.saveLegacyPoliciesCollection(ctx, policiesCollection)
+	return store.updateLegacyPoliciesCollection(ctx, func(policiesCollection *PoliciesCollection) bool {
+		if policiesCollection.InlinePolicies[userName] == nil {
+			policiesCollection.InlinePolicies[userName] = make(map[string]policy_engine.PolicyDocument)
+		}
+		policiesCollection.InlinePolicies[userName][policyName] = document
+		return true
+	})
 }
 
 // GetUserInlinePolicy retrieves a per-user inline policy document.
@@ -342,17 +342,17 @@ func (store *FilerEtcStore) DeleteUserInlinePolicy(ctx context.Context, userName
 	store.policyMu.Lock()
 	defer store.policyMu.Unlock()
 
-	policiesCollection, _, err := store.loadLegacyPoliciesCollection(ctx)
-	if err != nil {
-		return err
-	}
-	if userPolicies := policiesCollection.InlinePolicies[userName]; userPolicies != nil {
+	return store.updateLegacyPoliciesCollection(ctx, func(policiesCollection *PoliciesCollection) bool {
+		userPolicies := policiesCollection.InlinePolicies[userName]
+		if _, found := userPolicies[policyName]; !found {
+			return false
+		}
 		delete(userPolicies, policyName)
 		if len(userPolicies) == 0 {
 			delete(policiesCollection.InlinePolicies, userName)
 		}
-	}
-	return store.saveLegacyPoliciesCollection(ctx, policiesCollection)
+		return true
+	})
 }
 
 // ListUserInlinePolicies returns the names of all inline policies for a user.
@@ -374,16 +374,13 @@ func (store *FilerEtcStore) PutGroupInlinePolicy(ctx context.Context, groupName,
 	store.policyMu.Lock()
 	defer store.policyMu.Unlock()
 
-	policiesCollection, _, err := store.loadLegacyPoliciesCollection(ctx)
-	if err != nil {
-		return err
-	}
-
-	if policiesCollection.GroupInlinePolicies[groupName] == nil {
-		policiesCollection.GroupInlinePolicies[groupName] = make(map[string]policy_engine.PolicyDocument)
-	}
-	policiesCollection.GroupInlinePolicies[groupName][policyName] = document
-	return store.saveLegacyPoliciesCollection(ctx, policiesCollection)
+	return store.updateLegacyPoliciesCollection(ctx, func(policiesCollection *PoliciesCollection) bool {
+		if policiesCollection.GroupInlinePolicies[groupName] == nil {
+			policiesCollection.GroupInlinePolicies[groupName] = make(map[string]policy_engine.PolicyDocument)
+		}
+		policiesCollection.GroupInlinePolicies[groupName][policyName] = document
+		return true
+	})
 }
 
 // GetGroupInlinePolicy retrieves a per-group inline policy document.
@@ -405,17 +402,17 @@ func (store *FilerEtcStore) DeleteGroupInlinePolicy(ctx context.Context, groupNa
 	store.policyMu.Lock()
 	defer store.policyMu.Unlock()
 
-	policiesCollection, _, err := store.loadLegacyPoliciesCollection(ctx)
-	if err != nil {
-		return err
-	}
-	if groupPolicies := policiesCollection.GroupInlinePolicies[groupName]; groupPolicies != nil {
+	return store.updateLegacyPoliciesCollection(ctx, func(policiesCollection *PoliciesCollection) bool {
+		groupPolicies := policiesCollection.GroupInlinePolicies[groupName]
+		if _, found := groupPolicies[policyName]; !found {
+			return false
+		}
 		delete(groupPolicies, policyName)
 		if len(groupPolicies) == 0 {
 			delete(policiesCollection.GroupInlinePolicies, groupName)
 		}
-	}
-	return store.saveLegacyPoliciesCollection(ctx, policiesCollection)
+		return true
+	})
 }
 
 // ListGroupInlinePolicies returns the names of all inline policies for a group.

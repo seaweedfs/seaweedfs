@@ -133,12 +133,12 @@ func TestOverwriteHonorsExistingObjectTagDeny(t *testing.T) {
 	require.NotNil(t, filer.entries["/buckets/vault/multipart.txt"])
 	filer.mu.Unlock()
 
-	// A key ending in "/" completes onto dir/dir, so that entry's tags decide.
+	// An upload of "dir/" is not stored as the object dir/dir, whatever its tags.
 	filer.mu.Lock()
 	filer.entries["/buckets/vault/dir/dir"] = taggedEntry("dir", "confidential")
 	filer.mu.Unlock()
 	rec = complete("dir/")
-	require.Equal(t, http.StatusForbidden, rec.Code, "CompleteMultipartUpload of dir/ over a confidential dir/dir: %s", rec.Body.String())
+	require.Equal(t, http.StatusBadRequest, rec.Code, "CompleteMultipartUpload of dir/ beside a confidential dir/dir: %s", rec.Body.String())
 	filer.mu.Lock()
 	require.Equal(t, "original", string(filer.entries["/buckets/vault/dir/dir"].Content))
 	filer.mu.Unlock()

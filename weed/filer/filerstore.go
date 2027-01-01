@@ -147,6 +147,12 @@ type BucketAware interface {
 	CanDropWholeBucket() bool
 }
 
+// BucketForgetter is a BucketAware store that remembers for which buckets it has
+// made a place. Another filer on the store may have dropped that one since.
+type BucketForgetter interface {
+	ForgetBucket(bucket string)
+}
+
 type Debuggable interface {
 	Debug(writer io.Writer)
 }

@@ -107,6 +107,8 @@ func TestWebIdentityRoleMappingLimitsNamedRoles(t *testing.T) {
 		{[]string{"readers"}, "ReadRole", true},
 		{[]string{"readers"}, "UnmappedRole", true},
 		{[]string{"admins"}, "AdminRole", true},
+		{[]string{"Admins"}, "AdminRole", false},
+		{[]string{"Admins"}, "GuestRole", true},
 		{[]string{"admins", "readers"}, "ReadRole", true},
 		{[]string{"readers"}, "AuditRole", false},
 		{[]string{"auditors"}, "AuditRole", true},

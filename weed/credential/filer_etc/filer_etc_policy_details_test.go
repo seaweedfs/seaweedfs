@@ -166,7 +166,7 @@ func TestPolicyDetailsNextToTheDeletionFromTheOldFile(t *testing.T) {
 	}{
 		{"deleted before the new file is written", tag, remove, func(server *policyTestFilerServer, run func(string, string) error) { server.beforeCreate = run }},
 		{"deleted before the new file with another document is written", replace, remove, func(server *policyTestFilerServer, run func(string, string) error) { server.beforeCreate = run }},
-		{"tagged before the old file is written", remove, tag, func(server *policyTestFilerServer, run func(string, string) error) { server.beforeUpdate = run }},
+		{"tagged before the old file is written", remove, tag, func(server *policyTestFilerServer, run func(string, string) error) { server.beforeCreate = run }},
 		{"tagged after the old file is written", remove, tag, func(server *policyTestFilerServer, run func(string, string) error) { server.beforeDelete = run }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -273,13 +273,10 @@ func TestPolicyDetailsWhenTheClientLeaves(t *testing.T) {
 	policies := newPoliciesCollection()
 	policies.Policies["old"] = testPolicyDocument("s3:GetObject", "arn:aws:s3:::b/*")
 	require.NoError(t, store.saveLegacyPoliciesCollection(ctx, policies))
-	server.mu.Lock()
-	server.beforeCreate = func(string, string) error {
+	beforeWrite(server, func() {
 		assert.NoError(t, another.DeletePolicy(context.Background(), "old"))
 		leave()
-		return nil
-	}
-	server.mu.Unlock()
+	})
 
 	assert.ErrorIs(t, store.ChangePolicyDetails(ctx, "old", addTag("a")), credential.ErrPolicyNotFound)
 	names, err := store.ListPolicyNames(context.Background())

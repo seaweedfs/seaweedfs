@@ -20,6 +20,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -90,6 +91,11 @@ func (m *memFiler) DeleteEntry(ctx context.Context, in *filer_pb.DeleteEntryRequ
 			if string(entry.Extended[key]) != string(want) {
 				return nil, status.Errorf(codes.FailedPrecondition, "%s: %s changed", prefix, key)
 			}
+		}
+	}
+	for p, entry := range m.entries {
+		if in.RefuseObjectLocked && (p == prefix || strings.HasPrefix(p, prefix+"/")) && s3_objectlock.EntryHasActiveLock(entry, time.Now()) {
+			return nil, status.Error(codes.FailedPrecondition, "under Object Lock")
 		}
 	}
 	for p := range m.entries {

@@ -423,7 +423,8 @@ func isLocalDirectoryEmpty(ctx context.Context, client filer_pb.SeaweedFilerClie
 }
 
 // createRemoteEntry creates the entry only if the name is still free; taken
-// reports that something was created there after the directory was listed.
+// reports that something was created there after the directory was listed, or
+// that the name has S3 versions, one of which is the remote object.
 func createRemoteEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, writer io.Writer, localDir util.FullPath, name string, child *remoteChild, storageName string) (taken bool, err error) {
 	attributes := &filer_pb.FuseAttributes{
 		FileMode: remoteEntryFileMode(child.isDirectory),
@@ -439,6 +440,12 @@ func createRemoteEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 		// once it disappears from the remote
 		remoteEntry = &filer_pb.RemoteEntry{StorageName: storageName}
 	} else {
+		if versioned, err := filer.HasVersions(ctx, client, localDir.Child(name)); err != nil {
+			return false, err
+		} else if versioned {
+			fmt.Fprintf(writer, "%s (skip, has versions)\n", localDir.Child(name))
+			return true, nil
+		}
 		attributes.FileSize = uint64(child.remoteEntry.RemoteSize)
 		attributes.Mtime = child.remoteEntry.RemoteMtime
 		attributes.Crtime = child.remoteEntry.RemoteMtime

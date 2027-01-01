@@ -685,7 +685,8 @@ func TestBlock12Named8c_UploadingSessionEndsAtTheRestart(t *testing.T) {
 	}
 	c = e.dial(t, u, 90*time.Second)
 	restarted := e.record(t)
-	if restarted.Activity.Session != "" || restarted.Gen <= open.Gen || restarted.ClaimID != open.ClaimID {
+	// The next cut can already have begun its own session.
+	if restarted.Activity.Session == open.Activity.Session || restarted.Gen <= open.Gen || restarted.ClaimID != open.ClaimID {
 		t.Fatalf("after the restart write the record is g%d activity %+v copy %s; want the old session ended, past g%d, this copy", restarted.Gen, restarted.Activity, restarted.ClaimID, open.Gen)
 	}
 	checkAcked(t, c, acked, "after the restart")
@@ -716,11 +717,11 @@ func TestBlock12Named8c_UploadingSessionEndsAtTheRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, seg := range root.Segments {
-		if seg.SessionGen > before.Gen && seg.SessionGen <= restarted.Gen {
-			t.Errorf("the next commit names segment %s of the lost session (g%d..g%d)", seg, before.Gen+1, restarted.Gen)
+		if seg.SessionGen == open.Gen {
+			t.Errorf("the next commit names segment %s of the lost session (g%d)", seg, open.Gen)
 		}
 	}
-	t.Logf("OBSERVED old session at g%d ended by the restart write g%d; the next commit's root %s names %d segments, none of the lost session", open.Gen, restarted.Gen, next.Current, len(root.Segments))
+	t.Logf("OBSERVED old session at g%d ended, the record then at g%d; the next commit's root %s names %d segments, none of the lost session", open.Gen, restarted.Gen, next.Current, len(root.Segments))
 	c = e.dial(t, u, 30*time.Second)
 	checkAcked(t, c, more, "after the next commit")
 	// THE WHOLE VOLUME: every acknowledged block reads its bytes; every block

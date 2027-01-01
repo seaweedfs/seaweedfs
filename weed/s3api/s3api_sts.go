@@ -590,16 +590,17 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	// The session name is the caller's choice, so the session records the
 	// caller itself as the user it was issued to; an STS session caller
 	// passes on its own user, if it has one.
-	sessionUser := identity.Name
+	sessionUser, parentUser := identity.Name, ""
 	if strings.HasPrefix(identity.PrincipalArn, "arn:aws:sts::") {
-		sessionUser, _ = identity.Claims["aws:username"].(string)
+		sessionUser, parentUser = identity.policyUser()
 	}
 	sessionIsAdmin := assumesSelf && identity.isAdmin()
 	modifyClaims := func(claims *sts.STSSessionClaims) {
 		if callerIsSession {
 			claims.WithOriginOf(callerSession)
+		} else {
+			claims.WithUser(sessionUser, parentUser)
 		}
-		claims.ExternalUserId = sessionUser
 		if assumesSelf && !callerIsSession {
 			// The user's own, not those of a role that has the user's name.
 			claims.Policies = h.iam.attachedPolicyNames(identity)
@@ -747,6 +748,9 @@ func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r 
 	// Verify that the identity is allowed to assume the role by checking the Trust Policy
 	// The LDAP user doesn't have identity policies, so we strictly check if the Role trusts this principal.
 	trustedPrincipal := ldapUserIdentity.PrincipalArn
+	trustConditions := sts.TrustRequest(r.Context())
+	trustConditions["aws:FederatedProvider"] = identity.Provider
+	r = r.WithContext(sts.WithTrustRequest(r.Context(), trustConditions))
 	if err := h.iam.ValidateTrustPolicyForPrincipal(r.Context(), roleArn, trustedPrincipal); err != nil {
 		glog.V(2).Infof("AssumeRoleWithLDAPIdentity: trust policy validation failed for %s to assume %s: %v", ldapUsername, roleArn, err)
 		h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("trust policy denies access"))

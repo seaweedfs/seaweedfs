@@ -275,6 +275,7 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 		TableARN:         tableARN,
 		VersionToken:     versionToken,
 		MetadataLocation: metadata.MetadataLocation,
+		Created:          true,
 	}
 
 	h.writeJSON(w, http.StatusOK, resp)

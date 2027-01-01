@@ -273,6 +273,16 @@ func (c *STSSessionClaims) WithOriginOf(session *SessionInfo) *STSSessionClaims 
 		WithBoundAccessKey(session.BoundAccessKeyId, session.BoundAccessKeyFingerprint)
 }
 
+// WithUser makes this a session of the user that another session or an OIDC token belongs
+// to. parentUser is empty if that is not an OIDC user, whose name is its subject.
+func (c *STSSessionClaims) WithUser(name, parentUser string) *STSSessionClaims {
+	c.ExternalUserId = name
+	if parentUser == "" {
+		return c
+	}
+	return c.WithParentUser(parentUser).WithRequestContext(map[string]interface{}{"sub": name})
+}
+
 // WithMaxDuration sets the maximum session duration
 func (c *STSSessionClaims) WithMaxDuration(duration time.Duration) *STSSessionClaims {
 	c.MaxDuration = int64(duration.Seconds())
