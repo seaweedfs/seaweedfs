@@ -127,6 +127,7 @@ func (iama *IamApiServer) registerRouter(router *mux.Router) {
 	// SigV4 recomputes the canonical query from the parsed query, so raw ';'
 	// pairs that Go would drop must be recovered before verification.
 	router.Use(util_http.EscapeSemicolonsInQuery)
+	router.Use(s3api.OneValuePerHeader)
 	// API Router
 	apiRouter := router.PathPrefix("/").Subrouter()
 	apiRouter.Use(request_id.Middleware)
