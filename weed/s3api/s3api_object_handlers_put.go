@@ -3815,7 +3815,8 @@ func (s3a *S3ApiServer) getStorageClassFromExtended(extended map[string][]byte) 
 // storeObjectHeaders keeps what a PUT stores with an object from its request
 // headers: the user metadata and the standard headers S3 returns on GET and
 // HEAD. An empty user metadata value is kept, as S3 does and as
-// CreateMultipartUpload and CopyObject already do.
+// CreateMultipartUpload and CopyObject already do. Response-Content-Disposition
+// is not stored: a signature does not have to cover it.
 func storeObjectHeaders(extended map[string][]byte, h http.Header) {
 	for k, v := range h {
 		if len(v) > 0 && (len(v[0]) > 0 || strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix)) {
@@ -3832,9 +3833,6 @@ func storeObjectHeaders(extended map[string][]byte, h http.Header) {
 						extended[k] = []byte(ce)
 					}
 				}
-			}
-			if k == "Response-Content-Disposition" {
-				extended["Content-Disposition"] = []byte(v[0])
 			}
 		}
 	}
