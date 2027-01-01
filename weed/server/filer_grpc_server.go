@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -1126,32 +1127,48 @@ func (fs *FilerServer) deleteInTransaction(ctx context.Context, req *filer_pb.Ob
 // condition, or its own, that no longer holds. Nothing there is nothing to
 // patch, as before. The event waits for the commit.
 func (fs *FilerServer) patchInTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest, m *filer_pb.ObjectMutation) (*filer_pb.ObjectTransactionResponse, error) {
+	var patchRefused bool
+	uncertain, err := fs.patchEntryInTransaction(ctx, m, req.IsFromOtherCluster, req.Signatures, func(entry *filer.Entry) error {
+		patchRefused = false
+		if conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, entry) {
+			return filer_pb.ErrPreconditionFailed
+		}
+		if conditionIsSet(m.Condition) && !writeConditionSatisfied(m.Condition, entry) {
+			patchRefused = true
+			return filer_pb.ErrPreconditionFailed
+		}
+		return nil
+	})
+	if patchRefused {
+		return failedMutation(0, err), nil
+	}
+	return fs.transactionAnswer(ctx, req, uncertain, err)
+}
+
+// patchEntryInTransaction is the store transaction of patchInTransaction. check
+// is asked about each entry read, nil if there is none, before it is patched.
+func (fs *FilerServer) patchEntryInTransaction(ctx context.Context, m *filer_pb.ObjectMutation, fromOtherCluster bool, signatures []int32, check func(entry *filer.Entry) error) (uncertain bool, err error) {
 	fullpath := util.NewFullPath(m.Directory, m.Name)
 	var oldEntry, newEntry *filer.Entry
 	var stamp int64
-	var patchRefused bool
-	uncertain, err := fs.runEntryTransaction(ctx, fullpath, func(ctx context.Context) error {
+	uncertain, err = fs.runEntryTransaction(ctx, fullpath, func(ctx context.Context) error {
 		fs.filer.ReleaseEntryCommitTsNs(stamp)
-		stamp, oldEntry, newEntry, patchRefused = 0, nil, nil, false
+		stamp, oldEntry, newEntry = 0, nil, nil
 		entry, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath)
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			entry = nil
 		} else if err != nil {
 			return fmt.Errorf("find entry %s: %w", fullpath, err)
 		}
-		if conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, entry) {
-			return fmt.Errorf("%s: %w", fullpath, filer_pb.ErrPreconditionFailed)
-		}
-		if conditionIsSet(m.Condition) && !writeConditionSatisfied(m.Condition, entry) {
-			patchRefused = true
-			return filer_pb.ErrPreconditionFailed
+		if err := check(entry); err != nil {
+			return err
 		}
 		if entry == nil {
 			return nil
 		}
 		patched := patchedEntry(entry, m)
 		stamp = fs.filer.StampEntryCommitTsNs(patched)
-		if err := fs.filer.UpdateEntry(ctx, entry, patched, req.IsFromOtherCluster); err != nil {
+		if err := fs.filer.UpdateEntry(ctx, entry, patched, fromOtherCluster); err != nil {
 			return err
 		}
 		oldEntry, newEntry = entry, patched
@@ -1160,16 +1177,13 @@ func (fs *FilerServer) patchInTransaction(ctx context.Context, req *filer_pb.Obj
 	if err != nil {
 		fs.filer.ReleaseEntryCommitTsNs(stamp)
 	} else if newEntry != nil {
-		fs.filer.NotifyUpdateEvent(ctx, oldEntry, newEntry, true, req.IsFromOtherCluster, req.Signatures)
+		fs.filer.NotifyUpdateEvent(ctx, oldEntry, newEntry, true, fromOtherCluster, signatures)
 	} else {
 		// The transaction's lookup keeps an expired S3 entry; this one removes
 		// it, as the lookup of a patch outside a transaction does.
 		fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath)
 	}
-	if patchRefused {
-		return failedMutation(0, err), nil
-	}
-	return fs.transactionAnswer(ctx, req, uncertain, err)
+	return uncertain, err
 }
 
 // checkMutationCondition evaluates a mutation's optional precondition under the
@@ -1587,6 +1601,15 @@ func (fs *FilerServer) applyObjectMutation(ctx context.Context, m *filer_pb.Obje
 			return nil, err
 		}
 		defer unlockLink()
+		if fs.linkedOnConflictRefusingStore(ctx, oldEntry) {
+			_, err := fs.patchEntryInTransaction(ctx, m, fromOtherCluster, signatures, func(entry *filer.Entry) error {
+				if conditionIsSet(m.Condition) && (m.ConditionKey == "" || m.ConditionKey == string(fullpath)) && !writeConditionSatisfied(m.Condition, entry) {
+					return filer_pb.ErrPreconditionFailed
+				}
+				return nil
+			})
+			return nil, err
+		}
 		newEntry := patchedEntry(oldEntry, m)
 		fs.filer.StampEntryCommitTsNs(newEntry)
 		if err := fs.filer.UpdateEntry(ctx, oldEntry, newEntry, fromOtherCluster); err != nil {
@@ -2240,6 +2263,13 @@ func (fs *FilerServer) refuseSecondHardLink(ctx context.Context, fullpath string
 	return status.Errorf(codes.FailedPrecondition, "already a hard link: %s", fullpath), nil
 }
 
+// linkedOnConflictRefusingStore reports whether a write made from entry has to
+// read it again in the transaction that stores it: the file has other names,
+// which other filers write, and the filers share no lock (HoldLink).
+func (fs *FilerServer) linkedOnConflictRefusingStore(ctx context.Context, entry *filer.Entry) bool {
+	return len(entry.HardLinkId) > 0 && fs.filer.RefusesConflictingCommits(ctx, entry.FullPath)
+}
+
 func validateUpdateEntryPreconditions(entry *filer.Entry, expectedExtended map[string][]byte) error {
 	if len(expectedExtended) == 0 {
 		return nil
@@ -2324,7 +2354,7 @@ func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, exist
 			if filer.SyncWrite(ctx) {
 				so.Fsync = true
 			}
-			folded, manifestErr := filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, chunks)
+			folded, manifestErr := filer.MaybeManifestize(fs.saveAsChunk(ctx, so, filer.HasCipherKey(chunks)), fs.filer.DeleteChunksNotRecursive, chunks)
 			if manifestErr != nil {
 				glog.V(0).InfofCtx(ctx, "MaybeManifestize %s: %v", fullpath, manifestErr)
 			}
@@ -2449,6 +2479,20 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		return nil, notWriteOwnerError(key, fs.writeOwner(key))
 	}
 
+	for n := 1; ; n++ {
+		resp, err := fs.appendToLockedEntry(ctx, req, fullpath, lock, generation)
+		if !errors.Is(err, errAppendedEntryChanged) || n == entryUpdateAttempts {
+			return resp, err
+		}
+	}
+}
+
+// errAppendedEntryChanged is an append that stored nothing: another filer has
+// written the hard-linked file since the append read it.
+var errAppendedEntryChanged = status.Error(codes.Aborted, "the file changed while it was appended to")
+
+// appendToLockedEntry is appendToEntry once it has the locks of the entry.
+func (fs *FilerServer) appendToLockedEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest, fullpath util.FullPath, lock *cluster.LiveLock, generation int64) (*filer_pb.AppendToEntryResponse, error) {
 	var offset int64 = 0
 	ctx, entry, unlockLink, err := fs.findEntryLockingLink(ctx, "AppendToEntry", fullpath)
 	defer unlockLink()
@@ -2516,6 +2560,10 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 			}
 		}
 	}
+	var linked *filer_pb.Entry
+	if fs.linkedOnConflictRefusingStore(ctx, entry) {
+		linked = proto.Clone(entry.ToProtoEntry()).(*filer_pb.Entry)
+	}
 	offset = int64(entry.Size())
 
 	for _, chunk := range req.Chunks {
@@ -2545,7 +2593,7 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		return &filer_pb.AppendToEntryResponse{}, err
 	}
 	appended := entry.GetChunks()
-	entry.Chunks, err = filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, appended)
+	entry.Chunks, err = filer.MaybeManifestize(fs.saveAsChunk(ctx, so, filer.HasCipherKey(appended)), fs.filer.DeleteChunksNotRecursive, appended)
 	if err != nil {
 		// the append is still correct with the flat list
 		glog.V(0).InfofCtx(ctx, "MaybeManifestize %s: %v", fullpath, err)
@@ -2560,7 +2608,22 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	}
 
 	writeCtx, eventSink := filer.WithMetadataEventSink(filer.WithHeldLinksOf(context.Background(), ctx))
-	err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, req.GetSignatures(), false, fs.filer.MaxFilenameLength)
+	if linked == nil {
+		err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, req.GetSignatures(), false, fs.filer.MaxFilenameLength)
+	} else {
+		create := &filer_pb.CreateEntryRequest{
+			Directory:  req.Directory,
+			Entry:      &filer_pb.Entry{Chunks: appended}, // kept if the write fails
+			Signatures: req.GetSignatures(),
+			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+				{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: linked},
+			}},
+		}
+		_, err = fs.createEntryInTransaction(writeCtx, create, entry, filer.FromPbEntry(req.Directory, linked), fs.filer.MaxFilenameLength)
+		if errors.Is(err, filer_pb.ErrPreconditionFailed) {
+			return &filer_pb.AppendToEntryResponse{}, errAppendedEntryChanged
+		}
+	}
 
 	event := eventSink.Last()
 	return &filer_pb.AppendToEntryResponse{LogTsNs: event.GetTsNs(), ResendChecked: resend, Entry: event.GetEventNotification().GetNewEntry()}, err

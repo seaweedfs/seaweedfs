@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -52,6 +53,22 @@ func (s3a *S3ApiServer) listRecursiveFromStore(ctx context.Context, client filer
 	}
 	bucketDir := s3a.bucketDir(req.bucket)
 	bucketPrefix := bucketDir + "/"
+
+	// The rows of the folders that the range starts inside of are not in it.
+	for _, dirKey := range versionsFoldersOf(prefix, marker) {
+		dir, name := toDirAndName(dirKey)
+		parent := strings.TrimSuffix(bucketPrefix+dir, "/")
+		resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: parent, Name: name, SkipRemoteFetch: true})
+		if errors.Is(lookupErr, filer_pb.ErrNotFound) {
+			continue
+		}
+		if lookupErr != nil {
+			return response, false, fmt.Errorf("lookup %s/%s: %w", parent, name, lookupErr)
+		}
+		if isHistoryFolder(resp.Entry, true) {
+			return response, false, nil
+		}
+	}
 
 	page := &recursiveListPage{s3a: s3a, req: req, bucketPrefix: bucketPrefix, maxKeys: int(req.maxKeys)}
 	// A key "<dir>/" sorts after its directory's path, so the directory
@@ -159,6 +176,19 @@ func directoryKeysBefore(prefix, marker string) []string {
 		}
 	}
 	return keys
+}
+
+// versionsFoldersOf returns the folders above prefix and above marker that have the
+// name of one with the versions of a key.
+func versionsFoldersOf(prefix, marker string) (folders []string) {
+	for _, key := range []string{prefix, marker} {
+		for i := range len(key) {
+			if key[i] == '/' && strings.HasSuffix(key[:i], s3_constants.VersionsFolder) && !slices.Contains(folders, key[:i]) {
+				folders = append(folders, key[:i])
+			}
+		}
+	}
+	return folders
 }
 
 // recursiveListPage builds one page of keys from entries in path order.

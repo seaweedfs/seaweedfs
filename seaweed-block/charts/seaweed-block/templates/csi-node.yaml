@@ -19,6 +19,15 @@ spec:
         {{- include "seaweed-block.labels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "seaweed-block.fullname" . }}-csi
+      {{- with .Values.csiNode.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.csiNode.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      nodeSelector:
+        kubernetes.io/os: linux
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       hostPID: true

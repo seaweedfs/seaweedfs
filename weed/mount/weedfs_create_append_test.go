@@ -411,6 +411,9 @@ func TestNewFileWhoseRecordsAreNotAppended(t *testing.T) {
 			fake.notOwnerFor.Store(0)
 			fake.failAppends = nil
 			wantStillACreate(t, fh, len(ownRecord))
+			if !fh.markSince(nil).chmod {
+				t.Fatal("the handle has forgotten the chmod")
+			}
 			return wfs, fh, fake, fake.entry()
 		}
 		t.Run(tc.name, func(t *testing.T) {

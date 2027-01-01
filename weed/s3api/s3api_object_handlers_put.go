@@ -1137,11 +1137,6 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 
 	// Step 4: Create metadata entry
 	now := time.Now()
-	mimeType := r.Header.Get("Content-Type")
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
-	}
-
 	// Create entry
 	fileMode := s3a.resolveFileMode(r)
 	entry := &filer_pb.Entry{
@@ -1153,12 +1148,16 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			FileMode: fileMode,
 			Uid:      filer_pb.OS_UID,
 			Gid:      filer_pb.OS_GID,
-			Mime:     mimeType,
+			Mime:     octetStream,
 			FileSize: uint64(chunkResult.TotalSize),
 			TtlSec:   lifecycleTTLSec,
 		},
 		Chunks:   chunkResult.FileChunks, // All chunks from auto-chunking
 		Extended: make(map[string][]byte),
+	}
+
+	if contentType := r.Header.Get("Content-Type"); contentType != "" {
+		setContentType(entry, object, contentType)
 	}
 
 	// Only a complete body has a plaintext object MD5. A range POST gets

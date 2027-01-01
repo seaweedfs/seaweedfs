@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
@@ -63,28 +62,7 @@ func (s3a *S3ApiServer) GetBucketPolicyStatusHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	writeSuccessResponseXML(w, r, policyStatusResponse{IsPublic: isPolicyPublic(policyDoc)})
-}
-
-// isPolicyPublic returns true if any Allow statement grants access to "*" without restricting conditions.
-func isPolicyPublic(doc *policy_engine.PolicyDocument) bool {
-	if doc == nil {
-		return false
-	}
-	for _, st := range doc.Statement {
-		if st.Effect != policy_engine.PolicyEffectAllow {
-			continue
-		}
-		if len(st.Condition) > 0 {
-			continue
-		}
-		for _, p := range st.Principal.Strings() {
-			if p == "*" {
-				return true
-			}
-		}
-	}
-	return false
+	writeSuccessResponseXML(w, r, policyStatusResponse{IsPublic: isPublicPolicy(policyDoc)})
 }
 
 // PutBucketRequestPaymentHandler accepts only Payer=BucketOwner; Requester is rejected.

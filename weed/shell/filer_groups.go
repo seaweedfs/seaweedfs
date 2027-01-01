@@ -184,20 +184,29 @@ func filerGroupsHint(nodes []*master_pb.ListClusterNodesResponse_ClusterNode) st
 	const most = 10
 	var names []string
 	for _, node := range nodes {
-		if node.FilerGroup != "" {
-			names = append(names, node.FilerGroup)
-		}
+		names = append(names, node.FilerGroup)
 	}
 	slices.Sort(names)
 	names = slices.Compact(names)
 	if len(names) == 0 {
 		return ""
 	}
+	defaultGroup := names[0] == ""
+	if defaultGroup {
+		names = names[1:]
+	}
+	if len(names) == 0 {
+		return "; start the shell without -filerGroup to use the default group"
+	}
 	more := ""
 	if len(names) > most {
 		names, more = names[:most], fmt.Sprintf(" and %d more", len(names)-most)
 	}
-	return fmt.Sprintf("; start the shell with -filerGroup to use one of %s%s", strings.Join(names, ", "), more)
+	hint := fmt.Sprintf("; start the shell with -filerGroup to use one of %s%s", strings.Join(names, ", "), more)
+	if defaultGroup {
+		hint += ", or without it to use the default group"
+	}
+	return hint
 }
 
 // missingFilerGroup tells whether a collection is named after a filer group that

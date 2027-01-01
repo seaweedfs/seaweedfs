@@ -198,12 +198,17 @@ func TestVolumeFsckReadsEveryFilerGroup(t *testing.T) {
 // lateFilerMaster has a filer in the group g2, and one in the default group from late on.
 type lateFilerMaster struct {
 	fakeDiscoveryServer
-	late time.Time
+	late          time.Time
+	allGroupsHang bool
 }
 
-func (m *lateFilerMaster) ListClusterNodes(_ context.Context, req *master_pb.ListClusterNodesRequest) (*master_pb.ListClusterNodesResponse, error) {
+func (m *lateFilerMaster) ListClusterNodes(ctx context.Context, req *master_pb.ListClusterNodesRequest) (*master_pb.ListClusterNodesResponse, error) {
 	resp := &master_pb.ListClusterNodesResponse{}
 	if req.AllFilerGroups {
+		if m.allGroupsHang {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
 		resp.ClusterNodes = append(resp.ClusterNodes, &master_pb.ListClusterNodesResponse_ClusterNode{Address: "127.0.0.1:8802", FilerGroup: "g2"})
 	}
 	if time.Now().After(m.late) {
@@ -222,6 +227,37 @@ func TestFilerDiscoveryWaitsWhileOtherGroupsHaveFilers(t *testing.T) {
 	defer cancel()
 	if got := env.FilerAddress(); got != "127.0.0.1:8801" {
 		t.Fatalf("discovered %q, want the filer that the shell's group gets later", got)
+	}
+}
+
+func TestFilerDiscoveryGoesOnWhenTheOtherGroupsCannotBeListed(t *testing.T) {
+	master := &lateFilerMaster{late: time.Now().Add(500 * time.Millisecond), allGroupsHang: true}
+	master.leader = startFakeDiscoveryMaster(t, master)
+	env, cancel := discoveryEnv(master.leader, 20*time.Second)
+	defer cancel()
+	start := time.Now()
+	if got := env.FilerAddress(); got != "127.0.0.1:8801" || time.Since(start) > 10*time.Second {
+		t.Fatalf("discovered %q after %s, want the filer that registered during the wait", got, time.Since(start))
+	}
+}
+
+func TestFilerGroupsHint(t *testing.T) {
+	for _, tc := range []struct {
+		groups []string
+		want   string
+	}{
+		{[]string{"g1"}, "; start the shell with -filerGroup to use one of g1"},
+		{[]string{"g1", ""}, "; start the shell with -filerGroup to use one of g1, or without it to use the default group"},
+		{[]string{""}, "; start the shell without -filerGroup to use the default group"},
+		{nil, ""},
+	} {
+		var nodes []*master_pb.ListClusterNodesResponse_ClusterNode
+		for _, filerGroup := range tc.groups {
+			nodes = append(nodes, &master_pb.ListClusterNodesResponse_ClusterNode{FilerGroup: filerGroup})
+		}
+		if hint := filerGroupsHint(nodes); hint != tc.want {
+			t.Errorf("filers in %q: hint %q, want %q", tc.groups, hint, tc.want)
+		}
 	}
 }
 

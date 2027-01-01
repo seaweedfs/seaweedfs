@@ -151,7 +151,8 @@ func TestNVMeConnectAlreadyConnectedIsIdempotentSuccess(t *testing.T) {
 
 // mountedAt is the real IsMounted check: mounted only when mountinfo lists
 // the resolved target; a missing target is not mounted; an unreadable
-// mountinfo is an error, never "not mounted".
+// mountinfo is an error, never "not mounted". A target whose path cannot be
+// resolved is an error too, and is mounted when mountinfo lists it.
 func TestMountedAtReadsMountinfo(t *testing.T) {
 	dir := t.TempDir()
 	staging := filepath.Join(dir, "staging dir")
@@ -165,8 +166,17 @@ func TestMountedAtReadsMountinfo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Links to themselves stand for the mount points of a filesystem that has
+	// shut down: both cannot be resolved, whoever asks.
+	dead, unknown := filepath.Join(dir, "dead"), filepath.Join(dir, "unknown")
+	for _, link := range []string{dead, unknown} {
+		if err := os.Symlink(link, link); err != nil {
+			t.Fatal(err)
+		}
+	}
 	mountinfo := filepath.Join(dir, "mountinfo")
 	line := "36 25 8:17 / " + strings.ReplaceAll(filepath.Clean(resolved), " ", `\040`) + " rw,relatime shared:1 - ext4 /dev/sdb1 rw\n"
+	line += "37 25 8:33 / " + strings.ReplaceAll(filepath.Join(filepath.Dir(resolved), "dead"), " ", `\040`) + " rw,relatime shared:2 - xfs /dev/sdc rw\n"
 	if err := os.WriteFile(mountinfo, []byte("25 1 0:21 / /proc rw - proc proc rw\n"+line), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -178,6 +188,11 @@ func TestMountedAtReadsMountinfo(t *testing.T) {
 		{"not listed", mountinfo, other, false, false},
 		{"missing target", mountinfo, filepath.Join(dir, "gone"), false, false},
 		{"unreadable mountinfo", filepath.Join(dir, "no-mountinfo"), staging, false, true},
+		{"listed, and its path cannot be resolved", mountinfo, dead, true, true},
+		{"listed with a trailing slash, and its path cannot be resolved", mountinfo, dead + "/", true, true},
+		{"not listed, and its path cannot be resolved", mountinfo, unknown, false, true},
+		{"unreadable mountinfo, and its path cannot be resolved", filepath.Join(dir, "no-mountinfo"), dead, false, true},
+		{"its directory cannot be resolved", mountinfo, filepath.Join(unknown, "mount"), false, true},
 	}
 	for _, c := range cases {
 		mounted, err := mountedAt(c.mountinfo, c.target)

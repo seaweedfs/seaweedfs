@@ -746,7 +746,10 @@ func (e *PolicyEngine) statementApplies(statement *Statement, evalCtx *Evaluatio
 	// Check principal match (for trust policies)
 	// If Principal field is present, it must match
 	if statement.Principal != nil {
-		if !e.matchesPrincipal(statement.Principal, evalCtx) {
+		// A stored Deny with an empty Principal keeps denying everybody.
+		principals, isMap := statement.Principal.(map[string]interface{})
+		deniesAll := isMap && len(principals) == 0 && statement.Effect == "Deny"
+		if !deniesAll && !e.matchesPrincipal(statement.Principal, evalCtx) {
 			return false
 		}
 	}
@@ -891,17 +894,22 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, evalCtx *Evaluati
 
 	// Handle structured principal (e.g., {"Federated": "*"} or {"AWS": "arn:..."})
 	if principalMap, ok := principal.(map[string]interface{}); ok {
-		// For each principal type (Federated, AWS, Service, etc.)
+		// It is for each principal that it names, whatever the type (Federated, AWS,
+		// Service, etc.): a caller is only one of them. A "*" beside another type is for
+		// the callers of its own type, unless every type matches.
+		matchesAll := len(principalMap) > 0
 		for principalType, principalValue := range principalMap {
 			// Get the context key for this principal type
 			contextKey := getPrincipalContextKey(principalType)
 
-			if !e.evaluatePrincipalValue(principalValue, evalCtx, contextKey) &&
-				!(principalType == "AWS" && namesSessionOwner(principalValue, evalCtx)) {
-				return false
+			matches := e.evaluatePrincipalValue(principalValue, evalCtx, contextKey) ||
+				principalType == "AWS" && namesSessionOwner(principalValue, evalCtx)
+			if _, ofType := evalCtx.RequestContext[contextKey]; matches && ofType {
+				return true
 			}
+			matchesAll = matchesAll && matches
 		}
-		return true
+		return matchesAll
 	}
 
 	// Unknown principal format
@@ -1541,8 +1549,8 @@ func validateStatementWithType(statement *Statement, policyType string) error {
 		}
 	} else if policyType == "trust" {
 		// Trust policies should have Principal field
-		if statement.Principal == nil {
-			return fmt.Errorf("trust policy statement must have Principal field")
+		if !namesPrincipal(statement.Principal) {
+			return fmt.Errorf("trust policy statement must have Principal field that names a principal")
 		}
 
 		for _, action := range statement.Action {
@@ -1562,6 +1570,38 @@ func validateStatementWithType(statement *Statement, policyType string) error {
 	}
 
 	return nil
+}
+
+// namesPrincipal reports whether a Principal element is a name, or a map with a name or
+// a list of names for each type. A list without a type matches nobody.
+func namesPrincipal(principal interface{}) bool {
+	principalMap, ok := principal.(map[string]interface{})
+	if !ok {
+		name, _ := principal.(string)
+		return name != ""
+	}
+	for _, value := range principalMap {
+		switch names := value.(type) {
+		case string:
+			if names == "" {
+				return false
+			}
+		case []string:
+			if len(names) == 0 || slices.Contains(names, "") {
+				return false
+			}
+		case []interface{}:
+			if len(names) == 0 || slices.ContainsFunc(names, func(item interface{}) bool {
+				name, _ := item.(string)
+				return name == ""
+			}) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return len(principalMap) > 0
 }
 
 // awsIAMMatch performs AWS IAM-compliant pattern matching with case-insensitivity and policy variable support

@@ -132,11 +132,8 @@ func (s3a *S3ApiServer) authorizeAnonymousObjectRead(r *http.Request, bucket, ob
 	if identity != nil && s3a.iam.VerifyActionPermission(r, identity, s3_constants.ACTION_READ, bucket, object) == s3err.ErrNone {
 		return s3err.ErrNone
 	}
-	// Match the upload/ACL path: legacy buckets without recorded ownership
-	// controls still accept ACLs. An enforced control explicitly disables them,
-	// and IgnorePublicAcls leaves an object ACL nothing it could grant here.
-	if !config.PublicAccessBlock.ignoresPublicAcls() &&
-		(config.Ownership == "" || s3_constants.EffectiveOwnership(config.Ownership) != s3_constants.OwnershipBucketOwnerEnforced) {
+	// IgnorePublicAcls leaves an object ACL nothing it could grant here.
+	if !config.PublicAccessBlock.ignoresPublicAcls() && !config.aclsDisabled() {
 		if data, exists := extended[s3_constants.ExtAmzAclKey]; exists {
 			// An explicitly stored ACL replaces the legacy bucket-ACL fallback.
 			// Empty, malformed and non-public ACLs must not grant anonymous read.
@@ -154,7 +151,7 @@ func (s3a *S3ApiServer) authorizeAnonymousObjectRead(r *http.Request, bucket, ob
 		}
 	}
 	// Preserve SeaweedFS's bucket-public-read behavior for legacy objects that
-	// have no stored object ACL; BucketOwnerEnforced ignores object grants.
+	// have no stored object ACL.
 	if config.IsPublicRead {
 		return s3err.ErrNone
 	}

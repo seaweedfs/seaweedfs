@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"maps"
 	"net/http"
@@ -67,6 +68,8 @@ func (s3a *S3ApiServer) directoryMarkerSource(bucket, object, versionId string) 
 	marker.IsDirectory = false
 	marker.Attributes.FileMode &^= uint32(os.ModeDir)
 	marker.Attributes.FileSize = uint64(len(marker.Content))
+	// Readers get this one for a marker without a type, not one from its name.
+	marker.Attributes.Mime = cmp.Or(marker.Attributes.Mime, octetStream)
 	return marker, nil
 }
 

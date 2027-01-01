@@ -51,6 +51,14 @@ type ReplicaCandidate struct {
 	// floor). A fenced replace depends on that process: a newer fact of
 	// another incarnation drops the decision (supersededFactsLocked).
 	FenceCounted bool
+	// ReissuedByGate: this current primary restarted, and the promotion gate
+	// continues it at the next epoch. The controller asks nothing for the
+	// volume: a refresh would let it write on in the epoch it has.
+	ReissuedByGate bool
+	// LeftToGate: this current primary restarted, and the snapshot did not
+	// pass the promotion gate. The controller asks nothing on it and keeps
+	// what it asked for on the gate's last snapshot.
+	LeftToGate bool
 }
 
 // VolumeTopologySnapshot is the complete point-in-time topology and

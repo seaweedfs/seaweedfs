@@ -232,17 +232,10 @@ func (s3a *S3ApiServer) attachPutObjectACL(r, aclRequest *http.Request, metadata
 		return r, s3err.ErrCannedAclWithGrants
 	}
 
-	bucketOwner := metadata.Owner
-	if bucketOwner == "" {
-		// Buckets created outside S3 can have no recorded owner, matching the
-		// bucket registry's existing admin fallback for these entries.
-		bucketOwner = AccountAdmin.Id
-	}
+	bucketOwner := metadata.aclOwner()
 	ownership := s3_constants.EffectiveOwnership(metadata.Ownership)
 	if ownership == s3_constants.OwnershipBucketOwnerEnforced {
-		if metadata.Ownership == s3_constants.OwnershipBucketOwnerEnforced {
-			// Keep legacy buckets without recorded ownership controls accepting
-			// ACLs; only an explicitly configured enforced control disables them.
+		if metadata.aclsDisabled() {
 			if custom || (canned != "" && canned != s3_constants.CannedAclBucketOwnerFullControl) {
 				return r, s3err.ErrAccessControlListNotSupported
 			}
@@ -292,7 +285,7 @@ func (s3a *S3ApiServer) attachPutObjectACL(r, aclRequest *http.Request, metadata
 		return r, code
 	}
 	prepared := putObjectACLMetadata{extended: entry.Extended, canned: canned,
-		preserveMountACL: canned == "" && !custom && metadata.Ownership != s3_constants.OwnershipBucketOwnerEnforced,
+		preserveMountACL: canned == "" && !custom && !metadata.aclsDisabled(),
 	}
 	return r.WithContext(context.WithValue(r.Context(), putObjectACLContextKey{}, prepared)), s3err.ErrNone
 }
