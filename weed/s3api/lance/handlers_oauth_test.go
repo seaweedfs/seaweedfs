@@ -163,6 +163,25 @@ func TestHandleOAuthTokens_UnsupportedGrantType(t *testing.T) {
 	}
 }
 
+func TestErrorsRepeatLittleOfTheRequest(t *testing.T) {
+	s := newTestServerWithOAuth()
+	form := "grant_type=" + strings.Repeat("%01", 64<<10)
+	req := httptest.NewRequest(http.MethodPost, "/"+strings.Repeat("%01", 64<<10), strings.NewReader(form))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	w := httptest.NewRecorder()
+	s.handleOAuthTokens(w, req)
+	if w.Code != http.StatusBadRequest || w.Body.Len() > 200 {
+		t.Errorf("status = %d with %d bytes, want 400 with a short body", w.Code, w.Body.Len())
+	}
+
+	w = httptest.NewRecorder()
+	writeError(w, req, http.StatusUnauthorized, codeUnauthenticated, "authentication required")
+	if w.Body.Len() > 8<<10 {
+		t.Errorf("the error for a long path has %d bytes", w.Body.Len())
+	}
+}
+
 func TestBearerTokenRoundTrip(t *testing.T) {
 	s := newTestServerWithOAuth()
 

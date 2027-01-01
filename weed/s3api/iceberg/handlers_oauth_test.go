@@ -107,6 +107,18 @@ func TestHandleOAuthTokens_UnsupportedGrantType(t *testing.T) {
 	}
 }
 
+func TestUnsupportedGrantTypeIsNotRepeated(t *testing.T) {
+	s := newTestServerWithOAuth()
+	form := url.Values{"grant_type": {strings.Repeat("\x01", 64<<10)}}
+	req := httptest.NewRequest(http.MethodPost, "/v1/oauth/tokens", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	s.handleOAuthTokens(w, req)
+	if w.Code != http.StatusBadRequest || w.Body.Len() > 200 {
+		t.Errorf("status = %d with %d bytes, want 400 with a short body", w.Code, w.Body.Len())
+	}
+}
+
 func TestBearerTokenRoundTrip(t *testing.T) {
 	s := newTestServerWithOAuth()
 
