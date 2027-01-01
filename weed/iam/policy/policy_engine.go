@@ -1134,7 +1134,7 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 
 // matchesCopySource checks a condition on the object that a request copies.
 func (e *PolicyEngine) matchesCopySource(conditionType string, value interface{}, evalCtx *EvaluationContext, effect string) bool {
-	if hasIncomparable(value) {
+	if hasIncomparable(value) && policy_engine.UnusableValueDecides(conditionType, effect == "Deny") {
 		return e.evaluateConditionBlock(conditionType, map[string]interface{}{policy_engine.CopySourceKey: value}, evalCtx)
 	}
 	version, _ := evalCtx.contextValue(policy_engine.CopySourceVersionKey)
