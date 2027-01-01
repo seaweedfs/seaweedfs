@@ -509,6 +509,14 @@ func (e *PolicyEngine) DefaultAllow() bool {
 
 // AddPolicy adds a policy to the engine (filerAddress ignored for memory stores)
 func (e *PolicyEngine) AddPolicy(filerAddress string, name string, policy *PolicyDocument) error {
+	if err := e.checkPolicy(name, policy); err != nil {
+		return err
+	}
+	return e.store.StorePolicy(context.Background(), filerAddress, name, policy)
+}
+
+// checkPolicy refuses what cannot be stored.
+func (e *PolicyEngine) checkPolicy(name string, policy *PolicyDocument) error {
 	if !e.initialized {
 		return fmt.Errorf("policy engine not initialized")
 	}
@@ -524,8 +532,7 @@ func (e *PolicyEngine) AddPolicy(filerAddress string, name string, policy *Polic
 	if err := ValidatePolicyDocument(policy); err != nil {
 		return fmt.Errorf("invalid policy document: %w", err)
 	}
-
-	return e.store.StorePolicy(context.Background(), filerAddress, name, policy)
+	return nil
 }
 
 // UnusablePolicy is evaluated in the place of a policy that cannot be read or is not valid.
@@ -544,13 +551,44 @@ func (e *PolicyEngine) SetRuntimePolicies(policies map[string]*PolicyDocument) {
 // SetFilerClient makes a filer policy store use the connections of this server, which
 // move on to another filer when one is down.
 func (e *PolicyEngine) SetFilerClient(client WithFilerClientFunc) {
+	if filerStore := e.filerStore(); filerStore != nil {
+		filerStore.filerClient = client
+	}
+}
+
+// filerStore returns the store if it is a filer, cached or not.
+func (e *PolicyEngine) filerStore() *FilerPolicyStore {
 	store := e.store
 	if cached, ok := store.(*GenericCachedPolicyStore); ok {
 		store = cached.adapter.store
 	}
-	if filerStore, ok := store.(*FilerPolicyStore); ok {
-		filerStore.filerClient = client
+	filerStore, _ := store.(*FilerPolicyStore)
+	return filerStore
+}
+
+// StoreConfigPolicies puts the policies of an IAM config file into the store. A filer keeps
+// them: what an earlier version of the file had put there goes.
+func (e *PolicyEngine) StoreConfigPolicies(ctx context.Context, policies map[string]*PolicyDocument) error {
+	filerStore := e.filerStore()
+	for name, document := range policies {
+		err := e.checkPolicy(name, document)
+		if err == nil && filerStore != nil {
+			err = filerStore.storeConfigPolicy(ctx, name, document)
+		} else if err == nil {
+			err = e.store.StorePolicy(ctx, "", name, document)
+		}
+		if err != nil {
+			glog.Warningf("Failed to store policy %s of the config file: %v", name, err)
+		}
 	}
+	if filerStore == nil {
+		return nil
+	}
+	err := filerStore.removeFormerConfigPolicies(ctx, policies)
+	if cached, ok := e.store.(interface{ ExpireCache() }); ok {
+		cached.ExpireCache()
+	}
+	return err
 }
 
 func (e *PolicyEngine) lookupPolicy(ctx context.Context, runtime *map[string]*PolicyDocument, filerAddress string, name string) (*PolicyDocument, error) {

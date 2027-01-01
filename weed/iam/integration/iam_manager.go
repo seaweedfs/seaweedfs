@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -48,6 +49,8 @@ type IAMManager struct {
 	staticRoles map[string]*RoleDefinition
 	// staticPolicies are the policies of this server's IAM config file, by name
 	staticPolicies map[string]*iam_pb.Policy
+	// unstoredPolicies are the same while the policy store does not have them.
+	unstoredPolicies atomic.Pointer[map[string]*policy.PolicyDocument]
 	// oidcRetryMu guards the background refresh retry and which store is
 	// current: cancelOIDCLoad stops the retry, oidcRetryGen names the one
 	// running (0 when none) so at most one runs, and oidcRetryAgain records a
@@ -712,15 +715,33 @@ func (m *IAMManager) SetUserStore(store UserStore) {
 func (m *IAMManager) LoadStaticPolicies(ctx context.Context, policies map[string]*policy.PolicyDocument) {
 	m.staticPolicies = make(map[string]*iam_pb.Policy, len(policies))
 	for name, document := range policies {
-		if err := m.CreatePolicy(ctx, "", name, document); err != nil {
-			glog.Warningf("Failed to create policy %s: %v", name, err)
-		}
 		content, err := json.Marshal(document)
 		if err != nil {
 			glog.Warningf("Failed to encode policy %s: %v", name, err)
 		}
 		m.staticPolicies[name] = &iam_pb.Policy{Name: name, Content: string(content)}
 	}
+	m.unstoredPolicies.Store(&policies)
+	if err := m.StoreStaticPolicies(ctx); err != nil {
+		glog.Warningf("Failed to store the policies of the config file: %v", err)
+	}
+}
+
+// StoreStaticPolicies brings the store up to date with the policies of the IAM config file, if
+// LoadStaticPolicies could not.
+func (m *IAMManager) StoreStaticPolicies(ctx context.Context) error {
+	policies := m.unstoredPolicies.Load()
+	if policies == nil {
+		return nil
+	}
+	if !m.initialized {
+		return fmt.Errorf("IAM manager not initialized")
+	}
+	if err := m.policyEngine.StoreConfigPolicies(ctx, *policies); err != nil {
+		return err
+	}
+	m.unstoredPolicies.Store(nil)
+	return nil
 }
 
 // StaticPolicies returns the policies of the IAM config file by name.
