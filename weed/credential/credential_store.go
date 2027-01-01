@@ -26,6 +26,18 @@ var (
 	ErrPolicyNotKept          = errors.New("the credential store does not keep inline policy documents, so a Condition or a Deny would not be applied")
 )
 
+// UnreadableIdentitiesError is returned by LoadConfiguration together with a
+// configuration that lacks only the identities of these files, whose names may
+// differ. That configuration must not be saved: saving it deletes the files.
+type UnreadableIdentitiesError struct {
+	Files []string
+	Err   error
+}
+
+func (e *UnreadableIdentitiesError) Error() string { return e.Err.Error() }
+
+func (e *UnreadableIdentitiesError) Unwrap() error { return e.Err }
+
 // CredentialStoreTypeName represents the type name of a credential store
 type CredentialStoreTypeName string
 

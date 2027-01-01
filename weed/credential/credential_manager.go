@@ -2,6 +2,7 @@ package credential
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -140,7 +141,8 @@ func (cm *CredentialManager) GetStaticUsernames() []string {
 // in any static identities so that listing operations show all users.
 func (cm *CredentialManager) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiConfiguration, error) {
 	config, err := cm.Store.LoadConfiguration(ctx)
-	if err != nil {
+	var unreadable *UnreadableIdentitiesError
+	if err != nil && !errors.As(err, &unreadable) {
 		return config, err
 	}
 	// Merge static identities that are not already in the dynamic config
@@ -158,7 +160,7 @@ func (cm *CredentialManager) LoadConfiguration(ctx context.Context) (*iam_pb.S3A
 			}
 		}
 	}
-	return config, nil
+	return config, err
 }
 
 // SaveConfiguration saves the S3 API configuration.
