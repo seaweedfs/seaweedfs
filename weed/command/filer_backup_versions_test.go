@@ -712,6 +712,19 @@ func TestFlattenOnlyInBucketsWithVersions(t *testing.T) {
 		})
 	}
 
+	// An event of an earlier bucket can be delivered after the new one was made.
+	recreated.Attributes.Crtime = 20
+	for _, resp := range []*filer_pb.SubscribeMetadataResponse{
+		event("/buckets/b", "", versions, nil),
+		event("/buckets/b/k.versions", "", &filer_pb.Entry{Name: "v_1", Extended: stampedAs("1")}, nil),
+	} {
+		resp.MutationTsNs, resp.TsNs = resp.TsNs, int64(30*time.Second)
+		f, _ := newFlattener(map[string]*filer_pb.Entry{"/buckets/b": recreated})
+		handled, err := f.process(resp)
+		require.NoError(t, err)
+		require.True(t, handled)
+	}
+
 	// neither the snapshot nor the object next to it takes the folder for versions
 	entries := map[string]*filer_pb.Entry{
 		"/buckets/b":                unversioned,

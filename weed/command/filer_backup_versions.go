@@ -1,6 +1,7 @@
 package command
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"math"
@@ -151,6 +152,8 @@ func (f *s3VersionFlattener) process(resp *filer_pb.SubscribeMetadataResponse) (
 		return false, nil
 	}
 	targetDir := filer_pb.MetadataEventTargetDirectory(resp)
+	// TsNs is the time of the delivery
+	tsNs := cmp.Or(resp.MutationTsNs, resp.TsNs)
 
 	entry := message.NewEntry
 	if entry == nil {
@@ -163,7 +166,7 @@ func (f *s3VersionFlattener) process(resp *filer_pb.SubscribeMetadataResponse) (
 		versionsDir = targetDir
 	}
 	if versionsDir != "" {
-		if kept, err := f.keepsVersions(versionsDir, resp.TsNs); !kept {
+		if kept, err := f.keepsVersions(versionsDir, tsNs); !kept {
 			return err != nil, err
 		}
 		// A version file changed; while the pointer names another version the
@@ -196,7 +199,6 @@ func (f *s3VersionFlattener) process(resp *filer_pb.SubscribeMetadataResponse) (
 	}
 	// A folder that names no version can be an object of a bucket made in the same
 	// second, so its time does not count.
-	tsNs := resp.TsNs
 	if !namesVersion(message.OldEntry) && !namesVersion(message.NewEntry) {
 		tsNs = math.MaxInt64
 	}
