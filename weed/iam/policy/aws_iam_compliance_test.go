@@ -107,7 +107,7 @@ func TestAWSIAMMatch(t *testing.T) {
 			pattern:  "users/${aws:username}/data",
 			value:    "users/${aws:username}/data",
 			evalCtx:  nil,
-			expected: true, // Should match literally when no context
+			expected: false, // as in AWS, a variable without a value matches nothing
 		},
 	}
 

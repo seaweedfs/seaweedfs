@@ -3,6 +3,7 @@ package kms
 import (
 	"context"
 	"fmt"
+	"strings"
 )
 
 // KMSProvider defines the interface for Key Management Service implementations
@@ -125,6 +126,15 @@ const (
 	ErrCodeKMSInternalFailure = "KMSInternalException"
 	ErrCodeInvalidCiphertext  = "InvalidCiphertextException"
 )
+
+// CheckKeyName is for providers that put the key's name into a URL path. It
+// refuses a name that is not one segment of the path.
+func CheckKeyName(name string) error {
+	if name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return &KMSError{Code: ErrCodeNotFoundException, Message: "not the name of a key", KeyID: name}
+	}
+	return nil
+}
 
 // EncryptionContextKey constants for building encryption context
 const (

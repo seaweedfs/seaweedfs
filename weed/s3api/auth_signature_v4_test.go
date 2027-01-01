@@ -64,6 +64,9 @@ func TestExtractV4AuthInfoFromHeader_S3Tables(t *testing.T) {
 			if errCode != s3err.ErrNone {
 				t.Fatalf("extractV4AuthInfoFromHeader failed: %v", errCode)
 			}
+			if errCode = hashUndeclaredPayload(req, authInfo); errCode != s3err.ErrNone {
+				t.Fatalf("hashUndeclaredPayload failed: %v", errCode)
+			}
 
 			if tt.expectAutoHash {
 				expectedHash := sha256.Sum256([]byte(tt.body))

@@ -432,11 +432,11 @@ func getStringToSignV2(method string, encodedResource, encodedQuery string, head
 
 	if expires != "" {
 		stringToSign += expires + "\n"
+	} else if headers.Get("x-amz-date") != "" {
+		// Signed among the x-amz-* headers. Date is not signed then.
+		stringToSign += "\n"
 	} else {
 		stringToSign += headers.Get("Date") + "\n"
-		if v := headers.Get("x-amz-date"); v != "" {
-			stringToSign = strings.Replace(stringToSign, headers.Get("Date")+"\n", "\n", -1)
-		}
 	}
 	stringToSign += canonicalHeaders
 	stringToSign += canonicalizedResourceV2(encodedResource, encodedQuery)

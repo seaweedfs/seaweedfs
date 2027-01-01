@@ -112,6 +112,17 @@ func (k *kafkaDestination) produce(producer sarama.SyncProducer, messages []*sar
 		k.mu.Unlock()
 	}
 	if err := producer.SendMessages(messages); err != nil {
+		var failed sarama.ProducerErrors
+		errors.As(err, &failed)
+		for _, f := range failed {
+			var overClientLimit sarama.ConfigurationError // what sarama returns for a message over MaxMessageBytes
+			switch {
+			case errors.As(f.Err, &overClientLimit), errors.Is(f.Err, sarama.ErrMessageSizeTooLarge), errors.Is(f.Err, sarama.ErrMessageSetSizeTooLarge):
+				return oversized(fmt.Errorf("produce to kafka topic %s: %w", k.topic, f.Err))
+			case errors.Is(f.Err, sarama.ErrInvalidRecord):
+				return refused(fmt.Errorf("produce to kafka topic %s: %w", k.topic, f.Err))
+			}
+		}
 		return fmt.Errorf("produce to kafka topic %s: %w", k.topic, err)
 	}
 	return nil

@@ -1539,7 +1539,7 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return
 	}
-	if errCode := checkPartCustomerKey(r, uploadEntry); errCode != s3err.ErrNone {
+	if errCode := checkPartEncryption(r, uploadEntry); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}

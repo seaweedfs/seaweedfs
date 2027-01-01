@@ -205,14 +205,8 @@ func (engine *PolicyEngine) matchesDynamicPatterns(patterns []string, value stri
 // hasUnresolvedVariable reports whether a pattern names a variable the request
 // does not supply.
 func hasUnresolvedVariable(patterns []string, args *PolicyEvaluationArgs) bool {
-	for _, pattern := range patterns {
-		for _, variable := range PolicyVariableRegex.FindAllString(pattern, -1) {
-			if SubstituteVariables(variable, args.Conditions, args.Claims) == variable {
-				return true
-			}
-		}
-	}
-	return false
+	expand := policyVariableLookup(args.Conditions, args.Claims)
+	return slices.ContainsFunc(patterns, func(pattern string) bool { return HasMissingVariable(pattern, expand) })
 }
 
 // evaluateStatement evaluates a single policy statement
@@ -244,6 +238,13 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 			return engine.matchesPatterns(stmt.ResourcePatterns, resource) ||
 				engine.matchesDynamicPatterns(stmt.DynamicResourcePatterns, resource, args)
 		})
+		if !matchedResource && stmt.Statement.Effect == PolicyEffectDeny {
+			matchedResource = slices.ContainsFunc(stmt.MisspeltResources, func(misspelt string) bool {
+				return NamesResource(misspelt, args.Resource, func(pattern, name string) bool {
+					return engine.matchesDynamicPatterns([]string{pattern}, name, args)
+				})
+			})
+		}
 		if !matchedResource {
 			return false
 		}
@@ -255,7 +256,7 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 				engine.matchesDynamicPatterns(stmt.DynamicNotResourcePatterns, resource, args)
 		})
 		if !matchedNotResource && stmt.Statement.Effect == PolicyEffectAllow {
-			matchedNotResource = hasUnresolvedVariable(stmt.DynamicNotResourcePatterns, args)
+			matchedNotResource = stmt.MisspeltNotResource || hasUnresolvedVariable(stmt.DynamicNotResourcePatterns, args)
 		}
 
 		if matchedNotResource {
@@ -281,7 +282,8 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 			return engine.matchesPatterns(stmt.NotPrincipalPatterns, principal) ||
 				engine.matchesDynamicPatterns(stmt.DynamicNotPrincipalPatterns, principal, args)
 		}
-		if args.exceptedIn(stmt.Statement.Effect, matches) {
+		if args.exceptedIn(stmt.Statement.Effect, matches) ||
+			stmt.Statement.Effect == PolicyEffectAllow && hasUnresolvedVariable(stmt.DynamicNotPrincipalPatterns, args) {
 			return false
 		}
 	}
@@ -350,9 +352,8 @@ func SubstituteVariables(pattern string, context map[string][]string, claims map
 // policyVariableLookup returns the function that gives the value of one ${variable}.
 func policyVariableLookup(context map[string][]string, claims map[string]interface{}) func(string) string {
 	return func(match string) string {
-		// match is like "${aws:username}"
-		// extract variable name "aws:username"
-		variable := match[2 : len(match)-1]
+		// match is like "${aws:username}", or "${aws:username, 'nobody'}"
+		variable, fallback := CutVariableDefault(match)
 		if IsEscapedCharacter(variable) {
 			return variable
 		}
@@ -388,8 +389,8 @@ func policyVariableLookup(context map[string][]string, claims map[string]interfa
 			}
 		}
 
-		// Variable not found, leave as-is to avoid unexpected matching
-		return match
+		// Variable not found, leave as-is, which the callers take as no value
+		return fallback
 	}
 }
 

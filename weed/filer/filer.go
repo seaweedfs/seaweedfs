@@ -41,6 +41,9 @@ const (
 	LogFlushInterval = time.Minute
 	PaginationSize   = 1024
 	FilerStoreId     = "filer.store.id"
+	// maxPathForNewParents is the longest path whose missing parents are created
+	// along with it. Each of them holds its own path until the one above is there.
+	maxPathForNewParents = 4096
 )
 
 var (
@@ -76,6 +79,9 @@ type Filer struct {
 	// calls DeleteFileIds once no filer can list them any more. False leaves
 	// them to the caller.
 	HoldDeletions func(bucket string, fsync bool, fileIds []string) bool
+	// EndMountsUnder takes the mounts on and below a bucket out of the mount table,
+	// and returns where the bucket itself was mounted.
+	EndMountsUnder func(ctx context.Context, bucket util.FullPath) (*remote_pb.RemoteStorageLocation, error)
 	// PeerContext supplies fresh per-call authentication for filer-owned RPCs.
 	// Set it before bootstrap or peer aggregation starts.
 	PeerContext func(context.Context) context.Context
@@ -829,6 +835,11 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	}()
 
 	if oldEntry == nil {
+		if !skipCreateParentDir {
+			if err := f.checkPathForNewParents(ctx, entry.FullPath); err != nil {
+				return err
+			}
+		}
 		if ctx.Value(storeTransactionKey{}) == nil {
 			if err := f.NoteNewBucket(ctx, entry); err != nil {
 				return err
@@ -956,6 +967,9 @@ func (f *Filer) ReplaceFileForRename(ctx context.Context, entry *Entry, maxFilen
 	if entry.FullPath.HasDotSegment() {
 		return nil, fmt.Errorf("invalid path %s", entry.FullPath)
 	}
+	if err := f.checkPathForNewParents(ctx, entry.FullPath); err != nil {
+		return nil, err
+	}
 	current, currentFromStore, findErr := f.findEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), entry.FullPath)
 	if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 		return nil, fmt.Errorf("find entry %s: %w", entry.FullPath, findErr)
@@ -1008,6 +1022,20 @@ func (f *Filer) lockDirectoryCreate(ctx context.Context, p util.FullPath) (unloc
 	return sync.OnceFunc(func() { f.directoryCreateLock.ReleaseLock(p, lock) })
 }
 
+// checkPathForNewParents refuses an entry, before it is stored, whose missing
+// parents ensureParentDirectoryEntry would not create.
+func (f *Filer) checkPathForNewParents(ctx context.Context, p util.FullPath) error {
+	if len(p) <= maxPathForNewParents {
+		return nil
+	}
+	dir, _ := p.DirAndName()
+	_, err := f.FindEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), util.FullPath(dir))
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return filer_pb.ErrEntryNameTooLong
+	}
+	return err
+}
+
 // EnsureParentDirectories creates the directories missing above entry.
 func (f *Filer) EnsureParentDirectories(ctx context.Context, entry *Entry, isFromOtherCluster bool) error {
 	ctx = f.syncWriteContext(ctx, entry.FullPath)
@@ -1047,6 +1075,9 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 
 	// no such existing directory
 	if dirEntry == nil {
+		if len(entry.FullPath) > maxPathForNewParents {
+			return filer_pb.ErrEntryNameTooLong
+		}
 
 		// fmt.Printf("dirParts: %v %v %v\n", dirParts[0], dirParts[1], dirParts[2])
 		// dirParts[0] == "" and dirParts[1] == "buckets"

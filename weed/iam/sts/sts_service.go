@@ -953,6 +953,10 @@ type AssumeRoleForPrincipalRequest struct {
 	// RoleArn is the ARN of the role to assume.
 	RoleArn string
 
+	// RoleId is the ID of that role, which the session is bound to. The IAM
+	// manager fills it in.
+	RoleId string
+
 	// Principal identifies the already-authenticated caller.
 	Principal string
 
@@ -1040,9 +1044,7 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 		return nil, fmt.Errorf("role assumption denied: %w", err)
 	}
 
-	// Iceberg credential vending resolves no role definition, so its sessions
-	// carry no role ID and stay bound by name.
-	return s.issueSession(request.RoleArn, "", request.RoleSessionName, sessionPolicy,
+	return s.issueSession(request.RoleArn, request.RoleId, request.RoleSessionName, sessionPolicy,
 		request.DurationSeconds, request.NotAfter, request.ProviderName, request.Principal,
 		func(c *STSSessionClaims) {
 			c.WithSourceAccessKeyId(request.SourceAccessKeyId)
@@ -1078,6 +1080,23 @@ func (s *STSService) ValidateSessionToken(ctx context.Context, sessionToken stri
 		session.HasNameOfLocalUser = s.IsLocalUser(session.ExternalUserId)
 	}
 	return session, nil
+}
+
+// IsIssuer tells whether a token names this service as its issuer. That is no proof: the
+// token is not verified.
+func (s *STSService) IsIssuer(token string) bool {
+	if s == nil || s.Config == nil {
+		return false
+	}
+	if s.tokenGenerator != nil && s.tokenGenerator.verified.Contains(token) {
+		return true
+	}
+	parsed, _, err := new(jwt.Parser).ParseUnverified(token, jwt.MapClaims{})
+	if err != nil {
+		return false
+	}
+	issuer, err := parsed.Claims.GetIssuer()
+	return err == nil && issuer != "" && issuer == s.Config.Issuer
 }
 
 // SessionOwners returns the ARNs of the role or the user that a session was issued for.

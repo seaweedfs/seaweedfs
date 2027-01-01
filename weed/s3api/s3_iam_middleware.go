@@ -155,7 +155,6 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 		claims := identity.Claims
 
 		// Set critical claims explicitly, overwriting any from the token to ensure correctness.
-		claims["role"] = identity.RoleArn
 		owners, err := s3iam.iamManager.SessionOwners(ctx, nil, identity.RoleArn)
 		if err != nil {
 			glog.Errorf("OIDC bearer token: %v", err)
