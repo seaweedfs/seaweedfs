@@ -85,6 +85,12 @@ func (fp FullPath) HasDotSegment() bool {
 	return false
 }
 
+// IsClean reports whether fp is the one spelling of its path: absolute, without
+// an empty, "." or ".." segment and without a slash at the end.
+func (fp FullPath) IsClean() bool {
+	return strings.HasPrefix(string(fp), "/") && path.Clean(string(fp)) == string(fp)
+}
+
 func (fp FullPath) Child(name string) FullPath {
 	dir := string(fp)
 	noPrefix := name
