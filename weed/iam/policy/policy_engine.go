@@ -1413,10 +1413,15 @@ func (e *PolicyEngine) EvaluateStringCondition(block map[string]interface{}, eva
 	})
 }
 
-// isRoundedIn reports whether a policy has the value as a number that lost digits: one without
-// quotes is a float64, and is stored as one.
-func isRoundedIn(value string, expectedValues interface{}) bool {
+// isRoundedIn reports whether a policy has the value of a claim as a number that lost digits: one
+// without quotes is a float64, and is stored as one. Other values are text and not numbers.
+func isRoundedIn(key, value string, expectedValues interface{}) bool {
 	const exactBelow = 1 << 53
+	key = strings.ToLower(key)
+	if strings.HasPrefix(key, "s3:") || strings.HasPrefix(key, "aws:") && !strings.HasPrefix(key, "aws:principaltag/") ||
+		strings.Trim(value, "0123456789+-.eE") != "" {
+		return false
+	}
 	return slices.ContainsFunc(conditionItems(expectedValues), func(expected interface{}) bool {
 		number, ok := expected.(float64)
 		if !ok || math.Abs(number) < exactBelow {
@@ -1433,7 +1438,7 @@ func evaluateStrings(block map[string]interface{}, evalCtx *EvaluationContext, s
 		expected := conditionStrings(expectedValues)
 		if !valuesSatisfy(conditionStrings(contextValue), forAllValues, func(value string) bool {
 			return shouldMatch == (slices.ContainsFunc(expected, func(pattern string) bool { return matches(pattern, value) }) ||
-				isRoundedIn(value, expectedValues))
+				isRoundedIn(key, value, expectedValues))
 		}) {
 			return false
 		}
