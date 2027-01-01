@@ -2,11 +2,13 @@ package iamapi
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -287,4 +289,45 @@ func TestLegacyPoliciesAreReadOnceWithFilerEtc(t *testing.T) {
 		credentialManager: &credential.CredentialManager{Store: store},
 	}
 	require.NoError(t, configure.GetPolicies(&Policies{}))
+}
+
+// A policy is created only if there is none of the name, also if another server creates it
+// after this one has read the policies.
+func TestCreatePolicyKeepsTheOneThatIsStored(t *testing.T) {
+	ctx := context.Background()
+	store := &sharedStore{MemoryStore: &memory.MemoryStore{}}
+	require.NoError(t, store.Initialize(nil, ""))
+	configure, fake := newConfigureWithBundle(t, store)
+	bundle, err := json.Marshal(Policies{Policies: map[string]policy_engine.PolicyDocument{"bundled": samplePolicyDocument("arn:aws:s3:::first")}})
+	require.NoError(t, err)
+	fake.bundle = bundle
+	iama := &IamApiServer{s3ApiConfig: configure}
+	create := func(name, resource string) *IamError {
+		_, iamErr := iama.CreatePolicy(nil, url.Values{"PolicyName": {name}, "PolicyDocument": {
+			`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["` + resource + `"]}]}`}})
+		return iamErr
+	}
+	resourceOf := func(name string) []string {
+		document, err := store.GetPolicy(ctx, name)
+		require.NoError(t, err)
+		require.NotNil(t, document, name)
+		return document.Statement[0].Resource.Strings()
+	}
+
+	// The other server has moved the policies of the bundle into the store, too.
+	store.changePolicies = func() {
+		assert.NoError(t, store.PutPolicy(ctx, "bundled", samplePolicyDocument("arn:aws:s3:::changed")))
+	}
+	require.Nil(t, create("own", "arn:aws:s3:::first"))
+	assert.Equal(t, []string{"arn:aws:s3:::changed"}, resourceOf("bundled"))
+
+	store.changePolicies = func() {
+		assert.NoError(t, store.PutPolicy(ctx, "other", samplePolicyDocument("arn:aws:s3:::first")))
+	}
+	for _, name := range []string{"other", "own"} {
+		iamErr := create(name, "arn:aws:s3:::second")
+		require.NotNil(t, iamErr, name)
+		assert.Equal(t, iam.ErrCodeEntityAlreadyExistsException, iamErr.Code)
+		assert.Equal(t, []string{"arn:aws:s3:::first"}, resourceOf(name))
+	}
 }

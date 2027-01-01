@@ -235,7 +235,22 @@ func (store *FilerEtcStore) savePolicy(ctx context.Context, name string, documen
 
 // CreatePolicy creates a new IAM policy in the filer
 func (store *FilerEtcStore) CreatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
-	return store.savePolicy(ctx, name, document)
+	if err := validatePolicyName(name); err != nil {
+		return err
+	}
+	legacy, _, err := store.loadLegacyPoliciesCollection(ctx)
+	if err != nil {
+		return err
+	}
+	if _, found := legacy.Policies[name]; found {
+		return credential.ErrPolicyAlreadyExists
+	}
+	return store.updateInsideFiler(ctx, filer.IamConfigDirectory+"/"+IamPoliciesDirectory, name+".json", func(content []byte) ([]byte, error) {
+		if len(content) > 0 {
+			return nil, credential.ErrPolicyAlreadyExists
+		}
+		return json.Marshal(document)
+	})
 }
 
 // UpdatePolicy updates an existing IAM policy in the filer

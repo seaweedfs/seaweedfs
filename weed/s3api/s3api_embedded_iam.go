@@ -1052,7 +1052,7 @@ func (e *EmbeddedIamApi) CreatePolicy(ctx context.Context, values url.Values) (*
 		return resp, &iamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("policy %s already exists", policyName)}
 	}
 	if err := e.credentialManager.CreatePolicy(ctx, policyName, policyDocument); err != nil {
-		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		return resp, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
 	}
 
 	policyId := iamHash(&policyName)

@@ -503,7 +503,14 @@ func (s *IamGrpcServer) PutPolicy(ctx context.Context, req *iam_pb.PutPolicyRequ
 		return nil, status.Errorf(codes.InvalidArgument, "policy %s: %v", req.Name, err)
 	}
 
-	err = s.credentialManager.PutPolicy(ctx, req.Name, policy.PolicyDocument)
+	put := s.credentialManager.PutPolicy
+	if req.CreateOnly {
+		put = s.credentialManager.CreatePolicy
+	}
+	err = put(ctx, req.Name, policy.PolicyDocument)
+	if errors.Is(err, credential.ErrPolicyAlreadyExists) {
+		return nil, status.Errorf(codes.AlreadyExists, "policy %s already exists", req.Name)
+	}
 	if err != nil {
 		glog.Errorf("Failed to put policy %s: %v", req.Name, err)
 		return nil, err

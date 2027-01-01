@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 )
 
@@ -63,6 +64,9 @@ func (store *MemoryStore) CreatePolicy(ctx context.Context, name string, documen
 		return fmt.Errorf("store not initialized")
 	}
 
+	if _, found := store.policies[name]; found {
+		return credential.ErrPolicyAlreadyExists
+	}
 	store.policies[name] = document
 	return nil
 }

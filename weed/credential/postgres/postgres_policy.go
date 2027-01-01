@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 )
 
@@ -67,6 +68,15 @@ func (store *PostgresStore) ListPolicyNames(ctx context.Context) ([]string, erro
 
 // CreatePolicy creates a new IAM policy in PostgreSQL
 func (store *PostgresStore) CreatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
+	return store.insertPolicy(ctx, name, document, "DO NOTHING")
+}
+
+// PutPolicy creates or updates an IAM policy in PostgreSQL
+func (store *PostgresStore) PutPolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
+	return store.insertPolicy(ctx, name, document, "DO UPDATE SET document = $2, updated_at = CURRENT_TIMESTAMP")
+}
+
+func (store *PostgresStore) insertPolicy(ctx context.Context, name string, document policy_engine.PolicyDocument, onConflict string) error {
 	if !store.configured {
 		return fmt.Errorf("store not configured")
 	}
@@ -76,19 +86,22 @@ func (store *PostgresStore) CreatePolicy(ctx context.Context, name string, docum
 		return fmt.Errorf("failed to marshal policy document: %w", err)
 	}
 
-	_, err = store.db.ExecContext(ctx,
-		"INSERT INTO policies (name, document) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET document = $2, updated_at = CURRENT_TIMESTAMP",
+	result, err := store.db.ExecContext(ctx,
+		"INSERT INTO policies (name, document) VALUES ($1, $2) ON CONFLICT (name) "+onConflict,
 		name, jsonbParam(documentJSON))
 	if err != nil {
 		return fmt.Errorf("failed to insert policy: %w", err)
 	}
 
-	return nil
-}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to get rows affected: %w", err)
+	}
+	if rowsAffected == 0 {
+		return credential.ErrPolicyAlreadyExists
+	}
 
-// PutPolicy creates or updates an IAM policy in PostgreSQL
-func (store *PostgresStore) PutPolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
-	return store.CreatePolicy(ctx, name, document)
+	return nil
 }
 
 // UpdatePolicy updates an existing IAM policy in PostgreSQL

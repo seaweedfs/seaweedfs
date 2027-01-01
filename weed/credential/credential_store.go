@@ -17,6 +17,7 @@ var (
 	ErrAccessKeyNotFound      = errors.New("access key not found")
 	ErrServiceAccountNotFound = errors.New("service account not found")
 	ErrPolicyNotFound         = errors.New("policy not found")
+	ErrPolicyAlreadyExists    = errors.New("policy already exists")
 	ErrPolicyAlreadyAttached  = errors.New("policy already attached")
 	ErrPolicyNotAttached      = errors.New("policy not attached to user")
 	ErrGroupNotFound          = errors.New("group not found")
@@ -146,6 +147,7 @@ type UserCredentials struct {
 // PolicyManager interface for managing IAM policies
 type PolicyManager interface {
 	GetPolicies(ctx context.Context) (map[string]policy_engine.PolicyDocument, error)
+	// CreatePolicy answers ErrPolicyAlreadyExists, and changes nothing, if there is one of the name.
 	CreatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error
 	UpdatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error
 	DeletePolicy(ctx context.Context, name string) error
