@@ -490,6 +490,9 @@ func (s *Server) handleDeleteVectorBucket(w http.ResponseWriter, r *http.Request
 		catalogErr(w, err)
 		return
 	}
+	if gateway, ok := s.authenticator.(s3tables.BucketActionPruner); ok {
+		gateway.PruneBucketActions(arns.bucket)
+	}
 	writeJSON(w, http.StatusOK, &DeleteVectorBucketResponse{})
 }
 

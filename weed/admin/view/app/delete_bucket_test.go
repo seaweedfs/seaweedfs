@@ -18,25 +18,34 @@ func TestDeleteBucketOffersToRemovePermissions(t *testing.T) {
 	if err != nil {
 		t.Skip("node is not installed")
 	}
-	script, err := os.ReadFile("../../static/js/admin.js")
-	if err != nil {
-		t.Fatal(err)
+	var script []byte
+	for _, name := range []string{"admin.js", "s3tables.js"} {
+		content, err := os.ReadFile("../../static/js/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		script = append(append(script, content...), '\n')
 	}
 	stored := credential.BucketUser{Username: "<u>alice</u>", Actions: []string{"Read:b"}}
 	inFile := credential.BucketUser{Username: "file", Actions: []string{"Read:b"}, IsStatic: true}
+	deletedTable := "DELETE /api/s3tables/buckets?bucket=arn%3Ab"
 	deleted, removed := "DELETE /api/s3/buckets/b", "DELETE /api/s3/buckets/b/permissions"
 	for name, tc := range map[string]struct {
-		users    []credential.BucketUser
-		confirm  bool
-		requests []string
+		users       []credential.BucketUser
+		confirm     bool
+		tableBucket bool
+		requests    []string
 	}{
 		"no user":         {confirm: true, requests: []string{deleted}},
 		"yes":             {users: []credential.BucketUser{stored, inFile}, confirm: true, requests: []string{deleted, removed}},
 		"no":              {users: []credential.BucketUser{stored}, requests: []string{deleted}},
+		"table, no user":  {tableBucket: true, requests: []string{deletedTable}},
+		"table, yes":      {users: []credential.BucketUser{stored}, confirm: true, tableBucket: true, requests: []string{deletedTable, removed}},
+		"table, no":       {users: []credential.BucketUser{stored}, tableBucket: true, requests: []string{deletedTable}},
 		"users of a file": {users: []credential.BucketUser{inFile}, confirm: true, requests: []string{deleted}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			input, err := json.Marshal(map[string]any{"script": string(script), "users": tc.users, "confirm": tc.confirm})
+			input, err := json.Marshal(map[string]any{"script": string(script), "users": tc.users, "confirm": tc.confirm, "tableBucket": tc.tableBucket})
 			if err != nil {
 				t.Fatal(err)
 			}
