@@ -291,6 +291,45 @@ func TestFilerInlineAppendMultipartPostStaysInline(t *testing.T) {
 	}
 }
 
+// A browser sends the fields of a form in their order, which may put some ahead
+// of the file. The content of a form without a file is its first field.
+func TestFilerMultipartPostStoresTheFileAfterAField(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct{ name, target, path, file, want string }{
+		{"field and file to a file path", "/a.txt", "/a.txt", "content", "content"},
+		{"field and file to a folder", "/", "/upload.txt", "content", "content"},
+		{"fields only", "/a.txt", "/a.txt", "", "public"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRenameTestFiler(t, newRenameTestStore())
+			fs := &FilerServer{filer: f, option: &FilerOption{SaveToFilerLimit: 1024, MaxMB: 1}}
+			var body bytes.Buffer
+			form := multipart.NewWriter(&body)
+			form.WriteField("visibility", "public")
+			form.WriteField("album", "2026")
+			if tc.file != "" {
+				part, _ := form.CreateFormFile("file", "upload.txt")
+				io.WriteString(part, tc.file)
+			}
+			form.Close()
+			r := httptest.NewRequest(http.MethodPost, tc.target, &body)
+			r.Header.Set("Content-Type", form.FormDataContentType())
+			recorder := httptest.NewRecorder()
+			fs.autoChunk(ctx, recorder, r, r.ContentLength, &operation.StorageOption{})
+			if recorder.Code != http.StatusCreated {
+				t.Fatalf("POST status = %d, body %s", recorder.Code, recorder.Body.String())
+			}
+			saved, err := f.FindEntry(ctx, util.FullPath(tc.path))
+			if err != nil {
+				t.Fatalf("find saved entry: %v", err)
+			}
+			if string(saved.Content) != tc.want {
+				t.Errorf("stored %q, want %q", saved.Content, tc.want)
+			}
+		})
+	}
+}
+
 func TestFilerSaveInsideMultipartPostRecordsSize(t *testing.T) {
 	ctx := context.Background()
 	content := []byte(`{"identities":[]}`)
