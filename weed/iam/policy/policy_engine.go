@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
@@ -74,6 +75,8 @@ type PolicyEngine struct {
 	config      *PolicyEngineConfig
 	initialized bool
 	store       PolicyStore
+	// runtimePolicies are the policies this server holds itself, by name
+	runtimePolicies atomic.Pointer[map[string]*PolicyDocument]
 }
 
 // PolicyEngineConfig holds policy engine configuration
@@ -484,8 +487,26 @@ func (e *PolicyEngine) AddPolicy(filerAddress string, name string, policy *Polic
 	return e.store.StorePolicy(context.Background(), filerAddress, name, policy)
 }
 
-// GetPolicy returns a stored policy document, or an error when it does not
-// exist in the configured store.
+// SetRuntimePolicies installs the policies this server holds itself. They go ahead of
+// the store, which does not get them and whose cache is emptied.
+func (e *PolicyEngine) SetRuntimePolicies(policies map[string]*PolicyDocument) {
+	e.runtimePolicies.Store(&policies)
+	if cached, ok := e.store.(interface{ ClearCache() }); ok {
+		cached.ClearCache()
+	}
+}
+
+func (e *PolicyEngine) lookupPolicy(ctx context.Context, filerAddress string, name string) (*PolicyDocument, error) {
+	if runtime := e.runtimePolicies.Load(); runtime != nil {
+		if document, found := (*runtime)[name]; found {
+			return copyPolicyDocument(document), nil
+		}
+	}
+	return e.store.GetPolicy(ctx, filerAddress, name)
+}
+
+// GetPolicy returns the policy document this server holds itself or the one of the
+// configured store, or an error when neither exists.
 func (e *PolicyEngine) GetPolicy(ctx context.Context, filerAddress string, name string) (*PolicyDocument, error) {
 	if !e.initialized {
 		return nil, fmt.Errorf("policy engine not initialized")
@@ -495,7 +516,7 @@ func (e *PolicyEngine) GetPolicy(ctx context.Context, filerAddress string, name 
 		return nil, fmt.Errorf("policy name cannot be empty")
 	}
 
-	return e.store.GetPolicy(ctx, filerAddress, name)
+	return e.lookupPolicy(ctx, filerAddress, name)
 }
 
 // DeletePolicy removes a policy from the configured store.
@@ -568,7 +589,7 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 
 	// Evaluate each policy
 	for _, policyName := range policyNames {
-		policy, err := e.store.GetPolicy(ctx, filerAddress, policyName)
+		policy, err := e.lookupPolicy(ctx, filerAddress, policyName)
 		if err != nil {
 			continue // Skip policies that can't be loaded
 		}

@@ -66,6 +66,8 @@ type IAMManager struct {
 	initialized          bool
 	runtimePolicyMu      sync.Mutex
 	runtimePolicyNames   map[string]struct{}
+	// configPolicyNames are the policies CreatePolicy stored (see SyncRuntimePolicies)
+	configPolicyNames map[string]struct{}
 }
 
 // SetOIDCProviderAuditSink configures the lifecycle event sink. When nil
@@ -649,19 +651,21 @@ func (m *IAMManager) SetUserStore(store UserStore) {
 	m.userStore = store
 }
 
-// SyncRuntimePolicies keeps zero-config runtime policies available to the
-// in-memory policy engine used by the advanced IAM authorizer.
+// SyncRuntimePolicies makes the policies that the S3 server holds the ones that the
+// policy engine of the advanced IAM authorizer evaluates, with any policy store.
 func (m *IAMManager) SyncRuntimePolicies(ctx context.Context, policies []*iam_pb.Policy) error {
 	if !m.initialized || m.policyEngine == nil {
-		return nil
-	}
-	if m.policyEngine.StoreType() != sts.StoreTypeMemory {
 		return nil
 	}
 
 	desiredPolicies := make(map[string]*policy.PolicyDocument, len(policies))
 	for _, runtimePolicy := range policies {
 		if runtimePolicy == nil || runtimePolicy.Name == "" {
+			continue
+		}
+		// A persistent store keeps the mirrors beside the managed policies. They follow
+		// the bucket (UpdateBucketPolicy), and a loaded copy can be older.
+		if strings.HasPrefix(runtimePolicy.Name, "bucket-policy:") {
 			continue
 		}
 
@@ -685,6 +689,16 @@ func (m *IAMManager) SyncRuntimePolicies(ctx context.Context, policies []*iam_pb
 
 	m.runtimePolicyMu.Lock()
 	defer m.runtimePolicyMu.Unlock()
+
+	// A persistent store outlives this process and can be shared, so it does not get
+	// these. What the IAM config file stored is read from there.
+	if m.policyEngine.StoreType() != sts.StoreTypeMemory {
+		for policyName := range m.configPolicyNames {
+			delete(desiredPolicies, policyName)
+		}
+		m.policyEngine.SetRuntimePolicies(desiredPolicies)
+		return nil
+	}
 
 	filerAddress := m.getFilerAddress()
 	for policyName := range m.runtimePolicyNames {
@@ -1191,13 +1205,22 @@ func (m *IAMManager) RegisterIdentityProvider(provider providers.IdentityProvide
 	return m.stsService.RegisterProvider(provider)
 }
 
-// CreatePolicy creates a new policy
+// CreatePolicy creates a new policy of the IAM config file
 func (m *IAMManager) CreatePolicy(ctx context.Context, filerAddress string, name string, policyDoc *policy.PolicyDocument) error {
 	if !m.initialized {
 		return fmt.Errorf("IAM manager not initialized")
 	}
 
-	return m.policyEngine.AddPolicy(filerAddress, name, policyDoc)
+	if err := m.policyEngine.AddPolicy(filerAddress, name, policyDoc); err != nil {
+		return err
+	}
+	m.runtimePolicyMu.Lock()
+	defer m.runtimePolicyMu.Unlock()
+	if m.configPolicyNames == nil {
+		m.configPolicyNames = make(map[string]struct{})
+	}
+	m.configPolicyNames[name] = struct{}{}
+	return nil
 }
 
 // CreateRole creates a new role with trust policy and attached policies
