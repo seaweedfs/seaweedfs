@@ -32,7 +32,7 @@ func (h *heldLogV3) overwrite(to uint64) {
 }
 
 // whole: no record from the cursor at on has lost a byte.
-func (h *heldLogV3) whole(at uint64) bool { return h.written <= at+h.size }
+func (h *heldLogV3) whole(at uint64) bool { return h.written <= at || h.written-at <= h.size }
 
 // add notes the record of [first, last] at the cursor at. One that does not
 // continue the run starts a new one: a scan delivers no LSN after a gap.

@@ -313,6 +313,19 @@ func TestAScanReadsALongLogInParts(t *testing.T) {
 	}
 }
 
+// A record near the end of the cursor range is whole until the ring is written over.
+func TestTheLogHoldsARecordNearTheLastCursor(t *testing.T) {
+	const at = uint64(counterMaxV3) - 10000
+	h := heldLogV3{size: v3TestWAL, written: at + 4166}
+	if !h.whole(at) {
+		t.Fatal("an intact record near the last cursor counts as written over")
+	}
+	h.written = 2 * v3TestWAL
+	if h.whole(v3TestWAL - 1) {
+		t.Fatal("a record that lost a byte counts as whole")
+	}
+}
+
 // recordOffsetHeld is where in the file the record that starts with lsn is.
 func recordOffsetHeld(t *testing.T, h *heldLogTest, lsn uint64) int64 {
 	t.Helper()
