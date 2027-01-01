@@ -110,3 +110,49 @@ func TestUpdateCheckIsForTheTableThatWasRead(t *testing.T) {
 		}
 	})
 }
+
+// A declare may write the table it creates. One that finds a table, no matter
+// at which of its steps that table got the name, answers like a describe.
+func TestDeclareOfANameTakenMeanwhile(t *testing.T) {
+	for at := 1; ; at++ {
+		h, creator, _ := newSwapHarness(t)
+		h.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$theirs/deregister", `{}`, http.StatusOK)
+		lookups := h.swapAt("wanted", at, h.filer.Get("/buckets/lnc/ns", "theirs").Extended)
+		w := creator.do(t, http.MethodPost, "/v1/table/lnc$ns$wanted/declare", `{"vend_credentials":true}`)
+		if *lookups < at {
+			if at == 1 {
+				t.Fatal("the declare never looked the name up")
+			}
+			return
+		}
+		if w.Code == http.StatusOK {
+			got := decode[DeclareTableResponse](t, w)
+			if got.Location == "s3://lnc/ns/theirs" && got.StorageOptions["aws_access_key_id"] != "read-only" {
+				t.Errorf("name taken at lookup %d: vended %v for %s, want read-only", at, got.StorageOptions, got.Location)
+			}
+		}
+		if h.filer.Get("/buckets/lnc/ns/theirs", deregisteredMarker) == nil {
+			t.Errorf("name taken at lookup %d: the declare brought the table back", at)
+		}
+	}
+}
+
+// A record without a format, as older releases could leave, is an existing
+// table for a declare, too.
+func TestDeclareOfARecordWithoutAFormat(t *testing.T) {
+	h, creator, _ := newSwapHarness(t)
+	entry := h.filer.Get("/buckets/lnc/ns", "theirs")
+	var record map[string]any
+	if err := json.Unmarshal(entry.Extended[s3tables.ExtendedKeyMetadata], &record); err != nil {
+		t.Fatal(err)
+	}
+	delete(record, "format")
+	data, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.filer.Put("/buckets/lnc/ns", "theirs", map[string][]byte{s3tables.ExtendedKeyMetadata: data})
+	if got := creator.vendedKey(t, "/v1/table/lnc$ns$theirs/declare", ""); got != "read-only" {
+		t.Errorf("vended %q, want read-only", got)
+	}
+}

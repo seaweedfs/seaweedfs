@@ -41,8 +41,13 @@ func TestAuthorizeUpdateTableAtAnAssignedLocation(t *testing.T) {
 	ctx := context.Background()
 	fs, m := startRenameManager(t)
 	client := NewManagerClient(fs.Client)
-	require.NoError(t, m.Execute(ctx, client, "CreateTable", &CreateTableRequest{
-		TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Name: "fresh", Format: FormatIceberg}, nil, ""))
+	// the create also says whether it made the table or found it
+	for _, created := range []bool{true, false} {
+		var resp CreateTableResponse
+		require.NoError(t, m.Execute(ctx, client, "CreateTable", &CreateTableRequest{
+			TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Name: "fresh", Format: FormatIceberg}, &resp, ""))
+		require.Equal(t, created, resp.Created)
+	}
 	got, err := runGetTable(t, m, fs, "ns", "fresh")
 	require.NoError(t, err)
 	location := TableLocation(*got, renameTestBucket, []string{"ns"}, "fresh")

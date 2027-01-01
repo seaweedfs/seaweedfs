@@ -134,18 +134,16 @@ func (s *Server) handleDeclareTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, lookupErr := s.loadLanceTableInternal(r, bucket, ns, name)
-	location, err = s.createTable(r, bucket, ns, name, location)
+	location, created, err := s.createTable(r, bucket, ns, name, location)
 	if err != nil {
 		writeStorageError(w, r, err)
 		return
 	}
 	// A declare that creates the table may write it: a Lance commit is a direct
 	// S3 write that never revisits the catalog, so the create authorization is
-	// the write evidence. One that only finds the table answers like describe,
-	// including a table the caller cannot read, which CreateTable still returns.
+	// the write evidence. One that only finds the table answers like describe.
 	var writable bool
-	if isNotFound(lookupErr) {
+	if created {
 		writable = s.mayWriteNamespace(r, bucket, ns)
 	} else {
 		writable = s.mayUpdateTable(r, bucket, ns, name, location)
@@ -440,7 +438,7 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if location, err = s.createTable(r, bucket, ns, name, location); err != nil {
+		if location, _, err = s.createTable(r, bucket, ns, name, location); err != nil {
 			writeStorageError(w, r, err)
 			return
 		}
@@ -671,9 +669,10 @@ func (s *Server) loadLanceTableVia(r *http.Request, exec func(*http.Request, str
 	return &lanceTable{location: location, versionToken: resp.VersionToken}, nil
 }
 
-// createTable returns the location the catalog holds for the table. When the
-// name already exists that is its own location, not the one asked for.
-func (s *Server) createTable(r *http.Request, bucket string, ns []string, name, location string) (string, error) {
+// createTable returns the location the catalog holds for the table, and whether
+// this call created it. When the name already exists that is its own location,
+// not the one asked for.
+func (s *Server) createTable(r *http.Request, bucket string, ns []string, name, location string) (string, bool, error) {
 	req := &s3tables.CreateTableRequest{
 		TableBucketARN: bucketARN(bucket),
 		Namespace:      ns,
@@ -686,12 +685,12 @@ func (s *Server) createTable(r *http.Request, bucket string, ns []string, name, 
 	r = r.WithContext(s3tables.WithCatalogAssignedLocation(r.Context()))
 	var resp s3tables.CreateTableResponse
 	if err := s.execute(r, "CreateTable", req, &resp); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if resp.MetadataLocation == "" {
-		return tableLocation(bucket, ns, name), nil
+		return tableLocation(bucket, ns, name), resp.Created, nil
 	}
-	return resp.MetadataLocation, nil
+	return resp.MetadataLocation, resp.Created, nil
 }
 
 // repointTable moves an existing entry to another dataset location without
