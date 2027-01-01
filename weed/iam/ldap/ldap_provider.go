@@ -276,7 +276,11 @@ func (p *LDAPProvider) createConnection() (*ldap.Conn, error) {
 				InsecureSkipVerify: p.config.InsecureSkipVerify,
 				MinVersion:         tls.VersionTLS12,
 			}
-			if err = conn.StartTLS(tlsConfig); err != nil {
+			// the timeout of the requests does not cover the handshake
+			limit := time.AfterFunc(p.config.ConnectionTimeout, func() { conn.Close() })
+			err = conn.StartTLS(tlsConfig)
+			limit.Stop()
+			if err != nil {
 				conn.Close()
 				return nil, fmt.Errorf("failed to start TLS: %w", err)
 			}

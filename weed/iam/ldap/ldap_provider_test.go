@@ -189,3 +189,48 @@ func TestAuthenticateGivesUpOnASilentServer(t *testing.T) {
 		t.Error("still waits for the server")
 	}
 }
+
+func TestStartTLSGivesUpOnASilentServer(t *testing.T) {
+	startTLSDone := []byte{0x30, 0x0c, 0x02, 0x01, 0x01, 0x78, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00}
+	for name, answer := range map[string][]byte{"no answer": nil, "no handshake": startTLSDone} {
+		t.Run(name, func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer lis.Close()
+			go func() {
+				conn, err := lis.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				buf := make([]byte, 4096)
+				conn.Read(buf)
+				conn.Write(answer)
+				for err == nil {
+					_, err = conn.Read(buf)
+				}
+			}()
+
+			p := NewLDAPProvider("test")
+			require.NoError(t, p.Initialize(&LDAPConfig{
+				Server:             "ldap://" + lis.Addr().String(),
+				BaseDN:             "dc=example",
+				UseTLS:             true,
+				InsecureSkipVerify: true,
+				ConnectionTimeout:  100 * time.Millisecond,
+			}))
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := p.Authenticate(context.Background(), "alice:secret")
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				require.ErrorContains(t, err, "failed to start TLS")
+			case <-time.After(5 * time.Second):
+				t.Fatal("still waits for the server")
+			}
+		})
+	}
+}
