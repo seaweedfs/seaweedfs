@@ -208,7 +208,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 		return filer.InsertMountMapping(option, string(bucketPath), proto.Clone(remoteLocation).(*remote_pb.RemoteStorageLocation))
 
 	}
-	handleDeleteBucket := func(entry *filer_pb.Entry) error {
+	handleDeleteBucket := func(entry *filer_pb.Entry, renamed bool) error {
 		if !entry.IsDirectory {
 			return nil
 		}
@@ -224,8 +224,18 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 		}
 
 		glog.V(0).Infof("delete remote bucket %s", remoteStorageMountLocation.Bucket)
-		if err := client.DeleteBucket(remoteStorageMountLocation.Bucket); err != nil {
-			return fmt.Errorf("delete remote bucket %s: %v", remoteStorageMountLocation.Bucket, err)
+		err = client.DeleteBucket(remoteStorageMountLocation.Bucket)
+		if errors.Is(err, remote_storage.ErrBucketNotEmpty) {
+			// It would be refused again, and hold up the other buckets.
+			glog.Warningf("bucket %s is gone, remote bucket %s stays: %v", entry.Name, remoteStorageMountLocation.Bucket, err)
+			if renamed {
+				// its mount is where the files that are renamed next come from
+				return nil
+			}
+			err = nil
+		}
+		if err != nil {
+			return fmt.Errorf("delete remote bucket %s: %w", remoteStorageMountLocation.Bucket, err)
 		}
 
 		bucketPath := util.FullPath(option.bucketsDir).Child(entry.Name)
@@ -443,7 +453,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(dest), writeErr)
 				return nil
 			}
-			if errors.Is(writeErr, errSourceGone) {
+			if errors.Is(writeErr, errNotUploadable) {
 				// logged and counted by retriedWriteFile; nothing can upload it
 				return nil
 			}
@@ -472,7 +482,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				if isSystemPath(resp.Directory, message.OldEntry.Name) {
 					return nil
 				}
-				return handleDeleteBucket(message.OldEntry)
+				return handleDeleteBucket(message.OldEntry, false)
 			}
 			bucket, remoteStorageMountLocation, remoteStorage, ok := option.detectBucketInfo(resp.Directory)
 			if !ok {
@@ -496,7 +506,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					if err := handleCreateBucket(message.NewEntry, eventTimeNs(resp)); err != nil {
 						return err
 					}
-					if err := handleDeleteBucket(message.OldEntry); err != nil {
+					if err := handleDeleteBucket(message.OldEntry, true); err != nil {
 						return err
 					}
 				}
@@ -574,7 +584,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 						glog.Errorf("skipping %s: %v", remote_storage.FormatLocation(newDest), writeErr)
 						return nil
 					}
-					if errors.Is(writeErr, errSourceGone) {
+					if errors.Is(writeErr, errNotUploadable) {
 						// logged and counted by retriedWriteFile; nothing can upload it
 						return nil
 					}
@@ -657,11 +667,11 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					return client.WriteDirectory(newDest, message.NewEntry)
 				}
 				remoteEntry, writeErr := retriedWriteFile(client, filerSource, message.NewParentPath, message.NewEntry, newDest)
-				if errors.Is(writeErr, errSourceGone) {
+				if errors.Is(writeErr, errNotUploadable) {
 					// logged and counted by retriedWriteFile; nothing can
 					// upload it, and the old object stays
 					if deleteOldFile != nil {
-						glog.Errorf("source data gone: keeping %s (renamed to %s)", remote_storage.FormatLocation(oldDest), remote_storage.FormatLocation(newDest))
+						glog.Errorf("not uploaded: keeping %s (renamed to %s)", remote_storage.FormatLocation(oldDest), remote_storage.FormatLocation(newDest))
 					}
 					return nil
 				}

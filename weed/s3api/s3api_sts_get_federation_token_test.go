@@ -366,8 +366,8 @@ func TestGetFederationToken_DurationValidation(t *testing.T) {
 			errContains: "between",
 		},
 		{
-			name:        "AboveMaximum",
-			duration:    "129601",
+			name:        "AboveConfiguredMaximum",
+			duration:    "43201",
 			expectError: true,
 			errContains: "between",
 		},
@@ -383,12 +383,7 @@ func TestGetFederationToken_DurationValidation(t *testing.T) {
 			expectError: false,
 		},
 		{
-			name:        "MaximumValid_36Hours",
-			duration:    "129600",
-			expectError: false,
-		},
-		{
-			name:        "Default12Hours",
+			name:        "ConfiguredMaximum",
 			duration:    "43200",
 			expectError: false,
 		},

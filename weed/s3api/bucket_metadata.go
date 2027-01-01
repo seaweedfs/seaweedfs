@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/hashicorp/golang-lru/v2/expirable"
@@ -17,7 +18,9 @@ var loadBucketMetadataFromFiler = func(r *BucketRegistry, bucketName string) (me
 	err = r.s3a.loadBucket(bucketName, func(c *bucketCopy) {
 		if c == nil {
 			// The bucket doesn't actually exist and should no longer loaded from the filer
-			r.notFound.Add(bucketName, struct{}{})
+			if len(bucketName) <= s3_constants.MaxBucketNameLength {
+				r.notFound.Add(strings.Clone(bucketName), struct{}{})
+			}
 			return
 		}
 		metadata = buildBucketMetadata(r.s3a.iam, c.entry)

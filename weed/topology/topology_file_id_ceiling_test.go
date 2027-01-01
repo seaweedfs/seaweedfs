@@ -144,12 +144,16 @@ func TestSnowflakeFileIdsRecordNoCeiling(t *testing.T) {
 	if got := topo.FileIdCeiling(); got != 0 {
 		t.Fatalf("ceiling %d recorded for a snowflake id", got)
 	}
-	// No JWT holds for more ids than this, whichever sequencer makes them.
-	if _, err := topo.nextFileId(math.MaxUint32); err != nil {
+	// The ids of the largest batch are not in the next one. Those of a larger one would be.
+	first, err := topo.nextFileId(sequence.MaxSnowflakeCount)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if id, err := topo.nextFileId(math.MaxUint32 + 1); err == nil {
-		t.Fatalf("handed out snowflake id %d for more file ids at once than a JWT holds for", id)
+	if id := handOut(t, topo); id < first+sequence.MaxSnowflakeCount {
+		t.Fatalf("handed out id %d of the batch from %d again", id, first)
+	}
+	if first, err := topo.nextFileId(sequence.MaxSnowflakeCount + 1); err == nil {
+		t.Fatalf("handed out %d ids from %d, and then %d", sequence.MaxSnowflakeCount+1, first, handOut(t, topo))
 	}
 }
 

@@ -8,8 +8,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
@@ -30,7 +32,7 @@ const certificateIdentityConfig = `{
 }`
 
 func clientCertificate(cn string, uri string, dnsNames ...string) *x509.Certificate {
-	cert := &x509.Certificate{Subject: pkix.Name{CommonName: cn}, DNSNames: dnsNames}
+	cert := &x509.Certificate{Subject: pkix.Name{CommonName: cn}, DNSNames: dnsNames, NotAfter: time.Now().Add(time.Hour)}
 	if uri != "" {
 		u, _ := url.Parse(uri)
 		cert.URIs = []*url.URL{u}
@@ -110,4 +112,50 @@ func TestCertificateIdentityReadIsNotDeferredAsAnonymous(t *testing.T) {
 		_, deferred := s3a.deferAnonymousObjectRead(r, s3_constants.ACTION_READ, "ingest", "object")
 		assert.Equal(t, tc.deferred, deferred, tc.cert.Subject.CommonName)
 	}
+}
+
+// TLS looks at the end of a client certificate only when the connection is opened.
+func TestCertificateIdentityEndsWithTheCertificate(t *testing.T) {
+	resetMemoryStore()
+	defer resetMemoryStore()
+	iam := NewIdentityAccessManagementWithStore(&S3ApiServerOption{}, nil, "memory")
+	_, err := iam.loadS3ApiConfigurationFromBytes([]byte(certificateIdentityConfig), true)
+	require.NoError(t, err)
+
+	now := time.Now()
+	ending := func(notAfter time.Time) *x509.Certificate {
+		cert := clientCertificate("x", "spiffe://example.org/ns/ingest/sa/writer")
+		cert.NotAfter = notAfter
+		return cert
+	}
+	valid, expired := ending(now.Add(time.Hour)), ending(now.Add(-time.Minute))
+	for _, tc := range []struct {
+		name    string
+		chains  [][]*x509.Certificate
+		errCode s3err.ErrorCode
+	}{
+		{"valid", [][]*x509.Certificate{{valid, valid}}, s3err.ErrNone},
+		{"expired", [][]*x509.Certificate{{expired, valid}}, s3err.ErrAccessDenied},
+		{"expired authority", [][]*x509.Certificate{{valid, expired}}, s3err.ErrAccessDenied},
+		{"another authority is valid", [][]*x509.Certificate{{valid, expired}, {valid, valid}}, s3err.ErrNone},
+	} {
+		r := requestWithClientCertificate(tc.chains[0][0], true)
+		r.TLS.VerifiedChains = tc.chains
+		_, errCode := iam.AuthenticateRequest(r)
+		assert.Equal(t, tc.errCode, errCode, tc.name)
+		assert.False(t, iam.isAnonymousRequest(r), tc.name)
+	}
+
+	// A certificate that names no identity is not looked at.
+	nobody := clientCertificate("nobody", "")
+	nobody.NotAfter = now.Add(-time.Minute)
+	identity, errCode := iam.AuthenticateRequest(requestWithClientCertificate(nobody, true))
+	require.Equal(t, s3err.ErrNone, errCode)
+	assert.Equal(t, "anonymous", identity.Name)
+
+	// A running request is checked again as of when it came.
+	r := requestWithClientCertificate(expired, true)
+	r = r.WithContext(policy_engine.WithRequestTime(r.Context(), now.Add(-time.Hour)))
+	_, errCode = iam.AuthenticateRequest(r)
+	assert.Equal(t, s3err.ErrNone, errCode)
 }

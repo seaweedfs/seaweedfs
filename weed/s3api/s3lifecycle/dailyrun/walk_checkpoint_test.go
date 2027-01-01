@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -19,6 +20,8 @@ import (
 type scriptedDispatcher struct {
 	calls []string
 	fail  map[string]bool
+	// left is an object that cannot be removed.
+	left string
 }
 
 func (d *scriptedDispatcher) Delete(_ context.Context, a *engine.CompiledAction, e *bootstrap.Entry) error {
@@ -26,6 +29,9 @@ func (d *scriptedDispatcher) Delete(_ context.Context, a *engine.CompiledAction,
 	d.calls = append(d.calls, k)
 	if d.fail[k] {
 		return errors.New("delete failed")
+	}
+	if d.left == k {
+		return fmt.Errorf("%s: %w", k, bootstrap.ErrUnresolved)
 	}
 	return nil
 }
@@ -106,6 +112,7 @@ type checkpointHarness struct {
 	store  *savingStore
 	p      *FilerCursorPersister
 	stats  *RunStats
+	left   string
 }
 
 func newCheckpointHarness(t *testing.T) *checkpointHarness {
@@ -114,7 +121,7 @@ func newCheckpointHarness(t *testing.T) *checkpointHarness {
 }
 
 func (h *checkpointHarness) walk(ctx context.Context, view *engine.Snapshot, shards []int, fail ...string) ([]string, error) {
-	d := &scriptedDispatcher{fail: map[string]bool{}}
+	d := &scriptedDispatcher{fail: map[string]bool{}, left: h.left}
 	for _, f := range fail {
 		d.fail[f] = true
 	}
@@ -166,6 +173,36 @@ func TestWalkBuckets_ResumesAfterFailureInsideVersionGroup(t *testing.T) {
 	calls, err = h.walk(context.Background(), view, allShards())
 	require.NoError(t, err)
 	assert.Equal(t, fullWalk, calls, "after a completed walk the next one is full")
+}
+
+// The walk passes an object that cannot be removed and completes. It says so,
+// also when it was interrupted after the object.
+func TestWalkBuckets_PassesObjectsThatCannotBeRemoved(t *testing.T) {
+	h := newCheckpointHarness(t)
+	view := checkpointTestView(t, "")
+	h.stats = &RunStats{}
+	h.left = "b/k1@k1b"
+	calls, err := h.walk(context.Background(), view, allShards())
+	require.ErrorIs(t, err, bootstrap.ErrUnresolved)
+	assert.ErrorContains(t, err, h.left)
+	assert.Equal(t, fullWalk, calls)
+	s := h.stats.Summary()
+	assert.Equal(t, 2, s.BucketsWalked)
+	assert.Equal(t, 1, s.BucketsFailed)
+
+	calls, err = h.walk(context.Background(), view, allShards(), "b/obj@v1")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, bootstrap.ErrUnresolved)
+	assert.Equal(t, append(fullWalk[:7:7], "c/c1@"), calls, "the walk before was complete")
+
+	calls, err = h.walk(context.Background(), view, allShards())
+	require.ErrorIs(t, err, bootstrap.ErrUnresolved, "the object was passed before the interruption")
+	assert.NotContains(t, calls, h.left)
+
+	h.left = ""
+	calls, err = h.walk(context.Background(), view, allShards())
+	require.NoError(t, err)
+	assert.Equal(t, fullWalk, calls)
 }
 
 func TestWalkBuckets_ResumedWalkReportsTheRecordStart(t *testing.T) {

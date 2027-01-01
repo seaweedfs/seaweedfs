@@ -581,7 +581,7 @@ func conditionallyResizeImages(originalDataReaderSeeker io.ReadSeeker, ext strin
 	}
 	width, height, mode, shouldResize := shouldResizeImages(ext, r)
 	if shouldResize {
-		rs, _, _ = images.Resized(ext, originalDataReaderSeeker, width, height, mode)
+		rs, _, _ = images.Resized(r.Context(), ext, originalDataReaderSeeker, width, height, mode)
 	}
 	return rs
 }
@@ -608,7 +608,7 @@ func conditionallyCropImages(originalDataReaderSeeker io.ReadSeeker, ext string,
 	x1, y1, x2, y2, shouldCrop := shouldCropImages(ext, r)
 	if shouldCrop {
 		var err error
-		rs, err = images.Cropped(ext, rs, x1, y1, x2, y2)
+		rs, err = images.Cropped(r.Context(), ext, rs, x1, y1, x2, y2)
 		if err != nil {
 			glog.Errorf("Cropping images error: %s", err)
 		}
