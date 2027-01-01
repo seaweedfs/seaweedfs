@@ -157,7 +157,7 @@ func TestListsChildrenBetweenSubtrees(t *testing.T) {
 		dir, name := util.FullPath(p).DirAndName()
 		children[dir] = append(children[dir], name)
 	}
-	for _, dir := range []string{"/d", "/buckets/bkt", "/buckets/bkt/k"} {
+	for _, dir := range []string{"/d", "/d/", "/buckets/bkt", "/buckets/bkt/k", "/buckets/bkt/k/"} {
 		for _, name := range []string{"a", "a-b", "a0", "big", "deep", "f1", "f2", "obj.versions", "obj", "z"} {
 			add(dir + "/" + name)
 		}
@@ -196,7 +196,7 @@ func TestListsChildrenBetweenSubtrees(t *testing.T) {
 	}
 	for _, batches := range [][3]int{{1, 4, 3}, {2, 3, 1}, {8, 4096, 64}} {
 		prevMin, prevMax, prevSkip := abstract_sql.SetPathListBatchesForTest(int64(batches[0]), int64(batches[1]), batches[2])
-		for _, dir := range []string{"/d", "/d/big", "/d/deep", "/buckets/bkt", "/buckets/bkt/k", "/buckets/bkt/obj.versions", "/"} {
+		for _, dir := range []string{"/d", "/d/", "/d//", "/d/big", "/d/deep", "/buckets/bkt", "/buckets/bkt/k", "/buckets/bkt/k/", "/buckets/bkt/k//", "/buckets/bkt/obj.versions", "/"} {
 			for _, start := range []string{"", "a", "a-b", "big", "obj", "obj.versions", "zz"} {
 				for _, prefix := range []string{"", "a", "obj", "f"} {
 					for _, limit := range []int64{0, 1, 2, 5, 1000} {
