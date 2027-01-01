@@ -150,9 +150,9 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 			}
 		}
 
-		// Extract and store object lock metadata from request headers
-		// This ensures object lock settings from create_multipart_upload are preserved
-		if err := s3a.extractObjectLockMetadataFromRequest(r, entry); err != nil {
+		// Keep the object lock settings that the request names. The bucket's
+		// default is applied when the upload is completed.
+		if err := extractExplicitObjectLockMetadata(r, entry); err != nil {
 			glog.Errorf("createMultipartUpload: failed to extract object lock metadata: %v", err)
 			// Don't fail the upload - this matches AWS behavior for invalid metadata
 		}
@@ -927,6 +927,14 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 		if strings.HasSuffix(*input.Key, "/") && versioningState != s3_constants.VersioningEnabled {
 			// Only a version keeps such data under its key, see PutObjectHandler.
 			return s3err.ErrEntityTooLarge
+		}
+		// Completion creates the object, so the default in force now counts,
+		// unless the upload names a retention.
+		if upload := completionState.pentry; len(upload.Extended[s3_constants.ExtObjectLockModeKey]) == 0 && len(upload.Extended[s3_constants.ExtRetentionUntilDateKey]) == 0 {
+			if err := s3a.applyBucketDefaultRetention(*input.Bucket, upload); err != nil {
+				glog.Errorf("completeMultipartUpload: default retention for %s/%s: %v", *input.Bucket, *input.Key, err)
+				return s3err.ErrInternalError
+			}
 		}
 		// Full object key, not just entryName, so the right .versions directory is used.
 		normalizedKey := s3_constants.NormalizeObjectKey(*input.Key)

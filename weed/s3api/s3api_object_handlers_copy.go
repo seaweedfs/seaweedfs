@@ -821,6 +821,15 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	commit := func() s3err.ErrorCode {
 		// Headers that do not parse are refused by checkDestination.
 		cond, _ := buildWriteCondition(r)
+		// The default may have changed while the data was copied.
+		if !hasExplicitRetention(r) {
+			delete(dstEntry.Extended, s3_constants.ExtObjectLockModeKey)
+			delete(dstEntry.Extended, s3_constants.ExtRetentionUntilDateKey)
+			if err := s3a.applyBucketDefaultRetention(dstBucket, dstEntry); err != nil {
+				glog.Errorf("CopyObjectHandler: default retention for %s/%s: %v", dstBucket, dstObject, err)
+				return s3err.ErrInternalError
+			}
+		}
 		var finalizeErr error
 		dstVersionId, etag, logTsNs, finalizeErr = s3a.finalizeCopyDestination(owner, dstBucket, dstObject, dstVersioningState, dstEntry, cond)
 		if errors.Is(finalizeErr, errObjectPrecondition) {
