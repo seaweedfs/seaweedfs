@@ -4,20 +4,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
-	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -51,7 +56,7 @@ func (remoteCacheVolume) FetchAndWriteNeedle(context.Context, *volume_server_pb.
 
 // startRemoteCacheCluster points fs at a fake master that assigns every chunk
 // to volume.
-func startRemoteCacheCluster(t *testing.T, fs *FilerServer, volume volume_server_pb.VolumeServerServer) {
+func startRemoteCacheCluster(t *testing.T, fs *FilerServer, volume volume_server_pb.VolumeServerServer) *remoteCacheMaster {
 	t.Helper()
 	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
 	fs.grpcDialOption = dialOption
@@ -76,6 +81,7 @@ func startRemoteCacheCluster(t *testing.T, fs *FilerServer, volume volume_server
 	waitCtx, cancelWait := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelWait()
 	require.NotEmpty(t, fs.filer.MasterClient.GetMaster(waitCtx), "fake master did not become available")
+	return master
 }
 
 // With the wall clock behind the log, caching a remote object fences its
@@ -187,18 +193,19 @@ func (v *remoteCacheVolumeRanges) FetchAndWriteNeedle(ctx context.Context, req *
 	return v.remoteCacheVolume.FetchAndWriteNeedle(ctx, req)
 }
 
-// Every chunk of a cached remote object must fit in a needle, however large
-// -maxMB or the object is.
-func TestCacheRemoteObjectChunksFitInANeedle(t *testing.T) {
+// A volume server holds a chunk in memory, so the chunks stay within a limit
+// however large -maxMB or the object is.
+func TestCacheRemoteObjectChunkSizeLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		maxMB      int
 		remoteSize int64
 		chunks     int
 	}{
-		{name: "maxMB over the limit", maxMB: 2048, remoteSize: 32 * (needle.MaxNeedleDataSize + 1), chunks: 33},
-		{name: "a thousandth over the limit", maxMB: 4, remoteSize: 1000*needle.MaxNeedleDataSize + 1, chunks: 1001},
-		{name: "a thousandth at the limit", maxMB: 4, remoteSize: 1000 * needle.MaxNeedleDataSize, chunks: 1000},
+		{name: "maxMB over the limit", maxMB: 2048, remoteSize: 64 << 30, chunks: 256},
+		{name: "a thousandth over the limit", maxMB: 4, remoteSize: 1000*maxRemoteCacheChunkSize + 1, chunks: 1001},
+		{name: "a thousandth at the limit", maxMB: 4, remoteSize: 1000 * maxRemoteCacheChunkSize, chunks: 1000},
+		{name: "a thousandth within the limit", maxMB: 4, remoteSize: 100 << 30, chunks: 1000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, store, _ := newRemoteMountTestServer(t)
@@ -219,12 +226,57 @@ func TestCacheRemoteObjectChunksFitInANeedle(t *testing.T) {
 			var next int64
 			for _, chunk := range resp.GetEntry().GetChunks() {
 				require.Equal(t, next, chunk.Offset)
-				require.LessOrEqual(t, chunk.Size, uint64(needle.MaxNeedleDataSize))
+				require.LessOrEqual(t, chunk.Size, uint64(maxRemoteCacheChunkSize))
 				require.Equal(t, int64(chunk.Size), volume.sizes[chunk.Offset])
 				next += int64(chunk.Size)
 			}
 			require.Equal(t, tc.remoteSize, next)
 		})
+	}
+}
+
+// The chunk list of an entry stays within what its store holds.
+func TestCacheRemoteObjectFoldsManyChunks(t *testing.T) {
+	fs, store, _ := newRemoteMountTestServer(t)
+	master := startRemoteCacheCluster(t, fs, remoteCacheVolume{})
+	uploads := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusCreated)
+		io.WriteString(w, `{"name":"manifest","size":1}`)
+	}))
+	t.Cleanup(uploads.Close)
+	master.volume = pb.ServerAddress(strings.TrimPrefix(uploads.URL, "http://"))
+
+	obj := remoteOnlyFileEntry("/buckets/b/obj.bin")
+	obj.Remote.RemoteSize = (filer.ManifestBatch + 1) * maxRemoteCacheChunkSize
+	store.entries[string(obj.FullPath)] = obj
+
+	resp, err := fs.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
+		Directory: "/buckets/b", Name: "obj.bin", ChunkConcurrency: 64,
+	})
+	require.NoError(t, err)
+	chunks := resp.GetEntry().GetChunks()
+	require.Len(t, chunks, 2)
+	require.Equal(t, uint64(obj.Remote.RemoteSize), chunks[0].Size+chunks[1].Size)
+	require.True(t, chunks[0].IsChunkManifest || chunks[1].IsChunkManifest)
+}
+
+// No chunk is started after a failed one: a remote can report any size.
+func TestCacheRemoteObjectStopsAtAFailedChunk(t *testing.T) {
+	for _, remoteSize := range []int64{1 << 60, math.MaxInt64} {
+		fs, store, _ := newRemoteMountTestServer(t)
+		volume := &remoteCacheVolumeFailing{stored: map[uint32]struct{}{}}
+		startRemoteCacheCluster(t, fs, volume)
+
+		obj := remoteOnlyFileEntry("/buckets/b/obj.bin")
+		obj.Remote.RemoteSize = remoteSize
+		store.entries[string(obj.FullPath)] = obj
+
+		_, err := fs.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
+			Directory: "/buckets/b", Name: "obj.bin", ChunkConcurrency: 1,
+		})
+		require.ErrorContains(t, err, "no space left")
+		require.LessOrEqual(t, len(volume.sent), 2, "one can be waiting for its turn")
 	}
 }
 
