@@ -559,10 +559,11 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 }
 
 // onFolder returns the object entry as the filer stores it on a folder that other
-// keys are in: the folder keeps its mode and owner.
+// keys are in: the folder keeps its mode and owner, and is no name of a linked file.
 func onFolder(entry, folder *filer_pb.Entry) *filer_pb.Entry {
 	entry = proto.Clone(entry).(*filer_pb.Entry)
 	entry.MarkPrefixObject()
+	entry.HardLinkId, entry.HardLinkCounter = nil, 0
 	if to, from := entry.Attributes, folder.Attributes; to != nil && from != nil {
 		to.FileMode, to.Uid, to.Gid, to.UserName, to.GroupName = from.FileMode, from.Uid, from.Gid, from.UserName, from.GroupName
 		to.TtlSec = 0
