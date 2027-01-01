@@ -40,19 +40,27 @@ type endedMount struct {
 // alone. It comes before the deletion: a bucket created again under the name must
 // not find the mount, whatever happens in between.
 func (f *Filer) endBucketMounts(ctx context.Context, bucket util.FullPath) (context.Context, error) {
-	if f.EndMountsUnder == nil || f.RemoteStorage == nil {
+	// A rename deletes the old name inside its transaction, which must not wait
+	// for another write.
+	if f.EndMountsUnder == nil || f.RemoteStorage == nil || ctx.Value(storeTransactionKey{}) != nil {
 		return ctx, nil
 	}
-	mounted := false
+	var mounted []util.FullPath
 	for _, dir := range f.RemoteStorage.MountedDirectories() {
-		mounted = mounted || isMountUnder(string(dir), string(bucket))
+		if isMountUnder(string(dir), string(bucket)) {
+			mounted = append(mounted, dir)
+		}
 	}
-	if !mounted {
+	if len(mounted) == 0 {
 		return ctx, nil
 	}
 	location, err := f.EndMountsUnder(ctx, bucket)
 	if err != nil {
 		return ctx, fmt.Errorf("unmount %s: %w", bucket, err)
+	}
+	// The table without them can reach this filer later.
+	for _, dir := range mounted {
+		f.RemoteStorage.mapDirectoryToRemoteStorage(dir, nil)
 	}
 	ctx = WithKeepRemoteObject(ctx)
 	if location == nil {

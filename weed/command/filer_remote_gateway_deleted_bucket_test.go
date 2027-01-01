@@ -112,3 +112,53 @@ func TestNewBucketIsNotMountedOnTheObjectsOfAnother(t *testing.T) {
 	require.NoError(t, process(folderEvent("/buckets", "silver")))
 	require.NotNil(t, option.mountOf("/buckets/silver"))
 }
+
+func TestRemoteBucketOfAnotherMountStays(t *testing.T) {
+	gold := &remote_pb.RemoteStorageLocation{Name: tableStorage, Bucket: "shared", Path: "/", MountedAtNs: 1}
+	_, _, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/gold": gold, "/buckets/silver": {Name: tableStorage, Bucket: "shared", Path: "/folder"},
+	})
+	remote := keptBuckets{objects: map[string]int{"shared": 0}}
+	remote_storage.RemoteStorageClientMakers[tableStorage] = remote
+	require.NoError(t, process(unmountedBucketEvent(t, "gold", gold)))
+	require.Contains(t, remote.objects, "shared")
+}
+
+// retainingRemote lists nothing, but knows of what it retains.
+type retainingRemote struct{ keptBuckets }
+
+func (r retainingRemote) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, error) {
+	return r, nil
+}
+func (r retainingRemote) ListDirectory(context.Context, *remote_pb.RemoteStorageLocation, remote_storage.VisitFunc) error {
+	return nil
+}
+func (r retainingRemote) IsBucketEmpty(name string) (bool, error) { return r.objects[name] == 0, nil }
+
+func TestRemoteBucketWithRetainedObjectsStays(t *testing.T) {
+	gold := &remote_pb.RemoteStorageLocation{Name: tableStorage, Bucket: "gold", Path: "/", MountedAtNs: 1}
+	_, _, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{"/buckets/gold": gold})
+	remote := retainingRemote{keptBuckets{objects: map[string]int{"gold": 1}}}
+	remote_storage.RemoteStorageClientMakers[tableStorage] = remote
+	require.NoError(t, process(unmountedBucketEvent(t, "gold", gold)))
+	require.Contains(t, remote.objects, "gold")
+}
+
+// brokenRemote has no client.
+type brokenRemote struct{ keptBuckets }
+
+func (r brokenRemote) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, error) {
+	return nil, errors.New("no credentials")
+}
+
+// The creation is tried again as one of a new bucket.
+func TestCreationWithoutARemoteClientIsTriedAgainInFull(t *testing.T) {
+	option, _, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{})
+	remote := keptBuckets{objects: map[string]int{"gold": 3}}
+	remote_storage.RemoteStorageClientMakers[tableStorage] = brokenRemote{remote}
+	require.ErrorContains(t, process(folderEvent("/buckets", "gold")), "no credentials")
+	require.Nil(t, option.mountOf("/buckets/gold"))
+	remote_storage.RemoteStorageClientMakers[tableStorage] = remote
+	require.NoError(t, process(folderEvent("/buckets", "gold")))
+	require.Nil(t, option.mountOf("/buckets/gold"), "the remote bucket has objects")
+}

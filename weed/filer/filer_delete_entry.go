@@ -257,9 +257,7 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	// A preserved collection outlives the bucket, so its chunks are collected
 	// per entry rather than dropped wholesale with it.
 	dropsCollection := isDeleteCollection && collectionName != ""
-	// A rename deletes the old name inside its transaction, and its mount stays.
-	endsMounts := isDeleteCollection && ctx.Value(storeTransactionKey{}) == nil
-	if endsMounts && isRecursive {
+	if isDeleteCollection && isRecursive {
 		if ctx, err = f.endBucketMounts(ctx, p); err != nil {
 			return err
 		}
@@ -273,12 +271,6 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 				return err
 			}
 			return fmt.Errorf("delete directory %s: %w", p, err)
-		}
-	}
-	// A bucket that turned out not to be empty has stayed mounted.
-	if endsMounts && !isRecursive {
-		if ctx, err = f.endBucketMounts(ctx, p); err != nil {
-			return err
 		}
 	}
 
@@ -567,13 +559,25 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 					// it stays for the next delete, so nobody is told that it is gone
 					continue
 				}
-				if !keepsRemoteObject(ctx) {
+				subCtx := ctx
+				if f.IsBucket(sub) {
+					if subCtx, err = f.endBucketMounts(ctx, sub.FullPath); err != nil {
+						if !ignoreRecursiveError {
+							return err
+						}
+						if leftBelow == nil {
+							leftBelow = err
+						}
+						continue
+					}
+				}
+				if !keepsRemoteObject(subCtx) {
 					f.noteRemoteDeletion(sub.FullPath, sub.IsDirectory(), f.LogFenceTsNs())
 				}
 				if sub.IsDirectory() {
 					subIsDeletingBucket := f.IsBucket(sub)
 					noteIndexed(sub)
-					err = f.doBatchDeleteFolderMetaAndData(ctx, sub, isRecursive, ignoreRecursiveError, shouldDeleteChunks, subIsDeletingBucket, isFromOtherCluster, nil, nil)
+					err = f.doBatchDeleteFolderMetaAndData(subCtx, sub, isRecursive, ignoreRecursiveError, shouldDeleteChunks, subIsDeletingBucket, isFromOtherCluster, nil, nil)
 					if leftBelow == nil {
 						leftBelow = err
 					}
@@ -638,6 +642,13 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 
 	if leftBelow != nil {
 		return leftBelow
+	}
+
+	// A bucket that is not empty stays mounted. Nobody is told of the deletion yet.
+	if !isRecursive && f.IsBucket(entry) {
+		if ctx, err = f.endBucketMounts(ctx, entry.FullPath); err != nil {
+			return err
+		}
 	}
 
 	// a non-recursive delete proved the folder empty above and sweeps only to

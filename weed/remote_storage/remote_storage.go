@@ -184,6 +184,13 @@ type RemoteStorageKeyChecker interface {
 	StoresKey(loc *remote_pb.RemoteStorageLocation) (bool, error)
 }
 
+// RemoteStorageBucketChecker is an optional interface for remote storage clients
+// whose DeleteBucket also deletes what ListDirectory does not show, such as old
+// versions. IsBucketEmpty looks for that too; a bucket that is gone is empty.
+type RemoteStorageBucketChecker interface {
+	IsBucketEmpty(name string) (bool, error)
+}
+
 // CacheWaitTimeout is how long a read of an uncached remote-only object waits
 // for the local cache before serving another way: small files wait longer since
 // their cache completes quickly, large files fail fast for better TTFB. A mount

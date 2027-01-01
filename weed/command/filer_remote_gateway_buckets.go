@@ -143,13 +143,14 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			return err
 		}
 
+		bucketName := remoteLocation.Bucket
+		bucketPath := util.FullPath(option.bucketsDir).Child(entry.Name)
 		client, err := remote_storage.GetRemoteStorage(remoteConf)
 		if err != nil {
+			option.dropOwnMount(string(bucketPath), remoteLocation, nil)
 			return err
 		}
 
-		bucketName := remoteLocation.Bucket
-		bucketPath := util.FullPath(option.bucketsDir).Child(entry.Name)
 		glog.V(0).Infof("create bucket %s", bucketName)
 		if err := client.CreateBucket(bucketName); err != nil {
 			option.dropOwnMount(string(bucketPath), remoteLocation, nil)
@@ -225,8 +226,12 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			delete(option.mappings.Mappings, bucketPath)
 			option.addOwnMount(bucketPath, &remote_pb.RemoteStorageLocation{})
 		}
+		inUse := false
+		for _, other := range option.mappings.GetMappings() {
+			inUse = inUse || other.Name == mounted.Name && other.Bucket == mounted.Bucket
+		}
 		option.mountsLock.Unlock()
-		if !hasConf || strings.Trim(mounted.Path, "/") != "" {
+		if !hasConf || inUse || strings.Trim(mounted.Path, "/") != "" {
 			glog.V(0).Infof("%s was deleted, %s stays", bucketPath, remote_storage.FormatLocation(mounted))
 			return nil
 		}
@@ -879,6 +884,9 @@ func (option *RemoteGatewayOptions) mountNewBucket(name string, createdAtNs int6
 // isRemoteBucketEmpty reports whether there is no object in a remote bucket, or no
 // such bucket any more.
 func isRemoteBucketEmpty(client remote_storage.RemoteStorageClient, mounted *remote_pb.RemoteStorageLocation) (bool, error) {
+	if checker, ok := client.(remote_storage.RemoteStorageBucketChecker); ok {
+		return checker.IsBucketEmpty(mounted.Bucket)
+	}
 	errNotEmpty := errors.New("not empty")
 	found := false
 	err := client.ListDirectory(context.Background(), &remote_pb.RemoteStorageLocation{Name: mounted.Name, Bucket: mounted.Bucket, Path: "/"}, func(string, string, bool, *filer_pb.RemoteEntry) error {

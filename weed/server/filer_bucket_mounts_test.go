@@ -7,6 +7,7 @@ import (
 	"net"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -85,7 +86,7 @@ func TestDeletedBucketIsUnmounted(t *testing.T) {
 
 	deleted := resp.MetadataEvent.EventNotification.OldEntry
 	require.True(t, filer.IsMetadataOnlyDelete(deleted))
-	require.Equal(t, "origin", filer.EndedMount(deleted).GetBucket())
+	require.Equal(t, "origin", filer.EndedMount(deleted).GetBucket(), "told with the deletion")
 	require.Equal(t, int64(7), filer.EndedMount(deleted).GetMountedAtNs())
 }
 
@@ -98,18 +99,59 @@ func TestBucketThatIsNotEmptyStaysMounted(t *testing.T) {
 	require.Empty(t, deleteFolder(t, fs, "/buckets/b", "dir", true).Error)
 	require.Equal(t, allMounts, mounts(), "a folder in the bucket is none")
 
-	require.Empty(t, deleteFolder(t, fs, "/buckets", "b", false).Error)
+	resp := deleteFolder(t, fs, "/buckets", "b", false)
+	require.Empty(t, resp.Error)
 	require.Equal(t, []string{"/buckets/bb"}, mounts())
+	require.Equal(t, "origin", filer.EndedMount(resp.MetadataEvent.EventNotification.OldEntry).GetBucket())
 }
 
-func TestBucketStaysWhenItCannotBeUnmounted(t *testing.T) {
+func TestBucketsDeletedWithTheirFolderAreUnmounted(t *testing.T) {
 	fs, client, mounts := newBucketMountServer(t)
-	fs.filer.EndMountsUnder = func(context.Context, util.FullPath) (*remote_pb.RemoteStorageLocation, error) {
-		return nil, errors.New("no leader")
-	}
-	require.Contains(t, deleteFolder(t, fs, "/buckets", "b", true).Error, "no leader")
-	require.Equal(t, allMounts, mounts())
+	require.Empty(t, deleteFolder(t, fs, "/", "buckets", true).Error)
+	require.Equal(t, []string{"/buckets/bb"}, mounts(), "there is no such bucket")
 	require.Empty(t, client.deletedPaths())
-	_, err := fs.filer.FindEntry(context.Background(), "/buckets/b/dir/f")
-	require.NoError(t, err)
+}
+
+// The table that this filer has can be older than the one without the mount.
+func TestDeletedBucketIsUnmountedBeforeTheTableArrives(t *testing.T) {
+	fs, _, _ := newBucketMountServer(t)
+	fs.filer.EndMountsUnder = func(context.Context, util.FullPath) (*remote_pb.RemoteStorageLocation, error) {
+		return &remote_pb.RemoteStorageLocation{Name: "r1", Bucket: "origin", Path: "/"}, nil
+	}
+	require.Empty(t, deleteFolder(t, fs, "/buckets", "b", true).Error)
+	require.False(t, fs.filer.IsUnderRemoteMount("/buckets/b/dir/f"))
+	require.False(t, fs.filer.IsUnderRemoteMount("/buckets/b/sub/f"))
+	require.True(t, fs.filer.IsUnderRemoteMount("/buckets/bb/f"))
+}
+
+// Nobody is told of a deletion that the unmount stops.
+func TestBucketStaysWhenItCannotBeUnmounted(t *testing.T) {
+	for name, tc := range map[string]struct {
+		dir, name            string
+		isRecursive, isEmpty bool
+	}{
+		"with what is in it": {dir: "/buckets", name: "b", isRecursive: true},
+		"empty":              {dir: "/buckets", name: "b", isEmpty: true},
+		"with its folder":    {dir: "/", name: "buckets", isRecursive: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs, client, mounts := newBucketMountServer(t)
+			if tc.isEmpty {
+				require.Empty(t, deleteFolder(t, fs, "/buckets/b", "dir", true).Error)
+			}
+			fs.filer.EndMountsUnder = func(context.Context, util.FullPath) (*remote_pb.RemoteStorageLocation, error) {
+				return nil, errors.New("no leader")
+			}
+			deletedBefore := client.deletedPaths()
+			ctx, events := filer.WithMetadataEventSink(context.Background())
+			err := fs.filer.DeleteEntryMetaAndData(ctx, util.JoinPath(tc.dir, tc.name), tc.isRecursive, false, true, false, nil, time.Time{})
+			require.ErrorContains(t, err, "no leader")
+			require.Nil(t, events.Last())
+			require.Equal(t, allMounts, mounts())
+			require.Equal(t, deletedBefore, client.deletedPaths())
+			_, err = fs.filer.FindEntry(context.Background(), "/buckets/b")
+			require.NoError(t, err)
+			require.True(t, fs.filer.IsUnderRemoteMount("/buckets/b"))
+		})
+	}
 }
