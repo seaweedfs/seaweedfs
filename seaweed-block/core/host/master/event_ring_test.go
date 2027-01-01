@@ -125,6 +125,11 @@ func TestMasterTimeline_ATickThatFindsNothingNewRecordsNothing(t *testing.T) {
 	if n := recordedIn(10, false); n != 3 {
 		t.Fatalf("10 ticks without a ready candidate record %d events; want 3, one for each and one for the volume", n)
 	}
+	h.gateSaysNew("pvc-gone", "a volume that was deleted")
+	recordedIn(1, false)
+	if _, kept := h.gateSaid["pvc-a"]; len(h.gateSaid) != 1 || !kept {
+		t.Fatalf("the gate remembers what it said of %d volumes; want only pvc-a", len(h.gateSaid))
+	}
 }
 
 func TestMasterTimeline_RecordsAuthorityPublishedAfterMint(t *testing.T) {

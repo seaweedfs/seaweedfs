@@ -3,6 +3,7 @@ package master
 import (
 	"fmt"
 	"hash/maphash"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -132,6 +133,7 @@ func (h *Host) RunLifecycleProductTick() (LifecycleProductTickResult, error) {
 		reconciled := h.reconcilePlacements(stores, nodes)
 		reconcileFailed = reconcileWriteFailed(reconciled)
 		placements = h.readyPlacements(stores.Placements.ListPlacements())
+		h.forgetGateSaid(placements)
 		verified = h.verifyPlacements(placements, nodes)
 		result = LifecycleProductTickResult{
 			ReconciledVolumes:  len(reconciled),
@@ -1044,6 +1046,17 @@ func (h *Host) gateSaysNew(volumeID, line string) bool {
 }
 
 var gateSaidSeed = maphash.MakeSeed()
+
+// forgetGateSaid drops what the gate said of volumes that are gone.
+func (h *Host) forgetGateSaid(placements []lifecycle.PlacementIntent) {
+	placed := make(map[string]bool, len(placements))
+	for _, placement := range placements {
+		placed[placement.VolumeID] = true
+	}
+	h.gateNoteMu.Lock()
+	defer h.gateNoteMu.Unlock()
+	maps.DeleteFunc(h.gateSaid, func(volumeID string, _ uint64) bool { return !placed[volumeID] })
+}
 
 // gateAcceptance names the fields the gate read to keep the current primary
 // (candidateAcceptableForPromotionGate and the format gate's placement check).
