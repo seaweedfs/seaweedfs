@@ -33,6 +33,9 @@ const (
 	// volume's authority line has no recorded clean release (its holder has
 	// not released it).
 	ReasonHolderNotReleased = "HOLDER_NOT_RELEASED"
+	// ReasonAttachedElsewhere: a CSI attach was refused because another node
+	// has the volume. NodeMetadata in its metadata names that node.
+	ReasonAttachedElsewhere = "ATTACHED_ELSEWHERE"
 	// ReasonLifecycleStoreNotConfigured: a volume create was refused because
 	// blockmaster runs without --lifecycle-store.
 	ReasonLifecycleStoreNotConfigured = "LIFECYCLE_STORE_NOT_CONFIGURED"
@@ -101,6 +104,9 @@ const HostMetadataPrefix = "host."
 // UnconfirmedMetadataPrefix keys one host a format finalize could not
 // confirm and did not block on: "unconfirmed.<server id>" maps to why.
 const UnconfirmedMetadataPrefix = "unconfirmed."
+
+// NodeMetadata keys the CSI node that has the volume in a reason's metadata.
+const NodeMetadata = "node"
 
 // VolumeMetadataPrefix keys one volume in a reason's metadata:
 // "volume.<volume id>" maps to the host that holds it.

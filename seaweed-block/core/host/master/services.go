@@ -347,7 +347,10 @@ func (s *services) DeleteVolume(ctx context.Context, req *control.DeleteVolumeRe
 		if e := stores.Volumes.DeleteVolume(req.GetVolumeId()); e != nil {
 			return e
 		}
-		return stores.WorkspaceBindings.DeleteVolume(req.GetVolumeId())
+		if e := stores.WorkspaceBindings.DeleteVolume(req.GetVolumeId()); e != nil {
+			return e
+		}
+		return s.host.nodes.forget(req.GetVolumeId())
 	})
 	if errors.Is(err, authority.ErrWorkspaceHolderNotReleased) {
 		// Typed, so a client keys on the reason, never the message text.
