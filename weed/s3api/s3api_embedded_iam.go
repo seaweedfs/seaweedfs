@@ -604,7 +604,7 @@ func writeIamErrorResponse(w http.ResponseWriter, r *http.Request, reqID string,
 		s3err.WriteXMLResponse(w, r, http.StatusBadRequest, errorResp)
 	case "AccessDenied", "InvalidClientTokenId", "SignatureDoesNotMatch", "RequestTimeTooSkewed":
 		s3err.WriteXMLResponse(w, r, http.StatusForbidden, errorResp)
-	case iam.ErrCodeLimitExceededException:
+	case iam.ErrCodeLimitExceededException, iam.ErrCodeConcurrentModificationException:
 		s3err.WriteXMLResponse(w, r, http.StatusConflict, errorResp)
 	case iam.ErrCodeServiceFailureException:
 		s3err.WriteXMLResponse(w, r, http.StatusInternalServerError, internalErrorResponse)
@@ -1637,8 +1637,10 @@ func inlinePolicyErrCode(err error) string {
 	return iam.ErrCodeServiceFailureException
 }
 
-// PutUserPolicy attaches a policy to a user.
-func (e *EmbeddedIamApi) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (*iamPutUserPolicyResponse, *iamError) {
+// PutUserPolicy attaches a policy to a user. persist writes the identity. It runs before
+// the policy is stored if the user has the Admin action of the policy that is replaced:
+// without that policy, the action is not bound to S3 and to a condition any more.
+func (e *EmbeddedIamApi) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values url.Values, persist func() error) (*iamPutUserPolicyResponse, *iamError) {
 	resp := &iamPutUserPolicyResponse{}
 	userName := values.Get("UserName")
 	policyName := values.Get("PolicyName")
@@ -1660,9 +1662,27 @@ func (e *EmbeddedIamApi) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 			continue
 		}
 
+		ctx := context.Background()
+		if slices.Contains(ident.Actions, s3_constants.ACTION_ADMIN) && !slices.Contains(actions, s3_constants.ACTION_ADMIN) {
+			others, recomputeErr := e.recomputeActions(ctx, userName, policyName)
+			if recomputeErr != nil {
+				return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: recomputeErr}
+			}
+			if !slices.Contains(others, s3_constants.ACTION_ADMIN) {
+				if e.credentialManager != nil {
+					if err := e.credentialManager.CheckInlinePolicy(policyDocument); err != nil {
+						return resp, &iamError{Code: inlinePolicyErrCode(err), Error: err}
+					}
+				}
+				ident.Actions = append(others, actions...)
+				if err := persist(); err != nil {
+					return resp, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+				}
+			}
+		}
+
 		// Persist the original policy document for lossless round-trip via GetUserPolicy.
 		// This must succeed before updating ident.Actions to keep both in sync.
-		ctx := context.Background()
 		if e.credentialManager != nil {
 			if storeErr := e.credentialManager.PutUserInlinePolicy(ctx, userName, policyName, policyDocument); storeErr != nil {
 				return resp, &iamError{Code: inlinePolicyErrCode(storeErr), Error: storeErr}
@@ -3102,6 +3122,48 @@ func iamActsOnCaller(action string) bool {
 	return iamSelfServiceActions[action] || action == "ListUserPolicies"
 }
 
+// iamActsOnKeyOwner returns true if the action names an access key or a service
+// account, and no user.
+func iamActsOnKeyOwner(action string) bool {
+	switch action {
+	case "GetAccessKeyLastUsed", "GetServiceAccount", "UpdateServiceAccount", "DeleteServiceAccount":
+		return true
+	}
+	return false
+}
+
+// iamKeyOwner returns the user that has the access key or the service account the
+// request names, "" if there is none. The id of a service account does not tell: it
+// keeps the name its parent had.
+func iamKeyOwner(s3cfg *iam_pb.S3ApiConfiguration, action string, form url.Values) string {
+	if action == "GetAccessKeyLastUsed" {
+		if owner := iamlib.FindAccessKeyOwner(s3cfg, form.Get("AccessKeyId")); owner != nil {
+			return owner.UserName()
+		}
+		return ""
+	}
+	for _, sa := range s3cfg.ServiceAccounts {
+		if sa.Id == form.Get("ServiceAccountId") {
+			return sa.ParentUser
+		}
+	}
+	return ""
+}
+
+// iamAuthorizedOwner is the form field in which AuthorizeIamAction leaves the user
+// that it authorized an action on a key for.
+const iamAuthorizedOwner = "AuthorizedOwner"
+
+// KeyOwnerChanged returns true if the access key or the service account the request
+// names has another user in s3cfg than the one it was authorized for, as after a rename.
+func KeyOwnerChanged(s3cfg *iam_pb.S3ApiConfiguration, action string, form url.Values) bool {
+	if !iamActsOnKeyOwner(action) || !form.Has(iamAuthorizedOwner) {
+		return false
+	}
+	owner := iamKeyOwner(s3cfg, action, form)
+	return owner != "" && owner != form.Get(iamAuthorizedOwner)
+}
+
 // iamActionResources are the ARNs an action is authorized against, all of them: the
 // user, group, role or policy it names, as in AWS, so that a policy can say which ones a
 // grant or a denial is for (arn:aws:iam:::user/team-parent), and the name a rename
@@ -3117,7 +3179,8 @@ func iamActionResources(action, targetUserName string, form url.Values) []string
 		"CreateAccessKey", "UpdateAccessKey", "DeleteAccessKey", "ListAccessKeys",
 		"PutUserPolicy", "GetUserPolicy", "DeleteUserPolicy", "ListUserPolicies",
 		"AttachUserPolicy", "DetachUserPolicy", "ListAttachedUserPolicies",
-		"ListGroupsForUser", "CreateServiceAccount":
+		"ListGroupsForUser", "CreateServiceAccount", "ListServiceAccounts",
+		"GetAccessKeyLastUsed", "GetServiceAccount", "UpdateServiceAccount", "DeleteServiceAccount":
 		kind, names = "user/", []string{targetUserName}
 		if action == "UpdateUser" {
 			names = append(names, form.Get("NewUserName"))
@@ -3191,11 +3254,12 @@ func withIamRequestTagConditions(r *http.Request, action string) *http.Request {
 }
 
 // iamTargetUserName returns the request's target identity for authorization.
-// Most IAM actions target UserName; CreateServiceAccount targets ParentUser.
+// Most IAM actions target UserName; CreateServiceAccount and ListServiceAccounts
+// target ParentUser.
 // Both IAM dispatch surfaces (AuthIamManagement and UnifiedPostHandler) use
 // this so the authorized target and the acted-on target cannot differ.
 func iamTargetUserName(action string, r *http.Request) string {
-	if action == "CreateServiceAccount" {
+	if action == "CreateServiceAccount" || action == "ListServiceAccounts" {
 		return r.PostForm.Get("ParentUser")
 	}
 	return r.PostForm.Get("UserName")
@@ -3203,7 +3267,8 @@ func iamTargetUserName(action string, r *http.Request) string {
 
 // AuthorizeIamAction authorizes an IAM management action for identity, with
 // targetUserName taken from the request's target parameter (UserName, or
-// ParentUser for CreateServiceAccount).
+// ParentUser for CreateServiceAccount and ListServiceAccounts). An action on an
+// access key or a service account is for the user that has it.
 //
 // IAM management is not part of the S3 data plane, so the grant is checked as
 // iam:<Action>. A coarse S3 action would instead be matched by an ordinary
@@ -3231,6 +3296,18 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 	}
 	if targetUserName == "" && iamActsOnCaller(action) {
 		targetUserName = identity.Name
+	}
+	if iamActsOnKeyOwner(action) {
+		targetUserName = ""
+		if iam.credentialManager != nil {
+			s3cfg, err := iam.credentialManager.LoadConfiguration(r.Context())
+			if err != nil {
+				glog.Errorf("%s: find the user: %v", action, err)
+				return s3err.ErrInternalError
+			}
+			targetUserName = iamKeyOwner(s3cfg, action, r.PostForm)
+			r.PostForm.Set(iamAuthorizedOwner, targetUserName)
+		}
 	}
 	for _, resource := range iamActionResources(action, targetUserName, r.PostForm) {
 		if errCode := iam.authorizeIamActionOn(r, identity, action, targetUserName, resource); errCode != s3err.ErrNone {
@@ -3383,6 +3460,10 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 	s3cfg := &iam_pb.S3ApiConfiguration{}
 	if err := e.GetS3ApiConfiguration(s3cfg); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 		return nil, &iamError{Code: s3err.GetAPIError(s3err.ErrInternalError).Code, Error: fmt.Errorf("failed to get s3 api configuration: %v", err)}
+	}
+
+	if KeyOwnerChanged(s3cfg, action, values) {
+		return nil, &iamError{Code: iam.ErrCodeConcurrentModificationException, Error: errors.New("the user was renamed meanwhile, try again")}
 	}
 
 	glog.V(4).Infof("IAM ExecuteAction: %+v", iamlib.RedactSensitiveFormValues(values))
@@ -3546,19 +3627,20 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		changed = false
 	case "PutUserPolicy":
 		userName := values.Get("UserName")
+		persist := func() error { return nil }
+		if e.canPersistIdentity(skipPersist, userName) {
+			persist, changed = func() error { return e.persistIdentity(ctx, s3cfg, userName) }, false
+		}
 		var iamErr *iamError
-		response, iamErr = e.PutUserPolicy(s3cfg, values)
+		response, iamErr = e.PutUserPolicy(s3cfg, values, persist)
 		if iamErr != nil {
 			glog.Errorf("PutUserPolicy: %+v", iamErr.Error)
 			return nil, iamErr
 		}
 		// The policy document is already stored; what remains is the identity's recomputed
 		// Actions, written and propagated for that identity alone.
-		if e.canPersistIdentity(skipPersist, userName) {
-			if err := e.persistIdentity(ctx, s3cfg, userName); err != nil {
-				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
-			}
-			changed = false
+		if err := persist(); err != nil {
+			return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
 		}
 	case "GetUserPolicy":
 		var iamErr *iamError
