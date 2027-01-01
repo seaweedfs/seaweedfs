@@ -757,3 +757,17 @@ func TestIamApiRefusesToChangeStaticUsers(t *testing.T) {
 	}
 	assert.Zero(t, counter.putCalled)
 }
+
+// A stored user with the name of a static one is never read, so the name is taken.
+func TestIamApiRefusesToCreateAUserWithTheNameOfAStaticOne(t *testing.T) {
+	srv, cm, _, _ := targetedIamApiServer()
+	cm.SetStaticIdentities([]*iam_pb.Identity{{Name: "static"}})
+	form := url.Values{"Action": {"CreateUser"}, "UserName": {"static"}}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr := httptest.NewRecorder()
+	srv.DoActions(rr, req)
+	assert.Equal(t, http.StatusConflict, rr.Code)
+	_, err := cm.GetUser(context.Background(), "static")
+	assert.ErrorIs(t, err, credential.ErrUserNotFound)
+}

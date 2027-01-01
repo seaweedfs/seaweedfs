@@ -1692,6 +1692,10 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		if iama.iam != nil {
 			if cm := iama.iam.GetCredentialManager(); cm != nil {
 				userName := values.Get("UserName")
+				if cm.IsStaticIdentity(userName) {
+					writeIamErrorResponse(w, r, reqID, &IamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("user %s already exists", userName)})
+					return
+				}
 				if err := cm.CreateUser(r.Context(), &iam_pb.Identity{Name: userName}); err != nil {
 					writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
 					return
