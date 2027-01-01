@@ -176,3 +176,74 @@ func TestFileWrittenAgainWhileItsFolderIsRenamed(t *testing.T) {
 		t.Errorf("deleted chunks: %v, want that of the file written first", deleted)
 	}
 }
+
+// Without transactions, a folder that has moved can be made again for a file before
+// the one above it goes. The file goes along, and followers are told that the empty
+// folder is deleted, not all that they have below it. Where an S3 object took the
+// name of the folder, the rename fails, and the object stays.
+func TestFolderMadeAgainWhileTheOneAboveIsRenamed(t *testing.T) {
+	for _, tc := range []struct {
+		name, content string
+		want          []string
+	}{
+		{"for a file", "", []string{"/ckpt/new/sub/b", "/ckpt/new/sub/late"}},
+		{"as an object", "data", []string{"/ckpt/new/sub/b", "/ckpt/old/sub/late"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			queue := &captureQueue{}
+			swapNotificationQueue(t, queue)
+			store := newRenameTestStore()
+			for i, dir := range []string{"/ckpt", "/ckpt/old", "/ckpt/old/sub"} {
+				store.entries[dir] = newDirectoryEntry(dir, uint64(101+i))
+			}
+			store.entries["/ckpt/old/sub/b"] = newFileEntry("/ckpt/old/sub/b", 110)
+			h := newRacingFilers(t, store)
+			store.afterOp = func(op string, p util.FullPath) {
+				if op != "delete" || p != "/ckpt/old/sub" {
+					return
+				}
+				store.afterOp = nil
+				sub := newDirectoryEntry("/ckpt/old/sub", 111)
+				sub.Content = []byte(tc.content)
+				for _, entry := range []*filer.Entry{sub, newFileEntry("/ckpt/old/sub/late", 112)} {
+					if err := store.InsertEntry(context.Background(), entry); err != nil {
+						t.Errorf("the other filer's write of %s: %v", entry.FullPath, err)
+					}
+				}
+			}
+			err := h.a.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+				OldDirectory: "/ckpt", OldName: "old", NewDirectory: "/ckpt", NewName: "new",
+			}, &renameTestStream{})
+			if files := filesBelow(t, h.b, "/ckpt"); !slices.Equal(files, tc.want) {
+				t.Errorf("found %v, want %v", files, tc.want)
+			}
+			if tc.content != "" {
+				if sub := store.entries["/ckpt/old/sub"]; err == nil || sub == nil || string(sub.Content) != tc.content {
+					t.Errorf("/ckpt/old/sub is %v (the rename: %v), want the object", sub, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Errorf("rename: %v", err)
+			}
+			if store.entries["/ckpt/old"] != nil || store.entries["/ckpt/old/sub"] != nil {
+				t.Error("the old folders are still there")
+			}
+			told := 0
+			for _, event := range queue.events {
+				if event.key != "/ckpt/old/sub" || event.notification.GetNewEntry() != nil {
+					continue
+				}
+				told++
+				for _, mark := range []string{filer.ExtKeepRemoteObjectKey, filer.ExtEmptyFolderDeleteKey} {
+					if event.notification.OldEntry.Extended[mark] == nil {
+						t.Errorf("the event of the deleted folder has no %s", mark)
+					}
+				}
+			}
+			if told != 1 {
+				t.Errorf("%d events say that the folder is deleted, want 1", told)
+			}
+		})
+	}
+}

@@ -1497,7 +1497,7 @@ func (fs *FilerServer) moveFolderSubEntries(ctx context.Context, stream filer_pb
 			lastFileName = item.Name()
 			// println("processing", lastFileName)
 			newChildPath := newDirPath.Child(item.Name())
-			if again && item.IsDirectory() {
+			if again && item.IsDirectory() && !item.ToProtoEntry().IsDirectoryKeyObject() {
 				if moved, findErr := fs.filer.FindEntry(ctx, newChildPath); findErr == nil && moved.IsDirectory() {
 					if err := fs.moveIntoMovedFolder(ctx, stream, currentDirPath, item, newDirPath, signatures, metadataEvents, pendingChunkDeletes, pendingRemoteCopies); err != nil {
 						return err
@@ -1520,7 +1520,8 @@ func (fs *FilerServer) moveFolderSubEntries(ctx context.Context, stream filer_pb
 
 // moveIntoMovedFolder moves what is in the folder entry into the one that has moved
 // from there already. Without a transaction that hides the move, another filer makes
-// the old one again for what it writes to it.
+// the old one again for what it writes to it. An S3 object that it writes at the name
+// of the folder itself is not for this.
 func (fs *FilerServer) moveIntoMovedFolder(ctx context.Context, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, oldParent util.FullPath, entry *filer.Entry, newParent util.FullPath, signatures []int32, metadataEvents *[]metadataEvent, pendingChunkDeletes *[]*filer_pb.FileChunk, pendingRemoteCopies *[]*pendingRemoteCopy) error {
 	moveEntries := func() error {
 		return fs.moveFolderSubEntries(ctx, stream, oldParent, entry, newParent, entry.Name(), true, signatures, metadataEvents, pendingChunkDeletes, pendingRemoteCopies)
@@ -1533,7 +1534,8 @@ func (fs *FilerServer) moveIntoMovedFolder(ctx context.Context, stream filer_pb.
 	if err := fs.deleteMovedName(deleteCtx, oldPath, signatures, moveEntries); err != nil {
 		return err
 	}
-	*metadataEvents = append(*metadataEvents, metadataEvent{oldEntry: entry})
+	gone := filer.MarkedForEvent(filer.MarkedForEvent(entry, filer.ExtKeepRemoteObjectKey), filer.ExtEmptyFolderDeleteKey)
+	*metadataEvents = append(*metadataEvents, metadataEvent{oldEntry: gone})
 	return fs.sendOldNameGone(stream, oldPath)
 }
 
