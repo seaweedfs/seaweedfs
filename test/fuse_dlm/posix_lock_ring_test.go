@@ -23,8 +23,8 @@ import (
 func posixLockKey(name string) string { return "s3.fuse.lock:/" + name }
 
 // These tests exercise cross-mount POSIX advisory locks (flock), which the
-// mounts route to the inode's owner filer because they run with -dlm
-// (crossMountLocks() == lockClient != nil). They reuse the dlmTestCluster:
+// mounts route to the inode's owner filer because they run with -dlm (see
+// crossMountLocks). They reuse the dlmTestCluster:
 // master + volume + 2 filers (forming the lock ring) + 2 mounts on filer0.
 //
 // All flock opens are O_RDONLY on purpose: a write open (O_RDWR/O_WRONLY) would

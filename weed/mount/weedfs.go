@@ -140,6 +140,12 @@ type Option struct {
 	// mounts. Disabled under writeback cache, which implies single-writer.
 	EnableDistributedLock bool
 
+	// SharedFileLocks routes POSIX advisory locks (flock/fcntl) to the inode's
+	// owner filer as EnableDistributedLock does, but coordinates no writes: several
+	// mounts may have a file open for writing. What was written under a lock is there
+	// for its next holder. Also disabled under writeback cache.
+	SharedFileLocks bool
+
 	// ConcurrentWriteMerge merges a handle's writes with chunks another mount
 	// committed since the handle's base; otherwise its flush fails with EIO.
 	ConcurrentWriteMerge bool
@@ -245,6 +251,9 @@ type WFS struct {
 	posixUnsettled    sync.Map                    // keyOfHolder of each unlock that a filer did not hear of
 	posixRound        atomic.Int64                // names the latest round of renewals
 	posixLostKeys     sync.Map                    // keys whose lock loss was already reported, see notePosixLockLoss
+	posixLocksHere    atomic.Bool                 // the filers keep no locks for this mount: posixOwn alone decides
+	posixUntold       sync.Map                    // keys whose filer did not hear of a change, see callPosixLock
+	ownChangeTsNs     atomic.Int64                // log position of this mount's last change, see noteOwnChange
 	// routedLockWaiters counts SetLkw calls polling the filer for a routed lock.
 	routedLockWaiters atomic.Int64
 	// asyncCreates counts file creates being sent to the filer in the background,
@@ -489,6 +498,9 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 		glog.V(0).Infof("distributed lock manager enabled for mount")
 	} else if option.EnableDistributedLock && option.WritebackCache {
 		glog.V(0).Infof("distributed lock manager disabled: writeback cache implies single-writer mode")
+	}
+	if option.SharedFileLocks && option.WritebackCache {
+		glog.V(0).Infof("file locks hold on this mount only: writeback cache implies single-writer mode")
 	}
 
 	if option.NfsExport {

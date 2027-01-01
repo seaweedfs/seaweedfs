@@ -324,6 +324,7 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 		MetadataFlushSeconds:     *option.metadataFlushSeconds,
 		DirIdleEvictSec:          *option.dirIdleEvictSec,
 		EnableDistributedLock:    option.distributedLock != nil && *option.distributedLock,
+		SharedFileLocks:          option.sharedFileLocks != nil && *option.sharedFileLocks,
 		ConcurrentWriteMerge:     option.concurrentWriteMerge != nil && *option.concurrentWriteMerge,
 		WritebackCache:           option.writebackCache != nil && *option.writebackCache,
 		AppendDirectIO:           option.appendDirectIO != nil && *option.appendDirectIO,

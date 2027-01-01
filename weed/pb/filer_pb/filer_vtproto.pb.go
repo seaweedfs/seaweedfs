@@ -2183,6 +2183,11 @@ func (m *PosixLockRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.ChangedTsNs != 0 {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.ChangedTsNs))
+		i--
+		dAtA[i] = 0x48
+	}
 	if m.Round != 0 {
 		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.Round))
 		i--
@@ -2284,6 +2289,11 @@ func (m *PosixLockResponse) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if m.AfterTsNs != 0 {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.AfterTsNs))
+		i--
+		dAtA[i] = 0x20
 	}
 	if m.Conflict != nil {
 		size, err := m.Conflict.MarshalToSizedBufferVT(dAtA[:i])
@@ -9122,6 +9132,9 @@ func (m *PosixLockRequest) SizeVT() (n int) {
 	if m.Round != 0 {
 		n += 1 + protohelpers.SizeOfVarint(uint64(m.Round))
 	}
+	if m.ChangedTsNs != 0 {
+		n += 1 + protohelpers.SizeOfVarint(uint64(m.ChangedTsNs))
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -9141,6 +9154,9 @@ func (m *PosixLockResponse) SizeVT() (n int) {
 	if m.Conflict != nil {
 		l = m.Conflict.SizeVT()
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	if m.AfterTsNs != 0 {
+		n += 1 + protohelpers.SizeOfVarint(uint64(m.AfterTsNs))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -17882,6 +17898,25 @@ func (m *PosixLockRequest) UnmarshalVT(dAtA []byte) error {
 					break
 				}
 			}
+		case 9:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ChangedTsNs", wireType)
+			}
+			m.ChangedTsNs = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.ChangedTsNs |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -18009,6 +18044,25 @@ func (m *PosixLockResponse) UnmarshalVT(dAtA []byte) error {
 				return err
 			}
 			iNdEx = postIndex
+		case 4:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field AfterTsNs", wireType)
+			}
+			m.AfterTsNs = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.AfterTsNs |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

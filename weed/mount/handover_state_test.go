@@ -5,6 +5,7 @@ package mount
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -280,11 +281,13 @@ func requireSameFileHandles(t *testing.T, src, dst *WFS) {
 }
 
 func TestHandoverRoundTrip(t *testing.T) {
-	src := newHandoverWFS(t)
+	src, dst := newHandoverWFS(t), newHandoverWFS(t)
+	for _, wfs := range []*WFS{src, dst} {
+		wfs.lockClient = cluster.NewLockClient(wfs.option.GrpcDialOption, wfs.option.FilerAddresses[0])
+	}
 	fx := populateForHandover(t, src)
 	data := exportToBytes(t, src)
 
-	dst := newHandoverWFS(t)
 	dst.signature, dst.posixSid = 1, 1
 	if err := dst.ImportHandoverState(bytes.NewReader(data)); err != nil {
 		t.Fatalf("import: %v", err)
@@ -766,6 +769,98 @@ func TestHandoverImportRefusals(t *testing.T) {
 			t.Fatalf("got %v", err)
 		}
 	})
+}
+
+// A successor finds the locks where it looks for them, and the filers go on
+// having those that they know. Only -dlm has to be the same in both.
+func TestHandoverOfLocks(t *testing.T) {
+	const byPath, byLink = posixLockKeyPrefix + "/a/f", posixLockKeyPrefix + "hl:0a0b"
+	mount := func(mode string) *WFS {
+		wfs := newHandoverWFS(t)
+		wfs.option.WritebackCache = false
+		wfs.option.SharedFileLocks = mode == "-dlm.locks"
+		if mode == "-dlm" {
+			wfs.lockClient = cluster.NewLockClient(wfs.option.GrpcDialOption, wfs.option.FilerAddresses[0])
+		}
+		return wfs
+	}
+	modes := []string{"", "-dlm.locks", "-dlm"}
+	for _, from := range modes {
+		src := mount(from)
+		src.posixSid = 777
+		var inodes []uint64
+		for name, linkId := range map[string][]byte{"f": nil, "linked": {10, 11}} {
+			inode := src.inodeToPath.Lookup(util.FullPath("/a").Child(name), 1, false, false, 0, true)
+			entry := testEntry(name, inode)
+			entry.HardLinkId = linkId
+			fh, _, _, _ := src.fhMap.AcquireFileHandle(src, inode, entry, 111, 5, false)
+			fh.RememberPath(util.FullPath("/a").Child(name))
+			inodes = append(inodes, inode)
+			key, _ := src.posixLockKeyForInode(inode)
+			if want := map[string]string{"f": byPath, "linked": byLink}[name]; key != want {
+				t.Fatalf("the locks of %s go by %s, want %s", name, key, want)
+			}
+			if from == "" {
+				src.posixLocks.SetLk(inode, lockRange{Start: 5, End: 9, Typ: f_WRLCK, Owner: 1, Pid: 3})
+				src.posixLocks.SetLk(inode, lockRange{End: ^uint64(0), Typ: f_RDLCK, Owner: 2, Pid: 4, IsFlock: true})
+				continue
+			}
+			src.importRoutedLock(inode, key, posixlock.Range{Start: 5, End: 9, Type: posixlock.Write, Sid: 777, Owner: 1, Pid: 3})
+			src.importRoutedLock(inode, key, posixlock.Range{End: ^uint64(0), Type: posixlock.Read, Sid: 777, Owner: 2, Pid: 4, IsFlock: true})
+		}
+		// Of a file that this mount renamed onto a name that another one has locked.
+		src.posixOwn.Track("s3.fuse.lock:/a/old", posixlock.Range{End: 9, Type: posixlock.Write, Sid: 777, Owner: 8})
+		state := exportToBytes(t, src)
+		// A mount of an earlier release would keep them in the table of its own locks.
+		if sets, _ := src.captureLocalLocks(); from == "-dlm" && len(sets) != 0 {
+			t.Errorf("the locks at the filers are handed over as local ones: %v", sets)
+		}
+
+		for _, to := range modes {
+			t.Run(fmt.Sprintf("from %q to %q", from, to), func(t *testing.T) {
+				dst := mount(to)
+				err := dst.ImportHandoverState(bytes.NewReader(state))
+				if (from == "-dlm") != (to == "-dlm") {
+					if err == nil || !strings.Contains(err.Error(), "-dlm") {
+						t.Fatalf("got %v", err)
+					}
+					if len(dst.posixLocks.inodes) != 0 || len(dst.posixOwn.Snapshot()) != 0 || dst.inodeToPath.HasPath("/a/f") {
+						t.Fatal("a refused import changed the WFS")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				local, routed := 0, dst.posixOwn.Snapshot()
+				for _, inode := range inodes {
+					if il := dst.posixLocks.getInodeLocks(inode); il != nil {
+						local += len(il.locks)
+					}
+					if !dst.hasPosixOwner(inode, 1) || dst.hasPosixOwner(inode, 2) {
+						t.Errorf("a close of the file %d does not know what it gives up", inode)
+					}
+				}
+				if to == "" {
+					if local != 4 || len(routed) != 0 {
+						t.Fatalf("%d local locks and %v, want 4 and none", local, routed)
+					}
+					return
+				}
+				if local != 0 || len(routed) != 2 {
+					t.Fatalf("%d local locks and %v, want none and those on 2 files", local, routed)
+				}
+				for _, key := range []string{byPath, byLink} {
+					want := []posixlock.Range{{Start: 5, End: 9, Type: posixlock.Write, Sid: 777, Owner: 1, Pid: 3}, {End: ^uint64(0), Type: posixlock.Read, Sid: 777, Owner: 2, Pid: 4, IsFlock: true}}
+					got := routed[key]
+					slices.SortFunc(got, func(a, b posixlock.Range) int { return cmp.Compare(a.Owner, b.Owner) })
+					if !slices.Equal(got, want) {
+						t.Errorf("%s: %v, want %v", key, got, want)
+					}
+				}
+			})
+		}
+	}
 }
 
 // A newer build may add fields and frame bodies; this one skips them.

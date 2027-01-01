@@ -13,13 +13,18 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer/posixlock"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	hpb "github.com/seaweedfs/seaweedfs/weed/pb/mount_handover_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protodelim"
@@ -81,6 +86,9 @@ func (f *lockingFiler) PosixLock(_ context.Context, r *filer_pb.PosixLockRequest
 		return nil, status.Error(codes.InvalidArgument, "the mount does not say that it names every lock it holds")
 	}
 	lk := rangesOf([]*filer_pb.PosixLockRange{r.Lock})[0]
+	if r.ChangedTsNs > 0 {
+		f.locks.NoteChange(r.Key, lk.Session(), r.ChangedTsNs)
+	}
 	resp := &filer_pb.PosixLockResponse{}
 	switch r.Op {
 	case filer_pb.PosixLockOp_TRY_LOCK:
@@ -88,7 +96,9 @@ func (f *lockingFiler) PosixLock(_ context.Context, r *filer_pb.PosixLockRequest
 		if err != nil {
 			return nil, err
 		}
-		resp.Granted, resp.HasConflict = granted, !granted
+		if resp.Granted, resp.HasConflict = granted, !granted; granted {
+			resp.AfterTsNs = f.locks.ChangedByOthers(r.Key, lk.Session())
+		}
 	case filer_pb.PosixLockOp_UNLOCK:
 		f.locks.Unlock(r.Key, lk)
 	case filer_pb.PosixLockOp_GET_LK:
@@ -137,6 +147,16 @@ func openLockTestFile(t *testing.T) (fake *lockingFiler, a, b lockTestMount) {
 	for _, m := range []lockTestMount{a, b} {
 		startFakeFiler(t, m.WFS, fake)
 		shareFileLocks(m.WFS)
+	}
+	return fake, a, b
+}
+
+// openSharedLockTestFile is openLockTestFile with -dlm.locks in place of -dlm.
+func openSharedLockTestFile(t *testing.T) (fake *lockingFiler, a, b lockTestMount) {
+	t.Helper()
+	fake, a, b = openLockTestFile(t)
+	for _, m := range []lockTestMount{a, b} {
+		m.lockClient, m.option.SharedFileLocks, m.option.WritebackCache = nil, true, false
 	}
 	return fake, a, b
 }
@@ -1132,4 +1152,413 @@ func TestRoundsIncreaseWhenTheClockIsSetBack(t *testing.T) {
 	if round := a.posixRound.Load(); round <= last {
 		t.Errorf("round %d after %d", round, last)
 	}
+}
+
+// What a program wrote under a lock is for the next one that gets it, on any mount.
+// It has to be stored before the filer hears of the unlock, and the next one has to
+// know how far to follow the changes. A read lock promises nothing.
+func TestUnlockStoresTheFileFirst(t *testing.T) {
+	for name, c := range map[string]struct {
+		take, giveUp func(m lockTestMount) fuse.Status
+		stores       bool
+	}{
+		"flock": {
+			func(m lockTestMount) fuse.Status { return m.flock(f_WRLCK, 7) },
+			func(m lockTestMount) fuse.Status { return m.flock(f_UNLCK, 7) }, true,
+		},
+		"a range": {
+			func(m lockTestMount) fuse.Status { return m.lockf(f_WRLCK, 7, 10, 19) },
+			func(m lockTestMount) fuse.Status { return m.lockf(f_UNLCK, 7, 15, 99) }, true,
+		},
+		"another range": {
+			func(m lockTestMount) fuse.Status { return m.lockf(f_WRLCK, 7, 10, 19) },
+			func(m lockTestMount) fuse.Status { return m.lockf(f_UNLCK, 7, 20, 99) }, false,
+		},
+		"made a read lock": {
+			func(m lockTestMount) fuse.Status { return m.flock(f_WRLCK, 7) },
+			func(m lockTestMount) fuse.Status { return m.flock(f_RDLCK, 7) }, true,
+		},
+		"read lock": {
+			func(m lockTestMount) fuse.Status { return m.flock(f_RDLCK, 7) },
+			func(m lockTestMount) fuse.Status { return m.flock(f_UNLCK, 7) }, false,
+		},
+		"locked again": {
+			func(m lockTestMount) fuse.Status { return m.flock(f_WRLCK, 7) },
+			func(m lockTestMount) fuse.Status { return m.flock(f_WRLCK, 7) }, false,
+		},
+		"made a write lock": {
+			func(m lockTestMount) fuse.Status { return m.flock(f_RDLCK, 7) },
+			func(m lockTestMount) fuse.Status { return m.flock(f_WRLCK, 7) }, false,
+		},
+		"close": {
+			func(m lockTestMount) fuse.Status { return m.flock(f_WRLCK, 7) },
+			func(m lockTestMount) fuse.Status { m.close(7); return fuse.OK }, true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake, a, _ := openSharedLockTestFile(t)
+			a.ownChangeTsNs.Store(1) // of another file
+			wantStatus(t, "lock", c.take(a), fuse.OK)
+			writeUnstored(a.fh)
+			requests := 0
+			fake.set(func() {
+				fake.before = func(r *filer_pb.PosixLockRequest) (*filer_pb.PosixLockResponse, error) {
+					requests++
+					stored := fake.stored("tmp")
+					if (len(stored.Chunks) == 2) != c.stores {
+						t.Errorf("%d chunks are stored at %v, the program wrote 2", len(stored.Chunks), r.Op)
+					}
+					if c.stores != (r.ChangedTsNs > 0) || r.ChangedTsNs > 0 && r.ChangedTsNs != stored.CommitTsNs {
+						t.Errorf("%v names the change %d, the file was stored at %d", r.Op, r.ChangedTsNs, stored.CommitTsNs)
+					}
+					return nil, nil
+				}
+			})
+			wantStatus(t, "give up", c.giveUp(a), fuse.OK)
+			if requests != 1 {
+				t.Errorf("%d requests, want 1", requests)
+			}
+		})
+	}
+}
+
+// A new file is stored before it is locked, or another machine finds none of that name,
+// and makes and locks one of its own. With -dlm the open has kept the name already.
+func TestNewFileIsStoredBeforeItIsLocked(t *testing.T) {
+	for name, c := range map[string]struct{ wholeFiles, taken, stored bool }{
+		"-dlm.locks":        {stored: true},
+		"-dlm":              {wholeFiles: true},
+		"the name is taken": {taken: true}, // for the close to tell
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake, a, _ := openSharedLockTestFile(t)
+			if c.wholeFiles {
+				a.lockClient = cluster.NewLockClient(a.option.GrpcDialOption, a.option.FilerAddresses[0])
+			}
+			in, out := &fuse.CreateIn{InHeader: rootCaller(), Flags: syscall.O_RDWR | syscall.O_CREAT, Mode: 0o644}, &fuse.CreateOut{}
+			wantStatus(t, "create", a.Create(nil, in, "new.lock", out), fuse.OK)
+			a.fh = a.GetHandle(FileHandleId(out.Fh))
+			if fake.stored("new.lock") != nil {
+				t.Fatal("the open alone has stored the file")
+			}
+			if c.taken {
+				other := &filer_pb.Entry{Name: "new.lock", Attributes: &filer_pb.FuseAttributes{FileMode: 0o600}}
+				if _, err := fake.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: "/", Entry: other}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantStatus(t, "lock", a.flock(f_WRLCK, 7), fuse.OK)
+			if stored := !a.fh.unpublishedCreate(); stored != c.stored {
+				t.Errorf("stored once it is locked: %v", stored)
+			}
+		})
+	}
+}
+
+// The lock is granted once this mount knows what its last holder changed, and its
+// kernel asks how long the file is now, and whether it still has a name. A mount has
+// its own changes, and is not told of them by the log.
+func TestLockWaitsForTheChangesUnderIt(t *testing.T) {
+	const changedTsNs = 1000
+	defer func(wait time.Duration) { posixLockFollowWait = wait }(posixLockFollowWait)
+	for name, request := range map[string]func(m lockTestMount) fuse.Status{
+		"tried": func(m lockTestMount) fuse.Status { return m.flock(f_RDLCK, 8) },
+		"waited for": func(m lockTestMount) fuse.Status {
+			return m.SetLkw(nil, m.lock(f_WRLCK, 8, 0, 0, 9))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			posixLockFollowWait = time.Minute
+			fake, a, b := openSharedLockTestFile(t)
+			a.ownChangeTsNs.Store(changedTsNs)
+			kernel := recordKernelNotifies(t)
+			a.fuseServer, b.fuseServer = &fuse.Server{}, &fuse.Server{}
+			lockOn := func(m lockTestMount, owner uint64) {
+				wantStatus(t, "lock", m.flock(f_WRLCK, owner), fuse.OK)
+				wantStatus(t, "lock a range", m.lockf(f_WRLCK, owner, 0, 9), fuse.OK)
+				wantStatus(t, "unlock the range", m.lockf(f_UNLCK, owner, 0, 9), fuse.OK)
+				wantStatus(t, "unlock", m.flock(f_UNLCK, owner), fuse.OK)
+			}
+			lockOn(a, 7)
+			lockOn(a, 7)
+
+			granted := make(chan fuse.Status, 1)
+			go func() { granted <- request(b) }()
+			notYet := func(what string) {
+				t.Helper()
+				select {
+				case code := <-granted:
+					t.Fatalf("lock: %v before %s", code, what)
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+			b.metaCache.NoteSubscribedTsNs(changedTsNs - 1)
+			notYet("the changes were known")
+			// A change can wait for the file, as while that is stored.
+			busy := b.fhLockTable.AcquireLock("test", b.fh.fh, util.ExclusiveLock)
+			free := sync.OnceFunc(func() { b.fhLockTable.ReleaseLock(b.fh.fh, busy) })
+			defer free()
+			stored := fake.stored("tmp")
+			change := &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: stored.CommitTsNs + 1, EventNotification: &filer_pb.EventNotification{OldEntry: stored, NewEntry: stored, NewParentPath: "/"}}
+			if err := b.metaCache.ApplyMetadataResponse(context.Background(), change, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Fatal(err)
+			}
+			b.metaCache.NoteSubscribedTsNs(changedTsNs)
+			notYet("the file had them")
+			f := &b.fh.formerEnd
+			f.until, f.settled = time.Now().Add(time.Minute), make(chan struct{})
+			free()
+			b.metaCache.WaitForEntryInvalidations()
+			before := kernel.count()
+			notYet("the kernel may hear of the new size")
+			if told := kernel.since(before); len(told) != 0 {
+				t.Errorf("the kernel drops what it knows of %v before that", told)
+			}
+			f.forget()
+			wantStatus(t, "lock", <-granted, fuse.OK)
+			if told := kernel.since(before); !slices.Equal(told, []uint64{b.fh.inode}) {
+				t.Errorf("the kernel drops what it knows of %v, want the locked file %d", told, b.fh.inode)
+			}
+			b.close(8)
+			lockOn(b, 8)
+			lockOn(a, 7)
+
+			// It does not wait for ever: the filer may not get at them.
+			posixLockFollowWait = 20 * time.Millisecond
+			a.ownChangeTsNs.Store(changedTsNs + 1)
+			lockOn(a, 7)
+			before = kernel.count()
+			wantStatus(t, "lock without the changes", request(b), fuse.OK)
+			if kernel.count() == before {
+				t.Error("the kernel goes on with what it knew of the file")
+			}
+		})
+	}
+}
+
+func TestOwnChangesInTheLog(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	created := &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "f", CommitTsNs: 90}}
+	removed := &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: "f"}}
+	renamed := &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: "f"}, NewEntry: &filer_pb.Entry{Name: "g", CommitTsNs: 55}}
+	for i, c := range []struct {
+		event *filer_pb.SubscribeMetadataResponse
+		want  int64
+	}{
+		{&filer_pb.SubscribeMetadataResponse{TsNs: 50, MutationTsNs: 49, EventNotification: removed}, 50},
+		// Made up from an answer without the event, as of a file that another mount stored.
+		{&filer_pb.SubscribeMetadataResponse{TsNs: 91, EventNotification: created}, 50},
+		{&filer_pb.SubscribeMetadataResponse{TsNs: 92, EventNotification: removed}, 50},
+		// The position with a rename is past its event.
+		{&filer_pb.SubscribeMetadataResponse{TsNs: 99, EventNotification: renamed}, 55},
+		{&filer_pb.SubscribeMetadataResponse{TsNs: 54, MutationTsNs: 54, EventNotification: removed}, 55},
+		{&filer_pb.SubscribeMetadataResponse{TsNs: 60, MutationTsNs: 60, EventNotification: created}, 60},
+	} {
+		wfs.noteOwnChange(c.event)
+		if got := wfs.ownChangeTsNs.Load(); got != c.want {
+			t.Fatalf("%d after event %d, want %d", got, i, c.want)
+		}
+	}
+}
+
+// Programs that poll for a lock open and close the file each time. Only the try may
+// cost a call, and not even that when the holder is on the same mount.
+func TestLocksThatAreRefusedCostNoOtherCall(t *testing.T) {
+	fake, a, b := openSharedLockTestFile(t)
+	wantStatus(t, "lock", a.flock(f_WRLCK, 7), fuse.OK)
+	fake.asked()
+	wantStatus(t, "lock on the same mount", a.flock(f_WRLCK, 8), fuse.EAGAIN)
+	out := &fuse.LkOut{}
+	wantStatus(t, "ask on the same mount", a.GetLk(nil, a.lock(f_WRLCK, 8, fuse.FUSE_LK_FLOCK, 0, math.MaxUint64), out), fuse.OK)
+	if out.Lk.Typ != f_WRLCK || out.Lk.Pid != 7 {
+		t.Errorf("held by %+v, want the lock of process 7", out.Lk)
+	}
+	if asked := fake.asked(); len(asked) != 0 {
+		t.Errorf("%v for a lock of the same mount", asked)
+	}
+	wantStatus(t, "lock on another mount", b.flock(f_WRLCK, 9), fuse.EAGAIN)
+	wantStatus(t, "ask on another mount", b.GetLk(nil, b.lock(f_WRLCK, 9, fuse.FUSE_LK_FLOCK, 0, math.MaxUint64), out), fuse.OK)
+	if out.Lk.Typ != f_WRLCK || out.Lk.Pid != 7 {
+		t.Errorf("held by %+v on another mount, want the lock of process 7", out.Lk)
+	}
+	b.close(9)
+	if asked := fake.asked(); !slices.Equal(asked, []string{"TRY_LOCK /tmp", "GET_LK /tmp"}) {
+		t.Errorf("%v, want no call for the close", asked)
+	}
+	a.close(7)
+	if asked := fake.asked(); !slices.Equal(asked, []string{"UNLOCK /tmp"}) {
+		t.Errorf("%v, want one call for the close of the holder", asked)
+	}
+}
+
+func TestLocksStayOnTheMountWithoutTheOption(t *testing.T) {
+	for name, option := range map[string]func(o *Option){
+		"off":             func(o *Option) { o.SharedFileLocks = false },
+		"writeback cache": func(o *Option) { o.WritebackCache = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake, a, b := openSharedLockTestFile(t)
+			for _, m := range []lockTestMount{a, b} {
+				option(m.option)
+				m.posixLocks = NewPosixLockTable()
+				wantStatus(t, "lock", m.flock(f_WRLCK, 7), fuse.OK)
+				wantStatus(t, "lock of another program", m.flock(f_WRLCK, 8), fuse.EAGAIN)
+				wantStatus(t, "lock a range", m.lockf(f_WRLCK, 7, 0, 9), fuse.OK)
+				m.followLockedFiles("")
+				wantStatus(t, "unlock", m.flock(f_UNLCK, 7), fuse.OK)
+			}
+			header := rootCaller()
+			wantStatus(t, "remove the file", a.Unlink(nil, &header, "tmp"), fuse.OK)
+			if asked := fake.asked(); len(asked) != 0 {
+				t.Errorf("the filer is asked for %v", asked)
+			}
+		})
+	}
+}
+
+// A filer that keeps no locks for the mount leaves it those among its own programs,
+// and the next one that does hears of them.
+func TestLocksWithAFilerThatKeepsNone(t *testing.T) {
+	for name, refusal := range map[string]error{
+		"earlier release": status.Error(codes.Unimplemented, "unknown method PosixLock"),
+		"token":           status.Error(codes.PermissionDenied, "not allowed to a scoped token"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake, a, b := openSharedLockTestFile(t)
+			// Two programs ask at once, each before the mount knows of the other's lock.
+			var asked atomic.Int32
+			both := make(chan struct{})
+			fake.set(func() {
+				fake.before = func(*filer_pb.PosixLockRequest) (*filer_pb.PosixLockResponse, error) {
+					if asked.Add(1) == 2 {
+						close(both)
+					}
+					<-both
+					return nil, refusal
+				}
+			})
+			answers := make(chan fuse.Status, 2)
+			for _, owner := range []uint64{5, 6} {
+				go func() { answers <- a.flock(f_WRLCK, owner) }()
+			}
+			if one, two := <-answers, <-answers; one == two {
+				t.Errorf("both programs are told %v", one)
+			}
+			wantStatus(t, "unlock", a.flock(f_UNLCK, 5), fuse.OK)
+			wantStatus(t, "unlock", a.flock(f_UNLCK, 6), fuse.OK)
+
+			wantStatus(t, "lock", a.flock(f_WRLCK, 7), fuse.OK)
+			wantStatus(t, "lock of another program", a.flock(f_WRLCK, 8), fuse.EAGAIN)
+			wantStatus(t, "lock on another mount", b.flock(f_WRLCK, 9), fuse.OK)
+			wantStatus(t, "ask", a.GetLk(nil, a.lock(f_WRLCK, 8, 0, 0, 9), &fuse.LkOut{}), fuse.OK)
+			a.renewPosixLeases()
+			wantStatus(t, "unlock on the other mount", b.flock(f_UNLCK, 9), fuse.OK)
+			if keys := b.posixKeys.at(""); len(keys) != 0 {
+				t.Errorf("%v is kept of an unlocked file", keys)
+			}
+			wantStatus(t, "lock again", b.flock(f_WRLCK, 9), fuse.OK)
+			b.close(9)
+			if !a.posixLocksHere.Load() {
+				t.Error("nobody is told that the locks are not shared")
+			}
+			if len(b.posixKeys.at("")) != 0 || len(b.posixOwn.Snapshot()) != 0 {
+				t.Error("a lock is left of a closed file")
+			}
+
+			fake.set(func() { fake.before = nil })
+			a.renewPosixLeases()
+			wantLocksOn(t, "once a filer keeps them", fake, a, "/tmp")
+			wantStatus(t, "lock on another mount afterwards", b.flock(f_WRLCK, 9), fuse.EAGAIN)
+			wantStatus(t, "unlock", a.flock(f_UNLCK, 7), fuse.OK)
+			wantStatus(t, "lock on another mount after the unlock", b.flock(f_WRLCK, 9), fuse.OK)
+			if b.posixLocksHere.Load() {
+				t.Error("the next filer without locks would not be reported")
+			}
+		})
+	}
+}
+
+// The next holder is told of a change that the filer did not hear of with the unlock.
+func TestChangeThatTheUnlockDidNotTell(t *testing.T) {
+	for name, next := range map[string]func(m lockTestMount){
+		"tried again":  func(m lockTestMount) { m.settlePosixUnlocks() },
+		"closed":       func(m lockTestMount) { m.close(7) },
+		"locked again": func(m lockTestMount) { m.flock(f_RDLCK, 7) },
+		"renewed": func(m lockTestMount) {
+			m.posixOwn.Track(posixLockKeyPrefix+"/tmp", posixlock.Range{End: math.MaxUint64, Type: posixlock.Read, Sid: m.posixSid, Owner: 7, IsFlock: true})
+			m.renewPosixLeases()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake, a, b := openSharedLockTestFile(t)
+			wantStatus(t, "lock", a.flock(f_WRLCK, 7), fuse.OK)
+			a.ownChangeTsNs.Store(1000)
+			fake.set(func() {
+				fake.before = func(*filer_pb.PosixLockRequest) (*filer_pb.PosixLockResponse, error) {
+					return nil, status.Error(codes.Aborted, "not now")
+				}
+			})
+			wantStatus(t, "unlock", a.flock(f_UNLCK, 7), fuse.OK)
+			fake.set(func() { fake.before = nil })
+			next(a)
+			if got := fake.locks.ChangedByOthers(posixLockKeyPrefix+"/tmp", posixlock.Session{Sid: b.posixSid}); got != 1000 {
+				t.Errorf("the next holder is told of %d, want 1000", got)
+			}
+			told := 0
+			fake.set(func() {
+				fake.before = func(r *filer_pb.PosixLockRequest) (*filer_pb.PosixLockResponse, error) {
+					if r.ChangedTsNs != 0 {
+						told++
+					}
+					return nil, nil
+				}
+			})
+			a.lockf(f_RDLCK, 8, 0, 9)
+			if told != 0 {
+				t.Error("it is told again with a lock that changed nothing")
+			}
+		})
+	}
+}
+
+// Only -dlm.locks stores the file for the next holder and waits for the last one.
+func TestWholeFileLocksHandNothingOn(t *testing.T) {
+	fake, a, b := openLockTestFile(t)
+	a.ownChangeTsNs.Store(1000)
+	wantStatus(t, "lock", a.flock(f_WRLCK, 7), fuse.OK)
+	writeUnstored(a.fh)
+	fake.set(func() {
+		fake.before = func(r *filer_pb.PosixLockRequest) (*filer_pb.PosixLockResponse, error) {
+			if n := len(fake.stored("tmp").Chunks); n == 2 || r.ChangedTsNs != 0 {
+				t.Errorf("%v: %d chunks are stored, the change %d is named", r.Op, n, r.ChangedTsNs)
+			}
+			return nil, nil
+		}
+	})
+	fake.asked()
+	wantStatus(t, "lock of another program", a.flock(f_WRLCK, 8), fuse.EAGAIN)
+	wantStatus(t, "unlock", a.flock(f_UNLCK, 7), fuse.OK)
+	if asked := fake.asked(); !slices.Equal(asked, []string{"TRY_LOCK /tmp", "UNLOCK /tmp"}) {
+		t.Errorf("the filer is asked for %v", asked)
+	}
+	// Another mount may have the option, and names its changes.
+	fake.locks.NoteChange(posixLockKeyPrefix+"/tmp", posixlock.Session{Sid: a.posixSid}, math.MaxInt64)
+	began := time.Now()
+	wantStatus(t, "lock on another mount", b.flock(f_WRLCK, 9), fuse.OK)
+	if took := time.Since(began); took >= posixLockFollowWait {
+		t.Errorf("the lock waits for %v", took)
+	}
+}
+
+// The unlock has no error for bytes that an append gave up. The close has.
+func TestUnlockLeavesALostAppendToTheClose(t *testing.T) {
+	_, a, _ := openSharedLockTestFile(t)
+	wantStatus(t, "lock", a.flock(f_WRLCK, 7), fuse.OK)
+	a.fh.fhs[a.fh.fh] = true // O_APPEND
+	a.fhMap.giveUpAppend(a.fh)
+	writeUnstored(a.fh)
+	wantStatus(t, "unlock", a.flock(f_UNLCK, 7), fuse.OK)
+	flush := &fuse.FlushIn{InHeader: rootCaller(), Fh: uint64(a.fh.fh), LockOwner: 7}
+	flush.NodeId = a.fh.inode
+	wantStatus(t, "close", a.Flush(nil, flush), fuse.EIO)
 }

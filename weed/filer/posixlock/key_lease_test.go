@@ -130,6 +130,46 @@ func TestUnscopedReassertionStartsTheLease(t *testing.T) {
 	k.wantHeld("a", false, "a lease after the re-assertion")
 }
 
+func TestChangesAreForTheNextHolders(t *testing.T) {
+	k := newKeyLeaseTest(t)
+	one, two, three := Session{Sid: 1}, Session{Sid: 2}, Session{Sid: 3}
+	want := func(ss Session, key string, tsNs int64) {
+		t.Helper()
+		if got := k.ChangedByOthers(key, ss); got != tsNs {
+			t.Fatalf("session %d on %s is told of %d, want %d", ss.Sid, key, got, tsNs)
+		}
+	}
+	want(one, "a", 0)
+	k.NoteChange("a", one, 100)
+	want(one, "a", 0) // its own
+	want(two, "a", 100)
+	want(two, "b", 0)
+	// Locks on two ranges of one file are given up in any order.
+	k.NoteChange("a", two, 300)
+	k.NoteChange("a", one, 200)
+	want(one, "a", 300)
+	want(two, "a", 200)
+	want(three, "a", 300)
+	// A late release does not hide a newer change.
+	k.NoteChange("a", two, 250)
+	want(three, "a", 300)
+	// Of many changes the newest counts.
+	for sid := uint64(10); sid < 20; sid++ {
+		k.NoteChange("a", Session{Sid: sid}, int64(sid))
+	}
+	want(three, "a", 300)
+
+	k.now = k.now.Add(changeKept)
+	k.ReapExpired(testLeaseTTL)
+	want(three, "a", 300)
+	k.now = k.now.Add(time.Second)
+	k.ReapExpired(testLeaseTTL)
+	want(three, "a", 0)
+	if len(k.changes) != 0 {
+		t.Fatalf("%d keys left", len(k.changes))
+	}
+}
+
 func TestHeldIsACopyOfWhatIsHeld(t *testing.T) {
 	k := newKeyLeaseTest(t)
 	if held := k.Held("a"); held != nil {

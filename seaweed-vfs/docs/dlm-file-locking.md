@@ -24,7 +24,7 @@ controllable rather than collapsing into a single switch.
 
 | | write coordination<br>(one mount writes a file at a time) | advisory routing<br>(`flock`/`fcntl` across mounts) |
 |---|---|---|
-| Go `weed mount` | `-dlm` (off) | `-dlm` — same flag |
+| Go `weed mount` | `-dlm` (off) | `-dlm.locks` (off), or `-dlm` |
 | `sw-kd` | not implemented | `--distributed-locks`, alias `--dlm-locks` (off), + module `distributed_locks=1`; also the cache-coherence contract |
 | `sw-fuse` | `--dlm-writes` (off) | not implemented (see Out of scope) |
 
@@ -32,12 +32,12 @@ The `--dlm-locks` alias exists so the halves are named consistently across
 clients; `--distributed-locks` keeps working, so deployed configs and the module
 parameter are unaffected.
 
-One consequence of the Go client's bundling, noted here because it is easy to
-trip over: its advisory routing is gated on the same `lockClient`, which is nil
-under writeback cache (`weedfs_posix_lock_routed.go`), so `-dlm -writebackCache`
-silently stops honouring cross-mount `flock` as well. "Writeback implies
-single-writer" justifies dropping write coordination; it does not obviously
-justify dropping application advisory locks.
+In the Go client neither half goes with writeback cache, noted here because it is
+easy to trip over: `-dlm -writebackCache` and `-dlm.locks -writebackCache` keep
+`flock` to the mount, and the mount only logs it at start. "Writeback implies
+single-writer" justifies dropping write coordination. Advisory locks would need
+more than their routing there: what was written under a lock has to be stored
+before the next mount gets it.
 
 ## What it is
 

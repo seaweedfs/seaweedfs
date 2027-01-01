@@ -33,9 +33,21 @@ import (
 type Manager struct {
 	mu       sync.Mutex
 	now      func() time.Time
-	byKey    map[string]*Set           // inode key -> held locks
-	sessions map[Session]*sessionState // session -> keys it holds locks on, and its leases
+	byKey    map[string]*Set               // inode key -> held locks
+	sessions map[Session]*sessionState     // session -> keys it holds locks on, and its leases
+	changes  map[string]map[Session]change // inode key -> what the sessions changed under a lock there
 }
+
+// change is the newest change a session has made when it gave up a write lock.
+type change struct {
+	tsNs    int64     // its position in the metadata log
+	notedAt time.Time // when the lock was given up
+}
+
+// changeKept is how long a change is kept for the next holders of a lock. A
+// mount follows the metadata log within a second, but for a filer that is gone
+// it can wait for up to two minutes.
+const changeKept = 2 * time.Minute
 
 // sessionState is one session's index and lease state. keys maps each key the
 // session holds locks on to its lease there, zero for an unscoped session that
@@ -107,6 +119,7 @@ func NewManagerWithClock(now func() time.Time) *Manager {
 		now:      now,
 		byKey:    make(map[string]*Set),
 		sessions: make(map[Session]*sessionState),
+		changes:  make(map[string]map[Session]change),
 	}
 }
 
@@ -142,6 +155,7 @@ func (m *Manager) ReapExpired(ttl time.Duration) []uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
+	m.forgetChanges(now)
 	cutoff := now.Add(-ttl)
 	var reaped []uint64
 	for ss, st := range m.sessions {
@@ -556,4 +570,45 @@ func setHasSession(s *Set, ss Session) bool {
 		}
 	}
 	return false
+}
+
+// NoteChange keeps the newest change ss has made, by its position in the
+// metadata log, for the next holders of a lock on key: ss calls it before it
+// gives up a write lock there.
+func (m *Manager) NoteChange(key string, ss Session, tsNs int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	bySession := m.changes[key]
+	if bySession == nil {
+		bySession = make(map[Session]change)
+		m.changes[key] = bySession
+	}
+	bySession[ss] = change{tsNs: max(tsNs, bySession[ss].tsNs), notedAt: m.now()}
+}
+
+// ChangedByOthers returns the newest change that a session other than ss has
+// lately noted on key, or 0.
+func (m *Manager) ChangedByOthers(key string, ss Session) (tsNs int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for by, c := range m.changes[key] {
+		if by != ss {
+			tsNs = max(tsNs, c.tsNs)
+		}
+	}
+	return tsNs
+}
+
+// forgetChanges drops the changes noted longer ago than changeKept.
+func (m *Manager) forgetChanges(now time.Time) {
+	for key, bySession := range m.changes {
+		for ss, c := range bySession {
+			if now.Sub(c.notedAt) > changeKept {
+				delete(bySession, ss)
+			}
+		}
+		if len(bySession) == 0 {
+			delete(m.changes, key)
+		}
+	}
 }

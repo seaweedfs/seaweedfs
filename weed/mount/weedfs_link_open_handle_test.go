@@ -205,6 +205,7 @@ func (s *hardLinkFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntry
 	return &filer_pb.CreateEntryResponse{LogTsNs: s.stamp, MetadataEvent: &filer_pb.SubscribeMetadataResponse{
 		Directory:         r.Directory,
 		TsNs:              s.stamp,
+		MutationTsNs:      s.stamp,
 		EventNotification: &filer_pb.EventNotification{OldEntry: current, NewEntry: stored, NewParentPath: r.Directory},
 	}}, nil
 }
@@ -291,6 +292,7 @@ func (s *hardLinkFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEntry
 	return &filer_pb.UpdateEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{
 		Directory:         r.Directory,
 		TsNs:              stored.CommitTsNs,
+		MutationTsNs:      stored.CommitTsNs,
 		EventNotification: &filer_pb.EventNotification{OldEntry: current, NewEntry: stored, NewParentPath: r.Directory},
 	}}, nil
 }
@@ -344,7 +346,7 @@ func (s *hardLinkFiler) DeleteEntry(ctx context.Context, r *filer_pb.DeleteEntry
 	if s.noDeleteEvents {
 		return &filer_pb.DeleteEntryResponse{}, nil
 	}
-	return &filer_pb.DeleteEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: s.stamp,
+	return &filer_pb.DeleteEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: s.stamp, MutationTsNs: s.stamp,
 		EventNotification: &filer_pb.EventNotification{OldEntry: old}}}, nil
 }
 

@@ -72,6 +72,7 @@ type MountOptions struct {
 	// Distributed locking for cross-mount write coordination and POSIX
 	// advisory locks (flock/fcntl)
 	distributedLock      *bool
+	sharedFileLocks      *bool
 	concurrentWriteMerge *bool
 
 	// POSIX compliance options
@@ -179,6 +180,7 @@ func init() {
 
 	// Distributed lock for cross-mount write coordination
 	mountOptions.distributedLock = cmdMount.Flag.Bool("dlm", false, "coordinate writes across mounts (only one mount writes a file at a time) and honor POSIX advisory locks (flock/fcntl) across mounts by routing them to the owner filer")
+	mountOptions.sharedFileLocks = cmdMount.Flag.Bool("dlm.locks", false, "honor POSIX advisory locks (flock/fcntl) across mounts as -dlm does, but let several mounts write a file at a time; what was written under a lock is there for the next holder")
 	mountOptions.concurrentWriteMerge = cmdMount.Flag.Bool("concurrentWriteMerge", false, "when another mount wrote a file this mount has unflushed writes to, merge both mounts' writes instead of failing the later flush with EIO")
 
 	// POSIX compliance options

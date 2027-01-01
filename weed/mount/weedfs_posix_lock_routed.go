@@ -6,10 +6,14 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/seaweedfs/seaweedfs/weed/filer/posixlock"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -23,15 +27,22 @@ func randomPosixSid() uint64 {
 	return binary.BigEndian.Uint64(util.RandomBytes(8))
 }
 
-// Routed POSIX locking: when -dlm is set, advisory locks are serialized on the
-// inode's owner filer instead of in this mount's local table, so locks are
+// Routed POSIX locking: with -dlm or -dlm.locks, advisory locks are serialized on
+// the inode's owner filer instead of in this mount's local table, so locks are
 // honored across mounts. The mount calls its filer and relies on filer-side
 // forwarding to reach the owner. Blocking (SetLkw) is client-side polling — there
 // is no server-side wait queue.
+//
+// With -dlm.locks, what a program wrote under a lock is there for whoever gets the
+// lock next, on any mount that has the option: before it gives a write lock up, a
+// mount stores the file, and tells the filer how far its own changes go in the
+// metadata log. The mount that is granted the lock waits until it has followed the
+// log that far.
 
 const (
 	posixLockMinBackoff = 5 * time.Millisecond
 	posixLockMaxBackoff = 200 * time.Millisecond
+	posixLockFollowPoll = 2 * time.Millisecond
 	posixLockKeyPrefix  = "s3.fuse.lock:"
 	// posixLockCallTimeout bounds each lock RPC. Unlocks and releases run off the
 	// syscall path (close/flush) and must not be cancelled by an interrupt, but a
@@ -50,6 +61,11 @@ const (
 // and an error would fail it. The last call is not cut short: the filer could grant
 // a lock then that nobody holds.
 var posixLockUnsettledWait = 15 * time.Second
+
+// posixLockFollowWait bounds how long a lock that was granted waits for the changes
+// its last holder made. They take a fraction of a second, but much longer while one
+// of several filers does not answer.
+var posixLockFollowWait = 2 * time.Second
 
 // posixLockKeyForInode resolves a FUSE inode to its cluster-stable lock identity:
 // the HardLinkId for a hardlinked file (so all names share one owner and table),
@@ -124,25 +140,62 @@ func posixRangesToPb(locks ...posixlock.Range) []*filer_pb.PosixLockRange {
 	return pbLocks
 }
 
-// callPosixLock makes one call about lk on key. A KEEP_ALIVE names all locks that
-// the mount holds there.
-func (wfs *WFS) callPosixLock(ctx context.Context, key string, op filer_pb.PosixLockOp, lk posixlock.Range, held ...posixlock.Range) (*filer_pb.PosixLockResponse, error) {
+// callPosixLock makes one call about lk on key. changedTsNs, if not 0, is for the
+// next holder of the lock, see awaitPeerChanges: the calls after one that failed tell
+// it as well. A KEEP_ALIVE names all locks that the mount holds there.
+func (wfs *WFS) callPosixLock(ctx context.Context, key string, op filer_pb.PosixLockOp, lk posixlock.Range, changedTsNs int64, held ...posixlock.Range) (*filer_pb.PosixLockResponse, error) {
+	untold, late := wfs.posixUntold.Load(key)
+	if late {
+		changedTsNs = wfs.ownChangeTsNs.Load()
+	}
 	ctx, cancel := context.WithTimeout(ctx, posixLockCallTimeout)
 	defer cancel()
 	var resp *filer_pb.PosixLockResponse
 	err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		var e error
 		resp, e = client.PosixLock(ctx, &filer_pb.PosixLockRequest{
-			Key:    key,
-			Op:     op,
-			Lock:   posixRangesToPb(lk)[0],
-			Locks:  posixRangesToPb(held...),
-			Leased: true,
-			Round:  wfs.posixRound.Load(),
+			Key:         key,
+			Op:          op,
+			Lock:        posixRangesToPb(lk)[0],
+			Locks:       posixRangesToPb(held...),
+			Leased:      true,
+			Round:       wfs.posixRound.Load(),
+			ChangedTsNs: changedTsNs,
 		})
 		return e
 	})
+	if wfs.sharedFileLocks() && locksNotShared(err) {
+		resp, err = wfs.lockHere(key, op, lk, err), nil
+	} else if err == nil {
+		wfs.posixLocksHere.Store(false)
+	}
+	if err != nil && changedTsNs != 0 {
+		wfs.posixUntold.Store(key, new(int64))
+	} else if late {
+		// Not if another call has failed since.
+		wfs.posixUntold.CompareAndDelete(key, untold)
+	}
 	return resp, err
+}
+
+// locksNotShared reports whether err says that the filers keep no locks for this
+// mount: a release without the call, or a token that may not lock the file.
+func locksNotShared(err error) bool {
+	code := status.Code(err)
+	return code == codes.Unimplemented || code == codes.PermissionDenied
+}
+
+// lockHere answers in place of such a filer. The locks hold among the programs of this
+// mount then, as without the option.
+func (wfs *WFS) lockHere(key string, op filer_pb.PosixLockOp, lk posixlock.Range, why error) *filer_pb.PosixLockResponse {
+	if !wfs.posixLocksHere.Swap(true) {
+		glog.Warningf("file locks hold on this mount only: the filer does not keep them for it: %v", why)
+	}
+	if op != filer_pb.PosixLockOp_TRY_LOCK {
+		return &filer_pb.PosixLockResponse{}
+	}
+	_, granted, _ := wfs.posixOwn.TryLock(key, lk, posixlock.Lease{})
+	return &filer_pb.PosixLockResponse{Granted: granted, HasConflict: !granted}
 }
 
 // posixLockCallStatus answers a failed lock call: EINTR once its request was
@@ -159,9 +212,14 @@ func (wfs *WFS) routedGetLk(cancel <-chan struct{}, in *fuse.LkIn, out *fuse.LkO
 	if !ok {
 		return fuse.EINVAL
 	}
+	lk := wfs.posixRangeFromLkIn(in)
+	if c, found := wfs.lockedHere(key, lk); found {
+		out.Lk = fuse.FileLock{Start: c.Start, End: c.End, Typ: posixLockTypeFromWire(c.Type), Pid: c.Pid}
+		return fuse.OK
+	}
 	ctx, done := ctxFromCancel(cancel)
 	defer done()
-	resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_GET_LK, wfs.posixRangeFromLkIn(in))
+	resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_GET_LK, lk, 0)
 	if err != nil {
 		glog.Warningf("routed GetLk %s: %v", key, err)
 		return posixLockCallStatus(ctx)
@@ -174,6 +232,15 @@ func (wfs *WFS) routedGetLk(cancel <-chan struct{}, in *fuse.LkIn, out *fuse.LkO
 		out.Lk.Typ = f_UNLCK
 	}
 	return fuse.OK
+}
+
+// lockedHere is the lock of another program on this mount that is in the way of lk. The
+// filer need not say so with -dlm.locks.
+func (wfs *WFS) lockedHere(key string, lk posixlock.Range) (posixlock.Range, bool) {
+	if !wfs.sharedFileLocks() {
+		return posixlock.Range{}, false
+	}
+	return wfs.posixOwn.GetLk(key, lk)
 }
 
 func (wfs *WFS) routedSetLk(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
@@ -189,6 +256,7 @@ func (wfs *WFS) routedSetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status 
 func (wfs *WFS) routedLock(cancel <-chan struct{}, in *fuse.LkIn, wait bool) fuse.Status {
 	lk := wfs.posixRangeFromLkIn(in)
 	holder := lockHolder{inode: in.NodeId, owner: lk.Owner, flock: lk.IsFlock}
+	wfs.storeLockedFile(in, holder, lk)
 	if lk.Type == posixlock.Unlock {
 		// If the filer does not hear of it, it is told again. That is no error for the
 		// program, which is through with the lock.
@@ -213,6 +281,7 @@ func (wfs *WFS) routedLock(cancel <-chan struct{}, in *fuse.LkIn, wait bool) fus
 		asked := time.Now()
 		resp, err := wfs.tryRoutedLock(ctx, holder, lk, in.Fh)
 		if resp.GetGranted() {
+			wfs.awaitPeerChanges(cancel, in.NodeId, resp.GetAfterTsNs())
 			return true, nil
 		}
 		if err == nil && (wait || resp.GetHasConflict()) {
@@ -286,12 +355,17 @@ func (wfs *WFS) tryRoutedLock(ctx context.Context, holder lockHolder, lk posixlo
 // holder's turn. After an error the lock may be granted.
 func (wfs *WFS) lockKey(ctx context.Context, key string, holder lockHolder, lk posixlock.Range, fh uint64) (*filer_pb.PosixLockResponse, error) {
 	defer wfs.changeTurn(holder, key)()
+	if _, found := wfs.lockedHere(key, lk); found {
+		return &filer_pb.PosixLockResponse{HasConflict: true}, nil
+	}
+	changedTsNs, afterTsNs := wfs.changeUnder(holder, key, lk), int64(0)
 	asked, lowered := wfs.posixKeys.asked(holder, key, lk)
 	needed := len(asked)
 	asked = append(asked, lowered...)
 	for n, part := range asked {
-		resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, part)
+		resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, part, changedTsNs)
 		if resp.GetGranted() {
+			afterTsNs = max(afterTsNs, resp.AfterTsNs)
 			continue
 		}
 		if n >= needed && !resp.GetHasConflict() {
@@ -302,7 +376,7 @@ func (wfs *WFS) lockKey(ctx context.Context, key string, holder lockHolder, lk p
 		if err != nil {
 			wfs.posixKeys.add(holder, key, fh)
 		}
-		if n > 0 && !wfs.giveUp(context.Background(), key, wfs.posixKeys.leftover(holder, key, wfs.posixSid)) {
+		if n > 0 && !wfs.giveUp(context.Background(), key, wfs.posixKeys.leftover(holder, key, wfs.posixSid), 0) {
 			wfs.posixUnsettled.Store(keyOfHolder{holder, key}, struct{}{})
 		}
 		return resp, err
@@ -311,7 +385,93 @@ func (wfs *WFS) lockKey(ctx context.Context, key string, holder lockHolder, lk p
 		wfs.posixOwn.Track(key, part)
 	}
 	wfs.posixKeys.add(holder, key, fh, lk)
-	return &filer_pb.PosixLockResponse{Granted: true}, nil
+	return &filer_pb.PosixLockResponse{Granted: true, AfterTsNs: afterTsNs}, nil
+}
+
+// givesUpWriteLock reports whether lk takes the place of a write lock that holder
+// has on key, or of a part of one.
+func (wfs *WFS) givesUpWriteLock(holder lockHolder, key string, lk posixlock.Range) bool {
+	return lk.Type != posixlock.Write && slices.ContainsFunc(wfs.posixKeys.locks(holder, key), func(own posixlock.Range) bool {
+		_, both := overlapOf(own, lk)
+		return both && own.Type == posixlock.Write
+	})
+}
+
+// changeUnder is what the filer is to tell the next holder of a lock on key when lk
+// takes the place of holder's: how far this mount's changes go, if it may have made
+// some under a write lock.
+func (wfs *WFS) changeUnder(holder lockHolder, key string, lk posixlock.Range) (tsNs int64) {
+	if wfs.sharedFileLocks() && wfs.givesUpWriteLock(holder, key, lk) {
+		return wfs.ownChangeTsNs.Load()
+	}
+	return 0
+}
+
+// storeLockedFile stores the open file that lk is for, if other machines need it: what
+// was written under a write lock that lk gives up, for the next one who gets the lock to
+// read, and a file that is new, or else another machine makes and locks one of its own.
+// As with NFS, the lock call does not fail with it: an fsync or the close tells.
+func (wfs *WFS) storeLockedFile(in *fuse.LkIn, holder lockHolder, lk posixlock.Range) {
+	if !wfs.sharedFileLocks() {
+		return
+	}
+	fh, open := wfs.fhMap.FindFileHandle(in.NodeId)
+	if !open {
+		return
+	}
+	// With -dlm as well, the open of a new file has its name already.
+	isNew := lk.Type != posixlock.Unlock && wfs.lockClient == nil && fh.unpublishedCreate()
+	if !isNew && !slices.ContainsFunc(wfs.posixKeys.of(holder), func(key string) bool { return wfs.givesUpWriteLock(holder, key, lk) }) {
+		return
+	}
+	// For no open file: bytes that an O_APPEND one has lost are for its close to tell.
+	if status := wfs.flushAndFollow(fh, 0, in.Uid, in.Gid, false); status != fuse.OK {
+		glog.Warningf("lock %s: what was written is not stored: %v", fh.FullPath(), status)
+	}
+}
+
+// noteOwnChange remembers how far this mount's own changes go in the metadata log.
+// Whoever gets a write lock after this mount follows the log up to there. No other
+// position will do: a mount is not told of what it changed itself.
+func (wfs *WFS) noteOwnChange(event *filer_pb.SubscribeMetadataResponse) {
+	var tsNs int64
+	switch {
+	case event.GetEventNotification() == nil:
+	case filer_pb.IsRename(event):
+		// The answer to a rename carries a position from after its event, which the
+		// log gets to with a later change only.
+		tsNs = event.EventNotification.NewEntry.CommitTsNs
+	case event.MutationTsNs != 0: // else made up here, for an answer without the event
+		tsNs = event.TsNs
+	}
+	for was := wfs.ownChangeTsNs.Load(); was < tsNs && !wfs.ownChangeTsNs.CompareAndSwap(was, tsNs); was = wfs.ownChangeTsNs.Load() {
+	}
+}
+
+// awaitPeerChanges waits until this mount has followed the metadata log to tsNs,
+// so that the program that got a lock on inode finds what the holders before it
+// changed.
+func (wfs *WFS) awaitPeerChanges(cancel <-chan struct{}, inode uint64, tsNs int64) {
+	if tsNs == 0 || !wfs.sharedFileLocks() {
+		return
+	}
+	deadline := time.Now().Add(posixLockFollowWait)
+	for wfs.metaCache.SubscribedTsNs() < tsNs {
+		if time.Now().After(deadline) {
+			glog.Warningf("a lock is granted, but the changes that its last holder made up to %v are not known here after %v", time.Unix(0, tsNs), posixLockFollowWait)
+			break
+		}
+		time.Sleep(posixLockFollowPoll)
+	}
+	wfs.metaCache.WaitForEntryInvalidationsWithin(time.Until(deadline))
+	if fh, open := wfs.fhMap.FindFileHandle(inode); open {
+		fh.formerEnd.await(cancel)
+	}
+	// What the kernel was told of the file before, such as its size, or that it still
+	// has a name, would be good for a second.
+	if wfs.fuseServer != nil {
+		kernelInodeNotify(wfs.fuseServer, inode, -1, 0)
+	}
 }
 
 // routedUnlock gives up what lk names of holder's locks, and reports whether the
@@ -338,16 +498,17 @@ func (wfs *WFS) routedUnlock(holder lockHolder, lk posixlock.Range, fh uint64) (
 // unlockKey is routedUnlock for one key. The caller has the holder's turn.
 func (wfs *WFS) unlockKey(ctx context.Context, key string, holder lockHolder, lk posixlock.Range) bool {
 	defer wfs.changeTurn(holder, key)()
+	changedTsNs := wfs.changeUnder(holder, key, lk)
 	free, reads := wfs.posixKeys.release(holder, key, lk)
 	for _, left := range reads {
 		// If this fails, the next renewal tells the filer.
 		wfs.posixOwn.Track(key, left)
-		if _, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, left); err != nil {
+		if _, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, left, changedTsNs); err != nil {
 			glog.V(1).Infof("lower the lock on %s: %v", key, err)
 		}
 	}
 	// The renewals do not name it any more, whether or not the filer hears of this.
-	if !wfs.giveUp(ctx, key, free) {
+	if !wfs.giveUp(ctx, key, free, changedTsNs) {
 		wfs.posixUnsettled.Store(keyOfHolder{holder, key}, struct{}{})
 		return false
 	}
@@ -356,12 +517,12 @@ func (wfs *WFS) unlockKey(ctx context.Context, key string, holder lockHolder, lk
 }
 
 // giveUp unlocks ranges on key, and reports whether the filer knows. The caller has
-// the turn to change locks there.
-func (wfs *WFS) giveUp(ctx context.Context, key string, ranges []posixlock.Range) (known bool) {
+// the turn to change locks there. changedTsNs is as for callPosixLock.
+func (wfs *WFS) giveUp(ctx context.Context, key string, ranges []posixlock.Range, changedTsNs int64) (known bool) {
 	known = true
 	for _, lk := range ranges {
 		wfs.posixOwn.Unlock(key, lk)
-		if _, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_UNLOCK, lk); err != nil {
+		if _, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_UNLOCK, lk, changedTsNs); err != nil {
 			glog.Warningf("unlock %s: %v", key, err)
 			known = false
 		}
@@ -380,7 +541,7 @@ func (wfs *WFS) settlePosixUnlocks() {
 		held := left.(keyOfHolder)
 		defer wfs.holderTurn(held.lockHolder)()
 		defer wfs.changeTurn(held.lockHolder, held.key)()
-		if wfs.giveUp(context.Background(), held.key, wfs.posixKeys.leftover(held.lockHolder, held.key, wfs.posixSid)) {
+		if wfs.giveUp(context.Background(), held.key, wfs.posixKeys.leftover(held.lockHolder, held.key, wfs.posixSid), 0) {
 			wfs.posixUnsettled.Delete(left)
 			wfs.posixKeys.dropEmpty(held.lockHolder, held.key)
 		}
@@ -465,11 +626,17 @@ func posixPollAcquire(cancel <-chan struct{}, try func() (bool, error)) fuse.Sta
 }
 
 // crossMountLocks reports whether advisory locks are routed to the inode's owner
-// filer rather than served from the per-mount local table. It tracks -dlm: lock
-// coordination rides the same switch as whole-file write coordination, and is
-// off under writeback cache (which implies single-writer, so lockClient is nil).
+// filer rather than served from the per-mount local table: with -dlm, where lock
+// coordination rides the same switch as whole-file write coordination, or with
+// -dlm.locks. Not under writeback cache, which implies single-writer (lockClient is
+// nil then).
 func (wfs *WFS) crossMountLocks() bool {
-	return wfs.lockClient != nil
+	return wfs.lockClient != nil || wfs.sharedFileLocks()
+}
+
+// sharedFileLocks reports whether -dlm.locks is in effect, alone or with -dlm.
+func (wfs *WFS) sharedFileLocks() bool {
+	return wfs.option.SharedFileLocks && !wfs.option.WritebackCache
 }
 
 // releasePosixOwner / releaseFlockOwner / hasPosixOwner dispatch to the routed
@@ -533,6 +700,10 @@ const posixKeepaliveConcurrency = 32
 // sweepers reclaim its locks after the TTL.
 func (wfs *WFS) loopRenewPosixLeases() {
 	go wfs.loopSettlePosixLocks()
+	if wfs.sharedFileLocks() {
+		// For the locks that a mount which this one took over kept to itself.
+		wfs.renewPosixLeases()
+	}
 	ticker := time.NewTicker(posixKeepaliveInterval)
 	defer ticker.Stop()
 	for range ticker.C {
@@ -593,7 +764,7 @@ func (wfs *WFS) renewPosixLease(key string) {
 	if len(locks) == 0 {
 		return
 	}
-	resp, err := wfs.callPosixLock(context.Background(), key, filer_pb.PosixLockOp_KEEP_ALIVE, posixlock.Range{Sid: wfs.posixSid}, locks...)
+	resp, err := wfs.callPosixLock(context.Background(), key, filer_pb.PosixLockOp_KEEP_ALIVE, posixlock.Range{Sid: wfs.posixSid}, 0, locks...)
 	if err != nil {
 		glog.V(2).Infof("posix reassert %s: %v", key, err)
 		return

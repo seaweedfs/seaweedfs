@@ -85,13 +85,14 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 			}
 			if !req.IsMoved {
 				forwarded := &filer_pb.PosixLockRequest{
-					Key:     req.Key,
-					IsMoved: true,
-					Op:      req.Op,
-					Lock:    req.Lock,
-					Locks:   req.Locks,
-					Leased:  req.Leased,
-					Round:   req.Round,
+					Key:         req.Key,
+					IsMoved:     true,
+					Op:          req.Op,
+					Lock:        req.Lock,
+					Locks:       req.Locks,
+					Leased:      req.Leased,
+					Round:       req.Round,
+					ChangedTsNs: req.ChangedTsNs,
 				}
 				glog.V(4).InfofCtx(ctx, "PosixLock %s op=%v: forwarding to owner %s", req.Key, req.Op, owner)
 				var resp *filer_pb.PosixLockResponse
@@ -128,6 +129,11 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 		return &filer_pb.PosixLockResponse{}, status.Errorf(codes.DeadlineExceeded, "posix lock %s: %v came too late", req.Key, req.Op)
 	}
 
+	// Before the lock is free: its next holder asks for the change.
+	if req.ChangedTsNs > 0 {
+		fs.posixLocks.NoteChange(req.Key, session, req.ChangedTsNs)
+	}
+
 	resp := &filer_pb.PosixLockResponse{}
 	switch req.Op {
 	case filer_pb.PosixLockOp_TRY_LOCK:
@@ -150,6 +156,7 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 			return &filer_pb.PosixLockResponse{}, status.Error(codes.Unauthenticated, err.Error())
 		} else if granted {
 			resp.Granted = true
+			resp.AfterTsNs = fs.posixLocks.ChangedByOthers(req.Key, session)
 		} else {
 			resp.HasConflict = true
 			resp.Conflict = posixRangeToPb(c)
