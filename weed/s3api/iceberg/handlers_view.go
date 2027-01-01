@@ -201,7 +201,7 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 	}
 	createReq.MetadataLocation = metadataLocation
 	discardStaged := func() {
-		s.discardStagedMetadata(r.Context(), metadataBucket, metadataPath, metadataFileName, metadataLocation, stageToken)
+		s.discardStagedMetadata(r.Context(), s3tables.GetTablePath(bucketName, flattenNamespacePath(namespace), req.Name), metadataBucket, metadataPath, metadataFileName, metadataLocation, stageToken)
 		s.cleanupRefusedCreate(r.Context(), metadataBucket, metadataPath)
 	}
 
