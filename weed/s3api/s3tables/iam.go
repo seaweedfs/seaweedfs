@@ -9,6 +9,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
@@ -337,24 +338,18 @@ func buildIAMRequestContext(r *http.Request, claims map[string]interface{}, requ
 		ctx["referer"] = referer
 	}
 	for k, v := range claims {
-		if strings.HasPrefix(k, "jwt:") {
-			if _, exists := ctx[k]; !exists {
+		if name, prefixed := strings.CutPrefix(k, "jwt:"); prefixed {
+			// It does not stand in for the claim of that name.
+			if _, exists := claims[name]; !exists {
 				ctx[k] = v
 			}
-		}
-	}
-	for k, v := range claims {
-		if strings.HasPrefix(k, "jwt:") {
 			continue
 		}
 		// A claim may not stand in for a key the request or catalog lacks.
-		if _, exists := ctx[k]; !exists && !tableConditionKey(k) {
+		if _, exists := ctx[k]; !exists && !policy_engine.ServerConditionKey(k) {
 			ctx[k] = v
 		}
-		jwtKey := "jwt:" + k
-		if _, exists := ctx[jwtKey]; !exists {
-			ctx[jwtKey] = v
-		}
+		ctx["jwt:"+k] = v
 	}
 	if len(ctx) == 0 {
 		return nil
