@@ -108,12 +108,12 @@ func TestIamApiCreateAccessKeyTargeted(t *testing.T) {
 	assert.Equal(t, *out.CreateAccessKeyResult.AccessKey.AccessKeyId, ident.Credentials[0].AccessKey)
 }
 
-// CreateAccessKey for a user the store does not know still needs the full save:
-// the handler creates the identity in the config, so there is no existing
-// record to write a key into.
-func TestIamApiCreateAccessKeyUnknownUserFallsBack(t *testing.T) {
-	srv, cm, counter, _ := targetedIamApiServer()
+// CreateAccessKey creates a user the store does not know, which gets nothing of an
+// earlier user of that name.
+func TestIamApiCreateAccessKeyCreatesAnUnknownUser(t *testing.T) {
+	srv, cm, counter, rec := targetedIamApiServer()
 	ctx := context.Background()
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"ghost"}}))
 
 	req, _ := iam.New(session.New()).CreateAccessKeyRequest(&iam.CreateAccessKeyInput{UserName: aws.String("ghost")})
 	_ = req.Build()
@@ -122,10 +122,55 @@ func TestIamApiCreateAccessKeyUnknownUserFallsBack(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.Code)
 
-	assert.Equal(t, 1, counter.putCalled)
+	assert.Equal(t, 0, counter.putCalled)
+	assert.Equal(t, 0, rec.saves)
 	ident, err := cm.GetUser(ctx, "ghost")
 	require.NoError(t, err)
 	assert.Len(t, ident.Credentials, 1)
+	g, err := cm.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	assert.Empty(t, g.Members)
+}
+
+// The admin UI and the shell do not list a service account with its parent.
+func TestIamApiDeleteUserRefusedWithServiceAccounts(t *testing.T) {
+	srv, cm, _, rec := targetedIamApiServer()
+	ctx := context.Background()
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	require.NoError(t, cm.CreateServiceAccount(ctx, &iam_pb.ServiceAccount{Id: "sa:alice:1", ParentUser: "alice"}))
+
+	req, _ := iam.New(session.New()).DeleteUserRequest(&iam.DeleteUserInput{UserName: aws.String("alice")})
+	_ = req.Build()
+	resp, err := executeRequestWith(srv, req.HTTPRequest, nil)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusConflict, resp.Code)
+	assert.Equal(t, 0, rec.deleteUsers)
+	_, err = cm.GetUser(ctx, "alice")
+	require.NoError(t, err)
+}
+
+func TestIamApiRenamedUserInheritsNothing(t *testing.T) {
+	srv, cm, _, _ := targetedIamApiServer()
+	ctx := context.Background()
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice"}}))
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "ops", Members: []string{"carol"}}))
+	require.NoError(t, cm.CreateServiceAccount(ctx, &iam_pb.ServiceAccount{Id: "sa:carol:1", ParentUser: "carol"}))
+
+	req, _ := iam.New(session.New()).UpdateUserRequest(&iam.UpdateUserInput{UserName: aws.String("alice"), NewUserName: aws.String("carol")})
+	_ = req.Build()
+	out := UpdateUserResponse{}
+	resp, err := executeRequestWith(srv, req.HTTPRequest, &out)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body)
+
+	for group, members := range map[string][]string{"devs": {"carol"}, "ops": {}} {
+		g, err := cm.GetGroup(ctx, group)
+		require.NoError(t, err)
+		assert.ElementsMatch(t, members, g.Members, group)
+	}
+	_, err = cm.GetServiceAccount(ctx, "sa:carol:1")
+	require.ErrorIs(t, err, credential.ErrServiceAccountNotFound)
 }
 
 func TestIamApiDeleteAccessKeyTargeted(t *testing.T) {

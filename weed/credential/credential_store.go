@@ -14,6 +14,7 @@ import (
 var (
 	ErrUserNotFound           = errors.New("user not found")
 	ErrUserAlreadyExists      = errors.New("user already exists")
+	ErrUserHasServiceAccounts = errors.New("user has service accounts")
 	ErrAccessKeyNotFound      = errors.New("access key not found")
 	ErrServiceAccountNotFound = errors.New("service account not found")
 	ErrPolicyNotFound         = errors.New("policy not found")

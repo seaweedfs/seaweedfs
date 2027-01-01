@@ -165,3 +165,78 @@ func TestIamGrpc_DeleteStaticUserKeepsPoliciesAndGroups(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"alice", "bob", "carol"}, g.Members)
 }
+
+func TestIamGrpc_DeleteUserRefusedWithServiceAccounts(t *testing.T) {
+	s, ctx, store := newDeleteUserTestServer(t)
+	require.NoError(t, store.CreateServiceAccount(ctx, &iam_pb.ServiceAccount{Id: "sa:alice:1", ParentUser: "alice"}))
+
+	_, err := s.DeleteUser(ctx, &iam_pb.DeleteUserRequest{Username: "alice"})
+	requireCode(t, err, codes.FailedPrecondition)
+	_, err = store.GetUser(ctx, "alice")
+	require.NoError(t, err)
+	g, err := store.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	require.Equal(t, []string{"alice", "bob"}, g.Members)
+
+	require.NoError(t, store.DeleteServiceAccount(ctx, "sa:alice:1"))
+	_, err = s.DeleteUser(ctx, &iam_pb.DeleteUserRequest{Username: "alice"})
+	require.NoError(t, err)
+}
+
+// Earlier versions left these behind.
+func TestIamGrpc_NewUserInheritsNothing(t *testing.T) {
+	for name, create := range map[string]func(s *IamGrpcServer, ctx context.Context, name string) error{
+		"CreateUser": func(s *IamGrpcServer, ctx context.Context, name string) error {
+			_, err := s.CreateUser(ctx, &iam_pb.CreateUserRequest{Identity: &iam_pb.Identity{Name: name}})
+			return err
+		},
+		"PutConfiguration": func(s *IamGrpcServer, ctx context.Context, name string) error {
+			_, err := s.PutConfiguration(ctx, &iam_pb.PutConfigurationRequest{Configuration: &iam_pb.S3ApiConfiguration{
+				Identities: []*iam_pb.Identity{{Name: "alice"}, {Name: "bob"}, {Name: name}},
+				Groups:     []*iam_pb.Group{{Name: "devs", Members: []string{"alice", "bob"}, PolicyNames: []string{"p"}}},
+			}})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, ctx, store := newDeleteUserTestServer(t)
+			require.NoError(t, store.PutUserInlinePolicy(ctx, "carol", "old", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+			require.NoError(t, store.CreateServiceAccount(ctx, &iam_pb.ServiceAccount{Id: "sa:carol:1", ParentUser: "carol"}))
+			require.NoError(t, store.CreateServiceAccount(ctx, &iam_pb.ServiceAccount{Id: "sa:bob:1", ParentUser: "bob"}))
+			g, err := store.GetGroup(ctx, "devs")
+			require.NoError(t, err)
+			g.Members = append(g.Members, "carol")
+			require.NoError(t, store.UpdateGroup(ctx, g))
+
+			require.NoError(t, create(s, ctx, "carol"))
+
+			names, err := store.ListUserInlinePolicies(ctx, "carol")
+			require.NoError(t, err)
+			require.Empty(t, names)
+			names, err = store.ListUserInlinePolicies(ctx, "bob")
+			require.NoError(t, err)
+			require.Equal(t, []string{"rw"}, names, "another user's policies must stay")
+			g, err = store.GetGroup(ctx, "devs")
+			require.NoError(t, err)
+			require.Equal(t, []string{"alice", "bob"}, g.Members)
+			_, err = store.GetServiceAccount(ctx, "sa:carol:1")
+			require.ErrorIs(t, err, credential.ErrServiceAccountNotFound)
+			if name == "CreateUser" {
+				_, err = store.GetServiceAccount(ctx, "sa:bob:1")
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestIamGrpc_CreatingAnExistingUserKeepsWhatItHas(t *testing.T) {
+	s, ctx, store := newDeleteUserTestServer(t)
+	_, err := s.CreateUser(ctx, &iam_pb.CreateUserRequest{Identity: &iam_pb.Identity{Name: "alice"}})
+	requireCode(t, err, codes.AlreadyExists)
+	names, err := store.ListUserInlinePolicies(ctx, "alice")
+	require.NoError(t, err)
+	require.Equal(t, []string{"rw"}, names)
+	g, err := store.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	require.Equal(t, []string{"alice", "bob"}, g.Members)
+}

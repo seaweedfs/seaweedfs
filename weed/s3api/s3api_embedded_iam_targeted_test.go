@@ -530,6 +530,41 @@ func TestEmbeddedIamDeleteUserTargeted(t *testing.T) {
 	require.NoError(t, err, "other identities must be untouched")
 }
 
+// The admin UI and the shell do not list a service account with its parent.
+func TestEmbeddedIamDeleteUserRefusedWithServiceAccounts(t *testing.T) {
+	api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
+		{Name: "alice"}, {Name: "bob", ServiceAccountIds: []string{"sa:bob:gone"}},
+	}})
+	ctx := context.Background()
+	require.NoError(t, api.credentialManager.CreateServiceAccount(ctx, &iam_pb.ServiceAccount{Id: "sa:alice:1", ParentUser: "alice"}))
+
+	_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"DeleteUser"}, "UserName": {"alice"}}, false, "")
+	require.NotNil(t, iamErr)
+	require.Equal(t, iam.ErrCodeDeleteConflictException, iamErr.Code)
+	require.Equal(t, 0, rec.deleteUsers)
+
+	executeAction(t, api, url.Values{"Action": {"DeleteUser"}, "UserName": {"bob"}})
+}
+
+func TestEmbeddedIamRenamedUserInheritsNothing(t *testing.T) {
+	api, _ := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "alice"}}})
+	ctx := context.Background()
+	cm := api.credentialManager
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice"}}))
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "ops", Members: []string{"carol"}}))
+	require.NoError(t, cm.CreateServiceAccount(ctx, &iam_pb.ServiceAccount{Id: "sa:carol:1", ParentUser: "carol"}))
+
+	executeAction(t, api, url.Values{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"carol"}})
+
+	for group, members := range map[string][]string{"devs": {"carol"}, "ops": {}} {
+		g, err := cm.GetGroup(ctx, group)
+		require.NoError(t, err)
+		assert.ElementsMatch(t, members, g.Members, group)
+	}
+	_, err := cm.GetServiceAccount(ctx, "sa:carol:1")
+	require.ErrorIs(t, err, credential.ErrServiceAccountNotFound)
+}
+
 // TestEmbeddedIamTargetedSkipPersist: skipPersist must suppress the targeted
 // write exactly like it suppresses the full save.
 // busyStore has another server create a user each time the configuration is loaded.
