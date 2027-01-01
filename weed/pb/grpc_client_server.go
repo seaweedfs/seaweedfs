@@ -371,6 +371,12 @@ func GrpcDial(ctx context.Context, address string, waitForReady bool, opts ...gr
 			grpc.MaxCallRecvMsgSize(Max_Message_Size),
 			grpc.WaitForReady(waitForReady),
 		),
+		// Fixed windows, as large as those of the servers, which is also the most that
+		// gRPC lets a window grow to. To find a size by itself, it sends a ping with
+		// the data that it gets, so that each small message, such as an event that
+		// hundreds of clients follow, wakes the server again for the ping of every one.
+		grpc.WithStaticStreamWindowSize(16*1024*1024),
+		grpc.WithStaticConnWindowSize(16*1024*1024),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
 			Time:    GrpcKeepAliveTime,    // client ping server if no activity for this long
 			Timeout: GrpcKeepAliveTimeout, // ping timeout
