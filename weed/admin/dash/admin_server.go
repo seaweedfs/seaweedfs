@@ -177,6 +177,8 @@ type AdminServer struct {
 	// (s3.public_endpoint); discovered S3 servers are the fallback.
 	s3PublicEndpoint string
 
+	loginLimiter loginLimiter
+
 	// uploadMaxSize caps the total bytes of one file browser upload; 0 means no limit.
 	uploadMaxSize int64
 }

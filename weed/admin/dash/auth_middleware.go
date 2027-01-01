@@ -3,6 +3,8 @@ package dash
 import (
 	"crypto/subtle"
 	"net/http"
+	"net/url"
+	"time"
 
 	"github.com/gorilla/sessions"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -35,6 +37,12 @@ func (s *AdminServer) HandleLogin(store sessions.Store, adminUser, adminPassword
 		loginUsername := r.FormValue("username")
 		loginPassword := r.FormValue("password")
 
+		attempt := loginAttemptKey(r, loginUsername)
+		if !s.loginLimiter.take(attempt, time.Now()) {
+			redirectToLogin(w, r, "Too many failed logins. Please try again in a minute.")
+			return
+		}
+
 		var role string
 		var authenticated bool
 
@@ -49,6 +57,7 @@ func (s *AdminServer) HandleLogin(store sessions.Store, adminUser, adminPassword
 		}
 
 		if authenticated {
+			s.loginLimiter.reset(attempt)
 			for key := range session.Values {
 				delete(session.Values, key)
 			}
@@ -93,4 +102,12 @@ func (s *AdminServer) HandleLogout(store sessions.Store, w http.ResponseWriter, 
 		glog.Warningf("Failed to save session during logout: %v", err)
 	}
 	http.Redirect(w, r, prefix+"/login", http.StatusSeeOther)
+}
+
+func redirectToLogin(w http.ResponseWriter, r *http.Request, message string) {
+	target := P(r.Context(), "/login")
+	if message != "" {
+		target += "?error=" + url.QueryEscape(message)
+	}
+	http.Redirect(w, r, target, http.StatusSeeOther)
 }
