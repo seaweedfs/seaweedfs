@@ -2,9 +2,16 @@ package shell
 
 import (
 	"bytes"
+	"context"
+	"net"
+	"strings"
 	"testing"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 )
 
 func TestPrintClusterInfo(t *testing.T) {
@@ -319,5 +326,40 @@ func TestPrintFilesInfo(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("#%d: got %v, want %v", i, got, tc.want)
 		}
+	}
+}
+
+type ecShardsInfoServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+}
+
+func (ecShardsInfoServer) VolumeEcShardsInfo(context.Context, *volume_server_pb.VolumeEcShardsInfoRequest) (*volume_server_pb.VolumeEcShardsInfoResponse, error) {
+	return &volume_server_pb.VolumeEcShardsInfoResponse{FileCount: 2, FileDeletedCount: 3, VolumeSize: 500}, nil
+}
+
+func TestClusterStatusFilesOfEcVolume(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	volume_server_pb.RegisterVolumeServerServer(srv, ecShardsInfoServer{})
+	go srv.Serve(lis)
+	defer srv.Stop()
+
+	var buf bytes.Buffer
+	sp := &ClusterStatusPrinter{writer: &buf, topology: &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		RackInfos: []*master_pb.RackInfo{{DataNodeInfos: []*master_pb.DataNodeInfo{{
+			Id:        "127.0.0.1:8080",
+			GrpcPort:  uint32(lis.Addr().(*net.TCPAddr).Port),
+			DiskInfos: map[string]*master_pb.DiskInfo{"": {EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{{Id: 10}}}},
+		}}}},
+	}}}}
+	if err := sp.loadFileStats(&CommandEnv{option: &ShellOptions{GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())}}); err != nil {
+		t.Fatal(err)
+	}
+	sp.printFilesInfo()
+	if want := "EC:      5 file(s), 2 readable (40.00%), 3 deleted (60.00%)"; !strings.Contains(buf.String(), want) {
+		t.Errorf("want %q in:\n%s", want, buf.String())
 	}
 }

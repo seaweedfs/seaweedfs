@@ -301,9 +301,10 @@ func (sp *ClusterStatusPrinter) loadFileStats(commandEnv *CommandEnv) error {
 								statsMu.Lock()
 								defer statsMu.Unlock()
 								if resp != nil {
+									// unlike VolumeStatus, this FileCount leaves out the deleted files
 									sp.ecVolumesStats[eci.Id] = &EcVolumeStats{
 										VolumeId:     eci.Id,
-										Files:        resp.FileCount,
+										Files:        resp.FileCount + resp.FileDeletedCount,
 										FilesDeleted: resp.FileDeletedCount,
 										TotalSize:    resp.VolumeSize,
 									}
