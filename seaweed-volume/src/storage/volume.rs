@@ -26,7 +26,7 @@ use crate::storage::disk_queue::{self, DiskQueue};
 use crate::storage::idx;
 use crate::storage::io::{FileHead, read_exact_at};
 use crate::storage::io_error::{IoErrorTracker, StreakMark, is_storage_io_error};
-use crate::storage::needle::crc::CRC;
+use crate::storage::needle::crc::{CRC, TOMBSTONE_CHECKSUM};
 use crate::storage::needle::needle::{self, Needle, NeedleError, get_actual_size};
 use crate::storage::needle_map::sorted_file::SortedFileNeedleMap;
 use crate::storage::needle_map::{
@@ -5264,6 +5264,7 @@ impl Volume {
 
         // Write tombstone: append needle with empty data
         n.data = vec![];
+        n.checksum = TOMBSTONE_CHECKSUM;
         n.append_at_ns = get_append_at_ns(io.last_append_at_ns);
 
         let offset = if !self.has_remote_file() {
@@ -8289,6 +8290,7 @@ impl Volume {
                 let mut fake_del_needle = Needle {
                     id: key,
                     cookie: Cookie(0x12345678),
+                    checksum: TOMBSTONE_CHECKSUM,
                     append_at_ns: SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap()
