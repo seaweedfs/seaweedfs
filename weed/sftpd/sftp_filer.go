@@ -461,6 +461,7 @@ func (fs *SftpServer) renameEntry(absPath, absTarget string, replace bool) error
 			// delete, stays absent: the filer checks it under the rename
 			// locks, where a create cannot slip in.
 			FailIfTargetExists: !replace || requireAbsentTarget,
+			RefuseObjectLocked: true,
 		})
 		return err
 	})
