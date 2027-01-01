@@ -260,7 +260,12 @@ copying:
 		totalCopied+int64(in.OffOut),
 		int64(fhOut.entry.Attributes.FileSize),
 	))
+	// The kernel leaves the times to the mount, as it does for a write.
+	now := time.Now()
+	fhOut.entry.Attributes.Mtime, fhOut.entry.Attributes.MtimeNs = now.Unix(), int32(now.Nanosecond())
+	fhOut.entry.Attributes.Ctime, fhOut.entry.Attributes.CtimeNs = now.Unix(), int32(now.Nanosecond())
 	fhOut.dirtyMetadata.Store(true)
+	wfs.invalidateOpenMtimeCache(fhOut.inode)
 
 	written = uint32(totalCopied)
 	return written, fuse.OK

@@ -421,6 +421,41 @@ func TestStreamingCopyMarksOnlyAcceptedContentDirty(t *testing.T) {
 	}
 }
 
+// A copy into an existing file moves its times, or a backup that goes by them
+// passes the changed file over.
+func TestStreamingCopyMovesTheTimesOfTheTarget(t *testing.T) {
+	wfs := newCopyRangeTestWFS()
+	srcInode := wfs.inodeToPath.Lookup(util.FullPath("/src.txt"), 1, false, false, 0, true)
+	dstInode := wfs.inodeToPath.Lookup(util.FullPath("/dst.txt"), 1, false, false, 0, true)
+	srcHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, srcInode, &filer_pb.Entry{
+		Name:       "src.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, FileSize: 5, Inode: srcInode},
+		Content:    []byte("hello"),
+	}, 0, 0)
+	dstHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, dstInode, &filer_pb.Entry{
+		Name:       "dst.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, FileSize: 5, Mtime: 1000, Ctime: 1000, Inode: dstInode},
+		Content:    []byte("world"),
+	}, 0, 0)
+	t.Cleanup(dstHandle.dirtyPages.Destroy)
+
+	before := time.Now()
+	if written, status := wfs.CopyFileRange(make(chan struct{}), &fuse.CopyFileRangeIn{
+		FhIn:  uint64(srcHandle.fh),
+		FhOut: uint64(dstHandle.fh),
+		Len:   5,
+	}); status != fuse.OK || written != 5 {
+		t.Fatalf("CopyFileRange = %d, %v; want 5", written, status)
+	}
+	attributes := dstHandle.GetEntry().GetEntry().GetAttributes()
+	if mtime := time.Unix(attributes.Mtime, int64(attributes.MtimeNs)); mtime.Before(before) {
+		t.Errorf("mtime = %v after a copy at %v", mtime, before)
+	}
+	if ctime := time.Unix(attributes.Ctime, int64(attributes.CtimeNs)); ctime.Before(before) {
+		t.Errorf("ctime = %v after a copy at %v", ctime, before)
+	}
+}
+
 // Bytes the copy buffered before a page failed stay in the handle, so the
 // copy reports them and grows the destination over them.
 func TestStreamingCopyReportsPartlyBufferedCopy(t *testing.T) {
