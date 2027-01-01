@@ -702,14 +702,19 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 // may be told so: it owns the bucket or may read it. Any other caller gets the
 // answer for a missing bucket.
 func knowsBucket(principal, owner, bucketPolicy, bucketARN string, ctx *PolicyContext) bool {
-	return principal == owner && withinActionBoundary("GetTableBucket", ctx) ||
+	return isOwner(principal, owner, ctx) && withinActionBoundary("GetTableBucket", ctx) ||
 		CheckPermissionWithContext("GetTableBucket", principal, owner, bucketPolicy, bucketARN, ctx)
 }
 
 // knowsTable is knowsBucket for a table.
 func (h *S3TablesHandler) knowsTable(r *http.Request, filerClient FilerClient, table *filer_pb.Entry, bucketName, namespaceName, tableName, ownerAccountID string) bool {
-	if h.getAccountID(r) == ownerAccountID &&
-		withinActionBoundary("GetTable", &PolicyContext{ActionBoundary: h.actionBoundaryFor(r), TableBucketName: bucketName}) {
+	ctx := &PolicyContext{
+		TrustedIssuers:   h.trustedIssuers(r),
+		IsLocalAccountID: h.localAccountIDs,
+		ActionBoundary:   h.actionBoundaryFor(r),
+		TableBucketName:  bucketName,
+	}
+	if isOwner(h.getAccountID(r), ownerAccountID, ctx) && withinActionBoundary("GetTable", ctx) {
 		return true
 	}
 	mayRead, err := h.mayReadTable(r, filerClient, table, bucketName, namespaceName, tableName, ownerAccountID)

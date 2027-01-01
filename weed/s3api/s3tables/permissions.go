@@ -498,7 +498,7 @@ func checkPermission(operation, principal, owner, resourcePolicy, resourceARN st
 	}
 
 	// Owner always has permission.
-	if principal == owner || matchesLegacySubject(owner, principal, ctx) {
+	if isOwner(principal, owner, ctx) {
 		return true
 	}
 
@@ -685,6 +685,12 @@ func matchCaller(principalSpec interface{}, principal string, ctx *PolicyContext
 		}
 	}
 	return false
+}
+
+// isOwner reports whether principal is the stored owner, in its current or its
+// legacy form.
+func isOwner(principal, owner string, ctx *PolicyContext) bool {
+	return principal == owner || matchesLegacySubject(owner, principal, ctx)
 }
 
 // matchesLegacySubject reports whether a bare subject stored before issuer
