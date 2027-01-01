@@ -268,6 +268,9 @@ func (fs *FilerServer) lookupFileId(ctx context.Context, fileId string) (targetU
 }
 
 func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (resp *filer_pb.CreateEntryResponse, err error) {
+	if req.Entry == nil {
+		return nil, status.Error(codes.InvalidArgument, "an entry is required")
+	}
 
 	glog.V(4).InfofCtx(ctx, "CreateEntry %v/%v", req.Directory, req.Entry.Name)
 	if len(req.Entry.HardLinkId) > 0 {
@@ -2009,8 +2012,11 @@ func (fs *FilerServer) patchDemoteStamp(ctx context.Context, path util.FullPath,
 }
 
 func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	if req.Entry == nil {
+		return nil, status.Error(codes.InvalidArgument, "an entry is required")
+	}
 
-	glog.V(4).InfofCtx(ctx, "UpdateEntry %s/%s", req.GetDirectory(), req.GetEntry().GetName())
+	glog.V(4).InfofCtx(ctx, "UpdateEntry %s/%s", req.Directory, req.Entry.Name)
 	if len(req.Entry.HardLinkId) > 0 {
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s/%s with HardLinkId %x counter=%d", req.Directory, req.Entry.Name, req.Entry.HardLinkId, req.Entry.HardLinkCounter)
 	}
