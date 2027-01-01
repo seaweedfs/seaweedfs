@@ -321,6 +321,7 @@ func TestADeploymentThatComesBackIsLoggedAgain(t *testing.T) {
 	c.create("a", "b")
 	c.pass("a and b", "make a-r1", "make b-r1")
 	ran := maps.Clone(c.api.live)
+	ran[liveKey("b-r2")] = maps.Clone(ran[liveKey("b-r1")]) // two replicas, one line
 	c.open(t.TempDir())
 	c.create("a")
 	for times := 1; times < 4; times++ {
@@ -332,6 +333,7 @@ func TestADeploymentThatComesBackIsLoggedAgain(t *testing.T) {
 		c.logs("volume=\"a\" has the replica sw-blockvolume-a-r1 in Kubernetes", times)
 		c.logs("volume=\"b\" has replicas in Kubernetes and no record here", times)
 		c.operatorDeletes("b-r1")
+		c.operatorDeletes("b-r2")
 		c.pass("b is gone")
 		c.operatorDeletes("a-r1")
 		c.pass("a is gone too", "make a-r1")
@@ -505,7 +507,7 @@ func TestALauncherHasOneNamespace(t *testing.T) {
 	c.api.did = nil
 	for _, namespace := range []string{"apps", "\"\""} {
 		manifest := launcher.RenderedManifest{Name: "w", YAML: []byte("kind: Deployment\nmetadata:\n  name: w\n  namespace: " + namespace)}
-		if _, _, err := launcherWork(c.h, client, "ns", []launcher.RenderedManifest{manifest}); err == nil || len(c.api.did) != 0 {
+		if _, err := launcherWork(c.h, client, "ns", []launcher.RenderedManifest{manifest}); err == nil || len(c.api.did) != 0 {
 			t.Fatalf("namespace %s: did %q, err %v, want an error and nothing done", namespace, c.api.did, err)
 		}
 	}

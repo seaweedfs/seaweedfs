@@ -75,7 +75,7 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 		"core/launcher/k8s_client.go ListBlockVolumeDeployments":           true,
 		"core/launcher/k8s_reconciler.go DecodeRenderedDeploymentIdentity": true,
 		"core/launcher/k8s_reconciler.go SortLive":                         true,
-		"core/host/master/unknown_volume.go LeaveReplica":                  true,
+		"core/host/master/unknown_volume.go WhyItStays":                    true,
 		"cmd/blockmaster/launcher_replicas.go launcherWork":                true,
 	}
 	seen := map[string]bool{}

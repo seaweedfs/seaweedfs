@@ -89,9 +89,6 @@ and until it is gone no replica of any volume starts. What to do about it:
 - The volume was deleted just before blockmaster stopped, or while it had no
   record of it, or it is from before volumes had a `--layout-id`: delete the
   Deployment.
-- The volume was deleted with `sw-block ops chunk volume-delete`: wait, blockmaster
-  ends the replica once it has retired the volume's record
-  (`docs/operations-manual.md`, section 6).
 - The volume has a record, but not this replica, for example after it was moved:
   look first where it runs now. Delete the Deployment only if it is not the one in
   use.

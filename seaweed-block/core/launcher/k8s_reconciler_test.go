@@ -41,7 +41,7 @@ metadata:
 	result, err := ReconcileBlockVolumeDeployments(context.Background(), ReconcileDeploymentsInput{
 		Namespace: "default",
 		Desired:   []RenderedManifest{desired},
-		Existing: []DeploymentIdentity{
+		Delete: []DeploymentIdentity{
 			{
 				Namespace: "default",
 				Name:      "sw-blockvolume-pvc-old-r1",
@@ -187,7 +187,7 @@ func TestK8sReconciler_SkipsUnownedOrAmbiguousDeployments(t *testing.T) {
 	client := &recordingDeploymentClient{}
 	result, err := ReconcileBlockVolumeDeployments(context.Background(), ReconcileDeploymentsInput{
 		Namespace: "default",
-		Existing: []DeploymentIdentity{
+		Delete: []DeploymentIdentity{
 			{
 				Namespace: "default",
 				Name:      "user-app",

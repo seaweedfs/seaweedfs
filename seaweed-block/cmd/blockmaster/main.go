@@ -644,16 +644,11 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 			return err
 		}
 		namespace := cmp.Or(f.launcherNamespace, launcher.DefaultNamespace)
-		desired, existing, err := launcherWork(h, client, namespace, rendered)
+		work, err := launcherWork(h, client, namespace, rendered)
 		if err != nil {
 			return err
 		}
-		reconcileResult, err := launcher.ReconcileBlockVolumeDeployments(context.Background(), launcher.ReconcileDeploymentsInput{
-			Namespace: namespace,
-			Desired:   desired,
-			Existing:  existing,
-			Client:    client,
-		})
+		reconcileResult, err := launcher.ReconcileBlockVolumeDeployments(context.Background(), work)
 		if err != nil {
 			return err
 		}

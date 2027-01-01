@@ -44,7 +44,8 @@ type DeploymentClient interface {
 type ReconcileDeploymentsInput struct {
 	Namespace string
 	Desired   []RenderedManifest
-	Existing  []DeploymentIdentity
+	Existing  []DeploymentIdentity // what is there: it is not made again, and nothing more
+	Delete    []DeploymentIdentity // the only ones that are deleted (SortLive finds them)
 	Client    DeploymentClient
 }
 
@@ -63,15 +64,14 @@ type ReconcileDeploymentAction struct {
 }
 
 // ReconcileBlockVolumeDeployments applies desired generated blockvolume
-// Deployments and deletes only stale Deployments that are clearly owned by the
-// Seaweed Block launcher identity contract. Existing must not have a Deployment
-// that is not desired and may not be deleted (SortLive).
+// Deployments that do not exist, and deletes the ones in Delete that are clearly
+// owned by the Seaweed Block launcher identity contract. One that exists and is
+// not desired stays: that is no reason to delete it.
 func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeploymentsInput) (ReconcileDeploymentsResult, error) {
 	if in.Client == nil {
 		return ReconcileDeploymentsResult{}, fmt.Errorf("launcher: deployment client is required")
 	}
 	var result ReconcileDeploymentsResult
-	desiredKeys := make(map[string]bool, len(in.Desired))
 	existingByKey := make(map[string]DeploymentIdentity, len(in.Existing))
 	for _, existing := range in.Existing {
 		existingByKey[deploymentKey(existing)] = existing
@@ -90,7 +90,6 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 				manifest.Name, identity.Namespace, in.Namespace,
 			)
 		}
-		desiredKeys[deploymentKey(identity)] = true
 		if existing, ok := existingByKey[deploymentKey(identity)]; ok {
 			reason := "already-exists"
 			if existing.SpecReplicas != nil && *existing.SpecReplicas == 0 {
@@ -117,7 +116,7 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 		})
 	}
 
-	for _, existing := range in.Existing {
+	for _, existing := range in.Delete {
 		reason := skipDeleteReason(in.Namespace, existing)
 		if reason != "" {
 			result.Skipped++
@@ -127,9 +126,6 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 				Name:      existing.Name,
 				Reason:    reason,
 			})
-			continue
-		}
-		if desiredKeys[deploymentKey(existing)] {
 			continue
 		}
 		if err := in.Client.DeleteDeployment(ctx, existing); errors.Is(err, ErrNotTheListed) {
@@ -149,25 +145,25 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 	return result, nil
 }
 
-// SortLive returns what a pass deletes of the live Deployments of namespace, and
-// what it can only leave as it is. live must be all of them and planned the
-// whole plan: a manifest of another namespace is an error, as what runs there
-// was not listed.
+// SortLive sorts the live Deployments of namespace: those that are as planned,
+// those that may be deleted, and those that are not explained and stay. live must
+// be all of them and planned the whole plan: a manifest of another namespace is
+// an error, as what runs there was not listed.
 //
-// One that is planned with the layout id in its args is as it should be. One is
+// As planned is one with the planned layout id in its args. One may be
 // deleted only if this process has deleted the volume that it runs
 // (lifecycle.FileStore.WasDeleted). That the plan lacks it is no reason: the
 // records can be lost, older or incomplete.
-func SortLive(volumes *lifecycle.FileStore, namespace string, live []DeploymentIdentity, planned []RenderedManifest) (deleted, unexplained []DeploymentIdentity, err error) {
+func SortLive(volumes *lifecycle.FileStore, namespace string, live []DeploymentIdentity, plan []RenderedManifest) (asPlanned, deletable, unexplained []DeploymentIdentity, err error) {
 	inUse := map[lifecycle.VolumeIdentity]bool{}
 	plannedID := map[string]string{}
-	for _, manifest := range planned {
+	for _, manifest := range plan {
 		d, err := DecodeRenderedDeploymentIdentity(manifest)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if d.Namespace != namespace {
-			return nil, nil, fmt.Errorf("launcher: manifest %s is for namespace %q, and the launcher has %q only", manifest.Name, d.Namespace, namespace)
+			return nil, nil, nil, fmt.Errorf("launcher: manifest %s is for namespace %q, and the launcher has %q only", manifest.Name, d.Namespace, namespace)
 		}
 		plannedID[deploymentKey(d)] = d.LayoutID
 		// A volume can be deleted after the plan was made: this pass may
@@ -181,14 +177,15 @@ func SortLive(volumes *lifecycle.FileStore, namespace string, live []DeploymentI
 		id, isPlanned := plannedID[deploymentKey(d)]
 		switch {
 		case clear && isPlanned && id == d.LayoutID:
+			asPlanned = append(asPlanned, d)
 		case clear && volumes.WasDeleted(runs):
-			deleted = append(deleted, d)
+			deletable = append(deletable, d)
 		default:
 			unexplained = append(unexplained, d)
 		}
 	}
 	volumes.ForgetDeleted(inUse)
-	return deleted, unexplained, nil
+	return asPlanned, deletable, unexplained, nil
 }
 
 func skipDeleteReason(managedNamespace string, identity DeploymentIdentity) string {

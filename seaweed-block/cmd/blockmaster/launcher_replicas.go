@@ -10,27 +10,29 @@ import (
 var newDeploymentClient = launcher.NewInClusterDeploymentClient // a test has a server of its own
 
 // launcherWork returns what a launcher pass brings into line: the Deployments
-// that are wanted and those that are there. If one is there that is not wanted,
+// that are wanted, those that are there, and those to delete. If one is there that is not wanted,
 // the records can be others than those that it was started from. Nobody here
 // knows its ports then, and a new volume can get them: its primary would write to
 // a replica of the other volume. So the pass starts nothing, and ends only the
 // replicas of volumes that this blockmaster has deleted.
-func launcherWork(h *master.Host, client *launcher.KubernetesDeploymentClient, namespace string, wanted []launcher.RenderedManifest) ([]launcher.RenderedManifest, []launcher.DeploymentIdentity, error) {
+func launcherWork(h *master.Host, client *launcher.KubernetesDeploymentClient, namespace string, wanted []launcher.RenderedManifest) (launcher.ReconcileDeploymentsInput, error) {
+	work := launcher.ReconcileDeploymentsInput{Namespace: namespace, Client: client}
 	existing, err := client.ListBlockVolumeDeployments(context.Background(), namespace)
 	if err != nil {
-		return nil, nil, err
+		return work, err
 	}
-	deleted, unexplained, err := launcher.SortLive(h.Lifecycle().Volumes, namespace, existing, wanted)
+	asPlanned, deletable, unexplained, err := launcher.SortLive(h.Lifecycle().Volumes, namespace, existing, wanted)
 	if err != nil {
-		return nil, nil, err
+		return work, err
 	}
+	var lines []string
 	for _, d := range unexplained {
-		if volumeID := d.Labels[launcher.LabelVolume]; volumeID == "" || !h.LeaveUnknownVolume(volumeID) {
-			h.LeaveReplica(d.Namespace, d.Name, volumeID, d.LayoutID)
-		}
+		lines = append(lines, h.WhyItStays(d.Namespace, d.Name, d.Labels[launcher.LabelVolume], d.LayoutID))
 	}
-	if len(deleted)+len(unexplained) > 0 {
-		return nil, deleted, nil
+	h.LogWhatStays(lines)
+	work.Existing, work.Delete = existing, deletable
+	if len(asPlanned) == len(existing) {
+		work.Desired = wanted
 	}
-	return wanted, existing, nil
+	return work, nil
 }
