@@ -25,6 +25,9 @@ service SeaweedIdentityAccessManagement {
     rpc DeleteAccessKey (DeleteAccessKeyRequest) returns (DeleteAccessKeyResponse);
     rpc GetUserByAccessKey (GetUserByAccessKeyRequest) returns (GetUserByAccessKeyResponse);
     
+    // Group Management. GetConfiguration returns the groups.
+    rpc ChangeGroup (ChangeGroupRequest) returns (ChangeGroupResponse);
+
     // Policy Management
     rpc PutPolicy (PutPolicyRequest) returns (PutPolicyResponse);
     rpc GetPolicy (GetPolicyRequest) returns (GetPolicyResponse);
@@ -465,4 +468,12 @@ message RemoveGroupRequest {
 }
 
 message RemoveGroupResponse {
+}
+
+message ChangeGroupRequest {
+    Group stored = 1;                  // The group as it was read, or unset to create it. Answer ABORTED unless it is stored like this
+    Group group = 2;                   // The group as it is to be stored, or unset to delete it
+}
+
+message ChangeGroupResponse {
 }
