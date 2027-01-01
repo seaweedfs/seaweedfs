@@ -34,8 +34,9 @@ type pulseRecordingStream struct {
 	ctx        context.Context
 	registered bool
 
-	mu     sync.Mutex
-	pulses int
+	mu       sync.Mutex
+	pulses   int
+	warmedUp int
 }
 
 func (s *pulseRecordingStream) Context() context.Context { return s.ctx }
@@ -50,10 +51,12 @@ func (s *pulseRecordingStream) Recv() (*master_pb.KeepConnectedRequest, error) {
 }
 
 func (s *pulseRecordingStream) Send(resp *master_pb.KeepConnectedResponse) error {
-	if resp.VolumeLocation == nil && resp.ClusterNodeUpdate == nil && resp.LockRingUpdate == nil {
-		s.mu.Lock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if resp.WarmedUp {
+		s.warmedUp++
+	} else if resp.VolumeLocation == nil && resp.ClusterNodeUpdate == nil && resp.LockRingUpdate == nil {
 		s.pulses++
-		s.mu.Unlock()
 	}
 	return nil
 }
