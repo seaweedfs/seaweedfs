@@ -118,8 +118,7 @@ func (s *Server) handleOAuthTokens(w http.ResponseWriter, r *http.Request) {
 		s.handleTokenExchange(w, r)
 		return
 	default:
-		writeOAuthError(w, http.StatusBadRequest, "unsupported_grant_type",
-			fmt.Sprintf("Unsupported grant_type: %s", grantType))
+		writeOAuthError(w, http.StatusBadRequest, "unsupported_grant_type", "Unsupported grant_type")
 		return
 	}
 

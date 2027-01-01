@@ -1500,7 +1500,7 @@ func (h *STSHandlers) writeSTSErrorResponse(w http.ResponseWriter, r *http.Reque
 
 	message := errInfo.Message
 	if err != nil {
-		message = err.Error()
+		message = s3err.ErrorText(err.Error())
 	}
 
 	response := STSErrorResponse{
