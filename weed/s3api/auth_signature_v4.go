@@ -581,8 +581,12 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	// Token attributes reach the request context; only the bearer path asserts trusted issuers.
 	delete(claims, "seaweed:oidc-issuers")
 	delete(claims, s3_constants.SessionOwnersClaim)
-	if owner != "" && !userIsAdmin {
+	if owner != "" {
 		delete(claims, "is_admin")
+		// A federation token has the policies of an admin only.
+		if userIsAdmin && utils.ExtractRoleNameFromPrincipal(sessionInfo.Principal) != "" {
+			claims["is_admin"] = true
+		}
 	}
 	if integration, ok := iam.iamIntegration.(*S3IAMIntegration); ok {
 		claims[s3_constants.SessionOwnersClaim] = integration.stsService.SessionOwners(sessionInfo)

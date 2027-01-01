@@ -145,12 +145,32 @@ func TestSelfAssumedAdminSessionFollowsItsUser(t *testing.T) {
 	require.Equal(t, s3err.ErrNone, readWithSession(t, h, session))
 
 	boss := sessionUserBoss()
+	boss.PolicyNames = []string{"DenyAll"}
+	require.NoError(t, h.iam.UpsertIdentity(boss))
+	assert.Equal(t, s3err.ErrAccessDenied, readWithSession(t, h, session), "Deny attached")
+
+	boss = sessionUserBoss()
 	boss.Actions = nil
 	require.NoError(t, h.iam.UpsertIdentity(boss))
 	assert.Equal(t, s3err.ErrAccessDenied, readWithSession(t, h, session), "not an admin anymore")
 
 	h.iam.RemoveIdentity("boss")
 	assert.Equal(t, s3err.ErrInvalidAccessKeyID, readWithSession(t, h, session), "user deleted")
+}
+
+// A user who becomes an admin is one in the sessions it assumed for itself
+// before, within the policies of those sessions.
+func TestSelfAssumedSessionOfNewAdmin(t *testing.T) {
+	h := newUserSessionSTS(t)
+	session := requestSession(t, h, sessionDevKey, assumeSelf)
+	restricted := requestSession(t, h, sessionDevKey, url.Values{"Action": {"AssumeRole"}, "RoleSessionName": {"self"},
+		"Policy": {`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"*"}]}`}})
+
+	dev := sessionUserDev()
+	dev.PolicyNames, dev.Actions = nil, []string{"Admin"}
+	require.NoError(t, h.iam.UpsertIdentity(dev))
+	assert.Equal(t, s3err.ErrNone, readWithSession(t, h, session))
+	assert.Equal(t, s3err.ErrAccessDenied, readWithSession(t, h, restricted), "session policy")
 }
 
 // A session from before sessions named the key they were requested with still

@@ -1771,7 +1771,16 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	hasManagedSubject := false
 
 	if isAdmin {
-		// Admin always has base access allowed
+		// An admin needs no Allow, but a Deny in an attached policy still holds.
+		if len(request.PolicyNames) > 0 {
+			attached, err := m.policyEngine.Evaluate(ctx, "", evalCtx, request.PolicyNames, nil)
+			if err != nil {
+				return false, fmt.Errorf("policy evaluation failed: %w", err)
+			}
+			if hasExplicitDeny(attached.MatchingStatements) {
+				return false, nil
+			}
+		}
 		baseResult = &policy.EvaluationResult{Effect: policy.EffectAllow}
 	} else {
 		policies := request.PolicyNames
