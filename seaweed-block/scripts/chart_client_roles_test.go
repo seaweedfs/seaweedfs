@@ -212,9 +212,10 @@ func renderChartErr(t *testing.T, root, tpl string, vals map[string]any) (string
 		}
 	}
 	data := map[string]any{
-		"Values":  vals,
-		"Release": map[string]any{"Name": "sw-block", "Namespace": "kube-system", "Service": "Helm"},
-		"Chart":   map[string]any{"Name": "seaweed-block", "Version": "0.0.0"},
+		"Values":       vals,
+		"Release":      map[string]any{"Name": "sw-block", "Namespace": "kube-system", "Service": "Helm"},
+		"Chart":        map[string]any{"Name": "seaweed-block", "Version": "0.0.0"},
+		"Capabilities": map[string]any{"KubeVersion": map[string]any{"Minor": "31"}},
 	}
 	var buf bytes.Buffer
 	if err := tm.ExecuteTemplate(&buf, tpl, data); err != nil {
