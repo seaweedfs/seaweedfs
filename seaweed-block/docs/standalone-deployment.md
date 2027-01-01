@@ -609,7 +609,7 @@ A `walstore` volume gets larger when it is started with more blocks than it has.
 3. The host has to read the new size. An NVMe/TCP host does so when it reconnects. For iSCSI run `sudo iscsiadm -m session -R`.
 4. Make the file system larger: `sudo xfs_growfs <mount point>`, or `sudo resize2fs <device>` for ext4.
 
-**Replicated volumes.** With `--replication-ack` `sync-quorum` or `sync-all` a volume keeps its size at a start: a replica takes no write above its own size, so a primary that is larger would stop the volume. With `best-effort`, stop the units of all replicas, set the same number of blocks for each, and start them together. Each replica decides on its own, and one without the room stays at its size: before the application writes again, look for `is larger` in the log of every replica. A replica that has another size than the primary is not rebuilt.
+**Replicated volumes.** With `--replication-ack` `sync-quorum` or `sync-all` a volume keeps its size at a start: a replica takes no write above its own size, so a primary that is larger would stop the volume. With `best-effort`, stop the units of all replicas, set the same number of blocks for each, and start them together. Each replica decides on its own, and one without the room stays at its size: before the application writes again, look in the log of every replica for `is larger`, or for `has the 131072 blocks it was started with` when it already had them. A replica that has another size than the primary is not rebuilt.
 
 **Cluster spec.** Leave the volume's `size_bytes` as it is. blockmaster does not start with another size than the one it has recorded.
 

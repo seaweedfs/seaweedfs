@@ -33,7 +33,7 @@ func TestAVolumeStartedWithALargerSizeGrows(t *testing.T) {
 		{"larger than the disk", 65536, 4096, 8 << 20, false, 0, "WARNING volume v1 stays at 4096 blocks, not the 65536 it was started with"},
 		{"larger than a volume can be", 1 << 32, 4096, 0, false, 0, "WARNING volume v1 stays at 4096 blocks"},
 		{"larger, with replicas", 65536, 4096, 0, true, 0, "WARNING volume v1 stays at 4096 blocks, not the 65536 it was started with: its writes wait for its replicas"},
-		{"the same, with replicas", 4096, 4096, 0, true, 0, ""},
+		{"the same, with replicas", 4096, 4096, 0, true, 0, "volume v1 has the 4096 blocks it was started with"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if c.free != 0 && geometry.LabBigVolume {

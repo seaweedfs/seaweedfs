@@ -70,6 +70,9 @@ func (p *DurableProvider) growToConfigured(volumeID string, ws *storage.WALStore
 	blockSize := uint64(ws.BlockSize())
 	have, want := uint64(ws.NumBlocks()), p.cfg.GrowToBlocks
 	if want <= have {
+		if want == have { // tells a retry from a volume that stayed smaller
+			log.Printf("durable: volume %s has the %d blocks it was started with", volumeID, have)
+		}
 		return nil
 	}
 	err := geometry.ValidateBlockGeometry(want, blockSize)
