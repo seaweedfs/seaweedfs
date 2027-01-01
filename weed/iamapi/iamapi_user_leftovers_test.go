@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential/filer_etc"
 	credential_grpc "github.com/seaweedfs/seaweedfs/weed/credential/grpc"
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
@@ -36,6 +37,7 @@ type entryFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	mu      sync.Mutex
 	entries map[string]*filer_pb.Entry
+	refused string // the name of a file that is not written
 }
 
 func (f *entryFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -65,6 +67,9 @@ func (f *entryFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream grpc.S
 func (f *entryFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if req.Entry.Name == f.refused {
+		return nil, status.Error(codes.Internal, "not written")
+	}
 	f.entries[req.Directory+"/"+req.Entry.Name] = req.Entry
 	return &filer_pb.CreateEntryResponse{}, nil
 }
@@ -72,6 +77,9 @@ func (f *entryFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryReq
 func (f *entryFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if req.Entry.Name == f.refused {
+		return nil, status.Error(codes.Internal, "not written")
+	}
 	f.entries[req.Directory+"/"+req.Entry.Name] = req.Entry
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
@@ -125,6 +133,7 @@ func (s *failingStore) UpdateUser(ctx context.Context, username string, identity
 type leftoverTest struct {
 	t       *testing.T
 	srv     *IamApiServer
+	filer   *entryFiler
 	store   credential.CredentialStore // where users are in the end
 	failing *failingStore
 }
@@ -158,7 +167,8 @@ func newLeftoverTest(t *testing.T, storeName string) *leftoverTest {
 	}
 
 	server := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(server, &entryFiler{entries: map[string]*filer_pb.Entry{}})
+	lt.filer = &entryFiler{entries: map[string]*filer_pb.Entry{}}
+	filer_pb.RegisterSeaweedFilerServer(server, lt.filer)
 	iam_pb.RegisterSeaweedIdentityAccessManagementServer(server,
 		weed_server.NewIamGrpcServer(&credential.CredentialManager{Store: ofFiler}, security.NewGuard(nil, "", 0, "", 0, "", "")))
 	go server.Serve(listener)
@@ -388,4 +398,48 @@ func TestRenameThatFreesTheNameForAnotherUser(t *testing.T) {
 	lt.do(http.StatusOK, "UpdateUser", "alice", "NewUserName", "carol")
 	require.Subset(t, lt.belongings("carol"), []string{"deny-alice", "allow-alice"})
 	require.Empty(t, lt.belongings("alice"))
+}
+
+// Another client creates carol and gives it a policy while this one is about to create it.
+func TestCreatingAUserThatIsCreatedMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	document := targetedTestPolicy
+	doc, err := GetPolicyDocument(&document)
+	require.NoError(t, err)
+	for _, action := range []string{"CreateUser", "CreateAccessKey"} {
+		t.Run(action, func(t *testing.T) {
+			lt := newLeftoverTest(t, "grpc over memory")
+			lt.failing.before = func(string) {
+				lt.failing.before = nil
+				require.NoError(t, lt.failing.CredentialStore.CreateUser(ctx, &iam_pb.Identity{Name: "carol"}))
+				configure := lt.srv.s3ApiConfig.(*IamS3ApiConfigure)
+				policies, err := configure.readLegacyPolicies()
+				require.NoError(t, err)
+				policies.InlinePolicies["carol"] = map[string]policy_engine.PolicyDocument{"new": doc}
+				require.NoError(t, configure.writeLegacyPolicies(ctx, &policies))
+			}
+			if action == "CreateUser" {
+				lt.do(http.StatusConflict, action, "carol")
+			} else {
+				lt.do(http.StatusOK, action, "carol")
+			}
+			require.Equal(t, []string{"new"}, lt.belongings("carol"))
+		})
+	}
+}
+
+// A user that would get the policies of an earlier one is not created.
+func TestCreateUserAgainAfterAFailedCleanup(t *testing.T) {
+	for _, action := range []string{"CreateUser", "CreateAccessKey"} {
+		t.Run(action, func(t *testing.T) {
+			lt := newLeftoverTest(t, "memory")
+			lt.filer.refused = filer.IamPoliciesFile
+			lt.do(http.StatusInternalServerError, action, "carol")
+			_, err := lt.store.GetUser(context.Background(), "carol")
+			require.ErrorIs(t, err, credential.ErrUserNotFound)
+			lt.filer.refused = ""
+			lt.do(http.StatusOK, action, "carol")
+			require.Empty(t, lt.belongings("carol"))
+		})
+	}
 }

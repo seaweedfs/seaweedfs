@@ -1327,12 +1327,17 @@ func (iama *IamApiServer) dropLegacyUserPolicies(ctx context.Context, userName s
 
 // storeNewUser creates a user. isNew is false if the configuration has one of that name.
 func (iama *IamApiServer) storeNewUser(ctx context.Context, cm *credential.CredentialManager, identity *iam_pb.Identity, isNew bool) error {
-	if isNew {
-		if _, err := iama.dropLegacyUserPolicies(ctx, identity.Name); err != nil {
-			return err
+	if err := cm.CreateUser(ctx, identity); err != nil || !isNew {
+		return err
+	}
+	// Not before: until then the name can be given to another user, who keeps the policies.
+	_, err := iama.dropLegacyUserPolicies(ctx, identity.Name)
+	if err != nil {
+		if undoErr := cm.DeleteUser(ctx, identity.Name); undoErr != nil {
+			return fmt.Errorf("user %s was created and has to be deleted (%v): %w", identity.Name, undoErr, err)
 		}
 	}
-	return cm.CreateUser(ctx, identity)
+	return err
 }
 
 // findIdentityByName returns the identity named userName in s3cfg, or nil.
