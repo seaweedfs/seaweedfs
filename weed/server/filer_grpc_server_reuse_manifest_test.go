@@ -36,6 +36,10 @@ type reuseManifestMaster struct {
 	next       atomic.Uint32
 }
 
+func (m *reuseManifestMaster) CollectionList(context.Context, *master_pb.CollectionListRequest) (*master_pb.CollectionListResponse, error) {
+	return &master_pb.CollectionListResponse{Collections: []*master_pb.Collection{{Name: "there-first"}}}, nil
+}
+
 func (m *reuseManifestMaster) KeepConnected(stream grpc.BidiStreamingServer[master_pb.KeepConnectedRequest, master_pb.KeepConnectedResponse]) error {
 	if _, err := stream.Recv(); err != nil {
 		return err

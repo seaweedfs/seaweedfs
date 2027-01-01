@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -309,6 +310,7 @@ func TestAssignMarksACollectionNamedOutsideItsBucket(t *testing.T) {
 	fs := newAssignTestServer(filer.NewFilerConf(), "")
 	fs.filer = newRenameTestFiler(t, store)
 	fs.filer.DirBucketsPath = "/buckets"
+	fs.filer.MasterClient.FilerGroup = ""
 	for _, tc := range []struct {
 		path, collection string
 		marked           bool
@@ -325,5 +327,34 @@ func TestAssignMarksACollectionNamedOutsideItsBucket(t *testing.T) {
 		if marked := err == nil; marked != tc.marked {
 			t.Errorf("%+v: marked %v (%v)", tc, marked, err)
 		}
+	}
+}
+
+// S3 makes its buckets exclusively, which is a transaction on some stores.
+func TestExclusiveCreateOfABucketMarksACollectionThatIsThere(t *testing.T) {
+	for name, newStore := range map[string]func(t *testing.T) filer.FilerStore{
+		"map":      func(t *testing.T) filer.FilerStore { return newRenameTestStore() },
+		"leveldb2": newLevelDB2Store,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs, _ := newReuseManifestServer(t, newStore(t))
+			fs.filer.DirBucketsPath = "/buckets"
+			fs.filer.MasterClient.FilerGroup = ""
+			for _, bucket := range []string{"there-first", "normal"} {
+				now := time.Now().Unix()
+				resp, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+					Directory: "/buckets",
+					OExcl:     true,
+					Entry:     &filer_pb.Entry{Name: bucket, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755), Crtime: now, Mtime: now}},
+				})
+				if err != nil || resp.Error != "" {
+					t.Fatalf("make %s: %v %v", bucket, resp, err)
+				}
+				_, err = fs.filer.FindEntry(context.Background(), util.NewFullPath(filer.SharedCollectionsDir, bucket))
+				if marked := err == nil; marked != (bucket == "there-first") {
+					t.Errorf("%s: marked %v (%v)", bucket, marked, err)
+				}
+			}
+		})
 	}
 }

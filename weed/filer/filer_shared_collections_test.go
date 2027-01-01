@@ -147,6 +147,19 @@ func TestMarkWaitsForTheDropOfItsCollection(t *testing.T) {
 	require.NoError(t, f.NoteNamedCollection(context.Background(), "/share/a", "team"))
 }
 
+// Without the mark, the bucket would take the collection along later.
+func TestBucketIsNotMadeIfTheUsersOfItsCollectionAreUnknown(t *testing.T) {
+	f, store, master := newFilerWithFakeMaster(t)
+	master.collections = []string{"team"}
+	bucket := &Entry{FullPath: "/buckets/team", Attr: Attr{Mode: os.ModeDir | 0755}}
+	store.listErr = errors.New("no")
+	require.ErrorIs(t, f.CreateEntry(context.Background(), bucket, nil, true, false, nil, false, 255), store.listErr)
+	require.Nil(t, store.getEntry("/buckets/team"))
+	store.listErr = nil
+	makeBucket(t, f, "team", time.Now())
+	require.Empty(t, droppedWithBucket(t, f, master, "team"))
+}
+
 // A mark that an operator removed comes back with the next write.
 func TestSharedCollectionMarkIsMadeAgain(t *testing.T) {
 	f, store, _ := newFilerWithFakeMaster(t)
@@ -156,6 +169,22 @@ func TestSharedCollectionMarkIsMadeAgain(t *testing.T) {
 	require.NotNil(t, store.getEntry(string(mark)))
 	require.NoError(t, f.DeleteEntryMetaAndData(context.Background(), mark, false, false, true, false, nil, time.Time{}))
 	require.Nil(t, store.getEntry(string(mark)))
+	note()
+	require.NotNil(t, store.getEntry(string(mark)))
+}
+
+func TestSharedCollectionMarkRemovedWhileItIsMade(t *testing.T) {
+	f, store, _ := newFilerWithFakeMaster(t)
+	note := func() { require.NoError(t, f.NoteNamedCollection(context.Background(), "/share/a", "team")) }
+	mark := sharedCollectionMark("team")
+	store.onInsertEntry = func(p util.FullPath) {
+		if p == mark {
+			require.NoError(t, f.DeleteEntryMetaAndData(context.Background(), mark, false, false, true, false, nil, time.Time{}))
+		}
+	}
+	note()
+	require.Nil(t, store.getEntry(string(mark)))
+	store.onInsertEntry = nil
 	note()
 	require.NotNil(t, store.getEntry(string(mark)))
 }

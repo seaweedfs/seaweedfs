@@ -581,6 +581,11 @@ func (fs *FilerServer) lookUpDirectoryOf(ctx context.Context, path util.FullPath
 // only over that same entry. Events and chunk deletion wait for the commit.
 // On error, uncertain is true if the commit's outcome is unknown.
 func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_pb.CreateEntryRequest, newEntry, existing *filer.Entry, maxFilenameLength uint32) (uncertain bool, err error) {
+	if existing == nil {
+		if err := fs.filer.NoteNewBucket(ctx, newEntry); err != nil {
+			return false, err
+		}
+	}
 	keepsManifests := mayReuseManifests(existing, req.Entry) && len(req.Entry.GetChunks()) >= filer.SmallChunkManifestBatch
 	var observed *filer_pb.WriteCondition_Clause
 	if scopeKeepOnly(ctx) || keepsManifests {

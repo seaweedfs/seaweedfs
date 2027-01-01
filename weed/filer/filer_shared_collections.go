@@ -39,7 +39,7 @@ func (f *Filer) collectionOfBucket(rules StorageRules, bucket string) string {
 // NoteNamedCollection is called before a write to p goes into a collection that
 // the client named, and marks it unless it is that of the bucket p is in.
 func (f *Filer) NoteNamedCollection(ctx context.Context, p util.FullPath, collection string) error {
-	if _, known := f.sharedCollections.Load(collection); known || collection == "" {
+	if marked, _ := f.sharedCollections.Load(collection); marked == true || collection == "" {
 		return nil
 	}
 	if bucket := f.DetectBucket(p); bucket != "" && f.collectionOfBucket(f.FilerConf.Snapshot(), bucket) == collection {
@@ -48,21 +48,25 @@ func (f *Filer) NoteNamedCollection(ctx context.Context, p util.FullPath, collec
 	if err := f.markSharedCollection(ctx, collection); err != nil {
 		return fmt.Errorf("mark collection %s as used by %s: %w", collection, p, err)
 	}
-	f.sharedCollections.Store(collection, true)
 	return nil
 }
 
 func (f *Filer) markSharedCollection(ctx context.Context, collection string) error {
 	defer f.lockDirectoryCreate(ctx, sharedCollectionMark(collection))()
+	// not true after all if the mark is removed meanwhile, see onSharedCollectionEvents
+	f.sharedCollections.Store(collection, false)
 	marked, err := f.isMarkedShared(ctx, collection)
-	if err != nil || marked {
-		return err
+	if err == nil && !marked {
+		now := time.Now()
+		err = f.CreateEntry(ctx, &Entry{
+			FullPath: sharedCollectionMark(collection),
+			Attr:     Attr{Mtime: now, Crtime: now, Mode: 0644},
+		}, nil, false, false, nil, false, 0)
 	}
-	now := time.Now()
-	return f.CreateEntry(ctx, &Entry{
-		FullPath: sharedCollectionMark(collection),
-		Attr:     Attr{Mtime: now, Crtime: now, Mode: 0644},
-	}, nil, false, false, nil, false, 0)
+	if err == nil {
+		f.sharedCollections.CompareAndSwap(collection, false, true)
+	}
+	return err
 }
 
 // dropBucketCollection drops the collection of a deleted bucket, unless it was
@@ -86,17 +90,20 @@ func (f *Filer) isMarkedShared(ctx context.Context, collection string) (bool, er
 	return err == nil, err
 }
 
-// noteCollectionBeforeBucket marks the collection of a bucket about to be made
-// if it is there already: what it holds is not from this bucket.
-func (f *Filer) noteCollectionBeforeBucket(ctx context.Context, bucket *Entry) error {
-	if f.MasterClient == nil || ctx.Value(storeTransactionKey{}) != nil {
+// NoteNewBucket is called before entry is stored at a path that was free. If it
+// is a bucket and its collection is there already, that is marked: what it holds
+// is not from this bucket. CreateEntry calls it, except in a store transaction,
+// which must not wait for the master: call it before the transaction begins.
+func (f *Filer) NoteNewBucket(ctx context.Context, bucket *Entry) error {
+	if f.MasterClient == nil || !f.IsBucket(bucket) {
 		return nil
 	}
 	// a bucket that fs.meta.load or filer.sync puts back comes after its volumes
 	if !bucket.Crtime.IsZero() && time.Since(bucket.Crtime) > time.Hour {
 		return nil
 	}
-	collection := f.collectionOfBucket(f.FilerConf.Snapshot(), bucket.Name())
+	rules := f.FilerConf.Snapshot()
+	collection := f.collectionOfBucket(rules, bucket.Name())
 	listCtx, cancel := context.WithTimeout(ctx, collectionListTimeout)
 	defer cancel()
 	found := false
@@ -111,8 +118,10 @@ func (f *Filer) noteCollectionBeforeBucket(ctx context.Context, bucket *Entry) e
 	if err == nil && !found {
 		return nil
 	}
-	if f.bucketCollection(ctx, bucket.Name()) == "" {
-		return nil // it is known to be shared, as with other buckets by a rule
+	if shared, err := f.isSharedCollection(ctx, rules, bucket.Name(), collection); err != nil {
+		return fmt.Errorf("find other users of collection %s: %w", collection, err)
+	} else if shared {
+		return nil // as with other buckets by a rule
 	}
 	glog.WarningfCtx(ctx, "bucket %s is made while its collection %s may hold other data (found: %v, error: %v): deleting the bucket will keep the collection unless %s is removed",
 		bucket.Name(), collection, found, err, sharedCollectionMark(collection))

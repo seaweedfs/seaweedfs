@@ -723,7 +723,6 @@ const collectionDeleteTimeout = 15 * time.Second
 // other paths still write to. A listing failure keeps the collection, the
 // safe side of an unknown.
 func (f *Filer) bucketCollection(ctx context.Context, bucket string) (collection string) {
-	bucketDir := f.DirBucketsPath + "/" + bucket + "/"
 	rules := f.FilerConf.Snapshot()
 	collection = f.collectionOfBucket(rules, bucket)
 
@@ -738,6 +737,19 @@ func (f *Filer) bucketCollection(ctx context.Context, bucket string) (collection
 		return ""
 	}
 
+	if shared, err := f.isSharedCollection(ctx, rules, bucket, collection); err != nil {
+		glog.ErrorfCtx(ctx, "find other users of collection %s: %v", collection, err)
+		return ""
+	} else if shared {
+		return ""
+	}
+	return collection
+}
+
+// isSharedCollection reports whether a rule, a mark or another bucket says that
+// others than bucket use its collection.
+func (f *Filer) isSharedCollection(ctx context.Context, rules StorageRules, bucket, collection string) (bool, error) {
+	bucketDir := f.DirBucketsPath + "/" + bucket + "/"
 	// A rule whose prefix escapes the bucket can route other paths into the
 	// same collection, including prefixes nested under surviving buckets.
 	for _, rule := range rules.toProto().Locations {
@@ -746,30 +758,28 @@ func (f *Filer) bucketCollection(ctx context.Context, bucket string) (collection
 			continue
 		}
 		if rules.MatchStorageRule(prefix).Collection == collection {
-			return ""
+			return true, nil
 		}
 	}
 
 	// Clients can name a collection that no rule shows.
 	if marked, err := f.isMarkedShared(ctx, collection); err != nil {
-		glog.ErrorfCtx(ctx, "find the mark of collection %s: %v", collection, err)
-		return ""
+		return false, fmt.Errorf("find its mark: %w", err)
 	} else if marked {
 		glog.V(1).InfofCtx(ctx, "collection %s of bucket %s is used by others, as %s says", collection, bucket, sharedCollectionMark(collection))
-		return ""
+		return true, nil
 	}
 
 	siblings, err := f.listBuckets(ctx)
 	if err != nil {
-		glog.ErrorfCtx(ctx, "list buckets for collection check: %v", err)
-		return ""
+		return false, fmt.Errorf("list buckets: %w", err)
 	}
 	for _, sibling := range siblings {
 		if sibling != bucket && f.collectionOfBucket(rules, sibling) == collection {
-			return ""
+			return true, nil
 		}
 	}
-	return collection
+	return false, nil
 }
 
 func (f *Filer) listBuckets(ctx context.Context) (buckets []string, err error) {

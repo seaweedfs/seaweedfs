@@ -173,7 +173,7 @@ type Filer struct {
 	// assignPool hands out the file ids of uploads, drawn from the master in
 	// batches. Nil until InitAssignPool.
 	assignPool *assignPool
-	// sharedCollections are the collections known to have a mark in
+	// sharedCollections has true for the collections known to have a mark in
 	// SharedCollectionsDir.
 	sharedCollections sync.Map
 	// startedTsNs is when this process started. UniqueFilerId is new on every
@@ -823,8 +823,8 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	}()
 
 	if oldEntry == nil {
-		if f.IsBucket(entry) {
-			if err := f.noteCollectionBeforeBucket(ctx, entry); err != nil {
+		if ctx.Value(storeTransactionKey{}) == nil {
+			if err := f.NoteNewBucket(ctx, entry); err != nil {
 				return err
 			}
 		}

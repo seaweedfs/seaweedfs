@@ -75,6 +75,23 @@ func (m *collectionDeleteMaster) CollectionList(context.Context, *master_pb.Coll
 type hookedStore struct {
 	*stubFilerStore
 	onDeleteEntry func(util.FullPath)
+	onInsertEntry func(util.FullPath)
+	listErr       error
+}
+
+func (s *hookedStore) InsertEntry(ctx context.Context, entry *Entry) error {
+	err := s.stubFilerStore.InsertEntry(ctx, entry)
+	if err == nil && s.onInsertEntry != nil {
+		s.onInsertEntry(entry.FullPath)
+	}
+	return err
+}
+
+func (s *hookedStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc ListEachEntryFunc) (string, error) {
+	if s.listErr != nil {
+		return "", s.listErr
+	}
+	return s.stubFilerStore.ListDirectoryPrefixedEntries(ctx, dirPath, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
 }
 
 func (s *hookedStore) DeleteEntry(ctx context.Context, p util.FullPath) error {
