@@ -69,7 +69,7 @@ Set `VERSION` in `vars.yaml` to the `SEAWEEDVFS_VERSION` of the source ref first
 ```bash
 make seaweedvfs PKGS=<pkgs-tag> PKGS_PREFIX=ghcr.io/seaweedfs \
   PUSH=true REGISTRY=ghcr.io USERNAME=seaweedfs
-# -> ghcr.io/seaweedfs/seaweedvfs:0.1.2-<talos-tag>
+# -> ghcr.io/seaweedfs/seaweedvfs:0.2.11-<talos-tag>
 ```
 
 ## Consume it on Talos
@@ -80,7 +80,7 @@ that includes the extension OCI image, then load the module at boot:
 ```bash
 docker run --rm -t -v "$PWD/_out:/out" -v /dev:/dev --privileged \
   ghcr.io/siderolabs/imager:<talos-ver> installer \
-  --system-extension-image ghcr.io/seaweedfs/seaweedvfs:0.1.2-<talos-tag>
+  --system-extension-image ghcr.io/seaweedfs/seaweedvfs:0.2.11-<talos-tag>
 ```
 
 ```yaml
