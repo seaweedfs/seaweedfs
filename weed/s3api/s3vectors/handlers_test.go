@@ -214,7 +214,7 @@ func TestListSegmentVectorsPageLimits(t *testing.T) {
 }
 
 // An explicit maxResults of zero is rejected like any out-of-range value;
-// an omitted field still reaches the catalog as 0 and pages by default.
+// an omitted field pages by default.
 func TestListRequestMaxResultsBounds(t *testing.T) {
 	fs := s3tablestest.Start(t)
 	s := NewServer(s3tables.NewManagerClient(fs.Client), allowAllAuth{}, newFakeVectors(0))
