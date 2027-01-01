@@ -100,6 +100,10 @@ func (s3a *S3ApiServer) mapCopyErrorToS3Error(err error) s3err.ErrorCode {
 		return s3err.ErrServiceUnavailable
 	}
 
+	if errors.Is(err, errCopySourceSparse) {
+		return s3err.ErrEntityTooLarge
+	}
+
 	// Check for read-only errors (quota enforcement)
 	// Uses errors.Is() to properly detect wrapped errors
 	if errors.Is(err, weed_server.ErrReadOnly) {

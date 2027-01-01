@@ -23,7 +23,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -211,9 +210,11 @@ func (fs *FilerServer) checkCopyDestination(ctx context.Context, dstPath util.Fu
 		if !overwrite {
 			return nil, http.StatusConflict, fmt.Errorf("destination file %s already exists", dstPath)
 		}
-		if fs.filer.FilerConf.WormEnforced(string(dstPath), dstEntry.WORMEnforcedAtTsNs) {
-			return nil, http.StatusForbidden, fmt.Errorf("cannot copy over write-once entry '%s': %s", dstPath, constants.ErrMsgOperationNotPermitted)
-		}
+	}
+	if err = fs.checkNotWriteOnce(ctx, dstPath, false); errors.Is(err, ErrWormEnforced) {
+		return nil, http.StatusForbidden, fmt.Errorf("cannot copy over write-once entry '%s': %w", dstPath, err)
+	} else if err != nil {
+		return nil, http.StatusInternalServerError, err
 	}
 	if err = validateCopyDestinationPreconditions(preconditions, dstEntry); err != nil {
 		return nil, http.StatusPreconditionFailed, err

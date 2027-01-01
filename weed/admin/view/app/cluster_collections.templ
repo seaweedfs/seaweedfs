@@ -2,6 +2,7 @@ package app
 
 import (
     "fmt"
+    "net/url"
     "github.com/seaweedfs/seaweedfs/weed/admin/dash"
 )
 
@@ -149,12 +150,12 @@ templ ClusterCollections(data dash.ClusterCollectionsData) {
                                 for _, collection := range data.Collections {
                                     <tr>
                                         <td>
-                                            <a href={ dash.PUrl(ctx, fmt.Sprintf("/storage/collections/%s", collection.Name)) } class="text-decoration-none">
+                                            <a href={ dash.PUrl(ctx, fmt.Sprintf("/storage/collections/%s", url.PathEscape(collection.Name))) } class="text-decoration-none">
                                             <strong>{collection.Name}</strong>
                                             </a>
                                         </td>
                                         <td>
-                                            <a href={ dash.PUrl(ctx, fmt.Sprintf("/storage/volumes?collection=%s", collection.Name)) } class="text-decoration-none">
+                                            <a href={ dash.PUrl(ctx, fmt.Sprintf("/storage/volumes?collection=%s", url.QueryEscape(collection.Name))) } class="text-decoration-none">
                                             <div class="d-flex align-items-center">
                                                 <i class="bi bi-database me-2 text-muted"></i>
                                                 if collection.VolumeCount > 0 {
@@ -166,7 +167,7 @@ templ ClusterCollections(data dash.ClusterCollectionsData) {
                                             </a>
                                         </td>
                                         <td>
-                                            <a href={ dash.PUrl(ctx, fmt.Sprintf("/storage/ec-shards?collection=%s", collection.Name)) } class="text-decoration-none">
+                                            <a href={ dash.PUrl(ctx, fmt.Sprintf("/storage/ec-shards?collection=%s", url.QueryEscape(collection.Name))) } class="text-decoration-none">
                                             <div class="d-flex align-items-center">
                                                 <i class="bi bi-grid me-2 text-muted"></i>
                                                 if collection.EcVolumeCount > 0 {

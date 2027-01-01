@@ -830,6 +830,8 @@ func TestPostPolicyBucketHandler_RejectsControlCharsInHeaderFields(t *testing.T)
 		{"content-type crlf", "Content-Type", "text/plain\r\nContent-MD5: x"},
 		{"content-disposition newline", "Content-Disposition", "inline\n"},
 		{"metadata newline", "x-amz-meta-foo", "a\nb"},
+		{"name with a space", "X-Amz-Meta-Foo Bar", "a"},
+		{"name that is not ASCII", "X-Amz-Server-S\u0130de-Encryption", "aws:kms"},
 	}
 
 	for _, tt := range tests {
@@ -948,6 +950,7 @@ func TestValidHeaderValues(t *testing.T) {
 	assert.True(t, validHeaderValues(http.Header{"Content-Type": {"text/plain; charset=utf-8"}, "X-Amz-Meta-Name": {"café\tbar"}}))
 	assert.False(t, validHeaderValues(http.Header{"Content-Type": {"\r\n"}}))
 	assert.False(t, validHeaderValues(http.Header{"Cache-Control": {"no-cache\x00"}}))
+	assert.False(t, validHeaderValues(http.Header{"X-Amz-Meta-\u212aey": {"a"}}))
 }
 
 func TestGetRedirectPostRawQueryKeepsRedirectQuery(t *testing.T) {

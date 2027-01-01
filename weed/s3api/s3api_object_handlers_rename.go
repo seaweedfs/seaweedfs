@@ -159,6 +159,9 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 				return errCode
 			}
 		}
+		if errCode := s3a.authorizeRenamedObject(r, bucket, dstObject, entry, dstEntry); errCode != s3err.ErrNone {
+			return errCode
+		}
 		if errCode := validateSourceConditionalHeaders(r, entry, renameSourceConditionalHeaders); errCode != s3err.ErrNone {
 			return errCode
 		}

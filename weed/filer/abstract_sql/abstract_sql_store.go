@@ -246,11 +246,9 @@ func (tx conflictMarkingTx) ExecContext(ctx context.Context, query string, args 
 	return result, tx.refusing.mark(err, tx.isConflict)
 }
 
-// A listing holds its connection for the whole row iteration while its callback
-// reads a hard link through KvGet, so both cannot come out of one bounded pool:
-// the listings fill it and then wait for a connection none of them will release.
-// Give the key-value reads their own slice of connection_max_open. A cap of 1 is
-// the exception -- it has to become 2, or a single listing cannot finish.
+// The key-value reads have their own slice of connection_max_open, so that they
+// go on while snapshot scans and transactions hold the store's connections. A
+// cap of 1 becomes 2.
 func splitPoolForKv(maxOpen int) (mainOpen, kvOpen int) {
 	if maxOpen <= 0 {
 		return maxOpen, 0
@@ -604,80 +602,87 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 	if includeStartFile {
 		getSqlList = store.GetSqlListInclusive
 	}
-	sqlText, args := getSqlList(bucket, string(shortPath), startFileName, prefix, limit+1)
+	// The listing hands over limit+1 entries, a bounded batch at a time.
+	batch := min(limit, listMaxBatchRows) + 1
+	for {
+		sqlText, args := getSqlList(bucket, string(shortPath), startFileName, prefix, batch)
+		rows, cut, err := readListBatch(ctx, db, sqlText, args, dirPath)
+		if err != nil {
+			return lastFileName, err
+		}
+		for _, row := range rows {
+			lastFileName = row.name
+			more, eachErr := eachEntryFunc(row.entry)
+			if eachErr != nil {
+				return lastFileName, fmt.Errorf("failed to process eachEntryFunc: %w", eachErr)
+			}
+			if !more {
+				return lastFileName, nil
+			}
+		}
+		read := int64(len(rows))
+		if limit -= read; limit < 0 || !cut && read < batch {
+			return lastFileName, nil
+		}
+		getSqlList, startFileName = store.GetSqlListExclusive, lastFileName
+		// Closing the rows of a cut batch reads the rest of it, so the next one
+		// asks for about twice the rows that fit.
+		batch = min(limit, listMaxBatchRows, read*2) + 1
+	}
+}
 
+// What a listing keeps in memory at once: a batch ends at either bound.
+var (
+	listMaxBatchRows  int64 = 4096
+	listMaxBatchBytes       = 4 << 20
+)
+
+// listedRow has the name as it is stored, for the next batch to go on after:
+// entry.Name() replaces invalid UTF-8.
+type listedRow struct {
+	name  string
+	entry *filer.Entry
+}
+
+// readListBatch returns the rows of one listing query, cut after the one
+// that reaches listMaxBatchBytes. The rows are closed when it returns: the
+// callback of the listing may need their connection, or wait for a client that
+// needs it.
+func readListBatch(ctx context.Context, db TxOrDB, sqlText string, args []interface{}, dirPath util.FullPath) (batch []listedRow, cut bool, err error) {
 	rows, err := db.QueryContext(ctx, sqlText, args...)
 	if err != nil {
-		return lastFileName, fmt.Errorf("list %s : %v", dirPath, err)
+		return nil, false, fmt.Errorf("list %s : %v", dirPath, err)
 	}
 	defer rows.Close()
 
-	// A transaction has one connection, and the callback may query on it (a
-	// hard link's KvGet), so its entries are handed over after the rows close.
-	_, inTx := ctx.Value("tx").(*sql.Tx)
-	var entries []*filer.Entry
-
-	stoppedEarly := false
+	size := 0
 	decode := filer.ListedEntryDecoder(ctx)
-	for rows.Next() {
+	for !cut && rows.Next() {
 		var name string
 		var data []byte
 		if err = rows.Scan(&name, &data); err != nil {
 			glog.V(0).InfofCtx(ctx, "scan %s : %v", dirPath, err)
-			return lastFileName, fmt.Errorf("scan %s: %v", dirPath, err)
+			return nil, false, fmt.Errorf("scan %s: %v", dirPath, err)
 		}
-		lastFileName = name
-
 		entry := &filer.Entry{
 			FullPath: util.NewFullPath(string(dirPath), name),
 		}
-		if err = decode(entry, util.MaybeDecompressData(data)); err != nil {
+		data = util.MaybeDecompressData(data)
+		if err = decode(entry, data); err != nil {
 			glog.V(0).InfofCtx(ctx, "scan decode %s : %v", entry.FullPath, err)
-			return lastFileName, fmt.Errorf("scan decode %s : %v", entry.FullPath, err)
+			return nil, false, fmt.Errorf("scan decode %s : %v", entry.FullPath, err)
 		}
-
-		if inTx {
-			entries = append(entries, entry)
-			continue
-		}
-
-		resEachEntryFunc, resEachEntryFuncErr := eachEntryFunc(entry)
-		if resEachEntryFuncErr != nil {
-			err = fmt.Errorf("failed to process eachEntryFunc: %w", resEachEntryFuncErr)
-			break
-		}
-
-		if !resEachEntryFunc {
-			stoppedEarly = true
-			break
-		}
-
+		batch = append(batch, listedRow{name, entry})
+		size += len(data)
+		cut = size >= listMaxBatchBytes
 	}
 	// rows.Next also returns false when the result set fails partway, for
 	// example on a lost connection; that must not read as the end of the
-	// directory. A listing the callback stopped on purpose has no such error
-	// to report (rows.Err would return a canceled context's error instead).
-	if err == nil && !stoppedEarly {
-		if rowsErr := rows.Err(); rowsErr != nil {
-			err = fmt.Errorf("list %s: %w", dirPath, rowsErr)
-		}
+	// directory.
+	if err = rows.Err(); err != nil {
+		return nil, false, fmt.Errorf("list %s: %w", dirPath, err)
 	}
-	if err != nil {
-		return lastFileName, err
-	}
-
-	rows.Close()
-	for _, entry := range entries {
-		lastFileName = entry.Name()
-		resEachEntryFunc, resEachEntryFuncErr := eachEntryFunc(entry)
-		if resEachEntryFuncErr != nil {
-			return lastFileName, fmt.Errorf("failed to process eachEntryFunc: %w", resEachEntryFuncErr)
-		}
-		if !resEachEntryFunc {
-			break
-		}
-	}
-	return lastFileName, nil
+	return batch, cut, nil
 }
 
 func (store *AbstractSqlStore) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
