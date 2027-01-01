@@ -888,6 +888,11 @@ func (fs *SftpServer) makeDir(absPath string) error {
 	if err := fs.requireParentDir(absPath); err != nil {
 		return err
 	}
+	if entry, err := fs.checkedEntry(absPath, "write"); entry != nil {
+		return os.ErrExist
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	// default mode and ownership
 	err := filer_pb.MkdirExclusive(context.Background(), fs, string(dir), name, func(entry *filer_pb.Entry) {
 		mode := uint32(0755 | os.ModeDir)
