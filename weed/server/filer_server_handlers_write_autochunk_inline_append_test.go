@@ -716,7 +716,7 @@ func TestFilerEmptyOffsetWriteKeepsTheFile(t *testing.T) {
 			if err != nil {
 				t.Fatalf("find stored entry: %v", err)
 			}
-			want := before.ToProtoEntry()
+			want := proto.Clone(before.ToProtoEntry()).(*filer_pb.Entry)
 
 			fs := &FilerServer{filer: f, option: &FilerOption{MaxMB: 1}}
 			r := httptest.NewRequest(http.MethodPut, filePath+"?offset=2", bytes.NewReader(nil))
