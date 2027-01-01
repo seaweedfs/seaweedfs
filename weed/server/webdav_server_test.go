@@ -2120,8 +2120,8 @@ func TestGetSandboxesStoredPages(t *testing.T) {
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, httptest.NewRequest(method, name, nil))
 			assert.Equal(t, http.StatusOK, w.Code, "%s %s", method, name)
-			assert.Equal(t, policy, w.Header().Get("Content-Security-Policy"), "%s %s", method, name)
-			assert.Equal(t, "nosniff", w.Header().Get("X-Content-Type-Options"), "%s %s", method, name)
+			assert.Equal(t, policy, w.Result().Header.Get("Content-Security-Policy"), "%s %s", method, name)
+			assert.Equal(t, "nosniff", w.Result().Header.Get("X-Content-Type-Options"), "%s %s", method, name)
 		}
 	}
 }
