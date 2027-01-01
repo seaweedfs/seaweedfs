@@ -153,6 +153,13 @@ func (f *Filer) onEmptyFolderCleanupEvents(event *filer_pb.SubscribeMetadataResp
 }
 
 func (f *Filer) maybeReloadFilerConfiguration(event *filer_pb.SubscribeMetadataResponse) {
+	if takesAwayFilerConf(event) {
+		// Not the event but the store says what is there: another filer's event can
+		// come late, when the file has been written again.
+		glog.V(0).Infof("processing %s ts_ns=%d: filer.conf deleted or moved away", event.Directory, event.TsNs)
+		f.LoadFilerConf()
+		return
+	}
 	if !filer_pb.MetadataEventTouchesDirectory(event, DirectoryEtcSeaweedFS) {
 		return
 	}
@@ -166,6 +173,18 @@ func (f *Filer) maybeReloadFilerConfiguration(event *filer_pb.SubscribeMetadataR
 	if entry.Name == FilerConfName {
 		f.reloadFilerConfiguration(entry)
 	}
+}
+
+// takesAwayFilerConf tells whether the event deletes or moves filer.conf or a
+// folder above it. A recursive delete sends the event of a file before the file is
+// gone, and that of the folder after it.
+func takesAwayFilerConf(event *filer_pb.SubscribeMetadataResponse) bool {
+	if !filer_pb.IsDelete(event) && !filer_pb.IsRename(event) {
+		return false
+	}
+	source := util.FullPath(filer_pb.MetadataEventSourceFullPath(event))
+	conf := util.NewFullPath(DirectoryEtcSeaweedFS, FilerConfName)
+	return conf == source || conf.IsUnder(source)
 }
 
 func (f *Filer) readEntry(chunks []*filer_pb.FileChunk, size uint64) ([]byte, error) {

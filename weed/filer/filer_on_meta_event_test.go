@@ -198,3 +198,57 @@ func TestFilerConfFirstReload(t *testing.T) {
 		}
 	}
 }
+
+// Without its file the configuration has no rules, as after a restart.
+func TestFilerConfRulesGoWithTheFile(t *testing.T) {
+	ctx := context.Background()
+	confPath := util.NewFullPath(DirectoryEtcSeaweedFS, FilerConfName)
+	rules := []byte(`{"locations":[{"locationPrefix":"/data/","fsync":true}]}`)
+	conf := &filer_pb.Entry{Name: FilerConfName, Content: rules}
+	hasRule := func(f *Filer) bool { return f.FilerConf.MatchStorageRule("/data/file").GetFsync() }
+	start := func(t *testing.T) *Filer {
+		f := newTestFiler(t, newStubFilerStore(), nil)
+		if err := f.CreateEntry(ctx, &Entry{FullPath: confPath, Attr: Attr{Mode: 0644}, Content: rules}, nil, false, false, nil, false, 0); err != nil {
+			t.Fatal(err)
+		}
+		if !hasRule(f) {
+			t.Fatal("no rule after filer.conf was written")
+		}
+		return f
+	}
+
+	for name, path := range map[string]util.FullPath{"file deleted": confPath, "folder deleted": DirectoryEtcSeaweedFS} {
+		t.Run(name, func(t *testing.T) {
+			f := start(t)
+			if err := f.DeleteEntryMetaAndData(ctx, path, true, false, false, false, nil, time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			if hasRule(f) {
+				t.Error("the rule of the deleted filer.conf still applies")
+			}
+		})
+	}
+	t.Run("file moved away", func(t *testing.T) {
+		f := start(t)
+		if err := f.Store.DeleteEntry(ctx, confPath); err != nil {
+			t.Fatal(err)
+		}
+		f.onMetadataChangeEvent(&filer_pb.SubscribeMetadataResponse{
+			Directory:         DirectoryEtcSeaweedFS,
+			EventNotification: &filer_pb.EventNotification{OldEntry: conf, NewEntry: conf, NewParentPath: "/backup"},
+		})
+		if hasRule(f) {
+			t.Error("the rule of the moved filer.conf still applies")
+		}
+	})
+	t.Run("old delete of a file that is there again", func(t *testing.T) {
+		f := start(t)
+		f.onMetadataChangeEvent(&filer_pb.SubscribeMetadataResponse{
+			Directory:         DirectoryEtcSeaweedFS,
+			EventNotification: &filer_pb.EventNotification{OldEntry: conf},
+		})
+		if !hasRule(f) {
+			t.Error("the rule of the present filer.conf is gone")
+		}
+	})
+}
