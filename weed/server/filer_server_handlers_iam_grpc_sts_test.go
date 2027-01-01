@@ -188,6 +188,14 @@ func TestIamGrpc_STSRefusals(t *testing.T) {
 			_, err := s.PutPolicy(ctx, &iam_pb.PutPolicyRequest{Name: "p", Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*","Conditions":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}]}`})
 			return err
 		}, codes.InvalidArgument},
+		{"policy without a version", func() error {
+			_, err := s.PutPolicy(ctx, &iam_pb.PutPolicyRequest{Name: "p", Content: `{"Statement":[{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}`})
+			return err
+		}, codes.InvalidArgument},
+		{"policy without an action", func() error {
+			_, err := s.PutPolicy(ctx, &iam_pb.PutPolicyRequest{Name: "p", Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":null,"Resource":"*"}]}`})
+			return err
+		}, codes.InvalidArgument},
 		{"role with session out of bounds", func() error {
 			_, err := s.PutRole(ctx, &iam_pb.PutRoleRequest{Role: &iam_pb.Role{RoleName: "app", TrustPolicy: stsTestTrust, MaxSessionDuration: 60}})
 			return err
