@@ -317,8 +317,11 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 	if iama.credentialManager != nil && policies.bundled != nil {
 		forStore, replaced := policies.withoutBundled()
 		if !replaced.isEmpty() {
-			return iama.withLegacyPoliciesLock(ctx, func() error {
+			return iama.withLegacyPoliciesLock(ctx, func(stillLocked func() error) error {
 				if err := iama.checkLegacyPolicies(replaced); err != nil {
+					return err
+				}
+				if err := stillLocked(); err != nil {
 					return err
 				}
 				return iama.putPolicies(ctx, forStore, replaced)

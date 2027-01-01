@@ -95,21 +95,26 @@ func (p *Policies) withoutBundled() (forStore, replaced *Policies) {
 }
 
 // withLegacyPoliciesLock runs fn while no other server moves or changes policies of the bundle.
-func (iama *IamS3ApiConfigure) withLegacyPoliciesLock(ctx context.Context, fn func() error) error {
-	var fnErr error
-	err := pb.WithOneOfGrpcFilerClients(false, iama.option.Filers, iama.option.GrpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
-		lock, err := cluster.NewLockClientVia(client).NewBlockingLongLivedLockContext(ctx, legacyPoliciesLockName, "iam", 0, legacyPoliciesLockWait)
+// fn asks stillLocked before it writes into the store: a lock that could not be renewed ends.
+func (iama *IamS3ApiConfigure) withLegacyPoliciesLock(ctx context.Context, fn func(stillLocked func() error) error) error {
+	var lockErr error
+	for _, filerAddress := range iama.option.Filers {
+		locks := cluster.NewLockClient(iama.option.GrpcDialOption, filerAddress)
+		locks.TokenSource = security.FilerAdminToken
+		lock, err := locks.NewBlockingLongLivedLockContext(ctx, legacyPoliciesLockName, "iam", 0, legacyPoliciesLockWait)
 		if err != nil {
-			return err
+			lockErr = err
+			continue
 		}
 		defer lock.Stop()
-		fnErr = fn() // not returned, another filer would run it again
-		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("lock %s/%s: %w", filer.IamConfigDirectory, filer.IamPoliciesFile, err)
+		return fn(func() error {
+			if !lock.IsLocked() {
+				return fmt.Errorf("the lock of %s/%s was lost", filer.IamConfigDirectory, filer.IamPoliciesFile)
+			}
+			return nil
+		})
 	}
-	return fnErr
+	return fmt.Errorf("lock %s/%s: %w", filer.IamConfigDirectory, filer.IamPoliciesFile, lockErr)
 }
 
 // checkLegacyPolicies fails if one of the policies is not in the bundle any more as it was read.
@@ -135,7 +140,7 @@ func (iama *IamS3ApiConfigure) checkLegacyPolicies(read *Policies) error {
 }
 
 // changeLegacyPolicies takes policies out of the bundle and puts others into it. The rest stays
-// as it is by then.
+// as it is by then. It fails if one to take out has another document than the one in removed.
 func (iama *IamS3ApiConfigure) changeLegacyPolicies(ctx context.Context, removed, added *Policies) error {
 	if removed.isEmpty() && added.isEmpty() {
 		return nil
@@ -159,7 +164,10 @@ func (iama *IamS3ApiConfigure) changeLegacyPolicies(ctx context.Context, removed
 			kinds := bundle.byKind()
 			for kind, owners := range removed.byKind() {
 				for owner, documents := range owners {
-					for name := range documents {
+					for name, document := range documents {
+						if now, found := kinds[kind][owner][name]; found && !reflect.DeepEqual(now, document) {
+							return fmt.Errorf("policy %s was changed by another server meanwhile, try again", name)
+						}
 						delete(kinds[kind][owner], name)
 					}
 					if kind > 0 && len(kinds[kind][owner]) == 0 {
@@ -205,36 +213,44 @@ func (iama *IamS3ApiConfigure) moveLegacyPolicies(ctx context.Context) error {
 	if iama.credentialManager == nil || found.bundled == nil || found.bundled.isEmpty() {
 		return nil
 	}
-	return iama.withLegacyPoliciesLock(ctx, func() error {
-		var found Policies
-		if err := iama.GetPolicies(&found); err != nil || found.bundled == nil {
-			return err
-		}
-		moved := [3]policiesByOwner{{}, {}, {}}
-		var failed []error
-		stored := found.stored.byKind()
-		for kind, owners := range found.bundled.byKind() {
-			for owner, documents := range owners {
-				for name, document := range documents {
-					if _, exists := stored[kind][owner][name]; !exists {
-						isKept, err := iama.storeLegacyPolicy(ctx, kind, owner, name, document)
-						if err != nil {
-							failed = append(failed, fmt.Errorf("policy %s: %w", name, err))
-						}
-						if err != nil || !isKept {
-							continue
-						}
-						glog.V(0).Infof("moved policy %s from %s/%s into the credential store", name, filer.IamConfigDirectory, filer.IamPoliciesFile)
+	return iama.withLegacyPoliciesLock(ctx, func(stillLocked func() error) error {
+		return iama.moveLockedPolicies(ctx, stillLocked)
+	})
+}
+
+func (iama *IamS3ApiConfigure) moveLockedPolicies(ctx context.Context, stillLocked func() error) error {
+	var found Policies
+	if err := iama.GetPolicies(&found); err != nil || found.bundled == nil {
+		return err
+	}
+	moved := [3]policiesByOwner{{}, {}, {}}
+	var failed []error
+	stored := found.stored.byKind()
+	for kind, owners := range found.bundled.byKind() {
+		for owner, documents := range owners {
+			for name, document := range documents {
+				if _, exists := stored[kind][owner][name]; !exists {
+					err := stillLocked()
+					isKept := false
+					if err == nil {
+						isKept, err = iama.storeLegacyPolicy(ctx, kind, owner, name, document)
 					}
-					if moved[kind][owner] == nil {
-						moved[kind][owner] = make(map[string]policy_engine.PolicyDocument)
+					if err != nil {
+						failed = append(failed, fmt.Errorf("policy %s: %w", name, err))
 					}
-					moved[kind][owner][name] = document
+					if err != nil || !isKept {
+						continue
+					}
+					glog.V(0).Infof("moved policy %s from %s/%s into the credential store", name, filer.IamConfigDirectory, filer.IamPoliciesFile)
 				}
+				if moved[kind][owner] == nil {
+					moved[kind][owner] = make(map[string]policy_engine.PolicyDocument)
+				}
+				moved[kind][owner][name] = document
 			}
 		}
-		return errors.Join(append(failed, iama.changeLegacyPolicies(ctx, policiesOfKinds(moved), &Policies{}))...)
-	})
+	}
+	return errors.Join(append(failed, iama.changeLegacyPolicies(ctx, policiesOfKinds(moved), &Policies{}))...)
 }
 
 // storeLegacyPolicy reports whether the store keeps the policy.
@@ -250,6 +266,9 @@ func (iama *IamS3ApiConfigure) storeLegacyPolicy(ctx context.Context, kind int, 
 			return false, nil
 		}
 	case 1:
+		if !cm.KeepsInlinePolicies() {
+			return false, nil // it would not say so if the actions stand for the policy
+		}
 		if _, err = cm.GetUser(ctx, owner); err == nil {
 			err = cm.PutUserInlinePolicy(ctx, owner, name, document)
 		}

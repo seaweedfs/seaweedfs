@@ -8,10 +8,13 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // hookedStore runs beforeCreate before it creates a policy, and fails on the one in broken.
@@ -174,4 +177,45 @@ func TestPoliciesOfTheBundleAreMovedAtTheStart(t *testing.T) {
 	require.NoError(t, configure.moveLegacyPolicies(ctx))
 	assert.NotContains(t, storedNames(t, configure), "managed//one")
 	assert.False(t, fake.LockHeld(legacyPoliciesLockName))
+}
+
+// A write that fails does not keep the next one waiting.
+func TestTheBundleIsNotLockedAfterAFailedWrite(t *testing.T) {
+	configure, _, fake := newLegacyServer(t)
+	fake.OnCreate(func(*filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		return nil, status.Error(codes.Internal, "not written")
+	})
+	require.ErrorContains(t, configure.moveLegacyPolicies(context.Background()), "not written")
+	assert.False(t, fake.LockHeld(legacyPoliciesLockName))
+}
+
+// Without the lock, another server may have changed the policies that are still to be moved.
+func TestPoliciesAreNotMovedWithoutTheLock(t *testing.T) {
+	configure, _, fake := newLegacyServer(t)
+	asked := 0
+	err := configure.moveLockedPolicies(context.Background(), func() error {
+		if asked++; asked > 2 {
+			return errors.New("lost")
+		}
+		return nil
+	})
+	require.ErrorContains(t, err, "lost")
+	stored := storedNames(t, configure)
+	assert.Len(t, stored, 2)
+	bundle := fake.bundle(t)
+	assert.ElementsMatch(t, allLegacyNames, append(namesIn(&bundle), stored...))
+
+	outdated := &Policies{Policies: documents{"new": samplePolicyDocument("arn:aws:s3:::outdated")}}
+	fake.setBundle(t, Policies{Policies: documents{"new": samplePolicyDocument("arn:aws:s3:::new")}})
+	require.Error(t, configure.changeLegacyPolicies(context.Background(), outdated, &Policies{}))
+	assert.Contains(t, fake.bundle(t).Policies, "new")
+}
+
+// The store takes the policy, as the actions of the user stand for it, but keeps no document.
+func TestAPolicyStaysInTheBundleIfTheStoreKeepsNoDocuments(t *testing.T) {
+	configure, store, fake := newLegacyServer(t)
+	configure.credentialManager.Store = actionsOnlyStore{store}
+	require.NoError(t, configure.moveLegacyPolicies(context.Background()))
+	bundle := fake.bundle(t)
+	assert.Equal(t, []string{"group/ops/one", "group/ops/two", "user/alice/one", "user/alice/two"}, namesIn(&bundle))
 }
