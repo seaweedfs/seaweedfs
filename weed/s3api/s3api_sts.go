@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -257,7 +258,7 @@ func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	for name, limit := range stsParameterLimits {
-		if len(r.Form.Get(name)) > limit {
+		if utf8.RuneCountInString(r.Form.Get(name)) > limit {
 			h.writeSTSErrorResponse(w, r, STSErrInvalidParameterValue, fmt.Errorf("%s must not be longer than %d characters", name, limit))
 			return
 		}

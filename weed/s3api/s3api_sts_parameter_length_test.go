@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -49,6 +50,8 @@ func TestSTSParameterLengths(t *testing.T) {
 
 		form.Set(tc.parameter, strings.Repeat("a", tc.limit))
 		assert.NotContains(t, post(form).Body.String(), "must not be longer", "%s %s at its limit", tc.action, tc.parameter)
+		form.Set(tc.parameter, strings.Repeat("\u00e9", tc.limit))
+		assert.NotContains(t, post(form).Body.String(), "must not be longer", "%s %s counts characters", tc.action, tc.parameter)
 	}
 
 	// Parameters that the action does not read count as well.
@@ -90,7 +93,9 @@ func TestTokenLengthLimit(t *testing.T) {
 	service := sts.NewSTSService()
 	require.NoError(t, service.Initialize(config))
 	claims := sts.NewSTSSessionClaims("session", config.Issuer, time.Now().Add(time.Hour)).WithSessionName(strings.Repeat("n", security.MaxTokenLength))
-	long, err := service.GetTokenGenerator().GenerateJWTWithClaims(claims)
+	_, err := service.GetTokenGenerator().GenerateJWTWithClaims(claims)
+	assert.ErrorContains(t, err, "can have", "a session that could not be used is not issued")
+	long, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(config.SigningKey)
 	require.NoError(t, err)
 	_, err = service.ValidateSessionToken(context.Background(), long)
 	assert.ErrorContains(t, err, "too long")
