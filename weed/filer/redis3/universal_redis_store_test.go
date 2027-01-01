@@ -156,6 +156,8 @@ func TestDeleteFolderChildrenKeepsANameAddedMeanwhile(t *testing.T) {
 	store, dir := newTestStore(t)
 	insertTestEntry(t, store, dir.Child("old"), time.Now(), 0)
 	inserted := make(chan error, 1)
+	refused := make(chan struct{}, 1)
+	store.Client.AddHook(&refusedLock{key: store.getKey(genDirectoryListKey(string(dir))) + "lock", refused: refused})
 	store.Client.AddHook(&beforeCommand{name: "del", key: store.getKey(genDirectoryListKey(string(dir))), fn: func() {
 		done := make(chan struct{})
 		go func() {
@@ -164,7 +166,9 @@ func TestDeleteFolderChildrenKeepsANameAddedMeanwhile(t *testing.T) {
 		}()
 		select {
 		case <-done:
-		case <-time.After(time.Second): // it waits for the list's lock
+		case <-refused: // it waits for the list's lock
+		case <-time.After(10 * time.Second):
+			t.Error("the insert neither finished nor asked for the list's lock")
 		}
 	}})
 
@@ -243,6 +247,48 @@ func (h *beforeCommand) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 			h.fn()
 		}
 		return next(ctx, cmd)
+	}
+}
+
+// refusedLock signals when a lock on key is asked for while it is held.
+type refusedLock struct {
+	key     string
+	refused chan struct{}
+}
+
+func (h *refusedLock) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *refusedLock) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (h *refusedLock) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		if set, ok := cmd.(*redis.BoolCmd); ok && err == nil && !set.Val() && cmd.Args()[1] == h.key {
+			select {
+			case h.refused <- struct{}{}:
+			default:
+			}
+		}
+		return err
+	}
+}
+
+// A create that cannot get the list's lock leaves no value that is not listed.
+func TestInsertEntryWithoutTheListLockWritesNoValue(t *testing.T) {
+	store, dir := newTestStore(t)
+	lockKey := store.getKey(genDirectoryListKey(string(dir))) + "lock"
+	if err := store.Client.Set(context.Background(), lockKey, "another filer", 0).Err(); err != nil {
+		t.Fatalf("hold the lock: %v", err)
+	}
+	t.Cleanup(func() { store.Client.Del(context.Background(), lockKey) })
+	path := dir.Child("new")
+	if err := store.InsertEntry(context.Background(), &filer.Entry{FullPath: path, Attr: filer.Attr{Crtime: time.Now(), Mtime: time.Now()}}); err == nil {
+		t.Fatal("InsertEntry succeeded without the lock")
+	}
+	if _, err := store.FindEntry(context.Background(), path); err != filer_pb.ErrNotFound {
+		t.Fatalf("FindEntry: %v, want not found", err)
 	}
 }
 

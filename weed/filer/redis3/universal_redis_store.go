@@ -83,16 +83,16 @@ func (store *UniversalRedis3Store) RollbackTransaction(ctx context.Context) erro
 
 func (store *UniversalRedis3Store) InsertEntry(ctx context.Context, entry *filer.Entry) (err error) {
 
-	if err = store.doInsertEntry(ctx, entry); err != nil {
-		return err
+	dir, name := entry.FullPath.DirAndName()
+	if name == "" {
+		return store.doInsertEntry(ctx, entry)
 	}
 
-	dir, name := entry.FullPath.DirAndName()
-
-	if name != "" {
-		if err = insertChild(ctx, store, store.getKey(genDirectoryListKey(dir)), name, nil); err != nil {
-			return fmt.Errorf("persisting %s in parent dir: %v", entry.FullPath, err)
-		}
+	// listed first: a value without a name would stay hidden from every listing
+	if err = insertChild(ctx, store, store.getKey(genDirectoryListKey(dir)), name, func() error {
+		return store.doInsertEntry(ctx, entry)
+	}); err != nil {
+		return fmt.Errorf("persisting %s in parent dir: %v", entry.FullPath, err)
 	}
 
 	return nil
@@ -337,8 +337,8 @@ func (store *UniversalRedis3Store) removeOrphanedDirectoryListMember(ctx context
 	ctx = context.WithoutCancel(ctx)
 	path := util.NewFullPath(string(dirPath), fileName)
 
-	// InsertEntry writes the value before it takes the list's lock to add the
-	// name, so a value absent under the lock belongs to no insert in progress.
+	// InsertEntry writes the value under the list's lock, so a value absent
+	// under the lock belongs to no insert in progress.
 	err = removeChild(ctx, store, store.getKey(genDirectoryListKey(string(dirPath))), fileName, func() (bool, error) {
 		exists, err := store.existsOnMaster(ctx, store.getKey(string(path)))
 		if err != nil || exists != 0 {
