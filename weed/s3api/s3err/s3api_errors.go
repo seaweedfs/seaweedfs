@@ -195,6 +195,8 @@ const (
 	// The SigV4 credential scope names a region other than the configured one.
 	ErrAuthorizationHeaderWrongRegion
 	ErrAuthorizationQueryWrongRegion
+	ErrAuthorizationHeaderWrongService
+	ErrAuthorizationQueryWrongService
 	ErrMountFullUploadRequired
 	// An ACL request with both a header and a body.
 	ErrUnexpectedContent
@@ -862,6 +864,16 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrAuthorizationQueryWrongRegion: {
 		Code:           "AuthorizationQueryParametersError",
 		Description:    "Error parsing the X-Amz-Credential parameter; the region is wrong",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrAuthorizationHeaderWrongService: {
+		Code:           "AuthorizationHeaderMalformed",
+		Description:    "The authorization header is malformed; incorrect service. This endpoint belongs to \"s3\".",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrAuthorizationQueryWrongService: {
+		Code:           "AuthorizationQueryParametersError",
+		Description:    "Error parsing the X-Amz-Credential parameter; incorrect service. This endpoint belongs to \"s3\".",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 }

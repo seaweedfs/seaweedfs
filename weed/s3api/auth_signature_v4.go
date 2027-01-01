@@ -289,6 +289,11 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 	if errCode != s3err.ErrNone {
 		return nil, nil, "", nil, errCode
 	}
+	if bucket, _ := s3_constants.GetBucketAndObject(r); bucket != "" {
+		if errCode = checkSigningService(authInfo.Service, authInfo.IsPresigned); errCode != s3err.ErrNone {
+			return nil, nil, "", nil, errCode
+		}
+	}
 	if errCode = iam.checkSigningRegion(authInfo.Region, authInfo.Service, authInfo.IsPresigned); errCode != s3err.ErrNone {
 		return nil, nil, "", nil, errCode
 	}
@@ -1019,6 +1024,18 @@ func (iam *IdentityAccessManagement) doesPresignedSignatureMatch(r *http.Request
 	return identity, calculatedSignature, errCode
 }
 
+// checkSigningService refuses a signature for another service on a bucket or an
+// object, as AWS does. The routes of IAM, STS, tables and vectors have no bucket.
+func checkSigningService(service string, credentialParam bool) s3err.ErrorCode {
+	if service == "s3" {
+		return s3err.ErrNone
+	}
+	if credentialParam {
+		return s3err.ErrAuthorizationQueryWrongService
+	}
+	return s3err.ErrAuthorizationHeaderWrongService
+}
+
 // checkSigningRegion refuses an s3 signature scoped to a region other than the
 // configured one, as AWS does, so a client missing its region setting fails
 // here instead of only against AWS. IAM and STS signatures are left alone:
@@ -1148,6 +1165,9 @@ func (iam *IdentityAccessManagement) doesPolicySignatureV4Match(ctx context.Cont
 	// Parse credential tag.
 	credHeader, err := parseCredentialHeader("Credential=" + formValues.Get("X-Amz-Credential"))
 	if err != s3err.ErrNone {
+		return nil, err
+	}
+	if err = checkSigningService(credHeader.scope.service, true); err != s3err.ErrNone {
 		return nil, err
 	}
 	if err = iam.checkSigningRegion(credHeader.scope.region, credHeader.scope.service, true); err != s3err.ErrNone {

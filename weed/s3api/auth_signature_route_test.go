@@ -218,6 +218,21 @@ func TestSignatureV4NeedsSignedHost(t *testing.T) {
 	}
 }
 
+func TestBucketRouteTakesS3SignatureOnly(t *testing.T) {
+	s3a := setupDomainTestServer(t, "s3.test")
+	s3a.iam.region = "eu-west-1" // the region is checked for s3 only
+	for _, target := range []string{"s3.test:8333/alpha", "s3.test:8333/alpha/key", "alpha.s3.test:8333/key"} {
+		for _, service := range []string{"ec2", "iam", "sts", "S3"} {
+			for presigned, want := range map[bool]s3err.ErrorCode{true: s3err.ErrAuthorizationQueryWrongService, false: s3err.ErrAuthorizationHeaderWrongService} {
+				signed := signForRoute(t, http.MethodGet, "http://"+target, service, presigned)
+				require.Equal(t, want,
+					verifyOnRoute(t, s3a.registerRouter, signatureOnly(s3a), http.MethodGet, signed.URL.RequestURI(), signed.URL.Host, signed.Header),
+					"%s for %s, presigned %v", target, service, presigned)
+			}
+		}
+	}
+}
+
 func TestS3ObjectSignatureOnCatalogRoute(t *testing.T) {
 	const path = "/v1/lake/namespaces/hr"
 	catalog := func(router *mux.Router) []*mux.Router {
