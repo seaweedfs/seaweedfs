@@ -92,7 +92,9 @@ func TestRecordSizeLimit(t *testing.T) {
 
 func TestMetadataLocationLength(t *testing.T) {
 	prefix := renameLocation("ns/t/metadata/")
-	location := prefix + strings.Repeat("a", maxMetadataLocationLength-len(prefix))
-	assert.NoError(t, ValidateMetadataLocation(FormatIceberg, location, renameTestBucket, "ns"))
-	assert.Error(t, ValidateMetadataLocation(FormatIceberg, location+"a", renameTestBucket, "ns"))
+	for _, character := range []string{"a", "é"} {
+		location := prefix + strings.Repeat(character, maxMetadataLocationLength-len(prefix))
+		assert.NoError(t, ValidateMetadataLocation(FormatIceberg, location, renameTestBucket, "ns"))
+		assert.Error(t, ValidateMetadataLocation(FormatIceberg, location+character, renameTestBucket, "ns"))
+	}
 }

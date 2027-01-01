@@ -236,7 +236,7 @@ func validateMetadataLocationShape(metadataLocation, bucketName string) (string,
 	if metadataLocation == "" {
 		return "", nil
 	}
-	if len(metadataLocation) > maxMetadataLocationLength {
+	if utf8.RuneCountInString(metadataLocation) > maxMetadataLocationLength {
 		return "", fmt.Errorf("metadata location is longer than %d characters", maxMetadataLocationLength)
 	}
 	bucket, tablePath, err := parseS3Location(metadataLocation)
