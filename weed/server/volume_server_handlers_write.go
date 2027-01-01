@@ -109,6 +109,21 @@ type volumeUploadResponse struct {
 	ContentMd5 string `json:"contentMd5,omitempty"`
 }
 
+// uploadNeedle returns the needle that an upload's path names. fid is what the
+// request is authorized for, and it has to be what CreateNeedleFromRequest, here
+// and on the replicas, finds in the path.
+func uploadNeedle(urlPath, fid string) (*needle.Needle, error) {
+	n, named := new(needle.Needle), new(needle.Needle)
+	if err := n.ParsePath(fid); err != nil {
+		return nil, err
+	}
+	if err := named.ParseUploadPath(urlPath); err != nil || named.Id != n.Id || named.Cookie != n.Cookie {
+		return nil, fmt.Errorf("ambiguous file id in path %s", urlPath)
+	}
+	return n, nil
+}
+
+// PostHandler stores an upload that handleUploadRequest has checked.
 func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	// The body is file data whatever its Content-Type: keep ParseForm, which
@@ -152,13 +167,6 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 	if ne != nil {
 		stats.VolumeServerFileWriteFailures.Inc()
 		writeJsonError(w, r, http.StatusBadRequest, ne)
-		return
-	}
-	// fid is what the request was checked and tracked as.
-	checked := new(needle.Needle)
-	if e := checked.ParsePath(fid); e != nil || checked.Id != reqNeedle.Id || checked.Cookie != reqNeedle.Cookie {
-		stats.VolumeServerFileWriteFailures.Inc()
-		writeJsonError(w, r, http.StatusBadRequest, fmt.Errorf("ambiguous file id in path %s", r.URL.Path))
 		return
 	}
 
