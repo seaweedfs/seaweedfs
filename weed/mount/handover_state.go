@@ -225,6 +225,10 @@ func (wfs *WFS) ExportHandoverState(w io.Writer) (err error) {
 	return bw.Flush()
 }
 
+// handoverRoundMargin is for the rounds of renewals that the old mount still begins
+// once it has written the last one down.
+const handoverRoundMargin = time.Minute
+
 // handoverEventSettleWait bounds how long an export waits for the metadata
 // events already received to reach the open files. A variable for tests.
 var handoverEventSettleWait = 5 * time.Second
@@ -443,7 +447,7 @@ func (wfs *WFS) installHandover(imp *handoverImport) error {
 
 	wfs.signature = imp.identity.Signature
 	wfs.posixSid = imp.identity.PosixSid
-	wfs.posixRound.Store(imp.identity.PosixRound)
+	wfs.posixRound.Store(imp.identity.PosixRound + int64(handoverRoundMargin))
 	if _, ok := aclMode(imp.identity.RootAcl); ok {
 		wfs.keepRootACL(imp.identity.RootAcl)
 	}

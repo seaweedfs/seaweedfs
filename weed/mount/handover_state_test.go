@@ -335,7 +335,7 @@ func TestHandoverRoundTrip(t *testing.T) {
 		t.Fatalf("routed lock mirror: %v", dst.posixOwn.Snapshot())
 	}
 
-	if _, ok := dst.posixUnsettled.Load(keyOfHolder{lockHolder{inode: fx.file, owner: 9}, "s3.fuse.lock:/unanswered"}); !ok || dst.posixRound.Load() != 5555 {
+	if _, ok := dst.posixUnsettled.Load(keyOfHolder{lockHolder{inode: fx.file, owner: 9}, "s3.fuse.lock:/unanswered"}); !ok || dst.posixRound.Load() != 5555+int64(handoverRoundMargin) {
 		t.Fatalf("the unlock to try again: %v, round %d", ok, dst.posixRound.Load())
 	}
 

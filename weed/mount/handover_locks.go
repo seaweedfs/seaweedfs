@@ -29,7 +29,8 @@ import (
 //	WFS.posixUnsettled               crosses: an older filer has one lease for all locks of the
 //	                                 session, so such a lock would not end by itself. Settling
 //	                                 them, and moving locks, stops before the export.
-//	WFS.posixRound                   crosses: the next one is later, whatever the clock says.
+//	WFS.posixRound                   crosses: the next one is later than any of the old mount,
+//	                                 whatever the clock says.
 //	WFS.posixHolderTurns             empty: held during a lock call.
 //	WFS.posixKeyTurns                empty: the same.
 //	WFS.posixLostKeys                dropped: only de-duplicates a warning.
