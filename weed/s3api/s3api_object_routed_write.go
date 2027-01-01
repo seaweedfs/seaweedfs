@@ -194,7 +194,7 @@ func (s3a *S3ApiServer) withWriteOwnerFilerClient(owner pb.ServerAddress, fn fun
 		return s3a.WithFilerClient(false, fn)
 	}
 	if s3a.filerClient == nil {
-		return pb.WithGrpcFilerClient(false, 0, owner, s3a.option.GrpcDialOption, security.FilerAdminToken, fn)
+		return s3a.withFiler(owner, false, fn)
 	}
 	preferred := owner
 	if s3a.ownerRecentlyUnreachable(owner) {

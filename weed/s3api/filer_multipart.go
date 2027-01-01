@@ -1046,7 +1046,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			if owner != "" || s3a.filerClient != nil {
 				logTsNs, code := s3a.routedMultipartFinalize(owner, *input.Bucket, *input.Key, useInvertedFormat, versionDir, versionFileName, completionState.finalParts, decorateVersionEntry, *input.UploadId, cond, completionState.partEntries)
 				if code != s3err.ErrNone {
-					if code == s3err.ErrNoSuchUpload {
+					if code == s3err.ErrNoSuchUpload || code == s3err.ErrNoSuchBucket {
 						return code
 					}
 					// Roll back only while the upload is still an active multipart
@@ -1180,6 +1180,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
 					return s3err.ErrExistingObjectIsDirectory
 				}
+				if errors.Is(err, filer_pb.ErrBucketDeleted) {
+					return s3err.ErrNoSuchBucket
+				}
 				// The object may be stored, and reference the manifests, unless
 				// the request was never sent. Another filer may not know it yet.
 				completionState.manifestsReferenced = !errors.Is(err, errFilerConnNotReady)
@@ -1287,6 +1290,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			}
 			if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
 				return s3err.ErrExistingObjectIsDirectory
+			}
+			if errors.Is(err, filer_pb.ErrBucketDeleted) {
+				return s3err.ErrNoSuchBucket
 			}
 			// The object may be stored, and reference the manifests, unless
 			// the request was never sent. Another filer may not know it yet.

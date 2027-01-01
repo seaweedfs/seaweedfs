@@ -295,6 +295,57 @@ func TestCompleteMultipartUploadFailureKeepsManifests(t *testing.T) {
 	}
 }
 
+// bucketlessCompleteFiler loses the bucket, and the upload with it, as the
+// completion commits.
+type bucketlessCompleteFiler struct {
+	*assigningCompleteFiler
+	deleteBucket func()
+}
+
+func (f *bucketlessCompleteFiler) CreateEntry(context.Context, *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.deleteBucket()
+	return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrBucketDeleted.Error(), ErrorCode: filer_pb.FilerError_BUCKET_DELETED}, nil
+}
+
+func (f *bucketlessCompleteFiler) ObjectTransaction(context.Context, *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	f.deleteBucket()
+	return &filer_pb.ObjectTransactionResponse{Error: filer_pb.ErrBucketDeleted.Error(), ErrorCode: filer_pb.FilerError_BUCKET_DELETED}, nil
+}
+
+func TestCompleteMultipartUploadIntoDeletedBucketFreesManifests(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	for _, versioning := range []string{"", s3_constants.VersioningSuspended, s3_constants.VersioningEnabled} {
+		t.Run(versioning, func(t *testing.T) {
+			volume := startFakeVolumeServer(t)
+			f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+			s3a := newCompleteTestServer(t, f)
+			uploads := s3a.genUploadsFolder("b")
+			addr := startFakeFiler(t, &bucketlessCompleteFiler{&assigningCompleteFiler{f, &ambiguousPutFiler{volume: volume}}, func() {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				delete(f.entries, uploads)
+				delete(f.entries, uploads+"/u1")
+			}})
+			s3a.option.Filers = []pb.ServerAddress{addr}
+			s3a.filerClient = wdclient.NewFilerClient(s3a.option.Filers, s3a.option.GrpcDialOption, "")
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
+			part := f.entries[uploads+"/u1"]["0001.part"]
+			part.Chunks = nil
+			for i := range filer.SmallChunkManifestBatch {
+				part.Chunks = append(part.Chunks, &filer_pb.FileChunk{FileId: fmt.Sprintf("3,%x01637037d6", i+1), Offset: int64(i), Size: 1})
+			}
+			part.Attributes.FileSize = filer.SmallChunkManifestBatch
+
+			if _, code := completeU1(s3a); code != s3err.ErrNoSuchBucket {
+				t.Errorf("code = %v, want NoSuchBucket", s3err.GetAPIError(code).Code)
+			}
+			if got := volume.deleted(); volume.uploads != 1 || len(got) != 1 {
+				t.Errorf("saved %d manifests and deleted %v, want the one manifest deleted", volume.uploads, got)
+			}
+		})
+	}
+}
+
 // A client that gives up waiting for a completion sends it again. The two run
 // side by side, and the first one commits the object and removes the upload
 // between the second one's look for the object and its look for the upload.

@@ -832,6 +832,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	}()
 
 	if oldEntry == nil {
+		if err := f.checkExistingBucket(ctx, entry.FullPath); err != nil {
+			return err
+		}
 		if ctx.Value(storeTransactionKey{}) == nil {
 			if err := f.NoteNewBucket(ctx, entry); err != nil {
 				return err
@@ -869,6 +872,10 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 				// stores, so a failed write would land on all of them rather than on the
 				// one filer whose next write into that folder repairs it.
 				glog.ErrorfCtx(ctx, "create parent directories of %s: %v", entry.FullPath, err)
+				if errors.Is(err, filer_pb.ErrBucketDeleted) && ctx.Value(storeTransactionKey{}) == nil {
+					// ErrBucketDeleted tells the caller that nothing was stored.
+					return fmt.Errorf("%s was stored while its bucket was deleted", entry.FullPath)
+				}
 				return err
 			}
 		}
@@ -1050,6 +1057,11 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 
 	// no such existing directory
 	if dirEntry == nil {
+		if util.FullPath(dirPath) == f.bucketAbove(entry.FullPath) {
+			if err := f.checkExistingBucket(ctx, entry.FullPath); err != nil {
+				return err
+			}
+		}
 
 		// fmt.Printf("dirParts: %v %v %v\n", dirParts[0], dirParts[1], dirParts[2])
 		// dirParts[0] == "" and dirParts[1] == "buckets"
