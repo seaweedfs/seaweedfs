@@ -941,25 +941,36 @@ func parseS3ApiConfiguration(content []byte, fromStaticFile bool) (*iam_pb.S3Api
 // expandCredentialEnvRefs resolves ${VAR} references in the keys of a static
 // config file, so a deployment can keep the keys in its own secret store and
 // hand them to the process as environment variables. A credential still holding
-// an unresolved reference is dropped instead of becoming a literal key.
+// an unresolved reference is dropped instead of becoming a literal key, and so
+// is the service account it belongs to.
 //
 // A variable that is set but empty counts as unresolved: a secret store handing
 // over a blank value must not leave an access key signed by an empty secret.
 func expandCredentialEnvRefs(config *iam_pb.S3ApiConfiguration) {
-	for _, ident := range config.Identities {
-		kept := ident.Credentials[:0]
-		for _, cred := range ident.Credentials {
-			accessKey, accessResolved := util.ExpandEnvRefs(cred.AccessKey)
-			secretKey, secretResolved := util.ExpandEnvRefs(cred.SecretKey)
-			if !accessResolved || !secretResolved {
-				glog.Warningf("identity %s: dropping credential %s, it references an unset environment variable", ident.Name, cred.AccessKey)
-				continue
-			}
+	expand := func(cred *iam_pb.Credential) bool {
+		accessKey, accessResolved := util.ExpandEnvRefs(cred.AccessKey)
+		secretKey, secretResolved := util.ExpandEnvRefs(cred.SecretKey)
+		if accessResolved && secretResolved {
 			cred.AccessKey, cred.SecretKey = accessKey, secretKey
-			kept = append(kept, cred)
 		}
-		ident.Credentials = kept
+		return accessResolved && secretResolved
 	}
+	for _, ident := range config.Identities {
+		ident.Credentials = slices.DeleteFunc(ident.Credentials, func(cred *iam_pb.Credential) bool {
+			if expand(cred) {
+				return false
+			}
+			glog.Warningf("identity %s: dropping credential %s, it references an unset environment variable", ident.Name, cred.AccessKey)
+			return true
+		})
+	}
+	config.ServiceAccounts = slices.DeleteFunc(config.ServiceAccounts, func(sa *iam_pb.ServiceAccount) bool {
+		if sa.Credential == nil || expand(sa.Credential) {
+			return false
+		}
+		glog.Warningf("service account %s of %s: dropping it, its credential %s references an unset environment variable", sa.Id, sa.ParentUser, sa.Credential.AccessKey)
+		return true
+	})
 }
 
 func (iam *IdentityAccessManagement) loadS3ApiConfiguration(config *iam_pb.S3ApiConfiguration) error {
