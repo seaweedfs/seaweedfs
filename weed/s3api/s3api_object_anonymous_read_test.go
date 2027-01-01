@@ -539,6 +539,19 @@ func TestAnonymousHeadWithSubresource(t *testing.T) {
 	}
 }
 
+func TestAuthWithPublicReadDropsInternalHeaders(t *testing.T) {
+	s3a, _ := newAnonymousReadTestServer(t)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", IsPublicRead: true})
+	r := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/b?list-type=2", nil), map[string]string{"bucket": "b"})
+	r.Header.Set(s3_constants.SeaweedFSPrincipalHeader, "arn:aws:iam::admin:user/admin")
+	served := false
+	s3a.AuthWithPublicRead(func(_ http.ResponseWriter, r *http.Request) {
+		served = true
+		require.Equal(t, "*", buildPrincipalARN(nil, r))
+	}, s3_constants.ACTION_LIST)(httptest.NewRecorder(), r)
+	require.True(t, served)
+}
+
 func TestAnonymousObjectACLMetadataFailure(t *testing.T) {
 	s3a, f := newAnonymousReadTestServer(t)
 	f.lookupErr = status.Error(codes.Internal, "metadata unavailable")
