@@ -180,11 +180,10 @@ func (fs *FilerServer) serveFilerRequest(w http.ResponseWriter, r *http.Request,
 }
 
 const (
-	// filerDefaultChunkSizeMB is the filer's -maxMB default, used for the
-	// upload charge when -maxMB is not positive.
+	// filerDefaultChunkSizeMB is the filer's -maxMB default, used when -maxMB
+	// is not positive.
 	filerDefaultChunkSizeMB = 4
-	// filerMaxChunkSizeMB keeps the chunk size within an int32, as
-	// requestChunkSize does.
+	// filerMaxChunkSizeMB keeps the chunk size within an int32.
 	filerMaxChunkSizeMB = math.MaxInt32 / (1024 * 1024) // 2047
 	// requestMaxChunkSizeMB is the largest chunk that ?maxMB asks for, unless
 	// -maxMB is larger: volume servers take no larger one by default.
@@ -211,10 +210,6 @@ func (fs *FilerServer) uploadCharge(r *http.Request) int64 {
 	limit := fs.option.ConcurrentUploadLimit
 	query := r.URL.Query()
 	chunk := int64(fs.requestChunkSize(query))
-	if chunk <= 0 {
-		chunk = filerDefaultChunkSizeMB << 20
-	}
-	chunk = min(chunk, filerMaxChunkSizeMB<<20)
 	inline := (r.Method == http.MethodPost || r.Method == http.MethodPut) && (query.Get("saveInside") == "true" || util.IsEqualOrUnder(r.URL.Path, filer.DirectoryEtcRoot))
 	if isExtractZip(r) {
 		chunk = int64(fs.extractChunkSize(query))
