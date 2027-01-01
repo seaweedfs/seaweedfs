@@ -225,9 +225,19 @@ func TestReloadedConfigHasNoGapForDeny(t *testing.T) {
 	const deny = `{"name":"deny","document":{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:*","Resource":"*"}]}}`
 	s := newConfigPolicyTest(t, `{`+configIdentities+`,"policies":[`+allow+`,`+deny+`]}`, `{`+configSTS+`}`)
 
-	stop, result := make(chan struct{}), make(chan bool)
+	started, stop, result := make(chan struct{}), make(chan struct{}), make(chan bool)
+	refused := func() bool {
+		allowed, err := s.mgr.IsActionAllowed(context.Background(), &integration.ActionRequest{
+			Principal:   "arn:aws:iam::111122223333:user/test",
+			Action:      "s3:GetObject",
+			Resource:    "arn:aws:s3:::docs/key",
+			PolicyNames: []string{"allow", "deny"},
+		})
+		return !allowed && err == nil
+	}
 	go func() {
-		gap := false
+		gap := !refused()
+		close(started)
 		for {
 			select {
 			case <-stop:
@@ -235,15 +245,10 @@ func TestReloadedConfigHasNoGapForDeny(t *testing.T) {
 				return
 			default:
 			}
-			allowed, err := s.mgr.IsActionAllowed(context.Background(), &integration.ActionRequest{
-				Principal:   "arn:aws:iam::111122223333:user/test",
-				Action:      "s3:GetObject",
-				Resource:    "arn:aws:s3:::docs/key",
-				PolicyNames: []string{"allow", "deny"},
-			})
-			gap = gap || allowed || err != nil
+			gap = !refused() || gap
 		}
 	}()
+	<-started
 	for range 300 {
 		s.readAgain(`{` + configIdentities + `,"policies":[` + allow + `]}`)
 		s.readAgain(`{` + configIdentities + `,"policies":[` + allow + `,` + deny + `]}`)
