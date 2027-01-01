@@ -388,9 +388,16 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 	// Both names have the policies while the user is renamed: the actions of a user
 	// without its policies allow more than the policies did.
 	if hasPolicies {
-		policies.InlinePolicies[newUserName] = userPolicies
+		var pErr error
+		if cm := iama.targetedCredentialManager(userName); cm != nil && cm.GetStoreName() == string(credential.StoreTypePostgres) {
+			// It takes no policies for a name without a user, and moves those it has with the user.
+			pErr = storeBundledUserPolicies(context.Background(), cm, userName, &policies)
+		} else {
+			policies.InlinePolicies[newUserName] = userPolicies
+			pErr = iama.s3ApiConfig.PutPolicies(&policies)
+		}
 		defer func() { err = iama.dropPoliciesOfRenamedUser(userName, newUserName, userPolicies, err) }()
-		if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
+		if pErr != nil {
 			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
 		}
 	}
@@ -404,6 +411,24 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 		}
 	}
 	return resp, persist()
+}
+
+// storeBundledUserPolicies puts the inline policies that only the legacy bundle has for a user
+// into the store.
+func storeBundledUserPolicies(ctx context.Context, cm *credential.CredentialManager, userName string, policies *Policies) error {
+	var stored map[string]policy_engine.PolicyDocument
+	if policies.stored != nil {
+		stored = policies.stored.InlinePolicies[userName]
+	}
+	for policyName, doc := range policies.InlinePolicies[userName] {
+		if _, found := stored[policyName]; found {
+			continue
+		}
+		if err := cm.PutUserInlinePolicy(ctx, userName, policyName, doc); err != nil {
+			return fmt.Errorf("put inline policy %s/%s in credential store: %w", userName, policyName, err)
+		}
+	}
+	return nil
 }
 
 // dropPoliciesOfRenamedUser removes the inline policies from the name that is not the user's
