@@ -113,6 +113,9 @@ func adjustRangeForPart(partStartOffset, partEndOffset int64, clientRangeHeader 
 	if len(parts) != 2 {
 		return 0, 0, fmt.Errorf("invalid range format")
 	}
+	if parts[0] == "" && parts[1] == "" {
+		return 0, 0, fmt.Errorf("invalid range format")
+	}
 
 	partSize := partEndOffset - partStartOffset + 1
 	var clientStart, clientEnd int64
@@ -194,6 +197,11 @@ func (s3a *S3ApiServer) parseAndValidateRange(w http.ResponseWriter, r *http.Req
 	}
 
 	var startOffset, endOffset int64
+	if parts[0] == "" && parts[1] == "" {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
+		return 0, 0, false, newStreamErrorWithResponse(fmt.Errorf("invalid empty range"))
+	}
 	if parts[0] == "" && parts[1] != "" {
 		// Suffix range: bytes=-N (last N bytes)
 		if suffixLen, err := strconv.ParseInt(parts[1], 10, 64); err == nil {

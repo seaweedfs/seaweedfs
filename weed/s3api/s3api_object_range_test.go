@@ -19,6 +19,7 @@ func TestParseAndValidateRangeRejectsMalformedNumericOffsets(t *testing.T) {
 		{"invalid start", "bytes=abc-5"},
 		{"invalid end", "bytes=5-abc"},
 		{"invalid open ended start", "bytes=abc-"},
+		{"empty range spec", "bytes=-"},
 	}
 
 	for _, tt := range tests {
@@ -67,6 +68,25 @@ func TestHeadObjectRange(t *testing.T) {
 		}
 		if got := rr.Header().Get("Content-Length"); tc.contentLength != "" && got != tc.contentLength {
 			t.Errorf("Range %q: Content-Length %q, want %q", tc.rangeHeader, got, tc.contentLength)
+		}
+	}
+}
+
+func TestAdjustRangeForPartRejectsEmptyRangeSpec(t *testing.T) {
+	if start, end, err := adjustRangeForPart(10, 19, "bytes=-"); err == nil {
+		t.Fatalf("adjustRangeForPart(10, 19, %q) = (%d, %d, nil), want error", "bytes=-", start, end)
+	}
+	for _, tc := range []struct {
+		header             string
+		wantStart, wantEnd int64
+	}{
+		{"bytes=0-", 10, 19},
+		{"bytes=-3", 17, 19},
+		{"bytes=2-5", 12, 15},
+	} {
+		start, end, err := adjustRangeForPart(10, 19, tc.header)
+		if err != nil || start != tc.wantStart || end != tc.wantEnd {
+			t.Errorf("adjustRangeForPart(10, 19, %q) = (%d, %d, %v), want (%d, %d, nil)", tc.header, start, end, err, tc.wantStart, tc.wantEnd)
 		}
 	}
 }
