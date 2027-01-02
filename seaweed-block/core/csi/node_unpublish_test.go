@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
@@ -80,6 +81,41 @@ func TestUnpublishDeletesNoFileOfAVolumeThatIsStillMounted(t *testing.T) {
 				if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("%s: the target path is still there: %v", call, err)
 				}
+			}
+		})
+	}
+}
+
+// Something else than a directory at the target path is not the mount's: the
+// unpublish leaves it there and says so.
+func TestUnpublishDeletesNoFileAtTheTargetPath(t *testing.T) {
+	for _, kind := range []string{"file", "link to a directory"} {
+		t.Run(kind, func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "mount")
+			table, err := target, error(nil)
+			if kind != "file" {
+				dir := t.TempDir()
+				table, err = filepath.Join(dir, "table"), os.Symlink(dir, target)
+			}
+			if err != nil && runtime.GOOS == "windows" {
+				t.Skipf("no right to make a link: %v", err)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(table, []byte("rows"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ns := newTestNode(newMockISCSIUtil(), newMockMountUtil())
+			_, err = ns.NodeUnpublishVolume(context.Background(), &csipb.NodeUnpublishVolumeRequest{VolumeId: "v1", TargetPath: target})
+			if _, statErr := os.Lstat(target); statErr != nil {
+				t.Fatalf("the unpublish deleted the %s: %v", kind, statErr)
+			}
+			if rows, readErr := os.ReadFile(table); readErr != nil || string(rows) != "rows" {
+				t.Fatalf("the bytes after the unpublish: %q, %v", rows, readErr)
+			}
+			if status.Code(err) != codes.Internal {
+				t.Fatalf("unpublish: %v, want Internal", err)
 			}
 		})
 	}

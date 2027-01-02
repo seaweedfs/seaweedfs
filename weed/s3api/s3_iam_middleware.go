@@ -90,7 +90,7 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 	}
 
 	// Basic token format validation - reject obviously invalid tokens
-	if sessionToken == "invalid-token" || len(sessionToken) < 10 {
+	if sessionToken == "invalid-token" || len(sessionToken) < 10 || len(sessionToken) > security.MaxTokenLength {
 		glog.V(3).Info("Session token format is invalid")
 		return nil, s3err.ErrAccessDenied
 	}

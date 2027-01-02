@@ -424,6 +424,7 @@ enum FilerError {
     TTL_NOT_ALLOWED       = 8; // require_no_ttl and the path resolves to a TTL
     LOCK_NOT_HELD         = 9; // lock_token does not hold lock_name
     STORE_NOT_SHARED      = 10; // a lock_name write while a lock ring peer may run on another store
+    BUCKET_NAME_TAKEN     = 11; // a bucket whose name another filer group has
     BUCKET_DELETED        = 12; // the bucket was deleted while the write waited
 }
 
@@ -544,6 +545,16 @@ message PosixLockRequest {
     // during a ring change, so the previous owner answers from local state
     // without itself cooling-off (no recursion).
     bool cooling_probe = 6;
+    // leased says that the session re-asserts every lock it holds, well within
+    // the lease, by KEEP_ALIVE with locks. So a key it no longer names is no longer
+    // held, even while it renews others: its release got lost, or the mount died
+    // before its first renewal. Without it, a session's lease is one for all its
+    // keys, and starts with the first renewal.
+    bool leased = 7;
+    // round names the round of renewals that a KEEP_ALIVE of a leased session belongs
+    // to, and increases from one to the next. A key's lease lasts until whole rounds
+    // left it out, however long they take.
+    int64 round = 8;
 }
 
 enum PosixLockOp {
@@ -688,6 +699,12 @@ message AppendToEntryRequest {
     // resend_checked in the reply.
     repeated FileChunk resend_chunks = 9;
     repeated string resend_base_file_ids = 10;
+    // Refuse the append, storing nothing, with OutOfRange unless the file ends
+    // at this offset, where the first of the chunks goes. Those of the chunks
+    // that an earlier send has stored do not count as the file's. An earlier
+    // filer does not know the field and appends at the end that it finds: the
+    // entry in its reply has where that was.
+    optional uint64 expected_offset = 11;
 }
 message AppendToEntryResponse {
     // Set when the filer checked must_exist and expected_inode.
@@ -902,6 +919,7 @@ message GetFilerConfigurationResponse {
     int32 minor_version = 15;
     string digest = 16; // "md5" or "sha256": the hash behind ETags and chunk digests
     repeated string capabilities = 17; // guarantees a caller may require of the filer, such as "lock-required-mark"
+    string meta_log_collection = 18; // where this filer keeps its metadata logs
 }
 
 message SubscribeMetadataRequest {
@@ -1043,6 +1061,8 @@ message FilerConf {
         // how many copies of the bucket, besides its owner filer, have a change
         // before it is answered; unset inherits from the enclosing path rule
         optional uint32 filer_copies = 17;
+        // read_only was set with fs.configure: bucket quotas do not clear it
+        bool read_only_locked = 18;
     }
     repeated PathConf locations = 2;
 }

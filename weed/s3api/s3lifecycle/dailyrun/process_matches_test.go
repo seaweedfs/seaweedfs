@@ -2,6 +2,7 @@ package dailyrun
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,12 +21,14 @@ import (
 // recordingClient captures every LifecycleDelete request the
 // daily-run path emits. Default outcome is DONE; tests that need
 // other outcomes set responses by index, or outcomeByObject when
-// shards dispatch concurrently and call order isn't fixed.
+// shards dispatch concurrently and call order isn't fixed. The RPC for
+// failObject fails.
 type recordingClient struct {
 	mu              sync.Mutex
 	requests        []*s3_lifecycle_pb.LifecycleDeleteRequest
 	responses       []s3_lifecycle_pb.LifecycleDeleteOutcome
 	outcomeByObject map[string]s3_lifecycle_pb.LifecycleDeleteOutcome
+	failObject      string
 	calls           atomic.Int32
 }
 
@@ -35,6 +38,9 @@ func (c *recordingClient) LifecycleDelete(_ context.Context, req *s3_lifecycle_p
 	idx := int(c.calls.Add(1)) - 1
 	byObject, pinned := c.outcomeByObject[req.ObjectPath]
 	c.mu.Unlock()
+	if c.failObject != "" && req.ObjectPath == c.failObject {
+		return nil, errors.New("connection refused by test")
+	}
 	if pinned {
 		return &s3_lifecycle_pb.LifecycleDeleteResponse{Outcome: byObject}, nil
 	}
@@ -108,26 +114,25 @@ func TestProcessMatches_OrderingDoesNotMatter(t *testing.T) {
 	assert.ElementsMatch(t, []string{"a", "b"}, client.seenObjects())
 }
 
-func TestProcessMatches_HaltOnServerOutcomeStopsRemaining(t *testing.T) {
+func TestProcessMatches_ServerOutcomeDoesNotStopRemaining(t *testing.T) {
 	runNow := time.Now()
 	rh := [8]byte{0xbb}
 	rule := s3lifecycle.ActionKey{Bucket: "b", RuleHash: rh, ActionKind: s3lifecycle.ActionKindExpirationDays}
 	matches := []router.Match{
 		{Key: rule, Bucket: "b", ObjectKey: "ok", DueTime: runNow.Add(-time.Hour)},
 		{Key: rule, Bucket: "b", ObjectKey: "blocked", DueTime: runNow.Add(-time.Hour)},
-		{Key: rule, Bucket: "b", ObjectKey: "would-be-next", DueTime: runNow.Add(-time.Hour)},
+		{Key: rule, Bucket: "b", ObjectKey: "next", DueTime: runNow.Add(-time.Hour)},
 	}
 	client := &recordingClient{responses: []s3_lifecycle_pb.LifecycleDeleteOutcome{
 		s3_lifecycle_pb.LifecycleDeleteOutcome_DONE,
 		s3_lifecycle_pb.LifecycleDeleteOutcome_BLOCKED,
-		s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, // would be a bug if reached
+		s3_lifecycle_pb.LifecycleDeleteOutcome_DONE,
 	}}
 	cfg := Config{Client: client}
 	_, halted, err := processMatches(context.Background(), cfg, runNow, &reader.Event{}, matches)
 	require.NoError(t, err)
-	require.True(t, halted, "BLOCKED outcome must halt the event loop")
-	assert.Equal(t, []string{"ok", "blocked"}, client.seenObjects(),
-		"would-be-next must NOT be dispatched after the halt")
+	require.True(t, halted, "BLOCKED outcome must keep the event for a later run")
+	assert.Equal(t, []string{"ok", "blocked", "next"}, client.seenObjects())
 }
 
 func TestProcessMatches_EmptyMatchesIsNoop(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/kms"
@@ -450,8 +451,13 @@ func TestMaybeDecryptReader_SSES3ChunksWithOwnKeys(t *testing.T) {
 	second.SseMetadata = metadata
 
 	second.Offset++
-	if _, err := MaybeDecryptReader(bytes.NewReader(nil), entry, nil); err == nil {
-		t.Error("expected an error for a gap between SSE-S3 chunks")
+	stored := slices.Concat(firstCipher, []byte{0}, secondCipher)
+	decrypted, err = MaybeDecryptReader(bytes.NewReader(stored), entry, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err = io.ReadAll(decrypted); err != nil || !bytes.Equal(result, slices.Concat(rewritten, []byte{0}, retained)) {
+		t.Errorf("hole between chunks: got %q, %v", result, err)
 	}
 }
 

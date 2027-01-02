@@ -147,11 +147,15 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		defer func() { <-wfs.concurrentCopiersSem }()
 	}
 
+	// The reply has 32 bits for what is copied. A caller goes on after less.
+	length := min(int64(in.Len), 1<<30)
+
 	// We want to stream the copy operation to avoid allocating massive buffers.
 	// The destination is readied for it before the first write, which a copy
 	// from the source's end never makes.
 	nowUnixNano := int64(0)
 	totalCopied := int64(0)
+	size := int64(0) // of the destination, as far as the quota has it
 	buff := wfs.copyBufferPool.Get().([]byte)
 	defer wfs.copyBufferPool.Put(buff)
 	ctx, cancelFunc := ctxFromCancel(cancel)
@@ -175,7 +179,7 @@ copying:
 
 		// We can save one IO by breaking early if we already know the next read
 		// will result in zero bytes.
-		remaining := int64(in.Len) - totalCopied
+		remaining := length - totalCopied
 		readLen := min(remaining, int64(len(buff)))
 		if readLen == 0 {
 			break
@@ -205,6 +209,14 @@ copying:
 			break
 		}
 
+		// As before each write.
+		if wfs.IsOverQuotaWithUncommitted() {
+			if totalCopied > 0 {
+				break
+			}
+			return 0, fuse.Status(syscall.ENOSPC)
+		}
+
 		if nowUnixNano == 0 {
 			if err := fhOut.cacheRemoteOnlyEntry(cancel); err != nil {
 				glog.Errorf("copy into %s: %v", fhOut.FullPath(), err)
@@ -220,6 +232,7 @@ copying:
 				glog.Errorf("%v", err)
 				return 0, writeErrorToFuseStatus(err)
 			}
+			size = int64(fhOut.entry.Attributes.FileSize)
 		}
 
 		offsetOut := int64(in.OffOut) + totalCopied
@@ -241,6 +254,10 @@ copying:
 		if buffered > 0 {
 			fhOut.pageWrites.Add(1)
 			totalCopied += buffered
+			if end := offsetOut + buffered; end > size {
+				wfs.AddUncommittedBytes(end - size)
+				size = end
+			}
 			fhOut.dirtyContent = true
 			fhOut.changedHere()
 			// Copied bytes land where they were copied, not at the stored
@@ -265,7 +282,12 @@ copying:
 		totalCopied+int64(in.OffOut),
 		int64(fhOut.entry.Attributes.FileSize),
 	))
+	// The kernel leaves the times to the mount, as it does for a write.
+	now := time.Now()
+	fhOut.entry.Attributes.Mtime, fhOut.entry.Attributes.MtimeNs = now.Unix(), int32(now.Nanosecond())
+	fhOut.entry.Attributes.Ctime, fhOut.entry.Attributes.CtimeNs = now.Unix(), int32(now.Nanosecond())
 	fhOut.dirtyMetadata.Store(true)
+	wfs.invalidateOpenMtimeCache(fhOut.inode)
 
 	written = uint32(totalCopied)
 	return written, fuse.OK
@@ -307,8 +329,21 @@ func (wfs *WFS) tryServerSideWholeFileCopy(cancel <-chan struct{}, in *fuse.Copy
 	if !ok {
 		return 0, false, fuse.OK
 	}
+	if wfs.isOverQuotaAfter(uint64(copyRequest.sourceSize)) {
+		glog.V(4).Infof("server-side copy: skipped (over quota with it)")
+		return 0, false, fuse.OK
+	}
 
 	glog.V(1).Infof("CopyFileRange server-side copy %s => %s (%d bytes)", copyRequest.srcPath, copyRequest.dstPath, copyRequest.sourceSize)
+
+	// Counted before the filer stores it, as a write is: a usage read meanwhile
+	// may have it already.
+	wfs.AddUncommittedBytes(copyRequest.sourceSize)
+	defer func() {
+		if written == 0 {
+			wfs.SubtractUncommittedBytes(copyRequest.sourceSize)
+		}
+	}()
 
 	entry, entryVersionTsNs, outcome, err := performServerSideWholeFileCopy(cancel, wfs, copyRequest)
 	switch outcome {

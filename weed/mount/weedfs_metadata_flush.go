@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -121,7 +122,8 @@ func (wfs *WFS) forEachOpenHandle(dirtyOnly bool, fn func(fh *FileHandle)) {
 var errFilerAppends = errors.New("the filer is to append the records")
 
 // flushFileMetadata is the periodic flush of fh. Records that the filer is to append
-// go the way of an fsync. If they are given up, the next close or fsync reports it.
+// go the way of an fsync, and so does a handle that has to read first what became of its
+// last append. If records are given up, the next close or fsync reports it.
 func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	err := wfs.publishFileMetadata(fh)
 	if !errors.Is(err, errFilerAppends) {
@@ -148,6 +150,18 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 // close, the publication waits for a rename of the file in flight and then
 // writes the name the rename left.
 func (wfs *WFS) publishFileMetadata(fh *FileHandle) error {
+	err := wfs.publishOnce(fh, false)
+	var again *flushAgainError
+	if errors.As(err, &again) {
+		err = wfs.publishOnce(fh, true)
+	}
+	return err
+}
+
+// publishOnce is one attempt of publishFileMetadata. raced says that others have
+// changed the file since the handle has heard of it, and that what it has appended may be
+// the same as theirs: see layWaitingAppends.
+func (wfs *WFS) publishOnce(fh *FileHandle, raced bool) error {
 	dir, name := fh.FullPath().DirAndName()
 	fileFullPath, dir, name, release, err := wfs.lockFlushTarget(fh, "flushMetadata", dir, name)
 	if err != nil {
@@ -169,6 +183,10 @@ func (wfs *WFS) publishFileMetadata(fh *FileHandle) error {
 	if fh.GetEntry() == nil {
 		return nil
 	}
+	if fh.appendUnsettled {
+		// The entry lacks a record that the file may have: published, it would take it away.
+		return errFilerAppends
+	}
 	if fh.linkRefresh != nil {
 		defer fh.lookAgain()
 		if err := wfs.adoptStoredLink(context.Background(), fh, fileFullPath, fh.linkRefresh); err != nil {
@@ -182,6 +200,9 @@ func (wfs *WFS) publishFileMetadata(fh *FileHandle) error {
 	if !fh.inlineContentStored() {
 		go fh.dirtyPages.SealData() // which waits for a free upload slot
 		return nil                  // a pass after its upload publishes it
+	}
+	if err := wfs.layWaitingAppends(context.Background(), fh, fileFullPath, raced); err != nil {
+		return err
 	}
 
 	unstored := fh.unstoredRanges()
@@ -288,7 +309,7 @@ func (wfs *WFS) publishFileMetadata(fh *FileHandle) error {
 	// Snapshot with local ids before the request mapping mutates the clone:
 	// on ack this becomes the handle's base, judged against future events.
 	baseSnapshot := proto.Clone(requestEntry).(*filer_pb.Entry)
-	requestEntry.Chunks = append(requestEntry.Chunks, fh.unpublishedChunks(covered, requestEntry.Chunks)...)
+	requestEntry.Chunks = append(requestEntry.Chunks, slices.Concat(fh.unpublishedChunks(covered, requestEntry.Chunks), fh.hideUnused(requestEntry.Chunks))...)
 	wfs.mapPbIdFromLocalToFiler(request.Entry)
 	wfs.checkDirectoryOn(context.Background(), request)
 
@@ -296,7 +317,7 @@ func (wfs *WFS) publishFileMetadata(fh *FileHandle) error {
 	// the request sent again and again: it all shares the time a close has.
 	commit := &commitBudget{left: metadataFlushTimeout}
 	ctx, end := commit.begin(context.Background())
-	publication := &contentPublication{appends: appends}
+	publication := &contentPublication{overlaid: wfs.mayHaveSame(fh), appends: appends}
 	resp, merged, err := wfs.createContentEntry(ctx, fh, request, baseSnapshot, true, publication, fold)
 	end()
 	if hole && (err == nil || publication.mayStore) {
@@ -306,6 +327,9 @@ func (wfs *WFS) publishFileMetadata(fh *FileHandle) error {
 		fold.revert(fh)
 		if !filerAppends && errors.Is(err, errFilerAppends) {
 			return nil // as above
+		}
+		if publication.overlaid && publication.refused && !raced {
+			return &flushAgainError{refused: err, raced: true}
 		}
 		return err
 	}
@@ -319,6 +343,7 @@ func (wfs *WFS) publishFileMetadata(fh *FileHandle) error {
 		acked := wfs.ackedBase(resp, baseSnapshot)
 		fh.installStoredChunks(acked, baseSnapshot)
 		fh.adoptIdentity(acked)
+		fh.unusedChunks = nil
 	}
 
 	event := resp.GetMetadataEvent()

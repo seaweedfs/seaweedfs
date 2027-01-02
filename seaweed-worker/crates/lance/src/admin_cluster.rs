@@ -1,9 +1,11 @@
 //! The cluster as admin describes it with every request: where the Lance
 //! Namespace is served and which filers keep the tables. A worker run under
 //! admin needs to be told nothing else, as `weed worker` is told only -admin.
+//! Each request is about one filer group, which has its own of both.
 
+use std::collections::HashMap;
 use std::hash::BuildHasher;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -21,10 +23,24 @@ pub struct AdminCluster {
     /// Which of the gateways admin names this process uses, so the workers of
     /// a cluster spread over them rather than all picking the first.
     pick: usize,
+    groups: RwLock<HashMap<String, Arc<FilerGroup>>>,
+}
+
+/// One filer group as admin last described it. Tables of the same name in two
+/// groups are different tables.
+pub struct FilerGroup {
+    connection: Connection,
+    signing_key: Option<SigningKey>,
+    pick: usize,
     namespaces: RwLock<Vec<String>>,
     storage: RwLock<Option<DirectReads>>,
     storage_error: RwLock<Option<String>>,
     connecting: tokio::sync::Mutex<()>,
+}
+
+/// The name of the filer group that a request is about.
+pub fn filer_group(context: Option<&ClusterContext>) -> String {
+    context.map_or_else(String::new, |context| context.filer_group.clone())
 }
 
 impl AdminCluster {
@@ -34,13 +50,35 @@ impl AdminCluster {
             connection,
             signing_key,
             pick: std::collections::hash_map::RandomState::new().hash_one(()) as usize,
-            namespaces: RwLock::new(Vec::new()),
-            storage: RwLock::new(None),
-            storage_error: RwLock::new(None),
-            connecting: tokio::sync::Mutex::new(()),
+            groups: RwLock::new(HashMap::new()),
         }
     }
 
+    /// The filer group that a request is about.
+    pub fn of(&self, context: Option<&ClusterContext>) -> Arc<FilerGroup> {
+        let name = context.map_or("", |context| context.filer_group.as_str());
+        if let Some(group) = self.groups.read().unwrap().get(name) {
+            return group.clone();
+        }
+        let mut groups = self.groups.write().unwrap();
+        groups
+            .entry(name.to_string())
+            .or_insert_with(|| {
+                Arc::new(FilerGroup {
+                    connection: self.connection.clone(),
+                    signing_key: self.signing_key.clone(),
+                    pick: self.pick,
+                    namespaces: RwLock::new(Vec::new()),
+                    storage: RwLock::new(None),
+                    storage_error: RwLock::new(None),
+                    connecting: tokio::sync::Mutex::new(()),
+                })
+            })
+            .clone()
+    }
+}
+
+impl FilerGroup {
     /// One of the Lance Namespaces admin last named.
     pub fn namespace_url(&self) -> Result<String> {
         let namespaces = self.namespaces.read().unwrap();
@@ -116,13 +154,14 @@ impl Default for AdminCluster {
 #[async_trait]
 impl ClusterObserver for AdminCluster {
     async fn observe(&self, cluster: &ClusterContext) {
+        let group = self.of(Some(cluster));
         // As with the filers, keep the last known namespaces while admin lists
         // none: admin sends its cached filers but no gateways when a master
         // call fails, and the gateways serve the namespace regardless.
         if !cluster.lance_namespace_urls.is_empty() {
-            *self.namespaces.write().unwrap() = cluster.lance_namespace_urls.clone();
+            *group.namespaces.write().unwrap() = cluster.lance_namespace_urls.clone();
         }
-        self.take_filers(&cluster.filer_addresses).await;
+        group.take_filers(&cluster.filer_addresses).await;
     }
 }
 
@@ -137,7 +176,7 @@ mod tests {
     #[tokio::test]
     async fn follows_the_namespaces_admin_names() {
         let admin = admin();
-        let err = admin.namespace_url().unwrap_err().to_string();
+        let err = admin.of(None).namespace_url().unwrap_err().to_string();
         assert!(err.contains("names no Lance Namespace"), "{err}");
 
         admin
@@ -146,12 +185,18 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        assert_eq!(admin.namespace_url().unwrap(), "http://10.0.0.5:9101");
+        assert_eq!(
+            admin.of(None).namespace_url().unwrap(),
+            "http://10.0.0.5:9101"
+        );
 
         // A context naming no gateway, as admin sends when listing them from
         // the master fails, keeps the namespace.
         admin.observe(&ClusterContext::default()).await;
-        assert_eq!(admin.namespace_url().unwrap(), "http://10.0.0.5:9101");
+        assert_eq!(
+            admin.of(None).namespace_url().unwrap(),
+            "http://10.0.0.5:9101"
+        );
 
         admin
             .observe(&ClusterContext {
@@ -159,7 +204,10 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        assert_eq!(admin.namespace_url().unwrap(), "http://10.0.0.6:9101");
+        assert_eq!(
+            admin.of(None).namespace_url().unwrap(),
+            "http://10.0.0.6:9101"
+        );
     }
 
     #[tokio::test]
@@ -172,10 +220,10 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        let first = admin.namespace_url().unwrap();
+        let first = admin.of(None).namespace_url().unwrap();
         assert!(urls.contains(&first));
         assert_eq!(
-            admin.namespace_url().unwrap(),
+            admin.of(None).namespace_url().unwrap(),
             first,
             "one process keeps one gateway"
         );
@@ -183,7 +231,27 @@ mod tests {
 
     #[test]
     fn storage_before_admin_names_a_filer_is_an_error() {
-        let err = admin().storage().err().unwrap().to_string();
+        let err = admin().of(None).storage().err().unwrap().to_string();
         assert!(err.contains("no filer"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn filer_groups_keep_their_own_gateways() {
+        let admin = admin();
+        let context = |group: &str, url: &str| ClusterContext {
+            filer_group: group.into(),
+            lance_namespace_urls: vec![url.into()],
+            ..Default::default()
+        };
+        let (g1, g2) = (
+            context("g1", "http://10.0.0.1:9101"),
+            context("g2", "http://10.0.0.2:9101"),
+        );
+        admin.observe(&g1).await;
+        admin.observe(&g2).await;
+        for (group, url) in [(&g1, "http://10.0.0.1:9101"), (&g2, "http://10.0.0.2:9101")] {
+            assert_eq!(admin.of(Some(group)).namespace_url().unwrap(), url);
+        }
+        assert!(admin.of(None).namespace_url().is_err());
     }
 }

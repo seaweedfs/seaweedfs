@@ -451,6 +451,42 @@ func TestStaticConfigDropsMalformedEnvCredentialRefs(t *testing.T) {
 	}
 }
 
+// The keys of a service account are read like those of an identity.
+func TestStaticConfigServiceAccountEnvRefs(t *testing.T) {
+	resetMemoryStore()
+	t.Setenv("SEAWEEDFS_S3_BACKUP_ACCESS_KEY_ID", "AKIABACKUP")
+	t.Setenv("SEAWEEDFS_S3_BACKUP_SECRET_ACCESS_KEY", "secretfromenv")
+	t.Setenv("SEAWEEDFS_S3_BLANK", "")
+
+	s3a := newTestS3ApiServerWithMemoryIAM(t, nil)
+	path := writeTempIamConfig(t, `{
+		"identities":[{"name":"alice","credentials":[{"accessKey":"AKIAALICE","secretKey":"alicesecret"}],"actions":["Admin"]}],
+		"serviceAccounts":[
+			{"id":"backup","parentUser":"alice","credential":{"accessKey":"${SEAWEEDFS_S3_BACKUP_ACCESS_KEY_ID}","secretKey":"${SEAWEEDFS_S3_BACKUP_SECRET_ACCESS_KEY}"}},
+			{"id":"literal","parentUser":"alice","credential":{"accessKey":"AKIALITERAL","secretKey":"literalsecret"}},
+			{"id":"unset","parentUser":"alice","credential":{"accessKey":"AKIAUNSET","secretKey":"${SEAWEEDFS_S3_MISSING_SECRET_ACCESS_KEY}"}},
+			{"id":"blank","parentUser":"alice","credential":{"accessKey":"AKIABLANK","secretKey":"${SEAWEEDFS_S3_BLANK}"}},
+			{"id":"malformed","parentUser":"alice","credential":{"accessKey":"AKIAMALFORMED","secretKey":"${MY-VAR}"}}
+		]}`)
+	if err := s3a.iam.loadS3ApiConfigurationFromFile(path); err != nil {
+		t.Fatalf("initial load: %v", err)
+	}
+	if err := s3a.iam.reloadS3ApiConfigurationFromFile(path); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+
+	for accessKey, secret := range map[string]string{"AKIAALICE": "alicesecret", "AKIABACKUP": "secretfromenv", "AKIALITERAL": "literalsecret"} {
+		if _, cred, found := s3a.iam.lookupByAccessKey(accessKey); !found || cred.SecretKey != secret {
+			t.Errorf("%s: found %t, want it with its secret", accessKey, found)
+		}
+	}
+	for _, accessKey := range []string{"AKIAUNSET", "AKIABLANK", "AKIAMALFORMED", "${SEAWEEDFS_S3_BACKUP_ACCESS_KEY_ID}"} {
+		if _, _, found := s3a.iam.lookupByAccessKey(accessKey); found {
+			t.Errorf("%s is a usable key", accessKey)
+		}
+	}
+}
+
 // A resolved value that happens to contain ${ is still the key the operator set.
 func TestStaticConfigKeepsBracesComingFromTheEnvironment(t *testing.T) {
 	t.Setenv("SEAWEEDFS_S3_ADMIN_ACCESS_KEY_ID", "AKIAFROMENV")
@@ -543,6 +579,38 @@ func TestReloadStaticConfigRevokesRemovedIdentity(t *testing.T) {
 	}
 	if _, _, found := s3a.iam.lookupByAccessKey("AKIAENV1"); !found {
 		t.Fatalf("the AWS environment identity's access key must keep working")
+	}
+}
+
+// A user of the store gives way to one of the same name in the config file, and has
+// to work once the file no longer has it.
+func TestReloadStaticConfigBringsBackStoredUser(t *testing.T) {
+	iam := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{
+		{Name: "moved", Credentials: []*iam_pb.Credential{{AccessKey: "AKSTORED", SecretKey: "c2VjcmV0"}}},
+	}).iam
+	const admin = `{"name":"static-admin","credentials":[{"accessKey":"AKADMIN0","secretKey":"c2VjcmV0"}],"actions":["Admin"]}`
+	reload := func(identities string) {
+		t.Helper()
+		if err := iam.reloadS3ApiConfigurationFromFile(writeTempIamConfig(t, `{"identities":[`+identities+`]}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reload(admin + `,{"name":"moved","credentials":[{"accessKey":"AKINFILE","secretKey":"c2VjcmV0"}]}`)
+	if err := iam.LoadS3ApiConfigurationFromCredentialManager(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, found := iam.lookupByAccessKey("AKSTORED"); found {
+		t.Fatal("the stored user replaced the one in the config file")
+	}
+
+	reload(admin)
+	if _, _, found := iam.lookupByAccessKey("AKINFILE"); found {
+		t.Error("the access key that left the config file still works")
+	}
+	waitForIdentity(t, iam, "moved")
+	if _, _, found := iam.lookupByAccessKey("AKSTORED"); !found {
+		t.Error("the access key of the stored user does not work")
 	}
 }
 

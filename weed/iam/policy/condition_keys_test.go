@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -218,6 +221,60 @@ func TestCopySourceHeaderCanRefuseACopy(t *testing.T) {
 		statement.Condition[c.operator][policy_engine.CopySourceKey] = []interface{}{nil, c.pattern}
 		if got := NewPolicyEngine().statementMatches(statement, evalCtx); got != c.want {
 			t.Errorf("%s %s [null, %s], a copy of %s: %v, want %v", c.effect, c.operator, c.pattern, c.source, got, c.want)
+		}
+	}
+}
+
+// A condition whose variables stand for too much text holds in a Deny, not in an Allow.
+func TestConditionWithTooMuchVariableText(t *testing.T) {
+	for _, condition := range [][2]string{
+		{policy_engine.CopySourceKey, "src/${aws:username}/a"},
+		{policy_engine.CopySourceKey, "src/${aws:user%6eame}/a"},
+		{policy_engine.CopySourceKey, "src/a?versionId=${jwt:a+name}"},
+		{policy_engine.CopySourceKey, "src/${aws:user%6eame}?versionId=1&${%zz}"},
+		{policy_engine.PrincipalArnKey, "${aws:username}"},
+		{"s3:prefix", "${aws:username}/"},
+	} {
+		key, pattern := condition[0], condition[1]
+		for _, operator := range []string{"StringEquals", "StringNotEquals", "StringEqualsIgnoreCase", "StringLike", "StringNotLike", "ArnLike"} {
+			for size, want := range map[int]map[string]bool{
+				// An escape in the name of a variable makes it one without a value.
+				6 << 10:  {"Allow": strings.Contains(operator, "Not") && !strings.ContainsAny(pattern, "%+"), "Deny": strings.Contains(operator, "Not")},
+				64 << 10: {"Allow": false, "Deny": true},
+			} {
+				evalCtx := &EvaluationContext{SessionOwners: []string{"arn:aws:iam::1:user/b"}, RequestContext: map[string]interface{}{
+					"aws:username": strings.Repeat("a", size), "jwt:a name": strings.Repeat("a", size), key: "bucket/key",
+				}}
+				conditions := map[string]map[string]interface{}{operator: {key: slices.Repeat([]string{pattern}, 100)}}
+				for effect := range want {
+					if got := NewPolicyEngine().matchesConditions(conditions, evalCtx, effect); got != want[effect] {
+						t.Errorf("%s %s %s %s with %d bytes: got %v, want %v", effect, operator, key, pattern, size, got, want[effect])
+					}
+				}
+			}
+		}
+	}
+}
+
+// The variables of a condition are replaced once, not for each value that the request has.
+func TestConditionExpandsVariablesOnce(t *testing.T) {
+	keys := make([]string, 2000)
+	for i := range keys {
+		keys[i] = strconv.Itoa(i)
+	}
+	evalCtx := &EvaluationContext{RequestContext: map[string]interface{}{
+		"s3:prefix": strings.Repeat("a", 64<<10), policy_engine.RequestObjectTagKeys: keys,
+	}}
+	for _, operator := range []string{"StringEquals", "StringNotEquals", "StringEqualsIgnoreCase", "StringNotEqualsIgnoreCase"} {
+		conditions := map[string]map[string]interface{}{operator: {policy_engine.RequestObjectTagKeys: "${s3:prefix}"}}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		if got, want := NewPolicyEngine().matchesConditions(conditions, evalCtx, "Allow"), strings.Contains(operator, "Not"); got != want {
+			t.Errorf("%s: got %v, want %v", operator, got, want)
+		}
+		runtime.ReadMemStats(&after)
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 8<<20 {
+			t.Errorf("%s allocates %d bytes", operator, allocated)
 		}
 	}
 }

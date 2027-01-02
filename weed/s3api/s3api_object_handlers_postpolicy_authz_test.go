@@ -403,7 +403,7 @@ func newPostPolicyOnlyServer(t *testing.T) *S3ApiServer {
 }
 
 // postFormValues canonicalizes the signed request's multipart fields the way
-// extractPostPolicyFormValues does, for driving doesPolicySignatureMatch.
+// readPostPolicyForm does, for driving doesPolicySignatureMatch.
 func postFormValues(t *testing.T, r *http.Request) http.Header {
 	t.Helper()
 	require.NoError(t, r.ParseMultipartForm(1<<20))

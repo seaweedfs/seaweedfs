@@ -52,6 +52,7 @@ templ ClusterS3Servers(data dash.ClusterS3ServersData) {
 							<thead>
 								<tr>
 									<th>Address</th>
+									<th>Filer Group</th>
 									<th>Version</th>
 									<th>Data Center</th>
 									<th>Created At</th>
@@ -62,6 +63,9 @@ templ ClusterS3Servers(data dash.ClusterS3ServersData) {
 									<tr>
 										<td>
 											{ s3Server.Address }
+										</td>
+										<td>
+											@FilerGroupLink(s3Server.FilerGroup, s3Server.FilerGroupPath)
 										</td>
 										<td>
 											<span class="badge bg-light text-dark">{ s3Server.Version }</span>
@@ -107,18 +111,19 @@ templ ClusterS3Servers(data dash.ClusterS3ServersData) {
 		const table = document.getElementById('s3ServersTable');
 		if (!table) return;
 
-		let csv = 'Address,Version,Data Center,Created At\n';
+		let csv = 'Address,Filer Group,Version,Data Center,Created At\n';
 
 		const rows = table.querySelectorAll('tbody tr');
 		rows.forEach(row => {
 			const cells = row.querySelectorAll('td');
 			if (cells.length >= 4) {
 				const address = cells[0].textContent.trim();
-				const version = cells[1].textContent.trim();
-				const dataCenter = cells[2].textContent.trim();
-				const createdAt = cells[3].textContent.trim();
+				const filerGroup = cells[1].textContent.trim().replaceAll('"', '""');
+				const version = cells[2].textContent.trim();
+				const dataCenter = cells[3].textContent.trim();
+				const createdAt = cells[4].textContent.trim();
 
-				csv += `"${address}","${version}","${dataCenter}","${createdAt}"\n`;
+				csv += `"${address}","${filerGroup}","${version}","${dataCenter}","${createdAt}"\n`;
 			}
 		});
 

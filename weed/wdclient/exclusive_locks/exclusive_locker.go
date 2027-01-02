@@ -12,6 +12,8 @@ import (
 )
 
 const (
+	// LeaseDuration is how long the master keeps a lock that is not renewed.
+	LeaseDuration     = 10 * time.Second
 	RenewInterval     = 4 * time.Second
 	SafeRenewInterval = 3 * time.Second
 	InitLockInterval  = 1 * time.Second
@@ -24,6 +26,7 @@ type ExclusiveLocker struct {
 	token        int64
 	lockTsNs     int64
 	isLocked     atomic.Bool
+	leasedAt     atomic.Pointer[time.Time] // when the last lease granted was asked for
 	masterClient *wdclient.MasterClient
 	lockName     string
 	message      string
@@ -46,6 +49,13 @@ func (l *ExclusiveLocker) IsLocked() bool {
 	return l.isLocked.Load()
 }
 
+// HasLease tells whether nobody else can have the lock yet. IsLocked stays true
+// while a renewal waits for a master to connect to, however long that takes.
+func (l *ExclusiveLocker) HasLease() bool {
+	leasedAt := l.leasedAt.Load()
+	return l.IsLocked() && leasedAt != nil && time.Since(*leasedAt) < LeaseDuration
+}
+
 func (l *ExclusiveLocker) GetToken() (token int64, lockTsNs int64) {
 	for time.Unix(0, atomic.LoadInt64(&l.lockTsNs)).Add(SafeRenewInterval).Before(time.Now()) {
 		// wait until now is within the safe lock period, no immediate renewal to change the token
@@ -64,6 +74,7 @@ func (l *ExclusiveLocker) RequestLock(clientName string) {
 		if err := l.masterClient.WithClient(context.Background(), false, func(client master_pb.SeaweedClient) error {
 			attemptCtx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
 			defer cancel()
+			asked := time.Now()
 			resp, err := client.LeaseAdminToken(attemptCtx, &master_pb.LeaseAdminTokenRequest{
 				PreviousToken:    atomic.LoadInt64(&l.token),
 				PreviousLockTime: atomic.LoadInt64(&l.lockTsNs),
@@ -73,6 +84,7 @@ func (l *ExclusiveLocker) RequestLock(clientName string) {
 			if err == nil {
 				atomic.StoreInt64(&l.token, resp.Token)
 				atomic.StoreInt64(&l.lockTsNs, resp.LockTsNs)
+				l.leasedAt.Store(&asked)
 			}
 			return err
 		}); err != nil {
@@ -121,6 +133,7 @@ func (l *ExclusiveLocker) renewLease(ctx context.Context) error {
 	return l.masterClient.WithClient(ctx, false, func(client master_pb.SeaweedClient) error {
 		attemptCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
 		defer cancel()
+		asked := time.Now()
 		resp, err := client.LeaseAdminToken(attemptCtx, &master_pb.LeaseAdminTokenRequest{
 			PreviousToken:    atomic.LoadInt64(&l.token),
 			PreviousLockTime: atomic.LoadInt64(&l.lockTsNs),
@@ -131,6 +144,7 @@ func (l *ExclusiveLocker) renewLease(ctx context.Context) error {
 		if err == nil {
 			atomic.StoreInt64(&l.token, resp.Token)
 			atomic.StoreInt64(&l.lockTsNs, resp.LockTsNs)
+			l.leasedAt.Store(&asked)
 			glog.V(2).Infof("Renewed lock %s: ts %d token %d", l.lockName, l.lockTsNs, l.token)
 		}
 		return err

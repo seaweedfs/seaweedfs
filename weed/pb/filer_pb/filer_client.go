@@ -314,7 +314,7 @@ func MkdirExclusive(ctx context.Context, filerClient FilerClient, parentDirector
 	var taken error
 	err := filerClient.WithFilerClient(false, func(client SeaweedFilerClient) error {
 		err := doMkdir(ctx, client, parentDirectoryPath, dirName, true, nil, fn)
-		if errors.Is(err, ErrEntryAlreadyExists) {
+		if errors.Is(err, ErrEntryAlreadyExists) || errors.Is(err, ErrBucketNameTaken) {
 			taken = err
 			return nil
 		}

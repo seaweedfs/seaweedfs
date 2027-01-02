@@ -69,18 +69,14 @@ func (fh *FileHandle) tryPeerRead(ctx context.Context, fileSize int64, buff []by
 	if err != nil {
 		return 0, 0, fmt.Errorf("resolve manifest: %w", err)
 	}
-	targetChunk, chunkOffset := findChunkContaining(dataChunks, offset)
-	if targetChunk == nil {
-		return 0, 0, fmt.Errorf("no leaf chunk for offset %d", offset)
-	}
-	// Reject reads that cross a chunk boundary. We only fetch one chunk
+	// Reject reads that need more than one chunk. We only fetch one chunk
 	// here, and the caller (readFromChunks) maps a short non-error
 	// return to "success, zero-fill the rest" — which would silently
 	// corrupt reads that should actually span two chunks. Bail so the
 	// fallback ReadDataAt path can handle the multi-chunk case
 	// correctly. See weedfs_file_read.go short-read semantics.
-	chunkEnd := targetChunk.Offset + int64(targetChunk.Size)
-	if readStop > chunkEnd {
+	targetChunk, chunkOffset := findVisibleChunk(dataChunks, offset, readStop)
+	if targetChunk == nil {
 		return 0, 0, errPeerReadSkipped
 	}
 
@@ -157,15 +153,20 @@ func (fh *FileHandle) tryPeerRead(ctx context.Context, fileSize int64, buff []by
 	return 0, 0, fmt.Errorf("no peer served fid %s", targetChunk.FileId)
 }
 
-func findChunkContaining(chunks []*filer_pb.FileChunk, offset int64) (*filer_pb.FileChunk, int64) {
+// findVisibleChunk returns the chunk that all of [offset, stop) is read from,
+// and where in it, or nil if no single one is. Chunks overlap where a file was
+// written over, and the newest is read, the later one of two as new.
+func findVisibleChunk(chunks []*filer_pb.FileChunk, offset, stop int64) (*filer_pb.FileChunk, int64) {
+	var newest *filer_pb.FileChunk
 	for _, c := range chunks {
-		start := c.Offset
-		stop := c.Offset + int64(c.Size)
-		if offset >= start && offset < stop {
-			return c, offset - start
+		if c.Offset < stop && offset < c.Offset+int64(c.Size) && (newest == nil || c.ModifiedTsNs >= newest.ModifiedTsNs) {
+			newest = c
 		}
 	}
-	return nil, 0
+	if newest == nil || offset < newest.Offset || newest.Offset+int64(newest.Size) < stop {
+		return nil, 0
+	}
+	return newest, offset - newest.Offset
 }
 
 // peerHolder is a holder entry carried through the fetcher: addr for
