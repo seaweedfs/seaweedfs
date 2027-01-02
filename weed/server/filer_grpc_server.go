@@ -1019,61 +1019,27 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	}
 	ctx = fs.withCallersBucket(ctx)
 
+	if put, recompute := versionMutations(req); put != nil && fs.storesVersionAtOnce(ctx, put) {
+		applied, demoteLater, err := fs.storeVersion(ctx, req, put, recompute)
+		afterUnlock = append(afterUnlock, demoteLater...)
+		if !errors.Is(err, errNotAtOnce) {
+			if err != nil {
+				record = false // nothing was stored; a retry must re-run, not replay
+				return nil, err
+			}
+			resp = applied
+			return resp, nil
+		}
+	}
+
 	var checked *filer.Entry
 	var conditionPath util.FullPath
 	if conditionIsSet(req.Condition) {
-		// The condition is evaluated against condition_key when set (e.g. a
-		// version entry whose WORM guards gate the delete), while the lock stays
-		// on lock_key (the object, serializing the pointer recompute).
-		conditionPath = lockPath
-		if req.ConditionKey != "" {
-			conditionPath = util.FullPath(req.ConditionKey)
-		}
-		current, findErr := fs.filer.FindEntry(ctx, conditionPath)
-		if findErr == nil && current != nil && current.IsDirectory() && req.ConditionAltKey != "" {
-			// A bare directory is not the object: implicit directories can
-			// share a path with an S3 key, so treat it as an absent slot. A
-			// directory entry holding content or the prefix-object marker is
-			// an object and stays. Only the alt-key callers want object-slot
-			// semantics; an explicit condition_key may legitimately name a
-			// directory.
-			_, isPrefixObject := current.Extended[s3_constants.SeaweedFSPrefixObject]
-			if current.Mime == "" && len(current.GetChunks()) == 0 && len(current.Content) == 0 && !current.IsInRemoteOnly() && !isPrefixObject {
-				current, findErr = nil, filer_pb.ErrNotFound
-			}
-		}
-		// condition_alt_key is the object's .versions directory, checked when
-		// the primary is absent, or first with condition_prefer_alt. The latest
-		// it resolves to is read from the pointer maintained by the same lock,
-		// so a concurrent version delete cannot move which entry the condition
-		// sees.
-		if req.ConditionAltKey != "" {
-			altEntry, altPath, altErr := fs.latestVersionedConditionEntry(ctx, util.FullPath(req.ConditionAltKey))
-			if req.ConditionPreferAlt {
-				// The versioned path resolves "current" through the latest
-				// pointer, so a stale null-version entry or a tombstoned
-				// latest decides correctly. When the alt path cannot resolve
-				// (no .versions at all), the primary entry stands.
-				switch {
-				case altErr == nil:
-					current, conditionPath, findErr = altEntry, altPath, nil
-				case errors.Is(altErr, filer_pb.ErrNotFound):
-				case errors.Is(altErr, errNoLatestVersionPointer) && findErr == nil && current != nil:
-					// An S3 read takes the null object as the current one here.
-				default:
-					record = false
-					return nil, fmt.Errorf("ObjectTransaction condition %s: %w", conditionPath, altErr)
-				}
-			} else if findErr == filer_pb.ErrNotFound {
-				current, conditionPath, findErr = altEntry, altPath, altErr
-			}
-		}
-		if findErr != nil && findErr != filer_pb.ErrNotFound {
+		current, path, findErr := fs.conditionEntry(ctx, req)
+		conditionPath = path
+		if findErr != nil {
 			record = false // a lookup error decides nothing; a retry must re-run, not replay
 			return nil, fmt.Errorf("ObjectTransaction condition %s: %w", conditionPath, findErr)
-		}
-		if findErr == filer_pb.ErrNotFound {
-			current = nil
 		}
 		var release func()
 		if ctx, current, release, findErr = fs.filer.HoldLinkOfName(ctx, conditionPath, current); findErr != nil {
@@ -1181,6 +1147,60 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	// the next writer of lock_key stamps its own.
 	resp.LogTsNs = fs.filer.LogFenceTsNs()
 	return resp, nil
+}
+
+// conditionEntry looks up the entry that the condition of req is checked on, nil if there is
+// none, and returns the path that it was found at.
+func (fs *FilerServer) conditionEntry(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (current *filer.Entry, conditionPath util.FullPath, err error) {
+	// The condition is evaluated against condition_key when set (e.g. a
+	// version entry whose WORM guards gate the delete), while the lock stays
+	// on lock_key (the object, serializing the pointer recompute).
+	conditionPath = util.FullPath(req.LockKey)
+	if req.ConditionKey != "" {
+		conditionPath = util.FullPath(req.ConditionKey)
+	}
+	current, findErr := fs.filer.FindEntry(ctx, conditionPath)
+	if findErr == nil && current != nil && current.IsDirectory() && req.ConditionAltKey != "" {
+		// A bare directory is not the object: implicit directories can
+		// share a path with an S3 key, so treat it as an absent slot. A
+		// directory entry holding content or the prefix-object marker is
+		// an object and stays. Only the alt-key callers want object-slot
+		// semantics; an explicit condition_key may legitimately name a
+		// directory.
+		_, isPrefixObject := current.Extended[s3_constants.SeaweedFSPrefixObject]
+		if current.Mime == "" && len(current.GetChunks()) == 0 && len(current.Content) == 0 && !current.IsInRemoteOnly() && !isPrefixObject {
+			current, findErr = nil, filer_pb.ErrNotFound
+		}
+	}
+	// condition_alt_key is the object's .versions directory, checked when
+	// the primary is absent, or first with condition_prefer_alt. The latest
+	// it resolves to is read from the pointer maintained by the same lock,
+	// so a concurrent version delete cannot move which entry the condition
+	// sees.
+	if req.ConditionAltKey != "" {
+		altEntry, altPath, altErr := fs.latestVersionedConditionEntry(ctx, util.FullPath(req.ConditionAltKey))
+		if req.ConditionPreferAlt {
+			// The versioned path resolves "current" through the latest
+			// pointer, so a stale null-version entry or a tombstoned
+			// latest decides correctly. When the alt path cannot resolve
+			// (no .versions at all), the primary entry stands.
+			switch {
+			case altErr == nil:
+				current, conditionPath, findErr = altEntry, altPath, nil
+			case errors.Is(altErr, filer_pb.ErrNotFound):
+			case errors.Is(altErr, errNoLatestVersionPointer) && findErr == nil && current != nil:
+				// An S3 read takes the null object as the current one here.
+			default:
+				return nil, conditionPath, altErr
+			}
+		} else if findErr == filer_pb.ErrNotFound {
+			current, conditionPath, findErr = altEntry, altPath, altErr
+		}
+	}
+	if findErr == filer_pb.ErrNotFound {
+		return nil, conditionPath, nil
+	}
+	return current, conditionPath, findErr
 }
 
 // failedMutation answers a transaction whose mutation i failed with err.
@@ -2091,15 +2111,12 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 		}
 	}
 
-	fs.filer.StampEntryCommitTsNs(pointer)
-	if err := fs.filer.UpdateEntry(ctx, oldPointer, pointer, fromOtherCluster); err != nil {
-		fs.filer.ReleaseEntryCommitTsNs(pointer.CommitTsNs)
-		return nil, err
-	}
 	// Replicate the recomputed pointer to peer filers and subscribers. Without
 	// this the latest-version pointer stays in this filer's store only, so other
 	// filers never learn the current version and ListObjects undercounts.
-	fs.filer.NotifyUpdateEvent(ctx, oldPointer, pointer, false, fromOtherCluster, signatures)
+	if err := fs.storeAndAnnounce(ctx, oldPointer, pointer, fromOtherCluster, signatures); err != nil {
+		return nil, err
+	}
 
 	// The chosen child is current, so a demote stamp left from an earlier
 	// noncurrent period no longer applies. Best-effort: the pointer already moved.
@@ -2109,6 +2126,9 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 		if _, stale := chosen.Extended[rc.DemoteKey]; stale {
 			var err error
 			if clearRetry, err = fs.setDemoteStamp(ctx, pointerPath, rc, chosen.Name(), nil, chosen.Name(), fromOtherCluster, signatures); err != nil {
+				if pendingChangesOf(ctx) != nil {
+					return nil, err
+				}
 				glog.WarningfCtx(ctx, "recompute %s: clear %s on %s: %v", m.Name, rc.DemoteKey, chosen.Name(), err)
 			}
 		}
@@ -2193,9 +2213,17 @@ func (fs *FilerServer) tryLockEntry(intention string, path util.FullPath) (unloc
 // then ages the version from its successor.
 func (fs *FilerServer) setDemoteStamp(ctx context.Context, pointerPath util.FullPath, rc *filer_pb.Recompute, name string, value []byte, latest string, fromOtherCluster bool, signatures []int32) (retry func(), err error) {
 	path := util.NewFullPath(rc.ScanDir, name)
+	pending := pendingChangesOf(ctx)
 	if unlock, acquired := fs.tryLockEntry("RecomputeLatest", path); acquired {
-		defer unlock()
+		if pending != nil {
+			pending.unlocks = append(pending.unlocks, unlock)
+		} else {
+			defer unlock()
+		}
 		return nil, fs.patchDemoteStamp(ctx, path, rc.DemoteKey, value, fromOtherCluster, signatures)
+	}
+	if pending != nil {
+		ctx = pending.ctx
 	}
 	glog.V(1).InfofCtx(ctx, "recompute %s: %s is being written, update %s after unlock", pointerPath, path, rc.DemoteKey)
 	return func() {
@@ -2248,11 +2276,24 @@ func (fs *FilerServer) patchDemoteStamp(ctx context.Context, path util.FullPath,
 		}
 		patch = &filer_pb.ObjectMutation{DeleteExtended: []string{key}}
 	}
-	updated := patchedEntry(entry, patch)
+	return fs.storeAndAnnounce(ctx, entry, patchedEntry(entry, patch), fromOtherCluster, signatures)
+}
+
+// storeAndAnnounce stores updated in the place of entry and logs the event, which waits
+// for the commit if ctx has pendingChanges.
+func (fs *FilerServer) storeAndAnnounce(ctx context.Context, entry, updated *filer.Entry, fromOtherCluster bool, signatures []int32) error {
+	pending := pendingChangesOf(ctx)
+	if pending != nil && len(entry.HardLinkId) > 0 {
+		return errNotAtOnce // the record of its names has a lock of its own
+	}
 	fs.filer.StampEntryCommitTsNs(updated)
 	if err := fs.filer.UpdateEntry(ctx, entry, updated, fromOtherCluster); err != nil {
 		fs.filer.ReleaseEntryCommitTsNs(updated.CommitTsNs)
 		return err
+	}
+	if pending != nil {
+		pending.updates = append(pending.updates, [2]*filer.Entry{entry, updated})
+		return nil
 	}
 	fs.filer.NotifyUpdateEvent(ctx, entry, updated, false, fromOtherCluster, signatures)
 	return nil
