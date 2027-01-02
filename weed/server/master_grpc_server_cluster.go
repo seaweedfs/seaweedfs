@@ -19,7 +19,7 @@ func (ms *MasterServer) ListClusterNodes(ctx context.Context, req *master_pb.Lis
 	// The limit is for each group.
 	for _, filerGroup := range filerGroups {
 		for _, node := range limitTo(ms.Cluster.ListClusterNode(filerGroup, req.ClientType), req.Limit) {
-			lance := node.GetLance()
+			lance, s3Port := node.GetLance(), node.GetS3Port()
 			resp.ClusterNodes = append(resp.ClusterNodes, &master_pb.ListClusterNodesResponse_ClusterNode{
 				Address:     string(node.Address),
 				Version:     node.Version,
@@ -30,6 +30,8 @@ func (ms *MasterServer) ListClusterNodes(ctx context.Context, req *master_pb.Lis
 				DataCenter:  string(node.DataCenter),
 				Rack:        string(node.Rack),
 				FilerGroup:  string(filerGroup),
+				S3Port:      s3Port.Port,
+				S3Tls:       s3Port.TLS,
 			})
 		}
 	}

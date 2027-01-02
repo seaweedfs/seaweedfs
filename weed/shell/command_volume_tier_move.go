@@ -691,6 +691,7 @@ func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv 
 		// deleting a replica must not delete the object the survivors still point at.
 		if err = deleteVolume(context.Background(), commandEnv.option.GrpcDialOption, vid, loc.ServerAddress(), false, false, true); err != nil {
 			fmt.Fprintf(writer, "failed to delete volume %d on %s: %v\n", vid, loc.Url, err)
+			restoreErr = errors.Join(restoreErr, fmt.Errorf("moved, but the old replica on %s is not deleted: %w", loc.Url, err))
 		}
 	}
 	return restoreErr

@@ -587,10 +587,10 @@ func (wfs *WFS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {
 	// lock_owner for flock holders, so OFD and leftover POSIX locks are
 	// drained through the owners recorded for this open's fh value.
 	if in.ReleaseFlags&fuse.FUSE_RELEASE_FLOCK_UNLOCK != 0 {
-		wfs.releaseFlockOwner(in.NodeId, in.LockOwner)
+		wfs.releaseFlockOwner(in.NodeId, in.LockOwner, in.Fh)
 	}
 	for owner := range wfs.fhLocks.pop(in.Fh) {
-		wfs.releasePosixOwner(in.NodeId, owner)
+		wfs.releasePosixOwner(in.NodeId, owner, in.Fh)
 	}
 	// Flush is usually sent before Release, but the FUSE protocol does not
 	// guarantee it. Route every Release through doFlush so a dirty handle

@@ -367,6 +367,21 @@ message ClusterContext {
   repeated string s3_grpc_addresses = 5;
   // Lance Namespace base URLs, one per S3 gateway that serves one.
   repeated string lance_namespace_urls = 6;
+  // The filer group that the filers, S3 gateways and Lance Namespaces above
+  // belong to.
+  string filer_group = 7;
+  // Every filer group this admin serves, when there are several. Set for the
+  // job types that work on the whole cluster; a job type that works on the
+  // files of a group gets one request per group instead.
+  repeated FilerGroupNodes filer_groups = 8;
+}
+
+// FilerGroupNodes is what one filer group has registered with the master.
+message FilerGroupNodes {
+  string filer_group = 1;
+  repeated string filer_addresses = 2;
+  repeated string s3_grpc_addresses = 3;
+  repeated string lance_namespace_urls = 4;
 }
 
 message ActivityEvent {
@@ -477,6 +492,8 @@ enum ActivitySource {
 message WorkerObservations {
   string job_type = 1;
   repeated ObjectObservation observations = 2;
+  // ClusterContext.filer_group of the request the objects were seen for.
+  string filer_group = 3;
 }
 
 // ObjectObservation is one object as a worker last saw it.

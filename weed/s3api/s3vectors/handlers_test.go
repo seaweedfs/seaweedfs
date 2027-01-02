@@ -794,6 +794,17 @@ func TestValidateVectorPolicy(t *testing.T) {
 	if err := validateVectorPolicy(valid); err != nil {
 		t.Fatalf("valid policy rejected: %v", err)
 	}
+	// The evaluator matches actions in any case, so such a rule is one of s3vectors too.
+	mixed := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":["S3Vectors:putvectors","s3tables:GetTable"],"Resource":"*"}]}`
+	if err := validateVectorPolicy(strings.Replace(mixed, `,"s3tables:GetTable"`, "", 1)); err != nil {
+		t.Fatalf("a mixed-case action was rejected: %v", err)
+	}
+	if !policyHasVectorAction(mixed) {
+		t.Fatal("a mixed-case action is not taken for a vector action")
+	}
+	if stripped, changed := stripVectorActions(mixed); !changed || strings.Contains(stripped, "putvectors") || !strings.Contains(stripped, "s3tables:GetTable") {
+		t.Fatalf("stripped to %q, changed %v", stripped, changed)
+	}
 	if err := validateVectorPolicy("not-json"); err == nil {
 		t.Fatal("malformed policy should be rejected")
 	}

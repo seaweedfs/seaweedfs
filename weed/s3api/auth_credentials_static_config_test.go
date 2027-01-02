@@ -582,6 +582,38 @@ func TestReloadStaticConfigRevokesRemovedIdentity(t *testing.T) {
 	}
 }
 
+// A user of the store gives way to one of the same name in the config file, and has
+// to work once the file no longer has it.
+func TestReloadStaticConfigBringsBackStoredUser(t *testing.T) {
+	iam := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{
+		{Name: "moved", Credentials: []*iam_pb.Credential{{AccessKey: "AKSTORED", SecretKey: "c2VjcmV0"}}},
+	}).iam
+	const admin = `{"name":"static-admin","credentials":[{"accessKey":"AKADMIN0","secretKey":"c2VjcmV0"}],"actions":["Admin"]}`
+	reload := func(identities string) {
+		t.Helper()
+		if err := iam.reloadS3ApiConfigurationFromFile(writeTempIamConfig(t, `{"identities":[`+identities+`]}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reload(admin + `,{"name":"moved","credentials":[{"accessKey":"AKINFILE","secretKey":"c2VjcmV0"}]}`)
+	if err := iam.LoadS3ApiConfigurationFromCredentialManager(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, found := iam.lookupByAccessKey("AKSTORED"); found {
+		t.Fatal("the stored user replaced the one in the config file")
+	}
+
+	reload(admin)
+	if _, _, found := iam.lookupByAccessKey("AKINFILE"); found {
+		t.Error("the access key that left the config file still works")
+	}
+	waitForIdentity(t, iam, "moved")
+	if _, _, found := iam.lookupByAccessKey("AKSTORED"); !found {
+		t.Error("the access key of the stored user does not work")
+	}
+}
+
 // A file reload always merges, so emptying the file must not flip the next reload
 // into replacing the store and dropping the filer-managed identities.
 func TestReloadStaticConfigWithoutIdentitiesKeepsDynamic(t *testing.T) {

@@ -1657,7 +1657,7 @@ templ Plugin(page string, initialJob string, lane string) {
             }
 
             function renderSchedulerStatus() {
-                window.renderPluginSchedulerStatus({scheduler: state.schedulerStatus, lock: state.schedulerLock, maintenance_overlaps: state.schedulerOverlaps, job_type: monitorJobTypeScope()});
+                window.renderPluginSchedulerStatus({scheduler: state.schedulerStatus, lock: state.schedulerLock, scheduled_by: state.scheduledBy, maintenance_overlaps: state.schedulerOverlaps, job_type: monitorJobTypeScope()});
                 var valueNodes = document.querySelectorAll('.plugin-scheduler-next-run');
                 if (!valueNodes.length) {
                     return;
@@ -2867,7 +2867,7 @@ templ Plugin(page string, initialJob string, lane string) {
                     html += '<div class="alert alert-info">Skipped: ' + escapeHtml(String(data.skipped_reason || skippedActivity.message || 'detection skipped'));
                     if (eligibleAfter) html += ' · Eligible after: ' + escapeHtml(parseTime(eligibleAfter) || eligibleAfter);
                     html += '</div>';
-                } else if (!data.error && proposals.length === 0) {
+                } else if (!data.error && !data.detection_error && proposals.length === 0) {
                     html += '<div class="text-muted">Scan completed: no eligible volumes or jobs.</div>';
                 }
                 if (requestID) {
@@ -2879,6 +2879,8 @@ templ Plugin(page string, initialJob string, lane string) {
                 html += '<div><small>proposals: ' + escapeHtml(String(responseCount)) + ' / total: ' + escapeHtml(String(totalProposals)) + '</small></div>';
                 if (data.error) {
                     html += '<div class="mt-1 text-danger"><small>' + escapeHtml(String(data.error)) + '</small></div>';
+                } else if (data.detection_error) {
+                    html += '<div class="mt-1 text-warning"><small>Scan incomplete: ' + escapeHtml(String(data.detection_error)) + '</small></div>';
                 }
 
                 if (!proposals.length) {
@@ -3048,7 +3050,11 @@ templ Plugin(page string, initialJob string, lane string) {
                 try {
                     state.config = await pluginRequest('PUT', '/api/plugin/job-types/' + encodePath(jobType) + '/config', payload);
                     document.getElementById('plugin-config-updated-at').textContent = 'Updated: ' + (parseTime(state.config.updated_at) || state.config.updated_at || 'just now');
-                    notify('Config saved for ' + jobType, 'success');
+                    if (state.scheduledBy) {
+                        notify('Config for ' + jobType + ' saved on this admin server, which is on standby. ' + state.scheduledBy + ' schedules the jobs, and uses this config only if both have the same data directory.', 'warning');
+                    } else {
+                        notify('Config saved for ' + jobType, 'success');
+                    }
                 } catch (e) {
                     notify('Failed to save config: ' + e.message, 'error');
                 }
@@ -3201,6 +3207,7 @@ templ Plugin(page string, initialJob string, lane string) {
                 state.schedulerStates = Array.isArray(schedulerStates) ? schedulerStates : [];
                 state.schedulerStatus = schedulerStatus && schedulerStatus.scheduler ? schedulerStatus.scheduler : null;
                 state.schedulerLock = schedulerStatus && schedulerStatus.lock ? schedulerStatus.lock : null;
+                state.scheduledBy = schedulerStatus ? schedulerStatus.scheduled_by : '';
                 state.schedulerOverlaps = schedulerStatus && Array.isArray(schedulerStatus.maintenance_overlaps) ? schedulerStatus.maintenance_overlaps : [];
                 renderQueueJobs();
                 renderDetectionJobs();

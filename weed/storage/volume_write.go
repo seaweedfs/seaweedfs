@@ -616,7 +616,7 @@ func (v *Volume) syncDeleteAppendedBy(n *needle.Needle, appendedByNs uint64, fsy
 	}
 
 	if v.nm == nil {
-		return 0, nil
+		return 0, v.noIndexError()
 	}
 
 	keep := false
@@ -744,6 +744,7 @@ func (v *Volume) appendDeleteRequest(n *needle.Needle) (size Size, offset uint64
 	size = nv.Size
 	if !v.HasRemoteFile() {
 		n.Data = nil
+		n.Checksum = needle.TombstoneChecksum
 		n.UpdateAppendAtNs(v.lastAppendAtNs)
 		offset, _, _, err = n.Append(v.DataBackend, v.Version())
 		v.checkReadWriteError(err)

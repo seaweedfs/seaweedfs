@@ -178,8 +178,9 @@ impl JobHandler for OptimizeIndicesHandler {
             MAX_UNINDEXED_FLOOR,
             MAX_UNINDEXED_CEILING,
         ) as u64;
-        let client = self.cluster.client()?;
-        let storage = self.cluster.storage()?;
+        let cluster = self.cluster.of(request.cluster_context.as_ref());
+        let client = cluster.client()?;
+        let storage = cluster.storage()?;
         let tables = client.list_all_tables().await?;
 
         let mut proposals = Vec::new();
@@ -266,8 +267,9 @@ impl JobHandler for OptimizeIndicesHandler {
         let id = table_id(&job.parameters)
             .ok_or_else(|| anyhow!("job {} carried no table_id", job.job_id))?;
 
-        let client = self.cluster.client()?;
-        let storage = self.cluster.storage()?;
+        let cluster = self.cluster.of(request.cluster_context.as_ref());
+        let client = cluster.client()?;
+        let storage = cluster.storage()?;
         let mut table = dataset::open(&client, &id, &storage).await?;
         let vector_table = is_vector_table(&id);
         let before = index_rows(&table, vector_table)

@@ -127,6 +127,7 @@ type MasterServer struct {
 	adminLocks *AdminLocks
 
 	bucketLeases        bucketLeases
+	bucketNames         bucketNameChanges
 	bucketLoads         bucketLoads
 	forgetsBucketShards bool
 
@@ -366,7 +367,7 @@ func (ms *MasterServer) expectWarmupReports(term uint64) {
 		// Its own topology, still being gathered.
 		glog.V(1).Infof("warm-up runs its window: the view is this master's own")
 		return
-	case view.HeardAt.Sub(view.WholeSince) < ms.Topo.WarmupDuration():
+	case !view.WarmedUp && view.HeardAt.Sub(view.WholeSince) < ms.Topo.WarmupDuration():
 		// The previous leader may still have been warming up itself, with
 		// servers yet to report to it.
 		glog.V(1).Infof("warm-up runs its window: %s was followed for only %v", view.From, view.HeardAt.Sub(view.WholeSince))
@@ -602,11 +603,10 @@ func (ms *MasterServer) startAdminScripts() {
 					glog.V(1).Infof("Skipping master maintenance scripts because admin server is connected")
 					continue
 				}
-				// Without a filer the commands on volumes still run.
-				shellOptions.FilerAddress = ms.GetOneFiler(cluster.FilerGroupName(*shellOptions.FilerGroup))
+				groupEnvs := ms.adminScriptGroupEnvs(commandEnv, &shellOptions)
 				for _, line := range scriptLines {
 					for _, c := range shell.SplitCommands(line) {
-						processEachCmd(c, commandEnv)
+						processEachCmd(c, commandEnv, groupEnvs)
 					}
 				}
 			}
@@ -614,7 +614,24 @@ func (ms *MasterServer) startAdminScripts() {
 	}()
 }
 
-func processEachCmd(line string, commandEnv *shell.CommandEnv) {
+// adminScriptGroupEnvs returns one environment for each filer group, and gives
+// commandEnv, made of options, a filer. If the default group has none, that is a
+// filer of another group, but commandEnv still works on the whole cluster.
+func (ms *MasterServer) adminScriptGroupEnvs(commandEnv *shell.CommandEnv, options *shell.ShellOptions) (groupEnvs []*shell.CommandEnv) {
+	options.FilerAddress = ms.GetOneFiler("")
+	for _, filerGroup := range ms.Cluster.ListFilerGroups(cluster.FilerType) {
+		filer := ms.GetOneFiler(filerGroup)
+		if options.FilerAddress == "" {
+			options.FilerAddress = filer
+		}
+		groupEnvs = append(groupEnvs, commandEnv.ForFilerGroup(string(filerGroup), filer))
+	}
+	return
+}
+
+// processEachCmd runs a command once, or once in each filer group if it works
+// on the files of one.
+func processEachCmd(line string, clusterEnv *shell.CommandEnv, groupEnvs []*shell.CommandEnv) {
 	cmd, args, ok := shell.SplitScriptCommand(line)
 	if !ok {
 		return
@@ -626,14 +643,20 @@ func processEachCmd(line string, commandEnv *shell.CommandEnv) {
 				glog.Warningf("%s is resource heavy and should not run on master", cmd)
 				continue
 			}
-			glog.V(0).Infof("executing: %s %v", cmd, args)
-			// noLock belongs to the invocation that set it, not to the
-			// CommandEnv this loop reuses for every line of the script. Without
-			// this, a dry run earlier in the script leaves the mutations after
-			// it unlocked.
-			commandEnv.SetNoLock(false)
-			if err := c.Do(args, commandEnv, os.Stdout); err != nil {
-				glog.V(0).Infof("error: %v", err)
+			envs := []*shell.CommandEnv{clusterEnv}
+			if shell.RunsPerFilerGroup(cmd, args) {
+				envs = groupEnvs
+			}
+			for _, env := range envs {
+				glog.V(0).Infof("executing: %s %v (filer group %q)", cmd, args, env.FilerGroup())
+				// noLock belongs to the invocation that set it, not to the
+				// CommandEnv this loop reuses for every line of the script. Without
+				// this, a dry run earlier in the script leaves the mutations after
+				// it unlocked.
+				env.SetNoLock(false)
+				if err := c.Do(args, env, os.Stdout); err != nil {
+					glog.V(0).Infof("error: %v", err)
+				}
 			}
 		}
 	}

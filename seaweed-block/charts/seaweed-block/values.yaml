@@ -168,6 +168,9 @@ blockNodes:
     dataPort: 19101
     controlPort: 19102
     poolID: pool-a
+    # The size of the node's storage pool. A volume larger than freeBytes (when
+    # unset: totalBytes) gets no replica on this node. Neither is measured or
+    # counted down: a larger pool than the disk is not refused.
     totalBytes: 1073741824
     freeBytes: 1073741824
 
@@ -294,7 +297,10 @@ frontendPublicationExecutor:
   nodeSelector: {}
 
 csiController:
-  replicas: 1
+  # It attaches a volume to the node of its pod. One works, the other takes
+  # over within some 15 s. With a single one on a server that fails, no volume
+  # moves to another node until Kubernetes replaces it, after 5 to 6 minutes.
+  replicas: 2
 
 csiNode:
   kubeletPath: /var/lib/kubelet

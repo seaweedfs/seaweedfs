@@ -35,7 +35,7 @@ func TestObservationAttributesAreFlattened(t *testing.T) {
 		}},
 	})
 
-	observed, ok := store.Get([]string{"bucket", "ns", "table"})
+	observed, ok := store.Get("", []string{"bucket", "ns", "table"})
 	if !ok {
 		t.Fatal("observation was not stored")
 	}
@@ -70,7 +70,7 @@ func TestObservationIsReplacedByALaterOne(t *testing.T) {
 	record("worker-1", 16)
 	record("worker-2", 1)
 
-	observed, _ := store.Get([]string{"bucket", "ns", "table"})
+	observed, _ := store.Get("", []string{"bucket", "ns", "table"})
 	if got := observed.AttributeString("fragments"); got != "1" {
 		t.Fatalf("fragments = %q, want the later observation's 1", got)
 	}
@@ -94,7 +94,7 @@ func TestObservationAttributeStringHandlesAbsence(t *testing.T) {
 			ObjectId: []string{"b", "n", "t"},
 		}},
 	})
-	observed, _ := store.Get([]string{"b", "n", "t"})
+	observed, _ := store.Get("", []string{"b", "n", "t"})
 	if got := observed.AttributeString("nothing"); got != "" {
 		t.Fatalf("absent attribute returned %q", got)
 	}
@@ -114,13 +114,13 @@ func TestObservationLookupIsScopedToFormat(t *testing.T) {
 		}},
 	})
 
-	if _, ok := store.GetFormat(objectID, "ICEBERG"); ok {
+	if _, ok := store.GetFormat("", objectID, "ICEBERG"); ok {
 		t.Fatal("a LANCE observation was returned for an ICEBERG table")
 	}
-	if _, ok := store.GetFormat(objectID, "lance"); !ok {
+	if _, ok := store.GetFormat("", objectID, "lance"); !ok {
 		t.Fatal("format matching must not depend on case")
 	}
-	if _, ok := store.GetFormat(objectID, ""); ok {
+	if _, ok := store.GetFormat("", objectID, ""); ok {
 		t.Fatal("an unknown format must not match a recorded one")
 	}
 }

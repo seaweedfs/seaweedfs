@@ -142,7 +142,7 @@ func entryUnchanged(read *filer_pb.Entry) *filer_pb.WriteCondition {
 // error is FailedPrecondition. Without an owner it is sent to the current filer,
 // which forwards it. It returns the filer's stamp of the update.
 func (s3a *S3ApiServer) patchVersionFile(owner pb.ServerAddress, condition *filer_pb.WriteCondition, patch *filer_pb.ObjectMutation) (logTsNs int64, err error) {
-	return patchAnswer(s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{
+	return patchAnswer(s3a.objectTxnOnFiler(context.Background(), owner, &filer_pb.ObjectTransactionRequest{
 		LockKey: patch.Directory + "/" + patch.Name,
 		// as objectRouteKey, which the owner comes from: the versions of "dir/" are in "dir/.versions"
 		RouteKey:  objectWriteRouteKeyPrefix + strings.TrimSuffix(strings.TrimSuffix(patch.Directory, s3_constants.VersionsFolder), "/"),

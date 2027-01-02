@@ -24,13 +24,7 @@ struct Fixture {
 
 impl Fixture {
     async fn new(keys: &[&str]) -> Self {
-        let bucket = format!(
-            "tq-{:x}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
+        let bucket = format!("tq-{}", uuid::Uuid::new_v4().simple());
         let fixture = Self {
             server: VectorServer::new().with_schemes(&["shared-memory"]),
             table: pb::Table {
