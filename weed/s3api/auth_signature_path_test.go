@@ -56,7 +56,7 @@ func TestSignatureV4BindsPath(t *testing.T) {
 		{name: "other bucket", service: "s3", signed: "/%2561lpha/a", sent: "/%61lpha/a", header: mismatch, query: mismatch},
 		{name: "other key in a virtual host", service: "s3", host: "alpha.s3.test", signed: "/v1/a%251Fb", sent: "/v1/a%1Fb", header: mismatch, query: mismatch},
 		{name: "other key behind a prefix", service: "s3", prefix: "/gw", signed: "/gw/alpha/%2541.txt", sent: "/alpha/%41.txt", header: mismatch, query: mismatch},
-		{name: "other key and service", service: "execute-api", signed: "/alpha/%2541.txt", sent: "/alpha/%41.txt", header: mismatch, query: mismatch},
+		{name: "other key and service", service: "execute-api", signed: "/alpha/%2541.txt", sent: "/alpha/%41.txt", header: s3err.ErrAuthorizationHeaderWrongService, query: s3err.ErrAuthorizationQueryWrongService},
 		{name: "key escaped twice", service: "s3", twice: true, signed: "/alpha/a%20b", header: mismatch, query: mismatch},
 
 		{name: "s3 tables", service: "s3tables", twice: true, signed: "/buckets/arn%3Aaws%3As3tables%3Aus-east-1%3A000000000000%3Abucket%2Flake", header: ok, query: ok},

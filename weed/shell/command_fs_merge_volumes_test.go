@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -995,4 +996,35 @@ func TestRewrittenManifestKeepsKeysEncrypted(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The fake master knows no location of the volumes, so no chunk can be read.
+func TestMergeVolumesFailsWhenAMoveFailed(t *testing.T) {
+	node := startConfigureReplicationTestVolumeServer(t, &mergeMarkVolumeServer{}, 7, 9)
+	for _, volume := range node.DiskInfos[""].VolumeInfos {
+		volume.Size = 100
+	}
+	commandEnv, cancel := discoveryEnv(startFakeDiscoveryMaster(t, &mergeTestMaster{scrubTestMaster{nodes: []*master_pb.DataNodeInfo{node}}}), 10*time.Second)
+	defer cancel()
+	commandEnv.ForceNoLock()
+	filerServer := newFsDuTestFilerServer()
+	for _, name := range []string{"a", "b"} {
+		filerServer.addEntry("/", &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{}, Chunks: []*filer_pb.FileChunk{
+			{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: 1}, Size: 10},
+		}})
+	}
+	commandEnv.option.FilerAddress = newFsDuTestCommandEnv(t, filerServer).option.FilerAddress
+
+	err := (&commandFsMergeVolumes{}).Do([]string{"-fromVolumeId=7", "-toVolumeId=9", "-apply"}, commandEnv, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "2 moves or updates failed") {
+		t.Fatalf("error = %v, want both failed moves counted", err)
+	}
+}
+
+type mergeTestMaster struct{ scrubTestMaster }
+
+func (m *mergeTestMaster) VolumeList(ctx context.Context, req *master_pb.VolumeListRequest) (*master_pb.VolumeListResponse, error) {
+	resp, err := m.scrubTestMaster.VolumeList(ctx, req)
+	resp.VolumeSizeLimitMb = 1024
+	return resp, err
 }

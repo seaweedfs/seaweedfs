@@ -107,6 +107,7 @@ func IsEmptyFolderDelete(oldEntry *filer_pb.Entry) bool {
 
 // dropEventMarks takes what is set on events only off an entry to store.
 func dropEventMarks(entry *Entry) {
+	delete(entry.Extended, ExtEndedMountKey)
 	delete(entry.Extended, ExtKeepRemoteObjectKey)
 	delete(entry.Extended, ExtReplacedByRenameKey)
 	delete(entry.Extended, ExtEmptyFolderDeleteKey)
@@ -171,7 +172,11 @@ func deleteEventEntry(ctx context.Context, entry *Entry) *Entry {
 	if !keepsRemoteObject(ctx) {
 		return entry
 	}
-	return MarkedForEvent(entry, ExtKeepRemoteObjectKey)
+	marked := MarkedForEvent(entry, ExtKeepRemoteObjectKey)
+	if ended, ok := ctx.Value(endedMountKey{}).(endedMount); ok && ended.bucket == entry.FullPath {
+		marked.Extended[ExtEndedMountKey] = ended.location
+	}
+	return marked
 }
 
 // MarkedForEvent returns a copy of entry with key set, for an event.
@@ -277,12 +282,19 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	}
 	isDeleteCollection := f.IsBucket(entry)
 	collectionName := ""
+	releaseBucketName := func(context.Context) {}
 	if isDeleteCollection {
 		collectionName = f.bucketCollection(ctx, entry.Name())
+		releaseBucketName = f.holdBucketName(ctx, entry.Name())
 	}
 	// A preserved collection outlives the bucket, so its chunks are collected
 	// per entry rather than dropped wholesale with it.
 	dropsCollection := isDeleteCollection && collectionName != ""
+	if isDeleteCollection && isRecursive {
+		if ctx, err = f.endBucketMounts(ctx, p); err != nil {
+			return err
+		}
+	}
 	if entry.IsDirectory() {
 		// delete the folder children, not including the folder itself
 		err = f.doBatchDeleteFolderMetaAndData(ctx, entry, isRecursive, ignoreRecursiveError, shouldDeleteChunks && !dropsCollection, isDeleteCollection && (dropsCollection || !shouldDeleteChunks), isFromOtherCluster, signatures, children)
@@ -339,9 +351,11 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 			collectionCtx, cancelCollection := context.WithTimeout(context.WithoutCancel(ctx), collectionDeleteTimeout)
 			if err := f.dropBucketCollection(collectionCtx, collectionName); err != nil {
 				glog.Warningf("bucket %s is deleted but the deletion of its collection %s is not confirmed: %v", entry.Name(), collectionName, err)
+				releaseBucketName = func(context.Context) {} // not while there are volumes of it
 			}
 			cancelCollection()
 		}
+		releaseBucketName(context.WithoutCancel(ctx))
 		// drop bucket-labeled series held by this process; the S3 gateway
 		// only cleans its own registry
 		stats.DeleteBucketMetrics(entry.Name())
@@ -580,13 +594,25 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 					// it stays for the next delete, so nobody is told that it is gone
 					continue
 				}
-				if !keepsRemoteObject(ctx) {
+				subCtx := ctx
+				if f.IsBucket(sub) {
+					if subCtx, err = f.endBucketMounts(ctx, sub.FullPath); err != nil {
+						if !ignoreRecursiveError {
+							return err
+						}
+						if leftBelow == nil {
+							leftBelow = err
+						}
+						continue
+					}
+				}
+				if !keepsRemoteObject(subCtx) {
 					f.noteRemoteDeletion(sub.FullPath, sub.IsDirectory(), f.LogFenceTsNs())
 				}
 				if sub.IsDirectory() {
 					subIsDeletingBucket := f.IsBucket(sub)
 					noteIndexed(sub)
-					err = f.doBatchDeleteFolderMetaAndData(ctx, sub, isRecursive, ignoreRecursiveError, shouldDeleteChunks, subIsDeletingBucket, isFromOtherCluster, nil, nil)
+					err = f.doBatchDeleteFolderMetaAndData(subCtx, sub, isRecursive, ignoreRecursiveError, shouldDeleteChunks, subIsDeletingBucket, isFromOtherCluster, nil, nil)
 					if leftBelow == nil {
 						leftBelow = err
 					}
@@ -651,6 +677,13 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 
 	if leftBelow != nil {
 		return leftBelow
+	}
+
+	// A bucket that is not empty stays mounted. Nobody is told of the deletion yet.
+	if !isRecursive && f.IsBucket(entry) {
+		if ctx, err = f.endBucketMounts(ctx, entry.FullPath); err != nil {
+			return err
+		}
 	}
 
 	// a non-recursive delete proved the folder empty above and sweeps only to
@@ -803,7 +836,7 @@ func (f *Filer) bucketCollection(ctx context.Context, bucket string) (collection
 	// collection, so a bucket resolving there shares it with them. The
 	// metadata-log collections back internal log volumes, and the default one
 	// can serve other filers even when this one logs elsewhere.
-	if collection == f.metaLogCollection || collection == defaultMetaLogCollection {
+	if _, isMetaLog := MetaLogCollectionGroup(collection); isMetaLog || collection == f.metaLogCollection {
 		return ""
 	}
 	if f.metaLogTargetCollection != "" && collection == f.metaLogTargetCollection {

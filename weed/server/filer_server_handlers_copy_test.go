@@ -22,6 +22,7 @@ func TestCopyEntryRefreshesDestinationTimestamps(t *testing.T) {
 		FullPath: util.FullPath("/src.txt"),
 		Attr: filer.Attr{
 			Mtime:  oldTime,
+			Ctime:  oldTime,
 			Crtime: oldTime,
 			Inode:  12345,
 		},
@@ -41,6 +42,9 @@ func TestCopyEntryRefreshesDestinationTimestamps(t *testing.T) {
 	if copied.Mtime.Before(before) || copied.Mtime.After(after) {
 		t.Fatalf("copied Mtime = %v, want between %v and %v", copied.Mtime, before, after)
 	}
+	if copied.Ctime.Before(before) || copied.Ctime.After(after) {
+		t.Fatalf("copied Ctime = %v, want between %v and %v", copied.Ctime, before, after)
+	}
 	if copied.Inode == srcEntry.Inode {
 		t.Fatalf("the copy has the number of its source, %d", copied.Inode)
 	}
@@ -57,6 +61,7 @@ func TestPreserveDestinationMetadataForDataCopy(t *testing.T) {
 		FullPath: util.FullPath("/dst.txt"),
 		Attr: filer.Attr{
 			Mtime:         dstTime,
+			Ctime:         dstTime,
 			Crtime:        dstTime,
 			Mode:          0100600,
 			Uid:           101,
@@ -85,6 +90,7 @@ func TestPreserveDestinationMetadataForDataCopy(t *testing.T) {
 		FullPath: util.FullPath("/dst.txt"),
 		Attr: filer.Attr{
 			Mtime:      srcTime,
+			Ctime:      srcTime,
 			Crtime:     srcTime,
 			Mode:       0100644,
 			Uid:        11,
@@ -114,6 +120,9 @@ func TestPreserveDestinationMetadataForDataCopy(t *testing.T) {
 	}
 	if copiedEntry.Mtime.Before(before) || copiedEntry.Mtime.After(after) {
 		t.Fatalf("destination mtime = %v, want between %v and %v", copiedEntry.Mtime, before, after)
+	}
+	if copiedEntry.Ctime.Before(before) || copiedEntry.Ctime.After(after) {
+		t.Fatalf("destination ctime = %v, want between %v and %v", copiedEntry.Ctime, before, after)
 	}
 	if copiedEntry.FileSize != 5 || copiedEntry.Mime != "text/plain" || string(copiedEntry.Md5) != "source-md5" {
 		t.Fatalf("copied data attributes changed unexpectedly: size=%d mime=%q md5=%q", copiedEntry.FileSize, copiedEntry.Mime, string(copiedEntry.Md5))

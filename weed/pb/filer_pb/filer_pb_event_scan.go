@@ -1,12 +1,20 @@
 package filer_pb
 
 import (
+	"bytes"
+	"unicode/utf8"
+
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 )
 
-// ScanMetadataEventSkeleton extracts just the fields the subscription matcher
-// reads, without materializing the entries' chunk lists. ok=false means the
-// caller must fall back to a full unmarshal.
+// ScanMetadataEventSkeleton decodes an event, but of its entries only the names:
+// that is what the subscription matcher reads. Everything else of an entry, its
+// chunk list included, is kept as it is on the wire, so the skeleton marshals to
+// the same event and can be sent on in its place. What is kept refers to data: call
+// CopyMetadataEventEntries if the skeleton is to outlive it, and
+// DecodeMetadataEventEntries to look into the entries.
+// ok=false means the caller must fall back to a full unmarshal.
 func ScanMetadataEventSkeleton(data []byte) (skeleton *SubscribeMetadataResponse, ok bool) {
 	skeleton = &SubscribeMetadataResponse{}
 	rest := data
@@ -19,7 +27,7 @@ func ScanMetadataEventSkeleton(data []byte) (skeleton *SubscribeMetadataResponse
 		switch {
 		case num == 1 && typ == protowire.BytesType: // directory
 			v, m := protowire.ConsumeBytes(rest)
-			if m < 0 {
+			if m < 0 || !utf8.Valid(v) {
 				return nil, false
 			}
 			skeleton.Directory = string(v)
@@ -46,15 +54,56 @@ func ScanMetadataEventSkeleton(data []byte) (skeleton *SubscribeMetadataResponse
 			}
 			skeleton.TsNs = int64(v)
 			rest = rest[m:]
-		default:
-			m := protowire.ConsumeFieldValue(num, typ, rest)
+		case num == 7 && typ == protowire.VarintType: // mutation_ts_ns
+			v, m := protowire.ConsumeVarint(rest)
 			if m < 0 {
 				return nil, false
 			}
+			skeleton.MutationTsNs = int64(v)
 			rest = rest[m:]
+		default:
+			// not a field of a logged event; it must not get lost
+			return nil, false
 		}
 	}
 	return skeleton, true
+}
+
+// CopyMetadataEventEntries copies what the entries of an event refer to after
+// ScanMetadataEventSkeleton.
+func CopyMetadataEventEntries(event *SubscribeMetadataResponse) {
+	for _, entry := range []*Entry{event.GetEventNotification().GetOldEntry(), event.GetEventNotification().GetNewEntry()} {
+		if entry == nil {
+			continue
+		}
+		if undecoded := entry.ProtoReflect().GetUnknown(); len(undecoded) > 0 {
+			entry.ProtoReflect().SetUnknown(bytes.Clone(undecoded))
+		}
+	}
+}
+
+// DecodeMetadataEventEntries decodes what ScanMetadataEventSkeleton left encoded in
+// an event, and in the events that are sent with it.
+func DecodeMetadataEventEntries(event *SubscribeMetadataResponse) error {
+	for _, entry := range []*Entry{event.GetEventNotification().GetOldEntry(), event.GetEventNotification().GetNewEntry()} {
+		if entry == nil {
+			continue
+		}
+		undecoded := entry.ProtoReflect().GetUnknown()
+		if len(undecoded) == 0 {
+			continue
+		}
+		entry.ProtoReflect().SetUnknown(nil)
+		if err := (proto.UnmarshalOptions{Merge: true}).Unmarshal(undecoded, entry); err != nil {
+			return err
+		}
+	}
+	for _, other := range event.GetEvents() {
+		if err := DecodeMetadataEventEntries(other); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ScanMetadataEventDirectories extracts an event's directory and its
@@ -115,76 +164,94 @@ func scanEventNotificationSkeleton(data []byte) (*EventNotification, bool) {
 		}
 		rest = rest[n:]
 		switch {
-		case num == 1 && typ == protowire.BytesType: // old_entry
-			if notification.OldEntry != nil {
+		case (num == 1 || num == 2) && typ == protowire.BytesType: // old_entry, new_entry
+			entry := &notification.OldEntry
+			if num == 2 {
+				entry = &notification.NewEntry
+			}
+			if *entry != nil {
 				return nil, false
 			}
 			v, m := protowire.ConsumeBytes(rest)
 			if m < 0 {
 				return nil, false
 			}
-			name, scanOk := scanEntryName(v)
-			if !scanOk {
+			var scanOk bool
+			if *entry, scanOk = scanEntrySkeleton(v); !scanOk {
 				return nil, false
 			}
-			notification.OldEntry = &Entry{Name: name}
 			rest = rest[m:]
-		case num == 2 && typ == protowire.BytesType: // new_entry
-			if notification.NewEntry != nil {
-				return nil, false
-			}
-			v, m := protowire.ConsumeBytes(rest)
+		case (num == 3 || num == 5) && typ == protowire.VarintType: // delete_chunks, is_from_other_cluster
+			v, m := protowire.ConsumeVarint(rest)
 			if m < 0 {
 				return nil, false
 			}
-			name, scanOk := scanEntryName(v)
-			if !scanOk {
-				return nil, false
+			if num == 3 {
+				notification.DeleteChunks = protowire.DecodeBool(v)
+			} else {
+				notification.IsFromOtherCluster = protowire.DecodeBool(v)
 			}
-			notification.NewEntry = &Entry{Name: name}
 			rest = rest[m:]
 		case num == 4 && typ == protowire.BytesType: // new_parent_path
 			v, m := protowire.ConsumeBytes(rest)
-			if m < 0 {
+			if m < 0 || !utf8.Valid(v) {
 				return nil, false
 			}
 			notification.NewParentPath = string(v)
 			rest = rest[m:]
-		default:
-			m := protowire.ConsumeFieldValue(num, typ, rest)
+		case num == 6 && typ == protowire.BytesType: // signatures
+			v, m := protowire.ConsumeBytes(rest)
 			if m < 0 {
 				return nil, false
 			}
+			for len(v) > 0 {
+				signature, k := protowire.ConsumeVarint(v)
+				if k < 0 {
+					return nil, false
+				}
+				notification.Signatures = append(notification.Signatures, int32(signature))
+				v = v[k:]
+			}
 			rest = rest[m:]
+		default:
+			return nil, false
 		}
 	}
 	return notification, true
 }
 
-// scanEntryName walks the whole entry so field order does not matter.
-func scanEntryName(data []byte) (string, bool) {
-	name := ""
-	rest := data
-	for len(rest) > 0 {
-		num, typ, n := protowire.ConsumeTag(rest)
+// scanEntrySkeleton walks the whole entry so field order does not matter.
+func scanEntrySkeleton(data []byte) (*Entry, bool) {
+	entry := &Entry{}
+	var undecoded []byte // the fields before the name
+	from := 0            // where those after it start
+	for pos := 0; pos < len(data); {
+		num, typ, n := protowire.ConsumeTag(data[pos:])
 		if n < 0 {
-			return "", false
+			return nil, false
 		}
-		rest = rest[n:]
-		if num == 1 && typ == protowire.BytesType { // name; last occurrence wins like proto merge
-			v, m := protowire.ConsumeBytes(rest)
-			if m < 0 {
-				return "", false
-			}
-			name = string(v)
-			rest = rest[m:]
-			continue
-		}
-		m := protowire.ConsumeFieldValue(num, typ, rest)
+		m := protowire.ConsumeFieldValue(num, typ, data[pos+n:])
 		if m < 0 {
-			return "", false
+			return nil, false
 		}
-		rest = rest[m:]
+		if num == 1 && typ == protowire.BytesType { // name; last occurrence wins like proto merge
+			name, _ := protowire.ConsumeBytes(data[pos+n:])
+			if !utf8.Valid(name) {
+				return nil, false
+			}
+			entry.Name = string(name)
+			undecoded = append(undecoded, data[from:pos]...)
+			from = pos + n + m
+		}
+		pos += n + m
 	}
-	return name, true
+	if undecoded == nil { // the name comes first when a filer marshals an entry
+		undecoded = data[from:len(data):len(data)]
+	} else {
+		undecoded = append(undecoded, data[from:]...)
+	}
+	if len(undecoded) > 0 {
+		entry.ProtoReflect().SetUnknown(undecoded)
+	}
+	return entry, true
 }

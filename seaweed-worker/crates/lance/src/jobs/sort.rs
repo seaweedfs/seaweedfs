@@ -23,7 +23,7 @@ use seaweed_worker_sort::{
 };
 use tracing::warn;
 
-use crate::admin_cluster::AdminCluster;
+use crate::admin_cluster::{AdminCluster, filer_group};
 use crate::catalog::parse_id;
 use crate::dataset;
 use crate::jobs::{FORMAT, clamp, observation, string_list, table_id};
@@ -259,8 +259,9 @@ impl JobHandler for SortHandler {
             MIN_UNSORTED_ROWS_CEILING,
         ) as u64;
 
-        let client = self.cluster.client()?;
-        let storage = self.cluster.storage()?;
+        let cluster = self.cluster.of(request.cluster_context.as_ref());
+        let client = cluster.client()?;
+        let storage = cluster.storage()?;
         let tables = client.list_all_tables().await?;
 
         let mut proposals = Vec::new();
@@ -370,6 +371,7 @@ impl JobHandler for SortHandler {
             sender.send_observations(WorkerObservations {
                 job_type: JOB_TYPE.to_string(),
                 observations,
+                filer_group: filer_group(request.cluster_context.as_ref()),
             })?;
         }
 
@@ -424,8 +426,9 @@ impl JobHandler for SortHandler {
             MAX_ROWS_PER_FILE_CEILING,
         ) as usize;
 
-        let client = self.cluster.client()?;
-        let storage = self.cluster.storage()?;
+        let cluster = self.cluster.of(request.cluster_context.as_ref());
+        let client = cluster.client()?;
+        let storage = cluster.storage()?;
         // Re-resolve rather than trusting what detection saw: the table may have
         // been repointed, its declared order changed, and the vended credentials
         // have expired.

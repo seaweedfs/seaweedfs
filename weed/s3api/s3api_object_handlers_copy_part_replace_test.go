@@ -166,7 +166,7 @@ func TestWriteEmptyCopyPartStoresANewAttempt(t *testing.T) {
 		Chunks:     []*filer_pb.FileChunk{{FileId: "3,0200000000000002aaaaaaaa", Size: 4}},
 	}
 
-	if _, code := s3a.writeEmptyCopyPart("b", "dst", uploadID, 1); code != s3err.ErrNone {
+	if _, code := s3a.writeEmptyCopyPart(context.Background(), "b", "dst", uploadID, 1); code != s3err.ErrNone {
 		t.Fatalf("writeEmptyCopyPart = %v", code)
 	}
 	if got := filer.reclaimedFids(); len(got) != 0 {

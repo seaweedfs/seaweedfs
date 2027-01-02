@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
 	"crypto/md5"
@@ -272,6 +273,48 @@ func TestExtractZipPutObjectGoodArchiveMd5(t *testing.T) {
 	}
 	if _, ok := filerImpl.entries["/buckets/b/dir/a.txt"]; !ok {
 		t.Fatalf("member not created; entries: %v", filerImpl.entries)
+	}
+}
+
+// A policy sees the headers of the upload for every member, also those that
+// describe the archive and so are not applied to the members.
+func TestExtractPolicySeesArchiveChecksumHeaders(t *testing.T) {
+	for _, tc := range []struct{ header, value string }{
+		{"x-amz-content-sha256", "UNSIGNED-PAYLOAD"},
+		{"x-amz-sdk-checksum-algorithm", "CRC32"},
+		{"x-amz-trailer", "x-amz-checksum-crc32"},
+	} {
+		for _, kind := range []string{"zip", "tar"} {
+			t.Run(tc.header+" "+kind, func(t *testing.T) {
+				s3a, filerImpl := newExtractTestServer(t)
+				s3a.policyEngine = NewBucketPolicyEngine()
+				if err := s3a.policyEngine.engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[
+					{"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/audit/*",
+					 "Condition":{"StringEquals":{"s3:`+tc.header+`":"`+tc.value+`"}}}]}`); err != nil {
+					t.Fatal(err)
+				}
+				body := makeZipArchive(t, map[string]string{"a.txt": "hello", "audit/log.txt": "x", "audit/dir/": ""})
+				headers := []string{tc.header, tc.value, "Content-Encoding", "gzip", s3_constants.AmzMetaSnowballIgnoreErrors, "true"}
+				if kind == "tar" {
+					body = makeTarArchive(t,
+						&tar.Header{Name: "audit/log.txt"},
+						&tar.Header{Name: "audit/dir/", Typeflag: tar.TypeDir},
+						&tar.Header{Name: "a.txt"})
+				}
+				extractSnowball(t, s3a, filerImpl, body, headers...)
+
+				entry := filerImpl.entries["/buckets/b/a.txt"]
+				if len(filerImpl.entries) != 1 || entry == nil {
+					t.Fatalf("entries = %v, want a.txt only", filerImpl.entries)
+				}
+				if got := string(entry.Extended[s3_constants.ExtChecksumAlgorithm]); got != s3_constants.AmzChecksumCRC64NVME {
+					t.Errorf("checksum algorithm of the member = %q, want the default", got)
+				}
+				if got, found := entry.Extended["Content-Encoding"]; found {
+					t.Errorf("the member has the archive's Content-Encoding %q", got)
+				}
+			})
+		}
 	}
 }
 

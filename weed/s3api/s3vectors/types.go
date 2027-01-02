@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
 func contextWithIdentity(ctx context.Context, identity string) context.Context {
@@ -40,28 +42,39 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 
 const maxRequestBodyBytes = s3_constants.S3VectorsMaxRequestBodyBytes
 
+var errRequestBodyTimeout = errors.New("the request body did not arrive in time")
+
 var errRequestBodyTooLarge = fmt.Errorf("request body exceeds %d MiB", maxRequestBodyBytes>>20)
 
-func readJSON(r *http.Request, req interface{}) error {
+// readBody reads the whole body, once for a request with a requestInfo.
+func readBody(r *http.Request) ([]byte, error) {
 	info, _ := r.Context().Value(requestInfoKey{}).(*requestInfo)
-	var body []byte
+	if info != nil && info.body != nil {
+		return info.body, nil
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxRequestBodyBytes {
+		return nil, errRequestBodyTooLarge
+	}
 	if info != nil {
-		body = info.body
+		info.received += int64(len(body))
+		info.body = body
 	}
-	if body == nil {
-		var err error
-		body, err = io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
-		if err != nil {
-			return err
-		}
-		if len(body) > maxRequestBodyBytes {
-			return errRequestBodyTooLarge
-		}
-		if info != nil {
-			info.received += int64(len(body))
-			info.body = body
-		}
+	return body, nil
+}
+
+func readJSON(r *http.Request, req interface{}) error {
+	body, err := readBody(r)
+	if err != nil {
+		return err
 	}
+	return decodeJSON(body, req)
+}
+
+func decodeJSON(body []byte, req interface{}) error {
 	return json.NewDecoder(bytes.NewReader(body)).Decode(req)
 }
 
@@ -73,9 +86,9 @@ type vectorBucketARNs struct {
 }
 
 type CreateVectorBucketRequest struct {
-	VectorBucketName        string                 `json:"vectorBucketName"`
-	EncryptionConfiguration map[string]interface{} `json:"encryptionConfiguration,omitempty"`
-	Tags                    map[string]string      `json:"tags,omitempty"`
+	VectorBucketName        string                           `json:"vectorBucketName"`
+	EncryptionConfiguration s3tables.EncryptionConfiguration `json:"encryptionConfiguration,omitempty"`
+	Tags                    map[string]string                `json:"tags,omitempty"`
 }
 
 type CreateVectorBucketResponse struct {
@@ -330,21 +343,38 @@ type QueryVector struct {
 	Float32 []float32 `json:"float32"`
 }
 
+// QueryFilter is the filter of a query. Its length is checked before it is
+// decoded: nested JSON takes many times its length in memory.
+type QueryFilter map[string]interface{}
+
+func (f *QueryFilter) UnmarshalJSON(data []byte) error {
+	// escaped text can be six times as long as queryFilterMaxBytes counts
+	if len(data) > 6*queryFilterMaxBytes {
+		return fmt.Errorf("filter is longer than %d bytes", 6*queryFilterMaxBytes)
+	}
+	var filter map[string]interface{}
+	if err := json.Unmarshal(data, &filter); err != nil {
+		return err
+	}
+	*f = filter
+	return nil
+}
+
 type QueryVectorsRequest struct {
-	DistanceMetric   string                 `json:"distanceMetric"`
-	Filter           map[string]interface{} `json:"filter"`
-	IndexArn         string                 `json:"indexArn"`
-	IndexName        string                 `json:"indexName"`
-	NextToken        string                 `json:"nextToken"`
-	QueryMode        string                 `json:"queryMode"`
-	QueryVector      *QueryVector           `json:"queryVector"`
-	QueryTexts       []QueryText            `json:"queryTexts"`
-	ReturnDistance   bool                   `json:"returnDistance"`
-	ReturnMetadata   bool                   `json:"returnMetadata"`
-	ReturnScores     bool                   `json:"returnScores"`
-	TopK             int32                  `json:"topK"`
-	VectorBucketName string                 `json:"vectorBucketName"`
-	VectorBucketArn  string                 `json:"vectorBucketArn"`
+	DistanceMetric   string       `json:"distanceMetric"`
+	Filter           QueryFilter  `json:"filter"`
+	IndexArn         string       `json:"indexArn"`
+	IndexName        string       `json:"indexName"`
+	NextToken        string       `json:"nextToken"`
+	QueryMode        string       `json:"queryMode"`
+	QueryVector      *QueryVector `json:"queryVector"`
+	QueryTexts       []QueryText  `json:"queryTexts"`
+	ReturnDistance   bool         `json:"returnDistance"`
+	ReturnMetadata   bool         `json:"returnMetadata"`
+	ReturnScores     bool         `json:"returnScores"`
+	TopK             int32        `json:"topK"`
+	VectorBucketName string       `json:"vectorBucketName"`
+	VectorBucketArn  string       `json:"vectorBucketArn"`
 }
 
 type QueryText struct {

@@ -148,7 +148,7 @@ func (e *Event) RecordValue(configurationID string) *schema_pb.RecordValue {
 	setTime(r, e.LogTsNs)
 	setString(r, ColumnEventName, strings.TrimPrefix(e.Name, "s3:"))
 	setString(r, ColumnPrincipalID, e.Principal)
-	setString(r, ColumnSourceIP, e.SourceIP)
+	setString(r, ColumnSourceIP, cut(e.SourceIP))
 	setString(r, ColumnRequestID, e.RequestID)
 	setString(r, ColumnConfigurationID, configurationID)
 	setString(r, ColumnBucketName, e.Bucket)
@@ -160,7 +160,7 @@ func (e *Event) RecordValue(configurationID string) *schema_pb.RecordValue {
 		r.Fields[ColumnObjectSize] = &schema_pb.Value{Kind: &schema_pb.Value_Int64Value{Int64Value: e.Size}}
 		setString(r, ColumnObjectETag, strings.Trim(e.ETag, `"`))
 	}
-	setString(r, ColumnObjectVersionID, e.VersionID)
+	setString(r, ColumnObjectVersionID, cut(e.VersionID))
 	r.Fields[ColumnSequencer] = &schema_pb.Value{Kind: &schema_pb.Value_Int64Value{Int64Value: e.LogTsNs}}
 	setString(r, ColumnUploadID, e.UploadID)
 	if e.PartNumber > 0 {
@@ -185,6 +185,16 @@ func TestEventRecord(bucket, requestID string, tsNs int64) *schema_pb.RecordValu
 // MessageKey keys an object's records so its events share one partition.
 func MessageKey(bucket, key string) []byte {
 	return []byte(bucket + "/" + key)
+}
+
+// maxRequestText is how much an event has of what the request says about itself, which is an
+// address or an id: with more, a destination could refuse the event for its size.
+const maxRequestText = 256
+
+// cut also replaces bytes that are not UTF-8: a record with them is not published, and
+// without them an id could be another one.
+func cut(text string) string {
+	return strings.ToValidUTF8(text[:min(len(text), maxRequestText)], "\uFFFD")
 }
 
 func setString(r *schema_pb.RecordValue, column, value string) {

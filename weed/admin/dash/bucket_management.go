@@ -2,6 +2,7 @@ package dash
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -302,18 +304,23 @@ func (s *AdminServer) UpdateBucketPolicy(w http.ResponseWriter, r *http.Request)
 	}
 
 	var req struct {
-		Policy *policy_engine.SubmittedPolicy `json:"policy"`
+		Policy json.RawMessage `json:"policy"`
 	}
 	if err := decodeJSONBody(newJSONMaxReader(w, r), &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "Invalid request: "+err.Error())
 		return
 	}
-	if req.Policy == nil {
+	if len(req.Policy) == 0 || string(req.Policy) == "null" {
 		writeJSONError(w, http.StatusBadRequest, "policy is required; use DELETE to clear a bucket policy")
 		return
 	}
+	submitted := policy_engine.SubmittedPolicy{Bucket: bucketName}
+	if err := json.Unmarshal(req.Policy, &submitted); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid request: "+err.Error())
+		return
+	}
 
-	if err := s.SetBucketPolicy(bucketName, &req.Policy.PolicyDocument); err != nil {
+	if err := s.SetBucketPolicy(bucketName, &submitted.PolicyDocument); err != nil {
 		writeJSONError(w, bucketPolicyErrorStatus(err), "Failed to update bucket policy: "+err.Error())
 		return
 	}
@@ -505,10 +512,23 @@ func (s *AdminServer) DeleteBucket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"message": "Bucket deleted successfully",
+	s.writeBucketDeleted(w, r, bucketName, "Bucket deleted successfully")
+}
+
+// writeBucketDeleted also names the users whose permissions name the bucket: one
+// that gets this name later is open to them.
+func (s *AdminServer) writeBucketDeleted(w http.ResponseWriter, r *http.Request, bucketName, message string) {
+	response := map[string]interface{}{
+		"message": message,
 		"bucket":  bucketName,
-	})
+	}
+	if users, err := s.GetBucketUsers(r.Context(), bucketName); err != nil {
+		glog.Warningf("users with permissions for the deleted bucket %s: %v", bucketName, err)
+		response["warning"] = "Cannot tell which users still have permissions that name the bucket: " + err.Error()
+	} else if len(users) > 0 {
+		response["users_with_permissions"] = users
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 // UpdateBucketOwner updates the owner of an S3 bucket

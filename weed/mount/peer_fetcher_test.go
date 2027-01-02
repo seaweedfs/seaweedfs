@@ -9,6 +9,9 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mount_peer_pb"
 )
 
 // newTestFetchServer stands up a minimal MountPeer gRPC server that only
@@ -175,6 +178,54 @@ func TestFetchChunkFromPeer_MultiFrameChunkAssembledCorrectly(t *testing.T) {
 	for i := range payload {
 		if got[i] != payload[i] {
 			t.Fatalf("mismatch at offset %d", i)
+		}
+	}
+}
+
+func TestPeerReadOfAnOverwrittenFile(t *testing.T) {
+	old, written := []byte("aaaaaaaaaa"), []byte("BBB")
+	cache := newFakeChunkCache()
+	cache.Put("3,01", old)
+	cache.Put("3,02", written)
+	addr, stop := newTestFetchServer(t, cache)
+	defer stop()
+
+	wfs := newInvalidateTestWFS(t)
+	wfs.peerRegistrar = NewPeerRegistrar(nil, nil, "self", "", "")
+	wfs.peerRegistrar.seeds = []SeedPeer{{PeerAddr: addr}}
+	wfs.peerConnPool = NewPeerConnPool(grpc.WithTransportCredentials(insecure.NewCredentials()))
+	defer wfs.peerConnPool.Close()
+	client, closeFn, err := wfs.peerConnPool.Dialer()(context.Background(), addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeFn()
+	if _, err := client.ChunkAnnounce(context.Background(), &mount_peer_pb.ChunkAnnounceRequest{
+		PeerAddr: addr, FileIds: []string{"3,01", "3,02"}, TtlSeconds: 60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fh := newFileHandle(wfs, 1, 1, nil)
+	chunks := []*filer_pb.FileChunk{
+		{FileId: "3,01", Offset: 0, Size: 10, ModifiedTsNs: 1, ETag: etagOf(old)},
+		{FileId: "3,02", Offset: 4, Size: 3, ModifiedTsNs: 2, ETag: etagOf(written)},
+	}
+	for _, tt := range []struct {
+		offset, size int64
+		want         string // empty: left to the volume servers
+	}{
+		{0, 4, "aaaa"},
+		{4, 3, "BBB"},
+		{5, 2, "BB"},
+		{7, 3, "aaa"},
+		{0, 10, ""},
+		{6, 2, ""},
+	} {
+		buff := make([]byte, tt.size)
+		n, _, err := fh.tryPeerRead(context.Background(), 10, buff, tt.offset, chunks)
+		if got := string(buff[:n]); got != tt.want || (err == nil) != (tt.want != "") {
+			t.Errorf("read %d bytes at %d: %q, %v, want %q", tt.size, tt.offset, got, err, tt.want)
 		}
 	}
 }

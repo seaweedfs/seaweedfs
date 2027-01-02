@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -244,6 +246,38 @@ func TestZipDirectoryMatchesArchiveZip(t *testing.T) {
 	}
 }
 
+func TestZipDirectoryWithSeveralZip64Fields(t *testing.T) {
+	plain := zipOf(t, zip.Store, testMember{name: "a", content: "hello"})
+	entry := bytes.Index(plain, binary.LittleEndian.AppendUint32(nil, zipEntrySignature))
+	end := len(plain) - zipEndLen
+	field := func(values ...uint64) []byte {
+		b := binary.LittleEndian.AppendUint16(nil, zip64ExtraID)
+		b = binary.LittleEndian.AppendUint16(b, uint16(8*len(values)))
+		for _, v := range values {
+			b = binary.LittleEndian.AppendUint64(b, v)
+		}
+		return b
+	}
+	for name, tc := range map[string]struct {
+		wide   []int // the values of the entry that do not fit
+		fields [][]byte
+	}{
+		"offset, then none":    {[]int{42}, [][]byte{field(0), field()}},
+		"two offsets":          {[]int{42}, [][]byte{field(0), field(1)}},
+		"sizes twice":          {[]int{24, 20}, [][]byte{field(1, 1), field(5, 5)}},
+		"sizes and the offset": {[]int{24, 20, 42}, [][]byte{field(1, 1, 0), field(5, 5)}},
+	} {
+		extra := slices.Concat(tc.fields...)
+		archive := slices.Concat(plain[:end], extra, plain[end:])
+		for _, at := range tc.wide {
+			binary.LittleEndian.PutUint32(archive[entry+at:], math.MaxUint32)
+		}
+		binary.LittleEndian.PutUint16(archive[entry+30:], uint16(len(extra)))
+		binary.LittleEndian.PutUint32(archive[end+len(extra)+12:], uint32(end+len(extra)-entry))
+		checkZipDirectory(t, name, archive)
+	}
+}
+
 func checkZipDirectory(t *testing.T, name string, archive []byte) {
 	t.Helper()
 	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
@@ -297,13 +331,48 @@ func TestArchiveIndexTooManyMembers(t *testing.T) {
 	claimsFewer := bytes.Clone(has)
 	end := bytes.LastIndex(claimsFewer, []byte("PK\x06\x06"))
 	binary.LittleEndian.PutUint64(claimsFewer[end+32:], 400000&0xffff)
-	for name, archive := range map[string][]byte{"has": has, "claims fewer": claimsFewer} {
+	claimsMore := bytes.Clone(has)
+	binary.LittleEndian.PutUint64(claimsMore[end+32:], uint64(len(has)/31))
+
+	// These two name another directory, one that archive/zip does not take.
+	entry := make([]byte, zipEntryLen)
+	binary.LittleEndian.PutUint32(entry, zipEntrySignature)
+	zipEnd := func(records uint16, length, offset int) []byte {
+		b := binary.LittleEndian.AppendUint32(nil, zipEndSignature)
+		b = binary.LittleEndian.AppendUint32(b, 0) // disks
+		b = binary.LittleEndian.AppendUint16(b, records)
+		b = binary.LittleEndian.AppendUint16(b, records)
+		b = binary.LittleEndian.AppendUint32(b, uint32(length))
+		b = binary.LittleEndian.AppendUint32(b, uint32(offset))
+		return append(b, 0, 0)
+	}
+	directory := bytes.Repeat(entry, 6<<16+math.MaxUint16)
+	zip64 := make([]byte, zip64EndLen+zip64LocatorLen)
+	binary.LittleEndian.PutUint32(zip64, zip64EndSignature)
+	binary.LittleEndian.PutUint64(zip64[48:], uint64(len(directory)))
+	locator := zip64[zip64EndLen:]
+	binary.LittleEndian.PutUint32(locator, zip64LocatorSignature)
+	binary.LittleEndian.PutUint64(locator[8:], uint64(len(directory)))
+	binary.LittleEndian.PutUint32(locator[16:], 2)
+	// The directory is where its length says, counted from the end record.
+	severalDisks := slices.Concat(directory, zip64, zipEnd(math.MaxUint16, len(directory)+len(zip64), 0))
+
+	directory = bytes.Repeat(entry, 6<<16+1)
+	damaged := bytes.Clone(entry)
+	binary.LittleEndian.PutUint32(damaged[20:], math.MaxUint32)
+	damaged[30] = 4 // an extra field for the size that is empty
+	damaged = append(damaged, zip64ExtraID, 0, 0, 0)
+	damaged = append(damaged, "no entry"...)
+	damagedEntry := slices.Concat(damaged, directory, zipEnd(1, len(directory), 0))
+
+	for name, archive := range map[string][]byte{"has": has, "claims fewer": claimsFewer, "claims more": claimsMore, "several disks": severalDisks, "damaged entry": damagedEntry} {
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
 		_, err := NewArchiveIndex(context.Background(), ArchiveZip, bytes.NewReader(archive), int64(len(archive)))
+		_, openErr := OpenZip(bytes.NewReader(archive), int64(len(archive)))
 		runtime.ReadMemStats(&after)
-		if !errors.Is(err, ErrBadArchive) {
-			t.Errorf("%s: err = %v", name, err)
+		if !errors.Is(err, ErrBadArchive) || openErr == nil {
+			t.Errorf("%s: err = %v, %v", name, err, openErr)
 		}
 		if used := after.TotalAlloc - before.TotalAlloc; used > 40<<20 {
 			t.Errorf("%s: allocated %d bytes", name, used)

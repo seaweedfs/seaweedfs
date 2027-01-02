@@ -2,6 +2,8 @@ package security
 
 import (
 	"context"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"strings"
 
 	"google.golang.org/grpc/codes"
@@ -12,6 +14,8 @@ import (
 )
 
 const grpcHealthServicePrefix = "/grpc.health.v1.Health/"
+
+var oidCommonName = asn1.ObjectIdentifier{2, 5, 4, 3}
 
 // healthCheckOnlyTap confines clients whose certificate common name is in
 // grpc.health_check_commonNames to the gRPC health service.
@@ -39,9 +43,21 @@ func healthCheckOnlyTap(healthCheckNames map[string]bool) tap.ServerInHandle {
 		if !ok || len(tlsInfo.State.PeerCertificates) == 0 {
 			return ctx, nil
 		}
-		if commonName := tlsInfo.State.PeerCertificates[0].Subject.CommonName; healthCheckNames[commonName] {
-			return ctx, status.Errorf(codes.PermissionDenied, "certificate %q may only call the gRPC health service", commonName)
+		if subject := tlsInfo.State.PeerCertificates[0].Subject; healthCheckNames[subject.CommonName] || hasUnreadableCommonName(subject) {
+			return ctx, status.Errorf(codes.PermissionDenied, "certificate %q may only call the gRPC health service", subject.CommonName)
 		}
 		return ctx, nil
 	}
+}
+
+// hasUnreadableCommonName reports whether crypto/x509 left a common name out of
+// CommonName because it does not decode the string type, e.g. UniversalString.
+// The name could be one on the list.
+func hasUnreadableCommonName(subject pkix.Name) bool {
+	for _, attr := range subject.Names {
+		if _, ok := attr.Value.(string); !ok && attr.Type.Equal(oidCommonName) {
+			return true
+		}
+	}
+	return false
 }

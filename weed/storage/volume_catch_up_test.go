@@ -279,10 +279,20 @@ func TestCatchUp(t *testing.T) {
 		"empty here, deleted there": {func(c *catchUpTest) { c.write(1, "", c.ours, c.theirs); c.delete(1, c.theirs) }, "gone", 0, 1, 0},
 		"deleted, but not in the .idx": {func(c *catchUpTest) {
 			c.write(1, "a", c.ours, c.theirs)
+			c.delete(1, c.theirs, c.ours)
+			if err := os.Truncate(c.ours.FileName(".idx"), 2*types.NeedleMapEntrySize); err != nil {
+				c.Fatal(err)
+			}
+		}, "gone", 0, 0, 0},
+		"deleted by an older version, but not in the .idx": {func(c *catchUpTest) {
+			c.write(1, "a", c.ours, c.theirs)
 			c.vacuum(c.ours)
 			c.ours.volumeInfo.VacuumedCompactionRevision = 0 // as an older version leaves it
 			c.delete(1, c.theirs, c.ours)
-			if err := errors.Join(c.ours.SaveVolumeInfo(), os.Truncate(c.ours.FileName(".idx"), 2*types.NeedleMapEntrySize)); err != nil {
+			end, _, _ := c.ours.DataBackend.GetStat()
+			noChecksum := make([]byte, needle.NeedleChecksumSize) // as in the record of a delete by an older version
+			_, err := c.ours.DataBackend.WriteAt(noChecksum, end-needle.NeedleBodyLength(0, c.ours.Version()))
+			if err = errors.Join(err, c.ours.SaveVolumeInfo(), os.Truncate(c.ours.FileName(".idx"), 2*types.NeedleMapEntrySize)); err != nil {
 				c.Fatal(err)
 			}
 		}, "gone", 0, 1, 0},

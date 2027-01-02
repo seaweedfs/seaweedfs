@@ -6,6 +6,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
+// MaxObjectKeyLength is the longest key an object store takes: in bytes, and in
+// characters on Azure. A longer one fails at every try, and was never stored.
+const MaxObjectKeyLength = 1024
+
 type ReplicationSink interface {
 	GetName() string
 	Initialize(configuration util.Configuration, prefix string) error

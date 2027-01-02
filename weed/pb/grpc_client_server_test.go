@@ -2,14 +2,21 @@ package pb
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"runtime"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
@@ -24,13 +31,13 @@ func TestShouldInvalidateConnection_MarshalErrorIsPerRequest(t *testing.T) {
 	// outgoing request contains invalid UTF-8 bytes.
 	marshalErr := status.Error(codes.Internal,
 		"grpc: error while marshaling: string field contains invalid UTF-8")
-	if shouldInvalidateConnection(context.Background(), marshalErr) {
+	if shouldInvalidateConnection(context.Background(), connectivity.Idle, marshalErr) {
 		t.Fatalf("client-side marshal error must not invalidate the shared connection")
 	}
 
 	// Same error wrapped with fmt.Errorf (common when callers add context).
 	wrapped := fmt.Errorf("upload data: %w", marshalErr)
-	if shouldInvalidateConnection(context.Background(), wrapped) {
+	if shouldInvalidateConnection(context.Background(), connectivity.Idle, wrapped) {
 		t.Fatalf("wrapped marshal error must not invalidate the shared connection")
 	}
 }
@@ -46,7 +53,7 @@ func TestShouldInvalidateConnection_CallerContextExpiryIsPerRequest(t *testing.T
 	cancel()
 	for _, code := range []codes.Code{codes.Canceled, codes.DeadlineExceeded} {
 		err := status.Error(code, "context expired")
-		if shouldInvalidateConnection(expired, err) {
+		if shouldInvalidateConnection(expired, connectivity.Idle, err) {
 			t.Fatalf("%v with an expired caller context must not invalidate the shared connection", code)
 		}
 	}
@@ -62,7 +69,7 @@ func TestShouldInvalidateConnection_StaleChannelStillInvalidates(t *testing.T) {
 	defer cancel()
 	for _, code := range []codes.Code{codes.Canceled, codes.DeadlineExceeded} {
 		err := status.Error(code, "stale channel")
-		if !shouldInvalidateConnection(live, err) {
+		if !shouldInvalidateConnection(live, connectivity.Ready, err) {
 			t.Fatalf("%v with a live attempt context must still invalidate the connection", code)
 		}
 	}
@@ -78,7 +85,7 @@ func TestShouldInvalidateConnection_NonCancellableContextIsNoEvidence(t *testing
 	for _, ctx := range []context.Context{context.Background(), context.TODO(), nil} {
 		for _, code := range []codes.Code{codes.Canceled, codes.DeadlineExceeded} {
 			err := status.Error(code, "context canceled")
-			if shouldInvalidateConnection(ctx, err) {
+			if shouldInvalidateConnection(ctx, connectivity.Idle, err) {
 				t.Fatalf("%v must not invalidate the shared connection on a non-cancellable context", code)
 			}
 		}
@@ -95,7 +102,7 @@ func TestShouldInvalidateConnection_ClientConnClosingIsNotStale(t *testing.T) {
 	live, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	for _, err := range []error{grpc.ErrClientConnClosing, fmt.Errorf("assign volume: %w", grpc.ErrClientConnClosing)} {
-		if shouldInvalidateConnection(live, err) {
+		if shouldInvalidateConnection(live, connectivity.Idle, err) {
 			t.Fatalf("%v must not invalidate the shared connection", err)
 		}
 	}
@@ -109,22 +116,22 @@ func TestShouldInvalidateConnection_ClientConnClosingIsNotStale(t *testing.T) {
 // seaweedfs#10118. It is retried by the caller without touching the channel.
 func TestShouldInvalidateConnection_ResourceExhaustedIsPerRequest(t *testing.T) {
 	shed := status.Error(codes.ResourceExhausted, "no writable volumes for x, volume growth in progress")
-	if shouldInvalidateConnection(context.Background(), shed) {
+	if shouldInvalidateConnection(context.Background(), connectivity.Idle, shed) {
 		t.Fatalf("ResourceExhausted shed must not invalidate the shared connection")
 	}
-	if shouldInvalidateConnection(nil, shed) {
+	if shouldInvalidateConnection(nil, connectivity.Idle, shed) {
 		t.Fatalf("ResourceExhausted shed must not invalidate the shared connection (nil ctx)")
 	}
 }
 
 func TestShouldInvalidateConnection_PeerAnswerNamingTransportKeepsChannel(t *testing.T) {
 	for _, code := range []codes.Code{codes.InvalidArgument, codes.NotFound, codes.AlreadyExists,
-		codes.FailedPrecondition, codes.OutOfRange, codes.DataLoss} {
+		codes.FailedPrecondition, codes.OutOfRange, codes.DataLoss, codes.Aborted} {
 		answer := status.Error(code, "invalid path /transport/dns: connection refused")
-		if shouldInvalidateConnection(context.Background(), answer) {
+		if shouldInvalidateConnection(context.Background(), connectivity.Idle, answer) {
 			t.Errorf("%v answer from the peer must not invalidate the shared connection", code)
 		}
-		if shouldInvalidateConnection(context.Background(), fmt.Errorf("touch: %w", answer)) {
+		if shouldInvalidateConnection(context.Background(), connectivity.Idle, fmt.Errorf("touch: %w", answer)) {
 			t.Errorf("wrapped %v answer from the peer must not invalidate the shared connection", code)
 		}
 	}
@@ -143,11 +150,11 @@ func TestShouldInvalidateConnection_FilerVerdictNamingTransportKeepsChannel(t *t
 		"older filer, wrapped":   fmt.Errorf("create stage marker: %w", legacy),
 		"assign refused by rule": fmt.Errorf("assign volume failure path:\"/buckets/transport/f\": %w", filer_pb.AssignVolumeResponseError(&filer_pb.AssignVolumeResponse{Error: "assign volume: " + legacyText, ErrorCode: filer_pb.FilerError_READ_ONLY})),
 	} {
-		if shouldInvalidateConnection(context.Background(), err) {
+		if shouldInvalidateConnection(context.Background(), connectivity.Idle, err) {
 			t.Errorf("%s: %v must not invalidate the shared connection", name, err)
 		}
 	}
-	if !shouldInvalidateConnection(context.Background(), status.Error(codes.Unknown, "transport is closing")) {
+	if !shouldInvalidateConnection(context.Background(), connectivity.Idle, status.Error(codes.Unknown, "transport is closing")) {
 		t.Errorf("an Unknown transport failure must still invalidate the shared connection")
 	}
 }
@@ -157,16 +164,16 @@ func TestShouldInvalidateConnection_UnavailableAnswerKeepsChannel(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if shouldInvalidateConnection(context.Background(), st.Err()) {
+	if shouldInvalidateConnection(context.Background(), connectivity.Idle, st.Err()) {
 		t.Errorf("Unavailable answered by the peer must not invalidate the shared connection")
 	}
-	if shouldInvalidateConnection(context.Background(), fmt.Errorf("assign: %w", st.Err())) {
+	if shouldInvalidateConnection(context.Background(), connectivity.Idle, fmt.Errorf("assign: %w", st.Err())) {
 		t.Errorf("wrapped Unavailable answered by the peer must not invalidate the shared connection")
 	}
-	if shouldInvalidateConnection(context.Background(), filer_pb.LockUnsettledError("lock %s: handoff pending", "t")) {
+	if shouldInvalidateConnection(context.Background(), connectivity.Idle, filer_pb.LockUnsettledError("lock %s: handoff pending", "t")) {
 		t.Errorf("a filer turning down a lock-named write must not invalidate the shared connection")
 	}
-	if !shouldInvalidateConnection(context.Background(), status.Error(codes.Unavailable, "connection error: desc = \"transport: Error while dialing\"")) {
+	if !shouldInvalidateConnection(context.Background(), connectivity.Ready, status.Error(codes.Unavailable, "connection error: desc = \"transport: Error while dialing\"")) {
 		t.Errorf("Unavailable raised by gRPC itself must still invalidate the shared connection")
 	}
 }
@@ -177,7 +184,7 @@ func TestShouldInvalidateConnection_UnavailableAnswerKeepsChannel(t *testing.T) 
 // invalidation.
 func TestShouldInvalidateConnection_GenuineInternalStillInvalidates(t *testing.T) {
 	serverInternal := status.Error(codes.Internal, "stream terminated by RST_STREAM with code 2")
-	if !shouldInvalidateConnection(context.Background(), serverInternal) {
+	if !shouldInvalidateConnection(context.Background(), connectivity.Ready, serverInternal) {
 		t.Fatalf("genuine server-side Internal must still invalidate the connection")
 	}
 }
@@ -191,8 +198,26 @@ func TestShouldInvalidateConnection_TransportErrorsStillInvalidate(t *testing.T)
 		"dial tcp: connection refused",
 		"read: connection reset by peer",
 	} {
-		if !shouldInvalidateConnection(context.Background(), fmt.Errorf("%s", msg)) {
+		if !shouldInvalidateConnection(context.Background(), connectivity.Idle, fmt.Errorf("%s", msg)) {
 			t.Fatalf("transport error %q must still invalidate", msg)
+		}
+	}
+}
+
+// The text of an error can repeat what the request named. It counts only for a
+// channel that is not Ready.
+func TestShouldInvalidateConnection_TextKeepsReadyChannel(t *testing.T) {
+	for _, err := range []error{
+		errors.New("role not found: transport"),
+		fmt.Errorf("failed to store role dns: %v", status.Error(codes.FailedPrecondition, "changed")),
+		status.Error(codes.Unknown, "find /etc/iam/roles/transport.json: invalid byte sequence"),
+		status.Error(codes.PermissionDenied, "/buckets/connection reset is out of scope"),
+	} {
+		if shouldInvalidateConnection(context.Background(), connectivity.Ready, err) {
+			t.Errorf("%v must not invalidate a Ready connection", err)
+		}
+		if !shouldInvalidateConnection(context.Background(), connectivity.TransientFailure, err) {
+			t.Errorf("%v must invalidate a connection that failed", err)
 		}
 	}
 }
@@ -261,5 +286,82 @@ func TestResolveLocalGrpcSocket_RemotePortCollision(t *testing.T) {
 				t.Fatalf("resolveLocalGrpcSocket(%q) = %q, want %q", tc.address, got, tc.want)
 			}
 		})
+	}
+}
+
+type countingConn struct {
+	net.Conn
+	sent *atomic.Int64
+}
+
+func (c *countingConn) Write(b []byte) (int, error) {
+	c.sent.Add(int64(len(b)))
+	return c.Conn.Write(b)
+}
+
+// A server can have hundreds of clients that follow its events. If they answered each
+// event, be it with a ping, it would be woken by all of them.
+func TestClientSendsNothingForMessagesItGets(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := make(chan struct{})
+	server := NewGrpcServer()
+	server.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "test.Events",
+		HandlerType: (*any)(nil),
+		Streams: []grpc.StreamDesc{{StreamName: "Follow", ServerStreams: true, Handler: func(_ any, stream grpc.ServerStream) error {
+			for range events {
+				if err := stream.SendMsg(&emptypb.Empty{}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}}},
+	}, nil)
+	go server.Serve(listener)
+	defer server.Stop()
+	defer close(events)
+
+	var sent atomic.Int64
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conn, err := GrpcDial(ctx, listener.Addr().String(), true, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+			conn, err := new(net.Dialer).DialContext(ctx, "tcp", addr)
+			return &countingConn{Conn: conn, sent: &sent}, err
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	stream, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, "/test.Events/Follow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.CloseSend(); err != nil {
+		t.Fatal(err)
+	}
+	receive := func() {
+		t.Helper()
+		select {
+		case events <- struct{}{}:
+		case <-stream.Context().Done():
+		}
+		if err := stream.RecvMsg(&emptypb.Empty{}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	receive()
+	time.Sleep(100 * time.Millisecond) // the connection is set up
+	before := sent.Load()
+	for range 20 {
+		receive()
+	}
+	if got := sent.Load() - before; before == 0 || got != 0 {
+		t.Errorf("the client sent %d bytes for 20 events, and %d before", got, before)
 	}
 }

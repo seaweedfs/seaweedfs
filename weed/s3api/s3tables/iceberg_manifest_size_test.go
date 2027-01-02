@@ -66,6 +66,8 @@ func TestCheckManifestDecodedSizeRefuses(t *testing.T) {
 		"many large blocks":  avroFile(t, manifestListSchema(""), 1, zeros(appendAvroLong(nil, 1<<20), 1<<20+2), 10),
 		"large value":        avroFile(t, manifestListSchema(""), 1, zeros(appendAvroLong(nil, 2<<20), 2<<20+2), 1),
 		"large array":        avroFile(t, manifestListSchema(summaries), 1, zeros(appendAvroLong(zeros(nil, 3), 1<<20), 1<<20+1), 1),
+		"large values":       avroFile(t, manifestListSchema(`,{"name":"x","type":"string"}`), 1, append(zeros(appendAvroLong(nil, 600<<10), 600<<10+2), zeros(appendAvroLong(nil, 600<<10), 600<<10)...), 1),
+		"large record":       avroFile(t, manifestListSchema(summaries), 1, zeros(appendAvroLong(zeros(nil, 3), 100_000), 100_001), 1),
 		"array without data": avroFile(t, manifestListSchema(summaries), 1, appendAvroLong(zeros(nil, 3), math.MaxInt32), 1),
 		"items of no bytes":  avroFile(t, manifestListSchema(`,{"name":"x","type":{"type":"array","items":"null"}}`), 1, []byte{0, 0, 0, 100, 0}, 1),
 		// The item takes 2 bytes, the array says 1.
@@ -153,6 +155,50 @@ func TestReadManifestAcceptsWideTables(t *testing.T) {
 	entries, err := ReadManifest(mf, data, false, nil, nil)
 	if err != nil || len(entries) != 2000 {
 		t.Fatalf("got %d entries, %v", len(entries), err)
+	}
+}
+
+func TestCheckManifestDecodedSizeAcceptsOneWideRecord(t *testing.T) {
+	_, data := wideManifest(t, 2, 10_000)
+	if err := CheckManifestDecodedSize(data, 32<<20); err != nil {
+		t.Errorf("%d bytes: %v", len(data), err)
+	}
+}
+
+func TestManifestReaderLimitsFilesTogether(t *testing.T) {
+	// A few KB that count for about 200 MiB.
+	flood := func(count int) []byte {
+		return avroFile(t, manifestListSchema(""), count, make([]byte, 3*count), 1)
+	}
+	files := [][]byte{flood(390_000), flood(390_001), flood(390_002)}
+	var reader, repeated ManifestReader
+	for i, data := range files {
+		if err := new(ManifestReader).check(data); err != nil {
+			t.Fatalf("file %d alone: %v", i, err)
+		}
+		if err := reader.check(data); (err != nil) != (i == 2) {
+			t.Errorf("file %d after the others: %v", i, err)
+		}
+		if err := repeated.check(files[0]); (err != nil) != (i == 2) {
+			t.Errorf("one file, time %d: %v", i+1, err)
+		}
+	}
+	if repeated.stored != int64(len(files[0])) {
+		t.Errorf("one file counts as %d stored bytes, it has %d", repeated.stored, len(files[0]))
+	}
+}
+
+func TestManifestReaderAcceptsLargeTables(t *testing.T) {
+	var reader ManifestReader
+	for i := range 8 {
+		_, data := wideManifest(t, 1000+i, 50)
+		if err := reader.check(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Large tables are held to the factor alone.
+	if limit := maxManifestDecodeFactor / 2 * reader.stored; reader.decoded > limit {
+		t.Errorf("%d stored bytes count for %d, want at most %d", reader.stored, reader.decoded, limit)
 	}
 }
 

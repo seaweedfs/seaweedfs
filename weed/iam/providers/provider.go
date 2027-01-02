@@ -44,15 +44,13 @@ type ExternalIdentity struct {
 	// Groups are the groups the user belongs to
 	Groups []string `json:"groups,omitempty"`
 
-	// Roles are the roles the user holds (from the token's `roles` claim).
-	// Surfaced into the STS request context so resource policies can gate on
-	// jwt:roles - same rationale as Groups (the claim is otherwise excluded from
-	// attributes by the provider's processedClaims set, so it never reached the
-	// request context and was usable only via provider-configured role mapping).
+	// Roles are the roles the user holds (from the token's `roles` claim), which
+	// policies know as jwt:roles. They are not the roles of the provider's role
+	// mapping, see MappedRoles.
 	Roles []string `json:"roles,omitempty"`
 
-	// Attributes are additional user attributes
-	Attributes map[string]string `json:"attributes,omitempty"`
+	// Attributes are additional user attributes, each a string or a []string
+	Attributes map[string]interface{} `json:"attributes,omitempty"`
 
 	// Provider is the name of the identity provider
 	Provider string `json:"provider"`
@@ -65,8 +63,9 @@ type ExternalIdentity struct {
 	// PrincipalTags are key/value pairs extracted from the AWS principal-tags
 	// namespace claim (`https://aws.amazon.com/tags/principal_tags`). They are
 	// surfaced as `aws:PrincipalTag/<key>` in the policy request context
-	// (subject to per-provider allowlist filtering at the STS layer).
-	PrincipalTags map[string]string `json:"principalTags,omitempty"`
+	// (subject to per-provider allowlist filtering at the STS layer). Each is a
+	// string, or a []string with several values.
+	PrincipalTags map[string]interface{} `json:"principalTags,omitempty"`
 
 	// ClaimPolicies are policy names pulled from the provider-configured
 	// PolicyClaim. Empty when the provider isn't running in claim-based
