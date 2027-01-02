@@ -32,6 +32,7 @@ func TestRunsPerFilerGroup(t *testing.T) {
 		"volume.fsck -findMissingChunksInFiler=false":                           false,
 		"volume.fsck -findMissingChunksInFiler=0":                               false,
 		"volume.fsck -findMissingChunksInFiler=false -findMissingChunksInFiler": true,
+		"s3.bucket.names":                                                       false,
 		"s3.bucket.trim -name=b -keepNewestMB=10":                               true,
 		"fs.group.rename -to=g2 -apply":                                         false,
 		"cluster.ps":                                                            false,

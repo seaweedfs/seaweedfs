@@ -38,11 +38,13 @@ func (f *Filer) onBucketEvents(event *filer_pb.SubscribeMetadataResponse) {
 	}
 	if filer_pb.IsDelete(event) {
 		if oldDir == f.DirBucketsPath && message.OldEntry.IsDirectory {
+			f.knownBuckets.Delete(message.OldEntry.Name)
 			f.Store.OnBucketDeletion(message.OldEntry.Name)
 		}
 	}
 	if filer_pb.IsRename(event) {
 		if oldDir == f.DirBucketsPath && message.OldEntry.IsDirectory {
+			f.knownBuckets.Delete(message.OldEntry.Name)
 			f.Store.OnBucketDeletion(message.OldEntry.Name)
 		}
 		if newDir == f.DirBucketsPath && message.NewEntry.IsDirectory && f.hasBucket(message.NewEntry.Name) {

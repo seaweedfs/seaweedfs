@@ -72,6 +72,7 @@ func (s *AdminServer) ForFilerGroup(filerGroup string) *AdminServer {
 		plugin:                        s.plugin,
 		pluginLock:                    s.pluginLock,
 		adminPresenceLock:             s.adminPresenceLock,
+		schedulerElection:             s.schedulerElection,
 		expireJobHandler:              s.expireJobHandler,
 		workerGrpcServer:              s.workerGrpcServer,
 		collectionStatsCacheThreshold: s.collectionStatsCacheThreshold,

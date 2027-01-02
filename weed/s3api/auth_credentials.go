@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -876,25 +877,34 @@ func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromFile(fileName str
 	return nil
 }
 
-// reloadS3ApiConfigurationFromFile reads the config file again. A policy that is no
-// longer in it stays until the store is loaded, which can have one of that name.
+// reloadS3ApiConfigurationFromFile reads the config file again. The store is loaded
+// after it if a policy or an identity is no longer in the file: the store can have one
+// of that name, which had to give way to it. The policy stays until then.
 func (iam *IdentityAccessManagement) reloadS3ApiConfigurationFromFile(fileName string) error {
-	before := iam.currentFilePolicies()
+	policies, identities := iam.currentFileNames()
 	err := iam.loadS3ApiConfigurationFromFile(fileName)
-	now := iam.currentFilePolicies()
-	for name := range before {
-		if now[name] == nil {
-			iam.scheduleReload(fileName)
-			break
-		}
+	nowPolicies, nowIdentities := iam.currentFileNames()
+	if hasDropped(policies, nowPolicies) || hasDropped(identities, nowIdentities) {
+		iam.scheduleReload(fileName)
 	}
 	return err
 }
 
-func (iam *IdentityAccessManagement) currentFilePolicies() map[string]*iam_pb.Policy {
+func hasDropped[V any](before, now map[string]V) bool {
+	for name := range before {
+		if _, found := now[name]; !found {
+			return true
+		}
+	}
+	return false
+}
+
+// currentFileNames returns the policies and the identities of the config file, by
+// name. The maps are replaced, never changed.
+func (iam *IdentityAccessManagement) currentFileNames() (map[string]*iam_pb.Policy, map[string]bool) {
 	iam.m.RLock()
 	defer iam.m.RUnlock()
-	return iam.filePolicies
+	return iam.filePolicies, iam.fileIdentityNames
 }
 
 // nonIdentityS3ConfigKeys are the top-level sections of a config file that
@@ -2348,7 +2358,7 @@ func (iam *IdentityAccessManagement) handleAuthResult(w http.ResponseWriter, r *
 		r = r.WithContext(recordIdentityInContext(r, identity))
 	}
 	if errCode == s3err.ErrNone {
-		f(w, r)
+		f(w, r.WithContext(integration.WithRequestToken(r.Context())))
 		return
 	}
 	s3err.WriteErrorResponse(w, r, errCode)
@@ -3569,6 +3579,10 @@ func (iam *IdentityAccessManagement) attachedPolicyNamesLocked(identity *Identit
 	return names
 }
 
+// presignedSessionTokenKey has the token of a presigned URL in the context of a request
+// that objectKeyPolicyRequest made from it.
+type presignedSessionTokenKey struct{}
+
 // extractSessionToken returns the request's session token, whichever transport
 // carried it: the internal header set after JWT authentication, the
 // X-Amz-Security-Token header, or the presigned-URL query parameter.
@@ -3580,6 +3594,9 @@ func extractSessionToken(r *http.Request) string {
 		return token
 	}
 	if token := r.Header.Get("X-Amz-Security-Token"); token != "" {
+		return token
+	}
+	if token, ok := r.Context().Value(presignedSessionTokenKey{}).(string); ok {
 		return token
 	}
 	return r.URL.Query().Get("X-Amz-Security-Token")
@@ -3762,11 +3779,11 @@ func (iam *IdentityAccessManagement) bucketsNamedByAttachedPolicies(r *http.Requ
 var authQueryParams = []string{
 	"AWSAccessKeyId", "Signature", "Expires",
 	"X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-Date", "X-Amz-Expires",
-	"X-Amz-Signature", "X-Amz-SignedHeaders", "X-Amz-Security-Token",
+	"X-Amz-Signature", "X-Amz-SignedHeaders",
 }
 
 // maxPolicyAuthValueLen is more than the time of a signature takes, which a policy reads.
-// Of the other authQueryParams but the token, it only matters that they are there.
+// Of the other authQueryParams, it only matters that they are there.
 const maxPolicyAuthValueLen = 256
 
 // objectKeyPolicyRequest synthesizes a <method> /<bucket>/<objectKey> request
@@ -3792,11 +3809,13 @@ func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionI
 		// Only the first value is read, and repeats count against the limit of url.ParseQuery.
 		if query.Has(key) {
 			value := query.Get(key)
-			if key != "X-Amz-Security-Token" {
-				value = value[:min(len(value), maxPolicyAuthValueLen)]
-			}
-			keyQuery.Set(key, value)
+			keyQuery.Set(key, value[:min(len(value), maxPolicyAuthValueLen)])
 		}
+	}
+	// Not in the query, where a long token is unescaped again for each key, and not a
+	// header, which a policy could tell from those of the client.
+	if token := query.Get("X-Amz-Security-Token"); token != "" {
+		keyReq = keyReq.WithContext(context.WithValue(keyReq.Context(), presignedSessionTokenKey{}, token))
 	}
 	if len(keyQuery) > 0 {
 		keyURL.RawQuery = keyQuery.Encode()

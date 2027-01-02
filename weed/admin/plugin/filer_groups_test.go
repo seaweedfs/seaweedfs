@@ -270,6 +270,16 @@ func TestOneFilerGroupDoesNotStandInForAnother(t *testing.T) {
 }
 
 // A detector that is stuck in one group does not hold up the next one.
+func TestUnlabelledJobGoesToTheGroupThatWasAskedFor(t *testing.T) {
+	asked := &plugin_pb.ClusterContext{FilerGroup: "g1", FilerGroups: []*plugin_pb.FilerGroupNodes{{FilerGroup: "g1", FilerAddresses: []string{"f1"}}}}
+	narrowed, err := clusterContextForJob(asked, &plugin_pb.JobSpec{JobType: "s3_lifecycle"})
+	require.NoError(t, err)
+	require.Equal(t, "g1", narrowed.FilerGroup)
+	require.Equal(t, []string{"f1"}, narrowed.FilerAddresses)
+	_, err = clusterContextForJob(asked, &plugin_pb.JobSpec{JobType: "s3_lifecycle", Labels: map[string]string{FilerGroupLabel: "g2"}})
+	require.Error(t, err)
+}
+
 func TestDetectionTimeoutFreesTheDetector(t *testing.T) {
 	p, err := New(Options{})
 	require.NoError(t, err)

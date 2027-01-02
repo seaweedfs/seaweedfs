@@ -144,6 +144,10 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	if errCode := s3a.checkNewBucket(r, object); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	if errCode, _ := s3a.checkPolicyWithEntry(r, bucket, object, string(s3_constants.ACTION_WRITE), "", nil); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -229,7 +233,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 		// The filer mkdir below would implicitly create a missing bucket, so gate it
 		// on the same auto-create policy as regular uploads.
 		if err := s3a.checkBucket(r, bucket); err == s3err.ErrNoSuchBucket {
-			if !s3a.handleAutoCreateBucket(w, r, bucket, "PutObjectHandler") {
+			if !s3a.handleAutoCreateBucket(w, r, bucket, object, "PutObjectHandler") {
 				return
 			}
 		} else if err != s3err.ErrNone {
@@ -269,7 +273,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 		if err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) {
 				// Auto-create bucket if it doesn't exist (requires Admin permission)
-				if !s3a.handleAutoCreateBucket(w, r, bucket, "PutObjectHandler") {
+				if !s3a.handleAutoCreateBucket(w, r, bucket, object, "PutObjectHandler") {
 					return
 				}
 				// Re-fetch versioning state to handle race conditions where
@@ -1333,6 +1337,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		}
 		return s3a.checkConditionalHeaders(r, bucket, object)
 	}
+	writeCtx := context.WithoutCancel(r.Context()) // a write that was sent is waited for
 	createOnce := func(cond *filer_pb.WriteCondition, guard replaceGuard) s3err.ErrorCode {
 		putCond := bothHold(cond, guard.replaced)
 		createCond = bothHold(putCond, guard.current)
@@ -1347,7 +1352,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				}
 				req := routedPutRequest(s3a.objectRouteKey(bucket, object), lockKey, filePath, entry, request, conditionKey, altKey, altKey != "", putCond, "", nil)
 				req.RequestId = uuid.NewString()
-				resp, err := client.ObjectTransaction(context.Background(), req)
+				resp, err := client.ObjectTransaction(writeCtx, req)
 				if err == nil {
 					if err = routedPutError(resp); errors.Is(err, errObjectPrecondition) || errors.Is(err, errUploadRemoved) {
 						err = filer_pb.ErrPreconditionFailed
@@ -1359,7 +1364,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				}
 			}
 			glog.V(3).Infof("putToFiler: Calling CreateEntry for %s", filePath)
-			return filer_pb.CreateEntryWithResponse(context.Background(), client, &filer_pb.CreateEntryRequest{
+			return filer_pb.CreateEntryWithResponse(writeCtx, client, &filer_pb.CreateEntryRequest{
 				Directory:          path.Dir(filePath),
 				Entry:              entry,
 				Condition:          putCond,
@@ -1505,7 +1510,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 					}
 				}
 				remintVersion()
-				resp, err = s3a.routedPut(owner, routeKey, lockKey, filePath, entry, sent, conditionKey, altKey, altKey != "", guard, guardKey, finalizeMutations)
+				resp, err = s3a.routedPut(writeCtx, owner, routeKey, lockKey, filePath, entry, sent, conditionKey, altKey, altKey != "", guard, guardKey, finalizeMutations)
 				if err != nil || resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
 					break
 				}
@@ -1535,7 +1540,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 					conditionKey = condAltKey + "/" + resolved.Name
 				}
 				glog.Warningf("putToFiler: routed PUT to %s precondition-failed for %s; resending against %s", owner, filePath, conditionKey)
-				resp, err = s3a.routedPut(owner, routeKey, lockKey, filePath, entry, cond, conditionKey, condAltKey, false, decided.replaced, "", finalizeMutations)
+				resp, err = s3a.routedPut(writeCtx, owner, routeKey, lockKey, filePath, entry, cond, conditionKey, condAltKey, false, decided.replaced, "", finalizeMutations)
 				if err == nil && resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && firstMutationFailed(resp) {
 					createCode = s3err.ErrServiceUnavailable
 				}
@@ -2710,7 +2715,7 @@ func (s3a *S3ApiServer) putSuspendedVersioningObject(r *http.Request, bucket, ob
 		},
 		afterCreate: func(entry *filer_pb.Entry) s3err.ErrorCode {
 			writtenETag := string(entry.Extended[s3_constants.ExtETagKey])
-			if err := s3a.finalizeSuspendedNullWrite("", bucket, normalizedObject, s3_constants.ExtETagKey, writtenETag); err != nil {
+			if err := s3a.finalizeSuspendedNullWrite(context.WithoutCancel(r.Context()), "", bucket, normalizedObject, s3_constants.ExtETagKey, writtenETag); err != nil {
 				glog.Warningf("putSuspendedVersioningObject: failed to retire the null delete marker: %v", err)
 			}
 			return s3err.ErrNone
@@ -2750,7 +2755,7 @@ func (s3a *S3ApiServer) removeNullVersionFile(bucket, object string) {
 // the .versions directory when a new "null" version becomes the latest during
 // suspended versioning. IsLatest is not stored with the versions: it follows from
 // that metadata, so all of them then show IsLatest=false.
-func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(bucket, object string) error {
+func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(ctx context.Context, bucket, object string) error {
 	bucketDir := s3a.bucketDir(bucket)
 	versionsObjectPath := object + s3_constants.VersionsFolder
 
@@ -2791,9 +2796,9 @@ func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(bucket, object
 		versionsEntry.Extended[s3_constants.ExtNullVersionIsLatestKey] = []byte("true")
 
 		// Update the .versions directory entry
-		err = s3a.storeVersionsEntry(bucketDir, versionsObjectPath, versionsEntry)
+		err = s3a.storeVersionsEntry(ctx, bucketDir, versionsObjectPath, versionsEntry)
 		if err != nil {
-			return fmt.Errorf("failed to update .versions directory metadata: %v", err)
+			return fmt.Errorf("failed to update .versions directory metadata: %w", err)
 		}
 
 		glog.V(2).Infof("updateIsLatestFlagsForSuspendedVersioning: cleared latest version metadata for %s/%s", bucket, object)
@@ -2860,7 +2865,7 @@ func (s3a *S3ApiServer) putVersionedObject(r *http.Request, bucket, object strin
 	// directly — versioned objects sit on regular volumes and the
 	// lifecycle worker handles their expiration.
 	etag, errCode, sseMetadata = s3a.putToFiler(r, versionFilePath, body, bucket, normalizedObject, 1, 0,
-		s3a.versionedFinalize(bucket, normalizedObject, &versionId, useInvertedFormat, versionsEntry), true, "")
+		s3a.versionedFinalize(context.WithoutCancel(r.Context()), bucket, normalizedObject, &versionId, useInvertedFormat, versionsEntry), true, "")
 	if errCode != s3err.ErrNone {
 		glog.Errorf("putVersionedObject: failed to upload version: %v", errCode)
 		return "", "", errCode, SSEResponseMetadata{}
@@ -2872,7 +2877,7 @@ func (s3a *S3ApiServer) putVersionedObject(r *http.Request, bucket, object strin
 
 // updateLatestVersionInDirectory updates the .versions directory metadata to indicate the latest version
 // versionEntry contains the metadata (size, ETag, mtime, owner) to cache for single-scan list efficiency
-func (s3a *S3ApiServer) updateLatestVersionInDirectory(bucket, object, versionId, versionFileName string, versionEntry *filer_pb.Entry) error {
+func (s3a *S3ApiServer) updateLatestVersionInDirectory(ctx context.Context, bucket, object, versionId, versionFileName string, versionEntry *filer_pb.Entry) error {
 	bucketDir := s3a.bucketDir(bucket)
 	versionsObjectPath := object + s3_constants.VersionsFolder
 
@@ -2944,7 +2949,7 @@ func (s3a *S3ApiServer) updateLatestVersionInDirectory(bucket, object, versionId
 	setCachedListMetadata(versionsEntry, versionEntry)
 
 	// Update the .versions directory entry with metadata
-	err = s3a.storeVersionsEntry(bucketDir, versionsObjectPath, versionsEntry)
+	err = s3a.storeVersionsEntry(ctx, bucketDir, versionsObjectPath, versionsEntry)
 	if err != nil {
 		glog.Errorf("updateLatestVersionInDirectory: failed to update .versions directory metadata: %v", err)
 		return fmt.Errorf("failed to update .versions directory metadata: %w", err)

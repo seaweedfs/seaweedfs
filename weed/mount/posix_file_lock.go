@@ -416,6 +416,7 @@ func (plt *PosixLockTable) SetLk(inode uint64, lk lockRange) fuse.Status {
 			continue
 		}
 		if _, found := findConflict(il.locks, lk); found {
+			giveUpRefusedFlock(il, lk)
 			il.mu.Unlock()
 			return fuse.EAGAIN
 		}
@@ -423,6 +424,19 @@ func (plt *PosixLockTable) SetLk(inode uint64, lk lockRange) fuse.Status {
 		il.mu.Unlock()
 		return fuse.OK
 	}
+}
+
+// giveUpRefusedFlock drops the flock that lk was to convert, as flock(2) does before
+// it waits or fails. Two holders of a shared lock that both want it exclusive would
+// otherwise keep each other from it for ever. Caller must hold il.mu.
+func giveUpRefusedFlock(il *inodeLocks, lk lockRange) {
+	if !lk.IsFlock {
+		return
+	}
+	removeLocks(il, func(held lockRange) bool {
+		return held.IsFlock && held.Owner == lk.Owner
+	}, 0, math.MaxUint64)
+	wakeEligibleWaiters(il)
 }
 
 // SetLkw attempts a blocking lock. It waits until the lock can be acquired
@@ -451,15 +465,7 @@ func (plt *PosixLockTable) SetLkw(inode uint64, lk lockRange, cancel <-chan stru
 			il.mu.Unlock()
 			return fuse.OK
 		}
-		if lk.IsFlock {
-			// flock(2) gives the lock it converts up before it waits. Two
-			// holders of a shared lock that both want it exclusive would
-			// otherwise wait for each other.
-			removeLocks(il, func(held lockRange) bool {
-				return held.IsFlock && held.Owner == lk.Owner
-			}, 0, math.MaxUint64)
-			wakeEligibleWaiters(il)
-		}
+		giveUpRefusedFlock(il, lk)
 		// Register waiter with the requested lock details for selective waking.
 		waiter = &lockWaiter{requested: lk, ch: make(chan struct{})}
 		il.waiters = append(il.waiters, waiter)
