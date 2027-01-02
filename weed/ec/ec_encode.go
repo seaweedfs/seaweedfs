@@ -200,7 +200,8 @@ func ProcessEcEncodeBatch(env *Env, writer io.Writer, volumeIds []needle.VolumeI
 // readonly), or to the read-only mark they had saved before. The files deleted
 // from the shards meanwhile are deleted from the source volumes first, as the
 // journals go with the shards. A volume of which no copy takes these deletes
-// stays as the encode left it. Errors are logged, not returned — we are already on the
+// stays as the encode left it, and the next ec.encode repeats them, see
+// repeatLeftoverEcDeletes. Errors are logged, not returned — we are already on the
 // failure path. Both operations are idempotent: clearPreexistingEcShards is a
 // no-op when no shards were generated, and marking an already-writable volume is
 // a no-op, so it is safe even for a failure before the volumes were marked
@@ -248,6 +249,7 @@ func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.Volum
 		missed := repeatEcDeletes(env, writer, vid, locations, deleted, maxParallelization)
 		if deleted.count() > 0 && len(missed) == len(locations) {
 			fmt.Fprintf(writer, "rollback: volume %d stays read-only and keeps its ec shards, as no copy of it took the %d files deleted during the encode: %v\n", vid, deleted.count(), errors.Join(missed...))
+			fmt.Fprintf(writer, "rollback: once a copy of volume %d is well again, repeat ec.encode, which deletes these files there first\n", vid)
 			for _, err := range restoreEcShards(env, volumeIdToCollection[vid], vid, deleted, maxParallelization) {
 				fmt.Fprintf(writer, "rollback: %v\n", err)
 			}
@@ -474,6 +476,26 @@ func restoreEcShards(env *Env, collection string, vid needle.VolumeId, taken tak
 	return errs
 }
 
+// repeatLeftoverEcDeletes repeats the deletes taken by the shards of an earlier
+// encode, which was killed or could not repeat them, before these shards are
+// removed. It fails while a copy of the volume does not take them.
+func repeatLeftoverEcDeletes(env *Env, writer io.Writer, topologyInfo *master_pb.TopologyInfo, volumeIds []needle.VolumeId, volumeIdToCollection map[needle.VolumeId]string, locations map[needle.VolumeId][]wdclient.Location, maxParallelization int) error {
+	for _, vid := range volumeIds {
+		if holders, _ := collectEcNodeShardsInfo(topologyInfo, vid); len(holders) == 0 {
+			continue
+		}
+		deleted := takeEcDeletes(env, writer, topologyInfo, volumeIdToCollection[vid], vid, maxParallelization)
+		if deleted.count() == 0 {
+			continue
+		}
+		fmt.Fprintf(writer, "repeating %d deletes of an earlier encode in volume %d\n", deleted.count(), vid)
+		if missed := repeatEcDeletes(env, writer, vid, locations[vid], deleted, maxParallelization); len(missed) > 0 {
+			return errors.Join(append(missed, restoreEcShards(env, volumeIdToCollection[vid], vid, deleted, maxParallelization)...)...)
+		}
+	}
+	return nil
+}
+
 // savedMarks has the replicas with a read-only mark that outlasts a restart, as
 // volume.mark sets it, and whether they take deletes.
 type savedMarks map[string]bool
@@ -692,6 +714,10 @@ func doEcEncode(env *Env, writer io.Writer, volumeIdToCollection map[needle.Volu
 	locations, err := volumeLocations(env, volumeIds)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get volume locations for EC encoding: %w", err)
+	}
+
+	if err := repeatLeftoverEcDeletes(env, writer, topologyInfo, volumeIds, volumeIdToCollection, locations, maxParallelization); err != nil {
+		return nil, fmt.Errorf("repeat the deletes taken by the ec shards of an earlier encode: %w", err)
 	}
 
 	// Clear EC shards left by a previous failed/partial encode so a retry

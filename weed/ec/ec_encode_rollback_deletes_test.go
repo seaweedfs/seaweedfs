@@ -229,6 +229,22 @@ func TestFailedEcEncodeKeepsTheDeletesItCannotRepeat(t *testing.T) {
 	if server.purged || !server.mounted {
 		t.Fatalf("the shards with the deletes: removed %v, mounted %v", server.purged, server.mounted)
 	}
+
+	// The next ec.encode repeats the deletes before it removes the shards. This
+	// one fails later, as the server does not tell the size of the volume.
+	node := topology.DataCenterInfos[0].RackInfos[0].DataNodeInfos[0]
+	node.DiskInfos[""].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 5}}
+	locations := []wdclient.Location{{Url: node.Id, GrpcPort: int(node.GrpcPort)}}
+	env.GetVolumeLocations = func(uint32) ([]wdclient.Location, bool) { return locations, true }
+	env.IsLocked = func() bool { return true }
+	if _, err := doEcEncode(env, &out, map[needle.VolumeId]string{5: ""}, []needle.VolumeId{5}, 1, topology, &originalSizes{}); err == nil || !strings.Contains(err.Error(), "read the size of volume 5") {
+		t.Fatalf("the next encode: %v", err)
+	}
+	slices.Sort(server.deleted)
+	want := []string{needle.NewFileId(5, 2, 0).String(), needle.NewFileId(5, 3, 0).String()}
+	if got := slices.Compact(server.deleted); !slices.Equal(got, want) || !server.purged {
+		t.Errorf("deleted in the original: %v, want %v; shards removed %v", got, want, server.purged)
+	}
 }
 
 // The server of the original can also be there and not take the deletes.
@@ -254,6 +270,11 @@ func TestFailedEcEncodeKeepsTheDeletesThatTheOriginalRefuses(t *testing.T) {
 		if server.purged || !server.mounted || server.writable || server.marked {
 			t.Errorf("maintenance %v: shards removed %v, mounted %v, original writable %v, marked %v: %s",
 				maintenance, server.purged, server.mounted, server.writable, server.marked, out.String())
+		}
+
+		server.failUnmounts = 1
+		if err := repeatLeftoverEcDeletes(env, &out, topology, []needle.VolumeId{5}, collections, locations, 1); err == nil || !server.mounted {
+			t.Errorf("maintenance %v: the next encode went on, err %v, mounted %v", maintenance, err, server.mounted)
 		}
 
 		server.maintenance, server.failUnmounts = false, 0
