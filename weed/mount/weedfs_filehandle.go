@@ -193,8 +193,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 
 // dlmAsk is an open that waits at the filer for the lock of its handle.
 type dlmAsk struct {
-	ctx  context.Context
-	stop context.CancelFunc // ends ctx: the handle has got a lock
+	stop context.CancelFunc // ends the wait: the handle has got a lock
 	done chan struct{}      // closed when the open waits no more
 	err  error              // set before done: no lock server gave or refused the lock
 }
@@ -206,18 +205,16 @@ type dlmAsk struct {
 func (wfs *WFS) lockForWriting(ctx context.Context, fh *FileHandle, path util.FullPath) error {
 	for {
 		askCtx, stop := context.WithCancel(ctx)
-		ask := &dlmAsk{ctx: askCtx, stop: stop, done: make(chan struct{})}
-		fhActiveLock := wfs.fhLockTable.AcquireLock("lockForWriting", fh.fh, util.ExclusiveLock)
-		other, held := fh.dlmAsk.Load(), fh.dlmLock.Load() != nil
-		if other == nil && !held {
-			fh.dlmAsk.Store(ask)
-		}
-		wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
-		if other == nil && !held {
-			locked, err := wfs.askForWriting(ctx, ask, fh, path)
-			fhActiveLock = wfs.fhLockTable.AcquireLock("lockForWriting", fh.fh, util.ExclusiveLock)
+		ask := &dlmAsk{stop: stop, done: make(chan struct{})}
+		if fh.dlmAsk.CompareAndSwap(nil, ask) {
+			var err error
+			// Looked at after dlmAsk is set: giveLock does the reverse, so one of
+			// the two sees the other.
+			locked := fh.dlmLock.Load() != nil
+			if !locked {
+				locked, err = wfs.askForWriting(ctx, askCtx, fh, path)
+			}
 			fh.dlmAsk.Store(nil)
-			wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 			stopped := askCtx.Err() != nil && ctx.Err() == nil
 			if askCtx.Err() == nil {
 				ask.err = err
@@ -230,8 +227,9 @@ func (wfs *WFS) lockForWriting(ctx context.Context, fh *FileHandle, path util.Fu
 			continue // the handle has got a lock, and may have lost it again
 		}
 		stop()
+		other := fh.dlmAsk.Load()
 		if other == nil {
-			return nil
+			continue
 		}
 		select {
 		case <-other.done:
@@ -245,14 +243,14 @@ func (wfs *WFS) lockForWriting(ctx context.Context, fh *FileHandle, path util.Fu
 }
 
 // askForWriting takes the lock on path for fh from the filer. It reports whether
-// fh has got one, this or another.
-func (wfs *WFS) askForWriting(ctx context.Context, ask *dlmAsk, fh *FileHandle, path util.FullPath) (locked bool, err error) {
+// fh has got one, this or another. askCtx ends the wait for the lock only.
+func (wfs *WFS) askForWriting(ctx, askCtx context.Context, fh *FileHandle, path util.FullPath) (locked bool, err error) {
 	owner := fmt.Sprintf("mount-%d", wfs.signature)
-	lock, err := wfs.lockClient.NewBlockingLongLivedLockContext(ask.ctx, string(path), owner, lock_manager.LiveLockTTL, 0)
+	lock, err := wfs.lockClient.NewBlockingLongLivedLockContext(askCtx, string(path), owner, lock_manager.LiveLockTTL, 0)
 	if err != nil {
 		return false, err
 	}
-	if !wfs.giveLock(fh, lock) {
+	if !fh.giveLock(lock) {
 		lock.Stop()
 		return true, nil
 	}
@@ -265,34 +263,18 @@ func (wfs *WFS) askForWriting(ctx context.Context, ask *dlmAsk, fh *FileHandle, 
 	return true, nil
 }
 
-// giveLock makes lock the distributed lock of fh, unless it holds one. It does not
-// wait for the handle before that is settled: a rename that takes the handle's lock
-// along to the new path has the handle, and can be asking for the one given here.
-func (wfs *WFS) giveLock(fh *FileHandle, lock *cluster.LiveLock) bool {
+// giveLock makes lock the distributed lock of fh, unless it holds one, and ends the
+// wait at the filer of an open of fh, which would wait for this handle. It does not
+// wait for the handle's lock: a rename that takes the distributed lock along to the
+// new path has that, and can be asking for the one given here.
+func (fh *FileHandle) giveLock(lock *cluster.LiveLock) bool {
 	if !fh.dlmLock.CompareAndSwap(nil, lock) {
 		return false
 	}
-	fhActiveLock := wfs.fhLockTable.AcquireLock("giveLock", fh.fh, util.ExclusiveLock)
-	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
-	fh.stopAskingLocked()
-	return true
-}
-
-// giveLockLocked is giveLock for a caller that holds the handle's lock.
-func (fh *FileHandle) giveLockLocked(lock *cluster.LiveLock) bool {
-	if !fh.dlmLock.CompareAndSwap(nil, lock) {
-		return false
-	}
-	fh.stopAskingLocked()
-	return true
-}
-
-// stopAskingLocked ends the wait at the filer of an open whose handle has got a
-// lock: it would wait for this handle.
-func (fh *FileHandle) stopAskingLocked() {
 	if ask := fh.dlmAsk.Load(); ask != nil {
 		ask.stop()
 	}
+	return true
 }
 
 // admitsOpen checks an open by the file fh has, or by entry without a handle.

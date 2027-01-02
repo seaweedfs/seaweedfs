@@ -208,11 +208,11 @@ type FileHandle struct {
 	// dlmLock holds the distributed lock for cross-mount write coordination.
 	// Non-nil only when -dlm is enabled and the file was opened for writing.
 	// Acquired in AcquireHandle, released in ReleaseHandle.
-	// Changed under the handle's lock.
+	// An empty one is filled by giveLock.
 	dlmLock atomic.Pointer[cluster.LiveLock]
 
 	// dlmAsk is the open that waits for dlmLock at the filer, or reads the entry
-	// after it, if any. Changed under the handle's lock.
+	// after it, if any.
 	dlmAsk atomic.Pointer[dlmAsk]
 
 	// remoteInstallMu keeps a remote install from splitting an upload's

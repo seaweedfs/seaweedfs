@@ -155,7 +155,7 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	// Create bypasses AcquireHandle, so attach the lock acquired above.
 	// A surviving handle may already hold one; ours is redundant then.
 	if dlmLock != nil {
-		if wfs.giveLock(fileHandle, dlmLock) {
+		if fileHandle.giveLock(dlmLock) {
 			glog.V(1).Infof("DLM lock acquired for new file %s", entryFullPath)
 		} else {
 			dlmLock.Stop()

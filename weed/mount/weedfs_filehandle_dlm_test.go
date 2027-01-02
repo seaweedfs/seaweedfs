@@ -338,3 +338,36 @@ func TestDlmWriteOpenWaitsForTheEntryAfterTheLock(t *testing.T) {
 		t.Fatal("the second open went on with the entry from before the lock")
 	}
 }
+
+// An interrupted open ends while a read has the handle.
+func TestDlmInterruptedWriteOpenDoesNotWaitForARead(t *testing.T) {
+	wfs, filer := newWholeFileLocks(t, "file")
+	inode := wfs.inodeToPath.Lookup("/file", 1, false, false, 90, false)
+	fh, readFh, code := wfs.AcquireHandle(context.Background(), inode, syscall.O_RDONLY, 0, 0)
+	if code != fuse.OK {
+		t.Fatalf("open to read: %v", code)
+	}
+	defer wfs.ReleaseHandle(readFh)
+	filer.mu.Lock()
+	filer.held["/file"] = "another mount"
+	filer.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ended := make(chan fuse.Status, 1)
+	go func() {
+		_, _, code := wfs.AcquireHandle(ctx, inode, syscall.O_RDWR, 0, 0)
+		ended <- code
+	}()
+	<-filer.refused
+	reading := wfs.fhLockTable.AcquireLock("read", fh.fh, util.SharedLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, reading)
+	cancel()
+	select {
+	case code := <-ended:
+		if code != fuse.EINTR {
+			t.Fatalf("open = %v, want EINTR", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the interrupted open waits for the read")
+	}
+}

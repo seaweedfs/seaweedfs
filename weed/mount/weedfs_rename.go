@@ -910,7 +910,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 				if newPathLockFh != nil {
 					if cur, ok := wfs.fhMap.FindFileHandle(newPathLockFh.inode); ok && cur == newPathLockFh {
 						lk := wfs.fhLockTable.AcquireLock("renameDLM", cur.fh, util.ExclusiveLock)
-						if cur.giveLockLocked(newPathLock) {
+						if cur.giveLock(newPathLock) {
 							newPathLock = nil
 						}
 						wfs.fhLockTable.ReleaseLock(cur.fh, lk)
