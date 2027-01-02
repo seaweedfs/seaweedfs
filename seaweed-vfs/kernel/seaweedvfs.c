@@ -2402,6 +2402,22 @@ static int seaweedvfs_getattr(SWVFS_IDMAP idmap, const struct path *path,
 	return 0;
 }
 
+/* Who owns what `r` makes in `dir`. A directory with the set-group-ID bit passes on
+ * its group, and the bit to a directory. The VFS has already taken the bit from a
+ * program of a caller outside that group. */
+static void swvfs_set_owner(struct swvfs_request *r, const struct inode *dir)
+{
+	kgid_t gid = current_fsgid();
+
+	if (dir->i_mode & S_ISGID) {
+		gid = dir->i_gid;
+		if (S_ISDIR(r->req.mode))
+			r->req.mode |= S_ISGID;
+	}
+	r->req.uid = from_kuid(&init_user_ns, current_fsuid());
+	r->req.gid = from_kgid(&init_user_ns, gid);
+}
+
 static int swvfs_make(struct inode *dir, struct dentry *dentry, umode_t mode,
 		      u32 op)
 {
@@ -2416,8 +2432,7 @@ static int swvfs_make(struct inode *dir, struct dentry *dentry, umode_t mode,
 	if (IS_ERR(r))
 		return PTR_ERR(r);
 	r->req.mode = mode;
-	r->req.uid = from_kuid(&init_user_ns, current_fsuid());
-	r->req.gid = from_kgid(&init_user_ns, current_fsgid());
+	swvfs_set_owner(r, dir);
 	/* Both callers are exclusive by contract: mkdir(2) must fail on an existing
 	 * name, and ->create is reached only through vfs_create(), which passes excl
 	 * unconditionally (open(O_CREAT) goes through ->atomic_open). Without this
@@ -2508,8 +2523,7 @@ static int seaweedvfs_atomic_open(struct inode *dir, struct dentry *dentry,
 	if (IS_ERR(r))
 		return PTR_ERR(r);
 	r->req.mode = mode;
-	r->req.uid = from_kuid(&init_user_ns, current_fsuid());
-	r->req.gid = from_kgid(&init_user_ns, current_fsgid());
+	swvfs_set_owner(r, dir);
 	r->req.valid = SWVFS_CREATE_EXCL; /* fail with EEXIST if it already exists */
 	/* Parent generation sampled before the RPC (see swvfs_stamp_dentry). */
 	gen = atomic_read(&SWVFS_I(dir)->cache_gen);
@@ -2581,8 +2595,7 @@ static int seaweedvfs_mknod(SWVFS_IDMAP idmap, struct inode *dir,
 		return PTR_ERR(r);
 	r->req.mode = mode;
 	r->req.size = new_encode_dev(rdev);
-	r->req.uid = from_kuid(&init_user_ns, current_fsuid());
-	r->req.gid = from_kgid(&init_user_ns, current_fsgid());
+	swvfs_set_owner(r, dir);
 
 	/* Parent generation sampled before the RPC (see swvfs_stamp_dentry). */
 	gen = atomic_read(&SWVFS_I(dir)->cache_gen);
@@ -2855,8 +2868,7 @@ static int seaweedvfs_symlink(SWVFS_IDMAP idmap, struct inode *dir,
 	kfree(buf);
 	if (!r)
 		return -ENOMEM;
-	r->req.uid = from_kuid(&init_user_ns, current_fsuid());
-	r->req.gid = from_kgid(&init_user_ns, current_fsgid());
+	swvfs_set_owner(r, dir);
 
 	/* Parent generation sampled before the RPC (see swvfs_stamp_dentry). */
 	gen = atomic_read(&SWVFS_I(dir)->cache_gen);
