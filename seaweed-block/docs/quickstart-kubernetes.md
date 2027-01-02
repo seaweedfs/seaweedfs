@@ -385,10 +385,13 @@ http://127.0.0.1:9334/
 The dashboard is read-only. It has no promote, repair, rebuild, delete,
 failback, backup, restore, or cleanup controls.
 
-To generate live evidence from blockmaster:
+To generate live evidence from blockmaster, forward its port to this machine.
+`kube-system` is the namespace of the stack; put yours there if it is another.
+`29333` is any free port of this machine, and the commands below use it. Do not
+take 9333: on the node where blockmaster runs, that port is taken.
 
 ```bash
-kubectl -n kube-system port-forward deploy/sw-blockmaster 9333:9333
+kubectl -n kube-system port-forward --address 127.0.0.1 deploy/sw-blockmaster 29333:9333
 ```
 
 In another terminal:
@@ -397,9 +400,9 @@ In another terminal:
 MASTER_TLS=(--master-tls-cert "$HOME/.sw-block-alpha-tls/operator-status.crt"
             --master-tls-key "$HOME/.sw-block-alpha-tls/operator-status.key"
             --master-ca "$HOME/.sw-block-alpha-tls/ca.crt")
-sw-block ops cluster --master-api 127.0.0.1:9333 "${MASTER_TLS[@]}"
-sw-block ops report --master-api 127.0.0.1:9333 "${MASTER_TLS[@]}" --out /tmp/sw-block-report
-sw-block ops dashboard --master-api 127.0.0.1:9333 "${MASTER_TLS[@]}" --listen 127.0.0.1:9334
+sw-block ops cluster --master-api 127.0.0.1:29333 "${MASTER_TLS[@]}"
+sw-block ops report --master-api 127.0.0.1:29333 "${MASTER_TLS[@]}" --out /tmp/sw-block-report
+sw-block ops dashboard --master-api 127.0.0.1:29333 "${MASTER_TLS[@]}" --listen 127.0.0.1:9334
 ```
 
 These read-only commands use the viewer certificate issued for `operator-status`
