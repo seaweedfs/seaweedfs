@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"sync"
@@ -514,7 +515,9 @@ func TestForwardedLinkWaitsForTheLatestContent(t *testing.T) {
 	ma.TrackPeerForTesting(c.addrA)
 	r := &linkedRound{h: &linkingFilers{twoFilers: c, t: t}, dir: "/links"}
 	committed := time.Now().Add(time.Minute).UnixNano()
-	ma.ReportPeerWatermarksForTesting(c.addrA, committed-1, 0)
+	// A change stamped after this write was logged before it.
+	ma.ReportPeerWatermarksForTesting(c.addrA, committed+1, 0)
+	ma.ReportPeerReplayedForTesting(c.addrA, committed-1)
 
 	for _, known := range []string{"", "old"} {
 		t.Run("owner has "+known, func(t *testing.T) {
@@ -560,7 +563,7 @@ func TestForwardedLinkWaitsForTheLatestContent(t *testing.T) {
 }
 
 // Without the change that the sender has, the owner goes by what it has only once
-// the other filers have brought everything up to then.
+// everything that the other filers changed up to then is replayed.
 func TestLinkOfAChangeThatDoesNotArrive(t *testing.T) {
 	c := newTwoFilers(t, func(fs *FilerServer) { fs.filer.Store = filer.NewFilerStoreWrapper(newMapStore(t)) })
 	ring := []pb.ServerAddress{c.addrA, c.addrB}
@@ -582,12 +585,17 @@ func TestLinkOfAChangeThatDoesNotArrive(t *testing.T) {
 		t.Errorf("no other filer is known: %v, want Unavailable", code)
 	}
 	ma.TrackPeerForTesting(c.addrA)
-	ma.ReportPeerWatermarksForTesting(c.addrA, committed-1, 0)
+	ma.ReportPeerWatermarksForTesting(c.addrA, committed+1, 0)
+	ma.ReportPeerReplayedForTesting(c.addrA, committed-1)
 	if code := wait(); code != codes.Unavailable {
-		t.Errorf("a change is missing: %v, want Unavailable", code)
+		t.Errorf("only a later change has arrived: %v, want Unavailable", code)
 	}
-	ma.ReportPeerWatermarksForTesting(c.addrA, committed, 0)
+	ma.ReportPeerReplayedForTesting(c.addrA, committed)
 	if code := wait(); code != codes.OK {
 		t.Errorf("the file is gone: %v, want OK", code)
+	}
+	ma.ReportPeerReplayedForTesting(c.addrA, math.MaxInt64)
+	if code := wait(); code != codes.OK {
+		t.Errorf("all filers are on one store: %v, want OK", code)
 	}
 }
