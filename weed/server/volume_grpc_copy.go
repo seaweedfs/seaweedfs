@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1338,6 +1340,9 @@ func (vs *VolumeServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream v
 		if err := vs.requireOneLocalEncodeRun(req.Collection, req.VolumeId); err != nil {
 			return err
 		}
+		if req.Ext == ".ecj" {
+			return vs.copyEcJournals(req, stream)
+		}
 		baseFileName := erasure_coding.EcShardBaseFileName(req.Collection, int(req.VolumeId)) + req.Ext
 		for _, location := range vs.store.Locations {
 			tName := util.Join(location.Directory, baseFileName)
@@ -1429,6 +1434,65 @@ func (vs *VolumeServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream v
 	}
 
 	return nil
+}
+
+// copyEcJournals sends the ids in the delete journals of all disks, each once.
+// A journal has only the deletes that its own disk took or received with a shard.
+func (vs *VolumeServer) copyEcJournals(req *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
+	baseFileName := erasure_coding.EcShardBaseFileName(req.Collection, int(req.VolumeId)) + req.Ext
+	deleted := make(map[types.NeedleId]struct{})
+	visited := make(map[string]struct{})
+	var modTsNs int64
+	journalFound := false
+	for _, location := range vs.store.Locations {
+		if location.IsUnavailable() {
+			glog.Warningf("copy the delete journals of ec volume %d without the one on %s, which is unavailable", req.VolumeId, location.Directory)
+			continue
+		}
+		for _, dir := range []string{location.Directory, location.IdxDirectory} {
+			fileName := util.Join(dir, baseFileName)
+			if _, found := visited[fileName]; found {
+				continue
+			}
+			visited[fileName] = struct{}{}
+			fileInfo, err := os.Stat(fileName)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			journalFound = true
+			modTsNs = max(modTsNs, fileInfo.ModTime().UnixNano())
+			ids, _, err := erasure_coding.ReadEcjIds(fileName)
+			if err != nil {
+				return err
+			}
+			maps.Copy(deleted, ids)
+		}
+	}
+	if !journalFound {
+		if req.IgnoreSourceFileNotFound {
+			return nil
+		}
+		return fmt.Errorf("CopyFile not found ec volume id %d", req.VolumeId)
+	}
+
+	content := make([]byte, len(deleted)*types.NeedleIdSize)
+	for i, id := range slices.Sorted(maps.Keys(deleted)) {
+		types.NeedleIdToBytes(content[i*types.NeedleIdSize:], id)
+	}
+	content = content[:min(uint64(len(content)), req.StopOffset)]
+	for {
+		n := min(len(content), BufferSizeLimit)
+		if err := stream.Send(&volume_server_pb.CopyFileResponse{FileContent: content[:n], ModifiedTsNs: modTsNs}); err != nil {
+			return err
+		}
+		if content = content[n:]; len(content) == 0 {
+			return nil
+		}
+		modTsNs = 0 // only send once
+	}
 }
 
 // diskHoldsEcShardFile reports whether dir contains any <vid>.ecNN shard file,
