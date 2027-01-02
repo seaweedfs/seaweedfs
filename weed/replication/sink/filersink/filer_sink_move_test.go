@@ -770,6 +770,24 @@ func TestRotatedFileKeepsItsContent(t *testing.T) {
 		require.Nil(t, target.at("/dst/log"), "the old name stayed")
 		require.NotNil(t, target.at("/dst/old"))
 	})
+	t.Run("the next file has an older mtime", func(t *testing.T) {
+		// cp -p made it after the first one got an older mtime too and was renamed
+		dated, next := numbered(sourceFile("log.1", 50, 50, "ab"), 1), numbered(sourceFile("log", 40, 40, "x"), 2)
+		dated.Attributes.Crtime, next.Attributes.Crtime = 100, 200
+		target, fs := newMoveCluster(t, func(dir, name string) (*filer_pb.Entry, error) {
+			if name == "log" {
+				return next, nil
+			}
+			return liveAt(dated)(dir, name)
+		})
+		target.put("/dst", copyOf(first))
+		old := proto.Clone(dated).(*filer_pb.Entry)
+		old.Name = "log"
+		require.NoError(t, fs.MoveEntry("/dst/log", "/dst/log.1", old, dated, nil))
+		require.NoError(t, fs.CreateEntry("/dst/log", next, nil))
+		require.Equal(t, []string{moveChunk("x", 0).FileId}, target.sourcesAt("/dst/log"))
+		require.Equal(t, []string{moveChunk("a", 0).FileId, moveChunk("b", 1).FileId}, target.sourcesAt("/dst/log.1"))
+	})
 	t.Run("a symlink has the name of an empty file now", func(t *testing.T) {
 		empty := numbered(sourceFile("old", 50, 50, ""), 5)
 		target, fs := newMoveCluster(t, liveAt(empty))

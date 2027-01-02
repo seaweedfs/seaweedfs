@@ -1292,11 +1292,19 @@ func (fs *FilerSink) oldNameReused(key string, existing, moved *filer_pb.Entry) 
 	if !ok || !existing.IsDirectory && getEntryMtimeNs(existing) <= getEntryMtimeNs(moved) {
 		return false, nil
 	}
-	// The target keeps the creation time of a file that is written over, so the
-	// moved file can have another one there.
-	if attr, movedAttr := existing.GetAttributes(), moved.GetAttributes(); !existing.IsDirectory && attr.GetCrtime() != movedAttr.GetCrtime() &&
-		(!destinationMatchesReference(existing, moved) || attr.GetSymlinkTarget() != movedAttr.GetSymlinkTarget() || (attr.GetFileMode()^movedAttr.GetFileMode())&uint32(os.ModeType) != 0) {
-		return true, nil
+	if !existing.IsDirectory {
+		// The target keeps the creation time of a file that is written over, so the
+		// moved file can have another one there. Empty files all look the same.
+		attr, movedAttr := existing.GetAttributes(), moved.GetAttributes()
+		isSameAge := attr.GetCrtime() == movedAttr.GetCrtime()
+		holdsMoved := destinationMatchesReference(existing, moved) && attr.GetSymlinkTarget() == movedAttr.GetSymlinkTarget() &&
+			(attr.GetFileMode()^movedAttr.GetFileMode())&uint32(os.ModeType) == 0
+		if holdsMoved && (isSameAge || len(moved.GetChunks()) > 0) {
+			return false, nil
+		}
+		if !holdsMoved && !isSameAge {
+			return true, nil
+		}
 	}
 	live, err := fs.sourceEntry(sourcePath)
 	if isEntryNotFound(err) {
