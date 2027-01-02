@@ -3,6 +3,7 @@ package etcd
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"sort"
 	"testing"
@@ -110,8 +111,13 @@ func entryKey(p util.FullPath) string {
 
 func scanPaths(t *testing.T, m *fakeMVCC, dirPath util.FullPath) map[util.FullPath]int {
 	t.Helper()
+	return scanPathsWith(context.Background(), t, m, dirPath)
+}
+
+func scanPathsWith(ctx context.Context, t *testing.T, m *fakeMVCC, dirPath util.FullPath) map[util.FullPath]int {
+	t.Helper()
 	seen := map[util.FullPath]int{}
-	if err := scanEntries(context.Background(), m, testKeyPrefix, dirPath, func(_ context.Context, entry *filer.Entry) error {
+	if err := scanEntries(ctx, m, testKeyPrefix, dirPath, func(_ context.Context, entry *filer.Entry) error {
 		seen[entry.FullPath]++
 		return nil
 	}); err != nil {
@@ -187,6 +193,29 @@ func TestScanEntriesFromRoot(t *testing.T) {
 	seen := scanPaths(t, m, "/")
 	if len(seen) != 4 || seen["/a"] != 1 || seen["/a/x"] != 1 || seen["/top"] != 1 || seen["/_(xyz/name"] != 1 {
 		t.Fatalf("seen %v", seen)
+	}
+}
+
+// fsck counts the chunks of a file whose directory is gone, but a walk does not come to it.
+func TestScanEntriesListedOnly(t *testing.T) {
+	m := newFakeMVCC()
+	for _, d := range []util.FullPath{"/b", "/b/d", "/b/gone/sub"} {
+		m.putEntry(t, d, true)
+	}
+	for _, f := range []util.FullPath{"/b/d/f", "/b/gone/f", "/b/gone/sub/f", "/top"} {
+		m.putEntry(t, f, false)
+	}
+	for root, want := range map[util.FullPath]map[util.FullPath]int{
+		"/":       {"/b": 1, "/b/d": 1, "/b/d/f": 1, "/top": 1},
+		"/b":      {"/b": 1, "/b/d": 1, "/b/d/f": 1},
+		"/b/gone": {"/b/gone/f": 1, "/b/gone/sub": 1, "/b/gone/sub/f": 1},
+	} {
+		if seen := scanPathsWith(filer.WithListedOnly(context.Background()), t, m, root); !maps.Equal(seen, want) {
+			t.Errorf("scan %s gave %v, want %v", root, seen, want)
+		}
+	}
+	if seen := scanPaths(t, m, "/"); len(seen) != 7 {
+		t.Errorf("a scan that did not ask gave %v, want all 7", seen)
 	}
 }
 

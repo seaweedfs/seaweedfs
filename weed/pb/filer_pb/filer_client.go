@@ -94,7 +94,8 @@ const ListSnapshotTsNsTrailerKey = "sw-list-snapshot-ts-ns"
 // request metadata, TraverseModeSnapshot asks for the entries from one store
 // snapshot (any order, entry_ts_ns left 0) instead of a breadth-first walk.
 // TraverseModeSnapshotAsListed asks for what a walk of that snapshot would give:
-// each directory before what is in it, and no entry that has expired. As a
+// each directory before what is in it, and no entry that has expired or whose
+// directory is gone. As a
 // response header it says what the filer did, TraverseModeSnapshot for both or
 // TraverseModeBfs. An older filer sends none.
 const (

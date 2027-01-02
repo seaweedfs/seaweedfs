@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sort"
 	"testing"
@@ -137,6 +138,9 @@ type inOrderTestStore struct{ *renameTestStore }
 func (s inOrderTestStore) ScansInOrder() bool { return true }
 
 func (s inOrderTestStore) ScanEntries(ctx context.Context, dirPath util.FullPath, fn func(ctx context.Context, entry *filer.Entry) error) error {
+	if !filer.ListedOnly(ctx) {
+		return errors.New("not asked to leave out what has no directory")
+	}
 	var reversed []*filer.Entry
 	if err := s.renameTestStore.ScanEntries(ctx, dirPath, func(_ context.Context, entry *filer.Entry) error {
 		reversed = append(reversed, entry)

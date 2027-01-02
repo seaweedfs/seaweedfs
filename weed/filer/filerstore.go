@@ -130,6 +130,19 @@ type InOrderScanner interface {
 	ScansInOrder() bool
 }
 
+type listedOnlyKey struct{}
+
+// WithListedOnly has ScanEntries leave out an entry whose directory is not there, which a
+// walk from directory to directory does not come to.
+func WithListedOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, listedOnlyKey{}, true)
+}
+
+// ListedOnly is for a store that scans by key. One that walks the directories has no need to ask.
+func ListedOnly(ctx context.Context) bool {
+	return ctx.Value(listedOnlyKey{}) != nil
+}
+
 // ErrUnsupportedRecursiveListing is returned by RecursiveLister, before any
 // entry is listed, when the store cannot list below dirPath in path order.
 var ErrUnsupportedRecursiveListing = errors.New("recursive listing not supported by this filer store")

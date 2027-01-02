@@ -84,8 +84,9 @@ func (fs *FilerServer) TraverseBfsMetadata(req *filer_pb.TraverseBfsMetadataRequ
 
 	if requested, asListed := traverseSnapshotRequested(ctx); requested {
 		scanner, ok := fs.filer.Store.(filer.EntryScanner)
-		sendScanned := sendEntryUnstamped
+		scanCtx, sendScanned := ctx, sendEntryUnstamped
 		if asListed {
+			scanCtx = filer.WithListedOnly(ctx)
 			inOrder, known := scanner.(filer.InOrderScanner)
 			ok = ok && known && inOrder.ScansInOrder()
 			sendScanned = func(entry *filer.Entry) error {
@@ -96,7 +97,7 @@ func (fs *FilerServer) TraverseBfsMetadata(req *filer_pb.TraverseBfsMetadataRequ
 			}
 		}
 		if ok && dirEntry.IsDirectory() {
-			served, scanErr := traverseFromSnapshot(ctx, scanner, dirEntry, isExcluded, stream.SendHeader, sendScanned)
+			served, scanErr := traverseFromSnapshot(scanCtx, scanner, dirEntry, isExcluded, stream.SendHeader, sendScanned)
 			if scanErr != nil {
 				return scanErr
 			}
