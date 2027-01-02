@@ -35,16 +35,46 @@ pub fn write_ec_files(
     data_shards: usize,
     parity_shards: usize,
 ) -> io::Result<i64> {
+    let block_size = stage_ec_files(
+        dir,
+        idx_dir,
+        collection,
+        volume_id,
+        data_shards,
+        parity_shards,
+    )?;
+    publish_ecx(dir, collection, volume_id)?;
+    Ok(block_size)
+}
+
+/// Gives the .ecx that `stage_ec_files` left its name, which makes the shards
+/// mountable.
+pub(crate) fn publish_ecx(dir: &str, collection: &str, volume_id: VolumeId) -> io::Result<()> {
+    let ecx_path = format!("{}.ecx", volume_file_name(dir, collection, volume_id));
+    std::fs::rename(format!("{}.tmp", ecx_path), &ecx_path)?;
+    crate::storage::volume::fsync_dir(&ecx_path)
+}
+
+/// `write_ec_files` with the index still named .ecx.tmp, for a caller that
+/// has to write the .vif before `publish_ecx`.
+pub(crate) fn stage_ec_files(
+    dir: &str,
+    idx_dir: &str,
+    collection: &str,
+    volume_id: VolumeId,
+    data_shards: usize,
+    parity_shards: usize,
+) -> io::Result<i64> {
     let base = volume_file_name(dir, collection, volume_id);
     let dat_path = format!("{}.dat", base);
     let idx_base = volume_file_name(idx_dir, collection, volume_id);
     let idx_path = format!("{}.idx", idx_base);
 
     // The .ecx is staged now and renamed into place only after the shards
-    // are synced: the loader drops shards that have no .ecx while the .dat is
-    // still there, so a crash mid-encode never leaves a mountable set.
-    let ecx_path = format!("{}.ecx", base);
-    let staged_ecx_path = format!("{}.tmp", ecx_path);
+    // are synced and the .vif has their layout: the loader drops shards that
+    // have no .ecx while the .dat is still there, so a crash mid-encode never
+    // leaves a mountable set.
+    let staged_ecx_path = format!("{}.ecx.tmp", base);
     write_sorted_ecx_from_idx(&idx_path, &staged_ecx_path)?;
 
     // Encode .dat into shards
@@ -95,8 +125,6 @@ pub fn write_ec_files(
     if let Some(shard) = shards.first() {
         crate::storage::volume::fsync_dir(&shard.file_name())?;
     }
-    std::fs::rename(&staged_ecx_path, &ecx_path)?;
-    crate::storage::volume::fsync_dir(&ecx_path)?;
 
     // Write the generation-0 bitrot sidecar (`<base>.ecsum`). Finalizing each
     // builder yields covered_size (== total bytes written to that shard) and

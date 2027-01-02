@@ -3848,7 +3848,7 @@ impl VolumeServer for VolumeGrpcService {
         self.state.volume_state_notify.notify_one();
         swept?;
 
-        // On any failure before the .vif is committed, remove the freshly
+        // On any failure before the .ecx is published, remove the freshly
         // written .ecNN, .ecx and generation-0 .ecsum (matching Go's deferred
         // cleanup) so a retry never starts from this run's leftovers.
         let cleanup_encode = || {
@@ -3863,7 +3863,7 @@ impl VolumeServer for VolumeGrpcService {
             );
         };
 
-        let block_size = match crate::storage::erasure_coding::ec_encoder::write_ec_files(
+        let block_size = match crate::storage::erasure_coding::ec_encoder::stage_ec_files(
             &dir,
             &idx_dir,
             collection,
@@ -3903,6 +3903,13 @@ impl VolumeServer for VolumeGrpcService {
                 cleanup_encode();
                 return Err(Status::internal(format!("write vif: {}", e)));
             }
+        }
+
+        if let Err(e) =
+            crate::storage::erasure_coding::ec_encoder::publish_ecx(&dir, collection, vid)
+        {
+            cleanup_encode();
+            return Err(Status::internal(format!("publish ecx: {}", e)));
         }
 
         Ok(Response::new(
@@ -18261,6 +18268,50 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(vif_path).unwrap()).unwrap();
         assert!(vif.expire_at_sec >= before + ttl.to_seconds());
         assert!(vif.expire_at_sec <= before + ttl.to_seconds() + 5);
+    }
+
+    /// The .ecx makes the shards mountable, and the .vif says how to read them.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_volume_ec_shards_generate_publishes_ecx_after_vif() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let dir = std::ffi::CString::new(tmp.path().to_str().unwrap()).unwrap();
+        // SAFETY: inotify_init1 returns a new descriptor that only `events` owns.
+        let mut events = unsafe {
+            let fd = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            std::fs::File::from_raw_fd(fd)
+        };
+        // SAFETY: both arguments outlive the call.
+        let watch = unsafe {
+            libc::inotify_add_watch(
+                std::os::fd::AsRawFd::as_raw_fd(&events),
+                dir.as_ptr(),
+                libc::IN_MOVED_TO,
+            )
+        };
+        assert!(watch >= 0, "{}", std::io::Error::last_os_error());
+
+        service
+            .volume_ec_shards_generate(Request::new(
+                volume_server_pb::VolumeEcShardsGenerateRequest {
+                    volume_id: 1,
+                    collection: String::new(),
+                },
+            ))
+            .await
+            .unwrap();
+
+        let mut renames = [0u8; 4096];
+        let n = events.read(&mut renames).unwrap();
+        let at = |name: &[u8]| renames[..n].windows(name.len()).position(|w| w == name);
+        let vif = at(b"1.vif\0").expect("the .vif was written");
+        let ecx = at(b"1.ecx\0").expect("the .ecx was published");
+        assert!(vif < ecx, "the .ecx got its name before the .vif was written");
+        assert!(!tmp.path().join("1.ecx.tmp").exists());
     }
 
     /// The worker EC encode reads ExpireAtSec out of ReadVolumeFileStatus, so
