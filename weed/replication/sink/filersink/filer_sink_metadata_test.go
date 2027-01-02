@@ -1159,6 +1159,7 @@ func TestUpdateEntryReachesFolderTheTargetMadeAsParent(t *testing.T) {
 		"changed on the target": {folder(300, 200, 0o755), 0},
 		"chmod on the target":   {chmodded, 0},
 		"chmod right after":     {sameSecond, 0},
+		"made with mode 750":    {folder(200, 200, 0o750), 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dst, dstAddr := startRecordingFiler(t, tc.existing)
