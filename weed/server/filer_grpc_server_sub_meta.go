@@ -1041,6 +1041,9 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 			lastDiskReadTsNs = currentReadTsNs
 			lastDiskRefsStopTsNs = currentRefsStopTsNs
 			lastDiskPassAt = time.Now()
+			// A read with an end would end in the ring without the entry that
+			// the last pass held on, unless the peers have delivered it.
+			ringMissesHeld := req.UntilNs != 0 && diskHeldAtTsNs > fs.filer.MetaAggregator.PeerLowWatermarkTsNs()
 			diskHeldAtTsNs = 0
 			diskPassProvenTsNs = diskPassFlushLowTsNs
 
@@ -1055,7 +1058,7 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 				} else {
 					processedTsNs, isDone, readPersistedLogErr = 0, false, nil
 				}
-			} else if cursorTsNs := lastReadTime.Time.UnixNano(); !errors.Is(readInMemoryLogErr, log_buffer.ResumeFromDiskError) &&
+			} else if cursorTsNs := lastReadTime.Time.UnixNano(); !ringMissesHeld && !errors.Is(readInMemoryLogErr, log_buffer.ResumeFromDiskError) &&
 				ringServesCursor(cursorTsNs, aggBuffer.GetEarliestTime(), aggBuffer.GetLastEvictedOriginalTsNs(), fs.filer.MetaAggregator.NewPeerStartTsNs()) {
 				// The ring holds everything after the cursor (every peer's log
 				// reaches it through this aggregator), so read it there, held at
@@ -1097,9 +1100,10 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 					ringServesCursor(readThroughTsNs, aggBuffer.GetEarliestTime(), aggBuffer.GetLastEvictedOriginalTsNs(), fs.filer.MetaAggregator.NewPeerStartTsNs())
 				if ringContinues && req.UntilNs != 0 {
 					// A read with an end stops at the end of the ring, which
-					// must have all that is on disk by then.
+					// must have all that is on disk by then. The held entry can be
+					// from after the start of the pass.
 					var ok bool
-					if ringContinues, ok = waitDelivered(min(req.UntilNs, diskPassStartTsNs)); !ok {
+					if ringContinues, ok = waitDelivered(max(min(req.UntilNs, diskPassStartTsNs), diskHeldAtTsNs)); !ok {
 						return nil
 					}
 				}
