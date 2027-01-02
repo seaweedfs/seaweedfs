@@ -67,7 +67,7 @@ func DoEcDecode(env *Env, topoInfo *master_pb.TopologyInfo, collection string, v
 			return fmt.Errorf("volume %d is already decoded on %s but did not verify, keeping its ec shards: %v", vid, holder, err)
 		}
 		fmt.Printf("volume %d is already decoded on %s; deleting the ec shards the interrupted run left behind\n", vid, holder)
-		return unmountAndDeleteEcShardsWithPrefix("deleteDecodedEcShards", env.GrpcDialOption, collection, nodeToEcShardsInfo, vid)
+		return deleteDecodedEcShards(env.GrpcDialOption, collection, nodeToEcShardsInfo, vid, holder)
 	}
 
 	var originalShardCounts map[pb.ServerAddress]int
@@ -141,11 +141,7 @@ func DoEcDecode(env *Env, topoInfo *master_pb.TopologyInfo, collection string, v
 	}
 
 	// delete the previous ec shards
-	err = unmountAndDeleteEcShardsWithPrefix("deleteDecodedEcShards", env.GrpcDialOption, collection, nodeToEcShardsInfo, vid)
-	// Not before: the mark rewrites the .vif that the shards on the target share.
-	if markErr := volume_move.NewMover(env.GrpcDialOption).MarkVolumeWritable(context.Background(), vid, targetNodeLocation, true, false); markErr != nil {
-		err = errors.Join(err, fmt.Errorf("mark the decoded volume on %s writable: %w", targetNodeLocation, markErr))
-	}
+	err = deleteDecodedEcShards(env.GrpcDialOption, collection, nodeToEcShardsInfo, vid, targetNodeLocation)
 	if err != nil {
 		return fmt.Errorf("delete ec shards for volume %d: %w", vid, err)
 	}
@@ -154,6 +150,16 @@ func DoEcDecode(env *Env, topoInfo *master_pb.TopologyInfo, collection string, v
 	}
 
 	return nil
+}
+
+// deleteDecodedEcShards deletes the shards and lets the decoded volume take
+// writes. Not before: the mark rewrites the .vif that shards on its server share.
+func deleteDecodedEcShards(grpcDialOption grpc.DialOption, collection string, nodeToShardsInfo map[pb.ServerAddress]*erasure_coding.ShardsInfo, vid needle.VolumeId, decoded pb.ServerAddress) error {
+	err := unmountAndDeleteEcShardsWithPrefix("deleteDecodedEcShards", grpcDialOption, collection, nodeToShardsInfo, vid)
+	if markErr := volume_move.NewMover(grpcDialOption).MarkVolumeWritable(context.Background(), vid, decoded, true, false); markErr != nil {
+		err = errors.Join(err, fmt.Errorf("mark the decoded volume on %s writable: %w", decoded, markErr))
+	}
+	return err
 }
 
 // finishDeletesOfDecodedVolume unmounts the shards, so that no delete can be

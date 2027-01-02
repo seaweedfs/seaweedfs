@@ -207,6 +207,21 @@ func TestEcDecodeKeepsTheShardsWhenOneIsNotUnmounted(t *testing.T) {
 	}
 }
 
+// A decode killed while it deleted the shards left its volume read-only.
+func TestEcDecodeRepeatedMakesTheVolumeWritable(t *testing.T) {
+	server := &decodingVolumeServer{readonly: true}
+	env, topology := startDecodingVolumeServer(t, server)
+	disk := topology.DataCenterInfos[0].RackInfos[0].DataNodeInfos[0].DiskInfos[""]
+	disk.EcShardInfos[0].EcIndexBits = 1<<14 - 2
+	disk.VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 5}}
+	if err := DoEcDecode(env, topology, "", 5, types.HardDriveType, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !server.purged || server.readonly {
+		t.Errorf("shards deleted %v, read-only %v, want true and false", server.purged, server.readonly)
+	}
+}
+
 // One server that cannot mount its shards again does not keep the others from it.
 func TestEcDecodeMountsTheShardsOfTheOtherServersAgain(t *testing.T) {
 	servers := []*decodingVolumeServer{{mounted: true, failJournal: true}, {mounted: true, failMounts: true}, {mounted: true}}
