@@ -41,6 +41,7 @@ type countingMaster struct {
 	partialPort atomic.Int64
 	// holder, when set, is where a full answer places every shard.
 	holder atomic.Pointer[master_pb.Location]
+	shard0 atomic.Pointer[[]*master_pb.Location] // holders of shard 0, if other ones
 }
 
 func partialLocation(port int64) *master_pb.Location {
@@ -83,6 +84,9 @@ func (m *countingMaster) LookupEcVolume(_ context.Context, req *master_pb.Lookup
 			Locations: []*master_pb.Location{holder},
 		})
 	}
+	if holders := m.shard0.Load(); holders != nil {
+		resp.ShardIdLocations[0].Locations = *holders
+	}
 	return resp, nil
 }
 
@@ -98,6 +102,16 @@ func startCountingMaster(t *testing.T) (*countingMaster, pb.ServerAddress) {
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
 	return master, pb.NewServerAddressWithGrpcPort("127.0.0.1:1", lis.Addr().(*net.TCPAddr).Port)
+}
+
+// giveMaster has store ask a master, which says that holder has every shard.
+func giveMaster(t *testing.T, store *Store, holder pb.ServerAddress) *countingMaster {
+	t.Helper()
+	master, masterAddr := startCountingMaster(t)
+	master.holder.Store(peerLocation(t, holder))
+	store.MasterFn = func() pb.ServerAddress { return masterAddr }
+	store.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	return master
 }
 
 // rewindShardLocationsRefresh ages the cache by d so a test can reach a TTL

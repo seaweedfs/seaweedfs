@@ -1324,19 +1324,25 @@ func (s *Store) relocateEcShards(ecVolume *erasure_coding.EcVolume, known map[er
 		return true
 	}
 	if startedAt := time.Now(); !ecVolume.ShardRelocateTime.After(failedAt) {
-		ecCtx := ecVolume.ECContext
-		if ecCtx == nil {
-			ecCtx = erasure_coding.NewDefaultECContext(ecVolume.Collection, ecVolume.VolumeId)
-		}
-		ecVolume.ShardLocationsLock.Lock()
-		ecVolume.ShardLocationsStale = false
-		ecVolume.ShardLocationsLock.Unlock()
-		if err := s.lookupEcShardLocations(ecVolume, ecCtx); err != nil {
+		if err := s.refreshEcShardLocations(ecVolume); err != nil {
 			glog.V(0).Infof("locate moved shards of ec volume %d: %v", ecVolume.VolumeId, err)
 		}
 		ecVolume.ShardRelocateTime = startedAt
 	}
 	return namesOtherEcHolders(ecVolume, known)
+}
+
+// refreshEcShardLocations asks the master where the shards are, however fresh
+// the cached map is.
+func (s *Store) refreshEcShardLocations(ecVolume *erasure_coding.EcVolume) error {
+	ecCtx := ecVolume.ECContext
+	if ecCtx == nil {
+		ecCtx = erasure_coding.NewDefaultECContext(ecVolume.Collection, ecVolume.VolumeId)
+	}
+	ecVolume.ShardLocationsLock.Lock()
+	ecVolume.ShardLocationsStale = false
+	ecVolume.ShardLocationsLock.Unlock()
+	return s.lookupEcShardLocations(ecVolume, ecCtx)
 }
 
 func namesOtherEcHolders(ecVolume *erasure_coding.EcVolume, known map[erasure_coding.ShardId][]pb.ServerAddress) bool {
