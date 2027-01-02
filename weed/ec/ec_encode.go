@@ -249,7 +249,11 @@ func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.Volum
 			}
 			ewg.Add(func() error {
 				if err := restoreVolumeReplica(env.GrpcDialOption, vid, l, marks); err != nil {
-					return fmt.Errorf("restore volume %d on %s: %w", vid, l.Url, err)
+					err = fmt.Errorf("restore volume %d on %s: %w", vid, l.Url, err)
+					if n := len(deleted[vid]); n > 0 {
+						err = fmt.Errorf("%w; %d files deleted during the encode are back there", err, n)
+					}
+					return err
 				}
 				return deleteJournaledNeedles(env.GrpcDialOption, l.ServerAddress(), vid, deleted[vid])
 			})

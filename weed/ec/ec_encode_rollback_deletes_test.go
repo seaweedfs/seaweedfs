@@ -95,3 +95,18 @@ func TestFailedEcEncodeKeepsTheDeletesOfAnUnlistedShardServer(t *testing.T) {
 		t.Errorf("deleted in the original: %v, want %v", got, want)
 	}
 }
+
+// The original can be on the server that is down.
+func TestFailedEcEncodeReportsTheDeletesItCannotRepeat(t *testing.T) {
+	server := &encodingVolumeServer{decodingVolumeServer: decodingVolumeServer{journal: []types.NeedleId{2}, mounted: true}}
+	env, topology := startDecodingVolumeServer(t, server)
+	env.FetchTopology = func(time.Duration) (*master_pb.TopologyInfo, uint64, error) { return topology, 1024, nil }
+	env.GetVolumeLocations = func(uint32) ([]wdclient.Location, bool) { return nil, false }
+	down := []wdclient.Location{{Url: "127.0.0.1:1", GrpcPort: 1}}
+
+	var out bytes.Buffer
+	rollbackFailedEcEncode(env, &out, []needle.VolumeId{5}, map[needle.VolumeId]string{5: ""}, map[needle.VolumeId][]wdclient.Location{5: down}, nil, 1)
+	if !strings.Contains(out.String(), "2 files deleted during the encode are back there") {
+		t.Errorf("nothing said of the deletes that were not repeated: %s", out.String())
+	}
+}
