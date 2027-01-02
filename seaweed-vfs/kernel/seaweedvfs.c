@@ -3626,7 +3626,8 @@ static const struct file_operations seaweedvfs_dir_ops = {
 	.read = generic_read_dir,
 	.iterate_shared = seaweedvfs_readdir,
 	.llseek = generic_file_llseek,
-	/* The filer has each change of a name before the call that made it returns. */
+	/* The filer has each change of a name before the call that made it returns.
+	 * Whether it is on disk there is up to the filer's store. */
 	.fsync = noop_fsync,
 };
 
