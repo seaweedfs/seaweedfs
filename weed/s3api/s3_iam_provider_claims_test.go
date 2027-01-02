@@ -81,7 +81,7 @@ func TestProviderClaimsDoNotSetGatewayContextKeys(t *testing.T) {
 		})
 	}
 	// The token has none of these claims, whatever fields the session has.
-	sessionFields := []string{"sid", "snam", "typ", "assumed", "idp", "ext_uid", "prov_iss", "puid", "assumed_at", "max_dur", "req_ctx", "exp", "iat", "nbf", "jti"}
+	sessionFields := []string{"sid", "snam", "typ", "assumed", "idp", "ext_uid", "prov_iss", "puid", "assumed_at", "max_dur", "key_exp", "req_ctx", "exp", "iat", "nbf", "jti"}
 	for _, field := range sessionFields {
 		statements = append(statements, policy.Statement{
 			Effect: "Allow", Action: []string{"s3:GetObject"}, Resource: []string{"arn:aws:s3:::field-" + field + "/*"},

@@ -3253,7 +3253,7 @@ pub(crate) async fn recover_missing_ec_indexes(
 /// per-holder deletion journal that differs across holders; the recovered node
 /// adopts the source peer's deletion view, like a balanced or rebuilt shard. The
 /// first peer with a non-empty `.ecx` wins.
-async fn fetch_ec_index_from_peers(
+pub(crate) async fn fetch_ec_index_from_peers(
     state: &Arc<VolumeServerState>,
     m: &EcVolumeMissingIndex,
     peers: &[String],
@@ -3276,8 +3276,6 @@ async fn fetch_ec_index_from_peers(
                 return true;
             }
             Err(e) => {
-                // Remove any partial .ecx so a later attempt is not blocked by a stub.
-                let _ = fs::remove_file(&ecx_path);
                 tracing::debug!(
                     volume_id = m.vid.0,
                     peer = %peer,
@@ -3320,23 +3318,25 @@ async fn fetch_ec_index_from_one_peer(
         ..Default::default()
     };
 
-    // .ecx is mandatory and written in place (create/truncate); a peer without it
-    // errors and the caller moves on.
+    // .ecx is mandatory; a peer without it errors and the caller moves on. It is
+    // put in place last: a server that stops before would mount the shards with a
+    // part of it, and not look for the index again.
     let stream = client
         .copy_file(copy_req(".ecx", false))
         .await
         .map_err(|e| io::Error::other(format!("copy .ecx: {}", e)))?
         .into_inner();
-    drain_copy_stream(stream, ecx_path).await?;
+    let staged_ecx = format!("{}.copying", ecx_path);
+    let mut incomplete = RemoveIncomplete::new(&staged_ecx);
+    drain_copy_stream(stream, &staged_ecx).await?;
 
-    let meta =
-        fs::metadata(ecx_path).map_err(|e| io::Error::other(format!("stat copied .ecx: {}", e)))?;
-    if meta.is_dir() || meta.len() == 0 {
-        let _ = fs::remove_file(ecx_path);
+    let size = fs::metadata(&staged_ecx)
+        .map_err(|e| io::Error::other(format!("stat copied .ecx: {}", e)))?
+        .len();
+    if size == 0 {
         return Err(io::Error::other(format!(
-            "peer {} served an unusable .ecx (size {})",
-            peer,
-            meta.len()
+            "peer {} served an empty .ecx",
+            peer
         )));
     }
 
@@ -3376,6 +3376,14 @@ async fn fetch_ec_index_from_one_peer(
             }
         }
         Err(e) => tracing::warn!(volume_id = m.vid.0, peer = %peer, "copy .vif: {}", e),
+    }
+
+    fs::rename(&staged_ecx, ecx_path)?;
+    incomplete.committed();
+    // The index is in place. Without the sync it can be gone after a power loss,
+    // and is fetched again then.
+    if let Err(e) = crate::server::grpc_server::sync_copied_dirs(&[vif_path, ecx_path]) {
+        tracing::warn!(volume_id = m.vid.0, "sync the fetched .ecx: {}", e);
     }
 
     Ok(())
@@ -3439,6 +3447,8 @@ async fn drain_copy_stream(
         file.write_all(&chunk.file_content)
             .map_err(|e| io::Error::other(format!("write {}: {}", dest_path, e)))?;
     }
+    file.sync_all()
+        .map_err(|e| io::Error::other(format!("sync {}: {}", dest_path, e)))?;
     Ok(())
 }
 

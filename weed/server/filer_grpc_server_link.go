@@ -26,6 +26,7 @@ const linkEntryAttempts = 30
 // then stores the new name, which is counted as it is stored. Ending between
 // the two leaves a file with one name and a count of one.
 func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryRequest) (*filer_pb.LinkEntryResponse, error) {
+	req.NewDirectory = cleanFolder(req.NewDirectory)
 	oldPath, newPath := util.NewFullPath(req.OldDirectory, req.OldName), util.NewFullPath(req.NewDirectory, req.NewName)
 	glog.V(4).InfofCtx(ctx, "LinkEntry %s -> %s", oldPath, newPath)
 
@@ -174,7 +175,7 @@ func (fs *FilerServer) fileToLink(ctx context.Context, path util.FullPath, inode
 	if stored.IsDirectory || inode != 0 && shownInode(path, stored) != inode {
 		return nil, status.Errorf(codes.FailedPrecondition, "another file has the name %s", path)
 	}
-	if worm, err := fs.wormEnforcedForEntry(ctx, string(path)); err != nil {
+	if worm, err := fs.wormEnforcedForEntry(ctx, string(path), keptWriteOnce); err != nil {
 		return nil, err
 	} else if worm {
 		return nil, status.Errorf(codes.PermissionDenied, "%s is write once", path)

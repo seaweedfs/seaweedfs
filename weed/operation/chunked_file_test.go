@@ -327,3 +327,25 @@ func TestChunkedFileReaderSeeksWithinAChunk(t *testing.T) {
 		t.Fatalf("copied %d bytes, %v; want the %d after the first 100", rest.Len(), err, len(data)-100)
 	}
 }
+
+func TestChunkedFileReaderReadsEachRangeFromItsStart(t *testing.T) {
+	const vid = "91212"
+	data := testChunkData(200)
+	replica := newChunkReplica(t, data, -1)
+	vc.Set(vid, []Location{{Url: replica.host()}}, time.Minute)
+	t.Cleanup(func() { InvalidateVolumeIdLocationCache(vid) })
+
+	chunks := []*ChunkInfo{{Fid: vid + ",01637037d6", Offset: 0, Size: int64(len(data))}}
+	reader := NewChunkedFileReader(chunks, pb.ServerAddress("127.0.0.1:1"), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	defer reader.Close()
+	for _, start := range []int64{100, 100, 50} {
+		got := make([]byte, 20)
+		reader.Seek(start, io.SeekStart)
+		if _, err := io.ReadFull(reader, got); err != nil {
+			t.Fatalf("read at %d: %v", start, err)
+		}
+		if want := data[start : start+20]; !bytes.Equal(got, want) {
+			t.Fatalf("read at %d = %v, want %v", start, got, want)
+		}
+	}
+}

@@ -558,6 +558,24 @@ func TestSignatureV2RejectsAppendedSubresource(t *testing.T) {
 	}
 }
 
+// "part" makes GetPart, which returns data, of a request for the list of parts.
+func TestSignatureV2CoversPart(t *testing.T) {
+	iam := setupTestIAMForV2Auth()
+	cred := &Credential{
+		AccessKey: "AKIAIOSFODNN7EXAMPLE",
+		SecretKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+	}
+	const query = "part&partNumber=1&uploadId=u"
+	if _, errCode := iam.doesPresignV2SignatureMatch(presignV2ForTest(t, cred, http.MethodGet, "/bucket/key", query)); errCode != s3err.ErrNone {
+		t.Fatalf("presigned GetPart: %v", errCode)
+	}
+	req := presignV2ForTest(t, cred, http.MethodGet, "/bucket/key", strings.TrimPrefix(query, "part&"))
+	req.URL.RawQuery += "&part"
+	if _, errCode := iam.doesPresignV2SignatureMatch(req); errCode != s3err.ErrSignatureDoesNotMatch {
+		t.Fatalf("presigned ListParts with unsigned part: got %v, want %v", errCode, s3err.ErrSignatureDoesNotMatch)
+	}
+}
+
 // A PUT is unpacked into the archive's members only when its signer asked for it.
 func TestSignatureV2CoversTheRequestToExtract(t *testing.T) {
 	iam := setupTestIAMForV2Auth()

@@ -11,6 +11,7 @@ import (
 	v4 "github.com/aws/aws-sdk-go/aws/signer/v4"
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
@@ -134,6 +135,57 @@ func TestTableOverExistingFilesNeedsReadPermission(t *testing.T) {
 						require.NotContains(t, entry.GetExtended(), s3tables.ExtendedKeyMetadata)
 					}
 				}
+			})
+		}
+	}
+}
+
+// A Deny of the bucket policy on an object tag holds for the metadata file that
+// a table is registered with.
+func TestRegisterDecidesOnTheTagsOfTheMetadataFile(t *testing.T) {
+	const metadataLocation = "s3://" + rowsTestBucket + "/ns/files/metadata/v1.metadata.json"
+	for denied, want := range map[string]int{"secret": http.StatusForbidden, "other": http.StatusOK} {
+		for operation, body := range map[string]string{
+			"Iceberg register": `{"name":"mine","metadata-location":"` + metadataLocation + `"}`,
+			"RegisterTable": `{"tableBucketARN":"arn:aws:s3tables:us-east-1:000000000000:bucket/` + rowsTestBucket +
+				`","namespace":["ns"],"name":"mine","metadataLocation":"` + metadataLocation + `"}`,
+		} {
+			t.Run(denied+"/"+operation, func(t *testing.T) {
+				s3a, tables, icebergCatalog, _, fs := startRegisterGateway(t)
+				_, err := fs.Client.UpdateEntry(t.Context(), &filer_pb.UpdateEntryRequest{Directory: "/buckets/" + rowsTestBucket + "/ns/files/metadata", Entry: &filer_pb.Entry{
+					Name: "v1.metadata.json", Content: []byte(registerTestMetadata), Extended: map[string][]byte{S3TAG_PREFIX + "class": []byte("secret")},
+					Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(registerTestMetadata)), Mtime: time.Now().Unix()},
+				}})
+				require.NoError(t, err)
+				s3a.policyEngine = NewBucketPolicyEngine()
+				s3a.iam.policyEngine = s3a.policyEngine
+				s3a.iam.objectEntryForPolicy = s3a.objectEntryForPolicy
+				s3a.iam.primeBucketForIAM = func(bucket string) s3err.ErrorCode {
+					_, code := s3a.getBucketConfig(bucket)
+					return code
+				}
+				bucket := proto.Clone(fs.Get("/buckets", rowsTestBucket)).(*filer_pb.Entry)
+				bucket.Extended[BUCKET_POLICY_METADATA_KEY] = []byte(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::` + rowsTestBucket +
+					`/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/class":"` + denied + `"}}}]}`)
+				_, err = fs.Client.UpdateEntry(t.Context(), &filer_pb.UpdateEntryRequest{Directory: "/buckets", Entry: bucket})
+				require.NoError(t, err)
+				require.NoError(t, s3a.iam.PutPolicy("limits", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3tables:CreateTable","s3:GetObject"],"Resource":"*"}]}`))
+				require.NoError(t, s3a.iam.UpsertIdentity(&iam_pb.Identity{
+					Name: "caller", Credentials: []*iam_pb.Credential{{AccessKey: "caller", SecretKey: "caller-secret"}}, PolicyNames: []string{"limits"},
+				}))
+
+				router, target := icebergCatalog, "/v1/"+rowsTestBucket+"/namespaces/ns/register"
+				if operation == "RegisterTable" {
+					router, target = tables, "/"
+				}
+				r := httptest.NewRequest(http.MethodPost, "http://localhost:8333"+target, strings.NewReader(body))
+				if router == tables {
+					r.Header.Set("X-Amz-Target", "S3Tables.RegisterTable")
+				}
+				signRowsRequest(t, r, "caller", strings.NewReader(body))
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, r)
+				require.Equal(t, want, w.Code, w.Body.String())
 			})
 		}
 	}

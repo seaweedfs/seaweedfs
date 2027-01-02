@@ -9,7 +9,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
-	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func init() {
@@ -52,7 +51,7 @@ func (c *commandS3IAMExport) Do(args []string, commandEnv *CommandEnv, writer io
 		}
 
 		var out io.Writer = writer
-		outputFile := util.ResolvePath(*file)
+		outputFile := commandEnv.outputFile(*file)
 		if outputFile != "" {
 			fp, err := os.OpenFile(outputFile, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 			if err != nil {

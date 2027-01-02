@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -86,6 +88,33 @@ func copyAbandoned(ctx context.Context) error {
 		return fmt.Errorf("%w: %w", errCopyAbandoned, context.Cause(ctx))
 	}
 	return nil
+}
+
+// errCopyOverUploadBudget is why a copy stopped that would have held more in memory
+// than the uploads in flight left room for.
+var errCopyOverUploadBudget = errors.New("no room for the chunks of the copy among the uploads in flight")
+
+// holdCopyBuffer reserves the size bytes that a copy is about to hold in memory in the
+// budget of the uploads: its own slot is charged for the body, which is empty. A copy
+// that streams its chunks holds nothing. The caller calls release, also after an error.
+func (s3a *S3ApiServer) holdCopyBuffer(ctx context.Context, size int64) (release func(), err error) {
+	if !s3a.cb.uploadLimited() {
+		return func() {}, nil
+	}
+	charged := util.GatewayUploadCharge(size, size, s3a.option.ConcurrentUploadLimit)
+	if errCode := s3a.cb.acquireUploadBudget(ctx, charged, 0); errCode != s3err.ErrNone {
+		return func() {}, cmp.Or(copyAbandoned(ctx), errCopyOverUploadBudget)
+	}
+	return func() { s3a.cb.releaseUploadBudget(charged, 0) }, nil
+}
+
+// holdLargestChunk is holdCopyBuffer for a copy that holds one chunk after the other.
+func (s3a *S3ApiServer) holdLargestChunk(ctx context.Context, chunks []*filer_pb.FileChunk) (release func(), err error) {
+	largest := uint64(0)
+	for _, chunk := range chunks {
+		largest = max(largest, chunk.Size)
+	}
+	return s3a.holdCopyBuffer(ctx, int64(largest))
 }
 
 // deleteCopiedChunks removes chunks a copy wrote for an entry that was never

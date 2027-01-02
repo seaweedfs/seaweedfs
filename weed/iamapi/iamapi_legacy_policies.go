@@ -198,14 +198,15 @@ func (iama *IamApiServer) moveLegacyPolicies(ctx context.Context) error {
 	}
 	policyLock.Lock()
 	defer policyLock.Unlock()
-	return configure.moveLegacyPolicies(ctx)
+	return configure.moveLegacyPolicies(ctx, "")
 }
 
 // moveLegacyPolicies moves the policies of the bundle into the credential store, which is the
 // only place where the S3 servers look for them. A policy that the store has already stays as it
 // is there. What the store cannot keep, and policies of users and groups that do not exist, stay
-// in the bundle. One that fails does not stop the others.
-func (iama *IamS3ApiConfigure) moveLegacyPolicies(ctx context.Context) error {
+// in the bundle. One that fails does not stop the others. With a userName only the inline
+// policies of that user are moved.
+func (iama *IamS3ApiConfigure) moveLegacyPolicies(ctx context.Context, userName string) error {
 	var found Policies
 	if err := iama.GetPolicies(&found); err != nil {
 		return err
@@ -213,12 +214,15 @@ func (iama *IamS3ApiConfigure) moveLegacyPolicies(ctx context.Context) error {
 	if iama.credentialManager == nil || found.bundled == nil || found.bundled.isEmpty() {
 		return nil
 	}
+	if userName != "" && len(found.bundled.InlinePolicies[userName]) == 0 {
+		return nil
+	}
 	return iama.withLegacyPoliciesLock(ctx, func(stillLocked func() error) error {
-		return iama.moveLockedPolicies(ctx, stillLocked)
+		return iama.moveLockedPolicies(ctx, stillLocked, userName)
 	})
 }
 
-func (iama *IamS3ApiConfigure) moveLockedPolicies(ctx context.Context, stillLocked func() error) error {
+func (iama *IamS3ApiConfigure) moveLockedPolicies(ctx context.Context, stillLocked func() error, userName string) error {
 	var found Policies
 	if err := iama.GetPolicies(&found); err != nil || found.bundled == nil {
 		return err
@@ -226,7 +230,11 @@ func (iama *IamS3ApiConfigure) moveLockedPolicies(ctx context.Context, stillLock
 	moved := [3]policiesByOwner{{}, {}, {}}
 	var failed []error
 	stored := found.stored.byKind()
-	for kind, owners := range found.bundled.byKind() {
+	bundled := found.bundled
+	if userName != "" {
+		bundled = &Policies{InlinePolicies: policiesByOwner{userName: bundled.InlinePolicies[userName]}}
+	}
+	for kind, owners := range bundled.byKind() {
 		for owner, documents := range owners {
 			for name, document := range documents {
 				if _, exists := stored[kind][owner][name]; !exists {

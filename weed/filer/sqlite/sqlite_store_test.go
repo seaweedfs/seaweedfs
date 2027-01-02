@@ -4,7 +4,9 @@ package sqlite
 
 import (
 	"context"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -52,6 +54,54 @@ func TestListDirectoryOverHardLinkDoesNotDeadlock(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatalf("one listing over one hard-linked entry never returned: %+v", store.DB.Stats())
+	}
+}
+
+// A folder named as the default table does not stop a walk over the buckets, and
+// can be deleted.
+func TestFolderNamedAsTheDefaultTable(t *testing.T) {
+	store := &SqliteStore{}
+	if err := store.initialize(filepath.Join(t.TempDir(), "filer.db"), createTableSql, upsertQuerySql); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+
+	wrapper := filer.NewFilerStoreWrapper(store)
+	ctx := context.Background()
+	for _, path := range []util.FullPath{"/other.txt", "/buckets", "/buckets/filemeta", "/buckets/photos", "/buckets/photos/a.jpg"} {
+		mode := os.ModeDir | 0755
+		if strings.Contains(string(path), ".") {
+			mode = 0644
+		}
+		if err := wrapper.InsertEntry(ctx, &filer.Entry{FullPath: path, Attr: filer.Attr{Mode: mode}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var walk func(dir util.FullPath) (found []string)
+	walk = func(dir util.FullPath) (found []string) {
+		if _, err := wrapper.ListDirectoryEntries(ctx, dir, "", true, 10, func(entry *filer.Entry) (bool, error) {
+			found = append(found, string(entry.FullPath))
+			if entry.IsDirectory() {
+				found = append(found, walk(entry.FullPath)...)
+			}
+			return true, nil
+		}); err != nil {
+			t.Errorf("list %s: %v", dir, err)
+		}
+		return found
+	}
+	if got, want := walk("/"), []string{"/buckets", "/buckets/filemeta", "/buckets/photos", "/buckets/photos/a.jpg", "/other.txt"}; !slices.Equal(got, want) {
+		t.Errorf("found %q, want %q", got, want)
+	}
+
+	if err := wrapper.DeleteFolderChildren(ctx, "/buckets/filemeta"); err != nil {
+		t.Error(err)
+	}
+	if err := wrapper.DeleteEntry(ctx, "/buckets/filemeta"); err != nil {
+		t.Error(err)
+	}
+	if got, want := walk("/"), []string{"/buckets", "/buckets/photos", "/buckets/photos/a.jpg", "/other.txt"}; !slices.Equal(got, want) {
+		t.Errorf("after the delete: found %q, want %q", got, want)
 	}
 }
 

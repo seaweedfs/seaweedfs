@@ -185,6 +185,19 @@ func TestPutBucketKeepsTheObjectOwnership(t *testing.T) {
 	}
 }
 
+// Object Lock that is asked for in the query without a presigned signature is not left out.
+func TestPutBucketObjectLockInTheQuery(t *testing.T) {
+	f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+	s3a := newPutTestServer(t, startFakeFiler(t, f))
+	s3a.iam = &IdentityAccessManagement{}
+	s3a.bucketRegistry = NewBucketRegistry(s3a)
+	w := httptest.NewRecorder()
+	s3a.PutBucketHandler(w, newBucketRequest(http.MethodPut, "locked", "x-amz-bucket-object-lock-enabled=true", ""))
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body)
+	require.Contains(t, w.Body.String(), "InvalidRequest")
+	require.Empty(t, f.entries)
+}
+
 // The ownership header needs s3:PutBucketOwnershipControls besides
 // s3:CreateBucket, as PUT ?ownershipControls does.
 func TestPutBucketObjectOwnershipNeedsItsPermission(t *testing.T) {
@@ -649,7 +662,7 @@ func TestHandleAutoCreateBucketDisabled(t *testing.T) {
 	req := newBucketRequest(http.MethodPut, "test-bucket", "", "")
 	rec := httptest.NewRecorder()
 
-	if s3a.handleAutoCreateBucket(rec, req, "test-bucket", "PutObjectHandler") {
+	if s3a.handleAutoCreateBucket(rec, req, "test-bucket", "key", "PutObjectHandler") {
 		t.Fatal("expected auto-create to be rejected")
 	}
 	if rec.Code != http.StatusNotFound {
@@ -665,7 +678,7 @@ func TestHandleAutoCreateBucketNonAdmin(t *testing.T) {
 	req := newBucketRequest(http.MethodPut, "test-bucket", "", "")
 	rec := httptest.NewRecorder()
 
-	if s3a.handleAutoCreateBucket(rec, req, "test-bucket", "PutObjectHandler") {
+	if s3a.handleAutoCreateBucket(rec, req, "test-bucket", "key", "PutObjectHandler") {
 		t.Fatal("expected auto-create to be rejected")
 	}
 	if rec.Code != http.StatusForbidden {
@@ -713,7 +726,7 @@ func TestAutoCreateBucketScopedAdmin(t *testing.T) {
 			}))
 			rec := httptest.NewRecorder()
 
-			if got := s3a.handleAutoCreateBucket(rec, req, tc.bucket, "PutObjectHandler"); got != tc.allowed {
+			if got := s3a.handleAutoCreateBucket(rec, req, tc.bucket, "key", "PutObjectHandler"); got != tc.allowed {
 				t.Fatalf("handleAutoCreateBucket = %v, want %v (status %d, body %s)", got, tc.allowed, rec.Code, rec.Body.String())
 			}
 			if !tc.allowed {
@@ -788,7 +801,7 @@ func TestAutoCreateBucketAttachedPolicy(t *testing.T) {
 			}))
 			rec := httptest.NewRecorder()
 
-			if got := s3a.handleAutoCreateBucket(rec, req, bucket, "PutObjectHandler"); got != tc.allowed {
+			if got := s3a.handleAutoCreateBucket(rec, req, bucket, "key", "PutObjectHandler"); got != tc.allowed {
 				t.Fatalf("handleAutoCreateBucket = %v, want %v (status %d, body %s)", got, tc.allowed, rec.Code, rec.Body.String())
 			}
 			if !tc.allowed {

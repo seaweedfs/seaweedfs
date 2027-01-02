@@ -282,8 +282,10 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	}
 	isDeleteCollection := f.IsBucket(entry)
 	collectionName := ""
+	releaseBucketName := func(context.Context) {}
 	if isDeleteCollection {
 		collectionName = f.bucketCollection(ctx, entry.Name())
+		releaseBucketName = f.holdBucketName(ctx, entry.Name())
 	}
 	// A preserved collection outlives the bucket, so its chunks are collected
 	// per entry rather than dropped wholesale with it.
@@ -349,9 +351,11 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 			collectionCtx, cancelCollection := context.WithTimeout(context.WithoutCancel(ctx), collectionDeleteTimeout)
 			if err := f.dropBucketCollection(collectionCtx, collectionName); err != nil {
 				glog.Warningf("bucket %s is deleted but the deletion of its collection %s is not confirmed: %v", entry.Name(), collectionName, err)
+				releaseBucketName = func(context.Context) {} // not while there are volumes of it
 			}
 			cancelCollection()
 		}
+		releaseBucketName(context.WithoutCancel(ctx))
 		// drop bucket-labeled series held by this process; the S3 gateway
 		// only cleans its own registry
 		stats.DeleteBucketMetrics(entry.Name())
@@ -832,7 +836,7 @@ func (f *Filer) bucketCollection(ctx context.Context, bucket string) (collection
 	// collection, so a bucket resolving there shares it with them. The
 	// metadata-log collections back internal log volumes, and the default one
 	// can serve other filers even when this one logs elsewhere.
-	if collection == f.metaLogCollection || collection == defaultMetaLogCollection {
+	if _, isMetaLog := MetaLogCollectionGroup(collection); isMetaLog || collection == f.metaLogCollection {
 		return ""
 	}
 	if f.metaLogTargetCollection != "" && collection == f.metaLogTargetCollection {
