@@ -10,6 +10,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -309,17 +310,22 @@ func TestUpdateEntryTakesOneTransactionWithoutManifests(t *testing.T) {
 }
 
 // A write over a file, as the flush of a mount sends it, looks the file up in the
-// transaction that writes it.
+// transaction that writes it. Under a write-once rule it looks there before.
 func TestWriteOverAFileLooksItUpInItsTransaction(t *testing.T) {
-	for _, refused := range []bool{false, true} {
-		t.Run(fmt.Sprintf("refused %v", refused), func(t *testing.T) {
+	for _, tc := range []struct{ refused, writeOnce bool }{{false, false}, {true, false}, {false, true}} {
+		t.Run(fmt.Sprintf("refused %v, under a write-once rule %v", tc.refused, tc.writeOnce), func(t *testing.T) {
 			server, _, base, _ := updateConflictServer(t, nil)
 			base.refuse = nil
 			store := &countedTransactions{conflictRefusingStore: conflictRefusingStore{base}}
 			server.filer.Store = filer.NewFilerStoreWrapper(store)
 			expected := base.entries["/ckpt/run/f"].ToProtoEntry()
 			want := updatedChunk
-			if refused {
+			if tc.writeOnce {
+				if err := server.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/ckpt/", Worm: proto.Bool(true)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.refused {
 				expected.Attributes.Mtime++
 				want = storedChunk
 			}
@@ -328,10 +334,10 @@ func TestWriteOverAFileLooksItUpInItsTransaction(t *testing.T) {
 			resp, err := server.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: update.Directory, Entry: update.Entry,
 				Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}}}})
 
-			if err != nil || (resp.Error != "") != refused {
+			if err != nil || (resp.Error != "") != tc.refused {
 				t.Fatalf("CreateEntry: %v %v", resp, err)
 			}
-			if store.begun != 1 || store.outside != 0 || store.open != 0 {
+			if store.begun != 1 || (store.outside > 0) != tc.writeOnce || store.open != 0 {
 				t.Errorf("%d transactions, %d of them left open, and %d lookups outside", store.begun, store.open, store.outside)
 			}
 			checkChunk(t, base, "/ckpt/run/f", want)

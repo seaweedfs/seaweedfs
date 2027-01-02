@@ -2556,10 +2556,12 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 }
 
 // storesAtOnce reports whether entry, which is to be stored at path, needs no volume to be
-// read or written first, as far as it tells itself, and no lookup but that of path.
+// read or written first, as far as it tells itself, and no lookup but that of path. Under a
+// write-once rule the owner of the bucket is asked, which can take a while.
 func (fs *FilerServer) storesAtOnce(ctx context.Context, entry *filer_pb.Entry, path util.FullPath) bool {
 	chunks := entry.GetChunks()
-	return len(chunks) < filer.SmallChunkManifestBatch && !filer.HasChunkManifest(chunks) &&
+	_, writeOnce := fs.filer.FilerConf.Snapshot().WormFrom(string(path))
+	return !writeOnce && len(chunks) < filer.SmallChunkManifestBatch && !filer.HasChunkManifest(chunks) &&
 		!entry.IsDirectory && len(entry.HardLinkId) == 0 && !isPathScoped(ctx) && !fs.filer.IsUnderRemoteMount(path)
 }
 
