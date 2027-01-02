@@ -229,8 +229,11 @@ func doTraverseAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, pat
 		if sinceNs, err = treewalk.SnapshotTsNs(context.Background(), filerClient, "/"); err != nil {
 			return err
 		}
-		if sinceNs == 0 { // a filer that does not say: begin well before the walk
-			sinceNs = time.Now().Add(-time.Minute).UnixNano()
+		if sinceNs == 0 { // a filer that does not say: begin well before the walk, by its clock
+			if sinceNs, err = treewalk.LogReachedTsNs(context.Background(), filerClient); err != nil {
+				return err
+			}
+			sinceNs -= int64(time.Minute)
 		}
 	}
 	if err := doTraverseBfsAndSaving(filerClient, writer, path, verbose, skipSystemLog, genFn, saveFn); err != nil || !countMoved {

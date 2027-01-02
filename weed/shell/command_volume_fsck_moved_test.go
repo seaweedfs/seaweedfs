@@ -49,6 +49,49 @@ func (s *changeAfterLog) SubscribeMetadata(req *filer_pb.SubscribeMetadataReques
 	return s.Filer.SubscribeMetadata(req, stream)
 }
 
+// silentFiler does not say up to where a listing has every change.
+type silentFiler struct {
+	*treewalktest.Filer
+}
+
+type silentListing struct {
+	filer_pb.SeaweedFiler_ListEntriesServer
+}
+
+func (s silentListing) Send(resp *filer_pb.ListEntriesResponse) error {
+	return s.SeaweedFiler_ListEntriesServer.Send(&filer_pb.ListEntriesResponse{Entry: resp.Entry})
+}
+
+func (f silentFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	return f.Filer.ListEntries(req, silentListing{stream})
+}
+
+// The log is read by the clock of the filer, and not by that of the shell.
+func TestVolumeFsckReadsTheLogByTheFilersClock(t *testing.T) {
+	f := treewalktest.NewFiler()
+	f.Skew = -time.Hour
+	f.Mkdir("/d")
+	var once sync.Once
+	f.BeforeList = func(dir string) {
+		if dir == "/d" { // "/" was read
+			once.Do(func() {
+				f.CreateEntry(t.Context(), &filer_pb.CreateEntryRequest{Directory: "/", Entry: &filer_pb.Entry{Name: "a", Attributes: &filer_pb.FuseAttributes{}, Chunks: []*filer_pb.FileChunk{{Size: 1, Fid: &filer_pb.FileId{VolumeId: 7, FileKey: 11, Cookie: 1}}}}})
+			})
+		}
+	}
+	c := fsckOf(t, silentFiler{f}, false)
+	if err := c.collectFilerFileIdAndPaths(map[string]map[uint32]VInfo{"dn1": {7: {}}}, false, nil, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	if err := c.readFilerFileIdFile(7, func(needleId types.NeedleId, _ util.FullPath, _ []byte) { found = found || needleId == 11 }); err != nil {
+		t.Fatal(err)
+	}
+	if !found {
+		t.Error("the chunk that came during the walk is not counted")
+	}
+}
+
 // A walk misses a file that is moved from a directory it has not read yet into one that
 // it has, and then the file's chunks look like orphans.
 func TestVolumeFsckCountsAFileMovedDuringTheWalk(t *testing.T) {
