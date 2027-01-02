@@ -2,6 +2,7 @@ package sub_coordinator
 
 import (
 	"fmt"
+	"sync"
 
 	cmap "github.com/orcaman/concurrent-map/v2"
 	"github.com/seaweedfs/seaweedfs/weed/filer_client"
@@ -22,6 +23,8 @@ type SubCoordinator struct {
 	// map topic name to consumer groups
 	TopicSubscribers    cmap.ConcurrentMap[string, *TopicConsumerGroups]
 	FilerClientAccessor *filer_client.FilerClientAccessor
+
+	membersLock sync.Mutex // held while a consumer joins or leaves its group
 }
 
 func NewSubCoordinator() *SubCoordinator {
@@ -54,30 +57,63 @@ func toTopicName(topic *schema_pb.Topic) string {
 }
 
 func (c *SubCoordinator) AddSubscriber(initMessage *mq_pb.SubscriberToSubCoordinatorRequest_InitMessage) (*ConsumerGroup, *ConsumerGroupInstance, error) {
-	tcg := c.GetTopicConsumerGroups(initMessage.Topic, true)
-	cg, _ := tcg.ConsumerGroups.Get(initMessage.ConsumerGroup)
-	if cg == nil {
-		cg = NewConsumerGroup(initMessage.Topic, initMessage.RebalanceSeconds, c.FilerClientAccessor)
-		if cg != nil {
-			tcg.ConsumerGroups.SetIfAbsent(initMessage.ConsumerGroup, cg)
+	for {
+		var created *ConsumerGroup
+		if !c.hasConsumerGroup(initMessage) {
+			// this reads the topic from the filer, so without the lock
+			created = NewConsumerGroup(initMessage.Topic, initMessage.RebalanceSeconds, c.FilerClientAccessor)
+			if created == nil {
+				return nil, nil, fmt.Errorf("fail to create consumer group %s: topic %s not found", initMessage.ConsumerGroup, initMessage.Topic)
+			}
 		}
-		cg, _ = tcg.ConsumerGroups.Get(initMessage.ConsumerGroup)
-	}
-	if cg == nil {
-		return nil, nil, fmt.Errorf("fail to create consumer group %s: topic %s not found", initMessage.ConsumerGroup, initMessage.Topic)
-	}
-	cgi, _ := cg.ConsumerGroupInstances.Get(initMessage.ConsumerGroupInstanceId)
-	if cgi == nil {
-		cgi = NewConsumerGroupInstance(initMessage.ConsumerGroupInstanceId, initMessage.MaxPartitionCount)
-		if !cg.ConsumerGroupInstances.SetIfAbsent(initMessage.ConsumerGroupInstanceId, cgi) {
-			cgi, _ = cg.ConsumerGroupInstances.Get(initMessage.ConsumerGroupInstanceId)
+		if cg, cgi := c.joinConsumerGroup(initMessage, created); cg != nil {
+			return cg, cgi, nil
 		}
+		// the last consumer of the group has left meanwhile
 	}
-	cg.Market.AddConsumerInstance(cgi, initMessage.MaxPartitionCount)
-	return cg, cgi, nil
 }
 
-func (c *SubCoordinator) RemoveSubscriber(initMessage *mq_pb.SubscriberToSubCoordinatorRequest_InitMessage) {
+func (c *SubCoordinator) hasConsumerGroup(initMessage *mq_pb.SubscriberToSubCoordinatorRequest_InitMessage) bool {
+	tcg := c.GetTopicConsumerGroups(initMessage.Topic, false)
+	return tcg != nil && tcg.ConsumerGroups.Has(initMessage.ConsumerGroup)
+}
+
+// joinConsumerGroup adds the consumer to its group, or to created if there is
+// none. It returns nil if there is neither.
+func (c *SubCoordinator) joinConsumerGroup(initMessage *mq_pb.SubscriberToSubCoordinatorRequest_InitMessage, created *ConsumerGroup) (*ConsumerGroup, *ConsumerGroupInstance) {
+	c.membersLock.Lock()
+	defer c.membersLock.Unlock()
+	tcg := c.GetTopicConsumerGroups(initMessage.Topic, created != nil)
+	if tcg == nil {
+		return nil, nil
+	}
+	cg, _ := tcg.ConsumerGroups.Get(initMessage.ConsumerGroup)
+	if cg == nil {
+		if created == nil {
+			return nil, nil
+		}
+		cg = created
+		tcg.ConsumerGroups.Set(initMessage.ConsumerGroup, cg)
+	} else if created != nil {
+		// another consumer has created the group meanwhile
+		created.Shutdown()
+	}
+	// a consumer may be back before the end of its previous stream is noticed
+	cgi := NewConsumerGroupInstance(initMessage.ConsumerGroupInstanceId, initMessage.MaxPartitionCount)
+	if previous, _ := cg.ConsumerGroupInstances.Get(initMessage.ConsumerGroupInstanceId); previous != nil {
+		close(previous.left)
+	}
+	cg.ConsumerGroupInstances.Set(initMessage.ConsumerGroupInstanceId, cgi)
+	cg.Market.RemoveConsumerInstance(cgi.InstanceId)
+	cg.Market.AddConsumerInstance(cgi, initMessage.MaxPartitionCount)
+	return cg, cgi
+}
+
+// RemoveSubscriber removes cgi from its group, unless the consumer has joined
+// again since.
+func (c *SubCoordinator) RemoveSubscriber(initMessage *mq_pb.SubscriberToSubCoordinatorRequest_InitMessage, cgi *ConsumerGroupInstance) {
+	c.membersLock.Lock()
+	defer c.membersLock.Unlock()
 	tcg := c.GetTopicConsumerGroups(initMessage.Topic, false)
 	if tcg == nil {
 		return
@@ -86,8 +122,12 @@ func (c *SubCoordinator) RemoveSubscriber(initMessage *mq_pb.SubscriberToSubCoor
 	if cg == nil {
 		return
 	}
+	if current, _ := cg.ConsumerGroupInstances.Get(initMessage.ConsumerGroupInstanceId); current != cgi {
+		return
+	}
+	close(cgi.left)
 	cg.ConsumerGroupInstances.Remove(initMessage.ConsumerGroupInstanceId)
-	cg.Market.RemoveConsumerInstance(ConsumerGroupInstanceId(initMessage.ConsumerGroupInstanceId))
+	cg.Market.RemoveConsumerInstance(cgi.InstanceId)
 	if cg.ConsumerGroupInstances.Count() == 0 {
 		tcg.ConsumerGroups.Remove(initMessage.ConsumerGroup)
 		cg.Shutdown()
