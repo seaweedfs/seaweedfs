@@ -460,11 +460,12 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	}
 	fs.filer.StartClock(option.Host, existingNodes)
 	startFromTime := fs.filer.Now().Add(-filer.LogFlushInterval)
-	if isFresh {
-		glog.V(0).Infof("%s bootstrap from peers %+v", option.Host, existingNodes)
-		if err := fs.filer.MaybeBootstrapFromOnePeer(context.Background(), option.Host, existingNodes, startFromTime); err != nil {
-			glog.Fatalf("%s bootstrap from %+v: %v", option.Host, existingNodes, err)
-		}
+	isNew, err := fs.filer.BootstrapNewStore(context.Background(), isFresh, option.Host, existingNodes, startFromTime)
+	if err != nil {
+		glog.Fatalf("%s bootstrap from %+v: %v", option.Host, existingNodes, err)
+	}
+	if isNew {
+		glog.V(0).Infof("%s bootstrapped from peers %+v", option.Host, existingNodes)
 		// An empty scan can be a settling master rather than an empty cluster;
 		// the announce gate then re-checks membership before registering.
 		fs.peerBootstrapPending = len(existingNodes) == 0

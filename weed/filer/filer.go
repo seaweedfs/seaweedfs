@@ -42,6 +42,9 @@ const (
 	LogFlushInterval = time.Minute
 	PaginationSize   = 1024
 	FilerStoreId     = "filer.store.id"
+	// FilerStoreCopyPending marks a store that has its id, but not yet the
+	// entries of a peer, as none of those found could be copied from.
+	FilerStoreCopyPending = "filer.store.copy.pending"
 	// maxPathForNewParents is the longest path whose missing parents are created
 	// along with it. Each of them holds its own path until the one above is there.
 	maxPathForNewParents = 4096
@@ -368,6 +371,31 @@ func (f *Filer) readPeerDigest(ctx context.Context, peer pb.ServerAddress) (sign
 	return
 }
 
+// BootstrapNewStore is MaybeBootstrapFromOnePeer for a filer that starts, if its
+// store is new: isFresh, or refused all peers (ErrPeerUnproven) when it started
+// before, as the store has its id since then.
+func (f *Filer) BootstrapNewStore(ctx context.Context, isFresh bool, self pb.ServerAddress, existingNodes []*master_pb.ClusterNodeUpdate, snapshotTime time.Time) (isNew bool, err error) {
+	_, err = f.Store.KvGet(ctx, []byte(FilerStoreCopyPending))
+	pending := err == nil
+	if err != nil && !errors.Is(err, ErrKvNotFound) {
+		return isFresh, fmt.Errorf("read %s: %w", FilerStoreCopyPending, err)
+	}
+	if !isFresh && !pending {
+		return false, nil
+	}
+	err = f.MaybeBootstrapFromOnePeer(ctx, self, existingNodes, snapshotTime)
+	if errors.Is(err, ErrPeerUnproven) {
+		if markErr := f.Store.KvPut(ctx, []byte(FilerStoreCopyPending), []byte{1}); markErr != nil {
+			err = fmt.Errorf("%w; set %s: %w", err, FilerStoreCopyPending, markErr)
+		}
+	} else if err == nil && pending {
+		if err = f.Store.KvDelete(ctx, []byte(FilerStoreCopyPending)); err != nil {
+			err = fmt.Errorf("delete %s: %w", FilerStoreCopyPending, err)
+		}
+	}
+	return true, err
+}
+
 func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAddress, existingNodes []*master_pb.ClusterNodeUpdate, snapshotTime time.Time) (err error) {
 	if len(existingNodes) == 0 {
 		return
@@ -377,6 +405,9 @@ func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAdd
 	})
 	for _, node := range existingNodes {
 		if pb.ServerAddress(node.Address).Equals(self) {
+			if err != nil {
+				continue // an older peer may have what this filer has not
+			}
 			return nil
 		}
 		if err = f.bootstrapFromPeer(ctx, pb.ServerAddress(node.Address), snapshotTime); !errors.Is(err, ErrPeerUnproven) {

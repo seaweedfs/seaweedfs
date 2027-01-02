@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // provingPeer is a filer that answers a challenge as prove does, and counts the
@@ -23,6 +24,7 @@ type provingPeer struct {
 	signature int32
 	prove     func(challenge []byte) [][]byte
 	asked     atomic.Int32
+	since     atomic.Int64 // where the last subscription starts
 }
 
 func (p *provingPeer) GetFilerConfiguration(_ context.Context, req *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
@@ -38,7 +40,8 @@ func (p *provingPeer) TraverseBfsMetadata(_ *filer_pb.TraverseBfsMetadataRequest
 	return stream.Send(&filer_pb.TraverseBfsMetadataResponse{Directory: "/", EntryTsNs: time.Now().UnixNano(), Entry: &filer_pb.Entry{Name: "copied", Attributes: &filer_pb.FuseAttributes{}}})
 }
 
-func (p *provingPeer) SubscribeLocalMetadata(*filer_pb.SubscribeMetadataRequest, filer_pb.SeaweedFiler_SubscribeLocalMetadataServer) error {
+func (p *provingPeer) SubscribeLocalMetadata(req *filer_pb.SubscribeMetadataRequest, _ filer_pb.SeaweedFiler_SubscribeLocalMetadataServer) error {
+	p.since.Store(req.SinceNs)
 	p.asked.Add(1)
 	return nil
 }
@@ -171,5 +174,47 @@ func TestNothingWaitsForAnUnprovenPeer(t *testing.T) {
 		if _, err := ma.doSubscribeToOneFiler(f, ma.self, address, 1, stop); err != nil || ma.IsUnproven(address) || peer.asked.Load() == 0 {
 			t.Errorf("not followed once it is proven: err = %v, unproven = %v", err, ma.IsUnproven(address))
 		}
+	}
+}
+
+// A filer that refused all peers has to copy from one on its next start, too,
+// when its store is no longer new.
+func TestRefusedBootstrapIsRepeatedOnTheNextStart(t *testing.T) {
+	key := security.SigningKey("the-filer-signing-key")
+	var address pb.ServerAddress
+	peer := &provingPeer{signature: 7}
+	address = serveTestPeer(t, peer)
+	self := pb.ServerAddress("127.0.0.1:2")
+	store := newStubFilerStore()
+	start := func(nodes ...pb.ServerAddress) (isNew bool, err error) {
+		f := &Filer{deletionQuit: make(chan struct{})}
+		t.Cleanup(func() { close(f.deletionQuit) })
+		isFresh := f.SetStore(store)
+		f.EntryLockTable = util.NewLockTable[util.FullPath]()
+		f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+		f.PeerProofKeys = func() []security.SigningKey { return []security.SigningKey{key} }
+		var updates []*master_pb.ClusterNodeUpdate
+		for i, node := range nodes {
+			updates = append(updates, &master_pb.ClusterNodeUpdate{Address: string(node), CreatedAtNs: int64(i + 1)})
+		}
+		return f.BootstrapNewStore(context.Background(), isFresh, self, updates, time.Now())
+	}
+	// also where this filer is still listed after the peer
+	for _, nodes := range [][]pb.ServerAddress{{address}, {address}, {address, self}} {
+		if isNew, err := start(nodes...); !isNew || !errors.Is(err, ErrPeerUnproven) {
+			t.Fatalf("start with an older peer: new = %v, err = %v", isNew, err)
+		}
+	}
+	peer.prove = func(challenge []byte) [][]byte {
+		return security.ProvePeer(challenge, address.ToGrpcAddress(), key)
+	}
+	if isNew, err := start(address); !isNew || err != nil {
+		t.Fatalf("start after the peer was upgraded: new = %v, err = %v", isNew, err)
+	}
+	if _, err := store.FindEntry(context.Background(), "/copied"); err != nil || peer.asked.Load() != 1 {
+		t.Fatalf("copied %d times: %v", peer.asked.Load(), err)
+	}
+	if isNew, err := start(address); isNew || err != nil || peer.asked.Load() != 1 {
+		t.Fatalf("copied again on the next start: new = %v, err = %v, %d times", isNew, err, peer.asked.Load())
 	}
 }
