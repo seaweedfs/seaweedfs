@@ -22,14 +22,23 @@ import (
 // capability does, unless old is set: then it is an older filer, which reads
 // only chunks. The first refuse calls fail before they store anything, and the
 // next dropReplies replies are lost after the append is stored. With
-// dropCreateReplies so are those of creates, stored or refused.
+// dropCreateReplies so are those of creates, stored or refused. With moved, lookups
+// find nothing at the file's name.
 type resendFiler struct {
 	*appendFiler
 	refuse            int32
 	refused           error
 	dropReplies       int
 	dropCreateReplies atomic.Bool
+	moved             atomic.Bool
 	old               bool
+}
+
+func (s *resendFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if s.moved.Load() {
+		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
+	}
+	return s.appendFiler.LookupDirectoryEntry(ctx, req)
 }
 
 func (s *resendFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
@@ -309,6 +318,51 @@ func TestAppendIsSentAgainUntilTheRetryTimeLimit(t *testing.T) {
 			wantAppends(t, fake, appendResendAttempts)
 		})
 	}
+}
+
+// Other clients keep renaming the file while no append is answered. A close that follows it
+// has one -retryTimeLimit, not one for each name.
+func TestAppendThatFollowsRenamesHasOneRetryTimeLimit(t *testing.T) {
+	limit, wait, flushTimeout := util.RetryTotalTime, util.RetryWaitTime, metadataFlushTimeout
+	t.Cleanup(func() { util.RetryTotalTime, util.RetryWaitTime, metadataFlushTimeout = limit, wait, flushTimeout })
+	metadataFlushTimeout, util.RetryWaitTime, util.RetryTotalTime = 50*time.Millisecond, 10*time.Millisecond, 2*time.Second
+
+	wfs, fh, fake := newResendFlush(t)
+	fake.dropReplies = 1 << 20
+	fake.moved.Store(true)
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for n := 1; ; n++ {
+			select {
+			case <-stop:
+				return
+			case <-time.After(50 * time.Millisecond):
+				wfs.inodeToPath.MovePath(fh.FullPath(), util.FullPath(fmt.Sprintf("/dir/file%d", n)), fh.inode)
+			}
+		}
+	}()
+	start := time.Now()
+	got := flushAppendHandle(wfs, fh)
+	took := time.Since(start)
+	close(stop)
+	<-stopped
+	if got != fuse.EIO {
+		t.Fatalf("close = %v, want EIO", got)
+	}
+	if took < util.RetryTotalTime/2 || took > 2*util.RetryTotalTime {
+		t.Fatalf("the close took %v with a limit of %v", took, util.RetryTotalTime)
+	}
+	if !fh.dirtyMetadata.Load() {
+		t.Fatal("the handle gave the record up")
+	}
+	// Once the filer answers again, the record is stored under the name of then.
+	fake.dropReplies = 0
+	fake.moved.Store(false)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("the next close = %v, want OK", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake.appendFiler)
 }
 
 // A refusal is not sent again.
