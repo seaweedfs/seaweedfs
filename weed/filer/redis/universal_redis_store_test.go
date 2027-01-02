@@ -654,6 +654,31 @@ func TestDeleteFolderChildrenKeepsTheListOfASubfolder(t *testing.T) {
 	}
 }
 
+// Redis has evicted the values of two nested folders and of a file in them, and
+// only the lists are left. A folder in the evicted ones still has its value.
+func TestDeleteFolderChildrenDropsTheListsOfEvictedFolders(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	sub := dir.Child("sub")
+	deep := sub.Child("deep")
+	kept := deep.Child("kept")
+	for _, path := range []util.FullPath{sub, deep, deep.Child("evicted"), deep.Child("file"), kept, kept.Child("file"), dir.Child("other")} {
+		insertTestEntry(t, store, path)
+	}
+	for _, path := range []util.FullPath{sub, deep, deep.Child("evicted")} {
+		if err := store.Client.Del(ctx, string(path)).Err(); err != nil {
+			t.Fatalf("evict %s: %v", path, err)
+		}
+	}
+
+	if err := store.DeleteFolderChildren(ctx, dir); err != nil {
+		t.Fatalf("DeleteFolderChildren %s: %v", dir, err)
+	}
+	if left, err := store.Client.Keys(ctx, string(dir)+"*").Result(); err != nil || len(left) != 0 {
+		t.Errorf("left in redis: %q, %v", left, err)
+	}
+}
+
 // Another filer deletes the entry after the update read it.
 func TestUpdateEntryOfADeletedEntryListsItAgain(t *testing.T) {
 	for _, tc := range []struct {
