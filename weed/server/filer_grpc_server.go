@@ -2181,7 +2181,15 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	var refusal error
 	held, releaseReplaced := ctx, func() {}
 	defer func() { releaseReplaced() }()
-	findEntry := fs.filer.FindEntry
+	imported := false
+	findEntry := func(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
+		found, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, p)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			found, err = fs.filer.FindEntry(ctx, p)
+			imported = err == nil
+		}
+		return found, err
+	}
 	read := func(ctx context.Context) error {
 		var err error
 		refusal = nil
@@ -2310,8 +2318,9 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 			return nil
 		}
 		stamp = fs.filer.StampEntryCommitTsNs(newEntry)
-		// A link's record is stored before its name, and the root may not be stored yet.
-		if len(entry.HardLinkId) == 0 && len(newEntry.HardLinkId) == 0 && lockPath != "/" {
+		// A link's record is stored before its name. The root, and a remote object whose
+		// import failed, may not be stored yet.
+		if len(entry.HardLinkId) == 0 && len(newEntry.HardLinkId) == 0 && lockPath != "/" && !imported {
 			ctx = filer.WithUpdateOnly(ctx)
 		}
 		return fs.filer.UpdateEntry(ctx, entry, newEntry, req.IsFromOtherCluster)
