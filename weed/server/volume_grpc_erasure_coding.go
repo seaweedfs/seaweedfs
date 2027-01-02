@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
+	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
@@ -670,6 +671,9 @@ func (vs *VolumeServer) VolumeEcShardsCopy(ctx context.Context, req *volume_serv
 		}
 
 		if stagedEcx != "" {
+			if err := vs.keepEcxDeletes(needle.VolumeId(req.VolumeId), stagedEcx); err != nil {
+				return fmt.Errorf("VolumeEcShardsCopy volume %d: keep the deletes of this server: %w", req.VolumeId, err)
+			}
 			created.track(ecxPath)
 			if err := commitStagedEcx(stagedEcx, ecxPath); err != nil {
 				return fmt.Errorf("VolumeEcShardsCopy volume %d: commit copied .ecx %s: %w", req.VolumeId, ecxPath, err)
@@ -818,6 +822,61 @@ func (vs *VolumeServer) stageEcCopyFile(client volume_server_pb.VolumeServerClie
 		return "", nil
 	}
 	return staging, nil
+}
+
+// keepEcxDeletes marks the needles in a staged index that the mounted indexes of
+// this server have as deleted. A rebuild moves the deletes of a journal into the
+// index beside it, so the source may not have them.
+func (vs *VolumeServer) keepEcxDeletes(vid needle.VolumeId, staged string) error {
+	deleted := make(map[types.NeedleId]types.Offset)
+	visited := make(map[string]struct{})
+	for _, location := range vs.store.Locations {
+		ev, mounted := location.FindEcVolume(vid)
+		if !mounted || location.IsUnavailable() {
+			continue
+		}
+		ecxPath := ev.EcIndexBaseFileName() + ".ecx"
+		if _, found := visited[ecxPath]; found {
+			continue
+		}
+		visited[ecxPath] = struct{}{}
+		ecxFile, err := os.Open(ecxPath)
+		if err != nil {
+			return err
+		}
+		err = idx.WalkIndexFile(ecxFile, 0, func(key types.NeedleId, offset types.Offset, size types.Size) error {
+			if size.IsDeleted() {
+				deleted[key] = offset
+			}
+			return nil
+		})
+		ecxFile.Close()
+		if err != nil {
+			return fmt.Errorf("read %s: %w", ecxPath, err)
+		}
+	}
+	if len(deleted) == 0 {
+		return nil
+	}
+
+	stagedFile, err := os.OpenFile(staged, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer stagedFile.Close()
+	var entry int64
+	if err := idx.WalkIndexFile(stagedFile, 0, func(key types.NeedleId, offset types.Offset, size types.Size) error {
+		position := entry
+		entry += types.NeedleMapEntrySize
+		// At another offset it is not the needle that was deleted.
+		if deletedOffset, found := deleted[key]; !found || deletedOffset != offset || size.IsDeleted() {
+			return nil
+		}
+		return erasure_coding.MarkNeedleDeleted(stagedFile, position)
+	}); err != nil {
+		return err
+	}
+	return stagedFile.Sync()
 }
 
 // commitStagedEcx installs a staged index at ecxPath. An index already there
