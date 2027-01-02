@@ -100,6 +100,9 @@ func (fs *FilerServer) Ping(ctx context.Context, req *filer_pb.PingRequest) (res
 	resp = &filer_pb.PingResponse{
 		StartTimeNs: time.Now().UnixNano(),
 	}
+	if req.WithLogTsNs {
+		resp.LogTsNs = fs.filer.LogReachedTsNs()
+	}
 	// Empty target is a self-liveness probe. In compatibility mode it remains
 	// available without a bearer; require-token enforcement runs before this
 	// handler and rejects tokenless calls.
@@ -109,7 +112,7 @@ func (fs *FilerServer) Ping(ctx context.Context, req *filer_pb.PingRequest) (res
 	}
 	if req.TargetType == cluster.FilerType {
 		pingErr = pb.WithFilerClient(false, 0, pb.ServerAddress(req.Target), fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			pingResp, err := client.Ping(withCallerAuthContext(ctx), &filer_pb.PingRequest{})
+			pingResp, err := client.Ping(fs.withCallerAuthContext(ctx), &filer_pb.PingRequest{})
 			if pingResp != nil {
 				resp.RemoteTimeNs = pingResp.StartTimeNs
 			}

@@ -8,6 +8,7 @@ import (
 	"hash"
 	"io"
 	"math"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
@@ -98,16 +99,16 @@ func (fs *FilerServer) doPostAutoChunk(ctx context.Context, w http.ResponseWrite
 		return nil, nil, multipartReaderErr
 	}
 
-	part1, part1Err := multipartReader.NextPart()
-	if part1Err != nil {
-		return nil, nil, part1Err
+	part, content, partErr := formFile(multipartReader)
+	if partErr != nil {
+		return nil, nil, partErr
 	}
 
-	fileName := part1.FileName()
+	fileName := part.FileName()
 	if fileName != "" {
 		fileName = path.Base(fileName)
 	}
-	contentType := part1.Header.Get("Content-Type")
+	contentType := part.Header.Get("Content-Type")
 	if contentType == "application/octet-stream" {
 		contentType = ""
 	}
@@ -117,10 +118,10 @@ func (fs *FilerServer) doPostAutoChunk(ctx context.Context, w http.ResponseWrite
 	}
 
 	if so.SaveInside {
-		return fs.saveInsideEntry(ctx, r, part1, fileName, contentType, so, chunkSize)
+		return fs.saveInsideEntry(ctx, r, content, fileName, contentType, so, chunkSize)
 	}
 
-	fileChunks, md5Hash, chunkOffset, err, smallContent := fs.uploadRequestToChunks(ctx, w, r, part1, chunkSize, fileName, contentType, contentLength, so)
+	fileChunks, md5Hash, chunkOffset, err, smallContent := fs.uploadRequestToChunks(ctx, w, r, content, chunkSize, fileName, contentType, contentLength, so)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -137,6 +138,38 @@ func (fs *FilerServer) doPostAutoChunk(ctx context.Context, w http.ResponseWrite
 	}
 
 	return
+}
+
+// formFieldMaxBytes bounds a form field held in memory while the file is looked
+// for after it. A longer one is the content.
+const formFieldMaxBytes = 1 << 20
+
+// formFile returns the first part of a form that has a file name, and its
+// content, or the first part of a form without one.
+func formFile(form *multipart.Reader) (*multipart.Part, io.Reader, error) {
+	first, err := form.NextPart()
+	if err != nil || first.FileName() != "" {
+		return first, first, err
+	}
+	field, err := io.ReadAll(io.LimitReader(first, formFieldMaxBytes))
+	if err != nil {
+		return nil, nil, fmt.Errorf("read input: %w", err)
+	}
+	if len(field) == formFieldMaxBytes {
+		return first, io.MultiReader(bytes.NewReader(field), first), nil
+	}
+	for {
+		part, err := form.NextPart()
+		if err == io.EOF {
+			return first, bytes.NewReader(field), nil
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("read input: %w", err)
+		}
+		if part.FileName() != "" {
+			return part, part, nil
+		}
+	}
 }
 
 func (fs *FilerServer) doPutAutoChunk(ctx context.Context, w http.ResponseWriter, r *http.Request, chunkSize int32, contentLength int64, so *operation.StorageOption) (filerResult *FilerPostResult, md5bytes []byte, replyerr error) {
@@ -821,7 +854,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	}
 	if !routed {
 		if condition != nil {
-			dbErr = fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, existingForWrite, false, false, nil, skipParents, so.MaxFileNameLength)
+			dbErr = fs.filer.CreateEntry(withConditionKept(context.WithoutCancel(ctx), condition), entry, existingForWrite, false, false, nil, skipParents, so.MaxFileNameLength)
 		} else {
 			routed, dbErr = fs.createEntryOverLinkable(context.WithoutCancel(ctx), unlockPath, entry, nil, false, skipParents, so.MaxFileNameLength)
 		}

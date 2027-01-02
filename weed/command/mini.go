@@ -426,6 +426,7 @@ var (
 	miniIamConfig                   = cmdMini.Flag.String("s3.iam.config", "", "path to the advanced IAM config file for S3")
 	miniS3AllowDeleteBucketNotEmpty = cmdMini.Flag.Bool("s3.allowDeleteBucketNotEmpty", false, "allow recursive deleting all entries along with bucket")
 	miniS3AutoCreateBucket          = cmdMini.Flag.Bool("s3.autoCreateBucket", true, "create the bucket on upload if it does not exist, for admin identities only")
+	miniFilerDisk                   = cmdMini.Flag.String("filer.disk", "", "[hdd|ssd|<tag>] hard drive or solid state drive or any tag")
 	miniBucket                      = cmdMini.Flag.String("bucket", "", "comma-separated S3 bucket names to create on startup if they do not already exist; leave empty to skip. Falls back to S3_BUCKET env var.")
 	miniTableBucket                 = cmdMini.Flag.String("tableBucket", "", "comma-separated S3 Tables buckets to create on startup if they do not already exist, each name[:FORMAT] with FORMAT one of ICEBERG (default) or LANCE, e.g. warehouse,vectors:LANCE; leave empty to skip. Falls back to S3_TABLE_BUCKET env var.")
 	miniVector                      = cmdMini.Flag.Bool("vector", true, "start the weed-vector engine for vector indexes and search, and the weed-worker that builds its indexes, when they are installed")
@@ -511,7 +512,6 @@ func initMiniFilerFlags() {
 	miniFilerOptions.localSocket = cmdMini.Flag.String("filer.localSocket", "", "default to /tmp/seaweedfs-filer-<port>.sock")
 	miniFilerOptions.showUIDirectoryDelete = cmdMini.Flag.Bool("filer.ui.deleteDir", true, "enable filer UI show delete directory button")
 	miniFilerOptions.downloadMaxMBps = cmdMini.Flag.Int("filer.downloadMaxMBps", 0, "download max speed for each download request, in MB per second")
-	miniFilerOptions.diskType = cmdMini.Flag.String("filer.disk", "", "[hdd|ssd|<tag>] hard drive or solid state drive or any tag")
 	miniFilerOptions.allowedOrigins = cmdMini.Flag.String("filer.allowedOrigins", "*", "comma separated list of allowed origins")
 	miniFilerOptions.exposeDirectoryData = cmdMini.Flag.Bool("filer.exposeDirectoryData", true, "whether to return directory metadata and content in Filer UI")
 	miniFilerOptions.tusBasePath = cmdMini.Flag.String("filer.tusBasePath", "/.tus", "TUS resumable upload endpoint base path")
@@ -1323,8 +1323,22 @@ func initializeGrpcPortsOnIP(bindIp string, listenOnLocalhost bool) map[int]bool
 
 // miniOptionsFilePath returns the path of the mini.options file under the
 // first -dir folder.
-func miniOptionsFilePath(dataFolder string) string {
-	return filepath.Join(util.ResolvePath(util.StringSplit(dataFolder, ",")[0]), "mini.options")
+func miniOptionsFilePath(dataFolders string) string {
+	return miniDataPath(dataFolders, "mini.options")
+}
+
+// miniDataPath returns the path of name under the first -dir folder.
+func miniDataPath(dataFolders, name string) string {
+	return filepath.Join(util.ResolvePath(util.StringSplit(dataFolders, ",")[0]), name)
+}
+
+// warnIfOldMiniDataPath tells about a folder of an earlier version, which
+// joined name to the whole -dir list.
+func warnIfOldMiniDataPath(dataFolders, name string) {
+	path := miniDataPath(dataFolders, name)
+	if old := filepath.Join(dataFolders, name); old != path && util.FolderExists(old) {
+		glog.Warningf("the %s files in %s are not used: stop mini and move them to %s", name, old, path)
+	}
 }
 
 // loadMiniConfigurationFile reads the mini.options file and returns parsed options
@@ -1754,9 +1768,7 @@ func runMini(cmd *Command, args []string) bool {
 
 	// Mirror weed server: fall back to -volume.disk so the filer's default
 	// disk type still tags metadata-log assigns when only -volume.disk is set.
-	if *miniFilerOptions.diskType == "" && *miniOptions.v.diskType != "" {
-		miniFilerOptions.diskType = miniOptions.v.diskType
-	}
+	miniFilerOptions.diskType = embeddedFilerDiskType(miniFilerDisk, miniOptions.v.diskType)
 
 	// One monitor serves every server in this process, so it is started once
 	// here, before any of them; their own -memoryRefusePercent options are
@@ -2168,7 +2180,8 @@ func startMiniAdminWithWorker(allServicesReady chan struct{}) {
 	// Create data directory if specified
 	if *miniAdminOptions.dataDir == "" {
 		// Use a subdirectory in the main data folder
-		*miniAdminOptions.dataDir = filepath.Join(*miniDataFolders, "admin")
+		*miniAdminOptions.dataDir = miniDataPath(*miniDataFolders, "admin")
+		warnIfOldMiniDataPath(*miniDataFolders, "admin")
 	}
 
 	// Normalize URL prefix the same way `weed admin` does.
@@ -2229,7 +2242,8 @@ func startMiniAdminWithWorker(allServicesReady chan struct{}) {
 	}
 
 	// Start consolidated worker runtime (both standard and plugin runtimes)
-	workerDir := filepath.Join(*miniDataFolders, "worker")
+	workerDir := miniDataPath(*miniDataFolders, "worker")
+	warnIfOldMiniDataPath(*miniDataFolders, "worker")
 	if err := os.MkdirAll(workerDir, 0755); err != nil {
 		glog.Fatalf("Failed to create unified worker directory: %v", err)
 	}

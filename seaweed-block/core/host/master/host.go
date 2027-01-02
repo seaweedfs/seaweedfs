@@ -198,8 +198,9 @@ type Host struct {
 	noWork sync.Map
 	// noWorkChanges counts Store and Delete of noWork (the product loop's skip key).
 	noWorkChanges atomic.Uint64
-	// unknownVolumes are the ones that LeaveUnknownVolume has logged.
-	unknownVolumes sync.Map
+	// whatStays has the lines of the last LogWhatStays. Only the launcher loop
+	// uses it.
+	whatStays map[string]bool
 	// loopSkip is the product loop's last full no-op tick (workspaceMu held).
 	loopSkip productLoopSkip
 	// placementsVerified has the number of replicas of each volume whose

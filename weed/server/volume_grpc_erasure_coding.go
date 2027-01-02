@@ -123,8 +123,9 @@ func (vs *VolumeServer) VolumeEcShardsGenerate(ctx context.Context, req *volume_
 	// harmless (the extra data is simply not indexed).
 	//
 	// The .ecx is staged and renamed into place only after the shards are
-	// synced: the loader drops shards that have no .ecx while the .dat is
-	// still there, so a crash mid-encode never leaves a mountable set.
+	// synced and the .vif has their layout: the loader drops shards that have
+	// no .ecx while the .dat is still there, so a crash mid-encode never
+	// leaves a mountable set.
 	if err := erasure_coding.WriteSortedFileFromIdx(v.IndexFileName(), ".ecx.tmp"); err != nil {
 		return nil, fmt.Errorf("WriteSortedFileFromIdx %s: %v", v.IndexFileName(), err)
 	}
@@ -133,12 +134,6 @@ func (vs *VolumeServer) VolumeEcShardsGenerate(ctx context.Context, req *volume_
 	ecBitrot, err := erasure_coding.WriteEcFiles(baseFileName, ecCtx)
 	if err != nil {
 		return nil, fmt.Errorf("WriteEcFiles %s: %v", baseFileName, err)
-	}
-	if err := os.Rename(stagedEcxFileName, v.IndexFileName()+".ecx"); err != nil {
-		return nil, fmt.Errorf("publish %s.ecx: %v", v.IndexFileName(), err)
-	}
-	if err := util.FsyncDir(filepath.Dir(v.IndexFileName())); err != nil {
-		return nil, fmt.Errorf("sync dir of %s.ecx: %v", v.IndexFileName(), err)
 	}
 	// Persist the generation-0 bitrot checksum sidecar (<base>.ecsum) alongside
 	// the shards so it travels with them during distribution (copy_ecsum_file).
@@ -185,6 +180,13 @@ func (vs *VolumeServer) VolumeEcShardsGenerate(ctx context.Context, req *volume_
 		// config is already on disk, so do not clean up the generated
 		// shard files; a restart will find them and the matching metadata.
 		glog.Warningf("SaveVolumeInfo %s saved but not crash-durable: %v", baseFileName, err)
+	}
+
+	if err := os.Rename(stagedEcxFileName, v.IndexFileName()+".ecx"); err != nil {
+		return nil, fmt.Errorf("publish %s.ecx: %v", v.IndexFileName(), err)
+	}
+	if err := util.FsyncDir(filepath.Dir(v.IndexFileName())); err != nil {
+		return nil, fmt.Errorf("sync dir of %s.ecx: %v", v.IndexFileName(), err)
 	}
 
 	shouldCleanup = false
@@ -1513,7 +1515,11 @@ func (vs *VolumeServer) VolumeEcBlobDelete(ctx context.Context, req *volume_serv
 	// server resolves the volume through the first runtime, so it records
 	// last: a failure on any other leaves it live and the retry fans out again.
 	var pending []*erasure_coding.EcVolume
-	for i, localEcVolume := range vs.store.FindAllEcVolumes(needle.VolumeId(req.VolumeId)) {
+	localEcVolumes := vs.store.FindAllEcVolumes(needle.VolumeId(req.VolumeId))
+	if len(localEcVolumes) == 0 {
+		return nil, status.Errorf(codes.NotFound, "ec volume %d not found", req.VolumeId)
+	}
+	for i, localEcVolume := range localEcVolumes {
 		live, err := isLiveInLocalEcVolume(localEcVolume, req, i > 0)
 		if err != nil {
 			return nil, err

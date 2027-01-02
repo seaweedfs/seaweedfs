@@ -1406,11 +1406,13 @@ fn with_offset_retry(
 }
 
 fn needle_expired(n: &Needle) -> bool {
-    let Some(ttl) = n.ttl.as_ref().filter(|_| n.has_ttl()) else {
-        return false;
-    };
+    n.ttl.as_ref().is_some_and(|ttl| needle_outlived(n, ttl))
+}
+
+/// Whether `n` is past `ttl`, counted from its append time.
+fn needle_outlived(n: &Needle, ttl: &crate::storage::needle::ttl::TTL) -> bool {
     let ttl_minutes = ttl.minutes();
-    if ttl_minutes == 0 || !n.has_last_modified_date() {
+    if !n.has_ttl() || ttl_minutes == 0 || !n.has_last_modified_date() {
         return false;
     }
     let written_at_ns = if n.append_at_ns != 0 {
@@ -1429,20 +1431,12 @@ fn needle_expired(n: &Needle) -> bool {
 }
 
 /// Applies the volume TTL when the volume has one, and otherwise the needle's
-/// own TTL the way reads do.
-fn vacuum_ttl_expired(
-    n: &Needle,
-    volume_ttl: &crate::storage::needle::ttl::TTL,
-    now_secs: u64,
-) -> bool {
-    if !n.has_ttl() {
-        return false;
-    }
-    let ttl_minutes = volume_ttl.minutes();
-    if ttl_minutes == 0 {
+/// own TTL, both counted the way reads do.
+fn vacuum_ttl_expired(n: &Needle, volume_ttl: &crate::storage::needle::ttl::TTL) -> bool {
+    if volume_ttl.minutes() == 0 {
         return needle_expired(n);
     }
-    n.last_modified > 0 && now_secs >= n.last_modified + (ttl_minutes as u64) * 60
+    needle_outlived(n, volume_ttl)
 }
 
 /// What the heartbeat reports about a loaded volume's files.
@@ -1588,10 +1582,6 @@ impl CompactionJob {
 
         // Build new index in memory
         let mut new_nm = CompactNeedleMap::new();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
 
         let mut copied = LiveTally::default();
         let mut expired = LiveTally::default();
@@ -1668,7 +1658,7 @@ impl CompactionJob {
                 continue;
             }
 
-            if vacuum_ttl_expired(&n, &self.super_block.ttl, now) {
+            if vacuum_ttl_expired(&n, &self.super_block.ttl) {
                 expired.add(size);
                 debug!(
                     volume_id = self.id.0,
@@ -2318,6 +2308,14 @@ impl VolumeIo {
         self.last_write_append_at_ns = append_at_ns;
         self.last_write_needle_key = id;
         self.last_write_deleted = false;
+    }
+
+    /// Lets go of what a failed load has opened, as Go's `load` does.
+    fn drop_handles(&mut self) {
+        self.nm = None;
+        self.dat_file = None;
+        self.dat_reader = None;
+        self.remote_dat_file = None;
     }
 }
 
@@ -5263,19 +5261,36 @@ impl Volume {
     /// order as a durable write; the write guards are dropped for each flush
     /// as in write_synced_run, so reads do not wait on the fsync.
     pub fn delete_needle(&self, n: &mut Needle, fsync: bool) -> Result<Size, VolumeError> {
+        self.delete_needle_appended_by(n, 0, fsync)
+    }
+
+    /// delete_needle that keeps a needle appended after `appended_by_ns`, unless
+    /// that is zero. With `fsync` it syncs in any case, so it also settles
+    /// earlier deletes.
+    pub fn delete_needle_appended_by(
+        &self,
+        n: &mut Needle,
+        appended_by_ns: u64,
+        fsync: bool,
+    ) -> Result<Size, VolumeError> {
         // A refused delete must not cancel a write that can still land.
         self.check_deletable()?;
-        self.cancel_pending_writes(n.id, n.cookie);
+        if appended_by_ns == 0 {
+            self.cancel_pending_writes(n.id, n.cookie);
+        }
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _writing = self.begin_writing();
         let staged = {
             let _guard = self.data_file_access_control.write_lock();
             let mut io = self.io.write().unwrap();
             self.check_deletable()?;
-            if !fsync {
-                return self.do_delete_request(&mut io, n, true);
+            let keep = appended_by_ns > 0 && self.is_appended_after(&io, n.id, appended_by_ns)?;
+            match (keep, fsync) {
+                (true, false) => return Ok(Size(0)),
+                (true, true) => None,
+                (false, false) => return self.do_delete_request(&mut io, n, true),
+                (false, true) => self.append_delete_request(&mut io, n)?,
             }
-            self.append_delete_request(&mut io, n)?
         };
         // An already-deleted needle still syncs: an earlier delete may have
         // skipped it.
@@ -5304,6 +5319,23 @@ impl Volume {
             self.check_read_write_error(None);
         }
         Ok(size)
+    }
+
+    /// Whether the live needle was appended after `ns`, or may have been: a
+    /// version before 3 records no append time.
+    fn is_appended_after(&self, io: &VolumeIo, id: NeedleId, ns: u64) -> Result<bool, VolumeError> {
+        let Some(nm) = io.nm.as_ref() else {
+            return Ok(false);
+        };
+        let Some(nv) = self.lookup(nm, id)?.filter(|nv| !nv.size.is_deleted()) else {
+            return Ok(false);
+        };
+        if self.version() < VERSION_3 {
+            return Ok(true);
+        }
+        let mut live = Needle::default();
+        self.read_needle_meta_at_unlocked(io, &mut live, nv.offset.to_actual_offset(), nv.size)?;
+        Ok(live.append_at_ns > ns)
     }
 
     pub fn check_deletable(&self) -> Result<(), VolumeError> {
@@ -8077,9 +8109,63 @@ impl Volume {
             self.last_modified_ts_seconds.load(Ordering::Relaxed) != 0 && !io.last_write_deleted;
         let load_result = self.load_io(&mut io, true, false, 0, self.version());
         io.keep_last_modified_ts_on_load = false;
+        if load_result.is_err() {
+            io.drop_handles();
+        }
         load_result?;
 
         Ok(())
+    }
+
+    /// Loads a volume again, in the background, whose commit failed after its files
+    /// were closed, as when the process is out of open files. Until then the volume
+    /// serves nothing, though its files are whole. Mirrors Go's
+    /// `reopenAfterFailedCommit`.
+    pub(crate) fn reopen_after_failed_commit(self: &Arc<Self>) {
+        if self.io.read().unwrap().nm.is_some() {
+            return;
+        }
+        let volume = Arc::downgrade(self);
+        let retry = move || {
+            let mut wait = Duration::from_millis(100);
+            loop {
+                std::thread::sleep(wait);
+                // Gone once the volume is unmounted or deleted.
+                let Some(v) = volume.upgrade() else { return };
+                let Err(e) = v.reopen() else { return };
+                warn!(
+                    "volume {} is still closed after a failed vacuum commit: {}",
+                    v.id, e
+                );
+                if wait < Duration::from_secs(60) {
+                    wait *= 2;
+                }
+            }
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name(format!("reopen-{}", self.id))
+            .spawn(retry)
+        {
+            warn!("volume {} stays closed: {}", self.id, e);
+        }
+    }
+
+    fn reopen(&self) -> Result<(), VolumeError> {
+        let _claim = self.claim_compaction()?;
+        let _sync_guard = self.data_file_sync_lock.lock().unwrap();
+        let _lease = self.data_file_access_control.write_lock();
+        // A delete that failed half way leaves the volume unavailable.
+        if self.is_closed() || self.io_unavailable.is_set() || self.io.read().unwrap().nm.is_some()
+        {
+            return Ok(());
+        }
+        self.reconcile_compact_state()?;
+        let mut io = self.io.write().unwrap();
+        let loaded = self.load_io(&mut io, true, false, 0, self.version());
+        if loaded.is_err() {
+            io.drop_handles();
+        }
+        loaded
     }
 
     /// The largest needle id this vacuum could erase, live or deleted, and the
@@ -11534,6 +11620,69 @@ mod tests {
             .unwrap();
         assert_eq!(size.0, 0);
         assert_eq!(v.sync_counts_for_test(), (1, 1));
+    }
+
+    #[test]
+    fn test_delete_needle_appended_by_keeps_a_needle_without_append_time() {
+        for version in [VERSION_1, VERSION_2] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            let v = Volume::new(
+                dir,
+                dir,
+                VolumeId(1),
+                NeedleMapKind::InMemory,
+                &VolumeSpec {
+                    version,
+                    ..VolumeSpec::default()
+                },
+            )
+            .unwrap();
+            v.write_needle(&mut batch_needle(1, 0xaa, b"payload"), true, false)
+                .unwrap();
+
+            let delete = |appended_by_ns| {
+                v.delete_needle_appended_by(&mut batch_needle(1, 0xaa, b""), appended_by_ns, false)
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(delete(u64::MAX), 0);
+            assert!(delete(0) > 0);
+        }
+    }
+
+    #[test]
+    fn test_delete_needle_appended_by_keeps_a_later_write() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+        let write = |data: &[u8]| {
+            let mut writes = vec![(batch_needle(1, 0xaa, data), false)];
+            assert!(
+                v.write_needles_grouped(&mut writes)
+                    .iter()
+                    .all(|r| r.is_ok())
+            );
+            v.io.read().unwrap().last_append_at_ns
+        };
+        let compared = write(b"payload");
+        let rewritten = write(b"rewritten");
+        let delete = |appended_by_ns, fsync| {
+            v.delete_needle_appended_by(&mut batch_needle(1, 0xaa, b""), appended_by_ns, fsync)
+                .unwrap()
+                .0
+        };
+
+        assert_eq!(delete(compared, false), 0);
+        assert_eq!(v.sync_counts_for_test(), (0, 0));
+        assert_eq!(delete(compared, true), 0);
+        assert_eq!(v.sync_counts_for_test(), (1, 1));
+        let mut n = batch_needle(1, 0xaa, b"");
+        v.read_needle(&mut n).unwrap();
+        assert_eq!(n.data, b"rewritten");
+
+        assert!(delete(rewritten, false) > 0);
+        assert!(v.read_needle(&mut batch_needle(1, 0xaa, b"")).is_err());
     }
 
     /// A durable delete flushes with the write guards dropped, so a read of
@@ -16230,46 +16379,33 @@ mod tests {
             n.set_has_last_modified_date();
             n
         };
-        let secs = now.as_secs();
-        assert!(!vacuum_ttl_expired(&Needle::default(), &ttl_1h, secs));
-        assert!(!vacuum_ttl_expired(
-            &ttl_needle(ttl_7d, 3600),
-            &TTL::EMPTY,
-            secs
-        ));
-        assert!(vacuum_ttl_expired(
-            &ttl_needle(ttl_1h, 7200),
-            &TTL::EMPTY,
-            secs
-        ));
+        assert!(!vacuum_ttl_expired(&Needle::default(), &ttl_1h));
+        assert!(!vacuum_ttl_expired(&ttl_needle(ttl_7d, 3600), &TTL::EMPTY));
+        assert!(vacuum_ttl_expired(&ttl_needle(ttl_1h, 7200), &TTL::EMPTY));
         assert!(!vacuum_ttl_expired(
             &ttl_needle(TTL::EMPTY, 172800),
-            &TTL::EMPTY,
-            secs
+            &TTL::EMPTY
         ));
-        assert!(!vacuum_ttl_expired(
-            &ttl_needle(ttl_1h, 1800),
-            &ttl_1h,
-            secs
-        ));
-        assert!(vacuum_ttl_expired(&ttl_needle(ttl_7d, 7200), &ttl_1h, secs));
+        assert!(!vacuum_ttl_expired(&ttl_needle(ttl_1h, 1800), &ttl_1h));
+        assert!(vacuum_ttl_expired(&ttl_needle(ttl_7d, 7200), &ttl_1h));
         let without_append_time = |mut n: Needle| {
             n.append_at_ns = 0;
             n
         };
         assert!(!vacuum_ttl_expired(
             &without_append_time(ttl_needle(ttl_7d, 3600)),
-            &TTL::EMPTY,
-            secs
+            &TTL::EMPTY
         ));
         assert!(vacuum_ttl_expired(
             &without_append_time(ttl_needle(ttl_1h, 7200)),
-            &TTL::EMPTY,
-            secs
+            &TTL::EMPTY
         ));
         let mut far_future = without_append_time(ttl_needle(ttl_1h, 0));
         far_future.last_modified = (1 << 40) - 1;
-        assert!(!vacuum_ttl_expired(&far_future, &TTL::EMPTY, secs));
+        assert!(!vacuum_ttl_expired(&far_future, &TTL::EMPTY));
+        let mut old_modified_time = ttl_needle(ttl_1h, 1800);
+        old_modified_time.last_modified -= 7200;
+        assert!(!vacuum_ttl_expired(&old_modified_time, &ttl_1h));
     }
 
     #[test]
@@ -19468,6 +19604,94 @@ mod tests {
         fs::remove_dir(v.file_name(".rdb")).unwrap();
         v.commit_compact().unwrap();
         assert_eq!(read(&v), b"data");
+    }
+
+    /// A commit that fails after it closed the files leaves a volume that serves
+    /// again once the cause is gone, without a restart.
+    #[test]
+    fn test_volume_reopens_after_failed_vacuum_commit() {
+        for kind in [NeedleMapKind::InMemory, NeedleMapKind::Redb] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            let mut v = Volume::new(dir, dir, VolumeId(1), kind, &VolumeSpec::default()).unwrap();
+            for id in 1..=3 {
+                write_test_needle(&mut v, id, b"data");
+            }
+            let needle = |id: u64| Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0x12345678),
+                ..Needle::default()
+            };
+            v.delete_needle(&mut needle(1), false).unwrap();
+            v.compact_by_index(0, 0, |_| true).unwrap();
+            // the commit marker cannot be written
+            fs::create_dir(v.file_name(".cpc")).unwrap();
+            let v = Arc::new(v);
+            assert!(v.commit_compact().is_err());
+            assert!(matches!(
+                v.read_needle(&mut needle(3)),
+                Err(VolumeError::NoIndex(_))
+            ));
+
+            v.reopen_after_failed_commit();
+            fs::remove_dir(v.file_name(".cpc")).unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while v.read_needle(&mut needle(3)).is_err() {
+                assert!(Instant::now() < deadline, "{kind:?}: still closed");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(v.read_needle(&mut needle(1)).is_err());
+            v.read_needle(&mut needle(2)).unwrap();
+            let mut added = Needle {
+                data: b"more".to_vec(),
+                data_size: 4,
+                ..needle(4)
+            };
+            v.write_needle(&mut added, true, false).unwrap();
+            v.read_needle(&mut needle(4)).unwrap();
+            assert!(!v.is_compacting());
+        }
+    }
+
+    /// The load of a read-only volume opens the index before the .dat. One that fails
+    /// in between leaves no volume that passes for loaded.
+    #[test]
+    fn test_read_only_volume_reopens_after_failed_reload() {
+        const ID: VolumeId = VolumeId(9187);
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let spec = VolumeSpec::default();
+        let mut v = Volume::new(dir, dir, ID, NeedleMapKind::InMemory, &spec).unwrap();
+        write_test_needle(&mut v, 1, b"data");
+        v.set_read_only_persist(false, true).unwrap();
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        let (cpd, kept) = (v.file_name(".cpd"), v.file_name(".kept"));
+        let _hook = commit_swap_hook::register(ID, {
+            let kept = kept.clone();
+            move || {
+                fs::copy(&cpd, &kept).unwrap();
+                fs::write(&cpd, [0xff; 64]).unwrap(); // no super block
+            }
+        });
+        let v = Arc::new(v);
+        assert!(v.commit_compact().is_err());
+        assert!(v.io.read().unwrap().nm.is_none());
+
+        fs::rename(&kept, v.file_name(".dat")).unwrap();
+        v.reopen_after_failed_commit();
+
+        let mut needle = Needle {
+            id: NeedleId(1),
+            ..Needle::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while v.read_needle(&mut needle).is_err() {
+            assert!(Instant::now() < deadline, "still closed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(needle.data, b"data");
+        assert!(v.is_read_only());
     }
 
     /// With no .cpc marker, leftover .cpd/.cpx are an abandoned generation;

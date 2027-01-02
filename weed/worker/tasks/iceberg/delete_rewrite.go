@@ -212,47 +212,6 @@ func manifestEntryFileSeqNum(entry iceberg.ManifestEntry) *int64 {
 	return manifestEntrySeqNum(entry)
 }
 
-func writeManifestWithContent(
-	filename string,
-	version int,
-	spec iceberg.PartitionSpec,
-	schema *iceberg.Schema,
-	snapshotID int64,
-	entries []iceberg.ManifestEntry,
-	content iceberg.ManifestContent,
-) (iceberg.ManifestFile, []byte, error) {
-	var manifestBuf bytes.Buffer
-	w, err := iceberg.NewManifestWriter(version, &manifestBuf, spec, schema, snapshotID,
-		iceberg.WithManifestWriterContent(content))
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, entry := range entries {
-		var addErr error
-		switch entry.Status() {
-		case iceberg.EntryStatusADDED:
-			addErr = w.Add(entry)
-		case iceberg.EntryStatusEXISTING:
-			addErr = w.Existing(entry)
-		case iceberg.EntryStatusDELETED:
-			addErr = w.Delete(entry)
-		default:
-			addErr = fmt.Errorf("unexpected manifest entry status: %v", entry.Status())
-		}
-		if addErr != nil {
-			return nil, nil, addErr
-		}
-	}
-	if err := w.Close(); err != nil {
-		return nil, nil, err
-	}
-	mf, err := w.ToManifestFile(filename, int64(manifestBuf.Len()))
-	if err != nil {
-		return nil, nil, err
-	}
-	return mf, manifestBuf.Bytes(), nil
-}
-
 func writePositionDeleteFile(rows []positionDeleteRow) ([]byte, error) {
 	var buf bytes.Buffer
 	writer := parquet.NewWriter(&buf, parquet.SchemaOf(new(positionDeleteRow)))

@@ -233,6 +233,7 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 		v.DataBackend = backend.NewDiskFile(dataFile)
 	} else {
 		if createDatIfMissing {
+			v.datCreated = true
 			v.DataBackend, err = backend.CreateVolumeFile(v.FileName(".dat"), preallocate, v.MemoryMapMaxSizeMb)
 		} else {
 			return fmt.Errorf("volume data file %s does not exist", v.FileName(".dat"))
@@ -486,9 +487,8 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 		}
 	}
 
-	stats.VolumeServerVolumeGauge.WithLabelValues(v.Collection, "volume").Inc()
-
 	if err == nil {
+		stats.VolumeServerVolumeGauge.WithLabelValues(v.Collection, "volume").Inc()
 		hasLoadedVolume = true
 	}
 

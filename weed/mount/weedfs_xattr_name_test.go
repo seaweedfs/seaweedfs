@@ -14,7 +14,7 @@ import (
 func TestSetxattrNameNotUTF8KeepsUnwrittenData(t *testing.T) {
 	wfs, fh, fake := newAppendFlush(t, true)
 	in := &fuse.SetXAttrIn{InHeader: fuse.InHeader{NodeId: fh.inode}}
-	if code := wfs.SetXAttr(nil, in, "user.caf\xe9", []byte("v")); code != fuse.Status(syscall.EILSEQ) {
+	if code := wfs.SetXAttr(nil, in, "user.name\xe9", []byte("v")); code != fuse.Status(syscall.EILSEQ) {
 		t.Errorf("fsetxattr = %v, want EILSEQ", code)
 	}
 	if got := flushAppendHandle(wfs, fh); got != fuse.OK {

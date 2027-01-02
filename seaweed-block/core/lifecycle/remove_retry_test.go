@@ -13,6 +13,7 @@ func TestFailedRemoveKeepsRecordForRetry(t *testing.T) {
 			dir := t.TempDir()
 			var remove func() error
 			var present func() (record, snapshot bool)
+			wasDeleted := func() bool { return false }
 			switch kind {
 			case "node":
 				s, err := OpenNodeInventoryStore(dir)
@@ -39,9 +40,11 @@ func TestFailedRemoveKeepsRecordForRetry(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := s.CreateVolume(VolumeSpec{VolumeID: "v", SizeBytes: 1 << 20, ReplicationFactor: 1}); err != nil {
+				rec, err := s.CreateVolume(VolumeSpec{VolumeID: "v", SizeBytes: 1 << 20, ReplicationFactor: 1})
+				if err != nil {
 					t.Fatal(err)
 				}
+				wasDeleted = func() bool { return s.WasDeleted(VolumeIdentity{"v", rec.Spec.LayoutID}) }
 				remove = func() error { return s.DeleteVolume("v") }
 				present = func() (bool, bool) { _, a := s.GetVolume("v"); _, b := s.GetVolumeSnapshot("v"); return a, b }
 			}
@@ -62,6 +65,9 @@ func TestFailedRemoveKeepsRecordForRetry(t *testing.T) {
 			}
 			if record, snapshot := present(); !record || !snapshot {
 				t.Fatalf("failed removal hid retry state: record=%v snapshot=%v", record, snapshot)
+			}
+			if wasDeleted() {
+				t.Fatal("a failed removal counts as a deletion")
 			}
 			if err := os.Remove(blocker); err != nil {
 				t.Fatal(err)

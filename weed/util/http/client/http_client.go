@@ -69,8 +69,14 @@ func (httpClient *HTTPClient) Close() {
 	}
 }
 
+// BeforeRequest, when set, may change each request that Do sends.
+var BeforeRequest func(req *http.Request)
+
 func (httpClient *HTTPClient) Do(req *http.Request) (*http.Response, error) {
 	req.URL.Scheme = httpClient.GetHttpScheme()
+	if BeforeRequest != nil {
+		BeforeRequest(req)
+	}
 	return httpClient.Client.Do(req)
 }
 

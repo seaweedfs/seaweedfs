@@ -68,6 +68,7 @@ type reuseManifestVolume struct {
 	mu          sync.Mutex
 	blobs       map[string][]byte
 	uploads     int
+	reads       int
 	syncUploads int
 }
 
@@ -75,6 +76,12 @@ func (v *reuseManifestVolume) uploadCount() int {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.uploads
+}
+
+func (v *reuseManifestVolume) readCount() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.reads
 }
 
 func newReuseManifestServer(t *testing.T, store filer.FilerStore) (*FilerServer, *reuseManifestVolume) {
@@ -85,6 +92,7 @@ func newReuseManifestServer(t *testing.T, store filer.FilerStore) (*FilerServer,
 		fid := filer.ChunkIdentity(strings.TrimPrefix(r.URL.Path, "/"))
 		if r.Method == http.MethodGet {
 			volume.mu.Lock()
+			volume.reads++
 			data, found := volume.blobs[fid]
 			volume.mu.Unlock()
 			if !found {
@@ -189,6 +197,40 @@ func TestCreateEntryFsyncCoversTheManifest(t *testing.T) {
 			require.Zero(t, synced)
 		}
 	}
+}
+
+// A new file replaces nothing, and a renamed one has the chunks that it had: neither has
+// to know what the manifests of the file hold.
+func TestNewAndRenamedFilesLeaveTheirManifestsUnread(t *testing.T) {
+	fs, volume := newReuseManifestServer(t, newRenameTestStore())
+	ctx := context.Background()
+	create := func(entry *filer_pb.Entry) {
+		t.Helper()
+		resp, err := fs.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: "/test", Entry: entry})
+		require.NoError(t, err)
+		require.Empty(t, resp.Error)
+	}
+	rename := func(from, to string) {
+		t.Helper()
+		_, err := fs.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: "/test", OldName: from, NewDirectory: "/test", NewName: to})
+		require.NoError(t, err)
+	}
+	create(walEntry(filer.SmallChunkManifestBatch + 10))
+	require.Zero(t, volume.readCount(), "create")
+	rename("wal.log", "wal.1")
+	require.Zero(t, volume.readCount(), "rename")
+	empty := walEntry(0)
+	empty.Name = "wal.2"
+	create(empty)
+	rename("wal.1", "wal.2")
+	require.Zero(t, volume.readCount(), "rename over an empty file")
+
+	stored, err := fs.filer.FindEntry(ctx, "/test/wal.2")
+	require.NoError(t, err)
+	require.True(t, filer.HasChunkManifest(stored.GetChunks()))
+	fs.filer.FileIdDeletionQueue.Consume(func(fileIds []string) {
+		t.Errorf("%d chunks are deleted", len(fileIds))
+	})
 }
 
 // A client that keeps its own chunk list, such as the Hadoop client, lists

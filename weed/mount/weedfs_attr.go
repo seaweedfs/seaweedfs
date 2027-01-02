@@ -2,8 +2,10 @@ package mount
 
 import (
 	"context"
+	"maps"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -647,15 +649,17 @@ func withPeersMode(input *fuse.SetAttrIn, was uint32, entry *filer_pb.Entry) *fu
 }
 
 func (wfs *WFS) setRootAttr(out *fuse.AttrOut) {
-	now := uint64(time.Now().Unix())
+	// To the nanosecond: to an NFS client, two changes at the same time are one.
+	now := time.Now()
+	sec, nsec := uint64(now.Unix()), uint32(now.Nanosecond())
 	out.AttrValid = 119
 	out.Ino = 1
 	setBlksize(&out.Attr, blockSize)
 	out.Uid = wfs.option.MountUid
 	out.Gid = wfs.option.MountGid
-	out.Mtime = now
-	out.Ctime = now
-	out.Atime = now
+	out.Mtime, out.Mtimensec = sec, nsec
+	out.Ctime, out.Ctimensec = sec, nsec
+	out.Atime, out.Atimensec = sec, nsec
 	out.Mode = toSyscallType(os.ModeDir) | uint32(wfs.option.MountMode)
 	out.Nlink = 2
 }
@@ -767,6 +771,14 @@ func (wfs *WFS) touchDirFor(dirPath util.FullPath, fh *FileHandle) {
 		go wfs.invalidateKernelListingsOf(inodes)
 	}
 	now := time.Now()
+	if wfs.option.NfsExport {
+		// A peer's change can show a time from a clock ahead (touchDirForPeer).
+		// Kept past the save, for the next change to move past it as well.
+		if shown, ok := wfs.dirMtimeOverlay(inodes[0]); ok && !now.After(shown) {
+			now = shown.Add(time.Nanosecond)
+			wfs.setDirMtime(inodes[0], now)
+		}
+	}
 	if wfs.option.WritebackCache {
 		for _, inode := range inodes {
 			wfs.setDirMtime(inode, now)
@@ -912,6 +924,16 @@ func (wfs *WFS) dirMtimeOverlay(inode uint64) (t time.Time, ok bool) {
 			t, ok = kept, true
 		}
 	}
+	if wfs.option.NfsExport {
+		if path, status := wfs.inodeToPath.GetPath(inode); status == fuse.OK {
+			wfs.dirMtimeMu.Lock()
+			kept, found := wfs.peerDirTimes[path]
+			wfs.dirMtimeMu.Unlock()
+			if found && (!ok || kept.After(t)) {
+				t, ok = kept, true
+			}
+		}
+	}
 	return t, ok
 }
 
@@ -950,19 +972,110 @@ const dirMtimeMapMaxSize = 8192
 func (wfs *WFS) setDirMtime(inode uint64, t time.Time) {
 	wfs.dirMtimeMu.Lock()
 	defer wfs.dirMtimeMu.Unlock()
+	wfs.setDirMtimeLocked(inode, t)
+}
+
+func (wfs *WFS) setDirMtimeLocked(inode uint64, t time.Time) {
 	if wfs.dirMtimeMap == nil {
 		wfs.dirMtimeMap = make(map[uint64]time.Time)
 	}
-	if kept, found := wfs.dirMtimeMap[inode]; found && !t.After(kept) {
+	keepDirTime(wfs.dirMtimeMap, inode, t)
+}
+
+func keepDirTime[K comparable](times map[K]time.Time, key K, t time.Time) {
+	kept, found := times[key]
+	if found && !t.After(kept) {
 		return // a later time is kept already, as when saves fail out of order
 	}
-	if len(wfs.dirMtimeMap) >= dirMtimeMapMaxSize {
-		for k := range wfs.dirMtimeMap {
-			delete(wfs.dirMtimeMap, k)
+	if !found && len(times) >= dirMtimeMapMaxSize {
+		for k := range times {
+			delete(times, k)
 			break
 		}
 	}
-	wfs.dirMtimeMap[inode] = t
+	times[key] = t
+}
+
+// touchDirForPeer moves the times of a directory in which another client added
+// or removed a name, by the event at tsNs. An NFS client keeps a listing until
+// the directory's times move, and the filer moves them for no such change. They
+// are not saved: every mount that exports the directory would write them.
+func (wfs *WFS) touchDirForPeer(dirPath util.FullPath, tsNs int64) {
+	now := time.Now()
+	// The times to move past can be from the filer's clock, and that be ahead.
+	if at := time.Unix(0, tsNs); at.After(now) {
+		now = at
+	}
+	wfs.dirMtimeMu.Lock()
+	defer wfs.dirMtimeMu.Unlock()
+	// A rename made here is applied ahead of the events before it.
+	for _, rename := range wfs.movedDirs {
+		if rename.from == dirPath && rename.tsNs > tsNs {
+			dirPath, tsNs = rename.to, rename.tsNs
+		}
+	}
+	inodes := wfs.inodeToPath.InodesOf(dirPath)
+	for _, inode := range inodes {
+		wfs.setDirMtimeLocked(inode, now)
+	}
+	if len(inodes) > 0 {
+		return
+	}
+	// The kernel forgot the directory, or never asked for it. An NFS client can
+	// have its listing all the same.
+	if wfs.peerDirTimes == nil {
+		wfs.peerDirTimes = make(map[util.FullPath]time.Time)
+	}
+	keepDirTime(wfs.peerDirTimes, dirPath, now)
+}
+
+const dirRenamesMaxSize = 1024
+
+// dirRename is a rename of a directory, at the log position tsNs.
+type dirRename struct {
+	from, to util.FullPath
+	tsNs     int64
+}
+
+// noteDirRename is for a rename applied here ahead of the events before it,
+// which come for the old name (touchDirForPeer). Call it before movePeerDirTime.
+func (wfs *WFS) noteDirRename(from, to util.FullPath, tsNs int64) {
+	if !wfs.option.NfsExport || tsNs == 0 {
+		return
+	}
+	wfs.dirMtimeMu.Lock()
+	defer wfs.dirMtimeMu.Unlock()
+	if len(wfs.movedDirs) >= dirRenamesMaxSize {
+		wfs.movedDirs = slices.Delete(wfs.movedDirs, 0, dirRenamesMaxSize/4)
+	}
+	wfs.movedDirs = append(wfs.movedDirs, dirRename{from: from, to: to, tsNs: tsNs})
+}
+
+// movePeerDirTime is for a renamed directory. Those below it have events of
+// their own.
+func (wfs *WFS) movePeerDirTime(from, to util.FullPath) {
+	wfs.dirMtimeMu.Lock()
+	defer wfs.dirMtimeMu.Unlock()
+	wfs.movePeerDirTimeLocked(from, to)
+}
+
+// movePeerDirTimesBelow is for a renamed directory when the events of those
+// below it are lost. The known ones are moved, or left, one by one.
+func (wfs *WFS) movePeerDirTimesBelow(from, to util.FullPath, known map[util.FullPath]pathBelow) {
+	wfs.dirMtimeMu.Lock()
+	defer wfs.dirMtimeMu.Unlock()
+	for _, path := range slices.Collect(maps.Keys(wfs.peerDirTimes)) {
+		if _, found := known[path]; !found && path.IsUnder(from) {
+			wfs.movePeerDirTimeLocked(path, to+path[len(from):])
+		}
+	}
+}
+
+func (wfs *WFS) movePeerDirTimeLocked(from, to util.FullPath) {
+	if t, found := wfs.peerDirTimes[from]; found {
+		delete(wfs.peerDirTimes, from)
+		keepDirTime(wfs.peerDirTimes, to, t)
+	}
 }
 
 // applyInMemoryDirMtime overlays the in-memory mtime/ctime onto fuse.Attr
@@ -1006,9 +1119,13 @@ func (wfs *WFS) forgetInMemoryTimes(inode uint64) {
 	delete(wfs.atimeMap, inode)
 	wfs.atimeMu.Unlock()
 
-	wfs.dirMtimeMu.Lock()
-	delete(wfs.dirMtimeMap, inode)
-	wfs.dirMtimeMu.Unlock()
+	// An NFS client that comes back to the directory must not find the times from
+	// before a change. A later directory with the number has later times itself.
+	if !wfs.option.NfsExport {
+		wfs.dirMtimeMu.Lock()
+		delete(wfs.dirMtimeMap, inode)
+		wfs.dirMtimeMu.Unlock()
+	}
 
 	wfs.removedDirMu.Lock()
 	delete(wfs.removedDirs, inode)
@@ -1172,6 +1289,22 @@ func (wfs *WFS) applyDirNlink(out *fuse.Attr, dirPath util.FullPath) {
 
 func chmod(existing uint32, mode uint32) uint32 {
 	return existing&^07777 | mode&07777
+}
+
+// inheritGroup passes on what a directory with the set-group-ID bit gives to a new
+// entry in it: its group, and the bit to a directory. The kernel leaves that to a
+// FUSE file system. A program of a caller outside that group does not run as it.
+func inheritGroup(dir, entry *filer_pb.Entry) {
+	if dir.GetAttributes().GetFileMode()&0o2000 == 0 {
+		return
+	}
+	attr := entry.Attributes
+	if entry.IsDirectory {
+		attr.FileMode |= 0o2000
+	} else if attr.FileMode&0o2010 == 0o2010 && attr.Uid != 0 && !inGroup(attr.Uid, attr.Gid, dir.Attributes.Gid) {
+		attr.FileMode &^= 0o2000
+	}
+	attr.Gid = dir.Attributes.Gid
 }
 
 const ownerWrite = 0o200

@@ -701,6 +701,7 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout, wait time.Duration) (
 		}
 		if resp != nil {
 			errorMessage = resp.Error
+			pb.NoteListedFiler(pb.ServerAddress(resp.LockHostMovedTo))
 			if resp.LockHostMovedTo != "" && !pb.ServerAddress(resp.LockHostMovedTo).Equals(previousHostFiler) {
 				// Only log if the host actually changed
 				glog.V(2).Infof("LOCK: Host changed from %s to %s for key=%s", previousHostFiler, resp.LockHostMovedTo, lock.key)
@@ -723,13 +724,19 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout, wait time.Duration) (
 		return err
 	})
 
-	if err != nil && !lock.hostFiler.Equals(lock.lc.seedFiler) {
+	if err != nil {
 		lock.consecutiveFailures++
-		// Fall back to seed filer after 3 consecutive connection failures
-		if lock.consecutiveFailures >= 3 {
-			glog.V(0).Infof("LOCK: Connection failed %d times for key=%s filer=%s, falling back to seed filer=%s",
-				lock.consecutiveFailures, lock.key, lock.hostFiler, lock.lc.seedFiler)
-			lock.hostFiler = lock.lc.seedFiler
+		// Go to the filer that the ring names now, or from that one to the seed filer.
+		next := lock.lc.hostForKey(lock.key)
+		if next.Equals(lock.hostFiler) {
+			next = lock.lc.seedFiler
+		}
+		// The seed filer only stands in for the ring, and may be gone for good.
+		onSeed := lock.hostFiler.Equals(lock.lc.seedFiler)
+		if !next.Equals(lock.hostFiler) && (onSeed || lock.consecutiveFailures >= 3) {
+			glog.V(0).Infof("LOCK: Connection failed %d times for key=%s filer=%s, going on with filer=%s",
+				lock.consecutiveFailures, lock.key, lock.hostFiler, next)
+			lock.hostFiler = next
 			lock.consecutiveFailures = 0
 		}
 	}

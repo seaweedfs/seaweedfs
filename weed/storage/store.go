@@ -310,6 +310,16 @@ func (s *Store) AddVolume(volumeId needle.VolumeId, collection string, needleMap
 	return e
 }
 
+// DiscardVolume takes back an AddVolume that nobody waits for any more. Files
+// that were there before it stay, unmounted.
+func (s *Store) DiscardVolume(vid needle.VolumeId) error {
+	v := s.findVolume(vid)
+	if v != nil && !v.datCreated {
+		return s.UnmountVolume(vid, v)
+	}
+	return s.DeleteVolume(vid, true, false, true)
+}
+
 func (s *Store) DeleteCollection(collection string) (e error) {
 	var errs []error
 	for _, location := range s.Locations {
@@ -1110,6 +1120,12 @@ func (s *Store) WriteNeedle(v *Volume, n *needle.Needle, checkCookie bool, fsync
 }
 
 func (s *Store) DeleteVolumeNeedle(i needle.VolumeId, n *needle.Needle, fsync bool) (Size, error) {
+	return s.DeleteVolumeNeedleAppendedBy(i, n, 0, fsync)
+}
+
+// DeleteVolumeNeedleAppendedBy keeps a needle appended after appendedByNs,
+// unless that is zero.
+func (s *Store) DeleteVolumeNeedleAppendedBy(i needle.VolumeId, n *needle.Needle, appendedByNs uint64, fsync bool) (Size, error) {
 	if v := s.findVolume(i); v != nil {
 		v.noWriteLock.RLock()
 		noWriteOrDelete := v.noWriteOrDelete
@@ -1117,7 +1133,13 @@ func (s *Store) DeleteVolumeNeedle(i needle.VolumeId, n *needle.Needle, fsync bo
 		if noWriteOrDelete {
 			return 0, fmt.Errorf("volume %d is read only", i)
 		}
-		size, err := v.deleteNeedle2(n, fsync)
+		var size Size
+		var err error
+		if appendedByNs > 0 {
+			size, err = v.syncDeleteAppendedBy(n, appendedByNs, fsync)
+		} else {
+			size, err = v.deleteNeedle2(n, fsync)
+		}
 		if err == nil || !v.closed.Load() {
 			return size, err
 		}

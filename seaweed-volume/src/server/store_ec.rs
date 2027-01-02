@@ -722,11 +722,11 @@ pub async fn delete_ec_shard_needle_distributed(
         local_shards,
         data_shards,
         encode_ts_ns,
-        refreshed_at,
+        lookup_failed,
         cached_locations,
     ) = locate_for_delete(state, vid, needle_id, |ecv, interval| {
         let (shard_id, _) = ecv.interval_to_shard_id_and_offset(interval);
-        let (cached_locations, refreshed_at) = ecv.shard_locations_snapshot();
+        let (cached_locations, _) = ecv.shard_locations_snapshot();
         (
             shard_id,
             ecv.collection.clone(),
@@ -735,7 +735,7 @@ pub async fn delete_ec_shard_needle_distributed(
             local_shard_ids(ecv),
             ecv.data_shards as usize,
             ecv.encode_ts_ns,
-            refreshed_at,
+            ecv.delete_lookup_failed_within(EC_SHARD_LOOKUP_TIMEOUT),
             cached_locations,
         )
     })
@@ -747,25 +747,35 @@ pub async fn delete_ec_shard_needle_distributed(
         needle_id,
     };
 
-    // Holder addresses come from the same staleness-gated cache as the read
-    // path: a master LookupEcVolume only when due, merged on a complete reply.
+    // Reads find a shard that moved, or make up for it. The delete has to reach
+    // its holder of today: the former one takes it too while it has other shards.
     let mut locations = cached_locations;
-    if claim_shard_locations_refresh(
-        state,
-        vid,
-        &locations,
-        refreshed_at,
-        data_shards,
-        total_shards as usize,
-    ) {
-        match cached_lookup_ec_shard_locations(state, vid).await {
+    if !local_shards.contains(&primary_shard_id) && !lookup_failed {
+        let lookup = cached_lookup_ec_shard_locations(state, vid);
+        let reply = tokio::time::timeout(EC_SHARD_LOOKUP_TIMEOUT, lookup)
+            .await
+            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+        let answered = match reply {
             Ok(fresh) => {
-                match write_back_shard_locations(state, vid, fresh, data_shards, encode_ts_ns) {
-                    Some(merged) => locations = merged,
-                    None => mark_shard_locations_stale(state, vid),
+                let complete = located_shard_count(&fresh) >= data_shards;
+                if let Some(merged) =
+                    write_back_shard_locations(state, vid, fresh, data_shards, encode_ts_ns)
+                {
+                    locations = merged;
                 }
+                complete
             }
-            Err(_) => mark_shard_locations_stale(state, vid),
+            Err(e) => {
+                tracing::warn!(
+                    "locate ec volume {} for a delete: {} — using cached locations",
+                    vid.0,
+                    e
+                );
+                false
+            }
+        };
+        if !answered && let Some(ecv) = state.store.read().unwrap().find_ec_volume(vid) {
+            ecv.note_delete_lookup_failed();
         }
     }
 
@@ -1112,18 +1122,8 @@ pub async fn scrub_ec_volume_distributed(
     Vec<String>,
 ) {
     // Phase A — under the Store read lock, snapshot the index scrub and grab the
-    // paths/scalars + shard-location staleness; release the lock before any await.
-    let (
-        ecx_path,
-        collection,
-        index_plan,
-        ecx_walk,
-        encode_ts_ns,
-        cached_locations,
-        cache_refreshed_at,
-        data_shards,
-        total_shards,
-    ) = {
+    // paths/scalars; release the lock before any await.
+    let (ecx_path, collection, index_plan, ecx_walk, encode_ts_ns, data_shards, total_shards) = {
         let store = state.store.read().unwrap();
         // Resolve the runtime matching the anchor's encode generation, not the
         // first-match find_ec_volume — otherwise the needle walk can scan an
@@ -1159,9 +1159,6 @@ pub async fn scrub_ec_volume_distributed(
         // mounted volume's encode_ts_ns no longer matches, abort like a
         // mid-scan unmount rather than mixing generations.
         let encode_ts_ns = ecv.encode_ts_ns;
-        // One read section, so the map and the refresh time it is aged against
-        // describe the same lookup.
-        let (cached_locations, cache_refreshed_at) = ecv.shard_locations_snapshot();
         let data_shards = ecv.data_shards as usize;
         let total_shards = (ecv.data_shards + ecv.parity_shards) as usize;
         (
@@ -1170,8 +1167,6 @@ pub async fn scrub_ec_volume_distributed(
             index_plan,
             ecx_walk,
             encode_ts_ns,
-            cached_locations,
-            cache_refreshed_at,
             data_shards,
             total_shards,
         )
@@ -1210,44 +1205,41 @@ pub async fn scrub_ec_volume_distributed(
     };
     let mut errs = seed_errs;
 
-    // Refresh the shard-location cache once up front (mirrors Go's
-    // cachedLookupEcShardLocations). A partial reply (< data_shards locations, a
-    // master mid-recovery) or a failed lookup is a hard, retryable error — never
-    // overwrite a good cache with a partial map or storm a down master per needle.
-    if claim_shard_locations_refresh(
-        state,
-        vid,
-        &cached_locations,
-        cache_refreshed_at,
-        data_shards,
-        total_shards,
-    ) {
-        match cached_lookup_ec_shard_locations(state, vid).await {
-            Ok(fresh) => {
-                let partial = located_shard_count(&fresh) < data_shards;
-                if write_back_shard_locations(state, vid, fresh, data_shards, expected_encode_ts_ns)
-                    .is_none()
-                    || partial
-                {
-                    mark_shard_locations_stale(state, vid);
-                    return (
-                        0,
-                        Vec::new(),
-                        vec![format!(
-                            "failed to locate shard via master grpc: fewer than {} data-shard locations returned",
-                            data_shards
-                        )],
-                    );
-                }
-            }
-            Err(e) => {
+    // Ask the master where the shards are, however fresh the cached map is: a
+    // shard that has moved since is not broken (Go's refreshEcShardLocations). A
+    // partial reply (< data_shards locations, a master mid-recovery) or a failed
+    // lookup is a hard, retryable error — never overwrite a good cache with a
+    // partial map or storm a down master per needle.
+    if let Some(ecv) =
+        find_ec_volume_for_scrub(&state.store.read().unwrap(), vid, expected_encode_ts_ns)
+    {
+        ecv.claim_shard_locations_refresh(|_| true);
+    }
+    match cached_lookup_ec_shard_locations(state, vid).await {
+        Ok(fresh) => {
+            let partial = located_shard_count(&fresh) < data_shards;
+            if write_back_shard_locations(state, vid, fresh, data_shards, expected_encode_ts_ns)
+                .is_none()
+                || partial
+            {
                 mark_shard_locations_stale(state, vid);
                 return (
                     0,
                     Vec::new(),
-                    vec![format!("failed to locate shard via master grpc: {}", e)],
+                    vec![format!(
+                        "failed to locate shard via master grpc: fewer than {} data-shard locations returned",
+                        data_shards
+                    )],
                 );
             }
+        }
+        Err(e) => {
+            mark_shard_locations_stale(state, vid);
+            return (
+                0,
+                Vec::new(),
+                vec![format!("failed to locate shard via master grpc: {}", e)],
+            );
         }
     }
 
@@ -1389,9 +1381,9 @@ pub async fn scrub_ec_volume_distributed(
                         }
                     };
                     match read {
-                        // A deleted shard yields no bytes; zero-fill the interval so
-                        // the assembled needle reaches read_bytes -> SizeMismatch{0}
-                        // -> the delete-state suppression (mirrors Go's pre-zeroed buffer).
+                        // The answer has no bytes to check. Deleted needles that are
+                        // to be checked are reported, like Go's pre-zeroed buffer.
+                        Ok((_, true)) if !force_deleted_needles_check => continue 'needles,
                         Ok((_, true)) => data.resize(data.len() + *ssize, 0),
                         Ok((buf, false)) => data.extend_from_slice(&buf),
                         Err(read_err) => {
@@ -1437,9 +1429,10 @@ pub async fn scrub_ec_volume_distributed(
                             };
                             match recovered {
                                 // Same as the direct read above: a holder reporting the
-                                // needle deleted is authoritative and answers with no
-                                // bytes, so zero-fill and let the delete-state
-                                // suppression have it.
+                                // needle deleted is authoritative.
+                                Ok((_, true)) if !force_deleted_needles_check => {
+                                    continue 'needles;
+                                }
                                 Ok((_, true)) => data.resize(data.len() + *ssize, 0),
                                 Ok((buf, false)) => data.extend_from_slice(&buf),
                                 Err(e) => {
@@ -1771,8 +1764,10 @@ async fn lookup_ec_shard_locations(
     let reply = tokio::time::timeout(EC_SHARD_LOOKUP_TIMEOUT, lookup)
         .await
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+    let mut partial = false;
     let merged = match reply {
         Ok(fresh) => {
+            partial = located_shard_count(&fresh) < data_shards;
             write_back_shard_locations(state, vid, fresh, data_shards, expected_encode_ts_ns)
         }
         Err(e) => {
@@ -1784,7 +1779,7 @@ async fn lookup_ec_shard_locations(
             None
         }
     };
-    if merged.is_none() {
+    if merged.is_none() || partial {
         mark_shard_locations_stale(state, vid);
     }
     merged
@@ -1908,8 +1903,8 @@ fn located_shard_count(locations: &HashMap<ShardId, Vec<String>>) -> usize {
 /// Completeness guard (mirrors Go's `cachedLookupEcShardLocations`): a reply
 /// carrying fewer than `data_shards` shard locations is a master-mid-recovery
 /// partial, not ground truth. It only puts the holders it names ahead of the
-/// cached ones, and leaves the refresh time unadvanced with the map marked
-/// stale, so a previously-complete cache is never clobbered with a partial map.
+/// cached ones, and leaves the refresh time unadvanced, so a previously-complete
+/// cache is never clobbered with a partial map. Reads mark the map stale then.
 /// On a complete reply the write is a per-shard MERGE (see
 /// `merge_shard_locations`), not a full replace.
 fn write_back_shard_locations(

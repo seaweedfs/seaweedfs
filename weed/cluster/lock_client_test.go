@@ -649,6 +649,47 @@ func TestLockFollowsTheRingAfterFailedAttempt(t *testing.T) {
 	}
 }
 
+// A lock that a process keeps for as long as it runs can be on a seed filer that is gone
+// and never was in the ring. It goes on with the filer that the ring names.
+func TestLockLeavesGoneSeedFiler(t *testing.T) {
+	attempt := func(lock *LiveLock) bool {
+		_, granted, _ := lock.doLock(5*time.Second, 300*time.Millisecond, 0)
+		return granted
+	}
+	t.Run("the ring comes after the lock was made", func(t *testing.T) {
+		lc := newGrantingLockClient(t)
+		next := lc.seedFiler
+		lc.seedFiler = goneFilerAddress(t)
+		lock := &LiveLock{key: "test-key", self: "test-owner", hostFiler: lc.hostForKey("test-key"), grpcDialOption: lc.grpcDialOption, lc: lc}
+		if attempt(lock) {
+			t.Fatal("a lock from a filer that is gone")
+		}
+		lc.SetRing([]pb.ServerAddress{next}, 1)
+		for n := 0; !attempt(lock); n++ {
+			if n == 5 {
+				t.Fatalf("the lock still asks %s, the ring names %s", lock.hostFiler, next)
+			}
+		}
+	})
+	t.Run("the filer in the ring fails for a while", func(t *testing.T) {
+		lc := newGrantingLockClient(t)
+		next, away := lc.seedFiler, goneFilerAddress(t)
+		away = pb.ServerAddress(strings.Replace(string(away), ":2.", ":3.", 1)) // Equals compares the http port
+		lc.seedFiler = goneFilerAddress(t)
+		lc.SetRing([]pb.ServerAddress{away}, 1)
+		lock := &LiveLock{key: "test-key", self: "test-owner", hostFiler: lc.hostForKey("test-key"), grpcDialOption: lc.grpcDialOption, lc: lc}
+		for n := 0; n < 3; n++ {
+			attempt(lock)
+		}
+		lc.SetRing([]pb.ServerAddress{next}, 2)
+		for n := 0; !attempt(lock); n++ {
+			if n == 5 {
+				t.Fatalf("the lock still asks %s, the ring names %s", lock.hostFiler, next)
+			}
+		}
+	})
+}
+
 // An acquisition that was given up while it waited for the filer that is gone takes no
 // lock from the next one.
 func TestCancelledLockDoesNotFollowTheRing(t *testing.T) {

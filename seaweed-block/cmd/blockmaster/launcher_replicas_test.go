@@ -22,8 +22,9 @@ import (
 // copy of its store: it has pvc-a, which wants replica r1, and not pvc-b, which
 // was created later. Kubernetes has another replica of pvc-a, those of pvc-b, and
 // one of a volume whose deletion is in the store. pvc-b may be in use, and its
-// replicas may have the port that r1 would get. So until somebody deletes pvc-b,
-// r1 does not start, and only the replica of the deleted volume goes.
+// replicas may have the port that r1 would get. So r1 does not start, and all of
+// them stay, also after a DeleteVolume for pvc-b: there is no record that says
+// which volume of that name is meant. Once somebody has deleted them, r1 starts.
 func launcherLeavesUnknownVolumes(t *testing.T, h *master.Host, f flags) {
 	t.Helper()
 	const prefix = "sw-blockvolume-"
@@ -73,8 +74,9 @@ func launcherLeavesUnknownVolumes(t *testing.T, h *master.Host, f flags) {
 	if _, err := stores.Volumes.CreateVolume(again.Spec); err != nil {
 		t.Fatal(err)
 	}
+	all := slices.Sorted(maps.Keys(running))
 	for range 2 {
-		pass("pvc-a-r9", "pvc-b-r1", "pvc-b-r2")
+		pass(all...)
 	}
 	ctx, cancel := waits.Deadline(t, context.Background(), 10*time.Second)
 	defer cancel()
@@ -82,5 +84,7 @@ func launcherLeavesUnknownVolumes(t *testing.T, h *master.Host, f flags) {
 	if _, err := lifecycle.DeleteVolume(ctx, &control.DeleteVolumeRequest{VolumeId: "pvc-b"}); err != nil {
 		t.Fatal(err)
 	}
+	pass(all...)
+	clear(running)
 	pass("pvc-a-r1")
 }

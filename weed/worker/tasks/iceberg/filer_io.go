@@ -204,7 +204,7 @@ func (s *tableState) loadMetadata(ctx context.Context, client filer_pb.SeaweedFi
 	if err != nil {
 		return fmt.Errorf("load metadata file %s: %w", s.MetadataLocation, err)
 	}
-	if content, err = repl_util.DecryptContent(singleFilerClient{client: client}, content, entry); err != nil {
+	if content, err = repl_util.DecryptContent(ctx, singleFilerClient{client: client}, content, entry); err != nil {
 		return fmt.Errorf("decrypt metadata file %s: %w", s.MetadataLocation, err)
 	}
 	meta, err := s3tables.ParseTableMetadata(content)
