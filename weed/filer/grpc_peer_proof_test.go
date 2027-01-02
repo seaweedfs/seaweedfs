@@ -244,3 +244,49 @@ func TestLogListingLeavesOutAPeerWithoutAProof(t *testing.T) {
 		t.Error("the files of a peer that does not answer are passed over")
 	}
 }
+
+// What a peer deleted while it was refused is not in the tree that it sends later.
+func TestRefusedPeerIsFollowedFromWhenItWasRefused(t *testing.T) {
+	peer := &provingPeer{signature: 7}
+	address := serveTestPeer(t, peer)
+	store := newStubFilerStore()
+	var required atomic.Bool
+	// each time a filer that started again, and the peer joined anew
+	follow := func(signature int32, from time.Time) {
+		f := newReplayTestFiler(store)
+		f.Signature = 1
+		peer.signature = signature
+		f.PeerProofKeys = func() []security.SigningKey {
+			if required.Load() {
+				return []security.SigningKey{security.SigningKey("the-filer-signing-key")}
+			}
+			return nil
+		}
+		ma := NewMetaAggregator(f, "127.0.0.1:2", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		t.Cleanup(ma.Shutdown)
+		f.MetaAggregator = ma
+		if _, err := ma.doSubscribeToOneFiler(f, ma.self, address, from.UnixNano(), make(chan struct{})); errors.Is(err, ErrPeerUnproven) != required.Load() {
+			t.Fatalf("the subscription: %v", err)
+		}
+	}
+	now := time.Now()
+	first := now.Add(-time.Hour)
+
+	follow(8, now)
+	if since := peer.since.Load(); since < now.Add(-2*time.Minute).UnixNano() {
+		t.Errorf("a peer that never was refused is followed from %v", time.Unix(0, since))
+	}
+	required.Store(true)
+	follow(8, now.Add(-3*time.Hour)) // has a saved offset
+	follow(1, now.Add(-2*time.Hour)) // shares the store
+	follow(7, first)
+	follow(7, now)
+	required.Store(false)
+	follow(7, now)
+	if since := peer.since.Load(); since != first.Add(-time.Minute).UnixNano() {
+		t.Errorf("followed from %v, want a minute before %v", time.Unix(0, since), first)
+	}
+	if peer.asked.Load() != 4 {
+		t.Errorf("asked %d times, want a traversal and a subscription for each of two peers", peer.asked.Load())
+	}
+}

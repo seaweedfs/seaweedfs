@@ -1137,6 +1137,9 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		// an older version on this store go on to make theirs during an upgrade.
 		ma.notePeerStore(peer, stopChan, peerSignature == f.Signature, capabilities)
 		ma.notePeerProof(peer, stopChan, false)
+		if noteErr := ma.noteRefusedSince(f, peer, peerSignature, lastTsNs); noteErr != nil {
+			glog.Errorf("%v", noteErr)
+		}
 		// As below for the other digest.
 		return lastTsNs, fmt.Errorf("%w: %w", errPeerUnreachable, err)
 	}
@@ -1181,6 +1184,13 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 				return lastTsNs, fmt.Errorf("initial metadata sync from %s: %v", peer, traverseErr)
 			}
 			lastTsNs = preTraverseTime.Add(-time.Minute).UnixNano()
+			// What it deleted while it was refused is not in its tree, but may
+			// have been copied from another peer.
+			if sinceTsNs, err := readRefusedSince(f); err == nil {
+				lastTsNs = min(lastTsNs, sinceTsNs)
+			} else if !errors.Is(err, ErrKvNotFound) {
+				return startFrom, err
+			}
 			if err := ma.updateOffset(f, peer, peerSignature, lastTsNs); err != nil {
 				return lastTsNs, fmt.Errorf("save bootstrap offset for peer %s: %w", peer, err)
 			}
@@ -1678,6 +1688,40 @@ func (ma *MetaAggregator) updateOffset(f *Filer, peer pb.ServerAddress, peerSign
 	glog.V(4).Infof("updateOffset %s : %d", peer, lastTsNs)
 
 	return
+}
+
+// peersRefusedSinceKey holds the earliest time that a peer without a saved offset
+// was to be followed from, but was refused. One for all peers: what a peer says
+// of itself is not to be trusted before it is proven.
+const peersRefusedSinceKey = "filer.peers.refused.since"
+
+func readRefusedSince(f *Filer) (tsNs int64, err error) {
+	value, err := f.Store.KvGet(context.Background(), []byte(peersRefusedSinceKey))
+	if err != nil {
+		return 0, fmt.Errorf("read %s: %w", peersRefusedSinceKey, err)
+	}
+	return int64(util.BytesToUint64(value)), nil
+}
+
+func (ma *MetaAggregator) noteRefusedSince(f *Filer, peer pb.ServerAddress, peerSignature int32, tsNs int64) error {
+	if peerSignature == f.Signature {
+		return nil
+	}
+	if _, err := ma.readOffset(f, peer, peerSignature); !errors.Is(err, ErrKvNotFound) {
+		return err
+	}
+	tsNs -= int64(time.Minute) // for the clock of the peer, as after a traversal
+	if sinceTsNs, err := readRefusedSince(f); err == nil && sinceTsNs <= tsNs {
+		return nil
+	} else if err != nil && !errors.Is(err, ErrKvNotFound) {
+		return err
+	}
+	value := make([]byte, 8)
+	util.Uint64toBytes(value, uint64(tsNs))
+	if err := f.Store.KvPut(context.Background(), []byte(peersRefusedSinceKey), value); err != nil {
+		return fmt.Errorf("set %s: %w", peersRefusedSinceKey, err)
+	}
+	return nil
 }
 
 // filerClient adapts a SeaweedFilerClient to the FilerClient interface
