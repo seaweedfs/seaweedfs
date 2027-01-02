@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -72,6 +74,89 @@ func TestFsMetaLoadCreatesAllEntries(t *testing.T) {
 	}
 	if len(created) != 3 {
 		t.Fatalf("got %d CreateEntry calls, want 3", len(created))
+	}
+}
+
+// Directories are made at the same time too: a saved tree can have more of them than files.
+func TestFsMetaLoadMakesDirectoriesAtOnce(t *testing.T) {
+	var buf bytes.Buffer
+	for i := range 12 {
+		writeMetaEntry(t, &buf, "/dir", fmt.Sprint(i), true)
+	}
+	var mu sync.Mutex
+	running, most := 0, 0
+	allRunning := make(chan struct{})
+	client := &stubMetaLoadClient{createEntry: func(context.Context, *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		mu.Lock()
+		if running++; running > most {
+			if most = running; most == 4 {
+				close(allRunning)
+			}
+		}
+		mu.Unlock()
+		select {
+		case <-allRunning:
+			time.Sleep(10 * time.Millisecond) // for one too many
+		case <-time.After(10 * time.Second):
+		}
+		mu.Lock()
+		running--
+		mu.Unlock()
+		return &filer_pb.CreateEntryResponse{}, nil
+	}}
+	dirCount, _, err := runLoadEntries(&commandFsMetaLoad{}, &buf, client)
+	if err != nil || dirCount != 12 {
+		t.Fatalf("loaded %d directories: %v", dirCount, err)
+	}
+	if most != 4 {
+		t.Errorf("made %d directories at the same time, want 4", most)
+	}
+}
+
+// The filer makes a missing directory itself, with other attributes than the saved ones.
+func TestFsMetaLoadWaitsForTheDirectoryAbove(t *testing.T) {
+	var buf bytes.Buffer
+	inFile := map[util.FullPath]bool{}
+	add := func(path util.FullPath, isDir bool) {
+		dir, name := path.DirAndName()
+		writeMetaEntry(t, &buf, dir, name, isDir)
+		inFile[path] = true
+	}
+	for i := range 20 {
+		top := util.FullPath(fmt.Sprintf("/%d", i))
+		add(top, true)
+		add(top+"/a", true)
+		add(top+"/a/b", true)
+		add(top+"/a/b/f", false)
+		add(top+"/a/without/an/entry", false)
+		add(top+"/a/b", true) // again
+	}
+	var mu sync.Mutex
+	times, done := map[util.FullPath]int{}, map[util.FullPath]int{}
+	client := &stubMetaLoadClient{createEntry: func(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		path := util.NewFullPath(req.Directory, req.Entry.Name)
+		mu.Lock()
+		if times[path] != done[path] {
+			t.Errorf("%s is loaded twice at the same time", path)
+		}
+		times[path]++
+		for p := util.FullPath(req.Directory); p != "/"; {
+			if inFile[p] && done[p] == 0 {
+				t.Errorf("%s is loaded before %s is there", path, p)
+			}
+			dir, _ := p.DirAndName()
+			p = util.FullPath(dir)
+		}
+		mu.Unlock()
+		time.Sleep(time.Duration(rand.IntN(3)) * time.Millisecond)
+		mu.Lock()
+		done[path]++
+		mu.Unlock()
+		return &filer_pb.CreateEntryResponse{}, nil
+	}}
+	dirCount, fileCount, err := runLoadEntries(&commandFsMetaLoad{}, &buf, client)
+	if err != nil || dirCount != 80 || fileCount != 40 {
+		t.Fatalf("loaded %d directories and %d files: %v", dirCount, fileCount, err)
 	}
 }
 

@@ -36,7 +36,7 @@ func (c *commandFsMetaLoad) Help() string {
 
 	fs.meta.load <filer_host>-<port>-<time>.meta
 	fs.meta.load -v=false <filer_host>-<port>-<time>.meta // skip printing out the verbose output
- 	fs.meta.load -concurrency=1 <filer_host>-<port>-<time>.meta // number of parallel meta load to filer
+ 	fs.meta.load -concurrency=32 <filer_host>-<port>-<time>.meta // how many entries are loaded at the same time, 10 by default
 	fs.meta.load -dirPrefix=/buckets/important <filer_host>.meta // load any dirs with prefix "important"
 	fs.meta.load -remoteOnly <filer_host>.meta // files a remote mounted on this filer holds in full are loaded without their chunks, and the filer keeps its own /etc/remote
 
@@ -58,7 +58,7 @@ func (c *commandFsMetaLoad) Do(args []string, commandEnv *CommandEnv, writer io.
 
 	metaLoadCommand := flag.NewFlagSet(c.Name(), flag.ContinueOnError)
 	c.dirPrefix = metaLoadCommand.String("dirPrefix", "", "load entries only with directories matching prefix")
-	concurrency := metaLoadCommand.Int("concurrency", 1, "number of parallel meta load to filer")
+	concurrency := metaLoadCommand.Int("concurrency", DefaultMaxParallelization, "number of parallel meta load to filer")
 	verbose := metaLoadCommand.Bool("v", true, "verbose mode")
 	remoteOnly := metaLoadCommand.Bool("remoteOnly", false, "load files that a remote mount holds in full without their local chunks")
 	if err = metaLoadCommand.Parse(args); err != nil {
@@ -129,6 +129,8 @@ func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFi
 	defer close(waitChan)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
+	// the entries being loaded, by path
+	loading := make(map[util.FullPath]chan struct{})
 	var loadErr error
 	getErr := func() error {
 		mu.Lock()
@@ -207,53 +209,71 @@ func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFi
 		}
 
 		fullEntry.Entry.Name = strings.ReplaceAll(fullEntry.Entry.Name, "/", "x")
-		if fullEntry.Entry.IsDirectory {
-			wg.Wait()
-			if loadErr := getErr(); loadErr != nil {
-				return dirCount, fileCount, loadErr
-			}
-			if errEntry := filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
-				Directory: fullEntry.Dir,
-				Entry:     fullEntry.Entry,
-			}); errEntry != nil {
-				return dirCount, fileCount, errEntry
-			}
-			dirCount++
-		} else {
-			var condition *filer_pb.WriteCondition
+		request := &filer_pb.CreateEntryRequest{
+			Directory: fullEntry.Dir,
+			Entry:     fullEntry.Entry,
+		}
+		count := &dirCount
+		if !fullEntry.Entry.IsDirectory {
+			count = &fileCount
 			if mounts != nil {
 				// replacing an entry deletes the chunks it holds here, unchecked
-				condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL}}}
+				request.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL}}}
 				if mayHaveCachedToLocal(fullEntry.Entry) && isSyncedWithRemote(fullEntry.Entry) {
 					if _, _, notMounted := filer.FindMountedRemoteMapping(mounts, fullEntry.Dir); notMounted == nil {
 						dropLocalCopy(fullEntry.Entry)
 					}
 				}
 			}
-			wg.Add(1)
-			waitChan <- struct{}{}
-			go func(entry *filer_pb.FullEntry, condition *filer_pb.WriteCondition) {
-				errEntry := filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
-					Directory: entry.Dir,
-					Entry:     entry.Entry,
-					Condition: condition,
-				})
-				if condition != nil && errors.Is(errEntry, filer_pb.ErrPreconditionFailed) {
-					printf("keep %s: it holds chunks on this filer\n", util.FullPath(entry.Dir).Child(entry.Entry.Name))
-				} else if errEntry != nil {
-					setErr(errEntry)
-				} else {
-					mu.Lock()
-					fileCount++
-					mu.Unlock()
-				}
-				defer wg.Done()
-				<-waitChan
-			}(fullEntry, condition)
-			if loadErr := getErr(); loadErr != nil {
-				wg.Wait()
-				return dirCount, fileCount, loadErr
-			}
 		}
+
+		waitChan <- struct{}{}
+		if loadErr := getErr(); loadErr != nil {
+			<-waitChan
+			wg.Wait()
+			return dirCount, fileCount, loadErr
+		}
+		// A directory comes before what is in it. If that did not wait until it is
+		// there, the filer would make one of its own, and keep some of its
+		// attributes. An entry that comes twice ends as the later one.
+		path, loaded := util.NewFullPath(request.Directory, request.Entry.Name), make(chan struct{})
+		var before []chan struct{}
+		mu.Lock()
+		for p := path; p != "/"; {
+			if earlier := loading[p]; earlier != nil {
+				before = append(before, earlier)
+			}
+			dir, _ := p.DirAndName()
+			p = util.FullPath(dir)
+		}
+		loading[path] = loaded
+		mu.Unlock()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for _, earlier := range before {
+				<-earlier
+			}
+			err := getErr()
+			if err == nil {
+				err = filer_pb.CreateEntry(context.Background(), client, request)
+			}
+			if request.Condition != nil && errors.Is(err, filer_pb.ErrPreconditionFailed) {
+				printf("keep %s: it holds chunks on this filer\n", path)
+			} else if err != nil {
+				setErr(err)
+			} else {
+				mu.Lock()
+				*count++
+				mu.Unlock()
+			}
+			mu.Lock()
+			if loading[path] == loaded {
+				delete(loading, path)
+			}
+			mu.Unlock()
+			close(loaded)
+			<-waitChan
+		}()
 	}
 }
