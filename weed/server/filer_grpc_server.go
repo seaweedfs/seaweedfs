@@ -641,7 +641,11 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 		}
 		stamp, parents = 0, nil
 	}
+	runs := 0
 	attempt := func(ctx context.Context) error {
+		if runs++; runs > 1 {
+			fs.filer.NoteLinkConflict(requested.HardLinkId)
+		}
 		release()
 		*newEntry = requested
 		newEntry.Extended = maps.Clone(requested.Extended)
@@ -2354,7 +2358,11 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	var newEntry *filer.Entry
 	var stamp int64
 	var unchanged bool
+	runs := 0
 	uncertain, err := fs.runEntryTransaction(ctx, lockPath, func(ctx context.Context) error {
+		if runs++; runs > 1 {
+			fs.filer.NoteLinkConflict(req.Entry.HardLinkId)
+		}
 		fs.filer.ReleaseEntryCommitTsNs(stamp)
 		stamp = 0
 		if transactional {
@@ -2424,7 +2432,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 // entryUpdateAttempts bounds how often an entry update, a routed create or a
 // conditional delete runs its transaction while the store refuses the commit
 // for a concurrent write to the entry.
-const entryUpdateAttempts = 5
+const entryUpdateAttempts = filer.ConflictAttempts
 
 // runEntryTransaction retries known conflicts on capable stores and calls
 // attempt directly elsewhere. On error, uncertain is true if writes from
@@ -2453,7 +2461,7 @@ func (fs *FilerServer) runEntryTransaction(ctx context.Context, path util.FullPa
 			return committedMaybe, err
 		}
 		glog.V(0).InfofCtx(ctx, "update %s: running it again (%d of %d) after a concurrent write: %v", path, n+1, entryUpdateAttempts, err)
-		time.Sleep(time.Duration(n) * 10 * time.Millisecond)
+		filer.WaitAfterConflict(n)
 	}
 }
 
