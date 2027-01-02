@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -218,11 +219,21 @@ func finishDeletesOfDecodedVolume(grpcDialOption grpc.DialOption, target pb.Serv
 	return deleteJournaledNeedles(grpcDialOption, target, vid, deleted)
 }
 
+// ecJournalIdleTimeout ends a read of a journal that no longer makes progress,
+// so that a server with a hung disk does not keep volumes readonly.
+var ecJournalIdleTimeout = 2 * time.Minute
+
 // readEcDeletionJournal returns the needles in the .ecj of an ec shard holder.
 func readEcDeletionJournal(grpcDialOption grpc.DialOption, holder pb.ServerAddress, collection string, vid needle.VolumeId) (map[types.NeedleId]struct{}, error) {
 	decoder := erasure_coding.NewEcjIdDecoder()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	idle := time.AfterFunc(ecJournalIdleTimeout, func() {
+		cancel(fmt.Errorf("no answer for %v", ecJournalIdleTimeout))
+	})
+	defer idle.Stop()
 	err := operation.WithVolumeServerClient(true, holder, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
-		stream, err := client.CopyFile(context.Background(), &volume_server_pb.CopyFileRequest{
+		stream, err := client.CopyFile(ctx, &volume_server_pb.CopyFileRequest{
 			VolumeId:                 uint32(vid),
 			Ext:                      ".ecj",
 			CompactionRevision:       math.MaxUint32,
@@ -242,9 +253,13 @@ func readEcDeletionJournal(grpcDialOption grpc.DialOption, holder pb.ServerAddre
 			if err != nil {
 				return err
 			}
+			idle.Reset(ecJournalIdleTimeout)
 			decoder.Write(resp.FileContent)
 		}
 	})
+	if err != nil && ctx.Err() != nil {
+		err = context.Cause(ctx)
+	}
 	return decoder.Ids(), err
 }
 

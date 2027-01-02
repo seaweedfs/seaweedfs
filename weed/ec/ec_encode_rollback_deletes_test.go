@@ -147,3 +147,59 @@ func TestFailedEcEncodeRepeatsDeletesInAVolumeThatTookNone(t *testing.T) {
 		t.Error("the read-only mark that the volume had before was not put back")
 	}
 }
+
+// slowJournalServer sends its journal in pieces, and then stalls or ends.
+type slowJournalServer struct {
+	encodingVolumeServer
+	pieces int
+	stalls bool
+}
+
+func (s *slowJournalServer) CopyFile(_ *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
+	for i := range s.pieces {
+		time.Sleep(ecJournalIdleTimeout / 4)
+		content := make([]byte, types.NeedleIdSize)
+		types.NeedleIdToBytes(content, types.NeedleId(i+1))
+		if err := stream.Send(&volume_server_pb.CopyFileResponse{FileContent: content}); err != nil {
+			return err
+		}
+	}
+	if s.stalls {
+		<-stream.Context().Done()
+	}
+	return nil
+}
+
+func TestFailedEcEncodeDoesNotWaitForAStalledJournal(t *testing.T) {
+	defer func(d time.Duration) { ecJournalIdleTimeout = d }(ecJournalIdleTimeout)
+	ecJournalIdleTimeout = time.Second
+
+	for _, stalls := range []bool{false, true} {
+		server := &slowJournalServer{pieces: 6, stalls: stalls}
+		server.mounted = true
+		env, topology := startDecodingVolumeServer(t, server)
+		node := topology.DataCenterInfos[0].RackInfos[0].DataNodeInfos[0]
+		node.DiskInfos[""].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 5}}
+		locations := []wdclient.Location{{Url: node.Id, GrpcPort: int(node.GrpcPort)}}
+		env.FetchTopology = func(time.Duration) (*master_pb.TopologyInfo, uint64, error) { return topology, 1024, nil }
+		env.GetVolumeLocations = func(uint32) ([]wdclient.Location, bool) { return locations, true }
+
+		var out bytes.Buffer
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			rollbackFailedEcEncode(env, &out, []needle.VolumeId{5}, map[needle.VolumeId]string{5: ""}, map[needle.VolumeId][]wdclient.Location{5: locations}, nil, 1)
+		}()
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+			t.Fatal("the rollback still waits for the journal")
+		}
+		if reported := strings.Contains(out.String(), "may be back"); reported != stalls {
+			t.Errorf("stalls %v: %s", stalls, out.String())
+		}
+		if !server.writable {
+			t.Errorf("stalls %v: the original takes no writes", stalls)
+		}
+	}
+}
