@@ -7,6 +7,12 @@ its mount root, and stops before the first ancestor with another device id.
 The separate records-directory recovery barrier remains mandatory before any
 loaded records are published or equality shortcuts become available.
 
+Blockmaster creates all five lifecycle store directories before syncing their
+parents. Successful ancestor syncs are shared across that startup only. A
+failed sync is never reused: a later attempt can retry, and workspace binding
+and deletion reservation Open still require a successful parent sync.
+Standalone store opens walk their ancestors independently.
+
 The product does not mount filesystems or create their mount points. A mount
 point already exists when `MkdirAll` runs, so every directory it creates is below
 that point and every created entry has its parent within the synced range.

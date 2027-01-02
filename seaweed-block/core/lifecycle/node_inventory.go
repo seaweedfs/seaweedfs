@@ -106,8 +106,11 @@ func OpenNodeInventoryStore(dir string) (*NodeInventoryStore, error) {
 		return nil, fmt.Errorf("lifecycle: mkdir node inventory %q: %w", dir, err)
 	}
 	// INV-LIFECYCLE-STORE-DURABLE-001: existence does not prove durability.
-	syncStoreAncestors(dir)
+	syncStoreAncestors(dir, syncBindingParent)
+	return loadNodeInventoryStore(dir)
+}
 
+func loadNodeInventoryStore(dir string) (*NodeInventoryStore, error) {
 	s := &NodeInventoryStore{
 		dir:     dir,
 		records: make(map[string]NodeRegistration),
