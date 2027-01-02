@@ -1444,7 +1444,9 @@ fn timeornow_to_unix(t: TimeOrNow) -> (i64, i32) {
 
 /// A directory with the set-group-ID bit passes on its group, and the bit to a
 /// directory; the kernel leaves that to a FUSE file system. A program of a caller
-/// outside that group loses the bit, which Linux sees to only since 6.0.
+/// outside that group loses the bit, which Linux sees to only since 6.0. Linux lets
+/// one with CAP_FSETID keep it, but not here: /proc shows a capability also if it
+/// only counts in the user namespace of the caller.
 fn pass_on_group(
     dir: &filer_pb::FuseAttributes,
     attrs: &mut filer_pb::FuseAttributes,
@@ -2973,9 +2975,9 @@ mod tests {
 
     #[test]
     fn the_groups_of_a_process() {
-        let mut groups = [0; 1024];
-        let n = unsafe { libc::getgroups(1024, groups.as_mut_ptr()) };
-        let groups = &groups[..n as usize];
+        let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        let mut groups = vec![0; n as usize];
+        assert_eq!(unsafe { libc::getgroups(n, groups.as_mut_ptr()) }, n);
         let pid = std::process::id();
         assert!(groups.iter().all(|&g| has_group(pid, g)));
         let other = (1..).find(|g| !groups.contains(g)).unwrap();
