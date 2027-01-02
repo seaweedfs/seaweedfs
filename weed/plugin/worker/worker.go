@@ -328,8 +328,10 @@ func (w *Worker) handleAdminMessage(
 	case *plugin_pb.AdminToWorkerMessage_RequestConfigSchema:
 		w.handleSchemaRequest(message.GetRequestId(), body.RequestConfigSchema, send)
 	case *plugin_pb.AdminToWorkerMessage_RunDetectionRequest:
+		noteListedFilers(body.RunDetectionRequest.GetClusterContext())
 		w.handleDetectionRequest(ctx, message.GetRequestId(), body.RunDetectionRequest, send)
 	case *plugin_pb.AdminToWorkerMessage_ExecuteJobRequest:
+		noteListedFilers(body.ExecuteJobRequest.GetClusterContext())
 		w.handleExecuteRequest(ctx, message.GetRequestId(), body.ExecuteJobRequest, send)
 	case *plugin_pb.AdminToWorkerMessage_CancelRequest:
 		cancel := body.CancelRequest

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -222,5 +223,24 @@ func TestFilerTokenGrantCovers(t *testing.T) {
 				t.Fatalf("FilerTokenGrantCovers = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestFilerTokenPrefixes(t *testing.T) {
+	key := SigningKey("filer-token-prefixes")
+	for _, tt := range []struct {
+		name  string
+		token EncodedJwt
+		want  []string
+		ok    bool
+	}{
+		{"write and read prefixes", GenJwtForFilerScope(key, time.Hour, "t", []string{"/a"}, []string{"/b/c"}), []string{"/a", "/b/c"}, true},
+		{"not scoped", GenJwtForFilerAdmin(key, 3600), nil, true},
+		{"a prefix the filer refuses", GenJwtForFilerScope(key, time.Hour, "t", []string{"/a", "/b/"}, nil), nil, false},
+		{"undecodable", "opaque-token", nil, false},
+	} {
+		if got, ok := FilerTokenPrefixes(tt.token); ok != tt.ok || !slices.Equal(got, tt.want) {
+			t.Errorf("%s: prefixes = %v, %v, want %v, %v", tt.name, got, ok, tt.want, tt.ok)
+		}
 	}
 }

@@ -12,7 +12,8 @@ paths it touches.
 Rust vectors, Java, EC and vacuum, and the other Go jobs: vet, the 64-bit unit tests
 with the long tests and the databases, and the builds for Windows, macOS and FreeBSD.
 The Ceph S3 tests on the SQL store, the CORS and copy tests, and the code scan with
-CodeQL belong to it too.
+CodeQL belong to it too. So do the macOS and Windows builds of the vector engine: without
+the label, a pull request that touches the engine gets one Linux build with its unit tests.
 A maintainer adds the label when the pull request is ready to merge. The label starts
 only the suites whose paths the pull request touches. While the label is on, every push
 and every other label you add runs the full set again, so add it last and leave it on
@@ -29,6 +30,18 @@ showed usually came from a change merged without the label.
 The Go and Ceph S3 workflows also run after a push to `master`. A run that has started
 there finishes, and only the newest push waits for it, so not every commit gets its own
 run. A failure can come from any commit since that workflow last passed.
+
+## Which paths start a suite
+
+A suite starts only for code that it can exercise. A list that begins with `weed/**`
+names after it, with `!`, the packages that the suite does not use: the FUSE suites
+skip the S3 gateway, IAM, the shell and the workers, and the EC suite skips the mount. A
+new package starts every such suite until someone excludes it. Later lines win, so an
+exception to a `!` line goes below it.
+
+A pull request that changes only versions in `go.mod` and `go.sum` is compiled, with all
+build tags and as a 32-bit build, and runs no suites. They run with the new versions on
+`master`. Add `full-ci` when an update is risky.
 
 ## Moving a suite
 

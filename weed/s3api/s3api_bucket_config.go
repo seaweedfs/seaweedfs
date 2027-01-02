@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -43,6 +44,7 @@ type BucketConfig struct {
 	Owner               string
 	IdentityId          string // identity that created the bucket
 	Crtime              int64  // bucket creation time, unix seconds
+	Inode               uint64 // tells the bucket from one made under the same name
 	IsPublicRead        bool   // Cached flag to avoid JSON parsing on every request
 	CORS                *cors.CORSConfiguration
 	ObjectLockConfig    *ObjectLockConfiguration      // Cached parsed Object Lock configuration
@@ -352,6 +354,7 @@ func (s3a *S3ApiServer) newBucketConfigFromEntry(bucket string, entry *filer_pb.
 	}
 
 	if entry.Attributes != nil {
+		config.Inode = filer.FromPbEntry(s3a.bucketRoot(bucket), entry).ShownInode()
 		config.Crtime = entry.Attributes.Crtime
 	}
 
@@ -587,7 +590,7 @@ func (s3a *S3ApiServer) patchBucketEntry(bucket string, m *filer_pb.ObjectMutati
 	}
 	if s3a.objectWriteLockClient != nil {
 		if owner := s3a.objectWriteLockClient.PrimaryForKey(req.RouteKey); owner != "" {
-			return respErr(s3a.objectTxnOnFiler(owner, req))
+			return respErr(s3a.objectTxnOnFiler(context.Background(), owner, req))
 		}
 	}
 	return s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {

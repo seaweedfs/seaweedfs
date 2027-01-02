@@ -80,15 +80,13 @@ func (c *commandS3BucketDelete) Do(args []string, commandEnv *CommandEnv, writer
 		return err
 	}
 
-	// The bucket is gone by now, so this does not fail the command.
-	if err := listUsersOfBucket(commandEnv, writer, *bucketName); err != nil {
-		fmt.Fprintf(writer, "cannot tell which users still have permissions that name bucket %s: %v\n", *bucketName, err)
-	}
+	listUsersOfDeletedBucket(commandEnv, writer, *bucketName)
 	return nil
 }
 
-func listUsersOfBucket(commandEnv *CommandEnv, writer io.Writer, bucketName string) error {
-	return commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
+// The bucket is gone by now, so a failure here does not fail the command.
+func listUsersOfDeletedBucket(commandEnv *CommandEnv, writer io.Writer, bucketName string) {
+	err := commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
 		resp, err := client.GetConfiguration(ctx, &iam_pb.GetConfigurationRequest{})
 		if err != nil {
 			return err
@@ -98,4 +96,7 @@ func listUsersOfBucket(commandEnv *CommandEnv, writer io.Writer, bucketName stri
 		}
 		return nil
 	})
+	if err != nil {
+		fmt.Fprintf(writer, "cannot tell which users still have permissions that name bucket %s: %v\n", bucketName, err)
+	}
 }

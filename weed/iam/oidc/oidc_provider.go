@@ -36,10 +36,13 @@ type OIDCProvider struct {
 	httpClient  *http.Client
 	jwksTTL     time.Duration
 
-	// mu guards the lazily-mutated cache fields below: jwksCache, jwksFetchedAt,
-	// resolvedJWKSUri, and discoveryFailed are all populated on the first
-	// validate-token call and refreshed when the cache expires. Multiple S3
-	// requests can land here in parallel, so they need synchronization.
+	// The cache fields below are populated on the first validate-token call
+	// and refreshed when the cache expires. Multiple S3 requests can land here
+	// in parallel. fetchMu is held while the provider is asked, and guards
+	// resolvedJWKSUri and discoveryFailed. jwksCache and jwksFetchedAt change
+	// with both locks held, so that mu, which a token with a cached key needs,
+	// is never held during a request to the provider.
+	fetchMu         sync.Mutex
 	mu              sync.RWMutex
 	jwksCache       *JWKS
 	jwksFetchedAt   time.Time
@@ -180,7 +183,7 @@ func splitPolicyClaimString(s string) []string {
 // though the original casing is preserved on the value side). Without this
 // an IDP whose claim casing drifts from the operator's allowlist string
 // would fail in surprising ways.
-func filterPrincipalTags(tags map[string]string, allowed []string) map[string]string {
+func filterPrincipalTags(tags map[string]interface{}, allowed []string) map[string]interface{} {
 	if len(tags) == 0 {
 		return nil
 	}
@@ -191,7 +194,7 @@ func filterPrincipalTags(tags map[string]string, allowed []string) map[string]st
 	for _, k := range allowed {
 		allowSet[strings.ToLower(k)] = struct{}{}
 	}
-	out := make(map[string]string, len(tags))
+	out := make(map[string]interface{}, len(tags))
 	for k, v := range tags {
 		if _, ok := allowSet[strings.ToLower(k)]; ok {
 			out[k] = v
@@ -204,10 +207,10 @@ func filterPrincipalTags(tags map[string]string, allowed []string) map[string]st
 }
 
 // extractPrincipalTags pulls the principal-tags namespace claim out of the
-// JWT claim map. Only string values survive — everything else is dropped to
-// avoid surfacing structured data into a flat policy condition key. Returns
-// nil when the claim is absent or empty.
-func extractPrincipalTags(claims map[string]interface{}) map[string]string {
+// JWT claim map. AWS has one value for a tag, which a token can have in a list.
+// A tag with several keeps each of them: a Deny can be for any. Returns nil when
+// the claim is absent or empty.
+func extractPrincipalTags(claims map[string]interface{}) map[string]interface{} {
 	raw, ok := claims[PrincipalTagsClaim]
 	if !ok {
 		return nil
@@ -216,21 +219,18 @@ func extractPrincipalTags(claims map[string]interface{}) map[string]string {
 	if !ok || len(obj) == 0 {
 		return nil
 	}
-	out := make(map[string]string, len(obj))
+	out := make(map[string]interface{}, len(obj))
 	for k, v := range obj {
-		switch s := v.(type) {
-		case string:
-			out[k] = s
-		case []interface{}:
-			// Multi-value tag: AWS condition keys carry only a single value, so
-			// take the first stringy element. Multi-value matching can land
-			// later if a real customer needs it.
-			for _, e := range s {
-				if str, ok := e.(string); ok {
-					out[k] = str
-					break
-				}
+		switch tag := ClaimAttribute(v).(type) {
+		case nil:
+		case []string:
+			if len(tag) == 1 {
+				out[k] = tag[0]
+			} else {
+				out[k] = tag
 			}
+		default:
+			out[k] = tag
 		}
 	}
 	if len(out) == 0 {
@@ -931,8 +931,8 @@ func (p *OIDCProvider) mapClaimsToRolesWithConfig(claims *providers.TokenClaims)
 
 // getPublicKey retrieves the public key for the given key ID from JWKS.
 // Cache hits use the read lock so concurrent token validations don't
-// serialize on JWKS lookup. Misses and expirations promote to the write
-// lock so the JWKS fetch + cache write happens once per refresh cycle.
+// serialize on JWKS lookup. Misses and expirations take the fetch lock
+// so the JWKS fetch + cache write happens once per refresh cycle.
 func (p *OIDCProvider) getPublicKey(ctx context.Context, kid string) (interface{}, error) {
 	// Fast path: read lock and look in cache.
 	p.mu.RLock()
@@ -947,10 +947,10 @@ func (p *OIDCProvider) getPublicKey(ctx context.Context, kid string) (interface{
 	}
 	p.mu.RUnlock()
 
-	// Slow path: take the write lock for the (re)fetch + retry. Re-check the
-	// cache under the write lock in case another goroutine already refreshed.
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	// Slow path: take the fetch lock for the (re)fetch + retry. Re-check the
+	// cache under it in case another goroutine already refreshed.
+	p.fetchMu.Lock()
+	defer p.fetchMu.Unlock()
 
 	cacheValid := p.jwksCache != nil && (p.jwksFetchedAt.IsZero() || time.Since(p.jwksFetchedAt) <= p.jwksTTL)
 	if !cacheValid {
@@ -986,7 +986,7 @@ type discoveryDocument struct {
 }
 
 // resolveJWKSUriLocked determines the JWKS URI for the provider. The caller
-// must hold p.mu (write lock); the function reads/writes p.resolvedJWKSUri
+// must hold p.fetchMu; the function reads/writes p.resolvedJWKSUri
 // and p.discoveryFailed without taking the lock itself.
 //
 // Order of resolution:
@@ -1076,17 +1076,17 @@ func (p *OIDCProvider) fetchDiscoveryJWKSUri(ctx context.Context, discoveryURL s
 }
 
 // fetchJWKS is a thin wrapper around fetchJWKSLocked that acquires the
-// write lock. Used by tests; production callers in getPublicKey already
+// fetch lock. Used by tests; production callers in getPublicKey already
 // hold the lock and call fetchJWKSLocked directly.
 func (p *OIDCProvider) fetchJWKS(ctx context.Context) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.fetchMu.Lock()
+	defer p.fetchMu.Unlock()
 	return p.fetchJWKSLocked(ctx)
 }
 
 // fetchJWKSLocked fetches the JWKS from the provider. The caller must hold
-// p.mu (write lock); the function writes p.jwksCache and p.jwksFetchedAt
-// without taking the lock itself.
+// p.fetchMu; the function takes p.mu only to replace p.jwksCache and
+// p.jwksFetchedAt.
 //
 // Each fetch reattempts discovery if the previous attempt failed: a
 // transient 5xx that flipped discoveryFailed at startup shouldn't lock the
@@ -1121,8 +1121,10 @@ func (p *OIDCProvider) fetchJWKSLocked(ctx context.Context) error {
 		return fmt.Errorf("failed to decode JWKS response: %v", err)
 	}
 
+	p.mu.Lock()
 	p.jwksCache = &jwks
 	p.jwksFetchedAt = time.Now()
+	p.mu.Unlock()
 	glog.V(3).Infof("Fetched JWKS with %d keys from %s", len(jwks.Keys), jwksURL)
 	return nil
 }

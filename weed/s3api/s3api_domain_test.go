@@ -93,6 +93,13 @@ func TestClassifyDomainNames(t *testing.T) {
 			expectedVirtualHost: []string{"s3.mydomain.com"},
 			description:         "Real-world scenario with multiple environment subdomains",
 		},
+		{
+			name:                "Blanks and empty entries",
+			domainNames:         []string{"s3.mydomain.com", " develop.s3.mydomain.com ", " ", ""},
+			expectedPathStyle:   []string{"develop.s3.mydomain.com"},
+			expectedVirtualHost: []string{"s3.mydomain.com"},
+			description:         "Names are trimmed before their parents are looked up, and empty ones are left out",
+		},
 	}
 
 	for _, tt := range tests {

@@ -1,8 +1,11 @@
 package s3lifecycle
 
 import (
+	"math"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // idx is a small helper for tests that need to express NoncurrentIndex as
@@ -49,6 +52,27 @@ func TestEvaluateAction_ExpirationDaysBoundary(t *testing.T) {
 	}
 	if got := EvaluateAction(rule, ActionKindExpirationDays, info, mod.Add(DaysToDuration(31))); got.Action != ActionDeleteObject {
 		t.Fatalf("past due, got %v", got)
+	}
+}
+
+// S3 takes up to 2147483647 days, more than a time.Duration holds.
+func TestEvaluateAction_ManyDaysAreNotDue(t *testing.T) {
+	mod := mustTime(t, "2024-01-01T00:00:00Z")
+	now := mod.Add(time.Hour)
+	for _, days := range []int{200000, 1000000, math.MaxInt32} {
+		rule := &Rule{Status: StatusEnabled, ExpirationDays: days, NoncurrentVersionExpirationDays: days, AbortMPUDaysAfterInitiation: days}
+		for kind, info := range map[ActionKind]*ObjectInfo{
+			ActionKindExpirationDays: {Key: "a", IsLatest: true, ModTime: mod},
+			ActionKindNoncurrentDays: {Key: "a", SuccessorModTime: mod},
+			ActionKindAbortMPU:       {Key: "a", IsMPUInit: true, ModTime: mod},
+		} {
+			if got := EvaluateAction(rule, kind, info, now); got.Action != ActionNone {
+				t.Errorf("%d days, kind %v: action %v after an hour", days, kind, got.Action)
+			}
+			if due := ComputeDueAt(rule, kind, info); due.Before(mod.Add(100000 * util.LifeCycleInterval)) {
+				t.Errorf("%d days, kind %v: due at %v", days, kind, due)
+			}
+		}
 	}
 }
 

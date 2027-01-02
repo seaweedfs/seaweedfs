@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
@@ -33,7 +34,7 @@ func (ms *MasterServer) collectionDeleteHandler(w http.ResponseWriter, r *http.R
 		writeJsonError(w, r, http.StatusBadRequest, err)
 		return
 	}
-	if _, ok := ms.Topo.FindCollection(collectionName); !ok {
+	if !ms.hasCollection(collectionName) {
 		writeJsonError(w, r, http.StatusBadRequest, fmt.Errorf("collection %s does not exist", collectionName))
 		return
 	}
@@ -65,19 +66,25 @@ func (ms *MasterServer) collectionToDelete(r *http.Request) (string, error) {
 	if name != keywords[0] && name != keywords[1] {
 		return name, nil
 	}
-	if _, literal := ms.Topo.FindCollection(name); !literal {
+	if !ms.hasCollection(name) {
 		return "", nil
 	}
-	if _, hasDefault := ms.Topo.FindCollection(""); !hasDefault {
+	if !ms.hasCollection("") {
 		return name, nil
 	}
 	hint := "use weed shell collection.delete to delete the default collection"
 	for _, other := range keywords {
-		if _, taken := ms.Topo.FindCollection(other); !taken {
+		if !ms.hasCollection(other) {
 			hint = fmt.Sprintf("use collection=%s to delete the default collection", other)
 		}
 	}
 	return "", fmt.Errorf("collection=%s is ambiguous: both a collection named %s and the default (empty-named) collection exist; %s", name, name, hint)
+}
+
+// hasCollection also finds a collection of which only EC volumes are left.
+func (ms *MasterServer) hasCollection(name string) bool {
+	_, found := ms.Topo.FindCollection(name)
+	return found || slices.Contains(ms.Topo.ListCollections(false, true), name)
 }
 
 func (ms *MasterServer) dirStatusHandler(w http.ResponseWriter, r *http.Request) {

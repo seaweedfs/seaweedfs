@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/IBM/sarama"
+	"github.com/seaweedfs/seaweedfs/weed/security/certreload"
 	"github.com/xdg-go/scram"
 )
 
@@ -87,11 +88,11 @@ func ConfigureSASLTLS(config *sarama.Config, st SASLTLSConfig) error {
 		}
 
 		if st.TLSClientCert != "" && st.TLSClientKey != "" {
-			cert, err := tls.LoadX509KeyPair(st.TLSClientCert, st.TLSClientKey)
+			getClientCert, err := certreload.ClientCertificateFromFiles(st.TLSClientCert, st.TLSClientKey)
 			if err != nil {
 				return fmt.Errorf("failed to load client certificate/key: %w", err)
 			}
-			tlsConfig.Certificates = []tls.Certificate{cert}
+			tlsConfig.GetClientCertificate = getClientCert
 		}
 
 		config.Net.TLS.Enable = true

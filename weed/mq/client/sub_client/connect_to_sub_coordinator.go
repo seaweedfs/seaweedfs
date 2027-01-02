@@ -1,6 +1,7 @@
 package sub_client
 
 import (
+	"context"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -38,7 +39,9 @@ func (sub *TopicSubscriber) doKeepConnectedToSubCoordinator() {
 			// connect to the balancer
 			pb.WithBrokerGrpcClient(true, brokerLeader, sub.SubscriberConfig.GrpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
 
-				stream, err := client.SubscriberToSubCoordinator(sub.ctx)
+				ctx, cancel := context.WithCancel(sub.ctx)
+				defer cancel()
+				stream, err := client.SubscriberToSubCoordinator(ctx)
 				if err != nil {
 					glog.V(0).Infof("subscriber %s: %v", sub.ContentConfig.Topic, err)
 					return err
@@ -61,13 +64,20 @@ func (sub *TopicSubscriber) doKeepConnectedToSubCoordinator() {
 					return err
 				}
 
+				// ends before the next connection, whose acks it would take
+				senderDone := make(chan struct{})
+				defer func() {
+					cancel()
+					<-senderDone
+				}()
 				go func() {
-					for reply := range sub.brokerPartitionAssignmentAckChan {
-
+					defer close(senderDone)
+					for {
+						var reply *mq_pb.SubscriberToSubCoordinatorRequest
 						select {
-						case <-sub.ctx.Done():
+						case <-ctx.Done():
 							return
-						default:
+						case reply = <-sub.brokerPartitionAssignmentAckChan:
 						}
 
 						glog.V(0).Infof("subscriber instance %s ack %+v", sub.SubscriberConfig.ConsumerGroupInstanceId, reply)

@@ -187,6 +187,9 @@ type WFS struct {
 	// chunkProofs keeps the assignment proofs of uploaded chunks until their
 	// entries are stored; nil without a filer token, which gets none.
 	chunkProofs *chunkProofs
+	// parents are the directories made up above what the filer token grants,
+	// nil without any. Each subscription attempt works them out again.
+	parents atomic.Pointer[grantedParents]
 	// Metadata-only refusal token, detached at final Forget; no live resources retained.
 	writebackContentErrors sync.Map
 	// https://dl.acm.org/doi/fullHtml/10.1145/3310148
@@ -234,10 +237,14 @@ type WFS struct {
 	fhLockTable       *util.LockTable[FileHandleId]
 	hardLinkLockTable *util.LockTable[string]
 	posixLocks        *PosixLockTable
-	posixSid          uint64             // this mount's session id, for routed-lock owner identity
-	posixHint         *posixLockHint     // local fcntl-lock hint for routed mode
-	posixOwn          *posixlock.Manager // mirror of locks this mount holds, re-asserted via keepalive
-	posixLostKeys     sync.Map           // keys whose lock loss was already reported, see notePosixLockLoss
+	posixSid          uint64                      // this mount's session id, for routed-lock owner identity
+	posixKeys         heldLockKeys                // the keys that the filers have each holder's routed locks under
+	posixOwn          *posixlock.Manager          // mirror of locks this mount holds, re-asserted via keepalive
+	posixHolderTurns  *util.LockTable[lockHolder] // see holderTurn
+	posixKeyTurns     *util.LockTable[string]     // see keyTurn
+	posixUnsettled    sync.Map                    // keyOfHolder of each unlock that a filer did not hear of
+	posixRound        atomic.Int64                // names the latest round of renewals
+	posixLostKeys     sync.Map                    // keys whose lock loss was already reported, see notePosixLockLoss
 	// routedLockWaiters counts SetLkw calls polling the filer for a routed lock.
 	routedLockWaiters atomic.Int64
 	// asyncCreates counts file creates being sent to the filer in the background,
@@ -436,8 +443,9 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 		hardLinkLockTable: util.NewLockTable[string](),
 		posixLocks:        NewPosixLockTable(),
 		posixSid:          randomPosixSid(),
-		posixHint:         newPosixLockHint(),
 		posixOwn:          posixlock.NewManager(),
+		posixHolderTurns:  util.NewLockTable[lockHolder](),
+		posixKeyTurns:     util.NewLockTable[string](),
 		refreshingDirs:    make(map[util.FullPath]struct{}),
 		atimeMap:          make(map[uint64]time.Time, 8192),
 		openMtimeCache:    make(map[uint64][2]int64, 8192),
@@ -449,6 +457,9 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 
 	if option.FilerTokenSource != nil {
 		wfs.chunkProofs = newChunkProofs(chunkProofLimit)
+		if token, err := option.FilerTokenSource(context.Background()); err == nil {
+			wfs.parents.Store(newGrantedParents(option.FilerMountRootPath, token))
+		}
 	}
 	wfs.dirTimes = newDirTimes(wfs.saveDirTimesHeld, dirTimesDelay)
 
@@ -802,9 +813,14 @@ func (wfs *WFS) startMetadataFollow(startTime time.Time, skipped bool, follower 
 	}
 }
 
-// filerLogPosition is filer_pb.LogPosition of the mount's filer.
+// filerLogPosition is filer_pb.LogPosition of the mount's filer. With a made-up
+// root it comes with the listing of a granted prefix.
 func (wfs *WFS) filerLogPosition() (tsNs int64, err error) {
 	err = wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) (callErr error) {
+		if parents := wfs.parents.Load(); parents != nil {
+			tsNs, callErr = filer_pb.DoSeaweedListWithSnapshot(ctx, client, util.FullPath(parents.prefixes[0]), "", func(*filer_pb.Entry, bool) error { return nil }, "", false, 1, 0)
+			return callErr
+		}
 		tsNs, callErr = filer_pb.LogPosition(ctx, client, util.FullPath(wfs.option.FilerMountRootPath))
 		return callErr
 	})
@@ -1504,6 +1520,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 			} else if !handled {
 				wfs.refreshKernelAttr(inode, kernelAttrOf(entry))
 			}
+			if wfs.option.WritebackCache {
+				wfs.renewKernelInode(inode, invalidation.Path)
+			}
 		}
 	}
 	laterDirectory := false
@@ -1687,6 +1706,33 @@ func (wfs *WFS) invalidateKernelEntry(path util.FullPath) {
 func (wfs *WFS) invalidateKernelEntrySoon(path util.FullPath) {
 	if wfs.fuseServer != nil {
 		go wfs.invalidateKernelEntry(path)
+	}
+}
+
+// renewKernelInode has the kernel look a file up again that a peer changed. With
+// writeback caching it goes on with the size and the times that it has for an
+// inode, whatever it is told: of a file that is longer by now it reads the first
+// part only, and it appends over what the peer wrote. It lets go of the inode with
+// the names of the file, but not while the file is open, when a lookup would only
+// give a name back to the same inode: they go once it is closed and stored. path is
+// the one that the file has here if the kernel has forgotten the inode since.
+func (wfs *WFS) renewKernelInode(inode uint64, path util.FullPath) {
+	for {
+		fh, open := wfs.fhMap.FindFileHandle(inode)
+		if !open {
+			break
+		}
+		fh.kernelInodeOld.Store(true)
+		if still, _ := wfs.fhMap.FindFileHandle(inode); still == fh {
+			return // the end of the handle finds the mark
+		}
+	}
+	names := wfs.inodeToPath.GetAllPaths(inode)
+	if path != "" && !slices.Contains(names, path) {
+		names = append(names, path)
+	}
+	for _, name := range names {
+		wfs.invalidateKernelEntry(name)
 	}
 }
 

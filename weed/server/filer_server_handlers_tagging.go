@@ -132,6 +132,9 @@ func (fs *FilerServer) DeleteTaggingHandler(w http.ResponseWriter, r *http.Reque
 	for _, deletion := range toDelete {
 		if deletion != "" {
 			deletions[deletion] = struct{}{}
+			// A tag is stored under its name as a canonical header.
+			stored := http.CanonicalHeaderKey(needle.PairNamePrefix + deletion)
+			deletions[stored[len(needle.PairNamePrefix):]] = struct{}{}
 		}
 	}
 

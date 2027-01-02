@@ -114,13 +114,16 @@ func runFilerMetaBackup(cmd *Command, args []string) bool {
 		}
 	}
 
-	missingPreviousBackup := false
-	_, err := metaBackup.getOffset()
-	if err != nil {
-		missingPreviousBackup = true
+	walk := *metaBackup.restart
+	if !walk {
+		found, err := metaBackup.hasOffset()
+		if err != nil {
+			glog.Exitf("read metadata backup offset: %v", err)
+		}
+		walk = !found
 	}
 
-	if *metaBackup.restart || missingPreviousBackup {
+	if walk {
 		if err := metaBackup.copyMetadata(metaBackup.traverseMetadata); err != nil {
 			glog.Exitf("%v", err)
 			return true
@@ -485,6 +488,16 @@ func deleteBackupTree(ctx context.Context, store filer.FilerStore, dir util.Full
 
 func (metaBackup *FilerMetaBackupOptions) getOffset() (lastWriteTime time.Time, err error) {
 	return metaBackup.getTime(MetaBackupKey)
+}
+
+// hasOffset reports whether an earlier run saved an offset. An error is not a
+// no: a new walk would skip the deletes and renames since that offset.
+func (metaBackup *FilerMetaBackupOptions) hasOffset() (bool, error) {
+	_, err := metaBackup.getOffset()
+	if errors.Is(err, filer.ErrKvNotFound) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (metaBackup *FilerMetaBackupOptions) setOffset(lastWriteTime time.Time) error {

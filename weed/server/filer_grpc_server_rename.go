@@ -513,11 +513,18 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	}
 	defer unlockRename()
 
+	if err := fs.filer.CheckExistingBucket(fs.withCallersBucket(ctx), newParent.Child(req.NewName), true); err != nil {
+		return nil, err
+	}
+
 	// a SQL store keeps the transaction in the context and refuses calls
 	// through it once committed; the work after the commit uses this one
 	afterCommitCtx := ctx
 	effects, err := fs.runRenameTransaction(ctx, oldPath, req.Signatures, func(ctx context.Context, effects *renameEffects) (bool, error) {
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
+		if err == nil {
+			oldEntry, err = fs.fileToMove(ctx, oldEntry)
+		}
 		if err != nil {
 			// nothing is done yet, so a conflict here may run again
 			return true, renameSourceLookupError(oldParent.Child(req.OldName), err)
@@ -525,6 +532,9 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 		// On the entry that is moved: what it is decides whether children go along.
 		if req.FailIfSourceIsDirectory && oldEntry.IsDirectory() {
 			return false, status.Errorf(codes.FailedPrecondition, "%s: %v", oldPath, filer_pb.ErrExistingIsDirectory)
+		}
+		if conditionIsSet(req.SourceCondition) && !writeConditionSatisfied(req.SourceCondition, oldEntry) {
+			return false, status.Errorf(codes.FailedPrecondition, "%s: %v", oldPath, filer_pb.ErrPreconditionFailed)
 		}
 		if check != nil {
 			if err := check(ctx, oldEntry); err != nil {
@@ -566,13 +576,18 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 			if err := fs.checkObjectUnlocked(ctx, oldParent.Child(req.OldName), true); err != nil {
 				return false, err
 			}
-			if err := fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName)); errors.Is(err, ErrWormEnforced) {
+			if err := fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName), keptWriteOnce); errors.Is(err, ErrWormEnforced) {
 				return false, errWriteOnce
 			} else if err != nil {
 				return false, err
 			}
 			// what is at the target is replaced: a file, or an empty directory
 			if err := fs.checkObjectUnlocked(ctx, newParent.Child(req.NewName), false); err != nil {
+				return false, err
+			}
+		} else if newParent.Child(req.NewName) != oldParent.Child(req.OldName) && len(req.Signatures) == 0 {
+			// Only filer.sync and its like sign this call, and a replica follows its source.
+			if err := writeOnceStatus(fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName), keptReadOnly)); err != nil {
 				return false, err
 			}
 		}
@@ -685,6 +700,9 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	effects, err := fs.runRenameTransaction(afterCommitCtx, oldPath, nil, func(ctx context.Context, effects *renameEffects) (bool, error) {
 		held, shown = nil, nil
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
+		if err == nil {
+			oldEntry, err = fs.fileToMove(ctx, oldEntry)
+		}
 		if err != nil {
 			// nothing is done yet, so a conflict here may run again
 			return true, renameSourceLookupError(oldParent.Child(req.OldName), err)
@@ -711,7 +729,7 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 			return false, err
 		}
 		// For every caller: mounts rename with this, and they keep write-once files.
-		if err := fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName)); errors.Is(err, ErrWormEnforced) {
+		if err := fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName), keptWriteOnce); errors.Is(err, ErrWormEnforced) {
 			return false, status.Errorf(codes.PermissionDenied, "%s: %v", newParent.Child(req.NewName), err)
 		} else if err != nil {
 			return true, err
@@ -1494,6 +1512,13 @@ func (fs *FilerServer) moveFolderSubEntries(ctx context.Context, stream filer_pb
 			lastFileName = item.Name()
 			// println("processing", lastFileName)
 			newChildPath := newDirPath.Child(item.Name())
+			item, err := fs.fileToMove(ctx, item)
+			if errors.Is(err, filer_pb.ErrNotFound) {
+				continue // another filer has removed it since it was listed
+			}
+			if err != nil {
+				return err
+			}
 			if again && item.IsDirectory() && !item.ToProtoEntry().IsDirectoryKeyObject() {
 				if moved, findErr := fs.filer.FindEntry(ctx, newChildPath); findErr == nil && moved.IsDirectory() {
 					if err := fs.moveIntoMovedFolder(ctx, stream, currentDirPath, item, newDirPath, signatures, metadataEvents, pendingChunkDeletes, pendingRemoteCopies); err != nil {
@@ -1503,7 +1528,7 @@ func (fs *FilerServer) moveFolderSubEntries(ctx context.Context, stream filer_pb
 				}
 			}
 			skipTarget := !again && fs.filer.Store.SameActualStore(newDirPath, newChildPath)
-			err := fs.moveEntry(ctx, stream, currentDirPath, item, newDirPath, item.Name(), signatures, skipTarget, metadataEvents, pendingChunkDeletes, pendingRemoteCopies)
+			err = fs.moveEntry(ctx, stream, currentDirPath, item, newDirPath, item.Name(), signatures, skipTarget, metadataEvents, pendingChunkDeletes, pendingRemoteCopies)
 			if err != nil {
 				return err
 			}
@@ -1513,6 +1538,19 @@ func (fs *FilerServer) moveFolderSubEntries(ctx context.Context, stream filer_pb
 		}
 	}
 	return nil
+}
+
+// fileToMove returns the file entry as it is when its turn comes to be moved.
+// Filers on one store each have their own path locks, so another one can have
+// written the file since it was read, and what it wrote would be lost with the old
+// name. From here on the file stays as it is, on a store that can lock it. One
+// that refuses conflicting commits has the rename run again instead.
+func (fs *FilerServer) fileToMove(ctx context.Context, entry *filer.Entry) (*filer.Entry, error) {
+	if entry.IsDirectory() || fs.filer.RefusesConflictingCommits(ctx, entry.FullPath) {
+		return entry, nil
+	}
+	// The store's word: a lookup of the filer would delete a file that has expired.
+	return fs.filer.Store.FindEntry(filer.WithLockedRead(ctx), entry.FullPath)
 }
 
 // moveIntoMovedFolder moves what is in the folder entry into the one that has moved
@@ -1917,6 +1955,9 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		deleteCtx := filer.WithSuppressedMetadataEvents(ctx)
 		if keepOldRemote {
 			deleteCtx = filer.WithKeepRemoteObject(deleteCtx)
+		}
+		if !entry.IsDirectory() && !fs.filer.RefusesConflictingCommits(ctx, oldPath) {
+			deleteCtx = filer.WithKnownEntry(deleteCtx, sourceEntry) // fileToMove has just read it
 		}
 		if deleteErr := fs.deleteMovedName(deleteCtx, oldPath, signatures, func() error { return moveFolderSubEntries(true) }); deleteErr != nil {
 			return deleteErr

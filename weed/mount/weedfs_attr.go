@@ -63,6 +63,9 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 }
 
 func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse.AttrOut) fuse.Status {
+	if wfs.madeUpNode(input.NodeId) {
+		return fuse.EACCES
+	}
 	_, sizeSet := input.GetSize()
 	_, byHandle := input.GetFh()
 	if !byHandle {
@@ -229,7 +232,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	if snapshot, ok := wfs.attributeEntrySnapshot(fh, entry); ok && (!sizeSet || fh == nil) && path != "" {
 		var grown uint64
 		entry, status = wfs.saveEntryAttributes(ctx, path, snapshot, input.Valid&(fuse.FATTR_UID|fuse.FATTR_GID), func(next *filer_pb.Entry) fuse.Status {
-			wfs.keepDirMtime(input, next)
+			wfs.keepDirMtime(input.NodeId, next)
 			// An S3-encrypted file that long already has nothing to cut.
 			if size, ok := input.GetSize(); ok && (size == 0 || !isSSEAtSize(nil, next, size)) {
 				if wormEnforced, _ := wfs.wormEnforcedForEntry(path, next); wormEnforced {
@@ -530,7 +533,15 @@ func retainSetAttr(input *fuse.SetAttrIn, live, acked *filer_pb.Entry) {
 	if _, ok := input.GetMTime(); ok {
 		live.Attributes.Mtime, live.Attributes.MtimeNs = acked.Attributes.Mtime, acked.Attributes.MtimeNs
 	}
-	live.Attributes.Ctime, live.Attributes.CtimeNs = acked.Attributes.Ctime, acked.Attributes.CtimeNs
+	retainCtime(live, acked)
+}
+
+// retainCtime gives live the ctime of acked, unless a write has set a later one.
+func retainCtime(live, acked *filer_pb.Entry) {
+	a := acked.GetAttributes()
+	if changedBefore(live, time.Unix(a.GetCtime(), int64(a.GetCtimeNs()))) {
+		live.Attributes.Ctime, live.Attributes.CtimeNs = a.Ctime, a.CtimeNs
+	}
 }
 
 // chownKillsSetId reports whether the mount clears the SUID and SGID bits on a
@@ -590,12 +601,15 @@ func (wfs *WFS) applySetAttr(path util.FullPath, input *fuse.SetAttrIn, entry *f
 		entry.Attributes.MtimeNs = int32(mtime.Nanosecond())
 	}
 
-	// POSIX: update ctime on any metadata change.
+	stampCtime(entry)
+	return fuse.OK
+}
+
+// stampCtime sets the ctime, which POSIX wants on any metadata change.
+func stampCtime(entry *filer_pb.Entry) {
 	now := time.Now()
 	entry.Attributes.Ctime = now.Unix()
 	entry.Attributes.CtimeNs = int32(now.Nanosecond())
-
-	return fuse.OK
 }
 
 // clearsSetID reports whether mode is was, or was without set-ID bits: what a write
@@ -836,7 +850,8 @@ func (wfs *WFS) saveDirTimes(inode uint64, path util.FullPath, t time.Time) {
 	// filer. Saving that entry would replace the real directory on the filer,
 	// dropping what only the filer holds: its extended attributes and, when the
 	// root is a bucket, the bucket's quota and the settings S3 keeps on it.
-	if string(path) == wfs.option.FilerMountRootPath || !entry.GetIsDirectory() {
+	// The filer would refuse the made-up parents of what the token grants.
+	if string(path) == wfs.option.FilerMountRootPath || wfs.parents.Load().has(path) || !entry.GetIsDirectory() {
 		keep = false
 		return
 	}
@@ -917,15 +932,15 @@ func (wfs *WFS) inodeMtimeOverlay(inode uint64) (t time.Time, ok bool) {
 }
 
 // keepDirMtime gives a directory the mtime the mount shows for it
-// (dirMtimeOverlay) in the entry a SetAttr saves, before applySetAttr sets the
-// SetAttr's own mtime, if any, over it: the ctime the SetAttr sets hides the
+// (dirMtimeOverlay) in the entry an attribute change saves, before a SetAttr
+// sets its own mtime, if any, over it: the ctime of the change hides the
 // overlay from then on, and makes the save in the background skip the
 // directory.
-func (wfs *WFS) keepDirMtime(input *fuse.SetAttrIn, entry *filer_pb.Entry) {
+func (wfs *WFS) keepDirMtime(inode uint64, entry *filer_pb.Entry) {
 	if !entry.GetIsDirectory() {
 		return
 	}
-	if t, ok := wfs.dirMtimeOverlay(input.NodeId); ok && changedBefore(entry, t) {
+	if t, ok := wfs.dirMtimeOverlay(inode); ok && changedBefore(entry, t) {
 		entry.Attributes.Mtime, entry.Attributes.MtimeNs = t.Unix(), int32(t.Nanosecond())
 	}
 }

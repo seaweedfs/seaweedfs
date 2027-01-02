@@ -13,6 +13,11 @@ type ViewContext struct {
 	Username  string
 	CSRFToken string
 	URLPrefix string
+
+	// FilerGroup is the filer group of the page, and ClusterURLPrefix the URL
+	// prefix of the pages about the whole cluster.
+	FilerGroup       string
+	ClusterURLPrefix string
 }
 
 // NewViewContext builds a ViewContext from request metadata.
@@ -22,6 +27,9 @@ func NewViewContext(r *http.Request, username, csrfToken string) ViewContext {
 		Username:  username,
 		CSRFToken: csrfToken,
 		URLPrefix: dash.URLPrefixFromContext(r.Context()),
+
+		FilerGroup:       dash.FilerGroupFromContext(r.Context()),
+		ClusterURLPrefix: dash.ClusterURLPrefixFromContext(r.Context()),
 	}
 }
 

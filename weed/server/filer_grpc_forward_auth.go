@@ -4,14 +4,30 @@ import (
 	"context"
 	"net/http"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc/metadata"
 )
 
 // withCallerAuthContext carries the caller's bearer to the next filer hop.
-// It deliberately copies only authorization; filer-owned calls use
+// It deliberately copies only authorization, and RequireBucketKey and
+// BucketInodeKey, which can only refuse a write; filer-owned calls use
 // peerContext instead and therefore never inherit a caller's authority.
-func withCallerAuthContext(ctx context.Context) context.Context {
+// The next filer gets the bearer signed anew for it, and can not use it elsewhere.
+func (fs *FilerServer) withCallerAuthContext(ctx context.Context) context.Context {
+	if filer_pb.BucketRequired(ctx) {
+		ctx = filer_pb.WithBucketRequired(ctx)
+	}
+	if inode := filer_pb.BucketInode(ctx); inode != 0 {
+		ctx = filer_pb.WithBucketInode(ctx, inode)
+	}
+	if fs.grpcScope != nil {
+		if raw, err := bearerFromMetadata(ctx); err == nil {
+			if signer := fs.grpcScope.reissueForPeer(security.EncodedJwt(raw)); signer != nil {
+				return security.WithPeerTokenSigner(ctx, signer)
+			}
+		}
+	}
 	incoming, _ := metadata.FromIncomingContext(ctx)
 	return withAuthorizationValues(ctx, incoming.Get("authorization"))
 }
@@ -35,11 +51,24 @@ func (fs *FilerServer) withHTTPForwardAuthContext(ctx context.Context, r *http.R
 	var token security.EncodedJwt
 	if settings := fs.grpcScopeSettings.Load(); settings != nil && settings.requireToken {
 		token = security.GetJwt(r)
+		if signer := fs.reissueHTTPForPeer(token, true); signer != nil {
+			return security.WithPeerTokenSigner(ctx, signer)
+		}
 	}
 	return withHTTPBearerContext(ctx, token)
 }
 
+// reissueHTTPForPeer is security.ReissueForPeer for what authenticateFilerJwt accepts.
+func (fs *FilerServer) reissueHTTPForPeer(token security.EncodedJwt, isWrite bool) security.PeerTokenSigner {
+	if fs.filerGuard == nil {
+		return nil
+	}
+	key, previous := fs.filerGuard.VerificationKeys(isWrite)
+	return security.ReissueForPeer(token, 0, key, previous)
+}
+
 func withAuthorizationValues(ctx context.Context, values []string) context.Context {
+	ctx = security.WithPeerTokenSigner(ctx, nil)
 	outgoing, ok := metadata.FromOutgoingContext(ctx)
 	if len(values) == 0 {
 		if !ok || len(outgoing.Get("authorization")) == 0 {

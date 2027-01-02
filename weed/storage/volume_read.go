@@ -57,6 +57,15 @@ type verifiedNeedle struct {
 	checksum       needle.CRC
 }
 
+// noIndexError is the answer of a volume without an index. A closed volume is gone from
+// this server, while one that failed to load still has its files.
+func (v *Volume) noIndexError() error {
+	if v.closed.Load() {
+		return ErrorNotFound
+	}
+	return fmt.Errorf("volume %d has no index until it is loaded again", v.Id)
+}
+
 // lookup is v.nm.Get with the error of an index that could not be read, which does
 // not tell that the needle is gone.
 func (v *Volume) lookup(id NeedleId) (nv *needle_map.NeedleValue, ok bool, err error) {
@@ -96,8 +105,7 @@ func (v *Volume) readNeedle(n *needle.Needle, readOption *ReadOption, onReadSize
 	}
 
 	if v.nm == nil {
-		glog.V(0).Infof("volume %d: needle map not loaded; read returns not-found", v.Id)
-		return -1, ErrorNotFound
+		return -1, v.noIndexError()
 	}
 
 	nv, ok, err := v.lookup(n.Id)
@@ -207,7 +215,7 @@ func (v *Volume) LookupNeedle(id NeedleId) (size Size, found bool, err error) {
 		return 0, false, err
 	}
 	if v.nm == nil {
-		return 0, false, nil
+		return 0, false, v.noIndexError()
 	}
 	nv, ok, err := v.lookup(id)
 	if err != nil || !ok || nv.Offset.IsZero() {
@@ -228,7 +236,7 @@ func (v *Volume) ReadNeedleHeader(id NeedleId, readDeleted bool) (*needle.Needle
 		return nil, err
 	}
 	if v.nm == nil {
-		return nil, ErrorNotFound
+		return nil, v.noIndexError()
 	}
 	nv, ok, err := v.lookup(id)
 	if err != nil {
@@ -310,6 +318,10 @@ func (v *Volume) readNeedleMetaAt(n *needle.Needle, offset int64, size int32) (e
 
 	if err := v.UnavailableError(); err != nil {
 		return err
+	}
+
+	if v.DataBackend == nil {
+		return v.noIndexError()
 	}
 
 	// read deleted needle meta data
@@ -515,8 +527,7 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 		if readOption.HasSlowRead {
 			v.dataFileAccessLock.RUnlock()
 		}
-		glog.V(0).Infof("volume %d: needle map not loaded; read returns not-found", v.Id)
-		return ErrorNotFound
+		return v.noIndexError()
 	}
 	nv, ok, err := v.lookup(n.Id)
 	if readOption.HasSlowRead {
@@ -571,11 +582,11 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 	// under it, and resolve the offset the way the streaming loop does.
 	probeHeader := func() error {
 		if v.DataBackend == nil {
-			return ErrorNotFound // closed since the lookup
+			return v.noIndexError() // closed since the lookup
 		}
 		if readOption.VolumeRevision != v.SuperBlock.CompactionRevision {
 			if v.nm == nil {
-				return ErrorNotFound
+				return v.noIndexError()
 			}
 			refreshed, found, err := v.lookup(n.Id)
 			if err != nil {
@@ -641,7 +652,7 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 			}
 			if v.DataBackend == nil {
 				v.dataFileAccessLock.RUnlock()
-				return ErrorNotFound // closed since the last page
+				return v.noIndexError() // closed since the last page
 			}
 		}
 		// possibly re-read needle offset if volume is compacted
@@ -650,8 +661,7 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 				if readOption.HasSlowRead {
 					v.dataFileAccessLock.RUnlock()
 				}
-				glog.V(0).Infof("volume %d: needle map not loaded mid-read", v.Id)
-				return ErrorNotFound
+				return v.noIndexError()
 			}
 			// the volume is compacted
 			nv, ok, err = v.lookup(n.Id)
@@ -760,6 +770,10 @@ func (v *Volume) ReadNeedleBlob(offset int64, size Size) ([]byte, error) {
 
 	if err := v.UnavailableError(); err != nil {
 		return nil, err
+	}
+
+	if v.DataBackend == nil {
+		return nil, v.noIndexError()
 	}
 
 	blob, err := needle.ReadNeedleBlob(v.DataBackend, offset, size, v.Version())

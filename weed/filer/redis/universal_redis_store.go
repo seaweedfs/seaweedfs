@@ -18,6 +18,9 @@ import (
 
 const (
 	DIR_LIST_MARKER = "\x00"
+
+	// how many children DeleteFolderChildren removes at a time
+	childDeleteBatchSize = 1000
 )
 
 type UniversalRedisStore struct {
@@ -218,6 +221,11 @@ func (store *UniversalRedisStore) DeleteEntry(ctx context.Context, fullpath util
 }
 
 func (store *UniversalRedisStore) DeleteFolderChildren(ctx context.Context, fullpath util.FullPath) (err error) {
+	return store.deleteFolderChildren(ctx, fullpath, false)
+}
+
+// deleteFolderChildren is told whether the folder is hidden: no listing shows it.
+func (store *UniversalRedisStore) deleteFolderChildren(ctx context.Context, fullpath util.FullPath, hidden bool) (err error) {
 
 	dirListKey := genDirectoryListKey(string(fullpath))
 	members, err := store.Client.SMembers(ctx, dirListKey).Result()
@@ -225,22 +233,100 @@ func (store *UniversalRedisStore) DeleteFolderChildren(ctx context.Context, full
 		return fmt.Errorf("delete folder %s : %v", fullpath, err)
 	}
 
-	for _, fileName := range members {
-		path := util.NewFullPath(string(fullpath), fileName)
-		store.recent.Note(string(path))
-		_, err = store.Client.Del(ctx, string(path)).Result()
-		store.recent.Note(string(path))
-		if err != nil {
-			return fmt.Errorf("delete %s in parent dir: %v", fullpath, err)
+	// The list goes with its last name. Deleting it as a whole would also drop the
+	// names of entries made since it was read.
+	for names := range slices.Chunk(members, childDeleteBatchSize) {
+		if err = store.deleteChildren(ctx, fullpath, names, hidden); err != nil {
+			return fmt.Errorf("delete folder %s: %w", fullpath, err)
 		}
-		// not efficient, but need to remove if it is a directory
-		store.Client.Del(ctx, genDirectoryListKey(string(path)))
 	}
 
-	if _, err = store.Client.Del(ctx, dirListKey).Result(); err != nil {
-		return fmt.Errorf("delete folder %s list: %v", fullpath, err)
+	return nil
+}
+
+// deleteChildren drops the entries of these names, and then the names. The list
+// of a folder among them stays: the caller has emptied the folder, so what is
+// listed there is new. Not so if the folder has no value: redis evicted it, or an
+// overlapping delete took it, which looks the same. Then all below it goes, also
+// what was made since.
+func (store *UniversalRedisStore) deleteChildren(ctx context.Context, dirPath util.FullPath, names []string, hidden bool) error {
+	keys, members := make([]string, len(names)), make([]interface{}, len(names))
+	for i, name := range names {
+		keys[i], members[i] = string(util.NewFullPath(string(dirPath), name)), name
+	}
+	for _, key := range keys {
+		store.recent.Note(key)
+	}
+	dels := make([]*redis.IntCmd, len(keys))
+	_, err := store.Client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		for i, key := range keys {
+			dels[i] = pipe.Del(ctx, key)
+		}
+		return nil
+	})
+	for _, key := range keys {
+		store.recent.Note(key)
+	}
+	if err != nil {
+		return err
+	}
+	// no listing shows a folder without a value, nor what is below it, so the caller
+	// has emptied none of these
+	var full []string
+	for i, key := range keys {
+		if hidden || dels[i].Val() == 0 {
+			full = append(full, key)
+		}
+	}
+	if err = store.emptyHiddenFolders(ctx, full); err != nil {
+		return err
 	}
 
+	_, err = store.Client.SRem(ctx, genDirectoryListKey(string(dirPath)), members...).Result()
+	// An entry created since the Del found its name still listed and added none, so
+	// the name goes back, whatever the answer to the SRem (see DeleteEntry). So does
+	// that of a folder which lists something.
+	values, listings := make([]*redis.IntCmd, len(names)), make([]*redis.IntCmd, len(names))
+	_, existsErr := store.Client.Pipelined(context.WithoutCancel(ctx), func(pipe redis.Pipeliner) error {
+		for i, key := range keys {
+			values[i], listings[i] = pipe.Exists(ctx, key), pipe.Exists(ctx, genDirectoryListKey(key))
+		}
+		return nil
+	})
+	var live []string
+	for i, name := range names {
+		if values[i].Err() != nil || listings[i].Err() != nil || values[i].Val()+listings[i].Val() != 0 {
+			live = append(live, name)
+		}
+	}
+	var restoreErr error
+	if len(live) > 0 {
+		restoreErr = store.restoreDirectoryListMember(ctx, dirPath, live...)
+	}
+	return errors.Join(err, existsErr, restoreErr)
+}
+
+// emptyHiddenFolders deletes all that is below the folders among paths.
+func (store *UniversalRedisStore) emptyHiddenFolders(ctx context.Context, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	listings := make([]*redis.IntCmd, len(paths))
+	if _, err := store.Client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		for i, path := range paths {
+			listings[i] = pipe.Exists(ctx, genDirectoryListKey(path))
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for i, path := range paths {
+		if listings[i].Val() != 0 {
+			if err := store.deleteFolderChildren(ctx, util.FullPath(path), true); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -389,18 +475,25 @@ func (store *UniversalRedisStore) removeOrphanedDirectoryListMember(ctx context.
 	return false, store.restoreDirectoryListMember(ctx, dirPath, fileName)
 }
 
-// restoreDirectoryListMember lists the name of a live entry again. Nothing else
+// restoreDirectoryListMember lists the names of live entries again. Nothing else
 // does, so a failed restore goes on in the background until redis takes it or the
 // store closes.
-func (store *UniversalRedisStore) restoreDirectoryListMember(ctx context.Context, dirPath util.FullPath, fileName string) error {
+func (store *UniversalRedisStore) restoreDirectoryListMember(ctx context.Context, dirPath util.FullPath, fileNames ...string) error {
 	ctx = context.WithoutCancel(ctx)
 	dirListKey := genDirectoryListKey(string(dirPath))
-	path := util.NewFullPath(string(dirPath), fileName)
-	restore := func() error { return store.Client.SAdd(ctx, dirListKey, fileName).Err() }
+	members := make([]interface{}, len(fileNames))
+	for i, fileName := range fileNames {
+		members[i] = fileName
+	}
+	what := string(util.NewFullPath(string(dirPath), fileNames[0]))
+	if len(fileNames) > 1 {
+		what = fmt.Sprintf("%s and %d more", what, len(fileNames)-1)
+	}
+	restore := func() error { return store.Client.SAdd(ctx, dirListKey, members...).Err() }
 	if err := restore(); err != nil {
-		glog.V(0).InfofCtx(ctx, "restore %s in %s: %v", fileName, dirPath, err)
-		go util.RetryUntil("restore "+string(path), restore, func(err error) bool { return !errors.Is(err, redis.ErrClosed) })
-		return fmt.Errorf("restore %s in %s: %w", fileName, dirPath, err)
+		glog.V(0).InfofCtx(ctx, "restore %s: %v", what, err)
+		go util.RetryUntil("restore "+what, restore, func(err error) bool { return !errors.Is(err, redis.ErrClosed) })
+		return fmt.Errorf("restore %s: %w", what, err)
 	}
 	return nil
 }

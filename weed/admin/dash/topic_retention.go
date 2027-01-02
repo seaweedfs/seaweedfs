@@ -185,12 +185,12 @@ func (p *TopicRetentionPurger) purgeTopicData(topicRetention TopicRetentionConfi
 		for i := 0; i < len(versionDirs)-1; i++ {
 			versionDir := versionDirs[i]
 
-			// Check if this version directory is expired
-			if versionDir.VersionTime.Before(cutoffTime) {
+			// A version takes messages until the next one begins.
+			if versionDirs[i+1].VersionTime.Before(cutoffTime) {
 				dirPath := path.Join(topicDir, versionDir.Name)
 
 				// Delete the entire version directory
-				err := p.deleteDirectoryRecursively(client, dirPath)
+				err := filer_pb.DoRemove(context.Background(), client, topicDir, versionDir.Name, true, true, false, false, nil)
 				if err != nil {
 					glog.Errorf("Failed to delete expired directory %s: %v", dirPath, err)
 				} else {
@@ -238,58 +238,4 @@ func (p *TopicRetentionPurger) parseVersionTime(versionName string) (time.Time, 
 	}
 
 	return versionTime, nil
-}
-
-// deleteDirectoryRecursively deletes a directory and all its contents
-func (p *TopicRetentionPurger) deleteDirectoryRecursively(client filer_pb.SeaweedFilerClient, dirPath string) error {
-	// List all entries in the directory
-	stream, err := client.ListEntries(context.Background(), &filer_pb.ListEntriesRequest{
-		Directory:          dirPath,
-		Prefix:             "",
-		StartFromFileName:  "",
-		InclusiveStartFrom: false,
-		Limit:              1000,
-	})
-	if err != nil {
-		return fmt.Errorf("failed to list directory %s: %v", dirPath, err)
-	}
-
-	// Delete all entries
-	for {
-		resp, err := stream.Recv()
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return fmt.Errorf("failed to receive entries: %w", err)
-		}
-
-		if resp.Entry == nil {
-			continue
-		}
-		entryPath := path.Join(dirPath, resp.Entry.Name)
-
-		if resp.Entry.IsDirectory {
-			// Recursively delete subdirectory
-			err = p.deleteDirectoryRecursively(client, entryPath)
-			if err != nil {
-				return fmt.Errorf("failed to delete subdirectory %s: %v", entryPath, err)
-			}
-		} else {
-			// Delete file
-			if err := filer_pb.DoRemove(context.Background(), client, dirPath, resp.Entry.Name, false, false, false, false, nil); err != nil {
-				return fmt.Errorf("failed to delete file %s: %v", entryPath, err)
-			}
-		}
-	}
-
-	// Delete the directory itself
-	parentDir := path.Dir(dirPath)
-	dirName := path.Base(dirPath)
-
-	if err := filer_pb.DoRemove(context.Background(), client, parentDir, dirName, false, false, false, false, nil); err != nil {
-		return fmt.Errorf("failed to delete directory %s: %v", dirPath, err)
-	}
-
-	return nil
 }

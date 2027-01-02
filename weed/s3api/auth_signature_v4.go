@@ -289,6 +289,11 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 	if errCode != s3err.ErrNone {
 		return nil, nil, "", nil, errCode
 	}
+	if bucket, _ := s3_constants.GetBucketAndObject(r); bucket != "" {
+		if errCode = checkSigningService(authInfo.Service, authInfo.IsPresigned); errCode != s3err.ErrNone {
+			return nil, nil, "", nil, errCode
+		}
+	}
 	if errCode = iam.checkSigningRegion(authInfo.Region, authInfo.Service, authInfo.IsPresigned); errCode != s3err.ErrNone {
 		return nil, nil, "", nil, errCode
 	}
@@ -351,7 +356,8 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 	}
 
 	// 5. Extract headers that were part of the signature
-	extractedSignedHeaders, errCode := extractSignedHeaders(authInfo.SignedHeaders, r, iam.externalHost)
+	hosts := iam.hostNamesOf(r)
+	extractedSignedHeaders, errCode := extractSignedHeaders(authInfo.SignedHeaders, r, hosts.external)
 	if errCode != s3err.ErrNone {
 		return nil, nil, "", nil, errCode
 	}
@@ -436,7 +442,7 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 	}
 	var matchedHost string
 hostCandidates:
-	for i, hostCandidate := range extractHostHeaderCandidates(r, iam.externalHost) {
+	for i, hostCandidate := range extractHostHeaderCandidates(r, hosts.external) {
 		if i > 0 && !replaceSignedHostHeader(extractedSignedHeaders, hostCandidate) {
 			break
 		}
@@ -1019,6 +1025,18 @@ func (iam *IdentityAccessManagement) doesPresignedSignatureMatch(r *http.Request
 	return identity, calculatedSignature, errCode
 }
 
+// checkSigningService refuses a signature for another service on a bucket or an
+// object, as AWS does. The routes of IAM, STS, tables and vectors have no bucket.
+func checkSigningService(service string, credentialParam bool) s3err.ErrorCode {
+	if service == "s3" {
+		return s3err.ErrNone
+	}
+	if credentialParam {
+		return s3err.ErrAuthorizationQueryWrongService
+	}
+	return s3err.ErrAuthorizationHeaderWrongService
+}
+
 // checkSigningRegion refuses an s3 signature scoped to a region other than the
 // configured one, as AWS does, so a client missing its region setting fails
 // here instead of only against AWS. IAM and STS signatures are left alone:
@@ -1148,6 +1166,9 @@ func (iam *IdentityAccessManagement) doesPolicySignatureV4Match(ctx context.Cont
 	// Parse credential tag.
 	credHeader, err := parseCredentialHeader("Credential=" + formValues.Get("X-Amz-Credential"))
 	if err != s3err.ErrNone {
+		return nil, err
+	}
+	if err = checkSigningService(credHeader.scope.service, true); err != s3err.ErrNone {
 		return nil, err
 	}
 	if err = iam.checkSigningRegion(credHeader.scope.region, credHeader.scope.service, true); err != s3err.ErrNone {
@@ -1333,13 +1354,17 @@ func onlyInQuery(r *http.Request, names ...string) bool {
 // requires every x-amz-* header present in the request to be covered by the
 // signature; without this check a presigned-URL holder can add unsigned headers
 // (ACL, tagging, storage class, user metadata, encryption options, object lock)
-// that the server still persists to object metadata.
+// that the server still persists to object metadata. Host has to be signed as well.
 func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPresigned bool) s3err.ErrorCode {
 	// The names are compared as extractSignedHeaders does, for what it took from the
 	// request is what is signed. strings.ToLower makes ASCII of some other letters.
 	signedSet := make(map[string]struct{}, len(signedHeaders))
 	for _, h := range signedHeaders {
 		signedSet[http.CanonicalHeaderKey(h)] = struct{}{}
+	}
+	if _, ok := signedSet["Host"]; !ok {
+		glog.V(2).Infof("reject %s %s: host not in SignedHeaders", r.Method, r.URL.Path)
+		return s3err.ErrUnsignedHeaders
 	}
 	var queryHeaders http.Header
 	if isPresigned && takesPresignedQueryHeaders(r) {
@@ -1573,7 +1598,7 @@ func isVirtualHostRoute(r *http.Request) bool {
 func (iam *IdentityAccessManagement) signedHostAddressesRoute(r *http.Request, signedHost string, authInfo *v4AuthInfo) bool {
 	// The canonical request holds the trimmed value.
 	signedHost = strings.TrimSpace(signedHost)
-	signedBucket, signedVirtualHost := bucketFromVirtualHost(signedHost, iam.domain)
+	signedBucket, signedVirtualHost := bucketFromVirtualHost(signedHost, iam.hostNamesOf(r).domains)
 	routedBucket, _ := s3_constants.GetBucketAndObject(r)
 	switch {
 	case routedBucket == "" && (authInfo.Service != "s3" || mux.CurrentRoute(r) == nil): // or never routed

@@ -113,3 +113,34 @@ func TestTaggingKeepsANewerVersionItCouldNotRead(t *testing.T) {
 		})
 	}
 }
+
+// Names of headers have no case, and a tag is stored under the canonical one.
+func TestDeleteTaggingFindsTheNameItWasPutUnder(t *testing.T) {
+	const path = "/dir/photo.jpg"
+	store := newRenameTestStore()
+	store.entries["/dir"] = newDirectoryEntry("/dir", 1)
+	store.entries[path] = newFileEntry(path, 2)
+	store.entries[path].Extended = map[string][]byte{"Seaweed-Kept": []byte("1")}
+	server := &FilerServer{
+		filer:          newRenameTestFiler(t, store),
+		option:         &FilerOption{},
+		entryLockTable: util.NewLockTable[util.FullPath](),
+	}
+
+	put := httptest.NewRequest(http.MethodPut, path+"?tagging", nil)
+	put.Header.Set("seaweed-my-tag", "1")
+	server.PutTaggingHandler(httptest.NewRecorder(), put)
+
+	rec := httptest.NewRecorder()
+	server.DeleteTaggingHandler(rec, httptest.NewRequest(http.MethodDelete, path+"?tagging=my-tag", nil))
+	if rec.Code != http.StatusAccepted {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusAccepted)
+	}
+	entry, err := store.FindEntry(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found := entry.Extended["Seaweed-My-Tag"]; found || string(entry.Extended["Seaweed-Kept"]) != "1" {
+		t.Errorf("tags left = %q, want only Seaweed-Kept", entry.Extended)
+	}
+}

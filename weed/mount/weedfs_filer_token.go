@@ -24,6 +24,12 @@ var filerTokenPollInterval = time.Second
 // the new token may show less, or either cannot be decoded, they are
 // distrusted as after a gap, the kernel's copies included, so no listing the
 // old grant showed outlives it.
+//
+// Each attempt also works out again which parents of the granted prefixes the
+// mount makes up. When the prefixes below its root changed, in either
+// direction, every listing is read again too, so that their folders appear and
+// disappear. Such a mount subscribes to the prefixes instead of its root, which
+// the filer would refuse.
 // A readdir already under way on an open handle finishes from what it read.
 // Nil without a token source.
 func (wfs *WFS) subscriptionCredentials() meta_cache.SubscriptionCredentials {
@@ -33,19 +39,27 @@ func (wfs *WFS) subscriptionCredentials() meta_cache.SubscriptionCredentials {
 	}
 	// Attempts run one at a time, on the subscription goroutine.
 	var previous security.EncodedJwt
-	return func(ctx context.Context) (security.FilerTokenSource, <-chan struct{}, error) {
+	return func(ctx context.Context) (security.FilerTokenSource, []string, <-chan struct{}, error) {
 		token, err := source(ctx)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
-		if previous != "" && !security.FilerTokenGrantCovers(previous, token) {
+		parents := newGrantedParents(wfs.option.FilerMountRootPath, token)
+		if before := wfs.parents.Swap(parents); !parents.equal(before) {
+			glog.V(0).Infof("filer token grants other prefixes below %s: reading cached listings again", wfs.option.FilerMountRootPath)
+			wfs.distrustCachedListings()
+		} else if previous != "" && !security.FilerTokenGrantCovers(previous, token) {
 			glog.V(0).Infof("filer token grant may have narrowed: reading cached listings again")
 			wfs.distrustCachedListings()
 		}
 		previous = token
 		refresh := make(chan struct{})
 		go watchFilerToken(ctx, source, token, refresh)
-		return func(context.Context) (security.EncodedJwt, error) { return token, nil }, refresh, nil
+		var prefixes []string
+		if parents != nil {
+			prefixes = parents.prefixes
+		}
+		return func(context.Context) (security.EncodedJwt, error) { return token, nil }, prefixes, refresh, nil
 	}
 }
 

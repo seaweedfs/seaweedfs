@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -220,6 +221,34 @@ func (m *IAMManager) mutableOIDCProvider(ctx context.Context, arn string) (*OIDC
 	return rec, err
 }
 
+// errOIDCProviderUnchanged ends a changeOIDCProvider that has nothing to write.
+var errOIDCProviderUnchanged = errors.New("OIDC provider is unchanged")
+
+// changeOIDCProvider applies change to the stored provider as it is at the
+// write, so that changes made through two servers at a time are both kept.
+// change may run more than once. It returns the provider as written.
+func (m *IAMManager) changeOIDCProvider(ctx context.Context, arn string, change func(rec *OIDCProviderRecord) error) (*OIDCProviderRecord, error) {
+	var written *OIDCProviderRecord
+	err := m.oidcProviderStore.UpdateProvider(ctx, m.getFilerAddress(), arn, func(current *OIDCProviderRecord) (*OIDCProviderRecord, error) {
+		if current == nil {
+			if _, ok := m.staticOIDCProviders[arn]; ok {
+				return nil, fmt.Errorf("%w: %s", ErrOIDCProviderStatic, arn)
+			}
+			return nil, fmt.Errorf("%w: %s", ErrOIDCProviderNotFound, arn)
+		}
+		if err := change(current); err != nil {
+			return nil, err
+		}
+		current.UpdatedAt = time.Now().UTC()
+		written = current
+		return current, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return written, nil
+}
+
 // CreateOIDCProvider persists a new IAM-managed OIDC provider record. Refuses
 // to overwrite an existing record so callers see EntityAlreadyExists semantics.
 func (m *IAMManager) CreateOIDCProvider(ctx context.Context, rec *OIDCProviderRecord) error {
@@ -235,17 +264,15 @@ func (m *IAMManager) CreateOIDCProvider(ctx context.Context, rec *OIDCProviderRe
 	if _, static := m.staticOIDCProviders[rec.ARN]; static {
 		return fmt.Errorf("%w: %s", ErrOIDCProviderAlreadyExists, rec.ARN)
 	}
-	existing, err := m.oidcProviderStore.GetProviderByARN(ctx, m.getFilerAddress(), rec.ARN)
-	if err == nil && existing != nil {
-		return fmt.Errorf("%w: %s", ErrOIDCProviderAlreadyExists, rec.ARN)
-	}
-	if err != nil && !errors.Is(err, ErrOIDCProviderNotFound) {
-		return fmt.Errorf("lookup existing OIDC provider %q: %w", rec.ARN, err)
-	}
 	now := time.Now().UTC()
 	rec.CreatedAt = now
 	rec.UpdatedAt = now
-	if err := m.oidcProviderStore.StoreProvider(ctx, m.getFilerAddress(), rec); err != nil {
+	if err := m.oidcProviderStore.UpdateProvider(ctx, m.getFilerAddress(), rec.ARN, func(current *OIDCProviderRecord) (*OIDCProviderRecord, error) {
+		if current != nil {
+			return nil, fmt.Errorf("%w: %s", ErrOIDCProviderAlreadyExists, rec.ARN)
+		}
+		return rec, nil
+	}); err != nil {
 		return err
 	}
 	m.refreshOIDCProvidersBestEffort(ctx, "CreateOIDCProvider", rec.ARN)
@@ -278,21 +305,20 @@ func (m *IAMManager) AddClientIDToOIDCProvider(ctx context.Context, arn, clientI
 	if clientID == "" {
 		return fmt.Errorf("ClientID cannot be empty")
 	}
-	rec, err := m.mutableOIDCProvider(ctx, arn)
-	if err != nil {
-		return err
-	}
-	for _, existing := range rec.ClientIDs {
-		if existing == clientID {
-			return nil // idempotent
+	rec, err := m.changeOIDCProvider(ctx, arn, func(rec *OIDCProviderRecord) error {
+		if slices.Contains(rec.ClientIDs, clientID) {
+			return errOIDCProviderUnchanged // idempotent
 		}
+		if len(rec.ClientIDs) >= 100 {
+			return fmt.Errorf("ClientIDList must contain at most 100 entries")
+		}
+		rec.ClientIDs = append(rec.ClientIDs, clientID)
+		return nil
+	})
+	if errors.Is(err, errOIDCProviderUnchanged) {
+		return nil
 	}
-	if len(rec.ClientIDs) >= 100 {
-		return fmt.Errorf("ClientIDList must contain at most 100 entries")
-	}
-	rec.ClientIDs = append(rec.ClientIDs, clientID)
-	rec.UpdatedAt = time.Now().UTC()
-	if err := m.oidcProviderStore.StoreProvider(ctx, m.getFilerAddress(), rec); err != nil {
+	if err != nil {
 		return err
 	}
 	m.refreshOIDCProvidersBestEffort(ctx, "AddClientIDToOIDCProvider", arn)
@@ -306,22 +332,17 @@ func (m *IAMManager) RemoveClientIDFromOIDCProvider(ctx context.Context, arn, cl
 	if m.oidcProviderStore == nil {
 		return fmt.Errorf("OIDC provider store not configured")
 	}
-	rec, err := m.mutableOIDCProvider(ctx, arn)
-	if err != nil {
-		return err
-	}
-	pruned := make([]string, 0, len(rec.ClientIDs))
-	for _, existing := range rec.ClientIDs {
-		if existing != clientID {
-			pruned = append(pruned, existing)
+	rec, err := m.changeOIDCProvider(ctx, arn, func(rec *OIDCProviderRecord) error {
+		if !slices.Contains(rec.ClientIDs, clientID) {
+			return errOIDCProviderUnchanged // not present; no-op
 		}
+		rec.ClientIDs = slices.DeleteFunc(rec.ClientIDs, func(id string) bool { return id == clientID })
+		return nil
+	})
+	if errors.Is(err, errOIDCProviderUnchanged) {
+		return nil
 	}
-	if len(pruned) == len(rec.ClientIDs) {
-		return nil // not present; no-op
-	}
-	rec.ClientIDs = pruned
-	rec.UpdatedAt = time.Now().UTC()
-	if err := m.oidcProviderStore.StoreProvider(ctx, m.getFilerAddress(), rec); err != nil {
+	if err != nil {
 		return err
 	}
 	m.refreshOIDCProvidersBestEffort(ctx, "RemoveClientIDFromOIDCProvider", arn)
@@ -343,13 +364,11 @@ func (m *IAMManager) UpdateOIDCProviderThumbprints(ctx context.Context, arn stri
 			return fmt.Errorf("invalid thumbprint %q: must be 40-character SHA-1 hex", tp)
 		}
 	}
-	rec, err := m.mutableOIDCProvider(ctx, arn)
+	rec, err := m.changeOIDCProvider(ctx, arn, func(rec *OIDCProviderRecord) error {
+		rec.Thumbprints = append([]string(nil), thumbprints...)
+		return nil
+	})
 	if err != nil {
-		return err
-	}
-	rec.Thumbprints = append([]string(nil), thumbprints...)
-	rec.UpdatedAt = time.Now().UTC()
-	if err := m.oidcProviderStore.StoreProvider(ctx, m.getFilerAddress(), rec); err != nil {
 		return err
 	}
 	m.refreshOIDCProvidersBestEffort(ctx, "UpdateOIDCProviderThumbprints", arn)
@@ -362,18 +381,14 @@ func (m *IAMManager) TagOIDCProvider(ctx context.Context, arn string, tags map[s
 	if m.oidcProviderStore == nil {
 		return fmt.Errorf("OIDC provider store not configured")
 	}
-	rec, err := m.mutableOIDCProvider(ctx, arn)
+	rec, err := m.changeOIDCProvider(ctx, arn, func(rec *OIDCProviderRecord) error {
+		if rec.Tags == nil {
+			rec.Tags = make(map[string]string, len(tags))
+		}
+		maps.Copy(rec.Tags, tags)
+		return nil
+	})
 	if err != nil {
-		return err
-	}
-	if rec.Tags == nil {
-		rec.Tags = make(map[string]string, len(tags))
-	}
-	for k, v := range tags {
-		rec.Tags[k] = v
-	}
-	rec.UpdatedAt = time.Now().UTC()
-	if err := m.oidcProviderStore.StoreProvider(ctx, m.getFilerAddress(), rec); err != nil {
 		return err
 	}
 	m.emitOIDCAudit(ctx, OIDCAuditEventTagsAdded, rec.ARN, rec.URL, map[string]string{"count": fmt.Sprintf("%d", len(tags))})
@@ -385,15 +400,13 @@ func (m *IAMManager) UntagOIDCProvider(ctx context.Context, arn string, keys []s
 	if m.oidcProviderStore == nil {
 		return fmt.Errorf("OIDC provider store not configured")
 	}
-	rec, err := m.mutableOIDCProvider(ctx, arn)
+	rec, err := m.changeOIDCProvider(ctx, arn, func(rec *OIDCProviderRecord) error {
+		for _, k := range keys {
+			delete(rec.Tags, k)
+		}
+		return nil
+	})
 	if err != nil {
-		return err
-	}
-	for _, k := range keys {
-		delete(rec.Tags, k)
-	}
-	rec.UpdatedAt = time.Now().UTC()
-	if err := m.oidcProviderStore.StoreProvider(ctx, m.getFilerAddress(), rec); err != nil {
 		return err
 	}
 	m.emitOIDCAudit(ctx, OIDCAuditEventTagsRemoved, rec.ARN, rec.URL, map[string]string{"count": fmt.Sprintf("%d", len(keys))})
@@ -1873,9 +1886,9 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	// in between.
 	var sessionRole *RoleDefinition
 	if request.SessionToken != "" {
-		if m.stsService.IsIssuer(request.SessionToken) || !isOIDCToken(request.SessionToken) {
+		if issued, oidc := m.tokenOrigin(ctx, request.SessionToken); issued || !oidc {
 			var err error
-			sessionInfo, err = m.stsService.ValidateSessionToken(ctx, request.SessionToken)
+			sessionInfo, err = m.validateSessionToken(ctx, request.SessionToken)
 			if err != nil {
 				return false, fmt.Errorf("invalid session: %w", err)
 			}
@@ -2175,9 +2188,13 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 	// revoked session.
 	var sessionInfo *sts.SessionInfo
 	var role *RoleDefinition
-	if sessionToken != "" && m.stsService != nil && !isOIDCToken(sessionToken) {
+	oidc := false
+	if sessionToken != "" && m.stsService != nil {
+		_, oidc = m.tokenOrigin(ctx, sessionToken)
+	}
+	if sessionToken != "" && m.stsService != nil && !oidc {
 		var err error
-		sessionInfo, err = m.stsService.ValidateSessionToken(ctx, sessionToken)
+		sessionInfo, err = m.validateSessionToken(ctx, sessionToken)
 		if err != nil {
 			return false, fmt.Errorf("session validation failed: %w", err)
 		}

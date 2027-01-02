@@ -22,7 +22,7 @@ var lifecycleReadyTimeout = 10 * time.Second
 func checkLifecycleReady(ctx context.Context, c s3_lifecycle_pb.SeaweedS3LifecycleInternalClient) error {
 	ctx, cancel := context.WithTimeout(ctx, lifecycleReadyTimeout)
 	defer cancel()
-	ctx, _ = credential.WithS3InternalAdminAuth(ctx)
+	ctx, _ = credential.WithListedS3AdminAuth(ctx)
 	_, err := c.LifecycleReady(ctx, &s3_lifecycle_pb.LifecycleReadyRequest{})
 	if status.Code(err) == codes.Unimplemented {
 		// Older fronts authorize an empty delete, then reject it before any lookup.

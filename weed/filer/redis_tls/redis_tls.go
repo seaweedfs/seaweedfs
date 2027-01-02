@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/seaweedfs/seaweedfs/weed/security/certreload"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -39,11 +40,11 @@ func Config(configuration util.Configuration, prefix string) (*tls.Config, error
 	clientCertPath := configuration.GetString(prefix + "client_cert_path")
 	clientKeyPath := configuration.GetString(prefix + "client_key_path")
 	if clientCertPath != "" || clientKeyPath != "" {
-		clientCert, err := tls.LoadX509KeyPair(clientCertPath, clientKeyPath)
+		getClientCert, err := certreload.ClientCertificateFromFiles(clientCertPath, clientKeyPath)
 		if err != nil {
 			return nil, fmt.Errorf("load client certificate %s and key %s: %w", clientCertPath, clientKeyPath, err)
 		}
-		tlsConfig.Certificates = []tls.Certificate{clientCert}
+		tlsConfig.GetClientCertificate = getClientCert
 	}
 
 	return tlsConfig, nil

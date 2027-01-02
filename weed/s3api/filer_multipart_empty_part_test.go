@@ -65,6 +65,11 @@ func TestObjectOfOneEmptyPart(t *testing.T) {
 				rr = send(s3a.GetObjectHandler, http.MethodGet, "", "", tt.part)
 				require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 				require.Empty(t, rr.Body.String())
+				for method, handler := range map[string]http.HandlerFunc{http.MethodGet: s3a.GetObjectHandler, http.MethodHead: s3a.HeadObjectHandler} {
+					rr = send(handler, method, "partNumber=1", "", tt.part)
+					require.Equal(t, http.StatusOK, rr.Code, "%s of part 1: %s", method, rr.Body.String())
+					require.Equal(t, "0", rr.Header().Get("Content-Length"))
+				}
 			})
 		}
 	}

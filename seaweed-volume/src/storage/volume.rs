@@ -26,7 +26,7 @@ use crate::storage::disk_queue::{self, DiskQueue};
 use crate::storage::idx;
 use crate::storage::io::{FileHead, read_exact_at};
 use crate::storage::io_error::{IoErrorTracker, StreakMark, is_full_disk, is_storage_io_error};
-use crate::storage::needle::crc::CRC;
+use crate::storage::needle::crc::{CRC, TOMBSTONE_CHECKSUM};
 use crate::storage::needle::needle::{self, Needle, NeedleError, get_actual_size};
 use crate::storage::needle_map::sorted_file::SortedFileNeedleMap;
 use crate::storage::needle_map::{
@@ -96,6 +96,9 @@ pub enum VolumeError {
 
     #[error("volume not initialized")]
     NotInitialized,
+
+    #[error("volume {0} has no index until it is loaded again")]
+    NoIndex(VolumeId),
 
     #[error("needle error: {0}")]
     Needle(#[from] NeedleError),
@@ -1403,11 +1406,13 @@ fn with_offset_retry(
 }
 
 fn needle_expired(n: &Needle) -> bool {
-    let Some(ttl) = n.ttl.as_ref().filter(|_| n.has_ttl()) else {
-        return false;
-    };
+    n.ttl.as_ref().is_some_and(|ttl| needle_outlived(n, ttl))
+}
+
+/// Whether `n` is past `ttl`, counted from its append time.
+fn needle_outlived(n: &Needle, ttl: &crate::storage::needle::ttl::TTL) -> bool {
     let ttl_minutes = ttl.minutes();
-    if ttl_minutes == 0 || !n.has_last_modified_date() {
+    if !n.has_ttl() || ttl_minutes == 0 || !n.has_last_modified_date() {
         return false;
     }
     let written_at_ns = if n.append_at_ns != 0 {
@@ -1426,20 +1431,12 @@ fn needle_expired(n: &Needle) -> bool {
 }
 
 /// Applies the volume TTL when the volume has one, and otherwise the needle's
-/// own TTL the way reads do.
-fn vacuum_ttl_expired(
-    n: &Needle,
-    volume_ttl: &crate::storage::needle::ttl::TTL,
-    now_secs: u64,
-) -> bool {
-    if !n.has_ttl() {
-        return false;
-    }
-    let ttl_minutes = volume_ttl.minutes();
-    if ttl_minutes == 0 {
+/// own TTL, both counted the way reads do.
+fn vacuum_ttl_expired(n: &Needle, volume_ttl: &crate::storage::needle::ttl::TTL) -> bool {
+    if volume_ttl.minutes() == 0 {
         return needle_expired(n);
     }
-    n.last_modified > 0 && now_secs >= n.last_modified + (ttl_minutes as u64) * 60
+    needle_outlived(n, volume_ttl)
 }
 
 /// What the heartbeat reports about a loaded volume's files.
@@ -1585,10 +1582,6 @@ impl CompactionJob {
 
         // Build new index in memory
         let mut new_nm = CompactNeedleMap::new();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
 
         let mut copied = LiveTally::default();
         let mut expired = LiveTally::default();
@@ -1665,7 +1658,7 @@ impl CompactionJob {
                 continue;
             }
 
-            if vacuum_ttl_expired(&n, &self.super_block.ttl, now) {
+            if vacuum_ttl_expired(&n, &self.super_block.ttl) {
                 expired.add(size);
                 debug!(
                     volume_id = self.id.0,
@@ -2295,6 +2288,8 @@ pub(crate) struct VolumeIo {
     fail_idx_sync_for_test: bool,
     #[cfg(test)]
     fail_truncate_for_test: bool,
+    #[cfg(test)]
+    fail_redb_load_for_test: bool,
     /// Needle ids whose .dat append fails with a media error.
     #[cfg(test)]
     fail_append_for_test: HashSet<NeedleId>,
@@ -2665,6 +2660,8 @@ impl Volume {
                 #[cfg(test)]
                 fail_truncate_for_test: false,
                 #[cfg(test)]
+                fail_redb_load_for_test: false,
+                #[cfg(test)]
                 fail_append_for_test: HashSet::new(),
                 last_append_at_ns: 0,
                 last_write_append_at_ns: 0,
@@ -2735,6 +2732,8 @@ impl Volume {
                 fail_idx_sync_for_test: false,
                 #[cfg(test)]
                 fail_truncate_for_test: false,
+                #[cfg(test)]
+                fail_redb_load_for_test: false,
                 #[cfg(test)]
                 fail_append_for_test: HashSet::new(),
                 last_append_at_ns: 0,
@@ -3245,11 +3244,18 @@ impl Volume {
         Ok(())
     }
 
-    fn nm_or_not_found<'a>(&self, io: &'a VolumeIo) -> Result<&'a NeedleMap, VolumeError> {
-        io.nm.as_ref().ok_or_else(|| {
-            tracing::warn!(volume_id = self.id.0, "needle map not loaded");
+    fn loaded_nm<'a>(&self, io: &'a VolumeIo) -> Result<&'a NeedleMap, VolumeError> {
+        io.nm.as_ref().ok_or_else(|| self.no_index_error())
+    }
+
+    /// The answer of a volume without an index. A closed volume is gone from this
+    /// server, while one that failed to load still has its files.
+    fn no_index_error(&self) -> VolumeError {
+        if self.is_closed() {
             VolumeError::NotFound
-        })
+        } else {
+            VolumeError::NoIndex(self.id)
+        }
     }
 
     /// `nm.get`, with an I/O error of the index counted for the volume like
@@ -3283,6 +3289,21 @@ impl Volume {
             self.load_index_sorted_file(io, &idx_path)?;
         } else if use_redb {
             match self.load_index_redb(io, &idx_path) {
+                // A vacuum has swapped the files by now, and the .idx has every row.
+                // The next vacuum or load builds the database again.
+                Err(e) if self.is_compacting() => {
+                    tracing::error!(
+                        "volume {}: indexing {} in memory, as its vacuumed index failed: {}",
+                        self.id.0,
+                        idx_path,
+                        e
+                    );
+                    let rdb_path = self.file_name(".rdb");
+                    if let Err(e) = ignore_not_found(fs::remove_file(&rdb_path)) {
+                        warn!("remove {}: {}", rdb_path, e);
+                    }
+                    self.load_index_inmemory(io, &idx_path)?;
+                }
                 Err(VolumeError::Io(e)) if is_redb_without_room(&e) => {
                     warn!(
                         volume_id = self.id.0,
@@ -3427,6 +3448,10 @@ impl Volume {
 
     /// Load index using disk-backed RedbNeedleMap.
     fn load_index_redb(&self, io: &mut VolumeIo, idx_path: &str) -> Result<(), VolumeError> {
+        #[cfg(test)]
+        if io.fail_redb_load_for_test {
+            return Err(VolumeError::Io(media_error_for_test()));
+        }
         // The redb database file is stored alongside the volume files
         let rdb_path = self.file_name(".rdb");
         // One redb database per volume: keep its page cache small, or the
@@ -3761,7 +3786,7 @@ impl Volume {
             return Err(e);
         }
         let io = self.io.read().unwrap();
-        let nm = self.nm_or_not_found(&io)?;
+        let nm = self.loaded_nm(&io)?;
         let nv = self.lookup(nm, n.id)?.ok_or(VolumeError::NotFound)?;
 
         if nv.offset.is_zero() {
@@ -3831,9 +3856,7 @@ impl Volume {
             return Err(e);
         }
         let io = self.io.read().unwrap();
-        let Some(nm) = io.nm.as_ref() else {
-            return Ok(None);
-        };
+        let nm = self.loaded_nm(&io)?;
         Ok(self
             .lookup(nm, id)?
             .filter(|nv| !nv.offset.is_zero())
@@ -3856,7 +3879,7 @@ impl Volume {
         }
         let io = self.io.read().unwrap();
         let nv = self
-            .lookup(self.nm_or_not_found(&io)?, id)?
+            .lookup(self.loaded_nm(&io)?, id)?
             .filter(|nv| !nv.offset.is_zero())
             .ok_or(VolumeError::NotFound)?;
         let mut size = nv.size;
@@ -4116,7 +4139,7 @@ impl Volume {
             return Err(e);
         }
         let io = self.io.read().unwrap();
-        let nm = self.nm_or_not_found(&io)?;
+        let nm = self.loaded_nm(&io)?;
         let nv = self.lookup(nm, id)?.ok_or(VolumeError::NotFound)?;
 
         if nv.offset.is_zero() {
@@ -5080,6 +5103,7 @@ impl Volume {
         io: &mut VolumeIo,
         n: &mut Needle,
     ) -> Result<(u64, Size, i64), VolumeError> {
+        self.loaded_nm(io)?;
         let version = self.version();
         needle::check_needle_record_size(n, version)
             .map_err(|e| VolumeError::Io(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
@@ -5229,19 +5253,36 @@ impl Volume {
     /// order as a durable write; the write guards are dropped for each flush
     /// as in write_synced_run, so reads do not wait on the fsync.
     pub fn delete_needle(&self, n: &mut Needle, fsync: bool) -> Result<Size, VolumeError> {
+        self.delete_needle_appended_by(n, 0, fsync)
+    }
+
+    /// delete_needle that keeps a needle appended after `appended_by_ns`, unless
+    /// that is zero. With `fsync` it syncs in any case, so it also settles
+    /// earlier deletes.
+    pub fn delete_needle_appended_by(
+        &self,
+        n: &mut Needle,
+        appended_by_ns: u64,
+        fsync: bool,
+    ) -> Result<Size, VolumeError> {
         // A refused delete must not cancel a write that can still land.
         self.check_deletable()?;
-        self.cancel_pending_writes(n.id, n.cookie);
+        if appended_by_ns == 0 {
+            self.cancel_pending_writes(n.id, n.cookie);
+        }
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _writing = self.begin_writing();
         let staged = {
             let _guard = self.data_file_access_control.write_lock();
             let mut io = self.io.write().unwrap();
             self.check_deletable()?;
-            if !fsync {
-                return self.do_delete_request(&mut io, n, true);
+            let keep = appended_by_ns > 0 && self.is_appended_after(&io, n.id, appended_by_ns)?;
+            match (keep, fsync) {
+                (true, false) => return Ok(Size(0)),
+                (true, true) => None,
+                (false, false) => return self.do_delete_request(&mut io, n, true),
+                (false, true) => self.append_delete_request(&mut io, n)?,
             }
-            self.append_delete_request(&mut io, n)?
         };
         // An already-deleted needle still syncs: an earlier delete may have
         // skipped it.
@@ -5270,6 +5311,23 @@ impl Volume {
             self.check_read_write_error(None);
         }
         Ok(size)
+    }
+
+    /// Whether the live needle was appended after `ns`, or may have been: a
+    /// version before 3 records no append time.
+    fn is_appended_after(&self, io: &VolumeIo, id: NeedleId, ns: u64) -> Result<bool, VolumeError> {
+        let Some(nm) = io.nm.as_ref() else {
+            return Ok(false);
+        };
+        let Some(nv) = self.lookup(nm, id)?.filter(|nv| !nv.size.is_deleted()) else {
+            return Ok(false);
+        };
+        if self.version() < VERSION_3 {
+            return Ok(true);
+        }
+        let mut live = Needle::default();
+        self.read_needle_meta_at_unlocked(io, &mut live, nv.offset.to_actual_offset(), nv.size)?;
+        Ok(live.append_at_ns > ns)
     }
 
     pub fn check_deletable(&self) -> Result<(), VolumeError> {
@@ -5316,30 +5374,20 @@ impl Volume {
         io: &mut VolumeIo,
         n: &mut Needle,
     ) -> Result<Option<(u64, Size)>, VolumeError> {
-        let (found, size, _stored_offset) = if let Some(nm) = &mut io.nm {
+        if let Some(nm) = &mut io.nm {
             nm.retry_use_memory()?;
-            // Propagate: acknowledging the delete as a no-op because the index
-            // could not be read would drop the tombstone on the floor while the
-            // caller believes the needle is gone.
-            if let Some(nv) = self.lookup(nm, n.id)? {
-                if !nv.size.is_deleted() {
-                    (true, nv.size, nv.offset)
-                } else {
-                    (false, Size(0), Offset::default())
-                }
-            } else {
-                (false, Size(0), Offset::default())
-            }
-        } else {
-            return Ok(None);
-        };
-
-        if !found {
-            return Ok(None);
         }
+        // Propagate: acknowledging the delete as a no-op because the index
+        // could not be read would drop the tombstone on the floor while the
+        // caller believes the needle is gone.
+        let size = match self.lookup(self.loaded_nm(io)?, n.id)? {
+            Some(nv) if !nv.size.is_deleted() => nv.size,
+            _ => return Ok(None),
+        };
 
         // Write tombstone: append needle with empty data
         n.data = vec![];
+        n.checksum = TOMBSTONE_CHECKSUM;
         n.append_at_ns = get_append_at_ns(io.last_append_at_ns);
 
         let offset = if !self.has_remote_file() {
@@ -6250,7 +6298,7 @@ impl Volume {
     ) -> Result<bool, VolumeError> {
         self.check_plan_source(plan)?;
         let io = self.io.read().unwrap();
-        let nv = self.lookup(self.nm_or_not_found(&io)?, key)?;
+        let nv = self.lookup(self.loaded_nm(&io)?, key)?;
         Ok(nv.is_some_and(|nv| {
             !nv.size.is_deleted() && nv.offset.to_actual_offset() == offset as i64
         }))
@@ -7359,13 +7407,10 @@ impl Volume {
 
         // Dedup check: if the same needle already exists with matching content, skip the write.
         // Matches Go's WriteNeedleBlob which reads existing needle and compares cookie+checksum+data.
-        let found = match &mut io.nm {
-            Some(nm) => {
-                nm.retry_use_memory()?;
-                self.lookup(nm, needle_id)?
-            }
-            None => None,
-        };
+        if let Some(nm) = &mut io.nm {
+            nm.retry_use_memory()?;
+        }
+        let found = self.lookup(self.loaded_nm(&io)?, needle_id)?;
         if repair {
             self.check_repair(&io, needle_id, needle_blob, size, found)?;
         } else if let Some(nv) = found
@@ -8378,6 +8423,7 @@ impl Volume {
                 let mut fake_del_needle = Needle {
                     id: key,
                     cookie: Cookie(0x12345678),
+                    checksum: TOMBSTONE_CHECKSUM,
                     append_at_ns: SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap()
@@ -11512,6 +11558,69 @@ mod tests {
             .unwrap();
         assert_eq!(size.0, 0);
         assert_eq!(v.sync_counts_for_test(), (1, 1));
+    }
+
+    #[test]
+    fn test_delete_needle_appended_by_keeps_a_needle_without_append_time() {
+        for version in [VERSION_1, VERSION_2] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            let v = Volume::new(
+                dir,
+                dir,
+                VolumeId(1),
+                NeedleMapKind::InMemory,
+                &VolumeSpec {
+                    version,
+                    ..VolumeSpec::default()
+                },
+            )
+            .unwrap();
+            v.write_needle(&mut batch_needle(1, 0xaa, b"payload"), true, false)
+                .unwrap();
+
+            let delete = |appended_by_ns| {
+                v.delete_needle_appended_by(&mut batch_needle(1, 0xaa, b""), appended_by_ns, false)
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(delete(u64::MAX), 0);
+            assert!(delete(0) > 0);
+        }
+    }
+
+    #[test]
+    fn test_delete_needle_appended_by_keeps_a_later_write() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+        let write = |data: &[u8]| {
+            let mut writes = vec![(batch_needle(1, 0xaa, data), false)];
+            assert!(
+                v.write_needles_grouped(&mut writes)
+                    .iter()
+                    .all(|r| r.is_ok())
+            );
+            v.io.read().unwrap().last_append_at_ns
+        };
+        let compared = write(b"payload");
+        let rewritten = write(b"rewritten");
+        let delete = |appended_by_ns, fsync| {
+            v.delete_needle_appended_by(&mut batch_needle(1, 0xaa, b""), appended_by_ns, fsync)
+                .unwrap()
+                .0
+        };
+
+        assert_eq!(delete(compared, false), 0);
+        assert_eq!(v.sync_counts_for_test(), (0, 0));
+        assert_eq!(delete(compared, true), 0);
+        assert_eq!(v.sync_counts_for_test(), (1, 1));
+        let mut n = batch_needle(1, 0xaa, b"");
+        v.read_needle(&mut n).unwrap();
+        assert_eq!(n.data, b"rewritten");
+
+        assert!(delete(rewritten, false) > 0);
+        assert!(v.read_needle(&mut batch_needle(1, 0xaa, b"")).is_err());
     }
 
     /// A durable delete flushes with the write guards dropped, so a read of
@@ -16208,46 +16317,33 @@ mod tests {
             n.set_has_last_modified_date();
             n
         };
-        let secs = now.as_secs();
-        assert!(!vacuum_ttl_expired(&Needle::default(), &ttl_1h, secs));
-        assert!(!vacuum_ttl_expired(
-            &ttl_needle(ttl_7d, 3600),
-            &TTL::EMPTY,
-            secs
-        ));
-        assert!(vacuum_ttl_expired(
-            &ttl_needle(ttl_1h, 7200),
-            &TTL::EMPTY,
-            secs
-        ));
+        assert!(!vacuum_ttl_expired(&Needle::default(), &ttl_1h));
+        assert!(!vacuum_ttl_expired(&ttl_needle(ttl_7d, 3600), &TTL::EMPTY));
+        assert!(vacuum_ttl_expired(&ttl_needle(ttl_1h, 7200), &TTL::EMPTY));
         assert!(!vacuum_ttl_expired(
             &ttl_needle(TTL::EMPTY, 172800),
-            &TTL::EMPTY,
-            secs
+            &TTL::EMPTY
         ));
-        assert!(!vacuum_ttl_expired(
-            &ttl_needle(ttl_1h, 1800),
-            &ttl_1h,
-            secs
-        ));
-        assert!(vacuum_ttl_expired(&ttl_needle(ttl_7d, 7200), &ttl_1h, secs));
+        assert!(!vacuum_ttl_expired(&ttl_needle(ttl_1h, 1800), &ttl_1h));
+        assert!(vacuum_ttl_expired(&ttl_needle(ttl_7d, 7200), &ttl_1h));
         let without_append_time = |mut n: Needle| {
             n.append_at_ns = 0;
             n
         };
         assert!(!vacuum_ttl_expired(
             &without_append_time(ttl_needle(ttl_7d, 3600)),
-            &TTL::EMPTY,
-            secs
+            &TTL::EMPTY
         ));
         assert!(vacuum_ttl_expired(
             &without_append_time(ttl_needle(ttl_1h, 7200)),
-            &TTL::EMPTY,
-            secs
+            &TTL::EMPTY
         ));
         let mut far_future = without_append_time(ttl_needle(ttl_1h, 0));
         far_future.last_modified = (1 << 40) - 1;
-        assert!(!vacuum_ttl_expired(&far_future, &TTL::EMPTY, secs));
+        assert!(!vacuum_ttl_expired(&far_future, &TTL::EMPTY));
+        let mut old_modified_time = ttl_needle(ttl_1h, 1800);
+        old_modified_time.last_modified -= 7200;
+        assert!(!vacuum_ttl_expired(&old_modified_time, &ttl_1h));
     }
 
     #[test]
@@ -16638,6 +16734,98 @@ mod tests {
                 let live: Vec<u64> = (1..=4).filter(|&id| is_live(&v, id)).collect();
                 assert_eq!(live, [1, 3, 4], "{kind:?}, reloaded: {reloaded}");
             }
+        }
+    }
+
+    /// A vacuum has swapped the files when the index database fails. The volume goes on
+    /// with its index in memory, and the next vacuum builds the database again.
+    #[test]
+    fn test_vacuum_whose_index_fails_after_the_swap() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let open = || {
+            let spec = VolumeSpec::default();
+            Volume::new(dir, dir, VolumeId(1), NeedleMapKind::Redb, &spec).unwrap()
+        };
+        let live = |v: &Volume| -> Vec<u64> {
+            let read = |id: &u64| {
+                let mut n = Needle {
+                    id: NeedleId(*id),
+                    ..Needle::default()
+                };
+                v.read_needle(&mut n).is_ok()
+            };
+            (1..=5).filter(read).collect()
+        };
+        let remove = |v: &Volume, id: u64| {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0x12345678),
+                ..Needle::default()
+            };
+            v.delete_needle(&mut n, false).unwrap();
+        };
+        let in_memory =
+            |v: &Volume| matches!(v.io.read().unwrap().nm, Some(NeedleMap::InMemory(_)));
+
+        let mut v = open();
+        for id in 1..=3 {
+            write_test_needle(&mut v, id, b"data");
+        }
+        remove(&v, 1);
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        v.io.write().unwrap().fail_redb_load_for_test = true;
+        v.commit_compact().unwrap();
+        v.io.write().unwrap().fail_redb_load_for_test = false;
+
+        assert!(in_memory(&v));
+        assert!(!v.is_read_only());
+        assert_eq!(live(&v), [2, 3]);
+        write_test_needle(&mut v, 4, b"data");
+        remove(&v, 2);
+        assert_eq!(live(&v), [3, 4]);
+
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        v.commit_compact().unwrap();
+        assert!(!in_memory(&v));
+        write_test_needle(&mut v, 5, b"data");
+        assert_eq!(live(&v), [3, 4, 5]);
+        drop(v);
+        assert_eq!(live(&open()), [3, 4, 5]);
+    }
+
+    /// A volume that lost its index still has its files: no answer may say otherwise.
+    #[test]
+    fn test_volume_without_an_index() {
+        let tmp = TempDir::new().unwrap();
+        let mut v = make_test_volume(tmp.path().to_str().unwrap());
+        write_test_needle(&mut v, 1, b"data");
+        let size = v.dat_file_size().unwrap();
+        v.io.write().unwrap().nm = None;
+
+        let needle = || Needle {
+            id: NeedleId(1),
+            cookie: Cookie(0x12345678),
+            data: b"new".to_vec(),
+            data_size: 3,
+            ..Needle::default()
+        };
+        let errors = || {
+            [
+                v.read_needle(&mut needle()).err(),
+                v.lookup_needle(NeedleId(1)).err(),
+                v.delete_needle(&mut needle(), false).err(),
+                v.write_needle(&mut needle(), true, false).err(),
+                v.write_needle(&mut needle(), true, true).err(),
+            ]
+        };
+        for (i, err) in errors().into_iter().enumerate() {
+            assert!(matches!(err, Some(VolumeError::NoIndex(_))), "{i}: {err:?}");
+        }
+        assert_eq!(v.dat_file_size().unwrap(), size);
+        v.close();
+        for (i, err) in errors().into_iter().enumerate() {
+            assert!(matches!(err, Some(VolumeError::NotFound)), "{i}: {err:?}");
         }
     }
 

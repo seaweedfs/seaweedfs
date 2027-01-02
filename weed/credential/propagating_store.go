@@ -77,6 +77,20 @@ func WithS3InternalAdminAuth(ctx context.Context) (context.Context, time.Duratio
 	return metadata.NewOutgoingContext(ctx, md), time.Duration(expiresAfterSec) * time.Second
 }
 
+// WithListedS3AdminAuth is WithS3InternalAdminAuth for a call to an S3 server that
+// the master listed: no other server accepts the token. The gateway knows only the
+// address it registered, so a configured one needs WithS3InternalAdminAuth.
+func WithListedS3AdminAuth(ctx context.Context) (context.Context, time.Duration) {
+	signingKey := security.SigningKey(util.GetViper().GetString("jwt.filer_signing.key"))
+	if len(signingKey) == 0 {
+		return ctx, 0
+	}
+	expiresAfterSec := util.GetViper().GetInt("jwt.filer_signing.expires_after_seconds")
+	return security.WithPeerTokenSigner(ctx, func(address string) security.EncodedJwt {
+		return security.GenJwtForFilerPeer(signingKey, expiresAfterSec, address)
+	}), time.Duration(expiresAfterSec) * time.Second
+}
+
 func (s *PropagatingCredentialStore) propagateChange(ctx context.Context, fn func(context.Context, s3_pb.SeaweedS3IamCacheClient) error) {
 	if s.masterClient == nil {
 		return
@@ -164,9 +178,9 @@ func timeToRead(ctx context.Context) (context.Context, context.CancelFunc) {
 }
 
 func (s *PropagatingCredentialStore) tellServer(ctx context.Context, server string, fn func(context.Context, s3_pb.SeaweedS3IamCacheClient) error) error {
-	// Mint the admin token now, so that waiting does not burn its lifetime, and stay below
-	// its expiry: a slower peer would see an expired token.
-	authedCtx, tokenTTL := WithS3InternalAdminAuth(ctx)
+	// The token is signed when the change is sent, so that waiting does not burn its lifetime.
+	// Stay below its expiry: a slower peer would see an expired token.
+	authedCtx, tokenTTL := WithListedS3AdminAuth(ctx)
 	timeout := propagateTimeout
 	if tokenTTL > 0 {
 		timeout = min(timeout, tokenTTL)

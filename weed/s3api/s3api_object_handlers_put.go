@@ -144,6 +144,10 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	if errCode := s3a.checkNewBucket(r, object); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	if errCode, _ := s3a.checkPolicyWithEntry(r, bucket, object, string(s3_constants.ACTION_WRITE), "", nil); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -229,7 +233,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 		// The filer mkdir below would implicitly create a missing bucket, so gate it
 		// on the same auto-create policy as regular uploads.
 		if err := s3a.checkBucket(r, bucket); err == s3err.ErrNoSuchBucket {
-			if !s3a.handleAutoCreateBucket(w, r, bucket, "PutObjectHandler") {
+			if !s3a.handleAutoCreateBucket(w, r, bucket, object, "PutObjectHandler") {
 				return
 			}
 		} else if err != s3err.ErrNone {
@@ -269,7 +273,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 		if err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) {
 				// Auto-create bucket if it doesn't exist (requires Admin permission)
-				if !s3a.handleAutoCreateBucket(w, r, bucket, "PutObjectHandler") {
+				if !s3a.handleAutoCreateBucket(w, r, bucket, object, "PutObjectHandler") {
 					return
 				}
 				// Re-fetch versioning state to handle race conditions where
@@ -1266,6 +1270,9 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		if err := s3a.applyBucketDefaultRetention(bucket, entry); err != nil {
 			glog.Errorf("putToFiler: default retention for %s: %v", filePath, err)
 			s3a.deleteOrphanedChunksAfterAnswer(chunkResult.FileChunks)
+			if errors.Is(err, filer_pb.ErrBucketDeleted) {
+				return "", s3err.ErrNoSuchBucket, SSEResponseMetadata{}
+			}
 			return "", s3err.ErrInternalError, SSEResponseMetadata{}
 		}
 	}
@@ -1330,6 +1337,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		}
 		return s3a.checkConditionalHeaders(r, bucket, object)
 	}
+	writeCtx := context.WithoutCancel(r.Context()) // a write that was sent is waited for
 	createOnce := func(cond *filer_pb.WriteCondition, guard replaceGuard) s3err.ErrorCode {
 		putCond := bothHold(cond, guard.replaced)
 		createCond = bothHold(putCond, guard.current)
@@ -1344,7 +1352,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				}
 				req := routedPutRequest(s3a.objectRouteKey(bucket, object), lockKey, filePath, entry, request, conditionKey, altKey, altKey != "", putCond, "", nil)
 				req.RequestId = uuid.NewString()
-				resp, err := client.ObjectTransaction(context.Background(), req)
+				resp, err := client.ObjectTransaction(writeCtx, req)
 				if err == nil {
 					if err = routedPutError(resp); errors.Is(err, errObjectPrecondition) || errors.Is(err, errUploadRemoved) {
 						err = filer_pb.ErrPreconditionFailed
@@ -1356,7 +1364,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				}
 			}
 			glog.V(3).Infof("putToFiler: Calling CreateEntry for %s", filePath)
-			return filer_pb.CreateEntryWithResponse(context.Background(), client, &filer_pb.CreateEntryRequest{
+			return filer_pb.CreateEntryWithResponse(writeCtx, client, &filer_pb.CreateEntryRequest{
 				Directory:          path.Dir(filePath),
 				Entry:              entry,
 				Condition:          putCond,
@@ -1397,7 +1405,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			// its ring view agrees — exactly what is not guaranteed after an
 			// ambiguous write. The create goes to the owner alone; an
 			// unreachable owner leaves the outcome uncertain.
-			createErr = pb.WithGrpcFilerClient(false, 0, owner, s3a.option.GrpcDialOption, security.FilerAdminToken, create)
+			createErr = s3a.withFiler(owner, false, create)
 			switch status.Code(createErr) {
 			case codes.Unavailable, codes.Canceled, codes.DeadlineExceeded:
 				s3a.markOwnerUnreachable(owner)
@@ -1502,7 +1510,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 					}
 				}
 				remintVersion()
-				resp, err = s3a.routedPut(owner, routeKey, lockKey, filePath, entry, sent, conditionKey, altKey, altKey != "", guard, guardKey, finalizeMutations)
+				resp, err = s3a.routedPut(writeCtx, owner, routeKey, lockKey, filePath, entry, sent, conditionKey, altKey, altKey != "", guard, guardKey, finalizeMutations)
 				if err != nil || resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
 					break
 				}
@@ -1532,7 +1540,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 					conditionKey = condAltKey + "/" + resolved.Name
 				}
 				glog.Warningf("putToFiler: routed PUT to %s precondition-failed for %s; resending against %s", owner, filePath, conditionKey)
-				resp, err = s3a.routedPut(owner, routeKey, lockKey, filePath, entry, cond, conditionKey, condAltKey, false, decided.replaced, "", finalizeMutations)
+				resp, err = s3a.routedPut(writeCtx, owner, routeKey, lockKey, filePath, entry, cond, conditionKey, condAltKey, false, decided.replaced, "", finalizeMutations)
 				if err == nil && resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && firstMutationFailed(resp) {
 					createCode = s3err.ErrServiceUnavailable
 				}
@@ -1552,6 +1560,8 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			case resp.ErrorCode == filer_pb.FilerError_READ_ONLY && resp.FailedMutation != nil && *resp.FailedMutation == 0:
 				// The path's rule refuses the first mutation before it stores anything.
 				createCode, routed = s3err.ErrAccessDenied, true
+			case resp.ErrorCode == filer_pb.FilerError_BUCKET_DELETED:
+				createCode, createErr, routed = s3err.ErrNoSuchBucket, filer_pb.ErrBucketDeleted, true
 			case resp.Error != "":
 				// A mutation can store the entry before a later step of the
 				// same mutation fails, so even an error from the first mutation
@@ -1630,9 +1640,10 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			}
 			// The filer forwards a conditional create to its ring owner, which
 			// the lookups may not reach; only a refusal proves it never committed.
-			// The name is refused before anything is stored.
+			// The name is refused before anything is stored, and so is a write
+			// into a deleted bucket.
 			refused := lockCond != nil && errors.Is(createErr, filer_pb.ErrPreconditionFailed) ||
-				!routedAmbiguous && !answerLost && mountCreateRefused(createErr) || errors.Is(createErr, filer_pb.ErrEntryNameTooLong)
+				!routedAmbiguous && !answerLost && mountCreateRefused(createErr) || errors.Is(createErr, filer_pb.ErrEntryNameTooLong) || errors.Is(createErr, filer_pb.ErrBucketDeleted)
 			reclaim := createCond == nil || createErr == nil || refused
 			overMarker := !answerLost && errors.Is(createErr, filer_pb.ErrExistingIsDirectory)
 			if createCode != s3err.ErrNone && (refused || overMarker || absent && reclaim) {
@@ -2361,10 +2372,12 @@ func filerErrorToS3Error(err error) s3err.ErrorCode {
 		return s3err.ErrExistingObjectIsFile
 	case errors.Is(err, filer_pb.ErrExistingIsDirectory):
 		return s3err.ErrExistingObjectIsDirectory
-	case errors.Is(err, weed_server.ErrReadOnly):
+	case keptByPathRule(err):
 		return s3err.ErrAccessDenied
 	case errors.Is(err, filer_pb.ErrPreconditionFailed):
 		return s3err.ErrPreconditionFailed
+	case errors.Is(err, filer_pb.ErrBucketDeleted):
+		return s3err.ErrNoSuchBucket
 	}
 
 	// A transport failure leaves the outcome ambiguous — the write may have
@@ -2702,7 +2715,7 @@ func (s3a *S3ApiServer) putSuspendedVersioningObject(r *http.Request, bucket, ob
 		},
 		afterCreate: func(entry *filer_pb.Entry) s3err.ErrorCode {
 			writtenETag := string(entry.Extended[s3_constants.ExtETagKey])
-			if err := s3a.finalizeSuspendedNullWrite("", bucket, normalizedObject, s3_constants.ExtETagKey, writtenETag); err != nil {
+			if err := s3a.finalizeSuspendedNullWrite(context.WithoutCancel(r.Context()), "", bucket, normalizedObject, s3_constants.ExtETagKey, writtenETag); err != nil {
 				glog.Warningf("putSuspendedVersioningObject: failed to retire the null delete marker: %v", err)
 			}
 			return s3err.ErrNone
@@ -2742,7 +2755,7 @@ func (s3a *S3ApiServer) removeNullVersionFile(bucket, object string) {
 // the .versions directory when a new "null" version becomes the latest during
 // suspended versioning. IsLatest is not stored with the versions: it follows from
 // that metadata, so all of them then show IsLatest=false.
-func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(bucket, object string) error {
+func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(ctx context.Context, bucket, object string) error {
 	bucketDir := s3a.bucketDir(bucket)
 	versionsObjectPath := object + s3_constants.VersionsFolder
 
@@ -2783,9 +2796,9 @@ func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(bucket, object
 		versionsEntry.Extended[s3_constants.ExtNullVersionIsLatestKey] = []byte("true")
 
 		// Update the .versions directory entry
-		err = s3a.storeVersionsEntry(bucketDir, versionsObjectPath, versionsEntry)
+		err = s3a.storeVersionsEntry(ctx, bucketDir, versionsObjectPath, versionsEntry)
 		if err != nil {
-			return fmt.Errorf("failed to update .versions directory metadata: %v", err)
+			return fmt.Errorf("failed to update .versions directory metadata: %w", err)
 		}
 
 		glog.V(2).Infof("updateIsLatestFlagsForSuspendedVersioning: cleared latest version metadata for %s/%s", bucket, object)
@@ -2852,7 +2865,7 @@ func (s3a *S3ApiServer) putVersionedObject(r *http.Request, bucket, object strin
 	// directly — versioned objects sit on regular volumes and the
 	// lifecycle worker handles their expiration.
 	etag, errCode, sseMetadata = s3a.putToFiler(r, versionFilePath, body, bucket, normalizedObject, 1, 0,
-		s3a.versionedFinalize(bucket, normalizedObject, &versionId, useInvertedFormat, versionsEntry), true, "")
+		s3a.versionedFinalize(context.WithoutCancel(r.Context()), bucket, normalizedObject, &versionId, useInvertedFormat, versionsEntry), true, "")
 	if errCode != s3err.ErrNone {
 		glog.Errorf("putVersionedObject: failed to upload version: %v", errCode)
 		return "", "", errCode, SSEResponseMetadata{}
@@ -2864,7 +2877,7 @@ func (s3a *S3ApiServer) putVersionedObject(r *http.Request, bucket, object strin
 
 // updateLatestVersionInDirectory updates the .versions directory metadata to indicate the latest version
 // versionEntry contains the metadata (size, ETag, mtime, owner) to cache for single-scan list efficiency
-func (s3a *S3ApiServer) updateLatestVersionInDirectory(bucket, object, versionId, versionFileName string, versionEntry *filer_pb.Entry) error {
+func (s3a *S3ApiServer) updateLatestVersionInDirectory(ctx context.Context, bucket, object, versionId, versionFileName string, versionEntry *filer_pb.Entry) error {
 	bucketDir := s3a.bucketDir(bucket)
 	versionsObjectPath := object + s3_constants.VersionsFolder
 
@@ -2936,7 +2949,7 @@ func (s3a *S3ApiServer) updateLatestVersionInDirectory(bucket, object, versionId
 	setCachedListMetadata(versionsEntry, versionEntry)
 
 	// Update the .versions directory entry with metadata
-	err = s3a.storeVersionsEntry(bucketDir, versionsObjectPath, versionsEntry)
+	err = s3a.storeVersionsEntry(ctx, bucketDir, versionsObjectPath, versionsEntry)
 	if err != nil {
 		glog.Errorf("updateLatestVersionInDirectory: failed to update .versions directory metadata: %v", err)
 		return fmt.Errorf("failed to update .versions directory metadata: %w", err)
@@ -3108,6 +3121,9 @@ func (s3a *S3ApiServer) applyBucketDefaultRetention(bucket string, entry *filer_
 
 	// Get bucket configuration (getBucketConfig handles caching internally)
 	bucketConfig, errCode := s3a.getBucketConfig(bucket)
+	if errCode == s3err.ErrNoSuchBucket {
+		return fmt.Errorf("%w: %s", filer_pb.ErrBucketDeleted, bucket)
+	}
 	if errCode != s3err.ErrNone {
 		return fmt.Errorf("failed to get bucket config: %v", errCode)
 	}

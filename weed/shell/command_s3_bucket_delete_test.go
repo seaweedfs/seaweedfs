@@ -8,6 +8,8 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -59,4 +61,18 @@ func TestS3BucketDeleteListsUsersOfTheBucket(t *testing.T) {
 	require.NoError(t, (&commandS3BucketDelete{}).Do([]string{"-name", "b"}, newUserDeleteTestCommandEnv(t, server), &output))
 	require.Equal(t, []string{"b"}, server.deleted)
 	require.Contains(t, output.String(), "users cannot be read")
+}
+
+func TestS3TablesBucketDeleteListsUsersOfTheBucket(t *testing.T) {
+	server := struct {
+		iam_pb.SeaweedIdentityAccessManagementServer
+		*s3tablestest.MemFiler
+	}{&bucketDeleteTestServer{config: &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
+		{Name: "alice", Actions: []string{"s3tables:GetTable:lake", "Read:other"}},
+	}}}, s3tablestest.Start(t)}
+	commandEnv := newUserDeleteTestCommandEnv(t, server)
+	require.NoError(t, executeS3Tables(commandEnv, "CreateTableBucket", &s3tables.CreateTableBucketRequest{Name: "lake"}, nil, "000000000000"))
+	var output bytes.Buffer
+	require.NoError(t, (&commandS3TablesBucket{}).Do([]string{"-delete", "-name", "lake", "-account", "000000000000"}, commandEnv, &output))
+	require.Equal(t, "Deleted table bucket\nuser alice still has permissions that name bucket lake: s3tables:GetTable:lake\n", output.String())
 }

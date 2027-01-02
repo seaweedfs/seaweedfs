@@ -10,6 +10,11 @@ on:
       - 'weed/storage/**'
       - 'weed/pb/volume_server.proto'
       - 'weed/pb/volume_server_pb/**'
+      # not used by this suite
+      - '!weed/server/filer_*'
+      - '!weed/server/postgres/**'
+      - '!weed/server/webdav_*'
+      - '!weed/**/*_test.go'
       - '.github/workflows/volume-server-integration-tests.yml'
   push:
     branches: [ master, main ]
@@ -20,6 +25,11 @@ on:
       - 'weed/storage/**'
       - 'weed/pb/volume_server.proto'
       - 'weed/pb/volume_server_pb/**'
+      # not used by this suite
+      - '!weed/server/filer_*'
+      - '!weed/server/postgres/**'
+      - '!weed/server/webdav_*'
+      - '!weed/**/*_test.go'
       - '.github/workflows/volume-server-integration-tests.yml'
 
 concurrency:

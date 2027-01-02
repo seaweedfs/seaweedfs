@@ -26,6 +26,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/s3"
@@ -484,6 +485,11 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
+		if errors.Is(err, filer_pb.ErrBucketNameTaken) {
+			glog.V(1).Infof("PutBucketHandler: %v", err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrBucketAlreadyExists)
+			return
+		}
 		glog.Errorf("PutBucketHandler mkdir: %v", err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return
@@ -636,18 +642,50 @@ func (s3a *S3ApiServer) DeleteBucketHandler(w http.ResponseWriter, r *http.Reque
 	s3a.removeBucketCopy(bucket, deleted.GetMetadataEvent())
 	stats_collect.DeleteBucketMetrics(bucket)
 
-	// Prune identity actions that were scoped to this bucket via s3.configure.
-	// Use a bounded background context so the cleanup survives client disconnect;
-	// the bucket is already gone and this is best-effort bookkeeping.
-	if s3a.iam != nil {
-		pruneCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if _, err := s3a.iam.PruneBucketFromConfiguration(pruneCtx, bucket); err != nil {
-			glog.Errorf("DeleteBucketHandler: failed to prune IAM actions for bucket %s: %v", bucket, err)
-		}
-		cancel()
-	}
+	s3a.PruneBucketActions(bucket)
 
 	s3err.WriteEmptyResponse(w, r, http.StatusNoContent)
+}
+
+// PruneBucketActions removes the identity actions that were scoped to a deleted
+// bucket via s3.configure. It uses a bounded background context so the cleanup
+// survives client disconnect; the bucket is already gone and this is best-effort
+// bookkeeping.
+func (s3a *S3ApiServer) PruneBucketActions(bucket string) {
+	if s3a.iam == nil {
+		return
+	}
+	if kept, err := s3a.otherBucketHasName(bucket); err != nil || kept {
+		glog.Warningf("keep the IAM actions for bucket %s: another one has its name: %v, error: %v", bucket, kept, err)
+		return
+	}
+	pruneCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := s3a.iam.PruneBucketFromConfiguration(pruneCtx, bucket); err != nil {
+		glog.Errorf("failed to prune IAM actions for deleted bucket %s: %v", bucket, err)
+	}
+}
+
+// otherBucketHasName tells whether a bucket is left after one of the name was
+// deleted: table buckets do not follow the configured folder, so an S3 bucket
+// and a table bucket can share a name, and actions do not say which they mean.
+func (s3a *S3ApiServer) otherBucketHasName(bucket string) (bool, error) {
+	if s3a.option.BucketsPath == s3tables.TablesPath {
+		return false, nil
+	}
+	for _, dir := range []string{s3a.option.BucketsPath, s3tables.TablesPath} {
+		entry, err := s3a.getEntry(dir, bucket)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if dir == s3a.option.BucketsPath || s3tables.IsTableBucketEntry(entry) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // bucketSettleTimeout bounds the wait for filers that disagree about an object.
@@ -1079,11 +1117,11 @@ func (s3a *S3ApiServer) autoCreateBucket(r *http.Request, bucket string) error {
 
 // handleAutoCreateBucket attempts to auto-create a bucket and writes appropriate error responses
 // Returns true if the bucket was created successfully or already exists, false if an error was written
-func (s3a *S3ApiServer) handleAutoCreateBucket(w http.ResponseWriter, r *http.Request, bucket, handlerName string) bool {
+func (s3a *S3ApiServer) handleAutoCreateBucket(w http.ResponseWriter, r *http.Request, bucket, object, handlerName string) bool {
 	if err := s3a.autoCreateBucket(r, bucket); err != nil {
 		glog.Warningf("%s: %v", handlerName, err)
 		// Check for specific errors to return appropriate S3 error codes
-		if errors.Is(err, ErrAutoCreateDisabled) {
+		if errors.Is(err, ErrAutoCreateDisabled) || errors.Is(err, filer_pb.ErrBucketNameTaken) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchBucket)
 		} else if errors.Is(err, ErrInvalidBucketName) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidBucketName)
@@ -1092,6 +1130,10 @@ func (s3a *S3ApiServer) handleAutoCreateBucket(w http.ResponseWriter, r *http.Re
 		} else {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		}
+		return false
+	}
+	if code := s3a.checkNewBucket(r, object); code != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, code)
 		return false
 	}
 	return true

@@ -73,6 +73,45 @@ func TestDurableAuthority_ReloadReproducesCurrentLine(t *testing.T) {
 	}
 }
 
+// Neither a new endpoint nor a heal makes a reassigned line younger. The
+// volume's first line and one that was loaded have no such time.
+func TestDurableAuthority_ALineIsAsOldAsItsReassignment(t *testing.T) {
+	store, err := NewFileAuthorityStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	pub := NewPublisher(NewStaticDirective(nil), WithStore(store))
+	apply := func(ask AssignmentAsk) {
+		t.Helper()
+		ask.VolumeID, ask.CtrlAddr = "v1", "c"
+		if err := pub.apply(ask); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(AssignmentAsk{ReplicaID: "r1", DataAddr: "d1", Intent: IntentBind})
+	if at := pub.ReassignedAt("v1", "r1", 1); !at.IsZero() {
+		t.Fatalf("the first line was reassigned at %v; want never", at)
+	}
+	apply(AssignmentAsk{ReplicaID: "r2", DataAddr: "d2", Intent: IntentReassign, Evidence: testPromotion})
+	at := pub.ReassignedAt("v1", "r2", 2)
+	apply(AssignmentAsk{ReplicaID: "r2", DataAddr: "d3", Intent: IntentRefreshEndpoint})
+	if now := pub.ReassignedAt("v1", "r2", 2); at.IsZero() || !now.Equal(at) {
+		t.Fatalf("reassigned at %v, and with a new endpoint at %v; want one time", at, now)
+	}
+	heal := adapter.PrimaryEvidence{Kind: adapter.PrimaryKindPromotion, FencedEpoch: 3, Basis: adapter.BasisHeal}
+	apply(AssignmentAsk{ReplicaID: "r2", DataAddr: "d3", Intent: IntentReassign, Evidence: heal})
+	if now := pub.ReassignedAt("v1", "r2", 3); !now.Equal(at) {
+		t.Fatalf("reassigned at %v, and after a heal at %v; want one time", at, now)
+	}
+	if at := pub.ReassignedAt("v1", "r2", 1); !at.IsZero() {
+		t.Fatalf("r2 at epoch 1, which it never had: reassigned at %v", at)
+	}
+	if at := NewPublisher(NewStaticDirective(nil), WithStore(store)).ReassignedAt("v1", "r2", 3); !at.IsZero() {
+		t.Fatalf("a loaded line was reassigned at %v; want no time", at)
+	}
+}
+
 // Row 2: reload does not revive stale authority over newer
 // stored truth.
 //

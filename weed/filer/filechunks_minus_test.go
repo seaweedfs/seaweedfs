@@ -114,8 +114,10 @@ func TestMinusChunksReadsOnlyTheManifestsAnUpdateChanges(t *testing.T) {
 		wantReads  int64
 		everyReads int64 // what resolving every manifest costs
 	}{
+		{"new file", nil, []*filer_pb.FileChunk{m1, m2, d(7)}, nil, 0, 2},
 		{"attribute change", []*filer_pb.FileChunk{m1, m2, d(7)}, []*filer_pb.FileChunk{m1, m2, d(7)}, nil, 0, 4},
 		{"append", []*filer_pb.FileChunk{m1, m2, d(7)}, []*filer_pb.FileChunk{m1, m2, d(7), d(8)}, nil, 0, 4},
+		{"append a manifest", []*filer_pb.FileChunk{m1, m2}, []*filer_pb.FileChunk{m1, m2, m3}, nil, 0, 5},
 		{"fold the tail", []*filer_pb.FileChunk{m1, m2, d(7), d(8)}, []*filer_pb.FileChunk{m1, m2, m3}, nil, 1, 5},
 		{"rewrite the tail", []*filer_pb.FileChunk{m1, m2, d(7)}, []*filer_pb.FileChunk{m1, m2, d(9)}, []*filer_pb.FileChunk{d(7)}, 2, 4},
 		{"truncate to 0", []*filer_pb.FileChunk{m1, m2, d(7)}, nil, []*filer_pb.FileChunk{d(1), d(2), d(3), d(4), d(5), d(6), d(7), m1, m2}, 2, 2},

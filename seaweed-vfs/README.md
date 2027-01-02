@@ -29,6 +29,13 @@ Both need a filer that reports `inode-condition` in its capabilities: their
 writes name the file they mean by its inode number, so that they never change
 another one that took its name.
 
+`fsync()` and `close()` return when the filer has the change, and so do the calls
+that change a name: an `fsync()` of a directory has nothing to add. Whether the
+change then survives a power loss of the filer's host is up to the filer's store.
+With LevelDB or RocksDB, a rule for the path makes it write new and changed
+entries to disk first: `fs.configure -locationPrefix=/db/ -fsync -apply` in
+`weed shell`.
+
 ## Build
 
 Needs Rust, `protoc`, and for the module the headers of the running kernel. The

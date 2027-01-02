@@ -8,6 +8,7 @@ import (
 	"hash"
 	"io"
 	"math"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
@@ -66,7 +67,7 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 			writeJsonError(w, r, http.StatusForbidden, err)
 		case strings.HasPrefix(errStr, "read input:") || errStr == io.ErrUnexpectedEOF.Error():
 			writeJsonError(w, r, util.HttpStatusCancelled, err)
-		case strings.HasSuffix(errStr, "is a file") || strings.HasSuffix(errStr, "already exists"):
+		case strings.HasSuffix(errStr, "is a file") || strings.HasSuffix(errStr, "already exists") || errors.Is(err, filer_pb.ErrBucketNameTaken):
 			writeJsonError(w, r, http.StatusConflict, err)
 		case strings.HasPrefix(errStr, constants.ErrMsgSaveInsideTooLarge):
 			writeJsonError(w, r, http.StatusRequestEntityTooLarge, err)
@@ -98,16 +99,16 @@ func (fs *FilerServer) doPostAutoChunk(ctx context.Context, w http.ResponseWrite
 		return nil, nil, multipartReaderErr
 	}
 
-	part1, part1Err := multipartReader.NextPart()
-	if part1Err != nil {
-		return nil, nil, part1Err
+	part, content, partErr := formFile(multipartReader)
+	if partErr != nil {
+		return nil, nil, partErr
 	}
 
-	fileName := part1.FileName()
+	fileName := part.FileName()
 	if fileName != "" {
 		fileName = path.Base(fileName)
 	}
-	contentType := part1.Header.Get("Content-Type")
+	contentType := part.Header.Get("Content-Type")
 	if contentType == "application/octet-stream" {
 		contentType = ""
 	}
@@ -117,10 +118,10 @@ func (fs *FilerServer) doPostAutoChunk(ctx context.Context, w http.ResponseWrite
 	}
 
 	if so.SaveInside {
-		return fs.saveInsideEntry(ctx, r, part1, fileName, contentType, so, chunkSize)
+		return fs.saveInsideEntry(ctx, r, content, fileName, contentType, so, chunkSize)
 	}
 
-	fileChunks, md5Hash, chunkOffset, err, smallContent := fs.uploadRequestToChunks(ctx, w, r, part1, chunkSize, fileName, contentType, contentLength, so)
+	fileChunks, md5Hash, chunkOffset, err, smallContent := fs.uploadRequestToChunks(ctx, w, r, content, chunkSize, fileName, contentType, contentLength, so)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -137,6 +138,38 @@ func (fs *FilerServer) doPostAutoChunk(ctx context.Context, w http.ResponseWrite
 	}
 
 	return
+}
+
+// formFieldMaxBytes bounds a form field held in memory while the file is looked
+// for after it. A longer one is the content.
+const formFieldMaxBytes = 1 << 20
+
+// formFile returns the first part of a form that has a file name, and its
+// content, or the first part of a form without one.
+func formFile(form *multipart.Reader) (*multipart.Part, io.Reader, error) {
+	first, err := form.NextPart()
+	if err != nil || first.FileName() != "" {
+		return first, first, err
+	}
+	field, err := io.ReadAll(io.LimitReader(first, formFieldMaxBytes))
+	if err != nil {
+		return nil, nil, fmt.Errorf("read input: %w", err)
+	}
+	if len(field) == formFieldMaxBytes {
+		return first, io.MultiReader(bytes.NewReader(field), first), nil
+	}
+	for {
+		part, err := form.NextPart()
+		if err == io.EOF {
+			return first, bytes.NewReader(field), nil
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("read input: %w", err)
+		}
+		if part.FileName() != "" {
+			return part, part, nil
+		}
+	}
 }
 
 func (fs *FilerServer) doPutAutoChunk(ctx context.Context, w http.ResponseWriter, r *http.Request, chunkSize int32, contentLength int64, so *operation.StorageOption) (filerResult *FilerPostResult, md5bytes []byte, replyerr error) {
@@ -279,19 +312,24 @@ func (fs *FilerServer) checkPermissions(ctx context.Context, r *http.Request, fi
 // wormEnforcedForEntry reports whether a change at fullPath changes a write-once
 // entry: the one there or, as an entry stored below a file turns that file into
 // a directory, a file above it. Each goes by the rule of its own path.
-func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string) (bool, error) {
+func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string, kept keptEntry) (bool, error) {
 	conf := fs.filer.FilerConf.Snapshot()
-	from, found := conf.WormFrom(fullPath)
+	from, found := conf.WormFrom(util.Join(fullPath))
 	if !found {
 		return false, nil
 	}
-	for p := fullPath; len(p) >= from && p != "/" && p != ""; p, _ = util.FullPath(p).DirAndName() {
-		if !conf.MatchStorageRule(p).GetWorm() {
+	for p := fullPath; p != "/" && p != ""; p, _ = util.FullPath(p).DirAndName() {
+		// Rules match by prefix, and go by the one spelling of a path.
+		rulePath := util.Join(p)
+		if len(rulePath) < from {
+			break
+		}
+		if !conf.MatchStorageRule(rulePath).GetWorm() {
 			continue
 		}
 		entry, err := fs.findEntryAtOwner(ctx, util.FullPath(p))
 		if err == nil {
-			return (p == fullPath || !entry.IsDirectory()) && conf.WormEnforced(p, entry.WORMEnforcedAtTsNs), nil
+			return (p == fullPath || !entry.IsDirectory()) && kept(conf, entry), nil
 		}
 		if !errors.Is(err, filer_pb.ErrNotFound) {
 			return false, err
@@ -304,9 +342,14 @@ func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string
 // or, with subtree, holds one that is. A caller that changes the entry has path
 // locked: an entry can become write-once while an upload is read.
 func (fs *FilerServer) checkNotWriteOnce(ctx context.Context, path util.FullPath, subtree bool) error {
-	enforced, err := fs.wormEnforcedForEntry(ctx, string(path))
+	return fs.checkNotKept(ctx, path, subtree, keptWriteOnce)
+}
+
+// checkNotKept looks at the entry that the store has at path, as it is spelled.
+func (fs *FilerServer) checkNotKept(ctx context.Context, path util.FullPath, subtree bool, kept keptEntry) error {
+	enforced, err := fs.wormEnforcedForEntry(ctx, string(path), kept)
 	if err == nil && !enforced && subtree {
-		enforced, err = fs.wormEnforcedUnder(ctx, path)
+		enforced, err = fs.wormEnforcedUnder(ctx, path, kept)
 	}
 	if err != nil {
 		return fmt.Errorf("check worm: %w", err)
@@ -317,23 +360,34 @@ func (fs *FilerServer) checkNotWriteOnce(ctx context.Context, path util.FullPath
 	return nil
 }
 
+// checkEventNotKept is checkNotKept for a change that is announced: the store may
+// have another entry where path is not clean, but the event is taken for one of the
+// entry with the clean path.
+func (fs *FilerServer) checkEventNotKept(ctx context.Context, path util.FullPath, subtree bool, kept keptEntry) error {
+	err := fs.checkNotKept(ctx, path, subtree, kept)
+	if err == nil && !path.IsClean() {
+		err = fs.checkNotKept(ctx, util.JoinPath(string(path)), subtree, kept)
+	}
+	return err
+}
+
 // checkRenameWriteOnce is checkNotWriteOnce for what a rename of source moves
 // and for what it replaces.
-func (fs *FilerServer) checkRenameWriteOnce(ctx context.Context, source *filer.Entry, target util.FullPath) error {
-	if err := fs.checkNotWriteOnce(ctx, source.FullPath, source.IsDirectory()); err != nil {
+func (fs *FilerServer) checkRenameWriteOnce(ctx context.Context, source *filer.Entry, target util.FullPath, kept keptEntry) error {
+	if err := fs.checkEventNotKept(ctx, source.FullPath, source.IsDirectory(), kept); err != nil {
 		return err
 	}
-	return fs.checkNotWriteOnce(ctx, target, false)
+	return fs.checkEventNotKept(ctx, target, false, kept)
 }
 
 // wormEnforcedUnder reports whether any entry below dir is write-once. Only
 // directories a WORM rule can reach are listed.
-func (fs *FilerServer) wormEnforcedUnder(ctx context.Context, dir util.FullPath) (bool, error) {
+func (fs *FilerServer) wormEnforcedUnder(ctx context.Context, dir util.FullPath, kept keptEntry) (bool, error) {
 	conf := fs.filer.FilerConf.Snapshot()
 	return fs.anyEntryUnder(ctx, dir, func(dir util.FullPath) bool {
-		return conf.IntersectsWorm(string(dir))
+		return conf.IntersectsWorm(util.Join(string(dir)))
 	}, func(entry *filer.Entry) bool {
-		return conf.WormEnforced(string(entry.FullPath), entry.WORMEnforcedAtTsNs)
+		return kept(conf, entry)
 	})
 }
 
@@ -424,6 +478,11 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 
 	isAppend := isAppend(r)
 	isOffsetWrite := len(fileChunks) > 0 && fileChunks[0].Offset > 0
+	if len(fileChunks) == 0 {
+		// An empty body has no chunk that tells.
+		offset, _ := requestOffset(r)
+		isOffsetWrite = offset > 0
+	}
 	var existingEntry *filer.Entry
 	var existingSnapshot *filer_pb.Entry
 	var distributedLock *cluster.LiveLock
@@ -473,6 +532,11 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 				return
 			}
 			if replyerr = checkScopeHardLinkWrite(ctx, existingEntry, existingSnapshot); replyerr != nil {
+				return
+			}
+			if isOffsetWrite && len(fileChunks) == 0 && len(content) == 0 {
+				// Nothing to write: the file stays as it is.
+				filerResult = &FilerPostResult{Name: fileName, Size: int64(existingEntry.Size())}
 				return
 			}
 			entry = cloneEntryForAppend(existingEntry)

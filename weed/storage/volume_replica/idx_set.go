@@ -29,6 +29,9 @@ type replicaLiveIdx struct {
 	rows   int // of its .idx
 	live   []types.NeedleId
 	missed []types.NeedleId
+	// comparedByNs is the latest append time of a record read for missed; a
+	// later write to the volume is stamped after it.
+	comparedByNs uint64
 }
 
 // LiveNeedlesFromIndex walks a compact needle map and returns live NeedleIds
@@ -148,10 +151,11 @@ func compareReplicaIndexes(ctx context.Context, grpcDialOption grpc.DialOption, 
 		lives[i] = views[i].live
 	}
 	missed, err := MissedDeletes(lives, latest, replaced, func(i int, nv needle_map.NeedleValue) (*volume_server_pb.ReadNeedleMetaResponse, error) {
-		meta, err := ReadNeedleMeta(grpcDialOption, locations[i].ServerAddress(), uint32(vid), nv)
+		meta, err := ReadNeedleMeta(ctx, grpcDialOption, locations[i].ServerAddress(), uint32(vid), nv)
 		if err != nil {
 			return nil, fmt.Errorf("volume %d: read needle %s meta from %s: %w", vid, nv.Key, locations[i].Url, err)
 		}
+		views[i].comparedByNs = max(views[i].comparedByNs, meta.GetAppendAtNs())
 		return meta, nil
 	})
 	if err != nil {

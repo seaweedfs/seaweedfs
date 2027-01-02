@@ -701,6 +701,7 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout, wait time.Duration) (
 		}
 		if resp != nil {
 			errorMessage = resp.Error
+			pb.NoteListedFiler(pb.ServerAddress(resp.LockHostMovedTo))
 			if resp.LockHostMovedTo != "" && !pb.ServerAddress(resp.LockHostMovedTo).Equals(previousHostFiler) {
 				// Only log if the host actually changed
 				glog.V(2).Infof("LOCK: Host changed from %s to %s for key=%s", previousHostFiler, resp.LockHostMovedTo, lock.key)

@@ -93,6 +93,9 @@ type AbstractSqlStore struct {
 	// if set, runs first in such a transaction to bound its waits for row locks.
 	ConflictErrorCallback func(err error) bool
 	LockTimeoutQuery      string
+	// LocksReads says that the database takes FOR UPDATE at the end of a SELECT,
+	// for filer.WithLockedRead. SQLite does not: it has one writer at a time.
+	LocksReads bool
 }
 
 var _ filer.BucketAware = (*AbstractSqlStore)(nil)
@@ -575,6 +578,9 @@ func (store *AbstractSqlStore) FindEntry(ctx context.Context, fullpath util.Full
 
 	dir, name := shortPath.DirAndName()
 	sqlText, args := store.GetSqlFind(bucket, EntryRowKey(dir, name))
+	if store.LocksReads && filer.LockedRead(ctx) && ctx.Value("tx") != nil {
+		sqlText += " FOR UPDATE"
+	}
 	row := db.QueryRowContext(ctx, sqlText, args...)
 
 	var data []byte
