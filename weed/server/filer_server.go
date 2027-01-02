@@ -226,6 +226,10 @@ type FilerServer struct {
 	// re-checks membership before registering.
 	peerBootstrapPending bool
 
+	// storeCopyPending is for a filer that refused all others when it started
+	// before, and now finds none (filer.FilerStoreCopyPending).
+	storeCopyPending bool
+
 	// entryLockTable serializes mutations to the same entry path on this filer.
 	// CreateEntry takes it today; UpdateEntry and DeleteEntry are intended to take
 	// it too as their callers route a key's writes to this node, making it the
@@ -473,7 +477,10 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 		glog.V(0).Infof("%s bootstrapped from peers %+v", option.Host, existingNodes)
 		// An empty scan can be a settling master rather than an empty cluster;
 		// the announce gate then re-checks membership before registering.
-		fs.peerBootstrapPending = len(existingNodes) == 0
+		if fs.storeCopyPending, err = fs.filer.IsStoreCopyPending(context.Background()); err != nil {
+			glog.Fatalf("%s: %v", option.Host, err)
+		}
+		fs.peerBootstrapPending = len(existingNodes) == 0 || fs.storeCopyPending
 	}
 	v.SetDefault("filer.options.s3.empty_folder_cleanup_delay", "2m")
 	if d, err := time.ParseDuration(v.GetString("filer.options.s3.empty_folder_cleanup_delay")); err == nil {
@@ -661,7 +668,7 @@ func (fs *FilerServer) AnnounceOnceCaughtUp(announce chan struct{}) {
 	// late peer cannot stretch the registration hold past the cap.
 	deadline := time.Now().Add(announceCatchUpCap)
 	peers := fs.startupPeers
-	if fs.peerBootstrapPending && !fs.option.SkipEmptyMembershipConfirm {
+	if fs.peerBootstrapPending && (!fs.option.SkipEmptyMembershipConfirm || fs.storeCopyPending) {
 		latePeers, err := fs.awaitPeerBootstrap(deadline)
 		if err != nil {
 			glog.Fatalf("%s bootstrap: %v", fs.option.Host, err)
@@ -694,8 +701,8 @@ func (fs *FilerServer) AnnounceOnceCaughtUp(announce chan struct{}) {
 // emptyMembershipConfirmTimeout bounds the announce hold for a peer to
 // disprove an empty startup scan on a fresh store. This runs after the ports
 // already serve, so a genuinely empty cluster pays a delayed master listing,
-// not a stalled startup.
-const emptyMembershipConfirmTimeout = 10 * time.Second
+// not a stalled startup. A variable so tests can shorten it.
+var emptyMembershipConfirmTimeout = 10 * time.Second
 
 // freshMembershipConfirmTimeout bounds the same hold when the co-located
 // master minted its TopologyId this boot: a fresh mint proves the master kept
@@ -710,7 +717,9 @@ const freshMembershipConfirmTimeout = 3 * time.Second
 // from before their streams start, then reported so the caller waits for
 // their catch-up like startup peers. The whole wait — including each peer
 // metadata copy — is bounded by the shared announce deadline. It returns an error
-// if the peers that are there were refused (filer.ErrPeerUnproven), as at startup.
+// if it refused peers (filer.ErrPeerUnproven) and could copy from no other, as at
+// startup, also once they are gone: they may be restarting for their upgrade. The
+// next start then goes on alone only if no other filer is listed until deadline.
 func (fs *FilerServer) awaitPeerBootstrap(deadline time.Time) (peers []pb.ServerAddress, refused error) {
 	confirmBy := time.Now().Add(emptyMembershipConfirmTimeout)
 	var freshSince time.Time
@@ -719,6 +728,13 @@ func (fs *FilerServer) awaitPeerBootstrap(deadline time.Time) (peers []pb.Server
 		ctx, cancel := context.WithDeadline(context.Background(), deadline)
 		nodes, listErr := fs.filer.ListExistingPeerUpdates(ctx)
 		cancel()
+		if listErr != nil && fs.storeCopyPending {
+			if time.Now().Before(deadline) {
+				refused = fmt.Errorf("re-check existing peers: %w", listErr)
+				time.Sleep(time.Second)
+			}
+			continue
+		}
 		if listErr != nil {
 			glog.Warningf("%s cannot re-check existing peers: %v; announcing anyway", fs.option.Host, listErr)
 			return nil, refused
@@ -745,11 +761,8 @@ func (fs *FilerServer) awaitPeerBootstrap(deadline time.Time) (peers []pb.Server
 					exitBy = freshBy
 				}
 			}
-			if !time.Now().Before(exitBy) {
-				if refused != nil {
-					_, refused = fs.filer.BootstrapNewStore(context.Background(), false, fs.option.Host, nil, time.Time{})
-				}
-				return nil, refused
+			if !time.Now().Before(exitBy) && refused == nil && !fs.storeCopyPending {
+				return nil, nil
 			}
 			time.Sleep(time.Second)
 			continue
@@ -759,7 +772,7 @@ func (fs *FilerServer) awaitPeerBootstrap(deadline time.Time) (peers []pb.Server
 		ctx, cancel = context.WithDeadline(context.Background(), deadline)
 		_, err := fs.filer.BootstrapNewStore(ctx, true, fs.option.Host, remotes, bootstrapFrom)
 		cancel()
-		if errors.Is(err, filer.ErrPeerUnproven) {
+		if errors.Is(err, filer.ErrPeerUnproven) || err != nil && fs.storeCopyPending {
 			refused = err
 		}
 		if err != nil {
@@ -773,6 +786,10 @@ func (fs *FilerServer) awaitPeerBootstrap(deadline time.Time) (peers []pb.Server
 			fs.filer.MetaAggregator.OnPeerUpdate(node, bootstrapFrom)
 		}
 		return peers, nil
+	}
+	if refused == nil && fs.storeCopyPending {
+		glog.Warningf("%s found no other filer, starting without a copy of the metadata", fs.option.Host)
+		refused = fs.filer.EndStoreCopyPending(context.Background())
 	}
 	return nil, refused
 }

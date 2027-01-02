@@ -203,9 +203,18 @@ func TestRefusedBootstrapIsRepeatedOnTheNextStart(t *testing.T) {
 	}
 	gone := pb.ServerAddress("127.0.0.1:1.1")
 	// also where another one fails, or this filer is still listed
-	for _, nodes := range [][]pb.ServerAddress{{address, gone}, {address}, {address, self}} {
+	for _, nodes := range [][]pb.ServerAddress{{address, gone}, {address}, {address, self}, {self, address}} {
 		if isNew, err := start(nodes...); !isNew || !errors.Is(err, ErrPeerUnproven) {
 			t.Fatalf("start with an older peer: new = %v, err = %v", isNew, err)
+		}
+	}
+	// while the peer restarts for its upgrade
+	for _, nodes := range [][]pb.ServerAddress{{}, {self}} {
+		if isNew, err := start(nodes...); !isNew || err != nil {
+			t.Fatalf("start without the peer: new = %v, err = %v", isNew, err)
+		}
+		if _, err := store.KvGet(context.Background(), []byte(FilerStoreCopyPending)); err != nil {
+			t.Fatalf("the copy that is still to be made is forgotten: %v", err)
 		}
 	}
 	peer.prove = func(challenge []byte) [][]byte {

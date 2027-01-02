@@ -373,15 +373,23 @@ func (f *Filer) readPeerDigest(ctx context.Context, peer pb.ServerAddress) (sign
 
 // BootstrapNewStore is MaybeBootstrapFromOnePeer for a filer that starts, if its
 // store is new: isFresh, or refused all peers (ErrPeerUnproven) when it started
-// before, as the store has its id since then.
+// before, as the store has its id since then. That start stays pending while there
+// is no other filer: one that restarts for its upgrade is not listed for a while.
 func (f *Filer) BootstrapNewStore(ctx context.Context, isFresh bool, self pb.ServerAddress, existingNodes []*master_pb.ClusterNodeUpdate, snapshotTime time.Time) (isNew bool, err error) {
-	_, err = f.Store.KvGet(ctx, []byte(FilerStoreCopyPending))
-	pending := err == nil
-	if err != nil && !errors.Is(err, ErrKvNotFound) {
-		return isFresh, fmt.Errorf("read %s: %w", FilerStoreCopyPending, err)
+	pending, err := f.IsStoreCopyPending(ctx)
+	if err != nil {
+		return isFresh, err
 	}
 	if !isFresh && !pending {
 		return false, nil
+	}
+	if pending {
+		existingNodes = slices.DeleteFunc(slices.Clone(existingNodes), func(node *master_pb.ClusterNodeUpdate) bool {
+			return pb.ServerAddress(node.Address).Equals(self)
+		})
+		if len(existingNodes) == 0 {
+			return true, nil
+		}
 	}
 	err = f.MaybeBootstrapFromOnePeer(ctx, self, existingNodes, snapshotTime)
 	if errors.Is(err, ErrPeerUnproven) {
@@ -389,11 +397,29 @@ func (f *Filer) BootstrapNewStore(ctx context.Context, isFresh bool, self pb.Ser
 			err = fmt.Errorf("%w; set %s: %w", err, FilerStoreCopyPending, markErr)
 		}
 	} else if err == nil && pending {
-		if err = f.Store.KvDelete(ctx, []byte(FilerStoreCopyPending)); err != nil {
-			err = fmt.Errorf("delete %s: %w", FilerStoreCopyPending, err)
-		}
+		err = f.EndStoreCopyPending(ctx)
 	}
 	return true, err
+}
+
+// IsStoreCopyPending reports whether the store still lacks what the other filers
+// have, as this filer refused them (FilerStoreCopyPending).
+func (f *Filer) IsStoreCopyPending(ctx context.Context) (bool, error) {
+	_, err := f.Store.KvGet(ctx, []byte(FilerStoreCopyPending))
+	if errors.Is(err, ErrKvNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", FilerStoreCopyPending, err)
+	}
+	return true, nil
+}
+
+func (f *Filer) EndStoreCopyPending(ctx context.Context) error {
+	if err := f.Store.KvDelete(ctx, []byte(FilerStoreCopyPending)); err != nil {
+		return fmt.Errorf("delete %s: %w", FilerStoreCopyPending, err)
+	}
+	return nil
 }
 
 func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAddress, existingNodes []*master_pb.ClusterNodeUpdate, snapshotTime time.Time) error {

@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
@@ -122,9 +124,25 @@ func TestFilersProveEachKey(t *testing.T) {
 	}
 }
 
+// leavingMaster lists its filers once, and then none.
+type leavingMaster struct {
+	shardMaster
+	listed atomic.Bool
+}
+
+func (m *leavingMaster) ListClusterNodes(ctx context.Context, req *master_pb.ListClusterNodesRequest) (*master_pb.ListClusterNodesResponse, error) {
+	if m.listed.Swap(true) {
+		return &master_pb.ListClusterNodesResponse{}, nil
+	}
+	return m.shardMaster.ListClusterNodes(ctx, req)
+}
+
 // A new filer that finds no others at first, and then only refuses them, is not
 // announced with an empty store, and copies from a peer when it starts again.
 func TestLatePeersWithoutAProof(t *testing.T) {
+	confirmTimeout := emptyMembershipConfirmTimeout
+	emptyMembershipConfirmTimeout = time.Second
+	t.Cleanup(func() { emptyMembershipConfirmTimeout = confirmTimeout })
 	c, _ := newPeerFilers(t)
 	fs := c.fsA
 	c.store.kv = map[string][]byte{}
@@ -143,8 +161,11 @@ func TestLatePeersWithoutAProof(t *testing.T) {
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
 	older := string(pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port))
-	await := func(wait time.Duration, filers ...string) ([]pb.ServerAddress, error) {
-		master := startFakeMasterServerForLeaderLookup(t, &shardMaster{filers: filers})
+	await := func(wait time.Duration, server master_pb.SeaweedServer) ([]pb.ServerAddress, error) {
+		master := startFakeMasterServerForLeaderLookup(t, server)
+		var err error
+		fs.storeCopyPending, err = fs.filer.IsStoreCopyPending(t.Context())
+		require.NoError(t, err)
 		fs.filer.MasterClient = wdclient.NewMasterClient(c.dial, "", cluster.FilerType, "", "", "",
 			*pb.NewServiceDiscoveryFromMap(map[string]pb.ServerAddress{"m": master}))
 		fs.filer.MetaAggregator = filer.NewMetaAggregator(fs.filer, fs.option.Host, c.dial)
@@ -152,13 +173,35 @@ func TestLatePeersWithoutAProof(t *testing.T) {
 		return fs.awaitPeerBootstrap(time.Now().Add(wait))
 	}
 
-	peers, err := await(time.Second, older)
-	require.ErrorIs(t, err, filer.ErrPeerUnproven)
-	require.Empty(t, peers)
-	require.Contains(t, c.store.kv, filer.FilerStoreCopyPending)
+	for name, master := range map[string]master_pb.SeaweedServer{
+		"it stays":             &shardMaster{filers: []string{older}},
+		"it leaves":            &leavingMaster{shardMaster: shardMaster{filers: []string{older}}},
+		"another one is ahead": &shardMaster{filers: []string{older, "127.0.0.1:1.1"}},
+	} {
+		delete(c.store.kv, filer.FilerStoreCopyPending)
+		peers, err := await(4*time.Second, master)
+		require.ErrorIs(t, err, filer.ErrPeerUnproven, name)
+		require.Empty(t, peers, name)
+		require.Contains(t, c.store.kv, filer.FilerStoreCopyPending, name)
+	}
 
-	peers, err = await(20*time.Second, older, string(c.addrB))
+	// The next start finds a filer that is upgraded.
+	peers, err := await(20*time.Second, &shardMaster{filers: []string{older, string(c.addrB)}})
 	require.NoError(t, err)
 	require.Len(t, peers, 2)
+	require.NotContains(t, c.store.kv, filer.FilerStoreCopyPending)
+
+	// It finds one that does not answer.
+	require.NoError(t, c.store.KvPut(t.Context(), []byte(filer.FilerStoreCopyPending), []byte{1}))
+	_, err = await(time.Second, &shardMaster{filers: []string{"127.0.0.1:1.1"}})
+	require.Error(t, err)
+	require.Contains(t, c.store.kv, filer.FilerStoreCopyPending)
+
+	// It finds no other for as long as it looks.
+	start := time.Now()
+	peers, err = await(3*time.Second, &shardMaster{})
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, time.Since(start), 3*time.Second)
+	require.Empty(t, peers)
 	require.NotContains(t, c.store.kv, filer.FilerStoreCopyPending)
 }
