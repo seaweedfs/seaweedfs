@@ -3,6 +3,8 @@
 package erasure_coding_test
 
 import (
+	"os"
+	"os/exec"
 	"sync"
 	"syscall"
 	"testing"
@@ -16,6 +18,18 @@ import (
 // Disks with one index directory append to one journal, each through a handle
 // of its own. None may write over, or cut off, what another one recorded.
 func TestEcjSharedByDisksKeepsAllRecords(t *testing.T) {
+	// The file size limit below applies to the whole process, the log that go
+	// test keeps included, so it is set in a process of its own.
+	const childEnv = "SEAWEEDFS_TEST_ECJ_SHARED_CHILD"
+	if os.Getenv(childEnv) == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestEcjSharedByDisksKeepsAllRecords$", "-test.v")
+		cmd.Env = append(os.Environ(), childEnv+"=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		require.Contains(t, string(out), "--- PASS: TestEcjSharedByDisksKeepsAllRecords")
+		return
+	}
+
 	const n = 100
 	dir := t.TempDir()
 	var ecx []byte
