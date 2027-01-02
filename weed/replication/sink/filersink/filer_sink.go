@@ -423,7 +423,7 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 			// a name of another file on the target is decided below: an update would change all its names
 			sameFile := fs.sameLink(resp.Entry, entry)
 			if checkSourceVersion && sameFile {
-				updated, holdsContent = catchUpMetadata(resp.Entry, entry, time.Now())
+				updated, holdsContent = catchUpMetadata(resp.Entry, entry, fs.ttlSec, time.Now())
 				if holdsContent && updated != nil {
 					// a replayed event can be older than what the destination
 					// already took: write the source's current version
@@ -457,7 +457,7 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 						// other live content is decided on the replayed event, as
 						// before; the live version's own event brings it, and the
 						// copy of the event's content takes the event's lock meanwhile
-						if u, h := catchUpMetadata(base, current, time.Now()); h && fs.sameLink(resp.Entry, current) {
+						if u, h := catchUpMetadata(base, current, fs.ttlSec, time.Now()); h && fs.sameLink(resp.Entry, current) {
 							if u == nil && base != resp.Entry {
 								u = base
 							}
@@ -469,7 +469,7 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 						}
 					}
 				}
-			} else if sameFile && !checkSourceVersion && destinationHoldsContent(resp.Entry, entry) {
+			} else if sameFile && !checkSourceVersion && fs.holdsContent(resp.Entry, entry) {
 				// A resolved-latest write carries the caller's pick of the current
 				// version, which can be older than the destination copy it replaces
 				// (the deleted latest): only provably identical content is kept, and
@@ -577,6 +577,7 @@ func onFolder(entry, folder *filer_pb.Entry) *filer_pb.Entry {
 func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, existing, entry *filer_pb.Entry, signatures []int32, satisfied func(existing, entry *filer_pb.Entry) bool) error {
 	dir, name := util.FullPath(key).DirAndName()
 	linkId, isTaken := fs.targetLinkId(entry.HardLinkId), existing != nil
+	stored := existing
 	if existing != nil && fs.sameLink(existing, entry) {
 		linkId = existing.HardLinkId
 	} else if len(linkId) > 0 {
@@ -595,6 +596,9 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 			}
 		}
 		existing, isTaken = linked, isTaken || linked != nil
+		if linked != nil {
+			stored = linked
+		}
 	} else {
 		existing = nil // a name of another file, which lives on
 	}
@@ -603,6 +607,7 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 		linkCount = 1
 	}
 
+	copiedFrom := time.Now()
 	replicatedChunks, err := fs.replicateChunks(context.Background(), entry.GetChunks(), key, entry, "")
 
 	if err != nil {
@@ -624,12 +629,14 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 		extended = keepStrongerObjectLock(entry.GetExtended(), existing.GetExtended(), time.Now())
 		wormTsNs = max(wormTsNs, existing.GetWormEnforcedAtTsNs())
 	}
+	attributes := fs.targetAttributes(key, existing, entry)
+	extended = fs.expireWithData(attributes, extended, stored, nil, replicatedChunks, copiedFrom)
 	request := &filer_pb.CreateEntryRequest{
 		Directory: dir,
 		Entry: &filer_pb.Entry{
 			Name:            name,
 			IsDirectory:     entry.IsDirectory,
-			Attributes:      fs.targetAttributes(key, existing, entry),
+			Attributes:      attributes,
 			Extended:        extended,
 			Chunks:          replicatedChunks,
 			Content:         entry.Content,
@@ -784,7 +791,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			// resolve manifests the overwrite already vacuumed. Repair from
 			// the snapshot unless the destination already holds it.
 			action = updateRepair
-			if destinationHoldsContent(existingEntry, live) {
+			if fs.holdsContent(existingEntry, live) {
 				action = updateSkip
 			}
 		}
@@ -818,7 +825,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 				}
 				if nameReused {
 					return fs.writeLinkedFile(client, targetKey, oldEntry, newEntry, signatures, func(linked *filer_pb.Entry) bool {
-						return stale(linked) || destinationHoldsContent(linked, newEntry)
+						return stale(linked) || fs.holdsContent(linked, newEntry)
 					})
 				}
 				if linked, err = fs.linkName(client, writtenKey, existingEntry, linkId, signatures, condition); err != nil || linked == nil || asInspected(linked) == nil {
@@ -848,7 +855,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			if err != nil {
 				return true, fmt.Errorf("inspect %s: %w", key, err)
 			}
-			if linkedAction == updateSkip && (!isLive || movingTo != "") && !unlinked || destinationHoldsContent(linked, newEntry) {
+			if linkedAction == updateSkip && (!isLive || movingTo != "") && !unlinked || fs.holdsContent(linked, newEntry) {
 				return true, nil
 			}
 			var kept bool
@@ -878,6 +885,10 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 	}
 	attributes := fs.targetAttributes(writtenKey, sameFile, newEntry)
 
+	if before, now := fs.dataTtlSec(oldEntry), fs.dataTtlSec(newEntry); action == updateNormal && before > 0 && (now <= 0 || now > before) {
+		action = updateRepair // the chunks that are there go before the file does now
+	}
+
 	var deletedChunks, newChunks []*filer_pb.FileChunk
 	if action == updateNormal {
 		// source-side chunks resolve via source filer; sink volume IDs may collide.
@@ -892,6 +903,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 		}
 	}
 
+	copiedFrom := time.Now()
 	switch action {
 	case updateSkip:
 		// a newer, complete version already landed (out-of-order); leave it
@@ -907,9 +919,9 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			}
 			return true, fs.onReplicateChunkError(targetKey, newEntry, err)
 		}
+		existingEntry.Extended = fs.expireWithData(attributes, newEntry.Extended, existingEntry, nil, replicatedChunks, copiedFrom)
 		existingEntry.Chunks = replicatedChunks
 		existingEntry.Attributes = attributes
-		existingEntry.Extended = newEntry.Extended
 		existingEntry.WormEnforcedAtTsNs = max(existingEntry.WormEnforcedAtTsNs, newEntry.GetWormEnforcedAtTsNs())
 		existingEntry.HardLinkId = linkId
 		existingEntry.HardLinkCounter = linkCount
@@ -935,9 +947,9 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			return true, fs.onReplicateChunkError(targetKey, newEntry, err)
 		}
 		takeSourceChunkSizes(existingEntry.GetChunks(), newEntry.GetChunks())
+		existingEntry.Extended = fs.expireWithData(attributes, newEntry.Extended, existingEntry, existingEntry.GetChunks(), replicatedChunks, copiedFrom)
 		existingEntry.Chunks = append(existingEntry.GetChunks(), replicatedChunks...)
 		existingEntry.Attributes = attributes
-		existingEntry.Extended = newEntry.Extended
 		existingEntry.WormEnforcedAtTsNs = max(existingEntry.WormEnforcedAtTsNs, newEntry.GetWormEnforcedAtTsNs())
 		existingEntry.HardLinkId = linkId
 		existingEntry.HardLinkCounter = linkCount
@@ -1627,7 +1639,7 @@ func sameInlineContent(a, b *filer_pb.Entry) bool {
 // all of that already. The object lock is the exception: the copy keeps the
 // stronger lock of the two (keepStrongerObjectLock), and its WORM stamp is
 // never cleared or moved back.
-func catchUpMetadata(existing, incoming *filer_pb.Entry, now time.Time) (updated *filer_pb.Entry, holdsContent bool) {
+func catchUpMetadata(existing, incoming *filer_pb.Entry, sinkTtlSec int32, now time.Time) (updated *filer_pb.Entry, holdsContent bool) {
 	if existing == nil || existing.IsDirectory != incoming.IsDirectory {
 		return nil, false
 	}
@@ -1654,6 +1666,22 @@ func catchUpMetadata(existing, incoming *filer_pb.Entry, now time.Time) (updated
 		updated.Attributes.TtlSec = existing.GetAttributes().GetTtlSec()
 	}
 	updated.Extended = keepStrongerObjectLock(incoming.GetExtended(), existing.GetExtended(), now)
+	// The mark says that the TTL counts from the last change. When only the
+	// destination has this TTL, the data there goes by it: the mark stays, and the
+	// TTL ends when it did.
+	_, isS3Expiry := existing.GetExtended()[s3_constants.SeaweedFSExpiresS3]
+	_, isS3ExpiryOnSource := incoming.GetExtended()[s3_constants.SeaweedFSExpiresS3]
+	if ttlSec := existing.GetAttributes().GetTtlSec(); isS3Expiry && incoming.Attributes != nil {
+		if isS3ExpiryOnSource && sinkTtlSec <= 0 {
+			updated.Attributes.TtlSec = incoming.Attributes.TtlSec // the data stays until the name goes
+		} else if ttlSec > 0 && (!isS3ExpiryOnSource || ttlSec != incoming.Attributes.TtlSec) {
+			if updated.Extended == nil {
+				updated.Extended = make(map[string][]byte)
+			}
+			updated.Extended[s3_constants.SeaweedFSExpiresS3] = []byte("true")
+			updated.Attributes.TtlSec = int32(max(int64(ttlSec)+existing.Attributes.Mtime-incoming.Attributes.Mtime, 1))
+		}
+	}
 	// the lock-required mark guards the destination's own writers: a catch-up neither drops nor adds it
 	if mark, found := existing.GetExtended()[filer_pb.ExtLockRequiredKey]; found {
 		if updated.Extended == nil {

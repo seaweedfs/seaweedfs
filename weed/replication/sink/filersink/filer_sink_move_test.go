@@ -39,6 +39,8 @@ type moveCluster struct {
 	entries map[string]*filer_pb.Entry
 	links   map[string][]byte // stored records of hard-linked files, by link id
 	copied  int
+	// dataTtlSec is the ttl the last chunk was copied with
+	dataTtlSec int32
 	// moved is each renamed entry as the rename found it
 	moved []*filer_pb.Entry
 	// failNext fails the next "update" or "rename", or the "reply" to a rename done
@@ -96,7 +98,7 @@ func (c *moveCluster) LookupVolume(_ context.Context, req *filer_pb.LookupVolume
 	return &filer_pb.LookupVolumeResponse{LocationsMap: locations}, nil
 }
 
-func (c *moveCluster) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+func (c *moveCluster) AssignVolume(_ context.Context, req *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
 	c.mu.Lock()
 	onCopy := c.onCopy
 	c.onCopy = nil
@@ -107,6 +109,7 @@ func (c *moveCluster) AssignVolume(context.Context, *filer_pb.AssignVolumeReques
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.copied++
+	c.dataTtlSec = req.TtlSec
 	return &filer_pb.AssignVolumeResponse{
 		FileId:   fmt.Sprintf("9,%02x637037d6", c.copied),
 		Count:    1,
