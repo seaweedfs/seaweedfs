@@ -228,8 +228,11 @@ func (fsw *FilerStoreWrapper) sharesLinkLock(ctx context.Context, hardLinkId Har
 	if fsw.linkLock == nil || fsw.inIsolatedTransaction(ctx) {
 		return false
 	}
-	refusing, _ := fsw.defaultStore.(ConflictRefusingStore)
-	return refusing == nil || !refusing.RefusesConflictingCommits() || fsw.contendedLinks.has(hardLinkId)
+	if refusing, _ := fsw.defaultStore.(ConflictRefusingStore); refusing == nil || !refusing.RefusesConflictingCommits() {
+		return true
+	}
+	// Inside a transaction it would be let go before the commit, which decides anyway.
+	return ctx.Value(storeTransactionKey{}) == nil && fsw.contendedLinks.has(hardLinkId)
 }
 
 // contendedLinks holds the hard links whose record another filer changed at the same time
