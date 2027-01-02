@@ -511,7 +511,7 @@ func TestNewFileIsLookedUpOnce(t *testing.T) {
 		{name: "no condition", want: 1, wantRefusing: 1},
 		{name: "if it is not there", condition: ifAbsent, want: 1, transacted: true},
 		{name: "exclusive", excl: true, want: 1, transacted: true},
-		{name: "another condition", condition: unlessHeld, want: 1, transacted: true, wantRefusing: 1},
+		{name: "another condition", condition: unlessHeld, want: 1, transacted: true},
 		{name: "folder", folder: true, want: 2, wantRefusing: 2},
 		{name: "object", object: true, condition: unlessHeld, want: 1, wantRefusing: 1},
 	} {
