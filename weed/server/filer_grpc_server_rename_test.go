@@ -685,6 +685,48 @@ func TestAtomicRenameEntryFailIfSourceIsDirectory(t *testing.T) {
 	}
 }
 
+// A caller that decided on the source as it read it does not move what has replaced it.
+func TestAtomicRenameEntrySourceCondition(t *testing.T) {
+	ctx := context.Background()
+	store := newRenameTestStore()
+	store.entries["/a"] = newFileEntry("/a", 101)
+	queue := &captureQueue{}
+	swapNotificationQueue(t, queue)
+	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+	read := store.entries["/a"].ToProtoEntry()
+	rename := func() error {
+		_, err := server.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+			OldDirectory: "/", OldName: "a", NewDirectory: "/", NewName: "b",
+			SourceCondition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+				Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: read,
+			}}},
+		})
+		return err
+	}
+
+	replaced := newFileEntry("/a", 101)
+	replaced.Extended = map[string][]byte{"acl": []byte("public")}
+	store.entries["/a"] = replaced
+	err := rename()
+	if status.Code(err) != codes.FailedPrecondition || !strings.HasSuffix(err.Error(), ": "+filer_pb.ErrPreconditionFailed.Error()) {
+		t.Errorf("rename of another source: %v, want FailedPrecondition: %v", err, filer_pb.ErrPreconditionFailed)
+	}
+	if _, err := store.FindEntry(ctx, "/b"); err != filer_pb.ErrNotFound {
+		t.Errorf("find /b after the refused rename: %v", err)
+	}
+	if sent := len(queue.snapshot()); sent != 0 {
+		t.Errorf("the refused rename sent %d events", sent)
+	}
+
+	read = replaced.ToProtoEntry()
+	if err := rename(); err != nil {
+		t.Fatalf("rename of the source that was read: %v", err)
+	}
+	if moved, err := store.FindEntry(ctx, "/b"); err != nil || string(moved.Extended["acl"]) != "public" {
+		t.Errorf("find /b: %v, %v", moved, err)
+	}
+}
+
 // The stamps queued rename events carry are released when the rename fails:
 // left in flight they would pin the delivered watermark below the aborted
 // rename forever.

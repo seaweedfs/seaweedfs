@@ -727,6 +727,9 @@ func (s *filerGrpcScope) unaryScoped(ctx context.Context, sc *scope, req any, ha
 		return handler(ctx, req)
 
 	case *filer_pb.AtomicRenameEntryRequest:
+		if conditionIsSet(r.GetSourceCondition()) {
+			return nil, sc.deny("AtomicRenameEntry", "a condition on the source is not allowed")
+		}
 		if err := s.checkRename(ctx, sc, "AtomicRenameEntry", r.GetOldDirectory(), r.GetOldName(), r.GetNewDirectory(), r.GetNewName()); err != nil {
 			return nil, err
 		}

@@ -529,6 +529,9 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 		if req.FailIfSourceIsDirectory && oldEntry.IsDirectory() {
 			return false, status.Errorf(codes.FailedPrecondition, "%s: %v", oldPath, filer_pb.ErrExistingIsDirectory)
 		}
+		if conditionIsSet(req.SourceCondition) && !writeConditionSatisfied(req.SourceCondition, oldEntry) {
+			return false, status.Errorf(codes.FailedPrecondition, "%s: %v", oldPath, filer_pb.ErrPreconditionFailed)
+		}
 		if check != nil {
 			if err := check(ctx, oldEntry); err != nil {
 				return false, err
