@@ -204,6 +204,7 @@ func FilerAdminTokenFromFile(path string) FilerTokenSource {
 		}
 		return v, nil
 	}}
+	endpointFilerClientKeys.Store(keys, nil)
 	return keys.token
 }
 

@@ -49,17 +49,32 @@ func signForListedFiler(authorization, address string) string {
 	if !strings.EqualFold(scheme+" ", BearerPrefix) {
 		return authorization
 	}
-	keys, err := globalFilerClientKeys.get()
-	if err != nil {
-		return authorization
-	}
-	signer := ReissueForPeer(EncodedJwt(strings.TrimSpace(token)), 0, keys.grpc, keys.shared, keys.read)
+	signer := reissueWithClientKeys(EncodedJwt(strings.TrimSpace(token)))
 	if signer == nil {
 		return authorization
 	}
 	signed := BearerPrefix + string(signer(filer.grpcAddress))
 	filer.signed.Store(&[2]string{authorization, signed})
 	return signed
+}
+
+// endpointFilerClientKeys has the *filerClientKeys of the endpoints that were
+// given a security file of their own.
+var endpointFilerClientKeys sync.Map
+
+// reissueWithClientKeys signs with the key that token was signed with, so a token
+// for one cluster is never signed with the key of another.
+func reissueWithClientKeys(token EncodedJwt) (signer PeerTokenSigner) {
+	reissue := func(source, _ any) bool {
+		if keys, err := source.(*filerClientKeys).get(); err == nil {
+			signer = ReissueForPeer(token, 0, keys.grpc, keys.shared, keys.read)
+		}
+		return signer == nil
+	}
+	if reissue(globalFilerClientKeys, nil) {
+		endpointFilerClientKeys.Range(reissue)
+	}
+	return signer
 }
 
 func signContextForListedFiler(ctx context.Context, address string) context.Context {

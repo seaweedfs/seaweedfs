@@ -487,6 +487,7 @@ func LoadFilerJwtFromFile(configFile string) (FilerJwtProvider, error) {
 		}
 		return v, nil
 	}}
+	endpointFilerClientKeys.Store(file, nil)
 	return func(isWrite bool) EncodedJwt {
 		keys, err := file.get()
 		if err == nil {
