@@ -22,6 +22,7 @@ mkdir -p "$W/data" "$M" "$M2"
 failures=0 mini="" swkd=""
 
 cleanup() {
+    [ -n "$mini" ] && kill -CONT "$mini" # a case may have stopped it
     [ -n "${WRITER_PID:-}" ] && kill "$WRITER_PID"
     mountpoint -q "$M" && umount -l "$M"
     mountpoint -q "$M2" && umount -l "$M2"
@@ -721,6 +722,49 @@ open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     chmod 640 "$M/$d/f"
     truncate -s 2 "$M/$d/f"
     check "so do a mode and a size" "$(stat -c '%a %s' "$M2/$d/g") $(cat "$M2/$d/g")" "640 2 tw"
+    mkdir "$M/$d/team"
+    chmod 777 "$M/$d/team"
+    stat "$M2/$d/team" >/dev/null
+    chgrp 7 "$M/$d/team"
+    chmod g+s "$M/$d/team"
+    # Not with cd of the shell, which asks for the attributes.
+    python3 -I -c '
+import os, sys
+os.chdir(sys.argv[1])
+os.setgroups([])
+os.setgid(12345)
+os.setuid(12345)
+os.umask(0)
+os.close(os.open("program", os.O_CREAT | os.O_WRONLY, 0o2755))
+os.mkdir("dir", 0o755)' "$M2/$d/team" || die "make a program and a folder"
+    check "what is made has the group that the folder got" \
+        "$(stat -c '%a %g' "$M/$d/team/program" "$M/$d/team/dir" | xargs)" "755 7 2755 7"
+    # Another mount makes a folder in it while its group changes.
+    stat "$M/$d/team" "$M2/$d/team" "$M2/$d/team/a" >/dev/null 2>&1
+    kill -STOP "$swkd"
+    mkdir "$M2/$d/team/a" &
+    pid=$!
+    until_true "$pid" "no mkdir" grep -q seaweedvfs_mkdir "/proc/$pid/stack"
+    chgrp 8 "$M/$d/team" &
+    until_true $! "no chgrp" grep -q seaweedvfs_setattr "/proc/$!/stack"
+    kill -CONT "$swkd"
+    wait "$pid" $!
+    mkdir "$M/$d/team/b"
+    check "also if a name was made during the change" "$(stat -c %g "$M/$d/team/b")" 8
+    # Who changes the group is killed, and sw-kd does it all the same.
+    stat "$M/$d/team" "$M2/$d/team" >/dev/null
+    kill -STOP "$mini"
+    chgrp 9 "$M/$d/team" &
+    until_true $! "no chgrp" grep -q seaweedvfs_setattr "/proc/$!/stack"
+    sleep 1
+    kill -9 $!
+    wait $! 2>/dev/null
+    kill -CONT "$mini"
+    rmdir "$M/$d/team/b" # waits for the change
+    mkdir "$M/$d/team/c" "$M2/$d/team/d"
+    check "also if who changed it was killed" \
+        "$(stat -c %g "$M/$d/team/c" "$M2/$d/team/d" | xargs)" "9 9"
+    rm -r "$M/$d/team"
     does ok open "$d/f"
     does ok write "$d/f" 3
     check "and what is not saved yet" "$(cat "$M2/$d/f")" fff

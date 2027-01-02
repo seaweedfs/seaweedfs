@@ -234,6 +234,7 @@ static struct mutex *swvfs_names_lock(const struct inode *inode)
 struct swvfs_inode {
 	struct inode vfs_inode;
 	atomic_t cache_gen;
+	bool owner_outdated; /* more than names changed: i_mode and i_gid may be old */
 	u64 ident; /* iget identity tiebreak (parent ino ^ name hash) for
 		    * DIRECTORIES whose ino is a path hash: tells two colliding
 		    * paths apart so they never fuse into one inode. 0 for files
@@ -619,9 +620,17 @@ static void swvfs_outdate_attr(struct inode *inode)
 	spin_unlock(&inode->i_lock);
 }
 
-static void swvfs_drop_cached(struct inode *inode)
+/* Also the next create in it does. The mark comes last: a getattr from before could
+ * remove it. */
+static void swvfs_outdate_owner(struct inode *inode)
 {
 	swvfs_outdate_attr(inode);
+	WRITE_ONCE(SWVFS_I(inode)->owner_outdated, true);
+}
+
+static void swvfs_drop_cached(struct inode *inode)
+{
+	swvfs_outdate_owner(inode);
 	/* another client may have set capabilities, which a write has to remove */
 	inode_set_flags(inode, 0, S_NOSEC);
 	invalidate_inode_pages2_range(inode->i_mapping, 0, -1);
@@ -1517,7 +1526,7 @@ static struct inode *swvfs_iget(struct super_block *sb,
 	if (SWVFS_I_STATE(inode) & I_NEW) {
 		swvfs_apply_attr(inode, a);
 		if (swvfs_changed_since(a->ino, changes))
-			inode->i_private = NULL;
+			swvfs_outdate_owner(inode);
 		if (S_ISDIR(inode->i_mode)) {
 			SWVFS_I(inode)->stored = a->mode & SWVFS_MODE_STORED_INO;
 			inode->i_op = &seaweedvfs_dir_inode_ops;
@@ -1537,7 +1546,7 @@ static struct inode *swvfs_iget(struct super_block *sb,
 	} else if (trust) {
 		swvfs_apply_attr(inode, a);
 		if (swvfs_changed_since(a->ino, changes))
-			inode->i_private = NULL;
+			swvfs_outdate_owner(inode);
 		invalidate_inode_pages2_range(inode->i_mapping, 0, -1);
 	}
 	return inode;
@@ -2331,6 +2340,8 @@ static int swvfs_refresh_attr(struct dentry *dentry, bool raced)
 		swvfs_apply_attr(inode, &r->reply.attr);
 		if (raced)
 			inode->i_private = NULL;
+		else
+			WRITE_ONCE(SWVFS_I(inode)->owner_outdated, false);
 	}
 	spin_unlock(&inode->i_lock);
 	swvfs_free_req(r);
@@ -2403,6 +2414,33 @@ static int seaweedvfs_getattr(SWVFS_IDMAP idmap, const struct path *path,
 	return 0;
 }
 
+/* Who owns what `r` makes in `parent`. A directory with the set-group-ID bit passes
+ * on its group, and the bit to a directory, but not to a program of a caller outside
+ * that group. The group is stored for good, so it must not be an outdated one. */
+static int swvfs_set_owner(struct swvfs_request *r, struct dentry *parent)
+{
+	struct inode *dir = d_inode(parent);
+	kgid_t gid = current_fsgid();
+	int err = 0;
+
+	if (READ_ONCE(SWVFS_I(dir)->owner_outdated))
+		err = swvfs_refresh_attr(parent, true);
+	if (err == -ENOENT || err == -ESTALE)
+		d_drop(parent);
+	if (err)
+		return err;
+	if (dir->i_mode & S_ISGID) {
+		gid = dir->i_gid;
+		/* The VFS did this with the attributes from before. */
+		r->req.mode = mode_strip_sgid(SWVFS_NOP_IDMAP, dir, r->req.mode);
+		if (S_ISDIR(r->req.mode))
+			r->req.mode |= S_ISGID;
+	}
+	r->req.uid = from_kuid(&init_user_ns, current_fsuid());
+	r->req.gid = from_kgid(&init_user_ns, gid);
+	return 0;
+}
+
 static int swvfs_make(struct inode *dir, struct dentry *dentry, umode_t mode,
 		      u32 op)
 {
@@ -2417,8 +2455,11 @@ static int swvfs_make(struct inode *dir, struct dentry *dentry, umode_t mode,
 	if (IS_ERR(r))
 		return PTR_ERR(r);
 	r->req.mode = mode;
-	r->req.uid = from_kuid(&init_user_ns, current_fsuid());
-	r->req.gid = from_kgid(&init_user_ns, current_fsgid());
+	err = swvfs_set_owner(r, dentry->d_parent);
+	if (err) {
+		swvfs_free_req(r);
+		return err;
+	}
 	/* Both callers are exclusive by contract: mkdir(2) must fail on an existing
 	 * name, and ->create is reached only through vfs_create(), which passes excl
 	 * unconditionally (open(O_CREAT) goes through ->atomic_open). Without this
@@ -2509,8 +2550,11 @@ static int seaweedvfs_atomic_open(struct inode *dir, struct dentry *dentry,
 	if (IS_ERR(r))
 		return PTR_ERR(r);
 	r->req.mode = mode;
-	r->req.uid = from_kuid(&init_user_ns, current_fsuid());
-	r->req.gid = from_kgid(&init_user_ns, current_fsgid());
+	err = swvfs_set_owner(r, dentry->d_parent);
+	if (err) {
+		swvfs_free_req(r);
+		return err;
+	}
 	r->req.valid = SWVFS_CREATE_EXCL; /* fail with EEXIST if it already exists */
 	/* Parent generation sampled before the RPC (see swvfs_stamp_dentry). */
 	gen = atomic_read(&SWVFS_I(dir)->cache_gen);
@@ -2582,8 +2626,11 @@ static int seaweedvfs_mknod(SWVFS_IDMAP idmap, struct inode *dir,
 		return PTR_ERR(r);
 	r->req.mode = mode;
 	r->req.size = new_encode_dev(rdev);
-	r->req.uid = from_kuid(&init_user_ns, current_fsuid());
-	r->req.gid = from_kgid(&init_user_ns, current_fsgid());
+	err = swvfs_set_owner(r, dentry->d_parent);
+	if (err) {
+		swvfs_free_req(r);
+		return err;
+	}
 
 	/* Parent generation sampled before the RPC (see swvfs_stamp_dentry). */
 	gen = atomic_read(&SWVFS_I(dir)->cache_gen);
@@ -2771,7 +2818,9 @@ static int seaweedvfs_setattr(SWVFS_IDMAP idmap, struct dentry *dentry,
 	 * refreshes from the filer (the request itself still succeeded there). */
 	gen = atomic_read(&SWVFS_I(inode)->cache_gen);
 	err = swvfs_send(r);
-	if (err == 0)
+	/* The daemon may have done what failed here, as after a kill or a timeout. For
+	 * a directory that counts: its group is stored with what is made in it. */
+	if (err == 0 || S_ISDIR(inode->i_mode))
 		swvfs_tell_other_mounts(inode);
 	/* The name has a copy now, which is what the daemon changed. */
 	if (err == 0 && r->reply.attr.ino &&
@@ -2787,6 +2836,8 @@ static int seaweedvfs_setattr(SWVFS_IDMAP idmap, struct dentry *dentry,
 		else
 			setattr_copy(idmap, inode, iattr);
 		mark_inode_dirty(inode);
+	} else if (S_ISDIR(inode->i_mode) && inode->i_nlink) {
+		swvfs_outdate_owner(inode);
 	}
 	swvfs_free_req(r);
 	return err;
@@ -2856,8 +2907,11 @@ static int seaweedvfs_symlink(SWVFS_IDMAP idmap, struct inode *dir,
 	kfree(buf);
 	if (!r)
 		return -ENOMEM;
-	r->req.uid = from_kuid(&init_user_ns, current_fsuid());
-	r->req.gid = from_kgid(&init_user_ns, current_fsgid());
+	err = swvfs_set_owner(r, dentry->d_parent);
+	if (err) {
+		swvfs_free_req(r);
+		return err;
+	}
 
 	/* Parent generation sampled before the RPC (see swvfs_stamp_dentry). */
 	gen = atomic_read(&SWVFS_I(dir)->cache_gen);
@@ -3821,6 +3875,7 @@ static struct inode *swvfs_alloc_inode(struct super_block *sb)
 	if (!si)
 		return NULL;
 	atomic_set(&si->cache_gen, 0);
+	si->owner_outdated = false;
 	si->ident = 0;
 	si->stored = false;
 	si->link_id = 0;
