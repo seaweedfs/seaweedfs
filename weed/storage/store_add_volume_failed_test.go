@@ -65,4 +65,16 @@ func TestAddVolumeThatFailsLeavesNoFiles(t *testing.T) {
 			t.Errorf("%s from before the attempt was removed", name)
 		}
 	}
+
+	// so does a link to a disk that is not mounted
+	link := filepath.Join(dir, "4.dat")
+	if err := os.Symlink(filepath.Join(dir, "gone", "4.dat"), link); err != nil {
+		t.Fatal(err)
+	}
+	if err := add(4); err == nil {
+		t.Fatal("volume 4 was created through a link to nowhere")
+	}
+	if _, err := os.Lstat(link); err != nil {
+		t.Errorf("the link from before the attempt was removed: %v", err)
+	}
 }
