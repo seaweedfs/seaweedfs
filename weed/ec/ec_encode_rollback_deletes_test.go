@@ -310,6 +310,37 @@ func TestFailedEcEncodeReportsAReplicaTheMasterDoesNotList(t *testing.T) {
 	}
 }
 
+// One copy takes the deletes of an earlier encode and the other does not. The mark
+// of the first can take the encode run from its shards, and the rollback then finds
+// no deletes to repeat.
+func TestNextEcEncodeReportsTheCopyThatMissesDeletes(t *testing.T) {
+	for _, runLost := range []bool{false, true} {
+		server := &encodingVolumeServer{decodingVolumeServer: decodingVolumeServer{journal: []types.NeedleId{2}, mounted: true}}
+		env, topology := startDecodingVolumeServer(t, server)
+		node := topology.DataCenterInfos[0].RackInfos[0].DataNodeInfos[0]
+		node.DiskInfos[""].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 5}}
+		locations := map[needle.VolumeId][]wdclient.Location{5: {{Url: node.Id, GrpcPort: int(node.GrpcPort)}, {Url: "127.0.0.1:1", GrpcPort: 1}}}
+		env.FetchTopology = func(time.Duration) (*master_pb.TopologyInfo, uint64, error) { return topology, 1024, nil }
+		env.GetVolumeLocations = func(uint32) ([]wdclient.Location, bool) { return locations[5], true }
+		collections := map[needle.VolumeId]string{5: ""}
+
+		var out bytes.Buffer
+		if err := repeatLeftoverEcDeletes(env, &out, topology, []needle.VolumeId{5}, collections, locations, 1); err == nil || !strings.Contains(err.Error(), "volume 5 on 127.0.0.1:1") {
+			t.Fatalf("run lost %v: the next encode: %v", runLost, err)
+		}
+		if !strings.Contains(out.String(), "volume.check.disk -volumeId=5 ") || server.purged || !server.mounted {
+			t.Errorf("run lost %v: shards removed %v, mounted %v: %s", runLost, server.purged, server.mounted, out.String())
+		}
+
+		server.unknownRun = runLost
+		rollbackFailedEcEncode(env, &out, []needle.VolumeId{5}, collections, locations, nil, 1)
+		slices.Sort(server.deleted)
+		if got := slices.Compact(server.deleted); len(got) != 2 || !server.purged || !server.writable {
+			t.Errorf("run lost %v: deleted in the copy that is up: %v, want 2 files; shards removed %v, writable %v", runLost, got, server.purged, server.writable)
+		}
+	}
+}
+
 // The shards take deletes also when the original took none before the encode.
 func TestFailedEcEncodeRepeatsDeletesInAVolumeThatTookNone(t *testing.T) {
 	server := &encodingVolumeServer{decodingVolumeServer: decodingVolumeServer{journal: []types.NeedleId{2}, mounted: true}}

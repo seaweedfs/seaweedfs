@@ -478,7 +478,8 @@ func restoreEcShards(env *Env, collection string, vid needle.VolumeId, taken tak
 
 // repeatLeftoverEcDeletes repeats the deletes taken by the shards of an earlier
 // encode, which was killed or could not repeat them, before these shards are
-// removed. It fails while a copy of the volume does not take them.
+// removed. It fails while a copy of the volume does not take them. The rollback
+// after that keeps the shards only if no copy did.
 func repeatLeftoverEcDeletes(env *Env, writer io.Writer, topologyInfo *master_pb.TopologyInfo, volumeIds []needle.VolumeId, volumeIdToCollection map[needle.VolumeId]string, locations map[needle.VolumeId][]wdclient.Location, maxParallelization int) error {
 	for _, vid := range volumeIds {
 		if holders, _ := collectEcNodeShardsInfo(topologyInfo, vid); len(holders) == 0 {
@@ -490,6 +491,11 @@ func repeatLeftoverEcDeletes(env *Env, writer io.Writer, topologyInfo *master_pb
 		}
 		fmt.Fprintf(writer, "repeating %d deletes of an earlier encode in volume %d\n", deleted.count(), vid)
 		if missed := repeatEcDeletes(env, writer, vid, locations[vid], deleted, maxParallelization); len(missed) > 0 {
+			if len(missed) < len(locations[vid]) {
+				// The rollback removes the shards, and may not find these deletes again:
+				// the mark for them has taken the encode run from the shards beside that copy.
+				fmt.Fprintf(writer, "another copy of volume %d took these deletes: once that one is writable, see volume.mark, volume.check.disk -volumeId=%d -fixReadOnly -syncDeleted -apply repeats them in the rest\n", vid, vid)
+			}
 			return errors.Join(append(missed, restoreEcShards(env, volumeIdToCollection[vid], vid, deleted, maxParallelization)...)...)
 		}
 	}
