@@ -70,13 +70,13 @@ func TestCreateBucketsInFilerGroup(t *testing.T) {
 	for _, c := range []struct {
 		name       string
 		settings   []string
-		inGroup    bool
+		flags      string
 		master     string
 		waitMaster bool
 	}{
-		{"own master", []string{"s3.enabled=true", bucket}, false, "vector-test-seaweedfs-master.default:9333", true},
-		{"own master and a group", []string{"s3.enabled=true", bucket, "filer.filerGroup=east"}, true, "vector-test-seaweedfs-master.default:9333", true},
-		{"masters of another release", []string{"s3.enabled=true", bucket, "filer.filerGroup=east", "master.enabled=false", "global.seaweedfs.masterServer=m0:9333\\,m1:9333"}, true, "m0:9333,m1:9333", false},
+		{"own master", []string{"s3.enabled=true", bucket}, "", "vector-test-seaweedfs-master.default:9333", true},
+		{"own master and a group", []string{"s3.enabled=true", bucket, "filer.filerGroup=east"}, " -filerGroup=east", "vector-test-seaweedfs-master.default:9333", true},
+		{"masters of another release", []string{"s3.enabled=true", bucket, "filer.filerGroup=east", "master.enabled=false", "global.seaweedfs.masterServer=m0:9333\\,m1:9333"}, " -filerGroup=east", "m0:9333,m1:9333", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			_, documents := render(t, c.settings...)
@@ -85,9 +85,13 @@ func TestCreateBucketsInFilerGroup(t *testing.T) {
 				t.Fatal("no bucket hook")
 			}
 			script := firstContainer(hook)["command"].([]interface{})[2].(string)
-			for _, call := range strings.Split(script, "/usr/bin/weed shell")[1:] {
-				if got := strings.HasPrefix(call, " -filerGroup=east"); got != c.inGroup {
-					t.Errorf("weed shell names the group: %v\n%s", got, script)
+			calls := strings.Split(script, "/usr/bin/weed shell")[1:]
+			if len(calls) != 2 || !strings.Contains(script, "s3.bucket.create --name data'") {
+				t.Errorf("want one list and one create:\n%s", script)
+			}
+			for _, call := range calls {
+				if got := call[:strings.IndexAny(call, ")\n")]; got != c.flags {
+					t.Errorf("weed shell has %q, want %q", got, c.flags)
 				}
 			}
 			if got := strings.Contains(script, `wait_for_service "http://$WEED_CLUSTER_SW_MASTER`); got != c.waitMaster {
