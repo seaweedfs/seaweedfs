@@ -196,6 +196,9 @@ func (fs *FilerServer) proxyToVolumeServerURL(w http.ResponseWriter, r *http.Req
 	for k, v := range response.Header {
 		w.Header()[k] = v
 	}
+	if fs.basicAuth.Load() != nil {
+		sandboxStoredFile(w.Header())
+	}
 	w.WriteHeader(response.StatusCode)
 
 	buf := mem.Allocate(128 * 1024)

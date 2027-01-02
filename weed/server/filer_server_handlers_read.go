@@ -203,6 +203,10 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 
 	filename := entry.Name()
 	AdjustPassthroughHeaders(w, r, filename)
+	if fs.basicAuth.Load() != nil {
+		// The browser sends the cached password with what a script asks for.
+		sandboxStoredFile(w.Header())
+	}
 
 	// For range processing, use the original content size, not the encrypted size
 	// entry.Size() returns max(chunk_sizes, file_size) where chunk_sizes include encryption overhead
