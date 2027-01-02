@@ -2,10 +2,12 @@ package ec
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -196,17 +198,25 @@ func ProcessEcEncodeBatch(env *Env, writer io.Writer, volumeIds []needle.VolumeI
 // were deleted. It tears down the EC shards this run produced (so they do not
 // survive as orphans until the next encode) and restores the source volumes to
 // writable (so a failed and possibly abandoned encode does not strand them
-// readonly), or to the read-only mark they had saved before. Errors are
-// logged, not returned — we are already on the failure path. Both operations
-// are idempotent: clearPreexistingEcShards is a no-op when no shards were
-// generated, and marking an already-writable volume is a no-op, so it is safe
-// even for a failure before the volumes were marked readonly.
+// readonly), or to the read-only mark they had saved before. The files deleted
+// from the shards meanwhile are deleted from the source volumes, as the journals
+// go with the shards. Errors are logged, not returned — we are already on the
+// failure path. Both operations are idempotent: clearPreexistingEcShards is a
+// no-op when no shards were generated, and marking an already-writable volume is
+// a no-op, so it is safe even for a failure before the volumes were marked
+// readonly.
 func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.VolumeId, volumeIdToCollection map[needle.VolumeId]string, volumeLocationsMap map[needle.VolumeId][]wdclient.Location, marks savedMarks, maxParallelization int) {
 	fmt.Fprintf(writer, "rolling back failed EC encode for volumes %v...\n", volumeIds)
 
 	// Tear down any EC shards this run produced. A fresh topology snapshot finds
 	// them wherever generate/balance left them; the teardown is blanket.
 	topologyInfo, _, err := env.FetchTopology(0)
+	deleted := make(map[needle.VolumeId]journaledDeletes)
+	if topologyInfo != nil {
+		for _, vid := range volumeIds {
+			deleted[vid] = takeEcDeletes(env, writer, topologyInfo, volumeIdToCollection[vid], vid, maxParallelization)
+		}
+	}
 	if err != nil {
 		fmt.Fprintf(writer, "rollback: collect topology to clear ec shards: %v\n", err)
 	} else if _, err := clearPreexistingEcShards(env, topologyInfo, volumeIds, volumeIdToCollection, maxParallelization); err != nil {
@@ -234,12 +244,18 @@ func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.Volum
 			fmt.Fprintf(writer, "rollback: volume %d not found, using its pre-encode locations\n", vid)
 			locations = volumeLocationsMap[vid]
 		}
+		// Why the master does not list a copy any more is not for the rollback to say.
+		for _, l := range volumeLocationsMap[vid] {
+			if !slices.ContainsFunc(locations, func(listed wdclient.Location) bool { return listed.Url == l.Url }) {
+				fmt.Fprintf(writer, "rollback: volume %d is no longer listed on %s: unless it was moved, that copy may stay read-only, and up to %d files deleted during the encode may be back there\n", vid, l.Url, deleted[vid].count())
+			}
+		}
 		for _, l := range locations {
 			if _, marked := marks[fmt.Sprintf("%d-%s", vid, l.Url)]; marked {
 				fmt.Fprintf(writer, "rollback: volume %d on %s was read-only before and stays so, until volume.mark -writable\n", vid, l.Url)
 			}
 			ewg.Add(func() error {
-				if err := restoreVolumeReplica(env.GrpcDialOption, vid, l, marks); err != nil {
+				if err := restoreVolumeReplica(env.GrpcDialOption, vid, l, marks, deleted[vid]); err != nil {
 					return fmt.Errorf("restore volume %d on %s: %w", vid, l.Url, err)
 				}
 				return nil
@@ -249,6 +265,84 @@ func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.Volum
 	if err := ewg.Wait(); err != nil {
 		fmt.Fprintf(writer, "rollback: %v\n", err)
 	}
+}
+
+// journaledDeletes has the needles deleted from the shards of each encode run. A
+// run is the time it was made, while the volume took no writes: what was appended
+// to the volume later is a new upload, which a journal of that run does not mean.
+type journaledDeletes map[int64]map[types.NeedleId]struct{}
+
+func (d journaledDeletes) count() (n int) {
+	for _, ids := range d {
+		n += len(ids)
+	}
+	return n
+}
+
+// mountedEncodeRun returns the encode run of the shards a server has mounted, or
+// 0 when it does not tell.
+func mountedEncodeRun(grpcDialOption grpc.DialOption, server pb.ServerAddress, vid needle.VolumeId) int64 {
+	ctx, cancel := context.WithTimeout(context.Background(), ecCopyIdleTimeout)
+	defer cancel()
+	_, perServer := erasure_coding.VerifyShardsAcrossServers(ctx, uint32(vid), []string{string(server)}, grpcDialOption)
+	return max(perServer[string(server)].EncodeTsNs, 0) // mixed runs are negative
+}
+
+// takeEcDeletes unmounts the shards of a volume, so that they take no more
+// deletes, and returns the needles deleted from them. It asks every server, as
+// clearPreexistingEcShards does: the master may not list a shard just moved.
+func takeEcDeletes(env *Env, writer io.Writer, topologyInfo *master_pb.TopologyInfo, collection string, vid needle.VolumeId, maxParallelization int) journaledDeletes {
+	deleted := make(journaledDeletes)
+	holders, dataShards := collectEcNodeShardsInfo(topologyInfo, vid)
+	if shardId, found := missingDataShard(holders, dataShards); found && len(holders) > 0 {
+		// The master drops a server that is down, and its shards with it.
+		fmt.Fprintf(writer, "rollback: no server has ec shard %d of volume %d: files whose delete was recorded beside it may be back\n", shardId, vid)
+	}
+	var servers []pb.ServerAddress
+	EachDataNode(topologyInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
+		servers = append(servers, pb.NewServerAddressFromDataNode(dn))
+	})
+	allShardIds := make([]erasure_coding.ShardId, erasure_coding.MaxShardCount)
+	for i := range allShardIds {
+		allShardIds[i] = erasure_coding.ShardId(i)
+	}
+	runs := make([]int64, len(servers))
+	var mu sync.Mutex
+	ewg := util.NewErrorWaitGroup(maxParallelization)
+	for i, server := range servers {
+		ewg.Add(func() error {
+			runs[i] = mountedEncodeRun(env.GrpcDialOption, server, vid)
+			if err := UnmountEcShards(env.GrpcDialOption, vid, server, allShardIds); err != nil {
+				mu.Lock()
+				defer mu.Unlock()
+				fmt.Fprintf(writer, "rollback: unmount ec shards of volume %d on %s: %v: files deleted there from now on may be back\n", vid, server, err)
+			}
+			return nil
+		})
+	}
+	ewg.Wait()
+	ewg.Reset()
+	for i, server := range servers {
+		ewg.Add(func() error {
+			ids, err := readEcDeletionJournal(env.GrpcDialOption, server, collection, vid)
+			mu.Lock()
+			defer mu.Unlock()
+			if len(ids) > 0 && runs[i] == 0 {
+				err = errors.Join(err, errors.New("the encode run of its shards is not known"))
+			} else if len(ids) > 0 { // also those read before an error
+				if deleted[runs[i]] == nil {
+					deleted[runs[i]] = make(map[types.NeedleId]struct{})
+				}
+				maps.Copy(deleted[runs[i]], ids)
+			}
+			if err != nil {
+				fmt.Fprintf(writer, "rollback: files of volume %d whose delete was recorded on %s may be back: %v\n", vid, server, err)
+			}
+			return nil
+		})
+	}
+	ewg.Wait()
+	return deleted
 }
 
 // savedMarks has the replicas with a read-only mark that outlasts a restart, as
@@ -278,19 +372,28 @@ func readSavedMarks(env *Env, locations map[needle.VolumeId][]wdclient.Location,
 	return marks, ewg.Wait()
 }
 
+// checkRecordsAppendTimes fails for a volume of a version before 3. Its server
+// can not tell a new upload there, so it keeps every needle, without an error.
+func checkRecordsAppendTimes(grpcDialOption grpc.DialOption, server pb.ServerAddress, vid needle.VolumeId) error {
+	files, err := volume_move.NewMover(grpcDialOption).ReadVolumeFileStatus(context.Background(), vid, server)
+	if err != nil {
+		return fmt.Errorf("read the version of volume %d: %w", vid, err)
+	}
+	if version := needle.Version(files.GetVersion()); version == needle.Version1 || version == needle.Version2 {
+		return fmt.Errorf("volume %d has version %d, which does not record when a file was uploaded", vid, version)
+	}
+	return nil
+}
+
 // restoreVolumeReplica makes a replica writable again, or puts back the
 // read-only mark it had: the encode may have replaced or lost that. A volume
 // server that is started again after it made the shards loads those, and not
 // the volume beside them. Without the shards nothing serves the volume then, so
-// it is mounted.
-func restoreVolumeReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, location wdclient.Location, marks savedMarks) error {
+// it is mounted. The deletes are repeated before it takes writes, as a file can
+// be uploaded again under the same id.
+func restoreVolumeReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, location wdclient.Location, marks savedMarks, deleted journaledDeletes) error {
 	server := location.ServerAddress()
-	if exists, err := volume_move.NewMover(grpcDialOption).ProbeVolume(context.Background(), vid, server); err == nil && !exists {
-		if err := mountVolume(grpcDialOption, server, vid); err != nil {
-			return err
-		}
-	}
-	if canDelete, marked := marks[fmt.Sprintf("%d-%s", vid, location.Url)]; marked {
+	markReadonly := func(canDelete bool) error {
 		return operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
 			_, err := client.VolumeMarkReadonly(context.Background(), &volume_server_pb.VolumeMarkReadonlyRequest{
 				VolumeId: uint32(vid), Persist: true, CanDelete: canDelete,
@@ -298,7 +401,34 @@ func restoreVolumeReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, l
 			return err
 		})
 	}
-	return markVolumeReplicaWritable(context.Background(), grpcDialOption, vid, location, true, false)
+	var mountErr, deleteErr error
+	if exists, err := volume_move.NewMover(grpcDialOption).ProbeVolume(context.Background(), vid, server); err == nil && !exists {
+		mountErr = mountVolume(grpcDialOption, server, vid)
+	}
+	if len(deleted) > 0 {
+		deleteErr = mountErr
+		if deleteErr == nil {
+			deleteErr = markReadonly(true)
+		}
+		for run, ids := range deleted {
+			if deleteErr == nil {
+				deleteErr = deleteJournaledNeedles(grpcDialOption, server, vid, ids, uint64(run))
+			}
+		}
+		if deleteErr == nil {
+			deleteErr = checkRecordsAppendTimes(grpcDialOption, server, vid)
+		}
+		if deleteErr != nil {
+			deleteErr = fmt.Errorf("up to %d files deleted during the encode may be back there: %w", deleted.count(), deleteErr)
+		}
+	}
+	if mountErr != nil {
+		return cmp.Or(deleteErr, mountErr)
+	}
+	if canDelete, marked := marks[fmt.Sprintf("%d-%s", vid, location.Url)]; marked {
+		return errors.Join(deleteErr, markReadonly(canDelete))
+	}
+	return errors.Join(deleteErr, markVolumeReplicaWritable(context.Background(), grpcDialOption, vid, location, true, false))
 }
 
 func checkEcEncodeCapacity(topologyInfo *master_pb.TopologyInfo, volumeCount int, diskType types.DiskType, collectionForMessage string) error {

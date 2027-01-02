@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -295,8 +296,12 @@ func repeatJournaledDeletes(grpcDialOption grpc.DialOption, target pb.ServerAddr
 		}
 		maps.Copy(deleted, ids)
 	}
-	return unmounted, deleteJournaledNeedles(grpcDialOption, target, vid, deleted)
+	return unmounted, deleteJournaledNeedles(grpcDialOption, target, vid, deleted, 0)
 }
+
+// ecCopyIdleTimeout ends a read of an ec file that no longer makes progress, so
+// that a server with a hung disk does not keep volumes readonly.
+var ecCopyIdleTimeout = 2 * time.Minute
 
 // readEcDeletionJournal returns the needles in the .ecj of an ec shard holder.
 func readEcDeletionJournal(grpcDialOption grpc.DialOption, holder pb.ServerAddress, collection string, vid needle.VolumeId) (map[types.NeedleId]struct{}, error) {
@@ -308,8 +313,14 @@ func readEcDeletionJournal(grpcDialOption grpc.DialOption, holder pb.ServerAddre
 // copyEcFile passes up to size bytes of an ec file to receive, which is called at
 // least once if the server has the file.
 func copyEcFile(grpcDialOption grpc.DialOption, server pb.ServerAddress, collection string, vid needle.VolumeId, ext string, size uint64, receive func(content []byte)) error {
-	return operation.WithVolumeServerClient(true, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
-		stream, err := client.CopyFile(context.Background(), &volume_server_pb.CopyFileRequest{
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	idle := time.AfterFunc(ecCopyIdleTimeout, func() {
+		cancel(fmt.Errorf("no answer for %v", ecCopyIdleTimeout))
+	})
+	defer idle.Stop()
+	err := operation.WithVolumeServerClient(true, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+		stream, err := client.CopyFile(ctx, &volume_server_pb.CopyFileRequest{
 			VolumeId:                 uint32(vid),
 			Ext:                      ext,
 			CompactionRevision:       math.MaxUint32,
@@ -329,14 +340,20 @@ func copyEcFile(grpcDialOption grpc.DialOption, server pb.ServerAddress, collect
 			if err != nil {
 				return err
 			}
+			idle.Reset(ecCopyIdleTimeout)
 			receive(resp.FileContent)
 		}
 	})
+	if err != nil && ctx.Err() != nil {
+		err = context.Cause(ctx)
+	}
+	return err
 }
 
 // deleteJournaledNeedles deletes needles in a normal volume. Those it does not
-// have, or has deleted, are no error.
-func deleteJournaledNeedles(grpcDialOption grpc.DialOption, server pb.ServerAddress, vid needle.VolumeId, deleted map[types.NeedleId]struct{}) error {
+// have, or has deleted, are no error. It keeps those appended after
+// appendedByNs, unless that is zero.
+func deleteJournaledNeedles(grpcDialOption grpc.DialOption, server pb.ServerAddress, vid needle.VolumeId, deleted map[types.NeedleId]struct{}, appendedByNs uint64) error {
 	fileIds := make([]string, 0, len(deleted))
 	for id := range deleted {
 		fileIds = append(fileIds, needle.NewFileId(vid, uint64(id), 0).String())
@@ -348,6 +365,7 @@ func deleteJournaledNeedles(grpcDialOption grpc.DialOption, server pb.ServerAddr
 				SkipCookieCheck:  true, // a journal has no cookies
 				SkipReplicaCheck: true, // the caller sees to every copy
 				Fsync:            fsync,
+				AppendedByNs:     appendedByNs,
 			})
 			if err != nil {
 				return err
