@@ -1795,8 +1795,8 @@ func runVolume(f flags, exits *processExit) int {
 		drainErr = errors.Join(drainErr, iscsiTarget.Close())
 	}
 	// Tear down replication BEFORE durable storage close (LIFO
-	// listener lifecycle). Listener closes its accept loop +
-	// in-flight handler conns; ReplicationVolume closes its outbound
+	// listener lifecycle). Listener closes its accept loop, then each
+	// handler conn after the frame it is on; ReplicationVolume closes its outbound
 	// peer connections. Both borrow LogicalStorage that
 	// durableProv.Close will release; tearing them down first
 	// prevents use-after-free on the storage handle.

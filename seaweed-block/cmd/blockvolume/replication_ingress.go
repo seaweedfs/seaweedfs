@@ -230,8 +230,8 @@ func (r *replicationIngress) stopLocked(withdrawn bool) {
 	if r.listener != nil {
 		if withdrawn {
 			// FenceAsPrimary already drained admitted mutations. The role has
-			// been revoked, so disconnect idle peers instead of waiting for
-			// them to close a connection to an endpoint they no longer own.
+			// been revoked, so disconnect the peers at once: no frame is left
+			// to finish on an endpoint they no longer own.
 			r.listener.StopHard()
 		} else {
 			r.listener.Stop()
