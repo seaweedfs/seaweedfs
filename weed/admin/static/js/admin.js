@@ -551,13 +551,13 @@ function offerToRemoveBucketPermissions(buckets, note) {
                 const response = await fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucket)}/permissions`), { method: 'DELETE' });
                 const result = await response.json();
                 if (!response.ok) {
-                    errors.push(result.error || 'Failed to remove the permissions');
+                    errors.push(`Bucket "${bucket}": ${result.error || 'Failed to remove the permissions'}`);
                 } else {
                     left.push(...(result.users_with_permissions || []));
                 }
             } catch (error) {
                 console.error('Error removing permissions:', error);
-                errors.push('Network error occurred while removing the permissions');
+                errors.push(`Bucket "${bucket}": Network error occurred while removing the permissions`);
             }
         }
         if (errors.length || left.length) {

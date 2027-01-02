@@ -37,24 +37,30 @@ func TestDeleteBucketOffersToRemovePermissions(t *testing.T) {
 		tableBucket bool
 		folders     []string // deleted in the file browser
 		warning     string
+		failing     map[string]string // requests by path, and their error
+		failures    []string
 		requests    []string
 	}{
-		"no user":                {confirm: true, requests: []string{deleted}},
-		"yes":                    {users: []credential.BucketUser{stored, inFile}, confirm: true, requests: []string{deleted, removed}},
-		"no":                     {users: []credential.BucketUser{stored}, requests: []string{deleted}},
-		"table, no user":         {tableBucket: true, requests: []string{deletedTable}},
-		"table, yes":             {users: []credential.BucketUser{stored}, confirm: true, tableBucket: true, requests: []string{deletedTable, removed}},
-		"table, no":              {users: []credential.BucketUser{stored}, tableBucket: true, requests: []string{deletedTable}},
-		"users of a file":        {users: []credential.BucketUser{inFile}, confirm: true, requests: []string{deleted}},
-		"folder, no user":        {folders: []string{"b"}, confirm: true, requests: []string{deletedFolder}},
-		"folder, yes":            {folders: []string{"b"}, users: []credential.BucketUser{stored}, confirm: true, requests: []string{deletedFolder, removed}},
-		"folder, no":             {folders: []string{"b"}, users: []credential.BucketUser{stored}, requests: []string{deletedFolder}},
-		"folders, yes":           {folders: []string{"b", "c"}, users: []credential.BucketUser{stored}, confirm: true, requests: []string{deletedFolders, removed, "DELETE /api/s3/buckets/c/permissions"}},
-		"folders, no":            {folders: []string{"b", "c"}, users: []credential.BucketUser{stored}, requests: []string{deletedFolders}},
+		"no user":         {confirm: true, requests: []string{deleted}},
+		"yes":             {users: []credential.BucketUser{stored, inFile}, confirm: true, requests: []string{deleted, removed}},
+		"no":              {users: []credential.BucketUser{stored}, requests: []string{deleted}},
+		"table, no user":  {tableBucket: true, requests: []string{deletedTable}},
+		"table, yes":      {users: []credential.BucketUser{stored}, confirm: true, tableBucket: true, requests: []string{deletedTable, removed}},
+		"table, no":       {users: []credential.BucketUser{stored}, tableBucket: true, requests: []string{deletedTable}},
+		"users of a file": {users: []credential.BucketUser{inFile}, confirm: true, requests: []string{deleted}},
+		"folder, no user": {folders: []string{"b"}, confirm: true, requests: []string{deletedFolder}},
+		"folder, yes":     {folders: []string{"b"}, users: []credential.BucketUser{stored}, confirm: true, requests: []string{deletedFolder, removed}},
+		"folder, no":      {folders: []string{"b"}, users: []credential.BucketUser{stored}, requests: []string{deletedFolder}},
+		"folders, yes":    {folders: []string{"b", "c"}, users: []credential.BucketUser{stored}, confirm: true, requests: []string{deletedFolders, removed, "DELETE /api/s3/buckets/c/permissions"}},
+		"folders, no":     {folders: []string{"b", "c"}, users: []credential.BucketUser{stored}, requests: []string{deletedFolders}},
+		"folders, one refused": {folders: []string{"b", "c"}, users: []credential.BucketUser{stored}, confirm: true, requests: []string{deletedFolders, removed, "DELETE /api/s3/buckets/c/permissions"},
+			failing: map[string]string{"/api/s3/buckets/c/permissions": "<u>in use</u>"}, failures: []string{`Bucket &quot;c&quot;: &lt;u&gt;in use`}},
+		"folders, one without an answer": {folders: []string{"b", "c"}, users: []credential.BucketUser{stored}, confirm: true, requests: []string{deletedFolders, removed, "DELETE /api/s3/buckets/c/permissions"},
+			failing: map[string]string{"/api/s3/buckets/b/permissions": "lost"}, failures: []string{`Bucket &quot;b&quot;: Network error`}},
 		"folders, users unknown": {folders: []string{"b", "c"}, warning: "Cannot tell", requests: []string{deletedFolders}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			input, err := json.Marshal(map[string]any{"script": string(script), "users": tc.users, "confirm": tc.confirm, "tableBucket": tc.tableBucket, "folders": tc.folders, "warning": tc.warning})
+			input, err := json.Marshal(map[string]any{"script": string(script), "users": tc.users, "confirm": tc.confirm, "tableBucket": tc.tableBucket, "folders": tc.folders, "warning": tc.warning, "failing": tc.failing})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -83,6 +89,11 @@ func TestDeleteBucketOffersToRemovePermissions(t *testing.T) {
 			}
 			if tc.warning != "" && (!strings.Contains(text, `"b", "c"`) || !strings.Contains(text, tc.warning)) {
 				t.Errorf("the buckets and %q are not shown in %q", tc.warning, text)
+			}
+			for _, failure := range tc.failures {
+				if !strings.Contains(text, failure) {
+					t.Errorf("%q is not shown in %q", failure, text)
+				}
 			}
 			if got.Reloads != 1 || strings.Contains(text, "picked-meanwhile") {
 				t.Errorf("%d reloads, %q", got.Reloads, text)
