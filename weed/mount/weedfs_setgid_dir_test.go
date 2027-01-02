@@ -10,11 +10,12 @@ import (
 )
 
 func TestSetgidDirectoryPassesOnItsGroup(t *testing.T) {
-	for _, dirMode := range []uint32{0o777, 0o2777} {
+	for _, tc := range []struct{ dirMode, dirGid uint32 }{{0o777, 100}, {0o2777, 100}, {0o2777, 0}} {
+		dirMode := tc.dirMode
 		wfs, fake := newCreateTestWFS(t)
 		wfs.option.MountMode = 0o777 // the root, owned by 99:100
 		header := callerHeader(1, 123, 456)
-		if code := wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: callerHeader(1, 99, 100), Mode: dirMode}, "shared", &fuse.EntryOut{}); code != fuse.OK {
+		if code := wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: callerHeader(1, 99, tc.dirGid), Mode: dirMode}, "shared", &fuse.EntryOut{}); code != fuse.OK {
 			t.Fatalf("mkdir shared: %v", code)
 		}
 		inode, _ := wfs.inodeToPath.GetInode(util.FullPath("/shared"))
@@ -22,15 +23,15 @@ func TestSetgidDirectoryPassesOnItsGroup(t *testing.T) {
 
 		wantGid, wantDirMode := uint32(456), uint32(0o755)
 		if dirMode&0o2000 != 0 {
-			wantGid, wantDirMode = 100, 0o2755
+			wantGid, wantDirMode = tc.dirGid, 0o2755
 		}
 		check := func(what string, code fuse.Status, out *fuse.EntryOut, mode uint32, stored bool) {
 			t.Helper()
 			if code != fuse.OK || out.Gid != wantGid || out.Mode&0o7777 != mode {
-				t.Errorf("%s in a folder of mode %o: %v, gid %d mode %o, want gid %d mode %o", what, dirMode, code, out.Gid, out.Mode&0o7777, wantGid, mode)
+				t.Errorf("%s in a folder of mode %o group %d: %v, gid %d mode %o, want gid %d mode %o", what, dirMode, tc.dirGid, code, out.Gid, out.Mode&0o7777, wantGid, mode)
 			}
 			if got := fake.snapshot(); stored && got.gid != wantGid {
-				t.Errorf("%s in a folder of mode %o: stored gid %d, want %d", what, dirMode, got.gid, wantGid)
+				t.Errorf("%s in a folder of mode %o group %d: stored gid %d, want %d", what, dirMode, tc.dirGid, got.gid, wantGid)
 			}
 		}
 
@@ -53,6 +54,12 @@ func TestSetgidDirectoryPassesOnItsGroup(t *testing.T) {
 			t.Fatalf("flush: %v", code)
 		}
 		check("the flushed create", code, &created.EntryOut, 0o640, true)
+
+		wfs.fhMap.GetFileHandle(FileHandleId(created.Fh)).dirtyMetadata.Store(true)
+		if code = wfs.Flush(nil, &fuse.FlushIn{InHeader: callerHeader(created.NodeId, 124, 789), Fh: created.Fh}); code != fuse.OK {
+			t.Fatalf("flush by another user: %v", code)
+		}
+		check("the flush by another user", code, &created.EntryOut, 0o640, true)
 	}
 }
 
