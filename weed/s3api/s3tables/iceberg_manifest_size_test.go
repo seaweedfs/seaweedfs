@@ -211,6 +211,10 @@ func TestReadManifestsRefuseRecordFlood(t *testing.T) {
 	if _, err := ReadManifest(mf, avroFile(t, manifestEntrySchema(""), count, make([]byte, count), 1), false, nil, nil); !errors.Is(err, errManifestTooLarge) {
 		t.Errorf("ReadManifest: %v", err)
 	}
+	visit := func(ManifestFileInfo) { t.Fatal("visited a file") }
+	if err := new(ManifestReader).VisitFiles(mf, avroFile(t, manifestEntrySchema(""), count, make([]byte, count), 1), visit); !errors.Is(err, errManifestTooLarge) {
+		t.Errorf("VisitFiles: %v", err)
+	}
 }
 
 // iceberg-go panics on these. Not every reader of a manifest runs where a panic

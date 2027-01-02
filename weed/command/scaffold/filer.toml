@@ -523,8 +523,6 @@ enabled = false
 pdaddrs = "localhost:2379"
 # prefix for filer TiKV keys, useful for sharing a TiKV cluster with multiple seaweedfs clusters
 keyPrefix = ""
-# Enable 1PC
-enable_1pc = false
 # batch delete count, default 10000 in code
 #batchdelete_count = 20000
 

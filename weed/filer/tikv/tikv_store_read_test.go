@@ -122,6 +122,43 @@ func TestTransactionReadsAKeyFromTiKVOnce(t *testing.T) {
 	}
 }
 
+// Entries read ahead cost one request, and the lookups of them in the transaction none.
+func TestTransactionDoesNotReadAgainWhatItReadAhead(t *testing.T) {
+	store, client := newReadCountingStore(t)
+	ctx := context.Background()
+	if err := store.InsertEntry(ctx, testFile("/d/stored", 7)); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	txCtx, err := store.BeginTransaction(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer store.RollbackTransaction(txCtx)
+
+	if sent := client.during(func() {
+		if err := store.PrefetchEntries(txCtx, []util.FullPath{"/d/stored", "/d/missing", "/d"}); err != nil {
+			t.Fatalf("prefetch: %v", err)
+		}
+	}); sent != 1 {
+		t.Errorf("three entries were read with %d requests, want 1", sent)
+	}
+	if sent := client.during(func() {
+		if entry, err := store.FindEntry(txCtx, "/d/stored"); err != nil || entry.FileSize != 7 {
+			t.Errorf("find: %+v, %v", entry, err)
+		}
+		for _, missing := range []util.FullPath{"/d/missing", "/d"} {
+			if _, err := store.FindEntry(txCtx, missing); err != filer_pb.ErrNotFound {
+				t.Errorf("find %s: %v, want not found", missing, err)
+			}
+		}
+	}); sent != 0 {
+		t.Errorf("the lookups sent %d reads to TiKV, want none", sent)
+	}
+	if err := store.PrefetchEntries(ctx, []util.FullPath{"/d/stored", "/d/missing"}); err != nil {
+		t.Errorf("prefetch outside a transaction: %v", err)
+	}
+}
+
 // What the transaction reads is what it read before the change: the store as
 // it was when the transaction began, under its own writes.
 func TestTransactionReadsItsSnapshotUnderItsOwnWrites(t *testing.T) {

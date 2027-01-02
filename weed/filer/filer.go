@@ -656,6 +656,35 @@ func (f *Filer) TransactionCovers(ctx context.Context, paths ...util.FullPath) b
 	return ok && fsw.transactionCovers(paths...)
 }
 
+// prefetchTimeout bounds PrefetchEntries. The lookups after it have the store's own, longer
+// limits, and a caller that holds locks should not wait for a store that is down twice.
+const prefetchTimeout = time.Second
+
+// PrefetchEntries reads the entries at paths for the lookups that the transaction of ctx
+// makes next, with one request instead of one for each. A store that cannot do that is
+// left alone, and after a failure the lookups ask for themselves.
+func (f *Filer) PrefetchEntries(ctx context.Context, paths ...util.FullPath) {
+	fsw, ok := f.Store.(*FilerStoreWrapper)
+	if !ok || ctx.Value(storeTransactionKey{}) == nil {
+		return
+	}
+	prefetching, ok := fsw.defaultStore.(PrefetchingStore)
+	if !ok {
+		return
+	}
+	paths = slices.DeleteFunc(paths, func(p util.FullPath) bool {
+		return p == "/" || fsw.getActualStore(p) != fsw.defaultStore
+	})
+	if len(paths) < 2 {
+		return
+	}
+	prefetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), prefetchTimeout)
+	defer cancel()
+	if err := prefetching.PrefetchEntries(prefetchCtx, paths); err != nil {
+		glog.V(1).InfofCtx(ctx, "read %v ahead: %v", paths, err)
+	}
+}
+
 // HasTransaction reports whether the store began a transaction for ctx, which is
 // from BeginTransaction. A store without transactions keeps what is written under
 // ctx, also when that is rolled back.
