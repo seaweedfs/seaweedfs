@@ -251,3 +251,30 @@ func TestDlmCreateWhereARenameTakesTheLock(t *testing.T) {
 		t.Fatal("the create waits for the rename, which waits for the lock of the create")
 	}
 }
+
+// A write open can find a file at its new path, and lock it there, before the
+// rename that moved it comes to the handle's lock.
+func TestDlmRenameOfAFileLockedAtItsNewPath(t *testing.T) {
+	wfs, filer := newWholeFileLocks(t, "file")
+	inode := wfs.inodeToPath.Lookup("/file", 1, false, false, 90, false)
+	openFh := mustOpen(t, openToWrite(t, wfs, inode))
+	wfs.inodeToPath.AddPath(inode, "/old")
+	moved := make(chan struct{})
+	go func() {
+		defer close(moved)
+		wfs.moveRenamedLocally("/old", "/file", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "file",
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0100644}}}, inode, "", nil, 0)
+	}()
+	select {
+	case <-moved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the rename waits for a lock that the file handle holds")
+	}
+	if !filer.holds("/file") {
+		t.Fatal("the rename gave the lock back with the file still open for writing")
+	}
+	wfs.ReleaseHandle(openFh)
+	if filer.holds("/file") {
+		t.Fatal("the lock was not given back at the last close")
+	}
+}

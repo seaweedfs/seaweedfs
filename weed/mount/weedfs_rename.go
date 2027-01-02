@@ -1583,7 +1583,8 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 			// than leaving the handle unlocked.
 			if wfs.lockClient != nil && oldPath != newPath {
 				fhActiveLock := wfs.fhLockTable.AcquireLock("renameDLM", fh.fh, util.ExclusiveLock)
-				if oldLock := fh.dlmLock.Load(); oldLock != nil {
+				// A write open that found the file at newPath already has locked it there.
+				if oldLock := fh.dlmLock.Load(); oldLock != nil && oldLock.Key() != string(newPath) {
 					var newLock *cluster.LiveLock
 					if newPath == renameNewPath && renameNewPathLock != nil && *renameNewPathLock != nil {
 						// The rename already holds a lock on the target;
