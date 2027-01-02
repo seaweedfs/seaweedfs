@@ -624,6 +624,14 @@ func (t *Topology) IsWarmingUp() bool {
 	return t.InWarmupWindow() && !t.warmupDone.Load()
 }
 
+// WarmedUp reports whether a warm-up since the last leader change is over.
+// Unlike with !IsWarmingUp, a leader that knew no volumes then, which skips the
+// warm-up, counts only after its window: servers that hold some may yet report.
+func (t *Topology) WarmedUp() bool {
+	lastChange := t.GetLastLeaderChangeTime()
+	return !lastChange.IsZero() && (t.warmupDone.Load() || time.Since(lastChange) >= t.WarmupDuration())
+}
+
 // InWarmupWindow reports whether the leader change was less than a warm-up
 // window ago, whether or not the warm-up ended early: until then a volume or a
 // data center the topology does not know may still belong to a server that

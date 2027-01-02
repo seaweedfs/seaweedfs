@@ -367,7 +367,7 @@ func (ms *MasterServer) expectWarmupReports(term uint64) {
 		// Its own topology, still being gathered.
 		glog.V(1).Infof("warm-up runs its window: the view is this master's own")
 		return
-	case view.HeardAt.Sub(view.WholeSince) < ms.Topo.WarmupDuration():
+	case !view.WarmedUp && view.HeardAt.Sub(view.WholeSince) < ms.Topo.WarmupDuration():
 		// The previous leader may still have been warming up itself, with
 		// servers yet to report to it.
 		glog.V(1).Infof("warm-up runs its window: %s was followed for only %v", view.From, view.HeardAt.Sub(view.WholeSince))
