@@ -222,7 +222,12 @@ func TestAnExpiredLinkedNameIsAnnouncedWithItsCount(t *testing.T) {
 			delete(store.entries, "/logs/b")
 			setLinkCount(t, store, id, 2)
 		}
-		return func() {}, func() bool { return true }, nil
+		release := func() {
+			if len(announcedDeletes(t, f)) != 1 {
+				t.Error("the lock is let go before the delete is announced")
+			}
+		}
+		return release, func() bool { return true }, nil
 	})
 
 	if _, err := f.FindEntry(context.Background(), "/logs/a"); !errors.Is(err, filer_pb.ErrNotFound) {

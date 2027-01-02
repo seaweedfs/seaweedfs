@@ -41,24 +41,11 @@ func (f *Filer) deleteExpiredEntry(ctx context.Context, p util.FullPath) error {
 	return err
 }
 
-// deleteIfS3Expired is deleteIfExpired for read, a row under S3 expiration.
+// deleteIfS3Expired is deleteIfExpired for read, a row under S3 expiration. The
+// file of a hard-linked name stays held until the event is out: the counts in the
+// events of its names go down in the order of the deletes.
 func (f *Filer) deleteIfS3Expired(ctx context.Context, read *Entry) (gone bool, err error) {
-	if !listingExpired(read) {
-		return false, nil
-	}
-	if read.Remote != nil || f.IsUnderRemoteMount(read.FullPath) {
-		// The remote object goes first, and nothing brings that back.
-		return f.deleteRemoteIfS3Expired(ctx, read)
-	}
-	deleted, gone, err := f.deleteIfExpired(ctx, read)
-	if deleted != nil {
-		f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, deleted), nil, true, false, nil)
-	}
-	return gone, err
-}
-
-func (f *Filer) deleteRemoteIfS3Expired(ctx context.Context, current *Entry) (gone bool, err error) {
-	ctx, current, release, err := f.Store.(*FilerStoreWrapper).holdLinkOfName(ctx, current.FullPath, current)
+	ctx, current, release, err := f.Store.(*FilerStoreWrapper).holdLinkOfName(ctx, read.FullPath, read)
 	if err != nil {
 		return false, err
 	}
@@ -69,10 +56,18 @@ func (f *Filer) deleteRemoteIfS3Expired(ctx context.Context, current *Entry) (go
 	if !current.IsExpireS3Enabled() || !listingExpired(current) {
 		return false, nil
 	}
-	if err := f.doDeleteEntryMetaAndData(ctx, current, true, false, nil); err != nil {
-		return false, err
+	if current.Remote != nil || f.IsUnderRemoteMount(current.FullPath) {
+		// The remote object goes first, and nothing brings that back.
+		if err := f.doDeleteEntryMetaAndData(ctx, current, true, false, nil); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
-	return true, nil
+	deleted, gone, err := f.deleteIfExpired(ctx, current)
+	if deleted != nil {
+		f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, deleted), nil, true, false, nil)
+	}
+	return gone, err
 }
 
 // deleteIfExpired removes the row of read, a file that has expired, and returns it as it
