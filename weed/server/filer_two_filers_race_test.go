@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"runtime"
 	"sync"
 	"testing"
@@ -874,6 +875,67 @@ func TestUpdateOfAFileThatAnotherFilerRenamesLeavesOneName(t *testing.T) {
 			}
 			if _, err := r.lookup(h.a, "y"); err != nil {
 				t.Errorf("y: %v", err)
+			}
+		})
+	}
+}
+
+// renamedBeforeReadStore has another filer rename x once its update has begun,
+// before the store wrapper reads x again or stores its inode row.
+type renamedBeforeReadStore struct {
+	renamedMeanwhileStore
+}
+
+func (s *renamedBeforeReadStore) renameFirst(ctx context.Context) {
+	if rename := s.rename; rename != nil && filer.IsUpdateOnly(ctx) {
+		s.rename = nil
+		rename()
+	}
+}
+
+func (s *renamedBeforeReadStore) FindEntry(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
+	s.renameFirst(ctx)
+	return s.FilerStore.FindEntry(ctx, p)
+}
+
+func (s *renamedBeforeReadStore) KvPut(ctx context.Context, key, value []byte) error {
+	s.renameFirst(ctx)
+	return s.FilerStore.KvPut(ctx, key, value)
+}
+
+func TestUpdateOfAnIndexedFileThatAnotherFilerRenamesKeepsItsInode(t *testing.T) {
+	for _, isDirectory := range []bool{false, true} {
+		t.Run(fmt.Sprintf("directory=%v", isDirectory), func(t *testing.T) {
+			store := &renamedBeforeReadStore{renamedMeanwhileStore{FilerStore: newMapStore(t)}}
+			h := newRacingFilers(t, store)
+			r := h.newRound(&filerRace{name: "indexed"})
+			ctx := context.Background()
+			attributes := raceFileAttributes()
+			attributes.Inode, attributes.Indexed = 77, true
+			if isDirectory {
+				attributes.FileMode = uint32(os.ModeDir | 0755)
+			}
+			if err := r.create(ctx, h.a, &filer_pb.CreateEntryRequest{Entry: &filer_pb.Entry{Name: "from", IsDirectory: isDirectory, Attributes: attributes}}); err != nil {
+				t.Fatal(err)
+			}
+			entry, err := r.lookup(h.a, "from")
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.rename = func() {
+				if err := r.rename(ctx, h.b, "from", "to"); err != nil {
+					t.Errorf("rename: %v", err)
+				}
+			}
+			entry.Attributes.Uid = 5
+			if err := r.update(ctx, h.a, entry); status.Code(err) != codes.NotFound {
+				t.Errorf("update: %v, want NotFound", err)
+			}
+			if store.rename != nil {
+				t.Fatal("the update did not read the entry")
+			}
+			if found, err := h.a.filer.FindEntryByInode(ctx, 77, util.FullPath(r.dir)); err != nil || found.FullPath != r.path("to") {
+				t.Errorf("inode 77 leads to %v, %v", found, err)
 			}
 		})
 	}
