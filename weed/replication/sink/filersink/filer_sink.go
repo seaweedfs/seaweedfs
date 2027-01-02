@@ -1579,6 +1579,18 @@ func catchUpMetadata(existing, incoming *filer_pb.Entry, now time.Time) (updated
 		updated.Attributes.TtlSec = existing.GetAttributes().GetTtlSec()
 	}
 	updated.Extended = keepStrongerObjectLock(incoming.GetExtended(), existing.GetExtended(), now)
+	// The mark says that the TTL counts from the last change. When only the
+	// destination has this TTL, the data there goes by it: the mark stays, and the
+	// TTL ends when it did.
+	_, isS3Expiry := existing.GetExtended()[s3_constants.SeaweedFSExpiresS3]
+	_, isS3ExpiryOnSource := incoming.GetExtended()[s3_constants.SeaweedFSExpiresS3]
+	if ttlSec := existing.GetAttributes().GetTtlSec(); isS3Expiry && ttlSec > 0 && incoming.Attributes != nil && (!isS3ExpiryOnSource || ttlSec != incoming.Attributes.TtlSec) {
+		if updated.Extended == nil {
+			updated.Extended = make(map[string][]byte)
+		}
+		updated.Extended[s3_constants.SeaweedFSExpiresS3] = []byte("true")
+		updated.Attributes.TtlSec = int32(max(int64(ttlSec)+existing.Attributes.Mtime-incoming.Attributes.Mtime, 1))
+	}
 	// the lock-required mark guards the destination's own writers: a catch-up neither drops nor adds it
 	if mark, found := existing.GetExtended()[filer_pb.ExtLockRequiredKey]; found {
 		if updated.Extended == nil {

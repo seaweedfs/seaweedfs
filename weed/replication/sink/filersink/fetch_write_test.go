@@ -3435,6 +3435,25 @@ func TestNameAndDataExpireTogether(t *testing.T) {
 		require.Contains(t, target.at("/dst/f").Extended, s3_constants.SeaweedFSExpiresS3)
 		require.NotContains(t, tagged.Extended, s3_constants.SeaweedFSExpiresS3)
 	})
+	t.Run("S3 object comes again", func(t *testing.T) {
+		now := time.Now().Unix()
+		file := sourceFile("f", now-100, now-100, "ab")
+		file.Attributes.Crtime, file.Extended = now-3000, map[string][]byte{s3_constants.ExtETagKey: []byte("e")}
+		source := file
+		target, fs := newMoveCluster(t, func(dir, name string) (*filer_pb.Entry, error) { return liveAt(source)(dir, name) })
+		fs.ttlSec = 600
+		require.NoError(t, fs.CreateEntry("/dst/f", file, nil))
+		for _, mtime := range []int64{now - 100, now - 40} {
+			source = proto.Clone(file).(*filer_pb.Entry)
+			source.Attributes.Mtime, source.Attributes.Ctime = mtime, mtime
+			source.Extended["X-Amz-Tagging-a"] = []byte("b")
+			require.NoError(t, fs.CreateEntry("/dst/f", source, nil))
+			got := target.at("/dst/f")
+			require.Contains(t, got.Extended, "X-Amz-Tagging-a")
+			require.Contains(t, got.Extended, s3_constants.SeaweedFSExpiresS3)
+			require.InDelta(t, now+600, got.Attributes.Mtime+int64(got.Attributes.TtlSec), 5)
+		}
+	})
 	t.Run("the ttl is taken away", func(t *testing.T) {
 		file := sourceFile("f", 100, 100, "ab")
 		file.Attributes.Crtime, file.Attributes.TtlSec = time.Now().Unix(), 5000
