@@ -205,7 +205,7 @@ func (s *AdminServer) observedRowCounts(bucketArn string, namespaceParts []strin
 	counts := make(map[string]string)
 	for _, table := range tables {
 		objectID := append(append([]string{bucketName}, namespaceParts...), table.Name)
-		if observed, ok := plugin.Observations().GetFormat(objectID, table.Format); ok {
+		if observed, ok := plugin.Observations().GetFormat(s.filerGroup, objectID, table.Format); ok {
 			if rows := observed.AttributeString("rows"); rows != "" {
 				counts[table.Name] = rows
 			}
@@ -417,7 +417,7 @@ func (s *AdminServer) applyWorkerObservation(details *IcebergTableDetailsData, b
 		return
 	}
 	objectID := append(append([]string{bucketName}, namespaceParts...), tableName)
-	observed, ok := plugin.Observations().GetFormat(objectID, details.Format)
+	observed, ok := plugin.Observations().GetFormat(s.filerGroup, objectID, details.Format)
 	if !ok {
 		return
 	}

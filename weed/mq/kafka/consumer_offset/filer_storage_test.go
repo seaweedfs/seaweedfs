@@ -64,7 +64,9 @@ func (f *offsetFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.Look
 	return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: req.Name, Content: []byte(content)}}, nil
 }
 
-func TestFilerStorageFetchAllOffsets(t *testing.T) {
+// newOffsetFilerStorage stores offsets on a fake filer, and on others
+func newOffsetFilerStorage(t *testing.T, others ...pb.ServerAddress) (*offsetFiler, *FilerStorage) {
+	t.Helper()
 	filer := &offsetFiler{files: map[string]string{}}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -73,7 +75,44 @@ func TestFilerStorageFetchAllOffsets(t *testing.T) {
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
 	address := pb.NewServerAddress("127.0.0.1", 1, listener.Addr().(*net.TCPAddr).Port)
-	storage := NewFilerStorage(filer_client.NewFilerClientAccessor([]pb.ServerAddress{address}, grpc.WithTransportCredentials(insecure.NewCredentials())))
+	return filer, NewFilerStorage(filer_client.NewFilerClientAccessor(append(others, address), grpc.WithTransportCredentials(insecure.NewCredentials())))
+}
+
+// A consumer that is told of no offset starts from auto.offset.reset
+func TestFilerStorageFetchOffset(t *testing.T) {
+	filer, storage := newOffsetFilerStorage(t)
+	filer.files[storage.getOffsetPath("g", "a", 0)] = `{"value":5,"metadata":"m"}`
+
+	offset, metadata, err := storage.FetchOffset("g", "a", 0)
+	require.NoError(t, err)
+	assert.Equal(t, int64(5), offset)
+	assert.Equal(t, "m", metadata)
+
+	offset, _, err = storage.FetchOffset("g", "a", 1)
+	require.NoError(t, err)
+	assert.Equal(t, int64(-1), offset)
+
+	// the client would ask for a damaged offset for ever
+	filer.files[storage.getOffsetPath("g", "a", 2)] = "{"
+	offset, _, err = storage.FetchOffset("g", "a", 2)
+	require.NoError(t, err)
+	assert.Equal(t, int64(-1), offset)
+
+	filer.broken = storage.getOffsetPath("g", "a", 0)
+	_, _, err = storage.FetchOffset("g", "a", 0)
+	assert.Error(t, err, "the offset could not be read")
+
+	// a second filer that is down does not hide that nothing was committed
+	_, storage = newOffsetFilerStorage(t, "127.0.0.1:1.1")
+	for range 5 {
+		offset, _, err = storage.FetchOffset("g", "a", 1)
+		require.NoError(t, err)
+		assert.Equal(t, int64(-1), offset)
+	}
+}
+
+func TestFilerStorageFetchAllOffsets(t *testing.T) {
+	filer, storage := newOffsetFilerStorage(t)
 
 	// more topics and partitions than the filer lists unless it is asked for more
 	want := map[TopicPartition]OffsetMetadata{}

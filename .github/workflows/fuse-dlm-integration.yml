@@ -6,6 +6,7 @@ on:
       - 'weed/command/mount*.go'
       - 'weed/mount/**'
       - 'weed/cluster/**'
+      - '!weed/**/*_test.go'
       - 'test/fuse_dlm/**'
       - '.github/workflows/fuse-dlm-integration.yml'
       - '.github/actions/fix-fusermount-setuid/**'
@@ -15,6 +16,7 @@ on:
       - 'weed/command/mount*.go'
       - 'weed/mount/**'
       - 'weed/cluster/**'
+      - '!weed/**/*_test.go'
       - 'test/fuse_dlm/**'
       - '.github/actions/fix-fusermount-setuid/**'
 

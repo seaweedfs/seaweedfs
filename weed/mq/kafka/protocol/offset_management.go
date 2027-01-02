@@ -284,6 +284,11 @@ func (h *Handler) handleOffsetFetch(correlationID uint32, apiVersion uint16, req
 					metadata = meta
 					glog.V(3).Infof("[OFFSET_FETCH] Found in storage: group=%s topic=%s partition=%d offset=%d",
 						request.GroupID, topic.Name, partition, off)
+				} else if err != nil && h.consumerOffsetStorage != nil {
+					glog.Warningf("[OFFSET_FETCH] %v", err)
+					// "no offset" would make the client start from auto.offset.reset; it asks again
+					errorCode = ErrorCodeOffsetLoadInProgress
+					response.ErrorCode = errorCode
 				} else {
 					glog.V(3).Infof("[OFFSET_FETCH] No offset found: group=%s topic=%s partition=%d (will start from auto.offset.reset)",
 						request.GroupID, topic.Name, partition)

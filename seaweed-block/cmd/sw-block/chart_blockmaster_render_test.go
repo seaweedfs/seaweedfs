@@ -159,6 +159,9 @@ func renderChartText(t *testing.T, name string, edit func(values map[string]any)
 			return v, nil
 		},
 		"add": func(a, b any) int { return toInt(a) + toInt(b) },
+		"kindIs": func(kind string, v any) bool {
+			return (kind == "invalid" && v == nil) || v != nil && reflect.TypeOf(v).Kind().String() == kind
+		},
 		"hasKey": func(m map[string]any, k string) bool {
 			_, ok := m[k]
 			return ok
@@ -180,10 +183,15 @@ func renderChartText(t *testing.T, name string, edit func(values map[string]any)
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
+	minor := any("31")
+	if v, ok := values["test kubeMinor"]; ok {
+		minor = v
+	}
 	data := map[string]any{
-		"Values":  values,
-		"Release": map[string]any{"Name": "sw-block", "Namespace": "sw", "Service": "Helm", "IsInstall": running == nil, "IsUpgrade": running != nil},
-		"Chart":   map[string]any{"Name": meta["name"], "Version": meta["version"], "AppVersion": meta["appVersion"]},
+		"Values":       values,
+		"Release":      map[string]any{"Name": "sw-block", "Namespace": "sw", "Service": "Helm", "IsInstall": running == nil, "IsUpgrade": running != nil},
+		"Chart":        map[string]any{"Name": meta["name"], "Version": meta["version"], "AppVersion": meta["appVersion"]},
+		"Capabilities": map[string]any{"KubeVersion": map[string]any{"Minor": fmt.Sprint(minor)}},
 	}
 	if err := tp.ExecuteTemplate(&out, name, data); err != nil {
 		var f *templateFail

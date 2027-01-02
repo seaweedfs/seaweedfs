@@ -1873,9 +1873,9 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	// in between.
 	var sessionRole *RoleDefinition
 	if request.SessionToken != "" {
-		if m.stsService.IsIssuer(request.SessionToken) || !isOIDCToken(request.SessionToken) {
+		if issued, oidc := m.tokenOrigin(ctx, request.SessionToken); issued || !oidc {
 			var err error
-			sessionInfo, err = m.stsService.ValidateSessionToken(ctx, request.SessionToken)
+			sessionInfo, err = m.validateSessionToken(ctx, request.SessionToken)
 			if err != nil {
 				return false, fmt.Errorf("invalid session: %w", err)
 			}
@@ -2175,9 +2175,13 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 	// revoked session.
 	var sessionInfo *sts.SessionInfo
 	var role *RoleDefinition
-	if sessionToken != "" && m.stsService != nil && !isOIDCToken(sessionToken) {
+	oidc := false
+	if sessionToken != "" && m.stsService != nil {
+		_, oidc = m.tokenOrigin(ctx, sessionToken)
+	}
+	if sessionToken != "" && m.stsService != nil && !oidc {
 		var err error
-		sessionInfo, err = m.stsService.ValidateSessionToken(ctx, sessionToken)
+		sessionInfo, err = m.validateSessionToken(ctx, sessionToken)
 		if err != nil {
 			return false, fmt.Errorf("session validation failed: %w", err)
 		}

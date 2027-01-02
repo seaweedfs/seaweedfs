@@ -5,6 +5,18 @@ on:
     branches: [ master ]
     paths:
       - 'weed/**'
+      # not used by this suite
+      - '!weed/mount/**'
+      - '!weed/s3api/**'
+      - '!weed/credential/**'
+      - '!weed/iam/**'
+      - '!weed/iamapi/**'
+      - '!weed/kms/**'
+      - '!weed/mq/**'
+      - '!weed/query/**'
+      - '!weed/replication/**'
+      - '!weed/sftpd/**'
+      - '!weed/**/*_test.go'
       - 'test/vacuum/**'
       - 'go.mod'
       - 'go.sum'
@@ -18,6 +30,18 @@ on:
     branches: [ master ]
     paths:
       - 'weed/**'
+      # not used by this suite
+      - '!weed/mount/**'
+      - '!weed/s3api/**'
+      - '!weed/credential/**'
+      - '!weed/iam/**'
+      - '!weed/iamapi/**'
+      - '!weed/kms/**'
+      - '!weed/mq/**'
+      - '!weed/query/**'
+      - '!weed/replication/**'
+      - '!weed/sftpd/**'
+      - '!weed/**/*_test.go'
       - 'test/vacuum/**'
       - 'go.mod'
       - 'go.sum'

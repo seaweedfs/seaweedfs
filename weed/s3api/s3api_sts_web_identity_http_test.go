@@ -33,6 +33,7 @@ import (
 // does - and that is the path carrying parameter parsing, the IAMManager
 // dispatch, and the XML response shape.
 func TestAssumeRoleWithWebIdentityOverHTTP(t *testing.T) {
+	inOtherZone(t)
 	ctx := context.Background()
 
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -148,6 +149,7 @@ func TestAssumeRoleWithWebIdentityOverHTTP(t *testing.T) {
 			assert.True(t, strings.HasPrefix(resp.Result.Credentials.AccessKeyId, "ASIA"),
 				"temporary credentials must use the ASIA prefix")
 			require.NotEmpty(t, resp.Result.Credentials.SessionToken)
+			requireUTC(t, resp.Result.Credentials.Expiration)
 			assert.Nil(t, resp.Result.PackedPolicySize, "no inline session policy was sent")
 
 			// The minted session must resolve to the assumed-role principal.

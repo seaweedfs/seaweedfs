@@ -29,6 +29,7 @@ type ClusterNode struct {
 	Version    string
 	Lance      atomic.Pointer[LanceEndpoint] // set after the node is listed, so read atomically
 	S3Endpoint atomic.Pointer[string]
+	S3Port     atomic.Pointer[S3Port]
 	counter    int
 	CreatedTs  time.Time
 	DataCenter DataCenter
@@ -36,6 +37,12 @@ type ClusterNode struct {
 }
 
 type LanceEndpoint struct {
+	Port uint32
+	TLS  bool
+}
+
+// S3Port is where a gateway itself serves the S3 API.
+type S3Port struct {
 	Port uint32
 	TLS  bool
 }
@@ -256,6 +263,25 @@ func (cluster *Cluster) SetS3Endpoint(ns string, address pb.ServerAddress, endpo
 			node.S3Endpoint.Store(&endpoint)
 		}
 	}
+}
+
+// SetS3Port records the port a registered S3 gateway itself serves the S3 API on.
+func (cluster *Cluster) SetS3Port(ns string, address pb.ServerAddress, port uint32, tls bool) {
+	g := cluster.s3Groups
+	g.RLock()
+	defer g.RUnlock()
+	if m := g.getGroupMembers(FilerGroupName(ns), false); m != nil {
+		if node, found := m.members[address]; found {
+			node.S3Port.Store(&S3Port{Port: port, TLS: tls})
+		}
+	}
+}
+
+func (node *ClusterNode) GetS3Port() S3Port {
+	if port := node.S3Port.Load(); port != nil {
+		return *port
+	}
+	return S3Port{}
 }
 
 func (node *ClusterNode) GetLance() LanceEndpoint {

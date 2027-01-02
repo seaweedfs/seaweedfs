@@ -6,6 +6,21 @@ on:
     paths:
       - 'other/java/**'
       - 'weed/**'
+      # not used by this suite
+      - '!weed/mount/**'
+      - '!weed/credential/**'
+      - '!weed/iam/**'
+      - '!weed/iamapi/**'
+      - '!weed/kms/**'
+      - '!weed/mq/**'
+      - '!weed/query/**'
+      - '!weed/replication/**'
+      - '!weed/sftpd/**'
+      - '!weed/admin/**'
+      - '!weed/plugin/**'
+      - '!weed/shell/**'
+      - '!weed/worker/**'
+      - '!weed/**/*_test.go'
       - '.github/maven-settings.xml'
       - '.github/workflows/java_integration_tests.yml'
   # Full set only: on a pull request this runs when it has the label full-ci,
@@ -18,6 +33,21 @@ on:
     paths:
       - 'other/java/**'
       - 'weed/**'
+      # not used by this suite
+      - '!weed/mount/**'
+      - '!weed/credential/**'
+      - '!weed/iam/**'
+      - '!weed/iamapi/**'
+      - '!weed/kms/**'
+      - '!weed/mq/**'
+      - '!weed/query/**'
+      - '!weed/replication/**'
+      - '!weed/sftpd/**'
+      - '!weed/admin/**'
+      - '!weed/plugin/**'
+      - '!weed/shell/**'
+      - '!weed/worker/**'
+      - '!weed/**/*_test.go'
       - '.github/maven-settings.xml'
       - '.github/workflows/java_integration_tests.yml'
 
