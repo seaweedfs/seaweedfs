@@ -44,7 +44,9 @@ func TestVolumeEcShardsCopyKeepsTheDeletesInTheIndex(t *testing.T) {
 		location.IdxDirectory = location.Directory
 	}
 	rewritten := index(3)
-	copy(rewritten[3*types.NeedleMapEntrySize:], needle_map.ToBytes(4, types.ToOffset(4096), types.TombstoneFileSize))
+	for _, id := range []types.NeedleId{2, 4} {
+		copy(rewritten[(id-1)*types.NeedleMapEntrySize:], needle_map.ToBytes(id, types.ToOffset(4096), types.TombstoneFileSize))
+	}
 	for i, content := range [][]byte{index(2), rewritten} {
 		seedEcShardOnDisk(t, store, vid, collection, dirs[i], i, 0, 10, 4, 0)
 		writeFile(t, erasure_coding.EcShardFileName(collection, dirs[i], vid)+".ecx", content)

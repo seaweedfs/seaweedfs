@@ -828,7 +828,11 @@ func (vs *VolumeServer) stageEcCopyFile(client volume_server_pb.VolumeServerClie
 // this server have as deleted. A rebuild moves the deletes of a journal into the
 // index beside it, so the source may not have them.
 func (vs *VolumeServer) keepEcxDeletes(vid needle.VolumeId, staged string) error {
-	deleted := make(map[types.NeedleId]types.Offset)
+	type deletedNeedle struct {
+		key    types.NeedleId
+		offset types.Offset
+	}
+	deleted := make(map[deletedNeedle]struct{})
 	visited := make(map[string]struct{})
 	for _, location := range vs.store.Locations {
 		ev, mounted := location.FindEcVolume(vid)
@@ -846,7 +850,7 @@ func (vs *VolumeServer) keepEcxDeletes(vid needle.VolumeId, staged string) error
 		}
 		err = idx.WalkIndexFile(ecxFile, 0, func(key types.NeedleId, offset types.Offset, size types.Size) error {
 			if size.IsDeleted() {
-				deleted[key] = offset
+				deleted[deletedNeedle{key, offset}] = struct{}{}
 			}
 			return nil
 		})
@@ -869,7 +873,7 @@ func (vs *VolumeServer) keepEcxDeletes(vid needle.VolumeId, staged string) error
 		position := entry
 		entry += types.NeedleMapEntrySize
 		// At another offset it is not the needle that was deleted.
-		if deletedOffset, found := deleted[key]; !found || deletedOffset != offset || size.IsDeleted() {
+		if _, found := deleted[deletedNeedle{key, offset}]; !found || size.IsDeleted() {
 			return nil
 		}
 		return erasure_coding.MarkNeedleDeleted(stagedFile, position)

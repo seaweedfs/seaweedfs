@@ -8423,11 +8423,11 @@ async fn keep_ecx_deletes(
     tokio::task::spawn_blocking(move || {
         use crate::storage::idx::walk_index_file;
         use std::io::{Seek, SeekFrom, Write};
-        let mut deleted = std::collections::HashMap::new();
+        let mut deleted = std::collections::HashSet::new();
         for path in indexes {
             walk_index_file(&mut std::fs::File::open(path)?, 0, |key, offset, size| {
                 if size.is_deleted() {
-                    deleted.insert(key, offset);
+                    deleted.insert((key, offset));
                 }
                 Ok(())
             })?;
@@ -8444,7 +8444,7 @@ async fn keep_ecx_deletes(
         let mut positions = Vec::new();
         walk_index_file(&mut file, 0, |key, offset, size| {
             // At another offset it is not the needle that was deleted.
-            if !size.is_deleted() && deleted.get(&key) == Some(&offset) {
+            if !size.is_deleted() && deleted.contains(&(key, offset)) {
                 positions.push(entry * NEEDLE_MAP_ENTRY_SIZE as u64);
             }
             entry += 1;
@@ -13321,8 +13321,10 @@ mod tests {
         let (port, _shutdown) = serve_source(source_service).await;
 
         std::fs::write(format!("{}/1.ecx", dirs[0]), index(&[2])).unwrap();
-        let mut rewritten = index(&[3, 4]);
-        rewritten[3 * NEEDLE_MAP_ENTRY_SIZE + NEEDLE_ID_SIZE] ^= 1;
+        let mut rewritten = index(&[2, 3, 4]);
+        for id in [2, 4] {
+            rewritten[(id - 1) * NEEDLE_MAP_ENTRY_SIZE + NEEDLE_ID_SIZE] ^= 1;
+        }
         std::fs::write(format!("{}/1.ecx", dirs[1]), rewritten).unwrap();
         for (dir, shard) in [(&dirs[0], 0), (&dirs[1], 7)] {
             dest.volume_ec_shards_copy(Request::new(volume_server_pb::VolumeEcShardsCopyRequest {
