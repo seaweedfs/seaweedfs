@@ -285,9 +285,9 @@ true
 {{- end -}}
 {{- end -}}
 
-{{/* "true" when the worker runs its Lance container: an S3 gateway of this release serves a Lance namespace, or the worker serves an external admin, which names its cluster's */}}
+{{/* "true" when the worker runs its Lance container: an S3 gateway of this release serves a Lance namespace, or the gateways are in other releases: those of an external admin, or of filer groups when this release has no filers */}}
 {{- define "seaweedfs.worker.lanceEnabled" -}}
-{{- if or (include "seaweedfs.worker.lanceNamespaceUrl" .) .Values.filer.s3.enabled .Values.worker.adminServer -}}
+{{- if or (include "seaweedfs.worker.lanceNamespaceUrl" .) .Values.filer.s3.enabled .Values.worker.adminServer (not .Values.filer.enabled) -}}
 true
 {{- end -}}
 {{- end -}}

@@ -102,3 +102,16 @@ func TestCreateBucketsInFilerGroup(t *testing.T) {
 		})
 	}
 }
+
+// The gateways with the Lance tables are in the releases of the groups.
+func TestLanceWorkerOfAClusterWithoutItsOwnFilers(t *testing.T) {
+	for _, c := range []struct {
+		filer string
+		want  bool
+	}{{"true", false}, {"false", true}} {
+		output, _ := render(t, "admin.enabled=true", "admin.secret.adminPassword=x", "worker.enabled=true", "filer.enabled="+c.filer)
+		if got := strings.Contains(output, "- name: worker-lance\n"); got != c.want {
+			t.Errorf("filer.enabled=%s: Lance worker %v", c.filer, got)
+		}
+	}
+}
