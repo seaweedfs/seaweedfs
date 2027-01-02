@@ -148,10 +148,10 @@ func (c *commandVolumeFsck) Help() string {
 	the filer group that the shell was started with are checked.
 
 	Step 2 reads the filer from one consistent snapshot when its store supports
-	that (the SQL stores, etcd and TiKV do), so a file renamed while the filer is
-	being read is still counted and its chunks are not mistaken for orphans. Other
-	stores are walked directory by directory; there, avoid running with
-	-reallyDeleteFromVolume while files are being renamed or moved.
+	that (the SQL stores, etcd, TiKV, leveldb and leveldb2 do), so a file renamed
+	while the filer is being read is still counted and its chunks are not mistaken
+	for orphans. Other stores are walked directory by directory; there, avoid
+	running with -reallyDeleteFromVolume while files are being renamed or moved.
 
 	With -findMissingChunksInFiler, -volumeId may name a volume the master no
 	longer lists, to find the filer entries that still reference it. A volume is
@@ -502,7 +502,7 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 // collectFileIdsFrom adds the chunks that the files of one filer under a path
 // refer to to the writers of their volumes.
 func (c *commandVolumeFsck) collectFileIdsFrom(env *CommandEnv, path string, writers map[uint32]*bufio.Writer, checked func(vid uint32) bool, purgeAbsent bool, queuePurge func(purgeItem), collectModifyFromAtNs int64, cutoffFromAtNs int64) error {
-	return doTraverseAndSaving(env, c.writer, path, false, false,
+	return doTraverseAndSaving(env, c.writer, path, false, false, filer_pb.TraverseModeSnapshot,
 		func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) (err error) {
 			if *c.verbose && entry.Entry.IsDirectory {
 				fmt.Fprintf(c.writer, "checking directory %s\n", util.NewFullPath(entry.Dir, entry.Entry.Name))

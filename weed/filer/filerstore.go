@@ -124,6 +124,12 @@ type EntryScanner interface {
 	ScanEntries(ctx context.Context, dirPath util.FullPath, fn func(ctx context.Context, entry *Entry) error) error
 }
 
+// InOrderScanner is an EntryScanner that hands over each directory before what is
+// in it, so that the entries can be created again in the order they come in.
+type InOrderScanner interface {
+	ScansInOrder() bool
+}
+
 // ErrUnsupportedRecursiveListing is returned by RecursiveLister, before any
 // entry is listed, when the store cannot list below dirPath in path order.
 var ErrUnsupportedRecursiveListing = errors.New("recursive listing not supported by this filer store")

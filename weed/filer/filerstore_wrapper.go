@@ -20,6 +20,7 @@ var (
 	_ = VirtualFilerStore(&FilerStoreWrapper{})
 	_ = Debuggable(&FilerStoreWrapper{})
 	_ = EntryScanner(&FilerStoreWrapper{})
+	_ = InOrderScanner(&FilerStoreWrapper{})
 	_ = RecursiveLister(&FilerStoreWrapper{})
 )
 
@@ -518,6 +519,12 @@ func (fsw *FilerStoreWrapper) ScanEntries(ctx context.Context, dirPath util.Full
 		defer oneAtATime.Unlock()
 		return fn(scanCtx, entry)
 	})
+}
+
+// ScansInOrder says what the default store does.
+func (fsw *FilerStoreWrapper) ScansInOrder() bool {
+	scanner, ok := fsw.defaultStore.(InOrderScanner)
+	return ok && scanner.ScansInOrder()
 }
 
 // ListRecursivePrefixedEntries delegates to the default store, and is declined

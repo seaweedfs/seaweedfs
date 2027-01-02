@@ -36,6 +36,10 @@ func (store *EtcdStore) ScanEntries(ctx context.Context, dirPath weed_util.FullP
 	return scanEntries(ctx, store.client, store.etcdKeyPrefix, dirPath, fn)
 }
 
+// ScansInOrder implements filer.InOrderScanner: a key is the directory, a zero byte and
+// the name, and the keys are read in their order.
+func (store *EtcdStore) ScansInOrder() bool { return true }
+
 func scanEntries(ctx context.Context, kv clientv3.KV, keyPrefix string, dirPath weed_util.FullPath, fn func(ctx context.Context, entry *filer.Entry) error) error {
 	resp, err := kv.Get(ctx, keyPrefix+string(genKey(dirPath.DirAndName())))
 	if err != nil {

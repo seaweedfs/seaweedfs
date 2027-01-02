@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -20,6 +21,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -220,6 +222,59 @@ func TestFsMetaSaveImplicitPrefixWithChildrenSucceeds(t *testing.T) {
 	assert.Equal(t, "sample.txt", saved[0].Entry.Name)
 	assert.False(t, saved[0].Entry.IsDirectory)
 	assertOnlyExpectedFiles(t, tmpDir, "implicit.meta.gz")
+}
+
+// snapshotFilerServer can read its store in one snapshot.
+type snapshotFilerServer struct {
+	*fsMetaSaveTestFilerServer
+	snapshot []*filer_pb.TraverseBfsMetadataResponse
+	requests []*filer_pb.TraverseBfsMetadataRequest
+	modes    []string
+}
+
+func (s *snapshotFilerServer) TraverseBfsMetadata(req *filer_pb.TraverseBfsMetadataRequest, stream filer_pb.SeaweedFiler_TraverseBfsMetadataServer) error {
+	s.requests = append(s.requests, req)
+	md, _ := metadata.FromIncomingContext(stream.Context())
+	s.modes = append(s.modes, md.Get(filer_pb.TraverseModeHeaderKey)...)
+	if err := stream.SendHeader(metadata.Pairs(filer_pb.TraverseModeHeaderKey, filer_pb.TraverseModeSnapshot)); err != nil {
+		return err
+	}
+	for _, resp := range s.snapshot {
+		if err := stream.Send(resp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A walk would miss a file that is renamed meanwhile, or save it under both names.
+func TestFsMetaSaveSavesOneSnapshot(t *testing.T) {
+	directory := &filer_pb.Entry{Name: "dir", IsDirectory: true}
+	server := &snapshotFilerServer{
+		fsMetaSaveTestFilerServer: &fsMetaSaveTestFilerServer{
+			entries: map[string]*filer_pb.Entry{"/": {IsDirectory: true}},
+			listErr: map[string]error{"/": errors.New("nothing is listed")},
+		},
+		snapshot: []*filer_pb.TraverseBfsMetadataResponse{
+			{Directory: "/", Entry: &filer_pb.Entry{IsDirectory: true}},
+			{Directory: "/", Entry: directory},
+			{Directory: "/dir", Entry: &filer_pb.Entry{Name: "file"}},
+		},
+	}
+	commandEnv, cleanup := newFsMetaSaveTestCommandEnv(t, server)
+	defer cleanup()
+	saved := filepath.Join(t.TempDir(), "saved.meta.gz")
+	require.NoError(t, (&commandFsMetaSave{}).Do([]string{"-o", saved, "/"}, commandEnv, io.Discard))
+
+	var paths []string
+	for _, entry := range readSavedMetaGzip(t, saved) {
+		paths = append(paths, string(util.JoinPath(entry.Dir, entry.Entry.Name)))
+	}
+	assert.Equal(t, []string{"/", "/dir", "/dir/file"}, paths)
+	// fs.meta.load makes the entries in the order they are in, and the log is not saved
+	assert.Equal(t, []string{filer_pb.TraverseModeSnapshotAsListed}, server.modes)
+	require.Len(t, server.requests, 1)
+	assert.Equal(t, []string{filer.SystemLogDir}, server.requests[0].ExcludedPrefixes)
 }
 
 func TestFsMetaSaveEmptyRootSucceeds(t *testing.T) {

@@ -201,7 +201,7 @@ func TestScanEntriesRenewsItsClaim(t *testing.T) {
 func TestScanEntriesReadsSeveralDirectoriesAtOnce(t *testing.T) {
 	store, _ := newScanCountingStore(t, "")
 	insertDirs(t, store, "/d")
-	for i := range 3 * scanDirsAtOnce {
+	for i := range 3 * filer.ScanDirsAtOnce {
 		dir := fmt.Sprintf("/d/%02d", i)
 		insertDirs(t, store, util.FullPath(dir))
 		insertFiles(t, store, dir+"/f")
@@ -215,7 +215,7 @@ func TestScanEntriesReadsSeveralDirectoriesAtOnce(t *testing.T) {
 		}
 		mu.Lock()
 		if running++; running > most {
-			if most = running; most == scanDirsAtOnce {
+			if most = running; most == filer.ScanDirsAtOnce {
 				close(allRunning)
 			}
 		}
@@ -229,10 +229,10 @@ func TestScanEntriesReadsSeveralDirectoriesAtOnce(t *testing.T) {
 		running--
 		mu.Unlock()
 	})
-	if most != scanDirsAtOnce {
-		t.Errorf("read %d directories at the same time, want %d", most, scanDirsAtOnce)
+	if most != filer.ScanDirsAtOnce {
+		t.Errorf("read %d directories at the same time, want %d", most, filer.ScanDirsAtOnce)
 	}
-	if want := 1 + 2*3*scanDirsAtOnce; len(seen) != want {
+	if want := 1 + 2*3*filer.ScanDirsAtOnce; len(seen) != want {
 		t.Errorf("the scan gave %d entries, want %d", len(seen), want)
 	}
 }
