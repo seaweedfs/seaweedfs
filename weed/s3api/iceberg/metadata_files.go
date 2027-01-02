@@ -54,7 +54,7 @@ func (s *Server) saveMetadataFile(ctx context.Context, bucketName, tablePath, me
 // tableFileEncrypter is a gateway that encrypts a file by the default encryption
 // of its bucket. record notes on the entry how, and is nil without encryption.
 type tableFileEncrypter interface {
-	EncryptTableFile(bucket, object string, content []byte) (stored []byte, record func(*filer_pb.Entry) error, err error)
+	EncryptTableFile(ctx context.Context, bucket, object string, content []byte) (stored []byte, record func(*filer_pb.Entry) error, err error)
 }
 
 // saveMetadataBlob saves a file into the table's metadata directory, with
@@ -74,7 +74,7 @@ func (s *Server) saveMetadataBlob(ctx context.Context, bucketName, tablePath, me
 	var recordEncryption func(*filer_pb.Entry) error
 	if gateway, ok := s.filerClient.(tableFileEncrypter); ok {
 		var err error
-		content, recordEncryption, err = gateway.EncryptTableFile(bucketName, path.Join(tablePath, "metadata", metadataFileName), content)
+		content, recordEncryption, err = gateway.EncryptTableFile(ctx, bucketName, path.Join(tablePath, "metadata", metadataFileName), content)
 		if err != nil {
 			return fmt.Errorf("failed to encrypt metadata file: %w", err)
 		}
@@ -455,7 +455,7 @@ func (s *Server) readMetadataDirFile(ctx context.Context, bucketName, tablePath,
 		if uint64(len(entry.Content)) > limit {
 			return nil, fmt.Errorf("%s/%s is %d bytes, larger than the %d byte limit", metadataDir, fileName, len(entry.Content), limit)
 		}
-		return repl_util.DecryptContent(s.filerClient, append([]byte(nil), entry.Content...), entry)
+		return repl_util.DecryptContent(ctx, s.filerClient, append([]byte(nil), entry.Content...), entry)
 	}
 	if len(entry.GetChunks()) == 0 {
 		return nil, nil
@@ -478,7 +478,7 @@ func (s *Server) readMetadataDirFile(ctx context.Context, bucketName, tablePath,
 	if err != nil {
 		return nil, fmt.Errorf("read %s/%s: %w", metadataDir, fileName, err)
 	}
-	return repl_util.DecryptContent(s.filerClient, buf.Bytes(), entry)
+	return repl_util.DecryptContent(ctx, s.filerClient, buf.Bytes(), entry)
 }
 
 // remoteOnlyEntry is a file of a remote-mounted bucket that holds no bytes

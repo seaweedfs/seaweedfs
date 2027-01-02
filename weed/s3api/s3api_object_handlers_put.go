@@ -921,7 +921,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 
 		// Apply bucket default encryption and get the result
 		_, requestObject := s3_constants.GetBucketAndObject(r)
-		encryptionResult, applyErr := s3a.applyBucketDefaultEncryption(bucket, requestObject, dataReader)
+		encryptionResult, applyErr := s3a.applyBucketDefaultEncryption(context.Background(), bucket, requestObject, dataReader)
 		if applyErr != nil {
 			glog.Errorf("Failed to apply bucket default encryption: %v", applyErr)
 			return "", MapKMSErrorToS3Error(applyErr), SSEResponseMetadata{}
@@ -3020,7 +3020,7 @@ func (s3a *S3ApiServer) extractObjectLockMetadataFromRequest(r *http.Request, en
 // This implements AWS S3 behavior where bucket default encryption automatically applies to new objects
 // when no explicit encryption headers are provided in the upload request.
 // Returns the modified dataReader and encryption keys instead of using pointer parameters for better code clarity.
-func (s3a *S3ApiServer) applyBucketDefaultEncryption(bucket, object string, dataReader io.Reader) (*BucketDefaultEncryptionResult, error) {
+func (s3a *S3ApiServer) applyBucketDefaultEncryption(ctx context.Context, bucket, object string, dataReader io.Reader) (*BucketDefaultEncryptionResult, error) {
 	// Check if bucket has default encryption configured
 	encryptionConfig, err := s3a.GetBucketEncryptionConfig(bucket)
 	if err != nil {
@@ -3051,7 +3051,7 @@ func (s3a *S3ApiServer) applyBucketDefaultEncryption(bucket, object string, data
 
 	case EncryptionTypeKMS:
 		// Apply SSE-KMS encryption
-		return s3a.applySSEKMSDefaultEncryption(bucket, object, dataReader, encryptionConfig)
+		return s3a.applySSEKMSDefaultEncryption(ctx, bucket, object, dataReader, encryptionConfig)
 
 	default:
 		return nil, fmt.Errorf("unsupported default encryption algorithm: %s", encryptionConfig.SseAlgorithm)
@@ -3087,7 +3087,7 @@ func (s3a *S3ApiServer) applySSES3DefaultEncryption(dataReader io.Reader) (*Buck
 }
 
 // applySSEKMSDefaultEncryption applies SSE-KMS encryption as bucket default
-func (s3a *S3ApiServer) applySSEKMSDefaultEncryption(bucket, object string, dataReader io.Reader, encryptionConfig *s3_pb.EncryptionConfiguration) (*BucketDefaultEncryptionResult, error) {
+func (s3a *S3ApiServer) applySSEKMSDefaultEncryption(ctx context.Context, bucket, object string, dataReader io.Reader, encryptionConfig *s3_pb.EncryptionConfiguration) (*BucketDefaultEncryptionResult, error) {
 	keyID := sseKMSKeyIDOrDefault(encryptionConfig.KmsKeyId)
 
 	// Check if bucket key is enabled in configuration
@@ -3097,7 +3097,7 @@ func (s3a *S3ApiServer) applySSEKMSDefaultEncryption(bucket, object string, data
 	encryptionContext := BuildEncryptionContext(bucket, object, bucketKeyEnabled)
 
 	// Create SSE-KMS encrypted reader
-	encryptedReader, sseKey, encErr := CreateSSEKMSEncryptedReaderWithBucketKey(dataReader, keyID, encryptionContext, bucketKeyEnabled)
+	encryptedReader, sseKey, encErr := CreateSSEKMSEncryptedReaderWithBucketKey(ctx, dataReader, keyID, encryptionContext, bucketKeyEnabled)
 	if encErr != nil {
 		return nil, fmt.Errorf("failed to create SSE-KMS encrypted reader for default encryption: %w", encErr)
 	}
