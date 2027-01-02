@@ -628,7 +628,7 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 		wormTsNs = max(wormTsNs, existing.GetWormEnforcedAtTsNs())
 	}
 	attributes := fs.targetAttributes(key, existing, entry)
-	fs.expireWithData(attributes, entry, stored, nil, replicatedChunks)
+	extended = fs.expireWithData(attributes, extended, stored, nil, replicatedChunks)
 	request := &filer_pb.CreateEntryRequest{
 		Directory: dir,
 		Entry: &filer_pb.Entry{
@@ -874,6 +874,10 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 	}
 	attributes := fs.targetAttributes(writtenKey, sameFile, newEntry)
 
+	if before, now := fs.dataTtlSec(oldEntry), fs.dataTtlSec(newEntry); action == updateNormal && before > 0 && (now <= 0 || now > before) {
+		action = updateRepair // the chunks that are there go before the file does now
+	}
+
 	var deletedChunks, newChunks []*filer_pb.FileChunk
 	if action == updateNormal {
 		// source-side chunks resolve via source filer; sink volume IDs may collide.
@@ -903,10 +907,9 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			}
 			return true, fs.onReplicateChunkError(targetKey, newEntry, err)
 		}
-		fs.expireWithData(attributes, newEntry, existingEntry, nil, replicatedChunks)
+		existingEntry.Extended = fs.expireWithData(attributes, newEntry.Extended, existingEntry, nil, replicatedChunks)
 		existingEntry.Chunks = replicatedChunks
 		existingEntry.Attributes = attributes
-		existingEntry.Extended = newEntry.Extended
 		existingEntry.WormEnforcedAtTsNs = max(existingEntry.WormEnforcedAtTsNs, newEntry.GetWormEnforcedAtTsNs())
 		existingEntry.HardLinkId = linkId
 		existingEntry.HardLinkCounter = linkCount
@@ -932,10 +935,9 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			return true, fs.onReplicateChunkError(targetKey, newEntry, err)
 		}
 		takeSourceChunkSizes(existingEntry.GetChunks(), newEntry.GetChunks())
-		fs.expireWithData(attributes, newEntry, existingEntry, existingEntry.GetChunks(), replicatedChunks)
+		existingEntry.Extended = fs.expireWithData(attributes, newEntry.Extended, existingEntry, existingEntry.GetChunks(), replicatedChunks)
 		existingEntry.Chunks = append(existingEntry.GetChunks(), replicatedChunks...)
 		existingEntry.Attributes = attributes
-		existingEntry.Extended = newEntry.Extended
 		existingEntry.WormEnforcedAtTsNs = max(existingEntry.WormEnforcedAtTsNs, newEntry.GetWormEnforcedAtTsNs())
 		existingEntry.HardLinkId = linkId
 		existingEntry.HardLinkCounter = linkCount

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -425,31 +426,43 @@ func (fs *FilerSink) dataTtlSec(entry *filer_pb.Entry) int32 {
 	return ttlSec
 }
 
-// expireWithData gives attributes, which entry's copy gets, the sink's ttl: chunks
-// copied now go after it, and the name has to go with them. A copy that keeps
-// chunks of stored, which is at its path now, keeps the ttl that stored has for
-// them. It counts from the creation time, which the filer leaves as it is in
-// stored, and that of S3 from the last change.
-func (fs *FilerSink) expireWithData(attributes *filer_pb.FuseAttributes, entry, stored *filer_pb.Entry, kept, copied []*filer_pb.FileChunk) {
+// expireWithData gives attributes, which an entry's copy gets with extended, the
+// sink's ttl: chunks copied now go after it, and the name has to go with them. A
+// copy that keeps chunks of stored, which is at its path now, goes when stored
+// would have gone. It returns what extended has to be then.
+func (fs *FilerSink) expireWithData(attributes *filer_pb.FuseAttributes, extended map[string][]byte, stored *filer_pb.Entry, kept, copied []*filer_pb.FileChunk) map[string][]byte {
 	if fs.ttlSec <= 0 || attributes == nil {
-		return
+		return extended
 	}
-	var ttlSec int32
-	if len(kept) > 0 {
-		ttlSec = stored.GetAttributes().GetTtlSec()
+	var expiresAt int64
+	if storedTtl := stored.GetAttributes().GetTtlSec(); len(kept) > 0 && storedTtl > 0 {
+		expiresAt = ttlBase(stored.GetAttributes(), stored.GetExtended()) + int64(storedTtl)
+	} else if len(copied) > 0 {
+		expiresAt = time.Now().Unix() + int64(fs.ttlSec)
+	} else {
+		return extended
 	}
-	if ttlSec <= 0 && len(copied) > 0 {
-		from := attributes.Crtime
-		if _, isS3Expiry := entry.GetExtended()[s3_constants.SeaweedFSExpiresS3]; isS3Expiry {
-			from = attributes.Mtime
-		} else if stored != nil {
-			from = stored.GetAttributes().GetCrtime()
-		}
-		ttlSec = int32(min(int64(fs.ttlSec)+max(0, time.Now().Unix()-from), math.MaxInt32))
+	// The filer marks an S3 object that it creates with a ttl, and not one it updates.
+	marked := filer.FromPbEntry("/", &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{TtlSec: fs.ttlSec}, Extended: maps.Clone(extended)})
+	marked.ApplyS3ExpiryMetadata()
+	written := proto.Clone(attributes).(*filer_pb.FuseAttributes)
+	if stored != nil {
+		written.Crtime = stored.GetAttributes().GetCrtime() // the filer leaves it
 	}
-	if ttlSec > 0 && (attributes.TtlSec <= 0 || ttlSec < attributes.TtlSec) {
-		attributes.TtlSec = ttlSec
+	ttlSec := int32(min(max(expiresAt-ttlBase(written, marked.Extended), 1), math.MaxInt32))
+	if attributes.TtlSec > 0 && attributes.TtlSec <= ttlSec {
+		return extended
 	}
+	attributes.TtlSec = ttlSec
+	return marked.Extended
+}
+
+// ttlBase is the time that the ttl of an entry counts from.
+func ttlBase(attributes *filer_pb.FuseAttributes, extended map[string][]byte) int64 {
+	if _, isS3Expiry := extended[s3_constants.SeaweedFSExpiresS3]; isS3Expiry {
+		return attributes.GetMtime()
+	}
+	return attributes.GetCrtime()
 }
 
 // uploadManifestChunk returns the chunk as stored: its file id, and how it is
