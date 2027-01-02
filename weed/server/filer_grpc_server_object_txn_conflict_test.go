@@ -1569,8 +1569,12 @@ func TestObjectDeleteOrPatchInTransactionIsAnnouncedAsBefore(t *testing.T) {
 
 			before, inTransaction := apply(false), apply(true)
 
-			if before.commits != 0 || inTransaction.commits != 1 {
-				t.Fatalf("%d and %d store transactions, want none outside and one in a transaction", before.commits, inTransaction.commits)
+			removals := 0
+			if tc.name == "PATCH of an expired S3 object" {
+				removals = 1 // the object goes in a transaction of its own
+			}
+			if before.commits != removals || inTransaction.commits != removals+1 {
+				t.Fatalf("%d and %d store transactions, want %d and one more", before.commits, inTransaction.commits, removals)
 			}
 			if before.resp.LogTsNs == 0 || inTransaction.resp.LogTsNs == 0 {
 				t.Fatalf("answered with log stamps %d and %d, want both set", before.resp.LogTsNs, inTransaction.resp.LogTsNs)

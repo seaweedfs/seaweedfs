@@ -173,28 +173,34 @@ func TestDeleteExpiredEntryRemovesAnExpiredS3Object(t *testing.T) {
 // this filer's writer is replacing: the lookup's delete re-reads in a
 // transaction the replacement makes it refuse.
 func TestFindEntryKeepsAReplacementFromAnotherFiler(t *testing.T) {
-	f, _ := newTestFilerWithStubStore(t)
-	store := newVersionedStore()
-	f.Store = NewFilerStoreWrapper(store)
-	other := NewFilerStoreWrapper(store)
-	ctx := context.Background()
-	p := util.FullPath("/logs/current")
-	old := time.Now().Add(-time.Hour)
+	for _, s3Expiring := range []bool{false, true} {
+		f, _ := newTestFilerWithStubStore(t)
+		store := newVersionedStore()
+		f.Store = NewFilerStoreWrapper(store)
+		other := NewFilerStoreWrapper(store)
+		ctx := context.Background()
+		p := util.FullPath("/logs/current")
+		old := time.Now().Add(-time.Hour)
+		expired := &Entry{FullPath: p, Attr: Attr{Mode: 0o644, Crtime: old, Mtime: old, TtlSec: 120}}
+		if s3Expiring {
+			expired.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+		}
 
-	if err := other.InsertEntry(ctx, &Entry{FullPath: p, Attr: Attr{Mode: 0o644, Crtime: old, Mtime: old, TtlSec: 120}}); err != nil {
-		t.Fatal(err)
-	}
-	ran := store.once(t, "r"+string(p), func() error {
-		return other.InsertEntry(ctx, &Entry{FullPath: p, Attr: Attr{Mode: 0o644, Crtime: time.Now(), Mtime: time.Now(), TtlSec: 120}})
-	})
-	if _, err := f.FindEntry(ctx, p); !errors.Is(err, filer_pb.ErrNotFound) {
-		t.Fatalf("lookup of the expired row: %v", err)
-	}
-	if !*ran {
-		t.Fatal("the expired row was not re-read in a transaction")
-	}
-	if store.getEntry(string(p)) == nil {
-		t.Fatal("replacement written through another filer removed")
+		if err := other.InsertEntry(ctx, expired); err != nil {
+			t.Fatal(err)
+		}
+		ran := store.once(t, "r"+string(p), func() error {
+			return other.InsertEntry(ctx, &Entry{FullPath: p, Attr: Attr{Mode: 0o644, Crtime: time.Now(), Mtime: time.Now(), TtlSec: 120}})
+		})
+		if _, err := f.FindEntry(ctx, p); !errors.Is(err, filer_pb.ErrNotFound) {
+			t.Fatalf("s3Expiring=%v: lookup of the expired row: %v", s3Expiring, err)
+		}
+		if !*ran {
+			t.Fatalf("s3Expiring=%v: the expired row was not re-read in a transaction", s3Expiring)
+		}
+		if store.getEntry(string(p)) == nil {
+			t.Fatalf("s3Expiring=%v: replacement written through another filer removed", s3Expiring)
+		}
 	}
 }
 

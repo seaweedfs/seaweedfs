@@ -1,9 +1,9 @@
 package filer
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -29,7 +29,7 @@ func (f *Filer) deleteExpiredEntry(ctx context.Context, p util.FullPath) error {
 		return err
 	}
 	if !current.IsExpireS3Enabled() {
-		_, err = f.deleteIfExpired(ctx, p)
+		_, err = f.deleteIfExpired(ctx, current)
 		return err
 	}
 	// Its remote delete and event would outlive a refused commit, so it is
@@ -41,8 +41,22 @@ func (f *Filer) deleteExpiredEntry(ctx context.Context, p util.FullPath) error {
 	return err
 }
 
-// deleteIfS3Expired is deleteIfExpired for current, a row under S3 expiration.
-func (f *Filer) deleteIfS3Expired(ctx context.Context, current *Entry) (gone bool, err error) {
+// deleteIfS3Expired is deleteIfExpired for read, a row under S3 expiration.
+func (f *Filer) deleteIfS3Expired(ctx context.Context, read *Entry) (gone bool, err error) {
+	if !listingExpired(read) {
+		return false, nil
+	}
+	if read.Remote != nil || f.IsUnderRemoteMount(read.FullPath) {
+		// The remote object goes first, and nothing brings that back.
+		return f.deleteRemoteIfS3Expired(ctx, read)
+	}
+	if gone, err = f.deleteIfExpired(ctx, read); gone && err == nil {
+		f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, read), nil, true, false, nil)
+	}
+	return gone, err
+}
+
+func (f *Filer) deleteRemoteIfS3Expired(ctx context.Context, current *Entry) (gone bool, err error) {
 	ctx, current, release, err := f.Store.(*FilerStoreWrapper).holdLinkOfName(ctx, current.FullPath, current)
 	if err != nil {
 		return false, err
@@ -51,8 +65,7 @@ func (f *Filer) deleteIfS3Expired(ctx context.Context, current *Entry) (gone boo
 	if current == nil {
 		return true, nil
 	}
-	if !current.IsExpireS3Enabled() || current.IsDirectory() || current.TtlSec <= 0 ||
-		current.IsS3Versioning() || !current.GetS3ExpireTime().Before(time.Now()) {
+	if !current.IsExpireS3Enabled() || !listingExpired(current) {
 		return false, nil
 	}
 	if err := f.doDeleteEntryMetaAndData(ctx, current, true, false, nil); err != nil {
@@ -61,19 +74,40 @@ func (f *Filer) deleteIfS3Expired(ctx context.Context, current *Entry) (gone boo
 	return true, nil
 }
 
-// deleteIfExpired removes p's row if its TTL has passed, and reports whether
-// the store then holds nothing at p. On a store that refuses conflicting
-// commits the re-read and the delete share a transaction, so a replacement
-// written through another filer is kept.
-func (f *Filer) deleteIfExpired(ctx context.Context, p util.FullPath) (gone bool, err error) {
-	if !f.RefusesConflictingCommits(ctx, p) || ctx.Value(storeTransactionKey{}) != nil {
-		return f.deleteRowIfExpired(ctx, p)
+// deleteIfExpired removes the row of read, a file that has expired, and reports
+// whether the store then holds nothing at its path. Another writer can store the
+// file again at the same time, through this filer or another one: nothing locks
+// the path for a lookup. What it stored is kept by a store that can tell. That is
+// one that compares what it deletes (ComparingDeleteStore), or one that looks the
+// row up and deletes it in a transaction, and either locks the row until the
+// commit (WithLockedRead) or refuses a conflicting commit.
+func (f *Filer) deleteIfExpired(ctx context.Context, read *Entry) (gone bool, err error) {
+	p := read.FullPath
+	expired := func(current *Entry) bool {
+		return listingExpired(current) && current.IsExpireS3Enabled() == read.IsExpireS3Enabled() && bytes.Equal(current.HardLinkId, read.HardLinkId)
+	}
+	fsw := f.Store.(*FilerStoreWrapper)
+	refuses := fsw.refusesConflictingCommits(ctx, p)
+	if ctx.Value(storeTransactionKey{}) != nil || len(read.HardLinkId) > 0 && !refuses {
+		// The transaction decides, or the lock of the hard link, which whoever
+		// stores another file at one of its names takes too.
+		return f.deleteRowIf(ctx, p, expired)
+	}
+	if store := fsw.comparingDeleteStore(p); store != nil {
+		defer deleteRequests.begin(fsw.defaultStore).end()
+		if gone, err = store.DeleteEntryIf(context.WithoutCancel(ctx), p, expired); gone {
+			fsw.dropInodeRow(ctx, read)
+		}
+		return gone, err
+	}
+	if !refuses && !fsw.transactionCovers(p) {
+		return f.deleteRowIf(ctx, p, expired)
 	}
 	txCtx, err := f.BeginTransaction(ctx)
 	if err != nil {
 		return false, err
 	}
-	if gone, err = f.deleteRowIfExpired(txCtx, p); err == nil {
+	if gone, err = f.deleteRowIf(WithLockedRead(txCtx), p, expired); err == nil {
 		err = f.CommitTransaction(txCtx)
 	}
 	if err != nil {
@@ -86,7 +120,9 @@ func (f *Filer) deleteIfExpired(ctx context.Context, p util.FullPath) (gone bool
 	return gone, nil
 }
 
-func (f *Filer) deleteRowIfExpired(ctx context.Context, p util.FullPath) (gone bool, err error) {
+// deleteRowIf removes p's row if condition accepts it, and reports whether the
+// store then holds nothing at p.
+func (f *Filer) deleteRowIf(ctx context.Context, p util.FullPath, condition func(current *Entry) bool) (gone bool, err error) {
 	current, err := f.Store.FindEntry(ctx, p)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
@@ -102,7 +138,7 @@ func (f *Filer) deleteRowIfExpired(ctx context.Context, p util.FullPath) (gone b
 	if current == nil {
 		return true, nil
 	}
-	if current.IsDirectory() || current.TtlSec <= 0 || current.IsExpireS3Enabled() || !current.Crtime.Add(time.Duration(current.TtlSec)*time.Second).Before(time.Now()) {
+	if !condition(current) {
 		return false, nil
 	}
 	if err := f.Store.DeleteOneEntry(ctx, current); err != nil {

@@ -288,7 +288,10 @@ func (store *UniversalRedis3Store) ListDirectoryEntries(ctx context.Context, dir
 			return false
 		} else {
 			if isLogicallyExpired(entry) {
-				if store.deleteExpiredEntry(ctx, path) {
+				// survive the listing request being canceled mid-delete
+				if gone, err := store.deleteValueIf(context.WithoutCancel(ctx), path, isLogicallyExpired); err != nil {
+					glog.V(0).InfofCtx(ctx, "expire %s: %v", path, err)
+				} else if gone {
 					orphans = append(orphans, fileName)
 				}
 				return true
@@ -382,30 +385,44 @@ if v == ARGV[1] then
 end
 return 0`
 
-// deleteExpiredEntry deletes the value of a logically expired entry unless a
-// concurrent insert recreated it, and reports whether the value is gone.
-func (store *UniversalRedis3Store) deleteExpiredEntry(ctx context.Context, path util.FullPath) (gone bool) {
-	// survive the listing request being canceled mid-delete
-	ctx = context.WithoutCancel(ctx)
+// deleteValueIf deletes the value of the entry at path if condition accepts it,
+// unless it is written again meanwhile, and reports whether the value is gone. Its
+// name stays listed.
+func (store *UniversalRedis3Store) deleteValueIf(ctx context.Context, path util.FullPath, condition func(entry *filer.Entry) bool) (gone bool, err error) {
 	valueKey := store.getKey(string(path))
-
-	// re-read so the delete can be conditioned on exactly the bytes checked
 	data, err := store.Client.Get(ctx, valueKey).Bytes()
 	if err == redis.Nil {
-		return true
+		return true, nil
 	}
 	if err != nil {
-		return false
+		return false, fmt.Errorf("get %s : %v", path, err)
 	}
 	entry := &filer.Entry{FullPath: path}
-	if err := entry.DecodeAttributesAndChunks(util.MaybeDecompressData(data)); err != nil || !isLogicallyExpired(entry) {
-		return false
+	if err = entry.DecodeAttributesAndChunks(util.MaybeDecompressData(data)); err != nil {
+		return false, fmt.Errorf("decode %s : %v", path, err)
+	}
+	if !condition(entry) {
+		return false, nil
 	}
 	store.recent.Note(valueKey)
 	defer store.recent.Note(valueKey)
 	deleted, err := store.Client.Eval(ctx, deleteIfUnchangedScript, []string{valueKey}, data).Int()
-	return err == nil && deleted != 0
+	if err != nil {
+		return false, fmt.Errorf("delete %s : %v", path, err)
+	}
+	return deleted != 0, nil
 }
+
+// DeleteEntryIf implements filer.ComparingDeleteStore.
+func (store *UniversalRedis3Store) DeleteEntryIf(ctx context.Context, fullpath util.FullPath, condition func(entry *filer.Entry) bool) (gone bool, err error) {
+	if gone, err = store.deleteValueIf(ctx, fullpath, condition); gone {
+		dir, name := fullpath.DirAndName()
+		store.removeOrphanedDirectoryListMember(ctx, util.FullPath(dir), name)
+	}
+	return gone, err
+}
+
+var _ filer.ComparingDeleteStore = (*UniversalRedis3Store)(nil)
 
 func genDirectoryListKey(dir string) (dirList string) {
 	return dir + DIR_LIST_MARKER

@@ -14,6 +14,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/store_test"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -841,4 +842,9 @@ func TestUpdateOnlyDoesNotStoreARenamedEntryAgain(t *testing.T) {
 	if _, err := store.FindEntry(ctx, path); err != filer_pb.ErrNotFound {
 		t.Errorf("FindEntry: %v, want %v", err, filer_pb.ErrNotFound)
 	}
+}
+
+func TestDeleteEntryIf(t *testing.T) {
+	store, dir := newTestStore(t)
+	store_test.TestDeleteEntryIf(t, store, dir)
 }

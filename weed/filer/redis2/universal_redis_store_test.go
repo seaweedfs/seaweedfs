@@ -446,23 +446,9 @@ func TestListDirectoryEntriesStopsAtUnreadableMember(t *testing.T) {
 	}
 }
 
-func TestDeleteExpiredEntryKeepsRecreatedValue(t *testing.T) {
+func TestDeleteEntryIf(t *testing.T) {
 	store, dir := newTestStore(t, "")
-
-	path := dir.Child("phoenix")
-	insertLogicallyExpiredTestEntry(t, store, path)
-	// a recreate lands after the lister decided to expire the old value
-	insertTestEntry(t, store, path, 0)
-
-	store.deleteExpiredEntry(context.Background(), dir, path, "phoenix")
-
-	if names := listNames(t, store, dir); len(names) != 1 || names[0] != "phoenix" {
-		t.Fatalf("listed %v, want [phoenix]", names)
-	}
-
-	if members := indexMembers(t, store, dir); len(members) != 1 || members[0] != "phoenix" {
-		t.Fatalf("directory index holds %v, want [phoenix]", members)
-	}
+	store_test.TestDeleteEntryIf(t, store, dir)
 }
 
 // TestScriptDigests checks that each pinned digest runScript sends with EVALSHA
