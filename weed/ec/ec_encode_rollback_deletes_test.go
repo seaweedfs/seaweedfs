@@ -26,6 +26,8 @@ type encodingVolumeServer struct {
 	writable     bool
 	takesDeletes bool
 	unknownRun   bool
+	maintenance  bool
+	marked       bool // after which the .vif has no encode run
 	version      needle.Version
 	appended     map[string]uint64 // when a file was uploaded, if after the encode
 }
@@ -38,7 +40,10 @@ func (s *encodingVolumeServer) VolumeEcShardsInfo(context.Context, *volume_serve
 	if !s.mounted || s.unknownRun {
 		return nil, status.Error(codes.Unknown, "not found")
 	}
-	return &volume_server_pb.VolumeEcShardsInfoResponse{EcShardConfig: &volume_server_pb.EcShardConfig{EncodeTsNs: testEncodeRun}}, nil
+	return &volume_server_pb.VolumeEcShardsInfoResponse{
+		EcShardInfos:  []*volume_server_pb.EcShardInfo{{VolumeId: 5}},
+		EcShardConfig: &volume_server_pb.EcShardConfig{EncodeTsNs: testEncodeRun},
+	}, nil
 }
 
 func (s *encodingVolumeServer) ReadVolumeFileStatus(context.Context, *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
@@ -56,21 +61,28 @@ func (s *encodingVolumeServer) VolumeMarkWritable(context.Context, *volume_serve
 func (s *encodingVolumeServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.marked = true
 	if req.Persist || !req.CanDelete {
 		s.writable, s.takesDeletes = false, req.CanDelete
 	}
 	return &volume_server_pb.VolumeMarkReadonlyResponse{}, nil
 }
 
-// BatchDelete reaches the original only when its shards are gone. A delete that
+// BatchDelete reaches the original only when its shards are unmounted. A delete that
 // is repeated while it takes writes could hit a file that was uploaded again.
 func (s *encodingVolumeServer) BatchDelete(_ context.Context, req *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.maintenance {
+		return nil, status.Error(codes.Unknown, "in maintenance mode")
+	}
+	if len(req.FileIds) == 0 {
+		return &volume_server_pb.BatchDeleteResponse{}, nil
+	}
 	if !s.takesDeletes || s.writable {
 		return &volume_server_pb.BatchDeleteResponse{Results: []*volume_server_pb.DeleteResult{{FileId: req.FileIds[0], Error: "not a deletes-only volume"}}}, nil
 	}
-	if s.purged {
+	if !s.mounted {
 		for _, fileId := range req.FileIds {
 			if s.version != 0 && s.version < needle.Version3 && req.AppendedByNs != 0 {
 				continue // as isAppendedAfter does
@@ -200,8 +212,9 @@ func TestFailedEcEncodeReportsTheDeletesAnOldVolumeKeeps(t *testing.T) {
 	}
 }
 
-// The original can be on the server that is down.
-func TestFailedEcEncodeReportsTheDeletesItCannotRepeat(t *testing.T) {
+// The original can be on the server that is down. The shards on the other servers
+// have the only record of the deletes, so they stay until the original is back.
+func TestFailedEcEncodeKeepsTheDeletesItCannotRepeat(t *testing.T) {
 	server := &encodingVolumeServer{decodingVolumeServer: decodingVolumeServer{journal: []types.NeedleId{2}, mounted: true}}
 	env, topology := startDecodingVolumeServer(t, server)
 	env.FetchTopology = func(time.Duration) (*master_pb.TopologyInfo, uint64, error) { return topology, 1024, nil }
@@ -210,8 +223,45 @@ func TestFailedEcEncodeReportsTheDeletesItCannotRepeat(t *testing.T) {
 
 	var out bytes.Buffer
 	rollbackFailedEcEncode(env, &out, []needle.VolumeId{5}, map[needle.VolumeId]string{5: ""}, map[needle.VolumeId][]wdclient.Location{5: down}, nil, 1)
-	if !strings.Contains(out.String(), "up to 2 files deleted during the encode may be back there") {
+	if !strings.Contains(out.String(), "up to 2 files deleted during the encode may be back there") || !strings.Contains(out.String(), "volume 5 stays read-only") {
 		t.Errorf("nothing said of the deletes that were not repeated: %s", out.String())
+	}
+	if server.purged || !server.mounted {
+		t.Fatalf("the shards with the deletes: removed %v, mounted %v", server.purged, server.mounted)
+	}
+}
+
+// The server of the original can also be there and not take the deletes.
+func TestFailedEcEncodeKeepsTheDeletesThatTheOriginalRefuses(t *testing.T) {
+	for _, maintenance := range []bool{false, true} {
+		server := &encodingVolumeServer{
+			decodingVolumeServer: decodingVolumeServer{journal: []types.NeedleId{2}, mounted: true},
+			maintenance:          maintenance,
+		}
+		if !maintenance {
+			server.failUnmounts = 1 // the shards would take the deletes
+		}
+		env, topology := startDecodingVolumeServer(t, server)
+		node := topology.DataCenterInfos[0].RackInfos[0].DataNodeInfos[0]
+		node.DiskInfos[""].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 5}}
+		locations := map[needle.VolumeId][]wdclient.Location{5: {{Url: node.Id, GrpcPort: int(node.GrpcPort)}}}
+		env.FetchTopology = func(time.Duration) (*master_pb.TopologyInfo, uint64, error) { return topology, 1024, nil }
+		env.GetVolumeLocations = func(uint32) ([]wdclient.Location, bool) { return locations[5], true }
+		collections := map[needle.VolumeId]string{5: ""}
+
+		var out bytes.Buffer
+		rollbackFailedEcEncode(env, &out, []needle.VolumeId{5}, collections, locations, nil, 1)
+		if server.purged || !server.mounted || server.writable || server.marked {
+			t.Errorf("maintenance %v: shards removed %v, mounted %v, original writable %v, marked %v: %s",
+				maintenance, server.purged, server.mounted, server.writable, server.marked, out.String())
+		}
+
+		server.maintenance, server.failUnmounts = false, 0
+		rollbackFailedEcEncode(env, &out, []needle.VolumeId{5}, collections, locations, nil, 1)
+		slices.Sort(server.deleted)
+		if got := slices.Compact(server.deleted); len(got) != 2 || !server.purged || !server.writable {
+			t.Errorf("maintenance %v: deleted in the original: %v, want 2 files; shards removed %v, writable %v", maintenance, got, server.purged, server.writable)
+		}
 	}
 }
 
@@ -230,6 +280,9 @@ func TestFailedEcEncodeReportsAReplicaTheMasterDoesNotList(t *testing.T) {
 	rollbackFailedEcEncode(env, &out, []needle.VolumeId{5}, map[needle.VolumeId]string{5: ""}, map[needle.VolumeId][]wdclient.Location{5: {up, down}}, nil, 1)
 	if !strings.Contains(out.String(), "no longer listed on 127.0.0.1:1") || !strings.Contains(out.String(), "up to 2 files") {
 		t.Errorf("nothing said of the replica that is away: %s", out.String())
+	}
+	if !strings.Contains(out.String(), "volume.check.disk -volumeId=5 ") || !server.purged {
+		t.Errorf("one copy took the deletes, shards removed %v: %s", server.purged, out.String())
 	}
 	if strings.Contains(out.String(), "no longer listed on "+up.Url) || !server.writable {
 		t.Errorf("writable %v in the replica that is listed: %s", server.writable, out.String())

@@ -50,7 +50,8 @@ import (
 //	              (doDeleteVolumesWithLocations, the commit point).
 //	rollback    = rollbackFailedEcEncode, run only on an error return before
 //	              the commit: rollbackSweep (clearPreexistingEcShards again) →
-//	              restoreWritable. A kill runs nothing.
+//	              restoreWritable. A kill runs nothing. A volume whose copies
+//	              do not take the deletes of its shards is left as by a kill.
 //	decode      = DoEcDecode: collect (collectEcShards) → generateVolume
 //	              (VolumeEcShardsToVolume) → mountVolume (VolumeMount) →
 //	              verifyDecoded (verifyDecodedVolumeBeforeDelete) → three
