@@ -216,7 +216,7 @@ func finishDeletesOfDecodedVolume(grpcDialOption grpc.DialOption, target pb.Serv
 		}
 		maps.Copy(deleted, ids)
 	}
-	return deleteJournaledNeedles(grpcDialOption, target, vid, deleted)
+	return deleteJournaledNeedles(grpcDialOption, target, vid, deleted, 0)
 }
 
 // ecJournalIdleTimeout ends a read of a journal that no longer makes progress,
@@ -264,8 +264,9 @@ func readEcDeletionJournal(grpcDialOption grpc.DialOption, holder pb.ServerAddre
 }
 
 // deleteJournaledNeedles deletes needles in a normal volume. Those it does not
-// have, or has deleted, are no error.
-func deleteJournaledNeedles(grpcDialOption grpc.DialOption, server pb.ServerAddress, vid needle.VolumeId, deleted map[types.NeedleId]struct{}) error {
+// have, or has deleted, are no error. It keeps those appended after
+// appendedByNs, unless that is zero.
+func deleteJournaledNeedles(grpcDialOption grpc.DialOption, server pb.ServerAddress, vid needle.VolumeId, deleted map[types.NeedleId]struct{}, appendedByNs uint64) error {
 	fileIds := make([]string, 0, len(deleted))
 	for id := range deleted {
 		fileIds = append(fileIds, needle.NewFileId(vid, uint64(id), 0).String())
@@ -277,6 +278,7 @@ func deleteJournaledNeedles(grpcDialOption grpc.DialOption, server pb.ServerAddr
 				SkipCookieCheck:  true, // a journal has no cookies
 				SkipReplicaCheck: true, // the caller sees to every copy
 				Fsync:            fsync,
+				AppendedByNs:     appendedByNs,
 			})
 			if err != nil {
 				return err

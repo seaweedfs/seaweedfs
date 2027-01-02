@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
@@ -21,6 +24,19 @@ type encodingVolumeServer struct {
 	decodingVolumeServer
 	writable     bool
 	takesDeletes bool
+	unknownRun   bool
+	appended     map[string]uint64 // when a file was uploaded, if after the encode
+}
+
+const testEncodeRun = 1000
+
+func (s *encodingVolumeServer) VolumeEcShardsInfo(context.Context, *volume_server_pb.VolumeEcShardsInfoRequest) (*volume_server_pb.VolumeEcShardsInfoResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.mounted || s.unknownRun {
+		return nil, status.Error(codes.Unknown, "not found")
+	}
+	return &volume_server_pb.VolumeEcShardsInfoResponse{EcShardConfig: &volume_server_pb.EcShardConfig{EncodeTsNs: testEncodeRun}}, nil
 }
 
 func (s *encodingVolumeServer) VolumeMarkWritable(context.Context, *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
@@ -49,7 +65,11 @@ func (s *encodingVolumeServer) BatchDelete(_ context.Context, req *volume_server
 		return &volume_server_pb.BatchDeleteResponse{Results: []*volume_server_pb.DeleteResult{{FileId: req.FileIds[0], Error: "not a deletes-only volume"}}}, nil
 	}
 	if s.purged {
-		s.unsynced = append(s.unsynced, req.FileIds...)
+		for _, fileId := range req.FileIds {
+			if req.AppendedByNs == 0 || s.appended[fileId] <= req.AppendedByNs {
+				s.unsynced = append(s.unsynced, fileId)
+			}
+		}
 		if req.Fsync {
 			s.deleted, s.unsynced = append(s.deleted, s.unsynced...), nil
 		}
@@ -108,6 +128,38 @@ func TestFailedEcEncodeKeepsTheDeletesOfAnUnlistedShardServer(t *testing.T) {
 	want := []string{needle.NewFileId(5, 2, 0).String(), needle.NewFileId(5, 3, 0).String()}
 	if got := slices.Compact(server.deleted); !slices.Equal(got, want) {
 		t.Errorf("deleted in the original: %v, want %v", got, want)
+	}
+}
+
+// A server that was down during an earlier rollback still has the shards and the
+// journal of that encode. Since then a file can be uploaded again.
+func TestFailedEcEncodeKeepsAFileUploadedAgainAfterAnOlderEncode(t *testing.T) {
+	again, gone := needle.NewFileId(5, 2, 0).String(), needle.NewFileId(5, 3, 0).String()
+	for _, unknownRun := range []bool{false, true} {
+		server := &encodingVolumeServer{
+			decodingVolumeServer: decodingVolumeServer{journal: []types.NeedleId{2}, mounted: true},
+			unknownRun:           unknownRun,
+			appended:             map[string]uint64{again: testEncodeRun + 1, gone: testEncodeRun - 1},
+		}
+		env, topology := startDecodingVolumeServer(t, server)
+		node := topology.DataCenterInfos[0].RackInfos[0].DataNodeInfos[0]
+		node.DiskInfos[""].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 5}}
+		locations := []wdclient.Location{{Url: node.Id, GrpcPort: int(node.GrpcPort)}}
+		env.FetchTopology = func(time.Duration) (*master_pb.TopologyInfo, uint64, error) { return topology, 1024, nil }
+		env.GetVolumeLocations = func(uint32) ([]wdclient.Location, bool) { return locations, true }
+
+		var out bytes.Buffer
+		rollbackFailedEcEncode(env, &out, []needle.VolumeId{5}, map[needle.VolumeId]string{5: ""}, map[needle.VolumeId][]wdclient.Location{5: locations}, nil, 1)
+
+		if slices.Contains(server.deleted, again) {
+			t.Errorf("unknown run %v: the file that was uploaded again is deleted", unknownRun)
+		}
+		if slices.Contains(server.deleted, gone) == unknownRun {
+			t.Errorf("unknown run %v: deleted in the original: %v", unknownRun, server.deleted)
+		}
+		if strings.Contains(out.String(), "may be back") != unknownRun {
+			t.Errorf("unknown run %v: %s", unknownRun, out.String())
+		}
 	}
 }
 
