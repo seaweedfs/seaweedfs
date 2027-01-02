@@ -216,3 +216,23 @@ func TestReadManifestsRefuseRecordFlood(t *testing.T) {
 		t.Errorf("VisitFiles: %v", err)
 	}
 }
+
+// iceberg-go panics on these. Not every reader of a manifest runs where a panic
+// is recovered.
+func TestReadManifestsReturnAnErrorForAPanic(t *testing.T) {
+	mf := iceberg.NewManifestBuilder(1, "m.avro", 1, 0, 1).Build()
+	for name, schema := range map[string]string{
+		"no data_file": `{"type":"record","name":"manifest_entry","fields":[{"name":"status","type":"int"}]}`,
+		"no partition": `{"type":"record","name":"manifest_entry","fields":[{"name":"status","type":"int"},
+			{"name":"data_file","type":{"type":"record","name":"r2","fields":[{"name":"file_path","type":"string"}]}}]}`,
+	} {
+		entries, err := ReadManifest(mf, avroFile(t, schema, 0, nil, 0), false, nil, nil)
+		if entries != nil || err == nil || !strings.Contains(err.Error(), "panic") {
+			t.Errorf("%s: got %d entries and error %v", name, len(entries), err)
+		}
+		visit := func(ManifestFileInfo) { t.Errorf("%s: visited a file", name) }
+		if err := new(ManifestReader).VisitFiles(mf, avroFile(t, schema, 0, nil, 0), visit); err == nil || !strings.Contains(err.Error(), "panic") {
+			t.Errorf("%s: VisitFiles: %v", name, err)
+		}
+	}
+}
