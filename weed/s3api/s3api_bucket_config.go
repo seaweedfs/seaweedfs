@@ -3,20 +3,19 @@ package s3api
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"path/filepath"
+	"math/rand/v2"
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go/service/s3"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -45,6 +44,7 @@ type BucketConfig struct {
 	Owner               string
 	IdentityId          string // identity that created the bucket
 	Crtime              int64  // bucket creation time, unix seconds
+	Inode               uint64 // tells the bucket from one made under the same name
 	IsPublicRead        bool   // Cached flag to avoid JSON parsing on every request
 	CORS                *cors.CORSConfiguration
 	ObjectLockConfig    *ObjectLockConfiguration      // Cached parsed Object Lock configuration
@@ -64,7 +64,6 @@ type BucketConfig struct {
 	Tags                       map[string]string              // parsed from entry content
 	Encryption                 *s3_pb.EncryptionConfiguration // parsed from entry content
 	DeclaredEncryption         *s3_pb.EncryptionConfiguration // declared by a table bucket's record
-	KMSKeyCache                *BucketKMSCache                // Per-bucket KMS key cache for SSE-KMS operations
 	LastModified               time.Time
 	PublicAccessBlock          *PublicAccessBlockConfiguration
 	// NotificationXML is the stored notification configuration as served by
@@ -203,14 +202,29 @@ func (bcc *BucketConfigCache) IsNegativelyCached(bucket string) bool {
 	return false
 }
 
-// SetNegativeCache marks a bucket as non-existent in the negative cache
+// SetNegativeCache marks a bucket as non-existent in the negative cache. The name is
+// copied, as it can be a part of a request, and one too long for a bucket is left out.
 func (bcc *BucketConfigCache) SetNegativeCache(bucket string) {
-	bcc.negativeCache.Add(bucket, time.Now())
+	if len(bucket) <= s3_constants.MaxBucketNameLength {
+		bcc.negativeCache.Add(strings.Clone(bucket), time.Now())
+	}
 }
 
 // RemoveNegativeCache removes a bucket from the negative cache
 func (bcc *BucketConfigCache) RemoveNegativeCache(bucket string) {
 	bcc.negativeCache.Remove(bucket)
+}
+
+// unreadableBucketPolicy is in effect while the stored policy of a bucket cannot
+// be read: what that one denies is not known.
+var unreadableBucketPolicy = policy_engine.PolicyDocument{
+	Version: policy_engine.PolicyVersion2012_10_17,
+	Statement: []policy_engine.PolicyStatement{{
+		Effect:    policy_engine.PolicyEffectDeny,
+		Principal: policy_engine.NewPolicyPrincipalPtr("*"),
+		Action:    policy_engine.NewStringOrStringSlice("*"),
+		Resource:  policy_engine.NewStringOrStringSlicePtr("*"),
+	}},
 }
 
 // loadBucketPolicyFromExtended loads and parses bucket policy from entry extended attributes
@@ -225,14 +239,17 @@ func loadBucketPolicyFromExtended(entry *filer_pb.Entry, bucket string) *policy_
 		return nil
 	}
 
-	var policyDoc policy_engine.PolicyDocument
-	if err := json.Unmarshal(policyJSON, &policyDoc); err != nil {
-		glog.Errorf("loadBucketPolicyFromExtended: failed to parse bucket policy for %s: %v", bucket, err)
-		return nil
+	policyDoc, err := policy_engine.ParsePolicy(string(policyJSON))
+	if err == nil {
+		_, err = policy_engine.CompilePolicy(policyDoc)
+	}
+	if err != nil {
+		glog.Errorf("bucket policy for %s cannot be read, denying everything until an admin replaces or deletes it: %v", bucket, err)
+		return &unreadableBucketPolicy
 	}
 
 	glog.V(3).Infof("loadBucketPolicyFromExtended: loaded bucket policy for bucket %s", bucket)
-	return &policyDoc
+	return policyDoc
 }
 
 // getBucketConfig retrieves bucket configuration with caching
@@ -248,18 +265,27 @@ func (s3a *S3ApiServer) getBucketConfig(bucket string) (*BucketConfig, s3err.Err
 	}
 
 	// Try to get from filer
-	entry, err := s3a.getBucketEntry(bucket)
-	if err != nil {
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			// Bucket doesn't exist - set negative cache
+	var c *bucketCopy
+	var config *BucketConfig
+	backfill := s3a.bucketPolicyIAMManager() != nil
+	err := s3a.loadBucket(bucket, func(newest *bucketCopy) {
+		c = newest
+		if c == nil {
 			s3a.bucketConfigCache.SetNegativeCache(bucket)
-			return nil, s3err.ErrNoSuchBucket
+			return
 		}
+		config = s3a.newBucketConfigFromEntry(bucket, c.entry)
+		if !backfill {
+			s3a.bucketConfigCache.Set(bucket, config)
+		}
+	})
+	if err != nil {
 		glog.Errorf("getBucketConfig: failed to get bucket entry for %s: %v", bucket, err)
 		return nil, s3err.ErrInternalError
 	}
-
-	config := s3a.newBucketConfigFromEntry(bucket, entry)
+	if c == nil {
+		return nil, s3err.ErrNoSuchBucket
+	}
 
 	// A cold load is the first time this gateway learns the bucket's policy
 	// exists, and the metadata subscription only mirrors changes - a policy
@@ -267,17 +293,31 @@ func (s3a *S3ApiServer) getBucketConfig(bucket string) (*BucketConfig, s3err.Err
 	// advanced-IAM mirror and its grants would not bind on the IAM path.
 	// Synchronous: the IAM auth path primes the bucket through here before
 	// evaluating the mirror, so the backfill has to land first - a one-time
-	// cost on the load that discovers the policy. Raw entry bytes, not the
-	// parsed document, so the backfill can byte-compare against a later
-	// entry read when it reconciles.
-	if policyJSON := entry.Extended[BUCKET_POLICY_METADATA_KEY]; len(policyJSON) > 0 && config.BucketPolicy != nil && s3a.bucketPolicyIAMManager() != nil {
-		s3a.ensureBucketPolicyInIAM(bucket, policyJSON)
+	// cost on the load that discovers the policy.
+	if backfill {
+		if !s3a.ensureBucketPolicyInIAM(bucket, c) && config.BucketPolicy == nil {
+			// The policy of a former bucket may be left. The next request tries again.
+			return config, s3err.ErrNone
+		}
+		config = s3a.cacheBackfilledBucketConfig(bucket, c, config)
 	}
 
-	// Cache the result
-	s3a.bucketConfigCache.Set(bucket, config)
-
 	return config, s3err.ErrNone
+}
+
+// cacheBackfilledBucketConfig caches config, which was built from c, or what
+// replaced it since.
+func (s3a *S3ApiServer) cacheBackfilledBucketConfig(bucket string, c *bucketCopy, config *BucketConfig) *BucketConfig {
+	defer s3a.bucketCopies.lock(bucket)()
+	newest := s3a.bucketCopies.get(bucket)
+	if newest == nil || newest.entry == nil {
+		return config
+	}
+	if newest != c {
+		config = s3a.newBucketConfigFromEntry(bucket, newest.entry)
+	}
+	s3a.bucketConfigCache.Set(bucket, config)
+	return config
 }
 
 // aclsDisabled reports whether BucketOwnerEnforced is set, which leaves the ACLs
@@ -314,6 +354,7 @@ func (s3a *S3ApiServer) newBucketConfigFromEntry(bucket string, entry *filer_pb.
 	}
 
 	if entry.Attributes != nil {
+		config.Inode = filer.FromPbEntry(s3a.bucketRoot(bucket), entry).ShownInode()
 		config.Crtime = entry.Attributes.Crtime
 	}
 
@@ -380,9 +421,6 @@ func (s3a *S3ApiServer) newBucketConfigFromEntry(bucket string, entry *filer_pb.
 		}
 	}
 
-	// Sync bucket policy to the policy engine for evaluation.
-	s3a.syncBucketPolicyToEngine(bucket, config.BucketPolicy)
-
 	// Parse tags, CORS, and encryption from the entry's Content field.
 	if len(entry.Content) > 0 {
 		var protoMetadata s3_pb.BucketMetadata
@@ -405,9 +443,6 @@ func (s3a *S3ApiServer) updateBucketConfig(bucket string, updateFn func(*BucketC
 	entry, err := s3a.getBucketEntry(bucket)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
-			if s3a.bucketConfigCache != nil {
-				s3a.bucketConfigCache.SetNegativeCache(bucket)
-			}
 			return s3err.ErrNoSuchBucket
 		}
 		glog.Errorf("updateBucketConfig: failed to get bucket entry for %s: %v", bucket, err)
@@ -454,6 +489,8 @@ func (s3a *S3ApiServer) updateBucketConfig(bucket string, updateFn func(*BucketC
 	}
 	glog.V(3).Infof("updateBucketConfig: patching %d/%d extended keys for bucket %s", len(set), len(del), bucket)
 	if err := s3a.patchBucketEntry(bucket, &filer_pb.ObjectMutation{SetExtended: set, DeleteExtended: del}); err != nil {
+		// The patch may have been stored all the same.
+		s3a.rereadBucket(bucket, 0)
 		if isBucketNotFoundErr(err) {
 			return s3err.ErrNoSuchBucket
 		}
@@ -463,10 +500,11 @@ func (s3a *S3ApiServer) updateBucketConfig(bucket string, updateFn func(*BucketC
 
 	// Invalidate rather than cache the updated config: it may be stale relative
 	// to a concurrent write. The next read re-fetches the merged entry.
-	if s3a.bucketConfigCache != nil {
-		s3a.bucketConfigCache.Remove(bucket)
-		s3a.bucketConfigCache.RemoveNegativeCache(bucket)
+	var replacedNs int64
+	if len(set) > 0 || len(del) > 0 {
+		replacedNs = entry.CommitTsNs
 	}
+	s3a.rereadBucket(bucket, replacedNs)
 
 	return s3err.ErrNone
 }
@@ -552,7 +590,7 @@ func (s3a *S3ApiServer) patchBucketEntry(bucket string, m *filer_pb.ObjectMutati
 	}
 	if s3a.objectWriteLockClient != nil {
 		if owner := s3a.objectWriteLockClient.PrimaryForKey(req.RouteKey); owner != "" {
-			return respErr(s3a.objectTxnOnFiler(owner, req))
+			return respErr(s3a.objectTxnOnFiler(context.Background(), owner, req))
 		}
 	}
 	return s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -560,12 +598,21 @@ func (s3a *S3ApiServer) patchBucketEntry(bucket string, m *filer_pb.ObjectMutati
 	})
 }
 
+// maxBucketEntryAttempts is how often updateBucketEntry tries. Each time that it fails
+// another change was stored, so this is about how many of them can come at the same
+// moment. Terraform sends up to ten.
+const maxBucketEntryAttempts = 30
+
 // updateBucketEntry applies change to the bucket's entry and stores it. The write
 // lands only over the entry that change was given, so a bucket setting written
 // since is not lost. After a conflict the entry is read from the owner filer,
 // which refused the write: another filer may not have the newer setting yet.
 // Once ctx ends no further write is sent.
 func (s3a *S3ApiServer) updateBucketEntry(ctx context.Context, bucket string, change func(entry *filer_pb.Entry) error) error {
+	// .system and the like are no buckets, as for getBucketEntry.
+	if strings.HasPrefix(bucket, ".") {
+		return ErrBucketNotFound
+	}
 	var owner pb.ServerAddress
 	for attempt := 1; ; attempt++ {
 		entry, err := s3a.lookupEntryPreferringOwner(owner, s3a.bucketRoot(bucket), bucket)
@@ -577,12 +624,19 @@ func (s3a *S3ApiServer) updateBucketEntry(ctx context.Context, bucket string, ch
 			if err := change(entry); err != nil {
 				return err
 			}
-			_, err = s3a.conditionalUpdateEntry(ctx, s3a.bucketRoot(bucket), entry, expected)
-		}
-		if status.Code(err) == codes.FailedPrecondition && attempt < 3 {
-			if s3a.objectWriteLockClient != nil {
-				owner = s3a.objectWriteLockClient.PrimaryForKey(objectWriteRouteKeyPrefix + s3a.bucketDir(bucket))
+			var resp *filer_pb.UpdateEntryResponse
+			if resp, err = s3a.conditionalUpdateEntry(ctx, s3a.bucketRoot(bucket), entry, expected); err == nil {
+				s3a.installBucketWrite(bucket, expected, entry, resp.GetMetadataEvent())
+				return nil
 			}
+			if status.Code(err) != codes.FailedPrecondition {
+				s3a.rereadBucket(bucket, 0) // it may have been stored all the same
+			}
+		}
+		if status.Code(err) == codes.FailedPrecondition && attempt < maxBucketEntryAttempts {
+			owner = s3a.bucketWriteOwner(bucket)
+			// Those that failed together would read and fail together again.
+			time.Sleep(rand.N(time.Duration(attempt) * time.Millisecond))
 			continue
 		}
 		if err != nil && isBucketNotFoundErr(err) {
@@ -620,9 +674,6 @@ func (s3a *S3ApiServer) updateBucketACLSettings(ctx context.Context, bucket stri
 		}
 		return nil
 	})
-	if s3a.bucketConfigCache != nil {
-		s3a.bucketConfigCache.Remove(bucket)
-	}
 	var refused s3ErrorCode
 	switch {
 	case err == nil:
@@ -696,6 +747,29 @@ func (s3a *S3ApiServer) isObjectLockEnabled(bucket string) (bool, error) {
 	}
 
 	return config.ObjectLockConfig != nil, nil
+}
+
+// isObjectLockEnabledOnFiler is isObjectLockEnabled for a caller that removes or
+// replaces data for good. The cache learns of changes from events, which can be
+// far behind, so the filer has to confirm that the bucket has no Object Lock.
+func (s3a *S3ApiServer) isObjectLockEnabledOnFiler(bucket string) (bool, error) {
+	enabled, err := s3a.isObjectLockEnabled(bucket)
+	if enabled || err != nil {
+		return enabled, err
+	}
+	s3a.bucketCopies.init()
+	if _, ok := s3a.bucketCopies.unlocked.Get(bucket); ok { // Contains counts expired ones, too
+		return false, nil
+	}
+	entry, err := s3a.readBucketEntry(bucket)
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return false, fmt.Errorf("read bucket %s: %w", bucket, err)
+	}
+	if _, enabled = LoadObjectLockConfigurationFromExtended(entry); !enabled {
+		s3a.bucketCopies.unlocked.Add(bucket, struct{}{})
+		return false, nil
+	}
+	return true, s3a.loadBucket(bucket, nil)
 }
 
 // getVersioningState returns the detailed versioning state for a bucket
@@ -780,7 +854,7 @@ func (s3a *S3ApiServer) getCORSConfiguration(bucket string) (*cors.CORSConfigura
 // updateCORSConfiguration updates the CORS configuration for a bucket
 func (s3a *S3ApiServer) updateCORSConfiguration(bucket string, corsConfig *cors.CORSConfiguration) s3err.ErrorCode {
 	// Update using structured API
-	// Note: UpdateBucketCORS -> UpdateBucketMetadata -> setBucketMetadata
+	// Note: UpdateBucketCORS -> UpdateBucketMetadata
 	// already invalidates the cache synchronously after successful update
 	err := s3a.UpdateBucketCORS(bucket, corsConfig)
 	if err != nil {
@@ -797,7 +871,7 @@ func (s3a *S3ApiServer) updateCORSConfiguration(bucket string, corsConfig *cors.
 // removeCORSConfiguration removes the CORS configuration for a bucket
 func (s3a *S3ApiServer) removeCORSConfiguration(bucket string) s3err.ErrorCode {
 	// Update using structured API
-	// Note: ClearBucketCORS -> UpdateBucketMetadata -> setBucketMetadata
+	// Note: ClearBucketCORS -> UpdateBucketMetadata
 	// already invalidates the cache synchronously after successful update
 	err := s3a.ClearBucketCORS(bucket)
 	if err != nil {
@@ -888,23 +962,7 @@ func getMaxAgeSecondsValue(maxAge *int) int {
 
 // parseAndCachePublicReadStatus parses the ACL and caches the public-read status
 func parseAndCachePublicReadStatus(acl []byte) bool {
-	var grants []*s3.Grant
-	if err := json.Unmarshal(acl, &grants); err != nil {
-		return false
-	}
-
-	// Check if any grant gives read permission to "AllUsers" group
-	for _, grant := range grants {
-		if grant.Grantee != nil && grant.Grantee.URI != nil && grant.Permission != nil {
-			// Check for AllUsers group with Read permission
-			if *grant.Grantee.URI == s3_constants.GranteeGroupAllUsers &&
-				(*grant.Permission == s3_constants.PermissionRead || *grant.Permission == s3_constants.PermissionFullControl) {
-				return true
-			}
-		}
-	}
-
-	return false
+	return isPublicReadGrants(parseAclGrants(acl))
 }
 
 // getBucketMetadata retrieves bucket metadata as a structured object with caching
@@ -934,39 +992,31 @@ func (s3a *S3ApiServer) getBucketMetadata(bucket string) (*BucketMetadata, error
 
 // loadBucketMetadataFromFiler loads bucket metadata directly from the filer
 func (s3a *S3ApiServer) loadBucketMetadataFromFiler(bucket string) (*BucketMetadata, error) {
-	// Validate bucket name to prevent path traversal attacks
-	if bucket == "" || strings.Contains(bucket, "/") || strings.Contains(bucket, "\\") ||
-		strings.Contains(bucket, "..") || strings.Contains(bucket, "~") {
-		return nil, fmt.Errorf("invalid bucket name: %s", bucket)
-	}
-
-	// Clean the bucket name further to prevent any potential path traversal
-	bucket = filepath.Clean(bucket)
-	if bucket == "." || bucket == ".." {
-		return nil, fmt.Errorf("invalid bucket name: %s", bucket)
+	if err := checkBucketPathName(bucket); err != nil {
+		return nil, err
 	}
 
 	// Get bucket directory entry to access its content
-	entry, err := s3a.getBucketEntry(bucket)
-	if err != nil {
-		// Check if this is a "not found" error
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			// Set negative cache for non-existent bucket
-			if s3a.bucketConfigCache != nil {
-				s3a.bucketConfigCache.SetNegativeCache(bucket)
-			}
-		}
-		return nil, fmt.Errorf("error retrieving bucket directory %s: %w", bucket, err)
-	}
-	if entry == nil {
-		// Set negative cache for non-existent bucket
-		if s3a.bucketConfigCache != nil {
+	var entry *filer_pb.Entry
+	err := s3a.loadBucket(bucket, func(c *bucketCopy) {
+		if c != nil {
+			entry = c.entry
+		} else if s3a.bucketConfigCache != nil {
 			s3a.bucketConfigCache.SetNegativeCache(bucket)
 		}
-		return nil, fmt.Errorf("bucket directory not found %s", bucket)
+	})
+	if err == nil && entry == nil {
+		err = filer_pb.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("error retrieving bucket directory %s: %w", bucket, err)
 	}
 
-	// If no content, return empty metadata
+	return bucketMetadataOf(bucket, entry)
+}
+
+// bucketMetadataOf returns the metadata that a bucket's entry holds in its content.
+func bucketMetadataOf(bucket string, entry *filer_pb.Entry) (*BucketMetadata, error) {
 	if len(entry.Content) == 0 {
 		return NewBucketMetadata(), nil
 	}
@@ -991,52 +1041,25 @@ func (s3a *S3ApiServer) loadBucketMetadataFromFiler(bucket string) (*BucketMetad
 	return metadata, nil
 }
 
-// setBucketMetadata stores bucket metadata from a structured object
-func (s3a *S3ApiServer) setBucketMetadata(bucket string, metadata *BucketMetadata) error {
-	// Validate bucket name to prevent path traversal attacks
-	if bucket == "" || strings.Contains(bucket, "/") || strings.Contains(bucket, "\\") ||
-		strings.Contains(bucket, "..") || strings.Contains(bucket, "~") {
-		return fmt.Errorf("invalid bucket name: %s", bucket)
-	}
-
-	// Clean the bucket name further to prevent any potential path traversal
-	bucket = filepath.Clean(bucket)
-	if bucket == "." || bucket == ".." {
-		return fmt.Errorf("invalid bucket name: %s", bucket)
-	}
-
-	// Default to empty metadata if nil
-	if metadata == nil {
-		metadata = NewBucketMetadata()
-	}
-
-	// Create protobuf metadata
-	protoMetadata := &s3_pb.BucketMetadata{
+// marshal returns the metadata as a bucket's entry holds it, in its content.
+func (metadata *BucketMetadata) marshal() ([]byte, error) {
+	metadataBytes, err := proto.Marshal(&s3_pb.BucketMetadata{
 		Tags:       metadata.Tags,
 		Cors:       corsConfigToProto(metadata.CORS),
 		Encryption: metadata.Encryption,
-	}
-
-	// Marshal metadata to protobuf
-	metadataBytes, err := proto.Marshal(protoMetadata)
-	if err != nil {
-		return fmt.Errorf("failed to marshal bucket metadata to protobuf: %w", err)
-	}
-
-	// Patch only Entry.content so a concurrent extended-attribute write
-	// (e.g. versioning) is preserved.
-	err = s3a.patchBucketEntry(bucket, &filer_pb.ObjectMutation{
-		SetContent: true,
-		Content:    metadataBytes,
 	})
-
-	// Invalidate cache after successful update
-	if err == nil && s3a.bucketConfigCache != nil {
-		s3a.bucketConfigCache.Remove(bucket)
-		s3a.bucketConfigCache.RemoveNegativeCache(bucket) // Remove from negative cache too
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal bucket metadata to protobuf: %w", err)
 	}
+	return metadataBytes, nil
+}
 
-	return err
+// checkBucketPathName refuses a name that leads out of the directory of the buckets.
+func checkBucketPathName(bucket string) error {
+	if bucket == "" || bucket == "." || strings.ContainsAny(bucket, `/\~`) || strings.Contains(bucket, "..") {
+		return fmt.Errorf("invalid bucket name: %s", bucket)
+	}
+	return nil
 }
 
 // New structured API functions using BucketMetadata
@@ -1046,42 +1069,24 @@ func (s3a *S3ApiServer) GetBucketMetadata(bucket string) (*BucketMetadata, error
 	return s3a.getBucketMetadata(bucket)
 }
 
-// SetBucketMetadata stores complete bucket metadata from a structured object
-func (s3a *S3ApiServer) SetBucketMetadata(bucket string, metadata *BucketMetadata) error {
-	return s3a.setBucketMetadata(bucket, metadata)
-}
-
-// UpdateBucketMetadata updates specific parts of bucket metadata while preserving others
-//
-// DISTRIBUTED SYSTEM DESIGN NOTE:
-// This function implements a read-modify-write pattern with "last write wins" semantics.
-// In the rare case of concurrent updates to different parts of bucket metadata
-// (e.g., simultaneous tag and CORS updates), the last write may overwrite previous changes.
-//
-// This is an acceptable trade-off because:
-//  1. Bucket metadata updates are infrequent in typical S3 usage
-//  2. Traditional locking doesn't work in distributed systems across multiple nodes
-//  3. The complexity of distributed consensus (e.g., Raft) for metadata updates would
-//     be disproportionate to the low frequency of bucket configuration changes
-//  4. Most bucket operations (tags, CORS, encryption) are typically configured once
-//     during setup rather than being frequently modified
-//
-// If stronger consistency is required, consider implementing optimistic concurrency
-// control with version numbers or ETags at the storage layer.
+// UpdateBucketMetadata changes the tags, the CORS or the encryption configuration of a
+// bucket, which are stored together. The write lands only over those that update was
+// given, so what another request changes at the same time is not lost.
 func (s3a *S3ApiServer) UpdateBucketMetadata(bucket string, update func(*BucketMetadata) error) error {
-	// Get current metadata
-	metadata, err := s3a.GetBucketMetadata(bucket)
-	if err != nil {
-		return fmt.Errorf("failed to get current bucket metadata: %w", err)
+	if err := checkBucketPathName(bucket); err != nil {
+		return err
 	}
-
-	// Apply update function
-	if err := update(metadata); err != nil {
-		return fmt.Errorf("failed to apply metadata update: %w", err)
-	}
-
-	// Store updated metadata (last write wins)
-	return s3a.SetBucketMetadata(bucket, metadata)
+	return s3a.updateBucketEntry(context.Background(), bucket, func(entry *filer_pb.Entry) error {
+		metadata, err := bucketMetadataOf(bucket, entry)
+		if err != nil {
+			return fmt.Errorf("failed to get current bucket metadata: %w", err)
+		}
+		if err := update(metadata); err != nil {
+			return fmt.Errorf("failed to apply metadata update: %w", err)
+		}
+		entry.Content, err = metadata.marshal()
+		return err
+	})
 }
 
 // Helper functions for specific metadata operations using structured API

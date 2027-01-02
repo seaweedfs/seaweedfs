@@ -10,6 +10,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/admin/dash"
 	"github.com/seaweedfs/seaweedfs/weed/admin/view/app"
 	"github.com/seaweedfs/seaweedfs/weed/admin/view/layout"
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 )
@@ -77,6 +78,11 @@ func (h *PolicyHandlers) CreatePolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := policy_engine.ValidatePolicy(&req.Document.PolicyDocument); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid policy document: "+err.Error())
+		return
+	}
+
 	// Check if policy already exists
 	existingPolicy, err := h.adminServer.GetPolicy(req.Name)
 	if err != nil {
@@ -90,6 +96,10 @@ func (h *PolicyHandlers) CreatePolicy(w http.ResponseWriter, r *http.Request) {
 
 	// Create the policy
 	err = h.adminServer.CreatePolicy(req.Name, req.Document.PolicyDocument)
+	if errors.Is(err, credential.ErrPolicyAlreadyExists) {
+		writeJSONError(w, http.StatusConflict, "Policy with this name already exists")
+		return
+	}
 	if err != nil {
 		glog.Errorf("Failed to create policy %s: %v", req.Name, err)
 		writeJSONError(w, http.StatusInternalServerError, "Failed to create policy: "+err.Error())
@@ -136,6 +146,11 @@ func (h *PolicyHandlers) UpdatePolicy(w http.ResponseWriter, r *http.Request) {
 	var req dash.UpdatePolicyRequest
 	if err := decodeJSONBody(newJSONMaxReader(w, r), &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "Invalid request: "+err.Error())
+		return
+	}
+
+	if err := policy_engine.ValidatePolicy(&req.Document.PolicyDocument); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid policy document: "+err.Error())
 		return
 	}
 
@@ -252,6 +267,11 @@ func (h *PolicyHandlers) ValidatePolicy(w http.ResponseWriter, r *http.Request) 
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Statement %d: cannot specify both Principal and NotPrincipal", i+1))
 			return
 		}
+	}
+
+	if err := policy_engine.ValidatePolicy(&req.Document.PolicyDocument); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid policy document: "+err.Error())
+		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{

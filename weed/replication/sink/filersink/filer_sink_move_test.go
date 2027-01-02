@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -46,6 +47,9 @@ type moveCluster struct {
 	onCopy func()
 	// onLinkRead runs once, when a hard-linked file's record is read
 	onLinkRead func()
+	// onDelete runs once, when a delete arrives
+	onDelete func()
+	deletes  []*filer_pb.DeleteEntryRequest
 	// misses tells whether a lookup of a volume id, or a read of a file id, finds nothing
 	misses func(id string) bool
 }
@@ -78,7 +82,7 @@ func (c *moveCluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *moveCluster) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{}, nil
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets"}, nil
 }
 
 func (c *moveCluster) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
@@ -126,12 +130,17 @@ func (c *moveCluster) KvGet(_ context.Context, req *filer_pb.KvGetRequest) (*fil
 	if onLinkRead != nil {
 		onLinkRead()
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return &filer_pb.KvGetResponse{Value: c.links[string(req.Key)]}, nil
 }
 
 func (c *moveCluster) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	c.put(req.Directory, req.Entry)
-	return &filer_pb.CreateEntryResponse{}, nil
+	if req.OExcl { // a further name of the file as it is
+		return &filer_pb.CreateEntryResponse{}, nil
+	}
+	return &filer_pb.CreateEntryResponse{}, c.putLinked(req.Entry)
 }
 
 func (c *moveCluster) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
@@ -148,7 +157,7 @@ func (c *moveCluster) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRe
 		}
 	}
 	c.put(req.Directory, req.Entry)
-	return &filer_pb.UpdateEntryResponse{}, nil
+	return &filer_pb.UpdateEntryResponse{}, c.putLinked(req.Entry)
 }
 
 func (c *moveCluster) AtomicRenameEntry(_ context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
@@ -159,6 +168,10 @@ func (c *moveCluster) AtomicRenameEntry(_ context.Context, req *filer_pb.AtomicR
 	entry := c.at(oldPath)
 	if entry == nil {
 		return nil, fmt.Errorf("%s not found", oldPath)
+	}
+	newPath := req.NewDirectory + "/" + req.NewName
+	if target := c.at(newPath); target != nil && (target.IsDirectory != entry.IsDirectory || c.holdsEntries(newPath)) {
+		return nil, fmt.Errorf("%s move error: refused for what is at %s", oldPath, newPath)
 	}
 	c.mu.Lock()
 	c.moved = append(c.moved, proto.Clone(entry).(*filer_pb.Entry))
@@ -186,6 +199,20 @@ func (c *moveCluster) put(dir string, entry *filer_pb.Entry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.entries[dir+"/"+entry.Name] = proto.Clone(entry).(*filer_pb.Entry)
+}
+
+// putLinked stores what all names of a hard-linked file share, as filers do.
+func (c *moveCluster) putLinked(entry *filer_pb.Entry) error {
+	if len(entry.HardLinkId) == 0 {
+		return nil
+	}
+	entry = proto.Clone(entry).(*filer_pb.Entry)
+	filer_pb.BeforeEntrySerialization(entry.Chunks)
+	record, err := filer.FromPbEntry("/dst", entry).EncodeAttributesAndChunks()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.links[string(entry.HardLinkId)] = record
+	return err
 }
 
 func (c *moveCluster) at(path string) *filer_pb.Entry {
@@ -607,7 +634,10 @@ func TestMoveEntryOfUnfinishedCopyFollowsSource(t *testing.T) {
 	})
 	t.Run("lookup fails", func(t *testing.T) {
 		target, fs := newMoveCluster(t, func(dir, name string) (*filer_pb.Entry, error) {
-			return nil, errors.New("store unavailable")
+			if name == "m" {
+				return nil, errors.New("store unavailable")
+			}
+			return nil, filer_pb.ErrNotFound
 		})
 		target.put("/dst", copyOf(unfinished))
 		require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", dated, renamed, nil))
@@ -693,4 +723,123 @@ func TestMoveEntryWaitsAgainForManifestMissingLater(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A log that is rotated: its name is another file by the time the sync gets to
+// the events of the first one, or gets them once more after a restart.
+func TestRotatedFileKeepsItsContent(t *testing.T) {
+	numbered := func(entry *filer_pb.Entry, inode uint64) *filer_pb.Entry {
+		entry.Attributes.Inode, entry.Attributes.Crtime = inode, entry.Attributes.Mtime
+		return entry
+	}
+	first, rotated, second := numbered(sourceFile("log", 100, 100, "ab"), 1), numbered(sourceFile("log.1", 100, 100, "ab"), 1), numbered(sourceFile("log", 200, 200, "x"), 2)
+	folder := func(name string, mtime int64, inode uint64) *filer_pb.Entry {
+		return numbered(&filer_pb.Entry{Name: name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: mtime}}, inode)
+	}
+	live := map[string]*filer_pb.Entry{"log": second, "log.1": rotated, "d": folder("d", 200, 4), "d.1": folder("d.1", 100, 3)}
+	source := func(dir, name string) (*filer_pb.Entry, error) {
+		if entry := live[name]; entry != nil && dir == "/src" {
+			return entry, nil
+		}
+		return nil, filer_pb.ErrNotFound
+	}
+	for name, onTarget := range map[string][]*filer_pb.Entry{
+		"the sync is behind":              nil,
+		"events once more":                {copyOf(second), copyOf(rotated)},
+		"stopped before the first rename": {copyOf(first)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			target, fs := newMoveCluster(t, source)
+			for _, entry := range onTarget {
+				target.put("/dst", entry)
+			}
+			require.NoError(t, fs.CreateEntry("/dst/log", first, nil))
+			require.NoError(t, fs.MoveEntry("/dst/log", "/dst/log.1", first, rotated, nil))
+			require.Equal(t, []string{moveChunk("a", 0).FileId, moveChunk("b", 1).FileId}, target.sourcesAt("/dst/log.1"))
+			require.NoError(t, fs.CreateEntry("/dst/log", second, nil))
+			require.Equal(t, []string{moveChunk("x", 0).FileId}, target.sourcesAt("/dst/log"))
+		})
+	}
+	t.Run("written over an older file on the target", func(t *testing.T) {
+		dated := numbered(sourceFile("old", 50, 50, "ab"), 5)
+		target, fs := newMoveCluster(t, liveAt(dated))
+		onTarget := copyOf(sourceFile("log", 100, 100, "ab"))
+		onTarget.Attributes.Crtime = 10
+		target.put("/dst", onTarget)
+		require.NoError(t, fs.MoveEntry("/dst/log", "/dst/old", numbered(sourceFile("log", 50, 50, "ab"), 5), dated, nil))
+		require.Nil(t, target.at("/dst/log"), "the old name stayed")
+		require.NotNil(t, target.at("/dst/old"))
+	})
+	for name, onTarget := range map[string]string{"": "ab", ", and the copy of the first is unfinished": "a"} {
+		t.Run("the next file has an older mtime"+name, func(t *testing.T) {
+			// cp -p made it after the first one got an older mtime too and was renamed
+			dated, next := numbered(sourceFile("log.1", 50, 50, "ab"), 1), numbered(sourceFile("log", 40, 40, "x"), 2)
+			dated.Attributes.Crtime, dated.Attributes.Ctime, next.Attributes.Crtime = 100, 210, 220
+			target, fs := newMoveCluster(t, func(dir, name string) (*filer_pb.Entry, error) {
+				if name == "log" {
+					return next, nil
+				}
+				return liveAt(dated)(dir, name)
+			})
+			target.put("/dst", copyOf(numbered(sourceFile("log", 100, 100, onTarget), 1)))
+			old := proto.Clone(dated).(*filer_pb.Entry)
+			old.Name = "log"
+			require.NoError(t, fs.MoveEntry("/dst/log", "/dst/log.1", old, dated, nil))
+			require.NoError(t, fs.CreateEntry("/dst/log", next, nil))
+			require.Equal(t, []string{moveChunk("x", 0).FileId}, target.sourcesAt("/dst/log"))
+			require.Equal(t, []string{moveChunk("a", 0).FileId, moveChunk("b", 1).FileId}, target.sourcesAt("/dst/log.1"))
+		})
+	}
+	for _, kind := range []string{"inline", "empty", "folded"} {
+		t.Run("the next file has an older mtime, and the first is "+kind, func(t *testing.T) {
+			ids := ""
+			if kind == "folded" {
+				ids = "ab"
+			}
+			held, next := numbered(sourceFile("log", 100, 100, ids), 1), numbered(sourceFile("log", 40, 40, "x"), 2)
+			if kind == "inline" {
+				held.Content = []byte("first")
+			}
+			old := proto.Clone(held).(*filer_pb.Entry)
+			old.Attributes.Mtime, old.Attributes.Ctime = 50, 210
+			moved := proto.Clone(old).(*filer_pb.Entry)
+			moved.Name = "log.1"
+			target, fs := newMoveCluster(t, func(dir, name string) (*filer_pb.Entry, error) {
+				if name == "log" {
+					return next, nil
+				}
+				return liveAt(moved)(dir, name)
+			})
+			onTarget := copyOf(held)
+			if kind == "folded" {
+				onTarget = foldedBy(t, target, onTarget)
+			}
+			target.put("/dst", onTarget)
+			require.NoError(t, fs.MoveEntry("/dst/log", "/dst/log.1", old, moved, nil))
+			require.NoError(t, fs.CreateEntry("/dst/log", next, nil))
+			require.Equal(t, []string{moveChunk("x", 0).FileId}, target.sourcesAt("/dst/log"))
+			first := target.at("/dst/log.1")
+			require.NotNil(t, first)
+			require.Equal(t, held.Content, first.Content)
+			require.Equal(t, len(onTarget.Chunks), len(first.Chunks))
+		})
+	}
+	t.Run("a symlink has the name of an empty file now", func(t *testing.T) {
+		empty := numbered(sourceFile("old", 50, 50, ""), 5)
+		target, fs := newMoveCluster(t, liveAt(empty))
+		link := numbered(sourceFile("log", 100, 100, ""), 6)
+		link.Attributes.FileMode, link.Attributes.SymlinkTarget = uint32(os.ModeSymlink|0o777), "x"
+		target.put("/dst", link)
+		target.put("/dst", empty)
+		require.NoError(t, fs.MoveEntry("/dst/log", "/dst/old", numbered(sourceFile("log", 50, 50, ""), 5), empty, nil))
+		require.NotNil(t, target.at("/dst/log"), "the symlink was moved")
+		require.Empty(t, target.at("/dst/old").Attributes.SymlinkTarget)
+	})
+	t.Run("folder", func(t *testing.T) {
+		target, fs := newMoveCluster(t, source)
+		target.put("/dst", live["d"])
+		require.NoError(t, fs.MoveEntry("/dst/d", "/dst/d.1", folder("d", 100, 3), live["d.1"], nil))
+		require.NotNil(t, target.at("/dst/d"), "the folder that has the name now was moved")
+		require.NotNil(t, target.at("/dst/d.1"))
+	})
 }

@@ -15,7 +15,8 @@ type LifecycleWorkloadPlanTickResult struct {
 	Plans                   []lifecycle.BlockVolumeWorkloadPlan
 	SkippedMissingVolume    int
 	SkippedMissingInventory int
-	Unplanned               map[string]error // why a volume of SkippedMissingInventory has no plan
+	Unplanned               map[string]error                    // why a volume of SkippedMissingInventory has no plan
+	Held                    []lifecycle.BlockVolumeWorkloadPlan // the ones of them whose Deployments and ports are known
 }
 
 // RunLifecycleWorkloadPlanTick converts desired lifecycle state into
@@ -41,7 +42,7 @@ func (h *Host) RunLifecycleWorkloadPlanTick(cfg lifecycle.WorkloadPlanConfig) (L
 	}
 	result := LifecycleWorkloadPlanTickResult{Unplanned: make(map[string]error)}
 	var pending []pendingPlan
-	var plans []*lifecycle.BlockVolumeWorkloadPlan
+	var plans, held []*lifecycle.BlockVolumeWorkloadPlan
 	for _, placement := range stores.Placements.ListPlacements() {
 		volume, ok := volumeByID[placement.VolumeID]
 		if !ok || stores.Deletions.Reserved(placement.VolumeID) {
@@ -54,8 +55,12 @@ func (h *Host) RunLifecycleWorkloadPlanTick(cfg lifecycle.WorkloadPlanConfig) (L
 			result.Unplanned[placement.VolumeID] = err
 			// Its Deployments stay and listen where they did: it takes part in
 			// the assignment, so that no other volume gets its ports.
-			if plan, err := lifecycle.PlanBlockVolumeWorkloads(volume, placement, withGoneServers(nodes, placement), cfg); err == nil {
+			servers, known := withGoneServers(nodes, placement)
+			if plan, err := lifecycle.PlanBlockVolumeWorkloads(volume, placement, servers, cfg); err == nil {
 				plans = append(plans, &plan)
+				if known {
+					held = append(held, &plan)
+				}
 			}
 			continue
 		}
@@ -68,6 +73,9 @@ func (h *Host) RunLifecycleWorkloadPlanTick(cfg lifecycle.WorkloadPlanConfig) (L
 		result.PlannedVolumes++
 	}
 	newWorkloadPortAllocator().assignAll(plans)
+	for _, plan := range held {
+		result.Held = append(result.Held, *plan)
+	}
 	for _, item := range pending {
 		result.Plans = append(result.Plans, *item.plan)
 		if item.materialize {
@@ -87,23 +95,25 @@ func (h *Host) RunLifecycleWorkloadPlanTick(cfg lifecycle.WorkloadPlanConfig) (L
 // withGoneServers adds the servers of the placement that left the inventory. The
 // pods use the network of their node, so one with the address of a server that is
 // left was on the same node. One without such a server gets a node of its own, as
-// its id can be the name of another server's node.
-func withGoneServers(nodes []lifecycle.NodeRegistration, placement lifecycle.PlacementIntent) []lifecycle.NodeRegistration {
-	known := make(map[string]bool)
+// its id can be the name of another server's node. known is false if the placement
+// does not say which ports the volume has on one of them.
+func withGoneServers(nodes []lifecycle.NodeRegistration, placement lifecycle.PlacementIntent) (all []lifecycle.NodeRegistration, known bool) {
+	registered := make(map[string]bool)
 	byHost := make(map[string]lifecycle.NodeRegistration)
 	for _, node := range nodes {
-		known[node.ServerID] = true
+		registered[node.ServerID] = true
 		for _, addr := range []string{node.Addr, node.CtrlAddr, node.DataAddr} {
 			if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
 				byHost[host] = node
 			}
 		}
 	}
-	all := append([]lifecycle.NodeRegistration(nil), nodes...)
+	all, known = append(all, nodes...), true
 	for _, slot := range placement.Slots {
-		if known[slot.ServerID] {
+		if registered[slot.ServerID] {
 			continue
 		}
+		known = known && slot.DataAddr != "" && slot.CtrlAddr != "" && slot.ISCSIListenPort != 0 && slot.NVMeListenPort != 0
 		gone := lifecycle.NodeRegistration{Labels: map[string]string{lifecycle.KubernetesNodeNameLabel: "gone:" + slot.ServerID}}
 		for _, addr := range []string{slot.CtrlAddr, slot.DataAddr} {
 			if host, _, err := net.SplitHostPort(addr); err == nil {
@@ -118,7 +128,7 @@ func withGoneServers(nodes []lifecycle.NodeRegistration, placement lifecycle.Pla
 		gone.ServerID = slot.ServerID
 		all = append(all, gone)
 	}
-	return all
+	return all, known
 }
 
 type workloadPortAllocator struct {

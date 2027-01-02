@@ -21,6 +21,10 @@ func TestCloneClusterContextKeepsEveryField(t *testing.T) {
 			m.Mutable(fd).Map().Set(protoreflect.ValueOfString("k").MapKey(), protoreflect.ValueOfString("v"))
 		case fd.IsList() && fd.Kind() == protoreflect.StringKind:
 			m.Mutable(fd).List().Append(protoreflect.ValueOfString(string(fd.Name())))
+		case fd.IsList() && fd.Kind() == protoreflect.MessageKind:
+			m.Mutable(fd).List().AppendMutable()
+		case fd.Kind() == protoreflect.StringKind:
+			m.Set(fd, protoreflect.ValueOfString(string(fd.Name())))
 		default:
 			t.Fatalf("field %s has a shape this test does not fill; extend it", fd.Name())
 		}

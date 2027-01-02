@@ -47,9 +47,9 @@ const (
 // MaxJobsPerDetection=1) only one worker is ever active, so the cluster
 // budget must go to that worker undivided. For parallel-dispatch jobs the
 // budget divides across the actually-running set, not across every
-// capable worker. The divisor is min(executors, maxJobsPerDetection),
-// clamped to ≥1.
-func (r *Plugin) decorateClusterContextForJob(cc *plugin_pb.ClusterContext, jobType string, adminConfigValues map[string]*plugin_pb.ConfigValue, maxJobsPerDetection int) *plugin_pb.ClusterContext {
+// capable worker. The divisor is min(executors*jobsPerWorker,
+// maxJobsPerDetection), clamped to ≥1: each job has a limiter of its own.
+func (r *Plugin) decorateClusterContextForJob(cc *plugin_pb.ClusterContext, jobType string, adminConfigValues map[string]*plugin_pb.ConfigValue, maxJobsPerDetection, jobsPerWorker int) *plugin_pb.ClusterContext {
 	if cc == nil {
 		return cc
 	}
@@ -74,7 +74,7 @@ func (r *Plugin) decorateClusterContextForJob(cc *plugin_pb.ClusterContext, jobT
 	// Divide by the number of *concurrently-running* workers, not the
 	// number of capable ones. A singleton job (maxJobs=1) gets the full
 	// budget on its single active worker.
-	activeWorkers := executors
+	activeWorkers := executors * max(1, jobsPerWorker)
 	if maxJobsPerDetection > 0 && maxJobsPerDetection < activeWorkers {
 		activeWorkers = maxJobsPerDetection
 	}
@@ -117,6 +117,8 @@ func cloneClusterContext(in *plugin_pb.ClusterContext) *plugin_pb.ClusterContext
 		VolumeGrpcAddresses: in.VolumeGrpcAddresses,
 		S3GrpcAddresses:     in.S3GrpcAddresses,
 		LanceNamespaceUrls:  in.LanceNamespaceUrls,
+		FilerGroup:          in.FilerGroup,
+		FilerGroups:         in.FilerGroups,
 	}
 	if in.Metadata != nil {
 		out.Metadata = make(map[string]string, len(in.Metadata))

@@ -92,19 +92,13 @@ func (c *commandS3BucketOwner) Do(args []string, commandEnv *CommandEnv, writer 
 
 		// If -owner is provided, set the owner
 		if owner != "" {
-			if entry.Extended == nil {
-				entry.Extended = make(map[string][]byte)
-			}
-			entry.Extended[s3_constants.AmzIdentityId] = []byte(owner)
-			// The S3 API derives the owning account from this identity when no
-			// account id is recorded; a leftover one would keep the old owner.
-			delete(entry.Extended, s3_constants.ExtAmzOwnerKey)
 			fmt.Fprintf(writer, "Setting owner of bucket %s to: %s\n", *bucketName, owner)
-
-			// Update the entry
-			if _, err := client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
-				Directory: filerBucketsPath,
-				Entry:     entry,
+			if err := filer_pb.MutateEntry(context.Background(), client, filerBucketsPath, *bucketName, func(entry *filer_pb.Entry) error {
+				entry.Extended[s3_constants.AmzIdentityId] = []byte(owner)
+				// The S3 API derives the owning account from this identity when no
+				// account id is recorded; a leftover one would keep the old owner.
+				delete(entry.Extended, s3_constants.ExtAmzOwnerKey)
+				return nil
 			}); err != nil {
 				return fmt.Errorf("failed to update bucket: %w", err)
 			}
@@ -115,16 +109,11 @@ func (c *commandS3BucketOwner) Do(args []string, commandEnv *CommandEnv, writer 
 
 		// If -delete is provided, remove the owner
 		if *deleteOwner {
-			if entry.Extended != nil {
+			fmt.Fprintf(writer, "Removing owner from bucket %s\n", *bucketName)
+			if err := filer_pb.MutateEntry(context.Background(), client, filerBucketsPath, *bucketName, func(entry *filer_pb.Entry) error {
 				delete(entry.Extended, s3_constants.AmzIdentityId)
 				delete(entry.Extended, s3_constants.ExtAmzOwnerKey)
-			}
-			fmt.Fprintf(writer, "Removing owner from bucket %s\n", *bucketName)
-
-			// Update the entry
-			if _, err := client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
-				Directory: filerBucketsPath,
-				Entry:     entry,
+				return nil
 			}); err != nil {
 				return fmt.Errorf("failed to update bucket: %w", err)
 			}

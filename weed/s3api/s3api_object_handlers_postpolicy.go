@@ -1,13 +1,12 @@
 package s3api
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/dustin/go-humanize"
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy"
@@ -24,9 +24,22 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"golang.org/x/net/http/httpguts"
 )
 
+// postObjectUpload is a form upload whose policy is verified, up to its file.
+type postObjectUpload struct {
+	bucket, object string
+	identity       *Identity
+	formValues     http.Header
+	policyForm     policy.PostPolicyForm
+	redirectURL    *url.URL
+	file           *multipart.Part
+}
+
+// PostPolicyBucketHandler reads the form up to its file, which comes last, and
+// checks the policy. Only then the upload takes its slot and its file is read.
 func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.Request) {
 
 	// https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html
@@ -36,53 +49,42 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 
 	glog.V(3).Infof("PostPolicyBucketHandler %s", bucket)
 
-	reader, err := r.MultipartReader()
+	if refuseForMemoryPressure(w, r, memoryPressureWrite) {
+		return
+	}
+	filePart, formValues, err := readPostPolicyForm(r)
 	if err != nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedPOSTRequest)
 		return
 	}
-	form, err := reader.ReadForm(int64(5 * humanize.MiByte))
-	if err != nil {
-		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedPOSTRequest)
-		return
-	}
-	defer form.RemoveAll()
-
-	fileBody, fileName, fileContentType, fileSize, formValues, err := extractPostPolicyFormValues(form)
-	if err != nil {
-		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedPOSTRequest)
-		return
-	}
-	if fileBody == nil {
+	if filePart == nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrPOSTFileRequired)
 		return
 	}
-	defer fileBody.Close()
+	if _, sent := formValues["Key"]; !sent {
+		s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidRequest, "Bucket POST must contain a field named 'key'. If it is specified, please check the order of the fields.")
+		return
+	}
+	fileName := filePart.FileName()
 
 	formValues.Set("Bucket", bucket)
 
-	if fileName != "" && strings.Contains(formValues.Get("Key"), "${filename}") {
-		formValues.Set("Key", strings.Replace(formValues.Get("Key"), "${filename}", fileName, -1))
+	rawObject, fits := postObjectKey(formValues.Get("Key"), fileName)
+	if !fits {
+		s3err.WriteErrorResponse(w, r, s3err.ErrKeyTooLongError)
+		return
 	}
-	rawObject := formValues.Get("Key")
+	if rawObject != formValues.Get("Key") {
+		formValues.Set("Key", rawObject)
+	}
 	if rawObject == "" || !s3_constants.IsValidObjectKey(rawObject) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 		return
 	}
 	object := s3_constants.NormalizeObjectKey(rawObject)
-	if err := s3a.validateTableBucketObjectPath(bucket, object); err != nil {
-		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
-		return
-	}
-	if errCode := s3a.checkVersionFileWrite(bucket, object, "PostPolicyBucketHandler"); errCode != s3err.ErrNone {
-		s3err.WriteErrorResponse(w, r, errCode)
-		return
-	}
 
-	successRedirect := formValues.Get("success_action_redirect")
-	successStatus := formValues.Get("success_action_status")
 	var redirectURL *url.URL
-	if successRedirect != "" {
+	if successRedirect := formValues.Get("success_action_redirect"); successRedirect != "" {
 		redirectURL, err = url.Parse(successRedirect)
 		if err != nil {
 			s3err.WriteErrorResponse(w, r, s3err.ErrMalformedPOSTRequest)
@@ -92,8 +94,8 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 
 	// Verify policy signature. With auth off there are no keys to check it against, as on the other handlers.
 	var identity *Identity
-	errCode := s3err.ErrNone
 	if s3a.iam.isEnabled() {
+		var errCode s3err.ErrorCode
 		identity, errCode = s3a.iam.doesPolicySignatureMatch(r.Context(), formValues)
 		if errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, errCode))
@@ -129,21 +131,40 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 			s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrAccessDenied, err.Error())
 			return
 		}
+	}
 
-		// Ensure that the object size is within expected range, also the file size
-		// should not exceed the maximum single Put size (5 GiB)
-		lengthRange := postPolicyForm.Conditions.ContentLengthRange
-		if lengthRange.Valid {
-			if fileSize < lengthRange.Min {
-				s3err.WriteErrorResponse(w, r, s3err.ErrEntityTooSmall)
-				return
-			}
+	upload := &postObjectUpload{
+		bucket: bucket, object: object, identity: identity,
+		formValues: formValues, policyForm: postPolicyForm, redirectURL: redirectURL, file: filePart,
+	}
+	s3a.Limit(func(w http.ResponseWriter, r *http.Request) { s3a.storePostObject(w, r, upload) }, s3_constants.ACTION_WRITE)(w, r)
+}
 
-			if fileSize > lengthRange.Max {
-				s3err.WriteErrorResponse(w, r, s3err.ErrEntityTooLarge)
-				return
-			}
-		}
+func (s3a *S3ApiServer) storePostObject(w http.ResponseWriter, r *http.Request, upload *postObjectUpload) {
+	bucket, object, identity, formValues, postPolicyForm := upload.bucket, upload.object, upload.identity, upload.formValues, upload.policyForm
+
+	lengthRange := postPolicyForm.Conditions.ContentLengthRange
+	maxSize := int64(math.MaxInt64 - 1)
+	if lengthRange.Valid {
+		maxSize = min(maxSize, lengthRange.Max)
+	}
+	spool, fileSize, cleanup, err := filer.SpoolReader(upload.file, postFileMemory, maxSize)
+	defer cleanup()
+	switch {
+	case errors.Is(err, filer.ErrZipTooLarge):
+		rejectUnread(w, r, s3err.ErrEntityTooLarge)
+		return
+	case err != nil:
+		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedPOSTRequest)
+		return
+	case lengthRange.Valid && fileSize < lengthRange.Min:
+		s3err.WriteErrorResponse(w, r, s3err.ErrEntityTooSmall)
+		return
+	}
+	fileBody := io.NewSectionReader(spool, 0, fileSize)
+	// The chunk buffers get what the file in memory leaves of the charge.
+	if charged, ok := util.UploadCharge(r.Context()); ok && fileSize <= postFileMemory {
+		r = r.WithContext(util.WithUploadCharge(r.Context(), charged-fileSize))
 	}
 
 	// An unsigned form, which passes with auth off, has no s3:authType, like any other unsigned request.
@@ -154,8 +175,8 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	// Get ContentType from post formData
 	// Otherwise from formFile ContentType
 	contentType := formValues.Get("Content-Type")
-	if contentType == "" {
-		contentType = fileContentType
+	if contentType == "" && upload.file.FileName() != "" {
+		contentType = upload.file.Header.Get("Content-Type")
 	}
 	r.Header.Set("Content-Type", contentType)
 
@@ -182,30 +203,51 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	// The checks at the commit look at the tags again if a policy of the identity does.
+	tagUseCtx, _ := policy_engine.WithObjectTagUse(policyReq.Context())
+	policyReq = policyReq.WithContext(tagUseCtx)
 	if errCode := s3a.iam.AuthorizeObjectWrite(policyReq, identity, bucket, object); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, errCode))
 		return
 	}
 	// An acl or x-amz-grant-* form field rides onto the upload as ACL headers,
 	// which the PUT path only applies under s3:PutObjectAcl.
-	if postRequestsAcl(r) {
+	if requestsAcl(r) {
 		if errCode := s3a.iam.AuthorizeObjectAclWrite(policyReq, identity, bucket, object); errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, errCode))
 			return
 		}
 	}
 
+	// After the authorization, as the answers tell what the bucket holds.
+	if err := s3a.validateTableBucketObjectPath(bucket, object); err != nil {
+		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+		return
+	}
+	if errCode := s3a.checkVersionFileWrite(bucket, object, "PostPolicyBucketHandler"); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
 	// Refuse the forwarded fields before a missing bucket is auto-created.
+	if errCode := ValidateRequestEncryption(r.Header); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	if _, errCode := validatePutHeaders(r); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
 
+	if errCode := s3a.checkNewBucket(policyReq, object); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	versioningState, err := s3a.getVersioningState(bucket)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			// Auto-create bucket if it doesn't exist (requires Admin permission)
-			if !s3a.handleAutoCreateBucket(w, r, bucket, "PostPolicyBucketHandler") {
+			if !s3a.handleAutoCreateBucket(w, withPolicyRequest(r, policyReq), bucket, object, "PostPolicyBucketHandler") {
 				return
 			}
 			// Re-fetch versioning state to handle race conditions where
@@ -223,7 +265,7 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
-	if !s3a.iam.isEnabled() && postRequestsAcl(r) {
+	if requestsAcl(r) {
 		if errCode := s3a.checkPutObjectACLPolicy(policyReq, bucket, object); errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
@@ -234,6 +276,7 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	r = withPolicyRequest(r, policyReq)
 	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
 	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 		glog.Errorf("PostPolicyBucketHandler: object lock state for bucket %s: %v", bucket, err)
@@ -258,7 +301,7 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	case isDirectoryMarker:
 		var tagSet map[string]string
 		if tagSet, errCode = validatePutHeaders(r); errCode == s3err.ErrNone {
-			etag, errCode, sseMetadata = s3a.putDirectoryMarker(r, bucket, object, fileBody, tagSet, objectLockEnabled)
+			etag, errCode, sseMetadata = s3a.putDirectoryMarker(r, bucket, object, fileBody, tagSet)
 		}
 	case versioningState == s3_constants.VersioningEnabled:
 		versionId, etag, errCode, sseMetadata = s3a.putVersionedObject(r, bucket, object, fileBody, contentType)
@@ -284,7 +327,7 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		Size: size, ETag: etag, VersionID: versionId, LogTsNs: logTsNs,
 	})
 
-	if successRedirect != "" {
+	if redirectURL := upload.redirectURL; redirectURL != nil {
 		redirectURL.RawQuery = getRedirectPostRawQuery(redirectURL.RawQuery, bucket, object, etag)
 		w.Header().Set("Location", redirectURL.String())
 		s3err.WriteEmptyResponse(w, r, http.StatusSeeOther)
@@ -303,7 +346,7 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	w.Header().Set("Location", location)
 
 	// Decide what http response to send depending on success_action_status parameter
-	switch successStatus {
+	switch formValues.Get("success_action_status") {
 	case "201":
 		resp := PostResponse{
 			Bucket:   bucket,
@@ -391,7 +434,7 @@ func applyPostPolicyFormHeaders(r *http.Request, formValues http.Header) s3err.E
 		tags := url.Values{}
 		if value := formValues.Get("Tagging"); value != "" {
 			tagging := &Tagging{}
-			if err := xml.Unmarshal([]byte(value), tagging); err != nil {
+			if err := unmarshalXML([]byte(value), tagging); err != nil {
 				return s3err.ErrMalformedXML
 			}
 			// Add keeps a repeated key, which the upload then rejects.
@@ -413,10 +456,14 @@ func applyPostPolicyFormHeaders(r *http.Request, formValues http.Header) s3err.E
 // postObjectHeaders are the standard headers the upload stores on the object.
 var postObjectHeaders = []string{"Cache-Control", "Expires", "Content-Disposition", "Content-Encoding", "Content-Language"}
 
-// validHeaderValues rejects form values carrying control characters, which a
-// real PUT could not send and which would corrupt the volume upload framing.
+// validHeaderValues rejects form fields that a real PUT could not send: values
+// with control characters would corrupt the volume upload framing, and a name
+// can turn into that of another header once it is in lower case.
 func validHeaderValues(h http.Header) bool {
-	for _, values := range h {
+	for name, values := range h {
+		if !httpguts.ValidHeaderFieldName(name) {
+			return false
+		}
 		for _, v := range values {
 			if !httpguts.ValidHeaderFieldValue(v) {
 				return false
@@ -428,8 +475,8 @@ func validHeaderValues(h http.Header) bool {
 
 var postAclHeaders = []string{s3_constants.AmzCannedAcl, s3_constants.AmzAclFullControl, s3_constants.AmzAclRead, s3_constants.AmzAclReadAcp, s3_constants.AmzAclWrite, s3_constants.AmzAclWriteAcp}
 
-// postRequestsAcl reports whether the POST form fields promoted an ACL.
-func postRequestsAcl(r *http.Request) bool {
+// requestsAcl reports whether the headers, or the form fields promoted to them, set an ACL.
+func requestsAcl(r *http.Request) bool {
 	for _, header := range postAclHeaders {
 		if r.Header.Get(header) != "" {
 			return true
@@ -438,117 +485,81 @@ func postRequestsAcl(r *http.Request) bool {
 	return false
 }
 
-// Extract form fields and file data from a HTTP POST Policy
-func extractPostPolicyFormValues(form *multipart.Form) (filePart io.ReadCloser, fileName, fileContentType string, fileSize int64, formValues http.Header, err error) {
-	// / HTML Form values
-	fileName = ""
-	fileContentType = ""
-
-	// Canonicalize the form values into http.Header.
+// readPostPolicyForm reads the fields of a form up to its file, which it returns
+// unread, or nil without one. As in S3, fields behind the file do not count.
+func readPostPolicyForm(r *http.Request) (filePart *multipart.Part, formValues http.Header, err error) {
+	// A shallow copy, so that r keeps the body that an error response drains.
+	limited := r.WithContext(r.Context())
+	fields := &io.LimitedReader{R: r.Body, N: maxPostFieldsSize}
+	limited.Body = io.NopCloser(fields)
+	reader, err := limited.MultipartReader()
+	if err != nil {
+		return nil, nil, err
+	}
 	formValues = make(http.Header)
-	for k, v := range form.Value {
-		formValues[http.CanonicalHeaderKey(k)] = v
-	}
-
-	// A part is a field by its name, whether or not it carries a filename; only
-	// the one named "file" is the upload. ReadForm keeps those with a filename
-	// apart from the values.
-	var fileHeaders []*multipart.FileHeader
-	var fieldBytes int64
-	for k, headers := range form.File {
-		name := http.CanonicalHeaderKey(k)
-		if name == "File" {
-			fileHeaders = headers
-			continue
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			return nil, formValues, nil
 		}
-		for _, header := range headers {
-			if fieldBytes += header.Size; header.Size > maxPostFieldSize || fieldBytes > maxPostFileFieldsSize {
-				return nil, "", "", 0, nil, errors.New("Data size larger than expected")
+		if err != nil {
+			return nil, nil, err
+		}
+		// A part is a field by its name, whether or not it carries a filename.
+		switch name := http.CanonicalHeaderKey(part.FormName()); name {
+		case "":
+		case "File":
+			fields.N = math.MaxInt64
+			return part, formValues, nil
+		default:
+			value, err := io.ReadAll(part)
+			if err != nil {
+				return nil, nil, err
 			}
-			value, readErr := readPostFormPart(header)
-			if readErr != nil {
-				return nil, "", "", 0, nil, readErr
-			}
-			formValues.Add(name, value)
+			formValues[name] = append(formValues[name], string(value))
 		}
 	}
-
-	// Validate form values.
-	if err = validateFormFieldSize(formValues); err != nil {
-		return nil, "", "", 0, nil, err
-	}
-
-	// this means that filename="" was not specified for file key and Go has
-	// an ugly way of handling this situation. Refer here
-	// https://golang.org/src/mime/multipart/formdata.go#L61
-	if len(fileHeaders) == 0 {
-		values, sent := formValues["File"]
-		if !sent {
-			return nil, "", "", 0, formValues, nil
-		}
-		var b = &bytes.Buffer{}
-		for _, v := range values {
-			b.WriteString(v)
-		}
-		fileSize = int64(b.Len())
-		filePart = io.NopCloser(b)
-		return filePart, fileName, fileContentType, fileSize, formValues, nil
-	}
-
-	// Fetch fileHeader which has the uploaded file information
-	fileHeader := fileHeaders[0]
-	// Set filename
-	fileName = fileHeader.Filename
-	// Set contentType
-	fileContentType = fileHeader.Header.Get("Content-Type")
-	// Open the uploaded part
-	filePart, err = fileHeader.Open()
-	if err != nil {
-		return nil, "", "", 0, nil, err
-	}
-	// Compute file size
-	fileSize, err = filePart.(io.Seeker).Seek(0, 2)
-	if err != nil {
-		return nil, "", "", 0, nil, err
-	}
-	// Reset Seek to the beginning
-	_, err = filePart.(io.Seeker).Seek(0, 0)
-	if err != nil {
-		return nil, "", "", 0, nil, err
-	}
-	return filePart, fileName, fileContentType, fileSize, formValues, nil
 }
 
 const (
-	// maxPostFieldSize is the most one form field may hold.
-	maxPostFieldSize = int64(1 * humanize.MiByte)
-	// maxPostFileFieldsSize bounds the fields sent with a filename together,
-	// which ReadForm does not count against its memory limit.
-	maxPostFileFieldsSize = int64(10 * humanize.MiByte)
+	// maxPostFieldsSize bounds the form up to its file, which is kept in memory
+	// before the signature is checked. Go reads request headers up to this size, too.
+	maxPostFieldsSize = int64(1 * humanize.MiByte)
+	// postFileMemory is how much of the file is kept in memory. A larger one goes
+	// to a temp file.
+	postFileMemory = int64(5 * humanize.MiByte)
 )
 
-func readPostFormPart(header *multipart.FileHeader) (string, error) {
-	part, err := header.Open()
-	if err != nil {
-		return "", err
+// postObjectKey puts fileName in the place of each ${filename} in key, unless
+// that makes the key longer than one can be.
+func postObjectKey(key, fileName string) (object string, fits bool) {
+	const variable = "${filename}"
+	size := int64(len(key))
+	if fileName != "" {
+		size += int64(strings.Count(key, variable)) * int64(len(fileName)-len(variable))
 	}
-	defer part.Close()
-	value, err := io.ReadAll(part)
-	return string(value), err
+	if size > s3_constants.MaxS3ObjectKeyLength {
+		return "", false
+	}
+	if fileName != "" {
+		key = strings.ReplaceAll(key, variable, fileName)
+	}
+	return key, true
 }
 
-// Validate form field size for s3 specification requirement.
-func validateFormFieldSize(formValues http.Header) error {
-	// Iterate over form values
-	for k := range formValues {
-		// Check if value's field exceeds S3 limit
-		if int64(len(formValues.Get(k))) > maxPostFieldSize {
-			return errors.New("Data size larger than expected")
-		}
-	}
+// isFormUpload tells a form upload by what its route matches.
+func isFormUpload(r *http.Request) bool {
+	return r.Method == http.MethodPost && strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data")
+}
 
-	// Success.
-	return nil
+// formUploadCharge is util.GatewayUploadCharge for a form: what is kept of its file
+// in memory, and the chunk buffers.
+func formUploadCharge(declared, chunk, limit int64) int64 {
+	charge := min(util.CountedUploadSize(declared, postFileMemory), postFileMemory) + util.GatewayUploadCharge(declared, chunk, 0)
+	if limit > 0 {
+		charge = min(charge, max(limit/2, 1))
+	}
+	return charge
 }
 
 // getRedirectPostRawQuery appends bucket, key and etag to the

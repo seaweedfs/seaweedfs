@@ -2,7 +2,7 @@
 # Model: siderolabs/extensions storage/drbd (verified against upstream).
 #
 # Drop this directory into a siderolabs/extensions checkout at
-# `storage/seaweedvfs/` (the release CI's talos-extension job does this), then:
+# `storage/seaweedvfs/`, then:
 #   make seaweedvfs PKGS=<your-talos-pkgs-tag> PUSH=true \
 #     REGISTRY=ghcr.io USERNAME=seaweedfs
 #

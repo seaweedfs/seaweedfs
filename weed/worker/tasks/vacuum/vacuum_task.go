@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -11,6 +13,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/worker_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_replica"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/worker/types"
 	"github.com/seaweedfs/seaweedfs/weed/worker/types/base"
 	"google.golang.org/grpc"
@@ -92,6 +97,9 @@ func (t *VacuumTask) Execute(ctx context.Context, params *worker_pb.TaskParams) 
 		}).Info("No replica meets vacuum criteria, skipping")
 		t.ReportProgress(100.0)
 		return nil
+	}
+	if targets, err = t.withoutMissedDeletes(ctx, targets); err != nil {
+		return err
 	}
 	t.vacuumTargets = targets
 
@@ -223,6 +231,30 @@ func (t *VacuumTask) checkVacuumEligibility(ctx context.Context) ([]string, map[
 	return eligible, ratios, nil
 }
 
+// withoutMissedDeletes brings the copies the deletes they missed, and returns
+// the targets that no longer hold the only record of one, as the master's
+// vacuum does.
+func (t *VacuumTask) withoutMissedDeletes(ctx context.Context, targets []string) ([]string, error) {
+	syncCtx, cancel := context.WithTimeout(ctx, t.vacuumTimeout(time.Minute))
+	defer cancel()
+	servers := make([]pb.ServerAddress, len(t.servers))
+	for i, server := range t.servers {
+		servers[i] = pb.ServerAddress(server)
+	}
+	_, safe, err := volume_replica.SyncMissedDeletes(syncCtx, t.grpcDialOption, needle.VolumeId(t.volumeID), t.collection, servers)
+	if err == nil {
+		return targets, nil
+	}
+	kept := slices.DeleteFunc(slices.Clone(targets), func(server string) bool {
+		return !slices.Contains(safe, pb.ServerAddress(server))
+	})
+	if len(kept) == 0 {
+		return nil, fmt.Errorf("not vacuuming volume %d, whose deletes are not on every copy: %w", t.volumeID, err)
+	}
+	glog.Warningf("vacuuming volume %d on %v only, its deletes are not on every copy: %v", t.volumeID, kept, err)
+	return kept, nil
+}
+
 // checkOneVacuumEligibility returns a replica's garbage ratio and whether it has
 // to stay as it is: as in the master's sweep, a read-only copy is compacted only
 // when low disk space is the one cause or it still takes deletes.
@@ -295,6 +327,11 @@ func (t *VacuumTask) performVacuum(ctx context.Context) error {
 		if err != nil {
 			glog.Errorf("vacuum commit on %s for volume %d: %v", server, t.volumeID, err)
 			commitErrors = append(commitErrors, fmt.Errorf("%s: %w", server, err))
+			if ctx.Err() != nil {
+				if err := t.cleanupOne(ctx, server); err != nil {
+					glog.Warningf("cleanup on %s for volume %d: %v", server, t.volumeID, err)
+				}
+			}
 			continue
 		}
 		if resp.GetIsReadOnly() {
@@ -410,15 +447,24 @@ func (t *VacuumTask) commitOne(ctx context.Context, server string) (*volume_serv
 	return resp, err
 }
 
+// compactionStopWait is how long a cleanup waits for a server to stop a
+// cancelled compaction, which it does at the next needle.
+const compactionStopWait = 10 * time.Second
+
 func (t *VacuumTask) cleanupOne(ctx context.Context, server string) error {
 	return operation.WithVolumeServerClient(false, pb.ServerAddress(server), t.grpcDialOption,
 		func(client volume_server_pb.VolumeServerClient) error {
-			cleanupCtx, cancel := context.WithTimeout(ctx, t.vacuumTimeout(time.Minute))
+			// ctx having ended may be why the compaction failed
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 			defer cancel()
-			_, err := client.VacuumVolumeCleanup(cleanupCtx, &volume_server_pb.VacuumVolumeCleanupRequest{
-				VolumeId: t.volumeID,
+			return util.RetryWithBackoff(cleanupCtx, "vacuum cleanup", compactionStopWait, func(err error) bool {
+				return strings.Contains(err.Error(), "is compacting")
+			}, func() error {
+				_, err := client.VacuumVolumeCleanup(cleanupCtx, &volume_server_pb.VacuumVolumeCleanupRequest{
+					VolumeId: t.volumeID,
+				})
+				return err
 			})
-			return err
 		})
 }
 

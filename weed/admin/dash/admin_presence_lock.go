@@ -4,24 +4,39 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient/exclusive_locks"
 )
 
-const adminPresenceClientName = "admin-server"
+const (
+	adminPresenceClientName = "admin-server"
 
+	// presenceReleaseTimeout is how long Stop waits for a master to take the lock
+	// back. The master drops a lock that is not renewed anyway.
+	presenceReleaseTimeout = 3 * time.Second
+)
+
+// adminPresenceLock tells the master that an admin server is connected. It asks
+// for the lock until it has it, and again when it is lost.
 type adminPresenceLock struct {
-	locker *exclusive_locks.ExclusiveLocker
-	stopCh chan struct{}
+	locker     *exclusive_locks.ExclusiveLocker
+	clientName string
+	stopCh     chan struct{}
 }
 
 func newAdminPresenceLock(masterClient *wdclient.MasterClient) *adminPresenceLock {
 	if masterClient == nil {
 		return nil
 	}
+	return newAdminLock(masterClient, cluster.AdminServerPresenceLockName, adminPresenceClientName)
+}
+
+func newAdminLock(masterClient *wdclient.MasterClient, lockName, clientName string) *adminPresenceLock {
 	return &adminPresenceLock{
-		locker: exclusive_locks.NewExclusiveLocker(masterClient, cluster.AdminServerPresenceLockName),
-		stopCh: make(chan struct{}),
+		locker:     exclusive_locks.NewExclusiveLocker(masterClient, lockName),
+		clientName: clientName,
+		stopCh:     make(chan struct{}),
 	}
 }
 
@@ -35,7 +50,7 @@ func (l *adminPresenceLock) Start() {
 		defer ticker.Stop()
 		for {
 			if !l.locker.IsLocked() {
-				l.locker.RequestLock(adminPresenceClientName)
+				l.locker.RequestLock(l.clientName)
 			}
 			select {
 			case <-l.stopCh:
@@ -55,7 +70,17 @@ func (l *adminPresenceLock) Stop() {
 	default:
 		close(l.stopCh)
 	}
-	if l.locker != nil {
+	if l.locker == nil || !l.locker.IsLocked() {
+		return
+	}
+	released := make(chan struct{})
+	go func() {
 		l.locker.ReleaseLock()
+		close(released)
+	}()
+	select {
+	case <-released:
+	case <-time.After(presenceReleaseTimeout):
+		glog.Warningf("no master took the admin presence lock back in %v, leaving it to expire", presenceReleaseTimeout)
 	}
 }

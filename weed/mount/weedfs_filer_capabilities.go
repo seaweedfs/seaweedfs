@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // filerCapsRecheck is how long a capability list that lacks the asked-for
@@ -122,8 +123,12 @@ func (wfs *WFS) filerNowHas(ctx context.Context, name string) bool {
 // entry where no listing shows it, unless it is asked to check the parents,
 // and then makes the directory again as well. While one of the filers is older,
 // all are asked: the create may go to that one.
+//
+// Any filer is asked for a granted prefix made in a made-up directory: the mount
+// has not found that one, and the filer may lack it. The filer then refuses the
+// create, as the token does not let it make the directory either.
 func (wfs *WFS) checkDirectoryOn(ctx context.Context, request *filer_pb.CreateEntryRequest) {
-	if !wfs.filerNowHas(ctx, filer_pb.OfEveryFiler(filer_pb.CapabilityCreateChecksDirectory)) {
+	if wfs.parents.Load().has(util.FullPath(request.Directory)) || !wfs.filerNowHas(ctx, filer_pb.OfEveryFiler(filer_pb.CapabilityCreateChecksDirectory)) {
 		request.SkipCheckParentDirectory = false
 	}
 }

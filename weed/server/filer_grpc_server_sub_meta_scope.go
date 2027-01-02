@@ -138,6 +138,10 @@ func (s scopedMetadataStream) send(resp *filer_pb.SubscribeMetadataResponse, sen
 	if !time.Now().Before(s.scope.ExpiresAt) {
 		return errMetadataSubscriptionExpired
 	}
+	// What is to be withheld can be in an entry.
+	if err := filer_pb.DecodeMetadataEventEntries(resp); err != nil {
+		return fmt.Errorf("decode entries of %s: %w", resp.Directory, err)
+	}
 	var scoped *filer_pb.SubscribeMetadataResponse
 	if s.filerScope != nil {
 		scoped = s.filerScope.filterEvent(resp)

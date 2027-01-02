@@ -26,12 +26,15 @@ const linkEntryAttempts = 30
 // then stores the new name, which is counted as it is stored. Ending between
 // the two leaves a file with one name and a count of one.
 func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryRequest) (*filer_pb.LinkEntryResponse, error) {
+	req.NewDirectory = cleanFolder(req.NewDirectory)
 	oldPath, newPath := util.NewFullPath(req.OldDirectory, req.OldName), util.NewFullPath(req.NewDirectory, req.NewName)
 	glog.V(4).InfofCtx(ctx, "LinkEntry %s -> %s", oldPath, newPath)
 
 	// The file's updates go to its write owner, whose store has them first.
 	if req.IsMoved {
-		if err := fs.checkForwardedWrite(ctx, entryRouteKey(oldPath)); err != nil {
+		if err := fs.awaitForwarderEvents(ctx, entryRouteKey(oldPath), func() bool {
+			return fs.lacksEntry(ctx, util.FullPath(req.NewDirectory)) || fs.lacksEntry(ctx, oldPath) || !fs.lacksEntry(ctx, newPath)
+		}); err != nil {
 			return nil, err
 		}
 	} else {
@@ -40,11 +43,11 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 		if handled, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
 			req.IsMoved = true
 			return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
-				forwarded, e := client.LinkEntry(withCallerAuthContext(ctx), req)
+				forwarded, e := client.LinkEntry(fs.withCallerAuthContext(ctx), req)
 				if e != nil {
 					return e
 				}
-				fs.awaitOwnerEvents(ctx, owner, forwardedWriteTsNs(forwarded.GetSource().GetMetadataEvent(), forwarded.GetSource().GetLogTsNs()))
+				fs.awaitLinkEvents(ctx, owner, newPath, forwarded.GetSource(), forwarded.GetCreated())
 				ownerResp = forwarded
 				return nil
 			})
@@ -130,6 +133,32 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 	return nil, status.Errorf(codes.Aborted, "%s keeps changing", oldPath)
 }
 
+// awaitLinkEvents waits until this filer has replayed a link that owner made: with
+// the file's event alone it knows of one name, and a delete of that name here would
+// take the chunks that the new one has.
+func (fs *FilerServer) awaitLinkEvents(ctx context.Context, owner pb.ServerAddress, newPath util.FullPath, source *filer_pb.UpdateEntryResponse, created *filer_pb.CreateEntryResponse) {
+	tsNs := forwardedWriteTsNs(source.GetMetadataEvent(), source.GetLogTsNs())
+	createdTsNs := forwardedWriteTsNs(created.GetMetadataEvent(), created.GetLogTsNs())
+	switch created.GetLogSignature() {
+	case source.GetLogSignature():
+		tsNs = max(tsNs, createdTsNs)
+	case 0, fs.filer.Signature: // not stored, or stored here
+	default: // the new name is a third filer's
+		if third := fs.writeOwner(entryRouteKey(newPath)); third != "" {
+			fs.awaitOwnerEvents(ctx, third, createdTsNs)
+		}
+		name := created.GetMetadataEvent().GetEventNotification().GetNewEntry()
+		if stored, err := fs.filer.Store.FindEntry(ctx, newPath); name == nil || err == nil && bytes.Equal(stored.HardLinkId, name.HardLinkId) {
+			break
+		}
+		// The rings differ, or the name is gone again.
+		if err := fs.awaitPeerEvents(ctx); err != nil {
+			glog.WarningfCtx(ctx, "answering a link without all changes of other filers: %v", err)
+		}
+	}
+	fs.awaitOwnerEvents(ctx, owner, tsNs)
+}
+
 // publishLinkCount logs the file once more when the event of its new name counts
 // too few. A filer with a store of its own made the name, and may not have heard
 // of the names before it. Its event is the newest of the file, so a mount would
@@ -174,7 +203,7 @@ func (fs *FilerServer) fileToLink(ctx context.Context, path util.FullPath, inode
 	if stored.IsDirectory || inode != 0 && shownInode(path, stored) != inode {
 		return nil, status.Errorf(codes.FailedPrecondition, "another file has the name %s", path)
 	}
-	if worm, err := fs.wormEnforcedForEntry(ctx, string(path)); err != nil {
+	if worm, err := fs.wormEnforcedForEntry(ctx, string(path), keptWriteOnce); err != nil {
 		return nil, err
 	} else if worm {
 		return nil, status.Errorf(codes.PermissionDenied, "%s is write once", path)

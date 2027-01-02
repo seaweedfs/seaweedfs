@@ -83,3 +83,40 @@ func TestConfirmAdjustment(t *testing.T) {
 	}
 
 }
+
+// A consumer that is back under its id has none of the partitions that it had before.
+func TestConsumerThatRejoinsGetsItsPartitionAgain(t *testing.T) {
+	market := NewMarket(partitions[:1], time.Minute)
+	defer market.ShutdownMarket()
+	offered := func() *Adjustment {
+		select {
+		case adjustment := <-market.AdjustmentChan:
+			return adjustment
+		case <-time.After(3 * time.Second):
+			t.Fatal("the consumer got no partition")
+			return nil
+		}
+	}
+	ack := func(by *ConsumerGroupInstance, isAssign bool) {
+		market.ConfirmAdjustment(&Adjustment{isAssign: isAssign, partition: partitions[0], consumer: by.InstanceId, instance: by})
+	}
+	assigned := func() *ConsumerGroupInstance {
+		market.mu.Lock()
+		defer market.mu.Unlock()
+		return market.partitions[partitions[0]].AssignedTo
+	}
+
+	old, rejoined := NewConsumerGroupInstance("1", 1), NewConsumerGroupInstance("1", 1)
+	market.AddConsumerInstance(old, 1)
+	offered()
+	ack(old, true)
+	market.RemoveConsumerInstance("1")
+	market.AddConsumerInstance(rejoined, 1)
+	offered()
+
+	ack(old, true)
+	assert.Nil(t, assigned(), "a late ack of the old stream counted for the new one")
+	ack(rejoined, true)
+	ack(old, false)
+	assert.Same(t, rejoined, assigned(), "a late ack of the old stream took the partition away")
+}

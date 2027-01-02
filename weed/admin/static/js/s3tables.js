@@ -265,7 +265,7 @@ function initS3TablesTables() {
     s3tablesTablePolicyModal = new bootstrap.Modal(document.getElementById('s3tablesTablePolicyModal'));
     s3tablesTagsModal = new bootstrap.Modal(document.getElementById('s3tablesTagsModal'));
 
-    registerS3TablesTablePolicyEditor('', '', '');
+    registerS3TablesTablePolicyEditor('');
     setupPolicyEditor('s3tablesTable');
 
     const dataContainer = document.getElementById('s3tables-tables-content');
@@ -287,7 +287,7 @@ function initS3TablesTables() {
             document.getElementById('s3tablesTablePolicyBucketArn').value = dataBucketArn;
             document.getElementById('s3tablesTablePolicyNamespace').value = dataNamespace;
             document.getElementById('s3tablesTablePolicyName').value = this.dataset.tableName || '';
-            registerS3TablesTablePolicyEditor(dataBucketArn, dataNamespace, this.dataset.tableName || '');
+            registerS3TablesTablePolicyEditor(this.dataset.tableArn || '');
             loadS3TablesTablePolicy(dataBucketArn, dataNamespace, this.dataset.tableName || '');
             s3tablesTablePolicyModal.show();
         });
@@ -596,11 +596,20 @@ async function deleteS3TablesBucket() {
             alert(data.error || 'Failed to delete bucket');
             return;
         }
-        alert('Bucket deleted');
-        location.reload();
+        s3tBucketDeleted(s3tablesBucketDeleteModal, data);
     } catch (error) {
         alert('Failed to delete bucket: ' + error.message);
     }
+}
+
+// Shows what the server answered to the delete, then reloads the page
+function s3tBucketDeleted(modal, data) {
+    modal.hide();
+    if (data.users_with_permissions?.length) {
+        offerToRemoveBucketPermissions([data]);
+        return;
+    }
+    showAlertThenReload(data.warning ? `${data.message}. ${data.warning}` : data.message, data.warning ? 'warning' : 'success');
 }
 
 // Shared visual policy editor (weed/admin/static/js/policy_editor.js),
@@ -618,12 +627,14 @@ function registerS3TablesBucketPolicyEditor(bucketArn) {
     });
 }
 
-function registerS3TablesTablePolicyEditor(bucketArn, namespace, name) {
+// tableArn is the one of the listing: it has the account of the table's owner, which
+// the bucket ARN of the page does not.
+function registerS3TablesTablePolicyEditor(tableArn) {
     registerPolicyEditor('s3tablesTable', {
         textareaId: 's3tablesTablePolicyText',
         actionDatalistId: 's3tablesPolicyActionSuggestions',
         allowNegation: false,
-        resourceSuggestions: bucketArn && namespace && name ? [bucketArn + '/table/' + namespace + '/' + name] : null
+        resourceSuggestions: tableArn ? [tableArn] : null
     });
 }
 

@@ -95,7 +95,9 @@ func runFilerMetaTail(cmd *Command, args []string) bool {
 	}
 	if *esServers != "" {
 		var err error
-		eachEntryFunc, err = sendToElasticSearchFunc(*esServers, *esIndex)
+		eachEntryFunc, err = sendToElasticSearchFunc(*esServers, *esIndex, func(dir, name string) bool {
+			return strings.HasPrefix(string(util.NewFullPath(dir, name)), *tailTarget) && (filterFunc == nil || filterFunc(dir, name))
+		})
 		if err != nil {
 			fmt.Printf("create elastic search client to %s: %+v\n", *esServers, err)
 			return false
@@ -133,6 +135,7 @@ func runFilerMetaTail(cmd *Command, args []string) bool {
 
 	if tailErr != nil {
 		fmt.Printf("tail %s: %v\n", *tailFiler, tailErr)
+		SetCommandExitStatus(1)
 	}
 
 	return true

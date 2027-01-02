@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet/file"
@@ -64,14 +65,14 @@ func riSchema() *iceberg.Schema {
 
 func newRowIngestFixture(t *testing.T, spec iceberg.PartitionSpec) *rowIngestFixture {
 	t.Helper()
-	return newRowIngestFixtureWith(t, spec, rowchannel.Limits{})
+	return newRowIngestFixtureWith(t, riSchema(), spec, rowchannel.Limits{})
 }
 
-func newRowIngestFixtureWith(t *testing.T, spec iceberg.PartitionSpec, limits rowchannel.Limits) *rowIngestFixture {
+func newRowIngestFixtureWith(t *testing.T, schema *iceberg.Schema, spec iceberg.PartitionSpec, limits rowchannel.Limits) *rowIngestFixture {
 	t.Helper()
 	fs := s3tablestest.Start(t)
 	fs.ServeVolumes(t)
-	meta, err := table.NewMetadata(riSchema(), &spec, table.UnsortedSortOrder, "s3://"+riBucket+"/"+riTablePath, iceberg.Properties{"format-version": "2"})
+	meta, err := table.NewMetadata(schema, &spec, table.UnsortedSortOrder, "s3://"+riBucket+"/"+riTablePath, iceberg.Properties{"format-version": "2"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,17 +177,37 @@ func (f *rowIngestFixture) validated(t *testing.T, schema *iceberg.Schema, ids .
 	return b
 }
 
+// admitRow admits row, decoded with decodedWith, as a batch of schema.
+func (f *rowIngestFixture) admitRow(t *testing.T, schema, decodedWith *iceberg.Schema, row string) rowchannel.BatchRef {
+	t.Helper()
+	v, err := rowingest.NewValidator(decodedWith)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := v.Decode(rowingest.FormatJSON, []byte(row))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Release()
+	return f.admitBatch(t, schema, *iceberg.UnpartitionedSpec, b)
+}
+
 func (f *rowIngestFixture) admitAs(t *testing.T, schema *iceberg.Schema, spec iceberg.PartitionSpec, ids ...int) rowchannel.BatchRef {
 	t.Helper()
 	b := f.validated(t, schema, ids...)
 	defer b.Release()
+	return f.admitBatch(t, schema, spec, b)
+}
+
+func (f *rowIngestFixture) admitBatch(t *testing.T, schema *iceberg.Schema, spec iceberg.PartitionSpec, b *rowingest.Batch) rowchannel.BatchRef {
+	t.Helper()
 	state, _, err := f.in.Read(context.Background(), f.table)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ref, err := f.in.Admit(context.Background(), f.table, state.Generation, rowchannel.Batch{Schema: schema, Spec: spec, Record: b.Record, PayloadBytes: b.Bytes})
 	if err != nil {
-		t.Fatalf("admit %v: %v", ids, err)
+		t.Fatalf("admit %d rows: %v", b.Rows, err)
 	}
 	return ref
 }
@@ -430,6 +451,40 @@ func TestRowIngestCommitsAdmittedRowsOnce(t *testing.T) {
 		t.Fatalf("third run %+v", result)
 	}
 	f.requireCommitted(t, idRange(1, 8))
+}
+
+// The first commit of a table created without a location goes to the table's
+// warehouse location and makes the metadata name it.
+func TestRowIngestFirstCommitStaysInTheWarehouseLocation(t *testing.T) {
+	f := newRowIngestFixture(t, *iceberg.UnpartitionedSpec)
+	const warehouse = "s3://" + riBucket + "/ns/created-9f1c"
+	err := s3tables.MutateCatalogEntry(context.Background(), f.fs.Client, riCatalogPath, nil, func(entry *filer_pb.Entry) error {
+		var record map[string]any
+		if err := json.Unmarshal(entry.Extended[s3tables.ExtendedKeyMetadata], &record); err != nil {
+			return err
+		}
+		delete(record, "metadataLocation")
+		record["warehouseLocation"] = warehouse
+		data, err := json.Marshal(record)
+		entry.Extended[s3tables.ExtendedKeyMetadata] = data
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.admit(t, 1, 2)
+	f.mustRun(t)
+	f.requireCommitted(t, idRange(1, 2))
+
+	state := f.metadata(t)
+	if !strings.HasPrefix(state.MetadataLocation, warehouse+"/metadata/") || state.Metadata.Location() != warehouse {
+		t.Fatalf("committed %s located at %s, want both under %s", state.MetadataLocation, state.Metadata.Location(), warehouse)
+	}
+	for _, req := range f.createRequests() {
+		if strings.HasPrefix(req.Directory+"/", riCatalogPath+"/") {
+			t.Fatalf("wrote %s/%s under the table's name path", req.Directory, req.Entry.Name)
+		}
+	}
 }
 
 // Rows land in one data file per partition value, under its partition path,
@@ -881,6 +936,83 @@ func TestRowIngestStopsAtASchemaChange(t *testing.T) {
 		t.Fatalf("run after the table moved: %+v", result)
 	}
 	f.requireCommitted(t, idRange(1, 3))
+}
+
+// A batch whose rows have other columns than the schema it was admitted under
+// stays pending; the batches before it commit.
+func TestRowIngestKeepsABatchOfOtherColumnsPending(t *testing.T) {
+	for name, other := range map[string]*iceberg.Schema{
+		"exchanged": iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 2, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+			iceberg.NestedField{ID: 1, Name: "name", Type: iceberg.PrimitiveTypes.String}),
+		"type": iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.String, Required: true},
+			iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String}),
+		"nullable": iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+			iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRowIngestFixture(t, *iceberg.UnpartitionedSpec)
+			f.admit(t, 1, 2)
+			row := `{"id":3,"name":"row-3"}`
+			if name == "type" {
+				row = `{"id":"3","name":"row-3"}`
+			}
+			f.admitRow(t, riSchema(), other, row)
+
+			result, err := f.run(t)
+			if err != nil || !result.committed || result.last != 1 || !result.more {
+				t.Fatalf("run up to the batch: %+v %v", result, err)
+			}
+			if _, err := f.run(t); !errors.Is(err, errRowIngestSchemaChanged) {
+				t.Fatalf("run at the batch: %v", err)
+			}
+			if ingest := f.ingest(t); ingest.Watermark.Sequence != 1 || len(f.batchFiles()) != 1 {
+				t.Fatalf("watermark %+v batches %v", ingest.Watermark, f.batchFiles())
+			}
+			if ids, _ := f.committed(t); !slices.Equal(ids, idRange(1, 2)) {
+				t.Fatalf("committed rows %v", ids)
+			}
+		})
+	}
+}
+
+// A stored batch reads back with the columns of the schema it was decoded
+// with, nested ones included.
+func TestSameColumnsOfAStoredBatch(t *testing.T) {
+	f := newRowIngestFixture(t, *iceberg.UnpartitionedSpec)
+	nested := func(valueID int, doc string) *iceberg.Schema {
+		return iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true, Doc: doc},
+			iceberg.NestedField{ID: 2, Name: "s", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
+				{ID: 3, Name: "price", Type: iceberg.MustDecimalTypeOf(18, 2)},
+				{ID: 4, Name: "at", Type: iceberg.PrimitiveTypes.TimestampTz, Required: true}}}},
+			iceberg.NestedField{ID: 5, Name: "tags", Type: &iceberg.ListType{ElementID: 6, Element: iceberg.PrimitiveTypes.String, ElementRequired: true}},
+			iceberg.NestedField{ID: 7, Name: "m", Type: &iceberg.MapType{KeyID: 8, KeyType: iceberg.PrimitiveTypes.String, ValueID: valueID, ValueType: iceberg.PrimitiveTypes.UUID}},
+			iceberg.NestedField{ID: 10, Name: "code", Type: iceberg.MustFixedTypeOf(4)},
+		)
+	}
+	columns := func(schema *iceberg.Schema) []arrow.Field {
+		v, err := rowingest.NewValidator(schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v.ArrowSchema().Fields()
+	}
+	ref := f.admitRow(t, nested(9, ""), nested(9, ""), `{"id":1}`)
+	_, rec, err := f.in.ReadBatch(context.Background(), f.table, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rec.Release()
+	got := rec.Schema().Fields()
+	if !sameColumns(columns(nested(9, "")), got) || !sameColumns(columns(nested(9, "another doc")), got) {
+		t.Fatalf("columns differ from those of the batch's own schema: %s", rec.Schema())
+	}
+	if sameColumns(columns(nested(11, "")), got) {
+		t.Fatal("another field ID inside a map is not noticed")
+	}
 }
 
 // The fence is checked on the catalog entry the commit publishes to, and

@@ -3,8 +3,10 @@
 package s3vectors
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -33,18 +36,18 @@ type S3Authenticator interface {
 
 // Server implements the AWS S3 Vectors API.
 type Server struct {
-	filerClient      FilerClient
-	tables           *s3tables.Manager
-	internal         *s3tables.Manager
-	vectors          vector_pb.VectorServiceClient
-	authenticator    S3Authenticator
-	region           string
-	accountID        string
-	limit            func(http.HandlerFunc, string) http.HandlerFunc
-	limitBucket      func(*http.Request, string, string) (func(), s3err.ErrorCode)
-	requestSlots     *semaphore.Weighted
-	requestBytes     *semaphore.Weighted
-	requestByteLimit int64
+	filerClient   FilerClient
+	tables        *s3tables.Manager
+	internal      *s3tables.Manager
+	vectors       vector_pb.VectorServiceClient
+	authenticator S3Authenticator
+	region        string
+	accountID     string
+	limit         func(http.HandlerFunc, string) http.HandlerFunc
+	limitBucket   func(*http.Request, string, string) (func(), s3err.ErrorCode)
+	requestSlots  *semaphore.Weighted
+	bodies        *util.BodyBudget
+	clientAddress func(*http.Request) string
 }
 
 // NewServer creates an S3 Vectors server over the given filer and catalog.
@@ -52,6 +55,9 @@ func NewServer(filerClient FilerClient, authenticator S3Authenticator, vectors v
 	manager := s3tables.NewManager()
 	if authenticator != nil {
 		manager.SetDefaultAllow(authenticator.DefaultAllow())
+	}
+	if checker, ok := authenticator.(s3tables.SharedPrincipalChecker); ok {
+		manager.SetSharedPrincipalChecker(checker.SharesCatalogPrincipal)
 	}
 	// Bookkeeping calls that ride along an operation the catalog already
 	// authorizes — format lookups, the implicit index namespace — must not
@@ -64,6 +70,9 @@ func NewServer(filerClient FilerClient, authenticator S3Authenticator, vectors v
 		internal:      internal,
 		vectors:       vectors,
 		authenticator: authenticator,
+	}
+	if client, ok := authenticator.(interface{ ClientAddress(*http.Request) string }); ok {
+		server.clientAddress = client.ClientAddress
 	}
 	server.SetRequestLimits(0, 0)
 	return server
@@ -173,35 +182,51 @@ func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "ValidationException", errRequestBodyTooLarge.Error())
 			return
 		}
-		if err := s.requestSlots.Acquire(r.Context(), 1); err != nil {
-			writeError(w, http.StatusRequestTimeout, "RequestTimeout", err.Error())
-			return
+		client := r.RemoteAddr
+		if s.clientAddress != nil {
+			client = s.clientAddress(r)
 		}
-		defer s.requestSlots.Release(1)
-		var size int64
-		if r.Body != nil && r.Body != http.NoBody {
-			size = r.ContentLength
-			if size <= 0 {
-				size = maxRequestBodyBytes
-			}
-		}
-		size = min(size, s.requestByteLimit)
-		if err := s.requestBytes.Acquire(r.Context(), size); err != nil {
-			writeError(w, http.StatusRequestTimeout, "RequestTimeout", err.Error())
-			return
-		}
-		defer s.requestBytes.Release(size)
+		body := s.bodies.Wrap(w, r, client)
+		defer body.Release()
 		r = r.WithContext(s3_constants.SetRequestBodyLimitInContext(r.Context(), maxRequestBodyBytes))
+		handler := s3tables.AbortWhenIdentityGone(s.authenticator, handler)
 		identity, identityObj, errCode := s.authenticator.AuthenticateRequest(r)
+		if body.TimedOut() {
+			writeError(w, http.StatusRequestTimeout, "RequestTimeout", errRequestBodyTimeout.Error())
+			return
+		}
 		switch errCode {
 		case s3err.ErrNone:
 		case s3err.ErrEntityTooLarge:
 			writeError(w, http.StatusBadRequest, "ValidationException", errRequestBodyTooLarge.Error())
 			return
+		case s3err.ErrSignatureVersionNotSupported:
+			writeError(w, http.StatusBadRequest, "ValidationException", s3err.GetAPIError(errCode).Description)
+			return
 		default:
 			writeError(w, http.StatusForbidden, "AccessDenied", "authentication failed")
 			return
 		}
+		body.Checked()
+		if r.Body != nil && r.Body != http.NoBody {
+			data, err := readBody(r)
+			if body.TimedOut() {
+				writeError(w, http.StatusRequestTimeout, "RequestTimeout", errRequestBodyTimeout.Error())
+				return
+			}
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(data))
+		}
+		// Only a request that is signed and complete gets a slot, so none waits
+		// for a body that is still on its way.
+		if err := s.requestSlots.Acquire(r.Context(), 1); err != nil {
+			writeError(w, http.StatusRequestTimeout, "RequestTimeout", err.Error())
+			return
+		}
+		defer s.requestSlots.Release(1)
 		r = r.WithContext(s3_constants.SetIdentityInContext(
 			s3_constants.SetIdentityNameInContext(r.Context(), identity), identityObj))
 		handler(w, r)

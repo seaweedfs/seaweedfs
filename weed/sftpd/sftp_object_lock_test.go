@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/pkg/sftp"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -41,17 +43,21 @@ type lockTestFiler struct {
 
 	lastUpdate *filer_pb.UpdateEntryRequest
 	updateErr  error
+	// refuseDelete runs under mu and returns what a delete is answered with.
+	refuseDelete func() error
 	// beforeUpdate runs under mu as an update arrives, before its
 	// condition is checked: another client's write landing in between.
 	beforeUpdate func()
 	// afterLookup runs under mu once a lookup of key has been answered.
 	afterLookup func(key string)
+	// atOwner holds what the write owner stored and this filer lacks so far.
+	atOwner map[string]*filer_pb.Entry
 }
 
 func (f *lockTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	key := req.Directory + "/" + req.Name
+	key := path.Join(req.Directory, req.Name)
 	if f.afterLookup != nil {
 		defer f.afterLookup(key)
 	}
@@ -65,6 +71,9 @@ func (f *lockTestFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntry
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deletes = append(f.deletes, req)
+	if f.refuseDelete != nil {
+		return nil, f.refuseDelete()
+	}
 	return &filer_pb.DeleteEntryResponse{}, nil
 }
 
@@ -86,19 +95,9 @@ func newLockTestServer(t *testing.T, entries map[string]*filer_pb.Entry) (*SftpS
 			entry.Attributes = &filer_pb.FuseAttributes{FileMode: 0644, Uid: 1000}
 		}
 	}
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	fake := &lockTestFiler{entries: entries}
-	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, fake)
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	return &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, fake),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
 			Username:    "alice",
@@ -120,6 +119,26 @@ func lockedEntry(name string, extended map[string]string) *filer_pb.Entry {
 
 func retainUntil(d time.Duration) string {
 	return strconv.FormatInt(time.Now().Add(d).Unix(), 10)
+}
+
+func TestRemoveOfEntryProtectedMeanwhile(t *testing.T) {
+	const path = "/buckets/worm/f"
+	for _, protected := range []bool{true, false} {
+		fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{path: {Name: "f"}})
+		fake.refuseDelete = func() error {
+			if protected {
+				fake.entries[path] = &filer_pb.Entry{Name: "f", Attributes: fake.entries[path].Attributes, WormEnforcedAtTsNs: time.Now().UnixNano()}
+			}
+			return status.Error(codes.FailedPrecondition, "refused")
+		}
+		err := fs.removeEntry(path)
+		if err == nil || errors.Is(err, os.ErrPermission) != protected {
+			t.Errorf("rm, protected meanwhile %v: %v", protected, err)
+		}
+		if len(fake.deleteRequests()) != 1 {
+			t.Errorf("%d deletes, want 1", len(fake.deleteRequests()))
+		}
+	}
 }
 
 func TestRemoveRefusesProtectedEntries(t *testing.T) {
@@ -231,8 +250,8 @@ func TestRenameRefusesProtectedSourceAndTarget(t *testing.T) {
 			if err != nil {
 				t.Fatalf("rename: %v", err)
 			}
-			if len(renames) != 1 {
-				t.Fatalf("got %d AtomicRenameEntry calls, want 1", len(renames))
+			if len(renames) != 1 || !renames[0].RefuseObjectLocked {
+				t.Fatalf("got %d AtomicRenameEntry calls, want 1 that refuses locked objects", len(renames))
 			}
 		})
 	}
@@ -256,6 +275,24 @@ func (f *lockTestFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntry
 	f.updates++
 	f.lastUpdate = req
 	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+func (f *lockTestFiler) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(req.Mutations) > 0 || req.RouteKey != s3_constants.ObjectWriteRouteKeyPrefix+req.LockKey {
+		return &filer_pb.ObjectTransactionResponse{Error: "want only a condition, at the write owner"}, nil
+	}
+	current, ok := f.atOwner[req.LockKey]
+	if !ok {
+		current = f.entries[req.LockKey]
+	}
+	for _, c := range req.GetCondition().GetClauses() {
+		if v, ok := current.GetExtended()[c.ExtKey]; ok && string(v) == c.ExtValue {
+			return &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+		}
+	}
+	return &filer_pb.ObjectTransactionResponse{}, nil
 }
 
 func TestWriteAndSetstatRefuseProtectedEntries(t *testing.T) {
@@ -451,12 +488,16 @@ func TestPutFileAppliesBucketDefaultRetention(t *testing.T) {
 		entry.IsDirectory = true
 		return entry
 	}
-	fs, _ := newLockTestServer(t, map[string]*filer_pb.Entry{
+	entries := map[string]*filer_pb.Entry{
 		"/buckets/days":       bucket("days", map[string]string{s3_constants.ExtObjectLockEnabledKey: s3_constants.ObjectLockEnabled, s3_constants.ExtObjectLockDefaultModeKey: s3_constants.RetentionModeGovernance, s3_constants.ExtObjectLockDefaultDaysKey: "2"}),
 		"/buckets/years":      bucket("years", map[string]string{s3_constants.ExtObjectLockEnabledKey: s3_constants.ObjectLockEnabled, s3_constants.ExtObjectLockDefaultModeKey: s3_constants.RetentionModeCompliance, s3_constants.ExtObjectLockDefaultYearsKey: "1"}),
 		"/buckets/no-default": bucket("no-default", map[string]string{s3_constants.ExtObjectLockEnabledKey: s3_constants.ObjectLockEnabled}),
 		"/buckets/plain":      bucket("plain", nil),
-	})
+	}
+	for p, entry := range maps.Clone(entries) {
+		entries[strings.TrimPrefix(p, "/buckets")] = entry // for the buckets folder "/"
+	}
+	fs, _ := newLockTestServer(t, entries)
 	var gotHeader http.Header
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotHeader = r.Header.Clone()
@@ -480,9 +521,12 @@ func TestPutFileAppliesBucketDefaultRetention(t *testing.T) {
 		{"/buckets/days", "", time.Time{}},
 		{"/home/days/f", "", time.Time{}},
 	}
-	for _, bucketsDir := range []string{"/buckets", "/buckets/", "//buckets"} {
+	for _, bucketsDir := range []string{"/buckets", "/buckets/", "//buckets", "/"} {
 		fs.bucketsDir = bucketsDir
 		for _, tt := range tests {
+			if bucketsDir == "/" {
+				tt.path = strings.TrimPrefix(tt.path, "/buckets")
+			}
 			gotHeader = nil
 			if err := fs.putFile(tt.path, strings.NewReader("data"), nil, 0644, nil); err != nil {
 				t.Fatalf("putFile %s: %v", tt.path, err)
@@ -569,5 +613,177 @@ func TestSetstatRefusesResizeInReadOnlyLocation(t *testing.T) {
 		if err := fs.setFileStat(tc.path, tc.flags, &tc.attrs); err != nil {
 			t.Errorf("setstat of %s with %+v: %v", tc.path, tc.flags, err)
 		}
+	}
+}
+
+// The filer refuses an upload over a file that was locked after the check at
+// Close.
+func TestUploadRefusedByTheFiler(t *testing.T) {
+	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+		"/buckets/b":   {Name: "b", IsDirectory: true},
+		"/buckets/b/f": {Name: "f"},
+	})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.URL.Query().Get("refuseObjectLocked") == "true" {
+			w.WriteHeader(http.StatusForbidden)
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(ts.Close)
+	_, grpcPort, _ := net.SplitHostPort(fs.filerAddr.ToGrpcAddress())
+	fs.filerAddr = pb.ServerAddress(strings.TrimPrefix(ts.URL, "http://") + "." + grpcPort)
+
+	w, err := fs.newFileWriter(uploadRequest("/b/f"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := w.WriteAt([]byte("x"), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := w.(io.Closer).Close(); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("close: got %v, want os.ErrPermission", err)
+	}
+	if fake.updates != 0 {
+		t.Fatalf("a refused upload changed the attributes of the file")
+	}
+}
+
+// The attributes of an upload are set on the entry as it is then: a hold set
+// since it was read stays, and a file that replaced the upload is not changed.
+func TestUploadedStatKeepsLaterChanges(t *testing.T) {
+	const p = "/buckets/b/f"
+	for _, c := range []struct {
+		name    string
+		later   *filer_pb.Entry
+		updates int
+	}{
+		{"hold", lockedEntry("f", map[string]string{extUploadIdKey: "mine", s3_constants.ExtLegalHoldKey: s3_constants.LegalHoldOn}), 1},
+		{"another upload", lockedEntry("f", map[string]string{extUploadIdKey: "other"}), 0},
+		{"another file", lockedEntry("f", nil), 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{p: lockedEntry("f", map[string]string{extUploadIdKey: "mine"})})
+			c.later.Attributes = &filer_pb.FuseAttributes{FileMode: 0644, Uid: 7}
+			fake.beforeUpdate = func() { fake.entries[p] = c.later }
+			if err := fs.setUploadedStat(p, "mine", fs.currentPrincipal(), nil); err != nil {
+				t.Fatalf("set attributes: %v", err)
+			}
+			if fake.updates != c.updates {
+				t.Fatalf("%d updates, want %d", fake.updates, c.updates)
+			}
+			if got := fake.lastUpdate.GetEntry(); c.updates > 0 && (got.Attributes.Uid != 1000 || string(got.Extended[s3_constants.ExtLegalHoldKey]) != s3_constants.LegalHoldOn) {
+				t.Fatalf("stored %v, want the new owner and the hold", got)
+			} else if _, marked := got.GetExtended()[extUploadIdKey]; marked {
+				t.Fatalf("the id of the upload stays on the entry")
+			}
+		})
+	}
+}
+
+// A filer can show the entry from before an upload that the write owner has
+// stored. That is not a file that replaced the upload.
+func TestUploadedStatWaitsForTheUpload(t *testing.T) {
+	const p = "/buckets/b/f"
+	upload := func(id string) *filer_pb.Entry {
+		e := lockedEntry("f", map[string]string{extUploadIdKey: id})
+		e.Attributes = &filer_pb.FuseAttributes{FileMode: 0644}
+		return e
+	}
+	for _, c := range []struct {
+		name    string
+		shown   *filer_pb.Entry // by the filer, before it has replayed the owner
+		atOwner *filer_pb.Entry
+		arrives bool
+		updates int
+		wantErr error
+	}{
+		{"over a file", lockedEntry("f", nil), upload("mine"), true, 1, nil},
+		{"over an upload", upload("earlier"), upload("mine"), true, 1, nil},
+		{"new file", nil, upload("mine"), true, 1, nil},
+		{"never shown", lockedEntry("f", nil), upload("mine"), false, 0, errUploadNotShown},
+		{"new file never shown", nil, upload("mine"), false, 0, errUploadNotShown},
+		{"replaced at the owner", lockedEntry("f", nil), upload("later"), false, 0, nil},
+		{"removed", nil, nil, false, 0, os.ErrNotExist},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			entries := map[string]*filer_pb.Entry{}
+			if c.shown != nil {
+				entries[p] = c.shown
+			}
+			fs, fake := newLockTestServer(t, entries)
+			if c.atOwner != nil {
+				fake.atOwner = map[string]*filer_pb.Entry{p: c.atOwner}
+			}
+			lookups := 0
+			fake.afterLookup = func(string) {
+				if lookups++; c.arrives && lookups == 2 {
+					fake.entries[p] = c.atOwner
+				}
+			}
+			if err := fs.setUploadedStat(p, "mine", fs.currentPrincipal(), nil); !errors.Is(err, c.wantErr) {
+				t.Fatalf("got %v, want %v", err, c.wantErr)
+			}
+			if fake.updates != c.updates {
+				t.Fatalf("%d updates, want %d", fake.updates, c.updates)
+			}
+			if c.updates > 0 && fake.lastUpdate.Entry.Attributes.Uid != 1000 {
+				t.Fatalf("stored %v, want the new owner", fake.lastUpdate.Entry)
+			}
+		})
+	}
+}
+
+// The data of a sparse upload ends before the file does. Close fails if that
+// size could not be stored.
+func TestSparseUploadFailsWithoutItsSize(t *testing.T) {
+	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+		"/buckets/b":   {Name: "b", IsDirectory: true},
+		"/buckets/b/f": {Name: "f"},
+	})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		fake.mu.Lock()
+		fake.atOwner = map[string]*filer_pb.Entry{r.URL.Path: lockedEntry("f", map[string]string{extUploadIdKey: r.Header.Get(extUploadIdKey)})}
+		fake.mu.Unlock()
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(ts.Close)
+	_, grpcPort, _ := net.SplitHostPort(fs.filerAddr.ToGrpcAddress())
+	fs.filerAddr = pb.ServerAddress(strings.TrimPrefix(ts.URL, "http://") + "." + grpcPort)
+
+	w, err := fs.newFileWriter(uploadRequest("/b/f"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := w.WriteAt([]byte("x"), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := w.(*SeaweedSftpFileWriter).tmpFile.Truncate(1 << 20); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	if err := w.(io.Closer).Close(); !errors.Is(err, errUploadNotShown) {
+		t.Fatalf("close: got %v, want %v", err, errUploadNotShown)
+	}
+}
+
+// Under a TTL rule, a file that keeps an old mtime lives as long as any other.
+func TestUploadWithOldMtimeUnderTtl(t *testing.T) {
+	const p = "/buckets/b/f"
+	now := time.Now()
+	stored := &filer.Entry{FullPath: p, Attr: filer.Attr{Crtime: now, Mtime: now, Mode: 0644}, Extended: map[string][]byte{extUploadIdKey: []byte("mine")}}
+	stored.ApplyStorageTtl(3600)
+	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{p: stored.ToProtoEntry()})
+	old := uint32(now.AddDate(-1, 0, 0).Unix())
+	stats := []fileStat{{flags: sftp.FileAttrFlags{Acmodtime: true}, attrs: &sftp.FileStat{Mtime: old, Atime: old}}}
+	if err := fs.setUploadedStat(p, "mine", nil, stats); err != nil {
+		t.Fatalf("set attributes: %v", err)
+	}
+	got := fake.lastUpdate.GetEntry()
+	if got.GetAttributes().GetMtime() != int64(old) || got.GetAttributes().GetTtlSec() != 3600 {
+		t.Fatalf("stored %v, want the old mtime and the TTL", got)
+	}
+	if got.IsExpired() {
+		t.Fatalf("the new file has expired: %v", got)
 	}
 }

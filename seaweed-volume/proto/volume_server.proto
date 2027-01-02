@@ -149,6 +149,7 @@ message BatchDeleteRequest {
     bool skip_cookie_check = 2;
     bool fsync = 3;
     bool skip_replica_check = 4; // the caller updates the other copies itself
+    uint64 appended_by_ns = 5; // keep a needle appended after this time, a later write; 0 = delete any
 }
 
 message BatchDeleteResponse {

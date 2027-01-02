@@ -3,7 +3,9 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -19,7 +21,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -461,6 +465,165 @@ func TestUploadDeletesItsChunksOnlyIfTheFilerRefusedTheFile(t *testing.T) {
 			}
 			if deletes := master.lookups.Load() > 0; deletes != tc.deletes {
 				t.Errorf("chunks deleted = %v, want %v", deletes, tc.deletes)
+			}
+		})
+	}
+}
+
+// growingFiler answers each lookup of the file with the next of its sizes.
+type growingFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	mu    sync.Mutex
+	sizes []uint64
+}
+
+func (f *growingFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	size := f.sizes[0]
+	if len(f.sizes) > 1 {
+		f.sizes = f.sizes[1:]
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: req.Name, Attributes: &filer_pb.FuseAttributes{FileSize: size}}}, nil
+}
+
+func TestViewFileOfAFileThatGrows(t *testing.T) {
+	filerServer := &growingFiler{}
+	filerAddress := serveCreateFolderTest(t, func(s *grpc.Server) { filer_pb.RegisterSeaweedFilerServer(s, filerServer) })
+	masterAddress := serveCreateFolderTest(t, func(s *grpc.Server) {
+		master_pb.RegisterSeaweedServer(s, &createFolderMaster{filer: filerAddress})
+	})
+	adminServer := dash.NewAdminServer(masterAddress, "", nil, "", 0, 0, "")
+	t.Cleanup(adminServer.Shutdown)
+	h := &FileBrowserHandlers{adminServer: adminServer}
+
+	const tooLarge = "File too large for viewing (>1MB)"
+	for _, tc := range []struct {
+		name   string
+		sizes  []uint64
+		length int
+		reason string
+	}{
+		{"at the limit", []uint64{maxViewFileSize}, maxViewFileSize, ""},
+		{"above the limit", []uint64{maxViewFileSize + 1}, 0, tooLarge},
+		{"grown above the limit", []uint64{600, maxViewFileSize + 1}, 0, tooLarge},
+		{"larger than an int64", []uint64{1 << 63}, 0, tooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filerServer.mu.Lock()
+			filerServer.sizes = tc.sizes
+			filerServer.mu.Unlock()
+			w := httptest.NewRecorder()
+			h.ViewFile(w, httptest.NewRequest(http.MethodGet, "/api/files/view?path=/buckets/b/notes.txt", nil))
+			var got struct {
+				Content  string
+				Viewable bool
+				Reason   string
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatalf("%v: %.200s", err, w.Body.String())
+			}
+			if got.Viewable != (tc.reason == "") || len(got.Content) != tc.length || got.Reason != tc.reason {
+				t.Errorf("viewable %v with %d bytes, reason %q", got.Viewable, len(got.Content), got.Reason)
+			}
+		})
+	}
+}
+
+type deletingFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+}
+
+func (*deletingFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	if req.Name == "stays" {
+		return &filer_pb.DeleteEntryResponse{Error: "it stays"}, nil
+	}
+	return &filer_pb.DeleteEntryResponse{}, nil
+}
+
+func (*deletingFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	entry := &filer_pb.Entry{Name: req.Name, IsDirectory: req.Name != "file"}
+	switch req.Name {
+	case "gone":
+		return nil, filer_pb.ErrNotFound
+	case "broken":
+		return nil, status.Error(codes.Internal, "the store is broken")
+	case "lake":
+		entry.Extended = map[string][]byte{s3tables.ExtendedKeyTableBucket: []byte("true")}
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
+}
+
+func (*deletingFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/objects"}, nil
+}
+
+type usersOfBuckets struct {
+	iam_pb.UnimplementedSeaweedIdentityAccessManagementServer
+}
+
+func (usersOfBuckets) GetConfiguration(context.Context, *iam_pb.GetConfigurationRequest) (*iam_pb.GetConfigurationResponse, error) {
+	return &iam_pb.GetConfigurationResponse{Configuration: &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
+		{Name: "alice", Actions: []string{"Read:photos", "Write:lake", "List:stays", "Read:other", "Read:file", "Read:gone", "Read:folder", "Read:broken"}},
+	}}}, nil
+}
+
+// A folder that is a bucket is deleted here too, and its users keep their permissions.
+func TestDeletedFolderOfABucketNamesItsUsers(t *testing.T) {
+	filerAddress := serveCreateFolderTest(t, func(s *grpc.Server) {
+		filer_pb.RegisterSeaweedFilerServer(s, &deletingFiler{})
+		iam_pb.RegisterSeaweedIdentityAccessManagementServer(s, usersOfBuckets{})
+	})
+	masterAddress := serveCreateFolderTest(t, func(s *grpc.Server) {
+		master_pb.RegisterSeaweedServer(s, &createFolderMaster{filer: filerAddress})
+	})
+	adminServer := dash.NewAdminServer(masterAddress, "", nil, "", 0, 0, "")
+	t.Cleanup(adminServer.Shutdown)
+	h := &FileBrowserHandlers{adminServer: adminServer}
+
+	type bucket struct {
+		Bucket string
+		Users  []struct{ Actions []string } `json:"users_with_permissions"`
+	}
+	for _, tc := range []struct {
+		name string
+		path any
+		want map[string]string
+	}{
+		{"bucket", "/objects/photos", map[string]string{"photos": "Read:photos"}},
+		{"table bucket", "/buckets/lake", map[string]string{"lake": "Write:lake"}},
+		{"bucket nobody can use", "/objects/unused", nil},
+		{"file beside the buckets", "/objects/file", nil},
+		{"bucket that is gone", "/objects/gone", nil},
+		{"folder beside the table buckets", "/buckets/folder", nil},
+		{"folder in a bucket", "/objects/unused/photos", nil},
+		{"folder elsewhere", "/home/photos", nil},
+		{"bucket after one that cannot be read", []string{"/objects/broken", "/objects/photos"}, map[string]string{"photos": "Read:photos"}},
+		{"several", []string{"/objects/photos", "/objects/stays", "/buckets/lake", "/objects/photos/a"}, map[string]string{"photos": "Read:photos", "lake": "Write:lake"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			field, handler := "path", h.DeleteFile
+			if _, several := tc.path.([]string); several {
+				field, handler = "paths", h.DeleteMultipleFiles
+			}
+			body, err := json.Marshal(map[string]any{field: tc.path})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := httptest.NewRecorder()
+			handler(w, httptest.NewRequest(http.MethodDelete, "/", bytes.NewReader(body)))
+			var answer struct{ Buckets []bucket }
+			if err := json.Unmarshal(w.Body.Bytes(), &answer); err != nil || w.Code != http.StatusOK {
+				t.Fatalf("status %d, %v: %s", w.Code, err, w.Body)
+			}
+			got := map[string]string{}
+			for _, b := range answer.Buckets {
+				for _, user := range b.Users {
+					got[b.Bucket] += strings.Join(user.Actions, ",")
+				}
+			}
+			if !maps.Equal(got, tc.want) {
+				t.Errorf("buckets %v, want %v", got, tc.want)
 			}
 		})
 	}

@@ -5,11 +5,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
@@ -322,7 +328,7 @@ func TestRenameKeyHoldingNestedKeysCopiesTheObject(t *testing.T) {
 		Attributes: &filer_pb.FuseAttributes{FileSize: 8},
 		Chunks:     []*filer_pb.FileChunk{{FileId: "3,6700000001", Size: 8, IsChunkManifest: true}},
 	}
-	require.Equal(t, s3err.ErrNone, s3a.renameKeyHoldingNestedKeys("b", "src", "dst", src))
+	require.Equal(t, s3err.ErrNone, s3a.renameKeyHoldingNestedKeys(t.Context(), "b", "src", "dst", src, cloneProtoEntry(src)))
 
 	dst := filerImpl.entries["/buckets/b/dst"]
 	require.Len(t, dst.GetChunks(), len(held))
@@ -358,6 +364,7 @@ func TestRenameKeyHoldingNestedKeysFailedCreate(t *testing.T) {
 		{"unknown to the next filer", lost, "", 0, true, true, nil, s3err.ErrServiceUnavailable, 0},
 		{"stored without its parent", nil, "mkdir /buckets/b: failed", 0, true, true, nil, s3err.ErrInternalError, 0},
 		{"refused", nil, "entry name too long", filer_pb.FilerError_ENTRY_NAME_TOO_LONG, false, false, nil, s3err.ErrKeyTooLongError, 1},
+		{"bucket made again", nil, filer_pb.ErrBucketDeleted.Error(), filer_pb.FilerError_BUCKET_DELETED, false, false, nil, s3err.ErrNoSuchBucket, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			volume := startFakeVolumeServer(t)
@@ -381,7 +388,7 @@ func TestRenameKeyHoldingNestedKeysFailedCreate(t *testing.T) {
 				Attributes: &filer_pb.FuseAttributes{FileSize: 5},
 				Chunks:     []*filer_pb.FileChunk{{FileId: "3,6500000001", Size: 5}},
 			}
-			require.Equal(t, tc.want, s3a.renameKeyHoldingNestedKeys("b", "src", "dst", src))
+			require.Equal(t, tc.want, s3a.renameKeyHoldingNestedKeys(t.Context(), "b", "src", "dst", src, cloneProtoEntry(src)))
 			require.Len(t, first.conds, 1, "the create was sent again")
 			if tc.ownStores {
 				require.Empty(t, next.conds, "the create was sent to the next filer")
@@ -392,6 +399,208 @@ func TestRenameKeyHoldingNestedKeysFailedCreate(t *testing.T) {
 			require.Len(t, volume.deleted(), tc.deleted)
 		})
 	}
+}
+
+// The object keeps its version id when it is renamed, so it does not get a name that
+// version files have.
+func TestRenameToTheNameOfAVersionFile(t *testing.T) {
+	const named = "k.versions/v_400000000000000100000000000000ab"
+	for to, want := range map[string]int{
+		named:                  http.StatusForbidden,
+		"k.versions/v_null":    http.StatusForbidden,
+		"k.versions/v_literal": http.StatusOK,
+		"k.versions/x":         http.StatusOK,
+		"k/v_null":             http.StatusOK,
+	} {
+		filer := newStampingFiler(t)
+		s3a := newPutTestServer(t, startFakeFiler(t, filer))
+		filer.entries["/buckets/b/src"] = &filer_pb.Entry{Name: "src", Attributes: &filer_pb.FuseAttributes{}}
+		require.Equal(t, want, renameObject(s3a, "src", to), to)
+		require.Equal(t, want == http.StatusOK, filer.entries["/buckets/b/"+to] != nil, to)
+		require.Equal(t, want == http.StatusOK, filer.entries["/buckets/b/src"] == nil, to)
+	}
+}
+
+func renameObject(s3a *S3ApiServer, from, to string) int {
+	r := objectRequest(http.MethodPut, to, "renameObject", "")
+	r.Header.Set(s3_constants.AmzRenameSource, from)
+	r.Header.Set(s3_constants.AmzClientToken, "token")
+	w := httptest.NewRecorder()
+	s3a.RenameObjectHandler(w, r)
+	return w.Code
+}
+
+// The source of a rename that other keys are in the way of is only removed as it was
+// copied. What is written to it meanwhile stays, and the next rename moves that.
+func TestRenameKeepsASourceWrittenMeanwhile(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	const from, to = "/buckets/b/src", "/buckets/b/dst"
+	for _, belowSource := range []bool{true, false} {
+		for _, gone := range []bool{true, false} {
+			t.Run(fmt.Sprintf("belowSource=%v gone=%v", belowSource, gone), func(t *testing.T) {
+				filer := newStampingFiler(t)
+				s3a := newPutTestServer(t, startFakeFiler(t, filer))
+				object := func(content string) *filer_pb.Entry {
+					entry := &filer_pb.Entry{Name: "src", IsDirectory: belowSource, Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(content))},
+						Content: []byte(content), Extended: map[string][]byte{s3_constants.ExtETagKey: []byte(content)}}
+					if belowSource {
+						entry.MarkPrefixObject()
+					}
+					return entry
+				}
+				filer.entries[from] = object("first")
+				if belowSource {
+					filer.entries[from+"/x"] = &filer_pb.Entry{Name: "x", Attributes: &filer_pb.FuseAttributes{}}
+				} else {
+					filer.entries[to] = &filer_pb.Entry{Name: "dst", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+					filer.entries[to+"/x"] = &filer_pb.Entry{Name: "x", Attributes: &filer_pb.FuseAttributes{}}
+				}
+				filer.beforeCreate = func() {
+					filer.beforeCreate = nil
+					if filer.entries[from] = object("newer"); gone {
+						delete(filer.entries, from)
+					}
+				}
+				if gone {
+					require.Equal(t, http.StatusOK, renameObject(s3a, "src", "dst"))
+					require.Equal(t, "first", string(filer.entries[to].Content))
+					return
+				}
+				require.Equal(t, http.StatusConflict, renameObject(s3a, "src", "dst"))
+				require.Equal(t, "newer", string(filer.entries[from].GetContent()))
+				require.Equal(t, http.StatusOK, renameObject(s3a, "src", "dst"))
+				require.Equal(t, "newer", string(filer.entries[to].Content))
+				require.Empty(t, filer.entries[from].GetContent())
+				require.Equal(t, belowSource, filer.entries[from] != nil)
+			})
+		}
+	}
+}
+
+// The copy a rename makes beside nested keys is a file of its own, not a name of the
+// source's hard link.
+func TestRenameBesideNestedKeysLeavesTheHardLink(t *testing.T) {
+	filer := newStampingFiler(t)
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+	filer.entries["/buckets/b/src"] = &filer_pb.Entry{Name: "src", Attributes: &filer_pb.FuseAttributes{FileSize: 6}, Content: []byte("linked"),
+		HardLinkId: []byte("0123456789abcdef\x01"), HardLinkCounter: 2}
+	filer.entries["/buckets/b/dst"] = &filer_pb.Entry{Name: "dst", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+
+	require.Equal(t, http.StatusOK, renameObject(s3a, "src", "dst"))
+	require.NotContains(t, filer.entries, "/buckets/b/src")
+	dst := filer.entries["/buckets/b/dst"]
+	require.Equal(t, "linked", string(dst.Content))
+	require.Empty(t, dst.HardLinkId)
+	require.Zero(t, dst.HardLinkCounter)
+}
+
+// An object whose body is only on the remote has nothing to copy to the new key. One
+// that is cached is copied, and the new key has no remote object yet.
+func TestRenameBesideNestedKeysInARemoteMount(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	for _, belowSource := range []bool{true, false} {
+		for _, local := range []bool{true, false} {
+			t.Run(fmt.Sprintf("belowSource=%v local=%v", belowSource, local), func(t *testing.T) {
+				filer := newStampingFiler(t)
+				s3a := newPutTestServer(t, startFakeFiler(t, filer))
+				src := &filer_pb.Entry{Name: "src", IsDirectory: belowSource, Attributes: &filer_pb.FuseAttributes{FileSize: 5},
+					RemoteEntry: &filer_pb.RemoteEntry{StorageName: "cloud", RemoteSize: 5}}
+				if belowSource {
+					src.MarkPrefixObject()
+				} else {
+					filer.entries["/buckets/b/dst"] = &filer_pb.Entry{Name: "dst", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+				}
+				if local {
+					src.Content = []byte("local")
+					src.MarkRemoteCut()
+				}
+				filer.entries["/buckets/b/src"] = src
+
+				if !local {
+					require.Equal(t, http.StatusNotImplemented, renameObject(s3a, "src", "dst"))
+					require.EqualValues(t, 5, filer.entries["/buckets/b/src"].GetRemoteEntry().GetRemoteSize())
+					require.Nil(t, filer.entries["/buckets/b/dst"].GetRemoteEntry())
+					return
+				}
+				require.Equal(t, http.StatusOK, renameObject(s3a, "src", "dst"))
+				require.Equal(t, "local", string(filer.entries["/buckets/b/dst"].Content))
+				require.Nil(t, filer.entries["/buckets/b/dst"].RemoteEntry)
+			})
+		}
+	}
+}
+
+// A folder that loses its object to a delete has no remote entry any more, by which the
+// filer deletes the remote object. A rename leaves it one: the remote object stays.
+func TestRemoteEntryOfAFolderThatLosesItsObject(t *testing.T) {
+	mounts, err := proto.Marshal(&remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/mounted": {Name: "cloud", Bucket: "origin", Path: "/"},
+	}})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, bucket     string
+		uploaded, rename bool
+		want             string
+	}{
+		{name: "deleted", bucket: "mounted", uploaded: true},
+		{name: "renamed", bucket: "mounted", uploaded: true, rename: true, want: "cloud"},
+		{name: "renamed, written since the upload", bucket: "mounted", rename: true, want: "cloud"},
+		{name: "renamed, no mount", bucket: "b", rename: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newStampingFiler(t)
+			s3a := newPutTestServer(t, startFakeFiler(t, fake))
+			fake.entries[filer.DirectoryEtcRemote+"/"+filer.REMOTE_STORAGE_MOUNT_FILE] = &filer_pb.Entry{Name: filer.REMOTE_STORAGE_MOUNT_FILE, Content: mounts}
+			src := &filer_pb.Entry{Name: "src", Attributes: &filer_pb.FuseAttributes{FileSize: 5}, Content: []byte("local")}
+			if tc.uploaded {
+				src.RemoteEntry = &filer_pb.RemoteEntry{StorageName: "cloud", RemoteSize: 5}
+			}
+			src.MarkPrefixObject()
+			dir := "/buckets/" + tc.bucket
+			fake.entries[dir+"/src"] = cloneProtoEntry(src)
+			fake.entries[dir+"/src/x"] = &filer_pb.Entry{Name: "x", Attributes: &filer_pb.FuseAttributes{}}
+			if tc.rename {
+				require.NoError(t, s3a.removeRenamedSource(tc.bucket, "src", src))
+			} else {
+				require.NoError(t, s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+					return demoteDirectoryMarkerToImplicitDirectory(context.Background(), client, dir, "src")
+				}))
+			}
+			folder := fake.entries[dir+"/src"]
+			require.NotNil(t, folder)
+			require.False(t, folder.IsDirectoryKeyObject())
+			require.Equal(t, tc.want != "", folder.RemoteEntry != nil)
+			require.Equal(t, tc.want, folder.GetRemoteEntry().GetStorageName())
+		})
+	}
+}
+
+// A source that its write owner does not have yet is removed from the default filer.
+func TestRenameRemovesASourceTheOwnerMisses(t *testing.T) {
+	gateway, owner := newStampingFiler(t), newStampingFiler(t)
+	gatewayAddr, ownerAddr := startFakeFiler(t, gateway), startFakeFiler(t, owner)
+	s3a := newPutTestServer(t, gatewayAddr)
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, gatewayAddr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{gatewayAddr, ownerAddr}, 1)
+	src := ""
+	for i := 0; i < 1000 && src == ""; i++ {
+		if key := fmt.Sprintf("src%d", i); s3a.routableWriteOwner("b", key) == ownerAddr {
+			src = key
+		}
+	}
+	require.NotEmpty(t, src)
+	stored := &filer_pb.Entry{Name: src, Attributes: &filer_pb.FuseAttributes{}, Content: []byte("x")}
+	newer := &filer_pb.Entry{Name: src, Attributes: &filer_pb.FuseAttributes{}, Content: []byte("newer")}
+
+	gateway.entries["/buckets/b/"+src] = cloneProtoEntry(stored)
+	require.NoError(t, s3a.removeRenamedSource("b", src, stored))
+	require.NotContains(t, gateway.entries, "/buckets/b/"+src)
+
+	gateway.entries["/buckets/b/"+src] = cloneProtoEntry(stored)
+	owner.entries["/buckets/b/"+src] = newer
+	require.ErrorIs(t, s3a.removeRenamedSource("b", src, stored), errDirectoryMarkerChanged)
+	require.Contains(t, owner.entries, "/buckets/b/"+src)
+	require.Contains(t, gateway.entries, "/buckets/b/"+src)
 }
 
 // renameRefusingFiler refuses a rename as the filer does when the target's
@@ -415,9 +624,42 @@ func TestRenameObjectRefusedByTheStorageRule(t *testing.T) {
 		{filer_pb.ErrEntryNameTooLong, s3err.ErrKeyTooLongError},
 	} {
 		s3a := newPutTestServer(t, startFakeFiler(t, &renameRefusingFiler{refused: tc.refused}))
-		got := s3a.renameObjectEntry(context.Background(), "b", "src", "dst", &filer_pb.Entry{Name: "src"}, false)
+		got := s3a.renameObjectEntry(context.Background(), "b", "src", "dst", &filer_pb.Entry{Name: "src"}, nil)
 		if got != tc.want {
 			t.Errorf("rename refused with %v: %v, want %v", tc.refused, s3err.GetAPIError(got).Code, s3err.GetAPIError(tc.want).Code)
 		}
+	}
+}
+
+// nestedKeyFiler gets a key nested under the source or the destination of a rename
+// before the rename arrives.
+type nestedKeyFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	underSource bool
+	renames     atomic.Int32
+}
+
+func (f *nestedKeyFiler) AtomicRenameEntry(_ context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
+	f.renames.Add(1)
+	if !f.underSource {
+		return nil, fmt.Errorf("move error: %s/%s: %w", req.NewDirectory, req.NewName, filer_pb.ErrExistingIsDirectory)
+	}
+	if req.FailIfSourceIsDirectory {
+		return nil, status.Errorf(codes.FailedPrecondition, "%s/%s: %v", req.OldDirectory, req.OldName, filer_pb.ErrExistingIsDirectory)
+	}
+	return &filer_pb.AtomicRenameEntryResponse{}, nil
+}
+
+// A rename moves one object. It is not made when a key was nested under either of
+// its keys in the meantime, and another filer, which may not know yet, is not asked.
+func TestRenameObjectConflictsWithANewNestedKey(t *testing.T) {
+	for _, underSource := range []bool{true, false} {
+		t.Run(fmt.Sprintf("underSource=%v", underSource), func(t *testing.T) {
+			first, second := &nestedKeyFiler{underSource: underSource}, &nestedKeyFiler{underSource: underSource}
+			s3a := newPutTestServer(t, startFakeFiler(t, first), startFakeFiler(t, second))
+			got := s3a.renameObjectEntry(t.Context(), "b", "src", "dst", &filer_pb.Entry{Name: "src"}, nil)
+			assert.Equal(t, s3err.ErrConditionalRequestConflict, got)
+			assert.EqualValues(t, 1, first.renames.Load()+second.renames.Load())
+		})
 	}
 }

@@ -231,15 +231,21 @@ func killAnswerEnd(err error, completion bool, returned, sigFrom, sigTo time.Tim
 	case !returned.After(sigTo):
 		return "ambiguous"
 	}
-	var ne net.Error
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.EPIPE) || errors.Is(err, net.ErrClosed) {
-		if errors.As(err, &ne) && ne.Timeout() {
-			return "ambiguous"
-		}
+	if connectionClosed(err) {
 		return "lost"
 	}
 	return "ambiguous"
+}
+
+// connectionClosed: err says that the connection closed (EOF, reset, broken
+// pipe, closed), not that a wait on it timed out.
+func connectionClosed(err error) bool {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return false
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, net.ErrClosed)
 }
 
 // killBlock is a block no other write repeats: every 512-byte sector

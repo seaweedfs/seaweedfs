@@ -31,14 +31,9 @@ func uploadToS3(sess s3iface.S3API, filename string, destBucket string, destKey 
 
 	fileSize = info.Size()
 
-	partSize := int64(64 * 1024 * 1024) // The minimum/default allowed part size is 5MB
-	for partSize*1000 < fileSize {
-		partSize *= 4
-	}
-
 	// Create an uploader with the session and custom options
 	uploader := s3manager.NewUploaderWithClient(sess, func(u *s3manager.Uploader) {
-		u.PartSize = partSize
+		u.PartSize = uploadPartSize(fileSize)
 		u.Concurrency = concurrency
 	})
 
@@ -65,6 +60,16 @@ func uploadToS3(sess s3iface.S3API, filename string, destBucket string, destKey 
 	glog.V(1).Infof("file %s uploaded to %s\n", filename, result.Location)
 
 	return
+}
+
+// uploadPartSize stays at 4 GiB, as S3 takes parts of 5 MiB to 5 GiB. It takes
+// 10000 of them, enough for the largest volume of 8 TiB.
+func uploadPartSize(fileSize int64) int64 {
+	partSize := int64(64 << 20)
+	for partSize*1000 < fileSize && partSize < 4<<30 {
+		partSize *= 4
+	}
+	return partSize
 }
 
 // adapted from https://github.com/aws/aws-sdk-go/pull/1868

@@ -315,7 +315,7 @@ func (s *Server) handleCreateVectorBucket(w http.ResponseWriter, r *http.Request
 		if bucket != "" {
 			resource = s.vectorBucketArn(bucket)
 		}
-		return s.checkPermission(r, action, principal, s.tables.PrincipalFor(nil), "", resource, s.policyContext(r, bucket, nil, nil, setTags(req.Tags)))
+		return s.checkPermission(r, action, principal, s.tables.PrincipalFor(nil), "", resource, s.policyContext(r, bucket, "", nil, nil, setTags(req.Tags)))
 	}
 	// Tagging names the new bucket, so a grant scoped to it applies.
 	if !allowed("s3vectors:CreateVectorBucket", "") ||
@@ -377,7 +377,7 @@ func (s *Server) handleListVectorBuckets(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	maxResults := 0
+	maxResults := vectorsBucketPage
 	if req.MaxResults != nil {
 		if *req.MaxResults < 1 || *req.MaxResults > vectorsMaxListPage {
 			writeError(w, http.StatusBadRequest, "ValidationException", fmt.Sprintf("maxResults must be between 1 and %d", vectorsMaxListPage))
@@ -385,52 +385,64 @@ func (s *Server) handleListVectorBuckets(w http.ResponseWriter, r *http.Request)
 		}
 		maxResults = *req.MaxResults
 	}
-	var resp struct {
-		TableBuckets []struct {
-			Arn       string `json:"arn"`
-			Name      string `json:"name"`
-			CreatedAt string `json:"createdAt"`
-			Format    string `json:"format"`
-		} `json:"tableBuckets"`
-		ContinuationToken string `json:"continuationToken"`
-	}
-	// The listing runs internal and filters on the vector policy itself: a
-	// shared-slot check would hide buckets the caller was granted under
-	// s3vectors actions, while showing ones they were not.
-	err := s.internalCatalog(r.Context(), "ListTableBuckets",
-		&s3tables.ListTableBucketsRequest{
-			MaxBuckets: maxResults, ContinuationToken: req.NextToken, Prefix: req.Prefix,
-		}, &resp)
-	if err != nil {
-		catalogErr(w, err)
-		return
-	}
 	principal := s.tables.PrincipalFor(r)
-	// The catalog token continues the filtered page: ICEBERG buckets drop out
-	// of the listing, Lance and format-less legacy buckets stay.
-	out := &ListVectorBucketsResponse{NextToken: resp.ContinuationToken, VectorBuckets: []*VectorBucket{}}
-	for _, b := range resp.TableBuckets {
-		if !IsVectorBucketFormat(b.Format) {
-			continue
+	out := &ListVectorBucketsResponse{VectorBuckets: []*VectorBucket{}}
+	// The catalog's token can name a bucket that the caller may not see, so it only
+	// continues the scan here, and nextToken is the last bucket of the filtered page.
+	for token, page := req.NextToken, maxResults; ; page = min(2*page, vectorsMaxListPage) {
+		var resp struct {
+			TableBuckets []struct {
+				Arn       string `json:"arn"`
+				Name      string `json:"name"`
+				CreatedAt string `json:"createdAt"`
+				Format    string `json:"format"`
+			} `json:"tableBuckets"`
+			ContinuationToken string `json:"continuationToken"`
 		}
-		owner, policy, tags, err := s.vectorPolicyView(r.Context(), b.Name)
+		// The listing runs internal and filters on the vector policy itself: a
+		// shared-slot check would hide buckets the caller was granted under
+		// s3vectors actions, while showing ones they were not.
+		err := s.internalCatalog(r.Context(), "ListTableBuckets",
+			&s3tables.ListTableBucketsRequest{
+				MaxBuckets: page, ContinuationToken: token, Prefix: req.Prefix,
+			}, &resp)
 		if err != nil {
-			// A bucket that vanished mid-list drops out of the page rather
-			// than failing the whole listing.
-			continue
+			catalogErr(w, err)
+			return
 		}
-		arn := s.vectorBucketArn(b.Name)
-		pctx := s.policyContext(r, b.Name, tags, tags, tagRequest{})
-		if !s.checkPermission(r, "s3vectors:ListVectorBuckets", principal, owner, policy, arn, pctx) &&
-			!s.checkPermission(r, "s3vectors:GetVectorBucket", principal, owner, policy, arn, pctx) {
-			continue
+		for _, b := range resp.TableBuckets {
+			// ICEBERG buckets drop out of the listing, Lance and format-less
+			// legacy buckets stay.
+			if !IsVectorBucketFormat(b.Format) {
+				continue
+			}
+			owner, ownerIdentity, policy, tags, err := s.vectorPolicyView(r.Context(), b.Name)
+			if err != nil {
+				// A bucket that vanished mid-list drops out of the page rather
+				// than failing the whole listing.
+				continue
+			}
+			arn := s.vectorBucketArn(b.Name)
+			pctx := s.policyContext(r, b.Name, ownerIdentity, tags, tags, tagRequest{})
+			if !s.checkPermission(r, "s3vectors:ListVectorBuckets", principal, owner, policy, arn, pctx) &&
+				!s.checkPermission(r, "s3vectors:GetVectorBucket", principal, owner, policy, arn, pctx) {
+				continue
+			}
+			created, _ := time.Parse(time.RFC3339, b.CreatedAt)
+			out.VectorBuckets = append(out.VectorBuckets, &VectorBucket{
+				VectorBucketArn:  arn,
+				VectorBucketName: b.Name,
+				CreationTime:     created,
+			})
+			if len(out.VectorBuckets) == maxResults {
+				out.NextToken = b.Name
+				break
+			}
 		}
-		created, _ := time.Parse(time.RFC3339, b.CreatedAt)
-		out.VectorBuckets = append(out.VectorBuckets, &VectorBucket{
-			VectorBucketArn:  s.vectorBucketArn(b.Name),
-			VectorBucketName: b.Name,
-			CreationTime:     created,
-		})
+		if out.NextToken != "" || resp.ContinuationToken == "" {
+			break
+		}
+		token = resp.ContinuationToken
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -478,6 +490,9 @@ func (s *Server) handleDeleteVectorBucket(w http.ResponseWriter, r *http.Request
 		catalogErr(w, err)
 		return
 	}
+	if gateway, ok := s.authenticator.(s3tables.BucketActionPruner); ok {
+		gateway.PruneBucketActions(arns.bucket)
+	}
 	writeJSON(w, http.StatusOK, &DeleteVectorBucketResponse{})
 }
 
@@ -510,13 +525,15 @@ const vectorPolicyKey = s3tables.ExtendedKeyVectorPolicy
 // 404 the same way the catalog maps a missing resource policy.
 var errNoVectorPolicy = errors.New("vector bucket policy not found")
 
-// validateVectorPolicy rejects a document the evaluator cannot honor: the
-// shared Statement shape has no negated fields, so a rule relying on one would
-// silently lose its exclusion; a condition on a key the vector evaluation does
+// validateVectorPolicy rejects a document the evaluator cannot honor: a
+// negated field is not supported; a condition on a key the vector evaluation does
 // not supply, or with an operator it does not know, never matches; and a rule
 // naming another service is a dead rule the writer believes is enforced. The
 // document must decode into the same typed form the evaluator uses.
 func validateVectorPolicy(raw string) error {
+	if len(raw) > policy_engine.MaxBucketPolicySize {
+		return fmt.Errorf("invalid policy document: %d bytes exceeds the %d byte limit", len(raw), policy_engine.MaxBucketPolicySize)
+	}
 	var typed s3tables.PolicyDocument
 	if err := json.Unmarshal([]byte(raw), &typed); err != nil {
 		return fmt.Errorf("invalid policy document: %w", err)
@@ -551,11 +568,15 @@ func validateVectorPolicy(raw string) error {
 		return fmt.Errorf("invalid policy document: %w", err)
 	}
 	for _, stmt := range typed.Statement {
+		if err := stmt.CheckApplies(); err != nil {
+			return err
+		}
 		if stmt.SplitCondition() {
 			return fmt.Errorf("invalid policy document: a statement's Condition must be under one key")
 		}
 		for operator, keys := range stmt.Condition {
-			if _, err := policy_engine.GetConditionEvaluator(operator); err != nil {
+			base, _ := policy_engine.CutIfExists(operator)
+			if _, err := policy_engine.GetConditionEvaluator(base); err != nil {
 				return fmt.Errorf("invalid policy document: condition operator %q is not supported", operator)
 			}
 			if len(keys) == 0 {
@@ -566,18 +587,21 @@ func validateVectorPolicy(raw string) error {
 					return fmt.Errorf("invalid policy document: condition key %q is not supported in a vector bucket policy", key)
 				}
 				if !s3tables.ConditionValue(operator, value) {
-					return fmt.Errorf("invalid policy document: condition %s on %q needs values %s can read (a number for Numeric*, an RFC 3339 time for Date*, true or false for Bool and Null, an IP or CIDR for IpAddress)", operator, key, operator)
+					return fmt.Errorf("invalid policy document: condition %s on %q needs values %s can read (a number for Numeric*, an ISO 8601 date or the seconds since 1970 for Date*, true or false for Bool and Null, an IP or CIDR for IpAddress)", operator, key, operator)
 				}
 			}
 		}
 		for _, action := range statementActions(stmt.Action) {
-			if service, _, found := strings.Cut(action, ":"); found && service != "s3vectors" {
+			if strings.Contains(action, ":") && !isVectorAction(action) {
 				return fmt.Errorf("invalid policy document: action %q is not enforceable in a vector bucket policy", action)
 			}
 		}
 		for _, resource := range statementActions(stmt.Resource) {
 			if service := arnService(resource); service != "" && service != "s3vectors" {
 				return fmt.Errorf("invalid policy document: resource %q is not enforceable in a vector bucket policy", resource)
+			}
+			if err := policy_engine.CheckResource(resource); err != nil {
+				return fmt.Errorf("invalid policy document: %w", err)
 			}
 		}
 	}
@@ -631,13 +655,18 @@ func policyHasVectorAction(raw string) bool {
 		return false
 	}
 	for _, stmt := range doc.Statement {
-		for _, action := range statementActions(stmt.Action) {
-			if strings.HasPrefix(action, "s3vectors:") {
-				return true
-			}
+		if slices.ContainsFunc(statementActions(stmt.Action), isVectorAction) {
+			return true
 		}
 	}
 	return false
+}
+
+// isVectorAction reports whether an action of a policy is one of s3vectors. The case of its
+// name does not matter to the evaluator.
+func isVectorAction(action string) bool {
+	service, _, found := strings.Cut(action, ":")
+	return found && strings.EqualFold(service, "s3vectors")
 }
 
 func statementActions(spec interface{}) []string {
@@ -695,7 +724,7 @@ func stripVectorActions(raw string) (string, bool) {
 			var actions []string
 			keyDropped := false
 			for _, a := range statementActions(value) {
-				if strings.HasPrefix(a, "s3vectors:") {
+				if isVectorAction(a) {
 					keyDropped = true
 					continue
 				}
@@ -822,8 +851,8 @@ func setTags(tags map[string]string) tagRequest {
 // policyContext is the catalog's evaluation context plus the tag condition
 // keys: aws:ResourceTag reads the target's tags and s3vectors:VectorBucketTag
 // the bucket's.
-func (s *Server) policyContext(r *http.Request, bucket string, bucketTags, resourceTags map[string]string, req tagRequest) *s3tables.PolicyContext {
-	pctx := s.tables.PolicyContext(r, bucket)
+func (s *Server) policyContext(r *http.Request, bucket, ownerIdentity string, bucketTags, resourceTags map[string]string, req tagRequest) *s3tables.PolicyContext {
+	pctx := s.tables.PolicyContext(r, bucket, ownerIdentity)
 	pctx.TableBucketTags = bucketTags
 	pctx.ResourceTags = resourceTags
 	pctx.RequestTags = req.tags
@@ -833,7 +862,7 @@ func (s *Server) policyContext(r *http.Request, bucket string, bucketTags, resou
 
 // vectorPolicyView resolves a bucket's owner, stored s3vectors policy and
 // tags in one filer lookup — the per-bucket check the vector listing runs.
-func (s *Server) vectorPolicyView(ctx context.Context, bucket string) (owner, policy string, tags map[string]string, err error) {
+func (s *Server) vectorPolicyView(ctx context.Context, bucket string) (owner, ownerIdentity, policy string, tags map[string]string, err error) {
 	dir, name := splitEntryPath(s3tables.GetTableBucketPath(bucket))
 	err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
@@ -850,51 +879,28 @@ func (s *Server) vectorPolicyView(ctx context.Context, bucket string) (owner, po
 			_ = json.Unmarshal(raw, &meta)
 		}
 		owner = meta.OwnerAccountID
+		ownerIdentity = s3tables.BucketOwnerIdentity(resp.Entry.Extended)
 		policy = vectorPolicyFromExt(resp.Entry.Extended)
 		tags, err = tagsFromExt(resp.Entry.Extended)
 		return err
 	})
-	return owner, policy, tags, err
+	return owner, ownerIdentity, policy, tags, err
 }
 
 // mutateVectorPolicy applies a change to the bucket's vector-policy
-// attribute under the entry's extended-attribute compare-and-swap, retrying
-// a racing writer the way the catalog's own policy updates do.
+// attribute, on the entry as it is when the change is stored.
 func (s *Server) mutateVectorPolicy(ctx context.Context, bucket string, mutate func(ext map[string][]byte) error) error {
 	dir, name := splitEntryPath(s3tables.GetTableBucketPath(bucket))
-	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		for attempt := 0; attempt < 3; attempt++ {
-			resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-				Directory: dir,
-				Name:      name,
-			})
-			if err != nil {
-				return err
-			}
-			entry := resp.Entry
-			// Assert the vector policy key stays absent too, so a concurrent
-			// policy write trips the compare-and-swap instead of being
-			// silently reverted by the whole-entry update.
-			expected := s3tables.SnapshotExtended(entry.Extended, vectorPolicyKey)
-			if entry.Extended == nil {
-				entry.Extended = make(map[string][]byte)
-			}
-			if err := mutate(entry.Extended); err != nil {
-				return err
-			}
-			if _, err := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
-				Directory:        dir,
-				Entry:            entry,
-				ExpectedExtended: expected,
-			}); err == nil {
-				return nil
-			} else if status.Code(err) != codes.FailedPrecondition {
-				return err
-			}
-		}
+	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		return filer_pb.MutateEntry(ctx, client, dir, name, func(entry *filer_pb.Entry) error {
+			return mutate(entry.Extended)
+		})
+	})
+	if status.Code(err) == codes.FailedPrecondition {
 		return &s3tables.S3TablesError{Type: s3tables.ErrCodeConflict,
 			Message: "vector bucket policy changed concurrently, retry the request"}
-	})
+	}
+	return err
 }
 
 // IsVectorBucketFormat reports whether a table bucket of this format is a
@@ -933,7 +939,7 @@ func (s *Server) checkVectorPolicyDoc(r *http.Request, action, bucket string, re
 	}
 	principal := s.tables.PrincipalFor(r)
 	if !s.checkPermission(r, action, principal, record.OwnerAccountID,
-		vectorPolicyFromExt(ext), s.vectorBucketArn(bucket), s.policyContext(r, bucket, tags, tags, tagRequest{})) {
+		vectorPolicyFromExt(ext), s.vectorBucketArn(bucket), s.policyContext(r, bucket, s3tables.BucketOwnerIdentity(ext), tags, tags, tagRequest{})) {
 		return errVectorDenied
 	}
 	authorizeRequest(r, bucket, "")
@@ -982,7 +988,7 @@ func (s *Server) authorizeVectorPolicy(ctx context.Context, r *http.Request, act
 	}
 	principal := s.tables.PrincipalFor(r)
 	if !s.checkPermission(r, action, principal, record.OwnerAccountID, policy, resourceARN,
-		s.policyContext(r, bucket, bucketTags, resourceTags, req)) {
+		s.policyContext(r, bucket, s3tables.BucketOwnerIdentity(ext), bucketTags, resourceTags, req)) {
 		return nil, "", &s3tables.S3TablesError{Type: s3tables.ErrCodeAccessDenied, Message: "access denied"}
 	}
 	if !isVectorBucket(record) {
@@ -1562,25 +1568,37 @@ func structToMap(s *structpb.Struct) map[string]interface{} {
 }
 
 func (s *Server) handlePutVectors(w http.ResponseWriter, r *http.Request) {
-	var req PutVectorsRequest
-	if err := readJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
-		return
-	}
-	arns, err := s.resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
+	body, err := readBody(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	if len(req.Vectors) == 0 || len(req.Vectors) > vectorsMaxPutBatch {
-		writeError(w, http.StatusBadRequest, "ValidationException",
-			fmt.Sprintf("vectors must contain between 1 and %d items", vectorsMaxPutBatch))
+	// The metadata takes many times its length once decoded, so only the names
+	// are read before the caller is authorized.
+	var target GetIndexRequest
+	if err := decodeJSON(body, &target); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	arns, err := s.resolveIndexARNs(target.VectorBucketName, target.VectorBucketArn, target.IndexName, target.IndexArn)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
 	// A read grant on the index does not carry a write: mutations require the
 	// vector write grant, the same check credential vending applies.
 	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:PutVectors", arns.bucket, arns.index); err != nil {
 		catalogErr(w, err)
+		return
+	}
+	var req PutVectorsRequest
+	if err := decodeJSON(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	if len(req.Vectors) == 0 || len(req.Vectors) > vectorsMaxPutBatch {
+		writeError(w, http.StatusBadRequest, "ValidationException",
+			fmt.Sprintf("vectors must contain between 1 and %d items", vectorsMaxPutBatch))
 		return
 	}
 	record, err := s.indexRecord(r.Context(), arns.bucket, arns.index)
@@ -1713,9 +1731,16 @@ func (s *Server) handleListVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:ListVectors", arns.bucket, arns.index); err != nil {
+	readsVectors := req.ReturnData || req.ReturnMetadata
+	if _, err := s.authorizeVector(r.Context(), limitAfterLaterCheck(r, readsVectors), "s3vectors:ListVectors", arns.bucket, arns.index); err != nil {
 		catalogErr(w, err)
 		return
+	}
+	if readsVectors {
+		if _, err := s.authorizeVector(r.Context(), r, "s3vectors:GetVectors", arns.bucket, arns.index); err != nil {
+			catalogErr(w, err)
+			return
+		}
 	}
 	if _, err := s.indexRecord(r.Context(), arns.bucket, arns.index); err != nil {
 		catalogErr(w, err)
@@ -1777,12 +1802,14 @@ func (s *Server) handleListVectors(w http.ResponseWriter, r *http.Request) {
 // The page constants mirror the engine's page sizing so a segmented listing
 // pages like a plain one does; vectorsMaxPage is also the AWS ListVectors
 // maxResults cap, and vectorsMaxTopK the AWS QueryVectors limit.
+// vectorsBucketPage is the default page of ListTableBuckets.
 const (
 	vectorsDefaultPage = 500
 	vectorsMaxGetKeys  = 100
 	vectorsMaxPutBatch = 500
 	vectorsMaxPage     = 1000
 	vectorsMaxListPage = 500
+	vectorsBucketPage  = 100
 	vectorsMaxTopK     = 10000
 	vectorsMaxSegments = 16
 )

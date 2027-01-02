@@ -3,6 +3,7 @@ package command
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strconv"
@@ -82,6 +83,40 @@ func cutGrpcPort(rawUrl string) (string, int) {
 	return rawUrl[:start+dot] + rawUrl[start+len(authority):], int(grpcPort)
 }
 
+// outputFile is created or emptied when the first bytes for it are there, so a
+// source that cannot be read leaves an existing file as it is.
+type outputFile struct {
+	name string
+	file *os.File
+}
+
+func (o *outputFile) open() (err error) {
+	if o.file == nil {
+		o.file, err = os.OpenFile(o.name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0755)
+	}
+	return err
+}
+
+func (o *outputFile) Write(p []byte) (int, error) {
+	if err := o.open(); err != nil {
+		return 0, err
+	}
+	return o.file.Write(p)
+}
+
+// finish closes the file. A complete one is there even if it is empty.
+func (o *outputFile) finish(complete bool) error {
+	if complete {
+		if err := o.open(); err != nil {
+			return err
+		}
+	}
+	if o.file == nil {
+		return nil
+	}
+	return o.file.Close()
+}
+
 func runFilerCat(cmd *Command, args []string) bool {
 
 	*filerCat.output = util.ResolvePath(*filerCat.output)
@@ -109,18 +144,14 @@ func runFilerCat(cmd *Command, args []string) bool {
 
 	dir, name := util.FullPath(urlPath).DirAndName()
 
-	writer := os.Stdout
+	var writer io.Writer = os.Stdout
+	var output *outputFile
 	if *filerCat.output != "" {
 
 		fmt.Printf("saving %s to %s\n", filerSource, *filerCat.output)
 
-		f, err := os.OpenFile(*filerCat.output, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0755)
-		if err != nil {
-			fmt.Printf("open file %s: %v\n", *filerCat.output, err)
-			return false
-		}
-		defer f.Close()
-		writer = f
+		output = &outputFile{name: *filerCat.output}
+		writer = output
 	}
 
 	err = pb.WithGrpcFilerClient(false, util.RandomInt32(), filerCat.filerAddress, filerCat.grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
@@ -130,6 +161,11 @@ func runFilerCat(cmd *Command, args []string) bool {
 		return filer.StreamFile(client, &filerCat, writer, dir, name)
 
 	})
+	if output != nil {
+		if closeErr := output.finish(err == nil); err == nil {
+			err = closeErr
+		}
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "read %s: %v\n", filerSource, err)
 		return false

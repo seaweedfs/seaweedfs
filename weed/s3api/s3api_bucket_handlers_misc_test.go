@@ -185,6 +185,19 @@ func TestPutBucketKeepsTheObjectOwnership(t *testing.T) {
 	}
 }
 
+// Object Lock that is asked for in the query without a presigned signature is not left out.
+func TestPutBucketObjectLockInTheQuery(t *testing.T) {
+	f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+	s3a := newPutTestServer(t, startFakeFiler(t, f))
+	s3a.iam = &IdentityAccessManagement{}
+	s3a.bucketRegistry = NewBucketRegistry(s3a)
+	w := httptest.NewRecorder()
+	s3a.PutBucketHandler(w, newBucketRequest(http.MethodPut, "locked", "x-amz-bucket-object-lock-enabled=true", ""))
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body)
+	require.Contains(t, w.Body.String(), "InvalidRequest")
+	require.Empty(t, f.entries)
+}
+
 // The ownership header needs s3:PutBucketOwnershipControls besides
 // s3:CreateBucket, as PUT ?ownershipControls does.
 func TestPutBucketObjectOwnershipNeedsItsPermission(t *testing.T) {
@@ -232,8 +245,8 @@ func TestPutBucketObjectOwnershipNeedsItsPermission(t *testing.T) {
 	}
 }
 
-// An ACL and Object Lock need the permissions of PUT ?acl, ?object-lock and
-// ?versioning besides s3:CreateBucket.
+// An ACL, Object Lock and tags need the permissions of PUT ?acl, ?object-lock,
+// ?versioning and ?tagging besides s3:CreateBucket.
 func TestPutBucketSettingsNeedTheirPermissions(t *testing.T) {
 	const bucket = "app-uploads"
 	allow := func(action string) string {
@@ -246,11 +259,12 @@ func TestPutBucketSettingsNeedTheirPermissions(t *testing.T) {
 	publicRead := map[string]string{s3_constants.AmzCannedAcl: "public-read"}
 	grantRead := map[string]string{s3_constants.AmzAclRead: `uri="http://acs.amazonaws.com/groups/global/AllUsers"`}
 	lock := map[string]string{s3_constants.AmzBucketObjectLockEnabled: "true"}
+	tagged := `<CreateBucketConfiguration><Tags><Tag><Key>team</Key><Value>a</Value></Tag></Tags></CreateBucketConfiguration>`
 	for _, tc := range []struct {
-		name, statements string
-		actions          []Action
-		headers          map[string]string
-		status           int
+		name, statements, body string
+		actions                []Action
+		headers                map[string]string
+		status                 int
 	}{
 		{name: "acl, create only", statements: create, headers: publicRead, status: http.StatusForbidden},
 		{name: "grant header, create only", statements: create, headers: grantRead, status: http.StatusForbidden},
@@ -266,6 +280,11 @@ func TestPutBucketSettingsNeedTheirPermissions(t *testing.T) {
 		{name: "lock, all allowed", statements: create + "," + allow("s3:PutBucketObjectLockConfiguration") + "," + allow("s3:PutBucketVersioning"), headers: lock, status: http.StatusOK},
 		{name: "lock, explicit deny", statements: deny("s3:PutBucketObjectLockConfiguration"), headers: lock, status: http.StatusForbidden},
 		{name: "lock, scoped admin action", actions: []Action{"Admin:app-*"}, headers: lock, status: http.StatusOK},
+		{name: "tags, create only", statements: create, body: tagged, status: http.StatusForbidden},
+		{name: "no tags, create only", statements: create, body: `<CreateBucketConfiguration/>`, status: http.StatusOK},
+		{name: "tags, both allowed", statements: create + "," + allow("s3:PutBucketTagging"), body: tagged, status: http.StatusOK},
+		{name: "tags, explicit deny", statements: deny("s3:PutBucketTagging"), body: tagged, status: http.StatusForbidden},
+		{name: "tags, scoped admin action", actions: []Action{"Admin:app-*"}, body: tagged, status: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
@@ -278,10 +297,42 @@ func TestPutBucketSettingsNeedTheirPermissions(t *testing.T) {
 				require.NoError(t, s3a.iam.PutPolicy("app-policy", `{"Version":"2012-10-17","Statement":[`+tc.statements+`]}`))
 				identity.PolicyNames = []string{"app-policy"}
 			}
-			r := newBucketRequest(http.MethodPut, bucket, "", "")
+			r := newBucketRequest(http.MethodPut, bucket, "", tc.body)
 			for name, value := range tc.headers {
 				r.Header.Set(name, value)
 			}
+			require.Equal(t, s3err.ErrNone, s3a.iam.authorizeRequest(r, identity, s3_constants.ACTION_ADMIN))
+			w := httptest.NewRecorder()
+			s3a.PutBucketHandler(w, r.WithContext(recordIdentityInContext(r, identity)))
+			require.Equal(t, tc.status, w.Code, "%s", w.Body)
+			require.Equal(t, tc.status == http.StatusOK, f.entries["/buckets/"+bucket] != nil)
+		})
+	}
+}
+
+// Policies decide on every x-amz-acl header and the bucket gets one ACL, so CreateBucket
+// refuses a second header as the other operations do.
+func TestPutBucketRefusesTwoCannedACLs(t *testing.T) {
+	const bucket = "app-uploads"
+	for _, tc := range []struct {
+		acls   []string
+		status int
+	}{
+		{[]string{"private"}, http.StatusOK},
+		{[]string{"public-read", "private"}, http.StatusBadRequest},
+		{[]string{"private", "public-read"}, http.StatusBadRequest},
+		{[]string{"", "private"}, http.StatusBadRequest},
+	} {
+		t.Run(strings.Join(tc.acls, ","), func(t *testing.T) {
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			s3a.iam = &IdentityAccessManagement{isAuthEnabled: true, accounts: map[string]*Account{AccountAdmin.Id: &AccountAdmin}}
+			s3a.bucketRegistry = NewBucketRegistry(s3a)
+			require.NoError(t, s3a.iam.PutPolicy("app-policy", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:CreateBucket","s3:PutBucketAcl"],
+				"Resource":"arn:aws:s3:::app-*","Condition":{"StringEquals":{"s3:x-amz-acl":"private"}}}]}`))
+			identity := &Identity{Name: "app", Account: &AccountAdmin, PolicyNames: []string{"app-policy"}}
+			r := newBucketRequest(http.MethodPut, bucket, "", "")
+			r.Header[s3_constants.AmzCannedAcl] = tc.acls
 			require.Equal(t, s3err.ErrNone, s3a.iam.authorizeRequest(r, identity, s3_constants.ACTION_ADMIN))
 			w := httptest.NewRecorder()
 			s3a.PutBucketHandler(w, r.WithContext(recordIdentityInContext(r, identity)))
@@ -327,6 +378,67 @@ func TestPutBucketACLOfASessionAccount(t *testing.T) {
 				}
 			}
 			require.Equal(t, tc.grantees, grantees)
+		})
+	}
+}
+
+// Tags in the body of CreateBucket follow the rules of PUT ?tagging. Dropped, they
+// would be missing without an error.
+func TestPutBucketKeepsTheTags(t *testing.T) {
+	const location = `<LocationConstraint>eu-west-1</LocationConstraint>`
+	tag := func(key, value string) string {
+		return `<Tag><Key>` + key + `</Key><Value>` + value + `</Value></Tag>`
+	}
+	var many string
+	for i := range maxBucketTags + 1 {
+		many += tag(fmt.Sprintf("key%d", i), "v")
+	}
+	configuration := func(content string) string {
+		return `<CreateBucketConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` + content + `</CreateBucketConfiguration>`
+	}
+	for _, tc := range []struct {
+		name, body, code string
+		tags             map[string]string
+	}{
+		{name: "no body"},
+		{name: "a region", body: configuration(location)},
+		{name: "no tag", body: configuration(location + `<Tags></Tags>`)},
+		{name: "two tags", body: configuration(location + `<Tags>` + tag("team", "a b") + tag("env", "") + `</Tags>`), tags: map[string]string{"team": "a b", "env": ""}},
+		{name: "a key twice", body: configuration(`<Tags>` + tag("team", "a") + tag("team", "b") + `</Tags>`), code: "InvalidTag"},
+		{name: "an empty key", body: configuration(`<Tags>` + tag("", "a") + `</Tags>`), code: "InvalidTag"},
+		{name: "a long value", body: configuration(`<Tags>` + tag("team", strings.Repeat("a", 257)) + `</Tags>`), code: "InvalidTag"},
+		{name: "51 tags", body: configuration(`<Tags>` + many + `</Tags>`), code: "InvalidTag"},
+		{name: "cut off", body: configuration(`<Tags>` + tag("team", "a") + `</Tags>`)[:120], code: "MalformedXML"},
+		{name: "cut off after the end", body: configuration(`<Tags>`+tag("team", "a")+`</Tags>`) + `<`, code: "MalformedXML"},
+		{name: "a second element", body: configuration(location) + configuration(`<Tags>`+tag("team", "a")+`</Tags>`), code: "MalformedXML"},
+		{name: "a comment after the end", body: configuration(location) + "\n<!-- -->\n"},
+		{name: "too long", body: configuration(strings.Repeat(" ", maxCreateBucketConfigurationSize)), code: "EntityTooLarge"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const bucket = "tagged-bucket"
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			s3a.iam = &IdentityAccessManagement{}
+			s3a.bucketRegistry = NewBucketRegistry(s3a)
+			w := httptest.NewRecorder()
+			s3a.PutBucketHandler(w, newBucketRequest(http.MethodPut, bucket, "", tc.body))
+			if tc.code != "" {
+				require.Equal(t, http.StatusBadRequest, w.Code, "%s", w.Body)
+				require.Contains(t, w.Body.String(), "<Code>"+tc.code+"</Code>")
+				require.Empty(t, f.entries)
+				return
+			}
+			require.Equal(t, http.StatusOK, w.Code, "%s", w.Body)
+
+			w = httptest.NewRecorder()
+			s3a.GetBucketTaggingHandler(w, newBucketRequest(http.MethodGet, bucket, "tagging", ""))
+			if len(tc.tags) == 0 {
+				require.Contains(t, w.Body.String(), "NoSuchTagSet")
+				return
+			}
+			var tagging Tagging
+			require.NoError(t, xml.Unmarshal(w.Body.Bytes(), &tagging), "%s", w.Body)
+			require.Equal(t, tc.tags, tagging.ToTags())
 		})
 	}
 }
@@ -550,7 +662,7 @@ func TestHandleAutoCreateBucketDisabled(t *testing.T) {
 	req := newBucketRequest(http.MethodPut, "test-bucket", "", "")
 	rec := httptest.NewRecorder()
 
-	if s3a.handleAutoCreateBucket(rec, req, "test-bucket", "PutObjectHandler") {
+	if s3a.handleAutoCreateBucket(rec, req, "test-bucket", "key", "PutObjectHandler") {
 		t.Fatal("expected auto-create to be rejected")
 	}
 	if rec.Code != http.StatusNotFound {
@@ -566,7 +678,7 @@ func TestHandleAutoCreateBucketNonAdmin(t *testing.T) {
 	req := newBucketRequest(http.MethodPut, "test-bucket", "", "")
 	rec := httptest.NewRecorder()
 
-	if s3a.handleAutoCreateBucket(rec, req, "test-bucket", "PutObjectHandler") {
+	if s3a.handleAutoCreateBucket(rec, req, "test-bucket", "key", "PutObjectHandler") {
 		t.Fatal("expected auto-create to be rejected")
 	}
 	if rec.Code != http.StatusForbidden {
@@ -614,7 +726,7 @@ func TestAutoCreateBucketScopedAdmin(t *testing.T) {
 			}))
 			rec := httptest.NewRecorder()
 
-			if got := s3a.handleAutoCreateBucket(rec, req, tc.bucket, "PutObjectHandler"); got != tc.allowed {
+			if got := s3a.handleAutoCreateBucket(rec, req, tc.bucket, "key", "PutObjectHandler"); got != tc.allowed {
 				t.Fatalf("handleAutoCreateBucket = %v, want %v (status %d, body %s)", got, tc.allowed, rec.Code, rec.Body.String())
 			}
 			if !tc.allowed {
@@ -689,7 +801,7 @@ func TestAutoCreateBucketAttachedPolicy(t *testing.T) {
 			}))
 			rec := httptest.NewRecorder()
 
-			if got := s3a.handleAutoCreateBucket(rec, req, bucket, "PutObjectHandler"); got != tc.allowed {
+			if got := s3a.handleAutoCreateBucket(rec, req, bucket, "key", "PutObjectHandler"); got != tc.allowed {
 				t.Fatalf("handleAutoCreateBucket = %v, want %v (status %d, body %s)", got, tc.allowed, rec.Code, rec.Body.String())
 			}
 			if !tc.allowed {

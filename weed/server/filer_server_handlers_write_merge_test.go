@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -35,6 +36,41 @@ func TestMaybeMergeChunksSkipsSparseFile(t *testing.T) {
 	}
 	if len(merged) != len(chunks) {
 		t.Fatalf("merged a sparse file into %d chunks, want its %d chunks unchanged", len(merged), len(chunks))
+	}
+}
+
+// A -maxMB that is no usable chunk size is replaced for uploads and merges alike:
+// neither may store an entry without its data.
+func TestUploadsAndMergesKeepTheirDataWithAnyMaxMB(t *testing.T) {
+	for _, maxMB := range []int{-1, 0, 4, 2048} {
+		t.Run(fmt.Sprint(maxMB), func(t *testing.T) {
+			f := newRenameTestFiler(t, newRenameTestStore())
+			fs, volume := newInlineAppendUploadServer(t, f, 0, maxMB)
+			r := httptest.NewRequest(http.MethodPut, "/file.txt", strings.NewReader("content"))
+			w := httptest.NewRecorder()
+			fs.PostHandler(w, r, 7)
+			entry, err := f.FindEntry(r.Context(), "/file.txt")
+			if err != nil {
+				t.Fatalf("%v: %s", err, w.Body.String())
+			}
+			if len(entry.GetChunks()) != 1 || entry.FileSize != 7 {
+				t.Errorf("uploaded %d bytes in chunks %v", entry.FileSize, entry.GetChunks())
+			}
+
+			var chunks []*filer_pb.FileChunk
+			for i := 0; i < MergeChunkMinCount; i++ {
+				chunk := &filer_pb.FileChunk{FileId: fmt.Sprintf("1,%08x", i+1000), Offset: int64(i), Size: 1, ModifiedTsNs: int64(i + 1)}
+				volume.data[chunk.FileId] = []byte{byte(i)}
+				chunks = append(chunks, chunk)
+			}
+			merged, err := fs.maybeMergeChunks(context.Background(), &operation.StorageOption{}, chunks)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(merged) != 1 || merged[0].Size != uint64(MergeChunkMinCount) {
+				t.Errorf("merged into %v", merged)
+			}
+		})
 	}
 }
 
@@ -130,17 +166,18 @@ func TestAppendManifestRollbackRetainsCommittedData(t *testing.T) {
 	store := newRenameTestStore()
 	f := newRenameTestFiler(t, store)
 	fs, _ := newInlineAppendUploadServer(t, f, 0, 4)
-	entry := &filer.Entry{FullPath: "/manifest.txt", Attr: filer.Attr{FileSize: uint64(MergeChunkMinCount - 1)}}
+	// The chunks of a file with a hole are not merged.
+	entry := &filer.Entry{FullPath: "/manifest.txt", Attr: filer.Attr{FileSize: uint64(MergeChunkMinCount)}}
 	for i := 0; i < MergeChunkMinCount-1; i++ {
 		entry.Chunks = append(entry.Chunks, &filer_pb.FileChunk{
-			FileId: fmt.Sprintf("1,%08x", i+1000), Offset: int64(i), Size: 1, SseType: 1,
+			FileId: fmt.Sprintf("1,%08x", i+1000), Offset: int64(i + 1), Size: 1,
 		})
 	}
 	if err := store.InsertEntry(ctx, entry); err != nil {
 		t.Fatal(err)
 	}
 	f.Store = filer.NewFilerStoreWrapper(&inlineAppendFailUpdateStore{renameTestStore: store, err: errors.New("injected metadata failure")})
-	incoming := &filer_pb.FileChunk{FileId: "1,00001000", Size: 1, SseType: 1}
+	incoming := &filer_pb.FileChunk{FileId: "1,00001000", Size: 1}
 	r := httptest.NewRequest(http.MethodPut, "/manifest.txt?op=append", nil)
 	_, err, cleanup := fs.saveMetaData(ctx, r, "manifest.txt", "", &operation.StorageOption{}, 4<<20, nil, []*filer_pb.FileChunk{incoming}, 1, nil)
 	if err == nil {

@@ -22,16 +22,17 @@ import (
 // listing, and records the DeleteEntry request it receives.
 type fakeAbortFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	uploadsDir  string
-	uploadEntry *filer_pb.Entry
-	objectDir   string
-	objectName  string
-	objectEntry *filer_pb.Entry
-	objectErr   error
-	versionsDir string
-	versions    []*filer_pb.Entry
-	listErr     error
-	deleteReq   *filer_pb.DeleteEntryRequest
+	uploadsDir       string
+	uploadEntry      *filer_pb.Entry
+	objectDir        string
+	objectName       string
+	objectEntry      *filer_pb.Entry
+	objectErr        error
+	versionsDir      string
+	emptyVersionsDir string
+	versions         []*filer_pb.Entry
+	listErr          error
+	deleteReq        *filer_pb.DeleteEntryRequest
 }
 
 func (f *fakeAbortFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -54,6 +55,9 @@ func (f *fakeAbortFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb
 }
 
 func (f *fakeAbortFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	if req.Directory == f.emptyVersionsDir {
+		return nil
+	}
 	if req.Directory != f.versionsDir {
 		return status.Errorf(codes.Internal, "unexpected listing of %s", req.Directory)
 	}
@@ -312,8 +316,8 @@ func (f *fakeRoutedAbortFiler) ObjectTransaction(ctx context.Context, req *filer
 }
 
 // A routed abort must take the path lock the completion commits under. For a
-// trailing-slash key a non-versioned completion writes the entry inside the
-// directory the key names, while a versioned one locks the object path.
+// trailing-slash key a non-versioned completion of an older gateway writes the
+// entry inside the directory, while a versioned one locks the object path.
 func TestRoutedAbortLocksTheCompletionCommitPath(t *testing.T) {
 	for _, tc := range []struct {
 		versioning string
@@ -331,7 +335,8 @@ func TestRoutedAbortLocksTheCompletionCommitPath(t *testing.T) {
 		f.uploadEntry = uploadRecordEntry("up1")
 		f.uploadEntry.Extended[s3_constants.ExtMultipartObjectKey] = []byte("dir/")
 		f.objectDir = bucketDir
-		f.versionsDir = bucketDir + "/dir/dir" + s3_constants.VersionsFolder
+		f.versionsDir = bucketDir + "/dir/" + s3_constants.VersionsFolder
+		f.emptyVersionsDir = bucketDir + "/dir/dir" + s3_constants.VersionsFolder
 		s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
 		s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: tc.versioning})
 		s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, ownerAddr)

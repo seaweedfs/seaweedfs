@@ -30,6 +30,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // stampingFiler answers each commit with its log stamp, as a filer that
@@ -38,6 +40,8 @@ type stampingFiler struct {
 	*ambiguousPutFiler
 	last atomic.Int64
 	skew time.Duration // how far this filer's clock runs behind
+
+	beforeRename func(entries map[string]*filer_pb.Entry)
 }
 
 func newStampingFiler(t *testing.T) *stampingFiler {
@@ -75,6 +79,8 @@ func (f *stampingFiler) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEnt
 	resp, err := f.ambiguousPutFiler.UpdateEntry(ctx, req)
 	if resp != nil {
 		resp.LogTsNs = f.stamp()
+		resp.MetadataEvent = &filer_pb.SubscribeMetadataResponse{Directory: req.Directory,
+			EventNotification: &filer_pb.EventNotification{NewEntry: cloneProtoEntry(req.Entry)}}
 	}
 	return resp, err
 }
@@ -803,7 +809,7 @@ func TestPostPolicyBucketHandlerPublishesObjectCreatedPost(t *testing.T) {
 	publisher := withNotifications(t, s3a, &BucketConfig{})
 
 	now := time.Now().UTC()
-	policy := fmt.Sprintf(`{"expiration":"%s","conditions":[["eq","$key","in/post.txt"]]}`, now.Add(time.Hour).Format("2006-01-02T15:04:05.000Z"))
+	policy := fmt.Sprintf(`{"expiration":"%s","conditions":[{"bucket":"b"},["eq","$key","in/post.txt"]]}`, now.Add(time.Hour).Format("2006-01-02T15:04:05.000Z"))
 	var buf bytes.Buffer
 	form := multipart.NewWriter(&buf)
 	for name, value := range map[string]string{
@@ -935,10 +941,16 @@ func TestPutObjectRetentionHandlerPublishesRetention(t *testing.T) {
 func (f *stampingFiler) AtomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.beforeRename != nil {
+		f.beforeRename(f.entries)
+	}
 	oldPath, newPath := req.OldDirectory+"/"+req.OldName, req.NewDirectory+"/"+req.NewName
 	entry, ok := f.entries[oldPath]
 	if !ok {
 		return nil, filer_pb.ErrNotFound
+	}
+	if req.SourceCondition != nil && !putConditionSatisfied(req.SourceCondition, entry) {
+		return nil, status.Errorf(codes.FailedPrecondition, "%s: %v", oldPath, filer_pb.ErrPreconditionFailed)
 	}
 	delete(f.entries, oldPath)
 	entry.Name = req.NewName

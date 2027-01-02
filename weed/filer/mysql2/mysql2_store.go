@@ -34,8 +34,7 @@ func (store *MysqlStore2) GetName() string {
 func (store *MysqlStore2) Initialize(configuration util.Configuration, prefix string) (err error) {
 	// Fewer idle slots than concurrent operations means a fresh connection per
 	// operation, until the filer runs out of ephemeral ports. connection_max_open
-	// stays unset: a listing runs a second query from its own callback, so a
-	// bounded pool deadlocks once the concurrency reaches it.
+	// stays unset: the number of connections follows the load.
 	configuration.SetDefault(prefix+"connection_max_idle", 50)
 	configuration.SetDefault(prefix+"connection_max_lifetime_seconds", 300)
 	// Default on so minimal configs avoid the duplicate-key roundtrip the
@@ -64,17 +63,13 @@ func (store *MysqlStore2) initialize(createTable, upsertQuery string, enableUpse
 	if createTable == "" {
 		createTable = mysql.DefaultCreateTableQuery
 	}
-	if !enableUpsert {
-		upsertQuery = ""
-	} else if upsertQuery == "" {
-		upsertQuery = mysql.DefaultUpsertQuery
-	}
 	gen := &mysql.SqlGenMysql{
 		CreateTableSqlTemplate: createTable,
 		DropTableSqlTemplate:   "DROP TABLE IF EXISTS `%s`",
-		UpsertQueryTemplate:    upsertQuery,
+		UpsertQueryTemplate:    mysql.ResolveUpsertQuery(upsertQuery, enableUpsert),
 	}
 	store.SqlGenerator = gen
+	store.LocksReads = true
 
 	store.RetryableErrorCallback = mysql.IsRetryableError
 

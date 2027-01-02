@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -114,8 +115,10 @@ func TestMinusChunksReadsOnlyTheManifestsAnUpdateChanges(t *testing.T) {
 		wantReads  int64
 		everyReads int64 // what resolving every manifest costs
 	}{
+		{"new file", nil, []*filer_pb.FileChunk{m1, m2, d(7)}, nil, 0, 2},
 		{"attribute change", []*filer_pb.FileChunk{m1, m2, d(7)}, []*filer_pb.FileChunk{m1, m2, d(7)}, nil, 0, 4},
 		{"append", []*filer_pb.FileChunk{m1, m2, d(7)}, []*filer_pb.FileChunk{m1, m2, d(7), d(8)}, nil, 0, 4},
+		{"append a manifest", []*filer_pb.FileChunk{m1, m2}, []*filer_pb.FileChunk{m1, m2, m3}, nil, 0, 5},
 		{"fold the tail", []*filer_pb.FileChunk{m1, m2, d(7), d(8)}, []*filer_pb.FileChunk{m1, m2, m3}, nil, 1, 5},
 		{"rewrite the tail", []*filer_pb.FileChunk{m1, m2, d(7)}, []*filer_pb.FileChunk{m1, m2, d(9)}, []*filer_pb.FileChunk{d(7)}, 2, 4},
 		{"truncate to 0", []*filer_pb.FileChunk{m1, m2, d(7)}, nil, []*filer_pb.FileChunk{d(1), d(2), d(3), d(4), d(5), d(6), d(7), m1, m2}, 2, 2},
@@ -218,5 +221,40 @@ func TestMinusChunksUnreadableKeptManifest(t *testing.T) {
 	}
 	if _, err := MinusChunks(context.Background(), v.lookup, []*filer_pb.FileChunk{m1, d(3)}, []*filer_pb.FileChunk{m1}, nil); err == nil {
 		t.Fatal("an update dropping a chunk the kept manifest might hold: want the read error")
+	}
+}
+
+func TestSharesChunks(t *testing.T) {
+	v := newManifestVolume(t)
+	d := func(i int) *filer_pb.FileChunk {
+		return testChunk(1, uint64(i), uint32(i), int64(i*100), 100, int64(i))
+	}
+	m1, m2, m3 := v.manifest(t, d(1), d(2)), v.manifest(t, d(2), d(3)), v.manifest(t, d(4))
+	gone := v.manifest(t, d(5))
+	delete(v.store.stored, gone.GetFileIdString())
+	for _, tc := range []struct {
+		name     string
+		old, new []*filer_pb.FileChunk
+		want     bool
+		fails    bool
+	}{
+		{name: "an append", old: []*filer_pb.FileChunk{d(1)}, new: []*filer_pb.FileChunk{d(1), d(2)}, want: true},
+		{name: "new data", old: []*filer_pb.FileChunk{d(1)}, new: []*filer_pb.FileChunk{d(2)}},
+		{name: "new data in a manifest", old: []*filer_pb.FileChunk{m1}, new: []*filer_pb.FileChunk{m3}},
+		{name: "a manifest that is kept", old: []*filer_pb.FileChunk{m1}, new: []*filer_pb.FileChunk{m1, d(4)}, want: true},
+		{name: "a part of a manifest", old: []*filer_pb.FileChunk{m1}, new: []*filer_pb.FileChunk{d(2)}, want: true},
+		{name: "a chunk that is in a manifest now", old: []*filer_pb.FileChunk{d(3)}, new: []*filer_pb.FileChunk{m2}, want: true},
+		{name: "a chunk in both manifests", old: []*filer_pb.FileChunk{m1}, new: []*filer_pb.FileChunk{m2}, want: true},
+		{name: "an empty file before", new: []*filer_pb.FileChunk{gone}},
+		{name: "a manifest that cannot be read", old: []*filer_pb.FileChunk{gone}, new: []*filer_pb.FileChunk{d(1)}, fails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			got, err := sharesChunks(ctx, v.lookup, tc.old, tc.new, nil)
+			if got != tc.want || (err != nil) != tc.fails {
+				t.Errorf("shares = %v, %v, want %v, an error: %v", got, err, tc.want, tc.fails)
+			}
+		})
 	}
 }

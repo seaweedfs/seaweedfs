@@ -1088,7 +1088,7 @@ var (
 			Namespace: Namespace,
 			Subsystem: subsystemS3,
 			Name:      "notification_skipped_records_total",
-			Help:      "Bucket event records a forwarder skipped because they cannot be decoded or rendered.",
+			Help:      "Bucket event records a forwarder skipped because they cannot be decoded or rendered, or the destination refuses them for their size or their content.",
 		}, []string{"target", "reason"})
 
 	S3NotificationLagGauge = prometheus.NewGaugeVec(

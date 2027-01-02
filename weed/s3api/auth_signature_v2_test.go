@@ -303,6 +303,42 @@ func TestDoesSignV2Match(t *testing.T) {
 	}
 }
 
+// The Date line is empty when x-amz-date is set, and Date is not signed then: its
+// value must not change the other lines.
+func TestSignV2IgnoresDateNextToAmzDate(t *testing.T) {
+	iam := setupTestIAMForV2Auth()
+	cred := iam.identities[0].Credentials[0]
+	amzDate := time.Now().UTC().Format(http.TimeFormat)
+	const md5, plain = "1B2M2Y8AsgTpgAmY7PhCfg==", "text/plain"
+	const ok, refused = s3err.ErrNone, s3err.ErrSignatureDoesNotMatch
+
+	for _, tc := range []struct {
+		name, signedType               string
+		method, md5, contentType, date string
+		want                           s3err.ErrorCode
+	}{
+		{"as signed", plain, "PUT", md5, plain, "", ok},
+		{"with Date", plain, "PUT", md5, plain, amzDate, ok},
+		{"Date equals the end of a signed line", plain, "PUT", md5, plain, "plain", ok},
+		{"longer Content-Type", plain, "PUT", md5, "text/plain, text/html", ", text/html", refused},
+		{"Content-Type where none is signed", "", "PUT", md5, "text/html", "text/html", refused},
+		{"longer Content-MD5", plain, "PUT", md5 + "x", plain, "x", refused},
+		{"longer method", plain, "PUTX", md5, plain, "X", refused},
+	} {
+		// As a client signs it, with an empty Date line.
+		signature := calculateSignatureV2("PUT\n"+md5+"\n"+tc.signedType+"\n\nx-amz-date:"+amzDate+"\n/bucket/object", cred.SecretKey)
+		req := httptest.NewRequest(tc.method, "http://example.com/bucket/object", nil)
+		req.Header.Set("Content-Md5", tc.md5)
+		req.Header.Set("Content-Type", tc.contentType)
+		req.Header.Set("Date", tc.date)
+		req.Header.Set("X-Amz-Date", amzDate)
+		req.Header.Set("Authorization", signV2Algorithm+" "+cred.AccessKey+":"+signature)
+		if _, errCode := iam.doesSignV2Match(req); errCode != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, errCode, tc.want)
+		}
+	}
+}
+
 func TestDoesSignV2MatchUnicodePath(t *testing.T) {
 	iam := setupTestIAMForV2Auth()
 	cred := &Credential{
@@ -522,6 +558,24 @@ func TestSignatureV2RejectsAppendedSubresource(t *testing.T) {
 	}
 }
 
+// "part" makes GetPart, which returns data, of a request for the list of parts.
+func TestSignatureV2CoversPart(t *testing.T) {
+	iam := setupTestIAMForV2Auth()
+	cred := &Credential{
+		AccessKey: "AKIAIOSFODNN7EXAMPLE",
+		SecretKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+	}
+	const query = "part&partNumber=1&uploadId=u"
+	if _, errCode := iam.doesPresignV2SignatureMatch(presignV2ForTest(t, cred, http.MethodGet, "/bucket/key", query)); errCode != s3err.ErrNone {
+		t.Fatalf("presigned GetPart: %v", errCode)
+	}
+	req := presignV2ForTest(t, cred, http.MethodGet, "/bucket/key", strings.TrimPrefix(query, "part&"))
+	req.URL.RawQuery += "&part"
+	if _, errCode := iam.doesPresignV2SignatureMatch(req); errCode != s3err.ErrSignatureDoesNotMatch {
+		t.Fatalf("presigned ListParts with unsigned part: got %v, want %v", errCode, s3err.ErrSignatureDoesNotMatch)
+	}
+}
+
 // A PUT is unpacked into the archive's members only when its signer asked for it.
 func TestSignatureV2CoversTheRequestToExtract(t *testing.T) {
 	iam := setupTestIAMForV2Auth()
@@ -701,6 +755,12 @@ func TestSignatureV2RejectsRepeatedSubresource(t *testing.T) {
 }
 
 func TestSignatureV2SignsVirtualHostBucket(t *testing.T) {
+	route := func(req *http.Request, bucket string) *http.Request {
+		if strings.HasSuffix(strings.Split(req.Host, ":")[0], ".s3.test") {
+			req = asVirtualHostRoute(req)
+		}
+		return mux.SetURLVars(req, map[string]string{"bucket": bucket})
+	}
 	iam := setupTestIAMForV2Auth()
 	cred := &Credential{
 		AccessKey: "AKIAIOSFODNN7EXAMPLE",
@@ -719,7 +779,7 @@ func TestSignatureV2SignsVirtualHostBucket(t *testing.T) {
 		query.Set("Expires", expires)
 		query.Set("Signature", calculateSignatureV2("GET\n\n\n"+expires+"\n"+resource, cred.SecretKey))
 		req.URL.RawQuery = query.Encode()
-		return mux.SetURLVars(req, map[string]string{"bucket": routedBucket})
+		return route(req, routedBucket)
 	}
 	signed := func(host, path, resource, routedBucket string) *http.Request {
 		req, err := http.NewRequest(http.MethodGet, "http://"+host+path, nil)
@@ -728,7 +788,7 @@ func TestSignatureV2SignsVirtualHostBucket(t *testing.T) {
 		}
 		req.Header.Set("Date", date)
 		req.Header.Set("Authorization", signV2Algorithm+" "+cred.AccessKey+":"+calculateSignatureV2("GET\n\n\n"+date+"\n"+resource, cred.SecretKey))
-		return mux.SetURLVars(req, map[string]string{"bucket": routedBucket})
+		return route(req, routedBucket)
 	}
 
 	tests := []struct {

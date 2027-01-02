@@ -32,6 +32,10 @@ const (
 	// passes a full 50 MiB payload. Only slots the payload does not carry,
 	// such as nulls, omitted fields and defaults of wide columns, exceed it.
 	MaxOutputBytes = 512 << 20
+	// MaxSchemaWidth bounds the slots of a schema's columns added up, nested
+	// ones included. Arrow grows a builder to 32 slots at its third value,
+	// so a wider schema outgrows MaxOutputBytes on a handful of nulls.
+	MaxSchemaWidth = MaxOutputBytes / 32
 )
 
 // maxOutputBytes is MaxOutputBytes, lowered by tests.
@@ -43,9 +47,10 @@ var maxOutputBytes int64 = MaxOutputBytes
 type output struct{ bytes int64 }
 
 func (o *output) charge(n int64, row int, path string) error {
-	if o.bytes += n; o.bytes > maxOutputBytes {
+	if n > maxOutputBytes-o.bytes {
 		return rowError(row, path, "decoded rows exceed %d bytes; send fewer rows", maxOutputBytes)
 	}
+	o.bytes += n
 	return nil
 }
 

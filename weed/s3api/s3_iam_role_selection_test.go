@@ -11,26 +11,26 @@ func TestSelectPrimaryRole(t *testing.T) {
 	s3iam := &S3IAMIntegration{}
 
 	t.Run("empty_roles_returns_empty", func(t *testing.T) {
-		identity := &providers.ExternalIdentity{Attributes: make(map[string]string)}
+		identity := &providers.ExternalIdentity{Attributes: make(map[string]interface{})}
 		result := s3iam.selectPrimaryRole([]string{}, identity)
 		assert.Equal(t, "", result)
 	})
 
 	t.Run("single_role_returns_that_role", func(t *testing.T) {
-		identity := &providers.ExternalIdentity{Attributes: make(map[string]string)}
+		identity := &providers.ExternalIdentity{Attributes: make(map[string]interface{})}
 		result := s3iam.selectPrimaryRole([]string{"admin"}, identity)
 		assert.Equal(t, "admin", result)
 	})
 
 	t.Run("multiple_roles_returns_first", func(t *testing.T) {
-		identity := &providers.ExternalIdentity{Attributes: make(map[string]string)}
+		identity := &providers.ExternalIdentity{Attributes: make(map[string]interface{})}
 		roles := []string{"viewer", "manager", "admin"}
 		result := s3iam.selectPrimaryRole(roles, identity)
 		assert.Equal(t, "viewer", result, "Should return first role")
 	})
 
 	t.Run("order_matters", func(t *testing.T) {
-		identity := &providers.ExternalIdentity{Attributes: make(map[string]string)}
+		identity := &providers.ExternalIdentity{Attributes: make(map[string]interface{})}
 
 		// Test different orderings
 		roles1 := []string{"admin", "viewer", "manager"}
@@ -47,7 +47,7 @@ func TestSelectPrimaryRole(t *testing.T) {
 	})
 
 	t.Run("complex_enterprise_roles", func(t *testing.T) {
-		identity := &providers.ExternalIdentity{Attributes: make(map[string]string)}
+		identity := &providers.ExternalIdentity{Attributes: make(map[string]interface{})}
 		roles := []string{
 			"finance-readonly",
 			"hr-manager",

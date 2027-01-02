@@ -1,0 +1,46 @@
+name: "go: dependency update"
+
+# A pull request that only changes versions gets this instead of the test suites: it
+# compiles everything, also the code behind build tags that no other quick check
+# compiles. The suites run with the new versions after the merge.
+on:
+  pull_request:
+    branches: [ master ]
+    paths:
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/go-dependencies.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+
+  compile:
+    name: Compile
+    runs-on: ubuntu-latest
+    steps:
+    - name: Check out code into the Go module directory
+      uses: actions/checkout@v7
+    - name: Set up Go
+      uses: actions/setup-go@v7.1.0
+      with:
+        go-version-file: 'go.mod'
+        cache: ${{ runner.environment == 'github-hosted' }}
+    - name: Compile
+      env:
+        TAGS: elastic gocdk sqlite ydb tarantool tikv rclone azurekms
+      run: |
+        go build -tags "$TAGS" ./weed/...
+        # go build leaves out the tests. Vet type-checks them without running any.
+        go vet -tests -tags "$TAGS" ./...
+    - name: Compile for 32-bit
+      env:
+        GOARCH: 386
+      run: |
+        go build ./weed/...
+        go vet -tests ./...

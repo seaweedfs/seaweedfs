@@ -603,9 +603,10 @@ func TestNormalizeIcebergPath(t *testing.T) {
 
 func TestTableDataPath(t *testing.T) {
 	tests := []struct {
-		name             string
-		metadataLocation string
-		expected         string
+		name              string
+		metadataLocation  string
+		warehouseLocation string
+		expected          string
 	}{
 		{
 			name:             "catalog path",
@@ -632,12 +633,34 @@ func TestTableDataPath(t *testing.T) {
 			metadataLocation: "s3://otherbucket/ns/table/metadata/v1.metadata.json",
 			expected:         "ns/table",
 		},
+		{
+			name:              "warehouse location before the first commit",
+			warehouseLocation: "s3://mybucket/ns/created-9f1c",
+			expected:          "ns/created-9f1c",
+		},
+		{
+			name:              "warehouse location when the metadata is at the bucket root",
+			metadataLocation:  "s3://mybucket/metadata/v1.metadata.json",
+			warehouseLocation: "s3://mybucket/ns/created-9f1c",
+			expected:          "ns/created-9f1c",
+		},
+		{
+			name:              "metadata location ahead of the warehouse location",
+			metadataLocation:  "s3://mybucket/ns/table/metadata/v2.metadata.json",
+			warehouseLocation: "s3://mybucket/ns/created-9f1c",
+			expected:          "ns/table",
+		},
+		{
+			name:              "warehouse location in another bucket",
+			warehouseLocation: "s3://otherbucket/ns/created-9f1c",
+			expected:          "ns/table",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := tableDataPath("mybucket", "ns/table", tc.metadataLocation); got != tc.expected {
-				t.Errorf("tableDataPath(%q) = %q, want %q", tc.metadataLocation, got, tc.expected)
+			if got := tableDataPath("mybucket", "ns/table", tc.metadataLocation, tc.warehouseLocation); got != tc.expected {
+				t.Errorf("tableDataPath(%q, %q) = %q, want %q", tc.metadataLocation, tc.warehouseLocation, got, tc.expected)
 			}
 		})
 	}

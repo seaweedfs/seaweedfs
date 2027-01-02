@@ -3,6 +3,7 @@ package grpc
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
@@ -36,6 +37,10 @@ type IamGrpcStore struct {
 
 func (store *IamGrpcStore) GetName() credential.CredentialStoreTypeName {
 	return credential.StoreTypeGrpc
+}
+
+func (store *IamGrpcStore) NewStore() credential.CredentialStore {
+	return &IamGrpcStore{}
 }
 
 func (store *IamGrpcStore) Initialize(configuration util.Configuration, prefix string) error {
@@ -98,10 +103,14 @@ func (store *IamGrpcStore) withIamClient(ctx context.Context, fn func(ctx contex
 		}
 	}
 
-	return pb.WithGrpcClient(context.Background(), false, 0, func(conn *grpc.ClientConn) error {
+	err := pb.WithGrpcClient(context.Background(), false, 0, func(conn *grpc.ClientConn) error {
 		client := iam_pb.NewSeaweedIdentityAccessManagementClient(conn)
 		return fn(ctx, client)
 	}, filerAddress.ToGrpcAddress(), false, dialOption)
+	if err != nil && strings.Contains(err.Error(), credential.ErrAccessKeyInUse.Error()) {
+		return fmt.Errorf("%w (%v)", credential.ErrAccessKeyInUse, err)
+	}
+	return err
 }
 
 func (store *IamGrpcStore) Shutdown() {

@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -24,11 +25,47 @@ type SigningKey []byte
 // scheme name itself is matched case-insensitively when parsing (see GetJwt).
 const BearerPrefix = "Bearer "
 
+// MaxTokenLength is the longest token of a client that the S3 gateway and its
+// catalogs parse. Parsing takes many times the size of the token in memory, and
+// comes before the signature is checked.
+const MaxTokenLength = 64 << 10
+
 // SeaweedFileIdClaims is created by Master server(s) and consumed by Volume server(s),
-// restricting the access this JWT allows to only a single file.
+// restricting the access this JWT allows to the file ids of one assignment.
 type SeaweedFileIdClaims struct {
 	Fid string `json:"fid"`
+	// Count is how many file ids the JWT holds for: Fid, and Fid_1 up to
+	// Fid_<Count-1>. Signers of older versions leave it out.
+	Count uint64 `json:"cnt,omitempty"`
+	// ChunkManifest allows storing Fid as a chunk manifest. The volume server
+	// reads and deletes the file ids a manifest lists on its own authority.
+	ChunkManifest bool `json:"cm,omitempty"`
 	jwt.RegisteredClaims
+}
+
+// Covers reports whether the JWT holds for fileId. Without a Count it holds for
+// as many file ids as a master hands out at once.
+func (c *SeaweedFileIdClaims) Covers(fileId string) bool {
+	base, delta, err := splitDelta(fileId)
+	if err != nil || base != c.Fid {
+		return false
+	}
+	if c.Count == 0 {
+		return delta < math.MaxUint32
+	}
+	return delta < c.Count
+}
+
+// splitDelta cuts the "_<delta>" off a file id, as needle.ParsePath does.
+func splitDelta(fileId string) (base string, delta uint64, err error) {
+	sep := strings.LastIndex(fileId, "_")
+	if sep <= 0 {
+		return fileId, 0, nil
+	}
+	if sep < len(fileId)-1 {
+		delta, err = strconv.ParseUint(fileId[sep+1:], 10, 64)
+	}
+	return fileId[:sep], delta, err
 }
 
 // SeaweedFilerClaims is created e.g. by S3 proxy server and consumed by Filer server.
@@ -41,6 +78,8 @@ type SeaweedFilerClaims struct {
 	// SessionId is present only on STS session tokens; a token carrying it is
 	// an S3 session credential, not a filer API credential.
 	SessionId string `json:"sid,omitempty"`
+	// Peer is the gRPC address of the only server that accepts the token.
+	Peer string `json:"peer,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -116,6 +155,8 @@ type SeaweedFilerAdminClaims struct {
 	AllowedPrefixes []string `json:"allowed_prefixes,omitempty"`
 	AllowedMethods  []string `json:"allowed_methods,omitempty"`
 	ReadPrefixes    []string `json:"read_prefixes,omitempty"`
+	// Peer is the gRPC address of the only server that accepts the token.
+	Peer string `json:"peer,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -162,15 +203,39 @@ func GenJwtForFilerAdmin(signingKey SigningKey, expiresAfterSec int) EncodedJwt 
 	return EncodedJwt(encoded)
 }
 
+// GenJwtForVolumeServer creates a JWT for fileId. With a "_<delta>" it also holds
+// for the file ids of the assignment before that one.
 func GenJwtForVolumeServer(signingKey SigningKey, expiresAfterSec int, fileId string) EncodedJwt {
+	return signFileIdClaims(signingKey, expiresAfterSec, SeaweedFileIdClaims{Fid: fileId})
+}
+
+// GenJwtForChunkManifest creates a JWT for storing fileId as a chunk manifest,
+// signed with the guard's ChunkManifestKeys.
+func GenJwtForChunkManifest(signingKey SigningKey, expiresAfterSec int, fileId string) EncodedJwt {
+	return signFileIdClaims(signingKey, expiresAfterSec, SeaweedFileIdClaims{Fid: fileId, ChunkManifest: true})
+}
+
+// AllowsChunkManifest reports whether the token allowed storing fileId as a
+// chunk manifest at the given time.
+func AllowsChunkManifest(signingKey SigningKey, encoded EncodedJwt, fileId string, at time.Time, previousKeys ...SigningKey) bool {
+	if len(signingKey) == 0 {
+		return true
+	}
+	claims := &SeaweedFileIdClaims{}
+	_, err := decodeJwt(signingKey, previousKeys, encoded, claims, jwt.WithTimeFunc(func() time.Time { return at }))
+	return err == nil && claims.Covers(fileId) && claims.ChunkManifest
+}
+
+func signFileIdClaims(signingKey SigningKey, expiresAfterSec int, claims SeaweedFileIdClaims) EncodedJwt {
 	if len(signingKey) == 0 {
 		return ""
 	}
 
-	claims := SeaweedFileIdClaims{
-		fileId,
-		jwt.RegisteredClaims{},
+	claims.Count = 1
+	if base, delta, err := splitDelta(claims.Fid); err == nil && delta < math.MaxUint32 {
+		claims.Fid, claims.Count = base, delta+1
 	}
+
 	if expiresAfterSec > 0 {
 		claims.ExpiresAt = jwt.NewNumericDate(time.Now().Add(time.Second * time.Duration(expiresAfterSec)))
 	}
@@ -422,6 +487,7 @@ func LoadFilerJwtFromFile(configFile string) (FilerJwtProvider, error) {
 		}
 		return v, nil
 	}}
+	endpointFilerClientKeys.Store(file, nil)
 	return func(isWrite bool) EncodedJwt {
 		keys, err := file.get()
 		if err == nil {

@@ -2,6 +2,7 @@ package images
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/gif"
 	"image/jpeg"
@@ -13,12 +14,14 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 )
 
-func Cropped(ext string, read io.ReadSeeker, x1, y1, x2, y2 int) (cropped io.ReadSeeker, err error) {
-	srcImage, _, err := image.Decode(read)
+func Cropped(ctx context.Context, ext string, read io.ReadSeeker, x1, y1, x2, y2 int) (cropped io.ReadSeeker, err error) {
+	srcImage, done, err := decodeImage(ctx, read)
 	if err != nil {
 		glog.Error(err)
+		read.Seek(0, 0)
 		return read, err
 	}
+	defer done()
 
 	bounds := srcImage.Bounds()
 	if x2 > bounds.Dx() || y2 > bounds.Dy() {

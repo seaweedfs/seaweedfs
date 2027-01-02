@@ -1,8 +1,11 @@
 package dash
 
 import (
-	"crypto/subtle"
+	"errors"
 	"net/http"
+	"net/url"
+	"strings"
+	"time"
 
 	"github.com/gorilla/sessions"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -14,7 +17,7 @@ func (s *AdminServer) ShowLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 // HandleLogin handles login form submission.
-func (s *AdminServer) HandleLogin(store sessions.Store, adminUser, adminPassword, readOnlyUser, readOnlyPassword string) http.HandlerFunc {
+func (s *AdminServer) HandleLogin(store sessions.Store, credentials Credentials) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		prefix := URLPrefixFromContext(r.Context())
 		if err := r.ParseForm(); err != nil {
@@ -35,32 +38,25 @@ func (s *AdminServer) HandleLogin(store sessions.Store, adminUser, adminPassword
 		loginUsername := r.FormValue("username")
 		loginPassword := r.FormValue("password")
 
-		var role string
-		var authenticated bool
-
-		// Check admin credentials.
-		if adminPassword != "" && loginUsername == adminUser && subtle.ConstantTimeCompare([]byte(loginPassword), []byte(adminPassword)) == 1 {
-			role = "admin"
-			authenticated = true
-		} else if readOnlyPassword != "" && loginUsername == readOnlyUser && subtle.ConstantTimeCompare([]byte(loginPassword), []byte(readOnlyPassword)) == 1 {
-			// Check read-only credentials.
-			role = RoleReadOnly
-			authenticated = true
+		ofAdmin := strings.EqualFold(loginUsername, credentials.AdminUser) || strings.EqualFold(loginUsername, credentials.ReadOnlyUser)
+		attempt := loginAttemptKey(r, "", loginUsername)
+		if !ofAdmin {
+			// each filer group has its own S3 users
+			attempt = loginAttemptKey(r, s.filerGroup, loginUsername)
+		}
+		taken := s.signIns().loginLimiter.take(attempt, time.Now())
+		if taken == nil {
+			redirectToLogin(w, r, "Too many failed logins. Please try again in a minute.")
+			return
 		}
 
-		if authenticated {
-			for key := range session.Values {
-				delete(session.Values, key)
-			}
-			session.Values["authenticated"] = true
-			session.Values["username"] = loginUsername
-			session.Values["role"] = role
-			csrfToken, err := generateCSRFToken()
-			if err != nil {
+		if credentials.check(loginUsername, loginPassword) {
+			s.signIns().loginLimiter.reset(attempt)
+			s.EndPortalSession(store, w, r)
+			if err := credentials.startSession(session, loginUsername); err != nil {
 				http.Redirect(w, r, prefix+"/login?error=Unable to create session. Please try again or contact administrator.", http.StatusSeeOther)
 				return
 			}
-			session.Values[sessionCSRFTokenKey] = csrfToken
 			if err := session.Save(r, w); err != nil {
 				// Log the detailed error server-side for diagnostics.
 				glog.Errorf("Failed to save session for user %s: %v", loginUsername, err)
@@ -72,19 +68,45 @@ func (s *AdminServer) HandleLogin(store sessions.Store, adminUser, adminPassword
 			return
 		}
 
-		// Authentication failed.
-		http.Redirect(w, r, prefix+"/login?error=Invalid credentials", http.StatusSeeOther)
+		// A mistyped admin password must not reach the S3 gateway, not even as a signature.
+		if ofAdmin {
+			http.Redirect(w, r, prefix+"/login?error=Invalid credentials", http.StatusSeeOther)
+			return
+		}
+
+		portalSession, err := s.signInWithS3Key(r, loginUsername, loginPassword)
+		if err != nil {
+			if !errors.Is(err, errS3LoginRefused) {
+				s.signIns().loginLimiter.giveBack(taken)
+			}
+			redirectToLogin(w, r, portalLoginErrorMessage(err))
+			return
+		}
+		s.signIns().loginLimiter.reset(attempt)
+		endAdminSession(session, w, r)
+		if err := s.startPortalSession(store, w, r, portalSession); err != nil {
+			glog.Errorf("Failed to save portal session: %v", err)
+			redirectToLogin(w, r, "Unable to create session. Please try again or contact administrator.")
+			return
+		}
+		http.Redirect(w, r, prefix+"/portal", http.StatusSeeOther)
 	}
 }
 
 // HandleLogout handles user logout.
 func (s *AdminServer) HandleLogout(store sessions.Store, w http.ResponseWriter, r *http.Request) {
 	prefix := URLPrefixFromContext(r.Context())
+	s.EndPortalSession(store, w, r)
 	session, err := store.Get(r, sessionName)
 	if err != nil {
 		http.Redirect(w, r, prefix+"/login", http.StatusSeeOther)
 		return
 	}
+	endAdminSession(session, w, r)
+	http.Redirect(w, r, prefix+"/login", http.StatusSeeOther)
+}
+
+func endAdminSession(session *sessions.Session, w http.ResponseWriter, r *http.Request) {
 	for key := range session.Values {
 		delete(session.Values, key)
 	}
@@ -92,5 +114,12 @@ func (s *AdminServer) HandleLogout(store sessions.Store, w http.ResponseWriter, 
 	if err := session.Save(r, w); err != nil {
 		glog.Warningf("Failed to save session during logout: %v", err)
 	}
-	http.Redirect(w, r, prefix+"/login", http.StatusSeeOther)
+}
+
+func redirectToLogin(w http.ResponseWriter, r *http.Request, message string) {
+	target := P(r.Context(), "/login")
+	if message != "" {
+		target += "?error=" + url.QueryEscape(message)
+	}
+	http.Redirect(w, r, target, http.StatusSeeOther)
 }

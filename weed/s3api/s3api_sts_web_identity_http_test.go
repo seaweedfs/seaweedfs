@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -18,6 +19,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/oidc"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
+	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -29,6 +33,7 @@ import (
 // does - and that is the path carrying parameter parsing, the IAMManager
 // dispatch, and the XML response shape.
 func TestAssumeRoleWithWebIdentityOverHTTP(t *testing.T) {
+	inOtherZone(t)
 	ctx := context.Background()
 
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -144,6 +149,7 @@ func TestAssumeRoleWithWebIdentityOverHTTP(t *testing.T) {
 			assert.True(t, strings.HasPrefix(resp.Result.Credentials.AccessKeyId, "ASIA"),
 				"temporary credentials must use the ASIA prefix")
 			require.NotEmpty(t, resp.Result.Credentials.SessionToken)
+			requireUTC(t, resp.Result.Credentials.Expiration)
 			assert.Nil(t, resp.Result.PackedPolicySize, "no inline session policy was sent")
 
 			// The minted session must resolve to the assumed-role principal.
@@ -245,6 +251,68 @@ func TestAssumeRoleWithWebIdentityOverHTTP(t *testing.T) {
 			rec := httptest.NewRecorder()
 			handlers.HandleSTSRequest(rec, req)
 			assert.Equal(t, want, rec.Code, "user %q: %s", user, rec.Body.String())
+		}
+	})
+
+	// Without a RoleArn the caller's own policies decide, and the caller is who
+	// signed the request, whatever its internal headers say.
+	t.Run("a session assumes itself under the policies of its own role", func(t *testing.T) {
+		require.NoError(t, manager.CreatePolicy(ctx, "", "RenewPolicy", &policy.PolicyDocument{
+			Version:   "2012-10-17",
+			Statement: []policy.Statement{{Effect: "Allow", Action: []string{"sts:AssumeRole"}, Resource: []string{"*"}}},
+		}))
+		require.NoError(t, manager.CreateRole(ctx, "", "RenewingRole", &integration.RoleDefinition{
+			RoleName: "RenewingRole", TrustPolicy: trustPolicy("test-oidc"), AttachedPolicies: []string{"RenewPolicy"},
+		}))
+		const renewingRoleArn = "arn:aws:iam::" + defaultAccountID + ":role/RenewingRole"
+
+		login := func(roleArn string) STSCredentials {
+			form := url.Values{
+				"Action": {"AssumeRoleWithWebIdentity"}, "Version": {"2011-06-15"}, "RoleSessionName": {"web-session"},
+				"RoleArn": {roleArn}, "WebIdentityToken": {signOIDCToken(t, "oidc-user-1")},
+			}
+			rec := httptest.NewRecorder()
+			handlers.HandleSTSRequest(rec, httptest.NewRequest(http.MethodPost, "http://sts.seaweedfs.test/?"+form.Encode(), nil))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var resp AssumeRoleWithWebIdentityResponse
+			require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+			return resp.Result.Credentials
+		}
+		sessions := map[string]STSCredentials{trustedRoleArn: login(trustedRoleArn), renewingRoleArn: login(renewingRoleArn)}
+
+		for _, tc := range []struct {
+			own, other string
+			want       int
+		}{
+			{own: trustedRoleArn, other: renewingRoleArn, want: http.StatusForbidden},
+			{own: renewingRoleArn, other: trustedRoleArn, want: http.StatusOK},
+		} {
+			for _, encoding := range []string{"query", "body"} {
+				for name, headers := range map[string]map[string]string{
+					"no header": nil,
+					"principal": {s3_constants.SeaweedFSPrincipalHeader: tc.other},
+					"principal and token": {
+						s3_constants.SeaweedFSPrincipalHeader:    tc.other,
+						s3_constants.SeaweedFSSessionTokenHeader: sessions[tc.other].SessionToken,
+					},
+				} {
+					target, body := "http://sts.seaweedfs.test/", "Action=AssumeRole&Version=2011-06-15&RoleSessionName=next"
+					if encoding == "query" {
+						target, body = target+"?"+body, ""
+					}
+					req, err := newTestRequest(http.MethodPost, target, int64(len(body)), strings.NewReader(body))
+					require.NoError(t, err)
+					req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+					req.Header.Set("X-Amz-Security-Token", sessions[tc.own].SessionToken)
+					require.NoError(t, signRequestV4(req, sessions[tc.own].AccessKeyId, sessions[tc.own].SecretAccessKey))
+					for key, value := range headers {
+						req.Header.Set(key, value)
+					}
+					rec := httptest.NewRecorder()
+					handlers.HandleSTSRequest(rec, req)
+					assert.Equal(t, tc.want, rec.Code, "%s, %s, %s: %s", tc.own, encoding, name, rec.Body.String())
+				}
+			}
 		}
 	})
 
@@ -353,4 +421,140 @@ func TestAssumeRoleWithWebIdentityOverHTTP(t *testing.T) {
 			assert.NotEqual(t, http.StatusOK, rec.Code, "a forged token must not mint a session")
 		})
 	}
+
+	// A refusal does not tell whether there is a role, or whom it trusts.
+	t.Run("the roles of a refusal look alike", func(t *testing.T) {
+		const second = "222222222222"
+		scoped := oidc.NewOIDCProvider("second-oidc")
+		require.NoError(t, scoped.Initialize(&oidc.OIDCConfig{
+			Issuer: idp.URL, ClientID: "second-client", JWKSUri: idp.URL + "/jwks",
+			RoleMapping: &providers.RoleMapping{Rules: []providers.MappingRule{{Claim: "groups", Value: "admins", Role: "arn:aws:iam::role/MappedRole"}}},
+		}))
+		manager.GetSTSService().SetIAMManagedOIDCProviders(map[string][]sts.ScopedOIDCProvider{idp.URL: {{AccountID: second, Provider: scoped}}})
+		defer manager.GetSTSService().SetIAMManagedOIDCProviders(nil)
+		for _, name := range []string{"SecondRole", "MappedRole"} {
+			require.NoError(t, manager.CreateRole(ctx, "", name, &integration.RoleDefinition{
+				RoleArn: "arn:aws:iam::" + second + ":role/" + name, TrustPolicy: trustPolicy(idp.URL),
+			}))
+		}
+
+		ask := func(role, token string, more ...string) (int, STSErrorResponse) {
+			form := url.Values{
+				"Action": {"AssumeRoleWithWebIdentity"}, "RoleSessionName": {"web-session"},
+				"RoleArn": {"arn:aws:iam::" + defaultAccountID + ":role/" + role}, "WebIdentityToken": {token},
+			}
+			for i := 0; i < len(more); i += 2 {
+				form.Set(more[i], more[i+1])
+			}
+			rec := httptest.NewRecorder()
+			handlers.HandleSTSRequest(rec, httptest.NewRequest(http.MethodPost, "http://sts.seaweedfs.test/?"+form.Encode(), nil))
+			var resp STSErrorResponse
+			if rec.Code != http.StatusOK {
+				require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+			}
+			return rec.Code, resp
+		}
+		otherKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		require.NoError(t, err)
+		sign := func(signer *rsa.PrivateKey, issuer, audience string, expires time.Duration) string {
+			token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+				"iss": issuer, "sub": "user", "aud": audience, "exp": time.Now().Add(expires).Unix(), "iat": time.Now().Add(-2 * time.Hour).Unix(),
+			})
+			token.Header["kid"] = "web-identity-test-key"
+			signed, err := token.SignedString(signer)
+			require.NoError(t, err)
+			return signed
+		}
+		roles := []string{"WebIdentityRole", "WebIdentityDeniedRole", "SecondRole", "MappedRole"}
+
+		for name, token := range map[string]string{
+			"not a token":                       "token",
+			"unknown issuer":                    sign(otherKey, "https://unknown.example", "test-client", time.Hour),
+			"other key":                         sign(otherKey, idp.URL, "test-client", time.Hour),
+			"other key, for the second account": sign(otherKey, idp.URL, "second-client", time.Hour),
+			"other audience":                    sign(key, idp.URL, "third-client", time.Hour),
+			"expired":                           sign(key, idp.URL, "test-client", -time.Hour),
+			"expired, for the second account":   sign(key, idp.URL, "second-client", -time.Hour),
+		} {
+			wantCode, want := ask("MissingRole", token)
+			require.NotEqual(t, http.StatusOK, wantCode, name)
+			for _, role := range roles {
+				code, got := ask(role, token)
+				assert.Equal(t, wantCode, code, "%s, %s", name, role)
+				assert.Equal(t, want.Error, got.Error, "%s, %s", name, role)
+			}
+		}
+
+		for audience, granted := range map[string]string{"test-client": "WebIdentityRole", "second-client": "SecondRole"} {
+			for _, role := range append(roles, "MissingRole") {
+				code, got := ask(role, sign(key, idp.URL, audience, time.Hour))
+				if role == granted {
+					assert.Equal(t, http.StatusOK, code, "%s, %s: %v", audience, role, got.Error)
+					continue
+				}
+				assert.Equal(t, http.StatusForbidden, code, "%s, %s", audience, role)
+				assert.Equal(t, "AccessDenied", got.Error.Code)
+				assert.Equal(t, "Not authorized to perform sts:AssumeRoleWithWebIdentity", got.Error.Message, "%s, %s", audience, role)
+			}
+		}
+
+		// What is not about the role keeps its own code.
+		valid := sign(key, idp.URL, "test-client", time.Hour)
+		for _, role := range append(roles, "MissingRole") {
+			code, got := ask(role, valid, "Policy", "{")
+			assert.Equal(t, http.StatusBadRequest, code, role)
+			assert.Equal(t, string(STSErrMalformedPolicyDocument), got.Error.Code, role)
+			code, got = ask(role, valid, "DurationSeconds", "1")
+			assert.Equal(t, http.StatusBadRequest, code, role)
+			assert.Equal(t, string(STSErrInvalidParameterValue), got.Error.Code, role)
+		}
+
+		for accepted := 0; accepted < 3; accepted++ {
+			manager.GetSTSService().SetIAMManagedOIDCProviders(map[string][]sts.ScopedOIDCProvider{idp.URL: {{Provider: &expiringProvider{OIDCProvider: provider, accepted: accepted}}}})
+			code, got := ask("WebIdentityRole", valid)
+			assert.Equal(t, http.StatusBadRequest, code, "expired after %d checks", accepted)
+			assert.Equal(t, string(STSErrExpiredToken), got.Error.Code, "expired after %d checks", accepted)
+		}
+		manager.GetSTSService().SetIAMManagedOIDCProviders(nil)
+
+		role, err := manager.GetRole(ctx, "WebIdentityRole")
+		require.NoError(t, err)
+		for reads := 0; reads < 2; reads++ {
+			store := &awayRoleStore{MemoryRoleStore: integration.NewMemoryRoleStore(), reads: reads}
+			require.NoError(t, store.StoreRole(ctx, "", "WebIdentityRole", role))
+			manager.SetRoleStore(store)
+			code, got := ask("WebIdentityRole", valid)
+			assert.Equal(t, http.StatusInternalServerError, code, "after %d reads", reads)
+			assert.Equal(t, string(STSErrInternalError), got.Error.Code, "after %d reads", reads)
+			assert.NotContains(t, got.Error.Message, "filer", "after %d reads", reads)
+		}
+	})
+}
+
+// expiringProvider takes a token for expired once it has accepted it a number of times.
+type expiringProvider struct {
+	*oidc.OIDCProvider
+	accepted int
+}
+
+func (p *expiringProvider) Authenticate(ctx context.Context, token string) (*providers.ExternalIdentity, error) {
+	if p.accepted == 0 {
+		return nil, providers.ErrProviderTokenExpired
+	}
+	p.accepted--
+	return p.OIDCProvider.Authenticate(ctx, token)
+}
+
+// awayRoleStore cannot be read any more after a number of reads.
+type awayRoleStore struct {
+	*integration.MemoryRoleStore
+	reads int
+}
+
+func (s *awayRoleStore) GetRole(ctx context.Context, filerAddress, name string) (*integration.RoleDefinition, error) {
+	if s.reads == 0 {
+		return nil, errors.New("the filer is away")
+	}
+	s.reads--
+	return s.MemoryRoleStore.GetRole(ctx, filerAddress, name)
 }

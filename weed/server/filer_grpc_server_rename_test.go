@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"slices"
 	"sort"
@@ -20,7 +21,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -195,7 +198,9 @@ func (s *renameTestStore) FindEntry(ctx context.Context, p util.FullPath) (*file
 	if !found {
 		return nil, filer_pb.ErrNotFound
 	}
-	return entry.ShallowClone(), nil
+	entry = entry.ShallowClone()
+	entry.Extended = maps.Clone(entry.Extended) // the filer writes to it
+	return entry, nil
 }
 
 func (s *renameTestStore) DeleteEntry(ctx context.Context, p util.FullPath) error {
@@ -642,6 +647,86 @@ func TestAtomicRenameEntrySkipsDescendantTargetLookups(t *testing.T) {
 
 	if got := len(queue.snapshot()); got != 3 {
 		t.Fatalf("event count = %d, want 3", got)
+	}
+}
+
+// A rename of a file finds a directory once an entry was created below the file.
+// A caller that asks for it then gets a refusal, and nothing moves.
+func TestAtomicRenameEntryFailIfSourceIsDirectory(t *testing.T) {
+	ctx := context.Background()
+	store := newRenameTestStore()
+	store.entries["/a"] = newFileEntry("/a", 101)
+	queue := &captureQueue{}
+	swapNotificationQueue(t, queue)
+	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+	rename := func(from, to string) error {
+		_, err := server.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+			OldDirectory: "/", OldName: from, NewDirectory: "/", NewName: to, FailIfSourceIsDirectory: true,
+		})
+		return err
+	}
+
+	if err := rename("a", "b"); err != nil {
+		t.Fatalf("rename of a file: %v", err)
+	}
+	if err := server.filer.CreateEntry(ctx, newFileEntry("/b/child", 102), nil, false, false, nil, false, 255); err != nil {
+		t.Fatalf("create below the file: %v", err)
+	}
+
+	before := len(queue.snapshot())
+	err := rename("b", "c")
+	if status.Code(err) != codes.FailedPrecondition || !strings.HasSuffix(err.Error(), ": "+filer_pb.ErrExistingIsDirectory.Error()) {
+		t.Errorf("rename of a directory: %v, want FailedPrecondition: %v", err, filer_pb.ErrExistingIsDirectory)
+	}
+	for path, want := range map[util.FullPath]error{"/b": nil, "/b/child": nil, "/c": filer_pb.ErrNotFound, "/c/child": filer_pb.ErrNotFound} {
+		if _, err := store.FindEntry(ctx, path); err != want {
+			t.Errorf("find %s: %v, want %v", path, err, want)
+		}
+	}
+	if sent := len(queue.snapshot()) - before; sent != 0 {
+		t.Errorf("the refused rename sent %d events", sent)
+	}
+}
+
+// A caller that decided on the source as it read it does not move what has replaced it.
+func TestAtomicRenameEntrySourceCondition(t *testing.T) {
+	ctx := context.Background()
+	store := newRenameTestStore()
+	store.entries["/a"] = newFileEntry("/a", 101)
+	queue := &captureQueue{}
+	swapNotificationQueue(t, queue)
+	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+	read := store.entries["/a"].ToProtoEntry()
+	rename := func() error {
+		_, err := server.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+			OldDirectory: "/", OldName: "a", NewDirectory: "/", NewName: "b",
+			SourceCondition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+				Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: read,
+			}}},
+		})
+		return err
+	}
+
+	replaced := newFileEntry("/a", 101)
+	replaced.Extended = map[string][]byte{"acl": []byte("public")}
+	store.entries["/a"] = replaced
+	err := rename()
+	if status.Code(err) != codes.FailedPrecondition || !strings.HasSuffix(err.Error(), ": "+filer_pb.ErrPreconditionFailed.Error()) {
+		t.Errorf("rename of another source: %v, want FailedPrecondition: %v", err, filer_pb.ErrPreconditionFailed)
+	}
+	if _, err := store.FindEntry(ctx, "/b"); err != filer_pb.ErrNotFound {
+		t.Errorf("find /b after the refused rename: %v", err)
+	}
+	if sent := len(queue.snapshot()); sent != 0 {
+		t.Errorf("the refused rename sent %d events", sent)
+	}
+
+	read = replaced.ToProtoEntry()
+	if err := rename(); err != nil {
+		t.Fatalf("rename of the source that was read: %v", err)
+	}
+	if moved, err := store.FindEntry(ctx, "/b"); err != nil || string(moved.Extended["acl"]) != "public" {
+		t.Errorf("find /b: %v, %v", moved, err)
 	}
 }
 

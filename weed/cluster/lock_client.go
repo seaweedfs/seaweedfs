@@ -39,7 +39,11 @@ type LockClient struct {
 	// then takes a lock its holder keeps coming back for at its next
 	// release instead of only when a poll lands between two holds. A server
 	// that answers at once is polled as without it.
-	ReleaseWait     time.Duration
+	ReleaseWait time.Duration
+	// NoServerWait, when set before using the client, is how long a blocking
+	// acquisition goes on while no filer gives or refuses the lock, for a
+	// caller that can do without. Zero keeps noLockServerRetryPeriod.
+	NoServerWait    time.Duration
 	maxLockDuration time.Duration
 	sleepDuration   time.Duration
 	seedFiler       pb.ServerAddress
@@ -409,6 +413,10 @@ func (lock *LiveLock) retryUntilLocked(ctx context.Context, lockDuration, maxWai
 	lock.acquireDone, lock.acquiring, lock.contended = ctx.Done(), true, 0
 	defer func() { lock.acquireDone, lock.acquiring = nil, false }()
 	started := time.Now()
+	window := lock.lc.noLockServerRetryPeriod
+	if lock.lc.NoServerWait > 0 {
+		window = lock.lc.NoServerWait
+	}
 	// The retry window bounds the attempts against one route: the clock
 	// starts before the first attempt and each attempt gets what is left
 	// of it. A spent window on a non-seed target falls back to the seed
@@ -425,16 +433,16 @@ func (lock *LiveLock) retryUntilLocked(ctx context.Context, lockDuration, maxWai
 			return fmt.Errorf("lock %s: %w", lock.key, ctxErr)
 		}
 		attemptTimeout := lock.lc.lockRpcTimeout
-		if remaining := lock.lc.noLockServerRetryPeriod - time.Since(unavailableSince); remaining < attemptTimeout {
+		if remaining := window - time.Since(unavailableSince); remaining < attemptTimeout {
 			if remaining <= 0 {
 				if lock.hostFiler.Equals(lock.lc.seedFiler) || seedRetried {
 					if err == nil {
-						err = fmt.Errorf("lock %s: no lock server granted within %s", lock.key, lock.lc.noLockServerRetryPeriod)
+						err = fmt.Errorf("lock %s: no lock server granted within %s", lock.key, window)
 					}
 					return err
 				}
 				glog.V(0).Infof("LOCK: no response within %s for key=%s filer=%s, falling back to seed filer=%s",
-					lock.lc.noLockServerRetryPeriod, lock.key, lock.hostFiler, lock.lc.seedFiler)
+					window, lock.key, lock.hostFiler, lock.lc.seedFiler)
 				lock.hostFiler = lock.lc.seedFiler
 				seedRetried = true
 				unavailableSince = time.Now()
@@ -482,8 +490,9 @@ func (lock *LiveLock) AttemptToLock(lockDuration time.Duration) error {
 
 const lockRetryPause = time.Second
 
-func (lock *LiveLock) pause() {
-	lock.pauseFor(lockRetryPause)
+// pause is lockRetryPause, less where the attempt's time ends before.
+func (lock *LiveLock) pause(attemptEnd time.Time) {
+	lock.pauseFor(min(lockRetryPause, time.Until(attemptEnd)))
 }
 
 // pauseFor spaces lock attempts, ending early when a blocking acquisition's
@@ -532,11 +541,12 @@ func (lock *LiveLock) releaseWait(attemptTimeout time.Duration) time.Duration {
 
 func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Duration) (granted bool, err error) {
 	glog.V(4).Infof("LOCK: AttemptToLock key=%s owner=%s", lock.key, lock.self)
+	attemptEnd := time.Now().Add(attemptTimeout)
 	wait := lock.releaseWait(attemptTimeout)
 	errorMessage, granted, err := lock.doLock(lockDuration, attemptTimeout, wait)
 	if err != nil {
 		glog.V(1).Infof("LOCK: doLock failed for key=%s: %v", lock.key, err)
-		lock.pause()
+		lock.pause(attemptEnd)
 		return false, err
 	}
 	if errorMessage != "" {
@@ -548,7 +558,7 @@ func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Dura
 			}
 		} else {
 			glog.V(2).Infof("LOCK: doLock returned error message for key=%s: %s", lock.key, errorMessage)
-			lock.pause()
+			lock.pause(attemptEnd)
 		}
 		return false, fmt.Errorf("%v", errorMessage)
 	}
@@ -556,7 +566,7 @@ func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Dura
 		// A bare LockHostMovedTo redirect carries no verdict: nothing was
 		// acquired, so leave isLocked as it is and keep the same ~1s cadence
 		// as other retries.
-		lock.pause()
+		lock.pause(attemptEnd)
 		return false, nil
 	}
 	if atomic.LoadInt32(&lock.isLocked) == 0 {
@@ -691,6 +701,7 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout, wait time.Duration) (
 		}
 		if resp != nil {
 			errorMessage = resp.Error
+			pb.NoteListedFiler(pb.ServerAddress(resp.LockHostMovedTo))
 			if resp.LockHostMovedTo != "" && !pb.ServerAddress(resp.LockHostMovedTo).Equals(previousHostFiler) {
 				// Only log if the host actually changed
 				glog.V(2).Infof("LOCK: Host changed from %s to %s for key=%s", previousHostFiler, resp.LockHostMovedTo, lock.key)
@@ -713,13 +724,19 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout, wait time.Duration) (
 		return err
 	})
 
-	if err != nil && !lock.hostFiler.Equals(lock.lc.seedFiler) {
+	if err != nil {
 		lock.consecutiveFailures++
-		// Fall back to seed filer after 3 consecutive connection failures
-		if lock.consecutiveFailures >= 3 {
-			glog.V(0).Infof("LOCK: Connection failed %d times for key=%s filer=%s, falling back to seed filer=%s",
-				lock.consecutiveFailures, lock.key, lock.hostFiler, lock.lc.seedFiler)
-			lock.hostFiler = lock.lc.seedFiler
+		// Go to the filer that the ring names now, or from that one to the seed filer.
+		next := lock.lc.hostForKey(lock.key)
+		if next.Equals(lock.hostFiler) {
+			next = lock.lc.seedFiler
+		}
+		// The seed filer only stands in for the ring, and may be gone for good.
+		onSeed := lock.hostFiler.Equals(lock.lc.seedFiler)
+		if !next.Equals(lock.hostFiler) && (onSeed || lock.consecutiveFailures >= 3) {
+			glog.V(0).Infof("LOCK: Connection failed %d times for key=%s filer=%s, going on with filer=%s",
+				lock.consecutiveFailures, lock.key, lock.hostFiler, next)
+			lock.hostFiler = next
 			lock.consecutiveFailures = 0
 		}
 	}

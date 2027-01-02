@@ -41,52 +41,71 @@ func NewConsumerGroup(t *schema_pb.Topic, reblanceSeconds int32, filerClientAcce
 		return nil
 	}
 
-	go func() {
-		for {
-			select {
-			case adjustment := <-cg.Market.AdjustmentChan:
-				cgi, found := cg.ConsumerGroupInstances.Get(string(adjustment.consumer))
-				if !found {
-					glog.V(0).Infof("consumer group instance %s not found", adjustment.consumer)
-					continue
-				}
-				if adjustment.isAssign {
-					if conf, err := cg.filerClientAccessor.ReadTopicConfFromFiler(context.Background(), cg.topic); err == nil {
-						for _, assignment := range conf.BrokerPartitionAssignments {
-							if adjustment.partition.Equals(topic.FromPbPartition(assignment.Partition)) {
-								cgi.ResponseChan <- &mq_pb.SubscriberToSubCoordinatorResponse{
-									Message: &mq_pb.SubscriberToSubCoordinatorResponse_Assignment_{
-										Assignment: &mq_pb.SubscriberToSubCoordinatorResponse_Assignment{
-											PartitionAssignment: &mq_pb.BrokerPartitionAssignment{
-												Partition:      adjustment.partition.ToPbPartition(),
-												LeaderBroker:   assignment.LeaderBroker,
-												FollowerBroker: assignment.FollowerBroker,
-											},
-										},
-									},
-								}
-								glog.V(0).Infof("send assignment %v to %s", adjustment.partition, adjustment.consumer)
-								break
-							}
-						}
-					}
-				} else {
-					cgi.ResponseChan <- &mq_pb.SubscriberToSubCoordinatorResponse{
-						Message: &mq_pb.SubscriberToSubCoordinatorResponse_UnAssignment_{
-							UnAssignment: &mq_pb.SubscriberToSubCoordinatorResponse_UnAssignment{
-								Partition: adjustment.partition.ToPbPartition(),
-							},
-						},
-					}
-					glog.V(0).Infof("send unassignment %v to %s", adjustment.partition, adjustment.consumer)
-				}
-			case <-cg.stopCh:
-				return
-			}
-		}
-	}()
+	go cg.deliverAdjustments()
 
 	return cg
+}
+
+// deliverAdjustments sends the adjustments of the market to their consumers until
+// the group is shut down.
+func (cg *ConsumerGroup) deliverAdjustments() {
+	for {
+		select {
+		case adjustment, ok := <-cg.Market.AdjustmentChan:
+			if !ok {
+				return
+			}
+			select {
+			case <-adjustment.instance.left:
+				glog.V(0).Infof("consumer group instance %s has left", adjustment.consumer)
+				continue
+			default:
+			}
+			if adjustment.isAssign {
+				if conf, err := cg.filerClientAccessor.ReadTopicConfFromFiler(context.Background(), cg.topic); err == nil {
+					for _, assignment := range conf.BrokerPartitionAssignments {
+						if adjustment.partition.Equals(topic.FromPbPartition(assignment.Partition)) {
+							cg.deliver(adjustment, &mq_pb.SubscriberToSubCoordinatorResponse{
+								Message: &mq_pb.SubscriberToSubCoordinatorResponse_Assignment_{
+									Assignment: &mq_pb.SubscriberToSubCoordinatorResponse_Assignment{
+										PartitionAssignment: &mq_pb.BrokerPartitionAssignment{
+											Partition:      adjustment.partition.ToPbPartition(),
+											LeaderBroker:   assignment.LeaderBroker,
+											FollowerBroker: assignment.FollowerBroker,
+										},
+									},
+								},
+							})
+							break
+						}
+					}
+				}
+			} else {
+				cg.deliver(adjustment, &mq_pb.SubscriberToSubCoordinatorResponse{
+					Message: &mq_pb.SubscriberToSubCoordinatorResponse_UnAssignment_{
+						UnAssignment: &mq_pb.SubscriberToSubCoordinatorResponse_UnAssignment{
+							Partition: adjustment.partition.ToPbPartition(),
+						},
+					},
+				})
+			}
+		case <-cg.stopCh:
+			return
+		}
+	}
+}
+
+// deliver sends the response to the join of the consumer that the adjustment was
+// made for. Nobody reads the responses of a consumer that has left, so it does not
+// wait for that one: the others of the group would get nothing any more.
+func (cg *ConsumerGroup) deliver(adjustment *Adjustment, response *mq_pb.SubscriberToSubCoordinatorResponse) {
+	select {
+	case adjustment.instance.ResponseChan <- response:
+		glog.V(0).Infof("send %v to %s", response, adjustment.consumer)
+	case <-adjustment.instance.left:
+		glog.V(0).Infof("consumer group instance %s has left", adjustment.consumer)
+	case <-cg.stopCh:
+	}
 }
 
 func (cg *ConsumerGroup) AckAssignment(cgi *ConsumerGroupInstance, assignment *mq_pb.SubscriberToSubCoordinatorRequest_AckAssignmentMessage) {
@@ -95,6 +114,7 @@ func (cg *ConsumerGroup) AckAssignment(cgi *ConsumerGroupInstance, assignment *m
 		consumer:  cgi.InstanceId,
 		partition: topic.FromPbPartition(assignment.Partition),
 		isAssign:  true,
+		instance:  cgi,
 	})
 }
 func (cg *ConsumerGroup) AckUnAssignment(cgi *ConsumerGroupInstance, assignment *mq_pb.SubscriberToSubCoordinatorRequest_AckUnAssignmentMessage) {
@@ -103,6 +123,7 @@ func (cg *ConsumerGroup) AckUnAssignment(cgi *ConsumerGroupInstance, assignment 
 		consumer:  cgi.InstanceId,
 		partition: topic.FromPbPartition(assignment.Partition),
 		isAssign:  false,
+		instance:  cgi,
 	})
 }
 
@@ -111,4 +132,5 @@ func (cg *ConsumerGroup) OnPartitionListChange(assignments []*mq_pb.BrokerPartit
 
 func (cg *ConsumerGroup) Shutdown() {
 	close(cg.stopCh)
+	cg.Market.ShutdownMarket()
 }

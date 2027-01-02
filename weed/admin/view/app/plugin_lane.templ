@@ -98,7 +98,7 @@ templ PluginLane(page string, lane string) {
                 })
                 .catch(err => {
                     const el = document.getElementById(containerId);
-                    if (el) el.innerHTML = '<div class="alert alert-danger">Failed to load: ' + err.message + '</div>';
+                    if (el) el.innerHTML = '<div class="alert alert-danger">Failed to load: ' + escapeHtml(err.message) + '</div>';
                 });
         }
 
@@ -107,16 +107,16 @@ templ PluginLane(page string, lane string) {
             if (!data || !data.scheduler) return '<div class="text-muted">No scheduler data</div>';
             const s = data.scheduler;
             let html = '<div class="row">';
-            html += '<div class="col-md-3"><strong>Phase:</strong> ' + (s.current_phase || 'idle') + '</div>';
+            html += '<div class="col-md-3"><strong>Phase:</strong> ' + escapeHtml(s.current_phase || 'idle') + '</div>';
             html += '<div class="col-md-3"><strong>Idle Sleep:</strong> ' + (s.idle_sleep_seconds || 0) + 's</div>';
-            html += '<div class="col-md-3"><strong>Current Job Type:</strong> ' + (s.current_job_type || '-') + '</div>';
+            html += '<div class="col-md-3"><strong>Current Job Type:</strong> ' + escapeHtml(s.current_job_type || '-') + '</div>';
             html += '<div class="col-md-3"><strong>Next scheduled check:</strong> ' + (s.next_detection_at ? new Date(s.next_detection_at).toLocaleString() : '-') + '</div>';
             html += '</div>';
             if (s.job_types && s.job_types.length > 0) {
                 html += '<hr><table class="table table-sm table-hover mb-0"><thead><tr><th>Job Type</th><th>Enabled</th><th>Interval</th><th>In Flight</th><th>Next scheduled check</th></tr></thead><tbody>';
                 s.job_types.forEach(jt => {
                     html += '<tr>';
-                    html += '<td>' + jt.job_type + '</td>';
+                    html += '<td>' + escapeHtml(jt.job_type) + '</td>';
                     html += '<td>' + (jt.enabled ? '<span class="badge bg-success">Yes</span>' : '<span class="badge bg-secondary">No</span>') + '</td>';
                     html += '<td>' + intervalText(jt) + '</td>';
                     html += '<td>' + (jt.detection_in_flight ? '<span class="badge bg-warning">Yes</span>' : 'No') + '</td>';
@@ -140,11 +140,11 @@ templ PluginLane(page string, lane string) {
             let html = '<table class="table table-sm table-hover mb-0"><thead><tr><th>Job Type</th><th>Enabled</th><th>Concurrency</th><th>Detection Interval</th><th>Status</th></tr></thead><tbody>';
             filtered.forEach(s => {
                 html += '<tr>';
-                html += '<td><a href="' + basePath('/plugin/configuration?job=' + s.job_type) + '">' + s.job_type + '</a></td>';
+                html += '<td><a href="' + basePath('/plugin/configuration?job=' + encodeURIComponent(s.job_type)) + '">' + escapeHtml(s.job_type) + '</a></td>';
                 html += '<td>' + (s.enabled ? '<span class="badge bg-success">Yes</span>' : '<span class="badge bg-secondary">No</span>') + '</td>';
                 html += '<td>' + (s.global_execution_concurrency || 1) + '</td>';
                 html += '<td>' + intervalText(s) + '</td>';
-                html += '<td>' + (s.last_run_status || '-') + '</td>';
+                html += '<td>' + escapeHtml(s.last_run_status || '-') + '</td>';
                 html += '</tr>';
             });
             html += '</tbody></table>';
@@ -157,9 +157,9 @@ templ PluginLane(page string, lane string) {
             data.forEach(w => {
                 const jobTypes = Object.keys(w.Capabilities || {}).join(', ');
                 html += '<tr>';
-                html += '<td>' + (w.WorkerID || '-') + '</td>';
-                html += '<td>' + (w.Address || '-') + '</td>';
-                html += '<td>' + jobTypes + '</td>';
+                html += '<td>' + escapeHtml(w.WorkerID || '-') + '</td>';
+                html += '<td>' + escapeHtml(w.Address || '-') + '</td>';
+                html += '<td>' + escapeHtml(jobTypes) + '</td>';
                 html += '<td>' + (w.ConnectedAt ? new Date(w.ConnectedAt).toLocaleString() : '-') + '</td>';
                 html += '<td>' + (w.LastSeenAt ? new Date(w.LastSeenAt).toLocaleString() : '-') + '</td>';
                 html += '</tr>';
@@ -169,12 +169,13 @@ templ PluginLane(page string, lane string) {
         }
 
         function refresh() {
-            fetchAndRender('/api/plugin/scheduler-status?lane=' + lane, 'plugin-lane-scheduler-status', renderSchedulerStatus);
-            fetchAndRender('/api/plugin/scheduler-states?lane=' + lane, 'plugin-lane-job-types', renderJobTypes);
-            fetchAndRender('/api/plugin/workers?lane=' + lane, 'plugin-lane-workers', renderWorkers);
+            fetchAndRender('/api/plugin/scheduler-status?lane=' + encodeURIComponent(lane), 'plugin-lane-scheduler-status', renderSchedulerStatus);
+            fetchAndRender('/api/plugin/scheduler-states?lane=' + encodeURIComponent(lane), 'plugin-lane-job-types', renderJobTypes);
+            fetchAndRender('/api/plugin/workers?lane=' + encodeURIComponent(lane), 'plugin-lane-workers', renderWorkers);
         }
 
-        refresh();
+        // escapeHtml comes with admin.js, which loads after this script.
+        document.addEventListener('DOMContentLoaded', refresh);
         const timer = setInterval(refresh, 10000);
         window.addEventListener('beforeunload', function() { clearInterval(timer); });
         const btn = document.getElementById('plugin-lane-refresh-btn');

@@ -28,7 +28,7 @@ var _ filer.InodeRowStore = (*LevelDB3Store)(nil)
 func (store *LevelDB3Store) InodeRowBase(path weed_util.FullPath) string {
 	bucketAndObject, found := strings.CutPrefix(string(path), "/buckets/")
 	bucket, _, below := strings.Cut(bucketAndObject, "/")
-	if !found || !below || !isBucketFolder(bucket) {
+	if !found || !below || !store.isBucket(bucket) {
 		return ""
 	}
 	return "/buckets/" + bucket
@@ -39,11 +39,11 @@ func (store *LevelDB3Store) InodeRowBase(path weed_util.FullPath) string {
 // half way finds the rest when it deletes the bucket again.
 func (store *LevelDB3Store) DropInodePointers(ctx context.Context, path weed_util.FullPath, _ []byte) error {
 	const batch = 1000
-	defaultDB, _, _, err := store.findDB("", false)
+	defaultDB, _, _, err := store.findDB("", false, false)
 	if err != nil {
 		return err
 	}
-	db, _, _, err := store.findDB(path, true)
+	db, _, _, err := store.findDB(path, true, false)
 	if err != nil {
 		return err
 	}
@@ -84,14 +84,14 @@ func (store *LevelDB3Store) DropInodePointers(ctx context.Context, path weed_uti
 // kvDB returns the db for key: the default one, or for a hard link record or
 // an inode row the one of its bucket. A record already in the default db stays there, since
 // names in several buckets may share it.
-func (store *LevelDB3Store) kvDB(ctx context.Context, key []byte) (*leveldb_handle.DB, string, error) {
-	defaultDB, _, _, err := store.findDB("", false)
+func (store *LevelDB3Store) kvDB(ctx context.Context, key []byte, isWrite bool) (*leveldb_handle.DB, string, error) {
+	defaultDB, _, _, err := store.findDB("", false, false)
 	if err != nil {
 		return defaultDB, DEFAULT, err
 	}
 	record, path := filer.LinkRecordKey(key), filer.KvPath(ctx)
 	if filer.IsInodeRowKey(key) {
-		db, bucket, _, err := store.findDB(path, false)
+		db, bucket, _, err := store.findDB(path, false, isWrite)
 		return db, bucket, err
 	}
 	if store.linksInDefaultDB {
@@ -104,7 +104,7 @@ func (store *LevelDB3Store) kvDB(ctx context.Context, key []byte) (*leveldb_hand
 			if held, err := store.bucketHolds(ctx, string(bucket), record); err != nil {
 				return nil, "", err
 			} else if held {
-				db, name, _, err := store.findDB(weed_util.FullPath("/buckets/"+string(bucket)+"/"), false)
+				db, name, _, err := store.findDB(weed_util.FullPath("/buckets/"+string(bucket)+"/"), false, false)
 				return db, name, err
 			}
 		}
@@ -119,7 +119,7 @@ func (store *LevelDB3Store) kvDB(ctx context.Context, key []byte) (*leveldb_hand
 			path = weed_util.FullPath("/buckets/" + bucket + "/")
 		}
 	}
-	db, bucket, _, err := store.findDB(path, false)
+	db, bucket, _, err := store.findDB(path, false, isWrite)
 	if err != nil || bucket == DEFAULT {
 		return db, bucket, err
 	}
@@ -136,7 +136,7 @@ func (store *LevelDB3Store) kvDB(ctx context.Context, key []byte) (*leveldb_hand
 }
 
 func (store *LevelDB3Store) LinkBucket(ctx context.Context, hardLinkId filer.HardLinkId) (string, error) {
-	defaultDB, _, _, err := store.findDB("", false)
+	defaultDB, _, _, err := store.findDB("", false, false)
 	if err != nil {
 		return "", err
 	}
@@ -157,7 +157,7 @@ func linkBucketKey(key []byte) []byte {
 // refuses to point the row away from another bucket that still has the record:
 // two records of one file would each count its names and free its chunks.
 func (store *LevelDB3Store) setLinkBucket(ctx context.Context, key []byte, bucket string) error {
-	defaultDB, _, _, err := store.findDB("", false)
+	defaultDB, _, _, err := store.findDB("", false, false)
 	if err != nil {
 		return err
 	}
@@ -184,7 +184,7 @@ func (store *LevelDB3Store) setLinkBucket(ctx context.Context, key []byte, bucke
 // buckets_folder, names outside the bucket may share the record, and they keep
 // it only in the default db when the bucket's db is dropped.
 func (store *LevelDB3Store) moveLinkRecord(ctx context.Context, db *leveldb_handle.DB, key, value []byte) error {
-	defaultDB, _, _, err := store.findDB("", false)
+	defaultDB, _, _, err := store.findDB("", false, false)
 	if err != nil {
 		return err
 	}
@@ -209,7 +209,7 @@ func (store *LevelDB3Store) bucketHolds(ctx context.Context, bucket string, key 
 	if bucket == "" || !weed_util.FolderExists(filepath.Join(store.dir, bucket)) {
 		return false, nil
 	}
-	db, name, _, err := store.findDB(weed_util.FullPath("/buckets/"+bucket+"/"), false)
+	db, name, _, err := store.findDB(weed_util.FullPath("/buckets/"+bucket+"/"), false, false)
 	if err != nil || name == DEFAULT {
 		return false, err
 	}
@@ -221,7 +221,7 @@ func (store *LevelDB3Store) bucketHolds(ctx context.Context, bucket string, key 
 
 func (store *LevelDB3Store) KvPut(ctx context.Context, key []byte, value []byte) (err error) {
 
-	db, bucket, err := store.kvDB(ctx, key)
+	db, bucket, err := store.kvDB(ctx, key, true)
 	if err != nil {
 		return fmt.Errorf("kv put: %w", err)
 	}
@@ -249,7 +249,7 @@ func (store *LevelDB3Store) KvPut(ctx context.Context, key []byte, value []byte)
 
 func (store *LevelDB3Store) KvGet(ctx context.Context, key []byte) (value []byte, err error) {
 
-	db, _, err := store.kvDB(ctx, key)
+	db, _, err := store.kvDB(ctx, key, false)
 	if err != nil {
 		return nil, fmt.Errorf("kv get: %w", err)
 	}
@@ -274,7 +274,7 @@ func (store *LevelDB3Store) KvBatchGet(ctx context.Context, keys [][]byte) (map[
 
 func (store *LevelDB3Store) KvDelete(ctx context.Context, key []byte) (err error) {
 
-	db, bucket, err := store.kvDB(ctx, key)
+	db, bucket, err := store.kvDB(ctx, key, false)
 	if err != nil {
 		return fmt.Errorf("kv delete: %w", err)
 	}

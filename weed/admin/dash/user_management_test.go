@@ -50,7 +50,10 @@ func TestUpdateObjectStoreUserKeepsTheRest(t *testing.T) {
 			func(want *iam_pb.Identity) { want.Actions, want.PolicyNames = []string{"List"}, []string{"p2"} },
 		},
 		"permissions page": {
-			func(t *testing.T, s *AdminServer) error { return s.UpdateUserPolicies("alice", []string{"Write"}) },
+			func(t *testing.T, s *AdminServer) error {
+				_, err := s.UpdateUserPolicies("alice", []string{"Write"})
+				return err
+			},
 			func(want *iam_pb.Identity) { want.Actions = []string{"Write"} },
 		},
 	} {

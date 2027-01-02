@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -44,7 +45,7 @@ type fsVerifyTestFilerServer struct {
 
 func (s *fsVerifyTestFilerServer) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	if s.entry == nil {
-		return nil, fmt.Errorf("no entry is found in filer store")
+		return nil, filer_pb.ErrNotFound
 	}
 	return &filer_pb.LookupDirectoryEntryResponse{Entry: s.entry}, nil
 }
@@ -187,6 +188,39 @@ func TestFsVerifyIsNeedleMissingError(t *testing.T) {
 	}
 	if isNeedleMissingError(nil) {
 		t.Error("nil error must not classify as missing")
+	}
+}
+
+// A file can be deleted or rewritten after it was listed, and its needles with
+// it. One that still has a deleted needle loses its data with the next vacuum. It
+// can be read until then, so the entry is not prunable.
+func TestFsVerifyReportsADeletedNeedleThatTheFileHas(t *testing.T) {
+	chunk := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: 42, Cookie: 1}, Size: 4}
+	for _, tc := range []struct {
+		name     string
+		entry    *filer_pb.Entry
+		verified bool
+	}{
+		{"file as listed", &filer_pb.Entry{Name: "file", Chunks: []*filer_pb.FileChunk{chunk}}, false},
+		{"file rewritten", &filer_pb.Entry{Name: "file", Chunks: []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: 43, Cookie: 1}, Size: 4}}}, true},
+		{"file deleted", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			commandEnv, loc, cleanup := newFsVerifyTestCommandEnv(t,
+				&fsVerifyTestFilerServer{entry: tc.entry},
+				&deletedNeedleVolumeServer{deleted: map[uint64]bool{42: true}})
+			defer cleanup()
+			output, errorCount := &bytes.Buffer{}, atomic.NewUint64(0)
+			c := newFsVerifyTestCommand(t, commandEnv, output, loc)
+
+			verified, missing, _ := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{chunk}, errorCount, &sync.WaitGroup{})
+			if verified != tc.verified || (errorCount.Load() == 0) != tc.verified || len(missing) != 0 {
+				t.Errorf("verified=%v errors=%d missing=%d, want verified=%v and none missing", verified, errorCount.Load(), len(missing), tc.verified)
+			}
+			if strings.Contains(output.String(), "failed verify fileId "+chunk.GetFileIdString()) == tc.verified {
+				t.Errorf("output: %q", output)
+			}
+		})
 	}
 }
 
@@ -487,5 +521,47 @@ func TestFsVerifyFindsMissingNestedManifest(t *testing.T) {
 	verified, missing, _ := c.resolveAndVerify("/buckets/b/file", []*filer_pb.FileChunk{parent}, atomic.NewUint64(0), &sync.WaitGroup{})
 	if verified || len(missing) != 1 || missing[0].GetFileIdString() != nested.GetFileIdString() {
 		t.Fatalf("verified=%v missing=%v, want only the nested manifest missing", verified, missing)
+	}
+}
+
+// A file whose manifest cannot be read is a finding like any other: the files
+// after it are still verified, and it can be pruned.
+func TestFsVerifyGoesOnPastAnUnreadableManifest(t *testing.T) {
+	for _, prune := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pruneEntries=%v", prune), func(t *testing.T) {
+			file := func(key uint64, isManifest bool) *filer_pb.Entry {
+				return &filer_pb.Entry{
+					Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Add(-time.Hour).Unix()},
+					Chunks:     []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: key, Cookie: 1}, Size: 100, IsChunkManifest: isManifest}},
+				}
+			}
+			filerServer := &stubFilerServer{
+				entries: map[string]*filer_pb.Entry{
+					"/dir":   {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+					"/dir/a": file(1, true),
+					"/dir/b": file(2, false),
+					"/dir/c": file(3, false),
+				},
+				volumeUrls: map[string]string{"7": startStubManifestVolume(t, nil)},
+			}
+			commandEnv, loc, cleanup := newFsVerifyTestCommandEnv(t, filerServer, &fsVerifyTestVolumeServer{missingNeedles: map[uint64]bool{1: true, 3: true}})
+			defer cleanup()
+			commandEnv.MasterClient = wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "", "shell", "", "", "", pb.ServerDiscovery{})
+			var output bytes.Buffer
+			c := newFsVerifyTestCommand(t, commandEnv, &output, loc)
+			c.pruneEntries = &prune
+
+			counts, err := c.verifyTraverseBfs("/dir")
+			want := fsVerifyCounts{verified: 1, errors: 2}
+			if prune {
+				want.pruned = 2
+			}
+			if err != nil || counts != want {
+				t.Fatalf("counts %+v, error %v, want %+v and no error\n%s", counts, err, want, output.String())
+			}
+			if !bytes.Contains(output.Bytes(), []byte("file: /dir/a failed to resolve chunk manifest")) {
+				t.Errorf("the file is not named:\n%s", output.String())
+			}
+		})
 	}
 }

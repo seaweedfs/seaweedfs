@@ -294,12 +294,7 @@ func (v *Volume) syncWrite(n *needle.Needle, checkCookie bool, fsync bool) (offs
 		return 0, 0, false, fmt.Errorf("cannot read current volume position: %v", statErr)
 	}
 
-	lastAppendAtNs := v.lastAppendAtNs
-	lastWriteAppendAtNs := v.lastWriteAppendAtNs
-	lastWriteNeedleKey := v.lastWriteNeedleKey
-	lastWriteDeleted := v.lastWriteDeleted
-	lastModifiedTsSeconds := v.lastModifiedTsSeconds
-
+	before := v.lastAppendAtNs
 	offset, size, isUnchanged, err = v.appendWriteRequest(n, checkCookie, fsync)
 	if err != nil {
 		return
@@ -313,11 +308,7 @@ func (v *Volume) syncWrite(n *needle.Needle, checkCookie bool, fsync bool) (offs
 	v.dataFileAccessLock.Lock()
 	v.checkSyncError(syncErr)
 	if syncErr != nil {
-		v.lastAppendAtNs = lastAppendAtNs
-		v.lastWriteAppendAtNs = lastWriteAppendAtNs
-		v.lastWriteNeedleKey = lastWriteNeedleKey
-		v.lastWriteDeleted = lastWriteDeleted
-		v.lastModifiedTsSeconds = lastModifiedTsSeconds
+		v.lastAppendAtNs = before
 		if !isUnchanged {
 			// Nothing was published, so the whole rollback is taking the
 			// unflushed append back off the .dat.
@@ -329,9 +320,10 @@ func (v *Volume) syncWrite(n *needle.Needle, checkCookie bool, fsync bool) (offs
 		return 0, 0, false, syncErr
 	}
 	if !isUnchanged {
-		if err = v.publishWriteRequest(n, offset, fsync); err == nil {
-			err = v.dropCancelledWrite(n, offset)
+		if err = v.publishWriteRequest(n, offset, &before, fsync); err != nil {
+			return
 		}
+		err = v.dropCancelledWrite(n, offset)
 	}
 	// The .idx row goes down before the write is acknowledged, same as the
 	// .dat record above; the access lock is dropped for the fsync the same
@@ -420,11 +412,12 @@ func (v *Volume) writeNeedle2(n *needle.Needle, checkCookie bool, fsync bool, is
 }
 
 func (v *Volume) doWriteRequest(n *needle.Needle, checkCookie bool, fsync bool) (offset uint64, size Size, isUnchanged bool, err error) {
+	before := v.lastAppendAtNs
 	offset, size, isUnchanged, err = v.appendWriteRequest(n, checkCookie, fsync)
 	if err != nil || isUnchanged {
 		return
 	}
-	if err = v.publishWriteRequest(n, offset, fsync); err == nil {
+	if err = v.publishWriteRequest(n, offset, &before, fsync); err == nil {
 		err = v.dropCancelledWrite(n, offset)
 	}
 	return
@@ -520,25 +513,51 @@ func (v *Volume) appendWriteRequest(n *needle.Needle, checkCookie bool, fsync bo
 		return
 	}
 	v.lastAppendAtNs = n.AppendAtNs
-	v.lastWriteAppendAtNs = n.AppendAtNs
-	v.lastWriteNeedleKey = n.Id
-	v.lastWriteDeleted = false
 
 	return
+}
+
+// takeBack cuts the record at offset, and those after it, off the .dat again if there
+// was no room for its row in the index. No reader has resolved them, so the volume goes
+// on as after an append that found no room in the .dat. before is lastAppendAtNs before
+// the append, or nil if the record has to stay: then the volume stops taking writes, as
+// when it cannot be cut off. It reports false for that, and for any other indexErr.
+func (v *Volume) takeBack(offset uint64, before *uint64, indexErr error) bool {
+	if !errors.Is(indexErr, errIndexDiskFull) {
+		return false
+	}
+	if before != nil {
+		var err error
+		if !v.HasRemoteFile() { // else a delete has no record
+			err = v.DataBackend.Truncate(int64(offset))
+		}
+		if err == nil {
+			v.lastAppendAtNs = *before
+			return true
+		}
+		glog.Errorf("volume %d: truncate %s back to %d: %v", v.Id, v.DataBackend.Name(), offset, err)
+	}
+	v.noWriteLock.Lock()
+	v.noWriteOrDelete = true
+	v.noWriteLock.Unlock()
+	return false
 }
 
 // publishWriteRequest indexes an already-appended needle. It is split from
 // appendWriteRequest so a durable write can fsync before the mapping exists:
 // an index entry that outlives the bytes it points at loads read-only, and
 // an unpublished offset can never be captured by an in-flight read before a
-// failed sync truncates it.
-func (v *Volume) publishWriteRequest(n *needle.Needle, offset uint64, fsync bool) (err error) {
+// failed sync truncates it. before is as in takeBack.
+func (v *Volume) publishWriteRequest(n *needle.Needle, offset uint64, before *uint64, fsync bool) (err error) {
 	nv, ok := v.nm.Get(n.Id)
 	if !ok || uint64(nv.Offset.ToActualOffset()) < offset {
 		if err = v.nm.Put(n.Id, ToOffset(int64(offset)), n.Size); err != nil {
 			v.checkReadOnlyDisk(err)
 			err = fmt.Errorf("index needle %d of volume %d at offset %d: %w", n.Id, v.Id, offset, err)
 			glog.V(0).Info(err)
+			if v.takeBack(offset, before, err) {
+				return err
+			}
 			if fsync {
 				// The record is down but nothing indexes it. Stop taking
 				// writes rather than append past it, same as the Rust
@@ -549,10 +568,22 @@ func (v *Volume) publishWriteRequest(n *needle.Needle, offset uint64, fsync bool
 			}
 		}
 	}
-	if v.lastModifiedTsSeconds < n.LastModified {
-		v.lastModifiedTsSeconds = n.LastModified
-	}
+	v.noteWrite(n.Id, n.AppendAtNs)
 	return
+}
+
+// noteWrite takes in that a needle was written and indexed.
+func (v *Volume) noteWrite(id NeedleId, appendAtNs uint64) {
+	v.lastWriteAppendAtNs = appendAtNs
+	v.lastWriteNeedleKey = id
+	v.lastWriteDeleted = false
+	v.advanceLastModified(appendAtNs)
+}
+
+// advanceLastModified moves the clock the whole volume expires by. It takes the
+// append time, as a needle's LastModified is whatever the uploader sent.
+func (v *Volume) advanceLastModified(appendAtNs uint64) {
+	v.lastModifiedTsSeconds = max(v.lastModifiedTsSeconds, appendAtNs/uint64(time.Second))
 }
 
 func (v *Volume) CheckDeletable() error {
@@ -566,6 +597,12 @@ func (v *Volume) CheckDeletable() error {
 }
 
 func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
+	return v.syncDeleteAppendedBy(n, 0, fsync)
+}
+
+// syncDeleteAppendedBy keeps a needle appended after appendedByNs, unless that
+// is zero. With fsync it syncs in any case, so it also settles earlier deletes.
+func (v *Volume) syncDeleteAppendedBy(n *needle.Needle, appendedByNs uint64, fsync bool) (Size, error) {
 	// glog.V(4).Infof("delete needle %s", needle.NewFileIdFromNeedle(v.Id, n).String())
 	v.dataFileSyncLock.Lock()
 	defer v.dataFileSyncLock.Unlock()
@@ -579,10 +616,20 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 	}
 
 	if v.nm == nil {
-		return 0, nil
+		return 0, v.noIndexError()
 	}
 
+	keep := false
+	if appendedByNs > 0 {
+		var err error
+		if keep, err = v.isAppendedAfter(n.Id, appendedByNs); err != nil {
+			return 0, err
+		}
+	}
 	if !fsync {
+		if keep {
+			return 0, nil
+		}
 		return v.doDeleteRequest(n)
 	}
 
@@ -590,9 +637,14 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 	if statErr != nil {
 		return 0, fmt.Errorf("cannot read current volume position: %v", statErr)
 	}
-	lastAppendAtNs := v.lastAppendAtNs
-
-	size, offset, tombstoned, err := v.appendDeleteRequest(n)
+	before := v.lastAppendAtNs
+	var size Size
+	var offset uint64
+	var tombstoned bool
+	var err error
+	if !keep {
+		size, offset, tombstoned, err = v.appendDeleteRequest(n)
+	}
 	if err != nil {
 		return size, err
 	}
@@ -605,7 +657,7 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 	v.dataFileAccessLock.Lock()
 	v.checkSyncError(syncErr)
 	if syncErr != nil {
-		v.lastAppendAtNs = lastAppendAtNs
+		v.lastAppendAtNs = before
 		if !v.HasRemoteFile() {
 			if te := v.DataBackend.Truncate(end); te != nil {
 				v.markIoUnavailable(fmt.Errorf("truncate %s back to %d after a failed fsync: %w",
@@ -615,7 +667,7 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 		return 0, syncErr
 	}
 	if tombstoned {
-		if err = v.publishDeleteRequest(n, offset); err != nil {
+		if err = v.publishDeleteRequest(n, offset, &before); err != nil {
 			return size, err
 		}
 	}
@@ -648,13 +700,37 @@ func (v *Volume) deleteNeedle2(n *needle.Needle, fsync bool) (Size, error) {
 	return Size(size), err
 }
 
+// isAppendedAfter reports whether the live needle was appended after ns, or may
+// have been: a version before 3 records no append time. The caller holds the
+// write lock.
+func (v *Volume) isAppendedAfter(id NeedleId, ns uint64) (bool, error) {
+	nv, ok, err := v.lookup(id)
+	if err != nil || !ok || nv.Size.IsDeleted() {
+		return false, err
+	}
+	if v.Version() < needle.Version3 {
+		return true, nil
+	}
+	n := new(needle.Needle)
+	offset := nv.Offset.ToActualOffset()
+	err = n.ReadNeedleMeta(v.DataBackend, offset, nv.Size, v.Version())
+	if err == needle.ErrorSizeMismatch && OffsetSize == 4 {
+		err = n.ReadNeedleMeta(v.DataBackend, offset+int64(MaxPossibleVolumeSize), nv.Size, v.Version())
+	}
+	if err != nil {
+		return false, fmt.Errorf("read append time of needle %s: %w", id, err)
+	}
+	return n.AppendAtNs > ns, nil
+}
+
 func (v *Volume) doDeleteRequest(n *needle.Needle) (Size, error) {
 	glog.V(4).Infof("delete needle %s", needle.NewFileIdFromNeedle(v.Id, n))
+	before := v.lastAppendAtNs
 	size, offset, tombstoned, err := v.appendDeleteRequest(n)
 	if err != nil || !tombstoned {
 		return size, err
 	}
-	if err = v.publishDeleteRequest(n, offset); err != nil {
+	if err = v.publishDeleteRequest(n, offset, &before); err != nil {
 		return size, err
 	}
 	return size, nil
@@ -672,6 +748,7 @@ func (v *Volume) appendDeleteRequest(n *needle.Needle) (size Size, offset uint64
 	size = nv.Size
 	if !v.HasRemoteFile() {
 		n.Data = nil
+		n.Checksum = needle.TombstoneChecksum
 		n.UpdateAppendAtNs(v.lastAppendAtNs)
 		offset, _, _, err = n.Append(v.DataBackend, v.Version())
 		v.checkReadWriteError(err)
@@ -683,9 +760,13 @@ func (v *Volume) appendDeleteRequest(n *needle.Needle) (size Size, offset uint64
 	return size, offset, true, nil
 }
 
-func (v *Volume) publishDeleteRequest(n *needle.Needle, offset uint64) error {
+// publishDeleteRequest drops the needle from the map. before is as in takeBack.
+func (v *Volume) publishDeleteRequest(n *needle.Needle, offset uint64, before *uint64) error {
 	if err := v.nm.Delete(n.Id, ToOffset(int64(offset))); err != nil {
 		v.checkReadOnlyDisk(err)
+		if v.takeBack(offset, before, err) {
+			return err
+		}
 		// The tombstone is down but may not be indexed. Stop taking writes
 		// rather than append past it.
 		v.noWriteLock.Lock()
@@ -725,12 +806,21 @@ func (v *Volume) processBatch(currentRequests []*needle.AsyncRequest) {
 	}
 }
 
+// refusedAfter is what the requests of a run are told that come after one that failed
+// to index.
+func (v *Volume) refusedAfter(err error) error {
+	if v.IsReadOnly() {
+		return fmt.Errorf("volume %d is read only", v.Id)
+	}
+	return fmt.Errorf("taken back with a request before it: %w", err)
+}
+
 // processBatchRun applies one run of distinct-id requests: every .dat
 // mutation is staged, the run is synced once with the access lock dropped,
 // and only then are the map changes published — in request order, and only
 // over an older offset — so a failed sync rolls back bytes no reader ever
-// resolved. A durable entry that fails to index stops the volume taking
-// writes, and the entries after it in the run are refused read only.
+// resolved. An entry that fails to index is taken back with the entries after
+// it in the run, or stops the volume taking writes, and those are refused.
 func (v *Volume) processBatchRun(run []*needle.AsyncRequest) {
 	v.dataFileAccessLock.Lock()
 
@@ -751,18 +841,17 @@ func (v *Volume) processBatchRun(run []*needle.AsyncRequest) {
 		return
 	}
 
+	// lastAppendAtNs before the run, and before each append in it, for takeBack
 	batchLastAppendAtNs := v.lastAppendAtNs
-	batchLastWriteAppendAtNs := v.lastWriteAppendAtNs
-	batchLastWriteNeedleKey := v.lastWriteNeedleKey
-	batchLastWriteDeleted := v.lastWriteDeleted
-	batchLastModifiedTsSeconds := v.lastModifiedTsSeconds
-
+	before := make([]*uint64, len(run))
 	stagedWriteOffsets := make([]uint64, len(run))
 	stagedWriteOk := make([]bool, len(run))
 	stagedDeleteOffsets := make([]uint64, len(run))
 	stagedDeleteOk := make([]bool, len(run))
 	needIndexSync := false
 	for i := 0; i < len(run); i++ {
+		lastAppendAtNs := v.lastAppendAtNs
+		before[i] = &lastAppendAtNs
 		// Every queued request meets the same refusal it would get sent on
 		// its own: once a durable index update fails the volume stops taking
 		// writes, and a lone write is turned away before it appends.
@@ -809,10 +898,6 @@ func (v *Volume) processBatchRun(run []*needle.AsyncRequest) {
 	v.checkSyncError(syncErr)
 	if syncErr != nil {
 		v.lastAppendAtNs = batchLastAppendAtNs
-		v.lastWriteAppendAtNs = batchLastWriteAppendAtNs
-		v.lastWriteNeedleKey = batchLastWriteNeedleKey
-		v.lastWriteDeleted = batchLastWriteDeleted
-		v.lastModifiedTsSeconds = batchLastModifiedTsSeconds
 		batchErr := syncErr
 		// Nothing was published: truncating the run's bytes is the whole
 		// rollback, and no reader ever resolved them.
@@ -831,27 +916,29 @@ func (v *Volume) processBatchRun(run []*needle.AsyncRequest) {
 		return
 	}
 
-	refused := false
+	var refused error
 	tookBack := false
 	for i := 0; i < len(run); i++ {
-		if refused {
-			run[i].UpdateResult(0, 0, false, fmt.Errorf("volume %d is read only", v.Id))
+		if refused != nil {
+			run[i].UpdateResult(0, 0, false, refused)
 			continue
 		}
 		if run[i].IsWriteRequest {
 			if stagedWriteOk[i] {
-				if perr := v.publishWriteRequest(run[i].N, stagedWriteOffsets[i], true); perr != nil {
+				if perr := v.publishWriteRequest(run[i].N, stagedWriteOffsets[i], before[i], true); perr != nil {
 					run[i].UpdateResult(0, 0, false, perr)
-					refused = true
+					refused = v.refusedAfter(perr)
 				} else if derr := v.dropCancelledWrite(run[i].N, stagedWriteOffsets[i]); derr != nil {
 					run[i].UpdateResult(0, 0, false, derr)
 					tookBack = tookBack || errors.Is(derr, ErrorDeleted)
+					// Its tombstone is behind the records of the run, so those stay.
+					clear(before)
 				}
 			}
 		} else if stagedDeleteOk[i] {
-			if perr := v.publishDeleteRequest(run[i].N, stagedDeleteOffsets[i]); perr != nil {
+			if perr := v.publishDeleteRequest(run[i].N, stagedDeleteOffsets[i], before[i]); perr != nil {
 				run[i].UpdateResult(0, 0, false, perr)
-				refused = true
+				refused = v.refusedAfter(perr)
 			}
 		}
 	}
@@ -1120,6 +1207,7 @@ func (v *Volume) writeNeedleBlob(needleId NeedleId, needleBlob []byte, size Size
 	if v.IsReadOnly() {
 		return fmt.Errorf("volume %d is read only", v.Id)
 	}
+	before := v.lastAppendAtNs
 	appendAtNs := needle.GetAppendAtNs(v.lastAppendAtNs)
 	offset, err := needle.WriteNeedleBlob(v.DataBackend, needleBlob, size, appendAtNs, v.Version())
 
@@ -1128,16 +1216,15 @@ func (v *Volume) writeNeedleBlob(needleId NeedleId, needleBlob []byte, size Size
 		return err
 	}
 	v.lastAppendAtNs = appendAtNs
-	v.lastWriteAppendAtNs = appendAtNs
-	v.lastWriteNeedleKey = needleId
-	v.lastWriteDeleted = false
 
 	// add to needle map
 	if err = v.nm.Put(needleId, ToOffset(int64(offset)), size); err != nil {
 		v.checkReadOnlyDisk(err)
 		err = fmt.Errorf("index needle %d of volume %d at offset %d: %w", needleId, v.Id, offset, err)
 		glog.V(0).Info(err)
+		v.takeBack(offset, &before, err)
+		return err
 	}
-
-	return err
+	v.noteWrite(needleId, appendAtNs)
+	return nil
 }

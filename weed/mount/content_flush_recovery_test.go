@@ -5,6 +5,7 @@ package mount
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -124,6 +125,50 @@ func TestContentAsyncFlushOfAForgottenFile(t *testing.T) {
 			w.completeAsyncFlush(fh)
 			if files, err := globFailedContent(t, w); err != nil || len(files) != tt.retained || s.calls != tt.calls || s.at != tt.at {
 				t.Fatalf("%d publications at %q and %d retained (%v), want %d at %q and %d", s.calls, s.at, len(files), err, tt.calls, tt.at, tt.retained)
+			}
+		})
+	}
+}
+
+// A file that a peer renamed can be found at its new name before the event says so, while
+// its number still goes with the old name here: the file gets another number. It has its own
+// at the new name once the event came, or if the kernel forgot it and looked it up again. The
+// flush of a handle from before stores it all the same.
+func TestContentAsyncFlushOfAFileThatGotItsNumberSince(t *testing.T) {
+	const old, name, stored = util.FullPath("/dir/old"), util.FullPath("/dir/file"), 41
+	for when, c := range map[string]struct {
+		change func(t *testing.T, w *WFS, inode uint64)
+		calls  int
+	}{
+		"event": {func(t *testing.T, w *WFS, inode uint64) {
+			if displaced := w.inodeToPath.MoveSeenPath(stored, old, name); displaced != inode {
+				t.Fatalf("the rename displaced %d, want %d", displaced, inode)
+			}
+		}, 1},
+		"forgotten": {func(_ *testing.T, w *WFS, inode uint64) {
+			w.Forget(stored, 1)
+			w.Forget(inode, 1)
+			w.inodeToPath.Lookup(name, 0, false, false, stored, true)
+		}, 1},
+		"another file has the name": {func(_ *testing.T, w *WFS, inode uint64) {
+			w.Forget(inode, 1)
+			w.inodeToPath.Lookup(name, 0, false, false, 40, true)
+		}, 0},
+	} {
+		t.Run(when, func(t *testing.T) {
+			w, fh, s := committedContentHandle(t, false)
+			for _, e := range []*filer_pb.Entry{fh.baseEntry.Load(), fh.GetEntry().GetEntry(), s.entry} {
+				e.Attributes.Inode = stored
+			}
+			w.option.CacheDirForWrite = t.TempDir()
+			w.inodeToPath.Lookup(old, 0, false, false, stored, true)
+			if inode := w.inodeToPath.Lookup(name, 0, false, false, stored, true); inode != fh.inode {
+				t.Fatalf("the file has number %d at its new name, want %d", inode, fh.inode)
+			}
+			c.change(t, w, fh.inode)
+			w.completeAsyncFlush(fh)
+			if s.calls != c.calls || c.calls > 0 && s.at != name {
+				t.Fatalf("%d publications at %q, want %d", s.calls, s.at, c.calls)
 			}
 		})
 	}
@@ -290,6 +335,29 @@ func TestContentRecoverySkipsAnotherUsersDirectory(t *testing.T) {
 	}
 	if files, globErr := globFailedContent(t, w); globErr != nil || len(files) != 1 {
 		t.Fatalf("recovery records %v, error %v", files, globErr)
+	}
+}
+
+func TestContentRecoveryLeavesLinkedDirectoryAlone(t *testing.T) {
+	w, fh, _ := committedContentHandle(t, true)
+	w.option.CacheDirForWrite = t.TempDir()
+	elsewhere := t.TempDir()
+	linked, err := w.failedContentDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(elsewhere, linked); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	record, err := w.retainFailedContent(fh, "/dir", "file", errors.New("refused"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(record); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(elsewhere); err != nil || len(entries) != 0 {
+		t.Fatalf("saved through the link: %v, error %v", entries, err)
 	}
 }
 

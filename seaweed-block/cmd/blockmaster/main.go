@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -121,7 +122,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.DurationVar(&f.lifecycleLoop, "lifecycle-product-loop-interval", 0, "optional G9G product-loop interval; disabled when 0")
 	fs.DurationVar(&f.launcherLoop, "launcher-loop-interval", 0, "optional G15d launcher planning/render loop interval; disabled when 0")
 	fs.StringVar(&f.launcherManifestDir, "launcher-manifest-dir", "", "optional G15d output directory for rendered blockvolume workload manifests")
-	fs.StringVar(&f.launcherNamespace, "launcher-namespace", "kube-system", "G15d rendered blockvolume manifest namespace")
+	fs.StringVar(&f.launcherNamespace, "launcher-namespace", launcher.DefaultNamespace, "G15d rendered blockvolume manifest namespace")
 	fs.StringVar(&f.launcherImage, "launcher-image", "sw-block:local", "G15d rendered blockvolume container image")
 	fs.StringVar(&f.launcherMasterAddr, "launcher-master-addr", "", "G15d master address used in rendered blockvolume args; defaults to listener address after bind")
 	fs.StringVar(&f.launcherDurableRoot, "launcher-durable-root", "/var/lib/sw-block", "G15d rendered blockvolume durable root base")
@@ -623,8 +624,8 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 		masterAddr = h.Addr()
 	}
 	// A volume without manifests in this pass keeps the Deployments that it has,
-	// and keeps no other volume from getting its own.
-	missing := result.Unplanned
+	// and if their ports are known it keeps no other volume from getting its own.
+	missing, held := result.Unplanned, result.Held
 	var failed []error
 	var rendered []launcher.RenderedManifest
 	for _, plan := range result.Plans {
@@ -653,6 +654,7 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 		})
 		if err != nil {
 			missing[plan.VolumeID] = err
+			held = append(held, plan)
 			continue
 		}
 		rendered = append(rendered, manifests...)
@@ -662,60 +664,25 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 			return err
 		}
 	}
-	if f.launcherKubernetesApply {
-		client, err := launcher.NewInClusterDeploymentClient()
+	if f.launcherKubernetesApply && h.Lifecycle() != nil {
+		client, err := newDeploymentClient()
 		if err != nil {
 			return err
 		}
-		namespaces, renderedByNamespace := renderedManifestsByNamespace(rendered, f.launcherNamespace)
-		for _, namespace := range namespaces {
-			desired := renderedByNamespace[namespace]
-			existing, err := client.ListBlockVolumeDeployments(context.Background(), namespace)
-			if err != nil {
-				return err
-			}
-			reconcileResult, err := launcher.ReconcileBlockVolumeDeployments(context.Background(), launcher.ReconcileDeploymentsInput{
-				Namespace: namespace,
-				Desired:   desired,
-				Existing:  existing,
-				Missing:   missing,
-				Client:    client,
-			})
-			if err != nil {
-				failed = append(failed, err)
-			}
-			launcherSays("namespace "+namespace, fmt.Sprintf("blockmaster: launcher kubernetes reconcile namespace=%s applied=%d deleted=%d skipped=%d", namespace, reconcileResult.Applied, reconcileResult.Deleted, reconcileResult.Skipped),
-				reconcileResult.Applied+reconcileResult.Deleted > 0)
+		namespace := cmp.Or(f.launcherNamespace, launcher.DefaultNamespace)
+		work, err := launcherWork(h, client, namespace, rendered, held)
+		if err != nil {
+			return err
 		}
+		reconcileResult, err := launcher.ReconcileBlockVolumeDeployments(context.Background(), work)
+		if err != nil {
+			failed = append(failed, err)
+		}
+		launcherSays("namespace "+namespace, fmt.Sprintf("blockmaster: launcher kubernetes reconcile namespace=%s applied=%d deleted=%d skipped=%d", namespace, reconcileResult.Applied, reconcileResult.Deleted, reconcileResult.Skipped),
+			reconcileResult.Applied+reconcileResult.Deleted > 0)
 	}
 	for _, volumeID := range slices.Sorted(maps.Keys(missing)) {
 		failed = append(failed, fmt.Errorf("volume %s: %w", volumeID, missing[volumeID]))
 	}
 	return errors.Join(failed...)
-}
-
-func renderedManifestsByNamespace(rendered []launcher.RenderedManifest, fallback string) ([]string, map[string][]launcher.RenderedManifest) {
-	seen := map[string]bool{}
-	var out []string
-	byNamespace := map[string][]launcher.RenderedManifest{}
-	add := func(namespace string) {
-		if namespace == "" {
-			namespace = fallback
-		}
-		if namespace == "" || seen[namespace] {
-			return
-		}
-		seen[namespace] = true
-		out = append(out, namespace)
-	}
-	add(fallback)
-	for _, manifest := range rendered {
-		identity, err := launcher.DecodeRenderedDeploymentIdentity(manifest)
-		if err != nil {
-			continue
-		}
-		add(identity.Namespace)
-		byNamespace[identity.Namespace] = append(byNamespace[identity.Namespace], manifest)
-	}
-	return out, byNamespace
 }

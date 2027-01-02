@@ -1,0 +1,88 @@
+name: "go: 32-bit tests"
+
+# The only Go workflow that runs on every pull request. The other Go jobs need the
+# label full-ci there, see .github/PR_CHECKS.md.
+on:
+  push:
+    branches: [ master ]
+    paths:
+      - 'weed/**/*.go'
+      - 'telemetry/proto/**'
+      - 'test/plugin_workers/**'
+      - 'test/testutil/**'
+      - 'test/volume_server/framework/**'
+      - 'test/volume_server/matrix/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/go-32bit.yml'
+      - '.github/scripts/go-test-parts.sh'
+  pull_request:
+    branches: [ master ]
+    paths:
+      - 'weed/**/*.go'
+      - 'telemetry/proto/**'
+      - 'test/plugin_workers/**'
+      - 'test/testutil/**'
+      - 'test/volume_server/framework/**'
+      - 'test/volume_server/matrix/**'
+      - '.github/workflows/go-32bit.yml'
+      - '.github/scripts/go-test-parts.sh'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  # A started run on master finishes, and only the newest push waits behind it.
+  # Pushes come faster than the queue moves, so cancelling it would leave master untested.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+
+  test-32bit:
+    name: Test 32-bit
+    runs-on: ubuntu-latest
+    steps:
+    - name: Check out code into the Go module directory
+      uses: actions/checkout@v7
+    - name: Set up Go
+      uses: actions/setup-go@v7.1.0
+      with:
+        go-version-file: 'go.mod'
+        cache: ${{ runner.environment == 'github-hosted' }}
+    # setup-go keeps one build cache per system, and a 64-bit job fills it. Without a
+    # cache of its own this job compiled every package again. The first run on master
+    # each day stores one, and pull requests start from the newest. They don't store
+    # their own: the space for caches is shared and nearly full.
+    - name: Name today's 32-bit build cache
+      id: cache
+      run: |
+        echo "prefix=go-build-386-$(go env GOVERSION)-" >> "$GITHUB_OUTPUT"
+        echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+    - name: Restore the 32-bit build cache
+      id: restore
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.cache/go-build-386
+        key: ${{ steps.cache.outputs.prefix }}${{ steps.cache.outputs.day }}
+        # A run on master that finds no cache of today starts empty, so that
+        # the stored cache does not grow from day to day.
+        restore-keys: ${{ github.event_name == 'pull_request' && steps.cache.outputs.prefix || '' }}
+    # 386 test binaries run natively on the amd64 runner. This catches what vet
+    # can't: unaligned 64-bit atomics and arithmetic that wraps at runtime.
+    # -short skips the e2e suites already covered on amd64. -count=1 runs every
+    # test, also those whose result is in the cache.
+    - name: Test linux/386
+      env:
+        GOOS: linux
+        GOARCH: 386
+        SHORT: 1
+      run: |
+        export GOCACHE="$HOME/.cache/go-build-386"
+        .github/scripts/go-test-parts.sh "mount=8 server=8 s3api=3" -count=1
+    - name: Store the 32-bit build cache
+      if: ${{ !cancelled() && github.event_name == 'push' && steps.restore.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@v6
+      with:
+        path: ~/.cache/go-build-386
+        key: ${{ steps.restore.outputs.cache-primary-key }}

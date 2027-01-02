@@ -193,7 +193,10 @@ func (store *YdbStore) insertOrUpdateEntry(ctx context.Context, entry *filer.Ent
 	if len(entry.GetChunks()) > filer.CountEntryChunksForGzip {
 		meta = util.MaybeGzipData(meta)
 	}
-	tablePathPrefix, shortDir := store.getPrefix(ctx, &dir)
+	tablePathPrefix, shortDir, err := store.getPrefix(ctx, &dir)
+	if err != nil {
+		return err
+	}
 	fileMeta := FileMeta{util.HashStringToLong(dir), name, *shortDir, meta}
 	_, err = store.runQuery(ctx, withPragma(tablePathPrefix, upsertQuery), fileMeta.queryParameters(entry.TtlSec), rwQC)
 	return err
@@ -210,7 +213,10 @@ func (store *YdbStore) UpdateEntry(ctx context.Context, entry *filer.Entry) (err
 func (store *YdbStore) FindEntry(ctx context.Context, fullpath util.FullPath) (entry *filer.Entry, err error) {
 	dir, name := fullpath.DirAndName()
 	var data []byte
-	tablePathPrefix, shortDir := store.getPrefix(ctx, &dir)
+	tablePathPrefix, shortDir, err := store.getPrefix(ctx, &dir)
+	if err != nil {
+		return nil, err
+	}
 	q := withPragma(tablePathPrefix, findQuery)
 	queryParams := table.NewQueryParameters(
 		table.ValueParam("$dir_hash", types.Int64Value(util.HashStringToLong(*shortDir))),
@@ -237,7 +243,10 @@ func (store *YdbStore) FindEntry(ctx context.Context, fullpath util.FullPath) (e
 
 func (store *YdbStore) DeleteEntry(ctx context.Context, fullpath util.FullPath) (err error) {
 	dir, name := fullpath.DirAndName()
-	tablePathPrefix, shortDir := store.getPrefix(ctx, &dir)
+	tablePathPrefix, shortDir, err := store.getPrefix(ctx, &dir)
+	if err != nil {
+		return err
+	}
 	q := withPragma(tablePathPrefix, deleteQuery)
 	glog.V(4).InfofCtx(ctx, "DeleteEntry %s, tablePathPrefix %s, shortDir %s", fullpath, *tablePathPrefix, *shortDir)
 	queryParams := table.NewQueryParameters(
@@ -251,7 +260,10 @@ func (store *YdbStore) DeleteEntry(ctx context.Context, fullpath util.FullPath) 
 
 func (store *YdbStore) DeleteFolderChildren(ctx context.Context, fullpath util.FullPath) (err error) {
 	dir := string(fullpath)
-	tablePathPrefix, shortDir := store.getPrefix(ctx, &dir)
+	tablePathPrefix, shortDir, err := store.getPrefix(ctx, &dir)
+	if err != nil {
+		return err
+	}
 	q := withPragma(tablePathPrefix, deleteFolderChildrenQuery)
 	queryParams := table.NewQueryParameters(
 		table.ValueParam("$dir_hash", types.Int64Value(util.HashStringToLong(*shortDir))),
@@ -267,7 +279,10 @@ func (store *YdbStore) ListDirectoryEntries(ctx context.Context, dirPath util.Fu
 
 func (store *YdbStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
 	dir := string(dirPath)
-	tablePathPrefix, shortDir := store.getPrefix(ctx, &dir)
+	tablePathPrefix, shortDir, err := store.getPrefix(ctx, &dir)
+	if err != nil {
+		return lastFileName, err
+	}
 	baseInclusive := withPragma(tablePathPrefix, listInclusiveDirectoryQuery)
 	baseExclusive := withPragma(tablePathPrefix, listDirectoryQuery)
 	decode := filer.ListedEntryDecoder(ctx)
@@ -428,6 +443,7 @@ func (store *YdbStore) Shutdown() {
 }
 
 var _ filer.BucketAware = (*YdbStore)(nil)
+var _ filer.BucketForgetter = (*YdbStore)(nil)
 
 func (store *YdbStore) CanDropWholeBucket() bool {
 	return store.SupportBucketTable
@@ -476,6 +492,12 @@ func (store *YdbStore) OnBucketDeletion(bucket string) {
 	delete(store.dbs, bucket)
 }
 
+func (store *YdbStore) ForgetBucket(bucket string) {
+	store.dbsLock.Lock()
+	defer store.dbsLock.Unlock()
+	delete(store.dbs, bucket)
+}
+
 func (store *YdbStore) createTable(ctx context.Context, prefix string) error {
 	return store.DB.Table().Do(ctx, func(ctx context.Context, s table.Session) error {
 		return s.CreateTable(ctx, path.Join(prefix, abstract_sql.DEFAULT_TABLE), store.createTableOptions()...)
@@ -496,7 +518,8 @@ func (store *YdbStore) deleteTable(ctx context.Context, prefix string) error {
 	return nil
 }
 
-func (store *YdbStore) getPrefix(ctx context.Context, dir *string) (tablePathPrefix *string, shortDir *string) {
+// getPrefix fails if YDB does not tell whether the bucket of dir has a table.
+func (store *YdbStore) getPrefix(ctx context.Context, dir *string) (tablePathPrefix *string, shortDir *string, err error) {
 	tablePathPrefix = &store.tablePathPrefix
 	shortDir = dir
 	if !store.SupportBucketTable {
@@ -534,7 +557,10 @@ func (store *YdbStore) getPrefix(ctx context.Context, dir *string) (tablePathPre
 			err2 := store.DB.Table().Do(ctx, func(ctx context.Context, s table.Session) error {
 				_, err3 := s.DescribeTable(ctx, tablePath)
 				return err3
-			})
+			}, table.WithIdempotent())
+			if err2 != nil && !ydb.IsOperationErrorSchemeError(err2) && !ydb.IsOperationErrorNotFoundError(err2) {
+				return nil, nil, fmt.Errorf("look for the table of bucket %s: %w", bucket, err2)
+			}
 			if err2 != nil {
 				glog.V(4).InfofCtx(ctx, "bucket %q not found (DescribeTable %s failed)", bucket, tablePath)
 				return

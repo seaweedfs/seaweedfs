@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -24,15 +25,25 @@ import (
 // missing chunks, or refuses while the base is gone (rewritten since, the record
 // may be there under new ids). Only resend_checked in its reply says it did: a
 // filer without the check stored nothing, and the record is given up as before.
-// When no attempt gets an answer the flush fails and the handle keeps the
-// record: its next flush sends it again.
+// When no attempt gets an answer the handle keeps the record. The flush goes on
+// as one without an append does, and sends it again, and so does the next flush
+// if this one fails.
 //
 // A filer that says it got no lock stored nothing: what follows such an answer
 // alone is not a resend but the first send again, over the file as it is then.
+//
+// An append that names its offset (see appendUnlessThere) names it in every send,
+// so that none of them is stored elsewhere, until the filer refuses it.
 
+// appendResendAttempts is how often a record is sent at most before the handle's
+// locks are released for a while.
 const appendResendAttempts = 8
 
 var appendResendPause = 100 * time.Millisecond // doubles up to 20 times this
+
+// errAppendUnanswered is part of the error of an append that no filer answered: the
+// handle keeps the record, and the flush can be tried again.
+var errAppendUnanswered = errors.New("no answer")
 
 // keptAppend is a record a flush kept with its outcome unknown: the base it was
 // first sent over, its first chunk, and the error of its last send.
@@ -40,7 +51,15 @@ type keptAppend struct {
 	base  *filer_pb.Entry
 	first string
 	err   error
+	// offset is the expected_offset it was sent with. refused: the file ends
+	// elsewhere, and not all of the record is in it.
+	offset  *uint64
+	refused bool
 }
+
+// errOthersAppended is the filer's refusal of an append that names its offset: the
+// file ends elsewhere. Nothing is stored, but for what an earlier send may have.
+var errOthersAppended = errors.New("the file does not end where the append goes")
 
 // appendResending sends request until its outcome is known. kept is true when
 // err says it is not, and the handle is to keep the record for a later flush.
@@ -51,12 +70,15 @@ func (wfs *WFS) appendResending(ctx context.Context, fh *FileHandle, path util.F
 	resend := false
 	if k := fh.appendKept; k != nil && k.first == first {
 		base, err, resend = k.base, k.err, true
+		if !k.refused {
+			request.ExpectedOffset = k.offset
+		}
 	}
 	fh.appendKept = nil
 	cause := err
 	defer func() {
 		if kept && resend {
-			fh.appendKept = &keptAppend{base: base, first: first, err: cause}
+			fh.appendKept = &keptAppend{base: base, first: first, offset: request.ExpectedOffset, err: cause}
 		}
 	}()
 	pause := appendResendPause
@@ -71,6 +93,12 @@ func (wfs *WFS) appendResending(ctx context.Context, fh *FileHandle, path util.F
 		callCtx, end := commit.begin(ctx)
 		resp, err = wfs.appendToEntryOnce(callCtx, r)
 		end()
+		if r.ExpectedOffset != nil && status.Code(err) == codes.OutOfRange {
+			if resend {
+				fh.appendKept = &keptAppend{base: base, first: first, refused: true, err: cause}
+			}
+			return nil, false, errOthersAppended
+		}
 		if !resend {
 			if filer_pb.IsNotWriteOwner(err) {
 				return resp, false, err
@@ -112,13 +140,13 @@ func (wfs *WFS) appendResending(ctx context.Context, fh *FileHandle, path util.F
 			return nil, true, err
 		}
 		if attempt == appendResendAttempts || commit.spent() || ctx.Err() != nil {
-			return nil, true, fmt.Errorf("no answer after %d attempts: %w", attempt, err)
+			return nil, true, fmt.Errorf("%w after %d attempts: %w", errAppendUnanswered, attempt, err)
 		}
 		glog.V(0).Infof("append %s: trying again after %v: %v", path, pause, err)
 		select {
 		case <-time.After(pause):
 		case <-ctx.Done():
-			return nil, true, fmt.Errorf("no answer after %d attempts: %w", attempt, err)
+			return nil, true, fmt.Errorf("%w after %d attempts: %w", errAppendUnanswered, attempt, err)
 		}
 		if pause *= 2; pause > 20*appendResendPause {
 			pause = 20 * appendResendPause

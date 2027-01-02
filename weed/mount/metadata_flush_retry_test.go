@@ -139,7 +139,7 @@ func TestRetryMetadataFlushUntilOutlastsOutage(t *testing.T) {
 			return errors.New("filer unreachable")
 		}
 		return nil
-	}, func(error) bool { return true }, func(nextAttempt, totalAttempts int, backoff time.Duration, err error) {
+	}, nil, func(error) bool { return true }, func(nextAttempt, totalAttempts int, backoff time.Duration, err error) {
 		if totalAttempts == 0 {
 			unbounded = append(unbounded, nextAttempt)
 		}
@@ -185,7 +185,7 @@ func TestRetryMetadataFlushUntilStopsOnRejectedError(t *testing.T) {
 			return transient
 		}
 		return permanent
-	}, func(err error) bool { return errors.Is(err, transient) }, nil)
+	}, nil, func(err error) bool { return errors.Is(err, transient) }, nil)
 	if !errors.Is(err, permanent) {
 		t.Fatalf("retryMetadataFlushUntil error = %v, want %v", err, permanent)
 	}
@@ -197,7 +197,7 @@ func TestRetryMetadataFlushUntilStopsOnRejectedError(t *testing.T) {
 	err = retryMetadataFlushUntil(context.Background(), func() error {
 		attempts++
 		return permanent
-	}, func(err error) bool { return errors.Is(err, transient) }, nil)
+	}, nil, func(err error) bool { return errors.Is(err, transient) }, nil)
 	if !errors.Is(err, permanent) {
 		t.Fatalf("retryMetadataFlushUntil error = %v, want %v", err, permanent)
 	}
@@ -225,7 +225,7 @@ func TestRetryMetadataFlushUntilStopsOnCancel(t *testing.T) {
 	err := retryMetadataFlushUntil(ctx, func() error {
 		attempts++
 		return errors.New("filer unreachable")
-	}, func(error) bool { return true }, nil)
+	}, nil, func(error) bool { return true }, nil)
 	if err == nil {
 		t.Fatal("retryMetadataFlushUntil returned nil after cancel")
 	}

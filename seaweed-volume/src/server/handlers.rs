@@ -45,13 +45,32 @@ const UPLOAD_BODY_OVERHEAD: usize = 16 * 1024 * 1024; // 16 MiB
 /// the server; legitimate large objects are read via client-side chunk fetches.
 const MAX_EXPANSION_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 
+/// Upper bound on the bytes one request reads and copies to expand a chunk
+/// manifest, whose entries may name a large needle any number of times. The
+/// largest range that is served copies `MAX_EXPANSION_BYTES`, and reads that and
+/// the rest of the chunks at its two ends.
+#[cfg(not(test))]
+const MAX_MANIFEST_WORK_BYTES: u64 = 4 * MAX_EXPANSION_BYTES;
+#[cfg(test)]
+const MAX_MANIFEST_WORK_BYTES: u64 = 16 * 1024 * 1024;
+
+/// What the smallest chunk read counts towards `MAX_MANIFEST_WORK_BYTES`.
+const MIN_CHUNK_READ_WORK: u64 = 4096;
+
+/// Upper bound on the chunks of a manifest times the ranges of a request, as
+/// each chunk is compared with each range.
+const MAX_MANIFEST_RANGE_CHECKS: usize = 1 << 24;
+
+/// How many times its size deflated data can expand to.
+const MAX_DEFLATE_RATIO: u64 = 1032;
+
 /// Why `maybe_decompress_gzip` failed, so callers can distinguish a recoverable
 /// "not valid gzip, use the raw bytes" from "the bomb cap was hit, reject it".
 #[derive(Debug)]
-enum GunzipError {
+pub(super) enum GunzipError {
     /// Input was not valid gzip / decode failed — callers may fall back to raw.
     Decode,
-    /// Decompressed output would exceed `MAX_EXPANSION_BYTES` — must be rejected.
+    /// Decompressed output would exceed the limit — must be rejected.
     TooLarge,
 }
 
@@ -592,7 +611,7 @@ fn decode_path(path: &str) -> Option<String> {
 /// - `/vid/fid/filename.ext` (Go case 3): the filename carries the extension
 ///   and the fid is left intact.
 /// - `/vid/fid.ext` (Go case 2): the extension is split off the fid.
-/// - `/vid,fid.ext` (Go's default): the last path segment is split on its last
+/// - `/vid,fid.ext` (Go's default): the last path segment is split on its first
 ///   comma, then on its last dot.
 ///
 /// The leading slash is optional, so chunk manifest entries ("3,01637037d6")
@@ -627,13 +646,12 @@ pub(crate) fn parse_needle_path(path: &str) -> Option<NeedlePath<'_>> {
             })
         }
         _ => {
-            // Go looks only after the last slash, so a deeper path has no
-            // comma to find and falls out as invalid.
+            // Go looks only after the last slash.
             let segment = trimmed.rsplit_once('/').map_or(trimmed, |(_, last)| last);
-            let comma = segment.rfind(',')?;
-            let (fid, ext) = split_extension(&segment[comma + 1..]);
+            let (vid, fid) = segment.split_once(',')?;
+            let (fid, ext) = split_extension(fid);
             Some(NeedlePath {
-                vid: &segment[..comma],
+                vid,
                 fid,
                 ext,
                 filename: None,
@@ -663,18 +681,13 @@ fn comma_file_id_matches(path: &str, needle_id: NeedleId, cookie: Cookie) -> boo
 
 /// Extract the file_id string (e.g., "3,01637037d6") from a URL path for JWT validation.
 ///
-/// Go compares the token's `fid` claim against `vid + "," + fid` for every URL
-/// form, after dropping an `_suffix` (`volume_server_handlers.go:361-364`), so
-/// the comma form is emitted here even when the request used slashes.
+/// Go checks the token against `vid + "," + fid` for every URL form, so the comma
+/// form is emitted here even when the request used slashes.
 fn extract_file_id(path: &str) -> String {
     let Some(parsed) = parse_needle_path(path) else {
         return path.trim_start_matches('/').to_string();
     };
-    let fid = match parsed.fid.rfind('_') {
-        Some(sep) if sep > 0 => &parsed.fid[..sep],
-        _ => parsed.fid,
-    };
-    format!("{},{}", parsed.vid, fid)
+    format!("{},{}", parsed.vid, parsed.fid)
 }
 
 fn is_multipart_form_data(headers: &HeaderMap) -> bool {
@@ -909,6 +922,7 @@ async fn batch_delete_file_ids(
                 skip_cookie_check: true,
                 fsync: false,
                 skip_replica_check: false,
+                appended_by_ns: 0,
             })
             .await
             .map_err(|e| format!("batch delete {}: {}", grpc_addr, e))?
@@ -1074,6 +1088,7 @@ struct ReplicaJwt {
     signing_key: crate::security::SigningKey,
     expires_after_sec: i64,
     file_id: String,
+    chunk_manifest: bool,
 }
 
 /// `query` without its `removed` fields. Go decodes a name before it compares.
@@ -1389,9 +1404,13 @@ async fn forward_to_replicas(
             req_builder = req_builder.header(CONTENT_CRC32C_HEADER, crc);
         }
         if let Some(jwt) = replica_jwt {
-            let token =
-                crate::security::gen_jwt(&jwt.signing_key, jwt.expires_after_sec, &jwt.file_id)
-                    .map_err(|e| format!("sign replica jwt: {}", e))?;
+            let gen_jwt = if jwt.chunk_manifest {
+                crate::security::gen_chunk_manifest_jwt
+            } else {
+                crate::security::gen_jwt
+            };
+            let token = gen_jwt(&jwt.signing_key, jwt.expires_after_sec, &jwt.file_id)
+                .map_err(|e| format!("sign replica jwt: {}", e))?;
             req_builder = req_builder.bearer_auth(token);
         } else if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) {
             req_builder = req_builder.header(axum::http::header::AUTHORIZATION, auth);
@@ -2059,7 +2078,7 @@ async fn read_and_respond(
     let plan = if has_ec_volume && !has_volume {
         read_ec_shard_needle(&state, vid, needle_id, cookie).await
     } else {
-        read_volume_needle(
+        let plan = read_volume_needle(
             &state,
             vid,
             needle_id,
@@ -2068,7 +2087,31 @@ async fn read_and_respond(
             request_kind,
             reservation,
         )
-        .await
+        .await;
+        match plan {
+            ControlFlow::Continue(plan) => ControlFlow::Continue(plan),
+            ControlFlow::Break(Some(resp)) => ControlFlow::Break(resp),
+            // ec.encode leaves the shards here or on other servers.
+            ControlFlow::Break(None) => {
+                // A disk that refuses a read drops its reservation.
+                if reserved && reservation.is_none() {
+                    track_download = true;
+                }
+                let has_ec_volume = state.store.read().unwrap().has_ec_volume(vid);
+                if !has_ec_volume {
+                    return proxy_missing_volume(
+                        &state,
+                        request.uri(),
+                        request.headers(),
+                        &raw_path,
+                        vid,
+                        &method,
+                    )
+                    .await;
+                }
+                read_ec_shard_needle(&state, vid, needle_id, cookie).await
+            }
+        }
     };
     let ReadPlan {
         needle: n,
@@ -2175,7 +2218,9 @@ async fn read_and_respond(
         request_kind.has_image_ops,
         request_kind.has_range,
         &mut response_headers,
-    ) {
+    )
+    .await
+    {
         ControlFlow::Continue(data) => data,
         ControlFlow::Break(resp) => return resp,
     };
@@ -2560,7 +2605,7 @@ async fn read_volume_needle(
     read_deleted: bool,
     request_kind: SourceReadRequest,
     reservation: &mut Option<DownloadReservation>,
-) -> ControlFlow<Response, ReadPlan> {
+) -> ControlFlow<Option<Response>, ReadPlan> {
     let has_range = request_kind.has_range;
     let is_head = request_kind.is_head;
 
@@ -2587,21 +2632,22 @@ async fn read_volume_needle(
     let (n, stream_info) = match read {
         Ok(Ok(Some(found))) => found,
         // Cookie mismatch
-        Ok(Ok(None)) => return ControlFlow::Break(read_not_found()),
+        Ok(Ok(None)) => return ControlFlow::Break(Some(read_not_found())),
+        Ok(Err(_)) | Err(_) if !state.store.read().unwrap().has_volume(vid) => {
+            return ControlFlow::Break(None);
+        }
         Ok(Err(crate::storage::volume::VolumeError::NotFound)) => {
-            // the volume can have left after the read was let in
-            let is_here = state.store.read().unwrap().has_volume(vid);
-            return ControlFlow::Break(if is_here {
-                read_invalid_needle()
-            } else {
-                read_volume_not_local()
-            });
+            return ControlFlow::Break(Some(read_invalid_needle()));
         }
         Ok(Err(crate::storage::volume::VolumeError::Deleted)) => {
-            return ControlFlow::Break(read_not_found());
+            return ControlFlow::Break(Some(read_not_found()));
         }
-        Ok(Err(e)) => return ControlFlow::Break(read_internal_error(format!("read error: {}", e))),
-        Err(e) => return ControlFlow::Break(read_internal_error(format!("read error: {}", e))),
+        Ok(Err(e)) => {
+            return ControlFlow::Break(Some(read_internal_error(format!("read error: {}", e))));
+        }
+        Err(e) => {
+            return ControlFlow::Break(Some(read_internal_error(format!("read error: {}", e))));
+        }
     };
 
     // Stream info is only returned for a reply served from the data file.
@@ -2744,6 +2790,37 @@ fn split_etag_list(header: &str) -> Vec<&str> {
     tags
 }
 
+/// Whether a pair, named without `Seaweed-`, would frame the reply or control
+/// its connection. Such a pair is neither stored nor returned.
+fn is_framing_pair(name: &str) -> bool {
+    static NAMES: std::sync::LazyLock<std::collections::HashSet<String>> =
+        std::sync::LazyLock::new(|| {
+            hop_by_hop_names(
+                &HeaderMap::new(),
+                &["content-length", "content-range", "transfer-encoding"],
+            )
+        });
+    NAMES.contains(&name.to_ascii_lowercase())
+}
+
+fn insert_pair_headers(n: &Needle, response_headers: &mut HeaderMap) {
+    if n.has_pairs()
+        && !n.pairs.is_empty()
+        && let Ok(pair_map) =
+            serde_json::from_slice::<std::collections::HashMap<String, String>>(&n.pairs)
+    {
+        for (k, v) in &pair_map {
+            if let (Ok(hname), Ok(hval)) = (
+                axum::http::HeaderName::from_bytes(k.as_bytes()),
+                axum::http::HeaderValue::from_str(v),
+            ) && !is_framing_pair(hname.as_str())
+            {
+                response_headers.insert(hname, hval);
+            }
+        }
+    }
+}
+
 /// The 200 reply headers, and the extension, which falls back to the stored name's.
 fn read_response_headers(
     n: &Needle,
@@ -2757,20 +2834,7 @@ fn read_response_headers(
     response_headers.insert(header::ETAG, etag.parse().unwrap());
 
     // H1: Emit pairs as response headers
-    if n.has_pairs()
-        && !n.pairs.is_empty()
-        && let Ok(pair_map) =
-            serde_json::from_slice::<std::collections::HashMap<String, String>>(&n.pairs)
-    {
-        for (k, v) in &pair_map {
-            if let (Ok(hname), Ok(hval)) = (
-                axum::http::HeaderName::from_bytes(k.as_bytes()),
-                axum::http::HeaderValue::from_str(v),
-            ) {
-                response_headers.insert(hname, hval);
-            }
-        }
-    }
+    insert_pair_headers(n, &mut response_headers);
 
     // H8: Use needle stored name when URL path has no filename (only vid,fid)
     let mut filename = extract_filename_from_path(path);
@@ -3003,7 +3067,7 @@ async fn range_from_source_response(
 }
 
 /// The needle data, decompressed and image-processed as the request needs.
-fn buffered_payload(
+async fn buffered_payload(
     n: Needle,
     headers: &HeaderMap,
     query: &ReadQueryParams,
@@ -3070,10 +3134,10 @@ fn buffered_payload(
     // Image crop and resize — Go checks extensions separately per operation.
     // Crop: .png .jpg .jpeg .gif (no .webp). Resize: .png .jpg .jpeg .gif .webp.
     if is_image_crop_ext(ext) {
-        data = maybe_crop_image(&data, ext, query);
+        data = maybe_crop_image(&data, ext, query).await;
     }
     if is_image_resize_ext(ext) {
-        data = maybe_resize_image(&data, ext, query);
+        data = maybe_resize_image(&data, ext, query).await;
     }
     ControlFlow::Continue(data)
 }
@@ -3220,6 +3284,17 @@ fn range_content_range(r: HttpRange, total: i64) -> String {
     format!("bytes {}-{}/{}", r.start, r.start + r.length - 1, total)
 }
 
+/// The Content-Type of every part of a multipart/byteranges reply. The reply is
+/// built in memory, so a type longer than a needle can store, from the request
+/// or a chunk manifest, is not repeated for each range.
+fn byteranges_part_content_type(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() < 256)
+        .unwrap_or("application/octet-stream")
+}
+
 fn range_error_response(mut headers: HeaderMap, msg: &str) -> Response {
     // net/http.Error resets Content-Type and sets nosniff even when a
     // caller already set the object's MIME type.
@@ -3291,11 +3366,7 @@ fn handle_range_request_with(
     } else {
         // Multi-range: build multipart/byteranges response
         let boundary = "SeaweedFSBoundary";
-        let content_type = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_string();
+        let content_type = byteranges_part_content_type(&headers).to_string();
 
         let mut body = Vec::new();
         for (i, r) in ranges.iter().enumerate() {
@@ -3434,11 +3505,7 @@ fn handle_range_request_from_source(
     }
 
     let boundary = "SeaweedFSBoundary";
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_string();
+    let content_type = byteranges_part_content_type(&headers).to_string();
 
     let mut body = Vec::new();
     for (i, r) in ranges.iter().enumerate() {
@@ -3602,33 +3669,18 @@ fn is_image_crop_ext(ext: &str) -> bool {
 }
 
 fn extract_extension_from_path(path: &str) -> String {
-    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    if parts.len() >= 3 {
-        // 3-segment path: /vid/fid/filename.ext
-        let filename = parts[2];
-        if let Some(dot_pos) = filename.rfind('.') {
-            return filename[dot_pos..].to_lowercase();
-        }
-    } else if !parts.is_empty() {
-        // 2-segment path: /vid,fid.ext or /vid/fid.ext
-        // Go's parseURLPath extracts ext from the full path for all formats
-        let last = parts[parts.len() - 1];
-        if let Some(dot_pos) = last.rfind('.') {
-            return last[dot_pos..].to_lowercase();
-        }
-    }
-    String::new()
+    parse_needle_path(path).map_or_else(String::new, |parsed| parsed.ext.to_lowercase())
 }
 
-fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
+async fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
     let width = query.width.unwrap_or(0);
     let height = query.height.unwrap_or(0);
     if width == 0 && height == 0 {
         return data.to_vec();
     }
 
-    let img = match image::load_from_memory(data) {
-        Ok(img) => img,
+    let (img, _turn) = match crate::images::decode_image(data, None).await {
+        Ok(decoded) => decoded,
         Err(_) => return data.to_vec(),
     };
 
@@ -3685,7 +3737,7 @@ fn fill_image(img: &image::DynamicImage, width: u32, height: u32) -> image::Dyna
     cropped.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
 }
 
-fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
+async fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
     let (x1, y1, x2, y2) = match (query.crop_x2, query.crop_y2) {
         (Some(x2), Some(y2)) => {
             let x1 = query.crop_x1.unwrap_or(0);
@@ -3699,8 +3751,8 @@ fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> 
         _ => return data.to_vec(),
     };
 
-    let img = match image::load_from_memory(data) {
-        Ok(img) => img,
+    let (img, _turn) = match crate::images::decode_image(data, None).await {
+        Ok(decoded) => decoded,
         Err(_) => return data.to_vec(),
     };
 
@@ -3949,6 +4001,15 @@ fn upload_refused(
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, header::HeaderValue::from(retry_after));
+    leave_body_unread(response, request, declared_length)
+}
+
+/// Answers a request without reading its body.
+fn leave_body_unread(
+    mut response: Response,
+    request: Request<Body>,
+    declared_length: Option<u64>,
+) -> Response {
     if request.version() < axum::http::Version::HTTP_2
         && declared_length.is_none_or(|len| len > 256 << 10)
     {
@@ -4129,15 +4190,33 @@ async fn store_upload(
     // JWT check for writes
     let file_id = extract_file_id(&path);
     let token = extract_jwt(&headers, request.uri());
-    let (expired_jwt, replica_jwt) = {
+    let (expired_jwt, allows_chunk_manifest, replica_jwt) = {
         let guard = state.guard.read().unwrap();
-        let replica_jwt = (!guard.signing_key.is_empty()).then(|| ReplicaJwt {
-            signing_key: guard.signing_key.clone(),
-            expires_after_sec: guard.expires_after_sec,
+        let checked = guard.check_jwt_for_file(token.as_deref(), &file_id, true);
+        // Go's Guard.ChunkManifestKeys: with no write key the read key decides,
+        // since a read of the manifest also reads the chunks it lists.
+        let allows_chunk_manifest = if guard.signing_key.is_empty() {
+            matches!(
+                guard.check_jwt_for_file(token.as_deref(), &file_id, false),
+                Ok(true)
+            )
+        } else {
+            matches!(checked, Ok(true))
+        };
+        let (signing_key, expires_after_sec) =
+            if guard.signing_key.is_empty() && allows_chunk_manifest {
+                (&guard.read_signing_key, guard.read_expires_after_sec)
+            } else {
+                (&guard.signing_key, guard.expires_after_sec)
+            };
+        let replica_jwt = (!signing_key.is_empty()).then(|| ReplicaJwt {
+            signing_key: signing_key.clone(),
+            expires_after_sec,
             file_id: file_id.clone(),
+            chunk_manifest: allows_chunk_manifest,
         });
-        let expired_jwt = match guard.check_jwt_for_file(token.as_deref(), &file_id, true) {
-            Ok(()) => None,
+        let expired_jwt = match checked {
+            Ok(_) => None,
             Err(_) => Some(
                 is_multipart_form_data(&headers)
                     && token.as_deref().is_some_and(|token| {
@@ -4150,7 +4229,7 @@ async fn store_upload(
                     }),
             ),
         };
-        (expired_jwt, replica_jwt)
+        (expired_jwt, allows_chunk_manifest, replica_jwt)
     };
     if let Some(expired_jwt) = expired_jwt {
         let mut response =
@@ -4190,28 +4269,40 @@ async fn store_upload(
     // its PostHandler refuses one that is not the file id parsed above, so a
     // vid/fid path is no upload there and a Go replica could not commit it.
     if !comma_file_id_matches(&path, needle_id, cookie) {
-        return write_failure(
+        let refusal = write_failure(
             StatusCode::BAD_REQUEST,
             format!("ambiguous file id in path {path}"),
             Some(&query),
         );
+        let declared_length = declared_body_length(&request);
+        return leave_body_unread(refusal, request, declared_length);
     }
 
     // Tracked before the upload waits for budget or its body is read, so a
     // delete that comes in between cancels it. The copy count is read in the
-    // same lookup; a volume this server does not hold counts as one copy.
+    // same lookup.
     let (pending, local_copies) = {
         let store = state.store.read().unwrap();
         match store.find_volume(vid) {
             Some((_, vol)) => (
-                Some(vol.track_incoming_write(&Needle {
+                vol.track_incoming_write(&Needle {
                     id: needle_id,
                     cookie,
                     ..Needle::default()
-                })),
+                }),
                 u32::from(vol.super_block().replica_placement.get_copy_count()),
             ),
-            None => (None, 1),
+            // Only a mounted volume takes the write, and one mounted from now on
+            // would not know of it.
+            None => {
+                let refusal = write_failure(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    crate::storage::volume::VolumeError::NotFound.to_string(),
+                    Some(&query),
+                );
+                let declared_length = declared_body_length(&request);
+                return leave_body_unread(refusal, request, declared_length);
+            }
         }
     };
 
@@ -4354,8 +4445,7 @@ async fn store_upload(
     let expects_continue = headers
         .get(header::EXPECT)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
-    let gated =
-        expects_continue && limit == 0 && pending.is_some() && (is_replicate || local_copies == 1);
+    let gated = expects_continue && limit == 0 && (is_replicate || local_copies == 1);
     if gated {
         let ticket = state
             .upload_intakes
@@ -4667,6 +4757,13 @@ async fn store_upload(
         form_value("cm").as_deref(),
         Some("1" | "t" | "T" | "TRUE" | "True" | "true")
     );
+    if is_chunk_manifest && !allows_chunk_manifest {
+        return write_failure(
+            StatusCode::UNAUTHORIZED,
+            "jwt does not allow a chunk manifest",
+            Some(&query),
+        );
+    }
 
     // Check file size limit (matches Go: "file over the limited %d bytes")
     if state.file_size_limit_bytes > 0 && body_data_raw.len() as i64 > state.file_size_limit_bytes {
@@ -4703,17 +4800,21 @@ async fn store_upload(
         )
     };
     let mut digest = new_digest();
+    let gunzip_limit = match state.file_size_limit_bytes {
+        limit if limit > 0 => (limit as u64).min(MAX_EXPANSION_BYTES),
+        _ => MAX_EXPANSION_BYTES,
+    };
     let gunzipped = if is_gzipped {
-        gunzip_to(&body_data_raw, &mut digest)
+        gunzip_to(&body_data_raw, &mut digest, gunzip_limit)
     } else {
         Err(GunzipError::Decode)
     };
     match gunzipped {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(GunzipError::TooLarge) => {
             return write_failure(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "compressed object exceeds decompression limit",
+                StatusCode::BAD_REQUEST,
+                format!("file over the limited {gunzip_limit} bytes"),
                 Some(&query),
             );
         }
@@ -4752,15 +4853,7 @@ async fn store_upload(
             .is_some_and(|(_, v)| v.version() == VERSION_1)
     };
     let (body_data_raw, is_gzipped) = if is_gzipped && is_version1 {
-        let limit = state.file_size_limit_bytes;
-        if gunzipped.is_ok() && limit > 0 && digest.size as i64 > limit {
-            return write_failure(
-                StatusCode::BAD_REQUEST,
-                format!("file over the limited {limit} bytes"),
-                Some(&query),
-            );
-        }
-        let Ok(data) = gunzipped.and_then(|()| maybe_decompress_gzip(&body_data_raw)) else {
+        let Ok(data) = gunzipped.and_then(|_| maybe_decompress_gzip(&body_data_raw)) else {
             return write_failure(
                 StatusCode::BAD_REQUEST,
                 format!("decompress needle {needle_id}: not valid gzip data"),
@@ -4859,7 +4952,10 @@ async fn store_upload(
         .iter()
         .filter_map(|(k, v)| {
             let key = k.as_str();
-            if key.len() > 8 && key[..8].eq_ignore_ascii_case("seaweed-") {
+            if key.len() > 8
+                && key[..8].eq_ignore_ascii_case("seaweed-")
+                && !is_framing_pair(&key[8..])
+            {
                 if let Ok(val) = v.to_str() {
                     // Store with the prefix stripped and Title-Cased (matching Go's trimmedPairMap)
                     Some((to_title_case(&key[8..]), val.to_string()))
@@ -4875,7 +4971,7 @@ async fn store_upload(
     // Fix JPEG orientation from EXIF data before storing (matches Go behavior).
     let (body_data, body_rewritten) =
         if state.fix_jpg_orientation && crate::images::is_jpeg(&mime_type, &filename) {
-            let fixed = crate::images::fix_jpg_orientation(&body_data_raw);
+            let fixed = crate::images::fix_jpg_orientation(&body_data_raw).await;
             let rewritten = fixed != body_data_raw;
             (fixed, rewritten)
         } else {
@@ -4998,10 +5094,12 @@ async fn store_upload(
         let vol = state.store.read().unwrap().writable_volume(vid);
         vol.and_then(|v| {
             v.check_writable()?;
-            match &pending {
-                Some(p) if p.is_cancelled() => Err(crate::storage::volume::VolumeError::Deleted),
-                Some(p) if v.tracks_pending_write(p) => Ok(()),
-                _ => Err(crate::storage::volume::VolumeError::NotFound),
+            if pending.is_cancelled() {
+                Err(crate::storage::volume::VolumeError::Deleted)
+            } else if v.tracks_pending_write(&pending) {
+                Ok(())
+            } else {
+                Err(crate::storage::volume::VolumeError::NotFound)
             }
         })
         .err()
@@ -5292,24 +5390,19 @@ fn replica_queue_refused(
 }
 
 /// Durable uploads use the batching worker unless the server is stopping.
-/// Only an inner error proves refusal before append. `pending` is None when no
-/// volume was mounted as the upload came in: a delete reaching one mounted
-/// since could not cancel it. `charge` stays held by the write for as long as
-/// it carries the body, also after the handler is gone.
+/// Only an inner error proves refusal before append. `charge` stays held by the
+/// write for as long as it carries the body, also after the handler is gone.
 async fn write_upload_needle(
     state: &Arc<VolumeServerState>,
     vid: VolumeId,
     mut n: Needle,
     fsync: bool,
-    pending: Option<PendingWrite>,
+    pending: PendingWrite,
     charge: Arc<UploadCharge>,
 ) -> Result<
     Result<(u64, Size, bool), crate::storage::volume::VolumeError>,
     crate::storage::volume::VolumeError,
 > {
-    let Some(pending) = pending else {
-        return Ok(Err(crate::storage::volume::VolumeError::NotFound));
-    };
     let queued = fsync && !*state.is_stopping.read().unwrap();
     if queued && let Some(wq) = state.write_queue.get() {
         return match wq.submit(vid, n, fsync, Some(pending), charge).await {
@@ -5419,14 +5512,16 @@ pub(crate) async fn read_for_delete(
     found
 }
 
-/// Appends the tombstone of a needle.
+/// Appends the tombstone of a needle, unless it was appended after a nonzero
+/// `appended_by_ns`.
 pub(crate) async fn delete_needle(
     vol: Arc<crate::storage::volume::Volume>,
     mut n: Needle,
+    appended_by_ns: u64,
     fsync: bool,
 ) -> Result<Size, crate::storage::volume::VolumeError> {
     let disk = vol.disk();
-    let delete = move || vol.delete_needle(&mut n, fsync);
+    let delete = move || vol.delete_needle_appended_by(&mut n, appended_by_ns, fsync);
     if fsync {
         disk_io::run(disk, delete).await?
     } else {
@@ -5847,7 +5942,7 @@ async fn delete_needle_and_replicas(
             Ok(vol) if vol.is_no_write_or_delete() => {
                 Err(crate::storage::volume::VolumeError::ReadOnly(vid))
             }
-            Ok(vol) => delete_needle(vol, n, fsync).await,
+            Ok(vol) => delete_needle(vol, n, 0, fsync).await,
         }
     };
 
@@ -6262,20 +6357,7 @@ fn chunk_manifest_response_headers(
         response_headers.insert(header::LAST_MODIFIED, hval);
     }
 
-    if n.has_pairs()
-        && !n.pairs.is_empty()
-        && let Ok(pair_map) =
-            serde_json::from_slice::<std::collections::HashMap<String, String>>(&n.pairs)
-    {
-        for (k, v) in &pair_map {
-            if let (Ok(hname), Ok(hval)) = (
-                axum::http::HeaderName::from_bytes(k.as_bytes()),
-                axum::http::HeaderValue::from_str(v),
-            ) {
-                response_headers.insert(hname, hval);
-            }
-        }
-    }
+    insert_pair_headers(n, &mut response_headers);
 
     if let Some(ref cc) = query.response_cache_control
         && let Ok(hval) = cc.parse()
@@ -6333,27 +6415,33 @@ async fn try_expand_chunk_manifest(
     method: &Method,
     track_download: bool,
 ) -> Option<ControlFlow<Response, (Vec<u8>, HeaderMap)>> {
-    let data = if n.is_compressed() {
-        match maybe_decompress_gzip(&n.data) {
-            Ok(d) => d,
-            Err(GunzipError::TooLarge) => {
-                return Some(ControlFlow::Break(
-                    (
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "compressed manifest exceeds decompression limit",
-                    )
-                        .into_response(),
-                ));
-            }
-            Err(GunzipError::Decode) => return None,
+    let (data, compressed) = (n.data.clone(), n.is_compressed());
+    let parsed = disk_io::run(None, move || {
+        let data = if compressed {
+            maybe_decompress_gzip(&data)?
+        } else {
+            data
+        };
+        serde_json::from_slice::<ChunkManifest>(&data).map_err(|_| GunzipError::Decode)
+    })
+    .await;
+    let manifest = match parsed {
+        Ok(Ok(m)) => m,
+        Ok(Err(GunzipError::TooLarge)) => {
+            return Some(ControlFlow::Break(
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "compressed manifest exceeds decompression limit",
+                )
+                    .into_response(),
+            ));
         }
-    } else {
-        n.data.clone()
-    };
-
-    let manifest: ChunkManifest = match serde_json::from_slice(&data) {
-        Ok(m) => m,
-        Err(_) => return None,
+        Ok(Err(GunzipError::Decode)) => return None,
+        Err(e) => {
+            return Some(ControlFlow::Break(read_internal_error(format!(
+                "read manifest: {e}"
+            ))));
+        }
     };
 
     if let Some(flow) = reject_bad_chunks(&manifest.chunks) {
@@ -6405,6 +6493,9 @@ async fn try_expand_chunk_manifest(
                 if covered > 0 && exceeds_expansion_limit(covered as u64) {
                     return Some(manifest_too_large());
                 }
+                if manifest.chunks.len().saturating_mul(ranges.len()) > MAX_MANIFEST_RANGE_CHECKS {
+                    return Some(manifest_too_large());
+                }
                 if buffered_span_exceeds_limit(&manifest.chunks, sum, ranges) {
                     return Some(manifest_too_large());
                 }
@@ -6427,8 +6518,13 @@ async fn try_expand_chunk_manifest(
     }
 
     let size = sum as usize;
-    type Parts = HashMap<(usize, usize), Vec<(usize, Vec<u8>)>>;
-    let mut parts: Parts = HashMap::new();
+    // The bytes of each range, which later chunks overwrite as in `result`.
+    let mut parts: HashMap<(usize, usize), Vec<u8>> = HashMap::new();
+    let mut work: u64 = 0;
+    let mut exceeds_work = |bytes: u64| {
+        work += bytes;
+        work > MAX_MANIFEST_WORK_BYTES
+    };
     let mut result = if wanted.is_some() {
         Vec::new()
     } else {
@@ -6454,6 +6550,9 @@ async fn try_expand_chunk_manifest(
                 ));
             }
         };
+        if exceeds_work(fetched.read.max(MIN_CHUNK_READ_WORK)) {
+            return Some(manifest_too_large());
+        }
         let offset = chunk.offset as usize;
         let file_lo = offset + fetched.origin;
         if file_lo >= size {
@@ -6477,31 +6576,26 @@ async fn try_expand_chunk_manifest(
                 let lo = rs.max(file_lo);
                 let hi = re.min(file_hi);
                 if lo < hi {
-                    parts
-                        .entry(key(r))
-                        .or_default()
-                        .push((lo, fetched.data[lo - file_lo..hi - file_lo].to_vec()));
+                    if exceeds_work((hi - lo) as u64) {
+                        return Some(manifest_too_large());
+                    }
+                    parts.entry(key(r)).or_insert_with(|| vec![0; re - rs])[lo - rs..hi - rs]
+                        .copy_from_slice(&fetched.data[lo - file_lo..hi - file_lo]);
                 }
             }
         } else {
+            if exceeds_work(copy_len as u64) {
+                return Some(manifest_too_large());
+            }
             result[file_lo..file_lo + copy_len].copy_from_slice(&fetched.data[..copy_len]);
         }
     }
 
     if let Some((range, _)) = wanted {
         response_headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
-        let read = |buf: &mut Vec<u8>, start: usize, end: usize| {
-            let base = buf.len();
-            buf.resize(base + end - start, 0);
-            if let Some(range_parts) = parts.get(&(start, end)) {
-                for (offset, data) in range_parts {
-                    let (lo, hi) = (start.max(*offset), end.min(offset + data.len()));
-                    if lo < hi {
-                        buf[base + lo - start..base + hi - start]
-                            .copy_from_slice(&data[lo - offset..hi - offset]);
-                    }
-                }
-            }
+        let read = |buf: &mut Vec<u8>, start: usize, end: usize| match parts.get(&(start, end)) {
+            Some(data) => buf.extend_from_slice(data),
+            None => buf.resize(buf.len() + end - start, 0),
         };
         return Some(ControlFlow::Break(handle_range_request_with(
             range,
@@ -6513,10 +6607,10 @@ async fn try_expand_chunk_manifest(
     }
 
     if is_image_crop_ext(&cm_ext) {
-        result = maybe_crop_image(&result, &cm_ext, query);
+        result = maybe_crop_image(&result, &cm_ext, query).await;
     }
     if is_image_resize_ext(&cm_ext) {
-        result = maybe_resize_image(&result, &cm_ext, query);
+        result = maybe_resize_image(&result, &cm_ext, query).await;
     }
     Some(ControlFlow::Continue((result, response_headers)))
 }
@@ -6533,6 +6627,8 @@ struct ChunkBytes {
     /// Chunk offset of `data[0]`.
     origin: usize,
     data: Vec<u8>,
+    /// The bytes read or decompressed for `data`, which can be far more.
+    read: u64,
 }
 
 fn chunk_window(offset: i64, size: i64, sum: i64) -> Option<i64> {
@@ -6662,26 +6758,27 @@ async fn read_chunk_needle(
 
     match placement {
         Placement::Local(vol) => {
-            let mut n = Needle {
-                id: nid,
-                cookie,
-                ..Needle::default()
-            };
-            vol.read_needle(&mut n)
-                .map_err(|e| format!("{}", e))
-                .and_then(|_| cookie_checked_chunk(n, cookie))
-                .map(|data| {
-                    // The Go server fetches every chunk with an HTTP GET, which
-                    // counts as a client read of the chunk's volume.
-                    vol.note_client_read();
-                    ChunkBytes { origin: 0, data }
-                })
+            let volume = vol.clone();
+            let n = disk_io::run(vol.disk(), move || {
+                let mut n = Needle {
+                    id: nid,
+                    cookie,
+                    ..Needle::default()
+                };
+                volume.read_needle(&mut n).map(|_| n)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            let chunk = cookie_checked_chunk(n, cookie).await?;
+            // The Go server fetches every chunk with an HTTP GET, which
+            // counts as a client read of the chunk's volume.
+            vol.note_client_read();
+            Ok(chunk)
         }
         Placement::Ec => {
             match crate::server::store_ec::read_ec_shard_needle_distributed(state, vid, nid).await {
-                Ok(Some(n)) => {
-                    cookie_checked_chunk(n, cookie).map(|data| ChunkBytes { origin: 0, data })
-                }
+                Ok(Some(n)) => cookie_checked_chunk(n, cookie).await,
                 Ok(None) => Err("not found".to_string()),
                 Err(e) => Err(format!("{}", e)),
             }
@@ -6696,28 +6793,42 @@ async fn read_chunk_needle(
 /// Validate a locally-read chunk's cookie against the one in its fid, then return
 /// its content bytes. The main GET paths check the cookie after a read; a chunk
 /// read must do the same so a stale/guessed id can't serve another needle's data.
-fn cookie_checked_chunk(n: Needle, cookie: Cookie) -> Result<Vec<u8>, String> {
+async fn cookie_checked_chunk(n: Needle, cookie: Cookie) -> Result<ChunkBytes, String> {
     if n.cookie != cookie {
         return Err("not found".to_string());
     }
-    decompress_chunk(n)
+    if !n.is_compressed() {
+        return decompress_chunk(n);
+    }
+    disk_io::run(None, move || decompress_chunk(n))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Return a needle's content bytes, decompressing gzip payloads the way the read
 /// handler does for a client that did not ask for gzip.
-fn decompress_chunk(n: Needle) -> Result<Vec<u8>, String> {
-    if n.is_compressed() {
-        match maybe_decompress_gzip(&n.data) {
-            Ok(d) => Ok(d),
+fn decompress_chunk(n: Needle) -> Result<ChunkBytes, String> {
+    let compressed = n.is_compressed();
+    let mut data = n.data;
+    let mut read = data.len();
+    if compressed {
+        let mut decompressed = Vec::new();
+        let gunzipped = gunzip_to_vec(&data, &mut decompressed);
+        read = read.max(decompressed.len());
+        match gunzipped {
+            Ok(_) => data = decompressed,
             Err(GunzipError::TooLarge) => {
-                Err("compressed chunk exceeds decompression limit".to_string())
+                return Err("compressed chunk exceeds decompression limit".to_string());
             }
             // Not valid gzip; keep the raw bytes, matching the prior fallback.
-            Err(GunzipError::Decode) => Ok(n.data),
+            Err(GunzipError::Decode) => {}
         }
-    } else {
-        Ok(n.data)
     }
+    Ok(ChunkBytes {
+        origin: 0,
+        data,
+        read: read as u64,
+    })
 }
 
 /// Fetch a chunk that is not hosted locally from a peer volume server. The peer
@@ -6801,7 +6912,10 @@ async fn read_remote_chunk_needle(
                     continue;
                 }
                 match read_limited_body(&mut resp, cap).await {
-                    Ok(data) => return Ok(ChunkBytes { origin, data }),
+                    Ok(data) => {
+                        let read = data.len() as u64;
+                        return Ok(ChunkBytes { origin, data, read });
+                    }
                     Err(e) => last_err = format!("read body from {url}: {e}"),
                 }
             }
@@ -7076,29 +7190,46 @@ fn try_gzip_data(data: &[u8]) -> Option<Vec<u8>> {
     encoder.finish().ok()
 }
 
-fn maybe_decompress_gzip(data: &[u8]) -> Result<Vec<u8>, GunzipError> {
+pub(super) fn maybe_decompress_gzip(data: &[u8]) -> Result<Vec<u8>, GunzipError> {
     let mut decompressed = Vec::new();
-    gunzip_to(data, &mut decompressed)?;
+    gunzip_to_vec(data, &mut decompressed)?;
     Ok(decompressed)
 }
 
-fn gunzip_to(data: &[u8], out: &mut impl std::io::Write) -> Result<(), GunzipError> {
+/// On a decode error `out` holds what came before it.
+fn gunzip_to_vec(data: &[u8], out: &mut Vec<u8>) -> Result<u64, GunzipError> {
+    // Data that can be over the limit is measured before any of it is kept.
+    if data.len() as u64 > MAX_EXPANSION_BYTES / MAX_DEFLATE_RATIO {
+        match gunzip_to(data, &mut std::io::sink(), MAX_EXPANSION_BYTES) {
+            Ok(size) => out.reserve_exact(size as usize),
+            Err(GunzipError::TooLarge) => return Err(GunzipError::TooLarge),
+            Err(GunzipError::Decode) => {}
+        }
+    }
+    gunzip_to(data, out, MAX_EXPANSION_BYTES)
+}
+
+fn gunzip_to(
+    data: &[u8],
+    out: &mut impl std::io::Write,
+    limit: u64,
+) -> Result<u64, GunzipError> {
     use flate2::read::MultiGzDecoder;
     use std::io::Read;
     // Cap the output so a crafted, highly-compressible (gzip-bomb) needle cannot
     // OOM the server when decompressed on read. take(limit+1) lets us
     // tell "exactly at the limit" apart from "over it", which we reject as
     // TooLarge so callers fail the request instead of silently using raw bytes.
-    let mut decoder = MultiGzDecoder::new(data).take(MAX_EXPANSION_BYTES + 1);
+    let mut decoder = MultiGzDecoder::new(data).take(limit + 1);
     let n = std::io::copy(&mut decoder, out).map_err(|_| GunzipError::Decode)?;
-    if n > MAX_EXPANSION_BYTES {
+    if n > limit {
         return Err(GunzipError::TooLarge);
     }
-    Ok(())
+    Ok(n)
 }
 
 /// The size and checksum of an upload's uncompressed bytes, taken without
-/// holding them: a small gzipped body can expand to `MAX_EXPANSION_BYTES`.
+/// holding them: a small gzipped body can expand to the file size limit.
 struct UploadDigest {
     size: u64,
     md5: Option<md5::Md5>,
@@ -7338,8 +7469,21 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn test_resize_image_by_one_side_keeps_the_ratio() {
+    #[tokio::test]
+    async fn test_an_image_over_the_bound_is_served_as_stored() {
+        let data = crate::images::tests::png_declaring(8193, 8192);
+        let query = ReadQueryParams {
+            width: Some(1),
+            crop_x2: Some(1),
+            crop_y2: Some(1),
+            ..Default::default()
+        };
+        assert!(maybe_crop_image(&data, ".png", &query).await == data);
+        assert!(maybe_resize_image(&data, ".png", &query).await == data);
+    }
+
+    #[tokio::test]
+    async fn test_resize_image_by_one_side_keeps_the_ratio() {
         let mut src = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(200, 100)
             .write_to(&mut src, image::ImageFormat::Png)
@@ -7356,7 +7500,7 @@ pub(crate) mod tests {
                     mode: mode.map(str::to_string),
                     ..Default::default()
                 };
-                let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+                let resized = maybe_resize_image(src.get_ref(), ".png", &query).await;
                 let img = image::load_from_memory(&resized).unwrap();
                 assert_eq!(
                     (img.width(), img.height()),
@@ -7367,8 +7511,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn test_resize_image_by_both_sides_stays_within_the_source() {
+    #[tokio::test]
+    async fn test_resize_image_by_both_sides_stays_within_the_source() {
         let mut src = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(200, 100)
             .write_to(&mut src, image::ImageFormat::Png)
@@ -7393,7 +7537,7 @@ pub(crate) mod tests {
                 mode: mode.map(str::to_string),
                 ..Default::default()
             };
-            let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+            let resized = maybe_resize_image(src.get_ref(), ".png", &query).await;
             let img = image::load_from_memory(&resized).unwrap();
             assert_eq!(
                 (img.width(), img.height()),
@@ -7403,8 +7547,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn test_resize_image_from_a_narrow_source() {
+    #[tokio::test]
+    async fn test_resize_image_from_a_narrow_source() {
         let mut src = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(10000, 10)
             .write_to(&mut src, image::ImageFormat::Png)
@@ -7419,7 +7563,7 @@ pub(crate) mod tests {
                 mode: mode.map(str::to_string),
                 ..Default::default()
             };
-            let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+            let resized = maybe_resize_image(src.get_ref(), ".png", &query).await;
             let img = image::load_from_memory(&resized).unwrap();
             assert_eq!(
                 (img.width(), img.height()),
@@ -7583,6 +7727,7 @@ pub(crate) mod tests {
                 signing_key: key.clone(),
                 expires_after_sec: 10,
                 file_id: "1,01ab".to_string(),
+                chunk_manifest: true,
             }),
             None,
             None,
@@ -7596,6 +7741,7 @@ pub(crate) mod tests {
         let claims = decode_jwt(&key, token, &[]).unwrap();
         assert_eq!(claims.fid.as_deref(), Some("1,01ab"));
         assert!(claims.exp.is_some());
+        assert!(claims.cm);
         assert_eq!(
             without_query_field("jwt=stale&%6Awt=x&ts=1&xjwt=y", "jwt"),
             "ts=1&xjwt=y"
@@ -7842,6 +7988,15 @@ pub(crate) mod tests {
         assert_eq!(err.reason, ReplicationFailure::ServerError);
     }
 
+    /// An address that refuses connections. It is bound but not listening, so
+    /// no other server gets the port while the socket is kept.
+    fn refusing_addr() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        (socket, addr)
+    }
+
     /// Tests run in parallel, so a counter can only be checked to have moved.
     #[tokio::test]
     async fn test_replications_are_counted() {
@@ -7849,9 +8004,7 @@ pub(crate) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let up = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let down = closed.local_addr().unwrap();
-        drop(closed);
+        let (_down_socket, down) = refusing_addr();
 
         for (peer, method, operation, result) in [
             (up, Method::POST, "write", "success"),
@@ -8000,6 +8153,10 @@ pub(crate) mod tests {
             ("/3,01637037d6.jpg", "3", "01637037d6", ".jpg", None),
             ("/3,01637037d6_1", "3", "01637037d6_1", "", None),
             ("/3,01637037d6_1.jpg", "3", "01637037d6_1", ".jpg", None),
+            ("/3,01637037d6.tar,gz", "3", "01637037d6", ".tar,gz", None),
+            ("/a/b/c/3,01637037d6", "3", "01637037d6", "", None),
+            ("/a/b/c/3,01637037d6.jpg", "3", "01637037d6", ".jpg", None),
+            ("/a/b/c.jpg/3,01637037d6.tar,gz", "3", "01637037d6", ".tar,gz", None),
             // "vid/fid" — Go's case 2.
             ("/3/01637037d6", "3", "01637037d6", "", None),
             ("/3/01637037d6.jpg", "3", "01637037d6", ".jpg", None),
@@ -8085,6 +8242,7 @@ pub(crate) mod tests {
                 "path {}",
                 unrooted
             );
+            assert_eq!(extract_extension_from_path(path), ext, "path {}", path);
         }
     }
 
@@ -8097,34 +8255,24 @@ pub(crate) mod tests {
         }
     }
 
-    /// Go's `maybeCheckJwtAuthorization` compares the token's `fid` claim
-    /// against `vid + "," + fid` whatever form the URL used
-    /// (volume_server_handlers.go:361-364), so the slash form has to produce
-    /// the comma form too or a JWT-protected read of `/3/01637037d6` can never
-    /// match its own token.
+    /// Go's `maybeCheckJwtAuthorization` checks the token against
+    /// `vid + "," + fid` whatever form the URL used, so the slash form has to
+    /// produce the comma form too or a JWT-protected read of `/3/01637037d6`
+    /// can never match its own token.
     #[test]
     fn test_extract_file_id_normalizes_every_url_form() {
-        for path in [
-            "/3,01637037d6",
-            "/3,01637037d6.jpg",
-            "/3,01637037d6_1",
-            "/3/01637037d6",
-            "/3/01637037d6.jpg",
-            "/3/01637037d6_1.jpg",
-            "/3/01637037d6/report.txt",
-            "/3/01637037d6_1/report.txt",
+        for (path, want) in [
+            ("/3,01637037d6", "3,01637037d6"),
+            ("/3,01637037d6.jpg", "3,01637037d6"),
+            ("/3,01637037d6_1", "3,01637037d6_1"),
+            ("/3/01637037d6", "3,01637037d6"),
+            ("/3/01637037d6.jpg", "3,01637037d6"),
+            ("/3/01637037d6_1.jpg", "3,01637037d6_1"),
+            ("/3/01637037d6/report.txt", "3,01637037d6"),
+            ("/3/01637037d6_1/report.txt", "3,01637037d6_1"),
         ] {
-            assert_eq!(extract_file_id(path), "3,01637037d6", "path {}", path);
+            assert_eq!(extract_file_id(path), want, "path {}", path);
         }
-    }
-
-    /// Go only drops the `_suffix` when `strings.LastIndex(fid, "_") > 0`
-    /// (volume_server_handlers.go:361-364), so a file id that starts with the
-    /// separator is compared whole rather than becoming empty.
-    #[test]
-    fn test_extract_file_id_keeps_a_leading_underscore() {
-        assert_eq!(extract_file_id("/3,_5"), "3,_5");
-        assert_eq!(extract_file_id("/3/_5"), "3,_5");
     }
 
     /// Go checks the JWT before it parses the volume id
@@ -8512,6 +8660,50 @@ pub(crate) mod tests {
             maybe_decompress_gzip(data),
             Err(GunzipError::Decode)
         ));
+    }
+
+    #[tokio::test]
+    async fn http_upload_limits_what_a_gzipped_body_expands_to() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        Arc::get_mut(&mut state).unwrap().file_size_limit_bytes = 1 << 20;
+        for (id, size, stored) in [
+            (0x6e7a_0c50u64, 1 << 20, true),
+            (0x6e7a_0c51, (1 << 20) + 1, false),
+            (0x6e7a_0c52, 16 << 20, false),
+        ] {
+            let data = vec![0u8; size];
+            for md5 in [None, Some(compute_md5_base64(&data))] {
+                let mut request = Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::CONTENT_ENCODING, "gzip");
+                if let Some(md5) = &md5 {
+                    request = request.header("Content-MD5", md5.as_str());
+                }
+                let body = Body::from(try_gzip_data(&data).unwrap());
+                let response = super::super::volume_server::build_admin_router(state.clone())
+                    .oneshot(request.body(body).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body = String::from_utf8_lossy(&body);
+                if stored {
+                    assert!(status.is_success(), "{size} bytes: {status} {body}");
+                } else {
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{size} bytes: {body}");
+                    assert!(
+                        body.contains("file over the limited 1048576 bytes"),
+                        "{size} bytes: {body}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -9136,10 +9328,8 @@ pub(crate) mod tests {
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             addr.to_string()
         }
-        let down = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap().to_string()
-        };
+        let (_down_socket, down) = refusing_addr();
+        let down = down.to_string();
         // a server without volume 3
         let moved = serve(super::super::volume_server::build_public_router(
             streaming_test_state(),
@@ -9326,20 +9516,40 @@ pub(crate) mod tests {
         let request_kind =
             parse_read_request("/1,77", false, &ReadQueryParams::default(), &Method::GET).1;
         let (here, gone) = (VolumeId(1), VolumeId(9));
-        let answers = [
-            read_volume_needle(&state, here, needle_id, cookie, false, request_kind, &mut None)
-                .await,
-            read_volume_needle(&state, gone, needle_id, cookie, false, request_kind, &mut None)
-                .await,
-            read_ec_shard_needle(&state, gone, needle_id, cookie).await,
-        ];
-        for (answer, marked) in answers.into_iter().zip([false, true, true]) {
-            let ControlFlow::Break(resp) = answer else {
-                panic!("read a file that is not there");
-            };
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-            assert_eq!(resp.headers().contains_key(VOLUME_NOT_LOCAL), marked);
-        }
+        let ControlFlow::Break(Some(resp)) = read_volume_needle(
+            &state,
+            here,
+            needle_id,
+            cookie,
+            false,
+            request_kind,
+            &mut None,
+        )
+        .await
+        else {
+            panic!("a missing file must be answered as one");
+        };
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(!resp.headers().contains_key(VOLUME_NOT_LOCAL));
+
+        let left = read_volume_needle(
+            &state,
+            gone,
+            needle_id,
+            cookie,
+            false,
+            request_kind,
+            &mut None,
+        )
+        .await;
+        assert!(matches!(left, ControlFlow::Break(None)));
+
+        let ControlFlow::Break(resp) = read_ec_shard_needle(&state, gone, needle_id, cookie).await
+        else {
+            panic!("read a file that is not there");
+        };
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(resp.headers().contains_key(VOLUME_NOT_LOCAL));
     }
 
     #[tokio::test(start_paused = true)]
@@ -9880,6 +10090,47 @@ pub(crate) mod tests {
         assert!(query(1).await.is_ok());
     }
 
+    #[tokio::test]
+    async fn query_reads_compressed_files() {
+        use crate::pb::volume_server_pb::volume_server_server::VolumeServer;
+        use tokio_stream::StreamExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let plain = b"{\"n\":1}\n{\"n\":2}\n".repeat(100);
+        let gz = try_gzip_data(&plain).unwrap();
+        let service = crate::server::grpc_server::VolumeGrpcService {
+            state: state.clone(),
+        };
+        let query = async |id, data: &[u8], compressed: bool| {
+            let path = put_test_needle_with(&state, id, data, |n| {
+                if compressed {
+                    n.set_is_compressed();
+                }
+            });
+            let request = volume_server_pb::QueryRequest {
+                selections: vec!["n".to_string()],
+                from_file_ids: vec![path.trim_start_matches('/').to_string()],
+                input_serialization: Some(volume_server_pb::query_request::InputSerialization {
+                    json_input: Some(Default::default()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut stripes = service
+                .query(tonic::Request::new(request))
+                .await?
+                .into_inner();
+            stripes.next().await.unwrap().map(|s| s.records)
+        };
+
+        let want = b"{n:1}{n:2}".repeat(100);
+        assert_eq!(query(1, &plain, false).await.unwrap(), want);
+        assert_eq!(query(2, &gz, true).await.unwrap(), want);
+        // flagged by the upload, but plain
+        assert_eq!(query(3, &plain, true).await.unwrap(), want);
+        assert!(query(4, &gz[..gz.len() / 2], true).await.is_err());
+    }
+
     /// A delete that does not find the needle looks again once it has cancelled the
     /// upload. When the disk refuses that second read, the upload goes on.
     #[tokio::test(start_paused = true)]
@@ -9964,6 +10215,57 @@ pub(crate) mod tests {
         );
         assert!(resp.headers().get(header::CONNECTION).is_none());
         assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 11);
+    }
+
+    /// An upload that cannot be stored whatever its body holds is answered while
+    /// there is no budget for it. Mirrors Go's TestUploadIsCheckedBeforeItIsCharged.
+    #[tokio::test]
+    async fn upload_is_checked_before_it_is_charged() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.concurrent_upload_limit = 10;
+            s.inflight_upload_data_timeout = std::time::Duration::from_millis(50);
+        }
+        state.inflight_upload_bytes.store(11, Ordering::Relaxed);
+
+        for (target, want) in [
+            ("/1,01637037d6", StatusCode::SERVICE_UNAVAILABLE),
+            ("/notavolume,01637037d6", StatusCode::BAD_REQUEST),
+            ("/1", StatusCode::BAD_REQUEST),
+            ("/1,0163", StatusCode::BAD_REQUEST),
+            ("/1/01637037d6/name,02637037d6", StatusCode::BAD_REQUEST),
+            ("/1/01637037d6.x,02637037d6", StatusCode::BAD_REQUEST),
+            ("/1/01637037d6_,02637037d6", StatusCode::BAD_REQUEST),
+            ("/2,01637037d6", StatusCode::INTERNAL_SERVER_ERROR),
+            (
+                "/2,01637037d6?type=replicate",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(target)
+                .header(header::CONTENT_LENGTH, "4")
+                .body(Body::from("abcd"))
+                .unwrap();
+            let resp = post_handler(State(state.clone()), request).await;
+            assert_eq!(resp.status(), want, "{target}");
+            assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 11);
+        }
+
+        // the connection of a large body closes, after the client had time to read the answer
+        for target in ["/1/01637037d6/name,02637037d6", "/2,01637037d6"] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(target)
+                .header(header::CONTENT_LENGTH, "1048576")
+                .body(Body::empty())
+                .unwrap();
+            let resp = post_handler(State(state.clone()), request).await;
+            assert_eq!(resp.headers()[header::CONNECTION], "close", "{target}");
+        }
     }
 
     /// A gateway's fan-out write (type=replicate&src=client) waits for upload
@@ -10239,8 +10541,8 @@ pub(crate) mod tests {
     /// A client write to a replicated volume is forwarded to the other
     /// copies, which admit a forward without waiting, so it reserves its
     /// length once per copy here. The forward itself, a gateway's fan-out write, and a
-    /// write to a single-copy volume or to a volume held elsewhere are charged
-    /// their length; whatever was reserved is given back in full. Mirrors Go's
+    /// write to a single-copy volume are charged their length; whatever was
+    /// reserved is given back in full. Mirrors Go's
     /// TestUploadLimitChargesAForwardedWriteForEveryCopy.
     #[tokio::test]
     async fn upload_limit_charges_a_forwarded_write_for_every_copy() {
@@ -10251,7 +10553,6 @@ pub(crate) mod tests {
             ("/1,0123456789abcdef?type=replicate", 4),
             ("/1,0123456789abcdef?type=replicate&src=client", 4),
             ("/2,0123456789abcdef", 4),
-            ("/3,0123456789abcdef", 4),
         ] {
             // The held body declares 4 bytes; admission happens before the
             // handler reads it, so the charge is in flight once it has.
@@ -10489,7 +10790,7 @@ pub(crate) mod tests {
             turn: Default::default(),
             received: Arc::default(),
         });
-        write_upload_needle(state, vid, n, fsync, Some(pending), charge).await
+        write_upload_needle(state, vid, n, fsync, pending, charge).await
     }
 
     /// Starts an upload whose body has been sent but not ended. The first
@@ -10538,12 +10839,9 @@ pub(crate) mod tests {
             ("waiting for budget", false, true, TEST_COOKIE, 500),
             ("volume remounted", false, false, TEST_COOKIE, 500),
             ("durable, remounted", true, false, TEST_COOKIE, 500),
-            ("volume mounted late", false, false, TEST_COOKIE, 500),
-            ("durable, mounted late", true, false, TEST_COOKIE, 500),
             ("other cookie", false, false, TEST_COOKIE + 1, 201),
         ] {
-            let mounted_late = name.ends_with("mounted late");
-            let remount = mounted_late || name.ends_with("remounted");
+            let remount = name.ends_with("remounted");
             let tmp = tempfile::TempDir::new().unwrap();
             let mut state = volume_test_state(&tmp);
             if no_budget {
@@ -10568,13 +10866,6 @@ pub(crate) mod tests {
             };
             let path = format!("/1,{id:x}{TEST_COOKIE:08x}?fsync={fsync}");
 
-            let unmount = || {
-                let mut store = state.store.write().unwrap();
-                assert!(store.unmount_volume(VolumeId(1)).unwrap());
-            };
-            if mounted_late {
-                unmount();
-            }
             let (read, release, upload) = start_held_upload(&state, path.clone());
             if no_budget {
                 let deadline = Instant::now() + Duration::from_secs(3);
@@ -10586,10 +10877,8 @@ pub(crate) mod tests {
                 read.await.unwrap();
             }
             if remount {
-                if !mounted_late {
-                    unmount();
-                }
                 let mut store = state.store.write().unwrap();
+                assert!(store.unmount_volume(VolumeId(1)).unwrap());
                 store.mount_volume_by_id(VolumeId(1), None).unwrap();
             }
             let delete = format!("/1,{id:x}{del_cookie:08x}?type=replicate");
@@ -11488,9 +11777,7 @@ pub(crate) mod tests {
     /// silence: the next write is a probe again.
     #[tokio::test]
     async fn http_replicated_write_does_not_mark_a_refused_connection() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let peer = listener.local_addr().unwrap();
-        drop(listener);
+        let (_peer_socket, peer) = refusing_addr();
         let tmp = tempfile::TempDir::new().unwrap();
         let pace = UploadPace::new(true);
         let state = replicated_test_state(&tmp, peer, pace).await;
@@ -11853,10 +12140,7 @@ pub(crate) mod tests {
     /// not answer, the read waits here: this server has the file.
     #[tokio::test]
     async fn download_limit_waits_when_no_replica_answers() {
-        let down = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap()
-        };
+        let (_down_socket, down) = refusing_addr();
         let tmp = tempfile::TempDir::new().unwrap();
         // the master lists this server and `down`
         let mut state = replicated_test_state(&tmp, down, UploadPace::default()).await;
@@ -12037,6 +12321,133 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, data);
         assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// A volume can be deleted while a read of it waits for budget, as
+    /// ec.encode does once the shards are in place. The file is then in the
+    /// shards, or on another server.
+    #[tokio::test]
+    async fn download_goes_on_when_its_volume_leaves() {
+        use crate::storage::erasure_coding::ec_encoder::write_ec_files;
+        const ID: u64 = 0x6e7b_0013;
+        let data = vec![b'z'; 1000];
+        for encoded in [true, false] {
+            let peer_tmp = tempfile::TempDir::new().unwrap();
+            let peer = volume_test_state(&peer_tmp);
+            put_test_needle(&peer, ID, &data);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer_addr = listener.local_addr().unwrap();
+            let peer_server = tokio::spawn(async move {
+                let router = super::super::volume_server::build_public_router(peer);
+                axum::serve(listener, router).await.unwrap();
+            });
+
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut state = volume_test_state(&tmp);
+            let path = put_test_needle(&state, ID, &data);
+            let size = reserved_download_size(&state, ID);
+            set_download_limit(&mut state, size, std::time::Duration::from_secs(5));
+            {
+                let s = Arc::get_mut(&mut state).unwrap();
+                s.self_url = "127.0.0.1:8080".to_string();
+                s.read_mode = ReadMode::Proxy;
+            }
+            *state.current_master_url.write().await = spawn_replica_master(peer_addr).await;
+
+            let first = start_get(&state, &path).await;
+            assert_eq!(first.status(), StatusCode::OK);
+            let second = tokio::spawn({
+                let state = state.clone();
+                async move { send_read(&state, Method::GET, &path, None).await }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(!second.is_finished(), "answered while the budget was full");
+
+            if encoded {
+                test_volume(&state).sync_to_disk().unwrap();
+                let dir = tmp.path().to_str().unwrap();
+                write_ec_files(dir, dir, "", VolumeId(1), 10, 4).unwrap();
+            }
+            {
+                let mut store = state.store.write().unwrap();
+                if encoded {
+                    let shards: Vec<_> = (0..14).collect();
+                    store.mount_ec_shards(VolumeId(1), "", &shards).unwrap();
+                }
+                store
+                    .delete_volume(VolumeId(1), false, false, false)
+                    .unwrap();
+            }
+            drop(first);
+            let (status, _, body) = second.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "encoded: {encoded}");
+            assert_eq!(body, data, "encoded: {encoded}");
+            assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+            peer_server.abort();
+        }
+    }
+
+    /// A disk that hangs refuses the read, and the volume leaves meanwhile. The
+    /// reply from the shards on another disk is counted all the same.
+    #[tokio::test(start_paused = true)]
+    async fn download_is_counted_when_its_disk_hangs_and_its_volume_leaves() {
+        use crate::storage::erasure_coding::ec_encoder::write_ec_files;
+        const ID: u64 = 0x6e7b_0014;
+        const SOON: std::time::Duration = std::time::Duration::from_millis(10);
+        let data = vec![b'z'; 1000];
+        let (tmp, other) = (
+            tempfile::TempDir::new().unwrap(),
+            tempfile::TempDir::new().unwrap(),
+        );
+        let (dir, other) = (tmp.path().to_str().unwrap(), other.path().to_str().unwrap());
+        let mut state = volume_test_state(&tmp);
+        let path = put_test_needle(&state, ID, &data);
+        let size = reserved_download_size(&state, ID);
+        set_download_limit(&mut state, size, std::time::Duration::from_secs(3600));
+        test_volume(&state).sync_to_disk().unwrap();
+        write_ec_files(dir, dir, "", VolumeId(1), 10, 4).unwrap();
+        for file in std::fs::read_dir(dir).unwrap() {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            if name.starts_with("1.ec") {
+                std::fs::rename(format!("{dir}/{name}"), format!("{other}/{name}")).unwrap();
+            }
+        }
+        let free = crate::config::MinFreeSpace::Percent(1.0);
+        state
+            .store
+            .write()
+            .unwrap()
+            .add_location(other, other, 1, DiskType::HardDrive, free, Vec::new())
+            .unwrap();
+
+        let first = start_get(&state, &path).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = tokio::spawn({
+            let state = state.clone();
+            async move { start_get(&state, &path).await }
+        });
+        tokio::time::sleep(SOON).await;
+        let _places = DiskQueue::of(dir).hang_for_test();
+        drop(first);
+        tokio::time::sleep(SOON).await;
+        assert!(!second.is_finished(), "the disk does not hang");
+        {
+            let mut store = state.store.write().unwrap();
+            let shards: Vec<_> = (0..14).collect();
+            store.mount_ec_shards(VolumeId(1), "", &shards).unwrap();
+            store
+                .delete_volume(VolumeId(1), false, false, false)
+                .unwrap();
+        }
+        let second = second.await.unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        let in_flight = || state.inflight_download_bytes.load(Ordering::Relaxed);
+        assert_eq!(in_flight(), data.len() as i64, "while the reply is sent");
+        let body = axum::body::to_bytes(second.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(body, data);
+        assert_eq!(in_flight(), 0);
     }
 
     /// A streamed read counts what it reserved once, and holds it until its
@@ -13838,6 +14249,150 @@ pub(crate) mod tests {
         assert_eq!(fetched(), [0, 0, 0]);
     }
 
+    /// What a manifest's chunks really hold counts, not the sizes it declares,
+    /// each time an entry names them.
+    #[tokio::test]
+    async fn test_chunk_manifest_work_is_bounded() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let zeros = vec![0u8; 4 * 1024 * 1024];
+        let gz = try_gzip_data(&zeros).unwrap();
+        let mut bad = gz.clone();
+        let crc = bad.len() - 8;
+        bad[crc] ^= 1;
+        let gzipped = |id, data: &[u8]| {
+            put_test_needle_with(&state, id, data, |n| n.set_is_compressed())
+        };
+        let good = gzipped(0x6e7a_0921, &gz);
+        let bad = gzipped(0x6e7a_0922, &bad);
+        let manifest = |id, fid: &str, sizes: &[usize]| {
+            let entry = |size| format!(r#"{{"fid":"{}","offset":0,"size":{size}}}"#, &fid[1..]);
+            let entries: Vec<String> = sizes.iter().map(entry).collect();
+            let json = format!(r#"{{"chunks":[{}]}}"#, entries.join(","));
+            put_manifest(&state, id, &json)
+        };
+        let get = async |path: &str, range: Option<&[u8]>| {
+            let (status, _, body) = send_read(&state, Method::GET, path, range).await;
+            (status, body.len())
+        };
+        let too_large = (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "chunk manifest exceeds expansion limit".len(),
+        );
+
+        let few = manifest(0x6e7a_0923, &good, &[1; 3]);
+        assert_eq!(get(&few, None).await, (StatusCode::OK, 3));
+        for (id, fid) in [(0x6e7a_0924, &good), (0x6e7a_0925, &bad)] {
+            let many = manifest(id, fid, &[1; 5]);
+            assert_eq!(get(&many, None).await, too_large);
+            assert_eq!(get(&many, Some(b"bytes=0-0")).await, too_large);
+        }
+
+        // The reads stay below 16 MiB; the copies of the last chunk exceed it.
+        let whole = manifest(0x6e7a_0926, &good, &[zeros.len(); 2]);
+        let twice = b"bytes=0-4194303,0-4194303";
+        assert_eq!(
+            get(&whole, Some(b"bytes=0-4194303")).await,
+            (StatusCode::PARTIAL_CONTENT, zeros.len())
+        );
+        assert_eq!(get(&whole, Some(twice)).await, too_large);
+        let last = manifest(0x6e7a_0927, &good, &[1, 1, zeros.len()]);
+        assert_eq!(get(&last, None).await, too_large);
+    }
+
+    #[tokio::test]
+    async fn test_chunk_manifest_range_checks_are_bounded() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let chunk = put_test_needle(&state, 0x6e7a_0931, b"AAAAAAAA");
+        let entry = format!(r#"{{"fid":"{}","offset":0,"size":8}}"#, &chunk[1..]);
+        let json = format!(r#"{{"chunks":[{}]}}"#, vec![entry; 4097].join(","));
+        let path = put_manifest(&state, 0x6e7a_0932, &json);
+        let (_regs, reads) = watch_reads(&[0x6e7a_0931]);
+
+        let range = format!("bytes={}", vec!["0-0"; 4096].join(","));
+        let (status, _, _) = send_read(&state, Method::GET, &path, Some(range.as_bytes())).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(taken(&reads), vec![0]);
+    }
+
+    /// Reading a manifest's chunks leaves the async worker to other requests.
+    #[tokio::test]
+    async fn test_chunk_manifest_reads_do_not_block_the_worker() {
+        use crate::storage::volume::needle_read_hook;
+        use std::time::Duration;
+
+        const ID: u64 = 0x6e7a_0941;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let chunk = put_test_needle(&state, ID, b"AAAAAAAA");
+        let json = format!(
+            r#"{{"chunks":[{{"fid":"{}","offset":0,"size":8}}]}}"#,
+            &chunk[1..]
+        );
+        let path = put_manifest(&state, 0x6e7a_0942, &json);
+
+        let (reading_tx, reading_rx) = tokio::sync::oneshot::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let hook = std::sync::Mutex::new((Some(reading_tx), go_rx));
+        let _hook = needle_read_hook::register(NeedleId(ID), move |_| {
+            let mut hook = hook.lock().unwrap();
+            if let Some(reading) = hook.0.take() {
+                reading.send(()).unwrap();
+                hook.1
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("no other task ran during the chunk read");
+            }
+        });
+        let other = async {
+            reading_rx.await.unwrap();
+            go_tx.send(()).unwrap();
+        };
+        let ((status, _, body), ()) =
+            tokio::join!(send_read(&state, Method::GET, &path, None), other);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"AAAAAAAA");
+    }
+
+    /// A long Content-Type, asked for by the client or named by a manifest, is
+    /// not repeated in every part of a multi-range reply.
+    #[tokio::test]
+    async fn test_multi_range_parts_do_not_repeat_a_long_content_type() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let data = vec![b'x'; 1000];
+        let long = format!("a/{}", "b".repeat(4096));
+        let plain = put_test_needle(&state, 0x6e7a_0911, &data);
+        let gz = try_gzip_data(&data).unwrap();
+        let gzipped = put_test_needle_with(&state, 0x6e7a_0912, &gz, |n| n.set_is_compressed());
+        let manifest = |mime: &str| {
+            format!(
+                r#"{{"mime":"{mime}","size":1000,"chunks":[{{"fid":"{}","offset":0,"size":1000}}]}}"#,
+                &plain[1..]
+            )
+        };
+        let short_mime = put_manifest(&state, 0x6e7a_0913, &manifest("text/plain"));
+        let long_mime = put_manifest(&state, 0x6e7a_0914, &manifest(&long));
+        let range = format!("bytes={}", vec!["0-0"; 300].join(","));
+
+        let asked = |path: &str, ty: &str| format!("{path}?response-content-type={ty}");
+        for (path, part_type) in [
+            (asked(&plain, "text/css"), "text/css"),
+            (asked(&plain, &long), "application/octet-stream"),
+            (asked(&gzipped, &long), "application/octet-stream"),
+            (short_mime, "text/plain"),
+            (long_mime, "application/octet-stream"),
+        ] {
+            let (status, _, body) =
+                send_read(&state, Method::GET, &path, Some(range.as_bytes())).await;
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+            assert!(body.len() < 300 * 200, "{} bytes", body.len());
+            let body = String::from_utf8(body).unwrap();
+            let part = format!("Content-Type: {part_type}\r\nContent-Range: bytes 0-0/1000\r\n");
+            assert_eq!(body.matches(&part).count(), 300);
+        }
+    }
+
     /// Ranges served from fetched chunks read what assembly would: clamped
     /// chunks, later ones overwriting earlier ones, and zero-filled gaps.
     #[tokio::test]
@@ -14922,6 +15477,118 @@ pub(crate) mod tests {
         assert_eq!(taken(&reads), vec![1]);
     }
 
+    const FRAMING_PAIRS: [(&str, &str); 9] = [
+        ("Content-Length", "2"),
+        ("transfer-encoding", "chunked"),
+        ("Content-Range", "bytes 0-1/2"),
+        ("Connection", "X-Extra"),
+        ("Keep-Alive", "timeout=1"),
+        ("Te", "trailers"),
+        ("Trailer", "X-Extra"),
+        ("Upgrade", "h2c"),
+        ("Proxy-Connection", "close"),
+    ];
+
+    /// Whatever a needle stores as pairs, its reply is framed by the body that
+    /// goes out, on every read path; other pairs are still returned.
+    #[tokio::test]
+    async fn test_stored_pairs_do_not_frame_the_reply() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let set_pairs = |n: &mut Needle| {
+            let mut pairs: HashMap<&str, &str> = FRAMING_PAIRS.into_iter().collect();
+            pairs.insert("Content-Encoding", "identity");
+            pairs.insert("Color", "blue");
+            n.pairs = serde_json::to_vec(&pairs).unwrap();
+            n.pairs_size = n.pairs.len() as u16;
+            n.set_has_pairs();
+        };
+        let data = b"0123456789abcdef";
+        let plain = put_test_needle_with(&state, 0x6e7a_0e31, data, set_pairs);
+        let gz = try_gzip_data(data).unwrap();
+        let gzipped = put_test_needle_with(&state, 0x6e7a_0e32, &gz, |n| {
+            n.set_is_compressed();
+            set_pairs(n);
+        });
+        let json = format!(
+            r#"{{"size":16,"chunks":[{{"fid":"{}","offset":0,"size":16}}]}}"#,
+            &plain[1..]
+        );
+        let manifest = put_test_needle_with(&state, 0x6e7a_0e33, json.as_bytes(), |n| {
+            n.set_is_chunk_manifest();
+            set_pairs(n);
+        });
+        let large = vec![b'x'; STREAMING_THRESHOLD as usize + 1];
+        let streamed = put_test_needle_with(&state, 0x6e7a_0e34, &large, set_pairs);
+
+        for (path, size) in [
+            (&plain, data.len()),
+            (&gzipped, data.len()),
+            (&manifest, data.len()),
+            (&streamed, large.len()),
+        ] {
+            for (method, range) in [
+                (Method::HEAD, None),
+                (Method::GET, None),
+                (Method::GET, Some("bytes=0-3")),
+                (Method::GET, Some("bytes=0-1,4-5")),
+                (Method::GET, Some("bytes=0-,0-")),
+                (Method::GET, Some("bytes=bad")),
+            ] {
+                let case = format!("{method} {path} {range:?}");
+                let head = method == Method::HEAD;
+                let (_, headers, body) =
+                    send_read(&state, method, path, range.map(str::as_bytes)).await;
+                let want = if head { size } else { body.len() };
+                assert_eq!(headers[header::CONTENT_LENGTH], want.to_string(), "{case}");
+                assert_eq!(
+                    headers.contains_key(header::CONTENT_RANGE),
+                    range == Some("bytes=0-3"),
+                    "{case}"
+                );
+                for (name, _) in &FRAMING_PAIRS {
+                    let framing = ["content-length", "content-range"];
+                    if !framing.contains(&name.to_ascii_lowercase().as_str()) {
+                        assert!(!headers.contains_key(*name), "{case} {name}");
+                    }
+                }
+                assert_eq!(headers["color"], "blue", "{case}");
+                assert_eq!(headers[header::CONTENT_ENCODING], "identity", "{case}");
+            }
+        }
+    }
+
+    /// An upload stores its pairs without those that would frame a reply.
+    #[tokio::test]
+    async fn test_upload_leaves_out_framing_pairs() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let id = 0x6e7a_0e41u64;
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+            .header("Seaweed-Color", "blue");
+        for (name, value) in FRAMING_PAIRS {
+            request = request.header(format!("Seaweed-{name}"), value);
+        }
+        let response = super::super::volume_server::build_admin_router(state.clone())
+            .oneshot(request.body(Body::from("0123456789")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let store = state.store.read().unwrap();
+        let (_, volume) = store.find_volume(VolumeId(1)).unwrap();
+        let mut stored = Needle {
+            id: NeedleId(id),
+            cookie: Cookie(TEST_COOKIE),
+            ..Needle::default()
+        };
+        volume.read_needle(&mut stored).unwrap();
+        assert_eq!(stored.pairs, br#"{"Color":"blue"}"#);
+    }
+
     /// A proxied read forwards request headers as raw bytes, as Go does: a
     /// Range the target cannot parse must reach it and come back as its 416.
     #[tokio::test]
@@ -15756,7 +16423,8 @@ pub(crate) mod tests {
         s.outgoing_http_scheme = "https".to_string();
         *state.current_master_url.write().await = spawn_replica_master(peer_addr).await;
         let id = 0x6e7a_0c05u64;
-        let fid = format!("1,{id:x}{TEST_COOKIE:08x}");
+        // the second file id of an assignment of two
+        let fid = format!("1,{:x}{TEST_COOKIE:08x}_1", id - 1);
         let token = gen_jwt(&key, 60, &fid).unwrap();
         // Go reads the encoded query jwt before the stale bearer.
         let query = format!(
@@ -15808,6 +16476,119 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(*queries.lock().unwrap(), [expected_query, expected_query]);
+    }
+
+    /// A JWT for one file id does not cover the file ids a manifest lists, on a
+    /// replica forward as well. With only a read key, that key decides.
+    #[tokio::test]
+    async fn http_chunk_manifest_upload_needs_its_own_jwt() {
+        use crate::security::{SigningKey, gen_chunk_manifest_jwt, gen_jwt};
+        use tower::ServiceExt;
+
+        let key = SigningKey(b"manifest-key".to_vec());
+        let fid = format!("1,{:x}{TEST_COOKIE:08x}", 0x6e7a_0c0au64);
+        let plain = gen_jwt(&key, 60, &fid).unwrap();
+        let manifest = gen_chunk_manifest_jwt(&key, 60, &fid).unwrap();
+        let other = gen_chunk_manifest_jwt(&key, 60, "1,0112345678").unwrap();
+        for write_key in [true, false] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let state = volume_test_state(&tmp);
+            {
+                let mut guard = state.guard.write().unwrap();
+                if write_key {
+                    guard.signing_key = key.clone();
+                } else {
+                    guard.read_signing_key = key.clone();
+                }
+            }
+            for (query, token, allowed) in [
+                ("cm=true", &plain, false),
+                ("cm=1&type=replicate", &plain, false),
+                ("cm=true", &other, false),
+                ("cm=true", &manifest, true),
+                ("cm=false", &plain, true),
+            ] {
+                let response = super::super::volume_server::build_admin_router(state.clone())
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::PUT)
+                            .uri(format!("/{fid}?{query}"))
+                            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                            .body(Body::from(r#"{"chunks":[{"fid":"1,0200005678"}]}"#))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                if allowed {
+                    assert!(status.is_success(), "{write_key} {query}: {status}");
+                } else {
+                    assert_eq!(status, StatusCode::UNAUTHORIZED, "{write_key} {query}");
+                }
+            }
+        }
+    }
+
+    /// Storing a manifest can outlast its JWT, so the forward carries a fresh
+    /// one, also when only the read key is set.
+    #[tokio::test]
+    async fn http_chunk_manifest_forward_carries_a_fresh_jwt() {
+        use crate::security::{SigningKey, decode_jwt, gen_chunk_manifest_jwt};
+        use crate::storage::super_block::ReplicaPlacement;
+        use tower::ServiceExt;
+
+        let key = SigningKey(b"manifest-key".to_vec());
+        for write_key in [true, false] {
+            let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let app = axum::Router::new().fallback(move |request: Request<Body>| {
+                let _ = sent.send(extract_jwt(request.headers(), request.uri()));
+                async { StatusCode::CREATED }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut state = volume_test_state(&tmp);
+            Arc::get_mut(&mut state).unwrap().self_url = "127.0.0.1:8080".to_string();
+            *state.current_master_url.write().await = spawn_replica_master(peer).await;
+            state
+                .store
+                .read()
+                .unwrap()
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1
+                .set_replica_placement(ReplicaPlacement::from_string("001").unwrap())
+                .unwrap();
+            {
+                let mut guard = state.guard.write().unwrap();
+                if write_key {
+                    guard.signing_key = key.clone();
+                    guard.expires_after_sec = 60;
+                } else {
+                    guard.read_signing_key = key.clone();
+                    guard.read_expires_after_sec = 60;
+                }
+            }
+            let fid = format!("1,{:x}{TEST_COOKIE:08x}", 0x6e7a_0c0bu64);
+            let token = gen_chunk_manifest_jwt(&key, 3600, &fid).unwrap();
+            let response = super::super::volume_server::build_admin_router(state)
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri(format!("/{fid}?cm=true"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::from(r#"{"chunks":[]}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED, "{write_key}");
+            let forwarded = received.try_recv().unwrap().unwrap();
+            assert_ne!(forwarded, token, "{write_key}");
+            assert!(decode_jwt(&key, &forwarded, &[]).unwrap().cm);
+        }
     }
 
     /// A query jwt this server did not read stays in the forward rather than
@@ -17082,7 +17863,7 @@ Content-Type: application/octet-stream\r\n\r\n"
         let mut tagged = vec![0xFF, 0xD8, 0xFF, 0xE1, 0, exif.len() as u8 + 2];
         tagged.extend_from_slice(exif);
         tagged.extend_from_slice(&encoded.into_inner()[2..]);
-        let rotated = crate::images::fix_jpg_orientation(&tagged);
+        let rotated = crate::images::fix_jpg_orientation(&tagged).await;
         assert_ne!(rotated, tagged);
 
         let request = Request::builder()
@@ -17159,7 +17940,7 @@ Content-Type: application/octet-stream\r\n\r\n"
             ..Needle::default()
         };
         volume.read_needle(&mut stored).unwrap();
-        assert!(stored.data == crate::images::fix_jpg_orientation(&tagged));
+        assert!(stored.data == crate::images::fix_jpg_orientation(&tagged).await);
         assert!(stored.data != tagged);
     }
 
@@ -17588,7 +18369,7 @@ Content-Type: application/octet-stream\r\n\r\n"
                 VolumeId(1),
                 upload,
                 fsync,
-                Some(incoming),
+                incoming,
                 charge,
             ));
             assert!(
@@ -17700,7 +18481,7 @@ Content-Type: application/octet-stream\r\n\r\n"
                 VolumeId(1),
                 upload,
                 fsync,
-                Some(incoming),
+                incoming,
                 charge,
             ));
             assert!(

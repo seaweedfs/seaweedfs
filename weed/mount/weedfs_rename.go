@@ -24,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
@@ -350,6 +351,10 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 		wfs.moveRenamedLocally(oldPath, newPath, &filer_pb.EventNotification{NewEntry: moved}, sourceInode, newPath, newPathLock, moved.GetCommitTsNs())
 		wfs.catchUpMovedHandle(newPath, sourceInode, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
 	} else if wfs.inodeToPath.MoveForgotten(oldPath, newPath, source.GetAttributes().GetInode()) {
+		if source.IsDirectory {
+			wfs.noteDirRename(oldPath, newPath, moved.GetCommitTsNs())
+		}
+		wfs.movePeerDirTime(oldPath, newPath)
 		wfs.catchUpMovedHandle(newPath, 0, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
 	}
 	if source.IsDirectory {
@@ -447,6 +452,7 @@ func (wfs *WFS) moveRenamedBelow(ctx context.Context, oldDir, newDir util.FullPa
 		}
 		wfs.moveRenamedLocally(path, newPath, &filer_pb.EventNotification{NewEntry: entry}, known.inode, newDir, newPathLock, entry.GetCommitTsNs())
 	}
+	wfs.movePeerDirTimesBelow(oldDir, newDir, below)
 	for _, dir := range append(dirs, oldDir) {
 		wfs.purgeDirectoryCache(dir)
 	}
@@ -497,6 +503,8 @@ func (wfs *WFS) catchUpMovedHandle(path util.FullPath, inode, fileInode uint64, 
 				return
 			}
 		}
+		wfs.noteDirRename(path, removal.RenamedTo, removal.TsNs)
+		wfs.movePeerDirTime(path, removal.RenamedTo)
 		path, replayTsNs = removal.RenamedTo, removal.TsNs
 	}
 }
@@ -752,6 +760,9 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	defer unlock()
 	oldDir, newDir := dirs[0], dirs[1]
 	oldPath, newPath := oldDir.Child(oldName), newDir.Child(newName)
+	if parents := wfs.parents.Load(); parents.refusesChange(oldPath) || parents.refusesChange(newPath) {
+		return fuse.EACCES
+	}
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
@@ -844,8 +855,18 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		}
 	}
 
+	// The filer takes a directory for empty while a new file in it is only here.
+	if oldEntry.GetIsDirectory() && newEntry.GetIsDirectory() && wfs.holdsUnstoredFile(newPath) {
+		return fuse.Status(syscall.ENOTEMPTY)
+	}
+
 	if wormEnforced, _ := wfs.wormEnforcedForEntry(oldPath, oldEntry); wormEnforced {
 		return fuse.EPERM
+	}
+	if newEntry != nil {
+		if wormEnforced, _ := wfs.wormEnforcedForEntry(newPath, newEntry); wormEnforced {
+			return fuse.EPERM
+		}
 	}
 
 	// The filer refuses these. EXDEV has mv copy the file instead, which it
@@ -1112,6 +1133,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	if err != nil && !errors.Is(err, errRenameNotChecked) {
 		return failed
 	}
+	wfs.followLockedFiles(oldPath)
 	if replacedLink {
 		removed := newEntry
 		if countUnknown {
@@ -1178,6 +1200,8 @@ func renameRefusal(err error, request *filer_pb.StreamRenameEntryRequest) fuse.S
 		return fuse.Status(syscall.ENOTEMPTY)
 	case said(target + " is not directory"):
 		return fuse.ENOTDIR
+	case said(target + ": " + constants.ErrMsgOperationNotPermitted):
+		return fuse.EPERM // a write-once file is moved or replaced
 	}
 	return fuse.EIO
 }
@@ -1287,7 +1311,8 @@ func (wfs *WFS) lockCSIWritePath(fh *FileHandle) (func(), fuse.Status) {
 
 // lockCreateDir resolves the directory of a create, or of another change of
 // name in it, and holds it, and those above it, against a rename until the
-// returned func, as lockDirRename describes. The changes share the locks.
+// returned func, as lockDirRename describes. The changes share the locks. A name
+// in a made-up directory is refused (see grantedParents).
 func (wfs *WFS) lockCreateDir(dirInode uint64, name string) (util.FullPath, func(), fuse.Status) {
 	dirs, unlock, st := wfs.lockResolved(func(dirs []util.FullPath) func() {
 		unlock, _ := filer.ShareEntryPaths(wfs.dirRenameTable(), "Create", dirs[0].Child(name))
@@ -1295,6 +1320,10 @@ func (wfs *WFS) lockCreateDir(dirInode uint64, name string) (util.FullPath, func
 	}, dirInode)
 	if st != fuse.OK {
 		return "", nil, st
+	}
+	if name != "" && wfs.parents.Load().refusesChange(dirs[0].Child(name)) {
+		unlock()
+		return "", nil, fuse.EACCES
 	}
 	return dirs[0], unlock, fuse.OK
 }
@@ -1427,6 +1456,24 @@ func (wfs *WFS) deferredCreatePending(fh *FileHandle) bool {
 	return fh.dirtyMetadata.Load() && !fh.isDeleted && fh.baseEntry.Load() == nil
 }
 
+// holdsUnstoredFile reports whether the filer has no entry yet for a file that
+// was made here directly in dir.
+func (wfs *WFS) holdsUnstoredFile(dir util.FullPath) bool {
+	return slices.ContainsFunc(wfs.unpublishedCreates(), func(fh *FileHandle) bool {
+		// Another client may have renamed the directory just now, and the file not followed it yet.
+		_, path := wfs.placeInDirectory(fh)
+		if path == "" {
+			path = fh.FullPath()
+		}
+		if parent, _ := path.DirAndName(); util.FullPath(parent) != dir || !wfs.deferredCreatePending(fh) {
+			return false
+		}
+		lock := wfs.fhLockTable.AcquireLock("holdsUnstoredFile", fh.fh, util.SharedLock)
+		defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+		return !fh.nameTaken
+	})
+}
+
 func (wfs *WFS) handleRenameResponse(ctx context.Context, resp *filer_pb.StreamRenameEntryResponse, renameNewPath util.FullPath, renameNewPathLock **cluster.LiveLock) error {
 	// comes from filer StreamRenameEntry, can only be create or delete entry
 
@@ -1480,6 +1527,10 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 			stamped, stampBefore = fh, fh.renamedTsNs.Swap(stamp)
 		}
 	}
+	if stored.GetIsDirectory() {
+		wfs.noteDirRename(oldPath, newPath, tsNs)
+	}
+	wfs.movePeerDirTime(oldPath, newPath)
 	sourceInode, targetInode := wfs.inodeToPath.MovePath(oldPath, newPath, fileInode)
 	// Without the file's inode only the move tells which file was renamed, and
 	// the name can have changed hands since it was looked up. A forgotten inode
@@ -1562,6 +1613,13 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 		}
 		// invalidate attr and data
 		// wfs.fuseServer.InodeNotify(sourceInode, 0, -1)
+		if stored.GetIsDirectory() {
+			// A change that another client made in it before can have its event
+			// still to come. That has the old name, where nothing is found any
+			// more, and the kernel would keep the listing from before the change.
+			// Not waited for: the rename may hold up a listing that is being read.
+			go wfs.invalidateKernelListingsOf(wfs.inodeToPath.InodesOf(newPath))
+		}
 	}
 	if targetInode != 0 {
 		// invalidate attr and data

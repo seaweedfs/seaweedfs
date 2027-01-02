@@ -2,7 +2,6 @@ package launcher
 
 import (
 	"context"
-	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -42,7 +41,7 @@ metadata:
 	result, err := ReconcileBlockVolumeDeployments(context.Background(), ReconcileDeploymentsInput{
 		Namespace: "default",
 		Desired:   []RenderedManifest{desired},
-		Existing: []DeploymentIdentity{
+		Delete: []DeploymentIdentity{
 			{
 				Namespace: "default",
 				Name:      "sw-blockvolume-pvc-old-r1",
@@ -69,26 +68,26 @@ metadata:
 	}
 }
 
-// A volume whose manifests could not be made is missing in Desired like a
-// deleted one, and still has its replicas.
-func TestK8sReconciler_KeepsTheDeploymentsOfAVolumeWithoutManifests(t *testing.T) {
-	existing := []DeploymentIdentity{}
-	for _, volume := range []string{"pvc-a", "pvc-old"} {
-		existing = append(existing, DeploymentIdentity{
-			Namespace: "default",
-			Name:      workloadName(volume, "r1"),
-			Labels:    map[string]string{LabelApp: AppBlockVolume, LabelVolume: volume, LabelReplica: "r1"},
-		})
+// Who passes a plain list of what is there, and a plan that is empty or lacks one
+// of them, has not said that anything may go.
+func TestK8sReconciler_DeletesNothingBecauseThePlanLacksIt(t *testing.T) {
+	var existing []DeploymentIdentity
+	var plan []RenderedManifest
+	for _, volume := range []string{"pvc-a", "pvc-b"} {
+		name := workloadName(volume, "r1")
+		existing = append(existing, DeploymentIdentity{Namespace: "default", Name: name, UID: "u", ResourceVersion: "1",
+			Labels: map[string]string{LabelApp: AppBlockVolume, LabelVolume: volume, LabelReplica: "r1"}})
+		plan = append(plan, RenderedManifest{Name: name, YAML: []byte("kind: Deployment\nmetadata:\n  name: " + name + "\n  namespace: default\n  labels:\n    app: " + AppBlockVolume +
+			"\n    " + LabelVolume + ": " + volume + "\n    " + LabelReplica + ": r1\n")})
 	}
-	client := &recordingDeploymentClient{}
-	if _, err := ReconcileBlockVolumeDeployments(context.Background(), ReconcileDeploymentsInput{
-		Namespace: "default", Existing: existing, Client: client,
-		Missing: map[string]error{"pvc-a": errors.New("no manifest")},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"default/sw-blockvolume-pvc-old-r1"}; !reflect.DeepEqual(client.deleted, want) {
-		t.Fatalf("deleted %v, want %v", client.deleted, want)
+	for what, desired := range map[string][]RenderedManifest{"an empty plan": nil, "a plan that lacks pvc-b": plan[:1]} {
+		client := &recordingDeploymentClient{}
+		if _, err := ReconcileBlockVolumeDeployments(context.Background(), ReconcileDeploymentsInput{Namespace: "default", Desired: desired, Existing: existing, Client: client}); err != nil {
+			t.Fatal(err)
+		}
+		if len(client.deleted)+len(client.applied) != 0 {
+			t.Errorf("%s: deleted %v, applied %v, want nothing", what, client.deleted, client.applied)
+		}
 	}
 }
 
@@ -188,7 +187,7 @@ func TestK8sReconciler_SkipsUnownedOrAmbiguousDeployments(t *testing.T) {
 	client := &recordingDeploymentClient{}
 	result, err := ReconcileBlockVolumeDeployments(context.Background(), ReconcileDeploymentsInput{
 		Namespace: "default",
-		Existing: []DeploymentIdentity{
+		Delete: []DeploymentIdentity{
 			{
 				Namespace: "default",
 				Name:      "user-app",

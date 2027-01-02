@@ -1,18 +1,40 @@
 name: "TUS Protocol Tests"
 
 on:
-  pull_request:
+  # A version update starts this suite only here, after the merge.
+  push:
+    branches: [ master ]
     paths:
       - 'weed/server/**'
       - 'weed/filer/**'
+      # not used by this suite
+      - '!weed/server/master_*'
+      - '!weed/server/postgres/**'
+      - '!weed/server/raft_*'
+      - '!weed/server/volume_*'
+      - '!weed/server/webdav_*'
+      - '!weed/**/*_test.go'
       - 'test/tus/**'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/tus-tests.yml'
+  pull_request:
+    paths:
+      - 'weed/server/**'
+      - 'weed/filer/**'
+      # not used by this suite
+      - '!weed/server/master_*'
+      - '!weed/server/postgres/**'
+      - '!weed/server/raft_*'
+      - '!weed/server/volume_*'
+      - '!weed/server/webdav_*'
+      - '!weed/**/*_test.go'
+      - 'test/tus/**'
+      - '.github/workflows/tus-tests.yml'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

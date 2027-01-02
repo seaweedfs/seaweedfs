@@ -154,6 +154,9 @@ type StorageBackend struct {
 	// testBeforeIOLock, test-only, runs in admit after the readiness check,
 	// right before the I/O lock (an arrival handshake for queued I/O).
 	testBeforeIOLock func()
+	// testDrainLetGo, test-only, runs in the drain of a stop when it has let new
+	// calls in and has not told the stops that wait for it.
+	testDrainLetGo func()
 	// testAfterGate, test-only, runs in admit after the gate passed and
 	// before the I/O registers under mu.
 	testAfterGate func()
@@ -199,8 +202,9 @@ type StorageBackend struct {
 	// while a drain waits fails at once instead of queueing behind it.
 	ioMu sync.RWMutex
 	// drain, under drainMu, is closed once the pending StopIO drain has
-	// taken and released ioMu; nil when none is pending. Every StopIO
-	// waits on the same drain, so timed-out retries never pile up waiters.
+	// taken and released ioMu; nil when none is pending, and set to nil before
+	// ioMu is released. Every StopIO waits on the same drain, so timed-out
+	// retries never pile up waiters. Lock order: ioMu -> drainMu.
 	drainMu sync.Mutex
 	drain   chan struct{}
 
@@ -652,11 +656,14 @@ func (b *StorageBackend) StopIO(ctx context.Context, evidence string) error {
 		drained = make(chan struct{})
 		b.drain = drained
 		go func() {
-			b.ioMu.Lock()
-			b.ioMu.Unlock() //nolint:staticcheck // an empty critical section: waiting is the point
+			b.ioMu.Lock() // waiting is the point
 			b.drainMu.Lock()
-			b.drain = nil
+			b.drain = nil // before anybody is let in behind it: the next stop needs its own
 			b.drainMu.Unlock()
+			b.ioMu.Unlock()
+			if hook := b.testDrainLetGo; hook != nil {
+				hook()
+			}
 			close(drained)
 		}()
 	}

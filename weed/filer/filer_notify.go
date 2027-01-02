@@ -30,6 +30,14 @@ func (f *Filer) NotifyUpdateEvent(ctx context.Context, oldEntry, newEntry *Entry
 	f.notifyUpdateEvent(ctx, oldEntry, newEntry, deleteChunks, isFromOtherCluster, signatures)
 }
 
+type mutationTsNsKey struct{}
+
+// withMutationTsNs has the event of a change say that it was made at tsNs, and not
+// when it is logged.
+func withMutationTsNs(ctx context.Context, tsNs int64) context.Context {
+	return context.WithValue(ctx, mutationTsNsKey{}, tsNs)
+}
+
 func (f *Filer) notifyUpdateEvent(ctx context.Context, oldEntry, newEntry *Entry, deleteChunks, isFromOtherCluster bool, signatures []int32) *filer_pb.SubscribeMetadataResponse {
 	if metadataEventsSuppressed(ctx) {
 		// The entry's stamp stays in flight for the covering event the
@@ -66,10 +74,16 @@ func (f *Filer) notifyUpdateEvent(ctx context.Context, oldEntry, newEntry *Entry
 	}
 
 	event := f.newMetadataEvent(oldEntry, newEntry, deleteChunks, isFromOtherCluster, signatures, f.stampOf(newEntry))
+	if tsNs, found := ctx.Value(mutationTsNsKey{}).(int64); found {
+		event.MutationTsNs = tsNs
+	}
 	// Clear the stamp after the buffer append below - deliberately also on
 	// append failure (see the metaLogInflight comment).
 	defer f.metaLogInflight.done(event.TsNs)
 	eventNotification := event.EventNotification
+	if f.MetaAggregator != nil {
+		f.MetaAggregator.noteFileDelete(f.MetaAggregator.self, event)
+	}
 
 	if !isNotificationWebhooksConf(oldEntry, newEntry) {
 		if notification.Queue != nil {
@@ -87,6 +101,7 @@ func (f *Filer) notifyUpdateEvent(ctx context.Context, oldEntry, newEntry *Entry
 		sink.Record(event)
 	}
 
+	f.dropDeletedBucket(event)
 	f.onMetadataChangeEvent(event)
 
 	return event

@@ -83,7 +83,7 @@ func entryCreateErrorToFuseStatus(err error) fuse.Status {
 	if errors.Is(err, filer_pb.ErrReadOnly) {
 		return readOnlyStatus
 	}
-	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) || errors.Is(err, filer_pb.ErrBucketNameTaken) {
 		return fuse.Status(syscall.EEXIST)
 	}
 	return fuse.EIO
@@ -101,7 +101,11 @@ func isRetryableFilerError(err error) bool {
 		return false
 	}
 	// CreateEntry reports a failed write condition in its response, not as a status.
-	if errors.Is(err, filer_pb.ErrPreconditionFailed) {
+	if errors.Is(err, filer_pb.ErrPreconditionFailed) || errors.Is(err, filer_pb.ErrBucketNameTaken) {
+		return false
+	}
+	// A write sent again would make the bucket again, without the file's data.
+	if errors.Is(err, filer_pb.ErrBucketDeleted) {
 		return false
 	}
 	// A read-only path is a verdict. It holds until the bucket is back under

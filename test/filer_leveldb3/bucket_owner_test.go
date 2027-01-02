@@ -48,26 +48,32 @@ func (c *cluster) own(bucket string, n *filerNode) {
 			return err == nil
 		}, 30*time.Second, 50*time.Millisecond, "%s has no %s", filer.name, bucket)
 	}
-	var known *master_pb.LookupBucketShardResponse
-	c.askMaster(func(client master_pb.SeaweedClient) (err error) {
-		known, err = client.LookupBucketShard(context.Background(), &master_pb.LookupBucketShardRequest{FilerGroup: c.group, Buckets: []string{bucket}})
-		return err
-	})
-	shard, before := &master_pb.BucketShard{Bucket: bucket, Owner: n.address}, ""
-	if len(known.Shards) > 0 {
-		shard.Version, before = known.Shards[0].Version, known.Shards[0].Owner
-	}
+	var copies []string
 	for _, other := range c.filers {
 		if other != n {
-			shard.Copies = append(shard.Copies, other.address)
+			copies = append(copies, other.address)
 		}
 	}
+	var before string
 	c.askMaster(func(client master_pb.SeaweedClient) error {
-		resp, err := client.UpdateBucketShard(context.Background(), &master_pb.UpdateBucketShardRequest{FilerGroup: c.group, Shard: shard, Filer: before, Force: before != ""})
-		if err == nil && resp.Conflict {
-			err = fmt.Errorf("the shard of %s has changed", bucket)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		for {
+			known, err := client.LookupBucketShard(ctx, &master_pb.LookupBucketShardRequest{FilerGroup: c.group, Buckets: []string{bucket}})
+			if err != nil {
+				return err
+			}
+			shard := &master_pb.BucketShard{Bucket: bucket, Owner: n.address, Copies: copies}
+			before = ""
+			if len(known.Shards) > 0 {
+				shard.Version, before = known.Shards[0].Version, known.Shards[0].Owner
+			}
+			resp, err := client.UpdateBucketShard(ctx, &master_pb.UpdateBucketShardRequest{FilerGroup: c.group, Shard: shard, Filer: before, Force: before != ""})
+			if err != nil || !resp.Conflict {
+				return err
+			}
+			c.t.Logf("the shard of %s has changed, look it up again", bucket)
 		}
-		return err
 	})
 	require.Eventually(c.t, func() bool { return !c.shard(bucket).Starting }, 20*time.Second, 50*time.Millisecond, "%s has not started %s", n.name, bucket)
 	if before != "" {
@@ -477,13 +483,20 @@ func TestMasterAssignsOwners(t *testing.T) {
 	require.Equal(t, buckets-2, sum(owned()))
 }
 
-// Two groups have a bucket of the same name, and owners of their own.
+// Two groups have a bucket of the same name, from before names were unique, and
+// owners of their own.
 func TestBucketOwnersOfFilerGroups(t *testing.T) {
 	c := startFilers(t, "leveldb3", 4, "east", "east", "west", "west")
 	groups := []string{"east", "west"}
 	filers := map[string][]*filerNode{"east": c.filers[:2], "west": c.filers[2:]}
 	for _, group := range groups {
-		require.NoError(t, c.only(filers[group][0]).tryPut("/buckets/one/name", []byte(group)))
+		require.Eventually(t, func() bool {
+			if c.only(filers[group][0]).tryPut("/buckets/one/name", []byte(group)) == nil {
+				return true
+			}
+			c.shell("lock\ns3.bucket.names -release=one -apply\nunlock")
+			return false
+		}, time.Minute, time.Millisecond, "a filer may claim the name in between")
 	}
 	own := func(group string, n *filerNode) string {
 		return c.shell("s3.bucket.filer -bucket=one -filer="+n.address, "-filerGroup="+group)
@@ -815,14 +828,16 @@ func TestOwnerComesBackWithLess(t *testing.T) {
 // is answered once a copy has taken over, though they ask only once.
 func TestRequestsWaitForTheNextOwner(t *testing.T) {
 	c := startFilers(t, "leveldb3", 3)
-	for _, name := range []string{"read", "renamed", "linked", "removed", "deleted"} {
-		require.NoError(t, c.tryPut("/buckets/one/d/"+name, []byte(name)))
-	}
-	require.NoError(t, c.tryPut("/buckets/two/f", []byte("two")))
-	require.NoError(t, c.link("/buckets/one/d/read", "/buckets/one/d/also read"))
-	linked, err := c.lookup("/buckets/one/d/read")
-	require.NoError(t, err)
 	owner := c.filers[0]
+	one := c.only(owner) // the others hear of a change later while a bucket has no owner
+	for _, name := range []string{"read", "renamed", "linked", "removed", "deleted"} {
+		require.NoError(t, one.tryPut("/buckets/one/d/"+name, []byte(name)))
+	}
+	require.NoError(t, one.tryPut("/buckets/two/f", []byte("two")))
+	require.NoError(t, one.link("/buckets/one/d/read", "/buckets/one/d/also read"))
+	linked, err := one.lookup("/buckets/one/d/read")
+	require.NoError(t, err)
+	require.NotEmpty(t, linked.HardLinkId)
 	c.own("one", owner)
 	c.own("two", c.filers[1])
 	c.awaitCopies("one", c.filers[1], c.filers[2])

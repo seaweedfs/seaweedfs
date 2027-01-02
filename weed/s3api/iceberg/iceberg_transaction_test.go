@@ -457,11 +457,79 @@ func TestCommitTransactionRollbackRestoresOlderRegistration(t *testing.T) {
 	}
 }
 
+// endingSession refuses what carries a session token once the session has ended.
+type endingSession struct{ ended bool }
+
+func (e *endingSession) EvaluateIAMPolicy(r *http.Request, _, _ string, _ *s3tables.PolicyContext) (allowed, denied bool) {
+	return false, e.ended && r.Header.Get(s3_constants.SeaweedFSSessionTokenHeader) != ""
+}
+
+// endSessionFiler ends the session when the flip of a table fails.
+type endSessionFiler struct {
+	*failUpdateFiler
+	session *endingSession
+}
+
+func (f *endSessionFiler) WithFilerClient(_ bool, fn func(client filer_pb.SeaweedFilerClient) error) error {
+	return fn(f)
+}
+
+func (f *endSessionFiler) UpdateEntry(ctx context.Context, in *filer_pb.UpdateEntryRequest, opts ...grpc.CallOption) (*filer_pb.UpdateEntryResponse, error) {
+	resp, err := f.failUpdateFiler.UpdateEntry(ctx, in, opts...)
+	f.session.ended = f.session.ended || err != nil
+	return resp, err
+}
+
+// A transaction is rolled back although the session of its caller has ended meanwhile.
+func TestCommitTransactionRollbackAfterSessionEnded(t *testing.T) {
+	session := &endingSession{}
+	fc := &endSessionFiler{&failUpdateFiler{memFiler: newMemFiler()}, session}
+	seedNamespace(fc.memFiler, registerTestBucket, "finance", "alice")
+	s := NewServer(fc, nil)
+	s.tablesManager.SetIAMPolicyEvaluator(session)
+	for _, name := range []string{"events", "other"} {
+		location, _ := seedRegistrableMetadata(t, fc.memFiler, name)
+		w := httptest.NewRecorder()
+		s.handleRegisterTable(w, registerTableRequest(name, location))
+		if w.Code != http.StatusOK {
+			t.Fatalf("register %s: status = %d (body: %s)", name, w.Code, w.Body.String())
+		}
+	}
+
+	fc.failPath = s3tables.GetTablePath(registerTestBucket, "finance", "other")
+	change := func(name string) string {
+		return `{"identifier":{"namespace":["finance"],"name":"` + name + `"},` +
+			`"updates":[{"action":"set-properties","updates":{"committed":"true"}}]}`
+	}
+	body := `{"table-changes":[` + change("events") + `,` + change("other") + `]}`
+	r := httptest.NewRequest(http.MethodPost, "/v1/"+registerTestBucket+"/transactions/commit", strings.NewReader(body))
+	r.Header.Set("X-Amz-Security-Token", "session")
+	r = mux.SetURLVars(r, map[string]string{"prefix": registerTestBucket})
+	ctx := s3_constants.SetIdentityInContext(s3_constants.SetIdentityNameInContext(r.Context(), "alice"), &struct{ Name string }{"alice"})
+	r = r.WithContext(s3tables.WithCallerSession(ctx, r))
+	w := httptest.NewRecorder()
+	s.handleCommitTransaction(w, r)
+	if w.Code == http.StatusNoContent || !session.ended {
+		t.Fatalf("the flip of other did not fail: status = %d, session ended %t", w.Code, session.ended)
+	}
+	if !strings.Contains(w.Body.String(), "table finance.other may have been committed") {
+		t.Errorf("only the failed table is in doubt: %s", w.Body.String())
+	}
+
+	w = httptest.NewRecorder()
+	s.handleLoadTable(w, registeredTableRequest(http.MethodGet, "events", ""))
+	loaded := servedMetadata(t, "load after rolled-back transaction", w)
+	if got, ok := loaded.Properties()["committed"]; ok {
+		t.Errorf("load after rolled-back transaction serves its property committed = %q", got)
+	}
+}
+
 // A transaction on a registration kept by location alone — one whose metadata
 // is too large to ship — flips the pointer by location too, and the record
 // holds no stored copy that would shadow the staged file.
 func TestCommitTransactionOnOversizedRegistration(t *testing.T) {
 	fc := newMemFiler()
+	fc.serveVolumes(t)
 	seedNamespace(fc, registerTestBucket, "finance", "alice")
 	s := NewServer(fc, nil)
 	location, registered := seedOversizedMetadata(t, fc, "events")

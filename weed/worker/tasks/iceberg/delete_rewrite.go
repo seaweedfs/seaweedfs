@@ -91,6 +91,7 @@ func collectDeleteRewriteGroups(
 ) (map[string]*deleteRewriteGroup, []iceberg.ManifestEntry, error) {
 	groups := make(map[string]*deleteRewriteGroup)
 	var allPositionEntries []iceberg.ManifestEntry
+	var reader s3tables.ManifestReader
 
 	for _, mf := range manifests {
 		if mf.ManifestContent() != iceberg.ManifestContentDeletes {
@@ -101,7 +102,7 @@ func collectDeleteRewriteGroups(
 		if err != nil {
 			return nil, nil, fmt.Errorf("read delete manifest %s: %w", mf.FilePath(), err)
 		}
-		entries, err := s3tables.ReadManifest(mf, manifestData, true, specs, schema)
+		entries, err := reader.ReadManifest(mf, manifestData, true, specs, schema)
 		if err != nil {
 			return nil, nil, fmt.Errorf("parse delete manifest %s: %w", mf.FilePath(), err)
 		}
@@ -112,7 +113,7 @@ func collectDeleteRewriteGroups(
 			}
 
 			allPositionEntries = append(allPositionEntries, entry)
-			if isPuffin(entry.DataFile()) {
+			if isPuffin(entry.DataFile()) || outsideTable(bucketName, dataPath, entry.DataFile().FilePath()) {
 				continue
 			}
 
@@ -211,47 +212,6 @@ func manifestEntryFileSeqNum(entry iceberg.ManifestEntry) *int64 {
 	return manifestEntrySeqNum(entry)
 }
 
-func writeManifestWithContent(
-	filename string,
-	version int,
-	spec iceberg.PartitionSpec,
-	schema *iceberg.Schema,
-	snapshotID int64,
-	entries []iceberg.ManifestEntry,
-	content iceberg.ManifestContent,
-) (iceberg.ManifestFile, []byte, error) {
-	var manifestBuf bytes.Buffer
-	w, err := iceberg.NewManifestWriter(version, &manifestBuf, spec, schema, snapshotID,
-		iceberg.WithManifestWriterContent(content))
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, entry := range entries {
-		var addErr error
-		switch entry.Status() {
-		case iceberg.EntryStatusADDED:
-			addErr = w.Add(entry)
-		case iceberg.EntryStatusEXISTING:
-			addErr = w.Existing(entry)
-		case iceberg.EntryStatusDELETED:
-			addErr = w.Delete(entry)
-		default:
-			addErr = fmt.Errorf("unexpected manifest entry status: %v", entry.Status())
-		}
-		if addErr != nil {
-			return nil, nil, addErr
-		}
-	}
-	if err := w.Close(); err != nil {
-		return nil, nil, err
-	}
-	mf, err := w.ToManifestFile(filename, int64(manifestBuf.Len()))
-	if err != nil {
-		return nil, nil, err
-	}
-	return mf, manifestBuf.Bytes(), nil
-}
-
 func writePositionDeleteFile(rows []positionDeleteRow) ([]byte, error) {
 	var buf bytes.Buffer
 	writer := parquet.NewWriter(&buf, parquet.SchemaOf(new(positionDeleteRow)))
@@ -303,7 +263,8 @@ func (h *Handler) rewritePositionDeleteFiles(
 	if err != nil {
 		return "", nil, fmt.Errorf("read manifest list: %w", err)
 	}
-	manifests, err := s3tables.ReadManifestList(manifestListData)
+	var reader s3tables.ManifestReader
+	manifests, err := reader.ReadManifestList(manifestListData)
 	if err != nil {
 		return "", nil, fmt.Errorf("parse manifest list: %w", err)
 	}
@@ -325,7 +286,7 @@ func (h *Handler) rewritePositionDeleteFiles(
 			if readErr != nil {
 				return "", nil, fmt.Errorf("read delete manifest %s: %w", mf.FilePath(), readErr)
 			}
-			entries, parseErr := s3tables.ReadManifest(mf, manifestData, true, specs, schema)
+			entries, parseErr := reader.ReadManifest(mf, manifestData, true, specs, schema)
 			if parseErr != nil {
 				return "", nil, fmt.Errorf("parse delete manifest %s: %w", mf.FilePath(), parseErr)
 			}

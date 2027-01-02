@@ -13,7 +13,9 @@
 //! answer that changes after the check nor a host the request derives from the
 //! endpoint reaches a blocked address.
 
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
 use aws_sdk_s3::config::http::HttpRequest;
 use aws_sdk_s3::config::{HttpClient, RuntimeComponents, SharedHttpClient};
@@ -23,6 +25,11 @@ use aws_smithy_runtime_api::client::http::{
     HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpConnector,
 };
 use aws_smithy_runtime_api::client::result::ConnectorError;
+use tokio::net::TcpStream;
+use tokio::time::Instant;
+
+/// Least time one address gets, as in Go.
+const MIN_DIAL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Instance metadata service (IMDS) addresses. 169.254.169.254 is link-local
 /// and already refused, but is named so the log is unambiguous. AWS's IPv6
@@ -450,17 +457,42 @@ fn allowed_addrs(
 }
 
 /// Resolve `host`, re-apply the replica deny list (private peers allowed) to
-/// every resolved address, and connect to the first one that passes -- the
-/// connect-time twin of [`validate_replica_target`], so a hostname whose DNS
+/// every resolved address, and connect to those that pass until one answers --
+/// the connect-time twin of [`validate_replica_target`], so a hostname whose DNS
 /// answer flips to a blocked address after the up-front check is still refused.
-/// Mirrors Go's `guardedDialerPolicy` with allowPrivate=true.
+/// Mirrors Go's `netguard.DialContext` with the private policy.
 pub async fn guarded_tcp_connect(
     host: &str,
     port: u16,
     endpoint: &str,
-) -> std::io::Result<tokio::net::TcpStream> {
+    timeout: Duration,
+) -> std::io::Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
     let addrs = guarded_lookup(host, endpoint, true).await?;
-    tokio::net::TcpStream::connect((addrs[0], port)).await
+    connect_any(&addrs, deadline, |ip| TcpStream::connect((ip, port))).await
+}
+
+/// Try `addrs` in turn. They share the time until `deadline`, so one that does
+/// not answer leaves time for the others.
+async fn connect_any<T, F: Future<Output = std::io::Result<T>>>(
+    addrs: &[IpAddr],
+    deadline: Instant,
+    connect: impl Fn(IpAddr) -> F,
+) -> std::io::Result<T> {
+    let mut first_err = None;
+    for (i, &ip) in addrs.iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let share = (left / (addrs.len() - i) as u32).max(MIN_DIAL_TIMEOUT);
+        match tokio::time::timeout_at(deadline.min(Instant::now() + share), connect(ip)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => first_err.get_or_insert(e),
+            Err(_) => first_err.get_or_insert(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("connect to {ip}: timed out"),
+            )),
+        };
+    }
+    Err(first_err.unwrap_or_else(|| std::io::Error::other("no addresses")))
 }
 
 /// HTTP client for the S3 SDK that refuses, at connect time, every address
@@ -599,6 +631,26 @@ mod tests {
         };
         assert!(refused(&[ip("10.0.0.1"), ip("127.0.0.1")]).contains("private"));
         assert!(refused(&[]).contains("no addresses"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connects_to_the_address_that_answers() {
+        let connect = |addr: IpAddr| async move {
+            match addr.to_string().as_str() {
+                "10.0.0.1" => Err(std::io::ErrorKind::ConnectionRefused.into()),
+                "10.0.0.2" => std::future::pending().await,
+                _ => Ok(addr),
+            }
+        };
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let addrs = ["10.0.0.1", "10.0.0.2", "10.0.0.3"].map(ip);
+        let got = connect_any(&addrs, deadline(), connect).await.unwrap();
+        assert_eq!(got, addrs[2]);
+
+        let err = connect_any(&addrs[..2], deadline(), connect)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
     }
 
     #[test]

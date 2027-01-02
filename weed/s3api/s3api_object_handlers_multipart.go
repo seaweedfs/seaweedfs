@@ -3,10 +3,8 @@ package s3api
 import (
 	"encoding/base64"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -58,10 +56,24 @@ func (s3a *S3ApiServer) NewMultipartUploadHandler(w http.ResponseWriter, r *http
 		}
 	}
 
+	if strings.HasSuffix(object, "/") {
+		// The data of an upload is past what a marker holds, see PutObjectHandler.
+		versioningState, err := s3a.getVersioningState(bucket)
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			glog.Errorf("NewMultipartUploadHandler: failed to check versioning for bucket %s: %v", bucket, err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+			return
+		}
+		if versioningState != s3_constants.VersioningEnabled {
+			s3err.WriteErrorResponse(w, r, s3err.ErrEntityTooLarge)
+			return
+		}
+	}
+
 	// Check if bucket exists, and create it if it doesn't (auto-create bucket)
 	if err := s3a.checkBucket(r, bucket); err == s3err.ErrNoSuchBucket {
 		// Auto-create bucket if it doesn't exist (requires Admin permission)
-		if !s3a.handleAutoCreateBucket(w, r, bucket, "NewMultipartUploadHandler") {
+		if !s3a.handleAutoCreateBucket(w, r, bucket, object, "NewMultipartUploadHandler") {
 			return
 		}
 	} else if err != s3err.ErrNone {
@@ -189,7 +201,7 @@ func (s3a *S3ApiServer) CompleteMultipartUploadHandler(w http.ResponseWriter, r 
 	}
 
 	parts := &CompleteMultipartUpload{}
-	if err := xmlDecoder(r.Body, parts, r.ContentLength); err != nil {
+	if err := readXMLBody(r, s3_constants.GetRequestBodyLimitFromContext(r, iamRequestBodyLimit), parts); err != nil {
 		s3err.WriteErrorResponse(w, r, requestBodyErrorCode(err, s3err.ErrMalformedXML))
 		return
 	}
@@ -206,6 +218,10 @@ func (s3a *S3ApiServer) CompleteMultipartUploadHandler(w http.ResponseWriter, r 
 	// This implements AWS S3 behavior where conditional headers apply to CompleteMultipartUpload
 	if errCode := s3a.checkConditionalHeaders(r, bucket, object); errCode != s3err.ErrNone {
 		glog.V(3).Infof("CompleteMultipartUploadHandler: Conditional header check failed for %s/%s", bucket, object)
+		// The answer tells what is stored now, so the policy is asked about that first.
+		if code := s3a.recheckTagConditionedPolicyWithLookup(r, bucket, object, "", string(s3_constants.ACTION_WRITE), "CompleteMultipartUploadHandler"); code != s3err.ErrNone {
+			errCode = code
+		}
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
@@ -384,13 +400,22 @@ func (s3a *S3ApiServer) ListObjectPartsHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	response, errCode := s3a.listObjectParts(&s3.ListPartsInput{
+	customerKey, err := ParseSSECHeaders(r)
+	if err != nil {
+		s3err.WriteErrorResponse(w, r, MapSSECErrorToS3Error(err))
+		return
+	}
+	input := &s3.ListPartsInput{
 		Bucket:           aws.String(bucket),
 		Key:              objectKey(aws.String(object)),
 		MaxParts:         aws.Int64(int64(maxParts)),
 		PartNumberMarker: aws.Int64(int64(partNumberMarker)),
 		UploadId:         aws.String(uploadID),
-	})
+	}
+	if customerKey != nil {
+		input.SSECustomerKeyMD5 = aws.String(customerKey.KeyMD5)
+	}
+	response, errCode := s3a.listObjectParts(input)
 
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
@@ -467,7 +492,7 @@ func (s3a *S3ApiServer) PutObjectPartHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if errCode := checkPartCustomerKey(r, uploadEntry); errCode != s3err.ErrNone {
+	if errCode := checkPartEncryption(r, uploadEntry); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
@@ -732,20 +757,6 @@ func getObjectResources(values url.Values) (uploadID string, partNumberMarker, m
 		errCode = encodingErr
 	}
 	return
-}
-
-func xmlDecoder(body io.Reader, v interface{}, size int64) error {
-	var lbody io.Reader
-	if size > 0 {
-		lbody = io.LimitReader(body, size)
-	} else {
-		lbody = body
-	}
-	d := xml.NewDecoder(lbody)
-	d.CharsetReader = func(label string, input io.Reader) (io.Reader, error) {
-		return input, nil
-	}
-	return d.Decode(v)
 }
 
 type CompleteMultipartUpload struct {

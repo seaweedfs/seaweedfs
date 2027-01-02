@@ -27,6 +27,7 @@ jobs:
         with:
           # Full history so the chart commit can rebase onto a moved master.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -44,6 +45,9 @@ jobs:
         run: python .github/scripts/star_history.py
 
       - name: Commit if changed
+        env:
+          # The default token cannot push to master when it requires a pull request.
+          PUSH_TOKEN: ${{ secrets.RELEASE_PAT || secrets.GITHUB_TOKEN }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -52,7 +56,8 @@ jobs:
             exit 0
           fi
           git add note/star_history.svg
-          git commit -m "docs: regenerate star history chart"
+          git commit -m "docs: regenerate star history chart" -m "[skip ci]"
+          PUSH_URL="https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           # Rebase and retry so a concurrent push to master doesn't lose the chart.
           for attempt in 1 2 3 4 5; do
             if [ "$attempt" -gt 1 ]; then
@@ -64,7 +69,7 @@ jobs:
                 continue
               fi
             fi
-            if git push origin HEAD:"$GITHUB_REF_NAME"; then
+            if git push "$PUSH_URL" HEAD:"$GITHUB_REF_NAME"; then
               exit 0
             fi
             echo "push rejected (attempt ${attempt}); will rebase and retry"

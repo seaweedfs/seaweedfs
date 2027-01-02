@@ -30,8 +30,7 @@ func (c *refusingDeploymentClient) DeleteDeployment(ctx context.Context, d Deplo
 }
 
 // A Deployment that Kubernetes refuses to create or to delete is reported, and
-// the ones after it are still created and deleted. pvc-a has r3 in the place of
-// r2, and r3 is refused: r2 stays, or the volume would have neither.
+// the ones after it are still created and deleted.
 func TestK8sReconciler_ARefusedDeploymentStopsNoOther(t *testing.T) {
 	deployment := func(volume, replica string) DeploymentIdentity {
 		return DeploymentIdentity{
@@ -57,7 +56,8 @@ func TestK8sReconciler_ARefusedDeploymentStopsNoOther(t *testing.T) {
 	result, err := ReconcileBlockVolumeDeployments(context.Background(), ReconcileDeploymentsInput{
 		Namespace: "default",
 		Desired:   append(manifests("pvc-a", "r1", "r3"), manifests("pvc-b", "r1")...),
-		Existing:  []DeploymentIdentity{deployment("gone-1", "r1"), deployment("gone-2", "r1"), deployment("pvc-a", "r1"), deployment("pvc-a", "r2")},
+		Existing:  []DeploymentIdentity{deployment("gone-1", "r1"), deployment("gone-2", "r1"), deployment("pvc-a", "r1")},
+		Delete:    []DeploymentIdentity{deployment("gone-1", "r1"), deployment("gone-2", "r1")},
 		Client:    client,
 	})
 	if want := []string{"sw-blockvolume-pvc-b-r1"}; !reflect.DeepEqual(client.applied, want) {

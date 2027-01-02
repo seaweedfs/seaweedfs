@@ -336,6 +336,19 @@ type guestOutcome struct {
 	answered *nvmeStatusError
 	other    error
 	at       time.Duration // from the loop's start to the command that ended it
+	ended    time.Time     // when that command ended
+}
+
+// closedByExit: the guest's connection closed when d's process closed them all to
+// exit, not before it for a reason of its own. The process says so right after it
+// begins, in UTC, so the guest can see the end a moment before that line's time.
+func (o guestOutcome) closedByExit(d *daemon) bool {
+	line := d.line("nvme: the target closes")
+	if !connectionClosed(o.other) || len(line) < 26 {
+		return false
+	}
+	closes, err := time.ParseInLocation("2006/01/02 15:04:05.000000", line[:26], time.UTC)
+	return err == nil && o.ended.After(closes.Add(-time.Second))
 }
 
 // guestUntilRefused writes 4 KiB blocks from lba and flushes every 8 until a
@@ -344,7 +357,8 @@ func guestUntilRefused(c *nvmeInitiator, lba uint64, d time.Duration, tag string
 	var o guestOutcome
 	start := time.Now()
 	end := func(err error) guestOutcome {
-		o.at = time.Since(start)
+		o.ended = time.Now()
+		o.at = o.ended.Sub(start)
 		if !errors.As(err, &o.answered) {
 			o.other = err
 		}
@@ -685,7 +699,8 @@ func TestBlock12Named8c_UploadingSessionEndsAtTheRestart(t *testing.T) {
 	}
 	c = e.dial(t, u, 90*time.Second)
 	restarted := e.record(t)
-	if restarted.Activity.Session != "" || restarted.Gen <= open.Gen || restarted.ClaimID != open.ClaimID {
+	// The next cut can already have begun its own session.
+	if restarted.Activity.Session == open.Activity.Session || restarted.Gen <= open.Gen || restarted.ClaimID != open.ClaimID {
 		t.Fatalf("after the restart write the record is g%d activity %+v copy %s; want the old session ended, past g%d, this copy", restarted.Gen, restarted.Activity, restarted.ClaimID, open.Gen)
 	}
 	checkAcked(t, c, acked, "after the restart")
@@ -716,11 +731,11 @@ func TestBlock12Named8c_UploadingSessionEndsAtTheRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, seg := range root.Segments {
-		if seg.SessionGen > before.Gen && seg.SessionGen <= restarted.Gen {
-			t.Errorf("the next commit names segment %s of the lost session (g%d..g%d)", seg, before.Gen+1, restarted.Gen)
+		if seg.SessionGen == open.Gen {
+			t.Errorf("the next commit names segment %s of the lost session (g%d)", seg, open.Gen)
 		}
 	}
-	t.Logf("OBSERVED old session at g%d ended by the restart write g%d; the next commit's root %s names %d segments, none of the lost session", open.Gen, restarted.Gen, next.Current, len(root.Segments))
+	t.Logf("OBSERVED old session at g%d ended, the record then at g%d; the next commit's root %s names %d segments, none of the lost session", open.Gen, restarted.Gen, next.Current, len(root.Segments))
 	c = e.dial(t, u, 30*time.Second)
 	checkAcked(t, c, more, "after the next commit")
 	// THE WHOLE VOLUME: every acknowledged block reads its bytes; every block

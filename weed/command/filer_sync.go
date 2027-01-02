@@ -228,12 +228,14 @@ func runFilerSynchronize(cmd *Command, args []string) bool {
 	aFilerSignature, aFilerDigest, aFilerErr := replication.ReadFilerSignature(grpcDialOptionA, filerA, tokenSourceA)
 	if aFilerErr != nil {
 		glog.Errorf("get filer 'a' signature %d error from %s to %s: %v", aFilerSignature, *syncOptions.filerA, *syncOptions.filerB, aFilerErr)
+		SetCommandExitStatus(1)
 		return true
 	}
 	// read b filer signature
 	bFilerSignature, bFilerDigest, bFilerErr := replication.ReadFilerSignature(grpcDialOptionB, filerB, tokenSourceB)
 	if bFilerErr != nil {
 		glog.Errorf("get filer 'b' signature %d error from %s to %s: %v", bFilerSignature, *syncOptions.filerA, *syncOptions.filerB, bFilerErr)
+		SetCommandExitStatus(1)
 		return true
 	}
 	if err := replication.CheckDigestsMatch(*syncOptions.filerA, aFilerDigest, *syncOptions.filerB, bFilerDigest); err != nil {
@@ -811,6 +813,9 @@ func genProcessFunction(sourcePath string, targetPath string, excludePaths []str
 		}
 
 		if isMultipartUploadDir(resp.Directory + "/") {
+			return nil
+		}
+		if !filer_pb.HasCleanPaths(resp) {
 			return nil
 		}
 

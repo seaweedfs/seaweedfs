@@ -2,6 +2,7 @@ package dailyrun
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -224,26 +225,28 @@ func walkBucketTree(ctx context.Context, client filer_pb.SeaweedFilerClient, dir
 			// The object comes after what is under it, so that a directory they
 			// leave empty goes with it.
 			return cb(&bootstrap.Entry{
-				Path:     path,
-				ModTime:  time.Unix(e.Attributes.Mtime, int64(e.Attributes.MtimeNs)),
-				Size:     int64(e.Attributes.FileSize),
-				IsLatest: true,
-				Tags:     extractTags(e.Extended),
-				Identity: router.BuildIdentityFromEntry(e),
-				Resume:   entryPos,
+				Path:       path,
+				ModTime:    time.Unix(e.Attributes.Mtime, int64(e.Attributes.MtimeNs)),
+				CreateTime: time.Unix(e.Attributes.Crtime, int64(e.Attributes.CrtimeNs)),
+				Size:       int64(e.Attributes.FileSize),
+				IsLatest:   true,
+				Tags:       extractTags(e.Extended),
+				Identity:   router.BuildIdentityFromEntry(e),
+				Resume:     entryPos,
 			})
 		}
 		if skipBare[key] {
 			return nil
 		}
 		entry := &bootstrap.Entry{
-			Path:     key,
-			ModTime:  time.Unix(e.Attributes.Mtime, int64(e.Attributes.MtimeNs)),
-			Size:     int64(e.Attributes.FileSize),
-			IsLatest: true, // Non-versioned default.
-			Tags:     extractTags(e.Extended),
-			Identity: router.BuildIdentityFromEntry(e),
-			Resume:   entryPos,
+			Path:       key,
+			ModTime:    time.Unix(e.Attributes.Mtime, int64(e.Attributes.MtimeNs)),
+			CreateTime: time.Unix(e.Attributes.Crtime, int64(e.Attributes.CrtimeNs)),
+			Size:       int64(e.Attributes.FileSize),
+			IsLatest:   true, // Non-versioned default.
+			Tags:       extractTags(e.Extended),
+			Identity:   router.BuildIdentityFromEntry(e),
+			Resume:     entryPos,
 		}
 		return cb(entry)
 	})
@@ -303,7 +306,11 @@ func expandVersionsDir(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 	if len(items) == 0 {
 		return nil
 	}
-	if nullEntry, nullKey, explicit, ok := lookupNullVersion(ctx, client, bucketRoot, logical); ok {
+	nullEntry, nullKey, explicit, err := lookupNullVersion(ctx, client, bucketRoot, logical)
+	if err != nil {
+		return err
+	}
+	if nullEntry != nil {
 		items = append(items, versionItem{
 			entry:          nullEntry,
 			versionID:      "null",
@@ -328,6 +335,9 @@ func expandVersionsDir(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 	// As for a GET, the ids tell which is the newest, and for a null one its time. A
 	// null delete marker next to the null object is one the object's write replaced.
 	latestID := string(versionsEntry.Extended[s3_constants.ExtLatestVersionIdKey])
+	if name := string(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]); name != "" && !s3_constants.IsValidPathSegment(name) {
+		latestID = name // the id beside it is void, and no version has this one
+	}
 	latestPos, newest, nullMarker, null := -1, -1, -1, -1
 	for i, it := range items {
 		if latestID == "" && it.versionID == "null" && it.isExplicitNull ||
@@ -400,28 +410,31 @@ func expandVersionsDir(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 // ExtVersionIdKey == "null" — the marker the suspended-versioning
 // write path applies; only an explicit-null bare can outrank a missing
 // `.versions/` pointer per the latest-resolution rules above.
-func lookupNullVersion(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketRoot, logical string) (*filer_pb.Entry, string, bool, bool) {
+func lookupNullVersion(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketRoot, logical string) (*filer_pb.Entry, string, bool, error) {
 	parent, name := util.NewFullPath(bucketRoot, logical).DirAndName()
 	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
 		Directory: parent,
 		Name:      name,
 	})
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return nil, "", false, fmt.Errorf("look up null version of %s/%s: %w", bucketRoot, logical, err)
+	}
 	if err != nil || resp == nil || resp.Entry == nil {
-		return nil, "", false, false
+		return nil, "", false, nil
 	}
 	e := resp.Entry
 	if e.IsDirectory && !e.IsDirectoryKeyObject() {
-		return nil, "", false, false
+		return nil, "", false, nil
 	}
 	if router.IsFolderObject(strings.TrimSuffix(logical, "/"), e) != strings.HasSuffix(logical, "/") {
 		// The keys "dir" and "dir/" share the entry, which holds the other one.
-		return nil, "", false, false
+		return nil, "", false, nil
 	}
 	explicit := false
 	if id, hasID := e.Extended[s3_constants.ExtVersionIdKey]; hasID && string(id) == "null" {
 		explicit = true
 	}
-	return e, strings.TrimPrefix(parent+"/"+name, bucketRoot+"/"), explicit, true
+	return e, strings.TrimPrefix(parent+"/"+name, bucketRoot+"/"), explicit, nil
 }
 
 // listAll issues paginated SeaweedList calls until exhausted. Ported

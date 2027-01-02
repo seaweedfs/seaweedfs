@@ -41,9 +41,9 @@ type ReadOption struct {
 	// PagedReadLimit. Setting MustMetaOnly or HasRange as well skips it at
 	// any size: MustMetaOnly when the request ends at the metadata, HasRange
 	// when a range of the payload is read next and reports the outcome.
-	// A compressed needle or a chunk manifest is always read in full, because
-	// the caller needs its data. After the read, IsMetaOnly reports whether
-	// the payload was skipped.
+	// A chunk manifest is always read in full, because the caller needs its
+	// data, and so is a compressed needle unless MustMetaOnly is set. After
+	// the read, IsMetaOnly reports whether the payload was skipped.
 	AttemptMetaOnly bool
 	MustMetaOnly    bool
 	HasRange        bool
@@ -310,6 +310,16 @@ func (s *Store) AddVolume(volumeId needle.VolumeId, collection string, needleMap
 	return e
 }
 
+// DiscardVolume takes back an AddVolume that nobody waits for any more. Files
+// that were there before it stay, unmounted.
+func (s *Store) DiscardVolume(vid needle.VolumeId) error {
+	v := s.findVolume(vid)
+	if v != nil && !v.datCreated {
+		return s.UnmountVolume(vid, v)
+	}
+	return s.DeleteVolume(vid, true, false, true)
+}
+
 func (s *Store) DeleteCollection(collection string) (e error) {
 	var errs []error
 	for _, location := range s.Locations {
@@ -492,6 +502,15 @@ func (s *Store) addVolume(vid needle.VolumeId, collection string, needleMapKind 
 	if location != nil {
 		glog.V(0).Infof("In dir %s (disk ID %d) adds volume:%v collection:%s replicaPlacement:%v ttl:%v",
 			location.Directory, diskId, vid, collection, replicaPlacement, ttl)
+		dataBase := VolumeFileName(location.Directory, collection, int(vid))
+		indexBase := VolumeFileName(location.IdxDirectory, collection, int(vid))
+		hadFiles := false
+		for _, base := range []string{dataBase, indexBase} {
+			for _, ext := range []string{".dat", ".idx", ".vif"} {
+				_, statErr := os.Lstat(base + ext) // a link whose disk is away counts as well
+				hadFiles = hadFiles || !os.IsNotExist(statErr)
+			}
+		}
 		if volume, err := NewVolume(location.Directory, location.IdxDirectory, collection, vid, needleMapKind, replicaPlacement, ttl, preallocate, ver, memoryMapMaxSizeMb, ldbTimeout); err == nil {
 			volume.diskId = diskId // Set the disk ID
 			location.SetVolume(vid, volume)
@@ -511,6 +530,10 @@ func (s *Store) addVolume(vid needle.VolumeId, collection string, needleMapKind 
 			return nil
 		} else {
 			location.checkReadOnly(true)
+			if !hadFiles {
+				// the master goes on with another id, so nobody would use them again
+				return errors.Join(err, removeVolumeFiles(dataBase, false), removeVolumeFiles(indexBase, false))
+			}
 			return err
 		}
 	}
@@ -1097,6 +1120,12 @@ func (s *Store) WriteNeedle(v *Volume, n *needle.Needle, checkCookie bool, fsync
 }
 
 func (s *Store) DeleteVolumeNeedle(i needle.VolumeId, n *needle.Needle, fsync bool) (Size, error) {
+	return s.DeleteVolumeNeedleAppendedBy(i, n, 0, fsync)
+}
+
+// DeleteVolumeNeedleAppendedBy keeps a needle appended after appendedByNs,
+// unless that is zero.
+func (s *Store) DeleteVolumeNeedleAppendedBy(i needle.VolumeId, n *needle.Needle, appendedByNs uint64, fsync bool) (Size, error) {
 	if v := s.findVolume(i); v != nil {
 		v.noWriteLock.RLock()
 		noWriteOrDelete := v.noWriteOrDelete
@@ -1104,7 +1133,16 @@ func (s *Store) DeleteVolumeNeedle(i needle.VolumeId, n *needle.Needle, fsync bo
 		if noWriteOrDelete {
 			return 0, fmt.Errorf("volume %d is read only", i)
 		}
-		return v.deleteNeedle2(n, fsync)
+		var size Size
+		var err error
+		if appendedByNs > 0 {
+			size, err = v.syncDeleteAppendedBy(n, appendedByNs, fsync)
+		} else {
+			size, err = v.deleteNeedle2(n, fsync)
+		}
+		if err == nil || !v.closed.Load() {
+			return size, err
+		}
 	}
 	return 0, fmt.Errorf("volume %d not found on %s:%d", i, s.Ip, s.Port)
 }

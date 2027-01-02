@@ -90,12 +90,14 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 					Op:      req.Op,
 					Lock:    req.Lock,
 					Locks:   req.Locks,
+					Leased:  req.Leased,
+					Round:   req.Round,
 				}
 				glog.V(4).InfofCtx(ctx, "PosixLock %s op=%v: forwarding to owner %s", req.Key, req.Op, owner)
 				var resp *filer_pb.PosixLockResponse
 				err := pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 					var e error
-					resp, e = client.PosixLock(withCallerAuthContext(ctx), forwarded)
+					resp, e = client.PosixLock(fs.withCallerAuthContext(ctx), forwarded)
 					return e
 				})
 				if unknownToOwner(err) {
@@ -115,9 +117,16 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 			return &filer_pb.PosixLockResponse{}, err
 		}
 	}
+	if principal == "" && req.Leased {
+		lease = posixlock.Lease{TTL: posixLockSessionTTL, Round: req.Round}
+	}
 	lk := posixRangeFromPb(req.Lock)
 	lk.Principal = principal
 	session := lk.Session()
+
+	if req.Leased && callerGaveUp(ctx) {
+		return &filer_pb.PosixLockResponse{}, status.Errorf(codes.DeadlineExceeded, "posix lock %s: %v came too late", req.Key, req.Op)
+	}
 
 	resp := &filer_pb.PosixLockResponse{}
 	switch req.Op {
@@ -186,6 +195,14 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 		return &filer_pb.PosixLockResponse{}, fmt.Errorf("unknown posix lock op %v", req.Op)
 	}
 	return resp, nil
+}
+
+// callerGaveUp reports whether the caller of ctx does not wait for the answer any
+// more. A mount with leases tries an unlock again then, and may have got a new lock
+// in the meantime, which the late call would take away.
+func callerGaveUp(ctx context.Context) bool {
+	deadline, limited := ctx.Deadline()
+	return ctx.Err() != nil || limited && !time.Now().Before(deadline)
 }
 
 // posixLockAuthority derives who a PosixLock request acts for. A request the

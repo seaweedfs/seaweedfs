@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -43,6 +44,34 @@ func TestAllocateVolumeRefusesAVolumeBeingCopied(t *testing.T) {
 
 	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 17})
 	assert.Equal(t, codes.Unavailable, status.Code(err), err)
+}
+
+func TestAllocateVolumeTheCallerGaveUpIsRemoved(t *testing.T) {
+	vs := &VolumeServer{store: newTraversalTestStore(t.TempDir())}
+	t.Cleanup(vs.store.Close)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := vs.AllocateVolume(ctx, &volume_server_pb.AllocateVolumeRequest{VolumeId: 17, Version: uint32(needle.GetCurrentVersion())})
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.False(t, vs.store.HasVolume(17), "nobody asks for the volume any more")
+}
+
+func TestAllocateVolumeTheCallerGaveUpKeepsFilesFoundOnDisk(t *testing.T) {
+	dir := t.TempDir()
+	vs := &VolumeServer{store: newTraversalTestStore(dir)}
+	t.Cleanup(vs.store.Close)
+	req := &volume_server_pb.AllocateVolumeRequest{VolumeId: 17, Version: uint32(needle.GetCurrentVersion())}
+	_, err := vs.AllocateVolume(context.Background(), req)
+	require.NoError(t, err)
+	require.NoError(t, vs.store.UnmountVolume(17))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err = vs.AllocateVolume(ctx, req)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.False(t, vs.store.HasVolume(17), "nobody asks for the volume any more")
+	assert.FileExists(t, filepath.Join(dir, "17.dat"))
 }
 
 func TestVolumeUnmountRefusesAVolumeBeingCopied(t *testing.T) {

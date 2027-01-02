@@ -25,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage/yandex"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -32,12 +33,13 @@ import (
 // that misses without asking the remote, as -remoteLazyFetch=false does.
 type mountFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	mu      sync.Mutex
-	entries map[util.FullPath]*filer_pb.Entry
-	remote  *objectRemote
-	fetches []string // the misses -remoteLazyFetch would have asked the remote for
-	lists   []string
-	refused []string // the names of files whose create, update and delete fail
+	mu        sync.Mutex
+	entries   map[util.FullPath]*filer_pb.Entry
+	remote    *objectRemote
+	fetches   []string // the misses -remoteLazyFetch would have asked the remote for
+	lists     []string
+	refused   []string // the names of files whose create, update and delete fail
+	writeOnce bool     // why they fail
 }
 
 func (f *mountFiler) children(dir string) (children []*filer_pb.Entry) {
@@ -120,6 +122,9 @@ func (f *mountFiler) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTr
 		}
 	}
 	if slices.Contains(f.refused, deletion.Name) {
+		if f.writeOnce {
+			return &filer_pb.ObjectTransactionResponse{Error: "mutation 0: read only", ErrorCode: filer_pb.FilerError_READ_ONLY}, nil
+		}
 		return &filer_pb.ObjectTransactionResponse{Error: "mutation 0: read-only store"}, nil
 	}
 	if !deletion.IsRecursive && len(f.children(string(path))) > 0 {
@@ -245,6 +250,10 @@ func newMountFiler(t *testing.T, local map[string]*filer_pb.Entry, remote map[st
 
 func (f *mountFiler) Ping(context.Context, *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
 	return &filer_pb.PingResponse{StartTimeNs: time.Now().UnixNano()}, nil
+}
+
+func (f *mountFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets"}, nil
 }
 
 // write puts the entry at path, or nothing if it is nil.
@@ -560,6 +569,50 @@ var mountSyncs = map[string]func(env *CommandEnv, out io.Writer, loc *remote_pb.
 	},
 }
 
+// The write-back uploads every version of a key to the key, so what the remote
+// has there is not the entry at the key, which is the null version.
+func TestSyncLeavesAnObjectThatIsAVersion(t *testing.T) {
+	const versionId = "6761c63812bd9b64704acf08a3ba5800"
+	for command, run := range map[string]func(env *CommandEnv, out io.Writer, loc *remote_pb.RemoteStorageLocation, conf *remote_pb.RemoteConf) error{
+		"remote.cache": func(env *CommandEnv, out io.Writer, loc *remote_pb.RemoteStorageLocation, conf *remote_pb.RemoteConf) error {
+			return (&commandRemoteCache{}).doComprehensiveSync(env, out, "/buckets/b", loc, "/buckets/b", conf, true, false, 1, 0, 0, false, newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError)))
+		},
+		"remote.meta.sync": func(env *CommandEnv, out io.Writer, loc *remote_pb.RemoteStorageLocation, conf *remote_pb.RemoteConf) error {
+			return pullMetadata(env, out, "/buckets/b", loc, "/buckets/b", conf, false, false)
+		},
+	} {
+		t.Run(command, func(t *testing.T) {
+			local := map[string]*filer_pb.Entry{"/buckets/b": {IsDirectory: true}, "/buckets/b/mounted": mountedFile("v1", "cached v1")}
+			for _, key := range []string{"/buckets/b/k", "/buckets/b/mounted"} {
+				local[key+".versions"] = &filer_pb.Entry{IsDirectory: true}
+				local[key+".versions/v_"+versionId] = &filer_pb.Entry{Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(versionId)}}
+			}
+			fake, conf, loc := newMountFiler(t, local, map[string]string{"/k": "v2", "/mounted": "v2", "/other": "v2"})
+			var out strings.Builder
+			require.NoError(t, run(newFsDuTestCommandEnv(t, fake), &out, loc, conf), out.String())
+			require.Equal(t, "none", fake.see("/buckets/b/k"), out.String())
+			require.Equal(t, "v1 [cached v1]", fake.see("/buckets/b/mounted"), out.String())
+			require.Contains(t, fake.see("/buckets/b/other"), "v2", out.String())
+		})
+	}
+}
+
+func TestRemoteCacheDryRunSkipsAnObjectThatIsAVersion(t *testing.T) {
+	const versionId = "6761c63812bd9b64704acf08a3ba5800"
+	fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{
+		"/buckets/b":                           {IsDirectory: true},
+		"/buckets/b/k.versions":                {IsDirectory: true},
+		"/buckets/b/k.versions/v_" + versionId: {Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(versionId)}},
+	}, map[string]string{"/k": "v2", "/other": "v2"})
+	var out strings.Builder
+	require.NoError(t, (&commandRemoteCache{}).doComprehensiveSync(newFsDuTestCommandEnv(t, fake), &out, "/buckets/b", loc, "/buckets/b", conf, true, false, 1, 0, 0, true, newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError))))
+	require.Contains(t, out.String(), "SKIP (has versions): /buckets/b/k\n")
+	require.NotContains(t, out.String(), "UPDATE: /buckets/b/k\n")
+	require.NotContains(t, out.String(), "CACHE: /buckets/b/k\n")
+	require.Contains(t, out.String(), "UPDATE: /buckets/b/other\n")
+	require.Contains(t, out.String(), "CACHE: /buckets/b/other\n")
+}
+
 // What is written to the mount and uploaded, or deleted in both places, while a
 // command lists the remote is newer than that listing.
 func TestSyncKeepsWhatIsUploadedMeanwhile(t *testing.T) {
@@ -655,6 +708,20 @@ func TestSyncReportsAFileThatIsNotDeleted(t *testing.T) {
 	}
 }
 
+func TestSyncGoesOnAfterAWriteOnceFile(t *testing.T) {
+	for command, run := range mountSyncs {
+		t.Run(command, func(t *testing.T) {
+			fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{"/mnt/f": mountedFile("v1", "cached v1"), "/mnt/g": mountedFile("v1")}, map[string]string{})
+			fake.refused, fake.writeOnce = []string{"f"}, true
+			var out strings.Builder
+			require.NoError(t, run(newFsDuTestCommandEnv(t, fake), &out, loc, conf, true), out.String())
+			require.Contains(t, out.String(), "write-once")
+			require.Equal(t, "v1 [cached v1]", fake.see("/mnt/f"), out.String())
+			require.Equal(t, "none", fake.see("/mnt/g"), out.String())
+		})
+	}
+}
+
 // A local write that is not uploaded yet is nowhere else: neither a newer object
 // on the remote nor a missing one replaces it.
 func TestSyncKeepsWhatIsNotUploadedYet(t *testing.T) {
@@ -682,5 +749,38 @@ func TestSyncKeepsWhatIsNotUploadedYet(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// The remote holds an encrypted file as ciphertext, and only its chunks here
+// say how to decrypt it.
+func TestRemoteCommandsKeepTheCopyOfAnEncryptedFile(t *testing.T) {
+	cached := func(sse filer_pb.SSEType) *filer_pb.Entry {
+		entry := mountedFile("e1", "cached")
+		entry.Chunks[0].SseType = sse
+		entry.RemoteEntry.LastLocalSyncTsNs = 101e9
+		return entry
+	}
+	for name, run := range map[string]func(*CommandEnv, *mountFiler, *remote_pb.RemoteConf, *remote_pb.RemoteStorageLocation, io.Writer) error{
+		"remote.uncache": func(env *CommandEnv, _ *mountFiler, _ *remote_pb.RemoteConf, _ *remote_pb.RemoteStorageLocation, out io.Writer) error {
+			return new(commandRemoteUncache).uncacheContentData(env, out, "/mnt", newFileFilter(flag.NewFlagSet("remote.uncache", flag.ContinueOnError)))
+		},
+		"remote.cache": func(env *CommandEnv, _ *mountFiler, conf *remote_pb.RemoteConf, loc *remote_pb.RemoteStorageLocation, out io.Writer) error {
+			return new(commandRemoteCache).doComprehensiveSync(env, out, "/mnt", loc, "/mnt", conf, false, false, 1, 0, 0, false, newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError)))
+		},
+		"remote.meta.sync": func(env *CommandEnv, fake *mountFiler, _ *remote_pb.RemoteConf, loc *remote_pb.RemoteStorageLocation, out io.Writer) error {
+			return env.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+				return pullMetadataDirectory(context.Background(), client, out, fake.remote, "/mnt", loc, false, false)
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			local := map[string]*filer_pb.Entry{"/mnt/plain": cached(filer_pb.SSEType_NONE), "/mnt/encrypted": cached(filer_pb.SSEType_SSE_C)}
+			fake, conf, loc := newMountFiler(t, local, map[string]string{"/plain": "e2", "/encrypted": "e2"})
+			var out strings.Builder
+			require.NoError(t, run(newFsDuTestCommandEnv(t, fake), fake, conf, loc, &out))
+			require.Empty(t, fake.entries["/mnt/plain"].Chunks, out.String())
+			require.Equal(t, "e1 [cached]", fake.see("/mnt/encrypted"), out.String())
+		})
 	}
 }

@@ -1,6 +1,8 @@
 package integration
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -9,20 +11,26 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/oidc"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
 // maxPoliciesForEvaluation defines an upper bound on the number of policies that
@@ -38,12 +46,15 @@ type IAMManager struct {
 	userStore         UserStore
 	oidcProviderStore OIDCProviderStore
 	// staticOIDCProviders are the OIDC providers of this server's IAM config
-	// file, by ARN. With an in-memory store they are also written to the
-	// store; a persistent store never holds them (see installOIDCProviderStore).
+	// file, by ARN. No store holds them (see installOIDCProviderStore).
 	staticOIDCProviders map[string]*OIDCProviderRecord
 	// staticRoles are the roles of this server's IAM config file, by name, once
 	// LoadStaticRoles has run (see installRoleStore).
 	staticRoles map[string]*RoleDefinition
+	// staticPolicies are the policies of this server's IAM config file, by name
+	staticPolicies map[string]*iam_pb.Policy
+	// unstoredPolicies are the same while the policy store does not have them.
+	unstoredPolicies atomic.Pointer[map[string]*policy.PolicyDocument]
 	// oidcRetryMu guards the background refresh retry and which store is
 	// current: cancelOIDCLoad stops the retry, oidcRetryGen names the one
 	// running (0 when none) so at most one runs, and oidcRetryAgain records a
@@ -62,14 +73,14 @@ type IAMManager struct {
 	oidcAuditSink        OIDCProviderAuditSink
 	revocationStore      SessionRevocationStore
 	filerAddressProvider func() string // Function to get current filer address
+	filerDialOption                    // set before Initialize, which passes it to the stores
 	initialized          bool
-	runtimePolicyMu      sync.Mutex
-	runtimePolicyNames   map[string]struct{}
 }
 
 // SetOIDCProviderAuditSink configures the lifecycle event sink. When nil
 // (default), GlogAuditSink is used so events still surface in logs.
 func (m *IAMManager) SetOIDCProviderAuditSink(sink OIDCProviderAuditSink) {
+	passGrpcDialOption(sink, m.grpcDialOption)
 	m.oidcAuditSink = sink
 }
 
@@ -97,6 +108,7 @@ func (m *IAMManager) emitOIDCAudit(ctx context.Context, eventType OIDCProviderAu
 // session is considered live until natural expiry). Operators who want
 // revocation must wire a store explicitly.
 func (m *IAMManager) SetSessionRevocationStore(store SessionRevocationStore) {
+	passGrpcDialOption(store, m.grpcDialOption)
 	m.revocationStore = store
 }
 
@@ -137,11 +149,7 @@ func (m *IAMManager) PurgeRevokedSessions(ctx context.Context) (int, error) {
 // SetOIDCProviderStore configures the IAM-managed OIDC provider store. When
 // nil, OIDC provider IAM actions return ServiceNotReady.
 func (m *IAMManager) SetOIDCProviderStore(store OIDCProviderStore) {
-	var stsConfig *sts.STSConfig
-	if m.stsService != nil {
-		stsConfig = m.stsService.Config
-	}
-	m.installOIDCProviderStore(store, stsConfig)
+	m.installOIDCProviderStore(store)
 }
 
 // GetOIDCProviderStore returns the configured store (may be nil).
@@ -187,7 +195,7 @@ func (m *IAMManager) ListOIDCProviders(ctx context.Context) ([]*OIDCProviderReco
 	if err != nil {
 		return nil, err
 	}
-	// A persistent store does not hold the config file's providers.
+	// The store does not hold the config file's providers.
 	seen := make(map[string]bool, len(records))
 	for _, rec := range records {
 		seen[rec.ARN] = true
@@ -197,6 +205,7 @@ func (m *IAMManager) ListOIDCProviders(ctx context.Context) ([]*OIDCProviderReco
 			records = append(records, copyOIDCProviderRecord(static))
 		}
 	}
+	slices.SortFunc(records, func(a, b *OIDCProviderRecord) int { return strings.Compare(a.ARN, b.ARN) })
 	return records, nil
 }
 
@@ -210,6 +219,34 @@ func (m *IAMManager) mutableOIDCProvider(ctx context.Context, arn string) (*OIDC
 		}
 	}
 	return rec, err
+}
+
+// errOIDCProviderUnchanged ends a changeOIDCProvider that has nothing to write.
+var errOIDCProviderUnchanged = errors.New("OIDC provider is unchanged")
+
+// changeOIDCProvider applies change to the stored provider as it is at the
+// write, so that changes made through two servers at a time are both kept.
+// change may run more than once. It returns the provider as written.
+func (m *IAMManager) changeOIDCProvider(ctx context.Context, arn string, change func(rec *OIDCProviderRecord) error) (*OIDCProviderRecord, error) {
+	var written *OIDCProviderRecord
+	err := m.oidcProviderStore.UpdateProvider(ctx, m.getFilerAddress(), arn, func(current *OIDCProviderRecord) (*OIDCProviderRecord, error) {
+		if current == nil {
+			if _, ok := m.staticOIDCProviders[arn]; ok {
+				return nil, fmt.Errorf("%w: %s", ErrOIDCProviderStatic, arn)
+			}
+			return nil, fmt.Errorf("%w: %s", ErrOIDCProviderNotFound, arn)
+		}
+		if err := change(current); err != nil {
+			return nil, err
+		}
+		current.UpdatedAt = time.Now().UTC()
+		written = current
+		return current, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return written, nil
 }
 
 // CreateOIDCProvider persists a new IAM-managed OIDC provider record. Refuses
@@ -227,17 +264,15 @@ func (m *IAMManager) CreateOIDCProvider(ctx context.Context, rec *OIDCProviderRe
 	if _, static := m.staticOIDCProviders[rec.ARN]; static {
 		return fmt.Errorf("%w: %s", ErrOIDCProviderAlreadyExists, rec.ARN)
 	}
-	existing, err := m.oidcProviderStore.GetProviderByARN(ctx, m.getFilerAddress(), rec.ARN)
-	if err == nil && existing != nil {
-		return fmt.Errorf("%w: %s", ErrOIDCProviderAlreadyExists, rec.ARN)
-	}
-	if err != nil && !errors.Is(err, ErrOIDCProviderNotFound) {
-		return fmt.Errorf("lookup existing OIDC provider %q: %w", rec.ARN, err)
-	}
 	now := time.Now().UTC()
 	rec.CreatedAt = now
 	rec.UpdatedAt = now
-	if err := m.oidcProviderStore.StoreProvider(ctx, m.getFilerAddress(), rec); err != nil {
+	if err := m.oidcProviderStore.UpdateProvider(ctx, m.getFilerAddress(), rec.ARN, func(current *OIDCProviderRecord) (*OIDCProviderRecord, error) {
+		if current != nil {
+			return nil, fmt.Errorf("%w: %s", ErrOIDCProviderAlreadyExists, rec.ARN)
+		}
+		return rec, nil
+	}); err != nil {
 		return err
 	}
 	m.refreshOIDCProvidersBestEffort(ctx, "CreateOIDCProvider", rec.ARN)
@@ -270,21 +305,20 @@ func (m *IAMManager) AddClientIDToOIDCProvider(ctx context.Context, arn, clientI
 	if clientID == "" {
 		return fmt.Errorf("ClientID cannot be empty")
 	}
-	rec, err := m.mutableOIDCProvider(ctx, arn)
-	if err != nil {
-		return err
-	}
-	for _, existing := range rec.ClientIDs {
-		if existing == clientID {
-			return nil // idempotent
+	rec, err := m.changeOIDCProvider(ctx, arn, func(rec *OIDCProviderRecord) error {
+		if slices.Contains(rec.ClientIDs, clientID) {
+			return errOIDCProviderUnchanged // idempotent
 		}
+		if len(rec.ClientIDs) >= 100 {
+			return fmt.Errorf("ClientIDList must contain at most 100 entries")
+		}
+		rec.ClientIDs = append(rec.ClientIDs, clientID)
+		return nil
+	})
+	if errors.Is(err, errOIDCProviderUnchanged) {
+		return nil
 	}
-	if len(rec.ClientIDs) >= 100 {
-		return fmt.Errorf("ClientIDList must contain at most 100 entries")
-	}
-	rec.ClientIDs = append(rec.ClientIDs, clientID)
-	rec.UpdatedAt = time.Now().UTC()
-	if err := m.oidcProviderStore.StoreProvider(ctx, m.getFilerAddress(), rec); err != nil {
+	if err != nil {
 		return err
 	}
 	m.refreshOIDCProvidersBestEffort(ctx, "AddClientIDToOIDCProvider", arn)
@@ -298,22 +332,17 @@ func (m *IAMManager) RemoveClientIDFromOIDCProvider(ctx context.Context, arn, cl
 	if m.oidcProviderStore == nil {
 		return fmt.Errorf("OIDC provider store not configured")
 	}
-	rec, err := m.mutableOIDCProvider(ctx, arn)
-	if err != nil {
-		return err
-	}
-	pruned := make([]string, 0, len(rec.ClientIDs))
-	for _, existing := range rec.ClientIDs {
-		if existing != clientID {
-			pruned = append(pruned, existing)
+	rec, err := m.changeOIDCProvider(ctx, arn, func(rec *OIDCProviderRecord) error {
+		if !slices.Contains(rec.ClientIDs, clientID) {
+			return errOIDCProviderUnchanged // not present; no-op
 		}
+		rec.ClientIDs = slices.DeleteFunc(rec.ClientIDs, func(id string) bool { return id == clientID })
+		return nil
+	})
+	if errors.Is(err, errOIDCProviderUnchanged) {
+		return nil
 	}
-	if len(pruned) == len(rec.ClientIDs) {
-		return nil // not present; no-op
-	}
-	rec.ClientIDs = pruned
-	rec.UpdatedAt = time.Now().UTC()
-	if err := m.oidcProviderStore.StoreProvider(ctx, m.getFilerAddress(), rec); err != nil {
+	if err != nil {
 		return err
 	}
 	m.refreshOIDCProvidersBestEffort(ctx, "RemoveClientIDFromOIDCProvider", arn)
@@ -335,13 +364,11 @@ func (m *IAMManager) UpdateOIDCProviderThumbprints(ctx context.Context, arn stri
 			return fmt.Errorf("invalid thumbprint %q: must be 40-character SHA-1 hex", tp)
 		}
 	}
-	rec, err := m.mutableOIDCProvider(ctx, arn)
+	rec, err := m.changeOIDCProvider(ctx, arn, func(rec *OIDCProviderRecord) error {
+		rec.Thumbprints = append([]string(nil), thumbprints...)
+		return nil
+	})
 	if err != nil {
-		return err
-	}
-	rec.Thumbprints = append([]string(nil), thumbprints...)
-	rec.UpdatedAt = time.Now().UTC()
-	if err := m.oidcProviderStore.StoreProvider(ctx, m.getFilerAddress(), rec); err != nil {
 		return err
 	}
 	m.refreshOIDCProvidersBestEffort(ctx, "UpdateOIDCProviderThumbprints", arn)
@@ -354,18 +381,14 @@ func (m *IAMManager) TagOIDCProvider(ctx context.Context, arn string, tags map[s
 	if m.oidcProviderStore == nil {
 		return fmt.Errorf("OIDC provider store not configured")
 	}
-	rec, err := m.mutableOIDCProvider(ctx, arn)
+	rec, err := m.changeOIDCProvider(ctx, arn, func(rec *OIDCProviderRecord) error {
+		if rec.Tags == nil {
+			rec.Tags = make(map[string]string, len(tags))
+		}
+		maps.Copy(rec.Tags, tags)
+		return nil
+	})
 	if err != nil {
-		return err
-	}
-	if rec.Tags == nil {
-		rec.Tags = make(map[string]string, len(tags))
-	}
-	for k, v := range tags {
-		rec.Tags[k] = v
-	}
-	rec.UpdatedAt = time.Now().UTC()
-	if err := m.oidcProviderStore.StoreProvider(ctx, m.getFilerAddress(), rec); err != nil {
 		return err
 	}
 	m.emitOIDCAudit(ctx, OIDCAuditEventTagsAdded, rec.ARN, rec.URL, map[string]string{"count": fmt.Sprintf("%d", len(tags))})
@@ -377,15 +400,13 @@ func (m *IAMManager) UntagOIDCProvider(ctx context.Context, arn string, keys []s
 	if m.oidcProviderStore == nil {
 		return fmt.Errorf("OIDC provider store not configured")
 	}
-	rec, err := m.mutableOIDCProvider(ctx, arn)
+	rec, err := m.changeOIDCProvider(ctx, arn, func(rec *OIDCProviderRecord) error {
+		for _, k := range keys {
+			delete(rec.Tags, k)
+		}
+		return nil
+	})
 	if err != nil {
-		return err
-	}
-	for _, k := range keys {
-		delete(rec.Tags, k)
-	}
-	rec.UpdatedAt = time.Now().UTC()
-	if err := m.oidcProviderStore.StoreProvider(ctx, m.getFilerAddress(), rec); err != nil {
 		return err
 	}
 	m.emitOIDCAudit(ctx, OIDCAuditEventTagsRemoved, rec.ARN, rec.URL, map[string]string{"count": fmt.Sprintf("%d", len(keys))})
@@ -448,8 +469,7 @@ type IAMConfig struct {
 	Roles *RoleStoreConfig `json:"roleStore"`
 
 	// OIDCProviders configures the IAM-managed OIDC provider store. Optional;
-	// if absent the manager defaults to an in-memory store hydrated from
-	// STS.Providers at boot.
+	// if absent the manager defaults to an in-memory store.
 	OIDCProviders *OIDCProviderStoreConfig `json:"oidcProviderStore,omitempty"`
 }
 
@@ -492,13 +512,17 @@ type RoleDefinition struct {
 	// the role already has. A document is not changed in place, only replaced.
 	InlinePolicies map[string]*policy.PolicyDocument `json:"inlinePolicies,omitempty"`
 
+	// Tags are the tags of the role, in the order they were added. A tag is not
+	// changed in place, only replaced.
+	Tags []*iam_pb.UserTag `json:"tags,omitempty"`
+
 	// Description is an optional description of the role
 	Description string `json:"description,omitempty"`
 
 	// MaxSessionDuration is the upper bound (in seconds) on session length when
 	// callers assume this role. Zero means "use the global STS default". When
 	// set it must satisfy AWS bounds: 3600 ≤ MaxSessionDuration ≤ 43200.
-	// Honoured by AssumeRole, AssumeRoleWithWebIdentity, AssumeRoleWithCredentials.
+	// Honoured by every way to assume a role.
 	MaxSessionDuration int64 `json:"maxSessionDuration,omitempty"`
 
 	// Source records where the role came from. RoleSourceStaticConfig marks a
@@ -581,35 +605,92 @@ func (m *IAMManager) roleOfPrincipal(ctx context.Context, principal string) (*Ro
 	return role, nil
 }
 
-// checkSessionRoleBinding refuses a session issued for a role that has since
-// been deleted, or replaced by a role reusing its name: the role's current ID
-// must be the one the session carries. It runs for every session carrying a
-// role ID, whatever policies the session embeds — the policies a session
-// embeds are the ones its role had, and outlive the role otherwise. A session
-// issued before role IDs were recorded, or without the role being resolved,
-// carries none and is not bound. It returns the role of the session, whose
-// inline policies hold for an unbound one as well, and nil if it has none.
+// requestedRole returns the role that a caller asks for. One stored with another account
+// than roleArn has does not exist, unless roleArn has none or the placeholder for it.
+func (m *IAMManager) requestedRole(ctx context.Context, roleArn string) (*RoleDefinition, error) {
+	requested := utils.ParseRoleARN(roleArn)
+	role, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), requested.RoleName)
+	if err != nil {
+		return nil, err
+	}
+	stored := m.roleAccountID(role)
+	switch requested.AccountID {
+	case "", iam.DefaultAccountID, stored:
+		return role, nil
+	}
+	if stored != "" {
+		glog.V(1).Infof("role %s is stored as %s, not as %s", requested.RoleName, role.RoleArn, roleArn)
+		return nil, ErrRoleNotFound
+	}
+	return role, nil
+}
+
+// roleAccountID returns the account that a role is stored with, that of this server for
+// the placeholder, and none for a role without one.
+func (m *IAMManager) roleAccountID(role *RoleDefinition) string {
+	account := utils.ParseRoleARN(role.RoleArn).AccountID
+	if account == iam.DefaultAccountID {
+		return m.accountID()
+	}
+	return account
+}
+
+// RoleARN returns the ARN of the role that roleArn names, with the account that the role
+// is stored with. Without one, as CreateRole stores it, the role is of this server's.
+func (m *IAMManager) RoleARN(roleArn string, role *RoleDefinition) string {
+	account := m.roleAccountID(role)
+	if account == "" {
+		account = m.accountID()
+	}
+	return fmt.Sprintf("arn:aws:iam::%s:role/%s", account, utils.ExtractRoleNameFromArn(roleArn))
+}
+
+// ErrSessionRoleGone is wrapped when the role of a session was deleted, or replaced by
+// one that reuses its name.
+var ErrSessionRoleGone = errors.New("the role of the session no longer exists")
+
+// SessionPolicies returns the names of the policies that a session has now, and the
+// ARNs of SessionOwners. Where the session names those of its role, they are the ones
+// attached to the role now. One that names none, as of a web identity, still names none:
+// the evaluation then takes them from the role.
+func (m *IAMManager) SessionPolicies(ctx context.Context, session *sts.SessionInfo) (names, owners []string, err error) {
+	role, err := m.checkSessionRoleBinding(ctx, session)
+	if err != nil {
+		return nil, nil, err
+	}
+	names = session.Policies
+	if role != nil && len(names) > 0 {
+		names = role.AttachedPolicies
+	}
+	return names, m.sessionOwners(session, session.Principal, role), nil
+}
+
+// checkSessionRoleBinding returns the role of a session, nil if it is one of a user or
+// claim-based. It refuses a session issued for a role that has since been deleted, or
+// replaced by a role reusing its name: the role's current ID must be the one the session
+// carries. A session issued before role IDs were recorded carries none, and goes by the
+// name.
 func (m *IAMManager) checkSessionRoleBinding(ctx context.Context, sessionInfo *sts.SessionInfo) (*RoleDefinition, error) {
 	if sessionInfo == nil || sessionInfo.IsClaimBased() {
 		return nil, nil
 	}
 	roleName := utils.ExtractRoleNameFromArn(sessionInfo.RoleArn)
 	if roleName == "" {
+		if name := utils.ExtractRoleNameFromPrincipal(sessionInfo.RoleArn); name != "" {
+			// Earlier versions renewed a session this way, that of a user as well.
+			return nil, fmt.Errorf("%w: the session does not tell whether %s is a role or a user", ErrSessionRoleGone, name)
+		}
 		return nil, nil
 	}
-	bound := sessionInfo.RoleId != ""
 	role, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
 	if errors.Is(err, ErrRoleNotFound) {
-		if !bound {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("session was issued for role %s, which no longer exists", roleName)
+		return nil, fmt.Errorf("%w: %s", ErrSessionRoleGone, roleName)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("resolve role %s for session: %w", roleName, err)
 	}
-	if bound && role.RoleId != sessionInfo.RoleId {
-		return nil, fmt.Errorf("session was issued for an earlier role named %s", roleName)
+	if sessionInfo.RoleId != "" && role.RoleId != sessionInfo.RoleId {
+		return nil, fmt.Errorf("%w: it was an earlier role named %s", ErrSessionRoleGone, roleName)
 	}
 	return role, nil
 }
@@ -648,19 +729,61 @@ func (m *IAMManager) SetUserStore(store UserStore) {
 	m.userStore = store
 }
 
-// SyncRuntimePolicies keeps zero-config runtime policies available to the
-// in-memory policy engine used by the advanced IAM authorizer.
-func (m *IAMManager) SyncRuntimePolicies(ctx context.Context, policies []*iam_pb.Policy) error {
-	if !m.initialized || m.policyEngine == nil {
+// LoadStaticPolicies installs the policies of the IAM config file. A persistent store
+// gets them too: there they can be listed and attached, and servers without the file use them.
+func (m *IAMManager) LoadStaticPolicies(ctx context.Context, policies map[string]*policy.PolicyDocument) {
+	m.staticPolicies = make(map[string]*iam_pb.Policy, len(policies))
+	for name, document := range policies {
+		content, err := json.Marshal(document)
+		if err != nil {
+			glog.Warningf("Failed to encode policy %s: %v", name, err)
+		}
+		m.staticPolicies[name] = &iam_pb.Policy{Name: name, Content: string(content)}
+	}
+	m.unstoredPolicies.Store(&policies)
+	if err := m.StoreStaticPolicies(ctx); err != nil {
+		glog.Warningf("Failed to store the policies of the config file: %v", err)
+	}
+}
+
+// StoreStaticPolicies brings the store up to date with the policies of the IAM config file, if
+// LoadStaticPolicies could not.
+func (m *IAMManager) StoreStaticPolicies(ctx context.Context) error {
+	policies := m.unstoredPolicies.Load()
+	if policies == nil {
 		return nil
 	}
-	if m.policyEngine.StoreType() != sts.StoreTypeMemory {
+	if !m.initialized {
+		return fmt.Errorf("IAM manager not initialized")
+	}
+	if err := m.policyEngine.StoreConfigPolicies(ctx, *policies); err != nil {
+		return err
+	}
+	m.unstoredPolicies.Store(nil)
+	return nil
+}
+
+// StaticPolicies returns the policies of the IAM config file by name.
+func (m *IAMManager) StaticPolicies() map[string]*iam_pb.Policy {
+	return m.staticPolicies
+}
+
+// SyncRuntimePolicies makes the policies that the S3 server holds the ones that the
+// policy engine of the advanced IAM authorizer evaluates, with any policy store. Those
+// named in static come from config files.
+func (m *IAMManager) SyncRuntimePolicies(ctx context.Context, policies []*iam_pb.Policy, static map[string]*iam_pb.Policy) error {
+	if !m.initialized || m.policyEngine == nil {
 		return nil
 	}
 
 	desiredPolicies := make(map[string]*policy.PolicyDocument, len(policies))
 	for _, runtimePolicy := range policies {
 		if runtimePolicy == nil || runtimePolicy.Name == "" {
+			continue
+		}
+		// A persistent store keeps the mirrors beside the managed policies. They follow
+		// the bucket (UpdateBucketPolicy), and a loaded copy can be older.
+		if strings.HasPrefix(runtimePolicy.Name, "bucket-policy:") {
 			continue
 		}
 
@@ -670,42 +793,22 @@ func (m *IAMManager) SyncRuntimePolicies(ctx context.Context, policies []*iam_pb
 			err = policy.ValidatePolicyDocument(&document)
 		}
 		if err != nil {
-			// Drop just this one: aborting here would leave every other policy
-			// unsynced. Leaving it out of desiredPolicies also deletes it from
-			// the engine below, which is the point — a policy whose stored
-			// definition the engine cannot load must stop granting access rather
-			// than keep enforcing a document the operator can no longer see.
-			glog.Warningf("skipping runtime policy %q: %v", runtimePolicy.Name, err)
-			continue
+			// An empty one of a config file only keeps its name taken.
+			if _, isStatic := static[runtimePolicy.Name]; isStatic && runtimePolicy.Content == "" {
+				desiredPolicies[runtimePolicy.Name] = nil
+				continue
+			}
+			// Nobody can tell what the policy denies. The others are not affected.
+			glog.Warningf("policy %q cannot be used, requests of whom it is attached to are refused: %v", runtimePolicy.Name, err)
+			document = policy.PolicyDocument{}
+			if err := json.Unmarshal([]byte(policy.UnusablePolicy), &document); err != nil {
+				return err
+			}
 		}
 
 		desiredPolicies[runtimePolicy.Name] = &document
 	}
-
-	m.runtimePolicyMu.Lock()
-	defer m.runtimePolicyMu.Unlock()
-
-	filerAddress := m.getFilerAddress()
-	for policyName := range m.runtimePolicyNames {
-		if _, keep := desiredPolicies[policyName]; keep {
-			continue
-		}
-		if err := m.policyEngine.DeletePolicy(ctx, filerAddress, policyName); err != nil {
-			return fmt.Errorf("failed to delete runtime policy %q: %w", policyName, err)
-		}
-	}
-
-	for policyName, document := range desiredPolicies {
-		if err := m.policyEngine.AddPolicy(filerAddress, policyName, document); err != nil {
-			return fmt.Errorf("failed to sync runtime policy %q: %w", policyName, err)
-		}
-	}
-
-	m.runtimePolicyNames = make(map[string]struct{}, len(desiredPolicies))
-	for policyName := range desiredPolicies {
-		m.runtimePolicyNames[policyName] = struct{}{}
-	}
-
+	m.policyEngine.SetRuntimePolicies(desiredPolicies)
 	return nil
 }
 
@@ -732,17 +835,21 @@ func (m *IAMManager) Initialize(config *IAMConfig, filerAddressProvider func() s
 	if err := m.policyEngine.InitializeWithProvider(config.Policy, m.filerAddressProvider); err != nil {
 		return fmt.Errorf("failed to initialize policy engine: %w", err)
 	}
+	if m.grpcDialOption != nil {
+		m.policyEngine.SetFilerClient(func(_ context.Context, streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+			return pb.WithGrpcFilerClient(streamingMode, 0, pb.ServerAddress(m.getFilerAddress()), m.grpcDialOption, security.FilerAdminToken, fn)
+		})
+	}
 
 	// Initialize role store
 	roleStore, err := m.createRoleStoreWithProvider(config.Roles, m.filerAddressProvider)
 	if err != nil {
 		return fmt.Errorf("failed to initialize role store: %w", err)
 	}
+	passGrpcDialOption(roleStore, m.grpcDialOption)
 	m.roleStore = roleStore
 
-	// Initialize OIDC provider store and hydrate from static configuration so
-	// the read-only IAM API can return the same providers the STS service
-	// already accepts. Mutations will land in Phase 2b.
+	// Initialize OIDC provider store
 	if err := m.initOIDCProviderStore(config); err != nil {
 		return fmt.Errorf("failed to initialize OIDC provider store: %w", err)
 	}
@@ -751,58 +858,41 @@ func (m *IAMManager) Initialize(config *IAMConfig, filerAddressProvider func() s
 	return nil
 }
 
-// initOIDCProviderStore creates the OIDC provider store and seeds it from the
-// static STS provider configuration. The static path remains the bootstrap
-// source: each enabled OIDC entry under STS.Providers is mirrored as an
-// OIDCProviderRecord so the IAM API surfaces the same set the STS service
-// validates against.
+// initOIDCProviderStore creates the OIDC provider store, and describes the
+// providers under STS.Providers for the IAM API.
 func (m *IAMManager) initOIDCProviderStore(config *IAMConfig) error {
 	store, err := m.createOIDCProviderStore(config.OIDCProviders)
 	if err != nil {
 		return err
 	}
-	m.installOIDCProviderStore(store, config.STS)
+	passGrpcDialOption(store, m.grpcDialOption)
+	m.staticOIDCProviders = staticOIDCProviderRecords(config.STS)
+	m.installOIDCProviderStore(store)
 	return nil
 }
 
 // installOIDCProviderStore makes store the manager's OIDC provider store.
 //
 // The IAM config file's providers are reported by the IAM API alongside the
-// stored ones. An in-memory store holds them as records, as it always has. A
-// persistent store never does: it outlives this process and may be shared by
-// S3 servers with different config files, so a record written from one file
-// would outlive its removal from that file and be trusted by every server.
-// Those providers stay in memory (staticOIDCProviders) and STS keeps serving
-// them from its static configuration; the store holds only providers created
+// stored ones, but are never written to the store: STS prefers a provider
+// built from a record, and a record lacks settings such as roleMapping and
+// jwksUri. A persistent store may also be shared by S3 servers with different
+// config files, and would keep a provider that has left its file. Those
+// providers stay in memory (staticOIDCProviders) and STS keeps serving them
+// from its static configuration; the store holds only providers created
 // through the IAM API, and those are loaded into STS here.
 //
 // A provider stored under the same ARN as a config-file provider takes
 // precedence, in the IAM API as in STS, which already prefers IAM-managed
 // providers so that an API call can shadow a bootstrap entry. Deleting the
 // stored provider brings the config-file one back.
-func (m *IAMManager) installOIDCProviderStore(store OIDCProviderStore, stsConfig *sts.STSConfig) {
+func (m *IAMManager) installOIDCProviderStore(store OIDCProviderStore) {
 	// Cancel the old store's retry and switch stores in one step, so a failed
 	// refresh of the old store cannot start a retry after the cancel.
 	m.oidcRetryMu.Lock()
 	m.stopOIDCRetryLocked()
 	m.oidcProviderStore = store
 	m.oidcRetryMu.Unlock()
-	m.staticOIDCProviders = staticOIDCProviderRecords(stsConfig)
-	if _, inMemory := store.(*MemoryOIDCProviderStore); inMemory {
-		ctx := context.Background()
-		now := time.Now().UTC()
-		for _, rec := range m.staticOIDCProviders {
-			mirrored := copyOIDCProviderRecord(rec)
-			mirrored.CreatedAt, mirrored.UpdatedAt = now, now
-			if err := store.StoreProvider(ctx, m.getFilerAddress(), mirrored); err != nil {
-				glog.Warningf("mirror static OIDC provider %s into store: %v", rec.ARN, err)
-			}
-		}
-		// The store now holds them and the API may change them, as before;
-		// the overlay is only for stores that must not hold them.
-		m.staticOIDCProviders = nil
-		return
-	}
 	// The metadata subscription only reports changes made from now on, so
 	// providers already in the store would stay unknown until one changes; a
 	// failed load is retried (RefreshOIDCProvidersFromStore).
@@ -1091,27 +1181,22 @@ func (m *IAMManager) createOIDCProviderStore(cfg *OIDCProviderStoreConfig) (OIDC
 	return nil, fmt.Errorf("unsupported OIDC provider store type: %s", cfg.StoreType)
 }
 
-// extractClientIDs reads a single clientId or a clientIds list from the
-// provider's static config map. Mirrors the OIDCConfig schema.
+// extractClientIDs reads clientId and the clientIds list from the provider's
+// static config map. A provider accepts both, see OIDCProvider.AllowedAudiences.
 func extractClientIDs(cfg map[string]interface{}) []string {
 	if cfg == nil {
 		return nil
 	}
-	if list, ok := cfg["clientIds"].([]interface{}); ok {
-		out := make([]string, 0, len(list))
-		for _, v := range list {
-			if s, ok := v.(string); ok && s != "" {
-				out = append(out, s)
-			}
-		}
-		if len(out) > 0 {
-			return out
+	var out []string
+	if id := extractString(cfg, "clientId"); id != "" {
+		out = append(out, id)
+	}
+	for _, id := range extractStringList(cfg, "clientIds") {
+		if !slices.Contains(out, id) {
+			out = append(out, id)
 		}
 	}
-	if id, ok := cfg["clientId"].(string); ok && id != "" {
-		return []string{id}
-	}
-	return nil
+	return out
 }
 
 // extractStringList reads a JSON string array out of the provider's static
@@ -1181,16 +1266,46 @@ func (m *IAMManager) createRoleStoreWithProvider(config *RoleStoreConfig, filerA
 	}
 }
 
-// RegisterIdentityProvider registers an identity provider
+// RegisterIdentityProvider registers an identity provider of the IAM config file
 func (m *IAMManager) RegisterIdentityProvider(provider providers.IdentityProvider) error {
 	if !m.initialized {
 		return fmt.Errorf("IAM manager not initialized")
 	}
 
-	return m.stsService.RegisterProvider(provider)
+	if err := m.stsService.RegisterProvider(provider); err != nil {
+		return err
+	}
+	if oidcProvider, ok := provider.(*oidc.OIDCProvider); ok {
+		m.addStaticOIDCProvider(oidcProvider)
+	}
+	return nil
 }
 
-// CreatePolicy creates a new policy
+// addStaticOIDCProvider describes a registered provider for the IAM API, like
+// those under STS.Providers, so that the API cannot replace it either.
+func (m *IAMManager) addStaticOIDCProvider(provider *oidc.OIDCProvider) {
+	arn, err := DeriveOIDCProviderARN(m.stsService.Config.AccountId, provider.GetIssuer())
+	if err != nil {
+		glog.Warningf("derive ARN for OIDC provider %s: %v", provider.Name(), err)
+		return
+	}
+	cfg := provider.GetConfig()
+	static := &OIDCProviderRecord{
+		// No AccountID: these providers are for the roles of any account.
+		ARN:                     arn,
+		URL:                     cfg.Issuer,
+		ClientIDs:               provider.AllowedAudiences(),
+		Thumbprints:             cfg.Thumbprints,
+		AllowedPrincipalTagKeys: cfg.AllowedPrincipalTagKeys,
+		PolicyClaim:             cfg.PolicyClaim,
+	}
+	if existing, ok := m.staticOIDCProviders[arn]; ok {
+		static.AccountID = existing.AccountID
+	}
+	m.staticOIDCProviders[arn] = static
+}
+
+// CreatePolicy creates a new policy of the IAM config file
 func (m *IAMManager) CreatePolicy(ctx context.Context, filerAddress string, name string, policyDoc *policy.PolicyDocument) error {
 	if !m.initialized {
 		return fmt.Errorf("IAM manager not initialized")
@@ -1227,12 +1342,20 @@ func (m *IAMManager) UpdateRole(ctx context.Context, roleName string, update Rol
 	}
 	return m.roleStore.UpdateRole(ctx, "", roleName, func(current *RoleDefinition) (*RoleDefinition, error) {
 		var stored *policy.PolicyDocument
+		var listedID string
 		if current != nil {
 			stored = current.TrustPolicy
+			if current.RoleId == "" {
+				// Earlier versions stored none. It keeps the one it is listed with.
+				listedID = StaticRoleID(current)
+			}
 		}
 		next, err := update(current)
 		if err != nil || next == nil {
 			return next, err
+		}
+		if next.RoleId == "" {
+			next.RoleId = listedID
 		}
 		// A trust policy stored before it would be refused does not block other changes.
 		trust := next.TrustPolicy
@@ -1257,6 +1380,9 @@ func PrepareRoleDefinition(roleName string, roleDef *RoleDefinition) error {
 	if roleDef == nil {
 		return fmt.Errorf("role definition cannot be nil")
 	}
+	if prefix := sts.UserSessionRoleName(""); strings.HasPrefix(roleName, prefix) {
+		return fmt.Errorf("role names that begin with %s are for the sessions of users", prefix)
+	}
 	if roleDef.RoleName == "" {
 		roleDef.RoleName = roleName
 	}
@@ -1279,11 +1405,17 @@ func PrepareRoleDefinition(roleName string, roleDef *RoleDefinition) error {
 		}
 	}
 
-	// Validate per-role MaxSessionDuration if specified. AWS bounds: 1h..12h.
 	if roleDef.MaxSessionDuration != 0 {
-		if roleDef.MaxSessionDuration < 3600 || roleDef.MaxSessionDuration > 43200 {
-			return fmt.Errorf("MaxSessionDuration must be between 3600 and 43200 seconds, got %d", roleDef.MaxSessionDuration)
-		}
+		return ValidateMaxSessionDuration(roleDef.MaxSessionDuration)
+	}
+	return nil
+}
+
+// ValidateMaxSessionDuration checks the longest session of a role, in seconds, against
+// the bounds of AWS: 1h..12h.
+func ValidateMaxSessionDuration(seconds int64) error {
+	if seconds < 3600 || seconds > 43200 {
+		return fmt.Errorf("MaxSessionDuration must be between 3600 and 43200 seconds, got %d", seconds)
 	}
 	return nil
 }
@@ -1415,6 +1547,14 @@ func (m *IAMManager) RoleStoreDirectory() string {
 	return ""
 }
 
+// OIDCProviderStoreDirectory is RoleStoreDirectory for the OIDC provider store.
+func (m *IAMManager) OIDCProviderStoreDirectory() string {
+	if filerStore, ok := m.currentOIDCProviderStore().(*FilerOIDCProviderStore); ok {
+		return filerStore.basePath
+	}
+	return ""
+}
+
 func (m *IAMManager) GetRole(ctx context.Context, roleName string) (*RoleDefinition, error) {
 	if !m.initialized {
 		return nil, fmt.Errorf("IAM manager not initialized")
@@ -1447,11 +1587,12 @@ func (m *IAMManager) UpdateBucketPolicy(ctx context.Context, bucketName string, 
 	return m.policyEngine.AddPolicy(m.getFilerAddress(), policyName, &policyDoc)
 }
 
-// EnsureBucketPolicy stores the policy for a bucket only when no mirror is
-// stored yet, backfilling policies that predate the IAM integration (the
-// metadata subscription only sees changes). A present mirror is left alone,
-// so repeat calls cost one cached read. Returns whether a write happened,
-// so the caller can reconcile a write that raced a concurrent change.
+// EnsureBucketPolicy stores the policy for a bucket unless its mirror is the
+// same already, backfilling policies that predate the IAM integration (the
+// metadata subscription only sees changes) and replacing a mirror that an
+// update did not reach. Repeat calls cost one cached read. Returns whether a
+// write happened, so the caller can reconcile a write that raced a concurrent
+// change. Without a policyJSON the bucket has no policy, and a mirror is removed.
 func (m *IAMManager) EnsureBucketPolicy(ctx context.Context, bucketName string, policyJSON []byte) (bool, error) {
 	if !m.initialized {
 		return false, fmt.Errorf("IAM manager not initialized")
@@ -1461,8 +1602,27 @@ func (m *IAMManager) EnsureBucketPolicy(ctx context.Context, bucketName string, 
 		return false, fmt.Errorf("bucket name cannot be empty")
 	}
 
-	if existing, err := m.policyEngine.GetPolicy(ctx, m.getFilerAddress(), "bucket-policy:"+bucketName); err == nil && existing != nil {
-		return false, nil
+	existing, err := m.policyEngine.GetPolicy(ctx, m.getFilerAddress(), "bucket-policy:"+bucketName)
+	if len(policyJSON) == 0 {
+		if policy.IsPolicyNotFound(err) {
+			return false, nil
+		}
+		err = m.RemoveBucketPolicy(ctx, bucketName)
+		return err == nil, err
+	}
+	if err == nil && existing != nil {
+		var wanted policy.PolicyDocument
+		if err := json.Unmarshal(policyJSON, &wanted); err != nil {
+			return false, fmt.Errorf("invalid policy JSON: %w", err)
+		}
+		// Compared as JSON: a stored list can be nil or empty.
+		mirrored, err := json.Marshal(existing)
+		if err != nil {
+			return false, err
+		}
+		if stored, err := json.Marshal(&wanted); err != nil || bytes.Equal(mirrored, stored) {
+			return false, err
+		}
 	}
 
 	if err := m.UpdateBucketPolicy(ctx, bucketName, policyJSON); err != nil {
@@ -1499,27 +1659,36 @@ func (m *IAMManager) AssumeRoleWithWebIdentity(ctx context.Context, request *sts
 		return m.stsService.AssumeRoleWithWebIdentity(ctx, request)
 	}
 
-	// Extract role name from ARN
-	roleName := utils.ExtractRoleNameFromArn(request.RoleArn)
-
-	// Get role definition
-	roleDef, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
-	if err != nil {
-		return nil, fmt.Errorf("role not found: %s", roleName)
+	// Before the role is looked up: what an unverified caller is told does not
+	// depend on it. STS validates the token again with the provider for its account.
+	if err := m.stsService.CheckWebIdentityToken(ctx, request.WebIdentityToken); err != nil {
+		return nil, fmt.Errorf("failed to validate web identity token: %w", err)
 	}
+	roleDef, err := m.requestedRole(ctx, request.RoleArn)
+	if err != nil {
+		return nil, webIdentityRoleError(utils.ExtractRoleNameFromArn(request.RoleArn), err)
+	}
+	// STS takes the account whose provider validates the token from the ARN.
+	request.RoleArn = m.RoleARN(request.RoleArn, roleDef)
 
 	// Account scoping: when the role lives in account A, the OIDC provider
 	// validating the token must be either global (AccountID="") or also live
-	// in account A. Skip when we can't resolve account context; fall through
-	// to the existing trust-policy enforcement.
+	// in account A.
 	if err := m.enforceProviderAccountScope(ctx, request); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", sts.ErrTypedRoleAssumptionDenied, err)
+	}
+	// The provider for that account can refuse a token that another one accepts.
+	if _, _, err := m.stsService.ValidateWebIdentityTokenForAccount(ctx, request.WebIdentityToken, utils.ParseRoleARN(request.RoleArn).AccountID); err != nil {
+		if errors.Is(err, sts.ErrTypedTokenExpired) {
+			return nil, fmt.Errorf("failed to validate web identity token: %w", err)
+		}
+		return nil, fmt.Errorf("%w: %w", sts.ErrTypedRoleAssumptionDenied, err)
 	}
 
 	// Validate trust policy before allowing STS to assume the role
 	ctx = sts.WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
 	if err := m.validateTrustPolicyForWebIdentity(ctx, roleDef, request.RoleArn, request.WebIdentityToken, request.DurationSeconds); err != nil {
-		return nil, fmt.Errorf("trust policy validation failed: %w", err)
+		return nil, fmt.Errorf("%w: trust policy validation failed: %w", sts.ErrTypedRoleAssumptionDenied, err)
 	}
 
 	// Apply role-level MaxSessionDuration cap. The STS service still applies
@@ -1532,24 +1701,38 @@ func (m *IAMManager) AssumeRoleWithWebIdentity(ctx context.Context, request *sts
 	return m.stsService.AssumeRoleWithWebIdentity(ctx, request)
 }
 
+// webIdentityRoleError tells a role that does not exist from one that could not be read.
+func webIdentityRoleError(roleName string, err error) error {
+	if roleName != "" && !errors.Is(err, ErrRoleNotFound) {
+		return fmt.Errorf("%w: %w", sts.ErrTypedInternal, err)
+	}
+	return fmt.Errorf("%w: role not found: %s", sts.ErrTypedRoleAssumptionDenied, roleName)
+}
+
 // enforceProviderAccountScope checks that the OIDC provider matching the
 // token's issuer is registered in either the role's account or as a global
 // (account-less) provider. Returns nil when no provider store is configured
-// (preserves the static-config-only path) or when the issuer is not known to
-// the store (the existing STS-layer issuer→provider map handles that case
-// during validation).
+// (preserves the static-config-only path) or when neither the store nor the
+// IAM config file has the issuer (the existing STS-layer issuer→provider map
+// handles that case during validation).
 func (m *IAMManager) enforceProviderAccountScope(ctx context.Context, request *sts.AssumeRoleWithWebIdentityRequest) error {
 	if m.oidcProviderStore == nil {
 		return nil
 	}
 	roleAccount := utils.ParseRoleARN(request.RoleArn).AccountID
-	if roleAccount == "" {
-		// Legacy ARN form (no account): nothing to enforce.
-		return nil
-	}
 	issuer, err := extractIssuerFromJWT(request.WebIdentityToken)
 	if err != nil {
 		return nil // signature validation will reject, no need to fail twice
+	}
+	var static *OIDCProviderRecord
+	for _, rec := range m.staticOIDCProviders {
+		if normalizeIssuer(rec.URL) != normalizeIssuer(issuer) {
+			continue
+		}
+		if rec.AccountID == "" || rec.AccountID == roleAccount {
+			return nil
+		}
+		static = rec
 	}
 	// Look for a provider that is either global or scoped to the role's
 	// account. Multiple providers may share an issuer (e.g. one global plus
@@ -1561,10 +1744,15 @@ func (m *IAMManager) enforceProviderAccountScope(ctx context.Context, request *s
 	}
 	// No allowed match. Distinguish "issuer entirely unknown" (let the STS
 	// layer reject with the existing not-registered error) from "issuer is
-	// registered but only in a different account" (surface a precise error
-	// so the operator knows the call was cross-account).
-	if other, err := m.oidcProviderStore.GetProviderByIssuer(ctx, m.getFilerAddress(), issuer); err == nil {
-		return fmt.Errorf("OIDC provider for issuer %s is registered in account %s; cannot be used to assume a role in account %s", issuer, other.AccountID, roleAccount)
+	// registered but only in a different account". The caller is not known
+	// yet, so only the log names the accounts.
+	other, err := m.oidcProviderStore.GetProviderByIssuer(ctx, m.getFilerAddress(), issuer)
+	if err != nil {
+		other = static
+	}
+	if other != nil {
+		glog.V(1).Infof("OIDC provider for issuer %s is registered in account %s, not in account %s of role %s", issuer, other.AccountID, roleAccount, request.RoleArn)
+		return fmt.Errorf("OIDC provider for issuer %s is not registered in the account of the role", issuer)
 	}
 	return nil
 }
@@ -1645,14 +1833,11 @@ func (m *IAMManager) AssumeRoleWithCredentials(ctx context.Context, request *sts
 		return nil, fmt.Errorf("IAM manager not initialized")
 	}
 
-	// Extract role name from ARN
-	roleName := utils.ExtractRoleNameFromArn(request.RoleArn)
-
-	// Get role definition
-	roleDef, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
+	roleDef, err := m.requestedRole(ctx, request.RoleArn)
 	if err != nil {
-		return nil, fmt.Errorf("role not found: %s", roleName)
+		return nil, fmt.Errorf("role not found: %s", utils.ExtractRoleNameFromArn(request.RoleArn))
 	}
+	request.RoleArn = m.RoleARN(request.RoleArn, roleDef)
 
 	// Validate trust policy
 	ctx = sts.WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
@@ -1666,6 +1851,23 @@ func (m *IAMManager) AssumeRoleWithCredentials(ctx context.Context, request *sts
 	// Use STS service to assume the role
 	request.RoleId = roleDef.RoleId
 	return m.stsService.AssumeRoleWithCredentials(ctx, request)
+}
+
+// AssumeRoleForPrincipal issues a session of a role to a caller that a service of this
+// server authenticated, such as a table catalog. STS checks the trust policy.
+func (m *IAMManager) AssumeRoleForPrincipal(ctx context.Context, request *sts.AssumeRoleForPrincipalRequest) (*sts.AssumeRoleResponse, error) {
+	if !m.initialized {
+		return nil, fmt.Errorf("IAM manager not initialized")
+	}
+	roleName := utils.ExtractRoleNameFromArn(request.RoleArn)
+	roleDef, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
+	if err != nil {
+		return nil, fmt.Errorf("resolve role %s: %w", roleName, err)
+	}
+	ctx = sts.WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
+	request.RoleId = roleDef.RoleId
+	request.DurationSeconds = capDurationByRole(request.DurationSeconds, roleDef.MaxSessionDuration, m.defaultTokenDurationSeconds(), m.maxSessionLengthSeconds())
+	return m.stsService.AssumeRoleForPrincipal(ctx, request)
 }
 
 // IsActionAllowed checks if a principal is allowed to perform an action on a resource
@@ -1684,22 +1886,9 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	// in between.
 	var sessionRole *RoleDefinition
 	if request.SessionToken != "" {
-		// Parse unverified to check issuer
-		parsed, _, err := new(jwt.Parser).ParseUnverified(request.SessionToken, jwt.MapClaims{})
-		isInternal := false
-		if err == nil {
-			if claims, ok := parsed.Claims.(jwt.MapClaims); ok {
-				if issuer, ok := claims["iss"].(string); ok && m.stsService != nil && m.stsService.Config != nil {
-					if issuer == m.stsService.Config.Issuer {
-						isInternal = true
-					}
-				}
-			}
-		}
-
-		if isInternal || !isOIDCToken(request.SessionToken) {
+		if issued, oidc := m.tokenOrigin(ctx, request.SessionToken); issued || !oidc {
 			var err error
-			sessionInfo, err = m.stsService.ValidateSessionToken(ctx, request.SessionToken)
+			sessionInfo, err = m.validateSessionToken(ctx, request.SessionToken)
 			if err != nil {
 				return false, fmt.Errorf("invalid session: %w", err)
 			}
@@ -1722,14 +1911,21 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	}
 
 	// Create evaluation context
+	var err error
+	sessionOwners := m.sessionOwners(sessionInfo, request.Principal, sessionRole)
+	if sessionInfo == nil {
+		if sessionOwners, err = m.SessionOwners(ctx, nil, request.Principal); err != nil {
+			return false, err
+		}
+	}
 	evalCtx := &policy.EvaluationContext{
 		Principal:      request.Principal,
 		Action:         request.Action,
 		Resource:       request.Resource,
 		RequestContext: request.RequestContext,
 		OriginalGrants: request.OriginalGrants,
+		SessionOwners:  sessionOwners,
 	}
-	evalCtx.SessionOwners = m.sessionOwners(sessionInfo, request.Principal)
 
 	// Ensure RequestContext exists and populate with principal info
 	if evalCtx.RequestContext == nil {
@@ -1763,7 +1959,6 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	}
 
 	var baseResult *policy.EvaluationResult
-	var err error
 	// hasManagedSubject is true once we've resolved the principal to a registered
 	// IAM user or role (or the caller has supplied PolicyNames directly). For a
 	// managed subject, "no matching statement" must deny — the DefaultEffect=Allow
@@ -1771,17 +1966,30 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	hasManagedSubject := false
 
 	if isAdmin {
-		// Admin always has base access allowed
+		// An admin needs no Allow, but a Deny in an attached policy still holds.
+		if len(request.PolicyNames) > 0 {
+			attached, err := m.policyEngine.Evaluate(ctx, "", evalCtx, request.PolicyNames, nil)
+			if err != nil {
+				return false, fmt.Errorf("policy evaluation failed: %w", err)
+			}
+			if hasExplicitDeny(attached.MatchingStatements) {
+				return false, nil
+			}
+		}
 		baseResult = &policy.EvaluationResult{Effect: policy.EffectAllow}
 	} else {
 		policies := request.PolicyNames
-		if len(policies) > 0 {
+		// A session has the attached and the inline policies of its role as it was
+		// read here, also if there are none. The principal does not always tell the
+		// role: the name in it ends at the first slash.
+		role := sessionRole
+		if role != nil {
+			policies = role.AttachedPolicies
+		}
+		if len(policies) > 0 || role != nil {
 			hasManagedSubject = true
 		}
-		// A session carries the names of its role's attached policies, and not
-		// that there are inline ones.
-		role := sessionRole
-		if len(policies) == 0 {
+		if len(policies) == 0 && role == nil {
 			// Extract role name from principal ARN
 			roleName := utils.ExtractRoleNameFromPrincipal(request.Principal)
 			if sessionInfo != nil && utils.ExtractUserNameFromPrincipal(sessionInfo.RoleArn) != "" {
@@ -1805,12 +2013,9 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 				policies = user.GetPolicyNames()
 			} else {
 				// Get role definition
-				roleDef := sessionRole
-				if roleDef == nil || roleDef.RoleName != roleName {
-					roleDef, err = m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
-					if err != nil {
-						return false, fmt.Errorf("role not found: %s", roleName)
-					}
+				roleDef, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
+				if err != nil {
+					return false, fmt.Errorf("role not found: %s", roleName)
 				}
 
 				hasManagedSubject = true
@@ -1866,14 +2071,11 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 
 	// If there's a session policy, it must also allow the action
 	if sessionInfo != nil && sessionInfo.SessionPolicy != "" {
-		var sessionPolicy policy.PolicyDocument
-		if err := json.Unmarshal([]byte(sessionInfo.SessionPolicy), &sessionPolicy); err != nil {
-			return false, fmt.Errorf("invalid session policy JSON: %w", err)
+		sessionPolicy, err := sts.ParseSessionPolicy(sessionInfo.SessionPolicy)
+		if err != nil {
+			return false, err
 		}
-		if err := policy.ValidatePolicyDocument(&sessionPolicy); err != nil {
-			return false, fmt.Errorf("invalid session policy document: %w", err)
-		}
-		sessionResult, err := m.policyEngine.EvaluatePolicyDocument(ctx, evalCtx, "session-policy", &sessionPolicy, policy.EffectDeny)
+		sessionResult, err := m.policyEngine.EvaluatePolicyDocument(ctx, evalCtx, "session-policy", sessionPolicy, policy.EffectDeny)
 		if err != nil {
 			return false, fmt.Errorf("session policy evaluation failed: %w", err)
 		}
@@ -1886,36 +2088,69 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	return true, nil
 }
 
-// sessionOwners returns the ARNs of the role or the user that a request is made for.
+// SessionOwners returns the ARNs of the role or the user that a request is made for.
 // The principal of an OIDC token that is used as it is, without a session, is its role.
-func (m *IAMManager) sessionOwners(session *sts.SessionInfo, principal string) []string {
-	if session == nil {
-		return m.stsService.RoleARNs(principal)
+func (m *IAMManager) SessionOwners(ctx context.Context, session *sts.SessionInfo, principal string) ([]string, error) {
+	// Claim-based sessions, and others without a role, do not depend on the role store.
+	if len(m.sessionOwners(session, principal, nil)) == 0 {
+		return nil, nil
 	}
-	return m.stsService.SessionOwners(session)
+	rolePrincipal := principal
+	if session != nil {
+		rolePrincipal = session.RoleArn
+	}
+	role, err := m.roleOfPrincipal(ctx, rolePrincipal)
+	if err != nil {
+		return nil, err
+	}
+	return m.sessionOwners(session, principal, role), nil
+}
+
+// sessionOwners is SessionOwners for a request whose role was read already, nil if there
+// is none. The ARN that a role is stored with can name any account, and is one of its names.
+func (m *IAMManager) sessionOwners(session *sts.SessionInfo, principal string, role *RoleDefinition) []string {
+	var owners []string
+	if session == nil {
+		owners = m.stsService.RoleARNs(principal)
+	} else {
+		owners = m.stsService.SessionOwners(session)
+	}
+	if len(owners) > 0 && role != nil && role.RoleArn != "" && !slices.Contains(owners, role.RoleArn) {
+		owners = append(owners, role.RoleArn)
+	}
+	return owners
 }
 
 // setPrincipalContext fills the principal's identity keys (e.g. ${aws:username})
 // into requestContext. sessionInfo is the principal's validated session, if any.
 func setPrincipalContext(requestContext map[string]interface{}, principal string, sessionInfo *sts.SessionInfo) {
 	arnInfo := utils.ParsePrincipalARN(principal)
-	if arnInfo.RoleName != "" && strings.HasPrefix(principal, "arn:aws:sts::") {
-		// An assumed-role ARN ends in the session name the caller chose; the
-		// session's user is the one it was issued to.
-		if sessionInfo != nil && sessionInfo.ExternalUserId != "" {
-			requestContext["aws:username"] = sessionInfo.ExternalUserId
+	if arnInfo.RoleName != "" {
+		// Many users share a role. The session knows the one it was issued to; for an
+		// OIDC token used without a session, the gateway put its user in the context.
+		// The session name in the ARN is the caller's choice.
+		user, userID := "", ""
+		if sessionInfo != nil {
+			user, userID = sessionInfo.ExternalUserId, sessionInfo.ParentUser
+			if sessionInfo.HasNameOfLocalUser {
+				user = ""
+			}
+		} else if id, _ := requestContext["aws:userid"].(string); sts.IsParentUserID(id) {
+			user, _ = requestContext["aws:username"].(string)
+			userID = id
+		}
+		requestContext["aws:userid"] = cmp.Or(userID, user, arnInfo.RoleName)
+		if user == "" && userID == "" && !strings.HasPrefix(principal, "arn:aws:sts::") {
+			user = arnInfo.RoleName
+			if idx := strings.LastIndex(principal, "/"); idx != -1 && idx < len(principal)-1 {
+				user = principal[idx+1:]
+			}
+		}
+		if user != "" {
+			requestContext["aws:username"] = user
 		} else {
 			delete(requestContext, "aws:username")
 		}
-		requestContext["aws:userid"] = arnInfo.RoleName
-	} else if arnInfo.RoleName != "" {
-		awsUsername := arnInfo.RoleName
-		if idx := strings.LastIndex(principal, "/"); idx != -1 && idx < len(principal)-1 {
-			awsUsername = principal[idx+1:]
-		}
-
-		requestContext["aws:username"] = awsUsername
-		requestContext["aws:userid"] = arnInfo.RoleName
 	} else if userName := utils.ExtractUserNameFromPrincipal(principal); userName != "" {
 		requestContext["aws:username"] = userName
 		requestContext["aws:userid"] = userName
@@ -1953,9 +2188,13 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 	// revoked session.
 	var sessionInfo *sts.SessionInfo
 	var role *RoleDefinition
-	if sessionToken != "" && m.stsService != nil && !isOIDCToken(sessionToken) {
+	oidc := false
+	if sessionToken != "" && m.stsService != nil {
+		_, oidc = m.tokenOrigin(ctx, sessionToken)
+	}
+	if sessionToken != "" && m.stsService != nil && !oidc {
 		var err error
-		sessionInfo, err = m.stsService.ValidateSessionToken(ctx, sessionToken)
+		sessionInfo, err = m.validateSessionToken(ctx, sessionToken)
 		if err != nil {
 			return false, fmt.Errorf("session validation failed: %w", err)
 		}
@@ -1978,9 +2217,10 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 		if role, err = m.roleOfPrincipal(ctx, principal); err != nil {
 			return false, err
 		}
-		if role != nil {
-			policyNames = slices.Concat(policyNames, role.AttachedPolicies)
-		}
+	}
+	// A session from a web identity does not carry the names of these.
+	if role != nil {
+		policyNames = slices.Concat(policyNames, role.AttachedPolicies)
 	}
 
 	if requestContext == nil {
@@ -1996,7 +2236,7 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 		Resource:       resource,
 		RequestContext: requestContext,
 		OriginalGrants: originalGrants,
-		SessionOwners:  m.sessionOwners(sessionInfo, principal),
+		SessionOwners:  m.sessionOwners(sessionInfo, principal, role),
 	}
 
 	// Base policies: the caller's attached identity policies, or for a chained
@@ -2013,22 +2253,30 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 
 	// The session's inline policy must allow the action.
 	if sessionInfo != nil && sessionInfo.SessionPolicy != "" {
-		var sessionPolicy policy.PolicyDocument
-		if err := json.Unmarshal([]byte(sessionInfo.SessionPolicy), &sessionPolicy); err != nil {
-			return false, fmt.Errorf("invalid session policy JSON: %w", err)
+		sessionPolicy, err := sts.ParseSessionPolicy(sessionInfo.SessionPolicy)
+		if err != nil {
+			return false, err
 		}
-		result, err := m.policyEngine.EvaluatePolicyDocument(ctx, evalCtx, "session-policy", &sessionPolicy, policy.EffectDeny)
+		result, err := m.policyEngine.EvaluatePolicyDocument(ctx, evalCtx, "session-policy", sessionPolicy, policy.EffectDeny)
 		if err != nil {
 			return false, fmt.Errorf("session policy evaluation failed: %w", err)
 		}
 		if hasExplicitDeny(result.MatchingStatements) {
 			return true, nil
 		}
-		if result.Effect != policy.EffectAllow {
+		if statedOnly, _ := ctx.Value(statedDenyOnlyKey{}).(bool); !statedOnly && result.Effect != policy.EffectAllow {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+type statedDenyOnlyKey struct{}
+
+// WithStatedDenyOnly makes IsPrincipalActionExplicitlyDenied go by Deny
+// statements alone: a session policy that leaves the action out does not count.
+func WithStatedDenyOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, statedDenyOnlyKey{}, true)
 }
 
 // hasExplicitDeny reports whether any matched statement is a Deny.
@@ -2129,11 +2377,6 @@ func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, role
 			// Map subject to aws:userid as well for compatibility
 			requestContext["aws:userid"] = sub
 		}
-		// One audience or a list of them, which a Kubernetes token has
-		switch aud := tokenClaims["aud"].(type) {
-		case string, []interface{}:
-			requestContext["oidc:aud"] = aud
-		}
 		// Custom claims can be prefixed if needed, but for "be 100% compatible with AWS",
 		// we should rely on standard OIDC claims.
 
@@ -2141,7 +2384,7 @@ func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, role
 		// This enables checking claims like "oidc:roles", "oidc:groups", "oidc:email", etc.
 		for k, v := range tokenClaims {
 			// Skip claims we've already handled explicitly or shouldn't expose
-			if k == "iss" || k == "sub" || k == "aud" {
+			if k == "iss" || k == "sub" {
 				continue
 			}
 
@@ -2255,6 +2498,12 @@ func (m *IAMManager) GetSTSService() *sts.STSService {
 	return m.stsService
 }
 
+// SetFilerClient assigns the filers that a filer policy store is read from. It is for
+// the startup, before requests are authorized.
+func (m *IAMManager) SetFilerClient(client policy.WithFilerClientFunc) {
+	m.policyEngine.SetFilerClient(client)
+}
+
 // DefaultAllow returns whether the default effect is Allow
 func (m *IAMManager) DefaultAllow() bool {
 	if !m.initialized || m.policyEngine == nil {
@@ -2285,8 +2534,14 @@ func parseJWTTokenForTrustPolicy(tokenString string) (map[string]interface{}, er
 	}
 
 	var claims map[string]interface{}
-	if err := json.Unmarshal(decoded, &claims); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(decoded))
+	decoder.UseNumber()
+	if err := decoder.Decode(&claims); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal JWT claims: %w", err)
+	}
+	// As the policies of a role and of a bucket see them.
+	for name, claim := range claims {
+		claims[name] = oidc.ClaimAttribute(claim)
 	}
 
 	return claims, nil
@@ -2360,7 +2615,7 @@ func (m *IAMManager) ValidateTrustPolicyForWebIdentity(ctx context.Context, role
 	// Get role definition
 	roleDef, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
 	if err != nil {
-		return fmt.Errorf("role not found: %s", roleName)
+		return webIdentityRoleError(roleName, err)
 	}
 
 	// Use existing trust policy validation logic

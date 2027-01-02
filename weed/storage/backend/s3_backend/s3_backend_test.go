@@ -2,7 +2,9 @@ package s3_backend
 
 import (
 	"errors"
+	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -22,11 +24,35 @@ func (m testProperties) GetString(key string) string {
 
 type stubS3Client struct {
 	s3iface.S3API
+	headSize  int64
 	getObject func(*s3.GetObjectInput) (*s3.GetObjectOutput, error)
 }
 
 func (s *stubS3Client) GetObjectWithContext(_ aws.Context, input *s3.GetObjectInput, _ ...request.Option) (*s3.GetObjectOutput, error) {
 	return s.getObject(input)
+}
+
+func (s *stubS3Client) HeadObject(*s3.HeadObjectInput) (*s3.HeadObjectOutput, error) {
+	return &s3.HeadObjectOutput{ContentLength: aws.Int64(s.headSize)}, nil
+}
+
+func TestDownloadChecksTheSizeOfTheObject(t *testing.T) {
+	for headSize, wantErr := range map[int64]bool{3: false, 10: true, 2: true} {
+		client := &stubS3Client{
+			headSize: headSize,
+			getObject: func(*s3.GetObjectInput) (*s3.GetObjectOutput, error) {
+				return &s3.GetObjectOutput{
+					Body:         io.NopCloser(strings.NewReader("abc")),
+					ContentRange: aws.String(fmt.Sprintf("bytes 0-%d/%d", headSize-1, headSize)),
+				}, nil
+			},
+		}
+		dest := filepath.Join(t.TempDir(), "1.dat")
+		size, err := downloadFromS3(client, dest, "bucket", "key", nil, 1)
+		if size != 3 || (err != nil) != wantErr {
+			t.Errorf("object of %d bytes: downloadFromS3() = (%d, %v), want error %t", headSize, size, err, wantErr)
+		}
+	}
 }
 
 func TestReadAtReturnsEOFForShortRead(t *testing.T) {
@@ -154,5 +180,22 @@ func TestS3BackendStorageConcurrencyConfigRoundTrip(t *testing.T) {
 	props := s.ToProperties()
 	if props["upload_concurrency"] != "1" || props["download_concurrency"] != "17" {
 		t.Fatalf("ToProperties: %v", props)
+	}
+}
+
+func TestUploadPartSizeIsWithinTheLimitsOfS3(t *testing.T) {
+	for fileSize, want := range map[int64]int64{
+		0:               64 << 20,
+		64_000 << 20:    64 << 20,
+		64_000<<20 + 1:  256 << 20,
+		1 << 40:         4 << 30,
+		4000 << 30:      4 << 30,
+		4000<<30 + 1:    4 << 30,
+		8<<40 + 512<<20: 4 << 30, // a volume with 5-byte offsets
+	} {
+		got := uploadPartSize(fileSize)
+		if got != want || got > 5<<30 || got*10000 < fileSize {
+			t.Errorf("%d bytes are uploaded in parts of %d, want %d", fileSize, got, want)
+		}
 	}
 }

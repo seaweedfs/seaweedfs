@@ -26,6 +26,8 @@ type WorkerSession struct {
 	Heartbeat       *plugin_pb.WorkerHeartbeat
 	// heartbeatAt is when Heartbeat arrived; a hello moves LastSeenAt alone.
 	heartbeatAt time.Time
+	// timedOutDetections may still run, unknown to the last heartbeat.
+	timedOutDetections int
 }
 
 // Registry tracks connected plugin workers and capability-based selection.
@@ -98,7 +100,18 @@ func (r *Registry) UpdateHeartbeat(workerID string, heartbeat *plugin_pb.WorkerH
 	session.Heartbeat = cloneWorkerHeartbeat(heartbeat)
 	session.heartbeatAt = now
 	session.LastSeenAt = now
+	session.timedOutDetections = 0
 	return live
+}
+
+// DetectionTimedOut counts a detection that nobody waits for any more as running
+// until the worker reports its slots again.
+func (r *Registry) DetectionTimedOut(workerID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if session, ok := r.sessions[workerID]; ok {
+		session.timedOutDetections++
+	}
 }
 
 func (r *Registry) Get(workerID string) (*WorkerSession, bool) {
@@ -473,17 +486,13 @@ func availableSlotsByKind(
 }
 
 func availableDetectionSlots(session *WorkerSession, capability *plugin_pb.JobTypeCapability) int {
+	free := 1
 	if session.Heartbeat != nil && session.Heartbeat.DetectionSlotsTotal > 0 {
-		free := int(session.Heartbeat.DetectionSlotsTotal - session.Heartbeat.DetectionSlotsUsed)
-		if free < 0 {
-			return 0
-		}
-		return free
+		free = int(session.Heartbeat.DetectionSlotsTotal - session.Heartbeat.DetectionSlotsUsed)
+	} else if capability.MaxDetectionConcurrency > 0 {
+		free = int(capability.MaxDetectionConcurrency)
 	}
-	if capability.MaxDetectionConcurrency > 0 {
-		return int(capability.MaxDetectionConcurrency)
-	}
-	return 1
+	return max(0, free-session.timedOutDetections)
 }
 
 func availableExecutionSlots(session *WorkerSession, capability *plugin_pb.JobTypeCapability) int {

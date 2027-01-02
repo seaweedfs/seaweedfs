@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -115,6 +116,8 @@ func (h *FileBrowserHandlers) DeleteFile(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	buckets := h.adminServer.BucketFolders(r.Context(), request.Path)
+
 	// Delete file via filer
 	err := h.adminServer.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		return filer_pb.DoRemove(context.Background(), client, path.Dir(request.Path), path.Base(request.Path), true, true, false, false, nil)
@@ -124,7 +127,11 @@ func (h *FileBrowserHandlers) DeleteFile(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{"message": "File deleted successfully"})
+	response := map[string]interface{}{"message": "File deleted successfully"}
+	if deleted := h.adminServer.DeletedBucketFolders(r.Context(), slices.Collect(maps.Values(buckets))...); len(deleted) > 0 {
+		response["buckets"] = deleted
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 // DeleteMultipleFiles handles multiple file deletion API requests
@@ -150,7 +157,9 @@ func (h *FileBrowserHandlers) DeleteMultipleFiles(w http.ResponseWriter, r *http
 		}
 	}
 
+	buckets := h.adminServer.BucketFolders(r.Context(), request.Paths...)
 	var deletedCount int
+	var deletedBuckets []string
 	var failedCount int
 	var errors []string
 
@@ -165,6 +174,9 @@ func (h *FileBrowserHandlers) DeleteMultipleFiles(w http.ResponseWriter, r *http
 			errors = append(errors, fmt.Sprintf("%s: %v", p, err))
 		} else {
 			deletedCount++
+			if bucket, ok := buckets[p]; ok {
+				deletedBuckets = append(deletedBuckets, bucket)
+			}
 		}
 	}
 
@@ -180,6 +192,9 @@ func (h *FileBrowserHandlers) DeleteMultipleFiles(w http.ResponseWriter, r *http
 	}
 
 	if deletedCount > 0 {
+		if deleted := h.adminServer.DeletedBucketFolders(r.Context(), deletedBuckets...); len(deleted) > 0 {
+			response["buckets"] = deleted
+		}
 		if failedCount == 0 {
 			response["message"] = fmt.Sprintf("Successfully deleted %d item(s)", deletedCount)
 		} else {
@@ -467,13 +482,16 @@ func exportExcludedPrefixes(r *http.Request) []string {
 	return prefixes
 }
 
-// fetchFileContent fetches file content via the filer gRPC service. It is
-// used for the "view as text" path, so the maxBytes cap matches the 1 MB
-// limit the caller already applies before invoking us.
-func (h *FileBrowserHandlers) fetchFileContent(filePath string, timeout time.Duration) (string, error) {
+// fetchFileContent fetches a text file to view. more is true if it is larger
+// than the viewer shows: it can have grown since the caller looked at its size.
+func (h *FileBrowserHandlers) fetchFileContent(filePath string, timeout time.Duration) (content string, more bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return h.fetchFileContentGrpc(ctx, filePath, 0)
+	data, more, err := h.fetchFileContentGrpc(ctx, filePath, maxViewFileSize)
+	if err != nil || more {
+		return "", more, err
+	}
+	return string(data), false, nil
 }
 
 // DownloadFile streams a file straight from the volume servers via the filer
@@ -592,18 +610,18 @@ func (h *FileBrowserHandlers) ViewFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isKnownTextType {
-		// Limit text file size for viewing (max 1MB)
-		if fileEntry.Size > 1024*1024 {
-			viewable = false
-			reason = "File too large for viewing (>1MB)"
-		} else {
+		tooLarge := fileEntry.Size > maxViewFileSize
+		if !tooLarge {
 			// Fetch file content from filer
 			var err error
-			content, err = h.fetchFileContent(filePath, 30*time.Second)
+			content, tooLarge, err = h.fetchFileContent(filePath, 30*time.Second)
 			if err != nil {
 				reason = err.Error()
 			}
-			viewable = (err == nil)
+			viewable = err == nil && !tooLarge
+		}
+		if tooLarge {
+			reason = "File too large for viewing (>1MB)"
 		}
 	} else {
 		// Not a text file, but might be viewable as image or PDF
@@ -826,14 +844,14 @@ func (h *FileBrowserHandlers) formatBytes(bytes int64) string {
 func (h *FileBrowserHandlers) isLikelyTextFile(filePath string, maxCheckSize int64) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	content, err := h.fetchFileContentGrpc(ctx, filePath, int(maxCheckSize))
+	content, _, err := h.fetchFileContentGrpc(ctx, filePath, maxCheckSize)
 	if err != nil {
 		return false
 	}
 	if len(content) == 0 {
 		return true
 	}
-	return h.isPrintableText([]byte(content))
+	return h.isPrintableText(content)
 }
 
 // Helper function to check if content is printable text

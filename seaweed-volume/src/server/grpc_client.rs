@@ -161,12 +161,15 @@ pub async fn connect_guarded(
         });
     }
     let target_owned = target.to_string();
+    let timeout = endpoint
+        .get_connect_timeout()
+        .unwrap_or(GRPC_CONNECT_TIMEOUT);
     let connector = tower::service_fn(move |uri: Uri| {
         let target = target_owned.clone();
         async move {
             let host = uri.host().unwrap_or_default().to_string();
             let port = uri.port_u16().unwrap_or(80);
-            crate::remote_storage::guarded_tcp_connect(&host, port, &target)
+            crate::remote_storage::guarded_tcp_connect(&host, port, &target, timeout)
                 .await
                 .map(hyper_util::rt::TokioIo::new)
         }
@@ -411,6 +414,7 @@ pub(crate) mod tests {
             disk_types: vec![],
             idx_folder: String::new(),
             white_list: vec![],
+            cli_white_list: vec![],
             fix_jpg_orientation: false,
             read_mode: ReadMode::Local,
             dat_read_mode: crate::storage::dat_read_mode::DatReadMode::Buffered,
@@ -464,6 +468,7 @@ pub(crate) mod tests {
             security_file: String::new(),
             security_file_name: String::new(),
             jwt_keys: Vec::new(),
+            invalid_settings: vec![],
             fips_setting: Ok(seaweed_common::fips::Setting {
                 mode: Default::default(),
                 source: None,

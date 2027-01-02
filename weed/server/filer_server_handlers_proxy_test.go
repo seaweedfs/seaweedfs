@@ -3,15 +3,18 @@ package weed_server
 import (
 	"context"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
@@ -20,6 +23,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
@@ -372,8 +377,7 @@ func TestProxyWriteBypassesReadSemaphore(t *testing.T) {
 	volume.requireReached(t)
 }
 
-// The volume server strips a _N delta suffix before comparing the fid claim, so
-// a token minted for the suffixed form would never validate.
+// A token minted for a fid with a _N delta suffix holds for that file id.
 func TestProxyReadTokenMatchesDeltaFid(t *testing.T) {
 	const deltaFileId = proxyTestFileId + "_1"
 
@@ -575,6 +579,41 @@ func TestProxyReadTriesEveryReplica(t *testing.T) {
 				urls = append(urls[1:], urls[0])
 			}
 		})
+	}
+}
+
+// The answer of a volume server that breaks off must not reach the client as a
+// shorter chunk. A compressed one is decompressed on the way, and has no length then.
+func TestProxiedChunkThatBreaksOffFails(t *testing.T) {
+	content := make([]byte, 256*1024)
+	rand.New(rand.NewSource(1)).Read(content)
+	compressed, err := util.GzipData(content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(len(compressed)))
+		w.Write(compressed[:len(compressed)/2])
+		panic(http.ErrAbortHandler)
+	}))
+	defer volume.Close()
+	defer proxySemaphores.Delete(volume.Listener.Addr().String())
+	fs := &FilerServer{volumeGuard: security.NewGuard([]string{}, "", 0, "", 0, "", "")}
+	filer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fs.proxyToVolumeServerURL(w, r, proxyTestFileId, volume.URL+"/"+proxyTestFileId)
+	}))
+	defer filer.Close()
+
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	defer client.CloseIdleConnections()
+	resp, err := client.Get(filer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got, err := io.ReadAll(resp.Body); err == nil {
+		t.Errorf("status %d, the client takes %d of %d bytes for the whole chunk", resp.StatusCode, len(got), len(content))
 	}
 }
 
@@ -886,6 +925,25 @@ func (m *proxyReplicasMaster) KeepConnected(stream grpc.BidiStreamingServer[mast
 	return stream.Context().Err()
 }
 
+// proxyTestMasterClient is a master client that knows hosts as the locations of volume 3.
+func proxyTestMasterClient(t *testing.T, hosts []string) *wdclient.MasterClient {
+	masterAddr := startFakeMasterServerForLeaderLookup(t, &proxyReplicasMaster{hosts: hosts})
+	masterClient := wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "test", cluster.FilerType,
+		pb.ServerAddress("localhost:0"), "", "", *pb.NewServiceDiscoveryFromMap(map[string]pb.ServerAddress{"master": masterAddr}))
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go masterClient.KeepConnectedToMaster(ctx)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if locations, _ := masterClient.GetLocations(3); len(locations) == len(hosts) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("volume 3 does not have all locations")
+		}
+	}
+	return masterClient
+}
+
 // A read goes on to the next replica. A write is sent once, as its body cannot
 // be read again.
 func TestProxyToVolumeServerReplicas(t *testing.T) {
@@ -908,21 +966,7 @@ func TestProxyToVolumeServerReplicas(t *testing.T) {
 		hosts = append(hosts, host)
 	}
 
-	masterAddr := startFakeMasterServerForLeaderLookup(t, &proxyReplicasMaster{hosts: hosts})
-	masterClient := wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "test", cluster.FilerType,
-		pb.ServerAddress("localhost:0"), "", "", *pb.NewServiceDiscoveryFromMap(map[string]pb.ServerAddress{"master": masterAddr}))
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go masterClient.KeepConnectedToMaster(ctx)
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if locations, _ := masterClient.GetLocations(3); len(locations) == len(hosts) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("volume 3 does not have both locations")
-		}
-	}
-
+	masterClient := proxyTestMasterClient(t, hosts)
 	fs := &FilerServer{
 		filer:       &filer.Filer{MasterClient: masterClient},
 		volumeGuard: security.NewGuard([]string{}, "", 10, "", 10, "", ""),
@@ -940,6 +984,40 @@ func TestProxyToVolumeServerReplicas(t *testing.T) {
 	fs.proxyToVolumeServer(w, httptest.NewRequest(http.MethodPost, "http://filer:8888/?proxyChunkId="+proxyTestFileId, strings.NewReader("chunk")), proxyTestFileId)
 	if w.Code != http.StatusInternalServerError || hits.Load() != 1 {
 		t.Errorf("write got %d after %d requests, want 500 after 1", w.Code, hits.Load())
+	}
+}
+
+// A read that breaks off is still counted as a proxied chunk.
+func TestProxiedChunkThatBreaksOffIsCounted(t *testing.T) {
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "10")
+		io.WriteString(w, "chunk")
+	}))
+	defer volume.Close()
+	host := volume.Listener.Addr().String()
+	defer proxySemaphores.Delete(host)
+	guard := security.NewGuard([]string{}, "", 0, "", 0, "", "")
+	fs := &FilerServer{
+		option:      &FilerOption{},
+		filer:       &filer.Filer{MasterClient: proxyTestMasterClient(t, []string{host})},
+		filerGuard:  guard,
+		volumeGuard: guard,
+	}
+	filerServer := httptest.NewServer(http.HandlerFunc(fs.filerHandler))
+	defer filerServer.Close()
+
+	requests := stats.FilerRequestCounter.WithLabelValues(stats.ChunkProxy, "200")
+	before := testutil.ToFloat64(requests)
+	resp, err := http.Get(filerServer.URL + "/?proxyChunkId=" + proxyTestFileId)
+	if err == nil {
+		_, err = io.ReadAll(resp.Body)
+		resp.Body.Close()
+	}
+	if err == nil {
+		t.Error("the client takes half of the chunk for all of it")
+	}
+	if counted := testutil.ToFloat64(requests) - before; counted != 1 {
+		t.Errorf("counted %v proxied chunks, want 1", counted)
 	}
 }
 

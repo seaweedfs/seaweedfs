@@ -22,6 +22,7 @@ use crate::storage::erasure_coding::ec_shard::{
 use crate::storage::erasure_coding::ec_volume::{
     ECJ_COMPACT_TMP_EXT, EcVolume, is_usable_ecx_file,
 };
+use crate::storage::io_error::is_full_disk;
 use crate::storage::needle_map::NeedleMapKind;
 use crate::storage::super_block::SUPER_BLOCK_SIZE;
 use crate::storage::types::*;
@@ -111,6 +112,15 @@ impl VolumePlace {
     /// Makes the files of the volume.
     pub fn create(&self, vid: VolumeId, spec: &VolumeSpec<'_>) -> Result<Volume, VolumeError> {
         finish_pending_swap_in(&self.directory, &self.idx_directory, spec.collection, vid)?;
+        let bases = [&self.directory, &self.idx_directory]
+            .map(|dir| volume_file_name(dir, spec.collection, vid));
+        // A link whose disk is away counts as well.
+        let had_files = bases.iter().any(|base| {
+            [".dat", ".idx", ".vif"].iter().any(|ext| {
+                !fs::symlink_metadata(format!("{base}{ext}"))
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            })
+        });
         Volume::new(
             &self.directory,
             &self.idx_directory,
@@ -124,7 +134,13 @@ impl VolumePlace {
                 &self.idx_directory,
                 &self.turned_read_only,
                 true,
-            )
+            );
+            if !had_files {
+                // The master goes on with another id, so nobody would use them again.
+                for base in &bases {
+                    let _ = remove_volume_files(base, false);
+                }
+            }
         })
     }
 
@@ -1860,14 +1876,7 @@ fn try_new_file(dir: &str) -> io::Result<()> {
             let _ = fs::remove_file(&path);
             Ok(())
         }
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-            ) =>
-        {
-            Ok(())
-        }
+        Err(e) if is_full_disk(&e) => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -3196,6 +3205,59 @@ mod tests {
         assert!(loc.find_volume(VolumeId(1)).is_some());
         assert!(loc.find_volume(VolumeId(99)).is_none());
         assert_eq!(loc.free_volume_count(), 9);
+    }
+
+    // Mirrors Go's TestAddVolumeThatFailsLeavesNoFiles.
+    #[cfg(unix)]
+    #[test]
+    fn test_create_volume_that_fails_leaves_no_files() {
+        let (data, idx) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let (dir, idx_dir) = (data.path(), idx.path().join("idx"));
+        let mut loc = DiskLocation::new(
+            dir.to_str().unwrap(),
+            idx_dir.to_str().unwrap(),
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(1.0),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut fails = |vid: u32| {
+            let spec = VolumeSpec::default();
+            loc.create_volume(VolumeId(vid), NeedleMapKind::InMemory, &spec)
+                .unwrap_err();
+        };
+        let link = |from: &std::path::Path, name: &str| {
+            std::os::unix::fs::symlink(dir.join("gone").join(name), from.join(name)).unwrap();
+        };
+
+        // The .dat is made first, then the index has nowhere to go.
+        fs::remove_dir_all(&idx_dir).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone"), &idx_dir).unwrap();
+        fails(1);
+        for ext in ["dat", "vif"] {
+            assert!(!dir.join(format!("1.{ext}")).exists(), "1.{ext} was left");
+        }
+
+        // What was there before the attempt stays, also beside the index.
+        fs::remove_file(&idx_dir).unwrap();
+        fs::create_dir(&idx_dir).unwrap();
+        let earlier = [dir.join("2.dat"), idx_dir.join("3.vif")];
+        for path in &earlier {
+            fs::write(path, "other data").unwrap();
+        }
+        link(&idx_dir, "2.idx");
+        link(&idx_dir, "3.idx");
+        fails(2);
+        fails(3);
+        for path in &earlier {
+            assert!(path.exists(), "{path:?} was removed");
+        }
+
+        // So does a link to a disk that is not mounted.
+        link(dir, "4.dat");
+        fails(4);
+        assert!(dir.join("4.dat").is_symlink());
     }
 
     #[test]
