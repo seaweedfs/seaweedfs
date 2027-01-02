@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -121,5 +122,66 @@ func TestRenameOfASharedObjectNeedsTheACLPermission(t *testing.T) {
 		w := httptest.NewRecorder()
 		s3a.RenameObjectHandler(w, asTagDenyWriter(r))
 		require.Equal(t, want, w.Code, "%s: %s", canned, w.Body.String())
+	}
+}
+
+// What replaces the source once the policies were checked does not move: it is what the
+// destination may not hold. The next rename is decided on it.
+func TestRenameMovesOnlyTheObjectThatWasChecked(t *testing.T) {
+	_, grants, _ := ParseCannedAclHeader("", "admin", "writer", "public-read", false)
+	acl, err := json.Marshal(grants)
+	require.NoError(t, err)
+	for name, tt := range map[string]struct{ source, destination, token string }{
+		"as stored":         {"source", "out/x", ""},
+		"with a token":      {"source", "out/x", "token-1"},
+		"with a type":       {"page.html", "out/page.txt", ""},
+		"with both of them": {"page.html", "out/page.txt", "token-1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s3a, filer := tagDenyServer(t, "", "s3:PutObject")
+			require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[{
+				"Effect":"Deny","Principal":"*","Action":"s3:PutObjectAcl","Resource":"arn:aws:s3:::b/out/*"}]}`))
+			from, to := "/buckets/b/"+tt.source, "/buckets/b/"+tt.destination
+			rename := func() *httptest.ResponseRecorder {
+				r := objectRequest(http.MethodPut, tt.destination, "renameObject", "")
+				r.Header.Set(s3_constants.AmzRenameSource, tt.source)
+				if tt.token != "" {
+					r.Header.Set(s3_constants.AmzClientToken, tt.token)
+				}
+				r = asTagDenyWriter(r)
+				identity := s3_constants.GetIdentityFromContext(r).(*Identity)
+				identity.Actions = append(identity.Actions, "WriteAcp:b")
+				w := httptest.NewRecorder()
+				s3a.RenameObjectHandler(w, r)
+				return w
+			}
+
+			filer.mu.Lock()
+			filer.entries[from] = &filer_pb.Entry{Name: tt.source, Attributes: &filer_pb.FuseAttributes{}, Content: []byte("private")}
+			filer.beforeRename = func(entries map[string]*filer_pb.Entry) {
+				entries[from] = &filer_pb.Entry{Name: tt.source, Attributes: &filer_pb.FuseAttributes{}, Content: []byte("public"),
+					Extended: map[string][]byte{s3_constants.ExtAmzOwnerKey: []byte("writer"), s3_constants.ExtAmzAclKey: acl}}
+			}
+			filer.mu.Unlock()
+			w := rename()
+			require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+			require.True(t, strings.Contains(w.Body.String(), "ConditionalRequestConflict"), w.Body.String())
+			require.Nil(t, filer.entry(to))
+			require.Equal(t, "public", string(filer.entry(from).GetContent()))
+
+			filer.mu.Lock()
+			filer.beforeRename = nil
+			filer.mu.Unlock()
+			w = rename()
+			require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+			require.Nil(t, filer.entry(to))
+
+			filer.mu.Lock()
+			filer.entries[from] = &filer_pb.Entry{Name: tt.source, Attributes: &filer_pb.FuseAttributes{}, Content: []byte("private")}
+			filer.mu.Unlock()
+			w = rename()
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Equal(t, "private", string(filer.entry(to).GetContent()))
+		})
 	}
 }
