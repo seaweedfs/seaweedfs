@@ -2,6 +2,8 @@ package plugin
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -189,4 +191,59 @@ func requireLaneRestsWithout(t *testing.T, p *Plugin, worker *concurrentLaneWork
 	time.Sleep(100 * time.Millisecond)
 	require.Equal(t, before, p.snapshotLaneLoopState(ls).lastIterationCompleted, "the lane does not rest without a worker")
 	require.Equal(t, due, p.earliestLaneDetectionAt(LaneIceberg, nil))
+}
+
+// The lane rests when the stored config or descriptor of a job type that is due cannot be
+// read, and the job type runs again once it can.
+func TestLaneRestsWhenAJobTypeCannotBeRead(t *testing.T) {
+	for _, fileName := range []string{configPBFileName, descriptorPBFileName} {
+		t.Run(fileName, func(t *testing.T) {
+			p, err := New(Options{DataDir: t.TempDir(), ClusterContextProvider: func(context.Context) (*plugin_pb.ClusterContext, error) {
+				return &plugin_pb.ClusterContext{}, nil
+			}})
+			require.NoError(t, err)
+			t.Cleanup(p.Shutdown)
+			require.NoError(t, p.store.SaveDescriptor(shortJobType, &plugin_pb.JobTypeDescriptor{JobType: shortJobType, DescriptorVersion: 1}))
+			require.NoError(t, p.SaveJobTypeConfig(&plugin_pb.PersistedJobTypeConfig{
+				JobType:      shortJobType,
+				AdminRuntime: &plugin_pb.AdminRuntimeConfig{Enabled: true, DetectionIntervalMinutes: 60},
+			}))
+			path := filepath.Join(p.BaseDir(), jobTypesDirName, shortJobType, fileName)
+			readable, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path, []byte{0xff, 0xff, 0xff}, defaultFilePerm))
+
+			worker := &concurrentLaneWorker{detections: map[string]chan struct{}{shortJobType: make(chan struct{}, 100)}}
+			session := &streamSession{workerID: "worker-a", outgoing: make(chan *plugin_pb.AdminToWorkerMessage, 16), done: make(chan struct{})}
+			p.putSession(session)
+			go worker.serve(p, session)
+			p.registry.UpsertFromHello(&plugin_pb.WorkerHello{WorkerId: "worker-a", Capabilities: []*plugin_pb.JobTypeCapability{
+				{JobType: shortJobType, CanDetect: true, MaxDetectionConcurrency: 1},
+			}})
+			ls := p.lanes[LaneIceberg]
+
+			setNextDetection(p, shortJobType, time.Now().UTC().Add(-time.Second))
+			require.Eventually(t, func() bool {
+				return time.Until(p.earliestLaneDetectionAt(LaneIceberg, nil)) > LaneIdleSleep(LaneIceberg)/2
+			}, 2*time.Second, time.Millisecond, "the detection stays due, so the lane does not rest")
+			require.Eventually(t, func() bool {
+				before := p.snapshotLaneLoopState(ls).lastIterationCompleted
+				time.Sleep(100 * time.Millisecond)
+				return before.Equal(p.snapshotLaneLoopState(ls).lastIterationCompleted)
+			}, 5*time.Second, time.Millisecond, "the lane does not rest")
+
+			later := time.Now().UTC().Add(time.Hour)
+			// does not wake the lane, whose pass could postpone the detection set below
+			p.schedulerMu.Lock()
+			p.nextDetectionAt[shortJobType] = later
+			p.schedulerMu.Unlock()
+			p.collectDueJobTypes(ls, []string{shortJobType})
+			require.Equal(t, later, p.earliestLaneDetectionAt(LaneIceberg, nil), "a detection that is not due keeps its time")
+			require.Empty(t, worker.detections[shortJobType])
+
+			require.NoError(t, os.WriteFile(path, readable, defaultFilePerm))
+			setNextDetection(p, shortJobType, time.Now().UTC())
+			awaitSignal(t, "detection once the file can be read", worker.detections[shortJobType])
+		})
+	}
 }
