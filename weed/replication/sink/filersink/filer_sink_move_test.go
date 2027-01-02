@@ -790,6 +790,40 @@ func TestRotatedFileKeepsItsContent(t *testing.T) {
 			require.Equal(t, []string{moveChunk("a", 0).FileId, moveChunk("b", 1).FileId}, target.sourcesAt("/dst/log.1"))
 		})
 	}
+	for _, kind := range []string{"inline", "empty", "folded"} {
+		t.Run("the next file has an older mtime, and the first is "+kind, func(t *testing.T) {
+			ids := ""
+			if kind == "folded" {
+				ids = "ab"
+			}
+			held, next := numbered(sourceFile("log", 100, 100, ids), 1), numbered(sourceFile("log", 40, 40, "x"), 2)
+			if kind == "inline" {
+				held.Content = []byte("first")
+			}
+			old := proto.Clone(held).(*filer_pb.Entry)
+			old.Attributes.Mtime, old.Attributes.Ctime = 50, 210
+			moved := proto.Clone(old).(*filer_pb.Entry)
+			moved.Name = "log.1"
+			target, fs := newMoveCluster(t, func(dir, name string) (*filer_pb.Entry, error) {
+				if name == "log" {
+					return next, nil
+				}
+				return liveAt(moved)(dir, name)
+			})
+			onTarget := copyOf(held)
+			if kind == "folded" {
+				onTarget = foldedBy(t, target, onTarget)
+			}
+			target.put("/dst", onTarget)
+			require.NoError(t, fs.MoveEntry("/dst/log", "/dst/log.1", old, moved, nil))
+			require.NoError(t, fs.CreateEntry("/dst/log", next, nil))
+			require.Equal(t, []string{moveChunk("x", 0).FileId}, target.sourcesAt("/dst/log"))
+			first := target.at("/dst/log.1")
+			require.NotNil(t, first)
+			require.Equal(t, held.Content, first.Content)
+			require.Equal(t, len(onTarget.Chunks), len(first.Chunks))
+		})
+	}
 	t.Run("a symlink has the name of an empty file now", func(t *testing.T) {
 		empty := numbered(sourceFile("old", 50, 50, ""), 5)
 		target, fs := newMoveCluster(t, liveAt(empty))
