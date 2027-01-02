@@ -2414,13 +2414,14 @@ gives up). If the volume was already reopened in this boot, or you are unsure, i
 above.
 
 **A replica of a `sync-quorum` or `sync-all` volume.** It reports `io_error` while it serves too, and `NotReadyReason` in its status names the
-error. If it was the primary, blockmaster makes another replica the primary, as after the loss of its host. The process stays up, but it serves
-nothing and cannot become the primary. The rule above is for this replica: do not start it again in the same host boot. The volume goes on with
+error. If it was the primary, and the others can go on without it (below), blockmaster makes another replica the primary, as after the loss of its
+host. The process stays up, but it serves nothing and cannot become the primary. The rule above is for this replica: do not start it again in the same host boot. The volume goes on with
 the others.
 
-A primary steps down only when its peers can replace it: one healthy peer in `/status/peers` with two copies or `sync-all`, both with three copies
-and `sync-quorum`. Until then it stays the primary, like the only copy of a volume: its reads go on, each write fails, and `LocalWrites.State` reads
-`failed`. A replica that was away and lacks writes does not catch up from a primary in this state. Copy the data off while the reads go on.
+A primary steps down only when its peers can replace it and take writes without it: both are healthy in `/status/peers`, with three copies and
+`sync-quorum`. Until then it stays the primary, like the only copy of a volume: its reads go on, each write fails, and `LocalWrites.State` reads
+`failed`. With two copies, or `sync-all`, it always stays: every write needs this replica, so none would be acknowledged on another one either. A
+replica that was away and lacks writes does not catch up from a primary in this state. Copy the data off while the reads go on.
 
 ## 11. Waits an operator meets
 

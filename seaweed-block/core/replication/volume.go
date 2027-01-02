@@ -1767,12 +1767,14 @@ func (v *ReplicationVolume) LocalStoreStopped() error {
 	return nil
 }
 
-// AnotherCanTakeOver reports whether so many peers are up to date that
-// blockmaster, which asks the peers alone, finds every acknowledged write on one
-// of them (its unknownFrontierSurvivorsNeeded). It counts all replicas of the
-// volume, so also one that is no peer yet because it has no address. It is false
-// where no peer has to acknowledge a write: a volume's only copy, and
-// best-effort.
+// AnotherCanTakeOver reports whether the volume can go on without this replica.
+// So many peers are up to date that blockmaster, which asks the peers alone,
+// finds every acknowledged write on one of them (its
+// unknownFrontierSurvivorsNeeded), and that the others are enough to acknowledge
+// the writes of that one. With two copies, or under sync-all, each write needs
+// this replica too: it is false there. It counts all replicas of the volume, so
+// also one that is no peer yet because it has no address. It is false where no
+// peer has to acknowledge a write: a volume's only copy, and best-effort.
 func (v *ReplicationVolume) AnotherCanTakeOver(replicas int) bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -1789,7 +1791,7 @@ func (v *ReplicationVolume) AnotherCanTakeOver(replicas int) bool {
 			upToDate++
 		}
 	}
-	return upToDate > n-acks
+	return acks > 0 && upToDate > max(n-acks, acks)
 }
 
 // applyExpectedStoresLocked sets each kept peer's expected store from its
