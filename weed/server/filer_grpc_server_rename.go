@@ -524,7 +524,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	// a SQL store keeps the transaction in the context and refuses calls
 	// through it once committed; the work after the commit uses this one
 	afterCommitCtx := ctx
-	effects, err := fs.runRenameTransaction(ctx, oldPath, req.Signatures, func(ctx context.Context, effects *renameEffects) (bool, error) {
+	effects, err := fs.runRenameTransaction(ctx, oldPath, newParent.Child(req.NewName), req.Signatures, func(ctx context.Context, effects *renameEffects) (bool, error) {
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err == nil {
 			oldEntry, err = fs.fileToMove(ctx, oldEntry)
@@ -701,7 +701,7 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	var shown *renameResponseSender
 	// Without the client's signature, so that it is sent the events of a rename
 	// that fails: it may have missed some of the responses.
-	effects, err := fs.runRenameTransaction(afterCommitCtx, oldPath, nil, func(ctx context.Context, effects *renameEffects) (bool, error) {
+	effects, err := fs.runRenameTransaction(afterCommitCtx, oldPath, newParent.Child(req.NewName), nil, func(ctx context.Context, effects *renameEffects) (bool, error) {
 		held, shown = nil, nil
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err == nil {
@@ -860,12 +860,14 @@ type renameEffects struct {
 // the transaction, it runs again in a new one, which reads that write and
 // moves it along instead of failing the rename. The signatures are for the
 // events of a rename that fails (endFailedRename).
-func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath util.FullPath, signatures []int32, attempt func(ctx context.Context, effects *renameEffects) (retryable bool, err error)) (*renameEffects, error) {
+func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath, newPath util.FullPath, signatures []int32, attempt func(ctx context.Context, effects *renameEffects) (retryable bool, err error)) (*renameEffects, error) {
 	for n := 1; ; n++ {
 		txCtx, err := fs.filer.BeginTransaction(ctx)
 		if err != nil {
 			return nil, err
 		}
+		newDir, _ := newPath.DirAndName()
+		fs.filer.PrefetchEntries(txCtx, oldPath, newPath, util.FullPath(newDir)) // each is looked up
 		effects := &renameEffects{}
 		retryable, err := attempt(txCtx, effects)
 		if err != nil {

@@ -133,6 +133,23 @@ func (store *TikvStore) FindEntry(ctx context.Context, path util.FullPath) (*fil
 	return entry, nil
 }
 
+var _ filer.PrefetchingStore = (*TikvStore)(nil)
+
+// PrefetchEntries: the transaction's snapshot keeps the answers, as for get. TiKV is asked
+// once for each region the keys are in, at the same time.
+func (store *TikvStore) PrefetchEntries(ctx context.Context, paths []util.FullPath) error {
+	txn, ok := ctx.Value("tx").(*txnkv.KVTxn)
+	if !ok {
+		return nil
+	}
+	keys := make([][]byte, len(paths))
+	for i, path := range paths {
+		keys[i] = store.generateKey(path.DirAndName())
+	}
+	_, err := txn.BatchGet(ctx, keys)
+	return err
+}
+
 func (store *TikvStore) DeleteEntry(ctx context.Context, path util.FullPath) error {
 	dir, name := path.DirAndName()
 	key := store.generateKey(dir, name)
