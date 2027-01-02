@@ -177,7 +177,7 @@ func (fs *FilerServer) forwardDeleteEntry(ctx context.Context, req *filer_pb.Del
 		glog.V(2).InfofCtx(ctx, "DeleteEntry %s: forwarding to owner %s", fullpath, owner)
 		req.IsMoved = true
 		return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
-			forwarded, e := client.DeleteEntry(withCallerAuthContext(ctx), req)
+			forwarded, e := client.DeleteEntry(fs.withCallerAuthContext(ctx), req)
 			if e != nil {
 				return e
 			}
@@ -220,7 +220,7 @@ func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.A
 		glog.V(2).InfofCtx(ctx, "AppendToEntry %s: forwarding to owner %s", key, owner)
 		req.IsMoved = true
 		return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
-			forwarded, e := appendOnOwner(ctx, client, req, sharesStore)
+			forwarded, e := appendOnOwner(fs.withCallerAuthContext(ctx), client, req, sharesStore)
 			if e != nil {
 				return e
 			}
@@ -249,7 +249,7 @@ func appendOnOwner(ctx context.Context, client filer_pb.SeaweedFilerClient, req 
 	conditions := !sharesStore && (req.GetMustExist() || req.GetExpectedInode() != 0)
 	deadline := time.Now().Add(notWriteOwnerRetrySlack)
 	for wait := notWriteOwnerRetryWait; ; wait = min(2*wait, 10*notWriteOwnerRetryWait) {
-		resp, err := client.AppendToEntry(withCallerAuthContext(ctx), req)
+		resp, err := client.AppendToEntry(ctx, req)
 		if c := status.Code(err); !conditions || c != codes.NotFound && c != codes.FailedPrecondition || time.Now().Add(wait).After(deadline) {
 			return resp, err
 		}
@@ -332,7 +332,7 @@ func (fs *FilerServer) forwardAtomicRenameEntry(ctx context.Context, req *filer_
 		glog.V(2).InfofCtx(ctx, "AtomicRenameEntry %s: forwarding to %s, owner of %s", oldPath, owner, routePath)
 		req.IsMoved = true
 		return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
-			forwarded, e := client.AtomicRenameEntry(withCallerAuthContext(ctx), req)
+			forwarded, e := client.AtomicRenameEntry(fs.withCallerAuthContext(ctx), req)
 			if e != nil {
 				return e
 			}
@@ -400,7 +400,7 @@ func (fs *FilerServer) checkTargetOwner(oldPath, routePath util.FullPath, owner 
 // relays its responses.
 func (fs *FilerServer) relayStreamRenameEntry(ctx context.Context, req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, target pb.ServerAddress, client filer_pb.SeaweedFilerClient) error {
 	req.IsMoved = true
-	forwarded, err := client.StreamRenameEntry(withCallerAuthContext(ctx), req)
+	forwarded, err := client.StreamRenameEntry(fs.withCallerAuthContext(ctx), req)
 	if err != nil {
 		return err
 	}

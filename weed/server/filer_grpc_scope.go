@@ -164,6 +164,21 @@ func (s *filerGrpcScope) verificationKeys() (security.SigningKey, security.Signi
 	return nil, nil
 }
 
+// reissueForPeer is security.ReissueForPeer for what resolve accepts.
+func (s *filerGrpcScope) reissueForPeer(token security.EncodedJwt) security.PeerTokenSigner {
+	key, previous := s.verificationKeys()
+	keys := []security.SigningKey{key, previous}
+	if s.cfg.adminKeys != nil {
+		adminKey, previousAdminKey := s.cfg.adminKeys()
+		keys = append(keys, adminKey, previousAdminKey)
+	}
+	leeway := time.Duration(0)
+	if s.cfg.leeway != nil && s.cfg.leeway() > 0 {
+		leeway = s.cfg.leeway()
+	}
+	return security.ReissueForPeer(token, leeway, keys...)
+}
+
 func (s *filerGrpcScope) proven(sc *scope, chunkAuth map[string]string, fid, collection string) bool {
 	raw := chunkAuth[fid]
 	if raw == "" {

@@ -41,7 +41,7 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 		if handled, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
 			req.IsMoved = true
 			return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
-				forwarded, e := client.LinkEntry(withCallerAuthContext(ctx), req)
+				forwarded, e := client.LinkEntry(fs.withCallerAuthContext(ctx), req)
 				if e != nil {
 					return e
 				}

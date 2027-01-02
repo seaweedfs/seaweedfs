@@ -333,7 +333,7 @@ func (fs *FilerServer) forwardCreateEntry(ctx context.Context, req *filer_pb.Cre
 		glog.V(2).InfofCtx(ctx, "CreateEntry %s: forwarding to owner %s", fullpath, owner)
 		fs.moveCreate(req, owner)
 		return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
-			forwarded, e := client.CreateEntry(withCallerAuthContext(ctx), req)
+			forwarded, e := client.CreateEntry(fs.withCallerAuthContext(ctx), req)
 			if e != nil {
 				return e
 			}
@@ -807,7 +807,7 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			glog.V(2).InfofCtx(ctx, "ObjectTransaction %s: forwarding to owner %s", req.LockKey, owner)
 			return fs.callWriteOwner(ctx, false, req.RouteKey, owner, func(client filer_pb.SeaweedFilerClient) error {
 				var e error
-				resp, e = client.ObjectTransaction(withCallerAuthContext(ctx), forwarded)
+				resp, e = client.ObjectTransaction(fs.withCallerAuthContext(ctx), forwarded)
 				if e == nil {
 					fs.awaitOwnerEvents(ctx, owner, resp.GetLogTsNs())
 				}
@@ -2187,7 +2187,7 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 			glog.V(2).InfofCtx(ctx, "UpdateEntry %s: forwarding to owner %s", fullpath, owner)
 			req.IsMoved = true
 			return fs.callWriteOwner(sendCtx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
-				forwarded, e := client.UpdateEntry(withCallerAuthContext(sendCtx), req)
+				forwarded, e := client.UpdateEntry(fs.withCallerAuthContext(sendCtx), req)
 				if e != nil {
 					return e
 				}
