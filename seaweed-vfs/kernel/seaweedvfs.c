@@ -3418,7 +3418,17 @@ static int swvfs_dist_lock(struct file *file, struct file_lock *fl,
 			 * Drop this inode's cache so reads under the lock
 			 * re-fetch (same actions as a pushed invalidation). */
 			swvfs_drop_cached(file_inode(file));
-			return locks_lock_file_wait(file, fl); /* record locally */
+			err = locks_lock_file_wait(file, fl); /* record locally */
+			if (err && is_flock) {
+				/* Without a local lock no close would release it. */
+				struct file_lock held;
+
+				locks_init_lock(&held);
+				locks_copy_lock(&held, fl);
+				SWVFS_FL_TYPE(&held) = F_UNLCK;
+				swvfs_dist_lock(file, &held, true, false, false);
+			}
+			return err;
 		}
 		if (err == -EAGAIN && blocking) {
 			if (msleep_interruptible(50))
