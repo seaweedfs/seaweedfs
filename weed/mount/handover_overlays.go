@@ -16,7 +16,9 @@ import (
 //	atimeMap, dirMtimeMap      cross (bounded, 8192 each): overlays on the attributes the
 //	                           kernel sees; dropped, times would step back to the filer's.
 //	peerDirTimes, movedDirs    dropped: every directory shows times from the takeover on
-//	                           (dirTimesFrom), which are later.
+//	                           (dirTimesFrom). Those are earlier than one from a filer
+//	                           whose clock is ahead, but a client lists again for any
+//	                           other time, not only for a later one.
 //	removedDirs                crosses: the only copy of a removed directory's entry, which
 //	                           serves fstat on a descriptor still open until the final forget.
 //	writebackContentErrors     crosses, set flags only (writeback mode): the sticky refusal of
