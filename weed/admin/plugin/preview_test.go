@@ -51,7 +51,7 @@ func TestRequestObjectPreviewReturnsTheWorkersRows(t *testing.T) {
 	}
 	results := make(chan result, 1)
 	go func() {
-		response, err := pluginSvc.RequestObjectPreview(context.Background(), objectID, "LANCE", 2)
+		response, err := pluginSvc.RequestObjectPreview(context.Background(), "", objectID, "LANCE", 2)
 		results <- result{response, err}
 	}()
 
@@ -109,7 +109,7 @@ func TestRequestObjectPreviewSurfacesTheWorkersError(t *testing.T) {
 
 	errs := make(chan error, 1)
 	go func() {
-		_, err := pluginSvc.RequestObjectPreview(context.Background(), objectID, "LANCE", 10)
+		_, err := pluginSvc.RequestObjectPreview(context.Background(), "", objectID, "LANCE", 10)
 		errs <- err
 	}()
 
@@ -141,7 +141,7 @@ func TestRequestObjectPreviewNeedsAnObservation(t *testing.T) {
 	t.Parallel()
 	pluginSvc, _ := previewPlugin(t, "lance-worker-1")
 
-	_, err := pluginSvc.RequestObjectPreview(context.Background(), []string{"vectors", "ml", "nothing"}, "LANCE", 10)
+	_, err := pluginSvc.RequestObjectPreview(context.Background(), "", []string{"vectors", "ml", "nothing"}, "LANCE", 10)
 	if err == nil || !strings.Contains(err.Error(), "described") {
 		t.Fatalf("error = %v, want one naming the missing description", err)
 	}
@@ -154,7 +154,7 @@ func TestRequestObjectPreviewNeedsAConnectedWorker(t *testing.T) {
 	pluginSvc, _ := previewPlugin(t, "lance-worker-1")
 	observeObject(pluginSvc, "lance-worker-gone", objectID)
 
-	_, err := pluginSvc.RequestObjectPreview(context.Background(), objectID, "LANCE", 10)
+	_, err := pluginSvc.RequestObjectPreview(context.Background(), "", objectID, "LANCE", 10)
 	if err == nil || !strings.Contains(err.Error(), "not connected") {
 		t.Fatalf("error = %v, want one naming the absent worker", err)
 	}
@@ -175,7 +175,7 @@ func TestObjectPreviewResponseRacesShutdown(t *testing.T) {
 		observeObject(pluginSvc, workerID, objectID)
 
 		go func() {
-			_, _ = pluginSvc.RequestObjectPreview(context.Background(), objectID, "LANCE", 10)
+			_, _ = pluginSvc.RequestObjectPreview(context.Background(), "", objectID, "LANCE", 10)
 		}()
 		request := <-session.outgoing
 

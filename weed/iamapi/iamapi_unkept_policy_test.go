@@ -82,7 +82,7 @@ func TestRefusedManagedPolicyDoesNotFailOtherWrites(t *testing.T) {
 	old := samplePolicyDocument("arn:aws:s3:::bkt")
 	old.Version = ""
 	fake.setBundle(t, Policies{Policies: map[string]policy_engine.PolicyDocument{"old": old}})
-	require.NoError(t, configure.moveLegacyPolicies(context.Background()))
+	require.NoError(t, configure.moveLegacyPolicies(context.Background(), ""))
 
 	var policies Policies
 	require.NoError(t, configure.GetPolicies(&policies))
@@ -99,7 +99,7 @@ func TestRefusedManagedPolicyDoesNotFailOtherWrites(t *testing.T) {
 	assert.Contains(t, policies.Policies, "old")
 
 	store.down = true
-	assert.Error(t, configure.moveLegacyPolicies(context.Background()), "the filer did not refuse the old policy")
+	assert.Error(t, configure.moveLegacyPolicies(context.Background(), ""), "the filer did not refuse the old policy")
 	store.down = false
 
 	delete(policies.Policies, "old")

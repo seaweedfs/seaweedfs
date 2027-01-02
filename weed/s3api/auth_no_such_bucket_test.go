@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 
@@ -153,6 +154,57 @@ func TestRefineDenialAnonymousLearnsNothing(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, code, b)
 	}
 	assert.Empty(t, f.lookups, "anonymous traffic never drives a bucket lookup")
+}
+
+// An unsigned DeleteObjects gets the same answer for an existing and a missing
+// bucket, unless it may write to the bucket or delete one of its keys.
+func TestAnonymousDeleteObjectsLearnsNothing(t *testing.T) {
+	const publicTmp = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::warehouse/tmp/*"}]}`
+	prefixes := []string{"Write:warehouse/tmp/*", "Write:missing/tmp/*"}
+	for _, c := range []struct {
+		name              string
+		actions, keys     []string
+		policy            string
+		loadErr           s3err.ErrorCode
+		existing, missing int
+	}{
+		{name: "no grant, no key", existing: http.StatusForbidden, missing: http.StatusForbidden},
+		{name: "no grant", actions: []string{"Read:downloads"}, keys: []string{"keep"}, existing: http.StatusForbidden, missing: http.StatusForbidden},
+		{name: "no grant, keys that name no object", keys: []string{"", "/", "../x"}, existing: http.StatusForbidden, missing: http.StatusForbidden},
+		{name: "another bucket", actions: []string{"Write:uploads"}, keys: []string{"keep"}, existing: http.StatusForbidden, missing: http.StatusForbidden},
+		{name: "prefix, key outside", actions: prefixes, keys: []string{"keep"}, existing: http.StatusForbidden, missing: http.StatusForbidden},
+		{name: "prefix, a key inside", actions: prefixes, keys: []string{"keep", "tmp/a"}, existing: http.StatusOK, missing: http.StatusNotFound},
+		{name: "policy, key outside", keys: []string{"keep"}, policy: publicTmp, existing: http.StatusForbidden, missing: http.StatusForbidden},
+		{name: "policy, a key inside", keys: []string{"keep", "tmp/a"}, policy: publicTmp, existing: http.StatusOK, missing: http.StatusForbidden},
+		{name: "bucket, no key", actions: []string{"Write:warehouse"}, existing: http.StatusOK, missing: http.StatusForbidden},
+		{name: "policy not loaded", keys: []string{"keep"}, policy: publicTmp, loadErr: s3err.ErrServiceUnavailable, existing: http.StatusServiceUnavailable, missing: http.StatusServiceUnavailable},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			env := newDeleteChecksumTestEnv(t, false)
+			env.seed("keep")
+			env.seed("tmp/a")
+			iam := &IdentityAccessManagement{hashes: make(map[string]*sync.Pool), hashCounters: make(map[string]*int32)}
+			require.NoError(t, iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+				Identities: []*iam_pb.Identity{{Name: s3_constants.AccountAnonymousId, Actions: c.actions}},
+			}))
+			if c.policy != "" {
+				iam.policyEngine = NewBucketPolicyEngine()
+				require.NoError(t, iam.policyEngine.engine.SetBucketPolicy("warehouse", c.policy))
+				iam.primeBucketForIAM = func(string) s3err.ErrorCode { return c.loadErr }
+				env.s3a.policyEngine = iam.policyEngine
+			}
+			env.s3a.iam = iam
+
+			for bucket, want := range map[string]int{"warehouse": c.existing, "missing": c.missing} {
+				req := newDeleteChecksumRequest(t, "http://127.0.0.1:9000/"+bucket+"?delete", deleteObjectsBody(c.keys...))
+				rec := httptest.NewRecorder()
+				iam.Auth(env.s3a.DeleteMultipleObjectsHandler, s3_constants.ACTION_WRITE)(rec, mux.SetURLVars(req, map[string]string{"bucket": bucket}))
+				assert.Equal(t, want, rec.Code, "%s: %s", bucket, rec.Body.String())
+			}
+			assert.True(t, env.exists("keep"))
+			assert.Equal(t, !slices.Contains(c.keys, "tmp/a"), env.exists("tmp/a"), "only a key the caller may delete goes")
+		})
+	}
 }
 
 // A client certificate identity gets the same answers as a signed caller,

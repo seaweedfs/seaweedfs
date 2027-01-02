@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -202,6 +203,9 @@ func (s *tableState) loadMetadata(ctx context.Context, client filer_pb.SeaweedFi
 	content, err := readEntryContent(ctx, client, entry, s.MetadataLocation)
 	if err != nil {
 		return fmt.Errorf("load metadata file %s: %w", s.MetadataLocation, err)
+	}
+	if content, err = repl_util.DecryptContent(singleFilerClient{client: client}, content, entry); err != nil {
+		return fmt.Errorf("decrypt metadata file %s: %w", s.MetadataLocation, err)
 	}
 	meta, err := s3tables.ParseTableMetadata(content)
 	if err != nil {
@@ -792,6 +796,24 @@ func setTableMetadata(entry *filer_pb.Entry, expectedVersion int, expectedToken 
 		return fmt.Errorf("table %s is now table %s, not %s", entry.Name, stored, staged)
 	}
 	metadataObj["fullMetadata"] = newFullMetadata
+	if len(newFullMetadata) > s3tables.MaxRequestBodySize {
+		// As in a commit of the catalog, the record names the file only.
+		delete(metadataObj, "fullMetadata")
+		if id := icebergTableUUID(newFullMetadata); id != "" && !s3tables.SameTableUUID(storedTableUUID(metadataObj), id) {
+			var iceberg s3tables.IcebergMetadata
+			if raw, ok := metadataObj["iceberg"]; ok {
+				if err := json.Unmarshal(raw, &iceberg); err != nil {
+					return fmt.Errorf("unmarshal metadata object: %w", err)
+				}
+			}
+			iceberg.TableUUID = id
+			raw, err := json.Marshal(iceberg)
+			if err != nil {
+				return fmt.Errorf("marshal metadata object: %w", err)
+			}
+			metadataObj["iceberg"] = raw
+		}
+	}
 	metadataJSON, err := json.Marshal(metadataObj)
 	if err != nil {
 		return fmt.Errorf("marshal metadata object: %w", err)

@@ -10,6 +10,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -41,6 +42,8 @@ type SftpServer struct {
 
 	uploadsMu sync.Mutex
 	uploads   map[string][]*SeaweedSftpFileWriter
+
+	sessions atomic.Int32 // open on the connection
 }
 
 // NewSftpServer constructs the server for an authenticated Principal.
@@ -74,6 +77,9 @@ func (fs *SftpServer) principalName() string {
 // This implements chroot-like behavior where the user's home directory
 // becomes their root.
 func (fs *SftpServer) toAbsolutePath(userPath string) (string, error) {
+	if len(userPath) > maxPathLength {
+		return "", fmt.Errorf("%w: a path of %d bytes is too long", sftp.ErrSSHFxBadMessage, len(userPath))
+	}
 	// util.FullPath would turn invalid bytes into "_" and act on another entry
 	if !utf8.ValidString(userPath) {
 		return "", fmt.Errorf("%w: path %q is not valid UTF-8", sftp.ErrSSHFxBadMessage, userPath)

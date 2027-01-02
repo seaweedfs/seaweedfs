@@ -9,6 +9,7 @@ on:
       - 'weed/server/filer_grpc_server_mount_peer.go'
       - 'weed/pb/mount_peer.proto'
       - 'weed/pb/filer.proto'
+      - '!weed/**/*_test.go'
       - 'test/fuse_p2p/**'
       - '.github/workflows/fuse-p2p-integration.yml'
       - '.github/actions/fix-fusermount-setuid/**'
@@ -21,6 +22,7 @@ on:
       - 'weed/server/filer_grpc_server_mount_peer.go'
       - 'weed/pb/mount_peer.proto'
       - 'weed/pb/filer.proto'
+      - '!weed/**/*_test.go'
       - 'test/fuse_p2p/**'
       - '.github/actions/fix-fusermount-setuid/**'
 

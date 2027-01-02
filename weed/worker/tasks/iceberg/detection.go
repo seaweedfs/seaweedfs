@@ -706,12 +706,13 @@ func compactionEligibility(
 
 	var allEntries []iceberg.ManifestEntry
 	var dvs *deletionVectorSet
+	var reader s3tables.ManifestReader
 	for _, mf := range dataManifests {
 		manifestData, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, mf.FilePath())
 		if err != nil {
 			return false, time.Time{}, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
 		}
-		entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, schema)
+		entries, err := reader.ReadManifest(mf, manifestData, true, specsByID, schema)
 		if err != nil {
 			return false, time.Time{}, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
 		}
@@ -732,7 +733,7 @@ func compactionEligibility(
 			if err != nil {
 				return false, time.Time{}, fmt.Errorf("read delete manifest %s: %w", mf.FilePath(), err)
 			}
-			entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, schema)
+			entries, err := reader.ReadManifest(mf, manifestData, true, specsByID, schema)
 			if err != nil {
 				return false, time.Time{}, fmt.Errorf("parse delete manifest %s: %w", mf.FilePath(), err)
 			}

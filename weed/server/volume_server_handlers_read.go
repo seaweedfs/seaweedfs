@@ -270,7 +270,12 @@ func relayResponse(w http.ResponseWriter, response *http.Response) {
 	w.WriteHeader(response.StatusCode)
 	buf := mem.Allocate(128 * 1024)
 	defer mem.Free(buf)
-	io.CopyBuffer(w, response.Body, buf)
+	if _, err := io.CopyBuffer(w, response.Body, buf); err != nil && response.Request.Context().Err() == nil {
+		// Without a Content-Length, as of an answer decompressed on the way, the
+		// client would take what it got for all of it.
+		glog.V(0).Infof("relay the answer to %s: %v", redactedURL(response.Request), err)
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // notModified checks If-Modified-Since only when there is no If-None-Match
@@ -581,7 +586,7 @@ func conditionallyResizeImages(originalDataReaderSeeker io.ReadSeeker, ext strin
 	}
 	width, height, mode, shouldResize := shouldResizeImages(ext, r)
 	if shouldResize {
-		rs, _, _ = images.Resized(ext, originalDataReaderSeeker, width, height, mode)
+		rs, _, _ = images.Resized(r.Context(), ext, originalDataReaderSeeker, width, height, mode)
 	}
 	return rs
 }
@@ -608,7 +613,7 @@ func conditionallyCropImages(originalDataReaderSeeker io.ReadSeeker, ext string,
 	x1, y1, x2, y2, shouldCrop := shouldCropImages(ext, r)
 	if shouldCrop {
 		var err error
-		rs, err = images.Cropped(ext, rs, x1, y1, x2, y2)
+		rs, err = images.Cropped(r.Context(), ext, rs, x1, y1, x2, y2)
 		if err != nil {
 			glog.Errorf("Cropping images error: %s", err)
 		}

@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 )
 
 // fullSaveStore saves the groups of a configuration, as filer_etc does and the memory store does
@@ -201,4 +202,44 @@ func TestIamGrpc_PutConfigurationWhenStoredGroupsCannotBeRead(t *testing.T) {
 	_, err = store.GetGroup(context.Background(), "eng")
 	require.NoError(t, err)
 	require.Equal(t, []string{"rw"}, store.inline(t, "ops"))
+}
+
+func TestIamGrpc_ChangeGroup(t *testing.T) {
+	s, store, _ := newFullSaveTest(t)
+	ctx := iamAdminTestContext()
+	change := func(stored, group *iam_pb.Group) error {
+		_, err := s.ChangeGroup(ctx, &iam_pb.ChangeGroupRequest{Stored: stored, Group: group})
+		return err
+	}
+	empty := &iam_pb.Group{Name: "devs"}
+	members := &iam_pb.Group{Name: "devs", Members: []string{"alice"}}
+
+	// A new group starts without what an earlier one of the name has left.
+	store.addPolicy(t, "devs", "rw")
+	require.NoError(t, change(nil, empty))
+	require.Empty(t, store.inline(t, "devs"))
+
+	require.NoError(t, change(empty, members))
+	stored, err := store.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	require.Equal(t, []string{"alice"}, stored.Members)
+
+	// Nothing is done to a group that is not as the caller has read it.
+	requireCode(t, change(nil, empty), codes.Aborted)
+	requireCode(t, change(empty, &iam_pb.Group{Name: "devs", Disabled: true}), codes.Aborted)
+	requireCode(t, change(empty, nil), codes.Aborted)
+	stored, err = store.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	require.Equal(t, members.String(), stored.String())
+
+	require.NoError(t, change(members, nil))
+	_, err = store.GetGroup(ctx, "devs")
+	require.ErrorIs(t, err, credential.ErrGroupNotFound)
+	requireCode(t, change(members, nil), codes.Aborted)
+	requireCode(t, change(members, empty), codes.Aborted)
+
+	requireCode(t, change(nil, nil), codes.InvalidArgument)
+	requireCode(t, change(empty, &iam_pb.Group{Name: "ops"}), codes.InvalidArgument)
+	_, err = s.ChangeGroup(context.Background(), &iam_pb.ChangeGroupRequest{Group: empty})
+	requireCode(t, err, codes.Unauthenticated)
 }

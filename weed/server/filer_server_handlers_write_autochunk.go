@@ -66,7 +66,7 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 			writeJsonError(w, r, http.StatusForbidden, err)
 		case strings.HasPrefix(errStr, "read input:") || errStr == io.ErrUnexpectedEOF.Error():
 			writeJsonError(w, r, util.HttpStatusCancelled, err)
-		case strings.HasSuffix(errStr, "is a file") || strings.HasSuffix(errStr, "already exists"):
+		case strings.HasSuffix(errStr, "is a file") || strings.HasSuffix(errStr, "already exists") || errors.Is(err, filer_pb.ErrBucketNameTaken):
 			writeJsonError(w, r, http.StatusConflict, err)
 		case strings.HasPrefix(errStr, constants.ErrMsgSaveInsideTooLarge):
 			writeJsonError(w, r, http.StatusRequestEntityTooLarge, err)
@@ -77,7 +77,8 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 			errStr == constants.ErrMsgAppendSaveInsideChunked,
 			errStr == constants.ErrMsgAppendInlineMode,
 			errStr == constants.ErrMsgOffsetWriteInline,
-			errStr == constants.ErrMsgPartialWriteRemoteOnly:
+			errStr == constants.ErrMsgPartialWriteRemoteOnly,
+			errStr == constants.ErrMsgPartialWriteEncrypted:
 			writeJsonError(w, r, http.StatusBadRequest, err)
 		default:
 			writeJsonError(w, r, http.StatusInternalServerError, err)
@@ -278,19 +279,24 @@ func (fs *FilerServer) checkPermissions(ctx context.Context, r *http.Request, fi
 // wormEnforcedForEntry reports whether a change at fullPath changes a write-once
 // entry: the one there or, as an entry stored below a file turns that file into
 // a directory, a file above it. Each goes by the rule of its own path.
-func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string) (bool, error) {
+func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string, kept keptEntry) (bool, error) {
 	conf := fs.filer.FilerConf.Snapshot()
-	from, found := conf.WormFrom(fullPath)
+	from, found := conf.WormFrom(util.Join(fullPath))
 	if !found {
 		return false, nil
 	}
-	for p := fullPath; len(p) >= from && p != "/" && p != ""; p, _ = util.FullPath(p).DirAndName() {
-		if !conf.MatchStorageRule(p).GetWorm() {
+	for p := fullPath; p != "/" && p != ""; p, _ = util.FullPath(p).DirAndName() {
+		// Rules match by prefix, and go by the one spelling of a path.
+		rulePath := util.Join(p)
+		if len(rulePath) < from {
+			break
+		}
+		if !conf.MatchStorageRule(rulePath).GetWorm() {
 			continue
 		}
 		entry, err := fs.findEntryAtOwner(ctx, util.FullPath(p))
 		if err == nil {
-			return (p == fullPath || !entry.IsDirectory()) && conf.WormEnforced(p, entry.WORMEnforcedAtTsNs), nil
+			return (p == fullPath || !entry.IsDirectory()) && kept(conf, entry), nil
 		}
 		if !errors.Is(err, filer_pb.ErrNotFound) {
 			return false, err
@@ -303,9 +309,14 @@ func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string
 // or, with subtree, holds one that is. A caller that changes the entry has path
 // locked: an entry can become write-once while an upload is read.
 func (fs *FilerServer) checkNotWriteOnce(ctx context.Context, path util.FullPath, subtree bool) error {
-	enforced, err := fs.wormEnforcedForEntry(ctx, string(path))
+	return fs.checkNotKept(ctx, path, subtree, keptWriteOnce)
+}
+
+// checkNotKept looks at the entry that the store has at path, as it is spelled.
+func (fs *FilerServer) checkNotKept(ctx context.Context, path util.FullPath, subtree bool, kept keptEntry) error {
+	enforced, err := fs.wormEnforcedForEntry(ctx, string(path), kept)
 	if err == nil && !enforced && subtree {
-		enforced, err = fs.wormEnforcedUnder(ctx, path)
+		enforced, err = fs.wormEnforcedUnder(ctx, path, kept)
 	}
 	if err != nil {
 		return fmt.Errorf("check worm: %w", err)
@@ -316,23 +327,34 @@ func (fs *FilerServer) checkNotWriteOnce(ctx context.Context, path util.FullPath
 	return nil
 }
 
+// checkEventNotKept is checkNotKept for a change that is announced: the store may
+// have another entry where path is not clean, but the event is taken for one of the
+// entry with the clean path.
+func (fs *FilerServer) checkEventNotKept(ctx context.Context, path util.FullPath, subtree bool, kept keptEntry) error {
+	err := fs.checkNotKept(ctx, path, subtree, kept)
+	if err == nil && !path.IsClean() {
+		err = fs.checkNotKept(ctx, util.JoinPath(string(path)), subtree, kept)
+	}
+	return err
+}
+
 // checkRenameWriteOnce is checkNotWriteOnce for what a rename of source moves
 // and for what it replaces.
-func (fs *FilerServer) checkRenameWriteOnce(ctx context.Context, source *filer.Entry, target util.FullPath) error {
-	if err := fs.checkNotWriteOnce(ctx, source.FullPath, source.IsDirectory()); err != nil {
+func (fs *FilerServer) checkRenameWriteOnce(ctx context.Context, source *filer.Entry, target util.FullPath, kept keptEntry) error {
+	if err := fs.checkEventNotKept(ctx, source.FullPath, source.IsDirectory(), kept); err != nil {
 		return err
 	}
-	return fs.checkNotWriteOnce(ctx, target, false)
+	return fs.checkEventNotKept(ctx, target, false, kept)
 }
 
 // wormEnforcedUnder reports whether any entry below dir is write-once. Only
 // directories a WORM rule can reach are listed.
-func (fs *FilerServer) wormEnforcedUnder(ctx context.Context, dir util.FullPath) (bool, error) {
+func (fs *FilerServer) wormEnforcedUnder(ctx context.Context, dir util.FullPath, kept keptEntry) (bool, error) {
 	conf := fs.filer.FilerConf.Snapshot()
 	return fs.anyEntryUnder(ctx, dir, func(dir util.FullPath) bool {
-		return conf.IntersectsWorm(string(dir))
+		return conf.IntersectsWorm(util.Join(string(dir)))
 	}, func(entry *filer.Entry) bool {
-		return conf.WormEnforced(string(entry.FullPath), entry.WORMEnforcedAtTsNs)
+		return kept(conf, entry)
 	})
 }
 
@@ -467,6 +489,10 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 				return
 			}
 			existingSnapshot = existingEntry.ToProtoEntry()
+			if (len(fileChunks) > 0 || len(content) > 0) && existingSnapshot.SSEType() != filer_pb.SSEType_NONE {
+				replyerr = errors.New(constants.ErrMsgPartialWriteEncrypted)
+				return
+			}
 			if replyerr = checkScopeHardLinkWrite(ctx, existingEntry, existingSnapshot); replyerr != nil {
 				return
 			}

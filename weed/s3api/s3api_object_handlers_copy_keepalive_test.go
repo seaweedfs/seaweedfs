@@ -558,6 +558,9 @@ func TestCopyObjectKeepAliveCoversSelfCopyRemoteFill(t *testing.T) {
 	filer.entries[key] = &filer_pb.Entry{Name: keepAliveObject, Attributes: filled.Attributes, RemoteEntry: remote}
 	copyRemoteFill = func(*S3ApiServer, context.Context, *filer_pb.Entry, string, string, string) *filer_pb.Entry {
 		time.Sleep(150 * time.Millisecond)
+		filer.mu.Lock()
+		defer filer.mu.Unlock()
+		filer.entries[key] = filled
 		return filled
 	}
 	req := httptest.NewRequest(http.MethodPut, "/"+keepAliveSrc+"/"+keepAliveObject, nil)
