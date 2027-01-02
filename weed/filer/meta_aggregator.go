@@ -70,6 +70,8 @@ type MetaAggregator struct {
 	// unprovenPeers marks followed peers whose last subscription was refused with
 	// ErrPeerUnproven: nothing comes from them. Guarded by peerChansLock.
 	unprovenPeers map[pb.ServerAddress]bool
+	// refusedSinceLock is for the update of peersRefusedSinceKey.
+	refusedSinceLock sync.Mutex
 	// leftSharedStore holds when removed peers that shared this filer's store
 	// left (RanOnThisStore), for peerResumeRetention. Guarded by peerChansLock.
 	leftSharedStore map[pb.ServerAddress]int64
@@ -1732,6 +1734,8 @@ func (ma *MetaAggregator) noteRefusedSince(f *Filer, peer pb.ServerAddress, peer
 		return err
 	}
 	tsNs -= int64(time.Minute) // for the clock of the peer, as after a traversal
+	ma.refusedSinceLock.Lock()
+	defer ma.refusedSinceLock.Unlock()
 	if sinceTsNs, err := readRefusedSince(f); err == nil && sinceTsNs <= tsNs {
 		return nil
 	} else if err != nil && !errors.Is(err, ErrKvNotFound) {

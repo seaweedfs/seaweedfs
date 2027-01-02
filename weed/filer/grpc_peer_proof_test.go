@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -359,5 +360,25 @@ func TestUnprovenPeerHoldsNothingBack(t *testing.T) {
 	ma.notePeerReachable(refused, ma.peerChans[refused])
 	if ma.PeerLowWatermarkTsNs() != 0 {
 		t.Error("the log counts as complete without the peer that is followed again")
+	}
+}
+
+func TestRefusedSinceIsTheEarliestOfAll(t *testing.T) {
+	f := newReplayTestFiler(newStubFilerStore())
+	f.Signature = 1
+	ma := NewMetaAggregator(f, "self:8888", nil)
+	t.Cleanup(ma.Shutdown)
+	first := time.Now().UnixNano()
+	var wg sync.WaitGroup
+	for i := range 50 {
+		wg.Go(func() {
+			if err := ma.noteRefusedSince(f, "peer:8888", 7, first+int64(i)); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if since, err := readRefusedSince(f); err != nil || since != first-int64(time.Minute) {
+		t.Fatalf("refused since %d, %v, want %d", since, err, first-int64(time.Minute))
 	}
 }
