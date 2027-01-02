@@ -181,6 +181,39 @@ func TestTraverseBfsMetadataSnapshotAsListed(t *testing.T) {
 	assert.ElementsMatch(t, inOrder.visited, walked.visited)
 }
 
+// removedBeforeScanStore loses entries between the lookup of the directory and the snapshot.
+type removedBeforeScanStore struct {
+	inOrderTestStore
+	removed []string
+}
+
+func (s removedBeforeScanStore) ScanEntries(ctx context.Context, dirPath util.FullPath, fn func(ctx context.Context, entry *filer.Entry) error) error {
+	s.mu.Lock()
+	for _, path := range s.removed {
+		delete(s.entries, path)
+	}
+	s.mu.Unlock()
+	return s.inOrderTestStore.ScanEntries(ctx, dirPath, fn)
+}
+
+// A directory that the snapshot lacks, but not what is in it, is sent as it was looked up.
+// One that is gone with all that was in it is not.
+func TestTraverseBfsMetadataSnapshotAsListedWithoutTheDirectory(t *testing.T) {
+	traverse := func(removed ...string) []string {
+		server := &FilerServer{filer: newRenameTestFiler(t, newRenameTestStore())}
+		server.filer.Store = filer.NewFilerStoreWrapper(removedBeforeScanStore{inOrderTestStore{newTraverseTestStore()}, removed})
+		stream := &headerTraverseStream{captureTraverseStream: captureTraverseStream{ctx: metadata.NewIncomingContext(context.Background(),
+			metadata.Pairs(filer_pb.TraverseModeHeaderKey, filer_pb.TraverseModeSnapshotAsListed))}}
+		assert.NoError(t, server.TraverseBfsMetadata(&filer_pb.TraverseBfsMetadataRequest{Directory: "/a"}, stream))
+		assert.Equal(t, []metadata.MD{metadata.Pairs(filer_pb.TraverseModeHeaderKey, filer_pb.TraverseModeSnapshot)}, stream.headers)
+		return stream.visited
+	}
+	all := []string{"/a", "/a/f1", "/a/sub", "/a/sub/f2"}
+	assert.Equal(t, all, traverse())
+	assert.Equal(t, all, traverse("/a"))
+	assert.Empty(t, traverse(all...))
+}
+
 type fakeScanner struct {
 	entries []*filer.Entry
 	err     error // returned after the entries

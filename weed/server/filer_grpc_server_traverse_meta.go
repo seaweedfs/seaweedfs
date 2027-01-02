@@ -89,10 +89,19 @@ func (fs *FilerServer) TraverseBfsMetadata(req *filer_pb.TraverseBfsMetadataRequ
 			scanCtx = filer.WithListedOnly(ctx)
 			inOrder, known := scanner.(filer.InOrderScanner)
 			ok = ok && known && inOrder.ScansInOrder()
+			first := true
 			sendScanned = func(entry *filer.Entry) error {
 				if expiresAt, expires := entry.ExpiresAt(); expires && expiresAt.Before(time.Now()) {
 					return nil
 				}
+				// A directory removed as empty while a file is written into it has entries, but
+				// no row, until it is put back. A walk sends what was looked up.
+				if first && entry.FullPath != dirEntry.FullPath {
+					if err := sendEntryUnstamped(dirEntry); err != nil {
+						return err
+					}
+				}
+				first = false
 				return sendEntryUnstamped(entry)
 			}
 		}
