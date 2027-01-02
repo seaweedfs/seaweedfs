@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -461,6 +462,61 @@ func (fs *FilerServer) awaitOwnerEvents(ctx context.Context, owner pb.ServerAddr
 			return
 		}
 	}
+}
+
+// awaitForwarderEvents is checkForwardedWrite for a create, which waits here for
+// the changes it builds on: the client made the directory or freed the name at the
+// filer that passed it on, and this one may still have to replay that.
+// outdated reports whether the create would not go through as things are here;
+// it is the answer once all that the filers with other stores changed arrived.
+func (fs *FilerServer) awaitForwarderEvents(ctx context.Context, key string, outdated func() bool) error {
+	if err := fs.checkForwardedWrite(ctx, key); err != nil {
+		return err
+	}
+	ma := fs.filer.MetaAggregator
+	if ma == nil || fs.filer.Dlm == nil || ma.PeerOnOtherStore() == "" || !outdated() {
+		return nil
+	}
+	peers := slices.DeleteFunc(slices.Clone(fs.filer.Dlm.LockRing.GetSnapshot()), ma.SharesStore)
+	waitCtx, cancel := context.WithTimeout(ctx, ownerEventsCatchUpCap)
+	defer cancel()
+	arrived := make(chan error, 1)
+	go func() { arrived <- fs.awaitEventsOf(waitCtx, peers) }()
+	for waiting := true; waiting && outdated(); {
+		select {
+		case err := <-arrived:
+			if err != nil {
+				glog.WarningfCtx(ctx, "applying a forwarded create without all changes of other filers: %v", err)
+			}
+			waiting = false
+		case <-time.After(ownerEventsPollInterval):
+		}
+	}
+	// the key may have another owner by now
+	return fs.checkForwardedWrite(ctx, key)
+}
+
+// storedEntry returns what this filer's store has at path. Unlike a lookup it
+// leaves an expired entry there: the caller does not hold the path, and the
+// delete could take what another create has just put in its place.
+func (fs *FilerServer) storedEntry(ctx context.Context, path util.FullPath) (*filer.Entry, error) {
+	if path == "/" {
+		return filer.Root, nil
+	}
+	entry, err := fs.filer.Store.FindEntry(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	if expiresAt, ok := entry.ExpiresAt(); ok && expiresAt.Before(time.Now()) {
+		return nil, filer_pb.ErrNotFound
+	}
+	return entry, nil
+}
+
+// lacksEntry reports whether this filer's store has nothing at path.
+func (fs *FilerServer) lacksEntry(ctx context.Context, path util.FullPath) bool {
+	_, err := fs.storedEntry(ctx, path)
+	return errors.Is(err, filer_pb.ErrNotFound)
 }
 
 // forwardedWriteTsNs is the owner's log position a forwarded write's answer

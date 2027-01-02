@@ -305,7 +305,16 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 		}
 	}
 	if req.IsMoved {
-		if err := fs.checkForwardedWrite(ctx, entryRouteKey(fullpath)); err != nil {
+		if err := fs.awaitForwarderEvents(ctx, entryRouteKey(fullpath), func() bool {
+			if fs.lacksEntry(ctx, util.FullPath(req.Directory)) {
+				return true
+			}
+			if !routed {
+				return false
+			}
+			current, err := fs.storedEntry(ctx, fullpath)
+			return req.OExcl && err == nil || conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, current)
+		}); err != nil {
 			return &filer_pb.CreateEntryResponse{}, err
 		}
 	} else {
