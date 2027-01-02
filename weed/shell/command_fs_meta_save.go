@@ -49,6 +49,8 @@ func (c *commandFsMetaSave) Help() string {
 	With TiKV, etcd, leveldb and leveldb2 the filer is saved as it is at one moment.
 	Other stores are read directory by directory. There, a file that is renamed
 	meanwhile can be missing, or be there with both names and the same chunks.
+	Of a remote mount whose folders are listed from the remote when needed, a
+	folder that the filer has not listed yet is saved without its files.
 
 	The meta data will be saved into a local <filer_host>-<port>-<time>.meta.gz file.
 	The output is staged in a temporary file beside it until the export completes.
