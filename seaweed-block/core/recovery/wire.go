@@ -28,6 +28,7 @@ const (
 	frameBarrierReq   frameType = 5 // primary → replica: request frontier sync
 	frameBarrierResp  frameType = 6 // replica → primary: ack with achievedLSN
 	frameBaseBatchAck frameType = 7 // replica → primary: incremental ack for pin_floor
+	frameBaseHeld     frameType = 8 // replica → primary: the chunks it holds, the answer to a SessionStart with epoch rows
 )
 
 const maxFramePayload = 16 * 1024 * 1024 // 16 MiB sanity cap
@@ -73,7 +74,10 @@ func readFrame(r io.Reader) (frameType, []byte, error) {
 
 // --- frame payload encodings ---
 
-// sessionStart: [8 SessionID][8 FromLSN][8 TargetLSN][4 NumBlocks]
+// sessionStart: [8 SessionID][8 FromLSN][8 TargetLSN][4 NumBlocks][8 Epoch],
+// then [1 asksHeld = 1] and the primary's epoch rows, if it asks for the chunks
+// that the replica holds. It asks only a replica whose probe answer says that
+// it answers: one from before the question refuses a longer payload.
 //
 // Compatibility note: TargetLSN is the legacy wire name. Receiver code
 // interprets this slot as the BASE lane frontier hint/pin, not as a
@@ -84,23 +88,40 @@ type sessionStartPayload struct {
 	TargetLSN uint64
 	NumBlocks uint32
 	Epoch     uint64 // sender's assignment epoch; the receiver's gate checks it
+	AsksHeld  bool   // the replica answers with a baseHeld
+	EpochRows []byte // with AsksHeld: the primary's history (wire form of its epoch table)
 }
 
+const sessionStartSize = 8 + 8 + 8 + 4 + 8
+
 func encodeSessionStart(s sessionStartPayload) []byte {
-	out := make([]byte, 8+8+8+4+8)
+	out := make([]byte, sessionStartSize, sessionStartSize+1+len(s.EpochRows))
 	binary.BigEndian.PutUint64(out[0:], s.SessionID)
 	binary.BigEndian.PutUint64(out[8:], s.FromLSN)
 	binary.BigEndian.PutUint64(out[16:], s.TargetLSN)
 	binary.BigEndian.PutUint32(out[24:], s.NumBlocks)
 	binary.BigEndian.PutUint64(out[28:], s.Epoch)
+	if s.AsksHeld {
+		out = append(append(out, 1), s.EpochRows...)
+	}
 	return out
 }
 
 func decodeSessionStart(p []byte) (sessionStartPayload, error) {
-	if len(p) != 36 {
-		return sessionStartPayload{}, fmt.Errorf("recovery: sessionStart payload len=%d want 36", len(p))
+	if len(p) < sessionStartSize {
+		return sessionStartPayload{}, fmt.Errorf("recovery: sessionStart payload len=%d want >= %d", len(p), sessionStartSize)
+	}
+	var rows []byte
+	asks := len(p) > sessionStartSize
+	if asks {
+		if p[sessionStartSize] != 1 {
+			return sessionStartPayload{}, fmt.Errorf("recovery: sessionStart asks %d", p[sessionStartSize])
+		}
+		rows = p[sessionStartSize+1:]
 	}
 	return sessionStartPayload{
+		AsksHeld:  asks,
+		EpochRows: rows,
 		SessionID: binary.BigEndian.Uint64(p[0:]),
 		FromLSN:   binary.BigEndian.Uint64(p[8:]),
 		TargetLSN: binary.BigEndian.Uint64(p[16:]),
@@ -249,4 +270,51 @@ func decodeBarrierResp(p []byte) (uint64, error) {
 		return 0, fmt.Errorf("recovery: barrierResp payload len=%d want 8", len(p))
 	}
 	return binary.BigEndian.Uint64(p), nil
+}
+
+// notHeld is the position of a chunk whose blocks the replica cannot vouch
+// for: it is sent, even if the primary never wrote it.
+const notHeld = ^uint64(0)
+
+// baseHeld: [8 SessionID][4 ChunkBlocks][8 position] per chunk of ChunkBlocks
+// blocks: the chunk's blocks are the volume's at that position of the log, so
+// the replica lacks only what the primary wrote to it later. notHeld: they
+// are at no position. No chunks (ChunkBlocks 0): the replica holds nothing.
+type baseHeldPayload struct {
+	SessionID   uint64
+	ChunkBlocks uint32
+	At          []uint64
+}
+
+const baseHeldHeader = 8 + 4
+
+func encodeBaseHeld(p baseHeldPayload) []byte {
+	out := make([]byte, 0, baseHeldHeader+8*len(p.At))
+	out = binary.BigEndian.AppendUint64(out, p.SessionID)
+	out = binary.BigEndian.AppendUint32(out, p.ChunkBlocks)
+	for _, at := range p.At {
+		out = binary.BigEndian.AppendUint64(out, at)
+	}
+	return out
+}
+
+// decodeBaseHeld refuses an answer that does not name every chunk of a volume
+// of numBlocks blocks.
+func decodeBaseHeld(b []byte, numBlocks uint32) (baseHeldPayload, error) {
+	if len(b) < baseHeldHeader || (len(b)-baseHeldHeader)%8 != 0 {
+		return baseHeldPayload{}, fmt.Errorf("recovery: baseHeld payload len=%d", len(b))
+	}
+	p := baseHeldPayload{SessionID: binary.BigEndian.Uint64(b), ChunkBlocks: binary.BigEndian.Uint32(b[8:])}
+	var chunks uint64
+	if cb := uint64(p.ChunkBlocks); cb > 0 {
+		chunks = (uint64(numBlocks) + cb - 1) / cb
+	}
+	if b = b[baseHeldHeader:]; uint64(len(b)/8) != chunks {
+		return baseHeldPayload{}, fmt.Errorf("recovery: baseHeld names %d chunks of %d blocks, a volume of %d blocks has %d", len(b)/8, p.ChunkBlocks, numBlocks, chunks)
+	}
+	p.At = make([]uint64, chunks)
+	for i := range p.At {
+		p.At[i] = binary.BigEndian.Uint64(b[8*i:])
+	}
+	return p, nil
 }

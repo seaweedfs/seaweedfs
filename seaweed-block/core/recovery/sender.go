@@ -8,6 +8,7 @@ import (
 	"log"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
@@ -54,7 +55,8 @@ type DurableAckCallback func(replicaID ReplicaID, sessionID, acknowledgedLSN, pr
 // barrier round-trip.
 //
 // POC scope:
-//   - Base lane: dense — ships every LBA in [0, NumBlocks()) by reading
+//   - Base lane: ships the blocks that the replica lacks (base_held.go),
+//     every LBA in [0, NumBlocks()) if the replica was not asked, by reading
 //     primary's current state via LogicalStorage.Read.
 //   - WAL pump: delegated to sink. The bridging sink (senderBacklogSink)
 //     is a legacy/back-compat adapter that still uses the fourth slot as
@@ -80,6 +82,14 @@ type Sender struct {
 	// epochRows is the primary's epoch table (wire form), sent on the final
 	// barrier so the replica's table names the history it now holds.
 	epochRows func() []byte
+
+	// asksHeld: the replica answers a SessionStart that carries the epoch rows
+	// with the chunks it holds, and the base lane sends the others. heldCh
+	// takes the answer; readerDone is closed when nothing more can come.
+	asksHeld   bool
+	heldCh     chan baseHeldPayload
+	heldWait   time.Duration // baseHeldWait
+	readerDone chan struct{}
 
 	primaryStore storage.LogicalStorage
 	coordinator  *PeerShipCoordinator
@@ -185,6 +195,13 @@ type WalShipperSink interface {
 	NotifyAppend(lba uint32, lsn uint64, data []byte) (bool, error)
 }
 
+// baseHeldWait bounds the wait for the replica's answer to the SessionStart. The
+// replica begins its install first: a checkpoint and a few syncs. Then it reads
+// its chunk map, which is in memory: some 10 ms for 1 TiB (C.L in invariants.md).
+const baseHeldWait = 30 * time.Second
+
+type readDeadliner interface{ SetReadDeadline(time.Time) error }
+
 // newSender is the private builder used by both sink-installing
 // constructors below. Sink is mandatory; legacy NewSender path is gone.
 // `conn` is the wire — typically a *net.TCPConn in production, or a
@@ -196,6 +213,9 @@ func newSender(primaryStore storage.LogicalStorage, coordinator *PeerShipCoordin
 		conn:          conn,
 		replicaID:     replicaID,
 		barrierRespCh: make(chan ackOrResult, 1),
+		heldCh:        make(chan baseHeldPayload, 1),
+		heldWait:      baseHeldWait,
+		readerDone:    make(chan struct{}),
 	}
 }
 
@@ -425,7 +445,8 @@ func (s *Sender) LiveReady() bool {
 //
 // Sequence:
 //  1. Send frameSessionStart.
-//  2. Base lane: ship every LBA's current data via frameBaseBlock.
+//  2. Base lane: ship the current data of the blocks that the replica
+//     lacks via frameBaseBlock.
 //  3. Send frameBaseDone; coordinator.MarkBaseDone.
 //  4. WAL pump via sink: sink.StartSession(fromLSN); sink.DrainBacklog(ctx).
 //     The sink owns wire-format encoding AND (in the bridging path)
@@ -483,9 +504,11 @@ func (s *Sender) Run(ctx context.Context, sessionID, fromLSN, frontierHint uint6
 	// Step 1: SessionStart frame.
 	numBlocks := s.primaryStore.NumBlocks()
 	log.Printf("g7-debug: Sender.Run writing frameSessionStart replica=%s numBlocks=%d", s.replicaID, numBlocks)
-	if err := s.writeFrame(frameSessionStart, encodeSessionStart(sessionStartPayload{
-		SessionID: sessionID, FromLSN: fromLSN, TargetLSN: frontierHint, NumBlocks: numBlocks, Epoch: s.epoch,
-	})); err != nil {
+	start := sessionStartPayload{SessionID: sessionID, FromLSN: fromLSN, TargetLSN: frontierHint, NumBlocks: numBlocks, Epoch: s.epoch}
+	if s.asksHeld {
+		start.AsksHeld, start.EpochRows = true, s.epochRows()
+	}
+	if err := s.writeFrame(frameSessionStart, encodeSessionStart(start)); err != nil {
 		return 0, newFailure(FailureWire, PhaseSendStart, err)
 	}
 	log.Printf("g7-debug: Sender.Run frameSessionStart written ok replica=%s", s.replicaID)
@@ -509,6 +532,11 @@ func (s *Sender) Run(ctx context.Context, sessionID, fromLSN, frontierHint uint6
 	// BarrierResp at end) flows through readerLoop. Reader exits on
 	// BarrierResp delivery, on any wire error, or on conn close by
 	// caller's defer.
+	if s.asksHeld {
+		if c, ok := s.conn.(readDeadliner); ok {
+			_ = c.SetReadDeadline(time.Now().Add(s.heldWait)) // the answer is the first frame
+		}
+	}
 	go s.readerLoop()
 
 	// Step 2 + 3 + 4: BASE ∥ WAL — run base lane and WAL pump as
@@ -529,7 +557,7 @@ func (s *Sender) Run(ctx context.Context, sessionID, fromLSN, frontierHint uint6
 	go func() {
 		log.Printf("g7-debug: base goroutine entry replica=%s numBlocks=%d", s.replicaID, numBlocks)
 		// Base lane.
-		if err := s.streamBase(numBlocks); err != nil {
+		if err := s.streamBase(groupCtx, numBlocks); err != nil {
 			log.Printf("g7-debug: base goroutine streamBase err replica=%s err=%v", s.replicaID, err)
 			groupCancel()
 			baseErr <- err
@@ -576,7 +604,7 @@ func (s *Sender) Run(ctx context.Context, sessionID, fromLSN, frontierHint uint6
 	log.Printf("g7-debug: Sender.Run base goroutine returned replica=%s err=%v", s.replicaID, bErr)
 	wErr := <-walErr
 	log.Printf("g7-debug: Sender.Run wal goroutine returned replica=%s err=%v", s.replicaID, wErr)
-	if bErr != nil {
+	if bErr != nil && (wErr == nil || !errors.Is(bErr, context.Canceled)) { // canceled: the WAL lane failed first
 		return 0, bErr
 	}
 	if wErr != nil {
@@ -704,6 +732,8 @@ func (s *Sender) Run(ctx context.Context, sessionID, fromLSN, frontierHint uint6
 // Single-shot: pushes exactly one ackOrResult to barrierRespCh.
 // barrierRespCh buffer=1 so push always succeeds without consumer.
 func (s *Sender) readerLoop() {
+	defer close(s.readerDone)
+	answered := false // the base lane may have taken the answer from heldCh
 	for {
 		ft, payload, err := readFrame(s.conn)
 		if err != nil {
@@ -733,6 +763,24 @@ func (s *Sender) readerLoop() {
 				s.onDurableAck(s.replicaID, s.sessionID, p.AcknowledgedLSN, primaryS, primaryH)
 			}
 			// continue reading
+		case frameBaseHeld:
+			held, heldErr := decodeBaseHeld(payload, s.primaryStore.NumBlocks())
+			if heldErr == nil && (!s.asksHeld || held.SessionID != s.sessionID) {
+				heldErr = fmt.Errorf("baseHeld of session %d (active %d, asked %t)", held.SessionID, s.sessionID, s.asksHeld)
+			}
+			if heldErr == nil && answered {
+				heldErr = errors.New("a second baseHeld")
+			}
+			if heldErr == nil {
+				answered = true
+				s.heldCh <- held
+				if c, ok := s.conn.(readDeadliner); ok {
+					_ = c.SetReadDeadline(time.Time{})
+				}
+				continue
+			}
+			s.barrierRespCh <- ackOrResult{err: newFailure(FailureProtocol, PhaseBaseLane, heldErr)}
+			return
 		case frameBarrierResp:
 			achieved, decErr := decodeBarrierResp(payload)
 			if decErr != nil {
@@ -749,22 +797,44 @@ func (s *Sender) readerLoop() {
 	}
 }
 
-// streamBase sends every LBA's current data as a base block. Dense
-// for POC; sparse omit is a later optimization paired with a
-// substrate basement-clearing INV.
-func (s *Sender) streamBase(numBlocks uint32) error {
+// streamBase sends the current data of the blocks that the replica lacks
+// (missingBlocks), of all blocks if it was not asked.
+func (s *Sender) streamBase(ctx context.Context, numBlocks uint32) error {
 	const progressEvery uint32 = 4096
-	for lba := uint32(0); lba < numBlocks; lba++ {
-		data, err := s.primaryStore.Read(lba)
-		if err != nil {
-			return newFailure(FailureSubstrate, PhaseBaseLane,
-				fmt.Errorf("read lba=%d: %w", lba, err))
+	var held baseHeldPayload
+	var last storage.LastWrites
+	if s.asksHeld {
+		select {
+		case held = <-s.heldCh:
+		case <-s.readerDone:
+			res := <-s.barrierRespCh // why the reader ended
+			if res.err == nil {
+				res.err = newFailure(FailureProtocol, PhaseBaseLane, errors.New("the barrier was answered before the base lane began"))
+			}
+			return res.err
+		case <-ctx.Done():
+			return newFailure(FailureCancelled, PhaseBaseLane, ctx.Err())
 		}
-		if err := s.writeFrame(frameBaseBlock, encodeBaseBlock(lba, data)); err != nil {
-			return newFailure(FailureWire, PhaseBaseLane, err)
-		}
-		if (lba+1)%progressEvery == 0 {
-			log.Printf("g7-debug: streamBase progress replica=%s lba=%d/%d", s.replicaID, lba+1, numBlocks)
+		// Read after the base was pinned: a write that is not in it yet comes
+		// after the pin, on the WAL lane.
+		last, _ = s.primaryStore.(storage.LastWriteRecorder).LastWrites()
+	}
+	missing, blocks := missingBlocks(numBlocks, held, last)
+	log.Printf("recovery: rebuild of replica=%s sends %d of %d blocks", s.replicaID, blocks, numBlocks)
+	var sent uint32
+	for _, r := range missing {
+		for lba := r.from; lba < r.to; lba++ {
+			data, err := s.primaryStore.Read(lba)
+			if err != nil {
+				return newFailure(FailureSubstrate, PhaseBaseLane,
+					fmt.Errorf("read lba=%d: %w", lba, err))
+			}
+			if err := s.writeFrame(frameBaseBlock, encodeBaseBlock(lba, data)); err != nil {
+				return newFailure(FailureWire, PhaseBaseLane, err)
+			}
+			if sent++; sent%progressEvery == 0 {
+				log.Printf("g7-debug: streamBase progress replica=%s lba=%d sent=%d/%d", s.replicaID, lba, sent, blocks)
+			}
 		}
 	}
 	return nil

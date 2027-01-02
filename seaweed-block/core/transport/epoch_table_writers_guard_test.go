@@ -23,14 +23,15 @@ import (
 var epochTableWriters = []string{
 	"cmd/blockvolume/replication_ingress.go: func newReplicationIngress .TrimAbove",
 	"cmd/blockvolume/replication_ingress.go: func notePrimaryEpoch .Note",
-	"cmd/blockvolume/replication_ingress.go: func notePrimaryEpoch .Replace", // promoted over an invalid table: exactly [(e, next LSN)]
+	"cmd/blockvolume/replication_ingress.go: func notePrimaryEpoch .Replace",  // promoted over an invalid table: exactly [(e, next LSN)]
 	"core/transport/replica.go: func BeginEpochRecovery .Invalidate",          // dual-lane session start: before its first data frame
+	"core/transport/replica.go: func BeginEpochRecoveryFrom .InvalidateIf",    // the same, for a primary that sent its rows
 	"core/transport/replica.go: func CompleteEpochRecovery .CompleteRecovery", // dual-lane final barrier, only under its token
-	"core/transport/replica.go: func handleConn .Invalidate", // rebuild: before the first base byte
-	"core/transport/replica.go: func handleConn .InvalidateIf", // catch-up: at the recovery lane start, if the durable end matches its start
-	"core/transport/replica.go: func handleConn .Note",       // live-lane entry, before the apply
-	"core/transport/replica.go: func handleConn .CompleteRecovery", // rebuild done, only by the mark's owner
-	"core/transport/replica.go: func handleConn .CompleteRecovery", // catch-up's final barrier, only by the mark's owner
+	"core/transport/replica.go: func handleConn .Invalidate",                  // rebuild: before the first base byte
+	"core/transport/replica.go: func handleConn .InvalidateIf",                // catch-up: at the recovery lane start, if the durable end matches its start
+	"core/transport/replica.go: func handleConn .Note",                        // live-lane entry, before the apply
+	"core/transport/replica.go: func handleConn .CompleteRecovery",            // rebuild done, only by the mark's owner
+	"core/transport/replica.go: func handleConn .CompleteRecovery",            // catch-up's final barrier, only by the mark's owner
 }
 
 // epochWrites lists the non-test calls of Note, Replace or TrimAbove whose

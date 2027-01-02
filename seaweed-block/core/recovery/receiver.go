@@ -78,6 +78,14 @@ type EpochRecoveryGate interface {
 	CompleteEpochRecovery(token uint64, rows []byte, end uint64) error
 }
 
+// SharedHistoryGate is EpochRecoveryGate for a primary that sent its epoch
+// rows with the SessionStart: shared is the highest LSN up to which the
+// store's entries are the primary's, by the table that the mark replaces. 0:
+// the table does not say.
+type SharedHistoryGate interface {
+	BeginEpochRecoveryFrom(rows []byte) (token, shared uint64, err error)
+}
+
 // applyUnder runs one apply of this session's data under the epoch table's
 // fence (only while the session owns the mark), or directly without one.
 func (r *Receiver) applyUnder(fn func() error) error {
@@ -195,13 +203,10 @@ func (r *Receiver) Run() (achievedLSN uint64, err error) {
 				return 0, gateErr
 			}
 			// The epoch table is invalid from before the first data frame.
-			if eg, ok := r.gate.(EpochRecoveryGate); ok {
-				tok, err := eg.BeginEpochRecovery()
-				if err != nil {
-					release()
-					return 0, newFailure(FailureSubstrate, PhaseRecvApply, fmt.Errorf("epoch table: %w", err))
-				}
-				r.epochToken = tok
+			shared, tokErr := r.beginEpochRecovery(s)
+			if tokErr != nil {
+				release()
+				return 0, newFailure(FailureSubstrate, PhaseRecvApply, fmt.Errorf("epoch table: %w", tokErr))
 			}
 			// The BASE install begins here, before any BASE block or WAL
 			// entry, at the session's BASE frontier under a fresh random ID
@@ -229,6 +234,13 @@ func (r *Receiver) Run() (achievedLSN uint64, err error) {
 			r.session.SeedWalApplied(s.FromLSN)
 			r.recvFromLSN = s.FromLSN
 			r.appliedWalLSN = s.FromLSN
+			if s.AsksHeld { // the primary waits for the answer before its base lane
+				held := heldChunks(r.store, install, shared)
+				held.SessionID = s.SessionID
+				if err := writeFrame(r.conn, frameBaseHeld, encodeBaseHeld(held)); err != nil {
+					return 0, newFailure(FailureWire, PhaseRecvDispatch, err)
+				}
+			}
 			log.Printf("g7-debug: Receiver.Run frameSessionStart sessionID=%d fromLSN=%d targetLSN=%d numBlocks=%d", s.SessionID, s.FromLSN, s.TargetLSN, s.NumBlocks)
 
 		case frameBaseBlock:
@@ -391,6 +403,17 @@ func (r *Receiver) Run() (achievedLSN uint64, err error) {
 				fmt.Errorf("unknown frame type %d", ft))
 		}
 	}
+}
+
+// beginEpochRecovery takes the invalid mark of the epoch table, if the gate
+// has one, and answers the shared end for a primary that sent its rows.
+func (r *Receiver) beginEpochRecovery(s sessionStartPayload) (shared uint64, err error) {
+	if hg, ok := r.gate.(SharedHistoryGate); ok && len(s.EpochRows) > 0 {
+		r.epochToken, shared, err = hg.BeginEpochRecoveryFrom(s.EpochRows)
+	} else if eg, ok := r.gate.(EpochRecoveryGate); ok {
+		r.epochToken, err = eg.BeginEpochRecovery()
+	}
+	return shared, err
 }
 
 // beginInstall begins this session's BASE install at baseLSN under a fresh
