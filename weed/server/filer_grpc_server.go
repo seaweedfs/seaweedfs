@@ -1685,6 +1685,9 @@ func (fs *FilerServer) applyStorageDefaultsToEntry(ctx context.Context, entry *f
 // where no other rule makes its path read-only.
 type pastQuotaKey struct{}
 
+// pastReadOnlyKey marks a write that no read-only rule stops.
+type pastReadOnlyKey struct{}
+
 // isDeleteRecord reports whether entry is what a delete in a versioned bucket
 // stores: the delete marker in a .versions folder, or that folder, which names
 // the latest version that is left. Neither holds data.
@@ -3291,12 +3294,6 @@ func (fs *FilerServer) resolveAssignStorageOption(ctx context.Context, req *file
 	}
 	if req.RequireNoTtl && so.TtlSeconds != 0 {
 		return nil, fmt.Errorf("%w: %s resolves to ttl %ds", filer_pb.ErrTtlNotAllowed, req.Path, so.TtlSeconds)
-	}
-
-	// Mirror the HTTP write path: only apply the filer's default disk when the
-	// matched locationPrefix rule did not already select one.
-	if so.DiskType == "" {
-		so.DiskType = fs.option.DiskType
 	}
 
 	return so, nil
