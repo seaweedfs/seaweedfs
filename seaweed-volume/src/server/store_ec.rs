@@ -755,13 +755,15 @@ pub async fn delete_ec_shard_needle_distributed(
         let reply = tokio::time::timeout(EC_SHARD_LOOKUP_TIMEOUT, lookup)
             .await
             .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
-        match reply {
+        let answered = match reply {
             Ok(fresh) => {
+                let complete = located_shard_count(&fresh) >= data_shards;
                 if let Some(merged) =
                     write_back_shard_locations(state, vid, fresh, data_shards, encode_ts_ns)
                 {
                     locations = merged;
                 }
+                complete
             }
             Err(e) => {
                 tracing::warn!(
@@ -769,11 +771,11 @@ pub async fn delete_ec_shard_needle_distributed(
                     vid.0,
                     e
                 );
-                let store = state.store.read().unwrap();
-                if let Some(ecv) = store.find_ec_volume(vid) {
-                    ecv.note_delete_lookup_failed();
-                }
+                false
             }
+        };
+        if !answered && let Some(ecv) = state.store.read().unwrap().find_ec_volume(vid) {
+            ecv.note_delete_lookup_failed();
         }
     }
 
@@ -1779,8 +1781,10 @@ async fn lookup_ec_shard_locations(
     let reply = tokio::time::timeout(EC_SHARD_LOOKUP_TIMEOUT, lookup)
         .await
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+    let mut partial = false;
     let merged = match reply {
         Ok(fresh) => {
+            partial = located_shard_count(&fresh) < data_shards;
             write_back_shard_locations(state, vid, fresh, data_shards, expected_encode_ts_ns)
         }
         Err(e) => {
@@ -1792,7 +1796,7 @@ async fn lookup_ec_shard_locations(
             None
         }
     };
-    if merged.is_none() {
+    if merged.is_none() || partial {
         mark_shard_locations_stale(state, vid);
     }
     merged
@@ -1916,8 +1920,8 @@ fn located_shard_count(locations: &HashMap<ShardId, Vec<String>>) -> usize {
 /// Completeness guard (mirrors Go's `cachedLookupEcShardLocations`): a reply
 /// carrying fewer than `data_shards` shard locations is a master-mid-recovery
 /// partial, not ground truth. It only puts the holders it names ahead of the
-/// cached ones, and leaves the refresh time unadvanced with the map marked
-/// stale, so a previously-complete cache is never clobbered with a partial map.
+/// cached ones, and leaves the refresh time unadvanced, so a previously-complete
+/// cache is never clobbered with a partial map. Reads mark the map stale then.
 /// On a complete reply the write is a per-shard MERGE (see
 /// `merge_shard_locations`), not a full replace.
 fn write_back_shard_locations(

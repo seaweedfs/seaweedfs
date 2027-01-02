@@ -1874,8 +1874,8 @@ impl EcVolume {
     /// Put a partial reply's holders ahead of the cached ones for each shard it
     /// places, keeping the cached addresses as fallback and every other shard
     /// and the refresh time alone. A partial is not the volume's map, but a read
-    /// can still go straight to a shard it names; the map stays marked so the
-    /// next read looks it up again.
+    /// can still go straight to a shard it names. The stale mark is left to the
+    /// caller: a delete asks about a map that no read has disproved.
     pub(crate) fn merge_partial_shard_locations(
         &self,
         locations: HashMap<ShardId, Vec<String>>,
@@ -1894,7 +1894,6 @@ impl EcVolume {
             }
             cache.locations.insert(shard_id, addrs);
         }
-        cache.stale = true;
         cache.locations.clone()
     }
 
@@ -5851,8 +5850,8 @@ mod tests {
         assert!(!filled.contains_key(&3), "a partial reply's empty slot adds nothing");
         assert_eq!(vol.shard_locations_snapshot().1, stamped);
         assert!(
-            vol.claim_shard_locations_refresh(|stale| stale),
-            "the partial leaves the map marked for the next lookup"
+            !vol.claim_shard_locations_refresh(|stale| stale),
+            "the partial leaves the stale mark to its caller"
         );
     }
 

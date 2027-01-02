@@ -19511,6 +19511,38 @@ mod tests {
         assert!(!volume.claim_shard_locations_refresh(|stale| stale));
     }
 
+    /// A master that is still learning the shards names a holder of today, which
+    /// goes first, and leaves the map as trusted as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ec_delete_goes_to_the_holder_of_a_partial_answer() {
+        use crate::server::store_ec::delete_ec_shard_needle_distributed;
+        use master_pb::lookup_ec_volume_response::EcShardIdLocation;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let (former_tmp, _former_shutdown) =
+            put_ec_1_needle_shard_on_a_peer(&service, &tmp, vec![1], false).await;
+        let (today, today_tmp, _today_shutdown) =
+            serve_ec_1_shards_from_a_peer(&tmp, vec![0], false).await;
+        let port: u32 = today.rsplit('.').next().unwrap().parse().unwrap();
+        let holder = EcShardIdLocation {
+            shard_id: 0,
+            locations: vec![master_pb::Location {
+                url: format!("127.0.0.1:{port}"),
+                grpc_port: port,
+                ..Default::default()
+            }],
+        };
+        *service.state.current_master_url.write().await =
+            crate::server::handlers::tests::spawn_ec_lookup_master(vec![holder]).await;
+        delete_ec_shard_needle_distributed(&service.state, VolumeId(1), NeedleId(11))
+            .await
+            .unwrap();
+        let journaled = |tmp: &TempDir| std::fs::metadata(tmp.path().join("1.ecj")).unwrap().len();
+        assert_eq!((journaled(&former_tmp), journaled(&today_tmp)), (0, 8));
+        let store = service.state.store.read().unwrap();
+        let volume = store.find_ec_volume(VolumeId(1)).unwrap();
+        assert!(!volume.claim_shard_locations_refresh(|stale| stale));
+    }
+
     /// Go's TestVolumeEcBlobDelete_WithoutTheVolumeFails.
     #[tokio::test]
     async fn test_volume_ec_blob_delete_without_the_volume_fails() {
