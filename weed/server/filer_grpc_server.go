@@ -411,12 +411,10 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	// path lock is held, so the check and the write are atomic on this filer.
 	// What it finds is then handed to CreateEntry below so it does not look
 	// the same path up again under the lock. A transactional create looks for
-	// itself, which will do if any entry has it refused.
+	// itself, and that can be enough.
 	var existing *filer.Entry
 	nothingThere := false
-	onlyNew := transactional && !isPathScoped(ctx) && !fs.filer.IsUnderRemoteMount(fullpath) &&
-		(onlyIfNotExists(req.Condition) || req.OExcl && !conditionIsSet(req.Condition))
-	if !onlyNew && (conditionIsSet(req.Condition) || scopeKeepOnly(ctx) || transactional) {
+	if transactional && !fs.transactionSeesToIt(ctx, req, fullpath) || !transactional && (conditionIsSet(req.Condition) || scopeKeepOnly(ctx)) {
 		current, nothing, findErr := fs.filer.FindEntryForCreate(ctx, fullpath)
 		if findErr != nil && findErr != filer_pb.ErrNotFound {
 			return &filer_pb.CreateEntryResponse{}, fmt.Errorf("CreateEntry condition check %s: %w", fullpath, findErr)
@@ -592,6 +590,17 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	}
 
 	return
+}
+
+// transactionSeesToIt reports whether the create of path needs no lookup before its store
+// transaction: any entry there has it refused, always with the same answer. Under a
+// write-once rule the answer depends on the entry, and chunks would be folded for nothing.
+func (fs *FilerServer) transactionSeesToIt(ctx context.Context, req *filer_pb.CreateEntryRequest, path util.FullPath) bool {
+	if isPathScoped(ctx) || fs.filer.IsUnderRemoteMount(path) || fs.filer.FilerConf.MatchStorageRule(string(path)).GetWorm() ||
+		len(req.Entry.GetChunks()) >= filer.SmallChunkManifestBatch {
+		return false
+	}
+	return req.OExcl && !conditionIsSet(req.Condition) || !req.OExcl && onlyIfNotExists(req.Condition)
 }
 
 // lookUpDirectoryOf starts to look for the directory of path. The returned func

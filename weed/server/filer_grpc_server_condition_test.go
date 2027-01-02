@@ -563,6 +563,56 @@ func TestNewFileIsLookedUpOnce(t *testing.T) {
 	}
 }
 
+// A create that an entry at its path has refused is told so in the same way on every
+// store, whether it is looked up before its transaction or not.
+func TestCreateOverAnEntryIsRefusedInTheSameWay(t *testing.T) {
+	ifAbsent := one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS})
+	for _, tc := range []struct {
+		name      string
+		excl      bool
+		condition *filer_pb.WriteCondition
+		writeOnce bool // what is there
+		want      filer_pb.FilerError
+	}{
+		{name: "if it is not there", condition: ifAbsent, want: filer_pb.FilerError_PRECONDITION_FAILED},
+		{name: "exclusive", excl: true, want: filer_pb.FilerError_ENTRY_ALREADY_EXISTS},
+		{name: "exclusive, if it is not there", excl: true, condition: ifAbsent, want: filer_pb.FilerError_PRECONDITION_FAILED},
+		{name: "if it is not there, over a write-once file", condition: ifAbsent, writeOnce: true, want: filer_pb.FilerError_PRECONDITION_FAILED},
+		{name: "exclusive, over a write-once file", excl: true, writeOnce: true, want: filer_pb.FilerError_READ_ONLY},
+	} {
+		for _, refusing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, store refuses conflicts: %v", tc.name, refusing), func(t *testing.T) {
+				swapNotificationQueue(t, &captureQueue{})
+				store := newVersionedTxnStore()
+				there := fileEntryWithChunk("/ckpt/f", 101, storedChunk)
+				if tc.writeOnce {
+					there.Mode, there.WORMEnforcedAtTsNs = 0444, time.Now().UnixNano()
+				}
+				store.entries["/ckpt/f"] = there
+				var shared filer.FilerStore = store
+				if !refusing {
+					shared = struct{ filer.FilerStore }{store}
+				}
+				fs := &FilerServer{filer: newRenameTestFiler(t, shared), option: &FilerOption{}, entryLockTable: util.NewLockTable[util.FullPath]()}
+				if err := fs.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/ckpt/", Worm: proto.Bool(tc.writeOnce)}); err != nil {
+					t.Fatal(err)
+				}
+
+				resp, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+					Directory: "/ckpt", OExcl: tc.excl, Condition: tc.condition,
+					Entry: &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{Mtime: 1700000001, FileMode: 0644}},
+				})
+
+				if err != nil || resp.ErrorCode != tc.want {
+					t.Errorf("create: %v %v %q, want %v", err, resp.GetErrorCode(), resp.GetError(), tc.want)
+				}
+				checkChunk(t, store.txnRenameStore, "/ckpt/f", storedChunk)
+				checkDeletions(t, fs.filer)
+			})
+		}
+	}
+}
+
 // The UpdateEntry handler enforces the precondition under the per-path lock: a
 // matching If-Match applies the update, a non-matching one fails with
 // FailedPrecondition and leaves the stored entry untouched.
