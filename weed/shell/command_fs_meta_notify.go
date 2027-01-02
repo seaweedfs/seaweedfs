@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sync/atomic"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/notification"
@@ -54,19 +55,14 @@ func (c *commandFsMetaNotify) Do(args []string, commandEnv *CommandEnv, writer i
 		return fmt.Errorf("fs.meta.notify needs a message queue enabled in notification.toml")
 	}
 
-	var dirCount, fileCount uint64
+	// the callback runs on several directories at once
+	var dirCount, fileCount, failedCount atomic.Int64
 
 	err = filer_pb.TraverseBfs(context.Background(), commandEnv, util.FullPath(path), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
 
 		if string(parentPath.Child(entry.Name)) == filer.NotificationWebhooksConfPath {
 			return nil
 		}
-		if entry.IsDirectory {
-			dirCount++
-		} else {
-			fileCount++
-		}
-
 		notifyErr := notification.Queue.SendMessage(
 			string(parentPath.Child(entry.Name)),
 			&filer_pb.EventNotification{
@@ -76,12 +72,20 @@ func (c *commandFsMetaNotify) Do(args []string, commandEnv *CommandEnv, writer i
 
 		if notifyErr != nil {
 			fmt.Fprintf(writer, "fail to notify new entry event for %s: %v\n", parentPath.Child(entry.Name), notifyErr)
+			failedCount.Add(1)
+		} else if entry.IsDirectory {
+			dirCount.Add(1)
+		} else {
+			fileCount.Add(1)
 		}
 		return nil
 	})
 
 	if err == nil {
-		fmt.Fprintf(writer, "\ntotal notified %d directories, %d files\n", dirCount, fileCount)
+		fmt.Fprintf(writer, "\ntotal notified %d directories, %d files\n", dirCount.Load(), fileCount.Load())
+	}
+	if n := failedCount.Load(); err == nil && n > 0 {
+		err = fmt.Errorf("failed to notify %d entries", n)
 	}
 
 	return err
