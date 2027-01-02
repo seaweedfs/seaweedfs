@@ -427,20 +427,23 @@ func (fs *FilerSink) dataTtlSec(entry *filer_pb.Entry) int32 {
 
 // expireWithData gives attributes, which entry's copy gets, the sink's ttl: chunks
 // copied now go after it, and the name has to go with them. A copy that keeps
-// chunks of existing keeps the ttl that existing has for them. It counts from the
-// creation time, which is the source's, and that of S3 from the last change.
-func (fs *FilerSink) expireWithData(attributes *filer_pb.FuseAttributes, entry, existing *filer_pb.Entry, copied []*filer_pb.FileChunk) {
+// chunks of stored, which is at its path now, keeps the ttl that stored has for
+// them. It counts from the creation time, which the filer leaves as it is in
+// stored, and that of S3 from the last change.
+func (fs *FilerSink) expireWithData(attributes *filer_pb.FuseAttributes, entry, stored *filer_pb.Entry, kept, copied []*filer_pb.FileChunk) {
 	if fs.ttlSec <= 0 || attributes == nil {
 		return
 	}
 	var ttlSec int32
-	if len(existing.GetChunks()) > 0 {
-		ttlSec = existing.GetAttributes().GetTtlSec()
+	if len(kept) > 0 {
+		ttlSec = stored.GetAttributes().GetTtlSec()
 	}
 	if ttlSec <= 0 && len(copied) > 0 {
 		from := attributes.Crtime
 		if _, isS3Expiry := entry.GetExtended()[s3_constants.SeaweedFSExpiresS3]; isS3Expiry {
 			from = attributes.Mtime
+		} else if stored != nil {
+			from = stored.GetAttributes().GetCrtime()
 		}
 		ttlSec = int32(min(int64(fs.ttlSec)+max(0, time.Now().Unix()-from), math.MaxInt32))
 	}

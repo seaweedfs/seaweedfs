@@ -3389,6 +3389,34 @@ func TestNameAndDataExpireTogether(t *testing.T) {
 		require.NoError(t, err)
 		require.InDelta(t, 600+age, target.at("/dst/f").Attributes.TtlSec, 5, "the new data stays for the whole ttl")
 	})
+	t.Run("over an older file", func(t *testing.T) {
+		// the filer keeps the creation time of the file that is there
+		const age = 3000
+		made := time.Now().Unix()
+		onTarget := sourceFile("f", 50, 50, "b")
+		onTarget.Attributes.Crtime = made - age
+		file, changed := sourceFile("f", 100, 100, "ab"), sourceFile("f", 200, 200, "cx")
+		file.Attributes.Crtime, changed.Attributes.Crtime = made-10, made-10
+		for name, tc := range map[string]struct {
+			live  *filer_pb.Entry
+			write func(fs *FilerSink) error
+		}{
+			"create": {file, func(fs *FilerSink) error { return fs.CreateEntry("/dst/f", file, nil) }},
+			"update": {changed, func(fs *FilerSink) error {
+				_, err := fs.UpdateEntry("/dst/f", file, "/dst", changed, true, nil)
+				return err
+			}},
+		} {
+			t.Run(name, func(t *testing.T) {
+				target, fs := newMoveCluster(t, liveAt(tc.live))
+				fs.ttlSec = 600
+				target.put("/dst", onTarget)
+				require.NoError(t, tc.write(fs))
+				require.Len(t, target.at("/dst/f").Chunks, 2)
+				require.InDelta(t, 600+age, target.at("/dst/f").Attributes.TtlSec, 5)
+			})
+		}
+	})
 	t.Run("a copy from before the sink had a ttl", func(t *testing.T) {
 		file := sourceFile("f", 100, 100, "ab")
 		target, fs := newMoveCluster(t, liveAt(file))

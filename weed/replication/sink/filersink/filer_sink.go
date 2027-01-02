@@ -576,6 +576,7 @@ func onFolder(entry, folder *filer_pb.Entry) *filer_pb.Entry {
 func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, existing, entry *filer_pb.Entry, signatures []int32, satisfied func(existing, entry *filer_pb.Entry) bool) error {
 	dir, name := util.FullPath(key).DirAndName()
 	linkId, isTaken := fs.targetLinkId(entry.HardLinkId), existing != nil
+	stored := existing
 	if existing != nil && fs.sameLink(existing, entry) {
 		linkId = existing.HardLinkId
 	} else if len(linkId) > 0 {
@@ -594,6 +595,9 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 			}
 		}
 		existing, isTaken = linked, isTaken || linked != nil
+		if linked != nil {
+			stored = linked
+		}
 	} else {
 		existing = nil // a name of another file, which lives on
 	}
@@ -624,7 +628,7 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 		wormTsNs = max(wormTsNs, existing.GetWormEnforcedAtTsNs())
 	}
 	attributes := fs.targetAttributes(key, existing, entry)
-	fs.expireWithData(attributes, entry, nil, replicatedChunks)
+	fs.expireWithData(attributes, entry, stored, nil, replicatedChunks)
 	request := &filer_pb.CreateEntryRequest{
 		Directory: dir,
 		Entry: &filer_pb.Entry{
@@ -899,7 +903,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			}
 			return true, fs.onReplicateChunkError(targetKey, newEntry, err)
 		}
-		fs.expireWithData(attributes, newEntry, nil, replicatedChunks)
+		fs.expireWithData(attributes, newEntry, existingEntry, nil, replicatedChunks)
 		existingEntry.Chunks = replicatedChunks
 		existingEntry.Attributes = attributes
 		existingEntry.Extended = newEntry.Extended
@@ -928,7 +932,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			return true, fs.onReplicateChunkError(targetKey, newEntry, err)
 		}
 		takeSourceChunkSizes(existingEntry.GetChunks(), newEntry.GetChunks())
-		fs.expireWithData(attributes, newEntry, existingEntry, replicatedChunks)
+		fs.expireWithData(attributes, newEntry, existingEntry, existingEntry.GetChunks(), replicatedChunks)
 		existingEntry.Chunks = append(existingEntry.GetChunks(), replicatedChunks...)
 		existingEntry.Attributes = attributes
 		existingEntry.Extended = newEntry.Extended
