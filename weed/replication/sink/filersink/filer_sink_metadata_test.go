@@ -1205,3 +1205,19 @@ func TestUpdateEntryKeepsFolderChangedMeanwhile(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint32(0o750), target.at("/dst/d").Attributes.FileMode)
 }
+
+// While the source cannot be asked, an event does not replace such a folder: it can be
+// an old one, and the folder one that was synced since.
+func TestUpdateEntryKeepsNewerFolderWhileTheSourceIsUnreachable(t *testing.T) {
+	folder := func(mtime int64, mode uint32) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "d", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: mtime, Crtime: mtime, FileMode: mode}}
+	}
+	old, changed := folder(100, 0o755), folder(100, 0o700)
+	target, fs := newMoveCluster(t, func(dir, name string) (*filer_pb.Entry, error) {
+		return nil, status.Error(codes.Internal, "the store is down")
+	})
+	target.put("/dst", folder(200, 0o755))
+	_, err := fs.UpdateEntry("/dst/d", old, "/dst", changed, false, nil)
+	require.Error(t, err, "the event has to come again")
+	require.Equal(t, uint32(0o755), target.at("/dst/d").Attributes.FileMode)
+}

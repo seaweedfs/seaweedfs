@@ -734,6 +734,12 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 	if err != nil {
 		return true, fmt.Errorf("inspect %s: %w", key, err)
 	}
+	if movingTo == "" && action != updateSkip && isUntouchedFolder(existingEntry) && getEntryMtimeNs(existingEntry) > getEntryMtimeNs(newEntry) {
+		// The newer folder can be a synced one and the event an old one: only the source tells.
+		if _, _, err = fs.catchUpSource(targetKey, newEntry); err != nil {
+			return true, fmt.Errorf("look up %s on the source: %w", targetKey, err)
+		}
+	}
 	// An entry newer than the renamed file is replaced only as inspected: a write
 	// made on the target since fails the update, and the retried event decides again.
 	// That holds for the linked file such an entry becomes too, whatever its mtime,
