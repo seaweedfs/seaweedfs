@@ -23,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
 
@@ -747,4 +748,50 @@ func TestSubscribeLoop_BoundedReadWaitsForTheHeldEntry(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSubscribeLoop_AggregatedDiskHoldRereadsForAPeerThatJoined: the files of a
+// peer that joined after the disk pass listed them are not in that pass, so the
+// read must not go on in the ring past them.
+func TestSubscribeLoop_AggregatedDiskHoldRereadsForAPeerThatJoined(t *testing.T) {
+	h := newSubscribeHarness(t)
+	prevRetry := unflushedGapRetryInterval
+	unflushedGapRetryInterval = 30 * time.Second // only the reports below go on
+	t.Cleanup(func() { unflushedGapRetryInterval = prevRetry })
+
+	first := time.Now().Add(-40 * time.Second).UnixNano()
+	ofNewPeer := first + int64(5*time.Second)
+	flushed := first + int64(10*time.Second)
+	held := first + int64(20*time.Second)
+	h.append(first)
+	h.append(held)
+	h.f.LocalMetaLogBuffer.ForceFlush()
+	waitForFlushedFiles(t, h, held)
+
+	ma := h.startAggregator()
+	h.appendAggregated(flushed)
+	h.appendAggregated(held)
+	reportPeers(ma, flushed)
+
+	holdsBefore := heldReads()
+	r := h.subscribeAggregated(first-int64(5*time.Second), func(req *filer_pb.SubscribeMetadataRequest) { req.UntilNs = held })
+	for deadline := time.Now().Add(5 * time.Second); heldReads() == holdsBefore; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the read was not held")
+		}
+	}
+
+	newPeer := pb.ServerAddress("new-peer:8888")
+	ma.StartPeerForTesting(newPeer, time.Unix(0, held))
+	ma.NotePeerStoreForTesting(newPeer, true)
+	data, err := proto.Marshal(testEvent(ofNewPeer, "new-peer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := make([]byte, 4)
+	util.Uint32toBytes(size, uint32(len(data)))
+	h.appendLogFile(testPeerFilerIdSuffix, time.Unix(0, ofNewPeer), append(size, data...))
+	reportPeers(ma, held)
+	ma.ReportPeerWatermarksForTesting(newPeer, held, held)
+	waitForEventsAtLeastOnce(t, r, []int64{first, ofNewPeer, held}, 3*time.Second)
 }
