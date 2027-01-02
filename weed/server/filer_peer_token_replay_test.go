@@ -142,3 +142,21 @@ func TestProxiedRequestKeepsItsBasicAuth(t *testing.T) {
 	require.Equal(t, "x=y", got.URL.RawQuery)
 	require.Empty(t, got.Cookies())
 }
+
+func TestProxiedRequestOfAnotherOriginKeepsItsToken(t *testing.T) {
+	c, key := newPeerFilers(t)
+	c.fsA.basicAuth.Store(security.NewBasicAuth("user", "password"))
+	var got *http.Request
+	owner := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { got = r }))
+	defer owner.Close()
+	r := httptest.NewRequest(http.MethodPut, "/buckets/b/f?jwt="+peerAdminToken(key), nil)
+	r.SetBasicAuth("user", "password")
+	r.Header.Set("Origin", "https://elsewhere.example")
+	_, authenticated := c.fsA.authenticateFilerJwt(r, true)
+	require.True(t, authenticated)
+	address := pb.ServerAddress(strings.TrimPrefix(owner.URL, "http://"))
+	t.Cleanup(security.ServePeerAddress(address.ToGrpcAddress()))
+	require.NoError(t, c.fsA.proxyToFiler(httptest.NewRecorder(), r, address, "7"))
+	_, authenticated = c.fsA.authenticateFilerJwt(got, true)
+	require.True(t, authenticated, "the owner refuses the request")
+}

@@ -315,7 +315,7 @@ func (fs *FilerServer) proxyToFiler(w http.ResponseWriter, r *http.Request, owne
 			p.Out.Host = r.Host
 			p.SetXForwarded()
 			p.Out.Header.Set(bucketShardVersionKey, version)
-			if basicAuth := fs.basicAuth.Load(); basicAuth != nil && basicAuth.Allows(r) {
+			if basicAuth := fs.basicAuth.Load(); basicAuth != nil && basicAuth.Allows(r) && fs.basicAuthOriginAllowed(r) {
 				replaceJwt(p.Out, r.Header.Get("Authorization"))
 			} else if signer != nil {
 				replaceJwt(p.Out, security.BearerPrefix+string(signer(owner.ToGrpcAddress())))
