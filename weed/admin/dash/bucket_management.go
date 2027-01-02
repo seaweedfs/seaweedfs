@@ -12,6 +12,7 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -511,10 +512,23 @@ func (s *AdminServer) DeleteBucket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"message": "Bucket deleted successfully",
+	s.writeBucketDeleted(w, r, bucketName, "Bucket deleted successfully")
+}
+
+// writeBucketDeleted also names the users whose permissions name the bucket: one
+// that gets this name later is open to them.
+func (s *AdminServer) writeBucketDeleted(w http.ResponseWriter, r *http.Request, bucketName, message string) {
+	response := map[string]interface{}{
+		"message": message,
 		"bucket":  bucketName,
-	})
+	}
+	if users, err := s.GetBucketUsers(r.Context(), bucketName); err != nil {
+		glog.Warningf("users with permissions for the deleted bucket %s: %v", bucketName, err)
+		response["warning"] = "Cannot tell which users still have permissions that name the bucket: " + err.Error()
+	} else if len(users) > 0 {
+		response["users_with_permissions"] = users
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 // UpdateBucketOwner updates the owner of an S3 bucket

@@ -1104,7 +1104,10 @@ func (s *Store) DeleteVolumeNeedle(i needle.VolumeId, n *needle.Needle, fsync bo
 		if noWriteOrDelete {
 			return 0, fmt.Errorf("volume %d is read only", i)
 		}
-		return v.deleteNeedle2(n, fsync)
+		size, err := v.deleteNeedle2(n, fsync)
+		if err == nil || !v.closed.Load() {
+			return size, err
+		}
 	}
 	return 0, fmt.Errorf("volume %d not found on %s:%d", i, s.Ip, s.Port)
 }

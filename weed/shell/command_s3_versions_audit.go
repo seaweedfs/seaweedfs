@@ -89,6 +89,7 @@ func (c *commandS3VersionsAudit) Do(args []string, commandEnv *CommandEnv, write
 		empty        uint64
 		healed       uint64
 		healFailed   uint64
+		listFailed   uint64
 	)
 
 	start := time.Now()
@@ -151,6 +152,7 @@ func (c *commandS3VersionsAudit) Do(args []string, commandEnv *CommandEnv, write
 					return nil
 				}, startName, startName != "", auditPageSize)
 				if lookupErr != nil {
+					atomic.AddUint64(&listFailed, 1)
 					fmt.Fprintf(writer, "list %s: %v\n", versionsPath, lookupErr)
 					return nil
 				}
@@ -213,9 +215,13 @@ func (c *commandS3VersionsAudit) Do(args []string, commandEnv *CommandEnv, write
 	fmt.Fprintf(writer, "  stranded              : %d\n", stranded)
 	fmt.Fprintf(writer, "  orphan-only           : %d\n", orphanOnly)
 	fmt.Fprintf(writer, "  empty                 : %d\n", empty)
+	fmt.Fprintf(writer, "  list failed           : %d\n", listFailed)
 	if *doHeal {
 		fmt.Fprintf(writer, "  healed                : %d\n", healed)
 		fmt.Fprintf(writer, "  heal failed           : %d\n", healFailed)
+	}
+	if err == nil && listFailed+healFailed > 0 {
+		err = fmt.Errorf("failed to list %d and to heal %d .versions/ directories", listFailed, healFailed)
 	}
 	return err
 }

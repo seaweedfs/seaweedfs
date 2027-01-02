@@ -20,6 +20,7 @@ type fakeDiscoveryServer struct {
 	master_pb.UnimplementedSeaweedServer
 	leader  string
 	filers  atomic.Int32
+	filer   pb.ServerAddress // listed besides filers, if set
 	listErr atomic.Value
 }
 
@@ -45,6 +46,9 @@ func (s *fakeDiscoveryServer) ListClusterNodes(context.Context, *master_pb.ListC
 		resp.ClusterNodes = append(resp.ClusterNodes, &master_pb.ListClusterNodesResponse_ClusterNode{
 			Address: fmt.Sprintf("127.0.0.1:88%02d", i),
 		})
+	}
+	if s.filer != "" {
+		resp.ClusterNodes = append(resp.ClusterNodes, &master_pb.ListClusterNodesResponse_ClusterNode{Address: string(s.filer)})
 	}
 	return resp, nil
 }

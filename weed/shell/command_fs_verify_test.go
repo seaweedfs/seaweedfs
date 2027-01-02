@@ -489,3 +489,45 @@ func TestFsVerifyFindsMissingNestedManifest(t *testing.T) {
 		t.Fatalf("verified=%v missing=%v, want only the nested manifest missing", verified, missing)
 	}
 }
+
+// A file whose manifest cannot be read is a finding like any other: the files
+// after it are still verified, and it can be pruned.
+func TestFsVerifyGoesOnPastAnUnreadableManifest(t *testing.T) {
+	for _, prune := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pruneEntries=%v", prune), func(t *testing.T) {
+			file := func(key uint64, isManifest bool) *filer_pb.Entry {
+				return &filer_pb.Entry{
+					Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Add(-time.Hour).Unix()},
+					Chunks:     []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: key, Cookie: 1}, Size: 100, IsChunkManifest: isManifest}},
+				}
+			}
+			filerServer := &stubFilerServer{
+				entries: map[string]*filer_pb.Entry{
+					"/dir":   {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+					"/dir/a": file(1, true),
+					"/dir/b": file(2, false),
+					"/dir/c": file(3, false),
+				},
+				volumeUrls: map[string]string{"7": startStubManifestVolume(t, nil)},
+			}
+			commandEnv, loc, cleanup := newFsVerifyTestCommandEnv(t, filerServer, &fsVerifyTestVolumeServer{missingNeedles: map[uint64]bool{1: true, 3: true}})
+			defer cleanup()
+			commandEnv.MasterClient = wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "", "shell", "", "", "", pb.ServerDiscovery{})
+			var output bytes.Buffer
+			c := newFsVerifyTestCommand(t, commandEnv, &output, loc)
+			c.pruneEntries = &prune
+
+			counts, err := c.verifyTraverseBfs("/dir")
+			want := fsVerifyCounts{verified: 1, errors: 2}
+			if prune {
+				want.pruned = 2
+			}
+			if err != nil || counts != want {
+				t.Fatalf("counts %+v, error %v, want %+v and no error\n%s", counts, err, want, output.String())
+			}
+			if !bytes.Contains(output.Bytes(), []byte("file: /dir/a failed to resolve chunk manifest")) {
+				t.Errorf("the file is not named:\n%s", output.String())
+			}
+		})
+	}
+}

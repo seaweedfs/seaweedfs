@@ -1,6 +1,7 @@
 package dash
 
 import (
+	"cmp"
 	"context"
 	"net"
 	"testing"
@@ -19,6 +20,7 @@ import (
 // path unless it is exclusive.
 type bucketTestFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
+	buckets string // the folder of the buckets, /buckets if empty
 	entries map[string]*filer_pb.Entry
 	creates []string
 	deletes []*filer_pb.DeleteEntryRequest
@@ -47,7 +49,7 @@ func (f *bucketTestFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEnt
 }
 
 func (f *bucketTestFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets"}, nil
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: cmp.Or(f.buckets, "/buckets")}, nil
 }
 
 func newBucketTestAdmin(t *testing.T, filer *bucketTestFiler) *AdminServer {

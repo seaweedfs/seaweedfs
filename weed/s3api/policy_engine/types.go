@@ -590,13 +590,9 @@ type CompiledPolicy struct {
 // CompiledStatement represents a compiled policy statement
 type CompiledStatement struct {
 	Statement         *PolicyStatement
-	ActionMatchers    []*wildcard.WildcardMatcher
+	ActionMatchers    []*wildcard.WildcardMatcher // in lower case
 	ResourceMatchers  []*wildcard.WildcardMatcher
 	PrincipalMatchers []*wildcard.WildcardMatcher
-	// Keep regex patterns for backward compatibility
-	ActionPatterns    []*regexp.Regexp
-	ResourcePatterns  []*regexp.Regexp
-	PrincipalPatterns []*regexp.Regexp
 
 	// dynamic patterns that require variable substitution before matching
 	DynamicActionPatterns    []string
@@ -605,11 +601,9 @@ type CompiledStatement struct {
 
 	// NotPrincipal patterns (principal should NOT match these)
 	NotPrincipalMatchers        []*wildcard.WildcardMatcher
-	NotPrincipalPatterns        []*regexp.Regexp
 	DynamicNotPrincipalPatterns []string
 
 	// NotResource patterns (resource should NOT match these)
-	NotResourcePatterns        []*regexp.Regexp
 	NotResourceMatchers        []*wildcard.WildcardMatcher
 	DynamicNotResourcePatterns []string
 
@@ -803,12 +797,8 @@ func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 			continue
 		}
 
-		pattern, err := compilePattern(action)
-		if err != nil {
-			return nil, fmt.Errorf("failed to compile action pattern %s: %v", action, err)
-		}
-		compiled.ActionPatterns = append(compiled.ActionPatterns, pattern)
-
+		// As in AWS, the service and the name of an action match in any case.
+		action = strings.ToLower(action)
 		matcher, err := wildcard.NewWildcardMatcher(action)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create action matcher %s: %v", action, err)
@@ -826,12 +816,6 @@ func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 			compiled.DynamicResourcePatterns = append(compiled.DynamicResourcePatterns, resource)
 			continue
 		}
-
-		pattern, err := compilePattern(resource)
-		if err != nil {
-			return nil, fmt.Errorf("failed to compile resource pattern %s: %v", resource, err)
-		}
-		compiled.ResourcePatterns = append(compiled.ResourcePatterns, pattern)
 
 		matcher, err := wildcard.NewWildcardMatcher(resource)
 		if err != nil {
@@ -851,12 +835,6 @@ func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 				compiled.DynamicPrincipalPatterns = append(compiled.DynamicPrincipalPatterns, principal)
 				continue
 			}
-
-			pattern, err := compilePattern(principal)
-			if err != nil {
-				return nil, fmt.Errorf("failed to compile principal pattern %s: %v", principal, err)
-			}
-			compiled.PrincipalPatterns = append(compiled.PrincipalPatterns, pattern)
 
 			matcher, err := wildcard.NewWildcardMatcher(principal)
 			if err != nil {
@@ -878,12 +856,6 @@ func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 				continue
 			}
 
-			pattern, err := compilePattern(notPrincipal)
-			if err != nil {
-				return nil, fmt.Errorf("failed to compile NotPrincipal pattern %s: %v", notPrincipal, err)
-			}
-			compiled.NotPrincipalPatterns = append(compiled.NotPrincipalPatterns, pattern)
-
 			matcher, err := wildcard.NewWildcardMatcher(notPrincipal)
 			if err != nil {
 				return nil, fmt.Errorf("failed to create NotPrincipal matcher %s: %v", notPrincipal, err)
@@ -904,12 +876,6 @@ func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 				continue
 			}
 
-			pattern, err := compilePattern(notResource)
-			if err != nil {
-				return nil, fmt.Errorf("failed to compile NotResource pattern %s: %v", notResource, err)
-			}
-			compiled.NotResourcePatterns = append(compiled.NotResourcePatterns, pattern)
-
 			matcher, err := wildcard.NewWildcardMatcher(notResource)
 			if err != nil {
 				return nil, fmt.Errorf("failed to create NotResource matcher %s: %v", notResource, err)
@@ -922,11 +888,6 @@ func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 	}
 
 	return compiled, nil
-}
-
-// compilePattern compiles a wildcard pattern to regex
-func compilePattern(pattern string) (*regexp.Regexp, error) {
-	return wildcard.CompileWildcardPattern(pattern)
 }
 
 // normalizeToStringSlice converts various types to string slice - kept for backward compatibility
@@ -979,13 +940,14 @@ func GetBucketFromResource(resource string) string {
 // since multipart upload is an implementation detail of putting objects.
 func (cs *CompiledStatement) MatchesAction(action string) bool {
 	var matchedAction, hasPutObjectPermission bool
+	lowerAction := strings.ToLower(action)
 
 	// Scan all matchers to check for both direct action match and s3:PutObject grant
 	for _, matcher := range cs.ActionMatchers {
-		if matcher.Match(action) {
+		if matcher.Match(lowerAction) {
 			matchedAction = true
 		}
-		if !hasPutObjectPermission && matcher.Match("s3:PutObject") {
+		if !hasPutObjectPermission && matcher.Match("s3:putobject") {
 			hasPutObjectPermission = true
 		}
 	}
@@ -1116,6 +1078,8 @@ func (cs *CompiledStatement) EvaluateStatement(args *PolicyEvaluationArgs) bool 
 		if !args.namedIn(cs.Statement.Effect, matches) {
 			return false
 		}
+	} else if cs.Statement.Principal != nil && cs.Statement.Effect == PolicyEffectAllow {
+		return false // stored with an empty Principal, which names nobody
 	}
 
 	return true

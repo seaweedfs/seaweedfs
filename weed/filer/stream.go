@@ -153,22 +153,9 @@ func StreamFile(client filer_pb.SeaweedFilerClient, masterClient wdclient.HasLoo
 	}
 
 	entry := respLookupEntry.Entry
-	size, uncached := streamSize(entry)
-
-	// a file of a mounted remote has no chunks until it is cached
-	if uncached {
-		resp, err := client.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
-			Directory: dir,
-			Name:      name,
-		})
-		if err != nil {
-			return fmt.Errorf("cache from remote: %w", err)
-		}
-		// the filer answers with the file it has now, which may be another one
-		entry = resp.Entry
-		if size, uncached = streamSize(entry); uncached {
-			return errors.New("cache from remote: the file changed and is not cached")
-		}
+	entry, size, err := CacheToRead(context.Background(), client, dir, entry, 0)
+	if err != nil {
+		return err
 	}
 
 	// inline content, with zeros past its end if the file was grown
@@ -177,6 +164,29 @@ func StreamFile(client filer_pb.SeaweedFilerClient, masterClient wdclient.HasLoo
 	}
 
 	return StreamContent(masterClient, writer, entry.GetChunks(), 0, size)
+}
+
+// CacheToRead returns the entry with its data in the cluster, and how much to
+// read of it: a file of a mounted remote has no chunks until it is cached. A
+// maxSize above zero refuses to cache a larger one.
+func CacheToRead(ctx context.Context, client filer_pb.SeaweedFilerClient, dir string, entry *filer_pb.Entry, maxSize int64) (*filer_pb.Entry, int64, error) {
+	size, uncached := streamSize(entry)
+	if !uncached {
+		return entry, size, nil
+	}
+	resp, err := client.CacheRemoteObjectToLocalCluster(ctx, &filer_pb.CacheRemoteObjectToLocalClusterRequest{
+		Directory: dir,
+		Name:      entry.Name,
+		MaxSize:   maxSize,
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("cache from remote: %w", err)
+	}
+	// the filer answers with the file it has now, which may be another one
+	if size, uncached = streamSize(resp.Entry); uncached {
+		return nil, 0, errors.New("cache from remote: the file changed and is not cached")
+	}
+	return resp.Entry, size, nil
 }
 
 // streamSize returns how much to read of a file, and whether it has to be

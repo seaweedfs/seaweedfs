@@ -89,6 +89,7 @@ const (
 	FilerError_TTL_NOT_ALLOWED       FilerError = 8  // require_no_ttl and the path resolves to a TTL
 	FilerError_LOCK_NOT_HELD         FilerError = 9  // lock_token does not hold lock_name
 	FilerError_STORE_NOT_SHARED      FilerError = 10 // a lock_name write while a lock ring peer may run on another store
+	FilerError_BUCKET_NAME_TAKEN     FilerError = 11 // a bucket whose name another filer group has
 	FilerError_BUCKET_DELETED        FilerError = 12 // the bucket was deleted while the write waited
 )
 
@@ -106,6 +107,7 @@ var (
 		8:  "TTL_NOT_ALLOWED",
 		9:  "LOCK_NOT_HELD",
 		10: "STORE_NOT_SHARED",
+		11: "BUCKET_NAME_TAKEN",
 		12: "BUCKET_DELETED",
 	}
 	FilerError_value = map[string]int32{
@@ -120,6 +122,7 @@ var (
 		"TTL_NOT_ALLOWED":       8,
 		"LOCK_NOT_HELD":         9,
 		"STORE_NOT_SHARED":      10,
+		"BUCKET_NAME_TAKEN":     11,
 		"BUCKET_DELETED":        12,
 	}
 )
@@ -2501,7 +2504,17 @@ type PosixLockRequest struct {
 	// cooling_probe marks a dual-read a new owner sends to the previous owner
 	// during a ring change, so the previous owner answers from local state
 	// without itself cooling-off (no recursion).
-	CoolingProbe  bool `protobuf:"varint,6,opt,name=cooling_probe,json=coolingProbe,proto3" json:"cooling_probe,omitempty"`
+	CoolingProbe bool `protobuf:"varint,6,opt,name=cooling_probe,json=coolingProbe,proto3" json:"cooling_probe,omitempty"`
+	// leased says that the session re-asserts every lock it holds, well within
+	// the lease, by KEEP_ALIVE with locks. So a key it no longer names is no longer
+	// held, even while it renews others: its release got lost, or the mount died
+	// before its first renewal. Without it, a session's lease is one for all its
+	// keys, and starts with the first renewal.
+	Leased bool `protobuf:"varint,7,opt,name=leased,proto3" json:"leased,omitempty"`
+	// round names the round of renewals that a KEEP_ALIVE of a leased session belongs
+	// to, and increases from one to the next. A key's lease lasts until whole rounds
+	// left it out, however long they take.
+	Round         int64 `protobuf:"varint,8,opt,name=round,proto3" json:"round,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2576,6 +2589,20 @@ func (x *PosixLockRequest) GetCoolingProbe() bool {
 		return x.CoolingProbe
 	}
 	return false
+}
+
+func (x *PosixLockRequest) GetLeased() bool {
+	if x != nil {
+		return x.Leased
+	}
+	return false
+}
+
+func (x *PosixLockRequest) GetRound() int64 {
+	if x != nil {
+		return x.Round
+	}
+	return 0
 }
 
 type PosixLockResponse struct {
@@ -3482,8 +3509,14 @@ type AppendToEntryRequest struct {
 	// resend_checked in the reply.
 	ResendChunks      []*FileChunk `protobuf:"bytes,9,rep,name=resend_chunks,json=resendChunks,proto3" json:"resend_chunks,omitempty"`
 	ResendBaseFileIds []string     `protobuf:"bytes,10,rep,name=resend_base_file_ids,json=resendBaseFileIds,proto3" json:"resend_base_file_ids,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Refuse the append, storing nothing, with OutOfRange unless the file ends
+	// at this offset, where the first of the chunks goes. Those of the chunks
+	// that an earlier send has stored do not count as the file's. An earlier
+	// filer does not know the field and appends at the end that it finds: the
+	// entry in its reply has where that was.
+	ExpectedOffset *uint64 `protobuf:"varint,11,opt,name=expected_offset,json=expectedOffset,proto3,oneof" json:"expected_offset,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *AppendToEntryRequest) Reset() {
@@ -3584,6 +3617,13 @@ func (x *AppendToEntryRequest) GetResendBaseFileIds() []string {
 		return x.ResendBaseFileIds
 	}
 	return nil
+}
+
+func (x *AppendToEntryRequest) GetExpectedOffset() uint64 {
+	if x != nil && x.ExpectedOffset != nil {
+		return *x.ExpectedOffset
+	}
+	return 0
 }
 
 type AppendToEntryResponse struct {
@@ -5238,8 +5278,9 @@ type GetFilerConfigurationResponse struct {
 	FilerGroup         string                 `protobuf:"bytes,13,opt,name=filer_group,json=filerGroup,proto3" json:"filer_group,omitempty"`
 	MajorVersion       int32                  `protobuf:"varint,14,opt,name=major_version,json=majorVersion,proto3" json:"major_version,omitempty"`
 	MinorVersion       int32                  `protobuf:"varint,15,opt,name=minor_version,json=minorVersion,proto3" json:"minor_version,omitempty"`
-	Digest             string                 `protobuf:"bytes,16,opt,name=digest,proto3" json:"digest,omitempty"`             // "md5" or "sha256": the hash behind ETags and chunk digests
-	Capabilities       []string               `protobuf:"bytes,17,rep,name=capabilities,proto3" json:"capabilities,omitempty"` // guarantees a caller may require of the filer, such as "lock-required-mark"
+	Digest             string                 `protobuf:"bytes,16,opt,name=digest,proto3" json:"digest,omitempty"`                                                  // "md5" or "sha256": the hash behind ETags and chunk digests
+	Capabilities       []string               `protobuf:"bytes,17,rep,name=capabilities,proto3" json:"capabilities,omitempty"`                                      // guarantees a caller may require of the filer, such as "lock-required-mark"
+	MetaLogCollection  string                 `protobuf:"bytes,18,opt,name=meta_log_collection,json=metaLogCollection,proto3" json:"meta_log_collection,omitempty"` // where this filer keeps its metadata logs
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -5384,6 +5425,13 @@ func (x *GetFilerConfigurationResponse) GetCapabilities() []string {
 		return x.Capabilities
 	}
 	return nil
+}
+
+func (x *GetFilerConfigurationResponse) GetMetaLogCollection() string {
+	if x != nil {
+		return x.MetaLogCollection
+	}
+	return ""
 }
 
 type SubscribeMetadataRequest struct {
@@ -8773,9 +8821,11 @@ type FilerConf_PathConf struct {
 	WormRetentionTimeSeconds uint64 `protobuf:"varint,16,opt,name=worm_retention_time_seconds,json=wormRetentionTimeSeconds,proto3" json:"worm_retention_time_seconds,omitempty"`
 	// how many copies of the bucket, besides its owner filer, have a change
 	// before it is answered; unset inherits from the enclosing path rule
-	FilerCopies   *uint32 `protobuf:"varint,17,opt,name=filer_copies,json=filerCopies,proto3,oneof" json:"filer_copies,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	FilerCopies *uint32 `protobuf:"varint,17,opt,name=filer_copies,json=filerCopies,proto3,oneof" json:"filer_copies,omitempty"`
+	// read_only was set with fs.configure: bucket quotas do not clear it
+	ReadOnlyLocked bool `protobuf:"varint,18,opt,name=read_only_locked,json=readOnlyLocked,proto3" json:"read_only_locked,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *FilerConf_PathConf) Reset() {
@@ -8925,6 +8975,13 @@ func (x *FilerConf_PathConf) GetFilerCopies() uint32 {
 		return *x.FilerCopies
 	}
 	return 0
+}
+
+func (x *FilerConf_PathConf) GetReadOnlyLocked() bool {
+	if x != nil {
+		return x.ReadOnlyLocked
+	}
+	return false
 }
 
 var File_filer_proto protoreflect.FileDescriptor
@@ -9198,14 +9255,16 @@ const file_filer_proto_rawDesc = "" +
 	"\x03sid\x18\x04 \x01(\x04R\x03sid\x12\x14\n" +
 	"\x05owner\x18\x05 \x01(\x04R\x05owner\x12\x10\n" +
 	"\x03pid\x18\x06 \x01(\rR\x03pid\x12\x19\n" +
-	"\bis_flock\x18\a \x01(\bR\aisFlock\"\xe9\x01\n" +
+	"\bis_flock\x18\a \x01(\bR\aisFlock\"\x97\x02\n" +
 	"\x10PosixLockRequest\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x19\n" +
 	"\bis_moved\x18\x02 \x01(\bR\aisMoved\x12%\n" +
 	"\x02op\x18\x03 \x01(\x0e2\x15.filer_pb.PosixLockOpR\x02op\x12,\n" +
 	"\x04lock\x18\x04 \x01(\v2\x18.filer_pb.PosixLockRangeR\x04lock\x12.\n" +
 	"\x05locks\x18\x05 \x03(\v2\x18.filer_pb.PosixLockRangeR\x05locks\x12#\n" +
-	"\rcooling_probe\x18\x06 \x01(\bR\fcoolingProbe\"\x86\x01\n" +
+	"\rcooling_probe\x18\x06 \x01(\bR\fcoolingProbe\x12\x16\n" +
+	"\x06leased\x18\a \x01(\bR\x06leased\x12\x14\n" +
+	"\x05round\x18\b \x01(\x03R\x05round\"\x86\x01\n" +
 	"\x11PosixLockResponse\x12\x18\n" +
 	"\agranted\x18\x01 \x01(\bR\agranted\x12!\n" +
 	"\fhas_conflict\x18\x02 \x01(\bR\vhasConflict\x124\n" +
@@ -9283,7 +9342,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x0fclient_atime_ns\x18\x03 \x01(\x03R\rclientAtimeNs\"a\n" +
 	"\x17TouchAccessTimeResponse\x12,\n" +
 	"\x12persisted_atime_ns\x18\x01 \x01(\x03R\x10persistedAtimeNs\x12\x18\n" +
-	"\aupdated\x18\x02 \x01(\bR\aupdated\"\xf8\x03\n" +
+	"\aupdated\x18\x02 \x01(\bR\aupdated\"\xba\x04\n" +
 	"\x14AppendToEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x1d\n" +
 	"\n" +
@@ -9300,10 +9359,12 @@ const file_filer_proto_rawDesc = "" +
 	"signatures\x128\n" +
 	"\rresend_chunks\x18\t \x03(\v2\x13.filer_pb.FileChunkR\fresendChunks\x12/\n" +
 	"\x14resend_base_file_ids\x18\n" +
-	" \x03(\tR\x11resendBaseFileIds\x1a<\n" +
+	" \x03(\tR\x11resendBaseFileIds\x12,\n" +
+	"\x0fexpected_offset\x18\v \x01(\x04H\x00R\x0eexpectedOffset\x88\x01\x01\x1a<\n" +
 	"\x0eChunkAuthEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd5\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x12\n" +
+	"\x10_expected_offset\"\xd5\x01\n" +
 	"\x15AppendToEntryResponse\x12-\n" +
 	"\x12conditions_checked\x18\x01 \x01(\bR\x11conditionsChecked\x12\x1a\n" +
 	"\tlog_ts_ns\x18\x02 \x01(\x03R\alogTsNs\x12%\n" +
@@ -9460,7 +9521,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x0eremote_time_ns\x18\x02 \x01(\x03R\fremoteTimeNs\x12 \n" +
 	"\fstop_time_ns\x18\x03 \x01(\x03R\n" +
 	"stopTimeNs\"\x1e\n" +
-	"\x1cGetFilerConfigurationRequest\"\xa4\x04\n" +
+	"\x1cGetFilerConfigurationRequest\"\xd4\x04\n" +
 	"\x1dGetFilerConfigurationResponse\x12\x18\n" +
 	"\amasters\x18\x01 \x03(\tR\amasters\x12 \n" +
 	"\vreplication\x18\x02 \x01(\tR\vreplication\x12\x1e\n" +
@@ -9483,7 +9544,8 @@ const file_filer_proto_rawDesc = "" +
 	"\rmajor_version\x18\x0e \x01(\x05R\fmajorVersion\x12#\n" +
 	"\rminor_version\x18\x0f \x01(\x05R\fminorVersion\x12\x16\n" +
 	"\x06digest\x18\x10 \x01(\tR\x06digest\x12\"\n" +
-	"\fcapabilities\x18\x11 \x03(\tR\fcapabilities\"\xfd\x03\n" +
+	"\fcapabilities\x18\x11 \x03(\tR\fcapabilities\x12.\n" +
+	"\x13meta_log_collection\x18\x12 \x01(\tR\x11metaLogCollection\"\xfd\x03\n" +
 	"\x18SubscribeMetadataRequest\x12\x1f\n" +
 	"\vclient_name\x18\x01 \x01(\tR\n" +
 	"clientName\x12\x1f\n" +
@@ -9566,10 +9628,10 @@ const file_filer_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\fR\x05value\x12\x1c\n" +
 	"\tdirectory\x18\x03 \x01(\tR\tdirectory\"%\n" +
 	"\rKvPutResponse\x12\x14\n" +
-	"\x05error\x18\x01 \x01(\tR\x05error\"\x88\x06\n" +
+	"\x05error\x18\x01 \x01(\tR\x05error\"\xb2\x06\n" +
 	"\tFilerConf\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\x05R\aversion\x12:\n" +
-	"\tlocations\x18\x02 \x03(\v2\x1c.filer_pb.FilerConf.PathConfR\tlocations\x1a\xa4\x05\n" +
+	"\tlocations\x18\x02 \x03(\v2\x1c.filer_pb.FilerConf.PathConfR\tlocations\x1a\xce\x05\n" +
 	"\bPathConf\x12'\n" +
 	"\x0flocation_prefix\x18\x01 \x01(\tR\x0elocationPrefix\x12\x1e\n" +
 	"\n" +
@@ -9591,7 +9653,8 @@ const file_filer_proto_rawDesc = "" +
 	"\x04worm\x18\x0e \x01(\bH\x01R\x04worm\x88\x01\x01\x129\n" +
 	"\x19worm_grace_period_seconds\x18\x0f \x01(\x04R\x16wormGracePeriodSeconds\x12=\n" +
 	"\x1bworm_retention_time_seconds\x18\x10 \x01(\x04R\x18wormRetentionTimeSeconds\x12&\n" +
-	"\ffiler_copies\x18\x11 \x01(\rH\x02R\vfilerCopies\x88\x01\x01B\b\n" +
+	"\ffiler_copies\x18\x11 \x01(\rH\x02R\vfilerCopies\x88\x01\x01\x12(\n" +
+	"\x10read_only_locked\x18\x12 \x01(\bR\x0ereadOnlyLockedB\b\n" +
 	"\x06_fsyncB\a\n" +
 	"\x05_wormB\x0f\n" +
 	"\r_filer_copies\"\xd5\x01\n" +
@@ -9759,7 +9822,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x05SSE_C\x10\x01\x12\v\n" +
 	"\aSSE_KMS\x10\x02\x12\n" +
 	"\n" +
-	"\x06SSE_S3\x10\x03*\x86\x02\n" +
+	"\x06SSE_S3\x10\x03*\x9d\x02\n" +
 	"\n" +
 	"FilerError\x12\x06\n" +
 	"\x02OK\x10\x00\x12\x17\n" +
@@ -9773,7 +9836,8 @@ const file_filer_proto_rawDesc = "" +
 	"\x0fTTL_NOT_ALLOWED\x10\b\x12\x11\n" +
 	"\rLOCK_NOT_HELD\x10\t\x12\x14\n" +
 	"\x10STORE_NOT_SHARED\x10\n" +
-	"\x12\x12\n" +
+	"\x12\x15\n" +
+	"\x11BUCKET_NAME_TAKEN\x10\v\x12\x12\n" +
 	"\x0eBUCKET_DELETED\x10\f*u\n" +
 	"\vPosixLockOp\x12\f\n" +
 	"\bTRY_LOCK\x10\x00\x12\n" +
@@ -10170,6 +10234,7 @@ func file_filer_proto_init() {
 	}
 	file_filer_proto_msgTypes[6].OneofWrappers = []any{}
 	file_filer_proto_msgTypes[20].OneofWrappers = []any{}
+	file_filer_proto_msgTypes[37].OneofWrappers = []any{}
 	file_filer_proto_msgTypes[93].OneofWrappers = []any{
 		(*StreamMutateEntryRequest_CreateRequest)(nil),
 		(*StreamMutateEntryRequest_UpdateRequest)(nil),

@@ -9,6 +9,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
@@ -224,13 +226,13 @@ func TestAuthorizeCopySource_VersionIdPropagated(t *testing.T) {
 // (not in headers), and VerifyActionPermission/authorizeWithIAM use it to
 // route the request to IAM authorization.
 func TestAuthorizeCopySource_PresignedURLSessionTokenPreserved(t *testing.T) {
-	var capturedSessionToken string
+	var capturedSessionToken, requestSessionToken string
 	var capturedRawQuery string
 
 	mock := &MockIAMIntegration{
 		authorizeFunc: func(ctx context.Context, identity *IAMIdentity, action Action, bucket, object string, r *http.Request) s3err.ErrorCode {
 			if r != nil {
-				capturedSessionToken = r.URL.Query().Get("X-Amz-Security-Token")
+				requestSessionToken = extractSessionToken(r)
 				capturedRawQuery = r.URL.RawQuery
 			}
 			// The IAM mock receives the propagated session token via IAMIdentity too.
@@ -271,10 +273,34 @@ func TestAuthorizeCopySource_PresignedURLSessionTokenPreserved(t *testing.T) {
 		"session token from presigned-URL query must reach the IAM check")
 	capturedQuery, err := url.ParseQuery(capturedRawQuery)
 	require.NoError(t, err)
-	assert.Equal(t, "presigned-session-token", capturedQuery.Get("X-Amz-Security-Token"))
+	assert.Equal(t, "presigned-session-token", requestSessionToken)
 	assert.Equal(t, "AWS4-HMAC-SHA256", capturedQuery.Get("X-Amz-Algorithm"))
 	assert.False(t, capturedQuery.Has("versionId"))
 	assert.False(t, capturedQuery.Has("acl"))
+}
+
+// The token of a presigned URL reaches the checks that replace the headers of the
+// request, and a policy does not take it for a header of the client.
+func TestPresignedSessionTokenReachesDerivedChecks(t *testing.T) {
+	var tokens []string
+	s3a, _ := batchDeleteServer(t)
+	s3a.iam = &IdentityAccessManagement{isAuthEnabled: true, iamIntegration: &MockIAMIntegration{
+		authorizeFunc: func(_ context.Context, identity *IAMIdentity, _ Action, _, _ string, r *http.Request) s3err.ErrorCode {
+			tokens = append(tokens, identity.SessionToken)
+			assert.NotContains(t, policy_engine.RequestConditionValues(r), "s3:x-amz-security-token")
+			return s3err.ErrNone
+		},
+	}}
+	identity := &Identity{Name: "session", Account: &AccountAdmin, PrincipalArn: "arn:aws:sts::assumed-role/role/session"}
+	r := objectRequest(http.MethodPut, "dst", "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=sig&X-Amz-Security-Token=token", "")
+	r = r.WithContext(s3_constants.SetIdentityInContext(r.Context(), identity))
+
+	require.True(t, s3a.verifyBucketAdmin(r, identity, "b", ""))
+	require.True(t, s3a.verifyBucketAdmin(r, identity, "b", "acl"))
+	require.Equal(t, s3err.ErrNone, s3a.authorizeRenamedObject(r, "b", "dst", &filer_pb.Entry{}, nil))
+	keyReq := objectKeyPolicyRequest(objectKeyPolicyRequest(r, http.MethodDelete, "b", "", ""), http.MethodDelete, "b", "key", "")
+	require.Equal(t, s3err.ErrNone, s3a.iam.VerifyActionPermission(keyReq, identity, s3_constants.ACTION_WRITE, "b", "key"))
+	require.Equal(t, []string{"token", "token", "token", "token"}, tokens)
 }
 
 // TestAuthorizeCopySource_PreservesCopySourceHeader verifies that the synthetic

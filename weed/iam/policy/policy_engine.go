@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -78,6 +80,9 @@ type PolicyEngine struct {
 	store       PolicyStore
 	// runtimePolicies are the policies this server holds itself, by name
 	runtimePolicies atomic.Pointer[map[string]*PolicyDocument]
+	// unstorablePolicies are the documents of the config file, by name, that were logged because
+	// the store will never take them
+	unstorablePolicies sync.Map
 }
 
 // PolicyEngineConfig holds policy engine configuration
@@ -535,6 +540,14 @@ func (e *PolicyEngine) DefaultAllow() bool {
 
 // AddPolicy adds a policy to the engine (filerAddress ignored for memory stores)
 func (e *PolicyEngine) AddPolicy(filerAddress string, name string, policy *PolicyDocument) error {
+	if err := e.checkPolicy(name, policy); err != nil {
+		return err
+	}
+	return e.store.StorePolicy(context.Background(), filerAddress, name, policy)
+}
+
+// checkPolicy refuses what cannot be stored.
+func (e *PolicyEngine) checkPolicy(name string, policy *PolicyDocument) error {
 	if !e.initialized {
 		return fmt.Errorf("policy engine not initialized")
 	}
@@ -550,8 +563,7 @@ func (e *PolicyEngine) AddPolicy(filerAddress string, name string, policy *Polic
 	if err := ValidatePolicyDocument(policy); err != nil {
 		return fmt.Errorf("invalid policy document: %w", err)
 	}
-
-	return e.store.StorePolicy(context.Background(), filerAddress, name, policy)
+	return nil
 }
 
 // UnusablePolicy is evaluated in the place of a policy that cannot be read or is not valid.
@@ -570,13 +582,58 @@ func (e *PolicyEngine) SetRuntimePolicies(policies map[string]*PolicyDocument) {
 // SetFilerClient makes a filer policy store use the connections of this server, which
 // move on to another filer when one is down.
 func (e *PolicyEngine) SetFilerClient(client WithFilerClientFunc) {
+	if filerStore := e.filerStore(); filerStore != nil {
+		filerStore.filerClient = client
+	}
+}
+
+// filerStore returns the store if it is a filer, cached or not.
+func (e *PolicyEngine) filerStore() *FilerPolicyStore {
 	store := e.store
 	if cached, ok := store.(*GenericCachedPolicyStore); ok {
 		store = cached.adapter.store
 	}
-	if filerStore, ok := store.(*FilerPolicyStore); ok {
-		filerStore.filerClient = client
+	filerStore, _ := store.(*FilerPolicyStore)
+	return filerStore
+}
+
+// StoreConfigPolicies puts the policies of an IAM config file into the store. A filer keeps
+// them. It also has those of the files of other servers, which nobody can tell from what an
+// earlier version of this file had put there: they stay, and are logged. An error means that it
+// is of use to try again. Policies that cannot be stored are logged once instead.
+func (e *PolicyEngine) StoreConfigPolicies(ctx context.Context, policies map[string]*PolicyDocument) error {
+	filerStore := e.filerStore()
+	var failed []error
+	for name, document := range policies {
+		err := e.checkPolicy(name, document)
+		isUnstorable := err != nil
+		if err == nil && filerStore != nil {
+			err = filerStore.storeConfigPolicy(ctx, name, document)
+			isUnstorable = isRefusedForGood(err)
+		} else if err == nil {
+			err = e.store.StorePolicy(ctx, "", name, document)
+		}
+		if err == nil {
+			continue
+		}
+		if !isUnstorable {
+			failed = append(failed, fmt.Errorf("store policy %s: %w", name, err))
+		} else if logged, _ := e.unstorablePolicies.Swap(name, document); logged != document {
+			glog.Warningf("policy %s of the config file is not stored: %v", name, err)
+		}
 	}
+	if filerStore != nil {
+		others, err := filerStore.otherConfigPolicies(ctx, policies)
+		if err != nil {
+			failed = append(failed, err)
+		} else if len(others) > 0 && len(failed) == 0 {
+			glog.Warningf("%s on the filer has policies of a config file that are not in the one of this server, and they are in effect: %q. If no server has them in its file any more, delete them with the IAM API, or the .json file of a name that it does not take.", filerStore.basePath, others)
+		}
+		if cached, ok := e.store.(interface{ ExpireCache() }); ok {
+			cached.ExpireCache()
+		}
+	}
+	return errors.Join(failed...)
 }
 
 func (e *PolicyEngine) lookupPolicy(ctx context.Context, runtime *map[string]*PolicyDocument, filerAddress string, name string) (*PolicyDocument, error) {
@@ -1037,7 +1094,8 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, effect string, ev
 	if principalMap, ok := principal.(map[string]interface{}); ok {
 		// It is for each principal that it names, whatever the type (Federated, AWS,
 		// Service, etc.): a caller is only one of them. A "*" beside another type is for
-		// the callers of its own type, unless every type matches.
+		// the callers of its own type, unless every type matches. A Deny takes the "*" of
+		// AWS as AWS does, for everybody.
 		matchesAll := len(principalMap) > 0
 		for principalType, principalValue := range principalMap {
 			// Get the context key for this principal type
@@ -1048,9 +1106,20 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, effect string, ev
 			if _, ofType := evalCtx.RequestContext[contextKey]; matches && ofType {
 				return true
 			}
+			if effect == "Deny" && principalType == "AWS" && principalHasName(principalValue, "*") {
+				return true
+			}
 			matchesAll = matchesAll && matches
 		}
 		return matchesAll
+	}
+
+	// A list without a type is refused by now. One that is stored denies those it names.
+	if principals, ok := principal.([]interface{}); ok && effect == "Deny" {
+		return slices.ContainsFunc(principals, func(principal interface{}) bool {
+			return e.matchesPrincipal(principal, effect, evalCtx) ||
+				e.matchesPrincipal(map[string]interface{}{"Federated": principal}, effect, evalCtx)
+		})
 	}
 
 	// Unknown principal format
@@ -1129,6 +1198,12 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 	}
 
 	for conditionType, conditionBlock := range conditions {
+		readable := withReadableValues(conditionBlock, evalCtx)
+		if len(readable) != len(conditionBlock) && effect != "Deny" {
+			return false
+		}
+		conditionBlock = readable
+
 		if err := policy_engine.CheckOperator(conditionType); err != nil {
 			glog.Warningf("%s statement: %v", effect, err)
 			if effect == "Deny" {
@@ -1180,6 +1255,17 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 	}
 
 	return true
+}
+
+// withReadableValues leaves out the keys whose values have variables that stand for too much text.
+func withReadableValues(block map[string]interface{}, evalCtx *EvaluationContext) map[string]interface{} {
+	for key, value := range block {
+		if policy_engine.VariablesTooLong(conditionStrings(value), policyVariableLookup(evalCtx)) {
+			block = maps.Clone(block)
+			delete(block, key)
+		}
+	}
+	return block
 }
 
 // matchesCopySource checks a condition on the object that a request copies.
@@ -1487,20 +1573,62 @@ func parseIPRange(value interface{}) (*net.IPNet, error) {
 
 // EvaluateStringCondition evaluates string-based conditions
 func (e *PolicyEngine) EvaluateStringCondition(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, useWildcard bool, forAllValues bool) bool {
-	return evaluateStrings(block, evalCtx, shouldMatch, forAllValues, func(expected, value string) bool {
+	return evaluateStrings(block, evalCtx, shouldMatch, useWildcard, forAllValues, func(expected, value string) bool {
 		if useWildcard {
 			return awsIAMResourceMatch(expected, value, evalCtx)
 		}
-		return expandPolicyVariables(expected, evalCtx) == value
+		return expected == value
 	})
 }
 
-func evaluateStrings(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch, forAllValues bool, matches func(expected, value string) bool) bool {
+// serviceKeyPrefixes have the keys with what a request says of itself. The others are for claims:
+// jwt:, oidc:, saml: and the name of a provider.
+var serviceKeyPrefixes = []string{"aws", "s3", "s3tables", "s3vectors", "sts", "iam", "kms"}
+
+// isSubjectKey reports whether a key has the subject of a token: sub, jwt:sub, oidc:sub or that of
+// a provider, whose name can have a port. Another claim can end in :sub too, such as oidc:custom:sub.
+func isSubjectKey(key string) bool {
+	name, found := strings.CutSuffix(key, ":sub")
+	if !found {
+		return key == "sub"
+	}
+	_, port, found := strings.Cut(name, ":")
+	return !found || port != "" && port[0] >= '0' && port[0] <= '9' && !strings.Contains(port, ":")
+}
+
+// isRoundedIn reports whether a policy has the value of a claim as a number that lost digits: one
+// without quotes is a float64, and is stored as one. Other values, and the subject of a token, are text and not numbers.
+func isRoundedIn(key, value string, expectedValues interface{}) bool {
+	const exactBelow = 1 << 53
+	key = strings.ToLower(key)
+	service, _, _ := strings.Cut(key, ":")
+	if slices.Contains(serviceKeyPrefixes, service) && !strings.HasPrefix(key, "aws:principaltag/") ||
+		isSubjectKey(key) || strings.Trim(value, "0123456789+-.eE") != "" {
+		return false
+	}
+	return slices.ContainsFunc(conditionItems(expectedValues), func(expected interface{}) bool {
+		number, ok := expected.(float64)
+		if !ok || math.Abs(number) < exactBelow {
+			return false
+		}
+		parsed, err := strconv.ParseFloat(value, 64)
+		return err == nil && parsed == number
+	})
+}
+
+func evaluateStrings(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch, useWildcard, forAllValues bool, matches func(expected, value string) bool) bool {
 	for key, expectedValues := range block {
 		contextValue, _ := evalCtx.contextValue(key)
 		expected := conditionStrings(expectedValues)
+		if !useWildcard {
+			// once, not for each value of the request
+			for i, pattern := range expected {
+				expected[i] = expandPolicyVariables(pattern, evalCtx)
+			}
+		}
 		if !valuesSatisfy(conditionStrings(contextValue), forAllValues, func(value string) bool {
-			return shouldMatch == slices.ContainsFunc(expected, func(pattern string) bool { return matches(pattern, value) })
+			return shouldMatch == (slices.ContainsFunc(expected, func(pattern string) bool { return matches(pattern, value) }) ||
+				isRoundedIn(key, value, expectedValues))
 		}) {
 			return false
 		}
@@ -1656,6 +1784,10 @@ func policyVariableLookup(evalCtx *EvaluationContext) func(string) string {
 		if str, ok := stringifyClaimValue(value); ok {
 			return str
 		}
+		// Of a tag with several values it is the first, as in bucket policies.
+		if values := conditionStrings(value); len(values) > 0 && strings.HasPrefix(variable, "aws:PrincipalTag/") {
+			return values[0]
+		}
 
 		// Value is a non-scalar (array/object) we can't meaningfully substitute
 		return match
@@ -1712,11 +1844,11 @@ func stringifyClaimValue(value interface{}) (string, bool) {
 
 // evaluateStringConditionIgnoreCase evaluates string conditions with case insensitivity
 func (e *PolicyEngine) evaluateStringConditionIgnoreCase(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, useWildcard bool, forAllValues bool) bool {
-	return evaluateStrings(block, evalCtx, shouldMatch, forAllValues, func(expected, value string) bool {
+	return evaluateStrings(block, evalCtx, shouldMatch, useWildcard, forAllValues, func(expected, value string) bool {
 		if useWildcard {
 			return awsIAMMatch(expected, value, evalCtx)
 		}
-		return strings.EqualFold(expandPolicyVariables(expected, evalCtx), value)
+		return strings.EqualFold(expected, value)
 	})
 }
 

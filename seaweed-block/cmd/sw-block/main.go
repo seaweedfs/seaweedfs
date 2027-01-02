@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -1781,7 +1782,7 @@ type helmValuesBlockNode struct {
 	FrontendNetworkClass string `yaml:"frontendNetworkClass,omitempty"`
 	DataPort             int    `yaml:"dataPort"`
 	ControlPort          int    `yaml:"controlPort"`
-	Pool                 string `yaml:"pool"`
+	TotalBytes           uint64 `yaml:"totalBytes"`
 }
 
 type kubernetesReadyNode struct {
@@ -1813,6 +1814,7 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 		stateHostPath      string
 		frontendIPMapRaw   string
 		frontendClass      string
+		poolSize           string
 		timeout            time.Duration
 	)
 	fs.StringVar(&outPath, "out", "", "output Helm values.yaml path")
@@ -1836,6 +1838,7 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&stateHostPath, "state-hostpath", "/var/lib/sw-block/k8s", "hostPath base used when --restart-persistence=hostpath")
 	fs.StringVar(&frontendIPMapRaw, "frontend-ip-map", "", "optional comma-separated Kubernetes node to frontend/data-plane IP map, for example m01=10.0.0.181,m02=10.0.0.184")
 	fs.StringVar(&frontendClass, "frontend-network-class", "", "network class for --frontend-ip-map values: management_lan, 100gbe_tcp, or 100gbe_roce")
+	fs.StringVar(&poolSize, "pool-size", "", "storage pool size of every node, for example 500GiB or 2TiB (default 1GiB): a larger volume gets no replica")
 	fs.DurationVar(&timeout, "timeout", 10*time.Second, "kubectl discovery timeout")
 	if err := fs.Parse(args); err != nil {
 		return ops.VolumeStatusExitInvalid
@@ -1878,6 +1881,11 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	}
 	if restartPersistence == "hostpath" && strings.TrimSpace(stateHostPath) == "" {
 		fmt.Fprintln(stderr, "sw-block ops generate-helm-values: --state-hostpath is required when --restart-persistence=hostpath")
+		return ops.VolumeStatusExitInvalid
+	}
+	poolBytes, err := parseSize("--pool-size", cmp.Or(poolSize, "1GiB"))
+	if err != nil {
+		fmt.Fprintf(stderr, "sw-block ops generate-helm-values: %v\n", err)
 		return ops.VolumeStatusExitInvalid
 	}
 	frontendIPMap, err := parseHelmValuesNodeIPMap(frontendIPMapRaw)
@@ -2001,7 +2009,7 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 			FrontendNetworkClass: frontendClass,
 			DataPort:             19101 + (i * 2),
 			ControlPort:          19102 + (i * 2),
-			Pool:                 "default",
+			TotalBytes:           poolBytes,
 		})
 	}
 	rawValues, err := yaml.Marshal(values)
@@ -2044,6 +2052,10 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "ack_profile=%s\n", ackProfile)
 	if ackProfile != "best-effort" {
 		fmt.Fprintf(stdout, "warning=ack profile %s is for a new install: replicated volumes that already run best-effort stop serving under it\n", ackProfile)
+	}
+	fmt.Fprintf(stdout, "pool_size_bytes=%d\n", poolBytes)
+	if poolSize == "" {
+		fmt.Fprintln(stdout, "warning=a volume larger than 1GiB gets no replica (its PVC is Bound, its pod does not start): set --pool-size")
 	}
 	fmt.Fprintf(stdout, "restart_persistence_mode=%s\n", restartPersistence)
 	if restartPersistence == "hostpath" {

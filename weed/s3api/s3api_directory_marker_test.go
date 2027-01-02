@@ -231,7 +231,7 @@ func TestDeleteMarkerSendsNoDeleteToAFilerThatMisses(t *testing.T) {
 	}}}
 	lookups := 0
 	connected.onLookup = func() {
-		if lookups++; lookups > 1 {
+		if lookups++; lookups > 2 { // the bucket, then the marker
 			delete(connected.entries, "/buckets/b/album")
 		}
 	}

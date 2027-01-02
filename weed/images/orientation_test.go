@@ -17,7 +17,10 @@ func TestXYZ(t *testing.T) {
 
 	dat, _ := os.ReadFile(fname)
 
-	fixed_data := FixJpgOrientation(dat)
+	fixed_data, err := FixJpgOrientation(t.Context(), dat)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	util.WriteFile("fixed1.jpg", fixed_data, 0644)
 
@@ -44,7 +47,11 @@ func TestFixJpgOrientationKeepsEveryPixel(t *testing.T) {
 			src := image.NewNRGBA(image.Rectangle{Max: size})
 			draw.Draw(src, src.Bounds(), image.NewUniform(gray), image.Point{}, draw.Src)
 
-			fixed, err := jpeg.Decode(bytes.NewReader(FixJpgOrientation(jpegWithOrientation(t, src, orientation))))
+			oriented, err := FixJpgOrientation(t.Context(), jpegWithOrientation(t, src, orientation))
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixed, err := jpeg.Decode(bytes.NewReader(oriented))
 			if err != nil {
 				t.Fatal(err)
 			}

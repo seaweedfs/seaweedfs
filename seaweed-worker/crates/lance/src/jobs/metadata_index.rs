@@ -350,8 +350,9 @@ impl JobHandler for MetadataIndexHandler {
     ) -> Result<()> {
         let (_, min_unindexed_rows) = settings(&request.worker_config_values);
         let max_results = usize::try_from(request.max_results).unwrap_or(0);
-        let client = self.cluster.client()?;
-        let storage = self.cluster.storage()?;
+        let cluster = self.cluster.of(request.cluster_context.as_ref());
+        let client = cluster.client()?;
+        let storage = cluster.storage()?;
         let mut proposals = Vec::new();
         let mut has_more = false;
         'tables: for encoded in &client.list_all_tables().await? {
@@ -435,8 +436,9 @@ impl JobHandler for MetadataIndexHandler {
             stage: format!("{} {key}", action.as_str()),
             ..Default::default()
         })?;
-        let client = self.cluster.client()?;
-        let storage = self.cluster.storage()?;
+        let cluster = self.cluster.of(request.cluster_context.as_ref());
+        let client = cluster.client()?;
+        let storage = cluster.storage()?;
         let mut table = dataset::open(&client, &id, &storage).await?;
         let summary = run(
             &mut table.dataset,

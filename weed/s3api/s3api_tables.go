@@ -110,6 +110,7 @@ func (s3a *S3ApiServer) registerS3TablesRoutes(router *mux.Router) *mux.Router {
 	s3TablesApi.SetMetadataReader(func(ctx context.Context, bucketName, metadataLocation string) ([]byte, error) {
 		return iceberg.MetadataAtLocation(ctx, s3a, bucketName, metadataLocation)
 	})
+	s3TablesApi.handler.SetBucketDeleted(s3a.PruneBucketActions)
 	if s3a.iam != nil {
 		s3TablesApi.SetLocalAccountChecker(s3a.iam.IsConfiguredAccountID)
 		s3TablesApi.SetSharedPrincipalChecker(s3a.SharesCatalogPrincipal)
@@ -819,6 +820,7 @@ func isS3TablesSignedRequest(r *http.Request) bool {
 // which performs granular permission checks based on the specific operation.
 func (s3a *S3ApiServer) authenticateS3Tables(f http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		f := s3a.AbortWhenIdentityGone(f)
 		r, errCode := s3a.authenticateS3TablesRequest(r)
 		if errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
@@ -836,6 +838,7 @@ func (s3a *S3ApiServer) authenticateS3TablesRequest(r *http.Request) (*http.Requ
 		return r, s3err.ErrNone
 	}
 
+	r = s3_constants.EnsureIdentityHolder(r) // for the access key
 	// Use AuthSignatureOnly to authenticate the request without authorizing specific actions
 	identity, errCode := s3a.iam.AuthSignatureOnly(r)
 	if errCode != s3err.ErrNone {
