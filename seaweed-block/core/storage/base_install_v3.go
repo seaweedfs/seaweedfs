@@ -28,8 +28,9 @@ var (
 	// ErrInstallSuperseded: a mutation or completion through a handle whose
 	// ID is no longer the installing ID (DESIGN 8.7).
 	ErrInstallSuperseded = errors.New("storage: v3 install handle superseded")
-	// ErrBaseInstallNoSpace: an install-lane append found no WAL space; the
-	// session fails and is retried, nothing waits (DESIGN 8.4).
+	// ErrBaseInstallNoSpace: an install-lane append found no WAL space, and
+	// the flusher made none in time (awaitRoomV3); the session fails and is
+	// retried (DESIGN 8.4).
 	ErrBaseInstallNoSpace = errors.New("storage: v3 install-lane append found no WAL space")
 	// ErrInstallLSNGap: a replicated or install-lane entry would leave an
 	// unanchored LSN gap (DESIGN 8.1, ApplyEntry gap rule).
@@ -90,6 +91,11 @@ func (s *WALStore) resumeBaseInstallV3(id [16]byte) (*installHandleV3, error) {
 	if ro.damaged || ro.E < d.RetainedHead {
 		return nil, fmt.Errorf("%w: R %d, E %d, persisted retainedHead %d", ErrInstallSuffixDamaged, ro.R, ro.E, d.RetainedHead)
 	}
+	if d.CheckpointLSN > d.BaseLSN {
+		// The log moved on with the checkpoint: some writes of the install are
+		// in the extent only, where a resumed BASE lane would overwrite them.
+		return nil, fmt.Errorf("%w: CheckpointLSN %d above BaseLSN %d", ErrInstallSuffixDamaged, d.CheckpointLSN, d.BaseLSN)
+	}
 	v.recoverGen.Add(1)
 	defer v.recoverGen.Add(1)
 	floor, sameNonce := v.pub.reuseFloor()
@@ -122,7 +128,6 @@ func (s *WALStore) resumeBaseInstallV3(id [16]byte) (*installHandleV3, error) {
 	v.installReopen = nil
 	v.liveInstallID = id
 	v.installEpoch++
-	v.preBaseHighest = 0 // every recovered record is of this install
 	if err := v.pub.invalidateMapProofV3(); err != nil {
 		return nil, err
 	}
@@ -146,9 +151,10 @@ type installHandleV3 struct {
 // retires first, if it is still there. The begin refuses, before any
 // descriptor or extent write of its own, unless BaseLSN covers both the
 // acknowledged W and the checkpoint. It then freezes P (the writer's head, a
-// record boundary), publishes installing (BaseLSN, BaseCursor = P, the new ID)
-// and republishes it into the other slot, so both fallback choices are
-// installing before the first BASE mutation is admitted.
+// record boundary), stops serving the records before it, which the BASE
+// supersedes, publishes installing (BaseLSN, BaseCursor = retainedTail = P,
+// the new ID) and republishes it into the other slot, so both fallback choices
+// are installing before the first BASE mutation is admitted.
 func (s *WALStore) beginBaseInstallV3(baseLSN uint64, id [16]byte) (*installHandleV3, error) {
 	v := s.v3
 	if v == nil {
@@ -225,15 +231,18 @@ func (s *WALStore) beginBaseInstallV3(baseLSN uint64, id [16]byte) (*installHand
 			refusal, baseLSN, w, d.CheckpointLSN, appended)
 	}
 	P := v.w.logicalHeadV3() // 8.1 step 2: the serialized writer's head
+	// The install begins with an empty log and no dirty block. The records
+	// before P could fill the log for good: once BASE blocks have replaced what
+	// was dirty, no checkpoint frees it. Reads and the flusher see a
+	// recovery-like boundary.
+	v.recoverGen.Add(1)
+	defer v.recoverGen.Add(1)
 	if ro := v.installReopen; ro != nil && d.BaseState == BaseInstalling && ro.id == d.BaseInstallID {
 		// Covering supersession after an installing reopen (DESIGN 8.3, 6.6,
 		// G3): fence [E, floor + WALSize) and fsync before the installing
 		// publication, so no record of the old install beyond E re-chains;
 		// anchor at P = max(E, the persisted retainedHead), never lowering
-		// retainedHead; the writer restarts at P. Reads and the flusher see
-		// a recovery-like boundary.
-		v.recoverGen.Add(1)
-		defer v.recoverGen.Add(1)
+		// retainedHead; the writer restarts at P.
 		floor, sameNonce := v.pub.reuseFloor()
 		if err := s.fenceV3(ro.E, floor, d.WALSize, sameNonce, d.WALOffset); err != nil {
 			return nil, err
@@ -242,12 +251,11 @@ func (s *WALStore) beginBaseInstallV3(baseLSN uint64, id [16]byte) (*installHand
 		if err := v.w.advanceHeadV3(P); err != nil {
 			return nil, err
 		}
-		s.dm.clear()
 	}
 	// Step 3: installing into the fallback slot.
 	if _, err := v.pub.publish(nil, nil, func(n *descriptorV3) error {
 		n.BaseState, n.BaseLSN, n.BaseCursor, n.BaseInstallID = BaseInstalling, baseLSN, P, id
-		n.RetainedHead = max(n.RetainedHead, P)
+		n.RetainedTail, n.RetainedHead = P, max(n.RetainedHead, P)
 		return nil
 	}); err != nil {
 		return nil, err
@@ -256,13 +264,13 @@ func (s *WALStore) beginBaseInstallV3(baseLSN uint64, id [16]byte) (*installHand
 	if _, err := v.pub.publish(nil, nil, nil); err != nil {
 		return nil, err
 	}
+	s.dm.clear()
 	v.liveInstallID = id
 	v.installEpoch++
 	v.installReopen = nil
 	// A new install re-arms a lifted retirement deferral: its own image
 	// needs its own durable local presence before it may retire.
 	v.pub.retireGate.CompareAndSwap(retireAllowedV3, retireDeferredV3)
-	v.preBaseHighest = appended
 	if err := v.pub.invalidateMapProofV3(); err != nil { // an install transition (9.1)
 		return nil, err
 	}
@@ -383,19 +391,19 @@ func (h *installHandleV3) WriteBase(lba uint32, data []byte) error {
 		return err
 	}
 	// Proof invalidation and UNKNOWN precede the mutation (s.mu is released
-	// before the extent lock, as in the legacy direct write).
+	// before the extent lock, as in the legacy direct write). A map prepared
+	// with the chunk UNKNOWN stays right: checkpoints go on while BASE streams.
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return errors.New("storage: WriteBase after Close")
 	}
-	if p := s.v3.mapProof; p != nil {
+	if p := s.v3.mapProof; s.markMapUnknownV3(uint64(lba)) && p != nil {
 		if err := p.mutatedV3(); err != nil {
 			s.mu.Unlock()
 			return err
 		}
 	}
-	s.markMapUnknownV3(uint64(lba))
 	s.mu.Unlock()
 	lock := &s.extentMu[uint64(lba)%uint64(len(s.extentMu))]
 	lock.Lock()
@@ -416,12 +424,21 @@ func (h *installHandleV3) WriteBase(lba uint32, data []byte) error {
 // ApplyInstallEntry appends one install-lane record with the source's LSN
 // (DESIGN 8.1 order and gap rules, 8.4 no space).
 func (h *installHandleV3) ApplyInstallEntry(lba uint32, data []byte, lsn uint64) error {
-	release, err := h.admitV3(false)
-	if err != nil {
-		return err
-	}
-	defer release()
-	return h.s.applyEntryV3(lba, data, lsn, true)
+	return h.s.awaitRoomV3(func() error {
+		release, err := h.admitV3(false)
+		if err != nil {
+			return err
+		}
+		defer release()
+		return h.s.applyEntryV3(lba, data, lsn, true)
+	}, func() error {
+		// The flusher takes only what is synced, and leaves an install's log
+		// to the install to sync.
+		if _, err := h.s.SyncInstallLog(h.id); err != nil && !errors.Is(err, ErrNotInstalling) {
+			return err
+		}
+		return nil
+	})
 }
 
 // applyEntryV3 appends one replicated entry with the source's LSN on a v3
@@ -492,10 +509,10 @@ func (s *WALStore) applyEntryV3(lba uint32, data []byte, lsn uint64, installLane
 // chunk barriers, and a fresh owned-map candidate that carries the UNKNOWN
 // coverage the BASE writes set. It then publishes
 // installed with the same ID and that candidate in one publication
-// (retainedTail = max(retainedTail, P), 8.4), stops serving the superseded
-// pre-BASE records and moves the frontier to BaseLSN. A guest write that
-// changes the map meanwhile makes the candidate stale and the completion
-// fails. On any error the volume stays installing and the error propagates.
+// (retainedTail = max(retainedTail, P), 8.4) and moves the frontier to
+// BaseLSN. A guest write that changes the map meanwhile makes the candidate
+// stale and the completion fails. On any error the volume stays installing
+// and the error propagates.
 func (s *WALStore) markBaseCompleteV3(id [16]byte) error {
 	v := s.v3
 	if v == nil {
@@ -591,15 +608,6 @@ func (s *WALStore) markBaseCompleteV3(id [16]byte) error {
 	if err := v.pub.invalidateMapProofV3(); err != nil {
 		return err
 	}
-	// Records before P (LSN <= the highest appended at begin, which the
-	// begin bounded by BaseLSN) are behind the installed BaseCursor and
-	// superseded by the BASE image: recovery never scans them, so the open
-	// store stops serving or flushing them too.
-	for _, e := range s.dm.snapshot() {
-		if e.LSN <= v.preBaseHighest {
-			s.dm.compareAndDelete(e.LBA, e.LSN)
-		}
-	}
 	// The frontier move (8.7): the BASE image is durable through BaseLSN.
 	if d.BaseLSN >= s.nextLSN {
 		s.nextLSN = d.BaseLSN + 1
@@ -675,14 +683,16 @@ func (s *WALStore) AllowBaseRetirementV3() {
 }
 
 // markMapUnknownV3: an effective direct extent/BASE mutation makes its
-// chunk's coverage UNKNOWN (DESIGN 9, r16.1). Caller holds WALStore.mu.
-func (s *WALStore) markMapUnknownV3(lba uint64) {
+// chunk's coverage UNKNOWN (DESIGN 9, r16.1), and says whether that changed
+// the chunk's entry. Caller holds WALStore.mu.
+func (s *WALStore) markMapUnknownV3(lba uint64) (changed bool) {
 	v := s.v3
 	if v.ownedMap == nil {
-		return
+		return false
 	}
 	index := int(lba / v.ownedMap.chunkBlocks)
-	e := v.mapEntries.at(index)
+	old := v.mapEntries.at(index)
+	e := old
 	e.Unknown = true
 	// A BASE byte has no WAL record: inherit its image frontier, not an
 	// unrelated later write. Keep UNKNOWN conservative as before.
@@ -691,10 +701,14 @@ func (s *WALStore) markMapUnknownV3(lba uint64) {
 		birth = d.BaseLSN
 	}
 	e.LSN = max(e.LSN, birth)
+	if e == old {
+		return false
+	}
 	v.mapEntries.set(index, e)
 	if h := s.chunk.Load(); h != nil {
 		h.sink.OnMapEntryChange(uint64(index))
 	}
+	return true
 }
 
 // InstalledBaseLSN reports a completed local BASE obligation, not a normal

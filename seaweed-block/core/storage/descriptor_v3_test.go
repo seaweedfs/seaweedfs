@@ -418,6 +418,18 @@ func TestDescriptorV3BaseTransitionTable(t *testing.T) {
 	if err := baseTransitionAllowedV3(&cur, &nxt); err == nil {
 		t.Fatal("installed -> none with the fallback tail below BaseCursor allowed")
 	}
+	// In an install the log moves on to the tail of a checkpoint above BaseLSN.
+	for _, c := range []struct {
+		cp, tail uint64
+		ok       bool
+	}{{51, 100, true}, {50, 100, false}, {51, 99, false}} {
+		cur = mk(BaseInstalling, 50, id1)
+		nxt = cur
+		nxt.CheckpointLSN, nxt.RetainedTail, nxt.BaseCursor = c.cp, c.tail, 100
+		if err := baseTransitionAllowedV3(&cur, &nxt); (err == nil) != c.ok {
+			t.Fatalf("BaseCursor to 100, the checkpoint at %d and the tail at %d: %v, want allowed = %v", c.cp, c.tail, err, c.ok)
+		}
+	}
 }
 
 // A slot write error (full or partial), like an
