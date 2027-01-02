@@ -277,6 +277,19 @@ func TestFsMetaSaveSavesOneSnapshot(t *testing.T) {
 	assert.Equal(t, []string{filer.SystemLogDir}, server.requests[0].ExcludedPrefixes)
 }
 
+// The filer looks a directory up by its exact path.
+func TestFsMetaSaveCleansThePath(t *testing.T) {
+	server := &snapshotFilerServer{fsMetaSaveTestFilerServer: &fsMetaSaveTestFilerServer{
+		entries: map[string]*filer_pb.Entry{"/a/b": {Name: "b", IsDirectory: true}},
+	}, snapshot: []*filer_pb.TraverseBfsMetadataResponse{{Directory: "/a", Entry: &filer_pb.Entry{Name: "b", IsDirectory: true}}}}
+	commandEnv, cleanup := newFsMetaSaveTestCommandEnv(t, server)
+	defer cleanup()
+	for _, path := range []string{"/a/b/", "/a//b"} {
+		require.NoError(t, (&commandFsMetaSave{}).Do([]string{"-o", filepath.Join(t.TempDir(), "saved.meta"), path}, commandEnv, io.Discard))
+		assert.Equal(t, "/a/b", server.requests[len(server.requests)-1].Directory, path)
+	}
+}
+
 func TestFsMetaSaveEmptyRootSucceeds(t *testing.T) {
 	filerServer := &fsMetaSaveTestFilerServer{}
 	commandEnv, cleanup := newFsMetaSaveTestCommandEnv(t, filerServer)

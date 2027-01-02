@@ -76,6 +76,7 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 	if parseErr != nil {
 		return parseErr
 	}
+	path = util.Join(path) // the filer finds no directory by "/dir/"
 
 	fileName := commandEnv.outputFile(*outputFileName)
 	if fileName == "" {
