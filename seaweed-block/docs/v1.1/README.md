@@ -377,7 +377,8 @@ In v1.1.4 and v1.2.x a failover can lose writes that a flush had acknowledged
 1. `blockmaster` needs `--cluster-spec`, the lifecycle loop on (`--lifecycle-product-loop-interval`, off by
    default) and `--launcher-replication-ack` equal to the volumes' `--replication-ack`.
 2. The primary's heartbeat goes stale (after `--freshness-window`, 30 s by default; a `blockmaster` that starts
-   later counts it from its own start), or it answers that it is not ready. On the loop's next tick, `blockmaster`
+   later counts it from its own start, and time in which it hears too few other replicas for a failover does not count),
+   or it answers that it is not ready. On the loop's next tick, `blockmaster`
    fences the other replicas at the next epoch and promotes one only when enough of them answer. The docs derive
    about 30 to 35 s with default flags (not measured).
 3. The new primary logs `adopted as PRIMARY`, and its `/status?volume=<id>` shows `"AuthorityRole":"primary"`.

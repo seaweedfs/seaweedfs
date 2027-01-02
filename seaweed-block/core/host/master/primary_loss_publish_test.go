@@ -94,14 +94,14 @@ func waitLossLine(t *testing.T, pub *authority.Publisher, volume string, ok func
 }
 
 // lossTicks runs the loss bookkeeping and the gate for vol-rf3 bound to r1
-// at epoch 1 whose flags still read acceptable, first at t0 (the line's
-// sighting) and then a window later, and returns the second tick's snapshot
+// at epoch 1 whose flags still read acceptable, at t0 (the line's
+// sighting), half a window and a window later, and returns the last snapshot
 // as the controller would get it.
 func lossTicks(h *Host, extra ...string) authority.ClusterSnapshot {
 	t0 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 	last := map[string]time.Time{"r1": t0, "r2": t0, "r3": t0}
 	var snap authority.ClusterSnapshot
-	for _, now := range []time.Time{t0, t0.Add(2 * time.Second)} {
+	for _, now := range []time.Time{t0, t0.Add(time.Second), t0.Add(2 * time.Second)} {
 		snap = silentPrimary()
 		snap.Volumes[0].Authority = authority.AuthorityBasis{Assigned: true, ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, DataAddr: "d-r1", CtrlAddr: "c-r1"}
 		for _, v := range extra {

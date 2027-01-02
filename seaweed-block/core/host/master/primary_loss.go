@@ -2,6 +2,7 @@ package master
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
@@ -12,18 +13,26 @@ import (
 // master for a freshness window, measured on the master's receipt clock from
 // max(last receipt, store start, when the master first saw this line, the
 // master's last resume) - a line the master has just seen, or a master that
-// just started or resumed, has heard nothing yet, which is not silence. A
-// primary that reports again is not lost any more: a loss that nothing could
-// be done about, for want of a ready replica, must not replace it once there
-// is one. A line with another primary or epoch starts afresh.
+// just started or resumed, has heard nothing yet, which is not silence. Time
+// in which fewer other replicas were heard than a failover may need
+// (unknownFrontierSurvivorsNeeded) does not count: after an outage of the
+// master's own network the replicas come back one by one, and the primary may
+// be the last. A primary that reports again is not
+// lost any more: a loss that nothing could be done about, for want of a ready
+// replica, must not replace it once there is one. A line with another primary
+// or epoch starts afresh.
 type primaryLoss struct {
 	replica string
 	epoch   uint64
 	seen    time.Time // when the master first saw this line
-	heard   bool      // a report of its slot arrived since its silence began to count
+	heard   bool      // a report of its slot arrived less than a window ago, and after seen and the master's last resume
 	lost    bool
-	silent  time.Time // the instant the window is measured from, when lost last changed
-	at      time.Time // when lost last changed
+	silent  time.Time                    // the instant the window is measured from
+	left    time.Duration                // the time since then that does not count: too few other replicas were heard
+	tick    time.Time                    // the last tick
+	slots   []authority.ReplicaCandidate // the volume's replicas, as its last snapshot had them
+	others  map[string]time.Time         // the last receipt of each other replica, at the last tick
+	at      time.Time                    // when lost last changed
 }
 
 // primaryLosses holds each volume's primaryLoss and the master's own clock
@@ -65,6 +74,7 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 		loss   primaryLoss
 	}
 	var logs []recorded
+	profile := h.lineAckProfile()
 	h.primaryLossMu.Lock()
 	L := &h.primaryLoss
 	if L.lines == nil {
@@ -84,6 +94,7 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 		resume = r
 	}
 	L.lastTick = now
+	inSnapshot := map[string]bool{}
 	for _, vol := range snap.Volumes {
 		if len(vol.Slots) < 2 || !vol.Authority.Assigned {
 			continue
@@ -95,25 +106,24 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 		cur := vol.Authority
 		l, ok := L.lines[vol.VolumeID]
 		if !ok || l.replica != cur.ReplicaID || l.epoch != cur.Epoch {
-			l = primaryLoss{replica: cur.ReplicaID, epoch: cur.Epoch, seen: now} // an older line's loss never acts on this one
-			L.lines[vol.VolumeID] = l
+			l = primaryLoss{replica: cur.ReplicaID, epoch: cur.Epoch, seen: now, tick: now, others: map[string]time.Time{}} // an older line's loss never acts on this one
 		}
-		silent, floor := receipts.SlotSilentSince(vol.Slots[idx].ServerID, vol.VolumeID, cur.ReplicaID), l.seen
-		if floor.Before(resume) {
-			floor = resume
-		}
-		l.heard = silent.After(floor)
-		if !l.heard {
-			silent = floor
+		l.slots = vol.Slots
+		l.listen(receipts, vol.VolumeID, profile, resume, now, window)
+		inSnapshot[vol.VolumeID] = true
+		if lost := now.Sub(l.silent)-l.left >= window; lost != l.lost {
+			l.lost, l.at = lost, now
+			logs = append(logs, recorded{vol.VolumeID, l})
 		}
 		L.lines[vol.VolumeID] = l
-		lost := now.Sub(silent) >= window
-		if lost == l.lost {
-			continue
+	}
+	// A volume is out of the snapshot while another replica has no fresh report.
+	// Who was heard meanwhile counts when it is back.
+	for volume, l := range L.lines {
+		if !inSnapshot[volume] {
+			l.listen(receipts, volume, profile, resume, now, window)
+			L.lines[volume] = l
 		}
-		l.lost, l.silent, l.at = lost, silent, now
-		L.lines[vol.VolumeID] = l
-		logs = append(logs, recorded{vol.VolumeID, l})
 	}
 	h.primaryLossMu.Unlock()
 	if paused {
@@ -136,14 +146,93 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 	}
 }
 
-// primaryHeardAt reports whether a report of replica arrived since the master
-// started, resumed or first saw it as volume's primary at epoch. The report
-// may read as expired: its freshness is on the sender's clock.
+// listen takes in the receipts up to now: since when the primary is silent, and
+// how much of that time does not count.
+func (l *primaryLoss) listen(receipts primaryReceipts, volume, profile string, resume, now time.Time, window time.Duration) {
+	primary := l.slots[replicaIndex(l.slots, l.replica)]
+	silent, floor := receipts.SlotSilentSince(primary.ServerID, volume, l.replica), latest(l.seen, resume)
+	l.heard = silent.After(floor) && now.Sub(silent) < window
+	if silent = latest(silent, floor); silent.After(l.silent) {
+		l.silent, l.left = silent, 0
+	}
+	l.left += l.unheard(receipts, volume, profile, resume, latest(l.tick, l.silent), now, window/2)
+	l.tick = now
+}
+
+// unheard is how much of the time from from to now fewer other replicas were
+// heard than a failover under profile may need. One that had been silent for
+// more than limit was not heard. It is read from the receipts, not from how the
+// replicas stand at now: one can return, or fall silent, between two ticks. A
+// resume restarts their silence as it does the primary's.
+func (l *primaryLoss) unheard(receipts primaryReceipts, volume, profile string, resume, from, now time.Time, limit time.Duration) time.Duration {
+	type edge struct {
+		at     time.Time
+		silent int // 1: a replica is not heard from here on; -1: it is again
+	}
+	var edges []edge
+	silence := func(start, end time.Time) {
+		if start = latest(start, from); end.After(start) {
+			edges = append(edges, edge{start, 1}, edge{end, -1})
+		}
+	}
+	for _, s := range l.slots {
+		if s.ReplicaID == l.replica {
+			continue
+		}
+		last := latest(receipts.SlotSilentSince(s.ServerID, volume, s.ReplicaID), resume)
+		if before, ok := l.others[s.ReplicaID]; ok {
+			before = latest(before, resume)
+			last = latest(last, before)
+			silence(before.Add(limit), last)
+		}
+		l.others[s.ReplicaID] = last
+		silence(last.Add(limit), now)
+	}
+	slices.SortFunc(edges, func(a, b edge) int { return a.at.Compare(b.at) })
+	others := len(l.slots) - 1
+	needed := unknownFrontierSurvivorsNeeded(profile, others)
+	var sum time.Duration
+	silent := 0
+	for i, e := range edges {
+		if others-silent < needed {
+			sum += e.at.Sub(edges[i-1].at)
+		}
+		silent += e.silent
+	}
+	return sum
+}
+
+func latest(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// primaryHeardAt reports whether replica's reports arrive, as volume's
+// primary at epoch: one did less than a window ago, and after the master
+// started, resumed or first saw the line. The report may read as expired: its
+// freshness is on the sender's clock.
 func (h *Host) primaryHeardAt(volume, replica string, epoch uint64) bool {
 	h.primaryLossMu.Lock()
 	defer h.primaryLossMu.Unlock()
 	l, ok := h.primaryLoss.lines[volume]
 	return ok && l.heard && l.replica == replica && l.epoch == epoch
+}
+
+// primaryReportedSinceLoss reports whether the store has received a report of
+// slot, volume's primary at epoch, since its loss was recorded. The slot can
+// read as fresh without one: that freshness is on the sender's clock, which may
+// be ahead, and a report of another volume brings its server back.
+func (h *Host) primaryReportedSinceLoss(volume string, slot authority.ReplicaCandidate, epoch uint64) bool {
+	if h.obs == nil {
+		return false
+	}
+	last := h.obs.Store().Snapshot().SlotSilentSince(slot.ServerID, volume, slot.ReplicaID)
+	h.primaryLossMu.Lock()
+	defer h.primaryLossMu.Unlock()
+	l, ok := h.primaryLoss.lines[volume]
+	return ok && l.replica == slot.ReplicaID && l.epoch == epoch && last.After(l.silent)
 }
 
 // primaryLostAt reports whether replica is lost as volume's primary at

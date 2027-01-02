@@ -27,6 +27,8 @@ func (p *fenceProbe) ProbePromotionCandidates(_ string, _ authority.AuthorityBas
 	return p.plain, nil
 }
 
+func (p *fenceProbe) AckProfile() string { return p.plain.AckProfile }
+
 func (p *fenceProbe) FencePromotionCandidates(_ string, current authority.AuthorityBasis, survivors []PromotionCandidateEvidence) (PromotionProbeResult, error) {
 	for _, s := range survivors {
 		p.survivors = append(p.survivors, s.ReplicaID)

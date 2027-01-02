@@ -92,6 +92,12 @@ func tick(h *Host, snap authority.ClusterSnapshot, last map[string]time.Time, no
 	h.applyPromotionEvidenceGate(&snap)
 }
 
+// halfway is a tick half a window after t0, in which r2 and r3 report: a longer
+// silence of theirs would not count toward the primary's loss.
+func halfway(h *Host, last map[string]time.Time, t0 time.Time) {
+	h.notePrimaryLosses(rx(last, t0.Add(time.Second)), ptr(silentPrimary()))
+}
+
 // A primary whose own reports stopped is replaced once the freshness window
 // passes on the master's receipt clock, although its slot's flags still read
 // acceptable and no report changed: the tick runs a fencing round. One
@@ -102,6 +108,7 @@ func TestARecordedPrimaryLossReplacesWhileItsFlagsStillReadAcceptable(t *testing
 	h, buf := lossMaster(t, p)
 	last := map[string]time.Time{"r1": t0, "r2": t0, "r3": t0}
 	tick(h, silentPrimary(), last, t0) // the master sees the line; r1's last report arrives
+	halfway(h, last, t0)
 	last["r2"], last["r3"] = t0.Add(2*time.Second), t0.Add(2*time.Second)
 	tick(h, silentPrimary(), last, t0.Add(2*time.Second-time.Millisecond))
 	if l := gateLine(t, buf.String(), "vol-rf3"); !strings.Contains(l, " primary_lost=false decision=keep_current(") || len(p.survivors) != 0 {
@@ -140,6 +147,7 @@ func TestARecordedLossActsOnlyOnItsOwnEpoch(t *testing.T) {
 	h, _ := lossMaster(t, p)
 	last := map[string]time.Time{"r1": t0, "r2": t0, "r3": t0}
 	h.notePrimaryLosses(rx(last, t0), ptr(silentPrimary()))
+	halfway(h, last, t0)
 	h.notePrimaryLosses(rx(last, t0.Add(2*time.Second)), ptr(silentPrimary()))
 	if !h.primaryLostAt("vol-rf3", "r1", 1) {
 		t.Fatal("no loss recorded for r1 at epoch 1")
@@ -163,6 +171,7 @@ func TestALineIsNotSilentBeforeTheMasterSawIt(t *testing.T) {
 	if h.primaryLostAt("vol-rf3", "r1", 1) {
 		t.Fatal("a line was lost at its first sighting")
 	}
+	halfway(h, never, t0)
 	h.notePrimaryLosses(rx(never, t0.Add(2*time.Second-time.Millisecond)), ptr(silentPrimary()))
 	if h.primaryLostAt("vol-rf3", "r1", 1) {
 		t.Fatal("lost inside a window of the first sighting")
@@ -183,6 +192,7 @@ func TestALostPrimaryUnderBestEffortIsHeld(t *testing.T) {
 	h, buf := lossMaster(t, p)
 	last := map[string]time.Time{"r1": t0, "r2": t0, "r3": t0}
 	tick(h, silentPrimary(), last, t0)
+	halfway(h, last, t0)
 	tick(h, silentPrimary(), last, t0.Add(2*time.Second))
 	if !strings.Contains(buf.String(), "ack_profile=best_effort: no automatic failover") || len(p.survivors) != 0 {
 		t.Fatalf("best_effort loss: fenced %v, log:\n%s", p.survivors, buf.String())
@@ -211,6 +221,7 @@ func TestALostPrimaryWithNoReadySurvivorEndsTooFew(t *testing.T) {
 	}
 	last := map[string]time.Time{"r1": t0, "r2": t0, "r3": t0}
 	tick(h, notReady(), last, t0)
+	halfway(h, last, t0)
 	tick(h, notReady(), last, t0.Add(2*time.Second))
 	if l := gateLine(t, buf.String(), "vol-rf3"); !strings.HasSuffix(l, " primary_lost=true decision=replace(no_candidate_to_fence)") || len(p.survivors) != 0 {
 		t.Fatalf("%q, fenced %v; want the too-few verdict and no round", l, p.survivors)
@@ -235,6 +246,7 @@ func TestAPrimaryThatReportsAgainIsNotReplacedLater(t *testing.T) {
 			return gateLine(t, buf.String(), "vol-rf3")
 		}
 		h.notePrimaryLosses(rx(last, t0), ptr(silentPrimary())) // the master sees the line
+		halfway(h, last, t0)
 		if l := gate(2*time.Second, false); !strings.HasSuffix(l, " primary_lost=true decision=replace(no_candidate_to_fence)") {
 			t.Fatalf("back=%t: silent for the window, no other replica ready: %q; want lost, and none to replace it", back, l)
 		}
@@ -410,9 +422,10 @@ func TestASampledIngestGapCountsFromTheResumedReport(t *testing.T) {
 }
 
 // Ingest is any accepted report: while an idle node keeps sending slotless
-// reports, the master is not deaf, and a volume whose replicas all went
-// silent records its primary's loss after the window (then too-few). Twin:
-// the same with the idle node's reports carrying a slot of another volume.
+// reports, the master is not deaf. When a volume was silent as a whole and
+// its other replicas report again, its primary has the rest of its window
+// left, not a new one. Twin: the same with the idle node's reports carrying a
+// slot of another volume.
 func TestAnIdleNodesReportsKeepTheMasterHearing(t *testing.T) {
 	for _, slotted := range []bool{false, true} {
 		h, _ := lossMaster(t, &fenceProbe{plain: lossPlain, fenced: lossFenced})
@@ -428,16 +441,20 @@ func TestAnIdleNodesReportsKeepTheMasterHearing(t *testing.T) {
 			}
 			r.slotless(t, "s4")
 		}
-		for d := 500 * time.Millisecond; d < 2500*time.Millisecond; d += 500 * time.Millisecond { // vol-rf3's replicas are all silent
+		for d := 500 * time.Millisecond; d <= 5*time.Second; d += 500 * time.Millisecond { // vol-rf3's replicas are all silent until 4 s
 			r.at(d)
 			idle()
+			if d >= 4*time.Second {
+				r.report(t, "r2", "r3")
+			}
 			r.tick(h)
 		}
 		if h.primaryLostAt("vol-rf3", "r1", 1) {
-			t.Fatalf("slotted=%t: lost inside a window of the first sighting", slotted)
+			t.Fatalf("slotted=%t: lost 1 s after r2's and r3's return", slotted)
 		}
-		r.at(2500 * time.Millisecond)
+		r.at(5400 * time.Millisecond) // 0.6 s counted before the others fell silent, from the first tick
 		idle()
+		r.report(t, "r2", "r3")
 		r.tick(h)
 		if !h.primaryLostAt("vol-rf3", "r1", 1) {
 			t.Fatalf("slotted=%t: an idle node reports, yet the master counted itself deaf and never lost r1", slotted)
@@ -457,7 +474,8 @@ func (lineR1) VolumeAuthorityLine(string) (authority.AuthorityBasis, bool) {
 }
 
 // gate runs one tick over the snapshot built from the accepted reports, and
-// returns the replicas it leaves open for a promotion.
+// returns the replicas it leaves open for a promotion. The volume is not in
+// the snapshot while r2 or r3 has no fresh report.
 func (r *realReceipts) gate(t *testing.T, h *Host) int {
 	t.Helper()
 	var slots []authority.ExpectedSlot
@@ -466,10 +484,10 @@ func (r *realReceipts) gate(t *testing.T, h *Host) int {
 	}
 	receipts := r.store.Snapshot()
 	build := authority.BuildSnapshot(receipts, authority.AcceptedTopology{Volumes: []authority.VolumeExpected{{VolumeID: "vol-rf3", Slots: slots}}}, lineR1{})
-	if len(build.Snapshot.Volumes) != 1 {
-		t.Fatalf("vol-rf3 is not in the snapshot: %+v", build.Report)
-	}
 	h.notePrimaryLosses(receipts, &build.Snapshot)
+	if len(build.Snapshot.Volumes) == 0 {
+		return 0
+	}
 	h.applyPromotionEvidenceGate(&build.Snapshot)
 	return len(allowedSlots(build.Snapshot))
 }
@@ -552,4 +570,150 @@ func TestAPrimaryWithALaggingClockDoesNotBlockFailover(t *testing.T) {
 		}
 	}
 	t.Fatal("r1 reports with a lagging clock and answers not ready: no failover for a second")
+}
+
+// The master's own network fails, and only r3, which is next to it, goes on
+// reporting. Then the others come back one by one, the primary last. The time
+// in which r2 was not heard either is no silence of the primary, so it is
+// kept. A dead one is replaced, although r2's reports come and go: only the
+// time without them does not count.
+func TestAPrimaryThatComesBackLastIsKept(t *testing.T) {
+	const ms = time.Millisecond
+	p := &fenceProbe{plain: lossPlain, fenced: lossFenced}
+	h, _ := lossMaster(t, p) // a window of 2 s
+	r := newRealReceipts(t)
+	d := 100 * ms
+	// until runs a tick every 100 ms up to end, or to the first fencing round.
+	until := func(end time.Duration, r1, r2 func(time.Duration) bool) {
+		t.Helper()
+		for ; d <= end && len(p.survivors) == 0; d += 100 * ms {
+			r.at(d)
+			r.report(t, "r3")
+			if r2(d) {
+				r.report(t, "r2")
+			}
+			if r1(d) {
+				r.report(t, "r1")
+			}
+			r.gate(t, h)
+		}
+	}
+	yes := func(time.Duration) bool { return true }
+	no := func(time.Duration) bool { return false }
+	until(1000*ms, yes, yes)
+	until(9900*ms, no, no)
+	until(10800*ms, no, yes)
+	until(14000*ms, yes, yes)
+	if len(p.survivors) != 0 {
+		t.Fatalf("a primary that reported 0.9 s after r2 was replaced at %v", d-100*ms)
+	}
+	// r2 reports for 0.2 s, is silent for 1.6 s, and so on: the last 0.6 s of
+	// each silence, more than half a window of it, do not count.
+	until(24000*ms, no, func(d time.Duration) bool { return (d-14100*ms)%(1800*ms) < 300*ms })
+	if at := d - 100*ms; len(p.survivors) != 2 || at != 16600*ms {
+		t.Fatalf("the primary is silent from 14 s: fenced %v at %v; want a round over r2 and r3 at 16.6 s", p.survivors, at)
+	}
+}
+
+// What does not count is the time in which another replica was not heard, not
+// the ticks that find it so: it can come back, or fall silent, between two.
+func TestOnlyTheTimeWithoutTheOthersDoesNotCount(t *testing.T) {
+	t0 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		every  int             // seconds between two ticks
+		r2, r3 func(s int) int // the second of the last report at second s
+		lost   int             // the first tick that finds r1 lost
+	}{
+		{name: "r2 is back just before the tick", every: 15, lost: 45,
+			r2: func(s int) int {
+				if s < 29 {
+					return 0
+				}
+				return s
+			},
+			r3: func(s int) int { return s }},
+		{name: "one of them is late at every tick", every: 10, lost: 50,
+			r2: func(s int) int { return max(0, (s-4)/20*20+4) },
+			r3: func(s int) int { return max(0, (s+6)/20*20-6) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _ := lossMaster(t, &fenceProbe{plain: lossPlain, fenced: lossFenced})
+			h.cfg.Freshness.FreshnessWindow = 30 * time.Second
+			second := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
+			for s := 0; s <= 120; s += tc.every {
+				h.notePrimaryLosses(fakeReceipts{last: map[string]time.Time{"r1": t0, "r2": second(tc.r2(s)), "r3": second(tc.r3(s))}, now: second(s)}, ptr(silentPrimary()))
+				if h.primaryLostAt("vol-rf3", "r1", 1) {
+					if s != tc.lost {
+						t.Fatalf("r1 is lost at %d s, want %d s", s, tc.lost)
+					}
+					return
+				}
+			}
+			t.Fatal("r1 is silent for two minutes and was never lost")
+		})
+	}
+}
+
+// With sync_all every replica has each acknowledged write, so one survivor is
+// enough to replace the primary, and time counts while one is heard. With
+// sync_quorum both are needed: while one is away, none counts.
+func TestSilenceCountsWhileEnoughSurvivorsAreHeard(t *testing.T) {
+	t0 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		profile string
+		r2Ends  int // the second of r2's last report
+		lost    int // the first second that finds r1 lost; -1: none
+	}{
+		{"sync_all", 1000, 70},
+		{"sync_all", 75, 70},
+		{"sync_all", 45, -1}, // from 60 s on neither survivor is heard: 20 s counted
+		{"sync_quorum", 1000, -1},
+	} {
+		plain := lossPlain
+		plain.AckProfile = tc.profile
+		h, _ := lossMaster(t, &fenceProbe{plain: plain, fenced: lossFenced})
+		h.cfg.Freshness.FreshnessWindow = 30 * time.Second
+		second := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
+		lost := -1
+		for s := 0; s <= 120 && lost < 0; s += 5 { // r3 goes at 0 s, the primary dies at 40 s
+			h.notePrimaryLosses(fakeReceipts{last: map[string]time.Time{"r1": second(min(s, 40)), "r2": second(min(s, tc.r2Ends)), "r3": t0, "idle": second(s)}, now: second(s)}, ptr(silentPrimary()))
+			if h.primaryLostAt("vol-rf3", "r1", 1) {
+				lost = s
+			}
+		}
+		if lost != tc.lost {
+			t.Errorf("%s, r2 reports until %d s: r1 is lost at %d s, want %d", tc.profile, tc.r2Ends, lost, tc.lost)
+		}
+	}
+}
+
+// r3 is gone, and the primary dies. A volume with a replica that has no fresh
+// report is not judged at all, so nothing happens until r3 is back. Then the
+// time in which r2 was heard counts under sync_all: the round begins at once.
+// Under sync_quorum only the time since r3's return counts.
+func TestAPrimaryThatDiedWhileAPeerWasAwayIsReplacedWhenThatIsBack(t *testing.T) {
+	const ms = time.Millisecond
+	for profile, want := range map[string]time.Duration{"sync_all": 15100 * ms, "sync_quorum": 17100 * ms} {
+		plain := lossPlain
+		plain.AckProfile = profile
+		p := &fenceProbe{plain: plain, fenced: lossFenced}
+		h, _ := lossMaster(t, p) // a window of 2 s
+		r := newRealReceipts(t)
+		d := 100 * ms
+		for ; d <= 20*time.Second && len(p.survivors) == 0; d += 100 * ms {
+			r.at(d)
+			r.report(t, "r2")
+			if d < time.Second || d > 15*time.Second {
+				r.report(t, "r3")
+			}
+			if d < 6*time.Second {
+				r.report(t, "r1")
+			}
+			r.gate(t, h)
+		}
+		if at := d - 100*ms; at != want || len(p.survivors) != 2 {
+			t.Errorf("%s: fenced %v at %v, want r2 and r3 at %v", profile, p.survivors, at, want)
+		}
+	}
 }

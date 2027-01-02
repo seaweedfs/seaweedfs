@@ -465,11 +465,21 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 			h.holdCreating(vol, why)
 			return out
 		}
+		// A recorded loss of the current primary (its own reports silent
+		// for the freshness window, on the master's receipt clock) is a
+		// replace trigger whatever the slot's flags still say: the tick
+		// runs a fencing round or records too-few, never a direct
+		// reassignment (that needs the primary's own not-ready answer).
+		lost := h.primaryLostAt(vol.VolumeID, vol.Authority.ReplicaID, vol.Authority.Epoch)
 		// The snapshot is older than this decision, more so after the probe.
+		// Only a report of the primary that came since its loss ends that.
 		refresh := func() bool {
+			if lost && !h.primaryReportedSinceLoss(vol.VolumeID, vol.Slots[currentIdx], vol.Authority.Epoch) {
+				return false
+			}
 			server, ok := h.refreshCurrentSlot(vol.VolumeID, &vol.Slots[currentIdx])
 			if ok {
-				out.server, servers = &server, map[string]authority.ServerObservation{server.ServerID: server}
+				out.server, servers, lost = &server, map[string]authority.ServerObservation{server.ServerID: server}, false
 			}
 			return ok
 		}
@@ -506,12 +516,6 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 				}
 			}
 		}
-		// A recorded loss of the current primary (its own reports silent
-		// for the freshness window, on the master's receipt clock) is a
-		// replace trigger whatever the slot's flags still say: the tick
-		// runs a fencing round or records too-few, never a direct
-		// reassignment (that needs the primary's own not-ready answer).
-		lost := h.primaryLostAt(vol.VolumeID, vol.Authority.ReplicaID, vol.Authority.Epoch)
 		// No fresh report of the primary's slot is not yet a loss: a master
 		// that just started or resumed often hears the survivors first.
 		if vol.Slots[currentIdx].Unheard && !lost && !h.primaryHeardAt(vol.VolumeID, vol.Authority.ReplicaID, vol.Authority.Epoch) {
@@ -540,8 +544,14 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		// cuts it off from its replicas while it starts.
 		replaceWanted := !currentAcceptable || (result.CurrentKnown && !result.Current.Ready) || lost
 		bootGrace := replaceWanted && !lost && h.primaryBootGraceHoldsNow(vol.VolumeID, vol.Authority.ReplicaID)
-		// Read after the grace, which a ready report ends.
-		if !currentAcceptable && !lost && !bootGrace && refresh() {
+		// Read after the grace, which a ready report ends. A report does not say
+		// at which epoch its slot was primary, so a loss ends here only when
+		// the primary has answered this probe as ready, too.
+		kept := !currentAcceptable
+		if lost {
+			kept = ok && result.CurrentKnown && result.Current.Ready
+		}
+		if kept && !bootGrace && refresh() {
 			replaceWanted = result.CurrentKnown && !result.Current.Ready
 		}
 		// The primary of a new line answers not ready until it has the line and
