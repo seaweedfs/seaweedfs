@@ -214,7 +214,7 @@ func TestFilerCopyKeepsTheSettingsOfAnExistingFolder(t *testing.T) {
 	existing := &filer_pb.Entry{
 		Name:        "photos",
 		IsDirectory: true,
-		Attributes:  &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0777), Crtime: 1},
+		Attributes:  &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0777), Crtime: 1, Ctime: 1},
 		Extended:    map[string][]byte{"Seaweed-X-Amz-Versioning": []byte("Enabled")},
 		Content:     []byte("tags and policy"),
 		Quota:       1 << 30,
@@ -244,6 +244,9 @@ func TestFilerCopyKeepsTheSettingsOfAnExistingFolder(t *testing.T) {
 	attr := fake.updated.GetAttributes()
 	if attr.GetFileMode() != uint32(source.Mode()) {
 		t.Errorf("mode %o, want the one of the source", attr.GetFileMode())
+	}
+	if attr.GetCtime() != attr.GetMtime() || attr.GetCtimeNs() != attr.GetMtimeNs() {
+		t.Errorf("ctime %d, want the mtime %d", attr.GetCtime(), attr.GetMtime())
 	}
 	want.Attributes = attr
 	if !proto.Equal(fake.updated, want) || attr.GetCrtime() != 1 {

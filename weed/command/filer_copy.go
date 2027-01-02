@@ -410,6 +410,7 @@ func (worker *FileCopyWorker) uploadFileAsOne(task FileCopyTask, f *os.File) err
 				}
 				now := time.Now()
 				entry.Attributes.Mtime, entry.Attributes.MtimeNs = now.Unix(), int32(now.Nanosecond())
+				entry.Attributes.Ctime, entry.Attributes.CtimeNs = entry.Attributes.Mtime, entry.Attributes.MtimeNs
 				entry.Attributes.Uid, entry.Attributes.Gid = task.uid, task.gid
 				entry.Attributes.FileMode = uint32(task.fileMode)
 				return nil
