@@ -2,6 +2,10 @@ package operation
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -54,5 +58,52 @@ func TestFilePartUploadSplitsIntoFullChunks(t *testing.T) {
 		if req := master.request.Load(); req == nil || req.Count != tc.want {
 			t.Errorf("%d bytes in 1 MB chunks: got assignment %v, want %d chunks (upload error: %v)", tc.size, req, tc.want, err)
 		}
+	}
+}
+
+func TestFilePartUploadQueryParams(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		modTime   int64
+		fsync     bool
+		wantTs    string
+		wantFsync string
+	}{
+		{name: "neither", wantTs: "", wantFsync: ""},
+		{name: "modTime only", modTime: 1700000000, wantTs: "1700000000", wantFsync: ""},
+		{name: "fsync only", fsync: true, wantTs: "", wantFsync: "true"},
+		{name: "modTime and fsync", modTime: 1700000000, fsync: true, wantTs: "1700000000", wantFsync: "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotQuery url.Values
+			var gotRawQuery string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotQuery = r.URL.Query()
+				gotRawQuery = r.URL.RawQuery
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"size":5}`))
+			}))
+			defer srv.Close()
+
+			part := FilePart{
+				Reader:   strings.NewReader("hello"),
+				FileName: "test.txt",
+				FileSize: 5,
+				ModTime:  tc.modTime,
+				Fsync:    tc.fsync,
+				Server:   strings.TrimPrefix(srv.URL, "http://"),
+				Fid:      "1,abc123",
+			}
+			_, err := part.Upload(0, nil, false, "", grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				t.Fatalf("Upload() error = %v", err)
+			}
+			if got := gotQuery.Get("ts"); got != tc.wantTs {
+				t.Errorf("query ts = %q, want %q (rawQuery=%q)", got, tc.wantTs, gotRawQuery)
+			}
+			if got := gotQuery.Get("fsync"); got != tc.wantFsync {
+				t.Errorf("query fsync = %q, want %q (rawQuery=%q)", got, tc.wantFsync, gotRawQuery)
+			}
+		})
 	}
 }
