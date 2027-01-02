@@ -3029,7 +3029,8 @@ type LinkEntryRequest struct {
 	NewDirectory  string  `protobuf:"bytes,4,opt,name=new_directory,json=newDirectory,proto3" json:"new_directory,omitempty"`
 	NewName       string  `protobuf:"bytes,5,opt,name=new_name,json=newName,proto3" json:"new_name,omitempty"`
 	Signatures    []int32 `protobuf:"varint,6,rep,packed,name=signatures,proto3" json:"signatures,omitempty"`
-	IsMoved       bool    `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"` // set on a forwarded request so the owner applies it locally
+	IsMoved       bool    `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`                       // set on a forwarded request so the owner applies it locally
+	OldCommitTsNs int64   `protobuf:"varint,8,opt,name=old_commit_ts_ns,json=oldCommitTsNs,proto3" json:"old_commit_ts_ns,omitempty"` // commit_ts_ns of the file where the request was forwarded: the owner waits for it
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3111,6 +3112,13 @@ func (x *LinkEntryRequest) GetIsMoved() bool {
 		return x.IsMoved
 	}
 	return false
+}
+
+func (x *LinkEntryRequest) GetOldCommitTsNs() int64 {
+	if x != nil {
+		return x.OldCommitTsNs
+	}
+	return 0
 }
 
 // A file that is not there is NOT_FOUND, another one than inode
@@ -9315,7 +9323,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x13UpdateEntryResponse\x12J\n" +
 	"\x0emetadata_event\x18\x01 \x01(\v2#.filer_pb.SubscribeMetadataResponseR\rmetadataEvent\x12\x1a\n" +
 	"\tlog_ts_ns\x18\x02 \x01(\x03R\alogTsNs\x12#\n" +
-	"\rlog_signature\x18\x03 \x01(\x05R\flogSignature\"\xe3\x01\n" +
+	"\rlog_signature\x18\x03 \x01(\x05R\flogSignature\"\x8c\x02\n" +
 	"\x10LinkEntryRequest\x12#\n" +
 	"\rold_directory\x18\x01 \x01(\tR\foldDirectory\x12\x19\n" +
 	"\bold_name\x18\x02 \x01(\tR\aoldName\x12\x14\n" +
@@ -9325,7 +9333,8 @@ const file_filer_proto_rawDesc = "" +
 	"\n" +
 	"signatures\x18\x06 \x03(\x05R\n" +
 	"signatures\x12\x19\n" +
-	"\bis_moved\x18\a \x01(\bR\aisMoved\"\x83\x01\n" +
+	"\bis_moved\x18\a \x01(\bR\aisMoved\x12'\n" +
+	"\x10old_commit_ts_ns\x18\b \x01(\x03R\roldCommitTsNs\"\x83\x01\n" +
 	"\x11LinkEntryResponse\x125\n" +
 	"\x06source\x18\x01 \x01(\v2\x1d.filer_pb.UpdateEntryResponseR\x06source\x127\n" +
 	"\acreated\x18\x02 \x01(\v2\x1d.filer_pb.CreateEntryResponseR\acreated\"\xda\x01\n" +
