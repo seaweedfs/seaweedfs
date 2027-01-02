@@ -303,30 +303,40 @@ func TestAVersionIsRefusedAsBefore(t *testing.T) {
 	exists := func(kind filer_pb.WriteCondition_Kind) *filer_pb.WriteCondition {
 		return &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: kind}}}
 	}
-	for name, change := range map[string]func(req *filer_pb.ObjectTransactionRequest){
-		"no condition": func(*filer_pb.ObjectTransactionRequest) {},
-		"if none match, and there is a version": func(req *filer_pb.ObjectTransactionRequest) {
+	readOnly := func(server *FilerServer) {
+		if err := server.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/bucket/", ReadOnly: true}); err != nil {
+			t.Error(err)
+		}
+	}
+	for name, change := range map[string]func(server *FilerServer, req *filer_pb.ObjectTransactionRequest){
+		"no condition": func(*FilerServer, *filer_pb.ObjectTransactionRequest) {},
+		"if none match, and there is a version": func(_ *FilerServer, req *filer_pb.ObjectTransactionRequest) {
 			req.Condition, req.ConditionAltKey, req.ConditionPreferAlt = exists(filer_pb.WriteCondition_IF_NOT_EXISTS), versionsOfObject, true
 		},
-		"if match, and there is a version": func(req *filer_pb.ObjectTransactionRequest) {
+		"if match, and there is a version": func(_ *FilerServer, req *filer_pb.ObjectTransactionRequest) {
 			req.Condition, req.ConditionAltKey, req.ConditionPreferAlt = exists(filer_pb.WriteCondition_IF_EXISTS), versionsOfObject, true
 		},
-		"if match without the versions": func(req *filer_pb.ObjectTransactionRequest) {
+		"if match without the versions": func(_ *FilerServer, req *filer_pb.ObjectTransactionRequest) {
 			req.Condition = exists(filer_pb.WriteCondition_IF_EXISTS)
 		},
-		"the condition is on a version": func(req *filer_pb.ObjectTransactionRequest) {
+		"the condition is on a version": func(_ *FilerServer, req *filer_pb.ObjectTransactionRequest) {
 			req.Condition, req.ConditionKey = exists(filer_pb.WriteCondition_IF_EXISTS), versionsOfObject+"/"+versionNames[0]
 		},
-		"the versions have changed": func(req *filer_pb.ObjectTransactionRequest) { ifVersionsAre(req, nil) },
-		"the put has its own condition": func(req *filer_pb.ObjectTransactionRequest) {
+		"the versions have changed": func(_ *FilerServer, req *filer_pb.ObjectTransactionRequest) { ifVersionsAre(req, nil) },
+		"the put has its own condition": func(_ *FilerServer, req *filer_pb.ObjectTransactionRequest) {
 			req.Mutations[0].Condition = exists(filer_pb.WriteCondition_IF_NOT_EXISTS)
 		},
-		"a name that is too long": func(req *filer_pb.ObjectTransactionRequest) {
+		"a name that is too long": func(_ *FilerServer, req *filer_pb.ObjectTransactionRequest) {
 			req.Mutations[0].Entry.Name = "v_" + strings.Repeat("0", 300)
 		},
-		"an invalid path": func(req *filer_pb.ObjectTransactionRequest) {
+		"an invalid path": func(_ *FilerServer, req *filer_pb.ObjectTransactionRequest) {
 			req.Mutations[0].Directory = "/buckets/.b/k/obj.versions/../x"
 			req.Mutations[1].Recompute.ScanDir = req.Mutations[0].Directory
+		},
+		"a read-only path": func(server *FilerServer, _ *filer_pb.ObjectTransactionRequest) { readOnly(server) },
+		"a read-only path, and the versions have changed": func(server *FilerServer, req *filer_pb.ObjectTransactionRequest) {
+			readOnly(server)
+			ifVersionsAre(req, nil)
 		},
 	} {
 		answers := map[bool]string{}
@@ -338,7 +348,7 @@ func TestAVersionIsRefusedAsBefore(t *testing.T) {
 					a.filer.Store = filer.NewFilerStoreWrapper(store.renameTestStore)
 				}
 				req := versionPut(versionNames[1])
-				change(req)
+				change(a, req)
 				resp, err := a.ObjectTransaction(t.Context(), req)
 				checkNoStampInFlight(t, a)
 				if resp != nil {

@@ -89,10 +89,7 @@ func (fs *FilerServer) storesVersionAtOnce(ctx context.Context, put *filer_pb.Ob
 // stored, and the mutations are still to be applied one after the other.
 func (fs *FilerServer) storeVersion(ctx context.Context, req *filer_pb.ObjectTransactionRequest, put, recompute *filer_pb.ObjectMutation) (resp *filer_pb.ObjectTransactionResponse, later []func(), err error) {
 	requested := filer.FromPbEntry(put.Directory, put.Entry)
-	so, err := fs.applyStorageDefaultsToEntry(ctx, requested)
-	if err != nil {
-		return failedMutation(0, err), nil, nil
-	}
+	so, ruleErr := fs.applyStorageDefaultsToEntry(ctx, requested) // a failed condition goes before it
 	lookups := fs.versionLookups(req, put, recompute)
 	pending := &pendingChanges{ctx: ctx}
 	defer pending.unlock()
@@ -110,6 +107,10 @@ func (fs *FilerServer) storeVersion(ctx context.Context, req *filer_pb.ObjectTra
 		fs.filer.PrefetchEntries(ctx, slices.Clone(lookups)...)
 		if refused, err = fs.versionRefused(ctx, req, put); err != nil || refused != nil {
 			return err
+		}
+		if ruleErr != nil {
+			refused = failedMutation(0, ruleErr)
+			return nil
 		}
 		stored := *requested
 		stored.Extended = maps.Clone(requested.Extended)
