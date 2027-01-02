@@ -84,7 +84,8 @@ func (s *AdminServer) BucketFolders(ctx context.Context, paths ...string) map[st
 				continue
 			}
 			if err != nil {
-				return fmt.Errorf("look up %s: %w", p, err)
+				glog.Warningf("look up %s to see if it is a bucket: %v", p, err)
+				continue
 			}
 			if resp.Entry.IsDirectory && (dir == bucketsPath || s3tables.IsTableBucketEntry(resp.Entry)) {
 				buckets[p] = name

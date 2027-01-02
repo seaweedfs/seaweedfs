@@ -546,6 +546,8 @@ func (*deletingFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.Look
 	switch req.Name {
 	case "gone":
 		return nil, filer_pb.ErrNotFound
+	case "broken":
+		return nil, status.Error(codes.Internal, "the store is broken")
 	case "lake":
 		entry.Extended = map[string][]byte{s3tables.ExtendedKeyTableBucket: []byte("true")}
 	}
@@ -562,7 +564,7 @@ type usersOfBuckets struct {
 
 func (usersOfBuckets) GetConfiguration(context.Context, *iam_pb.GetConfigurationRequest) (*iam_pb.GetConfigurationResponse, error) {
 	return &iam_pb.GetConfigurationResponse{Configuration: &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
-		{Name: "alice", Actions: []string{"Read:photos", "Write:lake", "List:stays", "Read:other", "Read:file", "Read:gone", "Read:folder"}},
+		{Name: "alice", Actions: []string{"Read:photos", "Write:lake", "List:stays", "Read:other", "Read:file", "Read:gone", "Read:folder", "Read:broken"}},
 	}}}, nil
 }
 
@@ -596,6 +598,7 @@ func TestDeletedFolderOfABucketNamesItsUsers(t *testing.T) {
 		{"folder beside the table buckets", "/buckets/folder", nil},
 		{"folder in a bucket", "/objects/unused/photos", nil},
 		{"folder elsewhere", "/home/photos", nil},
+		{"bucket after one that cannot be read", []string{"/objects/broken", "/objects/photos"}, map[string]string{"photos": "Read:photos"}},
 		{"several", []string{"/objects/photos", "/objects/stays", "/buckets/lake", "/objects/photos/a"}, map[string]string{"photos": "Read:photos", "lake": "Write:lake"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
