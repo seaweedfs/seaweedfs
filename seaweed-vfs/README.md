@@ -21,15 +21,20 @@ Two mounts for SeaweedFS written in Rust, on one client library:
   the files that lost some fail.
 - **`crates/sw-fuse`**: the FUSE mount.
 - **`kernel/`**: the module, and the protocol of its device in `swvfs_proto.h`.
-  It is developed in
-  [seaweedvfs-kmod](https://github.com/seaweedfs/seaweedvfs-kmod); this is a
-  copy. Linux 6.1 and later.
+  This is the source of the module: change it here. Linux 6.1 and later.
 - **`packaging/`**: deb and rpm packages with DKMS, systemd units, the helper of
   `mount -t seaweedvfs`, and Kubernetes and Talos manifests.
 
 Both need a filer that reports `inode-condition` in its capabilities: their
 writes name the file they mean by its inode number, so that they never change
 another one that took its name.
+
+`fsync()` and `close()` return when the filer has the change, and so do the calls
+that change a name: an `fsync()` of a directory has nothing to add. Whether the
+change then survives a power loss of the filer's host is up to the filer's store.
+With LevelDB or RocksDB, a rule for the path makes it write new and changed
+entries to disk first: `fs.configure -locationPrefix=/db/ -fsync -apply` in
+`weed shell`.
 
 ## Build
 

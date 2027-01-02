@@ -792,6 +792,8 @@ func (v *ReplicationVolume) releaseAfterAck(targetLSN uint64, mode DurabilityMod
 //     debug log emits a peer-ID-set delta diff for forensics. Returns
 //     nil (idempotent replay is success, not error — consistent with
 //     Ship's epoch-== silent-drop pattern).
+//     The same generation may still attach a peer it did not name before;
+//     it never removes one.
 //
 // The empty-peer-set case (targets == [] with any generation) flows
 // through the same teardown path as N → M-1 removal, just iterated to
@@ -818,6 +820,14 @@ func (v *ReplicationVolume) UpdateReplicaSet(generation uint64, targets []Replic
 	// Generation guard (three-way rule).
 	if generation > 0 && generation <= v.lastAppliedGeneration {
 		v.replayedGens.Add(1)
+		var learn []*ReplicaPeer
+		if generation == v.lastAppliedGeneration {
+			var err error
+			if learn, err = v.attachLatePeersLocked(targets); err != nil {
+				v.mu.Unlock()
+				return err
+			}
+		}
 		// Log peer-ID-set delta for forensics (Q2 binding — IDs only,
 		// not full target structs). `had` is the current in-memory
 		// peer ID set; `got` is the incoming set. Equal sets are the
@@ -834,6 +844,7 @@ func (v *ReplicationVolume) UpdateReplicaSet(generation uint64, targets []Replic
 				formatIDSet(had), formatIDSet(got))
 		}
 		v.mu.Unlock()
+		v.learnPeerStores(learn)
 		return nil
 	}
 
@@ -901,54 +912,10 @@ func (v *ReplicationVolume) UpdateReplicaSet(generation uint64, targets []Replic
 		if _, exists := v.peers[id]; exists {
 			continue
 		}
-		var executor *transport.BlockExecutor
-		if v.newDualExec != nil {
-			executor = v.newDualExec(v.store, t.DataAddr, id)
-		} else {
-			executor = v.newExec(v.store, t.DataAddr)
-		}
-		ids, ok := v.sessionIDs[id]
-		if !ok {
-			ids = newReplicaSessionIDs()
-			v.sessionIDs[id] = ids
-		}
-		executor.UseSessionIDs(ids)
-		peer, err := newReplicaPeer(t, executor, v.peerQueueDepth)
+		peer, err := v.attachPeerLocked(t)
 		if err != nil {
 			v.mu.Unlock()
-			executor.Stop()
-			return fmt.Errorf("replication: UpdateReplicaSet: add peer %s: %w", id, err)
-		}
-		peer.setOnHealthy(func() {
-			v.resetTerminalPeerQueue(peer)
-		})
-		if v.requireAttest {
-			peer.setRequireAttest()
-		}
-		if v.epochs != nil {
-			peer.setReconcile(func(ctx context.Context, seen uint64) (bool, bool, string) { return v.reconcilePeer(ctx, peer, seen) })
-			executor.SetEpochTable(v.epochs)
-		}
-		// Push the volume-level probe cooldown config onto the fresh
-		// peer. A new peer (whether first add or post-lineage-bump
-		// recreate) starts with cooldown reset to defaults; the prior
-		// peer's cooldown state cannot leak across the lineage
-		// boundary because that state lived on the now-closed
-		// *ReplicaPeer.
-		if v.probeCfgSet {
-			peer.SetProbeCooldownConfig(PeerProbeCooldown{
-				Base: v.probeCfg.CooldownBase,
-				Cap:  v.probeCfg.CooldownCap,
-			})
-		}
-		v.peers[id] = peer
-		v.executors[id] = executor
-		v.peerQueues[id] = peer.queue
-		// Notify peer-lifecycle hook AFTER the peer is installed in
-		// the map so the host's registry can construct the per-peer
-		// adapter and prime it with the peer's identity.
-		if v.onPeerAdded != nil {
-			v.onPeerAdded(peer)
+			return err
 		}
 		addedPeers = append(addedPeers, peer)
 	}
@@ -964,6 +931,88 @@ func (v *ReplicationVolume) UpdateReplicaSet(generation uint64, targets []Replic
 	v.mu.Unlock()
 	v.learnPeerStores(learn)
 	return nil
+}
+
+// attachPeerLocked creates and installs the peer of target t with its
+// executor. Caller holds v.mu.
+func (v *ReplicationVolume) attachPeerLocked(t ReplicaTarget) (*ReplicaPeer, error) {
+	id := t.ReplicaID
+	var executor *transport.BlockExecutor
+	if v.newDualExec != nil {
+		executor = v.newDualExec(v.store, t.DataAddr, id)
+	} else {
+		executor = v.newExec(v.store, t.DataAddr)
+	}
+	ids, ok := v.sessionIDs[id]
+	if !ok {
+		ids = newReplicaSessionIDs()
+		v.sessionIDs[id] = ids
+	}
+	executor.UseSessionIDs(ids)
+	peer, err := newReplicaPeer(t, executor, v.peerQueueDepth)
+	if err != nil {
+		executor.Stop()
+		return nil, fmt.Errorf("replication: UpdateReplicaSet: add peer %s: %w", id, err)
+	}
+	peer.setOnHealthy(func() {
+		v.resetTerminalPeerQueue(peer)
+	})
+	if v.requireAttest {
+		peer.setRequireAttest()
+	}
+	if v.epochs != nil {
+		peer.setReconcile(func(ctx context.Context, seen uint64) (bool, bool, string) { return v.reconcilePeer(ctx, peer, seen) })
+		executor.SetEpochTable(v.epochs)
+	}
+	// Push the volume-level probe cooldown config onto the fresh
+	// peer. A new peer (whether first add or post-lineage-bump
+	// recreate) starts with cooldown reset to defaults; the prior
+	// peer's cooldown state cannot leak across the lineage
+	// boundary because that state lived on the now-closed
+	// *ReplicaPeer.
+	if v.probeCfgSet {
+		peer.SetProbeCooldownConfig(PeerProbeCooldown{
+			Base: v.probeCfg.CooldownBase,
+			Cap:  v.probeCfg.CooldownCap,
+		})
+	}
+	v.peers[id] = peer
+	v.executors[id] = executor
+	v.peerQueues[id] = peer.queue
+	// Notify peer-lifecycle hook AFTER the peer is installed in
+	// the map so the host's registry can construct the per-peer
+	// adapter and prime it with the peer's identity.
+	if v.onPeerAdded != nil {
+		v.onPeerAdded(peer)
+	}
+	return peer, nil
+}
+
+// attachLatePeersLocked attaches the targets that are not peers yet: the
+// master names a replica it had no fresh heartbeat and no published line of
+// only once it reports, without a new generation. Such a peer missed the
+// writes so far, so it starts degraded and the probe loop brings it up to
+// date. In an empty volume it missed none, and a probe has nothing to compare:
+// it starts like any new peer. It returns the peers whose store is to be
+// learned. Caller holds v.mu.
+func (v *ReplicationVolume) attachLatePeersLocked(targets []ReplicaTarget) ([]*ReplicaPeer, error) {
+	var learn []*ReplicaPeer
+	for _, t := range targets {
+		if _, attached := v.peers[t.ReplicaID]; attached || t.ReplicaID == "" {
+			continue
+		}
+		peer, err := v.attachPeerLocked(t)
+		if err != nil {
+			return nil, err
+		}
+		v.membershipSerial++
+		if _, _, head := v.store.Boundaries(); head > 0 {
+			peer.Invalidate("reported after the line was adopted")
+		} else if v.requireAttest {
+			learn = append(learn, peer)
+		}
+	}
+	return learn, nil
 }
 
 // learnPeerStores runs a barrier at LSN 0 to each peer, in parallel and

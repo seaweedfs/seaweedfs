@@ -12,14 +12,20 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 )
 
 const transform = "image/resize,w_640/quality,Q_85/format,webp"
+
+// s3Proxies is s3.trusted_proxies of the S3 server: the gateway, and a proxy in front of it.
+var s3Proxies = policy_engine.NewTrustedProxies([]string{"127.0.0.1", "10.0.0.5"})
 
 // fixture models S3 access, revisions, and an external encoder for HTTP-level tests.
 type fixture struct {
@@ -35,6 +41,8 @@ type fixture struct {
 	data                     []byte
 	original                 []byte
 	sources                  []string
+	deniedClient             string   // refused by its aws:SourceIp
+	clients                  []string // aws:SourceIp of the reads by the gateway
 	heads                    atomic.Int32
 	encodes                  atomic.Int32
 	started, release         chan struct{}
@@ -61,6 +69,12 @@ func newFixture(t *testing.T) *fixture {
 		defer f.mu.Unlock()
 		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" || r.URL.Query().Get("x-oss-process") != "" {
 			t.Error("source request contained credentials or processing parameters")
+		}
+		client := s3Proxies.ExtractSourceIP(r)
+		f.clients = append(f.clients, client)
+		if client == f.deniedClient {
+			w.WriteHeader(403)
+			return
 		}
 		if r.Method == http.MethodHead {
 			f.heads.Add(1)
@@ -157,6 +171,66 @@ func TestCacheRechecksAccess(t *testing.T) {
 	f.mu.Unlock()
 	if f.request("HEAD", imagePath(), nil).Code != 404 {
 		t.Fatal("deleted source still served a cached result")
+	}
+}
+
+// TestSourceSeesTheClientAddress verifies what S3 takes for aws:SourceIp in every read by the gateway.
+func TestSourceSeesTheClientAddress(t *testing.T) {
+	const client, proxy, other = "192.0.2.1:1234", "10.0.0.5:1234", "198.51.100.7"
+	for _, tc := range []struct {
+		name, peer string
+		headers    http.Header
+		want       string
+	}{
+		{"client", client, nil, "192.0.2.1"},
+		{"IPv6 client", "[2001:db8::1]:1234", nil, "2001:db8::1"},
+		{"IPv6 client with a zone", "[fe80::1%eth0]:1234", nil, "fe80::1"},
+		{"client that names another", client, http.Header{"X-Forwarded-For": {other}, "X-Real-Ip": {other}}, "192.0.2.1"},
+		{"client that names the proxy", client, http.Header{"X-Forwarded-For": {"10.0.0.5"}}, "192.0.2.1"},
+		{"client that sends no address", client, http.Header{"X-Forwarded-For": {"unknown"}, "X-Real-Ip": {other}}, "192.0.2.1"},
+		{"proxy", proxy, http.Header{"X-Forwarded-For": {"192.0.2.1"}}, "192.0.2.1"},
+		{"proxy that adds to the line of the client", proxy, http.Header{"X-Forwarded-For": {other + ", 192.0.2.1"}}, "192.0.2.1"},
+		{"proxy that adds a line to the one of the client", proxy, http.Header{"X-Forwarded-For": {other, "192.0.2.1"}}, "192.0.2.1"},
+		{"proxy that sends X-Real-Ip", proxy, http.Header{"X-Real-Ip": {"192.0.2.1"}}, "192.0.2.1"},
+		{"proxy that sends X-Real-Ip and the line of the client", proxy, http.Header{"X-Forwarded-For": {"unknown"}, "X-Real-Ip": {"192.0.2.1"}}, "192.0.2.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			get := func(path, deniedClient string) (status int, clients []string) {
+				f.mu.Lock()
+				f.deniedClient, f.clients = deniedClient, nil
+				f.mu.Unlock()
+				r := httptest.NewRequest(http.MethodGet, path, nil)
+				r.RemoteAddr = tc.peer
+				for key, values := range tc.headers {
+					r.Header[key] = values
+				}
+				w := httptest.NewRecorder()
+				f.gateway.ServeHTTP(w, r)
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				return w.Code, f.clients
+			}
+			for _, read := range []struct {
+				path  string
+				reads int
+			}{
+				{"/image.png", 1}, // original
+				{imagePath(), 2},  // before and after the encoding
+				{imagePath(), 1},  // cached
+			} {
+				code, clients := get(read.path, "")
+				if code != 200 {
+					t.Fatalf("%s: status %d", read.path, code)
+				}
+				if want := slices.Repeat([]string{tc.want}, read.reads); !slices.Equal(clients, want) {
+					t.Errorf("%s: read for %q, want %q", read.path, clients, want)
+				}
+				if code, _ := get(read.path, tc.want); code != 403 {
+					t.Errorf("%s: status %d for a client that the source refuses", read.path, code)
+				}
+			}
+		})
 	}
 }
 

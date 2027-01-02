@@ -72,6 +72,12 @@ func TestFilerRemoteStorage_FindMountDirectory_LongestPrefixWins(t *testing.T) {
 			assert.Equal(t, tt.wantBucket, loc.Bucket, "bucket for %s", tt.path)
 		}
 	}
+	for _, p := range []string{"/buckets/mybucket//file.txt", "/buckets/mybucket/../other", "/buckets/mybucket/prefix//"} {
+		_, loc := rs.FindMountDirectory(util.FullPath(p))
+		assert.Nil(t, loc, "location for %s", p)
+	}
+	_, loc := rs.FindMountDirectory("/buckets/mybucket/")
+	assert.NotNil(t, loc, "location for the mount with a slash")
 }
 
 // TestLoadRemoteStorageConfigurationsAndMapping_RejectsBlockedEndpoint

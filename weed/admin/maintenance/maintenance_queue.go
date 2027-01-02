@@ -802,11 +802,9 @@ func (mq *MaintenanceQueue) UpdateWorkerHeartbeat(workerID string) {
 	}
 }
 
-// GetRunningTaskCount returns the number of running tasks of a specific type
+// GetRunningTaskCount returns the number of running tasks of a specific type.
+// Caller must hold mq.mutex (read or write).
 func (mq *MaintenanceQueue) GetRunningTaskCount(taskType MaintenanceTaskType) int {
-	mq.mutex.RLock()
-	defer mq.mutex.RUnlock()
-
 	count := 0
 	for _, task := range mq.tasks {
 		if task.Type == taskType && (task.Status == TaskStatusAssigned || task.Status == TaskStatusInProgress) {

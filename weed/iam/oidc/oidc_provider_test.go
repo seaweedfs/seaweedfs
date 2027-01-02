@@ -378,6 +378,17 @@ func TestOIDCProviderAuthentication(t *testing.T) {
 		assert.Contains(t, identity.Groups, "developers")
 	})
 
+	t.Run("an expiration with a fraction", func(t *testing.T) {
+		expires := time.Now().Add(time.Hour).Unix()
+		token := createTestJWT(t, privateKey, jwt.MapClaims{
+			"iss": server.URL, "aud": "test-client", "sub": "user123", "exp": float64(expires) + 0.5,
+		})
+		identity, err := provider.Authenticate(context.Background(), token)
+		require.NoError(t, err)
+		require.NotNil(t, identity.TokenExpiration)
+		assert.Equal(t, expires, identity.TokenExpiration.Unix())
+	})
+
 	t.Run("successful authentication with additional attributes", func(t *testing.T) {
 		token := createTestJWT(t, privateKey, jwt.MapClaims{
 			"iss":                server.URL,
@@ -393,6 +404,8 @@ func TestOIDCProviderAuthentication(t *testing.T) {
 			"custom_number":      42,                                        // Non-string claim
 			"custom_avg":         98.6,                                      // Non-string claim
 			"custom_object":      map[string]interface{}{"nested": "value"}, // Nested object claim
+			"aws:PrincipalTag/a": "b",                                       // Not where tags come from
+			"AWS:principaltag/a": "b",
 		})
 
 		identity, err := provider.Authenticate(context.Background(), token)
@@ -425,7 +438,7 @@ func TestOIDCProviderAuthentication(t *testing.T) {
 		assert.Contains(t, val, "\"nested\":\"value\"")
 
 		// Verify structural JWT claims are excluded from attributes
-		excludedClaims := []string{"iss", "aud", "exp", "iat"}
+		excludedClaims := []string{"iss", "aud", "exp", "iat", "aws:PrincipalTag/a", "AWS:principaltag/a"}
 		for _, claim := range excludedClaims {
 			_, exists := identity.Attributes[claim]
 			assert.False(t, exists, "standard claim %s should not be in attributes", claim)

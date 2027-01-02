@@ -73,10 +73,10 @@ func GetReplicaStatuses(grpcDialOption grpc.DialOption, vid needle.VolumeId, loc
 }
 
 // ReadNeedleMeta reads a needle's metadata (e.g. AppendAtNs) from a volume server.
-func ReadNeedleMeta(grpcDialOption grpc.DialOption, volumeServer pb.ServerAddress, volumeId uint32, needleValue needle_map.NeedleValue) (resp *volume_server_pb.ReadNeedleMetaResponse, err error) {
+func ReadNeedleMeta(ctx context.Context, grpcDialOption grpc.DialOption, volumeServer pb.ServerAddress, volumeId uint32, needleValue needle_map.NeedleValue) (resp *volume_server_pb.ReadNeedleMetaResponse, err error) {
 	err = operation.WithVolumeServerClient(false, volumeServer, grpcDialOption,
 		func(client volume_server_pb.VolumeServerClient) error {
-			if resp, err = client.ReadNeedleMeta(context.Background(), &volume_server_pb.ReadNeedleMetaRequest{
+			if resp, err = client.ReadNeedleMeta(ctx, &volume_server_pb.ReadNeedleMetaRequest{
 				VolumeId: volumeId,
 				NeedleId: uint64(needleValue.Key),
 				Offset:   needleValue.Offset.ToActualOffset(),
@@ -215,7 +215,7 @@ func (rub *unionBuilder) buildUnionReplica(locations []wdclient.Location, status
 				// flight. A read-only replica accepts no new writes, so the per-needle
 				// metadata RPC is unnecessary then.
 				if !statuses[i].IsReadOnly {
-					needleMeta, err := ReadNeedleMeta(rub.grpcDialOption, loc.ServerAddress(), uint32(rub.vid), nv)
+					needleMeta, err := ReadNeedleMeta(context.Background(), rub.grpcDialOption, loc.ServerAddress(), uint32(rub.vid), nv)
 					if err != nil {
 						return fmt.Errorf("read meta of needle %d from %s: %w", nv.Key, loc.Url, err)
 					}

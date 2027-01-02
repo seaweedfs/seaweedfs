@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/seaweedfs/seaweedfs/weed/iam/oidc"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/stretchr/testify/assert"
@@ -16,8 +17,7 @@ import (
 )
 
 // persistentTestStore stands in for a store that outlives the process and may
-// be shared (the filer store): anything but *MemoryOIDCProviderStore is
-// treated as persistent.
+// be shared (the filer store).
 type persistentTestStore struct{ *MemoryOIDCProviderStore }
 
 const (
@@ -57,7 +57,7 @@ func startServer(t *testing.T, store OIDCProviderStore, issuers ...string) *IAMM
 	cfg := persistTestConfig(issuers...)
 	mgr := NewIAMManager()
 	require.NoError(t, mgr.Initialize(cfg, func() string { return "localhost:8888" }))
-	mgr.installOIDCProviderStore(store, cfg.STS)
+	mgr.installOIDCProviderStore(store)
 	return mgr
 }
 
@@ -184,12 +184,61 @@ func TestStartupLoadsStoredProvidersIntoSTS(t *testing.T) {
 	assert.True(t, stsKnowsIssuer(t, restarted, persistTestAPIIssuer))
 }
 
-// An in-memory store keeps its behaviour: the config file's providers are
-// records in it, as before.
-func TestInMemoryStoreStillHoldsConfigFileProviders(t *testing.T) {
+// An in-memory store does not hold the config file's providers either: STS
+// would prefer a provider rebuilt from a record, which lacks some settings.
+func TestInMemoryStoreNeverHoldsConfigFileProviders(t *testing.T) {
 	store := NewMemoryOIDCProviderStore()
-	startServer(t, store, persistTestStaticIssuer)
-	assert.True(t, storedARNs(t, store)[arnOf(t, persistTestStaticIssuer)])
+	mgr := startServer(t, store, persistTestStaticIssuer)
+	createAPIProvider(t, mgr, persistTestAPIIssuer)
+
+	assert.Equal(t, map[string]bool{arnOf(t, persistTestAPIIssuer): true}, storedARNs(t, store))
+	assert.True(t, listedARNs(t, mgr)[arnOf(t, persistTestStaticIssuer)])
+	assert.True(t, stsKnowsIssuer(t, mgr, persistTestStaticIssuer))
+	assert.ErrorIs(t, mgr.DeleteOIDCProvider(context.Background(), arnOf(t, persistTestStaticIssuer)), ErrOIDCProviderStatic)
+}
+
+// With any store, a provider under sts.providers is for the roles of the
+// configured account, and a registered one for those of every account.
+func TestConfigFileProvidersAccountScope(t *testing.T) {
+	ctx := context.Background()
+	const configured, tenant, third = "111122223333", "444455556666", "999999999999"
+	const registeredIssuer = "https://registered.example"
+
+	for name, store := range map[string]OIDCProviderStore{
+		"memory":     NewMemoryOIDCProviderStore(),
+		"persistent": &persistentTestStore{NewMemoryOIDCProviderStore()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := persistTestConfig(persistTestStaticIssuer)
+			cfg.STS.AccountId = configured
+			mgr := NewIAMManager()
+			require.NoError(t, mgr.Initialize(cfg, func() string { return "localhost:8888" }))
+			mgr.SetOIDCProviderStore(store)
+			registered := oidc.NewOIDCProvider("registered")
+			require.NoError(t, registered.Initialize(&oidc.OIDCConfig{Issuer: registeredIssuer, ClientID: "aud"}))
+			require.NoError(t, mgr.RegisterIdentityProvider(registered))
+
+			scope := func(issuer, account string) error {
+				tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"iss": issuer}).SignedString([]byte("key"))
+				require.NoError(t, err)
+				return mgr.enforceProviderAccountScope(ctx, &sts.AssumeRoleWithWebIdentityRequest{
+					RoleArn: "arn:aws:iam::" + account + ":role/R", WebIdentityToken: tok,
+				})
+			}
+			assert.NoError(t, scope(persistTestStaticIssuer, configured))
+			assert.Error(t, scope(persistTestStaticIssuer, tenant))
+			assert.NoError(t, scope(registeredIssuer, configured))
+			assert.NoError(t, scope(registeredIssuer, third))
+
+			// A stored provider of another account admits that account only.
+			rec, err := PrepareOIDCProviderRecord(tenant, persistTestStaticIssuer, []string{"aud"}, nil)
+			require.NoError(t, err)
+			require.NoError(t, mgr.CreateOIDCProvider(ctx, rec))
+			assert.NoError(t, scope(persistTestStaticIssuer, configured))
+			assert.NoError(t, scope(persistTestStaticIssuer, tenant))
+			assert.Error(t, scope(persistTestStaticIssuer, third))
+		})
+	}
 }
 
 // unreachableThenReadyStore fails its first reads, as a filer that is not up
@@ -321,7 +370,7 @@ func TestInstallingAnotherStoreStopsThePreviousRetry(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	mgr.installOIDCProviderStore(&persistentTestStore{NewMemoryOIDCProviderStore()}, persistTestConfig().STS)
+	mgr.installOIDCProviderStore(&persistentTestStore{NewMemoryOIDCProviderStore()})
 	time.Sleep(10 * time.Millisecond) // let an in-flight attempt finish
 	settled := first.readCount()
 	time.Sleep(30 * time.Millisecond)
@@ -603,4 +652,64 @@ func TestAChangedRecordRebuildsItsProvider(t *testing.T) {
 	mgr.oidcRefreshMu.Unlock()
 	require.NotNil(t, after)
 	assert.NotSame(t, before, after.provider, "a changed record kept its provider")
+}
+
+// slowReadStore gives another server the time to change a provider after this
+// one has read it.
+type slowReadStore struct{ *MemoryOIDCProviderStore }
+
+func (s *slowReadStore) GetProviderByARN(ctx context.Context, filerAddress string, arn string) (*OIDCProviderRecord, error) {
+	rec, err := s.MemoryOIDCProviderStore.GetProviderByARN(ctx, filerAddress, arn)
+	time.Sleep(50 * time.Millisecond)
+	return rec, err
+}
+
+// Changes made through several servers at the same time are all kept.
+func TestConcurrentProviderChangesAreAllKept(t *testing.T) {
+	ctx := context.Background()
+	store := &slowReadStore{NewMemoryOIDCProviderStore()}
+	arn := arnOf(t, persistTestAPIIssuer)
+	atOnce := func(changes ...func(*IAMManager) error) []error {
+		errs := make([]error, len(changes))
+		var wg sync.WaitGroup
+		for i, change := range changes {
+			mgr := startServer(t, store)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[i] = change(mgr)
+			}()
+		}
+		wg.Wait()
+		return errs
+	}
+
+	create := func(clientID string) func(*IAMManager) error {
+		return func(mgr *IAMManager) error {
+			return mgr.CreateOIDCProvider(ctx, &OIDCProviderRecord{ARN: arn, URL: persistTestAPIIssuer, ClientIDs: []string{clientID}})
+		}
+	}
+	errs := atOnce(create("first"), create("second"))
+	created, refused := "first", errs[1]
+	if errs[0] != nil {
+		created, refused = "second", errs[0]
+		assert.NoError(t, errs[1], "neither server created the provider")
+	}
+	assert.ErrorIs(t, refused, ErrOIDCProviderAlreadyExists, "two servers created the same provider")
+
+	for _, err := range atOnce(
+		func(mgr *IAMManager) error { return mgr.AddClientIDToOIDCProvider(ctx, arn, "web") },
+		func(mgr *IAMManager) error { return mgr.AddClientIDToOIDCProvider(ctx, arn, "mobile") },
+		func(mgr *IAMManager) error { return mgr.TagOIDCProvider(ctx, arn, map[string]string{"team": "a"}) },
+		func(mgr *IAMManager) error {
+			return mgr.UpdateOIDCProviderThumbprints(ctx, arn, []string{strings.Repeat("a", 40)})
+		},
+	) {
+		assert.NoError(t, err)
+	}
+	rec, err := store.GetProviderByARN(ctx, "", arn)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{created, "web", "mobile"}, rec.ClientIDs)
+	assert.Equal(t, map[string]string{"team": "a"}, rec.Tags)
+	assert.Len(t, rec.Thumbprints, 1)
 }

@@ -36,6 +36,8 @@ func (k RowKey) Args(extra ...interface{}) []interface{} {
 
 // SqlGenerator returns each statement together with its arguments.
 type SqlGenerator interface {
+	// GetSqlInsert leaves a row that has the key's hash and name but another
+	// directory as it is, and affects no row then or fails.
 	GetSqlInsert(tableName string, key RowKey, meta []byte) (string, []interface{})
 	GetSqlUpdate(tableName string, key RowKey, meta []byte) (string, []interface{})
 	GetSqlFind(tableName string, key RowKey) (string, []interface{})
@@ -43,6 +45,8 @@ type SqlGenerator interface {
 	GetSqlFindBatch(tableName string, keys []RowKey) (string, []interface{})
 	GetSqlDelete(tableName string, key RowKey) (string, []interface{})
 	GetSqlDeleteFolderChildren(tableName string, dir string) (string, []interface{})
+	// GetSqlDeleteAll deletes every row of a table.
+	GetSqlDeleteAll(tableName string) string
 	// GetSqlDeleteInodePointers deletes the inode rows of kvTable whose value
 	// is pointer and whose key bucketTable has an inode row for.
 	GetSqlDeleteInodePointers(kvTable, bucketTable string, pointer []byte) (string, []interface{})
@@ -64,15 +68,22 @@ type AbstractSqlStore struct {
 	// ScanDB, when set, is the pool snapshot scans run on (SQLite's main pool
 	// is a single connection that a long scan must not hold).
 	ScanDB             *sql.DB
+	scanSlots          chan struct{} // of the scans on DB, nil for no limit
 	SupportBucketTable bool
 	SkipDDL            bool
 	// KvSqlGenerator, when set, keeps the key-value records in KvTable, out
 	// of the entry tables.
-	KvSqlGenerator         SqlGenerator
-	KvTable                string
-	dbs                    map[string]bool
-	dbsLock                sync.Mutex
-	RetryableErrorCallback func(err error) bool
+	KvSqlGenerator SqlGenerator
+	KvTable        string
+	dbs            map[string]bool
+	dbsLock        sync.Mutex              // guards dbs only: a transaction takes it
+	tableLocks     *util.LockTable[string] // see lockTable
+	tableLocksOnce sync.Once
+	// CreateTableInTransaction has a transaction make the table of a bucket by
+	// itself: SQLite lets no other connection write meanwhile. Others do not, as
+	// MySQL would commit the transaction.
+	CreateTableInTransaction bool
+	RetryableErrorCallback   func(err error) bool
 	// ConflictErrorCallback, when set, has the store refuse conflicts on
 	// request (filer.ConflictRefusingOnRequestStore): a transaction begun
 	// under filer.WithConflictsRefused runs at REPEATABLE READ, where the
@@ -82,9 +93,13 @@ type AbstractSqlStore struct {
 	// if set, runs first in such a transaction to bound its waits for row locks.
 	ConflictErrorCallback func(err error) bool
 	LockTimeoutQuery      string
+	// LocksReads says that the database takes FOR UPDATE at the end of a SELECT,
+	// for filer.WithLockedRead. SQLite does not: it has one writer at a time.
+	LocksReads bool
 }
 
 var _ filer.BucketAware = (*AbstractSqlStore)(nil)
+var _ filer.BucketForgetter = (*AbstractSqlStore)(nil)
 
 func (store *AbstractSqlStore) CanDropWholeBucket() bool {
 	return store.SupportBucketTable && !store.SkipDDL
@@ -93,33 +108,55 @@ func (store *AbstractSqlStore) OnBucketCreation(bucket string) {
 	if !isValidBucket(bucket) {
 		return
 	}
-	store.dbsLock.Lock()
-	defer store.dbsLock.Unlock()
+	defer store.lockTable(bucket)()
 
 	if err := store.CreateTable(context.Background(), bucket); err != nil {
 		glog.Errorf("create the table of bucket %s: %v", bucket, err)
 		return
 	}
-
-	if store.dbs == nil || store.SkipDDL { // the first use checks a table made by hand
-		return
+	if !store.SkipDDL { // else the first use checks a table made by hand
+		store.rememberTable(bucket)
 	}
-	store.dbs[bucket] = true
 }
 func (store *AbstractSqlStore) OnBucketDeletion(bucket string) {
 	if !isValidBucket(bucket) {
 		return
 	}
-	store.dbsLock.Lock()
-	defer store.dbsLock.Unlock()
+	defer store.lockTable(bucket)()
 
 	if err := store.deleteTable(context.Background(), bucket); err != nil {
 		glog.Errorf("drop the table of bucket %s: %v", bucket, err)
 	}
+	store.ForgetBucket(bucket)
+}
 
+// lockTable keeps dbs in line with the tables: it is held while the table of a
+// bucket is made, dropped or looked for. The holder waits for a connection, and
+// for the transactions that use the table, so a transaction never takes it.
+func (store *AbstractSqlStore) lockTable(bucket string) (unlock func()) {
+	store.tableLocksOnce.Do(func() { store.tableLocks = util.NewLockTable[string]() })
+	lock := store.tableLocks.AcquireLock("bucketTable", bucket, util.ExclusiveLock)
+	return func() { store.tableLocks.ReleaseLock(bucket, lock) }
+}
+
+func (store *AbstractSqlStore) hasTable(bucket string) bool {
+	store.dbsLock.Lock()
+	defer store.dbsLock.Unlock()
+	return store.dbs[bucket]
+}
+
+func (store *AbstractSqlStore) rememberTable(bucket string) {
+	store.dbsLock.Lock()
+	defer store.dbsLock.Unlock()
 	if store.dbs == nil {
-		return
+		store.dbs = make(map[string]bool)
 	}
+	store.dbs[bucket] = true
+}
+
+func (store *AbstractSqlStore) ForgetBucket(bucket string) {
+	store.dbsLock.Lock()
+	defer store.dbsLock.Unlock()
 	delete(store.dbs, bucket)
 }
 
@@ -135,7 +172,8 @@ type TxOrDB interface {
 
 // IsolatesTransactions: entry and KV calls take the sql.Tx their context
 // carries (getTxOrDB, kvDB), and the database keeps a transaction's writes to
-// itself until its commit. Bucket tables are created and dropped outside it.
+// itself until its commit, but for the empty table of a bucket it is the first
+// to write to.
 func (store *AbstractSqlStore) IsolatesTransactions() bool {
 	return true
 }
@@ -175,6 +213,10 @@ func (t *conflictRefusingTx) mark(err error, isConflict func(err error) bool) er
 	return fmt.Errorf("%w: %w", filer.ErrTransactionConflict, err)
 }
 
+// txTablesKey marks the context of a transaction, holding the buckets whose
+// tables it found or made, in a *sync.Map.
+type txTablesKey struct{}
+
 func (store *AbstractSqlStore) BeginTransaction(ctx context.Context) (context.Context, error) {
 	refusing := store.RefusesConflictsOnRequest() && filer.ConflictsRefused(ctx)
 	isolation := sql.LevelReadCommitted
@@ -187,6 +229,9 @@ func (store *AbstractSqlStore) BeginTransaction(ctx context.Context) (context.Co
 	})
 	if err != nil {
 		return ctx, err
+	}
+	if store.SupportBucketTable {
+		ctx = context.WithValue(ctx, txTablesKey{}, &sync.Map{})
 	}
 	if !refusing {
 		return context.WithValue(ctx, "tx", tx), nil
@@ -201,10 +246,18 @@ func (store *AbstractSqlStore) BeginTransaction(ctx context.Context) (context.Co
 }
 func (store *AbstractSqlStore) CommitTransaction(ctx context.Context) error {
 	if tx, ok := ctx.Value("tx").(*sql.Tx); ok {
+		err := tx.Commit()
 		if refusing, ok := ctx.Value(conflictRefusingTxKey{}).(*conflictRefusingTx); ok {
-			return refusing.mark(tx.Commit(), store.ConflictErrorCallback)
+			err = refusing.mark(err, store.ConflictErrorCallback)
 		}
-		return tx.Commit()
+		if tables, ok := ctx.Value(txTablesKey{}).(*sync.Map); ok && err == nil {
+			tables.Range(func(bucket, _ any) bool {
+				// If this fails, the next use of the bucket looks for it again.
+				store.findTable(context.WithoutCancel(ctx), bucket.(string), false)
+				return true
+			})
+		}
+		return err
 	}
 	return nil
 }
@@ -237,11 +290,9 @@ func (tx conflictMarkingTx) ExecContext(ctx context.Context, query string, args 
 	return result, tx.refusing.mark(err, tx.isConflict)
 }
 
-// A listing holds its connection for the whole row iteration while its callback
-// reads a hard link through KvGet, so both cannot come out of one bounded pool:
-// the listings fill it and then wait for a connection none of them will release.
-// Give the key-value reads their own slice of connection_max_open. A cap of 1 is
-// the exception -- it has to become 2, or a single listing cannot finish.
+// The key-value reads have their own slice of connection_max_open, so that they
+// go on while snapshot scans and transactions hold the store's connections. A
+// cap of 1 becomes 2.
 func splitPoolForKv(maxOpen int) (mainOpen, kvOpen int) {
 	if maxOpen <= 0 {
 		return maxOpen, 0
@@ -267,6 +318,8 @@ func (store *AbstractSqlStore) UseConnectionPools(db *sql.DB, openKv func() (*sq
 	if kvOpen == 0 {
 		return nil
 	}
+	// A scan keeps its connection for as long as its client reads.
+	store.scanSlots = make(chan struct{}, max(mainOpen/2, 1))
 
 	kvDB, err := openKv()
 	if err != nil {
@@ -280,7 +333,12 @@ func (store *AbstractSqlStore) UseConnectionPools(db *sql.DB, openKv func() (*sq
 	return nil
 }
 
-func (store *AbstractSqlStore) getTxOrDB(ctx context.Context, fullpath util.FullPath, isForChildren bool) (txOrDB TxOrDB, bucket string, shortPath util.FullPath, err error) {
+// errNoTable is for a bucket that nothing was written to yet.
+var errNoTable = errors.New("the bucket has no table")
+
+// getTxOrDB returns where fullpath is stored. Only a write makes the table of a
+// bucket; the others get errNoTable.
+func (store *AbstractSqlStore) getTxOrDB(ctx context.Context, fullpath util.FullPath, isForChildren, isWrite bool) (txOrDB TxOrDB, bucket string, shortPath util.FullPath, err error) {
 
 	shortPath = fullpath
 	bucket = DEFAULT_TABLE
@@ -320,34 +378,79 @@ func (store *AbstractSqlStore) getTxOrDB(ctx context.Context, fullpath util.Full
 		return
 	}
 
-	if isValidBucket(bucket) {
-		store.dbsLock.Lock()
-		defer store.dbsLock.Unlock()
-
-		if store.dbs == nil {
-			store.dbs = make(map[string]bool)
-		}
-
-		if _, found := store.dbs[bucket]; !found {
-			if store.SkipDDL {
-				// No table comes or goes here, so the query does not need the
-				// lock, which a transaction with the last connection may want.
-				store.dbsLock.Unlock()
-				err = store.checkTable(ctx, txOrDB, bucket)
-				store.dbsLock.Lock()
-			} else {
-				err = store.CreateTable(ctx, bucket)
-			}
-			if err == nil {
-				store.dbs[bucket] = true
-			}
-		}
-
-	} else {
+	if !isValidBucket(bucket) {
 		err = fmt.Errorf("%w %s", ErrInvalidBucketName, bucket)
+		return
 	}
-
+	if store.hasTable(bucket) {
+		return
+	}
+	if store.SkipDDL {
+		if err = store.checkTable(ctx, txOrDB, bucket); err == nil {
+			store.rememberTable(bucket)
+		}
+		return
+	}
+	if ctx.Value("tx") != nil {
+		err = store.findTableInTransaction(ctx, txOrDB, bucket, isWrite)
+		if tables, ok := ctx.Value(txTablesKey{}).(*sync.Map); ok && err == nil {
+			tables.Store(bucket, true)
+		}
+		return
+	}
+	err = store.findTable(ctx, bucket, isWrite)
 	return
+}
+
+// findTable remembers the table of a bucket, which a write makes if need be.
+func (store *AbstractSqlStore) findTable(ctx context.Context, bucket string, isWrite bool) (err error) {
+	defer store.lockTable(bucket)()
+	if store.hasTable(bucket) {
+		return nil
+	}
+	if isWrite {
+		err = store.CreateTable(ctx, bucket)
+	} else if err = store.probeTable(ctx, store.DB, bucket); isNoTable(err) {
+		err = errNoTable
+	}
+	if err == nil {
+		store.rememberTable(bucket)
+	}
+	return err
+}
+
+// findTableInTransaction waits neither for the connections of the transactions
+// nor for a holder of lockTable. The commit has the table remembered, as a
+// rollback can take it away again.
+func (store *AbstractSqlStore) findTableInTransaction(ctx context.Context, tx TxOrDB, bucket string, isWrite bool) error {
+	const savepoint = "seaweed_bucket_table"
+	// PostgreSQL ends a transaction at a query for a table that is not there.
+	if _, err := tx.ExecContext(ctx, "SAVEPOINT "+savepoint); err != nil {
+		return err
+	}
+	err := store.probeTable(ctx, tx, bucket)
+	if err != nil {
+		if _, rollbackErr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT "+savepoint); rollbackErr != nil {
+			return errors.Join(err, rollbackErr)
+		}
+	}
+	if _, releaseErr := tx.ExecContext(ctx, "RELEASE SAVEPOINT "+savepoint); releaseErr != nil {
+		return errors.Join(err, releaseErr)
+	}
+	if !isNoTable(err) {
+		return err
+	}
+	if !isWrite {
+		return errNoTable
+	}
+	if store.CreateTableInTransaction {
+		return store.createTable(ctx, tx, bucket)
+	}
+	pool := store.DB
+	if store.KvDB != nil { // the pool of the transactions is bounded
+		pool = store.KvDB
+	}
+	return store.createTableFrom(ctx, pool, bucket)
 }
 
 func (store *AbstractSqlStore) InsertEntry(ctx context.Context, entry *filer.Entry) (err error) {
@@ -363,7 +466,7 @@ func (store *AbstractSqlStore) InsertEntry(ctx context.Context, entry *filer.Ent
 			}
 		}
 
-		db, bucket, shortPath, err := store.getTxOrDB(ctx, entry.FullPath, false)
+		db, bucket, shortPath, err := store.getTxOrDB(ctx, entry.FullPath, false, true)
 		if err != nil {
 			return fmt.Errorf("findDB %s : %w", entry.FullPath, err)
 		}
@@ -392,8 +495,7 @@ func (store *AbstractSqlStore) InsertEntry(ctx context.Context, entry *filer.Ent
 			return fmt.Errorf("%s %s: %w", sqlInsert, entry.FullPath, err)
 		}
 
-		_, err = res.RowsAffected()
-		if err != nil {
+		if err = checkStored(ctx, db, store.SqlGenerator, bucket, key, res); err != nil {
 			return fmt.Errorf("%s %s but no rows affected: %w", sqlInsert, entry.FullPath, err)
 		}
 
@@ -409,11 +511,26 @@ func (store *AbstractSqlStore) InsertEntry(ctx context.Context, entry *filer.Ent
 	return doInsert()
 }
 
+// checkStored returns ErrRowOfAnotherDirectory if a write that affected no row
+// found the key taken. MySQL also counts no row when the value was the same.
+func checkStored(ctx context.Context, db TxOrDB, gen SqlGenerator, table string, key RowKey, res sql.Result) error {
+	if affected, err := res.RowsAffected(); err != nil || affected > 0 {
+		return err
+	}
+	sqlText, args := gen.GetSqlFind(table, key)
+	var found int
+	err := db.QueryRowContext(ctx, "SELECT 1 FROM ("+sqlText+") AS t", args...).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrRowOfAnotherDirectory
+	}
+	return err
+}
+
 func (store *AbstractSqlStore) UpdateEntry(ctx context.Context, entry *filer.Entry) (err error) {
 
 	var doUpdate func() error
 	doUpdate = func() error {
-		db, bucket, shortPath, err := store.getTxOrDB(ctx, entry.FullPath, false)
+		db, bucket, shortPath, err := store.getTxOrDB(ctx, entry.FullPath, false, true)
 		if err != nil {
 			return fmt.Errorf("findDB %s : %w", entry.FullPath, err)
 		}
@@ -424,13 +541,20 @@ func (store *AbstractSqlStore) UpdateEntry(ctx context.Context, entry *filer.Ent
 			return fmt.Errorf("encode %s: %w", entry.FullPath, err)
 		}
 
-		sqlText, args := store.GetSqlUpdate(bucket, EntryRowKey(dir, name), meta)
+		key := EntryRowKey(dir, name)
+		sqlText, args := store.GetSqlUpdate(bucket, key, meta)
 		res, err := db.ExecContext(ctx, sqlText, args...)
 		if err != nil {
 			return fmt.Errorf("update %s: %w", entry.FullPath, err)
 		}
 
-		_, err = res.RowsAffected()
+		err = checkStored(ctx, db, store.SqlGenerator, bucket, key, res)
+		if errors.Is(err, ErrRowOfAnotherDirectory) {
+			if filer.IsUpdateOnly(ctx) {
+				return filer_pb.ErrNotFound
+			}
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("update %s but no rows affected: %w", entry.FullPath, err)
 		}
@@ -448,13 +572,22 @@ func (store *AbstractSqlStore) UpdateEntry(ctx context.Context, entry *filer.Ent
 
 func (store *AbstractSqlStore) FindEntry(ctx context.Context, fullpath util.FullPath) (*filer.Entry, error) {
 
-	db, bucket, shortPath, err := store.getTxOrDB(ctx, fullpath, false)
+	db, bucket, shortPath, err := store.getTxOrDB(ctx, fullpath, false, false)
+	if errors.Is(err, errNoTable) {
+		return nil, filer_pb.ErrNotFound
+	}
 	if err != nil {
+		if errors.Is(err, ErrInvalidBucketName) {
+			return nil, filer_pb.ErrNotFound
+		}
 		return nil, fmt.Errorf("findDB %s : %v", fullpath, err)
 	}
 
 	dir, name := shortPath.DirAndName()
 	sqlText, args := store.GetSqlFind(bucket, EntryRowKey(dir, name))
+	if store.LocksReads && filer.LockedRead(ctx) && ctx.Value("tx") != nil {
+		sqlText += " FOR UPDATE"
+	}
 	row := db.QueryRowContext(ctx, sqlText, args...)
 
 	var data []byte
@@ -479,8 +612,14 @@ func (store *AbstractSqlStore) DeleteEntry(ctx context.Context, fullpath util.Fu
 
 	var doDelete func() error
 	doDelete = func() error {
-		db, bucket, shortPath, err := store.getTxOrDB(ctx, fullpath, false)
+		db, bucket, shortPath, err := store.getTxOrDB(ctx, fullpath, false, false)
+		if errors.Is(err, errNoTable) {
+			return nil
+		}
 		if err != nil {
+			if errors.Is(err, ErrInvalidBucketName) {
+				return nil
+			}
 			return fmt.Errorf("findDB %s : %w", fullpath, err)
 		}
 
@@ -512,25 +651,33 @@ func (store *AbstractSqlStore) DeleteFolderChildren(ctx context.Context, fullpat
 
 	var doDeleteFolderChildren func() error
 	doDeleteFolderChildren = func() error {
-		db, bucket, shortPath, err := store.getTxOrDB(ctx, fullpath, true)
-		// It never held anything of the bucket. A transaction has ended with
+		db, bucket, shortPath, err := store.getTxOrDB(ctx, fullpath, true, false)
+		// It never held anything of the bucket. A transaction can have ended with
 		// the failed check, so there the caller has to know.
-		if errors.Is(err, errForeignTable) && ctx.Value("tx") == nil {
+		if errors.Is(err, errNoTable) || errors.Is(err, errForeignTable) && ctx.Value("tx") == nil {
 			return nil
 		}
 		if err != nil {
+			if errors.Is(err, ErrInvalidBucketName) {
+				return nil
+			}
 			return fmt.Errorf("findDB %s : %w", fullpath, err)
 		}
 
 		if isValidBucket(bucket) && shortPath == "/" && store.CanDropWholeBucket() {
-			if err = store.deleteTable(ctx, bucket); err == nil {
-				store.dbsLock.Lock()
-				delete(store.dbs, bucket)
-				store.dbsLock.Unlock()
+			if ctx.Value("tx") != nil {
+				// The transaction uses the table, so a DROP would wait for it, or
+				// end it on MySQL.
+				if _, err = db.ExecContext(ctx, store.GetSqlDeleteAll(bucket)); err != nil {
+					return fmt.Errorf("deleteFolderChildren %s: %w", fullpath, err)
+				}
 				return nil
-			} else {
-				return err
 			}
+			defer store.lockTable(bucket)()
+			if err = store.deleteTable(ctx, bucket); err == nil {
+				store.ForgetBucket(bucket)
+			}
+			return err
 		}
 
 		sqlText, args := store.GetSqlDeleteFolderChildren(bucket, string(shortPath))
@@ -566,95 +713,105 @@ func LikePattern(prefix string) string {
 
 func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
 
-	db, bucket, shortPath, err := store.getTxOrDB(ctx, dirPath, true)
-	if errors.Is(err, errForeignTable) && ctx.Value("tx") == nil {
+	db, bucket, shortPath, err := store.getTxOrDB(ctx, dirPath, true, false)
+	if errors.Is(err, errNoTable) || errors.Is(err, errForeignTable) && ctx.Value("tx") == nil {
 		return lastFileName, nil // as in DeleteFolderChildren
 	}
 	if err != nil {
+		if errors.Is(err, ErrInvalidBucketName) {
+			return lastFileName, nil
+		}
 		return lastFileName, fmt.Errorf("findDB %s : %w", dirPath, err)
 	}
 	if gen, ok := store.SqlGenerator.(PathListSqlGenerator); ok {
-		return store.listDirectoryByPath(ctx, gen, db, bucket, dirPath, shortPath, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
+		return store.listDirectoryByPath(ctx, gen, db, bucket, shortPath, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
 	}
 
 	getSqlList := store.GetSqlListExclusive
 	if includeStartFile {
 		getSqlList = store.GetSqlListInclusive
 	}
-	sqlText, args := getSqlList(bucket, string(shortPath), startFileName, prefix, limit+1)
+	// The listing hands over limit+1 entries, a bounded batch at a time.
+	batch := min(limit, listMaxBatchRows) + 1
+	for {
+		sqlText, args := getSqlList(bucket, string(shortPath), startFileName, prefix, batch)
+		rows, cut, err := readListBatch(ctx, db, sqlText, args, dirPath)
+		if err != nil {
+			return lastFileName, err
+		}
+		for _, row := range rows {
+			lastFileName = row.name
+			more, eachErr := eachEntryFunc(row.entry)
+			if eachErr != nil {
+				return lastFileName, fmt.Errorf("failed to process eachEntryFunc: %w", eachErr)
+			}
+			if !more {
+				return lastFileName, nil
+			}
+		}
+		read := int64(len(rows))
+		if limit -= read; limit < 0 || !cut && read < batch {
+			return lastFileName, nil
+		}
+		getSqlList, startFileName = store.GetSqlListExclusive, lastFileName
+		// Closing the rows of a cut batch reads the rest of it, so the next one
+		// asks for about twice the rows that fit.
+		batch = min(limit, listMaxBatchRows, read*2) + 1
+	}
+}
 
+// What a listing keeps in memory at once: a batch ends at either bound.
+var (
+	listMaxBatchRows  int64 = 4096
+	listMaxBatchBytes       = 4 << 20
+)
+
+// listedRow has the name as it is stored, for the next batch to go on after:
+// entry.Name() replaces invalid UTF-8.
+type listedRow struct {
+	name  string
+	entry *filer.Entry
+}
+
+// readListBatch returns the rows of one listing query, cut after the one
+// that reaches listMaxBatchBytes. The rows are closed when it returns: the
+// callback of the listing may need their connection, or wait for a client that
+// needs it.
+func readListBatch(ctx context.Context, db TxOrDB, sqlText string, args []interface{}, dirPath util.FullPath) (batch []listedRow, cut bool, err error) {
 	rows, err := db.QueryContext(ctx, sqlText, args...)
 	if err != nil {
-		return lastFileName, fmt.Errorf("list %s : %v", dirPath, err)
+		return nil, false, fmt.Errorf("list %s : %v", dirPath, err)
 	}
 	defer rows.Close()
 
-	// A transaction has one connection, and the callback may query on it (a
-	// hard link's KvGet), so its entries are handed over after the rows close.
-	_, inTx := ctx.Value("tx").(*sql.Tx)
-	var entries []*filer.Entry
-
-	stoppedEarly := false
+	size := 0
 	decode := filer.ListedEntryDecoder(ctx)
-	for rows.Next() {
+	for !cut && rows.Next() {
 		var name string
 		var data []byte
 		if err = rows.Scan(&name, &data); err != nil {
 			glog.V(0).InfofCtx(ctx, "scan %s : %v", dirPath, err)
-			return lastFileName, fmt.Errorf("scan %s: %v", dirPath, err)
+			return nil, false, fmt.Errorf("scan %s: %v", dirPath, err)
 		}
-		lastFileName = name
-
 		entry := &filer.Entry{
 			FullPath: util.NewFullPath(string(dirPath), name),
 		}
-		if err = decode(entry, util.MaybeDecompressData(data)); err != nil {
+		data = util.MaybeDecompressData(data)
+		if err = decode(entry, data); err != nil {
 			glog.V(0).InfofCtx(ctx, "scan decode %s : %v", entry.FullPath, err)
-			return lastFileName, fmt.Errorf("scan decode %s : %v", entry.FullPath, err)
+			return nil, false, fmt.Errorf("scan decode %s : %v", entry.FullPath, err)
 		}
-
-		if inTx {
-			entries = append(entries, entry)
-			continue
-		}
-
-		resEachEntryFunc, resEachEntryFuncErr := eachEntryFunc(entry)
-		if resEachEntryFuncErr != nil {
-			err = fmt.Errorf("failed to process eachEntryFunc: %w", resEachEntryFuncErr)
-			break
-		}
-
-		if !resEachEntryFunc {
-			stoppedEarly = true
-			break
-		}
-
+		batch = append(batch, listedRow{name, entry})
+		size += len(data)
+		cut = size >= listMaxBatchBytes
 	}
 	// rows.Next also returns false when the result set fails partway, for
 	// example on a lost connection; that must not read as the end of the
-	// directory. A listing the callback stopped on purpose has no such error
-	// to report (rows.Err would return a canceled context's error instead).
-	if err == nil && !stoppedEarly {
-		if rowsErr := rows.Err(); rowsErr != nil {
-			err = fmt.Errorf("list %s: %w", dirPath, rowsErr)
-		}
+	// directory.
+	if err = rows.Err(); err != nil {
+		return nil, false, fmt.Errorf("list %s: %w", dirPath, err)
 	}
-	if err != nil {
-		return lastFileName, err
-	}
-
-	rows.Close()
-	for _, entry := range entries {
-		lastFileName = entry.Name()
-		resEachEntryFunc, resEachEntryFuncErr := eachEntryFunc(entry)
-		if resEachEntryFuncErr != nil {
-			return lastFileName, fmt.Errorf("failed to process eachEntryFunc: %w", resEachEntryFuncErr)
-		}
-		if !resEachEntryFunc {
-			break
-		}
-	}
-	return lastFileName, nil
+	return batch, cut, nil
 }
 
 func (store *AbstractSqlStore) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
@@ -671,8 +828,13 @@ func (store *AbstractSqlStore) Shutdown() {
 	}
 }
 
+// ErrRowOfAnotherDirectory refuses a write whose row key, the hash of the
+// directory and the name, belongs to an entry of another directory.
+var ErrRowOfAnotherDirectory = errors.New("the row key belongs to another directory")
+
 // ErrInvalidBucketName refuses a path below a folder of /buckets whose name
-// cannot be a bucket: there is no table for it, so nothing is stored there.
+// cannot be a bucket: there is no table for it, so nothing is stored there. Reads
+// find nothing and deletes have nothing to do, so the folder itself can be deleted.
 var ErrInvalidBucketName = errors.New("invalid bucket name")
 
 func isValidBucket(bucket string) bool {
@@ -686,35 +848,41 @@ func (store *AbstractSqlStore) CreateTable(ctx context.Context, bucket string) e
 	if !store.SupportBucketTable || store.SkipDDL {
 		return nil
 	}
-	sql := store.SqlGenerator.GetSqlCreateTable(bucket)
-	if sql == "" {
-		return nil
-	}
-	// One connection for both: for a second one the caller, who holds the lock,
-	// might wait for a transaction that waits for the lock.
-	conn, err := store.DB.Conn(ctx)
+	return store.createTableFrom(ctx, store.DB, bucket)
+}
+
+func (store *AbstractSqlStore) createTableFrom(ctx context.Context, pool *sql.DB, bucket string) error {
+	conn, err := pool.Conn(ctx) // for the check as well
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, sql); err != nil {
+	return store.createTable(ctx, conn, bucket)
+}
+
+func (store *AbstractSqlStore) createTable(ctx context.Context, db TxOrDB, bucket string) error {
+	sqlText := store.SqlGenerator.GetSqlCreateTable(bucket)
+	if sqlText == "" {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, sqlText); err != nil {
 		return err
 	}
-	return store.checkTable(ctx, conn, bucket)
+	return store.checkTable(ctx, db, bucket)
 }
 
 func (store *AbstractSqlStore) deleteTable(ctx context.Context, bucket string) error {
 	if !store.SupportBucketTable || store.SkipDDL {
 		return nil
 	}
-	conn, err := store.DB.Conn(ctx) // one connection, as in CreateTable
+	conn, err := store.DB.Conn(ctx) // for the check as well
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 	// A table already gone stays so: another filer may make one for a new
 	// bucket of this name before a DROP would run.
-	if err := store.probeTable(ctx, conn, bucket); errors.Is(err, errForeignTable) || err != nil && isMissingTableError(err) {
+	if err := store.probeTable(ctx, conn, bucket); errors.Is(err, errForeignTable) || isNoTable(err) {
 		return nil
 	} else if err != nil {
 		return err
@@ -731,10 +899,15 @@ var errForeignTable = errors.New("the database has a table of this name that is 
 // names.
 func (store *AbstractSqlStore) checkTable(ctx context.Context, db TxOrDB, bucket string) error {
 	err := store.probeTable(ctx, db, bucket)
-	if err != nil && !errors.Is(err, errForeignTable) && isMissingTableError(err) {
+	if isNoTable(err) {
 		return nil
 	}
 	return err
+}
+
+// isNoTable tells whether probeTable has found no table of the name.
+func isNoTable(err error) bool {
+	return err != nil && !errors.Is(err, errForeignTable) && isMissingTableError(err)
 }
 
 // probeTable is checkTable that also returns the error of a missing table.

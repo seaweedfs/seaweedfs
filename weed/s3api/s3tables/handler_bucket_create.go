@@ -10,6 +10,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
 )
 
 // handleCreateTableBucket creates a new table bucket
@@ -22,6 +23,11 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 
 	// Validate bucket name
 	if err := validateBucketName(req.Name); err != nil {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+		return err
+	}
+	// Not in validateBucketName, which the ARNs of existing buckets go through too.
+	if err := s3bucket.VerifyS3BucketName(req.Name); err != nil {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
 		return err
 	}
@@ -44,6 +50,11 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 		return err
 	}
 
+	if err := ValidateTagsWithLimit(req.Tags, MaxResourceTags); err != nil {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+		return err
+	}
+
 	principal := h.getAccountID(r)
 	identityActions := getIdentityActions(r)
 	identityPolicyNames := getIdentityPolicyNames(r)
@@ -51,10 +62,23 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to create table buckets")
 		return NewAuthError("CreateTableBucket", principal, "not authorized to create table buckets")
 	}
+	// Static actions and a group's policies do not lead to the IAM path below.
+	sseAlgorithm, _ := req.EncryptionConfiguration["sseAlgorithm"].(string)
+	policyContext := &PolicyContext{
+		TableBucketName: req.Name,
+		RequestTags:     req.Tags,
+		TagKeys:         mapKeys(req.Tags),
+		SSEAlgorithm:    sseAlgorithm,
+		IdentityPolicy:  h.identityPolicyFor(r),
+	}
+	if identityPolicyDenies("CreateTableBucket", h.generateTableBucketARN(principal, req.Name), policyContext) {
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to create table buckets")
+		return NewAuthError("CreateTableBucket", principal, "not authorized to create table buckets")
+	}
 	useIAM := h.shouldUseIAM(r, identityActions, identityPolicyNames)
 	useLegacy := !useIAM
 	if useIAM {
-		allowed, err := h.authorizeIAMAction(r, identityPolicyNames, "CreateTableBucket", req.Tags, nil, h.generateTableBucketARN(principal, req.Name), h.generateS3BucketARN(req.Name))
+		allowed, err := h.authorizeIAMAction(r, identityPolicyNames, "CreateTableBucket", req.Tags, policyContext, h.generateTableBucketARN(principal, req.Name), h.generateS3BucketARN(req.Name))
 		if err != nil {
 			h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to create table buckets")
 			return NewAuthError("CreateTableBucket", principal, "not authorized to create table buckets")
@@ -79,6 +103,7 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 			CallerArns:       callerArns(r),
 			IsLocalAccountID: h.localAccountIDs,
 			IdentityActions:  identityActions,
+			isOwner:          h.ownerCheck(r, ""),
 			DefaultAllow:     h.defaultAllowFor(r),
 		}) {
 			h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to create table buckets")
@@ -147,8 +172,9 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 		Name:                    req.Name,
 		CreatedAt:               now,
 		OwnerAccountID:          principal,
+		OwnerIdentity:           creatorIdentity(r),
 		Format:                  bucketFormat,
-		EncryptionConfiguration: req.EncryptionConfiguration,
+		EncryptionConfiguration: storedEncryption(req.EncryptionConfiguration),
 	}
 
 	metadataBytes, err := json.Marshal(metadata)
@@ -179,7 +205,7 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 			extended[ExtendedKeyTags] = tagsBytes
 		}
 		if err := h.createDirectoryExclusive(r.Context(), client, bucketPath, extended); err != nil {
-			if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+			if errors.Is(err, filer_pb.ErrEntryAlreadyExists) || errors.Is(err, filer_pb.ErrBucketNameTaken) {
 				taken = err // an answer, not a filer failure
 				return nil
 			}
@@ -192,7 +218,7 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 		err = taken
 	}
 
-	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) || errors.Is(err, filer_pb.ErrBucketNameTaken) {
 		h.writeError(w, http.StatusConflict, ErrCodeBucketAlreadyExists, fmt.Sprintf("table bucket %s already exists", req.Name))
 		return err
 	}

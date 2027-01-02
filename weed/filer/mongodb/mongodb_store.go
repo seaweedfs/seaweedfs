@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security/certreload"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -99,7 +100,7 @@ func (store *MongodbStore) connection(uri string, poolSize uint64, ssl bool, ssl
 }
 
 func configureTLS(caFile, certFile, keyFile string, insecure bool) (*tls.Config, error) {
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	getClientCert, err := certreload.ClientCertificateFromFiles(certFile, keyFile)
 	if err != nil {
 		return nil, fmt.Errorf("could not load client key pair: %s", err)
 	}
@@ -115,9 +116,9 @@ func configureTLS(caFile, certFile, keyFile string, insecure bool) (*tls.Config,
 	}
 
 	tlsConfig := &tls.Config{
-		Certificates:       []tls.Certificate{cert},
-		RootCAs:            caCertPool,
-		InsecureSkipVerify: insecure,
+		GetClientCertificate: getClientCert,
+		RootCAs:              caCertPool,
+		InsecureSkipVerify:   insecure,
 	}
 
 	return tlsConfig, nil

@@ -218,7 +218,9 @@ stateDiagram-v2
   Bound --> Bound: same assignment republished
   Bound --> Bound: IntentRefreshEndpoint (endpoint version + 1), only on the line it was decided against
   Bound --> Reassigned: IntentReassign (max epoch + 1), also to the same replica when its process restarted (replicated volumes)
+  Reassigned --> Reassigned: new primary not ready yet, healthy, within its boot grace (kept, not fenced)
   Reassigned --> Bound: new primary serves at the new epoch
+  Reassigned --> Reassigned: grace over, or a fault reported (replaced at the next epoch)
   Bound --> Deleting: deletion reservation (id never reused)
   Deleting --> [*]
 ```
@@ -256,6 +258,7 @@ This section is the replication engine as a core component. Kubernetes volumes u
 ```mermaid
 stateDiagram-v2
   [*] --> Unknown
+  [*] --> Degraded: named late in the installed generation, and the store has an entry
   Unknown --> Healthy: probe, then a barrier whose (last data epoch, end) the primary's epoch table finds in sync
   Healthy --> Degraded: barrier or ship failure
   Healthy --> Degraded: peer queue saturated, an enqueue to a full queue saw no job taken or frame written for 10 s
@@ -411,7 +414,7 @@ HTTP control use an inactivity window, not a total duration limit. Completed
 chunk compares (read and hashed, equal or not), payload uploads and successful ownership/adoption checks of own-plan objects
 renew it. A per-call deadline cancels an unanswered upload or verification
 read; retrying the same immutable payload does not renew progress. A silent
-cut returns `cut_stalled` and retains completed immutable work for retry,
+cut returns `cut_stalled` and its session ends, so a retry uploads again,
 unless the error chain contains a full-store cause: that answers `remote_full`
 so the operator can add capacity,
 provided no publication is uncertain. An observed manual worker settles a
@@ -435,7 +438,7 @@ stateDiagram-v2
     Verifying --> Stalled: W without a completed object step
     Uploading --> Uploading: per-call timeout / cancel call, retry without renewal
     Uploading --> Stalled: W without completed upload
-    Stalled --> Uploading: retry / keep completed payloads
+    Stalled --> Uploading: retry / new session, upload again
     Verifying --> Published: all objects proved, HEAD publication confirmed
     Verifying --> Settling: publish answer lost
     Settling --> Published: read-back proves own proposal landed

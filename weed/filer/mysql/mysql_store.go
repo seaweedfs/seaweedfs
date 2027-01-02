@@ -12,6 +12,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/abstract_sql"
+	"github.com/seaweedfs/seaweedfs/weed/security/certreload"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -49,8 +50,7 @@ func (store *MysqlStore) GetName() string {
 func (store *MysqlStore) Initialize(configuration util.Configuration, prefix string) (err error) {
 	// Fewer idle slots than concurrent operations means a fresh connection per
 	// operation, until the filer runs out of ephemeral ports. connection_max_open
-	// stays unset: a listing runs a second query from its own callback, so a
-	// bounded pool deadlocks once the concurrency reaches it.
+	// stays unset: the number of connections follows the load.
 	configuration.SetDefault(prefix+"connection_max_idle", 50)
 	configuration.SetDefault(prefix+"connection_max_lifetime_seconds", 300)
 	// Default on so minimal configs avoid the duplicate-key roundtrip the
@@ -83,17 +83,13 @@ func (store *MysqlStore) initialize(dsn string, upsertQuery string, enableUpsert
 	tlsInsecureSkipVerify bool, tlsServerName string) (err error) {
 
 	store.SupportBucketTable = false
-	if !enableUpsert {
-		upsertQuery = ""
-	} else if upsertQuery == "" {
-		upsertQuery = DefaultUpsertQuery
-	}
 	gen := &SqlGenMysql{
 		CreateTableSqlTemplate: "",
 		DropTableSqlTemplate:   "DROP TABLE IF EXISTS `%s`",
-		UpsertQueryTemplate:    upsertQuery,
+		UpsertQueryTemplate:    ResolveUpsertQuery(upsertQuery, enableUpsert),
 	}
 	store.SqlGenerator = gen
+	store.LocksReads = true
 
 	store.RetryableErrorCallback = IsRetryableError
 
@@ -107,6 +103,8 @@ func (store *MysqlStore) initialize(dsn string, upsertQuery string, enableUpsert
 	if err != nil {
 		return fmt.Errorf("can not parse DSN error:%w", err)
 	}
+	// The store tells from the count whether a write changed a row.
+	cfg.ClientFoundRows = false
 
 	if enableTls {
 		tlsConfig := &tls.Config{
@@ -135,11 +133,11 @@ func (store *MysqlStore) initialize(dsn string, upsertQuery string, enableUpsert
 		// a typo'd path used to mask broken mTLS setups as confusing handshake
 		// failures.
 		if clientCrtDir != "" || clientKeyDir != "" {
-			cert, err := tls.LoadX509KeyPair(clientCrtDir, clientKeyDir)
+			getClientCert, err := certreload.ClientCertificateFromFiles(clientCrtDir, clientKeyDir)
 			if err != nil {
 				return fmt.Errorf("load mysql client keypair (crt=%s key=%s): %w", clientCrtDir, clientKeyDir, err)
 			}
-			tlsConfig.Certificates = []tls.Certificate{cert}
+			tlsConfig.GetClientCertificate = getClientCert
 		}
 
 		// Set TLS directly on the parsed Config rather than registering a global

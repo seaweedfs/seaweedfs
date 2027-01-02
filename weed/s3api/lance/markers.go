@@ -1,6 +1,7 @@
 package lance
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
@@ -19,7 +20,7 @@ const (
 
 // datasetDir maps a table location onto the filer directory holding it.
 func datasetDir(location string) string {
-	return s3tables.TableDataDirFromMetadataLocation(location)
+	return s3tables.TableDataDir(s3tables.FormatLance, location)
 }
 
 func (s *Server) entryExists(r *http.Request, dir, name string) (bool, error) {
@@ -49,7 +50,7 @@ func (s *Server) lookupEntry(r *http.Request, dir, name string) (*filer_pb.Entry
 // writeMarker drops a zero-length marker into the dataset directory. The
 // directory has to exist already: a table declared through this namespace has
 // one, and a table registered at a location that does not yet exist has no
-// storage to mark.
+// storage to mark. A marker that is already there is left as it is.
 func (s *Server) writeMarker(r *http.Request, location, name string) error {
 	dir := datasetDir(location)
 	if dir == "" {
@@ -57,8 +58,9 @@ func (s *Server) writeMarker(r *http.Request, location, name string) error {
 	}
 	now := time.Now().Unix()
 	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return filer_pb.CreateEntry(r.Context(), client, &filer_pb.CreateEntryRequest{
+		err := filer_pb.CreateEntry(r.Context(), client, &filer_pb.CreateEntryRequest{
 			Directory: dir,
+			OExcl:     true,
 			Entry: &filer_pb.Entry{
 				Name: name,
 				Attributes: &filer_pb.FuseAttributes{
@@ -68,6 +70,10 @@ func (s *Server) writeMarker(r *http.Request, location, name string) error {
 				},
 			},
 		})
+		if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+			return nil
+		}
+		return err
 	})
 }
 

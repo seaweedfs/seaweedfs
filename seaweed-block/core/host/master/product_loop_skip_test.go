@@ -103,38 +103,23 @@ func (r *idleRig) heartbeat(t *testing.T, ctx context.Context, node string) {
 	}
 }
 
-func (r *idleRig) verifiedEvents(vol string) int {
-	n := 0
-	for _, e := range r.h.events.list(vol) {
-		if e.Type == "placement_verified" {
-			n++
-		}
-	}
-	return n
-}
-
 // An idle tick redoes the whole placement pass: every volume's placement is
-// reconciled and verified again and appends another placement_verified event,
-// though nothing it reads changed. With unchanged inputs the tick does none of
-// that work.
+// reconciled and verified again, though nothing it reads changed. With
+// unchanged inputs the tick does none of that work.
 func TestIdleProductTickSkipsUnchangedPlacementWork(t *testing.T) {
 	noShadow(t)
 	r := newIdleRig(t, 30, time.Minute)
 	if _, err := r.h.RunLifecycleProductTick(); err != nil { // the settling tick: a no-op
 		t.Fatal(err)
 	}
-	before := r.verifiedEvents("v000")
 	for i := 0; i < 3; i++ {
 		res, err := r.h.RunLifecycleProductTick()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res.PublishedAsks != 0 {
-			t.Fatalf("idle tick %d published %d asks", i, res.PublishedAsks)
+		if res.PublishedAsks != 0 || res.VerifiedPlacements != 0 {
+			t.Fatalf("idle tick %d published %d asks and verified %d placements; want none", i, res.PublishedAsks, res.VerifiedPlacements)
 		}
-	}
-	if after := r.verifiedEvents("v000"); after != before {
-		t.Fatalf("three idle ticks appended %d placement_verified events for v000; want 0", after-before)
 	}
 }
 

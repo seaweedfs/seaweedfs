@@ -16,6 +16,7 @@ import (
 	"github.com/apache/iceberg-go/table"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
@@ -155,7 +156,7 @@ func (h *Handler) expireSnapshots(
 	tableBase := path.Join(s3tables.TablesPath, bucketName, dataPath) + "/"
 	deletedCount := 0
 	for filePath := range expiredFiles {
-		resolved, err := resolveFilerPath(ctx, filerClient, bucketName, dataPath, filePath)
+		entry, resolved, err := lookupResolvedEntry(ctx, filerClient, bucketName, dataPath, filePath)
 		if err != nil {
 			if !isFilerNotFound(err) {
 				glog.Warningf("iceberg maintenance: cannot resolve expired file %s: %v", filePath, err)
@@ -167,6 +168,10 @@ func (h *Handler) expireSnapshots(
 			continue
 		}
 		if _, stillReferenced := keptFilerPaths[resolved]; stillReferenced {
+			continue
+		}
+		// The orphan cleanup takes it once the lock has ended.
+		if s3_objectlock.EntryHasActiveLock(entry, time.Now()) {
 			continue
 		}
 		if delErr := deleteFilerFile(ctx, filerClient, path.Dir(resolved), path.Base(resolved)); delErr != nil {
@@ -295,29 +300,40 @@ func collectSnapshotFiles(
 	snapshots []table.Snapshot,
 ) (map[string]struct{}, error) {
 	files := make(map[string]struct{})
+	var reader s3tables.ManifestReader
+	// Snapshots share most of their manifests, and may share a list.
+	readLists, read := make(map[string]struct{}), make(map[string]struct{})
 	for _, snap := range snapshots {
 		if snap.ManifestList == "" {
 			continue
 		}
 		files[snap.ManifestList] = struct{}{}
+		if _, ok := readLists[snap.ManifestList]; ok {
+			continue
+		}
+		readLists[snap.ManifestList] = struct{}{}
 
 		manifestListData, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, snap.ManifestList)
 		if err != nil {
 			return nil, fmt.Errorf("read manifest list %s: %w", snap.ManifestList, err)
 		}
-		manifests, err := s3tables.ReadManifestList(manifestListData)
+		manifests, err := reader.ReadManifestList(manifestListData)
 		if err != nil {
 			return nil, fmt.Errorf("parse manifest list %s: %w", snap.ManifestList, err)
 		}
 
 		for _, mf := range manifests {
 			files[mf.FilePath()] = struct{}{}
+			if _, ok := read[mf.FilePath()]; ok {
+				continue
+			}
+			read[mf.FilePath()] = struct{}{}
 
 			manifestData, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, mf.FilePath())
 			if err != nil {
 				return nil, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
 			}
-			entries, err := iceberg.ReadManifest(mf, bytes.NewReader(manifestData), false)
+			entries, err := reader.ReadManifest(mf, manifestData, false, nil, nil)
 			if err != nil {
 				return nil, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
 			}
@@ -439,6 +455,9 @@ func collectOrphanCandidates(
 			if time.Unix(entry.Attributes.Mtime, 0).After(safetyThreshold) {
 				continue
 			}
+			if s3_objectlock.EntryHasActiveLock(entry, time.Now()) {
+				continue
+			}
 			candidates = append(candidates, fe)
 		}
 	}
@@ -486,7 +505,8 @@ func (h *Handler) rewriteManifests(
 		return "", nil, fmt.Errorf("read manifest list: %w", err)
 	}
 
-	manifests, err := s3tables.ReadManifestList(manifestListData)
+	var reader s3tables.ManifestReader
+	manifests, err := reader.ReadManifestList(manifestListData)
 	if err != nil {
 		return "", nil, fmt.Errorf("parse manifest list: %w", err)
 	}
@@ -524,7 +544,7 @@ func (h *Handler) rewriteManifests(
 		if err != nil {
 			return "", nil, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
 		}
-		entries, err := s3tables.ReadManifest(mf, manifestData, true, specByID, schema)
+		entries, err := reader.ReadManifest(mf, manifestData, true, specByID, schema)
 		if err != nil {
 			return "", nil, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
 		}
@@ -616,21 +636,20 @@ func (h *Handler) rewriteManifests(
 		manifestFileName := fmt.Sprintf("merged-%d-%s-spec%d.avro", newSnapshotID, artifactSuffix, se.specID)
 		manifestPath := absoluteIcebergPath(bucketName, dataPath, "metadata", manifestFileName)
 
-		var manifestBuf bytes.Buffer
-		mergedManifest, err := iceberg.WriteManifest(
+		mergedManifest, manifestBytes, err := writeManifestWithContent(
 			manifestPath,
-			&manifestBuf,
 			version,
 			se.spec,
 			schema,
 			newSnapshotID,
 			se.entries,
+			iceberg.ManifestContentData,
 		)
 		if err != nil {
 			return "", nil, fmt.Errorf("write merged manifest for spec %d: %w", se.specID, err)
 		}
 
-		if err := saveFilerFile(ctx, filerClient, metaDir, manifestFileName, manifestBuf.Bytes()); err != nil {
+		if err := saveFilerFile(ctx, filerClient, metaDir, manifestFileName, manifestBytes); err != nil {
 			return "", nil, fmt.Errorf("save merged manifest for spec %d: %w", se.specID, err)
 		}
 		writtenArtifacts = append(writtenArtifacts, artifact{dir: metaDir, fileName: manifestFileName})
@@ -850,6 +869,14 @@ func (h *Handler) commitWithOptions(
 
 		if !builder.HasChanges() {
 			return nil // nothing to commit
+		}
+
+		// Metadata a client supplied at create can declare another location. The
+		// catalog wants it to be the directory of the metadata file.
+		if state.MetadataLocation == "" {
+			if err := builder.SetLoc(absoluteIcebergPath(bucketName, dataPath)); err != nil {
+				return fmt.Errorf("set table location (attempt %d): %w", attempt, err)
+			}
 		}
 
 		newMeta, err := builder.Build()

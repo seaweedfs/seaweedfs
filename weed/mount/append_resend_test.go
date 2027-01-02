@@ -3,6 +3,7 @@ package mount
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,13 +21,32 @@ import (
 // resendFiler is appendFiler checking a resend as a filer that reports the
 // capability does, unless old is set: then it is an older filer, which reads
 // only chunks. The first refuse calls fail before they store anything, and the
-// next dropReplies replies are lost after the append is stored.
+// next dropReplies replies are lost after the append is stored. With
+// dropCreateReplies so are those of creates, stored or refused. With moved, lookups
+// find nothing at the file's name.
 type resendFiler struct {
 	*appendFiler
-	refuse      int32
-	refused     error
-	dropReplies int
-	old         bool
+	refuse            int32
+	refused           error
+	dropReplies       int
+	dropCreateReplies atomic.Bool
+	moved             atomic.Bool
+	old               bool
+}
+
+func (s *resendFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if s.moved.Load() {
+		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
+	}
+	return s.appendFiler.LookupDirectoryEntry(ctx, req)
+}
+
+func (s *resendFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	resp, err := s.appendFiler.CreateEntry(ctx, req)
+	if s.dropCreateReplies.Load() {
+		return nil, status.Error(codes.DataLoss, "the reply is lost") // which is not retried for seconds
+	}
+	return resp, err
 }
 
 func (s *resendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
@@ -69,11 +89,12 @@ func (s *resendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToE
 	return resp, err
 }
 
+// unansweredAppends is how often a flush sends its record if no filer answers.
+const unansweredAppends = (metadataFlushRetries + 1) * appendResendAttempts
+
 func newResendFlush(t *testing.T) (*WFS, *FileHandle, *resendFiler) {
 	t.Helper()
-	pause := appendResendPause
-	appendResendPause = time.Millisecond
-	t.Cleanup(func() { appendResendPause = pause })
+	quickFlushRetries(t)
 	wfs, fh, fake := newAppendFlush(t, true)
 	fake.capabilities = append(fake.capabilities, filer_pb.CapabilityAppendResend)
 	resend := &resendFiler{appendFiler: fake}
@@ -81,6 +102,21 @@ func newResendFlush(t *testing.T) (*WFS, *FileHandle, *resendFiler) {
 	wfs.option.VolumeServerAccess = "direct"
 	wfs.filerCaps.Store(nil)
 	return wfs, fh, resend
+}
+
+// The filer has a kept append behind another client's record, whose event is not here. A
+// periodic flush that merges leaves both where they are.
+func TestPeriodicFlushOfAKeptAppendThatIsStored(t *testing.T) {
+	wfs, fh, fake := newResendFlush(t)
+	wfs.option.ConcurrentWriteMerge = true
+	fake.dropReplies = unansweredAppends
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("close = %v, want EIO", got)
+	}
+	if err := wfs.flushFileMetadata(fh); err != nil {
+		t.Fatal(err)
+	}
+	wantFileOfThreeRecords(t, fh, fake.appendFiler)
 }
 
 // renameStoredChunks rewrites the stored file under new ids, as a peer's merge
@@ -167,7 +203,7 @@ func TestAppendThatGotNoLockIsSentAgainAsNew(t *testing.T) {
 // record as one that was never stored, for a file a peer rewrites meanwhile.
 func TestAppendKeptForWantOfALockIsSentAsNew(t *testing.T) {
 	wfs, fh, fake := newResendFlush(t)
-	fake.refuse, fake.refused = appendResendAttempts, filer_pb.LockUnsettledError("no lock")
+	fake.refuse, fake.refused = unansweredAppends, filer_pb.LockUnsettledError("no lock")
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("fsync = %v, want EIO", got)
 	}
@@ -206,7 +242,7 @@ func TestAppendWithALostReplyStaysAResendWithoutALock(t *testing.T) {
 // flush neither loses it nor stores it twice.
 func TestAppendWithoutAnAnswerIsKeptForTheNextFlush(t *testing.T) {
 	wfs, fh, fake := newResendFlush(t)
-	fake.dropReplies = appendResendAttempts
+	fake.dropReplies = unansweredAppends
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("fsync = %v, want EIO", got)
 	}
@@ -218,6 +254,113 @@ func TestAppendWithoutAnAnswerIsKeptForTheNextFlush(t *testing.T) {
 	}
 	if len(fake.lastAppend.GetChunks()) != 0 {
 		t.Fatalf("the kept record went out as a new append: %v", fake.lastAppend)
+	}
+	wantFileOfThreeRecords(t, fh, fake.appendFiler)
+}
+
+// A filer that restarts can be away for longer than a record is sent again in one go. The
+// flush does not fail for that: one without an append goes on for longer, too.
+func TestAppendOutlastsAFilerThatIsAwayForAWhile(t *testing.T) {
+	wfs, fh, fake := newResendFlush(t)
+	fake.dropReplies = unansweredAppends - 1
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK", got)
+	}
+	wantAppends(t, fake, unansweredAppends)
+	wantFileOfThreeRecords(t, fh, fake.appendFiler)
+}
+
+// -retryTimeLimit says how long a program is to wait for a filer that is away. It is for all
+// attempts of a flush together, also for the flush of a release, whose commit has no budget.
+func TestAppendIsSentAgainUntilTheRetryTimeLimit(t *testing.T) {
+	limit, wait, flushTimeout := util.RetryTotalTime, util.RetryWaitTime, metadataFlushTimeout
+	t.Cleanup(func() { util.RetryTotalTime, util.RetryWaitTime, metadataFlushTimeout = limit, wait, flushTimeout })
+	metadataFlushTimeout, util.RetryWaitTime = 50*time.Millisecond, 10*time.Millisecond
+
+	for name, flush := range map[string]func(wfs *WFS, fh *FileHandle) fuse.Status{
+		"close": flushAppendHandle,
+		"release": func(wfs *WFS, fh *FileHandle) fuse.Status {
+			return wfs.doFlush(context.Background(), fh, 0, 0, false, 0)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			util.RetryTotalTime = time.Minute
+			wfs, fh, fake := newResendFlush(t)
+			fake.dropReplies = 2 * unansweredAppends
+			if got := flush(wfs, fh); got != fuse.OK {
+				t.Fatalf("flush = %v, want OK", got)
+			}
+			wantAppends(t, fake, 2*unansweredAppends+1)
+			wantFileOfThreeRecords(t, fh, fake.appendFiler)
+
+			util.RetryTotalTime = 500 * time.Millisecond
+			wfs, fh, fake = newResendFlush(t)
+			fake.dropReplies = 1 << 20
+			start := time.Now()
+			if got := flush(wfs, fh); got != fuse.EIO {
+				t.Fatalf("flush = %v, want EIO", got)
+			}
+			if took := time.Since(start); took < util.RetryTotalTime/2 || took > 3*util.RetryTotalTime {
+				t.Fatalf("the flush took %v with a limit of %v", took, util.RetryTotalTime)
+			}
+			if !fh.dirtyMetadata.Load() {
+				t.Fatal("the handle gave the record up")
+			}
+
+			// The limit ends the attempts. It does not cut one short.
+			util.RetryTotalTime, metadataFlushTimeout = time.Millisecond, flushTimeout
+			defer func() { metadataFlushTimeout = 50 * time.Millisecond }()
+			wfs, fh, fake = newResendFlush(t)
+			fake.dropReplies = 1 << 20
+			if got := flush(wfs, fh); got != fuse.EIO {
+				t.Fatalf("flush = %v, want EIO", got)
+			}
+			wantAppends(t, fake, appendResendAttempts)
+		})
+	}
+}
+
+// Other clients keep renaming the file while no append is answered. A close that follows it
+// has one -retryTimeLimit, not one for each name.
+func TestAppendThatFollowsRenamesHasOneRetryTimeLimit(t *testing.T) {
+	limit, wait, flushTimeout := util.RetryTotalTime, util.RetryWaitTime, metadataFlushTimeout
+	t.Cleanup(func() { util.RetryTotalTime, util.RetryWaitTime, metadataFlushTimeout = limit, wait, flushTimeout })
+	metadataFlushTimeout, util.RetryWaitTime, util.RetryTotalTime = 50*time.Millisecond, 10*time.Millisecond, 2*time.Second
+
+	wfs, fh, fake := newResendFlush(t)
+	fake.dropReplies = 1 << 20
+	fake.moved.Store(true)
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for n := 1; ; n++ {
+			select {
+			case <-stop:
+				return
+			case <-time.After(50 * time.Millisecond):
+				wfs.inodeToPath.MovePath(fh.FullPath(), util.FullPath(fmt.Sprintf("/dir/file%d", n)), fh.inode)
+			}
+		}
+	}()
+	start := time.Now()
+	got := flushAppendHandle(wfs, fh)
+	took := time.Since(start)
+	close(stop)
+	<-stopped
+	if got != fuse.EIO {
+		t.Fatalf("close = %v, want EIO", got)
+	}
+	if took < util.RetryTotalTime/2 || took > 2*util.RetryTotalTime {
+		t.Fatalf("the close took %v with a limit of %v", took, util.RetryTotalTime)
+	}
+	if !fh.dirtyMetadata.Load() {
+		t.Fatal("the handle gave the record up")
+	}
+	// Once the filer answers again, the record is stored under the name of then.
+	fake.dropReplies = 0
+	fake.moved.Store(false)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("the next close = %v, want OK", got)
 	}
 	wantFileOfThreeRecords(t, fh, fake.appendFiler)
 }
@@ -301,7 +444,7 @@ func TestAppendIsNotSentAgainOverAPeersRewrite(t *testing.T) {
 // resend is refused, and the record is not placed twice.
 func TestKeptAppendIsNotSentAgainOverAPeersRewrite(t *testing.T) {
 	wfs, fh, fake := newResendFlush(t)
-	fake.dropReplies = appendResendAttempts
+	fake.dropReplies = unansweredAppends
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("fsync = %v, want EIO", got)
 	}
@@ -345,7 +488,7 @@ func TestAppendIsKeptWhileItsBaseCannotBeChecked(t *testing.T) {
 func TestKeptAppendAPeerEventShowsStoredTakesTheFilersOffset(t *testing.T) {
 	wfs, fh, fake := newResendFlush(t)
 	wfs.option.ConcurrentWriteMerge = true
-	fake.dropReplies = appendResendAttempts
+	fake.dropReplies = unansweredAppends
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("fsync = %v, want EIO", got)
 	}
@@ -374,5 +517,146 @@ func TestKeptAppendAPeerEventShowsStoredTakesTheFilersOffset(t *testing.T) {
 	}
 	if !sameChunkIds(fh.GetEntry().GetEntry(), stored) || fh.dirtyMetadata.Load() {
 		t.Fatalf("handle holds %v (dirty %v), the filer %v", fh.GetEntry().GetEntry().GetChunks(), fh.dirtyMetadata.Load(), stored.Chunks)
+	}
+}
+
+// A periodic flush has sent the kept record too, and its answer was lost as well. That the
+// filer has the record is then no sign that the handle has cut it since: an event that shows
+// it leaves it in the handle's entry, and neither flush takes it out of the file.
+func TestKeptAppendThatAPeriodicFlushSentToo(t *testing.T) {
+	for i := range 8 {
+		merge, periodic, behind := i&1 != 0, i&2 != 0, i&4 != 0
+		t.Run(fmt.Sprintf("merge %v periodic %v behind a peer's %v", merge, periodic, behind), func(t *testing.T) {
+			wfs, fh, fake := newResendFlush(t)
+			wfs.option.ConcurrentWriteMerge = merge
+			if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+				t.Fatalf("the first fsync = %v, want OK", got)
+			}
+			writeRecordAt(t, fh, int64(fake.entry().Attributes.FileSize), laterRecord)
+			// Only with -concurrentWriteMerge does a handle with writes take a peer's before its next fsync.
+			want, heard := 4, merge || !behind
+			if behind { // the filer puts the record elsewhere than the handle has it
+				peerAppendsRecord(fake.appendFiler, "7,01637037d7", peerRecord)
+				want++
+			}
+			fake.dropReplies = unansweredAppends
+			if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+				t.Fatalf("fsync = %v, want EIO", got)
+			}
+			fake.dropCreateReplies.Store(true)
+			if err := wfs.flushFileMetadata(fh); err == nil {
+				t.Fatal("the periodic flush got an answer")
+			}
+			fake.dropCreateReplies.Store(false)
+
+			stored := fake.entry()
+			wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: util.FullPath("/dir/file"), Entry: fake.entry(), TsNs: 6000})
+			if held := fh.GetEntry().GetEntry(); heard && len(held.Chunks) != want {
+				t.Errorf("the handle holds %v, want the %d records", held.Chunks, want)
+			}
+			if periodic {
+				if err := wfs.flushFileMetadata(fh); heard && err != nil {
+					t.Errorf("the next periodic flush: %v", err)
+				}
+			}
+			if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+				t.Errorf("the next fsync = %v, want OK", got)
+			}
+			if got := fake.entry(); len(stored.Chunks) != want || !sameChunkIds(got, stored) {
+				t.Errorf("stored %v, want the %d records %v", got.Chunks, want, stored.Chunks)
+			}
+		})
+	}
+}
+
+// The periodic flush can find the kept record in the file before the event that shows it
+// is heard. Another client's record in front of it stays, and the kept one is not moved.
+func TestPeriodicFlushLeavesAKeptAppendWhereTheFilerPutIt(t *testing.T) {
+	sleep := metadataFlushSleep
+	metadataFlushSleep = func(context.Context, time.Duration) {}
+	t.Cleanup(func() { metadataFlushSleep = sleep })
+	for i := range 4 {
+		merge, lost := i&1 != 0, i&2 != 0
+		t.Run(fmt.Sprintf("merge %v lost %v", merge, lost), func(t *testing.T) {
+			wfs, fh, fake := newResendFlush(t)
+			wfs.option.ConcurrentWriteMerge = merge
+			if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+				t.Fatalf("the first fsync = %v, want OK", got)
+			}
+			writeRecordAt(t, fh, int64(fake.entry().Attributes.FileSize), laterRecord)
+			peerAppendsRecord(fake.appendFiler, "7,01637037d7", peerRecord)
+			fake.dropReplies = unansweredAppends
+			if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+				t.Fatalf("fsync = %v, want EIO", got)
+			}
+			stored := fake.entry()
+			check := func(after string) {
+				t.Helper()
+				got := fake.entry()
+				if len(stored.Chunks) != 5 || !sameChunkIds(got, stored) {
+					t.Fatalf("after %s the file has %v, want %v", after, got.Chunks, stored.Chunks)
+				}
+				for i, c := range got.Chunks {
+					if c.Offset != stored.Chunks[i].Offset {
+						t.Errorf("after %s %s is at %d, want %d", after, c.GetFileIdString(), c.Offset, stored.Chunks[i].Offset)
+					}
+				}
+			}
+			if lost {
+				fake.dropCreateReplies.Store(true)
+				if err := wfs.flushFileMetadata(fh); err == nil {
+					t.Fatal("the periodic flush got an answer")
+				}
+				fake.dropCreateReplies.Store(false)
+				check("a periodic flush without an answer")
+			}
+			// Without -concurrentWriteMerge it is refused, and the next fsync settles the record.
+			if err := wfs.flushFileMetadata(fh); merge && err != nil {
+				t.Errorf("the periodic flush: %v", err)
+			}
+			check("the periodic flush")
+			if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+				t.Errorf("the next fsync = %v, want OK", got)
+			}
+			check("the next fsync")
+		})
+	}
+}
+
+// A truncate after the append was kept sets the size that the file has in the end.
+func TestKeptAppendKeepsALaterTruncate(t *testing.T) {
+	for i := range 4 {
+		grow, behind := i&1 != 0, i&2 != 0
+		t.Run(fmt.Sprintf("grow %v behind a peer's %v", grow, behind), func(t *testing.T) {
+			wfs, fh, fake := newResendFlush(t)
+			wfs.option.ConcurrentWriteMerge = true
+			if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+				t.Fatalf("the first fsync = %v, want OK", got)
+			}
+			end := fake.entry().Attributes.FileSize
+			writeRecordAt(t, fh, int64(end), laterRecord)
+			if behind {
+				peerAppendsRecord(fake.appendFiler, "7,01637037d7", peerRecord)
+			}
+			fake.dropReplies = unansweredAppends
+			if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+				t.Fatalf("fsync = %v, want EIO", got)
+			}
+			size := end + 5
+			if grow {
+				size = end + 100
+			}
+			in := &fuse.SetAttrIn{}
+			in.NodeId, in.Fh, in.Size, in.Valid = fh.inode, uint64(fh.fh), size, fuse.FATTR_SIZE|fuse.FATTR_FH
+			if got := wfs.SetAttr(nil, in, &fuse.AttrOut{}); got != fuse.OK {
+				t.Fatalf("truncate = %v, want OK", got)
+			}
+			if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+				t.Errorf("the next fsync = %v, want OK", got)
+			}
+			if got := fake.entry().Attributes.FileSize; got != size {
+				t.Errorf("the file has %d bytes, want %d", got, size)
+			}
+		})
 	}
 }

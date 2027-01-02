@@ -149,6 +149,20 @@ sw-block ops generate-helm-values \
   --csi-image ghcr.io/seaweedfs/seaweed-block-csi:$TAG
 ```
 
+The largest volume that a node takes is 1 GiB. A larger PVC is Bound, but its
+volume gets no replica and its pod does not start. For another size add, for
+example, `--pool-size 100GiB` with a release that has the flag `--pool-size`.
+With an older one set `totalBytes` and `freeBytes`, in bytes, of each of
+`blockNodes` in `values.day1.yaml`. The size is not checked against the disk.
+
+blockmaster reads `blockNodes` only at its start. Before a later change, check on
+blockmaster's node that the directory of `blockmaster.stateHostPath` is there and
+holds the state of this blockmaster. Then run `helm upgrade`, with that path and
+`blockmaster.nodeSelector` as they are now, and restart blockmaster yourself; the upgrade does that only when it also changes something
+else of blockmaster. With an empty `blockmaster.stateHostPath` a restart loses
+the volumes. The [chart's README](../charts/seaweed-block/README.md)
+has the command.
+
 From v1.3.0 on you can leave out `--image` and `--csi-image`: the chart then starts the images of its own release.
 
 Use the images of the same release as the checkout: the chart passes flags

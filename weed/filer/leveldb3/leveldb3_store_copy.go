@@ -72,19 +72,19 @@ func (store *LevelDB3Store) BucketLog(bucket string) (*leveldb_handle.DB, error)
 	_, isLogged := store.bucketLogs[bucket]
 	db, found := store.dbs[bucket]
 	store.dbsLock.RUnlock()
-	if !isLogged || !isBucketFolder(bucket) {
+	if !isLogged || !store.isBucket(bucket) {
 		return nil, fmt.Errorf("bucket %s has no log here", bucket)
 	}
 	if found {
 		return db, nil
 	}
-	return store.createDB(bucket)
+	return store.openDB(bucket, true)
 }
 
 // BucketSize is about what the bucket takes on disk, 0 if its db is not open.
 // A folder that has no db of its own is no bucket.
 func (store *LevelDB3Store) BucketSize(bucket string) (size int64, isBucket bool) {
-	if !isBucketFolder(bucket) {
+	if !store.isBucket(bucket) {
 		return 0, false
 	}
 	store.dbsLock.RLock()
@@ -298,7 +298,7 @@ func (store *LevelDB3Store) keepLinkBuckets(ctx context.Context, bucket string, 
 	if err != nil {
 		return err
 	}
-	defaultDB, _, _, err := store.findDB("", false)
+	defaultDB, _, _, err := store.findDB("", false, false)
 	if err != nil {
 		return err
 	}
@@ -380,7 +380,7 @@ func (store *LevelDB3Store) keepInodePointer(ctx context.Context, bucket string,
 // findOldLinks reports whether the default db has link records: those from
 // before buckets had them, or of files outside the buckets.
 func (store *LevelDB3Store) findOldLinks() bool {
-	defaultDB, _, _, err := store.findDB("", false)
+	defaultDB, _, _, err := store.findDB("", false, false)
 	if err != nil {
 		return true
 	}
@@ -423,7 +423,7 @@ func (store *LevelDB3Store) moveOldLinks(ctx context.Context, db *leveldb_handle
 }
 
 func (store *LevelDB3Store) moveOldLink(ctx context.Context, db *leveldb_handle.DB, bucket string, id filer.HardLinkId) error {
-	defaultDB, _, _, err := store.findDB("", false)
+	defaultDB, _, _, err := store.findDB("", false, false)
 	if err != nil {
 		return err
 	}

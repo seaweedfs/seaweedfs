@@ -466,26 +466,33 @@ async function deleteBucket() {
     if (!bucketToDelete) {
         return;
     }
+    // Another bucket can be picked before the answer comes.
+    const bucketName = bucketToDelete;
 
     try {
-        const response = await fetch(basePath(`/api/s3/buckets/${bucketToDelete}`), {
+        const response = await fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucketToDelete)}`), {
             method: 'DELETE'
         });
 
         const result = await response.json();
 
         if (response.ok) {
-            // Success
-            showAlert(`Bucket "${bucketToDelete}" deleted successfully!`, 'success');
-
             // Close modal
             const modal = bootstrap.Modal.getInstance(document.getElementById('deleteBucketModal'));
             modal.hide();
 
-            // Refresh the page after a short delay
-            setTimeout(() => {
-                location.reload();
-            }, 1500);
+            if (result.users_with_permissions?.length) {
+                offerToRemoveBucketPermissions([result]);
+            } else if (result.warning) {
+                showAlertThenReload(`Bucket "${bucketName}" is deleted. ${result.warning}`, 'warning');
+            } else {
+                showAlert(`Bucket "${bucketName}" deleted successfully!`, 'success');
+
+                // Refresh the page after a short delay
+                setTimeout(() => {
+                    location.reload();
+                }, 1500);
+            }
         } else {
             // Error
             showAlert(result.error || 'Failed to delete bucket', 'danger');
@@ -495,7 +502,77 @@ async function deleteBucket() {
         showAlert('Network error occurred while deleting bucket', 'danger');
     }
 
-    bucketToDelete = '';
+    if (bucketToDelete === bucketName) {
+        bucketToDelete = '';
+    }
+}
+
+function showAlertThenReload(message, options) {
+    showAlert(message, options);
+    document.getElementById('globalAlertModal').addEventListener('hidden.bs.modal', () => location.reload(), { once: true });
+}
+
+// Shows what the file browser was told about deleted folders that are buckets, then
+// reloads the page. Returns false if there is nothing to show.
+function showDeletedBucketFolders(buckets, message) {
+    if (!buckets?.length) {
+        return false;
+    }
+    const named = buckets.filter(bucket => bucket.users_with_permissions?.length);
+    if (named.length) {
+        offerToRemoveBucketPermissions(named, message);
+    } else {
+        const names = buckets.map(({ bucket }) => `"${bucket}"`).join(', ');
+        showAlertThenReload(`${message}. Deleted buckets: ${names}. ${buckets[0].warning}`, 'warning');
+    }
+    return true;
+}
+
+// The permissions of users that name a deleted bucket stay unless they are removed here
+function offerToRemoveBucketPermissions(buckets, note) {
+    const list = users => '<ul class="text-break">' + users.map(user =>
+        `<li><strong>${escapeHtml(user.username)}</strong>: ${escapeHtml(user.actions.join(', '))}` +
+        (user.is_static ? ' (set in the configuration file of the S3 server, change it there)' : '') + '</li>').join('') + '</ul>';
+    const message = (note ? `<p>${escapeHtml(note)}.</p>` : '') + buckets.map(({ bucket, users_with_permissions: users }) =>
+        `<p>Bucket "${escapeHtml(bucket)}" is deleted. These users still have permissions that name it, and have them for a new bucket with this name too:</p>` + list(users)).join('');
+
+    const removable = buckets.filter(bucket => bucket.users_with_permissions.some(user => !user.is_static));
+    if (!removable.length) {
+        showAlertThenReload(message, { type: 'warning', isHtml: true });
+        return;
+    }
+    let confirmed = false;
+    showConfirm(message + '<p class="mb-0">Remove these permissions? Policies are not changed.</p>', async () => {
+        confirmed = true;
+        const errors = [];
+        const left = [];
+        for (const { bucket } of removable) {
+            try {
+                const response = await fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucket)}/permissions`), { method: 'DELETE' });
+                const result = await response.json();
+                if (!response.ok) {
+                    errors.push(`Bucket "${bucket}": ${result.error || 'Failed to remove the permissions'}`);
+                } else {
+                    left.push(...(result.users_with_permissions || []));
+                }
+            } catch (error) {
+                console.error('Error removing permissions:', error);
+                errors.push(`Bucket "${bucket}": Network error occurred while removing the permissions`);
+            }
+        }
+        if (errors.length || left.length) {
+            const text = errors.map(error => `<p>${escapeHtml(error)}</p>`).join('') + (left.length ? '<p>These permissions are still there:</p>' + list(left) : '');
+            showAlertThenReload(text, { type: errors.length ? 'error' : 'warning', isHtml: true });
+        } else {
+            location.reload();
+        }
+    }, { isHtml: true, title: 'Permissions for a deleted bucket' });
+    // Closed in any other way. The dialog can be hidden before the confirmation runs.
+    document.getElementById('globalConfirmModal').addEventListener('hidden.bs.modal', () => setTimeout(() => {
+        if (!confirmed) {
+            location.reload();
+        }
+    }, 0), { once: true });
 }
 
 // Refresh buckets list
@@ -713,27 +790,28 @@ function exportFilers() {
         return;
     }
 
-    const headers = ['Address', 'Version', 'Data Center', 'Rack', 'Created At'];
+    const headers = ['Address', 'Filer Group', 'Version', 'Data Center', 'Rack', 'Created At'];
     const rows = [];
 
     // Get table rows
     const tableRows = table.querySelectorAll('tbody tr');
     tableRows.forEach(row => {
         const cells = row.querySelectorAll('td');
-        if (cells.length >= 5) {
+        if (cells.length >= 6) {
             rows.push([
                 cells[0].textContent.trim(),
                 cells[1].textContent.trim(),
                 cells[2].textContent.trim(),
                 cells[3].textContent.trim(),
-                cells[4].textContent.trim()
+                cells[4].textContent.trim(),
+                cells[5].textContent.trim()
             ]);
         }
     });
 
     // Generate CSV
     const csvContent = [headers, ...rows]
-        .map(row => row.map(cell => `"${cell}"`).join(','))
+        .map(row => row.map(cell => `"${cell.replaceAll('"', '""')}"`).join(','))
         .join('\n');
 
     // Download
@@ -790,7 +868,7 @@ function confirmDeleteCollection(button) {
 // Delete collection
 async function deleteCollection(collectionName) {
     try {
-        const response = await fetch(basePath(`/api/collections/${collectionName}`), {
+        const response = await fetch(basePath(`/api/collections/${encodeURIComponent(collectionName)}`), {
             method: 'DELETE',
             headers: {
                 'Content-Type': 'application/json',
@@ -899,16 +977,16 @@ function confirmDeleteSelected() {
     }
 
     const fileNames = selectedPaths.map(path => path.split('/').pop()).join(', ');
-    const message = selectedPaths.length === 1
-        ? `Are you sure you want to delete "${fileNames}"?`
-        : `Are you sure you want to delete ${selectedPaths.length} selected items?\n\n${fileNames.substring(0, 200)}${fileNames.length > 200 ? '...' : ''}`;
 
-    if (typeof window.showConfirm === 'function') {
-        window.showConfirm(message, function () {
-            deleteSelectedFiles(selectedPaths);
-        }, { title: 'Confirm Delete' });
+    // Not showConfirm: its dialog may still be closing when the answer needs it for
+    // the permissions of deleted buckets.
+    if (typeof window.showDeleteConfirm === 'function') {
+        window.showDeleteConfirm(
+            fileNames.substring(0, 200) + (fileNames.length > 200 ? '...' : ''),
+            () => deleteSelectedFiles(selectedPaths),
+            selectedPaths.length === 1 ? undefined : `Are you sure you want to delete ${selectedPaths.length} selected items?`);
     } else {
-        console.error('showConfirm() is not available');
+        console.error('showDeleteConfirm() is not available');
     }
 }
 
@@ -937,14 +1015,17 @@ async function deleteSelectedFiles(filePaths) {
         if (response.ok) {
             const result = await response.json();
 
+            if (result.errors?.length) {
+                console.warn('Deletion errors:', result.errors);
+            }
+            if (showDeletedBucketFolders(result.buckets, result.message)) {
+                return;
+            }
             if (result.deleted > 0) {
                 if (result.failed === 0) {
                     showAlert(`Successfully deleted ${result.deleted} item(s)`, 'success');
                 } else {
                     showAlert(`Deleted ${result.deleted} item(s), failed to delete ${result.failed} item(s)`, 'warning');
-                    if (result.errors && result.errors.length > 0) {
-                        console.warn('Deletion errors:', result.errors);
-                    }
                 }
 
                 // Reload the page to update the file list
@@ -1320,26 +1401,6 @@ async function viewFile(filePath) {
     }
 }
 
-// Show file properties
-async function showProperties(filePath) {
-    try {
-        const response = await fetch(basePath(`/api/files/properties?path=${encodeURIComponent(filePath)}`));
-
-        if (!response.ok) {
-            const error = await response.json();
-            showAlert(`Failed to get file properties: ${error.error || 'Unknown error'}`, 'error');
-            return;
-        }
-
-        const properties = await response.json();
-        showPropertiesModal(properties);
-
-    } catch (error) {
-        console.error('Properties error:', error);
-        showAlert('Failed to get file properties', 'error');
-    }
-}
-
 // Confirm delete file/folder
 function confirmDelete(filePath) {
     if (typeof window.showDeleteConfirm === 'function') {
@@ -1363,9 +1424,12 @@ async function deleteFile(filePath) {
         });
 
         if (response.ok) {
-            showAlert(`Successfully deleted "${filePath}"`, 'success');
-            // Reload the page to update the file list
-            window.location.reload();
+            const result = await response.json();
+            if (!showDeletedBucketFolders(result.buckets, `Successfully deleted "${filePath}"`)) {
+                showAlert(`Successfully deleted "${filePath}"`, 'success');
+                // Reload the page to update the file list
+                window.location.reload();
+            }
         } else {
             const error = await response.json();
             showAlert(`Failed to delete file: ${error.error || 'Unknown error'}`, 'error');
@@ -1682,7 +1746,7 @@ async function handleUpdateQuota(event) {
 
     const form = event.target;
     const formData = new FormData(form);
-    const bucketName = document.getElementById('quotaBucketName').value;
+    const bucketName = form.dataset.bucketName;
 
     const quotaData = {
         quota_enabled: formData.get('quota_enabled') === 'on',
@@ -1691,7 +1755,7 @@ async function handleUpdateQuota(event) {
     };
 
     try {
-        const response = await fetch(basePath(`/api/s3/buckets/${bucketName}/quota`), {
+        const response = await fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucketName)}/quota`), {
             method: 'PUT',
             headers: {
                 'Content-Type': 'application/json',
@@ -1878,172 +1942,6 @@ function getLanguageFromMime(mime, filename) {
     }
 }
 
-// Show properties modal
-function showPropertiesModal(properties) {
-    // Create modal HTML
-    const modalHtml = `
-        <div class="modal fade" id="propertiesModal" tabindex="-1" aria-labelledby="propertiesModalLabel" aria-hidden="true">
-            <div class="modal-dialog modal-lg">
-                <div class="modal-content">
-                    <div class="modal-header">
-                        <h5 class="modal-title" id="propertiesModalLabel">
-                            <i class="bi bi-info me-2"></i>Properties: ${properties.name}
-                        </h5>
-                        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-                    </div>
-                    <div class="modal-body">
-                        ${createPropertiesContent(properties)}
-                    </div>
-                    <div class="modal-footer">
-                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
-                    </div>
-                </div>
-            </div>
-        </div>
-    `;
-
-    // Remove existing modal if any
-    const existingModal = document.getElementById('propertiesModal');
-    if (existingModal) {
-        existingModal.remove();
-    }
-
-    // Add modal to DOM
-    document.body.insertAdjacentHTML('beforeend', modalHtml);
-
-    // Show modal
-    const modal = new bootstrap.Modal(document.getElementById('propertiesModal'));
-    modal.show();
-
-    // Clean up when modal is hidden
-    document.getElementById('propertiesModal').addEventListener('hidden.bs.modal', function () {
-        this.remove();
-    });
-}
-
-// Create properties content
-function createPropertiesContent(properties) {
-    let html = `
-        <div class="row">
-            <div class="col-md-6">
-                <h6 class="text-primary"><i class="bi bi-file-earmark me-1"></i>Basic Information</h6>
-                <table class="table table-sm">
-                    <tr><td><strong>Name:</strong></td><td>${properties.name}</td></tr>
-                    <tr><td><strong>Full Path:</strong></td><td><code>${properties.full_path}</code></td></tr>
-                    <tr><td><strong>Type:</strong></td><td>${properties.is_directory ? 'Directory' : 'File'}</td></tr>
-    `;
-
-    if (!properties.is_directory) {
-        html += `
-                    <tr><td><strong>Size:</strong></td><td>${properties.size_formatted || formatBytes(properties.size || 0)}</td></tr>
-                    <tr><td><strong>MIME Type:</strong></td><td>${properties.mime_type || 'Unknown'}</td></tr>
-        `;
-    }
-
-    html += `
-                </table>
-            </div>
-            <div class="col-md-6">
-                <h6 class="text-primary"><i class="bi bi-clock me-1"></i>Timestamps</h6>
-                <table class="table table-sm">
-    `;
-
-    if (properties.modified_time) {
-        html += `<tr><td><strong>Modified:</strong></td><td>${properties.modified_time}</td></tr>`;
-    }
-    if (properties.created_time) {
-        html += `<tr><td><strong>Created:</strong></td><td>${properties.created_time}</td></tr>`;
-    }
-
-    html += `
-                </table>
-                
-                <h6 class="text-primary"><i class="bi bi-shield me-1"></i>Permissions</h6>
-                <table class="table table-sm">
-                    <tr><td><strong>Mode:</strong></td><td><code>${properties.file_mode_formatted || properties.file_mode}</code></td></tr>
-                    <tr><td><strong>UID:</strong></td><td>${properties.uid || 'N/A'}</td></tr>
-                    <tr><td><strong>GID:</strong></td><td>${properties.gid || 'N/A'}</td></tr>
-                </table>
-            </div>
-        </div>
-    `;
-
-    // Add TTL information if available
-    if (properties.ttl_seconds && properties.ttl_seconds > 0) {
-        html += `
-            <div class="row mt-3">
-                <div class="col-12">
-                    <h6 class="text-primary"><i class="bi bi-hourglass-split me-1"></i>TTL (Time To Live)</h6>
-                    <table class="table table-sm">
-                        <tr><td><strong>TTL:</strong></td><td>${properties.ttl_formatted || properties.ttl_seconds + ' seconds'}</td></tr>
-                    </table>
-                </div>
-            </div>
-        `;
-    }
-
-    // Add chunk information if available
-    if (properties.chunks && properties.chunks.length > 0) {
-        html += `
-            <div class="row mt-3">
-                <div class="col-12">
-                    <h6 class="text-primary"><i class="bi bi-puzzle me-1"></i>Chunks (${properties.chunk_count})</h6>
-                    <div class="table-responsive" style="max-height: 200px; overflow-y: auto;">
-                        <table class="table table-sm">
-                            <thead>
-                                <tr>
-                                    <th>File ID</th>
-                                    <th>Offset</th>
-                                    <th>Size</th>
-                                    <th>ETag</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-        `;
-
-        properties.chunks.forEach(chunk => {
-            html += `
-                                <tr>
-                                    <td><code class="small">${chunk.file_id}</code></td>
-                                    <td>${formatBytes(chunk.offset)}</td>
-                                    <td>${formatBytes(chunk.size)}</td>
-                                    <td><code class="small">${chunk.e_tag || 'N/A'}</code></td>
-                                </tr>
-            `;
-        });
-
-        html += `
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            </div>
-        `;
-    }
-
-    // Add extended attributes if available
-    if (properties.extended && Object.keys(properties.extended).length > 0) {
-        html += `
-            <div class="row mt-3">
-                <div class="col-12">
-                    <h6 class="text-primary"><i class="bi bi-tags me-1"></i>Extended Attributes</h6>
-                    <table class="table table-sm">
-        `;
-
-        Object.entries(properties.extended).forEach(([key, value]) => {
-            html += `<tr><td><strong>${key}:</strong></td><td>${value}</td></tr>`;
-        });
-
-        html += `
-                    </table>
-                </div>
-            </div>
-        `;
-    }
-
-    return html;
-}
-
 // Utility function to escape HTML
 function escapeHtml(text) {
     var map = {
@@ -2067,6 +1965,25 @@ function escapeHtmlForAttribute(text) {
     const div = document.createElement('div');
     div.textContent = text;
     return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+// Returns text as one word of a shell command. zsh expands "=" at its start and
+// after ":". A backslash stays outside the
+// quotes for fish; control characters are spelled out, since a terminal acts on
+// them before the shell sees a quote.
+function shellQuote(text) {
+    text = String(text ?? '');
+    if (/^[\w@%+,./-]+=*$/.test(text)) return text;
+    return "'" + text
+        .replace(/['\\]/g, c => `'\\${c}'`)
+        .replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]+/g, controls => `'"$(printf '` +
+            Array.from(new TextEncoder().encode(controls), byte => '\\' + byte.toString(8).padStart(3, '0')).join('') + `')"'`) + "'";
+}
+
+// The commands that set a key pair in a shell, as HTML text.
+function exportCommandsHtml(accessKey, secretKey) {
+    return escapeHtml(`export AWS_ACCESS_KEY_ID=${shellQuote(accessKey)}
+export AWS_SECRET_ACCESS_KEY=${shellQuote(secretKey)}`);
 }
 
 function showModal(title, content) {
@@ -2171,8 +2088,7 @@ function showSecretKey(accessKey, secretKey) {
         <div class="mb-3">
             <label class="form-label"><strong>Export Commands (for easy copy & paste):</strong></label>
             <div class="input-group">
-                <textarea id="${modalId}_exportCommands" class="form-control font-monospace" rows="2" readonly>export AWS_ACCESS_KEY_ID=${escapedAccessKey}
-export AWS_SECRET_ACCESS_KEY=${escapedSecretKey}</textarea>
+                <textarea id="${modalId}_exportCommands" class="form-control font-monospace" rows="2" readonly>${exportCommandsHtml(accessKey, secretKey)}</textarea>
                 <button class="btn btn-outline-secondary" onclick="copyFromInput('${modalId}_exportCommands')">
                     <i class="bi bi-copy"></i>
                 </button>
@@ -2214,8 +2130,7 @@ function showNewAccessKeyModal(accessKeyData) {
         <div class="mb-3">
             <label class="form-label"><strong>Export Commands (for easy copy & paste):</strong></label>
             <div class="input-group">
-                <textarea id="${modalId}_exportCommands" class="form-control font-monospace" rows="2" readonly>export AWS_ACCESS_KEY_ID=${escapedAccessKey}
-export AWS_SECRET_ACCESS_KEY=${escapedSecretKey}</textarea>
+                <textarea id="${modalId}_exportCommands" class="form-control font-monospace" rows="2" readonly>${exportCommandsHtml(accessKeyData.access_key, accessKeyData.secret_key)}</textarea>
                 <button class="btn btn-outline-secondary" onclick="copyFromInput('${modalId}_exportCommands')">
                     <i class="bi bi-copy"></i>
                 </button>

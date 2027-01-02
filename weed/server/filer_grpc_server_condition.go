@@ -1,7 +1,10 @@
 package weed_server
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -9,12 +12,20 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
 )
 
 // conditionIsSet reports whether a condition asks for any check at all.
 func conditionIsSet(cond *filer_pb.WriteCondition) bool {
 	return cond != nil && len(cond.Clauses) > 0
+}
+
+// onlyIfNotExists reports whether cond asks for an empty path, and nothing else.
+func onlyIfNotExists(cond *filer_pb.WriteCondition) bool {
+	return conditionIsSet(cond) && !slices.ContainsFunc(cond.Clauses, func(c *filer_pb.WriteCondition_Clause) bool {
+		return c.Kind != filer_pb.WriteCondition_IF_NOT_EXISTS
+	})
 }
 
 // writeConditionSatisfied reports whether the precondition holds against the
@@ -27,6 +38,35 @@ func writeConditionSatisfied(cond *filer_pb.WriteCondition, current *filer.Entry
 		}
 	}
 	return true
+}
+
+// withConditionKept is for a create whose condition held on the entry at its path. It
+// fails with ErrPreconditionFailed if another filer takes that entry away before the
+// write, unless the condition also holds without an entry.
+func withConditionKept(ctx context.Context, cond *filer_pb.WriteCondition) context.Context {
+	if !conditionIsSet(cond) || writeConditionSatisfied(cond, nil) {
+		return ctx
+	}
+	return filer.WithReplacedRequired(ctx)
+}
+
+// findEntryUnderCondition returns the entry at path, nil if there is none, or
+// ErrPreconditionFailed if it does not meet condition. Without a condition it
+// does not look. The caller holds the path.
+func (fs *FilerServer) findEntryUnderCondition(ctx context.Context, path util.FullPath, condition *filer_pb.WriteCondition) (*filer.Entry, error) {
+	if !conditionIsSet(condition) {
+		return nil, nil
+	}
+	current, err := fs.filer.FindEntry(ctx, path)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		current = nil
+	} else if err != nil {
+		return nil, fmt.Errorf("find entry %s: %w", path, err)
+	}
+	if !writeConditionSatisfied(condition, current) {
+		return nil, filer_pb.ErrPreconditionFailed
+	}
+	return current, nil
 }
 
 // clauseSatisfied evaluates one primitive against the current entry. For the

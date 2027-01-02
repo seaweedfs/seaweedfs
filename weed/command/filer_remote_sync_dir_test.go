@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -844,6 +845,28 @@ func TestRemoteUploadReaderSharesOneChunkCache(t *testing.T) {
 // of a write in progress: a mount flushes metadata while chunk uploads are
 // still running, so the snapshot can have holes, and the stream reader stops
 // at the first one on every retry.
+func resized(entry *filer_pb.Entry, size uint64) *filer_pb.Entry {
+	entry.Attributes.FileSize = size
+	return entry
+}
+
+// A file that is too large for the remote is left out, and not tried again.
+func TestFileTooLargeForTheRemoteIsLeftOut(t *testing.T) {
+	dest := &remote_pb.RemoteStorageLocation{Name: "b2", Bucket: "tier", Path: "/sparse"}
+	refused := fmt.Errorf("upload to b2/tier/sparse: RequestError: %w", remote_storage.ErrFileTooLarge)
+	for _, tc := range []struct {
+		size   uint64
+		writes int
+	}{{1 << 50, 1}, {math.MaxUint64, 0}} {
+		entry := resized(entryWith("sparse", nil, chunk("3,01", "e1")), tc.size)
+		remote := &failingRemote{err: refused}
+		_, err := retriedWriteFile(remote, &stubFilerClient{entry: entry}, "/buckets/b", entry, dest)
+		if !errors.Is(err, errNotUploadable) || remote.writes != tc.writes {
+			t.Errorf("size %d: %v after %d writes, want it left out after %d", tc.size, err, remote.writes, tc.writes)
+		}
+	}
+}
+
 func TestIsSuperseded(t *testing.T) {
 	const dir = "/buckets/ingest"
 	event := entryWith("tmpjt9req69__Alan_Doe_Resume-1.pdf", nil, chunk("3,01", "e1"), chunk("3,02", "e2"))
@@ -861,6 +884,7 @@ func TestIsSuperseded(t *testing.T) {
 		{name: "truncated since", filer: &stubFilerClient{entry: entryWith(event.Name, nil, chunk("3,01", "e1"))}, want: true},
 		{name: "still as described", filer: &stubFilerClient{entry: entryWith(event.Name, nil, chunk("3,01", "e1"), chunk("3,02", "e2"))}, want: false},
 		{name: "still as described, since replicated", filer: &stubFilerClient{entry: entryWith(event.Name, stamped, chunk("3,01", "e1"), chunk("3,02", "e2"))}, want: false},
+		{name: "grown since", filer: &stubFilerClient{entry: resized(entryWith(event.Name, nil, chunk("3,01", "e1"), chunk("3,02", "e2")), 1<<40)}, want: true},
 		{name: "appended since", filer: &stubFilerClient{entry: entryWith(event.Name, nil, chunk("3,01", "e1"), chunk("3,02", "e2"), chunk("3,03", "e3"))}, want: true},
 	}
 	for _, tt := range tests {
@@ -1196,6 +1220,11 @@ type recordingRemote struct {
 	// means the update left the object untouched
 	metadataUpdateResult *filer_pb.RemoteEntry
 	bucketCreates        []string
+}
+
+// ListDirectory finds nothing: the gateway asks it of a new bucket.
+func (r *recordingRemote) ListDirectory(context.Context, *remote_pb.RemoteStorageLocation, remote_storage.VisitFunc) error {
+	return nil
 }
 
 func (r *recordingRemote) WriteFile(loc *remote_pb.RemoteStorageLocation, entry *filer_pb.Entry, reader io.Reader) (*filer_pb.RemoteEntry, error) {
@@ -3902,12 +3931,14 @@ func TestMultipartUploadEventsStayLocal(t *testing.T) {
 		remote_storage.ResetRemoteStorageClients()
 	})
 	gatewayRemote := remote_storage.RemoteStorageClientMakers["uploadfoldertest"].(uploadFolderRemoteMaker).client
-	filerAddress := "localhost:1"
+	address, dialOption := startFiler(t, &entryFilerServer{})
+	filerAddress := string(address)
 	gateway := &RemoteGatewayOptions{
-		filerAddress: &filerAddress,
-		bucketsDir:   "/buckets",
-		mappings:     &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{"/buckets/gold": mount}},
-		remoteConfs:  map[string]*remote_pb.RemoteConf{"uploadfolder": {Name: "uploadfolder", Type: "uploadfoldertest"}},
+		filerAddress:   &filerAddress,
+		grpcDialOption: dialOption,
+		bucketsDir:     "/buckets",
+		mappings:       &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{"/buckets/gold": mount}},
+		remoteConfs:    map[string]*remote_pb.RemoteConf{"uploadfolder": {Name: "uploadfolder", Type: "uploadfoldertest"}},
 	}
 	gatewayProcess, err := gateway.makeBucketedEventProcessor(&source.FilerSource{})
 	if err != nil {

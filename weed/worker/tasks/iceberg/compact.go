@@ -176,7 +176,8 @@ func (h *Handler) compactPass(
 	if err != nil {
 		return "", nil, fmt.Errorf("read manifest list: %w", err)
 	}
-	manifests, err := s3tables.ReadManifestList(manifestListData)
+	var reader s3tables.ManifestReader
+	manifests, err := reader.ReadManifestList(manifestListData)
 	if err != nil {
 		return "", nil, fmt.Errorf("parse manifest list: %w", err)
 	}
@@ -212,13 +213,29 @@ func (h *Handler) compactPass(
 		if err != nil {
 			return "", nil, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
 		}
-		entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
+		entries, err := reader.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
 		if err != nil {
 			return "", nil, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
 		}
 		allEntries = append(allEntries, entries...)
 	}
 	rewritePlan.layGrid(allEntries)
+
+	// Detection does not read the delete manifests, so it learns from the
+	// planning index that this snapshot has nothing to compact.
+	skipOutsideDeletes := func(cause error) (string, map[string]int64, error) {
+		if err := persistPlanningIndex(ctx, filerClient, bucketName, tablePath, state.VersionToken, &planningIndex{
+			Version:           planningIndexVersion,
+			SnapshotID:        currentSnap.SnapshotID,
+			ManifestList:      currentSnap.ManifestList,
+			UpdatedAtMs:       time.Now().UnixMilli(),
+			DataManifestCount: countDataManifests(writableManifests(manifests, meta)),
+			Compaction:        &planningIndexCompaction{ConfigHash: compactionPlanningConfigHash(config)},
+		}); err != nil {
+			glog.V(2).Infof("iceberg compact: unable to persist planning index for %s/%s: %v", bucketName, tablePath, err)
+		}
+		return fmt.Sprintf("compaction skipped: %v", cause), nil, nil
+	}
 
 	// Collect delete entries if we need to apply deletes
 	var positionDeletes map[string][]int64
@@ -231,7 +248,7 @@ func (h *Handler) compactPass(
 			if err != nil {
 				return "", nil, fmt.Errorf("read delete manifest %s: %w", mf.FilePath(), err)
 			}
-			entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
+			entries, err := reader.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
 			if err != nil {
 				return "", nil, fmt.Errorf("parse delete manifest %s: %w", mf.FilePath(), err)
 			}
@@ -268,6 +285,9 @@ func (h *Handler) compactPass(
 
 		if len(posDeleteEntries) > 0 {
 			positionDeletes, err = collectPositionDeletes(ctx, filerClient, bucketName, dataPath, posDeleteEntries)
+			if errors.Is(err, errOutsideTable) {
+				return skipOutsideDeletes(err)
+			}
 			if err != nil {
 				return "", nil, fmt.Errorf("collect position deletes: %w", err)
 			}
@@ -275,6 +295,9 @@ func (h *Handler) compactPass(
 
 		if len(eqDeleteEntries) > 0 {
 			eqDeleteGroups, err = collectEqualityDeletes(ctx, filerClient, bucketName, dataPath, eqDeleteEntries, manifestsSchema, specsByID)
+			if errors.Is(err, errOutsideTable) {
+				return skipOutsideDeletes(err)
+			}
 			if err != nil {
 				return "", nil, fmt.Errorf("collect equality deletes: %w", err)
 			}
@@ -766,22 +789,21 @@ func (h *Handler) compactPass(
 				return fmt.Errorf("partition spec %d not found in table metadata", se.specID)
 			}
 
-			var manifestBuf bytes.Buffer
 			manifestFileName := fmt.Sprintf("compact-%d-%s-spec%d.avro", newSnapID, artifactSuffix, se.specID)
-			newManifest, err := iceberg.WriteManifest(
+			newManifest, manifestBytes, err := writeManifestWithContent(
 				absoluteIcebergPath(bucketName, dataPath, "metadata", manifestFileName),
-				&manifestBuf,
 				version,
 				ps,
 				base.manifestsSchema,
 				newSnapID,
 				se.entries,
+				iceberg.ManifestContentData,
 			)
 			if err != nil {
 				return fmt.Errorf("write compact manifest for spec %d: %w", se.specID, err)
 			}
 
-			if err := saveFilerFile(ctx, filerClient, metaDir, manifestFileName, manifestBuf.Bytes()); err != nil {
+			if err := saveFilerFile(ctx, filerClient, metaDir, manifestFileName, manifestBytes); err != nil {
 				return fmt.Errorf("save compact manifest for spec %d: %w", se.specID, err)
 			}
 			writtenArtifacts = append(writtenArtifacts, artifact{dir: metaDir, fileName: manifestFileName})

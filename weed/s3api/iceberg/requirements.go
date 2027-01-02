@@ -24,6 +24,9 @@ func normalizeRequirements(raw json.RawMessage) (json.RawMessage, error) {
 	if err := json.Unmarshal(raw, &reqs); err != nil {
 		return raw, err
 	}
+	if len(reqs) > maxCommitUpdates {
+		return raw, errTooManyUpdates
+	}
 	changed := false
 	for i, req := range reqs {
 		var obj map[string]json.RawMessage

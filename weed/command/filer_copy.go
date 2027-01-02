@@ -3,6 +3,7 @@ package command
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -209,11 +211,17 @@ func readFilerConfiguration(grpcDialOption grpc.DialOption, filerGrpcAddress pb.
 	return
 }
 
-func genFileCopyTask(fileOrDir string, destPath string, fileCopyTaskChan chan<- FileCopyTask, reportError func(error)) {
+// genFileCopyTask queues fileOrDir and what is below it. parents are the folders that
+// the walk is in.
+func genFileCopyTask(fileOrDir string, destPath string, fileCopyTaskChan chan<- FileCopyTask, reportError func(error), parents ...os.FileInfo) {
 
 	fi, err := os.Stat(fileOrDir)
 	if err != nil {
 		reportError(err)
+		return
+	}
+	if slices.ContainsFunc(parents, func(parent os.FileInfo) bool { return os.SameFile(parent, fi) }) {
+		reportError(fmt.Errorf("skip %s: it links to a folder that it is in", fileOrDir))
 		return
 	}
 
@@ -256,7 +264,7 @@ func genFileCopyTask(fileOrDir string, destPath string, fileCopyTaskChan chan<- 
 			if childPrefix != "" {
 				child = childPrefix + subFileOrDir.Name()
 			}
-			genFileCopyTask(child, childDestPath, fileCopyTaskChan, reportError)
+			genFileCopyTask(child, childDestPath, fileCopyTaskChan, reportError, append(parents, fi)...)
 		}
 	}
 }
@@ -285,7 +293,11 @@ func (worker *FileCopyWorker) doEachCopy(task FileCopyTask) error {
 		}
 	}
 
-	f, err := os.Open(task.sourceLocation)
+	flag := os.O_RDONLY
+	if task.fileMode&os.ModeNamedPipe != 0 {
+		flag |= syscall.O_NONBLOCK // else the open waits for a writer
+	}
+	f, err := os.OpenFile(task.sourceLocation, flag, 0)
 	if err != nil {
 		return err
 	}
@@ -401,6 +413,23 @@ func (worker *FileCopyWorker) uploadFileAsOne(task FileCopyTask, f *os.File) err
 	}
 
 	if err := pb.WithGrpcFilerClient(false, worker.signature, worker.filerAddress, worker.options.grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
+		if task.fileMode.IsDir() {
+			// A folder that is there keeps the rest of its entry: a bucket has its settings in it.
+			err := filer_pb.MutateEntry(context.Background(), client, task.destinationUrlPath, fileName, func(entry *filer_pb.Entry) error {
+				if !entry.IsDirectory {
+					return filer_pb.ErrExistingIsFile
+				}
+				now := time.Now()
+				entry.Attributes.Mtime, entry.Attributes.MtimeNs = now.Unix(), int32(now.Nanosecond())
+				entry.Attributes.Ctime, entry.Attributes.CtimeNs = entry.Attributes.Mtime, entry.Attributes.MtimeNs
+				entry.Attributes.Uid, entry.Attributes.Gid = task.uid, task.gid
+				entry.Attributes.FileMode = uint32(task.fileMode)
+				return nil
+			})
+			if !errors.Is(err, filer_pb.ErrNotFound) {
+				return err
+			}
+		}
 		request := &filer_pb.CreateEntryRequest{
 			Directory: task.destinationUrlPath,
 			Entry: &filer_pb.Entry{

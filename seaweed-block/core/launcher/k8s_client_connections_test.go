@@ -146,7 +146,7 @@ func TestAPassThatFailsIsFollowedByANewConnection(t *testing.T) {
 // An accepted request has succeeded, even when its answer stops half-way. The
 // next request still goes over a new connection.
 func TestAnAcceptedAnswerThatStopsIsFollowedByANewConnection(t *testing.T) {
-	identity := DeploymentIdentity{Namespace: "default", Name: "vol"}
+	identity := DeploymentIdentity{Namespace: "default", Name: "vol", UID: "u", ResourceVersion: "1"}
 	for name, request := range map[string]func(*KubernetesDeploymentClient) error{
 		"list": func(c *KubernetesDeploymentClient) error {
 			_, err := c.ListBlockVolumeDeployments(context.Background(), "default")

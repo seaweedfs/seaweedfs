@@ -12,6 +12,7 @@ type ConsumerGroupInstance struct {
 	AssignedPartitions []topic.Partition
 	ResponseChan       chan *mq_pb.SubscriberToSubCoordinatorResponse
 	MaxPartitionCount  int32
+	left               chan struct{} // closed once the consumer has left or joined again
 }
 
 func NewConsumerGroupInstance(instanceId string, maxPartitionCount int32) *ConsumerGroupInstance {
@@ -19,5 +20,6 @@ func NewConsumerGroupInstance(instanceId string, maxPartitionCount int32) *Consu
 		InstanceId:        ConsumerGroupInstanceId(instanceId),
 		ResponseChan:      make(chan *mq_pb.SubscriberToSubCoordinatorResponse, 1),
 		MaxPartitionCount: maxPartitionCount,
+		left:              make(chan struct{}),
 	}
 }

@@ -14,8 +14,6 @@ type (
 	SSEKMSMetadata        = s3_sse.SSEKMSMetadata
 	SSECMetadata          = s3_sse.SSECMetadata
 	KMSDataKeyResult      = s3_sse.KMSDataKeyResult
-	BucketKMSCache        = s3_sse.BucketKMSCache
-	BucketKMSCacheEntry   = s3_sse.BucketKMSCacheEntry
 )
 
 const (
@@ -27,7 +25,6 @@ const (
 	SSES3KEKFileName        = s3_sse.SSES3KEKFileName
 	SSES3KEKPassphraseEnv   = s3_sse.SSES3KEKPassphraseEnv
 	DataKeySize             = s3_sse.DataKeySize
-	BucketKeyCacheTTL       = s3_sse.BucketKeyCacheTTL
 	RequireKeyCommitmentEnv = s3_sse.RequireKeyCommitmentEnv
 
 	defaultKEKPath    = s3_sse.SSES3KEKPath
@@ -54,7 +51,6 @@ var (
 	CreateSSEKMSDecryptedReader                    = s3_sse.CreateSSEKMSDecryptedReader
 	SerializeSSEKMSMetadata                        = s3_sse.SerializeSSEKMSMetadata
 	DeserializeSSEKMSMetadata                      = s3_sse.DeserializeSSEKMSMetadata
-	NewBucketKMSCache                              = s3_sse.NewBucketKMSCache
 	generateKMSDataKey                             = s3_sse.GenerateKMSDataKey
 	clearKMSDataKey                                = s3_sse.ClearKMSDataKey
 	validateKMSEncryptionContext                   = s3_sse.ValidateKMSEncryptionContext

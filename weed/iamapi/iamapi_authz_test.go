@@ -3,6 +3,7 @@ package iamapi
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
@@ -154,17 +155,19 @@ func TestIamManagementAllowedForAdmin(t *testing.T) {
 func TestImplicitUserNameUsesVerifiedIdentity(t *testing.T) {
 	server := newAuthzTestServer(t)
 	expires := strconv.FormatInt(time.Now().Add(10*time.Minute).Unix(), 10)
-	sts := "POST\n\napplication/x-www-form-urlencoded\n" + expires + "\n/"
-	mac := hmac.New(sha1.New, []byte("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
-	mac.Write([]byte(sts))
-	sig := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-	q := url.Values{"AWSAccessKeyId": {"AKIAIOSFODNN7EXAMPLE"}, "Expires": {expires}, "Signature": {sig}}
 
 	post := func(t *testing.T, body string) (int, string) {
 		t.Helper()
+		sum := md5.Sum([]byte(body))
+		contentMd5 := base64.StdEncoding.EncodeToString(sum[:])
+		mac := hmac.New(sha1.New, []byte("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
+		mac.Write([]byte("POST\n" + contentMd5 + "\napplication/x-www-form-urlencoded\n" + expires + "\n/"))
+		sig := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		q := url.Values{"AWSAccessKeyId": {"AKIAIOSFODNN7EXAMPLE"}, "Expires": {expires}, "Signature": {sig}}
 		req, err := http.NewRequest(http.MethodPost, server.URL+"/?"+q.Encode(), strings.NewReader(body))
 		require.NoError(t, err)
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Content-MD5", contentMd5)
 		req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=AKIATESTFAKEADMIN0001/20261021/us-east-1/iam/aws4_request, SignedHeaders=host, Signature=00")
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
@@ -209,4 +212,16 @@ func TestImplicitUserNameUsesVerifiedIdentity(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(body), "AKIATESTFAKEADMIN0001")
 	assert.Contains(t, string(body), "<Status>Active</Status>")
+}
+
+func TestIamManagementRefusesRepeatedHeader(t *testing.T) {
+	server := newAuthzTestServer(t)
+
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/", strings.NewReader("Action=ListUsers&Version=2010-05-08"))
+	require.NoError(t, err)
+	req.Header["X-Amz-Security-Token"] = []string{"one", "two"}
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 }

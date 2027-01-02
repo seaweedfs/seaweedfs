@@ -163,3 +163,17 @@ func TestIdleTimeoutSeconds(t *testing.T) {
 		}
 	}
 }
+
+// -volume.disk lists one type per data folder; the list itself names no disk.
+func TestEmbeddedFilerDiskTypeIsThatOfOneFolder(t *testing.T) {
+	for _, c := range [][3]string{
+		{"", "", ""},
+		{"", "ssd", "ssd"},
+		{"", "ssd,hdd", "ssd"},
+		{"nvme", "ssd,hdd", "nvme"},
+	} {
+		if got := *embeddedFilerDiskType(&c[0], &c[1]); got != c[2] {
+			t.Errorf("-filer.disk=%q -volume.disk=%q: filer writes to %q, want %q", c[0], c[1], got, c[2])
+		}
+	}
+}

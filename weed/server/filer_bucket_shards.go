@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"sync"
@@ -240,22 +241,58 @@ func (fs *FilerServer) ownedElsewhere(path util.FullPath) bool {
 // caller has authorized the entry and its chunks.
 func (fs *FilerServer) createEntryAtOwner(ctx context.Context, entry *filer.Entry, maxFilenameLength uint32) error {
 	return fs.atBucketOwner(ctx, entry.FullPath, func() error {
-		unlock, _, err := fs.lockEntryWrite("CreateEntry", entry.FullPath)
+		unlock, _, err := fs.lockEntryCreate(ctx, "CreateEntry", entry.FullPath)
 		if err != nil {
+			return err
+		}
+		if err := fs.checkNotWriteOnce(ctx, entry.FullPath, false); err != nil {
+			unlock()
 			return err
 		}
 		unlockPath := sync.OnceFunc(unlock)
 		defer unlockPath()
+		if err := fs.keepStoredGatewayAttributes(ctx, entry); err != nil {
+			return err
+		}
 		if _, err := fs.createEntryOverLinkable(ctx, unlockPath, entry, nil, false, false, maxFilenameLength); err != nil {
 			return err
 		}
 		return fs.awaitCopied(ctx, entry.FullPath)
 	}, func(ctx context.Context, owner pb.ServerAddress) error {
+		// The owner does not know the scope of the token.
+		if err := fs.keepStoredGatewayAttributes(ctx, entry); err != nil {
+			return err
+		}
 		return fs.withBucketOwner(owner, func(client filer_pb.SeaweedFilerClient) error {
 			dir, _ := entry.DirAndName()
-			return filer_pb.CreateEntry(fs.peerContext(ctx), client, &filer_pb.CreateEntryRequest{Directory: dir, Entry: entry.ToProtoEntry()})
+			return fs.createUnlessWriteOnce(ctx, client, entry.FullPath, &filer_pb.CreateEntryRequest{Directory: dir, Entry: entry.ToProtoEntry()})
 		})
 	})
+}
+
+// createUnlessWriteOnce sends req to the owner of the bucket, which does not know
+// that the caller keeps write-once files. Under a WORM rule it is to apply only to
+// the entry that was checked here, as that can become write-once in between.
+func (fs *FilerServer) createUnlessWriteOnce(ctx context.Context, client filer_pb.SeaweedFilerClient, path util.FullPath, req *filer_pb.CreateEntryRequest) error {
+	worm := fs.filer.FilerConf.MatchStorageRule(string(path)).GetWorm()
+	for range 3 {
+		if worm {
+			clause := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL}
+			if existing, err := fs.findEntryAtOwner(ctx, path); err == nil {
+				clause.ExpectedEntry = existing.ToProtoEntry()
+			} else if !errors.Is(err, filer_pb.ErrNotFound) {
+				return err
+			}
+			req.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{clause}}
+		}
+		if err := fs.checkNotWriteOnce(ctx, path, false); err != nil {
+			return err
+		}
+		if err := filer_pb.CreateEntry(fs.peerContext(ctx), client, req); !worm || !errors.Is(err, filer_pb.ErrPreconditionFailed) {
+			return err
+		}
+	}
+	return fmt.Errorf("entry %s changed during the upload; retry the request", path)
 }
 
 // servedBucketKey has the bucket of the HTTP request that a call is part of.
@@ -307,7 +344,7 @@ func (fs *FilerServer) atBucketOwner(ctx context.Context, path util.FullPath, he
 		if shard != nil && !isOwner && (!isForwarded || isLater) {
 			sendCtx := ctx
 			if _, isGrpc := metadata.FromIncomingContext(ctx); isGrpc {
-				sendCtx = withCallerAuthContext(ctx)
+				sendCtx = fs.withCallerAuthContext(ctx)
 			}
 			if err = send(withForwardedShardVersion(withForwardedFilerCopies(sendCtx), shard.Version), owner); !filer_pb.IsNotWriteOwner(err) && !errors.Is(err, errNotSent) {
 				return err

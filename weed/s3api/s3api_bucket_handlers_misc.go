@@ -83,7 +83,7 @@ func (s3a *S3ApiServer) PutBucketRequestPaymentHandler(w http.ResponseWriter, r 
 	}
 
 	var cfg RequestPaymentConfiguration
-	if err := xml.Unmarshal(body, &cfg); err != nil {
+	if err := unmarshalXML(body, &cfg); err != nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return
 	}
@@ -124,7 +124,7 @@ func (s3a *S3ApiServer) PutBucketAccelerateConfigurationHandler(w http.ResponseW
 		return
 	}
 	var cfg accelerateConfigurationRequest
-	if err := xml.Unmarshal(body, &cfg); err != nil {
+	if err := unmarshalXML(body, &cfg); err != nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return
 	}

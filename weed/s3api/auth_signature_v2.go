@@ -62,6 +62,7 @@ var resourceList = []string{
 	"notification",
 	"object-lock",
 	"ownershipControls",
+	"part",
 	"partNumber",
 	"policy",
 	"policyStatus",
@@ -110,7 +111,12 @@ func (iam *IdentityAccessManagement) isReqAuthenticatedV2(r *http.Request) (*Ide
 	if errCode != s3err.ErrNone {
 		return identity, errCode
 	}
-	return identity, bindSignedPayload(r, unsignedPayload)
+	// V2 signs this hash and Content-MD5 whenever they are sent.
+	hashedPayload := payloadHashHeader(r)
+	if hashedPayload == unsignedPayload && r.Header.Get("Content-Md5") == "" {
+		s3_constants.RecordUnsignedBody(r.Context())
+	}
+	return identity, bindSignedPayload(r, hashedPayload)
 }
 
 // doesPolicySignatureV2Match verifies a SigV2 POST policy signature. It signs
@@ -261,7 +267,12 @@ func recordCredentialV2(ctx context.Context, cred *Credential, stored bool) {
 // the temporary one that the request's session token carries. kind says where
 // the signature was, for the log. stored reports a configured credential.
 func (iam *IdentityAccessManagement) credentialV2(r *http.Request, accessKey, kind string) (_ *Identity, _ *Credential, stored bool, _ s3err.ErrorCode) {
-	identity, cred, found := iam.lookupByAccessKey(accessKey)
+	// boto3 writes the query parameter in lower case
+	token := cmp.Or(extractSessionToken(r), r.URL.Query().Get("x-amz-security-token"))
+	identity, cred, found, errCode := iam.lookupSessionOrStoredKey(r, token, accessKey)
+	if errCode != s3err.ErrNone {
+		return nil, nil, false, errCode
+	}
 	if found {
 		// Check service account expiration
 		if cred.isCredentialExpired() {
@@ -275,13 +286,11 @@ func (iam *IdentityAccessManagement) credentialV2(r *http.Request, accessKey, ki
 		}
 		return identity, cred, true, s3err.ErrNone
 	}
-	// boto3 writes the query parameter in lower case
-	if token := cmp.Or(extractSessionToken(r), r.URL.Query().Get("x-amz-security-token")); token != "" {
+	if token != "" {
 		// Signature V2 signs the x-amz- parameters of a presigned URL as the
 		// headers they stand for, and authorization reads the token there.
 		r.Header.Set("X-Amz-Security-Token", token)
-		identity, cred, errCode := iam.validateSTSSessionToken(r, token, accessKey)
-		return identity, cred, false, errCode
+		return identity, cred, false, s3err.ErrNone
 	}
 
 	iam.m.RLock()
@@ -319,7 +328,10 @@ func holdsSignedKeyV2(value string) bool {
 // encodedResourceV2 returns the request path with the virtual-hosted bucket
 // prefixed, as signature V2 signs it.
 func (iam *IdentityAccessManagement) encodedResourceV2(r *http.Request) (string, s3err.ErrorCode) {
-	bucket, ok := bucketFromVirtualHost(r.Host, iam.domain)
+	bucket, ok := bucketFromVirtualHost(r.Host, iam.hostNamesOf(r).domains)
+	if ok != isVirtualHostRoute(r) {
+		return "", s3err.ErrAccessDenied
+	}
 	if !ok {
 		return r.URL.EscapedPath(), s3err.ErrNone
 	}
@@ -429,11 +441,11 @@ func getStringToSignV2(method string, encodedResource, encodedQuery string, head
 
 	if expires != "" {
 		stringToSign += expires + "\n"
+	} else if headers.Get("x-amz-date") != "" {
+		// Signed among the x-amz-* headers. Date is not signed then.
+		stringToSign += "\n"
 	} else {
 		stringToSign += headers.Get("Date") + "\n"
-		if v := headers.Get("x-amz-date"); v != "" {
-			stringToSign = strings.Replace(stringToSign, headers.Get("Date")+"\n", "\n", -1)
-		}
 	}
 	stringToSign += canonicalHeaders
 	stringToSign += canonicalizedResourceV2(encodedResource, encodedQuery)

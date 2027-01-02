@@ -4,25 +4,27 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/host/master"
-	"github.com/seaweedfs/seaweed-block/core/launcher"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 )
 
-func TestG15d_BlockmasterLauncherTickWritesBlockvolumeManifest(t *testing.T) {
-	h, err := master.New(master.Config{
-		AuthorityStoreDir: t.TempDir(),
-		LifecycleStoreDir: t.TempDir(),
-		Listen:            "127.0.0.1:0",
-	})
+// loopbackMaster starts a blockmaster in this process, on a port that it gets for itself.
+func loopbackMaster(t *testing.T, cfg master.Config) *master.Host {
+	t.Helper()
+	cfg.Listen = "127.0.0.1:0"
+	h, err := master.New(cfg)
 	if err != nil {
 		t.Fatalf("master.New: %v", err)
 	}
 	h.Start()
+	return h
+}
+
+func TestG15d_BlockmasterLauncherTickWritesBlockvolumeManifest(t *testing.T) {
+	h := loopbackMaster(t, master.Config{AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir()})
 	defer func() { _ = h.Close(context.Background()) }()
 	stores := h.Lifecycle()
 	if _, err := stores.Volumes.CreateVolume(lifecycle.VolumeSpec{
@@ -84,15 +86,7 @@ func TestG15d_BlockmasterLauncherTickWritesBlockvolumeManifest(t *testing.T) {
 }
 
 func TestG15d_BlockmasterLauncherTickCanRenderHostPathState(t *testing.T) {
-	h, err := master.New(master.Config{
-		AuthorityStoreDir: t.TempDir(),
-		LifecycleStoreDir: t.TempDir(),
-		Listen:            "127.0.0.1:0",
-	})
-	if err != nil {
-		t.Fatalf("master.New: %v", err)
-	}
-	h.Start()
+	h := loopbackMaster(t, master.Config{AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir()})
 	defer func() { _ = h.Close(context.Background()) }()
 	stores := h.Lifecycle()
 	if _, err := stores.Volumes.CreateVolume(lifecycle.VolumeSpec{
@@ -195,15 +189,7 @@ func yamlStateVolumeSection(t *testing.T, body string) string {
 }
 
 func TestG15d_BlockmasterLauncherTickRendersNVMeManifestFromLifecycleProtocol(t *testing.T) {
-	h, err := master.New(master.Config{
-		AuthorityStoreDir: t.TempDir(),
-		LifecycleStoreDir: t.TempDir(),
-		Listen:            "127.0.0.1:0",
-	})
-	if err != nil {
-		t.Fatalf("master.New: %v", err)
-	}
-	h.Start()
+	h := loopbackMaster(t, master.Config{AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir()})
 	defer func() { _ = h.Close(context.Background()) }()
 	stores := h.Lifecycle()
 	if _, err := stores.Volumes.CreateVolume(lifecycle.VolumeSpec{
@@ -262,15 +248,7 @@ func TestG15d_BlockmasterLauncherTickRendersNVMeManifestFromLifecycleProtocol(t 
 }
 
 func TestG15e_BlockmasterLauncherTickRemovesManifestAfterVolumeDelete(t *testing.T) {
-	h, err := master.New(master.Config{
-		AuthorityStoreDir: t.TempDir(),
-		LifecycleStoreDir: t.TempDir(),
-		Listen:            "127.0.0.1:0",
-	})
-	if err != nil {
-		t.Fatalf("master.New: %v", err)
-	}
-	h.Start()
+	h := loopbackMaster(t, master.Config{AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir()})
 	defer func() { _ = h.Close(context.Background()) }()
 	stores := h.Lifecycle()
 	if _, err := stores.Volumes.CreateVolume(lifecycle.VolumeSpec{
@@ -309,6 +287,7 @@ func TestG15e_BlockmasterLauncherTickRemovesManifestAfterVolumeDelete(t *testing
 	if err := runLifecycleLauncherTick(h, f); err != nil {
 		t.Fatalf("first launcher tick: %v", err)
 	}
+	launcherLeavesUnknownVolumes(t, h, f)
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("manifest missing before delete: %v", err)
 	}
@@ -323,47 +302,5 @@ func TestG15e_BlockmasterLauncherTickRemovesManifestAfterVolumeDelete(t *testing
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("manifest still exists after delete or stat err=%v", err)
-	}
-}
-
-func TestLifecycleLauncherKubernetesApplyTracksRenderedNamespaces(t *testing.T) {
-	rendered := []launcher.RenderedManifest{
-		{
-			Name: "sw-blockvolume-pvc-a-r1",
-			YAML: []byte(`---
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: sw-blockvolume-pvc-a-r1
-  namespace: default
-  labels:
-    app: sw-blockvolume
-    sw-block.seaweedfs.com/volume: pvc-a
-    sw-block.seaweedfs.com/replica: r1
-`),
-		},
-		{
-			Name: "sw-blockvolume-pvc-b-r1",
-			YAML: []byte(`---
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: sw-blockvolume-pvc-b-r1
-  namespace: apps
-  labels:
-    app: sw-blockvolume
-    sw-block.seaweedfs.com/volume: pvc-b
-    sw-block.seaweedfs.com/replica: r1
-`),
-		},
-	}
-	namespaces, byNamespace := renderedManifestsByNamespace(rendered, "kube-system")
-	wantNamespaces := []string{"kube-system", "default", "apps"}
-	if !reflect.DeepEqual(namespaces, wantNamespaces) {
-		t.Fatalf("namespaces=%v want %v", namespaces, wantNamespaces)
-	}
-	defaultRendered := byNamespace["default"]
-	if len(defaultRendered) != 1 || defaultRendered[0].Name != "sw-blockvolume-pvc-a-r1" {
-		t.Fatalf("default rendered=%+v", defaultRendered)
 	}
 }

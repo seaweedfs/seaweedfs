@@ -47,7 +47,7 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 		return fuse.OK
 	}
 
-	if wfs.IsOverQuotaWithUncommitted() {
+	if wfs.isOverQuotaAfter(newFileSize - uint64(fh.servedSize())) {
 		return fuse.Status(syscall.ENOSPC)
 	}
 

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -36,7 +37,7 @@ func (fs *FilerServer) corsAllowOrigin(origin string) (string, bool) {
 func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 
-	inFlightGauge := stats.FilerInFlightRequestsGauge.WithLabelValues(r.Method)
+	inFlightGauge := stats.FilerInFlightRequestsGauge.WithLabelValues(stats.MethodLabel(r.Method))
 	inFlightGauge.Inc()
 	defer inFlightGauge.Dec()
 
@@ -62,17 +63,19 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	requestMethod := r.Method
+	requestMethod := stats.MethodLabel(r.Method)
 	defer func(method *string) {
 		stats.FilerRequestCounter.WithLabelValues(*method, strconv.Itoa(statusRecorder.Status)).Inc()
 		stats.FilerRequestHistogram.WithLabelValues(*method).Observe(time.Since(start).Seconds())
 	}(&requestMethod)
 
 	isReadHttpCall := r.Method == http.MethodGet || r.Method == http.MethodHead
-	if !fs.maybeCheckJwtAuthorization(r, !isReadHttpCall) {
+	claims, authenticated := fs.authenticateFilerJwt(r, !isReadHttpCall)
+	if !authenticated || !authorizeFilerJwtPaths(r, claims, jwtScopedRequestPaths(r)) {
 		fs.writeUnauthorized(w, r)
 		return
 	}
+	r = withPathScope(r, claims)
 
 	// proxy to volume servers, after the gate: this is the one port operators
 	// expose, and the branch reaches any needle in the cluster by file id.
@@ -82,21 +85,52 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 			if (r.Method == http.MethodPost || r.Method == http.MethodPut) && fs.refuseUploadForMemoryPressure(w, r) {
 				return
 			}
-			fs.proxyToVolumeServer(w, r, fileId)
 			stats.FilerHandlerCounter.WithLabelValues(stats.ChunkProxy).Inc()
 			// Name the deferred observation after the proxy rather than
 			// observing a second time, which would count the request twice.
+			// An answer that breaks off panics, so this comes first.
 			requestMethod = stats.ChunkProxy
+			fs.proxyToVolumeServer(w, r, fileId)
 			return
 		}
 	}
 
+	if err := checkRequestPath(r); err != nil {
+		writeJsonError(w, r, http.StatusBadRequest, err)
+		return
+	}
+
 	fs.proxyToBucketOwner(w, r, func(w http.ResponseWriter, r *http.Request) {
-		fs.serveFilerRequest(w, r, &requestMethod)
+		fs.serveFilerRequest(w, r)
 	})
 }
 
-func (fs *FilerServer) serveFilerRequest(w http.ResponseWriter, r *http.Request, requestMethod *string) {
+// checkRequestPath refuses a write whose decoded path the filers would not all
+// keep as it is: "/a/%2Fb" is "/a//b" here and "/a/b" for peers and backups, and
+// bytes that are not UTF-8 are replaced. What was stored that way can still be
+// read, and deleted unless the store has it under the name of another path.
+func checkRequestPath(r *http.Request) error {
+	p := r.URL.Path
+	_, tagging := r.URL.Query()["tagging"]
+	switch {
+	case r.Method == http.MethodGet || r.Method == http.MethodHead:
+		return nil
+	case r.Method == http.MethodDelete && !tagging:
+		named := util.NormalizePath(p)
+		dir, name := named.DirAndName()
+		if dir == "/" {
+			dir = ""
+		}
+		if dir+"/"+name == string(named) {
+			return nil
+		}
+	case cleanPath(p) == p && utf8.ValidString(p):
+		return nil
+	}
+	return fmt.Errorf("%w: %q", errScopePathNotCanonical, p)
+}
+
+func (fs *FilerServer) serveFilerRequest(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Server", "SeaweedFS "+version.VERSION)
 
 	switch r.Method {
@@ -141,18 +175,19 @@ func (fs *FilerServer) serveFilerRequest(w http.ResponseWriter, r *http.Request,
 			fs.PostHandler(w, r, contentLength)
 		}
 	default:
-		*requestMethod = "INVALID"
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
 }
 
 const (
-	// filerDefaultChunkSizeMB is the filer's -maxMB default, used for the
-	// upload charge when -maxMB is not positive.
+	// filerDefaultChunkSizeMB is the filer's -maxMB default, used when -maxMB
+	// is not positive.
 	filerDefaultChunkSizeMB = 4
-	// filerMaxChunkSizeMB keeps the chunk size within an int32, as
-	// requestChunkSize does.
+	// filerMaxChunkSizeMB keeps the chunk size within an int32.
 	filerMaxChunkSizeMB = math.MaxInt32 / (1024 * 1024) // 2047
+	// requestMaxChunkSizeMB is the largest chunk that ?maxMB asks for, unless
+	// -maxMB is larger: volume servers take no larger one by default.
+	requestMaxChunkSizeMB = 256
 )
 
 // uploadCharge is the bytes r reserves against the in-flight upload budget.
@@ -168,21 +203,29 @@ const (
 // charged the whole budget: it then runs only on an idle filer, the one place a
 // body of any size can be buffered without overshooting. With no limit the
 // charge only feeds the gauge, so the chunk-based one is kept.
+//
+// An archive to extract is charged its spool and the member being written, which
+// saveInsideEntry reads whole when it is stored inline.
 func (fs *FilerServer) uploadCharge(r *http.Request) int64 {
 	limit := fs.option.ConcurrentUploadLimit
 	query := r.URL.Query()
 	chunk := int64(fs.requestChunkSize(query))
-	if chunk <= 0 {
-		chunk = filerDefaultChunkSizeMB << 20
+	inline := (r.Method == http.MethodPost || r.Method == http.MethodPut) && (query.Get("saveInside") == "true" || util.IsEqualOrUnder(r.URL.Path, filer.DirectoryEtcRoot))
+	if isExtractZip(r) {
+		chunk = int64(fs.extractChunkSize(query))
+		// From the root, a member can be named etc/...
+		if root := extractZipRoot(r); inline || root == "" || util.IsEqualOrUnder(root, filer.DirectoryEtcRoot) {
+			chunk = max(chunk, saveInsideMaxBytes)
+		}
+		return filer.ZipExtractUploadCharge(r.ContentLength, chunk, limit)
 	}
-	chunk = min(chunk, filerMaxChunkSizeMB<<20)
-	if limit > 0 && (r.Method == http.MethodPost || r.Method == http.MethodPut) && (query.Get("saveInside") == "true" || util.IsEqualOrUnder(r.URL.Path, filer.DirectoryEtcRoot)) {
+	if limit > 0 && inline {
 		if r.ContentLength >= 0 {
 			return min(r.ContentLength, limit)
 		}
 		return limit
 	}
-	return util.GatewayUploadCharge(r.ContentLength, chunk, limit)
+	return min(util.GatewayUploadCharge(r.ContentLength, chunk, limit), fs.maxChunkBuffers(chunk)*chunk)
 }
 
 // withUploadCharge records charged on r's context when the upload budget is
@@ -262,7 +305,7 @@ func (fs *FilerServer) readonlyFilerHandler(w http.ResponseWriter, r *http.Reque
 		w.Header().Set("Access-Control-Allow-Headers", "OPTIONS, GET, HEAD")
 		w.Header().Set("Access-Control-Allow-Credentials", "true")
 	}
-	requestMethod := r.Method
+	requestMethod := stats.MethodLabel(r.Method)
 	defer func(method *string) {
 		stats.FilerRequestCounter.WithLabelValues(*method, strconv.Itoa(statusRecorder.Status)).Inc()
 		stats.FilerRequestHistogram.WithLabelValues(*method).Observe(time.Since(start).Seconds())

@@ -6,12 +6,14 @@ import (
 	"database/sql/driver"
 	"errors"
 	"io"
+	"math"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -31,7 +33,7 @@ func TestGetTxOrDBInternalSystemFolder(t *testing.T) {
 		{"/buckets/.system/owners/foo", true},
 	}
 	for _, c := range cases {
-		_, bucket, shortPath, err := store.getTxOrDB(ctx, util.FullPath(c.path), c.isForChildren)
+		_, bucket, shortPath, err := store.getTxOrDB(ctx, util.FullPath(c.path), c.isForChildren, true)
 		if err != nil {
 			t.Errorf("getTxOrDB(%s): unexpected error: %v", c.path, err)
 		}
@@ -48,7 +50,7 @@ func TestGetTxOrDBRealBucket(t *testing.T) {
 	store := &AbstractSqlStore{SupportBucketTable: true, dbs: map[string]bool{"mybucket": true}}
 	ctx := context.Background()
 
-	_, bucket, shortPath, err := store.getTxOrDB(ctx, util.FullPath("/buckets/mybucket/dir/file.txt"), false)
+	_, bucket, shortPath, err := store.getTxOrDB(ctx, util.FullPath("/buckets/mybucket/dir/file.txt"), false, true)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -153,6 +155,42 @@ func TestBucketHooksSkipInvalidBucketNames(t *testing.T) {
 	}
 }
 
+// A folder of /buckets whose name cannot be a bucket is empty: it does not stop a
+// walk over the buckets, and can be deleted. Nothing can be written into it.
+func TestFolderThatCannotBeABucketIsEmpty(t *testing.T) {
+	db, mock, err := sqlmock.New() // refuses every query
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := &AbstractSqlStore{DB: db, SupportBucketTable: true}
+	ctx := context.Background()
+
+	for _, dir := range []util.FullPath{"/buckets/" + DEFAULT_TABLE, "/buckets/My_Folder", "/buckets/My_Folder/sub"} {
+		if last, err := store.ListDirectoryEntries(ctx, dir, "", true, 10, nil); last != "" || err != nil {
+			t.Errorf("list %s: %q, %v", dir, last, err)
+		}
+		if err := store.DeleteFolderChildren(ctx, dir); err != nil {
+			t.Errorf("delete the children of %s: %v", dir, err)
+		}
+		if err := store.DropInodePointers(ctx, dir, nil); err != nil {
+			t.Errorf("drop the inode pointers of %s: %v", dir, err)
+		}
+		if _, err := store.FindEntry(ctx, dir+"/a"); !errors.Is(err, filer_pb.ErrNotFound) {
+			t.Errorf("find %s/a: %v", dir, err)
+		}
+		if err := store.DeleteEntry(ctx, dir+"/a"); err != nil {
+			t.Errorf("delete %s/a: %v", dir, err)
+		}
+		if err := store.InsertEntry(ctx, &filer.Entry{FullPath: dir + "/a"}); !errors.Is(err, ErrInvalidBucketName) {
+			t.Errorf("insert %s/a: %v, want %v", dir, err, ErrInvalidBucketName)
+		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
 // A bucket's table is dropped only if it holds entries: not one that lacks
 // their columns, and not while the database cannot tell.
 func TestDeleteTableChecksWhatItDrops(t *testing.T) {
@@ -205,7 +243,7 @@ func TestForeignTableIsRefusedWithoutDDL(t *testing.T) {
 	defer cancel()
 	store := &AbstractSqlStore{SqlGenerator: &recordingDDLGen{}, DB: db, SupportBucketTable: true, SkipDDL: true}
 	uses := func(ctx context.Context, bucket string) error {
-		_, _, _, err := store.getTxOrDB(ctx, util.FullPath("/buckets/"+bucket+"/a.jpg"), false)
+		_, _, _, err := store.getTxOrDB(ctx, util.FullPath("/buckets/"+bucket+"/a.jpg"), false, true)
 		return err
 	}
 	entries := func() *sqlmock.Rows { return sqlmock.NewRows([]string{"meta"}) }
@@ -373,7 +411,7 @@ func TestWritesUnderATransactionGoThroughIt(t *testing.T) {
 	if tx == nil {
 		t.Fatal("BeginTransaction context carries no *sql.Tx")
 	}
-	if db, _, _, _ := store.getTxOrDB(txCtx, "/dir/new.txt", false); db != TxOrDB(tx) {
+	if db, _, _, _ := store.getTxOrDB(txCtx, "/dir/new.txt", false, true); db != TxOrDB(tx) {
 		t.Fatalf("getTxOrDB under the transaction = %T, want its *sql.Tx", db)
 	}
 	if db := store.kvDB(txCtx); db != TxOrDB(tx) {
@@ -447,6 +485,51 @@ type findGen struct{ listGen }
 
 func (findGen) GetSqlFind(string, RowKey) (string, []interface{}) { return "SELECT meta", nil }
 
+// A lookup under filer.WithLockedRead locks the row until the transaction ends. Out
+// of a transaction there is nothing to hold it, and SQLite has no such clause.
+func TestFindEntryLocksTheRow(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		locks, inTx, asked bool
+		want               string
+	}{
+		{"asked in a transaction", true, true, true, "FIND entry FOR UPDATE"},
+		{"not asked", true, true, false, "FIND entry"},
+		{"not in a transaction", true, false, true, "FIND entry"},
+		{"a database without the clause", false, true, true, "FIND entry"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			store := &AbstractSqlStore{SqlGenerator: lockedFindGen{}, DB: db, LocksReads: tc.locks}
+			ctx := context.Background()
+			if tc.inTx {
+				mock.ExpectBegin()
+				if ctx, err = store.BeginTransaction(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.asked {
+				ctx = filer.WithLockedRead(ctx)
+			}
+			mock.ExpectQuery(tc.want).WillReturnRows(sqlmock.NewRows([]string{"meta"}))
+			if _, err := store.FindEntry(ctx, "/dir/f"); !errors.Is(err, filer_pb.ErrNotFound) {
+				t.Errorf("FindEntry: %v, want not found", err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+type lockedFindGen struct{ SqlGenerator }
+
+func (lockedFindGen) GetSqlFind(string, RowKey) (string, []interface{}) { return "FIND entry", nil }
+
 // A transaction has one connection, so a listing in one (a directory rename)
 // must close its rows before the callback reads a hard link on it.
 func TestListDirectoryEntriesInTransactionClosesRowsBeforeCallback(t *testing.T) {
@@ -478,6 +561,114 @@ func TestListDirectoryEntriesInTransactionClosesRowsBeforeCallback(t *testing.T)
 	}
 	if want := []string{"a.txt", "b.txt"}; !reflect.DeepEqual(listed, want) {
 		t.Errorf("listed %v, want %v", listed, want)
+	}
+}
+
+// Outside a transaction too, the callback runs with no connection held: what it
+// waits for may need the only one.
+func TestListDirectoryEntriesHoldsNoConnectionDuringCallback(t *testing.T) {
+	meta, err := (&filer.Entry{}).EncodeAttributesAndChunks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(busyDriver{"SELECT name, meta": {{"a.txt", meta}, {"b.txt", meta}}})
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	store := &AbstractSqlStore{SqlGenerator: listGen{}, DB: db}
+	_, err = store.ListDirectoryEntries(context.Background(), "/dir", "", true, 100, func(entry *filer.Entry) (bool, error) {
+		if inUse := db.Stats().InUse; inUse != 0 {
+			t.Fatalf("%s handed over with %d connections in use", entry.Name(), inUse)
+		}
+		_, err := store.ListDirectoryEntries(context.Background(), "/dir/sub", "", true, 100, func(*filer.Entry) (bool, error) {
+			return true, nil
+		})
+		return true, err
+	})
+	if err != nil {
+		t.Fatalf("ListDirectoryEntries: %v", err)
+	}
+}
+
+type batchListGen struct{ SqlGenerator }
+
+func (batchListGen) GetSqlListExclusive(_, _, start, _ string, limit int64) (string, []interface{}) {
+	return "SELECT exclusive", []interface{}{start, limit}
+}
+func (batchListGen) GetSqlListInclusive(_, _, start, _ string, limit int64) (string, []interface{}) {
+	return "SELECT inclusive", []interface{}{start, limit}
+}
+
+// A listing longer than one batch resumes exclusively after the last name it
+// read, and hands over no more than limit+1 entries in total.
+func TestListDirectoryEntriesReadsBatches(t *testing.T) {
+	defer func(n int64, size int) { listMaxBatchRows, listMaxBatchBytes = n, size }(listMaxBatchRows, listMaxBatchBytes)
+
+	meta, err := (&filer.Entry{}).EncodeAttributesAndChunks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	type query struct {
+		start string
+		limit int64
+		names []string
+	}
+	all := []string{"a", "b", "c", "d", "e"}
+	for _, c := range []struct {
+		name          string
+		limit         int64
+		maxBatch      int64
+		maxBatchBytes int
+		queries       []query
+		listed        []string
+		last          string
+	}{
+		{"ends at the limit", 4, 1, 1 << 20,
+			[]query{{"a", 2, []string{"a", "b"}}, {"b", 2, []string{"c", "d"}}, {"d", 1, []string{"e"}}},
+			all, "e"},
+		{"ends at a short batch", math.MaxInt64, 1, 1 << 20,
+			[]query{{"a", 2, []string{"a", "b"}}, {"b", 2, []string{"c", "d"}}, {"d", 2, []string{"e"}}},
+			all, "e"},
+		{"goes on after the stored name", 100, 1, 1 << 20,
+			[]query{{"a", 2, []string{"a", "b\xff"}}, {"b\xff", 2, nil}},
+			[]string{"a", util.SanitizeUTF8Name("b\xff")}, "b\xff"},
+		{"cut by size", 100, 9, 2 * len(meta),
+			[]query{{"a", 10, []string{"a", "b", "c", "d", "e"}}, {"b", 5, []string{"c", "d", "e"}}, {"d", 5, []string{"e"}}},
+			all, "e"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			listMaxBatchRows, listMaxBatchBytes = c.maxBatch, c.maxBatchBytes
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			sqlText := "SELECT inclusive"
+			for _, q := range c.queries {
+				rows := sqlmock.NewRows([]string{"name", "meta"})
+				for _, name := range q.names {
+					rows.AddRow(name, meta)
+				}
+				mock.ExpectQuery(sqlText).WithArgs(q.start, q.limit).WillReturnRows(rows)
+				sqlText = "SELECT exclusive"
+			}
+
+			store := &AbstractSqlStore{SqlGenerator: batchListGen{}, DB: db}
+			var listed []string
+			last, err := store.ListDirectoryEntries(context.Background(), "/dir", "a", true, c.limit, func(entry *filer.Entry) (bool, error) {
+				listed = append(listed, entry.Name())
+				return true, nil
+			})
+			if err != nil {
+				t.Fatalf("ListDirectoryEntries: %v", err)
+			}
+			if !reflect.DeepEqual(listed, c.listed) || last != c.last {
+				t.Errorf("listed %v up to %q, want %v up to %q", listed, last, c.listed, c.last)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
 
@@ -551,6 +742,49 @@ func TestKvPutReportsARefusedInsert(t *testing.T) {
 			store := &AbstractSqlStore{SqlGenerator: upsertGen{}, DB: db}
 			if err := store.KvPut(context.Background(), []byte("hard-link-id"), []byte("record")); !errors.Is(err, tc.wantErr) {
 				t.Errorf("KvPut = %v, want %v", err, tc.wantErr)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+type foundGen struct{ conflictGen }
+
+func (foundGen) GetSqlFind(string, RowKey) (string, []interface{}) { return "FIND entry", nil }
+
+// An update finds no row if another filer has deleted or renamed the entry since it
+// was looked up. MySQL counts none either if the row has that value already.
+func TestUpdateTellsThatTheEntryIsGone(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		updated int64
+		found   bool
+		gone    bool
+	}{
+		{name: "the row is updated", updated: 1},
+		{name: "the row has this value", found: true},
+		{name: "the row is gone", gone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			mock.ExpectExec("UPDATE entry").WillReturnResult(sqlmock.NewResult(0, tc.updated))
+			if tc.updated == 0 {
+				rows := sqlmock.NewRows([]string{"1"})
+				if tc.found {
+					rows.AddRow(1)
+				}
+				mock.ExpectQuery("FIND entry").WillReturnRows(rows)
+			}
+			store := &AbstractSqlStore{SqlGenerator: foundGen{}, DB: db}
+			err = store.UpdateEntry(filer.WithUpdateOnly(context.Background()), &filer.Entry{FullPath: "/dir/f"})
+			if tc.gone && !errors.Is(err, filer_pb.ErrNotFound) || !tc.gone && err != nil {
+				t.Errorf("UpdateEntry: %v, the entry is gone: %v", err, tc.gone)
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Error(err)

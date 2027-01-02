@@ -53,10 +53,10 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		// After the handle's lock is released: the flush takes it.
 		defer func() {
 			if code == fuse.OK {
-				code = wfs.flushAndFollow(fh, in.Uid, in.Gid, false)
+				code = wfs.flushAndFollow(fh, FileHandleId(in.Fh), in.Uid, in.Gid, false)
 				fh.awaitDirSaved()
 				// A flush in parallel may have given these bytes up first.
-				if code == fuse.OK && fh.givenUp.Load() != givenUp {
+				if code == fuse.OK && wfs.fhMap.takeAppendLost(fh, FileHandleId(in.Fh), givenUp) {
 					code = fuse.EIO
 				}
 			}
@@ -128,11 +128,13 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	// is reported as a short write, or as an error to kernel writeback,
 	// which ignores the count.
 	offset := int64(in.Offset)
+	appends := wfs.isAppendWrite(in)
 	if wfs.isDirectAppend(in) {
 		// The kernel's idea of the end may be behind another mount's records.
 		offset = int64(entry.Attributes.FileSize)
-	} else if wfs.isAppendWrite(in) && in.WriteFlags&fuse.WRITE_CACHE == 0 && len(fh.baseEntry.Load().GetContent()) > 0 && offset < int64(entry.Attributes.FileSize) {
-		// So it is here, and the filer places no append to inline content.
+	} else if appends && in.WriteFlags&fuse.WRITE_CACHE == 0 && offset < int64(entry.Attributes.FileSize) {
+		// So it is here. Not every flush has the filer place these bytes: the
+		// periodic one does not, nor is there an append to inline content.
 		offset = int64(entry.Attributes.FileSize)
 		wfs.dropKernelFileCache(fh.inode)
 	}
@@ -146,11 +148,11 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	}
 	fh.pageWrites.Add(1)
 
-	if !wfs.isAppendWrite(in) {
+	if !appends {
 		fh.nonAppendWrite = true
 	}
 	// Only an append past all locally owned bytes needs the stored EOF guard.
-	if offset > int64(entry.Attributes.FileSize) && wfs.isAppendWrite(in) {
+	if offset > int64(entry.Attributes.FileSize) && appends {
 		if !fh.pendingAppend || uint64(offset) < fh.pendingAppendOffset {
 			fh.pendingAppendOffset = uint64(offset)
 		}
@@ -158,6 +160,11 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	}
 	oldFileSize := int64(entry.Attributes.FileSize)
 	newFileSize := max(offset+int64(len(data)), oldFileSize)
+	if appends && in.WriteFlags&fuse.WRITE_CACHE == 0 {
+		fh.noteAppend(in.Offset, uint64(offset), uint64(len(data)), uint64(oldFileSize))
+	} else {
+		fh.stream = appendStream{}
+	}
 	entry.Attributes.FileSize = uint64(newFileSize)
 	entry.ClearContentDigest()
 

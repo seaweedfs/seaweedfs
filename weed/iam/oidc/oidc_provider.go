@@ -36,10 +36,13 @@ type OIDCProvider struct {
 	httpClient  *http.Client
 	jwksTTL     time.Duration
 
-	// mu guards the lazily-mutated cache fields below: jwksCache, jwksFetchedAt,
-	// resolvedJWKSUri, and discoveryFailed are all populated on the first
-	// validate-token call and refreshed when the cache expires. Multiple S3
-	// requests can land here in parallel, so they need synchronization.
+	// The cache fields below are populated on the first validate-token call
+	// and refreshed when the cache expires. Multiple S3 requests can land here
+	// in parallel. fetchMu is held while the provider is asked, and guards
+	// resolvedJWKSUri and discoveryFailed. jwksCache and jwksFetchedAt change
+	// with both locks held, so that mu, which a token with a cached key needs,
+	// is never held during a request to the provider.
+	fetchMu         sync.Mutex
 	mu              sync.RWMutex
 	jwksCache       *JWKS
 	jwksFetchedAt   time.Time
@@ -180,7 +183,7 @@ func splitPolicyClaimString(s string) []string {
 // though the original casing is preserved on the value side). Without this
 // an IDP whose claim casing drifts from the operator's allowlist string
 // would fail in surprising ways.
-func filterPrincipalTags(tags map[string]string, allowed []string) map[string]string {
+func filterPrincipalTags(tags map[string]interface{}, allowed []string) map[string]interface{} {
 	if len(tags) == 0 {
 		return nil
 	}
@@ -191,7 +194,7 @@ func filterPrincipalTags(tags map[string]string, allowed []string) map[string]st
 	for _, k := range allowed {
 		allowSet[strings.ToLower(k)] = struct{}{}
 	}
-	out := make(map[string]string, len(tags))
+	out := make(map[string]interface{}, len(tags))
 	for k, v := range tags {
 		if _, ok := allowSet[strings.ToLower(k)]; ok {
 			out[k] = v
@@ -204,10 +207,10 @@ func filterPrincipalTags(tags map[string]string, allowed []string) map[string]st
 }
 
 // extractPrincipalTags pulls the principal-tags namespace claim out of the
-// JWT claim map. Only string values survive — everything else is dropped to
-// avoid surfacing structured data into a flat policy condition key. Returns
-// nil when the claim is absent or empty.
-func extractPrincipalTags(claims map[string]interface{}) map[string]string {
+// JWT claim map. AWS has one value for a tag, which a token can have in a list.
+// A tag with several keeps each of them: a Deny can be for any. Returns nil when
+// the claim is absent or empty.
+func extractPrincipalTags(claims map[string]interface{}) map[string]interface{} {
 	raw, ok := claims[PrincipalTagsClaim]
 	if !ok {
 		return nil
@@ -216,21 +219,18 @@ func extractPrincipalTags(claims map[string]interface{}) map[string]string {
 	if !ok || len(obj) == 0 {
 		return nil
 	}
-	out := make(map[string]string, len(obj))
+	out := make(map[string]interface{}, len(obj))
 	for k, v := range obj {
-		switch s := v.(type) {
-		case string:
-			out[k] = s
-		case []interface{}:
-			// Multi-value tag: AWS condition keys carry only a single value, so
-			// take the first stringy element. Multi-value matching can land
-			// later if a real customer needs it.
-			for _, e := range s {
-				if str, ok := e.(string); ok {
-					out[k] = str
-					break
-				}
+		switch tag := ClaimAttribute(v).(type) {
+		case nil:
+		case []string:
+			if len(tag) == 1 {
+				out[k] = tag[0]
+			} else {
+				out[k] = tag
 			}
+		default:
+			out[k] = tag
 		}
 	}
 	if len(out) == 0 {
@@ -354,6 +354,14 @@ func (p *OIDCProvider) GetIssuer() string {
 	return p.config.Issuer
 }
 
+// GetConfig returns a copy of the provider's configuration
+func (p *OIDCProvider) GetConfig() OIDCConfig {
+	if p.config == nil {
+		return OIDCConfig{}
+	}
+	return *p.config
+}
+
 // GetRoleMapping returns the configured claim-to-role mapping, or nil
 func (p *OIDCProvider) GetRoleMapping() *providers.RoleMapping {
 	if p.config == nil {
@@ -466,10 +474,10 @@ func (p *OIDCProvider) validateConfig(config *OIDCConfig) error {
 	return nil
 }
 
-// allowedAudiences returns the merged list of acceptable audiences for this
+// AllowedAudiences returns the merged list of acceptable audiences for this
 // provider. Both the singular ClientID and the plural ClientIDs are honoured;
 // duplicates collapse silently.
-func (p *OIDCProvider) allowedAudiences() []string {
+func (p *OIDCProvider) AllowedAudiences() []string {
 	if p.config == nil {
 		return nil
 	}
@@ -530,21 +538,13 @@ func (p *OIDCProvider) Authenticate(ctx context.Context, token string) (*provide
 	// Map claims to roles using configured role mapping
 	roles := p.mapClaimsToRolesWithConfig(claims)
 
-	// Create attributes map and add roles
-	attributes := make(map[string]string)
-	if len(roles) > 0 {
-		// Store roles as a comma-separated string in attributes
-		attributes["roles"] = strings.Join(roles, ",")
-	}
-
 	// Store all additional claims as attributes
+	attributes := make(map[string]interface{})
 	processedClaims := map[string]struct{}{
 		// user / business claims already handled elsewhere
-		"sub":    {},
-		"email":  {},
-		"name":   {},
-		"groups": {},
-		"roles":  {},
+		"sub":   {},
+		"email": {},
+		"name":  {},
 		// standard structural OIDC/JWT claims that should not be exposed as attributes
 		"iss": {},
 		"aud": {},
@@ -554,13 +554,13 @@ func (p *OIDCProvider) Authenticate(ctx context.Context, token string) (*provide
 		"jti": {},
 	}
 	for key, value := range claims.Claims {
+		// Tags come from PrincipalTagsClaim only, where the allowlist applies.
+		if strings.HasPrefix(strings.ToLower(key), "aws:principaltag/") {
+			continue
+		}
 		if _, isProcessed := processedClaims[key]; !isProcessed {
-			if strValue, ok := value.(string); ok {
-				attributes[key] = strValue
-			} else if jsonValue, err := json.Marshal(value); err == nil {
-				attributes[key] = string(jsonValue)
-			} else {
-				glog.Warningf("failed to marshal claim %q to JSON for OIDC attributes: %v", key, err)
+			if attribute := ClaimAttribute(value); attribute != nil {
+				attributes[key] = attribute
 			}
 		}
 	}
@@ -586,6 +586,65 @@ func (p *OIDCProvider) Authenticate(ctx context.Context, token string) (*provide
 	}
 
 	return identity, nil
+}
+
+// ClaimAttribute returns a claim as policies compare it: as text, a list as the text of each of its
+// values, and nil if it has none. It is never a bool, which would pass for a flag that the server
+// sets. Objects, and lists in a list, are JSON. Numbers have to be a json.Number to be exact.
+func ClaimAttribute(claim interface{}) interface{} {
+	switch v := claim.(type) {
+	case nil:
+		return nil
+	case string:
+		return v
+	case []interface{}:
+		var values []string
+		for _, item := range v {
+			switch item := item.(type) {
+			case nil:
+			case string:
+				values = append(values, item)
+			default:
+				values = append(values, claimJSON(item))
+			}
+		}
+		if len(values) == 0 {
+			return nil
+		}
+		return values
+	}
+	return claimJSON(claim)
+}
+
+// claimJSON returns a claim, which was decoded from JSON, as JSON. A number such as 1e6 or 7.0 is
+// written as encoding/json writes it, a whole number with each of its digits.
+func claimJSON(claim interface{}) string {
+	text, _ := json.Marshal(plainNumbers(claim))
+	return string(text)
+}
+
+func plainNumbers(claim interface{}) interface{} {
+	switch v := claim.(type) {
+	case json.Number:
+		if strings.ContainsAny(v.String(), ".eE") {
+			if value, err := v.Float64(); err == nil {
+				return value
+			}
+		}
+	case []interface{}:
+		items := make([]interface{}, len(v))
+		for i, item := range v {
+			items[i] = plainNumbers(item)
+		}
+		return items
+	case map[string]interface{}:
+		members := make(map[string]interface{}, len(v))
+		for name, member := range v {
+			members[name] = plainNumbers(member)
+		}
+		return members
+	}
+	return claim
 }
 
 // GetUserInfo retrieves user information from the UserInfo endpoint
@@ -651,7 +710,9 @@ func (p *OIDCProvider) getUserInfoWithToken(ctx context.Context, userID, accessT
 
 	// Parse JSON response
 	var userInfo map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&userInfo); err != nil {
+	decoder := json.NewDecoder(resp.Body)
+	decoder.UseNumber()
+	if err := decoder.Decode(&userInfo); err != nil {
 		return nil, fmt.Errorf("failed to decode UserInfo response: %v", err)
 	}
 
@@ -708,7 +769,7 @@ func (p *OIDCProvider) ValidateToken(ctx context.Context, token string) (*provid
 		default:
 			return nil, fmt.Errorf("unsupported signing method: %v", token.Header["alg"])
 		}
-	}, jwt.WithExpirationRequired())
+	}, jwt.WithExpirationRequired(), jwt.WithJSONNumber())
 
 	if err != nil {
 		// Use JWT library's typed errors for robust error checking
@@ -732,7 +793,7 @@ func (p *OIDCProvider) ValidateToken(ctx context.Context, token string) (*provid
 	// Per RFC 7519, aud can be either a string or an array of strings.
 	// Multiple client IDs are supported per AWS IAM CreateOpenIDConnectProvider
 	// semantics: any one match in the allowlist accepts the token.
-	allowed := p.allowedAudiences()
+	allowed := p.AllowedAudiences()
 	allowedSet := make(map[string]struct{}, len(allowed))
 	for _, a := range allowed {
 		allowedSet[a] = struct{}{}
@@ -792,8 +853,8 @@ func (p *OIDCProvider) ValidateToken(ctx context.Context, token string) (*provid
 			case float64:
 				*target = time.Unix(int64(v), 0)
 			case json.Number:
-				if intVal, err := v.Int64(); err == nil {
-					*target = time.Unix(intVal, 0)
+				if seconds, err := v.Float64(); err == nil {
+					*target = time.Unix(int64(seconds), 0)
 				}
 			}
 		}
@@ -870,8 +931,8 @@ func (p *OIDCProvider) mapClaimsToRolesWithConfig(claims *providers.TokenClaims)
 
 // getPublicKey retrieves the public key for the given key ID from JWKS.
 // Cache hits use the read lock so concurrent token validations don't
-// serialize on JWKS lookup. Misses and expirations promote to the write
-// lock so the JWKS fetch + cache write happens once per refresh cycle.
+// serialize on JWKS lookup. Misses and expirations take the fetch lock
+// so the JWKS fetch + cache write happens once per refresh cycle.
 func (p *OIDCProvider) getPublicKey(ctx context.Context, kid string) (interface{}, error) {
 	// Fast path: read lock and look in cache.
 	p.mu.RLock()
@@ -886,10 +947,10 @@ func (p *OIDCProvider) getPublicKey(ctx context.Context, kid string) (interface{
 	}
 	p.mu.RUnlock()
 
-	// Slow path: take the write lock for the (re)fetch + retry. Re-check the
-	// cache under the write lock in case another goroutine already refreshed.
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	// Slow path: take the fetch lock for the (re)fetch + retry. Re-check the
+	// cache under it in case another goroutine already refreshed.
+	p.fetchMu.Lock()
+	defer p.fetchMu.Unlock()
 
 	cacheValid := p.jwksCache != nil && (p.jwksFetchedAt.IsZero() || time.Since(p.jwksFetchedAt) <= p.jwksTTL)
 	if !cacheValid {
@@ -925,7 +986,7 @@ type discoveryDocument struct {
 }
 
 // resolveJWKSUriLocked determines the JWKS URI for the provider. The caller
-// must hold p.mu (write lock); the function reads/writes p.resolvedJWKSUri
+// must hold p.fetchMu; the function reads/writes p.resolvedJWKSUri
 // and p.discoveryFailed without taking the lock itself.
 //
 // Order of resolution:
@@ -1015,17 +1076,17 @@ func (p *OIDCProvider) fetchDiscoveryJWKSUri(ctx context.Context, discoveryURL s
 }
 
 // fetchJWKS is a thin wrapper around fetchJWKSLocked that acquires the
-// write lock. Used by tests; production callers in getPublicKey already
+// fetch lock. Used by tests; production callers in getPublicKey already
 // hold the lock and call fetchJWKSLocked directly.
 func (p *OIDCProvider) fetchJWKS(ctx context.Context) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.fetchMu.Lock()
+	defer p.fetchMu.Unlock()
 	return p.fetchJWKSLocked(ctx)
 }
 
 // fetchJWKSLocked fetches the JWKS from the provider. The caller must hold
-// p.mu (write lock); the function writes p.jwksCache and p.jwksFetchedAt
-// without taking the lock itself.
+// p.fetchMu; the function takes p.mu only to replace p.jwksCache and
+// p.jwksFetchedAt.
 //
 // Each fetch reattempts discovery if the previous attempt failed: a
 // transient 5xx that flipped discoveryFailed at startup shouldn't lock the
@@ -1060,8 +1121,10 @@ func (p *OIDCProvider) fetchJWKSLocked(ctx context.Context) error {
 		return fmt.Errorf("failed to decode JWKS response: %v", err)
 	}
 
+	p.mu.Lock()
 	p.jwksCache = &jwks
 	p.jwksFetchedAt = time.Now()
+	p.mu.Unlock()
 	glog.V(3).Infof("Fetched JWKS with %d keys from %s", len(jwks.Keys), jwksURL)
 	return nil
 }
@@ -1158,7 +1221,7 @@ func (p *OIDCProvider) parseECKey(key *JWK) (*ecdsa.PublicKey, error) {
 func (p *OIDCProvider) mapUserInfoToIdentity(userInfo map[string]interface{}) *providers.ExternalIdentity {
 	identity := &providers.ExternalIdentity{
 		Provider:   p.name,
-		Attributes: make(map[string]string),
+		Attributes: make(map[string]interface{}),
 	}
 
 	// Map standard OIDC claims
@@ -1222,10 +1285,8 @@ func (p *OIDCProvider) mapUserInfoToIdentity(userInfo map[string]interface{}) *p
 	// Store all additional claims as attributes
 	for key, value := range userInfo {
 		if key != "sub" && key != "email" && key != "name" && key != "groups" {
-			if strValue, ok := value.(string); ok {
-				identity.Attributes[key] = strValue
-			} else if jsonValue, err := json.Marshal(value); err == nil {
-				identity.Attributes[key] = string(jsonValue)
+			if attribute := ClaimAttribute(value); attribute != nil {
+				identity.Attributes[key] = attribute
 			}
 		}
 	}

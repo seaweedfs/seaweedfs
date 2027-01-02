@@ -1435,9 +1435,9 @@ var errSnapshotGenUnnamed = errors.New(`json: unknown field "gen"`)
 
 // deleteSnapshotOperation admits one delete operation for name and runs it.
 // A run that finds the previous delete's intent not yet consumed (busy) or
-// HEAD moved leaves the operation resumable: the holder kicks its cleaning
-// and resumes the same operation, within holderDeleteResume, so its own
-// request never leaves it stalled.
+// HEAD moved leaves the operation resumable: the holder kicks its cleaning,
+// again only while an intent waits for it, and resumes the same operation,
+// within holderDeleteResume, so its own request never leaves it stalled.
 func (c *chunkControl) deleteSnapshotOperation(ctx context.Context, volumeID string, v chunkstore.VolumeRef, st *chunkstore.LayoutStore, name string) error {
 	id, err := newHolderDeleteID()
 	if err != nil {
@@ -1448,7 +1448,7 @@ func (c *chunkControl) deleteSnapshotOperation(ctx context.Context, volumeID str
 		return err
 	}
 	end := time.Now().Add(holderDeleteResume)
-	for {
+	for try := 0; ; try++ {
 		if op.State == "refused" {
 			return &chunkstore.CatalogError{Code: op.ErrorCode, Message: op.ErrorMessage}
 		}
@@ -1466,7 +1466,15 @@ func (c *chunkControl) deleteSnapshotOperation(ctx context.Context, volumeID str
 			}
 			return runErr
 		}
-		c.p.KickMaintenance(volumeID)
+		// A pass moves HEAD itself, so one for every try would refuse them all.
+		kick := try == 0
+		if !kick {
+			h, _, err := st.ReadHead(ctx)
+			kick = err == nil && h.List != nil
+		}
+		if kick {
+			c.p.KickMaintenance(volumeID)
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

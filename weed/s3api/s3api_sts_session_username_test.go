@@ -210,7 +210,7 @@ func TestExplicitDenyCheckSeesIdentityClaims(t *testing.T) {
 	denied := func(team string) bool {
 		identity := &Identity{Name: "alice", PolicyNames: []string{"DenyEngAssume"}, Claims: map[string]interface{}{"aws:PrincipalTag/team": team}}
 		req := httptest.NewRequest(http.MethodPost, "http://sts.seaweedfs.test/", nil)
-		return iam.isActionExplicitlyDeniedByIAM(req, identity, "arn:aws:iam::"+defaultAccountID+":user/alice", "sts:AssumeRole", roleArn)
+		return iam.isActionExplicitlyDeniedByIAM(req, identity, "arn:aws:iam::"+defaultAccountID+":user/alice", "sts:AssumeRole", roleArn, false)
 	}
 
 	assert.True(t, denied("eng"))

@@ -7,6 +7,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -91,9 +92,10 @@ func TestInlinePoliciesForASessionWithoutARoleID(t *testing.T) {
 		require.NoError(t, err)
 		return token
 	}
+	carried := []string{"S3ReadOnlyPolicy"}
 	check := func(roleName string) (allowed, denied bool) {
 		t.Helper()
-		token, carried := session(roleName), []string{"S3ReadOnlyPolicy"}
+		token := session(roleName)
 		allowed, err := m.IsActionAllowed(ctx, &ActionRequest{Principal: principal, Action: "s3:GetObject", Resource: resource, SessionToken: token, PolicyNames: carried})
 		require.NoError(t, err)
 		denied, err = m.IsPrincipalActionExplicitlyDenied(ctx, principal, "s3:GetObject", resource, carried, token, nil, nil)
@@ -110,8 +112,11 @@ func TestInlinePoliciesForASessionWithoutARoleID(t *testing.T) {
 	allowed, denied = check("S3ReadOnlyRole")
 	assert.True(t, !allowed && denied, "with an inline Deny")
 
-	allowed, denied = check("DeletedRole")
-	assert.True(t, allowed && !denied, "a session that is not bound to its role outlives it")
+	token := session("DeletedRole")
+	_, err := m.IsActionAllowed(ctx, &ActionRequest{Principal: principal, Action: "s3:GetObject", Resource: resource, SessionToken: token, PolicyNames: carried})
+	assert.ErrorIs(t, err, ErrSessionRoleGone, "the session ends with its role")
+	_, err = m.IsPrincipalActionExplicitlyDenied(ctx, principal, "s3:GetObject", resource, carried, token, nil, nil)
+	assert.ErrorIs(t, err, ErrSessionRoleGone, "the session ends with its role")
 }
 
 // A request with an OIDC token has the role as its principal. The policies of the role
@@ -224,15 +229,107 @@ func TestAnInvalidInlinePolicyIsNotStored(t *testing.T) {
 }
 
 // What a caller does to a role it got does not change the stored one.
-func TestACopiedRoleHasInlinePoliciesOfItsOwn(t *testing.T) {
+func TestACopiedRoleHasInlinePoliciesAndTagsOfItsOwn(t *testing.T) {
 	for name, copyRole := range map[string]func(*RoleDefinition) *RoleDefinition{
 		"memory store": copyRoleDefinition,
 		"cache":        genericCopyRoleDefinition,
 	} {
-		stored := &RoleDefinition{InlinePolicies: map[string]*policy.PolicyDocument{"read": statementPolicy("Allow", "s3:GetObject", "*")}}
+		stored := &RoleDefinition{
+			InlinePolicies: map[string]*policy.PolicyDocument{"read": statementPolicy("Allow", "s3:GetObject", "*")},
+			Tags:           []*iam_pb.UserTag{{Key: "team"}},
+		}
 		copied := copyRole(stored)
 		assert.Equal(t, stored.InlinePolicies, copied.InlinePolicies, name)
+		assert.Equal(t, stored.Tags, copied.Tags, name)
 		delete(copied.InlinePolicies, "read")
+		copied.Tags[0] = nil
 		assert.Contains(t, stored.InlinePolicies, "read", name)
+		assert.NotNil(t, stored.Tags[0], name)
+	}
+}
+
+// A session from a web identity does not carry the names of the role's attached
+// policies. What they deny is denied to it all the same.
+func TestAttachedDenyOfTheRoleOfAWebIdentitySession(t *testing.T) {
+	ctx := context.Background()
+	m := setupIntegratedIAMSystem(t)
+	resp, err := m.AssumeRoleWithWebIdentity(ctx, &sts.AssumeRoleWithWebIdentityRequest{
+		RoleArn:          "arn:aws:iam::role/S3ReadOnlyRole",
+		WebIdentityToken: createTestJWT(t, "https://test-issuer.com", "test-user-123", "test-signing-key"),
+		RoleSessionName:  "attached-test",
+	})
+	require.NoError(t, err)
+	session, err := m.stsService.ValidateSessionToken(ctx, resp.Credentials.SessionToken)
+	require.NoError(t, err)
+	require.Empty(t, session.Policies)
+	require.NoError(t, m.CreatePolicy(ctx, "", "no-secrets", statementPolicy("Deny", "s3:*", "arn:aws:s3:::bucket/secret/*")))
+	require.NoError(t, m.UpdateRole(ctx, "S3ReadOnlyRole", func(role *RoleDefinition) (*RoleDefinition, error) {
+		role.AttachedPolicies = append(role.AttachedPolicies, "no-secrets")
+		return role, nil
+	}))
+	for resource, want := range map[string]bool{"arn:aws:s3:::bucket/secret/key": true, "arn:aws:s3:::bucket/public/key": false} {
+		denied, err := m.IsPrincipalActionExplicitlyDenied(ctx, resp.AssumedRoleUser.Arn, "s3:GetObject", resource, session.Policies, resp.Credentials.SessionToken, nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, want, denied, resource)
+	}
+}
+
+// A request of a session is decided on one version of its role, also when the role
+// changes after the names of its attached policies were read.
+func TestRoleChangesDuringARequest(t *testing.T) {
+	ctx := context.Background()
+	m := setupIntegratedIAMSystem(t)
+	const resource, principal = "arn:aws:s3:::bucket/key", "arn:aws:sts::000000000000:assumed-role/Changing/s1"
+	sessionId, err := sts.GenerateSessionId()
+	require.NoError(t, err)
+	token, err := m.stsService.GetTokenGenerator().GenerateJWTWithClaims(sts.NewSTSSessionClaims(sessionId, m.stsService.Config.Issuer, time.Now().Add(time.Hour)).
+		WithSessionName("s1").WithRoleInfo("arn:aws:iam::role/Changing", principal, principal))
+	require.NoError(t, err)
+
+	for name, tt := range map[string]struct {
+		role *RoleDefinition
+		want bool
+	}{
+		"policy detached, with its inline Deny gone": {&RoleDefinition{}, false},
+		"policy replaced by an inline one":           {&RoleDefinition{InlinePolicies: map[string]*policy.PolicyDocument{"read": statementPolicy("Allow", "s3:GetObject", "*")}}, true},
+		"policy still attached":                      {&RoleDefinition{AttachedPolicies: []string{"S3ReadOnlyPolicy"}}, true},
+	} {
+		require.NoError(t, m.CreateRole(ctx, "", "Changing", tt.role))
+		allowed, err := m.IsActionAllowed(ctx, &ActionRequest{Principal: principal, Action: "s3:GetObject", Resource: resource, SessionToken: token, PolicyNames: []string{"S3ReadOnlyPolicy"}})
+		require.NoError(t, err)
+		assert.Equal(t, tt.want, allowed, name)
+	}
+}
+
+// The principal of a session ends the role's name at the first slash. The session has
+// the policies of its own role, also when that has none.
+func TestSessionOfARoleWithASlashInItsName(t *testing.T) {
+	ctx := context.Background()
+	m := setupIntegratedIAMSystem(t)
+	const principal = "arn:aws:sts::000000000000:assumed-role/team/app/s1"
+	sessionId, err := sts.GenerateSessionId()
+	require.NoError(t, err)
+	token, err := m.stsService.GetTokenGenerator().GenerateJWTWithClaims(sts.NewSTSSessionClaims(sessionId, m.stsService.Config.Issuer, time.Now().Add(time.Hour)).
+		WithSessionName("s1").WithRoleInfo("arn:aws:iam::role/team/app", principal, principal))
+	require.NoError(t, err)
+
+	attached := &RoleDefinition{AttachedPolicies: []string{"S3ReadOnlyPolicy"}}
+	for name, tt := range map[string]struct {
+		app, team *RoleDefinition
+		want      bool
+	}{
+		"only the role of the shorter name has a policy": {&RoleDefinition{}, attached, false},
+		"only its own role has a policy":                 {attached, &RoleDefinition{}, true},
+	} {
+		for roleName, role := range map[string]*RoleDefinition{"team/app": tt.app, "team": tt.team} {
+			role = copyRoleDefinition(role)
+			role.RoleName = roleName
+			require.NoError(t, m.roleStore.StoreRole(ctx, "", roleName, role))
+		}
+		for _, carried := range [][]string{nil, {"S3ReadOnlyPolicy"}} {
+			allowed, err := m.IsActionAllowed(ctx, &ActionRequest{Principal: principal, Action: "s3:GetObject", Resource: "arn:aws:s3:::bucket/key", SessionToken: token, PolicyNames: carried})
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, allowed, "%s, the session names %v", name, carried)
+		}
 	}
 }

@@ -33,6 +33,7 @@ func (ms *MasterServer) lookupVolumeId(vids []string, collection string) (volume
 }
 
 // If "fileId" is provided, this returns the fileId location and a JWT to update or delete the file.
+// With "cm=true" the JWT also allows storing the file as a chunk manifest.
 // If "volumeId" is provided, this only returns the volumeId location
 func (ms *MasterServer) dirLookupHandler(w http.ResponseWriter, r *http.Request) {
 	vid := r.FormValue("volumeId")
@@ -68,7 +69,8 @@ func (ms *MasterServer) dirLookupHandler(w http.ResponseWriter, r *http.Request)
 	} else {
 		forRead := r.FormValue("read")
 		isRead := forRead == "yes"
-		ms.maybeAddJwtAuthorization(w, fileId, !isRead)
+		isChunkManifest, _ := strconv.ParseBool(r.FormValue("cm"))
+		ms.maybeAddJwtAuthorization(w, fileId, !isRead, isChunkManifest)
 	}
 	writeJsonQuiet(w, r, httpStatus, location)
 }
@@ -84,6 +86,14 @@ func (ms *MasterServer) findVolumeLocation(collection, vid string) operation.Loo
 			err = fmt.Errorf("unknown volume id %s", vid)
 		} else {
 			machines := ms.Topo.Lookup(collection, volumeId)
+			if len(machines) == 0 {
+				// a collection with normal volumes answers for those only
+				if shards, found := ms.Topo.LookupEcShards(volumeId); found {
+					for _, nodes := range shards.Locations {
+						machines = append(machines, nodes...)
+					}
+				}
+			}
 			// a write placed in a collection being deleted is lost, while
 			// deleting a needle there costs nothing
 			fenced := len(machines) > 0 && ms.Topo.IsVolumeFenced(volumeId)
@@ -254,7 +264,7 @@ func (ms *MasterServer) dirAssignHandler(w http.ResponseWriter, r *http.Request)
 			}
 			continue
 		} else {
-			ms.maybeAddJwtAuthorization(w, fid, true)
+			ms.maybeAddJwtAuthorization(w, lastFileId(fid, requestedCount), true, false)
 			dn := dnList.Head()
 			if dn == nil {
 				continue
@@ -269,7 +279,7 @@ func (ms *MasterServer) dirAssignHandler(w http.ResponseWriter, r *http.Request)
 	// once more before shedding.
 	if fid, count, dnList, _, err := ms.Topo.PickForWrite(requestedCount, option, vl, expectedDataSize); err == nil {
 		if dn := dnList.Head(); dn != nil {
-			ms.maybeAddJwtAuthorization(w, fid, true)
+			ms.maybeAddJwtAuthorization(w, lastFileId(fid, requestedCount), true, false)
 			writeJsonQuiet(w, r, http.StatusOK, operation.AssignResult{Fid: fid, Url: dn.Url(), PublicUrl: dn.PublicUrl, Count: count})
 			return
 		}
@@ -306,15 +316,24 @@ func writeWarmingUp(w http.ResponseWriter, r *http.Request, remaining time.Durat
 	})
 }
 
-func (ms *MasterServer) maybeAddJwtAuthorization(w http.ResponseWriter, fileId string, isWrite bool) {
+// writeJwt signs a JWT for writing fileId, also as a chunk manifest if asked.
+func (ms *MasterServer) writeJwt(fileId string, isChunkManifest bool) security.EncodedJwt {
+	if isChunkManifest {
+		signingKey, _, expiresAfterSec := ms.guard.ChunkManifestKeys()
+		return security.GenJwtForChunkManifest(signingKey, expiresAfterSec, fileId)
+	}
+	return security.GenJwtForVolumeServer(ms.guard.SigningKey(), ms.guard.ExpiresAfterSec(), fileId)
+}
+
+func (ms *MasterServer) maybeAddJwtAuthorization(w http.ResponseWriter, fileId string, isWrite, isChunkManifest bool) {
 	if fileId == "" {
 		return
 	}
 	var encodedJwt security.EncodedJwt
 	if isWrite {
-		encodedJwt = security.GenJwtForVolumeServer(ms.guard.SigningKey(), ms.guard.ExpiresAfterSec(), baseFid(fileId))
+		encodedJwt = ms.writeJwt(fileId, isChunkManifest)
 	} else {
-		encodedJwt = security.GenJwtForVolumeServer(ms.guard.ReadSigningKey(), ms.guard.ReadExpiresAfterSec(), baseFid(fileId))
+		encodedJwt = security.GenJwtForVolumeServer(ms.guard.ReadSigningKey(), ms.guard.ReadExpiresAfterSec(), fileId)
 	}
 	if encodedJwt == "" {
 		return

@@ -70,6 +70,7 @@ func (s StateMachine) Save() ([]byte, error) {
 	}
 	state.FileIdCeiling = s.topo.FileIdCeiling()
 	state.BucketShards = s.topo.BucketShards.Table()
+	state.BucketNames = s.topo.BucketNames.Table()
 	glog.V(1).Infof("Save raft state %+v", state)
 	return json.Marshal(state)
 }
@@ -92,6 +93,7 @@ func (s StateMachine) Recovery(data []byte) error {
 	s.topo.SetStartedAt(state.StartedAt)
 	s.topo.RaiseFileIdCeiling(state.FileIdCeiling, "")
 	s.topo.BucketShards.Restore(state.BucketShards)
+	s.topo.BucketNames.Restore(state.BucketNames)
 	if err := s.topo.PersistMaxVolumeId(state.MaxVolumeId); err != nil {
 		glog.Warningf("persist max volume id %d: %v", state.MaxVolumeId, err)
 	}
@@ -120,6 +122,7 @@ func (s *StateMachine) Apply(l *hashicorpRaft.Log) interface{} {
 	s.topo.SetStartedAt(state.StartedAt)
 	s.topo.RaiseFileIdCeiling(state.FileIdCeiling, state.FileIdCeilingBy)
 	s.topo.BucketShards.Apply(&state)
+	s.topo.BucketNames.Apply(state.BucketNamesChange)
 	if err := s.topo.PersistMaxVolumeId(state.MaxVolumeId); err != nil {
 		glog.Warningf("persist max volume id %d: %v", state.MaxVolumeId, err)
 	}
@@ -139,6 +142,7 @@ func (s *StateMachine) Snapshot() (hashicorpRaft.FSMSnapshot, error) {
 	}
 	state.FileIdCeiling = s.topo.FileIdCeiling()
 	state.BucketShards = s.topo.BucketShards.Table()
+	state.BucketNames = s.topo.BucketNames.Table()
 	return state, nil
 }
 

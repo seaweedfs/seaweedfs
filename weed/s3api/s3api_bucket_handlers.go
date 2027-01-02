@@ -1,18 +1,18 @@
 package s3api
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -26,14 +26,18 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/s3"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // A bucket creation lists collections. The RPC carried no deadline, so a
@@ -154,18 +158,26 @@ func decodeContinuationToken(token string) (string, error) {
 }
 
 // bucketVisibleToIdentity reports whether ListBuckets should include the bucket:
-// the identity owns it or has explicit permission to list it.
-func (s3a *S3ApiServer) bucketVisibleToIdentity(r *http.Request, bucket, owner string, identity *Identity) bool {
+// the identity owns it or has explicit permission to list it. It is an error if
+// the bucket cannot be read to decide that.
+func (s3a *S3ApiServer) bucketVisibleToIdentity(r *http.Request, bucket, owner string, identity *Identity) (bool, error) {
 	if !s3a.iam.isEnabled() {
-		return true
+		return true, nil
 	}
+	// The query of ListBuckets is not about the bucket: ?location would name
+	// another action, and its prefix is not one of keys.
+	r = objectKeyPolicyRequest(r, http.MethodGet, bucket, "", "")
 	if !identity.allowsPermissionBoundary(r, s3_constants.ACTION_LIST, bucket, "") {
-		return false
+		return false, nil
 	}
 	if isBucketOwnedByIdentity(owner, identity) {
-		return true
+		return true, nil
 	}
-	return s3a.iam.VerifyActionPermission(r, identity, s3_constants.ACTION_LIST, bucket, "") == s3err.ErrNone
+	errCode := s3a.iam.VerifyActionPermission(r, identity, s3_constants.ACTION_LIST, bucket, "")
+	if errCode == s3err.ErrInternalError {
+		return false, fmt.Errorf("bucket %s cannot be read to check the access to it", bucket)
+	}
+	return errCode == s3err.ErrNone, nil
 }
 
 // scanVisibleBuckets pages through /buckets and collects up to maxBuckets
@@ -186,7 +198,11 @@ func (s3a *S3ApiServer) scanVisibleBuckets(r *http.Request, identity *Identity, 
 			if !entry.IsDirectory || strings.HasPrefix(entry.Name, ".") {
 				continue
 			}
-			if !s3a.bucketVisibleToIdentity(r, entry.Name, bucketEntryOwner(entry), identity) {
+			visible, err := s3a.bucketVisibleToIdentity(r, entry.Name, bucketEntryOwner(entry), identity)
+			if err != nil {
+				return nil, "", err
+			}
+			if !visible {
 				continue
 			}
 			buckets = append(buckets, ListAllMyBucketsEntry{
@@ -213,7 +229,7 @@ func (s3a *S3ApiServer) scanVisibleBuckets(r *http.Request, identity *Identity, 
 //
 // Ownership rules:
 // - Admin users: considered owners of all buckets
-// - Non-admin users: own buckets whose owner id matches identity.Name
+// - Non-admin users: own buckets whose owner id matches identity.Name or formerOwnerID
 // - Buckets without owner metadata are not owned by anyone (except admins)
 func isBucketOwnedByIdentity(owner string, identity *Identity) bool {
 	if identity == nil {
@@ -227,7 +243,7 @@ func isBucketOwnedByIdentity(owner string, identity *Identity) bool {
 
 	// Non-admin users with no name cannot own buckets.
 	// This prevents misconfigured identities from matching buckets with empty owner IDs.
-	return identity.Name != "" && identity.Name == owner
+	return owner != "" && (owner == identity.Name || owner == identity.formerOwnerID)
 }
 
 func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request) {
@@ -256,12 +272,21 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	// Get authenticated identity from context (secure, cannot be spoofed)
 	currentIdentityId := s3_constants.GetIdentityNameFromContext(r)
 
+	if _, errCode := putObjectACLValue(r, nil, s3_constants.AmzCannedAcl); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
 	// Parse any requested bucket ACL (canned ACL or grant headers) up front so it
 	// can be validated, persisted on creation, and factored into the already-exists
 	// response. A "private" canned ACL is the default and counts as no explicit ACL.
 	requestHasACL := hasExplicitBucketACL(r)
 
 	// Object Lock is set in the same call that creates the bucket.
+	if onlyInQuery(r, s3_constants.AmzBucketObjectLockEnabled) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+		return
+	}
 	objectLockEnabled := strings.EqualFold(r.Header.Get(s3_constants.AmzBucketObjectLockEnabled), "true")
 
 	// Whether ACLs count in the bucket, and who owns what others upload.
@@ -274,6 +299,11 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidBucketAclWithObjectOwnership)
 		return
 	}
+	tags, errCode := newBucketTags(r)
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	// As in AWS, s3:CreateBucket alone does not allow these settings.
 	var subresources []string
 	if ownership != "" {
@@ -284,6 +314,9 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	}
 	if objectLockEnabled {
 		subresources = append(subresources, "object-lock", "versioning")
+	}
+	if len(tags) > 0 {
+		subresources = append(subresources, "tagging")
 	}
 	if s3a.iam.isEnabled() {
 		for _, subresource := range subresources {
@@ -310,6 +343,15 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			aclGrantsBytes = grantsBytes
+		}
+	}
+
+	var metadataBytes []byte
+	if len(tags) > 0 {
+		if metadataBytes, err = (&BucketMetadata{Tags: tags}).marshal(); err != nil {
+			glog.Errorf("PutBucketHandler: tags of %s: %v", bucket, err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+			return
 		}
 	}
 
@@ -357,8 +399,10 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 
 	// If collection exists but bucket directory doesn't, this is an inconsistent state
 	// that can occur when a previous bucket deletion partially completed (collection
-	// deletion failed but directory deletion succeeded, or volumes were recreated).
-	// Recover by proceeding to create the missing bucket directory.
+	// deletion failed but directory deletion succeeded, or volumes were recreated),
+	// or another client uses a collection of that name.
+	// Proceed to create the missing bucket directory. The filer keeps the collection
+	// when this bucket is deleted.
 	if collectionExists {
 		glog.Warningf("PutBucketHandler: collection exists but bucket directory missing for %s, recovering by creating bucket directory", bucket)
 	}
@@ -371,6 +415,7 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	// This ensures Object Lock configuration is set in the same CreateEntry call,
 	// preventing race conditions where the bucket exists without Object Lock enabled
 	var bucketCrtime int64
+	formerNs := s3a.bucketCopies.get(bucket).stamp()
 	if err := s3a.mkdirExclusive(s3a.option.BucketsPath, bucket, func(entry *filer_pb.Entry) {
 		bucketCrtime = entry.Attributes.Crtime
 
@@ -391,6 +436,10 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 				entry.Extended = make(map[string][]byte)
 			}
 			entry.Extended[s3_constants.ExtOwnershipKey] = []byte(ownership)
+		}
+
+		if len(metadataBytes) > 0 {
+			entry.Content = metadataBytes
 		}
 
 		// Set Object Lock configuration atomically during bucket creation
@@ -428,14 +477,17 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 				s3err.WriteErrorResponse(w, r, s3err.ErrBucketAlreadyExists)
 				return
 			}
-			if s3a.bucketConfigCache != nil {
-				s3a.bucketConfigCache.RemoveNegativeCache(bucket)
-			}
+			s3a.rereadBucket(bucket, 0)
 			errCode := s3a.existingBucketError(r, bucket, currentIdentityId, requestHasACL)
 			if errCode == s3err.ErrBucketAlreadyOwnedByYou {
 				s3a.healBucketOwnerIndex(bucket, currentIdentityId)
 			}
 			s3err.WriteErrorResponse(w, r, errCode)
+			return
+		}
+		if errors.Is(err, filer_pb.ErrBucketNameTaken) {
+			glog.V(1).Infof("PutBucketHandler: %v", err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrBucketAlreadyExists)
 			return
 		}
 		glog.Errorf("PutBucketHandler mkdir: %v", err)
@@ -454,14 +506,9 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Remove bucket from negative cache after successful creation
-	if s3a.bucketConfigCache != nil {
-		s3a.bucketConfigCache.RemoveNegativeCache(bucket)
-	}
-	// The table bucket check above cached the name as not found here as well.
-	if s3a.bucketRegistry != nil {
-		s3a.bucketRegistry.unMarkNotFound(bucket)
-	}
+	// The checks above cached the name as not found, and what is cached of a
+	// former bucket of this name no longer counts.
+	s3a.rereadBucket(bucket, formerNs)
 
 	// Index the bucket under its owner; the metadata subscription would catch
 	// up eventually, but writing here keeps ListBuckets read-your-writes.
@@ -540,7 +587,7 @@ func (s3a *S3ApiServer) DeleteBucketHandler(w http.ResponseWriter, r *http.Reque
 	}
 
 	if !s3a.option.AllowDeleteBucketNotEmpty {
-		if hasUserObjects, err := s3a.bucketHasUserObjects(bucket); err != nil {
+		if hasUserObjects, err := s3a.bucketHasUserObjects(r.Context(), bucket); err != nil {
 			glog.Errorf("failed to list bucket %s: %v", bucket, err)
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 			return
@@ -555,9 +602,33 @@ func (s3a *S3ApiServer) DeleteBucketHandler(w http.ResponseWriter, r *http.Reque
 	}
 	// The filer resolves and drops the bucket's collection inside the delete;
 	// it keeps a shared one rather than risk another bucket's volumes.
-	err := s3a.rm(r.Context(), s3a.option.BucketsPath, bucket, false, true)
+	holdsLockedObject := false
+	var deleted *filer_pb.DeleteEntryResponse
+	err := retryFilerOp(r.Context(), "rm bucket "+bucket, func() error {
+		return s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			var err error
+			deleted, err = filer_pb.DoRemoveRequest(r.Context(), client, &filer_pb.DeleteEntryRequest{
+				Directory:            s3a.option.BucketsPath,
+				Name:                 bucket,
+				IsDeleteData:         true, // what a kept collection would hold on to
+				IsRecursive:          true,
+				IgnoreRecursiveError: true,
+				// one can be stored behind the checks above
+				RefuseObjectLocked: true,
+			})
+			if holdsLockedObject = status.Code(err) == codes.FailedPrecondition; holdsLockedObject {
+				return nil // an answer: neither sent again nor to another filer
+			}
+			return err
+		})
+	})
 	if err != nil {
+		glog.Errorf("DeleteBucketHandler: delete bucket %s: %v", bucket, err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		return
+	}
+	if holdsLockedObject {
+		s3err.WriteErrorResponse(w, r, s3err.ErrBucketNotEmpty)
 		return
 	}
 
@@ -568,32 +639,176 @@ func (s3a *S3ApiServer) DeleteBucketHandler(w http.ResponseWriter, r *http.Reque
 	}
 
 	// Clean up bucket-related caches, locks, and metrics after successful deletion
-	s3a.invalidateBucketConfigCache(bucket)
+	s3a.removeBucketCopy(bucket, deleted.GetMetadataEvent())
 	stats_collect.DeleteBucketMetrics(bucket)
 
-	// Prune identity actions that were scoped to this bucket via s3.configure.
-	// Use a bounded background context so the cleanup survives client disconnect;
-	// the bucket is already gone and this is best-effort bookkeeping.
-	if s3a.iam != nil {
-		pruneCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if _, err := s3a.iam.PruneBucketFromConfiguration(pruneCtx, bucket); err != nil {
-			glog.Errorf("DeleteBucketHandler: failed to prune IAM actions for bucket %s: %v", bucket, err)
-		}
-		cancel()
-	}
+	s3a.PruneBucketActions(bucket)
 
 	s3err.WriteEmptyResponse(w, r, http.StatusNoContent)
 }
+
+// PruneBucketActions removes the identity actions that were scoped to a deleted
+// bucket via s3.configure. It uses a bounded background context so the cleanup
+// survives client disconnect; the bucket is already gone and this is best-effort
+// bookkeeping.
+func (s3a *S3ApiServer) PruneBucketActions(bucket string) {
+	if s3a.iam == nil {
+		return
+	}
+	if kept, err := s3a.otherBucketHasName(bucket); err != nil || kept {
+		glog.Warningf("keep the IAM actions for bucket %s: another one has its name: %v, error: %v", bucket, kept, err)
+		return
+	}
+	pruneCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := s3a.iam.PruneBucketFromConfiguration(pruneCtx, bucket); err != nil {
+		glog.Errorf("failed to prune IAM actions for deleted bucket %s: %v", bucket, err)
+	}
+}
+
+// otherBucketHasName tells whether a bucket is left after one of the name was
+// deleted: table buckets do not follow the configured folder, so an S3 bucket
+// and a table bucket can share a name, and actions do not say which they mean.
+func (s3a *S3ApiServer) otherBucketHasName(bucket string) (bool, error) {
+	if s3a.option.BucketsPath == s3tables.TablesPath {
+		return false, nil
+	}
+	for _, dir := range []string{s3a.option.BucketsPath, s3tables.TablesPath} {
+		entry, err := s3a.getEntry(dir, bucket)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if dir == s3a.option.BucketsPath || s3tables.IsTableBucketEntry(entry) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// bucketSettleTimeout bounds the wait for filers that disagree about an object.
+const bucketSettleTimeout = 5 * time.Second
 
 // bucketHasUserObjects checks whether a bucket contains any user objects.
 // Empty directories left behind by deleted objects and the .uploads staging
 // folder do not count as user objects; stored versions inside a <key>.versions
 // directory do.
-func (s3a *S3ApiServer) bucketHasUserObjects(bucket string) (bool, error) {
-	return s3a.dirHasUserObjects(s3a.option.BucketsPath + "/" + bucket)
+//
+// Filers with their own stores follow each other with a delay, and an object is
+// written and deleted on the filer that owns its key. So all filers are asked,
+// and an object that its owner does not have is either on its way there or
+// deleted: which one shows when the filers agree. Until then it counts.
+func (s3a *S3ApiServer) bucketHasUserObjects(ctx context.Context, bucket string) (bool, error) {
+	settleCtx, cancel := context.WithTimeout(ctx, bucketSettleTimeout)
+	defer cancel()
+	for {
+		dir, name, err := s3a.findUserObject(ctx, bucket)
+		if err != nil || name == "" {
+			return false, err
+		}
+		object := strings.TrimPrefix(dir+"/"+name, s3a.bucketDir(bucket)+"/")
+		if key, isVersion := strings.CutSuffix(dir, s3_constants.VersionsFolder); isVersion {
+			object = strings.TrimPrefix(key, s3a.bucketDir(bucket)+"/")
+		}
+		owner := s3a.routableWriteOwner(bucket, object)
+		if owner == "" {
+			return true, nil
+		}
+		entry, err := s3a.lookupEntryOnFiler(settleCtx, owner, dir, name)
+		isGone := errors.Is(err, filer_pb.ErrNotFound) || err == nil && entry.IsDirectory && !entry.IsDirectoryKeyObject()
+		if !isGone {
+			return true, nil
+		}
+		select {
+		case <-settleCtx.Done():
+			return true, nil
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
-func (s3a *S3ApiServer) dirHasUserObjects(root string) (bool, error) {
+// findUserObject returns an object that any filer lists in the bucket, or no name.
+func (s3a *S3ApiServer) findUserObject(ctx context.Context, bucket string) (dir, name string, err error) {
+	root := s3a.bucketDir(bucket)
+	dir, name, err = firstUserObject(root, func(dir, startFrom string, limit uint32) ([]*filer_pb.Entry, bool, error) {
+		return s3a.list(dir, "", startFrom, false, limit)
+	})
+	if err != nil || name != "" || s3a.filerClient == nil {
+		return
+	}
+	filers := s3a.filerClient.GetAllFilers()
+	if len(filers) == 1 {
+		return
+	}
+	// The current one too: it may be another than the one listed above.
+	var mu sync.Mutex
+	var asking sync.WaitGroup
+	for _, filer := range filers {
+		if s3a.silentFilers.has(filer) {
+			continue // but not one that was only slow: it may have the object
+		}
+		asking.Go(func() {
+			foundDir, foundName, askErr := firstUserObject(root, func(dir, startFrom string, limit uint32) ([]*filer_pb.Entry, bool, error) {
+				return s3a.listOnFiler(ctx, filer, dir, startFrom, limit)
+			})
+			if askErr != nil {
+				// a filer that is down does not keep buckets from being deleted
+				glog.Warningf("look for objects of bucket %s on filer %s: %v", bucket, filer, askErr)
+				return
+			}
+			if foundName != "" {
+				mu.Lock()
+				dir, name = foundDir, foundName
+				mu.Unlock()
+			}
+		})
+	}
+	asking.Wait()
+	if name == "" {
+		err = ctx.Err() // then the filers were not all asked
+	}
+	return
+}
+
+// listOnFiler also returns what the filer listed before an error, in any attempt.
+// SeaweedList would hold the last entry back until the listing goes on or ends.
+func (s3a *S3ApiServer) listOnFiler(ctx context.Context, filer pb.ServerAddress, dir, startFrom string, limit uint32) (entries []*filer_pb.Entry, isLast bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, bucketAskTimeout)
+	defer cancel()
+	err = listRetry(dir, func() error {
+		var listed []*filer_pb.Entry
+		err := s3a.onConnectedFiler(ctx, filer, func(client filer_pb.SeaweedFilerClient) error {
+			stream, err := client.ListEntries(ctx, &filer_pb.ListEntriesRequest{Directory: dir, StartFromFileName: startFrom, Limit: limit})
+			if err != nil {
+				return err
+			}
+			for {
+				resp, err := stream.Recv()
+				if err == io.EOF {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if resp.Entry != nil {
+					listed = append(listed, resp.Entry)
+				}
+			}
+		})
+		if err != nil {
+			entries = append(entries, listed...)
+			return err
+		}
+		entries = listed
+		return nil
+	})
+	return entries, len(entries) < int(limit), err
+}
+
+// firstUserObject walks the directories under root until it finds an object.
+func firstUserObject(root string, list func(dir, startFrom string, limit uint32) (entries []*filer_pb.Entry, isLast bool, err error)) (inDir, name string, err error) {
 	dirs := []string{root}
 	for len(dirs) > 0 {
 		dir := dirs[len(dirs)-1]
@@ -603,24 +818,18 @@ func (s3a *S3ApiServer) dirHasUserObjects(root string) (bool, error) {
 		// early; switch to larger batches to page through quickly.
 		limit := uint32(10)
 		for {
-			entries, isLast, err := s3a.list(dir, "", startFrom, false, limit)
-			if err != nil {
-				if isFilerNotFound(err) {
-					break // the directory was deleted between listing and walking it
-				}
-				return false, err
-			}
-			for _, entry := range entries {
+			entries, isLast, err := list(dir, startFrom, limit)
+			for _, entry := range entries { // also those before an error
 				startFrom = entry.Name
 				if entry.Name == "" || entry.Name == "." || entry.Name == ".." || strings.Contains(entry.Name, "/") {
 					continue
 				}
 				if !entry.IsDirectory {
-					return true, nil
+					return dir, entry.Name, nil
 				}
 				// An explicit directory object counts even under a reserved name.
 				if entry.IsDirectoryKeyObject() {
-					return true, nil
+					return dir, entry.Name, nil
 				}
 				// Multipart staging folders are invisible to object listing at
 				// every level, so they never count. A <key>.versions directory
@@ -630,13 +839,19 @@ func (s3a *S3ApiServer) dirHasUserObjects(root string) (bool, error) {
 				}
 				dirs = append(dirs, dir+"/"+entry.Name)
 			}
+			if isFilerNotFound(err) {
+				break // the directory was deleted between listing and walking it
+			}
+			if err != nil {
+				return "", "", err
+			}
 			if isLast || len(entries) == 0 {
 				break
 			}
 			limit = 1000
 		}
 	}
-	return false, nil
+	return "", "", nil
 }
 
 // hasObjectsWithActiveLocks checks if any objects in the bucket have active retention or legal hold
@@ -722,7 +937,7 @@ func (s3a *S3ApiServer) existingBucketError(r *http.Request, bucket, currentIden
 	}
 
 	// Different owner: the name is taken in the shared namespace.
-	if existingOwnerId != "" && existingOwnerId != currentIdentityId {
+	if existingOwnerId != "" && existingOwnerId != currentIdentityId && !isFormerOwner(r, existingOwnerId) {
 		glog.V(3).Infof("PutBucketHandler: bucket %s owned by %s, requested by %s", bucket, existingOwnerId, currentIdentityId)
 		return s3err.ErrBucketAlreadyExists
 	}
@@ -834,6 +1049,7 @@ func (s3a *S3ApiServer) autoCreateBucket(r *http.Request, bucket string) error {
 
 	var bucketCrtime int64
 	var ownerId string
+	formerNs := s3a.bucketCopies.get(bucket).stamp()
 	if err := s3a.mkdirExclusive(s3a.option.BucketsPath, bucket, func(entry *filer_pb.Entry) {
 		bucketCrtime = entry.Attributes.Crtime
 		s3a.setBucketOwner(r, adminIdentity)(entry)
@@ -853,9 +1069,7 @@ func (s3a *S3ApiServer) autoCreateBucket(r *http.Request, bucket string) error {
 			if concurrentEntryIsForeign(entry, nil) {
 				// A table bucket carries no S3 owner and must not gain one —
 				// or a write intended for a missing plain bucket.
-				if s3a.bucketConfigCache != nil {
-					s3a.bucketConfigCache.RemoveNegativeCache(bucket)
-				}
+				s3a.rereadBucket(bucket, 0)
 				return fmt.Errorf("auto-create bucket %s: name taken by a table bucket: %w", bucket, err)
 			}
 			// The bucket exists, which is fine. However, we should ensure it has an owner.
@@ -863,12 +1077,19 @@ func (s3a *S3ApiServer) autoCreateBucket(r *http.Request, bucket string) error {
 			// we'll set it here to ensure consistency.
 			if entry.Extended == nil || len(entry.Extended[s3_constants.AmzIdentityId]) == 0 {
 				// No owner set, assign current admin as owner
-				s3a.setBucketOwner(r, adminIdentity)(entry)
-				if updateErr := s3a.updateEntry(s3a.option.BucketsPath, entry); updateErr != nil {
+				var owner string
+				if updateErr := s3a.updateBucketEntry(r.Context(), bucket, func(entry *filer_pb.Entry) error {
+					if owner = ""; concurrentEntryIsForeign(entry, nil) || len(entry.Extended[s3_constants.AmzIdentityId]) > 0 {
+						return nil
+					}
+					s3a.setBucketOwner(r, adminIdentity)(entry)
+					owner = bucketEntryOwner(entry)
+					return nil
+				}); updateErr != nil {
 					glog.Warningf("autoCreateBucket: failed to set owner for existing bucket %s: %v", bucket, updateErr)
 				} else {
 					glog.V(1).Infof("Set owner for existing bucket %s (created by concurrent request)", bucket)
-					if owner := bucketEntryOwner(entry); owner != "" {
+					if owner != "" {
 						if indexErr := s3a.addBucketToOwnerIndex(owner, bucket, entry.Attributes.Crtime); indexErr != nil {
 							glog.Warningf("autoCreateBucket: owner index add %s/%s: %v", owner, bucket, indexErr)
 						}
@@ -876,18 +1097,13 @@ func (s3a *S3ApiServer) autoCreateBucket(r *http.Request, bucket string) error {
 				}
 			}
 			// Remove bucket from negative cache — it exists now
-			if s3a.bucketConfigCache != nil {
-				s3a.bucketConfigCache.RemoveNegativeCache(bucket)
-			}
+			s3a.rereadBucket(bucket, 0)
 			return nil
 		}
 		return fmt.Errorf("failed to auto-create bucket %s: %w", bucket, err)
 	}
 
-	// Remove bucket from negative cache after successful creation
-	if s3a.bucketConfigCache != nil {
-		s3a.bucketConfigCache.RemoveNegativeCache(bucket)
-	}
+	s3a.rereadBucket(bucket, formerNs)
 
 	if ownerId != "" {
 		if err := s3a.addBucketToOwnerIndex(ownerId, bucket, bucketCrtime); err != nil {
@@ -901,11 +1117,11 @@ func (s3a *S3ApiServer) autoCreateBucket(r *http.Request, bucket string) error {
 
 // handleAutoCreateBucket attempts to auto-create a bucket and writes appropriate error responses
 // Returns true if the bucket was created successfully or already exists, false if an error was written
-func (s3a *S3ApiServer) handleAutoCreateBucket(w http.ResponseWriter, r *http.Request, bucket, handlerName string) bool {
+func (s3a *S3ApiServer) handleAutoCreateBucket(w http.ResponseWriter, r *http.Request, bucket, object, handlerName string) bool {
 	if err := s3a.autoCreateBucket(r, bucket); err != nil {
 		glog.Warningf("%s: %v", handlerName, err)
 		// Check for specific errors to return appropriate S3 error codes
-		if errors.Is(err, ErrAutoCreateDisabled) {
+		if errors.Is(err, ErrAutoCreateDisabled) || errors.Is(err, filer_pb.ErrBucketNameTaken) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchBucket)
 		} else if errors.Is(err, ErrInvalidBucketName) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidBucketName)
@@ -914,6 +1130,10 @@ func (s3a *S3ApiServer) handleAutoCreateBucket(w http.ResponseWriter, r *http.Re
 		} else {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		}
+		return false
+	}
+	if code := s3a.checkNewBucket(r, object); code != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, code)
 		return false
 	}
 	return true
@@ -1003,6 +1223,13 @@ func (s3a *S3ApiServer) verifyBucketAdmin(r *http.Request, identity *Identity, b
 		query := adminReq.URL.Query()
 		query.Set(subresource, "")
 		adminReq.URL.RawQuery = query.Encode()
+	} else {
+		// These headers are for the object of the upload, not for the bucket it creates.
+		adminReq.Header = r.Header.Clone()
+		for _, name := range []string{s3_constants.AmzCannedAcl, s3_constants.AmzAclFullControl, s3_constants.AmzAclRead, s3_constants.AmzAclReadAcp,
+			s3_constants.AmzAclWrite, s3_constants.AmzAclWriteAcp, s3_constants.AmzObjectOwnership, s3_constants.AmzBucketObjectLockEnabled} {
+			adminReq.Header.Del(name)
+		}
 	}
 	return s3a.iam.VerifyActionPermission(adminReq, identity, s3_constants.ACTION_ADMIN, bucket, "") == s3err.ErrNone
 }
@@ -1056,6 +1283,7 @@ func buildResourceARN(bucket, object string) string {
 // caller with credentials that allow no more may read what everyone may.
 func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Action) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		scrubInternalHeaders(r)
 		bucket, object := s3_constants.GetBucketAndObject(r)
 		if objectRequest, deferred := s3a.deferAnonymousObjectRead(r, action, bucket, object); deferred {
 			handler(w, objectRequest)
@@ -1066,11 +1294,19 @@ func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Acti
 
 		glog.V(4).Infof("AuthWithPublicRead: bucket=%s, object=%s, authType=%v, isAnonymous=%v", bucket, object, authType, isAnonymous)
 
+		// An object read that was not deferred names a subresource: what its bucket
+		// grants to the public says nothing about it.
+		decidedOnEntry := object != "" && s3a.iam.isEnabled() && !isSOSAPIObject(strings.TrimPrefix(object, "/"))
+
 		// For anonymous requests, check if bucket allows public read via bucket policies or ACLs
-		if isAnonymous {
+		if isAnonymous && !decidedOnEntry {
 			// Loading the bucket config on a cache miss also refreshes the
 			// compiled policy, so a remotely deleted policy cannot leave a
 			// stale verdict in the engine.
+			if errCode := s3a.iam.loadBucketPolicy(bucket); errCode != s3err.ErrNone {
+				s3err.WriteErrorResponse(w, r, errCode)
+				return
+			}
 			isPublic := s3a.isBucketPublicRead(bucket)
 			glog.V(4).Infof("AuthWithPublicRead: bucket=%s, isPublicACL=%v", bucket, isPublic)
 
@@ -1338,7 +1574,7 @@ func (s3a *S3ApiServer) PutBucketLifecycleConfigurationHandler(w http.ResponseWr
 	}
 
 	lifeCycleConfig := lifecycle_xml.Lifecycle{}
-	if err := xmlDecoder(bytes.NewReader(lifecycleXML), &lifeCycleConfig, int64(len(lifecycleXML))); err != nil {
+	if err := unmarshalXML(lifecycleXML, &lifeCycleConfig); err != nil {
 		glog.Warningf("PutBucketLifecycleConfigurationHandler xml decode: %s", err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return
@@ -1555,8 +1791,12 @@ func (s3a *S3ApiServer) PutBucketOwnershipControls(w http.ResponseWriter, r *htt
 	var v s3.OwnershipControls
 	defer util_http.CloseRequest(r)
 
-	err := xmlutil.UnmarshalXML(&v, xml.NewDecoder(r.Body), "")
+	body, err := readRequestBody(r, putBucketMiscConfigMaxBodyBytes)
 	if err != nil {
+		s3err.WriteErrorResponse(w, r, requestBodyErrorCode(err, s3err.ErrInvalidRequest))
+		return
+	}
+	if err = xmlutil.UnmarshalXML(&v, newXMLDecoder(body, 1), ""); err != nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 		return
 	}
@@ -1706,8 +1946,13 @@ func (s3a *S3ApiServer) PutBucketVersioningHandler(w http.ResponseWriter, r *htt
 	var versioningConfig s3.VersioningConfiguration
 	defer util_http.CloseRequest(r)
 
-	err := xmlutil.UnmarshalXML(&versioningConfig, xml.NewDecoder(r.Body), "")
+	body, err := readRequestBody(r, putBucketMiscConfigMaxBodyBytes)
 	if err != nil {
+		glog.Warningf("PutBucketVersioningHandler read body: %s", err)
+		s3err.WriteErrorResponse(w, r, requestBodyErrorCode(err, s3err.ErrMalformedXML))
+		return
+	}
+	if err = xmlutil.UnmarshalXML(&versioningConfig, newXMLDecoder(body, 1), ""); err != nil {
 		glog.Warningf("PutBucketVersioningHandler xml decode: %s", err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return

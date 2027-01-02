@@ -156,23 +156,24 @@ func TestPrecopyFinalFreezeDeadlineAbortsSlowRemote(t *testing.T) {
 	// configured 20s timeout must be capped to the pre-copy 5s allowance.
 	p, b, remote := precopyLayoutTimeoutFixture(t, nil, 20*time.Second)
 	remote.hold = true
-	var cutDeadline time.Time
+	// The bound is on the freeze, so the clock starts with the freeze. The work
+	// before it, while the guest is served, takes as long as the disk needs.
+	var frozen, cutDeadline time.Time
 	durable.SetTestDetachTrace(p, func(stage string, deadline time.Time) {
 		if stage == "cut" {
-			cutDeadline = deadline
+			frozen, cutDeadline = time.Now(), deadline
 		}
 	})
-	started := time.Now()
 	_, _, err := p.DetachVolume(context.Background(), "v1")
-	elapsed := time.Since(started)
+	elapsed := time.Since(frozen)
 	if !remote.pending || remote.abortCalls.Load() == 0 {
 		t.Fatal("fixture did not hold the real layout commit and settle its session")
 	}
 	if !errors.Is(err, durable.ErrDetachAborted) || !errors.Is(remote.cutCause, context.DeadlineExceeded) {
 		t.Fatalf("held final commit: %v; want aborted stop at the deadline", err)
 	}
-	if cutDeadline.IsZero() || cutDeadline.Sub(started) > 4*time.Second {
-		t.Fatalf("final pre-copy cut deadline is %s after call start; want <=4s of the 5s freeze bound", cutDeadline.Sub(started))
+	if cutDeadline.IsZero() || cutDeadline.Sub(frozen) > 4*time.Second {
+		t.Fatalf("final pre-copy cut deadline is %s after the freeze began; want <=4s of the 5s freeze bound", cutDeadline.Sub(frozen))
 	}
 	if elapsed > 6*time.Second {
 		t.Fatalf("guest freeze held for %s; want the 5-second bound with 1-second test slack", elapsed)

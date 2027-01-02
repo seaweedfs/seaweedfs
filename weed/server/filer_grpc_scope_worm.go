@@ -2,9 +2,9 @@ package weed_server
 
 import (
 	"context"
-	"fmt"
+	"errors"
 
-	"github.com/seaweedfs/seaweedfs/weed/util/constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -18,14 +18,14 @@ func (fs *FilerServer) checkScopeWorm(ctx context.Context, fullPath string) erro
 		return nil
 	}
 
-	enforced, err := fs.wormEnforcedForEntry(ctx, fullPath)
-	if err != nil {
-		return fmt.Errorf("check WORM %s: %w", fullPath, err)
+	return writeOnceStatus(fs.checkNotWriteOnce(ctx, util.FullPath(fullPath), false))
+}
+
+func writeOnceStatus(err error) error {
+	if errors.Is(err, ErrWormEnforced) {
+		return status.Error(codes.PermissionDenied, err.Error())
 	}
-	if enforced {
-		return status.Error(codes.PermissionDenied, constants.ErrMsgOperationNotPermitted)
-	}
-	return nil
+	return err
 }
 
 // checkScopeWormDirectory refuses a subtree mutation wherever WORM could apply.

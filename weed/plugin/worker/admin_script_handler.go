@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -230,6 +231,7 @@ func (h *AdminScriptHandler) Execute(ctx context.Context, request *plugin_pb.Exe
 		})
 	}
 	defer cancel()
+	clusterEnv, groupEnvs := filerGroupEnvs(commandEnv, request.ClusterContext)
 
 	if err := sender.SendProgress(&plugin_pb.JobProgressUpdate{
 		JobId:           request.Job.JobId,
@@ -260,6 +262,12 @@ func (h *AdminScriptHandler) Execute(ctx context.Context, request *plugin_pb.Exe
 		executedCommands = append(executedCommands, commandLine)
 		_, _ = fmt.Fprintf(output, "$ %s\n", commandLine)
 
+		envs := []*shell.CommandEnv{clusterEnv}
+		perGroup := len(groupEnvs) > 0 && shell.RunsPerFilerGroup(cmd.Name, cmd.Args)
+		if perGroup {
+			envs = groupEnvs
+		}
+
 		found := false
 		sendBroken := false
 		for _, command := range shell.Commands {
@@ -267,24 +275,40 @@ func (h *AdminScriptHandler) Execute(ctx context.Context, request *plugin_pb.Exe
 				continue
 			}
 			found = true
-			// The env is reused for every command in the script, and noLock
-			// belongs to the invocation that set it. ForceNoLock already exempts
-			// this path, so this changes nothing today -- it keeps the rule the
-			// same in all three dispatchers rather than resting on that.
-			commandEnv.SetNoLock(false)
-			if err := command.Do(cmd.Args, commandEnv, output); err != nil {
-				msg := fmt.Sprintf("%s: %v", cmd.Name, err)
-				errorMessages = append(errorMessages, msg)
-				if sendErr := sender.SendProgress(&plugin_pb.JobProgressUpdate{
-					State:           plugin_pb.JobState_JOB_STATE_RUNNING,
-					ProgressPercent: percentProgress(executed+1, len(execCommands)),
-					Stage:           "error",
-					Message:         msg,
-					Activities: []*plugin_pb.ActivityEvent{
-						BuildExecutorActivity("error", msg),
-					},
-				}); sendErr != nil {
-					sendBroken = true
+			for _, env := range envs {
+				if ctx.Err() != nil || sendBroken {
+					break
+				}
+				// The env is reused for every command in the script, and noLock
+				// belongs to the invocation that set it. ForceNoLock already exempts
+				// this path, so this changes nothing today -- it keeps the rule the
+				// same in all three dispatchers rather than resting on that.
+				env.SetNoLock(false)
+				where := ""
+				if perGroup {
+					where = fmt.Sprintf("[%s] ", env.FilerGroup())
+				}
+				groupOutput := &limitedBuffer{maxBytes: maxAdminScriptOutputBytes}
+				err := command.Do(cmd.Args, env, groupOutput)
+				if groupOutput.buf.Len() > 0 && where != "" {
+					_, _ = fmt.Fprintf(output, "%s\n", strings.TrimSpace(where))
+				}
+				_, _ = output.Write(groupOutput.buf.Bytes())
+				output.truncated = output.truncated || groupOutput.truncated
+				if err != nil {
+					msg := toSendable(fmt.Sprintf("%s%s: %v", where, cmd.Name, err))
+					errorMessages = append(errorMessages, msg)
+					if sendErr := sender.SendProgress(&plugin_pb.JobProgressUpdate{
+						State:           plugin_pb.JobState_JOB_STATE_RUNNING,
+						ProgressPercent: percentProgress(executed+1, len(execCommands)),
+						Stage:           "error",
+						Message:         msg,
+						Activities: []*plugin_pb.ActivityEvent{
+							BuildExecutorActivity("error", msg),
+						},
+					}); sendErr != nil {
+						sendBroken = true
+					}
 				}
 			}
 			break
@@ -554,7 +578,7 @@ func buildShellOptions(clusterContext *plugin_pb.ClusterContext, grpcDialOption 
 		return shell.ShellOptions{}, fmt.Errorf("missing master addresses for admin script")
 	}
 
-	filerGroup := ""
+	filerGroup := clusterContext.FilerGroup
 	mastersValue := strings.Join(masters, ",")
 	options := shell.ShellOptions{
 		Masters:          &mastersValue,
@@ -575,6 +599,22 @@ func buildShellOptions(clusterContext *plugin_pb.ClusterContext, grpcDialOption 
 	}
 
 	return options, nil
+}
+
+// filerGroupEnvs returns one environment for each filer group in the cluster
+// context, and one for the commands that work on the whole cluster. If the
+// context lists no groups, the job's own environment is the only one.
+func filerGroupEnvs(commandEnv *shell.CommandEnv, clusterContext *plugin_pb.ClusterContext) (clusterEnv *shell.CommandEnv, envs []*shell.CommandEnv) {
+	for _, nodes := range clusterContext.GetFilerGroups() {
+		if filers := normalizeAddressList(nodes.FilerAddresses); len(filers) > 0 {
+			envs = append(envs, commandEnv.ForFilerGroup(nodes.FilerGroup, pb.ServerAddress(filers[0])))
+		}
+	}
+	if len(envs) == 0 {
+		return commandEnv, nil
+	}
+	// The context's own group is the first one, which cluster.ps would stop at.
+	return commandEnv.ForFilerGroup("", commandEnv.FilerAddress()), envs
 }
 
 func normalizeAddressList(addresses []string) []string {
@@ -651,5 +691,11 @@ func (b *limitedBuffer) String() string {
 	if b == nil {
 		return ""
 	}
-	return b.buf.String()
+	// the limit can cut a character
+	return toSendable(b.buf.String())
+}
+
+// toSendable replaces what is not valid UTF-8, which gRPC refuses to send.
+func toSendable(s string) string {
+	return strings.ToValidUTF8(s, string(utf8.RuneError))
 }

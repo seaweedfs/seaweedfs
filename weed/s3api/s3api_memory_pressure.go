@@ -10,7 +10,7 @@ import (
 // The operations refused while the gateway's container is near its memory
 // limit, by what they move: object data written into the gateway, or read out
 // of it. Each route that moves object data names one when it is registered
-// (LimitObjectData); every other route is never refused for memory pressure.
+// (LimitObjectData), or in PostPolicyBucketHandler; every other route is never refused for memory pressure.
 const (
 	memoryPressureWrite = "write"
 	memoryPressureRead  = "read"

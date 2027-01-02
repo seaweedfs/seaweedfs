@@ -1,6 +1,9 @@
 package security
 
-import "testing"
+import (
+	"net/http"
+	"testing"
+)
 
 // TestIsWhiteListedEmptyConfigAllowsEverything pins the contract that the
 // gRPC admin auth helper relies on: when no whitelist and no signing key
@@ -45,6 +48,25 @@ func TestIsWhiteListedWithSigningKeyButNoWhitelistAllowsAll(t *testing.T) {
 	for _, host := range []string{"", "@", "127.0.0.1"} {
 		if !g.IsWhiteListed(host) {
 			t.Errorf("signing-key + empty whitelist should accept host=%q", host)
+		}
+	}
+}
+
+func TestWhiteListAddressForms(t *testing.T) {
+	for entry, remote := range map[string]string{
+		"10.0.0.1":        "10.0.0.1:1",
+		" 10.0.0.1 ":      "10.0.0.1:1",
+		"::1":             "[::1]:1",
+		"2001:DB8:0::1":   "[2001:db8::1]:1",
+		"::ffff:10.0.0.1": "10.0.0.1:1",
+		"fe80::1%en0":     "[fe80::1%en0]:1",
+	} {
+		g := NewGuard([]string{entry}, "", 0, "", 0, "", "")
+		if host := GetActualRemoteHost(&http.Request{RemoteAddr: remote}); !g.IsWhiteListed(host) {
+			t.Errorf("entry %q does not admit %s", entry, remote)
+		}
+		if g.IsWhiteListed("10.0.0.2") {
+			t.Errorf("entry %q admits another host", entry)
 		}
 	}
 }

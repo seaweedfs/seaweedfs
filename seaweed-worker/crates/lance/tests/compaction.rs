@@ -15,7 +15,7 @@ use weed_lance_worker::jobs::indices::OptimizeIndicesHandler;
 use weed_lance_worker::preview::LancePreview;
 
 mod common;
-use common::{Recorder, client, cluster, int_config, namespace_url, storage};
+use common::{Recorder, client, cluster, filer_client, int_config, namespace_url, storage};
 
 /// These tests drive one live gateway and one shared catalog: `list_all_tables`
 /// sweeps everything, so a table another test is writing shows up in this test's
@@ -283,6 +283,86 @@ async fn cleans_up_old_versions() {
     );
 }
 
+/// The filer refuses to delete an old manifest under legal hold: the cleanup
+/// leaves it, removes the others, and removes it once the hold is off.
+#[tokio::test]
+async fn cleanup_keeps_a_file_under_legal_hold() {
+    let _gateway = GATEWAY.lock().await;
+    let Some(url) = namespace_url() else {
+        eprintln!("WEED_LANCE_NAMESPACE is unset, skipping");
+        return;
+    };
+    let encoded = seed_table(&url, "lockme", 4, 4, false)
+        .await
+        .expect("seed a table with versions to clean");
+    let id = ["vec", "ml", "lockme"].map(String::from).to_vec();
+    let location = client(&url).describe_table(&id).await.unwrap().location;
+    let versions = format!(
+        "/buckets/{}/_versions",
+        location.strip_prefix("s3://").unwrap()
+    );
+    let mut filer = filer_client().await;
+    let manifests = async |filer: &mut sw_client::FilerClient| {
+        let page = filer
+            .list_entries_page_prefixed(&versions, "", "", 0)
+            .await
+            .unwrap();
+        let names = page.entries.into_iter().map(|e| e.name);
+        names
+            .filter(|n| n.ends_with(".manifest"))
+            .collect::<Vec<_>>()
+    };
+    let before = manifests(&mut filer).await;
+    assert!(before.len() >= 4, "{before:?}");
+    // Names count down, so the last one is the oldest version.
+    let oldest = before.last().unwrap();
+    let latest = before.first().unwrap();
+
+    let handler = CleanupVersionsHandler::new(cluster(&url).await);
+    for (hold, left) in [("ON", vec![latest, oldest]), ("OFF", vec![latest])] {
+        let mut entry = filer
+            .lookup_entry(&versions, oldest)
+            .await
+            .unwrap()
+            .expect("the oldest manifest");
+        entry
+            .extended
+            .insert("Seaweed-X-Amz-Legal-Hold".to_string(), hold.into());
+        filer.update_entry(&versions, entry, 0).await.unwrap();
+
+        let recorder = Recorder::default();
+        let mut config = int_config("retain_hours", 0);
+        config.extend(int_config("min_versions_to_keep", 1));
+        let request = RunDetectionRequest {
+            worker_config_values: config.clone(),
+            ..Default::default()
+        };
+        handler.detect(&request, &recorder).await.expect("detect");
+        let proposals = recorder.proposals.lock().unwrap().clone();
+        let proposal = proposals
+            .iter()
+            .find(|p| p.summary.contains(encoded.as_str()))
+            .expect("no cleanup proposal");
+        let execute = ExecuteJobRequest {
+            job: Some(JobSpec {
+                parameters: proposal.parameters.clone(),
+                ..Default::default()
+            }),
+            worker_config_values: config,
+            ..Default::default()
+        };
+        handler
+            .execute(&execute, &recorder)
+            .await
+            .expect("cleanup failed");
+        let completed = recorder.completed.lock().unwrap().clone();
+        let summary = &completed[0].result.as_ref().unwrap().summary;
+        eprintln!("legal hold {hold}: {summary}");
+        assert_eq!(summary.contains("under Object Lock: 1"), hold == "ON");
+        assert_eq!(manifests(&mut filer).await.iter().collect::<Vec<_>>(), left);
+    }
+}
+
 /// A table with no indices has nothing to optimize, so detection proposes
 /// nothing rather than queueing work that would do nothing.
 #[tokio::test]
@@ -410,7 +490,10 @@ async fn previews_rows_of_a_table() {
 
     let provider = LancePreview::new(cluster(&url).await);
     let id = vec!["vec".to_string(), "ml".to_string(), "previewme".to_string()];
-    let preview = provider.preview(&id, 4).await.expect("preview the table");
+    let preview = provider
+        .preview(None, &id, 4)
+        .await
+        .expect("preview the table");
 
     assert_eq!(preview.columns, vec!["id".to_string(), "vec".to_string()]);
     assert_eq!(preview.total_rows, 6, "total is the table, not the sample");

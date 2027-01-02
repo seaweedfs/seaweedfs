@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 )
@@ -46,6 +47,9 @@ func (c *commandMqTopicConfigure) Help() string {
 	without -retention), the unspecified field is read from the current
 	server-side configuration so it isn't accidentally zeroed. Omitting all
 	retention flags leaves the existing retention configuration alone.
+
+	An existing topic also keeps its schema, and its partition count unless
+	-partitionCount is given.
 `
 }
 
@@ -59,7 +63,7 @@ func (c *commandMqTopicConfigure) Do(args []string, commandEnv *CommandEnv, writ
 	mqCommand := flag.NewFlagSet(c.Name(), flag.ContinueOnError)
 	namespace := mqCommand.String("namespace", "", "namespace name")
 	topicName := mqCommand.String("topic", "", "topic name")
-	partitionCount := mqCommand.Int("partitionCount", 6, "partition count")
+	partitionCount := mqCommand.Int("partitionCount", 6, "partition count of a new topic, or the one to change an existing topic to")
 	retention := mqCommand.Duration("retention", 0, "retention duration (Go duration string, e.g. 168h). Mutually exclusive with -retentionSeconds.")
 	retentionSeconds := mqCommand.Int64("retentionSeconds", 0, "retention duration in seconds. Mutually exclusive with -retention.")
 	retentionEnabled := mqCommand.Bool("retentionEnabled", false, "enable retention enforcement on the topic")
@@ -71,9 +75,11 @@ func (c *commandMqTopicConfigure) Do(args []string, commandEnv *CommandEnv, writ
 	// (rather than value comparison) means an explicit `-retention=0` is
 	// treated as "user provided" and still triggers the mutual-exclusion
 	// check or partial-merge with current state.
-	var userSetRetention, userSetSeconds, userSetEnabled bool
+	var userSetPartitions, userSetRetention, userSetSeconds, userSetEnabled bool
 	mqCommand.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "partitionCount":
+			userSetPartitions = true
 		case "retention":
 			userSetRetention = true
 		case "retentionSeconds":
@@ -99,36 +105,29 @@ func (c *commandMqTopicConfigure) Do(args []string, commandEnv *CommandEnv, writ
 	}
 	fmt.Fprintf(writer, "current balancer: %s\n", brokerBalancer)
 
+	// ConfigureTopic sets the partition count and the schema to those of the
+	// request, so an existing topic's own go along with what the user changes.
+	var current *mq_pb.GetTopicConfigurationResponse
+	if err := pb.WithBrokerGrpcClient(false, brokerBalancer, commandEnv.option.GrpcDialOption, func(client mq_pb.SeaweedMessagingClient) (getErr error) {
+		current, getErr = client.GetTopicConfiguration(context.Background(), &mq_pb.GetTopicConfigurationRequest{
+			Topic: &schema_pb.Topic{Namespace: *namespace, Name: *topicName},
+		})
+		return getErr
+	}); err != nil && !filer_pb.IsLookupMiss(err) {
+		return fmt.Errorf("read the current configuration of topic %s.%s: %w", *namespace, *topicName, err)
+	}
+	if !userSetPartitions && current.GetPartitionCount() > 0 {
+		*partitionCount = int(current.GetPartitionCount())
+	}
+
 	// Build the retention proto. When the user touches any retention flag we
 	// must send a fully-populated TopicRetention so partial flags don't zero
-	// the other field server-side: fetch the current configuration and use
-	// its values for whatever the user didn't specify.
+	// the other field server-side: use the current values for whatever the
+	// user didn't specify.
 	var retentionProto *mq_pb.TopicRetention
 	if retentionTouched {
-		var currentRetention *mq_pb.TopicRetention
-		if err := pb.WithBrokerGrpcClient(false, brokerBalancer, commandEnv.option.GrpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
-			cur, getErr := client.GetTopicConfiguration(context.Background(), &mq_pb.GetTopicConfigurationRequest{
-				Topic: &schema_pb.Topic{Namespace: *namespace, Name: *topicName},
-			})
-			if getErr != nil {
-				// Topic may not exist yet — that's fine, we'll create it with
-				// the user-supplied retention only.
-				return nil
-			}
-			if cur != nil {
-				currentRetention = cur.Retention
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-
-		var seconds int64
-		var enabled bool
-		if currentRetention != nil {
-			seconds = currentRetention.RetentionSeconds
-			enabled = currentRetention.Enabled
-		}
+		seconds := current.GetRetention().GetRetentionSeconds()
+		enabled := current.GetRetention().GetEnabled()
 		if userSetRetention {
 			seconds = int64((*retention) / time.Second)
 		} else if userSetSeconds {
@@ -150,8 +149,11 @@ func (c *commandMqTopicConfigure) Do(args []string, commandEnv *CommandEnv, writ
 				Namespace: *namespace,
 				Name:      *topicName,
 			},
-			PartitionCount: int32(*partitionCount),
-			Retention:      retentionProto,
+			PartitionCount:    int32(*partitionCount),
+			Retention:         retentionProto,
+			MessageRecordType: current.GetMessageRecordType(),
+			KeyColumns:        current.GetKeyColumns(),
+			SchemaFormat:      current.GetSchemaFormat(),
 		})
 		if err != nil {
 			return err

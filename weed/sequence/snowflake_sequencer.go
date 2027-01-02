@@ -3,14 +3,20 @@ package sequence
 import (
 	"fmt"
 	"hash/fnv"
+	"sync"
 
 	"github.com/bwmarrin/snowflake"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 )
 
+// MaxSnowflakeCount is how many ids a millisecond has. A batch takes no more.
+const MaxSnowflakeCount = 1 << 22
+
 // a simple snowflake Sequencer
 type SnowflakeSequencer struct {
 	node *snowflake.Node
+	lock sync.Mutex
+	next uint64 // the first id after the last batch
 }
 
 func NewSnowflakeSequencer(nodeid string, snowflakeId int) (*SnowflakeSequencer, error) {
@@ -39,7 +45,15 @@ func hash(s string) uint32 {
 }
 
 func (m *SnowflakeSequencer) NextFileId(count uint64) uint64 {
-	return uint64(m.node.Generate().Int64())
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	id := uint64(m.node.Generate().Int64())
+	for id < m.next {
+		id = uint64(m.node.Generate().Int64())
+	}
+	// the next call waits for a millisecond at most
+	m.next = id + min(count, MaxSnowflakeCount)
+	return id
 }
 
 // ignore setmax as we are snowflake

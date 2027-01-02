@@ -317,6 +317,9 @@ During trust-policy evaluation `aws:userid` is the raw `sub` claim. Once the
 role has been assumed, the keys seen by request authorization differ: there
 `aws:userid` is a stable per-identity hash of `sub` and `iss` (see
 `ComputeParentUser`), so do not assume the two contexts carry the same value.
+`aws:username` is the `sub` claim there. Both are the same for a session and for an
+OIDC token that is sent as the bearer token, and in the policies of a role and of a
+bucket.
 
 Custom claims are always exposed under the `oidc:` prefix, so a trust policy must use
 `oidc:roles` (not a bare `roles`) to match a `roles` claim:
@@ -330,7 +333,8 @@ Custom claims are always exposed under the `oidc:` prefix, so a trust policy mus
 ```
 
 A multi-valued claim (such as a `roles` array) matches when any of its values equals
-the condition value. The same `oidc:` keys can be interpolated into policy resources,
+the condition value. Numbers and booleans are compared as text, a whole number with all of
+its digits: write it in quotes, since a number without them keeps about 15 digits. The same `oidc:` keys can be interpolated into policy resources,
 e.g. `arn:aws:s3:::bucket/${oidc:sub}/*`.
 
 ### roleMapping vs. trust policy
@@ -344,7 +348,21 @@ points and are not interchangeable:
 - **STS `AssumeRoleWithWebIdentity`** — the caller names the role explicitly via
   `RoleArn`, and that role's trust policy decides whether the assumption is allowed.
   `roleMapping` does not select the role on this path; instead the token claims are
-  surfaced as the `oidc:` condition keys above for the trust policy to evaluate.
+  surfaced as the `oidc:` condition keys above for the trust policy to evaluate. A role
+  that `roleMapping` names is refused, though, when the mapping does not give it to the
+  token.
+
+Permission and bucket policies see the claims of the token as `jwt:` keys, and each value of
+a claim that is a list. They do not see `aud`, `exp`, `iat`, `nbf` and `jti`. `jwt:roles` is
+the `roles` claim; the role that `roleMapping` chose is the principal, `aws:PrincipalArn`.
+
+A rule's `value` is compared with the claim case-sensitively, like `StringLike` in a trust
+policy; `*` and `?` are wildcards. Write it in the spelling the provider puts into the
+token. When a claim differs from a rule only in letter case, the gateway logs a warning,
+once per rule.
+
+Providers defined in the IAM config file are changed there, followed by a restart. The
+IAM API lists them, but refuses to change or delete them.
 
 ## Configuration Management
 

@@ -112,7 +112,16 @@ func getCollectionName(filerGroup, bucketName string) string {
 	return bucketName
 }
 
+// signInState is what the server remembers about logins.
+type signInState struct {
+	loginLimiter   loginLimiter
+	portalSessions portalSessions
+}
+
 type AdminServer struct {
+	// clusterServer is set in a view of one filer group, see ForFilerGroup.
+	clusterServer *AdminServer
+
 	masterClient     *wdclient.MasterClient
 	templateFS       http.FileSystem
 	dataDir          string
@@ -132,7 +141,13 @@ type AdminServer struct {
 	// Filer discovery and caching
 	cachedFilers         []string
 	lastFilerUpdate      time.Time
+	filersRetryAt        time.Time
 	filerCacheExpiration time.Duration
+
+	filerGroups           []*plugin_pb.FilerGroupNodes
+	lastFilerGroupsUpdate time.Time
+	filerGroupsRetryAt    time.Time
+	filerGroupsMu         sync.Mutex
 
 	// Volume server version reporting: the heartbeat topology carries no
 	// version, so versions are collected per server over VolumeServerStatus
@@ -152,6 +167,7 @@ type AdminServer struct {
 	plugin             *adminplugin.Plugin
 	pluginLock         *AdminLockManager
 	adminPresenceLock  *adminPresenceLock
+	schedulerElection  *schedulerElection
 	expireJobHandler   func(jobID string, reason string) (*adminplugin.TrackedJob, bool, error)
 
 	// Topic retention purger
@@ -176,6 +192,8 @@ type AdminServer struct {
 	// s3PublicEndpoint is the client-facing S3 address from admin.toml
 	// (s3.public_endpoint); discovered S3 servers are the fallback.
 	s3PublicEndpoint string
+
+	signInState
 
 	// uploadMaxSize caps the total bytes of one file browser upload; 0 means no limit.
 	uploadMaxSize int64
@@ -209,6 +227,7 @@ func NewAdminServer(masters string, filerGroup string, templateFS http.FileSyste
 	if presenceLock != nil {
 		presenceLock.Start()
 	}
+	schedulerElection := newSchedulerElection(masterClient, filerGroup)
 
 	server := &AdminServer{
 		masterClient:                  masterClient,
@@ -228,6 +247,7 @@ func NewAdminServer(masters string, filerGroup string, templateFS http.FileSyste
 		uploadMaxSize:                 DefaultUploadMaxSizeMB << 20,
 		pluginLock:                    lockManager,
 		adminPresenceLock:             presenceLock,
+		schedulerElection:             schedulerElection,
 		bgCancel:                      bgCancel,
 	}
 
@@ -236,48 +256,7 @@ func NewAdminServer(masters string, filerGroup string, templateFS http.FileSyste
 	// Initialize topic retention purger
 	server.topicRetentionPurger = NewTopicRetentionPurger(server)
 
-	// Initialize credential manager with defaults
-	credentialManager, err := credential.NewCredentialManagerWithDefaults(credential.StoreTypeGrpc)
-	if err != nil {
-		glog.Warningf("Failed to initialize credential manager: %v", err)
-		// Continue without credential manager - will fall back to legacy approach
-	} else {
-		server.credentialManager = credentialManager
-		glog.V(0).Infof("Credential manager initialized with store type: %s", credentialManager.GetStore().GetName())
-
-		// For stores that need filer address function, configure them
-		if store := credentialManager.GetStore(); store != nil {
-			if filerFuncSetter, ok := store.(interface {
-				SetFilerAddressFunc(func() pb.ServerAddress, grpc.DialOption)
-			}); ok {
-				// Configure the filer address function to dynamically return the current active filer
-				// This function will be called each time credentials need to be loaded/saved,
-				// so it will automatically use whatever filer is currently available (HA-aware)
-				filerFuncSetter.SetFilerAddressFunc(func() pb.ServerAddress {
-					return pb.ServerAddress(server.GetFilerAddress())
-				}, server.grpcDialOption)
-				glog.V(0).Infof("Credential store configured with dynamic filer address function")
-			} else {
-				glog.V(0).Infof("Credential store %s does not support filer address function", store.GetName())
-			}
-
-			// Mirror the filer's jwt.filer_signing.key so the admin UI's
-			// Users/Groups pages can present a valid Bearer token when the
-			// filer enforces IAM gRPC auth. When the key is empty, both
-			// sides run unauthenticated and no token is sent.
-			if signer, ok := store.(interface {
-				SetAdminSigning(security.SigningKey, int)
-			}); ok {
-				viper := util.GetViper()
-				key := security.SigningKey(viper.GetString("jwt.filer_signing.key"))
-				expires := viper.GetInt("jwt.filer_signing.expires_after_seconds")
-				signer.SetAdminSigning(key, expires)
-				if len(key) > 0 {
-					glog.V(0).Infof("Credential store configured with admin Bearer token signing")
-				}
-			}
-		}
-	}
+	server.initCredentialManager()
 
 	// Initialize maintenance system - always initialize even without persistent storage
 	var maintenanceConfig *maintenance.MaintenanceConfig
@@ -326,6 +305,7 @@ func NewAdminServer(masters string, filerGroup string, templateFS http.FileSyste
 		},
 		LockManager:            lockManager,
 		ConfigDefaultsProvider: server.enrichConfigDefaults,
+		Scheduling:             schedulerElection.Status,
 	}
 	plugin, err := adminplugin.New(pluginOpts)
 	if err != nil && dataDir != "" {
@@ -339,11 +319,59 @@ func NewAdminServer(masters string, filerGroup string, templateFS http.FileSyste
 		server.plugin = plugin
 		glog.V(0).Infof("Plugin enabled")
 		go server.monitorVacuumWorker(bgCtx)
+		go schedulerElection.Run(bgCtx, plugin.DisconnectWorkers)
 	}
 
 	go server.publishMaintenanceMetrics(bgCtx)
 
 	return server
+}
+
+// initCredentialManager connects the users, groups and policies to the filers of
+// the server's filer group.
+func (server *AdminServer) initCredentialManager() {
+	// Initialize credential manager with defaults
+	credentialManager, err := credential.NewCredentialManagerWithDefaults(credential.StoreTypeGrpc)
+	if err != nil {
+		glog.Warningf("Failed to initialize credential manager: %v", err)
+		// Continue without credential manager - will fall back to legacy approach
+	} else {
+		server.credentialManager = credentialManager
+		glog.V(1).Infof("Credential manager initialized with store type: %s", credentialManager.GetStore().GetName())
+
+		// For stores that need filer address function, configure them
+		if store := credentialManager.GetStore(); store != nil {
+			if filerFuncSetter, ok := store.(interface {
+				SetFilerAddressFunc(func() pb.ServerAddress, grpc.DialOption)
+			}); ok {
+				// Configure the filer address function to dynamically return the current active filer
+				// This function will be called each time credentials need to be loaded/saved,
+				// so it will automatically use whatever filer is currently available (HA-aware)
+				filerFuncSetter.SetFilerAddressFunc(func() pb.ServerAddress {
+					return pb.ServerAddress(server.GetFilerAddress())
+				}, server.grpcDialOption)
+				glog.V(1).Infof("Credential store configured with dynamic filer address function")
+			} else {
+				glog.V(1).Infof("Credential store %s does not support filer address function", store.GetName())
+			}
+
+			// Mirror the filer's jwt.filer_signing.key so the admin UI's
+			// Users/Groups pages can present a valid Bearer token when the
+			// filer enforces IAM gRPC auth. When the key is empty, both
+			// sides run unauthenticated and no token is sent.
+			if signer, ok := store.(interface {
+				SetAdminSigning(security.SigningKey, int)
+			}); ok {
+				viper := util.GetViper()
+				key := security.SigningKey(viper.GetString("jwt.filer_signing.key"))
+				expires := viper.GetInt("jwt.filer_signing.expires_after_seconds")
+				signer.SetAdminSigning(key, expires)
+				if len(key) > 0 {
+					glog.V(1).Infof("Credential store configured with admin Bearer token signing")
+				}
+			}
+		}
+	}
 }
 
 func (s *AdminServer) listClusterNodesRequest(clientType string) *master_pb.ListClusterNodesRequest {
@@ -382,11 +410,12 @@ func (m *masterVacuumToggler) enableVacuum() error {
 	})
 }
 
-// syncVacuumState tells the master to disable its automatic vacuum while a
-// vacuum-capable worker is present and to re-enable it otherwise. It re-sends
-// on every tick because the master keeps the flag in memory only, so a leader
-// change or master restart drops it. Only transitions are logged. Returns the
-// state the master was last set to and whether this call failed.
+// syncVacuumState tells the master to leave vacuum to the workers while a
+// vacuum-capable worker is present. It re-sends that on every tick, as the
+// master forgets it after a while and on a leader change. It tells the master to
+// vacuum again only when the last such worker of this admin leaves: another
+// admin may have one. Only transitions are logged. Returns the state the master
+// was last set to and whether this call failed.
 func syncVacuumState(hasWorker bool, previouslyActive bool, toggler vacuumToggler, retrying bool) (active bool, failed bool) {
 	changed := hasWorker != previouslyActive
 	if hasWorker {
@@ -399,7 +428,10 @@ func syncVacuumState(hasWorker bool, previouslyActive bool, toggler vacuumToggle
 		}
 		return true, false
 	}
-	if changed && !retrying {
+	if !changed {
+		return false, false
+	}
+	if !retrying {
 		glog.V(0).Infof("Vacuum plugin worker disconnected, re-enabling master automatic vacuum")
 	}
 	if err := toggler.enableVacuum(); err != nil {
@@ -426,6 +458,10 @@ func (s *AdminServer) monitorVacuumWorker(ctx context.Context) {
 			return
 		case <-ticker.C:
 			if s.plugin == nil {
+				continue
+			}
+			if active, other := s.plugin.Scheduling(); !active && other != "" {
+				vacuumWorkerActive, retrying = false, false // the workers went to the other admin server
 				continue
 			}
 			hasWorker := s.plugin.HasCapableWorker("vacuum")
@@ -1251,28 +1287,14 @@ func (s *AdminServer) DeleteS3Bucket(bucketName string) error {
 		return err
 	}
 
-	// Delete the collection first (same as s3.bucket.delete shell command)
-	// This ensures volume data is cleaned up properly
-	// Collection name must be prefixed with filer group if configured
-	collectionName := getCollectionName(filerConfig.FilerGroup, bucketName)
-	err = s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		_, err := client.CollectionDelete(ctx, &master_pb.CollectionDeleteRequest{
-			Name: collectionName,
-		})
-		return err
-	})
-	if err != nil {
-		return fmt.Errorf("failed to delete collection %s: %w", collectionName, err)
-	}
-
-	// Then delete bucket directory recursively from filer
-	// Use same parameters as s3.bucket.delete shell command and S3 API
+	// The filer drops the bucket's collection too, once it has found no locked object.
+	// It deletes the data file by file if other paths use that collection.
 	return s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
-		// The collection is already gone, so this only has to drop the metadata.
-		if err := filer_pb.DoRemove(ctx, client, filerConfig.BucketsPath, bucketName, false, true, true, false, nil); err != nil {
+		if _, err := filer_pb.DoRemoveRequest(ctx, client, &filer_pb.DeleteEntryRequest{
+			Directory: filerConfig.BucketsPath, Name: bucketName, IsDeleteData: true, IsRecursive: true, IgnoreRecursiveError: true, RefuseObjectLocked: true,
+		}); err != nil {
 			return fmt.Errorf("failed to delete bucket: %w", err)
 		}
-
 		return nil
 	})
 }
@@ -1460,7 +1482,7 @@ func (s *AdminServer) GetClusterFilers() (*ClusterFilersData, error) {
 
 	// Get filer information from master using ListClusterNodes
 	err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		resp, err := client.ListClusterNodes(context.Background(), s.listClusterNodesRequest(cluster.FilerType))
+		resp, err := client.ListClusterNodes(context.Background(), s.clusterNodesRequest(cluster.FilerType))
 		if err != nil {
 			return err
 		}
@@ -1470,11 +1492,13 @@ func (s *AdminServer) GetClusterFilers() (*ClusterFilersData, error) {
 			createdAt := time.Unix(0, node.CreatedAtNs)
 
 			filerInfo := FilerInfo{
-				Address:    pb.ServerAddress(node.Address).ToHttpAddress(),
-				DataCenter: node.DataCenter,
-				Rack:       node.Rack,
-				Version:    node.Version,
-				CreatedAt:  createdAt,
+				FilerGroup:     node.FilerGroup,
+				FilerGroupPath: s.otherFilerGroupPath(node.FilerGroup),
+				Address:        pb.ServerAddress(node.Address).ToHttpAddress(),
+				DataCenter:     node.DataCenter,
+				Rack:           node.Rack,
+				Version:        node.Version,
+				CreatedAt:      createdAt,
 			}
 
 			filers = append(filers, filerInfo)
@@ -1505,7 +1529,7 @@ func (s *AdminServer) GetClusterBrokers() (*ClusterBrokersData, error) {
 
 	// Get broker information from master using ListClusterNodes
 	err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		resp, err := client.ListClusterNodes(context.Background(), s.listClusterNodesRequest(cluster.BrokerType))
+		resp, err := client.ListClusterNodes(context.Background(), s.clusterNodesRequest(cluster.BrokerType))
 		if err != nil {
 			return err
 		}
@@ -1515,11 +1539,13 @@ func (s *AdminServer) GetClusterBrokers() (*ClusterBrokersData, error) {
 			createdAt := time.Unix(0, node.CreatedAtNs)
 
 			brokerInfo := MessageBrokerInfo{
-				Address:    pb.ServerAddress(node.Address).ToHttpAddress(),
-				DataCenter: node.DataCenter,
-				Rack:       node.Rack,
-				Version:    node.Version,
-				CreatedAt:  createdAt,
+				FilerGroup:     node.FilerGroup,
+				FilerGroupPath: s.otherFilerGroupPath(node.FilerGroup),
+				Address:        pb.ServerAddress(node.Address).ToHttpAddress(),
+				DataCenter:     node.DataCenter,
+				Rack:           node.Rack,
+				Version:        node.Version,
+				CreatedAt:      createdAt,
 			}
 
 			brokers = append(brokers, brokerInfo)
@@ -1550,7 +1576,7 @@ func (s *AdminServer) GetClusterS3Servers() (*ClusterS3ServersData, error) {
 
 	// Get S3 server information from master using ListClusterNodes
 	err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		resp, err := client.ListClusterNodes(context.Background(), s.listClusterNodesRequest(cluster.S3Type))
+		resp, err := client.ListClusterNodes(context.Background(), s.clusterNodesRequest(cluster.S3Type))
 		if err != nil {
 			return err
 		}
@@ -1560,10 +1586,12 @@ func (s *AdminServer) GetClusterS3Servers() (*ClusterS3ServersData, error) {
 			createdAt := time.Unix(0, node.CreatedAtNs)
 
 			s3ServerInfo := S3ServerInfo{
-				Address:    pb.ServerAddress(node.Address).ToHttpAddress(),
-				DataCenter: node.DataCenter,
-				Version:    node.Version,
-				CreatedAt:  createdAt,
+				FilerGroup:     node.FilerGroup,
+				FilerGroupPath: s.otherFilerGroupPath(node.FilerGroup),
+				Address:        pb.ServerAddress(node.Address).ToHttpAddress(),
+				DataCenter:     node.DataCenter,
+				Version:        node.Version,
+				CreatedAt:      createdAt,
 			}
 
 			s3Servers = append(s3Servers, s3ServerInfo)
@@ -1589,8 +1617,8 @@ func (s *AdminServer) GetClusterS3Servers() (*ClusterS3ServersData, error) {
 }
 
 // GetS3Endpoint returns the configured address clients reach the S3 gateway
-// at, or "". S3 servers register only their gRPC address with the master, so
-// the client-facing address cannot be discovered and must be configured.
+// at, or "". The address an S3 server reports to the master may only be
+// reachable inside the cluster, so it is not offered to clients.
 func (s *AdminServer) GetS3Endpoint() string {
 	return s.s3PublicEndpoint
 }
@@ -1976,6 +2004,9 @@ func (s *AdminServer) TriggerTopicRetentionPurge() error {
 	}
 
 	glog.V(0).Infof("Triggering topic retention purge")
+	if s.ServesAllFilerGroups() {
+		return s.purgeTopicsOfFilerGroups()
+	}
 	return s.topicRetentionPurger.PurgeExpiredTopicData()
 }
 
@@ -2137,6 +2168,7 @@ func (s *AdminServer) Shutdown() {
 	if s.plugin != nil {
 		s.plugin.Shutdown()
 	}
+	s.schedulerElection.Stop() // after the jobs, so that no other admin starts them again
 
 	// Stop worker gRPC server
 	if err := s.StopWorkerGrpcServer(); err != nil {

@@ -151,30 +151,27 @@ func recursivelyCheckLocksWithClient(ctx context.Context, client filer_pb.Seawee
 			return true, nil // Stop iteration
 		}
 
+		if ListedEntryHasActiveLock(dir, entry, currentTime) {
+			*hasLocks = true
+			glog.V(2).Infof("Found object with active lock: %s/%s", dir, entry.Name)
+			return true, nil // Stop iteration
+		}
 		if entry.IsDirectory {
-			// A directory-marker object (key ending in "/") is stored as a
-			// directory entry and can carry a lock, so check it before recursing.
-			// A multipart upload's directory holds the lock settings for an object
-			// that does not exist yet.
-			uploadDir := path.Base(dir) == s3_constants.MultipartUploadsFolder && len(entry.Extended[s3_constants.ExtMultipartObjectKey]) > 0
-			if !uploadDir && EntryHasActiveLock(entry, currentTime) {
-				*hasLocks = true
-				glog.V(2).Infof("Found directory marker with active lock: %s/%s", dir, entry.Name)
-				return true, nil
-			}
 			if err := recursivelyCheckLocksWithClient(ctx, client, dir+"/"+entry.Name, hasLocks, currentTime); err != nil {
 				return false, err
-			}
-		} else {
-			// Check if this object has an active lock
-			if EntryHasActiveLock(entry, currentTime) {
-				*hasLocks = true
-				glog.V(2).Infof("Found object with active lock: %s/%s", dir, entry.Name)
-				return true, nil // Stop iteration
 			}
 		}
 		return false, nil // Continue
 	})
+}
+
+// ListedEntryHasActiveLock checks an entry found while listing dir. A
+// directory-marker object (key ending in "/") is stored as a directory entry
+// and can carry a lock. A multipart upload's directory holds the lock settings
+// for an object that does not exist yet.
+func ListedEntryHasActiveLock(dir string, entry *filer_pb.Entry, currentTime time.Time) bool {
+	uploadDir := entry.IsDirectory && path.Base(dir) == s3_constants.MultipartUploadsFolder && len(entry.Extended[s3_constants.ExtMultipartObjectKey]) > 0
+	return !uploadDir && EntryHasActiveLock(entry, currentTime)
 }
 
 // IsObjectLockEnabled checks if Object Lock is enabled on a bucket entry

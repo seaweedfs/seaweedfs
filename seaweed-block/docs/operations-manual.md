@@ -137,8 +137,8 @@ systemd and root access.
      5 seconds, the new connection is refused as busy. That limit decides who gets in; it does not promise an answer
      within 5 seconds. NVMe multipath to one volume is not supported: a second path of the same host ends the first.
      This holds for NVMe/TCP only, not for iSCSI or NVMe/RDMA.
-     A host that vanished without closing its connection keeps its place until TCP gives it up: about 2.5 minutes
-     with nothing on the way to it, else about 15 minutes with the default settings of Linux.
+     A host that vanished without closing its connection keeps its place until TCP gives it up: on Linux 30 seconds,
+     and up to 35 with nothing on the way to it.
      **This rule does not keep out a host that was only cut off.** It can still have its file system mounted. If
      another host was connected in between and has left, the first one gets in when it connects again, and sends its
      unanswered writes over the newer data: its new login looks like any other. Before another host uses the volume,
@@ -800,7 +800,9 @@ until `sudo systemctl restart sw-blockmaster`.
    If it prints nothing, stop here.
 
    - **iscsid and the initiator name.** `iscsid` starts on first use, and it creates `/etc/iscsi/initiatorname.iscsi`
-     then. You don't need to enable or configure either.
+     then. You don't need to enable or configure either. Hosts that were cloned from one image can have the same name:
+     give each host its own. They can also use the same session ID (ISID), and a login to a volume ends the session
+     that the same name and ISID have there.
    - **Boot.** Discovery records the target with `node.startup = automatic`, so the initiator logs in again at boot,
      possibly before the volume serves. To log in yourself once the volume serves, set it to manual:
      `sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -p 127.0.0.1:3260 --op update -n node.startup -v manual`.
@@ -1728,7 +1730,8 @@ Holder process exits from v1.1.3 also attempt a [last-exit JSON record](holder-e
   replay, choose and record `--expires-at-ns` before the first attempt.
 - **Non-plain detach** has no request id or handle. Keep the writer stopped and the original holder running while
   inspecting its HEAD and logs for a confirmed seal or abort. Do not interpret a new detach's answer as the original
-  outcome; if neither outcome can be established, preserve diagnostics for investigation.
+  outcome; if neither outcome can be established, preserve diagnostics for investigation. After one that timed out,
+  disconnect the guest before you try again, also if the volume serves again.
 - **`ops chunk cut`** has no request id. Repeat the cut: a later cut gives a later durable point. It does not tell you
   whether the earlier cut committed; for that, check the volume's snapshots and its last cut in status.
 - **`volume stop`**: run the same `sudo /usr/local/bin/sw-block volume stop <volume>` again. Before its cut succeeds

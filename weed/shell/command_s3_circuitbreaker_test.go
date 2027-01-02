@@ -360,6 +360,15 @@ func TestCircuitBreakerShellDeleteActions(t *testing.T) {
 				"buckets": {"x": {"enabled": true, "actions": {"Write:Count": "5"}}}
 			}`,
 		},
+		{
+			// without -actions, the limits of that type and no others
+			args: "-delete -type Count",
+			result: `{
+				"global": {"enabled": true, "actions": {"Read:MB": "2"}},
+				"buckets": {"x": {"enabled": true}}
+			}`,
+		},
+		{args: "-delete -type count", wantErr: true},
 		{args: "-global -delete -actions Read", wantErr: true},
 		{args: "-buckets x -delete -actions Read", wantErr: true},
 		{args: "-delete -actions Read -type count", wantErr: true},

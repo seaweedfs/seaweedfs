@@ -29,6 +29,7 @@ func TestStoreConformance(t *testing.T) {
 	store := newTestStore(t, store_test.NewPostgresTestDatabase(t))
 	defer abstract_sql.SetScanPageSizeForTest(abstract_sql.SetScanPageSizeForTest(3))
 	store_test.TestFilerStoreConformance(t, store)
+	store_test.TestLockedRead(t, store)
 }
 
 func TestRowsAreKeyedByObjectKey(t *testing.T) {
@@ -157,7 +158,7 @@ func TestListsChildrenBetweenSubtrees(t *testing.T) {
 		dir, name := util.FullPath(p).DirAndName()
 		children[dir] = append(children[dir], name)
 	}
-	for _, dir := range []string{"/d", "/buckets/bkt", "/buckets/bkt/k"} {
+	for _, dir := range []string{"/d", "/d/", "/buckets/bkt", "/buckets/bkt/k", "/buckets/bkt/k/"} {
 		for _, name := range []string{"a", "a-b", "a0", "big", "deep", "f1", "f2", "obj.versions", "obj", "z"} {
 			add(dir + "/" + name)
 		}
@@ -178,6 +179,9 @@ func TestListsChildrenBetweenSubtrees(t *testing.T) {
 
 	list := func(dir, start string, inclusive bool, limit int64, prefix string) (names []string) {
 		_, err := store.ListDirectoryPrefixedEntries(ctx, util.FullPath(dir), start, inclusive, limit, prefix, func(entry *filer.Entry) (bool, error) {
+			if _, err := store.FindEntry(ctx, entry.FullPath); err != nil {
+				return false, fmt.Errorf("%s: %w", entry.FullPath, err)
+			}
 			names = append(names, entry.Name())
 			return true, nil
 		})
@@ -196,7 +200,7 @@ func TestListsChildrenBetweenSubtrees(t *testing.T) {
 	}
 	for _, batches := range [][3]int{{1, 4, 3}, {2, 3, 1}, {8, 4096, 64}} {
 		prevMin, prevMax, prevSkip := abstract_sql.SetPathListBatchesForTest(int64(batches[0]), int64(batches[1]), batches[2])
-		for _, dir := range []string{"/d", "/d/big", "/d/deep", "/buckets/bkt", "/buckets/bkt/k", "/buckets/bkt/obj.versions", "/"} {
+		for _, dir := range []string{"/d", "/d/", "/d//", "/d/big", "/d/deep", "/buckets/bkt", "/buckets/bkt/k", "/buckets/bkt/k/", "/buckets/bkt/k//", "/buckets/bkt/obj.versions", "/"} {
 			for _, start := range []string{"", "a", "a-b", "big", "obj", "obj.versions", "zz"} {
 				for _, prefix := range []string{"", "a", "obj", "f"} {
 					for _, limit := range []int64{0, 1, 2, 5, 1000} {
@@ -312,4 +316,14 @@ func TestScanFindsEveryBucketTable(t *testing.T) {
 func TestForeignTable(t *testing.T) {
 	store := newTestStore(t, store_test.NewPostgresTestDatabase(t))
 	store_test.TestForeignTable(t, store, store.DB)
+}
+
+func TestBucketTables(t *testing.T) {
+	store := &PostgresFlatStore{}
+	conn := postgres.Connection{DSNOptions: store_test.NewPostgresTestDatabase(t), MaxIdle: 1, MaxOpen: 1, MaxLifetimeSeconds: 60}
+	if err := store.initialize("", "", true, conn); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	store_test.TestBucketTables(t, store, store.DB)
 }

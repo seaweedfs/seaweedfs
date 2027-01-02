@@ -60,7 +60,10 @@ func (b *trimBucket) ListEntries(_ context.Context, req *filer_pb.ListEntriesReq
 	return stream, nil
 }
 
-func (b *trimBucket) LifecycleDelete(_ context.Context, req *s3_lifecycle_pb.LifecycleDeleteRequest) (*s3_lifecycle_pb.LifecycleDeleteResponse, error) {
+func (b *trimBucket) LifecycleDelete(ctx context.Context, req *s3_lifecycle_pb.LifecycleDeleteRequest) (*s3_lifecycle_pb.LifecycleDeleteResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if b.beforeDelete != nil {
 		b.beforeDelete(req.ObjectPath)
 	}
@@ -81,7 +84,7 @@ func (b *trimBucket) LifecycleDelete(_ context.Context, req *s3_lifecycle_pb.Lif
 // plan lists the bucket, and the returned func deletes by that plan.
 func (b *trimBucket) plan(t *testing.T, keep int64, minAge time.Duration, prefix string) (trimPlan, func() (trimResult, error)) {
 	t.Helper()
-	trim := &bucketTrim{filerClient: b, bucketsPath: "/buckets", bucket: "b", prefix: prefix, keep: keep, tooNew: trimNow.Add(-minAge).Unix() / 60}
+	trim := &bucketTrim{filerClient: b, bucketsPath: "/buckets", bucket: "b", prefix: prefix, counted: prefix, keep: keep, tooNew: trimNow.Add(-minAge).Unix() / 60}
 	plan, err := trim.plan(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -167,7 +170,7 @@ func TestBucketTrimKeepsNewObjectsAndOtherPrefixes(t *testing.T) {
 
 	plan, _, err := b.trim(t, 20, 24*time.Hour, "tmp/")
 	b.expect(t, err, "keep/oldest", "tmp/new", "tmp2")
-	if plan.total != 50 || plan.oldEnough != 10 {
+	if plan.total != 50 || plan.mayGo != 10 {
 		t.Fatalf("unexpected plan %+v", plan)
 	}
 }
@@ -179,6 +182,26 @@ func TestBucketTrimAgeGoesByWholeMinutes(t *testing.T) {
 	b.put("older", 10, 24*time.Hour+time.Second)
 	_, _, err := b.trim(t, 1, 24*time.Hour, "")
 	b.expect(t, err, "in-that-minute", "just-as-old")
+}
+
+func TestBucketTrimGoesByWhenAnObjectCame(t *testing.T) {
+	b := newTrimBucket()
+	b.put("old", 10, 50*time.Hour)
+	b.put("copied-with-its-time", 10, 9000*time.Hour)
+	b.dirs["/buckets/b"]["copied-with-its-time"].Attributes.Crtime = trimNow.Add(-time.Hour).Unix()
+	b.put("written-again", 10, 2*time.Hour)
+	b.dirs["/buckets/b"]["written-again"].Attributes.Crtime = trimNow.Add(-9000 * time.Hour).Unix()
+	b.put("copied-then-a-directory/a", 10, 2*time.Hour)
+	b.add("/buckets/b", &filer_pb.Entry{Name: "copied-then-a-directory", IsDirectory: true, Extended: map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")},
+		Attributes: &filer_pb.FuseAttributes{FileSize: 10, Mtime: trimNow.Add(-9000 * time.Hour).Unix(), Crtime: trimNow.Add(-time.Hour).Unix()}})
+	plan, result, err := b.trim(t, 40, 0, "")
+	b.expect(t, err, "copied-then-a-directory/a", "copied-with-its-time", "written-again")
+	if plan.total != 50 || b.dirs["/buckets/b"]["copied-then-a-directory"] == nil {
+		t.Fatalf("unexpected plan %+v, left %v", plan, b.dirs["/buckets/b"])
+	}
+	if !result.until.Equal(trimNow.Add(-50 * time.Hour)) {
+		t.Fatalf("unexpected result %+v", result)
+	}
 }
 
 func TestBucketTrimLeavesWhatWasWrittenAgain(t *testing.T) {
@@ -298,6 +321,55 @@ func TestBucketTrimSkipsFolderObjectsAndUploads(t *testing.T) {
 	}
 }
 
+func TestBucketTrimStopsWithItsContext(t *testing.T) {
+	b := tenObjectsOfOneMinute()
+	ctx, cancel := context.WithCancel(t.Context())
+	b.beforeDelete = func(key string) { cancel() }
+	trim := &bucketTrim{filerClient: b, bucketsPath: "/buckets", bucket: "b", keep: 10, tooNew: trimNow.Unix() / 60}
+	plan, err := trim.plan(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := trim.trim(ctx, plan, trim.remover(ctx, b, nil))
+	if err != context.Canceled || result.objects != 1 {
+		t.Errorf("got %+v, %v", result, err)
+	}
+	b.expect(t, nil, "a", "c", "d", "e", "f", "g", "h", "i", "j")
+}
+
+func TestTrimBucket(t *testing.T) {
+	interval := trimProgressInterval
+	trimProgressInterval = 0
+	t.Cleanup(func() { trimProgressInterval = interval })
+	old, dir := time.Now().Add(-48*time.Hour).Unix(), &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+	env := startStubFiler(t, &stubFilerServer{entries: map[string]*filer_pb.Entry{
+		"/buckets/b":       dir,
+		"/buckets/b/other": {Attributes: &filer_pb.FuseAttributes{FileSize: 9 << 20, Mtime: 1}},
+		"/buckets/b/tmp":   dir,
+		"/buckets/b/tmp/a": {Attributes: &filer_pb.FuseAttributes{FileSize: 2 << 20, Mtime: old}},
+		"/buckets/b/tmp/b": {Attributes: &filer_pb.FuseAttributes{FileSize: 2 << 20, Mtime: old + 7200}},
+	}})
+	ctx, cancel := context.WithCancel(t.Context())
+	var reports []string
+	options := BucketTrimOptions{Bucket: "b", Prefix: "tmp/", KeepNewestMB: 1, MinAge: 47 * time.Hour, Progress: func(message string) { reports = append(reports, message) }}
+
+	var out bytes.Buffer
+	if err := TrimBucket(ctx, env, &out, options); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); !strings.HasPrefix(got, "b/tmp/ has 2 objects of 4.00 MiB, 1.00 MiB may stay\nonly 2.00 MiB are older than 47h0m0s\nwould delete 1 objects of 2.00 MiB, ") {
+		t.Errorf("got %q", got)
+	}
+	if want := []string{"listed 1 objects of 2.00 MiB", "listed 2 objects of 4.00 MiB", "would delete 0 objects of 0 B", "would delete 1 objects of 2.00 MiB"}; !slices.Equal(reports, want) {
+		t.Errorf("reports %q, want %q", reports, want)
+	}
+
+	options.Progress = func(string) { cancel() }
+	if err := TrimBucket(ctx, env, &out, options); ctx.Err() == nil || err == nil {
+		t.Errorf("canceled while it lists: %v", err)
+	}
+}
+
 func TestCheckTrimmable(t *testing.T) {
 	versioned := map[string][]byte{s3_constants.ExtVersioningKey: []byte(s3_constants.VersioningSuspended)}
 	for _, tc := range []struct {
@@ -323,9 +395,24 @@ func TestCheckTrimmable(t *testing.T) {
 }
 
 func TestBucketTrimRefusesBadOptions(t *testing.T) {
-	for _, args := range []string{"-keepNewestMB=1", "-name=b", "-name=b -keepNewestMB=-1", "-name=b -keepNewestMB=9223372036854775807", "-name=b -keepNewestMB=1 -minAge=-1h"} {
+	for _, args := range []string{"-keepNewestMB=1", "-name=b", "-name=b -keepNewestMB=-1", "-name=b -keepNewestMB=9223372036854775807", "-name=b -keepNewestMB=1 -minAge=-1h",
+		"-name=b -keepNewestMB=1 MiB -prefix=tmp/", "-name=b/tmp -keepNewestMB=1",
+		"-name=b -keepNewestMB=1 -quotaPercent=80", "-name=b -quotaPercent=-1", "-name=b -quotaPercent=100.5", "-name=b -quotaPercent=NaN"} {
 		if err := (&commandS3BucketTrim{}).Do(strings.Fields(args), nil, &bytes.Buffer{}); err == nil {
 			t.Errorf("%q accepted", args)
+		}
+	}
+}
+
+func TestBucketTrimKeepsADayByDefault(t *testing.T) {
+	for args, want := range map[string]time.Duration{
+		"-name=b -keepNewestMB=1":            24 * time.Hour,
+		"-name=b -quotaPercent=80":           24 * time.Hour,
+		"-name=b -keepNewestMB=1 -minAge=0":  0,
+		"-name=b -quotaPercent=80 -minAge=0": 0,
+	} {
+		if options, err := ParseBucketTrimOptions(strings.Fields(args), &bytes.Buffer{}); err != nil || options.MinAge != want || options.Apply {
+			t.Errorf("%s: got %+v, %v", args, options, err)
 		}
 	}
 }

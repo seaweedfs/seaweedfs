@@ -20,6 +20,7 @@ type putObjectACLContextKey struct{}
 
 type putObjectACLMetadata struct {
 	extended         map[string][]byte
+	grants           []*s3.Grant
 	canned           string
 	preserveMountACL bool
 }
@@ -180,7 +181,7 @@ func (s3a *S3ApiServer) preparePutObjectACL(r *http.Request, bucket string) (*ht
 		}
 		accountID = identity.Account.Id
 	}
-	if explicit && !s3a.iam.isEnabled() {
+	if explicit {
 		_, object := s3_constants.GetBucketAndObject(r)
 		policyRequest, policyCode := putObjectACLPolicyRequest(r, s3_constants.ACTION_WRITE, bucket, object)
 		if policyCode != s3err.ErrNone {
@@ -193,11 +194,20 @@ func (s3a *S3ApiServer) preparePutObjectACL(r *http.Request, bucket string) (*ht
 	return s3a.attachPutObjectACL(r, aclRequest, metadata, accountID, canned, custom)
 }
 
-// checkPutObjectACLPolicy applies bucket policies to an upload ACL when
-// authentication is off and no IAM check covered it.
+// checkPutObjectACLPolicy applies the bucket policy to an upload ACL, with the tags of
+// the object that is stored under the key. The IAM checks read those for some
+// conditions only, and not at all with authentication off or for an administrator.
 func (s3a *S3ApiServer) checkPutObjectACLPolicy(policyRequest *http.Request, bucket, object string) s3err.ErrorCode {
+	var stored map[string][]byte
+	if s3a.policyEngine != nil && s3a.policyEngine.HasExistingObjectTagCondition(bucket, policy_engine.PolicyEffectDeny) {
+		extended, known := s3a.objectEntryForPolicy(policyRequest, bucket, object)
+		if !known {
+			return s3err.ErrInternalError
+		}
+		stored = readObjectEntry(extended)
+	}
 	for _, action := range []Action{s3_constants.ACTION_WRITE, s3_constants.ACTION_WRITE_ACP} {
-		if code, _ := s3a.checkPolicyWithEntry(policyRequest, bucket, object, string(action), "", nil); code != s3err.ErrNone {
+		if code, _ := s3a.checkPolicyWithEntry(policyRequest, bucket, object, string(action), "", stored); code != s3err.ErrNone {
 			return code
 		}
 	}
@@ -279,15 +289,24 @@ func (s3a *S3ApiServer) attachPutObjectACL(r, aclRequest *http.Request, metadata
 				Permission: &s3_constants.PermissionFullControl,
 			})
 		}
+		if len(grants) > maxAclGrants {
+			return r, s3err.ErrMalformedACL
+		}
 	}
 	entry := &filer_pb.Entry{}
 	if code = AssembleEntryWithAcp(entry, owner, grants); code != s3err.ErrNone {
 		return r, code
 	}
-	prepared := putObjectACLMetadata{extended: entry.Extended, canned: canned,
+	prepared := putObjectACLMetadata{extended: entry.Extended, grants: grants, canned: canned,
 		preserveMountACL: canned == "" && !custom && !metadata.aclsDisabled(),
 	}
 	return r.WithContext(context.WithValue(r.Context(), putObjectACLContextKey{}, prepared)), s3err.ErrNone
+}
+
+// uploadGrants returns the grants that attachPutObjectACL put on r.
+func uploadGrants(r *http.Request) []*s3.Grant {
+	metadata, _ := r.Context().Value(putObjectACLContextKey{}).(putObjectACLMetadata)
+	return metadata.grants
 }
 
 // applyPutObjectACL adds prevalidated ownership and grants before CreateEntry.

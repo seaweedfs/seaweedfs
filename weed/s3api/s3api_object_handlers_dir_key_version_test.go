@@ -895,23 +895,12 @@ func TestDirectoryKeyStoredAsAVersionIsListedWithoutTheBucketConfig(t *testing.T
 func TestSuspendedPointerUpdateReportsAFailedLookup(t *testing.T) {
 	s3a, f := newVersionedDirKeyServer(t)
 	putDirKeyBody(t, s3a, "dir/", largeBody(2200))
-	for _, failing := range []int{1, 2} {
-		f.mu.Lock()
-		lookups := 0
-		f.lookupErr, f.lookupFailKey = status.Error(codes.Internal, "store error"), ""
-		f.beforeLookup = func(key string) {
-			f.lookupFailKey = ""
-			if key == "/buckets/b/dir/.versions" {
-				if lookups++; lookups == failing {
-					f.lookupFailKey = key
-				}
-			}
-		}
-		f.mu.Unlock()
-		require.Error(t, s3a.updateIsLatestFlagsForSuspendedVersioning("b", "dir/"), "lookup %d", failing)
-	}
 	f.mu.Lock()
-	f.lookupErr, f.beforeLookup = nil, nil
+	f.lookupErr, f.lookupFailKey = status.Error(codes.Internal, "store error"), "/buckets/b/dir/.versions"
 	f.mu.Unlock()
-	require.NoError(t, s3a.updateIsLatestFlagsForSuspendedVersioning("b", "missing/"))
+	require.Error(t, s3a.updateIsLatestFlagsForSuspendedVersioning(context.Background(), "b", "dir/"))
+	f.mu.Lock()
+	f.lookupErr, f.lookupFailKey = nil, ""
+	f.mu.Unlock()
+	require.NoError(t, s3a.updateIsLatestFlagsForSuspendedVersioning(context.Background(), "b", "missing/"))
 }

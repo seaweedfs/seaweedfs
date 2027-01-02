@@ -62,3 +62,18 @@ func CallerSession(ctx context.Context) *SessionInfo {
 	session, _ := ctx.Value(callerSessionKey{}).(*SessionInfo)
 	return session
 }
+
+type accountTrustKey struct{}
+
+// WithAccountTrust hands to the trust policy evaluations under ctx whether the policies
+// of the caller allow it to assume the role. A trust policy that names an account
+// leaves that to the account. The function is called only for such a trust policy.
+func WithAccountTrust(ctx context.Context, allowed func() bool) context.Context {
+	return context.WithValue(ctx, accountTrustKey{}, allowed)
+}
+
+// AccountTrust returns the function WithAccountTrust put in ctx, nil without one.
+func AccountTrust(ctx context.Context) func() bool {
+	allowed, _ := ctx.Value(accountTrustKey{}).(func() bool)
+	return allowed
+}

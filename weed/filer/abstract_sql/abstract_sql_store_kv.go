@@ -13,8 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-// Key-value reads run outside the listing pool: a listing calls KvGet from
-// inside its own callback, still holding the connection its rows are on.
+// Key-value reads run outside the main pool, see splitPoolForKv.
 func (store *AbstractSqlStore) kvDB(ctx context.Context) TxOrDB {
 	if tx, ok := ctx.Value("tx").(*sql.Tx); ok {
 		return store.txOf(ctx, tx)
@@ -35,11 +34,14 @@ func (store *AbstractSqlStore) InodeRowBase(path util.FullPath) string {
 }
 
 func (store *AbstractSqlStore) DropInodePointers(ctx context.Context, path util.FullPath, pointer []byte) error {
-	db, bucket, _, err := store.getTxOrDB(ctx, path, true)
-	if errors.Is(err, errForeignTable) && ctx.Value("tx") == nil {
+	db, bucket, _, err := store.getTxOrDB(ctx, path, true, false)
+	if errors.Is(err, errNoTable) || errors.Is(err, errForeignTable) && ctx.Value("tx") == nil {
 		return nil
 	}
 	if err != nil {
+		if errors.Is(err, ErrInvalidBucketName) {
+			return nil
+		}
 		return err
 	}
 	_, table := store.kvSql()
@@ -58,10 +60,10 @@ const (
 )
 
 // kvTableOf returns the table for key: the one of all records, or for an inode
-// row the one of its bucket.
-func (store *AbstractSqlStore) kvTableOf(ctx context.Context, key []byte) (SqlGenerator, string, error) {
+// row the one of its bucket, see getTxOrDB.
+func (store *AbstractSqlStore) kvTableOf(ctx context.Context, key []byte, isWrite bool) (SqlGenerator, string, error) {
 	if path := filer.KvPath(ctx); filer.IsInodeRowKey(key) && store.InodeRowBase(path) != "" {
-		_, table, _, err := store.getTxOrDB(ctx, path, false)
+		_, table, _, err := store.getTxOrDB(ctx, path, false, isWrite)
 		return store.SqlGenerator, table, err
 	}
 	gen, table := store.kvSql()
@@ -81,7 +83,7 @@ func (store *AbstractSqlStore) KvPut(ctx context.Context, key []byte, value []by
 
 	rowKey := kvRowKey(key)
 
-	gen, table, err := store.kvTableOf(ctx, key)
+	gen, table, err := store.kvTableOf(ctx, key, true)
 	if err != nil {
 		return fmt.Errorf("kv put: %w", err)
 	}
@@ -98,14 +100,20 @@ func (store *AbstractSqlStore) KvPut(ctx context.Context, key []byte, value []by
 			return err
 		}
 		sqlText, args = gen.GetSqlInsert(table, rowKey, value)
-		if _, err := db.ExecContext(ctx, sqlText, args...); err != nil {
+		if res, err = db.ExecContext(ctx, sqlText, args...); err == nil {
+			err = checkStored(ctx, db, gen, table, rowKey, res)
+		}
+		if err != nil {
 			return fmt.Errorf("kv insert: %w", err)
 		}
 		return nil
 	}
 	sqlText, args := gen.GetSqlInsert(table, rowKey, value)
-	_, insertErr := db.ExecContext(ctx, sqlText, args...)
+	res, insertErr := db.ExecContext(ctx, sqlText, args...)
 	if insertErr == nil {
+		if err := checkStored(ctx, db, gen, table, rowKey, res); err != nil {
+			return fmt.Errorf("kv insert: %w", err)
+		}
 		return nil
 	}
 	if ctx.Value("tx") != nil && store.RetryableErrorCallback != nil && store.RetryableErrorCallback(insertErr) {
@@ -119,7 +127,7 @@ func (store *AbstractSqlStore) KvPut(ctx context.Context, key []byte, value []by
 	glog.V(1).InfofCtx(ctx, "kv insert falls back to update: %s", insertErr)
 
 	sqlText, args = gen.GetSqlUpdate(table, rowKey, value)
-	res, err := db.ExecContext(ctx, sqlText, args...)
+	res, err = db.ExecContext(ctx, sqlText, args...)
 	if err != nil {
 		return fmt.Errorf("kv upsert: %w", err)
 	}
@@ -142,7 +150,10 @@ func (store *AbstractSqlStore) KvGet(ctx context.Context, key []byte) (value []b
 
 	db := store.kvDB(ctx)
 
-	gen, table, err := store.kvTableOf(ctx, key)
+	gen, table, err := store.kvTableOf(ctx, key, false)
+	if errors.Is(err, errNoTable) {
+		return nil, filer.ErrKvNotFound
+	}
 	if err != nil {
 		return nil, fmt.Errorf("kv get: %w", err)
 	}
@@ -210,7 +221,10 @@ func (store *AbstractSqlStore) KvDelete(ctx context.Context, key []byte) (err er
 
 	db := store.kvDB(ctx)
 
-	gen, table, err := store.kvTableOf(ctx, key)
+	gen, table, err := store.kvTableOf(ctx, key, false)
+	if errors.Is(err, errNoTable) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("kv delete: %w", err)
 	}

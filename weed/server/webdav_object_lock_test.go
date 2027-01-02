@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -213,8 +214,8 @@ func TestWebDavRemoveAllRefusesDirectoryHoldingProtectedEntries(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || deletes != 1 || !fake.deletes[0].IsRecursive {
-				t.Fatalf("delete: got %v with %d filer deletes, want one recursive delete", err, deletes)
+			if err != nil || deletes != 1 || !fake.deletes[0].IsRecursive || !fake.deletes[0].RefuseObjectLocked {
+				t.Fatalf("delete: got %v with %d filer deletes, want one recursive delete that refuses locked objects", err, deletes)
 			}
 		})
 	}
@@ -265,8 +266,8 @@ func assertWebDavRename(t *testing.T, fs *WebDavFileSystem, fake *webDavLockFile
 		}
 		return
 	}
-	if err != nil || after != before+1 {
-		t.Fatalf("rename %s to %s: got %v with %d filer renames, want one", from, to, err, after-before)
+	if err != nil || after != before+1 || !fake.renames[before].RefuseObjectLocked {
+		t.Fatalf("rename %s to %s: got %v with %d filer renames, want one that refuses locked objects", from, to, err, after-before)
 	}
 }
 
@@ -325,8 +326,8 @@ func TestWebDavUploadRechecksTargetAtClose(t *testing.T) {
 			}
 			continue
 		}
-		if err != nil || len(creates) != 1 || creates[0].Condition != nil {
-			t.Fatalf("close: got %v with %d filer creates, want one without a precondition", err, len(creates))
+		if err != nil || len(creates) != 1 || !proto.Equal(creates[0].Condition, notLockedCondition()) {
+			t.Fatalf("close: got %v with %d filer creates, want one that refuses locked objects", err, len(creates))
 		}
 	}
 }

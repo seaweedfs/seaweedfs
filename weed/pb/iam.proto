@@ -25,11 +25,16 @@ service SeaweedIdentityAccessManagement {
     rpc DeleteAccessKey (DeleteAccessKeyRequest) returns (DeleteAccessKeyResponse);
     rpc GetUserByAccessKey (GetUserByAccessKeyRequest) returns (GetUserByAccessKeyResponse);
     
+    // Group Management. GetConfiguration returns the groups.
+    rpc ChangeGroup (ChangeGroupRequest) returns (ChangeGroupResponse);
+
     // Policy Management
     rpc PutPolicy (PutPolicyRequest) returns (PutPolicyResponse);
     rpc GetPolicy (GetPolicyRequest) returns (GetPolicyResponse);
     rpc ListPolicies (ListPoliciesRequest) returns (ListPoliciesResponse);
     rpc DeletePolicy (DeletePolicyRequest) returns (DeletePolicyResponse);
+    rpc ListUserInlinePolicies (ListUserInlinePoliciesRequest) returns (ListPoliciesResponse);
+    rpc ListGroupInlinePolicies (ListGroupInlinePoliciesRequest) returns (ListPoliciesResponse);
 
     // Service Account Management
     rpc CreateServiceAccount (CreateServiceAccountRequest) returns (CreateServiceAccountResponse);
@@ -92,6 +97,7 @@ message GetUserResponse {
 message UpdateUserRequest {
     string username = 1;
     Identity identity = 2;
+    Identity stored = 3;               // If set, answer ABORTED unless the user is stored like this
 }
 
 message UpdateUserResponse {
@@ -247,6 +253,7 @@ message ServiceAccount {
 message PutPolicyRequest {
     string name = 1;
     string content = 2;
+    bool create_only = 3;              // Answer ALREADY_EXISTS instead of replacing a policy
 }
 
 message PutPolicyResponse {
@@ -266,6 +273,14 @@ message ListPoliciesRequest {
 
 message ListPoliciesResponse {
     repeated Policy policies = 1;
+}
+
+message ListUserInlinePoliciesRequest {
+    string username = 1;
+}
+
+message ListGroupInlinePoliciesRequest {
+    string group_name = 1;
 }
 
 message DeletePolicyRequest {
@@ -453,4 +468,12 @@ message RemoveGroupRequest {
 }
 
 message RemoveGroupResponse {
+}
+
+message ChangeGroupRequest {
+    Group stored = 1;                  // The group as it was read, or unset to create it. Answer ABORTED unless it is stored like this
+    Group group = 2;                   // The group as it is to be stored, or unset to delete it
+}
+
+message ChangeGroupResponse {
 }

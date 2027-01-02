@@ -27,8 +27,9 @@ func (c *commandS3BucketQuota) Help() string {
 	Example:
 		s3.bucket.quota -name=<bucket_name> -op=set -sizeMB=1024
 
-	Removing or disabling the quota also clears the read-only flag that
-	s3.bucket.quota.enforce may have set on the bucket.
+	Removing or disabling the quota, or setting it to 0, also clears the
+	read-only flag that s3.bucket.quota.enforce may have set on the bucket, but
+	not one that was set with fs.configure.
 `
 }
 
@@ -73,32 +74,28 @@ func (c *commandS3BucketQuota) Do(args []string, commandEnv *CommandEnv, writer 
 		if err != nil {
 			return fmt.Errorf("did not find bucket %s: %v", *bucketName, err)
 		}
-		bucketEntry := lookupResp.Entry
-
-		clearReadOnly := false
-		switch *operationName {
-		case "set":
-			bucketEntry.Quota = *sizeMB * 1024 * 1024
-		case "get":
-			fmt.Fprintf(writer, "bucket quota: %dMiB \n", bucketEntry.Quota/1024/1024)
+		if *operationName == "get" {
+			fmt.Fprintf(writer, "bucket quota: %dMiB \n", lookupResp.Entry.Quota/1024/1024)
 			return nil
-		case "remove":
-			bucketEntry.Quota = 0
-			clearReadOnly = true
-		case "enable":
-			if bucketEntry.Quota < 0 {
-				bucketEntry.Quota = -bucketEntry.Quota
-			}
-		case "disable":
-			if bucketEntry.Quota > 0 {
-				bucketEntry.Quota = -bucketEntry.Quota
-			}
-			clearReadOnly = true
 		}
 
-		if err := filer_pb.UpdateEntry(context.Background(), client, &filer_pb.UpdateEntryRequest{
-			Directory: filerBucketsPath,
-			Entry:     bucketEntry,
+		clearReadOnly := *operationName == "remove" || *operationName == "disable" || *operationName == "set" && *sizeMB <= 0
+		if err := filer_pb.MutateEntry(ctx, client, filerBucketsPath, *bucketName, func(bucketEntry *filer_pb.Entry) error {
+			switch *operationName {
+			case "set":
+				bucketEntry.Quota = *sizeMB * 1024 * 1024
+			case "remove":
+				bucketEntry.Quota = 0
+			case "enable":
+				if bucketEntry.Quota < 0 {
+					bucketEntry.Quota = -bucketEntry.Quota
+				}
+			case "disable":
+				if bucketEntry.Quota > 0 {
+					bucketEntry.Quota = -bucketEntry.Quota
+				}
+			}
+			return nil
 		}); err != nil {
 			return err
 		}

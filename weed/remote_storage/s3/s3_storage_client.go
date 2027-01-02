@@ -335,6 +335,7 @@ func (s *s3RemoteStorageClient) downloadConcurrency() int {
 }
 
 var _ = remote_storage.RemoteStorageClient(&s3RemoteStorageClient{})
+var _ = remote_storage.RemoteStorageKeyChecker(&s3RemoteStorageClient{})
 
 func (s *s3RemoteStorageClient) Traverse(remote *remote_pb.RemoteStorageLocation, visitFn remote_storage.VisitFunc) (err error) {
 
@@ -442,6 +443,10 @@ func (s *s3RemoteStorageClient) ListDirectory(ctx context.Context, loc *remote_p
 		return true
 	})
 	if listErr != nil {
+		var aerr awserr.Error
+		if errors.As(listErr, &aerr) && aerr.Code() == s3.ErrCodeNoSuchBucket {
+			return fmt.Errorf("list directory %v: %w: %w", loc, remote_storage.ErrBucketNotFound, listErr)
+		}
 		return fmt.Errorf("list directory %v: %w", loc, listErr)
 	}
 	if localErr != nil {
@@ -478,6 +483,20 @@ func (s *s3RemoteStorageClient) StatFile(loc *remote_pb.RemoteStorageLocation) (
 	return remoteEntry, nil
 }
 
+// StoresKey lists with the key as prefix: the key itself sorts first.
+func (s *s3RemoteStorageClient) StoresKey(loc *remote_pb.RemoteStorageLocation) (bool, error) {
+	key := loc.Path[1:]
+	resp, err := s.conn.ListObjectsV2(&s3.ListObjectsV2Input{
+		Bucket:  aws.String(loc.Bucket),
+		Prefix:  aws.String(key),
+		MaxKeys: aws.Int64(1),
+	})
+	if err != nil {
+		return false, fmt.Errorf("list s3 %s%s: %w", loc.Bucket, loc.Path, err)
+	}
+	return len(resp.Contents) > 0 && aws.StringValue(resp.Contents[0].Key) == key, nil
+}
+
 func (s *s3RemoteStorageClient) ReadFile(loc *remote_pb.RemoteStorageLocation, offset int64, size int64) (data []byte, err error) {
 	return s.ReadFileWithConcurrency(loc, offset, size, 0)
 }
@@ -491,10 +510,8 @@ func (s *s3RemoteStorageClient) ReadFileWithConcurrency(loc *remote_pb.RemoteSto
 		u.Concurrency = concurrency
 	}, s3manager.WithDownloaderRequestOptions(requireETag(loc.IfMatchEtag)))
 
-	dataSlice := make([]byte, int(size))
-	writerAt := aws.NewWriteAtBuffer(dataSlice)
-
-	n, err := downloader.Download(writerAt, &s3.GetObjectInput{
+	data = make([]byte, size)
+	n, err := downloader.Download(fixedBuffer(data), &s3.GetObjectInput{
 		Bucket: aws.String(loc.Bucket),
 		Key:    aws.String(loc.Path[1:]),
 		Range:  aws.String(fmt.Sprintf("bytes=%d-%d", offset, offset+size-1)),
@@ -512,7 +529,18 @@ func (s *s3RemoteStorageClient) ReadFileWithConcurrency(loc *remote_pb.RemoteSto
 		return nil, fmt.Errorf("short read from %s%s at offset %d: got %d bytes, want %d", loc.Bucket, loc.Path, offset, n, size)
 	}
 
-	return writerAt.Bytes(), nil
+	return data, nil
+}
+
+// fixedBuffer takes no more than its length, where an aws.WriteAtBuffer grows
+// with whatever a store answers a range with.
+type fixedBuffer []byte
+
+func (b fixedBuffer) WriteAt(p []byte, off int64) (int, error) {
+	if off < 0 || off > int64(len(b)) || len(p) > len(b)-int(off) {
+		return 0, fmt.Errorf("more than the %d bytes of the range", len(b))
+	}
+	return copy(b[off:], p), nil
 }
 
 func (s *s3RemoteStorageClient) ReadFileAsStream(ctx context.Context, loc *remote_pb.RemoteStorageLocation, offset int64, size int64) (reader io.ReadCloser, err error) {
@@ -621,13 +649,39 @@ func (s *s3RemoteStorageClient) RemoveDirectory(loc *remote_pb.RemoteStorageLoca
 	return nil
 }
 
-func (s *s3RemoteStorageClient) WriteFile(loc *remote_pb.RemoteStorageLocation, entry *filer_pb.Entry, reader io.Reader) (remoteEntry *filer_pb.RemoteEntry, err error) {
-
-	fileSize := int64(filer.FileSize(entry))
-
-	partSize := int64(8 * 1024 * 1024) // The minimum/default allowed part size is 5MB
+// uploadPartSize returns the size of the parts of an upload, within what S3
+// allows: 10000 parts of 5 MiB to 5 GiB.
+func uploadPartSize(fileSize uint64) (int64, error) {
+	const maxPartSize = 5 << 30
+	if fileSize > s3manager.MaxUploadParts*maxPartSize {
+		return 0, fmt.Errorf("%w: %d bytes", remote_storage.ErrFileTooLarge, fileSize)
+	}
+	partSize := uint64(8 * 1024 * 1024)
 	for partSize*1000 < fileSize {
 		partSize *= 4
+	}
+	return int64(min(partSize, maxPartSize)), nil
+}
+
+// isEntityTooLarge looks for the answer of S3 below the error of a multipart upload too.
+func isEntityTooLarge(err error) bool {
+	for {
+		var aerr awserr.Error
+		if !errors.As(err, &aerr) {
+			return false
+		}
+		if aerr.Code() == "EntityTooLarge" {
+			return true
+		}
+		err = aerr.OrigErr()
+	}
+}
+
+func (s *s3RemoteStorageClient) WriteFile(loc *remote_pb.RemoteStorageLocation, entry *filer_pb.Entry, reader io.Reader) (remoteEntry *filer_pb.RemoteEntry, err error) {
+
+	partSize, err := uploadPartSize(filer.FileSize(entry))
+	if err != nil {
+		return nil, fmt.Errorf("upload to %s/%s%s: %w", loc.Name, loc.Bucket, loc.Path, err)
 	}
 
 	// Create an uploader with the session and custom options
@@ -672,6 +726,9 @@ func (s *s3RemoteStorageClient) WriteFile(loc *remote_pb.RemoteStorageLocation, 
 	_, err = uploader.Upload(uploadInput)
 
 	//in case it fails to upload
+	if isEntityTooLarge(err) {
+		return nil, fmt.Errorf("upload to %s/%s%s: %w: %v", loc.Name, loc.Bucket, loc.Path, remote_storage.ErrFileTooLarge, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("upload to %s/%s%s: %v", loc.Name, loc.Bucket, loc.Path, err)
 	}
@@ -1066,8 +1123,13 @@ func (s *s3RemoteStorageClient) DeleteBucket(name string) (err error) {
 	})
 	if err != nil {
 		var aerr awserr.Error
-		if errors.As(err, &aerr) && aerr.Code() == s3.ErrCodeNoSuchBucket {
-			return nil
+		if errors.As(err, &aerr) {
+			switch aerr.Code() {
+			case s3.ErrCodeNoSuchBucket:
+				return nil
+			case "BucketNotEmpty":
+				return fmt.Errorf("delete bucket %s: %w: %v", name, remote_storage.ErrBucketNotEmpty, err)
+			}
 		}
 		return fmt.Errorf("delete bucket %s: %v", name, err)
 	}

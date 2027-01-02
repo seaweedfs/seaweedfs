@@ -2,8 +2,8 @@ package weed_server
 
 import (
 	"context"
-	"errors"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httputil"
@@ -127,6 +127,7 @@ type MasterServer struct {
 	adminLocks *AdminLocks
 
 	bucketLeases        bucketLeases
+	bucketNames         bucketNameChanges
 	bucketLoads         bucketLoads
 	forgetsBucketShards bool
 
@@ -179,7 +180,10 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 	topology.VolumeGrowStrategy.CopyOtherCount = v.GetUint32("master.volume_growth.copy_other")
 	topology.VolumeGrowStrategy.Threshold = v.GetFloat64("master.volume_growth.threshold")
 	topology.VolumeGrowStrategy.ReservationTimeout = parseReservationTimeout(v)
-	whiteList := util.StringSplit(v.GetString("guard.white_list"), ",")
+	whiteList, err := security.WhiteListSetting(v)
+	if err != nil {
+		glog.Fatal(err)
+	}
 
 	var preallocateSize int64
 	if option.VolumePreallocate {
@@ -262,29 +266,11 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 	}
 
 	ms.guard = security.NewGuard(append(ms.option.WhiteList, whiteList...), signingKey, expiresAfterSec, readSigningKey, readExpiresAfterSec, "", "")
-
-	handleStaticResources2(r)
-	r.HandleFunc("/healthz", requestIDMiddleware(ms.healthzHandler)).Methods(http.MethodGet, http.MethodHead)
-	r.HandleFunc("/readyz", requestIDMiddleware(ms.readyzHandler)).Methods(http.MethodGet, http.MethodHead)
-	r.HandleFunc("/", ms.proxyToLeader(requestIDMiddleware(ms.uiStatusHandler)))
-	r.HandleFunc("/ui/index.html", requestIDMiddleware(ms.uiStatusHandler))
-	if !ms.option.DisableHttp {
-		r.HandleFunc("/dir/assign", ms.proxyToLeader(ms.guard.WhiteList(requestIDMiddleware(ms.dirAssignHandler))))
-		r.HandleFunc("/dir/lookup", ms.guard.WhiteList(requestIDMiddleware(ms.dirLookupHandler)))
-		r.HandleFunc("/dir/status", ms.proxyToLeader(ms.guard.WhiteList(requestIDMiddleware(ms.dirStatusHandler))))
-		r.HandleFunc("/col/delete", ms.proxyToLeader(ms.guard.WhiteList(requestIDMiddleware(ms.collectionDeleteHandler))))
-		r.HandleFunc("/vol/grow", ms.proxyToLeader(ms.guard.WhiteList(requestIDMiddleware(ms.volumeGrowHandler))))
-		r.HandleFunc("/vol/status", ms.proxyToLeader(ms.guard.WhiteList(requestIDMiddleware(ms.volumeStatusHandler))))
-		r.HandleFunc("/vol/vacuum", ms.proxyToLeader(ms.guard.WhiteList(requestIDMiddleware(ms.volumeVacuumHandler))))
-		r.HandleFunc("/submit", ms.guard.WhiteList(requestIDMiddleware(ms.submitFromMasterServerHandler)))
-		r.HandleFunc("/collection/info", ms.guard.WhiteList(requestIDMiddleware(ms.collectionInfoHandler)))
-		/*
-			r.HandleFunc("/stats/health", ms.guard.WhiteList(statsHealthHandler))
-			r.HandleFunc("/stats/counter", ms.guard.WhiteList(statsCounterHandler))
-			r.HandleFunc("/stats/memory", ms.guard.WhiteList(statsMemoryHandler))
-		*/
-		r.HandleFunc("/{fileId}", requestIDMiddleware(ms.redirectHandler))
+	if err := ms.guard.CheckWhiteList(); err != nil {
+		glog.Fatal(err)
 	}
+
+	ms.registerRoutes(r)
 
 	ms.Topo.SetAdminServerConnectedFunc(ms.isAdminServerConnectedFunc)
 	ms.Topo.StartRefreshWritableVolumes(
@@ -306,6 +292,31 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 
 	stats.MasterStartTimeSeconds.Set(float64(time.Now().Unix()))
 	return ms
+}
+
+func (ms *MasterServer) registerRoutes(r *mux.Router) {
+	handleStaticResources2(r)
+	r.HandleFunc("/healthz", requestIDMiddleware(ms.healthzHandler)).Methods(http.MethodGet, http.MethodHead)
+	r.HandleFunc("/readyz", requestIDMiddleware(ms.readyzHandler)).Methods(http.MethodGet, http.MethodHead)
+	r.HandleFunc("/", ms.proxyToLeader(requestIDMiddleware(ms.uiStatusHandler)))
+	r.HandleFunc("/ui/index.html", requestIDMiddleware(ms.uiStatusHandler))
+	if !ms.option.DisableHttp {
+		r.HandleFunc("/dir/assign", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.dirAssignHandler))))
+		r.HandleFunc("/dir/lookup", ms.guard.WhiteList(requestIDMiddleware(ms.dirLookupHandler)))
+		r.HandleFunc("/dir/status", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.dirStatusHandler))))
+		r.HandleFunc("/col/delete", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.collectionDeleteHandler))))
+		r.HandleFunc("/vol/grow", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.volumeGrowHandler))))
+		r.HandleFunc("/vol/status", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.volumeStatusHandler))))
+		r.HandleFunc("/vol/vacuum", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.volumeVacuumHandler))))
+		r.HandleFunc("/submit", ms.guard.WhiteList(requestIDMiddleware(ms.submitFromMasterServerHandler)))
+		r.HandleFunc("/collection/info", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.collectionInfoHandler))))
+		/*
+			r.HandleFunc("/stats/health", ms.guard.WhiteList(statsHealthHandler))
+			r.HandleFunc("/stats/counter", ms.guard.WhiteList(statsCounterHandler))
+			r.HandleFunc("/stats/memory", ms.guard.WhiteList(statsMemoryHandler))
+		*/
+		r.HandleFunc("/{fileId}", requestIDMiddleware(ms.redirectHandler))
+	}
 }
 
 func (ms *MasterServer) healthzHandler(w http.ResponseWriter, r *http.Request) {
@@ -356,7 +367,7 @@ func (ms *MasterServer) expectWarmupReports(term uint64) {
 		// Its own topology, still being gathered.
 		glog.V(1).Infof("warm-up runs its window: the view is this master's own")
 		return
-	case view.HeardAt.Sub(view.WholeSince) < ms.Topo.WarmupDuration():
+	case !view.WarmedUp && view.HeardAt.Sub(view.WholeSince) < ms.Topo.WarmupDuration():
 		// The previous leader may still have been warming up itself, with
 		// servers yet to report to it.
 		glog.V(1).Infof("warm-up runs its window: %s was followed for only %v", view.From, view.HeardAt.Sub(view.WholeSince))
@@ -499,6 +510,8 @@ func (ms *MasterServer) ensureTopologyId() {
 	}
 }
 
+// proxyToLeader sends a request on with the address of this master, so a check
+// of the client's address has to come before it.
 func (ms *MasterServer) proxyToLeader(f http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if ms.Topo.IsLeader() {
@@ -556,10 +569,7 @@ func (ms *MasterServer) startAdminScripts() {
 	}
 	glog.V(0).Infof("adminScripts: %v", adminScripts)
 
-	sleepMinutes := v.GetFloat64("master.maintenance.sleep_minutes")
-	if sleepMinutes <= 0 {
-		sleepMinutes = float64(maintenance.DefaultMaintenanceSleepMinutes)
-	}
+	pause := adminScriptsSleep(v)
 
 	scriptLines := strings.Split(adminScripts, "\n")
 	if !strings.Contains(adminScripts, "lock") {
@@ -584,17 +594,16 @@ func (ms *MasterServer) startAdminScripts() {
 
 	go func() {
 		for {
-			time.Sleep(time.Duration(sleepMinutes) * time.Minute)
+			time.Sleep(pause)
 			if ms.Topo.IsLeader() && ms.MasterClient.GetMaster(context.Background()) != "" {
 				if ms.isAdminServerConnectedFunc() {
 					glog.V(1).Infof("Skipping master maintenance scripts because admin server is connected")
 					continue
 				}
-				// Without a filer the commands on volumes still run.
-				shellOptions.FilerAddress = ms.GetOneFiler(cluster.FilerGroupName(*shellOptions.FilerGroup))
+				groupEnvs := ms.adminScriptGroupEnvs(commandEnv, &shellOptions)
 				for _, line := range scriptLines {
 					for _, c := range shell.SplitCommands(line) {
-						processEachCmd(c, commandEnv)
+						processEachCmd(c, commandEnv, groupEnvs)
 					}
 				}
 			}
@@ -602,7 +611,34 @@ func (ms *MasterServer) startAdminScripts() {
 	}()
 }
 
-func processEachCmd(line string, commandEnv *shell.CommandEnv) {
+// adminScriptsSleep is the pause between two runs of the maintenance scripts.
+// sleep_minutes can be a fraction.
+func adminScriptsSleep(v *util.ViperProxy) time.Duration {
+	sleepMinutes := v.GetFloat64("master.maintenance.sleep_minutes")
+	if sleepMinutes <= 0 {
+		sleepMinutes = maintenance.DefaultMaintenanceSleepMinutes
+	}
+	return time.Duration(sleepMinutes * float64(time.Minute))
+}
+
+// adminScriptGroupEnvs returns one environment for each filer group, and gives
+// commandEnv, made of options, a filer. If the default group has none, that is a
+// filer of another group, but commandEnv still works on the whole cluster.
+func (ms *MasterServer) adminScriptGroupEnvs(commandEnv *shell.CommandEnv, options *shell.ShellOptions) (groupEnvs []*shell.CommandEnv) {
+	options.FilerAddress = ms.GetOneFiler("")
+	for _, filerGroup := range ms.Cluster.ListFilerGroups(cluster.FilerType) {
+		filer := ms.GetOneFiler(filerGroup)
+		if options.FilerAddress == "" {
+			options.FilerAddress = filer
+		}
+		groupEnvs = append(groupEnvs, commandEnv.ForFilerGroup(string(filerGroup), filer))
+	}
+	return
+}
+
+// processEachCmd runs a command once, or once in each filer group if it works
+// on the files of one.
+func processEachCmd(line string, clusterEnv *shell.CommandEnv, groupEnvs []*shell.CommandEnv) {
 	cmd, args, ok := shell.SplitScriptCommand(line)
 	if !ok {
 		return
@@ -614,14 +650,20 @@ func processEachCmd(line string, commandEnv *shell.CommandEnv) {
 				glog.Warningf("%s is resource heavy and should not run on master", cmd)
 				continue
 			}
-			glog.V(0).Infof("executing: %s %v", cmd, args)
-			// noLock belongs to the invocation that set it, not to the
-			// CommandEnv this loop reuses for every line of the script. Without
-			// this, a dry run earlier in the script leaves the mutations after
-			// it unlocked.
-			commandEnv.SetNoLock(false)
-			if err := c.Do(args, commandEnv, os.Stdout); err != nil {
-				glog.V(0).Infof("error: %v", err)
+			envs := []*shell.CommandEnv{clusterEnv}
+			if shell.RunsPerFilerGroup(cmd, args) {
+				envs = groupEnvs
+			}
+			for _, env := range envs {
+				glog.V(0).Infof("executing: %s %v (filer group %q)", cmd, args, env.FilerGroup())
+				// noLock belongs to the invocation that set it, not to the
+				// CommandEnv this loop reuses for every line of the script. Without
+				// this, a dry run earlier in the script leaves the mutations after
+				// it unlocked.
+				env.SetNoLock(false)
+				if err := c.Do(args, env, os.Stdout); err != nil {
+					glog.V(0).Infof("error: %v", err)
+				}
 			}
 		}
 	}
@@ -800,9 +842,7 @@ func (ms *MasterServer) Reload() {
 
 	util.LoadConfiguration("security", false)
 	v := util.GetViper()
-	ms.guard.UpdateWhiteList(append(ms.option.WhiteList,
-		util.StringSplit(v.GetString("guard.white_list"), ",")...),
-	)
+	ms.guard.ReloadWhiteList(ms.option.WhiteList)
 	ms.guard.UpdateSigningKeys(
 		v.GetString("jwt.signing.key"),
 		v.GetInt("jwt.signing.expires_after_seconds"),

@@ -5,12 +5,16 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/command/scaffold"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/abstract_sql"
+	"github.com/seaweedfs/seaweedfs/weed/filer/mysql"
 	"github.com/seaweedfs/seaweedfs/weed/filer/store_test"
+	"github.com/spf13/viper"
 )
 
 func TestStoreConformance(t *testing.T) {
@@ -21,6 +25,7 @@ func TestStoreConformance(t *testing.T) {
 	}
 	defer store.Shutdown()
 	store_test.TestFilerStoreConformance(t, store)
+	store_test.TestLockedRead(t, store)
 }
 
 // MySQL gives a statement up when it has waited too long for another
@@ -131,4 +136,41 @@ func TestForeignTable(t *testing.T) {
 	}
 	defer store.Shutdown()
 	store_test.TestForeignTable(t, store, store.DB)
+}
+
+func TestInsertKeepsRowOfAnotherDirectory(t *testing.T) {
+	config := viper.New()
+	config.SetConfigType("toml")
+	if err := config.ReadConfig(strings.NewReader(scaffold.Filer)); err != nil {
+		t.Fatal(err)
+	}
+	createTable := strings.Replace(mysql.DefaultCreateTableQuery, "`meta` LONGBLOB,", "`meta` LONGBLOB, `updated` DATETIME(6),", 1)
+	for name, upsertQuery := range map[string]string{
+		"default":  "",
+		"scaffold": config.GetString("mysql2.upsertQuery"),
+		"time":     config.GetString("mysql2.upsertQuery") + ", `updated` = NOW(6)",
+		"columns":  "INSERT INTO `%s` (`dirhash`,`name`,`directory`,`meta`) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE `directory` = VALUES(`directory`), `meta` = VALUES(`meta`), updated = CURRENT_TIMESTAMP;",
+		"replace":  "REPLACE INTO `%s` (`dirhash`,`name`,`directory`,`meta`) VALUES (?,?,?,?)",
+		"disabled": "disabled",
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := store_test.NewMysqlTestDatabase(t)
+			store := &MysqlStore2{}
+			if err := store.initialize(createTable, upsertQuery, name != "disabled", db.User, db.Password, db.Host, db.Port, db.Database, 10, 0, 60, false); err != nil {
+				t.Fatal(err)
+			}
+			defer store.Shutdown()
+			store_test.TestInsertKeepsRowOfAnotherDirectory(t, store, store.DB, true)
+		})
+	}
+}
+
+func TestBucketTables(t *testing.T) {
+	db := store_test.NewMysqlTestDatabase(t)
+	store := &MysqlStore2{}
+	if err := store.initialize("", "", true, db.User, db.Password, db.Host, db.Port, db.Database, 1, 1, 60, false); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	store_test.TestBucketTables(t, store, store.DB)
 }

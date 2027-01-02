@@ -44,6 +44,7 @@ func TestPutObjectAclPermissions(t *testing.T) {
 	tests := []struct {
 		name          string
 		account       string
+		formerOwner   string
 		action        Action
 		acl           string
 		policy        string
@@ -59,6 +60,8 @@ func TestPutObjectAclPermissions(t *testing.T) {
 		{name: "grant on other bucket denied", account: owner, action: "WriteAcp:other-bucket", acl: "private", status: http.StatusForbidden},
 		{name: "read-only grant denied", account: owner, action: "Read:acl-bucket", acl: "private", status: http.StatusForbidden},
 		{name: "non-owner denied", account: "other-owner", action: "WriteAcp:acl-bucket", acl: "private", status: http.StatusForbidden},
+		{name: "owner under its bare subject", account: "subject-hash", formerOwner: owner, action: "WriteAcp:acl-bucket", acl: "private", status: http.StatusOK},
+		{name: "bare subject of another owner denied", account: "subject-hash", formerOwner: "other-owner", action: "WriteAcp:acl-bucket", acl: "private", status: http.StatusForbidden},
 		{name: "admin sets private", account: AccountAdmin.Id, action: "Admin", acl: "private", status: http.StatusOK},
 		{name: "admin sets public-read", account: AccountAdmin.Id, action: "Admin", acl: "public-read", status: http.StatusOK},
 		{name: "iam policy allow", account: owner, policy: "iam-allow", acl: "private", status: http.StatusOK},
@@ -119,7 +122,7 @@ func TestPutObjectAclPermissions(t *testing.T) {
 			s3a.iam.isAuthEnabled = true
 			account := &Account{Id: tt.account, DisplayName: tt.account}
 			identity := &Identity{
-				Name: "acl-test-user", Account: account, Actions: []Action{tt.action}, IsStatic: true,
+				Name: "acl-test-user", Account: account, Actions: []Action{tt.action}, IsStatic: true, formerOwnerID: tt.formerOwner,
 				Credentials: []*Credential{{AccessKey: routingTestAccessKey, SecretKey: routingTestSecretKey}},
 			}
 			if tt.action == "" {
