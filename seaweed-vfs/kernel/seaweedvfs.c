@@ -619,10 +619,17 @@ static void swvfs_outdate_attr(struct inode *inode)
 	spin_unlock(&inode->i_lock);
 }
 
-static void swvfs_drop_cached(struct inode *inode)
+/* Also the next create in it does. The mark comes last: a getattr from before could
+ * remove it. */
+static void swvfs_outdate_owner(struct inode *inode)
 {
 	swvfs_outdate_attr(inode);
 	WRITE_ONCE(SWVFS_I(inode)->owner_outdated, true);
+}
+
+static void swvfs_drop_cached(struct inode *inode)
+{
+	swvfs_outdate_owner(inode);
 	/* another client may have set capabilities, which a write has to remove */
 	inode_set_flags(inode, 0, S_NOSEC);
 	invalidate_inode_pages2_range(inode->i_mapping, 0, -1);
@@ -1518,7 +1525,7 @@ static struct inode *swvfs_iget(struct super_block *sb,
 	if (SWVFS_I_STATE(inode) & I_NEW) {
 		swvfs_apply_attr(inode, a);
 		if (swvfs_changed_since(a->ino, changes))
-			inode->i_private = NULL;
+			swvfs_outdate_owner(inode);
 		if (S_ISDIR(inode->i_mode)) {
 			SWVFS_I(inode)->stored = a->mode & SWVFS_MODE_STORED_INO;
 			inode->i_op = &seaweedvfs_dir_inode_ops;
@@ -1538,7 +1545,7 @@ static struct inode *swvfs_iget(struct super_block *sb,
 	} else if (trust) {
 		swvfs_apply_attr(inode, a);
 		if (swvfs_changed_since(a->ino, changes))
-			inode->i_private = NULL;
+			swvfs_outdate_owner(inode);
 		invalidate_inode_pages2_range(inode->i_mapping, 0, -1);
 	}
 	return inode;
