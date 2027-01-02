@@ -268,11 +268,18 @@ func (wfs *WFS) changeTurn(holder lockHolder, key string) (done func()) {
 
 // tryRoutedLock asks once for lk, a read or a write lock. Neither a grant nor a
 // conflict is the answer when the filer cannot tell yet. fh is the open file that
-// the lock is asked for through.
+// the lock is asked for through. A refused flock takes the one along that it was to
+// convert, see giveUpRefusedFlock.
 func (wfs *WFS) tryRoutedLock(ctx context.Context, holder lockHolder, lk posixlock.Range, fh uint64) (*filer_pb.PosixLockResponse, error) {
 	defer wfs.holderTurn(holder)()
 	wfs.posixKeys.adopt(holder)
-	return wfs.lockKey(ctx, wfs.followFile(ctx, holder), holder, lk, fh)
+	resp, err := wfs.lockKey(ctx, wfs.followFile(ctx, holder), holder, lk, fh)
+	if lk.IsFlock && resp.GetHasConflict() {
+		for _, key := range wfs.posixKeys.of(holder) {
+			wfs.unlockKey(context.Background(), key, holder, holder.everyLock(wfs.posixSid))
+		}
+	}
+	return resp, err
 }
 
 // lockKey is tryRoutedLock for the key that the file goes by. The caller has the

@@ -157,7 +157,7 @@ func etagList(v string) []string {
 // never came up, never past a possibly-committed attempt — a lost response is
 // ambiguous and re-sending could re-apply mutations over a write that landed in
 // between. The caller resolves that ambiguity (e.g. createAfterAmbiguousRoute).
-func (s3a *S3ApiServer) objectTxnOnFiler(owner pb.ServerAddress, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+func (s3a *S3ApiServer) objectTxnOnFiler(ctx context.Context, owner pb.ServerAddress, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
 	// One id per logical transaction: failover retries reuse it so the owner
 	// replays the recorded outcome instead of re-applying the mutations.
 	if req.RequestId == "" {
@@ -166,7 +166,7 @@ func (s3a *S3ApiServer) objectTxnOnFiler(owner pb.ServerAddress, req *filer_pb.O
 	var resp *filer_pb.ObjectTransactionResponse
 	txn := func(client filer_pb.SeaweedFilerClient) error {
 		var e error
-		resp, e = client.ObjectTransaction(context.Background(), req)
+		resp, e = client.ObjectTransaction(ctx, req)
 		return e
 	}
 	if s3a.filerClient == nil {
@@ -213,8 +213,8 @@ func (s3a *S3ApiServer) withWriteOwnerFilerClient(owner pb.ServerAddress, fn fun
 // putCondition, when set, guards the PUT mutation itself against putConditionKey
 // (e.g. the upload directory a multipart commit must still find); the request
 // condition keeps guarding the object the transaction is about.
-func (s3a *S3ApiServer) routedPut(owner pb.ServerAddress, routeKey, lockKey, filePath string, entry *filer_pb.Entry, cond *filer_pb.WriteCondition, conditionKey, conditionAltKey string, conditionPreferAlt bool, putCondition *filer_pb.WriteCondition, putConditionKey string, finalize []*filer_pb.ObjectMutation) (*filer_pb.ObjectTransactionResponse, error) {
-	return s3a.objectTxnOnFiler(owner, routedPutRequest(routeKey, lockKey, filePath, entry, cond, conditionKey, conditionAltKey, conditionPreferAlt, putCondition, putConditionKey, finalize))
+func (s3a *S3ApiServer) routedPut(ctx context.Context, owner pb.ServerAddress, routeKey, lockKey, filePath string, entry *filer_pb.Entry, cond *filer_pb.WriteCondition, conditionKey, conditionAltKey string, conditionPreferAlt bool, putCondition *filer_pb.WriteCondition, putConditionKey string, finalize []*filer_pb.ObjectMutation) (*filer_pb.ObjectTransactionResponse, error) {
+	return s3a.objectTxnOnFiler(ctx, owner, routedPutRequest(routeKey, lockKey, filePath, entry, cond, conditionKey, conditionAltKey, conditionPreferAlt, putCondition, putConditionKey, finalize))
 }
 
 func routedPutRequest(routeKey, lockKey, filePath string, entry *filer_pb.Entry, cond *filer_pb.WriteCondition, conditionKey, conditionAltKey string, conditionPreferAlt bool, putCondition *filer_pb.WriteCondition, putConditionKey string, finalize []*filer_pb.ObjectMutation) *filer_pb.ObjectTransactionRequest {
@@ -251,7 +251,7 @@ func firstMutationFailed(resp *filer_pb.ObjectTransactionResponse) bool {
 // bucket, whose pointer names the current object, unless that is the null
 // object. finalize rides in the same transaction after the write. It returns
 // the commit's filer stamp.
-func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string, finalize []*filer_pb.ObjectMutation) (int64, error) {
+func (s3a *S3ApiServer) routedMkFile(ctx context.Context, owner pb.ServerAddress, routeKey, parentDir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string, finalize []*filer_pb.ObjectMutation) (int64, error) {
 	now := time.Now().Unix()
 	entry := &filer_pb.Entry{
 		Name: name,
@@ -278,7 +278,7 @@ func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir
 		}
 	}
 	mutations = append(mutations, finalize...)
-	resp, err := s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, conditionKey, condAltKey, condAltKey != "", putCondition, putConditionKey, mutations)
+	resp, err := s3a.routedPut(ctx, owner, routeKey, filePath, filePath, entry, cond, conditionKey, condAltKey, condAltKey != "", putCondition, putConditionKey, mutations)
 	if err != nil {
 		return 0, err
 	}
@@ -286,7 +286,7 @@ func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir
 		// Other keys are nested under this one, so the object goes onto the
 		// directory they live in — the same retry mkFile makes off the ring.
 		entry.MarkPrefixObject()
-		resp, err = s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, conditionKey, condAltKey, condAltKey != "", putCondition, putConditionKey, mutations)
+		resp, err = s3a.routedPut(ctx, owner, routeKey, filePath, filePath, entry, cond, conditionKey, condAltKey, condAltKey != "", putCondition, putConditionKey, mutations)
 		if err != nil {
 			return 0, err
 		}
@@ -364,7 +364,7 @@ var errObjectPrecondition = errors.New("object precondition failed")
 // condition, enforced on the owner under the transaction lock; condAltKey is
 // the .versions directory of a bucket that tracks versions, whose pointer names
 // the current object. It returns the commit's filer stamp, 0 off the owner.
-func (s3a *S3ApiServer) writeMultipartObject(owner pb.ServerAddress, routeKey, dir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string, finalize []*filer_pb.ObjectMutation) (int64, error) {
+func (s3a *S3ApiServer) writeMultipartObject(ctx context.Context, owner pb.ServerAddress, routeKey, dir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string, finalize []*filer_pb.ObjectMutation) (int64, error) {
 	var createCond *filer_pb.WriteCondition
 	if removal != nil {
 		createCond = removal.putCondition
@@ -372,14 +372,14 @@ func (s3a *S3ApiServer) writeMultipartObject(owner pb.ServerAddress, routeKey, d
 	if owner != "" || removal != nil && removal.conditionKey != "" {
 		// A create has a condition on its own path only. Without an owner the filer
 		// that is asked forwards the transaction.
-		logTsNs, err := s3a.routedMkFile(owner, routeKey, dir, name, chunks, fn, removal, cond, condAltKey, finalize)
+		logTsNs, err := s3a.routedMkFile(ctx, owner, routeKey, dir, name, chunks, fn, removal, cond, condAltKey, finalize)
 		if owner != "" || status.Code(err) != codes.Unimplemented {
 			return logTsNs, err
 		}
 	} else if removal != nil {
 		createCond = bothHold(cond, createCond)
 	}
-	return 0, s3a.mkFileOnce(dir, name, createCond, chunks, fn)
+	return 0, s3a.mkFileOnce(ctx, dir, name, createCond, chunks, fn)
 }
 
 // uploadRemovalTxn carries the PUT precondition and mutation that drop a

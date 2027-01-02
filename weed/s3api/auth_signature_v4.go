@@ -356,7 +356,8 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 	}
 
 	// 5. Extract headers that were part of the signature
-	extractedSignedHeaders, errCode := extractSignedHeaders(authInfo.SignedHeaders, r, iam.externalHost)
+	hosts := iam.hostNamesOf(r)
+	extractedSignedHeaders, errCode := extractSignedHeaders(authInfo.SignedHeaders, r, hosts.external)
 	if errCode != s3err.ErrNone {
 		return nil, nil, "", nil, errCode
 	}
@@ -441,7 +442,7 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 	}
 	var matchedHost string
 hostCandidates:
-	for i, hostCandidate := range extractHostHeaderCandidates(r, iam.externalHost) {
+	for i, hostCandidate := range extractHostHeaderCandidates(r, hosts.external) {
 		if i > 0 && !replaceSignedHostHeader(extractedSignedHeaders, hostCandidate) {
 			break
 		}
@@ -1597,7 +1598,7 @@ func isVirtualHostRoute(r *http.Request) bool {
 func (iam *IdentityAccessManagement) signedHostAddressesRoute(r *http.Request, signedHost string, authInfo *v4AuthInfo) bool {
 	// The canonical request holds the trimmed value.
 	signedHost = strings.TrimSpace(signedHost)
-	signedBucket, signedVirtualHost := bucketFromVirtualHost(signedHost, iam.domain)
+	signedBucket, signedVirtualHost := bucketFromVirtualHost(signedHost, iam.hostNamesOf(r).domains)
 	routedBucket, _ := s3_constants.GetBucketAndObject(r)
 	switch {
 	case routedBucket == "" && (authInfo.Service != "s3" || mux.CurrentRoute(r) == nil): // or never routed

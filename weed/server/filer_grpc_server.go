@@ -755,6 +755,8 @@ func filerErrorCode(err error) filer_pb.FilerError {
 		return filer_pb.FilerError_LOCK_NOT_HELD
 	case errors.Is(err, filer_pb.ErrStoreNotShared):
 		return filer_pb.FilerError_STORE_NOT_SHARED
+	case errors.Is(err, filer_pb.ErrBucketNameTaken):
+		return filer_pb.FilerError_BUCKET_NAME_TAKEN
 	case errors.Is(err, filer_pb.ErrReadOnly):
 		return filer_pb.FilerError_READ_ONLY
 	case errors.Is(err, filer_pb.ErrBucketDeleted):
@@ -1326,35 +1328,39 @@ func (fs *FilerServer) checkBucketStillThere(ctx context.Context, p util.FullPat
 }
 
 // withCallersBucket has the creates under ctx refuse a missing bucket if the
-// caller asked for that (RequireBucketKey).
+// caller asked for that (RequireBucketKey), or another one than the caller's
+// (BucketInodeKey).
 func (fs *FilerServer) withCallersBucket(ctx context.Context) context.Context {
-	if !filer_pb.BucketRequired(ctx) {
+	inode := filer_pb.BucketInode(ctx)
+	if inode == 0 && !filer_pb.BucketRequired(ctx) {
 		return ctx
 	}
-	return filer.WithExistingBucket(ctx, func(bucketPath util.FullPath) bool {
-		return fs.ownerHasBucket(ctx, bucketPath)
+	return filer.WithExistingBucket(ctx, inode, func(bucketPath util.FullPath) (uint64, error) {
+		return fs.bucketInodeOnOwner(ctx, bucketPath)
 	})
 }
 
-// ownerHasBucket reports whether the filer that buckets of this name are made
-// on keeps its own store and has the bucket, which this filer then has yet to
-// replay.
-func (fs *FilerServer) ownerHasBucket(ctx context.Context, bucketPath util.FullPath) bool {
+// bucketInodeOnOwner looks up the bucket on the filer that buckets of this name are
+// made on, if that one keeps its own store: this filer may have yet to replay it.
+func (fs *FilerServer) bucketInodeOnOwner(ctx context.Context, bucketPath util.FullPath) (inode uint64, err error) {
 	key := entryRouteKey(bucketPath)
 	if !fs.ownerKeepsOwnStore(key) {
-		return false
+		return 0, filer_pb.ErrNotFound
 	}
 	ctx, cancel := context.WithTimeout(ctx, ownerEventsCatchUpCap)
 	defer cancel()
 	dir, name := bucketPath.DirAndName()
-	err := fs.callWriteOwner(ctx, false, key, fs.writeOwner(key), func(client filer_pb.SeaweedFilerClient) error {
-		_, err := filer_pb.LookupEntry(fs.peerContext(ctx), client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name, SkipRemoteFetch: true})
+	err = fs.callWriteOwner(ctx, false, key, fs.writeOwner(key), func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := filer_pb.LookupEntry(fs.peerContext(ctx), client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name, SkipRemoteFetch: true})
+		if err == nil {
+			inode = filer.FromPbEntry(dir, resp.Entry).ShownInode()
+		}
 		return err
 	})
 	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 		glog.WarningfCtx(ctx, "look up bucket %s on its owner: %v", bucketPath, err)
 	}
-	return !errors.Is(err, filer_pb.ErrNotFound)
+	return inode, err
 }
 
 // checkMutationCondition evaluates a mutation's optional precondition under the

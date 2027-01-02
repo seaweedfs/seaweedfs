@@ -27,6 +27,46 @@ func (f *Filer) IsBucket(entry *Entry) bool {
 
 }
 
+// claimNewBucket claims the name of the bucket that storing entry makes: entry
+// itself, or the missing bucket directory above it. An entry is stored before its
+// parents, so without the name it would be left there without a directory.
+func (f *Filer) claimNewBucket(ctx context.Context, entry *Entry) error {
+	bucket := f.DetectBucket(entry.FullPath)
+	if f.ClaimBucketName == nil || bucket == "" || strings.HasPrefix(bucket, ".") {
+		return nil
+	}
+	if !f.IsBucket(entry) {
+		if _, known := f.knownBuckets.Load(bucket); known {
+			return nil
+		}
+		dir := util.FullPath(f.DirBucketsPath).Child(bucket)
+		if dir == entry.FullPath {
+			return nil // a file
+		}
+		dirEntry, err := f.FindEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), dir)
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			return err
+		}
+		// a file there becomes a bucket with the first entry below it
+		if err == nil && dirEntry.IsDirectory() {
+			f.knownBuckets.Store(bucket, true)
+			return nil
+		}
+	}
+	if err := f.ClaimBucketName(ctx, bucket); err != nil {
+		return fmt.Errorf("make bucket %s: %w", bucket, err)
+	}
+	return nil
+}
+
+func (f *Filer) holdBucketName(ctx context.Context, bucket string) (release func(context.Context)) {
+	f.knownBuckets.Delete(bucket)
+	if f.HoldBucketName == nil {
+		return func(context.Context) {}
+	}
+	return f.HoldBucketName(ctx, bucket)
+}
+
 // bucketAbove returns the path of the bucket that p is in, empty when p is in
 // none, is a bucket itself or is below a directory such as .system.
 func (f *Filer) bucketAbove(p util.FullPath) util.FullPath {
@@ -54,33 +94,67 @@ func (f *Filer) CheckBucketStillThere(ctx context.Context, p util.FullPath) erro
 
 type existingBucketKey struct{}
 
-// WithExistingBucket has the creates under ctx fail with ErrBucketDeleted when
-// their bucket is missing, where others make it like any missing parent.
-// elsewhere tells whether another filer has a bucket that this store lacks.
-func WithExistingBucket(ctx context.Context, elsewhere func(bucketPath util.FullPath) bool) context.Context {
-	return context.WithValue(ctx, existingBucketKey{}, elsewhere)
+type existingBucket struct {
+	inode     uint64
+	elsewhere func(bucketPath util.FullPath) (inode uint64, err error)
 }
 
-// checkExistingBucket looks the bucket up beside what the caller does until it
+// WithExistingBucket has the creates under ctx fail with ErrBucketDeleted when
+// their bucket is missing, where others make it like any missing parent, or, if
+// inode is not 0, when the bucket has another one (ShownInode). elsewhere looks up
+// the bucket on another filer that may have one that this store lacks.
+func WithExistingBucket(ctx context.Context, inode uint64, elsewhere func(bucketPath util.FullPath) (inode uint64, err error)) context.Context {
+	return context.WithValue(ctx, existingBucketKey{}, existingBucket{inode, elsewhere})
+}
+
+// CheckExistingBucket is for the create of an entry at p, which is there already
+// if overwrite is set.
+func (f *Filer) CheckExistingBucket(ctx context.Context, p util.FullPath, overwrite bool) error {
+	if wanted, _ := ctx.Value(existingBucketKey{}).(existingBucket); overwrite && wanted.inode == 0 {
+		return nil
+	}
+	return f.lookUpExistingBucket(ctx, p)(overwrite)
+}
+
+// lookUpExistingBucket looks the bucket up beside what the caller does until it
 // asks for the answer. In a store transaction, which has one connection, it
 // does so when asked.
-func (f *Filer) checkExistingBucket(ctx context.Context, p util.FullPath) (check func() error) {
-	elsewhere, required := ctx.Value(existingBucketKey{}).(func(util.FullPath) bool)
-	if !required || f.bucketAbove(p) == "" {
-		return func() error { return nil }
+func (f *Filer) lookUpExistingBucket(ctx context.Context, p util.FullPath) (check func(overwrite bool) error) {
+	wanted, required := ctx.Value(existingBucketKey{}).(existingBucket)
+	bucketPath := f.bucketAbove(p)
+	if !required || bucketPath == "" {
+		return func(bool) error { return nil }
 	}
-	find := func() error { return f.CheckBucketStillThere(ctx, p) }
-	if ctx.Value(storeTransactionKey{}) == nil {
-		answer := make(chan error, 1)
-		go func() { answer <- f.CheckBucketStillThere(ctx, p) }()
-		find = func() error { return <-answer }
-	}
-	return func() error {
-		err := find()
-		if errors.Is(err, filer_pb.ErrBucketDeleted) && elsewhere(f.bucketAbove(p)) {
-			return nil
+	find := func() error {
+		bucket, err := f.FindEntryWithoutRemoteFetch(ctx, bucketPath)
+		if err == nil && wanted.inode != 0 && bucket.ShownInode() != wanted.inode {
+			return filer_pb.ErrNotFound
 		}
 		return err
+	}
+	if ctx.Value(storeTransactionKey{}) == nil {
+		answer := make(chan error, 1)
+		look := find
+		go func() { answer <- look() }()
+		find = func() error { return <-answer }
+	}
+	return func(overwrite bool) error {
+		if overwrite && wanted.inode == 0 {
+			return nil
+		}
+		if err := find(); !errors.Is(err, filer_pb.ErrNotFound) {
+			return err
+		}
+		switch inode, err := wanted.elsewhere(bucketPath); {
+		case err != nil && !errors.Is(err, filer_pb.ErrNotFound):
+			if wanted.inode == 0 {
+				return nil
+			}
+			return fmt.Errorf("look up bucket %s: %w", bucketPath.Name(), err)
+		case err == nil && (wanted.inode == 0 || inode == wanted.inode):
+			return nil
+		}
+		return fmt.Errorf("%w: %s", filer_pb.ErrBucketDeleted, bucketPath.Name())
 	}
 }
 

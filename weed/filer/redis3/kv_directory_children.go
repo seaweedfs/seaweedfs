@@ -3,6 +3,7 @@ package redis3
 import (
 	"context"
 	"fmt"
+	"time"
 
 	redsync "github.com/go-redsync/redsync/v4"
 	"github.com/redis/go-redis/v9"
@@ -156,7 +157,14 @@ func removeChildren(ctx context.Context, redisStore *UniversalRedis3Store, key s
 	nameList := LoadItemList([]byte(data), key, client, store, maxNameBatchSizeLimit)
 
 	var deleteErr error
+	extendAt := time.Now().Add(time.Until(mutex.Until()) / 2)
 	if err = nameList.ListNames("", func(name string) bool {
+		if time.Now().After(extendAt) {
+			if deleteErr = extendLock(mutex, key); deleteErr != nil {
+				return false
+			}
+			extendAt = time.Now().Add(time.Until(mutex.Until()) / 2)
+		}
 		if deleteErr = onDeleteFn(name); deleteErr != nil {
 			glog.ErrorfCtx(ctx, "delete %s child %s: %v", key, name, deleteErr)
 			return false
@@ -169,12 +177,23 @@ func removeChildren(ctx context.Context, redisStore *UniversalRedis3Store, key s
 		return deleteErr
 	}
 
+	// a name added after the lock was lost would go with the list
+	if err = extendLock(mutex, key); err != nil {
+		return err
+	}
 	if err = nameList.RemoteAllListElement(); err != nil {
 		return err
 	}
 
-	return nil
+	// before the lock is released: the list may get a new name right after
+	return client.Del(ctx, key).Err()
+}
 
+func extendLock(mutex *redsync.Mutex, key string) error {
+	if held, err := mutex.Extend(); err != nil || !held {
+		return fmt.Errorf("lost the lock of %s: %v", key, err)
+	}
+	return nil
 }
 
 func hasChild(ctx context.Context, redisStore *UniversalRedis3Store, key string, name string) (bool, error) {

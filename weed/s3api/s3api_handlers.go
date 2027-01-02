@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -67,8 +68,22 @@ func (c bucketRequiredConn) Invoke(ctx context.Context, method string, args, rep
 	switch method {
 	case filer_pb.SeaweedFiler_CreateEntry_FullMethodName, filer_pb.SeaweedFiler_ObjectTransaction_FullMethodName:
 		ctx = filer_pb.WithBucketRequired(ctx)
+	case filer_pb.SeaweedFiler_AtomicRenameEntry_FullMethodName:
+	default:
+		return c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
 	}
-	return c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
+	bucket := requestBucketOf(ctx)
+	if bucket != nil {
+		ctx = filer_pb.WithBucketInode(ctx, bucket.inode)
+	}
+	err := c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
+	answer, ok := reply.(interface{ GetErrorCode() filer_pb.FilerError })
+	refused := err == nil && ok && answer.GetErrorCode() == filer_pb.FilerError_BUCKET_DELETED ||
+		err != nil && strings.Contains(err.Error(), filer_pb.ErrBucketDeleted.Error()) // of a rename
+	if bucket != nil && refused {
+		bucket.s3a.rereadBucket(bucket.name, 0)
+	}
+	return err
 }
 
 // withFilerClientFailover runs fn against preferred (if set) first, then the

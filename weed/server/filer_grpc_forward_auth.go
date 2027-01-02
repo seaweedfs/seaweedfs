@@ -10,13 +10,16 @@ import (
 )
 
 // withCallerAuthContext carries the caller's bearer to the next filer hop.
-// It deliberately copies only authorization, and RequireBucketKey, which can
-// only refuse a write; filer-owned calls use
+// It deliberately copies only authorization, and RequireBucketKey and
+// BucketInodeKey, which can only refuse a write; filer-owned calls use
 // peerContext instead and therefore never inherit a caller's authority.
 // The next filer gets the bearer signed anew for it, and can not use it elsewhere.
 func (fs *FilerServer) withCallerAuthContext(ctx context.Context) context.Context {
 	if filer_pb.BucketRequired(ctx) {
 		ctx = filer_pb.WithBucketRequired(ctx)
+	}
+	if inode := filer_pb.BucketInode(ctx); inode != 0 {
+		ctx = filer_pb.WithBucketInode(ctx, inode)
 	}
 	if fs.grpcScope != nil {
 		if raw, err := bearerFromMetadata(ctx); err == nil {

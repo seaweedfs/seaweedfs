@@ -167,6 +167,7 @@ type AdminServer struct {
 	plugin             *adminplugin.Plugin
 	pluginLock         *AdminLockManager
 	adminPresenceLock  *adminPresenceLock
+	schedulerElection  *schedulerElection
 	expireJobHandler   func(jobID string, reason string) (*adminplugin.TrackedJob, bool, error)
 
 	// Topic retention purger
@@ -226,6 +227,7 @@ func NewAdminServer(masters string, filerGroup string, templateFS http.FileSyste
 	if presenceLock != nil {
 		presenceLock.Start()
 	}
+	schedulerElection := newSchedulerElection(masterClient, filerGroup)
 
 	server := &AdminServer{
 		masterClient:                  masterClient,
@@ -245,6 +247,7 @@ func NewAdminServer(masters string, filerGroup string, templateFS http.FileSyste
 		uploadMaxSize:                 DefaultUploadMaxSizeMB << 20,
 		pluginLock:                    lockManager,
 		adminPresenceLock:             presenceLock,
+		schedulerElection:             schedulerElection,
 		bgCancel:                      bgCancel,
 	}
 
@@ -302,6 +305,7 @@ func NewAdminServer(masters string, filerGroup string, templateFS http.FileSyste
 		},
 		LockManager:            lockManager,
 		ConfigDefaultsProvider: server.enrichConfigDefaults,
+		Scheduling:             schedulerElection.Status,
 	}
 	plugin, err := adminplugin.New(pluginOpts)
 	if err != nil && dataDir != "" {
@@ -315,6 +319,7 @@ func NewAdminServer(masters string, filerGroup string, templateFS http.FileSyste
 		server.plugin = plugin
 		glog.V(0).Infof("Plugin enabled")
 		go server.monitorVacuumWorker(bgCtx)
+		go schedulerElection.Run(bgCtx, plugin.DisconnectWorkers)
 	}
 
 	go server.publishMaintenanceMetrics(bgCtx)
@@ -405,11 +410,12 @@ func (m *masterVacuumToggler) enableVacuum() error {
 	})
 }
 
-// syncVacuumState tells the master to disable its automatic vacuum while a
-// vacuum-capable worker is present and to re-enable it otherwise. It re-sends
-// on every tick because the master keeps the flag in memory only, so a leader
-// change or master restart drops it. Only transitions are logged. Returns the
-// state the master was last set to and whether this call failed.
+// syncVacuumState tells the master to leave vacuum to the workers while a
+// vacuum-capable worker is present. It re-sends that on every tick, as the
+// master forgets it after a while and on a leader change. It tells the master to
+// vacuum again only when the last such worker of this admin leaves: another
+// admin may have one. Only transitions are logged. Returns the state the master
+// was last set to and whether this call failed.
 func syncVacuumState(hasWorker bool, previouslyActive bool, toggler vacuumToggler, retrying bool) (active bool, failed bool) {
 	changed := hasWorker != previouslyActive
 	if hasWorker {
@@ -422,7 +428,10 @@ func syncVacuumState(hasWorker bool, previouslyActive bool, toggler vacuumToggle
 		}
 		return true, false
 	}
-	if changed && !retrying {
+	if !changed {
+		return false, false
+	}
+	if !retrying {
 		glog.V(0).Infof("Vacuum plugin worker disconnected, re-enabling master automatic vacuum")
 	}
 	if err := toggler.enableVacuum(); err != nil {
@@ -449,6 +458,10 @@ func (s *AdminServer) monitorVacuumWorker(ctx context.Context) {
 			return
 		case <-ticker.C:
 			if s.plugin == nil {
+				continue
+			}
+			if active, other := s.plugin.Scheduling(); !active && other != "" {
+				vacuumWorkerActive, retrying = false, false // the workers went to the other admin server
 				continue
 			}
 			hasWorker := s.plugin.HasCapableWorker("vacuum")
@@ -2155,6 +2168,7 @@ func (s *AdminServer) Shutdown() {
 	if s.plugin != nil {
 		s.plugin.Shutdown()
 	}
+	s.schedulerElection.Stop() // after the jobs, so that no other admin starts them again
 
 	// Stop worker gRPC server
 	if err := s.StopWorkerGrpcServer(); err != nil {

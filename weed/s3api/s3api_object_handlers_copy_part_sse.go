@@ -542,7 +542,7 @@ func (s3a *S3ApiServer) copyObjectPartViaReencryption(
 ) (etag string, sseMetadata SSEResponseMetadata, errCode s3err.ErrorCode) {
 	// An encrypted upload stores an IV with an empty part too.
 	if endOffset < startOffset && !uploadEntryHasChecksum(uploadEntry) && !uploadEntryHasSSE(uploadEntry) {
-		tag, code := s3a.writeEmptyCopyPart(dstBucket, dstObject, uploadID, partID)
+		tag, code := s3a.writeEmptyCopyPart(context.WithoutCancel(r.Context()), dstBucket, dstObject, uploadID, partID)
 		return tag, SSEResponseMetadata{}, code
 	}
 	sliceLen := int64(0)
@@ -595,12 +595,12 @@ func (s3a *S3ApiServer) copyObjectPartViaReencryption(
 
 // writeEmptyCopyPart writes a 0-byte part entry for an empty UploadPartCopy
 // range, mirroring the legacy fast path's handling of endOffset < startOffset.
-func (s3a *S3ApiServer) writeEmptyCopyPart(dstBucket, dstObject, uploadID string, partID int) (string, s3err.ErrorCode) {
+func (s3a *S3ApiServer) writeEmptyCopyPart(ctx context.Context, dstBucket, dstObject, uploadID string, partID int) (string, s3err.ErrorCode) {
 	uploadDir, partName := s3a.copyPartLocation(dstBucket, uploadID, partID)
 	upload := s3a.uploadFiler(dstBucket, dstObject)
 	emptyMd5 := util.Md5(nil)
 	emptyETag := fmt.Sprintf("%x", emptyMd5)
-	if err := upload.mkFile(uploadDir, partName, nil, func(e *filer_pb.Entry) {
+	if err := upload.mkFile(ctx, uploadDir, partName, nil, func(e *filer_pb.Entry) {
 		if e.Attributes == nil {
 			e.Attributes = &filer_pb.FuseAttributes{}
 		}
@@ -610,7 +610,9 @@ func (s3a *S3ApiServer) writeEmptyCopyPart(dstBucket, dstObject, uploadID string
 			e.Extended = map[string][]byte{}
 		}
 		e.Extended[s3_constants.ExtETagKey] = []byte(emptyETag)
-	}); err != nil {
+	}); errors.Is(err, filer_pb.ErrBucketDeleted) {
+		return "", s3err.ErrNoSuchBucket
+	} else if err != nil {
 		return "", s3err.ErrInternalError
 	}
 	return emptyETag, s3err.ErrNone
