@@ -907,6 +907,7 @@ message PingResponse {
 }
 
 message GetFilerConfigurationRequest {
+    bytes challenge = 1; // random, for the filer to prove with that it has the signing key
 }
 message GetFilerConfigurationResponse {
     repeated string masters = 1;
@@ -926,6 +927,7 @@ message GetFilerConfigurationResponse {
     string digest = 16; // "md5" or "sha256": the hash behind ETags and chunk digests
     repeated string capabilities = 17; // guarantees a caller may require of the filer, such as "lock-required-mark"
     string meta_log_collection = 18; // where this filer keeps its metadata logs
+    repeated bytes proofs = 19; // one per signing key, over the challenge and the gRPC address that this filer registers
 }
 
 message SubscribeMetadataRequest {

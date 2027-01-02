@@ -5262,6 +5262,7 @@ func (x *PingResponse) GetLogTsNs() int64 {
 
 type GetFilerConfigurationRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	Challenge     []byte                 `protobuf:"bytes,1,opt,name=challenge,proto3" json:"challenge,omitempty"` // random, for the filer to prove with that it has the signing key
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5296,6 +5297,13 @@ func (*GetFilerConfigurationRequest) Descriptor() ([]byte, []int) {
 	return file_filer_proto_rawDescGZIP(), []int{60}
 }
 
+func (x *GetFilerConfigurationRequest) GetChallenge() []byte {
+	if x != nil {
+		return x.Challenge
+	}
+	return nil
+}
+
 type GetFilerConfigurationResponse struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	Masters            []string               `protobuf:"bytes,1,rep,name=masters,proto3" json:"masters,omitempty"`
@@ -5315,6 +5323,7 @@ type GetFilerConfigurationResponse struct {
 	Digest             string                 `protobuf:"bytes,16,opt,name=digest,proto3" json:"digest,omitempty"`                                                  // "md5" or "sha256": the hash behind ETags and chunk digests
 	Capabilities       []string               `protobuf:"bytes,17,rep,name=capabilities,proto3" json:"capabilities,omitempty"`                                      // guarantees a caller may require of the filer, such as "lock-required-mark"
 	MetaLogCollection  string                 `protobuf:"bytes,18,opt,name=meta_log_collection,json=metaLogCollection,proto3" json:"meta_log_collection,omitempty"` // where this filer keeps its metadata logs
+	Proofs             [][]byte               `protobuf:"bytes,19,rep,name=proofs,proto3" json:"proofs,omitempty"`                                                  // one per signing key, over the challenge and the gRPC address that this filer registers
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -5466,6 +5475,13 @@ func (x *GetFilerConfigurationResponse) GetMetaLogCollection() string {
 		return x.MetaLogCollection
 	}
 	return ""
+}
+
+func (x *GetFilerConfigurationResponse) GetProofs() [][]byte {
+	if x != nil {
+		return x.Proofs
+	}
+	return nil
 }
 
 type SubscribeMetadataRequest struct {
@@ -9558,8 +9574,9 @@ const file_filer_proto_rawDesc = "" +
 	"\x0eremote_time_ns\x18\x02 \x01(\x03R\fremoteTimeNs\x12 \n" +
 	"\fstop_time_ns\x18\x03 \x01(\x03R\n" +
 	"stopTimeNs\x12\x1a\n" +
-	"\tlog_ts_ns\x18\x04 \x01(\x03R\alogTsNs\"\x1e\n" +
-	"\x1cGetFilerConfigurationRequest\"\xd4\x04\n" +
+	"\tlog_ts_ns\x18\x04 \x01(\x03R\alogTsNs\"<\n" +
+	"\x1cGetFilerConfigurationRequest\x12\x1c\n" +
+	"\tchallenge\x18\x01 \x01(\fR\tchallenge\"\xec\x04\n" +
 	"\x1dGetFilerConfigurationResponse\x12\x18\n" +
 	"\amasters\x18\x01 \x03(\tR\amasters\x12 \n" +
 	"\vreplication\x18\x02 \x01(\tR\vreplication\x12\x1e\n" +
@@ -9583,7 +9600,8 @@ const file_filer_proto_rawDesc = "" +
 	"\rminor_version\x18\x0f \x01(\x05R\fminorVersion\x12\x16\n" +
 	"\x06digest\x18\x10 \x01(\tR\x06digest\x12\"\n" +
 	"\fcapabilities\x18\x11 \x03(\tR\fcapabilities\x12.\n" +
-	"\x13meta_log_collection\x18\x12 \x01(\tR\x11metaLogCollection\"\xfd\x03\n" +
+	"\x13meta_log_collection\x18\x12 \x01(\tR\x11metaLogCollection\x12\x16\n" +
+	"\x06proofs\x18\x13 \x03(\fR\x06proofs\"\xfd\x03\n" +
 	"\x18SubscribeMetadataRequest\x12\x1f\n" +
 	"\vclient_name\x18\x01 \x01(\tR\n" +
 	"clientName\x12\x1f\n" +
