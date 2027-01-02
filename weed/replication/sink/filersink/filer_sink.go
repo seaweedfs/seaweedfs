@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"os"
 	"sort"
 	"strconv"
 	"sync"
@@ -1293,7 +1294,8 @@ func (fs *FilerSink) oldNameReused(key string, existing, moved *filer_pb.Entry) 
 	}
 	// The target keeps the creation time of a file that is written over, so the
 	// moved file can have another one there.
-	if !existing.IsDirectory && existing.GetAttributes().GetCrtime() != moved.GetAttributes().GetCrtime() && !destinationMatchesReference(existing, moved) {
+	if attr, movedAttr := existing.GetAttributes(), moved.GetAttributes(); !existing.IsDirectory && attr.GetCrtime() != movedAttr.GetCrtime() &&
+		(!destinationMatchesReference(existing, moved) || attr.GetSymlinkTarget() != movedAttr.GetSymlinkTarget() || (attr.GetFileMode()^movedAttr.GetFileMode())&uint32(os.ModeType) != 0) {
 		return true, nil
 	}
 	live, err := fs.sourceEntry(sourcePath)

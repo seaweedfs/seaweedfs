@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -768,6 +769,17 @@ func TestRotatedFileKeepsItsContent(t *testing.T) {
 		require.NoError(t, fs.MoveEntry("/dst/log", "/dst/old", numbered(sourceFile("log", 50, 50, "ab"), 5), dated, nil))
 		require.Nil(t, target.at("/dst/log"), "the old name stayed")
 		require.NotNil(t, target.at("/dst/old"))
+	})
+	t.Run("a symlink has the name of an empty file now", func(t *testing.T) {
+		empty := numbered(sourceFile("old", 50, 50, ""), 5)
+		target, fs := newMoveCluster(t, liveAt(empty))
+		link := numbered(sourceFile("log", 100, 100, ""), 6)
+		link.Attributes.FileMode, link.Attributes.SymlinkTarget = uint32(os.ModeSymlink|0o777), "x"
+		target.put("/dst", link)
+		target.put("/dst", empty)
+		require.NoError(t, fs.MoveEntry("/dst/log", "/dst/old", numbered(sourceFile("log", 50, 50, ""), 5), empty, nil))
+		require.NotNil(t, target.at("/dst/log"), "the symlink was moved")
+		require.Empty(t, target.at("/dst/old").Attributes.SymlinkTarget)
 	})
 	t.Run("folder", func(t *testing.T) {
 		target, fs := newMoveCluster(t, source)
