@@ -310,6 +310,16 @@ func (s *Store) AddVolume(volumeId needle.VolumeId, collection string, needleMap
 	return e
 }
 
+// DiscardVolume takes back an AddVolume that nobody waits for any more. Files
+// that were there before it stay, unmounted.
+func (s *Store) DiscardVolume(vid needle.VolumeId) error {
+	v := s.findVolume(vid)
+	if v != nil && !v.datCreated {
+		return s.UnmountVolume(vid, v)
+	}
+	return s.DeleteVolume(vid, true, false, true)
+}
+
 func (s *Store) DeleteCollection(collection string) (e error) {
 	var errs []error
 	for _, location := range s.Locations {
