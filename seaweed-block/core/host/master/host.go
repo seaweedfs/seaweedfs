@@ -175,6 +175,7 @@ type Host struct {
 	statusHTTP          *http.Server
 	journal             *journalIsolation
 	reads               *readsLevels         // each server's reported format read level (format_gate.go)
+	served              servedSets           // the volumes of each server (format_gate.go servedBy)
 	grantWaitMu         sync.Mutex           // one status snapshot reads and reconciles the grant waits at a time
 	grantWait           map[string]time.Time // "server\x00volume" -> first seen waiting for its grant without its process's report (format_gate.go grantWaits)
 	format              formatLevelState     // the cluster's format level (format_gate.go)

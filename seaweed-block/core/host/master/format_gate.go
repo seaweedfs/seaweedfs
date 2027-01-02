@@ -211,13 +211,48 @@ func (r *readsLevels) noteHeartbeat(server string, slots []*control.HeartbeatSlo
 	}
 }
 
-// servedBy is the set of volumes server holds work for (volumesServedBy).
+// servedSets keeps the sets servedBy made while the facts they are made from
+// stand.
+type servedSets struct {
+	mu       sync.Mutex
+	facts    servedFacts
+	byServer map[string]map[string]bool
+}
+
+// servedFacts counts the changes of what volumesServedBy reads (the static
+// topology has none): the same counts mean the same volumes.
+type servedFacts struct{ volumes, placements, lines, noWork uint64 }
+
+// servedBy is the set of volumes server holds work for (volumesServedBy). To
+// make one reads every placement and every line, and the promotion gate asks
+// several times a tick for each volume: a set is made once, and again after a
+// change. It is shared: nobody writes to it.
 func (h *Host) servedBy(server string) map[string]bool {
-	out := map[string]bool{}
-	for _, v := range h.volumesServedBy(server) {
-		out[v] = true
+	// Counted before the facts are read. A change in between makes the set
+	// newer than its counts, never older, and the next call makes it again.
+	facts := servedFacts{lines: h.Publisher().StateRevision(), noWork: h.noWorkChanges.Load()}
+	if h.lifecycle != nil {
+		facts.volumes, facts.placements = h.lifecycle.Volumes.Revision(), h.lifecycle.Placements.Revision()
 	}
-	return out
+	s := &h.served
+	s.mu.Lock()
+	set, made := s.byServer[server]
+	made = made && s.facts == facts
+	s.mu.Unlock()
+	if made {
+		return set
+	}
+	set = map[string]bool{}
+	for _, v := range h.volumesServedBy(server) {
+		set[v] = true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.byServer == nil || s.facts != facts {
+		s.facts, s.byServer = facts, map[string]map[string]bool{}
+	}
+	s.byServer[server] = set
+	return set
 }
 
 // formatLevelState is the cluster's format level in memory: 0 until the
