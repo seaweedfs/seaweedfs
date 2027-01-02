@@ -261,15 +261,29 @@ func TestCacheRemoteObjectChunkSizeLimit(t *testing.T) {
 // The rule of a bucket, "/buckets/b/", places the objects directly in it too, and
 // they can still be read through clients that need the copy when it is read-only.
 func TestCacheRemoteObjectFollowsTheRuleOfItsPath(t *testing.T) {
-	for _, readOnly := range []bool{false, true} {
-		t.Run(fmt.Sprintf("readOnly=%v", readOnly), func(t *testing.T) {
+	for _, tc := range []struct {
+		name, readOnlyAt string
+		refused          bool
+	}{
+		{name: "writable"},
+		{name: "objects of the folder", readOnlyAt: "/buckets/b/"},
+		{name: "objects of a name", readOnlyAt: "/buckets/b/obj"},
+		{name: "the folder", readOnlyAt: "/buckets/b", refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			fs, store, _ := newRemoteMountTestServer(t)
 			fs.option.DiskType = "ssd"
 			require.NoError(t, fs.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{
 				LocationPrefix: "/buckets/b/",
 				DiskType:       "hdd",
-				ReadOnly:       readOnly,
 			}))
+			if tc.readOnlyAt != "" {
+				conf := &filer_pb.FilerConf_PathConf{LocationPrefix: tc.readOnlyAt, ReadOnly: true}
+				if tc.readOnlyAt == "/buckets/b/" {
+					conf.DiskType = "hdd"
+				}
+				require.NoError(t, fs.filer.FilerConf.AddLocationConf(conf))
+			}
 			master := startRemoteCacheCluster(t, fs, remoteCacheVolume{})
 
 			obj := remoteOnlyFileEntry("/buckets/b/obj.bin")
@@ -278,6 +292,10 @@ func TestCacheRemoteObjectFollowsTheRuleOfItsPath(t *testing.T) {
 			_, err := fs.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
 				Directory: "/buckets/b", Name: "obj.bin",
 			})
+			if tc.refused {
+				require.ErrorContains(t, err, filer_pb.ErrReadOnly.Error())
+				return
+			}
 			require.NoError(t, err)
 			require.Equal(t, "hdd", master.diskType.Load(), "disk type the chunks were assigned on")
 		})

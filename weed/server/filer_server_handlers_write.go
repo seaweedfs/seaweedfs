@@ -345,7 +345,7 @@ func (fs *FilerServer) detectStorageOption(ctx context.Context, requestURI, qCol
 	rule := rules.MatchStorageRule(requestURI)
 
 	quotaRule, _ := ctx.Value(pastQuotaKey{}).(string)
-	if rule.ReadOnly && (quotaRule == "" || !rules.ReadOnlyOnlyAt(requestURI, quotaRule)) {
+	if rule.ReadOnly && ctx.Value(pastReadOnlyKey{}) == nil && (quotaRule == "" || !rules.ReadOnlyOnlyAt(requestURI, quotaRule)) {
 		// Name the read-only prefix so the caller knows which path is locked and why.
 		// MatchStorageRule leaves LocationPrefix empty when several rules merge; fall back to the request path.
 		prefix := rule.LocationPrefix

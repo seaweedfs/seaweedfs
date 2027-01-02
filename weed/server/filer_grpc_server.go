@@ -1642,10 +1642,12 @@ func (fs *FilerServer) applyStorageDefaultsToEntry(ctx context.Context, entry *f
 	return so, nil
 }
 
-// pastQuotaKey carries the rule, of a bucket over quota or of the folder of a
-// remote object to cache, which the write may pass where no other rule makes its
-// path read-only.
+// pastQuotaKey carries the rule quota enforcement set, which the write may pass
+// where no other rule makes its path read-only.
 type pastQuotaKey struct{}
+
+// pastReadOnlyKey marks a write that no read-only rule stops.
+type pastReadOnlyKey struct{}
 
 // isDeleteRecord reports whether entry is what a delete in a versioned bucket
 // stores: the delete marker in a .versions folder, or that folder, which names
