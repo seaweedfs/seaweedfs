@@ -252,6 +252,10 @@ func (f *mountFiler) Ping(context.Context, *filer_pb.PingRequest) (*filer_pb.Pin
 	return &filer_pb.PingResponse{StartTimeNs: time.Now().UnixNano()}, nil
 }
 
+func (f *mountFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets"}, nil
+}
+
 // write puts the entry at path, or nothing if it is nil.
 func (f *mountFiler) write(path string, entry *filer_pb.Entry) {
 	f.mu.Lock()
