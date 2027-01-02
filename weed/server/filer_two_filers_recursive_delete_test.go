@@ -233,12 +233,15 @@ func TestFolderMadeWhereAnotherFilerDeletesAllFolders(t *testing.T) {
 	}
 }
 
-// actingQueue acts before the nth create event of path is sent.
+// actingQueue acts before the nth create event of path is sent, and before the second
+// one that says it is deleted.
 type actingQueue struct {
 	captureQueue
-	path string
-	nth  int
-	act  func()
+	path     string
+	nth      int
+	act      func()
+	deletes  int
+	onDelete func()
 }
 
 func (q *actingQueue) SendMessage(key string, message proto.Message) error {
@@ -246,17 +249,22 @@ func (q *actingQueue) SendMessage(key string, message proto.Message) error {
 		if q.nth--; q.nth == 0 {
 			q.act()
 		}
+	} else if ok && key == q.path {
+		if q.deletes++; q.deletes == 2 && q.onDelete != nil {
+			q.onDelete()
+		}
 	}
 	return q.captureQueue.SendMessage(key, message)
 }
 
-// The file is deleted or written again just before its event is sent once more. Whoever
-// follows the events has what is stored.
+// The file is deleted or written again just before its event is sent once more, or deleted
+// then and written again before the event of that is sent. Whoever follows the events has
+// what is stored.
 func TestFileChangedWhileItsEventIsSentAgain(t *testing.T) {
 	ctx := context.Background()
 	const late = "/ckpt/run/late"
-	for _, deleted := range []bool{true, false} {
-		t.Run(fmt.Sprintf("deleted %v", deleted), func(t *testing.T) {
+	for _, tc := range []struct{ deleted, again bool }{{true, false}, {false, true}, {true, true}} {
+		t.Run(fmt.Sprintf("deleted %v, written again %v", tc.deleted, tc.again), func(t *testing.T) {
 			queue := &actingQueue{path: late, nth: 2}
 			swapNotificationQueue(t, queue)
 			shared := newRenameTestStore()
@@ -270,11 +278,14 @@ func TestFileChangedWhileItsEventIsSentAgain(t *testing.T) {
 				}
 			}
 			queue.act = func() {
-				if !deleted {
+				if !tc.deleted {
 					write(1700000200)
 				} else if resp, err := h.b.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: "/ckpt/run", Name: "late"}); err != nil || resp.Error != "" {
 					t.Errorf("delete: %v %v", err, resp)
 				}
+			}
+			if tc.deleted && tc.again {
+				queue.onDelete = func() { write(1700000200) }
 			}
 			for i, p := range []string{"/ckpt", "/ckpt/run"} {
 				shared.entries[p] = newDirectoryEntry(p, uint64(100+i))
@@ -289,12 +300,12 @@ func TestFileChangedWhileItsEventIsSentAgain(t *testing.T) {
 				t.Fatal("the event was not sent again")
 			}
 			events := queue.snapshot()
-			if has := followed(events)[late]; has == deleted {
-				t.Errorf("who follows the events has the file: %v, want %v", has, !deleted)
+			if has := followed(events)[late]; has != tc.again || has != (shared.entries[late] != nil) {
+				t.Errorf("who follows the events has the file: %v, want %v", has, tc.again)
 			}
 			for _, event := range slices.Backward(events) {
 				if event.key == late && event.notification.NewEntry != nil {
-					if got := event.notification.NewEntry.Attributes.Mtime; !deleted && got != 1700000200 {
+					if got := event.notification.NewEntry.Attributes.Mtime; tc.again && got != 1700000200 {
 						t.Errorf("the last event has mtime %d, want that of the last write", got)
 					}
 					break

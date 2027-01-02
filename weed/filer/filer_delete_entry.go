@@ -874,15 +874,18 @@ func (f *Filer) announceStored(ctx context.Context, entry *Entry, deletedTsNs in
 		tsNs := max(entry.CommitTsNs, deletedTsNs)
 		f.NotifyUpdateEvent(withMutationTsNs(ctx, tsNs), nil, entry, false, false, nil)
 		stored, err := f.Store.FindEntry(ctx, entry.FullPath)
-		if errors.Is(err, filer_pb.ErrNotFound) {
+		gone := errors.Is(err, filer_pb.ErrNotFound)
+		if gone {
 			f.NotifyUpdateEvent(withMutationTsNs(ctx, tsNs+1), entry, nil, false, false, nil)
-			return
+			if stored, err = f.Store.FindEntry(ctx, entry.FullPath); errors.Is(err, filer_pb.ErrNotFound) {
+				return
+			}
 		}
 		if err != nil {
 			glog.WarningfCtx(ctx, "read %s again after its event: %v", entry.FullPath, err)
 			return
 		}
-		if stored.CommitTsNs == entry.CommitTsNs {
+		if !gone && stored.CommitTsNs == entry.CommitTsNs {
 			return
 		}
 		entry = stored
