@@ -68,6 +68,8 @@ func startShellAuthFiler(t *testing.T, key security.SigningKey, require bool) (*
 	if err != nil {
 		t.Fatal("listen")
 	}
+	// An earlier test can have left a failed connection to this port in the cache.
+	pb.InvalidateGrpcConnection(listener.Addr().String())
 	filerServer := &shellAuthFiler{}
 	server := grpc.NewServer(
 		grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {

@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 )
@@ -346,6 +347,7 @@ func TestClusterStatusFilesOfEcVolume(t *testing.T) {
 	volume_server_pb.RegisterVolumeServerServer(srv, ecShardsInfoServer{})
 	go srv.Serve(lis)
 	defer srv.Stop()
+	pb.InvalidateGrpcConnection(lis.Addr().String())
 
 	for _, tc := range []struct {
 		name      string

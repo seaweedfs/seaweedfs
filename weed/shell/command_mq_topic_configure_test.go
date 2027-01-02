@@ -7,6 +7,7 @@ import (
 	"net"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
@@ -74,6 +75,7 @@ func TestMqTopicConfigureKeepsWhatIsNotGiven(t *testing.T) {
 			mq_pb.RegisterSeaweedMessagingServer(server, broker)
 			go server.Serve(listener)
 			t.Cleanup(server.Stop)
+			pb.InvalidateGrpcConnection(listener.Addr().String())
 			env := newFsDuTestCommandEnv(t, &topicConfigureTestFiler{balancer: listener.Addr().String()})
 
 			err = (&commandMqTopicConfigure{}).Do(append([]string{"-namespace=ns", "-topic=t"}, tt.args...), env, io.Discard)
