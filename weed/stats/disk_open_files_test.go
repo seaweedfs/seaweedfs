@@ -16,7 +16,7 @@ import (
 func TestTooManyOpenFilesSayNothingAboutTheDisk(t *testing.T) {
 	config := DefaultDiskIOProbeConfig()
 	config.Enabled = true
-	config.Timeout, config.SlowLatency = time.Hour, time.Hour // a slow machine is not the matter here
+	config.Timeout, config.SlowLatency = time.Minute, time.Hour // a slow machine is not the matter here
 	for _, tc := range []struct {
 		name    string
 		failing bool // before the open files run out
@@ -42,6 +42,9 @@ func TestTooManyOpenFilesSayNothingAboutTheDisk(t *testing.T) {
 				}
 			}
 			probe("with open files left")
+			actual, _ := diskRegistry.Load(dir)
+			state := actual.(*diskState)
+			samples := len(state.samples)
 
 			var limit syscall.Rlimit
 			if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
@@ -56,6 +59,9 @@ func TestTooManyOpenFilesSayNothingAboutTheDisk(t *testing.T) {
 				t.Skip("the limit of open files does not hold here")
 			}
 			probe("with no open file left")
+			if got := len(state.samples); got != samples {
+				t.Errorf("with no open file left: %d samples, want the %d from before", got, samples)
+			}
 		})
 	}
 }
