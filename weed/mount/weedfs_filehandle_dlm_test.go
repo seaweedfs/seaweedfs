@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -455,5 +456,87 @@ func TestDlmReadAfterTheLockOfARenamedFile(t *testing.T) {
 				t.Error("a lock was not given back at the last close")
 			}
 		})
+	}
+}
+
+// A rename finds no lock to take along while a write open waits for another mount's.
+// The open locks the file where it is by then, not where it was.
+func TestDlmWriteOpenThatWaitsDuringARename(t *testing.T) {
+	for _, peer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("by another mount %v", peer), func(t *testing.T) {
+			wfs, filer := newWholeFileLocks(t, "file", "moved")
+			inode := wfs.inodeToPath.Lookup("/file", 1, false, false, 90, false)
+			filer.held["/file"] = "another mount"
+			opened := openToWrite(t, wfs, inode)
+			<-filer.refused
+			if peer {
+				wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/file", RenamedTo: "/moved", TsNs: 5, Inode: 90, Crtime: 1})
+			} else {
+				moveFileLocally(wfs, inode)
+			}
+			filer.mu.Lock()
+			delete(filer.held, "/file")
+			filer.mu.Unlock()
+			closeWithLockAtMoved(t, wfs, filer, mustOpen(t, opened))
+		})
+	}
+}
+
+// A rename that has moved the file, and comes to its lock only after the open was
+// given the one of the old path, takes that along or finds none. The handle has the
+// lock of the new path either way.
+func TestDlmWriteOpenAndRenameMeetAtTheLock(t *testing.T) {
+	wfs, filer := newWholeFileLocks(t, "file", "moved")
+	inode := wfs.inodeToPath.Lookup("/file", 1, false, false, 90, false)
+	fh, readFh, code := wfs.AcquireHandle(context.Background(), inode, syscall.O_RDONLY, 0, 0)
+	if code != fuse.OK {
+		t.Fatalf("open to read: %v", code)
+	}
+	defer wfs.ReleaseHandle(readFh)
+	moved := make(chan struct{})
+	var reading *util.ActiveLock
+	filer.granting = func(name string) {
+		if name != "/file" {
+			return
+		}
+		reading = wfs.fhLockTable.AcquireLock("read", fh.fh, util.SharedLock)
+		go func() {
+			defer close(moved)
+			moveFileLocally(wfs, inode)
+		}()
+		for fh.FullPath() != "/moved" {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	opened := openToWrite(t, wfs, inode)
+	for fh.dlmLock.Load() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	wfs.fhLockTable.ReleaseLock(fh.fh, reading)
+	openFh := mustOpen(t, opened)
+	select {
+	case <-moved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the rename waits for a lock that the file handle holds")
+	}
+	if key := fh.dlmLock.Load().Key(); key != "/moved" || filer.holds("/file") || !filer.holds("/moved") {
+		t.Errorf("the handle has the lock of %s, want /moved", key)
+	}
+	wfs.ReleaseHandle(openFh)
+}
+
+func moveFileLocally(wfs *WFS, inode uint64) {
+	wfs.moveRenamedLocally("/file", "/moved", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "moved",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, Inode: 90, Crtime: 1}}}, inode, "", nil, 0)
+}
+
+func closeWithLockAtMoved(t *testing.T, wfs *WFS, filer *wholeFileLocks, openFh FileHandleId) {
+	t.Helper()
+	if filer.holds("/file") || !filer.holds("/moved") {
+		t.Errorf("lock on /file %v, on /moved %v, want the one of the file's path", filer.holds("/file"), filer.holds("/moved"))
+	}
+	wfs.ReleaseHandle(openFh)
+	if filer.holds("/file") || filer.holds("/moved") {
+		t.Error("a lock was not given back at the last close")
 	}
 }
