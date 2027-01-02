@@ -333,12 +333,10 @@ func collectSnapshotFiles(
 			if err != nil {
 				return nil, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
 			}
-			entries, err := reader.ReadManifest(mf, manifestData, false, nil, nil)
-			if err != nil {
+			if err := reader.VisitFiles(mf, manifestData, func(file s3tables.ManifestFileInfo) {
+				files[file.Path] = struct{}{}
+			}); err != nil {
 				return nil, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
-			}
-			for _, entry := range entries {
-				files[entry.DataFile().FilePath()] = struct{}{}
 			}
 		}
 	}
