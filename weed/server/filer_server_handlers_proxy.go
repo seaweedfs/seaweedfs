@@ -196,6 +196,10 @@ func (fs *FilerServer) proxyToVolumeServerURL(w http.ResponseWriter, r *http.Req
 	for k, v := range response.Header {
 		w.Header()[k] = v
 	}
+	// A 304 names no type, and a browser adds its headers to the file it cached.
+	if fs.basicAuth.Load() != nil && response.StatusCode != http.StatusNotModified {
+		sandboxStoredFile(w.Header())
+	}
 	w.WriteHeader(response.StatusCode)
 
 	buf := mem.Allocate(128 * 1024)
