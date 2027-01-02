@@ -13,14 +13,20 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-func TraverseBfs(ctx context.Context, filerClient FilerClient, parentPath util.FullPath, fn func(parentPath util.FullPath, entry *Entry) error) (err error) {
-	K := 5
+// TraverseWorkers is the worker count of a walk whose fn does not copy the content of files.
+const TraverseWorkers = 16
 
+// TraverseBfs calls fn for each entry below parentPath. It lists workerCount directories at
+// the same time, so as many calls of fn run at once. A directory comes before the entries in it.
+func TraverseBfs(ctx context.Context, workerCount int, filerClient FilerClient, parentPath util.FullPath, fn func(parentPath util.FullPath, entry *Entry) error) (err error) {
 	// callers hand in user-typed paths, and every entry is reported relative
 	// to this one, so a trailing slash must not reach the callback
 	parentPath = util.NormalizePath(string(parentPath))
 	if parentPath == "" { // the workers take it for an empty queue and wait forever
 		return errors.New("the path is empty")
+	}
+	if workerCount < 1 { // nobody would empty the queue
+		return fmt.Errorf("%d workers can not walk %s", workerCount, parentPath)
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -56,7 +62,7 @@ func TraverseBfs(ctx context.Context, filerClient FilerClient, parentPath util.F
 
 	done := make(chan struct{})
 	var workers sync.WaitGroup
-	for i := 0; i < K; i++ {
+	for i := 0; i < workerCount; i++ {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()

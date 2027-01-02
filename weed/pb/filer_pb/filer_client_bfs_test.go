@@ -103,7 +103,7 @@ func TestTraverseBfsVisitsDuplicateDirectoryOnce(t *testing.T) {
 
 	var mu sync.Mutex
 	seen := make(map[string]int)
-	err := TraverseBfs(context.Background(), filerClient, "/", func(parentPath util.FullPath, entry *Entry) error {
+	err := TraverseBfs(context.Background(), TraverseWorkers, filerClient, "/", func(parentPath util.FullPath, entry *Entry) error {
 		mu.Lock()
 		seen[string(parentPath.Child(entry.Name))]++
 		mu.Unlock()
@@ -154,6 +154,53 @@ func TestReadDirAllEntriesStuckPagination(t *testing.T) {
 	}
 }
 
+// A directory costs a round trip, so the walk lists several at the same time.
+func TestTraverseBfsListsSeveralDirectoriesAtOnce(t *testing.T) {
+	visit := func(util.FullPath, *Entry) error { return nil }
+	for _, want := range []int{5, TraverseWorkers} {
+		var mu sync.Mutex
+		running, most := 0, 0
+		allRunning := make(chan struct{})
+		server := &stubFiler{listings: func(req *ListEntriesRequest, send func(*Entry) error) error {
+			if req.Directory == "/" {
+				for i := 0; i < 3*want; i++ {
+					if err := send(&Entry{Name: fmt.Sprintf("d%02d", i), IsDirectory: true}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			mu.Lock()
+			if running++; running > most {
+				if most = running; most == want {
+					close(allRunning)
+				}
+			}
+			mu.Unlock()
+			select {
+			case <-allRunning:
+				time.Sleep(10 * time.Millisecond) // for one too many
+			case <-time.After(10 * time.Second):
+			}
+			mu.Lock()
+			running--
+			mu.Unlock()
+			return nil
+		}}
+		if err := TraverseBfs(context.Background(), want, startStubFiler(t, server), "/", visit); err != nil {
+			t.Fatal(err)
+		}
+		if most != want {
+			t.Errorf("listed %d directories at the same time, want %d", most, want)
+		}
+		for i := 0; i < 3*want; i++ {
+			if dir := fmt.Sprintf("/d%02d", i); server.listedCount(dir) != 1 {
+				t.Errorf("listed %s %d times, want once", dir, server.listedCount(dir))
+			}
+		}
+	}
+}
+
 // A start path with a trailing slash must still descend into subdirectories.
 func TestTraverseBfsTrailingSlashRoot(t *testing.T) {
 	server := &stubFiler{}
@@ -174,7 +221,7 @@ func TestTraverseBfsTrailingSlashRoot(t *testing.T) {
 
 	var mu sync.Mutex
 	var seen []string
-	err := TraverseBfs(context.Background(), filerClient, "/buckets/data/", func(parentPath util.FullPath, entry *Entry) error {
+	err := TraverseBfs(context.Background(), TraverseWorkers, filerClient, "/buckets/data/", func(parentPath util.FullPath, entry *Entry) error {
 		mu.Lock()
 		seen = append(seen, fmt.Sprintf("%s -> %s", parentPath, entry.Name))
 		mu.Unlock()
@@ -194,7 +241,7 @@ func TestTraverseBfsTrailingSlashRoot(t *testing.T) {
 func TestTraverseBfsRefusesAnEmptyPath(t *testing.T) {
 	failed := make(chan error, 1)
 	go func() {
-		failed <- TraverseBfs(context.Background(), nil, "", func(util.FullPath, *Entry) error { return nil })
+		failed <- TraverseBfs(context.Background(), TraverseWorkers, nil, "", func(util.FullPath, *Entry) error { return nil })
 	}()
 	select {
 	case err := <-failed:
@@ -206,12 +253,27 @@ func TestTraverseBfsRefusesAnEmptyPath(t *testing.T) {
 	}
 }
 
+func TestTraverseBfsRefusesToWalkWithoutWorkers(t *testing.T) {
+	failed := make(chan error, 1)
+	go func() {
+		failed <- TraverseBfs(context.Background(), 0, nil, "/", func(util.FullPath, *Entry) error { return nil })
+	}()
+	select {
+	case err := <-failed:
+		if err == nil {
+			t.Fatal("a walk without workers succeeded")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a walk without workers never returns")
+	}
+}
+
 // A walk that ends early with its context has not seen everything, and says so.
 func TestTraverseBfsReportsAnEndedContext(t *testing.T) {
 	filerClient := startStubFiler(t, &stubFiler{listings: func(*ListEntriesRequest, func(*Entry) error) error { return nil }})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := TraverseBfs(ctx, filerClient, "/", func(util.FullPath, *Entry) error { return nil })
+	err := TraverseBfs(ctx, TraverseWorkers, filerClient, "/", func(util.FullPath, *Entry) error { return nil })
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("walk with an ended context = %v, want %v", err, context.Canceled)
 	}
