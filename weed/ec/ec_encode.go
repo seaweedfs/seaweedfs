@@ -244,6 +244,12 @@ func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.Volum
 			fmt.Fprintf(writer, "rollback: volume %d not found, using its pre-encode locations\n", vid)
 			locations = volumeLocationsMap[vid]
 		}
+		// Why the master does not list a copy any more is not for the rollback to say.
+		for _, l := range volumeLocationsMap[vid] {
+			if !slices.ContainsFunc(locations, func(listed wdclient.Location) bool { return listed.Url == l.Url }) {
+				fmt.Fprintf(writer, "rollback: volume %d is no longer listed on %s: unless it was moved, that copy may stay read-only, and up to %d files deleted during the encode may be back there\n", vid, l.Url, len(deleted[vid]))
+			}
+		}
 		for _, l := range locations {
 			if _, marked := marks[fmt.Sprintf("%d-%s", vid, l.Url)]; marked {
 				fmt.Fprintf(writer, "rollback: volume %d on %s was read-only before and stays so, until volume.mark -writable\n", vid, l.Url)

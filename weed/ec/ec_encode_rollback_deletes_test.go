@@ -126,6 +126,27 @@ func TestFailedEcEncodeReportsTheDeletesItCannotRepeat(t *testing.T) {
 	}
 }
 
+// The master lists another copy, and not the one whose server is down.
+func TestFailedEcEncodeReportsAReplicaTheMasterDoesNotList(t *testing.T) {
+	server := &encodingVolumeServer{decodingVolumeServer: decodingVolumeServer{journal: []types.NeedleId{2}, mounted: true}}
+	env, topology := startDecodingVolumeServer(t, server)
+	node := topology.DataCenterInfos[0].RackInfos[0].DataNodeInfos[0]
+	node.DiskInfos[""].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 5}}
+	up := wdclient.Location{Url: node.Id, GrpcPort: int(node.GrpcPort)}
+	down := wdclient.Location{Url: "127.0.0.1:1", GrpcPort: 1}
+	env.FetchTopology = func(time.Duration) (*master_pb.TopologyInfo, uint64, error) { return topology, 1024, nil }
+	env.GetVolumeLocations = func(uint32) ([]wdclient.Location, bool) { return []wdclient.Location{up}, true }
+
+	var out bytes.Buffer
+	rollbackFailedEcEncode(env, &out, []needle.VolumeId{5}, map[needle.VolumeId]string{5: ""}, map[needle.VolumeId][]wdclient.Location{5: {up, down}}, nil, 1)
+	if !strings.Contains(out.String(), "no longer listed on 127.0.0.1:1") || !strings.Contains(out.String(), "up to 2 files") {
+		t.Errorf("nothing said of the replica that is away: %s", out.String())
+	}
+	if strings.Contains(out.String(), "no longer listed on "+up.Url) || !server.writable {
+		t.Errorf("writable %v in the replica that is listed: %s", server.writable, out.String())
+	}
+}
+
 // The shards take deletes also when the original took none before the encode.
 func TestFailedEcEncodeRepeatsDeletesInAVolumeThatTookNone(t *testing.T) {
 	server := &encodingVolumeServer{decodingVolumeServer: decodingVolumeServer{journal: []types.NeedleId{2}, mounted: true}}
