@@ -1812,6 +1812,10 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		if keepOldRemote {
 			deleteCtx = filer.WithKeepRemoteObject(deleteCtx)
 		}
+		if len(entry.HardLinkId) == 0 && fs.filer.TransactionCovers(ctx, oldPath) && fs.filer.RefusesConflictingCommits(ctx, oldPath) {
+			// This transaction has read it, and is refused if another writer changes it.
+			deleteCtx = filer.WithKnownEntry(deleteCtx, sourceEntry)
+		}
 		if deleteErr := fs.filer.DeleteEntryMetaAndData(deleteCtx, oldPath, false, false, false, false, signatures, time.Time{}); deleteErr != nil {
 			return deleteErr
 		}
