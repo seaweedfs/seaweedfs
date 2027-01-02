@@ -183,6 +183,14 @@ type ConflictRefusingStore interface {
 	RefusesConflictingCommits() bool
 }
 
+// PrefetchingStore is implemented by a store whose transactions keep what they have read,
+// misses included: a lookup that comes later does not ask the store again.
+type PrefetchingStore interface {
+	// PrefetchEntries reads the entries at paths with one request, in the transaction
+	// that ctx carries.
+	PrefetchEntries(ctx context.Context, paths []util.FullPath) error
+}
+
 // ConflictRefusingOnRequestStore is implemented by a store whose transactions
 // protect a read-modify-write as ConflictRefusingStore describes only when
 // BeginTransaction is given a context from WithConflictsRefused. Such a
