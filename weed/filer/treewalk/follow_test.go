@@ -4,8 +4,11 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc/metadata"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer/treewalk/treewalktest"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -61,6 +64,58 @@ func TestFollowThroughNowGetsAnOvertakenChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	if want := []string{"overtaken"}; !slices.Equal(got, want) {
+		t.Errorf("got the changes %v, want %v", got, want)
+	}
+}
+
+// replicaFiler may list from replicas of its store, so a listing gives no log position.
+type replicaFiler struct {
+	*treewalktest.Filer
+	underWay atomic.Int64 // the stamp of a change that is not in the log yet, or 0
+}
+
+type silentListing struct {
+	filer_pb.SeaweedFiler_ListEntriesServer
+}
+
+func (silentListing) SetTrailer(metadata.MD) {}
+func (s silentListing) Send(resp *filer_pb.ListEntriesResponse) error {
+	return s.SeaweedFiler_ListEntriesServer.Send(&filer_pb.ListEntriesResponse{Entry: resp.Entry})
+}
+
+func (f *replicaFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	return f.Filer.ListEntries(req, silentListing{stream})
+}
+
+func (f *replicaFiler) Ping(ctx context.Context, req *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
+	resp, err := f.Filer.Ping(ctx, req)
+	resp.LogCompleteTsNs = resp.LogTsNs
+	if stamp := f.underWay.Load(); stamp != 0 {
+		resp.LogCompleteTsNs = stamp - 1
+	}
+	return resp, err
+}
+
+func TestFollowThroughNowWaitsForAChangeWithoutAListing(t *testing.T) {
+	f := &replicaFiler{Filer: treewalktest.NewFiler()}
+	client := treewalktest.Serve(t, f)
+	f.Put("/before", 1, 0)
+	sinceNs := f.LastTs()
+	f.underWay.Store(time.Now().UnixNano())
+	logMove := f.MoveQuietly("/before", "/renamed")
+	go func() {
+		time.Sleep(filersApart + 500*time.Millisecond)
+		logMove()
+		f.underWay.Store(0)
+	}()
+	var got []string
+	if err := FollowThroughNow(t.Context(), client, "test", "/", sinceNs, func(event *filer_pb.SubscribeMetadataResponse) error {
+		got = append(got, event.EventNotification.NewEntry.GetName())
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"renamed"}; !slices.Equal(got, want) {
 		t.Errorf("got the changes %v, want %v", got, want)
 	}
 }

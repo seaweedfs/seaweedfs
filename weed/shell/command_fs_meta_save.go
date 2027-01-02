@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -266,8 +267,9 @@ func doFollowMovedAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, 
 	err := treewalk.FollowThroughNow(ctx, filerClient, "shell", path, sinceNs, func(event *filer_pb.SubscribeMetadataResponse) error {
 		changes++
 		oldEntry, newEntry := event.EventNotification.OldEntry, event.EventNotification.NewEntry
-		// the chunks of a hard-linked file stay when one of its names is deleted
-		if event.EventNotification.DeleteChunks && (newEntry != nil || len(oldEntry.GetHardLinkId()) == 0) {
+		// a hard-linked file keeps its chunks when one of its names is deleted or replaced
+		linkId := oldEntry.GetHardLinkId()
+		if event.EventNotification.DeleteChunks && (len(linkId) == 0 || newEntry != nil && bytes.Equal(linkId, newEntry.HardLinkId)) {
 			for _, chunk := range filer.DoMinusChunks(oldEntry.GetChunks(), newEntry.GetChunks()) {
 				delete(manifests, filer.ChunkIdentity(chunk.GetFileIdString()))
 			}

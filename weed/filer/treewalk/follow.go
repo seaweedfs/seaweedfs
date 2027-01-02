@@ -50,23 +50,21 @@ const (
 // It leaves out none that is not stamped above the one before: two filers can stamp
 // alike, and a filer can go back in its log. So an event can come twice.
 func FollowThroughNow(ctx context.Context, client filer_pb.FilerClient, clientName, prefix string, sinceNs int64, each func(event *filer_pb.SubscribeMetadataResponse) error) error {
-	reachedNs, err := LogReachedTsNs(ctx, client)
-	if err != nil {
-		return err
-	}
-	reachedNs += int64(filersApart)
 	waitCtx, cancel := context.WithTimeoutCause(ctx, maxLogLag, fmt.Errorf("a change is under way for more than %v", maxLogLag))
 	defer cancel()
-	if err := waitForSnapshot(waitCtx, client, util.FullPath(prefix), reachedNs); err != nil {
-		return fmt.Errorf("wait for the metadata log to come to %v: %w", time.Unix(0, reachedNs), err)
+	var untilNs int64
+	// A change that is under way gets its place in the log after those that overtake it. So
+	// wait for all that have begun, and then read as far as the log has come by that time.
+	for range 2 {
+		reachedNs, err := LogReachedTsNs(waitCtx, client)
+		if err != nil {
+			return err
+		}
+		untilNs = reachedNs + int64(filersApart)
+		if err := waitForLog(waitCtx, client, util.FullPath(prefix), untilNs); err != nil {
+			return fmt.Errorf("wait for the metadata log to come to %v: %w", time.Unix(0, untilNs), err)
+		}
 	}
-	// A change that was under way is in the log after those that overtook it, so all of
-	// them are below where the log has come to by now, but not below reachedNs.
-	untilNs, err := LogReachedTsNs(ctx, client)
-	if err != nil {
-		return err
-	}
-	untilNs += int64(filersApart)
 	return subscribe(ctx, client, clientName, prefix, sinceNs, untilNs, func(event *filer_pb.SubscribeMetadataResponse) error {
 		if event.EventNotification == nil {
 			return nil
@@ -77,18 +75,44 @@ func FollowThroughNow(ctx context.Context, client filer_pb.FilerClient, clientNa
 
 // LogReachedTsNs is a log position that no change the filer has made is above, by the
 // clock of the filer.
-func LogReachedTsNs(ctx context.Context, client filer_pb.FilerClient) (reached int64, err error) {
+func LogReachedTsNs(ctx context.Context, client filer_pb.FilerClient) (int64, error) {
+	reachedNs, _, err := logPositions(ctx, client)
+	return reachedNs, err
+}
+
+// logPositions returns LogReachedTsNs and the position that the log has every change up
+// to, or 0 for it if the filer is too old to say.
+func logPositions(ctx context.Context, client filer_pb.FilerClient) (reachedNs, completeNs int64, err error) {
 	err = client.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
 		resp, err := c.Ping(ctx, &filer_pb.PingRequest{WithLogTsNs: true})
 		if err != nil {
 			return fmt.Errorf("ask how far the metadata log has come: %w", err)
 		}
-		if reached = resp.LogTsNs; reached == 0 { // an older filer
-			reached = resp.StartTimeNs
+		if reachedNs, completeNs = resp.LogTsNs, resp.LogCompleteTsNs; reachedNs == 0 { // an older filer
+			reachedNs = resp.StartTimeNs
 		}
 		return nil
 	})
-	return reached, err
+	return reachedNs, completeNs, err
+}
+
+// waitForLog returns once the filer's log has every change up to tsNs. A listing says
+// that too, but not if it may have read a replica of the store.
+func waitForLog(ctx context.Context, client filer_pb.FilerClient, dir util.FullPath, tsNs int64) error {
+	for {
+		_, completeNs, err := logPositions(ctx, client)
+		if err != nil || completeNs >= tsNs {
+			return err
+		}
+		if completeNs == 0 {
+			return waitForSnapshot(ctx, client, dir, tsNs)
+		}
+		select {
+		case <-time.After(time.Second):
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
 }
 
 // subscribe streams the responses of one metadata subscription to each, up to

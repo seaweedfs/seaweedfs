@@ -904,6 +904,7 @@ message PingResponse {
     int64 remote_time_ns = 2;
     int64 stop_time_ns = 3;
     int64 log_ts_ns = 4; // how far the metadata log of this filer has come, by the clock that stamps its changes
+    int64 log_complete_ts_ns = 5; // the log has every change up to here, also those of the other filers on the store
 }
 
 message GetFilerConfigurationRequest {

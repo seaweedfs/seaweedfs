@@ -5193,13 +5193,14 @@ func (x *PingRequest) GetWithLogTsNs() bool {
 }
 
 type PingResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	StartTimeNs   int64                  `protobuf:"varint,1,opt,name=start_time_ns,json=startTimeNs,proto3" json:"start_time_ns,omitempty"`
-	RemoteTimeNs  int64                  `protobuf:"varint,2,opt,name=remote_time_ns,json=remoteTimeNs,proto3" json:"remote_time_ns,omitempty"`
-	StopTimeNs    int64                  `protobuf:"varint,3,opt,name=stop_time_ns,json=stopTimeNs,proto3" json:"stop_time_ns,omitempty"`
-	LogTsNs       int64                  `protobuf:"varint,4,opt,name=log_ts_ns,json=logTsNs,proto3" json:"log_ts_ns,omitempty"` // how far the metadata log of this filer has come, by the clock that stamps its changes
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	StartTimeNs     int64                  `protobuf:"varint,1,opt,name=start_time_ns,json=startTimeNs,proto3" json:"start_time_ns,omitempty"`
+	RemoteTimeNs    int64                  `protobuf:"varint,2,opt,name=remote_time_ns,json=remoteTimeNs,proto3" json:"remote_time_ns,omitempty"`
+	StopTimeNs      int64                  `protobuf:"varint,3,opt,name=stop_time_ns,json=stopTimeNs,proto3" json:"stop_time_ns,omitempty"`
+	LogTsNs         int64                  `protobuf:"varint,4,opt,name=log_ts_ns,json=logTsNs,proto3" json:"log_ts_ns,omitempty"`                           // how far the metadata log of this filer has come, by the clock that stamps its changes
+	LogCompleteTsNs int64                  `protobuf:"varint,5,opt,name=log_complete_ts_ns,json=logCompleteTsNs,proto3" json:"log_complete_ts_ns,omitempty"` // the log has every change up to here, also those of the other filers on the store
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *PingResponse) Reset() {
@@ -5256,6 +5257,13 @@ func (x *PingResponse) GetStopTimeNs() int64 {
 func (x *PingResponse) GetLogTsNs() int64 {
 	if x != nil {
 		return x.LogTsNs
+	}
+	return 0
+}
+
+func (x *PingResponse) GetLogCompleteTsNs() int64 {
+	if x != nil {
+		return x.LogCompleteTsNs
 	}
 	return 0
 }
@@ -9552,13 +9560,14 @@ const file_filer_proto_rawDesc = "" +
 	"\x06target\x18\x01 \x01(\tR\x06target\x12\x1f\n" +
 	"\vtarget_type\x18\x02 \x01(\tR\n" +
 	"targetType\x12#\n" +
-	"\x0ewith_log_ts_ns\x18\x03 \x01(\bR\vwithLogTsNs\"\x96\x01\n" +
+	"\x0ewith_log_ts_ns\x18\x03 \x01(\bR\vwithLogTsNs\"\xc3\x01\n" +
 	"\fPingResponse\x12\"\n" +
 	"\rstart_time_ns\x18\x01 \x01(\x03R\vstartTimeNs\x12$\n" +
 	"\x0eremote_time_ns\x18\x02 \x01(\x03R\fremoteTimeNs\x12 \n" +
 	"\fstop_time_ns\x18\x03 \x01(\x03R\n" +
 	"stopTimeNs\x12\x1a\n" +
-	"\tlog_ts_ns\x18\x04 \x01(\x03R\alogTsNs\"\x1e\n" +
+	"\tlog_ts_ns\x18\x04 \x01(\x03R\alogTsNs\x12+\n" +
+	"\x12log_complete_ts_ns\x18\x05 \x01(\x03R\x0flogCompleteTsNs\"\x1e\n" +
 	"\x1cGetFilerConfigurationRequest\"\xd4\x04\n" +
 	"\x1dGetFilerConfigurationResponse\x12\x18\n" +
 	"\amasters\x18\x01 \x03(\tR\amasters\x12 \n" +

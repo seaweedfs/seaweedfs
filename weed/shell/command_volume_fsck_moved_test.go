@@ -105,6 +105,7 @@ func TestVolumeFsckCountsAFileMovedDuringTheWalk(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		manifest    bool
+		linked      bool // /late/g is another name of /late/f
 		findMissing bool
 		change      func(f *treewalktest.Filer)
 		later       func(f *treewalktest.Filer) // after what fsck reads of the log
@@ -146,6 +147,12 @@ func TestVolumeFsckCountsAFileMovedDuringTheWalk(t *testing.T) {
 			f.Rename("/early/0", "/early/1")
 			put(f, "/early/0", chunk(12))
 		}, unresolved: 1, want: map[string]int{"/early/0": 1}},
+		// the other name has the chunks even so
+		{name: "both names of a linked file moved and one replaced, with a manifest", manifest: true, linked: true, change: func(f *treewalktest.Filer) {
+			f.Rename("/late/f", "/early/0")
+			f.Rename("/late/g", "/early/1")
+			put(f, "/early/0", chunk(12))
+		}, unresolved: 1, want: map[string]int{"/early/1": 1}},
 		// its chunks are gone, and no file misses them
 		{name: "moved and deleted, for missing chunks", findMissing: true, change: func(f *treewalktest.Filer) {
 			f.Rename("/late/f", "/early/0")
@@ -157,6 +164,11 @@ func TestVolumeFsckCountsAFileMovedDuringTheWalk(t *testing.T) {
 			eleven := chunk(11)
 			eleven.IsChunkManifest = tc.manifest
 			put(f, "/late/f", eleven)
+			if tc.linked {
+				for _, name := range []string{"f", "g"} {
+					f.CreateEntry(t.Context(), &filer_pb.CreateEntryRequest{Directory: "/late", Entry: &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{}, Chunks: []*filer_pb.FileChunk{eleven}, HardLinkId: []byte("link")}})
+				}
+			}
 			put(f, "/early/a", chunk(10))
 
 			earlyIsRead := make(chan struct{})

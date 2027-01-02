@@ -262,7 +262,7 @@ func (f *Filer) move(path, target util.FullPath) []pendingEvent {
 	for _, p := range f.subtree(path) {
 		old := f.entries[p]
 		to := target + p[len(path):]
-		moved := &filer_pb.Entry{Name: to.Name(), IsDirectory: old.IsDirectory, Attributes: old.Attributes, Chunks: old.Chunks}
+		moved := &filer_pb.Entry{Name: to.Name(), IsDirectory: old.IsDirectory, Attributes: old.Attributes, Chunks: old.Chunks, HardLinkId: old.HardLinkId}
 		events = append(events, pendingEvent{dir: parentOf(p), newParent: parentOf(to), oldEntry: old, toEntry: moved})
 		f.entries[to] = moved
 		delete(f.entries, p)

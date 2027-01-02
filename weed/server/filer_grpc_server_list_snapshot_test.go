@@ -77,6 +77,27 @@ func TestListEntriesSnapshotBelowUnfinishedAndLaterStamps(t *testing.T) {
 	}
 }
 
+// A listing gives no position when it may read a replica of the store. Ping does.
+func TestPingTellsUpToWhereTheLogIsComplete(t *testing.T) {
+	f := newRenameTestFiler(t, newRenameTestStore())
+	fs := &FilerServer{filer: f, option: &FilerOption{}}
+	ping := func() *filer_pb.PingResponse {
+		resp, err := fs.Ping(context.Background(), &filer_pb.PingRequest{WithLogTsNs: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	inFlightTsNs := f.StampMetaLogInflightForTest()
+	if resp := ping(); resp.LogCompleteTsNs >= inFlightTsNs || resp.LogTsNs < inFlightTsNs {
+		t.Errorf("complete up to %d and come to %d with a change under way at %d", resp.LogCompleteTsNs, resp.LogTsNs, inFlightTsNs)
+	}
+	f.DoneMetaLogInflightForTest(inFlightTsNs)
+	if resp := ping(); resp.LogCompleteTsNs < inFlightTsNs {
+		t.Errorf("complete up to %d when the change at %d is done", resp.LogCompleteTsNs, inFlightTsNs)
+	}
+}
+
 // A peer on the same store commits writes this filer does not track in
 // flight. Until the peer's stream has delivered past a write's stamp, the
 // write may be missing from the store, so the snapshot must stay below the
