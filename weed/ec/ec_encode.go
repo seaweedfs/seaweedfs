@@ -372,6 +372,19 @@ func readSavedMarks(env *Env, locations map[needle.VolumeId][]wdclient.Location,
 	return marks, ewg.Wait()
 }
 
+// checkRecordsAppendTimes fails for a volume of a version before 3. Its server
+// can not tell a new upload there, so it keeps every needle, without an error.
+func checkRecordsAppendTimes(grpcDialOption grpc.DialOption, server pb.ServerAddress, vid needle.VolumeId) error {
+	files, err := volume_move.NewMover(grpcDialOption).ReadVolumeFileStatus(context.Background(), vid, server)
+	if err != nil {
+		return fmt.Errorf("read the version of volume %d: %w", vid, err)
+	}
+	if version := needle.Version(files.GetVersion()); version == needle.Version1 || version == needle.Version2 {
+		return fmt.Errorf("volume %d has version %d, which does not record when a file was uploaded", vid, version)
+	}
+	return nil
+}
+
 // restoreVolumeReplica makes a replica writable again, or puts back the
 // read-only mark it had: the encode may have replaced or lost that. A volume
 // server that is started again after it made the shards loads those, and not
@@ -401,6 +414,9 @@ func restoreVolumeReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, l
 			if deleteErr == nil {
 				deleteErr = deleteJournaledNeedles(grpcDialOption, server, vid, ids, uint64(run))
 			}
+		}
+		if deleteErr == nil {
+			deleteErr = checkRecordsAppendTimes(grpcDialOption, server, vid)
 		}
 		if deleteErr != nil {
 			deleteErr = fmt.Errorf("up to %d files deleted during the encode may be back there: %w", deleted.count(), deleteErr)

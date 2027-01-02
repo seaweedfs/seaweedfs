@@ -2,6 +2,7 @@ package ec
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -25,6 +26,7 @@ type encodingVolumeServer struct {
 	writable     bool
 	takesDeletes bool
 	unknownRun   bool
+	version      needle.Version
 	appended     map[string]uint64 // when a file was uploaded, if after the encode
 }
 
@@ -37,6 +39,10 @@ func (s *encodingVolumeServer) VolumeEcShardsInfo(context.Context, *volume_serve
 		return nil, status.Error(codes.Unknown, "not found")
 	}
 	return &volume_server_pb.VolumeEcShardsInfoResponse{EcShardConfig: &volume_server_pb.EcShardConfig{EncodeTsNs: testEncodeRun}}, nil
+}
+
+func (s *encodingVolumeServer) ReadVolumeFileStatus(context.Context, *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
+	return &volume_server_pb.ReadVolumeFileStatusResponse{Version: uint32(cmp.Or(s.version, needle.Version3))}, nil
 }
 
 func (s *encodingVolumeServer) VolumeMarkWritable(context.Context, *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
@@ -66,6 +72,9 @@ func (s *encodingVolumeServer) BatchDelete(_ context.Context, req *volume_server
 	}
 	if s.purged {
 		for _, fileId := range req.FileIds {
+			if s.version != 0 && s.version < needle.Version3 && req.AppendedByNs != 0 {
+				continue // as isAppendedAfter does
+			}
 			if req.AppendedByNs == 0 || s.appended[fileId] <= req.AppendedByNs {
 				s.unsynced = append(s.unsynced, fileId)
 			}
@@ -159,6 +168,34 @@ func TestFailedEcEncodeKeepsAFileUploadedAgainAfterAnOlderEncode(t *testing.T) {
 		}
 		if strings.Contains(out.String(), "may be back") != unknownRun {
 			t.Errorf("unknown run %v: %s", unknownRun, out.String())
+		}
+	}
+}
+
+// A volume before version 3 does not record when a file was uploaded, so its
+// server keeps them all.
+func TestFailedEcEncodeReportsTheDeletesAnOldVolumeKeeps(t *testing.T) {
+	for _, version := range []needle.Version{needle.Version1, needle.Version2, needle.Version3} {
+		server := &encodingVolumeServer{
+			decodingVolumeServer: decodingVolumeServer{journal: []types.NeedleId{2}, mounted: true},
+			version:              version,
+		}
+		env, topology := startDecodingVolumeServer(t, server)
+		node := topology.DataCenterInfos[0].RackInfos[0].DataNodeInfos[0]
+		node.DiskInfos[""].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 5}}
+		locations := []wdclient.Location{{Url: node.Id, GrpcPort: int(node.GrpcPort)}}
+		env.FetchTopology = func(time.Duration) (*master_pb.TopologyInfo, uint64, error) { return topology, 1024, nil }
+		env.GetVolumeLocations = func(uint32) ([]wdclient.Location, bool) { return locations, true }
+
+		var out bytes.Buffer
+		rollbackFailedEcEncode(env, &out, []needle.VolumeId{5}, map[needle.VolumeId]string{5: ""}, map[needle.VolumeId][]wdclient.Location{5: locations}, nil, 1)
+
+		old := version < needle.Version3
+		if strings.Contains(out.String(), "up to 2 files deleted during the encode may be back there") != old {
+			t.Errorf("version %d: %s", version, out.String())
+		}
+		if (len(server.deleted) == 0) != old || !server.writable {
+			t.Errorf("version %d: deleted in the original: %v, writable %v", version, server.deleted, server.writable)
 		}
 	}
 }
