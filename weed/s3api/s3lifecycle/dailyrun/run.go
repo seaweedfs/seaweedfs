@@ -37,6 +37,7 @@ type WalkerFunc func(ctx context.Context, view *engine.Snapshot, shards []int) (
 type Config struct {
 	Shards      []int
 	BucketsPath string
+	FilerGroup  string // label of the gauges
 	Engine      *engine.Engine
 	FilerClient filer_pb.SeaweedFilerClient
 	Client      LifecycleClient
@@ -585,7 +586,7 @@ func runShard(ctx context.Context, cfg Config, snap *engine.Snapshot, runNow tim
 			countDeferredWalk(cfg.Stats, snap, shardID, retentionWindow)
 		}
 		_ = walkedThisPass // empty-replay branch returns; no downstream walker.
-		return errors.Join(walkErr, saveCursorAndPublish(ctx, cfg.Persister, shardID, Cursor{
+		return errors.Join(walkErr, saveCursorAndPublish(ctx, cfg, shardID, Cursor{
 			TsNs:         0,
 			RuleSetHash:  rsh,
 			PromotedHash: promoted,
@@ -633,7 +634,7 @@ func runShard(ctx context.Context, cfg Config, snap *engine.Snapshot, runNow tim
 				PromotedHash: promoted,
 				LastWalkedNs: lastWalkedNs,
 			}
-			return saveCursorAndPublish(ctx, cfg.Persister, shardID, next)
+			return saveCursorAndPublish(ctx, cfg, shardID, next)
 		}
 		// Cold start: keep TsNs=0 so the drain below floors to
 		// runNow - maxTTL and the cursor is saved fresh after the run.
@@ -694,7 +695,7 @@ func runShard(ctx context.Context, cfg Config, snap *engine.Snapshot, runNow tim
 	saveCtx, saveCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer saveCancel()
 	if drainErr != nil {
-		_ = saveCursorAndPublish(saveCtx, cfg.Persister, shardID, Cursor{TsNs: lastOK, RuleSetHash: rsh, PromotedHash: promoted, LastWalkedNs: lastWalkedNs})
+		_ = saveCursorAndPublish(saveCtx, cfg, shardID, Cursor{TsNs: lastOK, RuleSetHash: rsh, PromotedHash: promoted, LastWalkedNs: lastWalkedNs})
 		// Cut short by its wall-clock cap: truncated, not failed — the
 		// cursor above carries progress forward. A timed-out delete
 		// attempt also wraps DeadlineExceeded, so judge by ctx itself.
@@ -704,7 +705,7 @@ func runShard(ctx context.Context, cfg Config, snap *engine.Snapshot, runNow tim
 		return errors.Join(walkErr, fmt.Errorf("shard=%d: drain: %w", shardID, drainErr))
 	}
 
-	return errors.Join(walkErr, saveCursorAndPublish(saveCtx, cfg.Persister, shardID, Cursor{
+	return errors.Join(walkErr, saveCursorAndPublish(saveCtx, cfg, shardID, Cursor{
 		TsNs:         lastOK,
 		RuleSetHash:  rsh,
 		PromotedHash: promoted,
@@ -718,13 +719,13 @@ func runShard(ctx context.Context, cfg Config, snap *engine.Snapshot, runNow tim
 // without having to read the cursor file directly. On save failure the
 // gauges are left untouched: their last successful-save value is more
 // useful than a value that doesn't match what's on the filer.
-func saveCursorAndPublish(ctx context.Context, p CursorPersister, shardID int, c Cursor) error {
-	if err := p.Save(ctx, shardID, c); err != nil {
+func saveCursorAndPublish(ctx context.Context, cfg Config, shardID int, c Cursor) error {
+	if err := cfg.Persister.Save(ctx, shardID, c); err != nil {
 		return err
 	}
 	label := strconv.Itoa(shardID)
-	stats.S3LifecycleCursorMinTsNs.WithLabelValues(label).Set(float64(c.TsNs))
-	stats.S3LifecycleDailyRunLastWalkedNs.WithLabelValues(label).Set(float64(c.LastWalkedNs))
+	stats.S3LifecycleCursorMinTsNs.WithLabelValues(cfg.FilerGroup, label).Set(float64(c.TsNs))
+	stats.S3LifecycleDailyRunLastWalkedNs.WithLabelValues(cfg.FilerGroup, label).Set(float64(c.LastWalkedNs))
 	return nil
 }
 

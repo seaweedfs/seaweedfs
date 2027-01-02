@@ -620,3 +620,87 @@ func waitForEventNamed(t *testing.T, r *runningSubscribe, name string) {
 		}
 	}
 }
+
+// TestSubscribeLoop_AggregatedDiskHoldGoesOnInTheRing: a read from an old cursor
+// starts on disk and is held there by the peer that flushed last. The ring has
+// the rest, so nothing waits for that flush, which can be a minute away.
+func TestSubscribeLoop_AggregatedDiskHoldGoesOnInTheRing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// The peer that flushed last has flushed through flushedAfterFirst
+		// after the first entry on disk.
+		flushedAfterFirst time.Duration
+	}{
+		{"from the last entry that was read", 0},
+		{"from the flush watermark", 15 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSubscribeHarness(t)
+			prevRetry := unflushedGapRetryInterval
+			unflushedGapRetryInterval = 30 * time.Second // far longer than the test
+			t.Cleanup(func() { unflushedGapRetryInterval = prevRetry })
+
+			first := time.Now().Add(-40 * time.Second).UnixNano()
+			inRing := first + int64(tc.flushedAfterFirst) // where the ring starts
+			held := time.Now().Add(-20 * time.Second).UnixNano()
+			h.append(first)
+			h.append(held)
+			h.f.LocalMetaLogBuffer.ForceFlush()
+			waitForFlushedFiles(t, h, held)
+
+			ma := h.startAggregator()
+			h.appendAggregated(inRing)
+			h.appendAggregated(held)
+			live := time.Now().UnixNano()
+			h.appendAggregated(live)
+			reportPeersAt(ma, live, inRing)
+
+			holdsBefore := heldReads("disk")
+			r := h.subscribeAggregated(first-int64(5*time.Second), func(req *filer_pb.SubscribeMetadataRequest) { req.UntilNs = live })
+			waitForEventsAtLeastOnce(t, r, []int64{first, held, live}, 3*time.Second)
+			if holds := heldReads("disk") - holdsBefore; holds != 0 {
+				t.Fatalf("waited %d times for a flush", holds)
+			}
+			select {
+			case <-r.finished:
+			case <-time.After(3 * time.Second):
+				t.Fatal("a read with an end did not end")
+			}
+		})
+	}
+}
+
+// TestSubscribeLoop_BoundedReadWaitsForEventsOnTheirWayToTheRing: a read with an
+// end stops at the end of the ring, so it must not go on there before the ring
+// has what is on disk already.
+func TestSubscribeLoop_BoundedReadWaitsForEventsOnTheirWayToTheRing(t *testing.T) {
+	h := newSubscribeHarness(t)
+	first := time.Now().Add(-40 * time.Second).UnixNano()
+	held := time.Now().Add(-20 * time.Second).UnixNano()
+	h.append(first)
+	h.append(held)
+	h.f.LocalMetaLogBuffer.ForceFlush()
+	waitForFlushedFiles(t, h, held)
+
+	ma := h.startAggregator()
+	h.appendAggregated(first)
+	reportPeers(ma, first)
+
+	holdsBefore := heldReads()
+	r := h.subscribeAggregated(first-int64(5*time.Second), func(req *filer_pb.SubscribeMetadataRequest) { req.UntilNs = held })
+	for heldReads() == holdsBefore {
+		select {
+		case <-r.finished:
+			t.Fatalf("ended after %d events, without the one on its way", len(eventTimestamps(r.stream.snapshot())))
+		case <-time.After(time.Millisecond):
+		}
+	}
+	h.appendAggregated(held)
+	reportPeersAt(ma, held, first)
+	waitForEventsAtLeastOnce(t, r, []int64{first, held}, 3*time.Second)
+	select {
+	case <-r.finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a read with an end did not end")
+	}
+}

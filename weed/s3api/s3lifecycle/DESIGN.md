@@ -201,12 +201,13 @@ The worker reads the share and constructs one `golang.org/x/time/rate.Limiter` s
 
 ## Observability
 
-Per-shard Prometheus gauges (`weed/stats/metrics.go`):
+Prometheus metrics (`weed/stats/metrics.go`). One worker runs the passes of many filer groups, so the gauges carry the group:
 
 | Metric | What it tells you |
 |---|---|
-| `s3_lifecycle_cursor_min_ts_ns{shard}` | `now - this` is the per-shard replay lag |
-| `s3_lifecycle_daily_run_last_walked_ns{shard}` | `now - this` is walker freshness; stuck = throttle misconfigured or walker failing |
+| `s3_lifecycle_cursor_min_ts_ns{filer_group,shard}` | `now - this` is the per-shard replay lag |
+| `s3_lifecycle_daily_run_last_walked_ns{filer_group,shard}` | `now - this` is walker freshness; stuck = throttle misconfigured or walker failing |
+| `s3_lifecycle_daily_run_last_full_pass_timestamp_seconds{filer_group}` | `now - this` is the time since a pass covered all of the group; 0 = none known |
 | `s3_lifecycle_daily_run_shard_duration_seconds{shard}` | Wall-clock per shard pass |
 | `s3_lifecycle_daily_run_events_scanned_total{shard}` | Counter of meta-log events drainShardEvents processed |
 | `s3_lifecycle_dispatch_limiter_wait_seconds` | Per-dispatch wait time on the cluster rate limiter |

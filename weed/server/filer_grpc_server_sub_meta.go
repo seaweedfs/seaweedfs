@@ -948,6 +948,23 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 		return true
 	}
 
+	// waitDelivered waits until the peers have delivered through tsNs, for about
+	// as long as a hold waits for a flush. ok is false when the context ended.
+	waitDelivered := func(tsNs int64) (delivered, ok bool) {
+		for deadline := time.Now().Add(unflushedGapRetryInterval); ; {
+			deliveryChan := fs.filer.MetaAggregator.DeliveryWatermarkAdvancedChan()
+			if fs.filer.MetaAggregator.PeerLowWatermarkTsNs() >= tsNs {
+				return true, true
+			}
+			if !time.Now().Before(deadline) {
+				return false, true
+			}
+			if !waitHeld("memory", deliveryChan) {
+				return false, false
+			}
+		}
+	}
+
 	var processedTsNs int64
 	var readPersistedLogErr error
 	var readInMemoryLogErr error
@@ -985,6 +1002,8 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 		deliveryChan := fs.filer.MetaAggregator.DeliveryWatermarkAdvancedChan()
 		cursorBeforeDiskTsNs := lastReadTime.Time.UnixNano()
 
+		diskPassStartTsNs := fs.filer.Now().UnixNano()
+		diskPassPeerJoins := fs.filer.MetaAggregator.PeerJoins()
 		// Observe the flush low-watermark before the pass lists files (see
 		// diskPassHoldTsNs above).
 		diskPassFlushLowTsNs = fs.filer.MetaAggregator.PeerLowFlushWatermarkTsNs()
@@ -1069,9 +1088,30 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 						diskAnchorTsNs = processedTsNs
 					}
 				}
+				// The ring has its own hold. If it reaches back to what this pass
+				// read, which is all through the flush low-watermark, go on there:
+				// the wait for a flush can take a flush interval. A peer that joined
+				// since may have logs that the pass did not list.
+				readThroughTsNs := max(lastReadTime.Time.UnixNano(), diskPassProvenTsNs)
+				ringContinues := !errors.Is(readInMemoryLogErr, log_buffer.ResumeFromDiskError) &&
+					ringServesCursor(readThroughTsNs, aggBuffer.GetEarliestTime(), aggBuffer.GetLastEvictedOriginalTsNs(), fs.filer.MetaAggregator.NewPeerStartTsNs())
+				if ringContinues && req.UntilNs != 0 {
+					// A read with an end stops at the end of the ring, which
+					// must have all that is on disk by then.
+					var ok bool
+					if ringContinues, ok = waitDelivered(min(req.UntilNs, diskPassStartTsNs)); !ok {
+						return nil
+					}
+				}
+				ringContinues = ringContinues && fs.filer.MetaAggregator.PeerJoins() == diskPassPeerJoins
 				// A hold is not a gap: clear any stale ResumeFromDiskError so the
 				// next pass's disk-miss handling cannot skip past the held entry.
 				readInMemoryLogErr = nil
+				if ringContinues {
+					lastReadTime = log_buffer.NewMessagePosition(readThroughTsNs, gapResumeCursorOffset)
+					diskAnchorTsNs = max(diskAnchorTsNs, readThroughTsNs)
+					continue
+				}
 				if !waitHeld("disk", flushChan) {
 					return nil
 				}

@@ -173,6 +173,7 @@ func (c *commandS3LifecycleRunShard) Do(args []string, env *CommandEnv, writer i
 			return dailyrun.Run(passCtx, dailyrun.Config{
 				Shards:      shards,
 				BucketsPath: bucketsPath,
+				FilerGroup:  env.FilerGroup(),
 				Engine:      eng,
 				FilerClient: filerClient,
 				Client:      client,

@@ -23,6 +23,7 @@ const maxReportedInvalidPolicies = 10
 
 // runReport is one pass's outcome as the job record shows it.
 type runReport struct {
+	filerGroup      string
 	err             error
 	canceled        bool
 	elapsed         time.Duration
