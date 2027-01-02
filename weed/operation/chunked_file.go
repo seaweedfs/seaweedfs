@@ -287,7 +287,9 @@ func (r *writeErrorRecorder) Write(p []byte) (int, error) {
 }
 
 func (cf *ChunkedFileReader) ReadAt(p []byte, off int64) (n int, err error) {
-	cf.Seek(off, 0)
+	if _, err = cf.Seek(off, io.SeekStart); err != nil {
+		return 0, err
+	}
 	return cf.Read(p)
 }
 

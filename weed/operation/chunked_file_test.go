@@ -381,3 +381,24 @@ func TestChunkedFileReaderSeekRejectsInvalidRequests(t *testing.T) {
 		})
 	}
 }
+
+func TestChunkedFileReaderReadAtRejectsAnInvalidOffset(t *testing.T) {
+	const vid = "91214"
+	data := testChunkData(100)
+	replica := newChunkReplica(t, data, -1)
+	vc.Set(vid, []Location{{Url: replica.host()}}, time.Minute)
+	t.Cleanup(func() { InvalidateVolumeIdLocationCache(vid) })
+
+	chunks := []*ChunkInfo{{Fid: vid + ",01637037d6", Size: int64(len(data))}}
+	reader := NewChunkedFileReader(chunks, pb.ServerAddress("127.0.0.1:1"), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	defer reader.Close()
+	got := make([]byte, 20)
+	if n, err := reader.ReadAt(got, 25); err != nil || !bytes.Equal(got[:n], data[25:25+n]) {
+		t.Fatalf("ReadAt(25) = %v, %v", got[:n], err)
+	}
+	for _, off := range []int64{-1, 101} {
+		if n, err := reader.ReadAt(got, off); n != 0 || !errors.Is(err, ErrInvalidRange) {
+			t.Fatalf("ReadAt(%d) = (%d, %v), want (0, %v)", off, n, err, ErrInvalidRange)
+		}
+	}
+}
