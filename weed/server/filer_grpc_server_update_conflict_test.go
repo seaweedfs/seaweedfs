@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -335,6 +336,43 @@ func TestWriteOverAFileLooksItUpInItsTransaction(t *testing.T) {
 			}
 			checkChunk(t, base, "/ckpt/run/f", want)
 		})
+	}
+}
+
+// syncedCommits notes for each commit whether it has to be flushed.
+type syncedCommits struct {
+	conflictRefusingStore
+	synced []bool
+}
+
+func (s *syncedCommits) CommitTransaction(ctx context.Context) error {
+	s.synced = append(s.synced, filer.SyncWrite(ctx))
+	return s.conflictRefusingStore.CommitTransaction(ctx)
+}
+
+// A create that asks for an fsync has it in the transaction that looked the path up, and
+// in the one that follows a conflict.
+func TestConditionalCreateWithFsyncCommitsDurably(t *testing.T) {
+	for _, name := range []string{"f", "new"} {
+		for _, fsync := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s fsync %v", name, fsync), func(t *testing.T) {
+				server, _, base, _ := updateConflictServer(t, func(map[string]*filer.Entry) {})
+				store := &syncedCommits{conflictRefusingStore: conflictRefusingStore{base}}
+				server.filer.Store = filer.NewFilerStoreWrapper(store)
+				update := updateOfF(updatedChunk)
+				update.Entry.Name = name
+
+				resp, err := server.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: update.Directory, Entry: update.Entry, Fsync: fsync,
+					Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: "held", ExtValue: "1"}}}})
+
+				if err != nil || resp.Error != "" {
+					t.Fatalf("CreateEntry: %v %v", resp, err)
+				}
+				if want := []bool{fsync, fsync}; !slices.Equal(store.synced, want) {
+					t.Errorf("commits flushed: %v, want %v", store.synced, want)
+				}
+			})
+		}
 	}
 }
 

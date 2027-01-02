@@ -423,6 +423,9 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	// itself, and that can be enough.
 	var existing *filer.Entry
 	nothingThere := false
+	if req.Fsync {
+		ctx = filer.WithSyncWrite(ctx) // before the transaction begins, which commits as its context says
+	}
 	// The transaction that looks here goes on to store the entry, unless volumes are read
 	// or written in between: that can take longer than a FoundationDB transaction may.
 	var begun context.Context
@@ -535,9 +538,6 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		if current, findErr := fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath); findErr == nil {
 			replaced = current
 		}
-	}
-	if req.Fsync {
-		ctx = filer.WithSyncWrite(ctx)
 	}
 	chunks, garbage, err2 := req.Entry.GetChunks(), []*filer_pb.FileChunk(nil), error(nil)
 	if req.OExcl && len(req.Entry.HardLinkId) > 0 {
