@@ -10,7 +10,8 @@ in and builds the module.
 
 Why DKMS: an out-of-tree `.ko` must match the running kernel's vermagic. DKMS
 ships the module *source* and rebuilds it on install and on every kernel
-upgrade.
+upgrade. An install or upgrade of the package builds it for every installed kernel
+that has headers, and fails only if the build for the running kernel does.
 
 ## Layout
 
@@ -74,7 +75,7 @@ Or from packages:
 
 ```bash
 apt install ./seaweedfs-vfs-dkms_0.1.2_all.deb ./seaweedfs-vfs_0.1.2_amd64.deb
-#   dkms builds + installs seaweedvfs.ko against the running kernel
+#   dkms builds + installs seaweedvfs.ko for every installed kernel that has headers
 mkdir -p /mnt/seaweed
 mount -t seaweedvfs 10.0.0.1:18888 /mnt/seaweed     # helper starts seaweed-vfs@10.0.0.1:18888
 #   or persistently:

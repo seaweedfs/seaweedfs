@@ -10,8 +10,8 @@ section: kernel
 maintainer: SeaweedFS <support@seaweedfs.com>
 description: |
   SeaweedFS VFS kernel module (DKMS source). Thin, no networking — the
-  rest lives in the seaweedfs-vfs daemon. DKMS rebuilds it against
-  the running kernel on install and on every kernel upgrade.
+  rest lives in the seaweedfs-vfs daemon. DKMS builds it for
+  the installed kernels on install and on every kernel upgrade.
 license: GPL-2.0
 provides:
   - seaweedfs-vfs-module     # also provided by the precompiled seaweedfs-vfs-kmod-* packages
@@ -47,3 +47,10 @@ contents:
 scripts:
   postinstall: ../scripts/dkms-postinst.sh
   preremove: ../scripts/dkms-prerm.sh
+overrides:
+  rpm:
+    scripts:
+      postinstall: ../scripts/dkms-rpm-post.sh
+rpm:
+  scripts:
+    posttrans: ../scripts/dkms-postinst.sh
