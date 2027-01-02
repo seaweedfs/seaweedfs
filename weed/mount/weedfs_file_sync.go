@@ -177,9 +177,10 @@ func (wfs *WFS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) (code fuse.Statu
 // name, or nowhere when the file is gone. So it waits for the event.
 func (wfs *WFS) flushAndFollow(fh *FileHandle, open FileHandleId, uid, gid uint32, allowAsync bool) fuse.Status {
 	givenUp := fh.givenUp.Load()
+	ctx := withFlushStart(context.Background())
 	for moves := 0; ; moves++ {
 		name := fh.FullPath()
-		code := wfs.doFlush(context.Background(), fh, uid, gid, allowAsync, metadataFlushTimeout)
+		code := wfs.doFlush(ctx, fh, uid, gid, allowAsync, metadataFlushTimeout)
 		// Bytes given up since the first flush, by an append of unknown
 		// outcome here or in a flush in parallel, leave the next one nothing
 		// to store: its success would hide the error. Nor did anybody hear of
@@ -191,6 +192,25 @@ func (wfs *WFS) flushAndFollow(fh *FileHandle, open FileHandleId, uid, gid uint3
 			return code
 		}
 	}
+}
+
+type flushStartKey struct{}
+
+// withFlushStart has all doFlush calls with ctx count -retryTimeLimit from the first
+// commit among them.
+func withFlushStart(ctx context.Context) context.Context {
+	return context.WithValue(ctx, flushStartKey{}, new(time.Time))
+}
+
+func flushStartFrom(ctx context.Context) time.Time {
+	start, _ := ctx.Value(flushStartKey{}).(*time.Time)
+	if start == nil {
+		return time.Now()
+	}
+	if start.IsZero() {
+		*start = time.Now()
+	}
+	return *start
 }
 
 // awaitDirSaved waits for the save of the directory's times that the file's
@@ -295,19 +315,34 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 		return fuse.Status(syscall.ENOSPC)
 	}
 
-	// The attempts share one budget, charged only for their filer calls.
+	start := flushStartFrom(ctx)
+	// The attempts share one budget, charged only for their filer calls. It
+	// has room for a call that is retried until -retryTimeLimit.
 	var commit *commitBudget
 	if metadataTimeout > 0 {
 		commit = &commitBudget{left: metadataTimeout}
+		if left := util.RetryTotalTime - time.Since(start); commit.left < left {
+			commit.left = left
+		}
 	}
 
-	if err := retryMetadataFlushIf(ctx, func() error {
+	retryable := func(err error) bool {
+		refused := isAppendRefusedError(err) && !errors.Is(err, errAppendUnanswered)
+		return !commit.spent() && !isPageUploadError(err) && !isAppendOutcomeError(err) && !refused && !errors.Is(err, errFlushOverQuota) && isRetryableFilerError(err)
+	}
+	// An append is not sent again until -retryTimeLimit by itself, as a create
+	// is. Its attempts go on until then, and not for longer.
+	inTime := func(wait time.Duration) bool { return time.Since(start)+wait < util.RetryTotalTime }
+
+	if err := retryMetadataFlushUntil(ctx, func() error {
 		return wfs.flushMetadataToFiler(ctx, fh, dir, name, uid, gid, commit, publication)
 	}, func(err error) bool {
-		return !commit.spent() && !isPageUploadError(err) && !isAppendOutcomeError(err) && !isAppendRefusedError(err) && !errors.Is(err, errFlushOverQuota) && isRetryableFilerError(err)
-	}, func(nextAttempt, totalAttempts int, backoff time.Duration, err error) {
-		glog.Warningf("%v fh %d flush: retrying metadata flush (attempt %d/%d) after %v: %v",
-			fileFullPath, fh.fh, nextAttempt, totalAttempts, backoff, err)
+		return retryable(err) && (!errors.Is(err, errAppendUnanswered) || util.RetryTotalTime <= 0 || inTime(0))
+	}, func(err error) bool {
+		return retryable(err) && errors.Is(err, errAppendUnanswered) && inTime(util.RetryWaitTime)
+	}, func(nextAttempt, _ int, backoff time.Duration, err error) {
+		glog.Warningf("%v fh %d flush: retrying metadata flush (attempt %d) after %v: %v",
+			fileFullPath, fh.fh, nextAttempt, backoff, err)
 	}); err != nil {
 		if errors.Is(err, errNameLost) {
 			glog.V(1).Infof("%v fh %d flush: %v", fileFullPath, fh.fh, err)
