@@ -38,7 +38,12 @@ func ReadManifestList(manifestList []byte) ([]iceberg.ManifestFile, error) {
 
 // ReadManifestList is like the function ReadManifestList, for a list that is kept
 // together with the files r read before.
-func (r *ManifestReader) ReadManifestList(manifestList []byte) ([]iceberg.ManifestFile, error) {
+func (r *ManifestReader) ReadManifestList(manifestList []byte) (manifests []iceberg.ManifestFile, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			manifests, err = nil, fmt.Errorf("invalid manifest list: panic: %v", r)
+		}
+	}()
 	if err := r.check(manifestList); err != nil {
 		return nil, err
 	}
