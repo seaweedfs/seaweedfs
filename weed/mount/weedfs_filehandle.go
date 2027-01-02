@@ -215,7 +215,7 @@ func (wfs *WFS) lockForWriting(ctx context.Context, fh *FileHandle, path util.Fu
 				locked, err = wfs.askForWriting(askCtx, fh, path)
 			}
 			if locked && fh.dlmUnread.Load() {
-				err = wfs.readAfterLock(ctx, fh, path)
+				err = wfs.readAfterLock(ctx, fh)
 			}
 			fh.dlmAsk.Store(nil)
 			stopped := askCtx.Err() != nil && ctx.Err() == nil
@@ -265,16 +265,22 @@ func (wfs *WFS) askForWriting(ctx context.Context, fh *FileHandle, path util.Ful
 // readAfterLock takes the filer's entry once fh has the lock: the flush of the
 // previous holder may not have reached the local cache, and the lock orders this
 // writer after it. An interrupted read is left to the next write open.
-func (wfs *WFS) readAfterLock(ctx context.Context, fh *FileHandle, path util.FullPath) error {
-	entry, version, err := wfs.lookupFilerEntry(ctx, path)
-	if ctx.Err() != nil {
-		return ctx.Err()
+func (wfs *WFS) readAfterLock(ctx context.Context, fh *FileHandle) error {
+	for {
+		path := fh.FullPath()
+		entry, version, err := wfs.lookupFilerEntry(ctx, path)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if fh.FullPath() != path {
+			continue // renamed meanwhile: path can name another file, or none
+		}
+		if err == nil {
+			fh.installAckedEntry(entry, version.tsNs, version.signature)
+		}
+		fh.dlmUnread.Store(false)
+		return nil
 	}
-	if err == nil {
-		fh.installAckedEntry(entry, version.tsNs, version.signature)
-	}
-	fh.dlmUnread.Store(false)
-	return nil
 }
 
 // giveLock makes lock the distributed lock of fh, unless it holds one, and ends the

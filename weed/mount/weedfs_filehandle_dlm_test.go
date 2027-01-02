@@ -403,3 +403,57 @@ func TestDlmInterruptedReadAfterTheLock(t *testing.T) {
 		t.Error("the lock was not given back at the last close")
 	}
 }
+
+// A rename that comes before or during the read after the lock takes the file to
+// another path. What the old one names by then is not read into the handle.
+func TestDlmReadAfterTheLockOfARenamedFile(t *testing.T) {
+	for _, during := range []bool{false, true} {
+		t.Run(fmt.Sprintf("during the read %v", during), func(t *testing.T) {
+			wfs, filer := newWholeFileLocks(t, "file")
+			inode := wfs.inodeToPath.Lookup("/file", 1, false, false, 90, false)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			rename := func() {
+				wfs.moveRenamedLocally("/file", "/moved", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "moved",
+					Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, Inode: 90, Crtime: 1}}}, inode, "", nil, 0)
+			}
+			opened := make(chan chan FileHandleId, 1)
+			var reads atomic.Int32
+			filer.lookupEntry = func(r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+				size, version := uint64(10), int64(1)
+				if filer.holds("/file") || filer.holds("/moved") {
+					size, version = 20, 2
+					switch reads.Add(1) {
+					case 1:
+						opened <- openToWrite(t, wfs, inode)
+						time.Sleep(300 * time.Millisecond) // the second open waits for the first
+						if !during {
+							rename()
+						}
+						cancel()
+					case 2:
+						if during {
+							rename()
+						}
+					}
+					if r.Name == "file" {
+						size, version = 99, 3 // another file took the name
+					}
+				}
+				return &filer_pb.LookupDirectoryEntryResponse{LogTsNs: version, Entry: &filer_pb.Entry{Name: r.Name,
+					Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, Inode: 90, Crtime: 1, FileSize: size}}}, nil
+			}
+			if _, _, code := wfs.AcquireHandle(ctx, inode, syscall.O_RDWR, 0, 0); code != fuse.EINTR {
+				t.Errorf("interrupted open = %v, want EINTR", code)
+			}
+			second := mustOpen(t, <-opened)
+			if size := wfs.GetHandle(second).GetEntry().GetEntry().Attributes.FileSize; size != 20 {
+				t.Errorf("the handle has a file of %d bytes, want the 20 of the renamed one", size)
+			}
+			wfs.ReleaseHandle(second)
+			if filer.holds("/file") || filer.holds("/moved") {
+				t.Error("a lock was not given back at the last close")
+			}
+		})
+	}
+}
