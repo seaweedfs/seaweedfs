@@ -267,6 +267,18 @@ func TestPlanLocalToRemoteSync(t *testing.T) {
 			fileFilter:        newTestFileFilter("", ""),
 			wantFilesToDelete: []string{"/mnt/dir/x/"},
 		},
+		{
+			name: "force update leaves a file whose content is only on the remote",
+			localFiles: map[string]*filer_pb.Entry{
+				"/mnt/cached":   mountedFile("v1", "cached"),
+				"/mnt/uncached": mountedFile("v1"),
+			},
+			remoteFiles:     map[string]bool{"/mnt/cached": false, "/mnt/uncached": false},
+			dirToCopy:       "/mnt",
+			forceUpdate:     true,
+			fileFilter:      newTestFileFilter("", ""),
+			wantFilesToCopy: []string{"/mnt/cached"},
+		},
 	}
 
 	for _, tt := range tests {
