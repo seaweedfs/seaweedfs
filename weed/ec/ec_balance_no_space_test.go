@@ -370,6 +370,44 @@ func TestEcBalanceSpreadsOverHddBesideManySsds(t *testing.T) {
 	}
 }
 
+// An encode can leave its shards on servers without a disk of the target type.
+// They are to give shards away, and not to get some of each other.
+func TestEcBalanceSendsNothingToServerWithoutTheDiskType(t *testing.T) {
+	for _, tc := range []struct {
+		from, to types.DiskType
+	}{{types.HardDriveType, types.SsdType}, {types.SsdType, types.HardDriveType}} {
+		rack := func(id string, nodes ...*master_pb.DataNodeInfo) *master_pb.RackInfo {
+			return &master_pb.RackInfo{Id: id, DataNodeInfos: nodes}
+		}
+		node := func(id string, diskType types.DiskType) *master_pb.DataNodeInfo {
+			if diskType == types.SsdType {
+				return mixedDiskNode(id, -1, 1)
+			}
+			return mixedDiskNode(id, 100, 0)
+		}
+		src1, src2 := node("src1:8080", tc.from), node("src2:8080", tc.from)
+		for i, dn := range []*master_pb.DataNodeInfo{src1, src2} {
+			dn.DiskInfos[string(tc.from)].EcShardInfos = []*master_pb.VolumeEcShardInformationMessage{{
+				Id: uint32(i + 1), Collection: "c1", DiskType: string(tc.from), EcIndexBits: 1<<erasure_coding.TotalShardsCount - 1}}
+		}
+		topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{Id: "dc1", RackInfos: []*master_pb.RackInfo{
+			rack("r1", src1, src2), rack("r2", node("dst1:8080", tc.to)), rack("r3", node("dst2:8080", tc.to))}}}}
+
+		nodes, _ := CollectEcVolumeServersByDc(topo, "", tc.to)
+		migrating := map[uint32]bool{1: true, 2: true}
+		planned, volumeRatio, _ := toBalancerTopology(nodes, []string{"c1"}, tc.to, migrating, migrating, nil, nil)
+		moves := ecbalancer.Plan(planned, ecbalancer.Options{DiskType: string(tc.to), Ratio: defaultECRatio, VolumeRatio: volumeRatio})
+		if len(moves) == 0 {
+			t.Errorf("%s to %s: no shard was moved", tc.from.ReadableString(), tc.to.ReadableString())
+		}
+		for _, m := range moves {
+			if m.TargetNode == "src1:8080" || m.TargetNode == "src2:8080" {
+				t.Errorf("%s to %s: shard %d.%d is sent to %s", tc.from.ReadableString(), tc.to.ReadableString(), m.VolumeID, m.ShardID, m.TargetNode)
+			}
+		}
+	}
+}
+
 // TestEcBalanceNoReceivingTargetFails surfaces the refusal when every
 // destination that could take a shard has rejected a copy, rather than
 // reporting success for a plan that moved nothing.
