@@ -34,7 +34,7 @@ import (
 //	isRenamed, nameTaken,
 //	linkRefresh, linkedAt
 //	truncatedBy, createFlags,   dropped: only an unpublished create goes by them, which does not cross.
-//	createdIn
+//	createGid, createdIn
 //	contentType                 crosses: the mime the next flush stamps.
 //	sinceBase                   crosses its scalars (truncatedTo, rewrote) when it still marks the
 //	                            current base; empty of failed-flush folds, sent chunks and sent

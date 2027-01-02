@@ -128,6 +128,9 @@ type FileHandle struct {
 	// createFlags are the flags of the open that made this unpublished create: they
 	// decide whether it takes a file made at its name since. See openStored.
 	createFlags uint32
+	// createGid is the group of who made this unpublished create: the file may have
+	// that of its directory, see inheritGroup.
+	createGid uint32
 	// createdIn is the directory this unpublished create was made in, by its inode
 	// for the kernel: the file goes along when another client renames it, see
 	// followDirectory.
@@ -844,7 +847,7 @@ func (fh *FileHandle) setAuthoritativeBase(base *filer_pb.Entry) {
 func (fh *FileHandle) installCreated(entry *filer_pb.Entry, deferred bool, in *fuse.CreateIn) {
 	fh.sseCreate = nil
 	fh.truncatedBy = createTruncatedBy(in)
-	fh.createFlags = in.Flags
+	fh.createFlags, fh.createGid = in.Flags, in.Gid
 	fh.createdIn.Store(in.NodeId)
 	fh.dirtyMetadata.Store(deferred)
 	if deferred {

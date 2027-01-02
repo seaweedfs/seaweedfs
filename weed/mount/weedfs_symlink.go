@@ -33,6 +33,10 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 	if code := wfs.mayMakeNameIn(context.Background(), header.NodeId, dirPath); code != fuse.OK {
 		return code
 	}
+	parentEntry, _, code := wfs.maybeLoadEntry(context.Background(), dirPath)
+	if code != fuse.OK {
+		return code
+	}
 	entryFullPath := dirPath.Child(name)
 
 	createTime := time.Now()
@@ -69,6 +73,7 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 		OExcl: true,
 	}
 
+	inheritGroup(parentEntry, request.Entry)
 	wfs.markIndexed(request.Entry.Attributes)
 	wfs.mapPbIdFromLocalToFiler(request.Entry)
 
