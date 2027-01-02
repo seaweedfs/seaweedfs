@@ -635,14 +635,14 @@ func TestBlock12AttackRule2_SettlerLossStopsGuestIO(t *testing.T) {
 	case g.answered != nil && g.at <= bound:
 	case g.answered != nil:
 		t.Errorf("the guest's refusal (%v) completed %s after the loop began, past the %s bound", g.answered, g.at, bound)
-	case connectionClosed(g.other) && code == 75 && u.cur.has("binding_lost"):
+	case connectionClosed(g.other) && g.at <= bound && code == 75 && u.cur.has("binding_lost"):
 		// The exit came first. It closes the guest's connection before it stops the
 		// writes in progress, so that none is answered as failed for good
 		// (core/frontend/nvme/target.go, handleConn): the command in flight then
 		// has no answer, and the guest counts it as not done.
 		t.Logf("the process exited binding_lost with a guest command in flight, and closed its connection: %v", g.other)
 	case g.other != nil:
-		t.Errorf("the guest's I/O ended without an answered refusal: %v (a timeout, a malformed reply, or a disconnect without the exit binding_lost is not a refusal)", g.other)
+		t.Errorf("the guest's I/O ended after %s without an answered refusal: %v (a timeout, a malformed reply, or a disconnect past the %s bound or without the exit binding_lost is not a refusal)", g.at, g.other, bound)
 	default:
 		t.Errorf("the guest's I/O was never refused within %s after the binding was lost (%d flushes acknowledged)", bound, g.acked)
 	}
