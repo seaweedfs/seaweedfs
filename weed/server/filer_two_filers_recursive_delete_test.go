@@ -183,6 +183,44 @@ func TestFileDeletedWhileItIsAnnouncedOnceMore(t *testing.T) {
 	}
 }
 
+// Another filer makes a folder with a file in it where the delete has already listed the
+// folders. Both are deleted with the others.
+func TestFolderMadeWhereAnotherFilerDeletesAllFolders(t *testing.T) {
+	ctx := context.Background()
+	for _, late := range []util.FullPath{"/ckpt/run/new/late", "/ckpt/run/a/new/late", "/ckpt/run/a/b2/new/late"} {
+		t.Run(string(late), func(t *testing.T) {
+			queue := &captureQueue{}
+			swapNotificationQueue(t, queue)
+			shared := newRenameTestStore()
+			h := newRacingFilers(t, shared)
+			h.a.filer.SetStoreShared(func() bool { return true })
+			create := func(path util.FullPath) {
+				if resp, err := h.b.CreateEntry(ctx, raceTestCreateRequest(path, false)); err != nil || resp.Error != "" {
+					t.Errorf("create %s: %v %v", path, err, resp)
+				}
+			}
+			for _, p := range []util.FullPath{"/ckpt/run/f", "/ckpt/run/a/f", "/ckpt/run/a/b/f"} {
+				create(p)
+			}
+			h.a.filer.Store = filer.NewFilerStoreWrapper(&emptyingStore{racingStore: &racingStore{shared}, folder: "/ckpt/run/a/b", act: func() { create(late) }})
+
+			resp, err := h.a.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: "/ckpt", Name: "run", IsRecursive: true, IsDeleteData: true})
+			if err != nil || resp.Error != "" {
+				t.Fatalf("delete: %v %v", err, resp)
+			}
+
+			for p := range shared.entries {
+				if strings.HasPrefix(p, "/ckpt/") {
+					t.Errorf("%s is still stored", p)
+				}
+			}
+			if has := followed(queue.snapshot()); len(has) != 1 || !has["/ckpt"] {
+				t.Errorf("who follows the events has %v, want /ckpt", has)
+			}
+		})
+	}
+}
+
 // A file that is created in a bucket while it is deleted goes with the bucket.
 func TestFileCreatedInABucketThatAnotherFilerDeletes(t *testing.T) {
 	ctx := context.Background()

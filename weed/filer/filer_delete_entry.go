@@ -580,8 +580,14 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 			indexed = append(indexed, &Entry{FullPath: sub.FullPath, Attr: Attr{Inode: sub.Inode, Indexed: true, IndexedFromRoot: sub.IndexedFromRoot}})
 		}
 	}
-	// the folders below that were emptied
+	// the folders below that were emptied, for another look
 	var emptied []*Entry
+	looksAgain := isRecursive && ctx.Value(bucketDeleteKey{}) == nil && f.othersWriteToStore(ctx)
+	// Another filer can make a folder here while the walk is in those below. The
+	// sweep takes only the folder's own entry, so the walk ends when a listing has
+	// no new one, or after a few: somebody can go on making them.
+	var walked map[util.FullPath]bool
+	listings := 0
 	// why the first folder below that is not empty yet could not be emptied
 	var leftBelow error
 	lastFileName := ""
@@ -608,6 +614,9 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 
 			for _, sub := range entries {
 				_, lastFileName = path.Split(string(sub.FullPath))
+				if walked != nil && (!sub.IsDirectory() || walked[sub.FullPath]) {
+					continue
+				}
 				if leftBelow != nil && !sub.IsDirectory() {
 					// it stays for the next delete, so nobody is told that it is gone
 					continue
@@ -639,8 +648,8 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 					if err == nil && len(sub.HardLinkId) == 0 {
 						collectChunks(sub)
 					}
-					if err == nil && isRecursive && ctx.Value(bucketDeleteKey{}) == nil {
-						emptied = append(emptied, sub)
+					if err == nil && looksAgain {
+						emptied = append(emptied, &Entry{FullPath: sub.FullPath, Attr: sub.Attr})
 					}
 				} else {
 					if !isFromOtherCluster && !keepsRemoteObject(ctx) {
@@ -689,7 +698,16 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 			}
 
 			if len(entries) < PaginationSize {
-				break
+				listings++
+				// an upload has no folders
+				if !looksAgain || children != nil || leftBelow != nil || len(walked) == len(emptied) || listings > 3 {
+					break
+				}
+				walked = make(map[util.FullPath]bool, len(emptied))
+				for _, sub := range emptied {
+					walked[sub.FullPath] = true
+				}
+				lastFileName = ""
 			}
 		}
 	}
@@ -782,13 +800,18 @@ func (f *Filer) SetStoreShared(shared func() bool) {
 	f.storeShared = shared
 }
 
+// othersWriteToStore reports whether another filer can write to the store during a delete.
+func (f *Filer) othersWriteToStore(ctx context.Context) bool {
+	return f.storeShared != nil && ctx.Value(storeTransactionKey{}) == nil && f.storeShared()
+}
+
 // putBackFoldersWrittenTo is keepFolderWrittenTo for the folders that a recursive delete
 // has removed. Another filer on the store can have written an entry to one of them after it
 // was emptied and before it was gone, and found the folder still there. The folder is made
 // again for such an entry, without the object that it may have been. When the folder above
 // goes next, that is put back in turn, as it is not empty then.
 func (f *Filer) putBackFoldersWrittenTo(ctx context.Context, folders []*Entry) (putBack bool) {
-	if len(folders) == 0 || f.storeShared == nil || !f.storeShared() || ctx.Value(storeTransactionKey{}) != nil {
+	if len(folders) == 0 || !f.othersWriteToStore(ctx) {
 		return false
 	}
 	var written atomic.Bool
