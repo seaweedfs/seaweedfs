@@ -142,8 +142,12 @@ func DoEcDecode(env *Env, topoInfo *master_pb.TopologyInfo, collection string, v
 
 	// delete the previous ec shards
 	err = unmountAndDeleteEcShardsWithPrefix("deleteDecodedEcShards", env.GrpcDialOption, collection, nodeToEcShardsInfo, vid)
+	// Not before: the mark rewrites the .vif that the shards on the target share.
+	if markErr := volume_move.NewMover(env.GrpcDialOption).MarkVolumeWritable(context.Background(), vid, targetNodeLocation, true, false); markErr != nil {
+		err = errors.Join(err, fmt.Errorf("mark the decoded volume on %s writable: %w", targetNodeLocation, markErr))
+	}
 	if err != nil {
-		return fmt.Errorf("delete ec shards for volume %d: %v", vid, err)
+		return fmt.Errorf("delete ec shards for volume %d: %w", vid, err)
 	}
 	if diskUsageState != nil {
 		diskUsageState.applyDecode(targetNodeLocation, originalShardCounts, true)
@@ -155,7 +159,8 @@ func DoEcDecode(env *Env, topoInfo *master_pb.TopologyInfo, collection string, v
 // finishDeletesOfDecodedVolume unmounts the shards, so that no delete can be
 // added to their journals, and repeats all journaled deletes in the decoded
 // volume; most are done there already. If that fails, it mounts the shards again
-// and deletes the decoded volume, so that the decode can be repeated.
+// and deletes the decoded volume, so that the decode can be repeated. The
+// decoded volume takes no writes from here on, as they would go with it.
 func finishDeletesOfDecodedVolume(grpcDialOption grpc.DialOption, target pb.ServerAddress, nodeToShardsInfo map[pb.ServerAddress]*erasure_coding.ShardsInfo, collection string, vid needle.VolumeId) (err error) {
 	var unmounted []pb.ServerAddress
 	defer func() {
@@ -181,6 +186,15 @@ func finishDeletesOfDecodedVolume(grpcDialOption grpc.DialOption, target pb.Serv
 		err = fmt.Errorf("%w; the ec shards are mounted again, repeat ec.decode", err)
 	}()
 
+	if err := operation.WithVolumeServerClient(false, target, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+		_, err := client.VolumeMarkReadonly(context.Background(), &volume_server_pb.VolumeMarkReadonlyRequest{
+			VolumeId:  uint32(vid),
+			CanDelete: true,
+		})
+		return err
+	}); err != nil {
+		return fmt.Errorf("stop writes to the decoded volume on %s: %w", target, err)
+	}
 	for location, si := range nodeToShardsInfo {
 		if err := UnmountEcShards(grpcDialOption, vid, location, si.Ids()); err != nil {
 			return fmt.Errorf("unmount ec shards %v on %s: %w", si.Ids(), location, err)

@@ -30,6 +30,8 @@ type decodingVolumeServer struct {
 	unsynced []string // deleted in the decoded volume
 	deleted  []string // the same, and on disk
 	syncs    int
+	readonly bool // the decoded volume takes no writes
+	exposed  bool // shards were unmounted while it took some
 	purged   bool
 
 	failMounts    bool
@@ -62,6 +64,22 @@ func (s *decodingVolumeServer) VolumeMount(context.Context, *volume_server_pb.Vo
 	return &volume_server_pb.VolumeMountResponse{}, nil
 }
 
+func (s *decodingVolumeServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.readonly = req.CanDelete && !req.Persist
+	return &volume_server_pb.VolumeMarkReadonlyResponse{}, nil
+}
+
+func (s *decodingVolumeServer) VolumeMarkWritable(context.Context, *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.purged { // it rewrites the .vif of the shards
+		s.readonly = false
+	}
+	return &volume_server_pb.VolumeMarkWritableResponse{}, nil
+}
+
 func (s *decodingVolumeServer) ReadVolumeFileStatus(context.Context, *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
 	return &volume_server_pb.ReadVolumeFileStatusResponse{DatFileSize: 1024, IdxFileSize: 16}, nil
 }
@@ -70,6 +88,7 @@ func (s *decodingVolumeServer) VolumeEcShardsUnmount(context.Context, *volume_se
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.mounted {
+		s.exposed = s.exposed || !s.readonly
 		s.journal = append(s.journal, 3)
 		s.mounted = false
 	}
@@ -163,6 +182,9 @@ func TestEcDecodeKeepsTheDeletesTakenWhileItRuns(t *testing.T) {
 	}
 	if server.syncs != 1 {
 		t.Errorf("%d synced deletes, want 1 for all", server.syncs)
+	}
+	if server.exposed || server.readonly {
+		t.Errorf("took writes that a failure would have lost: %v, read-only afterwards: %v, want neither", server.exposed, server.readonly)
 	}
 }
 
