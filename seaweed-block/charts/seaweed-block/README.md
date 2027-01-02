@@ -86,16 +86,16 @@ and until it is gone no replica of any volume starts. What to do about it:
 
 - Blockmaster runs on a wrong, empty or older directory: start it on the
   directory that has the volumes.
-- The volume was deleted just before blockmaster stopped, or while it had no
-  record of it, or it is from before volumes had a `--layout-id`: delete the
-  Deployment.
+- The volume was deleted, but just before blockmaster stopped, or while it had no
+  record of it, or the volume was from before there was a `--layout-id`: delete
+  the Deployment.
 - The volume has a record, but not this replica, for example after it was moved:
   look first where it runs now. Delete the Deployment only if it is not the one in
   use.
 
-It looks only at the namespace of the release (`--launcher-namespace`). If you
-change it, move or delete the old Deployments first: a new volume can get their
-ports.
+It looks only at the namespace of the release (`--launcher-namespace`). To
+change it, stop blockmaster, move or delete the old Deployments, and start it with
+the new one: a new volume can get their ports.
 
 Install into the namespace that holds the TLS Secrets:
 
