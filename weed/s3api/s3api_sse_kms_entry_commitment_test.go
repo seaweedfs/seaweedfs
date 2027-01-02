@@ -20,7 +20,7 @@ func TestSSEKMSChunksUseEntryKeyCommitment(t *testing.T) {
 	t.Cleanup(func() { SetRequireKeyCommitment(prev) })
 
 	plaintext := bytes.Repeat([]byte("0123456789abcdef"), 8)
-	encrypted, key, err := CreateSSEKMSEncryptedReaderWithBucketKey(bytes.NewReader(plaintext), kmsKey.KeyID, BuildEncryptionContext("b", "o", false), false)
+	encrypted, key, err := CreateSSEKMSEncryptedReaderWithBucketKey(context.Background(), bytes.NewReader(plaintext), kmsKey.KeyID, BuildEncryptionContext("b", "o", false), false)
 	if err != nil {
 		t.Fatal(err)
 	}

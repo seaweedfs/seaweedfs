@@ -21,8 +21,10 @@ import (
 	icebergmanifest "github.com/apache/iceberg-go"
 	"github.com/gorilla/mux"
 	"github.com/linkedin/goavro/v2"
+	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/twmb/avro"
 	"github.com/twmb/avro/ocf"
 	"google.golang.org/grpc"
@@ -859,5 +861,79 @@ func TestReadFromAHangingVolumeServerEnds(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the read goes on after its context has ended")
+	}
+}
+
+// hangingKMS answers nothing until the context of a call or the test ends.
+type hangingKMS struct {
+	kms.KMSProvider
+	finished <-chan struct{}
+}
+
+func (h hangingKMS) wait(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-h.finished:
+		return errors.New("the test has ended")
+	}
+}
+
+func (h hangingKMS) GenerateDataKey(ctx context.Context, _ *kms.GenerateDataKeyRequest) (*kms.GenerateDataKeyResponse, error) {
+	return nil, h.wait(ctx)
+}
+
+func (h hangingKMS) Decrypt(ctx context.Context, _ *kms.DecryptRequest) (*kms.DecryptResponse, error) {
+	return nil, h.wait(ctx)
+}
+
+// encryptingFiler is a filer whose gateway encrypts table files with the KMS.
+type encryptingFiler struct{ *memFiler }
+
+func (encryptingFiler) EncryptTableFile(ctx context.Context, _, _ string, content []byte) ([]byte, func(*filer_pb.Entry) error, error) {
+	_, _, err := s3_sse.CreateSSEKMSEncryptedReaderWithBucketKey(ctx, bytes.NewReader(content), "key", nil, false)
+	return nil, nil, err
+}
+
+func TestManifestOnAHangingKMSEndsWithItsContext(t *testing.T) {
+	finished := make(chan struct{})
+	previous := kms.GetGlobalKMS()
+	kms.SetGlobalKMSProvider(hangingKMS{finished: finished})
+	defer kms.SetGlobalKMSProvider(previous)
+	defer close(finished)
+	key, err := s3_sse.SerializeSSEKMSMetadata(&s3_sse.SSEKMSKey{KeyID: "key", EncryptedDataKey: []byte("wrapped"), IV: make([]byte, s3_constants.AESBlockSize)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := encryptingFiler{newMemFiler()}
+	files.seed(metadataDirPath("lake", "ns/t")+"/m.avro", &filer_pb.Entry{Name: "m.avro", Content: []byte("sealed"), Extended: map[string][]byte{s3_constants.SeaweedFSSSEKMSKey: key}})
+	store := &serverManifestStore{
+		server:        &Server{filerClient: files},
+		tableLocation: "s3://lake/ns/t",
+		mayRead:       func(string, string, map[string][]byte) bool { return true },
+	}
+	for name, call := range map[string]func(ctx context.Context) error{
+		"load": func(ctx context.Context) error {
+			_, _, err := store.loadFile(ctx, "s3://lake/ns/t/metadata/m.avro")
+			return err
+		},
+		"save": func(ctx context.Context) error {
+			return store.saveFile(ctx, "s3://lake/ns/t/metadata/n.avro", []byte("x"), nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- call(ctx) }()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("%s: %v", name, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the KMS call goes on after its context has ended")
+			}
+		})
 	}
 }
