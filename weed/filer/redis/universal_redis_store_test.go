@@ -284,7 +284,8 @@ func TestRemoveOrphanedDirectoryListMemberKeepsRecreatedEntry(t *testing.T) {
 	}
 }
 
-// failingCommands fails the next commands of one name before they reach redis.
+// failingCommands fails the next commands of one name before they reach redis,
+// and the next pipelines that start with one.
 type failingCommands struct {
 	name string
 	left atomic.Int32
@@ -293,7 +294,16 @@ type failingCommands struct {
 func (h *failingCommands) DialHook(next redis.DialHook) redis.DialHook { return next }
 
 func (h *failingCommands) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
-	return next
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		if cmds[0].Name() == h.name && h.left.Add(-1) >= 0 {
+			err := errors.New("connection reset by peer")
+			for _, cmd := range cmds {
+				cmd.SetErr(err)
+			}
+			return err
+		}
+		return next(ctx, cmds)
+	}
 }
 
 func (h *failingCommands) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
@@ -465,8 +475,9 @@ func TestListDirectoryEntriesExpiresAnEntryAsTheFilerDoes(t *testing.T) {
 	}
 }
 
-// afterCommand runs do once, right after the next command of one name. The store
-// sees what do returns as the outcome; again sends the command another time.
+// afterCommand runs do once, right after the next command of one name, sent alone
+// or first in a pipeline. The store sees what do returns as the outcome; again
+// sends the command another time.
 type afterCommand struct {
 	failingCommands
 	do   func(again func() error) error
@@ -479,6 +490,19 @@ func (h *afterCommand) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 		if cmd.Name() == h.name && h.done.CompareAndSwap(false, true) {
 			err = h.do(func() error { return next(ctx, cmd) })
 			cmd.SetErr(err)
+		}
+		return err
+	}
+}
+
+func (h *afterCommand) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		err := next(ctx, cmds)
+		if cmds[0].Name() == h.name && h.done.CompareAndSwap(false, true) {
+			err = h.do(func() error { return next(ctx, cmds) })
+			for _, cmd := range cmds {
+				cmd.SetErr(err)
+			}
 		}
 		return err
 	}
@@ -546,6 +570,68 @@ func TestDeleteFolderChildrenKeepsTheNamesOfNewEntries(t *testing.T) {
 
 			if names := listNames(t, store, dir); !slices.Equal(names, []string{tc.created}) {
 				t.Fatalf("listed %v, want [%s]", names, tc.created)
+			}
+		})
+	}
+}
+
+// A value whose name is gone is in redis for good, so the names stay listed also
+// when redis fails after the values were dropped.
+func TestDeleteFolderChildrenKeepsTheNamesWhenRedisFails(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		lost    string // the command whose reply is lost after that
+		refused string // the command redis does not get after that
+	}{
+		{name: "the reply to the removal lost", lost: "srem"},
+		{name: "the check after the removal failed", refused: "exists"},
+		{name: "the names not put back at once", refused: "sadd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dir := newTestStore(t)
+			insertTestEntry(t, store, dir.Child("old"))
+			lost := &afterCommand{failingCommands: failingCommands{name: tc.lost}, do: func(func() error) error { return io.EOF }}
+			store.Client.AddHook(lost)
+			refused := &failingCommands{name: tc.refused}
+			store.Client.AddHook(refused)
+			store.Client.AddHook(&afterCommand{failingCommands: failingCommands{name: "del"}, do: func(func() error) error {
+				insertTestEntry(t, store, dir.Child("old"))
+				refused.left.Store(1)
+				return nil
+			}})
+
+			if err := store.DeleteFolderChildren(context.Background(), dir); err == nil {
+				t.Fatal("DeleteFolderChildren succeeded, want the failure reported")
+			}
+
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+				if names := listNames(t, store, dir); slices.Equal(names, []string{"old"}) {
+					return
+				} else if time.Now().After(deadline) {
+					t.Fatalf("listed %v, want [old]", names)
+				}
+			}
+		})
+	}
+}
+
+func TestDeleteFolderChildrenInBatches(t *testing.T) {
+	for _, count := range []int{1, childDeleteBatchSize, 2*childDeleteBatchSize + 1} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			store, dir := newTestStore(t)
+			ctx := context.Background()
+			keys := []string{genDirectoryListKey(string(dir))}
+			for i := range count {
+				path := dir.Child(fmt.Sprintf("f%06d", i))
+				insertTestEntry(t, store, path)
+				keys = append(keys, string(path))
+			}
+
+			if err := store.DeleteFolderChildren(ctx, dir); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := store.Client.Exists(ctx, keys...).Result(); err != nil || n != 0 {
+				t.Errorf("%d of %d keys are left, %v", n, len(keys), err)
 			}
 		})
 	}
