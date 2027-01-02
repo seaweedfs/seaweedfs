@@ -256,7 +256,7 @@ func (wfs *WFS) routedSetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status 
 func (wfs *WFS) routedLock(cancel <-chan struct{}, in *fuse.LkIn, wait bool) fuse.Status {
 	lk := wfs.posixRangeFromLkIn(in)
 	holder := lockHolder{inode: in.NodeId, owner: lk.Owner, flock: lk.IsFlock}
-	wfs.storeLockedFile(in, holder, lk)
+	wfs.storeLockedFile(&in.InHeader, holder, lk)
 	if lk.Type == posixlock.Unlock {
 		// If the filer does not hear of it, it is told again. That is no error for the
 		// program, which is through with the lock.
@@ -411,7 +411,7 @@ func (wfs *WFS) changeUnder(holder lockHolder, key string, lk posixlock.Range) (
 // was written under a write lock that lk gives up, for the next one who gets the lock to
 // read, and a file that is new, or else another machine makes and locks one of its own.
 // As with NFS, the lock call does not fail with it: an fsync or the close tells.
-func (wfs *WFS) storeLockedFile(in *fuse.LkIn, holder lockHolder, lk posixlock.Range) {
+func (wfs *WFS) storeLockedFile(in *fuse.InHeader, holder lockHolder, lk posixlock.Range) {
 	if !wfs.sharedFileLocks() {
 		return
 	}

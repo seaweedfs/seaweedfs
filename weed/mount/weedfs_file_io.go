@@ -586,10 +586,16 @@ func (wfs *WFS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {
 	// not pin a dead holder's lock in the table. The kernel only reports a
 	// lock_owner for flock holders, so OFD and leftover POSIX locks are
 	// drained through the owners recorded for this open's fh value.
+	// With -dlm.locks a write lock waits for the file: the kernel writes the pages of
+	// a shared mapping after the last Flush, and the next holder is to find them.
 	if in.ReleaseFlags&fuse.FUSE_RELEASE_FLOCK_UNLOCK != 0 {
+		holder := lockHolder{inode: in.NodeId, owner: in.LockOwner, flock: true}
+		wfs.storeLockedFile(&in.InHeader, holder, holder.everyLock(wfs.posixSid))
 		wfs.releaseFlockOwner(in.NodeId, in.LockOwner, in.Fh)
 	}
 	for owner := range wfs.fhLocks.pop(in.Fh) {
+		holder := lockHolder{inode: in.NodeId, owner: owner}
+		wfs.storeLockedFile(&in.InHeader, holder, holder.everyLock(wfs.posixSid))
 		wfs.releasePosixOwner(in.NodeId, owner, in.Fh)
 	}
 	// Flush is usually sent before Release, but the FUSE protocol does not

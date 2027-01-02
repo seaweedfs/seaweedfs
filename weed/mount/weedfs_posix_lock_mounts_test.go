@@ -1563,6 +1563,36 @@ func TestUnlockLeavesALostAppendToTheClose(t *testing.T) {
 	wantStatus(t, "close", a.Flush(nil, flush), fuse.EIO)
 }
 
+// The kernel writes the pages of a shared mapping after the Flush of the close, and
+// then sends the Release, which gives the locks up.
+func TestReleaseStoresTheFileFirst(t *testing.T) {
+	for name, lock := range map[string]func(m lockTestMount) fuse.Status{
+		"flock":   func(m lockTestMount) fuse.Status { return m.flock(f_WRLCK, 7) },
+		"a range": func(m lockTestMount) fuse.Status { return m.lockf(f_WRLCK, 7, 10, 19) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake, a, _ := openSharedLockTestFile(t)
+			wantStatus(t, "lock", lock(a), fuse.OK)
+			writeUnstored(a.fh)
+			fake.asked()
+			fake.set(func() {
+				fake.before = func(r *filer_pb.PosixLockRequest) (*filer_pb.PosixLockResponse, error) {
+					if stored := fake.stored("tmp"); len(stored.Chunks) != 2 || r.ChangedTsNs != stored.CommitTsNs {
+						t.Errorf("%v names the change %d with %d chunks stored at %d, the program wrote 2", r.Op, r.ChangedTsNs, len(stored.Chunks), stored.CommitTsNs)
+					}
+					return nil, nil
+				}
+			})
+			release := &fuse.ReleaseIn{InHeader: rootCaller(), Fh: uint64(a.fh.fh), LockOwner: 7, ReleaseFlags: fuse.FUSE_RELEASE_FLOCK_UNLOCK}
+			release.NodeId = a.fh.inode
+			a.Release(nil, release)
+			if asked := fake.asked(); !slices.Equal(asked, []string{"UNLOCK /tmp"}) {
+				t.Errorf("%v, want one unlock", asked)
+			}
+		})
+	}
+}
+
 // The filer did not hear of an unlock, and so neither of the change, before the handover.
 func TestHandoverTakesAChangeAlongThatWasNotTold(t *testing.T) {
 	fake, a, b := openSharedLockTestFile(t)
