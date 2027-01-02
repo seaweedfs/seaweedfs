@@ -24,11 +24,13 @@ import (
 // being generated, and another one right before its shards are unmounted.
 type decodingVolumeServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
-	mu      sync.Mutex
-	journal []types.NeedleId
-	mounted bool
-	deleted []string // in the decoded volume
-	purged  bool
+	mu       sync.Mutex
+	journal  []types.NeedleId
+	mounted  bool
+	unsynced []string // deleted in the decoded volume
+	deleted  []string // the same, and on disk
+	syncs    int
+	purged   bool
 
 	failMounts    bool
 	failJournal   bool
@@ -98,8 +100,17 @@ func (s *decodingVolumeServer) VolumeDelete(context.Context, *volume_server_pb.V
 func (s *decodingVolumeServer) BatchDelete(_ context.Context, req *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.purged && req.Fsync { // the journals go next
-		s.deleted = append(s.deleted, req.FileIds...)
+	if s.purged {
+		return &volume_server_pb.BatchDeleteResponse{}, nil
+	}
+	for _, fileId := range req.FileIds {
+		if !slices.Contains(s.unsynced, fileId) {
+			s.unsynced = append(s.unsynced, fileId)
+		}
+	}
+	if req.Fsync {
+		s.syncs += len(req.FileIds)
+		s.deleted = slices.Clone(s.unsynced)
 	}
 	return &volume_server_pb.BatchDeleteResponse{}, nil
 }
@@ -150,6 +161,9 @@ func TestEcDecodeKeepsTheDeletesTakenWhileItRuns(t *testing.T) {
 	if !server.purged {
 		t.Error("the ec shards were not deleted")
 	}
+	if server.syncs != 1 {
+		t.Errorf("%d synced deletes, want 1 for all", server.syncs)
+	}
 }
 
 // A journal that could not be read for certain must not be deleted by the next
@@ -176,15 +190,18 @@ func TestEcDecodeMountsTheShardsOfTheOtherServersAgain(t *testing.T) {
 	servers := []*decodingVolumeServer{{mounted: true, failJournal: true}, {mounted: true, failMounts: true}, {mounted: true}}
 	holders := make(map[pb.ServerAddress]*erasure_coding.ShardsInfo)
 	var env *Env
+	var target pb.ServerAddress
 	for _, server := range servers {
 		var topology *master_pb.TopologyInfo
 		env, topology = startDecodingVolumeServer(t, server)
 		shards, _ := collectEcNodeShardsInfo(topology, 5)
 		maps.Copy(holders, shards)
+		for target = range shards {
+		}
 	}
 	for range 10 { // the servers are in a map
 		servers[0].mounted, servers[2].mounted = true, true
-		if err := finishDeletesOfDecodedVolume(env.GrpcDialOption, "127.0.0.1:1.1", holders, "", 5); err == nil {
+		if err := finishDeletesOfDecodedVolume(env.GrpcDialOption, target, holders, "", 5); err == nil {
 			t.Fatal("no error")
 		}
 		if !servers[0].mounted || !servers[2].mounted || servers[1].mounted {

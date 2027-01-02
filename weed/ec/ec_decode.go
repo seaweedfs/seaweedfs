@@ -235,13 +235,13 @@ func deleteJournaledNeedles(grpcDialOption grpc.DialOption, server pb.ServerAddr
 	for id := range deleted {
 		fileIds = append(fileIds, needle.NewFileId(vid, uint64(id), 0).String())
 	}
-	for batch := range slices.Chunk(fileIds, 1000) {
+	deleteBatch := func(batch []string, fsync bool) error {
 		if err := operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
 			resp, err := client.BatchDelete(context.Background(), &volume_server_pb.BatchDeleteRequest{
 				FileIds:          batch,
 				SkipCookieCheck:  true, // a journal has no cookies
 				SkipReplicaCheck: true, // the caller sees to every copy
-				Fsync:            true, // the journals are deleted next
+				Fsync:            fsync,
 			})
 			if err != nil {
 				return err
@@ -255,8 +255,19 @@ func deleteJournaledNeedles(grpcDialOption grpc.DialOption, server pb.ServerAddr
 		}); err != nil {
 			return fmt.Errorf("repeat %d journaled deletes on %s: %w", len(fileIds), server, err)
 		}
+		return nil
 	}
-	return nil
+	for batch := range slices.Chunk(fileIds, 1000) {
+		if err := deleteBatch(batch, false); err != nil {
+			return err
+		}
+	}
+	if len(fileIds) == 0 {
+		return nil
+	}
+	// The journals are deleted next. A synced delete syncs the whole volume, also
+	// for a needle that is deleted already; syncing each would take far longer.
+	return deleteBatch(fileIds[:1], true)
 }
 
 func isEcDecodeEmptyVolumeErr(err error) bool {
