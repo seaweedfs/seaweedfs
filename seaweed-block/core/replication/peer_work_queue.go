@@ -29,6 +29,10 @@ var (
 // frame for the whole window is.
 const peerQueueNoProgress = 10 * time.Second
 
+// barrierBatchBytes bounds the writes that a barrier lets go first to be one
+// with the barriers behind them (runBarriers).
+const barrierBatchBytes = 256 << 10
+
 type peerWorkKind uint8
 
 const (
@@ -73,7 +77,8 @@ type peerWorkQueueOps struct {
 }
 
 // peerWorkQueue is one lineage-scoped, bounded FIFO. Writes and barriers share
-// the same worker so a barrier can never overtake an earlier write.
+// the same worker so a barrier can never overtake an earlier write; barriers
+// queued together go to the peer as one (runBarriers).
 type peerWorkQueue struct {
 	peerID string
 	ops    peerWorkQueueOps
@@ -92,6 +97,7 @@ type peerWorkQueue struct {
 	// sent - len(jobs) is, under mu, exactly the jobs the worker has taken
 	// off jobs (published or not): the queue's progress.
 	sent        uint64
+	barriers    int   // the barriers in jobs, under mu
 	saturating  bool  // saturate decided and is invalidating the peer, under mu
 	saturateErr error // the saturation error, set with saturating
 	noProgress  time.Duration
@@ -227,6 +233,9 @@ func (q *peerWorkQueue) tryEnqueue(work peerWork) (depth int, full bool, err err
 	select {
 	case q.jobs <- work:
 		q.sent++
+		if work.kind == peerWorkBarrier {
+			q.barriers++
+		}
 		return len(q.jobs), false, nil
 	default:
 		return 0, true, nil
@@ -429,45 +438,106 @@ func (q *peerWorkQueue) run() {
 		case <-q.stop:
 			return
 		case work := <-q.jobs:
-			if q.testAfterDequeue != nil {
-				q.testAfterDequeue()
+			if behind := q.took(work); work.kind == peerWorkBarrier {
+				q.runBarriers(work, behind)
+			} else {
+				q.runOne(work)
 			}
-			q.mu.Lock() // a slot freed: wake every enqueue waiting on it
-			close(q.slotFreed)
-			q.slotFreed = make(chan struct{})
-			q.mu.Unlock()
-			select {
-			case <-q.stop:
-				q.complete(work, peerWorkResult{peerID: q.peerID, err: q.closedError()})
-				return
-			default:
-			}
-			if err := q.ctx.Err(); err != nil && work.kind != peerWorkExchange {
-				q.complete(work, peerWorkResult{peerID: q.peerID, err: q.closedError()})
-				continue
-			}
-			result := peerWorkResult{peerID: q.peerID}
-			switch work.kind {
-			case peerWorkExchange:
-				if err := work.ctx.Err(); err != nil {
-					result.err = err
-				} else {
-					result.ack, result.err = work.exchange(work.ctx)
-				}
-			case peerWorkWrite:
-				result.eligible, result.err = q.ops.ship(q.ctx, work.write)
-			case peerWorkBarrier:
-				result.ackLSN, result.err = q.ops.barrier(q.ctx, work.targetLSN)
-			case peerWorkLearnStore:
-				if q.ops.learnStore != nil {
-					result.eligible = q.ops.learnStore() // eligible: the store is now known
-				}
-			default:
-				result.err = fmt.Errorf("replication: peer %s unknown queue work kind %d", q.peerID, work.kind)
-			}
-			q.complete(work, result)
 		}
 	}
+}
+
+// took publishes that the worker has taken work off jobs, and returns the
+// number of barriers still in there.
+func (q *peerWorkQueue) took(work peerWork) int {
+	if q.testAfterDequeue != nil {
+		q.testAfterDequeue()
+	}
+	q.mu.Lock() // a slot freed: wake every enqueue waiting on it
+	defer q.mu.Unlock()
+	close(q.slotFreed)
+	q.slotFreed = make(chan struct{})
+	if work.kind == peerWorkBarrier {
+		q.barriers--
+	}
+	return q.barriers
+}
+
+// runBarriers runs first, and with it the barriers that were behind it in the
+// queue when the worker took it: the writes between them go out first, in
+// their order, and one barrier at the highest target answers for all, so the
+// peer syncs once. Nothing is waited for: with no barrier behind it, first runs
+// at once, whatever writes follow. The batch ends early after barrierBatchBytes
+// of writes, a write that fails, or a job of another kind, which runs after it.
+func (q *peerWorkQueue) runBarriers(first peerWork, behind int) {
+	batch, target := []peerWork{first}, first.targetLSN
+	var other *peerWork
+	for size := 0; behind > 0 && size < barrierBatchBytes && other == nil && q.ctx.Err() == nil; {
+		work := <-q.jobs // behind > 0: there is one, and only the worker takes
+		q.took(work)
+		switch work.kind {
+		case peerWorkWrite:
+			size += len(work.write.Data)
+			if q.runOne(work) != nil {
+				behind = 0
+			}
+		case peerWorkBarrier:
+			behind--
+			batch = append(batch, work)
+			target = max(target, work.targetLSN)
+		default:
+			other = &work
+		}
+	}
+	result := q.perform(peerWork{kind: peerWorkBarrier, targetLSN: target})
+	for _, work := range batch {
+		q.complete(work, result)
+	}
+	if other != nil {
+		q.runOne(*other)
+	}
+}
+
+// runOne performs work and completes it.
+func (q *peerWorkQueue) runOne(work peerWork) error {
+	result := q.perform(work)
+	q.complete(work, result)
+	return result.err
+}
+
+// perform does work, unless the queue is stopped, or terminal: then only an
+// exchange still runs.
+func (q *peerWorkQueue) perform(work peerWork) peerWorkResult {
+	result := peerWorkResult{peerID: q.peerID}
+	select {
+	case <-q.stop:
+		result.err = q.closedError()
+		return result
+	default:
+	}
+	if err := q.ctx.Err(); err != nil && work.kind != peerWorkExchange {
+		result.err = q.closedError()
+		return result
+	}
+	switch work.kind {
+	case peerWorkExchange:
+		if err := work.ctx.Err(); err != nil {
+			result.err = err
+		} else {
+			result.ack, result.err = work.exchange(work.ctx)
+		}
+	case peerWorkWrite:
+		result.eligible, result.err = q.ops.ship(q.ctx, work.write)
+	case peerWorkBarrier:
+		result.ackLSN, result.err = q.ops.barrier(q.ctx, work.targetLSN)
+	case peerWorkLearnStore:
+		if q.ops.learnStore != nil {
+			result.eligible = q.ops.learnStore() // eligible: the store is now known
+		}
+	default:
+		result.err = fmt.Errorf("replication: peer %s unknown queue work kind %d", q.peerID, work.kind)
+	}
+	return result
 }
 
 func (q *peerWorkQueue) failPending() {
