@@ -122,7 +122,7 @@ func TestPeerChangeFollowsARenameMadeHere(t *testing.T) {
 	create := &filer_pb.EventNotification{NewEntry: fileOfPeer(7, 200)}
 	for name, tc := range map[string]struct {
 		before func(t *testing.T, wfs *WFS, dir uint64)
-		after  func(t *testing.T, wfs *WFS, dir uint64)
+		after  func(t *testing.T, wfs *WFS, dir uint64, beforeRename int64)
 	}{
 		"held again": {before: func(t *testing.T, wfs *WFS, dir uint64) {
 			wfs.Forget(dir, 1)
@@ -132,8 +132,13 @@ func TestPeerChangeFollowsARenameMadeHere(t *testing.T) {
 		"forgotten": {before: func(t *testing.T, wfs *WFS, dir uint64) {
 			wfs.Forget(dir, 1)
 			deliverInDir(t, wfs, peerSignature, create)
-		}, after: func(t *testing.T, wfs *WFS, dir uint64) {
+		}, after: func(t *testing.T, wfs *WFS, dir uint64, _ int64) {
 			wfs.inodeToPath.Lookup(util.FullPath("/moved"), 100, true, false, dir, true)
+		}},
+		"its event comes after": {after: func(t *testing.T, wfs *WFS, _ uint64, beforeRename int64) {
+			deliverPeerDelete(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: beforeRename, EventNotification: &filer_pb.EventNotification{
+				NewEntry: fileOfPeer(7, 200), Signatures: []int32{peerSignature},
+			}})
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -143,9 +148,10 @@ func TestPeerChangeFollowsARenameMadeHere(t *testing.T) {
 			if tc.before != nil {
 				tc.before(t, wfs, dir)
 			}
+			beforeRename := time.Now().UnixNano()
 			renamedHere(t, wfs, "/dir", "/moved", dir, true)
 			if tc.after != nil {
-				tc.after(t, wfs, dir)
+				tc.after(t, wfs, dir, beforeRename)
 			}
 			moved, found := wfs.inodeToPath.GetInode("/moved")
 			if !found {

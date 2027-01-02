@@ -988,6 +988,15 @@ func (wfs *WFS) touchDirForPeer(dirPath util.FullPath, tsNs int64) {
 		now = at
 	}
 	inodes := wfs.inodeToPath.InodesOf(dirPath)
+	for len(inodes) == 0 {
+		// A rename made here is applied ahead of the events before it.
+		removal, removed := wfs.metaCache.RemovedSince(context.Background(), dirPath, tsNs+1)
+		if !removed || removal.RenamedTo == "" {
+			break
+		}
+		dirPath, tsNs = removal.RenamedTo, removal.TsNs
+		inodes = wfs.inodeToPath.InodesOf(dirPath)
+	}
 	for _, inode := range inodes {
 		wfs.setDirMtime(inode, now)
 	}
