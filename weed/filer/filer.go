@@ -385,7 +385,7 @@ func (f *Filer) BootstrapNewStore(ctx context.Context, isFresh bool, self pb.Ser
 	}
 	err = f.MaybeBootstrapFromOnePeer(ctx, self, existingNodes, snapshotTime)
 	if errors.Is(err, ErrPeerUnproven) {
-		if markErr := f.Store.KvPut(ctx, []byte(FilerStoreCopyPending), []byte{1}); markErr != nil {
+		if markErr := f.Store.KvPut(context.WithoutCancel(ctx), []byte(FilerStoreCopyPending), []byte{1}); markErr != nil {
 			err = fmt.Errorf("%w; set %s: %w", err, FilerStoreCopyPending, markErr)
 		}
 	} else if err == nil && pending {

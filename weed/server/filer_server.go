@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -657,7 +658,11 @@ func (fs *FilerServer) AnnounceOnceCaughtUp(announce chan struct{}) {
 	deadline := time.Now().Add(announceCatchUpCap)
 	peers := fs.startupPeers
 	if fs.peerBootstrapPending && !fs.option.SkipEmptyMembershipConfirm {
-		peers = append(peers, fs.awaitPeerBootstrap(deadline)...)
+		latePeers, err := fs.awaitPeerBootstrap(deadline)
+		if err != nil {
+			glog.Fatalf("%s bootstrap: %v", fs.option.Host, err)
+		}
+		peers = append(peers, latePeers...)
 	}
 	if len(peers) == 0 {
 		return
@@ -700,8 +705,9 @@ const freshMembershipConfirmTimeout = 3 * time.Second
 // filers until the existing ones reconnect. Peers found late are backfilled
 // from before their streams start, then reported so the caller waits for
 // their catch-up like startup peers. The whole wait — including each peer
-// metadata copy — is bounded by the shared announce deadline.
-func (fs *FilerServer) awaitPeerBootstrap(deadline time.Time) (peers []pb.ServerAddress) {
+// metadata copy — is bounded by the shared announce deadline. It returns an error
+// if the peers that are there were refused (filer.ErrPeerUnproven), as at startup.
+func (fs *FilerServer) awaitPeerBootstrap(deadline time.Time) (peers []pb.ServerAddress, refused error) {
 	confirmBy := time.Now().Add(emptyMembershipConfirmTimeout)
 	var freshSince time.Time
 	peerSeen := false
@@ -711,7 +717,7 @@ func (fs *FilerServer) awaitPeerBootstrap(deadline time.Time) (peers []pb.Server
 		cancel()
 		if listErr != nil {
 			glog.Warningf("%s cannot re-check existing peers: %v; announcing anyway", fs.option.Host, listErr)
-			return nil
+			return nil, refused
 		}
 		var remotes []*master_pb.ClusterNodeUpdate
 		for _, node := range nodes {
@@ -736,7 +742,10 @@ func (fs *FilerServer) awaitPeerBootstrap(deadline time.Time) (peers []pb.Server
 				}
 			}
 			if !time.Now().Before(exitBy) {
-				return nil
+				if refused != nil {
+					_, refused = fs.filer.BootstrapNewStore(context.Background(), false, fs.option.Host, nil, time.Time{})
+				}
+				return nil, refused
 			}
 			time.Sleep(time.Second)
 			continue
@@ -744,8 +753,11 @@ func (fs *FilerServer) awaitPeerBootstrap(deadline time.Time) (peers []pb.Server
 		peerSeen = true
 		bootstrapFrom := fs.filer.Now().Add(-filer.LogFlushInterval)
 		ctx, cancel = context.WithDeadline(context.Background(), deadline)
-		err := fs.filer.MaybeBootstrapFromOnePeer(ctx, fs.option.Host, remotes, bootstrapFrom)
+		_, err := fs.filer.BootstrapNewStore(ctx, true, fs.option.Host, remotes, bootstrapFrom)
 		cancel()
+		if errors.Is(err, filer.ErrPeerUnproven) {
+			refused = err
+		}
 		if err != nil {
 			glog.Warningf("%s bootstrap from late peers %+v: %v; retrying", fs.option.Host, remotes, err)
 			time.Sleep(2 * time.Second)
@@ -756,9 +768,9 @@ func (fs *FilerServer) awaitPeerBootstrap(deadline time.Time) (peers []pb.Server
 			peers = append(peers, pb.ServerAddress(node.Address))
 			fs.filer.MetaAggregator.OnPeerUpdate(node, bootstrapFrom)
 		}
-		return peers
+		return peers, nil
 	}
-	return nil
+	return nil, refused
 }
 
 // masterRemovalWaitBudget bounds how long shutdown waits for masters to

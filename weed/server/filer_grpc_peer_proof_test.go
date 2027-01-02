@@ -9,10 +9,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 // relayingFiler has no key and passes the calls that it gets on to a real filer.
@@ -118,4 +120,45 @@ func TestFilersProveEachKey(t *testing.T) {
 			require.Equal(t, c.want, security.IsPeerProven(proofs, challenge, "b:18888", pair[0].peerProofKeys()...), name)
 		}
 	}
+}
+
+// A new filer that finds no others at first, and then only refuses them, is not
+// announced with an empty store, and copies from a peer when it starts again.
+func TestLatePeersWithoutAProof(t *testing.T) {
+	c, _ := newPeerFilers(t)
+	fs := c.fsA
+	c.store.kv = map[string][]byte{}
+	for _, each := range []*FilerServer{c.fsA, c.fsB} {
+		each.option.Masters = pb.NewServiceDiscoveryFromMap(nil)
+		each.grpcScopeSettings.Store(&grpcScopeSettings{requireToken: true})
+		each.filer.GrpcDialOption = c.dial
+		each.filer.PeerProofKeys = each.peerProofKeys
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, &relayingFiler{ask: func(*filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+		return &filer_pb.GetFilerConfigurationResponse{}, nil
+	}})
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	older := string(pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port))
+	await := func(wait time.Duration, filers ...string) ([]pb.ServerAddress, error) {
+		master := startFakeMasterServerForLeaderLookup(t, &shardMaster{filers: filers})
+		fs.filer.MasterClient = wdclient.NewMasterClient(c.dial, "", cluster.FilerType, "", "", "",
+			*pb.NewServiceDiscoveryFromMap(map[string]pb.ServerAddress{"m": master}))
+		fs.filer.MetaAggregator = filer.NewMetaAggregator(fs.filer, fs.option.Host, c.dial)
+		t.Cleanup(fs.filer.MetaAggregator.Shutdown)
+		return fs.awaitPeerBootstrap(time.Now().Add(wait))
+	}
+
+	peers, err := await(time.Second, older)
+	require.ErrorIs(t, err, filer.ErrPeerUnproven)
+	require.Empty(t, peers)
+	require.Contains(t, c.store.kv, filer.FilerStoreCopyPending)
+
+	peers, err = await(20*time.Second, older, string(c.addrB))
+	require.NoError(t, err)
+	require.Len(t, peers, 2)
+	require.NotContains(t, c.store.kv, filer.FilerStoreCopyPending)
 }
