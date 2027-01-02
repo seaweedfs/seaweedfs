@@ -1332,6 +1332,15 @@ func miniDataPath(dataFolders, name string) string {
 	return filepath.Join(util.ResolvePath(util.StringSplit(dataFolders, ",")[0]), name)
 }
 
+// warnIfOldMiniDataPath tells about a folder of an earlier version, which
+// joined name to the whole -dir list.
+func warnIfOldMiniDataPath(dataFolders, name string) {
+	path := miniDataPath(dataFolders, name)
+	if old := filepath.Join(dataFolders, name); old != path && util.FolderExists(old) {
+		glog.Warningf("the %s files in %s are not used: stop mini and move them to %s", name, old, path)
+	}
+}
+
 // loadMiniConfigurationFile reads the mini.options file and returns parsed options
 // File format: one option per line, without leading dash (e.g., "ip=127.0.0.1")
 func loadMiniConfigurationFile(dataFolder string) (map[string]string, error) {
@@ -2174,10 +2183,7 @@ func startMiniAdminWithWorker(allServicesReady chan struct{}) {
 	if *miniAdminOptions.dataDir == "" {
 		// Use a subdirectory in the main data folder
 		*miniAdminOptions.dataDir = miniDataPath(*miniDataFolders, "admin")
-		// earlier versions joined the folder to the whole -dir list
-		if old := filepath.Join(*miniDataFolders, "admin"); old != *miniAdminOptions.dataDir && util.FolderExists(old) {
-			glog.Warningf("admin settings in %s are not used: move them to %s, or set -admin.dataDir", old, *miniAdminOptions.dataDir)
-		}
+		warnIfOldMiniDataPath(*miniDataFolders, "admin")
 	}
 
 	// Normalize URL prefix the same way `weed admin` does.
@@ -2239,6 +2245,7 @@ func startMiniAdminWithWorker(allServicesReady chan struct{}) {
 
 	// Start consolidated worker runtime (both standard and plugin runtimes)
 	workerDir := miniDataPath(*miniDataFolders, "worker")
+	warnIfOldMiniDataPath(*miniDataFolders, "worker")
 	if err := os.MkdirAll(workerDir, 0755); err != nil {
 		glog.Fatalf("Failed to create unified worker directory: %v", err)
 	}
