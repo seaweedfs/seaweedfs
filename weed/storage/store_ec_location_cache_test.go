@@ -842,6 +842,7 @@ func TestDeletesOfAnEcVolumeWaitOnceForASilentMaster(t *testing.T) {
 	_, ecVolume, n := mountEcShardRange(t, store, vid, 1, 2)
 	holder := &unreadableEcShardPeer{}
 	seedShardLocations(ecVolume, serveEcShardPeer(t, holder))
+	rewindShardLocationsRefresh(ecVolume, 12*time.Second) // too old once marked stale
 
 	for range 5 {
 		if err := store.doDeleteNeedleFromAtLeastOneRemoteEcShards(ecVolume, n.Id); err != nil {
@@ -850,5 +851,8 @@ func TestDeletesOfAnEcVolumeWaitOnceForASilentMaster(t *testing.T) {
 	}
 	if holder.deletes.Load() != 5 || master.lookups.Load() != 1 {
 		t.Errorf("the holder got %d deletes, the master %d lookups, want 5 and 1", holder.deletes.Load(), master.lookups.Load())
+	}
+	if err := store.cachedLookupEcShardLocations(ecVolume); err != nil {
+		t.Errorf("a read no longer trusts the map: %v", err)
 	}
 }
