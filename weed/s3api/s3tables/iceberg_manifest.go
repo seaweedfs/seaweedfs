@@ -111,7 +111,12 @@ type ManifestFileInfo struct {
 // and holds one entry at a time. It refuses the manifests ReadManifest refuses,
 // but may have called visit before it finds the damage: on an error, discard
 // what visit collected.
-func (r *ManifestReader) VisitFiles(m iceberg.ManifestFile, manifest []byte, visit func(ManifestFileInfo)) error {
+func (r *ManifestReader) VisitFiles(m iceberg.ManifestFile, manifest []byte, visit func(ManifestFileInfo)) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("invalid manifest: panic: %v", r)
+		}
+	}()
 	if err := r.check(manifest); err != nil {
 		return err
 	}

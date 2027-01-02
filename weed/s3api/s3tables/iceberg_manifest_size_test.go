@@ -230,5 +230,9 @@ func TestReadManifestsReturnAnErrorForAPanic(t *testing.T) {
 		if entries != nil || err == nil || !strings.Contains(err.Error(), "panic") {
 			t.Errorf("%s: got %d entries and error %v", name, len(entries), err)
 		}
+		visit := func(ManifestFileInfo) { t.Errorf("%s: visited a file", name) }
+		if err := new(ManifestReader).VisitFiles(mf, avroFile(t, schema, 0, nil, 0), visit); err == nil || !strings.Contains(err.Error(), "panic") {
+			t.Errorf("%s: VisitFiles: %v", name, err)
+		}
 	}
 }
