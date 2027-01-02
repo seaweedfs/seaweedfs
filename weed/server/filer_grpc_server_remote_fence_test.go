@@ -399,13 +399,10 @@ func TestCacheRemoteObjectLargerThanTheFreeSpace(t *testing.T) {
 		{name: "a master that does not answer", remoteSize: 1 << 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fs, store, _ := newRemoteMountTestServer(t)
+			fs, _, obj := newReplacedObjectServer(t, &replaceableObject{size: tc.remoteSize, version: 1}, &readingVolume{})
 			volume := &remoteCacheVolumeRanges{sizes: make(map[int64]int64)}
 			startRemoteCacheCluster(t, fs, volume).space.Store(tc.space)
-
-			obj := remoteOnlyFileEntry("/buckets/b/obj.bin")
-			obj.Remote.RemoteSize = tc.remoteSize
-			store.entries[string(obj.FullPath)] = obj
+			obj.Remote.RemoteSize, obj.FileSize = tc.remoteSize, uint64(tc.remoteSize)
 
 			resp, err := fs.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
 				Directory: "/buckets/b", Name: "obj.bin",

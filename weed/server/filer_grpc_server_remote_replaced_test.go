@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
@@ -34,7 +35,8 @@ type replaceableObject struct {
 	mu       sync.Mutex
 	content  string // "" once it is deleted
 	version  int
-	noHead   bool // a HEAD is denied
+	size     int64 // optional: what a HEAD reports
+	noHead   bool  // a HEAD is denied
 	requests map[string]int
 	after    func(method string, n int) // optional: runs after the nth request with method, under mu
 }
@@ -44,6 +46,9 @@ func (o *replaceableObject) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer o.mu.Unlock()
 	if o.noHead && r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusForbidden)
+	} else if o.size > 0 && r.Method == http.MethodHead {
+		w.Header().Set("ETag", fmt.Sprintf(`"v%d"`, o.version))
+		w.Header().Set("Content-Length", strconv.FormatInt(o.size, 10))
 	} else if o.content == "" {
 		w.WriteHeader(http.StatusNotFound)
 	} else {
@@ -265,6 +270,36 @@ func TestCacheRemoteObjectPrunesAnObjectDeletedMeanwhile(t *testing.T) {
 	_, err := cacheObject(fs)
 	require.Equal(t, codes.NotFound, status.Code(err), "err: %v", err)
 	require.NotContains(t, store.entries, string(entry.FullPath))
+}
+
+// The size that does not fit can be that of an object the remote no longer has.
+func TestCacheRemoteObjectOverTheFreeSpaceByAStaleSize(t *testing.T) {
+	cacheOversized := func(t *testing.T, object *replaceableObject) (*filer_pb.Entry, *readingVolume, *renameTestStore, *filer.Entry, error) {
+		volume := &readingVolume{}
+		fs, store, entry := newReplacedObjectServer(t, object, volume)
+		startRemoteCacheCluster(t, fs, volume).space.Store(&master_pb.StatisticsResponse{LogicalTotalSize: 512 << 20})
+		entry.Remote.RemoteSize, entry.FileSize = 2<<30, 2<<30
+		cached, err := cacheObject(fs)
+		return cached, volume, store, entry, err
+	}
+
+	t.Run("replaced", func(t *testing.T) {
+		cached, volume, _, _, err := cacheOversized(t, &replaceableObject{content: "new", version: 2})
+		require.NoError(t, err)
+		require.Equal(t, "new", volume.content(cached.GetChunks()))
+		require.EqualValues(t, 3, cached.RemoteEntry.RemoteSize)
+	})
+	t.Run("deleted", func(t *testing.T) {
+		_, _, store, entry, err := cacheOversized(t, &replaceableObject{})
+		require.Equal(t, codes.NotFound, status.Code(err), "err: %v", err)
+		require.NotContains(t, store.entries, string(entry.FullPath))
+	})
+	t.Run("stat denied", func(t *testing.T) {
+		_, volume, store, entry, err := cacheOversized(t, &replaceableObject{content: "new", version: 2, noHead: true})
+		require.ErrorContains(t, err, "not caching")
+		require.Zero(t, volume.fetches)
+		require.Same(t, entry, store.entries[string(entry.FullPath)])
+	})
 }
 
 func TestCacheRemoteObjectKeepsAnEntryThatIsMoreThanAViewOfTheObject(t *testing.T) {

@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -268,8 +271,9 @@ func (fs *FilerServer) reclaimRemoteCacheSpace(ctx context.Context, bytesNeeded 
 // checkRemoteObjectFits refuses to cache an object that is larger than the free
 // space of the cluster: the fill would use that up before it fails. Objects of
 // one chunk, and any object while the master has no numbers, are left to the
-// assigns.
-func (fs *FilerServer) checkRemoteObjectFits(ctx context.Context, entry *filer.Entry, replication string) error {
+// assigns. The size is that of the entry, so the remote is asked whether it still
+// has that object before it is refused.
+func (fs *FilerServer) checkRemoteObjectFits(ctx context.Context, entry *filer.Entry, replication string, storageConf *remote_pb.RemoteConf, remoteLocation *remote_pb.RemoteStorageLocation) error {
 	size := uint64(entry.Remote.RemoteSize)
 	if size <= maxRemoteCacheChunkSize {
 		return nil
@@ -285,6 +289,15 @@ func (fs *FilerServer) checkRemoteObjectFits(ctx context.Context, entry *filer.E
 	free := total - min(total, space.LogicalUsedSize)
 	if total == 0 || size <= free {
 		return nil
+	}
+	if client, err := BuildGuardedRemoteStorageClient(ctx, storageConf, fs.option.AllowUntrustedRemoteEndpoints); err == nil {
+		live, err := client.StatFile(remoteLocation)
+		if errors.Is(err, remote_storage.ErrRemoteObjectNotFound) {
+			return fmt.Errorf("stat %s: %w", remoteLocation.Path, err)
+		}
+		if err == nil && !remote_storage.StillCurrent(entry.Remote, live) {
+			return fmt.Errorf("stat %s: %w", remoteLocation.Path, remote_storage.ErrRemoteObjectChanged)
+		}
 	}
 	if fs.option.RemoteCacheEvictThreshold > 0 && size <= total {
 		go fs.reclaimRemoteCacheSpace(fs.evictCtx(), int64(size-free), nil)
