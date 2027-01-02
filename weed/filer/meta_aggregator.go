@@ -752,6 +752,27 @@ func (ma *MetaAggregator) PeerLowWatermarkTsNs() int64 {
 	return observeLowWatermark("delivery", ma.deliveryLowWatermarkLocked())
 }
 
+// CompleteThroughTsNs is PeerLowWatermarkTsNs for a caller that must not miss a change.
+// A followed filer that can not be reached stops counting there after a while, but clients
+// may still change files through it. So it keeps this at 0 until it is back or the master
+// no longer lists it, unless it is known to run on another store.
+func (ma *MetaAggregator) CompleteThroughTsNs() int64 {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	ma.dropExpiredRemovedPeersLocked()
+	for peer := range ma.peerChans {
+		if sharesStore, known := ma.peerSharesStore[peer]; known && !sharesStore {
+			continue
+		}
+		if _, found := ma.peerWatermarkLocked(peer); !found {
+			return 0
+		}
+	}
+	return ma.deliveryLowWatermarkLocked()
+}
+
 // PeerJoins changes when a peer joins, which lowers PeerLowWatermarkTsNs. It
 // takes no lock.
 func (ma *MetaAggregator) PeerJoins() int64 {

@@ -112,6 +112,14 @@ func TestPingTellsUpToWhereTheLogIsComplete(t *testing.T) {
 	if resp := ping(); resp.LogCompleteTsNs != peerTsNs {
 		t.Errorf("complete up to %d, and the peer has come to %d", resp.LogCompleteTsNs, peerTsNs)
 	}
+
+	// Clients may still reach a peer that this filer can not.
+	ma.TrackPeerForTesting("self:8888")
+	ma.ReportPeerWatermarksForTesting("self:8888", time.Now().UnixNano(), time.Now().UnixNano())
+	ma.LosePeerForTesting(peer)
+	if resp := ping(); resp.LogCompleteTsNs != 1 {
+		t.Errorf("complete up to %d with a peer that can not be reached", resp.LogCompleteTsNs)
+	}
 }
 
 // A peer on the same store commits writes this filer does not track in

@@ -41,7 +41,8 @@ const (
 	// changes by can be apart. They keep them closer than that.
 	filersApart = time.Second
 	// maxLogLag is how long FollowThroughNow waits for a change that is still
-	// under way. A filer that is gone holds the log of the others back for less.
+	// under way. A filer that the master no longer lists holds the log of the others
+	// back for less.
 	maxLogLag = 5 * time.Minute
 )
 
@@ -50,7 +51,7 @@ const (
 // It leaves out none that is not stamped above the one before: two filers can stamp
 // alike, and a filer can go back in its log. So an event can come twice.
 func FollowThroughNow(ctx context.Context, client filer_pb.FilerClient, clientName, prefix string, sinceNs int64, each func(event *filer_pb.SubscribeMetadataResponse) error) error {
-	waitCtx, cancel := context.WithTimeoutCause(ctx, maxLogLag, fmt.Errorf("a change is under way for more than %v", maxLogLag))
+	waitCtx, cancel := context.WithTimeoutCause(ctx, maxLogLag, fmt.Errorf("for more than %v a change is under way, or a filer is behind or can not be reached by the others", maxLogLag))
 	defer cancel()
 	var untilNs int64
 	// A change that is under way gets its place in the log after those that overtake it. So

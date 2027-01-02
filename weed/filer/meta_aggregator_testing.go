@@ -22,6 +22,15 @@ func (ma *MetaAggregator) TrackPeerForTesting(peer pb.ServerAddress) {
 	ma.initPeerWatermark(peer)
 }
 
+// LosePeerForTesting stands in for a tracked peer that could not be reached for so long
+// that nothing waits for it any more. Test support only.
+func (ma *MetaAggregator) LosePeerForTesting(peer pb.ServerAddress) {
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	ma.peerRemovedAtNs[peer] = time.Now().UnixNano() - int64(peerWatermarkRemovalGrace) - 1
+	ma.dropExpiredRemovedPeersLocked()
+}
+
 // StartPeerForTesting is TrackPeerForTesting for a peer first followed from
 // startFrom, as OnPeerUpdate records it. Test support only.
 func (ma *MetaAggregator) StartPeerForTesting(peer pb.ServerAddress, startFrom time.Time) {
