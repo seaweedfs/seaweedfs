@@ -3,6 +3,7 @@ package filer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -216,5 +217,30 @@ func TestRefusedBootstrapIsRepeatedOnTheNextStart(t *testing.T) {
 	}
 	if isNew, err := start(address); isNew || err != nil || peer.asked.Load() != 1 {
 		t.Fatalf("copied again on the next start: new = %v, err = %v, %d times", isNew, err, peer.asked.Load())
+	}
+}
+
+// With a reload that requires proofs, a peer stays connected that has none.
+func TestLogListingLeavesOutAPeerWithoutAProof(t *testing.T) {
+	refused, failing := pb.ServerAddress("127.0.0.1:3"), pb.ServerAddress("127.0.0.1:4")
+	ma := NewMetaAggregator(newReplayTestFiler(newStubFilerStore()), "127.0.0.1:2", nil)
+	t.Cleanup(ma.Shutdown)
+	ma.peerLogDirLister = func(_ context.Context, peer pb.ServerAddress, _ util.FullPath, _ string, _ bool) ([]*Entry, error) {
+		switch peer {
+		case refused:
+			return nil, fmt.Errorf("filer %s: %w", peer, ErrPeerUnproven)
+		case failing:
+			return nil, errors.New("does not answer")
+		}
+		return []*Entry{{FullPath: "/log/of-the-other"}}, nil
+	}
+	list := func() ([]*Entry, error) { return ma.listPeerLogDir(context.Background(), "/log", "", false) }
+	ma.peerChans[refused], ma.peerChans["127.0.0.1:5"] = make(chan struct{}), make(chan struct{})
+	if entries, err := list(); err != nil || len(entries) != 1 {
+		t.Errorf("listed %d files, err = %v", len(entries), err)
+	}
+	ma.peerChans[failing] = make(chan struct{})
+	if _, err := list(); err == nil {
+		t.Error("the files of a peer that does not answer are passed over")
 	}
 }

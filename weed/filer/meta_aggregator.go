@@ -511,6 +511,9 @@ func (ma *MetaAggregator) listPeerLogDir(ctx context.Context, dir util.FullPath,
 		listCtx, cancel := context.WithTimeout(ctx, peerLogListTimeout)
 		peerEntries, listErr := ma.peerLogDirLister(listCtx, peer, dir, startFileName, inclusive)
 		cancel()
+		if errors.Is(listErr, ErrPeerUnproven) {
+			continue // proofs are required since its subscription connected
+		}
 		if listErr != nil {
 			return nil, fmt.Errorf("list %s on peer %s: %w", dir, peer, listErr)
 		}
