@@ -700,12 +700,16 @@ func (v *Volume) deleteNeedle2(n *needle.Needle, fsync bool) (Size, error) {
 	return Size(size), err
 }
 
-// isAppendedAfter reports whether the live needle was appended after ns. The
-// caller holds the write lock.
+// isAppendedAfter reports whether the live needle was appended after ns, or may
+// have been: a version before 3 records no append time. The caller holds the
+// write lock.
 func (v *Volume) isAppendedAfter(id NeedleId, ns uint64) (bool, error) {
 	nv, ok, err := v.lookup(id)
 	if err != nil || !ok || nv.Size.IsDeleted() {
 		return false, err
+	}
+	if v.Version() < needle.Version3 {
+		return true, nil
 	}
 	n := new(needle.Needle)
 	offset := nv.Offset.ToActualOffset()

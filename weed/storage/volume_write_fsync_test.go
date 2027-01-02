@@ -2,6 +2,7 @@ package storage
 
 import (
 	"errors"
+	"math"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -712,6 +713,24 @@ func TestDeleteAppendedByKeepsALaterWrite(t *testing.T) {
 	size, err := v.syncDeleteAppendedBy(fixedNeedle(1, ""), rewritten, false)
 	require.NoError(t, err)
 	require.NotZero(t, size)
+}
+
+func TestDeleteAppendedByKeepsANeedleWithoutAppendTime(t *testing.T) {
+	for _, version := range []needle.Version{needle.Version1, needle.Version2} {
+		dir := t.TempDir()
+		v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, version, 0, 0)
+		require.NoError(t, err)
+		t.Cleanup(v.Close)
+		_, _, _, err = v.writeNeedle2(fixedNeedle(1, "payload"), true, false, false)
+		require.NoError(t, err)
+
+		size, err := v.syncDeleteAppendedBy(fixedNeedle(1, ""), math.MaxUint64, false)
+		require.NoError(t, err)
+		require.Zero(t, size, "version %d", version)
+		size, err = v.syncDelete(fixedNeedle(1, ""), false)
+		require.NoError(t, err)
+		require.NotZero(t, size, "version %d", version)
+	}
 }
 
 func TestAsyncRequestAppendRefusesAfterChannelClosed(t *testing.T) {

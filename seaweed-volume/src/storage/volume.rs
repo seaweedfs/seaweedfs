@@ -5323,7 +5323,8 @@ impl Volume {
         Ok(size)
     }
 
-    /// Whether the live needle was appended after `ns`.
+    /// Whether the live needle was appended after `ns`, or may have been: a
+    /// version before 3 records no append time.
     fn is_appended_after(&self, io: &VolumeIo, id: NeedleId, ns: u64) -> Result<bool, VolumeError> {
         let Some(nm) = io.nm.as_ref() else {
             return Ok(false);
@@ -5331,6 +5332,9 @@ impl Volume {
         let Some(nv) = self.lookup(nm, id)?.filter(|nv| !nv.size.is_deleted()) else {
             return Ok(false);
         };
+        if self.version() < VERSION_3 {
+            return Ok(true);
+        }
         let mut live = Needle::default();
         self.read_needle_meta_at_unlocked(io, &mut live, nv.offset.to_actual_offset(), nv.size)?;
         Ok(live.append_at_ns > ns)
@@ -11564,6 +11568,35 @@ mod tests {
             .unwrap();
         assert_eq!(size.0, 0);
         assert_eq!(v.sync_counts_for_test(), (1, 1));
+    }
+
+    #[test]
+    fn test_delete_needle_appended_by_keeps_a_needle_without_append_time() {
+        for version in [VERSION_1, VERSION_2] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            let v = Volume::new(
+                dir,
+                dir,
+                VolumeId(1),
+                NeedleMapKind::InMemory,
+                &VolumeSpec {
+                    version,
+                    ..VolumeSpec::default()
+                },
+            )
+            .unwrap();
+            v.write_needle(&mut batch_needle(1, 0xaa, b"payload"), true, false)
+                .unwrap();
+
+            let delete = |appended_by_ns| {
+                v.delete_needle_appended_by(&mut batch_needle(1, 0xaa, b""), appended_by_ns, false)
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(delete(u64::MAX), 0);
+            assert!(delete(0) > 0);
+        }
     }
 
     #[test]
