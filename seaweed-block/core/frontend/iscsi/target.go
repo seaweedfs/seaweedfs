@@ -210,8 +210,24 @@ func (t *Target) acceptLoop(ln net.Listener) {
 		if err := frontend.EndIfHostVanishes(conn); err != nil {
 			t.logger.Printf("iscsi: a host that vanishes will stay connected: %v", err)
 		}
-		t.sessions.Add(1)
+		if !t.addSession() {
+			_ = conn.Close()
+			return
+		}
 		go t.handleConn(conn)
+	}
+}
+
+// addSession counts a session that Close waits for; false: Close was before.
+func (t *Target) addSession() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	select {
+	case <-t.closed:
+		return false
+	default:
+		t.sessions.Add(1)
+		return true
 	}
 }
 
