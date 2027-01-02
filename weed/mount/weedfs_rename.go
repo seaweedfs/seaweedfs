@@ -1598,7 +1598,7 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 			// still to come. That has the old name, where nothing is found any
 			// more, and the kernel would keep the listing from before the change.
 			// Not waited for: the rename may hold up a listing that is being read.
-			go wfs.invalidateKernelListingsOf([]uint64{sourceInode})
+			go wfs.invalidateKernelListingsOf(wfs.inodeToPath.InodesOf(newPath))
 		}
 	}
 	if targetInode != 0 {
