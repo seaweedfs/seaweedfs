@@ -4,6 +4,7 @@ package tikv
 
 import (
 	"context"
+	"math"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/tikv/client-go/v2/txnkv"
@@ -25,6 +26,9 @@ func (store *TikvStore) KvGet(ctx context.Context, key []byte) ([]byte, error) {
 
 // KvBatchGet reads the keys with one request for each region they are in.
 func (store *TikvStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	if ts := readTs(ctx); ts != math.MaxUint64 {
+		return store.client.GetSnapshot(ts).BatchGet(ctx, keys)
+	}
 	tw, err := store.getTxn(ctx)
 	if err != nil {
 		return nil, err

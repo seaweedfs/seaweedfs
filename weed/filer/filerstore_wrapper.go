@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"strings"
+	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/viant/ptrie"
@@ -507,11 +508,14 @@ func (fsw *FilerStoreWrapper) ScanEntries(ctx context.Context, dirPath util.Full
 		return ErrUnsupportedEntryScan
 	}
 	defer scanRequests.begin(fsw.defaultStore).end()
+	var oneAtATime sync.Mutex
 	return scanner.ScanEntries(ctx, dirPath, func(scanCtx context.Context, entry *Entry) error {
 		if err := fsw.maybeReadHardLink(scanCtx, entry); err != nil && !errors.Is(err, ErrKvNotFound) {
 			return fmt.Errorf("resolve hard link of %s: %w", entry.FullPath, err)
 		}
 		filer_pb.AfterEntryDeserialization(entry.GetChunks())
+		oneAtATime.Lock()
+		defer oneAtATime.Unlock()
 		return fn(scanCtx, entry)
 	})
 }
