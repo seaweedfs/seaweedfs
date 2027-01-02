@@ -62,7 +62,7 @@ func FollowThroughNow(ctx context.Context, client filer_pb.FilerClient, clientNa
 			return err
 		}
 		untilNs = reachedNs + int64(filersApart)
-		if err := waitForLog(waitCtx, client, util.FullPath(prefix), untilNs); err != nil {
+		if err := waitForLog(waitCtx, client, untilNs); err != nil {
 			return fmt.Errorf("wait for the metadata log to come to %v: %w", time.Unix(0, untilNs), err)
 		}
 	}
@@ -98,14 +98,11 @@ func logPositions(ctx context.Context, client filer_pb.FilerClient) (reachedNs, 
 }
 
 // waitForLog returns once the filer's log has every change up to tsNs. It fails if the
-// filer does not say so: an older one only tells with a listing, and not even then if it
-// may have read a replica of the store.
-func waitForLog(ctx context.Context, client filer_pb.FilerClient, dir util.FullPath, tsNs int64) error {
+// filer does not say so, as an older one. The position of a listing does not say it: that
+// goes on after a while without another filer that has fallen behind.
+func waitForLog(ctx context.Context, client filer_pb.FilerClient, tsNs int64) error {
 	for {
 		_, completeNs, err := logPositions(ctx, client)
-		if err == nil && completeNs == 0 {
-			completeNs, err = SnapshotTsNs(ctx, client, dir)
-		}
 		if err != nil || completeNs >= tsNs {
 			return err
 		}

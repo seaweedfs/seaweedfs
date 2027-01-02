@@ -438,7 +438,9 @@ func (f *Filer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigu
 func (f *Filer) Ping(context.Context, *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return &filer_pb.PingResponse{StartTimeNs: f.now(), LogTsNs: max(f.lastTs, f.now())}, nil
+	// with nothing in flight, the filer has logged everything up to now
+	logTsNs := max(f.lastTs, f.now())
+	return &filer_pb.PingResponse{StartTimeNs: f.now(), LogTsNs: logTsNs, LogCompleteTsNs: logTsNs}, nil
 }
 
 // Client reaches a Filer over an in-memory connection.

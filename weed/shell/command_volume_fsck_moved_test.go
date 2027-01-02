@@ -1,7 +1,6 @@
 package shell
 
 import (
-	"context"
 	"io"
 	"maps"
 	"sync"
@@ -65,12 +64,6 @@ func (s silentListing) Send(resp *filer_pb.ListEntriesResponse) error {
 
 func (f silentFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
 	return f.Filer.ListEntries(req, silentListing{stream})
-}
-
-func (f silentFiler) Ping(ctx context.Context, req *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
-	resp, err := f.Filer.Ping(ctx, req)
-	resp.LogCompleteTsNs = resp.LogTsNs
-	return resp, err
 }
 
 // The log is read by the clock of the filer, and not by that of the shell.

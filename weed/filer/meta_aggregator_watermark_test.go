@@ -495,6 +495,26 @@ func TestUnreachablePeerKeepsNoCapabilities(t *testing.T) {
 	}
 }
 
+// A peer that has never answered is not known to run on another store, so the log is not
+// known to be complete without it.
+func TestUnreachablePeerMayBeOnThisStore(t *testing.T) {
+	ma := newTestAggregator()
+	ma.self = "self:8888"
+	ma.filer = newReplayTestFiler(newStubFilerStore())
+	ma.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	peer := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", 1)
+	ma.TrackPeerForTesting(ma.self)
+	ma.advancePeerWatermark(ma.self, 100)
+	ma.TrackPeerForTesting(peer)
+	if _, err := ma.doSubscribeToOneFiler(ma.filer, ma.self, peer, 0, ma.peerChans[peer]); !errors.Is(err, errPeerUnreachable) {
+		t.Fatalf("subscribed to a peer that does not listen: %v", err)
+	}
+	ma.LosePeerForTesting(peer)
+	if got := ma.CompleteThroughTsNs(); got != 0 {
+		t.Fatalf("complete through %d without a peer that has never answered, want 0", got)
+	}
+}
+
 // A peer that shared this filer's store can come back on another one. Until it
 // has answered, it may bring changes of any age.
 func TestUnreachablePeerClaimsNothing(t *testing.T) {
