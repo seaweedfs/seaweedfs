@@ -2,11 +2,10 @@ package storage
 
 import (
 	"bytes"
-	"errors"
 	"math"
 	"math/rand"
 	"path/filepath"
-	"sort"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -181,55 +180,50 @@ func TestWALStoreV3DrainHeldIsTheFlusherPhase(t *testing.T) {
 	}
 }
 
-// A dense image written as single 4 KiB writes in random order, two
-// WALs' worth, on a slow disk (every extent write takes 15 ms), with an
-// admission budget of half a whole-map cycle. A whole-map cycle (about 480
-// entries) frees nothing until it ends, so a write times out waiting for
-// space; bounded cycles free space every sixteenth of the WAL, and no write
-// times out while reclaim moves. The guest sees a slow disk, not errors.
+// A dense image written as single 4 KiB writes in random order, two WALs'
+// worth, on a disk slower than the guest, so writes wait for WAL space. A
+// whole-map cycle (about 480 entries) frees nothing until it ends; a bounded
+// cycle frees space every sixteenth of the WAL. The test counts the extent
+// writes from one checkpoint advance to the next, which a stall of the host's
+// disk does not change, and times no write.
 func TestWALStoreV3SlowExtentKeepsReclaimMoving(t *testing.T) {
 	const walSize = 2 << 20
 	const count = 2 * walSize / 4096
+	const batch = walSize / 16 / 4096
 	path := filepath.Join(t.TempDir(), "volume")
 	s, err := createMappedWALStoreV3ForTest(path, count, 4096, walSize, WModeLagged, 64)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
-	// The slow disk is a 15 ms sleep per extent write. The admission budget is
-	// half a whole-map cycle (about 480 records), from the sleep as measured
-	// on this host: a whole-map cycle still outlasts it (the red), while a
-	// bounded cycle (a sixteenth of this WAL, about 32 records) leaves room
-	// for a slow fsync on a busy host (the budget is about 3.6 s, the bounded
-	// cycle's writes about 0.5 s; a busy disk has held one fsync for 1 s).
-	const delay = 15 * time.Millisecond
-	sleep := measuredSleep(delay)
-	s.admissionTimeout = 240 * sleep
-	t.Logf("measured sleep %v: admission budget %v", sleep, s.admissionTimeout)
-	s.flusher.beforeExtentWriteForTest = func() { time.Sleep(delay) }
+	s.admissionTimeout = time.Minute // ends a write only when reclaim stops
+	var sinceAdvance, most atomic.Int64
+	var checkpoint uint64 // the flusher's goroutine only
+	s.flusher.beforeExtentWriteForTest = func() {
+		time.Sleep(2 * time.Millisecond) // the slow disk
+		most.Store(max(most.Load(), sinceAdvance.Add(1)))
+	}
+	s.flusher.afterCheckpointPublishForTest = func() {
+		if cp := s.CheckpointLSN(); cp > checkpoint {
+			checkpoint = cp
+			sinceAdvance.Store(0)
+		}
+	}
 	lbas := rand.New(rand.NewSource(1)).Perm(count)
 	start := time.Now()
-	busy := 0
-	var maxAttempt time.Duration
 	for n, lba := range lbas {
-		for {
-			a := time.Now()
-			_, err := s.Write(uint32(lba), blk(byte(lba+1)))
-			maxAttempt = max(maxAttempt, time.Since(a))
-			if err == nil {
-				break
-			}
-			if !errors.Is(err, ErrWALPressureTimeout) || time.Since(start) > 2*time.Minute {
-				t.Fatalf("write %d lba=%d: %v", n, lba, err)
-			}
-			busy++
-			t.Logf("busy write=%d lba=%d at %v: %+v", n, lba, time.Since(start), s.CheckpointPersistence())
+		if _, err := s.Write(uint32(lba), blk(byte(lba+1))); err != nil {
+			t.Fatalf("write %d lba=%d at %v: %v: %+v", n, lba, time.Since(start), err, s.CheckpointPersistence())
 		}
 	}
 	st := s.CheckpointPersistence()
-	t.Logf("writes=%d busy=%d maxAttempt=%v total=%v %+v", count, busy, maxAttempt, time.Since(start), st)
-	if busy != 0 {
-		t.Fatalf("%d writes timed out waiting for WAL space while reclaim moved (max attempt %v)", busy, maxAttempt)
+	waited := time.Duration(s.admission.HardPressureWaitNs())
+	t.Logf("writes=%d most extent writes before an advance=%d waited=%v total=%v %+v", count, most.Load(), waited, time.Since(start), st)
+	if waited == 0 {
+		t.Fatal("no write waited for WAL space: the test did not fill the WAL")
+	}
+	if got := most.Load(); got == 0 || got > batch {
+		t.Fatalf("%d extent writes before the checkpoint advanced, want 1 to %d (a sixteenth of the WAL)", got, batch)
 	}
 	if st.BoundedCycles == 0 || st.ReclaimedBytes < walSize {
 		t.Fatalf("reclaim counters: %+v", st)
@@ -537,16 +531,4 @@ func TestWALStoreV3HeldDrainEndsInTheProductionDrain(t *testing.T) {
 			t.Fatalf("LBA %d not in the extent after a held drain: %v", i, err)
 		}
 	}
-}
-
-// measuredSleep is the median time a sleep of d actually takes on this host.
-func measuredSleep(d time.Duration) time.Duration {
-	var got [9]time.Duration
-	for i := range got {
-		start := time.Now()
-		time.Sleep(d)
-		got[i] = time.Since(start)
-	}
-	sort.Slice(got[:], func(i, j int) bool { return got[i] < got[j] })
-	return got[len(got)/2]
 }
