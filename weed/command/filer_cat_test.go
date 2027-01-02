@@ -89,9 +89,11 @@ func TestRunFilerCat(t *testing.T) {
 		{name: "inline content", entry: inline(3), want: "abc"},
 		{name: "inline content without a size", entry: inline(0), want: "abc"},
 		{name: "inline content grown later", entry: inline(6), want: "abc\x00\x00\x00"},
+		{name: "empty file", entry: &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{}}},
+		{name: "no such file", want: "kept", wantFailure: true},
 		{name: "remote file not cached", entry: remoteOnly, cached: chunked, want: "chunk!"},
-		{name: "remote file that cannot be cached", entry: remoteOnly, wantFailure: true},
-		{name: "remote file answered uncached", entry: remoteOnly, cached: remoteOnly, wantFailure: true},
+		{name: "remote file that cannot be cached", entry: remoteOnly, want: "kept", wantFailure: true},
+		{name: "remote file answered uncached", entry: remoteOnly, cached: remoteOnly, want: "kept", wantFailure: true},
 		{name: "remote file replaced by a longer one", entry: remoteOnly, cached: longer, want: "chunk!chunk!"},
 		{name: "remote file replaced by inline content", entry: remoteOnly, cached: sameSize, want: "abcdef"},
 		{name: "address with its gRPC port", entry: inline(3), want: "abc", grpcPortInUrl: true},
@@ -112,6 +114,7 @@ func TestRunFilerCat(t *testing.T) {
 			defer grpcServer.Stop()
 
 			output := filepath.Join(t.TempDir(), "out")
+			require.NoError(t, os.WriteFile(output, []byte("kept"), 0644))
 			oldOutput := *filerCat.output
 			defer func() { *filerCat.output = oldOutput }()
 			*filerCat.output = output
