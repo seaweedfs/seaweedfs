@@ -154,22 +154,23 @@ func NewChunkedFileReader(chunkList []*ChunkInfo, master pb.ServerAddress, grpcD
 }
 
 func (cf *ChunkedFileReader) Seek(offset int64, whence int) (int64, error) {
-	var err error
 	switch whence {
 	case io.SeekStart:
 	case io.SeekCurrent:
 		offset += cf.pos
 	case io.SeekEnd:
 		offset = cf.totalSize + offset
+	default:
+		return cf.pos, fmt.Errorf("invalid whence %d: %w", whence, ErrInvalidRange)
 	}
-	if offset > cf.totalSize {
-		err = ErrInvalidRange
+	if offset < 0 || offset > cf.totalSize {
+		return cf.pos, ErrInvalidRange
 	}
 	if cf.pos != offset {
 		cf.Close()
 	}
 	cf.pos = offset
-	return cf.pos, err
+	return cf.pos, nil
 }
 
 func (cf *ChunkedFileReader) WriteTo(w io.Writer) (n int64, err error) {
@@ -286,7 +287,9 @@ func (r *writeErrorRecorder) Write(p []byte) (int, error) {
 }
 
 func (cf *ChunkedFileReader) ReadAt(p []byte, off int64) (n int, err error) {
-	cf.Seek(off, 0)
+	if _, err = cf.Seek(off, io.SeekStart); err != nil {
+		return 0, err
+	}
 	return cf.Read(p)
 }
 

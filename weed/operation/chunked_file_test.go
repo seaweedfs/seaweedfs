@@ -349,3 +349,56 @@ func TestChunkedFileReaderReadsEachRangeFromItsStart(t *testing.T) {
 		}
 	}
 }
+
+func TestChunkedFileReaderSeekRejectsInvalidRequests(t *testing.T) {
+	chunks := []*ChunkInfo{{Fid: "91213,01637037d6", Offset: 0, Size: 100}}
+	reader := NewChunkedFileReader(chunks, pb.ServerAddress("127.0.0.1:1"), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	defer reader.Close()
+
+	if pos, err := reader.Seek(25, io.SeekStart); err != nil || pos != 25 {
+		t.Fatalf("Seek(25, SeekStart) = (%d, %v), want (25, nil)", pos, err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		offset int64
+		whence int
+	}{
+		{"negative start", -1, io.SeekStart},
+		{"negative relative", -26, io.SeekCurrent},
+		{"negative from end", -101, io.SeekEnd},
+		{"past end", 101, io.SeekStart},
+		{"invalid whence", 10, 99},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pos, err := reader.Seek(tc.offset, tc.whence)
+			if err == nil {
+				t.Fatalf("Seek(%d, %d) = (%d, nil), want error", tc.offset, tc.whence, pos)
+			}
+			if pos != 25 {
+				t.Fatalf("Seek(%d, %d) changed pos to %d, want 25", tc.offset, tc.whence, pos)
+			}
+		})
+	}
+}
+
+func TestChunkedFileReaderReadAtRejectsAnInvalidOffset(t *testing.T) {
+	const vid = "91214"
+	data := testChunkData(100)
+	replica := newChunkReplica(t, data, -1)
+	vc.Set(vid, []Location{{Url: replica.host()}}, time.Minute)
+	t.Cleanup(func() { InvalidateVolumeIdLocationCache(vid) })
+
+	chunks := []*ChunkInfo{{Fid: vid + ",01637037d6", Size: int64(len(data))}}
+	reader := NewChunkedFileReader(chunks, pb.ServerAddress("127.0.0.1:1"), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	defer reader.Close()
+	got := make([]byte, 20)
+	if n, err := reader.ReadAt(got, 25); err != nil || n != len(got) || !bytes.Equal(got, data[25:45]) {
+		t.Fatalf("ReadAt(25) = (%d, %v), got %v, want %v", n, err, got, data[25:45])
+	}
+	for _, off := range []int64{-1, 101} {
+		if n, err := reader.ReadAt(got, off); n != 0 || !errors.Is(err, ErrInvalidRange) {
+			t.Fatalf("ReadAt(%d) = (%d, %v), want (0, %v)", off, n, err, ErrInvalidRange)
+		}
+	}
+}
