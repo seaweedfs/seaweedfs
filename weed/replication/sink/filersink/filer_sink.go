@@ -1586,10 +1586,10 @@ func catchUpMetadata(existing, incoming *filer_pb.Entry, sinkTtlSec int32, now t
 	// TTL ends when it did.
 	_, isS3Expiry := existing.GetExtended()[s3_constants.SeaweedFSExpiresS3]
 	_, isS3ExpiryOnSource := incoming.GetExtended()[s3_constants.SeaweedFSExpiresS3]
-	if ttlSec := existing.GetAttributes().GetTtlSec(); isS3Expiry && ttlSec > 0 && incoming.Attributes != nil {
+	if ttlSec := existing.GetAttributes().GetTtlSec(); isS3Expiry && incoming.Attributes != nil {
 		if isS3ExpiryOnSource && sinkTtlSec <= 0 {
 			updated.Attributes.TtlSec = incoming.Attributes.TtlSec // the data stays until the name goes
-		} else if !isS3ExpiryOnSource || ttlSec != incoming.Attributes.TtlSec {
+		} else if ttlSec > 0 && (!isS3ExpiryOnSource || ttlSec != incoming.Attributes.TtlSec) {
 			if updated.Extended == nil {
 				updated.Extended = make(map[string][]byte)
 			}

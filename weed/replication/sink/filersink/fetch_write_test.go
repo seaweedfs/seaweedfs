@@ -3483,6 +3483,22 @@ func TestNameAndDataExpireTogether(t *testing.T) {
 		require.Zero(t, target.dataTtlSec, "the data still goes")
 		require.NotEqual(t, before, target.at("/dst/f").Chunks[0].GetFileIdString())
 	})
+	t.Run("S3 ttl taken away and given again", func(t *testing.T) {
+		now := time.Now().Unix()
+		file := sourceFile("f", now-100, now-100, "ab")
+		file.Attributes.TtlSec = 600
+		file.Extended = map[string][]byte{s3_constants.ExtETagKey: []byte("e"), s3_constants.SeaweedFSExpiresS3: []byte("true")}
+		source := file
+		target, fs := newMoveCluster(t, func(dir, name string) (*filer_pb.Entry, error) { return liveAt(source)(dir, name) })
+		target.put("/dst", copyOf(file))
+		for i, ttlSec := range []int32{0, 900} {
+			source = proto.Clone(file).(*filer_pb.Entry)
+			source.Attributes.Mtime += int64(i) + 1
+			source.Attributes.TtlSec = ttlSec
+			require.NoError(t, fs.CreateEntry("/dst/f", source, nil))
+			require.Equal(t, ttlSec, target.at("/dst/f").Attributes.TtlSec)
+		}
+	})
 	t.Run("a version that is there is not copied again", func(t *testing.T) {
 		now := time.Now().Unix()
 		for name, prepare := range map[string]func(*filer_pb.Entry){
