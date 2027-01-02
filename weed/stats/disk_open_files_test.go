@@ -8,6 +8,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 )
@@ -15,6 +16,7 @@ import (
 func TestTooManyOpenFilesSayNothingAboutTheDisk(t *testing.T) {
 	config := DefaultDiskIOProbeConfig()
 	config.Enabled = true
+	config.Timeout, config.SlowLatency = time.Hour, time.Hour // a slow machine is not the matter here
 	for _, tc := range []struct {
 		name    string
 		failing bool // before the open files run out
