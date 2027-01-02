@@ -1112,18 +1112,8 @@ pub async fn scrub_ec_volume_distributed(
     Vec<String>,
 ) {
     // Phase A — under the Store read lock, snapshot the index scrub and grab the
-    // paths/scalars + shard-location staleness; release the lock before any await.
-    let (
-        ecx_path,
-        collection,
-        index_plan,
-        ecx_walk,
-        encode_ts_ns,
-        cached_locations,
-        cache_refreshed_at,
-        data_shards,
-        total_shards,
-    ) = {
+    // paths/scalars; release the lock before any await.
+    let (ecx_path, collection, index_plan, ecx_walk, encode_ts_ns, data_shards, total_shards) = {
         let store = state.store.read().unwrap();
         // Resolve the runtime matching the anchor's encode generation, not the
         // first-match find_ec_volume — otherwise the needle walk can scan an
@@ -1159,9 +1149,6 @@ pub async fn scrub_ec_volume_distributed(
         // mounted volume's encode_ts_ns no longer matches, abort like a
         // mid-scan unmount rather than mixing generations.
         let encode_ts_ns = ecv.encode_ts_ns;
-        // One read section, so the map and the refresh time it is aged against
-        // describe the same lookup.
-        let (cached_locations, cache_refreshed_at) = ecv.shard_locations_snapshot();
         let data_shards = ecv.data_shards as usize;
         let total_shards = (ecv.data_shards + ecv.parity_shards) as usize;
         (
@@ -1170,8 +1157,6 @@ pub async fn scrub_ec_volume_distributed(
             index_plan,
             ecx_walk,
             encode_ts_ns,
-            cached_locations,
-            cache_refreshed_at,
             data_shards,
             total_shards,
         )
@@ -1210,44 +1195,41 @@ pub async fn scrub_ec_volume_distributed(
     };
     let mut errs = seed_errs;
 
-    // Refresh the shard-location cache once up front (mirrors Go's
-    // cachedLookupEcShardLocations). A partial reply (< data_shards locations, a
-    // master mid-recovery) or a failed lookup is a hard, retryable error — never
-    // overwrite a good cache with a partial map or storm a down master per needle.
-    if claim_shard_locations_refresh(
-        state,
-        vid,
-        &cached_locations,
-        cache_refreshed_at,
-        data_shards,
-        total_shards,
-    ) {
-        match cached_lookup_ec_shard_locations(state, vid).await {
-            Ok(fresh) => {
-                let partial = located_shard_count(&fresh) < data_shards;
-                if write_back_shard_locations(state, vid, fresh, data_shards, expected_encode_ts_ns)
-                    .is_none()
-                    || partial
-                {
-                    mark_shard_locations_stale(state, vid);
-                    return (
-                        0,
-                        Vec::new(),
-                        vec![format!(
-                            "failed to locate shard via master grpc: fewer than {} data-shard locations returned",
-                            data_shards
-                        )],
-                    );
-                }
-            }
-            Err(e) => {
+    // Ask the master where the shards are, however fresh the cached map is: a
+    // shard that has moved since is not broken (Go's refreshEcShardLocations). A
+    // partial reply (< data_shards locations, a master mid-recovery) or a failed
+    // lookup is a hard, retryable error — never overwrite a good cache with a
+    // partial map or storm a down master per needle.
+    if let Some(ecv) =
+        find_ec_volume_for_scrub(&state.store.read().unwrap(), vid, expected_encode_ts_ns)
+    {
+        ecv.claim_shard_locations_refresh(|_| true);
+    }
+    match cached_lookup_ec_shard_locations(state, vid).await {
+        Ok(fresh) => {
+            let partial = located_shard_count(&fresh) < data_shards;
+            if write_back_shard_locations(state, vid, fresh, data_shards, expected_encode_ts_ns)
+                .is_none()
+                || partial
+            {
                 mark_shard_locations_stale(state, vid);
                 return (
                     0,
                     Vec::new(),
-                    vec![format!("failed to locate shard via master grpc: {}", e)],
+                    vec![format!(
+                        "failed to locate shard via master grpc: fewer than {} data-shard locations returned",
+                        data_shards
+                    )],
                 );
             }
+        }
+        Err(e) => {
+            mark_shard_locations_stale(state, vid);
+            return (
+                0,
+                Vec::new(),
+                vec![format!("failed to locate shard via master grpc: {}", e)],
+            );
         }
     }
 
@@ -1389,9 +1371,9 @@ pub async fn scrub_ec_volume_distributed(
                         }
                     };
                     match read {
-                        // A deleted shard yields no bytes; zero-fill the interval so
-                        // the assembled needle reaches read_bytes -> SizeMismatch{0}
-                        // -> the delete-state suppression (mirrors Go's pre-zeroed buffer).
+                        // The answer has no bytes to check. Deleted needles that are
+                        // to be checked are reported, like Go's pre-zeroed buffer.
+                        Ok((_, true)) if !force_deleted_needles_check => continue 'needles,
                         Ok((_, true)) => data.resize(data.len() + *ssize, 0),
                         Ok((buf, false)) => data.extend_from_slice(&buf),
                         Err(read_err) => {
@@ -1437,9 +1419,10 @@ pub async fn scrub_ec_volume_distributed(
                             };
                             match recovered {
                                 // Same as the direct read above: a holder reporting the
-                                // needle deleted is authoritative and answers with no
-                                // bytes, so zero-fill and let the delete-state
-                                // suppression have it.
+                                // needle deleted is authoritative.
+                                Ok((_, true)) if !force_deleted_needles_check => {
+                                    continue 'needles;
+                                }
                                 Ok((_, true)) => data.resize(data.len() + *ssize, 0),
                                 Ok((buf, false)) => data.extend_from_slice(&buf),
                                 Err(e) => {
