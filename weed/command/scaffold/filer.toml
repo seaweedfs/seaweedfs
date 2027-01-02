@@ -523,10 +523,6 @@ enabled = false
 pdaddrs = "localhost:2379"
 # prefix for filer TiKV keys, useful for sharing a TiKV cluster with multiple seaweedfs clusters
 keyPrefix = ""
-# Commit a write with one request to TiKV if all its keys are in one region (1PC), and let it
-# return after the first of two requests otherwise (async commit). Both need TiKV 5.0 or later.
-enable_1pc = true
-enable_async_commit = true
 # batch delete count, default 10000 in code
 #batchdelete_count = 20000
 

@@ -35,8 +35,6 @@ func init() {
 
 type TikvStore struct {
 	client          *txnkv.Client
-	onePC           bool
-	asyncCommit     bool
 	batchCommitSize int
 	keyPrefix       []byte
 }
@@ -59,8 +57,6 @@ func (store *TikvStore) Initialize(config util.Configuration, prefix string) err
 		bdc = defaultBatchCommitSize
 	}
 
-	store.onePC = config.GetBool(prefix + "enable_1pc")
-	store.asyncCommit = config.GetBool(prefix + "enable_async_commit")
 	store.batchCommitSize = bdc
 	store.keyPrefix = []byte(keyPrefix)
 	return store.initialize(ca, cert, key, verify_cn, pdAddrs)
@@ -387,13 +383,14 @@ func (store *TikvStore) BeginTransaction(ctx context.Context) (context.Context, 
 // begin starts a transaction. A commit is two writes to TiKV, one after the other. With
 // 1PC it is one if all keys are in one region. With async commit, the commit returns after
 // the first, and a reader that comes before the second finds out that it is committed.
+// A TiKV before 5.0 knows neither, and the client then commits in two steps.
 func (store *TikvStore) begin() (*txnkv.KVTxn, error) {
 	txn, err := store.client.Begin()
 	if err != nil {
 		return nil, err
 	}
-	txn.SetEnable1PC(store.onePC)
-	txn.SetEnableAsyncCommit(store.asyncCommit)
+	txn.SetEnable1PC(true)
+	txn.SetEnableAsyncCommit(true)
 	return txn, nil
 }
 
