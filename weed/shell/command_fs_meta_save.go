@@ -257,30 +257,38 @@ func doFollowMovedAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, 
 	}()
 
 	var changes uint64
+	// Read only when the log is through: the manifests of a file that it deletes may be
+	// gone, and not to be able to read one keeps fsck from purging anything.
+	manifests := make(map[string]*filer_pb.FullEntry)
 	err := treewalk.FollowThroughNow(ctx, filerClient, "shell", path, sinceNs, func(event *filer_pb.SubscribeMetadataResponse) error {
 		changes++
 		oldEntry, newEntry := event.EventNotification.OldEntry, event.EventNotification.NewEntry
+		// the chunks of a hard-linked file stay when one of its names is deleted
+		if event.EventNotification.DeleteChunks && (newEntry != nil || len(oldEntry.GetHardLinkId()) == 0) {
+			for _, chunk := range filer.DoMinusChunks(oldEntry.GetChunks(), newEntry.GetChunks()) {
+				delete(manifests, filer.ChunkIdentity(chunk.GetFileIdString()))
+			}
+		}
 		dir := filer_pb.MetadataEventTargetDirectory(event)
 		chunks := newEntry.GetChunks()
 		if oldEntry != nil && oldEntry.Name == newEntry.GetName() && event.Directory == dir {
 			chunks = filer.DoMinusChunks(chunks, oldEntry.GetChunks())
 		}
+		manifestChunks, chunks := filer.SeparateManifestChunks(chunks)
+		for _, chunk := range manifestChunks {
+			manifests[filer.ChunkIdentity(chunk.GetFileIdString())] = &filer_pb.FullEntry{Dir: dir, Entry: &filer_pb.Entry{Name: newEntry.Name, Chunks: []*filer_pb.FileChunk{chunk}}}
+		}
 		if len(chunks) == 0 {
 			return nil
 		}
-		if filer.HasChunkManifest(chunks) {
-			// The file may be gone by now, and its manifests with it.
-			current, _, _, err := filer_pb.GetEntry(ctx, filerClient, util.NewFullPath(dir, newEntry.Name))
-			if errors.Is(err, filer_pb.ErrNotFound) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			chunks = current.GetChunks()
-		}
 		return genFn(ctx, &filer_pb.FullEntry{Dir: dir, Entry: &filer_pb.Entry{Name: newEntry.Name, Chunks: chunks}}, outputChan)
 	})
+	for _, entry := range manifests {
+		if err != nil {
+			break
+		}
+		err = genFn(ctx, entry, outputChan)
+	}
 	close(outputChan)
 	if saveErr := <-saveErrChan; saveErr != nil {
 		return saveErr

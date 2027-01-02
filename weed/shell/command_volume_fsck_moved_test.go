@@ -34,6 +34,19 @@ func fsckOf(t *testing.T, server filer_pb.SeaweedFilerServer, findMissing bool) 
 	}
 }
 
+// changeAfterLog changes the tree once the end of the log that fsck reads is set.
+type changeAfterLog struct {
+	*treewalktest.Filer
+	change func(f *treewalktest.Filer)
+}
+
+func (s *changeAfterLog) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeMetadataServer) error {
+	if s.change != nil {
+		s.change(s.Filer)
+	}
+	return s.Filer.SubscribeMetadata(req, stream)
+}
+
 // A walk misses a file that is moved from a directory it has not read yet into one that
 // it has, and then the file's chunks look like orphans.
 func TestVolumeFsckCountsAFileMovedDuringTheWalk(t *testing.T) {
@@ -49,6 +62,8 @@ func TestVolumeFsckCountsAFileMovedDuringTheWalk(t *testing.T) {
 		manifest    bool
 		findMissing bool
 		change      func(f *treewalktest.Filer)
+		later       func(f *treewalktest.Filer) // after what fsck reads of the log
+		unresolved  int64
 		want        map[string]int // whose chunk 11 is, and how often
 	}{
 		{name: "moved", change: func(f *treewalktest.Filer) { f.Rename("/late/f", "/early/0") }, want: map[string]int{"/early/0": 1}},
@@ -76,6 +91,16 @@ func TestVolumeFsckCountsAFileMovedDuringTheWalk(t *testing.T) {
 			f.Rename("/late/f", "/early/0")
 			f.Remove("/early/0")
 		}, want: map[string]int{}},
+		// no volume server has the manifest here, so fsck must purge nothing
+		{name: "moved, and moved on later, with a manifest", manifest: true, change: func(f *treewalktest.Filer) {
+			f.Rename("/late/f", "/early/0")
+		}, later: func(f *treewalktest.Filer) { f.Rename("/early/0", "/early/1") }, unresolved: 1, want: map[string]int{"/early/0": 1}},
+		{name: "moved, and another one in its place later, with a manifest", manifest: true, change: func(f *treewalktest.Filer) {
+			f.Rename("/late/f", "/early/0")
+		}, later: func(f *treewalktest.Filer) {
+			f.Rename("/early/0", "/early/1")
+			put(f, "/early/0", chunk(12))
+		}, unresolved: 1, want: map[string]int{"/early/0": 1}},
 		// its chunks are gone, and no file misses them
 		{name: "moved and deleted, for missing chunks", findMissing: true, change: func(f *treewalktest.Filer) {
 			f.Rename("/late/f", "/early/0")
@@ -104,7 +129,7 @@ func TestVolumeFsckCountsAFileMovedDuringTheWalk(t *testing.T) {
 				}
 			}
 
-			c := fsckOf(t, f, tc.findMissing)
+			c := fsckOf(t, &changeAfterLog{f, tc.later}, tc.findMissing)
 			if err := c.collectFilerFileIdAndPaths(map[string]map[uint32]VInfo{"dn1": {7: {}}}, false, nil, 0, 0); err != nil {
 				t.Fatal(err)
 			}
@@ -119,8 +144,8 @@ func TestVolumeFsckCountsAFileMovedDuringTheWalk(t *testing.T) {
 			if !maps.Equal(got, tc.want) {
 				t.Errorf("the chunk belongs to %v, want %v", got, tc.want)
 			}
-			if unresolved := c.unresolvedManifestEntries.Load(); unresolved != 0 {
-				t.Errorf("%d manifests could not be read", unresolved)
+			if unresolved := c.unresolvedManifestEntries.Load(); unresolved != tc.unresolved {
+				t.Errorf("%d manifests could not be read, want %d", unresolved, tc.unresolved)
 			}
 		})
 	}

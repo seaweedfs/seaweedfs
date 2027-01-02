@@ -78,7 +78,7 @@ func (f *Filer) stamp() int64 {
 func (f *Filer) logEvent(dir util.FullPath, oldEntry, newEntry *filer_pb.Entry, newParent util.FullPath) {
 	event := &filer_pb.SubscribeMetadataResponse{
 		Directory:         string(dir),
-		EventNotification: &filer_pb.EventNotification{OldEntry: oldEntry, NewEntry: newEntry},
+		EventNotification: &filer_pb.EventNotification{OldEntry: oldEntry, NewEntry: newEntry, DeleteChunks: oldEntry != nil},
 		TsNs:              f.stamp(),
 	}
 	if newParent != "" && newParent != dir {
