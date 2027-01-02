@@ -4812,10 +4812,13 @@ impl VolumeServer for VolumeGrpcService {
             // delete. Go's handler locates the needle first: absent from the
             // first runtime fails the RPC so the caller moves to the next
             // holder; an existing tombstone is a no-op. An unmounted volume
-            // is a no-op too. A retry on this server resolves the volume
+            // fails it too. A retry on this server resolves the volume
             // through the first runtime, so it records last: a failure on
             // any other leaves it live and the retry fans out again.
             let journals = ec_journals(&self.state.store.read().unwrap(), vid);
+            if journals.is_empty() {
+                return Err(Status::not_found(format!("ec volume {} not found", vid)));
+            }
             let committed = journal_delete(&self.state, vid, needle_id, journals).await;
             match committed {
                 Ok(true) => {
@@ -19610,6 +19613,110 @@ mod tests {
             .await
             .expect("the shards are on a reachable peer");
         assert_eq!(got, want);
+    }
+
+    /// Go's TestDeleteEcShardNeedleAtTheHolderOfToday: the server that the shard
+    /// moved away from still has others of the volume, and would take the delete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ec_delete_follows_the_shard_that_moved() {
+        use crate::server::store_ec::delete_ec_shard_needle_distributed;
+        use master_pb::lookup_ec_volume_response::EcShardIdLocation;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        generate_and_mount_ec_1(&service, vec![1]).await;
+        let (former, former_tmp, _former_shutdown) =
+            serve_ec_1_shards_from_a_peer(&tmp, vec![2], false).await;
+        let (today, today_tmp, _today_shutdown) =
+            serve_ec_1_shards_from_a_peer(&tmp, vec![0], false).await;
+        {
+            let mut store = service.state.store.write().unwrap();
+            store.unmount_volume(VolumeId(1)).unwrap();
+            let holders = (0u8..14).map(|id| (id, vec![former.clone()])).collect();
+            let volume = store.find_ec_volume(VolumeId(1)).unwrap();
+            volume.merge_shard_locations(holders);
+        }
+        let port: u32 = today.rsplit('.').next().unwrap().parse().unwrap();
+        let holders = (0..14).map(|shard_id| EcShardIdLocation {
+            shard_id,
+            locations: vec![master_pb::Location {
+                url: format!("127.0.0.1:{port}"),
+                grpc_port: port,
+                ..Default::default()
+            }],
+        });
+        *service.state.current_master_url.write().await =
+            crate::server::handlers::tests::spawn_ec_lookup_master(holders.collect()).await;
+        delete_ec_shard_needle_distributed(&service.state, VolumeId(1), NeedleId(11))
+            .await
+            .unwrap();
+        let journaled = |tmp: &TempDir| std::fs::metadata(tmp.path().join("1.ecj")).unwrap().len();
+        assert_eq!((journaled(&former_tmp), journaled(&today_tmp)), (0, 8));
+    }
+
+    /// A master that does not answer leaves the map as trusted as it was, and is
+    /// not asked again by the next delete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ec_delete_without_a_master_uses_the_cached_holder() {
+        use crate::server::store_ec::delete_ec_shard_needle_distributed;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let (peer_tmp, _shutdown) =
+            put_ec_1_needle_shard_on_a_peer(&service, &tmp, vec![1], false).await;
+        delete_ec_shard_needle_distributed(&service.state, VolumeId(1), NeedleId(11))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::metadata(peer_tmp.path().join("1.ecj")).unwrap().len(), 8);
+        let store = service.state.store.read().unwrap();
+        let volume = store.find_ec_volume(VolumeId(1)).unwrap();
+        assert!(volume.delete_lookup_failed_within(std::time::Duration::from_secs(10)));
+        assert!(!volume.claim_shard_locations_refresh(|stale| stale));
+    }
+
+    /// A master that is still learning the shards names a holder of today, which
+    /// goes first, and leaves the map as trusted as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ec_delete_goes_to_the_holder_of_a_partial_answer() {
+        use crate::server::store_ec::delete_ec_shard_needle_distributed;
+        use master_pb::lookup_ec_volume_response::EcShardIdLocation;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let (former_tmp, _former_shutdown) =
+            put_ec_1_needle_shard_on_a_peer(&service, &tmp, vec![1], false).await;
+        let (today, today_tmp, _today_shutdown) =
+            serve_ec_1_shards_from_a_peer(&tmp, vec![0], false).await;
+        let port: u32 = today.rsplit('.').next().unwrap().parse().unwrap();
+        let holder = EcShardIdLocation {
+            shard_id: 0,
+            locations: vec![master_pb::Location {
+                url: format!("127.0.0.1:{port}"),
+                grpc_port: port,
+                ..Default::default()
+            }],
+        };
+        *service.state.current_master_url.write().await =
+            crate::server::handlers::tests::spawn_ec_lookup_master(vec![holder]).await;
+        delete_ec_shard_needle_distributed(&service.state, VolumeId(1), NeedleId(11))
+            .await
+            .unwrap();
+        let journaled = |tmp: &TempDir| std::fs::metadata(tmp.path().join("1.ecj")).unwrap().len();
+        assert_eq!((journaled(&former_tmp), journaled(&today_tmp)), (0, 8));
+        let store = service.state.store.read().unwrap();
+        let volume = store.find_ec_volume(VolumeId(1)).unwrap();
+        assert!(!volume.claim_shard_locations_refresh(|stale| stale));
+    }
+
+    /// Go's TestVolumeEcBlobDelete_WithoutTheVolumeFails.
+    #[tokio::test]
+    async fn test_volume_ec_blob_delete_without_the_volume_fails() {
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let request = volume_server_pb::VolumeEcBlobDeleteRequest {
+            volume_id: 904,
+            file_key: 5,
+            version: 3,
+            ..Default::default()
+        };
+        let e = service
+            .volume_ec_blob_delete(Request::new(request))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::NotFound);
     }
 
     /// The read goes on where the master says that the shards are now, and fails
