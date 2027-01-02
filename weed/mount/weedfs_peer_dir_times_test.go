@@ -120,6 +120,11 @@ func TestPeerChangeOfForgottenDirectoryFollowsItsRename(t *testing.T) {
 
 func TestPeerChangeFollowsARenameMadeHere(t *testing.T) {
 	create := &filer_pb.EventNotification{NewEntry: fileOfPeer(7, 200)}
+	late := func(t *testing.T, wfs *WFS, tsNs int64) {
+		deliverPeerDelete(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: &filer_pb.EventNotification{
+			NewEntry: fileOfPeer(7, 200), Signatures: []int32{peerSignature},
+		}})
+	}
 	for name, tc := range map[string]struct {
 		before func(t *testing.T, wfs *WFS, dir uint64)
 		after  func(t *testing.T, wfs *WFS, dir uint64, beforeRename int64)
@@ -136,9 +141,19 @@ func TestPeerChangeFollowsARenameMadeHere(t *testing.T) {
 			wfs.inodeToPath.Lookup(util.FullPath("/moved"), 100, true, false, dir, true)
 		}},
 		"its event comes after": {after: func(t *testing.T, wfs *WFS, _ uint64, beforeRename int64) {
-			deliverPeerDelete(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: beforeRename, EventNotification: &filer_pb.EventNotification{
-				NewEntry: fileOfPeer(7, 200), Signatures: []int32{peerSignature},
-			}})
+			late(t, wfs, beforeRename)
+		}},
+		"its event comes after the name is used again": {after: func(t *testing.T, wfs *WFS, dir uint64, beforeRename int64) {
+			again := wfs.inodeToPath.Lookup(util.FullPath("/dir"), 300, true, false, dir+1, true)
+			late(t, wfs, beforeRename)
+			if at, moved := wfs.dirMtimeOverlay(again); moved {
+				t.Fatalf("the directory made at the old name shows a change at %v", at)
+			}
+		}},
+		"its event comes after a second such rename": {after: func(t *testing.T, wfs *WFS, dir uint64, beforeRename int64) {
+			wfs.inodeToPath.Lookup(util.FullPath("/dir"), 300, true, false, dir+1, true)
+			renamedHere(t, wfs, "/dir", "/moved2", dir+1, true)
+			late(t, wfs, beforeRename)
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -181,6 +196,35 @@ func TestPeerChangeFollowsARenameWhoseAnswerWasLost(t *testing.T) {
 		t.Fatalf("rename = %v, want OK: the first attempt moved the directory", code)
 	}
 	checkPeerDirTimes(t, wfs, map[util.FullPath]time.Time{"/final": at, "/final/sub": at, "/final/forgotten": at, "/tmp2": at})
+}
+
+func TestLatePeerChangeFollowsARenameWhoseAnswerWasLost(t *testing.T) {
+	for _, forgotten := range []bool{false, true} {
+		store := newLostRenameStore()
+		fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+		fake.lose.Store(1)
+		source := lostRenameDir("tmp", lostRenameInode)
+		source.CommitTsNs = 5000
+		wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+		wfs.filerCallTimeout = replayLookupTimeout
+		wfs.option.NfsExport = true
+		wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
+		wireLostRenameView(t, wfs, nil, source)
+		if forgotten {
+			wfs.Forget(lostRenameInode, 1)
+		}
+		if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+			t.Fatalf("forgotten %v: rename = %v, want OK: the move landed", forgotten, code)
+		}
+		start := time.Now()
+		deliverPeerDelete(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/tmp", TsNs: 4000, EventNotification: &filer_pb.EventNotification{
+			NewEntry: fileOfPeer(7, 200), Signatures: []int32{peerSignature},
+		}})
+		inode := wfs.inodeToPath.Lookup(util.FullPath("/final"), 100, true, false, lostRenameInode, true)
+		if at, moved := wfs.dirMtimeOverlay(inode); !moved || at.Before(start) {
+			t.Fatalf("forgotten %v: the renamed directory shows a change at %v, want one since %v", forgotten, at, start)
+		}
+	}
 }
 
 // Another client renames the directory again before the replay.

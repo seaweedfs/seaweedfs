@@ -275,6 +275,9 @@ type WFS struct {
 	// peerDirTimes is dirMtimeMap by path, for directories that others changed
 	// while the kernel did not hold them (touchDirForPeer). Under dirMtimeMu.
 	peerDirTimes map[util.FullPath]time.Time
+	// movedDirs are the latest renames of directories applied here ahead of
+	// the log, oldest first (noteDirRename). Under dirMtimeMu.
+	movedDirs []dirRename
 
 	// dirTimes saves the new times of changed directories to the filer in the
 	// background; nil for a WFS not made by NewSeaweedFileSystem.

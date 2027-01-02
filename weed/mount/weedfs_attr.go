@@ -957,6 +957,10 @@ const dirMtimeMapMaxSize = 8192
 func (wfs *WFS) setDirMtime(inode uint64, t time.Time) {
 	wfs.dirMtimeMu.Lock()
 	defer wfs.dirMtimeMu.Unlock()
+	wfs.setDirMtimeLocked(inode, t)
+}
+
+func (wfs *WFS) setDirMtimeLocked(inode uint64, t time.Time) {
 	if wfs.dirMtimeMap == nil {
 		wfs.dirMtimeMap = make(map[uint64]time.Time)
 	}
@@ -987,30 +991,49 @@ func (wfs *WFS) touchDirForPeer(dirPath util.FullPath, tsNs int64) {
 	if at := time.Unix(0, tsNs); at.After(now) {
 		now = at
 	}
-	inodes := wfs.inodeToPath.InodesOf(dirPath)
-	for len(inodes) == 0 {
-		// A rename made here is applied ahead of the events before it.
-		removal, removed := wfs.metaCache.RemovedSince(context.Background(), dirPath, tsNs+1)
-		if !removed || removal.RenamedTo == "" {
-			break
+	wfs.dirMtimeMu.Lock()
+	defer wfs.dirMtimeMu.Unlock()
+	// A rename made here is applied ahead of the events before it.
+	for _, rename := range wfs.movedDirs {
+		if rename.from == dirPath && rename.tsNs > tsNs {
+			dirPath, tsNs = rename.to, rename.tsNs
 		}
-		dirPath, tsNs = removal.RenamedTo, removal.TsNs
-		inodes = wfs.inodeToPath.InodesOf(dirPath)
 	}
+	inodes := wfs.inodeToPath.InodesOf(dirPath)
 	for _, inode := range inodes {
-		wfs.setDirMtime(inode, now)
+		wfs.setDirMtimeLocked(inode, now)
 	}
 	if len(inodes) > 0 {
 		return
 	}
 	// The kernel forgot the directory, or never asked for it. An NFS client can
 	// have its listing all the same.
-	wfs.dirMtimeMu.Lock()
-	defer wfs.dirMtimeMu.Unlock()
 	if wfs.peerDirTimes == nil {
 		wfs.peerDirTimes = make(map[util.FullPath]time.Time)
 	}
 	keepDirTime(wfs.peerDirTimes, dirPath, now)
+}
+
+const dirRenamesMaxSize = 1024
+
+// dirRename is a rename of a directory, at the log position tsNs.
+type dirRename struct {
+	from, to util.FullPath
+	tsNs     int64
+}
+
+// noteDirRename is for a rename applied here ahead of the events before it,
+// which come for the old name (touchDirForPeer). Call it before movePeerDirTime.
+func (wfs *WFS) noteDirRename(from, to util.FullPath, tsNs int64) {
+	if !wfs.option.NfsExport || tsNs == 0 {
+		return
+	}
+	wfs.dirMtimeMu.Lock()
+	defer wfs.dirMtimeMu.Unlock()
+	if len(wfs.movedDirs) >= dirRenamesMaxSize {
+		wfs.movedDirs = slices.Delete(wfs.movedDirs, 0, dirRenamesMaxSize/4)
+	}
+	wfs.movedDirs = append(wfs.movedDirs, dirRename{from: from, to: to, tsNs: tsNs})
 }
 
 // movePeerDirTime is for a renamed directory. Those below it have events of
