@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"os/signal"
@@ -37,6 +38,7 @@ type flags struct {
 	nvmeReconnectOwner           bool
 	nvmeReconnectInterval        time.Duration
 	rejectLoopbackPublishTargets bool
+	deleteDeadFilesystemPods     bool
 	version                      bool
 	printReadyLine               bool
 	masterTLS                    link.TLSFiles // mutual TLS to blockmaster (all three or none)
@@ -60,6 +62,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.BoolVar(&f.nvmeReconnectOwner, "nvme-reconnect-owner", false, "opt-in: CSI node periodically reconnects missing mounted NVMe paths from refreshed publish evidence; skips volumes with replicationFactor other than 1 (unplanned failover may lose completed unflushed writes silently)")
 	fs.DurationVar(&f.nvmeReconnectInterval, "nvme-reconnect-interval", 5*time.Second, "interval for --nvme-reconnect-owner")
 	fs.BoolVar(&f.rejectLoopbackPublishTargets, "reject-loopback-publish-targets", false, "opt-in: reject loopback publish targets for node-loss recovery gates")
+	fs.BoolVar(&f.deleteDeadFilesystemPods, "delete-dead-filesystem-pods", false, "opt-in: delete a pod on this node whose filesystem stopped for an error of its disk, when a controller makes a new one; --node-id must be the Kubernetes node name")
 	fs.BoolVar(&f.version, "version", false, "print build provenance and exit")
 	fs.BoolVar(&f.printReadyLine, "t0-print-ready", false, "internal test-only: emit one structured JSON ready line after listener bind")
 	fs.SetOutput(os.Stderr)
@@ -193,6 +196,16 @@ func run(f flags) int {
 		reconnectCtx, cancelReconnect := context.WithCancel(context.Background())
 		defer cancelReconnect()
 		nodeSrv.StartMountedNVMeReconnectOwner(reconnectCtx, f.nvmeReconnectInterval)
+	}
+	if f.deleteDeadFilesystemPods {
+		pods, err := blockcsi.NewInClusterNodePods(f.nodeID)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "blockcsi: delete dead filesystem pods:", err)
+			return 1
+		}
+		podsCtx, cancelPods := context.WithCancel(context.Background())
+		defer cancelPods()
+		go (&blockcsi.DeadFilesystemPods{Pods: pods, Logger: log.Default()}).Run(podsCtx)
 	}
 
 	srv := link.NewServer(link.ServerConfig{})

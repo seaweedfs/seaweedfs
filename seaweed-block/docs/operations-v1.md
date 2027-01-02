@@ -652,6 +652,33 @@ Stage 1 recovery still uses CSI/node reattach through pod recreate. It does not
 claim transparent in-place I/O continuation. Transparent host-path switching
 for replicated volumes is withdrawn in v1.1.4 (see below).
 
+The pod has to be recreated by someone. Its filesystem stopped with the old
+connection, and kubelet restarts the container on that same mount, where it
+fails each time. With the chart's `csiNode.deleteDeadFilesystemPods: true` the
+CSI node plugin does it: it looks every 10 s and deletes a pod of its node whose
+volume has an XFS that shut down or an ext4 that the kernel made read-only or
+that refuses each write since its journal aborted, or whose disk the kernel took
+away. It deletes only a pod that a controller (a StatefulSet, a Deployment)
+replaces; another one it names in its log. So it does with a pod whose
+`restartPolicy` is not `Always`, such as that of a Job or of a workflow: its owner
+can take the deletion for a failure and end. Of any other controller it assumes
+that it makes a new pod. The value is off by default, because it gives the CSI
+service account the right to list and delete pods in every namespace. Kubelet
+keeps a mount as long as a pod on the node wants the volume. A StatefulSet makes its new pod when the old one is gone.
+A Deployment makes it before that: when it comes to the same node, it gets the
+stopped mount again: scale the Deployment to 0 and back. Nor does a new pod help
+when the cause is the volume itself, for example a single copy on a full or
+failing disk: its filesystem stops too. In both cases the plugin deletes ever
+more rarely, up to every five minutes, and says so in its log. It counts for each
+volume and forgets the count ten minutes after it last saw the filesystem
+stopped. The whole pod ends, also when it has other volumes that are healthy.
+What it keeps in an `emptyDir` or in the layer of its container is lost, also
+when the filesystem of the volume is only read-only and could still be read. It
+is a delete, not an eviction, so a PodDisruptionBudget does not stop it. The CSI
+controller has the same service account, so it gets the two rights too. How soon the filesystem stops is up to the initiator: at once when
+the old server answers that it serves no more, else after the initiator's own
+timeout.
+
 Reserved Stage 2 claim profile:
 
 | Profile | Claim label | Validation status |

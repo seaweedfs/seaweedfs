@@ -62,6 +62,11 @@ rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]
+  {{- if .Values.csiNode.deleteDeadFilesystemPods }}
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list", "delete"]
+  {{- end }}
   {{- if or .Values.operatorStatus.create .Values.lifecycleOwner.create }}
   - apiGroups: ["block.seaweedfs.com"]
     resources: ["swblockvolumes"]
