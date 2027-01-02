@@ -386,6 +386,11 @@ func (v *Volume) CommitCompact() error {
 	}
 	v.DataBackend = nil
 	stats.VolumeServerVolumeGauge.WithLabelValues(v.Collection, "volume").Dec()
+	defer func() {
+		if v.DataBackend == nil {
+			go v.reopenAfterFailedCommit()
+		}
+	}()
 
 	// makeupDiff has fsynced the .cpd/.cpx contents. Persist a durable .cpc
 	// commit marker BEFORE renaming so the two renames are atomic across a
@@ -430,6 +435,45 @@ func (v *Volume) CommitCompact() error {
 	}
 	glog.V(3).Infof("Finish committing volume %d", v.Id)
 	return nil
+}
+
+// reopenAfterFailedCommit loads a volume again whose commit failed after its
+// files were closed, as when the process is out of open files. Until then the
+// volume serves nothing, though its files are whole.
+func (v *Volume) reopenAfterFailedCommit() {
+	for wait := 100 * time.Millisecond; !v.closed.Load(); {
+		time.Sleep(wait)
+		err := v.reopen()
+		if err == nil {
+			return
+		}
+		glog.Warningf("volume %d is still closed after a failed vacuum commit: %v", v.Id, err)
+		if wait < time.Minute {
+			wait *= 2
+		}
+	}
+}
+
+func (v *Volume) reopen() error {
+	if err := v.claimCompactionStep(); err != nil {
+		return err
+	}
+	defer v.isCompactionInProgress.Store(false)
+	v.dataFileSyncLock.Lock()
+	defer v.dataFileSyncLock.Unlock()
+	v.dataFileAccessLock.Lock()
+	defer v.dataFileAccessLock.Unlock()
+	if v.closed.Load() || v.DataBackend != nil {
+		return nil
+	}
+	if v.tmpNm != nil { // of the compacted files, which may be rolled back
+		v.tmpNm.Close()
+		v.tmpNm = nil
+	}
+	if err := v.reconcileCompactState(); err != nil {
+		return err
+	}
+	return v.load(true, false, v.needleMapKind, 0, v.Version())
 }
 
 // vacuumedMaxFileKey returns the largest needle id this vacuum can erase, live
