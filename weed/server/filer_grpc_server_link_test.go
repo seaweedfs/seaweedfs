@@ -434,3 +434,45 @@ func TestForwardedLinkIsAnsweredWithItsNewName(t *testing.T) {
 	}
 	time.Sleep(300 * time.Millisecond) // the replay above
 }
+
+// Where a third filer stored the new name, its event is the one to wait for, and
+// not that every filer reports what it has logged until now.
+func TestForwardedLinkWaitsForTheFilerOfItsNewName(t *testing.T) {
+	c := newTwoFilers(t, func(fs *FilerServer) {
+		fs.filer.Store = filer.NewFilerStoreWrapper(newMapStore(t))
+		fs.filer.Signature = 1
+	})
+	third := pb.ServerAddress("127.0.0.1:1")
+	setRing(c.fsA, 0, []pb.ServerAddress{c.addrA, c.addrB, third})
+	ma := filer.NewMetaAggregator(c.fsA.filer, c.addrA, c.dial)
+	c.fsA.filer.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	ma.TrackPeerForTesting(c.addrB)
+	ma.TrackPeerForTesting(third)
+	r := &linkedRound{h: &linkingFilers{twoFilers: c, t: t}, dir: "/links"}
+	newPath := util.NewFullPath(r.dir, r.nameOwnedBy("b", third))
+
+	linkId, now := filer.NewHardLinkId(), time.Now().UnixNano()
+	ma.ReportPeerWatermarksForTesting(c.addrB, now, 0)
+	ma.ReportPeerWatermarksForTesting(third, now, 0)
+	time.AfterFunc(100*time.Millisecond, func() {
+		if err := c.fsA.filer.Store.InsertEntry(context.Background(), &filer.Entry{FullPath: newPath, HardLinkId: linkId, HardLinkCounter: 2}); err != nil {
+			t.Error(err)
+		}
+		ma.ReportPeerWatermarksForTesting(third, now+1, 0)
+	})
+
+	start := time.Now()
+	c.fsA.awaitLinkEvents(context.Background(), c.addrB, newPath,
+		&filer_pb.UpdateEntryResponse{LogTsNs: now, LogSignature: 2},
+		&filer_pb.CreateEntryResponse{LogSignature: 3, MetadataEvent: &filer_pb.SubscribeMetadataResponse{
+			TsNs:              now + 1,
+			EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{HardLinkId: linkId}},
+		}})
+	if took := time.Since(start); took > ownerEventsCatchUpCap/2 {
+		t.Errorf("waited %v", took)
+	}
+	if _, err := c.fsA.filer.Store.FindEntry(context.Background(), newPath); err != nil {
+		t.Errorf("answered without the new name: %v", err)
+	}
+}

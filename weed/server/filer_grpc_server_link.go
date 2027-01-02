@@ -45,7 +45,7 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 				if e != nil {
 					return e
 				}
-				fs.awaitLinkEvents(ctx, owner, forwarded.GetSource(), forwarded.GetCreated())
+				fs.awaitLinkEvents(ctx, owner, newPath, forwarded.GetSource(), forwarded.GetCreated())
 				ownerResp = forwarded
 				return nil
 			})
@@ -134,13 +134,22 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 // awaitLinkEvents waits until this filer has replayed a link that owner made: with
 // the file's event alone it knows of one name, and a delete of that name here would
 // take the chunks that the new one has.
-func (fs *FilerServer) awaitLinkEvents(ctx context.Context, owner pb.ServerAddress, source *filer_pb.UpdateEntryResponse, created *filer_pb.CreateEntryResponse) {
+func (fs *FilerServer) awaitLinkEvents(ctx context.Context, owner pb.ServerAddress, newPath util.FullPath, source *filer_pb.UpdateEntryResponse, created *filer_pb.CreateEntryResponse) {
 	tsNs := forwardedWriteTsNs(source.GetMetadataEvent(), source.GetLogTsNs())
+	createdTsNs := forwardedWriteTsNs(created.GetMetadataEvent(), created.GetLogTsNs())
 	switch created.GetLogSignature() {
 	case source.GetLogSignature():
-		tsNs = max(tsNs, forwardedWriteTsNs(created.GetMetadataEvent(), created.GetLogTsNs()))
+		tsNs = max(tsNs, createdTsNs)
 	case 0, fs.filer.Signature: // not stored, or stored here
 	default: // the new name is a third filer's
+		if third := fs.writeOwner(entryRouteKey(newPath)); third != "" {
+			fs.awaitOwnerEvents(ctx, third, createdTsNs)
+		}
+		name := created.GetMetadataEvent().GetEventNotification().GetNewEntry()
+		if stored, err := fs.filer.Store.FindEntry(ctx, newPath); name == nil || err == nil && bytes.Equal(stored.HardLinkId, name.HardLinkId) {
+			break
+		}
+		// The rings differ, or the name is gone again.
 		if err := fs.awaitPeerEvents(ctx); err != nil {
 			glog.WarningfCtx(ctx, "answering a link without all changes of other filers: %v", err)
 		}
