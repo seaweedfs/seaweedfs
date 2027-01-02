@@ -464,31 +464,36 @@ func (fs *FilerServer) awaitOwnerEvents(ctx context.Context, owner pb.ServerAddr
 	}
 }
 
-// awaitForwarderEvents waits, at the write owner of a create that another filer
-// passed on, for the changes the create builds on: the client made the directory
-// or freed the name at that filer, and this one may still have to replay that.
+// awaitForwarderEvents is checkForwardedWrite for a create, which waits here for
+// the changes it builds on: the client made the directory or freed the name at the
+// filer that passed it on, and this one may still have to replay that.
 // outdated reports whether the create would not go through as things are here;
 // it is the answer once all that the filers with other stores changed arrived.
-func (fs *FilerServer) awaitForwarderEvents(ctx context.Context, outdated func() bool) {
+func (fs *FilerServer) awaitForwarderEvents(ctx context.Context, key string, outdated func() bool) error {
+	if err := fs.checkForwardedWrite(ctx, key); err != nil {
+		return err
+	}
 	ma := fs.filer.MetaAggregator
 	if ma == nil || fs.filer.Dlm == nil || ma.PeerOnOtherStore() == "" || !outdated() {
-		return
+		return nil
 	}
 	peers := slices.DeleteFunc(slices.Clone(fs.filer.Dlm.LockRing.GetSnapshot()), ma.SharesStore)
-	ctx, cancel := context.WithTimeout(ctx, ownerEventsCatchUpCap)
+	waitCtx, cancel := context.WithTimeout(ctx, ownerEventsCatchUpCap)
 	defer cancel()
 	arrived := make(chan error, 1)
-	go func() { arrived <- fs.awaitEventsOf(ctx, peers) }()
-	for outdated() {
+	go func() { arrived <- fs.awaitEventsOf(waitCtx, peers) }()
+	for waiting := true; waiting && outdated(); {
 		select {
 		case err := <-arrived:
 			if err != nil {
 				glog.WarningfCtx(ctx, "applying a forwarded create without all changes of other filers: %v", err)
 			}
-			return
+			waiting = false
 		case <-time.After(ownerEventsPollInterval):
 		}
 	}
+	// the key may have another owner by now
+	return fs.checkForwardedWrite(ctx, key)
 }
 
 // storedEntry returns what this filer's store has at path. Unlike a lookup it

@@ -32,12 +32,11 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 
 	// The file's updates go to its write owner, whose store has them first.
 	if req.IsMoved {
-		if err := fs.checkForwardedWrite(ctx, entryRouteKey(oldPath)); err != nil {
+		if err := fs.awaitForwarderEvents(ctx, entryRouteKey(oldPath), func() bool {
+			return fs.lacksEntry(ctx, util.FullPath(req.NewDirectory)) || fs.lacksEntry(ctx, oldPath) || !fs.lacksEntry(ctx, newPath)
+		}); err != nil {
 			return nil, err
 		}
-		fs.awaitForwarderEvents(ctx, func() bool {
-			return fs.lacksEntry(ctx, util.FullPath(req.NewDirectory)) || fs.lacksEntry(ctx, oldPath) || !fs.lacksEntry(ctx, newPath)
-		})
 	} else {
 		var ownerResp *filer_pb.LinkEntryResponse
 		key := entryRouteKey(oldPath)

@@ -3,10 +3,12 @@ package weed_server
 import (
 	"context"
 	"fmt"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/peer"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -112,5 +114,20 @@ func TestForwardedCreateChecksBeforeAndAfterTheWait(t *testing.T) {
 		require.True(t, c.fsB.lacksEntry(ctx, expired.FullPath))
 		_, err := c.fsB.filer.Store.FindEntry(ctx, expired.FullPath)
 		require.NoError(t, err)
+	})
+	t.Run("the key gets another owner during the wait", func(t *testing.T) {
+		key, looks := "", 0
+		for i := 0; key == "" || c.fsB.writeOwner(key) != ""; i++ {
+			key = entryRouteKey(util.FullPath(fmt.Sprintf("/moves-%d", i)))
+		}
+		fromA := peer.NewContext(ctx, &peer.Peer{Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}})
+		err := c.fsB.awaitForwarderEvents(fromA, key, func() bool {
+			if looks++; looks == 2 {
+				c.fsB.filer.Dlm.LockRing.SetSnapshot([]pb.ServerAddress{c.addrA}, 2)
+				time.Sleep(time.Millisecond)
+			}
+			return looks < 2
+		})
+		require.True(t, filer_pb.IsNotWriteOwner(err), "got %v", err)
 	})
 }

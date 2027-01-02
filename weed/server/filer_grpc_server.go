@@ -305,10 +305,7 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 		}
 	}
 	if req.IsMoved {
-		if err := fs.checkForwardedWrite(ctx, entryRouteKey(fullpath)); err != nil {
-			return &filer_pb.CreateEntryResponse{}, err
-		}
-		fs.awaitForwarderEvents(ctx, func() bool {
+		if err := fs.awaitForwarderEvents(ctx, entryRouteKey(fullpath), func() bool {
 			if fs.lacksEntry(ctx, util.FullPath(req.Directory)) {
 				return true
 			}
@@ -317,7 +314,9 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 			}
 			current, err := fs.storedEntry(ctx, fullpath)
 			return req.OExcl && err == nil || conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, current)
-		})
+		}); err != nil {
+			return &filer_pb.CreateEntryResponse{}, err
+		}
 	} else {
 		sendCtx, answered := ctx, func(error) {}
 		if !routed {
