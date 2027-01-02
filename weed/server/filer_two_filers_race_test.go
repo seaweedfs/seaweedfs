@@ -946,3 +946,17 @@ func TestUpdateOfAnIndexedFileThatAnotherFilerRenamesKeepsItsInode(t *testing.T)
 		})
 	}
 }
+
+// The filer shows a root that no store has until it is first updated.
+func TestUpdateOfTheRootStoresIt(t *testing.T) {
+	h := newRacingFilers(t, &renamedMeanwhileStore{FilerStore: newMapStore(t)})
+	ctx := context.Background()
+	root := filer.Root.ToProtoEntry()
+	root.Attributes.Uid = 5
+	if _, err := h.a.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: "/", Entry: root}); err != nil {
+		t.Fatal(err)
+	}
+	if stored, err := h.a.filer.Store.FindEntry(ctx, "/"); err != nil || stored.Uid != 5 {
+		t.Errorf("stored root: %v, %v", stored, err)
+	}
+}

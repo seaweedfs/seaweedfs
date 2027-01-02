@@ -2310,7 +2310,8 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 			return nil
 		}
 		stamp = fs.filer.StampEntryCommitTsNs(newEntry)
-		if len(entry.HardLinkId) == 0 && len(newEntry.HardLinkId) == 0 { // a link's record is stored before its name
+		// A link's record is stored before its name, and the root may not be stored yet.
+		if len(entry.HardLinkId) == 0 && len(newEntry.HardLinkId) == 0 && lockPath != "/" {
 			ctx = filer.WithUpdateOnly(ctx)
 		}
 		return fs.filer.UpdateEntry(ctx, entry, newEntry, req.IsFromOtherCluster)
