@@ -24,6 +24,12 @@ recommends:
   # must have headers for the running kernel present at build time.
   - linux-headers-generic
 contents:
+  # rpm removes only the directories that the package lists. Scripts up to 0.2.13
+  # take an empty one for the newest version.
+  - dst: /usr/src/seaweedfs-vfs-0.2.11/
+    type: dir
+  - dst: /usr/src/seaweedfs-vfs-0.2.11/compat-probes/
+    type: dir
   - src: ../../kernel/seaweedvfs.c
     dst: /usr/src/seaweedfs-vfs-0.2.11/seaweedvfs.c
   - src: ../../kernel/swvfs_proto.h
