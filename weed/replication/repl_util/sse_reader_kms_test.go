@@ -73,7 +73,7 @@ func (u *kmsUpload) addPart(t *testing.T, plaintext []byte, multipart bool) {
 	if multipart {
 		encrypted, key, err = s3_sse.CreateSSEKMSEncryptedReaderWithBaseIVAndOffset(bytes.NewReader(plaintext), u.keyID, u.context, false, u.baseIV, 0)
 	} else {
-		encrypted, key, err = s3_sse.CreateSSEKMSEncryptedReaderWithBucketKey(bytes.NewReader(plaintext), u.keyID, u.context, false)
+		encrypted, key, err = s3_sse.CreateSSEKMSEncryptedReaderWithBucketKey(context.Background(), bytes.NewReader(plaintext), u.keyID, u.context, false)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -122,7 +122,7 @@ func (u *kmsUpload) entry() *filer_pb.Entry {
 
 func decryptAll(t *testing.T, ciphertext []byte, entry *filer_pb.Entry, lookup func(context.Context, string) ([]string, error)) []byte {
 	t.Helper()
-	decrypted, err := MaybeDecryptReader(bytes.NewReader(ciphertext), entry, lookup)
+	decrypted, err := MaybeDecryptReader(context.Background(), bytes.NewReader(ciphertext), entry, lookup)
 	if err != nil {
 		t.Fatalf("MaybeDecryptReader: %v", err)
 	}
@@ -181,11 +181,11 @@ func TestMaybeDecryptReader_SSEKMSMultipart(t *testing.T) {
 	if got := decryptAll(t, upload.ciphertext, folded, lookup); !bytes.Equal(got, want) {
 		t.Fatalf("manifest: plaintext differs from byte %d", firstDifference(got, want))
 	}
-	if _, err := MaybeDecryptReader(bytes.NewReader(upload.ciphertext), folded, nil); err == nil {
+	if _, err := MaybeDecryptReader(context.Background(), bytes.NewReader(upload.ciphertext), folded, nil); err == nil {
 		t.Error("accepted a manifest it cannot resolve")
 	}
 
-	decrypted, err := MaybeDecryptReader(bytes.NewReader(upload.ciphertext[:len(upload.ciphertext)-1]), entry, nil)
+	decrypted, err := MaybeDecryptReader(context.Background(), bytes.NewReader(upload.ciphertext[:len(upload.ciphertext)-1]), entry, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +195,7 @@ func TestMaybeDecryptReader_SSEKMSMultipart(t *testing.T) {
 
 	metadata := entry.Chunks[2].SseMetadata
 	entry.Chunks[2].SseMetadata = nil
-	if _, err := MaybeDecryptReader(bytes.NewReader(nil), entry, nil); err == nil {
+	if _, err := MaybeDecryptReader(context.Background(), bytes.NewReader(nil), entry, nil); err == nil {
 		t.Error("accepted an SSE-KMS chunk without its metadata")
 	}
 	entry.Chunks[2].SseMetadata = metadata
@@ -235,7 +235,7 @@ func TestMaybeDecryptReader_SSEKMSSinglePart(t *testing.T) {
 		}
 
 		inline := &filer_pb.Entry{Content: upload.ciphertext, Extended: legacy.Extended}
-		got, err := MaybeDecryptContent(inline.Content, inline)
+		got, err := MaybeDecryptContent(context.Background(), inline.Content, inline)
 		if err != nil || !bytes.Equal(got, plaintext) {
 			t.Errorf("inline: %v, plaintext differs from byte %d", err, firstDifference(got, plaintext))
 		}
@@ -303,7 +303,7 @@ func TestMaybeDecryptReader_SSEKMSRequireKeyCommitment(t *testing.T) {
 		Chunks:   entryOnly.Chunks,
 		Extended: map[string][]byte{s3_constants.SeaweedFSSSEKMSKey: noCommitmentEntryKey},
 	}
-	r, err := MaybeDecryptReader(bytes.NewReader(sp.ciphertext), noCommitment, nil)
+	r, err := MaybeDecryptReader(context.Background(), bytes.NewReader(sp.ciphertext), noCommitment, nil)
 	if err == nil {
 		_, err = io.ReadAll(r)
 	}
@@ -317,7 +317,7 @@ func TestMaybeDecryptReader_SSEKMSRequireKeyCommitment(t *testing.T) {
 		Chunks:   append(slices.Clone(mp.chunks[:part1Chunks]), stripChunkCommitments(mp.chunks[part1Chunks:])...),
 		Extended: map[string][]byte{s3_constants.SeaweedFSSSEKMSKey: mp.entryKey},
 	}
-	r, err = MaybeDecryptReader(bytes.NewReader(mp.ciphertext), mpMissingPart2, nil)
+	r, err = MaybeDecryptReader(context.Background(), bytes.NewReader(mp.ciphertext), mpMissingPart2, nil)
 	if err == nil {
 		_, err = io.ReadAll(r)
 	}
@@ -340,7 +340,7 @@ func TestMaybeDecryptReader_SSEKMSRequireKeyCommitment(t *testing.T) {
 		Chunks:   []*filer_pb.FileChunk{sp.chunks[0], tampered, sp.chunks[2], sp.chunks[3]},
 		Extended: map[string][]byte{s3_constants.SeaweedFSSSEKMSKey: sp.entryKey},
 	}
-	r, err = MaybeDecryptReader(bytes.NewReader(sp.ciphertext), tamperedEntry, nil)
+	r, err = MaybeDecryptReader(context.Background(), bytes.NewReader(sp.ciphertext), tamperedEntry, nil)
 	if err == nil {
 		_, err = io.ReadAll(r)
 	}

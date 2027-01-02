@@ -253,7 +253,7 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 	}
 	var own *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { own = proto.Clone(e).(*filer_pb.Entry) })
-	opener := fuse.Owner{Uid: own.Attributes.Uid, Gid: own.Attributes.Gid}
+	opener := fuse.Owner{Uid: own.Attributes.Uid, Gid: fh.createGid}
 	if stored == nil || !wfs.mayTruncate(opener, stored) || stored.WormEnforcedAtTsNs != 0 ||
 		stored.SSEType() != filer_pb.SSEType_NONE || !wfs.appendsTo(fh, stored) {
 		return false, nil

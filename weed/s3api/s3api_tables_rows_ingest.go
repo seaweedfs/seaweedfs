@@ -246,5 +246,5 @@ func (ri *tableRowIngester) readMetadataFile(ctx context.Context, bucket, locati
 			return nil, err
 		}
 	}
-	return s3_sse.MaybeDecryptContent(content, entry)
+	return s3_sse.MaybeDecryptContent(ctx, content, entry)
 }

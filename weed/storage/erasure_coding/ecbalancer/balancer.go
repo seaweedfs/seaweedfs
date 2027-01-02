@@ -45,8 +45,11 @@ type Node struct {
 	// regardless of what its freeSlots say.
 	noReceive bool
 	disks     map[uint32]*disk
-	shards    map[volKey]*volumeShards
-	machine   *machine // set by buildRacks
+	// sourceOnly disks give shards away, and the slots this frees are no room
+	// for other shards: the disk is of another type than the balanced one.
+	sourceOnly map[uint32]bool
+	shards     map[volKey]*volumeShards
+	machine    *machine // set by buildRacks
 }
 
 type disk struct {
@@ -215,6 +218,16 @@ func (n *Node) receiveSlots() int {
 // free EC shard slots.
 func (n *Node) AddDisk(diskID uint32, diskType string, freeSlots, shardCount int) {
 	n.disks[diskID] = &disk{diskID: diskID, diskType: diskType, freeSlots: freeSlots, shardCount: shardCount}
+}
+
+// SetDiskSourceOnly marks a disk of another type than the balanced one: its shards
+// can move away, but it is no target and the slots they free do not count. Use it
+// instead of AddDisk.
+func (n *Node) SetDiskSourceOnly(diskID uint32) {
+	if n.sourceOnly == nil {
+		n.sourceOnly = make(map[uint32]bool)
+	}
+	n.sourceOnly[diskID] = true
 }
 
 // AddDiskTags records placement tags (e.g. "ssd","fast") for a disk, used by
@@ -520,11 +533,11 @@ func shedOverLimit(vk volKey, nodes map[string]*Node, racks map[string]*rack, di
 					targetDisk: dstDisk,
 					phase:      phase,
 				})
-				releaseShard(src, vk, shardID)
+				freed := releaseShard(src, vk, shardID)
 				reserveShard(dst, vk, shardID, dstDisk)
-				src.freeSlots++
+				src.freeSlots += freed
 				dst.freeSlots--
-				racks[src.rack].freeSlots++
+				racks[src.rack].freeSlots += freed
 				racks[dst.rack].freeSlots--
 			}
 		}
@@ -908,7 +921,7 @@ func balanceShardTypeAcrossRacks(vk volKey, nodes map[string]*Node, racks map[st
 			targetDisk: destDisk,
 			phase:      "cross_rack",
 		})
-		releaseShard(pm.src, vk, pm.shardID)
+		freed := releaseShard(pm.src, vk, pm.shardID)
 		reserveShard(destNode, vk, pm.shardID, destDisk)
 		srcRack := pm.src.rack
 		shardsPerRack[destRack] = append(shardsPerRack[destRack], pm.shardID)
@@ -916,11 +929,11 @@ func balanceShardTypeAcrossRacks(vk volKey, nodes map[string]*Node, racks map[st
 		rackShardCount[destRack]++
 		rackShardCount[srcRack]--
 		racks[destRack].freeSlots--
-		racks[srcRack].freeSlots++
+		racks[srcRack].freeSlots += freed
 		// Account at the node level too, so pickNodeInRack does not over-plan a
 		// limited-capacity destination across successive moves.
 		destNode.freeSlots--
-		pm.src.freeSlots++
+		pm.src.freeSlots += freed
 		moved[pm.shardID] = true
 	}
 	return moves
@@ -1092,11 +1105,11 @@ func meetPlacement(vk volKey, nodes map[string]*Node, racks map[string]*rack, di
 			targetDisk: dstDisk,
 			phase:      phase,
 		})
-		releaseShard(src, vk, shardID)
+		freed := releaseShard(src, vk, shardID)
 		reserveShard(dst, vk, shardID, dstDisk)
-		src.freeSlots++
+		src.freeSlots += freed
 		dst.freeSlots--
-		racks[src.rack].freeSlots++
+		racks[src.rack].freeSlots += freed
 		racks[dst.rack].freeSlots--
 		inRack[src.rack]--
 		inRack[dst.rack]++
@@ -1217,12 +1230,13 @@ func withinRackMachineSpread(vk volKey, r *rack, machines map[string][]*Node, di
 			targetDisk: destDisk,
 			phase:      "within_rack",
 		})
-		releaseShard(pm.src, vk, pm.shardID)
+		freed := releaseShard(pm.src, vk, pm.shardID)
 		reserveShard(destNode, vk, pm.shardID, destDisk)
 		shardsPerMachine[destHost] = append(shardsPerMachine[destHost], pm.shardID)
 		shardsPerMachine[pm.src.host] = removeInt(shardsPerMachine[pm.src.host], pm.shardID)
-		pm.src.freeSlots++
+		pm.src.freeSlots += freed
 		destNode.freeSlots--
+		r.freeSlots += freed - 1
 	}
 	return moves
 }
@@ -1311,14 +1325,15 @@ func balanceShardTypeAcrossNodes(vk volKey, r *rack, diskType string, dataShards
 			targetDisk: destDisk,
 			phase:      "within_rack",
 		})
-		releaseShard(pm.src, vk, pm.shardID)
+		freed := releaseShard(pm.src, vk, pm.shardID)
 		reserveShard(destNode, vk, pm.shardID, destDisk)
 		shardsPerNode[destID] = append(shardsPerNode[destID], pm.shardID)
 		shardsPerNode[pm.src.id] = removeInt(shardsPerNode[pm.src.id], pm.shardID)
 		nodeShardCount[destID]++
 		nodeShardCount[pm.src.id]--
-		pm.src.freeSlots++
+		pm.src.freeSlots += freed
 		destNode.freeSlots--
+		r.freeSlots += freed - 1
 	}
 	return moves
 }
@@ -1382,13 +1397,13 @@ func detectGlobalImbalance(nodes map[string]*Node, racks map[string]*rack, diskT
 			}
 			moves = append(moves, m)
 			vk := volKey{collection: m.collection, vid: m.volumeID}
-			releaseShard(m.source, vk, m.shardID)
+			freed := releaseShard(m.source, vk, m.shardID)
 			reserveShard(m.target, vk, m.shardID, m.targetDisk)
 			spread.move(vk, m.source.host, m.target.host)
 			blocked.forget(m.source, m.target)
 			nodeShardCounts[m.source.id]--
 			nodeShardCounts[m.target.id]++
-			m.source.freeSlots++
+			m.source.freeSlots += freed
 			m.target.freeSlots--
 		}
 	}
@@ -1747,16 +1762,20 @@ func reserveShard(node *Node, vk volKey, shardID int, diskID uint32) {
 	}
 }
 
-// releaseShard removes a shard of the volume from a node's model.
-func releaseShard(node *Node, vk volKey, shardID int) {
+// releaseShard removes a shard of the volume from a node's model and returns the
+// slots this frees for other shards: one per copy that was not on a source-only disk.
+func releaseShard(node *Node, vk volKey, shardID int) (freed int) {
 	info, ok := node.shards[vk]
 	if !ok {
-		return
+		return 0
 	}
 	sid := erasure_coding.ShardId(shardID)
 	for diskID, bits := range info.diskShardBits {
 		if bits.Has(sid) {
 			info.diskShardBits[diskID] = bits.Clear(sid)
+			if !node.sourceOnly[diskID] {
+				freed++
+			}
 			if d, ok := node.disks[diskID]; ok {
 				d.shardCount--
 				d.freeSlots++
@@ -1764,6 +1783,7 @@ func releaseShard(node *Node, vk volKey, shardID int) {
 		}
 	}
 	info.shardBits = info.shardBits.Clear(sid)
+	return freed
 }
 
 // applyMovesToTopology simulates moves so later phases see updated placement.
@@ -1776,30 +1796,21 @@ func applyMovesToTopology(moves []*move, racks map[string]*rack) {
 	for _, m := range moves {
 		sid := erasure_coding.ShardId(m.shardID)
 		vk := volKey{collection: m.collection, vid: m.volumeID}
-		dedup := m.source.id == m.target.id
+
+		if m.source.id == m.target.id {
+			freed := releaseShard(m.source, vk, m.shardID)
+			m.source.freeSlots += freed
+			if r, ok := racks[m.source.rack]; ok {
+				r.freeSlots += freed
+			}
+			continue
+		}
 
 		if srcInfo, ok := m.source.shards[vk]; ok {
 			srcInfo.shardBits = srcInfo.shardBits.Clear(sid)
-			for diskID := range srcInfo.diskShardBits {
-				if !srcInfo.diskShardBits[diskID].Has(sid) {
-					continue
-				}
-				srcInfo.diskShardBits[diskID] = srcInfo.diskShardBits[diskID].Clear(sid)
-				if dedup {
-					if d, ok := m.source.disks[diskID]; ok {
-						d.shardCount--
-						d.freeSlots++
-					}
-				}
+			for diskID, bits := range srcInfo.diskShardBits {
+				srcInfo.diskShardBits[diskID] = bits.Clear(sid)
 			}
-		}
-
-		if dedup {
-			m.source.freeSlots++
-			if r, ok := racks[m.source.rack]; ok {
-				r.freeSlots++
-			}
-			continue
 		}
 
 		dstInfo, ok := m.target.shards[vk]

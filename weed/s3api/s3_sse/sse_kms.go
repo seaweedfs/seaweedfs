@@ -50,7 +50,7 @@ const (
 )
 
 // CreateSSEKMSEncryptedReaderWithBucketKey creates an encrypted reader with optional S3 Bucket Keys optimization
-func CreateSSEKMSEncryptedReaderWithBucketKey(r io.Reader, keyID string, encryptionContext map[string]string, bucketKeyEnabled bool) (io.Reader, *SSEKMSKey, error) {
+func CreateSSEKMSEncryptedReaderWithBucketKey(ctx context.Context, r io.Reader, keyID string, encryptionContext map[string]string, bucketKeyEnabled bool) (io.Reader, *SSEKMSKey, error) {
 	if bucketKeyEnabled {
 		// Use S3 Bucket Keys optimization - try to get or create a bucket-level data key
 		// Note: This is a simplified implementation. In practice, this would need
@@ -61,7 +61,7 @@ func CreateSSEKMSEncryptedReaderWithBucketKey(r io.Reader, keyID string, encrypt
 	}
 
 	// Generate data key using common utility
-	dataKeyResult, err := GenerateKMSDataKey(keyID, encryptionContext)
+	dataKeyResult, err := GenerateKMSDataKey(ctx, keyID, encryptionContext)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -103,7 +103,7 @@ func CreateSSEKMSEncryptedReaderWithBaseIVAndOffset(r io.Reader, keyID string, e
 	}
 
 	// Generate data key using common utility
-	dataKeyResult, err := GenerateKMSDataKey(keyID, encryptionContext)
+	dataKeyResult, err := GenerateKMSDataKey(context.Background(), keyID, encryptionContext)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -134,7 +134,7 @@ func CreateSSEKMSEncryptedReaderWithBaseIVAndOffset(r io.Reader, keyID string, e
 }
 
 // CreateSSEKMSDecryptedReader creates a decrypted reader using KMS envelope encryption
-func CreateSSEKMSDecryptedReader(r io.Reader, sseKey *SSEKMSKey) (io.Reader, error) {
+func CreateSSEKMSDecryptedReader(ctx context.Context, r io.Reader, sseKey *SSEKMSKey) (io.Reader, error) {
 	kmsProvider := kms.GetGlobalKMS()
 	if kmsProvider == nil {
 		return nil, fmt.Errorf("KMS is not configured")
@@ -146,7 +146,6 @@ func CreateSSEKMSDecryptedReader(r io.Reader, sseKey *SSEKMSKey) (io.Reader, err
 		EncryptionContext: sseKey.EncryptionContext,
 	}
 
-	ctx := context.Background()
 	decryptResp, err := kmsProvider.Decrypt(ctx, decryptReq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decrypt data key: %w", err)
@@ -379,7 +378,7 @@ func ValidateKMSEncryptionContext(encryptionContext map[string]string) error {
 
 // GenerateKMSDataKey generates a new data encryption key using KMS
 // This function encapsulates the common pattern used across all SSE-KMS functions
-func GenerateKMSDataKey(keyID string, encryptionContext map[string]string) (*KMSDataKeyResult, error) {
+func GenerateKMSDataKey(ctx context.Context, keyID string, encryptionContext map[string]string) (*KMSDataKeyResult, error) {
 	// Validate keyID to prevent injection attacks and malformed requests to KMS service.
 	// A KMS answers an ID it can't parse as not found, and so does CopyObject.
 	if !IsValidKMSKeyID(keyID) {
@@ -407,7 +406,7 @@ func GenerateKMSDataKey(keyID string, encryptionContext map[string]string) (*KMS
 	}
 
 	// Generate the data key
-	dataKeyResp, err := kmsProvider.GenerateDataKey(context.Background(), generateDataKeyReq)
+	dataKeyResp, err := kmsProvider.GenerateDataKey(ctx, generateDataKeyReq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate KMS data key: %w", err)
 	}

@@ -1,6 +1,7 @@
 package weed_server
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"sync"
@@ -110,7 +111,7 @@ func (fs *FilerServer) changeStarting(ctx context.Context, shard *master_pb.Buck
 }
 
 // awaitPeerEvents returns once this filer has the events of all that the other
-// filers of the group have changed until now, by their own clocks.
+// filers of the group have changed until now, by the positions of their logs.
 func (fs *FilerServer) awaitPeerEvents(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, bucketLeaseRenewTimeout)
 	defer cancel()
@@ -138,8 +139,8 @@ func (fs *FilerServer) awaitEventsOf(ctx context.Context, peers []pb.ServerAddre
 			defer asking.Done()
 			var tsNs int64
 			err := pb.WithFilerClient(false, 0, peer, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-				resp, err := client.Ping(fs.peerContext(ctx), &filer_pb.PingRequest{})
-				tsNs = resp.GetStartTimeNs()
+				resp, err := client.Ping(fs.peerContext(ctx), &filer_pb.PingRequest{WithLogTsNs: true})
+				tsNs = cmp.Or(resp.GetLogTsNs(), resp.GetStartTimeNs()) // an older filer tells only its host's time
 				return err
 			})
 			if err == nil && (fs.filer.MetaAggregator == nil || !waitFor(ctx, bucketLeaseRenewTimeout, func() bool { return fs.filer.MetaAggregator.PeerDeliveredThrough(peer, tsNs) })) {

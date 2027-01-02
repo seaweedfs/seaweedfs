@@ -6,12 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"runtime"
 	"sync"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -815,4 +818,145 @@ func TestTwoFilersOnAStoreThatTakesEveryCommitLoseData(t *testing.T) {
 		store.kv = map[string][]byte{}
 		return store
 	}, false)
+}
+
+// renamedMeanwhileStore has another filer rename x to y between the read and the write
+// of an update of x. As on Redis, the write can tell that x is gone.
+type renamedMeanwhileStore struct {
+	filer.FilerStore
+	rename func()
+}
+
+func (s *renamedMeanwhileStore) UpdateEntry(ctx context.Context, entry *filer.Entry) error {
+	if rename := s.rename; rename != nil {
+		s.rename = nil
+		rename()
+	}
+	if _, err := s.FindEntry(ctx, entry.FullPath); err != nil && filer.IsUpdateOnly(ctx) {
+		return err
+	}
+	return s.FilerStore.UpdateEntry(ctx, entry)
+}
+
+// A mount that exports its files has the filer index a file once it is looked
+// up, and the program that looked it up can rename it at the same moment.
+func TestUpdateOfAFileThatAnotherFilerRenamesLeavesOneName(t *testing.T) {
+	for _, op := range []string{"update", "index"} {
+		t.Run(op, func(t *testing.T) {
+			store := &renamedMeanwhileStore{FilerStore: newMapStore(t)}
+			h := newRacingFilers(t, store)
+			r := h.newRound(&filerRace{name: op})
+			ctx := context.Background()
+			x, err := h.a.filer.FindEntry(ctx, r.path("x"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.rename = func() {
+				if err := r.rename(ctx, h.b, "x", "y"); err != nil {
+					t.Errorf("rename: %v", err)
+				}
+			}
+			if op == "update" {
+				entry := x.ToProtoEntry()
+				entry.Attributes.FileMode = 0600
+				if err := r.update(ctx, h.a, entry); status.Code(err) != codes.NotFound {
+					t.Errorf("update: %v, want NotFound", err)
+				}
+			} else if _, err := h.a.IndexInodes(ctx, &filer_pb.IndexInodesRequest{Items: []*filer_pb.IndexInodesRequest_Item{
+				{Directory: r.dir, Name: "x", Inode: x.ShownInode()},
+			}}); err != nil {
+				t.Errorf("index: %v", err)
+			}
+			if store.rename != nil {
+				t.Fatal("x was not updated")
+			}
+			if entry, err := r.lookup(h.a, "x"); err != filer_pb.ErrNotFound {
+				t.Errorf("x is back: %v, %v", entry, err)
+			}
+			if _, err := r.lookup(h.a, "y"); err != nil {
+				t.Errorf("y: %v", err)
+			}
+		})
+	}
+}
+
+// renamedBeforeReadStore has another filer rename x once its update has begun,
+// before the store wrapper reads x again or stores its inode row.
+type renamedBeforeReadStore struct {
+	renamedMeanwhileStore
+	afterRead bool // rename it right after that read
+}
+
+func (s *renamedBeforeReadStore) renameFirst(ctx context.Context) {
+	if rename := s.rename; rename != nil && filer.IsUpdateOnly(ctx) {
+		s.rename = nil
+		rename()
+	}
+}
+
+func (s *renamedBeforeReadStore) FindEntry(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
+	if !s.afterRead {
+		s.renameFirst(ctx)
+	}
+	entry, err := s.FilerStore.FindEntry(ctx, p)
+	s.renameFirst(ctx)
+	return entry, err
+}
+
+func (s *renamedBeforeReadStore) KvPut(ctx context.Context, key, value []byte) error {
+	s.renameFirst(ctx)
+	return s.FilerStore.KvPut(ctx, key, value)
+}
+
+func TestUpdateOfAnIndexedFileThatAnotherFilerRenamesKeepsItsInode(t *testing.T) {
+	for i := range 4 {
+		isDirectory, afterRead := i&1 != 0, i&2 != 0
+		t.Run(fmt.Sprintf("directory=%v,afterRead=%v", isDirectory, afterRead), func(t *testing.T) {
+			store := &renamedBeforeReadStore{renamedMeanwhileStore{FilerStore: newMapStore(t)}, afterRead}
+			h := newRacingFilers(t, store)
+			r := h.newRound(&filerRace{name: "indexed"})
+			ctx := context.Background()
+			attributes := raceFileAttributes()
+			attributes.Inode, attributes.Indexed = 77, true
+			if isDirectory {
+				attributes.FileMode = uint32(os.ModeDir | 0755)
+			}
+			if err := r.create(ctx, h.a, &filer_pb.CreateEntryRequest{Entry: &filer_pb.Entry{Name: "from", IsDirectory: isDirectory, Attributes: attributes}}); err != nil {
+				t.Fatal(err)
+			}
+			entry, err := r.lookup(h.a, "from")
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.rename = func() {
+				if err := r.rename(ctx, h.b, "from", "to"); err != nil {
+					t.Errorf("rename: %v", err)
+				}
+			}
+			entry.Attributes.Uid = 5
+			if err := r.update(ctx, h.a, entry); status.Code(err) != codes.NotFound {
+				t.Errorf("update: %v, want NotFound", err)
+			}
+			if store.rename != nil {
+				t.Fatal("the update did not read the entry")
+			}
+			if found, err := h.a.filer.FindEntryByInode(ctx, 77, util.FullPath(r.dir)); err != nil || found.FullPath != r.path("to") {
+				t.Errorf("inode 77 leads to %v, %v", found, err)
+			}
+		})
+	}
+}
+
+// The filer shows a root that no store has until it is first updated.
+func TestUpdateOfTheRootStoresIt(t *testing.T) {
+	h := newRacingFilers(t, &renamedMeanwhileStore{FilerStore: newMapStore(t)})
+	ctx := context.Background()
+	root := filer.Root.ToProtoEntry()
+	root.Attributes.Uid = 5
+	if _, err := h.a.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: "/", Entry: root}); err != nil {
+		t.Fatal(err)
+	}
+	if stored, err := h.a.filer.Store.FindEntry(ctx, "/"); err != nil || stored.Uid != 5 {
+		t.Errorf("stored root: %v, %v", stored, err)
+	}
 }

@@ -3,6 +3,7 @@ package mount
 import (
 	"os"
 	"os/user"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -134,30 +135,21 @@ func hasAccess(callerUid, callerGid, fileUid, fileGid uint32, perm uint32, mask 
 		return (perm>>6)&mask == mask
 	}
 
-	isMember := callerGid == fileGid
-	if !isMember {
-		groupIDs, err := cachedLookupSupplementaryGroupIDs(callerUid)
-		if err != nil {
-			// Cannot determine supplementary group membership.
-			// Fall through to "other" permission check since we already
-			// know the caller is not the owner (checked above) and not
-			// in the primary group.
-			return (perm & mask) == mask
-		}
-		fileGidStr := strconv.Itoa(int(fileGid))
-		for _, gidStr := range groupIDs {
-			if gidStr == fileGidStr {
-				isMember = true
-				break
-			}
-		}
-	}
-
-	if isMember {
+	if inGroup(callerUid, callerGid, fileGid) {
 		return (perm>>3)&mask == mask
 	}
 
 	return (perm & mask) == mask
+}
+
+// inGroup reports whether the caller belongs to group. One whose supplementary
+// groups cannot be determined does only by its primary group.
+func inGroup(callerUid, callerGid, group uint32) bool {
+	if callerGid == group {
+		return true
+	}
+	groupIDs, err := cachedLookupSupplementaryGroupIDs(callerUid)
+	return err == nil && slices.Contains(groupIDs, strconv.Itoa(int(group)))
 }
 
 // checkStickyBit enforces the POSIX sticky-bit rule: when a directory has the

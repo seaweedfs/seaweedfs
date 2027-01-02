@@ -2309,6 +2309,14 @@ impl VolumeIo {
         self.last_write_needle_key = id;
         self.last_write_deleted = false;
     }
+
+    /// Lets go of what a failed load has opened, as Go's `load` does.
+    fn drop_handles(&mut self) {
+        self.nm = None;
+        self.dat_file = None;
+        self.dat_reader = None;
+        self.remote_dat_file = None;
+    }
 }
 
 /// How long a write may take before heartbeats report its disk as stalled, for
@@ -8101,9 +8109,63 @@ impl Volume {
             self.last_modified_ts_seconds.load(Ordering::Relaxed) != 0 && !io.last_write_deleted;
         let load_result = self.load_io(&mut io, true, false, 0, self.version());
         io.keep_last_modified_ts_on_load = false;
+        if load_result.is_err() {
+            io.drop_handles();
+        }
         load_result?;
 
         Ok(())
+    }
+
+    /// Loads a volume again, in the background, whose commit failed after its files
+    /// were closed, as when the process is out of open files. Until then the volume
+    /// serves nothing, though its files are whole. Mirrors Go's
+    /// `reopenAfterFailedCommit`.
+    pub(crate) fn reopen_after_failed_commit(self: &Arc<Self>) {
+        if self.io.read().unwrap().nm.is_some() {
+            return;
+        }
+        let volume = Arc::downgrade(self);
+        let retry = move || {
+            let mut wait = Duration::from_millis(100);
+            loop {
+                std::thread::sleep(wait);
+                // Gone once the volume is unmounted or deleted.
+                let Some(v) = volume.upgrade() else { return };
+                let Err(e) = v.reopen() else { return };
+                warn!(
+                    "volume {} is still closed after a failed vacuum commit: {}",
+                    v.id, e
+                );
+                if wait < Duration::from_secs(60) {
+                    wait *= 2;
+                }
+            }
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name(format!("reopen-{}", self.id))
+            .spawn(retry)
+        {
+            warn!("volume {} stays closed: {}", self.id, e);
+        }
+    }
+
+    fn reopen(&self) -> Result<(), VolumeError> {
+        let _claim = self.claim_compaction()?;
+        let _sync_guard = self.data_file_sync_lock.lock().unwrap();
+        let _lease = self.data_file_access_control.write_lock();
+        // A delete that failed half way leaves the volume unavailable.
+        if self.is_closed() || self.io_unavailable.is_set() || self.io.read().unwrap().nm.is_some()
+        {
+            return Ok(());
+        }
+        self.reconcile_compact_state()?;
+        let mut io = self.io.write().unwrap();
+        let loaded = self.load_io(&mut io, true, false, 0, self.version());
+        if loaded.is_err() {
+            io.drop_handles();
+        }
+        loaded
     }
 
     /// The largest needle id this vacuum could erase, live or deleted, and the
@@ -19542,6 +19604,94 @@ mod tests {
         fs::remove_dir(v.file_name(".rdb")).unwrap();
         v.commit_compact().unwrap();
         assert_eq!(read(&v), b"data");
+    }
+
+    /// A commit that fails after it closed the files leaves a volume that serves
+    /// again once the cause is gone, without a restart.
+    #[test]
+    fn test_volume_reopens_after_failed_vacuum_commit() {
+        for kind in [NeedleMapKind::InMemory, NeedleMapKind::Redb] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            let mut v = Volume::new(dir, dir, VolumeId(1), kind, &VolumeSpec::default()).unwrap();
+            for id in 1..=3 {
+                write_test_needle(&mut v, id, b"data");
+            }
+            let needle = |id: u64| Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0x12345678),
+                ..Needle::default()
+            };
+            v.delete_needle(&mut needle(1), false).unwrap();
+            v.compact_by_index(0, 0, |_| true).unwrap();
+            // the commit marker cannot be written
+            fs::create_dir(v.file_name(".cpc")).unwrap();
+            let v = Arc::new(v);
+            assert!(v.commit_compact().is_err());
+            assert!(matches!(
+                v.read_needle(&mut needle(3)),
+                Err(VolumeError::NoIndex(_))
+            ));
+
+            v.reopen_after_failed_commit();
+            fs::remove_dir(v.file_name(".cpc")).unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while v.read_needle(&mut needle(3)).is_err() {
+                assert!(Instant::now() < deadline, "{kind:?}: still closed");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(v.read_needle(&mut needle(1)).is_err());
+            v.read_needle(&mut needle(2)).unwrap();
+            let mut added = Needle {
+                data: b"more".to_vec(),
+                data_size: 4,
+                ..needle(4)
+            };
+            v.write_needle(&mut added, true, false).unwrap();
+            v.read_needle(&mut needle(4)).unwrap();
+            assert!(!v.is_compacting());
+        }
+    }
+
+    /// The load of a read-only volume opens the index before the .dat. One that fails
+    /// in between leaves no volume that passes for loaded.
+    #[test]
+    fn test_read_only_volume_reopens_after_failed_reload() {
+        const ID: VolumeId = VolumeId(9187);
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let spec = VolumeSpec::default();
+        let mut v = Volume::new(dir, dir, ID, NeedleMapKind::InMemory, &spec).unwrap();
+        write_test_needle(&mut v, 1, b"data");
+        v.set_read_only_persist(false, true).unwrap();
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        let (cpd, kept) = (v.file_name(".cpd"), v.file_name(".kept"));
+        let _hook = commit_swap_hook::register(ID, {
+            let kept = kept.clone();
+            move || {
+                fs::copy(&cpd, &kept).unwrap();
+                fs::write(&cpd, [0xff; 64]).unwrap(); // no super block
+            }
+        });
+        let v = Arc::new(v);
+        assert!(v.commit_compact().is_err());
+        assert!(v.io.read().unwrap().nm.is_none());
+
+        fs::rename(&kept, v.file_name(".dat")).unwrap();
+        v.reopen_after_failed_commit();
+
+        let mut needle = Needle {
+            id: NeedleId(1),
+            ..Needle::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while v.read_needle(&mut needle).is_err() {
+            assert!(Instant::now() < deadline, "still closed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(needle.data, b"data");
+        assert!(v.is_read_only());
     }
 
     /// With no .cpc marker, leftover .cpd/.cpx are an abandoned generation;

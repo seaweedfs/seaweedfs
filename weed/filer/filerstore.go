@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"golang.org/x/sync/errgroup"
@@ -181,6 +183,29 @@ type IsolatingTransactionStore interface {
 // conflict errors have been checked; having BeginTransaction alone is not enough.
 type ConflictRefusingStore interface {
 	RefusesConflictingCommits() bool
+}
+
+// PrefetchingStore is implemented by a store whose transactions keep what they have read,
+// misses included: a lookup that comes later does not ask the store again.
+type PrefetchingStore interface {
+	// PrefetchEntries reads the entries at paths with one request, in the transaction
+	// that ctx carries.
+	PrefetchEntries(ctx context.Context, paths []util.FullPath) error
+}
+
+// ConflictAttempts bounds how often a transaction is run while the store refuses its
+// commit for that of another filer.
+const ConflictAttempts = 12
+
+// WaitAfterConflict waits before run n+1 of a transaction. The other transaction is over,
+// and most take a few milliseconds, so the first waits are short. They differ, so that two
+// that have met do not meet again.
+func WaitAfterConflict(n int) {
+	most := time.Millisecond
+	for ; n > 1 && most < 64*time.Millisecond; n-- {
+		most *= 2
+	}
+	time.Sleep(most/4 + rand.N(most))
 }
 
 // ConflictRefusingOnRequestStore is implemented by a store whose transactions

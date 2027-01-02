@@ -253,21 +253,33 @@ func (r *ReplicaListener) Serve() {
 	go r.acceptLoop()
 }
 
-// Stop shuts down the listener. Safe to call multiple times. Closes
-// the listener (no new accepts) and waits for in-flight handlers to
-// drain. Handlers will exit on their own when the remote side closes
-// the conn or sends a frame; if you need to force handler exit
-// regardless of remote state (e.g., simulating replica-process death
-// in tests), use StopHard.
+// Stop shuts down the listener and every connection it accepted. Safe to call
+// multiple times. It closes the listener (no new accepts), lets each handler
+// finish the frame it is on, reply included, and returns once all are done. A
+// frame not read in full by then is not applied and gets no reply: to the
+// primary it is a connection that closed before the ack.
 //
-// Production / operational guidance: prefer Stop for normal shutdown
-// (process exit, role change, volume close) — handlers exit cleanly
-// after the OS-level FIN/RST from the remote primary's process exit
-// or transport timeout. StopHard is intended for test fault-injection
-// and exceptional emergency-stop paths only; using it as the default
-// shutdown route on production deployments would mask graceful-drain
-// bugs that real-world primaries depend on.
+// It does not wait for the primary to hang up: a live primary keeps its
+// connections open for as long as it runs, so a replica that waited for that
+// could not exit while its primary was up.
 func (r *ReplicaListener) Stop() {
+	r.stop(func(c net.Conn) { _ = c.SetReadDeadline(time.Unix(1, 0)) })
+}
+
+// StopHard is like Stop but closes the connections at once: a frame being
+// handled may lose its reply. Component tests use it to simulate "replica
+// process died", where the OS would FIN/RST the connections.
+//
+// Role withdrawal also uses it after FenceAsPrimary has drained all admitted
+// mutations: peer connections must not hold a withdrawn endpoint.
+// Safe to call multiple times. Idempotent.
+func (r *ReplicaListener) StopHard() {
+	r.stop(func(c net.Conn) { _ = c.Close() })
+}
+
+// stop ends the accept loop, calls end on every open connection, and waits for
+// the handlers. end must make a handler's next read fail.
+func (r *ReplicaListener) stop(end func(net.Conn)) {
 	select {
 	case <-r.stopCh:
 		return // already stopped
@@ -275,42 +287,13 @@ func (r *ReplicaListener) Stop() {
 	}
 	close(r.stopCh)
 	r.listener.Close()
-	r.wg.Wait()
-	r.closeSettledSessions()
-}
-
-// StopHard is like Stop but also forcibly closes all active handler
-// connections so handlers exit immediately. Used by component tests
-// that simulate "replica process died" without ever closing the
-// remote (primary) side of the conn — in production, the OS would
-// FIN/RST conns from a dead process; on localhost in-process tests,
-// nothing closes them, and Stop's wg.Wait would block forever.
-//
-// Role withdrawal may also use this after FenceAsPrimary has drained all
-// admitted mutations: idle peer connections must not hold a withdrawn endpoint.
-// Safe to call multiple times. Idempotent.
-//
-// This seam exists to make the restart-catch-up component test
-// deterministic without depending on remote-side teardown.
-func (r *ReplicaListener) StopHard() {
-	select {
-	case <-r.stopCh:
-		return
-	default:
-	}
-	close(r.stopCh)
-	r.listener.Close()
-	// Snapshot + close active conns. Handler goroutines will return
-	// from ReadMsg with an error and run their deferred conn.Close().
+	// acceptLoop registers a connection under the same lock only while stopCh
+	// is open, so none escapes this pass.
 	r.mu.Lock()
-	conns := make([]net.Conn, 0, len(r.conns))
 	for c := range r.conns {
-		conns = append(conns, c)
+		end(c)
 	}
 	r.mu.Unlock()
-	for _, c := range conns {
-		_ = c.Close()
-	}
 	r.wg.Wait()
 	r.closeSettledSessions()
 }
@@ -332,8 +315,8 @@ func (r *ReplicaListener) acceptLoop() {
 			}
 		}
 		r.mu.Lock()
-		// Join admission with StopHard's connection snapshot. A connection
-		// accepted just before Close must not escape the shutdown snapshot.
+		// Join admission with stop's pass over the connections. A connection
+		// accepted just before Close must not escape it.
 		select {
 		case <-r.stopCh:
 			r.mu.Unlock()

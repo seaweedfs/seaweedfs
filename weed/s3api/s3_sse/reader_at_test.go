@@ -2,6 +2,7 @@ package s3_sse
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -244,7 +245,7 @@ func TestReaderAtSinglePart(t *testing.T) {
 		}
 		checkAllRanges(t, legacy, f.raw, f.plain, 13)
 		// and matches what replication decrypts
-		repl, err := MaybeDecryptReader(bytes.NewReader(f.raw.data), f.entry, nil)
+		repl, err := MaybeDecryptReader(context.Background(), bytes.NewReader(f.raw.data), f.entry, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -262,7 +263,7 @@ func TestReaderAtMultipart(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkAllRanges(t, ra, f.raw, f.plain, 5)
-	repl, err := MaybeDecryptReader(bytes.NewReader(f.raw.data), f.entry, nil)
+	repl, err := MaybeDecryptReader(context.Background(), bytes.NewReader(f.raw.data), f.entry, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

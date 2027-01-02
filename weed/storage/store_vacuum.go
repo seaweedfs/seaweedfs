@@ -52,6 +52,9 @@ func (s *Store) CommitCompactVolume(vid needle.VolumeId) (bool, int64, error) {
 	if v := s.findVolume(vid); v != nil {
 		isReadOnly := v.IsReadOnly()
 		err := v.CommitCompact()
+		if err != nil {
+			v.reopenAfterFailedCommit()
+		}
 		var volumeSize int64 = 0
 		if err == nil && v.DataBackend != nil {
 			volumeSize, _, _ = v.DataBackend.GetStat()

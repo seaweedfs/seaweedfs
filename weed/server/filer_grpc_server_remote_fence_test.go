@@ -162,6 +162,27 @@ func TestLookupFenceCoversRemoteImport(t *testing.T) {
 	require.GreaterOrEqual(t, resp.LogTsNs, delivered, "lookup fence below the import event it reflects")
 }
 
+// A name longer than the filer takes is never imported, and a lookup shows it all
+// the same.
+func TestUpdateOfARemoteObjectThatIsNotImportedStoresIt(t *testing.T) {
+	fs, store, _ := newRemoteMountTestServer(t)
+	fs.filer.BuildGuardedRemoteClient = func(context.Context, *remote_pb.RemoteConf, bool) (remote_storage.RemoteStorageClient, error) {
+		return remoteStatClient{}, nil
+	}
+	name := strings.Repeat("x", int(fs.filer.MaxFilenameLength)+1)
+	ctx := context.Background()
+	found, err := fs.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/b", Name: name})
+	require.NoError(t, err)
+	require.Nil(t, store.entries["/buckets/b/"+name], "the object was imported")
+
+	found.Entry.Attributes.Uid = 5
+	_, err = fs.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: "/buckets/b", Entry: found.Entry})
+	require.NoError(t, err)
+	stored := store.entries["/buckets/b/"+name]
+	require.NotNil(t, stored, "the update was not stored")
+	require.EqualValues(t, 5, stored.Uid)
+}
+
 // remoteCacheVolumeHook runs onFetch while the remote object downloads.
 type remoteCacheVolumeHook struct {
 	remoteCacheVolume

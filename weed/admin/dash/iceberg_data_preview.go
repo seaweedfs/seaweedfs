@@ -384,7 +384,7 @@ func (s *AdminServer) readFilerFileContent(ctx context.Context, fullPath string)
 	if tooLarge {
 		return nil, fmt.Errorf("file too large to load (%d bytes)", filer.FileSize(entry))
 	}
-	return repl_util.DecryptContent(keyFiler{s}, content, entry)
+	return repl_util.DecryptContent(ctx, keyFiler{s}, content, entry)
 }
 
 type keyFiler struct{ s *AdminServer }

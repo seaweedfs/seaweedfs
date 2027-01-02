@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"encoding/base64"
 	"io"
 	"net/http"
@@ -91,7 +92,7 @@ func (s3a *S3ApiServer) handleSSEKMSEncryption(r *http.Request, dataReader io.Re
 	} else {
 		// Generate a new IV for single-part uploads
 		glog.V(4).Infof("handleSSEKMSEncryption: creating encrypted reader for single-part (no base IV)")
-		encryptedReader, sseKey, encErr = CreateSSEKMSEncryptedReaderWithBucketKey(dataReader, keyID, encryptionContext, bucketKeyEnabled)
+		encryptedReader, sseKey, encErr = CreateSSEKMSEncryptedReaderWithBucketKey(context.Background(), dataReader, keyID, encryptionContext, bucketKeyEnabled)
 	}
 
 	if encErr != nil {

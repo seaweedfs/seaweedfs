@@ -46,6 +46,11 @@ func (s *vacuumTestServer) VolumeStatus(context.Context, *volume_server_pb.Volum
 	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: s.readOnly}, nil
 }
 
+// CopyFile sends an empty index.
+func (s *vacuumTestServer) CopyFile(*volume_server_pb.CopyFileRequest, volume_server_pb.VolumeServer_CopyFileServer) error {
+	return nil
+}
+
 func (s *vacuumTestServer) VacuumVolumeCompact(*volume_server_pb.VacuumVolumeCompactRequest, volume_server_pb.VolumeServer_VacuumVolumeCompactServer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

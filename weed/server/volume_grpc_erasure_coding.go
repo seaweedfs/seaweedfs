@@ -1515,7 +1515,11 @@ func (vs *VolumeServer) VolumeEcBlobDelete(ctx context.Context, req *volume_serv
 	// server resolves the volume through the first runtime, so it records
 	// last: a failure on any other leaves it live and the retry fans out again.
 	var pending []*erasure_coding.EcVolume
-	for i, localEcVolume := range vs.store.FindAllEcVolumes(needle.VolumeId(req.VolumeId)) {
+	localEcVolumes := vs.store.FindAllEcVolumes(needle.VolumeId(req.VolumeId))
+	if len(localEcVolumes) == 0 {
+		return nil, status.Errorf(codes.NotFound, "ec volume %d not found", req.VolumeId)
+	}
+	for i, localEcVolume := range localEcVolumes {
 		live, err := isLiveInLocalEcVolume(localEcVolume, req, i > 0)
 		if err != nil {
 			return nil, err

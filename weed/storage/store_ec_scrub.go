@@ -23,7 +23,8 @@ func (s *Store) ScrubEcVolume(vid needle.VolumeId, mode volume_server_pb.VolumeS
 	if !found {
 		return 0, nil, []error{fmt.Errorf("EC volume id %d not found", vid)}
 	}
-	if err := s.cachedLookupEcShardLocations(ecv); err != nil {
+	// a shard that has moved since the last lookup is not broken
+	if err := s.refreshEcShardLocations(ecv); err != nil {
 		return 0, nil, []error{fmt.Errorf("failed to locate shard via master grpc %s: %v", s.masterAddress(), err)}
 	}
 	return s.scrubEcVolumeWalk(ecv, mode, forceDeletedNeedlesCheck)
@@ -56,7 +57,8 @@ func (s *Store) ScrubEcVolumeMerged(merged *erasure_coding.MergedEcRuntimes, mod
 			return 0, nil, []error{fmt.Errorf("EC volume id %d not found", anchor.VolumeId)}
 		}
 	}
-	if err := s.cachedLookupEcShardLocations(ecv); err != nil {
+	// a shard that has moved since the last lookup is not broken
+	if err := s.refreshEcShardLocations(ecv); err != nil {
 		return 0, nil, []error{fmt.Errorf("failed to locate shard via master grpc %s: %v", s.masterAddress(), err)}
 	}
 
@@ -115,7 +117,11 @@ func (s *Store) scrubEcVolumeWalk(ecv *erasure_coding.EcVolume, mode volume_serv
 			ecv.ShardLocationsLock.RUnlock()
 			readErr := errors.New("no known shard locations")
 			if ok {
-				if _, _, readErr = s.readRemoteEcShardInterval(sourceDataNodes, id, ecv.VolumeId, shardId, chunk, offset, ecv.EncodeTsNs); readErr == nil {
+				var isDeleted bool
+				if _, isDeleted, readErr = s.readRemoteEcShardInterval(sourceDataNodes, id, ecv.VolumeId, shardId, chunk, offset, ecv.EncodeTsNs); readErr == nil {
+					if isDeleted && !forceDeletedNeedlesCheck {
+						return nil // the answer has no bytes to check
+					}
 					data = append(data, chunk...)
 					continue
 				}
@@ -141,9 +147,11 @@ func (s *Store) scrubEcVolumeWalk(ecv *erasure_coding.EcVolume, mode volume_serv
 				break
 			}
 			// A holder reporting the needle deleted is authoritative, and it answers
-			// with no bytes: the chunk stays zeroed and reaches ReadBytes as the
-			// delete-state mismatch the walk below already tolerates.
-			if _, isDeleted, err := s.recoverOneRemoteEcShardInterval(id, ecv, shardId, chunk, offset); err != nil && !isDeleted {
+			// with no bytes: such a needle is passed over, unless deleted ones are to
+			// be checked, where the zeroed chunk is reported as a mismatch below.
+			if _, isDeleted, err := s.recoverOneRemoteEcShardInterval(id, ecv, shardId, chunk, offset); isDeleted && !forceDeletedNeedlesCheck {
+				return nil
+			} else if err != nil && !isDeleted {
 				errs = append(errs, fmt.Errorf("failed to recover EC shard %d for needle %d on volume %d (interval %d/%d): %v", shardId, id, ecv.VolumeId, i+1, len(intervals), err))
 				break
 			}

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -247,7 +248,7 @@ func TestCatchUpMetadataNeedsSameContent(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.incoming.Extended = map[string][]byte{"Content-Type": []byte("changed")}
-			if _, holds := catchUpMetadata(tt.existing, tt.incoming, time.Unix(1000, 0)); holds {
+			if _, holds := catchUpMetadata(tt.existing, tt.incoming, 0, time.Unix(1000, 0)); holds {
 				t.Fatal("the destination does not hold the incoming content")
 			}
 		})
@@ -264,7 +265,7 @@ func TestCatchUpMetadataWormStamp(t *testing.T) {
 		existing.WormEnforcedAtTsNs = tt.existing
 		incoming := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, 2000)
 		incoming.WormEnforcedAtTsNs = tt.incoming
-		updated, holds := catchUpMetadata(existing, incoming, time.Unix(1000, 0))
+		updated, holds := catchUpMetadata(existing, incoming, 0, time.Unix(1000, 0))
 		if !holds {
 			t.Fatalf("%+v: the destination holds the content", tt)
 		}
@@ -288,7 +289,7 @@ func TestCatchUpMetadataKeepsStorageRuleTtl(t *testing.T) {
 		existing.Attributes.TtlSec = tt.existing
 		incoming := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, 3000)
 		incoming.Attributes.TtlSec = tt.incoming
-		updated, holds := catchUpMetadata(existing, incoming, time.Unix(1000, 0))
+		updated, holds := catchUpMetadata(existing, incoming, 0, time.Unix(1000, 0))
 		if !holds || updated == nil {
 			t.Fatalf("%+v: the later retention must be taken", tt)
 		}
@@ -449,7 +450,7 @@ func TestCatchUpMetadataKeepsLockMark(t *testing.T) {
 		if tt.incoming != "" {
 			incoming.Extended[filer_pb.ExtLockRequiredKey] = []byte(tt.incoming)
 		}
-		updated, holds := catchUpMetadata(existing, incoming, time.Unix(1000, 0))
+		updated, holds := catchUpMetadata(existing, incoming, 0, time.Unix(1000, 0))
 		if !holds || updated == nil {
 			t.Fatalf("%+v: the later retention must be taken", tt)
 		}
@@ -467,14 +468,14 @@ func TestCatchUpMetadataLeavesPendingRemoteRename(t *testing.T) {
 	existing.Extended[filer.ExtRemoteRenameSourceKey] = []byte("/buckets/b/old")
 	incoming := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, 2000)
 	incoming.Attributes.Mime = "text/plain"
-	updated, holds := catchUpMetadata(existing, incoming, time.Unix(1000, 0))
+	updated, holds := catchUpMetadata(existing, incoming, 0, time.Unix(1000, 0))
 	if !holds || updated != nil {
 		t.Fatalf("the copy must be left as it is: holds %v updated %v", holds, updated)
 	}
 
 	// it still takes a stronger lock, keeping its marker and other metadata
 	incoming.Extended[s3_constants.ExtLegalHoldKey] = []byte(s3_constants.LegalHoldOn)
-	updated, holds = catchUpMetadata(existing, incoming, time.Unix(1000, 0))
+	updated, holds = catchUpMetadata(existing, incoming, 0, time.Unix(1000, 0))
 	if !holds || updated == nil || string(updated.GetExtended()[s3_constants.ExtLegalHoldKey]) != s3_constants.LegalHoldOn {
 		t.Fatalf("the copy must take the legal hold: holds %v updated %v", holds, updated)
 	}
@@ -486,7 +487,7 @@ func TestCatchUpMetadataLeavesPendingRemoteRename(t *testing.T) {
 	// and a copy without a marker does not take the source's
 	delete(existing.Extended, filer.ExtRemoteRenameSourceKey)
 	incoming.Extended[filer.ExtRemoteRenameSourceKey] = []byte("/buckets/b/old")
-	updated, holds = catchUpMetadata(existing, incoming, time.Unix(1000, 0))
+	updated, holds = catchUpMetadata(existing, incoming, 0, time.Unix(1000, 0))
 	if !holds || updated == nil {
 		t.Fatal("the new content type must be taken")
 	}
@@ -1134,5 +1135,168 @@ func TestCreateEntryMetadataUpdateKeepsInode(t *testing.T) {
 		if got := dst.lastUpdate.Load().GetAttributes().GetInode(); got != want {
 			t.Errorf("stored inode %d: updated to %d, want %d", stored, got, want)
 		}
+	}
+}
+
+// The target filer makes a missing parent folder with the current time, and the
+// source's folder keeps its older mtime when its mode or attributes change.
+func TestUpdateEntryReachesFolderTheTargetMadeAsParent(t *testing.T) {
+	folder := func(mtime, crtime int64, mode uint32) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "d", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: mtime, Crtime: crtime, FileMode: mode}}
+	}
+	old, changed := folder(100, 90, 0o755), folder(100, 90, 0o700)
+	changed.Extended = map[string][]byte{"xattr-user.a": []byte("b")}
+	chmodded := folder(200, 200, 0o750)
+	chmodded.Attributes.Ctime = 300
+	sameSecond := folder(200, 200, 0o750)
+	sameSecond.Attributes.MtimeNs, sameSecond.Attributes.Ctime, sameSecond.Attributes.CtimeNs = 100, 200, 900
+
+	for name, tc := range map[string]struct {
+		existing *filer_pb.Entry
+		updates  int32
+	}{
+		"made as a parent":      {folder(200, 200, 0o755), 1},
+		"changed on the target": {folder(300, 200, 0o755), 0},
+		"chmod on the target":   {chmodded, 0},
+		"chmod right after":     {sameSecond, 0},
+		"made with mode 750":    {folder(200, 200, 0o750), 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dst, dstAddr := startRecordingFiler(t, tc.existing)
+			fs := &FilerSink{
+				filerSource:    startSourceFilerWithEntry(t, changed, ""),
+				dir:            "/dst",
+				grpcAddress:    dstAddr,
+				grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+				executor:       util.NewLimitedConcurrentExecutor(1),
+			}
+			if _, err := fs.UpdateEntry("/dst/d", old, "/dst", changed, false, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got := dst.updates.Load(); got != tc.updates {
+				t.Fatalf("%d updates, want %d", got, tc.updates)
+			}
+			if got := dst.lastUpdate.Load(); got != nil && (got.Attributes.FileMode != 0o700 || len(got.Extended) != 1) {
+				t.Fatalf("the folder got mode %o and %d attributes", got.Attributes.FileMode, len(got.Extended))
+			}
+		})
+	}
+}
+
+// A chmod on the target between the look at such a folder and its update stays.
+func TestUpdateEntryKeepsFolderChangedMeanwhile(t *testing.T) {
+	folder := func(mtime int64, mode uint32) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "d", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: mtime, Crtime: mtime, FileMode: mode}}
+	}
+	chmodded := folder(200, 0o750)
+	chmodded.Attributes.Ctime = 300
+	old, changed := folder(100, 0o755), folder(100, 0o700)
+
+	var target *moveCluster
+	target, fs := newMoveCluster(t, func(dir, name string) (*filer_pb.Entry, error) {
+		target.put("/dst", chmodded) // the sink asks the source in between
+		return changed, nil
+	})
+	target.put("/dst", folder(200, 0o755))
+	_, err := fs.UpdateEntry("/dst/d", old, "/dst", changed, false, nil)
+	require.Error(t, err, "the event has to come again")
+	require.Equal(t, uint32(0o750), target.at("/dst/d").Attributes.FileMode)
+	_, err = fs.UpdateEntry("/dst/d", old, "/dst", changed, false, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint32(0o750), target.at("/dst/d").Attributes.FileMode)
+}
+
+// While the source cannot be asked, an event does not replace such a folder: it can be
+// an old one, and the folder one that was synced since.
+func TestUpdateEntryKeepsNewerFolderWhileTheSourceIsUnreachable(t *testing.T) {
+	folder := func(mtime int64, mode uint32) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "d", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: mtime, Crtime: mtime, FileMode: mode}}
+	}
+	old, changed := folder(100, 0o755), folder(100, 0o700)
+	target, fs := newMoveCluster(t, func(dir, name string) (*filer_pb.Entry, error) {
+		return nil, status.Error(codes.Internal, "the store is down")
+	})
+	target.put("/dst", folder(200, 0o755))
+	_, err := fs.UpdateEntry("/dst/d", old, "/dst", changed, false, nil)
+	require.Error(t, err, "the event has to come again")
+	require.Equal(t, uint32(0o755), target.at("/dst/d").Attributes.FileMode)
+}
+
+// Such a folder gets what the source has now, not what an older event says, also when
+// the source cannot be asked a second time.
+func TestUpdateEntryBringsFolderToTheCurrentSourceVersion(t *testing.T) {
+	folder := func(mtime, commitTsNs int64, mode uint32) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "d", IsDirectory: true, CommitTsNs: commitTsNs, Attributes: &filer_pb.FuseAttributes{Mtime: mtime, Crtime: mtime, FileMode: mode}}
+	}
+	old, replayed := folder(100, 1000, 0o755), folder(100, 2000, 0o700)
+	file := folder(100, 3000, 0o644)
+	file.IsDirectory = false
+
+	for name, tc := range map[string]struct {
+		live *filer_pb.Entry
+		mode uint32
+	}{
+		"chmod since":          {folder(100, 3000, 0o750), 0o750},
+		"removed since":        {nil, 0o755},
+		"replaced by a file":   {file, 0o755},
+		"the event is current": {replayed, 0o700},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lookups := 0
+			target, fs := newMoveCluster(t, func(dir, name string) (*filer_pb.Entry, error) {
+				if lookups++; lookups > 1 {
+					return nil, status.Error(codes.Internal, "the store is down")
+				}
+				if tc.live == nil {
+					return nil, filer_pb.ErrNotFound
+				}
+				return tc.live, nil
+			})
+			target.put("/dst", folder(200, 0, 0o755))
+			_, err := fs.UpdateEntry("/dst/d", old, "/dst", replayed, false, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.mode, target.at("/dst/d").Attributes.FileMode)
+			require.True(t, target.at("/dst/d").IsDirectory)
+		})
+	}
+}
+
+// A folder can hold data, as the object of a key that ends in a slash. The target
+// keeps a newer one that does, and one without data gets all that the source has.
+func TestUpdateEntryOfFolderWithData(t *testing.T) {
+	folder := func(mtime, commitTsNs int64, mode uint32, ids string) *filer_pb.Entry {
+		entry := sourceFile("d", mtime, 0, ids)
+		entry.IsDirectory, entry.CommitTsNs = true, commitTsNs
+		entry.Attributes.Crtime, entry.Attributes.FileMode = mtime, mode
+		return entry
+	}
+	inline := folder(200, 0, 0o755, "")
+	inline.Content = []byte("target")
+
+	for name, tc := range map[string]struct {
+		existing *filer_pb.Entry
+		mode     uint32
+		sources  []string
+	}{
+		"own chunks":  {folder(200, 0, 0o755, "x"), 0o755, []string{""}},
+		"own content": {inline, 0o755, nil},
+		"no data":     {folder(200, 0, 0o755, ""), 0o750, []string{moveChunk("a", 0).FileId, moveChunk("b", 1).FileId}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			old, replayed, live := folder(100, 1000, 0o755, "a"), folder(100, 2000, 0o700, "a"), folder(100, 3000, 0o750, "ab")
+			target, fs := newMoveCluster(t, func(dir, name string) (*filer_pb.Entry, error) { return live, nil })
+			target.put("/dst", tc.existing)
+			_, err := fs.UpdateEntry("/dst/d", old, "/dst", replayed, false, nil)
+			require.NoError(t, err)
+
+			got := target.at("/dst/d")
+			var sources []string
+			for _, chunk := range got.Chunks {
+				sources = append(sources, chunk.SourceFileId)
+			}
+			require.Equal(t, tc.mode, got.Attributes.FileMode)
+			require.Equal(t, tc.sources, sources)
+			require.Equal(t, tc.existing.Content, got.Content)
+		})
 	}
 }

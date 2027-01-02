@@ -508,5 +508,5 @@ func readFile(ctx context.Context, filers filer_pb.FilerClient, filePath string)
 			return nil, err
 		}
 	}
-	return repl_util.DecryptContent(filers, content, entry)
+	return repl_util.DecryptContent(ctx, filers, content, entry)
 }

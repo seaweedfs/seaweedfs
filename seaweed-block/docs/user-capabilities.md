@@ -171,23 +171,26 @@ With the hostPath-backed alpha persistence path, QA gates verify:
 
 ## Read-Only Operations
 
-Port-forward blockmaster when reading live state:
+Port-forward blockmaster when reading live state.
+`kube-system` is the namespace of the stack; put yours there if it is another.
+`29333` is any free port of this machine, and the commands below use it. Do not
+take 9333: on the node where blockmaster runs, that port is taken.
 
 ```bash
-kubectl -n kube-system port-forward deploy/sw-blockmaster 9333:9333
+kubectl -n kube-system port-forward --address 127.0.0.1 deploy/sw-blockmaster 29333:9333
 ```
 
 | Command | Use |
 |---|---|
-| `sw-block ops cluster --master-api 127.0.0.1:9333 -o json` | Cluster snapshot. |
-| `sw-block ops volumes --master-api 127.0.0.1:9333` | Volume list. |
+| `sw-block ops cluster --master-api 127.0.0.1:29333 -o json` | Cluster snapshot. |
+| `sw-block ops volumes --master-api 127.0.0.1:29333` | Volume list. |
 | `sw-block ops status --volume <id> --master <addr> --status-addr <addr> --out <dir>` | Focused live status bundle. |
-| `sw-block ops describe volume <id> --namespace default --master 127.0.0.1:9333` | Volume detail. |
+| `sw-block ops describe volume <id> --namespace default --master 127.0.0.1:29333` | Volume detail. |
 | `sw-block ops timeline volume --from-bundle <dir> <id> -o jsonl` | Volume event timeline from a bundle. |
 | `sw-block ops explain volume --from-bundle <dir> <id>` | Human-readable explanation and reason code. |
-| `sw-block ops report --master-api 127.0.0.1:9333 --out <dir>` | Static HTML/JSON/text report. |
-| `sw-block ops dashboard --master-api 127.0.0.1:9333 --listen 127.0.0.1:9334` | Local read-only dashboard. |
-| `sw-block ops inventory --namespace default --master 127.0.0.1:9333 --out <dir>` | Replica-level support inventory. |
+| `sw-block ops report --master-api 127.0.0.1:29333 --out <dir>` | Static HTML/JSON/text report. |
+| `sw-block ops dashboard --master-api 127.0.0.1:29333 --listen 127.0.0.1:9334` | Local read-only dashboard. |
+| `sw-block ops inventory --namespace default --master 127.0.0.1:29333 --out <dir>` | Replica-level support inventory. |
 
 Report output includes:
 

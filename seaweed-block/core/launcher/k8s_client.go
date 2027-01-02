@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,6 +24,14 @@ const defaultFieldManager = "sw-block-launcher"
 // defaultServiceAccountRoot is where a pod finds its token and CA file. A
 // variable so that a test can point it at a directory of its own.
 var defaultServiceAccountRoot = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+// inClusterHTTP is the HTTP client that the in-cluster deployment clients
+// share. The launcher takes a deployment client on every pass, and an
+// http.Client that is new has to connect to the API server, and leaves its
+// connection open for 90 seconds after its last use. A request that fails
+// takes the client out, so that the next pass connects anew and reads the CA
+// file again.
+var inClusterHTTP atomic.Pointer[http.Client]
 
 type KubernetesDeploymentClientConfig struct {
 	BaseURL      string
@@ -98,22 +107,27 @@ func NewInClusterDeploymentClient() (*KubernetesDeploymentClient, error) {
 	if err != nil {
 		return nil, fmt.Errorf("launcher: read service account token: %w", err)
 	}
-	caPath := filepath.Join(defaultServiceAccountRoot, "ca.crt")
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if caRaw, err := os.ReadFile(caPath); err == nil {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(caRaw) {
-			return nil, fmt.Errorf("launcher: parse service account ca.crt")
+	client := inClusterHTTP.Load()
+	if client == nil {
+		caPath := filepath.Join(defaultServiceAccountRoot, "ca.crt")
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		if caRaw, err := os.ReadFile(caPath); err == nil {
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(caRaw) {
+				return nil, fmt.Errorf("launcher: parse service account ca.crt")
+			}
+			transport.TLSClientConfig = &tls.Config{
+				RootCAs:    pool,
+				MinVersion: tls.VersionTLS12,
+			}
 		}
-		transport.TLSClientConfig = &tls.Config{
-			RootCAs:    pool,
-			MinVersion: tls.VersionTLS12,
-		}
+		client = &http.Client{Transport: transport, Timeout: 10 * time.Second}
+		inClusterHTTP.Store(client)
 	}
 	return NewKubernetesDeploymentClient(KubernetesDeploymentClientConfig{
 		BaseURL:    "https://" + net.JoinHostPort(host, port), // brackets for an IPv6 host
 		Token:      strings.TrimSpace(string(tokenRaw)),
-		HTTPClient: &http.Client{Transport: transport, Timeout: 10 * time.Second},
+		HTTPClient: client,
 	}), nil
 }
 
@@ -181,17 +195,22 @@ func (c *KubernetesDeploymentClient) CreateDeployment(ctx context.Context, manif
 	defer resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusCreated:
+		c.finish(resp)
 		return nil
 	case http.StatusConflict:
 		// A quota that is being changed is a 409 too, with another reason.
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		var status struct{ Reason string }
 		if json.Unmarshal(raw, &status) == nil && status.Reason == "AlreadyExists" {
+			c.finish(resp)
 			return ErrDeploymentExists
 		}
-		resp.Body = io.NopCloser(bytes.NewReader(raw))
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(raw), resp.Body), resp.Body}
 	}
-	return responseError(resp)
+	return c.responseError(resp)
 }
 
 // DeleteDeployment deletes the Deployment only as it was listed: the same one
@@ -218,11 +237,13 @@ func (c *KubernetesDeploymentClient) DeleteDeployment(ctx context.Context, ident
 	defer resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusAccepted, http.StatusNoContent, http.StatusNotFound:
+		c.finish(resp)
 		return nil
 	case http.StatusConflict:
+		c.finish(resp)
 		return ErrNotTheListed
 	}
-	return responseError(resp)
+	return c.responseError(resp)
 }
 
 func (c *KubernetesDeploymentClient) apiPath(namespace, resource string) *url.URL {
@@ -238,11 +259,14 @@ func (c *KubernetesDeploymentClient) doJSON(req *http.Request, want int, out any
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != want {
-		return responseError(resp)
+		return c.responseError(resp)
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		resp.Body.Close()
+		c.dropSharedClient()
 		return fmt.Errorf("launcher: decode Kubernetes response: %w", err)
 	}
+	c.finish(resp)
 	return nil
 }
 
@@ -255,13 +279,35 @@ func (c *KubernetesDeploymentClient) send(req *http.Request) (*http.Response, er
 	}
 	resp, err := answer.DoHTTP(c.httpClient, req, answer.Unsent)
 	if err != nil {
+		c.dropSharedClient()
 		return nil, fmt.Errorf("launcher: Kubernetes %s %s: %w", req.Method, req.URL.Path, err)
 	}
 	return resp, nil
 }
 
-func responseError(resp *http.Response) error {
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+// finish reads the rest of an accepted answer. The request has succeeded, so
+// an answer that stops half-way only takes the shared client out.
+func (c *KubernetesDeploymentClient) finish(resp *http.Response) {
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		resp.Body.Close()
+		c.dropSharedClient()
+	}
+}
+
+// dropSharedClient takes the shared client out and closes its connections. A
+// connection counts as idle only after the body of its response is closed.
+func (c *KubernetesDeploymentClient) dropSharedClient() {
+	if inClusterHTTP.CompareAndSwap(c.httpClient, nil) {
+		c.httpClient.CloseIdleConnections()
+	}
+}
+
+func (c *KubernetesDeploymentClient) responseError(resp *http.Response) error {
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		resp.Body.Close()
+		c.dropSharedClient()
+	}
 	body := strings.TrimSpace(string(raw))
 	if body == "" {
 		body = resp.Status

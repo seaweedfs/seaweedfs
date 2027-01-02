@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"bytes"
+	"context"
 	"io"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -11,8 +12,8 @@ import (
 // EncryptTableFile encrypts a file that a catalog writes to a table bucket with
 // the default encryption of the bucket, as an upload would be. record notes on
 // the entry and on its chunks how to decrypt it, and is nil without encryption.
-func (s3a *S3ApiServer) EncryptTableFile(bucket, object string, content []byte) (stored []byte, record func(*filer_pb.Entry) error, err error) {
-	applied, err := s3a.applyBucketDefaultEncryption(bucket, object, bytes.NewReader(content))
+func (s3a *S3ApiServer) EncryptTableFile(ctx context.Context, bucket, object string, content []byte) (stored []byte, record func(*filer_pb.Entry) error, err error) {
+	applied, err := s3a.applyBucketDefaultEncryption(ctx, bucket, object, bytes.NewReader(content))
 	if err != nil {
 		return nil, nil, err
 	}
