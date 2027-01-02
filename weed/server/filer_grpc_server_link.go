@@ -65,6 +65,16 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 		}
 	}
 
+	// One at a time for each file. A link changes the entry of the file and the count of
+	// its names, so those that are made at the same time would have each other start over,
+	// until some give up.
+	fs.linkLockOnce.Do(fs.makeLinkLocks)
+	lock, err := waitForLock(ctx, fs.linkQueues, "LinkEntry", oldPath)
+	if err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	defer fs.linkQueues.ReleaseLock(oldPath, lock)
+
 	if _, err := fs.filer.FindEntry(ctx, newPath); err == nil {
 		return &filer_pb.LinkEntryResponse{Created: &filer_pb.CreateEntryResponse{
 			Error:     fmt.Sprintf("EEXIST: entry %s already exists", newPath),

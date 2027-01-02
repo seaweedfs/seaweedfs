@@ -160,6 +160,40 @@ func TestLinkEntriesAtOnce(t *testing.T) {
 	}
 }
 
+// Many clients link one file at the same time, as when each installs the same package from
+// a shared cache. Each link changes the file, so they go one after the other, and none has
+// another one start over.
+func TestManyLinksOfOneFileAtOnce(t *testing.T) {
+	store := newMapStore(t).(*renameTestStore)
+	h := newLinkingFilers(t, store)
+	r := h.newFile(77)
+	lookups := func() int { return store.findEntryCallCount(r.dir + "/x") }
+	link := func(i int) {
+		name := fmt.Sprintf("n%d", i)
+		if resp, err := r.linkEntry([]pb.ServerAddress{h.addrA, h.addrB}[i%2], 77, "x", name); err != nil || resp.Created.ErrorCode != filer_pb.FilerError_OK {
+			t.Errorf("link %s: %v %v", name, resp, err)
+		}
+	}
+	link(0) // gives the file its link id
+	before := lookups()
+	link(1)
+	each := lookups() - before
+
+	const n = 64
+	before = lookups()
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() { link(2 + i) })
+	}
+	wg.Wait()
+	if total := lookups() - before; total != n*each {
+		t.Errorf("%d links at once looked the file up %d times, want %d times each", n, total, each)
+	}
+	if entry, err := r.lookup(h.addrA, "x"); err != nil || entry.HardLinkCounter != n+3 {
+		t.Errorf("x: %v %v, want %d names", entry, err, n+3)
+	}
+}
+
 // The file's only name goes while it gets another one. Either the new name is
 // there and has the data, or the link fails.
 func TestLinkEntryWhileTheOnlyNameGoes(t *testing.T) {
