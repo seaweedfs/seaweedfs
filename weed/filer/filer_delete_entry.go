@@ -349,8 +349,11 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 			if err = f.keepFolderWrittenTo(ctx, entry, shouldDeleteChunks); err != nil {
 				return err
 			}
-		} else if entry.IsDirectory() && isRecursive && !isDeleteCollection && f.putBackFoldersWrittenTo(ctx, []*Entry{entry}) {
-			f.announceWhatIsIn(withoutMetadataEventSink(WithoutRemoteFetch(context.WithoutCancel(ctx))), entry.FullPath)
+		} else if entry.IsDirectory() && isRecursive && !isDeleteCollection {
+			deletedTsNs := f.LogFenceTsNs()
+			if f.putBackFoldersWrittenTo(ctx, []*Entry{entry}) {
+				f.announceWhatIsIn(withoutMetadataEventSink(WithoutRemoteFetch(context.WithoutCancel(ctx))), entry.FullPath, deletedTsNs)
+			}
 		}
 	}
 
@@ -839,11 +842,11 @@ func (f *Filer) putBackFoldersWrittenTo(ctx context.Context, folders []*Entry) (
 }
 
 // announceWhatIsIn sends the events of what was written below folder once more. Whoever
-// follows the events has deleted it again with the folder. The events are stamped with the
-// time of the listing, so a delete that comes after it is newer, whichever is sent first.
-func (f *Filer) announceWhatIsIn(ctx context.Context, folder util.FullPath) {
+// follows the events has deleted it again with the folder. An event has the stamp of what it
+// shows, or deletedTsNs if the folder was deleted after that. So every later write or delete
+// is newer, whichever is sent first.
+func (f *Filer) announceWhatIsIn(ctx context.Context, folder util.FullPath, deletedTsNs int64) {
 	for lastFileName := ""; ; {
-		listedTsNs := f.LogFenceTsNs()
 		entries, hasMore, err := f.ListDirectoryEntries(ctx, folder, lastFileName, false, PaginationSize, "", "", "")
 		if err != nil {
 			glog.WarningfCtx(ctx, "list folder %s, written to while it was deleted: %v", folder, err)
@@ -851,9 +854,9 @@ func (f *Filer) announceWhatIsIn(ctx context.Context, folder util.FullPath) {
 		}
 		for _, entry := range entries {
 			_, lastFileName = path.Split(string(entry.FullPath))
-			f.announceStored(ctx, entry, listedTsNs)
+			f.announceStored(ctx, entry, deletedTsNs)
 			if entry.IsDirectory() {
-				f.announceWhatIsIn(ctx, entry.FullPath)
+				f.announceWhatIsIn(ctx, entry.FullPath, deletedTsNs)
 			}
 		}
 		if !hasMore {
@@ -862,17 +865,17 @@ func (f *Filer) announceWhatIsIn(ctx context.Context, folder util.FullPath) {
 	}
 }
 
-// announceStored sends the create event of entry, which was read after readTsNs. Another
-// filer can have changed or deleted it since, and sent the event of that first. Who applies
+// announceStored sends the create event of entry, which was just listed. Another filer can
+// have changed or deleted it since, and sent the event of that first. Who applies
 // the events as they come, like filer.sync, does not go by their stamps, so the entry is read
 // once more and followed until it is as announced.
-func (f *Filer) announceStored(ctx context.Context, entry *Entry, readTsNs int64) {
+func (f *Filer) announceStored(ctx context.Context, entry *Entry, deletedTsNs int64) {
 	for {
-		f.NotifyUpdateEvent(withMutationTsNs(ctx, readTsNs), nil, entry, false, false, nil)
-		readTsNs = f.LogFenceTsNs()
+		tsNs := max(entry.CommitTsNs, deletedTsNs)
+		f.NotifyUpdateEvent(withMutationTsNs(ctx, tsNs), nil, entry, false, false, nil)
 		stored, err := f.Store.FindEntry(ctx, entry.FullPath)
 		if errors.Is(err, filer_pb.ErrNotFound) {
-			f.NotifyUpdateEvent(withMutationTsNs(ctx, readTsNs), entry, nil, false, false, nil)
+			f.NotifyUpdateEvent(withMutationTsNs(ctx, tsNs+1), entry, nil, false, false, nil)
 			return
 		}
 		if err != nil {

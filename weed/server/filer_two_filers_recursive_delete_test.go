@@ -184,6 +184,12 @@ func TestFileDeletedWhileItIsAnnouncedOnceMore(t *testing.T) {
 	if name := announced.GetEventNotification().GetNewEntry().GetName(); name != late.Name() || deleted == nil {
 		t.Fatalf("announced %q, and deleted it in between: %v", name, deleted)
 	}
+	if want := announced.GetEventNotification().GetNewEntry().GetCommitTsNs(); announced.MutationTsNs < want || want == 0 {
+		t.Errorf("it was written at %d, and announced with %d", want, announced.MutationTsNs)
+	}
+	if fence := h.a.filer.LogFenceTsNs(); announced.MutationTsNs >= announced.TsNs || announced.TsNs > fence {
+		t.Errorf("announced at %d with the stamp %d: a write under way would be older", announced.TsNs, announced.MutationTsNs)
+	}
 	if announced.MutationTsNs == 0 || announced.MutationTsNs >= deleted.TsNs {
 		t.Errorf("it was written at %d, and deleted at %d", announced.MutationTsNs, deleted.TsNs)
 	}
