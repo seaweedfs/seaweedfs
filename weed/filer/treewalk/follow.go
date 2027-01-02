@@ -96,16 +96,20 @@ func logPositions(ctx context.Context, client filer_pb.FilerClient) (reachedNs, 
 	return reachedNs, completeNs, err
 }
 
-// waitForLog returns once the filer's log has every change up to tsNs. A listing says
-// that too, but not if it may have read a replica of the store.
+// waitForLog returns once the filer's log has every change up to tsNs. It fails if the
+// filer does not say so: an older one only tells with a listing, and not even then if it
+// may have read a replica of the store.
 func waitForLog(ctx context.Context, client filer_pb.FilerClient, dir util.FullPath, tsNs int64) error {
 	for {
 		_, completeNs, err := logPositions(ctx, client)
+		if err == nil && completeNs == 0 {
+			completeNs, err = SnapshotTsNs(ctx, client, dir)
+		}
 		if err != nil || completeNs >= tsNs {
 			return err
 		}
 		if completeNs == 0 {
-			return waitForSnapshot(ctx, client, dir, tsNs)
+			return errors.New("the filer does not say up to where its metadata log is complete, which a newer version does")
 		}
 		select {
 		case <-time.After(time.Second):

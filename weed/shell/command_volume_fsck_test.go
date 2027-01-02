@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -143,7 +144,7 @@ func (s *stubFilerServer) GetFilerConfiguration(context.Context, *filer_pb.GetFi
 }
 
 func (s *stubFilerServer) Ping(context.Context, *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
-	return &filer_pb.PingResponse{}, nil
+	return &filer_pb.PingResponse{LogCompleteTsNs: math.MaxInt64}, nil
 }
 
 // SubscribeMetadata: nothing changes here.

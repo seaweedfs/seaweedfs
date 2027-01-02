@@ -120,6 +120,21 @@ func TestFollowThroughNowWaitsForAChangeWithoutAListing(t *testing.T) {
 	}
 }
 
+// oldReplicaFiler is a replicaFiler from before Ping gave a position.
+type oldReplicaFiler struct{ *replicaFiler }
+
+func (f oldReplicaFiler) Ping(ctx context.Context, req *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
+	return f.Filer.Ping(ctx, req)
+}
+
+// What is not known to be complete must not be taken for that.
+func TestFollowThroughNowFailsWithoutAPosition(t *testing.T) {
+	client := treewalktest.Serve(t, oldReplicaFiler{&replicaFiler{Filer: treewalktest.NewFiler()}})
+	if err := FollowThroughNow(t.Context(), client, "test", "/", time.Now().UnixNano(), func(*filer_pb.SubscribeMetadataResponse) error { return nil }); err == nil {
+		t.Error("a filer that gives no position was taken to have logged everything")
+	}
+}
+
 // resendingFiler goes back in its log, and has two events with one stamp.
 type resendingFiler struct {
 	*treewalktest.Filer
