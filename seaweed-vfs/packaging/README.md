@@ -58,7 +58,7 @@ the version from the tag, builds and signs the packages (module source, daemon, 
 precompiled modules for some kernels) and the node images
 `ghcr.io/seaweedfs/seaweedfs-vfs`, and publishes them as a release of this
 repository. Nothing is published unless everything was built. Started by hand, it
-only builds.
+only builds, as version 99.0.0.
 
 Keep the `seaweed-vfs/` in the tag: a tag without a slash releases the servers.
 

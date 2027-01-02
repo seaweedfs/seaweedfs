@@ -46,7 +46,7 @@ jobs:
           HAS_KEYS: ${{ secrets.GPG_SIGNING_KEY != '' && secrets.MODULE_SIGN_KEY != '' && secrets.MODULE_SIGN_CERT != '' }}
         run: |
           publish=false
-          version=
+          version=99.0.0   # not a release: above all of them, so that it upgrades them
           if [[ "$GITHUB_REF" == refs/tags/seaweed-vfs/v* ]]; then
             publish=true
             version="${GITHUB_REF#refs/tags/seaweed-vfs/v}"
@@ -65,7 +65,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          [ -z "$VERSION" ] || seaweed-vfs/packaging/set-version.sh "$VERSION"
+          seaweed-vfs/packaging/set-version.sh "$VERSION"
           bash seaweed-vfs/tests/check_pkg_versions.sh
 
       - name: Build the packages
@@ -160,12 +160,17 @@ jobs:
           name: vfs-dist-dkms
           path: dist
 
+      - name: Download a released package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download seaweed-vfs/v0.2.13 -R seaweedfs/seaweedfs -p 'seaweedfs-vfs-dkms*.${{ matrix.pkg }}' -D old
+
       - name: Upgrade in ${{ matrix.image }}
         run: |
           docker run --rm -v "$PWD":/work:ro ${{ matrix.image }} bash -euxc '
             ${{ matrix.install }}
             KDIR=$(ls -d ${{ matrix.kdir }} | sort -V | tail -1)
-            bash /work/seaweed-vfs/tests/dkms_pkg_upgrade.sh /work/dist/*.${{ matrix.pkg }} "$KDIR"
+            bash /work/seaweed-vfs/tests/dkms_pkg_upgrade.sh /work/old/*.${{ matrix.pkg }} /work/dist/*.${{ matrix.pkg }} "$KDIR"
           '
 
   daemon:
@@ -190,7 +195,7 @@ jobs:
         env:
           VERSION: ${{ needs.source.outputs.version }}
         run: |
-          [ -z "$VERSION" ] || seaweed-vfs/packaging/set-version.sh "$VERSION"
+          seaweed-vfs/packaging/set-version.sh "$VERSION"
           sed -i "s/^arch: .*/arch: ${{ matrix.arch }}/" seaweed-vfs/packaging/nfpm/seaweedfs-vfs.yaml
           grep -qx "arch: ${{ matrix.arch }}" seaweed-vfs/packaging/nfpm/seaweedfs-vfs.yaml
 
@@ -249,7 +254,7 @@ jobs:
       - name: Set the version
         env:
           VERSION: ${{ needs.source.outputs.version }}
-        run: '[ -z "$VERSION" ] || seaweed-vfs/packaging/set-version.sh "$VERSION"'
+        run: seaweed-vfs/packaging/set-version.sh "$VERSION"
 
       - name: Build in ${{ matrix.image }}
         run: |
