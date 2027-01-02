@@ -485,6 +485,51 @@ type findGen struct{ listGen }
 
 func (findGen) GetSqlFind(string, RowKey) (string, []interface{}) { return "SELECT meta", nil }
 
+// A lookup under filer.WithLockedRead locks the row until the transaction ends. Out
+// of a transaction there is nothing to hold it, and SQLite has no such clause.
+func TestFindEntryLocksTheRow(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		locks, inTx, asked bool
+		want               string
+	}{
+		{"asked in a transaction", true, true, true, "FIND entry FOR UPDATE"},
+		{"not asked", true, true, false, "FIND entry"},
+		{"not in a transaction", true, false, true, "FIND entry"},
+		{"a database without the clause", false, true, true, "FIND entry"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			store := &AbstractSqlStore{SqlGenerator: lockedFindGen{}, DB: db, LocksReads: tc.locks}
+			ctx := context.Background()
+			if tc.inTx {
+				mock.ExpectBegin()
+				if ctx, err = store.BeginTransaction(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.asked {
+				ctx = filer.WithLockedRead(ctx)
+			}
+			mock.ExpectQuery(tc.want).WillReturnRows(sqlmock.NewRows([]string{"meta"}))
+			if _, err := store.FindEntry(ctx, "/dir/f"); !errors.Is(err, filer_pb.ErrNotFound) {
+				t.Errorf("FindEntry: %v, want not found", err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+type lockedFindGen struct{ SqlGenerator }
+
+func (lockedFindGen) GetSqlFind(string, RowKey) (string, []interface{}) { return "FIND entry", nil }
+
 // A transaction has one connection, so a listing in one (a directory rename)
 // must close its rows before the callback reads a hard link on it.
 func TestListDirectoryEntriesInTransactionClosesRowsBeforeCallback(t *testing.T) {

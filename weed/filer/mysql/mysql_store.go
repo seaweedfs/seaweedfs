@@ -89,6 +89,7 @@ func (store *MysqlStore) initialize(dsn string, upsertQuery string, enableUpsert
 		UpsertQueryTemplate:    ResolveUpsertQuery(upsertQuery, enableUpsert),
 	}
 	store.SqlGenerator = gen
+	store.LocksReads = true
 
 	store.RetryableErrorCallback = IsRetryableError
 

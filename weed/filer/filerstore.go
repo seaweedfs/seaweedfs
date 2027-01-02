@@ -194,6 +194,20 @@ type ConflictRefusingOnRequestStore interface {
 	RefusesConflictsOnRequest() bool
 }
 
+type lockedReadKey struct{}
+
+// WithLockedRead asks that an entry looked up under ctx stays as it is until the
+// store transaction of ctx ends. A store that cannot lock what it reads (SELECT
+// ... FOR UPDATE) looks it up as usual.
+func WithLockedRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, lockedReadKey{}, true)
+}
+
+// LockedRead reports whether ctx carries WithLockedRead.
+func LockedRead(ctx context.Context) bool {
+	return ctx.Value(lockedReadKey{}) != nil
+}
+
 type conflictsRefusedKey struct{}
 
 // WithConflictsRefused asks that a transaction begun under ctx refuse a
