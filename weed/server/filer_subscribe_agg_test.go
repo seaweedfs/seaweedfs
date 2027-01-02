@@ -704,3 +704,47 @@ func TestSubscribeLoop_BoundedReadWaitsForEventsOnTheirWayToTheRing(t *testing.T
 		t.Fatal("a read with an end did not end")
 	}
 }
+
+// TestSubscribeLoop_BoundedReadWaitsForTheHeldEntry: a read with an end must not
+// end before the entry that it was held on is in the ring, however late it comes
+// there, and also if it is stamped after the disk pass started.
+func TestSubscribeLoop_BoundedReadWaitsForTheHeldEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		held      time.Duration // from now
+		delivered time.Duration // from now, by the peers at first
+	}{
+		{"comes after many retries", -20 * time.Second, -40 * time.Second},
+		{"stamped ahead", time.Minute, 59 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSubscribeHarness(t)
+			now := time.Now()
+			first := now.Add(-40 * time.Second).UnixNano()
+			held := now.Add(tc.held).UnixNano()
+			h.append(first)
+			h.append(held)
+			h.f.LocalMetaLogBuffer.ForceFlush()
+			waitForFlushedFiles(t, h, held)
+
+			ma := h.startAggregator()
+			h.appendAggregated(first)
+			reportPeersAt(ma, now.Add(tc.delivered).UnixNano(), first)
+
+			r := h.subscribeAggregated(first-int64(5*time.Second), func(req *filer_pb.SubscribeMetadataRequest) { req.UntilNs = held })
+			select {
+			case <-r.finished:
+				t.Fatalf("ended without the held entry, after %v", eventTimestamps(r.stream.snapshot()))
+			case <-time.After(10 * unflushedGapRetryInterval):
+			}
+			h.appendAggregated(held)
+			reportPeersAt(ma, held, first)
+			waitForEventsAtLeastOnce(t, r, []int64{first, held}, 3*time.Second)
+			select {
+			case <-r.finished:
+			case <-time.After(3 * time.Second):
+				t.Fatal("a read with an end did not end")
+			}
+		})
+	}
+}
