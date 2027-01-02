@@ -225,26 +225,28 @@ func walkBucketTree(ctx context.Context, client filer_pb.SeaweedFilerClient, dir
 			// The object comes after what is under it, so that a directory they
 			// leave empty goes with it.
 			return cb(&bootstrap.Entry{
-				Path:     path,
-				ModTime:  time.Unix(e.Attributes.Mtime, int64(e.Attributes.MtimeNs)),
-				Size:     int64(e.Attributes.FileSize),
-				IsLatest: true,
-				Tags:     extractTags(e.Extended),
-				Identity: router.BuildIdentityFromEntry(e),
-				Resume:   entryPos,
+				Path:       path,
+				ModTime:    time.Unix(e.Attributes.Mtime, int64(e.Attributes.MtimeNs)),
+				CreateTime: time.Unix(e.Attributes.Crtime, int64(e.Attributes.CrtimeNs)),
+				Size:       int64(e.Attributes.FileSize),
+				IsLatest:   true,
+				Tags:       extractTags(e.Extended),
+				Identity:   router.BuildIdentityFromEntry(e),
+				Resume:     entryPos,
 			})
 		}
 		if skipBare[key] {
 			return nil
 		}
 		entry := &bootstrap.Entry{
-			Path:     key,
-			ModTime:  time.Unix(e.Attributes.Mtime, int64(e.Attributes.MtimeNs)),
-			Size:     int64(e.Attributes.FileSize),
-			IsLatest: true, // Non-versioned default.
-			Tags:     extractTags(e.Extended),
-			Identity: router.BuildIdentityFromEntry(e),
-			Resume:   entryPos,
+			Path:       key,
+			ModTime:    time.Unix(e.Attributes.Mtime, int64(e.Attributes.MtimeNs)),
+			CreateTime: time.Unix(e.Attributes.Crtime, int64(e.Attributes.CrtimeNs)),
+			Size:       int64(e.Attributes.FileSize),
+			IsLatest:   true, // Non-versioned default.
+			Tags:       extractTags(e.Extended),
+			Identity:   router.BuildIdentityFromEntry(e),
+			Resume:     entryPos,
 		}
 		return cb(entry)
 	})
