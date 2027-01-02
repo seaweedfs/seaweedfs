@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -689,6 +690,14 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 				}
 			}
 			folderErrs := severalAtOnce(ctx, len(folders), !ignoreRecursiveError, func(i int) error { return emptyFolder(folders[i]) })
+			if i := slices.IndexFunc(folderErrs, func(err error) bool { return err != nil }); i >= 0 {
+				if !ignoreRecursiveError {
+					return folderErrs[i]
+				}
+				if leftBelow == nil {
+					leftBelow = folderErrs[i]
+				}
+			}
 
 			for _, sub := range entries {
 				_, lastFileName = path.Split(string(sub.FullPath))
@@ -698,9 +707,6 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 				if sub.IsDirectory() {
 					err, folderErrs = folderErrs[0], folderErrs[1:]
 					noteIndexed(sub)
-					if leftBelow == nil {
-						leftBelow = err
-					}
 					// An object with keys below it has chunks. With a link id, other
 					// names can have the same ones, and no count says so.
 					if err == nil && len(sub.HardLinkId) == 0 {

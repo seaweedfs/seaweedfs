@@ -448,7 +448,7 @@ func (s *brokenFolderStore) DeleteFolderChildren(_ context.Context, dirPath util
 // Ignoring the errors of a recursive delete goes on with the other folders, but
 // does not make a success of it.
 func TestRecursiveDeleteKeepsTheWayToWhatIsLeft(t *testing.T) {
-	files := []util.FullPath{"/d/a/f0", "/d/b/deep/down/f1", "/d/b/deep/f2", "/d/b/e/f3", "/d/b/f4", "/d/c/f5", "/d/f6"}
+	files := []util.FullPath{"/d/a/f0", "/d/b/deep/down/f1", "/d/b/deep/f2", "/d/b/e/f3", "/d/b/f4", "/d/c/f5", "/d/f6", "/d/a0"}
 	for _, tc := range []struct {
 		name        string
 		noListing   util.FullPath
@@ -496,7 +496,7 @@ func TestRecursiveDeleteKeepsTheWayToWhatIsLeft(t *testing.T) {
 			}
 			require.Equal(t, freed, pendingDeletionIds(f), "the chunks of the files that are gone, and no others")
 			for _, event := range announcedDeletes(t, f) {
-				require.NotEqual(t, "/d/f6", event.Directory+"/"+event.EventNotification.OldEntry.Name, "/d is not swept any more by then")
+				require.NotContains(t, []string{"/d/f6", "/d/a0"}, event.Directory+"/"+event.EventNotification.OldEntry.Name, "/d is not swept")
 			}
 
 			store.noListing, store.noSweep = "", ""
