@@ -310,6 +310,7 @@ func TestExtractZipArchiveMultipartPost(t *testing.T) {
 func multipartWriter(t *testing.T, buf *bytes.Buffer, fileName string, data []byte) string {
 	t.Helper()
 	mw := multipart.NewWriter(buf)
+	mw.WriteField("visibility", "public")
 	part, err := mw.CreateFormFile("file", fileName)
 	if err != nil {
 		t.Fatalf("create form file: %v", err)
