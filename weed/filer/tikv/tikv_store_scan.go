@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/tikv/client-go/v2/oracle"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -19,9 +18,6 @@ import (
 )
 
 var _ filer.EntryScanner = (*TikvStore)(nil)
-
-// scanDirsAtOnce is how many directories a scan reads at the same time.
-const scanDirsAtOnce = 16
 
 // scanClaimTtl is for how long PD holds the garbage collection back for a scan that does
 // not renew its claim, as its filer is gone.
@@ -67,26 +63,9 @@ func (store *TikvStore) ScanEntries(ctx context.Context, dirPath util.FullPath, 
 		}
 	}
 
-	dirs, dirsCtx := errgroup.WithContext(scanCtx)
-	dirs.SetLimit(scanDirsAtOnce)
-	var scanBelow func(dir util.FullPath) error
-	scanBelow = func(dir util.FullPath) error {
-		below, err := store.scanDirectory(dirsCtx, dir, ts, fn)
-		if err != nil {
-			return err
-		}
-		for _, sub := range below {
-			if dirs.TryGo(func() error { return scanBelow(sub) }) {
-				continue
-			}
-			if err := scanBelow(sub); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	dirs.Go(func() error { return scanBelow(dirPath) })
-	if err := dirs.Wait(); err != nil {
+	if err := filer.ScanDirectories(scanCtx, dirPath, func(ctx context.Context, dir util.FullPath) ([]util.FullPath, error) {
+		return store.scanDirectory(ctx, dir, ts, fn)
+	}); err != nil {
 		return fmt.Errorf("scan %s: %w", dirPath, err)
 	}
 
@@ -101,6 +80,9 @@ func (store *TikvStore) ScanEntries(ctx context.Context, dirPath util.FullPath, 
 	}
 	return nil
 }
+
+// ScansInOrder implements filer.InOrderScanner.
+func (store *TikvStore) ScansInOrder() bool { return true }
 
 // scanDirectory calls fn for each entry of dir as of ts, and returns the directories.
 func (store *TikvStore) scanDirectory(ctx context.Context, dir util.FullPath, ts uint64, fn func(ctx context.Context, entry *filer.Entry) error) (dirs []util.FullPath, err error) {

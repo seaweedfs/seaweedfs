@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/btree"
 	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/iterator"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	leveldb_util "github.com/syndtr/goleveldb/leveldb/util"
 
@@ -111,6 +112,9 @@ func (b *dbTxn) noteRead(key, value []byte, found bool) {
 func (s *Transactions) Get(ctx context.Context, db *DB, key []byte) ([]byte, error) {
 	t := s.txnOf(ctx)
 	if t == nil {
+		if snapshot := s.snapshotOf(ctx, db); snapshot != nil {
+			return db.getAt(snapshot, key)
+		}
 		return db.Get(key, nil)
 	}
 	t.mu.Lock()
@@ -205,7 +209,12 @@ func (s *Transactions) Scan(ctx context.Context, db *DB, slice *leveldb_util.Ran
 		return writes[key] == nil || each([]byte(key), bytes.Clone(writes[key]))
 	}
 
-	iter := db.NewIterator(slice, nil)
+	var iter iterator.Iterator
+	if snapshot := s.snapshotOf(ctx, db); snapshot != nil && t == nil {
+		iter = db.iteratorAt(snapshot, slice)
+	} else {
+		iter = db.NewIterator(slice, nil)
+	}
 	defer iter.Release()
 	for iter.Next() {
 		key := iter.Key()

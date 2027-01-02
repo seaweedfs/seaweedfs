@@ -308,3 +308,18 @@ func (store *LevelDB2Store) Shutdown() {
 		store.dbs[d].Close()
 	}
 }
+
+var _ filer.EntryScanner = (*LevelDB2Store)(nil)
+
+// ScanEntries implements filer.EntryScanner.
+func (store *LevelDB2Store) ScanEntries(ctx context.Context, dirPath weed_util.FullPath, fn func(ctx context.Context, entry *filer.Entry) error) error {
+	ctx, release, err := store.WithSnapshot(ctx, store.dbs)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return filer.ScanSnapshot(ctx, store, dirPath, fn)
+}
+
+// ScansInOrder implements filer.InOrderScanner.
+func (store *LevelDB2Store) ScansInOrder() bool { return true }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -81,9 +82,31 @@ func (fs *FilerServer) TraverseBfsMetadata(req *filer_pb.TraverseBfsMetadataRequ
 		return nil
 	}
 
-	if traverseSnapshotRequested(ctx) {
-		if scanner, ok := fs.filer.Store.(filer.EntryScanner); ok && dirEntry.IsDirectory() {
-			served, scanErr := traverseFromSnapshot(ctx, scanner, dirEntry, isExcluded, stream.SendHeader, sendEntryUnstamped)
+	if requested, asListed := traverseSnapshotRequested(ctx); requested {
+		scanner, ok := fs.filer.Store.(filer.EntryScanner)
+		scanCtx, sendScanned := ctx, sendEntryUnstamped
+		if asListed {
+			scanCtx = filer.WithListedOnly(ctx)
+			inOrder, known := scanner.(filer.InOrderScanner)
+			ok = ok && known && inOrder.ScansInOrder()
+			first := true
+			sendScanned = func(entry *filer.Entry) error {
+				if expiresAt, expires := entry.ExpiresAt(); expires && expiresAt.Before(time.Now()) {
+					return nil
+				}
+				// A directory removed as empty while a file is written into it has entries, but
+				// no row, until it is put back. A walk sends what was looked up.
+				if first && entry.FullPath != dirEntry.FullPath {
+					if err := sendEntryUnstamped(dirEntry); err != nil {
+						return err
+					}
+				}
+				first = false
+				return sendEntryUnstamped(entry)
+			}
+		}
+		if ok && dirEntry.IsDirectory() {
+			served, scanErr := traverseFromSnapshot(scanCtx, scanner, dirEntry, isExcluded, stream.SendHeader, sendScanned)
 			if scanErr != nil {
 				return scanErr
 			}
@@ -127,14 +150,19 @@ func (fs *FilerServer) TraverseBfsMetadata(req *filer_pb.TraverseBfsMetadataRequ
 }
 
 // traverseSnapshotRequested reports whether the client asked for the entries
-// from one store snapshot rather than a breadth-first walk.
-func traverseSnapshotRequested(ctx context.Context) bool {
+// from one store snapshot rather than a breadth-first walk, and whether it wants
+// them as a walk would list them.
+func traverseSnapshotRequested(ctx context.Context) (requested, asListed bool) {
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
-		return false
+		return false, false
 	}
 	modes := md.Get(filer_pb.TraverseModeHeaderKey)
-	return len(modes) > 0 && modes[0] == filer_pb.TraverseModeSnapshot
+	if len(modes) == 0 {
+		return false, false
+	}
+	asListed = modes[0] == filer_pb.TraverseModeSnapshotAsListed
+	return asListed || modes[0] == filer_pb.TraverseModeSnapshot, asListed
 }
 
 // traverseFromSnapshot serves the traversal from the store's snapshot scan,

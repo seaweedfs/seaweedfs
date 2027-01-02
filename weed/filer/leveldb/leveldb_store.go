@@ -25,6 +25,7 @@ const (
 
 var (
 	_ = filer.Debuggable(&LevelDBStore{})
+	_ = filer.EntryScanner(&LevelDBStore{})
 )
 
 func init() {
@@ -299,3 +300,16 @@ func (store *LevelDBStore) Debug(writer io.Writer) {
 	}
 	iter.Release()
 }
+
+// ScanEntries implements filer.EntryScanner.
+func (store *LevelDBStore) ScanEntries(ctx context.Context, dirPath weed_util.FullPath, fn func(ctx context.Context, entry *filer.Entry) error) error {
+	ctx, release, err := store.WithSnapshot(ctx, []*leveldb_handle.DB{store.db})
+	if err != nil {
+		return err
+	}
+	defer release()
+	return filer.ScanSnapshot(ctx, store, dirPath, fn)
+}
+
+// ScansInOrder implements filer.InOrderScanner.
+func (store *LevelDBStore) ScansInOrder() bool { return true }

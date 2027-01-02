@@ -2,8 +2,11 @@ package weed_server
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -127,6 +130,88 @@ func TestTraverseBfsMetadataSnapshotRequestedButUnsupported(t *testing.T) {
 		assert.Equal(t, []string{filer_pb.TraverseModeBfs}, stream.headers[0].Get(filer_pb.TraverseModeHeaderKey))
 	}
 	assert.Equal(t, []string{"/a", "/a/f1", "/a/sub", "/a/sub/f2"}, stream.visited)
+}
+
+// inOrderTestStore scans a directory before what is in it.
+type inOrderTestStore struct{ *renameTestStore }
+
+func (s inOrderTestStore) ScansInOrder() bool { return true }
+
+func (s inOrderTestStore) ScanEntries(ctx context.Context, dirPath util.FullPath, fn func(ctx context.Context, entry *filer.Entry) error) error {
+	if !filer.ListedOnly(ctx) {
+		return errors.New("not asked to leave out what has no directory")
+	}
+	var reversed []*filer.Entry
+	if err := s.renameTestStore.ScanEntries(ctx, dirPath, func(_ context.Context, entry *filer.Entry) error {
+		reversed = append(reversed, entry)
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, entry := range slices.Backward(reversed) {
+		if err := fn(ctx, entry); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A client that makes the entries again wants a directory before what is in it, and no file
+// that has expired. A store that cannot scan in that order is walked.
+func TestTraverseBfsMetadataSnapshotAsListed(t *testing.T) {
+	traverse := func(store filer.FilerStore) *headerTraverseStream {
+		server := &FilerServer{filer: newRenameTestFiler(t, newRenameTestStore())}
+		server.filer.Store = filer.NewFilerStoreWrapper(store)
+		stream := &headerTraverseStream{captureTraverseStream: captureTraverseStream{ctx: metadata.NewIncomingContext(context.Background(),
+			metadata.Pairs(filer_pb.TraverseModeHeaderKey, filer_pb.TraverseModeSnapshotAsListed))}}
+		assert.NoError(t, server.TraverseBfsMetadata(&filer_pb.TraverseBfsMetadataRequest{Directory: "/"}, stream))
+		return stream
+	}
+	store := newTraverseTestStore()
+	expired := newFileEntry("/a/expired", 3)
+	expired.Crtime, expired.TtlSec = time.Now().Add(-time.Hour), 60
+	store.entries["/a/expired"] = expired
+
+	inOrder := traverse(inOrderTestStore{store})
+	assert.Equal(t, []metadata.MD{metadata.Pairs(filer_pb.TraverseModeHeaderKey, filer_pb.TraverseModeSnapshot)}, inOrder.headers)
+	assert.Equal(t, []string{"/", "/.system", "/.system/secret", "/a", "/a/f1", "/a/sub", "/a/sub/f2", "/b", "/b/f3"}, inOrder.visited)
+
+	walked := traverse(store)
+	assert.Equal(t, []metadata.MD{metadata.Pairs(filer_pb.TraverseModeHeaderKey, filer_pb.TraverseModeBfs)}, walked.headers)
+	assert.ElementsMatch(t, inOrder.visited, walked.visited)
+}
+
+// removedBeforeScanStore loses entries between the lookup of the directory and the snapshot.
+type removedBeforeScanStore struct {
+	inOrderTestStore
+	removed []string
+}
+
+func (s removedBeforeScanStore) ScanEntries(ctx context.Context, dirPath util.FullPath, fn func(ctx context.Context, entry *filer.Entry) error) error {
+	s.mu.Lock()
+	for _, path := range s.removed {
+		delete(s.entries, path)
+	}
+	s.mu.Unlock()
+	return s.inOrderTestStore.ScanEntries(ctx, dirPath, fn)
+}
+
+// A directory that the snapshot lacks, but not what is in it, is sent as it was looked up.
+// One that is gone with all that was in it is not.
+func TestTraverseBfsMetadataSnapshotAsListedWithoutTheDirectory(t *testing.T) {
+	traverse := func(removed ...string) []string {
+		server := &FilerServer{filer: newRenameTestFiler(t, newRenameTestStore())}
+		server.filer.Store = filer.NewFilerStoreWrapper(removedBeforeScanStore{inOrderTestStore{newTraverseTestStore()}, removed})
+		stream := &headerTraverseStream{captureTraverseStream: captureTraverseStream{ctx: metadata.NewIncomingContext(context.Background(),
+			metadata.Pairs(filer_pb.TraverseModeHeaderKey, filer_pb.TraverseModeSnapshotAsListed))}}
+		assert.NoError(t, server.TraverseBfsMetadata(&filer_pb.TraverseBfsMetadataRequest{Directory: "/a"}, stream))
+		assert.Equal(t, []metadata.MD{metadata.Pairs(filer_pb.TraverseModeHeaderKey, filer_pb.TraverseModeSnapshot)}, stream.headers)
+		return stream.visited
+	}
+	all := []string{"/a", "/a/f1", "/a/sub", "/a/sub/f2"}
+	assert.Equal(t, all, traverse())
+	assert.Equal(t, all, traverse("/a"))
+	assert.Empty(t, traverse(all...))
 }
 
 type fakeScanner struct {

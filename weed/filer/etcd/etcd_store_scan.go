@@ -36,6 +36,10 @@ func (store *EtcdStore) ScanEntries(ctx context.Context, dirPath weed_util.FullP
 	return scanEntries(ctx, store.client, store.etcdKeyPrefix, dirPath, fn)
 }
 
+// ScansInOrder implements filer.InOrderScanner: a key is the directory, a zero byte and
+// the name, and the keys are read in their order.
+func (store *EtcdStore) ScansInOrder() bool { return true }
+
 func scanEntries(ctx context.Context, kv clientv3.KV, keyPrefix string, dirPath weed_util.FullPath, fn func(ctx context.Context, entry *filer.Entry) error) error {
 	resp, err := kv.Get(ctx, keyPrefix+string(genKey(dirPath.DirAndName())))
 	if err != nil {
@@ -59,15 +63,21 @@ func scanEntries(ctx context.Context, kv clientv3.KV, keyPrefix string, dirPath 
 		prefixes = []string{string(genDirectoryKeyPrefix(dirPath, "")), string(dirPath) + "/"}
 	}
 	sanitized := map[weed_util.FullPath]struct{}{}
+	var listed map[string]struct{}
+	if filer.ListedOnly(ctx) {
+		listed = map[string]struct{}{string(dirPath): {}}
+	}
 	for _, prefix := range prefixes {
-		if err := scanPrefix(scanCtx, kv, keyPrefix, prefix, dirPath, rev, sanitized, fn); err != nil {
+		if err := scanPrefix(scanCtx, kv, keyPrefix, prefix, dirPath, rev, sanitized, listed, fn); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func scanPrefix(ctx context.Context, kv clientv3.KV, keyPrefix, prefix string, dirPath weed_util.FullPath, rev int64, sanitized map[weed_util.FullPath]struct{}, fn func(ctx context.Context, entry *filer.Entry) error) error {
+// scanPrefix leaves out what is not in one of the listed directories, unless that is nil,
+// and adds the directories it comes to.
+func scanPrefix(ctx context.Context, kv clientv3.KV, keyPrefix, prefix string, dirPath weed_util.FullPath, rev int64, sanitized map[weed_util.FullPath]struct{}, listed map[string]struct{}, fn func(ctx context.Context, entry *filer.Entry) error) error {
 	end := clientv3.GetPrefixRangeEnd(keyPrefix + prefix)
 	for start := keyPrefix + prefix; ; {
 		resp, err := kv.Get(ctx, start, clientv3.WithRange(end), clientv3.WithLimit(scanPageSize), clientv3.WithRev(rev))
@@ -86,6 +96,11 @@ func scanPrefix(ctx context.Context, kv clientv3.KV, keyPrefix, prefix string, d
 			// Names are sanitized when stored, directories are not; the stream
 			// needs valid UTF-8, and fsck must still count the chunks.
 			rawDir := string(key[:len(key)-len(name)-1])
+			if listed != nil {
+				if _, found := listed[rawDir]; !found {
+					continue
+				}
+			}
 			dir := weed_util.SanitizeUTF8Name(rawDir)
 			entry := &filer.Entry{FullPath: weed_util.NewFullPath(dir, name)}
 			if err := entry.DecodeAttributesAndChunks(weed_util.MaybeDecompressData(item.Value)); err != nil {
@@ -94,6 +109,9 @@ func scanPrefix(ctx context.Context, kv clientv3.KV, keyPrefix, prefix string, d
 			// A hard-link record is stored under its own id (filer.NewHardLinkId).
 			if bytes.Equal(entry.HardLinkId, key) {
 				continue
+			}
+			if listed != nil && entry.IsDirectory() {
+				listed[string(weed_util.NewFullPath(rawDir, name))] = struct{}{}
 			}
 			if dir != rawDir {
 				if err := claimSanitizedPath(ctx, kv, keyPrefix, rev, entry.FullPath, weed_util.NewFullPath(rawDir, name), sanitized); err != nil {
