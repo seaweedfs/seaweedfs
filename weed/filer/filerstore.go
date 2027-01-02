@@ -118,7 +118,8 @@ type UnorderedListingStore interface {
 // renamed from a directory not yet listed into one already listed is never
 // seen; volume.fsck then purges its chunks as orphans. A snapshot sees it
 // exactly once. The context handed to fn carries the snapshot, so store reads
-// made with it (hard-link records) see the same instant.
+// made with it (hard-link records) see the same instant. A store may call fn
+// from several goroutines at once; FilerStoreWrapper does not.
 type EntryScanner interface {
 	ScanEntries(ctx context.Context, dirPath util.FullPath, fn func(ctx context.Context, entry *Entry) error) error
 }

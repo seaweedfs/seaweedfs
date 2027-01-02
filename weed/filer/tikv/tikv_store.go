@@ -8,7 +8,6 @@ import (
 	"crypto/sha1"
 	"fmt"
 	"io"
-	"math"
 	"math/rand/v2"
 	"strings"
 	"time"
@@ -477,12 +476,13 @@ func (w *TxnWrapper) RunInTxn(ctx context.Context, f func(txn *txnkv.KVTxn) erro
 // client keeps batch-get answers, misses included, with the transaction's
 // snapshot, so a later read of the key does not ask TiKV again.
 //
-// Without a transaction it reads the newest value committed. For one key TiKV
-// takes the highest version for that, which saves asking PD for a timestamp.
+// Without a transaction it reads the newest value committed, unless ctx is that of a
+// scan. For one key TiKV takes the highest version for that, which saves asking PD
+// for a timestamp.
 func (store *TikvStore) get(ctx context.Context, key []byte) ([]byte, error) {
 	txn, ok := ctx.Value("tx").(*txnkv.KVTxn)
 	if !ok {
-		return store.client.GetSnapshot(math.MaxUint64).Get(ctx, key)
+		return store.client.GetSnapshot(readTs(ctx)).Get(ctx, key)
 	}
 	values, err := txn.BatchGet(ctx, [][]byte{key})
 	if err != nil {
