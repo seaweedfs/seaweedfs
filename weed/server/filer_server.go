@@ -239,6 +239,9 @@ type FilerServer struct {
 	// hard-linked file, by its link id. See lockLinkWrite.
 	linkLockTable *util.LockTable[string]
 	linkLockOnce  sync.Once
+	// linkQueues has the links that are being made of one file wait for each
+	// other, by the path that they name it by. See LinkEntry.
+	linkQueues *util.LockTable[util.FullPath]
 
 	// posixLocks is the in-memory authority for cross-mount POSIX advisory locks
 	// on inodes this filer owns (per the route-by-key ring). Lock state is kept
@@ -292,6 +295,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	v.SetDefault("filer.expose_directory_metadata.enabled", true)
 	option.ExposeDirectoryData = option.ExposeDirectoryData && v.GetBool("filer.expose_directory_metadata.enabled")
 
+	security.ServePeerAddress(option.Host.ToGrpcAddress())
 	fs = &FilerServer{
 		option:                option,
 		grpcDialOption:        security.LoadClientTLS(util.GetViper(), "grpc.filer"),

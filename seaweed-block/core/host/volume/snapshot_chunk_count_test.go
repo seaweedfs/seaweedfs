@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable/testutil"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
 // A snapshot after 200 MiB of writes must not advertise the uncomputed zero
@@ -36,8 +38,15 @@ func TestSnapshotAfter200MiBWritesOmitsUncomputedChunkCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	block := bytes.Repeat([]byte{'X'}, 4096)
+	// On a busy disk a write can find the WAL full for longer than its budget.
+	// The guest is told "busy" and writes again, and so does this loop.
+	busyUntil := time.Now().Add(2 * time.Minute)
 	for lba := uint32(0); lba < blocks; lba++ {
-		if _, err := s.Write(lba, block); err != nil {
+		_, err := s.Write(lba, block)
+		for errors.Is(err, storage.ErrWALPressureTimeout) && time.Now().Before(busyUntil) {
+			_, err = s.Write(lba, block)
+		}
+		if err != nil {
 			t.Fatalf("write %d: %v", lba, err)
 		}
 	}

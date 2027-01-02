@@ -23,7 +23,7 @@ var ErrSSECNotDecryptable = errors.New("SSE-C encrypted object cannot be decrypt
 // MaybeDecryptReader wraps reader with SSE decryption if the entry has encrypted chunks.
 // Returns the original reader unchanged if no SSE encryption is detected.
 // lookupFileId resolves chunk manifests; it may be nil for inline content.
-func MaybeDecryptReader(reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclient.LookupFileIdFunctionType) (io.Reader, error) {
+func MaybeDecryptReader(ctx context.Context, reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclient.LookupFileIdFunctionType) (io.Reader, error) {
 	if entry == nil {
 		return reader, nil
 	}
@@ -38,9 +38,9 @@ func MaybeDecryptReader(reader io.Reader, entry *filer_pb.Entry, lookupFileId wd
 
 	switch sseType {
 	case filer_pb.SSEType_SSE_S3:
-		return decryptSSES3(reader, entry, lookupFileId)
+		return decryptSSES3(ctx, reader, entry, lookupFileId)
 	case filer_pb.SSEType_SSE_KMS:
-		return decryptSSEKMS(reader, entry, lookupFileId)
+		return decryptSSEKMS(ctx, reader, entry, lookupFileId)
 	case filer_pb.SSEType_SSE_C:
 		return nil, ErrSSECNotDecryptable
 	}
@@ -50,7 +50,7 @@ func MaybeDecryptReader(reader io.Reader, entry *filer_pb.Entry, lookupFileId wd
 
 // MaybeDecryptContent decrypts inline entry content if SSE-encrypted.
 // Returns the original content unchanged if no SSE encryption is detected.
-func MaybeDecryptContent(content []byte, entry *filer_pb.Entry) ([]byte, error) {
+func MaybeDecryptContent(ctx context.Context, content []byte, entry *filer_pb.Entry) ([]byte, error) {
 	if entry == nil || len(content) == 0 {
 		return content, nil
 	}
@@ -64,7 +64,7 @@ func MaybeDecryptContent(content []byte, entry *filer_pb.Entry) ([]byte, error) 
 	}
 
 	reader := bytes.NewReader(content)
-	decrypted, err := MaybeDecryptReader(reader, entry, nil)
+	decrypted, err := MaybeDecryptReader(ctx, reader, entry, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -122,22 +122,22 @@ func DetectSSEType(entry *filer_pb.Entry) (filer_pb.SSEType, error) {
 }
 
 // resolveSSEChunks expands chunk manifests so per-chunk SSE metadata is visible.
-func resolveSSEChunks(chunks []*filer_pb.FileChunk, lookupFileId wdclient.LookupFileIdFunctionType, sse string) ([]*filer_pb.FileChunk, error) {
+func resolveSSEChunks(ctx context.Context, chunks []*filer_pb.FileChunk, lookupFileId wdclient.LookupFileIdFunctionType, sse string) ([]*filer_pb.FileChunk, error) {
 	if !filer.HasChunkManifest(chunks) {
 		return chunks, nil
 	}
 	if lookupFileId == nil {
 		return nil, fmt.Errorf("%s entry has chunk manifests but no lookup to resolve them", sse)
 	}
-	chunks, _, err := filer.ResolveChunkManifest(context.Background(), lookupFileId, chunks, 0, math.MaxInt64, nil, true)
+	chunks, _, err := filer.ResolveChunkManifest(ctx, lookupFileId, chunks, 0, math.MaxInt64, nil, true)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s chunk manifests: %w", sse, err)
 	}
 	return chunks, nil
 }
 
-func decryptSSES3(reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclient.LookupFileIdFunctionType) (io.Reader, error) {
-	chunks, err := resolveSSEChunks(entry.GetChunks(), lookupFileId, "SSE-S3")
+func decryptSSES3(ctx context.Context, reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclient.LookupFileIdFunctionType) (io.Reader, error) {
+	chunks, err := resolveSSEChunks(ctx, entry.GetChunks(), lookupFileId, "SSE-S3")
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +150,7 @@ func decryptSSES3(reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclient
 	}
 	if ReadsByChunk(chunks, filer.FileSize(entry), filer_pb.SSEType_SSE_S3) {
 		keyManager := GetSSES3KeyManager()
-		return decryptSSEChunks(reader, chunks, filer_pb.SSEType_SSE_S3, "SSE-S3", func(chunk *filer_pb.FileChunk) (func(io.Reader) (io.Reader, error), error) {
+		return decryptSSEChunks(ctx, reader, chunks, filer_pb.SSEType_SSE_S3, "SSE-S3", func(chunk *filer_pb.FileChunk) (func(io.Reader) (io.Reader, error), error) {
 			key, err := DeserializeSSES3Metadata(chunk.GetSseMetadata(), keyManager)
 			if err != nil {
 				return nil, err
@@ -266,8 +266,8 @@ func (l *lazyReader) Read(p []byte) (int, error) {
 // reader has the newest stored bytes of every offset and zeros for holes, which
 // stay as they are, as do chunks that are not encrypted. Chunk metadata is
 // checked before any data is read.
-func decryptSSEChunks(reader io.Reader, chunks []*filer_pb.FileChunk, sseType filer_pb.SSEType, sse string, prepare func(*filer_pb.FileChunk) (func(io.Reader) (io.Reader, error), error)) (io.Reader, error) {
-	views, err := filer.ViewFromChunks(context.Background(), nil, chunks, 0, math.MaxInt64)
+func decryptSSEChunks(ctx context.Context, reader io.Reader, chunks []*filer_pb.FileChunk, sseType filer_pb.SSEType, sse string, prepare func(*filer_pb.FileChunk) (func(io.Reader) (io.Reader, error), error)) (io.Reader, error) {
+	views, err := filer.ViewFromChunks(ctx, nil, chunks, 0, math.MaxInt64)
 	if err != nil {
 		return nil, err
 	}
@@ -325,8 +325,8 @@ func sameSSEKMSStream(a, b *SSEKMSKey) bool {
 // data key and the entry keeps only the first part's. Each chunk's metadata
 // holds its stream's base IV and its offset in that stream, which
 // CreateSSEKMSDecryptedReader applies, as decryptSSEKMSChunkView does on GET.
-func decryptSSEKMS(reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclient.LookupFileIdFunctionType) (io.Reader, error) {
-	chunks, err := resolveSSEChunks(entry.GetChunks(), lookupFileId, "SSE-KMS")
+func decryptSSEKMS(ctx context.Context, reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclient.LookupFileIdFunctionType) (io.Reader, error) {
+	chunks, err := resolveSSEChunks(ctx, entry.GetChunks(), lookupFileId, "SSE-KMS")
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +337,7 @@ func decryptSSEKMS(reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclien
 				entryKey = k
 			}
 		}
-		return decryptSSEChunks(reader, chunks, filer_pb.SSEType_SSE_KMS, "SSE-KMS", func(chunk *filer_pb.FileChunk) (func(io.Reader) (io.Reader, error), error) {
+		return decryptSSEChunks(ctx, reader, chunks, filer_pb.SSEType_SSE_KMS, "SSE-KMS", func(chunk *filer_pb.FileChunk) (func(io.Reader) (io.Reader, error), error) {
 			key, err := DeserializeSSEKMSMetadata(chunk.GetSseMetadata())
 			if err != nil {
 				return nil, err
@@ -350,7 +350,7 @@ func decryptSSEKMS(reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclien
 				key.KeyCommitment = entryKey.KeyCommitment
 			}
 			return func(part io.Reader) (io.Reader, error) {
-				return CreateSSEKMSDecryptedReader(part, key)
+				return CreateSSEKMSDecryptedReader(ctx, part, key)
 			}, nil
 		})
 	}
@@ -369,5 +369,5 @@ func decryptSSEKMS(reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclien
 		return nil, fmt.Errorf("deserialize SSE-KMS metadata: %w", err)
 	}
 
-	return CreateSSEKMSDecryptedReader(reader, sseKMSKey)
+	return CreateSSEKMSDecryptedReader(ctx, reader, sseKMSKey)
 }

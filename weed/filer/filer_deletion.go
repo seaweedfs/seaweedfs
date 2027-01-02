@@ -1020,6 +1020,8 @@ func (f *Filer) DeleteChunksIfNotNew(ctx context.Context, oldEntry, newEntry *En
 	}
 	if newEntry != nil {
 		newChunks = newEntry.GetChunks()
+		// storing them has cleared the file id strings, which callers read
+		filer_pb.AfterEntryDeserialization(newChunks)
 	}
 
 	toDelete, err := MinusChunks(ctx, f.MasterClient.GetLookupFileIdFunction(), oldChunks, newChunks, f.MasterClient)

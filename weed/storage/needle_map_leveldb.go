@@ -506,17 +506,6 @@ func (m *LevelDbNeedleMap) UpdateNeedleMap(v *Volume, indexFile *os.File, opts *
 		return fmt.Errorf("rename %s: %v", levelDbFile, err)
 	}
 
-	db, err := leveldb.OpenFile(levelDbFile, opts)
-	if err != nil {
-		if errors.IsCorrupted(err) {
-			db, err = leveldb.RecoverFile(levelDbFile, opts)
-		}
-		if err != nil {
-			return err
-		}
-	}
-	m.db = db
-
 	stat, err := indexFile.Stat()
 	if err != nil {
 		return fmt.Errorf("stat %s: %w", indexFile.Name(), err)
@@ -524,10 +513,17 @@ func (m *LevelDbNeedleMap) UpdateNeedleMap(v *Volume, indexFile *os.File, opts *
 	m.indexFileOffset = stat.Size()
 	m.recordCount = uint64(stat.Size() / NeedleMapEntrySize)
 
-	//set watermark
-	watermark := (m.recordCount / watermarkBatchSize) * watermarkBatchSize
-	if err = setWatermark(db, watermark); err != nil {
-		return fmt.Errorf("set watermark of %s: %w", levelDbFile, err)
+	if m.db, err = openLevelDb(levelDbFile, opts); errors.IsCorrupted(err) {
+		m.db, err = leveldb.RecoverFile(levelDbFile, opts)
+	}
+	if err == nil {
+		//set watermark
+		err = setWatermark(m.db, (m.recordCount/watermarkBatchSize)*watermarkBatchSize)
+	}
+	if err != nil {
+		if err = m.useMemory(fmt.Errorf("open %s: %w", levelDbFile, err)); err != nil {
+			return err
+		}
 	}
 	v.nm = m
 	v.tmpNm = nil

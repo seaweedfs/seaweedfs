@@ -250,6 +250,14 @@ func (f *Filer) DeleteMultipartUpload(ctx context.Context, p util.FullPath, name
 	}, err
 }
 
+type knownEntryKey struct{}
+
+// WithKnownEntry has a delete go by entry, which its caller has just read, and not
+// read it again.
+func WithKnownEntry(ctx context.Context, entry *Entry) context.Context {
+	return context.WithValue(ctx, knownEntryKey{}, entry)
+}
+
 func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isRecursive, ignoreRecursiveError, shouldDeleteChunks, isFromOtherCluster bool, signatures []int32, notModifiedAfter time.Time, children *multipartRemoval) (err error) {
 	if p == "/" {
 		return nil
@@ -257,9 +265,11 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 
 	ctx = f.syncWriteContext(ctx, p)
 
-	entry, findErr := f.FindEntryForOverwrite(ctx, p)
-	if findErr != nil {
-		return findErr
+	entry, known := ctx.Value(knownEntryKey{}).(*Entry)
+	if !known {
+		if entry, err = f.FindEntryForOverwrite(ctx, p); err != nil {
+			return err
+		}
 	}
 	ctx, entry, release, err := f.Store.(*FilerStoreWrapper).holdLinkOfName(ctx, p, entry)
 	if err != nil {
@@ -379,10 +389,6 @@ func (f *Filer) deletesInTransaction(ctx context.Context, entry *Entry) bool {
 		!f.IsUnderRemoteMount(entry.FullPath)
 }
 
-// deleteAttempts bounds how often a file's delete runs its transaction while
-// the store refuses the commit for a concurrent write to the file.
-const deleteAttempts = 5
-
 // deleteFileInTransaction reads the file at read's path again and deletes it
 // in one store transaction, run again while the store refuses the commit, and
 // returns the entry that transaction deleted: the one whose chunks the caller
@@ -428,11 +434,12 @@ func (f *Filer) deleteFileInTransaction(ctx context.Context, read *Entry, should
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			return nil, filer_pb.ErrNotFound
 		}
-		if !errors.Is(err, ErrTransactionConflict) || attempt == deleteAttempts {
+		if !errors.Is(err, ErrTransactionConflict) || attempt == ConflictAttempts {
 			return nil, fmt.Errorf("delete file %s: %w", p, err)
 		}
-		glog.V(1).InfofCtx(ctx, "delete %s: running it again (%d of %d) after a concurrent write: %v", p, attempt+1, deleteAttempts, err)
-		time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
+		glog.V(1).InfofCtx(ctx, "delete %s: running it again (%d of %d) after a concurrent write: %v", p, attempt+1, ConflictAttempts, err)
+		f.NoteLinkConflict(read.HardLinkId)
+		WaitAfterConflict(attempt)
 	}
 }
 
@@ -772,31 +779,20 @@ func (f *Filer) keepFolderWrittenTo(ctx context.Context, folder *Entry, shouldDe
 	}
 	// The folder is gone, so a caller that hung up does not end this.
 	ctx = WithoutRemoteFetch(context.WithoutCancel(ctx))
-	written, lastFileName := false, ""
-	for !written {
-		count := 0
-		_, err := f.Store.ListDirectoryPrefixedEntries(ctx, folder.FullPath, lastFileName, false, PaginationSize, "", func(entry *Entry) (bool, error) {
-			count++
-			// the stored name: Name() replaces bytes that are not UTF-8
-			_, lastFileName = path.Split(string(entry.FullPath))
-			// the listing before the delete does not count expired entries either
-			written = !listingExpired(entry)
-			return !written, nil
-		})
-		if err != nil {
-			glog.WarningfCtx(ctx, "list folder %s again after its delete: %v", folder.FullPath, err)
-			return nil
-		}
-		if !written && count < PaginationSize {
-			return nil
-		}
+	written, err := f.FirstStoredIn(ctx, folder.FullPath)
+	if err != nil {
+		glog.WarningfCtx(ctx, "list folder %s again after its delete: %v", folder.FullPath, err)
+		return nil
+	}
+	if written == nil {
+		return nil
 	}
 	kept := folder.ShallowClone()
 	if keepsRemoteFolderOnly(ctx) {
 		kept.dropRemoteObject()
 	}
 	// no limit on the name: the folder was stored under it
-	err := f.CreateEntry(ctx, kept, nil, true, false, nil, false, 0)
+	err = f.CreateEntry(ctx, kept, nil, true, false, nil, false, 0)
 	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
 		// Nothing reads the deleted folder's chunks now, unless another delete
 		// of the same folder has put it back.
@@ -811,6 +807,27 @@ func (f *Filer) keepFolderWrittenTo(ctx context.Context, folder *Entry, shouldDe
 		return fmt.Errorf("put back folder %s, written to while it was deleted: %w", folder.FullPath, err)
 	}
 	return fmt.Errorf("%w: %s", ErrNonEmptyFolder, folder.FullPath)
+}
+
+// FirstStoredIn returns the first entry the store has in folder, or nil. It passes
+// over expired ones, as a listing does, and leaves them there.
+func (f *Filer) FirstStoredIn(ctx context.Context, folder util.FullPath) (first *Entry, err error) {
+	for lastFileName := ""; ; {
+		count := 0
+		_, err = f.Store.ListDirectoryPrefixedEntries(ctx, folder, lastFileName, false, PaginationSize, "", func(entry *Entry) (bool, error) {
+			count++
+			// the stored name: Name() replaces bytes that are not UTF-8
+			_, lastFileName = path.Split(string(entry.FullPath))
+			if listingExpired(entry) {
+				return true, nil
+			}
+			first = entry
+			return false, nil
+		})
+		if err != nil || first != nil || count < PaginationSize {
+			return first, err
+		}
+	}
 }
 
 // collectionDeleteTimeout bounds the collection delete a bucket entry's own

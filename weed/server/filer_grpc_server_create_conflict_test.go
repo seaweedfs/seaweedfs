@@ -487,13 +487,11 @@ func TestExclusiveCreateTakesThePlaceOfAnExpiredEntry(t *testing.T) {
 // the create give way, remove it outside the transaction, and run again.
 func TestCreateLetsAnEntryThatExpiredMeanwhileGoFirst(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		exclusive bool
-		looked    bool // the lookup before the transaction found the entry, live
+		name   string
+		looked bool // the lookup before the transaction found the entry, live
 	}{
-		{"conditional", false, true},
-		{"exclusive", true, true},
-		{"stored expired by another filer after the lookup", false, false},
+		{"expired", true},
+		{"stored expired by another filer after the lookup", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, _, store, queue := twoFilersOnOneStore(t)
@@ -515,9 +513,6 @@ func TestCreateLetsAnEntryThatExpiredMeanwhileGoFirst(t *testing.T) {
 			req.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
 				Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: "hold", ExtValue: "on",
 			}}}
-			if tc.exclusive {
-				req.Condition, req.OExcl = nil, true
-			}
 
 			resp, err := a.CreateEntry(context.Background(), req)
 

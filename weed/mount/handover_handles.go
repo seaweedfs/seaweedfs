@@ -34,7 +34,7 @@ import (
 //	isRenamed, nameTaken,
 //	linkRefresh, linkedAt
 //	truncatedBy, createFlags,   dropped: only an unpublished create goes by them, which does not cross.
-//	createdIn
+//	createGid, createdIn
 //	contentType                 crosses: the mime the next flush stamps.
 //	sinceBase                   crosses its scalars (truncatedTo, rewrote) when it still marks the
 //	                            current base; empty of failed-flush folds, sent chunks and sent
@@ -68,6 +68,8 @@ import (
 //	kernelSizeSince             dropped with it.
 //	kernelSizeReply             dropped with it.
 //	formerEnd                   dropped: a notify on its way.
+//	kernelInodeOld              rebuilt: set with writeback caching, where the kernel looks the file up
+//	                            again once it is closed. That is one time too many if no peer changed it.
 //	writeAfterTsNs              rebuilt from the entry's chunks, which hold those of the handle's
 //	                            writes: dirtyPages is empty.
 //	writebackContentError       rebuilt: bound to the per-inode flag in wfs.writebackContentErrors,
@@ -409,6 +411,7 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 		}
 		wfs.inodeToPath.RUnlock()
 		fh.writebackContentError = state.(*atomic.Bool)
+		fh.kernelInodeOld.Store(true)
 	}
 	if rec.Base != nil {
 		filer_pb.AfterEntryDeserialization(rec.Base.Chunks)

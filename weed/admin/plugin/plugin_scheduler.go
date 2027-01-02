@@ -183,6 +183,7 @@ func (r *Plugin) collectDueJobTypes(ls *schedulerLaneState, jobTypes []string) (
 		policy, enabled, err := r.loadSchedulerPolicy(jobType)
 		if err != nil {
 			glog.Warningf("Plugin scheduler [%s] failed to load policy for %s: %v", ls.lane, jobType, err)
+			r.postponeDueDetection(jobType, LaneIdleSleep(ls.lane))
 			continue
 		}
 		if !enabled {
@@ -772,6 +773,19 @@ func (r *Plugin) markDetectionDue(jobType string, interval, initialDelay time.Du
 	r.nextDetectionAt[jobType] = now.Add(interval)
 	r.detectionInFlight[jobType] = true
 	return true
+}
+
+// postponeDueDetection moves a detection that is due, but cannot start, to delay
+// from now. The lane does not sleep while a detection is due.
+func (r *Plugin) postponeDueDetection(jobType string, delay time.Duration) {
+	now := time.Now().UTC()
+
+	r.schedulerMu.Lock()
+	defer r.schedulerMu.Unlock()
+
+	if nextRun, exists := r.nextDetectionAt[jobType]; exists && !now.Before(nextRun) {
+		r.nextDetectionAt[jobType] = now.Add(delay)
+	}
 }
 
 // earliestLaneDetectionAt returns the earliest next detection time among

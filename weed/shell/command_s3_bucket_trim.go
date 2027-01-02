@@ -551,7 +551,7 @@ func connectS3Lifecycle(ctx context.Context, commandEnv *CommandEnv, filerGroup 
 	for _, endpoint := range endpoints {
 		conn, err := dialS3Lifecycle(ctx, endpoint, commandEnv.option.GrpcDialOption)
 		if err == nil {
-			return &lifecycleClientCallable{c: s3_lifecycle_pb.NewSeaweedS3LifecycleInternalClient(conn)}, func() { conn.Close() }, nil
+			return &listedS3LifecycleClient{c: s3_lifecycle_pb.NewSeaweedS3LifecycleInternalClient(conn)}, func() { conn.Close() }, nil
 		}
 		errs = append(errs, fmt.Errorf("s3 server %s: %w", endpoint, err))
 	}
@@ -565,10 +565,20 @@ func dialS3Lifecycle(ctx context.Context, endpoint string, option grpc.DialOptio
 	if err != nil {
 		return nil, err
 	}
-	authCtx, _ := credential.WithS3InternalAdminAuth(ctx)
+	authCtx, _ := credential.WithListedS3AdminAuth(ctx)
 	if _, err = s3_lifecycle_pb.NewSeaweedS3LifecycleInternalClient(conn).LifecycleReady(authCtx, &s3_lifecycle_pb.LifecycleReadyRequest{}); err != nil {
 		conn.Close()
 		return nil, err
 	}
 	return conn, nil
+}
+
+// listedS3LifecycleClient is lifecycleClientCallable for an S3 server that the master listed.
+type listedS3LifecycleClient struct {
+	c s3_lifecycle_pb.SeaweedS3LifecycleInternalClient
+}
+
+func (l *listedS3LifecycleClient) LifecycleDelete(ctx context.Context, req *s3_lifecycle_pb.LifecycleDeleteRequest) (*s3_lifecycle_pb.LifecycleDeleteResponse, error) {
+	ctx, _ = credential.WithListedS3AdminAuth(ctx)
+	return l.c.LifecycleDelete(ctx, req)
 }

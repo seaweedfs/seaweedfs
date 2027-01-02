@@ -111,7 +111,10 @@ func TestFdatasyncAcknowledgedWritesSurviveSIGKILL(t *testing.T) {
 			for _, extent := range []string{"0", "1"} {
 				t.Run("strict"+strict+"/prezero"+prezero+"/extent"+extent, func(t *testing.T) {
 					path := filepath.Join(t.TempDir(), "volume")
-					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+					// Only a stuck child meets this bound. The child writes and syncs
+					// a new 64 MiB volume, which took more than 20 s on a disk that
+					// other work kept busy.
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 					defer cancel()
 					cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFdatasyncAcknowledgedWritesSurviveSIGKILL$")
 					cmd.Env = append(os.Environ(), "SWBLOCK_ALLOCATION=", "SWBLOCK_SYNC=fdatasync", "SWBLOCK_PREZERO="+prezero, "SWBLOCK_TEST_SYNC_CRASH="+path, "SWBLOCK_TEST_EXTENT="+extent, "SWBLOCK_TEST_STRICT="+strict)

@@ -59,6 +59,7 @@ func (c *commandS3AccessKeyRotate) Do(args []string, commandEnv *CommandEnv, wri
 		return fmt.Errorf("generate secret key: %v", err)
 	}
 
+	var created bool
 	err = commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
 		// Create new key first so there's no gap without credentials
 		_, err := client.CreateAccessKey(ctx, &iam_pb.CreateAccessKeyRequest{
@@ -72,6 +73,7 @@ func (c *commandS3AccessKeyRotate) Do(args []string, commandEnv *CommandEnv, wri
 		if err != nil {
 			return fmt.Errorf("create new key: %v", err)
 		}
+		created = true
 
 		// Delete old key
 		_, err = client.DeleteAccessKey(ctx, &iam_pb.DeleteAccessKeyRequest{
@@ -84,15 +86,18 @@ func (c *commandS3AccessKeyRotate) Do(args []string, commandEnv *CommandEnv, wri
 
 		return nil
 	})
-	if err != nil {
+	if !created {
 		return err
 	}
 
-	fmt.Fprintf(writer, "Rotated access key for user %q\n", *user)
-	fmt.Fprintf(writer, "Old Key:    %s (deleted)\n", *oldKey)
+	// The new key is valid even when the old one could not be deleted.
+	if err == nil {
+		fmt.Fprintf(writer, "Rotated access key for user %q\n", *user)
+		fmt.Fprintf(writer, "Old Key:    %s (deleted)\n", *oldKey)
+	}
 	fmt.Fprintf(writer, "Access Key: %s\n", newAK)
 	fmt.Fprintf(writer, "Secret Key: %s\n", newSK)
 	fmt.Fprintln(writer)
 	fmt.Fprintln(writer, "Save these credentials - the secret key cannot be retrieved later.")
-	return nil
+	return err
 }

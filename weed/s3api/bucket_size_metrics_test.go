@@ -290,3 +290,63 @@ func TestCollectCollectionInfoAsksTheLeaderAfterTheMastersMoved(t *testing.T) {
 		t.Errorf("collection info %+v, want the leader's numbers", *info)
 	}
 }
+
+type lockNamesFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	names chan string
+}
+
+func (f *lockNamesFiler) DistributedLock(ctx context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	select {
+	case f.names <- req.Name:
+	default:
+	}
+	return &filer_pb.LockResponse{RenewToken: "token", LockOwner: req.Owner, Generation: 1}, nil
+}
+
+func (f *lockNamesFiler) DistributedUnlock(ctx context.Context, req *filer_pb.UnlockRequest) (*filer_pb.UnlockResponse, error) {
+	return &filer_pb.UnlockResponse{}, nil
+}
+
+// The first filer of -filer is away and the masters list another: the lock that
+// allows a gateway to enforce the quotas is asked of that one.
+func TestBucketSizeMetricsLockWithoutTheFirstFiler(t *testing.T) {
+	delay := bucketSizeMetricsDelay
+	bucketSizeMetricsDelay = 0
+
+	goneLis, liveLis := listenForTestMaster(t), listenForTestMaster(t)
+	gone, live := testMasterAddress(goneLis), testMasterAddress(liveLis)
+	goneLis.Close()
+	filerServer := &lockNamesFiler{names: make(chan string, 1)}
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, filerServer)
+	go func() { _ = grpcServer.Serve(liveLis) }()
+	t.Cleanup(grpcServer.Stop)
+
+	option := &S3ApiServerOption{
+		Filers:         []pb.ServerAddress{gone, live},
+		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}
+	s3a := &S3ApiServer{option: option, masterClient: &wdclient.MasterClient{}, objectWriteLockClient: newObjectWriteLockClient(option)}
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{live}, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s3a.startBucketSizeMetricsLoop(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+		bucketSizeMetricsDelay = delay
+	}()
+	select {
+	case name := <-filerServer.names:
+		if name != s3MetricsLockName {
+			t.Errorf("got lock %q, want %q", name, s3MetricsLockName)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the filer that runs was not asked for the lock")
+	}
+}

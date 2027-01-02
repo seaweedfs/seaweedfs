@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -52,9 +53,10 @@ func mergeProcessors(mainProcessor func(resp *filer_pb.SubscribeMetadataResponse
 
 // SubscriptionCredentials resolves the bearer of one subscription attempt. It
 // is called before each attempt with a context that ends with the attempt, and
-// returns the attempt's token source and a channel that, once closed, ends the
+// returns the attempt's token source, the paths to follow in place of the whole
+// directory, none to follow all of it, and a channel that, once closed, ends the
 // attempt so the next one resubscribes from the checkpoint with a newer token.
-type SubscriptionCredentials func(ctx context.Context) (security.FilerTokenSource, <-chan struct{}, error)
+type SubscriptionCredentials func(ctx context.Context) (source security.FilerTokenSource, paths []string, refresh <-chan struct{}, err error)
 
 // applySubscribedEvent applies one event of the filer's metadata log to the
 // cache. It fails only to end the subscription, when the cache is closed.
@@ -173,12 +175,16 @@ func SubscribeMetaEvents(ctx context.Context, mc *MetaCache, selfSignature int32
 		attemptCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		if credentials != nil {
-			source, refresh, err := credentials(attemptCtx)
+			source, paths, refresh, err := credentials(attemptCtx)
 			if err != nil {
 				return fmt.Errorf("subscription credentials: %w", err)
 			}
 			metadataFollowOption.FilerTokenSource = source
 			metadataFollowOption.Resubscribe = refresh
+			metadataFollowOption.PathPrefix, metadataFollowOption.AdditionalPathPrefixes = prefix, prefixes
+			if len(paths) > 0 {
+				metadataFollowOption.PathPrefix, metadataFollowOption.AdditionalPathPrefixes = paths[0], slices.Concat(paths[1:], prefixes)
+			}
 		}
 		return pb.WithFilerClientFollowMetadata(client, metadataFollowOption, mergeProcessors(processEventFn, followers...))
 	}

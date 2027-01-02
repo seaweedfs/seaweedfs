@@ -161,6 +161,9 @@ func (store *UniversalRedis2Store) UpdateEntry(ctx context.Context, entry *filer
 	if updated {
 		return nil
 	}
+	if filer.IsUpdateOnly(ctx) {
+		return filer_pb.ErrNotFound
+	}
 
 	// The value was deleted or expired since the caller read it, and its name may
 	// have left the directory with it. Another update finds the value again and

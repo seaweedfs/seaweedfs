@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -777,6 +778,9 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 			}
 			if resp.ClusterNodeUpdate != nil {
 				update := resp.ClusterNodeUpdate
+				if update.NodeType == cluster.FilerType {
+					pb.NoteListedFiler(pb.ServerAddress(update.Address))
+				}
 				mc.OnPeerUpdateLock.RLock()
 				if mc.OnPeerUpdate != nil {
 					if update.FilerGroup == mc.FilerGroup {
@@ -793,6 +797,9 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 			}
 			if resp.LockRingUpdate != nil {
 				update := resp.LockRingUpdate
+				for _, filer := range update.Servers {
+					pb.NoteListedFiler(pb.ServerAddress(filer))
+				}
 				mc.OnLockRingUpdateLock.RLock()
 				if mc.OnLockRingUpdate != nil {
 					if update.FilerGroup == mc.FilerGroup {

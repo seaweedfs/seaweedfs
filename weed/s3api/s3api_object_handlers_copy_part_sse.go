@@ -343,7 +343,7 @@ func (s3a *S3ApiServer) openSSEKMSSourcePlaintextReader(
 	if err != nil {
 		return nil, fmt.Errorf("open ciphertext source: %w", err)
 	}
-	dec, err := CreateSSEKMSDecryptedReader(encStream, sseKMSKey)
+	dec, err := CreateSSEKMSDecryptedReader(context.Background(), encStream, sseKMSKey)
 	if err != nil {
 		encStream.Close()
 		return nil, fmt.Errorf("create SSE-KMS decrypted reader: %w", err)

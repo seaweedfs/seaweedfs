@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -179,6 +180,9 @@ func FindGarbageChunks(visibles *IntervalList[*VisibleInterval], start int64, st
 func MinusChunks(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, as, bs []*filer_pb.FileChunk, invalidator CacheInvalidator) (delta []*filer_pb.FileChunk, err error) {
 
 	as, bs, shared := splitSharedManifests(as, bs)
+	if len(as) == 0 {
+		return nil, nil // as for a new file: it does not matter what the manifests in bs hold
+	}
 
 	aData, aMeta, aErr := ResolveChunkManifest(ctx, lookupFileIdFn, as, 0, math.MaxInt64, invalidator, false)
 	if aErr != nil {
@@ -204,6 +208,30 @@ func MinusChunks(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFuncti
 	delta = append(delta, dataDelta...)
 	delta = append(delta, metaDelta...)
 	return
+}
+
+// sharesChunks reports whether as and bs have a chunk in common. Either can have it
+// in a manifest.
+func sharesChunks(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, as, bs []*filer_pb.FileChunk, invalidator CacheInvalidator) (bool, error) {
+	if len(as) == 0 || len(bs) == 0 {
+		return false, nil
+	}
+	inA := make(map[string]bool)
+	for i, chunks := range [][]*filer_pb.FileChunk{as, bs} {
+		data, manifests, err := ResolveChunkManifest(ctx, lookupFileIdFn, chunks, 0, math.MaxInt64, invalidator, false)
+		if err != nil {
+			return false, err
+		}
+		for _, chunk := range slices.Concat(data, manifests) {
+			id := ChunkIdentity(chunk.GetFileIdString())
+			if i == 0 {
+				inA[id] = true
+			} else if inA[id] {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // splitSharedManifests takes the manifests that both as and bs resolve out of

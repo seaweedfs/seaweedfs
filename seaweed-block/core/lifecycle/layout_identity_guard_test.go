@@ -68,6 +68,15 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 		"cmd/sw-block/volume_backup.go volumeRestore": true,
 		// TestVolumeRestoreAbortRefusesAnotherLocalInstallation: settings naming another layout id refuse with nothing changed.
 		"cmd/sw-block/volume_backup.go volumeRestoreAbort": true,
+		// DeleteVolume keeps the identity that it removed (TestWasDeletedKnowsOnlyWhatDeleteVolumeRemoved). The launcher compares it with
+		// that of a live Deployment, and writes none: TestTheListSaysWhatADeploymentRuns probes what is read from the live args,
+		// TestTheVolumeOfAWrongDirectoryIsNotTheOneThatRuns the comparison and the two ids in the log.
+		"core/lifecycle/store.go DeleteVolume":                             true,
+		"core/launcher/k8s_client.go ListBlockVolumeDeployments":           true,
+		"core/launcher/k8s_reconciler.go DecodeRenderedDeploymentIdentity": true,
+		"core/launcher/k8s_reconciler.go SortLive":                         true,
+		"core/host/master/unknown_volume.go WhyItStays":                    true,
+		"cmd/blockmaster/launcher_replicas.go launcherWork":                true,
 	}
 	seen := map[string]bool{}
 	root := filepath.Join("..", "..")

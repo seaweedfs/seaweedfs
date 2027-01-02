@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
@@ -49,6 +50,25 @@ func TestCollectionDeleteHandlerRequiresDeleteMethod(t *testing.T) {
 			assert.Equal(t, http.MethodDelete, w.Header().Get("Allow"))
 			_, ok := ms.Topo.FindCollection("photos")
 			assert.True(t, ok, "the collection must survive")
+		})
+	}
+}
+
+func TestCollectionDeleteHandlerDeletesEcOnlyCollection(t *testing.T) {
+	for query, collection := range map[string]string{"photos": "photos", "_default": ""} {
+		t.Run(query, func(t *testing.T) {
+			topo := newLeaderMaster().Topo
+			ms := newCollectionTestMaster(topo)
+			stub := newRecordingVolumeServer()
+			topo.SyncDataNodeEcShards([]*master_pb.VolumeEcShardInformationMessage{
+				{Id: 9, Collection: collection, EcIndexBits: 0x1f},
+			}, addVolumeServer(t, topo, "vs-ec", stub))
+
+			w := httptest.NewRecorder()
+			ms.collectionDeleteHandler(w, httptest.NewRequest(http.MethodDelete, "/col/delete?collection="+query, nil))
+			require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+			assert.Equal(t, collection, awaitCall(t, stub, "delete").collection)
+			assert.Empty(t, topo.ListCollections(true, true))
 		})
 	}
 }

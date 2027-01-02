@@ -18,8 +18,8 @@ import (
 
 // newLocalEcVolume builds an EC volume holding one needle spread over several shards,
 // mounts every shard locally, and seeds the shard-location cache with empty location
-// lists: the cache then counts as fresh, so nothing calls the master these tests do not
-// have, and no read leaves the process. Returns the needle that was encoded.
+// lists. A scrub asks the master, which names a holder that does not answer. Returns the
+// needle that was encoded.
 func newLocalEcVolume(t *testing.T, vid needle.VolumeId) (*Store, *erasure_coding.EcVolume, *needle.Needle) {
 	t.Helper()
 
@@ -91,6 +91,7 @@ func newLocalEcVolume(t *testing.T, vid needle.VolumeId) (*Store, *erasure_codin
 	}
 	ecVolume.ShardLocationsRefreshTime = time.Now()
 	ecVolume.ShardLocationsLock.Unlock()
+	giveMaster(t, store, "127.0.0.1:1.2")
 
 	return store, ecVolume, n
 }
@@ -173,5 +174,34 @@ func assertOnlyBrokenShard(t *testing.T, mode string, brokenShards []*volume_ser
 	t.Helper()
 	if len(brokenShards) != 1 || brokenShards[0].GetShardId() != uint32(shardId) {
 		t.Fatalf("%s reported broken shards %v, want only shard %d", mode, brokenShards, shardId)
+	}
+}
+
+// A delete is recorded at the holder of the first shard of a needle only, which
+// then answers reads of it without any bytes. The ones of the other shards are
+// not to be taken for the needle's, whose checksum they do not match.
+func TestScrubEcVolumePassesOverANeedleDeletedElsewhere(t *testing.T) {
+	store := newTestStore(t, 1)
+	const vid = needle.VolumeId(7)
+	mountEcShardRange(t, store, vid, 0, 1)
+	giveMaster(t, store, startEcShardPeer(t, &deletingEcShardPeer{}))
+
+	for _, mode := range walkScrubModes {
+		if _, brokenShards, errs := store.ScrubEcVolume(vid, mode, false); len(brokenShards) > 0 || len(errs) > 0 {
+			t.Errorf("%s: broken shards %v, errors %v, want none", mode, brokenShards, errs)
+		}
+	}
+}
+
+// A map learned before ec.balance moved a shard names a server without it.
+func TestScrubEcVolumeFindsShardsThatMoved(t *testing.T) {
+	store := newTestStore(t, 1)
+	const vid = needle.VolumeId(7)
+	baseFileName, ecVolume, _ := mountEcShardRange(t, store, vid, 1, erasure_coding.TotalShardsCount)
+	seedShardLocations(ecVolume, startEcShardPeer(t, volume_server_pb.UnimplementedVolumeServerServer{}))
+	giveMaster(t, store, startEcShardPeer(t, &oneBadShardPeer{baseFileName: baseFileName, badShard: 13}))
+
+	if _, brokenShards, errs := store.ScrubEcVolume(vid, volume_server_pb.VolumeScrubMode_FULL, false); len(brokenShards) > 0 || len(errs) > 0 {
+		t.Errorf("broken shards %v, errors %v, want none", brokenShards, errs)
 	}
 }

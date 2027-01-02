@@ -2852,7 +2852,7 @@ func (s3a *S3ApiServer) copyMultipartSSEKMSChunk(chunk *filer_pb.FileChunk, sour
 	}
 
 	// Decrypt the chunk data using the source metadata
-	decryptedReader, decErr := CreateSSEKMSDecryptedReader(bytes.NewReader(encryptedData), sourceSSEKey)
+	decryptedReader, decErr := CreateSSEKMSDecryptedReader(context.Background(), bytes.NewReader(encryptedData), sourceSSEKey)
 	if decErr != nil {
 		return nil, fmt.Errorf("create SSE-KMS decrypted reader: %w", decErr)
 	}
@@ -2873,7 +2873,7 @@ func (s3a *S3ApiServer) copyMultipartSSEKMSChunk(chunk *filer_pb.FileChunk, sour
 
 		// Encrypt with destination key
 		originalSize := len(finalData)
-		encryptedReader, destSSEKey, encErr := CreateSSEKMSEncryptedReaderWithBucketKey(bytes.NewReader(finalData), destKeyID, encryptionContext, bucketKeyEnabled)
+		encryptedReader, destSSEKey, encErr := CreateSSEKMSEncryptedReaderWithBucketKey(context.Background(), bytes.NewReader(finalData), destKeyID, encryptionContext, bucketKeyEnabled)
 		if encErr != nil {
 			return nil, fmt.Errorf("create SSE-KMS encrypted reader: %w", encErr)
 		}
@@ -3279,7 +3279,7 @@ func (s3a *S3ApiServer) copyCrossEncryptionChunk(chunk *filer_pb.FileChunk, sour
 			return nil, fmt.Errorf("failed to deserialize SSE-KMS metadata: %w", err)
 		}
 
-		decryptedReader, decErr := CreateSSEKMSDecryptedReader(bytes.NewReader(encryptedData), sourceSSEKey)
+		decryptedReader, decErr := CreateSSEKMSDecryptedReader(context.Background(), bytes.NewReader(encryptedData), sourceSSEKey)
 		if decErr != nil {
 			return nil, fmt.Errorf("create SSE-KMS decrypted reader: %w", decErr)
 		}
@@ -3354,7 +3354,7 @@ func (s3a *S3ApiServer) copyCrossEncryptionChunk(chunk *filer_pb.FileChunk, sour
 			destKMSEncryptionContext = BuildEncryptionContext(dstBucket, dstPath, destKMSBucketKeyEnabled)
 		}
 
-		encryptedReader, destSSEKey, encErr := CreateSSEKMSEncryptedReaderWithBucketKey(bytes.NewReader(finalData), destKMSKeyID, destKMSEncryptionContext, destKMSBucketKeyEnabled)
+		encryptedReader, destSSEKey, encErr := CreateSSEKMSEncryptedReaderWithBucketKey(context.Background(), bytes.NewReader(finalData), destKMSKeyID, destKMSEncryptionContext, destKMSBucketKeyEnabled)
 		if encErr != nil {
 			return nil, fmt.Errorf("create SSE-KMS encrypted reader: %w", encErr)
 		}
@@ -3938,7 +3938,7 @@ func (s3a *S3ApiServer) copyChunkWithSSEKMSReencryption(chunk *filer_pb.FileChun
 		}
 	}
 	if chunkSSEKey != nil {
-		decryptedReader, err := CreateSSEKMSDecryptedReader(bytes.NewReader(chunkData), chunkSSEKey)
+		decryptedReader, err := CreateSSEKMSDecryptedReader(context.Background(), bytes.NewReader(chunkData), chunkSSEKey)
 		if err != nil {
 			return nil, fmt.Errorf("create SSE-KMS decrypted reader: %w", err)
 		}
@@ -3962,7 +3962,7 @@ func (s3a *S3ApiServer) copyChunkWithSSEKMSReencryption(chunk *filer_pb.FileChun
 			encryptionContext = BuildEncryptionContext(bucket, dstPath, bucketKeyEnabled)
 		}
 
-		encryptedReader, destSSEKey, err := CreateSSEKMSEncryptedReaderWithBucketKey(bytes.NewReader(finalData), destKeyID, encryptionContext, bucketKeyEnabled)
+		encryptedReader, destSSEKey, err := CreateSSEKMSEncryptedReaderWithBucketKey(context.Background(), bytes.NewReader(finalData), destKeyID, encryptionContext, bucketKeyEnabled)
 		if err != nil {
 			return nil, fmt.Errorf("create SSE-KMS encrypted reader: %w", err)
 		}
@@ -4278,7 +4278,7 @@ func (s3a *S3ApiServer) decryptInlineContent(entry *filer_pb.Entry, srcSSEC, src
 		}
 
 		// Decrypt content
-		decryptedReader, err := CreateSSEKMSDecryptedReader(bytes.NewReader(content), sseKey)
+		decryptedReader, err := CreateSSEKMSDecryptedReader(context.Background(), bytes.NewReader(content), sseKey)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create SSE-KMS decrypted reader: %w", err)
 		}
@@ -4360,7 +4360,7 @@ func (s3a *S3ApiServer) encryptInlineContent(content []byte, dstBucket, dstObjec
 
 		// Encrypt content
 		encryptedReader, sseKey, err := CreateSSEKMSEncryptedReaderWithBucketKey(
-			bytes.NewReader(content), keyID, encryptionContext, bucketKeyEnabled)
+			context.Background(), bytes.NewReader(content), keyID, encryptionContext, bucketKeyEnabled)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create SSE-KMS encrypted reader: %w", err)
 		}

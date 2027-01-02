@@ -508,7 +508,7 @@ type lifecycleRPCAdapter struct {
 }
 
 func (a lifecycleRPCAdapter) LifecycleDelete(ctx context.Context, req *s3_lifecycle_pb.LifecycleDeleteRequest) (*s3_lifecycle_pb.LifecycleDeleteResponse, error) {
-	ctx, _ = credential.WithS3InternalAdminAuth(ctx)
+	ctx, _ = credential.WithListedS3AdminAuth(ctx)
 	return a.c.LifecycleDelete(ctx, req)
 }
 

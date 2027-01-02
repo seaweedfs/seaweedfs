@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -505,9 +504,7 @@ func TestVolume_ProbeFnError_AdvancesBackoff(t *testing.T) {
 	v.mu.Unlock()
 	peer.SetState(ReplicaDegraded)
 
-	var calls atomic.Int64
 	probeFn := func(_ context.Context, _ *ReplicaPeer) error {
-		calls.Add(1)
 		return errors.New("simulated failure")
 	}
 	cfg := fastProbeCfg()
@@ -522,17 +519,16 @@ func TestVolume_ProbeFnError_AdvancesBackoff(t *testing.T) {
 	}
 	defer func() { _ = v.Close() }()
 
-	// Wait for at least 3 probe calls (≥ 3 failure backoff steps).
+	// Wait for 3 counted failures (3 backoff steps). The loop counts one only
+	// after probeFn has returned, so the number of calls can be ahead.
 	deadline := time.Now().Add(3 * time.Second)
-	for calls.Load() < 3 && time.Now().Before(deadline) {
+	failureCount := 0
+	for failureCount < 3 && time.Now().Before(deadline) {
 		time.Sleep(15 * time.Millisecond)
+		peer.mu.Lock()
+		failureCount = peer.probeFailureCount
+		peer.mu.Unlock()
 	}
-	if calls.Load() < 3 {
-		t.Fatalf("only %d probe calls observed within deadline", calls.Load())
-	}
-	peer.mu.Lock()
-	failureCount := peer.probeFailureCount
-	peer.mu.Unlock()
 	if failureCount < 3 {
 		t.Errorf("peer failureCount = %d, expected >= 3 after multiple failed probes", failureCount)
 	}

@@ -738,17 +738,14 @@ func (fsw *FilerStoreWrapper) commitLinkRecord(ctx context.Context, hardLinkId H
 			return nil
 		}
 		fsw.RollbackTransaction(txCtx)
-		if !errors.Is(err, ErrTransactionConflict) || attempt == linkRecordAttempts {
+		if !errors.Is(err, ErrTransactionConflict) || attempt == ConflictAttempts {
 			return err
 		}
-		glog.V(1).InfofCtx(ctx, "hard link %x: changing its record again (%d of %d): %v", hardLinkId, attempt+1, linkRecordAttempts, err)
-		time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
+		glog.V(1).InfofCtx(ctx, "hard link %x: changing its record again (%d of %d): %v", hardLinkId, attempt+1, ConflictAttempts, err)
+		fsw.contendedLinks.note(hardLinkId)
+		WaitAfterConflict(attempt)
 	}
 }
-
-// linkRecordAttempts bounds how often a change of a hard link's record runs
-// its transaction while the store refuses the commit.
-const linkRecordAttempts = 5
 
 // dropLink takes the name at p off its file's hard link once the store no
 // longer holds the name: deleted, or replaced by a write of another file.

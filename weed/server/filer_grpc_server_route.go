@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -122,6 +123,9 @@ func (fs *FilerServer) linkablesAtOwner(ctx context.Context, fullpath util.FullP
 // an entry stored in spite of err.
 func (fs *FilerServer) createEntryOverLinkable(ctx context.Context, unlock func(), entry, existing *filer.Entry, exclusive, skipParents bool, maxFilenameLength uint32) (unlocked bool, err error) {
 	create := func(ctx context.Context) error {
+		if existing != nil {
+			ctx = filer.WithReplacedRequired(ctx)
+		}
 		return fs.filer.CreateEntry(ctx, entry, existing, exclusive, false, nil, skipParents, maxFilenameLength)
 	}
 	if !fs.ownerSharesStore(entry.FullPath) {
@@ -177,7 +181,7 @@ func (fs *FilerServer) forwardDeleteEntry(ctx context.Context, req *filer_pb.Del
 		glog.V(2).InfofCtx(ctx, "DeleteEntry %s: forwarding to owner %s", fullpath, owner)
 		req.IsMoved = true
 		return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
-			forwarded, e := client.DeleteEntry(withCallerAuthContext(ctx), req)
+			forwarded, e := client.DeleteEntry(fs.withCallerAuthContext(ctx), req)
 			if e != nil {
 				return e
 			}
@@ -220,7 +224,7 @@ func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.A
 		glog.V(2).InfofCtx(ctx, "AppendToEntry %s: forwarding to owner %s", key, owner)
 		req.IsMoved = true
 		return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
-			forwarded, e := appendOnOwner(ctx, client, req, sharesStore)
+			forwarded, e := appendOnOwner(fs.withCallerAuthContext(ctx), client, req, sharesStore)
 			if e != nil {
 				return e
 			}
@@ -249,7 +253,7 @@ func appendOnOwner(ctx context.Context, client filer_pb.SeaweedFilerClient, req 
 	conditions := !sharesStore && (req.GetMustExist() || req.GetExpectedInode() != 0)
 	deadline := time.Now().Add(notWriteOwnerRetrySlack)
 	for wait := notWriteOwnerRetryWait; ; wait = min(2*wait, 10*notWriteOwnerRetryWait) {
-		resp, err := client.AppendToEntry(withCallerAuthContext(ctx), req)
+		resp, err := client.AppendToEntry(ctx, req)
 		if c := status.Code(err); !conditions || c != codes.NotFound && c != codes.FailedPrecondition || time.Now().Add(wait).After(deadline) {
 			return resp, err
 		}
@@ -332,7 +336,7 @@ func (fs *FilerServer) forwardAtomicRenameEntry(ctx context.Context, req *filer_
 		glog.V(2).InfofCtx(ctx, "AtomicRenameEntry %s: forwarding to %s, owner of %s", oldPath, owner, routePath)
 		req.IsMoved = true
 		return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
-			forwarded, e := client.AtomicRenameEntry(withCallerAuthContext(ctx), req)
+			forwarded, e := client.AtomicRenameEntry(fs.withCallerAuthContext(ctx), req)
 			if e != nil {
 				return e
 			}
@@ -400,7 +404,7 @@ func (fs *FilerServer) checkTargetOwner(oldPath, routePath util.FullPath, owner 
 // relays its responses.
 func (fs *FilerServer) relayStreamRenameEntry(ctx context.Context, req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, target pb.ServerAddress, client filer_pb.SeaweedFilerClient) error {
 	req.IsMoved = true
-	forwarded, err := client.StreamRenameEntry(withCallerAuthContext(ctx), req)
+	forwarded, err := client.StreamRenameEntry(fs.withCallerAuthContext(ctx), req)
 	if err != nil {
 		return err
 	}
@@ -461,6 +465,61 @@ func (fs *FilerServer) awaitOwnerEvents(ctx context.Context, owner pb.ServerAddr
 			return
 		}
 	}
+}
+
+// awaitForwarderEvents is checkForwardedWrite for a create, which waits here for
+// the changes it builds on: the client made the directory or freed the name at the
+// filer that passed it on, and this one may still have to replay that.
+// outdated reports whether the create would not go through as things are here;
+// it is the answer once all that the filers with other stores changed arrived.
+func (fs *FilerServer) awaitForwarderEvents(ctx context.Context, key string, outdated func() bool) error {
+	if err := fs.checkForwardedWrite(ctx, key); err != nil {
+		return err
+	}
+	ma := fs.filer.MetaAggregator
+	if ma == nil || fs.filer.Dlm == nil || ma.PeerOnOtherStore() == "" || !outdated() {
+		return nil
+	}
+	peers := slices.DeleteFunc(slices.Clone(fs.filer.Dlm.LockRing.GetSnapshot()), ma.SharesStore)
+	waitCtx, cancel := context.WithTimeout(ctx, ownerEventsCatchUpCap)
+	defer cancel()
+	arrived := make(chan error, 1)
+	go func() { arrived <- fs.awaitEventsOf(waitCtx, peers) }()
+	for waiting := true; waiting && outdated(); {
+		select {
+		case err := <-arrived:
+			if err != nil {
+				glog.WarningfCtx(ctx, "applying a forwarded create without all changes of other filers: %v", err)
+			}
+			waiting = false
+		case <-time.After(ownerEventsPollInterval):
+		}
+	}
+	// the key may have another owner by now
+	return fs.checkForwardedWrite(ctx, key)
+}
+
+// storedEntry returns what this filer's store has at path. Unlike a lookup it
+// leaves an expired entry there: the caller does not hold the path, and the
+// delete could take what another create has just put in its place.
+func (fs *FilerServer) storedEntry(ctx context.Context, path util.FullPath) (*filer.Entry, error) {
+	if path == "/" {
+		return filer.Root, nil
+	}
+	entry, err := fs.filer.Store.FindEntry(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	if expiresAt, ok := entry.ExpiresAt(); ok && expiresAt.Before(time.Now()) {
+		return nil, filer_pb.ErrNotFound
+	}
+	return entry, nil
+}
+
+// lacksEntry reports whether this filer's store has nothing at path.
+func (fs *FilerServer) lacksEntry(ctx context.Context, path util.FullPath) bool {
+	_, err := fs.storedEntry(ctx, path)
+	return errors.Is(err, filer_pb.ErrNotFound)
 }
 
 // forwardedWriteTsNs is the owner's log position a forwarded write's answer

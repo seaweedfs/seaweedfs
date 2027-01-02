@@ -1979,10 +1979,11 @@ type ListMultipartUploadsResult struct {
 }
 
 // ListedUpload is one upload of a ListMultipartUploads result;
-// s3.MultipartUpload has no ChecksumType.
+// s3.MultipartUpload has no ChecksumType, and writes Initiated in another format.
 type ListedUpload struct {
 	s3.MultipartUpload
 	ChecksumType *string
+	Initiated    *xsdDateTime
 }
 
 func (s3a *S3ApiServer) listMultipartUploads(input *s3.ListMultipartUploadsInput) (output *ListMultipartUploadsResult, code s3err.ErrorCode) {
@@ -2182,7 +2183,8 @@ func (p *multipartUploadPage) result() *ListMultipartUploadsResult {
 			}
 		}
 		if c.entry.Attributes != nil {
-			upload.Initiated = aws.Time(time.Unix(c.entry.Attributes.Crtime, int64(c.entry.Attributes.CrtimeNs)))
+			initiated := xsdDateTime(time.Unix(c.entry.Attributes.Crtime, int64(c.entry.Attributes.CrtimeNs)))
+			upload.Initiated = &initiated
 		}
 		output.Upload = append(output.Upload, upload)
 	}
@@ -2256,7 +2258,7 @@ type ListPartsResult struct {
 type ListPartsPart struct {
 	ChecksumResult
 	ETag         *string
-	LastModified *time.Time
+	LastModified xsdDateTime
 	PartNumber   *int64
 	Size         *int64
 }
@@ -2328,7 +2330,7 @@ func (s3a *S3ApiServer) listObjectParts(input *s3.ListPartsInput) (output *ListP
 		partETag := getEtagFromEntry(entry)
 		part := &ListPartsPart{
 			PartNumber:   aws.Int64(int64(partNumber)),
-			LastModified: aws.Time(time.Unix(entry.Attributes.Mtime, 0).UTC()),
+			LastModified: xsdDateTime(time.Unix(entry.Attributes.Mtime, 0)),
 			Size:         aws.Int64(int64(filer.FileSize(entry))),
 			ETag:         aws.String(partETag),
 		}
@@ -2592,7 +2594,7 @@ func checkMultipartKMSKey(bucket, object string, config *MultipartEncryptionConf
 	if err != nil {
 		return s3err.ErrInvalidRequest
 	}
-	dataKey, err := generateKMSDataKey(config.KMSKeyID, encryptionContext)
+	dataKey, err := generateKMSDataKey(context.Background(), config.KMSKeyID, encryptionContext)
 	if err != nil {
 		glog.V(2).Infof("createMultipartUpload: KMS key %q can't encrypt: %v", config.KMSKeyID, err)
 		return MapKMSErrorToS3Error(err)

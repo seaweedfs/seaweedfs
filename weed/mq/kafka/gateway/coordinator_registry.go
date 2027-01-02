@@ -139,6 +139,7 @@ func (cr *CoordinatorRegistry) Start() error {
 	}
 
 	// Start leader election
+	cr.followFilers()
 	cr.startLeaderElection()
 
 	// Start heartbeat loop to keep this gateway healthy
@@ -171,6 +172,14 @@ func (cr *CoordinatorRegistry) Stop() error {
 	}
 
 	return nil
+}
+
+// followFilers has the leader lock asked of the filers that run now. The one the
+// lock client was made with may be gone for good.
+func (cr *CoordinatorRegistry) followFilers() {
+	if filers := cr.filerDiscoveryService.GetFilers(); len(filers) > 0 {
+		cr.lockClient.SetRing(filers, 0)
+	}
 }
 
 // startLeaderElection starts the leader election process
@@ -512,6 +521,7 @@ func (cr *CoordinatorRegistry) startHeartbeatLoop() {
 			case <-cr.stopChan:
 				return
 			case <-ticker.C:
+				cr.followFilers()
 				if cr.IsLeader() {
 					// Send heartbeat for this gateway to keep it healthy
 					if err := cr.HeartbeatGateway(cr.gatewayAddress); err != nil {

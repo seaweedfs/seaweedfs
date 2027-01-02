@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -102,6 +103,9 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 	if wfs.option.DisableXAttr {
 		return fuse.Status(syscall.ENOTSUP)
 	}
+	if wfs.madeUpNode(input.NodeId) {
+		return fuse.EACCES
+	}
 
 	if wfs.IsOverQuotaWithUncommitted() {
 		return fuse.Status(syscall.ENOSPC)
@@ -117,6 +121,11 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 	}
 	if len(attr) == 0 {
 		return fuse.EINVAL
+	}
+	// Like checkName: no request can carry such a name, so the file it is set
+	// on could not be saved any more.
+	if !utf8.ValidString(attr) {
+		return fuse.Status(syscall.EILSEQ)
 	}
 	//validate attr value
 	if len(data) > MAX_XATTR_VALUE_SIZE {
@@ -262,6 +271,9 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 
 	if wfs.option.DisableXAttr {
 		return fuse.Status(syscall.ENOTSUP)
+	}
+	if wfs.madeUpNode(header.NodeId) {
+		return fuse.EACCES
 	}
 
 	if len(attr) == 0 {

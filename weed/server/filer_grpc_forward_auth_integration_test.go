@@ -276,7 +276,7 @@ func TestRequireModeUnscopedDistributedLockAndUnlockForwardCaller(t *testing.T) 
 }
 
 func TestWithCallerAuthContextLeavesTokenlessCallsTokenless(t *testing.T) {
-	if got := withCallerAuthContext(context.Background()); got != context.Background() {
+	if got := (&FilerServer{}).withCallerAuthContext(context.Background()); got != context.Background() {
 		t.Fatal("tokenless context was replaced")
 	}
 	if got := withHTTPBearerContext(context.Background(), ""); got != context.Background() {

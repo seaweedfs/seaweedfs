@@ -203,3 +203,23 @@ func TestTraverseMetadataSkipsAnExcludedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A walk does not remove what was deleted since the saved offset, so a store
+// that cannot tell the offset must not be taken for an empty one.
+func TestMetaBackupUnreadableOffsetIsNoFirstRun(t *testing.T) {
+	store := &kvOnlyStore{kv: map[string][]byte{}}
+	backup := &FilerMetaBackupOptions{store: store}
+	if found, err := backup.hasOffset(); found || err != nil {
+		t.Errorf("empty store: hasOffset = %v, %v; want false", found, err)
+	}
+	if err := backup.setOffset(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := backup.hasOffset(); !found || err != nil {
+		t.Errorf("saved offset: hasOffset = %v, %v; want true", found, err)
+	}
+	store.getErr = errors.New("connection lost")
+	if _, err := backup.hasOffset(); !errors.Is(err, store.getErr) {
+		t.Errorf("unreadable offset: err = %v, want %v", err, store.getErr)
+	}
+}

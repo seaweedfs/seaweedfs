@@ -1353,6 +1353,44 @@ func TestVacuumKeepsUnexpiredNeedleTtlOnPlainVolume(t *testing.T) {
 	}
 }
 
+func TestVacuumCountsVolumeTtlFromAppend(t *testing.T) {
+	ttl, _ := needle.ReadTTL("30d")
+	for _, method := range []string{"index", "data"} {
+		t.Run(method, func(t *testing.T) {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, ttl, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			defer v.Close()
+			n := newRandomNeedle(1)
+			n.Ttl = ttl
+			n.SetHasTtl()
+			n.LastModified = uint64(time.Now().AddDate(0, 0, -60).Unix())
+			n.SetHasLastModifiedDate()
+			if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if _, err := v.readNeedle(&needle.Needle{Id: 1}, nil, nil); err != nil {
+				t.Fatalf("read before the vacuum: %v", err)
+			}
+			compact := v.CompactByIndex
+			if method == "data" {
+				compact = v.CompactByVolumeData
+			}
+			if err := compact(nil); err != nil {
+				t.Fatalf("compact: %v", err)
+			}
+			if err := v.CommitCompact(); err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+			if _, err := v.readNeedle(&needle.Needle{Id: 1}, nil, nil); err != nil {
+				t.Fatalf("a file uploaded just now with an old modified time is gone after the vacuum: %v", err)
+			}
+		})
+	}
+}
+
 func TestIsVacuumTtlExpired(t *testing.T) {
 	now := time.Now()
 	ttl7d, _ := needle.ReadTTL("7d")

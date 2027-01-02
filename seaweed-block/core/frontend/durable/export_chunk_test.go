@@ -35,6 +35,10 @@ func SetTestChunkLoopTrace(p *DurableProvider, f func(event string, lastCutNs in
 // lock (test-only).
 func SetTestBeforeIOLock(b frontend.Backend, f func()) { b.(*StorageBackend).testBeforeIOLock = f }
 
+// SetTestDrainLetGo runs f in a stop's drain, right after it let new calls in
+// (test-only).
+func SetTestDrainLetGo(b frontend.Backend, f func()) { b.(*StorageBackend).testDrainLetGo = f }
+
 // SetTestBeforeAttachWait observes the first registered readiness wait.
 func SetTestBeforeAttachWait(b frontend.Backend, f func()) {
 	b.(*StorageBackend).testBeforeReadReadyWait = f

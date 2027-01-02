@@ -455,13 +455,11 @@ func TestNewFileWhoseRecordsAreNotAppended(t *testing.T) {
 // The filer appends the records to the other client's file, and none of its answers
 // arrives. The flush fails. The next one finds the records in the file.
 func TestAppendToANewFileWithoutAnAnswer(t *testing.T) {
-	pause := appendResendPause
-	appendResendPause = time.Millisecond
-	t.Cleanup(func() { appendResendPause = pause })
+	quickFlushRetries(t)
 	wfs := newInvalidateTestWFS(t)
 	fake := attachAppendFiler(t, wfs)
 	fake.capabilities = append(fake.capabilities, filer_pb.CapabilityAppendResend)
-	startFakeFiler(t, wfs, &resendFiler{appendFiler: fake, dropReplies: appendResendAttempts})
+	startFakeFiler(t, wfs, &resendFiler{appendFiler: fake, dropReplies: unansweredAppends})
 	wfs.option.VolumeServerAccess = "direct"
 	peer := peerLog(nil)
 	fake.stored = proto.Clone(peer).(*filer_pb.Entry)
@@ -484,12 +482,10 @@ func TestAppendToANewFileWithoutAnAnswer(t *testing.T) {
 // As above, and the periodic flush comes before the next one. The handle has the records where
 // the kernel put them, from the start of the file, and the filer appends them: once.
 func TestPeriodicFlushOfRecordsKeptForANewFile(t *testing.T) {
-	pause := appendResendPause
-	appendResendPause = time.Millisecond
-	t.Cleanup(func() { appendResendPause = pause })
+	quickFlushRetries(t)
 	for name, filer := range map[string]*resendFiler{
-		"the filer has them": {dropReplies: appendResendAttempts},
-		"it does not":        {refuse: appendResendAttempts, refused: status.Error(codes.Unavailable, "connection reset")},
+		"the filer has them": {dropReplies: unansweredAppends},
+		"it does not":        {refuse: unansweredAppends, refused: status.Error(codes.Unavailable, "connection reset")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			wfs := newInvalidateTestWFS(t)
@@ -552,6 +548,10 @@ func TestAppendToANewFileOfUnknownOutcome(t *testing.T) {
 // file that is there and what they hold.
 func TestCreateThatDoesNotAppendToAnotherClientsFile(t *testing.T) {
 	shortFilerRetry(t)
+	lookup := lookupSupplementaryGroupIDs
+	clearSupplementaryGroupCache()
+	t.Cleanup(func() { lookupSupplementaryGroupIDs = lookup; clearSupplementaryGroupCache() })
+	lookupSupplementaryGroupIDs = func(uint32) ([]string, error) { return nil, nil }
 	someoneElses := func(mode uint32) *filer_pb.Entry {
 		return peerLog(func(e *filer_pb.Entry) { e.Attributes.Uid, e.Attributes.Gid, e.Attributes.FileMode = 2001, 21, mode })
 	}
@@ -601,6 +601,9 @@ func TestCreateThatDoesNotAppendToAnotherClientsFile(t *testing.T) {
 			setNewLogMtime(t, wfs, fh, 1600000000)
 		}},
 		{"a file that the user may not write", newLogFlags, someoneElses(0o644), nil},
+		{"a file of the group that the directory gave", newLogFlags, someoneElses(0o660), func(_ *testing.T, _ *WFS, fh *FileHandle, _ *appendFiler) {
+			fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.Gid = 21 })
+		}},
 		{"a file sealed by a WORM rule", newLogFlags, peerLog(func(e *filer_pb.Entry) { e.WormEnforcedAtTsNs = 1 }), nil},
 		{"a file with another name", newLogFlags, peerLog(func(e *filer_pb.Entry) { e.HardLinkId, e.HardLinkCounter = []byte(appendHardLinkId), 2 }), nil},
 		{"a file with inline content", newLogFlags, peerLog(func(e *filer_pb.Entry) { e.Chunks, e.Content = nil, firstRecord }), nil},

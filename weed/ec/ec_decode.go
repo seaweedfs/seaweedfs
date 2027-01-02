@@ -2,11 +2,17 @@ package ec
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"maps"
+	"math"
+	"slices"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/operation/volume_move"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
@@ -61,7 +67,7 @@ func DoEcDecode(env *Env, topoInfo *master_pb.TopologyInfo, collection string, v
 			return fmt.Errorf("volume %d is already decoded on %s but did not verify, keeping its ec shards: %v", vid, holder, err)
 		}
 		fmt.Printf("volume %d is already decoded on %s; deleting the ec shards the interrupted run left behind\n", vid, holder)
-		return unmountAndDeleteEcShardsWithPrefix("deleteDecodedEcShards", env.GrpcDialOption, collection, nodeToEcShardsInfo, vid)
+		return deleteDecodedEcShards(env.GrpcDialOption, collection, nodeToEcShardsInfo, vid, holder)
 	}
 
 	var originalShardCounts map[pb.ServerAddress]int
@@ -128,16 +134,160 @@ func DoEcDecode(env *Env, topoInfo *master_pb.TopologyInfo, collection string, v
 		return fmt.Errorf("verify decoded volume %d on %s before deleting shards: %w", vid, targetNodeLocation, err)
 	}
 
+	// A delete taken since the journals were collected is in a journal only,
+	// which goes with the shards.
+	if err := finishDeletesOfDecodedVolume(env.GrpcDialOption, targetNodeLocation, nodeToEcShardsInfo, collection, vid); err != nil {
+		return fmt.Errorf("volume %d: the decoded volume may lack deletes, its ec shards are kept: %w", vid, err)
+	}
+
 	// delete the previous ec shards
-	err = unmountAndDeleteEcShardsWithPrefix("deleteDecodedEcShards", env.GrpcDialOption, collection, nodeToEcShardsInfo, vid)
+	err = deleteDecodedEcShards(env.GrpcDialOption, collection, nodeToEcShardsInfo, vid, targetNodeLocation)
 	if err != nil {
-		return fmt.Errorf("delete ec shards for volume %d: %v", vid, err)
+		return fmt.Errorf("delete ec shards for volume %d: %w", vid, err)
 	}
 	if diskUsageState != nil {
 		diskUsageState.applyDecode(targetNodeLocation, originalShardCounts, true)
 	}
 
 	return nil
+}
+
+// deleteDecodedEcShards deletes the shards and lets the decoded volume take
+// writes. Not before: the mark rewrites the .vif that shards on its server share.
+func deleteDecodedEcShards(grpcDialOption grpc.DialOption, collection string, nodeToShardsInfo map[pb.ServerAddress]*erasure_coding.ShardsInfo, vid needle.VolumeId, decoded pb.ServerAddress) error {
+	err := unmountAndDeleteEcShardsWithPrefix("deleteDecodedEcShards", grpcDialOption, collection, nodeToShardsInfo, vid)
+	if markErr := volume_move.NewMover(grpcDialOption).MarkVolumeWritable(context.Background(), vid, decoded, true, false); markErr != nil {
+		err = errors.Join(err, fmt.Errorf("mark the decoded volume on %s writable: %w", decoded, markErr))
+	}
+	return err
+}
+
+// finishDeletesOfDecodedVolume unmounts the shards, so that no delete can be
+// added to their journals, and repeats all journaled deletes in the decoded
+// volume; most are done there already. If that fails, it mounts the shards again
+// and deletes the decoded volume, so that the decode can be repeated. The
+// decoded volume takes no writes from here on, as they would go with it.
+func finishDeletesOfDecodedVolume(grpcDialOption grpc.DialOption, target pb.ServerAddress, nodeToShardsInfo map[pb.ServerAddress]*erasure_coding.ShardsInfo, collection string, vid needle.VolumeId) (err error) {
+	var unmounted []pb.ServerAddress
+	defer func() {
+		if err == nil {
+			return
+		}
+		var notMounted []error
+		for location, si := range nodeToShardsInfo {
+			// A server whose unmount failed may have unmounted some. Without an
+			// answer it still has them, or loads them when it starts.
+			if mountErr := MountEcShards(grpcDialOption, collection, vid, location, si.Ids()); mountErr != nil && slices.Contains(unmounted, location) {
+				notMounted = append(notMounted, fmt.Errorf("ec shards %v on %s: %w", si.Ids(), location, mountErr))
+			}
+		}
+		if len(notMounted) > 0 {
+			err = fmt.Errorf("%w; the decoded volume on %s is kept, as these were not mounted again: %w", err, target, errors.Join(notMounted...))
+			return
+		}
+		if deleteErr := volume_move.NewMover(grpcDialOption).DeleteVolume(context.Background(), vid, target, false, false, true); deleteErr != nil {
+			err = fmt.Errorf("%w; delete the decoded volume on %s before the next ec.decode: %v", err, target, deleteErr)
+			return
+		}
+		err = fmt.Errorf("%w; the ec shards are mounted again, repeat ec.decode", err)
+	}()
+
+	if err := operation.WithVolumeServerClient(false, target, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+		_, err := client.VolumeMarkReadonly(context.Background(), &volume_server_pb.VolumeMarkReadonlyRequest{
+			VolumeId:  uint32(vid),
+			CanDelete: true,
+		})
+		return err
+	}); err != nil {
+		return fmt.Errorf("stop writes to the decoded volume on %s: %w", target, err)
+	}
+	for location, si := range nodeToShardsInfo {
+		if err := UnmountEcShards(grpcDialOption, vid, location, si.Ids()); err != nil {
+			return fmt.Errorf("unmount ec shards %v on %s: %w", si.Ids(), location, err)
+		}
+		unmounted = append(unmounted, location)
+	}
+	deleted := make(map[types.NeedleId]struct{})
+	for _, location := range unmounted {
+		ids, err := readEcDeletionJournal(grpcDialOption, location, collection, vid)
+		if err != nil {
+			return fmt.Errorf("read the deletes journaled on %s: %w", location, err)
+		}
+		maps.Copy(deleted, ids)
+	}
+	return deleteJournaledNeedles(grpcDialOption, target, vid, deleted)
+}
+
+// readEcDeletionJournal returns the needles in the .ecj of an ec shard holder.
+func readEcDeletionJournal(grpcDialOption grpc.DialOption, holder pb.ServerAddress, collection string, vid needle.VolumeId) (map[types.NeedleId]struct{}, error) {
+	decoder := erasure_coding.NewEcjIdDecoder()
+	err := operation.WithVolumeServerClient(true, holder, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+		stream, err := client.CopyFile(context.Background(), &volume_server_pb.CopyFileRequest{
+			VolumeId:                 uint32(vid),
+			Ext:                      ".ecj",
+			CompactionRevision:       math.MaxUint32,
+			StopOffset:               math.MaxInt64,
+			Collection:               collection,
+			IsEcVolume:               true,
+			IgnoreSourceFileNotFound: true, // nothing was deleted there
+		})
+		if err != nil {
+			return err
+		}
+		for {
+			resp, err := stream.Recv()
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			decoder.Write(resp.FileContent)
+		}
+	})
+	return decoder.Ids(), err
+}
+
+// deleteJournaledNeedles deletes needles in a normal volume. Those it does not
+// have, or has deleted, are no error.
+func deleteJournaledNeedles(grpcDialOption grpc.DialOption, server pb.ServerAddress, vid needle.VolumeId, deleted map[types.NeedleId]struct{}) error {
+	fileIds := make([]string, 0, len(deleted))
+	for id := range deleted {
+		fileIds = append(fileIds, needle.NewFileId(vid, uint64(id), 0).String())
+	}
+	deleteBatch := func(batch []string, fsync bool) error {
+		if err := operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+			resp, err := client.BatchDelete(context.Background(), &volume_server_pb.BatchDeleteRequest{
+				FileIds:          batch,
+				SkipCookieCheck:  true, // a journal has no cookies
+				SkipReplicaCheck: true, // the caller sees to every copy
+				Fsync:            fsync,
+			})
+			if err != nil {
+				return err
+			}
+			for _, result := range resp.Results {
+				if result.Error != "" {
+					return fmt.Errorf("%s: %s", result.FileId, result.Error)
+				}
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("repeat %d journaled deletes on %s: %w", len(fileIds), server, err)
+		}
+		return nil
+	}
+	for batch := range slices.Chunk(fileIds, 1000) {
+		if err := deleteBatch(batch, false); err != nil {
+			return err
+		}
+	}
+	if len(fileIds) == 0 {
+		return nil
+	}
+	// The journals are deleted next. A synced delete syncs the whole volume, also
+	// for a needle that is deleted already; syncing each would take far longer.
+	return deleteBatch(fileIds[:1], true)
 }
 
 func isEcDecodeEmptyVolumeErr(err error) bool {

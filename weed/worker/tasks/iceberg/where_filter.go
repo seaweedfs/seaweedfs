@@ -277,13 +277,9 @@ func manifestSchema(meta table.Metadata) *iceberg.Schema {
 	return iceberg.NewSchemaWithIdentifiers(current.ID, current.IdentifierFieldIDs, fields...)
 }
 
-// checkSpecSources refuses a spec whose manifests cannot be written again:
-//   - a source column is in no schema of the table any more, so its partition
-//     values cannot be typed;
-//   - two partition fields are Avro fixed types of one name. iceberg-go names
-//     every decimal "fixed", and a uuid or a fixed(n) by its type alone. The
-//     second field is written as a reference to the first one's name, which
-//     PyIceberg 0.12 cannot read, or is refused when the sizes differ.
+// checkSpecSources refuses a spec with a source column that no schema of the
+// table has any more: its partition values cannot be typed, so its manifests
+// cannot be written again.
 func checkSpecSources(spec iceberg.PartitionSpec, schema *iceberg.Schema) error {
 	fields := spec.PartitionType(schema).FieldList
 	for i := 0; i < spec.NumFields(); i++ {
@@ -295,24 +291,6 @@ func checkSpecSources(spec iceberg.PartitionSpec, schema *iceberg.Schema) error 
 		if _, unknown := fields[i].Type.(iceberg.UnknownType); unknown {
 			return fmt.Errorf("partition field %q of spec %d: its source column %v is in no schema of the table", field.Name, spec.ID(), field.SourceIDs)
 		}
-	}
-	named := make(map[string]string)
-	for _, field := range fields { // a void field is written with its type too
-		var name string
-		switch t := field.Type.(type) {
-		case iceberg.DecimalType:
-			name = "decimal"
-		case iceberg.FixedType:
-			name = t.String()
-		case iceberg.UUIDType:
-			name = "uuid"
-		default:
-			continue
-		}
-		if other, ok := named[name]; ok {
-			return fmt.Errorf("partition fields %q and %q of spec %d are both %s: their manifest could not be read by every engine", other, field.Name, spec.ID(), name)
-		}
-		named[name] = field.Name
 	}
 	return nil
 }

@@ -750,6 +750,8 @@ filer:
   metricsIp: ""  # Metrics listen IP. If empty, defaults to ipBind
   ipBind: "0.0.0.0"  # IP address to bind to. Set to 0.0.0.0 to allow external traffic
   loggingOverrideLevel: null
+  # Filers share metadata within one group; each release runs the filers of one.
+  # The admin server serves every group of the cluster, see the README.
   filerGroup: ""
   # prefer to read and write to volumes in this data center (not set by default)
   dataCenter: null

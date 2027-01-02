@@ -57,6 +57,9 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	defer unlock()
 	oldEntryPath, newParentPath := paths[0], paths[1]
 	oldParentPath, _ := oldEntryPath.DirAndName()
+	if wfs.parents.Load().refusesChange(newParentPath.Child(name)) {
+		return fuse.EACCES
+	}
 	// Taken before the entry is read: a link of the file made meanwhile adds
 	// its name after the entry got its link id.
 	severalNames := len(wfs.inodeToPath.GetAllPaths(in.Oldnodeid)) > 1

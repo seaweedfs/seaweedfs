@@ -135,7 +135,7 @@ func TestWriteFromEntryKeepsAWriteThroughAnotherName(t *testing.T) {
 							if !bytes.Equal(key, r.linkId) {
 								return
 							}
-							h.fsA.linkLockOnce.Do(func() { h.fsA.linkLockTable = util.NewLockTable[string]() })
+							h.fsA.linkLockOnce.Do(h.fsA.makeLinkLocks)
 							if lock, acquired := h.fsA.linkLockTable.TryAcquireLock("test", string(key), util.ExclusiveLock); acquired {
 								h.fsA.linkLockTable.ReleaseLock(string(key), lock)
 								unlocked.Store(true)

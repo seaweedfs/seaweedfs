@@ -5,6 +5,7 @@ shell, admit rows, run the row-ingest job on the worker and read the committed t
 DuckDB."""
 
 import base64
+from decimal import Decimal
 import gzip
 import hashlib
 import io
@@ -13,6 +14,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 import zlib
 
 from awscrt import checksums
@@ -22,6 +24,11 @@ from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
 import fastavro
 import pyarrow as pa
+from pyiceberg.expressions import EqualTo
+from pyiceberg.partitioning import PartitionField, PartitionSpec
+from pyiceberg.schema import Schema
+from pyiceberg.transforms import IdentityTransform
+from pyiceberg.types import DecimalType, LongType, NestedField, UUIDType
 import pytest
 
 from conftest import CREDENTIALS, REGION, create_events_table, drop_bucket, unique
@@ -482,6 +489,32 @@ def test_worker_commits_every_row_once(cluster, tables, ingesting, read_table):
     assert_exactly_once(read_table, ingesting, acked)
     status = cluster.shell(f"s3tables.ingest.status -table {ingesting['arn']}")
     assert f"committed: sequence 8, {len(acked)} rows" in status, status
+
+
+def test_partitioned_by_two_uuids_and_two_decimals(cluster, tables, table, catalog, read_table):
+    """PyIceberg does not read a manifest in which a partition field refers to the type of another."""
+    ids = range(4)
+    columns = {"u1": UUIDType(), "u2": UUIDType(), "d1": DecimalType(9, 2), "d2": DecimalType(30, 4)}
+    schema = Schema(NestedField(1, "id", LongType(), required=True),
+                    *(NestedField(i, name, typ, required=False) for i, (name, typ) in enumerate(columns.items(), 2)))
+    spec = PartitionSpec(*(PartitionField(i, 998 + i, IdentityTransform(), name) for i, name in enumerate(columns, 2)))
+    catalog(table["bucket"]).create_table(("ns", "parts"), schema, partition_spec=spec, properties={"format-version": "2"})
+    arn = tables.get_table(tableBucketARN=table["bucket_arn"], namespace="ns", name="parts")["tableARN"]
+    parts = {**table, "name": "parts", "arn": arn}
+    cluster.enable(parts)
+
+    want = [(i, uuid.UUID(int=i), uuid.UUID(int=2**127 + i), Decimal(i - 2).scaleb(-2), Decimal(10**20 * (i - 1)).scaleb(-4))
+            for i in ids]
+    put(tables, parts, ids, payload="".join(
+        f'{{"id":{i},"u1":"{u1}","u2":"{u2}","d1":"{d1}","d2":"{d2}"}}\n' for i, u1, u2, d1, d2 in want).encode())
+    assert commit(cluster, parts) == len(ids)
+
+    loaded = catalog(table["bucket"]).load_table(("ns", "parts"))
+    partitions = sorted((task.file.partition for task in loaded.scan().plan_files()), key=lambda p: p[3])
+    assert [tuple(p[i] for i in range(4)) for p in partitions] == [row[1:] for row in want]
+    found = loaded.scan(row_filter=EqualTo("d1", want[3][3])).to_arrow()
+    assert found.column("id").to_pylist() == [3]
+    assert read_table(parts) == want
 
 
 def test_client_resubmission_appends_twice(cluster, tables, ingesting, read_table):

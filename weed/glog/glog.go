@@ -1048,8 +1048,9 @@ func (sb *syncBuffer) Write(p []byte) (n int, err error) {
 	if sb.Writer == nil {
 		return 0, errors.New("log writer is nil")
 	}
-	// Size-based rotation: rotate when the file would exceed MaxSize.
-	sizeRotation := sb.nbytes+uint64(len(p)) >= MaxSize
+	// Size-based rotation: rotate when the file would exceed MaxSize. The name of a file
+	// has the second it was created in: one created in the same second would replace it.
+	sizeRotation := sb.nbytes+uint64(len(p)) >= MaxSize && now.Unix() != sb.createdAt.Unix()
 	// Time-based rotation: rotate when the file is older than --log_rotate_hours.
 	h := LogRotateHours()
 	timeRotation := h > 0 && !sb.createdAt.IsZero() && now.Sub(sb.createdAt) >= time.Duration(h)*time.Hour
@@ -1128,7 +1129,7 @@ func (l *loggingT) createFiles(sev severity) error {
 			logger: l,
 			sev:    s,
 		}
-		if err := sb.rotateFile(time.Now()); err != nil {
+		if err := sb.rotateFile(timeNow()); err != nil {
 			if sb.file != nil { // A full disk took the file and not the header.
 				sb.file.Close()
 				os.Remove(sb.file.Name())

@@ -3,7 +3,9 @@ package iceberg
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -11,6 +13,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/google/uuid"
@@ -23,6 +26,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/twmb/avro"
 	"github.com/twmb/avro/ocf"
+	"golang.org/x/sync/semaphore"
 )
 
 // Some engines (ClickHouse's experimental Iceberg writes among them) commit
@@ -319,6 +323,7 @@ type manifestRepair struct {
 	lists         map[string]string // the list to use in place of each, or the same one
 	saved         map[string]bool   // the files written, and whether a repaired list needs them
 	written       int
+	listed        int // what the names of the manifests take in memory
 	kept          bool
 }
 
@@ -352,6 +357,37 @@ func (m *manifestRepair) saveFile(ctx context.Context, location string, data []b
 	// Also when the save fails, as it may have taken effect.
 	m.saved[location] = false
 	return m.store.saveFile(ctx, location, data, access)
+}
+
+const (
+	maxConcurrentRepairs = 4
+	// maxFileRepairTime is for a server that hangs, which would otherwise keep
+	// the slots from all commits.
+	maxFileRepairTime = time.Minute
+)
+
+// manifestRepairSlots bounds the memory of the repairs of all commits together.
+// A slot is held for one file and not for a whole commit, so a commit that
+// names many manifests does not keep the others waiting.
+var manifestRepairSlots = semaphore.NewWeighted(maxConcurrentRepairs)
+
+// withFile calls fn with the content of a file while holding a repair slot, so
+// fn must not call it again.
+func (m *manifestRepair) withFile(ctx context.Context, location string, fn func(ctx context.Context, raw []byte, access map[string][]byte) error) error {
+	if err := manifestRepairSlots.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer manifestRepairSlots.Release(1)
+	ctx, cancel := context.WithTimeout(ctx, maxFileRepairTime)
+	defer cancel()
+	raw, access, err := m.store.loadFile(ctx, location)
+	if err != nil {
+		return fmt.Errorf("load: %w", err)
+	}
+	if err := s3tables.CheckManifestDecodedSize(raw, maxRepairableDecodedSize); err != nil {
+		return err
+	}
+	return fn(ctx, raw, access)
 }
 
 // keep is for a commit that the catalog has, or may have, recorded.
@@ -423,6 +459,13 @@ const maxRepairedSize = 4 * maxRepairableManifestSize
 // map, which takes several times what CheckManifestDecodedSize counts.
 const maxRepairableDecodedSize = 32 << 20
 
+// maxListedManifestBytes bounds what a commit keeps while it waits for a slot:
+// the names of about 20000 manifests, each with its place in a map.
+const (
+	maxListedManifestBytes = 8 << 20
+	listedManifestCost     = 256
+)
+
 // hasFieldIDAnnotations is the cheap compliance probe: spec-compliant writers
 // annotate every manifest avro schema with field-id, and a writer that
 // annotates the manifest list annotates its manifests too.
@@ -447,94 +490,135 @@ func (m *manifestRepair) repairManifestList(ctx context.Context, listLocation st
 		return listLocation, false, nil
 	}
 
-	listBytes, listAccess, err := m.store.loadFile(ctx, absListLocation)
+	compliant := false
+	var unrepaired []manifestUse
+	var digest [sha256.Size]byte
+	err := m.withFile(ctx, absListLocation, func(_ context.Context, raw []byte, _ map[string][]byte) (err error) {
+		digest = sha256.Sum256(raw)
+		if compliant = absListLocation == listLocation && hasFieldIDAnnotations(raw); !compliant {
+			unrepaired, err = m.unrepairedManifests(raw)
+		}
+		return err
+	})
 	if err != nil {
-		return listLocation, false, fmt.Errorf("load manifest list: %w", err)
+		return listLocation, false, fmt.Errorf("manifest list: %w", err)
 	}
-	if err := s3tables.CheckManifestDecodedSize(listBytes, maxRepairableDecodedSize); err != nil {
-		return listLocation, false, fmt.Errorf("check manifest list: %w", err)
-	}
-	if absListLocation == listLocation && hasFieldIDAnnotations(listBytes) {
+	if compliant {
 		return listLocation, false, nil
 	}
 
 	metadataDir := strings.TrimSuffix(tableLocation, "/") + "/metadata/"
-	var manifestErr error
-	needed := map[string]bool{}
-	repairedList, listChanged, err := transcodeManifestAvro(listBytes, manifestListFieldIDs(), func(record map[string]any) bool {
-		manifestPath, _ := record["manifest_path"].(string)
-		if manifestPath == "" || manifestErr != nil {
-			return false
+	for _, use := range unrepaired {
+		repaired := m.repairManifestFile(ctx, metadataDir, use)
+		m.manifests[use] = repaired
+		if repaired.err != nil {
+			return listLocation, false, repaired.err
 		}
-		absManifest := absolutizeLocation(manifestPath, tableLocation)
-		recordChanged := absManifest != manifestPath
-		if recordChanged {
-			record["manifest_path"] = absManifest
-		}
-
-		manifestName, ok := metadataFileName(tableLocation, absManifest)
-		if !ok {
-			return recordChanged
-		}
-		use := manifestUse{name: manifestName}
-		if manifestContentValue(record) == 1 {
-			use.content = 1
-		}
-		repaired, done := m.manifests[use]
-		if !done {
-			repaired = m.repairManifestFile(ctx, absManifest, metadataDir, use)
-			m.manifests[use] = repaired
-		}
-		if manifestErr = repaired.err; manifestErr != nil || repaired.location == "" {
-			return recordChanged
-		}
-		needed[repaired.location] = true
-		record["manifest_path"] = repaired.location
-		record["manifest_length"] = repaired.length
-		return true
-	}, nil)
-	if err != nil {
-		return listLocation, false, err
-	}
-	if manifestErr != nil {
-		return listLocation, false, manifestErr
-	}
-	if !listChanged && absListLocation == listLocation {
-		return listLocation, false, nil
 	}
 
-	if listChanged {
+	// Only the pointer may be relative; the file itself is fine then.
+	newLocation := absListLocation
+	err = m.withFile(ctx, absListLocation, func(ctx context.Context, raw []byte, access map[string][]byte) error {
+		if sha256.Sum256(raw) != digest {
+			return errors.New("replaced during its repair")
+		}
+		needed := map[string]bool{}
+		repairedList, changed, err := transcodeManifestAvro(raw, manifestListFieldIDs(), func(record map[string]any) bool {
+			manifestPath, _ := record["manifest_path"].(string)
+			absManifest := absolutizeLocation(manifestPath, tableLocation)
+			recordChanged := absManifest != manifestPath
+			if recordChanged {
+				record["manifest_path"] = absManifest
+			}
+			use, ok := manifestUseOfRecord(record, tableLocation)
+			repaired := m.manifests[use]
+			if !ok || repaired.location == "" {
+				return recordChanged
+			}
+			needed[repaired.location] = true
+			record["manifest_path"] = repaired.location
+			record["manifest_length"] = repaired.length
+			return true
+		}, nil)
+		if err != nil || !changed {
+			return err
+		}
 		repairedListLocation := repairedLocation(metadataDir, listName)
-		if err := m.saveFile(ctx, repairedListLocation, repairedList, listAccess); err != nil {
-			return listLocation, false, fmt.Errorf("save repaired manifest list: %w", err)
+		if err := m.saveFile(ctx, repairedListLocation, repairedList, access); err != nil {
+			return fmt.Errorf("save the repaired copy: %w", err)
 		}
 		needed[repairedListLocation] = true
 		maps.Copy(m.saved, needed)
-		return repairedListLocation, true, nil
+		newLocation = repairedListLocation
+		return nil
+	})
+	if err != nil {
+		return listLocation, false, fmt.Errorf("manifest list: %w", err)
 	}
-	// Only the pointer was relative; the file itself is fine.
-	return absListLocation, true, nil
+	return newLocation, newLocation != listLocation, nil
 }
 
-// repairManifestFile writes a repaired copy of the manifest at location if it
-// needs one.
-func (m *manifestRepair) repairManifestFile(ctx context.Context, location, metadataDir string, use manifestUse) manifestCopy {
-	raw, access, err := m.store.loadFile(ctx, location)
+// unrepairedManifests returns the manifests that a manifest list names and that
+// this commit has not repaired yet.
+func (m *manifestRepair) unrepairedManifests(list []byte) ([]manifestUse, error) {
+	var unrepaired []manifestUse
+	var manifestErr error
+	seen := map[manifestUse]bool{}
+	_, _, err := transcodeManifestAvro(list, manifestListFieldIDs(), func(record map[string]any) bool {
+		use, ok := manifestUseOfRecord(record, m.tableLocation)
+		if !ok || manifestErr != nil || seen[use] {
+			return false
+		}
+		if repaired, done := m.manifests[use]; done {
+			manifestErr = repaired.err
+			return false
+		}
+		if m.listed += listedManifestCost + len(use.name); m.listed > maxListedManifestBytes {
+			manifestErr = errors.New("the commit names too many manifests")
+			return false
+		}
+		// The decoder's strings share the decoded block.
+		use.name = strings.Clone(use.name)
+		seen[use] = true
+		unrepaired = append(unrepaired, use)
+		return false
+	}, nil)
+	if err == nil {
+		err = manifestErr
+	}
+	return unrepaired, err
+}
+
+// manifestUseOfRecord returns the manifest that a manifest-list record names,
+// if it is one that repair may read.
+func manifestUseOfRecord(record map[string]any, tableLocation string) (manifestUse, bool) {
+	manifestPath, _ := record["manifest_path"].(string)
+	name, ok := metadataFileName(tableLocation, absolutizeLocation(manifestPath, tableLocation))
+	use := manifestUse{name: name}
+	if manifestContentValue(record) == 1 {
+		use.content = 1
+	}
+	return use, ok
+}
+
+// repairManifestFile writes a repaired copy of a manifest if it needs one.
+func (m *manifestRepair) repairManifestFile(ctx context.Context, metadataDir string, use manifestUse) (copied manifestCopy) {
+	err := m.withFile(ctx, metadataDir+use.name, func(ctx context.Context, raw []byte, access map[string][]byte) error {
+		repaired, changed, err := repairManifest(raw, m.tableLocation, use.content)
+		if err != nil || !changed {
+			return err
+		}
+		location := repairedLocation(metadataDir, use.name)
+		if err := m.saveFile(ctx, location, repaired, access); err != nil {
+			return fmt.Errorf("save the repaired copy: %w", err)
+		}
+		copied = manifestCopy{location: location, length: int64(len(repaired))}
+		return nil
+	})
 	if err != nil {
-		return manifestCopy{err: fmt.Errorf("load manifest %s: %w", location, err)}
+		return manifestCopy{err: fmt.Errorf("repair manifest %s: %w", use.name, err)}
 	}
-	repaired, changed, err := repairManifest(raw, m.tableLocation, use.content)
-	if err != nil {
-		return manifestCopy{err: fmt.Errorf("repair manifest %s: %w", location, err)}
-	}
-	if !changed {
-		return manifestCopy{}
-	}
-	copied := repairedLocation(metadataDir, use.name)
-	if err := m.saveFile(ctx, copied, repaired, access); err != nil {
-		return manifestCopy{err: fmt.Errorf("save repaired manifest %s: %w", copied, err)}
-	}
-	return manifestCopy{location: copied, length: int64(len(repaired))}
+	return copied
 }
 
 // manifestContentValue reads the manifest-list entry's content field
@@ -586,11 +670,9 @@ func fixManifestOCFMetadata(listContent int) func(map[string][]byte) bool {
 
 // repairManifest annotates a single manifest's schema and absolutizes the
 // data file paths inside it. listContent is the content declared by the
-// manifest-list entry referencing this manifest.
+// manifest-list entry referencing this manifest. The caller has checked the
+// decoded size.
 func repairManifest(raw []byte, tableLocation string, listContent int) ([]byte, bool, error) {
-	if err := s3tables.CheckManifestDecodedSize(raw, maxRepairableDecodedSize); err != nil {
-		return nil, false, err
-	}
 	reader, err := openManifestAvro(raw)
 	if err != nil {
 		return nil, false, fmt.Errorf("open manifest avro: %w", err)
@@ -811,7 +893,7 @@ func (s *Server) lookupMetadataEntry(ctx context.Context, bucketName, tablePath,
 // itself.
 func (s *Server) readMetadataEntry(ctx context.Context, entry *filer_pb.Entry) ([]byte, error) {
 	if len(entry.Content) > 0 || len(entry.GetChunks()) == 0 {
-		return repl_util.DecryptContent(s.filerClient, entry.Content, entry)
+		return repl_util.DecryptContent(ctx, s.filerClient, entry.Content, entry)
 	}
 	if size := filer.FileSize(entry); size > maxRepairableManifestSize {
 		return nil, fmt.Errorf("%s is %d bytes, larger than the %d byte repair limit", entry.Name, size, maxRepairableManifestSize)
@@ -823,8 +905,12 @@ func (s *Server) readMetadataEntry(ctx context.Context, entry *filer_pb.Entry) (
 	}
 	var buf bytes.Buffer
 	lookup := &lookupFileIDAdapter{fn: filer.LookupFn(fullClient)}
-	if err := filer.StreamContent(lookup, &buf, entry.GetChunks(), 0, int64(filer.FileSize(entry))); err != nil {
+	stream, err := filer.PrepareStreamContentWithThrottler(ctx, lookup, filer.JwtForVolumeServer, entry.GetChunks(), 0, int64(filer.FileSize(entry)), 0)
+	if err == nil {
+		err = stream(&buf)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", entry.Name, err)
 	}
-	return repl_util.DecryptContent(s.filerClient, buf.Bytes(), entry)
+	return repl_util.DecryptContent(ctx, s.filerClient, buf.Bytes(), entry)
 }

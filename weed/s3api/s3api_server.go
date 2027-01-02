@@ -298,8 +298,9 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		for i, addr := range option.Masters {
 			masterMap[fmt.Sprintf("master%d", i)] = addr
 		}
-		clientHost := option.AdvertisedHost()
-		masterClient = wdclient.NewMasterClient(option.GrpcDialOption, option.FilerGroup, cluster.S3Type, pb.ServerAddress(util.JoinHostPort(clientHost, option.GrpcPort)), option.DataCenter, "", *pb.NewServiceDiscoveryFromMap(masterMap))
+		registeredAddress := util.JoinHostPort(option.AdvertisedHost(), option.GrpcPort)
+		security.ServePeerAddress(registeredAddress)
+		masterClient = wdclient.NewMasterClient(option.GrpcDialOption, option.FilerGroup, cluster.S3Type, pb.ServerAddress(registeredAddress), option.DataCenter, "", *pb.NewServiceDiscoveryFromMap(masterMap))
 		// Build the object-write lock client and subscribe to the master's
 		// lock-ring updates BEFORE starting the master loop, so the initial
 		// LockRingUpdate sent on connect isn't dropped (the master only delivers
@@ -1016,7 +1017,13 @@ func recheckedErrorCode(errCode, recheck s3err.ErrorCode) s3err.ErrorCode {
 // For example, if domains are ["s3.example.com", "develop.s3.example.com"],
 // then "develop.s3.example.com" is path-style (parent "s3.example.com" is in the list),
 // while "s3.example.com" is virtual-host style.
-func classifyDomainNames(domainNames []string) (pathStyleDomains, virtualHostDomains []string) {
+func classifyDomainNames(configured []string) (pathStyleDomains, virtualHostDomains []string) {
+	var domainNames []string
+	for _, domainName := range configured {
+		if domainName = strings.TrimSpace(domainName); domainName != "" {
+			domainNames = append(domainNames, domainName)
+		}
+	}
 	for _, domainName := range domainNames {
 		parts := strings.SplitN(domainName, ".", 2)
 		if len(parts) == 2 && slices.Contains(domainNames, parts[1]) {
