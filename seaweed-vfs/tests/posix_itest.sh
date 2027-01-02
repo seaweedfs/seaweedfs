@@ -298,28 +298,39 @@ time.sleep(1.5)  # past the attribute caches
 for name in names:
     check(name)
 
-def program(name, groups):  # None if the mount is not for other users
+def program(name, groups):  # "denied" if the mount is not for other users
     pid = os.fork()
     if pid == 0:
         os.setgroups(groups)
         os.setgid(12345)
         os.setuid(12345)
         try:
-            create(name, 0o2755)
+            create(name + ".plain")
         except PermissionError:
-            os._exit(1)
+            os._exit(3)
+        try:
+            create(name, 0o2755)
+        except OSError as e:
+            print(name, e, flush=True)
         os._exit(0)
-    if os.waitpid(pid, 0)[1] == 0:
-        return bool(os.stat(name).st_mode & stat.S_ISGID)
+    if os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 3:
+        return "denied"
+    return os.path.exists(name) and bool(os.stat(name).st_mode & stat.S_ISGID)
 
 if root:
     got = program("outsider", []), program("member", others)
-    if got not in ((False, True), (None, None)):
+    if got == ("denied", "denied"):
+        print("denied")
+    elif got != (False, True):
         print("set-group-ID programs of an outsider and a member:", *got)
 PY
 )
 case "$got" in
     "") pass "a set-group-ID folder passes on its group" ;;
+    denied)
+        pass "a set-group-ID folder passes on its group"
+        skip "set-group-ID programs in it" "the mount is not for other users"
+        ;;
     skip*) skip "set-group-ID folder" "$got" ;;
     *) fail "a set-group-ID folder passes on its group: $got" ;;
 esac
