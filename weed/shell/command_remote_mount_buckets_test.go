@@ -6,9 +6,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 type bucketListRemote struct {
@@ -93,4 +96,28 @@ func TestRemoteMountBucketsKeepsExistingMounts(t *testing.T) {
 		require.Contains(t, out.String(), tc.want, tc.pattern)
 		require.NotContains(t, out.String(), "logs-2024 as", tc.pattern)
 	}
+}
+
+func TestRemoteMountBucketsKeepsTheSettingsOfAMount(t *testing.T) {
+	fake, conf, mounted := newMountFiler(t, nil, map[string]string{"/a": "v1"})
+	remote_storage.RemoteStorageClientMakers[conf.Type] = &bucketListRemote{RemoteStorageClient: fake.remote, names: []string{mounted.Bucket}}
+	mounted.CacheWaitMs, mounted.ListingCacheTtlSeconds, mounted.LazyMetadata, mounted.MountedAtNs = proto.Int32(0), 300, true, 1
+	for name, message := range map[string]proto.Message{
+		filer.REMOTE_STORAGE_MOUNT_FILE:              &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{"/buckets/archive": mounted}},
+		conf.Name + filer.REMOTE_STORAGE_CONF_SUFFIX: conf,
+	} {
+		content, err := proto.Marshal(message)
+		require.NoError(t, err)
+		fake.write(filer.DirectoryEtcRemote+"/"+name, &filer_pb.Entry{Content: content})
+	}
+	commandEnv := newFsDuTestCommandEnv(t, fake)
+
+	var out strings.Builder
+	require.NoError(t, (&commandRemoteMountBuckets{}).Do([]string{"-remote=" + conf.Name, "-apply"}, commandEnv, &out), out.String())
+
+	mounts, err := filer.ReadMountMappings(commandEnv.option.GrpcDialOption, commandEnv.FilerAddress())
+	require.NoError(t, err)
+	require.Len(t, mounts.Mappings, 1)
+	mounted.LazyMetadata = false // the metadata is pulled whole
+	require.True(t, proto.Equal(mounted, mounts.Mappings["/buckets/archive"]), "%v", mounts.Mappings)
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 // generatedBucketSuffix is what filer.remote.gateway appends to the name of a
@@ -151,6 +152,11 @@ func (c *commandRemoteMountBuckets) Do(args []string, commandEnv *CommandEnv, wr
 
 			dir := util.FullPath(fillerBucketsPath).Child(localBucketName)
 			remoteStorageLocation := wholeBucket(bucket.Name)
+			if mounted := mounts.GetMappings()[string(dir)]; mounted != nil {
+				// keeps its cache settings, and is pulled whole below
+				remoteStorageLocation = proto.Clone(mounted).(*remote_pb.RemoteStorageLocation)
+				remoteStorageLocation.LazyMetadata = false
+			}
 
 			if err = ensureMountDirectory(commandEnv, string(dir), true, remoteConf); err != nil {
 				return fmt.Errorf("mount setup on %+v: %v", remoteStorageLocation, err)
