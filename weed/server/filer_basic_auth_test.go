@@ -264,6 +264,16 @@ func TestFilerBasicAuthSandboxesStoredPages(t *testing.T) {
 				}
 				require.Equal(t, policy, w.Header().Get("Content-Security-Policy"), "%s %s %q", method, tt.name, password)
 				require.Equal(t, options, w.Header().Get("X-Content-Type-Options"), "%s %s %q", method, tt.name, password)
+
+				// A browser adds the headers of a 304 to the file it cached.
+				r := httptest.NewRequest(method, "/buckets/b/"+tt.name+tt.query, nil)
+				r.Header.Set("If-None-Match", w.Header().Get("Etag"))
+				w = httptest.NewRecorder()
+				fs.GetOrHeadHandler(w, r)
+				require.Equal(t, http.StatusNotModified, w.Code, "%s %s", method, tt.name)
+				if tt.policy == "" {
+					require.Empty(t, w.Header().Get("Content-Security-Policy"), "%s %s %q", method, tt.name, password)
+				}
 			}
 		}
 	}
@@ -271,6 +281,10 @@ func TestFilerBasicAuthSandboxesStoredPages(t *testing.T) {
 
 func TestFilerBasicAuthSandboxesProxiedChunks(t *testing.T) {
 	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") != "" {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 		w.Header().Set("Content-Type", r.URL.Query().Get("type"))
 	}))
 	defer volume.Close()
@@ -281,10 +295,17 @@ func TestFilerBasicAuthSandboxesProxiedChunks(t *testing.T) {
 	} {
 		fs := &FilerServer{volumeGuard: security.NewGuard(nil, "", 0, "", 0, "", "")}
 		fs.basicAuth.Store(security.NewBasicAuth("admin", tt.password))
+		r := httptest.NewRequest(http.MethodGet, "/?proxyChunkId="+proxyTestFileId+"&type="+tt.mime, nil)
 		w := httptest.NewRecorder()
-		fs.proxyToVolumeServerURL(w, httptest.NewRequest(http.MethodGet, "/?proxyChunkId="+proxyTestFileId+"&type="+tt.mime, nil), proxyTestFileId, volume.URL+"/"+proxyTestFileId)
+		fs.proxyToVolumeServerURL(w, r, proxyTestFileId, volume.URL+"/"+proxyTestFileId)
 		require.Equal(t, tt.mime, w.Header().Get("Content-Type"))
 		require.Equal(t, tt.policy, w.Header().Get("Content-Security-Policy"), "%+v", tt)
 		require.Equal(t, tt.options, w.Header().Get("X-Content-Type-Options"), "%+v", tt)
+
+		r.Header.Set("If-None-Match", `"etag"`)
+		w = httptest.NewRecorder()
+		fs.proxyToVolumeServerURL(w, r, proxyTestFileId, volume.URL+"/"+proxyTestFileId)
+		require.Equal(t, http.StatusNotModified, w.Code)
+		require.Empty(t, w.Header().Get("Content-Security-Policy"), "%+v", tt)
 	}
 }
