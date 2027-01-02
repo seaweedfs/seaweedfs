@@ -67,6 +67,33 @@ func replacedChunksKept(ctx context.Context) bool {
 	return kept
 }
 
+type takenAwayKey struct{}
+
+// WithTakenAwayNoted has CreateEntry add to takenAway each file that it was about to
+// replace and that another filer deletes or renames meanwhile. Their chunks are not the
+// caller's to delete then, and the directory can be gone as well.
+func WithTakenAwayNoted(ctx context.Context, takenAway *[]*Entry) context.Context {
+	return context.WithValue(ctx, takenAwayKey{}, takenAway)
+}
+
+func noteTakenAway(ctx context.Context, entry *Entry) {
+	if takenAway, _ := ctx.Value(takenAwayKey{}).(*[]*Entry); takenAway != nil {
+		*takenAway = append(*takenAway, entry)
+	}
+}
+
+type replacedRequiredKey struct{}
+
+// WithReplacedRequired has CreateEntry fail with ErrPreconditionFailed if another filer
+// deletes or renames the file that it was about to replace: the caller's check was on it.
+func WithReplacedRequired(ctx context.Context) context.Context {
+	return context.WithValue(ctx, replacedRequiredKey{}, true)
+}
+
+func replacedRequired(ctx context.Context) bool {
+	return ctx.Value(replacedRequiredKey{}) == true
+}
+
 type linkableRefusedKey struct{}
 
 // ErrReplacesLinkable is of a write that WithLinkableRefused has refused.

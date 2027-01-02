@@ -932,6 +932,10 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 			glog.V(3).InfofCtx(ctx, "EEXIST: entry %s already exists", entry.FullPath)
 			return fmt.Errorf("%s: %w", entry.FullPath, filer_pb.ErrEntryAlreadyExists)
 		}
+		updateCtx, sent := ctx, *entry
+		if isPlainFile(oldEntry) && isPlainFile(entry) {
+			updateCtx = WithUpdateOnly(ctx)
+		}
 		// An object landing on a directory (prefix object) replaces the object
 		// data only: the directory keeps its own mode, owner and xattrs. Only
 		// xattr- keys merge — FUSE stores them on the directory itself — while a
@@ -962,13 +966,24 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s: old entry: %v", entry.FullPath, oldEntry.Name())
 		f.stampEntryCommitTsNs(entry)
 		stamped = true
-		if err := f.updateEntry(ctx, oldEntry, entry, isFromOtherCluster, oldFromStore); err != nil {
+		err := f.updateEntry(updateCtx, oldEntry, entry, isFromOtherCluster, oldFromStore)
+		gone := IsUpdateOnly(updateCtx) && errors.Is(err, filer_pb.ErrNotFound)
+		if err != nil && !gone {
 			if errors.Is(err, filer_pb.ErrExistingIsDirectory) || errors.Is(err, filer_pb.ErrExistingIsFile) {
 				glog.V(2).InfofCtx(ctx, "update entry %s: %v", entry.FullPath, err)
 			} else {
 				glog.ErrorfCtx(ctx, "update entry %s: %v", entry.FullPath, err)
 			}
 			return fmt.Errorf("update entry %s: %w", entry.FullPath, err)
+		}
+		if gone {
+			f.releaseEntryCommitTsNs(entry.CommitTsNs)
+			stamped = false
+			*entry = sent
+			if again, err := f.CreatesAgain(ctx, oldEntry, entry, o_excl); err != nil || !again {
+				return err
+			}
+			return f.CreateEntry(ctx, entry, nil, o_excl, isFromOtherCluster, signatures, skipCreateParentDir, maxFilenameLength)
 		}
 	}
 
@@ -982,6 +997,33 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	glog.V(4).InfofCtx(ctx, "CreateEntry %s: created", entry.FullPath)
 
 	return nil
+}
+
+func isPlainFile(entry *Entry) bool {
+	return !entry.IsDirectory() && len(entry.HardLinkId) == 0 && entry.Remote == nil
+}
+
+// CreatesAgain decides about entry, a write over old, if another filer has deleted or
+// renamed that since it was looked up. The chunks of old belong to its new name then, or
+// whoever deleted it sees to them. What has none of them is created, as if it came
+// later. What goes on with some, like an append, is refused. A change of attributes is
+// gone with the file: false, nil.
+func (f *Filer) CreatesAgain(ctx context.Context, old, entry *Entry, exclusive bool) (bool, error) {
+	noteTakenAway(ctx, old)
+	if replacedRequired(ctx) {
+		return false, fmt.Errorf("%s was deleted or renamed after it was checked: %w", entry.FullPath, filer_pb.ErrPreconditionFailed)
+	}
+	if exclusive || !isPlainFile(old) || !isPlainFile(entry) {
+		return true, nil
+	}
+	if chunksEqual(old.GetChunks(), entry.GetChunks()) && bytes.Equal(old.Content, entry.Content) && old.Size() == entry.Size() {
+		return false, nil
+	}
+	goesOn, err := sharesChunks(ctx, f.MasterClient.GetLookupFileIdFunction(), old.GetChunks(), entry.GetChunks(), f.MasterClient)
+	if goesOn || err != nil {
+		return false, fmt.Errorf("%s was deleted or renamed while it was written: %w", entry.FullPath, errors.Join(filer_pb.ErrPreconditionFailed, err))
+	}
+	return true, nil
 }
 
 // ReplaceFileForRename stores a file renamed over an existing file at the

@@ -552,6 +552,8 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
 	}
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
+	var takenAway []*filer.Entry
+	ctx = withConditionKept(filer.WithTakenAwayNoted(ctx, &takenAway), req.Condition)
 	var createErr error
 	if transactional {
 		_, createErr = fs.createEntryInTransaction(ctx, req, newEntry, existing, so.MaxFileNameLength)
@@ -561,6 +563,20 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 
 	if createErr == nil {
 		resp.MetadataEvent = eventSink.Last()
+		for _, entry := range takenAway {
+			if len(garbage) == 0 {
+				break
+			}
+			// it can have those under its new name
+			var err error
+			if garbage, err = filer.MinusChunks(ctx, fs.lookupFileId, garbage, entry.GetChunks(), fs.filer.MasterClient); err != nil {
+				glog.WarningfCtx(ctx, "%s: keep the chunks that the write covers: %v", fullpath, err)
+				garbage = nil
+			}
+		}
+		if len(takenAway) > 0 && req.SkipCheckParentDirectory && resp.MetadataEvent != nil {
+			directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
+		}
 		// The scope is checked on what the store has: a lookup on a remote mount
 		// would make the directories before the grant is known to cover them.
 		if directoryMissing != nil && directoryMissing() && checkScopeAncestors(filer.WithoutRemoteFetch(ctx), "CreateEntry", string(fullpath)) == nil {
@@ -680,6 +696,11 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 		}
 		if err := fs.checkStoreWriteOnce(ctx, newEntry, req.IsFromOtherCluster); err != nil {
 			return err
+		}
+		if current == nil && existing != nil {
+			if again, err := fs.filer.CreatesAgain(ctx, existing, newEntry, req.OExcl); err != nil || !again {
+				return err
+			}
 		}
 		replaced = current
 		writeCtx := filer.WithCreatedParents(filer.WithReplacedChunksKept(filer.WithExpiredParentsRefused(ctx)), &parents)
@@ -942,11 +963,12 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	ctx = fs.withCallersBucket(ctx)
 
 	var checked *filer.Entry
+	var conditionPath util.FullPath
 	if conditionIsSet(req.Condition) {
 		// The condition is evaluated against condition_key when set (e.g. a
 		// version entry whose WORM guards gate the delete), while the lock stays
 		// on lock_key (the object, serializing the pointer recompute).
-		conditionPath := lockPath
+		conditionPath = lockPath
 		if req.ConditionKey != "" {
 			conditionPath = util.FullPath(req.ConditionKey)
 		}
@@ -1064,6 +1086,17 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			resp.FailedMutation = &failed
 			return resp, nil
 		}
+		conditionLost := false // if the put is refused
+		if m.Type == filer_pb.ObjectMutation_PUT {
+			written := mutationPath(m)
+			if conditionPath == written {
+				held = withConditionKept(held, req.Condition)
+				conditionLost = conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, nil)
+			}
+			if m.ConditionKey == "" || util.FullPath(m.ConditionKey) == written {
+				held = withConditionKept(held, m.Condition)
+			}
+		}
 		cleanup, err := fs.applyObjectMutation(held, m, req.IsFromOtherCluster, req.Signatures)
 		release()
 		if cleanup != nil {
@@ -1080,6 +1113,9 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		if err != nil {
 			glog.V(2).InfofCtx(ctx, "ObjectTransaction %s mutation %d (%v): %v", lockPath, i, m.Type, err)
 			resp = failedMutation(i, err)
+			if i == 0 && conditionLost && errors.Is(err, filer_pb.ErrPreconditionFailed) {
+				resp.FailedMutation = nil // as when the condition is checked
+			}
 			return resp, nil
 		}
 	}

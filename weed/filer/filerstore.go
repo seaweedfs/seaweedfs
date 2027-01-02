@@ -265,6 +265,20 @@ type ExpiredLeftoverStore interface {
 	RemoveExpiredLeftover(ctx context.Context, fullpath util.FullPath) (removed bool, err error)
 }
 
+type updateOnlyKey struct{}
+
+// WithUpdateOnly has the update of an entry that another filer on the store has
+// renamed or deleted since it was read fail with ErrNotFound, if the store can
+// tell, and not store the entry again.
+func WithUpdateOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, updateOnlyKey{}, true)
+}
+
+// IsUpdateOnly reports whether ctx is from WithUpdateOnly.
+func IsUpdateOnly(ctx context.Context) bool {
+	return ctx.Value(updateOnlyKey{}) == true
+}
+
 // OverwritingStore is implemented by a store without transactions whose
 // InsertEntry over an existing entry replaces it at once and whole: the stored
 // entry, its expiry, and its listing in the directory. A rename can then write
