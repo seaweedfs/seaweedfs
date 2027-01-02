@@ -32,7 +32,9 @@ func TestVolumeReopensAfterFailedVacuumCommit(t *testing.T) {
 			// The commit marker cannot be written.
 			blocker := filepath.Join(v.FileName(".cpc"), "blocker")
 			require.NoError(t, os.MkdirAll(blocker, 0755))
-			require.Error(t, v.CommitCompact())
+			store := &Store{Locations: []*DiskLocation{{volumes: map[needle.VolumeId]*Volume{1: v}}}}
+			_, _, err = store.CommitCompactVolume(1)
+			require.Error(t, err)
 			require.NoError(t, os.RemoveAll(v.FileName(".cpc")))
 
 			require.Eventually(t, func() bool {

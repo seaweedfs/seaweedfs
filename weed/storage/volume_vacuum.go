@@ -386,11 +386,6 @@ func (v *Volume) CommitCompact() error {
 	}
 	v.DataBackend = nil
 	stats.VolumeServerVolumeGauge.WithLabelValues(v.Collection, "volume").Dec()
-	defer func() {
-		if v.DataBackend == nil {
-			go v.reopenAfterFailedCommit()
-		}
-	}()
 
 	// makeupDiff has fsynced the .cpd/.cpx contents. Persist a durable .cpc
 	// commit marker BEFORE renaming so the two renames are atomic across a
@@ -437,21 +432,29 @@ func (v *Volume) CommitCompact() error {
 	return nil
 }
 
-// reopenAfterFailedCommit loads a volume again whose commit failed after its
-// files were closed, as when the process is out of open files. Until then the
-// volume serves nothing, though its files are whole.
+// reopenAfterFailedCommit loads a volume again, in the background, whose commit
+// failed after its files were closed, as when the process is out of open files.
+// Until then the volume serves nothing, though its files are whole.
 func (v *Volume) reopenAfterFailedCommit() {
-	for wait := 100 * time.Millisecond; !v.closed.Load(); {
-		time.Sleep(wait)
-		err := v.reopen()
-		if err == nil {
-			return
-		}
-		glog.Warningf("volume %d is still closed after a failed vacuum commit: %v", v.Id, err)
-		if wait < time.Minute {
-			wait *= 2
-		}
+	v.dataFileAccessLock.RLock()
+	serves := v.DataBackend != nil
+	v.dataFileAccessLock.RUnlock()
+	if serves {
+		return
 	}
+	go func() {
+		for wait := 100 * time.Millisecond; !v.closed.Load(); {
+			time.Sleep(wait)
+			err := v.reopen()
+			if err == nil {
+				return
+			}
+			glog.Warningf("volume %d is still closed after a failed vacuum commit: %v", v.Id, err)
+			if wait < time.Minute {
+				wait *= 2
+			}
+		}
+	}()
 }
 
 func (v *Volume) reopen() error {
