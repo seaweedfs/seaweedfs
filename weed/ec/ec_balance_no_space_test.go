@@ -325,6 +325,51 @@ func TestEcBalanceForHddLeavesTheSsdAlone(t *testing.T) {
 	}
 }
 
+// mixedDiskNode is a server with an hdd of hddSlots free ec slots, none when
+// negative, and ssdCount ssds.
+func mixedDiskNode(id string, hddSlots, ssdCount int) *master_pb.DataNodeInfo {
+	dn := &master_pb.DataNodeInfo{Id: id, DiskInfos: map[string]*master_pb.DiskInfo{}}
+	if hddSlots >= 0 {
+		dn.DiskInfos[""] = &master_pb.DiskInfo{VolumeCount: 1, MaxVolumeCount: 1 + int64(hddSlots/erasure_coding.DataShardsCount),
+			VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: 100}}}
+	}
+	if ssdCount > 0 {
+		ssd := &master_pb.DiskInfo{Type: "ssd", VolumeCount: int64(ssdCount), MaxVolumeCount: 100}
+		for i := 1; i <= ssdCount; i++ {
+			ssd.VolumeInfos = append(ssd.VolumeInfos, &master_pb.VolumeInformationMessage{Id: uint32(100 + i), DiskType: "ssd", DiskId: uint32(i)})
+		}
+		dn.DiskInfos["ssd"] = ssd
+	}
+	return dn
+}
+
+// The free slots of the hdd are all its own, however many ssds sit beside it.
+// A server that seems to have less room than it has leaves the shards clumped.
+func TestEcBalanceSpreadsOverHddBesideManySsds(t *testing.T) {
+	for _, ssdCount := range []int{0, 1, 3, 9} {
+		topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{Id: "dc1"}}}
+		for i := 1; i <= 4; i++ {
+			dn := mixedDiskNode(fmt.Sprintf("dn%d:8080", i), erasure_coding.DataShardsCount, ssdCount)
+			if i == 1 {
+				dn.DiskInfos[""].MaxVolumeCount += 2
+				dn.DiskInfos[""].EcShardInfos = []*master_pb.VolumeEcShardInformationMessage{{Id: 1, Collection: "c1", EcIndexBits: 1<<erasure_coding.TotalShardsCount - 1}}
+			}
+			topo.DataCenterInfos[0].RackInfos = append(topo.DataCenterInfos[0].RackInfos,
+				&master_pb.RackInfo{Id: fmt.Sprintf("r%d", i), DataNodeInfos: []*master_pb.DataNodeInfo{dn}})
+		}
+		nodes, _ := CollectEcVolumeServersByDc(topo, "", types.HardDriveType)
+		ecb := &ecBalancer{ecNodes: nodes, diskType: types.HardDriveType}
+		if err := ecb.balance([]string{"c1"}); err != nil {
+			t.Fatal(err)
+		}
+		for _, en := range nodes {
+			if got := en.LocalShardIdCount(1); got > erasure_coding.ParityShardsCount {
+				t.Errorf("%d ssds: %s holds %d shards, more than the parity", ssdCount, en.Info.Id, got)
+			}
+		}
+	}
+}
+
 // TestEcBalanceNoReceivingTargetFails surfaces the refusal when every
 // destination that could take a shard has rejected a copy, rather than
 // reporting success for a plan that moved nothing.

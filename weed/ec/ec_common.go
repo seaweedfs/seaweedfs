@@ -441,11 +441,14 @@ func CollectEcVolumeServersByDc(topo *master_pb.TopologyInfo, selectedDataCenter
 		}
 
 		// Create EcDisk for each discovered disk
-		diskCount := len(allDiskIds)
-		if diskCount == 0 {
-			diskCount = 1
+		// The free slots are those of diskType, so only its disks share them.
+		diskCount := 0
+		for _, diskTypeStr := range allDiskIds {
+			if diskTypeStr == string(diskType) {
+				diskCount++
+			}
 		}
-		freePerDisk := int(freeEcSlots) / diskCount
+		freePerDisk := int(freeEcSlots) / max(diskCount, 1)
 
 		for diskId, diskTypeStr := range allDiskIds {
 			shards := diskShards[diskId]
