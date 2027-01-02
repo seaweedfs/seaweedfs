@@ -8412,25 +8412,31 @@ async fn keep_ecx_deletes(
     vid: VolumeId,
     staged: String,
 ) -> std::io::Result<()> {
-    let indexes: std::collections::BTreeSet<String> = state
-        .store
-        .read()
-        .unwrap()
-        .find_all_ec_volumes(vid)
-        .iter()
-        .map(|ecv| ecv.ecx_file_name())
-        .collect();
+    let mut indexes = std::collections::BTreeMap::new();
+    for ecv in state.store.read().unwrap().find_all_ec_volumes(vid) {
+        *indexes.entry(ecv.ecx_file_name()).or_insert(true) &= ecv.get_io_error_state().2;
+    }
     tokio::task::spawn_blocking(move || {
         use crate::storage::idx::walk_index_file;
         use std::io::{Seek, SeekFrom, Write};
         let mut deleted = std::collections::HashSet::new();
-        for path in indexes {
-            walk_index_file(&mut std::fs::File::open(path)?, 0, |key, offset, size| {
-                if size.is_deleted() {
-                    deleted.insert((key, offset));
-                }
-                Ok(())
-            })?;
+        for (path, quarantined) in indexes {
+            let read = std::fs::File::open(&path).and_then(|mut file| {
+                walk_index_file(&mut file, 0, |key, offset, size| {
+                    if size.is_deleted() {
+                        deleted.insert((key, offset));
+                    }
+                    Ok(())
+                })
+            });
+            match read {
+                // A failed disk must not keep the others from taking shards.
+                Err(e) if quarantined => tracing::warn!(
+                    volume_id = vid.0,
+                    "skip the deletes of quarantined {path}: {e}"
+                ),
+                read => read?,
+            }
         }
         if deleted.is_empty() {
             return Ok(());
@@ -13326,7 +13332,7 @@ mod tests {
             rewritten[(id - 1) * NEEDLE_MAP_ENTRY_SIZE + NEEDLE_ID_SIZE] ^= 1;
         }
         std::fs::write(format!("{}/1.ecx", dirs[1]), rewritten).unwrap();
-        for (dir, shard) in [(&dirs[0], 0), (&dirs[1], 7)] {
+        let copy = |shard| {
             dest.volume_ec_shards_copy(Request::new(volume_server_pb::VolumeEcShardsCopyRequest {
                 volume_id: 1,
                 shard_ids: vec![shard],
@@ -13335,13 +13341,24 @@ mod tests {
                 source_data_node: format!("127.0.0.1:1.{}", port),
                 ..Default::default()
             }))
-            .await
-            .unwrap();
+        };
+        let on_failed_disk = |check: fn(&crate::storage::erasure_coding::ec_volume::EcVolume)| {
+            let store = dest.state.store.read().unwrap();
+            check(store.locations[1].find_ec_volume(VolumeId(1)).unwrap());
+        };
+        on_failed_disk(|ecv| ecv.mark_io_quarantined());
+        for (dir, shard) in [(&dirs[0], 0), (&dirs[1], 7)] {
+            copy(shard).await.unwrap();
             assert_eq!(
                 std::fs::read(format!("{dir}/1.ecx")).unwrap(),
                 index(&[1, 2, 3])
             );
         }
+
+        std::fs::remove_file(format!("{}/1.ecx", dirs[1])).unwrap();
+        copy(0).await.unwrap();
+        on_failed_disk(|ecv| ecv.reset_io_error_state());
+        copy(0).await.unwrap_err();
     }
 
     // A caller that goes away mid-copy must not release the volume's lifecycle

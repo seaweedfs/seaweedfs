@@ -53,8 +53,7 @@ func TestVolumeEcShardsCopyKeepsTheDeletesInTheIndex(t *testing.T) {
 	}
 	vs := &VolumeServer{store: store, grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()), AllowUntrustedRemoteEndpoints: true}
 
-	// To a disk that has the volume, and to one that does not.
-	for _, disk := range []uint32{1, 2} {
+	copyTo := func(disk uint32) error {
 		_, err := vs.VolumeEcShardsCopy(context.Background(), &volume_server_pb.VolumeEcShardsCopyRequest{
 			VolumeId:       vid,
 			Collection:     collection,
@@ -64,9 +63,22 @@ func TestVolumeEcShardsCopyKeepsTheDeletesInTheIndex(t *testing.T) {
 			SourceDataNode: source,
 			DiskId:         disk,
 		})
-		require.NoError(t, err)
+		return err
+	}
+	onFailedDisk, found := store.Locations[0].FindEcVolume(vid)
+	require.True(t, found)
+	onFailedDisk.MarkIoQuarantined()
+
+	// To a disk that has the volume, and to one that does not.
+	for _, disk := range []uint32{1, 2} {
+		require.NoError(t, copyTo(disk))
 		got, err := os.ReadFile(erasure_coding.EcShardFileName(collection, dirs[disk], vid) + ".ecx")
 		require.NoError(t, err)
 		require.Equal(t, index(1, 2, 3), got, "disk %d", disk)
 	}
+
+	require.NoError(t, os.Remove(erasure_coding.EcShardFileName(collection, dirs[0], vid)+".ecx"))
+	require.NoError(t, copyTo(2), "the index of a quarantined volume is unreadable")
+	require.NoError(t, os.Remove(erasure_coding.EcShardFileName(collection, dirs[1], vid)+".ecx"))
+	require.Error(t, copyTo(2), "the index of a healthy volume is unreadable")
 }

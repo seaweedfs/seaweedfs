@@ -843,21 +843,25 @@ func (vs *VolumeServer) keepEcxDeletes(vid needle.VolumeId, staged string) error
 		if _, found := visited[ecxPath]; found {
 			continue
 		}
-		visited[ecxPath] = struct{}{}
 		ecxFile, err := os.Open(ecxPath)
-		if err != nil {
-			return err
+		if err == nil {
+			err = idx.WalkIndexFile(ecxFile, 0, func(key types.NeedleId, offset types.Offset, size types.Size) error {
+				if size.IsDeleted() {
+					deleted[deletedNeedle{key, offset}] = struct{}{}
+				}
+				return nil
+			})
+			ecxFile.Close()
 		}
-		err = idx.WalkIndexFile(ecxFile, 0, func(key types.NeedleId, offset types.Offset, size types.Size) error {
-			if size.IsDeleted() {
-				deleted[deletedNeedle{key, offset}] = struct{}{}
-			}
-			return nil
-		})
-		ecxFile.Close()
 		if err != nil {
+			// A failed disk must not keep the others from taking shards.
+			if _, _, quarantined := ev.GetIoErrorState(); quarantined {
+				glog.Warningf("ec volume %d: skip the deletes of quarantined %s: %v", vid, ecxPath, err)
+				continue
+			}
 			return fmt.Errorf("read %s: %w", ecxPath, err)
 		}
+		visited[ecxPath] = struct{}{}
 	}
 	if len(deleted) == 0 {
 		return nil
