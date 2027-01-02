@@ -64,6 +64,27 @@ func TestSyncMissedDeletesKeepsReplicasEqualThroughAVacuum(t *testing.T) {
 	}
 }
 
+func TestSyncMissedDeletesComparesReplicasWithEqualCounts(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	const volumeID, collection = uint32(9656), "sync-equal-counts"
+	cluster, locs, _ := twoReplicas(t, volumeID, collection)
+	replicateNeedles(t, cluster, 2, volumeID, []uint64{1, 2, 3})
+	deleteNeedles(t, framework.NewHTTPClient(), cluster.VolumeAdminURL(0), volumeID, []uint64{2})
+	deleteNeedles(t, framework.NewHTTPClient(), cluster.VolumeAdminURL(1), volumeID, []uint64{3})
+
+	deleted, _, err := volume_replica.SyncMissedDeletes(context.Background(), syncDialOption, needle.VolumeId(volumeID), collection, serverAddresses(locs))
+	require.NoError(t, err)
+	require.Equal(t, 2, deleted)
+	for i := range locs {
+		idxPath := filepath.Join(cluster.VolumeDiskDir(i, 0), fmt.Sprintf("%s_%d.idx", collection, volumeID))
+		for id, live := range map[uint64]bool{1: true, 2: false, 3: false} {
+			require.Equal(t, live, idxHasNeedle(t, idxPath, id), "needle %d on replica %d", id, i)
+		}
+	}
+}
+
 func TestSyncMissedDeletesLeavesAnUnprovenNeedle(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
