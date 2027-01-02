@@ -278,6 +278,29 @@ func TestLogFenceAboveRenumberedPositions(t *testing.T) {
 	f.ReleaseEntryCommitTsNs(entry.CommitTsNs)
 }
 
+// Every change made so far is at or below the position the log has reached, in flight
+// or appended, and with stamps ahead of this filer's clock. Without one it is the time
+// that claims go by, not that of the next stamp.
+func TestLogReachedIsNotBelowAnyChange(t *testing.T) {
+	const lead = 400 * time.Millisecond
+	f, _ := newTestFilerWithStubStore(t)
+	f.metaLogInflight.followClock(int64(lead), f.Now())
+	if ahead := time.Until(time.Unix(0, f.LogReachedTsNs())); ahead > lead/2 {
+		t.Fatalf("without a change the log has reached %v ahead of the clock", ahead)
+	}
+
+	entry := &Entry{FullPath: "/dir/a", Attr: Attr{Mode: 0o644}}
+	stamp := f.StampEntryCommitTsNs(entry)
+	if reached := f.LogReachedTsNs(); reached != stamp {
+		t.Fatalf("reached %d with the change %d in flight", reached, stamp)
+	}
+	ctx, sink := WithMetadataEventSink(context.Background())
+	f.NotifyUpdateEvent(ctx, nil, entry, false, false, nil)
+	if reached := f.LogReachedTsNs(); reached != sink.Last().TsNs || reached < stamp {
+		t.Fatalf("reached %d with the change appended at %d", reached, sink.Last().TsNs)
+	}
+}
+
 // TestSuppressedCreateReleasesParentDirectoryStamps pins the stamps of the
 // parent directories a rename creates or promotes on the way to its target:
 // the rename's covering event names the moved entry only, so a parent stamp

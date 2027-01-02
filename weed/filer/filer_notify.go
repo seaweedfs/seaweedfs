@@ -226,6 +226,16 @@ func (t *metaLogInflight) oldestLocked() int64 {
 	return 0
 }
 
+// newestTsNs returns the newest in-flight stamp, or 0 when nothing is in flight.
+func (t *metaLogInflight) newestTsNs() int64 {
+	t.Lock()
+	defer t.Unlock()
+	if e := t.order.Back(); e != nil {
+		return e.Value.(int64)
+	}
+	return 0
+}
+
 // claimThrough caps a completeness claim by the oldest in-flight stamp and
 // fences it: later stamps always land above the returned claim, so a wall
 // clock stepping backwards cannot slide a new event under a watermark a
@@ -309,6 +319,15 @@ func (f *Filer) ReleaseEntryCommitTsNs(tsNs int64) {
 // nothing in flight, so it never holds back a claim.
 func (f *Filer) LogFenceTsNs() int64 {
 	return f.metaLogInflight.fence()
+}
+
+// LogReachedTsNs returns a log position that no change made so far is above. Unlike a
+// fence it is not ahead of the clock that claims go by, unless a change is: whoever
+// waits until this filer's log is delivered through it does not wait for the lead.
+func (f *Filer) LogReachedTsNs() int64 {
+	// A change leaves the registry only after the buffer has it.
+	tsNs := max(f.Now().UnixNano(), f.metaLogInflight.newestTsNs())
+	return max(tsNs, f.LocalMetaLogBuffer.LastTsNs.Load())
 }
 
 // stampOf returns the event's timestamp: the entry's in-flight stamp, or a
