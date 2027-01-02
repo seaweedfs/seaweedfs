@@ -1,6 +1,7 @@
 package s3lifecycle
 
 import (
+	"math"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -10,9 +11,10 @@ import (
 // duration. Production builds keep one day = 24h; the s3tests build tag
 // shrinks it to LifeCycleInterval (10s) so the upstream s3-tests
 // expiration suite can complete inside its 30s polling window. Exported so
-// tests in sibling packages can pin their math to the same scale.
+// tests in sibling packages can pin their math to the same scale. Days that
+// a duration cannot hold, above 292 years, count as the most that it can.
 func DaysToDuration(days int) time.Duration {
-	return time.Duration(days) * util.LifeCycleInterval
+	return min(time.Duration(days), math.MaxInt64/util.LifeCycleInterval) * util.LifeCycleInterval
 }
 
 // ComputeDueAt returns the earliest wall-clock time the (rule, kind) action
