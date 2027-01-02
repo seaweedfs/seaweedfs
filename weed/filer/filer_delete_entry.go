@@ -8,7 +8,10 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -301,6 +304,7 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	// per entry rather than dropped wholesale with it.
 	dropsCollection := isDeleteCollection && collectionName != ""
 	if isDeleteCollection && isRecursive {
+		ctx = context.WithValue(ctx, bucketDeleteKey{}, true)
 		if ctx, err = f.endBucketMounts(ctx, p); err != nil {
 			return err
 		}
@@ -345,6 +349,8 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 			if err = f.keepFolderWrittenTo(ctx, entry, shouldDeleteChunks); err != nil {
 				return err
 			}
+		} else if entry.IsDirectory() && isRecursive && !isDeleteCollection && f.putBackFoldersWrittenTo(ctx, []*Entry{entry}) {
+			f.announceWhatIsIn(WithoutRemoteFetch(context.WithoutCancel(ctx)), entry.FullPath)
 		}
 	}
 
@@ -574,6 +580,8 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 			indexed = append(indexed, &Entry{FullPath: sub.FullPath, Attr: Attr{Inode: sub.Inode, Indexed: true, IndexedFromRoot: sub.IndexedFromRoot}})
 		}
 	}
+	// the folders below that were emptied
+	var emptied []*Entry
 	// why the first folder below that is not empty yet could not be emptied
 	var leftBelow error
 	lastFileName := ""
@@ -630,6 +638,9 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 					// names can have the same ones, and no count says so.
 					if err == nil && len(sub.HardLinkId) == 0 {
 						collectChunks(sub)
+					}
+					if err == nil && isRecursive && ctx.Value(bucketDeleteKey{}) == nil {
+						emptied = append(emptied, sub)
 					}
 				} else {
 					if !isFromOtherCluster && !keepsRemoteObject(ctx) {
@@ -706,6 +717,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 			return fmt.Errorf("filer store delete: %w", storeDeletionErr)
 		}
 		f.Store.DropInodeRows(ctx, indexed)
+		f.putBackFoldersWrittenTo(ctx, emptied)
 	}
 
 	var remoteErr error
@@ -759,6 +771,68 @@ func (f *Filer) doDeleteEntryMetaAndData(ctx context.Context, entry *Entry, shou
 	}
 
 	return nil
+}
+
+// bucketDeleteKey marks the delete of a bucket with all that is in it. What is written to
+// it meanwhile goes with its collection, and must not bring the bucket back.
+type bucketDeleteKey struct{}
+
+// SetStoreShared has shared tell whether other filers run on this filer's store.
+func (f *Filer) SetStoreShared(shared func() bool) {
+	f.storeShared = shared
+}
+
+// putBackFoldersWrittenTo is keepFolderWrittenTo for the folders that a recursive delete
+// has removed. Another filer on the store can have written an entry to one of them after it
+// was emptied and before it was gone, and found the folder still there. The folder is made
+// again for such an entry, without the object that it may have been. When the folder above
+// goes next, that is put back in turn, as it is not empty then.
+func (f *Filer) putBackFoldersWrittenTo(ctx context.Context, folders []*Entry) (putBack bool) {
+	if len(folders) == 0 || f.storeShared == nil || !f.storeShared() || ctx.Value(storeTransactionKey{}) != nil {
+		return false
+	}
+	var written atomic.Bool
+	ctx = WithoutRemoteFetch(context.WithoutCancel(ctx))
+	var looks errgroup.Group
+	looks.SetLimit(16)
+	for _, folder := range folders {
+		looks.Go(func() error {
+			stored, err := f.FirstStoredIn(ctx, folder.FullPath)
+			if stored != nil {
+				written.Store(true)
+				// no limit on the name: the folder was stored under it
+				err = f.CreateEntry(ctx, &Entry{FullPath: folder.FullPath, Attr: folder.Attr}, nil, true, false, nil, false, 0)
+			}
+			if err != nil && !errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+				glog.WarningfCtx(ctx, "look into folder %s again after its delete: %v", folder.FullPath, err)
+			}
+			return nil
+		})
+	}
+	looks.Wait()
+	return written.Load()
+}
+
+// announceWhatIsIn sends the events of what was written below folder once more. Whoever
+// follows the events has deleted it again with the folder.
+func (f *Filer) announceWhatIsIn(ctx context.Context, folder util.FullPath) {
+	for lastFileName := ""; ; {
+		entries, hasMore, err := f.ListDirectoryEntries(ctx, folder, lastFileName, false, PaginationSize, "", "", "")
+		if err != nil {
+			glog.WarningfCtx(ctx, "list folder %s, written to while it was deleted: %v", folder, err)
+			return
+		}
+		for _, entry := range entries {
+			_, lastFileName = path.Split(string(entry.FullPath))
+			f.NotifyUpdateEvent(ctx, nil, entry, false, false, nil)
+			if entry.IsDirectory() {
+				f.announceWhatIsIn(ctx, entry.FullPath)
+			}
+		}
+		if !hasMore {
+			return
+		}
+	}
 }
 
 // keepFolderWrittenTo looks at folder again after a delete that found it empty

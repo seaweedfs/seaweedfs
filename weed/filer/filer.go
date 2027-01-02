@@ -164,6 +164,8 @@ type Filer struct {
 	// aggregator across a replayed peer change's check-and-apply, so the two
 	// cannot interleave on the same path.
 	EntryLockTable *util.LockTable[util.FullPath]
+
+	storeShared func() bool // see SetStoreShared
 	// directoryCreateLock covers a directory row's re-check and insert, so a
 	// missing parent filled in by a nested create cannot replace a directory
 	// created at the same time.

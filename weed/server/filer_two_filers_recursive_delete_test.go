@@ -1,0 +1,146 @@
+package weed_server
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// emptyingStore is the shared store as one filer sees it. Like a SQL store or TiKV it does
+// not delete what is below the folders in a folder. Another filer acts right after the
+// first delete of what is in folder.
+type emptyingStore struct {
+	*racingStore
+	folder util.FullPath
+	act    func()
+}
+
+func (s *emptyingStore) DeleteFolderChildren(ctx context.Context, folder util.FullPath) error {
+	var children []util.FullPath
+	_, err := s.racingStore.ListDirectoryEntries(ctx, folder, "", false, 1000, func(entry *filer.Entry) (bool, error) {
+		children = append(children, entry.FullPath)
+		return true, nil
+	})
+	for _, child := range children {
+		err = errors.Join(err, s.racingStore.DeleteEntry(ctx, child))
+	}
+	if act := s.act; act != nil && folder == s.folder {
+		s.act = nil
+		act()
+	}
+	return err
+}
+
+// followed is what somebody has at the end who has applied the events in their order.
+func followed(events []capturedEvent) map[string]bool {
+	has := map[string]bool{}
+	for _, event := range events {
+		if event.notification.NewEntry != nil {
+			has[event.key] = true
+			continue
+		}
+		for p := range has {
+			if p == event.key || strings.HasPrefix(p, event.key+"/") {
+				delete(has, p)
+			}
+		}
+	}
+	return has
+}
+
+// A file is created in a folder that another filer is deleting with all that is in it,
+// after that one has emptied the folder. The folder is there again for the file, with those
+// above it, and whoever follows the events has the same.
+func TestFileCreatedInAFolderThatAnotherFilerDeletesWithAllInIt(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, folder string // where the file is created
+		left         []string
+	}{
+		{"in the folder", "/ckpt/run", []string{"/ckpt", "/ckpt/run", "/ckpt/run/late"}},
+		{"in one below it", "/ckpt/run/a/b", []string{"/ckpt", "/ckpt/run", "/ckpt/run/a", "/ckpt/run/a/b", "/ckpt/run/a/b/late"}},
+	} {
+		for _, check := range parentChecks {
+			t.Run(tc.name+", "+check.name, func(t *testing.T) {
+				queue := &captureQueue{}
+				swapNotificationQueue(t, queue)
+				shared := newRenameTestStore()
+				h := newRacingFilers(t, shared)
+				h.a.filer.SetStoreShared(func() bool { return true })
+				create := func(path util.FullPath, skipParents bool) {
+					if resp, err := h.b.CreateEntry(ctx, raceTestCreateRequest(path, skipParents)); err != nil || resp.Error != "" {
+						t.Errorf("create %s: %v %v", path, err, resp)
+					}
+				}
+				for _, p := range []util.FullPath{"/ckpt/run/f", "/ckpt/run/a/f", "/ckpt/run/a/b/f", "/ckpt/run/c/f"} {
+					create(p, false)
+				}
+				h.a.filer.Store = filer.NewFilerStoreWrapper(&emptyingStore{racingStore: &racingStore{shared}, folder: util.FullPath(tc.folder), act: func() {
+					create(util.FullPath(tc.folder).Child("late"), check.skip)
+				}})
+
+				resp, err := h.a.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: "/ckpt", Name: "run", IsRecursive: true, IsDeleteData: true})
+				if err != nil || resp.Error != "" {
+					t.Fatalf("delete: %v %v", err, resp)
+				}
+
+				requireNoOrphans(t, shared)
+				var left, has []string
+				for p := range shared.entries {
+					if p != "/" {
+						left = append(left, p)
+					}
+				}
+				for p := range followed(queue.snapshot()) {
+					has = append(has, p)
+				}
+				slices.Sort(left)
+				slices.Sort(has)
+				if !slices.Equal(left, tc.left) {
+					t.Errorf("left: %v, want %v", left, tc.left)
+				}
+				if !slices.Equal(has, tc.left) {
+					t.Errorf("who follows the events has %v, want %v", has, tc.left)
+				}
+			})
+		}
+	}
+}
+
+// A file that is created in a bucket while it is deleted goes with the bucket.
+func TestFileCreatedInABucketThatAnotherFilerDeletes(t *testing.T) {
+	ctx := context.Background()
+	swapNotificationQueue(t, &captureQueue{})
+	shared := newRenameTestStore()
+	h := newRacingFilers(t, shared)
+	for _, fs := range []*FilerServer{h.a, h.b} {
+		fs.filer.DirBucketsPath = "/buckets"
+	}
+	h.a.filer.SetStoreShared(func() bool { return true })
+	// others use the collection, so it stays and the test needs no master to drop it
+	shared.entries[filer.SharedCollectionsDir+"/test_b"] = newDirectoryEntry(filer.SharedCollectionsDir+"/test_b", 103)
+	shared.entries["/buckets"] = newDirectoryEntry("/buckets", 100)
+	shared.entries["/buckets/b"] = newDirectoryEntry("/buckets/b", 101)
+	shared.entries["/buckets/b/d"] = newDirectoryEntry("/buckets/b/d", 102)
+	h.a.filer.Store = filer.NewFilerStoreWrapper(&emptyingStore{racingStore: &racingStore{shared}, folder: "/buckets/b/d", act: func() {
+		if resp, err := h.b.CreateEntry(ctx, raceTestCreateRequest("/buckets/b/d/late", false)); err != nil || resp.Error != "" {
+			t.Errorf("create: %v %v", err, resp)
+		}
+	}})
+
+	if err := h.a.filer.DeleteEntryMetaAndData(ctx, "/buckets/b", true, false, false, false, nil, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"/buckets/b", "/buckets/b/d"} {
+		if shared.entries[p] != nil {
+			t.Errorf("%s is there again", p)
+		}
+	}
+}
