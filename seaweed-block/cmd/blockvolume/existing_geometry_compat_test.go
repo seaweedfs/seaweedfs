@@ -136,3 +136,35 @@ func TestExistingDurableVolumeDisappearsDoesNotCreateFromIgnoredFlags(t *testing
 		})
 	}
 }
+
+// A smaller existing volume is given the blocks of --durable-blocks only with
+// --durable-grow. The systemd units pass --durable-blocks at each start, so that
+// alone must not change a volume.
+func TestAnExistingVolumeGrowsOnlyWithItsOwnFlag(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "v1.bin"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		args    []string
+		want    uint64
+		refused bool
+	}{
+		{nil, 0, false},
+		{[]string{"--durable-blocks=65536"}, 0, false},
+		{[]string{"--durable-blocks=65536", "--durable-blocksize=4096"}, 0, false},
+		{[]string{"--durable-blocks=65536", "--durable-grow"}, 65536, false},
+		{[]string{"--durable-grow", "--durable-blocks=4294967296"}, 1 << 32, false},
+		{[]string{"--durable-blocks=65536", "--durable-grow=false"}, 0, false},
+		{[]string{"--durable-grow"}, 0, true}, // the default is no size anyone asked for
+		{[]string{"--durable-grow", "--durable-blocksize=4096"}, 0, true},
+	} {
+		f, err := parseFlags(append(append(phase150RequiredBlockvolumeArgs(), "--volume-id=v1", "--durable-root="+root), c.args...))
+		if (err != nil) != c.refused {
+			t.Fatalf("%v: %v, want it refused: %t", c.args, err, c.refused)
+		}
+		if got := durableGrowBlocks(f); err == nil && got != c.want {
+			t.Errorf("%v: %d blocks, want %d", c.args, got, c.want)
+		}
+	}
+}

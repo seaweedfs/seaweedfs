@@ -119,6 +119,8 @@ func TestSlotV3Selection(t *testing.T) {
 	torn[4092] ^= 1
 	garbage := bytes.Repeat([]byte{0xA5}, slotSizeV3)
 	prepared := readSlotVector(t, "slot-prepared")
+	twice := func(d *descriptorV3) { d.VolumeSize *= 2 }
+	grown2, grown1 := withSlotGen(t, ref, 2, twice), withSlotGen(t, ref, 1, twice)
 
 	cases := []struct {
 		name    string
@@ -136,6 +138,10 @@ func TestSlotV3Selection(t *testing.T) {
 		{"equal generation different bytes refuse", readSlotVector(t, "pair-equal-gen-A"), readSlotVector(t, "pair-equal-gen-B"), errSuperblockInvalid, 0, 0},
 		{"prepared B is never selected over a valid A", gen2, prepared, nil, slotA, 2},
 		{"prepared only refuses as incomplete migration", garbage, prepared, ErrMigrationIncomplete, 0, 0},
+		{"a volume made larger: the newer slot B has the size", ref, grown2, nil, slotB, 2},
+		{"a volume made larger: the newer slot A has the size", grown2, ref, nil, slotA, 2},
+		{"the older slot A is the larger", grown1, gen2, errSuperblockInvalid, 0, 0},
+		{"the older slot B is the larger", gen2, grown1, errSuperblockInvalid, 0, 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

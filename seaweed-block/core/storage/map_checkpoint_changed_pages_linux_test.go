@@ -181,3 +181,20 @@ func TestALocalStoreAbove256GiBTakesABase(t *testing.T) {
 		t.Fatalf("checkpoint %d and base state %d after a write on the base of 5; want 6 and none", d.CheckpointLSN, d.BaseState)
 	}
 }
+
+// Such a store is made larger up to the size of the largest new volume, and is
+// checkpointed there.
+func TestALocalStoreGrowsPast256GiB(t *testing.T) {
+	s, path := largeLocalStore(t, 100)
+	const last = 1024<<18 - 1
+	mustWriteSynced(t, s, 9, 0xa9)
+	mustGrow(t, s, last+1)
+	mustWriteSynced(t, s, last, 0xbf)
+	mustFlush(t, s)
+	r := reopenLargeLocalStore(t, s, path)
+	for lba, fill := range map[uint32]byte{9: 0xa9, 10: 0, last: 0xbf} {
+		if !bytes.Equal(readV3(t, r, lba), blk(fill)) {
+			t.Fatalf("block %d is not what was written", lba)
+		}
+	}
+}

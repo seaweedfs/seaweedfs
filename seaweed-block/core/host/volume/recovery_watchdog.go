@@ -107,7 +107,7 @@ func newRecoveryWatchdog(timeout time.Duration) *recoveryWatchdog {
 
 // ReportRecoveryProgress observes completed startup work; it grants no readiness.
 func (h *Host) ReportRecoveryProgress(phase storage.RecoveryPhase, done uint64) {
-	if h == nil || h.wd == nil || phase < storage.RecoveryCreate || phase > storage.RecoveryAttach || done == 0 {
+	if h == nil || h.wd == nil || phase < storage.RecoveryCreate || phase > storage.RecoveryGrow || done == 0 {
 		return
 	}
 	w := h.wd

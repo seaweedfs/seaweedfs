@@ -615,7 +615,7 @@ func (s *WALStore) checkInstallBlockV3(lba uint32, data []byte) error {
 	if err := s.stickyIOFault(); err != nil {
 		return err
 	}
-	if lba >= uint32(s.sb.VolumeSize/uint64(s.sb.BlockSize)) {
+	if lba >= s.NumBlocks() {
 		return fmt.Errorf("storage: install LBA %d out of range", lba)
 	}
 	if len(data) != int(s.sb.BlockSize) {

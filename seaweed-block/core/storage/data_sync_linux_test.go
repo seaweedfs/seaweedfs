@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"golang.org/x/sys/unix"
 	"os"
@@ -33,7 +34,7 @@ func TestPrezeroCreatesInitializedVolume(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer f.Close()
-	if e = verifyInitializedFile(f); e != nil {
+	if e = verifyInitializedFile(f, 0, fileSize(t, f.Name())); e != nil {
 		t.Fatalf("prezero must eliminate holes and unwritten extents: %v", e)
 	}
 	if _, e = s.Recover(); e != nil {
@@ -42,6 +43,104 @@ func TestPrezeroCreatesInitializedVolume(t *testing.T) {
 	b, e := s.Read(31)
 	if e != nil || !bytes.Equal(b, make([]byte, 4096)) {
 		t.Fatalf("new extent bytes: %v", e)
+	}
+}
+
+// A grow initializes what it adds, and writes nothing over what was there.
+func TestPrezeroInitializesWhatAGrowAdds(t *testing.T) {
+	t.Setenv("SWBLOCK_ALLOCATION", "")
+	t.Setenv("SWBLOCK_PREZERO", "1")
+	s, path := newStoreToGrow(t)
+	mustWriteSynced(t, s, growFrom-1, 0xa9)
+	mustFlush(t, s)
+	mustGrow(t, s, growTo)
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := verifyInitializedFile(f, 0, fileSize(t, f.Name())); err != nil {
+		t.Fatalf("the longer file has holes or unwritten extents: %v", err)
+	}
+	mustHold(t, s, map[uint32]byte{growFrom - 1: 0xa9})
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A store that was created without prezero grows with it: only what the grow
+// adds must be initialized.
+func TestPrezeroGrowsAStoreThatWasCreatedSparse(t *testing.T) {
+	t.Setenv("SWBLOCK_ALLOCATION", "")
+	t.Setenv("SWBLOCK_PREZERO", "")
+	s, _ := newStoreToGrow(t)
+	if verifyInitializedFile(s.fd, 0, fileSize(t, s.fd.Name())) == nil {
+		t.Fatal("the store has no hole to begin with")
+	}
+	t.Setenv("SWBLOCK_PREZERO", "1")
+	old := int64(s.extentBase) + growFrom*v3TestBlock
+	mustGrow(t, s, growTo)
+	if err := verifyInitializedFile(s.fd, old, fileSize(t, s.fd.Name())); err != nil {
+		t.Fatalf("what the grow added: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The kernel reports a write that it lost to one fsync of the file, whoever
+// calls it. When that is the one of a grow, no guest write is acknowledged any
+// more: the next fsync would succeed without the data.
+func TestAFailedSyncOfAGrowStopsTheStore(t *testing.T) {
+	t.Setenv("SWBLOCK_ALLOCATION", "")
+	t.Setenv("SWBLOCK_PREZERO", "")
+	s, _ := newStoreToGrow(t)
+	defer crashRecoveryHardeningStore(t, s)
+	if _, err := s.Write(1, blk(0xa1)); err != nil { // not synced yet
+		t.Fatal(err)
+	}
+	t.Setenv("SWBLOCK_PREZERO", "1")
+	saved := prezeroSync
+	t.Cleanup(func() { prezeroSync = saved })
+	prezeroSync = func(*os.File) error { return unix.EIO }
+	if err := s.Grow(growTo); !errors.Is(err, unix.EIO) {
+		t.Fatalf("grow: %v, want the failed sync", err)
+	}
+	prezeroSync = saved
+	if _, err := s.Sync(); !errors.Is(err, ErrFsyncFailed) {
+		t.Fatalf("a guest's sync after the failed one of the grow: %v, want ErrFsyncFailed", err)
+	}
+	if err := s.Grow(growTo); !errors.Is(err, ErrFsyncFailed) || s.NumBlocks() != growFrom {
+		t.Fatalf("grow again: %v, with %d blocks; want ErrFsyncFailed and %d", err, s.NumBlocks(), growFrom)
+	}
+}
+
+// A grow that failed can leave the file longer than the next one wants it. What
+// is above that one's size stays a hole, and does not stop it. Each slice that
+// is synced is reported, as the start of a volume has to show progress.
+func TestPrezeroGrowsLessThanAFailedGrowWanted(t *testing.T) {
+	t.Setenv("SWBLOCK_ALLOCATION", "")
+	t.Setenv("SWBLOCK_PREZERO", "1")
+	s, _ := newStoreToGrow(t)
+	if err := s.fd.Truncate(int64(s.extentBase) + 2*growTo*v3TestBlock); err != nil {
+		t.Fatal(err)
+	}
+	var reported []uint64
+	s.onProgress = func(phase RecoveryPhase, done uint64) {
+		if phase != RecoveryGrow {
+			t.Errorf("phase %d, want %d", phase, RecoveryGrow)
+		}
+		reported = append(reported, done)
+	}
+	mustGrow(t, s, growTo)
+	if want := uint64(growTo-growFrom) * v3TestBlock; len(reported) < 2 || reported[0] != fenceSliceBytes || reported[len(reported)-1] != want {
+		t.Errorf("reported %v, want each slice of %d bytes, up to %d", reported, fenceSliceBytes, want)
+	}
+	if err := verifyInitializedFile(s.fd, int64(s.extentBase), fileSize(t, s.fd.Name())); err == nil {
+		t.Error("the file has no hole above the size of the grow")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -54,13 +153,13 @@ func TestInitializedFileRejectsSparseAndUnwritten(t *testing.T) {
 	if e = f.Truncate(1 << 20); e != nil {
 		t.Fatal(e)
 	}
-	if e = verifyInitializedFile(f); e == nil {
+	if e = verifyInitializedFile(f, 0, fileSize(t, f.Name())); e == nil {
 		t.Fatal("sparse file accepted")
 	}
 	if e = unix.Fallocate(int(f.Fd()), 0, 0, 1<<20); e != nil {
 		t.Fatal(e)
 	}
-	if e = verifyInitializedFile(f); e == nil {
+	if e = verifyInitializedFile(f, 0, fileSize(t, f.Name())); e == nil {
 		t.Fatal("unwritten extents accepted")
 	}
 }
@@ -81,7 +180,7 @@ func TestFdatasyncAcknowledgedWritesSurviveSIGKILL(t *testing.T) {
 		if e != nil {
 			panic(e)
 		}
-		if os.Getenv("SWBLOCK_PREZERO") == "0" && verifyInitializedFile(s.fd) == nil {
+		if os.Getenv("SWBLOCK_PREZERO") == "0" && verifyInitializedFile(s.fd, 0, fileSize(t, s.fd.Name())) == nil {
 			panic("sparse crash arm was silently prezeroed")
 		}
 		s.DisableAutoFlushForRecoveryTest()

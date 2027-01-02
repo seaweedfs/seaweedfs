@@ -449,7 +449,11 @@ func selectSlotV3(a, b []byte, accept slotImplAcceptor) (descriptorV3, slotIDV3,
 			errSuperblockInvalid, errA, errB)
 	}
 	if errA == nil && errB == nil {
-		if da.UUID != db.UUID || !sameGeometryV3(da, db) {
+		older, newer := da, db
+		if db.SlotGen < da.SlotGen {
+			older, newer = db, da
+		}
+		if da.UUID != db.UUID || !sameOrGrownV3(older, newer) {
 			return descriptorV3{}, 0, invalidV3("slots A and B disagree on identity or geometry")
 		}
 		if da.SlotGen == db.SlotGen && !bytes.Equal(a, b) {
@@ -476,4 +480,13 @@ func selectSlotV3(a, b []byte, accept slotImplAcceptor) (descriptorV3, slotIDV3,
 func sameGeometryV3(x, y descriptorV3) bool {
 	return x.VolumeSize == y.VolumeSize && x.ExtentSize == y.ExtentSize &&
 		x.BlockSize == y.BlockSize && x.WALOffset == y.WALOffset && x.WALSize == y.WALSize
+}
+
+// sameOrGrownV3 reports that newer has older's geometry, or is the same
+// volume made larger (WALStore.Grow).
+func sameOrGrownV3(older, newer descriptorV3) bool {
+	if older.VolumeSize < newer.VolumeSize {
+		older.VolumeSize = newer.VolumeSize
+	}
+	return sameGeometryV3(older, newer)
 }

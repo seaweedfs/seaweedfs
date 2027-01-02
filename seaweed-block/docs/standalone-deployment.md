@@ -484,7 +484,8 @@ are not qualified here, and a master lacking the report is refused at the bound.
 - The control plane, the status endpoint and the NVMe/TCP target have no
   authentication. Keep them on loopback or a trusted network.
 - A volume's geometry is fixed when it is created. Changing
-  `SWB_DURABLE_BLOCKS` later has no effect on an existing volume.
+  `SWB_DURABLE_BLOCKS` later has no effect on an existing volume by itself; see
+  "Make a volume larger" below.
 - <a id="durable-root-storage"></a>**Put the durable root (`SWB_DURABLE_ROOT`, `--durable-root`), which holds the WAL, on low-latency local storage (NVMe or equivalent).** Guest flush latency depends on the durable root's sync latency when writes need syncing. Snapshots and cuts that sync the store can also take longer on slower storage.
   - **Why:** the root holds the volume's WAL. blockvolume acknowledges a flush that covers unsynced writes only after a sync there that covers them has completed. A flush that finds every write already synced may be answered without a new one.
   - **Attach shows it too:** attaching or taking over a volume runs synchronous writes on the root (the store open and recovery, then the HEAD claim's local seed: an fsync and a checkpoint publish).
@@ -598,6 +599,21 @@ The source is never touched, and `<new>` must be a new name. Refusals keep their
 `volume restore` and `--abort` need a v1.0.1 blockmaster, which reports a restore target's restore tuple.
 
 An abort is a delete, so `<new>`'s name is never created again; restore under another name. Aborting a `<new>` that never got its first HEAD changes only the layout (the tombstone). The master keeps the restore's not-ready record of `<new>`, which is never placed or served, and the abort says so. If the master never recorded `<new>` (the restore was refused before it wrote anything), there is nothing to undo and the abort says so. An interrupted abort is finished by running it again.
+
+### Make a volume larger
+
+A `walstore` volume gets larger when it is started with `--durable-grow` and more `--durable-blocks` than it has. It cannot be made smaller, and a `walstore-chunk` volume keeps the size of its creation.
+
+1. Set `SWB_DURABLE_BLOCKS` to the new number of blocks, and add `--durable-grow` to `SWB_VOLUME_EXTRA_ARGS`. The disk needs room for the whole volume and its WAL, as at a create.
+2. Restart the unit. Its log says `volume v1 is larger: 131072 blocks, it had 65536`, or `volume v1 stays at 65536 blocks` with the reason; the volume is then served at the size it has. Take `--durable-grow` out again.
+3. The host has to read the new size. An NVMe/TCP host does so when it reconnects. For iSCSI run `sudo iscsiadm -m session -R`.
+4. Make the file system larger: `sudo xfs_growfs <mount point>`, or `sudo resize2fs <device>` for ext4.
+
+**Replicated volumes.** With `--replication-ack` `sync-quorum` or `sync-all` a volume keeps its size at a start: a replica takes no write above its own size, so a primary that is larger would stop the volume. With `best-effort`, stop the units of all replicas, set the same number of blocks and `--durable-grow` for each, and start them together. Each replica decides on its own, and one without the room stays at its size: before the application writes again, look in the log of every replica for `is larger`, or for `has the 131072 blocks it was started with` when it already had them. A replica that has another size than the primary is not rebuilt.
+
+**Cluster spec.** Leave the volume's `size_bytes` as it is. blockmaster does not start with another size than the one it has recorded.
+
+**Limits.** 1 TiB, as for a new volume. A power loss at the moment when a volume gets larger can leave a store that only this release or a later one opens; its next start completes it.
 
 ## First volume (read-only check)
 

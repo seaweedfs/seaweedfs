@@ -141,7 +141,7 @@ func validateReadOnlyMapV3(path string, d descriptorV3, fallback *descriptorV3) 
 		return 0, err
 	}
 	if fallback != nil {
-		if fallback.UUID != d.UUID || fallback.MapLineage != d.MapLineage || !sameGeometryV3(*fallback, d) {
+		if fallback.UUID != d.UUID || fallback.MapLineage != d.MapLineage || !sameOrGrownV3(*fallback, d) {
 			return 0, ErrMapInvalid
 		}
 		if _, _, err = readChunkLSNMapV3(f, *fallback, cb); err != nil {

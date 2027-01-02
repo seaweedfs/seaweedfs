@@ -70,6 +70,7 @@ type coverageMapMetadata struct{ zeroPosition uint64 }
 type coverageMapPreparation struct {
 	format       uint32
 	zeroPosition uint64
+	volumeSize   uint64 // 0: the prior's
 }
 
 func isCoverageZeroRef(r mapPageRefV3) bool { return r.Offset == 0 && r.Hash == ([32]byte{}) }

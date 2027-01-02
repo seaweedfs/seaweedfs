@@ -27,6 +27,8 @@ const (
 	RecoveryFence
 	RecoveryReclaim
 	RecoveryAttach
+	// RecoveryGrow: bytes that Grow adds to a volume with prezero, each slice synced.
+	RecoveryGrow
 )
 
 // RecoveryEventKind names a diagnostic decision, not a readiness grant.
