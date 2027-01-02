@@ -1956,8 +1956,11 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		if keepOldRemote {
 			deleteCtx = filer.WithKeepRemoteObject(deleteCtx)
 		}
-		if !entry.IsDirectory() && !fs.filer.RefusesConflictingCommits(ctx, oldPath) {
-			deleteCtx = filer.WithKnownEntry(deleteCtx, sourceEntry) // fileToMove has just read it
+		refuses := fs.filer.RefusesConflictingCommits(ctx, oldPath)
+		if !refuses && !entry.IsDirectory() || refuses && len(entry.HardLinkId) == 0 && fs.filer.TransactionCovers(ctx, oldPath) {
+			// fileToMove has just read it, or this transaction has, and is refused if
+			// another writer changes it.
+			deleteCtx = filer.WithKnownEntry(deleteCtx, sourceEntry)
 		}
 		if deleteErr := fs.deleteMovedName(deleteCtx, oldPath, signatures, func() error { return moveFolderSubEntries(true) }); deleteErr != nil {
 			return deleteErr
