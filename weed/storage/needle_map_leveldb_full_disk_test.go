@@ -254,3 +254,21 @@ func TestIdleLevelDbIndexGoesToMemoryWithoutRoom(t *testing.T) {
 	v.reload()
 	v.expect(false, 3, 4)
 }
+
+// A vacuum builds the database of the new index, and opens it when it is done.
+func TestVacuumWithoutRoomForTheLevelDbIndex(t *testing.T) {
+	for _, ldbTimeout := range []int64{0, 10} {
+		v := newLevelDbVolume(t, ldbTimeout)
+		v.write(1, 2, 3)
+		v.remove(2)
+		require.NoError(t, v.CompactByIndex(nil))
+		v.write(4)
+		v.diskFails(syscall.ENOSPC)
+		require.NoError(t, v.CommitCompact())
+		v.expect(true, 1, 3, 4)
+		v.write(5)
+		v.diskFails(0)
+		v.reload()
+		v.expect(false, 1, 3, 4, 5)
+	}
+}
