@@ -341,6 +341,20 @@ func LinkRecordKey(key []byte) []byte {
 	return bytes.TrimPrefix(key, []byte("paths."))
 }
 
+// readLinkAhead reads all that is kept for a hard-linked file with one request, in the
+// transaction of ctx, which looks each of it up next. Without an answer the lookups ask for
+// themselves. It is for a store whose transactions keep what they have read.
+func (fsw *FilerStoreWrapper) readLinkAhead(ctx context.Context, hardLinkId HardLinkId) {
+	if _, ok := fsw.defaultStore.(PrefetchingStore); !ok || !fsw.countsLinks {
+		return
+	}
+	prefetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), prefetchTimeout)
+	defer cancel()
+	if _, err := fsw.defaultStore.KvBatchGet(prefetchCtx, LinkKeys(hardLinkId)); err != nil {
+		glog.V(1).InfofCtx(ctx, "read hard link %x ahead: %v", hardLinkId, err)
+	}
+}
+
 // readLinkNames reads the names counted for hardLinkId; known is false where
 // none were counted yet (a record from before the filer counted).
 func (fsw *FilerStoreWrapper) readLinkNames(ctx context.Context, hardLinkId HardLinkId) (count int32, known bool, err error) {
@@ -722,7 +736,11 @@ func (fsw *FilerStoreWrapper) holdLinkRecord(hardLinkId HardLinkId) (release fun
 // record's lock.
 func (fsw *FilerStoreWrapper) commitLinkRecord(ctx context.Context, hardLinkId HardLinkId, change func(ctx context.Context) error) error {
 	refusing, ok := fsw.defaultStore.(ConflictRefusingStore)
-	if !ok || !refusing.RefusesConflictingCommits() || ctx.Value(storeTransactionKey{}) != nil {
+	if !ok || !refusing.RefusesConflictingCommits() {
+		return change(ctx)
+	}
+	if ctx.Value(storeTransactionKey{}) != nil {
+		fsw.readLinkAhead(ctx, hardLinkId)
 		return change(ctx)
 	}
 	for attempt := 1; ; attempt++ {
@@ -730,6 +748,7 @@ func (fsw *FilerStoreWrapper) commitLinkRecord(ctx context.Context, hardLinkId H
 		if err != nil {
 			return err
 		}
+		fsw.readLinkAhead(txCtx, hardLinkId)
 		if err = change(txCtx); err != nil {
 			fsw.RollbackTransaction(txCtx)
 			return err
@@ -799,6 +818,9 @@ func (fsw *FilerStoreWrapper) maybeReadHardLink(ctx context.Context, entry *Entr
 
 	glog.V(1).InfofCtx(ctx, "maybeReadHardLink %s HardLinkId %x", entry.FullPath, entry.HardLinkId)
 
+	if ctx.Value(storeTransactionKey{}) != nil { // which is there to write the name
+		fsw.readLinkAhead(ctx, key)
+	}
 	value, err := fsw.KvGet(WithKvPath(ctx, entry.FullPath), key)
 	if err != nil {
 		if errors.Is(err, ErrKvNotFound) {
