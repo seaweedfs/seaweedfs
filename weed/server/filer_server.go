@@ -404,6 +404,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	// fs.filer.FsyncBuckets = v.GetStringSlice("filer.options.buckets_fsync")
 	isFresh := fs.filer.LoadConfiguration(v)
 	fs.filer.SetLinkLock(fs.lockLinkOnRing)
+	fs.filer.SetStoreShared(fs.ringPeerSharesStore)
 
 	notification.LoadConfiguration(v, "notification.")
 

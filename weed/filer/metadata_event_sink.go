@@ -20,6 +20,11 @@ func WithMetadataEventSink(ctx context.Context) (context.Context, *MetadataEvent
 	return context.WithValue(ctx, metadataEventSinkKey{}, sink), sink
 }
 
+// withoutMetadataEventSink is for what a request does besides what it was asked for.
+func withoutMetadataEventSink(ctx context.Context) context.Context {
+	return context.WithValue(ctx, metadataEventSinkKey{}, nil)
+}
+
 func metadataEventSinkFromContext(ctx context.Context) *MetadataEventSink {
 	if ctx == nil {
 		return nil
