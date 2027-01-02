@@ -4,6 +4,7 @@ package mount
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"sync"
 	"testing"
@@ -407,5 +408,32 @@ func TestLatePeerChangeWhileItsDirectoryReplacesAnother(t *testing.T) {
 	wfs.inodeToPath.MovePath(from, to, dir)
 	if at, moved := wfs.dirMtimeOverlay(dir); !moved || at.Before(start) {
 		t.Fatalf("the renamed directory shows a change at %v, want one since %v", at, start)
+	}
+}
+
+// More directories changed than there is room for their times.
+func TestPeerChangesShowAfterTheirTimesAreDropped(t *testing.T) {
+	for _, forgotten := range []bool{false, true} {
+		wfs, _, _ := newDirTimesWFS(t)
+		wfs.option.NfsExport = true
+		wfs.startDirTimes()
+		shown := wfs.dirTimesFrom
+		paths := make([]util.FullPath, dirMtimeMapMaxSize+1)
+		for i := range paths {
+			paths[i] = util.FullPath(fmt.Sprintf("/changed%d", i))
+			if !forgotten {
+				wfs.inodeToPath.Lookup(paths[i], 100, true, false, 0, true)
+			}
+			wfs.touchDirForPeer(paths[i], 0)
+		}
+		if kept := len(wfs.dirMtimeMap) + len(wfs.peerDirTimes); kept > dirMtimeMapMaxSize {
+			t.Fatalf("forgotten %v: %d times kept, want at most %d", forgotten, kept, dirMtimeMapMaxSize)
+		}
+		for _, path := range paths {
+			inode := wfs.inodeToPath.Lookup(path, 100, true, false, 0, true)
+			if at, _ := wfs.shownDirTime(inode); !at.After(shown) {
+				t.Fatalf("forgotten %v: %s shows %v after its change, the same as before", forgotten, path, at)
+			}
+		}
 	}
 }

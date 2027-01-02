@@ -1004,7 +1004,23 @@ func (wfs *WFS) setDirMtimeLocked(inode uint64, t time.Time) {
 	if wfs.dirMtimeMap == nil {
 		wfs.dirMtimeMap = make(map[uint64]time.Time)
 	}
+	makeRoomForDirTime(wfs, wfs.dirMtimeMap, inode)
 	keepDirTime(wfs.dirMtimeMap, inode, t)
+}
+
+// makeRoomForDirTime drops the oldest times of a full map with -nfsExport. An
+// NFS client can have a listing from before one of these changes, so from then
+// on no directory shows a time before them. They go many at once, because each
+// time clients list the directories without a later change again.
+func makeRoomForDirTime[K comparable](wfs *WFS, times map[K]time.Time, key K) {
+	if _, found := times[key]; found || !wfs.option.NfsExport || len(times) < dirMtimeMapMaxSize {
+		return
+	}
+	last := slices.SortedFunc(maps.Values(times), time.Time.Compare)[len(times)/4]
+	maps.DeleteFunc(times, func(_ K, t time.Time) bool { return !t.After(last) })
+	if last.After(wfs.dirTimesFrom) {
+		wfs.dirTimesFrom = last
+	}
 }
 
 func keepDirTime[K comparable](times map[K]time.Time, key K, t time.Time) {
@@ -1066,6 +1082,7 @@ func (wfs *WFS) touchDirForPeer(dirPath util.FullPath, tsNs int64) {
 	if wfs.peerDirTimes == nil {
 		wfs.peerDirTimes = make(map[util.FullPath]time.Time)
 	}
+	makeRoomForDirTime(wfs, wfs.peerDirTimes, dirPath)
 	keepDirTime(wfs.peerDirTimes, dirPath, now)
 }
 

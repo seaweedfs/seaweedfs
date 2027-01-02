@@ -287,8 +287,8 @@ type WFS struct {
 	movedDirs []dirRename
 	// dirTimesFrom is the earliest time a directory shows with -nfsExport, when
 	// this mount began to follow changes; zero without. NFS clients can have a
-	// listing from before a change that no mount was there to note. Under
-	// dirMtimeMu.
+	// listing from before a change that no mount was there to note. Later when
+	// times were dropped (makeRoomForDirTime). Under dirMtimeMu.
 	dirTimesFrom time.Time
 
 	// dirTimes saves the new times of changed directories to the filer in the
