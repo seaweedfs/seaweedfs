@@ -24,19 +24,20 @@ func runsBesideOthers(req *PDU) bool {
 	return attr == untagged || attr == simple
 }
 
-// commandBytes is how much data a command holds while it runs.
+// commandBytes is how much data a command holds while it runs. A read holds what
+// came with its request too, which an initiator has no reason to send.
 func (s *Session) commandBytes(cdb [16]byte, dataOut []byte) int64 {
-	blocks := uint32(0)
+	came, blocks := int64(len(dataOut)), uint32(0)
 	switch cdb[0] {
 	case ScsiRead10:
 		blocks = uint32(binary.BigEndian.Uint16(cdb[7:9]))
 	case ScsiRead16:
 		blocks = binary.BigEndian.Uint32(cdb[10:14])
 	default:
-		return int64(len(dataOut))
+		return came
 	}
 	// A longer read is refused before it has a buffer.
-	return min(int64(blocks)*int64(s.handler.BlockSize()), maxReadBytes)
+	return came + min(int64(blocks)*int64(s.handler.BlockSize()), maxReadBytes)
 }
 
 // alone reports whether the reader runs the command itself, as a goroutine costs

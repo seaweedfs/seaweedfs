@@ -42,6 +42,28 @@ func TestRunningCommandsAreBoundedByTheirData(t *testing.T) {
 	r.wait()
 }
 
+// A command counts with all the data that it holds.
+func TestACommandCountsWithItsData(t *testing.T) {
+	s := &Session{handler: NewSCSIHandler(HandlerConfig{Backend: testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"})})}
+	block := int64(s.handler.BlockSize())
+	for _, c := range []struct {
+		what string
+		cdb  [16]byte
+		came int
+		want int64
+	}{
+		{what: "READ(10) of 3 blocks", cdb: [16]byte{0: ScsiRead10, 8: 3}, want: 3 * block},
+		{what: "READ(16) of 3 blocks", cdb: [16]byte{0: ScsiRead16, 13: 3}, want: 3 * block},
+		{what: "a read that came with data", cdb: [16]byte{0: ScsiRead10, 8: 3}, came: 3 << 20, want: 3<<20 + 3*block},
+		{what: "a read that is too long", cdb: [16]byte{0: ScsiRead16, 10: 0xff}, want: maxReadBytes},
+		{what: "a write", cdb: [16]byte{0: ScsiWrite10, 8: 1}, came: 4096, want: 4096},
+	} {
+		if got := s.commandBytes(c.cdb, make([]byte, c.came)); got != c.want {
+			t.Errorf("%s: %d bytes, want %d", c.what, got, c.want)
+		}
+	}
+}
+
 // oneWayConn receives, and cannot send.
 type oneWayConn struct{ net.Conn }
 
