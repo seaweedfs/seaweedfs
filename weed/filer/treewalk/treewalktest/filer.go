@@ -435,6 +435,12 @@ func (f *Filer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigu
 	return &filer_pb.GetFilerConfigurationResponse{Signature: f.Signature, DirBuckets: f.DirBuckets}, nil
 }
 
+func (f *Filer) Ping(context.Context, *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &filer_pb.PingResponse{StartTimeNs: f.now(), LogTsNs: max(f.lastTs, f.now())}, nil
+}
+
 // Client reaches a Filer over an in-memory connection.
 type Client struct {
 	conn *grpc.ClientConn

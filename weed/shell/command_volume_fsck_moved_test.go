@@ -1,0 +1,127 @@
+package shell
+
+import (
+	"io"
+	"maps"
+	"sync"
+	"testing"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer/treewalk/treewalktest"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// fsckOf is a volume.fsck of volume 7 that reads the filer at address.
+func fsckOf(t *testing.T, server filer_pb.SeaweedFilerServer, findMissing bool) *commandVolumeFsck {
+	verbose, verify, force := false, false, false
+	return &commandVolumeFsck{
+		tempFolder:               t.TempDir(),
+		verbose:                  &verbose,
+		findMissingChunksInFiler: &findMissing,
+		verifyNeedle:             &verify,
+		forcePurging:             &force,
+		writer:                   io.Discard,
+		bucketsPath:              "/buckets",
+		knownVolumeIds:           map[uint32]bool{7: true},
+		env: &CommandEnv{option: &ShellOptions{
+			FilerAddress:   startFiler(t, server),
+			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		}},
+	}
+}
+
+// A walk misses a file that is moved from a directory it has not read yet into one that
+// it has, and then the file's chunks look like orphans.
+func TestVolumeFsckCountsAFileMovedDuringTheWalk(t *testing.T) {
+	chunk := func(fileKey uint64) *filer_pb.FileChunk {
+		return &filer_pb.FileChunk{Size: 1, Fid: &filer_pb.FileId{VolumeId: 7, FileKey: fileKey, Cookie: 1}}
+	}
+	put := func(f *treewalktest.Filer, path util.FullPath, chunks ...*filer_pb.FileChunk) {
+		dir, name := path.DirAndName()
+		f.CreateEntry(t.Context(), &filer_pb.CreateEntryRequest{Directory: dir, Entry: &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{}, Chunks: chunks}})
+	}
+	for _, tc := range []struct {
+		name        string
+		manifest    bool
+		findMissing bool
+		change      func(f *treewalktest.Filer)
+		want        map[string]int // whose chunk 11 is, and how often
+	}{
+		{name: "moved", change: func(f *treewalktest.Filer) { f.Rename("/late/f", "/early/0") }, want: map[string]int{"/early/0": 1}},
+		{name: "moved on", change: func(f *treewalktest.Filer) {
+			f.Rename("/late/f", "/early/0")
+			f.Rename("/early/0", "/early/1")
+		}, want: map[string]int{"/early/0": 1, "/early/1": 1}},
+		{name: "moved over another file", change: func(f *treewalktest.Filer) { f.Rename("/late/f", "/early/a") }, want: map[string]int{"/early/a": 1}},
+		// the parts of a multipart upload go into an object that is there already
+		{name: "uploaded over another file", change: func(f *treewalktest.Filer) {
+			put(f, "/early/a", chunk(11))
+			f.Remove("/late/f")
+		}, want: map[string]int{"/early/a": 1}},
+		// an append takes one chunk from the log, not all that the file has
+		{name: "appended to", change: func(f *treewalktest.Filer) {
+			put(f, "/late/f", chunk(11), chunk(12))
+			put(f, "/late/f", chunk(11), chunk(12), chunk(13))
+		}, want: map[string]int{"/late/f": 1}},
+		{name: "moved and deleted", change: func(f *treewalktest.Filer) {
+			f.Rename("/late/f", "/early/0")
+			f.Remove("/early/0")
+		}, want: map[string]int{"/early/0": 1}},
+		// its manifest went with it, which is no reason to purge nothing
+		{name: "moved and deleted, with a manifest", manifest: true, change: func(f *treewalktest.Filer) {
+			f.Rename("/late/f", "/early/0")
+			f.Remove("/early/0")
+		}, want: map[string]int{}},
+		// its chunks are gone, and no file misses them
+		{name: "moved and deleted, for missing chunks", findMissing: true, change: func(f *treewalktest.Filer) {
+			f.Rename("/late/f", "/early/0")
+			f.Remove("/early/0")
+		}, want: map[string]int{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := treewalktest.NewFiler()
+			eleven := chunk(11)
+			eleven.IsChunkManifest = tc.manifest
+			put(f, "/late/f", eleven)
+			put(f, "/early/a", chunk(10))
+
+			earlyIsRead := make(chan struct{})
+			var once sync.Once
+			f.Listed = func(dir, name string) {
+				if dir == "/early" && name == "a" { // the last one: "0" and "1" come before it
+					once.Do(func() { close(earlyIsRead) })
+				}
+			}
+			var change sync.Once
+			f.BeforeList = func(dir string) {
+				if dir == "/late" {
+					<-earlyIsRead
+					change.Do(func() { tc.change(f) })
+				}
+			}
+
+			c := fsckOf(t, f, tc.findMissing)
+			if err := c.collectFilerFileIdAndPaths(map[string]map[uint32]VInfo{"dn1": {7: {}}}, false, nil, 0, 0); err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]int{}
+			if err := c.readFilerFileIdFile(7, func(needleId types.NeedleId, path util.FullPath, _ []byte) {
+				if needleId == 11 {
+					got[string(path)]++
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(got, tc.want) {
+				t.Errorf("the chunk belongs to %v, want %v", got, tc.want)
+			}
+			if unresolved := c.unresolvedManifestEntries.Load(); unresolved != 0 {
+				t.Errorf("%d manifests could not be read", unresolved)
+			}
+		})
+	}
+}

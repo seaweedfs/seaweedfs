@@ -36,6 +36,41 @@ func Follow(ctx context.Context, client filer_pb.FilerClient, clientName, prefix
 	return last, err
 }
 
+const (
+	// filersApart is how far the clocks that the filers on one store stamp their
+	// changes by can be apart. They keep them closer than that.
+	filersApart = time.Second
+	// maxLogLag is how long FollowThroughNow waits for a change that is still
+	// under way. A filer that is gone holds the log of the others back for less.
+	maxLogLag = 5 * time.Minute
+)
+
+// FollowThroughNow is Follow up to the last change that was made before the call,
+// by any of the filers on the store of the one that is asked.
+func FollowThroughNow(ctx context.Context, client filer_pb.FilerClient, clientName, prefix string, sinceNs int64, each func(event *filer_pb.SubscribeMetadataResponse) error) error {
+	var untilNs int64
+	if err := client.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
+		resp, err := c.Ping(ctx, &filer_pb.PingRequest{WithLogTsNs: true})
+		if err != nil {
+			return fmt.Errorf("ask how far the metadata log has come: %w", err)
+		}
+		if untilNs = resp.LogTsNs; untilNs == 0 { // an older filer
+			untilNs = resp.StartTimeNs
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	untilNs += int64(filersApart)
+	waitCtx, cancel := context.WithTimeoutCause(ctx, maxLogLag, fmt.Errorf("a change is under way for more than %v", maxLogLag))
+	defer cancel()
+	if err := waitForSnapshot(waitCtx, client, util.FullPath(prefix), untilNs); err != nil {
+		return fmt.Errorf("wait for the metadata log to come to %v: %w", time.Unix(0, untilNs), err)
+	}
+	_, err := Follow(ctx, client, clientName, prefix, sinceNs, untilNs, each)
+	return err
+}
+
 // subscribe streams the responses of one metadata subscription to each, up to
 // untilNs, or until ctx ends when untilNs is 0. With no end it asks for idle
 // heartbeats, so a caller learns how far the log is read while nothing happens.

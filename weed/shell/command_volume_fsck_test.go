@@ -142,6 +142,15 @@ func (s *stubFilerServer) GetFilerConfiguration(context.Context, *filer_pb.GetFi
 	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets", FilerGroup: s.filerGroup, Signature: s.signature}, nil
 }
 
+func (s *stubFilerServer) Ping(context.Context, *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
+	return &filer_pb.PingResponse{}, nil
+}
+
+// SubscribeMetadata: nothing changes here.
+func (s *stubFilerServer) SubscribeMetadata(*filer_pb.SubscribeMetadataRequest, filer_pb.SeaweedFiler_SubscribeMetadataServer) error {
+	return nil
+}
+
 func (s *stubFilerServer) LookupVolume(ctx context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
 	resp := &filer_pb.LookupVolumeResponse{LocationsMap: make(map[string]*filer_pb.Locations)}
 	for _, vid := range req.VolumeIds {
