@@ -736,9 +736,15 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 	}
 	if movingTo == "" && action != updateSkip && isUntouchedFolder(existingEntry) && getEntryMtimeNs(existingEntry) > getEntryMtimeNs(newEntry) {
 		// The newer folder can be a synced one and the event an old one: only the source tells.
-		if _, _, err = fs.catchUpSource(targetKey, newEntry); err != nil {
+		current, gone, err := fs.catchUpSource(targetKey, newEntry)
+		if err != nil {
 			return true, fmt.Errorf("look up %s on the source: %w", targetKey, err)
 		}
+		if gone || !current.GetIsDirectory() {
+			glog.V(1).Infof("skip stale folder %s, the source no longer has it", targetKey)
+			return true, nil
+		}
+		newEntry = current
 	}
 	// An entry newer than the renamed file is replaced only as inspected: a write
 	// made on the target since fails the update, and the retried event decides again.

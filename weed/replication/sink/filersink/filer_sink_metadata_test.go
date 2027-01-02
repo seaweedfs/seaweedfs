@@ -1221,3 +1221,42 @@ func TestUpdateEntryKeepsNewerFolderWhileTheSourceIsUnreachable(t *testing.T) {
 	require.Error(t, err, "the event has to come again")
 	require.Equal(t, uint32(0o755), target.at("/dst/d").Attributes.FileMode)
 }
+
+// Such a folder gets what the source has now, not what an older event says, also when
+// the source cannot be asked a second time.
+func TestUpdateEntryBringsFolderToTheCurrentSourceVersion(t *testing.T) {
+	folder := func(mtime, commitTsNs int64, mode uint32) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "d", IsDirectory: true, CommitTsNs: commitTsNs, Attributes: &filer_pb.FuseAttributes{Mtime: mtime, Crtime: mtime, FileMode: mode}}
+	}
+	old, replayed := folder(100, 1000, 0o755), folder(100, 2000, 0o700)
+	file := folder(100, 3000, 0o644)
+	file.IsDirectory = false
+
+	for name, tc := range map[string]struct {
+		live *filer_pb.Entry
+		mode uint32
+	}{
+		"chmod since":          {folder(100, 3000, 0o750), 0o750},
+		"removed since":        {nil, 0o755},
+		"replaced by a file":   {file, 0o755},
+		"the event is current": {replayed, 0o700},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lookups := 0
+			target, fs := newMoveCluster(t, func(dir, name string) (*filer_pb.Entry, error) {
+				if lookups++; lookups > 1 {
+					return nil, status.Error(codes.Internal, "the store is down")
+				}
+				if tc.live == nil {
+					return nil, filer_pb.ErrNotFound
+				}
+				return tc.live, nil
+			})
+			target.put("/dst", folder(200, 0, 0o755))
+			_, err := fs.UpdateEntry("/dst/d", old, "/dst", replayed, false, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.mode, target.at("/dst/d").Attributes.FileMode)
+			require.True(t, target.at("/dst/d").IsDirectory)
+		})
+	}
+}
