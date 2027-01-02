@@ -1403,11 +1403,13 @@ fn with_offset_retry(
 }
 
 fn needle_expired(n: &Needle) -> bool {
-    let Some(ttl) = n.ttl.as_ref().filter(|_| n.has_ttl()) else {
-        return false;
-    };
+    n.ttl.as_ref().is_some_and(|ttl| needle_outlived(n, ttl))
+}
+
+/// Whether `n` is past `ttl`, counted from its append time.
+fn needle_outlived(n: &Needle, ttl: &crate::storage::needle::ttl::TTL) -> bool {
     let ttl_minutes = ttl.minutes();
-    if ttl_minutes == 0 || !n.has_last_modified_date() {
+    if !n.has_ttl() || ttl_minutes == 0 || !n.has_last_modified_date() {
         return false;
     }
     let written_at_ns = if n.append_at_ns != 0 {
@@ -1426,20 +1428,12 @@ fn needle_expired(n: &Needle) -> bool {
 }
 
 /// Applies the volume TTL when the volume has one, and otherwise the needle's
-/// own TTL the way reads do.
-fn vacuum_ttl_expired(
-    n: &Needle,
-    volume_ttl: &crate::storage::needle::ttl::TTL,
-    now_secs: u64,
-) -> bool {
-    if !n.has_ttl() {
-        return false;
-    }
-    let ttl_minutes = volume_ttl.minutes();
-    if ttl_minutes == 0 {
+/// own TTL, both counted the way reads do.
+fn vacuum_ttl_expired(n: &Needle, volume_ttl: &crate::storage::needle::ttl::TTL) -> bool {
+    if volume_ttl.minutes() == 0 {
         return needle_expired(n);
     }
-    n.last_modified > 0 && now_secs >= n.last_modified + (ttl_minutes as u64) * 60
+    needle_outlived(n, volume_ttl)
 }
 
 /// What the heartbeat reports about a loaded volume's files.
@@ -1585,10 +1579,6 @@ impl CompactionJob {
 
         // Build new index in memory
         let mut new_nm = CompactNeedleMap::new();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
 
         let mut copied = LiveTally::default();
         let mut expired = LiveTally::default();
@@ -1665,7 +1655,7 @@ impl CompactionJob {
                 continue;
             }
 
-            if vacuum_ttl_expired(&n, &self.super_block.ttl, now) {
+            if vacuum_ttl_expired(&n, &self.super_block.ttl) {
                 expired.add(size);
                 debug!(
                     volume_id = self.id.0,
@@ -16208,46 +16198,33 @@ mod tests {
             n.set_has_last_modified_date();
             n
         };
-        let secs = now.as_secs();
-        assert!(!vacuum_ttl_expired(&Needle::default(), &ttl_1h, secs));
-        assert!(!vacuum_ttl_expired(
-            &ttl_needle(ttl_7d, 3600),
-            &TTL::EMPTY,
-            secs
-        ));
-        assert!(vacuum_ttl_expired(
-            &ttl_needle(ttl_1h, 7200),
-            &TTL::EMPTY,
-            secs
-        ));
+        assert!(!vacuum_ttl_expired(&Needle::default(), &ttl_1h));
+        assert!(!vacuum_ttl_expired(&ttl_needle(ttl_7d, 3600), &TTL::EMPTY));
+        assert!(vacuum_ttl_expired(&ttl_needle(ttl_1h, 7200), &TTL::EMPTY));
         assert!(!vacuum_ttl_expired(
             &ttl_needle(TTL::EMPTY, 172800),
-            &TTL::EMPTY,
-            secs
+            &TTL::EMPTY
         ));
-        assert!(!vacuum_ttl_expired(
-            &ttl_needle(ttl_1h, 1800),
-            &ttl_1h,
-            secs
-        ));
-        assert!(vacuum_ttl_expired(&ttl_needle(ttl_7d, 7200), &ttl_1h, secs));
+        assert!(!vacuum_ttl_expired(&ttl_needle(ttl_1h, 1800), &ttl_1h));
+        assert!(vacuum_ttl_expired(&ttl_needle(ttl_7d, 7200), &ttl_1h));
         let without_append_time = |mut n: Needle| {
             n.append_at_ns = 0;
             n
         };
         assert!(!vacuum_ttl_expired(
             &without_append_time(ttl_needle(ttl_7d, 3600)),
-            &TTL::EMPTY,
-            secs
+            &TTL::EMPTY
         ));
         assert!(vacuum_ttl_expired(
             &without_append_time(ttl_needle(ttl_1h, 7200)),
-            &TTL::EMPTY,
-            secs
+            &TTL::EMPTY
         ));
         let mut far_future = without_append_time(ttl_needle(ttl_1h, 0));
         far_future.last_modified = (1 << 40) - 1;
-        assert!(!vacuum_ttl_expired(&far_future, &TTL::EMPTY, secs));
+        assert!(!vacuum_ttl_expired(&far_future, &TTL::EMPTY));
+        let mut old_modified_time = ttl_needle(ttl_1h, 1800);
+        old_modified_time.last_modified -= 7200;
+        assert!(!vacuum_ttl_expired(&old_modified_time, &ttl_1h));
     }
 
     #[test]
