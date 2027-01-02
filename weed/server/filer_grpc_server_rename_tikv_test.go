@@ -86,7 +86,9 @@ func TestRenameReadsWhatItNeedsAtOnce(t *testing.T) {
 
 // Three records are kept for a hard-linked file. A transaction that changes one of its
 // names reads the name and then these, which are two requests. A link takes three
-// transactions, and the first one of a file finds no records twice.
+// transactions, and the first one of a file finds no records twice. A delete takes
+// two: the one that looks the name up ends when it finds a link, and the one that deletes
+// the name begins once this filer has the lock of the file.
 func TestLinkReadsItsRecordsAtOnce(t *testing.T) {
 	fs, store, reads := countedTikvServer(t)
 	filer.CountLinksForTesting(fs.filer)
@@ -113,7 +115,7 @@ func TestLinkReadsItsRecordsAtOnce(t *testing.T) {
 		{"the delete of a name", func() error {
 			_, err := fs.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: "/a", Name: "g", IsDeleteData: true})
 			return err
-		}, 2},
+		}, 4},
 	} {
 		before := reads.sent.Load()
 		if err := tc.do(); err != nil {

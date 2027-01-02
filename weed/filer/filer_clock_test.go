@@ -402,8 +402,8 @@ func (p *clockTestFiler) Ping(ctx context.Context, _ *filer_pb.PingRequest) (*fi
 	return &filer_pb.PingResponse{StartTimeNs: tsNs}, err
 }
 
-// addTestMasters gives f masters to ask for the time.
-func addTestMasters(t *testing.T, f *Filer, count int) (clocks []*askedClock) {
+// serveTestMasters starts masters to ask for the time.
+func serveTestMasters(t *testing.T, count int) (discovery pb.ServerDiscovery, clocks []*askedClock) {
 	masters := make(map[string]pb.ServerAddress)
 	for range count {
 		master := &clockTestMaster{}
@@ -411,9 +411,25 @@ func addTestMasters(t *testing.T, f *Filer, count int) (clocks []*askedClock) {
 		masters[string(address)] = address
 		clocks = append(clocks, &master.askedClock)
 	}
+	return *pb.NewServiceDiscoveryFromMap(masters), clocks
+}
+
+// addTestMasters gives f, which NewFiler did not make, masters to ask for the time.
+func addTestMasters(t *testing.T, f *Filer, count int) (clocks []*askedClock) {
+	masters, clocks := serveTestMasters(t, count)
 	f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
-	f.MasterClient = wdclient.NewMasterClient(f.GrpcDialOption, "", cluster.FilerType, "self:8888", "", "", *pb.NewServiceDiscoveryFromMap(masters))
+	f.MasterClient = wdclient.NewMasterClient(f.GrpcDialOption, "", cluster.FilerType, "self:8888", "", "", masters)
 	return clocks
+}
+
+// newFilerOfMost returns a filer with three masters whose clocks are ahead of the host's.
+func newFilerOfMost(t *testing.T, ahead time.Duration) *Filer {
+	masters, clocks := serveTestMasters(t, 3)
+	for _, clock := range clocks {
+		clock.Store(int64(ahead))
+	}
+	dialOptions := &DialOptions{Filer: grpc.WithTransportCredentials(insecure.NewCredentials())}
+	return NewFiler(masters, dialOptions, "10.0.0.1:8888", "", "", "", "", 255, nil)
 }
 
 // A filer whose host's clock is far off stamps by the time of the masters and the
@@ -498,11 +514,8 @@ func TestTheKeptClockGoesByTheTimeOfMost(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			store := newStubFilerStore()
 			for _, run := range []string{"first", "second"} {
-				f := NewFiler(pb.ServerDiscovery{}, nil, "10.0.0.1:8888", "", "", "", "", 255, nil)
+				f := newFilerOfMost(t, most)
 				t.Cleanup(func() { close(f.deletionQuit) })
-				for _, clock := range addTestMasters(t, f, 3) {
-					clock.Store(int64(most))
-				}
 				f.SetStore(store)
 				f.StartClock("10.0.0.1:8888", nil)
 				for what, tsNs := range map[string]int64{"start": f.startedTsNs, "stamp": f.LogFenceTsNs()} {
@@ -527,7 +540,7 @@ func TestTheRestoredLogIsFlushedByTheTimeOfMost(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	f := NewFiler(pb.ServerDiscovery{}, nil, "10.0.0.1:8888", "", "", "", "", 255, nil)
+	f := newFilerOfMost(t, most)
 	f.LocalMetaLogBuffer.ShutdownLogBuffer()
 	const logFile = SystemLogDir + "/2026-01-01/00-00.00000001"
 	f.LocalMetaLogBuffer = log_buffer.NewLogBuffer("local", time.Hour, func(_ *log_buffer.LogBuffer, _, stopTime time.Time, _ []byte, _, _ int64) {
@@ -539,9 +552,6 @@ func TestTheRestoredLogIsFlushedByTheTimeOfMost(t *testing.T) {
 		close(f.deletionQuit)
 		f.LocalMetaLogBuffer.ShutdownLogBuffer()
 	})
-	for _, clock := range addTestMasters(t, f, 3) {
-		clock.Store(int64(most))
-	}
 	f.SetStore(store)
 	f.LocalMetaLogBuffer.ForceFlush()
 	f.StartClock("10.0.0.1:8888", nil)
