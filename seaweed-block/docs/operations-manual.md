@@ -1730,7 +1730,8 @@ Holder process exits from v1.1.3 also attempt a [last-exit JSON record](holder-e
   replay, choose and record `--expires-at-ns` before the first attempt.
 - **Non-plain detach** has no request id or handle. Keep the writer stopped and the original holder running while
   inspecting its HEAD and logs for a confirmed seal or abort. Do not interpret a new detach's answer as the original
-  outcome; if neither outcome can be established, preserve diagnostics for investigation.
+  outcome; if neither outcome can be established, preserve diagnostics for investigation. After one that timed out,
+  disconnect the guest before you try again, also if the volume serves again.
 - **`ops chunk cut`** has no request id. Repeat the cut: a later cut gives a later durable point. It does not tell you
   whether the earlier cut committed; for that, check the volume's snapshots and its last cut in status.
 - **`volume stop`**: run the same `sudo /usr/local/bin/sw-block volume stop <volume>` again. Before its cut succeeds
