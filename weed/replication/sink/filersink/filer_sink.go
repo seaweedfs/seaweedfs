@@ -736,11 +736,12 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 	}
 	// An entry newer than the renamed file is replaced only as inspected: a write
 	// made on the target since fails the update, and the retried event decides again.
-	// That holds for the linked file such an entry becomes too, whatever its mtime.
+	// That holds for the linked file such an entry becomes too, whatever its mtime,
+	// and for a folder that is updated because nobody has changed it.
 	renamedMtimeNs := getEntryMtimeNs(newEntry)
 	var condition *filer_pb.WriteCondition
 	asInspected := func(existing *filer_pb.Entry) *filer_pb.WriteCondition {
-		if movingTo == "" || condition == nil && getEntryMtimeNs(existing) <= renamedMtimeNs {
+		if movingTo == "" && !isUntouchedFolder(existing) || movingTo != "" && condition == nil && getEntryMtimeNs(existing) <= renamedMtimeNs {
 			return nil
 		}
 		return &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
@@ -1242,8 +1243,8 @@ func chooseUpdateAction(existing, oldEntry, incoming *filer_pb.Entry) updateActi
 // set on such a folder, even later, can be older. A chmod or chown moves the ctime.
 func isUntouchedFolder(entry *filer_pb.Entry) bool {
 	attr := entry.GetAttributes()
-	ctime, _ := filer.CtimeOf(attr)
-	return entry.GetIsDirectory() && len(entry.GetExtended()) == 0 && attr.GetMtime() == attr.GetCrtime() && ctime == attr.GetCrtime()
+	ctime, ctimeNs := filer.CtimeOf(attr) // the creation time has no nanoseconds
+	return entry.GetIsDirectory() && len(entry.GetExtended()) == 0 && attr.GetMtime() == attr.GetCrtime() && ctime == attr.GetCrtime() && ctimeNs == attr.GetMtimeNs()
 }
 
 // holdsOwnManifest reports a manifest the destination made itself: a copy of a

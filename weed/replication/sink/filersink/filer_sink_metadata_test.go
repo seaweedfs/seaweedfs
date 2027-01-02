@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -1147,6 +1148,8 @@ func TestUpdateEntryReachesFolderTheTargetMadeAsParent(t *testing.T) {
 	changed.Extended = map[string][]byte{"xattr-user.a": []byte("b")}
 	chmodded := folder(200, 200, 0o750)
 	chmodded.Attributes.Ctime = 300
+	sameSecond := folder(200, 200, 0o750)
+	sameSecond.Attributes.MtimeNs, sameSecond.Attributes.Ctime, sameSecond.Attributes.CtimeNs = 100, 200, 900
 
 	for name, tc := range map[string]struct {
 		existing *filer_pb.Entry
@@ -1155,6 +1158,7 @@ func TestUpdateEntryReachesFolderTheTargetMadeAsParent(t *testing.T) {
 		"made as a parent":      {folder(200, 200, 0o755), 1},
 		"changed on the target": {folder(300, 200, 0o755), 0},
 		"chmod on the target":   {chmodded, 0},
+		"chmod right after":     {sameSecond, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dst, dstAddr := startRecordingFiler(t, tc.existing)
@@ -1176,4 +1180,27 @@ func TestUpdateEntryReachesFolderTheTargetMadeAsParent(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A chmod on the target between the look at such a folder and its update stays.
+func TestUpdateEntryKeepsFolderChangedMeanwhile(t *testing.T) {
+	folder := func(mtime int64, mode uint32) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "d", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: mtime, Crtime: mtime, FileMode: mode}}
+	}
+	chmodded := folder(200, 0o750)
+	chmodded.Attributes.Ctime = 300
+	old, changed := folder(100, 0o755), folder(100, 0o700)
+
+	var target *moveCluster
+	target, fs := newMoveCluster(t, func(dir, name string) (*filer_pb.Entry, error) {
+		target.put("/dst", chmodded) // the sink asks the source in between
+		return changed, nil
+	})
+	target.put("/dst", folder(200, 0o755))
+	_, err := fs.UpdateEntry("/dst/d", old, "/dst", changed, false, nil)
+	require.Error(t, err, "the event has to come again")
+	require.Equal(t, uint32(0o750), target.at("/dst/d").Attributes.FileMode)
+	_, err = fs.UpdateEntry("/dst/d", old, "/dst", changed, false, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint32(0o750), target.at("/dst/d").Attributes.FileMode)
 }
