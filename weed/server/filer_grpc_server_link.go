@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -159,6 +160,10 @@ func (fs *FilerServer) awaitLinkSource(ctx context.Context, path util.FullPath, 
 	if !waitFor(ctx, ownerEventsCatchUpCap, func() bool {
 		if stored, err := fs.filer.Store.FindEntry(ctx, path); err == nil && stored.CommitTsNs >= commitTsNs {
 			return true
+		}
+		// The sender may be in the ring already, and not be followed yet.
+		if fs.filer.Dlm != nil && slices.ContainsFunc(fs.filer.Dlm.LockRing.GetSnapshot(), func(member pb.ServerAddress) bool { return !ma.HasPeer(member) }) {
+			return false
 		}
 		isPeerKnown, through := ma.HasRemotePeers(), ma.ReplayedThroughTsNs()
 		return through >= commitTsNs && (through != math.MaxInt64 || isPeerKnown)

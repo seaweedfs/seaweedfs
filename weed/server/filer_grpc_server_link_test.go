@@ -584,6 +584,12 @@ func TestLinkOfAChangeThatDoesNotArrive(t *testing.T) {
 	if code := wait(); code != codes.Unavailable {
 		t.Errorf("no other filer is known: %v, want Unavailable", code)
 	}
+	sharing := pb.ServerAddress("127.0.0.1:1.1")
+	ma.TrackPeerForTesting(sharing)
+	ma.ReportPeerReplayedForTesting(sharing, math.MaxInt64)
+	if code := wait(); code != codes.Unavailable {
+		t.Errorf("the sender is not followed yet: %v, want Unavailable", code)
+	}
 	ma.TrackPeerForTesting(c.addrA)
 	ma.ReportPeerWatermarksForTesting(c.addrA, committed+1, 0)
 	ma.ReportPeerReplayedForTesting(c.addrA, committed-1)
