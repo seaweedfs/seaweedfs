@@ -2613,10 +2613,10 @@ func (e *EmbeddedIamApi) CreateServiceAccount(s3cfg *iam_pb.S3ApiConfiguration, 
 		AccessKeyId:      accessKeyId,
 		SecretAccessKey:  &secretAccessKey,
 		Status:           iamAccessKeyStatusActive,
-		CreateDate:       now.Format(time.RFC3339),
+		CreateDate:       now.UTC().Format(time.RFC3339),
 	}
 	if expiration > 0 {
-		expStr := time.Unix(expiration, 0).Format(time.RFC3339)
+		expStr := time.Unix(expiration, 0).UTC().Format(time.RFC3339)
 		resp.CreateServiceAccountResult.ServiceAccount.Expiration = &expStr
 	}
 
@@ -2679,10 +2679,10 @@ func (e *EmbeddedIamApi) ListServiceAccounts(s3cfg *iam_pb.S3ApiConfiguration, v
 			Description:      sa.Description,
 			AccessKeyId:      sa.Credential.AccessKey,
 			Status:           status,
-			CreateDate:       time.Unix(sa.CreatedAt, 0).Format(time.RFC3339),
+			CreateDate:       time.Unix(sa.CreatedAt, 0).UTC().Format(time.RFC3339),
 		}
 		if sa.Expiration > 0 {
-			expStr := time.Unix(sa.Expiration, 0).Format(time.RFC3339)
+			expStr := time.Unix(sa.Expiration, 0).UTC().Format(time.RFC3339)
 			info.Expiration = &expStr
 		}
 		resp.ListServiceAccountsResult.ServiceAccounts = append(resp.ListServiceAccountsResult.ServiceAccounts, info)
@@ -2715,10 +2715,10 @@ func (e *EmbeddedIamApi) GetServiceAccount(s3cfg *iam_pb.S3ApiConfiguration, val
 				Description:      sa.Description,
 				AccessKeyId:      sa.Credential.AccessKey,
 				Status:           status,
-				CreateDate:       time.Unix(sa.CreatedAt, 0).Format(time.RFC3339),
+				CreateDate:       time.Unix(sa.CreatedAt, 0).UTC().Format(time.RFC3339),
 			}
 			if sa.Expiration > 0 {
-				expStr := time.Unix(sa.Expiration, 0).Format(time.RFC3339)
+				expStr := time.Unix(sa.Expiration, 0).UTC().Format(time.RFC3339)
 				resp.GetServiceAccountResult.ServiceAccount.Expiration = &expStr
 			}
 			return resp, nil
