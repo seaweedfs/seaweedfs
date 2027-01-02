@@ -396,7 +396,7 @@ func (r *realNVMeUtil) sys() string {
 	return r.sysRoot
 }
 
-func (r *realNVMeUtil) Connect(ctx context.Context, transport FrontendTransport, addr, nqn string) error {
+func (r *realNVMeUtil) Connect(ctx context.Context, transport FrontendTransport, addr, nqn string, replicated bool) error {
 	transport = normalizeFrontendTransport(ProtocolNVMe, transport)
 	if transport != FrontendTransportTCP && transport != FrontendTransportRDMA {
 		return fmt.Errorf("invalid NVMe transport %q; want tcp or rdma", transport)
@@ -406,9 +406,14 @@ func (r *realNVMeUtil) Connect(ctx context.Context, transport FrontendTransport,
 		return err
 	}
 	identity := nodeNVMeHostIdentity(r.nodeID)
-	cmd := exec.CommandContext(ctx, "nvme", "connect", "-t", string(transport), "-a", host, "-s", port, "-n", nqn,
-		"--hostnqn", identity.nqn, "--hostid", identity.id)
-	out, err := cmd.CombinedOutput()
+	args := []string{"connect", "-t", string(transport), "-a", host, "-s", port, "-n", nqn, "--hostnqn", identity.nqn, "--hostid", identity.id}
+	if replicated {
+		// docs/operator-guide.md, "Host connect settings". The kernel's own
+		// are 600 and 10. A single replica serves again at this address or
+		// nowhere, so that volume keeps the longer wait.
+		args = append(args, "--ctrl-loss-tmo=180", "--reconnect-delay=2")
+	}
+	out, err := exec.CommandContext(ctx, "nvme", args...).CombinedOutput()
 	if err != nil {
 		if nvmeConnectAlreadyConnected(string(out)) {
 			return nil

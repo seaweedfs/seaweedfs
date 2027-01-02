@@ -130,6 +130,7 @@ type mockNVMeUtil struct {
 	pathStates                map[string]string // path key -> state; "live" when absent
 	calls                     []string
 	connectTransports         []FrontendTransport
+	connectReplicated         []bool
 	afterConnect              func() // runs after Connect, whatever its result
 	nativeMultipathOff        bool   // NativeMultipath answers false
 	nativeMultipathErr        error
@@ -148,12 +149,13 @@ func newMockNVMeUtil() *mockNVMeUtil {
 	}
 }
 
-func (m *mockNVMeUtil) Connect(_ context.Context, transport FrontendTransport, addr, nqn string) error {
+func (m *mockNVMeUtil) Connect(_ context.Context, transport FrontendTransport, addr, nqn string, replicated bool) error {
 	if m.afterConnect != nil {
 		defer m.afterConnect()
 	}
 	m.calls = append(m.calls, "connect:"+addr+":"+nqn)
 	m.connectTransports = append(m.connectTransports, transport)
+	m.connectReplicated = append(m.connectReplicated, replicated)
 	if m.connectErr != nil {
 		if m.connectCreatesPathOnError {
 			m.connected[nqn] = true
@@ -1601,6 +1603,9 @@ func TestMountedNVMeReconnectOwner_ReplacesSingleRDMAEndpoint(t *testing.T) {
 	}
 	if len(mn.connectTransports) != 1 || mn.connectTransports[0] != FrontendTransportRDMA {
 		t.Fatalf("connect transports=%v want [rdma]", mn.connectTransports)
+	}
+	if mn.connectReplicated[0] {
+		t.Error("a single-replica volume is connected again as a replicated one")
 	}
 	if !mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportRDMA, newAddr)] ||
 		mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportRDMA, oldAddr)] {

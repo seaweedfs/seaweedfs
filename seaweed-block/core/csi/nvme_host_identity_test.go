@@ -9,11 +9,21 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 )
 
-// connectedAs runs Connect of the production node server for nodeID against a
-// fake nvme binary and returns the identity it was given.
+// connectedAs returns the identity that the node server for nodeID connects with.
 func connectedAs(t *testing.T, nodeID string) nvmeHostIdentity {
+	t.Helper()
+	got := connectArgs(t, nodeID, false)
+	return nvmeHostIdentity{nqn: got[10], id: got[12]}
+}
+
+// connectArgs runs Connect of the production node server for nodeID against a
+// fake nvme binary. It returns what that was given, and checks all but the
+// identity.
+func connectArgs(t *testing.T, nodeID string, replicated bool) []string {
 	t.Helper()
 	bin := t.TempDir()
 	args := filepath.Join(bin, "args")
@@ -22,7 +32,7 @@ func connectedAs(t *testing.T, nodeID string) nvmeHostIdentity {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
-	if err := NewDefaultNodeServer(nodeID, "").nvmeUtil.Connect(context.Background(), FrontendTransportTCP, "10.0.0.1:4420", nvmeSubsysNQN); err != nil {
+	if err := NewDefaultNodeServer(nodeID, "").nvmeUtil.Connect(context.Background(), FrontendTransportTCP, "127.0.0.1:4420", nvmeSubsysNQN, replicated); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(args)
@@ -30,7 +40,10 @@ func connectedAs(t *testing.T, nodeID string) nvmeHostIdentity {
 		t.Fatal(err)
 	}
 	got := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
-	want := []string{"connect", "-t", "tcp", "-a", "10.0.0.1", "-s", "4420", "-n", nvmeSubsysNQN, "--hostnqn", "", "--hostid", ""}
+	want := []string{"connect", "-t", "tcp", "-a", "127.0.0.1", "-s", "4420", "-n", nvmeSubsysNQN, "--hostnqn", "", "--hostid", ""}
+	if replicated {
+		want = append(want, "--ctrl-loss-tmo=180", "--reconnect-delay=2") // docs/operator-guide.md, "Host connect settings"
+	}
 	if len(got) != len(want) {
 		t.Fatalf("nvme ran with %q", got)
 	}
@@ -39,7 +52,28 @@ func connectedAs(t *testing.T, nodeID string) nvmeHostIdentity {
 			t.Fatalf("nvme ran with %q", got)
 		}
 	}
-	return nvmeHostIdentity{nqn: got[10], id: got[12]}
+	return got
+}
+
+// A replicated volume has another primary soon, so its host gives up on the
+// old address sooner. A single replica comes back there or nowhere.
+func TestOnlyAReplicatedVolumeIsGivenUpSoonerThanTheKernelWould(t *testing.T) {
+	connectArgs(t, "node-a", true)
+	connectArgs(t, "node-a", false)
+	for factor, want := range map[string]bool{"1": false, "3": true} {
+		mn := newMockNVMeUtil()
+		_, err := newTestNodeWithNVMe(newMockISCSIUtil(), mn, newMockMountUtil()).NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+			VolumeId: "v1", StagingTargetPath: t.TempDir(), VolumeCapability: testVolumeCapability(),
+			VolumeContext:  map[string]string{"replicationFactor": factor},
+			PublishContext: map[string]string{"protocol": "nvme", "nvmeAddr": "127.0.0.1:4420", "nqn": nvmeSubsysNQN},
+		})
+		if err != nil {
+			t.Fatalf("with %s replicas: %v", factor, err)
+		}
+		if len(mn.connectReplicated) != 1 || mn.connectReplicated[0] != want {
+			t.Errorf("with %s replicas connected as replicated: %v, want [%v]", factor, mn.connectReplicated, want)
+		}
+	}
 }
 
 func TestEachNodeConnectsWithItsOwnNVMeHostIdentity(t *testing.T) {
