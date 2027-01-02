@@ -487,9 +487,8 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 		}
 	}
 
-	stats.VolumeServerVolumeGauge.WithLabelValues(v.Collection, "volume").Inc()
-
 	if err == nil {
+		stats.VolumeServerVolumeGauge.WithLabelValues(v.Collection, "volume").Inc()
 		hasLoadedVolume = true
 	}
 

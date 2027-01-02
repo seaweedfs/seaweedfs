@@ -77,8 +77,25 @@ replicas running and logs `has replicas in Kubernetes and no record here` once
 for each volume. Until it runs on its own directory again, no host can attach
 those volumes, they have no failover, and no replica of a new volume starts.
 Never start it on an older copy of the directory
-([why](../../docs/volume-lifecycle.md#do-not)): for a volume that is in the copy
-it takes the replicas of that time for the right ones, and ends the others.
+([why](../../docs/volume-lifecycle.md#do-not)). It ends no replica then, but it
+can hand out epochs that were already used.
+
+Blockmaster ends a replica only after it has deleted that volume itself, since it
+started. Any other Deployment that is not planned stays, is named in the log once,
+and until it is gone no replica of any volume starts. What to do about it:
+
+- Blockmaster runs on a wrong, empty or older directory: start it on the
+  directory that has the volumes.
+- The volume was deleted, but just before blockmaster stopped, or while it had no
+  record of it, or the volume was from before there was a `--layout-id`: delete
+  the Deployment.
+- The volume has a record, but not this replica, for example after it was moved:
+  look first where it runs now. Delete the Deployment only if it is not the one in
+  use.
+
+It looks only at the namespace of the release (`--launcher-namespace`). To
+change it, stop blockmaster, move or delete the old Deployments, and start it with
+the new one: a new volume can get their ports.
 
 Install into the namespace that holds the TLS Secrets:
 

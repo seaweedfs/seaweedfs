@@ -7,13 +7,12 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
 // refusingEcShardPeer has every shard, on a disk that hangs.
@@ -44,9 +43,7 @@ func TestScrubEcVolumeWhileALocalDiskHangs(t *testing.T) {
 	for id := erasure_coding.ShardId(0); id < erasure_coding.TotalShardsCount; id++ {
 		require.NoError(t, store.MountEcShards("", vid, id, ""))
 	}
-	ecVolume, _ := store.Locations[0].FindEcVolume(vid)
-	seedShardLocations(ecVolume, pb.ServerAddress("127.0.0.1:1.1"))
-	ecVolume.ShardLocations[0] = nil
+	giveMaster(t, store, "127.0.0.1:1.1")
 
 	hangDisk(t, hanging)
 	for _, mode := range walkScrubModes {
@@ -59,14 +56,17 @@ func TestScrubEcVolumeWhileALocalDiskHangs(t *testing.T) {
 
 func TestScrubEcVolumeWhileThePeerDiskHangs(t *testing.T) {
 	store := newTestStore(t, 1)
-	store.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
 	const vid = needle.VolumeId(7)
-	_, ecVolume, _ := mountEcShardRange(t, store, vid, 1, erasure_coding.TotalShardsCount)
+	mountEcShardRange(t, store, vid, 1, erasure_coding.TotalShardsCount)
 	refusing := startEcShardPeer(t, refusingEcShardPeer{})
 	without := startEcShardPeer(t, volume_server_pb.UnimplementedVolumeServerServer{})
+	master := giveMaster(t, store, without)
 	for _, holders := range [][]pb.ServerAddress{{refusing}, {refusing, without}, {without, refusing}} {
-		seedShardLocations(ecVolume, without)
-		ecVolume.ShardLocations[0] = holders
+		var locations []*master_pb.Location
+		for _, holder := range holders {
+			locations = append(locations, peerLocation(t, holder))
+		}
+		master.shard0.Store(&locations)
 		for _, mode := range walkScrubModes {
 			_, brokenShards, errs := store.ScrubEcVolume(vid, mode, false)
 			require.Empty(t, brokenShards, mode)
@@ -75,7 +75,7 @@ func TestScrubEcVolumeWhileThePeerDiskHangs(t *testing.T) {
 		}
 	}
 
-	seedShardLocations(ecVolume, without)
+	master.shard0.Store(nil)
 	for _, mode := range walkScrubModes {
 		_, brokenShards, _ := store.ScrubEcVolume(vid, mode, false)
 		assertOnlyBrokenShard(t, mode.String(), brokenShards, 0)
@@ -85,10 +85,11 @@ func TestScrubEcVolumeWhileThePeerDiskHangs(t *testing.T) {
 // A recovery that a peer refuses a shard leaves its location to the reads after it.
 func TestRecoverKeepsTheLocationOfARefusedShard(t *testing.T) {
 	store := newTestStore(t, 1)
-	store.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
 	const vid = needle.VolumeId(7)
 	_, ecVolume, n := mountEcShardRange(t, store, vid, 5, erasure_coding.TotalShardsCount)
-	seedShardLocations(ecVolume, startEcShardPeer(t, refusingEcShardPeer{}))
+	refusing := startEcShardPeer(t, refusingEcShardPeer{})
+	seedShardLocations(ecVolume, refusing)
+	giveMaster(t, store, refusing)
 
 	_, _, err := store.recoverOneRemoteEcShardInterval(n.Id, ecVolume, 0, make([]byte, 8), 0)
 	require.ErrorIs(t, err, backend.ErrDiskHangs)
@@ -98,4 +99,5 @@ func TestRecoverKeepsTheLocationOfARefusedShard(t *testing.T) {
 	_, brokenShards, errs := store.ScrubEcVolume(vid, volume_server_pb.VolumeScrubMode_READS, false)
 	require.Empty(t, brokenShards)
 	require.NotEmpty(t, errs)
+	require.ErrorContains(t, errs[0], backend.ErrDiskHangs.Error())
 }

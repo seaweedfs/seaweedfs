@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -19,11 +20,15 @@ type lateWriteStore struct {
 	path             util.FullPath
 	locks            bool
 	write            func()
-	at, calls        int
+	at               int
+	mu               sync.Mutex // a rename looks at several folders at once
+	calls            int
 	waiting, blocked bool
 }
 
 func (s *lateWriteStore) step() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.calls++; s.calls == s.at {
 		s.waiting = true
 	}
@@ -50,7 +55,9 @@ func (s *lateWriteStore) DeleteEntry(ctx context.Context, p util.FullPath) error
 
 func (s *lateWriteStore) FindEntry(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
 	s.step()
+	s.mu.Lock()
 	s.blocked = s.blocked || s.locks && p == s.path && filer.LockedRead(ctx)
+	s.mu.Unlock()
 	return s.racingStore.FindEntry(ctx, p)
 }
 
@@ -62,6 +69,8 @@ func (s *lateWriteStore) ListDirectoryPrefixedEntries(ctx context.Context, dir u
 func (s *lateWriteStore) CommitTransaction(ctx context.Context) error {
 	s.step()
 	err := s.racingStore.CommitTransaction(ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.blocked = false; s.waiting {
 		s.waiting = false
 		s.write()

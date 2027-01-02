@@ -41,7 +41,7 @@ metadata:
 	result, err := ReconcileBlockVolumeDeployments(context.Background(), ReconcileDeploymentsInput{
 		Namespace: "default",
 		Desired:   []RenderedManifest{desired},
-		Existing: []DeploymentIdentity{
+		Delete: []DeploymentIdentity{
 			{
 				Namespace: "default",
 				Name:      "sw-blockvolume-pvc-old-r1",
@@ -65,6 +65,29 @@ metadata:
 	}
 	if result.Applied != 1 || result.Deleted != 1 || result.Skipped != 0 {
 		t.Fatalf("result=%+v", result)
+	}
+}
+
+// Who passes a plain list of what is there, and a plan that is empty or lacks one
+// of them, has not said that anything may go.
+func TestK8sReconciler_DeletesNothingBecauseThePlanLacksIt(t *testing.T) {
+	var existing []DeploymentIdentity
+	var plan []RenderedManifest
+	for _, volume := range []string{"pvc-a", "pvc-b"} {
+		name := workloadName(volume, "r1")
+		existing = append(existing, DeploymentIdentity{Namespace: "default", Name: name, UID: "u", ResourceVersion: "1",
+			Labels: map[string]string{LabelApp: AppBlockVolume, LabelVolume: volume, LabelReplica: "r1"}})
+		plan = append(plan, RenderedManifest{Name: name, YAML: []byte("kind: Deployment\nmetadata:\n  name: " + name + "\n  namespace: default\n  labels:\n    app: " + AppBlockVolume +
+			"\n    " + LabelVolume + ": " + volume + "\n    " + LabelReplica + ": r1\n")})
+	}
+	for what, desired := range map[string][]RenderedManifest{"an empty plan": nil, "a plan that lacks pvc-b": plan[:1]} {
+		client := &recordingDeploymentClient{}
+		if _, err := ReconcileBlockVolumeDeployments(context.Background(), ReconcileDeploymentsInput{Namespace: "default", Desired: desired, Existing: existing, Client: client}); err != nil {
+			t.Fatal(err)
+		}
+		if len(client.deleted)+len(client.applied) != 0 {
+			t.Errorf("%s: deleted %v, applied %v, want nothing", what, client.deleted, client.applied)
+		}
 	}
 }
 
@@ -164,7 +187,7 @@ func TestK8sReconciler_SkipsUnownedOrAmbiguousDeployments(t *testing.T) {
 	client := &recordingDeploymentClient{}
 	result, err := ReconcileBlockVolumeDeployments(context.Background(), ReconcileDeploymentsInput{
 		Namespace: "default",
-		Existing: []DeploymentIdentity{
+		Delete: []DeploymentIdentity{
 			{
 				Namespace: "default",
 				Name:      "user-app",

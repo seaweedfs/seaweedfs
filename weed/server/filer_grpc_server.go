@@ -418,17 +418,18 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 
 	// Evaluate the optional precondition against the current entry while the
 	// path lock is held, so the check and the write are atomic on this filer.
-	// The fetched entry is then handed to CreateEntry below so it does not look
-	// the same path up again under the lock. A transactional create always
-	// looks here: only a lookup outside a transaction removes an expired entry.
+	// What it finds is then handed to CreateEntry below so it does not look
+	// the same path up again under the lock. A transactional create looks for
+	// itself, and that can be enough.
 	var existing *filer.Entry
-	if conditionIsSet(req.Condition) || scopeKeepOnly(ctx) || transactional {
-		current, findErr := fs.filer.FindEntry(ctx, fullpath)
+	nothingThere := false
+	if transactional && !fs.transactionSeesToIt(ctx, req, fullpath) || !transactional && (conditionIsSet(req.Condition) || scopeKeepOnly(ctx)) {
+		current, nothing, findErr := fs.filer.FindEntryForCreate(ctx, fullpath)
 		if findErr != nil && findErr != filer_pb.ErrNotFound {
 			return &filer_pb.CreateEntryResponse{}, fmt.Errorf("CreateEntry condition check %s: %w", fullpath, findErr)
 		}
 		if findErr == filer_pb.ErrNotFound {
-			current = nil
+			current, nothingThere = nil, nothing
 		}
 		// Another filer may be writing the hard-linked file: the condition is
 		// checked on what it leaves, not on what this create would wait behind.
@@ -461,9 +462,9 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	// those of the entry actually replaced.
 	if !routed && fs.filer.RefusesConflictingCommits(ctx, fullpath) {
 		current := existing
-		if !scopeKeepOnly(ctx) {
+		if !scopeKeepOnly(ctx) && !nothingThere {
 			var findErr error
-			if current, findErr = fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
+			if current, nothingThere, findErr = fs.filer.FindEntryForCreate(filer.WithoutRemoteFetch(ctx), fullpath); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 				return &filer_pb.CreateEntryResponse{}, fmt.Errorf("CreateEntry %s: %w", fullpath, findErr)
 			}
 		}
@@ -546,10 +547,16 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	newEntry.Chunks = chunks
 	// Another filer may have deleted or renamed the directory without this one's
 	// locks, and a mount that asks to skip the parents hears of it later still.
-	// Looked up beside the write, the directory does not hold up the create.
+	// Looked up beside the write, the directory does not hold up the create. But a
+	// filer on the same store can take it away until the entry is stored, and not
+	// see the entry (keepFolderWrittenTo). Then only a look after the write tells.
 	var directoryMissing func() bool
 	if existing == nil && req.SkipCheckParentDirectory {
-		directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
+		if fs.ringPeerSharesStore() {
+			directoryMissing = func() bool { return fs.lookUpDirectoryOf(ctx, fullpath)() }
+		} else {
+			directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
+		}
 	}
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
 	var takenAway []*filer.Entry
@@ -558,6 +565,9 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	if transactional {
 		_, createErr = fs.createEntryInTransaction(ctx, req, newEntry, existing, so.MaxFileNameLength)
 	} else {
+		if nothingThere && len(req.Entry.GetChunks()) < filer.SmallChunkManifestBatch { // else they took a while to fold
+			ctx = filer.WithNothingAt(ctx, fullpath)
+		}
 		createErr = fs.filer.CreateEntry(ctx, newEntry, existing, req.OExcl, req.IsFromOtherCluster, req.Signatures, req.SkipCheckParentDirectory, so.MaxFileNameLength)
 	}
 
@@ -613,6 +623,17 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	return
 }
 
+// transactionSeesToIt reports whether the create of path needs no lookup before its store
+// transaction: any entry there has it refused, always with the same answer. Under a
+// write-once rule the answer depends on the entry, and chunks would be folded for nothing.
+func (fs *FilerServer) transactionSeesToIt(ctx context.Context, req *filer_pb.CreateEntryRequest, path util.FullPath) bool {
+	if isPathScoped(ctx) || fs.filer.IsUnderRemoteMount(path) || fs.filer.FilerConf.MatchStorageRule(string(path)).GetWorm() ||
+		len(req.Entry.GetChunks()) >= filer.SmallChunkManifestBatch {
+		return false
+	}
+	return req.OExcl && !conditionIsSet(req.Condition) || !req.OExcl && onlyIfNotExists(req.Condition)
+}
+
 // lookUpDirectoryOf starts to look for the directory of path. The returned func
 // waits for the answer and tells whether the directory is missing.
 func (fs *FilerServer) lookUpDirectoryOf(ctx context.Context, path util.FullPath) (missing func() bool) {
@@ -666,7 +687,11 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 		}
 		stamp, parents = 0, nil
 	}
+	runs := 0
 	attempt := func(ctx context.Context) error {
+		if runs++; runs > 1 {
+			fs.filer.NoteLinkConflict(requested.HardLinkId)
+		}
 		release()
 		*newEntry = requested
 		newEntry.Extended = maps.Clone(requested.Extended)
@@ -1423,12 +1448,15 @@ func (fs *FilerServer) checkMutationCondition(ctx context.Context, m, removal *f
 	if target == "" {
 		target = mutationPath(m)
 	}
-	current, err := fs.filer.FindEntry(ctx, target)
+	current, nothing, err := fs.filer.FindEntryForCreate(ctx, target)
 	if err != nil && err != filer_pb.ErrNotFound {
 		return ctx, release, filer_pb.FilerError_OK, fmt.Errorf("condition check %s: %w", target, err)
 	}
 	if err == filer_pb.ErrNotFound {
 		current = nil
+	}
+	if nothing {
+		ctx = filer.WithNothingAt(ctx, target)
 	}
 	if held, current, release, err = fs.filer.HoldLinkOfName(ctx, target, current); err != nil {
 		return ctx, release, filer_pb.FilerError_OK, fmt.Errorf("condition check %s: %w", target, err)
@@ -2399,7 +2427,11 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	var newEntry *filer.Entry
 	var stamp int64
 	var unchanged bool
+	runs := 0
 	uncertain, err := fs.runEntryTransaction(ctx, lockPath, func(ctx context.Context) error {
+		if runs++; runs > 1 {
+			fs.filer.NoteLinkConflict(req.Entry.HardLinkId)
+		}
 		fs.filer.ReleaseEntryCommitTsNs(stamp)
 		stamp = 0
 		if transactional {
@@ -2469,7 +2501,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 // entryUpdateAttempts bounds how often an entry update, a routed create or a
 // conditional delete runs its transaction while the store refuses the commit
 // for a concurrent write to the entry.
-const entryUpdateAttempts = 5
+const entryUpdateAttempts = filer.ConflictAttempts
 
 // runEntryTransaction retries known conflicts on capable stores and calls
 // attempt directly elsewhere. On error, uncertain is true if writes from
@@ -2498,7 +2530,7 @@ func (fs *FilerServer) runEntryTransaction(ctx context.Context, path util.FullPa
 			return committedMaybe, err
 		}
 		glog.V(0).InfofCtx(ctx, "update %s: running it again (%d of %d) after a concurrent write: %v", path, n+1, entryUpdateAttempts, err)
-		time.Sleep(time.Duration(n) * 10 * time.Millisecond)
+		filer.WaitAfterConflict(n)
 	}
 }
 

@@ -50,6 +50,11 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 		return code
 	}
 
+	parentEntry, _, code := wfs.maybeLoadEntry(context.Background(), dirFullPath)
+	if code != fuse.OK {
+		return code
+	}
+
 	entryFullPath := dirFullPath.Child(name)
 
 	// Pre-allocate the mount's local inode and stamp it into the create
@@ -74,6 +79,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 		},
 	}
 
+	inheritGroup(parentEntry, newEntry)
 	wfs.markIndexed(newEntry.Attributes)
 	wfs.mapPbIdFromLocalToFiler(newEntry)
 	// Defer restoring to local uid/gid AFTER the entry is sent to the filer

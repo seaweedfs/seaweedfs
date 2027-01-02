@@ -941,3 +941,41 @@ func TestRenameWithACountFromBeforeAnUnlink(t *testing.T) {
 		})
 	}
 }
+
+// Filers on a store that refuses conflicting commits take the lock of a linked file once
+// two of them have met at it, and go without again some time later.
+func TestLockOfALinkedFileIsForThoseThatMeet(t *testing.T) {
+	store := newVersionedStore()
+	met := linkedFile(t, store.stubFilerStore, "/d/a", "/d/b", "/d/c", "/d/d", "/d/e")
+	linkedFile(t, store.stubFilerStore, "/d/x", "/d/y")
+	f, _ := newTestFilerWithStubStore(t)
+	f.Store = countingWrapper(store)
+	var locked []string
+	f.SetLinkLock(func(_ context.Context, id HardLinkId) (func(), func() bool, error) {
+		locked = append(locked, string(id))
+		return func() {}, func() bool { return true }, nil
+	})
+	ctx := context.Background()
+	unlink := func(p util.FullPath) {
+		t.Helper()
+		require.NoError(t, f.DeleteEntryMetaAndData(ctx, p, false, false, true, false, nil, time.Time{}))
+	}
+
+	unlink("/d/a")
+	require.Empty(t, locked, "nobody else was there")
+	ran := store.once(t, "k"+string(met), func() error { return countingWrapper(store).DeleteEntry(ctx, "/d/b") })
+	unlink("/d/c")
+	require.True(t, *ran)
+	require.Equal(t, int32(2), linkCount(t, store.stubFilerStore, met))
+
+	locked = nil
+	unlink("/d/x")
+	require.Empty(t, locked, "another file")
+	unlink("/d/d")
+	require.Equal(t, []string{string(met)}, locked)
+
+	locked = nil
+	f.Store.(*FilerStoreWrapper).contendedLinks.until[string(met)] = time.Now()
+	unlink("/d/e")
+	require.Empty(t, locked, "the last conflict was long ago")
+}

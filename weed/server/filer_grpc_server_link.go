@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -32,6 +33,9 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 
 	// The file's updates go to its write owner, whose store has them first.
 	if req.IsMoved {
+		if err := fs.awaitLinkSource(ctx, oldPath, req.OldCommitTsNs); err != nil {
+			return nil, err
+		}
 		if err := fs.awaitForwarderEvents(ctx, entryRouteKey(oldPath), func() bool {
 			return fs.lacksEntry(ctx, util.FullPath(req.NewDirectory)) || fs.lacksEntry(ctx, oldPath) || !fs.lacksEntry(ctx, newPath)
 		}); err != nil {
@@ -41,7 +45,12 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 		var ownerResp *filer_pb.LinkEntryResponse
 		key := entryRouteKey(oldPath)
 		if handled, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
-			req.IsMoved = true
+			req.IsMoved, req.OldCommitTsNs = true, 0
+			if fs.ownerKeepsOwnStore(key) {
+				if stored, e := fs.filer.Store.FindEntry(ctx, oldPath); e == nil {
+					req.OldCommitTsNs = stored.CommitTsNs
+				}
+			}
 			return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
 				forwarded, e := client.LinkEntry(fs.withCallerAuthContext(ctx), req)
 				if e != nil {
@@ -55,6 +64,16 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 			return ownerResp, err
 		}
 	}
+
+	// One at a time for each file. A link changes the entry of the file and the count of
+	// its names, so those that are made at the same time would have each other start over,
+	// until some give up.
+	fs.linkLockOnce.Do(fs.makeLinkLocks)
+	lock, err := waitForLock(ctx, fs.linkQueues, "LinkEntry", oldPath)
+	if err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	defer fs.linkQueues.ReleaseLock(oldPath, lock)
 
 	if _, err := fs.filer.FindEntry(ctx, newPath); err == nil {
 		return &filer_pb.LinkEntryResponse{Created: &filer_pb.CreateEntryResponse{
@@ -131,6 +150,31 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 		return &filer_pb.LinkEntryResponse{Source: source, Created: created}, nil
 	}
 	return nil, status.Errorf(codes.Aborted, "%s keeps changing", oldPath)
+}
+
+// awaitLinkSource is checkForwardedWrite for a link, which waits here until the file
+// is as it was committed at commitTsNs on the filer that passed the link on. Plain
+// creates and updates stay on the filer that gets them: linked from an older copy,
+// the file would lose the last write everywhere. Once every other filer has brought
+// its changes up to then, what is here is newer, or the file is gone.
+func (fs *FilerServer) awaitLinkSource(ctx context.Context, path util.FullPath, commitTsNs int64) error {
+	if err := fs.checkForwardedWrite(ctx, entryRouteKey(path)); err != nil {
+		return err
+	}
+	ma := fs.filer.MetaAggregator
+	if commitTsNs == 0 || ma == nil {
+		return nil
+	}
+	if !waitFor(ctx, ownerEventsCatchUpCap, func() bool {
+		if stored, err := fs.filer.Store.FindEntry(ctx, path); err == nil && stored.CommitTsNs >= commitTsNs {
+			return true
+		}
+		through := ma.RemoteLowWatermarkTsNs()
+		return through >= commitTsNs && through != math.MaxInt64 // no other filer is known yet
+	}) {
+		return status.Errorf(codes.Unavailable, "link %s: its last change has not arrived", path)
+	}
+	return nil
 }
 
 // awaitLinkEvents waits until this filer has replayed a link that owner made: with

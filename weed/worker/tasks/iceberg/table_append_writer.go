@@ -256,13 +256,12 @@ func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileN
 				summary.addFile(file.dataFile)
 				entries = append(entries, iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapshotID, nil, nil, file.dataFile))
 			}
-			var buf bytes.Buffer
 			name := fmt.Sprintf("%s-%d-%s-m0.avro", w.manifestPrefix, snapshotID, suffix)
-			manifest, err := iceberg.WriteManifest(absoluteIcebergPath(w.bucket, w.dataPath, "metadata", name), &buf, version, w.spec, w.schema, snapshotID, entries)
+			manifest, data, err := writeManifestWithContent(absoluteIcebergPath(w.bucket, w.dataPath, "metadata", name), version, w.spec, w.schema, snapshotID, entries, iceberg.ManifestContentData)
 			if err != nil {
 				return fmt.Errorf("write manifest: %w", err)
 			}
-			if err := saveFilerFileWith(ctx, w.client, metaDir, name, buf.Bytes(), w.save()); err != nil {
+			if err := saveFilerFileWith(ctx, w.client, metaDir, name, data, w.save()); err != nil {
 				return err
 			}
 			attemptArtifacts = append(attemptArtifacts, name)

@@ -717,7 +717,7 @@ func (s3a *S3ApiServer) decryptDirectoryContent(r *http.Request, entry *filer_pb
 		if deserErr != nil {
 			return nil, s3err.ErrInternalError
 		}
-		reader, err = CreateSSEKMSDecryptedReader(bytes.NewReader(entry.Content), sseKMSKey)
+		reader, err = CreateSSEKMSDecryptedReader(context.Background(), bytes.NewReader(entry.Content), sseKMSKey)
 	case s3_constants.SSETypeS3:
 		keyManager := GetSSES3KeyManager()
 		sseS3Key, deserErr := DeserializeSSES3Metadata(entry.Extended[s3_constants.SeaweedFSSSES3Key], keyManager)
@@ -1926,7 +1926,7 @@ func (s3a *S3ApiServer) streamFromVolumeServersWithSSE(w http.ResponseWriter, r 
 			defer encryptedReader.Close()
 
 			glog.V(2).Infof("SSE-KMS decryption: KeyID=%s, IV length=%d", sseKMSKey.KeyID, len(sseKMSKey.IV))
-			decryptedReader, err = CreateSSEKMSDecryptedReader(encryptedReader, sseKMSKey)
+			decryptedReader, err = CreateSSEKMSDecryptedReader(context.Background(), encryptedReader, sseKMSKey)
 		}
 
 	case s3_constants.SSETypeS3:
@@ -2162,7 +2162,7 @@ func (s3a *S3ApiServer) decryptEntryStreamView(ctx context.Context, chunkView *f
 		moved := *key
 		moved.ChunkOffset += start
 		decrypt = func(r io.Reader) (io.Reader, error) {
-			return CreateSSEKMSDecryptedReader(r, &moved)
+			return CreateSSEKMSDecryptedReader(context.Background(), r, &moved)
 		}
 	case *SSES3Key:
 		iv, err := GetSSES3IV(entry, key, GetSSES3KeyManager())
@@ -2301,7 +2301,7 @@ func (s3a *S3ApiServer) decryptSSEKMSChunkView(ctx context.Context, fileChunk *f
 		// CreateSSEKMSDecryptedReader applies ChunkOffset to the stored base IV.
 		// Passing a pre-adjusted IV here would apply the offset twice and corrupt
 		// range reads that cross multipart chunk boundaries.
-		decryptedReader, decryptErr := CreateSSEKMSDecryptedReader(fullChunkReader, sseKMSKey)
+		decryptedReader, decryptErr := CreateSSEKMSDecryptedReader(context.Background(), fullChunkReader, sseKMSKey)
 		if decryptErr != nil {
 			fullChunkReader.Close()
 			return nil, fmt.Errorf("failed to create KMS decrypted reader: %w", decryptErr)
@@ -3362,7 +3362,7 @@ func buildMultipartSSEKMSReader(ctx context.Context, chunks []*filer_pb.FileChun
 		fileId := chunk.GetFileIdString()
 		return func(raw io.Reader) (io.Reader, error) {
 			glog.V(4).Infof("Decrypting SSE-KMS chunk %s with KeyID=%s", fileId, kmsKey.KeyID)
-			dec, decErr := CreateSSEKMSDecryptedReader(raw, kmsKey)
+			dec, decErr := CreateSSEKMSDecryptedReader(context.Background(), raw, kmsKey)
 			if decErr != nil {
 				return nil, fmt.Errorf("failed to decrypt chunk: %w", decErr)
 			}

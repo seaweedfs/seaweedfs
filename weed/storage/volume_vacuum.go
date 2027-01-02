@@ -431,6 +431,53 @@ func (v *Volume) CommitCompact() error {
 	return nil
 }
 
+// reopenAfterFailedCommit loads a volume again, in the background, whose commit
+// failed after its files were closed, as when the process is out of open files.
+// Until then the volume serves nothing, though its files are whole.
+func (v *Volume) reopenAfterFailedCommit() {
+	v.dataFileAccessLock.RLock()
+	serves := v.DataBackend != nil
+	v.dataFileAccessLock.RUnlock()
+	if serves {
+		return
+	}
+	go func() {
+		for wait := 100 * time.Millisecond; !v.closed.Load(); {
+			time.Sleep(wait)
+			err := v.reopen()
+			if err == nil {
+				return
+			}
+			glog.Warningf("volume %d is still closed after a failed vacuum commit: %v", v.Id, err)
+			if wait < time.Minute {
+				wait *= 2
+			}
+		}
+	}()
+}
+
+func (v *Volume) reopen() error {
+	if err := v.claimCompactionStep(); err != nil {
+		return err
+	}
+	defer v.isCompactionInProgress.Store(false)
+	v.dataFileSyncLock.Lock()
+	defer v.dataFileSyncLock.Unlock()
+	v.dataFileAccessLock.Lock()
+	defer v.dataFileAccessLock.Unlock()
+	if v.closed.Load() || v.DataBackend != nil {
+		return nil
+	}
+	if v.tmpNm != nil { // of the compacted files, which may be rolled back
+		v.tmpNm.Close()
+		v.tmpNm = nil
+	}
+	if err := v.reconcileCompactState(); err != nil {
+		return err
+	}
+	return v.load(true, false, v.needleMapKind, 0, v.Version())
+}
+
 // vacuumedMaxFileKey returns the largest needle id this vacuum can erase, live
 // or deleted, joined with what earlier vacuums recorded. A needle with a larger
 // id that the volume has no index entry for was never deleted here, so

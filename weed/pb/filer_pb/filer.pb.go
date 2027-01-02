@@ -3029,7 +3029,8 @@ type LinkEntryRequest struct {
 	NewDirectory  string  `protobuf:"bytes,4,opt,name=new_directory,json=newDirectory,proto3" json:"new_directory,omitempty"`
 	NewName       string  `protobuf:"bytes,5,opt,name=new_name,json=newName,proto3" json:"new_name,omitempty"`
 	Signatures    []int32 `protobuf:"varint,6,rep,packed,name=signatures,proto3" json:"signatures,omitempty"`
-	IsMoved       bool    `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"` // set on a forwarded request so the owner applies it locally
+	IsMoved       bool    `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`                       // set on a forwarded request so the owner applies it locally
+	OldCommitTsNs int64   `protobuf:"varint,8,opt,name=old_commit_ts_ns,json=oldCommitTsNs,proto3" json:"old_commit_ts_ns,omitempty"` // commit_ts_ns of the file where the request was forwarded: the owner waits for it
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3111,6 +3112,13 @@ func (x *LinkEntryRequest) GetIsMoved() bool {
 		return x.IsMoved
 	}
 	return false
+}
+
+func (x *LinkEntryRequest) GetOldCommitTsNs() int64 {
+	if x != nil {
+		return x.OldCommitTsNs
+	}
+	return 0
 }
 
 // A file that is not there is NOT_FOUND, another one than inode
@@ -5128,6 +5136,7 @@ type PingRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Target        string                 `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"` // default to ping itself
 	TargetType    string                 `protobuf:"bytes,2,opt,name=target_type,json=targetType,proto3" json:"target_type,omitempty"`
+	WithLogTsNs   bool                   `protobuf:"varint,3,opt,name=with_log_ts_ns,json=withLogTsNs,proto3" json:"with_log_ts_ns,omitempty"` // filers that ask each other for the time leave it out: log_ts_ns can wait for that
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5176,11 +5185,19 @@ func (x *PingRequest) GetTargetType() string {
 	return ""
 }
 
+func (x *PingRequest) GetWithLogTsNs() bool {
+	if x != nil {
+		return x.WithLogTsNs
+	}
+	return false
+}
+
 type PingResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	StartTimeNs   int64                  `protobuf:"varint,1,opt,name=start_time_ns,json=startTimeNs,proto3" json:"start_time_ns,omitempty"`
 	RemoteTimeNs  int64                  `protobuf:"varint,2,opt,name=remote_time_ns,json=remoteTimeNs,proto3" json:"remote_time_ns,omitempty"`
 	StopTimeNs    int64                  `protobuf:"varint,3,opt,name=stop_time_ns,json=stopTimeNs,proto3" json:"stop_time_ns,omitempty"`
+	LogTsNs       int64                  `protobuf:"varint,4,opt,name=log_ts_ns,json=logTsNs,proto3" json:"log_ts_ns,omitempty"` // how far the metadata log of this filer has come, by the clock that stamps its changes
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5232,6 +5249,13 @@ func (x *PingResponse) GetRemoteTimeNs() int64 {
 func (x *PingResponse) GetStopTimeNs() int64 {
 	if x != nil {
 		return x.StopTimeNs
+	}
+	return 0
+}
+
+func (x *PingResponse) GetLogTsNs() int64 {
+	if x != nil {
+		return x.LogTsNs
 	}
 	return 0
 }
@@ -9315,7 +9339,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x13UpdateEntryResponse\x12J\n" +
 	"\x0emetadata_event\x18\x01 \x01(\v2#.filer_pb.SubscribeMetadataResponseR\rmetadataEvent\x12\x1a\n" +
 	"\tlog_ts_ns\x18\x02 \x01(\x03R\alogTsNs\x12#\n" +
-	"\rlog_signature\x18\x03 \x01(\x05R\flogSignature\"\xe3\x01\n" +
+	"\rlog_signature\x18\x03 \x01(\x05R\flogSignature\"\x8c\x02\n" +
 	"\x10LinkEntryRequest\x12#\n" +
 	"\rold_directory\x18\x01 \x01(\tR\foldDirectory\x12\x19\n" +
 	"\bold_name\x18\x02 \x01(\tR\aoldName\x12\x14\n" +
@@ -9325,7 +9349,8 @@ const file_filer_proto_rawDesc = "" +
 	"\n" +
 	"signatures\x18\x06 \x03(\x05R\n" +
 	"signatures\x12\x19\n" +
-	"\bis_moved\x18\a \x01(\bR\aisMoved\"\x83\x01\n" +
+	"\bis_moved\x18\a \x01(\bR\aisMoved\x12'\n" +
+	"\x10old_commit_ts_ns\x18\b \x01(\x03R\roldCommitTsNs\"\x83\x01\n" +
 	"\x11LinkEntryResponse\x125\n" +
 	"\x06source\x18\x01 \x01(\v2\x1d.filer_pb.UpdateEntryResponseR\x06source\x127\n" +
 	"\acreated\x18\x02 \x01(\v2\x1d.filer_pb.CreateEntryResponseR\acreated\"\xda\x01\n" +
@@ -9522,16 +9547,18 @@ const file_filer_proto_rawDesc = "" +
 	"\n" +
 	"file_count\x18\x06 \x01(\x04R\tfileCount\x12,\n" +
 	"\x12logical_total_size\x18\a \x01(\x04R\x10logicalTotalSize\x12*\n" +
-	"\x11logical_used_size\x18\b \x01(\x04R\x0flogicalUsedSize\"F\n" +
+	"\x11logical_used_size\x18\b \x01(\x04R\x0flogicalUsedSize\"k\n" +
 	"\vPingRequest\x12\x16\n" +
 	"\x06target\x18\x01 \x01(\tR\x06target\x12\x1f\n" +
 	"\vtarget_type\x18\x02 \x01(\tR\n" +
-	"targetType\"z\n" +
+	"targetType\x12#\n" +
+	"\x0ewith_log_ts_ns\x18\x03 \x01(\bR\vwithLogTsNs\"\x96\x01\n" +
 	"\fPingResponse\x12\"\n" +
 	"\rstart_time_ns\x18\x01 \x01(\x03R\vstartTimeNs\x12$\n" +
 	"\x0eremote_time_ns\x18\x02 \x01(\x03R\fremoteTimeNs\x12 \n" +
 	"\fstop_time_ns\x18\x03 \x01(\x03R\n" +
-	"stopTimeNs\"\x1e\n" +
+	"stopTimeNs\x12\x1a\n" +
+	"\tlog_ts_ns\x18\x04 \x01(\x03R\alogTsNs\"\x1e\n" +
 	"\x1cGetFilerConfigurationRequest\"\xd4\x04\n" +
 	"\x1dGetFilerConfigurationResponse\x12\x18\n" +
 	"\amasters\x18\x01 \x03(\tR\amasters\x12 \n" +

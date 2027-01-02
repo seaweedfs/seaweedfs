@@ -65,14 +65,14 @@ func riSchema() *iceberg.Schema {
 
 func newRowIngestFixture(t *testing.T, spec iceberg.PartitionSpec) *rowIngestFixture {
 	t.Helper()
-	return newRowIngestFixtureWith(t, spec, rowchannel.Limits{})
+	return newRowIngestFixtureWith(t, riSchema(), spec, rowchannel.Limits{})
 }
 
-func newRowIngestFixtureWith(t *testing.T, spec iceberg.PartitionSpec, limits rowchannel.Limits) *rowIngestFixture {
+func newRowIngestFixtureWith(t *testing.T, schema *iceberg.Schema, spec iceberg.PartitionSpec, limits rowchannel.Limits) *rowIngestFixture {
 	t.Helper()
 	fs := s3tablestest.Start(t)
 	fs.ServeVolumes(t)
-	meta, err := table.NewMetadata(riSchema(), &spec, table.UnsortedSortOrder, "s3://"+riBucket+"/"+riTablePath, iceberg.Properties{"format-version": "2"})
+	meta, err := table.NewMetadata(schema, &spec, table.UnsortedSortOrder, "s3://"+riBucket+"/"+riTablePath, iceberg.Properties{"format-version": "2"})
 	if err != nil {
 		t.Fatal(err)
 	}

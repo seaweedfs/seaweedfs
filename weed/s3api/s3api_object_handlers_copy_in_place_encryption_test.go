@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -63,7 +64,7 @@ func TestCopyObjectChangingSSEKMSSettings(t *testing.T) {
 				Extended:   map[string][]byte{"X-Amz-Meta-Owner": []byte("kept")}}
 			var ciphertext []byte
 			if tc.sourceKey != "" {
-				encrypted, sseKey, err := CreateSSEKMSEncryptedReaderWithBucketKey(bytes.NewReader([]byte("data")), tc.sourceKey, BuildEncryptionContext("b", "source", false), false)
+				encrypted, sseKey, err := CreateSSEKMSEncryptedReaderWithBucketKey(context.Background(), bytes.NewReader([]byte("data")), tc.sourceKey, BuildEncryptionContext("b", "source", false), false)
 				require.NoError(t, err)
 				ciphertext, err = io.ReadAll(encrypted)
 				require.NoError(t, err)

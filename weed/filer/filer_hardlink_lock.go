@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -124,7 +125,7 @@ func (f *Filer) HoldLink(ctx context.Context, hardLinkId HardLinkId) (held conte
 
 // SharesLinkLock reports whether HoldLink takes a lock that filers share.
 func (f *Filer) SharesLinkLock(ctx context.Context) bool {
-	return f.Store.(*FilerStoreWrapper).sharesLinkLock(ctx)
+	return f.Store.(*FilerStoreWrapper).sharesLinkLock(ctx, nil)
 }
 
 // LocksBeforeTransaction reports whether a transaction of the store keeps
@@ -210,7 +211,7 @@ func (fsw *FilerStoreWrapper) holdLink(ctx context.Context, hardLinkId HardLinkI
 	}
 	others, _ := ctx.Value(heldLinksKey{}).([]heldLink)
 	release, held := func() {}, func() bool { return true }
-	if fsw.sharesLinkLock(ctx) {
+	if fsw.sharesLinkLock(ctx, hardLinkId) {
 		lockCtx, cancel := BoundSecondLinkWait(ctx)
 		defer cancel()
 		var err error
@@ -221,10 +222,60 @@ func (fsw *FilerStoreWrapper) holdLink(ctx context.Context, hardLinkId HardLinkI
 	return context.WithValue(ctx, heldLinksKey{}, append(slices.Clone(others), heldLink{string(hardLinkId), held})), release, nil
 }
 
-// sharesLinkLock reports whether holdLink takes the lock that filers share.
-func (fsw *FilerStoreWrapper) sharesLinkLock(ctx context.Context) bool {
-	refusing, _ := fsw.defaultStore.(ConflictRefusingStore)
-	return fsw.linkLock != nil && !fsw.inIsolatedTransaction(ctx) && (refusing == nil || !refusing.RefusesConflictingCommits())
+// sharesLinkLock reports whether holdLink takes the lock that filers share. Where the
+// store refuses conflicting commits, it does so only for a file that is contended.
+func (fsw *FilerStoreWrapper) sharesLinkLock(ctx context.Context, hardLinkId HardLinkId) bool {
+	if fsw.linkLock == nil || fsw.inIsolatedTransaction(ctx) {
+		return false
+	}
+	if refusing, _ := fsw.defaultStore.(ConflictRefusingStore); refusing == nil || !refusing.RefusesConflictingCommits() {
+		return true
+	}
+	// Inside a transaction it would be let go before the commit, which decides anyway.
+	return ctx.Value(storeTransactionKey{}) == nil && fsw.contendedLinks.has(hardLinkId)
+}
+
+// contendedLinks holds the hard links whose record another filer changed at the same time
+// not long ago, so that the store refused one of the commits. Each refusal has that filer
+// start over, and with TiKV also wait for the locks of the other transaction, which takes
+// longer than the lock of all filers.
+type contendedLinks struct {
+	mu    sync.Mutex
+	until map[string]time.Time
+	prune int // at this size the ones that are over go
+}
+
+// linkContention is for how long the filers take the lock after a refused commit.
+const linkContention = 10 * time.Second
+
+func (c *contendedLinks) note(hardLinkId HardLinkId) {
+	if len(hardLinkId) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	if c.until == nil {
+		c.until = make(map[string]time.Time)
+	}
+	if len(c.until) >= c.prune {
+		maps.DeleteFunc(c.until, func(_ string, until time.Time) bool { return now.After(until) })
+		c.prune = 2*len(c.until) + 100
+	}
+	c.until[string(hardLinkId)] = now.Add(linkContention)
+}
+
+func (c *contendedLinks) has(hardLinkId HardLinkId) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	until, noted := c.until[string(hardLinkId)]
+	return noted && time.Now().Before(until)
+}
+
+// NoteLinkConflict has the writes of a hard-linked file take the lock that filers share
+// for a while: the store has just refused the commit of one.
+func (f *Filer) NoteLinkConflict(hardLinkId HardLinkId) {
+	f.Store.(*FilerStoreWrapper).contendedLinks.note(hardLinkId)
 }
 
 // holdLinkOfName holds the file that current, the row a write is about to
@@ -233,7 +284,7 @@ func (fsw *FilerStoreWrapper) sharesLinkLock(ctx context.Context) bool {
 // without counting it, while the write that took the row away counts it off.
 func (fsw *FilerStoreWrapper) holdLinkOfName(ctx context.Context, p util.FullPath, current *Entry) (context.Context, *Entry, func(), error) {
 	for {
-		if current == nil || len(current.HardLinkId) == 0 || !fsw.countsLinks || !fsw.sharesLinkLock(ctx) || HoldsLink(ctx, current.HardLinkId) {
+		if current == nil || len(current.HardLinkId) == 0 || !fsw.countsLinks || !fsw.sharesLinkLock(ctx, current.HardLinkId) || HoldsLink(ctx, current.HardLinkId) {
 			return ctx, current, func() {}, nil
 		}
 		held, release, err := fsw.holdLink(ctx, current.HardLinkId)
@@ -259,7 +310,7 @@ func (fsw *FilerStoreWrapper) holdLinkOfName(ctx context.Context, p util.FullPat
 // has no hard link, is about to replace. One that has a link is written with
 // the locks of both files held (lockWrittenLink).
 func (fsw *FilerStoreWrapper) holdReplacedLink(ctx context.Context, entry, existing *Entry, existingKnown bool) (context.Context, *Entry, bool, func(), error) {
-	if len(entry.HardLinkId) > 0 || entry.IsDirectory() || !fsw.countsLinks || !fsw.sharesLinkLock(ctx) {
+	if len(entry.HardLinkId) > 0 || entry.IsDirectory() || !fsw.countsLinks || !fsw.sharesLinkLock(ctx, nil) {
 		return ctx, existing, existingKnown, func() {}, nil
 	}
 	if !existingKnown {

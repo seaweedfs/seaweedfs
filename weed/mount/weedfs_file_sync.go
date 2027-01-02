@@ -690,11 +690,12 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 	if entry.Attributes != nil {
 		entry.Attributes.Mime = fh.contentType
 		entry.Lock()
+		// With an owner set, group 0 is the file's own: see inheritGroup.
+		if entry.Attributes.Uid == 0 && entry.Attributes.Gid == 0 && gid != unknownCallerId && !publication.overlaid {
+			entry.Attributes.Gid = gid
+		}
 		if entry.Attributes.Uid == 0 && uid != unknownCallerId && !publication.overlaid {
 			entry.Attributes.Uid = uid
-		}
-		if entry.Attributes.Gid == 0 && gid != unknownCallerId && !publication.overlaid {
-			entry.Attributes.Gid = gid
 		}
 		entry.Unlock()
 		// Do not stamp mtime/ctime here. Write/SetAttr already maintain

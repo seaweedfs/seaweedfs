@@ -53,6 +53,8 @@ type FilerStoreWrapper struct {
 	countsLinks bool
 	linkLocks   *util.LockTable[string] // by link id
 	linkLock    LinkLock
+
+	contendedLinks contendedLinks
 }
 
 func NewFilerStoreWrapper(store FilerStore) *FilerStoreWrapper {

@@ -630,6 +630,7 @@ message LinkEntryRequest {
     string new_name = 5;
     repeated int32 signatures = 6;
     bool is_moved = 7; // set on a forwarded request so the owner applies it locally
+    int64 old_commit_ts_ns = 8; // commit_ts_ns of the file where the request was forwarded: the owner waits for it
 }
 // A file that is not there is NOT_FOUND, another one than inode
 // FAILED_PRECONDITION, and one that never holds still ABORTED.
@@ -896,11 +897,13 @@ message StatisticsResponse {
 message PingRequest {
     string target = 1; // default to ping itself
     string target_type = 2;
+    bool with_log_ts_ns = 3; // filers that ask each other for the time leave it out: log_ts_ns can wait for that
 }
 message PingResponse {
     int64 start_time_ns = 1;
     int64 remote_time_ns = 2;
     int64 stop_time_ns = 3;
+    int64 log_ts_ns = 4; // how far the metadata log of this filer has come, by the clock that stamps its changes
 }
 
 message GetFilerConfigurationRequest {

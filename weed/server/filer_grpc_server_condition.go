@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,13 @@ import (
 // conditionIsSet reports whether a condition asks for any check at all.
 func conditionIsSet(cond *filer_pb.WriteCondition) bool {
 	return cond != nil && len(cond.Clauses) > 0
+}
+
+// onlyIfNotExists reports whether cond asks for an empty path, and nothing else.
+func onlyIfNotExists(cond *filer_pb.WriteCondition) bool {
+	return conditionIsSet(cond) && !slices.ContainsFunc(cond.Clauses, func(c *filer_pb.WriteCondition_Clause) bool {
+		return c.Kind != filer_pb.WriteCondition_IF_NOT_EXISTS
+	})
 }
 
 // writeConditionSatisfied reports whether the precondition holds against the
