@@ -771,10 +771,33 @@ func (f *Filer) syncWriteContext(ctx context.Context, p util.FullPath) context.C
 	return ctx
 }
 
+type nothingAtKey struct{}
+
+// WithNothingAt tells a CreateEntry at p that FindEntryForCreate has found nothing there
+// since the caller locked the path. It does not look again then.
+func WithNothingAt(ctx context.Context, p util.FullPath) context.Context {
+	return context.WithValue(ctx, nothingAtKey{}, p)
+}
+
+// foundNothingAt reports whether WithNothingAt says so of p. A store transaction goes by
+// what it reads itself.
+func foundNothingAt(ctx context.Context, p util.FullPath) bool {
+	nothing, ok := ctx.Value(nothingAtKey{}).(util.FullPath)
+	return ok && nothing == p && ctx.Value(storeTransactionKey{}) == nil
+}
+
+// FindEntryForCreate is FindEntry for a caller that holds the lock of p and may create an
+// entry there. nothing is for WithNothingAt: the store has no entry at p, not even an
+// expired one, and no remote mount can have one.
+func (f *Filer) FindEntryForCreate(ctx context.Context, p util.FullPath) (entry *Entry, nothing bool, err error) {
+	entry, fromStore, err := f.findEntry(ctx, p)
+	return entry, fromStore && errors.Is(err, filer_pb.ErrNotFound) && !f.IsUnderRemoteMount(p), err
+}
+
 // CreateEntry creates or replaces an entry. When existing is non-nil the caller
 // has already fetched the current entry at this path under a path lock, and it
 // is reused instead of looking the store up again; pass nil to have CreateEntry
-// look it up itself.
+// look it up itself, unless WithNothingAt says that there is none.
 func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, o_excl bool, isFromOtherCluster bool, signatures []int32, skipCreateParentDir bool, maxFilenameLength uint32) error {
 
 	if string(entry.FullPath) == "/" {
@@ -813,18 +836,22 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	if oldEntry == nil {
 		checkBucket = f.lookUpExistingBucket(ctx, entry.FullPath)
 		var findErr error
-		// A lazy fetch here would persist outside the transaction and wait on
-		// the lock it holds for a target it just deleted; a non-exclusive
-		// create writes the path either way.
-		findCtx := ctx
-		if ctx.Value(storeTransactionKey{}) != nil && !o_excl {
-			findCtx = context.WithValue(ctx, lazyFetchContextKey{}, true)
-		}
-		oldEntry, oldFromStore, findErr = f.findEntry(findCtx, entry.FullPath)
-		if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
-			// A create cannot decide whether the path exists when the lookup
-			// itself failed; proceeding would upsert over it.
-			return fmt.Errorf("find entry %s: %w", entry.FullPath, findErr)
+		if foundNothingAt(ctx, entry.FullPath) {
+			oldFromStore = true
+		} else {
+			// A lazy fetch here would persist outside the transaction and wait on
+			// the lock it holds for a target it just deleted; a non-exclusive
+			// create writes the path either way.
+			findCtx := ctx
+			if ctx.Value(storeTransactionKey{}) != nil && !o_excl {
+				findCtx = context.WithValue(ctx, lazyFetchContextKey{}, true)
+			}
+			oldEntry, oldFromStore, findErr = f.findEntry(findCtx, entry.FullPath)
+			if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
+				// A create cannot decide whether the path exists when the lookup
+				// itself failed; proceeding would upsert over it.
+				return fmt.Errorf("find entry %s: %w", entry.FullPath, findErr)
+			}
 		}
 		if oldEntry == nil && entry.IsDirectory() {
 			unlockDirectory = f.lockDirectoryCreate(ctx, entry.FullPath)

@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strconv"
 	"testing"
@@ -488,6 +489,127 @@ func TestCreateEntryReadsThePathOnce(t *testing.T) {
 	}
 	if !got.Attr.Crtime.Equal(existing.Attr.Crtime) {
 		t.Fatalf("the create did not use the entry it was given: crtime %v, want %v", got.Attr.Crtime, existing.Attr.Crtime)
+	}
+}
+
+// A new file is looked up once before it is stored: under its condition, or to see what
+// it replaces, or in the store transaction that creates it. A folder is looked up once
+// more when its lock is held.
+func TestNewFileIsLookedUpOnce(t *testing.T) {
+	ifAbsent := one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS})
+	unlessHeld := one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: "hold", ExtValue: "on"})
+	for _, tc := range []struct {
+		name         string
+		folder, excl bool
+		condition    *filer_pb.WriteCondition
+		object       bool // by an ObjectTransaction, as of the S3 gateway
+		want         int  // lookups with a store that takes every commit
+		transacted   bool // with one that refuses conflicts, the create is a transaction
+		wantRefusing int  // the lookups before it, or without one
+	}{
+		{name: "no condition", want: 1, wantRefusing: 1},
+		{name: "if it is not there", condition: ifAbsent, want: 1, transacted: true},
+		{name: "exclusive", excl: true, want: 1, transacted: true},
+		{name: "another condition", condition: unlessHeld, want: 1, transacted: true, wantRefusing: 1},
+		{name: "folder", folder: true, want: 2, wantRefusing: 2},
+		{name: "object", object: true, condition: unlessHeld, want: 1, wantRefusing: 1},
+	} {
+		for _, refusing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, store refuses conflicts: %v", tc.name, refusing), func(t *testing.T) {
+				swapNotificationQueue(t, &captureQueue{})
+				store := newVersionedTxnStore()
+				outside, inside := 0, 0
+				store.refuseFind = func(ctx context.Context, p util.FullPath) error {
+					if p == "/ckpt/new" && txnWrites(ctx) != nil {
+						inside++
+					} else if p == "/ckpt/new" {
+						outside++
+					}
+					return nil
+				}
+				var shared filer.FilerStore = store
+				if !refusing {
+					shared = struct{ filer.FilerStore }{store} // does not say what it refuses
+				}
+				fs := &FilerServer{filer: newRenameTestFiler(t, shared), option: &FilerOption{}, entryLockTable: util.NewLockTable[util.FullPath]()}
+				entry := &filer_pb.Entry{Name: "new", IsDirectory: tc.folder, Attributes: &filer_pb.FuseAttributes{Mtime: 1700000001, FileMode: 0644}}
+				if tc.folder {
+					entry.Attributes.FileMode = uint32(os.ModeDir) | 0755
+				}
+
+				if tc.object {
+					resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{LockKey: "/ckpt/new", Mutations: []*filer_pb.ObjectMutation{{
+						Type: filer_pb.ObjectMutation_PUT, Directory: "/ckpt", Entry: entry, Condition: tc.condition,
+					}}})
+					if err != nil || resp.Error != "" {
+						t.Fatalf("put: %v %v", err, resp)
+					}
+				} else if resp, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: "/ckpt", Entry: entry, OExcl: tc.excl, Condition: tc.condition}); err != nil || resp.Error != "" {
+					t.Fatalf("create: %v %v", err, resp)
+				}
+
+				want := tc.want
+				if refusing {
+					want = tc.wantRefusing
+				}
+				if outside != want || (inside > 0) != (refusing && tc.transacted) {
+					t.Errorf("%d lookups, and %d in a transaction; want %d, in a transaction: %v", outside, inside, want, refusing && tc.transacted)
+				}
+				if got, err := store.renameTestStore.FindEntry(context.Background(), "/ckpt/new"); err != nil || got.IsDirectory() != tc.folder {
+					t.Errorf("stored is %v (%v)", got, err)
+				}
+			})
+		}
+	}
+}
+
+// A create that an entry at its path has refused is told so in the same way on every
+// store, whether it is looked up before its transaction or not.
+func TestCreateOverAnEntryIsRefusedInTheSameWay(t *testing.T) {
+	ifAbsent := one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS})
+	for _, tc := range []struct {
+		name      string
+		excl      bool
+		condition *filer_pb.WriteCondition
+		writeOnce bool // what is there
+		want      filer_pb.FilerError
+	}{
+		{name: "if it is not there", condition: ifAbsent, want: filer_pb.FilerError_PRECONDITION_FAILED},
+		{name: "exclusive", excl: true, want: filer_pb.FilerError_ENTRY_ALREADY_EXISTS},
+		{name: "exclusive, if it is not there", excl: true, condition: ifAbsent, want: filer_pb.FilerError_PRECONDITION_FAILED},
+		{name: "if it is not there, over a write-once file", condition: ifAbsent, writeOnce: true, want: filer_pb.FilerError_PRECONDITION_FAILED},
+		{name: "exclusive, over a write-once file", excl: true, writeOnce: true, want: filer_pb.FilerError_READ_ONLY},
+	} {
+		for _, refusing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, store refuses conflicts: %v", tc.name, refusing), func(t *testing.T) {
+				swapNotificationQueue(t, &captureQueue{})
+				store := newVersionedTxnStore()
+				there := fileEntryWithChunk("/ckpt/f", 101, storedChunk)
+				if tc.writeOnce {
+					there.Mode, there.WORMEnforcedAtTsNs = 0444, time.Now().UnixNano()
+				}
+				store.entries["/ckpt/f"] = there
+				var shared filer.FilerStore = store
+				if !refusing {
+					shared = struct{ filer.FilerStore }{store}
+				}
+				fs := &FilerServer{filer: newRenameTestFiler(t, shared), option: &FilerOption{}, entryLockTable: util.NewLockTable[util.FullPath]()}
+				if err := fs.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/ckpt/", Worm: proto.Bool(tc.writeOnce)}); err != nil {
+					t.Fatal(err)
+				}
+
+				resp, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+					Directory: "/ckpt", OExcl: tc.excl, Condition: tc.condition,
+					Entry: &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{Mtime: 1700000001, FileMode: 0644}},
+				})
+
+				if err != nil || resp.ErrorCode != tc.want {
+					t.Errorf("create: %v %v %q, want %v", err, resp.GetErrorCode(), resp.GetError(), tc.want)
+				}
+				checkChunk(t, store.txnRenameStore, "/ckpt/f", storedChunk)
+				checkDeletions(t, fs.filer)
+			})
+		}
 	}
 }
 
