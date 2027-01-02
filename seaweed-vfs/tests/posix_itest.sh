@@ -65,6 +65,26 @@ echo "more" >>"$TD/copy.txt"
 [ "$(cat "$TD/copy.txt")" = "$(cat "$f"; echo more)" ] && pass "cp -p, then append" \
     || fail "cp -p, then append: $(cat "$TD/copy.txt" 2>&1)"
 
+# the size once the file is closed, when its times or mode were set after the last
+# write, as the File.Copy of .NET does
+got=$(python3 - "$TD" 2>&1 <<'PY'
+import os, sys
+for name, change in (("utime", lambda fd: os.utime(fd, (1, 1))), ("fchmod", lambda fd: os.fchmod(fd, 0o600))):
+    path = f"{sys.argv[1]}/sized_{name}"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
+    for _ in range(100):
+        os.write(fd, bytes(81920))
+    change(fd)
+    sizes = [os.fstat(fd).st_size]
+    os.close(fd)
+    sizes.append(os.stat(path).st_size)
+    if sizes != [8192000] * 2:
+        sys.exit(f"{name}: {sizes}, want 8192000")
+PY
+)
+[ $? -eq 0 ] && pass "size after a write, then utime or fchmod" \
+    || fail "size after a write, then utime or fchmod: ${got##*$'\n'}"
+
 # stat / size
 sz=$(stat -c %s "$f" 2>/dev/null) && [ "$sz" -gt 0 ] \
     && pass "stat size ($sz bytes)" || fail "stat size"
@@ -103,6 +123,16 @@ if mkdir "$d" 2>/dev/null; then
 else
     fail "mkdir"
 fi
+
+# fsync of a directory, as databases do after they add or rename a file
+got=$(python3 - "$TD" 2>&1 <<'PY'
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+os.fsync(fd)
+os.fdatasync(fd)
+PY
+)
+[ $? -eq 0 ] && pass "fsync of a directory" || fail "fsync of a directory: ${got##*$'\n'}"
 
 # unlink
 u="$TD/gone.txt"

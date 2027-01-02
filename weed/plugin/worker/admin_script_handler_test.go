@@ -8,11 +8,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster/maintenance"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -189,5 +191,18 @@ func TestAdminScriptKeepsAnEscapedSpace(t *testing.T) {
 	commands := parseAdminScriptCommands(normalizeAdminScript("\r\n  # comment\r\n  fs.rm /a\\ ; fs.rm /b\\ \r\n\r\n"))
 	if len(commands) != 2 || !slices.Equal(commands[0].Args, []string{"/a "}) || !slices.Equal(commands[1].Args, []string{"/b "}) {
 		t.Fatalf("unexpected commands: %q", commands)
+	}
+}
+
+func TestAdminScriptOutputCutInsideACharacterCanBeSent(t *testing.T) {
+	output := &limitedBuffer{maxBytes: 4}
+	_, _ = output.Write([]byte("a\u00e9\u00e9\u00e9"))
+	if got, want := output.String(), "a\u00e9"+string(utf8.RuneError); got != want {
+		t.Errorf("output = %q, want %q", got, want)
+	}
+	if _, err := proto.Marshal(&plugin_pb.ConfigValue{
+		Kind: &plugin_pb.ConfigValue_StringValue{StringValue: output.String()},
+	}); err != nil {
+		t.Errorf("the output cannot be sent: %v", err)
 	}
 }

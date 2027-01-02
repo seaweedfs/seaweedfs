@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,13 @@ func conditionIsSet(cond *filer_pb.WriteCondition) bool {
 	return cond != nil && len(cond.Clauses) > 0
 }
 
+// onlyIfNotExists reports whether cond asks for an empty path, and nothing else.
+func onlyIfNotExists(cond *filer_pb.WriteCondition) bool {
+	return conditionIsSet(cond) && !slices.ContainsFunc(cond.Clauses, func(c *filer_pb.WriteCondition_Clause) bool {
+		return c.Kind != filer_pb.WriteCondition_IF_NOT_EXISTS
+	})
+}
+
 // writeConditionSatisfied reports whether the precondition holds against the
 // current entry (nil if absent), evaluated under the path lock. Every clause
 // must hold (logical AND).
@@ -30,6 +38,16 @@ func writeConditionSatisfied(cond *filer_pb.WriteCondition, current *filer.Entry
 		}
 	}
 	return true
+}
+
+// withConditionKept is for a create whose condition held on the entry at its path. It
+// fails with ErrPreconditionFailed if another filer takes that entry away before the
+// write, unless the condition also holds without an entry.
+func withConditionKept(ctx context.Context, cond *filer_pb.WriteCondition) context.Context {
+	if !conditionIsSet(cond) || writeConditionSatisfied(cond, nil) {
+		return ctx
+	}
+	return filer.WithReplacedRequired(ctx)
 }
 
 // findEntryUnderCondition returns the entry at path, nil if there is none, or

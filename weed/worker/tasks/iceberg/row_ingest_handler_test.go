@@ -23,7 +23,7 @@ import (
 // died after its upload and deletes that upload, then commits the batches
 // read through the pages and the ring.
 func TestRowIngestReconcilesTheChannel(t *testing.T) {
-	f := newRowIngestFixtureWith(t, *iceberg.UnpartitionedSpec, rowchannel.Limits{RingCapacity: 6, ReservationTimeout: 1})
+	f := newRowIngestFixtureWith(t, riSchema(), *iceberg.UnpartitionedSpec, rowchannel.Limits{RingCapacity: 6, ReservationTimeout: 1})
 	pages := f.table.Root() + "/pages"
 	batches := f.table.Root() + "/batches"
 	var mu sync.Mutex

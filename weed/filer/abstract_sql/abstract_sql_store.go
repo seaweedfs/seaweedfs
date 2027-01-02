@@ -93,6 +93,9 @@ type AbstractSqlStore struct {
 	// if set, runs first in such a transaction to bound its waits for row locks.
 	ConflictErrorCallback func(err error) bool
 	LockTimeoutQuery      string
+	// LocksReads says that the database takes FOR UPDATE at the end of a SELECT,
+	// for filer.WithLockedRead. SQLite does not: it has one writer at a time.
+	LocksReads bool
 }
 
 var _ filer.BucketAware = (*AbstractSqlStore)(nil)
@@ -538,13 +541,20 @@ func (store *AbstractSqlStore) UpdateEntry(ctx context.Context, entry *filer.Ent
 			return fmt.Errorf("encode %s: %w", entry.FullPath, err)
 		}
 
-		sqlText, args := store.GetSqlUpdate(bucket, EntryRowKey(dir, name), meta)
+		key := EntryRowKey(dir, name)
+		sqlText, args := store.GetSqlUpdate(bucket, key, meta)
 		res, err := db.ExecContext(ctx, sqlText, args...)
 		if err != nil {
 			return fmt.Errorf("update %s: %w", entry.FullPath, err)
 		}
 
-		_, err = res.RowsAffected()
+		err = checkStored(ctx, db, store.SqlGenerator, bucket, key, res)
+		if errors.Is(err, ErrRowOfAnotherDirectory) {
+			if filer.IsUpdateOnly(ctx) {
+				return filer_pb.ErrNotFound
+			}
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("update %s but no rows affected: %w", entry.FullPath, err)
 		}
@@ -575,6 +585,9 @@ func (store *AbstractSqlStore) FindEntry(ctx context.Context, fullpath util.Full
 
 	dir, name := shortPath.DirAndName()
 	sqlText, args := store.GetSqlFind(bucket, EntryRowKey(dir, name))
+	if store.LocksReads && filer.LockedRead(ctx) && ctx.Value("tx") != nil {
+		sqlText += " FOR UPDATE"
+	}
 	row := db.QueryRowContext(ctx, sqlText, args...)
 
 	var data []byte

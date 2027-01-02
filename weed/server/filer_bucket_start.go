@@ -118,10 +118,18 @@ func (fs *FilerServer) awaitPeerEvents(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	errs := make(chan error, len(nodes))
-	var asking sync.WaitGroup
+	peers := make([]pb.ServerAddress, 0, len(nodes))
 	for _, node := range nodes {
-		peer := pb.ServerAddress(node.Address)
+		peers = append(peers, pb.ServerAddress(node.Address))
+	}
+	return fs.awaitEventsOf(ctx, peers)
+}
+
+// awaitEventsOf is awaitPeerEvents for these filers; this one may be among them.
+func (fs *FilerServer) awaitEventsOf(ctx context.Context, peers []pb.ServerAddress) error {
+	errs := make(chan error, len(peers))
+	var asking sync.WaitGroup
+	for _, peer := range peers {
 		if peer.Equals(fs.option.Host) {
 			continue
 		}

@@ -290,7 +290,7 @@ func TestPeerAdminTokenSignedWithGrpcVerificationKey(t *testing.T) {
 			if err != nil {
 				t.Fatalf("filer-owned lookup: %v", err)
 			}
-			md, _ := metadata.FromOutgoingContext(c.fsA.peerSubscriptionContext(ctx))
+			md, _ := metadata.FromOutgoingContext(security.SignForPeer(c.fsA.peerSubscriptionContext(ctx), c.addrB.ToGrpcAddress()))
 			auth := md.Get("authorization")
 			if len(auth) != 1 {
 				t.Fatalf("subscription authorization=%q, want one bearer", auth)

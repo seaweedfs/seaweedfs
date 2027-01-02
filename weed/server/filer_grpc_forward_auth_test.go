@@ -18,7 +18,7 @@ func TestWithCallerAuthContextCopiesOnlyIncomingAuthorization(t *testing.T) {
 	))
 	ctx = metadata.AppendToOutgoingContext(ctx, "x-amz-request-id", "request-id")
 
-	forwarded := withCallerAuthContext(ctx)
+	forwarded := (&FilerServer{}).withCallerAuthContext(ctx)
 	outgoing, ok := metadata.FromOutgoingContext(forwarded)
 	if !ok {
 		t.Fatal("caller context lost outgoing metadata")
@@ -38,7 +38,7 @@ func TestWithCallerAuthContextReplacesExistingAuthorization(t *testing.T) {
 	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer caller-token"))
 	ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer stale-token")
 
-	outgoing, ok := metadata.FromOutgoingContext(withCallerAuthContext(ctx))
+	outgoing, ok := metadata.FromOutgoingContext((&FilerServer{}).withCallerAuthContext(ctx))
 	if !ok {
 		t.Fatal("caller context lost outgoing metadata")
 	}
@@ -49,7 +49,7 @@ func TestWithCallerAuthContextReplacesExistingAuthorization(t *testing.T) {
 
 func TestWithCallerAuthContextRemovesStaleAuthorizationWhenCallerIsTokenless(t *testing.T) {
 	ctx := metadata.AppendToOutgoingContext(context.Background(), "authorization", "Bearer stale-token")
-	outgoing, ok := metadata.FromOutgoingContext(withCallerAuthContext(ctx))
+	outgoing, ok := metadata.FromOutgoingContext((&FilerServer{}).withCallerAuthContext(ctx))
 	if !ok || len(outgoing.Get("authorization")) != 0 {
 		t.Fatalf("tokenless caller retained stale authorization: %v", outgoing)
 	}

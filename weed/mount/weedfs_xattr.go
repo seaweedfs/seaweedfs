@@ -103,6 +103,9 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 	if wfs.option.DisableXAttr {
 		return fuse.Status(syscall.ENOTSUP)
 	}
+	if wfs.madeUpNode(input.NodeId) {
+		return fuse.EACCES
+	}
 
 	if wfs.IsOverQuotaWithUncommitted() {
 		return fuse.Status(syscall.ENOSPC)
@@ -268,6 +271,9 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 
 	if wfs.option.DisableXAttr {
 		return fuse.Status(syscall.ENOTSUP)
+	}
+	if wfs.madeUpNode(header.NodeId) {
+		return fuse.EACCES
 	}
 
 	if len(attr) == 0 {

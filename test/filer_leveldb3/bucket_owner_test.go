@@ -828,14 +828,16 @@ func TestOwnerComesBackWithLess(t *testing.T) {
 // is answered once a copy has taken over, though they ask only once.
 func TestRequestsWaitForTheNextOwner(t *testing.T) {
 	c := startFilers(t, "leveldb3", 3)
-	for _, name := range []string{"read", "renamed", "linked", "removed", "deleted"} {
-		require.NoError(t, c.tryPut("/buckets/one/d/"+name, []byte(name)))
-	}
-	require.NoError(t, c.tryPut("/buckets/two/f", []byte("two")))
-	require.NoError(t, c.link("/buckets/one/d/read", "/buckets/one/d/also read"))
-	linked, err := c.lookup("/buckets/one/d/read")
-	require.NoError(t, err)
 	owner := c.filers[0]
+	one := c.only(owner) // the others hear of a change later while a bucket has no owner
+	for _, name := range []string{"read", "renamed", "linked", "removed", "deleted"} {
+		require.NoError(t, one.tryPut("/buckets/one/d/"+name, []byte(name)))
+	}
+	require.NoError(t, one.tryPut("/buckets/two/f", []byte("two")))
+	require.NoError(t, one.link("/buckets/one/d/read", "/buckets/one/d/also read"))
+	linked, err := one.lookup("/buckets/one/d/read")
+	require.NoError(t, err)
+	require.NotEmpty(t, linked.HardLinkId)
 	c.own("one", owner)
 	c.own("two", c.filers[1])
 	c.awaitCopies("one", c.filers[1], c.filers[2])

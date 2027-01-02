@@ -341,8 +341,13 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 	})
 }
 
-// createMountRoot makes the filer-side directory the mount is rooted at.
+// createMountRoot makes the filer-side directory the mount is rooted at. A root
+// that is only a parent of what the filer token grants stays as it is on the
+// filer, which would refuse to show or change it.
 func createMountRoot(wfs *mount.WFS, mountRoot, bucketRootPath string, filerAddresses []pb.ServerAddress) bool {
+	if wfs.RootIsMadeUp() {
+		return true
+	}
 	if err := ensureMountRootDirectory(context.Background(), wfs, mountRoot); err != nil {
 		fmt.Printf("failed to create dir %s on filer %s: %v\n", mountRoot, filerAddresses, err)
 		return false

@@ -25,6 +25,7 @@ func TestStoreConformance(t *testing.T) {
 	}
 	defer store.Shutdown()
 	store_test.TestFilerStoreConformance(t, store)
+	store_test.TestLockedRead(t, store)
 }
 
 // MySQL gives a statement up when it has waited too long for another

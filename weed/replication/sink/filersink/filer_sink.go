@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"os"
 	"sort"
 	"strconv"
 	"sync"
@@ -714,6 +715,15 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			return true, errKeepsOwn
 		}
 	}
+	if movingTo != "" {
+		reused, err := fs.oldNameReused(key, existingEntry, newEntry)
+		if err != nil {
+			return true, err
+		}
+		if reused {
+			return true, errKeepsOwn
+		}
+	}
 
 	// the supersession checks below must look up where the incoming entry lives
 	// now, which for a rename is the new path, not the old key.
@@ -1096,8 +1106,9 @@ func (fs *FilerSink) sourceVersion(targetPath string, entry *filer_pb.Entry) (li
 	if lookupErr == nil && live != nil && committedBefore(live, entry) {
 		return nil, false, false
 	}
-	if live, movedOn = movedPast(sourcePath, live, lookupErr, entry); nameReused {
-		// a newer version comes with its own event, if under a name that is synced
+	if live, movedOn = movedPast(sourcePath, live, lookupErr, entry); nameReused || live != nil && isOtherFile(live, entry) {
+		// a newer version comes with its own event, if under a name that is synced.
+		// Another file does too, and a rename still to come would move it with the name.
 		live = nil
 	}
 	return live, movedOn, nameReused
@@ -1272,6 +1283,68 @@ func holdsReplayedPredecessor(existing, oldEntry *filer_pb.Entry) bool {
 	return destinationMatchesReference(existing, oldEntry)
 }
 
+// oldNameReused reports whether existing, at key on the target, is not what the
+// source moved away from there but what it has put there since, as a log that is
+// rotated. An event that is replayed after a restart finds that on the target. What
+// is in a moved folder comes with events of its own.
+func (fs *FilerSink) oldNameReused(key string, existing, moved *filer_pb.Entry) (bool, error) {
+	sourcePath, ok := fs.targetPathToSourcePath(key)
+	if !ok || !existing.IsDirectory && getEntryMtimeNs(existing) <= getEntryMtimeNs(moved) {
+		return false, nil
+	}
+	if !existing.IsDirectory {
+		chunks, isFolded := existing.GetChunks(), holdsOwnManifest(existing)
+		if isFolded && !holdsChunkOf(chunks, moved) && !writtenSince(existing, moved) {
+			unfolded, err := fs.unfoldOwnManifests(context.Background(), existing)
+			if err == nil {
+				chunks, isFolded = unfolded, false
+			} else if !errors.Is(err, errTargetManifestLost) {
+				return false, fmt.Errorf("inspect %s: %w", key, err)
+			}
+		}
+		if holdsChunkOf(chunks, moved) {
+			return false, nil // the moved file, maybe not all of it yet
+		}
+		// The target keeps the creation time of a file that is written over, so the
+		// moved file can have another one there. Empty files all look the same, and a
+		// manifest that the target made does not show what is in it.
+		attr, movedAttr := existing.GetAttributes(), moved.GetAttributes()
+		sameContent := destinationMatchesReference(existing, moved) &&
+			attr.GetSymlinkTarget() == movedAttr.GetSymlinkTarget() && (attr.GetFileMode()^movedAttr.GetFileMode())&uint32(os.ModeType) == 0
+		sameCrtime := attr.GetCrtime() == movedAttr.GetCrtime()
+		if sameContent && sameCrtime {
+			return false, nil
+		}
+		if !sameContent && !sameCrtime && !isFolded {
+			return true, nil
+		}
+	}
+	live, err := fs.sourceEntry(sourcePath)
+	if isEntryNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("look up %s on the source: %w", key, err)
+	}
+	return isOtherFile(live, moved), nil
+}
+
+// holdsChunkOf reports whether one of chunks was copied from one of moved, or
+// the other way round in a two-way sync.
+func holdsChunkOf(chunks []*filer_pb.FileChunk, moved *filer_pb.Entry) bool {
+	return len(filer.DoMinusChunksBySourceFileId(chunks, moved.GetChunks())) < len(chunks)
+}
+
+// isOtherFile reports whether two entries of the source are not one file or folder:
+// a write and a rename keep the inode number.
+func isOtherFile(a, b *filer_pb.Entry) bool {
+	attrA, attrB := a.GetAttributes(), b.GetAttributes()
+	if attrA.GetInode() != 0 && attrB.GetInode() != 0 {
+		return attrA.GetInode() != attrB.GetInode()
+	}
+	return attrA.GetCrtime() != attrB.GetCrtime()
+}
+
 // chooseMoveAction decides about an entry a rename is about to move although its
 // mtime is newer than the renamed file's. A mount publishes a file it is still
 // writing, stamped with the current time, and rsync -a sets the source file's
@@ -1284,36 +1357,21 @@ func holdsReplayedPredecessor(existing, oldEntry *filer_pb.Entry) bool {
 // write made on the destination itself is kept even then: it left a chunk
 // without SourceFileId, or inline content.
 func (fs *FilerSink) chooseMoveAction(ctx context.Context, existing, incoming *filer_pb.Entry) (updateAction, error) {
-	attr := existing.GetAttributes()
-	changed := time.Unix(incoming.GetAttributes().GetCtime(), int64(incoming.GetAttributes().GetCtimeNs()))
-	if existing.IsDirectory || time.Unix(attr.GetMtime(), int64(attr.GetMtimeNs())).After(changed) {
+	if existing.IsDirectory || writtenSince(existing, incoming) {
 		return updateSkip, nil
 	}
-	if len(existing.GetContent()) > 0 || len(existing.GetChunks()) == 0 && (existing.RemoteEntry != nil || attr.GetSymlinkTarget() != "") {
+	if len(existing.GetContent()) > 0 || len(existing.GetChunks()) == 0 && (existing.RemoteEntry != nil || existing.GetAttributes().GetSymlinkTarget() != "") {
 		return updateSkip, nil
 	}
 
-	// The destination filer folds long chunk lists into manifests of its own,
-	// which show only inside what they are copies of.
-	var chunks, ownManifests []*filer_pb.FileChunk
-	for _, chunk := range existing.GetChunks() {
-		if chunk.IsChunkManifest && chunk.GetSourceFileIdString() == "" {
-			ownManifests = append(ownManifests, chunk)
-		} else {
-			chunks = append(chunks, chunk)
-		}
+	chunks, err := fs.unfoldOwnManifests(ctx, existing)
+	if errors.Is(err, errTargetManifestLost) {
+		// a retry would hold up the sync for ever
+		glog.Warningf("%s: moved as it is: %v", existing.Name, err)
+		return updateSkip, nil
 	}
-	for _, manifest := range ownManifests {
-		folded, err := fs.resolveOwnManifest(ctx, manifest)
-		if errors.Is(err, errTargetManifestLost) {
-			// a retry would hold up the sync for ever
-			glog.Warningf("%s: moved as it is: %v", existing.Name, err)
-			return updateSkip, nil
-		}
-		if err != nil {
-			return updateSkip, err
-		}
-		chunks = append(chunks, folded...)
+	if err != nil {
+		return updateSkip, err
 	}
 
 	type sourceRange struct {
@@ -1336,6 +1394,33 @@ func (fs *FilerSink) chooseMoveAction(ctx context.Context, existing, incoming *f
 		return updateNormal, nil // only the attributes are behind
 	}
 	return updateRepair, nil
+}
+
+// writtenSince reports whether existing was written after the source's last change of incoming.
+func writtenSince(existing, incoming *filer_pb.Entry) bool {
+	attr := incoming.GetAttributes()
+	return getEntryMtimeNs(existing) > attr.GetCtime()*int64(time.Second)+int64(attr.GetCtimeNs())
+}
+
+// unfoldOwnManifests returns the chunks of existing. The destination filer folds long
+// chunk lists into manifests of its own, which show only inside what they are copies of.
+func (fs *FilerSink) unfoldOwnManifests(ctx context.Context, existing *filer_pb.Entry) (chunks []*filer_pb.FileChunk, err error) {
+	var ownManifests []*filer_pb.FileChunk
+	for _, chunk := range existing.GetChunks() {
+		if chunk.IsChunkManifest && chunk.GetSourceFileIdString() == "" {
+			ownManifests = append(ownManifests, chunk)
+		} else {
+			chunks = append(chunks, chunk)
+		}
+	}
+	for _, manifest := range ownManifests {
+		folded, err := fs.resolveOwnManifest(ctx, manifest)
+		if err != nil {
+			return nil, err
+		}
+		chunks = append(chunks, folded...)
+	}
+	return chunks, nil
 }
 
 // errTargetManifestLost reports a manifest the target could not produce for as

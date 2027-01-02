@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -25,6 +24,9 @@ const (
 	// the master client to reach one, and the query itself.
 	masterQueryTimeout = 30 * time.Second
 )
+
+// bucketSizeMetricsDelay lets the system stabilize before the first round
+var bucketSizeMetricsDelay = 10 * time.Second
 
 // CollectionInfo holds collection statistics
 // Used for both metrics collection and quota enforcement
@@ -54,7 +56,7 @@ func (c *CollectionInfo) LogicalSize() float64 {
 func (s3a *S3ApiServer) startBucketSizeMetricsLoop(ctx context.Context) {
 	// Initial delay to let the system stabilize
 	select {
-	case <-time.After(10 * time.Second):
+	case <-time.After(bucketSizeMetricsDelay):
 	case <-ctx.Done():
 		return
 	}
@@ -70,13 +72,11 @@ func (s3a *S3ApiServer) startBucketSizeMetricsLoop(ctx context.Context) {
 		glog.V(1).Infof("No masters configured, skipping bucket size metrics collection")
 		return
 	}
-	filer := s3a.option.Filers[0]
-	lockClient := cluster.NewLockClient(s3a.option.GrpcDialOption, filer)
-	lockClient.TokenSource = security.FilerAdminToken
-	owner := string(filer) + "-s3-metrics"
+	owner := string(s3a.option.Filers[0]) + "-s3-metrics"
 
-	// Start long-lived lock - this S3 instance will only collect metrics when it holds the lock
-	lock := lockClient.StartLongLivedLock(s3MetricsLockName, owner, func(newLockOwner string) {
+	// Start long-lived lock - this S3 instance will only collect metrics when it holds the lock.
+	// This lock client follows the filers the masters list: the first of -filer may be away.
+	lock := s3a.objectWriteLockClient.StartLongLivedLock(s3MetricsLockName, owner, func(newLockOwner string) {
 		glog.V(1).Infof("S3 bucket size metrics lock owner changed to: %s", newLockOwner)
 	}, bucketSizeMetricsInterval)
 	defer lock.Stop()

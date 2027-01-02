@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"syscall"
 	"testing"
@@ -283,7 +284,7 @@ func TestOpenWithoutAttrRecordIsQuiet(t *testing.T) {
 		if !recorded() {
 			t.Fatal("attribute reply left no record")
 		}
-		k.wfs.Forget(k.inode, 1)
+		k.wfs.Forget(k.inode, 2)
 		if recorded() {
 			t.Fatal("record survived the forget of its node id")
 		}
@@ -679,6 +680,99 @@ func TestPeerEventInvalidatesKernelAttr(t *testing.T) {
 		defer k.wfs.ReleaseHandle(FileHandleId(out.Fh))
 		k.apply(kernelAttrTestEvent(100, 1001, time.Now().UnixNano(), peer))
 		k.wantAttrNotify("peer event for a file with an open handle")
+	})
+}
+
+// With writeback caching the kernel keeps the size and the times it has for an inode, and
+// takes those of a peer's change only with a new one: the names of the file are dropped, or
+// those of an open file once it is closed.
+func TestPeerEventRenewsKernelInodeUnderWriteback(t *testing.T) {
+	const peer = 2
+	names := []string{"file", "link"}
+	setup := func(t *testing.T, writeback bool) (k *kernelAttrTest, wantDropped func(when string, want []string)) {
+		k = newKernelAttrTest(t)
+		k.wfs.option.WritebackCache = writeback
+		k.wfs.inodeToPath.AddPath(k.inode, "/dir/link")
+		k.store(100, 1000, 0)
+		dropped := recordKernelDrops(t, k.wfs)
+		seen := 0
+		return k, func(when string, want []string) {
+			t.Helper()
+			for end := time.Now().Add(5 * time.Second); len(dropped()) < seen+len(want) && time.Now().Before(end); {
+				time.Sleep(time.Millisecond)
+			}
+			got := dropped()[seen:]
+			seen += len(got)
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Fatalf("%s: kernel lookups dropped %v, want %v", when, got, want)
+			}
+		}
+	}
+	open := func(k *kernelAttrTest) *FileHandle {
+		out := &fuse.OpenOut{}
+		if status := k.wfs.Open(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: k.inode}, Flags: syscall.O_RDONLY}, out); status != fuse.OK {
+			t.Fatalf("Open: %v", status)
+		}
+		return k.wfs.GetHandle(FileHandleId(out.Fh))
+	}
+	t.Run("closed", func(t *testing.T) {
+		k, wantDropped := setup(t, true)
+		k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer))
+		wantDropped("peer event", names)
+	})
+	t.Run("open", func(t *testing.T) {
+		k, wantDropped := setup(t, true)
+		fh := open(k)
+		k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer))
+		wantDropped("peer event for an open file", nil)
+		k.wfs.ReleaseHandle(fh.fh)
+		wantDropped("close", names)
+		k.wfs.ReleaseHandle(open(k).fh)
+		wantDropped("open and close since", nil)
+	})
+	t.Run("closed with its flush to come", func(t *testing.T) {
+		k, wantDropped := setup(t, true)
+		k.wfs.asyncFlushCh = make(chan *asyncFlushItem, 1)
+		fh := open(k)
+		fh.asyncFlushPending.Store(true)
+		k.wfs.ReleaseHandle(fh.fh)
+		k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer))
+		wantDropped("peer event before the flush", nil)
+		k.wfs.processAsyncFlushItem(<-k.wfs.asyncFlushCh)
+		wantDropped("flush", names)
+	})
+	t.Run("opened again", func(t *testing.T) {
+		k, wantDropped := setup(t, true)
+		fh := open(k)
+		k.wfs.renewKernelInode(k.inode, kernelAttrTestFile) // the end of an earlier handle
+		wantDropped("close of an earlier handle", nil)
+		k.wfs.ReleaseHandle(fh.fh)
+		wantDropped("close", names)
+	})
+	t.Run("forgotten by the kernel and looked up since", func(t *testing.T) {
+		k, wantDropped := setup(t, true)
+		fh := open(k)
+		k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer))
+		k.wfs.Forget(k.inode, 2)
+		k.wfs.inodeToPath.Lookup(kernelAttrTestFile, 1, false, false, k.inode+1, true)
+		k.wfs.ReleaseHandle(fh.fh)
+		wantDropped("close", []string{"file"})
+	})
+	t.Run("own event", func(t *testing.T) {
+		k, wantDropped := setup(t, true)
+		fh := open(k)
+		k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), k.wfs.signature))
+		k.wfs.ReleaseHandle(fh.fh)
+		wantDropped("own event", nil)
+	})
+	t.Run("no writeback caching", func(t *testing.T) {
+		k, wantDropped := setup(t, false)
+		k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer))
+		fh := open(k)
+		k.apply(kernelAttrTestEvent(300, 1002, time.Now().UnixNano(), peer))
+		k.wfs.ReleaseHandle(fh.fh)
+		wantDropped("peer events", nil)
 	})
 }
 

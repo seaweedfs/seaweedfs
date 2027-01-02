@@ -143,6 +143,12 @@ func (vs *VolumeServer) AllocateVolume(ctx context.Context, req *volume_server_p
 		vs.ldbTimout,
 	)
 
+	// The master gave up, as it does on a disk that hangs, and took another id
+	// by now. Its collection may be deleted too.
+	if gone := ctx.Err(); err == nil && gone != nil {
+		err = errors.Join(gone, vs.store.DiscardVolume(needle.VolumeId(req.VolumeId)))
+	}
+
 	if err != nil {
 		glog.Errorf("assign volume %v: %v", req, err)
 	} else {

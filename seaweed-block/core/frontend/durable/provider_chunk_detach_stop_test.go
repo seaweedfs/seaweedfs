@@ -35,7 +35,7 @@ type parkView struct {
 
 func (v *parkView) arm() {
 	v.mu.Lock()
-	v.armed, v.entered, v.release = true, make(chan struct{}), make(chan struct{})
+	v.armed, v.entered, v.release, v.once = true, make(chan struct{}), make(chan struct{}), sync.Once{}
 	v.mu.Unlock()
 }
 

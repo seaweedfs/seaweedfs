@@ -653,3 +653,63 @@ func TestAChangedRecordRebuildsItsProvider(t *testing.T) {
 	require.NotNil(t, after)
 	assert.NotSame(t, before, after.provider, "a changed record kept its provider")
 }
+
+// slowReadStore gives another server the time to change a provider after this
+// one has read it.
+type slowReadStore struct{ *MemoryOIDCProviderStore }
+
+func (s *slowReadStore) GetProviderByARN(ctx context.Context, filerAddress string, arn string) (*OIDCProviderRecord, error) {
+	rec, err := s.MemoryOIDCProviderStore.GetProviderByARN(ctx, filerAddress, arn)
+	time.Sleep(50 * time.Millisecond)
+	return rec, err
+}
+
+// Changes made through several servers at the same time are all kept.
+func TestConcurrentProviderChangesAreAllKept(t *testing.T) {
+	ctx := context.Background()
+	store := &slowReadStore{NewMemoryOIDCProviderStore()}
+	arn := arnOf(t, persistTestAPIIssuer)
+	atOnce := func(changes ...func(*IAMManager) error) []error {
+		errs := make([]error, len(changes))
+		var wg sync.WaitGroup
+		for i, change := range changes {
+			mgr := startServer(t, store)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[i] = change(mgr)
+			}()
+		}
+		wg.Wait()
+		return errs
+	}
+
+	create := func(clientID string) func(*IAMManager) error {
+		return func(mgr *IAMManager) error {
+			return mgr.CreateOIDCProvider(ctx, &OIDCProviderRecord{ARN: arn, URL: persistTestAPIIssuer, ClientIDs: []string{clientID}})
+		}
+	}
+	errs := atOnce(create("first"), create("second"))
+	created, refused := "first", errs[1]
+	if errs[0] != nil {
+		created, refused = "second", errs[0]
+		assert.NoError(t, errs[1], "neither server created the provider")
+	}
+	assert.ErrorIs(t, refused, ErrOIDCProviderAlreadyExists, "two servers created the same provider")
+
+	for _, err := range atOnce(
+		func(mgr *IAMManager) error { return mgr.AddClientIDToOIDCProvider(ctx, arn, "web") },
+		func(mgr *IAMManager) error { return mgr.AddClientIDToOIDCProvider(ctx, arn, "mobile") },
+		func(mgr *IAMManager) error { return mgr.TagOIDCProvider(ctx, arn, map[string]string{"team": "a"}) },
+		func(mgr *IAMManager) error {
+			return mgr.UpdateOIDCProviderThumbprints(ctx, arn, []string{strings.Repeat("a", 40)})
+		},
+	) {
+		assert.NoError(t, err)
+	}
+	rec, err := store.GetProviderByARN(ctx, "", arn)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{created, "web", "mobile"}, rec.ClientIDs)
+	assert.Equal(t, map[string]string{"team": "a"}, rec.Tags)
+	assert.Len(t, rec.Thumbprints, 1)
+}
