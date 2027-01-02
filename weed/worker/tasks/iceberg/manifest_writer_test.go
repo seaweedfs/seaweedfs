@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"path"
 	"reflect"
 	"slices"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/rowchannel"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/rowingest"
+	"github.com/twmb/avro"
 	"github.com/twmb/avro/ocf"
 )
 
@@ -176,9 +178,10 @@ func TestWriteManifestWithFixedPartitionFields(t *testing.T) {
 	}
 }
 
-// A table partitioned by two uuids, or two decimals, takes rows, and its
-// manifest can be read by every engine.
-func TestRowIngestFixedPartitionFields(t *testing.T) {
+// A table partitioned by two uuids, or two decimals, takes rows and is
+// maintained, and every engine can read the manifests. Those maintenance reads
+// are like the ones of another engine, which refer to one type twice.
+func TestFixedPartitionFieldsAreIngestedAndMaintained(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		typ  iceberg.Type
@@ -200,8 +203,29 @@ func TestRowIngestFixedPartitionFields(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for i := range 2 {
-				b, err := v.Decode(rowingest.FormatJSON, []byte(fmt.Sprintf("{\"id\":%d,\"a\":%q,\"b\":%q}\n", i+1, tc.a[i], tc.b[i])))
+			setup := tableSetup{BucketName: riBucket, Namespace: "ns", TableName: "t"}
+			requireTable := func(step string, wantManifests, wantFiles int) {
+				t.Helper()
+				ids, files := f.committed(t)
+				manifests := currentManifests(t, f.fs.Client, setup)
+				if !slices.Equal(ids, idRange(1, 4)) || len(manifests) != wantManifests || len(files) != wantFiles {
+					t.Fatalf("%s: rows %v in %d manifests and %d files, want %d and %d", step, ids, len(manifests), len(files), wantManifests, wantFiles)
+				}
+				for _, df := range files {
+					got := fmt.Sprintf("%v %v", df.Partition()[1000], df.Partition()[1001])
+					for _, id := range f.fileIDs(t, f.metadata(t).DataPath, df.FilePath()) {
+						if want := tc.a[id%2] + " " + tc.b[id%2]; got != want {
+							t.Errorf("%s: row %d is in partition %s, want %s", step, id, got, want)
+						}
+					}
+				}
+				for _, mf := range manifests {
+					requireInlineTypes(t, f.manifest(t, mf))
+				}
+			}
+
+			for id := 1; id <= 4; id++ {
+				b, err := v.Decode(rowingest.FormatJSON, []byte(fmt.Sprintf("{\"id\":%d,\"a\":%q,\"b\":%q}\n", id, tc.a[id%2], tc.b[id%2])))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -209,31 +233,66 @@ func TestRowIngestFixedPartitionFields(t *testing.T) {
 				b.Release()
 				f.mustRun(t)
 			}
-			f.requireCommitted(t, idRange(1, 2))
-			f.requireFixedPartitions(t, tc.a, tc.b)
+			f.requireCommitted(t, idRange(1, 4))
+			requireTable("ingested", 4, 4)
+
+			for _, mf := range currentManifests(t, f.fs.Client, setup) {
+				if err := saveFilerFile(t.Context(), f.fs.Client, path.Join(riWarehouse, "metadata"), path.Base(mf.FilePath()), referToFirstType(t, f.manifest(t, mf))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h := NewHandler(nil)
+			config := Config{TargetFileSizeBytes: 1 << 20, MinInputFiles: 2, MinManifestsToRewrite: 2, MaxCommitRetries: 3}
+			if result, _, err := h.rewriteManifests(t.Context(), f.fs.Client, riBucket, riTablePath, config); err != nil {
+				t.Fatal(result, err)
+			}
+			requireTable("manifests rewritten", 1, 4)
+			if result, _, err := h.compactDataFiles(t.Context(), f.fs.Client, riBucket, riTablePath, config, nil); err != nil {
+				t.Fatal(result, err)
+			}
+			requireTable("compacted", 1, 2)
 		})
 	}
 }
 
-// requireFixedPartitions checks the partitions of the table's files, a and b by
-// the id of their row, and that every engine can read its manifests.
-func (f *rowIngestFixture) requireFixedPartitions(t *testing.T, a, b [2]string) {
+func (f *rowIngestFixture) manifest(t *testing.T, mf iceberg.ManifestFile) []byte {
 	t.Helper()
-	_, files := f.committed(t)
-	if len(files) != 2 {
-		t.Fatalf("%d files, want 2", len(files))
+	data, err := loadFileByIcebergPath(t.Context(), f.fs.Client, riBucket, f.metadata(t).DataPath, mf.FilePath())
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, df := range files {
-		row := f.fileIDs(t, f.metadata(t).DataPath, df.FilePath())[0] - 1
-		if got, want := fmt.Sprintf("%v %v", df.Partition()[1000], df.Partition()[1001]), a[row]+" "+b[row]; got != want {
-			t.Errorf("row %d is in partition %s, want %s", row+1, got, want)
-		}
+	return data
+}
+
+// referToFirstType replaces the type of a manifest's second partition field by
+// a reference to the type of the first one.
+func referToFirstType(t *testing.T, manifest []byte) []byte {
+	t.Helper()
+	reader, err := ocf.NewReader(bytes.NewReader(manifest))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, mf := range currentManifests(t, f.fs.Client, tableSetup{BucketName: riBucket, Namespace: "ns", TableName: "t"}) {
-		data, err := loadFileByIcebergPath(t.Context(), f.fs.Client, riBucket, f.metadata(t).DataPath, mf.FilePath())
-		if err != nil {
-			t.Fatal(err)
-		}
-		requireInlineTypes(t, data)
+	defer reader.Close()
+	meta := reader.Metadata()
+	var schema map[string]any
+	if err := json.Unmarshal(meta["avro.schema"], &schema); err != nil {
+		t.Fatal(err)
 	}
+	fields := avroFieldType(avroFieldType(schema, "data_file"), "partition")["fields"].([]any)
+	branches := func(i int) []any { return fields[i].(map[string]any)["type"].([]any) }
+	branches(1)[1] = branches(0)[1].(map[string]any)["name"]
+	schemaJSON, err := json.Marshal(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(meta, "avro.schema")
+	delete(meta, "avro.codec")
+	marker := [16]byte(manifest[len(manifest)-16:]) // ends the header, and every block
+	var out bytes.Buffer
+	if _, err := ocf.NewWriter(&out, avro.MustParse(`"null"`), ocf.WithSchema(string(schemaJSON)), ocf.WithMetadata(meta),
+		ocf.WithCodec(ocf.DeflateCodec(-1)), ocf.WithSyncMarker(marker)); err != nil {
+		t.Fatal(err)
+	}
+	_, blocks, _ := bytes.Cut(manifest, marker[:])
+	return append(out.Bytes(), blocks...)
 }
