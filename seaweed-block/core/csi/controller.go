@@ -50,6 +50,8 @@ type ControllerServer struct {
 	provisioner      VolumeProvisioner
 	metadataResolver KubernetesMetadataResolver
 	registrar        VolumeObjectRegistrar
+	attacher         VolumeAttacher
+	attachments      VolumeAttachments
 }
 
 func NewControllerServer(lookup PublishTargetLookup) *ControllerServer {
@@ -66,6 +68,41 @@ func NewControllerServerWithProvisionerAndMetadataResolver(lookup PublishTargetL
 
 func NewControllerServerWithProvisionerMetadataAndRegistrar(lookup PublishTargetLookup, provisioner VolumeProvisioner, resolver KubernetesMetadataResolver, registrar VolumeObjectRegistrar) *ControllerServer {
 	return &ControllerServer{lookup: lookup, provisioner: provisioner, metadataResolver: resolver, registrar: registrar}
+}
+
+// UseAttacher makes publish and unpublish record the volume's node. Call it
+// before serving.
+func (s *ControllerServer) UseAttacher(a VolumeAttacher) { s.attacher = a }
+
+// UseVolumeAttachments lets a publish take back a record of a node that
+// Kubernetes knows nothing of. Call it before serving.
+func (s *ControllerServer) UseVolumeAttachments(a VolumeAttachments) { s.attachments = a }
+
+// attach records the volume's node. blockmaster refuses it while it has another
+// node on record. Kubernetes detaches that node first, so normally this does not
+// last; but it never will if its VolumeAttachment is gone: removed by hand with
+// its finalizer, or ended by a driver of before these records. Then the record
+// is taken back here.
+func (s *ControllerServer) attach(ctx context.Context, volumeID, nodeID string) error {
+	err := s.attacher.AttachVolume(ctx, volumeID, nodeID)
+	reason, about := lifecycleclient.ReasonDetail(err)
+	holder := about[lifecycleclient.NodeMetadata]
+	if reason != lifecycleclient.ReasonAttachedElsewhere || holder == "" || s.attachments == nil {
+		return err // blockmaster's code: FailedPrecondition while another node has the volume
+	}
+	other, lookupErr := s.attachments.OtherAttachment(ctx, volumeID, nodeID)
+	if lookupErr != nil {
+		log.Printf("blockcsi: volume %q: cannot tell whether Kubernetes has it attached to node %q: %v", volumeID, holder, lookupErr)
+		return err
+	}
+	if other != "" {
+		return err
+	}
+	log.Printf("blockcsi: volume %q: Kubernetes has no VolumeAttachment for it but that of node %q; taking it from node %q, which blockmaster has on record", volumeID, nodeID, holder)
+	if err := s.attacher.DetachVolume(ctx, volumeID, holder); err != nil {
+		return err
+	}
+	return s.attacher.AttachVolume(ctx, volumeID, nodeID)
 }
 
 func (s *ControllerServer) CreateVolume(ctx context.Context, req *csipb.CreateVolumeRequest) (*csipb.CreateVolumeResponse, error) {
@@ -178,6 +215,9 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 	if req.GetNodeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "node ID is required")
 	}
+	if req.GetVolumeCapability() == nil {
+		return nil, status.Error(codes.InvalidArgument, "volume capability is required")
+	}
 	if s.lookup == nil {
 		return nil, status.Error(codes.FailedPrecondition, "publish target lookup is not configured")
 	}
@@ -205,6 +245,13 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 	}
 	if iscsiMultipathFromContext(req.GetVolumeContext()) {
 		pubCtx["stage2_multipath"] = "true"
+	}
+	// A static PV can ask for an access mode for several nodes, which the driver
+	// does not support but never refused here: such a volume has no one node.
+	if s.attacher != nil && supportsVolumeCapabilities([]*csipb.VolumeCapability{req.GetVolumeCapability()}) {
+		if err := s.attach(ctx, req.GetVolumeId(), req.GetNodeId()); err != nil {
+			return nil, err
+		}
 	}
 	return &csipb.ControllerPublishVolumeResponse{PublishContext: pubCtx}, nil
 }
@@ -255,7 +302,15 @@ func hasControllerMultipathPaths(ctx map[string]string, minPaths int) bool {
 	return len(nvmeAddrsFromContext(ctx)) >= minPaths
 }
 
-func (s *ControllerServer) ControllerUnpublishVolume(context.Context, *csipb.ControllerUnpublishVolumeRequest) (*csipb.ControllerUnpublishVolumeResponse, error) {
+func (s *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *csipb.ControllerUnpublishVolumeRequest) (*csipb.ControllerUnpublishVolumeResponse, error) {
+	if req.GetVolumeId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume ID is required")
+	}
+	if s.attacher != nil {
+		if err := s.attacher.DetachVolume(ctx, req.GetVolumeId(), req.GetNodeId()); err != nil {
+			return nil, err
+		}
+	}
 	return &csipb.ControllerUnpublishVolumeResponse{}, nil
 }
 

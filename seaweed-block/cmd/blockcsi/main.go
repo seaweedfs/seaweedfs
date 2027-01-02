@@ -140,6 +140,7 @@ func run(f flags) int {
 		lookup      blockcsi.PublishTargetLookup
 		reporter    blockcsi.EventReporter
 		provisioner blockcsi.VolumeProvisioner
+		attacher    blockcsi.VolumeAttacher
 		resolver    blockcsi.KubernetesMetadataResolver
 		registrar   blockcsi.VolumeObjectRegistrar
 	)
@@ -167,7 +168,8 @@ func run(f flags) int {
 		}
 		lookup = blockcsi.NewControlStatusLookupWithOptions(evidence, opts...)
 		reporter = blockcsi.NewControlEventReporter(control.NewObservationServiceClient(masterConn))
-		provisioner = blockcsi.NewControlLifecycleProvisioner(control.NewLifecycleServiceClient(masterConn))
+		lifecycle := blockcsi.NewControlLifecycleProvisioner(control.NewLifecycleServiceClient(masterConn))
+		provisioner, attacher = lifecycle, lifecycle
 	}
 	if f.pvcUIDLookup && provisioner != nil {
 		resolver, err = blockcsi.NewInClusterPVCMetadataResolver()
@@ -197,7 +199,12 @@ func run(f flags) int {
 
 	srv := link.NewServer(link.ServerConfig{})
 	csipb.RegisterIdentityServer(srv, blockcsi.NewIdentityServer())
-	csipb.RegisterControllerServer(srv, blockcsi.NewControllerServerWithProvisionerMetadataAndRegistrar(lookup, provisioner, resolver, registrar))
+	controllerSrv := blockcsi.NewControllerServerWithProvisionerMetadataAndRegistrar(lookup, provisioner, resolver, registrar)
+	controllerSrv.UseAttacher(attacher)
+	if attachments, err := blockcsi.NewInClusterVolumeAttachments(); err == nil { // an error: not in a cluster
+		controllerSrv.UseVolumeAttachments(attachments)
+	}
+	csipb.RegisterControllerServer(srv, controllerSrv)
 	csipb.RegisterNodeServer(srv, nodeSrv)
 
 	if f.printReadyLine {

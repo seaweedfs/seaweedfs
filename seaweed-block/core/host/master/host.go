@@ -156,6 +156,7 @@ type Host struct {
 	probeSlots          slotServers // replica -> server, for the round
 	cfg                 Config
 	attest              *storeAttestations // primaries' attested write-ACK stores
+	nodes               *nodeAttachments   // the node that each volume is attached to (node_attachment.go)
 	healthMu            sync.Mutex         // orders replica health events with their accepted heartbeats (#128 rule 6)
 	log                 *log.Logger
 	gateNoteMu          sync.Mutex        // guards gateNoteLast, unplacedLast, gateSaid and gateReplaces
@@ -351,6 +352,10 @@ func New(cfg Config) (*Host, error) {
 	h.journal.setSelf(storeident.Of(cfg.AuthorityStoreDir))
 	if h.attest, err = loadStoreAttestations(cfg.AuthorityStoreDir); err != nil {
 		_ = boot.Close() // release the store lock: this master never serves
+		return nil, fmt.Errorf("master.New: %w", err)
+	}
+	if h.nodes, err = loadNodeAttachments(cfg.AuthorityStoreDir); err != nil {
+		_ = boot.Close()
 		return nil, fmt.Errorf("master.New: %w", err)
 	}
 	// The lifecycle stores open before the format decision: they are part of

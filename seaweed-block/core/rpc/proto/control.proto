@@ -145,6 +145,14 @@ service LifecycleService {
     // must repeat server_id. A retired host that returns registers again and
     // is judged at its reported read level.
     rpc RetireHost(RetireHostRequest) returns (RetireHostResponse);
+    // AttachVolume records the one node (of the CSI driver, not a server id)
+    // that may use the volume. Refused (FAILED_PRECONDITION) while another
+    // node has it. For the node that has it, nothing changes.
+    rpc AttachVolume(AttachVolumeRequest) returns (AttachVolumeResponse);
+    // DetachVolume takes the volume from the node. A node that does not have
+    // it is answered OK and changes nothing, so a late or repeated call never
+    // takes the volume from the next node.
+    rpc DetachVolume(DetachVolumeRequest) returns (DetachVolumeResponse);
 }
 
 message FinalizeFormatRequest {
@@ -745,3 +753,17 @@ message GetReplicaStoreResponse {
     // line's primary of a replicated one.
     bool replicated = 4;
 }
+
+message AttachVolumeRequest {
+    string volume_id = 1;
+    string node_id = 2;
+}
+
+message AttachVolumeResponse {}
+
+message DetachVolumeRequest {
+    string volume_id = 1;
+    string node_id = 2; // empty: whichever node has the volume
+}
+
+message DetachVolumeResponse {}

@@ -75,6 +75,12 @@ func writeRecordDurably(dir, name string, raw []byte) error {
 	return nil
 }
 
+// WriteRecordFile replaces dir/name with raw, durably. After an error the file
+// may be the old or the new one.
+func WriteRecordFile(dir, name string, raw []byte) error {
+	return writeRecordDurably(dir, name, raw)
+}
+
 type recordWrite struct {
 	name string
 	raw  []byte

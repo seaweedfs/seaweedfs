@@ -2169,8 +2169,9 @@ func TestG15e_CSIReattachUsesFreshPublishTargetAfterUnstage(t *testing.T) {
 	target2 := filepath.Join(t.TempDir(), "pod-b")
 
 	firstPublish, err := controller.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
-		VolumeId: "v1",
-		NodeId:   "node-a",
+		VolumeId:         "v1",
+		NodeId:           "node-a",
+		VolumeCapability: testVolumeCapability(),
 	})
 	if err != nil {
 		t.Fatalf("first ControllerPublishVolume: %v", err)
@@ -2223,8 +2224,9 @@ func TestG15e_CSIReattachUsesFreshPublishTargetAfterUnstage(t *testing.T) {
 		IQN:       "iqn.2026-05.example.v3:v1-new",
 	}
 	secondPublish, err := controller.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
-		VolumeId: "v1",
-		NodeId:   "node-a",
+		VolumeId:         "v1",
+		NodeId:           "node-a",
+		VolumeCapability: testVolumeCapability(),
 	})
 	if err != nil {
 		t.Fatalf("second ControllerPublishVolume: %v", err)

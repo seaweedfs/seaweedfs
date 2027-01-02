@@ -91,6 +91,21 @@ type VolumeProvisioner interface {
 	DeleteVolume(ctx context.Context, volumeID string) error
 }
 
+// VolumeAttacher records in blockmaster which node has a volume. Attach fails
+// with FailedPrecondition while another node has it; Detach of a node that does
+// not have it changes nothing.
+type VolumeAttacher interface {
+	AttachVolume(ctx context.Context, volumeID, nodeID string) error
+	DetachVolume(ctx context.Context, volumeID, nodeID string) error
+}
+
+// VolumeAttachments is what Kubernetes says of the nodes that have a volume.
+type VolumeAttachments interface {
+	// OtherAttachment names a VolumeAttachment of this driver that is, or may
+	// be, one of the volume for another node than nodeID. "": there is none.
+	OtherAttachment(ctx context.Context, volumeID, nodeID string) (string, error)
+}
+
 // VolumeObjectRegistrar creates the Kubernetes-facing SwBlockVolume identity
 // object after CSI provisioning succeeds. It owns metadata/spec identity only;
 // status remains operator-status owned and finalizers remain lifecycle-owner

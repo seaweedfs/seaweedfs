@@ -43,6 +43,7 @@ func TestControllerPublishRefusesMultipathUnlessTheVolumeHasOneReplica(t *testin
 		s := NewControllerServer(&stubLookup{target: target})
 		_, err := s.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
 			VolumeId: "v1", NodeId: "node-a", VolumeContext: vc,
+			VolumeCapability: testVolumeCapability(),
 		})
 		if status.Code(err) != codes.FailedPrecondition {
 			t.Fatalf("volume context %v: err=%v, want FailedPrecondition", vc, err)
@@ -51,6 +52,7 @@ func TestControllerPublishRefusesMultipathUnlessTheVolumeHasOneReplica(t *testin
 	s := NewControllerServer(&stubLookup{target: target})
 	if _, err := s.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
 		VolumeId: "v1", NodeId: "node-a", VolumeContext: map[string]string{"stage2_multipath": "true", "replicationFactor": "1"},
+		VolumeCapability: testVolumeCapability(),
 	}); err != nil {
 		t.Fatalf("one replica with multipath: %v", err)
 	}
@@ -177,6 +179,7 @@ func TestControllerPublishRefusesSeveralPortalsForAReplicatedVolumeWithoutTheFla
 		s := NewControllerServer(&stubLookup{target: target})
 		_, err := s.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
 			VolumeId: "v1", NodeId: "node-a", VolumeContext: map[string]string{"replicationFactor": "3"},
+			VolumeCapability: testVolumeCapability(),
 		})
 		if status.Code(err) != codes.FailedPrecondition {
 			t.Fatalf("%s target with two portals: err=%v, want FailedPrecondition", target.Protocol, err)

@@ -197,6 +197,10 @@ func TestG15a_BlockCSIControllerPublishUsesMasterFrontendFact(t *testing.T) {
 		resp, err := client.ControllerPublishVolume(ctx, &csipb.ControllerPublishVolumeRequest{
 			VolumeId: "v1",
 			NodeId:   "node-a",
+			VolumeCapability: &csipb.VolumeCapability{
+				AccessType: &csipb.VolumeCapability_Mount{Mount: &csipb.VolumeCapability_MountVolume{}},
+				AccessMode: &csipb.VolumeCapability_AccessMode{Mode: csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+			},
 		})
 		cancel()
 		if err == nil {

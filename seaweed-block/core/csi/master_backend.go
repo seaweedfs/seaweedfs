@@ -7,6 +7,8 @@ import (
 	"strconv"
 
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // ControlStatusLookup reads master EvidenceService status and
@@ -121,6 +123,27 @@ func (p *ControlLifecycleProvisioner) DeleteVolume(ctx context.Context, volumeID
 		return fmt.Errorf("csi: lifecycle provisioner not configured")
 	}
 	_, err := p.client.DeleteVolume(ctx, &control.DeleteVolumeRequest{VolumeId: volumeID})
+	return err
+}
+
+// AttachVolume implements VolumeAttacher.
+func (p *ControlLifecycleProvisioner) AttachVolume(ctx context.Context, volumeID, nodeID string) error {
+	_, err := p.client.AttachVolume(ctx, &control.AttachVolumeRequest{VolumeId: volumeID, NodeId: nodeID})
+	return unlessOldMaster(err)
+}
+
+// DetachVolume implements VolumeAttacher.
+func (p *ControlLifecycleProvisioner) DetachVolume(ctx context.Context, volumeID, nodeID string) error {
+	_, err := p.client.DetachVolume(ctx, &control.DetachVolumeRequest{VolumeId: volumeID, NodeId: nodeID})
+	return unlessOldMaster(err)
+}
+
+// unlessOldMaster: a blockmaster without the call keeps no attachments, so
+// there is nothing to record and nothing to take back.
+func unlessOldMaster(err error) error {
+	if status.Code(err) == codes.Unimplemented {
+		return nil
+	}
 	return err
 }
 

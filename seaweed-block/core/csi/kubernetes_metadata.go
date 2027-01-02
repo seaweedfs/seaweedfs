@@ -25,16 +25,118 @@ const (
 )
 
 type InClusterPVCMetadataResolver struct {
-	client *http.Client
-	host   string
-	token  string
+	client    *http.Client
+	host      string
+	token     string
+	tokenFile string
 }
 
 type InClusterSwBlockVolumeRegistrar struct {
 	client    *http.Client
 	host      string
 	token     string
+	tokenFile string
 	namespace string
+}
+
+// InClusterVolumeAttachments reads the VolumeAttachments of the cluster.
+type InClusterVolumeAttachments struct {
+	client    *http.Client
+	host      string
+	token     string
+	tokenFile string
+}
+
+func NewInClusterVolumeAttachments() (*InClusterVolumeAttachments, error) {
+	client, host, token, err := newInClusterKubernetesClient()
+	if err != nil {
+		return nil, err
+	}
+	return &InClusterVolumeAttachments{client: client, host: host, token: token, tokenFile: serviceAccountTokenPath}, nil
+}
+
+// OtherAttachment implements VolumeAttachments. It compares with the node that
+// is being published to, not with the one on record: should the node IDs of the
+// driver not be the node names of Kubernetes, every attachment is another one.
+func (a *InClusterVolumeAttachments) OtherAttachment(ctx context.Context, volumeID, nodeID string) (string, error) {
+	var attachments struct {
+		Items []struct {
+			Metadata struct {
+				Name string `json:"name"`
+			} `json:"metadata"`
+			Spec struct {
+				Attacher string `json:"attacher"`
+				NodeName string `json:"nodeName"`
+				Source   struct {
+					PersistentVolumeName string `json:"persistentVolumeName"`
+				} `json:"source"`
+			} `json:"spec"`
+		} `json:"items"`
+	}
+	if err := a.list(ctx, "/apis/storage.k8s.io/v1/volumeattachments", "VolumeAttachmentList", &attachments); err != nil {
+		return "", err
+	}
+	var volumes struct {
+		Items []struct {
+			Metadata struct {
+				Name string `json:"name"`
+			} `json:"metadata"`
+			Spec struct {
+				CSI struct {
+					VolumeHandle string `json:"volumeHandle"`
+				} `json:"csi"`
+			} `json:"spec"`
+		} `json:"items"`
+	}
+	if err := a.list(ctx, "/api/v1/persistentvolumes", "PersistentVolumeList", &volumes); err != nil {
+		return "", err
+	}
+	handle := make(map[string]string, len(volumes.Items))
+	for _, pv := range volumes.Items {
+		handle[pv.Metadata.Name] = pv.Spec.CSI.VolumeHandle
+	}
+	for _, va := range attachments.Items {
+		if va.Spec.Attacher != DriverName || va.Spec.NodeName == nodeID {
+			continue
+		}
+		// One whose PV is not known may be one of this volume.
+		if h := handle[va.Spec.Source.PersistentVolumeName]; h == volumeID || h == "" {
+			return va.Metadata.Name, nil
+		}
+	}
+	return "", nil
+}
+
+// list reads all objects at path. An answer that is no such list is an error,
+// never an empty list.
+func (a *InClusterVolumeAttachments) list(ctx context.Context, path, kind string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.host+path, nil)
+	if err != nil {
+		return err
+	}
+	setToken(req, a.token, a.tokenFile)
+	resp, err := answer.DoHTTP(a.client, req, answer.Unsent)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("kubernetes api: GET %s: status %d: %.200s", path, resp.StatusCode, body)
+	}
+	var is struct {
+		Kind string `json:"kind"`
+	}
+	if err := json.Unmarshal(body, &is); err != nil {
+		return err
+	}
+	if is.Kind != kind {
+		return fmt.Errorf("kubernetes api: GET %s answered a %q, not a %s", path, is.Kind, kind)
+	}
+	return json.Unmarshal(body, out)
 }
 
 func NewInClusterPVCMetadataResolver() (*InClusterPVCMetadataResolver, error) {
@@ -42,7 +144,7 @@ func NewInClusterPVCMetadataResolver() (*InClusterPVCMetadataResolver, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &InClusterPVCMetadataResolver{client: client, host: host, token: token}, nil
+	return &InClusterPVCMetadataResolver{client: client, host: host, token: token, tokenFile: serviceAccountTokenPath}, nil
 }
 
 func NewInClusterSwBlockVolumeRegistrar(namespace string) (*InClusterSwBlockVolumeRegistrar, error) {
@@ -54,7 +156,7 @@ func NewInClusterSwBlockVolumeRegistrar(namespace string) (*InClusterSwBlockVolu
 	if err != nil {
 		return nil, err
 	}
-	return &InClusterSwBlockVolumeRegistrar{client: client, host: host, token: token, namespace: namespace}, nil
+	return &InClusterSwBlockVolumeRegistrar{client: client, host: host, token: token, tokenFile: serviceAccountTokenPath, namespace: namespace}, nil
 }
 
 func newInClusterKubernetesClient() (*http.Client, string, string, error) {
@@ -85,6 +187,17 @@ func newInClusterKubernetesClient() (*http.Client, string, string, error) {
 	return client, "https://" + net.JoinHostPort(host, port), strings.TrimSpace(string(tokenBytes)), nil
 }
 
+// setToken sends the token that the file has now: Kubernetes replaces it before
+// it expires. If the file cannot be read, it is the token of the start.
+func setToken(req *http.Request, start, file string) {
+	if b, err := os.ReadFile(file); err == nil && len(bytes.TrimSpace(b)) > 0 {
+		start = string(bytes.TrimSpace(b))
+	}
+	if start != "" {
+		req.Header.Set("Authorization", "Bearer "+start)
+	}
+}
+
 func (r *InClusterPVCMetadataResolver) ResolvePVCUID(ctx context.Context, name, namespace string) (string, error) {
 	if r == nil || r.client == nil {
 		return "", fmt.Errorf("resolver not configured")
@@ -97,7 +210,7 @@ func (r *InClusterPVCMetadataResolver) ResolvePVCUID(ctx context.Context, name, 
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+r.token)
+	setToken(req, r.token, r.tokenFile)
 	resp, err := answer.DoHTTP(r.client, req, answer.Unsent)
 	if err != nil {
 		return "", err
@@ -195,9 +308,7 @@ func (r *InClusterSwBlockVolumeRegistrar) setJSONHeaders(req *http.Request) {
 	if req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if r.token != "" {
-		req.Header.Set("Authorization", "Bearer "+r.token)
-	}
+	setToken(req, r.token, r.tokenFile)
 }
 
 type swBlockVolumeObject struct {

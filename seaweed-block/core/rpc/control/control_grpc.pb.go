@@ -794,6 +794,8 @@ const (
 	LifecycleService_FormatLevel_FullMethodName            = "/seaweedfs.block.control.LifecycleService/FormatLevel"
 	LifecycleService_GetReplicaStore_FullMethodName        = "/seaweedfs.block.control.LifecycleService/GetReplicaStore"
 	LifecycleService_RetireHost_FullMethodName             = "/seaweedfs.block.control.LifecycleService/RetireHost"
+	LifecycleService_AttachVolume_FullMethodName           = "/seaweedfs.block.control.LifecycleService/AttachVolume"
+	LifecycleService_DetachVolume_FullMethodName           = "/seaweedfs.block.control.LifecycleService/DetachVolume"
 )
 
 // LifecycleServiceClient is the client API for LifecycleService service.
@@ -851,6 +853,14 @@ type LifecycleServiceClient interface {
 	// must repeat server_id. A retired host that returns registers again and
 	// is judged at its reported read level.
 	RetireHost(ctx context.Context, in *RetireHostRequest, opts ...grpc.CallOption) (*RetireHostResponse, error)
+	// AttachVolume records the one node (of the CSI driver, not a server id)
+	// that may use the volume. Refused (FAILED_PRECONDITION) while another
+	// node has it. For the node that has it, nothing changes.
+	AttachVolume(ctx context.Context, in *AttachVolumeRequest, opts ...grpc.CallOption) (*AttachVolumeResponse, error)
+	// DetachVolume takes the volume from the node. A node that does not have
+	// it is answered OK and changes nothing, so a late or repeated call never
+	// takes the volume from the next node.
+	DetachVolume(ctx context.Context, in *DetachVolumeRequest, opts ...grpc.CallOption) (*DetachVolumeResponse, error)
 }
 
 type lifecycleServiceClient struct {
@@ -969,6 +979,24 @@ func (c *lifecycleServiceClient) RetireHost(ctx context.Context, in *RetireHostR
 	return out, nil
 }
 
+func (c *lifecycleServiceClient) AttachVolume(ctx context.Context, in *AttachVolumeRequest, opts ...grpc.CallOption) (*AttachVolumeResponse, error) {
+	out := new(AttachVolumeResponse)
+	err := c.cc.Invoke(ctx, LifecycleService_AttachVolume_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *lifecycleServiceClient) DetachVolume(ctx context.Context, in *DetachVolumeRequest, opts ...grpc.CallOption) (*DetachVolumeResponse, error) {
+	out := new(DetachVolumeResponse)
+	err := c.cc.Invoke(ctx, LifecycleService_DetachVolume_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // LifecycleServiceServer is the server API for LifecycleService service.
 // All implementations must embed UnimplementedLifecycleServiceServer
 // for forward compatibility
@@ -1024,6 +1052,14 @@ type LifecycleServiceServer interface {
 	// must repeat server_id. A retired host that returns registers again and
 	// is judged at its reported read level.
 	RetireHost(context.Context, *RetireHostRequest) (*RetireHostResponse, error)
+	// AttachVolume records the one node (of the CSI driver, not a server id)
+	// that may use the volume. Refused (FAILED_PRECONDITION) while another
+	// node has it. For the node that has it, nothing changes.
+	AttachVolume(context.Context, *AttachVolumeRequest) (*AttachVolumeResponse, error)
+	// DetachVolume takes the volume from the node. A node that does not have
+	// it is answered OK and changes nothing, so a late or repeated call never
+	// takes the volume from the next node.
+	DetachVolume(context.Context, *DetachVolumeRequest) (*DetachVolumeResponse, error)
 	mustEmbedUnimplementedLifecycleServiceServer()
 }
 
@@ -1066,6 +1102,12 @@ func (UnimplementedLifecycleServiceServer) GetReplicaStore(context.Context, *Get
 }
 func (UnimplementedLifecycleServiceServer) RetireHost(context.Context, *RetireHostRequest) (*RetireHostResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method RetireHost not implemented")
+}
+func (UnimplementedLifecycleServiceServer) AttachVolume(context.Context, *AttachVolumeRequest) (*AttachVolumeResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method AttachVolume not implemented")
+}
+func (UnimplementedLifecycleServiceServer) DetachVolume(context.Context, *DetachVolumeRequest) (*DetachVolumeResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DetachVolume not implemented")
 }
 func (UnimplementedLifecycleServiceServer) mustEmbedUnimplementedLifecycleServiceServer() {}
 
@@ -1296,6 +1338,42 @@ func _LifecycleService_RetireHost_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _LifecycleService_AttachVolume_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AttachVolumeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LifecycleServiceServer).AttachVolume(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LifecycleService_AttachVolume_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LifecycleServiceServer).AttachVolume(ctx, req.(*AttachVolumeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _LifecycleService_DetachVolume_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DetachVolumeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LifecycleServiceServer).DetachVolume(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LifecycleService_DetachVolume_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LifecycleServiceServer).DetachVolume(ctx, req.(*DetachVolumeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // LifecycleService_ServiceDesc is the grpc.ServiceDesc for LifecycleService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -1350,6 +1428,14 @@ var LifecycleService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RetireHost",
 			Handler:    _LifecycleService_RetireHost_Handler,
+		},
+		{
+			MethodName: "AttachVolume",
+			Handler:    _LifecycleService_AttachVolume_Handler,
+		},
+		{
+			MethodName: "DetachVolume",
+			Handler:    _LifecycleService_DetachVolume_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

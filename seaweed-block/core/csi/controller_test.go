@@ -83,8 +83,9 @@ func TestControllerPublish_ReturnsISCSIPublishContextFromTargetFact(t *testing.T
 	s := NewControllerServer(lookup)
 
 	resp, err := s.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
-		VolumeId: "v1",
-		NodeId:   "node-a",
+		VolumeId:         "v1",
+		NodeId:           "node-a",
+		VolumeCapability: testVolumeCapability(),
 	})
 	if err != nil {
 		t.Fatalf("ControllerPublishVolume: %v", err)
@@ -117,6 +118,7 @@ func TestControllerPublish_DoesNotExposeCHAPSecretsInPublishContext(t *testing.T
 			"chapUsername": "user1",
 			"chapSecret":   "secret1",
 		},
+		VolumeCapability: testVolumeCapability(),
 	})
 	if err != nil {
 		t.Fatalf("ControllerPublishVolume: %v", err)
@@ -142,8 +144,9 @@ func TestControllerPublish_DoesNotExposeAuthorityGenerationInPublishContext(t *t
 	s := NewControllerServer(lookup)
 
 	resp, err := s.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
-		VolumeId: "v1",
-		NodeId:   "node-a",
+		VolumeId:         "v1",
+		NodeId:           "node-a",
+		VolumeCapability: testVolumeCapability(),
 	})
 	if err != nil {
 		t.Fatalf("ControllerPublishVolume: %v", err)
@@ -175,6 +178,7 @@ func TestControllerPublish_CarriesStage2MultipathRequestFromVolumeContext(t *tes
 			"stage2_multipath":  "true",
 			"replicationFactor": "1",
 		},
+		VolumeCapability: testVolumeCapability(),
 	})
 	if err != nil {
 		t.Fatalf("ControllerPublishVolume: %v", err)
@@ -216,6 +220,7 @@ func TestControllerPublish_Stage2MultipathWaitsForNVMeAddrsBeforePublishing(t *t
 			"stage2_multipath":  "true",
 			"replicationFactor": "1",
 		},
+		VolumeCapability: testVolumeCapability(),
 	})
 	if err != nil {
 		t.Fatalf("ControllerPublishVolume: %v", err)
@@ -251,6 +256,7 @@ func TestControllerPublish_Stage2MultipathFailsClosedWithSingleNVMeAddr(t *testi
 		VolumeContext: map[string]string{
 			"stage2_multipath": "true",
 		},
+		VolumeCapability: testVolumeCapability(),
 	})
 	if err == nil {
 		t.Fatal("expected stage2 multipath to fail closed with one NVMe path")
@@ -264,8 +270,9 @@ func TestControllerPublish_Stage2MultipathFailsClosedWithSingleNVMeAddr(t *testi
 func TestControllerPublish_FailsClosedWithoutVerifiedTarget(t *testing.T) {
 	s := NewControllerServer(&stubLookup{err: ErrPublishTargetNotFound})
 	_, err := s.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
-		VolumeId: "v1",
-		NodeId:   "node-a",
+		VolumeId:         "v1",
+		NodeId:           "node-a",
+		VolumeCapability: testVolumeCapability(),
 	})
 	if err == nil {
 		t.Fatal("expected error")
@@ -285,6 +292,7 @@ func TestControllerPublish_FailsClosedWhenTargetHasNoFrontendFact(t *testing.T) 
 			"chapUsername": "user1",
 			"chapSecret":   "secret1",
 		},
+		VolumeCapability: testVolumeCapability(),
 	})
 	if err == nil {
 		t.Fatal("expected error")
@@ -298,8 +306,9 @@ func TestControllerPublish_FailsClosedWhenTargetHasNoFrontendFact(t *testing.T) 
 func TestControllerPublish_PropagatesLookupErrorsAsInternal(t *testing.T) {
 	s := NewControllerServer(&stubLookup{err: errors.New("backend down")})
 	_, err := s.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
-		VolumeId: "v1",
-		NodeId:   "node-a",
+		VolumeId:         "v1",
+		NodeId:           "node-a",
+		VolumeCapability: testVolumeCapability(),
 	})
 	if err == nil {
 		t.Fatal("expected error")
