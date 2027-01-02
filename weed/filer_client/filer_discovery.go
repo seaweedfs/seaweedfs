@@ -109,11 +109,14 @@ func (fds *FilerDiscoveryService) refreshFilers() {
 		uniqueFilers = append(uniqueFilers, filer)
 	}
 
-	// Update the filer list
+	// Update the filer list. Masters that cannot be reached, or that just restarted,
+	// name no filer, while the known ones still work.
+	newCount := len(uniqueFilers)
 	fds.filersMutex.Lock()
 	oldCount := len(fds.filers)
-	fds.filers = uniqueFilers
-	newCount := len(fds.filers)
+	if newCount > 0 {
+		fds.filers = uniqueFilers
+	}
 	fds.filersMutex.Unlock()
 
 	if newCount > 0 {
