@@ -723,14 +723,17 @@ const freshMembershipConfirmTimeout = 3 * time.Second
 func (fs *FilerServer) awaitPeerBootstrap(deadline time.Time) (peers []pb.ServerAddress, refused error) {
 	confirmBy := time.Now().Add(emptyMembershipConfirmTimeout)
 	var freshSince time.Time
-	peerSeen := false
+	peerSeen, answered := false, false
 	for time.Now().Before(deadline) {
 		ctx, cancel := context.WithDeadline(context.Background(), deadline)
 		nodes, listErr := fs.filer.ListExistingPeerUpdates(ctx)
 		cancel()
 		if listErr != nil && fs.storeCopyPending {
-			if time.Now().Before(deadline) {
+			// the deadline often cuts the last scan short, which says nothing after an answered one
+			if !answered || time.Now().Before(deadline) {
 				refused = fmt.Errorf("re-check existing peers: %w", listErr)
+			}
+			if time.Now().Before(deadline) {
 				time.Sleep(time.Second)
 			}
 			continue
@@ -739,6 +742,7 @@ func (fs *FilerServer) awaitPeerBootstrap(deadline time.Time) (peers []pb.Server
 			glog.Warningf("%s cannot re-check existing peers: %v; announcing anyway", fs.option.Host, listErr)
 			return nil, refused
 		}
+		answered = true
 		var remotes []*master_pb.ClusterNodeUpdate
 		for _, node := range nodes {
 			if !pb.ServerAddress(node.Address).Equals(fs.option.Host) {

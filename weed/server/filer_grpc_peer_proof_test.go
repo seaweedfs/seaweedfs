@@ -137,6 +137,16 @@ func (m *leavingMaster) ListClusterNodes(ctx context.Context, req *master_pb.Lis
 	return m.shardMaster.ListClusterNodes(ctx, req)
 }
 
+// silentMaster does not answer which filers it has.
+type silentMaster struct {
+	shardMaster
+}
+
+func (m *silentMaster) ListClusterNodes(ctx context.Context, _ *master_pb.ListClusterNodesRequest) (*master_pb.ListClusterNodesResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
 // A new filer that finds no others at first, and then only refuses them, is not
 // announced with an empty store, and copies from a peer when it starts again.
 func TestLatePeersWithoutAProof(t *testing.T) {
@@ -197,11 +207,16 @@ func TestLatePeersWithoutAProof(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, c.store.kv, filer.FilerStoreCopyPending)
 
-	// It finds no other for as long as it looks.
+	// The master does not tell it.
+	_, err = await(2*time.Second, &silentMaster{})
+	require.ErrorContains(t, err, "re-check existing peers")
+	require.Contains(t, c.store.kv, filer.FilerStoreCopyPending)
+
+	// It finds no other for as long as it looks. The last look is cut short.
 	start := time.Now()
-	peers, err = await(3*time.Second, &shardMaster{})
+	peers, err = await(6*time.Second, &shardMaster{})
 	require.NoError(t, err)
-	require.GreaterOrEqual(t, time.Since(start), 3*time.Second)
+	require.GreaterOrEqual(t, time.Since(start), 6*time.Second)
 	require.Empty(t, peers)
 	require.NotContains(t, c.store.kv, filer.FilerStoreCopyPending)
 }
