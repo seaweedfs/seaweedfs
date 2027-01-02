@@ -17,7 +17,10 @@ func TestXYZ(t *testing.T) {
 
 	dat, _ := os.ReadFile(fname)
 
-	fixed_data := FixJpgOrientation(dat)
+	fixed_data, err := FixJpgOrientation(t.Context(), dat)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	util.WriteFile("fixed1.jpg", fixed_data, 0644)
 
@@ -44,7 +47,11 @@ func TestFixJpgOrientationKeepsEveryPixel(t *testing.T) {
 			src := image.NewNRGBA(image.Rectangle{Max: size})
 			draw.Draw(src, src.Bounds(), image.NewUniform(gray), image.Point{}, draw.Src)
 
-			fixed, err := jpeg.Decode(bytes.NewReader(FixJpgOrientation(jpegWithOrientation(t, src, orientation))))
+			oriented, err := FixJpgOrientation(t.Context(), jpegWithOrientation(t, src, orientation))
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixed, err := jpeg.Decode(bytes.NewReader(oriented))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -62,6 +69,34 @@ func TestFixJpgOrientationKeepsEveryPixel(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+func TestReadOrientation(t *testing.T) {
+	const soi, exif, bigEndian = "\xff\xd8", "\xff\xe1\x00\x22Exif\x00\x00", "MM\x00*\x00\x00\x00\x08\x00\x01"
+	const pad = "\x00\x00\x00\x00"
+	const six = exif + bigEndian + "\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00" + pad
+	for name, tc := range map[string]struct {
+		data string
+		want int
+	}{
+		"big endian":        {soi + six, 6},
+		"little endian":     {soi + exif + "II*\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x08\x00\x00\x00" + pad, 8},
+		"stored as long":    {soi + exif + bigEndian + "\x01\x12\x00\x04\x00\x00\x00\x01\x00\x00\x00\x03" + pad, 3},
+		"after others":      {soi + "\xff\xe0\x00\x04\x00\x00\xff\xe1\x00\x05xmp\xff" + six, 6},
+		"after the pixels":  {soi + "\xff\xda\x00\x02" + six, 0},
+		"not a jpeg":        {"\x89PNG" + six, 0},
+		"bare exif":         {bigEndian + "\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00" + pad, 0},
+		"truncated":         {soi + six[:20], 0},
+		"short segment":     {soi + "\xff\xe1\x00\x00", 0},
+		"offset beyond":     {soi + exif + "MM\x00*\xff\xff\xff\xff\x00\x01" + pad + pad + pad + pad, 0},
+		"another tag count": {soi + exif + bigEndian + "\x01\x1a\x00\x05\xe0\x00\x00\x01\x00\x00\x00\x00" + pad, 0},
+		"no value":          {soi + exif + bigEndian + "\x01\x12\x00\x03\x00\x00\x00\x00\x00\x06\x00\x00" + pad, 0},
+		"values elsewhere":  {soi + exif + bigEndian + "\x01\x12\x00\x03\x00\x00\x00\x03\x00\x06\x00\x00" + pad, 0},
+	} {
+		if got := readOrientation([]byte(tc.data)); got != tc.want {
+			t.Errorf("%s: orientation %d, want %d", name, got, tc.want)
 		}
 	}
 }

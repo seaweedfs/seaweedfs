@@ -12,6 +12,7 @@ import (
 	_ "github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
 	"google.golang.org/grpc"
@@ -155,6 +156,52 @@ func TestIamGrpcStore_DeleteAccessKeyNotFound(t *testing.T) {
 	}
 }
 
+// TestIamGrpcStore_DeleteUserErrors: callers tell these apart with errors.Is, as
+// with the other stores.
+func TestIamGrpcStore_DeleteUserErrors(t *testing.T) {
+	const goodKey = "iam-admin-itest-key"
+
+	cm, err := credential.NewCredentialManager(credential.StoreTypeMemory, nil, "")
+	if err != nil {
+		t.Fatalf("NewCredentialManager: %v", err)
+	}
+	defer cm.Shutdown()
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	grpcSrv := grpc.NewServer()
+	iam_pb.RegisterSeaweedIdentityAccessManagementServer(grpcSrv, weed_server.NewIamGrpcServer(cm, security.NewGuard(nil, goodKey, 0, "", 0, "", "")))
+	go func() { _ = grpcSrv.Serve(lis) }()
+	t.Cleanup(grpcSrv.Stop)
+
+	serverAddr := pb.ServerAddress(fmt.Sprintf("127.0.0.1:0.%d", lis.Addr().(*net.TCPAddr).Port))
+	store := &IamGrpcStore{}
+	store.SetFilerAddressFunc(func() pb.ServerAddress { return serverAddr }, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	store.SetAdminSigning(security.SigningKey(goodKey), 0)
+
+	ctx := context.Background()
+	if err := store.DeleteUser(ctx, "alice"); !errors.Is(err, credential.ErrUserNotFound) {
+		t.Fatalf("DeleteUser of a missing user: got %v", err)
+	}
+	if err := store.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err := cm.CreateServiceAccount(ctx, &iam_pb.ServiceAccount{Id: "sa:alice:1", ParentUser: "alice"}); err != nil {
+		t.Fatalf("CreateServiceAccount: %v", err)
+	}
+	if err := store.DeleteUser(ctx, "alice"); !errors.Is(err, credential.ErrUserHasServiceAccounts) || !strings.Contains(err.Error(), "sa:alice:1") {
+		t.Fatalf("DeleteUser with a service account: got %v", err)
+	}
+	if err := cm.DeleteServiceAccount(ctx, "sa:alice:1"); err != nil {
+		t.Fatalf("DeleteServiceAccount: %v", err)
+	}
+	if err := store.DeleteUser(ctx, "alice"); err != nil {
+		t.Fatalf("DeleteUser: %v", err)
+	}
+}
+
 func TestIamGrpcStore_ServiceAccountNotFound(t *testing.T) {
 	const goodKey = "iam-admin-itest-key"
 
@@ -192,4 +239,69 @@ func TestIamGrpcStore_ServiceAccountNotFound(t *testing.T) {
 	if err := store.DeleteServiceAccount(ctx, "sa:alice:missing"); !errors.Is(err, credential.ErrServiceAccountNotFound) {
 		t.Fatalf("DeleteServiceAccount of a missing account: got %v, want ErrServiceAccountNotFound", err)
 	}
+}
+
+// The admin server has a manager for each filer group.
+func TestManagersKeepTheirOwnFiler(t *testing.T) {
+	var managers []*credential.CredentialManager
+	for _, address := range []pb.ServerAddress{"east:8888", "west:8888"} {
+		cm, err := credential.NewCredentialManager(credential.StoreTypeGrpc, nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cm.SetFilerAddressFunc(func() pb.ServerAddress { return address }, nil)
+		managers = append(managers, cm)
+	}
+	if got := managers[0].Store.(*IamGrpcStore).filerAddressFunc(); got != "east:8888" {
+		t.Errorf("the first manager uses filer %s", got)
+	}
+}
+
+func TestIamGrpcStore_CreatePolicyKeepsTheOneThatIsStored(t *testing.T) {
+	cm, err := credential.NewCredentialManager(credential.StoreTypeMemory, nil, "")
+	if err != nil {
+		t.Fatalf("NewCredentialManager: %v", err)
+	}
+	defer cm.Shutdown()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	grpcSrv := grpc.NewServer()
+	iam_pb.RegisterSeaweedIdentityAccessManagementServer(grpcSrv, weed_server.NewIamGrpcServer(cm, security.NewGuard(nil, "", 0, "", 0, "", "")))
+	go func() { _ = grpcSrv.Serve(lis) }()
+	t.Cleanup(grpcSrv.Stop)
+	serverAddr := pb.ServerAddress(fmt.Sprintf("127.0.0.1:0.%d", lis.Addr().(*net.TCPAddr).Port))
+	store := &IamGrpcStore{}
+	store.SetFilerAddressFunc(func() pb.ServerAddress { return serverAddr }, grpc.WithTransportCredentials(insecure.NewCredentials()))
+
+	ctx := context.Background()
+	document := func(action string) policy_engine.PolicyDocument {
+		return policy_engine.PolicyDocument{Version: "2012-10-17", Statement: []policy_engine.PolicyStatement{{
+			Effect:   policy_engine.PolicyEffectAllow,
+			Action:   policy_engine.NewStringOrStringSlice(action),
+			Resource: policy_engine.NewStringOrStringSlicePtr("arn:aws:s3:::*"),
+		}}}
+	}
+	expectAction := func(want string) {
+		t.Helper()
+		stored, err := store.GetPolicy(ctx, "p")
+		if err != nil || stored == nil {
+			t.Fatalf("GetPolicy: %v, %v", stored, err)
+		}
+		if got := stored.Statement[0].Action.Strings(); len(got) != 1 || got[0] != want {
+			t.Fatalf("stored action = %v, want %s", got, want)
+		}
+	}
+	if err := store.CreatePolicy(ctx, "p", document("s3:GetObject")); err != nil {
+		t.Fatalf("CreatePolicy: %v", err)
+	}
+	if err := store.CreatePolicy(ctx, "p", document("s3:PutObject")); !errors.Is(err, credential.ErrPolicyAlreadyExists) {
+		t.Fatalf("CreatePolicy of a name that exists: %v", err)
+	}
+	expectAction("s3:GetObject")
+	if err := store.UpdatePolicy(ctx, "p", document("s3:PutObject")); err != nil {
+		t.Fatalf("UpdatePolicy: %v", err)
+	}
+	expectAction("s3:PutObject")
 }

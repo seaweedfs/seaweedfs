@@ -566,7 +566,8 @@ func (vl *VolumeLayout) RecordAssign(vid needle.VolumeId, pendingDelta int64) (r
 		return false, false
 	}
 	if pendingDelta > 0 {
-		st.effectiveSize += uint64(pendingDelta)
+		// A larger estimate fills the volume as well, and takes longer to decay.
+		st.effectiveSize += min(uint64(pendingDelta), vl.volumeSizeLimit)
 	}
 	if st.effectiveSize >= vl.volumeSizeLimit {
 		if vl.removeFromWritable(vid) {

@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -29,22 +30,41 @@ const (
 )
 
 // iamEventFiler sends each directory received on changes to its subscriber as
-// one event, and lists its identities. It has nothing else.
+// one event, and has its identities and roles. It has nothing else.
 type iamEventFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	changes    chan string
 	identities []*filer_pb.Entry
+	roles      []*filer_pb.Entry
 }
 
-func (f *iamEventFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+func (f *iamEventFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if req.Directory == filer.IamConfigDirectory+"/roles" {
+		for _, entry := range f.roles {
+			if entry.Name == req.Name {
+				return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
+			}
+		}
+	}
 	return &filer_pb.LookupDirectoryEntryResponse{}, nil
 }
 
+// CreateEntry takes the legacy policies file that is written along.
+func (f *iamEventFiler) CreateEntry(context.Context, *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	return &filer_pb.CreateEntryResponse{}, nil
+}
+
 func (f *iamEventFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
-	if req.Directory != filer.IamConfigDirectory+"/"+filer_etc.IamIdentitiesDirectory || req.StartFromFileName != "" {
+	entries := f.identities
+	if req.Directory == filer.IamConfigDirectory+"/roles" {
+		entries = f.roles
+	} else if req.Directory != filer.IamConfigDirectory+"/"+filer_etc.IamIdentitiesDirectory {
 		return nil
 	}
-	for _, entry := range f.identities {
+	if req.StartFromFileName != "" {
+		return nil
+	}
+	for _, entry := range entries {
 		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: entry}); err != nil {
 			return err
 		}
@@ -165,4 +185,29 @@ func TestStandaloneIamMovesToTheNextFiler(t *testing.T) {
 	firstServer.Stop()
 	second.changes <- filer.IamConfigDirectory + "/" + filer_etc.IamIdentitiesDirectory
 	waitForListUsers(t, server.URL, http.StatusOK)
+}
+
+func TestStandaloneIamKeepsPolicyOfARole(t *testing.T) {
+	eventFiler, _, address := startIamEventFiler(t)
+	eventFiler.roles = []*filer_pb.Entry{{Name: "app.json", Content: []byte(`{"roleName":"app","attachedPolicies":["read-all"]}`)}}
+	server, cm := newStandaloneTestServer(t, credential.StoreTypeMemory, address)
+	ctx := context.Background()
+	require.NoError(t, cm.CreateUser(ctx, followAdmin()))
+	eventFiler.changes <- filer.IamConfigDirectory + "/identities"
+	waitForListUsers(t, server.URL, http.StatusOK)
+
+	for _, name := range []string{"read-all", "unused"} {
+		require.NoError(t, cm.PutPolicy(ctx, name, policy_engine.PolicyDocument{Version: "2012-10-17", Statement: []policy_engine.PolicyStatement{{
+			Effect:   policy_engine.PolicyEffectAllow,
+			Action:   policy_engine.NewStringOrStringSlice("s3:GetObject"),
+			Resource: policy_engine.NewStringOrStringSlicePtr("*"),
+		}}}))
+	}
+	for name, want := range map[string]int{"read-all": http.StatusConflict, "unused": http.StatusOK} {
+		resp := postSignedIamAction(t, server.URL, followAdminKey, followAdminSecret, "", "Action=DeletePolicy&PolicyArn=arn:aws:iam:::policy/"+name)
+		assert.Equal(t, want, resp.StatusCode, name)
+	}
+	names, err := cm.ListPolicyNames(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"read-all"}, names)
 }

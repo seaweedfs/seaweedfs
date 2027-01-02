@@ -1,7 +1,9 @@
 package filer_etc
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net"
 	"sort"
 	"strconv"
@@ -34,8 +36,8 @@ type policyTestFilerServer struct {
 	beforeLookup         func(context.Context, string, string) error
 	afterListEntry       func(string, string)
 	beforeDelete         func(string, string) error
-	beforeUpdate         func(string, string) error
 	beforeCreate         func(string, string) error
+	afterCreate          func(string, string) error
 }
 
 const filerEtcAuthTestKey = "filer-etc-auth-test-key-32-bytes-long"
@@ -160,7 +162,7 @@ func (s *policyTestFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, st
 
 func (s *policyTestFilerServer) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	s.mu.RLock()
-	beforeCreate := s.beforeCreate
+	beforeCreate, afterCreate := s.beforeCreate, s.afterCreate
 	s.mu.RUnlock()
 	if beforeCreate != nil {
 		if err := beforeCreate(req.Directory, req.Entry.Name); err != nil {
@@ -177,7 +179,7 @@ func (s *policyTestFilerServer) CreateEntry(_ context.Context, req *filer_pb.Cre
 		return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrEntryAlreadyExists.Error(), ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
 	}
 	for _, c := range req.GetCondition().GetClauses() {
-		if c.Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL {
+		if c.Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL && c.Kind != filer_pb.WriteCondition_IF_NOT_EXISTS {
 			return nil, status.Errorf(codes.Unimplemented, "condition %v", c.Kind)
 		}
 		if !proto.Equal(current, c.ExpectedEntry) {
@@ -185,7 +187,37 @@ func (s *policyTestFilerServer) CreateEntry(_ context.Context, req *filer_pb.Cre
 		}
 	}
 	s.entries[key] = cloneEntry(req.Entry)
+	if afterCreate != nil {
+		if err := afterCreate(req.Directory, req.Entry.Name); err != nil {
+			return nil, err
+		}
+	}
 	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+// ObjectTransaction applies the conditional delete the store sends.
+func (s *policyTestFilerServer) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	if len(req.Mutations) != 1 || req.Mutations[0].Type != filer_pb.ObjectMutation_DELETE || len(req.GetCondition().GetClauses()) != 1 ||
+		req.Condition.Clauses[0].Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL {
+		return nil, status.Errorf(codes.Unimplemented, "transaction %v", req)
+	}
+	dir, name := req.Mutations[0].Directory, req.Mutations[0].Name
+	s.mu.RLock()
+	beforeDelete := s.beforeDelete
+	s.mu.RUnlock()
+	if beforeDelete != nil {
+		if err := beforeDelete(dir, name); err != nil {
+			return nil, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := filerEntryKey(dir, name)
+	if !proto.Equal(s.entries[key], req.Condition.Clauses[0].ExpectedEntry) {
+		return &filer_pb.ObjectTransactionResponse{Error: filer_pb.ErrPreconditionFailed.Error(), ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+	}
+	delete(s.entries, key)
+	return &filer_pb.ObjectTransactionResponse{}, nil
 }
 
 func (s *policyTestFilerServer) AtomicRenameEntry(_ context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
@@ -204,15 +236,6 @@ func (s *policyTestFilerServer) AtomicRenameEntry(_ context.Context, req *filer_
 }
 
 func (s *policyTestFilerServer) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
-	s.mu.RLock()
-	beforeUpdate := s.beforeUpdate
-	s.mu.RUnlock()
-	if beforeUpdate != nil {
-		if err := beforeUpdate(req.Directory, req.Entry.Name); err != nil {
-			return nil, err
-		}
-	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -234,8 +257,14 @@ func (s *policyTestFilerServer) DeleteEntry(_ context.Context, req *filer_pb.Del
 	defer s.mu.Unlock()
 
 	key := filerEntryKey(req.Directory, req.Name)
-	if _, found := s.entries[key]; !found {
+	entry, found := s.entries[key]
+	if !found {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
+	}
+	for name, value := range req.ExpectedExtended {
+		if !bytes.Equal(entry.Extended[name], value) {
+			return nil, status.Error(codes.FailedPrecondition, name)
+		}
 	}
 
 	delete(s.entries, key)
@@ -361,7 +390,7 @@ func TestFilerEtcStoreDeletePolicySerializesLegacyUpdates(t *testing.T) {
 	var blockOnce sync.Once
 
 	server.mu.Lock()
-	server.beforeUpdate = func(dir string, name string) error {
+	server.beforeCreate = func(dir string, name string) error {
 		if dir == filer.IamConfigDirectory && name == filer.IamPoliciesFile {
 			blockOnce.Do(func() {
 				close(firstSaveStarted)
@@ -431,6 +460,16 @@ func TestFilerEtcStoreLoadManagedPoliciesRespectsReadContext(t *testing.T) {
 	managedPolicies, err := store.LoadManagedPolicies(ctx)
 	require.ErrorContains(t, err, "cancel-me.json")
 	assert.Empty(t, managedPolicies)
+}
+
+func (store *FilerEtcStore) saveLegacyPoliciesCollection(ctx context.Context, policiesCollection *PoliciesCollection) error {
+	return store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
+		content, err := json.MarshalIndent(policiesCollection, "", "  ")
+		if err != nil {
+			return err
+		}
+		return filer.SaveInsideFiler(context.Background(), client, filer.IamConfigDirectory, filer.IamPoliciesFile, content)
+	})
 }
 
 func testPolicyDocument(action string, resource string) policy_engine.PolicyDocument {

@@ -1,0 +1,103 @@
+package app
+
+import (
+	"fmt"
+	"github.com/seaweedfs/seaweedfs/weed/admin/dash"
+)
+
+// FilerGroupLink names a filer group and leads to its pages.
+templ FilerGroupLink(filerGroup, path string) {
+	if filerGroup == "" {
+		<span class="text-muted">default</span>
+	} else if path == "" {
+		{ filerGroup }
+	} else {
+		<a class="text-decoration-none" href={ dash.PUrl(ctx, path+"/admin") }>{ filerGroup }</a>
+	}
+}
+
+templ FilerGroups(data dash.FilerGroupsData) {
+	<div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
+		<h1 class="h2">
+			<i class="bi bi-collection me-2"></i>Filer Groups
+		</h1>
+		<div class="btn-toolbar mb-2 mb-md-0">
+			<input type="search" class="form-control form-control-sm" id="filer-group-filter" placeholder="Find a filer group" aria-label="Find a filer group" autocomplete="off"/>
+		</div>
+	</div>
+
+	<p class="text-muted">
+		Each filer group has its own files, buckets, users and topics. All groups share the volumes, and the workers look after every group.
+	</p>
+
+	<div class="card shadow mb-4">
+		<div class="card-body">
+			if len(data.Groups) > 0 {
+				<div class="table-responsive">
+					<table class="table table-hover" id="filerGroupsTable">
+						<thead>
+							<tr>
+								<th>Filer Group</th>
+								<th>Filers</th>
+								<th>S3 Servers</th>
+								<th>Open</th>
+							</tr>
+						</thead>
+						<tbody>
+							for _, group := range data.Groups {
+								<tr data-filer-group={ group.Name }>
+									<td>
+										<a class="text-decoration-none" href={ dash.PUrl(ctx, group.Path+"/admin") }>
+											if group.Name == "" {
+												default
+											} else {
+												{ group.Name }
+											}
+										</a>
+									</td>
+									<td>
+										{ fmt.Sprintf("%d", len(group.Filers)) }
+										for _, filer := range group.Filers {
+											<span class="badge bg-light text-dark ms-1">{ filer }</span>
+										}
+									</td>
+									<td>{ fmt.Sprintf("%d", group.S3Servers) }</td>
+									<td>
+										<div class="btn-group btn-group-sm" role="group">
+											<a class="btn btn-outline-secondary" title="Buckets" href={ dash.PUrl(ctx, group.Path+"/object-store/buckets") }><i class="bi bi-bucket"></i></a>
+											<a class="btn btn-outline-secondary" title="File Browser" href={ dash.PUrl(ctx, group.Path+"/files") }><i class="bi bi-folder2-open"></i></a>
+											<a class="btn btn-outline-secondary" title="Users" href={ dash.PUrl(ctx, group.Path+"/object-store/users") }><i class="bi bi-people"></i></a>
+										</div>
+									</td>
+								</tr>
+							}
+						</tbody>
+					</table>
+				</div>
+			} else {
+				<div class="text-center py-5">
+					<i class="bi bi-collection icon-3x text-muted mb-3"></i>
+					<h5 class="text-muted">No Filer Groups Found</h5>
+					<p class="text-muted">No filer servers are currently available in the cluster.</p>
+				</div>
+			}
+		</div>
+	</div>
+
+	<small class="text-muted">
+		<i class="bi bi-clock me-1"></i>
+		Last updated: { data.LastUpdated.Format("2006-01-02 15:04:05") }
+	</small>
+
+	<script>
+	document.addEventListener('DOMContentLoaded', function() {
+		const filter = document.getElementById('filer-group-filter');
+		filter.addEventListener('input', function() {
+			const wanted = filter.value.trim().toLowerCase();
+			document.querySelectorAll('#filerGroupsTable tbody tr').forEach(function(row) {
+				row.hidden = !(row.dataset.filerGroup || 'default').toLowerCase().includes(wanted);
+			});
+		});
+	});
+	</script>
+}

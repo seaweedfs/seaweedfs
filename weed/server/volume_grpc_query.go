@@ -1,11 +1,14 @@
 package weed_server
 
 import (
+	"errors"
+
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/query/json"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/tidwall/gjson"
 )
 
@@ -41,20 +44,30 @@ func (vs *VolumeServer) Query(req *volume_server_pb.QueryRequest, stream volume_
 			return err
 		}
 
-		if req.InputSerialization.CsvInput != nil {
+		if n.IsCompressed() {
+			data, err := util.DecompressData(n.Data)
+			// what an upload only says is compressed is stored as it is
+			if err != nil && !errors.Is(err, util.UnsupportedCompression) {
+				glog.V(0).Infof("volume query failed to decompress fid %s: %v", fid, err)
+				return err
+			}
+			n.Data = data
+		}
+
+		if req.InputSerialization.GetCsvInput() != nil {
 
 		}
 
-		if req.InputSerialization.JsonInput != nil {
+		if req.InputSerialization.GetJsonInput() != nil {
 
 			stripe := &volume_server_pb.QueriedStripe{
 				Records: nil,
 			}
 
 			filter := json.Query{
-				Field: req.Filter.Field,
-				Op:    req.Filter.Operand,
-				Value: req.Filter.Value,
+				Field: req.Filter.GetField(),
+				Op:    req.Filter.GetOperand(),
+				Value: req.Filter.GetValue(),
 			}
 			gjson.ForEachLine(string(n.Data), func(line gjson.Result) bool {
 				passedFilter, values := json.QueryJson(line.Raw, req.Selections, filter)

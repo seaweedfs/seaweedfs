@@ -15,6 +15,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/vector_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
@@ -213,7 +214,7 @@ func TestListSegmentVectorsPageLimits(t *testing.T) {
 }
 
 // An explicit maxResults of zero is rejected like any out-of-range value;
-// an omitted field still reaches the catalog as 0 and pages by default.
+// an omitted field pages by default.
 func TestListRequestMaxResultsBounds(t *testing.T) {
 	fs := s3tablestest.Start(t)
 	s := NewServer(s3tables.NewManagerClient(fs.Client), allowAllAuth{}, newFakeVectors(0))
@@ -566,27 +567,6 @@ func TestToPutVectorDimensionCheck(t *testing.T) {
 	}
 }
 
-func TestPutVectorsRejectsBadBatchSizes(t *testing.T) {
-	s := &Server{}
-	for _, n := range []int{0, vectorsMaxPutBatch + 1} {
-		vectors := make([]*PutInputVector, n)
-		for i := range vectors {
-			vectors[i] = &PutInputVector{}
-		}
-		body, _ := json.Marshal(&PutVectorsRequest{
-			VectorBucketName: "bucket",
-			IndexName:        "index",
-			Vectors:          vectors,
-		})
-		w := httptest.NewRecorder()
-		r := httptest.NewRequest(http.MethodPost, "/PutVectors", bytes.NewReader(body))
-		s.handlePutVectors(w, r)
-		if w.Code != http.StatusBadRequest {
-			t.Fatalf("batch of %d: status %d, want %d", n, w.Code, http.StatusBadRequest)
-		}
-	}
-}
-
 // allowAllAuth stands in for the zero-config deployment NewServer wires
 // DefaultAllow from.
 type allowAllAuth struct{}
@@ -609,7 +589,8 @@ func postJSON(t *testing.T, handler http.HandlerFunc, payload interface{}) *http
 
 // The handler must take the declared dimension from the catalog record: a
 // matching vector reaches the engine, a mismatching one is rejected without a
-// PutVectors call, and a full vectorsMaxPutBatch batch is accepted.
+// PutVectors call, and a full vectorsMaxPutBatch batch is accepted, unlike an
+// empty one or one more.
 func TestPutVectorsUsesCatalogDimension(t *testing.T) {
 	fs := s3tablestest.Start(t)
 	engine := &fakeVectors{}
@@ -664,6 +645,11 @@ func TestPutVectorsUsesCatalogDimension(t *testing.T) {
 	}
 	if len(engine.puts) != 2 || len(engine.puts[1].Vectors) != vectorsMaxPutBatch {
 		t.Fatalf("engine PutVectors calls = %d, want a second call of %d vectors", len(engine.puts), vectorsMaxPutBatch)
+	}
+	for _, vectors := range [][]*PutInputVector{nil, append(batch, matching)} {
+		if w := put(vectors...); w.Code != http.StatusBadRequest || len(engine.puts) != 2 {
+			t.Fatalf("batch of %d: status %d after %d engine calls, want %d after 2", len(vectors), w.Code, len(engine.puts), http.StatusBadRequest)
+		}
 	}
 }
 
@@ -808,12 +794,34 @@ func TestValidateVectorPolicy(t *testing.T) {
 	if err := validateVectorPolicy(valid); err != nil {
 		t.Fatalf("valid policy rejected: %v", err)
 	}
+	// The evaluator matches actions in any case, so such a rule is one of s3vectors too.
+	mixed := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":["S3Vectors:putvectors","s3tables:GetTable"],"Resource":"*"}]}`
+	if err := validateVectorPolicy(strings.Replace(mixed, `,"s3tables:GetTable"`, "", 1)); err != nil {
+		t.Fatalf("a mixed-case action was rejected: %v", err)
+	}
+	if !policyHasVectorAction(mixed) {
+		t.Fatal("a mixed-case action is not taken for a vector action")
+	}
+	if stripped, changed := stripVectorActions(mixed); !changed || strings.Contains(stripped, "putvectors") || !strings.Contains(stripped, "s3tables:GetTable") {
+		t.Fatalf("stripped to %q, changed %v", stripped, changed)
+	}
 	if err := validateVectorPolicy("not-json"); err == nil {
 		t.Fatal("malformed policy should be rejected")
+	}
+	atLimit := valid + strings.Repeat(" ", policy_engine.MaxBucketPolicySize-len(valid))
+	if err := validateVectorPolicy(atLimit); err != nil {
+		t.Fatalf("policy at the size limit rejected: %v", err)
+	}
+	if err := validateVectorPolicy(atLimit + " "); err == nil {
+		t.Fatal("policy over the size limit should be rejected")
 	}
 	misspelt := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3vectors:GetVectors","Resource":"*","Conditions":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}]}`
 	if err := validateVectorPolicy(misspelt); err == nil || !strings.Contains(err.Error(), "Conditions") {
 		t.Fatalf("a misspelt Condition should be rejected, got %v", err)
+	}
+	neverApplies := `{"Version":"2012-10-17","Statement":[{"Effect":"deny","Principal":"*","Action":"s3vectors:GetVectors","Resource":"*"}]}`
+	if err := validateVectorPolicy(neverApplies); err == nil || !strings.Contains(err.Error(), "Effect") {
+		t.Fatalf("an Effect other than Allow or Deny should be rejected, got %v", err)
 	}
 	for _, field := range []string{"NotAction", "NotResource", "NotPrincipal"} {
 		bad := fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","%s":"s3vectors:GetIndex","Action":"s3vectors:PutVectors","Resource":"*"}]}`, field)
@@ -914,6 +922,13 @@ func TestVectorBucketPolicyGatesVectorActions(t *testing.T) {
 	}
 	if w := put("other"); w.Code != http.StatusForbidden {
 		t.Fatalf("put on ungranted index: %d %s, want 403", w.Code, w.Body.String())
+	}
+	// The vectors are only decoded once the caller may write them.
+	for index, want := range map[string]int{"idx": http.StatusBadRequest, "other": http.StatusForbidden} {
+		body := json.RawMessage(`{"vectorBucketName":"vec-bucket","indexName":"` + index + `","vectors":[{"key":"a","metadata":"no object"}]}`)
+		if w := postJSONAs(t, "alice", s.handlePutVectors, body); w.Code != want {
+			t.Fatalf("put of malformed vectors on %s: %d %s, want %d", index, w.Code, w.Body.String(), want)
+		}
 	}
 	if w := postJSONAs(t, "alice", s.handleDeleteVectors, &DeleteVectorsRequest{
 		VectorBucketName: "vec-bucket", IndexName: "idx", Keys: []string{"a"},

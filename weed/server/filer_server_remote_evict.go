@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"math"
 	"strings"
 	"time"
 
@@ -51,7 +52,14 @@ func (fs *FilerServer) uncacheRemoteEntry(ctx context.Context, fullPath util.Ful
 		return 0, nil
 	}
 
-	freedBytes = remoteEntryBytesOnVids(current, vids)
+	dataChunks, manifestChunks, err := filer.ResolveChunkManifest(ctx, fs.lookupFileId, current.GetChunks(), 0, math.MaxInt64, fs.filer.MasterClient, false)
+	if err != nil {
+		return 0, err
+	}
+	freedBytes = int64(current.Size())
+	if vids != nil {
+		freedBytes = chunkBytesOnVids(dataChunks, vids)
+	}
 	if freedBytes == 0 {
 		return 0, nil
 	}
@@ -64,8 +72,8 @@ func (fs *FilerServer) uncacheRemoteEntry(ctx context.Context, fullPath util.Ful
 	if err := fs.filer.CreateEntry(ctx, newEntry, current, false, false, nil, true, fs.filer.MaxFilenameLength); err != nil {
 		return 0, err
 	}
-	fileIds := make([]string, 0, len(current.Chunks))
-	for _, chunk := range current.Chunks {
+	fileIds := make([]string, 0, len(dataChunks)+len(manifestChunks))
+	for _, chunk := range append(dataChunks, manifestChunks...) {
 		fileIds = append(fileIds, chunk.GetFileIdString())
 	}
 	fs.notePendingRemoteCacheVids(fileIds)
@@ -74,14 +82,10 @@ func (fs *FilerServer) uncacheRemoteEntry(ctx context.Context, fullPath util.Ful
 	return freedBytes, nil
 }
 
-// remoteEntryBytesOnVids sums the entry's chunk bytes on the given volumes; a
-// nil set counts the whole object.
-func remoteEntryBytesOnVids(entry *filer.Entry, vids map[uint32]struct{}) int64 {
-	if vids == nil {
-		return int64(entry.Size())
-	}
+// chunkBytesOnVids sums the bytes of the chunks on the given volumes.
+func chunkBytesOnVids(chunks []*filer_pb.FileChunk, vids map[uint32]struct{}) int64 {
 	var bytes int64
-	for _, chunk := range entry.Chunks {
+	for _, chunk := range chunks {
 		fid, err := needle.ParseFileIdFromString(chunk.GetFileIdString())
 		if err != nil {
 			continue

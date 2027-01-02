@@ -24,41 +24,46 @@ func NewAuthHandlers(adminServer *dash.AdminServer, store sessions.Store) *AuthH
 }
 
 // ShowLogin displays the login page
-func (a *AuthHandlers) ShowLogin(w http.ResponseWriter, r *http.Request) {
-	session, err := a.sessionStore.Get(r, dash.SessionName())
-	var csrfToken string
-	if err == nil {
-		if authenticated, _ := session.Values["authenticated"].(bool); authenticated {
+func (a *AuthHandlers) ShowLogin(credentials dash.Credentials) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if a.adminServer.PortalSessionOf(a.sessionStore, r) != nil {
+			http.Redirect(w, r, dash.P(r.Context(), "/portal"), http.StatusSeeOther)
+			return
+		}
+		if _, _, _, ok := credentials.SessionUser(a.sessionStore, r); ok {
 			http.Redirect(w, r, dash.P(r.Context(), "/admin"), http.StatusSeeOther)
 			return
 		}
-	} else {
-		glog.V(1).Infof("Failed to load session for login page: %v", err)
-	}
-
-	if session != nil {
-		token, tokenErr := dash.EnsureSessionCSRFToken(session, r, w)
-		if tokenErr != nil {
-			glog.V(1).Infof("Failed to ensure CSRF token for login page: %v", tokenErr)
-		} else {
-			csrfToken = token
+		session, err := a.sessionStore.Get(r, dash.SessionName())
+		if err != nil {
+			glog.V(1).Infof("Failed to load session for login page: %v", err)
 		}
-	}
 
-	errorMessage := r.URL.Query().Get("error")
+		var csrfToken string
+		if session != nil {
+			token, tokenErr := dash.EnsureSessionCSRFToken(session, r, w)
+			if tokenErr != nil {
+				glog.V(1).Infof("Failed to ensure CSRF token for login page: %v", tokenErr)
+			} else {
+				csrfToken = token
+			}
+		}
 
-	// Render login template
-	w.Header().Set("Content-Type", "text/html")
-	loginComponent := layout.LoginForm("SeaweedFS Admin", errorMessage, csrfToken)
-	if err := loginComponent.Render(r.Context(), w); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to render login template: "+err.Error())
-		return
+		errorMessage := r.URL.Query().Get("error")
+
+		// Render login template
+		w.Header().Set("Content-Type", "text/html")
+		loginComponent := layout.LoginForm("SeaweedFS Admin", errorMessage, csrfToken)
+		if err := loginComponent.Render(r.Context(), w); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "Failed to render login template: "+err.Error())
+			return
+		}
 	}
 }
 
 // HandleLogin handles login form submission
-func (a *AuthHandlers) HandleLogin(adminUser, adminPassword, readOnlyUser, readOnlyPassword string) http.HandlerFunc {
-	return a.adminServer.HandleLogin(a.sessionStore, adminUser, adminPassword, readOnlyUser, readOnlyPassword)
+func (a *AuthHandlers) HandleLogin(credentials dash.Credentials) http.HandlerFunc {
+	return a.adminServer.HandleLogin(a.sessionStore, credentials)
 }
 
 // HandleLogout handles user logout

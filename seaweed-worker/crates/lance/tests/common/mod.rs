@@ -106,10 +106,24 @@ pub async fn cluster(url: &str) -> Arc<AdminCluster> {
     Arc::new(cluster)
 }
 
+/// A connection to the filer WEED_FILER names.
+pub async fn filer_client() -> sw_client::FilerClient {
+    let filer = std::env::var("WEED_FILER").expect("WEED_FILER");
+    let address = weed_lance_worker::cluster::filer_grpc_addr(&filer).expect("WEED_FILER");
+    let connection =
+        weed_lance_worker::cluster::connection(&security(), String::new()).expect("security.toml");
+    match connection.filer_dialer {
+        Some(dial) => dial(&address),
+        None => sw_client::FilerClient::connect(&address).await,
+    }
+    .expect("connect to the filer")
+}
+
 /// The cluster's storage, for seeding and reading tables beside a handler.
 pub async fn storage() -> weed_lance_worker::dataset::Storage {
     cluster(&namespace_url().unwrap_or_default())
         .await
+        .of(None)
         .storage()
         .expect("storage")
 }

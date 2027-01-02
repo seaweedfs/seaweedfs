@@ -22,6 +22,8 @@ recursive_delete = false
 # Avoid a name a bucket maps to: deleting that bucket drops the collection.
 # Keep the target stable: log chunks written under an older value are not
 # moved, and old log entries keep referencing that collection's volumes.
+# A filer group has its own: the name follows the group and a "_", as in
+# "group1__meta".
 #metaLog.collection = "_meta"
 #metaLog.replication = ""
 # volumes added each time the metadata log collection needs to grow.
@@ -96,6 +98,7 @@ connection_max_open = 50
 connection_max_lifetime_seconds = 300
 interpolateParams = false
 # if insert/upsert failing, you can disable upsert or update query syntax to match your RDBMS syntax:
+# The filer limits upsertQuery to rows of the same directory, or uses its own if it cannot.
 enableUpsert = true
 # Default uses the row-alias form (`AS new`) added in MySQL 8.0.19 and is the
 # preferred syntax there. For MariaDB (any version) and MySQL 5.7, override
@@ -125,6 +128,7 @@ connection_max_open = 50
 connection_max_lifetime_seconds = 300
 interpolateParams = false
 # if insert/upsert failing, you can disable upsert or update query syntax to match your RDBMS syntax:
+# The filer limits upsertQuery to rows of the same directory, or uses its own if it cannot.
 enableUpsert = true
 upsertQuery = """INSERT INTO `%s` (`dirhash`,`name`,`directory`,`meta`) VALUES (?,?,?,?) AS `new` ON DUPLICATE KEY UPDATE `meta` = `new`.`meta`"""
 
@@ -152,6 +156,7 @@ connection_max_lifetime_seconds = 300
 # Set to true when using PgBouncer connection pooler
 pgbouncer_compatible = false
 # if insert/upsert failing, you can disable upsert or update query syntax to match your RDBMS syntax:
+# The filer limits upsertQuery to rows of the same directory, or uses its own if it cannot.
 enableUpsert = true
 upsertQuery = """
   INSERT INTO "%[1]s" (dirhash, name, directory, meta)
@@ -191,6 +196,7 @@ connection_max_lifetime_seconds = 300
 # Set to true when using PgBouncer connection pooler
 pgbouncer_compatible = false
 # if insert/upsert failing, you can disable upsert or update query syntax to match your RDBMS syntax:
+# The filer limits upsertQuery to rows of the same directory, or uses its own if it cannot.
 enableUpsert = true
 upsertQuery = """
   INSERT INTO "%[1]s" (dirhash, name, directory, meta)

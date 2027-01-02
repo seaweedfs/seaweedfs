@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
@@ -37,37 +39,43 @@ func (h *S3TablesHandler) authorizeCreateView(w http.ResponseWriter, r *http.Req
 		return nil, err
 	}
 
-	// Check if namespace exists
+	// A namespace that is missing or unreadable is authorized against the
+	// bucket alone, and reported only to a caller that passes.
 	namespacePath := GetNamespacePath(bucketName, namespaceName)
-	var namespace *filer_pb.Entry
-	var namespaceMetadata *namespaceMetadata
-	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		var err error
-		if namespace, err = h.lookupEntry(r.Context(), client, namespacePath); err != nil {
-			return err
-		}
-		namespaceMetadata, err = namespaceMetadataFromEntry(namespace, namespacePath)
-		return err
-	})
-	if err != nil {
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			h.writeError(w, http.StatusNotFound, ErrCodeNoSuchNamespace, fmt.Sprintf("namespace %s not found", namespaceName))
-		} else {
-			h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to check namespace: %v", err))
-		}
-		return nil, err
-	}
+	namespaceMetadata, namespace, namespaceErr := h.loadNamespaceMetadata(r.Context(), filerClient, bucketName, namespaceName)
 
 	accountID := h.getAccountID(r)
 	bucketPath := GetTableBucketPath(bucketName)
 	auth, err := h.loadAuthContext(r, filerClient, namespace, bucketPath)
 	if errors.Is(err, filer_pb.ErrNotFound) {
+		if !h.authorizeAbsentTarget(r, filerClient, "CreateView", bucketName, namespaceName, "", "", nil) {
+			h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to create view in this namespace")
+			return nil, ErrAccessDenied
+		}
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchNamespace, fmt.Sprintf("namespace %s not found", namespaceName))
 		return nil, err
 	}
 	if err != nil {
 		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to fetch policies: %v", err))
 		return nil, err
+	}
+
+	namespaceOwner := auth.bucketMetadata.OwnerAccountID
+	if namespaceErr == nil {
+		namespaceOwner = namespaceMetadata.OwnerAccountID
+	}
+	bucketARN := h.generateTableBucketARN(auth.bucketMetadata.OwnerAccountID, bucketName)
+	if !h.authorizeViewOp(r, "CreateView", accountID, namespaceOwner, auth.bucketMetadata.OwnerAccountID, auth.bucketMetadata.OwnerIdentity, auth.resourcePolicy, auth.bucketPolicy, bucketARN, bucketName, namespaceName, viewName, auth.bucketTags) {
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to create view in this namespace")
+		return nil, ErrAccessDenied
+	}
+	if namespaceErr != nil {
+		if errors.Is(namespaceErr, filer_pb.ErrNotFound) {
+			h.writeError(w, http.StatusNotFound, ErrCodeNoSuchNamespace, fmt.Sprintf("namespace %s not found", namespaceName))
+		} else {
+			h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to check namespace: %v", namespaceErr))
+		}
+		return nil, namespaceErr
 	}
 
 	// A view is Iceberg metadata, so it belongs only in a bucket that holds
@@ -78,11 +86,6 @@ func (h *S3TablesHandler) authorizeCreateView(w http.ResponseWriter, r *http.Req
 		return nil, fmt.Errorf("%s", message)
 	}
 
-	bucketARN := h.generateTableBucketARN(auth.bucketMetadata.OwnerAccountID, bucketName)
-	if !h.authorizeViewOp(r, "CreateView", accountID, namespaceMetadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.resourcePolicy, auth.bucketPolicy, bucketARN, bucketName, namespaceName, viewName, auth.bucketTags) {
-		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to create view in this namespace")
-		return nil, ErrAccessDenied
-	}
 	// The view is bound to the namespace record it was authorized against.
 	namespaceCreatedAt := boundNamespace(r.Context(), namespaceMetadata.CreatedAt)
 	if err := h.refuseClaimedNamespace(w, r, filerClient, namespacePath, namespaceName, isNamespaceCreatedAt(namespaceCreatedAt)); err != nil {
@@ -159,11 +162,13 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 		}
 		viewARN := h.generateViewARN(existingMetadata.OwnerAccountID, bucketName, namespaceName+"/"+viewName)
 		// only a caller who may read the existing view gets it back
-		if !h.authorizeViewOp(r, "GetView", accountID, existingMetadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, policyFromEntry(existing), auth.bucketPolicy, viewARN, bucketName, namespaceName, viewName, auth.bucketTags) {
+		if !h.authorizeViewOp(r, "GetView", accountID, existingMetadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.bucketMetadata.OwnerIdentity, policyFromEntry(existing), auth.bucketPolicy, viewARN, bucketName, namespaceName, viewName, auth.bucketTags) {
 			h.writeError(w, http.StatusConflict, ErrCodeViewAlreadyExists, fmt.Sprintf("view %s already exists", viewName))
 			return fmt.Errorf("view %s already exists", viewName)
 		}
 		h.writeJSON(w, http.StatusOK, &CreateViewResponse{
+			CreatedAt: existingMetadata.CreatedAt,
+
 			ViewARN:          viewARN,
 			VersionToken:     existingMetadata.VersionToken,
 			MetadataLocation: existingMetadata.MetadataLocation,
@@ -174,11 +179,17 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 		return err
 	}
 
-	if err := ValidateMetadataLocation(req.MetadataLocation, bucketName, namespaceName); err != nil {
+	if err := ValidateMetadataLocation(FormatIceberg, req.MetadataLocation, bucketName, namespaceName); err != nil {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
 		return err
 	}
-	root := CatalogRecordRoot(bucketName, viewPath, req.MetadataLocation, "")
+	// As for an Iceberg table, a view created without a location gets a
+	// directory of its own instead of the one its name makes.
+	warehouseLocation := ""
+	if req.MetadataLocation == "" {
+		warehouseLocation = fmt.Sprintf("s3://%s/%s/%s-%s", bucketName, namespaceName, viewName, uuid.NewString())
+	}
+	root := CatalogRecordRoot(bucketName, viewPath, FormatIceberg, req.MetadataLocation, warehouseLocation)
 	if err := h.refuseClaimedLocation(w, r, filerClient, bucketName, viewPath, root); err != nil {
 		return err
 	}
@@ -196,11 +207,13 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 		MetadataVersion:  max(req.MetadataVersion, 1),
 		MetadataLocation: req.MetadataLocation,
 		Metadata:         req.Metadata,
+
+		WarehouseLocation: warehouseLocation,
 	}
 
-	metadataBytes, err := json.Marshal(metadata)
+	metadataBytes, err := marshalRecord(metadata, nil)
 	if err != nil {
-		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to marshal view metadata")
+		h.writeRecordError(w, err, "failed to marshal view metadata")
 		return err
 	}
 
@@ -244,6 +257,8 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 
 	viewARN := h.generateViewARN(metadata.OwnerAccountID, bucketName, namespaceName+"/"+viewName)
 	h.writeJSON(w, http.StatusOK, &CreateViewResponse{
+		CreatedAt: metadata.CreatedAt,
+
 		ViewARN:          viewARN,
 		VersionToken:     versionToken,
 		MetadataLocation: metadata.MetadataLocation,
@@ -305,7 +320,7 @@ func (h *S3TablesHandler) handleGetView(w http.ResponseWriter, r *http.Request, 
 		return err
 	}
 	viewARN := h.generateViewARN(metadata.OwnerAccountID, bucketName, namespace+"/"+viewName)
-	if !h.authorizeViewOp(r, "GetView", accountID, metadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.resourcePolicy, auth.bucketPolicy, viewARN, bucketName, namespace, viewName, auth.bucketTags) {
+	if !h.authorizeViewOp(r, "GetView", accountID, metadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.bucketMetadata.OwnerIdentity, auth.resourcePolicy, auth.bucketPolicy, viewARN, bucketName, namespace, viewName, auth.bucketTags) {
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchView, fmt.Sprintf("view %s not found", viewName))
 		return ErrAccessDenied
 	}
@@ -321,6 +336,8 @@ func (h *S3TablesHandler) handleGetView(w http.ResponseWriter, r *http.Request, 
 		MetadataVersion:  metadata.MetadataVersion,
 		VersionToken:     metadata.VersionToken,
 		Metadata:         metadata.Metadata,
+
+		WarehouseLocation: metadata.WarehouseLocation,
 	})
 	return nil
 }
@@ -362,7 +379,9 @@ func (h *S3TablesHandler) handleListViews(w http.ResponseWriter, r *http.Request
 
 	var views []ViewSummary
 	var paginationToken string
+	targetAbsent := false
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		targetAbsent = false
 		namespacePath := GetNamespacePath(bucketName, namespaceName)
 		bucketPath := GetTableBucketPath(bucketName)
 		var nsMeta namespaceMetadata
@@ -375,9 +394,7 @@ func (h *S3TablesHandler) handleListViews(w http.ResponseWriter, r *http.Request
 			if !errors.Is(err, filer_pb.ErrNotFound) && !errors.Is(err, ErrAttributeNotFound) {
 				return err
 			}
-			if !h.authorizeAbsentTarget(r, &singleClient{client}, "ListViews", bucketName, namespaceName, "", "", nil) {
-				return ErrAccessDenied
-			}
+			targetAbsent = true
 			return filer_pb.ErrNotFound
 		}
 		if err := json.Unmarshal(data, &nsMeta); err != nil {
@@ -385,20 +402,21 @@ func (h *S3TablesHandler) handleListViews(w http.ResponseWriter, r *http.Request
 		}
 
 		auth, err := h.loadAuthContext(r, &singleClient{client}, namespace, bucketPath)
-		if errors.Is(err, filer_pb.ErrNotFound) && !h.authorizeAbsentTarget(r, &singleClient{client}, "ListViews", bucketName, namespaceName, "", "", nil) {
-			return ErrAccessDenied
-		}
 		if err != nil {
+			targetAbsent = errors.Is(err, filer_pb.ErrNotFound)
 			return err
 		}
 		bucketARN := h.generateTableBucketARN(auth.bucketMetadata.OwnerAccountID, bucketName)
-		if !h.authorizeViewOp(r, "ListViews", h.getAccountID(r), nsMeta.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.resourcePolicy, auth.bucketPolicy, bucketARN, bucketName, namespaceName, "", auth.bucketTags) {
+		if !h.authorizeViewOp(r, "ListViews", h.getAccountID(r), nsMeta.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.bucketMetadata.OwnerIdentity, auth.resourcePolicy, auth.bucketPolicy, bucketARN, bucketName, namespaceName, "", auth.bucketTags) {
 			return ErrAccessDenied
 		}
 
 		views, paginationToken, err = h.listViewsInNamespace(r, client, bucketName, namespaceName, req.Prefix, req.ContinuationToken, maxViews)
 		return err
 	})
+	if targetAbsent && !h.authorizeAbsentTarget(r, filerClient, "ListViews", bucketName, namespaceName, "", "", nil) {
+		err = ErrAccessDenied
+	}
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			views = []ViewSummary{}
@@ -569,8 +587,12 @@ func (h *S3TablesHandler) authorizeUpdateView(w http.ResponseWriter, r *http.Req
 		return nil, err
 	}
 	viewARN := h.generateViewARN(metadata.OwnerAccountID, bucketName, namespaceName+"/"+viewName)
-	if !h.authorizeViewOp(r, "UpdateView", accountID, metadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.resourcePolicy, auth.bucketPolicy, viewARN, bucketName, namespaceName, viewName, auth.bucketTags) {
-		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to update view")
+	if !h.authorizeViewOp(r, "UpdateView", accountID, metadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.bucketMetadata.OwnerIdentity, auth.resourcePolicy, auth.bucketPolicy, viewARN, bucketName, namespaceName, viewName, auth.bucketTags) {
+		if h.authorizeViewOp(r, "GetView", accountID, metadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.bucketMetadata.OwnerIdentity, auth.resourcePolicy, auth.bucketPolicy, viewARN, bucketName, namespaceName, viewName, auth.bucketTags) {
+			h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to update view")
+		} else {
+			h.writeError(w, http.StatusNotFound, ErrCodeNoSuchView, "view not found")
+		}
 		return nil, NewAuthError("UpdateView", accountID, "not authorized to update view")
 	}
 
@@ -626,7 +648,7 @@ func (h *S3TablesHandler) handleUpdateView(w http.ResponseWriter, r *http.Reques
 			metadata.Metadata.FullMetadata = req.Metadata.FullMetadata
 		}
 	}
-	newRoot := CatalogRecordRoot(target.bucketName, viewPath, req.MetadataLocation, metadata.WarehouseLocation)
+	newRoot := CatalogRecordRoot(target.bucketName, viewPath, metadata.Format, req.MetadataLocation, metadata.WarehouseLocation)
 	movesRoot := req.MetadataLocation != "" && newRoot != metadata.root(target.bucketName, viewPath)
 	if movesRoot {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, ErrLocationMove.Error())
@@ -643,9 +665,9 @@ func (h *S3TablesHandler) handleUpdateView(w http.ResponseWriter, r *http.Reques
 	metadata.ModifiedAt = time.Now()
 	metadata.VersionToken = generateVersionToken()
 
-	metadataBytes, err := json.Marshal(metadata)
+	metadataBytes, err := marshalRecord(&metadata, target.storedMetadata)
 	if err != nil {
-		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to marshal metadata")
+		h.writeRecordError(w, err, "failed to marshal metadata")
 		return err
 	}
 
@@ -715,6 +737,24 @@ func completedViewMetadata(entry *filer_pb.Entry, token string) (tableMetadataIn
 	return metadata, nil
 }
 
+// viewPathHoldsOtherFiles reports whether files at the view's name may not be
+// its own: it keeps them elsewhere, another record keeps its own there, or some
+// are not the view's.
+func viewPathHoldsOtherFiles(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, viewPath string, view *tableMetadataInternal) (bool, error) {
+	if view.root(bucketName, viewPath) != viewPath {
+		return true, nil
+	}
+	// A rename can move a record past one look.
+	for range 2 {
+		if err := checkLocationUnclaimed(ctx, client, bucketName, viewPath, viewPath); errors.Is(err, ErrLocationInUse) {
+			return true, nil
+		} else if err != nil {
+			return false, err
+		}
+	}
+	return ViewHoldsFiles(ctx, client, viewPath, view.CreatedAt)
+}
+
 // handleDeleteView deletes a view.
 func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Request, filerClient FilerClient) error {
 	var req DeleteViewRequest
@@ -737,14 +777,12 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 		if view, err = h.lookupEntry(r.Context(), client, viewPath); err != nil {
 			return err
 		}
-		metadata, err = completedViewMetadata(view, req.VersionToken)
+		metadata, err = completedViewMetadata(view, "")
 		return err
 	})
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			h.writeError(w, http.StatusNotFound, ErrCodeNoSuchView, fmt.Sprintf("view %s not found", viewName))
-		} else if errors.Is(err, ErrVersionTokenMismatch) {
-			h.writeError(w, http.StatusConflict, ErrCodeConflict, "version token mismatch")
 		} else {
 			h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to check view: %v", err))
 		}
@@ -762,11 +800,20 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 		return err
 	}
 	viewARN := h.generateViewARN(metadata.OwnerAccountID, bucketName, namespaceName+"/"+viewName)
-	if !h.authorizeViewOp(r, "DeleteView", accountID, metadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.resourcePolicy, auth.bucketPolicy, viewARN, bucketName, namespaceName, viewName, auth.bucketTags) {
-		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to delete view")
+	if !h.authorizeViewOp(r, "DeleteView", accountID, metadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.bucketMetadata.OwnerIdentity, auth.resourcePolicy, auth.bucketPolicy, viewARN, bucketName, namespaceName, viewName, auth.bucketTags) {
+		if h.authorizeViewOp(r, "GetView", accountID, metadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.bucketMetadata.OwnerIdentity, auth.resourcePolicy, auth.bucketPolicy, viewARN, bucketName, namespaceName, viewName, auth.bucketTags) {
+			h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to delete view")
+		} else {
+			h.writeError(w, http.StatusNotFound, ErrCodeNoSuchView, fmt.Sprintf("view %s not found", viewName))
+		}
 		return NewAuthError("DeleteView", accountID, "not authorized to delete view")
 	}
+	if req.VersionToken != "" && metadata.VersionToken != req.VersionToken {
+		h.writeError(w, http.StatusConflict, ErrCodeConflict, "version token mismatch")
+		return ErrVersionTokenMismatch
+	}
 
+	recordOnly := false
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		entry, err := h.lookupEntry(r.Context(), client, viewPath)
 		if err != nil {
@@ -780,31 +827,49 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 		if current.VersionToken != metadata.VersionToken {
 			return ErrConcurrentUpdate
 		}
-		keepData, err := ViewHoldsFiles(r.Context(), client, viewPath, current.CreatedAt)
+		keepData, err := viewPathHoldsOtherFiles(r.Context(), client, bucketName, viewPath, &current)
+		recordOnly = keepData
+		if err != nil {
+			return err
+		}
+		purgeDir, err := viewPurgeDir(r.Context(), client, bucketName, viewPath, &current)
 		if err != nil {
 			return err
 		}
 		// The claim holds only while the view is as authorization read it, so
 		// a policy changed, set or removed since then sends the delete back.
 		claimed := snapshotExtended(view.Extended)
-		claimed[ExtendedKeyDeleting] = []byte("delete")
-		if err := h.claimCatalogRecord(r.Context(), client, viewPath, snapshotExtended(view.Extended), "delete"); err != nil {
+		claim := newDeleteClaim()
+		claimed[ExtendedKeyDeleting] = []byte(claim)
+		if err := h.claimCatalogRecord(r.Context(), client, viewPath, snapshotExtended(view.Extended), claim); err != nil {
 			return err
+		}
+		release := func(err error) error {
+			if relErr := h.releaseCatalogRecord(context.WithoutCancel(r.Context()), client, viewPath, claimed); relErr != nil {
+				glog.Warningf("delete view %s: release claim: %v", viewPath, relErr)
+			}
+			return err
+		}
+		if purgeDir != "" {
+			if err := h.purgeRecordRoot(r.Context(), client, bucketName, viewPath, purgeDir, claimed); err != nil {
+				return release(err)
+			}
 		}
 		if keepData {
 			return h.removeExtendedAttributesIf(context.WithoutCancel(r.Context()), client, viewPath, claimed, catalogRecordKeys...)
 		}
 		if err := h.deleteDirectoryIfMatches(r.Context(), client, viewPath, &filer_pb.Entry{Extended: claimed}); err != nil {
-			if relErr := h.releaseCatalogRecord(context.WithoutCancel(r.Context()), client, viewPath, claimed); relErr != nil {
-				glog.Warningf("delete view %s: release claim: %v", viewPath, relErr)
-			}
-			return err
+			return release(err)
 		}
 		return nil
 	})
 	if err != nil {
 		if errors.Is(err, ErrConcurrentUpdate) {
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, "view changed during delete, retry the request")
+			return err
+		}
+		if errors.Is(err, ErrLocationInUse) || errors.Is(err, ErrObjectLocked) {
+			h.writeError(w, http.StatusConflict, ErrCodeConflict, err.Error())
 			return err
 		}
 		if errors.Is(err, filer_pb.ErrNotFound) {
@@ -818,9 +883,43 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to delete view")
 		return err
 	}
+	if recordOnly {
+		// A name path with nothing in it goes too: CreateView refuses one.
+		_ = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			h.removeLeftoverDirectory(context.WithoutCancel(r.Context()), client, viewPath)
+			return nil
+		})
+	}
 
 	h.writeJSON(w, http.StatusOK, nil)
 	return nil
+}
+
+// viewPurgeDir returns the directory the catalog assigned to a view created
+// without a location, to be deleted with it, or "" for any other view. It fails
+// with ErrObjectLocked when a view's files outside its own path are under
+// Object Lock. Files that are not only this view's outlive it, so they are
+// neither deleted nor do they keep it.
+func viewPurgeDir(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, viewPath string, metadata *tableMetadataInternal) (string, error) {
+	root := metadata.root(bucketName, viewPath)
+	if root == viewPath {
+		return "", nil
+	}
+	if err := checkLocationUnclaimed(ctx, client, bucketName, viewPath, root); errors.Is(err, ErrLocationInUse) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	if holds, err := ViewHoldsFiles(ctx, client, root, metadata.CreatedAt); holds || err != nil {
+		return "", err
+	}
+	if err := CheckNoObjectLock(ctx, client, root, nil); err != nil {
+		return "", err
+	}
+	if root != warehouseDir(metadata.WarehouseLocation) {
+		return "", nil
+	}
+	return root, nil
 }
 
 // parseViewRef validates and resolves a (bucketARN, namespace, name) triple.
@@ -853,9 +952,12 @@ type authContext struct {
 // loadAuthContext reads the bucket once and returns it, with the policy of
 // resource, the view, namespace or table entry the caller already read. It fails
 // with ErrNotFound when the bucket was deleted since: the resource is gone too,
-// and the caller answers as if it had never found it.
+// and the caller answers as if it had never found it. A nil resource has no policy.
 func (h *S3TablesHandler) loadAuthContext(r *http.Request, filerClient FilerClient, resource *filer_pb.Entry, bucketPath string) (authContext, error) {
-	auth := authContext{resourcePolicy: policyFromEntry(resource), bucketTags: map[string]string{}}
+	auth := authContext{bucketTags: map[string]string{}}
+	if resource != nil {
+		auth.resourcePolicy = policyFromEntry(resource)
+	}
 	err := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
 		if err != nil {
@@ -883,7 +985,7 @@ func (h *S3TablesHandler) loadAuthContext(r *http.Request, filerClient FilerClie
 }
 
 // authorizeViewOp evaluates the resource and bucket policies for a view operation.
-func (h *S3TablesHandler) authorizeViewOp(r *http.Request, operation, principal, resourceOwner, bucketOwner, resourcePolicy, bucketPolicy, resourceARN, bucketName, namespace, viewName string, bucketTags map[string]string) bool {
+func (h *S3TablesHandler) authorizeViewOp(r *http.Request, operation, principal, resourceOwner, bucketOwner, ownerIdentity, resourcePolicy, bucketPolicy, resourceARN, bucketName, namespace, viewName string, bucketTags map[string]string) bool {
 	identityActions := getIdentityActions(r)
 	ctx := &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
@@ -897,11 +999,17 @@ func (h *S3TablesHandler) authorizeViewOp(r *http.Request, operation, principal,
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
+		isOwner:          h.ownerCheck(r, ownerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	bucketARN := h.generateTableBucketARN(bucketOwner, bucketName)
 	if resourceARN == bucketARN {
 		ctx.ResourceTags = bucketTags
+	}
+	if operation == "CreateView" {
+		return checkCreatePermission(operation, principal, resourceOwner, resourcePolicy,
+			h.generateViewARN(resourceOwner, bucketName, namespace+"/"+viewName), bucketTags,
+			bucketOwner, bucketPolicy, bucketARN, ctx)
 	}
 	return CheckTableOrBucketPermission(operation, principal,
 		resourceOwner, resourcePolicy, resourceARN,

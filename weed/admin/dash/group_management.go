@@ -4,28 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
-
-// cloneGroup creates a deep copy of an iam_pb.Group to avoid mutating stored state.
-func cloneGroup(g *iam_pb.Group) *iam_pb.Group {
-	clone := &iam_pb.Group{
-		Name:     g.Name,
-		Disabled: g.Disabled,
-	}
-	if g.Members != nil {
-		clone.Members = make([]string, len(g.Members))
-		copy(clone.Members, g.Members)
-	}
-	if g.PolicyNames != nil {
-		clone.PolicyNames = make([]string, len(g.PolicyNames))
-		copy(clone.PolicyNames, g.PolicyNames)
-	}
-	return clone
-}
 
 func (s *AdminServer) GetGroups(ctx context.Context) ([]GroupData, error) {
 	if s.credentialManager == nil {
@@ -117,8 +103,9 @@ func (s *AdminServer) DeleteGroup(ctx context.Context, name string) error {
 	if len(g.PolicyNames) > 0 {
 		return fmt.Errorf("cannot delete group %s: group has %d attached policy(ies): %w", name, len(g.PolicyNames), credential.ErrGroupNotEmpty)
 	}
-	inline, err := s.credentialManager.ListGroupInlinePolicies(ctx, name)
-	if err != nil {
+	inline, err := s.credentialManager.ReadGroupInlinePolicies(ctx, name)
+	// A store that has none, and a filer of before, do not tell.
+	if err != nil && !errors.Is(err, credential.ErrGroupPolicyNotKept) && status.Code(err) != codes.Unimplemented {
 		return fmt.Errorf("failed to list inline policies of group %s: %w", name, err)
 	}
 	if len(inline) > 0 {
@@ -132,126 +119,88 @@ func (s *AdminServer) DeleteGroup(ctx context.Context, name string) error {
 }
 
 func (s *AdminServer) AddGroupMember(ctx context.Context, groupName, username string) error {
-	if s.credentialManager == nil {
-		return fmt.Errorf("credential manager not available")
-	}
-	g, err := s.credentialManager.GetGroup(ctx, groupName)
-	if err != nil {
-		return fmt.Errorf("failed to get group: %w", err)
-	}
-	g = cloneGroup(g)
-	if _, err := s.credentialManager.GetUser(ctx, username); err != nil {
-		return fmt.Errorf("user %s not found: %w", username, err)
-	}
-	for _, m := range g.Members {
-		if m == username {
-			return nil // already a member
+	err := s.changeGroup(ctx, groupName, func(g *iam_pb.Group) error {
+		if _, err := s.credentialManager.GetUser(ctx, username); err != nil {
+			return fmt.Errorf("user %s not found: %w", username, err)
 		}
-	}
-	g.Members = append(g.Members, username)
-	if err := s.credentialManager.UpdateGroup(ctx, g); err != nil {
-		return fmt.Errorf("failed to update group: %w", err)
+		if !slices.Contains(g.Members, username) {
+			g.Members = append(g.Members, username)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	glog.V(1).Infof("Added user %s to group %s", username, groupName)
 	return nil
 }
 
 func (s *AdminServer) RemoveGroupMember(ctx context.Context, groupName, username string) error {
-	if s.credentialManager == nil {
-		return fmt.Errorf("credential manager not available")
-	}
-	g, err := s.credentialManager.GetGroup(ctx, groupName)
-	if err != nil {
-		return fmt.Errorf("failed to get group: %w", err)
-	}
-	g = cloneGroup(g)
-	found := false
-	var newMembers []string
-	for _, m := range g.Members {
-		if m == username {
-			found = true
-		} else {
-			newMembers = append(newMembers, m)
+	err := s.changeGroup(ctx, groupName, func(g *iam_pb.Group) error {
+		if !slices.Contains(g.Members, username) {
+			return fmt.Errorf("user %s is not a member of group %s: %w", username, groupName, credential.ErrUserNotInGroup)
 		}
-	}
-	if !found {
-		return fmt.Errorf("user %s is not a member of group %s: %w", username, groupName, credential.ErrUserNotInGroup)
-	}
-	g.Members = newMembers
-	if err := s.credentialManager.UpdateGroup(ctx, g); err != nil {
-		return fmt.Errorf("failed to update group: %w", err)
+		g.Members = slices.DeleteFunc(g.Members, func(m string) bool { return m == username })
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	glog.V(1).Infof("Removed user %s from group %s", username, groupName)
 	return nil
 }
 
 func (s *AdminServer) AttachGroupPolicy(ctx context.Context, groupName, policyName string) error {
-	if s.credentialManager == nil {
-		return fmt.Errorf("credential manager not available")
-	}
-	g, err := s.credentialManager.GetGroup(ctx, groupName)
-	if err != nil {
-		return fmt.Errorf("failed to get group: %w", err)
-	}
-	g = cloneGroup(g)
-	if _, err := s.credentialManager.GetPolicy(ctx, policyName); err != nil {
-		return fmt.Errorf("policy %s not found: %w", policyName, err)
-	}
-	for _, p := range g.PolicyNames {
-		if p == policyName {
-			return nil // already attached
+	err := s.changeGroup(ctx, groupName, func(g *iam_pb.Group) error {
+		if _, err := s.credentialManager.GetPolicy(ctx, policyName); err != nil {
+			return fmt.Errorf("policy %s not found: %w", policyName, err)
 		}
-	}
-	g.PolicyNames = append(g.PolicyNames, policyName)
-	if err := s.credentialManager.UpdateGroup(ctx, g); err != nil {
-		return fmt.Errorf("failed to update group: %w", err)
+		if !slices.Contains(g.PolicyNames, policyName) {
+			g.PolicyNames = append(g.PolicyNames, policyName)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	glog.V(1).Infof("Attached policy %s to group %s", policyName, groupName)
 	return nil
 }
 
 func (s *AdminServer) DetachGroupPolicy(ctx context.Context, groupName, policyName string) error {
-	if s.credentialManager == nil {
-		return fmt.Errorf("credential manager not available")
-	}
-	g, err := s.credentialManager.GetGroup(ctx, groupName)
-	if err != nil {
-		return fmt.Errorf("failed to get group: %w", err)
-	}
-	g = cloneGroup(g)
-	found := false
-	var newPolicies []string
-	for _, p := range g.PolicyNames {
-		if p == policyName {
-			found = true
-		} else {
-			newPolicies = append(newPolicies, p)
+	err := s.changeGroup(ctx, groupName, func(g *iam_pb.Group) error {
+		if !slices.Contains(g.PolicyNames, policyName) {
+			return fmt.Errorf("policy %s is not attached to group %s: %w", policyName, groupName, credential.ErrPolicyNotAttached)
 		}
-	}
-	if !found {
-		return fmt.Errorf("policy %s is not attached to group %s: %w", policyName, groupName, credential.ErrPolicyNotAttached)
-	}
-	g.PolicyNames = newPolicies
-	if err := s.credentialManager.UpdateGroup(ctx, g); err != nil {
-		return fmt.Errorf("failed to update group: %w", err)
+		g.PolicyNames = slices.DeleteFunc(g.PolicyNames, func(p string) bool { return p == policyName })
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	glog.V(1).Infof("Detached policy %s from group %s", policyName, groupName)
 	return nil
 }
 
 func (s *AdminServer) SetGroupStatus(ctx context.Context, groupName string, enabled bool) error {
+	err := s.changeGroup(ctx, groupName, func(g *iam_pb.Group) error {
+		g.Disabled = !enabled
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	glog.V(1).Infof("Set group %s status to enabled=%v", groupName, enabled)
+	return nil
+}
+
+// changeGroup changes a group as it is stored, next to the changes of other servers.
+func (s *AdminServer) changeGroup(ctx context.Context, groupName string, change func(g *iam_pb.Group) error) error {
 	if s.credentialManager == nil {
 		return fmt.Errorf("credential manager not available")
 	}
-	g, err := s.credentialManager.GetGroup(ctx, groupName)
-	if err != nil {
-		return fmt.Errorf("failed to get group: %w", err)
-	}
-	g = cloneGroup(g)
-	g.Disabled = !enabled
-	if err := s.credentialManager.UpdateGroup(ctx, g); err != nil {
+	if err := s.credentialManager.ChangeGroup(ctx, groupName, change); err != nil {
 		return fmt.Errorf("failed to update group: %w", err)
 	}
-	glog.V(1).Infof("Set group %s status to enabled=%v", groupName, enabled)
 	return nil
 }

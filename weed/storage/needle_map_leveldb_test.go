@@ -948,3 +948,73 @@ func TestLevelDbNeedleMapSavedCountersMtimeChanged(t *testing.T) {
 		t.Fatalf("counters after mtime change = %+v, recount = %+v", m.mapMetric, want)
 	}
 }
+
+// A chunk cache opens such an index too, so an index that cannot be written may
+// cost this volume or this cache file, and not the process with all the others.
+func TestLevelDbNeedleMapReportsAnIndexItCannotWrite(t *testing.T) {
+	dir := t.TempDir()
+	indexFile, err := os.OpenFile(filepath.Join(dir, "snap.idx"), os.O_RDWR|os.O_CREATE, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer indexFile.Close()
+	readOnly := &opt.Options{ReadOnly: true}
+
+	if _, err := NewLevelDbNeedleMap(filepath.Join(dir, "snap.ldb"), indexFile, readOnly, 0, needle.GetCurrentVersion()); err == nil {
+		t.Error("opened an index that takes no writes")
+	}
+
+	// the index a vacuum has built, taken over by the volume
+	v := &Volume{dir: dir, dirIdx: dir, Id: 7}
+	m := &LevelDbNeedleMap{dbFileName: v.FileName(".cpldb"), version: needle.GetCurrentVersion()}
+	db, err := leveldb.OpenFile(m.dbFileName, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	v.tmpNm = m
+	if err := m.UpdateNeedleMap(v, indexFile, readOnly, 0); err == nil {
+		t.Error("took over an index that takes no writes")
+	}
+	if v.nm != nil || v.tmpNm != nil {
+		t.Errorf("the volume keeps the index: %v, %v", v.nm, v.tmpNm)
+	}
+}
+
+// An index unloaded while idle that cannot be opened again fails the access,
+// and is opened by a later one.
+func TestLevelDbNeedleMapReportsAnIndexItCannotReload(t *testing.T) {
+	dir := t.TempDir()
+	m := openLevelDbMapForTest(t, dir)
+	m.ldbTimeout = 1
+	m.exitChan = make(chan bool, 1)
+	writeMixForTest(t, m, 1)
+	if err := unloadLdb(m); err != nil {
+		t.Fatal(err)
+	}
+	away := m.dbFileName + ".away"
+	if err := os.Rename(m.dbFileName, away); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.dbFileName, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := m.lookup(types.Uint64ToNeedleId(1)); err == nil {
+		t.Error("looked up a needle without the index")
+	}
+	if err := m.Put(types.Uint64ToNeedleId(99), types.ToOffset(8), types.Size(1)); err == nil {
+		t.Error("stored a needle without the index")
+	}
+
+	if err := os.Remove(m.dbFileName); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(away, m.dbFileName); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := m.lookup(types.Uint64ToNeedleId(1)); !ok || err != nil {
+		t.Errorf("with the index back: %v %v", ok, err)
+	}
+	m.Close()
+}

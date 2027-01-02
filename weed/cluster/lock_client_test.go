@@ -250,6 +250,29 @@ func TestNewShortLivedLockFailsFastOnNoLockServer(t *testing.T) {
 	}
 }
 
+// The pause after a failed attempt is part of NoServerWait.
+func TestNoServerWaitIncludesTheRetryPause(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, &noLockServerFiler{})
+	go grpcServer.Serve(listener)
+	defer grpcServer.Stop()
+
+	lc := NewLockClient(grpc.WithTransportCredentials(insecure.NewCredentials()),
+		pb.ServerAddress(fmt.Sprintf("127.0.0.1:0.%d", listener.Addr().(*net.TCPAddr).Port)))
+	lc.NoServerWait = 200 * time.Millisecond
+	start := time.Now()
+	if _, err := lc.NewBlockingLongLivedLockContext(context.Background(), "test-key", "test-owner", 0, 0); err == nil {
+		t.Fatal("got a lock where no lock server exists")
+	}
+	if elapsed := time.Since(start); elapsed >= lockRetryPause {
+		t.Errorf("gave up after %v, want %v", elapsed, lc.NoServerWait)
+	}
+}
+
 type contendedLockFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 }

@@ -71,6 +71,10 @@ service Seaweed {
   }
   rpc LeaseBucketShards (LeaseBucketShardsRequest) returns (LeaseBucketShardsResponse) {
   }
+  rpc ListBucketNames (ListBucketNamesRequest) returns (ListBucketNamesResponse) {
+  }
+  rpc UpdateBucketNames (UpdateBucketNamesRequest) returns (UpdateBucketNamesResponse) {
+  }
   rpc SetBucketAssignment (SetBucketAssignmentRequest) returns (SetBucketAssignmentResponse) {
   }
 }
@@ -259,6 +263,10 @@ message KeepConnectedRequest {
   string s3_endpoint = 11;
   // Whether the Lance Namespace port speaks HTTPS.
   bool lance_tls = 12;
+  // Port of this S3 gateway itself, which s3_endpoint need not lead to: other
+  // gateways forward requests to it.
+  uint32 s3_port = 13;
+  bool s3_tls = 14;
 }
 
 message VolumeLocation {
@@ -291,6 +299,9 @@ message KeepConnectedResponse {
   VolumeLocation volume_location = 1;
   ClusterNodeUpdate cluster_node_update = 2;
   LockRingUpdate lock_ring_update = 3;
+  // Sent to a master once the leader's warm-up is over and everything it
+  // learned in it was sent before. Older leaders never send it.
+  bool warmed_up = 4;
 }
 
 // LockRingUpdate is sent by the master to all filers when the lock ring
@@ -306,6 +317,7 @@ message LockRingUpdate {
 message LookupVolumeRequest {
   repeated string volume_or_file_ids = 1;
   string collection = 2; // optional, a bit faster if provided.
+  bool chunk_manifest = 3; // the auth of a file id also allows storing it as a chunk manifest.
 }
 message LookupVolumeResponse {
   message VolumeIdLocation {
@@ -607,6 +619,8 @@ message ListClusterNodesResponse {
     string rack = 6;
     bool lance_tls = 9;
     string filer_group = 10;
+    uint32 s3_port = 11;
+    bool s3_tls = 12;
   }
   repeated ClusterNode cluster_nodes = 1;
 }
@@ -742,6 +756,30 @@ message UpdateBucketShardRequest {
 message UpdateBucketShardResponse {
   BucketShard shard = 1; // as stored now
   bool conflict = 2; // another change came first: this one was not stored
+}
+
+// BucketName says which filer group has the bucket of a name.
+message BucketName {
+  string bucket = 1;
+  string filer_group = 2;
+  uint64 version = 3; // of the last claim
+}
+
+message ListBucketNamesRequest {
+  repeated string buckets = 1; // all if empty
+}
+message ListBucketNamesResponse {
+  repeated BucketName names = 1; // the ones that are taken
+}
+
+message UpdateBucketNamesRequest {
+  // a name that another filer group has stays with it, unless it is released here
+  repeated BucketName claims = 1;
+  repeated BucketName releases = 2; // as listed: another version of the name is not released
+}
+message UpdateBucketNamesResponse {
+  // who has the claimed names now, none while a master is of a version without them
+  repeated BucketName names = 1;
 }
 
 // A filer serves the buckets it owns only while it has a lease.

@@ -344,3 +344,33 @@ func TestStoreDirectoryWhoseHashLooksLikeALogKey(t *testing.T) {
 		t.Fatalf("find after delete: %v", err)
 	}
 }
+
+// An empty key is one like any other. Any client of the filer can send one.
+func TestKvWithAnEmptyKey(t *testing.T) {
+	store := &LevelDB2Store{}
+	if err := store.initialize(t.TempDir(), 2); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	ctx := context.Background()
+	for _, key := range [][]byte{nil, {}} {
+		if _, err := store.KvGet(ctx, key); err != filer.ErrKvNotFound {
+			t.Fatalf("get before put: %v", err)
+		}
+		if err := store.KvPut(ctx, key, []byte("value")); err != nil {
+			t.Fatalf("put: %v", err)
+		}
+		if value, err := store.KvGet(ctx, key); err != nil || string(value) != "value" {
+			t.Fatalf("get: %q %v", value, err)
+		}
+		if values, err := store.KvBatchGet(ctx, [][]byte{key, []byte("other")}); err != nil || len(values) != 1 || string(values[""]) != "value" {
+			t.Fatalf("batch get: %v %v", values, err)
+		}
+		if err := store.KvDelete(ctx, key); err != nil {
+			t.Fatalf("delete: %v", err)
+		}
+		if _, err := store.KvGet(ctx, key); err != filer.ErrKvNotFound {
+			t.Fatalf("get after delete: %v", err)
+		}
+	}
+}

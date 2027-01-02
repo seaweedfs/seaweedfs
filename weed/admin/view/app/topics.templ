@@ -363,16 +363,16 @@ templ Topics(data dash.TopicsData) {
                     html += '<div class="col-md-6">';
                     html += '<h6>Topic Configuration</h6>';
                     html += '<ul class="list-unstyled">';
-                    html += '<li><strong>Full Name:</strong> ' + data.name + '</li>';
-                    html += '<li><strong>Partitions:</strong> ' + data.partitions + '</li>';
-                    html += '<li><strong>Created:</strong> ' + (data.created || 'N/A') + '</li>';
+                    html += '<li><strong>Full Name:</strong> ' + escapeHtml(data.name) + '</li>';
+                    html += '<li><strong>Partitions:</strong> ' + escapeHtml(data.partitions) + '</li>';
+                    html += '<li><strong>Created:</strong> ' + escapeHtml(data.created || 'N/A') + '</li>';
                     html += '</ul>';
                     html += '</div>';
                     html += '<div class="col-md-6">';
                     html += '<h6>Retention Policy</h6>';
                     if (data.retention && data.retention.enabled) {
                         html += '<p><i class="bi bi-check-circle text-success"></i> Enabled</p>';
-                        html += '<p><strong>Duration:</strong> ' + data.retention.value + ' ' + data.retention.unit + '</p>';
+                        html += '<p><strong>Duration:</strong> ' + escapeHtml(data.retention.value) + ' ' + escapeHtml(data.retention.unit) + '</p>';
                     } else {
                         html += '<p><i class="bi bi-x-circle text-danger"></i> Disabled</p>';
                     }

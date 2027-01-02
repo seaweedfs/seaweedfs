@@ -2194,7 +2194,7 @@ func TestUploadLeavesAVolumeServerThatAnswersNobody(t *testing.T) {
 			defer first.Close()
 			defer close(release)
 			volume, took := uploadToEither(t, newUploader(&http.Client{Transport: &http.Transport{}}), [2]string{hostOf(first), hostOf(second)}, incompressibleBytes(t, tc.size))
-			if volume != "2" || asked.Load() != 1 || took < uploadHungTimeout || took > uploadHungTimeout+3*time.Second {
+			if volume != "2" || asked.Load() != 1 || took < uploadHungTimeout || took > uploadNoProgressTimeout/2 {
 				t.Errorf("volume %s has the data after %v, the server that hangs was asked %d times; want volume 2 a little after %v and one request", volume, took, asked.Load(), uploadHungTimeout)
 			}
 		})
@@ -2204,7 +2204,7 @@ func TestUploadLeavesAVolumeServerThatAnswersNobody(t *testing.T) {
 			<-ctx.Done()
 			return ctx.Err()
 		}}
-		if volume, took := uploadToEither(t, newUploader(client), [2]string{"hangs:8080", hostOf(second)}, []byte("data")); volume != "2" || client.posts.Load() != 1 || took > uploadHungTimeout+3*time.Second {
+		if volume, took := uploadToEither(t, newUploader(client), [2]string{"hangs:8080", hostOf(second)}, []byte("data")); volume != "2" || client.posts.Load() != 1 || took > uploadNoProgressTimeout/2 {
 			t.Errorf("volume %s has the data after %v and %d uploads to the server that hangs; want volume 2 a little after %v and one", volume, took, client.posts.Load(), uploadHungTimeout)
 		}
 	})

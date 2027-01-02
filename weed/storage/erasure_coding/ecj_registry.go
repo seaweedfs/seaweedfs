@@ -44,6 +44,9 @@ type ecjPathState struct {
 	// writeGen counts writers that have started on the path. It survives as
 	// long as the entry does, and a registered holder keeps the entry.
 	writeGen uint64
+	// appendLock serializes the appends of all holders: each has a handle of
+	// its own, and its journal lock covers only that one.
+	appendLock sync.Mutex
 }
 
 var ecjPaths = struct {
@@ -112,6 +115,7 @@ type ecjHold struct {
 	// so they cover every write the load might have missed.
 	writeGen      uint64
 	writerAtStart bool
+	appendLock    *sync.Mutex // the path's
 }
 
 // acquireEcjHold registers a holder of ecjPath, first waiting out any
@@ -122,6 +126,7 @@ func acquireEcjHold(ecjPath string) *ecjHold {
 		st.holders++
 		h.writeGen = st.writeGen
 		h.writerAtStart = st.writers > 0
+		h.appendLock = &st.appendLock
 	})
 	return h
 }

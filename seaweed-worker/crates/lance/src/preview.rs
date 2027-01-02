@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use async_trait::async_trait;
 use futures::TryStreamExt;
+use seaweed_worker_core::pb::ClusterContext;
 use seaweed_worker_core::{Preview, PreviewProvider};
 
 use std::sync::Arc;
@@ -32,9 +33,15 @@ impl PreviewProvider for LancePreview {
         FORMAT
     }
 
-    async fn preview(&self, object_id: &[String], row_limit: usize) -> Result<Preview> {
-        let client = self.cluster.client()?;
-        let table = dataset::open(&client, object_id, &self.cluster.storage()?).await?;
+    async fn preview(
+        &self,
+        cluster: Option<&ClusterContext>,
+        object_id: &[String],
+        row_limit: usize,
+    ) -> Result<Preview> {
+        let cluster = self.cluster.of(cluster);
+        let client = cluster.client()?;
+        let table = dataset::open(&client, object_id, &cluster.storage()?).await?;
 
         let total_rows = table.dataset.count_rows(None).await.unwrap_or(0) as i64;
         let mut scanner = table.dataset.scan();

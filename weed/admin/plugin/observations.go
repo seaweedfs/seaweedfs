@@ -16,9 +16,10 @@ import (
 // admin's memory without limit.
 const maxObservations = 10000
 
-// observationKey identifies one observed object across workers.
-func observationKey(objectID []string) string {
-	return strings.Join(objectID, "\x1f")
+// observationKey identifies one observed object across workers. The same id can
+// name an object in each filer group.
+func observationKey(filerGroup string, objectID []string) string {
+	return filerGroup + "\x1e" + strings.Join(objectID, "\x1f")
 }
 
 // ObservationStore keeps the last thing a worker said about each object.
@@ -33,6 +34,7 @@ type ObservationStore struct {
 
 // Observation is one object as a worker last reported it.
 type Observation struct {
+	FilerGroup string   `json:"filer_group,omitempty"`
 	ObjectID   []string `json:"object_id"`
 	ObjectKind string   `json:"object_kind"`
 	Format     string   `json:"format"`
@@ -66,7 +68,8 @@ func (s *ObservationStore) Record(workerID string, report *plugin_pb.WorkerObser
 		if observed.ObservedAt != nil {
 			at = observed.ObservedAt.AsTime()
 		}
-		s.entries[observationKey(observed.ObjectId)] = &Observation{
+		s.entries[observationKey(report.FilerGroup, observed.ObjectId)] = &Observation{
+			FilerGroup: report.FilerGroup,
 			ObjectID:   observed.ObjectId,
 			ObjectKind: observed.ObjectKind,
 			Format:     observed.Format,
@@ -128,10 +131,10 @@ func flattenAttributes(values map[string]*plugin_pb.ConfigValue) map[string]inte
 }
 
 // Get returns the last observation of one object, if any.
-func (s *ObservationStore) Get(objectID []string) (*Observation, bool) {
+func (s *ObservationStore) Get(filerGroup string, objectID []string) (*Observation, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	observed, ok := s.entries[observationKey(objectID)]
+	observed, ok := s.entries[observationKey(filerGroup, objectID)]
 	return observed, ok
 }
 
@@ -139,8 +142,8 @@ func (s *ObservationStore) Get(objectID []string) (*Observation, bool) {
 // the format asked for. A table can be dropped and remade in another format at
 // the same path, and the stale observation would then describe something that
 // no longer exists.
-func (s *ObservationStore) GetFormat(objectID []string, format string) (*Observation, bool) {
-	observed, ok := s.Get(objectID)
+func (s *ObservationStore) GetFormat(filerGroup string, objectID []string, format string) (*Observation, bool) {
+	observed, ok := s.Get(filerGroup, objectID)
 	if !ok || !strings.EqualFold(observed.Format, format) {
 		return nil, false
 	}

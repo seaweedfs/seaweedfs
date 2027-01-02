@@ -231,6 +231,13 @@ func (f *fakeVersionedDirFiler) UpdateEntry(ctx context.Context, req *filer_pb.U
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
 
+func (f *fakeVersionedDirFiler) ObjectTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	for _, m := range req.Mutations {
+		f.updates[path.Join(m.Directory, m.Name)] = &filer_pb.Entry{Name: m.Name, Extended: m.SetExtended}
+	}
+	return &filer_pb.ObjectTransactionResponse{}, nil
+}
+
 // A late versioned write keeps the newer latest pointer, but the version it
 // just stored is born noncurrent — without a NoncurrentSinceNs stamp the
 // lifecycle engine never ages it out.
@@ -258,7 +265,7 @@ func TestUpdateLatestVersionInDirectoryBornNoncurrent(t *testing.T) {
 	s3a := ambiguousRouteServer(t, startFakeFiler(t, f))
 	s3a.option.BucketsPath = "/buckets"
 
-	err := s3a.updateLatestVersionInDirectory("b", "o", olderId, "late.v", &filer_pb.Entry{})
+	err := s3a.updateLatestVersionInDirectory(context.Background(), "b", "o", olderId, "late.v", &filer_pb.Entry{})
 	if err != nil {
 		t.Fatalf("updateLatestVersionInDirectory: %v", err)
 	}

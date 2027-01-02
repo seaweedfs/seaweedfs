@@ -58,10 +58,10 @@ type Topology struct {
 	volumeSizeLimit          uint64
 	replicationAsMin         bool
 	maxWritableVolumes       int
-	degradedGrown            atomic.Bool // set once a volume was grown degraded, see volume_growth_degraded.go
-	vacuumDisabledByOperator atomic.Bool // true when operator manually disables vacuum
-	vacuumDisabledByPlugin   atomic.Bool // true when disabled by the vacuum plugin monitor
-	adminServerConnectedFunc func() bool // optional callback to check admin server presence
+	degradedGrown            atomic.Bool  // set once a volume was grown degraded, see volume_growth_degraded.go
+	vacuumDisabledByOperator atomic.Bool  // true when operator manually disables vacuum
+	vacuumLeftToPluginUntil  atomic.Int64 // unix nanoseconds, renewed by the vacuum plugin monitor
+	adminServerConnectedFunc func() bool  // optional callback to check admin server presence
 
 	Sequence sequence.Sequencer
 
@@ -72,6 +72,7 @@ type Topology struct {
 	Configuration *Configuration
 
 	BucketShards BucketShards
+	BucketNames  BucketNames
 
 	RaftServer           raft.Server
 	RaftServerAccessLock sync.RWMutex
@@ -623,6 +624,14 @@ func (t *Topology) IsWarmingUp() bool {
 	return t.InWarmupWindow() && !t.warmupDone.Load()
 }
 
+// WarmedUp reports whether a warm-up since the last leader change is over.
+// Unlike with !IsWarmingUp, a leader that knew no volumes then, which skips the
+// warm-up, counts only after its window: servers that hold some may yet report.
+func (t *Topology) WarmedUp() bool {
+	lastChange := t.GetLastLeaderChangeTime()
+	return !lastChange.IsZero() && (t.warmupDone.Load() || time.Since(lastChange) >= t.WarmupDuration())
+}
+
 // InWarmupWindow reports whether the leader change was less than a warm-up
 // window ago, whether or not the warm-up ended early: until then a volume or a
 // data center the topology does not know may still belong to a server that
@@ -1137,12 +1146,13 @@ const fileIdCeilingStep = 1 << 20
 // past all of theirs; one drawn before is not, nor one drawn before a leader
 // change gave the ceiling up, and is dropped.
 func (t *Topology) nextFileId(count uint64) (uint64, error) {
-	if _, counted := t.Sequence.(*sequence.MemorySequencer); !counted {
+	_, counted := t.Sequence.(*sequence.MemorySequencer)
+	if count > math.MaxUint32 || !counted && count > sequence.MaxSnowflakeCount {
+		return 0, fmt.Errorf("cannot hand out %d file ids at once", count)
+	}
+	if !counted {
 		// ids made from the clock are not handed out twice
 		return t.Sequence.NextFileId(count), nil
-	}
-	if count > math.MaxUint32 {
-		return 0, fmt.Errorf("cannot hand out %d file ids at once", count)
 	}
 	for {
 		ceiling, own := t.fileIdCeiling.Load(), t.ownFileIdCeiling.Load()
@@ -1238,6 +1248,10 @@ const unrecordedFileIdMargin = 1 << 24
 // up, or read from a corrupt index, and following it would use the ids up.
 const fileIdLimit = 1 << 63
 
+// reservedFileIds is how many file ids are left below fileIdLimit whatever needle
+// id is reported: at a million a second they last for two thousand years.
+const reservedFileIds = 1 << 56
+
 // ReportMaxFileKey takes the largest needle id a volume server holds. One at
 // or past the recorded ceiling was handed out by a master that kept no record,
 // as the masters did before the ceiling existed, and so may others above it
@@ -1246,8 +1260,7 @@ const fileIdLimit = 1 << 63
 // recorded count: the one this master recorded since may already have passed
 // ids that a master in between, or before it took over, handed out.
 func (t *Topology) ReportMaxFileKey(reporter string, key uint64) {
-	// following one this close to the limit would leave no ids to hand out
-	if limit := uint64(fileIdLimit - unrecordedFileIdMargin - 2*fileIdCeilingStep); key >= limit {
+	if limit := uint64(fileIdLimit - reservedFileIds); key >= limit {
 		if prev, seen := t.ignoredFileKeys.Swap(reporter, key); !seen || prev.(uint64) != key {
 			glog.Warningf("ignore max file key %d reported by volume server %s: past %d, a needle id no master hands out", key, reporter, limit)
 		}
@@ -1747,9 +1760,12 @@ func (t *Topology) UnRegisterVolumeLayout(v storage.VolumeInfo, dn *DataNode) {
 	volumeLayout.UnRegisterVolume(&v, dn)
 	// Drop the series only after the last placement is gone. Deleting while
 	// another data node still holds v would hide under-replication until the
-	// next CollectDeadNodeAndFullVolumes cycle recreates the label.
-	if v.ReplicaPlacement.GetCopyCount() > 1 && len(t.Lookup(v.Collection, v.Id)) == 0 {
-		stats.MasterReplicaPlacementMismatch.DeleteLabelValues(v.Collection, v.Id.String())
+	// next CollectDeadNodeAndFullVolumes cycle recreates the label. The EC
+	// shards that Lookup finds for a volume without a collection do not count.
+	if v.ReplicaPlacement.GetCopyCount() > 1 {
+		if c, found := t.FindCollection(v.Collection); !found || len(c.Lookup(v.Id)) == 0 {
+			stats.MasterReplicaPlacementMismatch.DeleteLabelValues(v.Collection, v.Id.String())
+		}
 	}
 	if volumeLayout.isEmpty() {
 		t.DeleteLayout(v.Collection, v.ReplicaPlacement, v.Ttl, diskType)
@@ -2147,7 +2163,7 @@ func (t *Topology) DataNodeRegistration(dcName, rackName string, dn *DataNode) {
 // IsVacuumDisabled returns true if vacuum is disabled by either the
 // operator or the plugin monitor.
 func (t *Topology) IsVacuumDisabled() bool {
-	return t.vacuumDisabledByOperator.Load() || t.vacuumDisabledByPlugin.Load()
+	return t.vacuumDisabledByOperator.Load() || t.IsVacuumDisabledByPlugin()
 }
 
 // DisableVacuum is called by the operator (shell command / manual RPC).
@@ -2164,27 +2180,30 @@ func (t *Topology) EnableVacuum() {
 	t.vacuumDisabledByOperator.Store(false)
 }
 
-// DisableVacuumByPlugin is called by the admin server's vacuum monitor
-// while a vacuum plugin worker is connected. Only sets the plugin flag.
-// The monitor repeats the call on every poll, so only a change is logged.
+// pluginVacuumLease outlasts a few of the polls that renew it.
+const pluginVacuumLease = 2 * time.Minute
+
+// DisableVacuumByPlugin is called by the admin server's vacuum monitor on every
+// poll while a vacuum plugin worker is connected. It lasts until the calls stop
+// for the lease, or EnableVacuumByPlugin.
 func (t *Topology) DisableVacuumByPlugin() {
-	if !t.vacuumDisabledByPlugin.Swap(true) {
+	now := time.Now()
+	if t.vacuumLeftToPluginUntil.Swap(now.Add(pluginVacuumLease).UnixNano()) <= now.UnixNano() {
 		glog.V(0).Infof("DisableVacuum (by plugin worker)")
 	}
 }
 
-// EnableVacuumByPlugin is called by the admin server's vacuum monitor
-// while no vacuum plugin worker is connected. Only clears the plugin flag.
-// The monitor repeats the call on every poll, so only a change is logged.
+// EnableVacuumByPlugin is called by the admin server's vacuum monitor when its
+// last vacuum plugin worker disconnects. Only ends the lease of the plugin.
 func (t *Topology) EnableVacuumByPlugin() {
-	if t.vacuumDisabledByPlugin.Swap(false) {
+	if t.vacuumLeftToPluginUntil.Swap(0) > time.Now().UnixNano() {
 		glog.V(0).Infof("EnableVacuum (by plugin worker)")
 	}
 }
 
 // IsVacuumDisabledByPlugin returns whether the plugin monitor has disabled vacuum.
 func (t *Topology) IsVacuumDisabledByPlugin() bool {
-	return t.vacuumDisabledByPlugin.Load()
+	return t.vacuumLeftToPluginUntil.Load() > time.Now().UnixNano()
 }
 
 // SetAdminServerConnectedFunc sets an optional callback used by the vacuum

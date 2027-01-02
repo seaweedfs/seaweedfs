@@ -70,6 +70,10 @@ type ObjectStoreUser struct {
 	Permissions []string `json:"permissions"`
 	PolicyNames []string `json:"policy_names"`
 	IsStatic    bool     `json:"is_static"` // loaded from static config file, not editable
+
+	// AccessLeft is set by an update that takes access away.
+	AccessLeft      []AccessLeft `json:"access_left,omitempty"`
+	AccessLeftError string       `json:"access_left_error,omitempty"`
 }
 
 type ObjectStoreUsersData struct {
@@ -116,12 +120,18 @@ type UpdateAccessKeyStatusRequest struct {
 }
 
 type UserDetails struct {
-	Username    string          `json:"username"`
-	Email       string          `json:"email"`
-	Actions     []string        `json:"actions"`
-	PolicyNames []string        `json:"policy_names"`
-	AccessKeys  []AccessKeyInfo `json:"access_keys"`
-	Groups      []string        `json:"groups"`
+	Username          string          `json:"username"`
+	Email             string          `json:"email"`
+	Actions           []string        `json:"actions"`
+	PolicyNames       []string        `json:"policy_names"`
+	InlinePolicyNames []string        `json:"inline_policy_names"`
+	AccessKeys        []AccessKeyInfo `json:"access_keys"`
+	Groups            []string        `json:"groups"`
+	GroupPolicies     []string        `json:"group_policies"`
+	// PoliciesDecide is set if a policy applies. The Actions for S3 then have
+	// no effect, except Admin for all buckets.
+	PoliciesDecide bool   `json:"policies_decide"`
+	PoliciesError  string `json:"policies_error,omitempty"` // some could not be read
 }
 
 // RoleReadOnly is the session role assigned to read-only (view-only) admin
@@ -380,7 +390,7 @@ func (s *AdminServer) getFilerNodesStatus() []FilerNode {
 
 	// Get filer nodes from master using ListClusterNodes
 	err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		resp, err := client.ListClusterNodes(context.Background(), s.listClusterNodesRequest(cluster.FilerType))
+		resp, err := client.ListClusterNodes(context.Background(), s.clusterNodesRequest(cluster.FilerType))
 		if err != nil {
 			return err
 		}
@@ -420,7 +430,7 @@ func (s *AdminServer) getMessageBrokerNodesStatus() []MessageBrokerNode {
 
 	// Get message broker nodes from master using ListClusterNodes
 	err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		resp, err := client.ListClusterNodes(context.Background(), s.listClusterNodesRequest(cluster.BrokerType))
+		resp, err := client.ListClusterNodes(context.Background(), s.clusterNodesRequest(cluster.BrokerType))
 		if err != nil {
 			return err
 		}
@@ -460,7 +470,7 @@ func (s *AdminServer) getS3NodesStatus() []S3Node {
 
 	// Get S3 nodes from master using ListClusterNodes
 	err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		resp, err := client.ListClusterNodes(context.Background(), s.listClusterNodesRequest(cluster.S3Type))
+		resp, err := client.ListClusterNodes(context.Background(), s.clusterNodesRequest(cluster.S3Type))
 		if err != nil {
 			return err
 		}

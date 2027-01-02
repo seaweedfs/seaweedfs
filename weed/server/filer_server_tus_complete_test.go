@@ -104,6 +104,179 @@ func TestFilerServer_completeTusUpload_OverlappingRecords(t *testing.T) {
 	}
 }
 
+// A filer that failed, or was stopped, after it had stored the last of the data
+// has not made the file. HEAD must not report such an upload as finished.
+func TestFilerServer_tusHeadHandler_FinishesUpload(t *testing.T) {
+	for _, readOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("readOnly=%t", readOnly), func(t *testing.T) {
+			fs, store := newTusTestServer(t, nil)
+			targetPath := "/buckets/data/cut.bin"
+			if err := fs.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/data/", ReadOnly: readOnly}); err != nil {
+				t.Fatal(err)
+			}
+			seedTusSession(t, fs, store, TusSession{ID: tusTestUploadID, TargetPath: targetPath, Size: 12})
+			seedTusChunk(t, fs, store, tusTestUploadID, 0, 12, "3,01637037d6")
+
+			rec := httptest.NewRecorder()
+			fs.tusHandler(rec, tusRequest(http.MethodHead, "/.tus/.uploads/"+tusTestUploadID, map[string]string{
+				"Authorization": "Bearer " + signFilerToken(t, tusTestReadKey, nil, nil),
+			}, ""))
+
+			_, err := store.FindEntry(context.Background(), util.FullPath(targetPath))
+			if readOnly {
+				if rec.Code != http.StatusInsufficientStorage || rec.Header().Get("Upload-Offset") != "" {
+					t.Errorf("HEAD = %d, Upload-Offset %q, want %d and no offset", rec.Code, rec.Header().Get("Upload-Offset"), http.StatusInsufficientStorage)
+				}
+			} else if rec.Code != http.StatusOK || rec.Header().Get("Upload-Offset") != "12" || err != nil {
+				t.Errorf("HEAD = %d, Upload-Offset %q, file: %v, want the full offset and the file", rec.Code, rec.Header().Get("Upload-Offset"), err)
+			}
+		})
+	}
+}
+
+// The session of a finished upload stays if it could not be removed. HEAD must
+// not put the file of the upload in place of a later one.
+func TestFilerServer_tusHeadHandler_KeepsLaterFile(t *testing.T) {
+	uploadedAt := time.Unix(1700000000, 0) // of seedTusChunk
+	for name, tc := range map[string]struct {
+		fileId   string
+		mtime    time.Time
+		consumed bool
+		replaced bool
+	}{
+		"the file of the upload":                   {fileId: "3,01637037d6", mtime: uploadedAt, consumed: true},
+		"a later file":                             {fileId: "4,02637037d6", mtime: uploadedAt.Add(time.Hour), consumed: true},
+		"an earlier file":                          {fileId: "4,02637037d6", mtime: uploadedAt.Add(-time.Hour), consumed: true, replaced: true},
+		"a later file, the upload was not claimed": {fileId: "4,02637037d6", mtime: uploadedAt.Add(time.Hour), replaced: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs, store := newTusTestServer(t, nil)
+			targetPath := util.FullPath("/docs/later.bin")
+			seedTusSession(t, fs, store, TusSession{ID: tusTestUploadID, TargetPath: string(targetPath), Size: 12, CreatedAt: uploadedAt.Add(-time.Minute)})
+			seedTusChunk(t, fs, store, tusTestUploadID, 0, 12, "3,01637037d6")
+			if tc.consumed {
+				if err := fs.markTusSessionConsumed(context.Background(), tusTestUploadID, "", false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := store.InsertEntry(context.Background(), &filer.Entry{
+				FullPath: targetPath,
+				Attr:     filer.Attr{Mode: 0600, Mtime: tc.mtime},
+				Chunks:   []*filer_pb.FileChunk{{FileId: tc.fileId, Size: 12}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			rec := httptest.NewRecorder()
+			fs.tusHandler(rec, tusRequest(http.MethodHead, "/.tus/.uploads/"+tusTestUploadID, map[string]string{
+				"Authorization": "Bearer " + signFilerToken(t, tusTestReadKey, nil, nil),
+			}, ""))
+			if rec.Code != http.StatusOK || rec.Header().Get("Upload-Offset") != "12" {
+				t.Errorf("HEAD = %d, Upload-Offset %q, want 200 and 12", rec.Code, rec.Header().Get("Upload-Offset"))
+			}
+			entry, err := store.FindEntry(context.Background(), targetPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if replaced := entry.Mode != 0600; replaced != tc.replaced {
+				t.Errorf("file replaced = %t, want %t", replaced, tc.replaced)
+			}
+		})
+	}
+}
+
+// The session of a finished upload stays if it could not be removed. Its file is
+// not made again after it was deleted, or replaced by one with an older mtime.
+func TestFilerServer_tusUpload_FinishedSessionStays(t *testing.T) {
+	const targetPath = util.FullPath("/docs/finished.bin")
+	for _, method := range []string{http.MethodHead, http.MethodPatch} {
+		for _, replaced := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s replaced=%t", method, replaced), func(t *testing.T) {
+				fs, store := newTusTestServer(t, nil)
+				seedTusSession(t, fs, store, TusSession{ID: tusTestUploadID, TargetPath: string(targetPath), Size: 12})
+				seedTusChunk(t, fs, store, tusTestUploadID, 0, 12, "3,01637037d6")
+				send := func(method string) {
+					t.Helper()
+					key, want := tusTestWriteKey, http.StatusNoContent
+					if method == http.MethodHead {
+						key, want = tusTestReadKey, http.StatusOK
+					}
+					rec := httptest.NewRecorder()
+					fs.tusHandler(rec, tusRequest(method, "/.tus/.uploads/"+tusTestUploadID, map[string]string{
+						"Authorization": "Bearer " + signFilerToken(t, key, nil, nil),
+						"Content-Type":  "application/offset+octet-stream",
+						"Upload-Offset": "12",
+					}, ""))
+					if rec.Code != want || rec.Header().Get("Upload-Offset") != "12" {
+						t.Fatalf("%s = %d, Upload-Offset %q, want %d and 12", method, rec.Code, rec.Header().Get("Upload-Offset"), want)
+					}
+				}
+
+				store.afterOp = func(op string, p util.FullPath) {
+					if p == targetPath {
+						store.listErr = errors.New("list failed")
+					}
+				}
+				send(http.MethodPatch)
+				store.afterOp, store.listErr = nil, nil
+				if !raceTestHas(store, string(targetPath)) || !raceTestHas(store, fs.tusSessionInfoPath(tusTestUploadID)) {
+					t.Fatal("want the file made and its session still there")
+				}
+
+				if err := store.DeleteEntry(context.Background(), targetPath); err != nil {
+					t.Fatal(err)
+				}
+				if replaced {
+					if err := store.InsertEntry(context.Background(), &filer.Entry{
+						FullPath: targetPath,
+						Attr:     filer.Attr{Mode: 0600, Mtime: time.Unix(1, 0)},
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				send(method)
+				entry, err := store.FindEntry(context.Background(), targetPath)
+				if replaced && (err != nil || entry.Mode != 0600) {
+					t.Errorf("the later file was replaced: %v, %v", entry, err)
+				}
+				if !replaced && !errors.Is(err, filer_pb.ErrNotFound) {
+					t.Errorf("the deleted file is back: %v, %v", entry, err)
+				}
+			})
+		}
+	}
+}
+
+// A HEAD sent while the last PATCH makes the file waits for it. The session is
+// gone then, and 404 would make the client upload everything again.
+func TestFilerServer_tusHeadHandler_WaitsForCompletion(t *testing.T) {
+	fs, store := newTusTestServer(t, nil)
+	targetPath := "/docs/slow.bin"
+	seedTusSession(t, fs, store, TusSession{ID: tusTestUploadID, TargetPath: targetPath, Size: 12})
+	seedTusChunk(t, fs, store, tusTestUploadID, 0, 12, "3,01637037d6")
+	session, err := fs.getTusSession(context.Background(), tusTestUploadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fs.lockTusUpload(tusTestUploadID)
+	completed := make(chan error, 1)
+	time.AfterFunc(200*time.Millisecond, func() {
+		defer fs.unlockTusUpload(tusTestUploadID)
+		completed <- fs.completeTusUpload(context.Background(), session)
+	})
+	rec := httptest.NewRecorder()
+	fs.tusHandler(rec, tusRequest(http.MethodHead, "/.tus/.uploads/"+tusTestUploadID, map[string]string{
+		"Authorization": "Bearer " + signFilerToken(t, tusTestReadKey, nil, nil),
+	}, ""))
+	if err := <-completed; err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK || rec.Header().Get("Upload-Offset") != "12" {
+		t.Errorf("HEAD = %d, Upload-Offset %q, want 200 and 12", rec.Code, rec.Header().Get("Upload-Offset"))
+	}
+}
+
 // TestFilerServer_completeTusUpload_GapRejected verifies records that do not
 // cover the full size still fail completion.
 func TestFilerServer_completeTusUpload_GapRejected(t *testing.T) {
@@ -160,6 +333,86 @@ func TestFilerServer_completeTusUpload_ReadOnlyTarget(t *testing.T) {
 	}
 	if consumed, checkErr := fs.isTusSessionConsumed(context.Background(), tusTestUploadID); checkErr != nil || consumed {
 		t.Fatalf("session consumed = %v (err %v), want false", consumed, checkErr)
+	}
+}
+
+// An upload whose bucket is deleted while its completion waits is over: the
+// same request sent again is refused, and does not make the bucket again. The
+// session of a PATCH is gone, the partials of a concatenation stay claimed until
+// they expire. No chunk is freed: another filer may have stored the file.
+func TestFilerServer_tusCompletion_BucketDeleted(t *testing.T) {
+	const bucket, targetPath = "/test-buckets/b", "/test-buckets/b/f"
+	authorization := "Bearer " + signFilerToken(t, tusTestWriteKey, nil, nil)
+	for _, tt := range []struct {
+		name     string
+		sessions []TusSession
+		again    int
+		request  func() *http.Request
+	}{
+		{"PATCH", []TusSession{{ID: tusTestUploadID, TargetPath: targetPath, Size: 8}}, http.StatusNotFound, func() *http.Request {
+			return tusRequest(http.MethodPatch, "/.tus/.uploads/"+tusTestUploadID, map[string]string{
+				"Authorization": authorization,
+				"Content-Type":  "application/offset+octet-stream",
+				"Upload-Offset": "8",
+			}, "")
+		}},
+		{"concatenation", []TusSession{
+			{ID: tusTestPartialAID, TargetPath: targetPath, Size: 8, Concat: TusConcatPartial},
+			{ID: tusTestPartialBID, TargetPath: targetPath, Size: 8, Concat: TusConcatPartial},
+		}, http.StatusConflict, func() *http.Request {
+			return tusRequest(http.MethodPost, "/.tus"+targetPath, map[string]string{
+				"Authorization": authorization,
+				"Upload-Concat": "final;/.tus/.uploads/" + tusTestPartialAID + " /.tus/.uploads/" + tusTestPartialBID,
+			}, "")
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fs, store := newTusTestServer(t, nil)
+			store.entries[bucket] = newDirectoryEntry(bucket, 100)
+			for i, session := range tt.sessions {
+				seedTusSession(t, fs, store, session)
+				seedTusChunk(t, fs, store, session.ID, 0, 8, fmt.Sprintf("%d,01637037d6", 3+i))
+			}
+			send := func() int {
+				rec := httptest.NewRecorder()
+				fs.tusHandler(rec, tt.request())
+				return rec.Code
+			}
+
+			unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "test", bucket)
+			var completing racingCall
+			var code int
+			completing.start(t, func() error { code = send(); return nil })
+			if err := store.DeleteEntry(context.Background(), bucket); err != nil {
+				t.Error(err)
+			}
+			unlock()
+			completing.wait(t)
+			if code != http.StatusNotFound {
+				t.Errorf("the request was answered with %d, want 404", code)
+			}
+			if code = send(); code != tt.again {
+				t.Errorf("sent again, it was answered with %d, want %d", code, tt.again)
+			}
+			if raceTestHas(store, bucket) {
+				t.Error("the bucket is back")
+			}
+			for _, session := range tt.sessions {
+				if raceTestHas(store, fs.tusSessionPath(session.ID)) {
+					session.ExpiresAt = time.Now().Add(-time.Hour)
+					seedTusSession(t, fs, store, session)
+				}
+			}
+			fs.cleanupExpiredTusSessions()
+			if freed := queuedDeletions(fs.filer); len(freed) != 0 {
+				t.Errorf("freed %v", freed)
+			}
+			for _, session := range tt.sessions {
+				if raceTestHas(store, fs.tusSessionPath(session.ID)) {
+					t.Errorf("session %s is still there", session.ID)
+				}
+			}
+		})
 	}
 }
 

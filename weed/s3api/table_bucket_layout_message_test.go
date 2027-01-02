@@ -184,3 +184,73 @@ func TestTableBucketLayoutRefusalAppliesExistingObjectTagDeny(t *testing.T) {
 	assert.Equal(t, validCode, code)
 	assert.Equal(t, validResp.Message, resp.Message)
 }
+
+// A form without a signature gets the same answer whatever the bucket holds.
+func TestPostPolicyUnsignedFormLearnsNothing(t *testing.T) {
+	const versionKey = "allowed/a.versions/v_null"
+	post := func(s *S3ApiServer) http.HandlerFunc { return s.PostPolicyBucketHandler }
+	unsigned := func(key string) *http.Request {
+		body := "--b\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\n" + key + "\r\n" +
+			"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x\"\r\n\r\nx\r\n--b--\r\n"
+		req := httptest.NewRequest(http.MethodPost, "/"+postAuthzBucket, strings.NewReader(body))
+		req.Header.Set("Content-Type", "multipart/form-data; boundary=b")
+		return mux.SetURLVars(req, map[string]string{"bucket": postAuthzBucket})
+	}
+	for name, tc := range map[string]struct {
+		key   string
+		store func(*ambiguousPutFiler)
+	}{
+		"table bucket": {"allowed/x", func(filer *ambiguousPutFiler) {
+			filer.entries["/buckets/"+postAuthzBucket].Extended[s3tables.ExtendedKeyTableBucket] = []byte("{}")
+		}},
+		"delete marker": {versionKey, func(filer *ambiguousPutFiler) {
+			filer.entries["/buckets/"+postAuthzBucket+"/"+versionKey] = &filer_pb.Entry{
+				Name:       "v_null",
+				Attributes: &filer_pb.FuseAttributes{},
+				Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null"), s3_constants.ExtDeleteMarkerKey: []byte("true")},
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			plain, _ := newPostAclWriterServer(t)
+			wantCode, want := layoutAnswer(t, plain, post, unsigned(tc.key))
+
+			s3a, filer := newPostAclWriterServer(t)
+			tc.store(filer)
+			code, resp := layoutAnswer(t, s3a, post, unsigned(tc.key))
+			assert.Equal(t, wantCode, code)
+			assert.Equal(t, want.Code, resp.Code)
+
+			code, resp = layoutAnswer(t, s3a, post, newSignedPostRequestFor(t, tc.key, postAclAccessKey, postAclSecretKey, nil))
+			assert.Equal(t, http.StatusForbidden, code, "a writer is refused as before")
+			assert.Equal(t, "AccessDenied", resp.Code)
+		})
+	}
+}
+
+// A malformed copy gets the same answer whatever kind of bucket its source names.
+func TestMalformedCopyDoesNotTellTheSourceBucketType(t *testing.T) {
+	for name, handler := range map[string]func(*S3ApiServer) http.HandlerFunc{
+		"CopyObject":     func(s *S3ApiServer) http.HandlerFunc { return s.CopyObjectHandler },
+		"UploadPartCopy": func(s *S3ApiServer) http.HandlerFunc { return s.CopyObjectPartHandler },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s3a := newLayoutMessageServer(t, "")
+			s3a.bucketRegistry.setMetadataCache(&BucketMetaData{Name: "dst"})
+			s3a.bucketRegistry.setMetadataCache(&BucketMetaData{Name: "plain"})
+			copyFrom := func(source string) (int, s3err.RESTErrorResponse) {
+				req := httptest.NewRequest(http.MethodPut, "/dst/k", nil)
+				req.Header.Set("X-Amz-Copy-Source", source)
+				return layoutAnswer(t, s3a, handler, mux.SetURLVars(req, map[string]string{"bucket": "dst", "object": "k"}))
+			}
+			wantCode, want := copyFrom("/plain/")
+			code, resp := copyFrom("/" + layoutMessageBucket + "/")
+			assert.Equal(t, wantCode, code)
+			assert.Equal(t, want.Code, resp.Code)
+
+			code, resp = copyFrom("/" + layoutMessageBucket + "/notes.txt")
+			assert.Equal(t, http.StatusForbidden, code, "a reader of the source is refused as before")
+			assert.Equal(t, "AccessDenied", resp.Code)
+		})
+	}
+}

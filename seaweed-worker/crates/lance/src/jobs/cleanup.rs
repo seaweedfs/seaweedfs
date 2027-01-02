@@ -5,7 +5,7 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use lance::Dataset;
-use lance::dataset::cleanup::{CleanupPolicy, cleanup_old_versions};
+use lance::dataset::cleanup::CleanupPolicy;
 use seaweed_worker_core::config_form::{form, int_or, int_value, number_field};
 use seaweed_worker_core::pb::{
     AdminRuntimeDefaults, ConfigValue, DetectionComplete, DetectionProposals, ExecuteJobRequest,
@@ -20,6 +20,7 @@ use crate::catalog::parse_id;
 use crate::dataset;
 use crate::jobs::purge::{self, Retention};
 use crate::jobs::{clamp, string_list, table_id};
+use crate::object_lock;
 use crate::page_lease;
 
 pub const JOB_TYPE: &str = "lance_cleanup_versions";
@@ -183,8 +184,9 @@ impl JobHandler for CleanupVersionsHandler {
             1,
             MAX_MIN_VERSIONS,
         ) as usize;
-        let client = self.cluster.client()?;
-        let storage = self.cluster.storage()?;
+        let cluster = self.cluster.of(request.cluster_context.as_ref());
+        let client = cluster.client()?;
+        let storage = cluster.storage()?;
         let tables = client.list_all_tables().await?;
 
         let mut proposals = Vec::new();
@@ -307,8 +309,9 @@ impl JobHandler for CleanupVersionsHandler {
             MAX_MIN_VERSIONS,
         ) as usize;
 
-        let client = self.cluster.client()?;
-        let storage = self.cluster.storage()?;
+        let cluster = self.cluster.of(request.cluster_context.as_ref());
+        let client = cluster.client()?;
+        let storage = cluster.storage()?;
         let mut table = dataset::open(&client, &id, &storage).await?;
         // A sort that stopped after its overwrite holds versions back until
         // its text-search fields are requested again.
@@ -365,28 +368,26 @@ impl JobHandler for CleanupVersionsHandler {
             ..Default::default()
         })?;
 
-        let stats = cleanup_old_versions(&table.dataset, policy)
+        let removed = object_lock::cleanup(&table.dataset, policy, false)
             .await
             .with_context(|| format!("clean up versions of {}", table.location))?;
 
         if let Some(counters) = &self.metrics {
-            counters.versions_removed.inc_by(stats.old_versions as u64);
-            counters.bytes_reclaimed.inc_by(stats.bytes_removed as u64);
+            counters.versions_removed.inc_by(removed.old_versions);
+            counters.bytes_reclaimed.inc_by(removed.bytes);
         }
 
         let mut output: HashMap<String, ConfigValue> = HashMap::new();
         output.insert(
             "old_versions_removed".to_string(),
-            int_value(stats.old_versions as i64),
+            int_value(removed.old_versions as i64),
         );
-        output.insert(
-            "bytes_removed".to_string(),
-            int_value(stats.bytes_removed as i64),
-        );
+        output.insert("bytes_removed".to_string(), int_value(removed.bytes as i64));
         output.insert(
             "data_files_removed".to_string(),
-            int_value(stats.data_files_removed as i64),
+            int_value(removed.data_files as i64),
         );
+        output.insert("files_locked".to_string(), int_value(removed.locked as i64));
 
         sender.send_completed(JobCompleted {
             request_id: request.request_id.clone(),
@@ -396,14 +397,23 @@ impl JobHandler for CleanupVersionsHandler {
             result: Some(JobResult {
                 output_values: output,
                 summary: format!(
-                    "removed {} versions and {} bytes",
-                    stats.old_versions, stats.bytes_removed
+                    "removed {} versions and {} bytes{}",
+                    removed.old_versions,
+                    removed.bytes,
+                    locked_note(removed.locked)
                 ),
                 ..Default::default()
             }),
             ..Default::default()
         })?;
         Ok(())
+    }
+}
+
+fn locked_note(files: u64) -> String {
+    match files {
+        0 => String::new(),
+        n => format!("; files left under Object Lock: {n}"),
     }
 }
 
@@ -436,6 +446,10 @@ impl CleanupVersionsHandler {
             "bytes_removed".to_string(),
             int_value(stats.bytes_removed as i64),
         );
+        output.insert(
+            "files_locked".to_string(),
+            int_value(stats.files_locked as i64),
+        );
         sender.send_completed(JobCompleted {
             request_id: request.request_id.clone(),
             job_id: job_id.to_string(),
@@ -451,8 +465,11 @@ impl CleanupVersionsHandler {
                 } else {
                     format!(
                         "purge pending: rewrote {} fragments, removed {} versions and {} bytes; \
-                         versions from before the rebuild are still retained",
-                        stats.fragments_rewritten, stats.old_versions, stats.bytes_removed
+                         versions from before the rebuild are still retained{}",
+                        stats.fragments_rewritten,
+                        stats.old_versions,
+                        stats.bytes_removed,
+                        locked_note(stats.files_locked)
                     )
                 },
                 ..Default::default()

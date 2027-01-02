@@ -2,6 +2,7 @@ package s3tables
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"path"
 	"testing"
@@ -78,6 +79,18 @@ func TestDeleteKeepsFilesOlderThanTheRecord(t *testing.T) {
 		requireOK(t, m, fs, "DeleteTable", &DeleteTableRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Name: "t2"})
 
 		assert.Nil(t, fs.Get(nsPath, "t2"))
+	})
+
+	t.Run("staged table keeps the time of a gateway whose clock is ahead", func(t *testing.T) {
+		fs, m := startRenameManager(t)
+		stagedAt := time.Now().Add(time.Minute).UTC()
+		require.NoError(t, m.Execute(WithCatalogAssignedLocation(WithTableStagedAt(context.Background(), stagedAt)), NewManagerClient(fs.Client), "CreateTable",
+			&CreateTableRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Name: "t2", Format: FormatIceberg,
+				MetadataLocation: renameLocation("ns/t2/metadata/v1.metadata.json")}, nil, "admin"))
+
+		var stored tableMetadataInternal
+		require.NoError(t, json.Unmarshal(fs.Get(nsPath, "t2").Extended[ExtendedKeyMetadata], &stored))
+		assert.Equal(t, stagedAt, stored.CreatedAt)
 	})
 
 	t.Run("table located over other files", func(t *testing.T) {

@@ -55,9 +55,12 @@ type FilerOperations interface {
 	CountDirectoryEntries(ctx context.Context, dirPath util.FullPath, limit int) (count int, err error)
 	DeleteEntryMetaAndData(ctx context.Context, p util.FullPath, isRecursive, ignoreRecursiveError, shouldDeleteChunks, isFromOtherCluster bool, signatures []int32, notModifiedAfter time.Time) error
 	GetEntryAttributes(ctx context.Context, p util.FullPath) (attributes map[string][]byte, err error)
-	IsDirectoryKeyObject(ctx context.Context, p util.FullPath) (bool, error)
+	IsKeptWhenEmpty(ctx context.Context, p util.FullPath) (bool, error)
 	DirectoryAttributes(ctx context.Context, p util.FullPath) (DirectoryAttributes, error)
 	EnsureDirectoryEntry(ctx context.Context, p util.FullPath, attrs DirectoryAttributes) error
+	// TryLockEntryPath keeps writers away from p until unlock, which may be
+	// called more than once. It does not wait for a path that is in use.
+	TryLockEntryPath(intention string, p util.FullPath) (unlock func(), acquired bool)
 	// BucketOwner is the filer that owns the bucket of p, or empty, and whether
 	// this filer has its lease.
 	BucketOwner(p util.FullPath) (owner pb.ServerAddress, leased bool)
@@ -159,18 +162,29 @@ func (efc *EmptyFolderCleaner) IsEnabled() bool {
 	return efc.enabled
 }
 
-// ownsFolder checks if this filer owns the folder via consistent hashing
+// ownsFolder checks if this filer owns the folder via consistent hashing. The
+// key is the one writes of the path are routed by, so they meet its lock here.
 func (efc *EmptyFolderCleaner) ownsFolder(folder string) bool {
 	if efc.filer != nil {
 		if owner, leased := efc.filer.BucketOwner(util.FullPath(folder)); owner != "" {
 			return leased && owner.Equals(efc.host)
 		}
 	}
-	primary := efc.lockRing.GetPrimary(folder)
+	primary := efc.lockRing.GetPrimary(s3_constants.ObjectWriteRouteKeyPrefix + folder)
 	if primary == "" {
 		return true // Single filer case or no servers
 	}
 	return primary == efc.host
+}
+
+// takesWrites reports whether writes of folder's path are routed to this filer,
+// its owner, already: for a moment after a ring change they go to the prior one.
+func (efc *EmptyFolderCleaner) takesWrites(folder string) bool {
+	if owner, _ := efc.filer.BucketOwner(util.FullPath(folder)); owner != "" {
+		return true
+	}
+	writeOwner := efc.lockRing.WriteOwner(s3_constants.ObjectWriteRouteKeyPrefix + folder)
+	return writeOwner == "" || writeOwner == efc.host
 }
 
 // OnDeleteEvent is called when a file or directory is deleted
@@ -600,13 +614,33 @@ func (efc *EmptyFolderCleaner) executeCleanup(folder string, triggeredBy string)
 		return
 	}
 
-	// Skip explicitly created directory markers (e.g., PUT /bucket/folder/)
-	// These have a MIME type set and should be preserved even when empty
-	if isKeyObj, err := efc.filer.IsDirectoryKeyObject(ctx, util.FullPath(folder)); err != nil {
-		glog.V(2).Infof("EmptyFolderCleaner: error checking directory key object %s: %v", folder, err)
+	// What is stored at the path can change, so the checks below and the delete
+	// share its lock. Not waited for: a long rename or delete above would hold up
+	// the restores, which this goroutine does too.
+	var unlock func()
+	acquired := efc.takesWrites(folder)
+	if acquired {
+		unlock, acquired = efc.filer.TryLockEntryPath("EmptyFolderCleaner", util.FullPath(folder))
+	}
+	if !acquired {
+		glog.V(3).Infof("EmptyFolderCleaner: %s (triggered by %s) is in use, trying again later", folder, triggeredBy)
+		efc.mu.Lock()
+		if efc.enabled {
+			efc.cleanupQueue.Add(folder, triggeredBy, time.Now())
+		}
+		efc.mu.Unlock()
 		return
-	} else if isKeyObj {
-		glog.V(3).Infof("EmptyFolderCleaner: skipping %s (triggered by %s), explicit directory marker", folder, triggeredBy)
+	}
+	defer unlock()
+
+	// An explicit directory marker (e.g., PUT /bucket/folder/) is an object, and an
+	// S3 Tables catalog entry - a namespace, a table whose files a rename left behind
+	// at the old path, a view that never had any - is the directory itself.
+	if kept, err := efc.filer.IsKeptWhenEmpty(ctx, util.FullPath(folder)); err != nil {
+		glog.V(2).Infof("EmptyFolderCleaner: error checking whether %s stays when empty: %v", folder, err)
+		return
+	} else if kept {
+		glog.V(3).Infof("EmptyFolderCleaner: skipping %s (triggered by %s), a directory marker or s3tables catalog entry", folder, triggeredBy)
 		return
 	}
 
@@ -615,17 +649,6 @@ func (efc *EmptyFolderCleaner) executeCleanup(folder string, triggeredBy string)
 	attrs, err := efc.filer.DirectoryAttributes(ctx, util.FullPath(folder))
 	if err != nil {
 		glog.V(2).Infof("EmptyFolderCleaner: cannot read %s before deleting it: %v", folder, err)
-		return
-	}
-
-	// An S3 Tables catalog entry - a namespace, a table whose files a rename left
-	// behind at the old path, a view that never had any - is the directory itself,
-	// so its being empty says nothing about whether the catalog still names it.
-	if extended, err := efc.filer.GetEntryAttributes(ctx, util.FullPath(folder)); err != nil {
-		glog.V(2).Infof("EmptyFolderCleaner: error reading attributes of %s: %v", folder, err)
-		return
-	} else if isCatalogEntry(extended) {
-		glog.V(3).Infof("EmptyFolderCleaner: skipping %s (triggered by %s), s3tables catalog entry", folder, triggeredBy)
 		return
 	}
 
@@ -656,6 +679,7 @@ func (efc *EmptyFolderCleaner) executeCleanup(folder string, triggeredBy string)
 	if efc.restoreIfWrittenTo(ctx, folder, attrs) {
 		return
 	}
+	unlock()
 
 	// After deleting this folder, immediately try to clean the parent.
 	// Relying solely on cascading metadata events would re-enter the full
@@ -737,16 +761,6 @@ func (efc *EmptyFolderCleaner) getBucketCleanupPolicy(ctx context.Context, folde
 	}
 
 	return "", false, "", "", fmt.Errorf("bucket cleanup policy changed during read: %s", bucketPath)
-}
-
-// isCatalogEntry reports whether the directory is an s3tables catalog record.
-func isCatalogEntry(attrs map[string][]byte) bool {
-	for key := range attrs {
-		if strings.HasPrefix(key, s3_constants.ExtS3TablesPrefix) {
-			return true
-		}
-	}
-	return false
 }
 
 func autoRemoveEmptyFoldersEnabled(attrs map[string][]byte) (bool, string) {

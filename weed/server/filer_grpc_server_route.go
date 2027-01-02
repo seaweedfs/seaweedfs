@@ -117,9 +117,9 @@ func (fs *FilerServer) linkablesAtOwner(ctx context.Context, fullpath util.FullP
 // the entry and holds its path until unlock. The write goes to the write owner
 // of the path if it has to (linkablesAtOwner), without this filer's lock. It
 // then fails with ErrPreconditionFailed if existing, an entry that the caller
-// has checked, is no longer what the path has. unlocked reports that the caller
-// does not hold the path any more: a rename can hide an entry stored in spite
-// of err.
+// has checked, is no longer what the path has. unlocked reports that the entry
+// was sent on or stored after the caller's lock was released: a rename can hide
+// an entry stored in spite of err.
 func (fs *FilerServer) createEntryOverLinkable(ctx context.Context, unlock func(), entry, existing *filer.Entry, exclusive, skipParents bool, maxFilenameLength uint32) (unlocked bool, err error) {
 	create := func(ctx context.Context) error {
 		return fs.filer.CreateEntry(ctx, entry, existing, exclusive, false, nil, skipParents, maxFilenameLength)
@@ -155,12 +155,16 @@ func (fs *FilerServer) createEntryOverLinkable(ctx context.Context, unlock func(
 	if existing != nil {
 		return true, filer_pb.ErrPreconditionFailed // checked before the lock was released
 	}
-	relock, waited, err := fs.lockEntryWrite("CreateEntry", entry.FullPath)
+	relock, _, err := fs.lockEntryWrite("CreateEntry", entry.FullPath)
 	if err != nil {
-		return true, err
+		return false, err
 	}
 	defer relock()
-	skipParents = skipParents && !waited
+	// A directory above can be gone since the path was released, without a wait.
+	if err = fs.checkBucketStillThere(ctx, entry.FullPath); err != nil {
+		return false, err
+	}
+	skipParents = false
 	return true, create(ctx)
 }
 

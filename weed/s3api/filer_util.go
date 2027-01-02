@@ -10,7 +10,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
@@ -34,9 +33,9 @@ func (s3a *S3ApiServer) mkdirExclusive(parentDirectoryPath string, dirName strin
 
 // mkdirIf creates the directory entry only while cond holds for the entry at
 // the path; a failed condition answers filer_pb.ErrPreconditionFailed.
-func (s3a *S3ApiServer) mkdirIf(parentDirectoryPath string, dirName string, cond *filer_pb.WriteCondition, fn func(entry *filer_pb.Entry)) error {
+func (s3a *S3ApiServer) mkdirIf(ctx context.Context, parentDirectoryPath string, dirName string, cond *filer_pb.WriteCondition, fn func(entry *filer_pb.Entry)) error {
 
-	return filer_pb.MkdirIf(context.Background(), s3a, parentDirectoryPath, dirName, cond, fn)
+	return filer_pb.MkdirIf(ctx, s3a, parentDirectoryPath, dirName, cond, fn)
 
 }
 
@@ -88,15 +87,16 @@ func concurrentEntryIsForeign(entry *filer_pb.Entry, err error) bool {
 	return err != nil || entry == nil || s3tables.IsTableBucketEntry(entry)
 }
 
-func (s3a *S3ApiServer) mkFile(parentDirectoryPath string, fileName string, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
-	return mkFileWith(s3a, parentDirectoryPath, fileName, chunks, fn)
+func (s3a *S3ApiServer) mkFile(ctx context.Context, parentDirectoryPath string, fileName string, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
+	return mkFileWith(ctx, s3a, parentDirectoryPath, fileName, nil, chunks, fn)
 }
 
 // mkFileOnce is mkFile that is not sent to another filer after the answer of one
 // was lost. It may have stored the file, and a later write replaced it and
-// reclaimed its chunks: sent again, the file would replace the later one.
-func (s3a *S3ApiServer) mkFileOnce(parentDirectoryPath string, fileName string, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
-	return mkFileWith(sendOnceFilerClient{s3a}, parentDirectoryPath, fileName, chunks, fn)
+// reclaimed its chunks: sent again, the file would replace the later one. cond, if
+// any, has to hold for the entry at the path, as in mkdirIf.
+func (s3a *S3ApiServer) mkFileOnce(ctx context.Context, parentDirectoryPath string, fileName string, cond *filer_pb.WriteCondition, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
+	return mkFileWith(ctx, sendOnceFilerClient{s3a}, parentDirectoryPath, fileName, cond, chunks, fn)
 }
 
 type sendOnceFilerClient struct {
@@ -110,13 +110,13 @@ func (c sendOnceFilerClient) WithFilerClient(streamingMode bool, fn func(filer_p
 	return c.withFilerClientFailover(context.Background(), "", streamingMode, false, fn)
 }
 
-func mkFileWith(filerClient filer_pb.FilerClient, parentDirectoryPath string, fileName string, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
+func mkFileWith(ctx context.Context, filerClient filer_pb.FilerClient, parentDirectoryPath string, fileName string, cond *filer_pb.WriteCondition, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
 
-	err := filer_pb.MkFile(context.Background(), filerClient, parentDirectoryPath, fileName, chunks, fn)
+	err := filer_pb.MkFileIf(ctx, filerClient, parentDirectoryPath, fileName, cond, chunks, fn)
 	if errors.Is(err, filer_pb.ErrExistingIsDirectory) && !isReservedDirectoryName(fileName) {
 		// Other keys are nested under this one, so the object goes onto the directory
 		// they live in - the same place a PutObject of this key writes it.
-		err = filer_pb.MkFile(context.Background(), filerClient, parentDirectoryPath, fileName, chunks, func(entry *filer_pb.Entry) {
+		err = filer_pb.MkFileIf(ctx, filerClient, parentDirectoryPath, fileName, cond, chunks, func(entry *filer_pb.Entry) {
 			if fn != nil {
 				fn(entry)
 			}
@@ -273,7 +273,7 @@ func demoteDirectoryMarkerToImplicitDirectory(ctx context.Context, client filer_
 		return nil
 	}
 
-	clearDirectoryMarkerMetadata(resp.Entry)
+	resp.Entry.ClearDirectoryKeyObject()
 
 	if err := filer_pb.UpdateEntry(ctx, client, &filer_pb.UpdateEntryRequest{
 		Directory: parentDirectoryPath,
@@ -287,43 +287,6 @@ func demoteDirectoryMarkerToImplicitDirectory(ctx context.Context, client filer_
 	return nil
 }
 
-func clearDirectoryMarkerMetadata(entry *filer_pb.Entry) {
-	if entry == nil {
-		return
-	}
-	if entry.Attributes == nil {
-		entry.Attributes = &filer_pb.FuseAttributes{}
-	}
-
-	entry.Attributes.Mime = ""
-	entry.Attributes.Md5 = nil
-	entry.Attributes.FileSize = 0
-	entry.Content = nil
-	entry.Chunks = nil
-
-	if len(entry.Extended) == 0 {
-		return
-	}
-
-	filtered := make(map[string][]byte)
-	for k, v := range entry.Extended {
-		lowerKey := strings.ToLower(k)
-		if lowerKey == s3_constants.SeaweedFSPrefixObject {
-			// The path is a plain directory again, not a key of its own.
-			continue
-		}
-		if strings.HasPrefix(lowerKey, "xattr-") || strings.HasPrefix(lowerKey, s3_constants.SeaweedFSInternalPrefix) {
-			filtered[k] = v
-		}
-	}
-
-	if len(filtered) == 0 {
-		entry.Extended = nil
-		return
-	}
-	entry.Extended = filtered
-}
-
 func (s3a *S3ApiServer) exists(parentDirectoryPath string, entryName string, isDirectory bool) (exists bool, err error) {
 
 	return filer_pb.Exists(context.Background(), s3a, parentDirectoryPath, entryName, isDirectory)
@@ -334,22 +297,6 @@ func (s3a *S3ApiServer) getEntry(parentDirectoryPath, entryName string) (entry *
 	fullPath := util.NewFullPath(parentDirectoryPath, entryName)
 	entry, _, _, err = filer_pb.GetEntry(context.Background(), s3a, fullPath)
 	return entry, err
-}
-
-func (s3a *S3ApiServer) updateEntry(parentDirectoryPath string, newEntry *filer_pb.Entry) error {
-	updateEntryRequest := &filer_pb.UpdateEntryRequest{
-		Directory: parentDirectoryPath,
-		Entry:     newEntry,
-	}
-
-	err := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		err := filer_pb.UpdateEntry(context.Background(), client, updateEntryRequest)
-		if err != nil {
-			return err
-		}
-		return nil
-	})
-	return err
 }
 
 func (s3a *S3ApiServer) getCollectionName(bucket string) string {

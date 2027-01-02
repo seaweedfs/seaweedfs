@@ -234,10 +234,14 @@ type WFS struct {
 	fhLockTable       *util.LockTable[FileHandleId]
 	hardLinkLockTable *util.LockTable[string]
 	posixLocks        *PosixLockTable
-	posixSid          uint64             // this mount's session id, for routed-lock owner identity
-	posixHint         *posixLockHint     // local fcntl-lock hint for routed mode
-	posixOwn          *posixlock.Manager // mirror of locks this mount holds, re-asserted via keepalive
-	posixLostKeys     sync.Map           // keys whose lock loss was already reported, see notePosixLockLoss
+	posixSid          uint64                      // this mount's session id, for routed-lock owner identity
+	posixKeys         heldLockKeys                // the keys that the filers have each holder's routed locks under
+	posixOwn          *posixlock.Manager          // mirror of locks this mount holds, re-asserted via keepalive
+	posixHolderTurns  *util.LockTable[lockHolder] // see holderTurn
+	posixKeyTurns     *util.LockTable[string]     // see keyTurn
+	posixUnsettled    sync.Map                    // keyOfHolder of each unlock that a filer did not hear of
+	posixRound        atomic.Int64                // names the latest round of renewals
+	posixLostKeys     sync.Map                    // keys whose lock loss was already reported, see notePosixLockLoss
 	// routedLockWaiters counts SetLkw calls polling the filer for a routed lock.
 	routedLockWaiters atomic.Int64
 	// asyncCreates counts file creates being sent to the filer in the background,
@@ -436,8 +440,9 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 		hardLinkLockTable: util.NewLockTable[string](),
 		posixLocks:        NewPosixLockTable(),
 		posixSid:          randomPosixSid(),
-		posixHint:         newPosixLockHint(),
 		posixOwn:          posixlock.NewManager(),
+		posixHolderTurns:  util.NewLockTable[lockHolder](),
+		posixKeyTurns:     util.NewLockTable[string](),
 		refreshingDirs:    make(map[util.FullPath]struct{}),
 		atimeMap:          make(map[uint64]time.Time, 8192),
 		openMtimeCache:    make(map[uint64][2]int64, 8192),
@@ -2570,10 +2575,37 @@ func (option *Option) setupUniqueCacheDirectory() {
 		// takeover generations that crashed are stale.
 		option.removeStaleTakeoverCacheDirs(cacheUniqueId)
 	}
-	option.uniqueCacheDirForRead = path.Join(option.CacheDirForRead, cacheUniqueId)
-	os.MkdirAll(option.uniqueCacheDirForRead, os.FileMode(0777)&^option.Umask)
-	option.uniqueCacheDirForWrite = filepath.Join(path.Join(option.CacheDirForWrite, cacheUniqueId), "swap")
-	os.MkdirAll(option.uniqueCacheDirForWrite, os.FileMode(0777)&^option.Umask)
+	var err error
+	if option.uniqueCacheDirForRead, err = privateCacheDir(option.CacheDirForRead, cacheUniqueId); err != nil {
+		glog.Fatalf("cache directory: %v", err)
+	}
+	writeDir := option.uniqueCacheDirForRead
+	if option.CacheDirForWrite != option.CacheDirForRead {
+		if dir, err := privateCacheDir(option.CacheDirForWrite, cacheUniqueId); err != nil {
+			glog.Errorf("write cache directory, using the one for reads instead: %v", err)
+		} else {
+			writeDir = dir
+		}
+	}
+	option.uniqueCacheDirForWrite = filepath.Join(writeDir, "swap")
+	os.MkdirAll(option.uniqueCacheDirForWrite, 0700)
+}
+
+// privateCacheDir returns base/id or, when that is not this user's alone, a new
+// directory beside it. That one has the takeover suffix, so that the next normal
+// start removes it if this process does not.
+func privateCacheDir(base, id string) (string, error) {
+	dir := filepath.Join(base, id)
+	refused := util.EnsurePrivateDir(dir)
+	if refused == nil {
+		return dir, nil
+	}
+	other, err := os.MkdirTemp(filepath.Dir(dir), id+takeoverCacheSuffix+"*")
+	if err != nil {
+		return "", fmt.Errorf("%w; %w", refused, err)
+	}
+	glog.Warningf("cache directory: %v, using %s instead", refused, other)
+	return other, nil
 }
 
 // takeoverCacheSuffix separates the instance of a process that took a mount

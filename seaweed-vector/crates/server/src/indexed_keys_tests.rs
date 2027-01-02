@@ -200,13 +200,7 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        let bucket = format!(
-            "mk-{:x}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
+        let bucket = format!("mk-{}", uuid::Uuid::new_v4().simple());
         let table = pb::Table {
             id: vec![bucket.clone(), "vector".into(), "x".into()],
             location: format!("shared-memory://{bucket}/vector/x"),

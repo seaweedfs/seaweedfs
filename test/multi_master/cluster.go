@@ -216,6 +216,50 @@ func (mc *MasterCluster) StartNode(i int) {
 	}
 }
 
+// StartVolumeServer starts a volume server that knows all the masters, and
+// stops it when the test ends.
+func (mc *MasterCluster) StartVolumeServer() {
+	mc.t.Helper()
+	dataDir := filepath.Join(mc.baseDir, "volume")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		mc.t.Fatal(err)
+	}
+	logFile, err := os.Create(filepath.Join(mc.logsDir, "volume.log"))
+	if err != nil {
+		mc.t.Fatal(err)
+	}
+	defer logFile.Close()
+	ports, err := testutil.AllocateMiniPorts(1)
+	if err != nil {
+		mc.t.Fatalf("allocate port: %v", err)
+	}
+	cmd := exec.Command(mc.weedBinary, "volume", "-ip=127.0.0.1", "-port="+strconv.Itoa(ports[0]),
+		"-dir="+dataDir, "-max=20", "-master="+mc.peersStr)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = mc.baseDir, logFile, logFile
+	if err := cmd.Start(); err != nil {
+		mc.t.Fatalf("start volume server: %v", err)
+	}
+	mc.t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+}
+
+// Assign asks node i for a file id.
+func (mc *MasterCluster) Assign(i int) error {
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get(mc.NodeURL(i) + "/dir/assign")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err == nil && resp.StatusCode != http.StatusOK {
+		err = fmt.Errorf("%s: %s", resp.Status, body)
+	}
+	return err
+}
+
 // StopNode gracefully stops the master at the given index.
 func (mc *MasterCluster) StopNode(i int) {
 	mc.mu.Lock()

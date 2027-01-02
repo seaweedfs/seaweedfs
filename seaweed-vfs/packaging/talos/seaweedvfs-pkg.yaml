@@ -4,7 +4,7 @@
 # compat-probes, run by `make`).
 #
 # Drop this file into a siderolabs/pkgs checkout at `seaweedvfs/pkg.yaml`, add
-# the version + checksum vars to that repo's Pkgfile (see README.md), then:
+# the source ref + checksum vars to that repo's Pkgfile (see README.md), then:
 #   make seaweedvfs PKGS=<talos-pkgs-tag> PUSH=true REGISTRY=ghcr.io USERNAME=seaweedfs
 #
 # It builds seaweedvfs.ko against the EXACT Talos kernel (the `kernel-build`
@@ -20,15 +20,14 @@ dependencies:
   - stage: kernel-build
 steps:
   - sources:
-      # The GPL module source of truth. Tag a matching release in
-      # seaweedfs/seaweedvfs-kmod so the public source matches the shipped .ko.
-      - url: https://github.com/seaweedfs/seaweedvfs-kmod/archive/refs/tags/v{{ .seaweedvfs_version }}.tar.gz
+      # The module is seaweed-vfs/kernel/ of this commit or release tag.
+      - url: https://github.com/seaweedfs/seaweedfs/archive/{{ .seaweedvfs_ref }}.tar.gz
         destination: seaweedvfs.tar.gz
         sha256: "{{ .seaweedvfs_sha256 }}"
         sha512: "{{ .seaweedvfs_sha512 }}"
     prepare:
       - |
-        tar -xzf seaweedvfs.tar.gz --strip-components=1
+        tar -xzf seaweedvfs.tar.gz --strip-components=3 seaweedfs-{{ .seaweedvfs_ref }}/seaweed-vfs/kernel
   - network: none
     build:
       - |

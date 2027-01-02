@@ -86,3 +86,75 @@ func TestTakeoverCacheDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The name of the cache directory is known and its base is shared by default: a
+// directory that others can change, or a link, is left alone.
+func TestCacheDirectoryIsPrivate(t *testing.T) {
+	read, write, elsewhere := t.TempDir(), t.TempDir(), t.TempDir()
+	option := &Option{
+		CacheDirForRead: read, CacheDirForWrite: write, Umask: 022,
+		MountDirectory: "/mnt/x", FilerMountRootPath: "/",
+		FilerAddresses: []pb.ServerAddress{"127.0.0.1:8888"},
+	}
+	used := func() []string {
+		t.Helper()
+		option.setupUniqueCacheDirectory()
+		dirs := []string{option.getUniqueCacheDirForRead(), filepath.Dir(option.getUniqueCacheDirForWrite())}
+		for _, d := range append(dirs, option.getUniqueCacheDirForWrite()) {
+			if fi, err := os.Lstat(d); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0700 {
+				t.Fatalf("cache directory %s: %v, error %v", d, fi, err)
+			}
+		}
+		return dirs
+	}
+	own := used()
+	for _, d := range own {
+		if err := os.Chmod(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if again := used(); again[0] != own[0] || again[1] != own[1] {
+		t.Fatalf("directories %v after %v of an earlier run", again, own)
+	}
+
+	if err := os.Chmod(own[0], 0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(own[1]); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, own[1]); err != nil {
+		t.Fatal(err)
+	}
+	others := used()
+	if others[0] == own[0] || others[1] == own[1] {
+		t.Fatalf("used %v, which others made", own)
+	}
+	if entries, err := os.ReadDir(elsewhere); err != nil || len(entries) != 0 {
+		t.Fatalf("wrote through the link: %v, error %v", entries, err)
+	}
+	// the next start removes what this one used instead
+	used()
+	for _, d := range others {
+		if _, err := os.Stat(d); !os.IsNotExist(err) {
+			t.Fatalf("directory %s was not removed: %v", d, err)
+		}
+	}
+
+	// with no room for another one beside it, the directory for reads has both
+	if os.Getuid() != 0 {
+		if err := os.Chmod(write, 0500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(write, 0700) })
+		if dirs := used(); dirs[1] != dirs[0] {
+			t.Fatalf("swap directory in %s, want it in %s", dirs[1], dirs[0])
+		}
+	}
+
+	option.CacheDirForWrite = read
+	option.setupUniqueCacheDirectory()
+	if r, w := option.getUniqueCacheDirForRead(), option.getUniqueCacheDirForWrite(); w != filepath.Join(r, "swap") {
+		t.Fatalf("swap directory %s, want it in %s", w, r)
+	}
+}

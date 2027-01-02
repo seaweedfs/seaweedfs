@@ -8,7 +8,6 @@ import (
 	"maps"
 	"net/http"
 	"os"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -51,12 +50,12 @@ import (
 // what the directory's own entry stores. A delete marker there is from an older
 // build and leaves the key to the directory.
 func directoryKeyHoldsVersion(directory, versionsEntry *filer_pb.Entry) bool {
-	if versionsEntry == nil || string(versionsEntry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true" {
+	if versionsEntry == nil || deleteMarkerIsLatest(versionsEntry) {
 		return false
 	}
 	if !hasLatestVersionPointer(versionsEntry) {
-		// The pointer can be lost, or replicate after the versions. A marker wins
-		// then, as a null version does for any other key.
+		// The pointer can be lost, name no file of the folder, or replicate after the
+		// versions. A marker wins then.
 		return !isDirectoryMarkerOnly(directory) && !nullVersionIsLatest(versionsEntry)
 	}
 	if !isDirectoryMarkerOnly(directory) || len(directory.Extended[s3_constants.ExtVersionIdKey]) > 0 {
@@ -158,22 +157,19 @@ func (s3a *S3ApiServer) directoryKeyListEntry(bucket, dir string, directory, ver
 // versionsEntry, its "<dir>/.versions" folder, points to. One transaction does both:
 // a marker with a retention that is stored without clearing the pointer refuses the
 // retry that would clear it. It answers errDirectoryMarkerChanged when the folder is
-// not as read, ErrPreconditionFailed when cond fails, and errNoObjectTransaction on
-// a filer without transactions.
-func (s3a *S3ApiServer) putDirectoryMarkerOver(bucket, object string, marker *filer_pb.Entry, cond *filer_pb.WriteCondition, versionsEntry *filer_pb.Entry) (logTsNs int64, err error) {
-	filePath := strings.TrimSuffix(s3a.toFilerPath(bucket, object), "/")
-	put := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Directory: path.Dir(filePath), Entry: marker, Condition: cond}
-	req := &filer_pb.ObjectTransactionRequest{
-		RequestId:    uuid.NewString(),
-		LockKey:      filePath,
-		RouteKey:     s3a.objectRouteKey(bucket, object),
-		ConditionKey: s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder),
-		Condition:    entryUnchanged(versionsEntry),
-		Mutations:    append([]*filer_pb.ObjectMutation{put}, s3a.suspendedNullFinalize(bucket, object)...),
+// not as read, or the version in it that guard is on, ErrPreconditionFailed when cond
+// fails, and errNoObjectTransaction on a filer without transactions.
+func (s3a *S3ApiServer) putDirectoryMarkerOver(ctx context.Context, bucket, object string, marker *filer_pb.Entry, cond *filer_pb.WriteCondition, versionsEntry *filer_pb.Entry, guard replaceGuard) (logTsNs int64, err error) {
+	if guard.current == nil {
+		guard = replaceGuard{current: entryUnchanged(versionsEntry), currentKey: s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)}
 	}
+	request, conditionKey, altKey := guard.inRequest(nil, "")
+	filePath := strings.TrimSuffix(s3a.toFilerPath(bucket, object), "/")
+	req := routedPutRequest(s3a.objectRouteKey(bucket, object), filePath, filePath, marker, request, conditionKey, altKey, altKey != "", cond, "", s3a.suspendedNullFinalize(bucket, object))
+	req.RequestId = uuid.NewString()
 	var resp *filer_pb.ObjectTransactionResponse
 	err = s3a.withWriteOwnerFilerClient(s3a.objectWriteOwner(bucket, object), func(client filer_pb.SeaweedFilerClient) (err error) {
-		resp, err = sendObjectTransaction(context.Background(), client, req)
+		resp, err = sendObjectTransaction(ctx, client, req)
 		return err
 	})
 	switch {
@@ -184,7 +180,7 @@ func (s3a *S3ApiServer) putDirectoryMarkerOver(bucket, object string, marker *fi
 	case resp.GetFailedMutation() > 0:
 		// The filer stored the marker before a later step failed.
 		glog.Warningf("putDirectoryMarkerOver: marker %s/%s is stored, clearing the older version as the latest again: %s", bucket, object, resp.Error)
-		return 0, s3a.makeDirectoryMarkerCurrentOver(bucket, object, versionsEntry)
+		return 0, s3a.makeDirectoryMarkerCurrentOver(ctx, bucket, object, versionsEntry)
 	}
 	if sentinel := filer_pb.FilerErrorToSentinel(resp.ErrorCode); sentinel != nil {
 		return 0, sentinel
@@ -198,21 +194,22 @@ func (s3a *S3ApiServer) putDirectoryMarkerOver(bucket, object string, marker *fi
 // updateDirectoryMarker replaces the marker current of the key object, in dir, with
 // updated, and makes it what the key holds. versionsEntry is the "<dir>/.versions"
 // folder, and holdsVersion tells that the key holds the version it points to.
-func (s3a *S3ApiServer) updateDirectoryMarker(bucket, object, dir string, updated, current, versionsEntry *filer_pb.Entry, holdsVersion bool) (logTsNs int64, err error) {
+func (s3a *S3ApiServer) updateDirectoryMarker(ctx context.Context, bucket, object, dir string, updated, current, versionsEntry *filer_pb.Entry, holdsVersion bool) (logTsNs int64, err error) {
 	if holdsVersion {
-		if logTsNs, err = s3a.putDirectoryMarkerOver(bucket, object, updated, entryUnchanged(current), versionsEntry); !errors.Is(err, errNoObjectTransaction) {
+		if logTsNs, err = s3a.putDirectoryMarkerOver(ctx, bucket, object, updated, entryUnchanged(current), versionsEntry, replaceGuard{}); !errors.Is(err, errNoObjectTransaction) {
 			return logTsNs, err
 		}
-	} else if err = s3a.makeDirectoryMarkerCurrentOver(bucket, object, versionsEntry); err != nil {
+	} else if err = s3a.makeDirectoryMarkerCurrentOver(ctx, bucket, object, versionsEntry); err != nil {
 		// A marker of an older build can have a pointer older than itself beside
 		// it, which wins over a marker with an id. It goes first, so that the
 		// marker is what the key holds whether or not the update succeeds.
 		return 0, err
 	}
-	if logTsNs, err = s3a.conditionalUpdateEntry(context.Background(), dir, updated, current); err == nil && holdsVersion {
-		err = s3a.makeDirectoryMarkerCurrentOver(bucket, object, versionsEntry)
+	resp, err := s3a.conditionalUpdateEntry(context.Background(), dir, updated, current)
+	if err == nil && holdsVersion {
+		err = s3a.makeDirectoryMarkerCurrentOver(ctx, bucket, object, versionsEntry)
 	}
-	return logTsNs, err
+	return resp.GetLogTsNs(), err
 }
 
 // makeDirectoryMarkerCurrentOver makes the marker just written what its key holds, as
@@ -220,13 +217,13 @@ func (s3a *S3ApiServer) updateDirectoryMarker(bucket, object, dir string, update
 // versionsEntry as its "<dir>/.versions" folder. The PUT of a version does not take
 // the object write lock: one that was written since is the newer write, and stays
 // what the key holds.
-func (s3a *S3ApiServer) makeDirectoryMarkerCurrentOver(bucket, object string, versionsEntry *filer_pb.Entry) error {
+func (s3a *S3ApiServer) makeDirectoryMarkerCurrentOver(ctx context.Context, bucket, object string, versionsEntry *filer_pb.Entry) error {
 	replaced := versionsEntry.GetExtended()[s3_constants.ExtLatestVersionFileNameKey]
 	for range directoryMarkerRemoveAttempts {
 		if !hasLatestVersionPointer(versionsEntry) || !bytes.Equal(replaced, versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]) {
 			return nil
 		}
-		resp, err := s3a.objectTxnOnFiler(s3a.objectWriteOwner(bucket, object), &filer_pb.ObjectTransactionRequest{
+		resp, err := s3a.objectTxnOnFiler(ctx, s3a.objectWriteOwner(bucket, object), &filer_pb.ObjectTransactionRequest{
 			LockKey:      s3a.toFilerPath(bucket, object),
 			RouteKey:     s3a.objectRouteKey(bucket, object),
 			ConditionKey: s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder),
@@ -237,7 +234,7 @@ func (s3a *S3ApiServer) makeDirectoryMarkerCurrentOver(bucket, object string, ve
 		case status.Code(err) == codes.Unimplemented:
 			// A filer that predates transactions takes the change under the object
 			// write lock, which the caller holds.
-			return s3a.updateIsLatestFlagsForSuspendedVersioning(bucket, object)
+			return s3a.updateIsLatestFlagsForSuspendedVersioning(ctx, bucket, object)
 		case err != nil:
 			return err
 		case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
@@ -246,7 +243,7 @@ func (s3a *S3ApiServer) makeDirectoryMarkerCurrentOver(bucket, object string, ve
 			}
 			continue
 		case resp.Error != "":
-			return errors.New(resp.Error)
+			return transactionError(resp)
 		}
 		return nil
 	}
@@ -273,7 +270,7 @@ func isDirectoryMarkerEntry(entry *filer_pb.Entry) bool {
 // and reports whether the object it is about is gone.
 func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object string, expiration *s3_lifecycle_pb.LifecycleDeleteRequest, check func() (gone bool, code s3err.ErrorCode)) s3err.ErrorCode {
 	governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, object)
-	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
+	objectLockEnabled, err := s3a.isObjectLockEnabledOnFiler(bucket)
 	if err != nil {
 		glog.Errorf("deleteDirectoryMarker: cannot read the object lock of %s: %v", bucket, err)
 		return s3err.ErrInternalError
@@ -293,7 +290,7 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 		glog.Errorf("deleteDirectoryMarker: cannot read %s/%s: %v", bucket, object, err)
 		return s3err.ErrInternalError
 	default:
-		remove, code := s3a.checkDirectoryMarker(entry, bucket, object, governanceBypassAllowed)
+		remove, code := s3a.checkDirectoryMarker(r, entry, bucket, object, governanceBypassAllowed)
 		if code != s3err.ErrNone || !remove && expiration != nil {
 			return code
 		}
@@ -317,7 +314,7 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 			glog.Errorf("deleteDirectoryMarker: cannot read %s/%s on prior owner %s: %v", bucket, object, prior, priorErr)
 			return s3err.ErrInternalError
 		default:
-			remove, code := s3a.checkDirectoryMarker(priorEntry, bucket, object, governanceBypassAllowed)
+			remove, code := s3a.checkDirectoryMarker(r, priorEntry, bucket, object, governanceBypassAllowed)
 			if code != s3err.ErrNone {
 				return code
 			}
@@ -363,11 +360,11 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 					refused = s3err.ErrNoSuchKey
 					return nil
 				}
-				if remove, code := s3a.checkDirectoryMarker(resp.Entry, bucket, object, governanceBypassAllowed); !remove {
+				if remove, code := s3a.checkDirectoryMarker(r, resp.Entry, bucket, object, governanceBypassAllowed); !remove {
 					refused = code
 					return nil
 				}
-				err := s3a.removeDirectoryMarker(r.Context(), client, routeKey, dir, name, resp.Entry, guard)
+				err := s3a.removeDirectoryMarker(r.Context(), client, routeKey, dir, name, resp.Entry, guard, "")
 				switch {
 				case errors.Is(err, errNoObjectTransaction) && expiration != nil:
 					// The plain delete relies on the object write lock, which an
@@ -392,7 +389,7 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 	}
 	if err := s3a.withWriteOwnerFilerClient(owner, deleteMarker(ownerRouteKey)); err != nil {
 		glog.Errorf("deleteDirectoryMarker: failed to delete %s/%s: %v", bucket, object, err)
-		return s3err.ErrInternalError
+		return failedChangeCode(err)
 	}
 	if refused != s3err.ErrNone {
 		return refused
@@ -407,7 +404,7 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 	}
 	if err := pb.WithGrpcFilerClient(false, 0, priorOwner, s3a.option.GrpcDialOption, security.FilerAdminToken, deleteMarker("")); err != nil {
 		glog.Errorf("deleteDirectoryMarker: failed to delete %s/%s on prior owner %s: %v", bucket, object, priorOwner, err)
-		return s3err.ErrInternalError
+		return failedChangeCode(err)
 	}
 	return refused
 }
@@ -438,8 +435,9 @@ var errNoObjectTransaction = errors.New("the filer has no object transactions")
 // The entry read also keeps a filer without it, such as the owner a transaction is
 // passed on to from a failover filer that read it, from deleting nothing and
 // reporting success. A marker other keys are nested under is demoted instead,
-// under the same condition.
-func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_pb.SeaweedFilerClient, routeKey, dir, name string, marker *filer_pb.Entry, guard *filer_pb.WriteCondition) error {
+// under the same condition. The object that the remote storage keptOnRemote has for
+// the marker stays.
+func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_pb.SeaweedFilerClient, routeKey, dir, name string, marker *filer_pb.Entry, guard *filer_pb.WriteCondition, keptOnRemote string) error {
 	lockKey := string(util.NewFullPath(dir, name))
 	asRead := &filer_pb.WriteCondition{Clauses: append(slices.Clone(guard.GetClauses()),
 		&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: marker})}
@@ -447,7 +445,7 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 		RequestId: uuid.NewString(),
 		LockKey:   lockKey,
 		RouteKey:  routeKey,
-		Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: true, Condition: asRead}},
+		Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: true, KeepRemoteObject: keptOnRemote != "", Condition: asRead}},
 	})
 	switch {
 	case err != nil:
@@ -460,13 +458,16 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 			return nil
 		}
 	case resp.Error != "":
-		return errors.New(resp.Error)
+		return transactionError(resp)
 	default:
 		return nil
 	}
 
 	demoted := proto.Clone(marker).(*filer_pb.Entry)
-	clearDirectoryMarkerMetadata(demoted)
+	demoted.ClearDirectoryKeyObject()
+	if keptOnRemote != "" {
+		demoted.RemoteEntry = &filer_pb.RemoteEntry{StorageName: keptOnRemote} // as a plain directory has it
+	}
 	resp, err = sendObjectTransaction(ctx, client, &filer_pb.ObjectTransactionRequest{
 		RequestId: uuid.NewString(),
 		LockKey:   lockKey,
@@ -479,7 +480,7 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
 		return errDirectoryMarkerChanged
 	case resp.Error != "":
-		return errors.New(resp.Error)
+		return transactionError(resp)
 	}
 	return nil
 }
@@ -543,14 +544,14 @@ func (s3a *S3ApiServer) dropDirectoryKeyHistory(r *http.Request, bucket, object 
 				}
 				_, err = s3a.conditionalUpdateEntry(r.Context(), s3a.toFilerPath(bucket, object), updated, history)
 			} else if err == nil {
-				err = s3a.rmFolderNotModified(r.Context(), s3a.toFilerPath(bucket, object), s3_constants.VersionsFolder, history)
+				err = s3a.rmNotModified(r.Context(), s3a.toFilerPath(bucket, object), s3_constants.VersionsFolder, history)
 			}
 			if err == nil {
 				return false, s3err.ErrNone
 			}
 		}
 		glog.Errorf("deleteDirectoryMarker: failed to remove stale history of %s/%s/: %v", bucket, object, err)
-		return false, s3err.ErrInternalError
+		return false, failedChangeCode(err)
 	}
 }
 
@@ -581,18 +582,15 @@ func (s3a *S3ApiServer) removableHistory(r *http.Request, bucket, object string,
 				// An entry an older build left without a version id is what this
 				// removal is here to clear, but one still under a lock cannot be
 				// named to check it, so judge it on what it carries itself.
-				if err := s3a.enforceObjectLockOnEntry(entry, bucket, key, "", governanceBypassAllowed); err != nil {
+				if err := s3a.enforceObjectLockOnEntry(r, entry, bucket, key, "", governanceBypassAllowed); err != nil {
 					glog.V(2).Infof("deleteDirectoryMarker: unnamed history entry %s of %s/%s is locked: %v", entry.Name, bucket, key, err)
 					return nil, false, s3err.ErrAccessDenied
 				}
 				continue
 			}
 			if err := s3a.enforceObjectLockProtections(r, bucket, key, string(versionId), governanceBypassAllowed); err != nil {
-				if !isObjectLocked(err) {
-					return nil, false, s3err.ErrInternalError
-				}
-				glog.V(2).Infof("deleteDirectoryMarker: version %s of %s/%s is locked: %v", versionId, bucket, key, err)
-				return nil, false, s3err.ErrAccessDenied
+				glog.V(2).Infof("deleteDirectoryMarker: object lock check failed for %s/%s version %s: %v", bucket, key, versionId, err)
+				return nil, false, objectLockErrorCode(err)
 			}
 		}
 		if isLast || len(entries) == 0 {
@@ -642,7 +640,7 @@ func (s3a *S3ApiServer) removeStaleHistory(ctx context.Context, bucket, object s
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED, ownerRefusedNonEmpty(resp):
 		return errDirectoryMarkerChanged
 	case resp.Error != "":
-		return errors.New(resp.Error)
+		return transactionError(resp)
 	}
 	return nil
 }
@@ -741,7 +739,7 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 				return 0, nil
 			}
 			demoted := proto.Clone(entry).(*filer_pb.Entry)
-			clearDirectoryMarkerMetadata(demoted)
+			demoted.ClearDirectoryKeyObject()
 			updated, updateErr := filer_pb.UpdateEntryWithResponse(ctx, client, &filer_pb.UpdateEntryRequest{Directory: dir, Entry: demoted, Condition: guard})
 			switch status.Code(updateErr) {
 			case codes.OK:
@@ -753,7 +751,7 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 				return 0, updateErr
 			}
 		case resp.Error != "":
-			return 0, errors.New(resp.Error)
+			return 0, transactionError(resp)
 		default:
 			return resp.LogTsNs, nil
 		}
@@ -853,7 +851,7 @@ func sendObjectTransaction(ctx context.Context, client filer_pb.SeaweedFilerClie
 
 // checkDirectoryMarker reports whether entry is a "<dir>/" marker the delete may
 // remove, and otherwise the code the delete answers with.
-func (s3a *S3ApiServer) checkDirectoryMarker(entry *filer_pb.Entry, bucket, object string, governanceBypassAllowed bool) (bool, s3err.ErrorCode) {
+func (s3a *S3ApiServer) checkDirectoryMarker(r *http.Request, entry *filer_pb.Entry, bucket, object string, governanceBypassAllowed bool) (bool, s3err.ErrorCode) {
 	switch {
 	case s3a.isVersionFileKey(strings.TrimSuffix(strings.TrimPrefix(object, "/"), "/"), entry.Extended):
 		return false, s3err.ErrAccessDenied
@@ -867,7 +865,7 @@ func (s3a *S3ApiServer) checkDirectoryMarker(entry *filer_pb.Entry, bucket, obje
 	// gateway lists it as an object and serves retention set on it. The lock that
 	// matters is the one on this entry, since that is what is removed -- looking the
 	// key up instead would answer with a version once the key has a history.
-	if err := s3a.enforceObjectLockOnEntry(entry, bucket, object, "", governanceBypassAllowed); err != nil {
+	if err := s3a.enforceObjectLockOnEntry(r, entry, bucket, object, "", governanceBypassAllowed); err != nil {
 		glog.V(2).Infof("deleteDirectoryMarker: %s/%s is locked: %v", bucket, object, err)
 		return false, s3err.ErrAccessDenied
 	}
@@ -909,7 +907,7 @@ func (s3a *S3ApiServer) checkDirectoryMarkerWrite(r *http.Request, bucket, objec
 		glog.Errorf("checkDirectoryMarkerWrite: cannot read %s/%s: %v", bucket, object, err)
 		return s3err.ErrInternalError
 	}
-	if lockErr := s3a.enforceObjectLockOnEntry(local, bucket, object, "", s3a.evaluateGovernanceBypassRequest(r, bucket, object)); lockErr != nil {
+	if lockErr := s3a.enforceObjectLockOnEntry(r, local, bucket, object, "", s3a.evaluateGovernanceBypassRequest(r, bucket, object)); lockErr != nil {
 		glog.V(2).Infof("checkDirectoryMarkerWrite: %s/%s is locked: %v", bucket, object, lockErr)
 		return s3err.ErrAccessDenied
 	}
@@ -944,64 +942,103 @@ func directoryMarkerHoldsNoObject() *filer_pb.WriteCondition {
 }
 
 // writeDirectoryMarker writes the marker of the key object at dir/name, with what fill
-// adds to it, and makes it what the key holds. Callers hold the object write lock.
-func (s3a *S3ApiServer) writeDirectoryMarker(r *http.Request, bucket, object, dir, name string, objectLockEnabled bool, fill func(entry *filer_pb.Entry)) s3err.ErrorCode {
-	cond := s3a.directoryMarkerCondition(r, bucket, object, objectLockEnabled)
+// adds to it, and makes it what the key holds, if replace lets it. Callers hold the
+// object write lock, which a change of the tags or of a version does not take.
+func (s3a *S3ApiServer) writeDirectoryMarker(r *http.Request, replace *replaceCheck, dir, name string, fill func(entry *filer_pb.Entry)) s3err.ErrorCode {
+	bucket, object := replace.bucket, replace.object
 	var sent []*filer_pb.Entry
 	fillSent := func(entry *filer_pb.Entry) {
 		fill(entry)
 		sent = append(sent, entry)
 	}
 	var versionsEntry *filer_pb.Entry
+	var guard replaceGuard
+	var objectLockEnabled bool
 	var err error
-	twoSteps := false
-	for range directoryMarkerRemoveAttempts {
+	twoSteps, stored := false, false
+	attempts := directoryMarkerRemoveAttempts
+	if replace.policyReq != nil {
+		attempts = replaceAttempts
+	}
+	for range attempts {
+		// An attempt whose answer was lost can have stored the marker, lock and all.
+		if !stored {
+			var code s3err.ErrorCode
+			if guard, objectLockEnabled, code = s3a.mayReplaceMarker(replace); code != s3err.ErrNone {
+				return code
+			}
+			if code = s3a.checkDirectoryMarkerWrite(r, bucket, object, dir, name, objectLockEnabled); code != s3err.ErrNone {
+				return code
+			}
+		}
+		cond := bothHold(s3a.directoryMarkerCondition(r, bucket, object, objectLockEnabled), guard.replaced)
 		if versionsEntry, err = s3a.directoryKeyVersions(bucket, object); err != nil {
 			glog.Errorf("writeDirectoryMarker: read versions of %s/%s: %v", bucket, object, err)
 			return s3err.ErrInternalError
 		}
-		if twoSteps = !hasLatestVersionPointer(versionsEntry); twoSteps {
-			err = s3a.mkdirIf(dir, name, cond, fillSent)
-			break
+		if twoSteps = !hasLatestVersionPointer(versionsEntry) && guard.current == nil; !twoSteps {
+			now := time.Now().Unix()
+			marker := &filer_pb.Entry{
+				Name:        name,
+				IsDirectory: true,
+				Attributes: &filer_pb.FuseAttributes{
+					Mtime:    now,
+					Crtime:   now,
+					FileMode: uint32(0777 | os.ModeDir),
+					Uid:      filer_pb.OS_UID,
+					Gid:      filer_pb.OS_GID,
+				},
+			}
+			fillSent(marker)
+			if _, err = s3a.putDirectoryMarkerOver(context.WithoutCancel(r.Context()), bucket, object, marker, cond, versionsEntry, guard); err == nil {
+				return s3err.ErrNone
+			}
+			twoSteps = errors.Is(err, errNoObjectTransaction)
 		}
-		now := time.Now().Unix()
-		marker := &filer_pb.Entry{
-			Name:        name,
-			IsDirectory: true,
-			Attributes: &filer_pb.FuseAttributes{
-				Mtime:    now,
-				Crtime:   now,
-				FileMode: uint32(0777 | os.ModeDir),
-				Uid:      filer_pb.OS_UID,
-				Gid:      filer_pb.OS_GID,
-			},
+		if twoSteps {
+			err = s3a.mkdirIf(context.WithoutCancel(r.Context()), dir, name, cond, fillSent)
 		}
-		fillSent(marker)
-		if _, err = s3a.putDirectoryMarkerOver(bucket, object, marker, cond, versionsEntry); err == nil {
-			return s3err.ErrNone
-		}
-		if twoSteps = errors.Is(err, errNoObjectTransaction); twoSteps {
-			err = s3a.mkdirIf(dir, name, cond, fillSent)
-			break
-		}
-		if !filerAnswerLost(err) && !errors.Is(err, errDirectoryMarkerChanged) {
+		changed := errors.Is(err, errDirectoryMarkerChanged) || guard.replaced != nil && errors.Is(err, filer_pb.ErrPreconditionFailed)
+		if !changed && (twoSteps || !filerAnswerLost(err)) {
 			break
 		}
 		// Whether this attempt stored its marker is settled before the next one reads
 		// the pointer, which can be the one of a newer version by then. A filer that
 		// restarted finds the folder changed by the transaction it is sent again.
-		stored, readErr := s3a.getObjectScopedEntryRoutedByKey(bucket, strings.TrimSuffix(object, "/"), dir, name)
-		if readErr == nil && stored.GetAttributes().GetMtime() == now && isSentDirectoryMarker(stored, []*filer_pb.Entry{marker}) {
+		current, readErr := s3a.getObjectScopedEntryRoutedByKey(bucket, strings.TrimSuffix(object, "/"), dir, name)
+		stored = readErr == nil && isSentDirectoryMarker(current, sent)
+		if stored && guard.isSet() {
+			if versionsEntry, err = s3a.directoryKeyVersions(bucket, object); err != nil {
+				glog.Errorf("writeDirectoryMarker: read versions of %s/%s: %v", bucket, object, err)
+				return s3err.ErrInternalError
+			}
+			if !hasLatestVersionPointer(versionsEntry) {
+				return s3err.ErrNone
+			}
+			// An equal marker can be from before. The version over it is decided on first.
+			stored, err = false, errReplacedEntryChanged
+			continue
+		}
+		if last := sent[len(sent)-1]; stored && current.GetAttributes().GetMtime() == last.Attributes.Mtime && isSentDirectoryMarker(current, []*filer_pb.Entry{last}) {
 			err = nil
 			break
 		}
 		if readErr != nil && !errors.Is(readErr, filer_pb.ErrNotFound) {
 			break
 		}
+		if changed && guard.isSet() {
+			err = errReplacedEntryChanged
+		}
+	}
+	if errors.Is(err, errReplacedEntryChanged) {
+		return s3err.ErrServiceUnavailable
 	}
 	if err != nil {
 		if code := s3a.directoryMarkerWriteError(r, err, bucket, object, dir, name, objectLockEnabled, sent); code != s3err.ErrNone {
 			return code
+		}
+		if guard.isSet() {
+			return s3err.ErrServiceUnavailable
 		}
 	}
 	if twoSteps {
@@ -1011,7 +1048,7 @@ func (s3a *S3ApiServer) writeDirectoryMarker(r *http.Request, bucket, object, di
 			return s3err.ErrInternalError
 		}
 	}
-	if err = s3a.makeDirectoryMarkerCurrentOver(bucket, object, versionsEntry); err != nil {
+	if err = s3a.makeDirectoryMarkerCurrentOver(context.WithoutCancel(r.Context()), bucket, object, versionsEntry); err != nil {
 		glog.Errorf("writeDirectoryMarker: marker %s/%s is stored, but an older version still counts as the latest: %v", bucket, object, err)
 		return s3err.ErrInternalError
 	}

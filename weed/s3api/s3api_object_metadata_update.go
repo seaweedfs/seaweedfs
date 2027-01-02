@@ -73,8 +73,7 @@ func refusal(code s3err.ErrorCode) error {
 // A version file under the object's .versions directory (versionFile, as the
 // caller resolved it) is updated under the same condition by patchVersionFile. A
 // conditioned UpdateEntry goes to the filer the version file's own path routes
-// to, which need not have the version yet. Without an owner the update of a
-// version file stays unconditioned.
+// to, which need not have the version yet.
 func (s3a *S3ApiServer) updateObjectEntry(owner pb.ServerAddress, dir, name string, versionFile bool, change func(entry *filer_pb.Entry) (bool, error)) (entry *filer_pb.Entry, logTsNs int64, err error) {
 	err = s3a.withWriteOwnerFilerClient(owner, func(client filer_pb.SeaweedFilerClient) error {
 		for attempt := 1; ; attempt++ {
@@ -93,15 +92,17 @@ func (s3a *S3ApiServer) updateObjectEntry(owner pb.ServerAddress, dir, name stri
 				return err
 			}
 			var stamp int64
-			if versionFile && owner != "" {
-				stamp, err = s3a.patchVersionFile(owner, dir, read, resp.Entry)
-			} else {
-				update := &filer_pb.UpdateEntryRequest{Directory: dir, Entry: resp.Entry}
-				if !versionFile {
-					update.Condition = entryUnchanged(read)
-				}
+			if versionFile {
+				stamp, err = s3a.patchVersionFile(owner, entryUnchanged(read), extendedPatch(dir, read, resp.Entry))
+			}
+			// A filer that predates transactions takes an UpdateEntry.
+			if !versionFile || status.Code(err) == codes.Unimplemented {
 				var updated *filer_pb.UpdateEntryResponse
-				updated, err = filer_pb.UpdateEntryWithResponse(context.Background(), client, update)
+				updated, err = filer_pb.UpdateEntryWithResponse(context.Background(), client, &filer_pb.UpdateEntryRequest{
+					Directory: dir,
+					Entry:     resp.Entry,
+					Condition: entryUnchanged(read),
+				})
 				stamp = updated.GetLogTsNs()
 			}
 			switch status.Code(err) {
@@ -136,18 +137,17 @@ func entryUnchanged(read *filer_pb.Entry) *filer_pb.WriteCondition {
 	}}}
 }
 
-// patchVersionFile brings the extended attributes of a version file in dir, and
-// the WORM stamp a retention sets, from those of read to those of changed, in a
-// transaction on the owner of the object, while the file is still as read.
-// Otherwise the error is FailedPrecondition. It returns the filer's stamp of the
-// update.
-func (s3a *S3ApiServer) patchVersionFile(owner pb.ServerAddress, dir string, read, changed *filer_pb.Entry) (logTsNs int64, err error) {
-	return patchAnswer(s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{
-		LockKey: dir + "/" + read.Name,
+// patchVersionFile applies patch to a version file in a transaction on the filer
+// that owns the object, while condition, if any, holds on the file. Otherwise the
+// error is FailedPrecondition. Without an owner it is sent to the current filer,
+// which forwards it. It returns the filer's stamp of the update.
+func (s3a *S3ApiServer) patchVersionFile(owner pb.ServerAddress, condition *filer_pb.WriteCondition, patch *filer_pb.ObjectMutation) (logTsNs int64, err error) {
+	return patchAnswer(s3a.objectTxnOnFiler(context.Background(), owner, &filer_pb.ObjectTransactionRequest{
+		LockKey: patch.Directory + "/" + patch.Name,
 		// as objectRouteKey, which the owner comes from: the versions of "dir/" are in "dir/.versions"
-		RouteKey:  objectWriteRouteKeyPrefix + strings.TrimSuffix(strings.TrimSuffix(dir, s3_constants.VersionsFolder), "/"),
-		Condition: entryUnchanged(read),
-		Mutations: []*filer_pb.ObjectMutation{extendedPatch(dir, read, changed)},
+		RouteKey:  objectWriteRouteKeyPrefix + strings.TrimSuffix(strings.TrimSuffix(patch.Directory, s3_constants.VersionsFolder), "/"),
+		Condition: condition,
+		Mutations: []*filer_pb.ObjectMutation{patch},
 	}))
 }
 
@@ -180,7 +180,7 @@ func patchAnswer(resp *filer_pb.ObjectTransactionResponse, err error) (int64, er
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
 		return 0, status.Error(codes.FailedPrecondition, resp.Error)
 	case resp.Error != "":
-		return 0, errors.New(resp.Error)
+		return 0, transactionError(resp)
 	}
 	return resp.LogTsNs, nil
 }

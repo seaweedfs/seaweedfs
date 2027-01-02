@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -133,6 +134,54 @@ func TestTrustPolicyDeniesATokenWithAnEmptyClaim(t *testing.T) {
 			err = m.ValidateTrustPolicyForWebIdentity(ctx, "arn:aws:iam:::role/app", signed, nil)
 			assert.Equal(t, tc.allowed, err == nil, "%s on %s: %v", name, key, err)
 		}
+	}
+}
+
+// A condition compares a claim with the text it has in the token, a number with all of its digits.
+func TestTrustPolicySeesClaimsAsTheyAre(t *testing.T) {
+	ctx := context.Background()
+	m := setupIntegratedIAMSystem(t)
+	const issuer = "https://idp.example"
+	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"iss": issuer, "sub": "user", "id": 20240815, "account": int64(9007199254740993), "million": json.Number("1e6"), "half": 0.5,
+		"staff": true, "ids": []interface{}{7, "x", map[string]int{"a": 1}}, "access": map[string]interface{}{"roles": []string{"editor"}},
+		"levels":  map[string]interface{}{"a": []interface{}{json.Number("7.0"), json.Number("1e6"), int64(9007199254740993)}},
+		"hex":     "0x1p53",
+		"nothing": nil, "aud": []interface{}{"app", 9},
+	}).SignedString([]byte("key"))
+	require.NoError(t, err)
+	for condition, denied := range map[string]bool{
+		`"StringEquals":{"oidc:id":["4711","20240815"]}`:                        true,
+		`"StringEquals":{"oidc:id":20240815}`:                                   true,
+		`"StringEquals":{"idp.example:id":"20240815"}`:                          true,
+		`"StringLike":{"oidc:id":"2024*"}`:                                      true,
+		`"StringNotEquals":{"oidc:id":"20240815"}`:                              false,
+		`"NumericGreaterThan":{"oidc:id":"20240814"}`:                           true,
+		`"StringEquals":{"oidc:account":"9007199254740993"}`:                    true,
+		`"StringEquals":{"oidc:account":"9007199254740992"}`:                    false,
+		`"StringEquals":{"oidc:account":9007199254740993}`:                      true,
+		`"StringNotEquals":{"oidc:account":9007199254740993}`:                   false,
+		`"StringEquals":{"oidc:million":"1000000"}`:                             true,
+		`"StringEquals":{"oidc:half":"0.5"}`:                                    true,
+		`"StringEquals":{"oidc:staff":"true"}`:                                  true,
+		`"Bool":{"oidc:staff":"true"}`:                                          true,
+		`"StringEquals":{"oidc:ids":"7"}`:                                       true,
+		`"ForAllValues:StringEquals":{"oidc:ids":["7","x"]}`:                    false,
+		`"ForAllValues:StringEquals":{"oidc:ids":["7","x","{\"a\":1}"]}`:        true,
+		`"StringLike":{"oidc:access":"*\"editor\"*"}`:                           true,
+		`"StringEquals":{"oidc:levels":"{\"a\":[7,1000000,9007199254740993]}"}`: true,
+		`"StringEquals":{"oidc:hex":9007199254740992}`:                          false,
+		`"Null":{"oidc:nothing":"true"}`:                                        true,
+		`"StringEquals":{"oidc:aud":"app"}`:                                     true,
+		`"StringEquals":{"oidc:aud":"9"}`:                                       true,
+	} {
+		var trust policy.PolicyDocument
+		require.NoError(t, json.Unmarshal([]byte(`{"Version":"2012-10-17","Statement":[
+			{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"},
+			{"Effect":"Deny","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{`+condition+`}}]}`), &trust))
+		require.NoError(t, m.CreateRole(ctx, "", "app", &RoleDefinition{TrustPolicy: &trust}))
+		err := m.ValidateTrustPolicyForWebIdentity(ctx, "arn:aws:iam:::role/app", signed, nil)
+		assert.Equal(t, denied, err != nil, "%s: %v", condition, err)
 	}
 }
 

@@ -89,7 +89,10 @@ var cmdFilerRemoteGateway = &Command{
 	In a versioned bucket every version is written to the object's key, so the
 	remote keeps earlier versions only when versioning is enabled on it. A delete
 	marker over a version with a legal hold or retention keeps the remote object
-	until a later change to that version releases the lock.
+	until a later change to that version releases the lock. An object that came
+	from the remote is the null version of its key: while it has a legal hold or
+	retention, newer versions are not written to the remote, and the latest one is
+	after a later change to the null version releases the lock.
 
 `,
 }
@@ -126,6 +129,7 @@ func runFilerRemoteGateway(cmd *Command, args []string) bool {
 	// read filer remote storage mount mappings
 	if detectErr := remoteGatewayOptions.collectRemoteStorageConf(); detectErr != nil {
 		fmt.Fprintf(os.Stderr, "read mount info: %v\n", detectErr)
+		SetCommandExitStatus(1)
 		return true
 	}
 

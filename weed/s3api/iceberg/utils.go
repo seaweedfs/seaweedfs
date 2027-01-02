@@ -1,9 +1,11 @@
 package iceberg
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -92,11 +94,7 @@ func parseS3Location(location string) (bucketName, tablePath string, err error) 
 }
 
 func tableLocationFromMetadataLocation(metadataLocation string) string {
-	trimmed := strings.TrimSuffix(metadataLocation, "/")
-	if idx := strings.LastIndex(trimmed, "/metadata/"); idx != -1 {
-		return trimmed[:idx]
-	}
-	return trimmed
+	return s3tables.LocationRoot(s3tables.FormatIceberg, metadataLocation)
 }
 
 // legacyTableUUID stands in for the UUID of a table whose record carries
@@ -119,7 +117,7 @@ func legacyTableSchema(getResp s3tables.GetTableResponse) *iceberg.Schema {
 
 // accessDelegationHeader is how a client asks the catalog to hand back storage
 // credentials along with the table metadata.
-const accessDelegationHeader = "X-Iceberg-Access-Delegation"
+const accessDelegationHeader = s3_constants.IcebergAccessDelegation
 
 // wantsVendedCredentials reports whether the client asked for vended
 // credentials. The header carries a comma-separated list of mechanisms.
@@ -509,4 +507,27 @@ func withDefaultNamespaceLocation(properties map[string]string, bucket string, n
 		properties[namespaceLocationProperty] = def
 	}
 	return properties
+}
+
+// readBody reads a request's body and refuses one that is too large, or whose
+// schemas would take far more memory than the body.
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s3tables.MaxRequestBodySize))
+	if err != nil {
+		return nil, err
+	}
+	return body, s3tables.CheckMetadataNesting(body)
+}
+
+func decodeBody(w http.ResponseWriter, r *http.Request, into any) error {
+	body, err := readBody(w, r)
+	if err != nil {
+		return err
+	}
+	return decodeJSON(body, into)
+}
+
+// decodeJSON decodes the first JSON value in body.
+func decodeJSON(body []byte, into any) error {
+	return json.NewDecoder(bytes.NewReader(body)).Decode(into)
 }
