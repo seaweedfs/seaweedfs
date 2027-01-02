@@ -722,11 +722,11 @@ pub async fn delete_ec_shard_needle_distributed(
         local_shards,
         data_shards,
         encode_ts_ns,
-        refreshed_at,
+        lookup_failed,
         cached_locations,
     ) = locate_for_delete(state, vid, needle_id, |ecv, interval| {
         let (shard_id, _) = ecv.interval_to_shard_id_and_offset(interval);
-        let (cached_locations, refreshed_at) = ecv.shard_locations_snapshot();
+        let (cached_locations, _) = ecv.shard_locations_snapshot();
         (
             shard_id,
             ecv.collection.clone(),
@@ -735,7 +735,7 @@ pub async fn delete_ec_shard_needle_distributed(
             local_shard_ids(ecv),
             ecv.data_shards as usize,
             ecv.encode_ts_ns,
-            refreshed_at,
+            ecv.delete_lookup_failed_within(EC_SHARD_LOOKUP_TIMEOUT),
             cached_locations,
         )
     })
@@ -747,25 +747,33 @@ pub async fn delete_ec_shard_needle_distributed(
         needle_id,
     };
 
-    // Holder addresses come from the same staleness-gated cache as the read
-    // path: a master LookupEcVolume only when due, merged on a complete reply.
+    // Reads find a shard that moved, or make up for it. The delete has to reach
+    // its holder of today: the former one takes it too while it has other shards.
     let mut locations = cached_locations;
-    if claim_shard_locations_refresh(
-        state,
-        vid,
-        &locations,
-        refreshed_at,
-        data_shards,
-        total_shards as usize,
-    ) {
-        match cached_lookup_ec_shard_locations(state, vid).await {
+    if !local_shards.contains(&primary_shard_id) && !lookup_failed {
+        let lookup = cached_lookup_ec_shard_locations(state, vid);
+        let reply = tokio::time::timeout(EC_SHARD_LOOKUP_TIMEOUT, lookup)
+            .await
+            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+        match reply {
             Ok(fresh) => {
-                match write_back_shard_locations(state, vid, fresh, data_shards, encode_ts_ns) {
-                    Some(merged) => locations = merged,
-                    None => mark_shard_locations_stale(state, vid),
+                if let Some(merged) =
+                    write_back_shard_locations(state, vid, fresh, data_shards, encode_ts_ns)
+                {
+                    locations = merged;
                 }
             }
-            Err(_) => mark_shard_locations_stale(state, vid),
+            Err(e) => {
+                tracing::warn!(
+                    "locate ec volume {} for a delete: {} — using cached locations",
+                    vid.0,
+                    e
+                );
+                let store = state.store.read().unwrap();
+                if let Some(ecv) = store.find_ec_volume(vid) {
+                    ecv.note_delete_lookup_failed();
+                }
+            }
         }
     }
 
