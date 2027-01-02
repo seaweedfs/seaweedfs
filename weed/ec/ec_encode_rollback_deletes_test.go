@@ -19,21 +19,36 @@ import (
 // encodingVolumeServer has the original, readonly, beside its mounted shards.
 type encodingVolumeServer struct {
 	decodingVolumeServer
-	writable bool
+	writable     bool
+	takesDeletes bool
 }
 
 func (s *encodingVolumeServer) VolumeMarkWritable(context.Context, *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.writable = true
+	s.writable, s.takesDeletes = true, true
 	return &volume_server_pb.VolumeMarkWritableResponse{}, nil
 }
 
-// BatchDelete reaches the original only when its shards are gone and it is writable.
+// VolumeMarkReadonly relaxes the mark of the encode only when it is persisted.
+func (s *encodingVolumeServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if req.Persist || !req.CanDelete {
+		s.writable, s.takesDeletes = false, req.CanDelete
+	}
+	return &volume_server_pb.VolumeMarkReadonlyResponse{}, nil
+}
+
+// BatchDelete reaches the original only when its shards are gone. A delete that
+// is repeated while it takes writes could hit a file that was uploaded again.
 func (s *encodingVolumeServer) BatchDelete(_ context.Context, req *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.purged && s.writable {
+	if !s.takesDeletes || s.writable {
+		return &volume_server_pb.BatchDeleteResponse{Results: []*volume_server_pb.DeleteResult{{FileId: req.FileIds[0], Error: "not a deletes-only volume"}}}, nil
+	}
+	if s.purged {
 		s.unsynced = append(s.unsynced, req.FileIds...)
 		if req.Fsync {
 			s.deleted, s.unsynced = append(s.deleted, s.unsynced...), nil
@@ -108,5 +123,27 @@ func TestFailedEcEncodeReportsTheDeletesItCannotRepeat(t *testing.T) {
 	rollbackFailedEcEncode(env, &out, []needle.VolumeId{5}, map[needle.VolumeId]string{5: ""}, map[needle.VolumeId][]wdclient.Location{5: down}, nil, 1)
 	if !strings.Contains(out.String(), "2 files deleted during the encode are back there") {
 		t.Errorf("nothing said of the deletes that were not repeated: %s", out.String())
+	}
+}
+
+// The shards take deletes also when the original took none before the encode.
+func TestFailedEcEncodeRepeatsDeletesInAVolumeThatTookNone(t *testing.T) {
+	server := &encodingVolumeServer{decodingVolumeServer: decodingVolumeServer{journal: []types.NeedleId{2}, mounted: true}}
+	env, topology := startDecodingVolumeServer(t, server)
+	node := topology.DataCenterInfos[0].RackInfos[0].DataNodeInfos[0]
+	node.DiskInfos[""].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 5}}
+	locations := []wdclient.Location{{Url: node.Id, GrpcPort: int(node.GrpcPort)}}
+	env.FetchTopology = func(time.Duration) (*master_pb.TopologyInfo, uint64, error) { return topology, 1024, nil }
+	env.GetVolumeLocations = func(uint32) ([]wdclient.Location, bool) { return locations, true }
+
+	var out bytes.Buffer
+	marks := savedMarks{"5-" + node.Id: false}
+	rollbackFailedEcEncode(env, &out, []needle.VolumeId{5}, map[needle.VolumeId]string{5: ""}, map[needle.VolumeId][]wdclient.Location{5: locations}, marks, 1)
+	slices.Sort(server.deleted)
+	if got := slices.Compact(server.deleted); len(got) != 2 {
+		t.Errorf("deleted in the original: %v, want 2 files: %s", got, out.String())
+	}
+	if server.writable || server.takesDeletes {
+		t.Error("the read-only mark that the volume had before was not put back")
 	}
 }

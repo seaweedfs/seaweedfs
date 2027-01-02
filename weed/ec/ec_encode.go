@@ -2,6 +2,7 @@ package ec
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -248,14 +249,10 @@ func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.Volum
 				fmt.Fprintf(writer, "rollback: volume %d on %s was read-only before and stays so, until volume.mark -writable\n", vid, l.Url)
 			}
 			ewg.Add(func() error {
-				if err := restoreVolumeReplica(env.GrpcDialOption, vid, l, marks); err != nil {
-					err = fmt.Errorf("restore volume %d on %s: %w", vid, l.Url, err)
-					if n := len(deleted[vid]); n > 0 {
-						err = fmt.Errorf("%w; %d files deleted during the encode are back there", err, n)
-					}
-					return err
+				if err := restoreVolumeReplica(env.GrpcDialOption, vid, l, marks, deleted[vid]); err != nil {
+					return fmt.Errorf("restore volume %d on %s: %w", vid, l.Url, err)
 				}
-				return deleteJournaledNeedles(env.GrpcDialOption, l.ServerAddress(), vid, deleted[vid])
+				return nil
 			})
 		}
 	}
@@ -344,15 +341,11 @@ func readSavedMarks(env *Env, locations map[needle.VolumeId][]wdclient.Location,
 // read-only mark it had: the encode may have replaced or lost that. A volume
 // server that is started again after it made the shards loads those, and not
 // the volume beside them. Without the shards nothing serves the volume then, so
-// it is mounted.
-func restoreVolumeReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, location wdclient.Location, marks savedMarks) error {
+// it is mounted. The deletes are repeated before it takes writes, as a file can
+// be uploaded again under the same id.
+func restoreVolumeReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, location wdclient.Location, marks savedMarks, deleted map[types.NeedleId]struct{}) error {
 	server := location.ServerAddress()
-	if exists, err := volume_move.NewMover(grpcDialOption).ProbeVolume(context.Background(), vid, server); err == nil && !exists {
-		if err := mountVolume(grpcDialOption, server, vid); err != nil {
-			return err
-		}
-	}
-	if canDelete, marked := marks[fmt.Sprintf("%d-%s", vid, location.Url)]; marked {
+	markReadonly := func(canDelete bool) error {
 		return operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
 			_, err := client.VolumeMarkReadonly(context.Background(), &volume_server_pb.VolumeMarkReadonlyRequest{
 				VolumeId: uint32(vid), Persist: true, CanDelete: canDelete,
@@ -360,7 +353,29 @@ func restoreVolumeReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, l
 			return err
 		})
 	}
-	return markVolumeReplicaWritable(context.Background(), grpcDialOption, vid, location, true, false)
+	var mountErr, deleteErr error
+	if exists, err := volume_move.NewMover(grpcDialOption).ProbeVolume(context.Background(), vid, server); err == nil && !exists {
+		mountErr = mountVolume(grpcDialOption, server, vid)
+	}
+	if len(deleted) > 0 {
+		deleteErr = mountErr
+		if deleteErr == nil {
+			deleteErr = markReadonly(true)
+		}
+		if deleteErr == nil {
+			deleteErr = deleteJournaledNeedles(grpcDialOption, server, vid, deleted)
+		}
+		if deleteErr != nil {
+			deleteErr = fmt.Errorf("%d files deleted during the encode are back there: %w", len(deleted), deleteErr)
+		}
+	}
+	if mountErr != nil {
+		return cmp.Or(deleteErr, mountErr)
+	}
+	if canDelete, marked := marks[fmt.Sprintf("%d-%s", vid, location.Url)]; marked {
+		return errors.Join(deleteErr, markReadonly(canDelete))
+	}
+	return errors.Join(deleteErr, markVolumeReplicaWritable(context.Background(), grpcDialOption, vid, location, true, false))
 }
 
 func checkEcEncodeCapacity(topologyInfo *master_pb.TopologyInfo, volumeCount int, diskType types.DiskType, collectionForMessage string) error {
