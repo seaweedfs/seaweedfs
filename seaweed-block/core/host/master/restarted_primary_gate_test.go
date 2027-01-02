@@ -8,6 +8,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/adapter"
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
+	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
@@ -268,6 +269,32 @@ func testContinuedWhileAReplicaIsSilent(t *testing.T, seed func(t *testing.T, h 
 	}
 }
 
+// A master that starts while a replica is away never had a snapshot of the
+// volume. It learns from the placement which server to ask for the primary.
+func TestARestartedPrimaryIsContinuedByAMasterStartedWhileAReplicaIsSilent(t *testing.T) {
+	h := newBootGraceMaster(t, Config{})
+	defer closeTestMaster(t, h)
+	h.probeSlots.mu.Lock()
+	h.probeSlots.m = nil // as in a new process
+	h.probeSlots.mu.Unlock()
+	h.SetPromotionEvidenceProvider(h.NewRoundPromotionEvidenceProvider("sync_quorum", nil))
+	for _, server := range []string{"node-a", "node-b"} {
+		roundNode(t, h.probeHub, server, func(m *control.ProbeRound) *control.ProbeAnswer {
+			a := readyAnswer(server)(m)
+			a.ReplicaReady, a.AckProfile = m.GetReplicaId() != "r1", "sync_quorum"
+			return a
+		})
+	}
+	ingestRF3Incarnations(t, h, restarting, readySlot("r2-a"), silent)
+	if res, err := h.RunLifecycleProductTick(); err != nil || res.PromotionProbes != 1 || res.PublishedAsks != 2 { // one is the snapshot itself
+		t.Fatalf("%+v, %v; want r1-b continued", res, err)
+	}
+	line := waitLossLine(t, h.Publisher(), "vol-rf3", func(l authority.AuthorityBasis) bool { return l.Epoch != 1 })
+	if line.ReplicaID != "r1" || line.Epoch != 2 || line.Incarnation != "r1-b" {
+		t.Fatalf("the line after the restart: %+v; want r1@2 for the process r1-b", line)
+	}
+}
+
 // A replica that takes over now goes before the restarted primary. Where none
 // does, that primary is continued, whatever the reason.
 func TestARestartedPrimaryIsContinuedUnlessAReplicaTakesOver(t *testing.T) {
@@ -290,6 +317,7 @@ func TestARestartedPrimaryIsContinuedUnlessAReplicaTakesOver(t *testing.T) {
 		{name: "it is not eligible", expired: true, want: "r1", fences: 1, spec: true, r2: reportOfR2("node-b", func(s *authority.SlotFact) { s.Eligible = false })},
 		{name: "it is withdrawn", expired: true, want: "r1", fences: 1, spec: true, r2: reportOfR2("node-b", func(s *authority.SlotFact) { s.Withdrawn = true })},
 		{name: "it reports no address", expired: true, want: "r1", fences: 1, spec: true, r2: reportOfR2("node-b", func(s *authority.SlotFact) { s.CtrlAddr = "" })},
+		{name: "it does not report that it can be the primary", expired: true, want: "r1", fences: 1, spec: true, r2: reportOfR2("node-b", func(s *authority.SlotFact) { s.ReadyForPrimary = false })},
 		{name: "it does not answer the fencing round", edit: func(p *ownProbe) { p.fenceSilent = true }, expired: true, want: "r1", fences: 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {

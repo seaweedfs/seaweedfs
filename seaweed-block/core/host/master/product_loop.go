@@ -1017,6 +1017,7 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 			}
 		}
 		out.probes++
+		h.noteSlotServers(vol.VolumeID, vol.Slots) // a master that started while a replica is away has no snapshot of it
 		asked, _ := h.freshCurrentSlot(vol.VolumeID, current.ReplicaID)
 		result, probeOK := h.probePromotionCandidatesCurrent(vol.VolumeID, current, candidates)
 		if why := h.inCreationPhase(vol.VolumeID, current, answerOf(result, probeOK)); why != "" {
@@ -1104,6 +1105,7 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 			target, ok := chooseAllowedPromotionTarget(vol, result, allowed)
 			if ok && (target.DataAddr == "" || target.CtrlAddr == "") {
 				target, ok = reported(replicaIndex(vol.Slots, target.ReplicaID))
+				ok = ok && target.ReadyForPrimary
 			}
 			if !ok {
 				h.noteFencePending(vol.VolumeID, current.Epoch+1)
