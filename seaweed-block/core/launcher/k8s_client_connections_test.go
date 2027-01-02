@@ -3,6 +3,8 @@ package launcher
 import (
 	"context"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -147,6 +149,8 @@ func TestAPassThatFailsIsFollowedByANewConnection(t *testing.T) {
 // next request still goes over a new connection.
 func TestAnAcceptedAnswerThatStopsIsFollowedByANewConnection(t *testing.T) {
 	identity := DeploymentIdentity{Namespace: "default", Name: "vol", UID: "u", ResourceVersion: "1"}
+	manifest := RenderedManifest{Name: "vol", YAML: []byte("kind: Deployment\nmetadata:\n  name: vol\n  namespace: default\n")}
+	codes := map[string]int{"create": http.StatusCreated, "create one that exists": http.StatusConflict}
 	for name, request := range map[string]func(*KubernetesDeploymentClient) error{
 		"list": func(c *KubernetesDeploymentClient) error {
 			_, err := c.ListBlockVolumeDeployments(context.Background(), "default")
@@ -155,11 +159,23 @@ func TestAnAcceptedAnswerThatStopsIsFollowedByANewConnection(t *testing.T) {
 		"delete": func(c *KubernetesDeploymentClient) error {
 			return c.DeleteDeployment(context.Background(), identity)
 		},
+		"create": func(c *KubernetesDeploymentClient) error {
+			return c.CreateDeployment(context.Background(), manifest)
+		},
+		"create one that exists": func(c *KubernetesDeploymentClient) error {
+			if err := c.CreateDeployment(context.Background(), manifest); !errors.Is(err, ErrDeploymentExists) {
+				return fmt.Errorf("err=%v, want ErrDeploymentExists", err)
+			}
+			return nil
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var failing atomic.Bool
 			connections, _ := apiServer(t, func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = w.Write([]byte(`{"items":[]}`))
+				if code := codes[name]; code != 0 && failing.Load() {
+					w.WriteHeader(code)
+				}
+				_, _ = w.Write([]byte(`{"items":[],"reason":"AlreadyExists"}`))
 				if failing.Load() {
 					w.(http.Flusher).Flush()
 					panic(http.ErrAbortHandler)

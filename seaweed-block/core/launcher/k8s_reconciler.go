@@ -36,8 +36,11 @@ type DeploymentIdentity struct {
 // change too. The next pass looks again.
 var ErrNotTheListed = errors.New("launcher: not the Deployment that was listed")
 
+// ErrDeploymentExists: the Deployment was not made, as there is one of its name.
+var ErrDeploymentExists = errors.New("launcher: a Deployment of this name exists that was not in the list")
+
 type DeploymentClient interface {
-	ApplyDeployment(context.Context, RenderedManifest) error
+	CreateDeployment(context.Context, RenderedManifest) error
 	DeleteDeployment(context.Context, DeploymentIdentity) error
 }
 
@@ -63,15 +66,18 @@ type ReconcileDeploymentAction struct {
 	Reason    string
 }
 
-// ReconcileBlockVolumeDeployments applies desired generated blockvolume
+// ReconcileBlockVolumeDeployments creates desired generated blockvolume
 // Deployments that do not exist, and deletes the ones in Delete that are clearly
 // owned by the Seaweed Block launcher identity contract. One that exists and is
-// not desired stays: that is no reason to delete it.
+// not desired stays: that is no reason to delete it. One that is there by the
+// time of the create stays as it is too. The rest of the pass is done then, and
+// the error names it: the next list has it, or its labels are not ours.
 func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeploymentsInput) (ReconcileDeploymentsResult, error) {
 	if in.Client == nil {
 		return ReconcileDeploymentsResult{}, fmt.Errorf("launcher: deployment client is required")
 	}
 	var result ReconcileDeploymentsResult
+	var exist []error
 	existingByKey := make(map[string]DeploymentIdentity, len(in.Existing))
 	for _, existing := range in.Existing {
 		existingByKey[deploymentKey(existing)] = existing
@@ -104,8 +110,12 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 			})
 			continue
 		}
-		if err := in.Client.ApplyDeployment(ctx, manifest); err != nil {
-			return result, fmt.Errorf("launcher: apply %s: %w", manifest.Name, err)
+		if err := in.Client.CreateDeployment(ctx, manifest); errors.Is(err, ErrDeploymentExists) {
+			result.Skipped++
+			exist = append(exist, fmt.Errorf("launcher: create %s: %w", manifest.Name, err))
+			continue
+		} else if err != nil {
+			return result, errors.Join(append(exist, fmt.Errorf("launcher: create %s: %w", manifest.Name, err))...)
 		}
 		result.Applied++
 		result.Actions = append(result.Actions, ReconcileDeploymentAction{
@@ -132,7 +142,7 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 			result.Skipped++
 			continue
 		} else if err != nil {
-			return result, fmt.Errorf("launcher: delete %s/%s: %w", existing.Namespace, existing.Name, err)
+			return result, errors.Join(append(exist, fmt.Errorf("launcher: delete %s/%s: %w", existing.Namespace, existing.Name, err))...)
 		}
 		result.Deleted++
 		result.Actions = append(result.Actions, ReconcileDeploymentAction{
@@ -142,7 +152,7 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 			Reason:    "stale-owned",
 		})
 	}
-	return result, nil
+	return result, errors.Join(exist...)
 }
 
 // SortLive sorts the live Deployments of namespace: those that are as planned,

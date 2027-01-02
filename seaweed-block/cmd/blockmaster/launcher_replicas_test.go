@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/launcher"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
+	"gopkg.in/yaml.v3"
 )
 
 // launcherLeavesUnknownVolumes runs launcher passes for a master on an older
@@ -41,8 +42,13 @@ func launcherLeavesUnknownVolumes(t *testing.T, h *master.Host, f flags) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
 		case http.MethodDelete:
 			delete(running, name)
-		case http.MethodPatch:
-			running[name] = "pvc-a"
+		case http.MethodPost:
+			var d struct{ Metadata struct{ Name string } }
+			if err := yaml.NewDecoder(req.Body).Decode(&d); err != nil {
+				t.Error(err)
+			}
+			running[strings.TrimPrefix(d.Metadata.Name, prefix)] = "pvc-a"
+			w.WriteHeader(http.StatusCreated)
 		}
 	}))
 	defer server.Close()

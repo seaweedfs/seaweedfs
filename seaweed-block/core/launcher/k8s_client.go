@@ -171,22 +171,46 @@ func (c *KubernetesDeploymentClient) ListBlockVolumeDeployments(ctx context.Cont
 	return identities, nil
 }
 
-func (c *KubernetesDeploymentClient) ApplyDeployment(ctx context.Context, manifest RenderedManifest) error {
+// CreateDeployment makes the Deployment. If one of its name is there, that one
+// stays as it is and the error is ErrDeploymentExists.
+func (c *KubernetesDeploymentClient) CreateDeployment(ctx context.Context, manifest RenderedManifest) error {
 	identity, err := DecodeRenderedDeploymentIdentity(manifest)
 	if err != nil {
 		return err
 	}
-	endpoint := c.apiPath(identity.Namespace, "deployments/"+url.PathEscape(identity.Name))
+	endpoint := c.apiPath(identity.Namespace, "deployments")
 	q := endpoint.Query()
 	q.Set("fieldManager", c.fieldManager)
-	q.Set("force", "true")
+	q.Set("fieldValidation", "Strict") // or the API drops a field that it does not know
 	endpoint.RawQuery = q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint.String(), bytes.NewReader(manifest.YAML))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(manifest.YAML))
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/apply-patch+yaml")
-	return c.do(req, http.StatusOK, http.StatusCreated)
+	req.Header.Set("Content-Type", "application/yaml")
+	resp, err := c.send(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusCreated:
+		c.finish(resp)
+		return nil
+	case http.StatusConflict:
+		// A quota that is being changed is a 409 too, with another reason.
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		var status struct{ Reason string }
+		if json.Unmarshal(raw, &status) == nil && status.Reason == "AlreadyExists" {
+			c.finish(resp)
+			return ErrDeploymentExists
+		}
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(raw), resp.Body), resp.Body}
+	}
+	return c.responseError(resp)
 }
 
 // DeleteDeployment deletes the Deployment only as it was listed: the same one
@@ -244,21 +268,6 @@ func (c *KubernetesDeploymentClient) doJSON(req *http.Request, want int, out any
 	}
 	c.finish(resp)
 	return nil
-}
-
-func (c *KubernetesDeploymentClient) do(req *http.Request, want ...int) error {
-	resp, err := c.send(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	for _, code := range want {
-		if resp.StatusCode == code {
-			c.finish(resp)
-			return nil
-		}
-	}
-	return c.responseError(resp)
 }
 
 func (c *KubernetesDeploymentClient) send(req *http.Request) (*http.Response, error) {
