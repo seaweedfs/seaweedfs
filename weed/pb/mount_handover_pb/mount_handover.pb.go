@@ -351,7 +351,9 @@ type Identity struct {
 	// root's permission bits go with it. Empty if there is none.
 	RootAcl []byte `protobuf:"bytes,10,opt,name=root_acl,json=rootAcl,proto3" json:"root_acl,omitempty"`
 	// the last round of renewals of its routed locks: the next one is later
-	PosixRound    int64 `protobuf:"varint,11,opt,name=posix_round,json=posixRound,proto3" json:"posix_round,omitempty"`
+	PosixRound int64 `protobuf:"varint,11,opt,name=posix_round,json=posixRound,proto3" json:"posix_round,omitempty"`
+	// the log position of its last own change, for the next holders of its locks
+	OwnChangeTsNs int64 `protobuf:"varint,12,opt,name=own_change_ts_ns,json=ownChangeTsNs,proto3" json:"own_change_ts_ns,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -459,6 +461,13 @@ func (x *Identity) GetRootAcl() []byte {
 func (x *Identity) GetPosixRound() int64 {
 	if x != nil {
 		return x.PosixRound
+	}
+	return 0
+}
+
+func (x *Identity) GetOwnChangeTsNs() int64 {
+	if x != nil {
+		return x.OwnChangeTsNs
 	}
 	return 0
 }
@@ -2024,7 +2033,7 @@ const file_mount_handover_proto_rawDesc = "" +
 	"removedDir\x12F\n" +
 	"\rcontent_error\x18\x0f \x01(\v2\x1f.mount_handover_pb.ContentErrorH\x00R\fcontentError\x12*\n" +
 	"\x03end\x18d \x01(\v2\x16.mount_handover_pb.EndH\x00R\x03endB\x06\n" +
-	"\x04body\"\x8c\x03\n" +
+	"\x04body\"\xb5\x03\n" +
 	"\bIdentity\x12\x1d\n" +
 	"\n" +
 	"mount_root\x18\x01 \x01(\tR\tmountRoot\x12\x1c\n" +
@@ -2040,7 +2049,8 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\broot_acl\x18\n" +
 	" \x01(\fR\arootAcl\x12\x1f\n" +
 	"\vposix_round\x18\v \x01(\x03R\n" +
-	"posixRound\"\xeb\x01\n" +
+	"posixRound\x12'\n" +
+	"\x10own_change_ts_ns\x18\f \x01(\x03R\rownChangeTsNs\"\xeb\x01\n" +
 	"\x05Inode\x12\x14\n" +
 	"\x05inode\x18\x01 \x01(\x04R\x05inode\x12\x18\n" +
 	"\anlookup\x18\x02 \x01(\x04R\anlookup\x12\x12\n" +

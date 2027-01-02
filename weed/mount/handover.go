@@ -121,7 +121,7 @@ func (wfs *WFS) handoverMountOptions() *handoverMountOptions {
 	sort.Strings(filers)
 	return &handoverMountOptions{
 		Writeback:   wfs.option.WritebackCache,
-		RoutedLocks: wfs.crossMountLocks(),
+		RoutedLocks: wfs.lockClient != nil,
 		NfsExport:   wfs.exportedHandles != nil,
 		Filers:      filers,
 

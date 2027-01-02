@@ -62,6 +62,8 @@ message Identity {
     bytes root_acl = 10;
     // the last round of renewals of its routed locks: the next one is later
     int64 posix_round = 11;
+    // the log position of its last own change, for the next holders of its locks
+    int64 own_change_ts_ns = 12;
 }
 
 message Inode {

@@ -2514,7 +2514,11 @@ type PosixLockRequest struct {
 	// round names the round of renewals that a KEEP_ALIVE of a leased session belongs
 	// to, and increases from one to the next. A key's lease lasts until whole rounds
 	// left it out, however long they take.
-	Round         int64 `protobuf:"varint,8,opt,name=round,proto3" json:"round,omitempty"`
+	Round int64 `protobuf:"varint,8,opt,name=round,proto3" json:"round,omitempty"`
+	// changed_ts_ns comes with a write lock that is given up, by an unlock, a
+	// release or a read lock in its place: the log position of the newest
+	// metadata change that the session has made.
+	ChangedTsNs   int64 `protobuf:"varint,9,opt,name=changed_ts_ns,json=changedTsNs,proto3" json:"changed_ts_ns,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2605,11 +2609,22 @@ func (x *PosixLockRequest) GetRound() int64 {
 	return 0
 }
 
+func (x *PosixLockRequest) GetChangedTsNs() int64 {
+	if x != nil {
+		return x.ChangedTsNs
+	}
+	return 0
+}
+
 type PosixLockResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Granted       bool                   `protobuf:"varint,1,opt,name=granted,proto3" json:"granted,omitempty"`                            // for TRY_LOCK: whether the lock was granted
-	HasConflict   bool                   `protobuf:"varint,2,opt,name=has_conflict,json=hasConflict,proto3" json:"has_conflict,omitempty"` // whether conflict is populated
-	Conflict      *PosixLockRange        `protobuf:"bytes,3,opt,name=conflict,proto3" json:"conflict,omitempty"`                           // the blocking lock (TRY_LOCK conflict / GET_LK result)
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Granted     bool                   `protobuf:"varint,1,opt,name=granted,proto3" json:"granted,omitempty"`                            // for TRY_LOCK: whether the lock was granted
+	HasConflict bool                   `protobuf:"varint,2,opt,name=has_conflict,json=hasConflict,proto3" json:"has_conflict,omitempty"` // whether conflict is populated
+	Conflict    *PosixLockRange        `protobuf:"bytes,3,opt,name=conflict,proto3" json:"conflict,omitempty"`                           // the blocking lock (TRY_LOCK conflict / GET_LK result)
+	// after_ts_ns comes with a granted lock: the newest changed_ts_ns another
+	// session has lately left on key. What was done under the lock before is
+	// visible to a holder that has followed the metadata log up to there.
+	AfterTsNs     int64 `protobuf:"varint,4,opt,name=after_ts_ns,json=afterTsNs,proto3" json:"after_ts_ns,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2663,6 +2678,13 @@ func (x *PosixLockResponse) GetConflict() *PosixLockRange {
 		return x.Conflict
 	}
 	return nil
+}
+
+func (x *PosixLockResponse) GetAfterTsNs() int64 {
+	if x != nil {
+		return x.AfterTsNs
+	}
+	return 0
 }
 
 // ObjectTransactionBatch applies several object transactions in one round trip,
@@ -9305,7 +9327,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x03sid\x18\x04 \x01(\x04R\x03sid\x12\x14\n" +
 	"\x05owner\x18\x05 \x01(\x04R\x05owner\x12\x10\n" +
 	"\x03pid\x18\x06 \x01(\rR\x03pid\x12\x19\n" +
-	"\bis_flock\x18\a \x01(\bR\aisFlock\"\x97\x02\n" +
+	"\bis_flock\x18\a \x01(\bR\aisFlock\"\xbb\x02\n" +
 	"\x10PosixLockRequest\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x19\n" +
 	"\bis_moved\x18\x02 \x01(\bR\aisMoved\x12%\n" +
@@ -9314,11 +9336,13 @@ const file_filer_proto_rawDesc = "" +
 	"\x05locks\x18\x05 \x03(\v2\x18.filer_pb.PosixLockRangeR\x05locks\x12#\n" +
 	"\rcooling_probe\x18\x06 \x01(\bR\fcoolingProbe\x12\x16\n" +
 	"\x06leased\x18\a \x01(\bR\x06leased\x12\x14\n" +
-	"\x05round\x18\b \x01(\x03R\x05round\"\x86\x01\n" +
+	"\x05round\x18\b \x01(\x03R\x05round\x12\"\n" +
+	"\rchanged_ts_ns\x18\t \x01(\x03R\vchangedTsNs\"\xa6\x01\n" +
 	"\x11PosixLockResponse\x12\x18\n" +
 	"\agranted\x18\x01 \x01(\bR\agranted\x12!\n" +
 	"\fhas_conflict\x18\x02 \x01(\bR\vhasConflict\x124\n" +
-	"\bconflict\x18\x03 \x01(\v2\x18.filer_pb.PosixLockRangeR\bconflict\"g\n" +
+	"\bconflict\x18\x03 \x01(\v2\x18.filer_pb.PosixLockRangeR\bconflict\x12\x1e\n" +
+	"\vafter_ts_ns\x18\x04 \x01(\x03R\tafterTsNs\"g\n" +
 	"\x1dObjectTransactionBatchRequest\x12F\n" +
 	"\ftransactions\x18\x01 \x03(\v2\".filer_pb.ObjectTransactionRequestR\ftransactions\"c\n" +
 	"\x1eObjectTransactionBatchResponse\x12A\n" +

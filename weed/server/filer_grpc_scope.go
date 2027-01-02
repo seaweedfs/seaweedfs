@@ -578,7 +578,8 @@ func (s *filerGrpcScope) checkPosixLock(ctx context.Context, sc *scope, m string
 		}
 		value, kvErr := s.backend.scopeKvGet(ctx, id)
 		if kvErr != nil {
-			return sc.deny(m, fmt.Sprintf("hard link registry unavailable: %v", kvErr))
+			// No verdict: a mount asks again, and would keep a refused lock to itself.
+			return status.Errorf(codes.Unavailable, "filer: %s: hard link registry unavailable: %v", m, kvErr)
 		}
 		// stores keep entries under the same kind of keys
 		var record filer.Entry

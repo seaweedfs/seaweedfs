@@ -555,6 +555,10 @@ message PosixLockRequest {
     // to, and increases from one to the next. A key's lease lasts until whole rounds
     // left it out, however long they take.
     int64 round = 8;
+    // changed_ts_ns comes with a write lock that is given up, by an unlock, a
+    // release or a read lock in its place: the log position of the newest
+    // metadata change that the session has made.
+    int64 changed_ts_ns = 9;
 }
 
 enum PosixLockOp {
@@ -570,6 +574,10 @@ message PosixLockResponse {
     bool granted = 1;            // for TRY_LOCK: whether the lock was granted
     bool has_conflict = 2;       // whether conflict is populated
     PosixLockRange conflict = 3; // the blocking lock (TRY_LOCK conflict / GET_LK result)
+    // after_ts_ns comes with a granted lock: the newest changed_ts_ns another
+    // session has lately left on key. What was done under the lock before is
+    // visible to a holder that has followed the metadata log up to there.
+    int64 after_ts_ns = 4;
 }
 
 // ObjectTransactionBatch applies several object transactions in one round trip,

@@ -186,9 +186,10 @@ func (wfs *WFS) ExportHandoverState(w io.Writer) (err error) {
 		PosixSid:  wfs.posixSid,
 
 		PosixRound:                 wfs.posixRound.Load(),
+		OwnChangeTsNs:              wfs.ownChangeTsNs.Load(),
 		MetaResumeTsNs:             metaResumeTsNs,
 		MetaResumeIsStreamPosition: wfs.handoverMetaTsNs == 0 || wfs.handoverMetaIsStreamPosition,
-		RoutedLocks:                wfs.crossMountLocks(),
+		RoutedLocks:                wfs.lockClient != nil,
 	}
 	if wfs.exportedHandles != nil {
 		identity.NfsOwner = wfs.exportedHandles.owner
@@ -424,12 +425,10 @@ func (wfs *WFS) installHandover(imp *handoverImport) error {
 	if imp.identity.Writeback != wfs.option.WritebackCache {
 		return fmt.Errorf("handover state was exported with writebackCache=%v, this mount runs with %v", imp.identity.Writeback, wfs.option.WritebackCache)
 	}
-	// The held locks are either in the mount's table or on the filer, and each
-	// mode only asks its own place: with another mode here, a lock an
-	// application holds would no longer exclude anyone, and one held on the
-	// filer would lose the keepalive that renews its lease.
-	if imp.identity.RoutedLocks != wfs.crossMountLocks() {
-		return fmt.Errorf("handover state was exported with distributed locks (-dlm) in effect=%v, this mount runs with %v", imp.identity.RoutedLocks, wfs.crossMountLocks())
+	// With -dlm a file open for writing holds a lock for that, which the other
+	// mode does not know. -dlm.locks may differ, see importLocks.
+	if imp.identity.RoutedLocks != (wfs.lockClient != nil) {
+		return fmt.Errorf("handover state was exported with distributed locks (-dlm) in effect=%v, this mount runs with %v", imp.identity.RoutedLocks, wfs.lockClient != nil)
 	}
 	if err := wfs.requireFreshForHandover(); err != nil {
 		return err
@@ -448,6 +447,7 @@ func (wfs *WFS) installHandover(imp *handoverImport) error {
 	wfs.signature = imp.identity.Signature
 	wfs.posixSid = imp.identity.PosixSid
 	wfs.posixRound.Store(imp.identity.PosixRound + int64(handoverRoundMargin))
+	wfs.ownChangeTsNs.Store(imp.identity.OwnChangeTsNs)
 	if _, ok := aclMode(imp.identity.RootAcl); ok {
 		wfs.keepRootACL(imp.identity.RootAcl)
 	}

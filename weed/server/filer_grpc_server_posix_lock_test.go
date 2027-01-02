@@ -229,3 +229,68 @@ func TestPosixLockLateUnlock(t *testing.T) {
 		}
 	}
 }
+
+// leasedOp is posixOp of a mount, which renews its locks and tells of its changes.
+func leasedOp(t *testing.T, fs *FilerServer, op filer_pb.PosixLockOp, changedTsNs int64, lk *filer_pb.PosixLockRange) *filer_pb.PosixLockResponse {
+	t.Helper()
+	resp, err := fs.PosixLock(context.Background(), &filer_pb.PosixLockRequest{Key: "s3.fuse.lock:/x", Op: op, Lock: lk, Leased: true, ChangedTsNs: changedTsNs})
+	if err != nil {
+		t.Fatalf("PosixLock op=%v: %v", op, err)
+	}
+	return resp
+}
+
+func TestPosixLockHandsOnTheChangesMadeUnderIt(t *testing.T) {
+	const try, unlock = filer_pb.PosixLockOp_TRY_LOCK, filer_pb.PosixLockOp_UNLOCK
+	for _, c := range []struct {
+		name string
+		op   filer_pb.PosixLockOp
+		lk   *filer_pb.PosixLockRange
+	}{
+		{"unlock", unlock, pbLock(0, 99, posixlock.Unlock, 1, 1, 7, true)},
+		{"close, flock", filer_pb.PosixLockOp_RELEASE_FLOCK_OWNER, pbLock(0, 0, posixlock.Unlock, 1, 1, 7, true)},
+		{"a read lock in its place", try, pbLock(0, 99, posixlock.Read, 1, 1, 7, true)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fs := newPosixTestServer(t)
+			if r := leasedOp(t, fs, try, 0, pbLock(0, 99, posixlock.Write, 1, 1, 7, true)); !r.Granted || r.AfterTsNs != 0 {
+				t.Fatalf("first lock: %v", r)
+			}
+			second := pbLock(0, 99, posixlock.Read, 2, 1, 8, true)
+			if r := leasedOp(t, fs, try, 0, second); r.Granted || r.AfterTsNs != 0 {
+				t.Fatalf("lock of a held file: %v", r)
+			}
+			leasedOp(t, fs, c.op, 100, c.lk)
+			if r := leasedOp(t, fs, try, 0, second); !r.Granted || r.AfterTsNs != 100 {
+				t.Fatalf("the next holder: %v, want position 100", r)
+			}
+			if r := leasedOp(t, fs, try, 0, pbLock(0, 99, posixlock.Read, 1, 2, 7, true)); !r.Granted || r.AfterTsNs != 0 {
+				t.Fatalf("the same mount again: %v, want no position", r)
+			}
+		})
+	}
+}
+
+// Whoever gets the lock at the moment of the unlock hears of the change.
+func TestPosixLockChangeIsKnownBeforeTheLockIsFree(t *testing.T) {
+	const try, unlock = filer_pb.PosixLockOp_TRY_LOCK, filer_pb.PosixLockOp_UNLOCK
+	fs := newPosixTestServer(t)
+	for change := int64(1); change <= 5000; change++ {
+		leasedOp(t, fs, try, 0, pbLock(0, 99, posixlock.Write, 1, 1, 7, true))
+		next := make(chan int64)
+		go func() {
+			for {
+				resp, err := fs.PosixLock(context.Background(), &filer_pb.PosixLockRequest{Key: "s3.fuse.lock:/x", Op: try, Lock: pbLock(0, 99, posixlock.Read, 2, 1, 8, true)})
+				if err != nil || resp.Granted {
+					next <- resp.GetAfterTsNs()
+					return
+				}
+			}
+		}()
+		leasedOp(t, fs, unlock, change, pbLock(0, 99, posixlock.Unlock, 1, 1, 7, true))
+		if got := <-next; got != change {
+			t.Fatalf("the next holder is told of %d, want %d", got, change)
+		}
+		posixOp(t, fs, unlock, pbLock(0, 99, posixlock.Unlock, 2, 1, 8, true))
+	}
+}
