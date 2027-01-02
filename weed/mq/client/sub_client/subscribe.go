@@ -64,15 +64,12 @@ func (sub *TopicSubscriber) startProcessors() {
 				sub.ackAssignment(assigned)
 
 				executors := util.NewLimitedConcurrentExecutor(int(sub.SubscriberConfig.SlidingWindowSize))
-				onDataMessageFn := func(m *mq_pb.SubscribeMessageResponse_Data) {
+				onDataMessageFn := func(m *mq_pb.SubscribeMessageResponse_Data, ack func()) {
 					executors.Execute(func() {
 						if sub.OnDataMessageFunc != nil {
 							sub.OnDataMessageFunc(m)
 						}
-						sub.PartitionOffsetChan <- KeyedTimestamp{
-							Key:  m.Data.Key,
-							TsNs: m.Data.TsNs,
-						}
+						ack()
 					})
 				}
 

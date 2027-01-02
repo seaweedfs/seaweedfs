@@ -2,6 +2,8 @@ package topictable_test
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"path"
 	"slices"
 	"strings"
@@ -16,7 +18,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse/ssetest"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 	"google.golang.org/protobuf/proto"
 )
@@ -423,5 +428,58 @@ func TestRawAndTombstoneRowsReadBackAsWritten(t *testing.T) {
 	}
 	if string(got[2].Data) != string(raw.Data) {
 		t.Errorf("raw value read back as %v", got[2].Data)
+	}
+}
+
+// A view is read from files that are encrypted, as the catalog writes them for
+// a bucket with a default encryption, by a process that has no key at first.
+func TestViewOfEncryptedFiles(t *testing.T) {
+	tb, a, _ := twoPartitionTable(t)
+	tb.TrackByLocation(t)
+	want := loadView(t, tb).Files(a)
+	location, meta := tb.Load(t)
+	full, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("WEED_S3_SSE_KEK", "")
+	t.Setenv("WEED_S3_SSE_KEY", "")
+	previous := s3_sse.SetGlobalSSES3KeyManagerForTest(s3_sse.NewSSES3KeyManager())
+	t.Cleanup(func() { s3_sse.SetGlobalSSES3KeyManagerForTest(previous) })
+	kek := ssetest.Random(t, 32)
+	s3_sse.GetSSES3KeyManager().SetSuperKeyForTest(kek)
+	dir := s3tables.TablesPath + "/" + strings.TrimPrefix(meta.Location(), "s3://") + "/metadata"
+	var entries []*filer_pb.Entry
+	if err := filer_pb.ReadDirAllEntries(t.Context(), tb.Filer.FilerClient(), util.FullPath(dir), "", func(entry *filer_pb.Entry, _ bool) error {
+		entries = append(entries, entry)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	encrypted := 0
+	for _, entry := range entries {
+		content := entry.Content
+		if entry.Name == path.Base(location) {
+			content = full
+		}
+		if len(content) == 0 {
+			continue
+		}
+		stored := ssetest.Inline(t, content)
+		stored.Name = entry.Name
+		if _, err := tb.Filer.Client.UpdateEntry(t.Context(), &filer_pb.UpdateEntryRequest{Directory: dir, Entry: stored}); err != nil {
+			t.Fatal(err)
+		}
+		encrypted++
+	}
+	if encrypted < 5 {
+		t.Fatalf("encrypted %d files, want the metadata, two manifest lists and two manifests", encrypted)
+	}
+	s3_sse.GetSSES3KeyManager().SetSuperKeyForTest(nil)
+	tb.Filer.PutFile(t, s3_sse.SSES3KEKPath, []byte(hex.EncodeToString(kek)))
+
+	if got := loadView(t, tb).Files(a); !slices.EqualFunc(got, want, func(x, y topictable.DataFile) bool { return x.Path == y.Path }) {
+		t.Fatalf("files %+v, want %+v", got, want)
 	}
 }

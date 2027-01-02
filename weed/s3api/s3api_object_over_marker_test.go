@@ -84,7 +84,7 @@ func TestObjectOverMarkerReclaimsChunks(t *testing.T) {
 			switch tc.op {
 			case "rename":
 				src := filer.entries["/buckets/b/src"]
-				require.Equal(t, s3err.ErrExistingObjectIsDirectory, s3a.renameKeyHoldingNestedKeys("b", "src", "o", cloneProtoEntry(src), cloneProtoEntry(src)))
+				require.Equal(t, s3err.ErrExistingObjectIsDirectory, s3a.renameKeyHoldingNestedKeys(t.Context(), "b", "src", "o", cloneProtoEntry(src), cloneProtoEntry(src)))
 			case "copy":
 				r.Header.Set("X-Amz-Copy-Source", "/b/src")
 				w := httptest.NewRecorder()

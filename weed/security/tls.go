@@ -132,14 +132,30 @@ func TryLoadServerTLS(config *util.ViperProxy, component string) (grpc.ServerOpt
 	if err != nil {
 		return nil, nil, err
 	}
-	options.CipherSuites, err = TlsCipherSuiteByNames(config.GetString("tls.cipher_suites"))
+	cipherSuites, err := listText(config, "tls.cipher_suites")
 	if err != nil {
 		return nil, nil, err
 	}
-	healthCheckNames := parseAllowedCommonNames(config.GetString("grpc.health_check_commonNames"))
+	options.CipherSuites, err = TlsCipherSuiteByNames(cipherSuites)
+	if err != nil {
+		return nil, nil, err
+	}
+	healthCheckCommonNames, err := listText(config, "grpc.health_check_commonNames")
+	if err != nil {
+		return nil, nil, err
+	}
+	healthCheckNames := parseAllowedCommonNames(healthCheckCommonNames)
+	allowedCommonNames, err := listText(config, component+".allowed_commonNames")
+	if err != nil {
+		return nil, nil, err
+	}
+	allowedWildcardDomain, err := textSetting(config, "grpc.allowed_wildcard_domain")
+	if err != nil {
+		return nil, nil, err
+	}
 	auther := Authenticator{
-		AllowedCommonNames:     parseAllowedCommonNames(config.GetString(component + ".allowed_commonNames")),
-		AllowedWildcardDomain:  config.GetString("grpc.allowed_wildcard_domain"),
+		AllowedCommonNames:     parseAllowedCommonNames(allowedCommonNames),
+		AllowedWildcardDomain:  allowedWildcardDomain,
 		HealthCheckCommonNames: healthCheckNames,
 	}
 	if len(auther.AllowedCommonNames) != 0 || auther.AllowedWildcardDomain != "" {
@@ -265,14 +281,20 @@ func TryLoadClientTLS(config *util.ViperProxy, component, targetComponent string
 	if targetComponent != component {
 		targetPrefix = strings.TrimPrefix(targetComponent, "grpc.") + "_"
 	}
-	allowedServerNames := firstConfigString(config,
+	allowedServerNames, err := firstSetting(config, listText,
 		component+"."+targetPrefix+"allowed_server_commonNames",
 		component+".allowed_server_commonNames",
 		"grpc.allowed_server_commonNames")
-	allowedWildcardDomain := firstConfigString(config,
+	if err != nil {
+		return nil, err
+	}
+	allowedWildcardDomain, err := firstSetting(config, textSetting,
 		component+"."+targetPrefix+"allowed_server_wildcard_domain",
 		component+".allowed_server_wildcard_domain",
 		"grpc.allowed_server_wildcard_domain")
+	if err != nil {
+		return nil, err
+	}
 	auther := Authenticator{
 		AllowedCommonNames:    parseAllowedCommonNames(allowedServerNames),
 		AllowedWildcardDomain: allowedWildcardDomain,
@@ -369,11 +391,17 @@ func unappliedTargetAllowlist(config *util.ViperProxy, component, targetComponen
 	var keys []string
 	for _, key := range candidates {
 		name, ok := strings.CutPrefix(key, prefix)
-		if !ok || strings.Contains(name, ".") || config.GetString(key) == "" {
+		if !ok {
 			continue
 		}
+		// a table is listed by the keys in it
+		name, _, _ = strings.Cut(name, ".")
+		key = prefix + name
 		for _, suffix := range []string{"_allowed_server_commonnames", "_allowed_server_wildcard_domain"} {
-			if target, ok := strings.CutSuffix(name, suffix); ok && target != "" {
+			if target, ok := strings.CutSuffix(name, suffix); !ok || target == "" {
+				continue
+			}
+			if value, err := listText(config, key); err != nil || value != "" {
 				keys = append(keys, key)
 			}
 		}
@@ -395,13 +423,13 @@ func parseAllowedCommonNames(commonNames string) map[string]bool {
 	return allowed
 }
 
-func firstConfigString(config *util.ViperProxy, keys ...string) string {
+func firstSetting(config *util.ViperProxy, read func(*util.ViperProxy, string) (string, error), keys ...string) (string, error) {
 	for _, key := range keys {
-		if v := config.GetString(key); v != "" {
-			return v
+		if v, err := read(config, key); err != nil || v != "" {
+			return v, err
 		}
 	}
-	return ""
+	return "", nil
 }
 
 // matchesWildcardDomain requires a real subdomain of the wildcard: the name
@@ -493,7 +521,11 @@ func FixTlsConfig(viper *util.ViperProxy, config *tls.Config) error {
 	if err != nil {
 		return err
 	}
-	config.CipherSuites, err = TlsCipherSuiteByNames(viper.GetString("tls.cipher_suites"))
+	cipherSuites, err := listText(viper, "tls.cipher_suites")
+	if err != nil {
+		return err
+	}
+	config.CipherSuites, err = TlsCipherSuiteByNames(cipherSuites)
 	return err
 }
 

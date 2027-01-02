@@ -65,6 +65,12 @@ func newBriefWarmupMaster(t *testing.T) *MasterServer {
 func followPreviousLeader(t *testing.T, ms *MasterServer, watch time.Duration) pb.ServerAddress {
 	t.Helper()
 	previous := startFakeMasterServerForLeaderLookup(t, previousLeader{})
+	followLeader(t, ms, previous, watch)
+	return previous
+}
+
+func followLeader(t *testing.T, ms *MasterServer, previous pb.ServerAddress, watch time.Duration) {
+	t.Helper()
 	ms.MasterClient = wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "", cluster.MasterType, "", "", "",
 		*pb.ServerAddresses(string(previous)).ToServiceDiscovery())
 	ctx, cancel := context.WithCancel(context.Background())
@@ -85,7 +91,6 @@ func followPreviousLeader(t *testing.T, ms *MasterServer, watch time.Duration) p
 		view := ms.MasterClient.VolumeServerView()
 		return view.From != "" && view.HeardAt.Sub(view.WholeSince) >= watch
 	}, watch+5*time.Second, 10*time.Millisecond, "test setup: no whole view of the previous leader")
-	return previous
 }
 
 // becomeLeader is the leader change ms goes through, with the lookup of the
@@ -126,6 +131,97 @@ func TestWarmupIgnoresAViewOfALeaderFollowedBriefly(t *testing.T) {
 
 	reportAgain(t, ms, "10.0.0.1")
 	require.True(t, ms.Topo.IsWarmingUp(), "the view of a leader followed briefly ended the warm-up")
+}
+
+// leaderAt leads and names itself by its address.
+type leaderAt struct {
+	leaderRaftServer
+	address pb.ServerAddress
+}
+
+func (l leaderAt) Leader() string { return string(l.address) }
+
+// startServingLeader starts a leader with volume 7 on 10.0.0.1, whose leader
+// change was since ago.
+func startServingLeader(t *testing.T, since time.Duration) (*MasterServer, pb.ServerAddress) {
+	t.Helper()
+	ms := newBriefWarmupMaster(t)
+	ms.option.SingleMaster = true // no raft peers to admit
+	ms.Cluster = cluster.NewCluster()
+	ms.LockRingManager = cluster.NewLockRingManager(nil)
+	ms.clientChans = make(map[string]chan *master_pb.KeepConnectedResponse)
+	node := ms.Topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").
+		GetOrCreateDataNode("10.0.0.1", 8080, 18080, "10.0.0.1", "", map[string]uint32{"": 10})
+	ms.Topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{{Id: 7, Size: 100}}, node)
+	ms.Topo.SetLastLeaderChangeTime(time.Now().Add(-since))
+	address := startFakeMasterServerForLeaderLookup(t, ms)
+	ms.Topo.RaftServer = leaderAt{address: address}
+	return ms, address
+}
+
+// A master that itself started only shortly before it becomes the leader can
+// still use the view of a leader that said its warm-up was over.
+func TestWarmupEndsEarlyOnAMasterThatJustStarted(t *testing.T) {
+	ms := newBriefWarmupMaster(t)
+	_, previous := startServingLeader(t, time.Hour)
+	followLeader(t, ms, previous, 0)
+	require.Eventually(t, func() bool { return ms.MasterClient.VolumeServerView().WarmedUp },
+		time.Second, time.Millisecond, "the leader did not say that its warm-up is over")
+	becomeLeader(t, ms)
+
+	require.True(t, ms.Topo.IsWarmingUp(), "the warm-up ended before the volume server reported")
+	reportAgain(t, ms, "10.0.0.1")
+	require.False(t, ms.Topo.IsWarmingUp(), "the warm-up went on after the volume server reported")
+}
+
+// A leader says that its warm-up is over only once it is, and after everything
+// it learned in it.
+func TestLeaderTellsMastersWhenItsWarmupIsOver(t *testing.T) {
+	saved := masterPulsePeriod
+	masterPulsePeriod = 10 * time.Millisecond
+	t.Cleanup(func() { masterPulsePeriod = saved })
+
+	leader, address := startServingLeader(t, 0)
+	leader.Topo.ExpectWarmupReports(leader.Topo.WarmupTerm(), []string{"10.0.0.2:8080"})
+	ms := newBriefWarmupMaster(t)
+	followLeader(t, ms, address, 100*time.Millisecond)
+	require.True(t, leader.Topo.IsWarmingUp(), "test setup: the warm-up is over already")
+	require.False(t, ms.MasterClient.VolumeServerView().WarmedUp, "told of the end of a warm-up that goes on")
+
+	stream := &heartbeatPulseStream{heartbeats: make(chan *master_pb.Heartbeat, 1)}
+	stream.heartbeats <- &master_pb.Heartbeat{Ip: "10.0.0.2", Port: 8080, MaxVolumeCounts: map[string]uint32{"": 10},
+		Volumes: []*master_pb.VolumeInformationMessage{{Id: 8, Size: 100}}, HasNoEcShards: true}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = leader.SendHeartbeat(stream)
+	}()
+	defer func() {
+		close(stream.heartbeats)
+		<-done
+	}()
+	var view wdclient.VolumeServerView
+	require.Eventually(t, func() bool {
+		view = ms.MasterClient.VolumeServerView()
+		return view.WarmedUp
+	}, 2*time.Second, time.Millisecond, "the leader did not say that its warm-up is over")
+	require.Contains(t, view.Servers, pb.ServerAddress("10.0.0.2:8080"), "the view lacks the server that ended the warm-up")
+}
+
+// Clients other than masters have no use for it.
+func TestLeaderTellsOnlyMastersOfItsWarmup(t *testing.T) {
+	leader, _ := startServingLeader(t, time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	stream := &pulseRecordingStream{ctx: ctx}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = leader.KeepConnected(stream)
+	}()
+	require.Eventually(t, func() bool { return stream.pulseCount() > 0 }, 5*time.Second, time.Millisecond)
+	cancel()
+	<-done
+	require.Zero(t, stream.warmedUp)
 }
 
 // What a new leader's own master client holds once it has connected to the

@@ -313,7 +313,7 @@ func (h *UserHandlers) UpdateUserPolicies(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	err := h.adminServer.UpdateUserPolicies(username, req.Actions)
+	user, err := h.adminServer.UpdateUserPolicies(username, req.Actions)
 	if err != nil {
 		glog.Errorf("Failed to update policies for user %s: %v", username, err)
 		writeJSONError(w, http.StatusInternalServerError, "Failed to update user policies: "+err.Error())
@@ -321,7 +321,9 @@ func (h *UserHandlers) UpdateUserPolicies(w http.ResponseWriter, r *http.Request
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"message": "User policies updated successfully",
+		"message":           "User policies updated successfully",
+		"access_left":       user.AccessLeft,
+		"access_left_error": user.AccessLeftError,
 	})
 }
 

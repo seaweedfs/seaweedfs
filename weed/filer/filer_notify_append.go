@@ -132,6 +132,11 @@ func (f *Filer) metaLogCollectionFor(ruleCollection string) string {
 	return util.Nvl(f.metaLogTargetCollection, f.metaLogCollection, ruleCollection)
 }
 
+// MetaLogCollection is where the metadata logs go unless a storage rule decides.
+func (f *Filer) MetaLogCollection() string {
+	return f.metaLogCollectionFor("")
+}
+
 func (f *Filer) metaLogReplicationFor(ruleReplication string) string {
 	return util.Nvl(f.metaLogTargetReplication, f.metaLogReplication, ruleReplication)
 }

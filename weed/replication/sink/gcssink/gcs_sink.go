@@ -102,6 +102,9 @@ func (g *GcsSink) DeleteEntry(key string, isDirectory, deleteIncludeChunks bool,
 	if isDirectory {
 		key = key + "/"
 	}
+	if len(key) > sink.MaxObjectKeyLength {
+		return nil
+	}
 
 	// Nothing to delete is a success: directories are never stored, and a
 	// replayed event finds its object already gone.
@@ -117,6 +120,9 @@ func (g *GcsSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []in
 
 	if entry.IsDirectory {
 		return nil
+	}
+	if len(key) > sink.MaxObjectKeyLength {
+		return fmt.Errorf("gcs %s/%s: %w", g.bucket, key, filer_pb.ErrEntryNameTooLong)
 	}
 	if skip, err := repl_util.SkipRemoteOnly(key, entry); skip || err != nil {
 		return err

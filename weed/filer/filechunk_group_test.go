@@ -181,32 +181,15 @@ func TestChunkGroup_ReadDataAt_ErrorHandling(t *testing.T) {
 
 func TestChunkGroup_SearchChunks_Cancellation(t *testing.T) {
 	t.Run("Context Cancellation in SearchChunks", func(t *testing.T) {
-		// Test that SearchChunks properly handles context cancellation
-
-		group := &ChunkGroup{
-			sections: make(map[SectionIndex]*FileChunkSection),
-		}
-
-		// Test with a pre-cancelled context
+		chunks := []*filer_pb.FileChunk{{FileId: "data", Offset: 0, Size: 1000}}
+		group, err := NewChunkGroup(nil, nil, chunks, 1, nil, nil)
+		assert.NoError(t, err)
 		ctx, cancel := context.WithCancel(context.Background())
-		cancel() // Cancel immediately
-
-		fileSize := int64(1000)
-		offset := int64(0)
-		whence := uint32(3) // SEEK_DATA
-
-		// Call SearchChunks with cancelled context
-		found, resultOffset, _ := group.SearchChunks(ctx, offset, fileSize, whence)
-
-		// For an empty ChunkGroup, SearchChunks should complete quickly
-		// The main goal is to verify the context parameter is properly threaded through
-		// In real scenarios with actual chunk sections, context cancellation would be more meaningful
-
-		// Verify the function completes and returns reasonable values
-		assert.False(t, found, "should not find data in empty chunk group")
-		assert.Equal(t, int64(0), resultOffset, "should return 0 offset when no data found")
-
-		t.Log("SearchChunks completed with cancelled context - context threading verified")
+		cancel()
+		for _, whence := range []uint32{SEEK_DATA, 4 /* SEEK_HOLE */} {
+			_, _, err := group.SearchChunks(ctx, 0, 1000, whence)
+			assert.ErrorIs(t, err, context.Canceled)
+		}
 	})
 
 	t.Run("Context with Timeout in SearchChunks", func(t *testing.T) {
@@ -417,6 +400,32 @@ func TestChunkGroup_SearchChunks(t *testing.T) {
 			args:       args{offset: math.MaxInt64 - 2, fileSize: math.MaxInt64, whence: seekHole},
 			wantFound:  true,
 			wantOffset: math.MaxInt64 - 1,
+		},
+		{
+			name: "SEEK_DATA finds no data in a large file without chunks",
+			args: args{offset: 0, fileSize: math.MaxInt64, whence: SEEK_DATA},
+		},
+		{
+			name:   "SEEK_DATA finds no data in a large hole at the end",
+			chunks: []*filer_pb.FileChunk{{FileId: "data-0", Offset: 0, Size: 16}},
+			args:   args{offset: 16, fileSize: math.MaxInt64, whence: SEEK_DATA},
+		},
+		{
+			name: "SEEK_DATA finds the closest data after large holes",
+			chunks: []*filer_pb.FileChunk{
+				{FileId: "before", Offset: SectionSize - 16, Size: 16},
+				{FileId: "empty", Offset: 1 << 60, Size: 0},
+				{FileId: "next", Offset: 1<<61 + 16, Size: 16},
+				{FileId: "last", Offset: 1 << 62, Size: 16},
+			},
+			args:       args{offset: SectionSize, fileSize: math.MaxInt64, whence: SEEK_DATA},
+			wantFound:  true,
+			wantOffset: 1<<61 + 16,
+		},
+		{
+			name:   "SEEK_DATA does not find data after the end of the file",
+			chunks: []*filer_pb.FileChunk{{FileId: "cut", Offset: 4 * SectionSize, Size: 16}},
+			args:   args{offset: 0, fileSize: 2 * SectionSize, whence: SEEK_DATA},
 		},
 	}
 	for _, tt := range tests {

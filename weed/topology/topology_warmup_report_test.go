@@ -179,3 +179,28 @@ func TestMayMissServersForAsLongAsARestartTakes(t *testing.T) {
 	topo.SetLastLeaderChangeTime(time.Now().Add(-serverRestartGrace))
 	require.False(t, topo.MayMissServers())
 }
+
+func TestWarmedUpOnceAWarmupIsOver(t *testing.T) {
+	topo := newWarmingUpTopology(t)
+	require.False(t, topo.WarmedUp(), "while warming up")
+	topo.ExpectWarmupReports(topo.WarmupTerm(), []string{"10.0.0.1:8080"})
+	topo.NoteWarmupReport(topo.WarmupTerm(), reporter(t, topo, "10.0.0.1:8080"), WarmupVolumes|WarmupEcShards)
+	require.True(t, topo.WarmedUp(), "after an early end")
+
+	topo.SetLastLeaderChangeTime(time.Now())
+	require.False(t, topo.WarmedUp(), "after another leader change")
+	topo.SetLastLeaderChangeTime(time.Now().Add(-topo.WarmupDuration()))
+	require.True(t, topo.WarmedUp(), "after the window")
+}
+
+// A leader that knew no volumes does not warm up, but servers that hold some
+// may still report to it, such as after the masters lost their state.
+func TestWarmedUpOnlyAfterTheWindowWithoutKnownVolumes(t *testing.T) {
+	topo := NewTopology("test", sequence.NewMemorySequencer(), 1<<20, 5, false)
+	require.False(t, topo.WarmedUp(), "before any leader change")
+	topo.SetLastLeaderChangeTime(time.Now())
+	require.False(t, topo.IsWarmingUp())
+	require.False(t, topo.WarmedUp(), "within the window")
+	topo.SetLastLeaderChangeTime(time.Now().Add(-topo.WarmupDuration()))
+	require.True(t, topo.WarmedUp(), "after the window")
+}

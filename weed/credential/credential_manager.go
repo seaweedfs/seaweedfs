@@ -25,6 +25,12 @@ type FilerAddressSetter interface {
 	SetFilerAddressFunc(getFiler func() pb.ServerAddress, grpcDialOption grpc.DialOption)
 }
 
+// perManagerStore is a store that keeps the filer it was given. Each manager gets
+// one of its own, since another in the process may use a different filer group.
+type perManagerStore interface {
+	NewStore() CredentialStore
+}
+
 // CredentialManager manages user credentials using a configurable store
 type CredentialManager struct {
 	Store CredentialStore
@@ -56,6 +62,10 @@ func NewCredentialManager(storeName CredentialStoreTypeName, configuration util.
 	if store == nil {
 		return nil, fmt.Errorf("credential store '%s' not found. Available stores: %s",
 			storeName, getAvailableStores())
+	}
+
+	if s, ok := store.(perManagerStore); ok {
+		store = s.NewStore()
 	}
 
 	// Initialize the store
@@ -193,6 +203,9 @@ func (cm *CredentialManager) SaveConfiguration(ctx context.Context, config *iam_
 
 // CreateUser creates a new user, which gets nothing that an earlier user of the name left.
 func (cm *CredentialManager) CreateUser(ctx context.Context, identity *iam_pb.Identity) error {
+	if cm.IsStaticIdentity(identity.GetName()) {
+		return ErrUserAlreadyExists // a stored user of that name has no effect
+	}
 	if err := cm.checkNewAccessKeys(ctx, nil, identity.GetCredentials()...); err != nil {
 		if _, getErr := cm.Store.GetUser(ctx, identity.GetName()); getErr != nil {
 			return err
@@ -245,6 +258,32 @@ func (cm *CredentialManager) ChangeUser(ctx context.Context, username string, ch
 		}
 		return cm.checkNewAccessKeys(ctx, stored.Credentials, identity.Credentials...)
 	})
+}
+
+// ChangeUserActions saves the actions that actionsOf makes of the policies of a user. The policies
+// are not part of the user, so another server can change them before the user is saved. It starts
+// over then. If it gives up, the server that made the last change still saves the actions.
+func (cm *CredentialManager) ChangeUserActions(ctx context.Context, username string, actionsOf func(identity *iam_pb.Identity) ([]string, error)) error {
+	for range maxChangeAttempts {
+		var saved *iam_pb.Identity
+		if err := cm.ChangeUser(ctx, username, func(identity *iam_pb.Identity) (err error) {
+			saved = identity
+			identity.Actions, err = actionsOf(identity)
+			return err
+		}); err != nil {
+			return err
+		}
+		actions, err := actionsOf(saved)
+		if err != nil || sameActions(actions, saved.Actions) {
+			return err
+		}
+	}
+	return fmt.Errorf("gave up after %d attempts, the policies of user %s keep changing", maxChangeAttempts, username)
+}
+
+// sameActions compares actions in any order: those of several policies come in a random one.
+func sameActions(a, b []string) bool {
+	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
 }
 
 // DeleteUser removes a user, then its group memberships and inline policies. These are stored

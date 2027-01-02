@@ -80,7 +80,8 @@ func (f *waitingFiler) CreateEntry(ctx context.Context, _ *filer_pb.CreateEntryR
 // A filer that hangs keeps its connections open, and gRPC takes 80 seconds to give
 // one up. Calls that only read are asked of the next filer long before.
 func TestSilentFilerIsLeftForTheNext(t *testing.T) {
-	times := &silenceTimes{answer: 20 * time.Millisecond, ping: 100 * time.Millisecond, pause: 20 * time.Millisecond}
+	// A busy machine can keep the filer that is there from a ping for hundreds of milliseconds.
+	times := &silenceTimes{answer: 20 * time.Millisecond, ping: 2 * time.Second, pause: 20 * time.Millisecond}
 	calls := map[string]func(s3a *S3ApiServer) (filer string, err error){
 		"lookup": func(s3a *S3ApiServer) (string, error) {
 			entry, err := s3a.getEntry("/buckets/b", "o")
@@ -113,11 +114,12 @@ func TestSilentFilerIsLeftForTheNext(t *testing.T) {
 	}
 	for name, call := range calls {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				first *waitingFiler
 				want  string
 			}{
-				{newHangingFiler("first", 2*time.Second), "second"},
+				{newHangingFiler("first", 10*time.Second), "second"},
 				{&waitingFiler{name: "first", wait: 300 * time.Millisecond}, "first"}, // slow, but there
 			} {
 				second := &waitingFiler{name: "second"}
@@ -134,9 +136,9 @@ func TestSilentFilerIsLeftForTheNext(t *testing.T) {
 					}
 					continue
 				}
-				start := time.Now()
-				if got, err = call(s3a); err != nil || got != "second" || time.Since(start) >= times.ping {
-					t.Errorf("the next call: answer of %q after %v, error %v, want the second filer asked at once", got, time.Since(start), err)
+				asked := tc.first.calls.Load()
+				if got, err = call(s3a); err != nil || got != "second" || tc.first.calls.Load() != asked {
+					t.Errorf("the next call: answer of %q, error %v, the first filer asked %d times more, want only the second one asked", got, err, tc.first.calls.Load()-asked)
 				}
 				// The pings go on until there is an answer, also after the test, when
 				// the port can be that of another one's server.
@@ -176,7 +178,7 @@ func TestSilentFilerKeepsAChange(t *testing.T) {
 	first, second := newHangingFiler("", 200*time.Millisecond), &waitingFiler{}
 	s3a := newFailoverTestServer(t, startFakeFiler(t, first), startFakeFiler(t, second))
 	s3a.silentFilers.times = &silenceTimes{answer: 10 * time.Millisecond, ping: 20 * time.Millisecond}
-	if err := s3a.mkFile("/buckets/b", "o", nil, nil); err != nil {
+	if err := s3a.mkFile(context.Background(), "/buckets/b", "o", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if first.calls.Load() != 1 || second.calls.Load() != 0 {

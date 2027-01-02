@@ -755,6 +755,12 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 		}
 
 		for key, value := range conditionMap {
+			if VariablesTooLong(value.Strings(), policyVariableLookup(contextValues, claims)) {
+				if effect == PolicyEffectDeny {
+					continue
+				}
+				return false
+			}
 			key = CanonicalConditionKey(key)
 			policyValues, usable := SuppliedValues(operator, value.Strings(), policyVariableLookup(contextValues, claims), effect == PolicyEffectDeny)
 			if !usable {

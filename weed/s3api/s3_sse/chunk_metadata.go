@@ -17,6 +17,20 @@ func SSES3ChunkKey(key *SSES3Key, baseIV []byte, offset int64) *SSES3Key {
 	}
 }
 
+// SSEKMSChunkKey returns the key for a chunk that starts offset bytes into a
+// stream encrypted with key: a copy of key with that offset for its IV.
+func SSEKMSChunkKey(key *SSEKMSKey, offset int64) *SSEKMSKey {
+	return &SSEKMSKey{
+		KeyID:             key.KeyID,
+		EncryptedDataKey:  key.EncryptedDataKey,
+		EncryptionContext: key.EncryptionContext,
+		BucketKeyEnabled:  key.BucketKeyEnabled,
+		IV:                key.IV,
+		ChunkOffset:       offset,
+		KeyCommitment:     key.KeyCommitment,
+	}
+}
+
 // StampChunkSSES3 marks chunk as SSE-S3 encrypted and stores key as its
 // per-chunk metadata. The chunk is marked even when serializing fails.
 func StampChunkSSES3(chunk *filer_pb.FileChunk, key *SSES3Key) error {
