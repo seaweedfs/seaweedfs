@@ -246,7 +246,9 @@ func (store *UniversalRedisStore) deleteFolderChildren(ctx context.Context, full
 
 // deleteChildren drops the entries of these names, and then the names. The list
 // of a folder among them stays: the caller has emptied the folder, so what is
-// listed there is new.
+// listed there is new. Not so if the folder has no value: redis evicted it, or an
+// overlapping delete took it, which looks the same. Then all below it goes, also
+// what was made since.
 func (store *UniversalRedisStore) deleteChildren(ctx context.Context, dirPath util.FullPath, names []string, hidden bool) error {
 	keys, members := make([]string, len(names)), make([]interface{}, len(names))
 	for i, name := range names {
