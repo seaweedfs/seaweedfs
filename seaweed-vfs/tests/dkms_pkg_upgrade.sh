@@ -47,6 +47,8 @@ check() {   # check <when> <kernel>...
 # It may be too old to compile for this kernel; its scripts are what counts.
 install "$OLD" || echo "the old package did not build"
 install "$PKG"; check "the upgrade" "$running" "$other"
+# The scripts must not take an empty directory for the newest version.
+mkdir /usr/src/seaweedfs-vfs-100.0.0
 install "$PKG"; check "a second install" "$running" "$other"
 src=$(dirname /usr/src/seaweedfs-vfs-*/dkms.conf)
 remove;         check "the removal" ""
