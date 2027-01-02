@@ -239,6 +239,7 @@ func (fsw *FilerStoreWrapper) sharesLinkLock(ctx context.Context, hardLinkId Har
 type contendedLinks struct {
 	mu    sync.Mutex
 	until map[string]time.Time
+	prune int // at this size the ones that are over go
 }
 
 // linkContention is for how long the filers take the lock after a refused commit.
@@ -254,8 +255,9 @@ func (c *contendedLinks) note(hardLinkId HardLinkId) {
 	if c.until == nil {
 		c.until = make(map[string]time.Time)
 	}
-	if len(c.until) >= 1000 {
+	if len(c.until) >= c.prune {
 		maps.DeleteFunc(c.until, func(_ string, until time.Time) bool { return now.After(until) })
+		c.prune = 2*len(c.until) + 100
 	}
 	c.until[string(hardLinkId)] = now.Add(linkContention)
 }

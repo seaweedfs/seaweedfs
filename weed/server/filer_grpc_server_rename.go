@@ -172,7 +172,7 @@ func (fs *FilerServer) checkRenameTarget(target util.FullPath, isDirectory bool)
 // What is done with the held context does not take the locks again. Several
 // files are taken in the order of their ids.
 func (fs *FilerServer) lockLinkWrite(ctx context.Context, intention string, hardLinkIds ...[]byte) (held context.Context, unlock func(), err error) {
-	fs.linkLockOnce.Do(func() { fs.linkLockTable = util.NewLockTable[string]() })
+	fs.linkLockOnce.Do(fs.makeLinkLocks)
 	var unlocks []func()
 	unlock = func() {
 		for _, release := range slices.Backward(unlocks) {
@@ -187,7 +187,7 @@ func (fs *FilerServer) lockLinkWrite(ctx context.Context, intention string, hard
 			continue
 		}
 		id := string(hardLinkId)
-		lock, lockErr := fs.waitForLinkLock(wait, intention, id)
+		lock, lockErr := waitForLock(wait, fs.linkLockTable, intention, id)
 		if lockErr != nil {
 			unlock()
 			if ctx.Err() == nil {
@@ -206,19 +206,23 @@ func (fs *FilerServer) lockLinkWrite(ctx context.Context, intention string, hard
 	return ctx, unlock, nil
 }
 
-// waitForLinkLock queues for this filer's lock of a hard-linked file until ctx
+func (fs *FilerServer) makeLinkLocks() {
+	fs.linkLockTable, fs.linkQueues = util.NewLockTable[string](), util.NewLockTable[util.FullPath]()
+}
+
+// waitForLock queues for this filer's lock of a hard-linked file until ctx
 // ends: its holder may be waiting for another filer, and the caller holds paths.
-func (fs *FilerServer) waitForLinkLock(ctx context.Context, intention, id string) (*util.ActiveLock, error) {
-	if lock, acquired := fs.linkLockTable.TryAcquireLock(intention, id, util.ExclusiveLock); acquired {
+func waitForLock[K comparable](ctx context.Context, locks *util.LockTable[K], intention string, key K) (*util.ActiveLock, error) {
+	if lock, acquired := locks.TryAcquireLock(intention, key, util.ExclusiveLock); acquired {
 		return lock, nil
 	}
 	acquired := make(chan *util.ActiveLock, 1)
-	go func() { acquired <- fs.linkLockTable.AcquireLock(intention, id, util.ExclusiveLock) }()
+	go func() { acquired <- locks.AcquireLock(intention, key, util.ExclusiveLock) }()
 	select {
 	case lock := <-acquired:
 		return lock, nil
 	case <-ctx.Done():
-		go func() { fs.linkLockTable.ReleaseLock(id, <-acquired) }()
+		go func() { locks.ReleaseLock(key, <-acquired) }()
 		return nil, ctx.Err()
 	}
 }
