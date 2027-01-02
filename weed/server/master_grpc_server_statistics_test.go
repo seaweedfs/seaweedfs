@@ -168,6 +168,12 @@ func TestStatisticsPhysicalCapacity(t *testing.T) {
 		t.Errorf("four disks with 1MB free: got %d, want %d", resp.TotalSize, want)
 	}
 
+	// three volumes of 1MB took all of it from the disks when they were created
+	ms.preallocateSize = 1 << 20
+	if got, want := statistics().TotalSize, uint64((3<<20)+14*100+(4<<20)); got != want {
+		t.Errorf("four disks with 1MB free next to preallocated volumes: got %d, want %d", got, want)
+	}
+
 	reportDiskBytes(ms, 4, 1<<30, 1<<30)
 	if got := statistics().TotalSize; got != slotCapacity {
 		t.Errorf("disks roomier than the slots: got %d, want %d", got, slotCapacity)
