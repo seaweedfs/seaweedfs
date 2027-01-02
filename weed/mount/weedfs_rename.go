@@ -753,6 +753,9 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	defer unlock()
 	oldDir, newDir := dirs[0], dirs[1]
 	oldPath, newPath := oldDir.Child(oldName), newDir.Child(newName)
+	if parents := wfs.parents.Load(); parents.refusesChange(oldPath) || parents.refusesChange(newPath) {
+		return fuse.EACCES
+	}
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
@@ -1301,7 +1304,8 @@ func (wfs *WFS) lockCSIWritePath(fh *FileHandle) (func(), fuse.Status) {
 
 // lockCreateDir resolves the directory of a create, or of another change of
 // name in it, and holds it, and those above it, against a rename until the
-// returned func, as lockDirRename describes. The changes share the locks.
+// returned func, as lockDirRename describes. The changes share the locks. A name
+// in a made-up directory is refused (see grantedParents).
 func (wfs *WFS) lockCreateDir(dirInode uint64, name string) (util.FullPath, func(), fuse.Status) {
 	dirs, unlock, st := wfs.lockResolved(func(dirs []util.FullPath) func() {
 		unlock, _ := filer.ShareEntryPaths(wfs.dirRenameTable(), "Create", dirs[0].Child(name))
@@ -1309,6 +1313,10 @@ func (wfs *WFS) lockCreateDir(dirInode uint64, name string) (util.FullPath, func
 	}, dirInode)
 	if st != fuse.OK {
 		return "", nil, st
+	}
+	if name != "" && wfs.parents.Load().refusesChange(dirs[0].Child(name)) {
+		unlock()
+		return "", nil, fuse.EACCES
 	}
 	return dirs[0], unlock, fuse.OK
 }

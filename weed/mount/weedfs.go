@@ -187,6 +187,9 @@ type WFS struct {
 	// chunkProofs keeps the assignment proofs of uploaded chunks until their
 	// entries are stored; nil without a filer token, which gets none.
 	chunkProofs *chunkProofs
+	// parents are the directories made up above what the filer token grants,
+	// nil without any. Each subscription attempt works them out again.
+	parents atomic.Pointer[grantedParents]
 	// Metadata-only refusal token, detached at final Forget; no live resources retained.
 	writebackContentErrors sync.Map
 	// https://dl.acm.org/doi/fullHtml/10.1145/3310148
@@ -454,6 +457,9 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 
 	if option.FilerTokenSource != nil {
 		wfs.chunkProofs = newChunkProofs(chunkProofLimit)
+		if token, err := option.FilerTokenSource(context.Background()); err == nil {
+			wfs.parents.Store(newGrantedParents(option.FilerMountRootPath, token))
+		}
 	}
 	wfs.dirTimes = newDirTimes(wfs.saveDirTimesHeld, dirTimesDelay)
 
@@ -807,9 +813,14 @@ func (wfs *WFS) startMetadataFollow(startTime time.Time, skipped bool, follower 
 	}
 }
 
-// filerLogPosition is filer_pb.LogPosition of the mount's filer.
+// filerLogPosition is filer_pb.LogPosition of the mount's filer. With a made-up
+// root it comes with the listing of a granted prefix.
 func (wfs *WFS) filerLogPosition() (tsNs int64, err error) {
 	err = wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) (callErr error) {
+		if parents := wfs.parents.Load(); parents != nil {
+			tsNs, callErr = filer_pb.DoSeaweedListWithSnapshot(ctx, client, util.FullPath(parents.prefixes[0]), "", func(*filer_pb.Entry, bool) error { return nil }, "", false, 1, 0)
+			return callErr
+		}
 		tsNs, callErr = filer_pb.LogPosition(ctx, client, util.FullPath(wfs.option.FilerMountRootPath))
 		return callErr
 	})

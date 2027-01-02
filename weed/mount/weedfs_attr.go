@@ -63,6 +63,9 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 }
 
 func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse.AttrOut) fuse.Status {
+	if wfs.madeUpNode(input.NodeId) {
+		return fuse.EACCES
+	}
 	_, sizeSet := input.GetSize()
 	_, byHandle := input.GetFh()
 	if !byHandle {
@@ -847,7 +850,8 @@ func (wfs *WFS) saveDirTimes(inode uint64, path util.FullPath, t time.Time) {
 	// filer. Saving that entry would replace the real directory on the filer,
 	// dropping what only the filer holds: its extended attributes and, when the
 	// root is a bucket, the bucket's quota and the settings S3 keeps on it.
-	if string(path) == wfs.option.FilerMountRootPath || !entry.GetIsDirectory() {
+	// The filer would refuse the made-up parents of what the token grants.
+	if string(path) == wfs.option.FilerMountRootPath || wfs.parents.Load().has(path) || !entry.GetIsDirectory() {
 		keep = false
 		return
 	}
