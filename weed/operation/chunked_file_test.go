@@ -393,8 +393,8 @@ func TestChunkedFileReaderReadAtRejectsAnInvalidOffset(t *testing.T) {
 	reader := NewChunkedFileReader(chunks, pb.ServerAddress("127.0.0.1:1"), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	defer reader.Close()
 	got := make([]byte, 20)
-	if n, err := reader.ReadAt(got, 25); err != nil || !bytes.Equal(got[:n], data[25:25+n]) {
-		t.Fatalf("ReadAt(25) = %v, %v", got[:n], err)
+	if n, err := reader.ReadAt(got, 25); err != nil || n != len(got) || !bytes.Equal(got, data[25:45]) {
+		t.Fatalf("ReadAt(25) = (%d, %v), got %v, want %v", n, err, got, data[25:45])
 	}
 	for _, off := range []int64{-1, 101} {
 		if n, err := reader.ReadAt(got, off); n != 0 || !errors.Is(err, ErrInvalidRange) {
