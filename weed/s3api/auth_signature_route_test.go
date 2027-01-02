@@ -113,6 +113,7 @@ func TestSignatureV4BindsRoute(t *testing.T) {
 		{name: "virtual host bucket root", want: ok, method: "POST", signed: "alpha.s3.test:8333/?delete", host: "alpha.s3.test:8333"},
 		{name: "virtual host behind a proxy", want: ok, method: "PUT", signed: "alpha.s3.test/key", host: "alpha.s3.test:8333", forwarded: "alpha.s3.test"},
 		{name: "virtual host on a default port domain", want: ok, method: "PUT", signed: "alpha.s3.test/key", host: "alpha.s3.test:80", forwarded: "alpha.s3.test", domain: "s3.test:80"},
+		{name: "virtual host of a domain after a blank", want: ok, method: "PUT", signed: "alpha.s3.test/dir/key", host: "alpha.s3.test", domain: "s3.other, s3.test"},
 		{name: "sts below the domain", want: ok, method: "POST", signed: "sts.s3.test/", host: "10.0.0.5:8333", forwarded: "sts.s3.test", service: "sts"},
 		{name: "s3 tables below the domain", want: ok, method: "GET", signed: "tables.s3.test/buckets", host: "tables.s3.test", service: "s3tables"},
 
