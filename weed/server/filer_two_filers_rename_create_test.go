@@ -6,9 +6,11 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -243,6 +245,37 @@ func TestFolderMadeAgainWhileTheOneAboveIsRenamed(t *testing.T) {
 			}
 			if told != 1 {
 				t.Errorf("%d events say that the folder is deleted, want 1", told)
+			}
+		})
+	}
+}
+
+// An expired S3 object stays stored while a transaction lists its folder. It does not
+// bring the folder back once that is renamed, but a file behind it does.
+func TestExpiredObjectDoesNotBringARenamedFolderBack(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("another file comes: %v", late), func(t *testing.T) {
+			swapNotificationQueue(t, &captureQueue{})
+			store := newTxnRenameStore()
+			store.entries["/ckpt/old"] = newDirectoryEntry("/ckpt/old", 101)
+			expired := newFileEntry("/ckpt/old/expired", 102)
+			expired.Crtime, expired.Mtime, expired.TtlSec = time.Unix(1700000000, 0), time.Unix(1700000000, 0), 60
+			expired.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+			store.entries["/ckpt/old/expired"] = expired
+			h := newRacingFilers(t, store)
+			store.refuse = func(int) error {
+				if !late {
+					return nil
+				}
+				return store.renameTestStore.InsertEntry(context.Background(), newFileEntry("/ckpt/old/late", 103))
+			}
+			if _, err := h.a.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
+				OldDirectory: "/ckpt", OldName: "old", NewDirectory: "/ckpt", NewName: "new",
+			}); err != nil {
+				t.Fatalf("rename: %v", err)
+			}
+			if there := raceTestHas(store.renameTestStore, "/ckpt/old"); there != late {
+				t.Errorf("the old folder is there: %v, want %v", there, late)
 			}
 		})
 	}

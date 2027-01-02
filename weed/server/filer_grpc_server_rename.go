@@ -1165,11 +1165,8 @@ func (fs *FilerServer) putBackWrittenFolders(ctx context.Context, events []metad
 			continue
 		}
 		looks.Go(func() error {
-			_, err := fs.filer.Store.ListDirectoryEntries(ctx, event.oldEntry.FullPath, "", false, 1, func(entry *filer.Entry) (bool, error) {
-				written[i] = entry
-				return false, nil
-			})
-			if err != nil {
+			var err error
+			if written[i], err = fs.filer.FirstStoredIn(ctx, event.oldEntry.FullPath); err != nil {
 				glog.WarningfCtx(ctx, "list folder %s again after it was renamed: %v", event.oldEntry.FullPath, err)
 			}
 			return nil
