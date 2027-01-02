@@ -176,7 +176,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 	// Use the filer path as the lock key since inode numbers are
 	// assigned per-mount and differ across mount instances.
 	if wfs.lockClient != nil && flags&fuse.O_ANYWRITE != 0 && (fileHandle.dlmLock.Load() == nil || fileHandle.dlmAsk.Load() != nil || fileHandle.dlmUnread.Load()) {
-		if err := wfs.lockForWriting(ctx, fileHandle, path); err != nil {
+		if err := wfs.lockForWriting(ctx, fileHandle); err != nil {
 			wfs.ReleaseHandle(openFh)
 			if ctx.Err() != nil {
 				// interrupted while another mount holds the file
@@ -184,7 +184,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			}
 			// No lock server is reachable: proceeding would silently drop
 			// cross-mount write serialization, so fail the open instead.
-			glog.Warningf("create lock %s: %v", path, err)
+			glog.Warningf("create lock %s: %v", fileHandle.FullPath(), err)
 			return nil, 0, fuse.Status(syscall.EAGAIN)
 		}
 	}
@@ -198,11 +198,11 @@ type dlmAsk struct {
 	err  error              // set before done: no lock server gave or refused the lock
 }
 
-// lockForWriting returns when fh holds the distributed lock on path, which all
+// lockForWriting returns when fh holds the distributed lock on its path, which all
 // write opens of the file on this mount share. One of them at a time asks the
 // filer: it refuses a second one while the first has the lock, and the lock is
 // let go at the last close, which does not come before the second open is done.
-func (wfs *WFS) lockForWriting(ctx context.Context, fh *FileHandle, path util.FullPath) error {
+func (wfs *WFS) lockForWriting(ctx context.Context, fh *FileHandle) error {
 	for {
 		askCtx, stop := context.WithCancel(ctx)
 		ask := &dlmAsk{stop: stop, done: make(chan struct{})}
@@ -212,7 +212,7 @@ func (wfs *WFS) lockForWriting(ctx context.Context, fh *FileHandle, path util.Fu
 			// the two sees the other.
 			locked := fh.dlmLock.Load() != nil
 			if !locked {
-				locked, err = wfs.askForWriting(askCtx, fh, path)
+				locked, err = wfs.askForWriting(askCtx, fh)
 			}
 			if locked && fh.dlmUnread.Load() {
 				err = wfs.readAfterLock(ctx, fh)
@@ -245,9 +245,11 @@ func (wfs *WFS) lockForWriting(ctx context.Context, fh *FileHandle, path util.Fu
 	}
 }
 
-// askForWriting takes the lock on path for fh from the filer. It reports whether
-// fh has got one, this or another.
-func (wfs *WFS) askForWriting(ctx context.Context, fh *FileHandle, path util.FullPath) (locked bool, err error) {
+// askForWriting takes the lock on the path of fh from the filer. It reports whether
+// fh has got one, this or another. It has not when the file was renamed meanwhile:
+// giveLock has ended ctx then, and the open asks again.
+func (wfs *WFS) askForWriting(ctx context.Context, fh *FileHandle) (locked bool, err error) {
+	path := fh.FullPath()
 	owner := fmt.Sprintf("mount-%d", wfs.signature)
 	lock, err := wfs.lockClient.NewBlockingLongLivedLockContext(ctx, string(path), owner, lock_manager.LiveLockTTL, 0)
 	if err != nil {
@@ -258,8 +260,27 @@ func (wfs *WFS) askForWriting(ctx context.Context, fh *FileHandle, path util.Ful
 		return true, nil
 	}
 	fh.dlmUnread.Store(true)
+	if wfs.takeBackLeftLock(fh, lock) {
+		return false, ctx.Err()
+	}
 	glog.V(1).Infof("DLM lock acquired for %s", path)
 	return true, nil
+}
+
+// takeBackLeftLock takes lock, just given to fh, off it again when it is not for the
+// path of fh: a rename that came before found no lock to take along.
+func (wfs *WFS) takeBackLeftLock(fh *FileHandle, lock *cluster.LiveLock) bool {
+	if lock.Key() == string(fh.FullPath()) {
+		return false // a rename from here on finds the lock
+	}
+	// A rename that did find it may be taking it along.
+	handleLock := wfs.fhLockTable.AcquireLock("renameDLM", fh.fh, util.ExclusiveLock)
+	left := lock.Key() != string(fh.FullPath()) && fh.dlmLock.CompareAndSwap(lock, nil)
+	wfs.fhLockTable.ReleaseLock(fh.fh, handleLock)
+	if left {
+		lock.Stop()
+	}
+	return left
 }
 
 // readAfterLock takes the filer's entry once fh has the lock: the flush of the
