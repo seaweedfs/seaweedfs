@@ -56,6 +56,9 @@ func (c *commandS3CircuitBreaker) Help() string {
 	# delete circuit breaker config of x
 	s3.circuitBreaker -buckets x -delete -apply
 
+	# delete the limits of one type only
+	s3.circuitBreaker -buckets x -delete -type MB -apply
+
 	# clear all circuit breaker config
 	s3.circuitBreaker -delete -apply
 	`
@@ -106,6 +109,10 @@ func (c *commandS3CircuitBreaker) Do(args []string, commandEnv *CommandEnv, writ
 		cmdBuckets, cmdActions, _, err := c.initActionsAndValues(buckets, actions, limitType, values, true)
 		if err != nil {
 			return err
+		}
+		// as when a limit is set, a type without actions stands for each action
+		if len(cmdActions) == 0 && len(*limitType) > 0 {
+			cmdActions = s3_constants.AllowedActions
 		}
 		// a limit is named by its action and its type
 		if len(cmdActions) > 0 && *limitType != s3_constants.LimitTypeCount && *limitType != s3_constants.LimitTypeBytes {
