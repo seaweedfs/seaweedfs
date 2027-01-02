@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -212,11 +213,16 @@ func TestKubernetesRequestsSendTheCurrentToken(t *testing.T) {
 		if strings.HasSuffix(r.URL.Path, "/persistentvolumes") {
 			kind = "PersistentVolumeList"
 		}
-		fmt.Fprintf(w, `{"kind":%q,"items":[]}`, kind)
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusConflict) // a patch follows
+		}
+		fmt.Fprintf(w, `{"kind":%q,"items":[],"metadata":{"uid":"u"}}`, kind)
 	}))
 	defer api.Close()
 	path := filepath.Join(t.TempDir(), "token")
-	a := &InClusterVolumeAttachments{client: &http.Client{Transport: currentToken{path, http.DefaultTransport}}, host: api.URL, token: "first"}
+	a := &InClusterVolumeAttachments{client: http.DefaultClient, host: api.URL, token: "first", tokenFile: path}
+	pvcs := &InClusterPVCMetadataResolver{client: http.DefaultClient, host: api.URL, token: "first", tokenFile: path}
+	objects := &InClusterSwBlockVolumeRegistrar{client: http.DefaultClient, host: api.URL, token: "first", tokenFile: path, namespace: "ns"}
 	for _, c := range []struct{ file, want string }{{"", "Bearer first"}, {"second\n", "Bearer second"}, {"third", "Bearer third"}} {
 		if c.file != "" {
 			if err := os.WriteFile(path, []byte(c.file), 0o600); err != nil {
@@ -227,8 +233,14 @@ func TestKubernetesRequestsSendTheCurrentToken(t *testing.T) {
 		if _, err := a.OtherAttachment(context.Background(), "v1", "node-a"); err != nil {
 			t.Fatal(err)
 		}
-		if len(got) != 2 || got[0] != c.want || got[1] != c.want {
-			t.Errorf("token file %q: the API server got %q; want %q twice", c.file, got, c.want)
+		if _, err := pvcs.ResolvePVCUID(context.Background(), "claim", "ns"); err != nil {
+			t.Fatal(err)
+		}
+		if err := objects.EnsureVolumeObject(context.Background(), VolumeSpec{VolumeID: "v1", PVCName: "claim"}); err != nil {
+			t.Fatal(err)
+		}
+		if want := slices.Repeat([]string{c.want}, 5); !slices.Equal(got, want) {
+			t.Errorf("token file %q: the API server got %q; want %q", c.file, got, want)
 		}
 	}
 }

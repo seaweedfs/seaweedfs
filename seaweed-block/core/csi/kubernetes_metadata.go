@@ -25,23 +25,26 @@ const (
 )
 
 type InClusterPVCMetadataResolver struct {
-	client *http.Client
-	host   string
-	token  string
+	client    *http.Client
+	host      string
+	token     string
+	tokenFile string
 }
 
 type InClusterSwBlockVolumeRegistrar struct {
 	client    *http.Client
 	host      string
 	token     string
+	tokenFile string
 	namespace string
 }
 
 // InClusterVolumeAttachments reads the VolumeAttachments of the cluster.
 type InClusterVolumeAttachments struct {
-	client *http.Client
-	host   string
-	token  string
+	client    *http.Client
+	host      string
+	token     string
+	tokenFile string
 }
 
 func NewInClusterVolumeAttachments() (*InClusterVolumeAttachments, error) {
@@ -49,7 +52,7 @@ func NewInClusterVolumeAttachments() (*InClusterVolumeAttachments, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &InClusterVolumeAttachments{client: client, host: host, token: token}, nil
+	return &InClusterVolumeAttachments{client: client, host: host, token: token, tokenFile: serviceAccountTokenPath}, nil
 }
 
 // OtherAttachment implements VolumeAttachments. It compares with the node that
@@ -111,7 +114,7 @@ func (a *InClusterVolumeAttachments) list(ctx context.Context, path, kind string
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+a.token)
+	setToken(req, a.token, a.tokenFile)
 	resp, err := answer.DoHTTP(a.client, req, answer.Unsent)
 	if err != nil {
 		return err
@@ -141,7 +144,7 @@ func NewInClusterPVCMetadataResolver() (*InClusterPVCMetadataResolver, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &InClusterPVCMetadataResolver{client: client, host: host, token: token}, nil
+	return &InClusterPVCMetadataResolver{client: client, host: host, token: token, tokenFile: serviceAccountTokenPath}, nil
 }
 
 func NewInClusterSwBlockVolumeRegistrar(namespace string) (*InClusterSwBlockVolumeRegistrar, error) {
@@ -153,7 +156,7 @@ func NewInClusterSwBlockVolumeRegistrar(namespace string) (*InClusterSwBlockVolu
 	if err != nil {
 		return nil, err
 	}
-	return &InClusterSwBlockVolumeRegistrar{client: client, host: host, token: token, namespace: namespace}, nil
+	return &InClusterSwBlockVolumeRegistrar{client: client, host: host, token: token, tokenFile: serviceAccountTokenPath, namespace: namespace}, nil
 }
 
 func newInClusterKubernetesClient() (*http.Client, string, string, error) {
@@ -176,27 +179,23 @@ func newInClusterKubernetesClient() (*http.Client, string, string, error) {
 	}
 	client := &http.Client{
 		Timeout: 10 * time.Second,
-		Transport: currentToken{serviceAccountTokenPath, &http.Transport{TLSClientConfig: &tls.Config{
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{
 			RootCAs:    roots,
 			MinVersion: tls.VersionTLS12,
-		}}},
+		}},
 	}
 	return client, "https://" + net.JoinHostPort(host, port), strings.TrimSpace(string(tokenBytes)), nil
 }
 
-// currentToken sends the token that the file has now: Kubernetes replaces it
-// before it expires. If the file cannot be read, the request keeps its own.
-type currentToken struct {
-	path string
-	next http.RoundTripper
-}
-
-func (c currentToken) RoundTrip(req *http.Request) (*http.Response, error) {
-	if b, err := os.ReadFile(c.path); err == nil && len(bytes.TrimSpace(b)) > 0 {
-		req = req.Clone(req.Context())
-		req.Header.Set("Authorization", "Bearer "+string(bytes.TrimSpace(b)))
+// setToken sends the token that the file has now: Kubernetes replaces it before
+// it expires. If the file cannot be read, it is the token of the start.
+func setToken(req *http.Request, start, file string) {
+	if b, err := os.ReadFile(file); err == nil && len(bytes.TrimSpace(b)) > 0 {
+		start = string(bytes.TrimSpace(b))
 	}
-	return c.next.RoundTrip(req)
+	if start != "" {
+		req.Header.Set("Authorization", "Bearer "+start)
+	}
 }
 
 func (r *InClusterPVCMetadataResolver) ResolvePVCUID(ctx context.Context, name, namespace string) (string, error) {
@@ -211,7 +210,7 @@ func (r *InClusterPVCMetadataResolver) ResolvePVCUID(ctx context.Context, name, 
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+r.token)
+	setToken(req, r.token, r.tokenFile)
 	resp, err := answer.DoHTTP(r.client, req, answer.Unsent)
 	if err != nil {
 		return "", err
@@ -309,9 +308,7 @@ func (r *InClusterSwBlockVolumeRegistrar) setJSONHeaders(req *http.Request) {
 	if req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if r.token != "" {
-		req.Header.Set("Authorization", "Bearer "+r.token)
-	}
+	setToken(req, r.token, r.tokenFile)
 }
 
 type swBlockVolumeObject struct {
