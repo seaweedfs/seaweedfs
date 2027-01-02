@@ -747,6 +747,13 @@ func (rules StorageRules) toProto() *filer_pb.FilerConf {
 	return m
 }
 
+// ToText writes only the fields that are set: earlier versions refuse the whole
+// file for one field that they do not know.
 func (fc *FilerConf) ToText(writer io.Writer) error {
-	return ProtoToText(writer, fc.ToProto())
+	text, err := jsonpb.MarshalOptions{Indent: "  "}.Marshal(fc.ToProto())
+	if err != nil {
+		return fmt.Errorf("marshal %s: %w", FilerConfName, err)
+	}
+	_, err = writer.Write(text)
+	return err
 }
