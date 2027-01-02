@@ -298,11 +298,10 @@ func takeEcDeletes(env *Env, writer io.Writer, topologyInfo *master_pb.TopologyI
 			ids, err := readEcDeletionJournal(env.GrpcDialOption, server, collection, vid)
 			mu.Lock()
 			defer mu.Unlock()
+			maps.Copy(deleted, ids) // also those read before an error
 			if err != nil {
 				fmt.Fprintf(writer, "rollback: files of volume %d whose delete was recorded on %s may be back: %v\n", vid, server, err)
-				return nil
 			}
-			maps.Copy(deleted, ids)
 			return nil
 		})
 	}

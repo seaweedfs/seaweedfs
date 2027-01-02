@@ -201,5 +201,9 @@ func TestFailedEcEncodeDoesNotWaitForAStalledJournal(t *testing.T) {
 		if !server.writable {
 			t.Errorf("stalls %v: the original takes no writes", stalls)
 		}
+		slices.Sort(server.deleted)
+		if got := slices.Compact(server.deleted); len(got) != server.pieces {
+			t.Errorf("stalls %v: deleted in the original: %v, want the %d files read", stalls, got, server.pieces)
+		}
 	}
 }
