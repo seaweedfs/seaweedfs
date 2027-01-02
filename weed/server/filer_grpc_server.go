@@ -315,7 +315,7 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 			if !routed {
 				return false
 			}
-			current, err := fs.filer.FindEntry(ctx, fullpath)
+			current, err := fs.storedEntry(ctx, fullpath)
 			return req.OExcl && err == nil || conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, current)
 		})
 	} else {

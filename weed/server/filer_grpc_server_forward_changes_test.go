@@ -95,3 +95,22 @@ func TestForwardedCreateWaitsForTheChangesItBuildsOn(t *testing.T) {
 		})
 	}
 }
+
+func TestForwardedCreateChecksBeforeAndAfterTheWait(t *testing.T) {
+	ctx := context.Background()
+	c := newTwoFilers(t)
+	setRing(c.fsB, time.Nanosecond, []pb.ServerAddress{c.addrA, c.addrB})
+	ma := filer.NewMetaAggregator(c.fsB.filer, c.addrB, c.dial)
+	c.fsB.filer.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	ma.TrackPeerForTesting(c.addrA)
+	ma.NotePeerStoreForTesting(c.addrA, false)
+
+	t.Run("an expired entry stays for the create that holds the path", func(t *testing.T) {
+		expired := &filer.Entry{FullPath: "/expired", Attr: filer.Attr{Mode: 0o644, TtlSec: 1, Crtime: time.Now().Add(-time.Hour)}}
+		require.NoError(t, c.fsB.filer.Store.InsertEntry(ctx, expired))
+		require.True(t, c.fsB.lacksEntry(ctx, expired.FullPath))
+		_, err := c.fsB.filer.Store.FindEntry(ctx, expired.FullPath)
+		require.NoError(t, err)
+	})
+}

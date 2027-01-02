@@ -491,9 +491,26 @@ func (fs *FilerServer) awaitForwarderEvents(ctx context.Context, outdated func()
 	}
 }
 
+// storedEntry returns what this filer's store has at path. Unlike a lookup it
+// leaves an expired entry there: the caller does not hold the path, and the
+// delete could take what another create has just put in its place.
+func (fs *FilerServer) storedEntry(ctx context.Context, path util.FullPath) (*filer.Entry, error) {
+	if path == "/" {
+		return filer.Root, nil
+	}
+	entry, err := fs.filer.Store.FindEntry(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	if expiresAt, ok := entry.ExpiresAt(); ok && expiresAt.Before(time.Now()) {
+		return nil, filer_pb.ErrNotFound
+	}
+	return entry, nil
+}
+
 // lacksEntry reports whether this filer's store has nothing at path.
 func (fs *FilerServer) lacksEntry(ctx context.Context, path util.FullPath) bool {
-	_, err := fs.filer.FindEntry(ctx, path)
+	_, err := fs.storedEntry(ctx, path)
 	return errors.Is(err, filer_pb.ErrNotFound)
 }
 
