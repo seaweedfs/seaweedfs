@@ -104,6 +104,16 @@ else
     fail "mkdir"
 fi
 
+# fsync of a directory, as databases do after they add or rename a file
+got=$(python3 - "$TD" 2>&1 <<'PY'
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+os.fsync(fd)
+os.fdatasync(fd)
+PY
+)
+[ $? -eq 0 ] && pass "fsync of a directory" || fail "fsync of a directory: ${got##*$'\n'}"
+
 # unlink
 u="$TD/gone.txt"
 : >"$u" 2>/dev/null
