@@ -1069,9 +1069,20 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 						diskAnchorTsNs = processedTsNs
 					}
 				}
+				// The ring has its own hold. If it reaches back to what this pass
+				// read, which is all through the flush low-watermark, go on there:
+				// the wait for a flush can take a flush interval.
+				readThroughTsNs := max(lastReadTime.Time.UnixNano(), diskPassProvenTsNs)
+				ringContinues := !errors.Is(readInMemoryLogErr, log_buffer.ResumeFromDiskError) &&
+					ringServesCursor(readThroughTsNs, aggBuffer.GetEarliestTime(), aggBuffer.GetLastEvictedOriginalTsNs(), fs.filer.MetaAggregator.NewPeerStartTsNs())
 				// A hold is not a gap: clear any stale ResumeFromDiskError so the
 				// next pass's disk-miss handling cannot skip past the held entry.
 				readInMemoryLogErr = nil
+				if ringContinues {
+					lastReadTime = log_buffer.NewMessagePosition(readThroughTsNs, gapResumeCursorOffset)
+					diskAnchorTsNs = max(diskAnchorTsNs, readThroughTsNs)
+					continue
+				}
 				if !waitHeld("disk", flushChan) {
 					return nil
 				}
