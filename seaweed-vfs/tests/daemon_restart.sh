@@ -134,7 +134,7 @@ P
 # Work on the same files in two directories, which are of two mounts. Prints what
 # goes wrong.
 cat >"$W/both.py" <<'P'
-import fcntl, multiprocessing, os, sys, time
+import fcntl, multiprocessing, os, sys, threading, time
 a, b = sys.argv[2:]
 def put(path, data=b"x"):
     with open(path, "wb") as f:
@@ -223,6 +223,27 @@ def upgrade(): # two holders of a shared lock both want it exclusive
             print("upgrade", m, "fcntl", first, p.exitcode)
         os.close(x)
         os.close(y)
+def sibling(): # a thread locks the file while another gives its shared lock up
+    put(f"{a}/s")
+    for i in range(10):
+        x, y = os.open(f"{a}/s", os.O_RDWR), os.open(f"{b}/s", os.O_RDWR)
+        for fd in (x, y):
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        os.pwrite(x, os.urandom(8 << 20), 0) # makes the flush before the unlock slow
+        st, got = os.fstat(x), []
+        name = f" {os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino} "
+        t = threading.Thread(target=lambda: got.append(refused(fcntl.flock, x)))
+        t.start()
+        while t.is_alive() and name in open("/proc/locks").read():
+            pass
+        fcntl.flock(x, fcntl.LOCK_SH)
+        t.join()
+        got.append(refused(fcntl.flock, y))
+        os.close(x)
+        got.append(refused(fcntl.flock, y))
+        os.close(y)
+        if got != [True, True, False]:
+            print("sibling", i, got)
 def fstat(): # a file that has lost the name it was opened by
     for i in range(60):
         put(f"{a}/f{i}")
@@ -735,7 +756,7 @@ open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     rm -r "$M/$d/moved"
     check "a removed directory is gone with its mount" \
         "$(ls "$M2/$d/moved" 2>&1 | grep -o 'No such file') $(grep -c "$M2/$d/moved" /proc/mounts)" "No such file 0"
-    for test in read unlock upgrade fstat links last allocate append; do
+    for test in read unlock upgrade sibling fstat links last allocate append; do
         check "$test in two mounts" "$(python3 -I "$W/both.py" "$test" "$M/$d" "$M2/$d" 2>&1; echo $?)" 0
     done
     rm -r "$M2/$d"
