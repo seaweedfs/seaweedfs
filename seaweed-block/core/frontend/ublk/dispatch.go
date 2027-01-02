@@ -154,7 +154,7 @@ func (h handler) serve(ctx context.Context, r request, buf []byte) (result int32
 	if err != nil || n != len(data) {
 		return errno(syscall.EIO)
 	}
-	if r.flags&ioFlagFUA != 0 {
+	if r.flags&ioFlagFUA != 0 && !frontend.WritesThrough(h.backend) {
 		if err := h.backend.Sync(ctx); err != nil {
 			return errno(syscall.EIO)
 		}

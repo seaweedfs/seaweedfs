@@ -184,3 +184,11 @@ func (b *providerBackend) Sync(ctx context.Context) error {
 	}
 	return backend.Sync(ctx)
 }
+
+// WriteThrough answers for the open backend. Before the first open no write has
+// succeeded.
+func (b *providerBackend) WriteThrough() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return frontend.WritesThrough(b.backend)
+}

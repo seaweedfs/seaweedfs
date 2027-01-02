@@ -303,7 +303,7 @@ func (h *IOHandler) write(ctx context.Context, cmd IOCommand) IOResult {
 	if rec, ok := h.backend.(targetWriteRecorder); ok {
 		rec.RecordTargetWrite(n, time.Since(start))
 	}
-	if cmd.FUA {
+	if cmd.FUA && !h.writeThrough() {
 		if err := h.backend.Sync(ctx); err != nil {
 			return mapBackendError(ctx, err, "FUA sync")
 		}
@@ -329,6 +329,9 @@ func (h *IOHandler) discardUnit() uint32 {
 	}
 	return 0
 }
+
+// writeThrough reports whether the volume has no volatile write cache.
+func (h *IOHandler) writeThrough() bool { return h != nil && frontend.WritesThrough(h.backend) }
 
 // discard checks every range and the total before the first write.
 func (h *IOHandler) discard(ctx context.Context, cmd IOCommand) IOResult {

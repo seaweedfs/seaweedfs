@@ -22,10 +22,14 @@ import (
 
 func newFeaturesHarness(t *testing.T) (*nvme.Target, *nvmeClient) {
 	t.Helper()
-	rec := testback.NewRecordingBackend(frontend.Identity{
+	return newFeaturesHarnessOn(t, testback.NewRecordingBackend(frontend.Identity{
 		VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1,
-	})
-	prov := testback.NewStaticProvider(rec)
+	}))
+}
+
+func newFeaturesHarnessOn(t *testing.T, b frontend.Backend) (*nvme.Target, *nvmeClient) {
+	t.Helper()
+	prov := testback.NewStaticProvider(b)
 	tg := nvme.NewTarget(nvme.TargetConfig{
 		Listen:    "127.0.0.1:0",
 		SubsysNQN: "nqn.2026-04.example.v3:subsys",

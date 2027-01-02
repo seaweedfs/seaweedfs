@@ -538,6 +538,14 @@ target stopped can be reported successful
 so a successful flush there is not proof either. The default `best-effort` acknowledges a write with no replica, and a
 `best-effort` volume is not failed over automatically: blockmaster holds it, `sw-block ops failover` refuses it, and
 the volume waits for its primary to return.
+
+**If no write that the guest saw complete may be missing after a failover, run every replica of the volume with
+`--write-through`.** It needs `--replication-ack` `sync-quorum` or `sync-all`. A write then completes only once it is on
+the disks of the replicas that the mode needs, as after a flush. An NVMe/TCP or iSCSI host sees a disk without a write
+cache and sends it no flush, so there is no flush either that could be reported successful too early. The price: a write
+without a flush waits for those disks too. A guest that flushes after each write, as a database does with its log, waits
+for them already. Take the option away only while no host is connected: a connected host goes on without flushes.
+
 Under a writing guest a single fault can stop writes until an operator
 acts. The limits, as they show on a running system:
 

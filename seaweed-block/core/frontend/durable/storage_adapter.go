@@ -151,6 +151,9 @@ type StorageBackend struct {
 	// discardUnit is the size of a chunk in bytes when the volume takes
 	// discards, else 0. Set before the first I/O.
 	discardUnit uint32
+	// writeThrough: a write is answered only once it is as durable as after a
+	// Sync. Set before the first I/O.
+	writeThrough bool
 	// testBeforeIOLock, test-only, runs in admit after the readiness check,
 	// right before the I/O lock (an arrival handshake for queued I/O).
 	testBeforeIOLock func()
@@ -691,6 +694,11 @@ func (b *StorageBackend) Sync(ctx context.Context) error {
 		return err
 	}
 	defer release()
+	return b.syncAdmitted(ctx)
+}
+
+// syncAdmitted is Sync past its doors, for an operation that was admitted.
+func (b *StorageBackend) syncAdmitted(ctx context.Context) error {
 	start := time.Now()
 	// T4b-5: if an observer is installed, delegate the FULL sync
 	// job — the observer (ReplicationVolume) owns both the local
@@ -900,11 +908,16 @@ func (b *StorageBackend) writeCommand(ctx context.Context, name string, offset i
 	if n > 0 {
 		b.profile.recordBackendWrite(n, time.Since(start))
 	}
-	if err == nil {
+	if err == nil && b.writeThrough {
+		err = b.syncAdmitted(ctx) // its admission is this command's
+	} else if err == nil {
 		err = b.leaseRunsAtCompletion()
 	}
 	return n, err
 }
+
+// WriteThrough reports whether a write is durable once it is answered.
+func (b *StorageBackend) WriteThrough() bool { return b.writeThrough }
 
 // leaseRunsAtCompletion is asked after an admitted operation took effect and
 // before it is acknowledged: the host may have been suspended, or the operation

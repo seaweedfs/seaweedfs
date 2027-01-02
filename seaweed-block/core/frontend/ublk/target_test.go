@@ -40,6 +40,23 @@ func TestTarget_ProviderBackendCarriesTheContract(t *testing.T) {
 	}
 }
 
+// The device gets the volume through the provider glue, which must say, too,
+// that the volume writes through.
+func TestTarget_ProviderBackendAddsNoSyncToAWriteThroughVolume(t *testing.T) {
+	rb := testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"})
+	b := &providerBackend{provider: testback.NewStaticProvider(writeThroughBackend{rb}), volumeID: "v1"}
+	h := handler{backend: b, size: testSize}
+	if frontend.WritesThrough(b) {
+		t.Fatal("it writes through before a backend is open")
+	}
+	if got := h.handle(context.Background(), request{op: ioOpWrite, flags: ioFlagFUA, nrSectors: 8}, make([]byte, 4096)); got != 4096 {
+		t.Fatalf("FUA write through the provider: %d", got)
+	}
+	if rb.WriteCount() != 1 || rb.SyncCount() != 0 {
+		t.Fatalf("FUA write: %d writes %d syncs, want 1 and 0", rb.WriteCount(), rb.SyncCount())
+	}
+}
+
 func TestConfig_Validate(t *testing.T) {
 	ok := Config{Backend: &failingBackend{}, Size: 1 << 30, BlockSize: 4096}
 	if err := ok.validate(); err != nil || ok.Queues != DefaultQueues || ok.QueueDepth != DefaultQueueDepth || ok.MaxIOBytes != DefaultMaxIOBytes {

@@ -415,7 +415,7 @@ core/frontend/iscsi/t2_v2port_session_edge_test.go	startSessionEdgeTarget	addr0	
 core/frontend/nvme/admin_async_ana_test.go	waitForANAChangeCountRead	sleep	1
 core/frontend/nvme/admin_async_test.go	TestT2Batch11b_AER_TwoSessionsBothPark	addr0	1
 core/frontend/nvme/admin_async_test.go	newAERHarness	addr0	1
-core/frontend/nvme/admin_features_test.go	newFeaturesHarness	addr0	1
+core/frontend/nvme/admin_features_test.go	newFeaturesHarnessOn	addr0	1
 core/frontend/nvme/admin_log_test.go	newANAHarness	addr0	1
 core/frontend/nvme/connected_hosts_test.go	TestTargetConnectedHostsFollowsAdminQueues	addr0	1
 core/frontend/nvme/connected_hosts_test.go	waitHosts	sleep	1

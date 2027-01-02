@@ -139,6 +139,8 @@ var ErrDetachOutcomeUnknown = errors.New("durable: detach outcome unknown; I/O s
 // ProviderConfig configures a DurableProvider.
 type ProviderConfig struct {
 	WALHold frontend.WALHoldConfig
+	// WriteThrough answers a write only once it is as durable as after a Sync.
+	WriteThrough bool
 	// RecoveryProgress observes completed local-create and local-open work
 	// before RecoverVolume.
 	RecoveryProgress func(storage.RecoveryPhase, uint64)
@@ -1329,7 +1331,7 @@ func (p *DurableProvider) wrap(volumeID, path string, impl ImplName, s storage.L
 		EndpointVersion: proj.EndpointVersion,
 	}
 	b := NewStorageBackend(s, p.view, id)
-	b.walHold = p.cfg.WALHold
+	b.walHold, b.writeThrough = p.cfg.WALHold, p.cfg.WriteThrough
 	if ws, ok := s.(*storage.WALStore); ok && p.spaceBack(impl) {
 		b.discardUnit = uint32(ws.ChunkBlocks()) * uint32(ws.BlockSize())
 	}

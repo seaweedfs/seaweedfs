@@ -143,7 +143,7 @@ var blockvolumeBoolFlags = map[string]bool{
 	"chunk-control-endpoint": true, "chunk-detach-plain-supported": true, "chunk-detach-precopy": true,
 	"chunk-maintenance-gc": true, "durable-wal-multiblock-records": true, "durable-wal-recovery-test-disable-flusher": true, "space-back": true,
 	"runtime-rebuild-endpoint": true, "status-recovery": true, "t0-print-ready": true, "t1-readiness": true,
-	"version": true, "workspace-lease": true,
+	"version": true, "workspace-lease": true, "write-through": true,
 }
 
 // renderEnv is a settings file: KEY=VALUE lines in key order, each value
