@@ -5263,19 +5263,36 @@ impl Volume {
     /// order as a durable write; the write guards are dropped for each flush
     /// as in write_synced_run, so reads do not wait on the fsync.
     pub fn delete_needle(&self, n: &mut Needle, fsync: bool) -> Result<Size, VolumeError> {
+        self.delete_needle_appended_by(n, 0, fsync)
+    }
+
+    /// delete_needle that keeps a needle appended after `appended_by_ns`, unless
+    /// that is zero. With `fsync` it syncs in any case, so it also settles
+    /// earlier deletes.
+    pub fn delete_needle_appended_by(
+        &self,
+        n: &mut Needle,
+        appended_by_ns: u64,
+        fsync: bool,
+    ) -> Result<Size, VolumeError> {
         // A refused delete must not cancel a write that can still land.
         self.check_deletable()?;
-        self.cancel_pending_writes(n.id, n.cookie);
+        if appended_by_ns == 0 {
+            self.cancel_pending_writes(n.id, n.cookie);
+        }
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _writing = self.begin_writing();
         let staged = {
             let _guard = self.data_file_access_control.write_lock();
             let mut io = self.io.write().unwrap();
             self.check_deletable()?;
-            if !fsync {
-                return self.do_delete_request(&mut io, n, true);
+            let keep = appended_by_ns > 0 && self.is_appended_after(&io, n.id, appended_by_ns)?;
+            match (keep, fsync) {
+                (true, false) => return Ok(Size(0)),
+                (true, true) => None,
+                (false, false) => return self.do_delete_request(&mut io, n, true),
+                (false, true) => self.append_delete_request(&mut io, n)?,
             }
-            self.append_delete_request(&mut io, n)?
         };
         // An already-deleted needle still syncs: an earlier delete may have
         // skipped it.
@@ -5304,6 +5321,23 @@ impl Volume {
             self.check_read_write_error(None);
         }
         Ok(size)
+    }
+
+    /// Whether the live needle was appended after `ns`, or may have been: a
+    /// version before 3 records no append time.
+    fn is_appended_after(&self, io: &VolumeIo, id: NeedleId, ns: u64) -> Result<bool, VolumeError> {
+        let Some(nm) = io.nm.as_ref() else {
+            return Ok(false);
+        };
+        let Some(nv) = self.lookup(nm, id)?.filter(|nv| !nv.size.is_deleted()) else {
+            return Ok(false);
+        };
+        if self.version() < VERSION_3 {
+            return Ok(true);
+        }
+        let mut live = Needle::default();
+        self.read_needle_meta_at_unlocked(io, &mut live, nv.offset.to_actual_offset(), nv.size)?;
+        Ok(live.append_at_ns > ns)
     }
 
     pub fn check_deletable(&self) -> Result<(), VolumeError> {
@@ -11534,6 +11568,69 @@ mod tests {
             .unwrap();
         assert_eq!(size.0, 0);
         assert_eq!(v.sync_counts_for_test(), (1, 1));
+    }
+
+    #[test]
+    fn test_delete_needle_appended_by_keeps_a_needle_without_append_time() {
+        for version in [VERSION_1, VERSION_2] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            let v = Volume::new(
+                dir,
+                dir,
+                VolumeId(1),
+                NeedleMapKind::InMemory,
+                &VolumeSpec {
+                    version,
+                    ..VolumeSpec::default()
+                },
+            )
+            .unwrap();
+            v.write_needle(&mut batch_needle(1, 0xaa, b"payload"), true, false)
+                .unwrap();
+
+            let delete = |appended_by_ns| {
+                v.delete_needle_appended_by(&mut batch_needle(1, 0xaa, b""), appended_by_ns, false)
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(delete(u64::MAX), 0);
+            assert!(delete(0) > 0);
+        }
+    }
+
+    #[test]
+    fn test_delete_needle_appended_by_keeps_a_later_write() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+        let write = |data: &[u8]| {
+            let mut writes = vec![(batch_needle(1, 0xaa, data), false)];
+            assert!(
+                v.write_needles_grouped(&mut writes)
+                    .iter()
+                    .all(|r| r.is_ok())
+            );
+            v.io.read().unwrap().last_append_at_ns
+        };
+        let compared = write(b"payload");
+        let rewritten = write(b"rewritten");
+        let delete = |appended_by_ns, fsync| {
+            v.delete_needle_appended_by(&mut batch_needle(1, 0xaa, b""), appended_by_ns, fsync)
+                .unwrap()
+                .0
+        };
+
+        assert_eq!(delete(compared, false), 0);
+        assert_eq!(v.sync_counts_for_test(), (0, 0));
+        assert_eq!(delete(compared, true), 0);
+        assert_eq!(v.sync_counts_for_test(), (1, 1));
+        let mut n = batch_needle(1, 0xaa, b"");
+        v.read_needle(&mut n).unwrap();
+        assert_eq!(n.data, b"rewritten");
+
+        assert!(delete(rewritten, false) > 0);
+        assert!(v.read_needle(&mut batch_needle(1, 0xaa, b"")).is_err());
     }
 
     /// A durable delete flushes with the write guards dropped, so a read of

@@ -130,7 +130,6 @@ func TestVacuumTaskMarksWritableOnlyWhenNoCopyIsReadOnly(t *testing.T) {
 		{"read-only peer", &vacuumTestServer{readOnly: true}, false},
 		{"writable peer below the threshold", &vacuumTestServer{belowThreshold: true}, true},
 		{"read-only peer below the threshold", &vacuumTestServer{belowThreshold: true, readOnly: true}, false},
-		{"peer below the threshold that does not answer a status", &vacuumTestServer{belowThreshold: true, statusFails: true}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			writable := &vacuumTestServer{}
@@ -147,6 +146,23 @@ func TestVacuumTaskMarksWritableOnlyWhenNoCopyIsReadOnly(t *testing.T) {
 			assert.Equal(t, tt.wantWritable, writable.markedWritable, "marked writable")
 		})
 	}
+}
+
+// A copy that does not answer may have missed deletes that only the other one
+// still records.
+func TestVacuumTaskWaitsForACopyThatDoesNotAnswer(t *testing.T) {
+	writable := &vacuumTestServer{}
+	servers := []string{startVacuumTestServer(t, writable), startVacuumTestServer(t, &vacuumTestServer{belowThreshold: true, statusFails: true})}
+	task := NewVacuumTask("vacuum", servers, 7, "", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	err := task.Execute(context.Background(), &worker_pb.TaskParams{
+		VolumeId:   7,
+		TaskParams: &worker_pb.TaskParams_VacuumParams{VacuumParams: &worker_pb.VacuumTaskParams{GarbageThreshold: 0.3}},
+	})
+	require.ErrorContains(t, err, "deletes are not on every copy")
+	writable.mu.Lock()
+	defer writable.mu.Unlock()
+	assert.False(t, writable.compacted, "compacted")
+	assert.False(t, writable.markedWritable, "marked writable")
 }
 
 func TestVacuumTaskCleansUpWhenTheJobIsCancelled(t *testing.T) {
