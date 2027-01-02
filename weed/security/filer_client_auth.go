@@ -242,7 +242,7 @@ func WithFilerSubscriptionToken(ctx context.Context, source FilerTokenSource) (c
 // bearer with admin authority. It preserves deadlines, cancellation and all
 // unrelated metadata, without modifying the original context's metadata.
 func WithFilerToken(ctx context.Context, source FilerTokenSource) (context.Context, error) {
-	if source == nil || metadata.ValueFromOutgoingContext(ctx, "authorization") != nil {
+	if source == nil || peerTokenSigner(ctx) != nil || metadata.ValueFromOutgoingContext(ctx, "authorization") != nil {
 		return ctx, nil
 	}
 	token, err := source(ctx)

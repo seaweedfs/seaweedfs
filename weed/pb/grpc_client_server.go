@@ -364,8 +364,12 @@ func GrpcDial(ctx context.Context, address string, waitForReady bool, opts ...gr
 
 	owners := &bucketOwners{filer: address, opts: opts}
 	options = append(options,
-		grpc.WithChainUnaryInterceptor(owners.unary, interceptClientUnary),
-		grpc.WithChainStreamInterceptor(owners.stream),
+		grpc.WithChainUnaryInterceptor(owners.unary, interceptClientUnary, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+			return invoker(security.SignForPeer(ctx, address), method, req, reply, cc, opts...)
+		}),
+		grpc.WithChainStreamInterceptor(owners.stream, func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+			return streamer(security.SignForPeer(ctx, address), desc, cc, method, opts...)
+		}),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallSendMsgSize(Max_Message_Size),
 			grpc.MaxCallRecvMsgSize(Max_Message_Size),

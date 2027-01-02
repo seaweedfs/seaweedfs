@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer/posixlock"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -155,6 +156,7 @@ func newTwoFilers(t *testing.T, configure ...func(*FilerServer)) *twoFilers {
 		// An earlier test can have left a connection cached for this port,
 		// waiting out a reconnect backoff that fails every call.
 		pb.InvalidateGrpcConnection(host.ToGrpcAddress())
+		security.ServePeerAddress(host.ToGrpcAddress())
 		f := newRenameTestFiler(t, c.store)
 		f.Dlm = lock_manager.NewDistributedLockManager(host)
 		fs := &FilerServer{

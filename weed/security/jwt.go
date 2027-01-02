@@ -78,6 +78,8 @@ type SeaweedFilerClaims struct {
 	// SessionId is present only on STS session tokens; a token carrying it is
 	// an S3 session credential, not a filer API credential.
 	SessionId string `json:"sid,omitempty"`
+	// Peer is the gRPC address of the only server that accepts the token.
+	Peer string `json:"peer,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -153,6 +155,8 @@ type SeaweedFilerAdminClaims struct {
 	AllowedPrefixes []string `json:"allowed_prefixes,omitempty"`
 	AllowedMethods  []string `json:"allowed_methods,omitempty"`
 	ReadPrefixes    []string `json:"read_prefixes,omitempty"`
+	// Peer is the gRPC address of the only server that accepts the token.
+	Peer string `json:"peer,omitempty"`
 	jwt.RegisteredClaims
 }
 
