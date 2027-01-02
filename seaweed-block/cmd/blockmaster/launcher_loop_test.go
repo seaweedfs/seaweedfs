@@ -11,16 +11,20 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 )
 
-func TestG15d_BlockmasterLauncherTickWritesBlockvolumeManifest(t *testing.T) {
-	h, err := master.New(master.Config{
-		AuthorityStoreDir: t.TempDir(),
-		LifecycleStoreDir: t.TempDir(),
-		Listen:            "127.0.0.1:0",
-	})
+// loopbackMaster starts a blockmaster in this process, on a port that it gets for itself.
+func loopbackMaster(t *testing.T, cfg master.Config) *master.Host {
+	t.Helper()
+	cfg.Listen = "127.0.0.1:0"
+	h, err := master.New(cfg)
 	if err != nil {
 		t.Fatalf("master.New: %v", err)
 	}
 	h.Start()
+	return h
+}
+
+func TestG15d_BlockmasterLauncherTickWritesBlockvolumeManifest(t *testing.T) {
+	h := loopbackMaster(t, master.Config{AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir()})
 	defer func() { _ = h.Close(context.Background()) }()
 	stores := h.Lifecycle()
 	if _, err := stores.Volumes.CreateVolume(lifecycle.VolumeSpec{
@@ -82,15 +86,7 @@ func TestG15d_BlockmasterLauncherTickWritesBlockvolumeManifest(t *testing.T) {
 }
 
 func TestG15d_BlockmasterLauncherTickCanRenderHostPathState(t *testing.T) {
-	h, err := master.New(master.Config{
-		AuthorityStoreDir: t.TempDir(),
-		LifecycleStoreDir: t.TempDir(),
-		Listen:            "127.0.0.1:0",
-	})
-	if err != nil {
-		t.Fatalf("master.New: %v", err)
-	}
-	h.Start()
+	h := loopbackMaster(t, master.Config{AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir()})
 	defer func() { _ = h.Close(context.Background()) }()
 	stores := h.Lifecycle()
 	if _, err := stores.Volumes.CreateVolume(lifecycle.VolumeSpec{
@@ -193,15 +189,7 @@ func yamlStateVolumeSection(t *testing.T, body string) string {
 }
 
 func TestG15d_BlockmasterLauncherTickRendersNVMeManifestFromLifecycleProtocol(t *testing.T) {
-	h, err := master.New(master.Config{
-		AuthorityStoreDir: t.TempDir(),
-		LifecycleStoreDir: t.TempDir(),
-		Listen:            "127.0.0.1:0",
-	})
-	if err != nil {
-		t.Fatalf("master.New: %v", err)
-	}
-	h.Start()
+	h := loopbackMaster(t, master.Config{AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir()})
 	defer func() { _ = h.Close(context.Background()) }()
 	stores := h.Lifecycle()
 	if _, err := stores.Volumes.CreateVolume(lifecycle.VolumeSpec{
@@ -260,15 +248,7 @@ func TestG15d_BlockmasterLauncherTickRendersNVMeManifestFromLifecycleProtocol(t 
 }
 
 func TestG15e_BlockmasterLauncherTickRemovesManifestAfterVolumeDelete(t *testing.T) {
-	h, err := master.New(master.Config{
-		AuthorityStoreDir: t.TempDir(),
-		LifecycleStoreDir: t.TempDir(),
-		Listen:            "127.0.0.1:0",
-	})
-	if err != nil {
-		t.Fatalf("master.New: %v", err)
-	}
-	h.Start()
+	h := loopbackMaster(t, master.Config{AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir()})
 	defer func() { _ = h.Close(context.Background()) }()
 	stores := h.Lifecycle()
 	if _, err := stores.Volumes.CreateVolume(lifecycle.VolumeSpec{

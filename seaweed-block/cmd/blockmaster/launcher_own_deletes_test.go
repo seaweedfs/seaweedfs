@@ -144,11 +144,9 @@ func (c *launcherCluster) open(dir string) {
 	c.t.Helper()
 	c.close()
 	c.log = &bytes.Buffer{}
-	h, err := master.New(master.Config{AuthorityStoreDir: filepath.Join(dir, "authority"), LifecycleStoreDir: filepath.Join(dir, "lifecycle"), Listen: "127.0.0.1:0", Logger: log.New(c.log, "", 0)})
-	c.must(err)
-	h.Start()
+	h := loopbackMaster(c.t, master.Config{AuthorityStoreDir: filepath.Join(dir, "authority"), LifecycleStoreDir: filepath.Join(dir, "lifecycle"), Logger: log.New(c.log, "", 0)})
 	c.h, c.stores = h, h.Lifecycle()
-	_, err = c.stores.Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "m2", DataAddr: "10.0.0.2:9201", CtrlAddr: "10.0.0.2:9101",
+	_, err := c.stores.Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "m2", DataAddr: "10.0.0.2:9201", CtrlAddr: "10.0.0.2:9101",
 		Pools: []lifecycle.StoragePool{{PoolID: "default", TotalBytes: 1 << 40, FreeBytes: 1 << 40, BlockSize: 4096}}})
 	c.must(err)
 }
@@ -487,10 +485,7 @@ func TestALauncherWithoutALifecycleStoreDoesNothing(t *testing.T) {
 	c.create("a")
 	c.pass("a", "make a-r1")
 	c.close()
-	h, err := master.New(master.Config{AuthorityStoreDir: t.TempDir(), Listen: "127.0.0.1:0"})
-	c.must(err)
-	h.Start()
-	c.h = h
+	c.h = loopbackMaster(t, master.Config{AuthorityStoreDir: t.TempDir()})
 	c.pass("no lifecycle store")
 }
 
