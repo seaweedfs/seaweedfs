@@ -227,6 +227,10 @@ func TestFilerCopyKeepsTheSettingsOfAnExistingFolder(t *testing.T) {
 	if err := os.Mkdir(dir, 0750); err != nil {
 		t.Fatal(err)
 	}
+	source, err := os.Stat(dir) // the umask applies
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !runCopy(cmdFilerCopy, []string{dir, "http://" + string(filerAddress) + "/buckets/"}) || CommandExitStatus() != 0 {
 		t.Fatalf("copy failed, exit status %d", CommandExitStatus())
 	}
@@ -238,7 +242,7 @@ func TestFilerCopyKeepsTheSettingsOfAnExistingFolder(t *testing.T) {
 	}
 	want := proto.Clone(existing).(*filer_pb.Entry)
 	attr := fake.updated.GetAttributes()
-	if attr.GetFileMode() != uint32(os.ModeDir|0750) {
+	if attr.GetFileMode() != uint32(source.Mode()) {
 		t.Errorf("mode %o, want the one of the source", attr.GetFileMode())
 	}
 	want.Attributes = attr
