@@ -31,6 +31,7 @@ func TestCommandsDialAVolumeServerStartedWithAnId(t *testing.T) {
 	volume_server_pb.RegisterVolumeServerServer(srv, statusVolumeServer{})
 	go srv.Serve(lis)
 	defer srv.Stop()
+	pb.InvalidateGrpcConnection(lis.Addr().String())
 
 	dn := nodeWithId("no-such-host.invalid", "127.0.0.1:8080")
 	dn.GrpcPort = uint32(lis.Addr().(*net.TCPAddr).Port)

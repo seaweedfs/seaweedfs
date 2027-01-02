@@ -33,6 +33,7 @@ func TestMqTopicCompactWithoutARecordType(t *testing.T) {
 	filer_pb.RegisterSeaweedFilerServer(server, plainTopicFiler{})
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
+	pb.InvalidateGrpcConnection(listener.Addr().String())
 
 	commandEnv := &CommandEnv{option: &ShellOptions{
 		FilerAddress:   pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port),
