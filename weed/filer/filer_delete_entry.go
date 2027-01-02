@@ -350,7 +350,7 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 				return err
 			}
 		} else if entry.IsDirectory() && isRecursive && !isDeleteCollection && f.putBackFoldersWrittenTo(ctx, []*Entry{entry}) {
-			f.announceWhatIsIn(WithoutRemoteFetch(context.WithoutCancel(ctx)), entry.FullPath)
+			f.announceWhatIsIn(withoutMetadataEventSink(WithoutRemoteFetch(context.WithoutCancel(ctx))), entry.FullPath)
 		}
 	}
 
@@ -792,7 +792,7 @@ func (f *Filer) putBackFoldersWrittenTo(ctx context.Context, folders []*Entry) (
 		return false
 	}
 	var written atomic.Bool
-	ctx = WithoutRemoteFetch(context.WithoutCancel(ctx))
+	ctx = withoutMetadataEventSink(WithoutRemoteFetch(context.WithoutCancel(ctx)))
 	var looks errgroup.Group
 	looks.SetLimit(16)
 	for _, folder := range folders {
@@ -800,8 +800,10 @@ func (f *Filer) putBackFoldersWrittenTo(ctx context.Context, folders []*Entry) (
 			stored, err := f.FirstStoredIn(ctx, folder.FullPath)
 			if stored != nil {
 				written.Store(true)
+				attr := folder.Attr
+				attr.Mime, attr.Md5, attr.FileSize = "", nil, 0
 				// no limit on the name: the folder was stored under it
-				err = f.CreateEntry(ctx, &Entry{FullPath: folder.FullPath, Attr: folder.Attr}, nil, true, false, nil, false, 0)
+				err = f.CreateEntry(ctx, &Entry{FullPath: folder.FullPath, Attr: attr}, nil, true, false, nil, false, 0)
 			}
 			if err != nil && !errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
 				glog.WarningfCtx(ctx, "look into folder %s again after its delete: %v", folder.FullPath, err)
@@ -814,9 +816,11 @@ func (f *Filer) putBackFoldersWrittenTo(ctx context.Context, folders []*Entry) (
 }
 
 // announceWhatIsIn sends the events of what was written below folder once more. Whoever
-// follows the events has deleted it again with the folder.
+// follows the events has deleted it again with the folder. The events are stamped with the
+// time of the listing, so a delete that comes after it is newer, whichever is sent first.
 func (f *Filer) announceWhatIsIn(ctx context.Context, folder util.FullPath) {
 	for lastFileName := ""; ; {
+		listedCtx := withMutationTsNs(ctx, f.LogFenceTsNs())
 		entries, hasMore, err := f.ListDirectoryEntries(ctx, folder, lastFileName, false, PaginationSize, "", "", "")
 		if err != nil {
 			glog.WarningfCtx(ctx, "list folder %s, written to while it was deleted: %v", folder, err)
@@ -824,7 +828,7 @@ func (f *Filer) announceWhatIsIn(ctx context.Context, folder util.FullPath) {
 		}
 		for _, entry := range entries {
 			_, lastFileName = path.Split(string(entry.FullPath))
-			f.NotifyUpdateEvent(ctx, nil, entry, false, false, nil)
+			f.NotifyUpdateEvent(listedCtx, nil, entry, false, false, nil)
 			if entry.IsDirectory() {
 				f.announceWhatIsIn(ctx, entry.FullPath)
 			}

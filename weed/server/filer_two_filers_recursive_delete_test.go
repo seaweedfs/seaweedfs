@@ -3,14 +3,18 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
 
 // emptyingStore is the shared store as one filer sees it. Like a SQL store or TiKV it does
@@ -18,8 +22,10 @@ import (
 // first delete of what is in folder.
 type emptyingStore struct {
 	*racingStore
-	folder util.FullPath
-	act    func()
+	folder   util.FullPath
+	act      func()
+	listings int    // of folder since then
+	listed   func() // after the second one, which is for the events
 }
 
 func (s *emptyingStore) DeleteFolderChildren(ctx context.Context, folder util.FullPath) error {
@@ -36,6 +42,16 @@ func (s *emptyingStore) DeleteFolderChildren(ctx context.Context, folder util.Fu
 		act()
 	}
 	return err
+}
+
+func (s *emptyingStore) ListDirectoryPrefixedEntries(ctx context.Context, dir util.FullPath, start string, includeStart bool, limit int64, prefix string, each filer.ListEachEntryFunc) (string, error) {
+	last, err := s.racingStore.ListDirectoryPrefixedEntries(ctx, dir, start, includeStart, limit, prefix, each)
+	if s.act == nil && dir == s.folder {
+		if s.listings++; s.listings == 2 && s.listed != nil {
+			s.listed()
+		}
+	}
+	return last, err
 }
 
 // followed is what somebody has at the end who has applied the events in their order.
@@ -82,6 +98,11 @@ func TestFileCreatedInAFolderThatAnotherFilerDeletesWithAllInIt(t *testing.T) {
 				for _, p := range []util.FullPath{"/ckpt/run/f", "/ckpt/run/a/f", "/ckpt/run/a/b/f", "/ckpt/run/c/f"} {
 					create(p, false)
 				}
+				for p, entry := range shared.entries {
+					if entry.IsDirectory() && p != "/ckpt" {
+						entry.Mime, entry.FileSize, entry.Content = "text/plain", 3, []byte("abc") // an S3 object of that name
+					}
+				}
 				h.a.filer.Store = filer.NewFilerStoreWrapper(&emptyingStore{racingStore: &racingStore{shared}, folder: util.FullPath(tc.folder), act: func() {
 					create(util.FullPath(tc.folder).Child("late"), check.skip)
 				}})
@@ -93,9 +114,12 @@ func TestFileCreatedInAFolderThatAnotherFilerDeletesWithAllInIt(t *testing.T) {
 
 				requireNoOrphans(t, shared)
 				var left, has []string
-				for p := range shared.entries {
+				for p, entry := range shared.entries {
 					if p != "/" {
 						left = append(left, p)
+					}
+					if entry.IsDirectory() && entry.ToProtoEntry().IsDirectoryKeyObject() {
+						t.Errorf("the object at %s is there again", p)
 					}
 				}
 				for p := range followed(queue.snapshot()) {
@@ -111,6 +135,51 @@ func TestFileCreatedInAFolderThatAnotherFilerDeletesWithAllInIt(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The file is deleted again while its event is about to be sent once more. That event is
+// older than the delete's, for whoever gets it later.
+func TestFileDeletedWhileItIsAnnouncedOnceMore(t *testing.T) {
+	ctx := context.Background()
+	swapNotificationQueue(t, &captureQueue{})
+	shared := newRenameTestStore()
+	h := newRacingFilers(t, shared)
+	h.a.filer.SetStoreShared(func() bool { return true })
+	const folder, late = util.FullPath("/ckpt/run"), util.FullPath("/ckpt/run/late")
+	create := func(path util.FullPath) {
+		if err := createOf(h.b, path, false)(); err != nil {
+			t.Errorf("create %s: %v", path, err)
+		}
+	}
+	create("/ckpt/run/f")
+	var deleted *filer_pb.SubscribeMetadataResponse
+	h.a.filer.Store = filer.NewFilerStoreWrapper(&emptyingStore{racingStore: &racingStore{shared}, folder: folder, act: func() { create(late) }, listed: func() {
+		resp, err := h.b.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: string(folder), Name: late.Name()})
+		if err != nil || resp.Error != "" {
+			t.Errorf("delete %s: %v %v", late, err, resp)
+		}
+		deleted = resp.GetMetadataEvent()
+	}})
+
+	sinkCtx, sink := filer.WithMetadataEventSink(ctx)
+	if err := h.a.filer.DeleteEntryMetaAndData(sinkCtx, folder, true, false, false, false, nil, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if event := sink.Last().GetEventNotification(); event.GetNewEntry() != nil || event.GetOldEntry().GetName() != folder.Name() {
+		t.Errorf("the request answers with %v, and not with the delete it was sent for", event)
+	}
+	announced := &filer_pb.SubscribeMetadataResponse{} // the last event of this filer
+	if _, _, err := h.a.filer.LocalMetaLogBuffer.LoopProcessLogData("test", log_buffer.NewMessagePosition(1, gapResumeCursorOffset), math.MaxInt64, func() bool { return false }, func(logEntry *filer_pb.LogEntry) (bool, error) {
+		return false, proto.Unmarshal(logEntry.Data, announced)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if name := announced.GetEventNotification().GetNewEntry().GetName(); name != late.Name() || deleted == nil {
+		t.Fatalf("announced %q, and deleted it in between: %v", name, deleted)
+	}
+	if announced.MutationTsNs == 0 || announced.MutationTsNs >= deleted.TsNs {
+		t.Errorf("it was written at %d, and deleted at %d", announced.MutationTsNs, deleted.TsNs)
 	}
 }
 
