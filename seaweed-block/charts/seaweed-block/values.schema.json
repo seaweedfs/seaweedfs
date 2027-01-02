@@ -96,6 +96,7 @@
       "properties": {
         "launcherDurableImplFlag": { "type": "boolean" },
         "launcherReplicationAckFlag": { "type": "boolean" },
+        "launcherPriorityClassFlag": { "type": "boolean" },
         "launcherRejectLoopbackFlag": { "type": "boolean" }
       }
     },

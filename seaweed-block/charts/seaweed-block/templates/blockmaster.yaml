@@ -65,6 +65,13 @@ spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       serviceAccountName: {{ include "seaweed-block.fullname" . }}-master
+      {{- with .Values.blockmaster.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.blockmaster.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.blockmaster.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -120,6 +127,9 @@ spec:
             {{- end }}
             {{- if .Values.blockmaster.launcherPVCOwnerRef }}
             - "--launcher-pvc-owner-ref"
+            {{- end }}
+            {{- if and (hasKey .Values.blockmaster "priorityClassName") (ne .Values.blockmaster.priorityClassName "system-node-critical") (ne (printf "%v" .Values.compat.launcherPriorityClassFlag) "false") }}
+            - "--launcher-priority-class={{ .Values.blockmaster.priorityClassName }}"
             {{- end }}
             {{- if .Values.blockmaster.stateHostPath }}
             - "--launcher-state-hostpath={{ include "seaweed-block.volumeStatePath" . }}"

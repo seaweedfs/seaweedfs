@@ -785,3 +785,24 @@ func TestK8sRenderer_MasterTLSMountsTheServersNodeSecret(t *testing.T) {
 		t.Fatalf("external status with master TLS: %v, want refused", err)
 	}
 }
+
+func TestReplicaToleratesAFullDiskOnlyInASystemClass(t *testing.T) {
+	const (
+		all    = "tolerations: - operator: Exists"
+		noDisk = "tolerations: - operator: Exists effect: NoExecute - key: node.kubernetes.io/memory-pressure operator: Exists effect: NoSchedule"
+	)
+	for class, want := range map[string]string{
+		"system-node-critical":    all + " priorityClassName: system-node-critical",
+		"system-cluster-critical": all + " priorityClassName: system-cluster-critical",
+		"mine":                    noDisk + " priorityClassName: mine",
+		"":                        noDisk,
+	} {
+		manifests, err := RenderBlockVolumeDeployments(sampleWorkloadPlan(), K8sRenderConfig{MasterAddr: "blockmaster:9333", PriorityClassName: class})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(strings.Fields(string(manifests[0].YAML)), " "); !strings.HasSuffix(got, want) {
+			t.Errorf("class %q: manifest does not end with %q:\n%s", class, want, got)
+		}
+	}
+}

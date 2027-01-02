@@ -30,6 +30,20 @@ appNamespace: default
 blockmaster:
   replicas: 1
   nodeSelector: {}
+  # Of blockmaster's own pod. The pods of the volumes tolerate every taint, since
+  # each can run only on the node that has its data, unless priorityClassName is
+  # not a system class: then no NoSchedule taint but that of memory pressure.
+  tolerations: []
+  # Of blockmaster's pod and of the pods of new volumes: a node that is short of
+  # memory or disk keeps them. A cluster may allow this class in kube-system
+  # only. In another namespace these pods are then refused: blockmaster does not
+  # come back after an upgrade, a new volume does not start, and the events of
+  # their ReplicaSets say "insufficient quota". Set "" (no class) there, or give
+  # the namespace a ResourceQuota for the class. A volume made while the class
+  # was refused still names it in its Deployments: after setting "", delete
+  # them, and blockmaster makes them again. With an image that is older than this
+  # value, another class or "" also needs compat.launcherPriorityClassFlag false.
+  priorityClassName: system-node-critical
   serviceName: blockmaster
   listenPort: 9333
   failbackRuntimeRPC: false
@@ -126,6 +140,10 @@ compat:
   # these false unless the selected image is known to support the flag.
   launcherDurableImplFlag: false
   launcherReplicationAckFlag: false
+  # Tells blockmaster of a blockmaster.priorityClassName other than the default.
+  # Set it false with an older image: its blockmaster does not know the flag and
+  # exits at its start. It gives the pods of the volumes no class.
+  launcherPriorityClassFlag: true
   # No effect: blockmaster has no such flag. Kept for values files that set it.
   launcherRejectLoopbackFlag: false
 
