@@ -109,6 +109,13 @@
 # define SWVFS_IDMAP struct user_namespace *
 #endif
 
+/* The idmap of every mount of this filesystem, which does not allow others. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+# define SWVFS_NOP_IDMAP (&nop_mnt_idmap)
+#else
+# define SWVFS_NOP_IDMAP (&init_user_ns)
+#endif
+
 /*
  * The idmap of a file's mount, for calling a ->setattr hook directly rather
  * than through notify_change (which builds one from the path). Same 6.3 split

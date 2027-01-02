@@ -651,6 +651,24 @@ open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     chmod 640 "$M/$d/f"
     truncate -s 2 "$M/$d/f"
     check "so do a mode and a size" "$(stat -c '%a %s' "$M2/$d/g") $(cat "$M2/$d/g")" "640 2 tw"
+    mkdir "$M/$d/team"
+    chmod 777 "$M/$d/team"
+    stat "$M2/$d/team" >/dev/null
+    chgrp 7 "$M/$d/team"
+    chmod g+s "$M/$d/team"
+    # Not with cd of the shell, which asks for the attributes.
+    python3 -I -c '
+import os, sys
+os.chdir(sys.argv[1])
+os.setgroups([])
+os.setgid(12345)
+os.setuid(12345)
+os.umask(0)
+os.close(os.open("program", os.O_CREAT | os.O_WRONLY, 0o2755))
+os.mkdir("dir", 0o755)' "$M2/$d/team" || die "make a program and a folder"
+    check "what is made has the group that the folder got" \
+        "$(stat -c '%a %g' "$M/$d/team/program" "$M/$d/team/dir" | xargs)" "755 7 2755 7"
+    rm -r "$M/$d/team"
     does ok open "$d/f"
     does ok write "$d/f" 3
     check "and what is not saved yet" "$(cat "$M2/$d/f")" fff
