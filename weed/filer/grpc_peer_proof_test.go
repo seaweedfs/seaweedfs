@@ -201,8 +201,9 @@ func TestRefusedBootstrapIsRepeatedOnTheNextStart(t *testing.T) {
 		}
 		return f.BootstrapNewStore(context.Background(), isFresh, self, updates, time.Now())
 	}
-	// also where this filer is still listed after the peer
-	for _, nodes := range [][]pb.ServerAddress{{address}, {address}, {address, self}} {
+	gone := pb.ServerAddress("127.0.0.1:1.1")
+	// also where another one fails, or this filer is still listed
+	for _, nodes := range [][]pb.ServerAddress{{address, gone}, {address}, {address, self}} {
 		if isNew, err := start(nodes...); !isNew || !errors.Is(err, ErrPeerUnproven) {
 			t.Fatalf("start with an older peer: new = %v, err = %v", isNew, err)
 		}

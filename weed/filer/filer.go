@@ -396,26 +396,32 @@ func (f *Filer) BootstrapNewStore(ctx context.Context, isFresh bool, self pb.Ser
 	return true, err
 }
 
-func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAddress, existingNodes []*master_pb.ClusterNodeUpdate, snapshotTime time.Time) (err error) {
+func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAddress, existingNodes []*master_pb.ClusterNodeUpdate, snapshotTime time.Time) error {
 	if len(existingNodes) == 0 {
-		return
+		return nil
 	}
+	var refused error
 	sort.Slice(existingNodes, func(i, j int) bool {
 		return existingNodes[i].CreatedAtNs < existingNodes[j].CreatedAtNs
 	})
 	for _, node := range existingNodes {
 		if pb.ServerAddress(node.Address).Equals(self) {
-			if err != nil {
+			if refused != nil {
 				continue // an older peer may have what this filer has not
 			}
 			return nil
 		}
-		if err = f.bootstrapFromPeer(ctx, pb.ServerAddress(node.Address), snapshotTime); !errors.Is(err, ErrPeerUnproven) {
-			return err
+		err := f.bootstrapFromPeer(ctx, pb.ServerAddress(node.Address), snapshotTime)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, ErrPeerUnproven) {
+			return errors.Join(refused, err)
 		}
 		glog.Warningf("not bootstrapping: %v", err)
+		refused = err
 	}
-	return err
+	return refused
 }
 
 func (f *Filer) bootstrapFromPeer(ctx context.Context, peer pb.ServerAddress, snapshotTime time.Time) error {
