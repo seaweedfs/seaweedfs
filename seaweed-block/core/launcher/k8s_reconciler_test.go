@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -12,7 +13,7 @@ type recordingDeploymentClient struct {
 	deleted []string
 }
 
-func (c *recordingDeploymentClient) ApplyDeployment(_ context.Context, manifest RenderedManifest) error {
+func (c *recordingDeploymentClient) CreateDeployment(_ context.Context, manifest RenderedManifest) error {
 	c.applied = append(c.applied, manifest.Name)
 	return nil
 }
@@ -22,7 +23,7 @@ func (c *recordingDeploymentClient) DeleteDeployment(_ context.Context, ref Depl
 	return nil
 }
 
-func TestK8sReconciler_AppliesMissingDesiredAndDeletesOnlyOwnedStaleDeployments(t *testing.T) {
+func TestK8sReconciler_CreatesMissingDesiredAndDeletesOnlyOwnedStaleDeployments(t *testing.T) {
 	desired := RenderedManifest{
 		Name: "sw-blockvolume-pvc-a-r1",
 		YAML: []byte(`---
@@ -285,4 +286,38 @@ metadata:
 	if len(client.applied) != 0 {
 		t.Fatalf("mismatched namespace manifest should not be applied: %v", client.applied)
 	}
+}
+
+// The pass stops at another error, and names the Deployments that exist with it.
+func TestK8sReconciler_AnotherErrorKeepsWhatExists(t *testing.T) {
+	manifest := func(volume string) RenderedManifest {
+		name := workloadName(volume, "r1")
+		return RenderedManifest{Name: name, YAML: []byte("kind: Deployment\nmetadata:\n  name: " + name + "\n  namespace: default\n  labels:\n    app: " + AppBlockVolume +
+			"\n    " + LabelVolume + ": " + volume + "\n    " + LabelReplica + ": r1\n")}
+	}
+	other := errors.New("no answer")
+	old := DeploymentIdentity{Namespace: "default", Name: workloadName("old", "r1"), Labels: map[string]string{LabelApp: AppBlockVolume, LabelVolume: "old", LabelReplica: "r1"}}
+	for what, client := range map[string]*failingDeploymentClient{
+		"a create": {create: map[string]error{"sw-blockvolume-a-r1": ErrDeploymentExists, "sw-blockvolume-b-r1": other}},
+		"a delete": {create: map[string]error{"sw-blockvolume-a-r1": ErrDeploymentExists}, delete: other},
+	} {
+		_, err := ReconcileBlockVolumeDeployments(context.Background(), ReconcileDeploymentsInput{Namespace: "default",
+			Desired: []RenderedManifest{manifest("a"), manifest("b")}, Delete: []DeploymentIdentity{old}, Client: client})
+		if !errors.Is(err, ErrDeploymentExists) || !errors.Is(err, other) {
+			t.Errorf("%s fails: err=%v, want that one and ErrDeploymentExists", what, err)
+		}
+	}
+}
+
+type failingDeploymentClient struct {
+	create map[string]error
+	delete error
+}
+
+func (c *failingDeploymentClient) CreateDeployment(_ context.Context, manifest RenderedManifest) error {
+	return c.create[manifest.Name]
+}
+
+func (c *failingDeploymentClient) DeleteDeployment(context.Context, DeploymentIdentity) error {
+	return c.delete
 }

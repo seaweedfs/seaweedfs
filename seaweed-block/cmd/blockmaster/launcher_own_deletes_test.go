@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"maps"
@@ -59,8 +60,10 @@ func (a *deployments) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key := namespace + name
 	if r.Method == http.MethodGet {
 		items := []object{}
+		label, want, _ := strings.Cut(r.URL.Query().Get("labelSelector"), "=")
 		for _, key := range slices.Sorted(maps.Keys(a.live)) {
-			if strings.HasPrefix(key, namespace+"/") {
+			labels, _ := a.live[key]["metadata"].(object)["labels"].(object)
+			if strings.HasPrefix(key, namespace+"/") && labels[label] == want {
 				items = append(items, a.live[key])
 			}
 		}
@@ -75,14 +78,25 @@ func (a *deployments) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	short := strings.TrimPrefix(name, "/sw-blockvolume-")
 	switch {
 	case a.refuse:
-	case r.Method == http.MethodPatch:
+	case r.Method == http.MethodPost:
 		d := object{}
 		if err := yaml.Unmarshal(body, &d); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		name := d["metadata"].(object)["name"].(string)
+		short, key = strings.TrimPrefix(name, "sw-blockvolume-"), namespace+"/"+name
+		if a.live[key] != nil {
+			a.did = append(a.did, "exists "+short)
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(object{"kind": "Status", "reason": "AlreadyExists", "code": http.StatusConflict})
+			return
+		}
 		a.put(key, d)
 		a.did = append(a.did, "make "+short)
+		if !a.lose {
+			w.WriteHeader(http.StatusCreated)
+		}
 	case r.Method == http.MethodDelete:
 		var options struct{ Preconditions map[string]any }
 		_ = json.Unmarshal(body, &options)
@@ -422,6 +436,19 @@ func TestAVolumeDeletedJustBeforeARestartStays(t *testing.T) {
 	c.pass("a is gone", "make w-r1")
 }
 
+// A create is done, and its answer is lost. The next pass finds the Deployment.
+func TestACreateWhoseAnswerIsLostIsDone(t *testing.T) {
+	c := newLauncherCluster(t)
+	c.open(t.TempDir())
+	c.create("a")
+	c.api.lose = true
+	if did, err := c.tryPass(); err == nil || !slices.Equal(did, []string{"make a-r1"}) {
+		t.Fatalf("the pass did %q, err %v, want a-r1 made and an error", did, err)
+	}
+	c.api.lose = false
+	c.pass("a runs")
+}
+
 // The delete fails, or only its answer is lost: the next pass deletes again or
 // sees that it is gone.
 func TestADeletionThatFailsIsTriedAgain(t *testing.T) {
@@ -440,6 +467,47 @@ func TestADeletionThatFailsIsTriedAgain(t *testing.T) {
 			c.pass("the delete again", "delete a-r1")
 		}
 		c.pass("a is gone")
+	}
+}
+
+// Between the list and the create somebody makes a Deployment of a planned name.
+// It can run another volume, so it stays as it is. The pass does the rest and says
+// that it is there. The next one has it in its list, unless its label is not ours:
+// then each pass says so.
+func TestADeploymentMadeBeforeItsCreateStays(t *testing.T) {
+	for what, labeled := range map[string]bool{"with our labels": true, "without them": false} {
+		t.Run(what, func(t *testing.T) {
+			c := newLauncherCluster(t)
+			c.open(t.TempDir())
+			c.create("a", "b")
+			labels := object{}
+			if labeled {
+				labels = object{launcher.LabelApp: launcher.AppBlockVolume, launcher.LabelVolume: "a", launcher.LabelReplica: "r1"}
+			}
+			c.api.listed = func() {
+				c.api.put(liveKey("a-r1"), object{"metadata": object{"name": "sw-blockvolume-a-r1", "namespace": "ns", "labels": labels},
+					"spec": object{"template": object{"spec": object{"containers": []any{own("--volume-id=a", otherID)}}}}})
+			}
+			exists := func(want ...string) {
+				t.Helper()
+				did, err := c.tryPass()
+				if !errors.Is(err, launcher.ErrDeploymentExists) || !strings.Contains(err.Error(), "sw-blockvolume-a-r1") || !slices.Equal(did, want) {
+					t.Fatalf("the pass did %q, err %v, want %q and that a-r1 exists", did, err, want)
+				}
+			}
+			exists("exists a-r1", "make b-r1")
+			if labeled {
+				c.pass("a is in the list")
+				c.logs("the replica sw-blockvolume-a-r1 in Kubernetes", 1)
+			} else {
+				exists("exists a-r1")
+			}
+			if uid := c.api.live[liveKey("a-r1")]["metadata"].(object)["uid"]; uid != "uid-1" {
+				t.Fatalf("a-r1 is %v now, want the one that was made, uid-1", uid)
+			}
+			c.operatorDeletes("a-r1")
+			c.pass("it is gone", "make a-r1")
+		})
 	}
 }
 

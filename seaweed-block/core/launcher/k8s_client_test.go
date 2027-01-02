@@ -12,8 +12,8 @@ import (
 	"testing"
 )
 
-func TestKubernetesDeploymentClient_ListApplyDelete(t *testing.T) {
-	var seenPatch bool
+func TestKubernetesDeploymentClient_ListCreateDelete(t *testing.T) {
+	var seenCreate bool
 	var seenDelete bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("Authorization"); got != "Bearer token-123" {
@@ -40,13 +40,16 @@ func TestKubernetesDeploymentClient_ListApplyDelete(t *testing.T) {
 					"spec": map[string]any{"replicas": 0},
 				}},
 			})
-		case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/default/deployments/sw-blockvolume-pvc-a-r1":
-			seenPatch = true
-			if got := r.Header.Get("Content-Type"); !strings.HasPrefix(got, "application/apply-patch+yaml") {
+		case r.Method == http.MethodPost && r.URL.Path == "/apis/apps/v1/namespaces/default/deployments":
+			seenCreate = true
+			if got := r.Header.Get("Content-Type"); got != "application/yaml" {
 				t.Fatalf("content-type=%q", got)
 			}
 			if got := r.URL.Query().Get("fieldManager"); got != "sw-block-launcher" {
 				t.Fatalf("fieldManager=%q", got)
+			}
+			if got := r.URL.Query().Get("fieldValidation"); got != "Strict" {
+				t.Fatalf("fieldValidation=%q", got)
 			}
 			w.WriteHeader(http.StatusCreated)
 		case r.Method == http.MethodDelete && r.URL.Path == "/apis/apps/v1/namespaces/default/deployments/sw-blockvolume-pvc-old-r1":
@@ -96,8 +99,8 @@ metadata:
     sw-block.seaweedfs.com/replica: r1
 `),
 	}
-	if err := client.ApplyDeployment(context.Background(), manifest); err != nil {
-		t.Fatalf("ApplyDeployment: %v", err)
+	if err := client.CreateDeployment(context.Background(), manifest); err != nil {
+		t.Fatalf("CreateDeployment: %v", err)
 	}
 	if err := client.DeleteDeployment(context.Background(), DeploymentIdentity{
 		Namespace:       "default",
@@ -107,8 +110,26 @@ metadata:
 	}); err != nil {
 		t.Fatalf("DeleteDeployment: %v", err)
 	}
-	if !seenPatch || !seenDelete {
-		t.Fatalf("seenPatch=%t seenDelete=%t", seenPatch, seenDelete)
+	if !seenCreate || !seenDelete {
+		t.Fatalf("seenCreate=%t seenDelete=%t", seenCreate, seenDelete)
+	}
+}
+
+// Only the answer that the name is taken says that the Deployment is there. The
+// API has other answers with the same number, and those are errors as they came.
+func TestKubernetesDeploymentClient_CreateSaysIfTheNameIsTaken(t *testing.T) {
+	manifest := RenderedManifest{Name: "v1", YAML: []byte("kind: Deployment\nmetadata:\n  name: v1\n  namespace: default\n")}
+	for body, exists := range map[string]bool{
+		`{"kind":"Status","reason":"AlreadyExists","code":409}`:                      true,
+		`{"kind":"Status","reason":"Conflict","message":"quota changed","code":409}`: false,
+		`no status, quota changed`:                                                   false,
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, body, http.StatusConflict) }))
+		err := NewKubernetesDeploymentClient(KubernetesDeploymentClientConfig{BaseURL: server.URL}).CreateDeployment(context.Background(), manifest)
+		server.Close()
+		if err == nil || errors.Is(err, ErrDeploymentExists) != exists || !exists && !strings.Contains(err.Error(), "quota changed") {
+			t.Errorf("%s: err=%v, want ErrDeploymentExists: %t, else the answer", body, err, exists)
+		}
 	}
 }
 
