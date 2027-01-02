@@ -2817,7 +2817,9 @@ static int seaweedvfs_setattr(SWVFS_IDMAP idmap, struct dentry *dentry,
 	 * refreshes from the filer (the request itself still succeeded there). */
 	gen = atomic_read(&SWVFS_I(inode)->cache_gen);
 	err = swvfs_send(r);
-	if (err == 0)
+	/* The daemon may have done what failed here, as after a kill or a timeout. For
+	 * a directory that counts: its group is stored with what is made in it. */
+	if (err == 0 || S_ISDIR(inode->i_mode))
 		swvfs_tell_other_mounts(inode);
 	/* The name has a copy now, which is what the daemon changed. */
 	if (err == 0 && r->reply.attr.ino &&
@@ -2833,6 +2835,8 @@ static int seaweedvfs_setattr(SWVFS_IDMAP idmap, struct dentry *dentry,
 		else
 			setattr_copy(idmap, inode, iattr);
 		mark_inode_dirty(inode);
+	} else if (S_ISDIR(inode->i_mode) && inode->i_nlink) {
+		swvfs_outdate_owner(inode);
 	}
 	swvfs_free_req(r);
 	return err;
