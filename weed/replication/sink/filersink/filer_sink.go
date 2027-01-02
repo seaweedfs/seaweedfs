@@ -468,7 +468,7 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 						}
 					}
 				}
-			} else if sameFile && !checkSourceVersion && destinationHoldsContent(resp.Entry, entry) {
+			} else if sameFile && !checkSourceVersion && fs.holdsContent(resp.Entry, entry) {
 				// A resolved-latest write carries the caller's pick of the current
 				// version, which can be older than the destination copy it replaces
 				// (the deleted latest): only provably identical content is kept, and
@@ -780,7 +780,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			// resolve manifests the overwrite already vacuumed. Repair from
 			// the snapshot unless the destination already holds it.
 			action = updateRepair
-			if destinationHoldsContent(existingEntry, live) {
+			if fs.holdsContent(existingEntry, live) {
 				action = updateSkip
 			}
 		}
@@ -814,7 +814,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 				}
 				if nameReused {
 					return fs.writeLinkedFile(client, targetKey, oldEntry, newEntry, signatures, func(linked *filer_pb.Entry) bool {
-						return stale(linked) || destinationHoldsContent(linked, newEntry)
+						return stale(linked) || fs.holdsContent(linked, newEntry)
 					})
 				}
 				if linked, err = fs.linkName(client, writtenKey, existingEntry, linkId, signatures, condition); err != nil || linked == nil || asInspected(linked) == nil {
@@ -844,7 +844,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			if err != nil {
 				return true, fmt.Errorf("inspect %s: %w", key, err)
 			}
-			if linkedAction == updateSkip && (!isLive || movingTo != "") && !unlinked || destinationHoldsContent(linked, newEntry) {
+			if linkedAction == updateSkip && (!isLive || movingTo != "") && !unlinked || fs.holdsContent(linked, newEntry) {
 				return true, nil
 			}
 			var kept bool

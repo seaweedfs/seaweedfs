@@ -457,6 +457,19 @@ func (fs *FilerSink) expireWithData(attributes *filer_pb.FuseAttributes, extende
 	return marked.Extended
 }
 
+// holdsContent is destinationHoldsContent for a copy that got the sink's ttl: what
+// expireWithData put on it is no difference that another copy would remove.
+func (fs *FilerSink) holdsContent(existing, reference *filer_pb.Entry) bool {
+	if ttlSec := existing.GetAttributes().GetTtlSec(); ttlSec > 0 && fs.ttlSec > 0 && reference.GetAttributes() != nil && fs.dataTtlSec(reference) == fs.ttlSec {
+		reference = proto.Clone(reference).(*filer_pb.Entry)
+		reference.Attributes.TtlSec = ttlSec
+		if mark, found := existing.GetExtended()[s3_constants.SeaweedFSExpiresS3]; found && reference.Extended != nil {
+			reference.Extended[s3_constants.SeaweedFSExpiresS3] = mark
+		}
+	}
+	return destinationHoldsContent(existing, reference)
+}
+
 // ttlBase is the time that the ttl of an entry counts from.
 func ttlBase(attributes *filer_pb.FuseAttributes, extended map[string][]byte) int64 {
 	if _, isS3Expiry := extended[s3_constants.SeaweedFSExpiresS3]; isS3Expiry {

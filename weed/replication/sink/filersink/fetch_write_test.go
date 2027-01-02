@@ -3483,6 +3483,43 @@ func TestNameAndDataExpireTogether(t *testing.T) {
 		require.Zero(t, target.dataTtlSec, "the data still goes")
 		require.NotEqual(t, before, target.at("/dst/f").Chunks[0].GetFileIdString())
 	})
+	t.Run("a version that is there is not copied again", func(t *testing.T) {
+		now := time.Now().Unix()
+		for name, prepare := range map[string]func(*filer_pb.Entry){
+			"S3 object":          func(e *filer_pb.Entry) { e.Extended = map[string][]byte{s3_constants.ExtETagKey: []byte("e")} },
+			"file with a ttl":    func(e *filer_pb.Entry) { e.Attributes.TtlSec = 5000 },
+			"file without a ttl": func(*filer_pb.Entry) {},
+		} {
+			version := func(mtime int64, ids string) *filer_pb.Entry {
+				e := sourceFile("f", mtime, mtime, ids)
+				e.Attributes.Crtime = now - 100
+				prepare(e)
+				return e
+			}
+			t.Run(name+", latest version", func(t *testing.T) {
+				file := version(now-100, "ab")
+				target, fs := newMoveCluster(t, liveAt(file))
+				fs.ttlSec = 600
+				for range 2 {
+					require.NoError(t, fs.CreateEntryLatest("/dst/f", file, nil))
+				}
+				require.Equal(t, 2, target.copied)
+			})
+			t.Run(name+", mtime set back at the end", func(t *testing.T) {
+				written := []*filer_pb.Entry{version(now-90, "a"), version(now-80, "ab"), version(now-70, "abc")}
+				live := version(now-100, "abcx")
+				target, fs := newMoveCluster(t, liveAt(live))
+				fs.ttlSec = 600
+				target.put("/dst", copyOf(written[0]))
+				for range 2 { // the first replaces what is there
+					_, err := fs.UpdateEntry("/dst/f", written[1], "/dst", written[2], true, nil)
+					require.NoError(t, err)
+				}
+				require.Len(t, target.sourcesAt("/dst/f"), 4)
+				require.Equal(t, 4, target.copied)
+			})
+		}
+	})
 	t.Run("a copy from before the sink had a ttl", func(t *testing.T) {
 		file := sourceFile("f", 100, 100, "ab")
 		target, fs := newMoveCluster(t, liveAt(file))
