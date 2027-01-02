@@ -315,8 +315,10 @@ func (fs *FilerServer) proxyToFiler(w http.ResponseWriter, r *http.Request, owne
 			p.Out.Host = r.Host
 			p.SetXForwarded()
 			p.Out.Header.Set(bucketShardVersionKey, version)
-			if signer != nil {
-				replaceJwt(p.Out, signer(owner.ToGrpcAddress()))
+			if basicAuth := fs.basicAuth.Load(); basicAuth != nil && basicAuth.Allows(r) {
+				replaceJwt(p.Out, r.Header.Get("Authorization"))
+			} else if signer != nil {
+				replaceJwt(p.Out, security.BearerPrefix+string(signer(owner.ToGrpcAddress())))
 			}
 		},
 		Transport: client.GetClientTransport(),
@@ -345,8 +347,8 @@ func (fs *FilerServer) proxyToFiler(w http.ResponseWriter, r *http.Request, owne
 	return err
 }
 
-// replaceJwt makes token the only one that security.GetJwt finds in r.
-func replaceJwt(r *http.Request, token security.EncodedJwt) {
+// replaceJwt makes authorization the only credential of r.
+func replaceJwt(r *http.Request, authorization string) {
 	if query := r.URL.Query(); query.Has("jwt") {
 		query.Del("jwt")
 		r.URL.RawQuery = query.Encode()
@@ -358,5 +360,5 @@ func replaceJwt(r *http.Request, token security.EncodedJwt) {
 			r.AddCookie(cookie)
 		}
 	}
-	r.Header.Set("Authorization", security.BearerPrefix+string(token))
+	r.Header.Set("Authorization", authorization)
 }

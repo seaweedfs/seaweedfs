@@ -119,9 +119,26 @@ func TestProxiedRequestCarriesATokenForTheOwner(t *testing.T) {
 			require.Equal(t, "other=kept", got.Header.Get("Cookie"))
 			_, authenticated := c.fsA.authenticateFilerJwt(got, true)
 			require.False(t, authenticated, "another filer accepts the token")
-			security.ServePeerAddress(address.ToGrpcAddress())
+			t.Cleanup(security.ServePeerAddress(address.ToGrpcAddress()))
 			_, authenticated = c.fsA.authenticateFilerJwt(got, true)
 			require.True(t, authenticated, "the owner refuses the token")
 		})
 	}
+}
+
+func TestProxiedRequestKeepsItsBasicAuth(t *testing.T) {
+	c, key := newPeerFilers(t)
+	c.fsA.basicAuth.Store(security.NewBasicAuth("user", "password"))
+	var got *http.Request
+	owner := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { got = r }))
+	defer owner.Close()
+	token := string(security.GenJwtForFilerScope(key, time.Minute, "tenant", []string{"/buckets/other"}, nil))
+	r := httptest.NewRequest(http.MethodPut, "/buckets/b/f?x=y&jwt="+token, nil)
+	r.SetBasicAuth("user", "password")
+	r.AddCookie(&http.Cookie{Name: "AT", Value: token})
+	require.NoError(t, c.fsA.proxyToFiler(httptest.NewRecorder(), r, pb.ServerAddress(strings.TrimPrefix(owner.URL, "http://")), "7"))
+	user, password, _ := got.BasicAuth()
+	require.Equal(t, []string{"user", "password"}, []string{user, password})
+	require.Equal(t, "x=y", got.URL.RawQuery)
+	require.Empty(t, got.Cookies())
 }
