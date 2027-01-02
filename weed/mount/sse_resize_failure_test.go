@@ -3,7 +3,6 @@ package mount
 import (
 	"bytes"
 	"context"
-	"net"
 	"net/http"
 	"syscall"
 	"testing"
@@ -290,12 +289,8 @@ func TestCSISSEUnreachableGatewayResize(t *testing.T) {
 	if _, st := w.Write(nil, &in, []byte("abcdef")); st != fuse.OK {
 		t.Fatal(st)
 	}
-	closed, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	down := "https://" + closed.Addr().String()
-	closed.Close()
+	// Not a port that was just closed: another test process can listen on it by now.
+	down := "https://127.0.0.1:1"
 	r := w.option.SSES3Reader
 	setGateway := func(endpoints func(context.Context) ([]string, error)) {
 		r.clientLock.Lock()
