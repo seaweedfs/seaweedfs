@@ -303,6 +303,10 @@ func repeatJournaledDeletes(grpcDialOption grpc.DialOption, target pb.ServerAddr
 // that a server with a hung disk does not keep volumes readonly.
 var ecCopyIdleTimeout = 2 * time.Minute
 
+// repeatDeletesTimeout ends a batch of repeated deletes on such a server. The last
+// one syncs the volume, which can take minutes.
+var repeatDeletesTimeout = 10 * time.Minute
+
 // readEcDeletionJournal returns the needles in the .ecj of an ec shard holder.
 func readEcDeletionJournal(grpcDialOption grpc.DialOption, holder pb.ServerAddress, collection string, vid needle.VolumeId) (map[types.NeedleId]struct{}, error) {
 	decoder := erasure_coding.NewEcjIdDecoder()
@@ -359,8 +363,10 @@ func deleteJournaledNeedles(grpcDialOption grpc.DialOption, server pb.ServerAddr
 		fileIds = append(fileIds, needle.NewFileId(vid, uint64(id), 0).String())
 	}
 	deleteBatch := func(batch []string, fsync bool) error {
+		ctx, cancel := context.WithTimeout(context.Background(), repeatDeletesTimeout)
+		defer cancel()
 		if err := operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
-			resp, err := client.BatchDelete(context.Background(), &volume_server_pb.BatchDeleteRequest{
+			resp, err := client.BatchDelete(ctx, &volume_server_pb.BatchDeleteRequest{
 				FileIds:          batch,
 				SkipCookieCheck:  true, // a journal has no cookies
 				SkipReplicaCheck: true, // the caller sees to every copy

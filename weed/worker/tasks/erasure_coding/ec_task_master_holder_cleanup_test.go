@@ -2,6 +2,7 @@ package erasure_coding
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/worker_pb"
 	pluginworker "github.com/seaweedfs/seaweedfs/weed/plugin/worker"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
+	storagetypes "github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/worker/types"
 	"github.com/seaweedfs/seaweedfs/weed/worker/types/base"
 	"github.com/stretchr/testify/require"
@@ -35,12 +37,63 @@ type fakeEcTeardownServer struct {
 	noVolume  bool
 	writable  bool // set by VolumeMarkWritable
 
-	shards     []uint32 // served EC shards, until they are deleted
+	shards     []uint32 // served EC shards, until they are unmounted
 	generation int64
 	ratio      [2]uint32 // data and parity shards; not reported if unset
 	infoErr    error
+	infoFails  int // how many calls of VolumeEcShardsInfo fail first
 	onDelete   func()
 	onInfo     func() // after an answer to VolumeEcShardsInfo
+
+	journal     []uint64 // needles deleted from the shards
+	journalErr  error
+	maintenance bool
+	deleteErr   string
+	repeated    []string // deletes that the volume took
+}
+
+func (f *fakeEcTeardownServer) CopyFile(_ *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.journalErr != nil {
+		return f.journalErr
+	}
+	content := make([]byte, 0, len(f.journal)*storagetypes.NeedleIdSize)
+	for _, id := range f.journal {
+		content = binary.BigEndian.AppendUint64(content, id)
+	}
+	return stream.Send(&volume_server_pb.CopyFileResponse{FileContent: content})
+}
+
+func (f *fakeEcTeardownServer) BatchDelete(_ context.Context, req *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.maintenance {
+		return nil, fmt.Errorf("volume server is in maintenance mode")
+	}
+	resp := &volume_server_pb.BatchDeleteResponse{}
+	for _, fid := range req.FileIds {
+		resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{FileId: fid, Error: f.deleteErr})
+		if f.deleteErr == "" && !slices.Contains(f.repeated, fid) {
+			f.repeated = append(f.repeated, fid)
+		}
+	}
+	return resp, nil
+}
+
+func (f *fakeEcTeardownServer) VolumeStatus(context.Context, *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: true}, nil
+}
+
+func (f *fakeEcTeardownServer) VolumeMarkReadonly(context.Context, *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
+	return &volume_server_pb.VolumeMarkReadonlyResponse{}, nil
+}
+
+func (f *fakeEcTeardownServer) VolumeEcShardsMount(_ context.Context, req *volume_server_pb.VolumeEcShardsMountRequest) (*volume_server_pb.VolumeEcShardsMountResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.shards = req.ShardIds
+	return &volume_server_pb.VolumeEcShardsMountResponse{}, nil
 }
 
 func (f *fakeEcTeardownServer) VolumeEcShardsInfo(_ context.Context, req *volume_server_pb.VolumeEcShardsInfoRequest) (*volume_server_pb.VolumeEcShardsInfoResponse, error) {
@@ -51,6 +104,10 @@ func (f *fakeEcTeardownServer) VolumeEcShardsInfo(_ context.Context, req *volume
 	defer f.mu.Unlock()
 	if f.infoErr != nil {
 		return nil, f.infoErr
+	}
+	if f.infoFails > 0 {
+		f.infoFails--
+		return nil, fmt.Errorf("no connection")
 	}
 	if len(f.shards) == 0 {
 		return nil, fmt.Errorf("EC volume %d not found", req.VolumeId)
@@ -82,6 +139,7 @@ func (f *fakeEcTeardownServer) VolumeEcShardsUnmount(_ context.Context, req *vol
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.unmounted = append(f.unmounted, req.VolumeId)
+	f.shards = nil
 	return &volume_server_pb.VolumeEcShardsUnmountResponse{}, nil
 }
 
@@ -108,6 +166,7 @@ type fakeEcLookupMaster struct {
 	mu      sync.Mutex
 	holders []*master_pb.Location
 	err     error
+	fails   int // how many lookups fail first
 	lookups int
 }
 
@@ -117,6 +176,9 @@ func (f *fakeEcLookupMaster) LookupEcVolume(_ context.Context, req *master_pb.Lo
 	f.lookups++
 	if f.err != nil {
 		return nil, f.err
+	}
+	if f.lookups <= f.fails {
+		return nil, fmt.Errorf("no connection")
 	}
 	if len(f.holders) == 0 {
 		return &master_pb.LookupEcVolumeResponse{}, fmt.Errorf("ec volume %d not found", req.VolumeId)
