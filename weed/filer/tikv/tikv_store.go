@@ -8,7 +8,6 @@ import (
 	"crypto/sha1"
 	"fmt"
 	"io"
-	"math"
 	"math/rand/v2"
 	"strings"
 	"time"
@@ -131,6 +130,23 @@ func (store *TikvStore) FindEntry(ctx context.Context, path util.FullPath) (*fil
 		return entry, fmt.Errorf("decode %s : %v", entry.FullPath, err)
 	}
 	return entry, nil
+}
+
+var _ filer.PrefetchingStore = (*TikvStore)(nil)
+
+// PrefetchEntries: the transaction's snapshot keeps the answers, as for get. TiKV is asked
+// once for each region the keys are in, at the same time.
+func (store *TikvStore) PrefetchEntries(ctx context.Context, paths []util.FullPath) error {
+	txn, ok := ctx.Value("tx").(*txnkv.KVTxn)
+	if !ok {
+		return nil
+	}
+	keys := make([][]byte, len(paths))
+	for i, path := range paths {
+		keys[i] = store.generateKey(path.DirAndName())
+	}
+	_, err := txn.BatchGet(ctx, keys)
+	return err
 }
 
 func (store *TikvStore) DeleteEntry(ctx context.Context, path util.FullPath) error {
@@ -460,12 +476,13 @@ func (w *TxnWrapper) RunInTxn(ctx context.Context, f func(txn *txnkv.KVTxn) erro
 // client keeps batch-get answers, misses included, with the transaction's
 // snapshot, so a later read of the key does not ask TiKV again.
 //
-// Without a transaction it reads the newest value committed. For one key TiKV
-// takes the highest version for that, which saves asking PD for a timestamp.
+// Without a transaction it reads the newest value committed, unless ctx is that of a
+// scan. For one key TiKV takes the highest version for that, which saves asking PD
+// for a timestamp.
 func (store *TikvStore) get(ctx context.Context, key []byte) ([]byte, error) {
 	txn, ok := ctx.Value("tx").(*txnkv.KVTxn)
 	if !ok {
-		return store.client.GetSnapshot(math.MaxUint64).Get(ctx, key)
+		return store.client.GetSnapshot(readTs(ctx)).Get(ctx, key)
 	}
 	values, err := txn.BatchGet(ctx, [][]byte{key})
 	if err != nil {

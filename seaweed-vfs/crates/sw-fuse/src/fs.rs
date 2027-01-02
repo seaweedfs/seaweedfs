@@ -1023,6 +1023,31 @@ impl SeaweedFs {
         }
     }
 
+    /// Give `attrs`, of what `req` makes in `dir`, what the directory passes on.
+    fn inherit_group(
+        &mut self,
+        req: &Request<'_>,
+        dir: &str,
+        attrs: &mut filer_pb::FuseAttributes,
+    ) -> Result<(), i32> {
+        if dir == "/" {
+            return Ok(()); // see root_attr: never has the bit
+        }
+        let (parent, name) = split_path(dir);
+        match self.rt.block_on(self.client.lookup_entry(parent, name)) {
+            Ok(Some(entry)) => {
+                let dir = entry.attributes.unwrap_or_default();
+                pass_on_group(&dir, attrs, |gid| has_group(req.pid(), gid));
+                Ok(())
+            }
+            Ok(None) => Err(libc::ENOENT),
+            Err(e) => {
+                log::error!("lookup of the directory {dir}: {e:#}");
+                Err(libc::EIO)
+            }
+        }
+    }
+
     /// Bump a directory's mtime and ctime to now (best-effort), after a child is
     /// added or removed — POSIX requires the containing directory's times to
     /// advance. Mirrors the Go mount's `touchDirMtimeCtime`.
@@ -1417,6 +1442,38 @@ fn timeornow_to_unix(t: TimeOrNow) -> (i64, i32) {
     }
 }
 
+/// A directory with the set-group-ID bit passes on its group, and the bit to a
+/// directory; the kernel leaves that to a FUSE file system. A program of a caller
+/// outside that group loses the bit, which Linux sees to only since 6.0. Linux lets
+/// one with CAP_FSETID keep it, but not here: /proc shows a capability also if it
+/// only counts in the user namespace of the caller.
+fn pass_on_group(
+    dir: &filer_pb::FuseAttributes,
+    attrs: &mut filer_pb::FuseAttributes,
+    has_group: impl FnOnce(u32) -> bool,
+) {
+    if dir.file_mode & 0o2000 == 0 {
+        return;
+    }
+    if mode::is_dir(attrs.file_mode) {
+        attrs.file_mode |= 0o2000;
+    } else if attrs.file_mode & 0o2010 == 0o2010
+        && attrs.uid != 0
+        && attrs.gid != dir.gid
+        && !has_group(dir.gid)
+    {
+        attrs.file_mode &= !0o2000;
+    }
+    attrs.gid = dir.gid;
+}
+
+/// True if `gid` is a supplementary group of `pid`, false if that is not known.
+fn has_group(pid: u32, gid: u32) -> bool {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let groups = status.lines().find_map(|l| l.strip_prefix("Groups:"));
+    groups.is_some_and(|g| g.split_whitespace().any(|g| g.parse() == Ok(gid)))
+}
+
 /// Apply a setattr request's changes to an entry: permission bits, ownership,
 /// times, and size, with the POSIX side effects — a non-root chown clears
 /// setuid/setgid, a truncate bumps mtime, any change bumps ctime.
@@ -1766,7 +1823,7 @@ impl Filesystem for SeaweedFs {
 
         let (sec, nsec) = now_unix();
         let perm = mode & !umask & mode::PERM_MASK;
-        let attrs = filer_pb::FuseAttributes {
+        let mut attrs = filer_pb::FuseAttributes {
             inode: new_inode(&child_path(&dir, name), now_ns()),
             file_mode: mode::GO_MODE_DIR | perm,
             uid: req.uid(),
@@ -1781,6 +1838,10 @@ impl Filesystem for SeaweedFs {
             atime_ns: nsec,
             ..Default::default()
         };
+        if let Err(errno) = self.inherit_group(req, &dir, &mut attrs) {
+            reply.error(errno);
+            return;
+        }
         let entry = filer_pb::Entry {
             name: name.to_string(),
             is_directory: true,
@@ -1829,7 +1890,7 @@ impl Filesystem for SeaweedFs {
             return;
         };
         let (sec, nsec) = now_unix();
-        let attrs = filer_pb::FuseAttributes {
+        let mut attrs = filer_pb::FuseAttributes {
             // A symlink is a regular entry whose mode carries the symlink bit and
             // whose target lives in `symlink_target` (perms are always 0777).
             file_mode: mode::GO_MODE_SYMLINK | 0o777,
@@ -1846,6 +1907,10 @@ impl Filesystem for SeaweedFs {
             atime_ns: nsec,
             ..Default::default()
         };
+        if let Err(errno) = self.inherit_group(req, &dir, &mut attrs) {
+            reply.error(errno);
+            return;
+        }
         self.create_special(&dir, name, attrs, "symlink", reply);
     }
 
@@ -1898,7 +1963,7 @@ impl Filesystem for SeaweedFs {
             return;
         };
         let (sec, nsec) = now_unix();
-        let attrs = filer_pb::FuseAttributes {
+        let mut attrs = filer_pb::FuseAttributes {
             // `mode` carries the type bits (fifo/socket/dev/regular) plus perms;
             // umask only clears perms. rdev applies to device nodes.
             file_mode: mode::linux_mode_to_go(mode & !umask),
@@ -1915,6 +1980,10 @@ impl Filesystem for SeaweedFs {
             atime_ns: nsec,
             ..Default::default()
         };
+        if let Err(errno) = self.inherit_group(req, &dir, &mut attrs) {
+            reply.error(errno);
+            return;
+        }
         self.create_special(&dir, name, attrs, "mknod", reply);
     }
 
@@ -2540,7 +2609,7 @@ impl Filesystem for SeaweedFs {
         };
 
         let (sec, nsec) = now_unix();
-        let attrs = filer_pb::FuseAttributes {
+        let mut attrs = filer_pb::FuseAttributes {
             file_size: 0,
             file_mode: mode::linux_mode_to_go(mode & !umask),
             uid: req.uid(),
@@ -2560,6 +2629,10 @@ impl Filesystem for SeaweedFs {
             inode: new_inode(&child_path(&dir, name), now_ns()),
             ..Default::default()
         };
+        if let Err(errno) = self.inherit_group(req, &dir, &mut attrs) {
+            reply.error(errno);
+            return;
+        }
         let entry = filer_pb::Entry {
             name: name.to_string(),
             is_directory: false,
@@ -2868,6 +2941,48 @@ mod tests {
             modified_ts_ns: ts,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_setgid_directory_passes_on_its_group() {
+        let attrs = |uid, gid, file_mode| filer_pb::FuseAttributes {
+            uid,
+            gid,
+            file_mode,
+            ..Default::default()
+        };
+        let made = |dir_mode, uid, gid, file_mode| {
+            let mut a = attrs(uid, gid, file_mode);
+            pass_on_group(&attrs(99, 100, dir_mode), &mut a, |gid| {
+                uid == 124 && gid == 100
+            });
+            (a.gid, a.file_mode)
+        };
+        let (plain, setgid) = (mode::GO_MODE_DIR | 0o777, mode::GO_MODE_DIR | 0o2777);
+        let (dir, link) = (mode::GO_MODE_DIR | 0o755, mode::GO_MODE_SYMLINK | 0o777);
+        assert_eq!(made(plain, 123, 456, dir), (456, dir));
+        assert_eq!(made(plain, 123, 456, 0o2755), (456, 0o2755));
+        assert_eq!(made(setgid, 123, 456, dir), (100, dir | 0o2000));
+        assert_eq!(made(setgid, 123, 456, link), (100, link));
+        assert_eq!(made(setgid, 123, 456, 0o644), (100, 0o644));
+        // A program runs as the group only if its maker is in it.
+        assert_eq!(made(setgid, 123, 456, 0o2755), (100, 0o755));
+        assert_eq!(made(setgid, 123, 456, 0o2745), (100, 0o2745));
+        for (uid, gid) in [(123, 100), (124, 456), (0, 0)] {
+            assert_eq!(made(setgid, uid, gid, 0o2755), (100, 0o2755));
+        }
+    }
+
+    #[test]
+    fn the_groups_of_a_process() {
+        let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        let mut groups = vec![0; n as usize];
+        assert_eq!(unsafe { libc::getgroups(n, groups.as_mut_ptr()) }, n);
+        let pid = std::process::id();
+        assert!(groups.iter().all(|&g| has_group(pid, g)));
+        let other = (1..).find(|g| !groups.contains(g)).unwrap();
+        assert!(!has_group(pid, other));
+        assert!(!has_group(u32::MAX, other));
     }
 
     #[test]

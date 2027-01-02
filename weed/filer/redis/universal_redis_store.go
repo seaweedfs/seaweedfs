@@ -205,7 +205,12 @@ func (store *UniversalRedisStore) DeleteEntry(ctx context.Context, fullpath util
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
 	}
+	return store.unlistDeleted(ctx, fullpath)
+}
 
+// unlistDeleted takes the name of the entry at fullpath, whose value is gone, out of its
+// directory.
+func (store *UniversalRedisStore) unlistDeleted(ctx context.Context, fullpath util.FullPath) (err error) {
 	dir, name := fullpath.DirAndName()
 	if name != "" {
 		_, err = store.Client.SRem(ctx, genDirectoryListKey(dir), name).Result()
@@ -395,12 +400,9 @@ func (store *UniversalRedisStore) ListDirectoryEntries(ctx context.Context, dirP
 				// The value and parent index can be on different Redis Cluster slots.
 				// Only repair the index if the expired value is gone.
 				cleanupCtx := context.WithoutCancel(ctx)
-				store.recent.Note(string(path))
-				gone, deleteErr := store.Client.Eval(cleanupCtx, deleteIfUnchangedScript, []string{string(path)}, value).Int()
-				store.recent.Note(string(path))
-				if deleteErr != nil {
+				if gone, deleteErr := store.deleteUnchanged(cleanupCtx, path, value); deleteErr != nil {
 					glog.V(0).InfofCtx(ctx, "expire %s: %v", path, deleteErr)
-				} else if gone != 0 {
+				} else if gone {
 					store.removeOrphanedDirectoryListMember(cleanupCtx, dirPath, fileName)
 				}
 				continue
@@ -432,6 +434,39 @@ if v == ARGV[1] then
 	return redis.call('DEL', KEYS[1])
 end
 return 0`
+
+// deleteUnchanged deletes the value of the entry at path unless it is no longer
+// value, and reports whether it is gone.
+func (store *UniversalRedisStore) deleteUnchanged(ctx context.Context, path util.FullPath, value string) (gone bool, err error) {
+	store.recent.Note(string(path))
+	defer store.recent.Note(string(path))
+	deleted, err := store.Client.Eval(ctx, deleteIfUnchangedScript, []string{string(path)}, value).Int()
+	return err == nil && deleted != 0, err
+}
+
+// DeleteEntryIf implements filer.ComparingDeleteStore.
+func (store *UniversalRedisStore) DeleteEntryIf(ctx context.Context, fullpath util.FullPath, condition func(entry *filer.Entry) bool) (gone bool, err error) {
+	entry, value, err := store.findEntryWithValue(filer.WithPrimaryRead(ctx), fullpath)
+	if err != nil && err != filer_pb.ErrNotFound {
+		return false, err
+	}
+	if err == nil {
+		if !condition(entry) {
+			return false, nil
+		}
+		if gone, err = store.deleteUnchanged(ctx, fullpath, value); !gone {
+			return false, err
+		}
+	}
+	// Redis can have expired the value: its name still has to go. A listing takes out
+	// one that stays.
+	if err := store.unlistDeleted(ctx, fullpath); err != nil {
+		glog.V(0).InfofCtx(ctx, "expire %s: %v", fullpath, err)
+	}
+	return true, nil
+}
+
+var _ filer.ComparingDeleteStore = (*UniversalRedisStore)(nil)
 
 // RemoveExpiredLeftover removes the directory list member of an entry whose
 // value redis expired; a lookup of that entry has nothing else to find it by.

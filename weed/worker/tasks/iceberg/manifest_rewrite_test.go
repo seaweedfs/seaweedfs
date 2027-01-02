@@ -1,9 +1,12 @@
 package iceberg
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"path"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -11,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"github.com/twmb/avro/ocf"
 )
 
 var threeManifestsConfig = Config{Operations: "rewrite_manifests", MinInputFiles: 3, MinManifestsToRewrite: 3, MaxCommitRetries: 3}
@@ -194,5 +198,52 @@ func TestCollectSnapshotFilesReadsASharedManifestOnce(t *testing.T) {
 				t.Errorf("%s is missing", file)
 			}
 		}
+	}
+}
+
+// A delete decision must not be based on the part of a manifest that could be
+// read before the damage.
+func TestCollectSnapshotFilesRefusesAManifestDamagedAfterItsFirstEntry(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := populateSmallManifests(t, fs)
+	dir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath(), "metadata")
+	entry := fs.getEntry(dir, "small-manifest-3.avro")
+
+	reader, err := ocf.NewReader(bytes.NewReader(entry.Content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := reader.Decode(&record); err != nil {
+		t.Fatal(err)
+	}
+	metadata := make(map[string][]byte)
+	for key, value := range reader.Metadata() {
+		if !strings.HasPrefix(key, "avro.") {
+			metadata[key] = value
+		}
+	}
+	var damaged bytes.Buffer
+	writer, err := ocf.NewWriter(&damaged, reader.Schema(), ocf.WithSchema(string(reader.Metadata()["avro.schema"])), ocf.WithMetadata(metadata))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []int32{int32(iceberg.EntryStatusADDED), 7} {
+		record["status"] = status
+		if err := writer.Encode(record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fs.putEntry(dir, entry.Name, &filer_pb.Entry{Name: entry.Name, Content: damaged.Bytes(), Attributes: entry.Attributes})
+
+	files, err := collectSnapshotFiles(context.Background(), client, setup.BucketName, setup.dataPath(), []table.Snapshot{{SnapshotID: 1, ManifestList: "metadata/snap-1.avro"}})
+	if err == nil || !strings.Contains(err.Error(), "invalid status: 7") {
+		t.Errorf("got error %v, want the invalid status", err)
+	}
+	if files != nil {
+		t.Errorf("got %d files from a damaged manifest", len(files))
 	}
 }

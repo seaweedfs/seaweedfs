@@ -282,7 +282,7 @@ func (d journaledDeletes) count() (n int) {
 // mountedEncodeRun returns the encode run of the shards a server has mounted, or
 // 0 when it does not tell.
 func mountedEncodeRun(grpcDialOption grpc.DialOption, server pb.ServerAddress, vid needle.VolumeId) int64 {
-	ctx, cancel := context.WithTimeout(context.Background(), ecJournalIdleTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), ecCopyIdleTimeout)
 	defer cancel()
 	_, perServer := erasure_coding.VerifyShardsAcrossServers(ctx, uint32(vid), []string{string(server)}, grpcDialOption)
 	return max(perServer[string(server)].EncodeTsNs, 0) // mixed runs are negative

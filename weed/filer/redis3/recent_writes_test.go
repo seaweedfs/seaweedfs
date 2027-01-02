@@ -148,8 +148,8 @@ func TestReplicaDoesNotAnswerForRecentWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.recent = filer.NewRecentWrites()
-	if !store.deleteExpiredEntry(ctx, "/drive/expired") {
-		t.Fatal("the expired entry was not deleted")
+	if gone, err := store.DeleteEntryIf(ctx, "/drive/expired", isLogicallyExpired); err != nil || !gone {
+		t.Fatalf("delete the expired entry: gone %v, %v", gone, err)
 	}
 	if mime, _ := find("/drive/expired"); mime == "old" {
 		t.Fatal("an entry deleted as expired is found")

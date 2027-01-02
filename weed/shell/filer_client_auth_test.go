@@ -165,7 +165,7 @@ func TestShellProtectedNamespaceOperationUsesPerCallAdminToken(t *testing.T) {
 				return filer.SaveInsideFiler(context.Background(), client, filer.DirectoryEtcSeaweedFS, filer.FilerConfName, []byte("protected shell config"))
 			})
 			if status.Code(err) != tc.want {
-				t.Fatalf("protected shell operation code=%v, want %v", status.Code(err), tc.want)
+				t.Fatalf("protected shell operation code=%v, want %v: %v", status.Code(err), tc.want, err)
 			}
 			server.mu.Lock()
 			updates := len(server.updates)

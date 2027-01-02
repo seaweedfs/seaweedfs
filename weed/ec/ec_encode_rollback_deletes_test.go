@@ -267,7 +267,7 @@ type slowJournalServer struct {
 
 func (s *slowJournalServer) CopyFile(_ *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
 	for i := range s.pieces {
-		time.Sleep(ecJournalIdleTimeout / 4)
+		time.Sleep(ecCopyIdleTimeout / 4)
 		content := make([]byte, types.NeedleIdSize)
 		types.NeedleIdToBytes(content, types.NeedleId(i+1))
 		if err := stream.Send(&volume_server_pb.CopyFileResponse{FileContent: content}); err != nil {
@@ -281,8 +281,8 @@ func (s *slowJournalServer) CopyFile(_ *volume_server_pb.CopyFileRequest, stream
 }
 
 func TestFailedEcEncodeDoesNotWaitForAStalledJournal(t *testing.T) {
-	defer func(d time.Duration) { ecJournalIdleTimeout = d }(ecJournalIdleTimeout)
-	ecJournalIdleTimeout = time.Second
+	defer func(d time.Duration) { ecCopyIdleTimeout = d }(ecCopyIdleTimeout)
+	ecCopyIdleTimeout = time.Second
 
 	for _, stalls := range []bool{false, true} {
 		server := &slowJournalServer{pieces: 6, stalls: stalls}

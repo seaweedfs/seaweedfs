@@ -6,12 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"runtime"
 	"sync"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -731,11 +734,11 @@ func runTwoFilerRaces(t *testing.T, newStore func(t *testing.T) filer.FilerStore
 	}
 }
 
-// On a store that refuses conflicting commits the delete of a file reads it
-// again in the transaction that deletes it. What another filer made of the
-// file since the delete first read it is what the delete goes by: its lock
-// mark and its modification time, and its chunks are the ones deleted; a file
-// renamed away is not found, and the chunks its new name reads stay.
+// On a store that refuses conflicting commits the delete of a file reads it in
+// the transaction that deletes it. Another filer writes the file in between, and
+// the delete runs again. What that filer made of the file is what it goes by then:
+// its lock mark and its modification time, and its chunks are the ones deleted; a
+// file renamed away is not found, and the chunks its new name reads stay.
 func TestDeleteGoesByTheFileItsTransactionReads(t *testing.T) {
 	const moved = "/ckpt/run/moved"
 	put := func(change func(*filer.Entry)) func(*testing.T, *FilerServer, *versionedTxnStore) {
@@ -758,27 +761,21 @@ func TestDeleteGoesByTheFileItsTransactionReads(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct {
-		name      string
-		nth       int32 // the lookup of the file by a after which b writes
-		write     func(*testing.T, *FilerServer, *versionedTxnStore)
-		refused   bool
-		stays     string   // what is stored afterwards, if anything
-		deleted   []string // the chunks a deletes
-		conflicts int32    // commits of a's the store refused
+		name    string
+		write   func(*testing.T, *FilerServer, *versionedTxnStore)
+		refused bool
+		stays   string   // what is stored afterwards, if anything
+		deleted []string // the chunks a deletes
 	}{
-		{"marked for a lock after the delete read it", 1, marked, true, layoutPath, nil, 0},
-		{"marked for a lock after the transaction read it", 2, marked, true, layoutPath, nil, 1},
-		{"modified past the cutoff after the delete read it", 1, modified, false, layoutPath, nil, 0},
-		{"modified past the cutoff after the transaction read it", 2, modified, false, layoutPath, nil, 1},
-		{"replaced after the delete read it", 1, replaced, false, "", []string{otherChunk}, 0},
-		{"replaced after the transaction read it", 2, replaced, false, "", []string{otherChunk}, 1},
-		{"renamed after the delete read it", 1, renamed, false, moved, nil, 0},
-		{"renamed after the transaction read it", 2, renamed, false, moved, nil, 1},
+		{"marked for a lock", marked, true, layoutPath, nil},
+		{"modified past the cutoff", modified, false, layoutPath, nil},
+		{"replaced", replaced, false, "", []string{otherChunk}},
+		{"renamed", renamed, false, moved, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b, store, _ := twoFilersOnOneStore(t)
 			store.entries[layoutPath] = layoutEntry("1", storedChunk)
-			meanwhile(store, layoutPath, tc.nth, func() { tc.write(t, b, store) })
+			meanwhile(store, layoutPath, 1, func() { tc.write(t, b, store) })
 
 			resp, err := a.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{
 				Directory: "/ckpt/run", Name: "layout", IsDeleteData: true,
@@ -798,8 +795,8 @@ func TestDeleteGoesByTheFileItsTransactionReads(t *testing.T) {
 				}
 			}
 			checkDeletions(t, a.filer, tc.deleted...)
-			if conflicts := store.conflicts.Load(); conflicts != tc.conflicts {
-				t.Fatalf("%d commits refused, want %d", conflicts, tc.conflicts)
+			if conflicts := store.conflicts.Load(); conflicts != 1 {
+				t.Fatalf("%d commits refused, want 1", conflicts)
 			}
 		})
 	}
@@ -815,4 +812,145 @@ func TestTwoFilersOnAStoreThatTakesEveryCommitLoseData(t *testing.T) {
 		store.kv = map[string][]byte{}
 		return store
 	}, false)
+}
+
+// renamedMeanwhileStore has another filer rename x to y between the read and the write
+// of an update of x. As on Redis, the write can tell that x is gone.
+type renamedMeanwhileStore struct {
+	filer.FilerStore
+	rename func()
+}
+
+func (s *renamedMeanwhileStore) UpdateEntry(ctx context.Context, entry *filer.Entry) error {
+	if rename := s.rename; rename != nil {
+		s.rename = nil
+		rename()
+	}
+	if _, err := s.FindEntry(ctx, entry.FullPath); err != nil && filer.IsUpdateOnly(ctx) {
+		return err
+	}
+	return s.FilerStore.UpdateEntry(ctx, entry)
+}
+
+// A mount that exports its files has the filer index a file once it is looked
+// up, and the program that looked it up can rename it at the same moment.
+func TestUpdateOfAFileThatAnotherFilerRenamesLeavesOneName(t *testing.T) {
+	for _, op := range []string{"update", "index"} {
+		t.Run(op, func(t *testing.T) {
+			store := &renamedMeanwhileStore{FilerStore: newMapStore(t)}
+			h := newRacingFilers(t, store)
+			r := h.newRound(&filerRace{name: op})
+			ctx := context.Background()
+			x, err := h.a.filer.FindEntry(ctx, r.path("x"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.rename = func() {
+				if err := r.rename(ctx, h.b, "x", "y"); err != nil {
+					t.Errorf("rename: %v", err)
+				}
+			}
+			if op == "update" {
+				entry := x.ToProtoEntry()
+				entry.Attributes.FileMode = 0600
+				if err := r.update(ctx, h.a, entry); status.Code(err) != codes.NotFound {
+					t.Errorf("update: %v, want NotFound", err)
+				}
+			} else if _, err := h.a.IndexInodes(ctx, &filer_pb.IndexInodesRequest{Items: []*filer_pb.IndexInodesRequest_Item{
+				{Directory: r.dir, Name: "x", Inode: x.ShownInode()},
+			}}); err != nil {
+				t.Errorf("index: %v", err)
+			}
+			if store.rename != nil {
+				t.Fatal("x was not updated")
+			}
+			if entry, err := r.lookup(h.a, "x"); err != filer_pb.ErrNotFound {
+				t.Errorf("x is back: %v, %v", entry, err)
+			}
+			if _, err := r.lookup(h.a, "y"); err != nil {
+				t.Errorf("y: %v", err)
+			}
+		})
+	}
+}
+
+// renamedBeforeReadStore has another filer rename x once its update has begun,
+// before the store wrapper reads x again or stores its inode row.
+type renamedBeforeReadStore struct {
+	renamedMeanwhileStore
+	afterRead bool // rename it right after that read
+}
+
+func (s *renamedBeforeReadStore) renameFirst(ctx context.Context) {
+	if rename := s.rename; rename != nil && filer.IsUpdateOnly(ctx) {
+		s.rename = nil
+		rename()
+	}
+}
+
+func (s *renamedBeforeReadStore) FindEntry(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
+	if !s.afterRead {
+		s.renameFirst(ctx)
+	}
+	entry, err := s.FilerStore.FindEntry(ctx, p)
+	s.renameFirst(ctx)
+	return entry, err
+}
+
+func (s *renamedBeforeReadStore) KvPut(ctx context.Context, key, value []byte) error {
+	s.renameFirst(ctx)
+	return s.FilerStore.KvPut(ctx, key, value)
+}
+
+func TestUpdateOfAnIndexedFileThatAnotherFilerRenamesKeepsItsInode(t *testing.T) {
+	for i := range 4 {
+		isDirectory, afterRead := i&1 != 0, i&2 != 0
+		t.Run(fmt.Sprintf("directory=%v,afterRead=%v", isDirectory, afterRead), func(t *testing.T) {
+			store := &renamedBeforeReadStore{renamedMeanwhileStore{FilerStore: newMapStore(t)}, afterRead}
+			h := newRacingFilers(t, store)
+			r := h.newRound(&filerRace{name: "indexed"})
+			ctx := context.Background()
+			attributes := raceFileAttributes()
+			attributes.Inode, attributes.Indexed = 77, true
+			if isDirectory {
+				attributes.FileMode = uint32(os.ModeDir | 0755)
+			}
+			if err := r.create(ctx, h.a, &filer_pb.CreateEntryRequest{Entry: &filer_pb.Entry{Name: "from", IsDirectory: isDirectory, Attributes: attributes}}); err != nil {
+				t.Fatal(err)
+			}
+			entry, err := r.lookup(h.a, "from")
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.rename = func() {
+				if err := r.rename(ctx, h.b, "from", "to"); err != nil {
+					t.Errorf("rename: %v", err)
+				}
+			}
+			entry.Attributes.Uid = 5
+			if err := r.update(ctx, h.a, entry); status.Code(err) != codes.NotFound {
+				t.Errorf("update: %v, want NotFound", err)
+			}
+			if store.rename != nil {
+				t.Fatal("the update did not read the entry")
+			}
+			if found, err := h.a.filer.FindEntryByInode(ctx, 77, util.FullPath(r.dir)); err != nil || found.FullPath != r.path("to") {
+				t.Errorf("inode 77 leads to %v, %v", found, err)
+			}
+		})
+	}
+}
+
+// The filer shows a root that no store has until it is first updated.
+func TestUpdateOfTheRootStoresIt(t *testing.T) {
+	h := newRacingFilers(t, &renamedMeanwhileStore{FilerStore: newMapStore(t)})
+	ctx := context.Background()
+	root := filer.Root.ToProtoEntry()
+	root.Attributes.Uid = 5
+	if _, err := h.a.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: "/", Entry: root}); err != nil {
+		t.Fatal(err)
+	}
+	if stored, err := h.a.filer.Store.FindEntry(ctx, "/"); err != nil || stored.Uid != 5 {
+		t.Errorf("stored root: %v, %v", stored, err)
+	}
 }

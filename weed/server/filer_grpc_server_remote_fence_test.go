@@ -36,6 +36,14 @@ type remoteCacheMaster struct {
 	volume   pb.ServerAddress
 	grpcPort int
 	diskType atomic.Value // of the last assign
+	space    atomic.Pointer[master_pb.StatisticsResponse]
+}
+
+func (m *remoteCacheMaster) Statistics(ctx context.Context, req *master_pb.StatisticsRequest) (*master_pb.StatisticsResponse, error) {
+	if space := m.space.Load(); space != nil {
+		return space, nil
+	}
+	return m.reuseManifestMaster.Statistics(ctx, req)
 }
 
 func (m *remoteCacheMaster) Assign(_ context.Context, req *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
@@ -160,6 +168,27 @@ func TestLookupFenceCoversRemoteImport(t *testing.T) {
 	delivered := fs.filer.LocalMetaLogBuffer.LastTsNs.Load()
 	require.Greater(t, delivered, before, "import logged no event")
 	require.GreaterOrEqual(t, resp.LogTsNs, delivered, "lookup fence below the import event it reflects")
+}
+
+// A name longer than the filer takes is never imported, and a lookup shows it all
+// the same.
+func TestUpdateOfARemoteObjectThatIsNotImportedStoresIt(t *testing.T) {
+	fs, store, _ := newRemoteMountTestServer(t)
+	fs.filer.BuildGuardedRemoteClient = func(context.Context, *remote_pb.RemoteConf, bool) (remote_storage.RemoteStorageClient, error) {
+		return remoteStatClient{}, nil
+	}
+	name := strings.Repeat("x", int(fs.filer.MaxFilenameLength)+1)
+	ctx := context.Background()
+	found, err := fs.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/b", Name: name})
+	require.NoError(t, err)
+	require.Nil(t, store.entries["/buckets/b/"+name], "the object was imported")
+
+	found.Entry.Attributes.Uid = 5
+	_, err = fs.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: "/buckets/b", Entry: found.Entry})
+	require.NoError(t, err)
+	stored := store.entries["/buckets/b/"+name]
+	require.NotNil(t, stored, "the update was not stored")
+	require.EqualValues(t, 5, stored.Uid)
 }
 
 // remoteCacheVolumeHook runs onFetch while the remote object downloads.
@@ -371,6 +400,85 @@ func TestCacheRemoteObjectStopsAtAFailedChunk(t *testing.T) {
 		})
 		require.ErrorContains(t, err, "no space left")
 		require.LessOrEqual(t, len(volume.sent), 2, "one can be waiting for its turn")
+	}
+}
+
+// An object that cannot fit is refused before anything of it is stored.
+func TestCacheRemoteObjectLargerThanTheFreeSpace(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		remoteSize int64
+		space      *master_pb.StatisticsResponse
+		refused    bool
+	}{
+		{name: "over the free space", remoteSize: 10<<30 + 1, space: &master_pb.StatisticsResponse{LogicalTotalSize: 100 << 30, LogicalUsedSize: 90 << 30}, refused: true},
+		{name: "any size a remote reports", remoteSize: math.MaxInt64, space: &master_pb.StatisticsResponse{LogicalTotalSize: 100 << 30}, refused: true},
+		{name: "a full cluster", remoteSize: 1 << 30, space: &master_pb.StatisticsResponse{LogicalTotalSize: 10 << 30, LogicalUsedSize: 11 << 30}, refused: true},
+		{name: "within the free space", remoteSize: 10 << 30, space: &master_pb.StatisticsResponse{LogicalTotalSize: 100 << 30, LogicalUsedSize: 90 << 30}},
+		{name: "one chunk", remoteSize: maxRemoteCacheChunkSize, space: &master_pb.StatisticsResponse{LogicalTotalSize: 10 << 30, LogicalUsedSize: 10 << 30}},
+		{name: "a master without logical sizes", remoteSize: 1 << 30, space: &master_pb.StatisticsResponse{TotalSize: 1, UsedSize: 1}},
+		{name: "a master that does not answer", remoteSize: 1 << 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _, obj := newReplacedObjectServer(t, &replaceableObject{size: tc.remoteSize, version: 1}, &readingVolume{})
+			volume := &remoteCacheVolumeRanges{sizes: make(map[int64]int64)}
+			startRemoteCacheCluster(t, fs, volume).space.Store(tc.space)
+			obj.Remote.RemoteSize, obj.FileSize = tc.remoteSize, uint64(tc.remoteSize)
+
+			resp, err := fs.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
+				Directory: "/buckets/b", Name: "obj.bin",
+			})
+			if tc.refused {
+				require.ErrorContains(t, err, "not caching")
+				require.Empty(t, volume.sizes)
+				return
+			}
+			require.NoError(t, err)
+			require.NotEmpty(t, resp.GetEntry().GetChunks())
+		})
+	}
+}
+
+// An object that does not fit evicts what is cached only if it would fit then.
+func TestCacheRemoteObjectOverTheFreeSpaceEvicts(t *testing.T) {
+	// 300 GiB of data in three copies
+	space := &master_pb.StatisticsResponse{TotalSize: 1000 << 30, UsedSize: 900 << 30, LogicalTotalSize: 400 << 30, LogicalUsedSize: 300 << 30}
+	for _, tc := range []struct {
+		name        string
+		replication string
+		remoteSize  int64
+		evicts      bool
+	}{
+		{name: "one copy fits in the disks", replication: "000", remoteSize: 500 << 30, evicts: true},
+		{name: "two copies do not", replication: "001", remoteSize: 501 << 30},
+		{name: "larger than the disks", replication: "000", remoteSize: 1001 << 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, store, obj := newReplacedObjectServer(t, &replaceableObject{size: tc.remoteSize, version: 1}, &readingVolume{})
+			fs.option.RemoteCacheEvictThreshold = 0.9
+			fs.option.DefaultReplication = tc.replication
+			fs.filer.DeletionRetryQueue = filer.NewDeletionRetryQueue()
+			startRemoteCacheCluster(t, fs, &readingVolume{}).space.Store(space)
+			obj.Remote.RemoteSize, obj.FileSize = tc.remoteSize, uint64(tc.remoteSize)
+
+			cached := remoteOnlyFileEntry("/buckets/b/cached.bin")
+			cached.Chunks = []*filer_pb.FileChunk{{FileId: "7,0100000001", Size: 10}}
+			cached.Remote.LastLocalSyncTsNs = time.Now().Add(-time.Hour).UnixNano()
+			require.True(t, filer.IsEvictableRemoteEntry(cached))
+			require.NoError(t, store.InsertEntry(context.Background(), cached))
+			evicted := func() bool {
+				entry, err := store.FindEntry(context.Background(), cached.FullPath)
+				return err == nil && len(entry.GetChunks()) == 0
+			}
+
+			_, err := cacheObject(fs)
+			require.ErrorContains(t, err, "not caching")
+			if tc.evicts {
+				require.Eventually(t, evicted, 10*time.Second, 10*time.Millisecond)
+			} else {
+				require.Never(t, evicted, 300*time.Millisecond, 10*time.Millisecond)
+			}
+		})
 	}
 }
 

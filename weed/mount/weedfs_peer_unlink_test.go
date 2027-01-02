@@ -124,29 +124,6 @@ func TestPeerUnlinkEventAfterFlushDropsKernelLookup(t *testing.T) {
 	}
 }
 
-// recordKernelDrops has the test take the names whose lookup the mount tells
-// the kernel to drop from here on.
-func recordKernelDrops(t *testing.T, wfs *WFS) (dropped func() []string) {
-	t.Helper()
-	var mu sync.Mutex
-	var names []string
-	oldEntry, oldInode := kernelEntryNotify, kernelInodeNotify
-	kernelEntryNotify = func(_ *fuse.Server, _ uint64, name string) fuse.Status {
-		mu.Lock()
-		defer mu.Unlock()
-		names = append(names, name)
-		return fuse.OK
-	}
-	kernelInodeNotify = func(*fuse.Server, uint64, int64, int64) fuse.Status { return fuse.OK }
-	t.Cleanup(func() { kernelEntryNotify, kernelInodeNotify = oldEntry, oldInode })
-	wfs.fuseServer = &fuse.Server{}
-	return func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]string(nil), names...)
-	}
-}
-
 // A name the filer no longer has is taken off the inode ahead of its event by
 // a flush, an open for reading and one for writing. Nothing here tells then
 // that an open by that name is not meant for this file, so the kernel is told
@@ -1711,10 +1688,10 @@ func TestReadOfAFileWithoutAKnownNameKeepsItsContent(t *testing.T) {
 func TestFileWithoutAKnownNameGivesUpNameLease(t *testing.T) {
 	wfs, fake, fh := openUnnamedLink(t)
 	wfs.option.SSES3CSIWrite = true
-	fh.dlmLock = cluster.NewLockClient(wfs.option.GrpcDialOption, wfs.option.FilerAddresses[0]).
-		StartLongLivedLock("/tmp", "the open file", nil, time.Second)
+	fh.dlmLock.Store(cluster.NewLockClient(wfs.option.GrpcDialOption, wfs.option.FilerAddresses[0]).
+		StartLongLivedLock("/tmp", "the open file", nil, time.Second))
 	peerUnlink(t, wfs, fake, "tmp")
-	if fh.dlmLock != nil {
+	if fh.dlmLock.Load() != nil {
 		t.Fatal("the handle kept the lease of the name it lost")
 	}
 }

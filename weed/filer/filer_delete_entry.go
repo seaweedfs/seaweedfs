@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -266,6 +269,26 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	ctx = f.syncWriteContext(ctx, p)
 
 	entry, known := ctx.Value(knownEntryKey{}).(*Entry)
+	// The transaction that has found a file goes on to delete it.
+	var begun context.Context
+	defer func() {
+		if begun != nil {
+			f.RollbackTransaction(begun)
+		}
+	}()
+	if !known && children == nil && f.deletesFilesInTransaction(ctx, p) {
+		if begun, err = f.BeginTransaction(ctx); err != nil {
+			return err
+		}
+		entry, err = f.FindEntry(begun, p)
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) && !errors.Is(err, ErrTransactionConflict) {
+			return err
+		}
+		if known = err == nil; !known || entry.IsDirectory() || entry.Remote != nil || len(entry.HardLinkId) > 0 {
+			f.RollbackTransaction(begun)
+			begun = nil
+		}
+	}
 	if !known {
 		if entry, err = f.FindEntryForOverwrite(ctx, p); err != nil {
 			return err
@@ -301,9 +324,13 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	// per entry rather than dropped wholesale with it.
 	dropsCollection := isDeleteCollection && collectionName != ""
 	if isDeleteCollection && isRecursive {
+		ctx = context.WithValue(ctx, bucketDeleteKey{}, true)
 		if ctx, err = f.endBucketMounts(ctx, p); err != nil {
 			return err
 		}
+	}
+	if isRecursive && ctx.Value(storeTransactionKey{}) == nil {
+		ctx = context.WithValue(ctx, recursiveDeleteKey{}, &recursiveDelete{slots: make(chan struct{}, foldersAtOnce-1), links: util.NewLockTable[string]()})
 	}
 	if entry.IsDirectory() {
 		// delete the folder children, not including the folder itself
@@ -321,7 +348,9 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	if children == nil && f.deletesInTransaction(ctx, entry) {
 		// the chunks deleted below are those of the entry the delete's own
 		// transaction read and removed, not of the one read above
-		if entry, err = f.deleteFileInTransaction(ctx, entry, shouldDeleteChunks, isFromOtherCluster, signatures, notModifiedAfter); err != nil || entry == nil {
+		goOn := begun
+		begun = nil // deleteFileInTransaction ends it
+		if entry, err = f.deleteFileInTransaction(ctx, goOn, entry, shouldDeleteChunks, isFromOtherCluster, signatures, notModifiedAfter); err != nil || entry == nil {
 			return err
 		}
 	} else {
@@ -344,6 +373,11 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 		if entry.IsDirectory() && !isRecursive && !(isDeleteCollection && f.Store.CanDropWholeBucket()) {
 			if err = f.keepFolderWrittenTo(ctx, entry, shouldDeleteChunks); err != nil {
 				return err
+			}
+		} else if entry.IsDirectory() && isRecursive && !isDeleteCollection {
+			deletedTsNs := f.LogFenceTsNs()
+			if f.putBackFoldersWrittenTo(ctx, []*Entry{entry}) {
+				f.announceWhatIsIn(withoutMetadataEventSink(WithoutRemoteFetch(context.WithoutCancel(ctx))), entry.FullPath, deletedTsNs)
 			}
 		}
 	}
@@ -381,12 +415,15 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 // remote object or under a remote mount keeps its path: a remote delete cannot
 // be rolled back.
 func (f *Filer) deletesInTransaction(ctx context.Context, entry *Entry) bool {
-	if entry.IsDirectory() || entry.Remote != nil || ctx.Value(storeTransactionKey{}) != nil {
-		return false
-	}
+	return !entry.IsDirectory() && entry.Remote == nil && f.deletesFilesInTransaction(ctx, entry.FullPath)
+}
+
+// deletesFilesInTransaction is deletesInTransaction for a file at p that has no
+// remote object.
+func (f *Filer) deletesFilesInTransaction(ctx context.Context, p util.FullPath) bool {
 	fsw, ok := f.Store.(*FilerStoreWrapper)
-	return ok && fsw.refusesConflictingCommits(ctx, entry.FullPath) && fsw.transactionCovers(entry.FullPath) &&
-		!f.IsUnderRemoteMount(entry.FullPath)
+	return ok && ctx.Value(storeTransactionKey{}) == nil && fsw.refusesConflictingCommits(ctx, p) && fsw.transactionCovers(p) &&
+		!f.IsUnderRemoteMount(p)
 }
 
 // deleteFileInTransaction reads the file at read's path again and deletes it
@@ -394,19 +431,23 @@ func (f *Filer) deletesInTransaction(ctx context.Context, entry *Entry) bool {
 // returns the entry that transaction deleted: the one whose chunks the caller
 // may delete. Another filer may have renamed, replaced or deleted the file
 // since read; a file gone by then is filer_pb.ErrNotFound. A nil entry without
-// an error means the file was modified after notModifiedAfter and stays.
-func (f *Filer) deleteFileInTransaction(ctx context.Context, read *Entry, shouldDeleteChunks, isFromOtherCluster bool, signatures []int32, notModifiedAfter time.Time) (deleted *Entry, err error) {
+// an error means the file was modified after notModifiedAfter and stays. The
+// first run goes on with begun, unless that is nil: the transaction that the
+// caller has read the file in.
+func (f *Filer) deleteFileInTransaction(ctx, begun context.Context, read *Entry, shouldDeleteChunks, isFromOtherCluster bool, signatures []int32, notModifiedAfter time.Time) (deleted *Entry, err error) {
 	p := read.FullPath
 	if len(read.HardLinkId) > 0 {
 		defer f.Store.(*FilerStoreWrapper).holdLinkRecord(read.HardLinkId)()
 	}
 	for attempt := 1; ; attempt++ {
-		txCtx, beginErr := f.BeginTransaction(ctx)
-		if beginErr != nil {
-			return nil, fmt.Errorf("delete file %s: %w", p, beginErr)
+		txCtx := begun
+		if deleted, err = read, nil; attempt > 1 || begun == nil {
+			if txCtx, err = f.BeginTransaction(ctx); err != nil {
+				return nil, fmt.Errorf("delete file %s: %w", p, err)
+			}
+			deleted, err = f.Store.FindEntry(txCtx, p)
 		}
 		var refusal error
-		deleted, err = f.Store.FindEntry(txCtx, p)
 		if err == nil {
 			if !isFromOtherCluster {
 				refusal = CheckLockMark(ctx, deleted, nil)
@@ -529,6 +570,56 @@ func (f *Filer) deleteChunksOfRemovedChildren(ctx context.Context, dir util.Full
 	f.doDeleteChunks(ctx, dir, fsyncChunks, true)
 }
 
+// foldersAtOnce is how many folders a recursive delete works on at the same time.
+const foldersAtOnce = 16
+
+// recursiveDelete is what the goroutines of one recursive delete share.
+type recursiveDelete struct {
+	slots chan struct{}           // has room for each goroutine besides the first one
+	links *util.LockTable[string] // has two names of one file deleted one after the other
+}
+
+// recursiveDeleteKey holds the *recursiveDelete, except in a store transaction, which
+// is for one goroutine.
+type recursiveDeleteKey struct{}
+
+// severalAtOnce calls do with 0 to n-1, as many at the same time as the recursive
+// delete of ctx has room for, and returns what they returned. What finds no room is done
+// right here, so a do that calls this again never waits for it. So is the last one: there
+// is nothing else to do. With stopAtError no more are begun once one has failed.
+func severalAtOnce(ctx context.Context, n int, stopAtError bool, do func(i int) error) (errs []error) {
+	var slots chan struct{}
+	if shared, ok := ctx.Value(recursiveDeleteKey{}).(*recursiveDelete); ok {
+		slots = shared.slots
+	}
+	errs = make([]error, n)
+	var failed atomic.Bool
+	doOne := func(i int) {
+		if errs[i] = do(i); errs[i] != nil {
+			failed.Store(true)
+		}
+	}
+	var others sync.WaitGroup
+	defer others.Wait()
+	for i := 0; i < n && !(stopAtError && failed.Load()); i++ {
+		if i < n-1 {
+			select {
+			case slots <- struct{}{}:
+				others.Add(1)
+				go func() {
+					defer others.Done()
+					defer func() { <-slots }()
+					doOne(i)
+				}()
+				continue
+			default:
+			}
+		}
+		doOne(i)
+	}
+	return errs
+}
+
 // doBatchDeleteFolderMetaAndData deletes what the folder entry holds; the
 // folder's own entry is left to the caller.
 //
@@ -571,6 +662,27 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 			indexed = append(indexed, &Entry{FullPath: sub.FullPath, Attr: Attr{Inode: sub.Inode, Indexed: true, IndexedFromRoot: sub.IndexedFromRoot}})
 		}
 	}
+	emptyFolder := func(sub *Entry) (err error) {
+		// the sink is for one goroutine, and the event of entry, which comes last
+		subCtx, isBucket := withoutMetadataEventSink(ctx), f.IsBucket(sub)
+		if isBucket {
+			if subCtx, err = f.endBucketMounts(subCtx, sub.FullPath); err != nil {
+				return err
+			}
+		}
+		if !keepsRemoteObject(subCtx) {
+			f.noteRemoteDeletion(sub.FullPath, true, f.LogFenceTsNs())
+		}
+		return f.doBatchDeleteFolderMetaAndData(subCtx, sub, isRecursive, ignoreRecursiveError, shouldDeleteChunks, isBucket, isFromOtherCluster, nil, nil)
+	}
+	// the folders below that were emptied, for another look
+	var emptied []*Entry
+	looksAgain := isRecursive && ctx.Value(bucketDeleteKey{}) == nil && f.othersWriteToStore(ctx)
+	// Another filer can make a folder here while the walk is in those below. The
+	// sweep takes only the folder's own entry, so the walk ends when a listing has
+	// no new one, or after a few: somebody can go on making them.
+	var walked map[util.FullPath]bool
+	listings := 0
 	// why the first folder below that is not empty yet could not be emptied
 	var leftBelow error
 	lastFileName := ""
@@ -595,40 +707,48 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 				return fmt.Errorf("%w: %s", ErrNonEmptyFolder, entry.FullPath)
 			}
 
+			// The folders first: a file is announced as gone before it is, and stays
+			// if one of them cannot be emptied.
+			var folders []*Entry
+			for _, sub := range entries {
+				if sub.IsDirectory() && !walked[sub.FullPath] {
+					folders = append(folders, sub)
+				}
+			}
+			folderErrs := severalAtOnce(ctx, len(folders), !ignoreRecursiveError, func(i int) error { return emptyFolder(folders[i]) })
+			if i := slices.IndexFunc(folderErrs, func(err error) bool { return err != nil }); i >= 0 {
+				if !ignoreRecursiveError {
+					return folderErrs[i]
+				}
+				if leftBelow == nil {
+					leftBelow = folderErrs[i]
+				}
+			}
+
 			for _, sub := range entries {
 				_, lastFileName = path.Split(string(sub.FullPath))
-				if leftBelow != nil && !sub.IsDirectory() {
-					// it stays for the next delete, so nobody is told that it is gone
+				if walked != nil && (!sub.IsDirectory() || walked[sub.FullPath]) {
 					continue
 				}
-				subCtx := ctx
-				if f.IsBucket(sub) {
-					if subCtx, err = f.endBucketMounts(ctx, sub.FullPath); err != nil {
-						if !ignoreRecursiveError {
-							return err
-						}
-						if leftBelow == nil {
-							leftBelow = err
-						}
-						continue
-					}
-				}
-				if !keepsRemoteObject(subCtx) {
-					f.noteRemoteDeletion(sub.FullPath, sub.IsDirectory(), f.LogFenceTsNs())
-				}
 				if sub.IsDirectory() {
-					subIsDeletingBucket := f.IsBucket(sub)
+					err, folderErrs = folderErrs[0], folderErrs[1:]
 					noteIndexed(sub)
-					err = f.doBatchDeleteFolderMetaAndData(subCtx, sub, isRecursive, ignoreRecursiveError, shouldDeleteChunks, subIsDeletingBucket, isFromOtherCluster, nil, nil)
-					if leftBelow == nil {
-						leftBelow = err
-					}
 					// An object with keys below it has chunks. With a link id, other
 					// names can have the same ones, and no count says so.
 					if err == nil && len(sub.HardLinkId) == 0 {
 						collectChunks(sub)
 					}
+					if err == nil && looksAgain {
+						emptied = append(emptied, &Entry{FullPath: sub.FullPath, Attr: sub.Attr})
+					}
 				} else {
+					if leftBelow != nil {
+						// it stays for the next delete, so nobody is told that it is gone
+						continue
+					}
+					if !keepsRemoteObject(ctx) {
+						f.noteRemoteDeletion(sub.FullPath, false, f.LogFenceTsNs())
+					}
 					if !isFromOtherCluster && !keepsRemoteObject(ctx) {
 						if _, remoteErr := f.maybeDeleteFromRemote(ctx, sub); remoteErr != nil {
 							glog.Warningf("remote delete child %s: %v", sub.FullPath, remoteErr)
@@ -675,7 +795,16 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 			}
 
 			if len(entries) < PaginationSize {
-				break
+				listings++
+				// an upload has no folders
+				if !looksAgain || children != nil || leftBelow != nil || len(walked) == len(emptied) || listings > 3 {
+					break
+				}
+				walked = make(map[util.FullPath]bool, len(emptied))
+				for _, sub := range emptied {
+					walked[sub.FullPath] = true
+				}
+				lastFileName = ""
 			}
 		}
 	}
@@ -703,6 +832,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 			return fmt.Errorf("filer store delete: %w", storeDeletionErr)
 		}
 		f.Store.DropInodeRows(ctx, indexed)
+		f.putBackFoldersWrittenTo(ctx, emptied)
 	}
 
 	var remoteErr error
@@ -756,6 +886,100 @@ func (f *Filer) doDeleteEntryMetaAndData(ctx context.Context, entry *Entry, shou
 	}
 
 	return nil
+}
+
+// bucketDeleteKey marks the delete of a bucket with all that is in it. What is written to
+// it meanwhile goes with its collection, and must not bring the bucket back.
+type bucketDeleteKey struct{}
+
+// SetStoreShared has shared tell whether other filers run on this filer's store.
+func (f *Filer) SetStoreShared(shared func() bool) {
+	f.storeShared = shared
+}
+
+// othersWriteToStore reports whether another filer can write to the store during a delete.
+func (f *Filer) othersWriteToStore(ctx context.Context) bool {
+	return f.storeShared != nil && ctx.Value(storeTransactionKey{}) == nil && f.storeShared()
+}
+
+// putBackFoldersWrittenTo is keepFolderWrittenTo for the folders that a recursive delete
+// has removed. Another filer on the store can have written an entry to one of them after it
+// was emptied and before it was gone, and found the folder still there. The folder is made
+// again for such an entry, without the object that it may have been. When the folder above
+// goes next, that is put back in turn, as it is not empty then.
+func (f *Filer) putBackFoldersWrittenTo(ctx context.Context, folders []*Entry) (putBack bool) {
+	if len(folders) == 0 || !f.othersWriteToStore(ctx) {
+		return false
+	}
+	var written atomic.Bool
+	ctx = withoutMetadataEventSink(WithoutRemoteFetch(context.WithoutCancel(ctx)))
+	severalAtOnce(ctx, len(folders), false, func(i int) error {
+		folder := folders[i]
+		stored, err := f.FirstStoredIn(ctx, folder.FullPath)
+		if stored != nil {
+			written.Store(true)
+			attr := folder.Attr
+			attr.Mime, attr.Md5, attr.FileSize = "", nil, 0
+			// no limit on the name: the folder was stored under it
+			err = f.CreateEntry(ctx, &Entry{FullPath: folder.FullPath, Attr: attr}, nil, true, false, nil, false, 0)
+		}
+		if err != nil && !errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+			glog.WarningfCtx(ctx, "look into folder %s again after its delete: %v", folder.FullPath, err)
+		}
+		return nil
+	})
+	return written.Load()
+}
+
+// announceWhatIsIn sends the events of what was written below folder once more. Whoever
+// follows the events has deleted it again with the folder. An event has the stamp of what it
+// shows, or deletedTsNs if the folder was deleted after that. So every later write or delete
+// is newer, whichever is sent first.
+func (f *Filer) announceWhatIsIn(ctx context.Context, folder util.FullPath, deletedTsNs int64) {
+	for lastFileName := ""; ; {
+		entries, hasMore, err := f.ListDirectoryEntries(ctx, folder, lastFileName, false, PaginationSize, "", "", "")
+		if err != nil {
+			glog.WarningfCtx(ctx, "list folder %s, written to while it was deleted: %v", folder, err)
+			return
+		}
+		for _, entry := range entries {
+			_, lastFileName = path.Split(string(entry.FullPath))
+			f.announceStored(ctx, entry, deletedTsNs)
+			if entry.IsDirectory() {
+				f.announceWhatIsIn(ctx, entry.FullPath, deletedTsNs)
+			}
+		}
+		if !hasMore {
+			return
+		}
+	}
+}
+
+// announceStored sends the create event of entry, which was just listed. Another filer can
+// have changed or deleted it since, and sent the event of that first. Who applies
+// the events as they come, like filer.sync, does not go by their stamps, so the entry is read
+// once more and followed until it is as announced.
+func (f *Filer) announceStored(ctx context.Context, entry *Entry, deletedTsNs int64) {
+	for {
+		tsNs := max(entry.CommitTsNs, deletedTsNs)
+		f.NotifyUpdateEvent(withMutationTsNs(ctx, tsNs), nil, entry, false, false, nil)
+		stored, err := f.Store.FindEntry(ctx, entry.FullPath)
+		gone := errors.Is(err, filer_pb.ErrNotFound)
+		if gone {
+			f.NotifyUpdateEvent(withMutationTsNs(ctx, tsNs+1), entry, nil, false, false, nil)
+			if stored, err = f.Store.FindEntry(ctx, entry.FullPath); errors.Is(err, filer_pb.ErrNotFound) {
+				return
+			}
+		}
+		if err != nil {
+			glog.WarningfCtx(ctx, "read %s again after its event: %v", entry.FullPath, err)
+			return
+		}
+		if !gone && stored.CommitTsNs == entry.CommitTsNs {
+			return
+		}
+		entry = stored
+	}
 }
 
 // keepFolderWrittenTo looks at folder again after a delete that found it empty
@@ -960,6 +1184,12 @@ func (f *Filer) hardLinkIsOrphaned(ctx context.Context, entry *Entry) bool {
 // It announces the name with the count of now: another name in the folder can
 // have gone since the listing.
 func (f *Filer) deleteLinkedName(ctx context.Context, sub *Entry, shouldDeleteChunks, isFromOtherCluster bool) error {
+	if shared, ok := ctx.Value(recursiveDeleteKey{}).(*recursiveDelete); ok {
+		// another folder can have the last other name, and each would see the other one
+		link := string(sub.HardLinkId)
+		lock := shared.links.AcquireLock("deleteLinkedName", link, util.ExclusiveLock)
+		defer shared.links.ReleaseLock(link, lock)
+	}
 	// the count listed with sub may be a page old
 	entry, err := f.Store.FindEntry(ctx, sub.FullPath)
 	if errors.Is(err, filer_pb.ErrNotFound) {

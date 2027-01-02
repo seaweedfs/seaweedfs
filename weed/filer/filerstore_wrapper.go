@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"strings"
+	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/viant/ptrie"
@@ -507,11 +508,14 @@ func (fsw *FilerStoreWrapper) ScanEntries(ctx context.Context, dirPath util.Full
 		return ErrUnsupportedEntryScan
 	}
 	defer scanRequests.begin(fsw.defaultStore).end()
+	var oneAtATime sync.Mutex
 	return scanner.ScanEntries(ctx, dirPath, func(scanCtx context.Context, entry *Entry) error {
 		if err := fsw.maybeReadHardLink(scanCtx, entry); err != nil && !errors.Is(err, ErrKvNotFound) {
 			return fmt.Errorf("resolve hard link of %s: %w", entry.FullPath, err)
 		}
 		filer_pb.AfterEntryDeserialization(entry.GetChunks())
+		oneAtATime.Lock()
+		defer oneAtATime.Unlock()
 		return fn(scanCtx, entry)
 	})
 }
@@ -641,6 +645,17 @@ func (fsw *FilerStoreWrapper) expiredLeftoverStore(path util.FullPath) ExpiredLe
 		return nil
 	}
 	return leaving
+}
+
+// comparingDeleteStore returns the default store if it can delete an entry only
+// while that is unchanged (ComparingDeleteStore) and it holds the entry at path,
+// and nil otherwise.
+func (fsw *FilerStoreWrapper) comparingDeleteStore(path util.FullPath) ComparingDeleteStore {
+	comparing, ok := fsw.defaultStore.(ComparingDeleteStore)
+	if !ok || fsw.getActualStore(path) != fsw.defaultStore {
+		return nil
+	}
+	return comparing
 }
 
 func (fsw *FilerStoreWrapper) BeginTransaction(ctx context.Context) (context.Context, error) {

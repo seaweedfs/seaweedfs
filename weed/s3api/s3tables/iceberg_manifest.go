@@ -2,6 +2,9 @@ package s3tables
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
+	"io"
 	"math/big"
 	"time"
 
@@ -42,12 +45,19 @@ func ReadManifest(m iceberg.ManifestFile, manifest []byte, discardDeleted bool, 
 }
 
 // ReadManifest is like the function ReadManifest, for a manifest whose entries
-// are kept together with those of the files r read before.
-func (r *ManifestReader) ReadManifest(m iceberg.ManifestFile, manifest []byte, discardDeleted bool, specs map[int]iceberg.PartitionSpec, schema *iceberg.Schema) ([]iceberg.ManifestEntry, error) {
+// are kept together with those of the files r read before. iceberg-go panics on
+// some malformed manifests, such as one without a data_file; here that is an
+// error like any other.
+func (r *ManifestReader) ReadManifest(m iceberg.ManifestFile, manifest []byte, discardDeleted bool, specs map[int]iceberg.PartitionSpec, schema *iceberg.Schema) (entries []iceberg.ManifestEntry, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			entries, err = nil, fmt.Errorf("invalid manifest: panic: %v", r)
+		}
+	}()
 	if err := r.check(manifest); err != nil {
 		return nil, err
 	}
-	entries, err := iceberg.ReadManifest(m, bytes.NewReader(manifest), discardDeleted)
+	entries, err = iceberg.ReadManifest(m, bytes.NewReader(manifest), discardDeleted)
 	if err != nil {
 		return nil, err
 	}
@@ -86,6 +96,46 @@ func (r *ManifestReader) ReadManifest(m iceberg.ManifestFile, manifest []byte, d
 		}
 	}
 	return entries, nil
+}
+
+// ManifestFileInfo is what a manifest records about one file, without its
+// partition and column statistics.
+type ManifestFileInfo struct {
+	Status  iceberg.ManifestEntryStatus
+	Content iceberg.ManifestEntryContent
+	Path    string
+	Size    int64
+}
+
+// VisitFiles calls visit for each entry of a manifest, deleted ones included,
+// and holds one entry at a time. It refuses the manifests ReadManifest refuses,
+// but may have called visit before it finds the damage: on an error, discard
+// what visit collected.
+func (r *ManifestReader) VisitFiles(m iceberg.ManifestFile, manifest []byte, visit func(ManifestFileInfo)) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("invalid manifest: panic: %v", r)
+		}
+	}()
+	if err := r.check(manifest); err != nil {
+		return err
+	}
+	reader, err := iceberg.NewManifestReader(m, bytes.NewReader(manifest))
+	if err != nil {
+		return err
+	}
+	for {
+		entry, err := reader.ReadEntry()
+		if errors.Is(err, io.EOF) {
+			return reader.Close()
+		}
+		if err != nil {
+			reader.Close()
+			return err
+		}
+		file := entry.DataFile()
+		visit(ManifestFileInfo{Status: entry.Status(), Content: file.ContentType(), Path: file.FilePath(), Size: file.FileSizeBytes()})
+	}
 }
 
 // rebuildManifestEntry returns a copy of entry whose DataFile carries the

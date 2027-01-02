@@ -2,6 +2,8 @@ package weed_server
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -10,8 +12,11 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
 )
@@ -262,6 +267,48 @@ func (fs *FilerServer) reclaimRemoteCacheSpace(ctx context.Context, bytesNeeded 
 		glog.V(0).InfofCtx(ctx, "remote cache eviction freed %d bytes", freed)
 	}
 	fs.flushAndVacuumRemoteCacheVolumes(ctx)
+}
+
+// checkRemoteObjectFits refuses to cache an object that is larger than the free
+// space of the cluster: the fill would use that up before it fails. Objects of
+// one chunk, and any object while the master has no numbers, are left to the
+// assigns. The size is that of the entry, so the remote is asked whether it still
+// has that object before it is refused.
+func (fs *FilerServer) checkRemoteObjectFits(ctx context.Context, entry *filer.Entry, replication string, storageConf *remote_pb.RemoteConf, remoteLocation *remote_pb.RemoteStorageLocation) error {
+	size := uint64(entry.Remote.RemoteSize)
+	if size <= maxRemoteCacheChunkSize {
+		return nil
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, remoteCacheMasterRpcTime)
+	defer cancel()
+	space, err := fs.Statistics(rpcCtx, &filer_pb.StatisticsRequest{Replication: replication})
+	if err != nil {
+		glog.V(1).InfofCtx(ctx, "free space for caching %s: %v", entry.FullPath, err)
+		return nil
+	}
+	total := space.LogicalTotalSize
+	free := total - min(total, space.LogicalUsedSize)
+	if total == 0 || size <= free {
+		return nil
+	}
+	if client, err := BuildGuardedRemoteStorageClient(ctx, storageConf, fs.option.AllowUntrustedRemoteEndpoints); err == nil {
+		live, err := client.StatFile(remoteLocation)
+		if errors.Is(err, remote_storage.ErrRemoteObjectNotFound) {
+			return fmt.Errorf("stat %s: %w", remoteLocation.Path, err)
+		}
+		if err == nil && !remote_storage.StillCurrent(entry.Remote, live) {
+			return fmt.Errorf("stat %s: %w", remoteLocation.Path, remote_storage.ErrRemoteObjectChanged)
+		}
+	}
+	// What is cached now may have another number of copies than this object will.
+	copies := 1
+	if placement, err := super_block.NewReplicaPlacementFromString(fs.statisticsReplication(replication)); err == nil {
+		copies = placement.GetCopyCount()
+	}
+	if fs.option.RemoteCacheEvictThreshold > 0 && size <= space.TotalSize/uint64(copies) {
+		go fs.reclaimRemoteCacheSpace(fs.evictCtx(), int64(size-free), nil)
+	}
+	return fmt.Errorf("not caching %s: it has %d bytes, and the cluster has room for %d", entry.FullPath, size, free)
 }
 
 func isRemoteCacheCapacityError(err error) bool {

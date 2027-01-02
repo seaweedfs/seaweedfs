@@ -155,8 +155,7 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	// Create bypasses AcquireHandle, so attach the lock acquired above.
 	// A surviving handle may already hold one; ours is redundant then.
 	if dlmLock != nil {
-		if fileHandle.dlmLock == nil {
-			fileHandle.dlmLock = dlmLock
+		if fileHandle.giveLock(dlmLock) {
 			glog.V(1).Infof("DLM lock acquired for new file %s", entryFullPath)
 		} else {
 			dlmLock.Stop()
@@ -1282,10 +1281,10 @@ func (wfs *WFS) dropVacatedName(rename meta_cache.EntryInvalidation, fileInode u
 // lock the old handle's write takes. Caller holds fh's lock, so the release
 // RPC runs on its own: the metadata invalidation worker calls this too.
 func (wfs *WFS) dropNameLease(fh *FileHandle) {
-	if wfs.option.SSES3CSIWrite && fh.dlmLock != nil {
-		lease := fh.dlmLock
-		fh.dlmLock = nil
-		go lease.Stop()
+	if wfs.option.SSES3CSIWrite {
+		if lease := fh.dlmLock.Swap(nil); lease != nil {
+			go lease.Stop()
+		}
 	}
 }
 

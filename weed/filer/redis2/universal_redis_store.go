@@ -234,7 +234,12 @@ func (store *UniversalRedis2Store) DeleteEntry(ctx context.Context, fullpath uti
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
 	}
+	return store.unlistDeleted(ctx, fullpath)
+}
 
+// unlistDeleted takes the name of the entry at fullpath, whose value is gone, out of its
+// directory.
+func (store *UniversalRedis2Store) unlistDeleted(ctx context.Context, fullpath util.FullPath) (err error) {
 	dir, name := fullpath.DirAndName()
 	if store.isSuperLargeDirectory(dir) {
 		return nil
@@ -432,7 +437,10 @@ func (store *UniversalRedis2Store) ListDirectoryEntries(ctx context.Context, dir
 				return lastFileName, err
 			}
 			if isLogicallyExpired(entry) {
-				store.deleteExpiredEntry(ctx, dirPath, path, fileName)
+				// survive the listing request being canceled mid-delete
+				if _, err := store.DeleteEntryIf(context.WithoutCancel(ctx), path, isLogicallyExpired); err != nil {
+					glog.V(0).InfofCtx(ctx, "expire %s: %v", path, err)
+				}
 				continue
 			}
 
@@ -631,40 +639,40 @@ return 0`
 
 const deleteIfUnchangedScriptSHA1 = "0d3bc8239b52ed42ffa708b9250dcc75f5d17694"
 
-func (store *UniversalRedis2Store) deleteExpiredEntry(ctx context.Context, dirPath util.FullPath, path util.FullPath, fileName string) {
-	// survive the listing request being canceled mid-delete
-	ctx = context.WithoutCancel(ctx)
-	valueKey := store.getKey(string(path))
-
-	// re-read so the delete can be conditioned on exactly the bytes checked
+// DeleteEntryIf implements filer.ComparingDeleteStore.
+func (store *UniversalRedis2Store) DeleteEntryIf(ctx context.Context, fullpath util.FullPath, condition func(entry *filer.Entry) bool) (gone bool, err error) {
+	valueKey := store.getKey(string(fullpath))
 	data, err := store.Client.Get(ctx, valueKey).Bytes()
-	if err == redis.Nil {
-		store.removeOrphanedDirectoryListMember(ctx, dirPath, fileName)
-		return
+	if err != nil && err != redis.Nil {
+		return false, fmt.Errorf("get %s : %v", fullpath, err)
 	}
-	if err != nil {
-		return
+	if err == nil {
+		entry := &filer.Entry{FullPath: fullpath}
+		if err = entry.DecodeAttributesAndChunks(util.MaybeDecompressData(data)); err != nil {
+			return false, fmt.Errorf("decode %s : %v", fullpath, err)
+		}
+		if !condition(entry) {
+			return false, nil
+		}
+		store.recent.Note(valueKey)
+		deleted, err := runScript(ctx, store.Client, deleteIfUnchangedScript, deleteIfUnchangedScriptSHA1, []string{valueKey}, data).Int()
+		store.recent.Note(valueKey)
+		if err != nil {
+			return false, fmt.Errorf("delete %s : %v", fullpath, err)
+		}
+		if deleted == 0 {
+			return false, nil
+		}
 	}
-
-	entry := &filer.Entry{FullPath: path}
-	if err := entry.DecodeAttributesAndChunks(util.MaybeDecompressData(data)); err != nil {
-		return
+	// Redis can have expired the value: its name still has to go. A listing takes out
+	// one that stays.
+	if err := store.unlistDeleted(ctx, fullpath); err != nil {
+		glog.V(0).InfofCtx(ctx, "expire %s: %v", fullpath, err)
 	}
-	if !isLogicallyExpired(entry) {
-		// a concurrent insert recreated it
-		return
-	}
-
-	// 0 means a concurrent recreate changed the value: keep it. -1 means the redis
-	// TTL won after the re-read: the member still needs the not-found repair.
-	store.recent.Note(valueKey)
-	deleted, err := runScript(ctx, store.Client, deleteIfUnchangedScript, deleteIfUnchangedScriptSHA1, []string{valueKey}, data).Int()
-	store.recent.Note(valueKey)
-	if err != nil || deleted == 0 {
-		return
-	}
-	store.removeOrphanedDirectoryListMember(ctx, dirPath, fileName)
+	return true, nil
 }
+
+var _ filer.ComparingDeleteStore = (*UniversalRedis2Store)(nil)
 
 func genDirectoryListKey(dir string) (dirList string) {
 	return dir + DIR_LIST_MARKER

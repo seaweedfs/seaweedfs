@@ -187,8 +187,8 @@ func TestEcMissingInvalidAndNoopPaths(t *testing.T) {
 		FileKey:    1,
 		Version:    3,
 	})
-	if err != nil {
-		t.Fatalf("VolumeEcBlobDelete missing local EC volume should be no-op success, got: %v", err)
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("VolumeEcBlobDelete missing local EC volume should be NotFound, got: %v", err)
 	}
 
 	_, err = grpcClient.VolumeEcShardsToVolume(ctx, &volume_server_pb.VolumeEcShardsToVolumeRequest{

@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 )
@@ -163,6 +164,9 @@ func (fs *FilerServer) GetFilerConfiguration(ctx context.Context, req *filer_pb.
 		MinorVersion:       version.MINOR_VERSION,
 		Digest:             util.Digest(),
 		Capabilities:       []string{filer_pb.CapabilityLockRequiredMark, filer_pb.CapabilityAppendConditions, filer_pb.CapabilityAppendResend, filer_pb.CapabilityCreateChecksDirectory, filer_pb.CapabilityRenameNoReplace, filer_pb.CapabilityRenameByTarget, filer_pb.CapabilityRenameRunsAgain, filer_pb.CapabilityLinkEntry, filer_pb.CapabilityInodeIndex, filer_pb.CapabilityInodeIndexFromRoot, filer_pb.CapabilityInodeCondition},
+	}
+	if len(req.GetChallenge()) > 0 {
+		t.Proofs = security.ProvePeer(req.Challenge, fs.option.Host.ToGrpcAddress(), fs.filerKeys()...)
 	}
 	if ma := fs.filer.MetaAggregator; ma != nil {
 		for _, capability := range []string{filer_pb.CapabilityCreateChecksDirectory, filer_pb.CapabilityRenameNoReplace, filer_pb.CapabilityRenameRunsAgain, filer_pb.CapabilityLinkEntry, filer_pb.CapabilityInodeIndex, filer_pb.CapabilityInodeIndexFromRoot} {

@@ -307,6 +307,15 @@ func adjustHeaderContentDisposition(w http.ResponseWriter, r *http.Request, file
 	}
 }
 
+// sandboxStoredFile keeps a browser from running the script of a stored page as
+// part of this server. A PDF cannot script the page, so its viewer gets no sandbox.
+func sandboxStoredFile(header http.Header) {
+	header.Set("X-Content-Type-Options", "nosniff")
+	if mediaType, _, err := mime.ParseMediaType(header.Get("Content-Type")); err != nil || mediaType != "application/pdf" {
+		header.Set("Content-Security-Policy", "sandbox")
+	}
+}
+
 // responseBodyTracker records how many bytes have reached the ResponseWriter.
 // Bytes still sitting in the pooled bufio.Writer do not count: the status line
 // is not committed until the buffer flushes.

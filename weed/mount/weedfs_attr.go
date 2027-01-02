@@ -772,9 +772,10 @@ func (wfs *WFS) touchDirFor(dirPath util.FullPath, fh *FileHandle) {
 	}
 	now := time.Now()
 	if wfs.option.NfsExport {
+		now = now.Round(0) // compared as shown, also when the clock was set back
 		// A peer's change can show a time from a clock ahead (touchDirForPeer).
 		// Kept past the save, for the next change to move past it as well.
-		if shown, ok := wfs.dirMtimeOverlay(inodes[0]); ok && !now.After(shown) {
+		if shown, ok := wfs.shownDirTime(inodes[0]); ok && !now.After(shown) {
 			now = shown.Add(time.Nanosecond)
 			wfs.setDirMtime(inodes[0], now)
 		}
@@ -937,16 +938,41 @@ func (wfs *WFS) dirMtimeOverlay(inode uint64) (t time.Time, ok bool) {
 	return t, ok
 }
 
+// shownDirTime is dirMtimeOverlay, and no earlier than dirTimesFrom. That one is
+// no change of the directory, so it is not for what gets saved.
+func (wfs *WFS) shownDirTime(inode uint64) (t time.Time, ok bool) {
+	t, ok = wfs.dirMtimeOverlay(inode)
+	wfs.dirMtimeMu.Lock()
+	defer wfs.dirMtimeMu.Unlock()
+	if wfs.dirTimesFrom.After(t) {
+		return wfs.dirTimesFrom, true
+	}
+	return t, ok
+}
+
+// startDirTimes sets dirTimesFrom, once, before the mount serves requests.
+func (wfs *WFS) startDirTimes() {
+	wfs.dirMtimeMu.Lock()
+	defer wfs.dirMtimeMu.Unlock()
+	if wfs.option.NfsExport && wfs.dirTimesFrom.IsZero() {
+		wfs.dirTimesFrom = time.Now().Round(0)
+	}
+}
+
 // inodeMtimeOverlay is dirMtimeOverlay for the changes noted for this inode, of
 // the several a directory can have.
 func (wfs *WFS) inodeMtimeOverlay(inode uint64) (t time.Time, ok bool) {
+	wfs.dirMtimeMu.Lock()
+	defer wfs.dirMtimeMu.Unlock()
+	return wfs.inodeMtimeOverlayLocked(inode)
+}
+
+func (wfs *WFS) inodeMtimeOverlayLocked(inode uint64) (t time.Time, ok bool) {
 	// The save first: a failed one keeps its time below before it ends.
 	if wfs.dirTimes != nil {
 		t, ok = wfs.dirTimes.latest(inode)
 	}
-	wfs.dirMtimeMu.Lock()
 	kept, found := wfs.dirMtimeMap[inode]
-	wfs.dirMtimeMu.Unlock()
 	if found && (!ok || kept.After(t)) {
 		t, ok = kept, true
 	}
@@ -979,7 +1005,23 @@ func (wfs *WFS) setDirMtimeLocked(inode uint64, t time.Time) {
 	if wfs.dirMtimeMap == nil {
 		wfs.dirMtimeMap = make(map[uint64]time.Time)
 	}
+	makeRoomForDirTime(wfs, wfs.dirMtimeMap, inode)
 	keepDirTime(wfs.dirMtimeMap, inode, t)
+}
+
+// makeRoomForDirTime drops the oldest times of a full map with -nfsExport. An
+// NFS client can have a listing from before one of these changes, so from then
+// on no directory shows a time before them. They go many at once, because each
+// time clients list the directories without a later change again.
+func makeRoomForDirTime[K comparable](wfs *WFS, times map[K]time.Time, key K) {
+	if _, found := times[key]; found || !wfs.option.NfsExport || len(times) < dirMtimeMapMaxSize {
+		return
+	}
+	last := slices.SortedFunc(maps.Values(times), time.Time.Compare)[len(times)/4]
+	maps.DeleteFunc(times, func(_ K, t time.Time) bool { return !t.After(last) })
+	if last.After(wfs.dirTimesFrom) {
+		wfs.dirTimesFrom = last
+	}
 }
 
 func keepDirTime[K comparable](times map[K]time.Time, key K, t time.Time) {
@@ -1001,7 +1043,7 @@ func keepDirTime[K comparable](times map[K]time.Time, key K, t time.Time) {
 // the directory's times move, and the filer moves them for no such change. They
 // are not saved: every mount that exports the directory would write them.
 func (wfs *WFS) touchDirForPeer(dirPath util.FullPath, tsNs int64) {
-	now := time.Now()
+	now := time.Now().Round(0)
 	// The times to move past can be from the filer's clock, and that be ahead.
 	if at := time.Unix(0, tsNs); at.After(now) {
 		now = at
@@ -1009,23 +1051,45 @@ func (wfs *WFS) touchDirForPeer(dirPath util.FullPath, tsNs int64) {
 	wfs.dirMtimeMu.Lock()
 	defer wfs.dirMtimeMu.Unlock()
 	// A rename made here is applied ahead of the events before it.
+	names := []util.FullPath{dirPath}
 	for _, rename := range wfs.movedDirs {
 		if rename.from == dirPath && rename.tsNs > tsNs {
 			dirPath, tsNs = rename.to, rename.tsNs
+			names = append(names, dirPath)
 		}
 	}
-	inodes := wfs.inodeToPath.InodesOf(dirPath)
+	renamed := len(names) > 1
+	// The time shown can be from a clock ahead of this change's. Until the
+	// rename has moved it, it is that of an earlier name.
+	shown := wfs.dirTimesFrom
+	var inodes []uint64
+	for _, name := range names {
+		if kept := wfs.peerDirTimes[name]; kept.After(shown) {
+			shown = kept
+		}
+		inodes = wfs.inodeToPath.InodesOf(name)
+		for _, inode := range inodes {
+			if kept, _ := wfs.inodeMtimeOverlayLocked(inode); kept.After(shown) {
+				shown = kept
+			}
+		}
+	}
+	if !now.After(shown) {
+		now = shown.Add(time.Nanosecond)
+	}
 	for _, inode := range inodes {
 		wfs.setDirMtimeLocked(inode, now)
 	}
-	if len(inodes) > 0 {
+	if len(inodes) > 0 && !renamed {
 		return
 	}
 	// The kernel forgot the directory, or never asked for it. An NFS client can
-	// have its listing all the same.
+	// have its listing all the same. Or the rename is noted and its inode not
+	// moved yet: the new name can still be that of the directory it replaces.
 	if wfs.peerDirTimes == nil {
 		wfs.peerDirTimes = make(map[util.FullPath]time.Time)
 	}
+	makeRoomForDirTime(wfs, wfs.peerDirTimes, dirPath)
 	keepDirTime(wfs.peerDirTimes, dirPath, now)
 }
 
@@ -1082,7 +1146,7 @@ func (wfs *WFS) movePeerDirTimeLocked(from, to util.FullPath) {
 // for directories that had recent child mutations, unless the attributes
 // record a change at that time or later (changedBefore).
 func (wfs *WFS) applyInMemoryDirMtime(out *fuse.Attr, inode uint64) {
-	t, ok := wfs.dirMtimeOverlay(inode)
+	t, ok := wfs.shownDirTime(inode)
 	// out.Ctime is the entry's ctime, or its mtime when it has none
 	if !ok || !t.After(time.Unix(int64(out.Ctime), int64(out.Ctimensec))) {
 		return

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -155,8 +156,9 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 // awaitLinkSource is checkForwardedWrite for a link, which waits here until the file
 // is as it was committed at commitTsNs on the filer that passed the link on. Plain
 // creates and updates stay on the filer that gets them: linked from an older copy,
-// the file would lose the last write everywhere. Once every other filer has brought
-// its changes up to then, what is here is newer, or the file is gone.
+// the file would lose the last write everywhere. Once every change stamped up to then
+// is replayed here, what is here is newer, or the file is gone. That a later event was
+// delivered does not tell: events are logged out of stamp order, and replays fail.
 func (fs *FilerServer) awaitLinkSource(ctx context.Context, path util.FullPath, commitTsNs int64) error {
 	if err := fs.checkForwardedWrite(ctx, entryRouteKey(path)); err != nil {
 		return err
@@ -169,8 +171,12 @@ func (fs *FilerServer) awaitLinkSource(ctx context.Context, path util.FullPath, 
 		if stored, err := fs.filer.Store.FindEntry(ctx, path); err == nil && stored.CommitTsNs >= commitTsNs {
 			return true
 		}
-		through := ma.RemoteLowWatermarkTsNs()
-		return through >= commitTsNs && through != math.MaxInt64 // no other filer is known yet
+		// The sender may be in the ring already, and not be followed yet.
+		if fs.filer.Dlm != nil && slices.ContainsFunc(fs.filer.Dlm.LockRing.GetSnapshot(), func(member pb.ServerAddress) bool { return !ma.HasPeer(member) }) {
+			return false
+		}
+		isPeerKnown, through := ma.HasRemotePeers(), ma.ReplayedThroughTsNs()
+		return through >= commitTsNs && (through != math.MaxInt64 || isPeerKnown)
 	}) {
 		return status.Errorf(codes.Unavailable, "link %s: its last change has not arrived", path)
 	}

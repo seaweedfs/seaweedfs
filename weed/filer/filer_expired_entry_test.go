@@ -173,28 +173,72 @@ func TestDeleteExpiredEntryRemovesAnExpiredS3Object(t *testing.T) {
 // this filer's writer is replacing: the lookup's delete re-reads in a
 // transaction the replacement makes it refuse.
 func TestFindEntryKeepsAReplacementFromAnotherFiler(t *testing.T) {
-	f, _ := newTestFilerWithStubStore(t)
-	store := newVersionedStore()
-	f.Store = NewFilerStoreWrapper(store)
-	other := NewFilerStoreWrapper(store)
-	ctx := context.Background()
-	p := util.FullPath("/logs/current")
-	old := time.Now().Add(-time.Hour)
+	for _, s3Expiring := range []bool{false, true} {
+		f, _ := newTestFilerWithStubStore(t)
+		store := newVersionedStore()
+		f.Store = NewFilerStoreWrapper(store)
+		other := NewFilerStoreWrapper(store)
+		ctx := context.Background()
+		p := util.FullPath("/logs/current")
+		old := time.Now().Add(-time.Hour)
+		expired := &Entry{FullPath: p, Attr: Attr{Mode: 0o644, Crtime: old, Mtime: old, TtlSec: 120}}
+		if s3Expiring {
+			expired.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+		}
 
-	if err := other.InsertEntry(ctx, &Entry{FullPath: p, Attr: Attr{Mode: 0o644, Crtime: old, Mtime: old, TtlSec: 120}}); err != nil {
-		t.Fatal(err)
+		if err := other.InsertEntry(ctx, expired); err != nil {
+			t.Fatal(err)
+		}
+		ran := store.once(t, "r"+string(p), func() error {
+			return other.InsertEntry(ctx, &Entry{FullPath: p, Attr: Attr{Mode: 0o644, Crtime: time.Now(), Mtime: time.Now(), TtlSec: 120}})
+		})
+		if _, err := f.FindEntry(ctx, p); !errors.Is(err, filer_pb.ErrNotFound) {
+			t.Fatalf("s3Expiring=%v: lookup of the expired row: %v", s3Expiring, err)
+		}
+		if !*ran {
+			t.Fatalf("s3Expiring=%v: the expired row was not re-read in a transaction", s3Expiring)
+		}
+		if store.getEntry(string(p)) == nil {
+			t.Fatalf("s3Expiring=%v: replacement written through another filer removed", s3Expiring)
+		}
 	}
-	ran := store.once(t, "r"+string(p), func() error {
-		return other.InsertEntry(ctx, &Entry{FullPath: p, Attr: Attr{Mode: 0o644, Crtime: time.Now(), Mtime: time.Now(), TtlSec: 120}})
+}
+
+// Another filer deletes a name of the file while an expired one waits for the file's lock.
+// The event of the expired one has the count of the names that were left then.
+func TestAnExpiredLinkedNameIsAnnouncedWithItsCount(t *testing.T) {
+	store := newStubFilerStore()
+	f := newTestFiler(t, store, NewFilerRemoteStorage())
+	id := linkedFile(t, store, "/logs/a", "/logs/b", "/logs/c")
+	shared := store.entries["/logs/a"]
+	shared.Crtime, shared.TtlSec = shared.Mtime, 120
+	shared.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+	store.kv[string(id)] = encodeLinkRecord(t, shared)
+	waited := false
+	CountLinksForTesting(f)
+	f.SetLinkLock(func(context.Context, HardLinkId) (func(), func() bool, error) {
+		if !waited {
+			waited = true
+			delete(store.entries, "/logs/b")
+			setLinkCount(t, store, id, 2)
+		}
+		release := func() {
+			if len(announcedDeletes(t, f)) != 1 {
+				t.Error("the lock is let go before the delete is announced")
+			}
+		}
+		return release, func() bool { return true }, nil
 	})
-	if _, err := f.FindEntry(ctx, p); !errors.Is(err, filer_pb.ErrNotFound) {
-		t.Fatalf("lookup of the expired row: %v", err)
+
+	if _, err := f.FindEntry(context.Background(), "/logs/a"); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("lookup of the expired name: %v", err)
 	}
-	if !*ran {
-		t.Fatal("the expired row was not re-read in a transaction")
+	if count := linkCount(t, store, id); !waited || count != 1 {
+		t.Fatalf("%d names counted, and %v waited for the lock", count, waited)
 	}
-	if store.getEntry(string(p)) == nil {
-		t.Fatal("replacement written through another filer removed")
+	deletes := announcedDeletes(t, f)
+	if len(deletes) != 1 || deletes[0].EventNotification.OldEntry.HardLinkCounter != 2 {
+		t.Fatalf("announced %v, want one delete with a count of 2", deletes)
 	}
 }
 

@@ -148,8 +148,8 @@ func (c *commandVolumeFsck) Help() string {
 	the filer group that the shell was started with are checked.
 
 	Step 2 reads the filer from one consistent snapshot when its store supports
-	that (the SQL stores and etcd do), so a file renamed while the filer is being
-	read is still counted and its chunks are not mistaken for orphans. Other
+	that (the SQL stores, etcd and TiKV do), so a file renamed while the filer is
+	being read is still counted and its chunks are not mistaken for orphans. Other
 	stores are walked directory by directory; there, avoid running with
 	-reallyDeleteFromVolume while files are being renamed or moved.
 

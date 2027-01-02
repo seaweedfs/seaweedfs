@@ -118,7 +118,8 @@ type UnorderedListingStore interface {
 // renamed from a directory not yet listed into one already listed is never
 // seen; volume.fsck then purges its chunks as orphans. A snapshot sees it
 // exactly once. The context handed to fn carries the snapshot, so store reads
-// made with it (hard-link records) see the same instant.
+// made with it (hard-link records) see the same instant. A store may call fn
+// from several goroutines at once; FilerStoreWrapper does not.
 type EntryScanner interface {
 	ScanEntries(ctx context.Context, dirPath util.FullPath, fn func(ctx context.Context, entry *Entry) error) error
 }
@@ -183,6 +184,14 @@ type IsolatingTransactionStore interface {
 // conflict errors have been checked; having BeginTransaction alone is not enough.
 type ConflictRefusingStore interface {
 	RefusesConflictingCommits() bool
+}
+
+// PrefetchingStore is implemented by a store whose transactions keep what they have read,
+// misses included: a lookup that comes later does not ask the store again.
+type PrefetchingStore interface {
+	// PrefetchEntries reads the entries at paths with one request, in the transaction
+	// that ctx carries.
+	PrefetchEntries(ctx context.Context, paths []util.FullPath) error
 }
 
 // ConflictAttempts bounds how often a transaction is run while the store refuses its
@@ -280,6 +289,15 @@ type ExpiredLeftoverStore interface {
 	// RemoveExpiredLeftover removes what is left of the entry at fullpath
 	// once its row is gone, and reports whether there was anything.
 	RemoveExpiredLeftover(ctx context.Context, fullpath util.FullPath) (removed bool, err error)
+}
+
+// ComparingDeleteStore is implemented by a store without transactions that can
+// delete an entry only if it still is what was looked at. The Redis stores do.
+type ComparingDeleteStore interface {
+	// DeleteEntryIf deletes the entry at fullpath if condition accepts it, unless
+	// it is written again before it goes, and reports whether the store then has
+	// nothing at fullpath.
+	DeleteEntryIf(ctx context.Context, fullpath util.FullPath, condition func(entry *Entry) bool) (gone bool, err error)
 }
 
 type updateOnlyKey struct{}

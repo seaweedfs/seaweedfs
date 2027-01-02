@@ -652,7 +652,9 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(os.Stderr, "blockmaster: launcher kubernetes reconcile namespace=%s applied=%d deleted=%d skipped=%d\n", namespace, reconcileResult.Applied, reconcileResult.Deleted, reconcileResult.Skipped)
+		if reconcileResult.Applied+reconcileResult.Deleted > 0 {
+			fmt.Fprintf(os.Stderr, "blockmaster: launcher kubernetes reconcile namespace=%s applied=%d deleted=%d skipped=%d\n", namespace, reconcileResult.Applied, reconcileResult.Deleted, reconcileResult.Skipped)
+		}
 	}
 	return nil
 }
