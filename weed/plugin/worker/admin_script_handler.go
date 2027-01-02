@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -295,7 +296,7 @@ func (h *AdminScriptHandler) Execute(ctx context.Context, request *plugin_pb.Exe
 				_, _ = output.Write(groupOutput.buf.Bytes())
 				output.truncated = output.truncated || groupOutput.truncated
 				if err != nil {
-					msg := fmt.Sprintf("%s%s: %v", where, cmd.Name, err)
+					msg := toSendable(fmt.Sprintf("%s%s: %v", where, cmd.Name, err))
 					errorMessages = append(errorMessages, msg)
 					if sendErr := sender.SendProgress(&plugin_pb.JobProgressUpdate{
 						State:           plugin_pb.JobState_JOB_STATE_RUNNING,
@@ -690,5 +691,11 @@ func (b *limitedBuffer) String() string {
 	if b == nil {
 		return ""
 	}
-	return b.buf.String()
+	// the limit can cut a character
+	return toSendable(b.buf.String())
+}
+
+// toSendable replaces what is not valid UTF-8, which gRPC refuses to send.
+func toSendable(s string) string {
+	return strings.ToValidUTF8(s, string(utf8.RuneError))
 }
