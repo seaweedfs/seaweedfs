@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -82,6 +83,15 @@ func (m *mockISCSIUtil) Logout(_ context.Context, iqn string) error {
 			delete(m.loggedIn, key)
 		}
 	}
+	return nil
+}
+
+func (m *mockISCSIUtil) LogoutPortal(_ context.Context, iqn, portal string) error {
+	m.calls = append(m.calls, "logout:"+iqn+":"+portal)
+	if m.logoutErr != nil {
+		return m.logoutErr
+	}
+	delete(m.loggedIn, iqn+"@"+portal)
 	return nil
 }
 
@@ -529,6 +539,7 @@ func TestNodeStage_UsesPortalSpecificISCSISessionAfterFailover(t *testing.T) {
 		t.Fatalf("NodeStageVolume: %v", err)
 	}
 	wantPrefix := []string{
+		"sessionportals:iqn.2026-05.example.v3:v1",
 		"isloggedin:iqn.2026-05.example.v3:v1:127.0.0.1:3261",
 		"discovery:127.0.0.1:3261",
 		"login:iqn.2026-05.example.v3:v1:127.0.0.1:3261",
@@ -737,7 +748,7 @@ func TestNodeStage_UsesPublishContextBeforeVolumeContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NodeStageVolume: %v", err)
 	}
-	if len(mi.calls) < 2 || mi.calls[1] != "discovery:127.0.0.9:3260" {
+	if !slices.Contains(mi.calls, "discovery:127.0.0.9:3260") {
 		t.Fatalf("expected discovery from publish_context, calls=%v", mi.calls)
 	}
 	info := ns.staged["v1"]
@@ -1199,6 +1210,7 @@ func TestNodeStage_ConfiguresCHAPBeforeLogin(t *testing.T) {
 		t.Fatalf("NodeStageVolume: %v", err)
 	}
 	want := []string{
+		"sessionportals:iqn.v1",
 		"isloggedin:iqn.v1:127.0.0.1:3260",
 		"discovery:127.0.0.1:3260",
 		"chap:iqn.v1:127.0.0.1:3260:user1:secret1",
@@ -1850,6 +1862,7 @@ func TestNodeStage_AllowsLoggedInSessionWithARecord(t *testing.T) {
 		t.Fatalf("NodeStageVolume: %v", err)
 	}
 	wantPrefix := []string{
+		"sessionportals:iqn.v1",
 		"isloggedin:iqn.v1:127.0.0.1:3260",
 		"getdevice:iqn.v1:127.0.0.1:3260",
 	}
@@ -1880,7 +1893,7 @@ func TestNodeStage_CleansUpLoginWhenMountFails(t *testing.T) {
 	}
 	foundLogout := false
 	for _, call := range mi.calls {
-		if call == "logout:iqn.v1" {
+		if call == "logout:iqn.v1:127.0.0.1:3260" {
 			foundLogout = true
 		}
 	}
@@ -1935,7 +1948,7 @@ func TestNodeStage_CleansUpLoginWhenGetDeviceFails(t *testing.T) {
 	}
 	foundLogout := false
 	for _, call := range mi.calls {
-		if call == "logout:iqn.v1" {
+		if call == "logout:iqn.v1:127.0.0.1:3260" {
 			foundLogout = true
 		}
 	}
@@ -1970,7 +1983,7 @@ func TestNodeStage_CleansUpLoginWhenCreateStagingDirFails(t *testing.T) {
 	}
 	foundLogout := false
 	for _, call := range mi.calls {
-		if call == "logout:iqn.v1" {
+		if call == "logout:iqn.v1:127.0.0.1:3260" {
 			foundLogout = true
 		}
 	}

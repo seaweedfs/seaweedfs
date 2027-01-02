@@ -88,7 +88,16 @@ func (r *realISCSIUtil) Login(ctx context.Context, iqn, portal string) error {
 }
 
 func (r *realISCSIUtil) Logout(ctx context.Context, iqn string) error {
-	cmd := exec.CommandContext(ctx, "iscsiadm", "-m", "node", "-T", iqn, "--logout")
+	return iscsiLogout(ctx, "-T", iqn)
+}
+
+func (r *realISCSIUtil) LogoutPortal(ctx context.Context, iqn, portal string) error {
+	return iscsiLogout(ctx, "-T", iqn, "-p", portal)
+}
+
+func iscsiLogout(ctx context.Context, sessions ...string) error {
+	args := append([]string{"-m", "node"}, sessions...)
+	cmd := exec.CommandContext(ctx, "iscsiadm", append(args, "--logout")...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if strings.Contains(string(out), "No matching sessions") {
@@ -965,30 +974,43 @@ func readHead(device string, size int) ([]byte, error) {
 // lstat. Its mount point is looked for under the name it has in its directory,
 // and is reported as mounted, with the error.
 func mountedAt(mountinfoPath, target string) (bool, error) {
-	resolved, resolveErr := filepath.EvalSymlinks(target)
+	resolved, resolveErr := resolveMountPoint(target)
 	if errors.Is(resolveErr, os.ErrNotExist) {
 		return false, nil
 	}
-	if resolveErr != nil {
-		resolveErr = fmt.Errorf("resolve %s: %w", target, resolveErr)
-		clean := filepath.Clean(target) // Dir of "x/" is "x"
-		dir, err := filepath.EvalSymlinks(filepath.Dir(clean))
-		if err != nil {
-			return false, resolveErr
-		}
-		resolved = filepath.Join(dir, filepath.Base(clean))
+	if resolved == "" {
+		return false, resolveErr
 	}
 	mountinfo, err := os.ReadFile(mountinfoPath)
 	if err != nil {
 		return false, fmt.Errorf("read %s: %w", mountinfoPath, err)
 	}
-	resolved = filepath.Clean(resolved)
 	for _, line := range strings.Split(string(mountinfo), "\n") {
 		if f := strings.Fields(line); len(f) > 4 && unescapeMountinfo(f[4]) == resolved {
 			return true, resolveErr
 		}
 	}
 	return false, resolveErr
+}
+
+// resolveMountPoint resolves target as mountinfo names it. The root of a
+// filesystem that has shut down cannot be resolved: its path then comes from
+// its directory, together with the error. The path is "" when that fails too.
+func resolveMountPoint(target string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(target)
+	if err == nil {
+		return filepath.Clean(resolved), nil
+	}
+	err = fmt.Errorf("resolve %s: %w", target, err)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	clean := filepath.Clean(target) // Dir of "x/" is "x"
+	dir, dirErr := filepath.EvalSymlinks(filepath.Dir(clean))
+	if dirErr != nil {
+		return "", err
+	}
+	return filepath.Join(dir, filepath.Base(clean)), err
 }
 
 // unescapeMountinfo decodes the octal escapes (\040 space, \011 tab, \012

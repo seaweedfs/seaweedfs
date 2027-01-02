@@ -20,11 +20,10 @@ func (r *realMountUtil) MountedTarget(ctx context.Context, target string) (strin
 // device-mapper map every slave must give the same answer. Anything that
 // cannot be read or does not agree is an error.
 func mountedTarget(mountinfoPath, sysRoot, target string) (string, string, error) {
-	resolved, err := filepath.EvalSymlinks(target)
-	if err != nil {
-		return "", "", fmt.Errorf("resolve %s: %w", target, err)
+	resolved, err := resolveMountPoint(target)
+	if resolved == "" {
+		return "", "", err
 	}
-	resolved = filepath.Clean(resolved)
 	mountinfo, err := os.ReadFile(mountinfoPath)
 	if err != nil {
 		return "", "", fmt.Errorf("read %s: %w", mountinfoPath, err)

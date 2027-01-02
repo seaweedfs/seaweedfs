@@ -162,13 +162,22 @@ func TestARecordWriteFailureAfterTheMountKeepsReplicatedPaths(t *testing.T) {
 				mm.unmountErr = errors.New("busy")
 			}
 			staging := t.TempDir()
-			_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+			req := &csipb.NodeStageVolumeRequest{
 				VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
 				VolumeContext:  map[string]string{"replicationFactor": tc.rf},
 				PublishContext: map[string]string{"protocol": "nvme", "nvmeAddr": "127.0.0.1:4420", "nqn": stateV1NQN},
-			})
-			if err == nil {
-				t.Fatal("stage succeeded although its record could not be written")
+			}
+			_, err := ns.NodeStageVolume(context.Background(), req)
+			if status.Code(err) != codes.Aborted || !strings.Contains(err.Error(), "record the stage") {
+				t.Fatalf("stage whose record could not be written: %v, want Aborted", err)
+			}
+			if tc.unmountFail {
+				// The retry finds the staging mounted and fails at the record again.
+				mm.mountedTargets = map[string][2]string{staging: {transportNVMe, stateV1NQN}}
+				_, err := ns.NodeStageVolume(context.Background(), req)
+				if status.Code(err) != codes.Aborted || !strings.Contains(err.Error(), "record the adopted staging") {
+					t.Fatalf("retry at the mounted staging: %v, want Aborted", err)
+				}
 			}
 			if mm.mounted[staging] != tc.unmountFail {
 				t.Fatalf("staging mounted=%v after the failed stage, want %v", mm.mounted[staging], tc.unmountFail)
