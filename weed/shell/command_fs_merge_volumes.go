@@ -192,7 +192,7 @@ func (c *commandFsMergeVolumes) Do(args []string, commandEnv *CommandEnv, writer
 
 	if err := commandEnv.WithFilerClient(false, func(filerClient filer_pb.SeaweedFilerClient) error {
 		// not more than 5 files at the same time: their chunks are moved right here
-		return filer_pb.TraverseBfsWithWorkers(context.Background(), 5, commandEnv, util.FullPath(dir), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
+		return filer_pb.TraverseBfs(context.Background(), 5, commandEnv, util.FullPath(dir), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
 			if entry.IsDirectory {
 				return nil
 			}

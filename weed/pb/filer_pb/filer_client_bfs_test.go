@@ -103,7 +103,7 @@ func TestTraverseBfsVisitsDuplicateDirectoryOnce(t *testing.T) {
 
 	var mu sync.Mutex
 	seen := make(map[string]int)
-	err := TraverseBfs(context.Background(), filerClient, "/", func(parentPath util.FullPath, entry *Entry) error {
+	err := TraverseBfs(context.Background(), TraverseWorkers, filerClient, "/", func(parentPath util.FullPath, entry *Entry) error {
 		mu.Lock()
 		seen[string(parentPath.Child(entry.Name))]++
 		mu.Unlock()
@@ -157,10 +157,7 @@ func TestReadDirAllEntriesStuckPagination(t *testing.T) {
 // A directory costs a round trip, so the walk lists several at the same time.
 func TestTraverseBfsListsSeveralDirectoriesAtOnce(t *testing.T) {
 	visit := func(util.FullPath, *Entry) error { return nil }
-	for want, walk := range map[int]func(FilerClient) error{
-		16: func(c FilerClient) error { return TraverseBfs(context.Background(), c, "/", visit) },
-		5:  func(c FilerClient) error { return TraverseBfsWithWorkers(context.Background(), 5, c, "/", visit) },
-	} {
+	for _, want := range []int{5, TraverseWorkers} {
 		var mu sync.Mutex
 		running, most := 0, 0
 		allRunning := make(chan struct{})
@@ -190,7 +187,7 @@ func TestTraverseBfsListsSeveralDirectoriesAtOnce(t *testing.T) {
 			mu.Unlock()
 			return nil
 		}}
-		if err := walk(startStubFiler(t, server)); err != nil {
+		if err := TraverseBfs(context.Background(), want, startStubFiler(t, server), "/", visit); err != nil {
 			t.Fatal(err)
 		}
 		if most != want {
@@ -224,7 +221,7 @@ func TestTraverseBfsTrailingSlashRoot(t *testing.T) {
 
 	var mu sync.Mutex
 	var seen []string
-	err := TraverseBfs(context.Background(), filerClient, "/buckets/data/", func(parentPath util.FullPath, entry *Entry) error {
+	err := TraverseBfs(context.Background(), TraverseWorkers, filerClient, "/buckets/data/", func(parentPath util.FullPath, entry *Entry) error {
 		mu.Lock()
 		seen = append(seen, fmt.Sprintf("%s -> %s", parentPath, entry.Name))
 		mu.Unlock()
@@ -244,7 +241,7 @@ func TestTraverseBfsTrailingSlashRoot(t *testing.T) {
 func TestTraverseBfsRefusesAnEmptyPath(t *testing.T) {
 	failed := make(chan error, 1)
 	go func() {
-		failed <- TraverseBfs(context.Background(), nil, "", func(util.FullPath, *Entry) error { return nil })
+		failed <- TraverseBfs(context.Background(), TraverseWorkers, nil, "", func(util.FullPath, *Entry) error { return nil })
 	}()
 	select {
 	case err := <-failed:
@@ -261,7 +258,7 @@ func TestTraverseBfsReportsAnEndedContext(t *testing.T) {
 	filerClient := startStubFiler(t, &stubFiler{listings: func(*ListEntriesRequest, func(*Entry) error) error { return nil }})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := TraverseBfs(ctx, filerClient, "/", func(util.FullPath, *Entry) error { return nil })
+	err := TraverseBfs(ctx, TraverseWorkers, filerClient, "/", func(util.FullPath, *Entry) error { return nil })
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("walk with an ended context = %v, want %v", err, context.Canceled)
 	}

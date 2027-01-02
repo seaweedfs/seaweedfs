@@ -616,7 +616,7 @@ func runInitialSnapshot(
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	err := filer_pb.TraverseBfsWithWorkers(ctx, 5, filerSource, util.NormalizePath(sourcePath), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
+	err := filer_pb.TraverseBfs(ctx, 5, filerSource, util.NormalizePath(sourcePath), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
 		parent := string(parentPath)
 		if !entry.IsCleanlyPlaced(parent) {
 			return nil
