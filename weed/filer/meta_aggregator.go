@@ -398,14 +398,35 @@ func (ma *MetaAggregator) notePeerStore(peer pb.ServerAddress, stopChan <-chan s
 	}
 }
 
-func (ma *MetaAggregator) notePeerProof(peer pb.ServerAddress, stopChan <-chan struct{}, proven bool) {
+func (ma *MetaAggregator) notePeerProven(peer pb.ServerAddress) {
 	ma.peerChansLock.Lock()
 	defer ma.peerChansLock.Unlock()
-	if proven {
-		delete(ma.unprovenPeers, peer)
-	} else if ma.peerChans[peer] == stopChan {
-		ma.unprovenPeers[peer] = true
+	delete(ma.unprovenPeers, peer)
+}
+
+// notePeerUnproven has nothing wait for peer, whose subscription from startFrom on
+// was refused, unless it has delivered before: then it counts like one that can
+// not be reached. Once it is proven, also after it left and came back, it is
+// followed from startFrom on.
+func (ma *MetaAggregator) notePeerUnproven(peer pb.ServerAddress, stopChan <-chan struct{}, startFrom int64) {
+	defer ma.appendWaitingEvents()
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	if ma.peerChans[peer] != stopChan {
+		return
 	}
+	ma.unprovenPeers[peer] = true
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	if peer == ma.self || ma.peerWatermarks[peer] > 0 {
+		return
+	}
+	// The mark keeps the deletes that it may not know of (ReplayedThroughTsNs).
+	ma.peerRemovedAtNs[peer] = time.Now().UnixNano() - int64(peerWatermarkRemovalGrace) - 1
+	if _, found := ma.peerResumeTsNs[peer]; !found {
+		ma.peerResumeTsNs[peer] = startFrom
+	}
+	ma.dropExpiredRemovedPeersLocked()
 }
 
 // IsUnproven reports whether nothing is taken from peer, as it did not prove to
@@ -1136,7 +1157,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		// What it says of itself only decides which filer makes a write. Filers of
 		// an older version on this store go on to make theirs during an upgrade.
 		ma.notePeerStore(peer, stopChan, peerSignature == f.Signature, capabilities)
-		ma.notePeerProof(peer, stopChan, false)
+		ma.notePeerUnproven(peer, stopChan, lastTsNs)
 		if noteErr := ma.noteRefusedSince(f, peer, peerSignature, lastTsNs); noteErr != nil {
 			glog.Errorf("%v", noteErr)
 		}
@@ -1157,7 +1178,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		// low watermarks instead of letting its zero hold every subscriber.
 		return lastTsNs, fmt.Errorf("%w %s: %v", errPeerUnreachable, peer, err)
 	}
-	ma.notePeerProof(peer, stopChan, true)
+	ma.notePeerProven(peer)
 	ma.notePeerReachable(peer, stopChan)
 	ma.notePeerStore(peer, stopChan, peerSignature == f.Signature, capabilities)
 

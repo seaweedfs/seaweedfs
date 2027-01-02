@@ -290,3 +290,74 @@ func TestRefusedPeerIsFollowedFromWhenItWasRefused(t *testing.T) {
 		t.Errorf("asked %d times, want a traversal and a subscription for each of two peers", peer.asked.Load())
 	}
 }
+
+// The events of the others do not wait for a peer that is not followed. Its own
+// come once it is proven, from when it was refused on, also when it was away.
+func TestUnprovenPeerHoldsNothingBack(t *testing.T) {
+	now := time.Now()
+	at, refusedFrom := now.Add(-10*time.Second).UnixNano(), now.Add(-time.Minute)
+	self, other, refused, heard := pb.ServerAddress("self:8888"), pb.ServerAddress("other:8888"), pb.ServerAddress("refused:8888"), pb.ServerAddress("heard:8888")
+	ma := NewMetaAggregator(newReplayTestFiler(newStubFilerStore()), self, nil)
+	t.Cleanup(ma.Shutdown)
+	starts := make(chan time.Time, 1)
+	ma.peerSubscribeLoop = func(_ *Filer, _, peer pb.ServerAddress, startFrom time.Time, _ chan struct{}) {
+		if peer == refused {
+			starts <- startFrom
+		}
+	}
+	join := func(isAdd bool, startFrom time.Time, peers ...pb.ServerAddress) {
+		for _, peer := range peers {
+			ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{NodeType: "filer", Address: string(peer), IsAdd: isAdd}, startFrom)
+		}
+	}
+	join(true, refusedFrom, self, other, refused, heard)
+	<-starts
+	for _, peer := range []pb.ServerAddress{self, heard} {
+		ma.advancePeerWatermark(peer, now.UnixNano())
+		ma.advancePeerFlushWatermark(peer, now.UnixNano())
+	}
+	deliver(t, ma, other, at)
+	ma.advancePeerFlushWatermark(other, at)
+	expectAppended(t, ma, "before the peer was asked")
+	advanced, flushed := ma.DeliveryWatermarkAdvancedChan(), ma.FlushWatermarkAdvancedChan()
+
+	ma.notePeerUnproven(refused, make(chan struct{}), 1)
+	if ma.IsUnproven(refused) || ma.PeerLowWatermarkTsNs() != 0 {
+		t.Fatal("a subscription that was stopped retires the peer")
+	}
+	for range 2 {
+		ma.notePeerUnproven(refused, ma.peerChans[refused], refusedFrom.UnixNano())
+	}
+	expectAppended(t, ma, "once the peer was refused", at)
+	if low, flushLow := ma.PeerLowWatermarkTsNs(), ma.PeerLowFlushWatermarkTsNs(); low != at || flushLow != at {
+		t.Errorf("the log is complete through %d and %d on disk, want %d", low, flushLow, at)
+	}
+	for _, woken := range []<-chan struct{}{advanced, flushed} {
+		select {
+		case <-woken:
+		default:
+			t.Error("a reader that waits is not woken")
+		}
+	}
+	if through := ma.ReplayedThroughTsNs(); through != 0 {
+		t.Errorf("deletes up to %d are forgotten, the peer may still bring older changes", through)
+	}
+
+	for _, peer := range []pb.ServerAddress{self, heard} { // these may have more to bring
+		ma.notePeerUnproven(peer, ma.peerChans[peer], refusedFrom.UnixNano())
+		if _, tracked := ma.peerWatermarkLocked(peer); !tracked {
+			t.Errorf("%s is given up at once", peer)
+		}
+	}
+
+	join(false, now, refused)
+	join(true, now, refused)
+	if start := <-starts; !start.Equal(time.Unix(0, refusedFrom.UnixNano())) {
+		t.Errorf("followed from %v after it was upgraded, want %v", start, refusedFrom)
+	}
+	ma.notePeerProven(refused)
+	ma.notePeerReachable(refused, ma.peerChans[refused])
+	if ma.PeerLowWatermarkTsNs() != 0 {
+		t.Error("the log counts as complete without the peer that is followed again")
+	}
+}
