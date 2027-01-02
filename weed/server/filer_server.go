@@ -367,6 +367,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	fs.filer.PeerContext = fs.peerContext
 	fs.filer.PeerPingContext = fs.peerPingContext
 	fs.filer.PeerSubscriptionContext = fs.peerSubscriptionContext
+	fs.filer.PeerProofKeys = fs.peerProofKeys
 	basicAuth, basicAuthFile := loadBasicAuth(nil, "")
 	fs.basicAuth.Store(basicAuth)
 	fs.basicAuthFile = basicAuthFile

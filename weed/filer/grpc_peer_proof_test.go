@@ -1,0 +1,175 @@
+package filer
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
+)
+
+// provingPeer is a filer that answers a challenge as prove does, and counts the
+// calls that would take metadata from it.
+type provingPeer struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	signature int32
+	prove     func(challenge []byte) [][]byte
+	asked     atomic.Int32
+}
+
+func (p *provingPeer) GetFilerConfiguration(_ context.Context, req *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	resp := &filer_pb.GetFilerConfigurationResponse{Signature: p.signature, Capabilities: []string{"one"}}
+	if p.prove != nil {
+		resp.Proofs = p.prove(req.Challenge)
+	}
+	return resp, nil
+}
+
+func (p *provingPeer) TraverseBfsMetadata(_ *filer_pb.TraverseBfsMetadataRequest, stream filer_pb.SeaweedFiler_TraverseBfsMetadataServer) error {
+	p.asked.Add(1)
+	return stream.Send(&filer_pb.TraverseBfsMetadataResponse{Directory: "/", EntryTsNs: time.Now().UnixNano(), Entry: &filer_pb.Entry{Name: "copied", Attributes: &filer_pb.FuseAttributes{}}})
+}
+
+func (p *provingPeer) SubscribeLocalMetadata(*filer_pb.SubscribeMetadataRequest, filer_pb.SeaweedFiler_SubscribeLocalMetadataServer) error {
+	p.asked.Add(1)
+	return nil
+}
+
+func (p *provingPeer) ListEntries(*filer_pb.ListEntriesRequest, filer_pb.SeaweedFiler_ListEntriesServer) error {
+	p.asked.Add(1)
+	return nil
+}
+
+func TestMetadataIsTakenOnlyFromProvenPeers(t *testing.T) {
+	key := security.SigningKey("the-filer-signing-key")
+	proveAs := func(address *pb.ServerAddress, key security.SigningKey) func([]byte) [][]byte {
+		return func(challenge []byte) [][]byte { return security.ProvePeer(challenge, address.ToGrpcAddress(), key) }
+	}
+	other := pb.ServerAddress("127.0.0.1:3.4")
+	for name, c := range map[string]struct {
+		prove    func(self *pb.ServerAddress) func([]byte) [][]byte
+		required bool
+		taken    bool
+	}{
+		"with the key":                      {func(self *pb.ServerAddress) func([]byte) [][]byte { return proveAs(self, key) }, true, true},
+		"without a proof":                   {nil, true, false},
+		"with another key":                  {func(self *pb.ServerAddress) func([]byte) [][]byte { return proveAs(self, key[1:]) }, true, false},
+		"with the proof of another filer":   {func(*pb.ServerAddress) func([]byte) [][]byte { return proveAs(&other, key) }, true, false},
+		"without a proof where none has to": {nil, false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var address pb.ServerAddress
+			peer := &provingPeer{signature: 7}
+			if c.prove != nil {
+				peer.prove = c.prove(&address)
+			}
+			address = serveTestPeer(t, peer)
+			f := newReplayTestFiler(newStubFilerStore())
+			f.Signature = 1
+			f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+			f.PeerProofKeys = func() []security.SigningKey {
+				if c.required {
+					return []security.SigningKey{key}
+				}
+				return nil
+			}
+			ma := NewMetaAggregator(f, "127.0.0.1:2", f.GrpcDialOption)
+			t.Cleanup(ma.Shutdown)
+			f.MetaAggregator = ma
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			check := func(what string, err error) {
+				t.Helper()
+				asked := peer.asked.Swap(0) > 0
+				if c.taken && (err != nil || !asked) || !c.taken && (!errors.Is(err, ErrPeerUnproven) || asked) {
+					t.Errorf("%s: err = %v, metadata asked for: %v", what, err, asked)
+				}
+			}
+			check("bootstrap", f.MaybeBootstrapFromOnePeer(ctx, "127.0.0.1:2", []*master_pb.ClusterNodeUpdate{{Address: string(address)}}, time.Now()))
+			_, err := ma.readPeerLogDir(ctx, address, "/topics/.system/log", "", false)
+			check("log files", err)
+			_, err = ma.doSubscribeToOneFiler(f, "127.0.0.1:2", address, 1, make(chan struct{}))
+			check("subscription", err)
+			if _, err = f.Store.FindEntry(ctx, "/copied"); c.taken != (err == nil) {
+				t.Errorf("the entry of the peer: %v", err)
+			}
+		})
+	}
+}
+
+func TestBootstrapPassesOverAnUnprovenPeer(t *testing.T) {
+	key := security.SigningKey("the-filer-signing-key")
+	rogue, real := &provingPeer{signature: 6}, &provingPeer{signature: 7}
+	var realAddress pb.ServerAddress
+	real.prove = func(challenge []byte) [][]byte {
+		return security.ProvePeer(challenge, realAddress.ToGrpcAddress(), key)
+	}
+	rogueAddress := serveTestPeer(t, rogue)
+	realAddress = serveTestPeer(t, real)
+	f := newReplayTestFiler(newStubFilerStore())
+	f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	f.PeerProofKeys = func() []security.SigningKey { return []security.SigningKey{key} }
+	if err := f.MaybeBootstrapFromOnePeer(context.Background(), "127.0.0.1:2", []*master_pb.ClusterNodeUpdate{
+		{Address: string(realAddress), CreatedAtNs: 2}, {Address: string(rogueAddress), CreatedAtNs: 1},
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if rogue.asked.Load() != 0 || real.asked.Load() != 1 {
+		t.Fatalf("copied %d times from the unproven peer and %d times from the other", rogue.asked.Load(), real.asked.Load())
+	}
+}
+
+// While filers are upgraded one by one, those of the older version are not
+// followed, and nothing is to wait for their events.
+func TestNothingWaitsForAnUnprovenPeer(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		peer := &provingPeer{signature: 7}
+		address := serveTestPeer(t, peer)
+		f := newReplayTestFiler(newStubFilerStore())
+		f.Signature = 1
+		if shared {
+			f.Signature = 7
+		}
+		proofKeys := atomic.Pointer[[]security.SigningKey]{}
+		proofKeys.Store(&[]security.SigningKey{security.SigningKey("the-filer-signing-key")})
+		f.PeerProofKeys = func() []security.SigningKey { return *proofKeys.Load() }
+		ma := NewMetaAggregator(f, "127.0.0.1:2", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		t.Cleanup(ma.Shutdown)
+		stop := make(chan struct{})
+		ma.peerChans[address] = stop
+		ma.initPeerWatermark(address)
+		peers := []pb.ServerAddress{address}
+		if ma.PeersCaughtUpTo(peers, 1) {
+			t.Fatal("a peer counts as caught up before it was asked")
+		}
+		if _, err := ma.doSubscribeToOneFiler(f, ma.self, address, 1, stop); !errors.Is(err, errPeerUnreachable) {
+			t.Fatalf("the subscription: %v, want it retired like one that can not be reached", err)
+		}
+		if !ma.IsUnproven(address) || !ma.PeersCaughtUpTo(peers, 1) {
+			t.Error("the announcement of this filer waits for a peer that is not followed")
+		}
+		if _, err := ma.listPeerLogDir(context.Background(), "/topics/.system/log", "", false); err != nil {
+			t.Errorf("a read of the log fails for a peer that is not followed: %v", err)
+		}
+		if ma.SharesStore(address) != shared || !ma.PeerHasCapability(address, "one") {
+			t.Errorf("shares the store = %v, want %v, or its capability is not known", ma.SharesStore(address), shared)
+		}
+		if peer.asked.Load() != 0 {
+			t.Error("metadata was asked for")
+		}
+
+		proofKeys.Store(&[]security.SigningKey{}) // as if it can prove it now
+		if _, err := ma.doSubscribeToOneFiler(f, ma.self, address, 1, stop); err != nil || ma.IsUnproven(address) || peer.asked.Load() == 0 {
+			t.Errorf("not followed once it is proven: err = %v, unproven = %v", err, ma.IsUnproven(address))
+		}
+	}
+}

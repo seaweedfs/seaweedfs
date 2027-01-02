@@ -103,6 +103,9 @@ func (fs *FilerServer) followBucketOwner(ctx context.Context, store bucketLogSto
 		var running sync.WaitGroup
 		defer running.Wait()
 		defer cancel()
+		if err := fs.filer.CheckPeerProof(ctx, client, owner); err != nil {
+			return err
+		}
 		stream, err := client.FollowBuckets(ctx)
 		if err != nil {
 			return err
