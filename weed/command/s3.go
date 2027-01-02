@@ -476,6 +476,7 @@ func (s3opt *S3Options) startS3Server() bool {
 
 	lanceListener, lanceLocalListener := s3opt.listenLance(listenOnLocalhost)
 
+	s3Port, s3TLS := s3opt.servedPort()
 	s3ApiServer, s3ApiServer_err = s3api.NewS3ApiServer(router, &s3api.S3ApiServerOption{
 		Filers:                    filerAddresses,
 		HomeFiler:                 pb.ServerAddress(s3opt.homeFiler),
@@ -513,6 +514,8 @@ func (s3opt *S3Options) startS3Server() bool {
 		LancePort:                     s3opt.lancePort(),
 		LanceTLS:                      s3opt.catalogTLS(),
 		S3Endpoint:                    s3opt.s3Endpoint(),
+		S3Port:                        uint32(s3Port),
+		S3TLS:                         s3TLS,
 		MqBroker:                      s3opt.mqBroker.boundAddress(),
 		IamSelfServiceRequiresGrant:   *s3opt.iamSelfServiceRequiresGrant,
 		RoutedLookupTimeout:           *s3opt.routedLookupTimeout,
@@ -525,6 +528,7 @@ func (s3opt *S3Options) startS3Server() bool {
 
 	var httpServers []*http.Server
 	tlsConfig := s3opt.serverTLSConfig()
+	s3ApiServer.SetServerTLSConfig(tlsConfig)
 	catalogTLSConfig := s3opt.catalogTLSConfig(tlsConfig)
 
 	// Once, before either catalog serves a request that reads it.
@@ -929,6 +933,7 @@ func (s3opt *S3Options) startIcebergServer(s3ApiServer *s3api.S3ApiServer, liste
 	}
 	icebergServer.SetS3Endpoint(s3opt.deriveS3AdvertisedEndpoint())
 	icebergServer.SetS3Region(s3opt.resolveRegion())
+	icebergServer.SetCipher(s3opt.cipher != nil && *s3opt.cipher)
 	icebergServer.RegisterRoutes(icebergRouter)
 
 	listenAddress := fmt.Sprintf("%s:%d", *s3opt.bindIp, *s3opt.portIceberg)
@@ -1130,18 +1135,26 @@ func (s3opt *S3Options) s3Endpoint() string {
 
 // endpointOn is the S3 URL on host, using the TLS port when TLS is on.
 func (s3opt *S3Options) endpointOn(host string) string {
+	port, isTLS := s3opt.servedPort()
 	scheme := "http"
-	port := 0
+	if isTLS {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s", scheme, util.JoinHostPort(host, port))
+}
+
+// servedPort is the port of the S3 API, the TLS one when TLS is on.
+func (s3opt *S3Options) servedPort() (port int, isTLS bool) {
 	if s3opt.port != nil {
 		port = *s3opt.port
 	}
 	if s3opt.tlsPrivateKey != nil && *s3opt.tlsPrivateKey != "" {
-		scheme = "https"
+		isTLS = true
 		if s3opt.portHttps != nil && *s3opt.portHttps > 0 {
 			port = *s3opt.portHttps
 		}
 	}
-	return fmt.Sprintf("%s://%s", scheme, util.JoinHostPort(host, port))
+	return port, isTLS
 }
 
 // deriveS3AdvertisedEndpoint builds the S3 endpoint URL to advertise to

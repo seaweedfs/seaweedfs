@@ -3,6 +3,7 @@ package shell
 import (
 	"context"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient/exclusive_locks"
 )
 
 type testMoveCase struct {
@@ -905,6 +907,25 @@ func balanceTestCommand(volumesPerExec, maxParallelization int) *commandVolumeBa
 		volumeSizeLimitMb:  100,
 		volumesPerExec:     volumesPerExec,
 		maxParallelization: maxParallelization,
+	}
+}
+
+// The shell has one object per command, which runs again and again.
+func TestBalanceForgetsVolumeByOfTheRunBefore(t *testing.T) {
+	commandEnv, _ := configureReplicationTestEnv()
+	commandEnv.locker = exclusive_locks.NewExclusiveLocker(nil, "shell")
+	c := &commandVolumeBalance{}
+	for _, tc := range []struct {
+		args []string
+		full bool
+	}{{[]string{"-volumeBy=ACTIVE"}, false}, {nil, true}} {
+		// not locked, so it stops before it asks the master
+		if err := c.Do(tc.args, commandEnv, io.Discard); err == nil {
+			t.Fatal("balanced without the lock")
+		}
+		if got := selectVolumesByActive(100*1024*1024, c.volumeByActive, 100); got != tc.full {
+			t.Errorf("volume.balance %v: full volumes selected %t, want %t", tc.args, got, tc.full)
+		}
 	}
 }
 

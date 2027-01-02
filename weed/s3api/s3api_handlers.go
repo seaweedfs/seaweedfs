@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -48,9 +49,41 @@ func (s3a *S3ApiServer) withFilerClient(ctx context.Context, streamingMode bool,
 // withFiler runs fn on one filer, with no failover and no record of how it did.
 func (s3a *S3ApiServer) withFiler(filer pb.ServerAddress, streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
 	return pb.WithGrpcClient(context.Background(), streamingMode, s3a.randomClientId, func(grpcConnection *grpc.ClientConn) error {
-		client := filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(grpcConnection, security.FilerAdminToken))
-		return fn(client)
+		return fn(filer_pb.NewSeaweedFilerClient(gatewayFilerConn(grpcConnection)))
 	}, filer.ToGrpcAddress(), false, s3a.option.GrpcDialOption)
+}
+
+// gatewayFilerConn has the filer refuse a write into a bucket that is gone. The
+// bucket is checked before the body of a request arrives, and the client decides
+// how long that takes.
+func gatewayFilerConn(conn grpc.ClientConnInterface) grpc.ClientConnInterface {
+	return bucketRequiredConn{security.WithFilerClientAuth(conn, security.FilerAdminToken)}
+}
+
+type bucketRequiredConn struct {
+	grpc.ClientConnInterface
+}
+
+func (c bucketRequiredConn) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
+	switch method {
+	case filer_pb.SeaweedFiler_CreateEntry_FullMethodName, filer_pb.SeaweedFiler_ObjectTransaction_FullMethodName:
+		ctx = filer_pb.WithBucketRequired(ctx)
+	case filer_pb.SeaweedFiler_AtomicRenameEntry_FullMethodName:
+	default:
+		return c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
+	}
+	bucket := requestBucketOf(ctx)
+	if bucket != nil {
+		ctx = filer_pb.WithBucketInode(ctx, bucket.inode)
+	}
+	err := c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
+	answer, ok := reply.(interface{ GetErrorCode() filer_pb.FilerError })
+	refused := err == nil && ok && answer.GetErrorCode() == filer_pb.FilerError_BUCKET_DELETED ||
+		err != nil && strings.Contains(err.Error(), filer_pb.ErrBucketDeleted.Error()) // of a rename
+	if bucket != nil && refused {
+		bucket.s3a.rereadBucket(bucket.name, 0)
+	}
+	return err
 }
 
 // withFilerClientFailover runs fn against preferred (if set) first, then the
@@ -130,8 +163,7 @@ func (s3a *S3ApiServer) withFilerClientFailover(ctx context.Context, preferred p
 				return errFilerConnNotReady
 			}
 			fnRan = true
-			authedConn := security.WithFilerClientAuth(grpcConnection, security.FilerAdminToken)
-			conn := receiveTrackingConn{ClientConnInterface: authedConn, received: &received}
+			conn := receiveTrackingConn{ClientConnInterface: gatewayFilerConn(grpcConnection), received: &received}
 			// The last filer is waited for, as there is no other to ask.
 			if replayable && !streamingMode && !isLast {
 				conn.silence = &silenceWatch{filer: filer, silent: &s3a.silentFilers, ping: s3a.pingFiler}

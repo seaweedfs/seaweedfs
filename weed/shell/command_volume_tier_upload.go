@@ -255,8 +255,8 @@ func tierUploadSources(topologyInfo *master_pb.TopologyInfo) map[needle.VolumeId
 				vid := needle.VolumeId(v.Id)
 				isTiered := v.RemoteStorageName != ""
 				source, found := sources[vid]
-				if !found || isTiered && !tiered[vid] || isTiered == tiered[vid] && dn.Id < source {
-					sources[vid] = dn.Id
+				if url := dataNodeUrl(dn); !found || isTiered && !tiered[vid] || isTiered == tiered[vid] && url < source {
+					sources[vid] = url
 					tiered[vid] = isTiered
 				}
 			}
@@ -653,10 +653,10 @@ func collectVolumeTierUploadLocations(topoInfo *master_pb.TopologyInfo, vid need
 		for _, disk := range dn.DiskInfos {
 			for _, vi := range disk.VolumeInfos {
 				if needle.VolumeId(vi.Id) == vid && vi.Collection == collection {
-					fmt.Fprintf(writer, "find volume %d from Url:%s, GrpcPort:%d, DC:%s\n", vid, dn.Id, dn.GrpcPort, string(dc))
+					fmt.Fprintf(writer, "find volume %d from Url:%s, GrpcPort:%d, DC:%s\n", vid, dataNodeUrl(dn), dn.GrpcPort, string(dc))
 					loc := wdclient.Location{
-						Url:        dn.Id,
-						PublicUrl:  dn.Id,
+						Url:        dataNodeUrl(dn),
+						PublicUrl:  dataNodeUrl(dn),
 						GrpcPort:   int(dn.GrpcPort),
 						DataCenter: string(dc),
 					}

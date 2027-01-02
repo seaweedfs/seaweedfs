@@ -18,8 +18,6 @@ on:
       - 'weed/query/**'
       - 'weed/mq/**'
       - 'test/postgres/**'
-      - 'go.mod'
-      - 'go.sum'
       - '.github/workflows/postgres-tests.yml'
 
 concurrency:

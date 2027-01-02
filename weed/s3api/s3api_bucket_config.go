@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -43,6 +44,7 @@ type BucketConfig struct {
 	Owner               string
 	IdentityId          string // identity that created the bucket
 	Crtime              int64  // bucket creation time, unix seconds
+	Inode               uint64 // tells the bucket from one made under the same name
 	IsPublicRead        bool   // Cached flag to avoid JSON parsing on every request
 	CORS                *cors.CORSConfiguration
 	ObjectLockConfig    *ObjectLockConfiguration      // Cached parsed Object Lock configuration
@@ -62,7 +64,6 @@ type BucketConfig struct {
 	Tags                       map[string]string              // parsed from entry content
 	Encryption                 *s3_pb.EncryptionConfiguration // parsed from entry content
 	DeclaredEncryption         *s3_pb.EncryptionConfiguration // declared by a table bucket's record
-	KMSKeyCache                *BucketKMSCache                // Per-bucket KMS key cache for SSE-KMS operations
 	LastModified               time.Time
 	PublicAccessBlock          *PublicAccessBlockConfiguration
 	// NotificationXML is the stored notification configuration as served by
@@ -201,9 +202,12 @@ func (bcc *BucketConfigCache) IsNegativelyCached(bucket string) bool {
 	return false
 }
 
-// SetNegativeCache marks a bucket as non-existent in the negative cache
+// SetNegativeCache marks a bucket as non-existent in the negative cache. The name is
+// copied, as it can be a part of a request, and one too long for a bucket is left out.
 func (bcc *BucketConfigCache) SetNegativeCache(bucket string) {
-	bcc.negativeCache.Add(bucket, time.Now())
+	if len(bucket) <= s3_constants.MaxBucketNameLength {
+		bcc.negativeCache.Add(strings.Clone(bucket), time.Now())
+	}
 }
 
 // RemoveNegativeCache removes a bucket from the negative cache
@@ -350,6 +354,7 @@ func (s3a *S3ApiServer) newBucketConfigFromEntry(bucket string, entry *filer_pb.
 	}
 
 	if entry.Attributes != nil {
+		config.Inode = filer.FromPbEntry(s3a.bucketRoot(bucket), entry).ShownInode()
 		config.Crtime = entry.Attributes.Crtime
 	}
 
@@ -585,7 +590,7 @@ func (s3a *S3ApiServer) patchBucketEntry(bucket string, m *filer_pb.ObjectMutati
 	}
 	if s3a.objectWriteLockClient != nil {
 		if owner := s3a.objectWriteLockClient.PrimaryForKey(req.RouteKey); owner != "" {
-			return respErr(s3a.objectTxnOnFiler(owner, req))
+			return respErr(s3a.objectTxnOnFiler(context.Background(), owner, req))
 		}
 	}
 	return s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -742,6 +747,29 @@ func (s3a *S3ApiServer) isObjectLockEnabled(bucket string) (bool, error) {
 	}
 
 	return config.ObjectLockConfig != nil, nil
+}
+
+// isObjectLockEnabledOnFiler is isObjectLockEnabled for a caller that removes or
+// replaces data for good. The cache learns of changes from events, which can be
+// far behind, so the filer has to confirm that the bucket has no Object Lock.
+func (s3a *S3ApiServer) isObjectLockEnabledOnFiler(bucket string) (bool, error) {
+	enabled, err := s3a.isObjectLockEnabled(bucket)
+	if enabled || err != nil {
+		return enabled, err
+	}
+	s3a.bucketCopies.init()
+	if _, ok := s3a.bucketCopies.unlocked.Get(bucket); ok { // Contains counts expired ones, too
+		return false, nil
+	}
+	entry, err := s3a.readBucketEntry(bucket)
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return false, fmt.Errorf("read bucket %s: %w", bucket, err)
+	}
+	if _, enabled = LoadObjectLockConfigurationFromExtended(entry); !enabled {
+		s3a.bucketCopies.unlocked.Add(bucket, struct{}{})
+		return false, nil
+	}
+	return true, s3a.loadBucket(bucket, nil)
 }
 
 // getVersioningState returns the detailed versioning state for a bucket

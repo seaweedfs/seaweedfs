@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,11 +15,13 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -88,6 +91,23 @@ func (v *readingVolume) FetchAndWriteNeedle(_ context.Context, req *volume_serve
 	return &volume_server_pb.FetchAndWriteNeedleResponse{ETag: "etag"}, nil
 }
 
+func (v *readingVolume) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	fid, err := needle.ParseFileIdFromString(strings.TrimPrefix(r.URL.Path, "/"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if r.Method == http.MethodPut {
+		data, _ := io.ReadAll(r.Body)
+		v.chunks[uint32(fid.VolumeId)] = string(data)
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	io.WriteString(w, v.chunks[uint32(fid.VolumeId)])
+}
+
 func (v *readingVolume) content(chunks []*filer_pb.FileChunk) (content string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -154,6 +174,17 @@ func TestCacheRemoteObjectFollowsAReplacedObject(t *testing.T) {
 			require.True(t, proto.Equal(cached, store.entries[string(entry.FullPath)].ToProtoEntry()))
 		})
 	}
+}
+
+// The entry of a remote object never expires, so what it lists may not either.
+func TestCachedRemoteObjectDoesNotExpire(t *testing.T) {
+	volume := &readingVolume{}
+	fs, _, _ := newReplacedObjectServer(t, &replaceableObject{content: "0123456789", version: 1}, volume)
+	require.NoError(t, fs.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/b", Ttl: "3m"}))
+
+	cached, err := cacheObject(fs)
+	require.NoError(t, err)
+	require.Equal(t, "0123456789", volume.content(cached.GetChunks()))
 }
 
 // Each of up to a thousand chunks of a replaced object would be refused.
@@ -418,4 +449,47 @@ func TestReadOfAReplacedRemoteObject(t *testing.T) {
 			require.Equal(t, http.StatusServiceUnavailable, recorder.Code, "%s: %s", header, recorder.Body.String())
 		}
 	})
+}
+
+// A copy of a file that is only on the remote used to succeed with the size of
+// the file and nothing in it.
+func TestCopyOfARemoteOnlyFileHasItsContent(t *testing.T) {
+	forget := func() {
+		for _, vid := range []string{"1", "2"} {
+			operation.InvalidateVolumeIdLocationCache(vid)
+		}
+	}
+	for name, query := range map[string]string{"copy": "", "data only": "&overwrite=true&dataOnly=true"} {
+		t.Run(name, func(t *testing.T) {
+			forget()
+			t.Cleanup(forget)
+			volume := &readingVolume{}
+			fs, store, entry := newReplacedObjectServer(t, &replaceableObject{content: "0123456789", version: 1}, volume)
+			store.entries["/copy.bin"] = newFileEntry("/copy.bin", 11)
+			if query == "" {
+				delete(store.entries, "/copy.bin")
+			}
+
+			w := httptest.NewRecorder()
+			fs.PostHandler(w, httptest.NewRequest(http.MethodPost, "/copy.bin?cp.from="+string(entry.FullPath)+query, http.NoBody), 0)
+			require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+			require.Equal(t, "0123456789", volume.content(store.entries["/copy.bin"].ToProtoEntry().GetChunks()))
+		})
+	}
+}
+
+// A source that is a directory by the time it is cached is not copied.
+func TestCopyOfARemoteOnlyFileThatBecomesADirectory(t *testing.T) {
+	volume := &readingVolume{}
+	fs, store, entry := newReplacedObjectServer(t, &replaceableObject{content: "0123456789", version: 1}, volume)
+	path := string(entry.FullPath)
+	volume.fail = func(int) error {
+		store.entries[path] = newDirectoryEntry(path, 12)
+		return nil
+	}
+
+	w := httptest.NewRecorder()
+	fs.PostHandler(w, httptest.NewRequest(http.MethodPost, "/copy.bin?cp.from="+path, http.NoBody), 0)
+	require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+	require.NotContains(t, store.entries, "/copy.bin")
 }

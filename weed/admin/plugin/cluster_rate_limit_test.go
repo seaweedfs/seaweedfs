@@ -59,7 +59,7 @@ func TestDecorateClusterContext_NonS3LifecycleIsPassThrough(t *testing.T) {
 	// is pass-through.
 	r := pluginWithExecutors(t, s3LifecycleJobType, 4)
 	in := &plugin_pb.ClusterContext{Metadata: map[string]string{"unrelated": "v"}}
-	out := r.decorateClusterContextForJob(in, "some_other_job", adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100), 1)
+	out := r.decorateClusterContextForJob(in, "some_other_job", adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100), 1, 1)
 	assert.Same(t, in, out, "non-allocator job type must return the same pointer")
 }
 
@@ -70,7 +70,7 @@ func TestDecorateClusterContext_RpsZeroSkipsAllocation(t *testing.T) {
 	// worker into a no-throughput state on a misconfigured cluster.
 	r := pluginWithExecutors(t, s3LifecycleJobType, 4)
 	in := &plugin_pb.ClusterContext{}
-	out := r.decorateClusterContextForJob(in, s3LifecycleJobType, adminConfig(s3LifecycleClusterDeletesPerSecondKey, 0), 1)
+	out := r.decorateClusterContextForJob(in, s3LifecycleJobType, adminConfig(s3LifecycleClusterDeletesPerSecondKey, 0), 1, 1)
 	if out.Metadata != nil {
 		_, hasRps := out.Metadata[s3LifecycleMetadataDeletesPerSecond]
 		assert.False(t, hasRps, "rps=0 must not write a deletes_per_second key")
@@ -80,7 +80,7 @@ func TestDecorateClusterContext_RpsZeroSkipsAllocation(t *testing.T) {
 func TestDecorateClusterContext_NoExecutorsSkipsAllocation(t *testing.T) {
 	r := pluginWithExecutors(t, s3LifecycleJobType, 0)
 	in := &plugin_pb.ClusterContext{}
-	out := r.decorateClusterContextForJob(in, s3LifecycleJobType, adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100), 1)
+	out := r.decorateClusterContextForJob(in, s3LifecycleJobType, adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100), 1, 1)
 	if out.Metadata != nil {
 		_, hasRps := out.Metadata[s3LifecycleMetadataDeletesPerSecond]
 		assert.False(t, hasRps, "0 executors must not write share metadata (would divide by zero)")
@@ -95,7 +95,7 @@ func TestDecorateClusterContext_SingletonJobGetsFullBudget(t *testing.T) {
 	r := pluginWithExecutors(t, s3LifecycleJobType, 4)
 	in := &plugin_pb.ClusterContext{}
 	out := r.decorateClusterContextForJob(in, s3LifecycleJobType,
-		adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100), 1)
+		adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100), 1, 1)
 	require.NotNil(t, out.Metadata)
 	assert.Equal(t, "100", out.Metadata[s3LifecycleMetadataDeletesPerSecond], "singleton job: full budget to the single active worker")
 }
@@ -107,7 +107,7 @@ func TestDecorateClusterContext_SharedEvenlyWhenParallelLimited(t *testing.T) {
 	r := pluginWithExecutors(t, s3LifecycleJobType, 4)
 	in := &plugin_pb.ClusterContext{}
 	out := r.decorateClusterContextForJob(in, s3LifecycleJobType,
-		adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100), 4)
+		adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100), 4, 1)
 	require.NotNil(t, out.Metadata)
 	assert.Equal(t, "25", out.Metadata[s3LifecycleMetadataDeletesPerSecond], "maxJobs=4 across 4 executors = 25/worker")
 }
@@ -119,7 +119,7 @@ func TestDecorateClusterContext_MaxJobsExceedsExecutors(t *testing.T) {
 	r := pluginWithExecutors(t, s3LifecycleJobType, 4)
 	in := &plugin_pb.ClusterContext{}
 	out := r.decorateClusterContextForJob(in, s3LifecycleJobType,
-		adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100), 10)
+		adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100), 10, 1)
 	require.NotNil(t, out.Metadata)
 	assert.Equal(t, "25", out.Metadata[s3LifecycleMetadataDeletesPerSecond])
 }
@@ -128,7 +128,7 @@ func TestDecorateClusterContext_BurstSharedWhenParallel(t *testing.T) {
 	r := pluginWithExecutors(t, s3LifecycleJobType, 2)
 	in := &plugin_pb.ClusterContext{}
 	out := r.decorateClusterContextForJob(in, s3LifecycleJobType,
-		adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100, s3LifecycleClusterDeletesBurstKey, 20), 2)
+		adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100, s3LifecycleClusterDeletesBurstKey, 20), 2, 1)
 	require.NotNil(t, out.Metadata)
 	assert.Equal(t, "50", out.Metadata[s3LifecycleMetadataDeletesPerSecond])
 	assert.Equal(t, "10", out.Metadata[s3LifecycleMetadataDeletesBurst])
@@ -141,7 +141,7 @@ func TestDecorateClusterContext_BurstZeroOmitsKey(t *testing.T) {
 	r := pluginWithExecutors(t, s3LifecycleJobType, 4)
 	in := &plugin_pb.ClusterContext{}
 	out := r.decorateClusterContextForJob(in, s3LifecycleJobType,
-		adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100, s3LifecycleClusterDeletesBurstKey, 0), 4)
+		adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100, s3LifecycleClusterDeletesBurstKey, 0), 4, 1)
 	_, hasBurst := out.Metadata[s3LifecycleMetadataDeletesBurst]
 	assert.False(t, hasBurst, "burst=0 must NOT write the burst key (worker default kicks in)")
 }
@@ -152,7 +152,7 @@ func TestDecorateClusterContext_BurstFloorIsOneWhenDividesBelowOne(t *testing.T)
 	r := pluginWithExecutors(t, s3LifecycleJobType, 4)
 	in := &plugin_pb.ClusterContext{}
 	out := r.decorateClusterContextForJob(in, s3LifecycleJobType,
-		adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100, s3LifecycleClusterDeletesBurstKey, 1), 4)
+		adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100, s3LifecycleClusterDeletesBurstKey, 1), 4, 1)
 	assert.Equal(t, "1", out.Metadata[s3LifecycleMetadataDeletesBurst])
 }
 
@@ -164,7 +164,7 @@ func TestDecorateClusterContext_DoesNotMutateInput(t *testing.T) {
 	baseMeta := map[string]string{"existing": "value"}
 	in := &plugin_pb.ClusterContext{Metadata: baseMeta}
 	_ = r.decorateClusterContextForJob(in, s3LifecycleJobType,
-		adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100), 1)
+		adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100), 1, 1)
 	_, leaked := baseMeta[s3LifecycleMetadataDeletesPerSecond]
 	assert.False(t, leaked, "decorator must not mutate the input metadata map")
 	assert.Equal(t, "value", baseMeta["existing"])
@@ -172,6 +172,6 @@ func TestDecorateClusterContext_DoesNotMutateInput(t *testing.T) {
 
 func TestDecorateClusterContext_NilInputPassesThrough(t *testing.T) {
 	r := pluginWithExecutors(t, s3LifecycleJobType, 4)
-	out := r.decorateClusterContextForJob(nil, s3LifecycleJobType, adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100), 1)
+	out := r.decorateClusterContextForJob(nil, s3LifecycleJobType, adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100), 1, 1)
 	assert.Nil(t, out)
 }

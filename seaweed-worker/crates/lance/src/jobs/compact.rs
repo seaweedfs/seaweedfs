@@ -13,7 +13,7 @@ use seaweed_worker_core::pb::{
 use seaweed_worker_core::{DetectionSender, ExecutionSender, JobHandler};
 use tracing::warn;
 
-use crate::admin_cluster::AdminCluster;
+use crate::admin_cluster::{AdminCluster, filer_group};
 use crate::catalog::parse_id;
 use crate::dataset;
 use crate::jobs::{FORMAT, clamp, observation, string_list, table_id};
@@ -128,8 +128,9 @@ impl JobHandler for CompactHandler {
             MIN_FRAGMENTS_FLOOR,
             MIN_FRAGMENTS_CEILING,
         ) as usize;
-        let client = self.cluster.client()?;
-        let storage = self.cluster.storage()?;
+        let cluster = self.cluster.of(request.cluster_context.as_ref());
+        let client = cluster.client()?;
+        let storage = cluster.storage()?;
         let tables = client.list_all_tables().await?;
 
         let mut proposals = Vec::new();
@@ -207,6 +208,7 @@ impl JobHandler for CompactHandler {
             sender.send_observations(WorkerObservations {
                 job_type: JOB_TYPE.to_string(),
                 observations,
+                filer_group: filer_group(request.cluster_context.as_ref()),
             })?;
         }
 
@@ -250,8 +252,9 @@ impl JobHandler for CompactHandler {
             TARGET_ROWS_CEILING,
         ) as usize;
 
-        let client = self.cluster.client()?;
-        let storage = self.cluster.storage()?;
+        let cluster = self.cluster.of(request.cluster_context.as_ref());
+        let client = cluster.client()?;
+        let storage = cluster.storage()?;
         // Re-resolve rather than trusting the location detection saw: the table
         // may have been repointed, and the vended credentials have expired.
         let mut table = dataset::open(&client, &id, &storage).await?;

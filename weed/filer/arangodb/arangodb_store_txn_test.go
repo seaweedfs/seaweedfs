@@ -9,6 +9,7 @@ import (
 	"github.com/arangodb/go-driver"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -58,7 +59,15 @@ type transactionDatabase struct {
 }
 
 func (d *transactionDatabase) Collection(_ context.Context, name string) (driver.Collection, error) {
+	if !slices.Contains(d.names, name) {
+		return nil, driver.ArangoError{HasError: true, Code: 404}
+	}
 	return namedCollection{name: name, indices: &d.indices}, nil
+}
+
+func (d *transactionDatabase) CreateCollection(ctx context.Context, name string, _ *driver.CreateCollectionOptions) (driver.Collection, error) {
+	d.names = append(d.names, name)
+	return d.Collection(ctx, name)
 }
 
 func (d *transactionDatabase) CollectionExists(_ context.Context, name string) (bool, error) {
@@ -87,7 +96,7 @@ func TestTransactionCanWriteToEveryBucket(t *testing.T) {
 	store := &ArangodbStore{database: database, buckets: map[string]driver.Collection{}}
 	ctx := context.Background()
 	for _, path := range []util.FullPath{"/dir/file", "/buckets/my.bucket/file"} {
-		if _, err := store.extractBucketCollection(ctx, path); err != nil {
+		if _, err := store.extractBucketCollection(ctx, path, true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -148,6 +157,40 @@ func TestUnfinishedCollectionIsNotKept(t *testing.T) {
 	}
 	if database.looked != 2 {
 		t.Error("the collection is used without its TTL index")
+	}
+}
+
+// Any name can be read or deleted from, which makes no collection for it and no
+// index in a collection of someone else.
+func TestOnlyWritesMakeTheCollectionOfABucket(t *testing.T) {
+	database := &transactionDatabase{names: []string{"audit", "on_disk"}}
+	store := &ArangodbStore{database: database, buckets: map[string]driver.Collection{}}
+	ctx := context.Background()
+	for _, bucket := range []string{"unknown", "audit"} {
+		path := util.FullPath("/buckets/" + bucket + "/dir/file")
+		if _, err := store.FindEntry(ctx, path); err != filer_pb.ErrNotFound {
+			t.Errorf("find in %s: %v", bucket, err)
+		}
+		if names := listNames(t, store, util.FullPath("/buckets/"+bucket), ""); len(names) != 0 {
+			t.Errorf("listed %v in %s", names, bucket)
+		}
+		if err := store.DeleteEntry(ctx, path); err != nil {
+			t.Errorf("delete in %s: %v", bucket, err)
+		}
+		if err := store.DeleteFolderChildren(ctx, "/buckets/"+util.FullPath(bucket)+"/dir"); err != nil {
+			t.Errorf("delete a folder in %s: %v", bucket, err)
+		}
+		store.OnBucketDeletion(bucket)
+	}
+	if len(database.names) != 2 || len(database.indices) != 0 || len(store.buckets) != 0 {
+		t.Errorf("collections %v, indices made in %v, kept %v", database.names, database.indices, store.buckets)
+	}
+
+	if c, err := store.extractBucketCollection(ctx, "/buckets/on.disk/file", false); err != nil || c.Name() != "on_disk" {
+		t.Errorf("a bucket on disk: %v", err)
+	}
+	if _, err := store.extractBucketCollection(ctx, "/buckets/new/file", true); err != nil || !slices.Contains(database.names, "new") {
+		t.Errorf("the first write: %v", err)
 	}
 }
 

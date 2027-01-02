@@ -628,6 +628,12 @@ func (store *PostgresStore) replaceUser(ctx context.Context, username string, re
 	if read != nil && !proto.Equal(read, current) {
 		return current, nil
 	}
+	if newName := identity.Name; newName != "" && newName != username {
+		if err := renameUser(ctx, tx, username, newName); err != nil {
+			return nil, err
+		}
+		username = newName
+	}
 
 	var accountDataJSON []byte
 	if identity.Account != nil {
@@ -751,6 +757,19 @@ func (store *PostgresStore) RenameUser(ctx context.Context, oldName, newName str
 	}
 	defer tx.Rollback()
 
+	if err := renameUser(ctx, tx, oldName, newName); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		glog.Errorf("credential postgres: RenameUser commit failed %s -> %s: %v", oldName, newName, err)
+		return fmt.Errorf("failed to commit rename %s -> %s: %w", oldName, newName, err)
+	}
+
+	glog.V(0).Infof("credential postgres: RenameUser %s -> %s", oldName, newName)
+	return nil
+}
+
+func renameUser(ctx context.Context, tx *sql.Tx, oldName, newName string) error {
 	// Refuse if oldName is missing or newName already exists, so the
 	// caller surfaces a recognisable error instead of a constraint
 	// violation midway through.
@@ -770,6 +789,10 @@ func (store *PostgresStore) RenameUser(ctx context.Context, oldName, newName str
 		 SELECT $1, email, account_data, actions, policy_names, certificates, disabled, tags, created_at, CURRENT_TIMESTAMP
 		 FROM users WHERE username = $2`,
 		newName, oldName); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return credential.ErrUserAlreadyExists
+		}
 		return fmt.Errorf("failed to insert renamed user %s: %w", newName, err)
 	}
 
@@ -787,13 +810,6 @@ func (store *PostgresStore) RenameUser(ctx context.Context, oldName, newName str
 		"DELETE FROM users WHERE username = $1", oldName); err != nil {
 		return fmt.Errorf("failed to drop old user %s: %w", oldName, err)
 	}
-
-	if err := tx.Commit(); err != nil {
-		glog.Errorf("credential postgres: RenameUser commit failed %s -> %s: %v", oldName, newName, err)
-		return fmt.Errorf("failed to commit rename %s -> %s: %w", oldName, newName, err)
-	}
-
-	glog.V(0).Infof("credential postgres: RenameUser %s -> %s", oldName, newName)
 	return nil
 }
 

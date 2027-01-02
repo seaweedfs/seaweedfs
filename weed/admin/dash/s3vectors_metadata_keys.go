@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	adminplugin "github.com/seaweedfs/seaweedfs/weed/admin/plugin"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
@@ -248,6 +249,10 @@ func (s *AdminServer) dispatchMetadataIndexJob(bucket, index, key, action string
 			"key":      {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: key}},
 			"action":   {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: action}},
 		},
+	}
+	if s.clusterServer != nil {
+		job.Labels = map[string]string{adminplugin.FilerGroupLabel: s.filerGroup}
+		job.DedupeKey = s.filerGroup + "|" + job.DedupeKey
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)

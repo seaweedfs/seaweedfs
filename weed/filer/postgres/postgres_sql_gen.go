@@ -109,6 +109,10 @@ func (gen *SqlGenPostgres) GetSqlDeleteFolderChildren(tableName string, dir stri
 	return fmt.Sprintf(`DELETE FROM "%s" WHERE dirhash=$1 AND directory=$2`, tableIdent(tableName)), []interface{}{util.HashStringToLong(dir), dir}
 }
 
+func (gen *SqlGenPostgres) GetSqlDeleteAll(tableName string) string {
+	return fmt.Sprintf(`DELETE FROM "%s"`, tableIdent(tableName))
+}
+
 func (gen *SqlGenPostgres) GetSqlDeleteInodePointers(kvTable, bucketTable string, pointer []byte) (string, []interface{}) {
 	return fmt.Sprintf(`DELETE FROM "%s" WHERE dirhash BETWEEN $1 AND $2 AND meta=$3 AND (dirhash,name) IN (SELECT dirhash,name FROM "%s" WHERE dirhash BETWEEN $1 AND $2)`, tableIdent(kvTable), tableIdent(bucketTable)),
 		[]interface{}{abstract_sql.InodeRowMinHash, abstract_sql.InodeRowMaxHash, pointer}

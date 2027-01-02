@@ -124,6 +124,10 @@ previous_key = ""
 # - f.e. the S3 API Shim generates the JWT
 # - the Filer server validates the JWT on writing
 # NOTE: This key is ALSO used as a fallback signing key for S3 STS if s3.iam.config does not specify a signingKey.
+#       It needs at least 16 characters for that. With a shorter one the sessions are signed with the SSE-S3 key
+#       or a key that the filer keeps, at the start and after a reload.
+#       The sessions follow a reload then: those signed with key or previous_key go on, and others end.
+#       When rotating, clear previous_key only after the longest session has expired.
 # NOTE: This key also gates the filer IAM gRPC service (CreateUser, PutPolicy,
 #       CreateAccessKey, ...). When set, every IAM RPC must carry a Bearer
 #       token signed with this key in its "authorization" gRPC metadata; mint
@@ -230,7 +234,8 @@ allowed_server_wildcard_domain = ""  # .mycompany.com
 # certificate). The probe can check that the port serves and that the server
 # certificate is valid, but any other RPC is refused with PermissionDenied. The
 # names need no place in allowed_commonNames, and a name listed here stays
-# confined even if it is.
+# confined even if it is. So does a certificate whose common name is in a string
+# type that the server cannot decode, e.g. UniversalString.
 health_check_commonNames = ""   # comma-separated, e.g. "blackbox-exporter"
 
 # Volume server gRPC options (server-side)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 
 	"github.com/twmb/avro"
 	"github.com/twmb/avro/atype"
@@ -39,27 +40,34 @@ const (
 var errManifestTooLarge = errors.New("too large once decoded")
 
 // CheckManifestDecodedSize returns an error if decoding a manifest or manifest
-// list takes more than about limit bytes of memory.
+// list takes more than about limit bytes of memory, or one record more than an
+// eighth of that: a reader that handles one record at a time still holds all
+// of that record.
 //
 // The stored size does not tell: blocks are compressed, and the writer's own
 // schema can make a record as small as a few bytes, or expand without end. The
 // Avro readers bound one block only, and running out of memory ends the
 // process.
 func CheckManifestDecodedSize(data []byte, limit int64) error {
+	_, err := manifestDecodedSize(data, limit)
+	return err
+}
+
+func manifestDecodedSize(data []byte, limit int64) (int64, error) {
 	metadata, pos, err := readAvroFileMetadata(data)
 	if err != nil {
-		return fmt.Errorf("read avro header: %w", err)
+		return 0, fmt.Errorf("read avro header: %w", err)
 	}
 	schemaJSON := metadata["avro.schema"]
 	if len(schemaJSON) > maxManifestSchemaSize || len(metadata["partition-spec"]) > maxManifestPartitionSpecSize {
-		return fmt.Errorf("avro header: %w", errManifestTooLarge)
+		return 0, fmt.Errorf("avro header: %w", errManifestTooLarge)
 	}
 	if err := checkAvroSchemaJSON(json.NewDecoder(bytes.NewReader(schemaJSON)), "", 0); err != nil {
-		return fmt.Errorf("avro schema: %w", err)
+		return 0, fmt.Errorf("avro schema: %w", err)
 	}
 	schema, err := avro.Parse(string(schemaJSON))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	root := schema.Root()
 
@@ -72,54 +80,88 @@ func CheckManifestDecodedSize(data []byte, limit int64) error {
 		codec = ocf.SnappyCodec()
 	case "zstandard":
 		if codec, err = ocf.ZstdCodec(nil, nil); err != nil {
-			return err
+			return 0, err
 		}
 		defer codec.Close()
 	default:
-		return fmt.Errorf("unknown avro codec %.32q", name)
+		return 0, fmt.Errorf("unknown avro codec %.32q", name)
 	}
 
 	budget := manifestBudget(limit)
 	// Past the zero count that closes the metadata.
 	if _, pos, err = readAvroLong(data, pos); err != nil {
-		return err
+		return 0, err
 	}
 	for pos += avroSyncMarkerSize; pos < len(data); pos += avroSyncMarkerSize {
 		var count int64
 		var block []byte
 		if count, pos, err = readAvroLong(data, pos); err != nil {
-			return err
+			return 0, err
 		}
 		if block, pos, err = readAvroBytes(data, pos); err != nil {
-			return err
+			return 0, err
 		}
 		if count < 0 {
-			return fmt.Errorf("avro block count %d is negative", count)
+			return 0, fmt.Errorf("avro block count %d is negative", count)
 		}
 		if codec != nil && count > 0 {
 			if block, err = codec.(ocf.BoundedDecompressor).DecompressBounded(block, min(limit, maxManifestBlockSize)); err != nil {
-				return err
+				return 0, err
 			}
 		}
 		if err = budget.charge(int64(len(block))); err != nil {
-			return err
+			return 0, err
 		}
 		for blockPos := 0; count > 0; count-- {
+			before, start := budget, blockPos
 			if err = budget.charge(manifestRecordCost); err != nil {
-				return err
+				return 0, err
 			}
 			if blockPos, err = budget.skip(root, block, blockPos, manifestValueCost); err != nil {
-				return err
+				return 0, err
+			}
+			if int64(before-budget)+int64(blockPos-start) > limit/8 {
+				return 0, fmt.Errorf("avro record: %w", errManifestTooLarge)
 			}
 		}
 	}
-	return nil
+	return limit - int64(budget), nil
 }
 
-// checkManifestExpansion applies to readers that have to accept the manifests
-// of very large tables.
-func checkManifestExpansion(data []byte) error {
-	return CheckManifestDecodedSize(data, max(minManifestDecodeLimit, maxManifestDecodeFactor*int64(len(data))))
+// manifestDecodeLimit is for readers that have to accept the manifests of very
+// large tables.
+func manifestDecodeLimit(stored int64) int64 {
+	return max(minManifestDecodeLimit, maxManifestDecodeFactor*stored)
+}
+
+// ManifestReader reads manifests and manifest lists whose entries are kept
+// together, and limits what all of them take once decoded. The zero value is
+// ready to use.
+type ManifestReader struct {
+	seen            map[uint64]struct{}
+	stored, decoded int64
+}
+
+var manifestHashSeed = maphash.MakeSeed()
+
+func (r *ManifestReader) check(data []byte) error {
+	size, err := manifestDecodedSize(data, manifestDecodeLimit(int64(len(data))))
+	if err != nil {
+		return err
+	}
+	// A file that is listed many times is stored once.
+	hash := maphash.Bytes(manifestHashSeed, data)
+	if _, ok := r.seen[hash]; !ok {
+		if r.seen == nil {
+			r.seen = make(map[uint64]struct{})
+		}
+		r.seen[hash] = struct{}{}
+		r.stored += int64(len(data))
+	}
+	if r.decoded += size; r.decoded > manifestDecodeLimit(r.stored) {
+		return fmt.Errorf("with the %d files read before: %w", len(r.seen)-1, errManifestTooLarge)
+	}
+	return nil
 }
 
 // checkAvroSchemaJSON reads one JSON value and refuses what makes a short

@@ -33,12 +33,13 @@ import (
 // that misses without asking the remote, as -remoteLazyFetch=false does.
 type mountFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	mu      sync.Mutex
-	entries map[util.FullPath]*filer_pb.Entry
-	remote  *objectRemote
-	fetches []string // the misses -remoteLazyFetch would have asked the remote for
-	lists   []string
-	refused []string // the names of files whose create, update and delete fail
+	mu        sync.Mutex
+	entries   map[util.FullPath]*filer_pb.Entry
+	remote    *objectRemote
+	fetches   []string // the misses -remoteLazyFetch would have asked the remote for
+	lists     []string
+	refused   []string // the names of files whose create, update and delete fail
+	writeOnce bool     // why they fail
 }
 
 func (f *mountFiler) children(dir string) (children []*filer_pb.Entry) {
@@ -121,6 +122,9 @@ func (f *mountFiler) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTr
 		}
 	}
 	if slices.Contains(f.refused, deletion.Name) {
+		if f.writeOnce {
+			return &filer_pb.ObjectTransactionResponse{Error: "mutation 0: read only", ErrorCode: filer_pb.FilerError_READ_ONLY}, nil
+		}
 		return &filer_pb.ObjectTransactionResponse{Error: "mutation 0: read-only store"}, nil
 	}
 	if !deletion.IsRecursive && len(f.children(string(path))) > 0 {
@@ -696,6 +700,20 @@ func TestSyncReportsAFileThatIsNotDeleted(t *testing.T) {
 			var out strings.Builder
 			require.ErrorContains(t, run(newFsDuTestCommandEnv(t, fake), &out, loc, conf, true), "delete /mnt/f: mutation 0: read-only store", out.String())
 			require.Equal(t, "v1 [cached v1]", fake.see("/mnt/f"), out.String())
+		})
+	}
+}
+
+func TestSyncGoesOnAfterAWriteOnceFile(t *testing.T) {
+	for command, run := range mountSyncs {
+		t.Run(command, func(t *testing.T) {
+			fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{"/mnt/f": mountedFile("v1", "cached v1"), "/mnt/g": mountedFile("v1")}, map[string]string{})
+			fake.refused, fake.writeOnce = []string{"f"}, true
+			var out strings.Builder
+			require.NoError(t, run(newFsDuTestCommandEnv(t, fake), &out, loc, conf, true), out.String())
+			require.Contains(t, out.String(), "write-once")
+			require.Equal(t, "v1 [cached v1]", fake.see("/mnt/f"), out.String())
+			require.Equal(t, "none", fake.see("/mnt/g"), out.String())
 		})
 	}
 }

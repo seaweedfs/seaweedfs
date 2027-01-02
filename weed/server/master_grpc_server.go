@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"slices"
 	"sync"
@@ -11,8 +12,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
-
-	"github.com/seaweedfs/seaweedfs/weed/cluster/maintenance"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/server/constants"
@@ -509,6 +508,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			GrpcPort:   uint32(dn.GrpcPort),
 		}
 		var removed []storage.VolumeInfo
+		var warmupReport topology.WarmupReport
 		if len(heartbeat.NewVolumes) > 0 {
 			stats.MasterReceivedHeartbeatCounter.WithLabelValues("newVolumes").Inc()
 		}
@@ -572,7 +572,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				}
 				removed = append(removed, v)
 			}
-			ms.Topo.NoteWarmupReport(warmupTerm, dn, topology.WarmupVolumes)
+			warmupReport |= topology.WarmupVolumes
 		}
 
 		// A full volume list is the heartbeat section that settles what a
@@ -613,10 +613,15 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				}
 				message.DeletedEcVids = append(message.DeletedEcVids, uint32(s.VolumeId))
 			}
-			ms.Topo.NoteWarmupReport(warmupTerm, dn, topology.WarmupEcShards)
+			warmupReport |= topology.WarmupEcShards
 		}
 		ms.Topo.SetStalledDisks(dn, heartbeat.DiskTags)
 		ms.broadcastNodeChanges(message, dn, removed)
+		// After the broadcast: clients hear of the volumes before they hear
+		// that the warm-up is over.
+		if warmupReport != 0 {
+			ms.Topo.NoteWarmupReport(warmupTerm, dn, warmupReport)
+		}
 		dn.ReportLock.Unlock()
 
 		// Checked after everything the heartbeat carried has been applied, so a
@@ -737,6 +742,7 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 	if req.ClientType == cluster.S3Type {
 		ms.Cluster.SetLancePort(req.FilerGroup, peerAddress, req.LancePort, req.LanceTls)
 		ms.Cluster.SetS3Endpoint(req.FilerGroup, peerAddress, req.S3Endpoint)
+		ms.Cluster.SetS3Port(req.FilerGroup, peerAddress, req.S3Port, req.S3Tls)
 	}
 	ms.updateLockRing(req, peerAddress)
 	ms.clusterNodeLock.Unlock()
@@ -800,6 +806,21 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 		return sendErr
 	}
 
+	// Not part of a pulse, which older clients only know by its being empty.
+	toldWarmedUp := req.ClientType != cluster.MasterType
+	tellWarmedUp := func() error {
+		// What was learned in the warm-up is queued by the time it is over, so
+		// the queue is looked at last.
+		if toldWarmedUp || !ms.Topo.IsLeader() || !ms.Topo.WarmedUp() || len(messageChan) > 0 {
+			return nil
+		}
+		toldWarmedUp = true
+		return stream.Send(&master_pb.KeepConnectedResponse{WarmedUp: true})
+	}
+	if sendErr := tellWarmedUp(); sendErr != nil {
+		return sendErr
+	}
+
 	go func() {
 		for {
 			message, err := stream.Recv()
@@ -852,6 +873,10 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 				glog.V(0).Infof("=> client %v: %v", clientName, err)
 				return err
 			}
+			if err := tellWarmedUp(); err != nil {
+				glog.V(0).Infof("=> client %v: %v", clientName, err)
+				return err
+			}
 		case <-ticker.C:
 			// Ahead of a redirect, which the client follows without
 			// forgetting its view.
@@ -872,6 +897,10 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 			// answering (a stopped process, a hung host) until gRPC keepalive
 			// gives up on the connection, more than a minute later.
 			if err := stream.Send(&master_pb.KeepConnectedResponse{}); err != nil {
+				glog.V(0).Infof("=> client %v: %v", clientName, err)
+				return err
+			}
+			if err := tellWarmedUp(); err != nil {
 				glog.V(0).Infof("=> client %v: %v", clientName, err)
 				return err
 			}
@@ -1117,10 +1146,8 @@ func (ms *MasterServer) GetMasterConfiguration(ctx context.Context, req *master_
 	// MIGRATION: expose maintenance scripts for admin server seeding. Remove after March 2027.
 	v := util.GetViper()
 	maintenanceScripts := v.GetString("master.maintenance.scripts")
-	maintenanceSleepMinutes := v.GetInt("master.maintenance.sleep_minutes")
-	if maintenanceSleepMinutes <= 0 {
-		maintenanceSleepMinutes = maintenance.DefaultMaintenanceSleepMinutes
-	}
+	// Whole minutes only: a fraction is rounded up, or half a minute would be none.
+	maintenanceSleepMinutes := math.Ceil(adminScriptsSleep(v).Minutes())
 
 	resp := &master_pb.GetMasterConfigurationResponse{
 		MetricsAddress:          ms.option.MetricsAddress,

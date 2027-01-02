@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
@@ -148,7 +150,16 @@ func newProxyTestHTTPServer(t *testing.T, handler http.Handler) *httptest.Server
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := &httptest.Server{Listener: listener, Config: &http.Server{Handler: handler}}
+	// A gRPC client of an earlier test may redial this port, and net/http hands
+	// its HTTP/2 preface to the handler as a PRI request.
+	requestsOnly := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PRI" {
+			w.WriteHeader(http.StatusHTTPVersionNotSupported)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
+	server := &httptest.Server{Listener: listener, Config: &http.Server{Handler: requestsOnly}}
 	server.Start()
 	t.Cleanup(server.Close)
 	return server
@@ -292,6 +303,32 @@ func TestProxyReqToTargetServerPreservesMethodAndResponse(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The answer of a server that breaks off must not reach the client as a shorter
+// file. A compressed one is decompressed on the way, and has no length then.
+func TestProxiedReadThatBreaksOffFails(t *testing.T) {
+	const volumeID = "849300114"
+	content := make([]byte, 256*1024)
+	rand.New(rand.NewSource(1)).Read(content)
+	compressed, err := util.GzipData(content)
+	require.NoError(t, err)
+	peer := newProxyTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(len(compressed)))
+		_, _ = w.Write(compressed[:len(compressed)/2])
+		panic(http.ErrAbortHandler)
+	}))
+	vs := newProxyTestVolumeServer(t, volumeID, []*master_pb.Location{{Url: strings.TrimPrefix(peer.URL, "http://")}}, nil)
+	front := newProxyTestHTTPServer(t, http.HandlerFunc(vs.proxyReqToTargetServer))
+
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	defer client.CloseIdleConnections()
+	response, err := client.Get(front.URL + "/" + volumeID + ",abcdef")
+	require.NoError(t, err)
+	defer response.Body.Close()
+	got, err := io.ReadAll(response.Body)
+	require.Error(t, err, "status %d, the client takes %d of %d bytes for the whole file", response.StatusCode, len(got), len(content))
 }
 
 func TestProxyReqToTargetServerSkipsInvalidLocation(t *testing.T) {
@@ -886,4 +923,41 @@ func TestGetOrHeadHandlerLocal404Headers(t *testing.T) {
 			t.Errorf("a local-mode server not holding the volume: X-Volume-Not-Local = %q, want %q", got, "true")
 		}
 	})
+}
+
+// Data that expands past what the server holds in memory is refused, and a
+// client that takes gzip gets it as it is stored.
+func TestReadOfDataThatExpandsTooMuch(t *testing.T) {
+	vs := newUploadLimitVolumeServer(0, 0, 0)
+	vs.store = newTraversalTestStore(t.TempDir())
+	t.Cleanup(vs.store.Close)
+	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+	require.NoError(t, err)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+
+	member, err := util.GzipData(make([]byte, 64<<20))
+	require.NoError(t, err)
+	data := bytes.Repeat(member, 33)
+	for i, manifest := range []bool{false, true} {
+		fid := needle.NewFileId(1, uint64(i+1), 1)
+		n := &needle.Needle{Id: fid.Key, Cookie: fid.Cookie, Data: data, Checksum: needle.NewCRC(data)}
+		n.SetIsCompressed()
+		if manifest {
+			n.SetIsChunkManifest()
+		}
+		isUnchanged, err := vs.store.WriteVolumeNeedle(1, n, true, false)
+		require.NoError(t, err)
+		require.False(t, isUnchanged)
+
+		r := httptest.NewRequest(http.MethodGet, "/"+fid.String(), nil)
+		w := httptest.NewRecorder()
+		vs.GetOrHeadHandler(w, r)
+		require.Equal(t, http.StatusRequestEntityTooLarge, w.Code, "manifest %v", manifest)
+
+		r.Header.Set("Accept-Encoding", "gzip")
+		w = httptest.NewRecorder()
+		vs.GetOrHeadHandler(w, r)
+		require.Equal(t, http.StatusOK, w.Code, "manifest %v", manifest)
+		require.True(t, bytes.Equal(data, w.Body.Bytes()), "manifest %v", manifest)
+	}
 }

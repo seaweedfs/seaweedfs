@@ -2,7 +2,6 @@ package iceberg
 
 import (
 	"encoding/json"
-	"slices"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
@@ -116,10 +115,10 @@ func mergeMappedFields(existing, derived []iceberg.MappedField) []iceberg.Mapped
 	for i := range existing {
 		byID[existing[i].ID()] = &existing[i]
 	}
-	nameOwner := make(map[string]int)
+	taken := make(map[string]bool)
 	for _, d := range derived {
 		for _, name := range d.Names {
-			nameOwner[name] = d.ID()
+			taken[name] = true
 		}
 	}
 	for i := range derived {
@@ -127,13 +126,13 @@ func mergeMappedFields(existing, derived []iceberg.MappedField) []iceberg.Mapped
 		if !ok {
 			continue
 		}
+		// iceberg-go lets fields share an id of zero or below: only the first
+		// of them takes the stored names.
+		delete(byID, derived[i].ID())
 		for _, name := range prior.Names {
-			if ownerID, taken := nameOwner[name]; taken && ownerID != derived[i].ID() {
-				continue
-			}
-			if !slices.Contains(derived[i].Names, name) {
+			if !taken[name] {
 				derived[i].Names = append(derived[i].Names, name)
-				nameOwner[name] = derived[i].ID()
+				taken[name] = true
 			}
 		}
 		derived[i].Fields = mergeMappedFields(prior.Fields, derived[i].Fields)

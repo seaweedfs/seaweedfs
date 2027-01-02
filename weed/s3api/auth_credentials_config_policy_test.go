@@ -15,8 +15,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -63,7 +65,10 @@ func newConfigPolicyTest(t *testing.T, config, iamConfig string) *configPolicyTe
 	mgr, err := loadIAMManagerFromConfig(option.IamConfig, func() string { return filerAddress.Load().(string) }, func() string { return "test-signing-key-32-characters!!" })
 	require.NoError(t, err)
 	filerAddress.Store("filer:8888")
-	mgr.SetFilerClient((&policyFiler{}).withFilerClient)
+	filer := s3tablestest.Start(t)
+	mgr.SetFilerClient(func(_ context.Context, _ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+		return fn(filer.Client)
+	})
 	access.SetIAMIntegration(NewS3IAMIntegration(mgr, ""))
 	return &configPolicyTest{t, option, access, mgr, NewEmbeddedIamApi(access.credentialManager, access, false)}
 }

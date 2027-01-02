@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -24,6 +25,7 @@ type stuckTestServer struct {
 	trimTestVolumeServer
 	readonlyErr, writableErr error
 	saved                    *volume_server_pb.VolumeInfo
+	diskLow                  bool
 	frozen, reopened         atomic.Bool
 	lastMark                 atomic.Pointer[volume_server_pb.VolumeMarkReadonlyRequest]
 }
@@ -42,6 +44,10 @@ func (s *stuckTestServer) VolumeMarkWritable(context.Context, *volume_server_pb.
 // the move compares the replicas' vacuum records before it completes
 func (s *stuckTestServer) ReadVolumeFileStatus(context.Context, *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
 	return &volume_server_pb.ReadVolumeFileStatusResponse{VolumeInfo: s.saved}, nil
+}
+
+func (s *stuckTestServer) VacuumVolumeCheck(context.Context, *volume_server_pb.VacuumVolumeCheckRequest) (*volume_server_pb.VacuumVolumeCheckResponse, error) {
+	return &volume_server_pb.VacuumVolumeCheckResponse{DiskSpaceLow: s.diskLow}, nil
 }
 
 // locatingMaster also tells its clients where volume 7 is.
@@ -134,6 +140,56 @@ func TestTierMoveKeepsASavedReadonlyMark(t *testing.T) {
 	}
 }
 
+// A mark saved with volume.mark is saved again by the commands that lift it for a repair. A volume that is
+// read-only for the low space on its disk is repaired as far as that goes, and gets no mark.
+func TestRepairsKeepASavedReadonlyMark(t *testing.T) {
+	for name, repair := range map[string]func(env *CommandEnv, sealed *master_pb.DataNodeInfo) error{
+		"volume.check.disk": func(env *CommandEnv, _ *master_pb.DataNodeInfo) error {
+			return (&commandVolumeCheckDisk{}).Do([]string{"-volumeId=7", "-slow", "-fixReadOnly", "-apply"}, env, io.Discard)
+		},
+		"volume.fsck": func(env *CommandEnv, sealed *master_pb.DataNodeInfo) error {
+			no := false
+			c := &commandVolumeFsck{env: env, writer: io.Discard, forcePurging: &no, verbose: &no}
+			return c.purgeOneVolume(7, map[string]int{"7,0100000007": 2}, 2, []VInfo{{server: pb.NewServerAddressFromDataNode(sealed), isReadOnly: true}})
+		},
+	} {
+		for state, sealed := range map[string]*stuckTestServer{
+			"no deletes":     {saved: &volume_server_pb.VolumeInfo{ReadOnly: true}},
+			"can delete":     {saved: &volume_server_pb.VolumeInfo{ReadOnly: true, ReadOnlyCanDelete: true}},
+			"low disk space": {diskLow: true},
+		} {
+			t.Run(name+", "+state, func(t *testing.T) {
+				sealedNode := startConfigureReplicationTestVolumeServer(t, sealed, 7)
+				for _, disk := range sealedNode.DiskInfos {
+					disk.VolumeInfos[0].ReadOnly, disk.VolumeInfos[0].ReadOnlyCanDelete = true, sealed.saved.GetReadOnlyCanDelete()
+				}
+				otherNode := startConfigureReplicationTestVolumeServer(t, &stuckTestServer{}, 7)
+				_, topology := configureReplicationTestEnv(sealedNode, otherNode)
+				master := &locatingMaster{fsckIndexMaster{topology: topology}, []*master_pb.DataNodeInfo{sealedNode, otherNode}}
+				master.leader = startFakeDiscoveryMaster(t, master)
+				env, cancel := discoveryEnv(master.leader, 3*time.Second)
+				defer cancel()
+				env.SetNoLock(true)
+				require.Eventually(t, func() bool {
+					locations, _ := env.MasterClient.GetLocationsClone(7)
+					return len(locations) == 2
+				}, 3*time.Second, 10*time.Millisecond)
+
+				require.NoError(t, repair(env, sealedNode))
+
+				if sealed.diskLow {
+					assert.Nil(t, sealed.lastMark.Load(), "a mark would outlast the low space")
+					return
+				}
+				assert.True(t, sealed.reopened.Load())
+				require.NotNil(t, sealed.lastMark.Load())
+				assert.True(t, sealed.lastMark.Load().Persist, "a restart must not open the volume")
+				assert.Equal(t, sealed.saved.ReadOnlyCanDelete, sealed.lastMark.Load().CanDelete)
+			})
+		}
+	}
+}
+
 // failingUploadTestServer fails the upload, and then cannot reopen the volume.
 type failingUploadTestServer struct{ tierUploadVolumeServer }
 
@@ -160,14 +216,24 @@ func TestTierUploadReportsAReplicaLeftReadonly(t *testing.T) {
 }
 
 // mergeTestServer takes part in a merge of volume 7, which holds one needle.
-type mergeTestServer struct{ stuckTestServer }
+// It is read-only if that is saved, and markedAfterCopy once it is marked again after the merged copy came.
+type mergeTestServer struct {
+	stuckTestServer
+	copyErr                 error
+	copied, markedAfterCopy atomic.Bool
+}
+
+func (s *mergeTestServer) VolumeMarkReadonly(ctx context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
+	s.markedAfterCopy.Store(s.copied.Load())
+	return s.stuckTestServer.VolumeMarkReadonly(ctx, req)
+}
 
 func (s *mergeTestServer) AllocateVolume(context.Context, *volume_server_pb.AllocateVolumeRequest) (*volume_server_pb.AllocateVolumeResponse, error) {
 	return &volume_server_pb.AllocateVolumeResponse{}, nil
 }
 
 func (s *mergeTestServer) VolumeStatus(context.Context, *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
-	return &volume_server_pb.VolumeStatusResponse{FileCount: 1}, nil
+	return &volume_server_pb.VolumeStatusResponse{FileCount: 1, IsReadOnly: s.saved.GetReadOnly()}, nil
 }
 
 func (s *mergeTestServer) VolumeTailSender(*volume_server_pb.VolumeTailSenderRequest, volume_server_pb.VolumeServer_VolumeTailSenderServer) error {
@@ -175,7 +241,8 @@ func (s *mergeTestServer) VolumeTailSender(*volume_server_pb.VolumeTailSenderReq
 }
 
 func (s *mergeTestServer) VolumeCopy(*volume_server_pb.VolumeCopyRequest, volume_server_pb.VolumeServer_VolumeCopyServer) error {
-	return nil
+	s.copied.Store(true)
+	return s.copyErr
 }
 
 func TestVolumeMergeReportsAReplicaLeftReadonly(t *testing.T) {
@@ -214,4 +281,46 @@ func TestVolumeMergeReopensReplicasWhenTheFreezeFails(t *testing.T) {
 	assert.ErrorContains(t, err, "master unreachable")
 	assert.True(t, failing.reopened.Load(), "the replica that failed the freeze may be half-marked")
 	assert.Equal(t, other.frozen.Load(), other.reopened.Load())
+}
+
+// The merged copy takes the place of the files that a mark of volume.mark is saved in.
+func TestVolumeMergeKeepsASavedReadonlyMark(t *testing.T) {
+	sealed := &mergeTestServer{stuckTestServer: stuckTestServer{saved: &volume_server_pb.VolumeInfo{ReadOnly: true, ReadOnlyCanDelete: true}}}
+	open := &mergeTestServer{}
+	sealedNode := startConfigureReplicationTestVolumeServer(t, sealed, 7)
+	openNode := startConfigureReplicationTestVolumeServer(t, open, 7)
+	spare := startConfigureReplicationTestVolumeServer(t, &mergeTestServer{})
+	_, topology := configureReplicationTestEnv(sealedNode, openNode, spare)
+	master := &fsckIndexMaster{topology: topology}
+	master.leader = startFakeDiscoveryMaster(t, master)
+	env, cancel := discoveryEnv(master.leader, 3*time.Second)
+	defer cancel()
+	env.SetNoLock(true)
+
+	require.NoError(t, (&commandVolumeMerge{}).Do([]string{"-volumeId=7", "-noLock"}, env, io.Discard))
+
+	assert.True(t, sealed.markedAfterCopy.Load(), "the copy is writable")
+	assert.True(t, sealed.lastMark.Load().Persist && sealed.lastMark.Load().CanDelete)
+	assert.False(t, open.markedAfterCopy.Load())
+}
+
+// A re-run finds no mark on a replica that already has the merged copy, or that lost its files to a failed one.
+func TestVolumeMergeNamesTheReadonlyMarksItLost(t *testing.T) {
+	broken := errors.New("disk is broken")
+	saved := &volume_server_pb.VolumeInfo{ReadOnly: true}
+	notMarked := startConfigureReplicationTestVolumeServer(t, &mergeTestServer{stuckTestServer: stuckTestServer{saved: saved, readonlyErr: broken}}, 7)
+	notCopied := startConfigureReplicationTestVolumeServer(t, &mergeTestServer{stuckTestServer: stuckTestServer{saved: &volume_server_pb.VolumeInfo{ReadOnly: true, ReadOnlyCanDelete: true}}, copyErr: errors.New("no space")}, 7)
+	spare := startConfigureReplicationTestVolumeServer(t, &mergeTestServer{})
+	_, topology := configureReplicationTestEnv(notMarked, notCopied, spare)
+	master := &fsckIndexMaster{topology: topology}
+	master.leader = startFakeDiscoveryMaster(t, master)
+	env, cancel := discoveryEnv(master.leader, 3*time.Second)
+	defer cancel()
+	env.SetNoLock(true)
+
+	err := (&commandVolumeMerge{}).Do([]string{"-volumeId=7", "-noLock"}, env, io.Discard)
+
+	assert.ErrorContains(t, err, "no space")
+	assert.ErrorContains(t, err, "volume 7 was marked -readonlyCanDelete on "+notCopied.Id)
+	assert.ErrorContains(t, err, "volume 7 was marked -readonly on "+notMarked.Id)
 }

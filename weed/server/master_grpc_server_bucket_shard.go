@@ -100,6 +100,12 @@ func (ms *MasterServer) leadBucketShards() (term uint64, err error) {
 	if ms.forgetsBucketShards || ms.Topo.IsMetaReadOnly() {
 		return 0, status.Error(codes.FailedPrecondition, "bucket shards need a master that keeps its state")
 	}
+	return ms.leadTerm()
+}
+
+// leadTerm returns an error unless this master leads and has applied what
+// earlier leaders stored.
+func (ms *MasterServer) leadTerm() (term uint64, err error) {
 	if !ms.Topo.IsLeaderAndCanRead() {
 		return 0, raft.NotLeaderError
 	}
@@ -153,7 +159,11 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 func (ms *MasterServer) changeBucketShards(ctx context.Context) (term uint64, err error) {
 	term, err = ms.leadBucketShards()
 	if err == nil && ms.Topo.BucketShards.Version() == 0 {
-		if err = ms.checkMastersKeepBucketShards(ctx); err != nil {
+		err = ms.checkOtherMasters(ctx, "bucket shards", func(ctx context.Context, client master_pb.SeaweedClient) error {
+			_, err := client.LookupBucketShard(ctx, &master_pb.LookupBucketShardRequest{})
+			return err
+		})
+		if err != nil {
 			err = status.Error(codes.FailedPrecondition, err.Error())
 		}
 	}
@@ -389,9 +399,10 @@ func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.Le
 	return resp, nil
 }
 
-// checkMastersKeepBucketShards runs before the first shard is stored: a master
-// of an earlier version drops shards from the raft log.
-func (ms *MasterServer) checkMastersKeepBucketShards(ctx context.Context) error {
+// checkOtherMasters runs before the first change of a table is stored: a master
+// of an earlier version drops it from the raft log. ask gets an answer only from
+// one that knows the table.
+func (ms *MasterServer) checkOtherMasters(ctx context.Context, table string, ask func(context.Context, master_pb.SeaweedClient) error) error {
 	masters, err := ms.RaftListClusterServers(ctx, &master_pb.RaftListClusterServersRequest{})
 	if err != nil {
 		return err
@@ -403,11 +414,10 @@ func (ms *MasterServer) checkMastersKeepBucketShards(ctx context.Context) error 
 		err := pb.WithGrpcClient(ctx, false, 0, func(conn *grpc.ClientConn) error {
 			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			_, err := master_pb.NewSeaweedClient(conn).LookupBucketShard(ctx, &master_pb.LookupBucketShardRequest{})
-			return err
+			return ask(ctx, master_pb.NewSeaweedClient(conn))
 		}, master.Address, false, ms.grpcDialOption)
 		if err != nil && !strings.Contains(err.Error(), raft.NotLeaderError.Error()) {
-			return fmt.Errorf("master %s does not keep bucket shards: %w", master.Id, err)
+			return fmt.Errorf("master %s does not keep %s: %w", master.Id, table, err)
 		}
 	}
 	return nil

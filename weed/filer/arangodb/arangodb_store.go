@@ -194,7 +194,7 @@ func (store *ArangodbStore) InsertEntry(ctx context.Context, entry *filer.Entry)
 		model.Ttl = ""
 	}
 
-	targetCollection, err := store.extractBucketCollection(ctx, entry.FullPath)
+	targetCollection, err := store.extractBucketCollection(ctx, entry.FullPath, true)
 	if err != nil {
 		return err
 	}
@@ -232,7 +232,7 @@ func (store *ArangodbStore) UpdateEntry(ctx context.Context, entry *filer.Entry)
 	} else {
 		model.Ttl = "none"
 	}
-	targetCollection, err := store.extractBucketCollection(ctx, entry.FullPath)
+	targetCollection, err := store.extractBucketCollection(ctx, entry.FullPath, true)
 	if err != nil {
 		return err
 	}
@@ -246,7 +246,7 @@ func (store *ArangodbStore) UpdateEntry(ctx context.Context, entry *filer.Entry)
 
 func (store *ArangodbStore) FindEntry(ctx context.Context, fullpath util.FullPath) (entry *filer.Entry, err error) {
 	var data Model
-	targetCollection, err := store.extractBucketCollection(ctx, fullpath)
+	targetCollection, err := store.extractBucketCollection(ctx, fullpath, false)
 	if err != nil {
 		return nil, err
 	}
@@ -272,7 +272,10 @@ func (store *ArangodbStore) FindEntry(ctx context.Context, fullpath util.FullPat
 }
 
 func (store *ArangodbStore) DeleteEntry(ctx context.Context, fullpath util.FullPath) (err error) {
-	targetCollection, err := store.extractBucketCollection(ctx, fullpath)
+	targetCollection, err := store.extractBucketCollection(ctx, fullpath, false)
+	if err == filer_pb.ErrNotFound {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -286,7 +289,10 @@ func (store *ArangodbStore) DeleteEntry(ctx context.Context, fullpath util.FullP
 
 // this runs in log time
 func (store *ArangodbStore) DeleteFolderChildren(ctx context.Context, fullpath util.FullPath) (err error) {
-	targetCollection, err := store.extractBucketCollection(ctx, fullpath)
+	targetCollection, err := store.extractBucketCollection(ctx, fullpath, false)
+	if err == filer_pb.ErrNotFound {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -311,7 +317,10 @@ func (store *ArangodbStore) ListDirectoryEntries(ctx context.Context, dirPath ut
 }
 
 func (store *ArangodbStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
-	targetCollection, err := store.extractBucketCollection(ctx, dirPath+"/")
+	targetCollection, err := store.extractBucketCollection(ctx, dirPath+"/", false)
+	if err == filer_pb.ErrNotFound {
+		return lastFileName, nil
+	}
 	if err != nil {
 		return lastFileName, err
 	}
