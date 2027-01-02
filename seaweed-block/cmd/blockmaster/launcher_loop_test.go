@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -290,6 +291,43 @@ func TestG15e_BlockmasterLauncherTickRemovesManifestAfterVolumeDelete(t *testing
 	launcherLeavesUnknownVolumes(t, h, f)
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("manifest missing before delete: %v", err)
+	}
+	// pvc-a and pvc-c name no PVC. Where the manifests are to name one, they get
+	// none, keep no other volume from starting, and lose nothing that they have.
+	// Every pass says so in the same words, which are printed once.
+	for _, spec := range []lifecycle.VolumeSpec{
+		{VolumeID: "pvc-b", PVCName: "b", PVCNamespace: "default", PVCUID: "uid-b"},
+		{VolumeID: "pvc-c"},
+	} {
+		spec.SizeBytes, spec.ReplicationFactor = 1<<20, 1
+		if _, err := stores.Volumes.CreateVolume(spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := h.RunLifecycleProductTick(); err != nil {
+		t.Fatal(err)
+	}
+	named := f
+	named.launcherPVCOwnerRef = true
+	stale := filepath.Join(outDir, "sw-blockvolume-pvc-old-r1.yaml")
+	if err := os.WriteFile(stale, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	said := map[string]int{}
+	for range 20 {
+		said[fmt.Sprint(runLifecycleLauncherTick(h, named))]++
+	}
+	for _, volume := range []string{"pvc-a", "pvc-b"} {
+		if _, err := os.Stat(filepath.Join(outDir, "sw-blockvolume-"+volume+"-r1.yaml")); err != nil {
+			t.Errorf("%s has no manifest: %v", volume, err)
+		}
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("the file of a volume that is gone stays: %v", err)
+	}
+	const noPVC = "launcher: pvc owner reference requires pvc name, namespace, and uid"
+	if want := "volume pvc-a: " + noPVC + "\nvolume pvc-c: " + noPVC; said[want] != 20 {
+		t.Errorf("twenty passes say %v, want %q each time", said, want)
 	}
 	if err := stores.Placements.DeletePlacement("pvc-a"); err != nil {
 		t.Fatalf("delete placement: %v", err)

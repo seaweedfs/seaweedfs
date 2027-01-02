@@ -1,6 +1,7 @@
 package master
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
@@ -274,6 +275,152 @@ func TestMountedFailover_WorkloadPlanSupportsLogicalServersOnOneKubernetesNode(t
 		if replica.ServerID == replica.KubernetesNodeName {
 			t.Fatalf("replica %s collapsed server identity into k8s node name", replica.ReplicaID)
 		}
+	}
+}
+
+// A volume on a server that the inventory does not have gets no plan. It is
+// named with the reason, so that nobody takes it for a deleted one.
+func TestAVolumeWithoutAPlanIsNamed(t *testing.T) {
+	h := newTestMaster(t, t.TempDir())
+	defer closeTestMaster(t, h)
+	stores := h.Lifecycle()
+	rec, err := stores.Volumes.CreateVolume(lifecycle.VolumeSpec{VolumeID: "v", SizeBytes: 1 << 20, ReplicationFactor: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := lifecycle.NodeRegistration{ServerID: "gone", DataAddr: "10.0.0.2:9201", CtrlAddr: "10.0.0.2:9101", Pools: []lifecycle.StoragePool{{PoolID: "default", TotalBytes: 1 << 30, FreeBytes: 1 << 30, BlockSize: 4096}}}
+	if placed := lifecycle.ReconcilePlacement([]lifecycle.VolumeRecord{rec}, []lifecycle.NodeRegistration{gone}, stores.Placements); len(placed) != 1 || !placed[0].Applied {
+		t.Fatalf("placement: %+v", placed)
+	}
+	result, err := h.RunLifecycleWorkloadPlanTick(lifecycle.WorkloadPlanConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reason := result.Unplanned["v"]; len(result.Plans) != 0 || !errors.Is(reason, lifecycle.ErrInvalidNodeRegistration) {
+		t.Fatalf("plans %+v, reason %v", result.Plans, reason)
+	}
+}
+
+// The Deployments of a volume without a plan stay, and with them its ports: the
+// next volume on a node gets others, and one that is there keeps its own.
+func TestAVolumeWithoutAPlanKeepsItsPorts(t *testing.T) {
+	existing := func(serverID, replicaID string) lifecycle.PlacementSlotIntent {
+		return lifecycle.PlacementSlotIntent{ServerID: serverID, PoolID: "default", ReplicaID: replicaID, Source: lifecycle.PlacementSourceExistingReplica}
+	}
+	withPorts := func(slot lifecycle.PlacementSlotIntent, host string) lifecycle.PlacementSlotIntent {
+		slot.DataAddr, slot.CtrlAddr, slot.ISCSIListenPort, slot.NVMeListenPort = host+":9201", host+":9101", 3260, 4420
+		return slot
+	}
+	for _, tt := range []struct {
+		name     string
+		leftNode string // the node of m03-r1, which leaves
+		v        []lifecycle.PlacementSlotIntent
+	}{
+		{"ports in the placement", "3", []lifecycle.PlacementSlotIntent{withPorts(existing("m02-r1", "r1"), "10.0.0.2"), withPorts(existing("m03-r1", "r2"), "10.0.0.3")}},
+		{"no ports in the placement", "3", []lifecycle.PlacementSlotIntent{existing("m02-r1", "r1"), existing("m03-r1", "r2")}},
+		{"the server that left was on the node", "2", []lifecycle.PlacementSlotIntent{withPorts(existing("m03-r1", "r1"), "10.0.0.2")}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newTestMaster(t, t.TempDir())
+			defer closeTestMaster(t, h)
+			stores := h.Lifecycle()
+			place := func(volumeID string, slots ...lifecycle.PlacementSlotIntent) {
+				t.Helper()
+				if _, err := stores.Volumes.CreateVolume(lifecycle.VolumeSpec{VolumeID: volumeID, SizeBytes: 1 << 20, ReplicationFactor: len(slots)}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := stores.Placements.ApplyPlan(placementPlanFromIntent(lifecycle.PlacementIntent{VolumeID: volumeID, DesiredRF: len(slots), Slots: slots})); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tick := func() map[string]lifecycle.BlockVolumeReplicaWorkload {
+				t.Helper()
+				result, err := h.RunLifecycleWorkloadPlanTick(lifecycle.WorkloadPlanConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				onNode := make(map[string]lifecycle.BlockVolumeReplicaWorkload)
+				for _, plan := range result.Plans {
+					for _, replica := range plan.Replicas {
+						if replica.KubernetesNodeName == "m02" {
+							onNode[plan.VolumeID] = replica
+						}
+					}
+				}
+				return onNode
+			}
+			for serverID, n := range map[string]string{"m02-r1": "2", "m03-r1": tt.leftNode} {
+				if _, err := stores.Nodes.RegisterNode(lifecycle.NodeRegistration{
+					ServerID: serverID, DataAddr: "10.0.0." + n + ":9201", CtrlAddr: "10.0.0." + n + ":9101",
+					Labels: map[string]string{lifecycle.KubernetesNodeNameLabel: "m0" + n},
+					Pools:  []lifecycle.StoragePool{{PoolID: "default", TotalBytes: 1 << 30, FreeBytes: 1 << 30, BlockSize: 4096}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			place("v", tt.v...)
+			place("w", existing("m02-r1", "r1"))
+			before := tick()
+			if len(before) != 2 {
+				t.Fatalf("on the node: %+v", before)
+			}
+
+			if err := stores.Nodes.RemoveNode("m03-r1"); err != nil {
+				t.Fatal(err)
+			}
+			place("x", lifecycle.PlacementSlotIntent{ServerID: "m02-r1", PoolID: "default", Source: lifecycle.PlacementSourceBlankPool})
+			after := tick()
+			if _, planned := after["v"]; planned || len(after) != 2 {
+				t.Fatalf("on the node without m03-r1: %+v", after)
+			}
+			if after["w"] != before["w"] {
+				t.Errorf("w moves from %+v to %+v", before["w"], after["w"])
+			}
+			for _, volumeID := range []string{"v", "w"} {
+				got, held := after["x"], before[volumeID]
+				if got.ISCSIListenPort == held.ISCSIListenPort || got.NVMeListenPort == held.NVMeListenPort || got.DataAddr == held.DataAddr || got.CtrlAddr == held.CtrlAddr {
+					t.Errorf("x takes the ports of %s: %+v", volumeID, got)
+				}
+			}
+		})
+	}
+}
+
+// A server that left can have the name of the node of another one as its id. The
+// volume of that one keeps the addresses of its own server.
+func TestAServerThatLeftGivesNoAddressesToOthers(t *testing.T) {
+	for name, v := range map[string]lifecycle.PlacementSlotIntent{
+		"without addresses": {ServerID: "m02", PoolID: "default", Source: lifecycle.PlacementSourceBlankPool},
+		"of another host": {ServerID: "m02", PoolID: "default", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica,
+			DataAddr: "10.0.0.9:9201", CtrlAddr: "10.0.0.9:9101", ISCSIListenPort: 3260, NVMeListenPort: 4420},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newTestMaster(t, t.TempDir())
+			defer closeTestMaster(t, h)
+			stores := h.Lifecycle()
+			if _, err := stores.Nodes.RegisterNode(lifecycle.NodeRegistration{
+				ServerID: "m02-r1", DataAddr: "10.0.0.2:9201", CtrlAddr: "10.0.0.2:9101",
+				Labels: map[string]string{lifecycle.KubernetesNodeNameLabel: "m02"},
+				Pools:  []lifecycle.StoragePool{{PoolID: "default", TotalBytes: 1 << 30, FreeBytes: 1 << 30, BlockSize: 4096}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for volumeID, slot := range map[string]lifecycle.PlacementSlotIntent{"v": v, "w": {ServerID: "m02-r1", PoolID: "default", Source: lifecycle.PlacementSourceBlankPool}} {
+				if _, err := stores.Volumes.CreateVolume(lifecycle.VolumeSpec{VolumeID: volumeID, SizeBytes: 1 << 20, ReplicationFactor: 1}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := stores.Placements.ApplyPlan(placementPlanFromIntent(lifecycle.PlacementIntent{VolumeID: volumeID, DesiredRF: 1, Slots: []lifecycle.PlacementSlotIntent{slot}})); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result, err := h.RunLifecycleWorkloadPlanTick(lifecycle.WorkloadPlanConfig{})
+			if err != nil || len(result.Plans) != 1 {
+				t.Fatalf("plans %+v, %v", result.Plans, err)
+			}
+			if w := result.Plans[0].Replicas[0]; w.DataAddr != "10.0.0.2:9201" || w.CtrlAddr != "10.0.0.2:9101" {
+				t.Fatalf("w listens at %q and %q", w.DataAddr, w.CtrlAddr)
+			}
+		})
 	}
 }
 

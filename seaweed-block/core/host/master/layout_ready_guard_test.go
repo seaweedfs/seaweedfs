@@ -20,7 +20,7 @@ func TestLayoutStoreReadyDecisionSites(t *testing.T) {
 	want := map[string]int{
 		"journal_isolation.go reconcilePlacements ReconcilePlacement":            2,
 		"journal_isolation.go reconcilePlacements readyVolumeRecords":            2,
-		"launcher_plan.go RunLifecycleWorkloadPlanTick PlanBlockVolumeWorkloads": 1,
+		"launcher_plan.go RunLifecycleWorkloadPlanTick PlanBlockVolumeWorkloads": 2, // the second for the ports only
 		"launcher_plan.go RunLifecycleWorkloadPlanTick readyVolumeRecords":       1,
 		"layout_ready.go readyPlacements layoutStoreReady":                       1,
 		"layout_ready.go readyVolumeRecords layoutStoreReady":                    1,

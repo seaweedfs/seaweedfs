@@ -109,6 +109,7 @@ type launcherCluster struct {
 	stores    *master.LifecycleStores
 	log       *bytes.Buffer // of the blockmaster that runs
 	namespace string        // of the launcher
+	ownerRef  bool          // the manifests name the PVC
 }
 
 func newLauncherCluster(t *testing.T) *launcherCluster {
@@ -207,7 +208,7 @@ func liveKey(replica string) string { return "ns/sw-blockvolume-" + replica }
 // tryPass runs one launcher pass and returns what it did to the Deployments.
 func (c *launcherCluster) tryPass() ([]string, error) {
 	c.api.did = nil
-	err := runLifecycleLauncherTick(c.h, flags{launcherKubernetesApply: true, launcherNamespace: c.namespace, launcherImage: "i", launcherMasterAddr: "x:1",
+	err := runLifecycleLauncherTick(c.h, flags{launcherKubernetesApply: true, launcherNamespace: c.namespace, launcherPVCOwnerRef: c.ownerRef, launcherImage: "i", launcherMasterAddr: "x:1",
 		launcherDurableRoot: "/var/lib/sw-block", launcherDurableImpl: "walstore", launcherReplicationAck: "best-effort", launcherISCSIPortBase: 3260})
 	slices.Sort(c.api.did)
 	return c.api.did, err
@@ -366,22 +367,89 @@ func TestADeploymentThatChangesBeforeItsDeleteStays(t *testing.T) {
 	}
 }
 
-// That the plan lacks a volume that has a record is no reason to end it: its
-// placement or its node can be missing.
+// A volume without a placement is not planned: its replica stays.
 func TestAVolumeThatIsOnlyNotPlannedStays(t *testing.T) {
-	for what, take := range map[string]func(*master.LifecycleStores) error{
-		"no placement": func(s *master.LifecycleStores) error { return s.Placements.DeletePlacement("a") },
-		"no node":      func(s *master.LifecycleStores) error { return s.Nodes.RemoveNode("m2") },
+	c := newLauncherCluster(t)
+	c.open(t.TempDir())
+	c.create("a")
+	c.pass("a", "make a-r1")
+	c.must(c.stores.Placements.DeletePlacement("a"))
+	c.pass("no placement")
+	c.logs("If the volume is just being deleted, the replica can go by itself", 1)
+}
+
+// The server of volume a leaves, so a has no plan. Its replica stays. Another
+// volume starts if that replica is the one of the placement, which has its ports.
+// If not, nobody knows what it listens on, and nothing starts.
+func TestAVolumeWhoseServerLeftKeepsNoOtherFromStarting(t *testing.T) {
+	placed := func(change func(*lifecycle.PlacementCandidate)) func(*launcherCluster) {
+		return func(c *launcherCluster) {
+			slot := lifecycle.PlacementCandidate{Source: lifecycle.PlacementSourceExistingReplica, ReplicaID: "r1",
+				DataAddr: "10.0.0.2:9201", CtrlAddr: "10.0.0.2:9101", ISCSIListenPort: 3260, NVMeListenPort: 4420}
+			change(&slot)
+			c.place("a", slot)
+		}
+	}
+	for what, tt := range map[string]struct {
+		change func(*launcherCluster)
+		starts []string
+		logged int
+	}{
+		"as the launcher placed it": {func(*launcherCluster) {}, []string{"make b-r1"}, 0},
+		"as placed":                 {placed(func(*lifecycle.PlacementCandidate) {}), []string{"make b-r1"}, 0},
+		"another layout id":         {func(c *launcherCluster) { c.api.change(liveKey("a-r1"), own("--volume-id=a", otherID)) }, nil, 1},
+		"another replica":           {placed(func(s *lifecycle.PlacementCandidate) { s.ReplicaID = "r2" }), nil, 1},
+		"no data address":           {placed(func(s *lifecycle.PlacementCandidate) { s.DataAddr = "" }), nil, 1},
+		"no control address":        {placed(func(s *lifecycle.PlacementCandidate) { s.CtrlAddr = "" }), nil, 1},
+		"no iSCSI port":             {placed(func(s *lifecycle.PlacementCandidate) { s.ISCSIListenPort = 0 }), nil, 1},
+		"no NVMe port":              {placed(func(s *lifecycle.PlacementCandidate) { s.NVMeListenPort = 0 }), nil, 1},
 	} {
 		t.Run(what, func(t *testing.T) {
 			c := newLauncherCluster(t)
 			c.open(t.TempDir())
 			c.create("a")
 			c.pass("a", "make a-r1")
-			c.must(take(c.stores))
-			c.pass(what)
-			c.logs("If the volume is just being deleted, the replica can go by itself", 1)
+			tt.change(c)
+			_, err := c.stores.Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "m3", DataAddr: "10.0.0.3:9201", CtrlAddr: "10.0.0.3:9101",
+				Pools: []lifecycle.StoragePool{{PoolID: "default", TotalBytes: 1 << 40, FreeBytes: 1 << 40, BlockSize: 4096}}})
+			c.must(err)
+			c.must(c.stores.Nodes.RemoveNode("m2"))
+			_, err = c.stores.Volumes.CreateVolume(lifecycle.VolumeSpec{VolumeID: "b", SizeBytes: 1 << 20, ReplicationFactor: 1})
+			c.must(err)
+			_, err = c.stores.Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: "b", DesiredRF: 1, Candidates: []lifecycle.PlacementCandidate{
+				{VolumeID: "b", ServerID: "m3", PoolID: "default", Source: lifecycle.PlacementSourceBlankPool}}})
+			c.must(err)
+			for _, want := range [][]string{tt.starts, nil} {
+				did, err := c.tryPass()
+				if !slices.Equal(did, want) || err == nil || !strings.Contains(err.Error(), `volume a: `) || !strings.Contains(err.Error(), `"m2" has no node inventory`) {
+					t.Fatalf("the pass did %q, err %v, want %q and the reason for a", did, err, want)
+				}
+			}
+			if c.api.live[liveKey("a-r1")] == nil {
+				t.Error("the replica of a is gone")
+			}
+			c.logs("the launcher starts no replica of any volume", tt.logged)
 		})
+	}
+}
+
+// Volume a has a plan, and from now on no manifest, as it has no PVC to name. It
+// runs on. The one that Kubernetes refuses does not hide that.
+func TestARunningVolumeWithoutAManifestKeepsNoOtherFromStarting(t *testing.T) {
+	c := newLauncherCluster(t)
+	c.open(t.TempDir())
+	c.create("a")
+	c.pass("a", "make a-r1")
+	_, err := c.stores.Volumes.CreateVolume(lifecycle.VolumeSpec{VolumeID: "b", SizeBytes: 1 << 20, ReplicationFactor: 1, PVCName: "b", PVCNamespace: "ns", PVCUID: "u"})
+	c.must(err)
+	c.place("b", lifecycle.PlacementCandidate{Source: lifecycle.PlacementSourceBlankPool})
+	c.ownerRef, c.api.refuse = true, true
+	if _, err := c.tryPass(); err == nil || !strings.Contains(err.Error(), "apply sw-blockvolume-b-r1") || !strings.Contains(err.Error(), "volume a: launcher: pvc owner reference") {
+		t.Fatalf("err %v, want the refusal for b and the reason for a", err)
+	}
+	c.api.refuse = false
+	if did, err := c.tryPass(); !slices.Equal(did, []string{"make b-r1"}) || err == nil || c.api.live[liveKey("a-r1")] == nil {
+		t.Fatalf("the pass did %q, err %v, want b started, a kept and named", did, err)
 	}
 }
 
@@ -502,7 +570,7 @@ func TestALauncherHasOneNamespace(t *testing.T) {
 	c.api.did = nil
 	for _, namespace := range []string{"apps", "\"\""} {
 		manifest := launcher.RenderedManifest{Name: "w", YAML: []byte("kind: Deployment\nmetadata:\n  name: w\n  namespace: " + namespace)}
-		if _, err := launcherWork(c.h, client, "ns", []launcher.RenderedManifest{manifest}); err == nil || len(c.api.did) != 0 {
+		if _, err := launcherWork(c.h, client, "ns", []launcher.RenderedManifest{manifest}, nil); err == nil || len(c.api.did) != 0 {
 			t.Fatalf("namespace %s: did %q, err %v, want an error and nothing done", namespace, c.api.did, err)
 		}
 	}

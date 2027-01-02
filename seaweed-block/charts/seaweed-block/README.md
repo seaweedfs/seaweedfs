@@ -82,7 +82,9 @@ can hand out epochs that were already used.
 
 Blockmaster ends a replica only after it has deleted that volume itself, since it
 started. Any other Deployment that is not planned stays, is named in the log once,
-and until it is gone no replica of any volume starts. What to do about it:
+and until it is gone no replica of any volume starts. The replicas of a volume
+whose server is not in the node inventory stay too, but other volumes start as
+long as its placement has their ports. What to do about it:
 
 - Blockmaster runs on a wrong, empty or older directory: start it on the
   directory that has the volumes.
