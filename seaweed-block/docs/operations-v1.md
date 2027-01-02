@@ -659,11 +659,12 @@ CSI node plugin does it: it looks every 10 s and deletes a pod of its node whose
 volume has an XFS that shut down or an ext4 that the kernel made read-only or
 that refuses each write since its journal aborted, or whose disk the kernel took
 away. It deletes only a pod that a controller (a StatefulSet, a Deployment)
-replaces; another one it names in its log. So it does with the pod of a Job: the
-Job counts the deletion as a failure, and with `backoffLimit: 0` it ends. The value is off by default, because
-it gives the CSI service account the right to list and delete pods in every
-namespace. Kubelet keeps a mount as long as a pod on the
-node wants the volume. A StatefulSet makes its new pod when the old one is gone.
+replaces; another one it names in its log. So it does with a pod whose
+`restartPolicy` is not `Always`, such as that of a Job or of a workflow: its owner
+can take the deletion for a failure and end. Of any other controller it assumes
+that it makes a new pod. The value is off by default, because it gives the CSI
+service account the right to list and delete pods in every namespace. Kubelet
+keeps a mount as long as a pod on the node wants the volume. A StatefulSet makes its new pod when the old one is gone.
 A Deployment makes it before that: when it comes to the same node, it gets the
 stopped mount again: scale the Deployment to 0 and back. Nor does a new pod help
 when the cause is the volume itself, for example a single copy on a full or

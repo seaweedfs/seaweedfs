@@ -178,14 +178,19 @@ func (k *kubernetesPods) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // that a controller replaces are deleted, by UID. Another is named once.
 func TestDeadFilesystemPodsAreDeletedWhenAControllerReplacesThem(t *testing.T) {
 	pod := func(name, more string) string {
-		return `{"metadata":{"name":"` + name + `","namespace":"db","uid":"uid-` + name + `"` + more + `}}`
+		policy := "Always"
+		if strings.Contains(name, "-runs-once") {
+			policy = "Never"
+		}
+		return `{"metadata":{"name":"` + name + `","namespace":"db","uid":"uid-` + name + `"` + more + `},"spec":{"restartPolicy":"` + policy + `"}}`
 	}
 	owned := `,"ownerReferences":[{"kind":"StatefulSet","controller":true}]`
 	k := &kubernetesPods{items: strings.Join([]string{
 		pod("healthy", owned), pod("dead", owned), pod("dead-ending", owned+`,"deletionTimestamp":"2026-01-01T00:00:00Z"`),
 		pod("dead-bare", ""), pod("dead-owned-not-controlled", `,"ownerReferences":[{"kind":"Thing"}]`),
 		pod("dead-static", `,"ownerReferences":[{"kind":"Node","controller":true}]`),
-		pod("dead-job", `,"ownerReferences":[{"kind":"Job","controller":true}]`),
+		pod("dead-job-runs-once", `,"ownerReferences":[{"kind":"Job","controller":true}]`),
+		pod("dead-step-runs-once", `,"ownerReferences":[{"kind":"Workflow","controller":true}]`),
 	}, ",")}
 	srv := httptest.NewServer(k)
 	defer srv.Close()
@@ -212,7 +217,7 @@ func TestDeadFilesystemPodsAreDeletedWhenAControllerReplacesThem(t *testing.T) {
 	if err := look(); err != nil || len(k.requests) != 0 {
 		t.Fatalf("with no dead filesystem: %v, requests %v", err, k.requests)
 	}
-	write("ro", "dead", "dead-ending", "dead-bare", "dead-owned-not-controlled", "dead-static", "dead-job")
+	write("ro", "dead", "dead-ending", "dead-bare", "dead-owned-not-controlled", "dead-static", "dead-job-runs-once", "dead-step-runs-once")
 	token = "two" // kubelet renewed it
 	if err := look(); err != nil {
 		t.Fatal(err)

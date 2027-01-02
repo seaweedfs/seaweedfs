@@ -276,8 +276,9 @@ ephemeral state to a state path.
 When a volume gets another primary and the old one does not come back in time,
 the filesystem in the pod stops for good. The container then fails at each
 restart until someone deletes the pod. `csiNode.deleteDeadFilesystemPods: true`
-has the CSI node plugin delete it, if a controller makes a new one (a Job may
-not, so its pods are left alone). It lets the
+has the CSI node plugin delete it, if a controller makes a new one (that of a
+pod whose `restartPolicy` is not `Always`, such as a Job, may not: such a pod is
+left alone). It lets the
 CSI service account list and delete pods in every namespace, so it is off by
 default. The CSI controller has the same service account, so it gets the two
 rights too.

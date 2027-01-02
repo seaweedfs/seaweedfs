@@ -47,6 +47,9 @@ func (p *InClusterNodePods) List(ctx context.Context) ([]NodePod, error) {
 					Controller bool   `json:"controller"`
 				} `json:"ownerReferences"`
 			} `json:"metadata"`
+			Spec struct {
+				RestartPolicy string `json:"restartPolicy"`
+			} `json:"spec"`
 		} `json:"items"`
 	}
 	if err := p.do(ctx, http.MethodGet, "/api/v1/pods?fieldSelector="+url.QueryEscape("spec.nodeName="+p.node), nil, &list); err != nil {
@@ -57,7 +60,7 @@ func (p *InClusterNodePods) List(ctx context.Context) ([]NodePod, error) {
 		m := item.Metadata
 		pod := NodePod{Namespace: m.Namespace, Name: m.Name, UID: m.UID, Ending: m.DeletionTimestamp != nil}
 		for _, owner := range m.OwnerReferences {
-			pod.Replaced = pod.Replaced || owner.Controller && owner.Kind != "Node" && owner.Kind != "Job"
+			pod.Replaced = pod.Replaced || owner.Controller && owner.Kind != "Node" && item.Spec.RestartPolicy == "Always"
 		}
 		pods = append(pods, pod)
 	}
