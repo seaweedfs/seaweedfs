@@ -46,7 +46,7 @@ jobs:
           HAS_KEYS: ${{ secrets.GPG_SIGNING_KEY != '' && secrets.MODULE_SIGN_KEY != '' && secrets.MODULE_SIGN_CERT != '' }}
         run: |
           publish=false
-          version=
+          version=99.0.0   # not a release: above all of them, so that it upgrades them
           if [[ "$GITHUB_REF" == refs/tags/seaweed-vfs/v* ]]; then
             publish=true
             version="${GITHUB_REF#refs/tags/seaweed-vfs/v}"
@@ -65,7 +65,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          [ -z "$VERSION" ] || seaweed-vfs/packaging/set-version.sh "$VERSION"
+          seaweed-vfs/packaging/set-version.sh "$VERSION"
           bash seaweed-vfs/tests/check_pkg_versions.sh
 
       - name: Build the packages
@@ -128,6 +128,51 @@ jobs:
             bash /work/seaweed-vfs/tests/dkms_pkg_build.sh /work/dist/*.${{ matrix.pkg }} "$KDIR"
           '
 
+  # The scripts of the package, with DKMS and more than one kernel.
+  upgrade:
+    name: "Upgrade the package: ${{ matrix.label }}"
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "Debian 13"
+            image: debian:trixie
+            pkg: deb
+            install: apt-get update && apt-get install -y dkms make gcc linux-headers-amd64
+            kdir: /usr/src/linux-headers-*-amd64
+          - label: "AlmaLinux 10"
+            image: almalinux:10
+            pkg: rpm
+            install: dnf install -y epel-release && dnf install -y dkms make gcc kernel-devel
+            kdir: /usr/src/kernels/*
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download the packages
+        uses: actions/download-artifact@v8
+        with:
+          name: vfs-dist-dkms
+          path: dist
+
+      - name: Download a released package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download seaweed-vfs/v0.2.13 -R seaweedfs/seaweedfs -p 'seaweedfs-vfs-dkms*.${{ matrix.pkg }}' -D old
+
+      - name: Upgrade in ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD":/work:ro ${{ matrix.image }} bash -euxc '
+            ${{ matrix.install }}
+            KDIR=$(ls -d ${{ matrix.kdir }} | sort -V | tail -1)
+            bash /work/seaweed-vfs/tests/dkms_pkg_upgrade.sh /work/old/*.${{ matrix.pkg }} /work/dist/*.${{ matrix.pkg }} "$KDIR"
+          '
+
   daemon:
     name: "Daemon package: ${{ matrix.arch }}"
     needs: source
@@ -150,7 +195,7 @@ jobs:
         env:
           VERSION: ${{ needs.source.outputs.version }}
         run: |
-          [ -z "$VERSION" ] || seaweed-vfs/packaging/set-version.sh "$VERSION"
+          seaweed-vfs/packaging/set-version.sh "$VERSION"
           sed -i "s/^arch: .*/arch: ${{ matrix.arch }}/" seaweed-vfs/packaging/nfpm/seaweedfs-vfs.yaml
           grep -qx "arch: ${{ matrix.arch }}" seaweed-vfs/packaging/nfpm/seaweedfs-vfs.yaml
 
@@ -209,7 +254,7 @@ jobs:
       - name: Set the version
         env:
           VERSION: ${{ needs.source.outputs.version }}
-        run: '[ -z "$VERSION" ] || seaweed-vfs/packaging/set-version.sh "$VERSION"'
+        run: seaweed-vfs/packaging/set-version.sh "$VERSION"
 
       - name: Build in ${{ matrix.image }}
         run: |
@@ -269,7 +314,7 @@ jobs:
 
   images:
     name: Node images
-    needs: [ source, verify, daemon, kmod ]
+    needs: [ source, verify, upgrade, daemon, kmod ]
     if: needs.source.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -322,7 +367,7 @@ jobs:
 
   publish:
     name: Sign and publish
-    needs: [ source, verify, daemon, kmod, images ]
+    needs: [ source, verify, upgrade, daemon, kmod, images ]
     if: needs.source.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
