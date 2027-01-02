@@ -18,8 +18,6 @@ on:
       - 'weed/pb/mq_pb/**'
       - 'weed/pb/schema_pb/**'
       - 'test/kafka/**'
-      - 'go.mod'
-      - 'go.sum'
       - '.github/workflows/kafka-quicktest.yml'
   workflow_dispatch:  # Allow manual trigger
 

@@ -175,7 +175,7 @@ func (rc *RustCluster) startMaster(dataDir string) error {
 		"-defaultReplication=000",
 	}
 
-	rc.masterCmd = exec.Command(rc.weedBinary, args...)
+	rc.masterCmd = testutil.ServerCommand(rc.weedBinary, args...)
 	rc.masterCmd.Dir = rc.baseDir
 	rc.masterCmd.Stdout = logFile
 	rc.masterCmd.Stderr = logFile
@@ -232,7 +232,7 @@ func (rc *RustCluster) startRustVolume(dataDir string) error {
 		dataDir,
 	)
 
-	rc.volumeCmd = exec.Command(rc.rustVolumeBinary, args...)
+	rc.volumeCmd = testutil.ServerCommand(rc.rustVolumeBinary, args...)
 	rc.volumeCmd.Dir = rc.baseDir
 	rc.volumeCmd.Stdout = logFile
 	rc.volumeCmd.Stderr = logFile

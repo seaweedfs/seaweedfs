@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 )
 
@@ -82,6 +84,38 @@ func TestAdminLockLeaseRenewRelease(t *testing.T) {
 
 	_, err = leaseAdminLock(ms, "shellB", nil)
 	require.NoError(t, err, "lock is free after release")
+}
+
+// A new leader does not know of the lease that the previous one gave to the admin
+// server that schedules the jobs. Only that server need not wait for its end.
+func TestSchedulerLockAfterLeaderChange(t *testing.T) {
+	lease := func(ms *MasterServer, lockName string, leasedAgo time.Duration) error {
+		req := &master_pb.LeaseAdminTokenRequest{LockName: lockName, ClientName: "admin server"}
+		if leasedAgo > 0 {
+			req.PreviousToken, req.PreviousLockTime = 1, time.Now().Add(-leasedAgo).UnixNano()
+		}
+		_, err := ms.LeaseAdminToken(ctxFromHost("127.0.0.1"), req)
+		return err
+	}
+	for _, tc := range []struct {
+		name, lockName       string
+		leaderFor, leasedAgo time.Duration
+		granted              bool
+	}{
+		{"another server", cluster.AdminSchedulerLockName, 0, 0, false},
+		{"another server of one filer group", cluster.AdminSchedulerLockName + "/east", 0, 0, false},
+		{"the server that has the lease", cluster.AdminSchedulerLockName, 0, time.Second, true},
+		{"a server whose lease ended", cluster.AdminSchedulerLockName, 0, LockDuration, false},
+		{"once any lease has ended", cluster.AdminSchedulerLockName, LockDuration, 0, true},
+		{"another lock", cluster.AdminShellLockName, 0, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := newAdminLockMaster()
+			ms.Topo.SetLastLeaderChangeTime(time.Now().Add(-tc.leaderFor))
+			err := lease(ms, tc.lockName, tc.leasedAgo)
+			require.Equal(t, tc.granted, err == nil, "%v", err)
+		})
+	}
 }
 
 func TestAdminLockReleaseUnknownLock(t *testing.T) {

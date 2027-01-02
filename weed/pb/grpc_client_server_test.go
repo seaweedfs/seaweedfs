@@ -4,14 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"runtime"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
@@ -281,5 +286,82 @@ func TestResolveLocalGrpcSocket_RemotePortCollision(t *testing.T) {
 				t.Fatalf("resolveLocalGrpcSocket(%q) = %q, want %q", tc.address, got, tc.want)
 			}
 		})
+	}
+}
+
+type countingConn struct {
+	net.Conn
+	sent *atomic.Int64
+}
+
+func (c *countingConn) Write(b []byte) (int, error) {
+	c.sent.Add(int64(len(b)))
+	return c.Conn.Write(b)
+}
+
+// A server can have hundreds of clients that follow its events. If they answered each
+// event, be it with a ping, it would be woken by all of them.
+func TestClientSendsNothingForMessagesItGets(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := make(chan struct{})
+	server := NewGrpcServer()
+	server.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "test.Events",
+		HandlerType: (*any)(nil),
+		Streams: []grpc.StreamDesc{{StreamName: "Follow", ServerStreams: true, Handler: func(_ any, stream grpc.ServerStream) error {
+			for range events {
+				if err := stream.SendMsg(&emptypb.Empty{}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}}},
+	}, nil)
+	go server.Serve(listener)
+	defer server.Stop()
+	defer close(events)
+
+	var sent atomic.Int64
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conn, err := GrpcDial(ctx, listener.Addr().String(), true, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+			conn, err := new(net.Dialer).DialContext(ctx, "tcp", addr)
+			return &countingConn{Conn: conn, sent: &sent}, err
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	stream, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, "/test.Events/Follow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.CloseSend(); err != nil {
+		t.Fatal(err)
+	}
+	receive := func() {
+		t.Helper()
+		select {
+		case events <- struct{}{}:
+		case <-stream.Context().Done():
+		}
+		if err := stream.RecvMsg(&emptypb.Empty{}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	receive()
+	time.Sleep(100 * time.Millisecond) // the connection is set up
+	before := sent.Load()
+	for range 20 {
+		receive()
+	}
+	if got := sent.Load() - before; before == 0 || got != 0 {
+		t.Errorf("the client sent %d bytes for 20 events, and %d before", got, before)
 	}
 }

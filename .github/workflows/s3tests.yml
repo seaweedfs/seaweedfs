@@ -8,6 +8,15 @@ on:
       - 'weed/filer/**'
       - 'weed/server/**'
       - 'weed/iam/**'
+      # not used by this suite
+      - '!weed/s3api/iceberg/**'
+      - '!weed/s3api/lance/**'
+      - '!weed/s3api/s3tables/**'
+      - '!weed/s3api/s3vectors/**'
+      - '!weed/server/postgres/**'
+      - '!weed/server/volume_*'
+      - '!weed/server/webdav_*'
+      - '!weed/**/*_test.go'
       - 'test/s3/compatibility/**'
       - 'go.mod'
       - 'go.sum'
@@ -19,14 +28,23 @@ on:
       - 'weed/filer/**'
       - 'weed/server/**'
       - 'weed/iam/**'
+      # not used by this suite
+      - '!weed/s3api/iceberg/**'
+      - '!weed/s3api/lance/**'
+      - '!weed/s3api/s3tables/**'
+      - '!weed/s3api/s3vectors/**'
+      - '!weed/server/postgres/**'
+      - '!weed/server/volume_*'
+      - '!weed/server/webdav_*'
+      - '!weed/**/*_test.go'
       - 'test/s3/compatibility/**'
-      - 'go.mod'
-      - 'go.sum'
       - '.github/workflows/s3tests.yml'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}
+  # A started run on master finishes, and only the newest push waits behind it.
+  # Pushes come faster than the queue moves, so cancelling it would leave master untested.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

@@ -336,7 +336,7 @@ func TestSuspendedConditionalWriteIsCheckedOnTheCurrentVersion(t *testing.T) {
 				_, code, _ = s3a.putSuspendedVersioningObject(r, "b", "k", r.Body, "")
 			} else {
 				cond, _ := buildWriteCondition(r)
-				_, err := s3a.writeMultipartObject(s3a.objectWriteOwner("b", "k"), s3a.objectRouteKey("b", "k"), "/buckets/b", "k", nil, nil, nil, cond, "/buckets/b/k.versions", s3a.suspendedNullFinalize("b", "k"))
+				_, err := s3a.writeMultipartObject(t.Context(), s3a.objectWriteOwner("b", "k"), s3a.objectRouteKey("b", "k"), "/buckets/b", "k", nil, nil, nil, cond, "/buckets/b/k.versions", s3a.suspendedNullFinalize("b", "k"))
 				if errors.Is(err, errObjectPrecondition) {
 					code = s3err.ErrPreconditionFailed
 				} else if err != nil {

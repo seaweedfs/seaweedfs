@@ -139,6 +139,10 @@ func ProcessEcEncodeBatch(env *Env, writer io.Writer, volumeIds []needle.VolumeI
 	if err := checkEcEncodeCapacity(topologyInfo, len(volumeIds), diskType, collectionForMessage); err != nil {
 		return err
 	}
+	marks, err := readSavedMarks(env, volumeLocationsMap, maxParallelization)
+	if err != nil {
+		return fmt.Errorf("read the read-only marks before EC encoding: %w", err)
+	}
 
 	// From here doEcEncode marks the volumes readonly and generates EC shards.
 	// If any step before the originals are deleted fails, roll the encode back:
@@ -149,7 +153,7 @@ func ProcessEcEncodeBatch(env *Env, writer io.Writer, volumeIds []needle.VolumeI
 	committed := false
 	defer func() {
 		if err != nil && !committed {
-			rollbackFailedEcEncode(env, writer, volumeIds, volumeIdToCollection, volumeLocationsMap, maxParallelization)
+			rollbackFailedEcEncode(env, writer, volumeIds, volumeIdToCollection, volumeLocationsMap, marks, maxParallelization)
 		}
 	}()
 
@@ -192,11 +196,12 @@ func ProcessEcEncodeBatch(env *Env, writer io.Writer, volumeIds []needle.VolumeI
 // were deleted. It tears down the EC shards this run produced (so they do not
 // survive as orphans until the next encode) and restores the source volumes to
 // writable (so a failed and possibly abandoned encode does not strand them
-// readonly). Errors are logged, not returned — we are already on the failure
-// path. Both operations are idempotent: clearPreexistingEcShards is a no-op when
-// no shards were generated, and marking an already-writable volume is a no-op,
-// so it is safe even for a failure before the volumes were marked readonly.
-func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.VolumeId, volumeIdToCollection map[needle.VolumeId]string, volumeLocationsMap map[needle.VolumeId][]wdclient.Location, maxParallelization int) {
+// readonly), or to the read-only mark they had saved before. Errors are
+// logged, not returned — we are already on the failure path. Both operations
+// are idempotent: clearPreexistingEcShards is a no-op when no shards were
+// generated, and marking an already-writable volume is a no-op, so it is safe
+// even for a failure before the volumes were marked readonly.
+func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.VolumeId, volumeIdToCollection map[needle.VolumeId]string, volumeLocationsMap map[needle.VolumeId][]wdclient.Location, marks savedMarks, maxParallelization int) {
 	fmt.Fprintf(writer, "rolling back failed EC encode for volumes %v...\n", volumeIds)
 
 	// Tear down any EC shards this run produced. A fresh topology snapshot finds
@@ -230,9 +235,12 @@ func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.Volum
 			locations = volumeLocationsMap[vid]
 		}
 		for _, l := range locations {
+			if _, marked := marks[fmt.Sprintf("%d-%s", vid, l.Url)]; marked {
+				fmt.Fprintf(writer, "rollback: volume %d on %s was read-only before and stays so, until volume.mark -writable\n", vid, l.Url)
+			}
 			ewg.Add(func() error {
-				if err := restoreVolumeReplica(env.GrpcDialOption, vid, l); err != nil {
-					return fmt.Errorf("restore volume %d writable on %s: %w", vid, l.Url, err)
+				if err := restoreVolumeReplica(env.GrpcDialOption, vid, l, marks); err != nil {
+					return fmt.Errorf("restore volume %d on %s: %w", vid, l.Url, err)
 				}
 				return nil
 			})
@@ -243,15 +251,52 @@ func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.Volum
 	}
 }
 
-// restoreVolumeReplica makes a replica writable again. A volume server that is
-// started again after it made the shards loads those, and not the volume beside
-// them. Without the shards nothing serves the volume then, so it is mounted.
-func restoreVolumeReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, location wdclient.Location) error {
+// savedMarks has the replicas with a read-only mark that outlasts a restart, as
+// volume.mark sets it, and whether they take deletes.
+type savedMarks map[string]bool
+
+func readSavedMarks(env *Env, locations map[needle.VolumeId][]wdclient.Location, maxParallelization int) (savedMarks, error) {
+	marks := make(savedMarks)
+	var mu sync.Mutex
+	ewg := util.NewErrorWaitGroup(maxParallelization)
+	for vid, replicas := range locations {
+		for _, l := range replicas {
+			ewg.Add(func() error {
+				files, err := volume_move.NewMover(env.GrpcDialOption).ReadVolumeFileStatus(context.Background(), vid, l.ServerAddress())
+				if err != nil {
+					return fmt.Errorf("volume %d on %s: %w", vid, l.Url, err)
+				}
+				if info := files.GetVolumeInfo(); info.GetReadOnly() {
+					mu.Lock()
+					defer mu.Unlock()
+					marks[fmt.Sprintf("%d-%s", vid, l.Url)] = info.GetReadOnlyCanDelete()
+				}
+				return nil
+			})
+		}
+	}
+	return marks, ewg.Wait()
+}
+
+// restoreVolumeReplica makes a replica writable again, or puts back the
+// read-only mark it had: the encode may have replaced or lost that. A volume
+// server that is started again after it made the shards loads those, and not
+// the volume beside them. Without the shards nothing serves the volume then, so
+// it is mounted.
+func restoreVolumeReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, location wdclient.Location, marks savedMarks) error {
 	server := location.ServerAddress()
 	if exists, err := volume_move.NewMover(grpcDialOption).ProbeVolume(context.Background(), vid, server); err == nil && !exists {
 		if err := mountVolume(grpcDialOption, server, vid); err != nil {
 			return err
 		}
+	}
+	if canDelete, marked := marks[fmt.Sprintf("%d-%s", vid, location.Url)]; marked {
+		return operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+			_, err := client.VolumeMarkReadonly(context.Background(), &volume_server_pb.VolumeMarkReadonlyRequest{
+				VolumeId: uint32(vid), Persist: true, CanDelete: canDelete,
+			})
+			return err
+		})
 	}
 	return markVolumeReplicaWritable(context.Background(), grpcDialOption, vid, location, true, false)
 }

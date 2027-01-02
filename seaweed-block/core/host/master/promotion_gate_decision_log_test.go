@@ -2,6 +2,7 @@ package master
 
 import (
 	"bytes"
+	"errors"
 	"log"
 	"strings"
 	"sync"
@@ -118,5 +119,60 @@ func TestADroppedGateTickSaysWhyOnce(t *testing.T) {
 	h.noteGate(gateNoteTick, drop)
 	if n := strings.Count(buf.String(), drop); n != 2 {
 		t.Fatalf("after a submitted tick the same drop logged %d times in total; want 2:\n%s", n, buf.String())
+	}
+}
+
+// While the gate keeps the primary, a volume's line is logged once until it
+// says something else. The candidates' ends, and which one is ahead, move with
+// every write and do not count. A probe that fails is something else, so the line after it is logged
+// although it says what the one before it said. Every decision to replace the
+// primary, or to leave that to an operator, is logged.
+func TestTheGateLogsAVolumeWhenItSaysSomethingElse(t *testing.T) {
+	h, buf := gateLogMaster(t)
+	r2, r3 := PromotionCandidateEvidence{ReplicaID: "r2", Ready: true}, PromotionCandidateEvidence{ReplicaID: "r3", Ready: true}
+	p := &fenceProbe{fenced: fencedAs(r2)}
+	h.SetPromotionEvidenceProvider(p)
+	logged, profile := 0, "sync_quorum"
+	ticks := func(what string, primaryReady bool, want int) {
+		t.Helper()
+		for i := range 5 {
+			r2.DurableLSN += uint64(1 + i%2) // they take turns to be ahead
+			r3.DurableLSN += uint64(2 - i%2)
+			p.plain = PromotionProbeResult{AckProfile: profile, SyncAckKnown: true, CurrentKnown: true, Current: PromotionCandidateEvidence{ReplicaID: "r1", Ready: primaryReady}, Candidates: []PromotionCandidateEvidence{r2, r3}}
+			snap := rf3DeadPrimary()
+			r1 := &snap.Volumes[0].Slots[0]
+			r1.Reachable, r1.ReadyForPrimary = primaryReady, primaryReady
+			h.applyPromotionEvidenceGate(&snap)
+		}
+		n := strings.Count(buf.String(), "current_known=") + strings.Count(buf.String(), "probe_unavailable")
+		if n-logged != want {
+			t.Fatalf("%s: %d lines in 5 ticks, want %d:\n%s", what, n-logged, want, buf.String())
+		}
+		logged = n
+	}
+	ticks("both replicas are ready", true, 1)
+	if l := gateLine(t, buf.String(), "vol-rf3"); !strings.Contains(l, "{r2 true 0 1 ") {
+		t.Fatalf("the line %q does not say r2's end", l)
+	}
+	r3.Ready = false
+	ticks("r3 is not ready", true, 1)
+	ticks("the primary is to be replaced", false, 5)
+	ticks("the primary is ready again", true, 1)
+	h.SetPromotionEvidenceProvider(staticPromotionProbe{err: errors.New("no round")})
+	ticks("the probe fails", true, 1)
+	h.SetPromotionEvidenceProvider(p)
+	ticks("the probe answers as before", true, 1)
+	h.SetPromotionEvidenceProvider(staticPromotionProbe{err: errors.New("no round")})
+	ticks("the primary is to be replaced and the probe fails", false, 5)
+	h.SetPromotionEvidenceProvider(p)
+	ticks("the primary is ready once more", true, 1)
+	profile = "best_effort"
+	ticks("the primary is left to an operator", false, 5)
+
+	for range 5 {
+		h.noteCreating("vol-rf3", "r1", "the stores")
+	}
+	if n := strings.Count(buf.String(), "creating (the stores)"); n != 1 {
+		t.Fatalf("a volume that is being created: %d lines in 5 ticks, want 1", n)
 	}
 }

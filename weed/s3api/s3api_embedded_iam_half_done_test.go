@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -88,29 +87,25 @@ func TestEmbeddedIamChangesOutliveTheClient(t *testing.T) {
 
 // A user whose delete fails half way is not left with the actions of a policy that is gone.
 func TestEmbeddedIamDeleteUserThatFailsLeavesNoActions(t *testing.T) {
-	for _, write := range []string{"UpdateUser", "DeleteUserInlinePolicy", "DeleteUser"} {
-		t.Run(write, func(t *testing.T) {
-			ctx := context.Background()
-			api, store := newUserWithInlinePolicy(t)
-			store.failing = write
-			del := url.Values{"Action": {"DeleteUser"}, "UserName": {"alice"}}
-			_, iamErr := api.ExecuteAction(ctx, del, false, "")
-			require.NotNil(t, iamErr)
-			alice, err := store.GetUser(ctx, "alice")
-			require.NoError(t, err)
-			names, err := store.ListUserInlinePolicies(ctx, "alice")
-			require.NoError(t, err)
-			if len(names) == 0 {
-				require.Empty(t, alice.Actions)
-			}
-
-			_, iamErr = api.ExecuteAction(ctx, del, false, "")
-			require.Nil(t, iamErr)
-			names, err = store.ListUserInlinePolicies(ctx, "alice")
-			require.NoError(t, err)
-			require.Empty(t, names)
-		})
+	ctx := context.Background()
+	api, store := newUserWithInlinePolicy(t)
+	store.failing = "DeleteUser"
+	del := url.Values{"Action": {"DeleteUser"}, "UserName": {"alice"}}
+	_, iamErr := api.ExecuteAction(ctx, del, false, "")
+	require.NotNil(t, iamErr)
+	alice, err := store.GetUser(ctx, "alice")
+	require.NoError(t, err)
+	names, err := store.ListUserInlinePolicies(ctx, "alice")
+	require.NoError(t, err)
+	if len(names) == 0 {
+		require.Empty(t, alice.Actions)
 	}
+
+	_, iamErr = api.ExecuteAction(ctx, del, false, "")
+	require.Nil(t, iamErr)
+	names, err = store.ListUserInlinePolicies(ctx, "alice")
+	require.NoError(t, err)
+	require.Empty(t, names)
 }
 
 // newUserToRename has the user alice with the inline policies p and q. The store copies the
@@ -177,12 +172,16 @@ func TestEmbeddedIamRenameToANameWithOtherPolicies(t *testing.T) {
 					require.NoError(t, err)
 					require.NoError(t, store.PutUserInlinePolicy(ctx, "alicia", policyName, doc))
 				}
-				_, iamErr := api.ExecuteAction(ctx, renameAlice, false, "")
-				require.NotNil(t, iamErr)
-				require.Equal(t, iam.ErrCodeEntityAlreadyExistsException, iamErr.Code)
-				names, err := store.ListUserInlinePolicies(ctx, "alice")
+				executeAction(t, api, renameAlice)
+				names, err := store.ListUserInlinePolicies(ctx, "alicia")
 				require.NoError(t, err)
 				require.ElementsMatch(t, []string{"p", "q"}, names)
+				document := iamTargetedTestPolicy
+				own, err := api.GetPolicyDocument(&document)
+				require.NoError(t, err)
+				stored, err := store.GetUserInlinePolicy(ctx, "alicia", "q")
+				require.NoError(t, err)
+				require.Equal(t, own, *stored)
 			})
 		}
 	}

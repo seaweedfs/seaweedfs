@@ -58,6 +58,25 @@ func TestRaftStateKeepsBucketShards(t *testing.T) {
 	}
 }
 
+func TestRaftStateKeepsBucketNames(t *testing.T) {
+	topo := topology.NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)
+	entry, _ := json.Marshal(&topology.MaxVolumeIdCommand{BucketNamesChange: &topology.BucketNamesChange{Claims: []topology.BucketName{{Bucket: "photos", FilerGroup: "east"}}}})
+	(&StateMachine{topo: topo}).Apply(&hashicorpRaft.Log{Data: entry})
+	require.Equal(t, []topology.BucketName{{Bucket: "photos", FilerGroup: "east", Version: 1}}, topo.BucketNames.Get())
+
+	saved, err := StateMachine{topo: topo}.Save()
+	require.NoError(t, err)
+	snapshot, err := (&StateMachine{topo: topo}).Snapshot()
+	require.NoError(t, err)
+	hashicorpSaved, err := json.Marshal(snapshot)
+	require.NoError(t, err)
+	for _, data := range [][]byte{saved, hashicorpSaved} {
+		restored := topology.NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)
+		require.NoError(t, StateMachine{topo: restored}.Recovery(data))
+		require.Equal(t, topo.BucketNames.Table(), restored.BucketNames.Table())
+	}
+}
+
 // A snapshot can have more of the log than the index it is stored with says.
 func TestRepeatedBucketShardChanges(t *testing.T) {
 	topo := topology.NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)

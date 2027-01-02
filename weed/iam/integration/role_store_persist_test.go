@@ -197,6 +197,26 @@ func TestRoleStoreDirectoryIsTheConfiguredBasePath(t *testing.T) {
 	assert.Empty(t, mgr.RoleStoreDirectory(), "a memory store has no directory")
 }
 
+func TestOIDCProviderStoreDirectoryIsTheConfiguredBasePath(t *testing.T) {
+	mgr := NewIAMManager()
+	assert.Empty(t, mgr.OIDCProviderStoreDirectory(), "no store")
+	mgr.SetOIDCProviderStore(NewMemoryOIDCProviderStore())
+	assert.Empty(t, mgr.OIDCProviderStoreDirectory(), "a memory store has no directory")
+
+	provider := func() string { return "localhost:8888" }
+	for basePath, want := range map[string]string{
+		"": "/etc/iam/oidc-providers", "/custom/idp": "/custom/idp", "/custom/idp/": "/custom/idp", "/custom/idp//": "/custom/idp",
+	} {
+		config := map[string]interface{}{"basePath": basePath}
+		assert.Equal(t, want, NewFilerOIDCProviderStore(config, provider).basePath)
+		roles, err := NewFilerRoleStore(config, provider)
+		require.NoError(t, err)
+		if basePath != "" {
+			assert.Equal(t, want, roles.basePath)
+		}
+	}
+}
+
 // Only the sessions of users have such a role name in their principal. A role of the
 // config file that has one is left out, and the others are loaded.
 func TestConfigFileRoleWithTheNameOfAUserSessionIsNotLoaded(t *testing.T) {
