@@ -131,7 +131,12 @@ func NewFileParts(fullPathFilenames []string) (ret []*FilePart, err error) {
 	ret = make([]*FilePart, len(fullPathFilenames))
 	for index, file := range fullPathFilenames {
 		if ret[index], err = newFilePart(file); err != nil {
-			return
+			for i := 0; i < index; i++ {
+				if closer, ok := ret[i].Reader.(io.Closer); ok {
+					closer.Close()
+				}
+			}
+			return nil, err
 		}
 	}
 	return

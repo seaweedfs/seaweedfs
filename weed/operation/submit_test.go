@@ -5,6 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -105,5 +108,46 @@ func TestFilePartUploadQueryParams(t *testing.T) {
 				t.Errorf("query fsync = %q, want %q (rawQuery=%q)", got, tc.wantFsync, gotRawQuery)
 			}
 		})
+	}
+}
+
+func TestNewFilePartsClosesOpenedFilesOnError(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "first.txt")
+	second := filepath.Join(dir, "second.txt")
+	missing := filepath.Join(dir, "missing.txt")
+	for _, p := range []string{first, second} {
+		if err := os.WriteFile(p, []byte("ok"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	parts, err := NewFileParts([]string{first, second, missing})
+	if err == nil {
+		for _, p := range parts {
+			if closer, ok := p.Reader.(interface{ Close() error }); ok {
+				_ = closer.Close()
+			}
+		}
+		t.Fatal("NewFileParts() error = nil, want error for missing file")
+	}
+	if parts != nil {
+		t.Fatalf("NewFileParts() returned %d parts on error, want nil", len(parts))
+	}
+
+	if runtime.GOOS == "linux" {
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatalf("read /proc/self/fd: %v", err)
+		}
+		for _, e := range entries {
+			target, err := os.Readlink(filepath.Join("/proc/self/fd", e.Name()))
+			if err != nil {
+				continue
+			}
+			if target == first || target == second {
+				t.Errorf("file descriptor %s still open for %s after NewFileParts error", e.Name(), target)
+			}
+		}
 	}
 }
