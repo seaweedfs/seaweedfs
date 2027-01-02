@@ -116,6 +116,7 @@ func (p *descriptorPublisherV3) bindMapV3Progress(c *chunkMapCandidateV3, d *map
 	}
 	p.mapCurrent = c
 	p.mapDomain = d
+	p.showLocked()
 	return nil
 }
 func (p *descriptorPublisherV3) validateMapPublicationV3(next descriptorV3, prepared *preparedMapPublicationV3) error {

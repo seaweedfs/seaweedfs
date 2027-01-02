@@ -85,15 +85,14 @@ func (s *WALStore) prepareMapCheckpointV3(cp uint64, seed bool) (prepared *prepa
 	}()
 
 	v := s.v3
-	s.mu.Lock()
+	v.pub.lockSettled(&s.mu)
 	if err := s.stickyIOFault(); err != nil {
 		s.mu.Unlock()
 		return nil, err
 	}
-	v.pub.descMu.Lock()
-	prior, domain := v.pub.mapCurrent, v.pub.mapDomain
+	view := v.pub.view.Load()
+	prior, domain := view.mapCurrent, view.mapDomain
 	if prior == nil || prior.owner != v.ownedMap || domain != v.mapProof {
-		v.pub.descMu.Unlock()
 		s.mu.Unlock()
 		return nil, mapCoverageRefusal("map_binding_changed")
 	}
@@ -104,8 +103,7 @@ func (s *WALStore) prepareMapCheckpointV3(cp uint64, seed bool) (prepared *prepa
 	// the modeled first-attach coverage upgrade. The store of a volume with a
 	// chunk layer has a layout identity from its creation on. One without has
 	// no attach to wait for: refused here, its log would never drain.
-	if prior.formatID() == mapFormatIDV1 && s.sb.VolumeSize > mapFormatV1MaxBytes && v.pub.cur.LayoutSet && !(seed && s.provenEmptyLocked(&v.pub.cur)) {
-		v.pub.descMu.Unlock()
+	if prior.formatID() == mapFormatIDV1 && s.sb.VolumeSize > mapFormatV1MaxBytes && view.cur.LayoutSet && !(seed && s.provenEmptyLocked(&view.cur)) {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("%w: volume above 256 GiB requires the first-attach coverage upgrade before a map checkpoint", ErrChunkCoverageUnavailable)
 	}
@@ -114,7 +112,6 @@ func (s *WALStore) prepareMapCheckpointV3(cp uint64, seed bool) (prepared *prepa
 	// entries are monotone and idempotent under retained-suffix replay.
 	entries := v.mapEntries.capture()
 	walHead := s.walHead
-	v.pub.descMu.Unlock()
 	s.mu.Unlock()
 	phases.CaptureNs = time.Since(captureStart).Nanoseconds()
 	// Capture bitmap entries before the data sync. A fill or append may have

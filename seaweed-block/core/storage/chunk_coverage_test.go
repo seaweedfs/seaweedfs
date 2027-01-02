@@ -365,8 +365,9 @@ func TestChunkCoverageAdmissionPrecedesSeed(t *testing.T) {
 	before := s.v3.pub.cur
 	cb := s.v3.ownedMap.chunkBlocks
 	s.v3.pub.cur.VolumeSize = 34_000_000 * 64 * 4096
+	s.v3.pub.showLocked()
 	s.v3.ownedMap.chunkBlocks = 64
-	defer func() { s.v3.pub.cur = before; s.v3.ownedMap.chunkBlocks = cb }()
+	defer func() { s.v3.pub.cur = before; s.v3.pub.showLocked(); s.v3.ownedMap.chunkBlocks = cb }()
 	calls := 0
 	err := s.InitializeChunkCoverage(context.Background(), 7, func(uint64, uint64) (ChunkCoverageSeed, error) {
 		calls++

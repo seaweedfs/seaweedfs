@@ -54,7 +54,7 @@ type walStoreV3State struct {
 	// acknowledgement, so no publication straddles a recovery. The one
 	// boundary that cannot hold syncMu across its wait, the outer Sync()
 	// completion, captures recoverGen with its target and rechecks it under
-	// syncMu -> s.mu.
+	// s.mu, which a recovery holds from its first bump to its last.
 	//
 	// recoverGen is bumped at the start AND at the end of every recovery
 	// and reset, the start+end pattern of the map proof epoch: a lock-free

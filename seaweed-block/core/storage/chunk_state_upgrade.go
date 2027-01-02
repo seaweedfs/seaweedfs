@@ -79,6 +79,7 @@ func (s *WALStore) fenceChunkStateUpgradeLocked(epoch uint64) error {
 		// through the same serialized file-sync leaf without changing its fields.
 		if err := p.io.syncFile(func() error { return nil }, p.io.fsync); err != nil {
 			p.failed = fmt.Errorf("%w: upgrade pair confirmation: %w", ErrDescriptorPublishUncertain, err)
+			p.showLocked()
 			if p.io.latch != nil {
 				p.io.latch(p.failed)
 			}
@@ -107,6 +108,7 @@ func (s *WALStore) fenceChunkStateUpgradeLocked(epoch uint64) error {
 		}
 		if err != nil {
 			p.failed = fmt.Errorf("%w: upgrade slot %d readback: %w", ErrDescriptorPublishUncertain, off, err)
+			p.showLocked()
 			if p.io.latch != nil {
 				p.io.latch(p.failed)
 			}

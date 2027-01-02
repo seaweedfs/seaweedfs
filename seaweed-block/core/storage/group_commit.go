@@ -68,7 +68,12 @@ func NewGroupCommitter(cfg GroupCommitterConfig) *GroupCommitter {
 // run drives the batching loop. Call this once in a goroutine.
 func (gc *GroupCommitter) Run() {
 	defer close(gc.done)
-	var lastSyncCompleted time.Time
+	// Callers that the last sync answered, or that queued during it, tend to
+	// sync again at once. The first one back must not take a sync alone while
+	// the others wait for the one after it, so until returnBy a batch waits
+	// for all of them. Who comes later than that is not waited for.
+	var expected int
+	var returnBy time.Time
 	for {
 		select {
 		case <-gc.stopCh:
@@ -83,13 +88,20 @@ func (gc *GroupCommitter) Run() {
 		for {
 			gc.mu.Lock()
 			n := len(gc.pending)
-			// Requests already waiting when the previous sync completed have
-			// had an I/O interval to accumulate; do not delay that batch again.
-			followup := n > 0 && !lastSyncCompleted.IsZero() && gc.pending[0].queued.Before(lastSyncCompleted)
+			// Queued during the last sync or within returnBy after it.
+			returning := n > 0 && expected > 1 && gc.pending[0].queued.Before(returnBy)
 			gc.mu.Unlock()
-			// A lone caller has nobody to batch with. Followers arriving during
-			// this physical sync remain queued for the next batch.
-			if n == 1 || followup || n >= gc.maxBatch {
+			if n >= gc.maxBatch || (expected > 1 && n >= expected) {
+				break
+			}
+			if returning {
+				left := time.Until(returnBy)
+				if left <= 0 {
+					break
+				}
+				deadline.Reset(left)
+			} else if n == 1 {
+				// A lone caller has nobody to batch with.
 				break
 			}
 			select {
@@ -119,7 +131,11 @@ func (gc *GroupCommitter) Run() {
 			gc.waitLatency.Observe(started.Sub(w.queued))
 		}
 		err := gc.fsyncSafe()
-		lastSyncCompleted = time.Now()
+		completed := time.Now()
+		gc.mu.Lock()
+		expected = len(batch) + len(gc.pending)
+		gc.mu.Unlock()
+		returnBy = completed.Add(min(gc.maxDelay, completed.Sub(started)/4))
 		gc.syncCount.Add(1)
 		for _, ch := range batch {
 			ch.done <- err

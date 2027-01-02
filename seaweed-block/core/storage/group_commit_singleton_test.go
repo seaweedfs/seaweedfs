@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -117,6 +118,94 @@ func TestGroupCommitSingletonFollowersRequireNextPhysicalSync(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("physical syncs=%d", calls.Load())
+	}
+}
+
+// The caller that a sync answered syncs again at once, while seven others wait
+// since that sync. All eight share the next one. Without a wait for the first,
+// it would be alone in every second sync from then on.
+func TestGroupCommitWaitsForTheCallerItJustAnswered(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	gc := NewGroupCommitter(GroupCommitterConfig{MaxDelay: 5 * time.Second, SyncFunc: func() error {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+			// The wait is a part of the last sync's duration: make that long.
+			<-time.NewTimer(800 * time.Millisecond).C
+		}
+		return nil
+	}})
+	go gc.Run()
+	defer gc.Stop()
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	results := make(chan error, 9)
+	go func() {
+		results <- gc.SyncCache()
+		results <- gc.SyncCache()
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the first sync did not start")
+	}
+	for i := 0; i < 7; i++ {
+		go func() { results <- gc.SyncCache() }()
+	}
+	waitCommitPending(t, gc, 7)
+	releaseOnce()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for i := 0; i < 9; i++ {
+		if err := receiveCommitResult(t, results, deadline.C); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("%d physical syncs, want 2: one for the first caller, one for all eight", n)
+	}
+}
+
+// Two of three callers are back before the committer looks. The third stays
+// away, and they wait for it no longer than a part of the last sync.
+func TestGroupCommitWaitForAMissingCallerIsShort(t *testing.T) {
+	var calls atomic.Int32
+	gc := NewGroupCommitter(GroupCommitterConfig{MaxDelay: 30 * time.Second, SyncFunc: func() error {
+		if calls.Add(1) == 1 {
+			<-time.NewTimer(400 * time.Millisecond).C
+		}
+		return nil
+	}})
+	enqueue := func(n int) []chan error {
+		waiters := make([]chan error, n)
+		gc.mu.Lock()
+		for i := range waiters {
+			waiters[i] = make(chan error, 1)
+			gc.pending = append(gc.pending, commitWaiter{done: waiters[i], queued: time.Now()})
+		}
+		gc.mu.Unlock()
+		gc.notifyCh <- struct{}{}
+		return waiters
+	}
+	gc.maxBatch = 3
+	first := enqueue(3)
+	go gc.Run()
+	defer gc.Stop()
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	for _, w := range first {
+		if err := receiveCommitResult(t, w, deadline.C); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, w := range enqueue(2) {
+		if err := receiveCommitResult(t, w, deadline.C); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("%d physical syncs, want 2", n)
 	}
 }
 

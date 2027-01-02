@@ -19,13 +19,11 @@ var errWALBindingV3 = errors.New("storage: v3 WAL nonce/cursor binding refused")
 // previously appended LSN. This keeps the physical and logical prefixes aligned.
 var ErrWALLSNOrder = errors.New("storage: v3 WAL LSN must strictly increase")
 
-// walSnapshotV3 takes the descriptor and its reuse floor in one snapshot.
-// It releases descMu before any writer lock, pwrite or callback is acquired.
+// walSnapshotV3 is the descriptor and its reuse floor in one snapshot. It
+// takes no lock (see descriptorPublisherV3.view).
 func (p *descriptorPublisherV3) walSnapshotV3() (descriptorV3, uint64, bool) {
-	p.descMu.Lock()
-	defer p.descMu.Unlock()
-	floor, ok := p.reuseFloorLocked()
-	return p.cur, floor, ok
+	v := p.view.Load()
+	return v.cur, v.floor, v.floorOK
 }
 
 // walWriterV3 is dark until activation. Its caller serializes store changes,

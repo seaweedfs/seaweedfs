@@ -34,6 +34,7 @@ func newMapPublicationHarnessV3(t *testing.T, gen uint64) *mapPublicationHarness
 	}
 	d = c.descriptor(d)
 	h.pub.cur = d
+	h.pub.showLocked()
 	if _, e = h.f.WriteAt(d.encode(), 0); e != nil {
 		t.Fatal(e)
 	}

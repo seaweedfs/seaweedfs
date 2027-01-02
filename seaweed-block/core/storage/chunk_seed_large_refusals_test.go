@@ -115,6 +115,7 @@ func TestAboveTheFirstFormatsSizeOnlyTheSeedOfAnEmptyStoreIsACheckpoint(t *testi
 		s := empty(t)
 		s.v3.pub.descMu.Lock()
 		s.v3.pub.cur.ChunkStateFormat, s.v3.pub.cur.LocalWorkEpoch = 1, 1
+		s.v3.pub.showLocked()
 		s.v3.pub.descMu.Unlock()
 		s.sb.VolumeSize = size
 		refused(t, s, "the seed", ErrChunkCoverageUnavailable, seed(s))
@@ -151,6 +152,7 @@ func TestAboveTheFirstFormatsSizeOnlyTheSeedOfAnEmptyStoreIsACheckpoint(t *testi
 		// Even if its identity said that it is fresh.
 		r.v3.pub.descMu.Lock()
 		r.v3.pub.cur.LayoutFresh = true
+		r.v3.pub.showLocked()
 		r.v3.pub.descMu.Unlock()
 		refused(t, r, "the seed of a copy that says it is fresh", ErrChunkCoverageUnavailable, seed(r))
 	})

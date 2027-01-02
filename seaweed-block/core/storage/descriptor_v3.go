@@ -70,6 +70,16 @@ type descriptorPublisherV3 struct {
 	other      descriptorV3 // fallback slot, when valid
 	otherValid bool
 
+	// view is what current and walSnapshotV3 answer, replaced under descMu
+	// when a publication has ended. They do not wait for descMu: it is held
+	// across the slot's fsync, each Sync publishes a slot, and a write asks
+	// with WALStore.mu held, so one write waiting here would stop every read
+	// and write of the store until that fsync ends.
+	view atomic.Pointer[descriptorViewV3]
+	// mapPublishing: a publication of a map is in flight. It is set before the
+	// publisher releases the store lock, and cleared after view is replaced.
+	mapPublishing atomic.Bool
+
 	io     descriptorIOV3
 	accept slotImplAcceptor
 
@@ -88,12 +98,31 @@ type descriptorPublisherV3 struct {
 	trace func(event string)
 }
 
+// descriptorViewV3 is one published state: the authoritative descriptor and
+// the reuse floor of both slots. While a publication is in flight the view
+// is the state before it: the floor never passes a tail that either slot may
+// hold on disk.
+type descriptorViewV3 struct {
+	cur        descriptorV3
+	floor      uint64
+	floorOK    bool
+	mapCurrent *chunkMapCandidateV3
+	mapDomain  *mapProofEpochV3
+}
+
 func newDescriptorPublisherV3(cur descriptorV3, curSlot slotIDV3, other *descriptorV3, io descriptorIOV3) *descriptorPublisherV3 {
 	p := &descriptorPublisherV3{cur: cur, curSlot: curSlot, io: io}
 	if other != nil {
 		p.other, p.otherValid = *other, true
 	}
+	p.showLocked()
 	return p
+}
+
+// showLocked makes the state under descMu the one that readers get.
+func (p *descriptorPublisherV3) showLocked() {
+	floor, ok := p.reuseFloorLocked()
+	p.view.Store(&descriptorViewV3{cur: p.cur, floor: floor, floorOK: ok, mapCurrent: p.mapCurrent, mapDomain: p.mapDomain})
 }
 
 func (p *descriptorPublisherV3) note(event string) {
@@ -102,12 +131,27 @@ func (p *descriptorPublisherV3) note(event string) {
 	}
 }
 
-// current returns the authoritative descriptor.
-func (p *descriptorPublisherV3) current() descriptorV3 {
-	p.descMu.Lock()
-	defer p.descMu.Unlock()
-	return p.cur
+// lockSettled takes storeMu with no map publication in flight. A map that is
+// prepared from the state before one may be refused after it, so a checkpoint
+// captures under this lock. It waits for the publication in flight before
+// storeMu, which that fsync must not hold up (see view), and without the
+// leader role, so a queued Sync does not delay the preparation. A publication
+// that begins after the wait matters only if it is a map's: one of a Sync
+// keeps the map, and waiting for each of those could go on without end.
+func (p *descriptorPublisherV3) lockSettled(storeMu sync.Locker) {
+	for {
+		p.descMu.Lock()
+		p.descMu.Unlock() //nolint:staticcheck // an empty critical section: waiting is the point
+		storeMu.Lock()
+		if !p.mapPublishing.Load() {
+			return
+		}
+		storeMu.Unlock()
+	}
 }
+
+// current returns the authoritative descriptor. It takes no lock (see view).
+func (p *descriptorPublisherV3) current() descriptorV3 { return p.view.Load().cur }
 
 // reuseFloor is the lowest logical WAL position still referenced by a valid
 // slot (DESIGN 5): min of both tails when both carry the same nonce. With
@@ -152,6 +196,7 @@ func (p *descriptorPublisherV3) publishWithMapV3(storeMu sync.Locker, snap func(
 		}
 		p.descMu.Lock()
 		p.note("lock descMu")
+		p.mapPublishing.Store(prepared != nil)
 		storeMu.Unlock()
 		p.note("unlock WALStore.mu")
 	} else {
@@ -159,6 +204,7 @@ func (p *descriptorPublisherV3) publishWithMapV3(storeMu sync.Locker, snap func(
 		p.note("lock descMu")
 	}
 	defer func() {
+		p.mapPublishing.Store(false)
 		p.note("unlock descMu")
 		p.descMu.Unlock()
 	}()
@@ -248,6 +294,7 @@ func (p *descriptorPublisherV3) publishLockedCoreV3(mutate func(next *descriptor
 			uncertain := next
 			p.uncertain = &uncertain
 			p.failed = fmt.Errorf("%w: %w", ErrDescriptorPublishUncertain, err)
+			p.showLocked()
 			// The store fault was latched inside the leaf (write error) or by
 			// the leaf itself (fsync error); latching again is a no-op.
 			if p.io.latch != nil {
@@ -271,6 +318,7 @@ func (p *descriptorPublisherV3) publishLockedCoreV3(mutate func(next *descriptor
 	if prepared != nil {
 		p.mapCurrent = prepared.candidate
 	}
+	p.showLocked()
 	// Report the slot tuples to the owned map (descMu -> liveMu): roots
 	// neither slot names any more, and superseded candidates, are released.
 	// A publication before the map is bound reports nothing; that only

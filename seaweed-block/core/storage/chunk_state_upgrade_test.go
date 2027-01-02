@@ -241,6 +241,9 @@ func TestChunkStateUpgradeReopenedCachedPairNeedsFreshSync(t *testing.T) {
 	if err := next.FenceChunkStateUpgrade(7); !errors.Is(err, ErrDescriptorPublishUncertain) || calls != 1 {
 		t.Fatalf("cached reopened pair completed without a fresh sync: calls=%d err=%v", calls, err)
 	}
+	if _, floor, ok := p.walSnapshotV3(); ok {
+		t.Fatalf("after a failed confirmation a writer may still reuse the log below %d", floor)
+	}
 	p.io.fsync = realSync
 	if err := next.FenceChunkStateUpgrade(7); !errors.Is(err, ErrDescriptorPublishUncertain) {
 		t.Fatalf("failed fresh confirmation was not latched: %v", err)
@@ -302,6 +305,9 @@ func TestChunkStateUpgradeRejectsSuccessfulWrongReadback(t *testing.T) {
 				}
 				if err := s.FenceChunkStateUpgrade(7); !errors.Is(err, ErrDescriptorPublishUncertain) {
 					t.Fatalf("successful wrong readback completed: %v", err)
+				}
+				if _, floor, ok := s.v3.pub.walSnapshotV3(); ok {
+					t.Fatalf("after a wrong readback a writer may still reuse the log below %d", floor)
 				}
 				s.v3.pub.io.readSlot = read
 				if err := s.FenceChunkStateUpgrade(7); !errors.Is(err, ErrDescriptorPublishUncertain) {
