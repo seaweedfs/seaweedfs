@@ -408,6 +408,45 @@ func TestEcBalanceSendsNothingToServerWithoutTheDiskType(t *testing.T) {
 	}
 }
 
+// ssdSourceTopology is a server with a full hdd and the new shards of volume 1 on
+// its ssd, beside two servers with five free ec slots each on their hdd.
+func ssdSourceTopology() *master_pb.TopologyInfo {
+	src := mixedDiskNode("src:8080", 0, 1)
+	src.DiskInfos["ssd"].EcShardInfos = []*master_pb.VolumeEcShardInformationMessage{{
+		Id: 1, Collection: "c1", DiskType: "ssd", DiskId: 1, EcIndexBits: 1<<erasure_coding.TotalShardsCount - 1}}
+	rack := &master_pb.RackInfo{Id: "r1", DataNodeInfos: []*master_pb.DataNodeInfo{src}}
+	for i := 1; i <= 2; i++ {
+		dn := mixedDiskNode(fmt.Sprintf("dst%d:8080", i), erasure_coding.DataShardsCount, 0)
+		dn.DiskInfos[""].EcShardInfos = []*master_pb.VolumeEcShardInformationMessage{{
+			Id: uint32(50 + i), Collection: "other", EcIndexBits: 1<<(erasure_coding.DataShardsCount-5) - 1}}
+		rack.DataNodeInfos = append(rack.DataNodeInfos, dn)
+	}
+	return &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{Id: "dc1", RackInfos: []*master_pb.RackInfo{rack}}}}
+}
+
+// The shards that leave the ssd of a server make no room on its full hdd.
+func TestEcBalanceSendsNothingBackToFullHdd(t *testing.T) {
+	for name, hdd := range map[string]*master_pb.DiskInfo{
+		"full hdd":             {VolumeCount: 1, MaxVolumeCount: 1, VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: 100}}},
+		"hdd without any slot": {},
+	} {
+		topo := ssdSourceTopology()
+		topo.DataCenterInfos[0].RackInfos[0].DataNodeInfos[0].DiskInfos[""] = hdd
+		nodes, _ := CollectEcVolumeServersByDc(topo, "", types.HardDriveType)
+		migrating := map[uint32]bool{1: true}
+		planned, volumeRatio, _ := toBalancerTopology(nodes, []string{"c1"}, types.HardDriveType, migrating, migrating, nil, nil)
+		moves := ecbalancer.Plan(planned, ecbalancer.Options{Ratio: defaultECRatio, VolumeRatio: volumeRatio, GlobalUtilizationBased: true})
+		if len(moves) == 0 {
+			t.Errorf("%s: no shard was moved", name)
+		}
+		for _, m := range moves {
+			if m.TargetNode == "src:8080" {
+				t.Errorf("%s: shard %d.%d is sent back by phase %s", name, m.VolumeID, m.ShardID, m.Phase)
+			}
+		}
+	}
+}
+
 // TestEcBalanceNoReceivingTargetFails surfaces the refusal when every
 // destination that could take a shard has rejected a copy, rather than
 // reporting success for a plan that moved nothing.

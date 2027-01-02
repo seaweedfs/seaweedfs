@@ -1285,3 +1285,29 @@ func TestGlobalRelievesAFullNodeOnASharedMachine(t *testing.T) {
 		t.Errorf("a second Plan has %d moves", len(again))
 	}
 }
+
+// Deleting a duplicate on a source-only disk makes no room on the node.
+func TestDedupOnSourceOnlyDiskFreesNoSlot(t *testing.T) {
+	for _, sourceOnly := range []bool{false, true} {
+		topo := NewTopology()
+		for _, id := range []string{"a", "b"} {
+			n := topo.AddNode(id, "dc1", "dc1:r1", 0)
+			if sourceOnly {
+				n.SetDiskSourceOnly(1)
+			} else {
+				n.AddDisk(1, "", 0, 1)
+			}
+			n.AddShards(1, "c", 1, 1)
+		}
+		racks := buildRacks(topo.nodes)
+		moves := detectDuplicateShards(volKey{collection: "c", vid: 1}, topo.nodes, erasure_coding.TotalShardsCount)
+		applyMovesToTopology(moves, racks)
+		want := 1
+		if sourceOnly {
+			want = 0
+		}
+		if got := topo.nodes["a"].freeSlots + topo.nodes["b"].freeSlots; len(moves) != 1 || got != want || racks["dc1:r1"].freeSlots != want {
+			t.Errorf("source only %v: %d deletions free %d slots on the nodes and %d in the rack, want %d", sourceOnly, len(moves), got, racks["dc1:r1"].freeSlots, want)
+		}
+	}
+}

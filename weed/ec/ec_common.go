@@ -1189,6 +1189,7 @@ func toBalancerTopology(ecNodes []*EcNode, collections []string, diskType types.
 		for diskId, d := range en.Disks {
 			// The planner takes "", the key of hdd, as any type.
 			if d.DiskType != string(diskType) {
+				node.SetDiskSourceOnly(diskId)
 				continue
 			}
 			node.AddDisk(diskId, d.DiskType, d.FreeEcSlots, d.EcShardCount)
