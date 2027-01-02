@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -84,8 +85,9 @@ func TestNewGrantedParents(t *testing.T) {
 }
 
 // scopedFiler holds directories and, as a filer does with a scoped token,
-// refuses every path outside the token's prefixes. It records what it refused
-// and was asked to change.
+// refuses every path outside the token's prefixes, and a create that has it
+// check for a missing directory outside them. It records what it refused and was
+// asked to change.
 type scopedFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	subscribed chan *filer_pb.SubscribeMetadataRequest
@@ -106,6 +108,10 @@ func (f *scopedFiler) admit(ctx context.Context, path string) error {
 	defer f.mu.Unlock()
 	f.refused = append(f.refused, path)
 	return status.Errorf(codes.PermissionDenied, "%s is outside the token's scope", path)
+}
+
+func (f *scopedFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{Capabilities: []string{filer_pb.OfEveryFiler(filer_pb.CapabilityCreateChecksDirectory)}}, nil
 }
 
 func (f *scopedFiler) LookupDirectoryEntry(ctx context.Context, in *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -133,6 +139,14 @@ func (f *scopedFiler) CreateEntry(ctx context.Context, in *filer_pb.CreateEntryR
 	path := string(util.NewFullPath(in.Directory, in.Entry.Name))
 	if err := f.admit(ctx, path); err != nil {
 		return nil, err
+	}
+	f.mu.Lock()
+	missing := !slices.Contains(f.dirs, in.Directory)
+	f.mu.Unlock()
+	if missing && !in.SkipCheckParentDirectory {
+		if err := f.admit(ctx, in.Directory); err != nil {
+			return nil, err
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -272,7 +286,7 @@ func TestMadeUpListingHonorsRange(t *testing.T) {
 
 func TestMadeUpParentsRefuseChanges(t *testing.T) {
 	token := scopedToken(randomFilerKey(t), "t", "/a/u1", "/a/new")
-	wfs, fake, _ := newScopedMount(t, token, "/a/u1", "/a/u10")
+	wfs, fake, _ := newScopedMount(t, token, "/a", "/a/u1", "/a/u10")
 	dir := wfs.inodeToPath.Lookup("/a", 12, true, false, 0, true)
 	own := wfs.inodeToPath.Lookup("/a/u1", 1, true, false, 0, true)
 	file := wfs.inodeToPath.Lookup("/a/u1/f", 1, false, false, 0, true)
@@ -337,6 +351,40 @@ func TestMadeUpParentsRefuseChanges(t *testing.T) {
 	// The prefix itself is the filer's to decide.
 	if code := wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: in(dir)}, "new", &fuse.EntryOut{}); code != fuse.OK || !slices.Equal(fake.created, []string{"/a/new"}) {
 		t.Errorf("mkdir of a granted prefix = %v, created %v", code, fake.created)
+	}
+}
+
+// A made-up parent is shown whether the filer has it or not. Without it, what is
+// stored at the granted prefix would be in no listing above, so it is refused.
+func TestGrantedPrefixNeedsItsParentOnTheFiler(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		dirs []string
+		made bool
+	}{
+		{"the filer has the parent", []string{"/a"}, true},
+		{"the filer lacks the parent", nil, false},
+	} {
+		for kind, create := range map[string]func(wfs *WFS, dir uint64) fuse.Status{
+			"mkdir": func(wfs *WFS, dir uint64) fuse.Status {
+				return wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: dir}}, "new", &fuse.EntryOut{})
+			},
+			"mknod": func(wfs *WFS, dir uint64) fuse.Status {
+				return wfs.Mknod(nil, &fuse.MknodIn{InHeader: fuse.InHeader{NodeId: dir}, Mode: syscall.S_IFREG | 0o644}, "new", &fuse.EntryOut{})
+			},
+			"symlink": func(wfs *WFS, dir uint64) fuse.Status {
+				return wfs.Symlink(nil, &fuse.InHeader{NodeId: dir}, "target", "new", &fuse.EntryOut{})
+			},
+		} {
+			t.Run(tt.name+"/"+kind, func(t *testing.T) {
+				wfs, fake, _ := newScopedMount(t, scopedToken(randomFilerKey(t), "t", "/a/new"), tt.dirs...)
+				dir := wfs.inodeToPath.Lookup("/a", 12, true, false, 0, true)
+				code := create(wfs, dir)
+				if stored := slices.Contains(fake.created, "/a/new"); (code == fuse.OK) != tt.made || stored != tt.made {
+					t.Errorf("%s = %v, stored %v, want it made: %v", kind, code, stored, tt.made)
+				}
+			})
+		}
 	}
 }
 
