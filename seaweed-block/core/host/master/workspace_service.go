@@ -69,8 +69,7 @@ func (s *services) workspaceVolumeForRenewal(volume string) error {
 }
 
 // leaseRefusal is a renewal refusal with its typed kind as a status detail
-// (code FailedPrecondition and text as before). Only BARRIER, MOVED and
-// DELETED are sent; a refusal without a detail is OTHER.
+// (code FailedPrecondition and text as before). A refusal without a detail is OTHER.
 func leaseRefusal(text string, kind control.WorkspaceLeaseRefusal_Kind, retryAfter time.Duration) error {
 	st := status.New(codes.FailedPrecondition, text)
 	if d, err := st.WithDetails(&control.WorkspaceLeaseRefusal{Kind: kind, RetryAfterNs: int64(retryAfter)}); err == nil {
@@ -174,6 +173,10 @@ func (s *services) RenewWorkspaceLease(ctx context.Context, q *control.Workspace
 	l, err := s.host.Publisher().RenewWorkspaceLease(ctx, q.GetVolumeId(), q.GetReplicaId(), q.GetEpoch(), s.host.formatReadProof(q.GetVolumeId(), q.GetReplicaId(), q.GetServerId(), q.GetEpoch()))
 	if errors.Is(err, authority.ErrWorkspaceRevoked) {
 		return nil, leaseRefusal(fmt.Sprintf("volume %s was moved or revoked; inspect sw-block ops workspace show --master MASTER --volume %s, complete the intended move, and leave this old unit stopped", q.GetVolumeId(), q.GetVolumeId()), control.WorkspaceLeaseRefusal_FINAL, 0)
+	}
+	if errors.Is(err, authority.ErrWorkspaceWriterBusy) {
+		// An advisory delay, matching the holder's fast poll after a barrier.
+		return nil, leaseRefusal(err.Error(), control.WorkspaceLeaseRefusal_BUSY, 200*time.Millisecond)
 	}
 	var barrier *authority.LeaseBarrierError
 	if errors.As(err, &barrier) {

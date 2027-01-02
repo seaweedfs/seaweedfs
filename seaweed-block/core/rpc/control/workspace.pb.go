@@ -30,6 +30,7 @@ const (
 	WorkspaceLeaseRefusal_DELETED  WorkspaceLeaseRefusal_Kind = 3
 	WorkspaceLeaseRefusal_IDENTITY WorkspaceLeaseRefusal_Kind = 4
 	WorkspaceLeaseRefusal_FINAL    WorkspaceLeaseRefusal_Kind = 5
+	WorkspaceLeaseRefusal_BUSY     WorkspaceLeaseRefusal_Kind = 6
 )
 
 // Enum value maps for WorkspaceLeaseRefusal_Kind.
@@ -41,6 +42,7 @@ var (
 		3: "DELETED",
 		4: "IDENTITY",
 		5: "FINAL",
+		6: "BUSY",
 	}
 	WorkspaceLeaseRefusal_Kind_value = map[string]int32{
 		"OTHER":    0,
@@ -49,6 +51,7 @@ var (
 		"DELETED":  3,
 		"IDENTITY": 4,
 		"FINAL":    5,
+		"BUSY":     6,
 	}
 )
 
@@ -325,7 +328,9 @@ func (x *WorkspaceLeaseFact) GetFormatLevel() uint32 {
 // The typed reason of a RenewWorkspaceLease refusal, carried as a gRPC status
 // detail (code and text unchanged). A refusal without it is OTHER. MOVED and
 // DELETED are set only on a permanent, known fact; every doubtful case is
-// OTHER. retry_after_ns (BARRIER only) is relative to the request's start.
+// OTHER. For BARRIER, retry_after_ns is relative to the request's start.
+// BUSY: an expired re-grant found the publisher writer lock held. No lease
+// was issued. retry_after_ns is an advisory retry delay, not a lease or barrier.
 // IDENTITY (also on a SubscribeAssignments refusal): the caller's server id is
 // not registered, or it calls from another host than the registered one;
 // identity names which ("unregistered" or "wrong_host").
@@ -1337,18 +1342,19 @@ const file_workspace_proto_rawDesc = "" +
 	"\fvalid_for_ns\x18\x05 \x01(\x03R\n" +
 	"validForNs\x12\x1a\n" +
 	"\brevoking\x18\x06 \x01(\bR\brevoking\x12!\n" +
-	"\fformat_level\x18\a \x01(\rR\vformatLevel\"\xf3\x01\n" +
+	"\fformat_level\x18\a \x01(\rR\vformatLevel\"\xfd\x01\n" +
 	"\x15WorkspaceLeaseRefusal\x12G\n" +
 	"\x04kind\x18\x01 \x01(\x0e23.seaweedfs.block.control.WorkspaceLeaseRefusal.KindR\x04kind\x12$\n" +
 	"\x0eretry_after_ns\x18\x02 \x01(\x03R\fretryAfterNs\x12\x1a\n" +
-	"\bidentity\x18\x03 \x01(\tR\bidentity\"O\n" +
+	"\bidentity\x18\x03 \x01(\tR\bidentity\"Y\n" +
 	"\x04Kind\x12\t\n" +
 	"\x05OTHER\x10\x00\x12\v\n" +
 	"\aBARRIER\x10\x01\x12\t\n" +
 	"\x05MOVED\x10\x02\x12\v\n" +
 	"\aDELETED\x10\x03\x12\f\n" +
 	"\bIDENTITY\x10\x04\x12\t\n" +
-	"\x05FINAL\x10\x05\"{\n" +
+	"\x05FINAL\x10\x05\x12\b\n" +
+	"\x04BUSY\x10\x06\"{\n" +
 	"\x16WorkspaceRevocationAck\x12F\n" +
 	"\bidentity\x18\x01 \x01(\v2*.seaweedfs.block.control.WorkspaceIdentityR\bidentity\x12\x19\n" +
 	"\bhead_gen\x18\x02 \x01(\x04R\aheadGen\"\xf6\x02\n" +

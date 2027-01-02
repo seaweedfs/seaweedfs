@@ -331,6 +331,7 @@ core/host/master/workspace_binding.go	MoveAdmission.Ack
 core/host/master/workspace_service.go	FormatGate.Grant
 core/host/master/workspace_service.go	FormatGate.Place
 core/host/master/workspace_service.go	FormatGate.Renew
+core/host/master/workspace_service.go	HolderInterface.Regrant
 core/host/master/workspace_service.go	MoveAdmission.ReadForMove
 core/host/master/workspace_service.go	StopAndRestart.ReadClean
 core/host/node/plan.go	NONE: text-and-tests: names and the body of a start call, made and checked as the manager checks it; no state and no write (TestRecoverPlanOfOneServer)
