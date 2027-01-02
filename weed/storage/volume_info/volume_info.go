@@ -100,10 +100,11 @@ func SaveVolumeInfo(fileName string, volumeInfo *volume_server_pb.VolumeInfo) er
 		return fmt.Errorf("failed to check %s not writable", fileName)
 	}
 
+	// Only the fields that are set: versions before 4.57 refuse the whole file for
+	// one field that they do not know.
 	m := jsonpb.MarshalOptions{
-		AllowPartial:    true,
-		EmitUnpopulated: true,
-		Indent:          "  ",
+		AllowPartial: true,
+		Indent:       "  ",
 	}
 
 	text, marshalErr := m.Marshal(volumeInfo)

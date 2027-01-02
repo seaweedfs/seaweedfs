@@ -335,39 +335,65 @@ mod string_or_i64 {
     }
 }
 
+/// Only the fields that are set are written, like Go's SaveVolumeInfo: Go versions
+/// before 4.57 refuse the whole .vif for one field that they do not know.
+fn is_unset<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
 /// Serde-compatible representation of RemoteFile for .vif JSON serialization.
 /// Field names use snake_case to match Go's protobuf JSON output (jsonpb).
 #[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
 pub struct VifRemoteFile {
-    #[serde(default, rename = "backendType")]
+    #[serde(default, rename = "backendType", skip_serializing_if = "is_unset")]
     pub backend_type: String,
-    #[serde(default, rename = "backendId")]
+    #[serde(default, rename = "backendId", skip_serializing_if = "is_unset")]
     pub backend_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_unset")]
     pub key: String,
-    #[serde(default, with = "string_or_u64")]
+    #[serde(default, with = "string_or_u64", skip_serializing_if = "is_unset")]
     pub offset: u64,
-    #[serde(default, rename = "fileSize", with = "string_or_u64")]
+    #[serde(
+        default,
+        rename = "fileSize",
+        with = "string_or_u64",
+        skip_serializing_if = "is_unset"
+    )]
     pub file_size: u64,
-    #[serde(default, rename = "modifiedTime", with = "string_or_u64")]
+    #[serde(
+        default,
+        rename = "modifiedTime",
+        with = "string_or_u64",
+        skip_serializing_if = "is_unset"
+    )]
     pub modified_time: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_unset")]
     pub extension: String,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
 pub struct VifEcShardConfig {
-    #[serde(default, rename = "dataShards")]
+    #[serde(default, rename = "dataShards", skip_serializing_if = "is_unset")]
     pub data_shards: u32,
-    #[serde(default, rename = "parityShards")]
+    #[serde(default, rename = "parityShards", skip_serializing_if = "is_unset")]
     pub parity_shards: u32,
     /// Encode time (unix nanos). Shards and .ecx of one encode run share it,
     /// so a read served from a different run's shard is rejected.
-    #[serde(default, rename = "encodeTsNs", with = "string_or_i64")]
+    #[serde(
+        default,
+        rename = "encodeTsNs",
+        with = "string_or_i64",
+        skip_serializing_if = "is_unset"
+    )]
     pub encode_ts_ns: i64,
     /// Uniform block layout: each shard is a single contiguous block of this
     /// many bytes. 0 = legacy 1GiB/1MiB two-tier layout.
-    #[serde(default, rename = "blockSize", with = "string_or_i64")]
+    #[serde(
+        default,
+        rename = "blockSize",
+        with = "string_or_i64",
+        skip_serializing_if = "is_unset"
+    )]
     pub block_size: i64,
 }
 
@@ -422,22 +448,32 @@ impl OldVersionVifVolumeInfo {
 }
 
 /// Serde-compatible representation of VolumeInfo for .vif JSON serialization.
-/// Matches Go's protobuf JSON format (jsonpb with EmitUnpopulated=true).
+/// Matches Go's protobuf JSON format (jsonpb).
 #[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
 pub struct VifVolumeInfo {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<VifRemoteFile>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_unset")]
     pub version: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_unset")]
     pub replication: String,
-    #[serde(default, rename = "bytesOffset")]
+    #[serde(default, rename = "bytesOffset", skip_serializing_if = "is_unset")]
     pub bytes_offset: u32,
-    #[serde(default, rename = "datFileSize", with = "string_or_i64")]
+    #[serde(
+        default,
+        rename = "datFileSize",
+        with = "string_or_i64",
+        skip_serializing_if = "is_unset"
+    )]
     pub dat_file_size: i64,
-    #[serde(default, rename = "expireAtSec", with = "string_or_u64")]
+    #[serde(
+        default,
+        rename = "expireAtSec",
+        with = "string_or_u64",
+        skip_serializing_if = "is_unset"
+    )]
     pub expire_at_sec: u64,
-    #[serde(default, rename = "readOnly")]
+    #[serde(default, rename = "readOnly", skip_serializing_if = "is_unset")]
     pub read_only: bool,
     #[serde(
         default,
@@ -445,11 +481,24 @@ pub struct VifVolumeInfo {
         skip_serializing_if = "Option::is_none"
     )]
     pub ec_shard_config: Option<VifEcShardConfig>,
-    #[serde(default, rename = "readOnlyCanDelete")]
+    #[serde(
+        default,
+        rename = "readOnlyCanDelete",
+        skip_serializing_if = "is_unset"
+    )]
     pub read_only_can_delete: bool,
-    #[serde(default, rename = "vacuumedMaxFileKey", with = "string_or_u64")]
+    #[serde(
+        default,
+        rename = "vacuumedMaxFileKey",
+        with = "string_or_u64",
+        skip_serializing_if = "is_unset"
+    )]
     pub vacuumed_max_file_key: u64,
-    #[serde(default, rename = "vacuumedCompactionRevision")]
+    #[serde(
+        default,
+        rename = "vacuumedCompactionRevision",
+        skip_serializing_if = "is_unset"
+    )]
     pub vacuumed_compaction_revision: u32,
 }
 
@@ -16242,6 +16291,30 @@ mod tests {
         assert!(fsync_dir(file.to_str().unwrap()).is_ok());
         let missing = tmp.path().join("gone").join("1.vif");
         assert!(fsync_dir(missing.to_str().unwrap()).is_err());
+    }
+
+    /// Go versions before 4.57 refuse a .vif with a field that they do not know,
+    /// so it names only the fields that are set.
+    #[test]
+    fn test_vif_names_only_the_fields_that_are_set() {
+        let vif = VifVolumeInfo {
+            version: 3,
+            read_only: true,
+            ec_shard_config: Some(VifEcShardConfig {
+                data_shards: 10,
+                parity_shards: 4,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&vif).unwrap(),
+            serde_json::json!({
+                "version": 3,
+                "readOnly": true,
+                "ecShardConfig": {"dataShards": 10, "parityShards": 4},
+            })
+        );
     }
 
     #[test]

@@ -1,9 +1,12 @@
 package volume_info
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 )
 
 func writeVif(t *testing.T, content string) string {
@@ -46,6 +49,26 @@ func TestMaybeLoadVolumeInfoKeepsKnownFieldsOfANewerVersion(t *testing.T) {
 	}
 	if volumeInfo.GetVersion() != 3 || volumeInfo.GetReplication() != "001" || volumeInfo.GetBytesOffset() != 4 || volumeInfo.GetDatFileSize() != 1024 {
 		t.Errorf("volume info %v: version, replication, offset size or dat size lost", volumeInfo)
+	}
+}
+
+// Versions before 4.57 refuse a .vif with a field that they do not know, so it
+// names only the fields that are set.
+func TestSaveVolumeInfoNamesOnlyTheFieldsThatAreSet(t *testing.T) {
+	fileName := filepath.Join(t.TempDir(), "7.vif")
+	if err := SaveVolumeInfo(fileName, &volume_server_pb.VolumeInfo{Version: 3, ReadOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(fileName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if len(fields) != 2 || fields["version"] != 3.0 || fields["readOnly"] != true {
+		t.Errorf("the .vif has %v, want the version and the read-only mark", fields)
 	}
 }
 
