@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
@@ -50,7 +51,8 @@ func TestSnapshotHasACommitWholeOrNotAtAll(t *testing.T) {
 		}
 	})
 	values := map[string]bool{}
-	for range 500 {
+	// with one CPU, the moves can take a while to get their turn
+	for n, began := 0, time.Now(); n < 500 || len(values) < 2 && time.Since(began) < 10*time.Second; n++ {
 		snapshotCtx, release, err := s.WithSnapshot(ctx, dbs)
 		if err != nil {
 			t.Fatal(err)
