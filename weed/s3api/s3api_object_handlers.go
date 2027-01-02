@@ -85,6 +85,36 @@ func (c *commitOnFirstWrite) Commit() {
 	}
 }
 
+// requestedByteRange resolves a Range header against size bytes. S3 knows one range of
+// plain digits and serves the whole object for anything else, for which ok is false. A
+// start that is not below size cannot be satisfied.
+func requestedByteRange(rangeHeader string, size int64) (start, end int64, ok bool) {
+	rangeSpec, isBytes := strings.CutPrefix(rangeHeader, "bytes=")
+	first, last, hasDash := strings.Cut(rangeSpec, "-")
+	if !isBytes || !hasDash || first == "" && last == "" {
+		return 0, 0, false
+	}
+	var firstPos, lastPos uint64
+	var err error
+	if first != "" {
+		if firstPos, err = strconv.ParseUint(first, 10, 63); err != nil {
+			return 0, 0, false
+		}
+	}
+	if last != "" {
+		if lastPos, err = strconv.ParseUint(last, 10, 63); err != nil {
+			return 0, 0, false
+		}
+	}
+	if first == "" {
+		return max(size-int64(lastPos), 0), size - 1, true
+	}
+	if last == "" {
+		return int64(firstPos), size - 1, true
+	}
+	return int64(firstPos), min(int64(lastPos), size-1), firstPos <= lastPos
+}
+
 // adjustRangeForPart adjusts a client's Range header to absolute offsets within a part.
 // Parameters:
 //   - partStartOffset: the absolute start offset of the part in the object
@@ -94,76 +124,22 @@ func (c *commitOnFirstWrite) Commit() {
 // Returns:
 //   - adjustedStart: the adjusted absolute start offset
 //   - adjustedEnd: the adjusted absolute end offset
-//   - error: nil on success, error if the range is invalid
+//   - error: nil on success, error if the range cannot be satisfied
 func adjustRangeForPart(partStartOffset, partEndOffset int64, clientRangeHeader string) (adjustedStart, adjustedEnd int64, err error) {
 	// Validate inputs
 	if partStartOffset > partEndOffset {
 		return 0, 0, fmt.Errorf("invalid part boundaries: start %d > end %d", partStartOffset, partEndOffset)
 	}
 
-	// If no range header, return the full part
-	if clientRangeHeader == "" || !strings.HasPrefix(clientRangeHeader, "bytes=") {
+	partSize := partEndOffset - partStartOffset + 1
+	clientStart, clientEnd, ok := requestedByteRange(clientRangeHeader, partSize)
+	if !ok {
 		return partStartOffset, partEndOffset, nil
 	}
-
-	// Parse client's range request (relative to the part)
-	rangeSpec := clientRangeHeader[6:] // Remove "bytes=" prefix
-	parts := strings.Split(rangeSpec, "-")
-
-	if len(parts) != 2 {
-		return 0, 0, fmt.Errorf("invalid range format")
-	}
-
-	partSize := partEndOffset - partStartOffset + 1
-	var clientStart, clientEnd int64
-
-	// Parse start offset
-	if parts[0] != "" {
-		clientStart, err = strconv.ParseInt(parts[0], 10, 64)
-		if err != nil {
-			return 0, 0, fmt.Errorf("invalid range start: %w", err)
-		}
-	}
-
-	// Parse end offset
-	if parts[1] != "" {
-		clientEnd, err = strconv.ParseInt(parts[1], 10, 64)
-		if err != nil {
-			return 0, 0, fmt.Errorf("invalid range end: %w", err)
-		}
-	} else {
-		// No end specified, read to end of part
-		clientEnd = partSize - 1
-	}
-
-	// Handle suffix-range (e.g., "bytes=-100" means last 100 bytes)
-	// When parts[0] is empty, the parsed clientEnd value represents the suffix length,
-	// not the actual end position. We compute the actual start/end from the suffix length.
-	if parts[0] == "" {
-		suffixLength := clientEnd // clientEnd temporarily holds the suffix length
-		if suffixLength > partSize {
-			suffixLength = partSize
-		}
-		clientStart = partSize - suffixLength
-		clientEnd = partSize - 1 // Now clientEnd holds the actual end position
-	}
-
-	// Validate range is within part boundaries
-	if clientStart < 0 || clientStart >= partSize {
+	if clientStart >= partSize {
 		return 0, 0, fmt.Errorf("range start %d out of bounds for part size %d", clientStart, partSize)
 	}
-	if clientEnd >= partSize {
-		clientEnd = partSize - 1
-	}
-	if clientStart > clientEnd {
-		return 0, 0, fmt.Errorf("range start %d > end %d", clientStart, clientEnd)
-	}
-
-	// Adjust to absolute offsets in the object
-	adjustedStart = partStartOffset + clientStart
-	adjustedEnd = partStartOffset + clientEnd
-
-	return adjustedStart, adjustedEnd, nil
+	return partStartOffset + clientStart, partStartOffset + clientEnd, nil
 }
 
 // parseAndValidateRange parses the Range header and validates it against the object size.
@@ -175,13 +151,10 @@ func adjustRangeForPart(partStartOffset, partEndOffset int64, clientRangeHeader 
 //   - err: nil on success, StreamError on failure (wraps S3 error response)
 func (s3a *S3ApiServer) parseAndValidateRange(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, totalSize int64, bucket, object string) (offset, size int64, isRangeRequest bool, err *StreamError) {
 	rangeHeader := r.Header.Get("Range")
-	if rangeHeader == "" || !strings.HasPrefix(rangeHeader, "bytes=") {
-		return 0, totalSize, false, nil
-	}
-
-	rangeSpec := rangeHeader[6:]
-	parts := strings.Split(rangeSpec, "-")
-	if len(parts) != 2 {
+	startOffset, endOffset, ok := requestedByteRange(rangeHeader, totalSize)
+	if !ok {
+		// The answer is that of a request without the header, with the stored checksum.
+		r.Header.Del("Range")
 		return 0, totalSize, false, nil
 	}
 
@@ -193,73 +166,10 @@ func (s3a *S3ApiServer) parseAndValidateRange(w http.ResponseWriter, r *http.Req
 		return 0, 0, false, newStreamErrorWithResponse(fmt.Errorf("directory object %s/%s cannot be retrieved", bucket, object))
 	}
 
-	var startOffset, endOffset int64
-	if parts[0] == "" && parts[1] != "" {
-		// Suffix range: bytes=-N (last N bytes)
-		if suffixLen, err := strconv.ParseInt(parts[1], 10, 64); err == nil {
-			// RFC 7233: suffix range on empty object or zero-length suffix is unsatisfiable
-			if totalSize == 0 || suffixLen <= 0 {
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
-				s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
-				return 0, 0, false, newStreamErrorWithResponse(fmt.Errorf("invalid suffix range for empty object"))
-			}
-			if suffixLen > totalSize {
-				suffixLen = totalSize
-			}
-			startOffset = totalSize - suffixLen
-			endOffset = totalSize - 1
-		} else {
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
-			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
-			return 0, 0, false, newStreamErrorWithResponse(fmt.Errorf("invalid suffix range"))
-		}
-	} else {
-		// Regular range or open-ended range
-		startOffset = 0
-		endOffset = totalSize - 1
-
-		if parts[0] != "" {
-			parsed, parseErr := strconv.ParseInt(parts[0], 10, 64)
-			if parseErr != nil {
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
-				s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
-				return 0, 0, false, newStreamErrorWithResponse(fmt.Errorf("invalid range start: %w", parseErr))
-			}
-			startOffset = parsed
-		}
-		if parts[1] != "" {
-			parsed, parseErr := strconv.ParseInt(parts[1], 10, 64)
-			if parseErr != nil {
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
-				s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
-				return 0, 0, false, newStreamErrorWithResponse(fmt.Errorf("invalid range end: %w", parseErr))
-			}
-			endOffset = parsed
-		}
-
-		// Special case: range requests on empty files should return 416
-		if totalSize == 0 {
-			w.Header().Set("Content-Range", "bytes */0")
-			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
-			return 0, 0, false, newStreamErrorWithResponse(fmt.Errorf("range request on empty file %s/%s", bucket, object))
-		}
-
-		// Validate range
-		if startOffset < 0 || startOffset >= totalSize {
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
-			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
-			return 0, 0, false, newStreamErrorWithResponse(fmt.Errorf("invalid range start: %d >= %d, range: %s", startOffset, totalSize, rangeHeader))
-		}
-
-		if endOffset >= totalSize {
-			endOffset = totalSize - 1
-		}
-
-		if endOffset < startOffset {
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
-			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
-			return 0, 0, false, newStreamErrorWithResponse(fmt.Errorf("invalid range: end before start"))
-		}
+	if startOffset >= totalSize {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
+		return 0, 0, false, newStreamErrorWithResponse(fmt.Errorf("range %s of %s/%s with %d bytes cannot be satisfied", rangeHeader, bucket, object, totalSize))
 	}
 
 	return startOffset, endOffset - startOffset + 1, true, nil
@@ -1236,7 +1146,12 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
-		if filer.FileSize(objectEntryForSSE) > 0 {
+		if totalSize := filer.FileSize(objectEntryForSSE); totalSize > 0 {
+			if endOffset < startOffset {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
+				s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
+				return
+			}
 			r.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", startOffset, endOffset))
 		}
 		glog.V(3).Infof("GetObject: part %d served as bytes=%d-%d", partNumber, startOffset, endOffset)
