@@ -336,6 +336,19 @@ type guestOutcome struct {
 	answered *nvmeStatusError
 	other    error
 	at       time.Duration // from the loop's start to the command that ended it
+	ended    time.Time     // when that command ended
+}
+
+// closedByExit: the guest's connection closed when d's process closed them all to
+// exit, not before it for a reason of its own. The process says so right after it
+// begins, in UTC, so the guest can see the end a moment before that line's time.
+func (o guestOutcome) closedByExit(d *daemon) bool {
+	line := d.line("nvme: the target closes")
+	if !connectionClosed(o.other) || len(line) < 26 {
+		return false
+	}
+	closes, err := time.ParseInLocation("2006/01/02 15:04:05.000000", line[:26], time.UTC)
+	return err == nil && o.ended.After(closes.Add(-time.Second))
 }
 
 // guestUntilRefused writes 4 KiB blocks from lba and flushes every 8 until a
@@ -344,7 +357,8 @@ func guestUntilRefused(c *nvmeInitiator, lba uint64, d time.Duration, tag string
 	var o guestOutcome
 	start := time.Now()
 	end := func(err error) guestOutcome {
-		o.at = time.Since(start)
+		o.ended = time.Now()
+		o.at = o.ended.Sub(start)
 		if !errors.As(err, &o.answered) {
 			o.other = err
 		}

@@ -3728,11 +3728,11 @@ func (s3a *S3ApiServer) partByteRange(w http.ResponseWriter, entry *filer_pb.Ent
 		w.Header().Set(s3_constants.AmzMpPartsCount, strconv.Itoa(partsCount))
 	}
 
-	if partsCount == 0 {
+	if size := int64(filer.FileSize(entry)); partsCount == 0 || size == 0 {
 		// An object that records no parts is a single one. Its chunks do not stand
 		// in for parts: they can overlap or be out of order, and inline or remote
-		// content has none.
-		startOffset, endOffset = 0, int64(filer.FileSize(entry))-1
+		// content has none. Neither have the parts of an empty object.
+		startOffset, endOffset = 0, size-1
 	} else if partInfo != nil {
 		var ok bool
 		startOffset, endOffset, ok = partRange(partInfo, entry.Chunks)

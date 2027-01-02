@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -97,6 +98,9 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 					n.Id = id // a failed read can have found another needle
 					_, err = vs.store.ReadVolumeNeedle(volumeId, n, deleteReadOption(), nil)
 				}
+				if err == storage.ErrorNotFound && !vs.store.HasVolume(volumeId) {
+					err = fmt.Errorf("volume %d not found", volumeId) // closed during the read
+				}
 				if err != nil {
 					resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
 						FileId: fid,
@@ -140,7 +144,7 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 				// the delete cancels in-flight writes carrying this cookie
 				n.Cookie = fidCookie
 			}
-			if size, err := vs.store.DeleteVolumeNeedle(volumeId, n, req.Fsync); err != nil {
+			if size, err := vs.store.DeleteVolumeNeedleAppendedBy(volumeId, n, req.AppendedByNs, req.Fsync); err != nil {
 				resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
 					FileId: fid,
 					Status: http.StatusInternalServerError,

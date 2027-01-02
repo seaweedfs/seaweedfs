@@ -47,7 +47,7 @@ func TestFollowerChecksWhiteListOfItsClients(t *testing.T) {
 		return w.Code
 	}
 
-	for _, path := range []string{"/dir/assign", "/dir/status", "/col/delete", "/vol/grow", "/vol/status", "/vol/vacuum"} {
+	for _, path := range []string{"/dir/assign", "/dir/status", "/col/delete", "/vol/grow", "/vol/status", "/vol/vacuum", "/collection/info"} {
 		t.Run(path, func(t *testing.T) {
 			before := reached.Load()
 			assert.Equal(t, http.StatusUnauthorized, serve(path, "10.0.0.2:1234"))
@@ -57,7 +57,7 @@ func TestFollowerChecksWhiteListOfItsClients(t *testing.T) {
 			assert.Equal(t, before+1, reached.Load(), "not sent on to the leader")
 		})
 	}
-	for _, path := range []string{"/dir/lookup", "/submit", "/collection/info"} {
+	for _, path := range []string{"/dir/lookup", "/submit"} {
 		assert.Equal(t, http.StatusUnauthorized, serve(path, "10.0.0.2:1234"), path)
 	}
 }

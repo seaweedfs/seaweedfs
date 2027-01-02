@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_lifecycle_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 )
@@ -56,6 +57,7 @@ func startFailoverFront(t *testing.T, f *failoverFront) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	security.ServePeerAddress(lis.Addr().String())
 	s := grpc.NewServer()
 	s3_lifecycle_pb.RegisterSeaweedS3LifecycleInternalServer(s, f)
 	f.stop = s.Stop

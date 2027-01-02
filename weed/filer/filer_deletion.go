@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -72,6 +73,10 @@ var retryablePatterns = []string{
 	// leaves this replica live for good.
 	"is in maintenance mode",
 }
+
+// volumeLeftServer matches the answer of a server that no longer has the volume:
+// it was moved or erasure coded since the lookup, and the chunk is elsewhere.
+var volumeLeftServer = regexp.MustCompile(`(volume|ec shard) \d+ not found`)
 
 // DeletionRetryItem represents a file deletion that failed and needs to be retried
 type DeletionRetryItem struct {
@@ -735,7 +740,7 @@ func isRetryableError(errorMsg string) bool {
 			return true
 		}
 	}
-	return false
+	return volumeLeftServer.MatchString(errorLower)
 }
 
 // loopProcessingDeletionRetry processes the retry queue for failed deletions
@@ -1015,6 +1020,8 @@ func (f *Filer) DeleteChunksIfNotNew(ctx context.Context, oldEntry, newEntry *En
 	}
 	if newEntry != nil {
 		newChunks = newEntry.GetChunks()
+		// storing them has cleared the file id strings, which callers read
+		filer_pb.AfterEntryDeserialization(newChunks)
 	}
 
 	toDelete, err := MinusChunks(ctx, f.MasterClient.GetLookupFileIdFunction(), oldChunks, newChunks, f.MasterClient)

@@ -80,7 +80,10 @@ type storeAttestations struct {
 	enveloped bool
 	// onDisk: the file existed when the master loaded it.
 	onDisk bool
-	// changed[vol] is closed (and dropped) when vol's record changes.
+	// changed[vol] is closed (and dropped) when vol's record changes or a
+	// replica of vol reports again. It has its own lock: mu is held during a
+	// write to disk, and a heartbeat does not wait for one.
+	watchMu sync.Mutex
 	changed map[string]chan struct{}
 }
 
@@ -276,8 +279,8 @@ func (s *storeAttestations) lookup(volumeID, replicaID string) (storage.StoreID,
 
 // watch returns a channel closed at the next change of volumeID's record.
 func (s *storeAttestations) watch(volumeID string) <-chan struct{} {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
 	ch, ok := s.changed[volumeID]
 	if !ok {
 		ch = make(chan struct{})
@@ -286,7 +289,10 @@ func (s *storeAttestations) watch(volumeID string) <-chan struct{} {
 	return ch
 }
 
-func (s *storeAttestations) notifyLocked(volumeID string) {
+// wake makes volumeID's subscribers get its current assignment again.
+func (s *storeAttestations) wake(volumeID string) {
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
 	if ch, ok := s.changed[volumeID]; ok {
 		close(ch)
 		delete(s.changed, volumeID)
@@ -315,7 +321,7 @@ func (s *storeAttestations) open(volumeID string, replicas []string) error {
 		return err
 	}
 	s.vols = vols
-	s.notifyLocked(volumeID)
+	s.wake(volumeID)
 	return nil
 }
 
@@ -358,7 +364,7 @@ func (s *storeAttestations) awaited(volumeID string, current []string) (waiting,
 		return 1, len(current)
 	}
 	s.vols = vols
-	s.notifyLocked(volumeID)
+	s.wake(volumeID)
 	return 0, len(current)
 }
 
@@ -394,7 +400,7 @@ func (s *storeAttestations) noteFirstReady(volumeID string, onEnd func()) (bool,
 	if onEnd != nil {
 		onEnd()
 	}
-	s.notifyLocked(volumeID)
+	s.wake(volumeID)
 	return true, nil
 }
 
@@ -433,7 +439,7 @@ func (s *storeAttestations) markDeleteWithoutAck(volumeID string, current []stri
 		return false, err
 	}
 	s.vols = vols
-	s.notifyLocked(volumeID)
+	s.wake(volumeID)
 	return true, nil
 }
 
@@ -492,7 +498,7 @@ func (s *storeAttestations) record(att *control.StoreAttestation) error {
 		return err
 	}
 	s.vols = vols
-	s.notifyLocked(att.GetVolumeId())
+	s.wake(att.GetVolumeId())
 	return nil
 }
 

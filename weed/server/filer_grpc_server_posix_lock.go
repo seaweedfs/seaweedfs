@@ -97,7 +97,7 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 				var resp *filer_pb.PosixLockResponse
 				err := pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 					var e error
-					resp, e = client.PosixLock(withCallerAuthContext(ctx), forwarded)
+					resp, e = client.PosixLock(fs.withCallerAuthContext(ctx), forwarded)
 					return e
 				})
 				if unknownToOwner(err) {

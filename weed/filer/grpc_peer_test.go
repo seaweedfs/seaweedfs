@@ -66,6 +66,7 @@ func TestPeerMetadataAuthenticationOnEachAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	address := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
+	security.ServePeerAddress(address.ToGrpcAddress())
 	server := grpc.NewServer(
 		grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 			if err := peer.authenticate(ctx, info.FullMethod); err != nil {

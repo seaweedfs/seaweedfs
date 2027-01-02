@@ -33,9 +33,9 @@ func (s3a *S3ApiServer) mkdirExclusive(parentDirectoryPath string, dirName strin
 
 // mkdirIf creates the directory entry only while cond holds for the entry at
 // the path; a failed condition answers filer_pb.ErrPreconditionFailed.
-func (s3a *S3ApiServer) mkdirIf(parentDirectoryPath string, dirName string, cond *filer_pb.WriteCondition, fn func(entry *filer_pb.Entry)) error {
+func (s3a *S3ApiServer) mkdirIf(ctx context.Context, parentDirectoryPath string, dirName string, cond *filer_pb.WriteCondition, fn func(entry *filer_pb.Entry)) error {
 
-	return filer_pb.MkdirIf(context.Background(), s3a, parentDirectoryPath, dirName, cond, fn)
+	return filer_pb.MkdirIf(ctx, s3a, parentDirectoryPath, dirName, cond, fn)
 
 }
 
@@ -87,16 +87,16 @@ func concurrentEntryIsForeign(entry *filer_pb.Entry, err error) bool {
 	return err != nil || entry == nil || s3tables.IsTableBucketEntry(entry)
 }
 
-func (s3a *S3ApiServer) mkFile(parentDirectoryPath string, fileName string, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
-	return mkFileWith(s3a, parentDirectoryPath, fileName, nil, chunks, fn)
+func (s3a *S3ApiServer) mkFile(ctx context.Context, parentDirectoryPath string, fileName string, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
+	return mkFileWith(ctx, s3a, parentDirectoryPath, fileName, nil, chunks, fn)
 }
 
 // mkFileOnce is mkFile that is not sent to another filer after the answer of one
 // was lost. It may have stored the file, and a later write replaced it and
 // reclaimed its chunks: sent again, the file would replace the later one. cond, if
 // any, has to hold for the entry at the path, as in mkdirIf.
-func (s3a *S3ApiServer) mkFileOnce(parentDirectoryPath string, fileName string, cond *filer_pb.WriteCondition, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
-	return mkFileWith(sendOnceFilerClient{s3a}, parentDirectoryPath, fileName, cond, chunks, fn)
+func (s3a *S3ApiServer) mkFileOnce(ctx context.Context, parentDirectoryPath string, fileName string, cond *filer_pb.WriteCondition, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
+	return mkFileWith(ctx, sendOnceFilerClient{s3a}, parentDirectoryPath, fileName, cond, chunks, fn)
 }
 
 type sendOnceFilerClient struct {
@@ -110,13 +110,13 @@ func (c sendOnceFilerClient) WithFilerClient(streamingMode bool, fn func(filer_p
 	return c.withFilerClientFailover(context.Background(), "", streamingMode, false, fn)
 }
 
-func mkFileWith(filerClient filer_pb.FilerClient, parentDirectoryPath string, fileName string, cond *filer_pb.WriteCondition, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
+func mkFileWith(ctx context.Context, filerClient filer_pb.FilerClient, parentDirectoryPath string, fileName string, cond *filer_pb.WriteCondition, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
 
-	err := filer_pb.MkFileIf(context.Background(), filerClient, parentDirectoryPath, fileName, cond, chunks, fn)
+	err := filer_pb.MkFileIf(ctx, filerClient, parentDirectoryPath, fileName, cond, chunks, fn)
 	if errors.Is(err, filer_pb.ErrExistingIsDirectory) && !isReservedDirectoryName(fileName) {
 		// Other keys are nested under this one, so the object goes onto the directory
 		// they live in - the same place a PutObject of this key writes it.
-		err = filer_pb.MkFileIf(context.Background(), filerClient, parentDirectoryPath, fileName, cond, chunks, func(entry *filer_pb.Entry) {
+		err = filer_pb.MkFileIf(ctx, filerClient, parentDirectoryPath, fileName, cond, chunks, func(entry *filer_pb.Entry) {
 			if fn != nil {
 				fn(entry)
 			}

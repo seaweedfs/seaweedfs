@@ -5,6 +5,8 @@ on:
     branches: [ master ]
     paths:
       - '**/*.go'
+      # a module of its own
+      - '!seaweed-block/**'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/go-platforms.yml'
@@ -17,6 +19,8 @@ on:
     branches: [ master ]
     paths:
       - '**/*.go'
+      # a module of its own
+      - '!seaweed-block/**'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/go-platforms.yml'

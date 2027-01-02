@@ -299,6 +299,9 @@ message KeepConnectedResponse {
   VolumeLocation volume_location = 1;
   ClusterNodeUpdate cluster_node_update = 2;
   LockRingUpdate lock_ring_update = 3;
+  // Sent to a master once the leader's warm-up is over and everything it
+  // learned in it was sent before. Older leaders never send it.
+  bool warmed_up = 4;
 }
 
 // LockRingUpdate is sent by the master to all filers when the lock ring

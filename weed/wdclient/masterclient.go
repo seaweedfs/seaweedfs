@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -232,6 +233,7 @@ type volumeServerView struct {
 	generation uint64 // the vid map generation the view fills
 	wholeSince time.Time
 	heardAt    time.Time
+	warmedUp   bool
 	// removedAt is when the leader last told of volumes leaving a server.
 	removedAt map[string]time.Time
 }
@@ -253,6 +255,8 @@ type VolumeServerView struct {
 	From       pb.ServerAddress
 	WholeSince time.Time
 	HeardAt    time.Time
+	// WarmedUp is set once From has told that its warm-up is over.
+	WarmedUp bool
 }
 
 // VolumeServerView returns the whole view of the volume servers the vid map
@@ -281,20 +285,22 @@ func (mc *MasterClient) VolumeServerView() VolumeServerView {
 			servers = append(servers, server)
 		}
 	}
-	return VolumeServerView{Servers: servers, From: view.master, WholeSince: view.wholeSince, HeardAt: view.heardAt}
+	return VolumeServerView{Servers: servers, From: view.master, WholeSince: view.wholeSince, HeardAt: view.heardAt, WarmedUp: view.warmedUp}
 }
 
 // heardWholeView notes that a message from master after its first pulse,
 // which arrived at heardAt, has been applied: the vid map holds the whole view
 // master told, as of heardAt. Not as of the end of applying it, however long
-// that took, which would age out the removals the message brought.
-func (mc *MasterClient) heardWholeView(master pb.ServerAddress, heardAt time.Time) {
+// that took, which would age out the removals the message brought. warmedUp is
+// whether the message told that master's warm-up is over.
+func (mc *MasterClient) heardWholeView(master pb.ServerAddress, heardAt time.Time, warmedUp bool) {
 	mc.viewLock.Lock()
 	defer mc.viewLock.Unlock()
 	if mc.view.heardAt.IsZero() || !mc.view.master.Equals(master) {
 		mc.view = volumeServerView{master: master, generation: mc.vidMapClient.currentGeneration(), wholeSince: heardAt}
 	}
 	mc.view.heardAt = heardAt
+	mc.view.warmedUp = mc.view.warmedUp || warmedUp
 }
 
 // forgetView drops the whole view, which then counts only once a leader's
@@ -772,6 +778,9 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 			}
 			if resp.ClusterNodeUpdate != nil {
 				update := resp.ClusterNodeUpdate
+				if update.NodeType == cluster.FilerType {
+					pb.NoteListedFiler(pb.ServerAddress(update.Address))
+				}
 				mc.OnPeerUpdateLock.RLock()
 				if mc.OnPeerUpdate != nil {
 					if update.FilerGroup == mc.FilerGroup {
@@ -788,6 +797,9 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 			}
 			if resp.LockRingUpdate != nil {
 				update := resp.LockRingUpdate
+				for _, filer := range update.Servers {
+					pb.NoteListedFiler(pb.ServerAddress(filer))
+				}
 				mc.OnLockRingUpdateLock.RLock()
 				if mc.OnLockRingUpdate != nil {
 					if update.FilerGroup == mc.FilerGroup {
@@ -800,7 +812,7 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 			// Only once the message is applied does the vid map hold the
 			// whole view as of when it arrived.
 			if pulsing {
-				mc.heardWholeView(master, receivedAt)
+				mc.heardWholeView(master, receivedAt, resp.WarmedUp)
 			}
 			if err := ctx.Err(); err != nil {
 				if isCanceledErr(err) {

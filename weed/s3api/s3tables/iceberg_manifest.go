@@ -2,8 +2,10 @@ package s3tables
 
 import (
 	"bytes"
+	"math/big"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/iceberg-go"
 	"github.com/google/uuid"
 )
@@ -30,7 +32,9 @@ const secondsPerDay = int64(24 * 60 * 60)
 // union, so a writer that spells an optional partition [<type>, null] rather
 // than [null, <type>] hides it, and a time partition is then worse than a
 // failed write - time.Duration converts to int64 nanoseconds and silently
-// records the wrong value. normalizePartitionValue puts those back.
+// records the wrong value. The same goes for a partition whose type is a
+// reference to the one of an earlier field, as Java writes the second of two
+// equal decimals. normalizePartitionValue puts those back.
 //
 // specs maps partition spec ID to spec the way the table metadata records them.
 func ReadManifest(m iceberg.ManifestFile, manifest []byte, discardDeleted bool, specs map[int]iceberg.PartitionSpec, schema *iceberg.Schema) ([]iceberg.ManifestEntry, error) {
@@ -192,6 +196,14 @@ func normalizePartitionValue(value any, fieldType iceberg.Type) (any, bool) {
 	case [16]byte:
 		if _, ok := fieldType.(iceberg.UUIDType); ok {
 			return uuid.UUID(v), true
+		}
+	case *big.Rat:
+		if decimal, ok := fieldType.(iceberg.DecimalType); ok {
+			scale := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(decimal.Scale())), nil)
+			unscaled := new(big.Rat).Mul(v, new(big.Rat).SetInt(scale))
+			if unscaled.IsInt() && unscaled.Num().BitLen() < 128 {
+				return iceberg.DecimalLiteral{Val: decimal128.FromBigInt(unscaled.Num()), Scale: decimal.Scale()}, true
+			}
 		}
 	}
 	return nil, false

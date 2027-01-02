@@ -3,6 +3,8 @@ package master
 import (
 	"errors"
 	"fmt"
+	"hash/maphash"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -133,6 +135,7 @@ func (h *Host) RunLifecycleProductTick() (LifecycleProductTickResult, error) {
 		reconcileFailed = reconcileWriteFailed(reconciled)
 		h.noteUnplaced(reconciled)
 		placements = h.readyPlacements(stores.Placements.ListPlacements())
+		h.forgetGateSaid(placements)
 		verified = h.verifyPlacements(placements, nodes)
 		result = LifecycleProductTickResult{
 			ReconciledVolumes:  len(reconciled),
@@ -595,12 +598,18 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		if replaceDecided {
 			h.noteGateReplace(vol.VolumeID, decision)
 		}
+		said := false
 		if ok {
-			h.log.Printf("blockmaster: promotion gate volume=%s current=%s current_known=%t current_ready=%t ack_profile=%s required_lsn=%d candidates=%v allowed=%v primary_lost=%t decision=%s",
-				vol.VolumeID, vol.Authority.ReplicaID, result.CurrentKnown, result.Current.Ready, result.AckProfile, result.SyncAckLSN, result.Candidates, allowed, lost, decision)
-			h.recordPromotionEvaluationEvents(vol.VolumeID, result, allowed)
-		} else {
-			h.log.Printf("blockmaster: promotion gate volume=%s current=%s probe_unavailable", vol.VolumeID, vol.Authority.ReplicaID)
+			said = h.logGate(vol.VolumeID, !replacing, result.Candidates, allowed, func(candidates []PromotionCandidateEvidence, allowed map[string]bool) string {
+				return fmt.Sprintf("volume=%s current=%s current_known=%t current_ready=%t ack_profile=%s required_lsn=%d candidates=%v allowed=%v primary_lost=%t decision=%s",
+					vol.VolumeID, vol.Authority.ReplicaID, result.CurrentKnown, result.Current.Ready, result.AckProfile, result.SyncAckLSN, candidates, allowed, lost, decision)
+			})
+			if said {
+				h.recordPromotionEvaluationEvents(vol.VolumeID, result, allowed)
+			}
+		} else if line := fmt.Sprintf("volume=%s current=%s probe_unavailable", vol.VolumeID, vol.Authority.ReplicaID); h.gateSaysNew(vol.VolumeID, line) || replacing {
+			said = true
+			h.log.Printf("blockmaster: promotion gate %s", line)
 			h.recordPromotionProbeUnavailableEvent(vol.VolumeID, vol.Authority.ReplicaID)
 		}
 		enabledCandidate := false
@@ -677,7 +686,9 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		}
 		if !enabledCandidate {
 			out.blocked++
-			h.recordVolumeBlockedEvent(vol.VolumeID, ops.ReasonNoPromotionReadyCandidate)
+			if said {
+				h.recordVolumeBlockedEvent(vol.VolumeID, ops.ReasonNoPromotionReadyCandidate)
+			}
 		}
 		return out
 	})
@@ -1015,12 +1026,18 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 			return out
 		}
 		allowed := promotionAllowedReplicas(result, probeOK, len(candidates), h.freshPromotionPeers(vol.VolumeID, candidates))
+		said := false
 		if probeOK {
-			h.log.Printf("blockmaster: promotion gate unsupported volume=%s current=%s reasons=%v current_known=%t current_ready=%t ack_profile=%s required_lsn=%d candidates=%v allowed=%v",
-				vol.VolumeID, current.ReplicaID, evidence.Reasons, result.CurrentKnown, result.Current.Ready, result.AckProfile, result.SyncAckLSN, result.Candidates, allowed)
-			h.recordPromotionEvaluationEvents(vol.VolumeID, result, allowed)
-		} else {
-			h.log.Printf("blockmaster: promotion gate unsupported volume=%s current=%s probe_unavailable reasons=%v", vol.VolumeID, current.ReplicaID, evidence.Reasons)
+			said = h.logGate(vol.VolumeID, !result.CurrentKnown || result.Current.Ready, result.Candidates, allowed, func(candidates []PromotionCandidateEvidence, allowed map[string]bool) string {
+				return fmt.Sprintf("unsupported volume=%s current=%s reasons=%v current_known=%t current_ready=%t ack_profile=%s required_lsn=%d candidates=%v allowed=%v",
+					vol.VolumeID, current.ReplicaID, evidence.Reasons, result.CurrentKnown, result.Current.Ready, result.AckProfile, result.SyncAckLSN, candidates, allowed)
+			})
+			if said {
+				h.recordPromotionEvaluationEvents(vol.VolumeID, result, allowed)
+			}
+		} else if line := fmt.Sprintf("unsupported volume=%s current=%s probe_unavailable reasons=%v", vol.VolumeID, current.ReplicaID, evidence.Reasons); h.gateSaysNew(vol.VolumeID, line) {
+			said = true
+			h.log.Printf("blockmaster: promotion gate %s", line)
 			h.recordPromotionProbeUnavailableEvent(vol.VolumeID, current.ReplicaID)
 		}
 		// A lost primary is held before its candidates are read when the
@@ -1084,10 +1101,55 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 		}
 		if !enabledCandidate {
 			out.blocked++
-			h.recordVolumeBlockedEvent(vol.VolumeID, ops.ReasonNoPromotionReadyCandidate)
+			if said {
+				h.recordVolumeBlockedEvent(vol.VolumeID, ops.ReasonNoPromotionReadyCandidate)
+			}
 		}
 		return out
 	}))
+}
+
+// logGate logs what a tick's gate says of a volume, and reports whether it
+// did. While the gate keeps the primary, every tick says the same: it is said
+// once until it changes. The durable ends of the candidates, and which of them
+// is ahead, move with every write and do not count.
+func (h *Host) logGate(volumeID string, keeps bool, candidates []PromotionCandidateEvidence, allowed map[string]bool, line func([]PromotionCandidateEvidence, map[string]bool) string) bool {
+	still := slices.Clone(candidates)
+	for i := range still {
+		still[i].DurableLSN = 0
+	}
+	said := h.gateSaysNew(volumeID, line(still, map[string]bool{"any": len(allowed) > 0})) || !keeps
+	if said {
+		h.log.Printf("blockmaster: promotion gate %s", line(candidates, allowed))
+	}
+	return said
+}
+
+// gateSaysNew records what the gate says of a volume, and reports whether it
+// differs from the last time.
+func (h *Host) gateSaysNew(volumeID, line string) bool {
+	h.gateNoteMu.Lock()
+	defer h.gateNoteMu.Unlock()
+	if h.gateSaid == nil {
+		h.gateSaid = map[string]uint64{}
+	}
+	sum := maphash.String(gateSaidSeed, line)
+	last, ok := h.gateSaid[volumeID]
+	h.gateSaid[volumeID] = sum
+	return !ok || last != sum
+}
+
+var gateSaidSeed = maphash.MakeSeed()
+
+// forgetGateSaid drops what the gate said of volumes that are gone.
+func (h *Host) forgetGateSaid(placements []lifecycle.PlacementIntent) {
+	placed := make(map[string]bool, len(placements))
+	for _, placement := range placements {
+		placed[placement.VolumeID] = true
+	}
+	h.gateNoteMu.Lock()
+	defer h.gateNoteMu.Unlock()
+	maps.DeleteFunc(h.gateSaid, func(volumeID string, _ uint64) bool { return !placed[volumeID] })
 }
 
 // gateAcceptance names the fields the gate read to keep the current primary
@@ -1209,9 +1271,18 @@ func topologyFromUnsupportedPlacement(placement lifecycle.PlacementIntent, curre
 	return vol, true
 }
 
+// recordPlacementVerifiedEvents records a volume when a pass verifies its
+// placement and the last pass did not, or with another number of replicas. The
+// caller holds workspaceMu.
 func (h *Host) recordPlacementVerifiedEvents(placements []lifecycle.VerifiedPlacement) {
+	last := h.placementsVerified
+	h.placementsVerified = map[string]int{}
 	for _, placement := range placements {
 		if !placement.Verified {
+			continue
+		}
+		h.placementsVerified[placement.VolumeID] = len(placement.Slots)
+		if slots, ok := last[placement.VolumeID]; ok && slots == len(placement.Slots) {
 			continue
 		}
 		h.events.append(ops.ClusterEvent{
@@ -1790,6 +1861,8 @@ func closeCandidates(vol *authority.VolumeTopologySnapshot) {
 
 // noteCreating makes the hold of a creating volume visible.
 func (h *Host) noteCreating(volumeID, current, why string) {
-	h.log.Printf("blockmaster: promotion gate volume=%s current=%s creating (%s): no replacement decision", volumeID, current, why)
-	h.recordVolumeWaitingEvent(volumeID, ops.ReasonAwaitingReplicaAttestations, "creating: "+why+"; no replacement decision")
+	if line := fmt.Sprintf("volume=%s current=%s creating (%s): no replacement decision", volumeID, current, why); h.gateSaysNew(volumeID, line) {
+		h.log.Printf("blockmaster: promotion gate %s", line)
+		h.recordVolumeWaitingEvent(volumeID, ops.ReasonAwaitingReplicaAttestations, "creating: "+why+"; no replacement decision")
+	}
 }

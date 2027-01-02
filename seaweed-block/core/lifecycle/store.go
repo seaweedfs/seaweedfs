@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -73,7 +74,7 @@ type FileStore struct {
 	writeErr             error // a failed put requires reopen before another mutation
 	onPersistenceFailure PersistenceFailureHandler
 	records              map[string]VolumeRecord
-	deleted              map[string]bool // by DeleteVolume since the store was opened
+	deleted              map[VolumeIdentity]bool // see WasDeleted
 	// snap mirrors records as an immutable copy, republished at every change
 	// of records, for lock-free renewal-path reads.
 	snap atomic.Pointer[map[string]VolumeRecord]
@@ -129,7 +130,7 @@ func OpenFileStore(dir string) (*FileStore, error) {
 	s := &FileStore{
 		dir:     dir,
 		records: make(map[string]VolumeRecord),
-		deleted: make(map[string]bool),
+		deleted: make(map[VolumeIdentity]bool),
 	}
 	if err := s.load(); err != nil {
 		return nil, err
@@ -389,18 +390,33 @@ func (s *FileStore) DeleteVolume(volumeID string) error {
 	if err := os.Remove(s.path(volumeID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("lifecycle: remove %s: %w", volumeID, err)
 	}
+	if rec, ok := s.records[volumeID]; ok && rec.Spec.LayoutID != "" {
+		s.deleted[VolumeIdentity{volumeID, rec.Spec.LayoutID}] = true
+	}
 	delete(s.records, volumeID)
-	s.deleted[volumeID] = true
 	s.publishLocked()
 	return nil
 }
 
-// Deleted reports whether DeleteVolume was called for volumeID since the store
-// was opened, also when there was no record to remove.
-func (s *FileStore) Deleted(volumeID string) bool {
+// VolumeIdentity is one volume; its name alone can be made again.
+type VolumeIdentity struct{ VolumeID, LayoutID string }
+
+// WasDeleted reports whether DeleteVolume removed the record of this volume
+// since the store was opened. It is the launcher's only right to delete a live
+// Deployment: a record that is missing for another reason says nothing. A
+// volume without a layout id never counts: another old one of its name can have
+// none either.
+func (s *FileStore) WasDeleted(v VolumeIdentity) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.deleted[volumeID]
+	return s.deleted[v]
+}
+
+// ForgetDeleted drops the deleted volumes that are not in use any more.
+func (s *FileStore) ForgetDeleted(inUse map[VolumeIdentity]bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	maps.DeleteFunc(s.deleted, func(v VolumeIdentity, _ bool) bool { return !inUse[v] })
 }
 
 // AttachVolume records a publish/attach intent. Attaching to the same node

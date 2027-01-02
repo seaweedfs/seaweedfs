@@ -344,7 +344,7 @@ func (fs *FilerServer) atBucketOwner(ctx context.Context, path util.FullPath, he
 		if shard != nil && !isOwner && (!isForwarded || isLater) {
 			sendCtx := ctx
 			if _, isGrpc := metadata.FromIncomingContext(ctx); isGrpc {
-				sendCtx = withCallerAuthContext(ctx)
+				sendCtx = fs.withCallerAuthContext(ctx)
 			}
 			if err = send(withForwardedShardVersion(withForwardedFilerCopies(sendCtx), shard.Version), owner); !filer_pb.IsNotWriteOwner(err) && !errors.Is(err, errNotSent) {
 				return err

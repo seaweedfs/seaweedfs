@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_replica"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -102,6 +104,37 @@ func (t *Topology) batchVacuumVolumeCheck(grpcDialOption grpc.DialOption, vid ne
 		}
 	}
 	return vacuumLocationList, errCount == 0 && len(vacuumLocationList.list) > 0
+}
+
+// vacuumDeleteSyncSlots bounds the replica indexes the master holds in memory.
+var vacuumDeleteSyncSlots = make(chan struct{}, 4)
+
+// withoutMissedDeletes brings the copies the deletes they missed, and returns
+// those of vacuumLocationList that no longer hold the only record of one.
+func (t *Topology) withoutMissedDeletes(grpcDialOption grpc.DialOption, collection string, vid needle.VolumeId, vacuumLocationList, locationList *VolumeLocationList) *VolumeLocationList {
+	if locationList.Length() < 2 {
+		return vacuumLocationList
+	}
+	vacuumDeleteSyncSlots <- struct{}{}
+	defer func() { <-vacuumDeleteSyncSlots }()
+	ctx, cancel := context.WithTimeout(context.Background(), t.vacuumRPCTimeout())
+	defer cancel()
+	servers := make([]pb.ServerAddress, 0, locationList.Length())
+	for _, dn := range locationList.list {
+		servers = append(servers, dn.ServerAddress())
+	}
+	_, safe, err := volume_replica.SyncMissedDeletes(ctx, grpcDialOption, vid, collection, servers)
+	if err == nil {
+		return vacuumLocationList
+	}
+	kept := NewVolumeLocationList()
+	for _, dn := range vacuumLocationList.list {
+		if slices.Contains(safe, dn.ServerAddress()) {
+			kept.list = append(kept.list, dn)
+		}
+	}
+	glog.Warningf("vacuuming %d of %d copies of volume %d, whose deletes are not on every copy: %v", kept.Length(), vacuumLocationList.Length(), vid, err)
+	return kept
 }
 
 func (t *Topology) batchVacuumVolumeCompact(grpcDialOption grpc.DialOption, vl *VolumeLayout, vid needle.VolumeId,
@@ -519,6 +552,9 @@ func (t *Topology) vacuumOneVolumeId(grpcDialOption grpc.DialOption, volumeLayou
 	glog.V(1).Infof("check vacuum on collection:%s volume:%d", c.Name, vid)
 	if vacuumLocationList, needVacuum := t.batchVacuumVolumeCheck(
 		grpcDialOption, vid, locationList, garbageThreshold, skipReadOnly); needVacuum {
+		if vacuumLocationList = t.withoutMissedDeletes(grpcDialOption, c.Name, vid, vacuumLocationList, locationList); vacuumLocationList.Length() == 0 {
+			return
+		}
 		if t.batchVacuumVolumeCompact(grpcDialOption, volumeLayout, vid, vacuumLocationList, preallocate) {
 			t.batchVacuumVolumeCommit(grpcDialOption, volumeLayout, vid, vacuumLocationList, locationList)
 		} else {

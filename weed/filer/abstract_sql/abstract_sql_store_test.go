@@ -485,6 +485,51 @@ type findGen struct{ listGen }
 
 func (findGen) GetSqlFind(string, RowKey) (string, []interface{}) { return "SELECT meta", nil }
 
+// A lookup under filer.WithLockedRead locks the row until the transaction ends. Out
+// of a transaction there is nothing to hold it, and SQLite has no such clause.
+func TestFindEntryLocksTheRow(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		locks, inTx, asked bool
+		want               string
+	}{
+		{"asked in a transaction", true, true, true, "FIND entry FOR UPDATE"},
+		{"not asked", true, true, false, "FIND entry"},
+		{"not in a transaction", true, false, true, "FIND entry"},
+		{"a database without the clause", false, true, true, "FIND entry"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			store := &AbstractSqlStore{SqlGenerator: lockedFindGen{}, DB: db, LocksReads: tc.locks}
+			ctx := context.Background()
+			if tc.inTx {
+				mock.ExpectBegin()
+				if ctx, err = store.BeginTransaction(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.asked {
+				ctx = filer.WithLockedRead(ctx)
+			}
+			mock.ExpectQuery(tc.want).WillReturnRows(sqlmock.NewRows([]string{"meta"}))
+			if _, err := store.FindEntry(ctx, "/dir/f"); !errors.Is(err, filer_pb.ErrNotFound) {
+				t.Errorf("FindEntry: %v, want not found", err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+type lockedFindGen struct{ SqlGenerator }
+
+func (lockedFindGen) GetSqlFind(string, RowKey) (string, []interface{}) { return "FIND entry", nil }
+
 // A transaction has one connection, so a listing in one (a directory rename)
 // must close its rows before the callback reads a hard link on it.
 func TestListDirectoryEntriesInTransactionClosesRowsBeforeCallback(t *testing.T) {
@@ -697,6 +742,49 @@ func TestKvPutReportsARefusedInsert(t *testing.T) {
 			store := &AbstractSqlStore{SqlGenerator: upsertGen{}, DB: db}
 			if err := store.KvPut(context.Background(), []byte("hard-link-id"), []byte("record")); !errors.Is(err, tc.wantErr) {
 				t.Errorf("KvPut = %v, want %v", err, tc.wantErr)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+type foundGen struct{ conflictGen }
+
+func (foundGen) GetSqlFind(string, RowKey) (string, []interface{}) { return "FIND entry", nil }
+
+// An update finds no row if another filer has deleted or renamed the entry since it
+// was looked up. MySQL counts none either if the row has that value already.
+func TestUpdateTellsThatTheEntryIsGone(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		updated int64
+		found   bool
+		gone    bool
+	}{
+		{name: "the row is updated", updated: 1},
+		{name: "the row has this value", found: true},
+		{name: "the row is gone", gone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			mock.ExpectExec("UPDATE entry").WillReturnResult(sqlmock.NewResult(0, tc.updated))
+			if tc.updated == 0 {
+				rows := sqlmock.NewRows([]string{"1"})
+				if tc.found {
+					rows.AddRow(1)
+				}
+				mock.ExpectQuery("FIND entry").WillReturnRows(rows)
+			}
+			store := &AbstractSqlStore{SqlGenerator: foundGen{}, DB: db}
+			err = store.UpdateEntry(filer.WithUpdateOnly(context.Background()), &filer.Entry{FullPath: "/dir/f"})
+			if tc.gone && !errors.Is(err, filer_pb.ErrNotFound) || !tc.gone && err != nil {
+				t.Errorf("UpdateEntry: %v, the entry is gone: %v", err, tc.gone)
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Error(err)

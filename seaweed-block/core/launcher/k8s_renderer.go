@@ -51,9 +51,12 @@ type RenderedManifest struct {
 	YAML []byte
 }
 
+// DefaultNamespace is the launcher's namespace if none is given.
+const DefaultNamespace = "kube-system"
+
 func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8sRenderConfig) ([]RenderedManifest, error) {
 	if cfg.Namespace == "" {
-		cfg.Namespace = "kube-system"
+		cfg.Namespace = DefaultNamespace
 	}
 	if cfg.Image == "" {
 		cfg.Image = "sw-block:local"
@@ -170,9 +173,9 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 						NodeSelector:   map[string]string{"kubernetes.io/hostname": replicaKubernetesNodeName(replica)},
 						InitContainers: blockVolumeInitContainers(plan, replica, cfg),
 						Containers: []container{{
-							Name:            "blockvolume",
+							Name:            volumeContainer,
 							Image:           cfg.Image,
-							Command:         []string{"/usr/local/bin/blockvolume"},
+							Command:         []string{volumeProgram},
 							Args:            args,
 							Env:             blockVolumeEnv(cfg),
 							VolumeMounts:    volumeMounts,

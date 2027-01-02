@@ -6,12 +6,19 @@ import (
 	"io"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
+
+// generatedBucketSuffix is what filer.remote.gateway appends to the name of a
+// bucket that it creates.
+var generatedBucketSuffix = regexp.MustCompile("^(.+)-[0-9]{4}$")
 
 func init() {
 	Commands = append(Commands, &commandRemoteMountBuckets{})
@@ -83,30 +90,72 @@ func (c *commandRemoteMountBuckets) Do(args []string, commandEnv *CommandEnv, wr
 		return fmt.Errorf("read filer buckets path: %w", err)
 	}
 
-	hasSuffixPattern, _ := regexp.Compile(".+-[0-9][0-9][0-9][0-9]")
-
+	if *bucketPattern != "" {
+		buckets = slices.DeleteFunc(buckets, func(bucket *remote_storage.Bucket) bool {
+			matched, _ := filepath.Match(*bucketPattern, bucket.Name)
+			return !matched
+		})
+	}
+	// two buckets in one directory would be written to each other
+	trimmedName := func(name string) string { return generatedBucketSuffix.ReplaceAllString(name, "$1") }
+	claims := make(map[string]int)
 	for _, bucket := range buckets {
-		if *bucketPattern != "" {
-			if matched, _ := filepath.Match(*bucketPattern, bucket.Name); !matched {
-				continue
+		claims[bucket.Name]++
+		claims[trimmedName(bucket.Name)]++
+	}
+	mounts, err := filer.ReadMountMappings(commandEnv.option.GrpcDialOption, commandEnv.FilerAddress(), commandEnv.option.FilerTokenSource)
+	if err != nil {
+		return fmt.Errorf("read mount mappings: %w", err)
+	}
+	wholeBucket := func(bucketName string) *remote_pb.RemoteStorageLocation {
+		return &remote_pb.RemoteStorageLocation{Name: *remote, Bucket: bucketName, Path: "/"}
+	}
+	// mountedAs returns the name below the buckets directory that the bucket is mounted under, if any.
+	mountedAs := func(bucketName string) (localName string) {
+		for dir, mounted := range mounts.GetMappings() {
+			parent, name := util.FullPath(dir).DirAndName()
+			if parent == fillerBucketsPath && filer.IsSameRemoteLocation(mounted, wholeBucket(bucketName)) && (localName == "" || name < localName) {
+				localName = name
 			}
 		}
+		return
+	}
+	// mountOfAnother returns what is mounted at the directory from elsewhere, if anything.
+	mountOfAnother := func(localName, bucketName string) *remote_pb.RemoteStorageLocation {
+		mounted := mounts.GetMappings()[string(util.FullPath(fillerBucketsPath).Child(localName))]
+		if mounted == nil || filer.IsSameRemoteLocation(mounted, wholeBucket(bucketName)) {
+			return nil
+		}
+		return mounted
+	}
+
+	var refused []string
+	for _, bucket := range buckets {
 
 		fmt.Fprintf(writer, "bucket %s\n", bucket.Name)
 		localBucketName := bucket.Name
-		if *trimBucketSuffix {
-			if hasSuffixPattern.MatchString(localBucketName) {
-				localBucketName = localBucketName[:len(localBucketName)-5]
+		if name := mountedAs(bucket.Name); name != "" {
+			localBucketName = name // a second mount of it would not see the changes of the first
+			fmt.Fprintf(writer, "  bucket %s is mounted as %s\n", bucket.Name, localBucketName)
+		} else if *trimBucketSuffix {
+			if trimmed := trimmedName(bucket.Name); trimmed != bucket.Name && claims[trimmed] == 1 && mountOfAnother(trimmed, bucket.Name) == nil {
+				localBucketName = trimmed
 				fmt.Fprintf(writer, "  mount bucket %s as %s\n", bucket.Name, localBucketName)
 			}
+		}
+		if mounted := mountOfAnother(localBucketName, bucket.Name); mounted != nil {
+			fmt.Fprintf(writer, "  not mounted: %s/%s has %s already\n", fillerBucketsPath, localBucketName, remote_storage.FormatLocation(mounted))
+			refused = append(refused, bucket.Name)
+			continue
 		}
 		if *apply {
 
 			dir := util.FullPath(fillerBucketsPath).Child(localBucketName)
-			remoteStorageLocation := &remote_pb.RemoteStorageLocation{
-				Name:   *remote,
-				Bucket: bucket.Name,
-				Path:   "/",
+			remoteStorageLocation := wholeBucket(bucket.Name)
+			if mounted := mounts.GetMappings()[string(dir)]; mounted != nil {
+				// keeps its cache settings, and is pulled whole below
+				remoteStorageLocation = proto.Clone(mounted).(*remote_pb.RemoteStorageLocation)
+				remoteStorageLocation.LazyMetadata = false
 			}
 
 			if err = ensureMountDirectory(commandEnv, string(dir), true, remoteConf); err != nil {
@@ -125,5 +174,8 @@ func (c *commandRemoteMountBuckets) Do(args []string, commandEnv *CommandEnv, wr
 		}
 	}
 
+	if len(refused) > 0 {
+		return fmt.Errorf("something else is mounted at the directories of: %s", strings.Join(refused, ", "))
+	}
 	return nil
 }

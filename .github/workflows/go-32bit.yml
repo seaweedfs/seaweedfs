@@ -6,7 +6,12 @@ on:
   push:
     branches: [ master ]
     paths:
-      - '**/*.go'
+      - 'weed/**/*.go'
+      - 'telemetry/proto/**'
+      - 'test/plugin_workers/**'
+      - 'test/testutil/**'
+      - 'test/volume_server/framework/**'
+      - 'test/volume_server/matrix/**'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/go-32bit.yml'
@@ -14,9 +19,12 @@ on:
   pull_request:
     branches: [ master ]
     paths:
-      - '**/*.go'
-      - 'go.mod'
-      - 'go.sum'
+      - 'weed/**/*.go'
+      - 'telemetry/proto/**'
+      - 'test/plugin_workers/**'
+      - 'test/testutil/**'
+      - 'test/volume_server/framework/**'
+      - 'test/volume_server/matrix/**'
       - '.github/workflows/go-32bit.yml'
       - '.github/scripts/go-test-parts.sh'
 

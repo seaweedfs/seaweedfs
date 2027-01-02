@@ -309,7 +309,7 @@ func (ms *MasterServer) registerRoutes(r *mux.Router) {
 		r.HandleFunc("/vol/status", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.volumeStatusHandler))))
 		r.HandleFunc("/vol/vacuum", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.volumeVacuumHandler))))
 		r.HandleFunc("/submit", ms.guard.WhiteList(requestIDMiddleware(ms.submitFromMasterServerHandler)))
-		r.HandleFunc("/collection/info", ms.guard.WhiteList(requestIDMiddleware(ms.collectionInfoHandler)))
+		r.HandleFunc("/collection/info", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.collectionInfoHandler))))
 		/*
 			r.HandleFunc("/stats/health", ms.guard.WhiteList(statsHealthHandler))
 			r.HandleFunc("/stats/counter", ms.guard.WhiteList(statsCounterHandler))
@@ -367,7 +367,7 @@ func (ms *MasterServer) expectWarmupReports(term uint64) {
 		// Its own topology, still being gathered.
 		glog.V(1).Infof("warm-up runs its window: the view is this master's own")
 		return
-	case view.HeardAt.Sub(view.WholeSince) < ms.Topo.WarmupDuration():
+	case !view.WarmedUp && view.HeardAt.Sub(view.WholeSince) < ms.Topo.WarmupDuration():
 		// The previous leader may still have been warming up itself, with
 		// servers yet to report to it.
 		glog.V(1).Infof("warm-up runs its window: %s was followed for only %v", view.From, view.HeardAt.Sub(view.WholeSince))
@@ -569,10 +569,7 @@ func (ms *MasterServer) startAdminScripts() {
 	}
 	glog.V(0).Infof("adminScripts: %v", adminScripts)
 
-	sleepMinutes := v.GetFloat64("master.maintenance.sleep_minutes")
-	if sleepMinutes <= 0 {
-		sleepMinutes = float64(maintenance.DefaultMaintenanceSleepMinutes)
-	}
+	pause := adminScriptsSleep(v)
 
 	scriptLines := strings.Split(adminScripts, "\n")
 	if !strings.Contains(adminScripts, "lock") {
@@ -597,7 +594,7 @@ func (ms *MasterServer) startAdminScripts() {
 
 	go func() {
 		for {
-			time.Sleep(time.Duration(sleepMinutes) * time.Minute)
+			time.Sleep(pause)
 			if ms.Topo.IsLeader() && ms.MasterClient.GetMaster(context.Background()) != "" {
 				if ms.isAdminServerConnectedFunc() {
 					glog.V(1).Infof("Skipping master maintenance scripts because admin server is connected")
@@ -612,6 +609,16 @@ func (ms *MasterServer) startAdminScripts() {
 			}
 		}
 	}()
+}
+
+// adminScriptsSleep is the pause between two runs of the maintenance scripts.
+// sleep_minutes can be a fraction.
+func adminScriptsSleep(v *util.ViperProxy) time.Duration {
+	sleepMinutes := v.GetFloat64("master.maintenance.sleep_minutes")
+	if sleepMinutes <= 0 {
+		sleepMinutes = maintenance.DefaultMaintenanceSleepMinutes
+	}
+	return time.Duration(sleepMinutes * float64(time.Minute))
 }
 
 // adminScriptGroupEnvs returns one environment for each filer group, and gives

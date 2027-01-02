@@ -10,8 +10,8 @@ import (
 	"google.golang.org/grpc/resolver"
 )
 
-// brokerRefreshInterval is how often the gateway asks the masters for the live brokers.
-const brokerRefreshInterval = 10 * time.Second
+// nodeRefreshInterval is how often the gateway asks the masters for the live brokers and filers.
+var nodeRefreshInterval = 10 * time.Second
 
 const brokerDirectoryScheme = "mqbrokers"
 
@@ -58,6 +58,11 @@ func (d *brokerDirectory) set(addresses []string) {
 
 // keepRefreshed follows brokers joining and leaving until ctx ends.
 func (d *brokerDirectory) keepRefreshed(ctx context.Context, interval time.Duration, discover func() ([]string, error)) {
+	keepNodesRefreshed(ctx, "brokers", interval, discover, d.set)
+}
+
+// keepNodesRefreshed gives set what discover lists, every interval until ctx ends.
+func keepNodesRefreshed[T any](ctx context.Context, nodeType string, interval time.Duration, discover func() ([]T, error), set func([]T)) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -66,12 +71,12 @@ func (d *brokerDirectory) keepRefreshed(ctx context.Context, interval time.Durat
 			return
 		case <-ticker.C:
 		}
-		addresses, err := discover()
+		nodes, err := discover()
 		if err != nil {
-			glog.V(1).Infof("refresh brokers: %v", err)
+			glog.V(1).Infof("refresh %s: %v", nodeType, err)
 			continue
 		}
-		d.set(addresses)
+		set(nodes)
 	}
 }
 

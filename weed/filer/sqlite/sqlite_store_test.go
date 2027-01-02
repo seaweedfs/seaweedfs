@@ -261,6 +261,17 @@ func TestTransactionLocksOutKvWrites(t *testing.T) {
 	}
 }
 
+func TestStoreConformance(t *testing.T) {
+	config := viper.New()
+	config.Set("sqlite.dbFile", filepath.Join(t.TempDir(), "filer.db")+"?_pragma=journal_mode(WAL)")
+	store := &SqliteStore{}
+	if err := store.Initialize(config, "sqlite."); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	store_test.TestFilerStoreConformance(t, store)
+}
+
 func TestInsertKeepsRowOfAnotherDirectory(t *testing.T) {
 	config := viper.New()
 	config.Set("sqlite.dbFile", filepath.Join(t.TempDir(), "filer.db"))
