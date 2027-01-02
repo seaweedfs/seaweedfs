@@ -76,6 +76,7 @@ type commandVolumeFsck struct {
 	skipEcVolumes             *bool
 	findMissingChunksInFiler  *bool
 	verifyNeedle              *bool
+	purgeOrphans              bool
 	filerSigningKey           string
 	unresolvedManifestEntries atomic.Int64
 	pastSpanChunks            sync.Map // pastSpanChunk -> struct{}
@@ -148,10 +149,12 @@ func (c *commandVolumeFsck) Help() string {
 	the filer group that the shell was started with are checked.
 
 	Step 2 reads the filer from one consistent snapshot when its store supports
-	that (the SQL stores, etcd and TiKV do), so a file renamed while the filer is
-	being read is still counted and its chunks are not mistaken for orphans. Other
-	stores are walked directory by directory; there, avoid running with
-	-reallyDeleteFromVolume while files are being renamed or moved.
+	that (the SQL stores, etcd and TiKV do). Other stores are walked directory by
+	directory, and then the metadata log tells what changed in the meantime. So a
+	file renamed while the filer is being read is still counted either way, and
+	its chunks are not mistaken for orphans. If the log cannot tell, as with
+	filers of an older version, -reallyDeleteFromVolume fails, and a run without
+	it prints a warning.
 
 	With -findMissingChunksInFiler, -volumeId may name a volume the master no
 	longer lists, to find the filer entries that still reference it. A volume is
@@ -220,6 +223,7 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	c.uncheckedChunks.Store(0)
 	c.pastSpanChunks.Clear()
 	c.purgedDirs = make(map[util.FullPath]struct{})
+	c.purgeOrphans = *applyPurging
 
 	// Looking for chunks to restore only reads.
 	if !*restoreMissing || *applyRestore {
@@ -502,7 +506,19 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 // collectFileIdsFrom adds the chunks that the files of one filer under a path
 // refer to to the writers of their volumes.
 func (c *commandVolumeFsck) collectFileIdsFrom(env *CommandEnv, path string, writers map[uint32]*bufio.Writer, checked func(vid uint32) bool, purgeAbsent bool, queuePurge func(purgeItem), collectModifyFromAtNs int64, cutoffFromAtNs int64) error {
-	return doTraverseAndSaving(env, c.writer, path, false, false,
+	// What was moved meanwhile may be gone by now. Its chunks are kept then, but it
+	// is not a file that misses them. The metadata logs are not moved.
+	var movedNotCounted func(error) error
+	if !*c.findMissingChunksInFiler && path == "/" {
+		movedNotCounted = func(err error) error {
+			if c.purgeOrphans {
+				return err
+			}
+			fmt.Fprintf(c.writer, "WARNING: files that are moved while the filer is read may be listed as orphans, and -reallyDeleteFromVolume would fail: %v\n", err)
+			return nil
+		}
+	}
+	return doTraverseAndSaving(env, c.writer, path, false, false, movedNotCounted,
 		func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) (err error) {
 			if *c.verbose && entry.Entry.IsDirectory {
 				fmt.Fprintf(c.writer, "checking directory %s\n", util.NewFullPath(entry.Dir, entry.Entry.Name))

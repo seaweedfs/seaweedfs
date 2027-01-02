@@ -359,6 +359,52 @@ func TestUnreachablePeerStopsPinningAfterTheGrace(t *testing.T) {
 	}
 }
 
+// A peer that can not be reached may still change files, so the log is not known to be
+// complete until it is back or is no filer any more.
+func TestUnreachablePeerKeepsTheLogIncomplete(t *testing.T) {
+	self, peer := pb.ServerAddress("filer-a:8888"), pb.ServerAddress("filer-b:8888")
+	lose := func() *MetaAggregator {
+		ma := newTestAggregator()
+		ma.self = self
+		for address, tsNs := range map[pb.ServerAddress]int64{self: 100, peer: 70} {
+			ma.TrackPeerForTesting(address)
+			ma.advancePeerWatermark(address, tsNs)
+		}
+		if got := ma.CompleteThroughTsNs(); got != 70 {
+			t.Fatalf("complete through %d with every peer heard, want 70", got)
+		}
+		ma.LosePeerForTesting(peer)
+		if low, got := ma.PeerLowWatermarkTsNs(), ma.CompleteThroughTsNs(); low != 100 || got != 0 {
+			t.Fatalf("with a lost peer: low=%d want 100, complete through %d want 0", low, got)
+		}
+		return ma
+	}
+	for name, tc := range map[string]struct {
+		then func(ma *MetaAggregator)
+		want int64
+	}{
+		"it is back": {func(ma *MetaAggregator) {
+			ma.notePeerReachable(peer, ma.peerChans[peer])
+			ma.advancePeerWatermark(peer, 80)
+		}, 80},
+		"the master lists it no more": {func(ma *MetaAggregator) { ma.removePeerLocked(peer) }, 100},
+		"it runs on another store":    {func(ma *MetaAggregator) { ma.NotePeerStoreForTesting(peer, false) }, 100},
+		"it runs on this store":       {func(ma *MetaAggregator) { ma.NotePeerStoreForTesting(peer, true) }, 0},
+		"it is followed by its other address": {func(ma *MetaAggregator) {
+			ma.TrackPeerForTesting("filer-b:8888.18888")
+			ma.advancePeerWatermark("filer-b:8888.18888", 90)
+		}, 90},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ma := lose()
+			tc.then(ma)
+			if got := ma.CompleteThroughTsNs(); got != tc.want {
+				t.Errorf("complete through %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 // A subscription whose signature read succeeded just before the master
 // removed the peer must not clear the removal: its loop is about to exit, so
 // nothing would advance or drop the watermark it re-tracked.
@@ -446,6 +492,26 @@ func TestUnreachablePeerKeepsNoCapabilities(t *testing.T) {
 	}
 	if ma.PeerHasCapability(peer, "one") || !ma.SharesStore(peer) {
 		t.Fatal("a peer that does not answer must lose its capabilities, and nothing else")
+	}
+}
+
+// A peer that has never answered is not known to run on another store, so the log is not
+// known to be complete without it.
+func TestUnreachablePeerMayBeOnThisStore(t *testing.T) {
+	ma := newTestAggregator()
+	ma.self = "self:8888"
+	ma.filer = newReplayTestFiler(newStubFilerStore())
+	ma.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	peer := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", 1)
+	ma.TrackPeerForTesting(ma.self)
+	ma.advancePeerWatermark(ma.self, 100)
+	ma.TrackPeerForTesting(peer)
+	if _, err := ma.doSubscribeToOneFiler(ma.filer, ma.self, peer, 0, ma.peerChans[peer]); !errors.Is(err, errPeerUnreachable) {
+		t.Fatalf("subscribed to a peer that does not listen: %v", err)
+	}
+	ma.LosePeerForTesting(peer)
+	if got := ma.CompleteThroughTsNs(); got != 0 {
+		t.Fatalf("complete through %d without a peer that has never answered, want 0", got)
 	}
 }
 

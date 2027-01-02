@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/treewalk"
 
 	"google.golang.org/protobuf/proto"
 
@@ -214,13 +216,97 @@ func writeMetaEntries(commandEnv *CommandEnv, writer io.Writer, path string, ver
 // chunks are accounted for — otherwise fsck reports them as orphans and could
 // delete referenced needles.
 // doTraverseAndSaving feeds every entry at and below path through genFn and
-// saveFn: from one snapshot of the filer store when the filer can provide it
-// (so a file renamed during the traversal is not missed), by walking otherwise.
-func doTraverseAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, verbose bool, skipSystemLog bool, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error {
+// saveFn: from one snapshot of the filer store when the filer can provide it,
+// by walking otherwise. With movedNotCounted a walk is followed by the chunks
+// that came to a path while it ran, so that a file renamed meanwhile is not
+// missed either way. If that is not possible, movedNotCounted is told why, before
+// the walk if it is known by then, and returns an error to stop.
+func doTraverseAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, verbose bool, skipSystemLog bool, movedNotCounted func(error) error, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error {
 	if used, err := doTraverseSnapshotAndSaving(filerClient, writer, path, verbose, skipSystemLog, genFn, saveFn); used || err != nil {
 		return err
 	}
-	return doTraverseBfsAndSaving(filerClient, writer, path, verbose, skipSystemLog, genFn, saveFn)
+	var sinceNs int64
+	if movedNotCounted != nil {
+		reachedNs, err := treewalk.LogReachedTsNs(context.Background(), filerClient)
+		if err != nil {
+			if err = movedNotCounted(err); err != nil {
+				return err
+			}
+			movedNotCounted = nil
+		} else if sinceNs, err = treewalk.SnapshotTsNs(context.Background(), filerClient, "/"); err != nil {
+			return err
+		} else if sinceNs == 0 { // a filer that does not say: begin well before the walk, by its clock
+			sinceNs = reachedNs - int64(time.Minute)
+		}
+	}
+	if err := doTraverseBfsAndSaving(filerClient, writer, path, verbose, skipSystemLog, genFn, saveFn); err != nil || movedNotCounted == nil {
+		return err
+	}
+	return doFollowMovedAndSaving(filerClient, writer, path, sinceNs, movedNotCounted, genFn, saveFn)
+}
+
+// doFollowMovedAndSaving feeds the chunks that came to a path since sinceNs
+// through genFn and saveFn. A walk reads each directory at another time, so it
+// misses a file that is moved from a directory it has not read yet into one that
+// it has, and the parts of an upload that become an object there.
+func doFollowMovedAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, sinceNs int64, movedNotCounted func(error) error, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	outputChan := make(chan interface{}, 1024)
+	saveErrChan := make(chan error, 1)
+	go func() {
+		saveErr := saveFn(outputChan)
+		if saveErr != nil {
+			cancel()
+		}
+		saveErrChan <- saveErr
+	}()
+
+	var changes uint64
+	// Read only when the log is through: the manifests of a file that it deletes may be
+	// gone, and not to be able to read one keeps fsck from purging anything.
+	manifests := make(map[string]*filer_pb.FullEntry)
+	err := treewalk.FollowThroughNow(ctx, filerClient, "shell", path, sinceNs, func(event *filer_pb.SubscribeMetadataResponse) error {
+		changes++
+		oldEntry, newEntry := event.EventNotification.OldEntry, event.EventNotification.NewEntry
+		// a hard-linked file keeps its chunks when one of its names is deleted or replaced
+		linkId := oldEntry.GetHardLinkId()
+		if event.EventNotification.DeleteChunks && (len(linkId) == 0 || newEntry != nil && bytes.Equal(linkId, newEntry.HardLinkId)) {
+			for _, chunk := range filer.DoMinusChunks(oldEntry.GetChunks(), newEntry.GetChunks()) {
+				delete(manifests, filer.ChunkIdentity(chunk.GetFileIdString()))
+			}
+		}
+		dir := filer_pb.MetadataEventTargetDirectory(event)
+		chunks := newEntry.GetChunks()
+		if oldEntry != nil && oldEntry.Name == newEntry.GetName() && event.Directory == dir {
+			chunks = filer.DoMinusChunks(chunks, oldEntry.GetChunks())
+		}
+		manifestChunks, chunks := filer.SeparateManifestChunks(chunks)
+		for _, chunk := range manifestChunks {
+			manifests[filer.ChunkIdentity(chunk.GetFileIdString())] = &filer_pb.FullEntry{Dir: dir, Entry: &filer_pb.Entry{Name: newEntry.Name, Chunks: []*filer_pb.FileChunk{chunk}}}
+		}
+		if len(chunks) == 0 {
+			return nil
+		}
+		return genFn(ctx, &filer_pb.FullEntry{Dir: dir, Entry: &filer_pb.Entry{Name: newEntry.Name, Chunks: chunks}}, outputChan)
+	})
+	for _, entry := range manifests {
+		if err != nil {
+			break
+		}
+		err = genFn(ctx, entry, outputChan)
+	}
+	close(outputChan)
+	if saveErr := <-saveErrChan; saveErr != nil {
+		return saveErr
+	}
+	if err != nil {
+		return movedNotCounted(fmt.Errorf("read what changed during the walk of %s: %w", path, err))
+	}
+	if writer != nil {
+		fmt.Fprintf(writer, "and %d changes that were made meanwhile\n", changes)
+	}
+	return nil
 }
 
 // doTraverseSnapshotAndSaving asks the filer to traverse path itself and

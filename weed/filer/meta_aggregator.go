@@ -400,6 +400,16 @@ func (ma *MetaAggregator) notePeerStore(peer pb.ServerAddress, stopChan <-chan s
 	}
 }
 
+// notePeerSilent forgets the capabilities of a peer that did not say them: it may answer
+// as an older version by the time it is back. Its store stays as it is known, or unknown.
+func (ma *MetaAggregator) notePeerSilent(peer pb.ServerAddress, stopChan <-chan struct{}) {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	if ma.peerChans[peer] == stopChan {
+		delete(ma.peerCapabilities, peer)
+	}
+}
+
 func (ma *MetaAggregator) notePeerProven(peer pb.ServerAddress) {
 	ma.peerChansLock.Lock()
 	defer ma.peerChansLock.Unlock()
@@ -750,6 +760,27 @@ func (ma *MetaAggregator) PeerLowWatermarkTsNs() int64 {
 	defer ma.peerWatermarksLock.Unlock()
 	ma.dropExpiredRemovedPeersLocked()
 	return observeLowWatermark("delivery", ma.deliveryLowWatermarkLocked())
+}
+
+// CompleteThroughTsNs is PeerLowWatermarkTsNs for a caller that must not miss a change.
+// A followed filer that can not be reached stops counting there after a while, but clients
+// may still change files through it. So it keeps this at 0 until it is back or the master
+// no longer lists it, unless it is known to run on another store.
+func (ma *MetaAggregator) CompleteThroughTsNs() int64 {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	ma.dropExpiredRemovedPeersLocked()
+	for peer := range ma.peerChans {
+		if sharesStore, known := ma.peerSharesStore[peer]; known && !sharesStore {
+			continue
+		}
+		if _, found := ma.peerWatermarkLocked(peer); !found {
+			return 0
+		}
+	}
+	return ma.deliveryLowWatermarkLocked()
 }
 
 // PeerJoins changes when a peer joins, which lowers PeerLowWatermarkTsNs. It
@@ -1167,8 +1198,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		return lastTsNs, fmt.Errorf("%w: %w", errPeerUnreachable, err)
 	}
 	if err != nil {
-		// It may answer as an older version by the time it is back.
-		ma.notePeerStore(peer, stopChan, ma.SharesStore(peer), nil)
+		ma.notePeerSilent(peer, stopChan)
 		return lastTsNs, fmt.Errorf("%w %s: %v", errPeerUnreachable, peer, err)
 	}
 	if err := checkPeerDigest(peer, peerDigest, peerSignature == f.Signature); err != nil {

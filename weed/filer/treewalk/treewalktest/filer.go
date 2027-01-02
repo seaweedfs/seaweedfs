@@ -78,7 +78,7 @@ func (f *Filer) stamp() int64 {
 func (f *Filer) logEvent(dir util.FullPath, oldEntry, newEntry *filer_pb.Entry, newParent util.FullPath) {
 	event := &filer_pb.SubscribeMetadataResponse{
 		Directory:         string(dir),
-		EventNotification: &filer_pb.EventNotification{OldEntry: oldEntry, NewEntry: newEntry},
+		EventNotification: &filer_pb.EventNotification{OldEntry: oldEntry, NewEntry: newEntry, DeleteChunks: oldEntry != nil},
 		TsNs:              f.stamp(),
 	}
 	if newParent != "" && newParent != dir {
@@ -262,7 +262,7 @@ func (f *Filer) move(path, target util.FullPath) []pendingEvent {
 	for _, p := range f.subtree(path) {
 		old := f.entries[p]
 		to := target + p[len(path):]
-		moved := &filer_pb.Entry{Name: to.Name(), IsDirectory: old.IsDirectory, Attributes: old.Attributes, Chunks: old.Chunks}
+		moved := &filer_pb.Entry{Name: to.Name(), IsDirectory: old.IsDirectory, Attributes: old.Attributes, Chunks: old.Chunks, HardLinkId: old.HardLinkId}
 		events = append(events, pendingEvent{dir: parentOf(p), newParent: parentOf(to), oldEntry: old, toEntry: moved})
 		f.entries[to] = moved
 		delete(f.entries, p)
@@ -435,6 +435,14 @@ func (f *Filer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigu
 	return &filer_pb.GetFilerConfigurationResponse{Signature: f.Signature, DirBuckets: f.DirBuckets}, nil
 }
 
+func (f *Filer) Ping(context.Context, *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	// with nothing in flight, the filer has logged everything up to now
+	logTsNs := max(f.lastTs, f.now())
+	return &filer_pb.PingResponse{StartTimeNs: f.now(), LogTsNs: logTsNs, LogCompleteTsNs: logTsNs}, nil
+}
+
 // Client reaches a Filer over an in-memory connection.
 type Client struct {
 	conn *grpc.ClientConn
@@ -447,7 +455,7 @@ func (c *Client) AdjustedUrl(location *filer_pb.Location) string { return locati
 func (c *Client) GetDataCenter() string                          { return "" }
 
 // Serve serves f until the test ends.
-func Serve(t testing.TB, f *Filer) *Client {
+func Serve(t testing.TB, f filer_pb.SeaweedFilerServer) *Client {
 	t.Helper()
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer()
