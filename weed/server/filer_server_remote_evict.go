@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
 )
@@ -299,7 +300,12 @@ func (fs *FilerServer) checkRemoteObjectFits(ctx context.Context, entry *filer.E
 			return fmt.Errorf("stat %s: %w", remoteLocation.Path, remote_storage.ErrRemoteObjectChanged)
 		}
 	}
-	if fs.option.RemoteCacheEvictThreshold > 0 && size <= total {
+	// What is cached now may have another number of copies than this object will.
+	copies := 1
+	if placement, err := super_block.NewReplicaPlacementFromString(fs.statisticsReplication(replication)); err == nil {
+		copies = placement.GetCopyCount()
+	}
+	if fs.option.RemoteCacheEvictThreshold > 0 && size <= space.TotalSize/uint64(copies) {
 		go fs.reclaimRemoteCacheSpace(fs.evictCtx(), int64(size-free), nil)
 	}
 	return fmt.Errorf("not caching %s: it has %d bytes, and the cluster has room for %d", entry.FullPath, size, free)

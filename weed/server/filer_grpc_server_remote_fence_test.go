@@ -418,6 +418,49 @@ func TestCacheRemoteObjectLargerThanTheFreeSpace(t *testing.T) {
 	}
 }
 
+// An object that does not fit evicts what is cached only if it would fit then.
+func TestCacheRemoteObjectOverTheFreeSpaceEvicts(t *testing.T) {
+	// 300 GiB of data in three copies
+	space := &master_pb.StatisticsResponse{TotalSize: 1000 << 30, UsedSize: 900 << 30, LogicalTotalSize: 400 << 30, LogicalUsedSize: 300 << 30}
+	for _, tc := range []struct {
+		name        string
+		replication string
+		remoteSize  int64
+		evicts      bool
+	}{
+		{name: "one copy fits in the disks", replication: "000", remoteSize: 500 << 30, evicts: true},
+		{name: "two copies do not", replication: "001", remoteSize: 501 << 30},
+		{name: "larger than the disks", replication: "000", remoteSize: 1001 << 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, store, obj := newReplacedObjectServer(t, &replaceableObject{size: tc.remoteSize, version: 1}, &readingVolume{})
+			fs.option.RemoteCacheEvictThreshold = 0.9
+			fs.option.DefaultReplication = tc.replication
+			fs.filer.DeletionRetryQueue = filer.NewDeletionRetryQueue()
+			startRemoteCacheCluster(t, fs, &readingVolume{}).space.Store(space)
+			obj.Remote.RemoteSize, obj.FileSize = tc.remoteSize, uint64(tc.remoteSize)
+
+			cached := remoteOnlyFileEntry("/buckets/b/cached.bin")
+			cached.Chunks = []*filer_pb.FileChunk{{FileId: "7,0100000001", Size: 10}}
+			cached.Remote.LastLocalSyncTsNs = time.Now().Add(-time.Hour).UnixNano()
+			require.True(t, filer.IsEvictableRemoteEntry(cached))
+			require.NoError(t, store.InsertEntry(context.Background(), cached))
+			evicted := func() bool {
+				entry, err := store.FindEntry(context.Background(), cached.FullPath)
+				return err == nil && len(entry.GetChunks()) == 0
+			}
+
+			_, err := cacheObject(fs)
+			require.ErrorContains(t, err, "not caching")
+			if tc.evicts {
+				require.Eventually(t, evicted, 10*time.Second, 10*time.Millisecond)
+			} else {
+				require.Never(t, evicted, 300*time.Millisecond, 10*time.Millisecond)
+			}
+		})
+	}
+}
+
 // remoteCacheVolumeFailing refuses the chunk at failOffset and accepts the rest.
 type remoteCacheVolumeFailing struct {
 	volume_server_pb.UnimplementedVolumeServerServer
