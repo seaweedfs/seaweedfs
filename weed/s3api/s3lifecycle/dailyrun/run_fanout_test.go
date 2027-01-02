@@ -2,6 +2,8 @@ package dailyrun
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"strconv"
 	"sync"
@@ -12,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_lifecycle_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/bootstrap"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -70,11 +73,10 @@ func keyForShard(t *testing.T, bucket string, shardID int) string {
 	return ""
 }
 
-// The second wedge: a drain halted by a BLOCKED dispatch stops reading
-// its channel, the fan-out blocks once the 256 buffer fills, and every
-// other shard starves behind it.
-func TestRun_HaltedShardDoesNotStarveOthers(t *testing.T) {
-	const bucket = "bk"
+// replayConfig has a 1-day expiration rule, and cursors for the shards that
+// are older than the events in responses.
+func replayConfig(t *testing.T, bucket string, runNow time.Time, client LifecycleClient, responses []*filer_pb.SubscribeMetadataResponse, shards ...int) (Config, Cursor) {
+	t.Helper()
 	rule := &s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, ExpirationDays: 1}
 	prior := map[s3lifecycle.ActionKey]engine.PriorState{}
 	ruleHash := s3lifecycle.RuleHash(rule)
@@ -88,25 +90,6 @@ func TestRun_HaltedShardDoesNotStarveOthers(t *testing.T) {
 	snap := e.Compile([]engine.CompileInput{{Bucket: bucket, Rules: []*s3lifecycle.Rule{rule}}},
 		engine.CompileOptions{PriorStates: prior})
 
-	haltedShard, starvedShard := 0, 1
-	haltedKey := keyForShard(t, bucket, haltedShard)
-	starvedKey := keyForShard(t, bucket, starvedShard)
-
-	runNow := time.Now().UTC()
-	evTime := runNow.Add(-48 * time.Hour) // past the 1-day expiration
-	// Past the 256 buffer, so the fan-out blocks on the halted shard
-	// before reaching the starved shard's event.
-	var responses []*filer_pb.SubscribeMetadataResponse
-	for i := 0; i < 300; i++ {
-		responses = append(responses, subscribeResponse(bucket, haltedKey, evTime, evTime.UnixNano()+int64(i)))
-	}
-	responses = append(responses, subscribeResponse(bucket, starvedKey, evTime, runNow.Add(-time.Hour).UnixNano()))
-
-	// Pinned per object, not call index: the shards dispatch concurrently.
-	client := &recordingClient{outcomeByObject: map[string]s3_lifecycle_pb.LifecycleDeleteOutcome{
-		haltedKey: s3_lifecycle_pb.LifecycleDeleteOutcome_BLOCKED,
-	}}
-
 	// Resume from before the events; the cold-start floor would skip them.
 	// Hashes must match or runShard takes the recovery branch instead.
 	persister := newMemPersister()
@@ -115,12 +98,11 @@ func TestRun_HaltedShardDoesNotStarveOthers(t *testing.T) {
 		RuleSetHash:  engine.ReplayContentHash(snap),
 		PromotedHash: engine.PromotedHash(snap, engine.MaxEffectiveTTL(snap)),
 	}
-	for _, sh := range []int{haltedShard, starvedShard} {
+	for _, sh := range shards {
 		require.NoError(t, persister.Save(context.Background(), sh, seeded))
 	}
-
-	cfg := Config{
-		Shards:      []int{haltedShard, starvedShard},
+	return Config{
+		Shards:      shards,
 		BucketsPath: "/buckets",
 		Engine:      e,
 		FilerClient: &scriptedSubscribeClient{responses: responses},
@@ -129,32 +111,129 @@ func TestRun_HaltedShardDoesNotStarveOthers(t *testing.T) {
 		Lister:      stubSiblingLister{},
 		Now:         func() time.Time { return runNow },
 		Stats:       &RunStats{},
-	}
+	}, seeded
+}
 
-	done := make(chan error, 1)
-	go func() { done <- Run(context.Background(), cfg) }()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("Run wedged: the fan-out blocked on a shard that had stopped draining")
+func cursorOf(t *testing.T, cfg Config, shard int) Cursor {
+	t.Helper()
+	c, found, err := cfg.Persister.Load(context.Background(), shard)
+	require.NoError(t, err)
+	require.True(t, found)
+	return c
+}
+
+// The second wedge: a drain stopped by a failed dispatch does not read
+// its channel any more, the fan-out blocks once the 256 buffer fills, and
+// every other shard starves behind it.
+func TestRun_StoppedShardDoesNotStarveOthers(t *testing.T) {
+	const bucket = "bk"
+	stoppedShard, starvedShard := 0, 1
+	stoppedKey := keyForShard(t, bucket, stoppedShard)
+	starvedKey := keyForShard(t, bucket, starvedShard)
+
+	runNow := time.Now().UTC()
+	evTime := runNow.Add(-48 * time.Hour) // past the 1-day expiration
+	// Past the 256 buffer, so the fan-out blocks on the stopped shard
+	// before reaching the starved shard's event.
+	var responses []*filer_pb.SubscribeMetadataResponse
+	for i := 0; i < 300; i++ {
+		responses = append(responses, subscribeResponse(bucket, stoppedKey, evTime, evTime.UnixNano()+int64(i)))
 	}
+	responses = append(responses, subscribeResponse(bucket, starvedKey, evTime, runNow.Add(-time.Hour).UnixNano()))
+
+	// Pinned per object, not call index: the shards dispatch concurrently.
+	client := &recordingClient{failObject: stoppedKey}
+	cfg, seeded := replayConfig(t, bucket, runNow, client, responses, stoppedShard, starvedShard)
+	require.Error(t, Run(context.Background(), cfg))
 
 	// Returning isn't enough: dropping the starved shard's events would
 	// return just as cleanly.
 	assert.Contains(t, client.seenObjects(), starvedKey,
-		"the shard behind the halted one must still get its events")
-	starvedCursor, found, err := persister.Load(context.Background(), starvedShard)
-	require.NoError(t, err)
-	require.True(t, found)
-	assert.Greater(t, starvedCursor.TsNs, seeded.TsNs, "starved shard's cursor must advance")
+		"the shard behind the stopped one must still get its events")
+	assert.Greater(t, cursorOf(t, cfg, starvedShard).TsNs, seeded.TsNs, "starved shard's cursor must advance")
+	assert.Equal(t, seeded.TsNs, cursorOf(t, cfg, stoppedShard).TsNs)
 
 	sum := cfg.Stats.Summary()
 	assert.Equal(t, PhaseReplay, sum.Phase)
-	assert.Equal(t, int64(2), sum.EventsScanned, "the halted shard stops after its first event")
-	assert.Equal(t, map[string]int64{"BLOCKED": 1, "DONE": 1}, sum.Outcomes)
-	assert.Zero(t, sum.ShardErrors)
-	assert.Equal(t, 1, sum.ShardsHalted, "a BLOCKED delete halts its shard without an error")
+	assert.Equal(t, int64(2), sum.EventsScanned, "the stopped shard stops at its first event")
+	assert.Equal(t, map[string]int64{"RPC_ERROR": 1, "DONE": 1}, sum.Outcomes)
+	assert.Equal(t, 1, sum.ShardErrors)
+}
+
+// An object that cannot be removed keeps the cursor before its event, and the
+// objects after it are removed.
+func TestRun_UnremovableObjectDoesNotHoldUpItsShard(t *testing.T) {
+	const bucket = "bk"
+	runNow := time.Now().UTC()
+	evTime := runNow.Add(-48 * time.Hour)
+	keys := make([]string, 0, 3)
+	var responses []*filer_pb.SubscribeMetadataResponse
+	for i, e := range fixedShardEntries(t, bucket, 0, 3) {
+		keys = append(keys, e.Path)
+		responses = append(responses, subscribeResponse(bucket, e.Path, evTime, evTime.UnixNano()+int64(i)))
+	}
+	client := &recordingClient{outcomeByObject: map[string]s3_lifecycle_pb.LifecycleDeleteOutcome{
+		keys[1]: s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER,
+	}}
+	cfg, _ := replayConfig(t, bucket, runNow, client, responses, 0)
+	require.NoError(t, Run(context.Background(), cfg))
+	assert.Equal(t, keys, client.seenObjects())
+	assert.Equal(t, evTime.UnixNano(), cursorOf(t, cfg, 0).TsNs, "the cursor waits before the event")
+	assert.Equal(t, 1, cfg.Stats.Summary().ShardsHalted)
+
+	// It counts as well if a later delete ends the replay.
+	client.failObject = keys[2]
+	cfg.FilerClient, cfg.Stats = &scriptedSubscribeClient{responses: responses}, &RunStats{}
+	require.Error(t, Run(context.Background(), cfg))
+	assert.Equal(t, 1, cfg.Stats.Summary().ShardsHalted)
+
+	// The next run tries again, and moves on.
+	client = &recordingClient{}
+	cfg.Client = client
+	cfg.FilerClient = &scriptedSubscribeClient{responses: responses}
+	require.NoError(t, Run(context.Background(), cfg))
+	assert.Equal(t, keys[1:], client.seenObjects())
+	assert.Equal(t, evTime.UnixNano()+2, cursorOf(t, cfg, 0).TsNs)
+}
+
+// The replay has objects of its own to remove when the walk of a pass fails.
+func TestRun_FailedWalkDoesNotHoldUpTheReplay(t *testing.T) {
+	const bucket = "bk"
+	for name, tc := range map[string]struct {
+		err    error
+		walked bool
+	}{
+		"filer error":         {errors.New("filer flake"), false},
+		"objects left behind": {fmt.Errorf("%w: a", bootstrap.ErrUnresolved), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runNow := time.Now().UTC()
+			evTime := runNow.Add(-48 * time.Hour)
+			key := keyForShard(t, bucket, 0)
+			client := &recordingClient{}
+			cfg, seeded := replayConfig(t, bucket, runNow, client,
+				[]*filer_pb.SubscribeMetadataResponse{subscribeResponse(bucket, key, evTime, evTime.UnixNano())}, 0)
+			// A second rule that only a walk serves.
+			rules := []*s3lifecycle.Rule{
+				{ID: "r", Status: s3lifecycle.StatusEnabled, ExpirationDays: 1},
+				{ID: "date", Status: s3lifecycle.StatusEnabled, ExpirationDate: runNow.Add(-time.Hour)},
+			}
+			snap := cfg.Engine.Compile([]engine.CompileInput{{Bucket: bucket, Rules: rules}}, engine.CompileOptions{})
+			for _, a := range snap.AllActions() {
+				snap.MarkActive(a.Key)
+			}
+			seeded.RuleSetHash = engine.ReplayContentHash(snap)
+			seeded.PromotedHash = engine.PromotedHash(snap, engine.MaxEffectiveTTL(snap))
+			require.NoError(t, cfg.Persister.Save(context.Background(), 0, seeded))
+			cfg.Walker = func(context.Context, *engine.Snapshot, []int) (time.Time, error) { return runNow, tc.err }
+
+			require.ErrorIs(t, Run(context.Background(), cfg), tc.err)
+			assert.Equal(t, []string{key}, client.seenObjects())
+			got := cursorOf(t, cfg, 0)
+			assert.Equal(t, evTime.UnixNano(), got.TsNs)
+			assert.Equal(t, tc.walked, got.LastWalkedNs == runNow.UnixNano(), "last walked %d", got.LastWalkedNs)
+		})
+	}
 }
 
 // flooredSubscribeClient serves only the events past the request's

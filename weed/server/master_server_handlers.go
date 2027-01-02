@@ -86,6 +86,14 @@ func (ms *MasterServer) findVolumeLocation(collection, vid string) operation.Loo
 			err = fmt.Errorf("unknown volume id %s", vid)
 		} else {
 			machines := ms.Topo.Lookup(collection, volumeId)
+			if len(machines) == 0 {
+				// a collection with normal volumes answers for those only
+				if shards, found := ms.Topo.LookupEcShards(volumeId); found {
+					for _, nodes := range shards.Locations {
+						machines = append(machines, nodes...)
+					}
+				}
+			}
 			// a write placed in a collection being deleted is lost, while
 			// deleting a needle there costs nothing
 			fenced := len(machines) > 0 && ms.Topo.IsVolumeFenced(volumeId)

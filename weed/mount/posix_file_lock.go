@@ -183,9 +183,11 @@ func findConflict(locks []lockRange, proposed lockRange) (lockRange, bool) {
 
 // insertAndCoalesce inserts a lock for the given owner, replacing/splitting any
 // existing same-owner locks that overlap. Adjacent same-type locks are merged.
+// A write lock that becomes a read lock lets waiting readers in.
 // Caller must hold il.mu.
 func insertAndCoalesce(il *inodeLocks, lk lockRange) {
 	owner := lk.Owner
+	downgraded := false
 
 	var kept []lockRange
 	for _, h := range il.locks {
@@ -220,6 +222,7 @@ func insertAndCoalesce(il *inodeLocks, lk lockRange) {
 			continue
 		}
 		// Different type: truncate or split the existing lock.
+		downgraded = downgraded || lk.Typ == f_RDLCK
 		if h.Start < lk.Start {
 			// Left portion survives.
 			left := h
@@ -239,6 +242,9 @@ func insertAndCoalesce(il *inodeLocks, lk lockRange) {
 		return kept[i].Start < kept[j].Start
 	})
 	il.locks = kept
+	if downgraded {
+		wakeEligibleWaiters(il)
+	}
 }
 
 // removeLocks removes or splits matching locks in the given range.
@@ -410,6 +416,7 @@ func (plt *PosixLockTable) SetLk(inode uint64, lk lockRange) fuse.Status {
 			continue
 		}
 		if _, found := findConflict(il.locks, lk); found {
+			giveUpRefusedFlock(il, lk)
 			il.mu.Unlock()
 			return fuse.EAGAIN
 		}
@@ -417,6 +424,19 @@ func (plt *PosixLockTable) SetLk(inode uint64, lk lockRange) fuse.Status {
 		il.mu.Unlock()
 		return fuse.OK
 	}
+}
+
+// giveUpRefusedFlock drops the flock that lk was to convert, as flock(2) does before
+// it waits or fails. Two holders of a shared lock that both want it exclusive would
+// otherwise keep each other from it for ever. Caller must hold il.mu.
+func giveUpRefusedFlock(il *inodeLocks, lk lockRange) {
+	if !lk.IsFlock {
+		return
+	}
+	removeLocks(il, func(held lockRange) bool {
+		return held.IsFlock && held.Owner == lk.Owner
+	}, 0, math.MaxUint64)
+	wakeEligibleWaiters(il)
 }
 
 // SetLkw attempts a blocking lock. It waits until the lock can be acquired
@@ -445,6 +465,7 @@ func (plt *PosixLockTable) SetLkw(inode uint64, lk lockRange, cancel <-chan stru
 			il.mu.Unlock()
 			return fuse.OK
 		}
+		giveUpRefusedFlock(il, lk)
 		// Register waiter with the requested lock details for selective waking.
 		waiter = &lockWaiter{requested: lk, ch: make(chan struct{})}
 		il.waiters = append(il.waiters, waiter)

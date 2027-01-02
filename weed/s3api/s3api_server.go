@@ -95,6 +95,9 @@ type S3ApiServerOption struct {
 	// S3Endpoint is advertised to the master so mounts can read SSE-S3 objects
 	// through this gateway.
 	S3Endpoint string
+	// S3Port is the port of this gateway itself, where others forward requests.
+	S3Port uint32
+	S3TLS  bool
 	// IamSelfServiceRequiresGrant makes managing one's own access keys
 	// (CreateAccessKey, DeleteAccessKey, UpdateAccessKey, ListAccessKeys,
 	// GetUser) need an explicit iam: grant instead of being allowed to every
@@ -133,6 +136,7 @@ type S3ApiServer struct {
 	filerGuard            *security.Guard
 	filerClient           *wdclient.FilerClient
 	masterClient          *wdclient.MasterClient
+	forwarder             *requestForwarder // nil without masters
 	client                util_http_client.HTTPClientInterface
 	bucketRegistry        *BucketRegistry
 	credentialManager     *credential.CredentialManager
@@ -327,6 +331,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		masterClient.SetOnVidMapResetFn(filerClient.OnVidMapReset)
 		masterClient.SetLancePort(option.LancePort, option.LanceTLS)
 		masterClient.SetS3Endpoint(option.S3Endpoint)
+		masterClient.SetS3Port(option.S3Port, option.S3TLS)
 
 		// Start the master client connection loop - required for GetMaster() to work
 		go masterClient.KeepConnectedToMaster(context.Background())
@@ -442,6 +447,10 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 			}
 			return lock, nil
 		}
+	}
+
+	if masterClient != nil {
+		s3ApiServer.forwarder = newRequestForwarder(s3ApiServer)
 	}
 
 	// Set s3a reference in circuit breaker for upload limiting
@@ -1067,12 +1076,21 @@ func (s3a *S3ApiServer) UnifiedPostHandler(w http.ResponseWriter, r *http.Reques
 	}
 
 	// 1. Authenticate (preserves body)
+	r = EnsureIdentityHolder(r) // for the access key
+	since := s3a.iam.inFlightGeneration()
 	identity, errCode := s3a.iam.AuthSignatureOnly(r)
 	if errCode != s3err.ErrNone {
 		writeQueryError(iamAuthErrorCode(errCode), errCode)
 		return
 	}
+	// Always set identity in context when non-nil to ensure downstream handlers have access
+	s3a.iam.abortWhenIdentityGone(func(w http.ResponseWriter, r *http.Request) {
+		s3a.serveAuthenticatedPost(w, r, writeQueryError)
+	}, identity, since)(w, r.WithContext(recordIdentityInContext(r, identity)))
+}
 
+// serveAuthenticatedPost is UnifiedPostHandler for a request that has its caller in the context.
+func (s3a *S3ApiServer) serveAuthenticatedPost(w http.ResponseWriter, r *http.Request, writeQueryError func(iamCode string, s3Code s3err.ErrorCode)) {
 	// 2. Parse Form to get Action
 	// Save the body first so we can restore it for STS handler signature verification
 	var bodyBytes []byte
@@ -1108,26 +1126,18 @@ func (s3a *S3ApiServer) UnifiedPostHandler(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		// AssumeRoleWithWebIdentity/WithLDAPIdentity carry no SigV4 caller, so
-		// identity may be nil here; the STS handlers record their own caller.
-		if identity != nil {
-			r = r.WithContext(recordIdentityInContext(r, identity))
-		}
+		// there may be none here; the STS handlers record their own caller.
 		s3a.stsHandlers.HandleSTSRequest(w, r)
 	} else {
 		// IAM
 		// IAM API requests must be authenticated - reject nil identity
-		if identity == nil {
+		if GetIdentityFromContext(r) == nil {
 			writeQueryError("AccessDenied", s3err.ErrAccessDenied)
 			return
 		}
 
-		// Store identity in context
-		// Always set identity in context when non-nil to ensure downstream handlers have access
-		r = r.WithContext(recordIdentityInContext(r, identity))
-
-		// UserName comes from the body only, the same place DoActions reads it
-		// from, so the authorized target and the acted-on target cannot differ.
-		if errCode := s3a.iam.AuthorizeIamAction(r, identity, action, iamTargetUserName(action, r)); errCode != s3err.ErrNone {
+		r, errCode := s3a.iam.authorizeIamRequest(r)
+		if errCode != s3err.ErrNone {
 			writeQueryError(iamAuthErrorCode(errCode), errCode)
 			return
 		}
@@ -1155,6 +1165,8 @@ func continueEmptyUpload(next http.Handler) http.Handler {
 // registerRouter also returns the routers it mounts behind a matcher function,
 // which router.Walk does not see.
 func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Router) {
+	// before anything that looks at the address of the client
+	router.Use(s3a.acceptForwarded)
 	// before anything that may answer the request
 	router.Use(continueEmptyUpload)
 	router.Use(util_http.EscapeSemicolonsInQuery)
@@ -1190,7 +1202,9 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 	// names, so their preflight is registered ahead of each one
 	const healthProbePath = "/{probe:status|healthz|readyz}"
 
-	var routers []*mux.Router
+	forwardedHost := apiRouter.MatcherFunc(matchForwardedHost).Subrouter()
+	forwardedHost.Use(markVirtualHostRoute)
+	routers := []*mux.Router{forwardedHost}
 	if s3a.option.DomainName != "" {
 		domainNames := strings.Split(s3a.option.DomainName, ",")
 		pathStyleDomains, virtualHostDomains := classifyDomainNames(domainNames)
@@ -1207,7 +1221,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 
 		// Register virtual-host style domains
 		for _, virtualHost := range virtualHostDomains {
-			bucket := apiRouter.Host(fmt.Sprintf("%s.%s", "{bucket:.+}", virtualHost)).Subrouter()
+			bucket := apiRouter.Host(fmt.Sprintf("%s.%s", "{bucket:.+}", virtualHost)).MatcherFunc(isNotForwarded).Subrouter()
 			bucket.Use(markVirtualHostRoute)
 			routers = append(routers, bucket)
 		}
@@ -1227,9 +1241,11 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 		// runs. SkipClean(true) keeps `..` in the matched path; the filer would
 		// otherwise collapse it via filepath.Join and cross bucket boundaries.
 		bucket.Use(validateRequestPath)
+		bucket.Use(s3a.forwardToFilerGroup)
 
 		// Apply CORS middleware to bucket routers for automatic CORS header handling
 		bucket.Use(corsMiddleware.Handler)
+		bucket.Use(s3a.noteBucket)
 
 		// Bucket-specific OPTIONS handler for CORS preflight requests
 		// No path matcher, so it also catches the path-style bucket root (/bucket),
@@ -1333,7 +1349,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 		// buckets with query
 
 		// DeleteMultipleObjects
-		bucket.Methods(http.MethodPost).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.DeleteMultipleObjectsHandler, ACTION_WRITE)), "DELETE")).Queries("delete", "")
+		bucket.Methods(http.MethodPost).HandlerFunc(track(s3a.iam.Auth(s3a.cb.LimitBeforeAuth(s3a.DeleteMultipleObjectsHandler, ACTION_WRITE)), "DELETE")).Queries("delete", "")
 
 		// GetBucketACL
 		bucket.Methods(http.MethodGet).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.GetBucketAclHandler, ACTION_READ_ACP)), "GET")).Queries("acl", "")
@@ -1455,7 +1471,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 		// raw buckets
 
 		// PostPolicy
-		bucket.Methods(http.MethodPost).HeadersRegexp("Content-Type", "multipart/form-data*").HandlerFunc(track(s3a.iam.AuthPostPolicy(s3a.cb.LimitObjectData(s3a.PostPolicyBucketHandler, ACTION_WRITE, memoryPressureWrite)), "POST"))
+		bucket.Methods(http.MethodPost).HeadersRegexp("Content-Type", "multipart/form-data*").HandlerFunc(track(s3a.iam.AuthPostPolicy(s3a.PostPolicyBucketHandler, ACTION_WRITE), "POST"))
 
 		// HeadBucket
 		bucket.Methods(http.MethodHead).HandlerFunc(track(s3a.AuthWithPublicRead(func(w http.ResponseWriter, r *http.Request) {
@@ -1464,7 +1480,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 		}, ACTION_READ), "GET"))
 
 		// PutBucket
-		bucket.Methods(http.MethodPut).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.PutBucketHandler, ACTION_ADMIN)), "PUT"))
+		bucket.Methods(http.MethodPut).Name(createBucketRoute).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.PutBucketHandler, ACTION_ADMIN)), "PUT"))
 
 		// DeleteBucket
 		bucket.Methods(http.MethodDelete).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.DeleteBucketHandler, ACTION_DELETE_BUCKET)), "DELETE"))
@@ -1586,12 +1602,17 @@ func (s3a *S3ApiServer) applySTSSigningKeys() {
 	if s == nil || s.Config == nil || !s.Config.SigningKeyIsDefault {
 		return
 	}
-	signingKey, previousKey := s3a.filerGuard.VerificationKeys(true)
-	if len(signingKey) == 0 {
+	filerKey, previousKey := s3a.filerGuard.VerificationKeys(true)
+	signingKey, source, err := defaultSTSSigningKey(filerKey, func() string { return string(s3a.filerClient.GetCurrentFiler()) }, s3a.option.IamConfig == "")
+	if err == nil {
+		err = s.SetSigningKeys(signingKey, previousKey)
+	}
+	if err != nil {
+		glog.Errorf("STS sessions keep the signing key in effect: %v", err)
 		return
 	}
-	if err := s.SetSigningKeys(signingKey, previousKey); err != nil {
-		glog.Errorf("STS sessions keep the signing key in effect, because jwt.filer_signing.key is not usable for them: %v", err)
+	if len(filerKey) > 0 && len(filerKey) < sts.MinSigningKeyLength {
+		glog.Warningf("jwt.filer_signing.key has %d characters and STS sessions need a key of at least %d, so they are signed with %s", len(filerKey), sts.MinSigningKeyLength, source)
 	}
 }
 
@@ -1682,34 +1703,17 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 	// Apply default signing key if not present in config
 	if iamConfig.STS != nil && len(iamConfig.STS.SigningKey) == 0 {
 		iamConfig.STS.SigningKeyIsDefault = true
-		// 1. Try server-configured signing key (security.toml / CLI)
-		if key := getFilerSigningKey(); key != "" {
-			iamConfig.STS.SigningKey = []byte(key)
-			glog.V(1).Infof("Using default filer signing key for STS service")
-		} else {
-			// 2. Try cluster-wide SSE-S3 Master Key (KEK) from Filer
-			// This ensures zero-config consistency across the cluster
-			if kek := GetSSES3KeyManager().GetMasterKey(); len(kek) > 0 {
-				iamConfig.STS.SigningKey = kek
-				glog.V(1).Infof("Using SSE-S3 Master Key (KEK) for STS service")
-			} else if persistByDefault {
-				// 3. Zero-config: a key shared through the filer
-				key, err := loadOrCreateSTSSigningKey(filerAddressProvider())
-				if err != nil {
-					return nil, fmt.Errorf("no signing key found for STS service and none could be kept on the filer at %s/%s: %w", stsSigningKeyDir, stsSigningKeyName, err)
-				}
-				iamConfig.STS.SigningKey = key
-				glog.V(0).Infof("Using the STS signing key stored on the filer at %s/%s", stsSigningKeyDir, stsSigningKeyName)
-			} else {
-				// 4. Fail if no signing key is available
-				// This ensures consistency across multiple S3 servers and secure operation
-				return nil, fmt.Errorf("no signing key found for STS service; please provide 'signingKey' in IAM config, configure 'jwt.filer_signing.key' in security.toml, or ensure SSE-S3 is initialized")
-			}
+		key, source, err := defaultSTSSigningKey([]byte(getFilerSigningKey()), filerAddressProvider, persistByDefault)
+		if err != nil {
+			return nil, err
 		}
+		iamConfig.STS.SigningKey = key
+		glog.V(1).Infof("STS sessions are signed with %s", source)
 	}
 
 	// Initialize IAM manager
 	iamManager := integration.NewIAMManager()
+	iamManager.SetGrpcDialOption(security.LoadClientTLS(util.GetViper(), "grpc.client"))
 	if err := iamManager.Initialize(iamConfig, filerAddressProvider); err != nil {
 		return nil, fmt.Errorf("failed to initialize IAM manager: %w", err)
 	}
@@ -1847,9 +1851,14 @@ var _ s3tables.SharedPrincipalChecker = (*S3ApiServer)(nil)
 var _ s3tables.ObjectReader = (*S3ApiServer)(nil)
 
 // MayReadObject reports whether the caller a table catalog authenticated on r
-// may get the object over S3.
+// may get the object over S3, with the tags that it has.
 func (s3a *S3ApiServer) MayReadObject(r *http.Request, bucket, object string) bool {
-	return s3a.authorizeCopySource(catalogCallerRequest(r), bucket, object, "") == s3err.ErrNone
+	r = catalogCallerRequest(r)
+	if s3a.authorizeCopySource(r, bucket, object, "") != s3err.ErrNone {
+		return false
+	}
+	r = objectKeyPolicyRequest(r, http.MethodGet, bucket, object, "")
+	return s3a.recheckTagConditionedPolicyWithLookup(r, bucket, object, "", string(ACTION_READ), "MayReadObject") == s3err.ErrNone
 }
 
 // catalogCallerRequest is r for a decision on the caller's own permissions.

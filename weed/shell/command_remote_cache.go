@@ -278,7 +278,7 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 					return err
 				}
 				if kept {
-					fmt.Fprintf(writer, "skipped (changed since it was listed)\n")
+					fmt.Fprintf(writer, "skipped (write-once, or changed since it was listed)\n")
 					continue
 				}
 				fmt.Fprintf(writer, "done\n")

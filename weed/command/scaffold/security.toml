@@ -124,6 +124,8 @@ previous_key = ""
 # - f.e. the S3 API Shim generates the JWT
 # - the Filer server validates the JWT on writing
 # NOTE: This key is ALSO used as a fallback signing key for S3 STS if s3.iam.config does not specify a signingKey.
+#       It needs at least 16 characters for that. With a shorter one the sessions are signed with the SSE-S3 key
+#       or a key that the filer keeps, at the start and after a reload.
 #       The sessions follow a reload then: those signed with key or previous_key go on, and others end.
 #       When rotating, clear previous_key only after the longest session has expired.
 # NOTE: This key also gates the filer IAM gRPC service (CreateUser, PutPolicy,

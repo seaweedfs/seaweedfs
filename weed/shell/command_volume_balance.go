@@ -136,9 +136,7 @@ func (c *commandVolumeBalance) Do(args []string, commandEnv *CommandEnv, writer 
 	if err = f.validate(); err != nil {
 		return err
 	}
-	if f.volumeBySet {
-		c.volumeByActive = f.volumeByActive
-	}
+	c.volumeByActive = f.volumeByActive
 	c.applyBalancing = *f.apply
 	c.ioBytePerSecond = *f.ioBytePerSecond
 	c.volumesPerExec = *f.volumesPerExec
@@ -217,7 +215,6 @@ type volumeBalanceFlags struct {
 	collection, dc, racks, nodes                            *string
 	ioBytePerSecond                                         *int64
 	volumesPerExec, maxParallelization, maxDiskUsagePercent *int
-	volumeBySet                                             bool
 	volumeByActive                                          *bool
 }
 
@@ -252,7 +249,6 @@ func newVolumeBalanceFlagSet(name string) (*flag.FlagSet, *volumeBalanceFlags) {
 		default:
 			return fmt.Errorf("use \"ALL\", \"ACTIVE\" or \"FULL\"")
 		}
-		f.volumeBySet = true
 		return nil
 	})
 	return fs, f

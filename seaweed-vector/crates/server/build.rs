@@ -19,6 +19,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ],
             &["../../../weed/pb/"],
         )?;
-    println!("cargo:rerun-if-changed=../../../weed/pb/vector.proto");
+    for proto in ["vector", "master", "volume_server", "remote"] {
+        println!("cargo:rerun-if-changed=../../../weed/pb/{proto}.proto");
+    }
     Ok(())
 }

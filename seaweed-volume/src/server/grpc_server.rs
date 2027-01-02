@@ -32,6 +32,7 @@ use super::grpc_client::{
     GrpcDialOptions, VolumeServerGrpcClient, connect_channel, connect_channel_guarded,
     filer_client, master_client, volume_server_client,
 };
+use super::handlers::maybe_decompress_gzip;
 use super::store_ec::{ec_journals, journal_delete};
 use super::volume_server::VolumeServerState;
 
@@ -6157,6 +6158,16 @@ impl VolumeServer for VolumeGrpcService {
                 return Ok(Response::new(Box::pin(stream)));
             }
 
+            let compressed = n.is_compressed();
+            let mut data = n.data;
+            // What an upload only says is compressed is stored as it is.
+            if compressed && data.starts_with(&[0x1f, 0x8b]) {
+                data = disk_io::run(None, move || maybe_decompress_gzip(&data))
+                    .await
+                    .map_err(|e| Status::internal(e.to_string()))?
+                    .map_err(|e| Status::internal(format!("decompress fid {fid_str}: {e:?}")))?;
+            }
+
             let input = req.input_serialization.as_ref();
 
             // CSV input: no output (Go does nothing for CSV)
@@ -6168,7 +6179,7 @@ impl VolumeServer for VolumeGrpcService {
             // JSON input: process lines
             if input.is_some_and(|i| i.json_input.is_some()) {
                 let filter = req.filter.as_ref();
-                let data_str = String::from_utf8_lossy(&n.data);
+                let data_str = String::from_utf8_lossy(&data);
                 let mut records: Vec<u8> = Vec::new();
 
                 for line in data_str.lines() {
@@ -8407,7 +8418,7 @@ async fn drain_optional_copy_to_file(
 /// leaves a truncated shard or checksum file behind for a later reader to trip on.
 /// Puts the file names of a copy on disk: the source may be deleted as soon as
 /// the copy is reported done.
-fn sync_copied_dirs(base_file_names: &[&str]) -> std::io::Result<()> {
+pub(crate) fn sync_copied_dirs(base_file_names: &[&str]) -> std::io::Result<()> {
     for base_file_name in base_file_names {
         crate::storage::volume::fsync_dir(base_file_name)?;
     }
@@ -10851,6 +10862,8 @@ mod tests {
                         "[guard]\nwhite_list = [\"10.0.0.2\", \"10.0.0.3\"]\n",
                         "2,3",
                     ),
+                    ("[guard]\nwhite_list = [[\"10.0.0.1\"]]\n", "2,3"),
+                    ("[guard]\nwhite_list.ip = \"10.0.0.1\"\n", "2,3"),
                     ("[guard]\nwhite_list = []\n", "1,2,3,4"),
                     ("[guard]\nwhite_list = \"10.0.0.0/x\"\n", ""),
                     ("[guard]\n", ""),
@@ -10909,6 +10922,52 @@ mod tests {
                 assert_eq!(admitted(true), want, "HTTP after {content:?}");
                 assert_eq!(admitted(false), want, "gRPC after {content:?}");
             }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_reload_keeps_a_signing_key_that_the_file_does_not_set() {
+        let (mut service, tmp) = make_local_service_with_volume("reload_signing_keys", None);
+        let security_file = tmp.path().join("security.toml");
+        let state = Arc::get_mut(&mut service.state).unwrap();
+        state.security_file = security_file.to_str().unwrap().to_string();
+
+        for (content, want) in [
+            ("[jwt.signing]\nkey = \"a\"\n", ("a", 10, "", 0)),
+            (
+                "[jwt.signing]\nkey = \"a\"\nexpires_after_seconds = 30\n\
+                 [jwt.signing.read]\nkey = \"b\"\nexpires_after_seconds = 40\n",
+                ("a", 30, "b", 40),
+            ),
+            ("[jwt.signing]\n", ("a", 30, "b", 40)),
+            ("", ("a", 30, "b", 40)),
+            ("[jwt.signing]\nkey = [\"c\"]\n", ("a", 30, "b", 40)),
+            (
+                "[jwt.signing]\nkey = [\"c\"]\n[jwt.signing.read]\nkey = \"c\"\n",
+                ("a", 30, "b", 40),
+            ),
+            ("[jwt]\nsigning = \"c\"\n", ("a", 30, "b", 40)),
+            ("[jwt.signing]\nkey = \"\"\nnot toml\n", ("a", 30, "b", 40)),
+            (
+                "[jwt.signing]\nexpires_after_seconds = 20\n[jwt.signing.read]\nkey = \"c\"\n",
+                ("a", 20, "c", 40),
+            ),
+            ("[jwt.signing]\nkey = \"\"\n", ("", 20, "c", 40)),
+        ] {
+            std::fs::write(&security_file, content).unwrap();
+            service.state.reload_security_config();
+            let guard = service.state.guard.read().unwrap();
+            assert_eq!(
+                (
+                    std::str::from_utf8(&guard.signing_key.0).unwrap(),
+                    guard.expires_after_sec,
+                    std::str::from_utf8(&guard.read_signing_key.0).unwrap(),
+                    guard.read_expires_after_sec,
+                ),
+                want,
+                "after {content:?}"
+            );
+            assert_eq!(guard.is_write_active(), !want.0.is_empty());
         }
     }
 
@@ -12694,6 +12753,64 @@ mod tests {
         }
         let dir = tmp.path().to_str().unwrap().to_string();
         (service, tmp, dir)
+    }
+
+    // A server that stops while it fetches a missing index must not keep an .ecx:
+    // it would mount the shards with it, and not fetch the index again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_fetch_ec_index_puts_the_ecx_in_place_last() {
+        let (source_service, source_tmp) = make_local_service_with_volume("", None);
+        let src = source_tmp.path().to_str().unwrap().to_string();
+        let src_ecx = vec![9u8; 2 * NEEDLE_MAP_ENTRY_SIZE as usize];
+        std::fs::write(format!("{}/58.ecx", src), &src_ecx).unwrap();
+        std::fs::write(format!("{}/58.ecj", src), 7u64.to_be_bytes()).unwrap();
+        let src_vif = br#"{"version":3}"#.to_vec();
+        std::fs::write(format!("{}/58.vif", src), &src_vif).unwrap();
+        let (port, _shutdown) = serve_source(source_service).await;
+
+        let (dest, _dest_tmp, dir) = ec_copy_destination().await;
+        let ecx_path = format!("{}/58.ecx", dir);
+        let missing = crate::storage::store_ec_reconcile::EcVolumeMissingIndex {
+            collection: String::new(),
+            vid: VolumeId(58),
+            idx_dir: dir.clone(),
+            data_dir: dir.clone(),
+        };
+        let state = dest.state.clone();
+
+        // the merge of the .ecj, which follows the .ecx, waits for this lock
+        let store = dest.state.store.read().unwrap();
+        let fetch = tokio::spawn(async move {
+            let peers = [format!("127.0.0.1:1.{}", port)];
+            crate::server::store_ec::fetch_ec_index_from_peers(&state, &missing, &peers).await
+        });
+        let size = |path: &str| std::fs::metadata(path).map_or(0, |meta| meta.len());
+        let received = || size(&ecx_path).max(size(&format!("{}.copying", ecx_path)));
+        for _ in 0..6000 {
+            if received() == src_ecx.len() as u64 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let received = received();
+        let in_place = std::path::Path::new(&ecx_path).exists();
+        drop(store);
+        assert_eq!(received, src_ecx.len() as u64);
+        assert!(
+            !in_place,
+            "the .ecx is in place before the .ecj and the .vif"
+        );
+
+        assert!(fetch.await.unwrap());
+        assert_eq!(std::fs::read(&ecx_path).unwrap(), src_ecx);
+        assert_eq!(std::fs::read(format!("{}/58.vif", dir)).unwrap(), src_vif);
+        assert!(
+            sorted_dir_names(&dir)
+                .iter()
+                .all(|n| !n.ends_with(".copying")),
+            "{:?}",
+            sorted_dir_names(&dir)
+        );
     }
 
     // A source whose .ecx is 0 bytes must fail the copy without stranding a

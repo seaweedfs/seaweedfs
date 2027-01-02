@@ -229,6 +229,16 @@ async fn join_parts<T>(
 
 // Not-found rules as in remote_storage/s3.rs: HEAD by the raw 404 status,
 // GET by the NoSuchKey code only.
+/// Stays at 4 GiB, as S3 takes parts of 5 MiB to 5 GiB. It takes 10000 of them,
+/// enough for the largest volume of 8 TiB. Mirrors uploadPartSize in Go.
+fn upload_part_size(file_size: u64) -> u64 {
+    let mut part_size: u64 = 64 << 20;
+    while part_size * 1000 < file_size && part_size < 4 << 30 {
+        part_size *= 4;
+    }
+    part_size
+}
+
 fn head_object_error(key: &str, e: SdkError<HeadObjectError, HttpResponse>) -> TierError {
     let message = format!("failed to head object {}: {}", key, DisplayErrorContext(&e));
     match e {
@@ -346,11 +356,7 @@ impl S3TierBackend {
             .map_err(|e| TierError::Io(format!("failed to stat file {}: {}", file_path, e)))?;
         let file_size = metadata.len();
 
-        // Calculate part size: start at 64MB, scale up for very large files (matches Go)
-        let mut part_size: u64 = 64 * 1024 * 1024;
-        while part_size * 1000 < file_size {
-            part_size *= 4;
-        }
+        let part_size = upload_part_size(file_size);
 
         // Initiate multipart upload
         let create_resp = self
@@ -952,6 +958,22 @@ mod tests {
                 std::thread::current().name().map(str::to_string),
             ))
         })
+    }
+
+    #[test]
+    fn upload_part_size_is_within_the_limits_of_s3() {
+        for (file_size, want) in [
+            (0u64, 64u64 << 20),
+            (64_000 << 20, 64 << 20),
+            ((64_000 << 20) + 1, 256 << 20),
+            (1 << 40, 4 << 30),
+            ((4000 << 30) + 1, 4 << 30),
+            ((8 << 40) + (512 << 20), 4 << 30), // a volume with 5-byte offsets
+        ] {
+            let got = upload_part_size(file_size);
+            assert_eq!(got, want, "{} bytes", file_size);
+            assert!(got <= 5 << 30 && got * 10000 >= file_size);
+        }
     }
 
     #[test]

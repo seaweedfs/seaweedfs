@@ -3,6 +3,7 @@ package s3api
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"errors"
 	"maps"
 	"net/http"
@@ -246,6 +247,9 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 		if errCode = s3a.recheckPolicyWithObjectEntry(dstPolicyReq, bucket, object, string(s3_constants.ACTION_WRITE), current.Extended, "CopyObjectHandler"); errCode != s3err.ErrNone {
 			return errCode
 		}
+		if errCode = s3a.mayStoreGrants(bucket, uploadGrants(r)); errCode != s3err.ErrNone {
+			return errCode
+		}
 		if err := ValidateCopyEncryption(current.Extended, r.Header); err != nil {
 			return MapCopyValidationError(err)
 		}
@@ -306,7 +310,7 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 			updated.Attributes.Mime = s3_constants.FolderMimeType
 		}
 		updated.Attributes.Mtime = t.Unix()
-		if logTsNs, err = s3a.updateDirectoryMarker(bucket, object, parentDir, updated, current, versionsEntry, holdsVersion); err != nil {
+		if logTsNs, err = s3a.updateDirectoryMarker(context.WithoutCancel(r.Context()), bucket, object, parentDir, updated, current, versionsEntry, holdsVersion); err != nil {
 			switch {
 			case errors.Is(err, errDirectoryMarkerChanged), errors.Is(err, filer_pb.ErrPreconditionFailed), status.Code(err) == codes.FailedPrecondition:
 				return s3err.ErrConditionalRequestConflict

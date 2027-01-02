@@ -3,6 +3,7 @@ package s3api
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -137,4 +138,16 @@ func TestKeepSignedValuesOfTheJavaSDK(t *testing.T) {
 	assert.Equal(t, "a\tb\u00a0", headers.Get("X-Amz-Meta-Name"))
 	keepSignedValues(headers, signV4TrimAllWhitespace)
 	assert.Equal(t, "a\tb", headers.Get("X-Amz-Meta-Name"))
+}
+
+func TestNumberOfRequestHeaders(t *testing.T) {
+	for n, want := range map[int]int{maxRequestHeaders: http.StatusOK, maxRequestHeaders + 1: http.StatusBadRequest} {
+		r := httptest.NewRequest(http.MethodPost, "/b?delete", nil)
+		for i := range n {
+			r.Header.Set("X-Amz-Meta-"+strconv.Itoa(i), "a")
+		}
+		w := httptest.NewRecorder()
+		OneValuePerHeader(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(w, r)
+		assert.Equal(t, want, w.Code, "%d headers", n)
+	}
 }

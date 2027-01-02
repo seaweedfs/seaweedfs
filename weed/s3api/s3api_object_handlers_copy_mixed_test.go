@@ -60,8 +60,12 @@ func TestCopyEncryptsPlainChunksOfEncryptedSource(t *testing.T) {
 			if tt.keyOnEntryOnly && encryptedChunks > 1 {
 				continue // the key of the entry holds the IV of one chunk
 			}
-			for _, target := range []string{"dst", "src"} {
-				t.Run(fmt.Sprintf("%s, %d encrypted chunks, to %s", name, encryptedChunks, target), func(t *testing.T) {
+			for _, to := range []struct {
+				target   string
+				manifest bool // holds the chunks of the source
+			}{{"dst", false}, {"src", false}, {"dst", true}, {"src", true}} {
+				target := to.target
+				t.Run(fmt.Sprintf("%s, %d encrypted chunks, to %s, manifest %t", name, encryptedChunks, target, to.manifest), func(t *testing.T) {
 					m := newSSES3MultipartTest(t)
 					send := func(handler http.HandlerFunc, method, object string, setups ...setup) *httptest.ResponseRecorder {
 						r := mux.SetURLVars(httptest.NewRequest(method, "/b/"+object, nil), map[string]string{"bucket": "b", "object": object})
@@ -110,6 +114,14 @@ func TestCopyEncryptsPlainChunksOfEncryptedSource(t *testing.T) {
 					}
 					add("src")
 					add("src")
+					if to.manifest {
+						src := m.entry("/buckets/b/src")
+						manifest := foldChunks(t, m.volume, src.Chunks)
+						m.settled[manifest.FileId] = true
+						m.filer.mu.Lock()
+						src.Chunks = []*filer_pb.FileChunk{manifest}
+						m.filer.mu.Unlock()
+					}
 
 					change := func(r *http.Request) { r.Header.Set("X-Amz-Metadata-Directive", "REPLACE") }
 					if tt.bucketDefault != nil {

@@ -67,7 +67,7 @@ const MAX_DEFLATE_RATIO: u64 = 1032;
 /// Why `maybe_decompress_gzip` failed, so callers can distinguish a recoverable
 /// "not valid gzip, use the raw bytes" from "the bomb cap was hit, reject it".
 #[derive(Debug)]
-enum GunzipError {
+pub(super) enum GunzipError {
     /// Input was not valid gzip / decode failed — callers may fall back to raw.
     Decode,
     /// Decompressed output would exceed the limit — must be rejected.
@@ -2217,7 +2217,9 @@ async fn read_and_respond(
         request_kind.has_image_ops,
         request_kind.has_range,
         &mut response_headers,
-    ) {
+    )
+    .await
+    {
         ControlFlow::Continue(data) => data,
         ControlFlow::Break(resp) => return resp,
     };
@@ -3064,7 +3066,7 @@ async fn range_from_source_response(
 }
 
 /// The needle data, decompressed and image-processed as the request needs.
-fn buffered_payload(
+async fn buffered_payload(
     n: Needle,
     headers: &HeaderMap,
     query: &ReadQueryParams,
@@ -3131,10 +3133,10 @@ fn buffered_payload(
     // Image crop and resize — Go checks extensions separately per operation.
     // Crop: .png .jpg .jpeg .gif (no .webp). Resize: .png .jpg .jpeg .gif .webp.
     if is_image_crop_ext(ext) {
-        data = maybe_crop_image(&data, ext, query);
+        data = maybe_crop_image(&data, ext, query).await;
     }
     if is_image_resize_ext(ext) {
-        data = maybe_resize_image(&data, ext, query);
+        data = maybe_resize_image(&data, ext, query).await;
     }
     ControlFlow::Continue(data)
 }
@@ -3669,15 +3671,15 @@ fn extract_extension_from_path(path: &str) -> String {
     parse_needle_path(path).map_or_else(String::new, |parsed| parsed.ext.to_lowercase())
 }
 
-fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
+async fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
     let width = query.width.unwrap_or(0);
     let height = query.height.unwrap_or(0);
     if width == 0 && height == 0 {
         return data.to_vec();
     }
 
-    let img = match crate::images::decode_image(data, None) {
-        Ok(img) => img,
+    let (img, _turn) = match crate::images::decode_image(data, None).await {
+        Ok(decoded) => decoded,
         Err(_) => return data.to_vec(),
     };
 
@@ -3734,7 +3736,7 @@ fn fill_image(img: &image::DynamicImage, width: u32, height: u32) -> image::Dyna
     cropped.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
 }
 
-fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
+async fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
     let (x1, y1, x2, y2) = match (query.crop_x2, query.crop_y2) {
         (Some(x2), Some(y2)) => {
             let x1 = query.crop_x1.unwrap_or(0);
@@ -3748,8 +3750,8 @@ fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> 
         _ => return data.to_vec(),
     };
 
-    let img = match crate::images::decode_image(data, None) {
-        Ok(img) => img,
+    let (img, _turn) = match crate::images::decode_image(data, None).await {
+        Ok(decoded) => decoded,
         Err(_) => return data.to_vec(),
     };
 
@@ -3998,6 +4000,15 @@ fn upload_refused(
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, header::HeaderValue::from(retry_after));
+    leave_body_unread(response, request, declared_length)
+}
+
+/// Answers a request without reading its body.
+fn leave_body_unread(
+    mut response: Response,
+    request: Request<Body>,
+    declared_length: Option<u64>,
+) -> Response {
     if request.version() < axum::http::Version::HTTP_2
         && declared_length.is_none_or(|len| len > 256 << 10)
     {
@@ -4257,28 +4268,40 @@ async fn store_upload(
     // its PostHandler refuses one that is not the file id parsed above, so a
     // vid/fid path is no upload there and a Go replica could not commit it.
     if !comma_file_id_matches(&path, needle_id, cookie) {
-        return write_failure(
+        let refusal = write_failure(
             StatusCode::BAD_REQUEST,
             format!("ambiguous file id in path {path}"),
             Some(&query),
         );
+        let declared_length = declared_body_length(&request);
+        return leave_body_unread(refusal, request, declared_length);
     }
 
     // Tracked before the upload waits for budget or its body is read, so a
     // delete that comes in between cancels it. The copy count is read in the
-    // same lookup; a volume this server does not hold counts as one copy.
+    // same lookup.
     let (pending, local_copies) = {
         let store = state.store.read().unwrap();
         match store.find_volume(vid) {
             Some((_, vol)) => (
-                Some(vol.track_incoming_write(&Needle {
+                vol.track_incoming_write(&Needle {
                     id: needle_id,
                     cookie,
                     ..Needle::default()
-                })),
+                }),
                 u32::from(vol.super_block().replica_placement.get_copy_count()),
             ),
-            None => (None, 1),
+            // Only a mounted volume takes the write, and one mounted from now on
+            // would not know of it.
+            None => {
+                let refusal = write_failure(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    crate::storage::volume::VolumeError::NotFound.to_string(),
+                    Some(&query),
+                );
+                let declared_length = declared_body_length(&request);
+                return leave_body_unread(refusal, request, declared_length);
+            }
         }
     };
 
@@ -4421,8 +4444,7 @@ async fn store_upload(
     let expects_continue = headers
         .get(header::EXPECT)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
-    let gated =
-        expects_continue && limit == 0 && pending.is_some() && (is_replicate || local_copies == 1);
+    let gated = expects_continue && limit == 0 && (is_replicate || local_copies == 1);
     if gated {
         let ticket = state
             .upload_intakes
@@ -4948,7 +4970,7 @@ async fn store_upload(
     // Fix JPEG orientation from EXIF data before storing (matches Go behavior).
     let (body_data, body_rewritten) =
         if state.fix_jpg_orientation && crate::images::is_jpeg(&mime_type, &filename) {
-            let fixed = crate::images::fix_jpg_orientation(&body_data_raw);
+            let fixed = crate::images::fix_jpg_orientation(&body_data_raw).await;
             let rewritten = fixed != body_data_raw;
             (fixed, rewritten)
         } else {
@@ -5071,10 +5093,12 @@ async fn store_upload(
         let vol = state.store.read().unwrap().writable_volume(vid);
         vol.and_then(|v| {
             v.check_writable()?;
-            match &pending {
-                Some(p) if p.is_cancelled() => Err(crate::storage::volume::VolumeError::Deleted),
-                Some(p) if v.tracks_pending_write(p) => Ok(()),
-                _ => Err(crate::storage::volume::VolumeError::NotFound),
+            if pending.is_cancelled() {
+                Err(crate::storage::volume::VolumeError::Deleted)
+            } else if v.tracks_pending_write(&pending) {
+                Ok(())
+            } else {
+                Err(crate::storage::volume::VolumeError::NotFound)
             }
         })
         .err()
@@ -5365,24 +5389,19 @@ fn replica_queue_refused(
 }
 
 /// Durable uploads use the batching worker unless the server is stopping.
-/// Only an inner error proves refusal before append. `pending` is None when no
-/// volume was mounted as the upload came in: a delete reaching one mounted
-/// since could not cancel it. `charge` stays held by the write for as long as
-/// it carries the body, also after the handler is gone.
+/// Only an inner error proves refusal before append. `charge` stays held by the
+/// write for as long as it carries the body, also after the handler is gone.
 async fn write_upload_needle(
     state: &Arc<VolumeServerState>,
     vid: VolumeId,
     mut n: Needle,
     fsync: bool,
-    pending: Option<PendingWrite>,
+    pending: PendingWrite,
     charge: Arc<UploadCharge>,
 ) -> Result<
     Result<(u64, Size, bool), crate::storage::volume::VolumeError>,
     crate::storage::volume::VolumeError,
 > {
-    let Some(pending) = pending else {
-        return Ok(Err(crate::storage::volume::VolumeError::NotFound));
-    };
     let queued = fsync && !*state.is_stopping.read().unwrap();
     if queued && let Some(wq) = state.write_queue.get() {
         return match wq.submit(vid, n, fsync, Some(pending), charge).await {
@@ -6585,10 +6604,10 @@ async fn try_expand_chunk_manifest(
     }
 
     if is_image_crop_ext(&cm_ext) {
-        result = maybe_crop_image(&result, &cm_ext, query);
+        result = maybe_crop_image(&result, &cm_ext, query).await;
     }
     if is_image_resize_ext(&cm_ext) {
-        result = maybe_resize_image(&result, &cm_ext, query);
+        result = maybe_resize_image(&result, &cm_ext, query).await;
     }
     Some(ControlFlow::Continue((result, response_headers)))
 }
@@ -7168,7 +7187,7 @@ fn try_gzip_data(data: &[u8]) -> Option<Vec<u8>> {
     encoder.finish().ok()
 }
 
-fn maybe_decompress_gzip(data: &[u8]) -> Result<Vec<u8>, GunzipError> {
+pub(super) fn maybe_decompress_gzip(data: &[u8]) -> Result<Vec<u8>, GunzipError> {
     let mut decompressed = Vec::new();
     gunzip_to_vec(data, &mut decompressed)?;
     Ok(decompressed)
@@ -7447,8 +7466,8 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn test_an_image_over_the_bound_is_served_as_stored() {
+    #[tokio::test]
+    async fn test_an_image_over_the_bound_is_served_as_stored() {
         let data = crate::images::tests::png_declaring(8193, 8192);
         let query = ReadQueryParams {
             width: Some(1),
@@ -7456,12 +7475,12 @@ pub(crate) mod tests {
             crop_y2: Some(1),
             ..Default::default()
         };
-        assert!(maybe_crop_image(&data, ".png", &query) == data);
-        assert!(maybe_resize_image(&data, ".png", &query) == data);
+        assert!(maybe_crop_image(&data, ".png", &query).await == data);
+        assert!(maybe_resize_image(&data, ".png", &query).await == data);
     }
 
-    #[test]
-    fn test_resize_image_by_one_side_keeps_the_ratio() {
+    #[tokio::test]
+    async fn test_resize_image_by_one_side_keeps_the_ratio() {
         let mut src = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(200, 100)
             .write_to(&mut src, image::ImageFormat::Png)
@@ -7478,7 +7497,7 @@ pub(crate) mod tests {
                     mode: mode.map(str::to_string),
                     ..Default::default()
                 };
-                let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+                let resized = maybe_resize_image(src.get_ref(), ".png", &query).await;
                 let img = image::load_from_memory(&resized).unwrap();
                 assert_eq!(
                     (img.width(), img.height()),
@@ -7489,8 +7508,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn test_resize_image_by_both_sides_stays_within_the_source() {
+    #[tokio::test]
+    async fn test_resize_image_by_both_sides_stays_within_the_source() {
         let mut src = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(200, 100)
             .write_to(&mut src, image::ImageFormat::Png)
@@ -7515,7 +7534,7 @@ pub(crate) mod tests {
                 mode: mode.map(str::to_string),
                 ..Default::default()
             };
-            let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+            let resized = maybe_resize_image(src.get_ref(), ".png", &query).await;
             let img = image::load_from_memory(&resized).unwrap();
             assert_eq!(
                 (img.width(), img.height()),
@@ -7525,8 +7544,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn test_resize_image_from_a_narrow_source() {
+    #[tokio::test]
+    async fn test_resize_image_from_a_narrow_source() {
         let mut src = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(10000, 10)
             .write_to(&mut src, image::ImageFormat::Png)
@@ -7541,7 +7560,7 @@ pub(crate) mod tests {
                 mode: mode.map(str::to_string),
                 ..Default::default()
             };
-            let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+            let resized = maybe_resize_image(src.get_ref(), ".png", &query).await;
             let img = image::load_from_memory(&resized).unwrap();
             assert_eq!(
                 (img.width(), img.height()),
@@ -10068,6 +10087,47 @@ pub(crate) mod tests {
         assert!(query(1).await.is_ok());
     }
 
+    #[tokio::test]
+    async fn query_reads_compressed_files() {
+        use crate::pb::volume_server_pb::volume_server_server::VolumeServer;
+        use tokio_stream::StreamExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let plain = b"{\"n\":1}\n{\"n\":2}\n".repeat(100);
+        let gz = try_gzip_data(&plain).unwrap();
+        let service = crate::server::grpc_server::VolumeGrpcService {
+            state: state.clone(),
+        };
+        let query = async |id, data: &[u8], compressed: bool| {
+            let path = put_test_needle_with(&state, id, data, |n| {
+                if compressed {
+                    n.set_is_compressed();
+                }
+            });
+            let request = volume_server_pb::QueryRequest {
+                selections: vec!["n".to_string()],
+                from_file_ids: vec![path.trim_start_matches('/').to_string()],
+                input_serialization: Some(volume_server_pb::query_request::InputSerialization {
+                    json_input: Some(Default::default()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut stripes = service
+                .query(tonic::Request::new(request))
+                .await?
+                .into_inner();
+            stripes.next().await.unwrap().map(|s| s.records)
+        };
+
+        let want = b"{n:1}{n:2}".repeat(100);
+        assert_eq!(query(1, &plain, false).await.unwrap(), want);
+        assert_eq!(query(2, &gz, true).await.unwrap(), want);
+        // flagged by the upload, but plain
+        assert_eq!(query(3, &plain, true).await.unwrap(), want);
+        assert!(query(4, &gz[..gz.len() / 2], true).await.is_err());
+    }
+
     /// A delete that does not find the needle looks again once it has cancelled the
     /// upload. When the disk refuses that second read, the upload goes on.
     #[tokio::test(start_paused = true)]
@@ -10152,6 +10212,57 @@ pub(crate) mod tests {
         );
         assert!(resp.headers().get(header::CONNECTION).is_none());
         assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 11);
+    }
+
+    /// An upload that cannot be stored whatever its body holds is answered while
+    /// there is no budget for it. Mirrors Go's TestUploadIsCheckedBeforeItIsCharged.
+    #[tokio::test]
+    async fn upload_is_checked_before_it_is_charged() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.concurrent_upload_limit = 10;
+            s.inflight_upload_data_timeout = std::time::Duration::from_millis(50);
+        }
+        state.inflight_upload_bytes.store(11, Ordering::Relaxed);
+
+        for (target, want) in [
+            ("/1,01637037d6", StatusCode::SERVICE_UNAVAILABLE),
+            ("/notavolume,01637037d6", StatusCode::BAD_REQUEST),
+            ("/1", StatusCode::BAD_REQUEST),
+            ("/1,0163", StatusCode::BAD_REQUEST),
+            ("/1/01637037d6/name,02637037d6", StatusCode::BAD_REQUEST),
+            ("/1/01637037d6.x,02637037d6", StatusCode::BAD_REQUEST),
+            ("/1/01637037d6_,02637037d6", StatusCode::BAD_REQUEST),
+            ("/2,01637037d6", StatusCode::INTERNAL_SERVER_ERROR),
+            (
+                "/2,01637037d6?type=replicate",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(target)
+                .header(header::CONTENT_LENGTH, "4")
+                .body(Body::from("abcd"))
+                .unwrap();
+            let resp = post_handler(State(state.clone()), request).await;
+            assert_eq!(resp.status(), want, "{target}");
+            assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 11);
+        }
+
+        // the connection of a large body closes, after the client had time to read the answer
+        for target in ["/1/01637037d6/name,02637037d6", "/2,01637037d6"] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(target)
+                .header(header::CONTENT_LENGTH, "1048576")
+                .body(Body::empty())
+                .unwrap();
+            let resp = post_handler(State(state.clone()), request).await;
+            assert_eq!(resp.headers()[header::CONNECTION], "close", "{target}");
+        }
     }
 
     /// A gateway's fan-out write (type=replicate&src=client) waits for upload
@@ -10427,8 +10538,8 @@ pub(crate) mod tests {
     /// A client write to a replicated volume is forwarded to the other
     /// copies, which admit a forward without waiting, so it reserves its
     /// length once per copy here. The forward itself, a gateway's fan-out write, and a
-    /// write to a single-copy volume or to a volume held elsewhere are charged
-    /// their length; whatever was reserved is given back in full. Mirrors Go's
+    /// write to a single-copy volume are charged their length; whatever was
+    /// reserved is given back in full. Mirrors Go's
     /// TestUploadLimitChargesAForwardedWriteForEveryCopy.
     #[tokio::test]
     async fn upload_limit_charges_a_forwarded_write_for_every_copy() {
@@ -10439,7 +10550,6 @@ pub(crate) mod tests {
             ("/1,0123456789abcdef?type=replicate", 4),
             ("/1,0123456789abcdef?type=replicate&src=client", 4),
             ("/2,0123456789abcdef", 4),
-            ("/3,0123456789abcdef", 4),
         ] {
             // The held body declares 4 bytes; admission happens before the
             // handler reads it, so the charge is in flight once it has.
@@ -10677,7 +10787,7 @@ pub(crate) mod tests {
             turn: Default::default(),
             received: Arc::default(),
         });
-        write_upload_needle(state, vid, n, fsync, Some(pending), charge).await
+        write_upload_needle(state, vid, n, fsync, pending, charge).await
     }
 
     /// Starts an upload whose body has been sent but not ended. The first
@@ -10726,12 +10836,9 @@ pub(crate) mod tests {
             ("waiting for budget", false, true, TEST_COOKIE, 500),
             ("volume remounted", false, false, TEST_COOKIE, 500),
             ("durable, remounted", true, false, TEST_COOKIE, 500),
-            ("volume mounted late", false, false, TEST_COOKIE, 500),
-            ("durable, mounted late", true, false, TEST_COOKIE, 500),
             ("other cookie", false, false, TEST_COOKIE + 1, 201),
         ] {
-            let mounted_late = name.ends_with("mounted late");
-            let remount = mounted_late || name.ends_with("remounted");
+            let remount = name.ends_with("remounted");
             let tmp = tempfile::TempDir::new().unwrap();
             let mut state = volume_test_state(&tmp);
             if no_budget {
@@ -10756,13 +10863,6 @@ pub(crate) mod tests {
             };
             let path = format!("/1,{id:x}{TEST_COOKIE:08x}?fsync={fsync}");
 
-            let unmount = || {
-                let mut store = state.store.write().unwrap();
-                assert!(store.unmount_volume(VolumeId(1)).unwrap());
-            };
-            if mounted_late {
-                unmount();
-            }
             let (read, release, upload) = start_held_upload(&state, path.clone());
             if no_budget {
                 let deadline = Instant::now() + Duration::from_secs(3);
@@ -10774,10 +10874,8 @@ pub(crate) mod tests {
                 read.await.unwrap();
             }
             if remount {
-                if !mounted_late {
-                    unmount();
-                }
                 let mut store = state.store.write().unwrap();
+                assert!(store.unmount_volume(VolumeId(1)).unwrap());
                 store.mount_volume_by_id(VolumeId(1), None).unwrap();
             }
             let delete = format!("/1,{id:x}{del_cookie:08x}?type=replicate");
@@ -17762,7 +17860,7 @@ Content-Type: application/octet-stream\r\n\r\n"
         let mut tagged = vec![0xFF, 0xD8, 0xFF, 0xE1, 0, exif.len() as u8 + 2];
         tagged.extend_from_slice(exif);
         tagged.extend_from_slice(&encoded.into_inner()[2..]);
-        let rotated = crate::images::fix_jpg_orientation(&tagged);
+        let rotated = crate::images::fix_jpg_orientation(&tagged).await;
         assert_ne!(rotated, tagged);
 
         let request = Request::builder()
@@ -17839,7 +17937,7 @@ Content-Type: application/octet-stream\r\n\r\n"
             ..Needle::default()
         };
         volume.read_needle(&mut stored).unwrap();
-        assert!(stored.data == crate::images::fix_jpg_orientation(&tagged));
+        assert!(stored.data == crate::images::fix_jpg_orientation(&tagged).await);
         assert!(stored.data != tagged);
     }
 
@@ -18268,7 +18366,7 @@ Content-Type: application/octet-stream\r\n\r\n"
                 VolumeId(1),
                 upload,
                 fsync,
-                Some(incoming),
+                incoming,
                 charge,
             ));
             assert!(
@@ -18380,7 +18478,7 @@ Content-Type: application/octet-stream\r\n\r\n"
                 VolumeId(1),
                 upload,
                 fsync,
-                Some(incoming),
+                incoming,
                 charge,
             ));
             assert!(

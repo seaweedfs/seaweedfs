@@ -898,9 +898,9 @@ func TestSuspendedPointerUpdateReportsAFailedLookup(t *testing.T) {
 	f.mu.Lock()
 	f.lookupErr, f.lookupFailKey = status.Error(codes.Internal, "store error"), "/buckets/b/dir/.versions"
 	f.mu.Unlock()
-	require.Error(t, s3a.updateIsLatestFlagsForSuspendedVersioning("b", "dir/"))
+	require.Error(t, s3a.updateIsLatestFlagsForSuspendedVersioning(context.Background(), "b", "dir/"))
 	f.mu.Lock()
 	f.lookupErr, f.lookupFailKey = nil, ""
 	f.mu.Unlock()
-	require.NoError(t, s3a.updateIsLatestFlagsForSuspendedVersioning("b", "missing/"))
+	require.NoError(t, s3a.updateIsLatestFlagsForSuspendedVersioning(context.Background(), "b", "missing/"))
 }

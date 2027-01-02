@@ -10,12 +10,12 @@
 //! dropped: every complete needle in the tail gets the .idx entry the volume
 //! server would have written, in .dat order, the .dat synced first so the
 //! rows never become durable ahead of the records they name, and only an
-//! incomplete last record is cut. A size 0 record is indexed at size 0, the
-//! same live entry
-//! the write path publishes for an empty write: a delete appends the
-//! identical record, so the two cannot be told apart, and resurrecting an
-//! empty placeholder beats a wrong tombstone, which drops an acknowledged
-//! write's object entirely.
+//! incomplete last record is cut. A delete is told from a write with no data
+//! by its checksum, see `Needle::is_tombstone`. The record of a delete by an
+//! older server can be the same as that of an empty write. It is indexed at
+//! size 0 then, as the write path does for an empty write, and the key reads
+//! back as an empty object rather than not-found: that beats a wrong
+//! tombstone, which drops an acknowledged write's object entirely.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -310,9 +310,11 @@ impl Volume {
                 )));
             }
             last_append_at_ns = n.append_at_ns;
-            // A size 0 record is a delete or an empty write; the two append
-            // the identical record, so it is indexed at size 0 the way the
-            // write path indexes an empty write.
+            let size = if n.is_tombstone() {
+                TOMBSTONE_FILE_SIZE
+            } else {
+                size
+            };
             let mut entry = [0u8; NEEDLE_MAP_ENTRY_SIZE];
             idx_entry_to_bytes(&mut entry, n.id, Offset::from_actual_offset(at), size);
             entries.extend_from_slice(&entry);
@@ -361,6 +363,7 @@ impl Volume {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::needle::crc::CRC;
     use crate::storage::needle_map::NeedleMapKind;
     use std::collections::HashMap;
     use crate::storage::volume::VolumeSpec;
@@ -376,7 +379,8 @@ mod tests {
     enum Op {
         Write(u64),
         Del(u64),
-        Empty(u64), // a write with no data appends a size 0 record like a delete
+        OldDel(u64, CRC), // with the checksum that an older server had in the record
+        Empty(u64),       // a write with no data appends a size 0 record like a delete
     }
 
     struct TornFixture {
@@ -496,7 +500,7 @@ mod tests {
                         v.write_needle(&mut n, true, false).unwrap();
                         f.written.insert(*id, n.data.clone());
                     }
-                    Op::Del(id) => {
+                    Op::Del(id) | Op::OldDel(id, _) => {
                         v.delete_needle(
                             &mut Needle {
                                 id: NeedleId(*id),
@@ -518,6 +522,17 @@ mod tests {
                 }
             }
             f.end = v.current_dat_file_size().unwrap() as i64;
+        }
+        for (op, at) in ops.iter().zip(&f.starts) {
+            if let Op::OldDel(_, checksum) = op {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .open(f.dat_path())
+                    .unwrap();
+                file.seek(SeekFrom::Start(*at as u64 + NEEDLE_HEADER_SIZE as u64))
+                    .unwrap();
+                file.write_all(&checksum.0.to_be_bytes()).unwrap();
+            }
         }
         if unindexed > 0 {
             let idx_file = OpenOptions::new().write(true).open(f.idx_path()).unwrap();
@@ -549,10 +564,6 @@ mod tests {
         );
     }
 
-    /// A recovered size 0 record indexes as a live empty needle: a delete
-    /// and a write with no data append the identical record, so the repair
-    /// cannot tell them apart and indexes the entry the write path would
-    /// have written.
     fn assert_empty(v: &Volume, id: u64) {
         let mut n = Needle {
             id: NeedleId(id),
@@ -616,10 +627,40 @@ mod tests {
                 absent: &[],
             },
             RepairCase {
-                name: "an unindexed delete is re-indexed as an empty live needle",
+                name: "an unindexed delete is re-indexed as a delete",
                 ops: {
                     let mut ops = writes(&[1, 2, 3]);
                     ops.push(Op::Del(2));
+                    ops
+                },
+                unindexed: 1,
+                damage: None,
+                want_dat_size: |f| f.end,
+                reindexed: 1,
+                readable: &[1, 3],
+                empty: &[],
+                absent: &[2],
+            },
+            RepairCase {
+                name: "an older server's unindexed delete with the checksum of the data is re-indexed as a delete",
+                ops: {
+                    let mut ops = writes(&[1, 2, 3]);
+                    ops.push(Op::OldDel(2, CRC::new(b"deleted")));
+                    ops
+                },
+                unindexed: 1,
+                damage: None,
+                want_dat_size: |f| f.end,
+                reindexed: 1,
+                readable: &[1, 3],
+                empty: &[],
+                absent: &[2],
+            },
+            RepairCase {
+                name: "an older server's unindexed delete without a checksum is re-indexed as an empty live needle",
+                ops: {
+                    let mut ops = writes(&[1, 2, 3]);
+                    ops.push(Op::OldDel(2, CRC::new(b"")));
                     ops
                 },
                 unindexed: 1,
@@ -743,8 +784,8 @@ mod tests {
                 want_dat_size: |f| f.end,
                 reindexed: 2,
                 readable: &[1, 2],
-                empty: &[3],
-                absent: &[],
+                empty: &[],
+                absent: &[3],
             },
             RepairCase {
                 name: "an unindexed empty write and its delete are re-indexed in order",
@@ -759,8 +800,8 @@ mod tests {
                 want_dat_size: |f| f.end,
                 reindexed: 2,
                 readable: &[1, 2],
-                empty: &[3],
-                absent: &[],
+                empty: &[],
+                absent: &[3],
             },
             RepairCase {
                 name: "a partial needle after an indexed tombstone is cut",
@@ -831,6 +872,9 @@ mod tests {
             for &id in tc.readable {
                 assert_readable(&v, id, &f.written[&id]);
             }
+            for &id in tc.absent {
+                assert_not_readable(&v, id);
+            }
             assert_readable(&v, 100, b"needle-100-payload");
         }
     }
@@ -866,10 +910,25 @@ mod tests {
                 absent: &[],
             },
             RepairCase {
-                name: "an unindexed delete is re-indexed as an empty live needle",
+                name: "an unindexed delete is re-indexed as a delete",
                 ops: {
                     let mut ops = writes(&[1, 2, 3]);
                     ops.push(Op::Del(2));
+                    ops
+                },
+                unindexed: 4,
+                damage: None,
+                want_dat_size: |f| f.end,
+                reindexed: 4,
+                readable: &[1, 3],
+                empty: &[],
+                absent: &[2],
+            },
+            RepairCase {
+                name: "an older server's unindexed delete without a checksum is re-indexed as an empty live needle",
+                ops: {
+                    let mut ops = writes(&[1, 2, 3]);
+                    ops.push(Op::OldDel(2, CRC::new(b"")));
                     ops
                 },
                 unindexed: 4,
@@ -953,7 +1012,40 @@ mod tests {
             for &id in tc.empty {
                 assert_empty(&v, id);
             }
+            for &id in tc.absent {
+                assert_not_readable(&v, id);
+            }
         }
+    }
+
+    /// A vacuum appends the record of a needle that was deleted while it ran.
+    /// Without its entry the record alone tells that the needle was deleted.
+    /// Mirrors the end of Go's TestCommitCompactDeletionTailKeepsWritable.
+    #[test]
+    fn volume_load_repairs_unindexed_delete_of_a_vacuum() {
+        let f = build_fixture(&writes(&[1, 2, 3]), 0);
+        {
+            let v = open_volume(&f.dir);
+            v.compact_by_index(0, 0, |_| true).unwrap();
+            v.delete_needle(
+                &mut Needle {
+                    id: NeedleId(2),
+                    ..Needle::default()
+                },
+                false,
+            )
+            .unwrap();
+            v.commit_compact().unwrap();
+        }
+        let idx_size = f.idx_size() as u64 - NEEDLE_MAP_ENTRY_SIZE as u64;
+        let idx_file = OpenOptions::new().write(true).open(f.idx_path()).unwrap();
+        idx_file.set_len(idx_size).unwrap();
+
+        let v = open_volume(&f.dir);
+        assert!(!v.is_read_only());
+        assert_readable(&v, 1, &f.written[&1]);
+        assert_not_readable(&v, 2);
+        assert_readable(&v, 3, &f.written[&3]);
     }
 
     /// A .dat an interrupted append does not explain, over an index with no

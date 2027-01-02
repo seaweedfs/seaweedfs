@@ -1,7 +1,6 @@
 package mount
 
 import (
-	"context"
 	"syscall"
 
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -78,23 +77,16 @@ func (wfs *WFS) Lseek(cancel <-chan struct{}, in *fuse.LseekIn, out *fuse.LseekO
 		return fuse.OK
 	}
 
-	// Create a context that will be cancelled when the cancel channel receives a signal
-	ctx, cancelFunc := context.WithCancel(context.Background())
-	defer cancelFunc() // Ensure cleanup
-
-	go func() {
-		select {
-		case <-cancel:
-			cancelFunc()
-		case <-ctx.Done():
-			// Clean exit when lseek operation completes
-		}
-	}()
+	ctx, cancelFunc := ctxFromCancel(cancel)
+	defer cancelFunc()
 
 	// search chunks for the offset
 	fh.refreshChunkView()
 	found, offset, err := fh.entryChunkGroup.SearchChunks(ctx, offset, fileSize, in.Whence)
 	if err != nil {
+		if ctx.Err() != nil {
+			return fuse.EINTR
+		}
 		glog.Errorf("Lseek %s: %v", fh.FullPath(), err)
 		return fuse.EIO
 	}
