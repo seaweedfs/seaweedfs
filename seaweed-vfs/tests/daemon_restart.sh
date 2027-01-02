@@ -22,6 +22,7 @@ mkdir -p "$W/data" "$M" "$M2"
 failures=0 mini="" swkd=""
 
 cleanup() {
+    [ -n "$mini" ] && kill -CONT "$mini" # a case may have stopped it
     [ -n "${WRITER_PID:-}" ] && kill "$WRITER_PID"
     mountpoint -q "$M" && umount -l "$M"
     mountpoint -q "$M2" && umount -l "$M2"
