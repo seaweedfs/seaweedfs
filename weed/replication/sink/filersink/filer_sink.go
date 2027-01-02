@@ -1254,9 +1254,13 @@ func chooseUpdateAction(existing, oldEntry, incoming *filer_pb.Entry) updateActi
 // makes the missing parents of an entry with the current time, so what the source
 // set on such a folder, even later, can be older. A chmod or chown moves the ctime.
 // They can be entered by all: one that cannot was made by hand, with that mode.
+// And they hold no data, which a diff against the source would leave in place.
 func isUntouchedFolder(entry *filer_pb.Entry) bool {
 	attr := entry.GetAttributes()
 	ctime, ctimeNs := filer.CtimeOf(attr) // the creation time has no nanoseconds
+	if len(entry.GetChunks())+len(entry.GetContent()) > 0 {
+		return false
+	}
 	return entry.GetIsDirectory() && attr.GetFileMode()&0o111 == 0o111 && len(entry.GetExtended()) == 0 && attr.GetMtime() == attr.GetCrtime() && ctime == attr.GetCrtime() && ctimeNs == attr.GetMtimeNs()
 }
 

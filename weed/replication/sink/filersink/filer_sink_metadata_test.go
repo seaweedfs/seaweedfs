@@ -1260,3 +1260,43 @@ func TestUpdateEntryBringsFolderToTheCurrentSourceVersion(t *testing.T) {
 		})
 	}
 }
+
+// A folder can hold data, as the object of a key that ends in a slash. The target
+// keeps a newer one that does, and one without data gets all that the source has.
+func TestUpdateEntryOfFolderWithData(t *testing.T) {
+	folder := func(mtime, commitTsNs int64, mode uint32, ids string) *filer_pb.Entry {
+		entry := sourceFile("d", mtime, 0, ids)
+		entry.IsDirectory, entry.CommitTsNs = true, commitTsNs
+		entry.Attributes.Crtime, entry.Attributes.FileMode = mtime, mode
+		return entry
+	}
+	inline := folder(200, 0, 0o755, "")
+	inline.Content = []byte("target")
+
+	for name, tc := range map[string]struct {
+		existing *filer_pb.Entry
+		mode     uint32
+		sources  []string
+	}{
+		"own chunks":  {folder(200, 0, 0o755, "x"), 0o755, []string{""}},
+		"own content": {inline, 0o755, nil},
+		"no data":     {folder(200, 0, 0o755, ""), 0o750, []string{moveChunk("a", 0).FileId, moveChunk("b", 1).FileId}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			old, replayed, live := folder(100, 1000, 0o755, "a"), folder(100, 2000, 0o700, "a"), folder(100, 3000, 0o750, "ab")
+			target, fs := newMoveCluster(t, func(dir, name string) (*filer_pb.Entry, error) { return live, nil })
+			target.put("/dst", tc.existing)
+			_, err := fs.UpdateEntry("/dst/d", old, "/dst", replayed, false, nil)
+			require.NoError(t, err)
+
+			got := target.at("/dst/d")
+			var sources []string
+			for _, chunk := range got.Chunks {
+				sources = append(sources, chunk.SourceFileId)
+			}
+			require.Equal(t, tc.mode, got.Attributes.FileMode)
+			require.Equal(t, tc.sources, sources)
+			require.Equal(t, tc.existing.Content, got.Content)
+		})
+	}
+}
