@@ -31,7 +31,7 @@ type copyTestFiler struct {
 	stubFilerServer
 	signature int32
 	proxy     *copyTestProxy
-	lookups   atomic.Int64
+	lookups   atomic.Int32
 }
 
 func (s *copyTestFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
