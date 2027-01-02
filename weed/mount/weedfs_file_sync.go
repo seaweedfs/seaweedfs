@@ -108,7 +108,7 @@ func (wfs *WFS) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
 	if fh == nil {
 		// If handle is not found, it might have been already released
 		// This is not an error condition for FLUSH
-		if in.LockOwner != 0 && wfs.releasePosixOwner(in.NodeId, in.LockOwner) {
+		if in.LockOwner != 0 && wfs.releasePosixOwner(in.NodeId, in.LockOwner, 0) {
 			wfs.forgetLockOwner(in.NodeId, in.LockOwner)
 		}
 		return fuse.OK
@@ -130,7 +130,7 @@ func (wfs *WFS) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
 	// overwhelmed filer without failing benign flushes. doFlush charges it only
 	// for the commit's filer calls, so a slow upload cannot use it up.
 	status := wfs.flushAndFollow(fh, FileHandleId(in.Fh), in.Uid, in.Gid, allowAsync)
-	if in.LockOwner != 0 && wfs.releasePosixOwner(in.NodeId, in.LockOwner) {
+	if in.LockOwner != 0 && wfs.releasePosixOwner(in.NodeId, in.LockOwner, 0) {
 		wfs.forgetLockOwner(in.NodeId, in.LockOwner)
 	}
 	// The file is stored: the wait for its directory holds no lock.
@@ -177,9 +177,10 @@ func (wfs *WFS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) (code fuse.Statu
 // name, or nowhere when the file is gone. So it waits for the event.
 func (wfs *WFS) flushAndFollow(fh *FileHandle, open FileHandleId, uid, gid uint32, allowAsync bool) fuse.Status {
 	givenUp := fh.givenUp.Load()
+	ctx := withFlushStart(context.Background())
 	for moves := 0; ; moves++ {
 		name := fh.FullPath()
-		code := wfs.doFlush(context.Background(), fh, uid, gid, allowAsync, metadataFlushTimeout)
+		code := wfs.doFlush(ctx, fh, uid, gid, allowAsync, metadataFlushTimeout)
 		// Bytes given up since the first flush, by an append of unknown
 		// outcome here or in a flush in parallel, leave the next one nothing
 		// to store: its success would hide the error. Nor did anybody hear of
@@ -191,6 +192,25 @@ func (wfs *WFS) flushAndFollow(fh *FileHandle, open FileHandleId, uid, gid uint3
 			return code
 		}
 	}
+}
+
+type flushStartKey struct{}
+
+// withFlushStart has all doFlush calls with ctx count -retryTimeLimit from the first
+// commit among them.
+func withFlushStart(ctx context.Context) context.Context {
+	return context.WithValue(ctx, flushStartKey{}, new(time.Time))
+}
+
+func flushStartFrom(ctx context.Context) time.Time {
+	start, _ := ctx.Value(flushStartKey{}).(*time.Time)
+	if start == nil {
+		return time.Now()
+	}
+	if start.IsZero() {
+		*start = time.Now()
+	}
+	return *start
 }
 
 // awaitDirSaved waits for the save of the directory's times that the file's
@@ -295,19 +315,34 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 		return fuse.Status(syscall.ENOSPC)
 	}
 
-	// The attempts share one budget, charged only for their filer calls.
+	start := flushStartFrom(ctx)
+	// The attempts share one budget, charged only for their filer calls. It
+	// has room for a call that is retried until -retryTimeLimit.
 	var commit *commitBudget
 	if metadataTimeout > 0 {
 		commit = &commitBudget{left: metadataTimeout}
+		if left := util.RetryTotalTime - time.Since(start); commit.left < left {
+			commit.left = left
+		}
 	}
 
-	if err := retryMetadataFlushIf(ctx, func() error {
+	retryable := func(err error) bool {
+		refused := isAppendRefusedError(err) && !errors.Is(err, errAppendUnanswered)
+		return !commit.spent() && !isPageUploadError(err) && !isAppendOutcomeError(err) && !refused && !errors.Is(err, errFlushOverQuota) && isRetryableFilerError(err)
+	}
+	// An append is not sent again until -retryTimeLimit by itself, as a create
+	// is. Its attempts go on until then, and not for longer.
+	inTime := func(wait time.Duration) bool { return time.Since(start)+wait < util.RetryTotalTime }
+
+	if err := retryMetadataFlushUntil(ctx, func() error {
 		return wfs.flushMetadataToFiler(ctx, fh, dir, name, uid, gid, commit, publication)
 	}, func(err error) bool {
-		return !commit.spent() && !isPageUploadError(err) && !isAppendOutcomeError(err) && !isAppendRefusedError(err) && !errors.Is(err, errFlushOverQuota) && isRetryableFilerError(err)
-	}, func(nextAttempt, totalAttempts int, backoff time.Duration, err error) {
-		glog.Warningf("%v fh %d flush: retrying metadata flush (attempt %d/%d) after %v: %v",
-			fileFullPath, fh.fh, nextAttempt, totalAttempts, backoff, err)
+		return retryable(err) && (!errors.Is(err, errAppendUnanswered) || util.RetryTotalTime <= 0 || inTime(0))
+	}, func(err error) bool {
+		return retryable(err) && errors.Is(err, errAppendUnanswered) && inTime(util.RetryWaitTime)
+	}, func(nextAttempt, _ int, backoff time.Duration, err error) {
+		glog.Warningf("%v fh %d flush: retrying metadata flush (attempt %d) after %v: %v",
+			fileFullPath, fh.fh, nextAttempt, backoff, err)
 	}); err != nil {
 		if errors.Is(err, errNameLost) {
 			glog.V(1).Infof("%v fh %d flush: %v", fileFullPath, fh.fh, err)
@@ -408,10 +443,16 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 	err := wfs.flushMetadataThrough(ctx, fh, dir, name, uid, gid, commit, nil, publications...)
 	// The handle has moved to another name of its file, which the next
 	// attempt resolves; each one gives up a name this mount knew. Or its
-	// create goes on as an open of the file that was in its way. With the
-	// budget spent, a later flush publishes.
+	// create goes on as an open of the file that was in its way. Or others
+	// have changed the file whose bytes the handle's are compared with. With
+	// the budget spent, a later flush publishes.
 	var again *flushAgainError
-	for attempt := 0; attempt < maxFlushMoves && errors.As(err, &again) && !commit.spent(); attempt++ {
+	for moves, races := 0, 0; moves < maxFlushMoves && races < maxContentFlushMerges && errors.As(err, &again) && !commit.spent(); {
+		if again.raced {
+			races++
+		} else {
+			moves++
+		}
 		err = wfs.flushMetadataThrough(ctx, fh, dir, name, uid, gid, commit, again.refused, publications...)
 	}
 	return err
@@ -420,11 +461,15 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 // flushAgainError ends one attempt of a flush that was refused, where the next
 // one may be stored. Another client removed the name while the hard-linked file
 // lives on, and the handle has moved to another name of that. Or it had made a file
-// at the name of a create not published yet: see joinCreatedFile. refused is the
-// refusal. It stands when no attempt stores the entry: the flush that ends here
-// returns it wrapped, and an attempt that finds the handle unlinked returns it as
-// it is.
-type flushAgainError struct{ refused error }
+// at the name of a create not published yet: see joinCreatedFile. Or, raced, it has
+// stored more since the handle's bytes were laid over the same ones of others: see
+// overlayAppends. refused is the refusal. It stands when no attempt stores the
+// entry: the flush that ends here returns it wrapped, and an attempt that finds the
+// handle unlinked returns it as it is.
+type flushAgainError struct {
+	refused error
+	raced   bool
+}
 
 func (e *flushAgainError) Error() string {
 	return "another client changed what the name of the flush leads to: " + e.refused.Error()
@@ -645,11 +690,12 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 	if entry.Attributes != nil {
 		entry.Attributes.Mime = fh.contentType
 		entry.Lock()
-		if entry.Attributes.Uid == 0 && uid != unknownCallerId {
-			entry.Attributes.Uid = uid
-		}
-		if entry.Attributes.Gid == 0 && gid != unknownCallerId {
+		// With an owner set, group 0 is the file's own: see inheritGroup.
+		if entry.Attributes.Uid == 0 && entry.Attributes.Gid == 0 && gid != unknownCallerId && !publication.overlaid {
 			entry.Attributes.Gid = gid
+		}
+		if entry.Attributes.Uid == 0 && uid != unknownCallerId && !publication.overlaid {
+			entry.Attributes.Uid = uid
 		}
 		entry.Unlock()
 		// Do not stamp mtime/ctime here. Write/SetAttr already maintain
@@ -676,8 +722,9 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 		// wait for it under these locks. With none pending, the lock holds
 		// writes off and nothing attaches during the merge: take the chunks
 		// again. A failed upload fails the flush as a write error, before
-		// anything claims the bytes it did not store.
-		if fh.dirtyPages.HasPendingUploads() {
+		// anything claims the bytes it did not store. Merged chunks cannot go
+		// over what others append meanwhile either.
+		if publication.overlaid || fh.dirtyPages.HasPendingUploads() {
 			deferMerge = true
 		} else {
 			if err := fh.dirtyPages.FlushData(); err != nil {
@@ -695,7 +742,7 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 	if cutOnly {
 		glog.V(3).Infof("%s: a cut over quota, leaving the chunk merge to a later flush", fileFullPath)
 	} else if deferMerge {
-		glog.V(3).Infof("%s: uploads pending, leaving the chunk merge to a later flush", fileFullPath)
+		glog.V(3).Infof("%s: uploads pending or others appending, leaving the chunk merge to a later flush", fileFullPath)
 	} else if mergedChunks, mergeErr := wfs.maybeMergeChunks(fileFullPath, chunks, manifestChunks); mergeErr != nil {
 		glog.V(0).Infof("maybeMergeChunks %s: %v", fileFullPath, mergeErr)
 	} else if mergedChunks != nil {
@@ -749,7 +796,7 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 	// Snapshot with local ids before the request mapping mutates the clone:
 	// on ack this becomes the handle's base, judged against future events.
 	baseSnapshot := proto.Clone(requestEntry).(*filer_pb.Entry)
-	requestEntry.Chunks = append(requestEntry.Chunks, fh.unpublishedChunks(covered, requestEntry.Chunks)...)
+	requestEntry.Chunks = append(requestEntry.Chunks, slices.Concat(fh.unpublishedChunks(covered, requestEntry.Chunks), fh.hideUnused(requestEntry.Chunks))...)
 	wfs.mapPbIdFromLocalToFiler(request.Entry)
 	wfs.checkDirectoryOn(ctx, request)
 
@@ -766,6 +813,9 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 		refusal := &contentPublicationError{cause: fmt.Errorf("fh flush create %s: %w", fileFullPath, err), request: proto.Clone(request).(*filer_pb.CreateEntryRequest)}
 		if only.path != "" && !publication.mayStore && errors.Is(err, filer_pb.ErrPreconditionFailed) && wfs.lostNameOnFiler(ctx, fh, only.path, commit) {
 			return errNameLost
+		}
+		if publication.overlaid && errors.Is(err, filer_pb.ErrPreconditionFailed) {
+			return &flushAgainError{refused: refusal, raced: true}
 		}
 		if only.path == "" && errors.Is(err, filer_pb.ErrPreconditionFailed) && wfs.followRemovedLink(ctx, fh, util.NewFullPath(dir, name), commit) {
 			glog.V(0).Infof("fh flush create %s: the name is gone from the filer, publishing through %s", fileFullPath, fh.FullPath())
@@ -796,6 +846,7 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 		acked := wfs.ackedBase(resp, baseSnapshot)
 		fh.installStoredChunks(acked, baseSnapshot)
 		fh.adoptIdentity(acked)
+		fh.unusedChunks = nil
 	}
 
 	event := resp.GetMetadataEvent()
@@ -947,6 +998,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		if err == nil || attempt >= maxContentFlushMerges || !errors.Is(err, filer_pb.ErrPreconditionFailed) {
 			return resp, merged, err
 		}
+		if publication.overlaid && !buffered {
+			return resp, nil, err // the flush looks at what others have stored, and compares it
+		}
 		if base == nil {
 			// An unpublished create expects no entry at its name. One that a
 			// send of this create stored, its answer lost, is the create
@@ -994,6 +1048,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		// The flush's own fold is no change of content: merge the chunks. A
 		// retried request may have stored it already.
 		unfoldedLocal := fold.unfold(local)
+		if publication.overlaid && peerChangedChunks(mark.unfoldOwn(fold.unfold(stored), unfoldedLocal), base, unfoldedLocal) {
+			return resp, nil, err // so does the periodic one: the handle's would hide what they have
+		}
 		if publication.appends && unpublishedBelow(unfoldedLocal, base, fold.unfold(stored)) {
 			return resp, nil, errFilerAppends
 		}

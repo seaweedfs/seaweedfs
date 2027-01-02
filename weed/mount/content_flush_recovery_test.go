@@ -130,6 +130,50 @@ func TestContentAsyncFlushOfAForgottenFile(t *testing.T) {
 	}
 }
 
+// A file that a peer renamed can be found at its new name before the event says so, while
+// its number still goes with the old name here: the file gets another number. It has its own
+// at the new name once the event came, or if the kernel forgot it and looked it up again. The
+// flush of a handle from before stores it all the same.
+func TestContentAsyncFlushOfAFileThatGotItsNumberSince(t *testing.T) {
+	const old, name, stored = util.FullPath("/dir/old"), util.FullPath("/dir/file"), 41
+	for when, c := range map[string]struct {
+		change func(t *testing.T, w *WFS, inode uint64)
+		calls  int
+	}{
+		"event": {func(t *testing.T, w *WFS, inode uint64) {
+			if displaced := w.inodeToPath.MoveSeenPath(stored, old, name); displaced != inode {
+				t.Fatalf("the rename displaced %d, want %d", displaced, inode)
+			}
+		}, 1},
+		"forgotten": {func(_ *testing.T, w *WFS, inode uint64) {
+			w.Forget(stored, 1)
+			w.Forget(inode, 1)
+			w.inodeToPath.Lookup(name, 0, false, false, stored, true)
+		}, 1},
+		"another file has the name": {func(_ *testing.T, w *WFS, inode uint64) {
+			w.Forget(inode, 1)
+			w.inodeToPath.Lookup(name, 0, false, false, 40, true)
+		}, 0},
+	} {
+		t.Run(when, func(t *testing.T) {
+			w, fh, s := committedContentHandle(t, false)
+			for _, e := range []*filer_pb.Entry{fh.baseEntry.Load(), fh.GetEntry().GetEntry(), s.entry} {
+				e.Attributes.Inode = stored
+			}
+			w.option.CacheDirForWrite = t.TempDir()
+			w.inodeToPath.Lookup(old, 0, false, false, stored, true)
+			if inode := w.inodeToPath.Lookup(name, 0, false, false, stored, true); inode != fh.inode {
+				t.Fatalf("the file has number %d at its new name, want %d", inode, fh.inode)
+			}
+			c.change(t, w, fh.inode)
+			w.completeAsyncFlush(fh)
+			if s.calls != c.calls || c.calls > 0 && s.at != name {
+				t.Fatalf("%d publications at %q, want %d", s.calls, s.at, c.calls)
+			}
+		})
+	}
+}
+
 func TestContentAsyncConflictKeepsRecoveryRecord(t *testing.T) {
 	w, fh, s := committedContentHandle(t, true)
 	w.option.CacheDirForWrite = t.TempDir()

@@ -789,22 +789,21 @@ func (h *Handler) compactPass(
 				return fmt.Errorf("partition spec %d not found in table metadata", se.specID)
 			}
 
-			var manifestBuf bytes.Buffer
 			manifestFileName := fmt.Sprintf("compact-%d-%s-spec%d.avro", newSnapID, artifactSuffix, se.specID)
-			newManifest, err := iceberg.WriteManifest(
+			newManifest, manifestBytes, err := writeManifestWithContent(
 				absoluteIcebergPath(bucketName, dataPath, "metadata", manifestFileName),
-				&manifestBuf,
 				version,
 				ps,
 				base.manifestsSchema,
 				newSnapID,
 				se.entries,
+				iceberg.ManifestContentData,
 			)
 			if err != nil {
 				return fmt.Errorf("write compact manifest for spec %d: %w", se.specID, err)
 			}
 
-			if err := saveFilerFile(ctx, filerClient, metaDir, manifestFileName, manifestBuf.Bytes()); err != nil {
+			if err := saveFilerFile(ctx, filerClient, metaDir, manifestFileName, manifestBytes); err != nil {
 				return fmt.Errorf("save compact manifest for spec %d: %w", se.specID, err)
 			}
 			writtenArtifacts = append(writtenArtifacts, artifact{dir: metaDir, fileName: manifestFileName})

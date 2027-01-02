@@ -1101,19 +1101,20 @@ func matchesAction(actionSpec interface{}, action string) bool {
 // matchesActionPattern checks if an action matches a pattern (supports wildcards)
 // This uses the policy_engine.MatchesWildcard function for full wildcard support,
 // including middle wildcards (e.g., "s3tables:Get*Table") for complete IAM compatibility.
+// As in AWS, the service and the name of an action match in any case.
 func matchesActionPattern(pattern, action string) bool {
 	if pattern == "*" {
 		return true
 	}
 
 	// Exact match
-	if pattern == action {
+	if strings.EqualFold(pattern, action) {
 		return true
 	}
 
 	// Wildcard match using policy engine's wildcard matcher
 	// Supports both * (any sequence) and ? (single character) anywhere in the pattern
-	return wildcard.MatchesWildcard(pattern, action)
+	return wildcard.MatchesWildcard(strings.ToLower(pattern), strings.ToLower(action))
 }
 
 // matchesConditions reports whether every condition holds for ctx, and

@@ -63,6 +63,9 @@ var cmdFilerSyncVerify = &Command{
 	-modifiedTimeAgo to skip recently-modified files (sync-lag tolerance) and
 	-isActivePassive for unidirectional comparison.
 
+	What filer.sync never carries is left out: the metadata log of each cluster,
+	the sync cursors, and the parts of open multipart uploads.
+
 	Three S3 metadata changes that filer.sync carries as in-place updates are
 	compared as well: LATEST_VERSION_MISMATCH for a .versions directory whose
 	latest-version pointer differs, RETENTION_MISMATCH for an object whose
@@ -320,6 +323,20 @@ func runVerifySync(filerA, filerB pb.ServerAddress, aPath, bPath string,
 	return nil
 }
 
+// isNeverSynced tells the entries filer.sync leaves out whatever its options:
+// each cluster has its own metadata log and sync cursors, and the parts of an
+// open multipart upload stay where they were uploaded.
+func isNeverSynced(dir, name string) bool {
+	p := util.NewFullPath(dir, name)
+	return util.IsEqualOrUnder(string(p), filer.SystemLogDir) || isSyncCursor(p) || isMultipartUploadDir(dir+"/")
+}
+
+// isMetadataLogParent tells the directories above the metadata log. A filer makes
+// them without an event, so only what else is below them can be missing.
+func isMetadataLogParent(dir string, entry *filer_pb.Entry) bool {
+	return entry.IsDirectory && strings.HasPrefix(filer.SystemLogDir, path.Join(dir, entry.Name)+"/")
+}
+
 // dirEntries holds one directory's entries buffered and sorted in Go byte
 // order, which the merge in compareDirectory requires (it pairs equal names and
 // uses eA.Name < eB.Name as the tie-break). The filer's own list order is not
@@ -445,6 +462,13 @@ func compareDirectory(ctx context.Context,
 		case eA != nil && (eB == nil || eA.Name < eB.Name):
 			// entry only in A
 			entryA := entriesA.advance()
+			if isNeverSynced(dirA, entryA.Name) {
+				continue
+			}
+			if isMetadataLogParent(dirA, entryA) {
+				subDirs = append(subDirs, dirPair{a: path.Join(dirA, entryA.Name), b: path.Join(dirB, entryA.Name)})
+				continue
+			}
 			if entryA.IsDirectory {
 				// Always recurse for missing-in-B directories: a recent
 				// child write can bump the parent's mtime even though
@@ -461,8 +485,10 @@ func compareDirectory(ctx context.Context,
 		case eB != nil && (eA == nil || eB.Name < eA.Name):
 			// entry only in B
 			entryB := entriesB.advance()
-			if !isActivePassive {
-				if isTooRecent(entryB, cutoffTime) {
+			if !isActivePassive && !isNeverSynced(dirB, entryB.Name) {
+				if isMetadataLogParent(dirB, entryB) {
+					subDirs = append(subDirs, dirPair{a: path.Join(dirA, entryB.Name), b: path.Join(dirB, entryB.Name)})
+				} else if isTooRecent(entryB, cutoffTime) {
 					result.skippedRecent.Add(1)
 				} else {
 					reportDiff(diffOnlyInB, dirB, entryB, nil, result)
@@ -473,6 +499,10 @@ func compareDirectory(ctx context.Context,
 			// same name in both
 			entryA := entriesA.advance()
 			entryB := entriesB.advance()
+			// each direction leaves out by the path on its source
+			if isNeverSynced(dirA, entryA.Name) && (isActivePassive || isNeverSynced(dirB, entryB.Name)) {
+				continue
+			}
 
 			if entryA.IsDirectory && entryB.IsDirectory {
 				compareDirectoryEntries(dirA, entryA, entryB, cutoffTime, result)
@@ -1039,6 +1069,9 @@ func writeJSONLine(result *VerifyResult, v any) {
 func countMissingRecursive(ctx context.Context, client filer_pb.FilerClient, dir string, cutoffTime time.Time, result *VerifyResult) {
 	err := filer_pb.ReadDirAllEntries(ctx, client, util.FullPath(dir), "",
 		func(entry *filer_pb.Entry, isLast bool) error {
+			if isNeverSynced(dir, entry.Name) {
+				return nil
+			}
 			if entry.IsDirectory {
 				countMissingRecursive(ctx, client, path.Join(dir, entry.Name), cutoffTime, result)
 				return nil

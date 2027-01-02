@@ -11,6 +11,13 @@ on:
       - 'weed/s3api/**'
       - 'weed/filer/**'
       - 'weed/server/**'
+      - 'weed/admin/**'
+      - 'weed/cluster/**'
+      - 'weed/credential/**'
+      - 'weed/plugin/**'
+      - 'weed/shell/**'
+      - 'weed/worker/**'
+      - 'test/filer_group/**'
       - 'test/s3/filer_group/**'
       - 'go.mod'
       - 'go.sum'
@@ -28,6 +35,27 @@ defaults:
     working-directory: weed
 
 jobs:
+  multiple-filer-groups:
+    name: Multiple Filer Groups
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: 'go.mod'
+          cache: ${{ runner.environment == 'github-hosted' }}
+
+      - name: Run tests
+        working-directory: .
+        run: |
+          go build -o "$RUNNER_TEMP/weed" ./weed
+          WEED_BINARY="$RUNNER_TEMP/weed" go test -v -count=1 -timeout=15m ./test/filer_group
+
   s3-filer-group-tests:
     name: S3 Filer Group Integration Tests
     runs-on: ubuntu-24.04

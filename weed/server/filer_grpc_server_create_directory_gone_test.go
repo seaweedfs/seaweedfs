@@ -2,12 +2,14 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -216,6 +218,61 @@ func TestCreateLooksForItsDirectoryWhileItWrites(t *testing.T) {
 	}
 	if err := createOf(server, "/D/a", true)(); err != nil {
 		t.Fatalf("create: %v", err)
+	}
+}
+
+// Another filer on the same store removes or renames the directory while the entry
+// is on its way to the store. It cannot see the entry yet, and has looked there for
+// the last time. So the create looks for the directory once the entry is stored.
+func TestCreateLooksForItsDirectoryAfterItsWriteToASharedStore(t *testing.T) {
+	const file = util.FullPath("/ckpt/old/f")
+	for name, take := range map[string]func(h *linkingFilers) error{
+		"removed": func(h *linkingFilers) error {
+			resp, err := h.fsA.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: "/ckpt", Name: "old"})
+			if err == nil && resp.GetError() != "" {
+				err = errors.New(resp.GetError())
+			}
+			return err
+		},
+		"renamed": func(h *linkingFilers) error { return h.renameOn(h.addrA, "old", "new") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newRenameTestStore()
+			store.putDirectory("old", 0)
+			h := newLinkingFilers(t, store)
+			looked := make(chan struct{})
+			once := sync.OnceFunc(func() { close(looked) })
+			store.afterFind = func(p util.FullPath) {
+				if p == "/ckpt/old" {
+					once()
+				}
+			}
+			write := newPausePoint(file, nil)
+			created := make(chan error, 1)
+			go func() {
+				resp, err := h.fsB.CreateEntry(context.WithValue(context.Background(), pauseKey{}, write), raceTestCreateRequest(file, true))
+				if err == nil && resp.GetError() != "" {
+					err = errors.New(resp.GetError())
+				}
+				created <- err
+			}()
+			<-write.reached
+			select { // a look beside the write would find the directory now
+			case <-looked:
+			case <-time.After(100 * time.Millisecond):
+			}
+			if err := take(h); err != nil {
+				t.Fatalf("the other filer: %v", err)
+			}
+			close(write.resume)
+			if err := <-created; err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			if !raceTestHas(store, string(file)) {
+				t.Error("the entry is not stored")
+			}
+			requireNoOrphans(t, store)
+		})
 	}
 }
 

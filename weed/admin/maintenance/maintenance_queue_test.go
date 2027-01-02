@@ -1020,6 +1020,40 @@ func TestGetNextTask_SkipsVolumeConflictsAcrossTypes(t *testing.T) {
 	}
 }
 
+func TestGetNextTask_DoesNotBlockWithHeartbeats(t *testing.T) {
+	mq := NewMaintenanceQueue(&MaintenancePolicy{
+		TaskPolicies: map[string]*worker_pb.TaskPolicy{"vacuum": {MaxConcurrent: 1}},
+	})
+	mq.tasks["running"] = &MaintenanceTask{ID: "running", Type: "vacuum", VolumeID: 1000, Status: TaskStatusInProgress}
+	for volumeID := uint32(1); volumeID <= 50; volumeID++ {
+		mq.AddTask(&MaintenanceTask{Type: "vacuum", VolumeID: volumeID})
+	}
+	mq.RegisterWorker(&MaintenanceWorker{ID: "worker1", MaxConcurrent: 2})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 1000; i++ {
+			mq.GetNextTask("worker1", []MaintenanceTaskType{"vacuum"})
+		}
+	}()
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				mq.UpdateWorkerHeartbeat("worker1")
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("a task request and a heartbeat block each other")
+	}
+}
+
 func TestAddTask_OnePendingTaskPerVolume(t *testing.T) {
 	mq := NewMaintenanceQueue(&MaintenancePolicy{
 		TaskPolicies: map[string]*worker_pb.TaskPolicy{

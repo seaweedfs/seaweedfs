@@ -3,12 +3,14 @@ package weed_server
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"sync"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -155,6 +157,40 @@ func TestLinkEntriesAtOnce(t *testing.T) {
 				t.Fatalf("%s: %v %v, want %d names", name, entry, err, len(names))
 			}
 		}
+	}
+}
+
+// Many clients link one file at the same time, as when each installs the same package from
+// a shared cache. Each link changes the file, so they go one after the other, and none has
+// another one start over.
+func TestManyLinksOfOneFileAtOnce(t *testing.T) {
+	store := newMapStore(t).(*renameTestStore)
+	h := newLinkingFilers(t, store)
+	r := h.newFile(77)
+	lookups := func() int { return store.findEntryCallCount(r.dir + "/x") }
+	link := func(i int) {
+		name := fmt.Sprintf("n%d", i)
+		if resp, err := r.linkEntry([]pb.ServerAddress{h.addrA, h.addrB}[i%2], 77, "x", name); err != nil || resp.Created.ErrorCode != filer_pb.FilerError_OK {
+			t.Errorf("link %s: %v %v", name, resp, err)
+		}
+	}
+	link(0) // gives the file its link id
+	before := lookups()
+	link(1)
+	each := lookups() - before
+
+	const n = 64
+	before = lookups()
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() { link(2 + i) })
+	}
+	wg.Wait()
+	if total := lookups() - before; total != n*each {
+		t.Errorf("%d links at once looked the file up %d times, want %d times each", n, total, each)
+	}
+	if entry, err := r.lookup(h.addrA, "x"); err != nil || entry.HardLinkCounter != n+3 {
+		t.Errorf("x: %v %v, want %d names", entry, err, n+3)
 	}
 }
 
@@ -379,5 +415,213 @@ func TestLinkEntryOnAFilerThatLagsBehind(t *testing.T) {
 	}
 	if count := source.GetEventNotification().GetNewEntry().GetHardLinkCounter(); count != 4 || source.TsNs <= created.TsNs {
 		t.Errorf("the file's last event counts %d names at %d, after the new name's at %d; want 4", count, source.GetTsNs(), created.TsNs)
+	}
+}
+
+// The filer that passes a link on hears of the file and then of its new name.
+// It answers once it has both: until then a delete of the old name would be that
+// of the last one, and take the chunks.
+func TestForwardedLinkIsAnsweredWithItsNewName(t *testing.T) {
+	swapNotificationQueue(t, &captureQueue{})
+	var stores []*replayedStore
+	c := newTwoFilers(t, func(fs *FilerServer) {
+		store := &replayedStore{FilerStore: newMapStore(t)}
+		stores = append(stores, store)
+		fs.filer.Store = filer.NewFilerStoreWrapper(store)
+		filer.CountLinksForTesting(fs.filer)
+		fs.filer.Signature = int32(len(stores))
+	})
+	ring := []pb.ServerAddress{c.addrA, c.addrB}
+	setRing(c.fsA, 0, ring)
+	setRing(c.fsB, 0, ring)
+	ma := filer.NewMetaAggregator(c.fsA.filer, c.addrA, c.dial)
+	c.fsA.filer.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	ma.TrackPeerForTesting(c.addrB)
+	r := &linkedRound{h: &linkingFilers{twoFilers: c, t: t}, dir: "/links", fileId: needle.NewFileId(3, 1, 1).String()}
+
+	x, b := r.nameOwnedBy("x", c.addrB), r.nameOwnedBy("b", c.addrB)
+	attributes := raceFileAttributes()
+	attributes.Inode = 77
+	for _, addr := range ring {
+		if err := r.create(addr, &filer_pb.Entry{Name: x, Attributes: attributes, Chunks: raceChunk(r.fileId)}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stores[1].replay = func(_ context.Context, entry *filer.Entry) {
+		if entry.Name() != b {
+			return
+		}
+		replayed := *entry
+		ma.ReportPeerWatermarksForTesting(c.addrB, entry.CommitTsNs-1, 0)
+		time.AfterFunc(200*time.Millisecond, func() {
+			if err := c.fsA.filer.Store.InsertEntry(context.Background(), &replayed); err != nil {
+				t.Error(err)
+			}
+			ma.ReportPeerWatermarksForTesting(c.addrB, entry.CommitTsNs, 0)
+		})
+	}
+
+	if resp, err := r.linkEntry(c.addrA, 77, x, b); err != nil || resp.Created.ErrorCode != filer_pb.FilerError_OK {
+		t.Fatalf("link: %v %v", resp, err)
+	}
+	if _, err := r.lookup(c.addrA, b); err != nil {
+		t.Errorf("the link is answered by a filer that does not have the new name: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond) // the replay above
+}
+
+// Where a third filer stored the new name, its event is the one to wait for, and
+// not that every filer reports what it has logged until now.
+func TestForwardedLinkWaitsForTheFilerOfItsNewName(t *testing.T) {
+	c := newTwoFilers(t, func(fs *FilerServer) {
+		fs.filer.Store = filer.NewFilerStoreWrapper(newMapStore(t))
+		fs.filer.Signature = 1
+	})
+	third := pb.ServerAddress("127.0.0.1:1")
+	setRing(c.fsA, 0, []pb.ServerAddress{c.addrA, c.addrB, third})
+	ma := filer.NewMetaAggregator(c.fsA.filer, c.addrA, c.dial)
+	c.fsA.filer.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	ma.TrackPeerForTesting(c.addrB)
+	ma.TrackPeerForTesting(third)
+	r := &linkedRound{h: &linkingFilers{twoFilers: c, t: t}, dir: "/links"}
+	newPath := util.NewFullPath(r.dir, r.nameOwnedBy("b", third))
+
+	linkId, now := filer.NewHardLinkId(), time.Now().UnixNano()
+	ma.ReportPeerWatermarksForTesting(c.addrB, now, 0)
+	ma.ReportPeerWatermarksForTesting(third, now, 0)
+	time.AfterFunc(100*time.Millisecond, func() {
+		if err := c.fsA.filer.Store.InsertEntry(context.Background(), &filer.Entry{FullPath: newPath, HardLinkId: linkId, HardLinkCounter: 2}); err != nil {
+			t.Error(err)
+		}
+		ma.ReportPeerWatermarksForTesting(third, now+1, 0)
+	})
+
+	start := time.Now()
+	c.fsA.awaitLinkEvents(context.Background(), c.addrB, newPath,
+		&filer_pb.UpdateEntryResponse{LogTsNs: now, LogSignature: 2},
+		&filer_pb.CreateEntryResponse{LogSignature: 3, MetadataEvent: &filer_pb.SubscribeMetadataResponse{
+			TsNs:              now + 1,
+			EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{HardLinkId: linkId}},
+		}})
+	if took := time.Since(start); took > ownerEventsCatchUpCap/2 {
+		t.Errorf("waited %v", took)
+	}
+	if _, err := c.fsA.filer.Store.FindEntry(context.Background(), newPath); err != nil {
+		t.Errorf("answered without the new name: %v", err)
+	}
+}
+
+// readStore reports each path that is looked up in it, once it has the answer.
+type readStore struct {
+	filer.FilerStore
+	wasRead func(path util.FullPath)
+}
+
+func (s *readStore) FindEntry(ctx context.Context, path util.FullPath) (*filer.Entry, error) {
+	entry, err := s.FilerStore.FindEntry(ctx, path)
+	if s.wasRead != nil {
+		s.wasRead(path)
+	}
+	return entry, err
+}
+
+// The owner of a link keeps its own store, and has an older copy of the file, or
+// none, when the link is passed on right after a write. The clock that the write is
+// stamped by is ahead of the hosts' clocks.
+func TestForwardedLinkWaitsForTheLatestContent(t *testing.T) {
+	ctx := context.Background()
+	var stores []*readStore
+	c := newTwoFilers(t, func(fs *FilerServer) {
+		store := &readStore{FilerStore: newMapStore(t)}
+		stores = append(stores, store)
+		fs.filer.Store = filer.NewFilerStoreWrapper(store)
+		filer.CountLinksForTesting(fs.filer)
+	})
+	ring := []pb.ServerAddress{c.addrA, c.addrB}
+	setRing(c.fsA, 0, ring)
+	setRing(c.fsB, 0, ring)
+	ma := filer.NewMetaAggregator(c.fsB.filer, c.addrB, c.dial)
+	c.fsB.filer.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	ma.TrackPeerForTesting(c.addrA)
+	r := &linkedRound{h: &linkingFilers{twoFilers: c, t: t}, dir: "/links"}
+	committed := time.Now().Add(time.Minute).UnixNano()
+	ma.ReportPeerWatermarksForTesting(c.addrA, committed-1, 0)
+
+	for _, known := range []string{"", "old"} {
+		t.Run("owner has "+known, func(t *testing.T) {
+			path := util.NewFullPath(r.dir, r.nameOwnedBy("x"+known, c.addrB))
+			insert := func(fs *FilerServer, content string, commitTsNs int64) error {
+				return fs.filer.Store.InsertEntry(ctx, &filer.Entry{FullPath: path, Attr: filer.Attr{Mode: 0o644, Inode: 77, Crtime: time.Now(), Mtime: time.Now()}, Content: []byte(content), CommitTsNs: commitTsNs})
+			}
+			if known != "" {
+				if err := insert(c.fsB, known, committed-1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := insert(c.fsA, "new", committed); err != nil {
+				t.Fatal(err)
+			}
+			replayed := make(chan error, 1)
+			var once sync.Once
+			stores[1].wasRead = func(read util.FullPath) {
+				if read == path {
+					once.Do(func() {
+						time.AfterFunc(100*time.Millisecond, func() { replayed <- insert(c.fsB, "new", committed) })
+					})
+				}
+			}
+
+			resp, err := r.linkEntry(c.addrA, 77, path.Name(), r.nameOwnedBy("y"+known, c.addrB))
+			select {
+			case replayErr := <-replayed:
+				if replayErr != nil {
+					t.Fatal(replayErr)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the owner did not look for the file: %v %v", resp, err)
+			}
+			if err != nil || resp.Created.ErrorCode != filer_pb.FilerError_OK {
+				t.Fatalf("link: %v %v", resp, err)
+			}
+			if content := resp.Source.GetMetadataEvent().GetEventNotification().GetNewEntry().GetContent(); string(content) != "new" {
+				t.Errorf("the link is of %q", content)
+			}
+		})
+	}
+}
+
+// Without the change that the sender has, the owner goes by what it has only once
+// the other filers have brought everything up to then.
+func TestLinkOfAChangeThatDoesNotArrive(t *testing.T) {
+	c := newTwoFilers(t, func(fs *FilerServer) { fs.filer.Store = filer.NewFilerStoreWrapper(newMapStore(t)) })
+	ring := []pb.ServerAddress{c.addrA, c.addrB}
+	setRing(c.fsA, 0, ring)
+	setRing(c.fsB, 0, ring)
+	ma := filer.NewMetaAggregator(c.fsB.filer, c.addrB, c.dial)
+	c.fsB.filer.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	r := &linkedRound{h: &linkingFilers{twoFilers: c, t: t}, dir: "/links"}
+	path := util.NewFullPath(r.dir, r.nameOwnedBy("z", c.addrB))
+	committed := time.Now().UnixNano()
+	wait := func() codes.Code {
+		fromA := peer.NewContext(context.Background(), &peer.Peer{Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}})
+		ctx, cancel := context.WithTimeout(fromA, 50*time.Millisecond)
+		defer cancel()
+		return status.Code(c.fsB.awaitLinkSource(ctx, path, committed))
+	}
+	if code := wait(); code != codes.Unavailable {
+		t.Errorf("no other filer is known: %v, want Unavailable", code)
+	}
+	ma.TrackPeerForTesting(c.addrA)
+	ma.ReportPeerWatermarksForTesting(c.addrA, committed-1, 0)
+	if code := wait(); code != codes.Unavailable {
+		t.Errorf("a change is missing: %v, want Unavailable", code)
+	}
+	ma.ReportPeerWatermarksForTesting(c.addrA, committed, 0)
+	if code := wait(); code != codes.OK {
+		t.Errorf("the file is gone: %v, want OK", code)
 	}
 }

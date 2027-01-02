@@ -1,11 +1,21 @@
 name: "rust: vector desktop platforms"
 on:
+  # A pull request gets one Linux build. The desktop builds take up to 90 minutes
+  # and need macOS machines, which are few: on a pull request they run when it has
+  # the label full-ci. They also run on master and for a release. See
+  # .github/PR_CHECKS.md.
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - 'seaweed-vector/**'
       - 'seaweed-worker/**'
       - 'seaweed-common/**'
-      - 'weed/pb/**'
+      - 'weed/pb/filer.proto'
+      - 'weed/pb/master.proto'
+      - 'weed/pb/plugin.proto'
+      - 'weed/pb/remote.proto'
+      - 'weed/pb/vector.proto'
+      - 'weed/pb/volume_server.proto'
       - '.github/workflows/rust-vector-platforms.yml'
       - 'install.sh'
       - 'test/installer/**'
@@ -13,10 +23,17 @@ on:
     branches: [master]
     tags: ['*']
     paths:
+      - 'install.sh'
+      - 'test/installer/**'
       - 'seaweed-vector/**'
       - 'seaweed-worker/**'
       - 'seaweed-common/**'
-      - 'weed/pb/**'
+      - 'weed/pb/filer.proto'
+      - 'weed/pb/master.proto'
+      - 'weed/pb/plugin.proto'
+      - 'weed/pb/remote.proto'
+      - 'weed/pb/vector.proto'
+      - 'weed/pb/volume_server.proto'
       - '.github/workflows/rust-vector-platforms.yml'
   workflow_dispatch:
 permissions:
@@ -25,7 +42,29 @@ concurrency:
   group: vector-platforms-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  linux:
+    name: Linux build and unit tests
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test vector crates
+        # From this folder, so that cargo reads its config, which names protoc.
+        working-directory: seaweed-vector
+        run: cargo test --locked --workspace
+      - name: Test installer
+        run: python3 -m unittest discover -s test/installer
+
   vector:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     permissions:
       contents: read
     strategy:

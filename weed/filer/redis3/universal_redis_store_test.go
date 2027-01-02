@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -147,6 +148,147 @@ func TestDeleteFolderChildrenFailingADeleteKeepsTheListing(t *testing.T) {
 	}
 	if names := listNames(t, store, dir); fmt.Sprint(names) != "[b c]" {
 		t.Errorf("listed %v after the failed delete, want [b c]", names)
+	}
+}
+
+// Another filer creates a file in the folder while its list is being dropped.
+func TestDeleteFolderChildrenKeepsANameAddedMeanwhile(t *testing.T) {
+	store, dir := newTestStore(t)
+	insertTestEntry(t, store, dir.Child("old"), time.Now(), 0)
+	inserted := make(chan error, 1)
+	refused := make(chan struct{}, 1)
+	store.Client.AddHook(&refusedLock{key: store.getKey(genDirectoryListKey(string(dir))) + "lock", refused: refused})
+	store.Client.AddHook(&beforeCommand{name: "del", key: store.getKey(genDirectoryListKey(string(dir))), fn: func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			inserted <- store.InsertEntry(context.Background(), &filer.Entry{FullPath: dir.Child("new"), Attr: filer.Attr{Crtime: time.Now(), Mtime: time.Now()}})
+		}()
+		select {
+		case <-done:
+		case <-refused: // it waits for the list's lock
+		case <-time.After(10 * time.Second):
+			t.Error("the insert neither finished nor asked for the list's lock")
+		}
+	}})
+
+	if err := store.DeleteFolderChildren(context.Background(), dir); err != nil {
+		t.Fatalf("DeleteFolderChildren: %v", err)
+	}
+	if err := <-inserted; err != nil {
+		t.Fatalf("InsertEntry: %v", err)
+	}
+
+	if names := listNames(t, store, dir); !slices.Equal(names, []string{"new"}) {
+		t.Fatalf("listed %v, want [new]", names)
+	}
+}
+
+// The list's lock runs out while the children are deleted, and another filer
+// creates a file in the folder.
+func TestDeleteFolderChildrenKeepsANameAddedAfterTheLockRanOut(t *testing.T) {
+	store, dir := newTestStore(t)
+	insertTestEntry(t, store, dir.Child("old"), time.Now(), 0)
+	store.Client.AddHook(&beforeCommand{name: "del", key: store.getKey(string(dir.Child("old"))), fn: func() {
+		if err := store.Client.Del(context.Background(), store.getKey(genDirectoryListKey(string(dir)))+"lock").Err(); err != nil {
+			t.Errorf("drop the lock: %v", err)
+		}
+		insertTestEntry(t, store, dir.Child("new"), time.Now(), 0)
+	}})
+
+	if err := store.DeleteFolderChildren(context.Background(), dir); err == nil {
+		t.Error("DeleteFolderChildren succeeded without the lock")
+	}
+
+	if names := listNames(t, store, dir); !slices.Equal(names, []string{"new"}) {
+		t.Fatalf("listed %v, want [new]", names)
+	}
+}
+
+// Deleting the children takes longer than the lease of the list's lock.
+func TestDeleteFolderChildrenHoldsTheLockPastItsLease(t *testing.T) {
+	store, dir := newTestStore(t)
+	lockKey := store.getKey(genDirectoryListKey(string(dir))) + "lock"
+	for _, name := range []string{"a", "b"} {
+		insertTestEntry(t, store, dir.Child(name), time.Now(), 0)
+		store.Client.AddHook(&beforeCommand{name: "del", key: store.getKey(string(dir.Child(name))), fn: func() {
+			time.Sleep(4500 * time.Millisecond)
+			if n, err := store.Client.Exists(context.Background(), lockKey).Result(); err != nil || n != 1 {
+				t.Errorf("before the delete of %s: lock exists %d, %v", name, n, err)
+			}
+		}})
+	}
+
+	if err := store.DeleteFolderChildren(context.Background(), dir); err != nil {
+		t.Fatalf("DeleteFolderChildren: %v", err)
+	}
+	if names := listNames(t, store, dir); len(names) != 0 {
+		t.Fatalf("listed %v, want none", names)
+	}
+}
+
+// beforeCommand runs fn once, right before the first command of one name on key.
+type beforeCommand struct {
+	name string
+	key  string
+	fn   func()
+	ran  atomic.Bool
+}
+
+func (h *beforeCommand) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *beforeCommand) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (h *beforeCommand) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if args := cmd.Args(); cmd.Name() == h.name && len(args) > 1 && args[1] == h.key && h.ran.CompareAndSwap(false, true) {
+			h.fn()
+		}
+		return next(ctx, cmd)
+	}
+}
+
+// refusedLock signals when a lock on key is asked for while it is held.
+type refusedLock struct {
+	key     string
+	refused chan struct{}
+}
+
+func (h *refusedLock) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *refusedLock) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (h *refusedLock) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		if set, ok := cmd.(*redis.BoolCmd); ok && err == nil && !set.Val() && cmd.Args()[1] == h.key {
+			select {
+			case h.refused <- struct{}{}:
+			default:
+			}
+		}
+		return err
+	}
+}
+
+// A create that cannot get the list's lock leaves no value that is not listed.
+func TestInsertEntryWithoutTheListLockWritesNoValue(t *testing.T) {
+	store, dir := newTestStore(t)
+	lockKey := store.getKey(genDirectoryListKey(string(dir))) + "lock"
+	if err := store.Client.Set(context.Background(), lockKey, "another filer", 0).Err(); err != nil {
+		t.Fatalf("hold the lock: %v", err)
+	}
+	t.Cleanup(func() { store.Client.Del(context.Background(), lockKey) })
+	path := dir.Child("new")
+	if err := store.InsertEntry(context.Background(), &filer.Entry{FullPath: path, Attr: filer.Attr{Crtime: time.Now(), Mtime: time.Now()}}); err == nil {
+		t.Fatal("InsertEntry succeeded without the lock")
+	}
+	if _, err := store.FindEntry(context.Background(), path); err != filer_pb.ErrNotFound {
+		t.Fatalf("FindEntry: %v, want not found", err)
 	}
 }
 

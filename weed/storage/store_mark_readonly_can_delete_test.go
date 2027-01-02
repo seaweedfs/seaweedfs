@@ -263,3 +263,24 @@ func TestVolumeMountedStoppedRefusesWritesUntilResumed(t *testing.T) {
 	_, err = store.WriteVolumeNeedle(vid, newRandomNeedle(1), true, false)
 	require.NoError(t, err)
 }
+
+// A volume that closes under a delete has left the server. ErrorNotFound would
+// tell the filer that the file is deleted already.
+func TestDeleteFromAVolumeThatCloses(t *testing.T) {
+	store := newSingleDirStore(t, t.TempDir())
+	const vid = needle.VolumeId(12)
+	require.NoError(t, store.AddVolume(vid, "", NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0))
+	n := newRandomNeedle(1)
+	_, err := store.WriteVolumeNeedle(vid, n, true, false)
+	require.NoError(t, err)
+
+	size, err := store.DeleteVolumeNeedle(vid, newRandomNeedle(2), false)
+	require.NoError(t, err, "a file that is not there")
+	require.Zero(t, size)
+
+	store.GetVolume(vid).Close()
+	for _, fsync := range []bool{false, true} {
+		_, err = store.DeleteVolumeNeedle(vid, n, fsync)
+		require.EqualError(t, err, "volume 12 not found on localhost:8080")
+	}
+}

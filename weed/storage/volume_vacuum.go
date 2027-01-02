@@ -66,15 +66,14 @@ func readDamagedRecord(dat backend.BackendStorageFile, version needle.Version, k
 }
 
 // isVacuumTtlExpired applies the volume TTL when the volume has one, and
-// otherwise the needle's own TTL the way reads do.
+// otherwise the needle's own TTL, both counted the way reads do.
 func isVacuumTtlExpired(n *needle.Needle, volumeTtl *needle.TTL, now time.Time) bool {
-	if !n.HasTtl() {
-		return false
+	if volumeTtl != nil && volumeTtl.Minutes() != 0 {
+		withVolumeTtl := *n
+		withVolumeTtl.Ttl = volumeTtl
+		n = &withVolumeTtl
 	}
-	if volumeTtl == nil || volumeTtl.Minutes() == 0 {
-		return isNeedleTtlExpired(n, now)
-	}
-	return uint64(now.Unix()) >= n.LastModified+uint64(volumeTtl.Minutes())*60
+	return isNeedleTtlExpired(n, now)
 }
 
 // exceedsExpectedCompactedSize reports whether the compacted .dat is short of
@@ -430,6 +429,53 @@ func (v *Volume) CommitCompact() error {
 	}
 	glog.V(3).Infof("Finish committing volume %d", v.Id)
 	return nil
+}
+
+// reopenAfterFailedCommit loads a volume again, in the background, whose commit
+// failed after its files were closed, as when the process is out of open files.
+// Until then the volume serves nothing, though its files are whole.
+func (v *Volume) reopenAfterFailedCommit() {
+	v.dataFileAccessLock.RLock()
+	serves := v.DataBackend != nil
+	v.dataFileAccessLock.RUnlock()
+	if serves {
+		return
+	}
+	go func() {
+		for wait := 100 * time.Millisecond; !v.closed.Load(); {
+			time.Sleep(wait)
+			err := v.reopen()
+			if err == nil {
+				return
+			}
+			glog.Warningf("volume %d is still closed after a failed vacuum commit: %v", v.Id, err)
+			if wait < time.Minute {
+				wait *= 2
+			}
+		}
+	}()
+}
+
+func (v *Volume) reopen() error {
+	if err := v.claimCompactionStep(); err != nil {
+		return err
+	}
+	defer v.isCompactionInProgress.Store(false)
+	v.dataFileSyncLock.Lock()
+	defer v.dataFileSyncLock.Unlock()
+	v.dataFileAccessLock.Lock()
+	defer v.dataFileAccessLock.Unlock()
+	if v.closed.Load() || v.DataBackend != nil {
+		return nil
+	}
+	if v.tmpNm != nil { // of the compacted files, which may be rolled back
+		v.tmpNm.Close()
+		v.tmpNm = nil
+	}
+	if err := v.reconcileCompactState(); err != nil {
+		return err
+	}
+	return v.load(true, false, v.needleMapKind, 0, v.Version())
 }
 
 // vacuumedMaxFileKey returns the largest needle id this vacuum can erase, live
@@ -835,6 +881,7 @@ func (v *Volume) makeupDiff(newDatFileName, newIdxFileName, oldDatFileName, oldI
 			fakeDelNeedle := new(needle.Needle)
 			fakeDelNeedle.Id = key
 			fakeDelNeedle.Cookie = 0x12345678
+			fakeDelNeedle.Checksum = needle.TombstoneChecksum
 			fakeDelNeedle.AppendAtNs = uint64(time.Now().UnixNano())
 			fakeDelOffset, _, _, appendErr := fakeDelNeedle.Append(dstDatBackend, v.Version())
 			if appendErr != nil {

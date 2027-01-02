@@ -285,9 +285,9 @@ true
 {{- end -}}
 {{- end -}}
 
-{{/* "true" when the worker runs its Lance container: an S3 gateway of this release serves a Lance namespace, or the worker serves an external admin, which names its cluster's */}}
+{{/* "true" when the worker runs its Lance container: an S3 gateway of this release serves a Lance namespace, or the gateways are in other releases: those of an external admin, or of filer groups when this release has no filers */}}
 {{- define "seaweedfs.worker.lanceEnabled" -}}
-{{- if or (include "seaweedfs.worker.lanceNamespaceUrl" .) .Values.filer.s3.enabled .Values.worker.adminServer -}}
+{{- if or (include "seaweedfs.worker.lanceNamespaceUrl" .) .Values.filer.s3.enabled .Values.worker.adminServer (not .Values.filer.enabled) -}}
 true
 {{- end -}}
 {{- end -}}
@@ -497,8 +497,12 @@ Compute the master service address to be used in cluster env vars.
 If allInOne is enabled, point to the all-in-one service; otherwise, point to the master service.
 */}}
 {{- define "seaweedfs.cluster.masterAddress" -}}
+{{- if and .Values.global.seaweedfs.masterServer (not .Values.master.enabled) (not .Values.allInOne.enabled) -}}
+{{- .Values.global.seaweedfs.masterServer -}}
+{{- else -}}
 {{- $component := ternary "all-in-one" "master" .Values.allInOne.enabled -}}
 {{- printf "%s.%s:%d" (include "seaweedfs.componentName" (list . $component)) (include "seaweedfs.namespace" .) (int .Values.master.port) -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -622,7 +626,7 @@ checksum/volume-https: {{ sha256sum . | quote }}
 {{-   if and .Values.allInOne.s3.enabled .Values.allInOne.s3.createBuckets -}}
 true
 {{-   end -}}
-{{- else if .Values.master.enabled -}}
+{{- else if or .Values.master.enabled .Values.global.seaweedfs.masterServer -}}
 {{-   if and (or .Values.filer.s3.enabled .Values.s3.enabled) (or .Values.s3.createBuckets .Values.filer.s3.createBuckets) -}}
 true
 {{-   end -}}

@@ -30,6 +30,7 @@ const (
 	defaultScheduledMaxResults           int32 = 1000
 	defaultScheduledExecutionConcurrency       = 1
 	defaultScheduledPerWorkerConcurrency       = 1
+	standbyPollInterval                        = time.Second
 	// Hold a job on replica-host workers until their reservation load
 	// reaches this; 0 disables the pin and spills immediately.
 	defaultLocalQueuePin = 5
@@ -51,16 +52,18 @@ const (
 )
 
 type schedulerPolicy struct {
-	DetectionInterval      time.Duration
-	DetectionTimeout       time.Duration
-	ExecutionTimeout       time.Duration
-	JobTypeMaxRuntime      time.Duration
-	RetryBackoff           time.Duration
-	MaxResults             int32
-	ExecutionConcurrency   int
-	PerWorkerConcurrency   int
-	RetryLimit             int
-	ExecutorReserveBackoff time.Duration
+	DetectionInterval    time.Duration
+	DetectionTimeout     time.Duration
+	ExecutionTimeout     time.Duration
+	JobTypeMaxRuntime    time.Duration
+	RetryBackoff         time.Duration
+	MaxResults           int32
+	ExecutionConcurrency int
+	// Nobody chose ExecutionConcurrency: each filer group may run a job.
+	PerFilerGroupConcurrency bool
+	PerWorkerConcurrency     int
+	RetryLimit               int
+	ExecutorReserveBackoff   time.Duration
 	// LocalQueuePin is K: do not spill off replica-host workers while
 	// min(load(pref)) < K. Zero is the old immediate-spill path.
 	LocalQueuePin int
@@ -78,6 +81,16 @@ func (r *Plugin) laneSchedulerLoop(ls *schedulerLaneState) {
 		case <-r.shutdownCh:
 			return
 		default:
+		}
+
+		if active, _ := r.Scheduling(); !active {
+			r.setLaneLoopState(ls, "", "standby")
+			select {
+			case <-r.shutdownCh:
+				return
+			case <-time.After(standbyPollInterval):
+			}
+			continue
 		}
 
 		hadJobs := r.runLaneSchedulerIteration(ls)
@@ -170,6 +183,7 @@ func (r *Plugin) collectDueJobTypes(ls *schedulerLaneState, jobTypes []string) (
 		policy, enabled, err := r.loadSchedulerPolicy(jobType)
 		if err != nil {
 			glog.Warningf("Plugin scheduler [%s] failed to load policy for %s: %v", ls.lane, jobType, err)
+			r.postponeDueDetection(jobType, LaneIdleSleep(ls.lane))
 			continue
 		}
 		if !enabled {
@@ -263,6 +277,17 @@ func (r *Plugin) wakeScheduler() {
 	r.wakeAllLanes()
 }
 
+// cancelOnStandby ends a run once another admin server may schedule: it starts no
+// more jobs, and those it started finish.
+func (r *Plugin) cancelOnStandby(ctx context.Context, cancel context.CancelFunc) {
+	for waitForShutdownOrTimerWithContext(r.shutdownCh, ctx, standbyPollInterval) {
+		if active, _ := r.Scheduling(); !active {
+			cancel()
+			return
+		}
+	}
+}
+
 func (r *Plugin) runJobTypeIteration(jobType string, policy schedulerPolicy) bool {
 	r.recordSchedulerRunStart(jobType)
 	r.clearWaitingJobQueue(jobType)
@@ -298,6 +323,7 @@ func (r *Plugin) runJobTypeIteration(jobType string, policy schedulerPolicy) boo
 	}
 	jobCtx, cancel := context.WithTimeout(context.Background(), maxRuntime)
 	defer cancel()
+	go r.cancelOnStandby(jobCtx, cancel)
 
 	clusterContext, err := r.loadSchedulerClusterContext(jobCtx)
 	if err != nil {
@@ -356,6 +382,11 @@ func (r *Plugin) runJobTypeIteration(jobType string, policy schedulerPolicy) boo
 		}
 		if remaining := time.Until(start.Add(maxRuntime)); detectionTimeout > remaining {
 			detectionTimeout = remaining
+		}
+		if filerGroupCount(clusterContext, jobType) > 1 {
+			// The timeout is for each filer group. All of them get half of the
+			// run, which leaves the other half for what they find.
+			detectionTimeout = time.Until(start.Add(maxRuntime / 2))
 		}
 		detectCtx, cancelDetect := context.WithTimeout(jobCtx, detectionTimeout)
 		defer cancelDetect()
@@ -537,6 +568,7 @@ func (r *Plugin) loadSchedulerPolicy(jobType string) (schedulerPolicy, bool, err
 	}
 	if policy.ExecutionConcurrency <= 0 {
 		policy.ExecutionConcurrency = defaultScheduledExecutionConcurrency
+		policy.PerFilerGroupConcurrency = true
 	}
 	if policy.ExecutionConcurrency > maxScheduledExecutionConcurrency {
 		policy.ExecutionConcurrency = maxScheduledExecutionConcurrency
@@ -743,6 +775,19 @@ func (r *Plugin) markDetectionDue(jobType string, interval, initialDelay time.Du
 	return true
 }
 
+// postponeDueDetection moves a detection that is due, but cannot start, to delay
+// from now. The lane does not sleep while a detection is due.
+func (r *Plugin) postponeDueDetection(jobType string, delay time.Duration) {
+	now := time.Now().UTC()
+
+	r.schedulerMu.Lock()
+	defer r.schedulerMu.Unlock()
+
+	if nextRun, exists := r.nextDetectionAt[jobType]; exists && !now.Before(nextRun) {
+		r.nextDetectionAt[jobType] = now.Add(delay)
+	}
+}
+
 // earliestLaneDetectionAt returns the earliest next detection time among
 // job types that belong to the given lane.
 func (r *Plugin) earliestLaneDetectionAt(lane SchedulerLane, except map[string]struct{}) time.Time {
@@ -900,6 +945,9 @@ func (r *Plugin) dispatchScheduledProposals(
 	// the shared cluster admin lock. Taking it per job instead of around the
 	// whole dispatch lets manual shell operations interleave between jobs.
 	jobsRequireLock := LaneRequiresLock(JobTypeLane(jobType))
+	if policy.PerFilerGroupConcurrency {
+		policy.ExecutionConcurrency = r.executionConcurrency(jobType, 0, filerGroupCount(clusterContext, jobType))
+	}
 
 	jobs := make([]*plugin_pb.JobSpec, 0, len(proposals))
 	defer func() {

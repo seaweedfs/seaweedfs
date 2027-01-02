@@ -19,9 +19,28 @@ func CutVariableDefault(variable string) (name, fallback string) {
 	return name, variable
 }
 
+// policyVariables returns what PolicyVariableRegex finds in a pattern, in a fraction of the time.
+func policyVariables(pattern string) (variables []string) {
+	for {
+		start := strings.Index(pattern, "${")
+		if start < 0 {
+			return variables
+		}
+		pattern = pattern[start:]
+		end := strings.IndexByte(pattern, '}')
+		if end < 0 {
+			return variables
+		}
+		if end > len("${") {
+			variables = append(variables, pattern[:end+1])
+		}
+		pattern = pattern[end+1:]
+	}
+}
+
 // HasMissingVariable reports whether a pattern has a variable that expand gives no value for.
 func HasMissingVariable(pattern string, expand func(string) string) bool {
-	return slices.ContainsFunc(PolicyVariableRegex.FindAllString(pattern, -1), func(variable string) bool {
+	return slices.ContainsFunc(policyVariables(pattern), func(variable string) bool {
 		return expand(variable) == variable
 	})
 }

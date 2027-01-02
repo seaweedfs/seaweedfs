@@ -74,6 +74,24 @@ func TestResolveAssignStorageOptionFallsBackToFilerDiskDefault(t *testing.T) {
 	}
 }
 
+// What the filer stores on its own, the content of a remote object or the chunk
+// manifest of an entry, goes to its -disk like an upload.
+func TestFilerDiskDefaultIsForWhatTheFilerStoresItself(t *testing.T) {
+	fs := newAssignTestServer(filer.NewFilerConf(), "ssd")
+
+	cached, err := fs.detectStorageOption(context.Background(), "/buckets/b", "", "", 0, "", "", "", "")
+	if err != nil {
+		t.Fatalf("detect storage option: %v", err)
+	}
+	manifest, err := fs.applyStorageDefaultsToEntry(context.Background(), &filer.Entry{FullPath: "/dir/file.bin"})
+	if err != nil {
+		t.Fatalf("apply storage defaults: %v", err)
+	}
+	if cached.DiskType != "ssd" || manifest.DiskType != "ssd" {
+		t.Fatalf("disk of a cached object %q, of a manifest %q, want ssd", cached.DiskType, manifest.DiskType)
+	}
+}
+
 // A read-only path is a verdict, not a transport failure: it must come back as a
 // successful RPC (so clients neither retry nor fail over) carrying READ_ONLY.
 func TestAssignVolumeReadOnlyReturnsErrorCode(t *testing.T) {

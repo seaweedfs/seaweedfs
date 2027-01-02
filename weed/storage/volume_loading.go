@@ -233,6 +233,7 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 		v.DataBackend = backend.NewDiskFile(dataFile)
 	} else {
 		if createDatIfMissing {
+			v.datCreated = true
 			v.DataBackend, err = backend.CreateVolumeFile(v.FileName(".dat"), preallocate, v.MemoryMapMaxSizeMb)
 		} else {
 			return fmt.Errorf("volume data file %s does not exist", v.FileName(".dat"))
@@ -372,6 +373,7 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 				}
 			}
 		} else {
+			vacuumed := v.tmpNm != nil
 			switch needleMapKind {
 			case NeedleMapInMemory:
 				if v.tmpNm != nil {
@@ -440,6 +442,21 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 					}
 				}
 			}
+			// The files are swapped by now, and the .idx has every row. The next
+			// vacuum or load builds the database again.
+			if err != nil && vacuumed {
+				glog.Errorf("volume %d: indexing %s in memory, as its vacuumed index failed: %v", v.Id, v.FileName(".idx"), err)
+				if rmErr := os.RemoveAll(v.FileName(".ldb")); rmErr != nil {
+					glog.Warningf("remove %s: %v", v.FileName(".ldb"), rmErr)
+				}
+				if indexFile, err = backend.OpenVolumeFile(v.FileName(".idx"), os.O_RDWR|os.O_CREATE); err != nil {
+					return fmt.Errorf("cannot write Volume Index %s: %v", v.FileName(".idx"), err)
+				}
+				if v.nm, err = LoadCompactNeedleMap(indexFile, v.Version()); err != nil {
+					v.nm = nil
+					indexFile.Close()
+				}
+			}
 		}
 
 		// Structural check: no .idx entry may reference bytes past the end of
@@ -470,9 +487,8 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 		}
 	}
 
-	stats.VolumeServerVolumeGauge.WithLabelValues(v.Collection, "volume").Inc()
-
 	if err == nil {
+		stats.VolumeServerVolumeGauge.WithLabelValues(v.Collection, "volume").Inc()
 		hasLoadedVolume = true
 	}
 

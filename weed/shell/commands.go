@@ -48,6 +48,7 @@ type CommandEnv struct {
 	locker       *exclusive_locks.ExclusiveLocker
 	noLock       bool
 	forceNoLock  bool
+	perGroup     bool // made by ForFilerGroup
 	verbose      bool
 	filerMu      sync.Mutex
 }

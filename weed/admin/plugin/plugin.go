@@ -15,6 +15,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -44,6 +46,9 @@ type Options struct {
 	// or replace the default config before it is persisted. If nil, descriptor
 	// defaults are used as-is.
 	ConfigDefaultsProvider func(config *plugin_pb.PersistedJobTypeConfig) *plugin_pb.PersistedJobTypeConfig
+	// Scheduling tells whether this admin server schedules the jobs, and if not
+	// which other one does, if that is known. If nil, it does.
+	Scheduling func() (active bool, other string)
 }
 
 // JobTypeInfo contains metadata about a plugin job type.
@@ -68,10 +73,12 @@ type Plugin struct {
 	clusterContextProvider func(context.Context) (*plugin_pb.ClusterContext, error)
 	configDefaultsProvider func(config *plugin_pb.PersistedJobTypeConfig) *plugin_pb.PersistedJobTypeConfig
 	lockManager            LockManager
+	scheduling             func() (active bool, other string)
 
 	schedulerMu       sync.Mutex
 	nextDetectionAt   map[string]time.Time
 	detectionInFlight map[string]bool
+	nextFilerGroup    map[string]string // job type to the group its next detection starts with
 
 	detectorLeaseMu sync.Mutex
 	detectorLeases  map[string]string
@@ -160,6 +167,7 @@ type pendingDetectionState struct {
 	complete  chan *plugin_pb.DetectionComplete
 	jobType   string
 	workerID  string
+	quiet     bool
 }
 
 // detectionWorkerDisconnectedError reports a detection whose worker session
@@ -222,6 +230,7 @@ func New(options Options) (*Plugin, error) {
 		clusterContextProvider:    options.ClusterContextProvider,
 		configDefaultsProvider:    options.ConfigDefaultsProvider,
 		lockManager:               options.LockManager,
+		scheduling:                options.Scheduling,
 		lanes:                     lanes,
 		sessions:                  make(map[string]*streamSession),
 		pendingSchema:             make(map[string]chan *plugin_pb.ConfigSchemaResponse),
@@ -333,6 +342,10 @@ func (r *Plugin) WorkerStream(stream plugin_pb.PluginControlService_WorkerStream
 		return fmt.Errorf("worker_id is required")
 	}
 
+	if active, other := r.Scheduling(); !active && other != "" {
+		return status.Errorf(codes.Unavailable, "this admin server is on standby: %s schedules the jobs", other)
+	}
+
 	workerID := hello.WorkerId
 	session := &streamSession{
 		workerID: workerID,
@@ -384,6 +397,35 @@ func (r *Plugin) WorkerStream(stream plugin_pb.PluginControlService_WorkerStream
 				return nil
 			}
 			return fmt.Errorf("receive plugin message from %s: %w", workerID, recvErr)
+		}
+	}
+}
+
+// Scheduling tells whether this admin server schedules the jobs, and if not
+// which other one does, if that is known.
+func (r *Plugin) Scheduling() (active bool, other string) {
+	if r.scheduling == nil {
+		return true, ""
+	}
+	return r.scheduling()
+}
+
+// DisconnectWorkers ends the stream of every worker without a job, for them to
+// look for the admin server that schedules the jobs. A worker cancels its jobs
+// when the stream ends, so the others stay for the next call.
+func (r *Plugin) DisconnectWorkers() {
+	busy := make(map[*streamSession]bool)
+	r.pendingExecutionMu.Lock()
+	for _, pending := range r.pendingExecution {
+		busy[pending.session] = true
+	}
+	r.pendingExecutionMu.Unlock()
+
+	r.sessionsMu.Lock()
+	defer r.sessionsMu.Unlock()
+	for _, session := range r.sessions {
+		if !busy[session] {
+			session.close()
 		}
 	}
 }
@@ -520,6 +562,23 @@ func (r *Plugin) runDetectionWithReport(
 	releaseGate := r.acquireDetectionExecutionGate(jobType, false)
 	defer releaseGate()
 
+	if runsPerFilerGroup(jobType) && len(clusterContext.GetFilerGroups()) > 0 {
+		return r.runDetectionPerFilerGroup(ctx, jobType, clusterContext, maxResults, avoid)
+	}
+	return r.requestDetection(ctx, jobType, clusterContext, maxResults, avoid, false)
+}
+
+// requestDetection sends one detection request to a worker and waits for its
+// answer. A quiet one, of many alike, leaves no activity unless it finds
+// something or fails.
+func (r *Plugin) requestDetection(
+	ctx context.Context,
+	jobType string,
+	clusterContext *plugin_pb.ClusterContext,
+	maxResults int32,
+	avoid *streamSession,
+	quiet bool,
+) (*DetectionReport, error) {
 	detector, err := r.pickDetector(jobType, avoid)
 	if err != nil {
 		return nil, err
@@ -543,6 +602,7 @@ func (r *Plugin) runDetectionWithReport(
 		complete: make(chan *plugin_pb.DetectionComplete, 1),
 		jobType:  jobType,
 		workerID: detector.WorkerID,
+		quiet:    quiet,
 	}
 	r.pendingDetectionMu.Lock()
 	r.pendingDetection[requestID] = state
@@ -553,18 +613,20 @@ func (r *Plugin) runDetectionWithReport(
 		r.pendingDetectionMu.Unlock()
 	}()
 
-	r.appendActivity(JobActivity{
-		JobType:    jobType,
-		RequestID:  requestID,
-		WorkerID:   detector.WorkerID,
-		Source:     "detector",
-		Stage:      "requested",
-		Message:    "detection requested",
-		OccurredAt: timeToPtr(time.Now().UTC()),
-		Details: map[string]interface{}{
-			"max_results": maxResults,
-		},
-	})
+	if !quiet {
+		r.appendActivity(JobActivity{
+			JobType:    jobType,
+			RequestID:  requestID,
+			WorkerID:   detector.WorkerID,
+			Source:     "detector",
+			Stage:      "requested",
+			Message:    "detection requested",
+			OccurredAt: timeToPtr(time.Now().UTC()),
+			Details: map[string]interface{}{
+				"max_results": maxResults,
+			},
+		})
+	}
 
 	message := &plugin_pb.AdminToWorkerMessage{
 		RequestId: requestID,
@@ -831,7 +893,16 @@ func (r *Plugin) executeJobWithExecutor(
 	// types without an allocator registered. MaxJobsPerDetection caps
 	// the divisor so a singleton job (maxJobs=1) gets the full budget on
 	// the single active worker, not 1/N of it.
-	clusterContext = r.decorateClusterContextForJob(clusterContext, job.JobType, adminConfigValues, int(adminRuntime.GetMaxJobsPerDetection()))
+	resolvedRuntime, err := r.resolvedAdminRuntime(job.JobType)
+	if err != nil {
+		return nil, err
+	}
+	jobsPerWorker := min(resolvedRuntime.GetPerWorkerExecutionConcurrency(), max(1, resolvedRuntime.GetGlobalExecutionConcurrency()))
+	concurrentJobs := r.concurrentJobs(job.JobType, resolvedRuntime, filerGroupCount(clusterContext, job.JobType))
+	if clusterContext, err = clusterContextForJob(clusterContext, job); err != nil {
+		return nil, err
+	}
+	clusterContext = r.decorateClusterContextForJob(clusterContext, job.JobType, adminConfigValues, concurrentJobs, int(jobsPerWorker))
 
 	// The request goes out on this stream and no other, so a newer stream
 	// of the worker can tell it never received it.
@@ -1366,6 +1437,9 @@ func (r *Plugin) handleDetectionProposals(workerID string, message *plugin_pb.De
 		resolvedJobType = "unknown"
 	}
 
+	if state.quiet && len(message.Proposals) == 0 {
+		return
+	}
 	r.appendActivity(JobActivity{
 		JobType:    resolvedJobType,
 		RequestID:  message.RequestId,
@@ -1471,16 +1545,18 @@ func (r *Plugin) handleDetectionComplete(workerID string, message *plugin_pb.Det
 	if message.EligibleAfter != nil {
 		details["eligible_after"] = message.EligibleAfter.AsTime().UTC().Format(time.RFC3339)
 	}
-	r.appendActivity(JobActivity{
-		JobType:    resolvedJobType,
-		RequestID:  message.RequestId,
-		WorkerID:   resolvedWorkerID,
-		Source:     "detector",
-		Stage:      stage,
-		Message:    messageText,
-		OccurredAt: timeToPtr(time.Now().UTC()),
-		Details:    details,
-	})
+	if !state.quiet || !message.Success {
+		r.appendActivity(JobActivity{
+			JobType:    resolvedJobType,
+			RequestID:  message.RequestId,
+			WorkerID:   resolvedWorkerID,
+			Source:     "detector",
+			Stage:      stage,
+			Message:    messageText,
+			OccurredAt: timeToPtr(time.Now().UTC()),
+			Details:    details,
+		})
+	}
 
 	r.safeSendDetectionComplete(message.RequestId, message)
 }

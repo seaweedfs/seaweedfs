@@ -441,11 +441,14 @@ func CollectEcVolumeServersByDc(topo *master_pb.TopologyInfo, selectedDataCenter
 		}
 
 		// Create EcDisk for each discovered disk
-		diskCount := len(allDiskIds)
-		if diskCount == 0 {
-			diskCount = 1
+		// The free slots are those of diskType, so only its disks share them.
+		diskCount := 0
+		for _, diskTypeStr := range allDiskIds {
+			if diskTypeStr == string(diskType) {
+				diskCount++
+			}
 		}
-		freePerDisk := int(freeEcSlots) / diskCount
+		freePerDisk := int(freeEcSlots) / max(diskCount, 1)
 
 		for diskId, diskTypeStr := range allDiskIds {
 			shards := diskShards[diskId]
@@ -931,7 +934,7 @@ func applyCompletedMoves(ecNodes []*EcNode, moves []ecbalancer.Move, diskType ty
 		vid := needle.VolumeId(m.VolumeID)
 		shardId := erasure_coding.ShardId(m.ShardID)
 		if src := byID[m.SourceNode]; src != nil {
-			removeEcShard(src, vid, shardId)
+			removeEcShard(src, vid, shardId, diskType)
 		}
 		if m.Phase == "dedup" {
 			continue
@@ -954,12 +957,16 @@ func ecNodeHasShard(ecNode *EcNode, vid needle.VolumeId, shardId erasure_coding.
 }
 
 // removeEcShard drops the shard from the node model, including the per-disk
-// bookkeeping of the disk that reported it.
-func removeEcShard(en *EcNode, vid needle.VolumeId, shardId erasure_coding.ShardId) {
-	for _, diskInfo := range en.Info.DiskInfos {
+// bookkeeping of the disk that reported it. The free slots of the node are those
+// of diskType, so a shard on a disk of another type frees none.
+func removeEcShard(en *EcNode, vid needle.VolumeId, shardId erasure_coding.ShardId, diskType types.DiskType) {
+	for diskTypeKey, diskInfo := range en.Info.DiskInfos {
 		for _, eci := range diskInfo.EcShardInfos {
 			if needle.VolumeId(eci.Id) != vid || !erasure_coding.ShardBits(eci.EcIndexBits).Has(shardId) {
 				continue
+			}
+			if diskTypeKey != string(diskType) {
+				en.FreeEcSlot--
 			}
 			if d := en.Disks[eci.DiskId]; d != nil {
 				if si := d.EcShards[vid]; si != nil {
@@ -1174,13 +1181,21 @@ func toBalancerTopology(ecNodes []*EcNode, collections []string, diskType types.
 	for _, en := range ecNodes {
 		rackKey := string(en.DC) + ":" + string(en.Rack)
 		node := topo.AddNode(en.Info.Id, string(en.DC), rackKey, en.FreeEcSlot)
-		if noReceiveTargets[en.Info.Id] || en.Info.GetMaintenance() {
+		// A server without a disk of this type only gives shards away: the slots
+		// they free there are of another type.
+		noDiskOfType := len(en.Disks) > 0 && en.Info.DiskInfos[string(diskType)] == nil
+		if noReceiveTargets[en.Info.Id] || en.Info.GetMaintenance() || noDiskOfType {
 			node.SetNoReceive()
 		}
 		// Group by physical machine (host) so shards spread across machines, not just
 		// nodes; the id stays the node identity used for moves.
 		node.SetHost(pb.NewServerAddressFromDataNode(en.Info).ToHost())
 		for diskId, d := range en.Disks {
+			// The planner takes "", the key of hdd, as any type.
+			if d.DiskType != string(diskType) {
+				node.SetDiskSourceOnly(diskId)
+				continue
+			}
 			node.AddDisk(diskId, d.DiskType, d.FreeEcSlots, d.EcShardCount)
 			if noReceiveDisks[en.Info.Id][diskId] {
 				node.SetDiskNoReceive(diskId)
@@ -1446,7 +1461,7 @@ func (ecb *ecBalancer) applyShardMoveRPC(src, dst *EcNode, collection string, vi
 		Source:         srcAddr,
 		Target:         dstAddr,
 		TargetDisk:     destDiskId,
-		TargetDiskType: ecb.diskType.String(),
+		TargetDiskType: ecb.diskType.ReadableString(),
 	}, volume_move.EcMoveOptions{IoBytePerSecond: ecb.ioBytePerSecond, Writer: os.Stdout})
 }
 

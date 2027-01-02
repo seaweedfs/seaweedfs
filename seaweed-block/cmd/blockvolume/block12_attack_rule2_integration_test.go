@@ -593,7 +593,7 @@ func holderLog(t *testing.T, d *daemon, subs ...string) {
 // (R10) A NAMED volume's own record write lands; before the store answers, another writer's record goes over it
 // (Live, another holder and copy, epoch+1) and is read back from the store; then the reply is lost. The holder
 // settles by reading the record, finds the binding gone and ends. Released on four observations, none inferred from
-// timing: the foreign record read back from the store; the guest's own I/O actually refused; exit 75 binding_lost;
+// timing: the foreign record read back from the store; the guest's own I/O actually refused, or cut off by the exit; exit 75 binding_lost;
 // the record afterwards byte-for-byte the foreign one (the holder wrote nothing over it). The exact rule that no
 // write is admitted after the latch is the unit row's (core/frontend/durable/block12_settler_loss_guest_io_test.go), not claimed here.
 // RED CONTROL (SWBLOCK_R10_CONTROL=unbound): the same loss on a volume without a name, which has no binding
@@ -635,8 +635,14 @@ func TestBlock12AttackRule2_SettlerLossStopsGuestIO(t *testing.T) {
 	case g.answered != nil && g.at <= bound:
 	case g.answered != nil:
 		t.Errorf("the guest's refusal (%v) completed %s after the loop began, past the %s bound", g.answered, g.at, bound)
+	case g.closedByExit(u.cur) && g.at <= bound && code == 75 && u.cur.has("binding_lost"):
+		// The exit came first. It closes the guest's connection before it stops the
+		// writes in progress, so that none is answered as failed for good
+		// (core/frontend/nvme/target.go, handleConn): the command in flight then
+		// has no answer, and the guest counts it as not done.
+		t.Logf("the process exited binding_lost with a guest command in flight, and closed its connection: %v", g.other)
 	case g.other != nil:
-		t.Errorf("the guest's I/O ended without an answered refusal: %v (a disconnect, timeout or malformed reply is not a refusal)", g.other)
+		t.Errorf("the guest's I/O ended after %s without an answered refusal: %v (a timeout, a malformed reply, or a disconnect past the %s bound or not by the exit binding_lost is not a refusal)", g.at, g.other, bound)
 	default:
 		t.Errorf("the guest's I/O was never refused within %s after the binding was lost (%d flushes acknowledged)", bound, g.acked)
 	}

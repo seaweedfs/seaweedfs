@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -183,4 +184,13 @@ func ParseUrl(input string) (address ServerAddress, path string, err error) {
 	}
 	address = ServerAddress(hostAndPorts)
 	return
+}
+
+const filerClientType = "filer" // cluster.FilerType
+
+// NoteListedFiler is security.NoteListedFiler for a filer that an answer named.
+func NoteListedFiler(filer ServerAddress) {
+	if filer != "" {
+		security.NoteListedFiler(filer.ToHttpAddress(), filer.ToGrpcAddress())
+	}
 }

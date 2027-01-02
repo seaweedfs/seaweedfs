@@ -2183,6 +2183,21 @@ func (m *PosixLockRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.Round != 0 {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.Round))
+		i--
+		dAtA[i] = 0x40
+	}
+	if m.Leased {
+		i--
+		if m.Leased {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x38
+	}
 	if m.CoolingProbe {
 		i--
 		if m.CoolingProbe {
@@ -2694,6 +2709,11 @@ func (m *LinkEntryRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.OldCommitTsNs != 0 {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.OldCommitTsNs))
+		i--
+		dAtA[i] = 0x40
+	}
 	if m.IsMoved {
 		i--
 		if m.IsMoved {
@@ -3200,6 +3220,11 @@ func (m *AppendToEntryRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) 
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.ExpectedOffset != nil {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(*m.ExpectedOffset))
+		i--
+		dAtA[i] = 0x58
+	}
 	if len(m.ResendBaseFileIds) > 0 {
 		for iNdEx := len(m.ResendBaseFileIds) - 1; iNdEx >= 0; iNdEx-- {
 			i -= len(m.ResendBaseFileIds[iNdEx])
@@ -3650,6 +3675,16 @@ func (m *AtomicRenameEntryRequest) MarshalToSizedBufferVT(dAtA []byte) (int, err
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if m.SourceCondition != nil {
+		size, err := m.SourceCondition.MarshalToSizedBufferVT(dAtA[:i])
+		if err != nil {
+			return 0, err
+		}
+		i -= size
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		i--
+		dAtA[i] = 0x62
 	}
 	if m.FailIfSourceIsDirectory {
 		i--
@@ -4771,6 +4806,16 @@ func (m *PingRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.WithLogTsNs {
+		i--
+		if m.WithLogTsNs {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x18
+	}
 	if len(m.TargetType) > 0 {
 		i -= len(m.TargetType)
 		copy(dAtA[i:], m.TargetType)
@@ -4817,6 +4862,11 @@ func (m *PingResponse) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if m.LogTsNs != 0 {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.LogTsNs))
+		i--
+		dAtA[i] = 0x20
 	}
 	if m.StopTimeNs != 0 {
 		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.StopTimeNs))
@@ -9048,6 +9098,12 @@ func (m *PosixLockRequest) SizeVT() (n int) {
 	if m.CoolingProbe {
 		n += 2
 	}
+	if m.Leased {
+		n += 2
+	}
+	if m.Round != 0 {
+		n += 1 + protohelpers.SizeOfVarint(uint64(m.Round))
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -9245,6 +9301,9 @@ func (m *LinkEntryRequest) SizeVT() (n int) {
 	}
 	if m.IsMoved {
 		n += 2
+	}
+	if m.OldCommitTsNs != 0 {
+		n += 1 + protohelpers.SizeOfVarint(uint64(m.OldCommitTsNs))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -9453,6 +9512,9 @@ func (m *AppendToEntryRequest) SizeVT() (n int) {
 			n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 		}
 	}
+	if m.ExpectedOffset != nil {
+		n += 1 + protohelpers.SizeOfVarint(uint64(*m.ExpectedOffset))
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -9618,6 +9680,10 @@ func (m *AtomicRenameEntryRequest) SizeVT() (n int) {
 	}
 	if m.FailIfSourceIsDirectory {
 		n += 2
+	}
+	if m.SourceCondition != nil {
+		l = m.SourceCondition.SizeVT()
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -10028,6 +10094,9 @@ func (m *PingRequest) SizeVT() (n int) {
 	if l > 0 {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
+	if m.WithLogTsNs {
+		n += 2
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -10046,6 +10115,9 @@ func (m *PingResponse) SizeVT() (n int) {
 	}
 	if m.StopTimeNs != 0 {
 		n += 1 + protohelpers.SizeOfVarint(uint64(m.StopTimeNs))
+	}
+	if m.LogTsNs != 0 {
+		n += 1 + protohelpers.SizeOfVarint(uint64(m.LogTsNs))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -17743,6 +17815,45 @@ func (m *PosixLockRequest) UnmarshalVT(dAtA []byte) error {
 				}
 			}
 			m.CoolingProbe = bool(v != 0)
+		case 7:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Leased", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.Leased = bool(v != 0)
+		case 8:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Round", wireType)
+			}
+			m.Round = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.Round |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -19225,6 +19336,25 @@ func (m *LinkEntryRequest) UnmarshalVT(dAtA []byte) error {
 				}
 			}
 			m.IsMoved = bool(v != 0)
+		case 8:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field OldCommitTsNs", wireType)
+			}
+			m.OldCommitTsNs = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.OldCommitTsNs |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -20636,6 +20766,26 @@ func (m *AppendToEntryRequest) UnmarshalVT(dAtA []byte) error {
 			}
 			m.ResendBaseFileIds = append(m.ResendBaseFileIds, string(dAtA[iNdEx:postIndex]))
 			iNdEx = postIndex
+		case 11:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ExpectedOffset", wireType)
+			}
+			var v uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.ExpectedOffset = &v
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -21880,6 +22030,42 @@ func (m *AtomicRenameEntryRequest) UnmarshalVT(dAtA []byte) error {
 				}
 			}
 			m.FailIfSourceIsDirectory = bool(v != 0)
+		case 12:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SourceCondition", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.SourceCondition == nil {
+				m.SourceCondition = &WriteCondition{}
+			}
+			if err := m.SourceCondition.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -24557,6 +24743,26 @@ func (m *PingRequest) UnmarshalVT(dAtA []byte) error {
 			}
 			m.TargetType = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
+		case 3:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field WithLogTsNs", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.WithLogTsNs = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -24661,6 +24867,25 @@ func (m *PingResponse) UnmarshalVT(dAtA []byte) error {
 				b := dAtA[iNdEx]
 				iNdEx++
 				m.StopTimeNs |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 4:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field LogTsNs", wireType)
+			}
+			m.LogTsNs = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.LogTsNs |= int64(b&0x7F) << shift
 				if b < 0x80 {
 					break
 				}

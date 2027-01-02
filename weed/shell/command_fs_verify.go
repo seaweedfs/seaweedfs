@@ -3,6 +3,7 @@ package shell
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -26,6 +27,7 @@ import (
 	"go.uber.org/atomic"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 func init() {
@@ -271,11 +273,41 @@ func (c *commandFsVerify) collectVolumeIds() error {
 	return nil
 }
 
-func (c *commandFsVerify) verifyChunk(volumeServer pb.ServerAddress, fileId *filer_pb.FileId) error {
-	if err := c.needleStatus(volumeServer, fileId); err != nil && !isNeedleDeletedError(err) {
+// verifyChunk takes a deleted needle for that of a file deleted or rewritten
+// since it was listed, unless the entry at path still has the chunk.
+func (c *commandFsVerify) verifyChunk(volumeServer pb.ServerAddress, path string, fileId *filer_pb.FileId) error {
+	err := c.needleStatus(volumeServer, fileId)
+	if !isNeedleDeletedError(err) {
+		return err
+	}
+	has, lookupErr := c.entryHasChunk(util.FullPath(path), fileId)
+	if lookupErr != nil {
+		return fmt.Errorf("%w, and looking up its file again: %v", err, lookupErr)
+	}
+	if has {
 		return err
 	}
 	return nil
+}
+
+func (c *commandFsVerify) entryHasChunk(path util.FullPath, fileId *filer_pb.FileId) (has bool, err error) {
+	dir, name := path.DirAndName()
+	err = c.env.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		data, manifests, err := filer.ResolveChunkManifest(context.Background(), filer.LookupFn(c.env), resp.Entry.GetChunks(), 0, math.MaxInt64, nil, true)
+		if err != nil {
+			return err
+		}
+		has = slices.ContainsFunc(append(data, manifests...), func(chunk *filer_pb.FileChunk) bool { return proto.Equal(chunk.GetFid(), fileId) })
+		return nil
+	})
+	return has, err
 }
 
 func (c *commandFsVerify) needleStatus(volumeServer pb.ServerAddress, fileId *filer_pb.FileId) error {
@@ -489,7 +521,7 @@ func (c *commandFsVerify) verifyEntry(path string, chunks []*filer_pb.FileChunk,
 			chunkMissingLocations := atomic.NewUint64(0)
 			for _, volumeServer := range volumeIds {
 				if *c.concurrency == 0 {
-					if err := c.verifyChunk(volumeServer, chunk.Fid); err != nil {
+					if err := c.verifyChunk(volumeServer, path, chunk.Fid); err != nil {
 						if isNeedleMissingError(err) {
 							chunkMissingLocations.Add(1)
 						}
@@ -522,7 +554,7 @@ func (c *commandFsVerify) verifyEntry(path string, chunks []*filer_pb.FileChunk,
 				go func(fChunk *filer_pb.FileChunk, path string, volumeServer pb.ServerAddress, msg string, chunkMissingLocations *atomic.Uint64) {
 					defer wg.Done()
 					defer itemWg.Done()
-					if err := c.verifyChunk(volumeServer, fChunk.Fid); err != nil {
+					if err := c.verifyChunk(volumeServer, path, fChunk.Fid); err != nil {
 						if isNeedleMissingError(err) {
 							chunkMissingLocations.Add(1)
 						}
@@ -695,10 +727,7 @@ func (c *commandFsVerify) verifyTraverseBfs(path string) (counts fsVerifyCounts,
 			manifestUnresolved := false
 			dataChunks, manifestChunks, resolveErr := filer.ResolveChunkManifest(context.Background(), filer.LookupFn(c.env), entry.Entry.GetChunks(), 0, math.MaxInt64, nil, true)
 			if resolveErr != nil {
-				if c.restore == nil {
-					return fmt.Errorf("failed to ResolveChunkManifest: %+v", resolveErr)
-				}
-				// a missing manifest needle may be restorable
+				// a missing manifest needle may be restorable or the entry prunable
 				fmt.Fprintf(c.writer, "file: %s failed to resolve chunk manifest (%v), verifying readable chunks\n", entryPath, resolveErr)
 				dataChunks, manifestChunks, manifestUnresolved = readableChunks(filer.LookupFn(c.env), entry.Entry.GetChunks(), math.MaxInt64), nil, true
 			}

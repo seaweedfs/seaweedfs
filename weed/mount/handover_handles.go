@@ -34,7 +34,7 @@ import (
 //	isRenamed, nameTaken,
 //	linkRefresh, linkedAt
 //	truncatedBy, createFlags,   dropped: only an unpublished create goes by them, which does not cross.
-//	createdIn
+//	createGid, createdIn
 //	contentType                 crosses: the mime the next flush stamps.
 //	sinceBase                   crosses its scalars (truncatedTo, rewrote) when it still marks the
 //	                            current base; empty of failed-flush folds, sent chunks and sent
@@ -49,6 +49,10 @@ import (
 //	dirtyPages                  empty: unflushed data cannot be carried; a new page writer is built.
 //	appendUnsettled             empty: an append of unknown outcome is settled by this process first.
 //	appendKept                  dropped: it names the record of a dirty handle, which does not cross.
+//	stream                      crosses its to and same, unless openedToAppend is set: the next append
+//	                            begins anew then. The rest speaks for unpublished content.
+//	openedToAppend              dropped with it.
+//	unusedChunks                dropped: a dirty handle has them, which does not cross.
 //	nonAppendWrite              crosses as appends_only, its negation, so an absent word (an older
 //	                            sender) reads as set: not known, the ordinary flush.
 //	interruptedCopy             dropped: it only speaks for the handle's unpublished content, and a dirty
@@ -64,6 +68,8 @@ import (
 //	kernelSizeSince             dropped with it.
 //	kernelSizeReply             dropped with it.
 //	formerEnd                   dropped: a notify on its way.
+//	kernelInodeOld              rebuilt: set with writeback caching, where the kernel looks the file up
+//	                            again once it is closed. That is one time too many if no peer changed it.
 //	writeAfterTsNs              rebuilt from the entry's chunks, which hold those of the handle's
 //	                            writes: dirtyPages is empty.
 //	writebackContentError       rebuilt: bound to the per-inode flag in wfs.writebackContentErrors,
@@ -210,6 +216,9 @@ func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) err
 			PendingAppendOffset: fh.pendingAppendOffset,
 			AppendsOnly:         !fh.nonAppendWrite,
 			RenamedTsNs:         fh.renamedTsNs.Load(),
+		}
+		if !fh.openedToAppend.Load() {
+			rec.AppendedTo, rec.AppendedSame, rec.AppendedApart = fh.stream.to, fh.stream.same, fh.stream.apart
 		}
 		for id, appendMode := range fh.fhs {
 			rec.Opens = append(rec.Opens, &hpb.OpenFh{Fh: uint64(id), Append: appendMode, AppendLost: fh.appendLost[id]})
@@ -390,6 +399,7 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 	// Only a positive word keeps the append path: a record without it does
 	// not say which writes were appends.
 	fh.nonAppendWrite = !rec.AppendsOnly
+	fh.stream = appendStream{to: rec.AppendedTo, same: rec.AppendedSame, apart: rec.AppendedApart}
 	fh.entryVersionTsNs.Store(rec.VersionTsNs)
 	fh.entryVersionSignature.Store(rec.VersionSignature)
 	fh.renamedTsNs.Store(rec.RenamedTsNs)
@@ -401,6 +411,7 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 		}
 		wfs.inodeToPath.RUnlock()
 		fh.writebackContentError = state.(*atomic.Bool)
+		fh.kernelInodeOld.Store(true)
 	}
 	if rec.Base != nil {
 		filer_pb.AfterEntryDeserialization(rec.Base.Chunks)

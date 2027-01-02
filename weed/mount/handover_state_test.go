@@ -42,8 +42,8 @@ func newHandoverWFS(t *testing.T) *WFS {
 	wfs.option.KernelMountFlags = []string{"nodev", "nosuid"}
 	wfs.dhMap = NewDirectoryHandleToInode()
 	wfs.posixLocks = NewPosixLockTable()
-	wfs.posixHint = newPosixLockHint()
 	wfs.posixOwn = posixlock.NewManager()
+	wfs.posixHolderTurns, wfs.posixKeyTurns = util.NewLockTable[lockHolder](), util.NewLockTable[string]()
 	wfs.pendingAsyncFlush = make(map[uint64]chan struct{})
 	wfs.atimeMap = make(map[uint64]time.Time)
 	wfs.dirMtimeMap = make(map[uint64]time.Time)
@@ -151,10 +151,16 @@ func populateForHandover(t *testing.T, wfs *WFS) handoverFixture {
 	}
 	wfs.fhLocks.add(uint64(openA), 9)
 	wfs.fhLocks.add(uint64(openB), 12)
-	wfs.posixHint.add(fx.file, 9)
 	wfs.posixSid = 777
 	wfs.signature = 4242
-	wfs.posixOwn.Track("s3.fuse.lock:/a/f1", posixlock.Range{Start: 5, End: 8, Type: 1, Sid: 777, Owner: 9, Pid: 3})
+	wfs.importRoutedLock(fx.file, "s3.fuse.lock:/a/f1", posixlock.Range{Start: 5, End: 8, Type: 1, Sid: 777, Owner: 9, Pid: 3})
+	wfs.importRoutedLock(fx.file, "s3.fuse.lock:/a/f1", posixlock.Range{End: ^uint64(0), Type: 1, Sid: 777, Owner: 11, Pid: 4, IsFlock: true})
+	// The one before of that name was removed, and another lock did not follow its file.
+	wfs.importRoutedLock(fx.file+1000, "s3.fuse.lock:/a/f1", posixlock.Range{Start: 20, End: 29, Type: 2, Sid: 777, Owner: 9, Pid: 3})
+	wfs.importRoutedLock(fx.file, "s3.fuse.lock:/before", posixlock.Range{Start: 5, End: 8, Type: 2, Sid: 777, Owner: 9, Pid: 3})
+	wfs.posixKeys.add(lockHolder{inode: fx.file, owner: 9}, "s3.fuse.lock:/unanswered", uint64(openA))
+	wfs.posixUnsettled.Store(keyOfHolder{lockHolder{inode: fx.file, owner: 9}, "s3.fuse.lock:/unanswered"}, struct{}{})
+	wfs.posixRound.Store(5555)
 
 	// Overlays.
 	wfs.setAtime(fx.file, time.Unix(1700000000, 123))
@@ -246,7 +252,7 @@ func requireSameFileHandles(t *testing.T, src, dst *WFS) {
 			got.nameTaken != want.nameTaken || !bytes.Equal(got.linkRefresh, want.linkRefresh) || got.linkedAt != want.linkedAt ||
 			got.dirtyMetadata.Load() != want.dirtyMetadata.Load() || got.dirtyContent != want.dirtyContent ||
 			got.pendingAppend != want.pendingAppend || got.pendingAppendOffset != want.pendingAppendOffset ||
-			got.nonAppendWrite != want.nonAppendWrite {
+			got.nonAppendWrite != want.nonAppendWrite || got.stream != want.stream {
 			t.Fatalf("inode %d: flags differ:\n got %+v\nwant %+v", inode, got, want)
 		}
 		if opened := time.Unix(0, got.openedToWrite.Load()); time.Since(opened) > time.Minute {
@@ -322,11 +328,15 @@ func TestHandoverRoundTrip(t *testing.T) {
 	if st := dst.posixLocks.SetLk(fx.file, lockRange{Start: 10, End: 20, Typ: f_WRLCK, Owner: 99}); st != fuse.EAGAIN {
 		t.Fatalf("a conflicting lock got %v, want EAGAIN", st)
 	}
-	if !reflect.DeepEqual(dst.fhLocks.m, src.fhLocks.m) || !reflect.DeepEqual(dst.posixHint.m, src.posixHint.m) {
-		t.Fatalf("lock owners: %v %v", dst.fhLocks.m, dst.posixHint.m)
+	if !reflect.DeepEqual(dst.fhLocks.m, src.fhLocks.m) || !reflect.DeepEqual(dst.posixKeys.m, src.posixKeys.m) {
+		t.Fatalf("lock owners: %v %v", dst.fhLocks.m, dst.posixKeys.m)
 	}
 	if !reflect.DeepEqual(dst.posixOwn.Snapshot(), src.posixOwn.Snapshot()) {
 		t.Fatalf("routed lock mirror: %v", dst.posixOwn.Snapshot())
+	}
+
+	if _, ok := dst.posixUnsettled.Load(keyOfHolder{lockHolder{inode: fx.file, owner: 9}, "s3.fuse.lock:/unanswered"}); !ok || dst.posixRound.Load() != 5555+int64(handoverRoundMargin) {
+		t.Fatalf("the unlock to try again: %v, round %d", ok, dst.posixRound.Load())
 	}
 
 	// Identities.
@@ -876,15 +886,15 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 	classified := map[string]map[string]string{
 		"FileHandle": {
 			"fh": "crosses", "counter": "crosses", "fhs": "crosses", "holds": "dropped", "appendLost": "crosses", "joining": "dropped", "entry": "crosses", "entryLock": "rebuilt",
-			"entryChunkGroup": "rebuilt", "former": "dropped", "formerEnd": "dropped", "kernelSize": "dropped", "kernelSizeSince": "dropped", "kernelSizeReply": "dropped", "inode": "crosses", "wfs": "rebuilt", "pendingAppend": "crosses",
+			"entryChunkGroup": "rebuilt", "former": "dropped", "formerEnd": "dropped", "kernelSize": "dropped", "kernelSizeSince": "dropped", "kernelSizeReply": "dropped", "kernelInodeOld": "rebuilt", "inode": "crosses", "wfs": "rebuilt", "pendingAppend": "crosses",
 			"pendingAppendOffset": "crosses", "writebackContentError": "rebuilt", "dirtyMetadata": "crosses",
 			"sseStage": "empty", "sseWriteErr": "empty", "sseCreate": "empty",
 			"dirtyContent": "crosses", "dirtyPages": "empty", "reader": "rebuilt", "contentType": "crosses",
 			"asyncFlushPending": "empty", "asyncFlushUid": "empty", "asyncFlushGid": "empty", "savedPath": "crosses",
 			"isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
-			"nameTaken": "crosses", "truncatedBy": "dropped", "createFlags": "dropped", "createdIn": "dropped", "linkRefresh": "crosses", "linkedAt": "crosses", "followedRename": "dropped", "takenName": "dropped", "renamedTsNs": "crosses", "openedToWrite": "rebuilt", "pageWrites": "rebuilt", "givenUp": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
+			"nameTaken": "crosses", "truncatedBy": "dropped", "createFlags": "dropped", "createGid": "dropped", "createdIn": "dropped", "linkRefresh": "crosses", "linkedAt": "crosses", "followedRename": "dropped", "takenName": "dropped", "renamedTsNs": "crosses", "openedToWrite": "rebuilt", "pageWrites": "rebuilt", "givenUp": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
 			"entryVersionSignature": "crosses", "baseEntry": "crosses", "sinceBase": "crosses",
-			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "appendKept": "dropped", "nonAppendWrite": "crosses", "interruptedCopy": "dropped", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "dirSaved": "dropped", "writeAfterTsNs": "rebuilt", "takenOver": "rebuilt", "leftOutTsNs": "dropped", "growth": "dropped",
+			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "appendKept": "dropped", "stream": "crosses", "openedToAppend": "dropped", "unusedChunks": "dropped", "nonAppendWrite": "crosses", "interruptedCopy": "dropped", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "dirSaved": "dropped", "writeAfterTsNs": "rebuilt", "takenOver": "rebuilt", "leftOutTsNs": "dropped", "growth": "dropped",
 		},
 		"InodeToPath": {
 			"RWMutex": "rebuilt", "inodes": "rebuilt", "forgotten": "crosses", "forgottenInodes": "crosses", "elsewhere": "dropped", "removedNames": "dropped", "onDirectoryFound": "rebuilt", "dirMoves": "dropped", "dirMoved": "dropped",
@@ -942,7 +952,6 @@ func TestHandoverContinuesListingInProgress(t *testing.T) {
 	prepare := func(wfs *WFS) { // what the handover test needs on top of the paging fixture
 		wfs.dhMap = NewDirectoryHandleToInode()
 		wfs.posixLocks = NewPosixLockTable()
-		wfs.posixHint = newPosixLockHint()
 		wfs.posixOwn = posixlock.NewManager()
 		wfs.pendingAsyncFlush = make(map[uint64]chan struct{})
 		wfs.atimeMap = make(map[uint64]time.Time)
@@ -1299,6 +1308,35 @@ func TestHandoverCarriesWhetherEveryWriteWasAnAppend(t *testing.T) {
 		}
 		if got.nonAppendWrite != nonAppend {
 			t.Fatalf("nonAppendWrite %v crossed as %v", nonAppend, got.nonAppendWrite)
+		}
+	}
+}
+
+// Where the program has its appends crosses, unless one has opened the file since: its next
+// append is the first of a new one then.
+func TestHandoverCarriesWhereTheAppendsAre(t *testing.T) {
+	for _, tc := range []struct {
+		opened       bool
+		stream, want appendStream
+	}{
+		{false, appendStream{to: 5000, same: true, waiting: 7, elsewhere: true}, appendStream{to: 5000, same: true}},
+		{false, appendStream{to: 5000, apart: true}, appendStream{to: 5000, apart: true}},
+		{true, appendStream{to: 5000, same: true, waiting: 7, elsewhere: true}, appendStream{}},
+		{true, appendStream{to: 5000, apart: true}, appendStream{}},
+	} {
+		src := newHandoverWFS(t)
+		inode := src.inodeToPath.Lookup("/log", time.Now().Unix(), false, false, 0, true)
+		fh, id, _, _ := src.fhMap.AcquireFileHandle(src, inode, testEntry("log", inode), 111, 5, true)
+		fh.RememberPath("/log")
+		fh.stream = tc.stream
+		fh.openedToAppend.Store(tc.opened)
+
+		dst := newHandoverWFS(t)
+		if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
+			t.Fatalf("import: %v", err)
+		}
+		if got := dst.GetHandle(id); got == nil || got.stream != tc.want {
+			t.Errorf("opened since: %v, the handle has %+v, want the stream %+v", tc.opened, got, tc.want)
 		}
 	}
 }

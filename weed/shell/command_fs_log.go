@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"time"
 
@@ -71,7 +72,8 @@ func (c *commandFsLogPurge) Do(args []string, commandEnv *CommandEnv, writer io.
 		return err
 	}
 
-	modificationTimeAgo := time.Now().Add(-time.Hour * 24 * time.Duration(*daysAgo)).Unix()
+	// more than 292 years do not fit into a time.Duration
+	modificationTimeAgo := time.Now().Unix() - int64(min(*daysAgo, math.MaxInt32))*24*60*60
 
 	var failed []string
 	for _, filerAddress := range filers {

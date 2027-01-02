@@ -43,6 +43,9 @@ func (wfs *WFS) processAsyncFlushItem(item *asyncFlushItem) {
 		wfs.pendingAsyncFlushMu.Lock()
 		delete(wfs.pendingAsyncFlush, item.fh.inode)
 		wfs.pendingAsyncFlushMu.Unlock()
+		if item.fh.kernelInodeOld.Load() {
+			go wfs.renewKernelInode(item.fh.inode, item.fh.lastKnownPath())
+		}
 	}()
 	wfs.completeAsyncFlush(item.fh)
 }
@@ -134,11 +137,17 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 // saved path: the path maps to its inode, or to none as the kernel has
 // forgotten the file, or the handle followed a rename there while its inode
 // lost its name, as when another inode keeps the new name (see
-// dropVacatedName), or its file has gone from there (see endHandle). The
-// publication's condition on the handle's base then tells the file there from
-// another.
+// dropVacatedName), or its file has gone from there (see endHandle). So it may if
+// the other inode at the path is the same file: one found at its new name before
+// the event of a peer's rename gets a number that is not its own, and has its own
+// there once the event came, or after the kernel forgot it. The publication's
+// condition on the handle's base then tells the file there from another.
 func (wfs *WFS) savedPathOwned(fh *FileHandle, savedPath util.FullPath) bool {
-	if inode, found := wfs.inodeToPath.GetInode(savedPath); found && inode == fh.inode || !found && !wfs.inodeToPath.HasInode(fh.inode) {
+	inode, found := wfs.inodeToPath.GetInode(savedPath)
+	if found && inode == fh.inode || !found && !wfs.inodeToPath.HasInode(fh.inode) {
+		return true
+	}
+	if held, _, _ := fh.fileIdentity(); found && held != 0 && held == wfs.inodeToPath.StoredNumber(inode) {
 		return true
 	}
 	fhActiveLock := wfs.fhLockTable.AcquireLock("savedPathOwned", fh.fh, util.SharedLock)
@@ -170,7 +179,7 @@ func (wfs *WFS) flushMetadataWithRetry(fh *FileHandle, dir, name string, fileFul
 	err := retryMetadataFlushUntil(context.Background(), func() error {
 		attempts++
 		return wfs.flushMetadataToFiler(context.Background(), fh, dir, name, fh.asyncFlushUid, fh.asyncFlushGid, nil, publication)
-	}, isFilerUnreachable, func(nextAttempt, totalAttempts int, backoff time.Duration, err error) {
+	}, nil, isFilerUnreachable, func(nextAttempt, totalAttempts int, backoff time.Duration, err error) {
 		if totalAttempts == 0 {
 			glog.Warningf("completeAsyncFlush %s: filer unreachable, retrying metadata flush (attempt %d) after %v: %v",
 				fileFullPath, nextAttempt, backoff, err)

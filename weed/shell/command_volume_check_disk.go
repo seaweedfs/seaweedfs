@@ -195,10 +195,16 @@ func (vcd *volumeCheckDisk) checkWritableVolumes(volumeReplicas map[uint32][]*Vo
 		if passes == 2 {
 			passes = 1 // a single pair is already synced until nothing changes
 		}
+		// A pair that failed may be repaired by a later pass: the last one counts.
+		var failed error
 		for pass := 1; pass <= passes; pass++ {
-			if modified := vcd.syncWritableReplicas(slices.Clone(writableReplicas), pass == 1); !modified {
+			var modified bool
+			if modified, failed = vcd.syncWritableReplicas(slices.Clone(writableReplicas), pass == 1); !modified {
 				break
 			}
+		}
+		if failed != nil {
+			vcd.ewg.AddErrorf("%w", failed)
 		}
 	}
 
@@ -206,8 +212,10 @@ func (vcd *volumeCheckDisk) checkWritableVolumes(volumeReplicas map[uint32][]*Vo
 }
 
 // syncWritableReplicas syncs the replicas of a volume, sorted by file count, pair by pair. It returns whether one
-// was modified. Once one was, the file counts no longer tell which pairs may be skipped.
-func (vcd *volumeCheckDisk) syncWritableReplicas(replicas []*VolumeReplica, maySkip bool) (modified bool) {
+// was modified, and the pairs that failed. Once one was modified, the file counts no longer tell which pairs may be
+// skipped.
+func (vcd *volumeCheckDisk) syncWritableReplicas(replicas []*VolumeReplica, maySkip bool) (modified bool, err error) {
+	var errs []error
 	for len(replicas) >= 2 {
 		a, b := replicas[0], replicas[1]
 		if maySkip && !modified {
@@ -225,7 +233,9 @@ func (vcd *volumeCheckDisk) syncWritableReplicas(replicas []*VolumeReplica, mayS
 		synced, err := vcd.syncTwoReplicas(a, b, true)
 		modified = modified || synced
 		if err != nil {
-			vcd.write("failed to sync volumes %d on %s and %s: %v", a.info.Id, a.location.dataNode.Id, b.location.dataNode.Id, err)
+			err = fmt.Errorf("failed to sync volumes %d on %s and %s: %w", a.info.Id, a.location.dataNode.Id, b.location.dataNode.Id, err)
+			vcd.write("%v", err)
+			errs = append(errs, err)
 		} else if synced {
 			vcd.write("synced %s and %s for volume %d", a.location.dataNode.Id, b.location.dataNode.Id, a.info.Id)
 		}
@@ -237,7 +247,7 @@ func (vcd *volumeCheckDisk) syncWritableReplicas(replicas []*VolumeReplica, mayS
 			replicas = replicas[1:]
 		}
 	}
-	return modified
+	return modified, errors.Join(errs...)
 }
 
 // makeVolumeWritable flags a volume replica as writable. putBack returns it to the read-only mark it had.
@@ -371,7 +381,7 @@ func (vcd *volumeCheckDisk) vacuumRecord(replica *VolumeReplica) (revision uint3
 // getVolumeStatusFileCount retrieves the current file count and deleted file count
 // from a volume server via gRPC.
 func (vcd *volumeCheckDisk) getVolumeStatusFileCount(vid uint32, dn *master_pb.DataNodeInfo) (totalFileCount, deletedFileCount uint64, err error) {
-	err = operation.WithVolumeServerClient(false, pb.NewServerAddressWithGrpcPort(dn.Id, int(dn.GrpcPort)), vcd.grpcDialOption(), func(volumeServerClient volume_server_pb.VolumeServerClient) error {
+	err = operation.WithVolumeServerClient(false, pb.NewServerAddressFromDataNode(dn), vcd.grpcDialOption(), func(volumeServerClient volume_server_pb.VolumeServerClient) error {
 		resp, reqErr := volumeServerClient.VolumeStatus(context.Background(), &volume_server_pb.VolumeStatusRequest{
 			VolumeId: uint32(vid),
 		})

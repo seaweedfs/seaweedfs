@@ -14,16 +14,20 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	icebergmanifest "github.com/apache/iceberg-go"
 	"github.com/gorilla/mux"
 	"github.com/linkedin/goavro/v2"
+	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/twmb/avro"
 	"github.com/twmb/avro/ocf"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -454,8 +458,10 @@ func TestRepairSkipsManifestsThatExpand(t *testing.T) {
 	if _, _, err := newManifestRepair(store, relTableLocation).repairManifestList(context.Background(), list); err == nil || !strings.Contains(err.Error(), "unsupported default") {
 		t.Errorf("repairManifestList: %v", err)
 	}
-	if _, _, err := repairManifest(file.Bytes(), relTableLocation, 0); err == nil || !strings.Contains(err.Error(), "unsupported default") {
-		t.Errorf("repairManifest: %v", err)
+	store.files[list] = manifestListNaming(t, relTableLocation+"/metadata/m.avro")
+	store.files[relTableLocation+"/metadata/m.avro"] = file.Bytes()
+	if _, _, err := newManifestRepair(store, relTableLocation).repairManifestList(context.Background(), list); err == nil || !strings.Contains(err.Error(), "m.avro: avro schema: unsupported default") {
+		t.Errorf("repairManifestList with a manifest that expands: %v", err)
 	}
 }
 
@@ -545,12 +551,13 @@ func TestRepairHandlesEachFileOnce(t *testing.T) {
 		t.Fatal("nothing was repaired")
 	}
 	slices.Sort(store.loads)
-	want := []string{"a.avro", "b.avro", "c.avro", "d.avro", "m1.avro", "m2.avro", "m3.avro", "missing.avro"}
+	// A list is read again once its manifests are repaired.
+	want := []string{"a.avro", "a.avro", "b.avro", "c.avro", "c.avro", "d.avro", "m1.avro", "m2.avro", "m3.avro", "missing.avro"}
 	for i := range want {
 		want[i] = dir + want[i]
 	}
 	if !slices.Equal(store.loads, want) {
-		t.Errorf("loaded %v, want each file once", store.loads)
+		t.Errorf("loaded %v, want %v", store.loads, want)
 	}
 	if store.saves != 5 {
 		t.Errorf("saved %d files, want two lists and three manifests", store.saves)
@@ -670,6 +677,262 @@ func TestFailedCommitRemovesRepairedFiles(t *testing.T) {
 			}
 			if len(left) != tc.left {
 				t.Errorf("%d repaired files are left, want %d: %v", len(left), tc.left, left)
+			}
+		})
+	}
+}
+
+// sharedManifestStore is a store for several commits at once. It records how
+// many files they use at the same time.
+type sharedManifestStore struct {
+	*fakeManifestStore
+	mu     sync.Mutex
+	inUse  int
+	maxUse int
+	onLoad func()
+	// endless counts the calls that could keep a slot for good.
+	endless int
+}
+
+func (c *sharedManifestStore) checkDeadline(ctx context.Context) {
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > maxFileRepairTime {
+		c.endless++
+	}
+}
+
+func (c *sharedManifestStore) loadFile(ctx context.Context, location string) ([]byte, map[string][]byte, error) {
+	c.mu.Lock()
+	c.checkDeadline(ctx)
+	c.inUse++
+	c.maxUse = max(c.maxUse, c.inUse)
+	c.mu.Unlock()
+	if c.onLoad != nil {
+		c.onLoad()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.inUse--
+	return c.fakeManifestStore.loadFile(ctx, location)
+}
+
+func (c *sharedManifestStore) saveFile(ctx context.Context, location string, data []byte, access map[string][]byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.checkDeadline(ctx)
+	return c.fakeManifestStore.saveFile(ctx, location, data, access)
+}
+
+func TestRepairsShareSlots(t *testing.T) {
+	store := &sharedManifestStore{fakeManifestStore: newFakeManifestStore(), onLoad: func() { time.Sleep(5 * time.Millisecond) }}
+	list := relTableLocation + "/metadata/" + relListName
+	store.files[list] = loadFixture(t, "clickhouse_rel", relListName)
+	store.files[relTableLocation+"/metadata/"+relManifestName] = loadFixture(t, "clickhouse_rel", relManifestName)
+
+	var wg sync.WaitGroup
+	for range 3 * maxConcurrentRepairs {
+		wg.Go(func() {
+			if _, changed, err := newManifestRepair(store, relTableLocation).repairManifestList(context.Background(), list); err != nil || !changed {
+				t.Errorf("repairManifestList: changed=%v err=%v", changed, err)
+			}
+		})
+	}
+	wg.Wait()
+	if store.maxUse > maxConcurrentRepairs {
+		t.Errorf("%d files were repaired at once", store.maxUse)
+	}
+	if store.endless > 0 {
+		t.Errorf("%d reads and writes have no deadline", store.endless)
+	}
+	if !manifestRepairSlots.TryAcquire(maxConcurrentRepairs) {
+		t.Fatal("a repair kept its slot")
+	}
+	manifestRepairSlots.Release(maxConcurrentRepairs)
+}
+
+func TestRepairWaitingForASlotEndsWithTheRequest(t *testing.T) {
+	if err := manifestRepairSlots.Acquire(context.Background(), maxConcurrentRepairs); err != nil {
+		t.Fatal(err)
+	}
+	defer manifestRepairSlots.Release(maxConcurrentRepairs)
+	store := newFakeManifestStore()
+	list := relTableLocation + "/metadata/" + relListName
+	store.files[list] = loadFixture(t, "clickhouse_rel", relListName)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, _, err := newManifestRepair(store, relTableLocation).repairManifestList(ctx, list); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("repairManifestList: %v", err)
+	}
+	if len(store.loads) != 0 {
+		t.Errorf("loaded %v without a slot", store.loads)
+	}
+}
+
+func TestRepairStopsWhenTheListIsReplaced(t *testing.T) {
+	dir := relTableLocation + "/metadata/"
+	for name, manifest := range map[string]string{
+		"by one with another manifest":      dir + "other.avro",
+		"by one with some of its manifests": dir + "m.avro",
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &sharedManifestStore{fakeManifestStore: newFakeManifestStore()}
+			store.files[dir+"m.avro"] = loadFixture(t, "clickhouse_rel", relManifestName)
+			store.files[dir+"m2.avro"] = store.files[dir+"m.avro"]
+			store.files[dir+"list.avro"] = manifestListNaming(t, dir+"m.avro", dir+"m2.avro")
+			replacement := manifestListNaming(t, manifest)
+			store.onLoad = func() {
+				if len(store.loads) == 1 {
+					store.files[dir+"list.avro"] = replacement
+				}
+			}
+			repair := newManifestRepair(store, relTableLocation)
+			if location, changed, err := repair.repairManifestList(context.Background(), dir+"list.avro"); err == nil || changed || location != dir+"list.avro" {
+				t.Errorf("repairManifestList = %s, %v, %v", location, changed, err)
+			}
+			repair.keep()
+			repair.discard(context.Background())
+			if len(store.saved) != 0 {
+				t.Errorf("%d files are left", len(store.saved))
+			}
+		})
+	}
+}
+
+func TestRepairLimitsTheManifestsOfACommit(t *testing.T) {
+	dir := relTableLocation + "/metadata/"
+	store := newFakeManifestStore()
+	store.files[dir+"m.avro"] = loadFixture(t, "clickhouse_rel", relManifestName)
+	store.files[dir+"small.avro"] = manifestListNaming(t, dir+"m.avro")
+	names := make([]string, maxListedManifestBytes/listedManifestCost)
+	for i := range names {
+		names[i] = fmt.Sprintf("%s%d.avro", dir, i)
+	}
+	store.files[dir+"large.avro"] = manifestListNaming(t, names...)
+
+	repair := newManifestRepair(store, relTableLocation)
+	if _, changed, err := repair.repairManifestList(context.Background(), dir+"small.avro"); err != nil || !changed {
+		t.Fatalf("repairManifestList: changed=%v err=%v", changed, err)
+	}
+	if _, _, err := repair.repairManifestList(context.Background(), dir+"large.avro"); err == nil || !strings.Contains(err.Error(), "too many manifests") {
+		t.Errorf("repairManifestList: %v", err)
+	}
+	if want := []string{dir + "small.avro", dir + "m.avro", dir + "small.avro", dir + "large.avro"}; !slices.Equal(store.loads, want) {
+		t.Errorf("loaded %v, want %v", store.loads, want)
+	}
+}
+
+// oneVolume locates every volume on one server.
+type oneVolume struct {
+	filer_pb.SeaweedFilerClient
+	url string
+}
+
+func (o oneVolume) LookupVolume(_ context.Context, in *filer_pb.LookupVolumeRequest, _ ...grpc.CallOption) (*filer_pb.LookupVolumeResponse, error) {
+	locations := map[string]*filer_pb.Locations{}
+	for _, id := range in.VolumeIds {
+		locations[id] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: o.url}}}
+	}
+	return &filer_pb.LookupVolumeResponse{LocationsMap: locations}, nil
+}
+
+func TestReadFromAHangingVolumeServerEnds(t *testing.T) {
+	finished := make(chan struct{})
+	hanging := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1000")
+		w.Write(make([]byte, 10))
+		w.(http.Flusher).Flush()
+		<-finished
+	}))
+	defer hanging.Close()
+	defer close(finished)
+	files := newMemFiler()
+	files.SeaweedFilerClient = oneVolume{url: strings.TrimPrefix(hanging.URL, "http://")}
+	server := &Server{filerClient: files}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := server.readMetadataEntry(ctx, &filer_pb.Entry{Name: "m.avro", Attributes: &filer_pb.FuseAttributes{FileSize: 1000}, Chunks: []*filer_pb.FileChunk{{FileId: "1,0100000000", Size: 1000, ModifiedTsNs: 1}}})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("readMetadataEntry: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the read goes on after its context has ended")
+	}
+}
+
+// hangingKMS answers nothing until the context of a call or the test ends.
+type hangingKMS struct {
+	kms.KMSProvider
+	finished <-chan struct{}
+}
+
+func (h hangingKMS) wait(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-h.finished:
+		return errors.New("the test has ended")
+	}
+}
+
+func (h hangingKMS) GenerateDataKey(ctx context.Context, _ *kms.GenerateDataKeyRequest) (*kms.GenerateDataKeyResponse, error) {
+	return nil, h.wait(ctx)
+}
+
+func (h hangingKMS) Decrypt(ctx context.Context, _ *kms.DecryptRequest) (*kms.DecryptResponse, error) {
+	return nil, h.wait(ctx)
+}
+
+// encryptingFiler is a filer whose gateway encrypts table files with the KMS.
+type encryptingFiler struct{ *memFiler }
+
+func (encryptingFiler) EncryptTableFile(ctx context.Context, _, _ string, content []byte) ([]byte, func(*filer_pb.Entry) error, error) {
+	_, _, err := s3_sse.CreateSSEKMSEncryptedReaderWithBucketKey(ctx, bytes.NewReader(content), "key", nil, false)
+	return nil, nil, err
+}
+
+func TestManifestOnAHangingKMSEndsWithItsContext(t *testing.T) {
+	finished := make(chan struct{})
+	previous := kms.GetGlobalKMS()
+	kms.SetGlobalKMSProvider(hangingKMS{finished: finished})
+	defer kms.SetGlobalKMSProvider(previous)
+	defer close(finished)
+	key, err := s3_sse.SerializeSSEKMSMetadata(&s3_sse.SSEKMSKey{KeyID: "key", EncryptedDataKey: []byte("wrapped"), IV: make([]byte, s3_constants.AESBlockSize)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := encryptingFiler{newMemFiler()}
+	files.seed(metadataDirPath("lake", "ns/t")+"/m.avro", &filer_pb.Entry{Name: "m.avro", Content: []byte("sealed"), Extended: map[string][]byte{s3_constants.SeaweedFSSSEKMSKey: key}})
+	store := &serverManifestStore{
+		server:        &Server{filerClient: files},
+		tableLocation: "s3://lake/ns/t",
+		mayRead:       func(string, string, map[string][]byte) bool { return true },
+	}
+	for name, call := range map[string]func(ctx context.Context) error{
+		"load": func(ctx context.Context) error {
+			_, _, err := store.loadFile(ctx, "s3://lake/ns/t/metadata/m.avro")
+			return err
+		},
+		"save": func(ctx context.Context) error {
+			return store.saveFile(ctx, "s3://lake/ns/t/metadata/n.avro", []byte("x"), nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- call(ctx) }()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("%s: %v", name, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the KMS call goes on after its context has ended")
 			}
 		})
 	}

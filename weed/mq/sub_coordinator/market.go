@@ -2,6 +2,7 @@ package sub_coordinator
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -55,6 +56,8 @@ type Adjustment struct {
 	partition topic.Partition
 	consumer  ConsumerGroupInstanceId
 	ts        time.Time
+	// the join of the consumer that it is for, or that acked it: void once the consumer has joined again
+	instance *ConsumerGroupInstance
 }
 
 type Market struct {
@@ -139,6 +142,9 @@ func (m *Market) RemoveConsumerInstance(consumerId ConsumerGroupInstanceId) erro
 		return nil
 	}
 	delete(m.consumerInstances, consumerId)
+	m.inflightAdjustments = slices.DeleteFunc(m.inflightAdjustments, func(adjustment *Adjustment) bool {
+		return adjustment.consumer == consumerId
+	})
 
 	for _, partition := range consumer.AssignedPartitions {
 		if partitionSlot, exists := m.partitions[partition]; exists {
@@ -183,6 +189,7 @@ func (m *Market) assignPartitionToConsumer(partition *PartitionSlot) *Adjustment
 			isAssign:  true,
 			partition: partition.Partition,
 			consumer:  bestConsumer.InstanceId,
+			instance:  bestConsumer,
 			ts:        time.Now(),
 		}
 		m.inflightAdjustments = append(m.inflightAdjustments, adjustment)
@@ -201,6 +208,7 @@ func (m *Market) loopBalanceLoad() {
 		case <-ticker.C:
 			if m.hasBalanceRequest {
 				m.hasBalanceRequest = false
+				m.mu.Lock()
 				inflightAdjustments := make([]*Adjustment, 0, len(m.inflightAdjustments))
 				for _, adjustment := range m.inflightAdjustments {
 					if adjustment.ts.Add(m.inflightAdjustmentTTL).After(time.Now()) {
@@ -209,7 +217,6 @@ func (m *Market) loopBalanceLoad() {
 				}
 				m.inflightAdjustments = inflightAdjustments
 
-				m.mu.Lock()
 				adjustments := m.doBalanceLoad()
 				m.mu.Unlock()
 
@@ -301,6 +308,7 @@ func (m *Market) adjustBusyConsumers(averageLoad float32) (adjustments []*Adjust
 				isAssign:  false,
 				partition: consumer.AssignedPartitions[i],
 				consumer:  consumer.InstanceId,
+				instance:  consumer,
 				ts:        adjustTime,
 			}
 			m.inflightAdjustments = append(m.inflightAdjustments, adjustment)
@@ -332,15 +340,15 @@ func (m *Market) adjustUnassignedPartitions() (adjustments []*Adjustment) {
 
 func (m *Market) ConfirmAdjustment(adjustment *Adjustment) {
 	if adjustment.isAssign {
-		m.confirmAssignPartition(adjustment.partition, adjustment.consumer)
+		m.confirmAssignPartition(adjustment.partition, adjustment.consumer, adjustment.instance)
 	} else {
-		m.unassignPartitionSlot(adjustment.partition)
+		m.unassignPartitionSlot(adjustment.partition, adjustment.instance)
 	}
 	glog.V(1).Infof("ConfirmAdjustment %+v", adjustment)
 	m.Status()
 }
 
-func (m *Market) unassignPartitionSlot(partition topic.Partition) {
+func (m *Market) unassignPartitionSlot(partition topic.Partition, ackedBy *ConsumerGroupInstance) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -356,6 +364,10 @@ func (m *Market) unassignPartitionSlot(partition topic.Partition) {
 	}
 
 	consumer := partitionSlot.AssignedTo
+	if ackedBy != nil && ackedBy != consumer {
+		glog.V(0).Infof("partition %+v slot is assigned to another consumer", partition)
+		return
+	}
 	for i, p := range consumer.AssignedPartitions {
 		if p == partition {
 			consumer.AssignedPartitions = append(consumer.AssignedPartitions[:i], consumer.AssignedPartitions[i+1:]...)
@@ -369,7 +381,7 @@ func (m *Market) unassignPartitionSlot(partition topic.Partition) {
 
 }
 
-func (m *Market) confirmAssignPartition(partition topic.Partition, consumerInstanceId ConsumerGroupInstanceId) {
+func (m *Market) confirmAssignPartition(partition topic.Partition, consumerInstanceId ConsumerGroupInstanceId, ackedBy *ConsumerGroupInstance) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -387,6 +399,10 @@ func (m *Market) confirmAssignPartition(partition topic.Partition, consumerInsta
 	consumerInstance, exists := m.consumerInstances[consumerInstanceId]
 	if !exists {
 		glog.V(0).Infof("consumer %+v is not tracked", consumerInstanceId)
+		return
+	}
+	if ackedBy != nil && ackedBy != consumerInstance {
+		glog.V(0).Infof("consumer %+v has joined again", consumerInstanceId)
 		return
 	}
 

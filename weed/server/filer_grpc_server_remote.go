@@ -155,11 +155,18 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 	}
 	remoteLocation.IfMatchEtag = entry.Remote.RemoteETag
 
-	// detect storage option
-	so, err := fs.detectStorageOption(ctx, req.Directory, "", "", 0, "", "", "", "")
+	// The fill serves a read, so it is refused only where the folder itself is
+	// read-only, not for a rule of the objects in it.
+	placementCtx := ctx
+	if !fs.filer.FilerConf.MatchStorageRule(req.Directory).ReadOnly {
+		placementCtx = context.WithValue(ctx, pastReadOnlyKey{}, true)
+	}
+	so, err := fs.detectStorageOption(placementCtx, string(lockPath), "", "", 0, "", "", "", "")
 	if err != nil {
 		return resp, err
 	}
+	// The entry never expires, and with chunks listed nothing fetches them again.
+	so.TtlSeconds = 0
 	assignRequest, altRequest := so.ToAssignRequests(1)
 
 	// adaptive chunk size: target ~32 chunks per file to balance

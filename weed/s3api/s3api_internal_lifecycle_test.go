@@ -931,6 +931,47 @@ func TestLifecycleDelete_NoncurrentNullRewrittenBeforeDeleteSurvives(t *testing.
 	}
 }
 
+// An expiration in an unversioned bucket deletes only the object it checked: one
+// that a PUT wrote since is new and stays.
+func TestLifecycleDelete_UnversionedRewrittenBeforeDeleteSurvives(t *testing.T) {
+	for _, tc := range []struct{ routed, rewritten bool }{{true, true}, {true, false}, {false, true}, {false, false}} {
+		t.Run(fmt.Sprintf("routed=%v/rewritten=%v", tc.routed, tc.rewritten), func(t *testing.T) {
+			s3a, fake, expired := suspendedNullServer(t, tc.routed)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b"})
+			rewrite := func() {
+				if tc.rewritten {
+					fresh := proto.Clone(expired).(*filer_pb.Entry)
+					fresh.Attributes.Mtime = 1_800_000_000
+					fresh.Chunks = []*filer_pb.FileChunk{{FileId: "3,03637037d6", Size: 3}}
+					fake.entries["/buckets/b/obj"] = fresh
+				}
+			}
+			fake.beforeDelete = rewrite
+			fake.txnCheck = func(*filer_pb.ObjectTransactionRequest) { rewrite() }
+			s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) {
+				rewrite()
+				return noopObjectWriteLock{}, nil
+			}
+
+			resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+				Bucket:           "b",
+				ObjectPath:       "obj",
+				ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS,
+				ExpectedIdentity: computeEntryIdentity(expired),
+			})
+			require.NoError(t, err)
+			if !tc.rewritten {
+				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, resp.Outcome, resp.Reason)
+				require.NotContains(t, fake.entries, "/buckets/b/obj")
+				return
+			}
+			require.Contains(t, fake.entries, "/buckets/b/obj", "the new object was deleted")
+			require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, resp.Outcome, resp.Reason)
+			require.Equal(t, "STALE_IDENTITY", resp.Reason)
+		})
+	}
+}
+
 // A null PUT that lands after a suspended expiration validated a named version
 // is neither hidden nor deleted, whether it lands before the null read or
 // before the routed marker commit.

@@ -490,6 +490,9 @@ func (s *Server) handleDeleteVectorBucket(w http.ResponseWriter, r *http.Request
 		catalogErr(w, err)
 		return
 	}
+	if gateway, ok := s.authenticator.(s3tables.BucketActionPruner); ok {
+		gateway.PruneBucketActions(arns.bucket)
+	}
 	writeJSON(w, http.StatusOK, &DeleteVectorBucketResponse{})
 }
 
@@ -589,7 +592,7 @@ func validateVectorPolicy(raw string) error {
 			}
 		}
 		for _, action := range statementActions(stmt.Action) {
-			if service, _, found := strings.Cut(action, ":"); found && service != "s3vectors" {
+			if strings.Contains(action, ":") && !isVectorAction(action) {
 				return fmt.Errorf("invalid policy document: action %q is not enforceable in a vector bucket policy", action)
 			}
 		}
@@ -652,13 +655,18 @@ func policyHasVectorAction(raw string) bool {
 		return false
 	}
 	for _, stmt := range doc.Statement {
-		for _, action := range statementActions(stmt.Action) {
-			if strings.HasPrefix(action, "s3vectors:") {
-				return true
-			}
+		if slices.ContainsFunc(statementActions(stmt.Action), isVectorAction) {
+			return true
 		}
 	}
 	return false
+}
+
+// isVectorAction reports whether an action of a policy is one of s3vectors. The case of its
+// name does not matter to the evaluator.
+func isVectorAction(action string) bool {
+	service, _, found := strings.Cut(action, ":")
+	return found && strings.EqualFold(service, "s3vectors")
 }
 
 func statementActions(spec interface{}) []string {
@@ -716,7 +724,7 @@ func stripVectorActions(raw string) (string, bool) {
 			var actions []string
 			keyDropped := false
 			for _, a := range statementActions(value) {
-				if strings.HasPrefix(a, "s3vectors:") {
+				if isVectorAction(a) {
 					keyDropped = true
 					continue
 				}

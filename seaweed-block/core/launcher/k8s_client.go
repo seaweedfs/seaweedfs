@@ -132,10 +132,10 @@ func (c *KubernetesDeploymentClient) ListBlockVolumeDeployments(ctx context.Cont
 				Name      string            `json:"name"`
 				Namespace string            `json:"namespace"`
 				Labels    map[string]string `json:"labels"`
+				UID       string            `json:"uid"`
+				Version   string            `json:"resourceVersion"`
 			} `json:"metadata"`
-			Spec struct {
-				Replicas *int `json:"replicas"`
-			} `json:"spec"`
+			Spec workloadSpec `json:"spec"`
 		} `json:"items"`
 	}
 	if err := c.doJSON(req, http.StatusOK, &out); err != nil {
@@ -143,12 +143,16 @@ func (c *KubernetesDeploymentClient) ListBlockVolumeDeployments(ctx context.Cont
 	}
 	identities := make([]DeploymentIdentity, 0, len(out.Items))
 	for _, item := range out.Items {
-		identities = append(identities, DeploymentIdentity{
-			Namespace:    item.Metadata.Namespace,
-			Name:         item.Metadata.Name,
-			Labels:       item.Metadata.Labels,
-			SpecReplicas: item.Spec.Replicas,
-		})
+		d := DeploymentIdentity{
+			Namespace:       item.Metadata.Namespace,
+			Name:            item.Metadata.Name,
+			Labels:          item.Metadata.Labels,
+			SpecReplicas:    item.Spec.Replicas,
+			UID:             item.Metadata.UID,
+			ResourceVersion: item.Metadata.Version,
+		}
+		d.ArgsVolume, d.LayoutID = item.Spec.runs()
+		identities = append(identities, d)
 	}
 	return identities, nil
 }
@@ -171,13 +175,35 @@ func (c *KubernetesDeploymentClient) ApplyDeployment(ctx context.Context, manife
 	return c.do(req, http.StatusOK, http.StatusCreated)
 }
 
+// DeleteDeployment deletes the Deployment only as it was listed: the same one
+// (UID), and not changed since (version), as it can run another volume by then.
+// Without both, or if the API has others, it is ErrNotTheListed.
 func (c *KubernetesDeploymentClient) DeleteDeployment(ctx context.Context, identity DeploymentIdentity) error {
-	endpoint := c.apiPath(identity.Namespace, "deployments/"+url.PathEscape(identity.Name))
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint.String(), nil)
+	if identity.UID == "" || identity.ResourceVersion == "" {
+		return ErrNotTheListed
+	}
+	body, err := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": map[string]string{"uid": identity.UID, "resourceVersion": identity.ResourceVersion}})
 	if err != nil {
 		return err
 	}
-	return c.do(req, http.StatusOK, http.StatusAccepted, http.StatusNoContent, http.StatusNotFound)
+	endpoint := c.apiPath(identity.Namespace, "deployments/"+url.PathEscape(identity.Name))
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.send(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusAccepted, http.StatusNoContent, http.StatusNotFound:
+		return nil
+	case http.StatusConflict:
+		return ErrNotTheListed
+	}
+	return responseError(resp)
 }
 
 func (c *KubernetesDeploymentClient) apiPath(namespace, resource string) *url.URL {

@@ -364,13 +364,29 @@ func GrpcDial(ctx context.Context, address string, waitForReady bool, opts ...gr
 
 	owners := &bucketOwners{filer: address, opts: opts}
 	options = append(options,
-		grpc.WithChainUnaryInterceptor(owners.unary, interceptClientUnary),
-		grpc.WithChainStreamInterceptor(owners.stream),
+		grpc.WithChainUnaryInterceptor(owners.unary, interceptClientUnary, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+			err := invoker(security.SignForPeer(ctx, address), method, req, reply, cc, opts...)
+			if asked, ok := req.(*master_pb.ListClusterNodesRequest); ok && err == nil && asked.ClientType == filerClientType {
+				for _, node := range reply.(*master_pb.ListClusterNodesResponse).ClusterNodes {
+					NoteListedFiler(ServerAddress(node.Address))
+				}
+			}
+			return err
+		}),
+		grpc.WithChainStreamInterceptor(owners.stream, func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+			return streamer(security.SignForPeer(ctx, address), desc, cc, method, opts...)
+		}),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallSendMsgSize(Max_Message_Size),
 			grpc.MaxCallRecvMsgSize(Max_Message_Size),
 			grpc.WaitForReady(waitForReady),
 		),
+		// Fixed windows, as large as those of the servers, which is also the most that
+		// gRPC lets a window grow to. To find a size by itself, it sends a ping with
+		// the data that it gets, so that each small message, such as an event that
+		// hundreds of clients follow, wakes the server again for the ping of every one.
+		grpc.WithStaticStreamWindowSize(16*1024*1024),
+		grpc.WithStaticConnWindowSize(16*1024*1024),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
 			Time:    GrpcKeepAliveTime,    // client ping server if no activity for this long
 			Timeout: GrpcKeepAliveTimeout, // ping timeout

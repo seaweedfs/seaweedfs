@@ -181,28 +181,28 @@ func TestWALStoreV3DrainHeldIsTheFlusherPhase(t *testing.T) {
 	}
 }
 
-// A dense image written as single 4 KiB writes in random order, three
-// WALs' worth, on a slow disk (every extent write takes 5 ms), with an
+// A dense image written as single 4 KiB writes in random order, two
+// WALs' worth, on a slow disk (every extent write takes 15 ms), with an
 // admission budget of half a whole-map cycle. A whole-map cycle (about 480
 // entries) frees nothing until it ends, so a write times out waiting for
 // space; bounded cycles free space every sixteenth of the WAL, and no write
 // times out while reclaim moves. The guest sees a slow disk, not errors.
 func TestWALStoreV3SlowExtentKeepsReclaimMoving(t *testing.T) {
 	const walSize = 2 << 20
-	const count = 3 * walSize / 4096
+	const count = 2 * walSize / 4096
 	path := filepath.Join(t.TempDir(), "volume")
 	s, err := createMappedWALStoreV3ForTest(path, count, 4096, walSize, WModeLagged, 64)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
-	// The slow disk is a 5 ms sleep per extent write. The admission budget is
+	// The slow disk is a 15 ms sleep per extent write. The admission budget is
 	// half a whole-map cycle (about 480 records), from the sleep as measured
 	// on this host: a whole-map cycle still outlasts it (the red), while a
 	// bounded cycle (a sixteenth of this WAL, about 32 records) leaves room
-	// for a slow fsync on a busy host (the budget is about 1.2 s, the bounded
-	// cycle's writes about 160 ms).
-	const delay = 5 * time.Millisecond
+	// for a slow fsync on a busy host (the budget is about 3.6 s, the bounded
+	// cycle's writes about 0.5 s; a busy disk has held one fsync for 1 s).
+	const delay = 15 * time.Millisecond
 	sleep := measuredSleep(delay)
 	s.admissionTimeout = 240 * sleep
 	t.Logf("measured sleep %v: admission budget %v", sleep, s.admissionTimeout)

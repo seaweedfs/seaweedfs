@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -38,7 +39,7 @@ func setupAWSManagedKMSKey(t *testing.T) string {
 
 func requireSSEKMSPlaintext(t *testing.T, ciphertext []byte, sseKey *SSEKMSKey, want string) {
 	t.Helper()
-	decrypted, err := CreateSSEKMSDecryptedReader(bytes.NewReader(ciphertext), sseKey)
+	decrypted, err := CreateSSEKMSDecryptedReader(context.Background(), bytes.NewReader(ciphertext), sseKey)
 	require.NoError(t, err)
 	plaintext, err := io.ReadAll(decrypted)
 	require.NoError(t, err)

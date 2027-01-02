@@ -150,7 +150,7 @@ func TestMaybeDecryptReader_Plaintext(t *testing.T) {
 	entry := &filer_pb.Entry{}
 	reader := bytes.NewReader(content)
 
-	got, err := MaybeDecryptReader(reader, entry, nil)
+	got, err := MaybeDecryptReader(context.Background(), reader, entry, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -167,7 +167,7 @@ func TestMaybeDecryptReader_NilEntry(t *testing.T) {
 	content := []byte("hello")
 	reader := bytes.NewReader(content)
 
-	got, err := MaybeDecryptReader(reader, nil, nil)
+	got, err := MaybeDecryptReader(context.Background(), reader, nil, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -188,7 +188,7 @@ func TestMaybeDecryptReader_SSEC_Error(t *testing.T) {
 	}
 	reader := bytes.NewReader([]byte("data"))
 
-	_, err := MaybeDecryptReader(reader, entry, nil)
+	_, err := MaybeDecryptReader(context.Background(), reader, entry, nil)
 	if err == nil {
 		t.Fatal("expected error for SSE-C")
 	}
@@ -198,7 +198,7 @@ func TestMaybeDecryptContent_Plaintext(t *testing.T) {
 	content := []byte("hello world")
 	entry := &filer_pb.Entry{}
 
-	got, err := MaybeDecryptContent(content, entry)
+	got, err := MaybeDecryptContent(context.Background(), content, entry)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -209,7 +209,7 @@ func TestMaybeDecryptContent_Plaintext(t *testing.T) {
 
 func TestMaybeDecryptContent_NilEntry(t *testing.T) {
 	content := []byte("data")
-	got, err := MaybeDecryptContent(content, nil)
+	got, err := MaybeDecryptContent(context.Background(), content, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -219,7 +219,7 @@ func TestMaybeDecryptContent_NilEntry(t *testing.T) {
 }
 
 func TestMaybeDecryptContent_Empty(t *testing.T) {
-	got, err := MaybeDecryptContent(nil, &filer_pb.Entry{})
+	got, err := MaybeDecryptContent(context.Background(), nil, &filer_pb.Entry{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -235,7 +235,7 @@ func TestMaybeDecryptContent_SSEC_Error(t *testing.T) {
 		},
 	}
 
-	_, err := MaybeDecryptContent([]byte("data"), entry)
+	_, err := MaybeDecryptContent(context.Background(), []byte("data"), entry)
 	if err == nil {
 		t.Fatal("expected error for SSE-C")
 	}
@@ -249,7 +249,7 @@ func TestMaybeDecryptContent_MixedExtended_Error(t *testing.T) {
 		},
 	}
 
-	_, err := MaybeDecryptContent([]byte("data"), entry)
+	_, err := MaybeDecryptContent(context.Background(), []byte("data"), entry)
 	if err == nil {
 		t.Fatal("expected error for conflicting SSE metadata")
 	}
@@ -337,7 +337,7 @@ func TestMaybeDecryptReader_SSES3(t *testing.T) {
 	}
 
 	// Test full path: MaybeDecryptReader → decryptSSES3 → DeserializeSSES3Metadata → CreateSSES3DecryptedReader
-	decrypted, err := MaybeDecryptReader(bytes.NewReader(ciphertext), entry, nil)
+	decrypted, err := MaybeDecryptReader(context.Background(), bytes.NewReader(ciphertext), entry, nil)
 	if err != nil {
 		t.Fatalf("MaybeDecryptReader: %v", err)
 	}
@@ -394,7 +394,7 @@ func TestMaybeDecryptReader_SSES3ChunksWithOwnKeys(t *testing.T) {
 			s3_constants.SeaweedFSSSES3Key: first.SseMetadata,
 		},
 	}
-	decrypted, err := MaybeDecryptReader(bytes.NewReader(append(firstCipher, secondCipher...)), entry, nil)
+	decrypted, err := MaybeDecryptReader(context.Background(), bytes.NewReader(append(firstCipher, secondCipher...)), entry, nil)
 	if err != nil {
 		t.Fatalf("MaybeDecryptReader: %v", err)
 	}
@@ -422,7 +422,7 @@ func TestMaybeDecryptReader_SSES3ChunksWithOwnKeys(t *testing.T) {
 	lookup := func(_ context.Context, fileId string) ([]string, error) {
 		return []string{srv.URL + "/" + fileId}, nil
 	}
-	decrypted, err = MaybeDecryptReader(bytes.NewReader(append(firstCipher, secondCipher...)), folded, lookup)
+	decrypted, err = MaybeDecryptReader(context.Background(), bytes.NewReader(append(firstCipher, secondCipher...)), folded, lookup)
 	if err != nil {
 		t.Fatalf("MaybeDecryptReader with a manifest: %v", err)
 	}
@@ -432,7 +432,7 @@ func TestMaybeDecryptReader_SSES3ChunksWithOwnKeys(t *testing.T) {
 
 	// A short last chunk must fail the copy, even when no reader follows it.
 	truncated := append(bytes.Clone(firstCipher), secondCipher[:len(secondCipher)-1]...)
-	decrypted, err = MaybeDecryptReader(bytes.NewReader(truncated), entry, nil)
+	decrypted, err = MaybeDecryptReader(context.Background(), bytes.NewReader(truncated), entry, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -445,14 +445,14 @@ func TestMaybeDecryptReader_SSES3ChunksWithOwnKeys(t *testing.T) {
 	entry.Extended[s3_constants.MountSSES3LayoutKey] = []byte("tracked")
 	metadata := second.SseMetadata
 	second.SseMetadata = nil
-	if _, err := MaybeDecryptReader(bytes.NewReader(nil), entry, nil); err == nil {
+	if _, err := MaybeDecryptReader(context.Background(), bytes.NewReader(nil), entry, nil); err == nil {
 		t.Error("accepted a tracked layout with missing chunk metadata")
 	}
 	second.SseMetadata = metadata
 
 	second.Offset++
 	stored := slices.Concat(firstCipher, []byte{0}, secondCipher)
-	decrypted, err = MaybeDecryptReader(bytes.NewReader(stored), entry, nil)
+	decrypted, err = MaybeDecryptReader(context.Background(), bytes.NewReader(stored), entry, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -494,7 +494,7 @@ func TestMaybeDecryptContent_SSES3(t *testing.T) {
 	}
 
 	// Test full path: MaybeDecryptContent → MaybeDecryptReader → decryptSSES3
-	result, err := MaybeDecryptContent(ciphertext, entry)
+	result, err := MaybeDecryptContent(context.Background(), ciphertext, entry)
 	if err != nil {
 		t.Fatalf("MaybeDecryptContent: %v", err)
 	}
@@ -582,7 +582,7 @@ func TestMaybeDecryptReader_SSEKMS(t *testing.T) {
 
 	// Test MaybeDecryptReader
 	reader := bytes.NewReader(ciphertext)
-	decrypted, err := MaybeDecryptReader(reader, entry, nil)
+	decrypted, err := MaybeDecryptReader(context.Background(), reader, entry, nil)
 	if err != nil {
 		t.Fatalf("MaybeDecryptReader: %v", err)
 	}
@@ -638,7 +638,7 @@ func TestMaybeDecryptContent_SSEKMS(t *testing.T) {
 		},
 	}
 
-	result, err := MaybeDecryptContent(ciphertext, entry)
+	result, err := MaybeDecryptContent(context.Background(), ciphertext, entry)
 	if err != nil {
 		t.Fatalf("MaybeDecryptContent: %v", err)
 	}

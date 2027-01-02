@@ -111,7 +111,6 @@ func TestReloadWhiteList(t *testing.T) {
 		_, err := WhiteListSetting(fresh)
 		require.ErrorContains(t, err, "guard.white_list")
 	}
-	start(nil)
 	reload("[guard]\nwhite_list = []\n")
 	requireAdmitted(everyone...)
 	start(nil)

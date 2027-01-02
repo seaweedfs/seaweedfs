@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,9 +35,14 @@ type remoteCacheMaster struct {
 	reuseManifestMaster
 	volume   pb.ServerAddress
 	grpcPort int
+	diskType atomic.Value // of the last assign
 }
 
-func (m *remoteCacheMaster) Assign(context.Context, *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
+func (m *remoteCacheMaster) Assign(_ context.Context, req *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
+	m.diskType.Store(req.DiskType)
+	if req.Ttl != "" {
+		return &master_pb.AssignResponse{Error: "a volume that expires, ttl " + req.Ttl}, nil
+	}
 	id := m.next.Add(1)
 	return &master_pb.AssignResponse{
 		Fid:      fmt.Sprintf("%d,%x%08x", id, id, 0xc0de),
@@ -119,6 +125,9 @@ func TestCacheRemoteObjectLogTsNsAcrossClockStep(t *testing.T) {
 	require.NotNil(t, resp.MetadataEvent, "cache commit logged no event")
 	require.Greater(t, resp.LogTsNs, floor, "fence below the log floor")
 	require.Less(t, resp.LogTsNs, resp.MetadataEvent.TsNs, "fence not below the commit's event")
+	// A copy of the object onto itself replaces what it got here only.
+	unchanged := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: resp.Entry}
+	require.True(t, clauseSatisfied(unchanged, store.entries["/buckets/b/obj.bin"]), "the answer is not the stored entry")
 }
 
 // remoteStatClient reports every object as present on the remote.
@@ -269,6 +278,50 @@ func TestCacheRemoteObjectChunkSizeLimit(t *testing.T) {
 				next += int64(chunk.Size)
 			}
 			require.Equal(t, tc.remoteSize, next)
+		})
+	}
+}
+
+// The rule of a bucket, "/buckets/b/", places the objects directly in it too, and
+// they can still be read through clients that need the copy when it is read-only.
+func TestCacheRemoteObjectFollowsTheRuleOfItsPath(t *testing.T) {
+	for _, tc := range []struct {
+		name, readOnlyAt string
+		refused          bool
+	}{
+		{name: "writable"},
+		{name: "objects of the folder", readOnlyAt: "/buckets/b/"},
+		{name: "objects of a name", readOnlyAt: "/buckets/b/obj"},
+		{name: "the folder", readOnlyAt: "/buckets/b", refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, store, _ := newRemoteMountTestServer(t)
+			fs.option.DiskType = "ssd"
+			require.NoError(t, fs.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{
+				LocationPrefix: "/buckets/b/",
+				DiskType:       "hdd",
+			}))
+			if tc.readOnlyAt != "" {
+				conf := &filer_pb.FilerConf_PathConf{LocationPrefix: tc.readOnlyAt, ReadOnly: true}
+				if tc.readOnlyAt == "/buckets/b/" {
+					conf.DiskType = "hdd"
+				}
+				require.NoError(t, fs.filer.FilerConf.AddLocationConf(conf))
+			}
+			master := startRemoteCacheCluster(t, fs, remoteCacheVolume{})
+
+			obj := remoteOnlyFileEntry("/buckets/b/obj.bin")
+			store.entries[string(obj.FullPath)] = obj
+
+			_, err := fs.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
+				Directory: "/buckets/b", Name: "obj.bin",
+			})
+			if tc.refused {
+				require.ErrorContains(t, err, filer_pb.ErrReadOnly.Error())
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "hdd", master.diskType.Load(), "disk type the chunks were assigned on")
 		})
 	}
 }

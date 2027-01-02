@@ -335,6 +335,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	entry, err := s3a.resolveCopySourceEntry(srcBucket, srcObject, srcVersionId, srcVersioningState)
+	storedSource := cloneProtoEntry(entry) // the copy changes entry, for one to read a manifest
 	entry = prefixObjectSource(entry, srcObject)
 	sameDestination := srcBucket == dstBucket && srcObject == dstObject
 	if srcVersionId == "" || srcVersionId == "null" {
@@ -428,7 +429,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
-		entry, remoteOnly = cachedEntry, false
+		entry, storedSource, remoteOnly = cachedEntry, cloneProtoEntry(cachedEntry), false
 		if err := s3a.validateConditionalCopyHeaders(r, entry); err != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, err)
 			return
@@ -562,7 +563,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 				return s3err.ErrNone
 			}
 			var finErr error
-			dstVersionId, etag, logTsNs, finErr = s3a.finalizeCopyDestination("", dstBucket, dstObject, dstVersioningState, updatedEntry, nil, replaceGuard{replaced: entryUnchanged(rawEntry)})
+			dstVersionId, etag, logTsNs, finErr = s3a.finalizeCopyDestination(context.WithoutCancel(r.Context()), "", dstBucket, dstObject, dstVersioningState, updatedEntry, nil, replaceGuard{replaced: entryUnchanged(rawEntry)})
 			if errors.Is(finErr, errReplacedEntryChanged) {
 				return s3err.ErrConditionalRequestConflict
 			}
@@ -714,7 +715,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			keepAlive.writeErrorHeaders(errCode, func(h http.Header) { h.Set("Retry-After", "5") })
 			return
 		}
-		entry = cachedEntry
+		entry, storedSource = cachedEntry, cloneProtoEntry(cachedEntry)
 		if err := s3a.validateConditionalCopyHeaders(r, entry); err != s3err.ErrNone {
 			keepAlive.writeError(err)
 			return
@@ -850,6 +851,10 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		if guard, errCode = s3a.mayReplace(replace, checkAgain); errCode != s3err.ErrNone {
 			return errCode
 		}
+		if replacesSource {
+			// What was written since the source was read stays.
+			guard.replaced = entryUnchanged(storedSource)
+		}
 		return s3a.checkConditionalHeaders(r, dstBucket, dstObject)
 	}
 	commit := func() s3err.ErrorCode {
@@ -861,15 +866,21 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			delete(dstEntry.Extended, s3_constants.ExtRetentionUntilDateKey)
 			if err := s3a.applyBucketDefaultRetention(dstBucket, dstEntry); err != nil {
 				glog.Errorf("CopyObjectHandler: default retention for %s/%s: %v", dstBucket, dstObject, err)
+				if errors.Is(err, filer_pb.ErrBucketDeleted) {
+					return s3err.ErrNoSuchBucket
+				}
 				return s3err.ErrInternalError
 			}
 		}
 		var finalizeErr error
-		dstVersionId, etag, logTsNs, finalizeErr = s3a.finalizeCopyDestination(owner, dstBucket, dstObject, dstVersioningState, dstEntry, cond, guard)
+		dstVersionId, etag, logTsNs, finalizeErr = s3a.finalizeCopyDestination(context.WithoutCancel(r.Context()), owner, dstBucket, dstObject, dstVersioningState, dstEntry, cond, guard)
 		if errors.Is(finalizeErr, errReplacedEntryChanged) || guard.isSet() && errors.Is(finalizeErr, errObjectPrecondition) {
 			// Either the request's condition failed or the guard.
 			if errCode := s3a.checkConditionalHeaders(r, dstBucket, dstObject); errCode != s3err.ErrNone {
 				return errCode
+			}
+			if replacesSource {
+				return s3err.ErrConditionalRequestConflict
 			}
 			replacedChanged = true
 			return s3err.ErrServiceUnavailable
@@ -880,7 +891,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		if errors.Is(finalizeErr, errLatestVersionChanged) {
 			return s3err.ErrConditionalRequestConflict
 		}
-		writeAttempted = !errors.Is(finalizeErr, errCopyVersionLookup) && !errors.Is(finalizeErr, filer_pb.ErrExistingIsDirectory)
+		writeAttempted = !errors.Is(finalizeErr, errCopyVersionLookup) && !errors.Is(finalizeErr, filer_pb.ErrExistingIsDirectory) && !errors.Is(finalizeErr, filer_pb.ErrBucketDeleted)
 		if finalizeErr != nil {
 			return filerErrorToS3Error(finalizeErr)
 		}
@@ -1039,7 +1050,7 @@ var errCopyVersionLookup = errors.New("look up destination version format before
 // versioning is suspended, cond must hold on the current object there, and so must
 // guard. It returns the filer's stamp of the commit, 0 when the write path does not
 // return one.
-func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucket, dstObject, dstVersioningState string, dstEntry *filer_pb.Entry, cond *filer_pb.WriteCondition, guard replaceGuard) (versionId string, etag string, logTsNs int64, err error) {
+func (s3a *S3ApiServer) finalizeCopyDestination(ctx context.Context, owner pb.ServerAddress, dstBucket, dstObject, dstVersioningState string, dstEntry *filer_pb.Entry, cond *filer_pb.WriteCondition, guard replaceGuard) (versionId string, etag string, logTsNs int64, err error) {
 	normalizedObject := s3_constants.NormalizeObjectKey(dstObject)
 	dstPath := util.FullPath(fmt.Sprintf("%s/%s", s3a.bucketDir(dstBucket), normalizedObject))
 	dstDir, dstName := dstPath.DirAndName()
@@ -1086,7 +1097,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 						Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: versionsEntry,
 					}}}
 				}
-				resp, err := s3a.routedPut(owner, s3a.objectRouteKey(dstBucket, normalizedObject), string(dstPath), versionsDir+"/"+versionEntry.Name, versionEntry, request, conditionKey, altKey, altKey != "", latestGuard, versionsDir, []*filer_pb.ObjectMutation{
+				resp, err := s3a.routedPut(ctx, owner, s3a.objectRouteKey(dstBucket, normalizedObject), string(dstPath), versionsDir+"/"+versionEntry.Name, versionEntry, request, conditionKey, altKey, altKey != "", latestGuard, versionsDir, []*filer_pb.ObjectMutation{
 					s3a.latestPointerRecompute(dstBucket, normalizedObject, useInvertedFormat, "", true),
 				})
 				if owner == "" && status.Code(err) == codes.Unimplemented {
@@ -1119,12 +1130,12 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 			}
 		}
 
-		if err = s3a.mkFile(s3a.bucketDir(dstBucket), versionObjectPath, dstEntry.Chunks, func(entry *filer_pb.Entry) {
+		if err = s3a.mkFile(ctx, s3a.bucketDir(dstBucket), versionObjectPath, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
 		}); err != nil {
 			return "", "", 0, err
 		}
-		if err = s3a.updateLatestVersionInDirectory(dstBucket, normalizedObject, versionId, versionFileName, dstEntry); err != nil {
+		if err = s3a.updateLatestVersionInDirectory(ctx, dstBucket, normalizedObject, versionId, versionFileName, dstEntry); err != nil {
 			if rollbackErr := s3a.rollbackCopyVersion(dstBucket, versionObjectPath); rollbackErr != nil {
 				glog.Errorf("CopyObjectHandler: failed to rollback version %s for %s/%s after latest pointer update error: %v", versionId, dstBucket, normalizedObject, rollbackErr)
 			}
@@ -1145,7 +1156,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 		}
 		// Without cond, which the gateway has checked on the current version.
 		request, conditionKey, altKey := guard.inRequest(nil, "")
-		if logTsNs, err = s3a.writeMultipartObject(owner, s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
+		if logTsNs, err = s3a.writeMultipartObject(ctx, owner, s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
 		}, &uploadRemovalTxn{conditionKey: conditionKey, putCondition: guard.replaced}, request, altKey, finalize); err != nil {
 			return "", "", 0, replacedEntryError(err)
@@ -1153,7 +1164,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 
 		// A routed write finalized in its transaction.
 		if owner == "" {
-			if err = s3a.finalizeSuspendedNullWrite("", dstBucket, normalizedObject, s3_constants.ExtETagKey, etag); err != nil {
+			if err = s3a.finalizeSuspendedNullWrite(ctx, "", dstBucket, normalizedObject, s3_constants.ExtETagKey, etag); err != nil {
 				glog.Warningf("CopyObjectHandler: failed to retire the null delete marker for %s/%s: %v", dstBucket, normalizedObject, err)
 			}
 		}
@@ -1169,7 +1180,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 		// destination must commit there too — a destination written to the
 		// default filer is invisible to the next copy until replication.
 		request, replaced := joinGuard(cond, guard.replaced)
-		if logTsNs, err = s3a.writeMultipartObject(owner, s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
+		if logTsNs, err = s3a.writeMultipartObject(ctx, owner, s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
 		}, &uploadRemovalTxn{putCondition: replaced}, request, "", nil); err != nil {
 			return "", "", 0, replacedEntryError(err)
@@ -1302,6 +1313,11 @@ func (s3a *S3ApiServer) authorizeCopiedSettings(r *http.Request, bucket, object 
 }
 
 func (s3a *S3ApiServer) canUseMetadataOnlySelfCopy(entry *filer_pb.Entry, r *http.Request, bucket, object string) bool {
+	// The age of an object starts again with a copy, but that of its chunks does
+	// not: with a TTL they would be gone before the object is.
+	if entry.GetAttributes().GetTtlSec() > 0 && len(entry.GetChunks()) > 0 {
+		return false
+	}
 	state := s3a.selfCopyEncryptionState(entry, r, bucket, object)
 	strategy, err := determineEntryCopyStrategy(state, entry, r)
 	if err != nil || strategy != CopyStrategyDirect {
@@ -1718,10 +1734,14 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	upload := s3a.uploadFiler(dstBucket, dstObject)
-	if err := upload.mkFile(uploadDir, partName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
+	if err := upload.mkFile(context.WithoutCancel(r.Context()), uploadDir, partName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 		entry.Attributes = dstEntry.Attributes
 		entry.Extended = dstEntry.Extended
-	}); err != nil {
+	}); errors.Is(err, filer_pb.ErrBucketDeleted) {
+		s3a.deleteCopiedChunks(dstEntry.Chunks)
+		keepAlive.writeError(s3err.ErrNoSuchBucket)
+		return
+	} else if err != nil {
 		keepAlive.writeError(s3err.ErrInternalError)
 		return
 	}
@@ -2832,7 +2852,7 @@ func (s3a *S3ApiServer) copyMultipartSSEKMSChunk(chunk *filer_pb.FileChunk, sour
 	}
 
 	// Decrypt the chunk data using the source metadata
-	decryptedReader, decErr := CreateSSEKMSDecryptedReader(bytes.NewReader(encryptedData), sourceSSEKey)
+	decryptedReader, decErr := CreateSSEKMSDecryptedReader(context.Background(), bytes.NewReader(encryptedData), sourceSSEKey)
 	if decErr != nil {
 		return nil, fmt.Errorf("create SSE-KMS decrypted reader: %w", decErr)
 	}
@@ -2853,7 +2873,7 @@ func (s3a *S3ApiServer) copyMultipartSSEKMSChunk(chunk *filer_pb.FileChunk, sour
 
 		// Encrypt with destination key
 		originalSize := len(finalData)
-		encryptedReader, destSSEKey, encErr := CreateSSEKMSEncryptedReaderWithBucketKey(bytes.NewReader(finalData), destKeyID, encryptionContext, bucketKeyEnabled)
+		encryptedReader, destSSEKey, encErr := CreateSSEKMSEncryptedReaderWithBucketKey(context.Background(), bytes.NewReader(finalData), destKeyID, encryptionContext, bucketKeyEnabled)
 		if encErr != nil {
 			return nil, fmt.Errorf("create SSE-KMS encrypted reader: %w", encErr)
 		}
@@ -3259,7 +3279,7 @@ func (s3a *S3ApiServer) copyCrossEncryptionChunk(chunk *filer_pb.FileChunk, sour
 			return nil, fmt.Errorf("failed to deserialize SSE-KMS metadata: %w", err)
 		}
 
-		decryptedReader, decErr := CreateSSEKMSDecryptedReader(bytes.NewReader(encryptedData), sourceSSEKey)
+		decryptedReader, decErr := CreateSSEKMSDecryptedReader(context.Background(), bytes.NewReader(encryptedData), sourceSSEKey)
 		if decErr != nil {
 			return nil, fmt.Errorf("create SSE-KMS decrypted reader: %w", decErr)
 		}
@@ -3334,7 +3354,7 @@ func (s3a *S3ApiServer) copyCrossEncryptionChunk(chunk *filer_pb.FileChunk, sour
 			destKMSEncryptionContext = BuildEncryptionContext(dstBucket, dstPath, destKMSBucketKeyEnabled)
 		}
 
-		encryptedReader, destSSEKey, encErr := CreateSSEKMSEncryptedReaderWithBucketKey(bytes.NewReader(finalData), destKMSKeyID, destKMSEncryptionContext, destKMSBucketKeyEnabled)
+		encryptedReader, destSSEKey, encErr := CreateSSEKMSEncryptedReaderWithBucketKey(context.Background(), bytes.NewReader(finalData), destKMSKeyID, destKMSEncryptionContext, destKMSBucketKeyEnabled)
 		if encErr != nil {
 			return nil, fmt.Errorf("create SSE-KMS encrypted reader: %w", encErr)
 		}
@@ -3918,7 +3938,7 @@ func (s3a *S3ApiServer) copyChunkWithSSEKMSReencryption(chunk *filer_pb.FileChun
 		}
 	}
 	if chunkSSEKey != nil {
-		decryptedReader, err := CreateSSEKMSDecryptedReader(bytes.NewReader(chunkData), chunkSSEKey)
+		decryptedReader, err := CreateSSEKMSDecryptedReader(context.Background(), bytes.NewReader(chunkData), chunkSSEKey)
 		if err != nil {
 			return nil, fmt.Errorf("create SSE-KMS decrypted reader: %w", err)
 		}
@@ -3942,7 +3962,7 @@ func (s3a *S3ApiServer) copyChunkWithSSEKMSReencryption(chunk *filer_pb.FileChun
 			encryptionContext = BuildEncryptionContext(bucket, dstPath, bucketKeyEnabled)
 		}
 
-		encryptedReader, destSSEKey, err := CreateSSEKMSEncryptedReaderWithBucketKey(bytes.NewReader(finalData), destKeyID, encryptionContext, bucketKeyEnabled)
+		encryptedReader, destSSEKey, err := CreateSSEKMSEncryptedReaderWithBucketKey(context.Background(), bytes.NewReader(finalData), destKeyID, encryptionContext, bucketKeyEnabled)
 		if err != nil {
 			return nil, fmt.Errorf("create SSE-KMS encrypted reader: %w", err)
 		}
@@ -4258,7 +4278,7 @@ func (s3a *S3ApiServer) decryptInlineContent(entry *filer_pb.Entry, srcSSEC, src
 		}
 
 		// Decrypt content
-		decryptedReader, err := CreateSSEKMSDecryptedReader(bytes.NewReader(content), sseKey)
+		decryptedReader, err := CreateSSEKMSDecryptedReader(context.Background(), bytes.NewReader(content), sseKey)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create SSE-KMS decrypted reader: %w", err)
 		}
@@ -4340,7 +4360,7 @@ func (s3a *S3ApiServer) encryptInlineContent(content []byte, dstBucket, dstObjec
 
 		// Encrypt content
 		encryptedReader, sseKey, err := CreateSSEKMSEncryptedReaderWithBucketKey(
-			bytes.NewReader(content), keyID, encryptionContext, bucketKeyEnabled)
+			context.Background(), bytes.NewReader(content), keyID, encryptionContext, bucketKeyEnabled)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create SSE-KMS encrypted reader: %w", err)
 		}

@@ -77,8 +77,25 @@ replicas running and logs `has replicas in Kubernetes and no record here` once
 for each volume. Until it runs on its own directory again, no host can attach
 those volumes, they have no failover, and no replica of a new volume starts.
 Never start it on an older copy of the directory
-([why](../../docs/volume-lifecycle.md#do-not)): for a volume that is in the copy
-it takes the replicas of that time for the right ones, and ends the others.
+([why](../../docs/volume-lifecycle.md#do-not)). It ends no replica then, but it
+can hand out epochs that were already used.
+
+Blockmaster ends a replica only after it has deleted that volume itself, since it
+started. Any other Deployment that is not planned stays, is named in the log once,
+and until it is gone no replica of any volume starts. What to do about it:
+
+- Blockmaster runs on a wrong, empty or older directory: start it on the
+  directory that has the volumes.
+- The volume was deleted, but just before blockmaster stopped, or while it had no
+  record of it, or the volume was from before there was a `--layout-id`: delete
+  the Deployment.
+- The volume has a record, but not this replica, for example after it was moved:
+  look first where it runs now. Delete the Deployment only if it is not the one in
+  use.
+
+It looks only at the namespace of the release (`--launcher-namespace`). To
+change it, stop blockmaster, move or delete the old Deployments, and start it with
+the new one: a new volume can get their ports.
 
 Install into the namespace that holds the TLS Secrets:
 
@@ -92,6 +109,12 @@ when set, blockvolume `data_addr` and NVMe/TCP or iSCSI publish targets use
 that address while `ctrl_addr` remains on `internalIP`. Use
 `frontendNetworkClass: 100gbe_tcp` for a TCP frontend on the lab 100GbE data
 network.
+
+`totalBytes` is the size of the node's storage pool, 1 GiB by default. A volume
+larger than that gets no replica on the node: its PVC is Bound and its pod does
+not start. `freeBytes` is `totalBytes` when you do not set it; if your values
+have both, raise both. `freeBytes: 0` keeps new volumes off the node. The chart does not compare either with the node's disk,
+and volumes do not use them up.
 
 The source-gated NVMe/RDMA path is explicit and remains off by default:
 
@@ -291,5 +314,16 @@ ephemeral state to a state path.
   directory and that no file in it has a second name elsewhere, and give the
   files to 65532:65532.
 - Dynamic node discovery/onboarding is not yet handled by this chart. For now,
-  update `blockNodes` and run `helm upgrade`.
+  first check, on blockmaster's node, that the directory of
+  `blockmaster.stateHostPath` is there and holds the state of this blockmaster;
+  its disk may not be mounted, or the node may have been replaced. Then update
+  `blockNodes` and run `helm upgrade`, with `blockmaster.stateHostPath` and
+  `blockmaster.nodeSelector` as they are now. blockmaster reads `blockNodes` only at its
+  start, and an upgrade that changes nothing else does not start it again; one
+  with another image or other settings of blockmaster does. If the upgrade did
+  not start it again, do that yourself:
+  `kubectl -n <namespace> rollout restart deployment/sw-blockmaster`. With
+  `blockmaster.stateHostPath: ""` a restart loses the volumes. A node that you
+  take out of the list stays known to blockmaster: its volumes stay, and new ones
+  can still go to it.
 - Operator-managed node discovery, repair, and upgrade flows are future work.

@@ -142,11 +142,6 @@ func (fs *FilerServer) PostHandler(w http.ResponseWriter, r *http.Request, conte
 		return
 	}
 
-	// When DiskType is empty,use filer's -disk
-	if so.DiskType == "" {
-		so.DiskType = fs.option.DiskType
-	}
-
 	if util.IsEqualOrUnder(r.URL.Path, filer.DirectoryEtcRoot) {
 		so.SaveInside = true
 	}
@@ -225,7 +220,7 @@ func (fs *FilerServer) move(ctx context.Context, w http.ResponseWriter, r *http.
 		NewDirectory: newDir,
 		NewName:      newName,
 	}, false, func(ctx context.Context, oldEntry *filer.Entry) error {
-		err := fs.checkRenameWriteOnce(ctx, oldEntry, newPath)
+		err := fs.checkRenameWriteOnce(ctx, oldEntry, newPath, keptWriteOnce)
 		if errors.Is(err, ErrWormEnforced) {
 			failedStatus = http.StatusForbidden
 		} else if err != nil {
@@ -350,7 +345,7 @@ func (fs *FilerServer) detectStorageOption(ctx context.Context, requestURI, qCol
 	rule := rules.MatchStorageRule(requestURI)
 
 	quotaRule, _ := ctx.Value(pastQuotaKey{}).(string)
-	if rule.ReadOnly && (quotaRule == "" || !rules.ReadOnlyOnlyAt(requestURI, quotaRule)) {
+	if rule.ReadOnly && ctx.Value(pastReadOnlyKey{}) == nil && (quotaRule == "" || !rules.ReadOnlyOnlyAt(requestURI, quotaRule)) {
 		// Name the read-only prefix so the caller knows which path is locked and why.
 		// MatchStorageRule leaves LocationPrefix empty when several rules merge; fall back to the request path.
 		prefix := rule.LocationPrefix
@@ -407,7 +402,7 @@ func (fs *FilerServer) detectStorageOption(ctx context.Context, requestURI, qCol
 		Rack:              util.Nvl(rack, rule.Rack, fs.option.Rack),
 		DataNode:          util.Nvl(dataNode, rule.DataNode, fs.option.DataNode),
 		TtlSeconds:        ttlSeconds,
-		DiskType:          util.Nvl(diskType, overlayDisk, rule.DiskType),
+		DiskType:          util.Nvl(diskType, overlayDisk, rule.DiskType, fs.option.DiskType),
 		Fsync:             rule.GetFsync(),
 		VolumeGrowthCount: rule.VolumeGrowthCount,
 		MaxFileNameLength: maxFileNameLength,

@@ -12,6 +12,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/abstract_sql"
+	"github.com/seaweedfs/seaweedfs/weed/security/certreload"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -88,6 +89,7 @@ func (store *MysqlStore) initialize(dsn string, upsertQuery string, enableUpsert
 		UpsertQueryTemplate:    ResolveUpsertQuery(upsertQuery, enableUpsert),
 	}
 	store.SqlGenerator = gen
+	store.LocksReads = true
 
 	store.RetryableErrorCallback = IsRetryableError
 
@@ -131,11 +133,11 @@ func (store *MysqlStore) initialize(dsn string, upsertQuery string, enableUpsert
 		// a typo'd path used to mask broken mTLS setups as confusing handshake
 		// failures.
 		if clientCrtDir != "" || clientKeyDir != "" {
-			cert, err := tls.LoadX509KeyPair(clientCrtDir, clientKeyDir)
+			getClientCert, err := certreload.ClientCertificateFromFiles(clientCrtDir, clientKeyDir)
 			if err != nil {
 				return fmt.Errorf("load mysql client keypair (crt=%s key=%s): %w", clientCrtDir, clientKeyDir, err)
 			}
-			tlsConfig.Certificates = []tls.Certificate{cert}
+			tlsConfig.GetClientCertificate = getClientCert
 		}
 
 		// Set TLS directly on the parsed Config rather than registering a global

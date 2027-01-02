@@ -59,14 +59,14 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 				writeJsonError(w, r, http.StatusBadRequest, multipartReaderErr)
 				return
 			}
-			part1, part1Err := multipartReader.NextPart()
-			if part1Err != nil {
-				writeJsonError(w, r, http.StatusBadRequest, part1Err)
+			part, content, partErr := formFile(multipartReader)
+			if partErr != nil {
+				writeJsonError(w, r, http.StatusBadRequest, partErr)
 				return
 			}
-			defer part1.Close()
-			reader = part1
-			if fileName := part1.FileName(); fileName != "" {
+			defer part.Close()
+			reader = content
+			if fileName := part.FileName(); fileName != "" {
 				archiveName = path.Base(fileName)
 			}
 		}
@@ -122,9 +122,6 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 		}
 		if detectErr != nil {
 			return nil, detectErr
-		}
-		if memberSO.DiskType == "" {
-			memberSO.DiskType = fs.option.DiskType
 		}
 		if util.IsEqualOrUnder(writePath, filer.DirectoryEtcRoot) {
 			memberSO.SaveInside = true

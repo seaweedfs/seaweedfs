@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -101,4 +102,32 @@ func testCommitRefusedAfterAnotherWrite(t *testing.T, store filer.FilerStore) {
 
 	txCtx = begin(read, other)
 	require.NoError(t, store.CommitTransaction(txCtx))
+}
+
+// TestLockedRead checks that an entry looked up under filer.WithLockedRead stays as
+// it is until the transaction ends: a write of it waits.
+func TestLockedRead(t *testing.T, store filer.FilerStore) {
+	ctx := context.Background()
+	const path = util.FullPath("/topics/locked")
+	require.NoError(t, store.InsertEntry(ctx, namedFile(path, 1)))
+	txCtx, err := store.BeginTransaction(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { store.RollbackTransaction(txCtx) })
+	entry, err := store.FindEntry(filer.WithLockedRead(txCtx), path)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), entry.FileSize)
+
+	written := make(chan error, 1)
+	go func() { written <- store.UpdateEntry(ctx, namedFile(path, 2)) }()
+	select {
+	case err := <-written:
+		t.Fatalf("the write did not wait: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	require.NoError(t, store.CommitTransaction(txCtx))
+	require.NoError(t, <-written)
+	entry, err = store.FindEntry(ctx, path)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), entry.FileSize)
+	require.NoError(t, store.DeleteEntry(ctx, path))
 }

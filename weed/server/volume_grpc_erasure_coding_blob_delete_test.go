@@ -87,3 +87,15 @@ func TestVolumeEcBlobDelete_FailedCopyLeavesFirstLive(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, copies[0].IsNeedleDeleted(fileKey), "the first copy recorded a delete another copy failed")
 }
+
+// A server whose shards of the volume moved away has nowhere to record the
+// delete, and must not answer that it did.
+func TestVolumeEcBlobDelete_WithoutTheVolumeFails(t *testing.T) {
+	vs := &VolumeServer{store: newMultiDiskEcScrubStore(t, t.TempDir())}
+	_, err := vs.VolumeEcBlobDelete(context.Background(), &volume_server_pb.VolumeEcBlobDeleteRequest{
+		VolumeId: 904,
+		FileKey:  5,
+		Version:  uint32(needle.Version3),
+	})
+	require.Error(t, err)
+}

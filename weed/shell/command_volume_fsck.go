@@ -8,12 +8,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -56,9 +58,16 @@ type commandVolumeFsck struct {
 	env                       *CommandEnv
 	writer                    io.Writer
 	bucketsPath               string
+	filerEnvs                 []*CommandEnv // one per filer group, to look for orphans
+	otherFilerEnvs            []*CommandEnv // the other filers, which can have metadata logs of their own
 	collection                *string
 	collectionMatcher         *wildcard.CollectionMatcher
 	knownVolumeIds            map[uint32]bool
+	knownCollections          map[uint32]string          // of all volumes, also those this run leaves out
+	metaLogFileKeys           map[uint32]map[uint64]bool // by volume, of the filers read
+	logCollections            map[string]bool            // that running filers keep metadata logs in
+	formerGroups              []filer.FormerFilerGroup   // names that the groups read had before, when purging
+	orphanAppendAtNs          map[string]uint64          // by fid, if there are formerGroups
 	volumeIds                 map[uint32]bool
 	tempFolder                string
 	verbose                   *bool
@@ -122,6 +131,22 @@ func (c *commandVolumeFsck) Help() string {
 	out too, and how many is reported. What a crash loses is what was written
 	last, so after one, check with a short -cutoffTimeAgo.
 
+	All filer groups store their chunks in the same volumes, so step 2 reads the
+	files of every filer group, from one filer of each. A group without a running
+	filer cannot be read: start its filers before -reallyDeleteFromVolume. Volumes
+	that no file refers to and that belong to such a group by the name of their
+	collection are not purged. The filers of a group that have a store each keep
+	metadata logs of their own, which are read from every filer that is running;
+	orphans in their collection, "_meta" or "<filerGroup>__meta" unless configured,
+	are purged only if -collection names it. So are those in the collection with
+	no name, by -collection=` + CollectionDefault + `, if a filer has put some of its logs there.
+	After fs.group.rename the collections of the old name are purged of what was
+	written before the rename, and the rest stays. Only the filers that ran during
+	the rename know the old name: if the one read does not, start the shell with
+	-filer set to one that does.
+	With -findMissingChunksInFiler only the files of
+	the filer group that the shell was started with are checked.
+
 	Step 2 reads the filer from one consistent snapshot when its store supports
 	that (the SQL stores and etcd do), so a file renamed while the filer is being
 	read is still counted and its chunks are not mistaken for orphans. Other
@@ -153,7 +178,7 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	c.findMissingChunksInFiler = fsckCommand.Bool("findMissingChunksInFiler", false, "see \"help volume.fsck\"")
 	c.collection = fsckCommand.String("collection", "", "comma-separated collection names, wildcards, or regex patterns; empty or \"*\" matches all, \""+CollectionDefault+"\" the collection with no name")
 	volumeIds := fsckCommand.String("volumeId", "", "comma separated the volume id; the filer is still read from its root, since a file under any path may reference these volumes")
-	applyPurging := fsckCommand.Bool("reallyDeleteFromVolume", false, "<expert only!> after detection, delete missing data from volumes / delete missing file entries from filer. Currently this only works with default filerGroup.")
+	applyPurging := fsckCommand.Bool("reallyDeleteFromVolume", false, "<expert only!> after detection, delete missing data from volumes / delete missing file entries from filer.")
 	c.forcePurging = fsckCommand.Bool("forcePurging", false, "delete missing data from volumes in one replica used together with applyPurging")
 	purgeAbsent := fsckCommand.Bool("reallyDeleteFilerEntries", false, "<expert only!> delete missing file entries from filer if the corresponding volume is missing for any reason, please ensure all still existing/expected volumes are connected! used together with findMissingChunksInFiler")
 	confirmMissingVolumeDeletion := fsckCommand.Bool("confirmMissingVolumeDeletion", false, "with -reallyDeleteFilerEntries, confirm that the -volumeId volumes the master does not list are retired")
@@ -217,6 +242,7 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 		}
 	}
 	c.env = commandEnv
+	c.filerEnvs, c.otherFilerEnvs = nil, nil
 	c.writer = &lockedWriter{w: writer}
 
 	if c.collectionMatcher, err = wildcard.CompileCollectionMatcher(*c.collection); err != nil {
@@ -224,11 +250,6 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	}
 	if err = printCollectionsWithoutVolumes(commandEnv, c.writer, *c.collection); err != nil {
 		return err
-	}
-
-	c.bucketsPath, err = readFilerBucketsPath(commandEnv)
-	if err != nil {
-		return fmt.Errorf("read filer buckets path: %w", err)
 	}
 
 	// create a temp folder
@@ -325,6 +346,10 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	}
 
 	if *c.findMissingChunksInFiler {
+		c.bucketsPath, err = readFilerBucketsPath(commandEnv)
+		if err != nil {
+			return fmt.Errorf("read filer buckets path: %w", err)
+		}
 		// collect all filer file ids and paths
 
 		var queuePurge func(purgeItem)
@@ -361,6 +386,23 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 		c.purgeEmptyDirectories()
 	} else {
 		// collect all filer file ids
+		if c.filerEnvs, err = commandEnv.filerGroupEnvs(context.Background()); err != nil {
+			return err
+		}
+		if c.otherFilerEnvs, c.logCollections, err = commandEnv.otherFilerEnvs(context.Background(), c.filerEnvs); err != nil {
+			return err
+		}
+		c.formerGroups, c.orphanAppendAtNs = nil, make(map[string]uint64)
+		if *applyPurging {
+			if c.formerGroups, err = formerFilerGroups(context.Background(), c.filerEnvs); err != nil {
+				return err
+			}
+		}
+		if len(c.filerEnvs) > 1 {
+			for _, env := range c.filerEnvs {
+				fmt.Fprintf(c.writer, "reading filer group %q from filer %s\n", env.FilerGroup(), env.FilerAddress())
+			}
+		}
 		if err = c.collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo, false, nil, 0, 0); err != nil {
 			return fmt.Errorf("failed to collect file ids from filer: %w", err)
 		}
@@ -398,6 +440,7 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 		fmt.Fprintf(c.writer, "checking each file from filer path /...\n")
 	}
 
+	c.metaLogFileKeys = make(map[uint32]map[uint64]bool)
 	files := make(map[uint32]*os.File)
 	writers := make(map[uint32]*bufio.Writer)
 	defer func() {
@@ -439,12 +482,32 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 		return !c.knownVolumeIds[vid]
 	}
 
-	return doTraverseAndSaving(c.env, c.writer, "/", false, false,
+	envs := c.filerEnvs
+	if len(envs) == 0 {
+		envs = []*CommandEnv{c.env}
+	}
+	for _, env := range envs {
+		if err := c.collectFileIdsFrom(env, "/", writers, checked, purgeAbsent, queuePurge, collectModifyFromAtNs, cutoffFromAtNs); err != nil {
+			return fmt.Errorf("filer group %q: %w", env.FilerGroup(), err)
+		}
+	}
+	for _, env := range c.otherFilerEnvs {
+		if err := c.collectFileIdsFrom(env, filer.SystemLogDir, writers, checked, purgeAbsent, queuePurge, collectModifyFromAtNs, cutoffFromAtNs); err != nil {
+			return fmt.Errorf("metadata logs of filer %s: %w", env.FilerAddress(), err)
+		}
+	}
+	return nil
+}
+
+// collectFileIdsFrom adds the chunks that the files of one filer under a path
+// refer to to the writers of their volumes.
+func (c *commandVolumeFsck) collectFileIdsFrom(env *CommandEnv, path string, writers map[uint32]*bufio.Writer, checked func(vid uint32) bool, purgeAbsent bool, queuePurge func(purgeItem), collectModifyFromAtNs int64, cutoffFromAtNs int64) error {
+	return doTraverseAndSaving(env, c.writer, path, false, false,
 		func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) (err error) {
 			if *c.verbose && entry.Entry.IsDirectory {
 				fmt.Fprintf(c.writer, "checking directory %s\n", util.NewFullPath(entry.Dir, entry.Entry.Name))
 			}
-			lookupFn := filer.LookupFn(c.env)
+			lookupFn := filer.LookupFn(env)
 			dataChunks, manifestChunks, resolveErr := filer.ResolveChunkManifest(ctx, lookupFn, entry.Entry.GetChunks(), 0, math.MaxInt64, nil, false)
 			if resolveErr != nil {
 				// Cancellation/deadline isn't manifest corruption; surface it
@@ -541,6 +604,17 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 			buffer := make([]byte, readbufferSize)
 			for item := range outputChan {
 				i := item.(*Item)
+				if strings.HasPrefix(string(i.path), filer.SystemLogDir+"/") {
+					keys := c.metaLogFileKeys[i.vid]
+					if keys == nil {
+						keys = make(map[uint64]bool)
+						c.metaLogFileKeys[i.vid] = keys
+					}
+					if keys[i.fileKey] && !*c.findMissingChunksInFiler {
+						continue // also listed by another filer with the same store
+					}
+					keys[i.fileKey] = true
+				}
 				if w, ok := writers[i.vid]; ok {
 					if err := i.writeTo(w, buffer); err != nil {
 						return err
@@ -597,6 +671,8 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 	// read-only state across replicas: if one replica was RO and another RW,
 	// the deferred cleanup would mark the originally-RW replica RO too.
 	readOnlyServerReplicas := make(map[uint32][]VInfo)
+	volumeCollections := make(map[uint32]string)
+	collectionInUse := make(map[string]uint64)
 	// Phase 1: collect orphan fids from every replica of every volume.
 	// The purge step runs in Phase 2, AFTER every replica has contributed.
 	// Running purge inside this loop (as the original code did) meant the
@@ -614,6 +690,8 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 				volumeIdOrphanFileIds[volumeId] = make(map[string]int)
 			}
 			volumeReplicaCounts[volumeId]++
+			volumeCollections[volumeId] = vinfo.collection
+			collectionInUse[vinfo.collection] += inUseCount
 			for _, fid := range orphanFileIds {
 				volumeIdOrphanFileIds[volumeId][fid]++
 			}
@@ -640,12 +718,44 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 	// code did) would issue N*N delete RPCs for N replicas.
 	if applyPurging {
 		var skippedVolumeIds []uint32
+		filerGroups := make(map[string]bool)
+		for _, env := range c.filerEnvs {
+			filerGroups[env.FilerGroup()] = true
+		}
+		metaLogs, loggedGroups := metaLogCollections(c.logCollections, c.metaLogFileKeys, c.knownCollections)
+		// All groups keep the files outside of buckets in the collection with no
+		// name, so its orphans are only known with every group running.
+		groupMissing := !filerGroups[""]
+		for _, collection := range c.knownCollections {
+			if _, unread, unsure := unreadFilerGroup(collection, collectionInUse[collection] > 0, filerGroups, loggedGroups); unread || unsure {
+				groupMissing = true
+			}
+		}
 		for volumeId, orphanReplicaFileIds := range volumeIdOrphanFileIds {
 			if len(orphanReplicaFileIds) == 0 {
 				continue
 			}
 			if isEcVolumeReplicas[volumeId] {
 				fmt.Fprintf(c.writer, "skip purging for Erasure Coded volume %d.\n", volumeId)
+				continue
+			}
+			collection := volumeCollections[volumeId]
+			named, inUse := c.collectionMatcher.Names(collection), collectionInUse[collection] > 0
+			reason := whyNotPurge(collection, named, inUse, groupMissing, metaLogs, filerGroups, loggedGroups)
+			if reason != "" {
+				if renamed := renamedFilerGroups(collection, inUse, filerGroups, loggedGroups, c.formerGroups); len(renamed) > 0 {
+					read := maps.Clone(filerGroups)
+					for _, filerGroup := range renamed {
+						read[filerGroup] = true
+					}
+					if reason = whyNotPurge(collection, named, inUse, groupMissing, metaLogs, read, loggedGroups); reason == "" {
+						c.keepOrphansSinceRename(volumeId, orphanReplicaFileIds, renamed)
+					}
+				}
+			}
+			if reason != "" {
+				fmt.Fprintf(c.writer, "skip purging volume %d: %s\n", volumeId, reason)
+				skippedVolumeIds = append(skippedVolumeIds, volumeId)
 				continue
 			}
 			// Call out to a closure per volume so the deferred "mark
@@ -675,7 +785,7 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 		fmt.Fprintf(c.writer, "\nTotal\t\tentries:%d\torphan:%d\t%.2f%%\t%dB\n",
 			totalOrphanChunkCount+totalInUseCount, totalOrphanChunkCount, pct, totalOrphanDataSize)
 
-		fmt.Fprintf(c.writer, "This could be normal if multiple filers or no filers are used.\n")
+		fmt.Fprintf(c.writer, "This could be normal if some filers are not running or no filers are used.\n")
 	}
 
 	if totalOrphanChunkCount == 0 {
@@ -683,6 +793,138 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 	}
 
 	return nil
+}
+
+// whyNotPurge returns why the orphans in a collection may be files of a filer
+// that was not read, or nothing if they can go. Some may go once the collection
+// is named in -collection.
+func whyNotPurge(collection string, named, inUse, groupMissing bool, metaLogs, read, loggedGroups map[string]bool) string {
+	if metaLogs[collection] && !named {
+		return fmt.Sprintf("its metadata logs may be those of a filer that is not running; with all filers running, purge them with %s", collectionFlag(collection))
+	}
+	filerGroup, unread, unsure := unreadFilerGroup(collection, inUse, read, loggedGroups)
+	// Only a name kept for metadata logs cannot be a bucket of that group, too.
+	if logGroup, isMetaLog := filer.MetaLogCollectionGroup(collection); unread && !(isMetaLog && logGroup == filerGroup) {
+		advice := "use collection.delete if it is gone"
+		if inUse || metaLogs[collection] {
+			advice = "start one to purge it, as a running filer uses the collection, too"
+		}
+		return fmt.Sprintf("collection %s looks like a bucket of filer group %q, which has no filer running; %s", collection, filerGroup, advice)
+	}
+	if unsure && !named {
+		return fmt.Sprintf("collection %s may also be a bucket of filer group %q, which has no filer running; if it is not, purge it with %s", collection, filerGroup, collectionFlag(collection))
+	}
+	if collection == "" && groupMissing && !named {
+		return fmt.Sprintf("its files outside of buckets may be those of a filer group that is not running; with all filers running, purge them with -collection=%s", CollectionDefault)
+	}
+	return ""
+}
+
+// collectionFlag is the -collection to type for a collection. A name that the
+// shell or the filter would take apart, or that would not compile as a regex, is
+// escaped, in the quotes that keep the backslash.
+func collectionFlag(collection string) string {
+	if collection == "" {
+		return "-collection=" + CollectionDefault
+	}
+	const separators = " \t\r\n,;'\""
+	if matcher, err := wildcard.CompileCollectionMatcher(collection); err == nil && matcher.Names(collection) && !strings.ContainsAny(collection, separators) {
+		return "-collection=" + collection
+	}
+	escaped := regexp.QuoteMeta(collection)
+	for _, c := range separators {
+		escaped = strings.ReplaceAll(escaped, string(c), fmt.Sprintf(`\x%02x`, c))
+	}
+	if escaped == collection { // a word with a meaning of its own, such as _default
+		escaped = fmt.Sprintf(`\x%02x`, collection[0]) + collection[1:]
+	}
+	return "-collection='" + escaped + "'"
+}
+
+// unreadFilerGroup tells whether a collection is of a filer group that was not
+// read, so that what its files refer to is not known. It is unsure about one in
+// use by the groups that were read: a file of any group can be put into it, but
+// its name may as well just contain an underscore. That is taken for granted
+// only in a cluster without a sign of named groups. It is also unsure about one
+// that would be of a group with metadata logs if its bucket had an underscore:
+// S3 has no such bucket, but a folder written through a filer can be named so.
+func unreadFilerGroup(collection string, inUse bool, read, loggedGroups map[string]bool) (filerGroup string, unread, unsure bool) {
+	lastSplit := strings.LastIndexByte(collection, '_')
+	// "g__meta" has the metadata logs of g, and the bucket "meta" of "g_".
+	if _, isMetaLog := filer.MetaLogCollectionGroup(collection); isMetaLog && lastSplit > 0 {
+		if group := collection[:lastSplit]; loggedGroups[group] && !read[group] {
+			return group, true, false
+		}
+	}
+	filerGroup, missing := missingFilerGroup(collection, read)
+	if !missing {
+		for i := lastSplit; i > 0; i = strings.LastIndexByte(collection[:i], '_') {
+			if group := collection[:i]; loggedGroups[group] && !read[group] {
+				return group, false, true
+			}
+		}
+		return filerGroup, false, false
+	}
+	if !inUse || loggedGroups[filerGroup] {
+		return filerGroup, true, false
+	}
+	named := len(loggedGroups) > 0
+	for group := range read {
+		named = named || group != ""
+	}
+	return filerGroup, false, named
+}
+
+// renamedFilerGroups returns the filer groups that were not read and that a
+// collection may be of, if all of them are former names of groups that were.
+func renamedFilerGroups(collection string, inUse bool, read, loggedGroups map[string]bool, former []filer.FormerFilerGroup) (renamed []string) {
+	read = maps.Clone(read)
+	for {
+		filerGroup, unread, unsure := unreadFilerGroup(collection, inUse, read, loggedGroups)
+		if !unread && !unsure {
+			return renamed
+		}
+		if !slices.ContainsFunc(former, func(f filer.FormerFilerGroup) bool { return f.FilerGroup == filerGroup }) {
+			return nil
+		}
+		read[filerGroup] = true
+		renamed = append(renamed, filerGroup)
+	}
+}
+
+// keepOrphansSinceRename takes out the orphans that were not written while the
+// groups read had these names: another group may have the name since.
+func (c *commandVolumeFsck) keepOrphansSinceRename(volumeId uint32, orphanReplicaFileIds map[string]int, renamed []string) {
+	kept := 0
+	for fid := range orphanReplicaFileIds {
+		if slices.ContainsFunc(renamed, func(filerGroup string) bool {
+			return !filer.WasNamed(c.formerGroups, filerGroup, int64(c.orphanAppendAtNs[fid]))
+		}) {
+			delete(orphanReplicaFileIds, fid)
+			kept++
+		}
+	}
+	if kept > 0 {
+		fmt.Fprintf(c.writer, "volume %d: keep %d orphan(s) not known to be from before the rename of filer group %q\n", volumeId, kept, renamed)
+	}
+}
+
+// metaLogCollections returns the collections of metadata logs: those named so by
+// default, those configured, and those of the volumes with logs, as a filer uses
+// another one while its own has no volume for them. The named filer groups that
+// have one by its default name are returned too.
+func metaLogCollections(configured map[string]bool, logFileKeys map[uint32]map[uint64]bool, volumeCollections map[uint32]string) (collections, filerGroups map[string]bool) {
+	collections, filerGroups = make(map[string]bool), make(map[string]bool)
+	for volumeId, collection := range volumeCollections {
+		filerGroup, byDefault := filer.MetaLogCollectionGroup(collection)
+		if byDefault || configured[collection] || len(logFileKeys[volumeId]) > 0 {
+			collections[collection] = true
+		}
+		if byDefault && filerGroup != "" {
+			filerGroups[filerGroup] = true
+		}
+	}
+	return
 }
 
 // purgeOneVolume picks the orphan fids to delete for a single volume and
@@ -1235,7 +1477,7 @@ func (c *commandVolumeFsck) oneVolumeFileIdsSubtractFilerFileIds(dataNodeId stri
 		if n.Size.IsDeleted() {
 			return nil
 		}
-		if !vinfo.isEcVolume && (cutoffFrom > 0 || modifyFrom > 0) {
+		if !vinfo.isEcVolume && (cutoffFrom > 0 || modifyFrom > 0 || len(c.formerGroups) > 0) {
 			return operation.WithVolumeServerClient(false, vinfo.server, c.env.option.GrpcDialOption,
 				func(volumeServerClient volume_server_pb.VolumeServerClient) error {
 					resp, err := volumeServerClient.ReadNeedleMeta(context.Background(), &volume_server_pb.ReadNeedleMetaRequest{
@@ -1248,7 +1490,11 @@ func (c *commandVolumeFsck) oneVolumeFileIdsSubtractFilerFileIds(dataNodeId stri
 						return fmt.Errorf("read needle meta with id %d from volume %d: %v", n.Key, volumeId, err)
 					}
 					if (modifyFrom == 0 || modifyFrom <= resp.AppendAtNs) && (cutoffFrom == 0 || resp.AppendAtNs <= cutoffFrom) {
-						orphanFileIds = append(orphanFileIds, n.Key.FileId(volumeId))
+						fid := n.Key.FileId(volumeId)
+						orphanFileIds = append(orphanFileIds, fid)
+						if len(c.formerGroups) > 0 {
+							c.orphanAppendAtNs[fid] = max(c.orphanAppendAtNs[fid], resp.AppendAtNs)
+						}
 						orphanFileCount++
 						orphanDataSize += uint64(n.Size)
 					}
@@ -1298,6 +1544,7 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 	}
 
 	volumeIdToServer = make(map[string]map[uint32]VInfo)
+	c.knownCollections = make(map[uint32]string)
 	// collect topology information
 	topologyInfo, _, err := collectTopologyInfo(c.env, 0)
 	if err != nil {
@@ -1329,6 +1576,7 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 		for _, diskInfo := range t.DiskInfos {
 			for _, ecShardInfo := range diskInfo.EcShardInfos {
 				ecShardCount += 1
+				c.knownCollections[ecShardInfo.Id] = ecShardInfo.Collection
 				hasShards[ecShardInfo.Id] = true
 				// zero: the server does not tell
 				if ecShardInfo.EncodeTsNs != 0 && ecShardInfo.EncodeTsNs < lastEncode[ecShardInfo.Id] {
@@ -1351,6 +1599,7 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 		for _, diskInfo := range t.DiskInfos {
 			for _, vi := range diskInfo.VolumeInfos {
 				volumeCount += 1
+				c.knownCollections[vi.Id] = vi.Collection
 				// Beside shards of the same id, a normal volume's index lacks the
 				// needles of the shards.
 				if hasShards[vi.Id] {

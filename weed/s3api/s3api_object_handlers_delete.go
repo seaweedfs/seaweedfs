@@ -366,7 +366,7 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		}
 		if deleteErr != nil {
 			glog.Errorf("deleteVersionedObject: failed to delete specific version %s for %s/%s: %v", versionId, bucket, object, deleteErr)
-			return result, s3err.ErrInternalError
+			return result, failedChangeCode(deleteErr)
 		}
 		result.versionId = versionId
 		return result, s3err.ErrNone
@@ -375,6 +375,9 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		deleteMarkerVersionId, logTsNs, err := s3a.createDeleteMarkerIf(bucket, object, nil, condition)
 		if errors.Is(err, errLatestVersionChanged) {
 			return result, s3err.ErrPreconditionFailed
+		}
+		if errors.Is(err, filer_pb.ErrBucketDeleted) {
+			return result, s3err.ErrNoSuchBucket
 		}
 		if err != nil {
 			glog.Errorf("deleteVersionedObject: failed to create delete marker for %s/%s: %v", bucket, object, err)
@@ -419,7 +422,9 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		}
 		// Suspended versioning overwrites the null version with a single null delete
 		// marker (S3 spec), so the marker replaces any prior one instead of piling up.
-		if err := s3a.createNullDeleteMarker(bucket, object); err != nil {
+		if err := s3a.createNullDeleteMarker(bucket, object); errors.Is(err, filer_pb.ErrBucketDeleted) {
+			return result, s3err.ErrNoSuchBucket
+		} else if err != nil {
 			glog.Errorf("deleteVersionedObject: failed to create null delete marker for suspended versioning %s/%s: %v", bucket, object, err)
 			return result, s3err.ErrInternalError
 		}
@@ -433,7 +438,7 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 			}
 			if err != nil {
 				glog.Errorf("deleteVersionedObject: failed to delete null version for %s/%s: %v", bucket, object, err)
-				return result, s3err.ErrInternalError
+				return result, failedChangeCode(err)
 			}
 		} else if err != nil && !isFilerNotFound(err) {
 			glog.Errorf("deleteVersionedObject: failed to look up null version for %s/%s: %v", bucket, object, err)
@@ -556,6 +561,8 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 			switch {
 			case errors.Is(err, errObjectPrecondition):
 				deleteCode, deleteHandled = s3err.ErrPreconditionFailed, true
+			case keptByPathRule(err):
+				deleteCode, deleteHandled = s3err.ErrAccessDenied, true
 			case err != nil:
 				// The lock path decides again, and reaches a filer the routed
 				// delete could not.
@@ -676,7 +683,7 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 				return s3err.ErrPreconditionFailed
 			case err != nil:
 				glog.Errorf("DeleteObjectHandler: failed to delete %s/%s: %v", bucket, object, err)
-				return s3err.ErrInternalError
+				return failedChangeCode(err)
 			}
 			deleteResult.logTsNs = logTsNs
 
@@ -764,6 +771,7 @@ func (s3a *S3ApiServer) authorizeBatchDelete(r *http.Request, identity *Identity
 	if denial == s3err.ErrNone {
 		return s3err.ErrNone
 	}
+	r = objectKeyPolicyRequest(r, r.Method, bucket, "", "")
 	for _, object := range objects {
 		key := s3_constants.NormalizeObjectKey(object.Key)
 		if key == "" || validateDeleteObjectIdentifier(object) != s3err.ErrNone {
@@ -912,6 +920,10 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 						outcome.result.logTsNs = logTsNs
 						return outcome
 					}
+					if keptByPathRule(err) {
+						outcome.code = s3err.ErrAccessDenied
+						return outcome
+					}
 					glog.Warningf("DeleteMultipleObjectsHandler: routed delete to %s failed for %s/%s, falling back to lock: %v", owner, bucket, key, err)
 				} else if versioningConfigured && s3a.routableWriteOwner(bucket, key) != "" {
 					outcome.result, outcome.code = s3a.deleteVersionedObject(r, bucket, key, "", versioningState, nil)
@@ -962,7 +974,7 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 					return s3err.ErrPreconditionFailed
 				case err != nil:
 					glog.Errorf("DeleteMultipleObjectsHandler: failed to delete %s/%s: %v", bucket, key, err)
-					return s3err.ErrInternalError
+					return failedChangeCode(err)
 				}
 				outcome.result.logTsNs = logTsNs
 

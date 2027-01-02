@@ -1507,9 +1507,14 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
     let domains = DOMAIN_SETTINGS
         .into_iter()
         .filter(|name| toml_has_no_text(&table, name));
+    let keys = seaweed_common::jwt_keys::JWT_KEY_SETTINGS
+        .into_iter()
+        .filter(|name| toml_has_no_text(&table, name));
     cfg.invalid_settings = lists
         .chain(domains)
-        .filter(|name| !in_env(name) && (uses_tls || *name == "guard.white_list"))
+        .filter(|name| uses_tls || *name == "guard.white_list")
+        .chain(keys)
+        .filter(|name| !in_env(name))
         .collect();
     // An empty key turns the check off, which a broken file does not ask for.
     cfg.jwt_settings = RELOADED_JWT_SETTINGS
@@ -1548,11 +1553,17 @@ fn toml_setting(table: &toml::Table, setting: &str) -> Option<String> {
     }
 }
 
-/// Whether `setting` has a value that `toml_setting` reads as unset.
+/// Whether `setting` has a value that `toml_setting` reads as unset, or is
+/// below something that is no table.
 fn toml_has_no_text(table: &toml::Table, setting: &str) -> bool {
     let lower = setting.to_lowercase();
-    toml_entry(table, &lower.split('.').collect::<Vec<_>>()).is_some()
-        && toml_setting(table, setting).is_none()
+    let path: Vec<&str> = lower.split('.').collect();
+    match toml_entry(table, &path) {
+        Some(value) => value.is_array() || value.is_table(),
+        None => (1..path.len())
+            .filter_map(|n| toml_entry(table, &path[..n]))
+            .any(|parent| !parent.is_table()),
+    }
 }
 
 /// The entries of `setting`, which is comma separated text or an array, or
@@ -3378,6 +3389,31 @@ key = "file-secret"
                 value != "{}",
                 "{target}"
             );
+        }
+    }
+
+    #[test]
+    fn test_jwt_keys_that_are_not_text_are_invalid() {
+        for setting in seaweed_common::jwt_keys::JWT_KEY_SETTINGS {
+            for value in [r#"["secret"]"#, "[]", r#"{value = "secret"}"#] {
+                let line = format!("{setting} = {value}\n");
+                let cfg = security_config(&line, &[]);
+                assert_eq!(cfg.invalid_settings, [setting], "{line}");
+                let name = env_name(setting);
+                let cfg = security_config(&line, &[(name.as_str(), "secret")]);
+                assert!(cfg.invalid_settings.is_empty(), "{line}");
+            }
+            for value in ["\"secret\"", "\"\"", "12345"] {
+                let line = format!("{setting} = {value}\n");
+                assert!(security_config(&line, &[]).invalid_settings.is_empty());
+            }
+        }
+        for content in [
+            "[jwt]\nsigning = \"secret\"\n",
+            "[[jwt.signing]]\nkey = \"secret\"\n",
+        ] {
+            let invalid = security_config(content, &[]).invalid_settings;
+            assert!(invalid.contains(&"jwt.signing.key"), "{content}");
         }
     }
 

@@ -1,6 +1,7 @@
 package weed_server
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"sync"
@@ -110,7 +111,7 @@ func (fs *FilerServer) changeStarting(ctx context.Context, shard *master_pb.Buck
 }
 
 // awaitPeerEvents returns once this filer has the events of all that the other
-// filers of the group have changed until now, by their own clocks.
+// filers of the group have changed until now, by the positions of their logs.
 func (fs *FilerServer) awaitPeerEvents(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, bucketLeaseRenewTimeout)
 	defer cancel()
@@ -118,10 +119,18 @@ func (fs *FilerServer) awaitPeerEvents(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	errs := make(chan error, len(nodes))
-	var asking sync.WaitGroup
+	peers := make([]pb.ServerAddress, 0, len(nodes))
 	for _, node := range nodes {
-		peer := pb.ServerAddress(node.Address)
+		peers = append(peers, pb.ServerAddress(node.Address))
+	}
+	return fs.awaitEventsOf(ctx, peers)
+}
+
+// awaitEventsOf is awaitPeerEvents for these filers; this one may be among them.
+func (fs *FilerServer) awaitEventsOf(ctx context.Context, peers []pb.ServerAddress) error {
+	errs := make(chan error, len(peers))
+	var asking sync.WaitGroup
+	for _, peer := range peers {
 		if peer.Equals(fs.option.Host) {
 			continue
 		}
@@ -130,8 +139,8 @@ func (fs *FilerServer) awaitPeerEvents(ctx context.Context) error {
 			defer asking.Done()
 			var tsNs int64
 			err := pb.WithFilerClient(false, 0, peer, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-				resp, err := client.Ping(fs.peerContext(ctx), &filer_pb.PingRequest{})
-				tsNs = resp.GetStartTimeNs()
+				resp, err := client.Ping(fs.peerContext(ctx), &filer_pb.PingRequest{WithLogTsNs: true})
+				tsNs = cmp.Or(resp.GetLogTsNs(), resp.GetStartTimeNs()) // an older filer tells only its host's time
 				return err
 			})
 			if err == nil && (fs.filer.MetaAggregator == nil || !waitFor(ctx, bucketLeaseRenewTimeout, func() bool { return fs.filer.MetaAggregator.PeerDeliveredThrough(peer, tsNs) })) {

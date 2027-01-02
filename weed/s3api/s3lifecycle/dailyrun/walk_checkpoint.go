@@ -144,6 +144,7 @@ type walkProgress struct {
 	resumed    bool
 	progressed bool
 	savedAt    time.Time
+	timeouts   timeoutRun
 }
 
 func loadWalkProgress(ctx context.Context, store WalkCheckpointPersister, view *engine.Snapshot, shards []int, buckets []string) *walkProgress {

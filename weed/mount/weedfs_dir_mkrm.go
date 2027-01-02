@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -16,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 )
 
 /** Create a directory
@@ -48,6 +50,11 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 		return code
 	}
 
+	parentEntry, _, code := wfs.maybeLoadEntry(context.Background(), dirFullPath)
+	if code != fuse.OK {
+		return code
+	}
+
 	entryFullPath := dirFullPath.Child(name)
 
 	// Pre-allocate the mount's local inode and stamp it into the create
@@ -72,6 +79,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 		},
 	}
 
+	inheritGroup(parentEntry, newEntry)
 	wfs.markIndexed(newEntry.Attributes)
 	wfs.mapPbIdFromLocalToFiler(newEntry)
 	// Defer restoring to local uid/gid AFTER the entry is sent to the filer
@@ -232,6 +240,9 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 		glog.V(1).Infof("remove %s: %v", entryFullPath, err)
 		if filer.IsNonEmptyFolderError(err) {
 			return fuse.Status(syscall.ENOTEMPTY)
+		}
+		if strings.Contains(err.Error(), constants.ErrMsgOperationNotPermitted) {
+			return fuse.EPERM // it is a write-once object, or one is in it
 		}
 		// The filer answers the delete of a missing entry as done, so the
 		// directory may still be there: not ENOENT, which rm -rf takes for

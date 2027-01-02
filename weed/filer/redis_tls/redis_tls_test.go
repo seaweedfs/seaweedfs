@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -93,9 +94,71 @@ func TestMutualTls(t *testing.T) {
 	if tlsConfig.RootCAs == nil {
 		t.Errorf("expected the CA certificate to be loaded")
 	}
-	if len(tlsConfig.Certificates) != 1 {
-		t.Errorf("expected the client certificate to be loaded, got %d", len(tlsConfig.Certificates))
+	if got := shownCertificate(t, tlsConfig); got != "client" {
+		t.Errorf("expected the client certificate to be shown, got %q", got)
 	}
+}
+
+// A certificate renewed on disk is shown by the next connection, without a restart.
+func TestRenewedClientCertificate(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath := writeCertificate(t, dir, "first")
+	tlsConfig, err := Config(fakeConfiguration{
+		"redis2.enable_tls":       true,
+		"redis2.client_cert_path": certPath,
+		"redis2.client_key_path":  keyPath,
+	}, "redis2.")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := shownCertificate(t, tlsConfig); got != "first" {
+		t.Fatalf("got %q, want the first certificate", got)
+	}
+
+	renewedCert, renewedKey := writeCertificate(t, dir, "renewed")
+	if err := os.Rename(renewedCert, certPath); err != nil {
+		t.Fatal(err)
+	}
+	// halfway through the renewal the pair does not match: the last good one stays
+	if got := shownCertificate(t, tlsConfig); got != "first" {
+		t.Errorf("got %q with a certificate that does not match the key, want the first", got)
+	}
+	if err := os.Rename(renewedKey, keyPath); err != nil {
+		t.Fatal(err)
+	}
+	if got := shownCertificate(t, tlsConfig); got != "renewed" {
+		t.Errorf("got %q after the renewal, want the renewed certificate", got)
+	}
+}
+
+// shownCertificate connects with clientConfig and returns the name in the client certificate the server got.
+func shownCertificate(t *testing.T, clientConfig *tls.Config) string {
+	t.Helper()
+	serverCert, serverKey := writeCertificate(t, t.TempDir(), "server")
+	pair, err := tls.LoadX509KeyPair(serverCert, serverKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientConfig = clientConfig.Clone()
+	clientConfig.InsecureSkipVerify = true
+	clientSide, serverSide := net.Pipe()
+	defer clientSide.Close()
+	defer serverSide.Close()
+	go tls.Client(clientSide, clientConfig).Handshake()
+	server := tls.Server(serverSide, &tls.Config{
+		Certificates: []tls.Certificate{pair},
+		ClientAuth:   tls.RequestClientCert,
+		// no session tickets: nobody reads them from the pipe
+		SessionTicketsDisabled: true,
+	})
+	if err := server.Handshake(); err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	shown := server.ConnectionState().PeerCertificates
+	if len(shown) == 0 {
+		return ""
+	}
+	return shown[0].Subject.CommonName
 }
 
 func TestUnreadableCaCertificate(t *testing.T) {

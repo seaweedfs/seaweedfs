@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
@@ -10,13 +11,16 @@ import (
 	"path"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/require"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
@@ -122,13 +126,84 @@ func TestEncryptedTableFileInTwoChunks(t *testing.T) {
 		{SseAlgorithm: EncryptionTypeKMS, KmsKeyId: kmsKey.KeyID},
 	} {
 		require.Equal(t, s3err.ErrNone, s3a.updateEncryptionConfiguration(rowsTestBucket, encryption))
-		stored, record, err := s3a.EncryptTableFile(rowsTestBucket, "ns/events/metadata/v1.metadata.json", plain)
+		stored, record, err := s3a.EncryptTableFile(context.Background(), rowsTestBucket, "ns/events/metadata/v1.metadata.json", plain)
 		require.NoError(t, err)
 		entry := &filer_pb.Entry{Extended: map[string][]byte{}, Attributes: &filer_pb.FuseAttributes{FileSize: 128},
 			Chunks: []*filer_pb.FileChunk{{FileId: "7,01", Size: 48}, {FileId: "7,02", Offset: 48, Size: 80}}}
 		require.NoError(t, record(entry))
-		got, err := s3_sse.MaybeDecryptContent(stored, entry)
+		got, err := s3_sse.MaybeDecryptContent(context.Background(), stored, entry)
 		require.NoError(t, err)
 		require.Equal(t, string(plain), string(got))
+	}
+}
+
+// hangingKMS answers nothing until the context of a call or the test ends.
+type hangingKMS struct {
+	kms.KMSProvider
+	finished <-chan struct{}
+}
+
+func (h hangingKMS) wait(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-h.finished:
+		return fmt.Errorf("the test has ended")
+	}
+}
+
+func (h hangingKMS) GenerateDataKey(ctx context.Context, _ *kms.GenerateDataKeyRequest) (*kms.GenerateDataKeyResponse, error) {
+	return nil, h.wait(ctx)
+}
+
+func (h hangingKMS) Decrypt(ctx context.Context, _ *kms.DecryptRequest) (*kms.DecryptResponse, error) {
+	return nil, h.wait(ctx)
+}
+
+func TestTableFileOnAHangingKMSEndsWithItsContext(t *testing.T) {
+	kmsKey := SetupTestKMS(t)
+	t.Cleanup(kmsKey.Cleanup)
+	s3a, _, _ := newRowsTestServerOnFiler(t)
+	require.Equal(t, s3err.ErrNone, s3a.updateEncryptionConfiguration(rowsTestBucket, &s3_pb.EncryptionConfiguration{SseAlgorithm: EncryptionTypeKMS, KmsKeyId: kmsKey.KeyID}))
+	const object = "ns/events/metadata/m.avro"
+	stored, record, err := s3a.EncryptTableFile(t.Context(), rowsTestBucket, object, []byte("0123456789abcdef"))
+	require.NoError(t, err)
+	inline := &filer_pb.Entry{Extended: map[string][]byte{}, Attributes: &filer_pb.FuseAttributes{FileSize: 16}}
+	chunked := &filer_pb.Entry{Extended: map[string][]byte{}, Attributes: &filer_pb.FuseAttributes{FileSize: 16},
+		Chunks: []*filer_pb.FileChunk{{FileId: "7,01", Size: 16}}}
+	require.NoError(t, record(inline))
+	require.NoError(t, record(chunked))
+
+	provider := kms.GetGlobalKMS()
+	finished := make(chan struct{})
+	kms.SetGlobalKMSProvider(hangingKMS{finished: finished})
+	defer kms.SetGlobalKMSProvider(provider)
+	defer close(finished)
+	for name, call := range map[string]func(ctx context.Context) error{
+		"encrypt": func(ctx context.Context) error {
+			_, _, err := s3a.EncryptTableFile(ctx, rowsTestBucket, object, []byte("x"))
+			return err
+		},
+		"decrypt inline": func(ctx context.Context) error {
+			_, err := repl_util.DecryptContent(ctx, s3a, stored, inline)
+			return err
+		},
+		"decrypt chunks": func(ctx context.Context) error {
+			_, err := repl_util.DecryptContent(ctx, s3a, stored, chunked)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- call(ctx) }()
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the KMS call goes on after its context has ended")
+			}
+		})
 	}
 }

@@ -636,21 +636,20 @@ func (h *Handler) rewriteManifests(
 		manifestFileName := fmt.Sprintf("merged-%d-%s-spec%d.avro", newSnapshotID, artifactSuffix, se.specID)
 		manifestPath := absoluteIcebergPath(bucketName, dataPath, "metadata", manifestFileName)
 
-		var manifestBuf bytes.Buffer
-		mergedManifest, err := iceberg.WriteManifest(
+		mergedManifest, manifestBytes, err := writeManifestWithContent(
 			manifestPath,
-			&manifestBuf,
 			version,
 			se.spec,
 			schema,
 			newSnapshotID,
 			se.entries,
+			iceberg.ManifestContentData,
 		)
 		if err != nil {
 			return "", nil, fmt.Errorf("write merged manifest for spec %d: %w", se.specID, err)
 		}
 
-		if err := saveFilerFile(ctx, filerClient, metaDir, manifestFileName, manifestBuf.Bytes()); err != nil {
+		if err := saveFilerFile(ctx, filerClient, metaDir, manifestFileName, manifestBytes); err != nil {
 			return "", nil, fmt.Errorf("save merged manifest for spec %d: %w", se.specID, err)
 		}
 		writtenArtifacts = append(writtenArtifacts, artifact{dir: metaDir, fileName: manifestFileName})
