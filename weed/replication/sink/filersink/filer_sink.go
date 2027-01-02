@@ -751,13 +751,26 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 	if err != nil {
 		return true, fmt.Errorf("inspect %s: %w", key, err)
 	}
+	if movingTo == "" && action != updateSkip && isUntouchedFolder(existingEntry) && getEntryMtimeNs(existingEntry) > getEntryMtimeNs(newEntry) {
+		// The newer folder can be a synced one and the event an old one: only the source tells.
+		current, gone, err := fs.catchUpSource(targetKey, newEntry)
+		if err != nil {
+			return true, fmt.Errorf("look up %s on the source: %w", targetKey, err)
+		}
+		if gone || !current.GetIsDirectory() {
+			glog.V(1).Infof("skip stale folder %s, the source no longer has it", targetKey)
+			return true, nil
+		}
+		newEntry = current
+	}
 	// An entry newer than the renamed file is replaced only as inspected: a write
 	// made on the target since fails the update, and the retried event decides again.
-	// That holds for the linked file such an entry becomes too, whatever its mtime.
+	// That holds for the linked file such an entry becomes too, whatever its mtime,
+	// and for a folder that is updated because nobody has changed it.
 	renamedMtimeNs := getEntryMtimeNs(newEntry)
 	var condition *filer_pb.WriteCondition
 	asInspected := func(existing *filer_pb.Entry) *filer_pb.WriteCondition {
-		if movingTo == "" || condition == nil && getEntryMtimeNs(existing) <= renamedMtimeNs {
+		if movingTo == "" && !isUntouchedFolder(existing) || movingTo != "" && condition == nil && getEntryMtimeNs(existing) <= renamedMtimeNs {
 			return nil
 		}
 		return &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
@@ -1218,7 +1231,7 @@ func updatedEntryKey(key, newParentPath string, newEntry *filer_pb.Entry) string
 
 func chooseUpdateAction(existing, oldEntry, incoming *filer_pb.Entry) updateAction {
 	exNs, inNs := getEntryMtimeNs(existing), getEntryMtimeNs(incoming)
-	if exNs > inNs && !holdsReplayedPredecessor(existing, oldEntry) {
+	if exNs > inNs && !holdsReplayedPredecessor(existing, oldEntry) && !isUntouchedFolder(existing) {
 		// Destination is strictly newer: incoming is a stale/out-of-order replay of
 		// an older source version, so never roll the destination back to it — even
 		// when the newer destination is smaller (a legitimate truncate). A newer copy
@@ -1258,6 +1271,20 @@ func chooseUpdateAction(existing, oldEntry, incoming *filer_pb.Entry) updateActi
 		}
 	}
 	return updateNormal
+}
+
+// isUntouchedFolder reports whether entry is a folder as it was made. The filer
+// makes the missing parents of an entry with the current time, so what the source
+// set on such a folder, even later, can be older. A chmod or chown moves the ctime.
+// They can be entered by all: one that cannot was made by hand, with that mode.
+// And they hold no data, which a diff against the source would leave in place.
+func isUntouchedFolder(entry *filer_pb.Entry) bool {
+	attr := entry.GetAttributes()
+	ctime, ctimeNs := filer.CtimeOf(attr) // the creation time has no nanoseconds
+	if len(entry.GetChunks())+len(entry.GetContent()) > 0 {
+		return false
+	}
+	return entry.GetIsDirectory() && attr.GetFileMode()&0o111 == 0o111 && len(entry.GetExtended()) == 0 && attr.GetMtime() == attr.GetCrtime() && ctime == attr.GetCrtime() && ctimeNs == attr.GetMtimeNs()
 }
 
 // holdsOwnManifest reports a manifest the destination made itself: a copy of a
