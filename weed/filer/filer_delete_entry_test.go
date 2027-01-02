@@ -7,6 +7,8 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -481,9 +483,16 @@ func TestRecursiveDeleteKeepsTheWayToWhatIsLeft(t *testing.T) {
 				}
 			}
 			freed := map[string]bool{}
+			for i, p := range files {
+				if stub.entries[string(p)] == nil {
+					freed[partialDeleteChunkId(i)] = true
+				}
+			}
 			for _, i := range tc.freed {
-				freed[partialDeleteChunkId(i)] = true
-				require.NotContains(t, stub.entries, string(files[i]))
+				require.Contains(t, freed, partialDeleteChunkId(i))
+			}
+			if tc.ignoreError { // else others may have been under way
+				require.Len(t, freed, len(tc.freed))
 			}
 			require.Equal(t, freed, pendingDeletionIds(f), "the chunks of the files that are gone, and no others")
 			for _, event := range announcedDeletes(t, f) {
@@ -497,6 +506,76 @@ func TestRecursiveDeleteKeepsTheWayToWhatIsLeft(t *testing.T) {
 			}
 			require.Len(t, pendingDeletionIds(f), len(files))
 		})
+	}
+}
+
+// busyStore counts the folders that are emptied at the same time. Each of them waits
+// until there are enough.
+type busyStore struct {
+	*stubFilerStore
+	now, most atomic.Int32
+	enough    chan struct{}
+	once      sync.Once
+}
+
+func (s *busyStore) DeleteFolderChildren(ctx context.Context, dirPath util.FullPath) error {
+	n := s.now.Add(1)
+	defer s.now.Add(-1)
+	for most := s.most.Load(); n > most && !s.most.CompareAndSwap(most, n); most = s.most.Load() {
+	}
+	if n == foldersAtOnce {
+		s.once.Do(func() { close(s.enough) })
+	}
+	select {
+	case <-s.enough:
+	case <-time.After(10 * time.Second):
+	}
+	return s.stubFilerStore.DeleteFolderChildren(ctx, dirPath)
+}
+
+// A recursive delete empties many folders at once, whether they are next to each other
+// or below each other, but no more than foldersAtOnce. Each is announced as gone after
+// all that is in it. In a store transaction they go one after the other.
+func TestRecursiveDeleteEmptiesSeveralFoldersAtOnce(t *testing.T) {
+	for _, inTransaction := range []bool{false, true} {
+		for _, perFolder := range []int{2, 40} {
+			t.Run(fmt.Sprintf("in a transaction %v, %d folders in each", inTransaction, perFolder), func(t *testing.T) {
+				stub := newStubFilerStore()
+				store := &busyStore{stubFilerStore: stub, enough: make(chan struct{})}
+				f := newTestFiler(t, stub, NewFilerRemoteStorage())
+				f.Store = NewFilerStoreWrapper(store)
+				ctx := context.Background()
+				folders := []util.FullPath{"/d"}
+				for i := 0; len(folders) < 41; i++ {
+					for n := range perFolder {
+						folders = append(folders, folders[i].Child(fmt.Sprintf("s%d", n)))
+					}
+				}
+				for _, folder := range folders {
+					require.NoError(t, f.CreateEntry(ctx, &Entry{FullPath: folder.Child("f"), Attr: Attr{Mode: 0644, Mtime: time.Now()}}, nil, false, false, nil, false, 255))
+				}
+				want := int32(foldersAtOnce)
+				if inTransaction {
+					ctx, want = context.WithValue(ctx, storeTransactionKey{}, true), 1
+					close(store.enough)
+				}
+
+				ctx, sink := WithMetadataEventSink(ctx)
+				require.NoError(t, f.DeleteEntryMetaAndData(ctx, "/d", true, false, true, false, nil, time.Time{}))
+				require.Equal(t, want, store.most.Load())
+				require.Equal(t, "d", sink.Last().GetEventNotification().GetOldEntry().GetName(), "the event a client gets back")
+				for p := range stub.entries {
+					require.False(t, strings.HasPrefix(p, "/d"), "%s is left", p)
+				}
+				gone := map[string]bool{}
+				for _, event := range announcedDeletes(t, f) {
+					p := event.Directory + "/" + event.EventNotification.OldEntry.Name
+					require.False(t, gone[event.Directory], "%s is announced after its folder", p)
+					gone[p] = true
+				}
+				require.Len(t, gone, 2*len(folders))
+			})
+		}
 	}
 }
 
