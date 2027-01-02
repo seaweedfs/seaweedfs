@@ -1293,16 +1293,16 @@ func (fs *FilerSink) oldNameReused(key string, existing, moved *filer_pb.Entry) 
 		return false, nil
 	}
 	if !existing.IsDirectory {
-		// The target keeps the creation time of a file that is written over, so the
-		// moved file can have another one there. Empty files all look the same.
-		attr, movedAttr := existing.GetAttributes(), moved.GetAttributes()
-		isSameAge := attr.GetCrtime() == movedAttr.GetCrtime()
-		holdsMoved := destinationMatchesReference(existing, moved) && attr.GetSymlinkTarget() == movedAttr.GetSymlinkTarget() &&
-			(attr.GetFileMode()^movedAttr.GetFileMode())&uint32(os.ModeType) == 0
-		if holdsMoved && (isSameAge || len(moved.GetChunks()) > 0) {
-			return false, nil
+		if holdsChunkOf(existing, moved) {
+			return false, nil // the moved file, maybe not all of it yet
 		}
-		if !holdsMoved && !isSameAge {
+		// The target keeps the creation time of a file that is written over, so the
+		// moved file can have another one there. Empty files all look the same, and a
+		// manifest that the target made does not show what is in it.
+		attr, movedAttr := existing.GetAttributes(), moved.GetAttributes()
+		canBeMoved := holdsOwnManifest(existing) || destinationMatchesReference(existing, moved) &&
+			attr.GetSymlinkTarget() == movedAttr.GetSymlinkTarget() && (attr.GetFileMode()^movedAttr.GetFileMode())&uint32(os.ModeType) == 0
+		if !canBeMoved && attr.GetCrtime() != movedAttr.GetCrtime() {
 			return true, nil
 		}
 	}
@@ -1314,6 +1314,12 @@ func (fs *FilerSink) oldNameReused(key string, existing, moved *filer_pb.Entry) 
 		return false, fmt.Errorf("look up %s on the source: %w", key, err)
 	}
 	return isOtherFile(live, moved), nil
+}
+
+// holdsChunkOf reports whether a chunk of existing was copied from one of moved, or
+// the other way round in a two-way sync.
+func holdsChunkOf(existing, moved *filer_pb.Entry) bool {
+	return len(filer.DoMinusChunksBySourceFileId(existing.GetChunks(), moved.GetChunks())) < len(existing.GetChunks())
 }
 
 // isOtherFile reports whether two entries of the source are not one file or folder:
