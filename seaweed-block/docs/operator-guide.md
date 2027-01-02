@@ -596,7 +596,8 @@ cannot lose.
 
 The steps below are for a single-replica volume. A `sync-quorum` or `sync-all`
 replicated volume under `--cluster-spec` with the lifecycle loop on is failed
-over by blockmaster itself when its primary's heartbeat goes stale and enough
+over by blockmaster itself when its primary's heartbeat goes stale, or when the primary
+reports that a write or sync of its disk failed (`io_error`; three copies with `sync-quorum`), and enough
 replicas answer the fencing round. When the primary is unreachable, the operator's
 `sw-block ops failover` runs the same fencing round and promotes only a ready
 replica that holds the best fenced log, ranked by data epoch first and then by end

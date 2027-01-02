@@ -120,7 +120,7 @@ func (v *AdapterProjectionView) projectionWithSupersede() (frontend.Projection, 
 	p := v.projector.Projection()
 	healthy := p.Mode == engine.ModeHealthy
 	superseded := healthy && v.isSupersededLine(p.Epoch, p.EndpointVersion)
-	if superseded || (healthy && v.supportingReplicaReady(p.Epoch, p.EndpointVersion)) || v.roleAdmissionFailed() || v.replicaStoresAwaited() != "" || v.ackProfileRefusal() != "" {
+	if superseded || (healthy && v.supportingReplicaReady(p.Epoch, p.EndpointVersion)) || v.roleAdmissionFailed() || v.replicaStoresAwaited() != "" || v.ackProfileRefusal() != "" || v.storeStopped() != "" {
 		healthy = false
 	}
 	result := frontend.Projection{
@@ -228,6 +228,19 @@ func (v *AdapterProjectionView) ackProfileRefusal() string {
 		return ""
 	}
 	return probe.AckProfileRefusal()
+}
+
+// storeStopped: the local store of a replicated volume has stopped after a disk
+// error (Host.StoreStopped); "" otherwise.
+func (v *AdapterProjectionView) storeStopped() string {
+	if v == nil || v.probe == nil {
+		return ""
+	}
+	probe, ok := v.probe.(interface{ StoreStopped() string })
+	if !ok {
+		return ""
+	}
+	return probe.StoreStopped()
 }
 
 // roleAdmissionFailed is the G1 admission latch from the volume host: a role

@@ -1807,6 +1807,42 @@ func replicationDurationNanos(d time.Duration) uint64 {
 // when the store carries none).
 func (v *ReplicationVolume) LocalStoreID() storage.StoreID { return storage.StoreIDOf(v.store) }
 
+// LocalStoreStopped is the failed write or sync after which the local store
+// takes nothing more in this process (storage.WALStore.Stopped), or nil.
+func (v *ReplicationVolume) LocalStoreStopped() error {
+	if s, ok := v.store.(interface{ Stopped() error }); ok {
+		return s.Stopped()
+	}
+	return nil
+}
+
+// AnotherCanTakeOver reports whether the volume can go on without this replica.
+// So many peers are up to date that blockmaster, which asks the peers alone,
+// finds every acknowledged write on one of them (its
+// unknownFrontierSurvivorsNeeded), and that the others are enough to acknowledge
+// the writes of that one. With two copies, or under sync-all, each write needs
+// this replica too: it is false there. It counts all replicas of the volume, so
+// also one that is no peer yet because it has no address. It is false where no
+// peer has to acknowledge a write: a volume's only copy, and best-effort.
+func (v *ReplicationVolume) AnotherCanTakeOver(replicas int) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	n, acks := max(len(v.peers), replicas-1), 0
+	switch v.durabilityMode {
+	case DurabilitySyncAll:
+		acks = n
+	case DurabilitySyncQuorum:
+		acks = (n + 1) / 2
+	}
+	upToDate := 0
+	for _, peer := range v.peers {
+		if peer.countsTowardAcks() {
+			upToDate++
+		}
+	}
+	return acks > 0 && upToDate > max(n-acks, acks)
+}
+
 // applyExpectedStoresLocked sets each kept peer's expected store from its
 // target, when the target names the peer's current lineage.
 func (v *ReplicationVolume) applyExpectedStoresLocked(targets []ReplicaTarget) {

@@ -197,6 +197,11 @@ type Host struct {
 	// formatLevel is the format level of the latest self assignment
 	// (AssignmentFact.format_level; absent = 0).
 	formatLevel atomic.Uint32
+	// supporting: selfRole is the replica role, for StoreStopped, which must not
+	// wait for selfFenceMu. steppedDown: StoreStopped has named an error once.
+	supporting, steppedDown atomic.Bool
+	// replicaCount is the replica_count of the latest self assignment.
+	replicaCount atomic.Uint32
 	// roleRetry: the last replica role call failed with an error a retry
 	// may outlast (a floor that could not be persisted); runRoleRetry
 	// re-applies the current role until it succeeds or is refused for good.
@@ -891,6 +896,7 @@ func (h *Host) fenceSelfWithPeers(role selfRole, epoch uint64, hasPeers bool) er
 		return fmt.Errorf("stale role call at epoch %d (current desired epoch %d)", epoch, h.selfEpoch)
 	}
 	h.selfRole, h.selfEpoch, h.selfHasPeers = role, epoch, hasPeers
+	h.supporting.Store(role == selfRoleReplica)
 	if role == selfRoleReplica {
 		h.shipPrepared = false
 	}
@@ -1472,6 +1478,7 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 	// A primary of a replicated line serves only under the master's ack
 	// profile: set (or cleared) before anything below can open the frontend.
 	h.noteAckProfile(fact)
+	h.replicaCount.Store(fact.GetReplicaCount())
 	// A fact that awaits replica stores closes the frontend at once; one
 	// that carries them all opens it only after the peers' expected stores
 	// are installed (below), so no write is served before its peers count.

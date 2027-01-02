@@ -210,7 +210,8 @@ type StatusProjection struct {
 	// primary, its local durable backend admits I/O, and it may serve guest
 	// I/O (INV-FE-PRIMARY-READY-OPERATIONAL-001).
 	FrontendPrimaryReady bool
-	// NotReadyReason says why FrontendPrimaryReady is false, first match: a
+	// NotReadyReason says why FrontendPrimaryReady is false, first match: the
+	// local store of a replicated volume has stopped after a disk error; a
 	// workspace primary holds no granted lease now (NotReadyLeaseNotHeld); the
 	// local durable backend admits no I/O (its evidence: attach pending,
 	// fenced, detached) or has no status for the volume; the frontend target
@@ -702,14 +703,16 @@ func (s *StatusServer) statusProjection() StatusProjection {
 	}
 	// Read once: the refusal is the cause of the backend's refusal too, so
 	// it is named before the backend's generic reason.
-	profileRefusal := s.view.ackProfileRefusal()
-	if backendReason != "" || leaseNotHeld || profileRefusal != "" {
+	profileRefusal, storeStopped := s.view.ackProfileRefusal(), s.view.storeStopped()
+	if backendReason != "" || leaseNotHeld || profileRefusal != "" || storeStopped != "" {
 		p.FrontendPrimaryReady = false
 	}
 	if !p.FrontendPrimaryReady {
 		switch {
 		case profileRefusal != "":
 			p.NotReadyReason = profileRefusal
+		case storeStopped != "":
+			p.NotReadyReason = storeStopped
 		case leaseNotHeld:
 			p.NotReadyReason = NotReadyLeaseNotHeld
 			if masterWait != nil {
@@ -754,6 +757,8 @@ func (s *StatusServer) authorityProjection() StatusProjection {
 		replicationRole = ReplicationRoleNone
 	case superseded:
 		authorityRole = AuthorityRoleSuperseded
+		replicationRole = ReplicationRoleNotReady
+	case supportingReady && s.view.storeStopped() != "": // its engine state is from before the disk error
 		replicationRole = ReplicationRoleNotReady
 	case ep.Mode == engine.ModeRecovering:
 		replicationRole = ReplicationRoleRecovering

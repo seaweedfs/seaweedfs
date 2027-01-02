@@ -2363,8 +2363,8 @@ hosts. No check after the fact replaces the checks before the guest's first I/O.
 
 A write or sync of the volume's local store can fail while the volume runs or while it starts. Warning signs include
 write errors on the volume's disk in the kernel log, guest I/O errors on the volume, and `io_error` in the volume
-status. A write or sync failure while serving may occur without an `io_error` status: that reason is set only when a
-start fails. While the volume serves, `LocalWrites.State` in `GET /status/durable` reads `failed`, with the error in
+status. A write or sync failure while serving may occur without an `io_error` status: on a volume with one copy, or on a
+primary that no other replica can replace, that reason is set only when a start fails. While the volume serves, `LocalWrites.State` in `GET /status/durable` reads `failed`, with the error in
 `LocalWrites.Cause`. `disk_full` there is not this case: the volume tries again, and it clears when a flush has written its blocks.
 On v1.2.1 a full disk can also end in `failed`. 1.3 tries the write of the map again, so a guest that writes only over its own
 places goes on when there is room; a real error of a write or a sync is still a fault.
@@ -2415,6 +2415,18 @@ Then either reboot the host and start the volume by name, or restore it by name 
 directory ([the restore](#a-named-volume-whose-holder-is-gone-the-restore) has the steps and says what a restore
 gives up). If the volume was already reopened in this boot, or you are unsure, isolate it and report first, as
 above.
+
+**A replica of a `sync-quorum` or `sync-all` volume.** One that is not the primary, or a primary that the others can replace (below), reports
+`io_error` while it runs, and `NotReadyReason` in its status names the error. The process stays up, but it serves nothing and cannot become the
+primary. If it was the primary, blockmaster makes another replica the primary, as after the loss of its host. The guest does not move by itself:
+recover it as [after an unplanned failover](operator-guide.md#replicated-volumes-preview). The rule above is for this replica: do not start it again in the same host boot.
+With three copies and `sync-quorum` the volume takes writes with the other two. With two copies, or `sync-all`, it takes none without this
+replica, whichever role it had; reads go on.
+
+A primary steps down only when its peers can replace it and take writes without it: both are healthy in `/status/peers`, with three copies and
+`sync-quorum`. Until then it stays the primary, like the only copy of a volume: its reads go on, each write fails, and `LocalWrites.State` reads
+`failed`. With two copies, or `sync-all`, it always stays: every write needs this replica, so none would be acknowledged on another one either. A
+replica that was away and lacks writes does not catch up from a primary in this state. Copy the data off while the reads go on.
 
 ## 11. Waits an operator meets
 
