@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -894,6 +895,27 @@ func WithBucketRequired(ctx context.Context) context.Context {
 		return ctx
 	}
 	return metadata.AppendToOutgoingContext(ctx, RequireBucketKey, "true")
+}
+
+// BucketInodeKey carries the inode of the bucket (ShownInode) that the caller decided
+// a write for. CreateEntry, ObjectTransaction and AtomicRenameEntry answer as for
+// RequireBucketKey when the bucket at the path of the new entry has another one: it
+// was deleted and made again.
+// Older filers ignore it.
+const BucketInodeKey = "weed-bucket-inode"
+
+func WithBucketInode(ctx context.Context, inode uint64) context.Context {
+	return metadata.AppendToOutgoingContext(ctx, BucketInodeKey, strconv.FormatUint(inode, 10))
+}
+
+// BucketInode returns what the caller that ctx serves sent as BucketInodeKey, or 0.
+func BucketInode(ctx context.Context) uint64 {
+	v := metadata.ValueFromIncomingContext(ctx, BucketInodeKey)
+	if len(v) == 0 {
+		return 0
+	}
+	inode, _ := strconv.ParseUint(v[0], 10, 64)
+	return inode
 }
 
 // BucketRequired reports whether the caller that ctx serves sent RequireBucketKey.

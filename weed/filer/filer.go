@@ -809,9 +809,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	// of reading the path a second time. An entry a caller fetched is not that:
 	// this cannot tell how its lookup read.
 	oldFromStore := false
-	var checkBucket func() error
+	checkBucket := func(overwrite bool) error { return f.CheckExistingBucket(ctx, entry.FullPath, overwrite) }
 	if oldEntry == nil {
-		checkBucket = f.checkExistingBucket(ctx, entry.FullPath)
+		checkBucket = f.lookUpExistingBucket(ctx, entry.FullPath)
 		var findErr error
 		// A lazy fetch here would persist outside the transaction and wait on
 		// the lock it holds for a target it just deleted; a non-exclusive
@@ -865,10 +865,11 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		}
 	}()
 
+	if err := checkBucket(oldEntry != nil); err != nil {
+		return err
+	}
+
 	if oldEntry == nil {
-		if err := checkBucket(); err != nil {
-			return err
-		}
 		if !skipCreateParentDir {
 			if err := f.checkPathForNewParents(ctx, entry.FullPath); err != nil {
 				return err
@@ -1117,7 +1118,7 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 	// no such existing directory
 	if dirEntry == nil {
 		if util.FullPath(dirPath) == f.bucketAbove(entry.FullPath) {
-			if err := f.checkExistingBucket(ctx, entry.FullPath)(); err != nil {
+			if err := f.CheckExistingBucket(ctx, entry.FullPath, false); err != nil {
 				return err
 			}
 		}
