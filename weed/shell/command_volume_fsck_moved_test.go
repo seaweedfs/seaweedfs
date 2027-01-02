@@ -1,12 +1,17 @@
 package shell
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"io"
 	"maps"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
@@ -204,6 +209,76 @@ func TestVolumeFsckCountsAFileMovedDuringTheWalk(t *testing.T) {
 			if unresolved := c.unresolvedManifestEntries.Load(); unresolved != tc.unresolved {
 				t.Errorf("%d manifests could not be read, want %d", unresolved, tc.unresolved)
 			}
+		})
+	}
+}
+
+// uncertainFiler does not say up to where its log is complete, as an older version, or
+// can not read its log.
+type uncertainFiler struct {
+	stubFilerServer
+	old   bool
+	lists atomic.Int32
+}
+
+func (f *uncertainFiler) Ping(ctx context.Context, req *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
+	if f.old {
+		return &filer_pb.PingResponse{StartTimeNs: time.Now().UnixNano()}, nil
+	}
+	return f.stubFilerServer.Ping(ctx, req)
+}
+
+func (f *uncertainFiler) KvGet(context.Context, *filer_pb.KvGetRequest) (*filer_pb.KvGetResponse, error) {
+	return &filer_pb.KvGetResponse{}, nil
+}
+
+func (f *uncertainFiler) SubscribeMetadata(*filer_pb.SubscribeMetadataRequest, filer_pb.SeaweedFiler_SubscribeMetadataServer) error {
+	return errors.New("no log")
+}
+
+func (f *uncertainFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	f.lists.Add(1)
+	return f.stubFilerServer.ListEntries(req, stream)
+}
+
+// A file may have been moved unseen, so nothing is purged then. A run that only reports
+// goes on.
+func TestVolumeFsckWithoutTheMovedFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		old   bool
+		purge bool
+		want  string
+	}{
+		{name: "older filer, report", old: true, want: "upgrade the filers"},
+		{name: "older filer, purge", old: true, purge: true, want: "upgrade the filers"},
+		{name: "no log, report", want: "no log"},
+		{name: "no log, purge", purge: true, want: "no log"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &uncertainFiler{old: tc.old, stubFilerServer: stubFilerServer{entries: map[string]*filer_pb.Entry{
+				"/file": {Attributes: &filer_pb.FuseAttributes{}, Chunks: []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: 1}, Size: 10}}},
+			}}}
+			volumes := &orphansTestServer{appendAtNs: map[uint64]uint64{1: 1, 2: 1}}
+			env := orphansTestEnv(t, "", f, startConfigureReplicationTestVolumeServer(t, volumes, 7))
+			args := []string{"-v", "-cutoffTimeAgo=0"}
+			if tc.purge {
+				args = append(args, "-reallyDeleteFromVolume")
+			}
+			var output bytes.Buffer
+			err := (&commandVolumeFsck{}).Do(args, env, &output)
+			require.Empty(t, volumes.deleted, output.String())
+			if tc.purge {
+				require.ErrorContains(t, err, tc.want)
+				if tc.old {
+					require.Zero(t, f.lists.Load(), "the filer was read before it was asked")
+				}
+				return
+			}
+			require.NoError(t, err)
+			require.Contains(t, output.String(), "WARNING: files that are moved")
+			require.Contains(t, output.String(), tc.want)
+			require.Contains(t, output.String(), "7,0200000000", "the orphan is not reported")
 		})
 	}
 }

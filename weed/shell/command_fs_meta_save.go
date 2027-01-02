@@ -217,37 +217,39 @@ func writeMetaEntries(commandEnv *CommandEnv, writer io.Writer, path string, ver
 // delete referenced needles.
 // doTraverseAndSaving feeds every entry at and below path through genFn and
 // saveFn: from one snapshot of the filer store when the filer can provide it,
-// by walking otherwise. With countMoved a walk is followed by the chunks that
-// came to a path while it ran, so that a file renamed meanwhile is not missed
-// either way.
-func doTraverseAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, verbose bool, skipSystemLog, countMoved bool, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error {
+// by walking otherwise. With movedNotCounted a walk is followed by the chunks
+// that came to a path while it ran, so that a file renamed meanwhile is not
+// missed either way. If that is not possible, movedNotCounted is told why, before
+// the walk if it is known by then, and returns an error to stop.
+func doTraverseAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, verbose bool, skipSystemLog bool, movedNotCounted func(error) error, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error {
 	if used, err := doTraverseSnapshotAndSaving(filerClient, writer, path, verbose, skipSystemLog, genFn, saveFn); used || err != nil {
 		return err
 	}
 	var sinceNs int64
-	if countMoved {
-		var err error
-		if sinceNs, err = treewalk.SnapshotTsNs(context.Background(), filerClient, "/"); err != nil {
-			return err
-		}
-		if sinceNs == 0 { // a filer that does not say: begin well before the walk, by its clock
-			if sinceNs, err = treewalk.LogReachedTsNs(context.Background(), filerClient); err != nil {
+	if movedNotCounted != nil {
+		reachedNs, err := treewalk.LogReachedTsNs(context.Background(), filerClient)
+		if err != nil {
+			if err = movedNotCounted(err); err != nil {
 				return err
 			}
-			sinceNs -= int64(time.Minute)
+			movedNotCounted = nil
+		} else if sinceNs, err = treewalk.SnapshotTsNs(context.Background(), filerClient, "/"); err != nil {
+			return err
+		} else if sinceNs == 0 { // a filer that does not say: begin well before the walk, by its clock
+			sinceNs = reachedNs - int64(time.Minute)
 		}
 	}
-	if err := doTraverseBfsAndSaving(filerClient, writer, path, verbose, skipSystemLog, genFn, saveFn); err != nil || !countMoved {
+	if err := doTraverseBfsAndSaving(filerClient, writer, path, verbose, skipSystemLog, genFn, saveFn); err != nil || movedNotCounted == nil {
 		return err
 	}
-	return doFollowMovedAndSaving(filerClient, writer, path, sinceNs, genFn, saveFn)
+	return doFollowMovedAndSaving(filerClient, writer, path, sinceNs, movedNotCounted, genFn, saveFn)
 }
 
 // doFollowMovedAndSaving feeds the chunks that came to a path since sinceNs
 // through genFn and saveFn. A walk reads each directory at another time, so it
 // misses a file that is moved from a directory it has not read yet into one that
 // it has, and the parts of an upload that become an object there.
-func doFollowMovedAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, sinceNs int64, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error {
+func doFollowMovedAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, sinceNs int64, movedNotCounted func(error) error, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	outputChan := make(chan interface{}, 1024)
@@ -299,7 +301,7 @@ func doFollowMovedAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, 
 		return saveErr
 	}
 	if err != nil {
-		return fmt.Errorf("read what changed during the walk of %s: %w", path, err)
+		return movedNotCounted(fmt.Errorf("read what changed during the walk of %s: %w", path, err))
 	}
 	if writer != nil {
 		fmt.Fprintf(writer, "and %d changes that were made meanwhile\n", changes)

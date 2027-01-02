@@ -1167,6 +1167,28 @@ func (m *locatingGroupMaster) CollectionList(context.Context, *master_pb.Collect
 	return &master_pb.CollectionListResponse{Collections: []*master_pb.Collection{{Name: "east_photos"}, {Name: "east__meta"}}}, nil
 }
 
+// orphansTestEnv has a filer of the group, and a volume server that has volume 7.
+func orphansTestEnv(t *testing.T, filerGroup string, server filer_pb.SeaweedFilerServer, node *master_pb.DataNodeInfo) *CommandEnv {
+	t.Helper()
+	_, topology := configureReplicationTestEnv(node)
+	filerAddress := startFiler(t, server)
+	master := &locatingGroupMaster{
+		locatingMaster: locatingMaster{fsckIndexMaster{topology: topology}, []*master_pb.DataNodeInfo{node}},
+		groups:         filerGroupMaster{filers: map[string]string{filerGroup: string(filerAddress)}},
+	}
+	master.leader = startFakeDiscoveryMaster(t, master)
+	env, cancel := discoveryEnv(master.leader, 3*time.Second)
+	t.Cleanup(cancel)
+	env.SetNoLock(true)
+	env.option.FilerAddress = filerAddress
+	*env.option.FilerGroup = filerGroup
+	require.Eventually(t, func() bool {
+		locations, _ := env.MasterClient.GetLocationsClone(7)
+		return len(locations) == 1
+	}, 3*time.Second, 10*time.Millisecond)
+	return env
+}
+
 // The old collections of a renamed group are purged of what it wrote under the
 // old name. Those of a stopped group are left alone, also when it took the name
 // of a renamed one.
@@ -1196,20 +1218,7 @@ func TestVolumeFsckPurgesTheOldCollectionsOfARenamedGroup(t *testing.T) {
 				node := startConfigureReplicationTestVolumeServer(t, volumes, 7, 8)
 				node.DiskInfos[""].VolumeInfos[0].Collection = "east_photos"
 				node.DiskInfos[""].VolumeInfos[1].Collection = "east__meta"
-				_, topology := configureReplicationTestEnv(node)
-				master := &locatingGroupMaster{
-					locatingMaster: locatingMaster{fsckIndexMaster{topology: topology}, []*master_pb.DataNodeInfo{node}},
-					groups:         filerGroupMaster{filers: map[string]string{"west": string(startFiler(t, west))}},
-				}
-				master.leader = startFakeDiscoveryMaster(t, master)
-				env, cancel := discoveryEnv(master.leader, 3*time.Second)
-				defer cancel()
-				env.SetNoLock(true)
-				*env.option.FilerGroup = "west"
-				require.Eventually(t, func() bool {
-					locations, _ := env.MasterClient.GetLocationsClone(7)
-					return len(locations) == 1
-				}, 3*time.Second, 10*time.Millisecond)
+				env := orphansTestEnv(t, "west", west, node)
 
 				var output bytes.Buffer
 				require.NoError(t, (&commandVolumeFsck{}).Do(append([]string{"-reallyDeleteFromVolume", "-cutoffTimeAgo=0"}, args...), env, &output))

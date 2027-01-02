@@ -75,39 +75,36 @@ func FollowThroughNow(ctx context.Context, client filer_pb.FilerClient, clientNa
 }
 
 // LogReachedTsNs is a log position that no change the filer has made is above, by the
-// clock of the filer.
+// clock of the filer. It fails if the filer is too old for FollowThroughNow.
 func LogReachedTsNs(ctx context.Context, client filer_pb.FilerClient) (int64, error) {
 	reachedNs, _, err := logPositions(ctx, client)
 	return reachedNs, err
 }
 
 // logPositions returns LogReachedTsNs and the position that the log has every change up
-// to, or 0 for it if the filer is too old to say.
+// to. An older filer does not say the latter. The position of a listing is no substitute:
+// that goes on after a while without another filer that has fallen behind.
 func logPositions(ctx context.Context, client filer_pb.FilerClient) (reachedNs, completeNs int64, err error) {
 	err = client.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
 		resp, err := c.Ping(ctx, &filer_pb.PingRequest{WithLogTsNs: true})
 		if err != nil {
 			return fmt.Errorf("ask how far the metadata log has come: %w", err)
 		}
-		if reachedNs, completeNs = resp.LogTsNs, resp.LogCompleteTsNs; reachedNs == 0 { // an older filer
-			reachedNs = resp.StartTimeNs
+		if resp.LogCompleteTsNs == 0 {
+			return errors.New("the filer is too old to say up to where its metadata log is complete, upgrade the filers")
 		}
+		reachedNs, completeNs = resp.LogTsNs, resp.LogCompleteTsNs
 		return nil
 	})
 	return reachedNs, completeNs, err
 }
 
-// waitForLog returns once the filer's log has every change up to tsNs. It fails if the
-// filer does not say so, as an older one. The position of a listing does not say it: that
-// goes on after a while without another filer that has fallen behind.
+// waitForLog returns once the filer's log has every change up to tsNs.
 func waitForLog(ctx context.Context, client filer_pb.FilerClient, tsNs int64) error {
 	for {
 		_, completeNs, err := logPositions(ctx, client)
 		if err != nil || completeNs >= tsNs {
 			return err
-		}
-		if completeNs == 0 {
-			return errors.New("the filer does not say up to where its metadata log is complete, which a newer version does")
 		}
 		select {
 		case <-time.After(time.Second):
