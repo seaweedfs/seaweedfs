@@ -45,8 +45,8 @@ func init() {
 
 // Handler keeps buckets, or directories in them, within a size. A job per
 // bucket runs s3.bucket.trim for each line that its configuration has for the
-// bucket, which deletes the objects that were modified longest ago and keeps
-// the newest that fit.
+// bucket, which deletes the objects that were written longest ago and keeps the
+// newest that fit.
 type Handler struct {
 	grpcDialOption grpc.DialOption
 }
@@ -63,7 +63,7 @@ func (h *Handler) Capability() *plugin_pb.JobTypeCapability {
 		MaxDetectionConcurrency: 1,
 		MaxExecutionConcurrency: 1,
 		DisplayName:             "S3 Bucket Trim",
-		Description:             "Keep buckets and directories within a size: the objects modified longest ago go first.",
+		Description:             "Keep buckets and directories within a size: the objects written longest ago go first.",
 		Weight:                  20,
 	}
 }
@@ -72,7 +72,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 	return &plugin_pb.JobTypeDescriptor{
 		JobType:           jobType,
 		DisplayName:       "S3 Bucket Trim",
-		Description:       "Keep buckets and directories within a size: delete the objects modified longest ago, as s3.bucket.trim does.",
+		Description:       "Keep buckets and directories within a size: delete the objects written longest ago, as s3.bucket.trim does.",
 		Icon:              "bi bi-scissors",
 		DescriptorVersion: 1,
 		AdminConfigForm: &plugin_pb.ConfigForm{
@@ -88,8 +88,8 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 						{
 							Name:        trimsField,
 							Label:       "Trims",
-							Description: "One bucket or directory per line, with the options of s3.bucket.trim. Without -apply a job only tells what it would delete. End the -prefix of a directory with a slash.",
-							Placeholder: "-name=cache -keepNewestMB=102400 -apply\n-name=main -prefix=tmp/ -keepNewestMB=10240 -minAge=72h -apply",
+							Description: "One bucket or directory per line, with the options of s3.bucket.trim. Without -apply a job only tells what it would delete. End the -prefix of a directory with a slash. Objects written within 24 hours stay, also in a bucket that is over its limit, unless the line has a lower -minAge. One line of a bucket can have -quotaPercent: choose a detection interval in which the bucket does not fill up.",
+							Placeholder: "-name=cache -keepNewestMB=102400 -apply\n-name=main -prefix=tmp/ -quotaPercent=80 -apply",
 							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_STRING,
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_TEXTAREA,
 						},
@@ -128,6 +128,7 @@ type trim struct {
 func readTrims(config map[string]*plugin_pb.ConfigValue) (byBucket map[string][]trim, problems []string) {
 	var trims []trim
 	count := make(map[string]int)     // by target
+	byQuota := make(map[string]int)   // lines with -quotaPercent, by bucket
 	rejected := make(map[string]bool) // by bucket, "" when a line does not tell it
 	for line := range strings.Lines(pluginworker.ReadStringConfig(config, trimsField, "")) {
 		if line = strings.TrimSpace(line); line == "" || strings.HasPrefix(line, "#") {
@@ -153,17 +154,27 @@ func readTrims(config map[string]*plugin_pb.ConfigValue) (byBucket map[string][]
 		}
 		target := options.Bucket + "/" + options.Prefix
 		count[target]++
+		if options.QuotaPercent > 0 {
+			byQuota[options.Bucket]++
+		}
 		trims = append(trims, trim{line, target, options})
 	}
 
 	byBucket = make(map[string][]trim)
 	for _, t := range trims {
+		bucket, double := t.options.Bucket, ""
 		if count[t.target] > 1 {
-			problems = append(problems, fmt.Sprintf("%s: there is more than one line for %s", t.line, t.target))
-			rejected[t.options.Bucket] = true
+			double = "for " + t.target
+		} else if t.options.QuotaPercent > 0 && byQuota[bucket] > 1 {
+			// each of them would delete for the same excess
+			double = "with -quotaPercent for " + bucket
+		}
+		if double != "" {
+			problems = append(problems, fmt.Sprintf("%s: there is more than one line %s", t.line, double))
+			rejected[bucket] = true
 			continue
 		}
-		byBucket[t.options.Bucket] = append(byBucket[t.options.Bucket], t)
+		byBucket[bucket] = append(byBucket[bucket], t)
 	}
 	for _, bucket := range slices.Sorted(maps.Keys(byBucket)) {
 		if rejected[bucket] || rejected[""] {
@@ -174,6 +185,20 @@ func readTrims(config map[string]*plugin_pb.ConfigValue) (byBucket map[string][]
 	for _, trims := range byBucket {
 		// what goes from a directory makes room in its bucket too
 		slices.SortStableFunc(trims, func(a, b trim) int { return cmp.Compare(len(b.options.Prefix), len(a.options.Prefix)) })
+		// the whole bucket counts for -quotaPercent: only what contains its directory comes later
+		if at := slices.IndexFunc(trims, func(t trim) bool { return t.options.QuotaPercent > 0 }); at >= 0 {
+			directory := trims[at].options.Prefix
+			order := func(t trim) int {
+				switch {
+				case t.options.QuotaPercent > 0:
+					return 1
+				case strings.HasPrefix(directory, t.options.Prefix):
+					return 2
+				}
+				return 0
+			}
+			slices.SortStableFunc(trims, func(a, b trim) int { return cmp.Compare(order(a), order(b)) })
+		}
 	}
 	return byBucket, problems
 }
@@ -205,6 +230,9 @@ func (h *Handler) Detect(ctx context.Context, request *plugin_pb.RunDetectionReq
 		var keep []string
 		for _, t := range byBucket[bucket] {
 			size := util.BytesToHumanReadable(uint64(t.options.KeepNewestMB) << 20)
+			if t.options.QuotaPercent > 0 {
+				size = fmt.Sprintf("what fits %v%% of the bucket quota", t.options.QuotaPercent)
+			}
 			if !t.options.Apply {
 				size += " (simulation)"
 			}
@@ -308,6 +336,10 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 			fmt.Fprintf(&out, "%s skipped, since a trim below it failed\n", t.target)
 			continue
 		}
+		if len(failed) > 0 && t.options.QuotaPercent > 0 {
+			fmt.Fprintf(&out, "%s skipped, since another trim of the bucket failed\n", t.target)
+			continue
+		}
 		t.options.Progress = func(message string) {
 			_ = sender.SendProgress(&plugin_pb.JobProgressUpdate{
 				JobId: request.Job.JobId, JobType: jobType,
@@ -318,7 +350,9 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 		t.options.Progress("listing")
 		if err = shell.TrimBucket(ctx, commandEnv, &out, t.options); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", t.target, err))
-			failed = append(failed, t.options.Prefix)
+			if !errors.Is(err, shell.ErrStaysOverQuotaPercent) { // it has nothing left to delete
+				failed = append(failed, t.options.Prefix)
+			}
 		}
 	}
 	return complete(strings.ReplaceAll(strings.TrimSpace(out.String()), "\n", "; "), errors.Join(errs...))

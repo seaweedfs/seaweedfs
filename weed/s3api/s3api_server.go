@@ -1245,6 +1245,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 
 		// Apply CORS middleware to bucket routers for automatic CORS header handling
 		bucket.Use(corsMiddleware.Handler)
+		bucket.Use(s3a.noteBucket)
 
 		// Bucket-specific OPTIONS handler for CORS preflight requests
 		// No path matcher, so it also catches the path-style bucket root (/bucket),

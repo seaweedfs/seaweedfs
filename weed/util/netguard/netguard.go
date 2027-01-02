@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -133,6 +134,16 @@ func allZero(b []byte) bool {
 	return true
 }
 
+// The addresses of a name share dialTimeout, or what is left of the request's
+// time, as in net.Dialer: one that does not answer leaves time for the others.
+const (
+	dialTimeout    = 30 * time.Second
+	minDialTimeout = 2 * time.Second
+)
+
+// dialAddress is a variable so tests can stand in for the network.
+var dialAddress = util.OutboundDialContext
+
 // DialContext returns a DialContext that resolves the host itself and applies
 // CheckIP to every resolved address immediately before dialing. This closes
 // the DNS-rebinding window between an up-front check of endpoint and the
@@ -151,15 +162,16 @@ func DialContext(endpoint string, policy Policy) func(ctx context.Context, netwo
 			}
 			return util.OutboundDialContext(ctx, network, addr)
 		}
-		// Otherwise resolve, validate every answer, and dial the first IP
-		// that passes the deny list. Using a literal-IP target prevents the
+		// Otherwise resolve, validate every answer, and dial the IPs that
+		// pass the deny list until one answers. Using a literal-IP target prevents the
 		// kernel resolver in net.Dialer from looking the name up a second
 		// time inside Dial and getting a different answer.
 		addrs, lookupErr := LookupIPAddr(ctx, host)
 		if lookupErr != nil {
 			return nil, fmt.Errorf("resolve remote endpoint host %q: %w", host, lookupErr)
 		}
-		var firstBlockErr error
+		var allowed []net.IP
+		var firstBlockErr, firstDialErr error
 		for _, a := range addrs {
 			if err := CheckIP(endpoint, a.IP, policy); err != nil {
 				if firstBlockErr == nil {
@@ -167,7 +179,24 @@ func DialContext(endpoint string, policy Policy) func(ctx context.Context, netwo
 				}
 				continue
 			}
-			return util.OutboundDialContext(ctx, network, net.JoinHostPort(a.IP.String(), port))
+			allowed = append(allowed, a.IP)
+		}
+		ctx, cancelAll := context.WithTimeout(ctx, dialTimeout)
+		defer cancelAll()
+		deadline, _ := ctx.Deadline()
+		for i, ip := range allowed {
+			dialCtx, cancel := context.WithTimeout(ctx, max(time.Until(deadline)/time.Duration(len(allowed)-i), minDialTimeout))
+			conn, err := dialAddress(dialCtx, network, net.JoinHostPort(ip.String(), port))
+			cancel()
+			if err == nil {
+				return conn, nil
+			}
+			if firstDialErr == nil {
+				firstDialErr = err
+			}
+		}
+		if firstDialErr != nil {
+			return nil, firstDialErr
 		}
 		if firstBlockErr != nil {
 			return nil, firstBlockErr

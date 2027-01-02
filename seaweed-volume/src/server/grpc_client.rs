@@ -161,12 +161,15 @@ pub async fn connect_guarded(
         });
     }
     let target_owned = target.to_string();
+    let timeout = endpoint
+        .get_connect_timeout()
+        .unwrap_or(GRPC_CONNECT_TIMEOUT);
     let connector = tower::service_fn(move |uri: Uri| {
         let target = target_owned.clone();
         async move {
             let host = uri.host().unwrap_or_default().to_string();
             let port = uri.port_u16().unwrap_or(80);
-            crate::remote_storage::guarded_tcp_connect(&host, port, &target)
+            crate::remote_storage::guarded_tcp_connect(&host, port, &target, timeout)
                 .await
                 .map(hyper_util::rt::TokioIo::new)
         }
