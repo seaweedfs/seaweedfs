@@ -43,14 +43,15 @@ func TestExpCmdSNAdvancesOnlyOnNonImmediateRequests(t *testing.T) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 
+	running := uint32(0) // numbered commands without a status: the window leaves them out
 	check := func(step string, p *iscsi.PDU, opcode uint8, want uint32) {
 		t.Helper()
 		if p.Opcode() != opcode {
 			t.Fatalf("%s: got %s, want %s", step, iscsi.OpcodeName(p.Opcode()), iscsi.OpcodeName(opcode))
 		}
-		if p.ExpCmdSN() != want || p.MaxCmdSN() != want+31 {
+		if p.ExpCmdSN() != want || p.MaxCmdSN() != want+31-running {
 			t.Errorf("%s: ExpCmdSN=%#x MaxCmdSN=%#x, want %#x and %#x",
-				step, p.ExpCmdSN(), p.MaxCmdSN(), want, want+31)
+				step, p.ExpCmdSN(), p.MaxCmdSN(), want, want+31-running)
 		}
 	}
 
@@ -94,6 +95,7 @@ func TestExpCmdSNAdvancesOnlyOnNonImmediateRequests(t *testing.T) {
 	write.SetExpectedDataTransferLength(512)
 	write.SetCDB([16]byte{iscsi.ScsiWrite10, 8: 1})
 	r2t := exchange(t, conn, write)
+	running = 1
 	check("R2T", r2t, iscsi.OpR2T, first+3)
 	if err := iscsi.WritePDU(conn, nop(8, first+3)); err != nil {
 		t.Fatalf("write NOP-Out: %v", err)
@@ -104,12 +106,20 @@ func TestExpCmdSNAdvancesOnlyOnNonImmediateRequests(t *testing.T) {
 	dataOut.SetInitiatorTaskTag(7)
 	dataOut.SetTargetTransferTag(r2t.TargetTransferTag())
 	dataOut.DataSegment = make([]byte, 512)
-	check("WRITE response", exchange(t, conn, dataOut), iscsi.OpSCSIResp, first+3)
+	// The ping does not wait for the write: either answer may come first.
+	written := exchange(t, conn, dataOut)
 	queued, err := iscsi.ReadPDU(conn)
 	if err != nil {
-		t.Fatalf("read NOP-In: %v", err)
+		t.Fatalf("read the second answer: %v", err)
+	}
+	if written.Opcode() == iscsi.OpNOPIn {
+		written, queued = queued, written
+	} else {
+		running = 0
 	}
 	check("queued NOP-Out", queued, iscsi.OpNOPIn, first+3)
+	running = 0
+	check("WRITE response", written, iscsi.OpSCSIResp, first+3)
 
 	read := numberedPDU(iscsi.OpSCSICmd, iscsi.FlagF|iscsi.FlagR, 9, first+3, true)
 	read.SetExpectedDataTransferLength(512)

@@ -80,6 +80,10 @@ func TestT2Batch10_5_ModeSense6_Page0AControl_MinimalBody(t *testing.T) {
 	if r.Data[4] != 0x0a {
 		t.Fatalf("page code=0x%02x want 0x0A", r.Data[4])
 	}
+	// SIMPLE commands run side by side: the page may not promise their order.
+	if got := r.Data[7] >> 4; got != 1 {
+		t.Fatalf("QUEUE ALGORITHM MODIFIER=%d want 1, unrestricted reordering", got)
+	}
 }
 
 func TestT2Batch10_5_ModeSense6_Page3FAll_ReturnsCachingAndControl(t *testing.T) {
