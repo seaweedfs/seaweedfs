@@ -35,15 +35,8 @@ func retentionBoundaryStores(t *testing.T) map[string]storage.LogicalStorage {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ws.Close() })
-	ws.SetRecoveryRetentionLSNs(3) // checkpoint 5 retains from LSN 3
 	write(ws, 4096)
-	deadline := time.Now().Add(10 * time.Second)
-	for ws.CheckpointLSN() < 5 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if cp := ws.CheckpointLSN(); cp != 5 {
-		t.Fatalf("precondition: walstore checkpoint %d, want 5", cp)
-	}
+	ws.AdvanceWALTail(3)
 
 	stores := map[string]storage.LogicalStorage{"memorywal": mem, "walstore": ws}
 	for name, s := range stores {

@@ -109,7 +109,7 @@ type WALStore struct {
 	closed    bool
 	nextLSN   uint64 // next LSN to assign to a write
 	syncedLSN uint64 // highest LSN durably present in extent OR WAL after fsync
-	walTail   uint64 // exposed S boundary (oldest retained LSN)
+	walTail   uint64 // floor of the S boundary (AdvanceWALTail)
 	walHead   uint64 // exposed H boundary (newest written LSN)
 
 	// extentBase is the absolute file offset where the extent region
@@ -123,10 +123,10 @@ type WALStore struct {
 	checkpointLSN uint64
 
 	// recoveryRetentionLSNs is the operator-tunable retention window
-	// past checkpointLSN: the recovery scan accepts fromLSN as long
-	// as fromLSN > checkpointLSN - recoveryRetentionLSNs. Zero means
-	// strict checkpoint-driven recycle. Operator sets via
-	// blockvolume's --wal-retention-lsns flag at store construction.
+	// below checkpointLSN: the checkpoint moves the retained tail to
+	// checkpointLSN - recoveryRetentionLSNs at most (reclaimThroughV3),
+	// so a reopened store still holds the entries above. Operator sets
+	// via blockvolume's --wal-retention-lsns flag at store construction.
 	// Stored in-memory only — NOT persisted to the superblock; on
 	// restart the daemon re-applies the flag.
 	//
@@ -293,7 +293,6 @@ func openInitializedV3(path string, f *os.File, sb *superblock, metadata BlockMe
 		extentBase:     sb.WALOffset + sb.WALSize,
 		nextLSN:        sb.WALCheckpointLSN + 1,
 		syncedLSN:      sb.WALCheckpointLSN,
-		walTail:        retainedLSNFromCheckpoint(sb.WALCheckpointLSN),
 		walHead:        sb.WALCheckpointLSN,
 		checkpointLSN:  sb.WALCheckpointLSN,
 	}
@@ -367,13 +366,6 @@ func (s *WALStore) walUsedFraction() float64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.walPressureRLocked()
-}
-
-func retainedLSNFromCheckpoint(checkpointLSN uint64) uint64 {
-	if checkpointLSN == 0 {
-		return 0
-	}
-	return checkpointLSN + 1
 }
 
 func (s *WALStore) writeExtentIfCurrent(lba, expectedLSN uint64, data []byte) (bool, error) {
@@ -1097,7 +1089,19 @@ func (s *WALStore) syncWithPhases(phases *SyncPhaseStats) (uint64, error) {
 func (s *WALStore) Boundaries() (R, S, H uint64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.syncedLSN, s.walTail, s.walHead
+	return s.syncedLSN, s.heldFromRLocked(), s.walHead
+}
+
+// heldFromRLocked is S, the first LSN that the log still holds: the next LSN if
+// it holds none, 0 in a store that never had one. Caller holds s.mu.
+func (s *WALStore) heldFromRLocked() uint64 {
+	switch {
+	case s.nextLSN <= 1:
+		return 0
+	case s.v3 == nil || s.v3.w == nil:
+		return max(s.walTail, s.nextLSN)
+	}
+	return max(s.walTail, s.v3.w.heldFromV3(s.nextLSN))
 }
 
 // NextLSN returns the LSN that the next Write will receive.
@@ -1125,10 +1129,9 @@ func (s *WALStore) ChunkBlocks() uint64 {
 	return s.v3.ownedMap.chunkBlocks
 }
 
-// SetRecoveryRetentionLSNs configures the WAL retention window past
-// checkpointLSN. After this is set, the recovery scan accepts
-// fromLSN > checkpointLSN - retentionLSNs. Zero (the default)
-// preserves strict checkpoint-driven recycle.
+// SetRecoveryRetentionLSNs configures the WAL retention window below
+// checkpointLSN: the entries that the checkpoint does not release, so
+// that a reopened store can serve them. Zero is the default.
 //
 // Operator-tunable via blockvolume's --wal-retention-lsns flag.
 // In-memory only; not persisted (re-applied on restart from CLI).

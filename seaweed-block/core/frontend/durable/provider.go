@@ -189,16 +189,12 @@ type ProviderConfig struct {
 	// ends it now. It is read on the wait's poll and must not block.
 	ChunkMasterWait func(start time.Time) (deadline time.Time, final bool)
 
-	// WALRetentionLSNs is the operator-tunable retention window past
-	// the substrate's checkpoint LSN (G6 §1.A α). Zero = pre-G6
-	// strict checkpoint-driven recycle. Non-zero relaxes the recycle
-	// gate so a slow replica still has a recovery scan path while
-	// it lags within the configured envelope.
-	//
-	// Substrate semantics:
-	//   - ImplWALStore (append-only): WAL retention is purely the
-	//     scan-time gate; non-zero value relaxes the gate to
-	//     fromLSN > checkpointLSN - WALRetentionLSNs.
+	// WALRetentionLSNs is the operator-tunable retention window below
+	// the store's checkpoint LSN (G6 §1.A α): the checkpoint does not
+	// release the last WALRetentionLSNs entries, so a store that is
+	// opened again can still serve them to a replica that lacks them.
+	// Zero releases all. An open store also serves what it released,
+	// until the writer comes round to it (INV-WAL-V3-HELD-LOG-001).
 	//
 	// Pinned by: INV-G6-RETENTION-POLICY-OPERATOR-VISIBLE.
 	WALRetentionLSNs uint64

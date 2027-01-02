@@ -2,11 +2,14 @@ package transport
 
 import (
 	"bytes"
+	"context"
 	"net"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/engine"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
@@ -219,5 +222,39 @@ func TestCatchUpWithoutTheSendersRowsIsNotAcked(t *testing.T) {
 	}
 	if !table.Invalid() {
 		t.Fatal("the replica's epoch table is valid after a catch-up without the primary's rows")
+	}
+}
+
+// TestAReplicaThatMissesEntriesOfTheCheckpointIsCaughtUp: the checkpoint has
+// released all entries of the primary, as it does within a moment of each
+// write. A replica that lacks three of them is sent these three.
+func TestAReplicaThatMissesEntriesOfTheCheckpointIsCaughtUp(t *testing.T) {
+	primary, replica, listener, _ := catchUpStores(t, 3)
+	// The checkpoint of entry 6 keeps none, whatever the one of entry 5 kept.
+	primary.SetRecoveryRetentionLSNs(0)
+	if _, err := primary.Write(5, bytes.Repeat([]byte{0x45}, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := primary.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := waits.Deadline(t, t.Context(), 10*time.Second)
+	defer cancel()
+	if err := waits.Poll(ctx, "the checkpoint covers the log", 5*time.Millisecond, func(context.Context) (bool, error) { return primary.CheckpointLSN() == 6, nil }); err != nil {
+		t.Fatal(err)
+	}
+	exec := epochOneExecutor(t, primary, listener.Addr())
+	p := exec.Probe("r1", "", "", 1, 1, 1)
+	if got := engine.ClassifyProgress(engine.ReplicaProgressFact{ReplicaR: p.ReplicaFlushedLSN, ReplicaRKnown: true, PrimaryS: p.PrimaryTailLSN, PrimaryH: p.PrimaryHeadLSN, PrimaryBoundsKnown: true}); !p.Success || got != engine.DecisionCatchUp {
+		t.Fatalf("a replica that ends at 3 of 6: %v, want a catch-up; probe %+v", got, p)
+	}
+	if r := runCatchUpFrom(t, exec, p.ReplicaFlushedLSN+1, p.PrimaryHeadLSN); !r.Success || r.AchievedLSN != 6 {
+		t.Fatalf("catch-up from the probe's R: %+v; want 6 achieved", r)
+	}
+	for lba := range uint32(6) {
+		want, err := primary.Read(lba)
+		if got, rerr := replica.Read(lba); err != nil || rerr != nil || !bytes.Equal(got, want) {
+			t.Fatalf("block %d of the replica: %x, %v; want %x, %v", lba, got[:1], rerr, want[:1], err)
+		}
 	}
 }

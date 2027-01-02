@@ -494,12 +494,8 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
 		store.mu.Unlock()
 		return r, mapCoverageRefusal("recovery_lifetime_changed")
 	}
-	checkpoint := store.checkpointLSN
-	if checkpoint >= maxLSN && maxLSN+1 > store.walTail {
-		store.walTail = maxLSN + 1
-	}
 	// Every dirty entry at or below the checkpoint, not only this batch's.
-	store.checkpointedV3Locked(checkpoint)
+	store.checkpointedV3Locked(store.checkpointLSN)
 
 	store.mu.Unlock()
 

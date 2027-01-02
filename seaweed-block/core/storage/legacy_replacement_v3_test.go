@@ -1226,16 +1226,16 @@ func TestNativeReplacementCloseJoinsSync(t *testing.T) {
 
 func TestNativeReplacementRecycledRangeIsTyped(t *testing.T) {
 	s, _ := newMappedCheckpointStoreV3(t)
-	for i := uint32(1); i <= 5; i++ {
+	for i := uint32(1); i <= v3TestWAL/4096; i++ { // the ring does not hold the first any more
 		if _, err := s.Write(i, blk(byte(i))); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if _, err := s.Sync(); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.flusher.flushOnce(); err != nil {
-		t.Fatal(err)
+		if _, err := s.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.flusher.flushOnce(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	emitted := 0
 	err := s.ScanLBAs(1, func(RecoveryEntry) error { emitted++; return nil })
