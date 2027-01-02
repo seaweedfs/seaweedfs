@@ -274,7 +274,7 @@ func finishDeletesOfDecodedVolume(grpcDialOption grpc.DialOption, target pb.Serv
 }
 
 // repeatJournaledDeletes unmounts the shards and repeats the deletes of their
-// journals in the decoded volume. It returns the servers it unmounted them on.
+// journals and indexes in the decoded volume. It returns the servers it unmounted them on.
 func repeatJournaledDeletes(grpcDialOption grpc.DialOption, target pb.ServerAddress, nodeToShardsInfo map[pb.ServerAddress]*erasure_coding.ShardsInfo, collection string, vid needle.VolumeId) (unmounted []pb.ServerAddress, err error) {
 	// Shard 0 first: that a data shard is missing tells a repeated ec.decode that
 	// this has begun.
@@ -295,6 +295,13 @@ func repeatJournaledDeletes(grpcDialOption grpc.DialOption, target pb.ServerAddr
 			return unmounted, fmt.Errorf("read the deletes journaled on %s: %w", location, err)
 		}
 		maps.Copy(deleted, ids)
+		marked, err := readEcIndexDeletes(grpcDialOption, location, collection, vid)
+		if err != nil {
+			return unmounted, fmt.Errorf("read the deletes in the index on %s: %w", location, err)
+		}
+		for _, id := range marked {
+			deleted[id] = struct{}{}
+		}
 	}
 	return unmounted, deleteJournaledNeedles(grpcDialOption, target, vid, deleted, 0)
 }
@@ -308,6 +315,55 @@ func readEcDeletionJournal(grpcDialOption grpc.DialOption, holder pb.ServerAddre
 	decoder := erasure_coding.NewEcjIdDecoder()
 	err := copyEcFile(grpcDialOption, holder, collection, vid, ".ecj", math.MaxInt64, func(content []byte) { decoder.Write(content) })
 	return decoder.Ids(), err
+}
+
+// readEcIndexDeletes returns the needles marked deleted in the .ecx of an ec shard
+// holder. A rebuild there moves them from the .ecj, so read that one first.
+func readEcIndexDeletes(grpcDialOption grpc.DialOption, holder pb.ServerAddress, collection string, vid needle.VolumeId) ([]types.NeedleId, error) {
+	// The server may have been built with the other offset size.
+	indexes := []*ecxDeletes{{rowSize: types.NeedleIdSize + 4 + types.SizeSize}, {rowSize: types.NeedleIdSize + 5 + types.SizeSize}}
+	if err := copyEcFile(grpcDialOption, holder, collection, vid, ".ecx", math.MaxInt64, func(content []byte) {
+		for _, index := range indexes {
+			index.write(content)
+		}
+	}); err != nil {
+		return nil, err
+	}
+	for _, index := range indexes {
+		if len(index.rows) == 0 && !index.unsorted {
+			return index.deleted, nil
+		}
+	}
+	return nil, errors.New("the .ecx is not a sorted index")
+}
+
+// ecxDeletes collects the deleted needles of an .ecx. Read with a wrong row size,
+// live needles look deleted, but the rows are not sorted then.
+type ecxDeletes struct {
+	rowSize  int
+	rows     []byte // not read yet
+	last     types.NeedleId
+	started  bool
+	unsorted bool
+	deleted  []types.NeedleId
+}
+
+func (d *ecxDeletes) write(content []byte) {
+	if d.unsorted {
+		return
+	}
+	d.rows = append(d.rows, content...)
+	for ; len(d.rows) >= d.rowSize; d.rows = d.rows[d.rowSize:] {
+		id := types.BytesToNeedleId(d.rows[:types.NeedleIdSize])
+		if d.started && id <= d.last {
+			d.unsorted = true
+			return
+		}
+		d.started, d.last = true, id
+		if types.BytesToSize(d.rows[d.rowSize-types.SizeSize : d.rowSize]).IsDeleted() {
+			d.deleted = append(d.deleted, id)
+		}
+	}
 }
 
 // copyEcFile passes up to size bytes of an ec file to receive, which is called at
