@@ -1379,6 +1379,14 @@ func (p *DurableProvider) RecoverVolume(ctx context.Context, volumeID string) (R
 		p.mu.Unlock()
 	}
 	report := recoverContext(ctx, h.storage, volumeID)
+	if report.Err == storage.ErrBaseIncomplete && !chunked {
+		// A replica that stopped in the middle of its rebuild: it comes up, so
+		// that the next rebuild can complete its image. Until then the store
+		// refuses every Sync, and the host a primary role, which needs one. A
+		// damaged log or a failed read is wrapped with its cause and stays a
+		// failure.
+		report.Err, report.Evidence = nil, "the last rebuild did not complete; waiting for the next one"
+	}
 	if report.Err != nil {
 		h.backend.setRecoveryFailure(report.Evidence, report.Err)
 		return report, report.Err

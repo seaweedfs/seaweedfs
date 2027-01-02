@@ -1,6 +1,7 @@
 package volume
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -63,5 +64,41 @@ func TestCheckPrimaryEvidence(t *testing.T) {
 				t.Fatalf("got %q; want a refusal naming %q", got, c.refused)
 			}
 		})
+	}
+}
+
+// A store in the middle of a rebuild proves no position, so no line makes its
+// replica the primary, not even a forced one: it holds an old image with some
+// new blocks in it.
+func TestNoPrimaryOnAStoreThatWaitsForItsRebuild(t *testing.T) {
+	store, err := storage.CreateWALStore(filepath.Join(t.TempDir(), "v1.bin"), 64, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	rv := replication.NewReplicationVolume("v1", store)
+	t.Cleanup(func() { _ = rv.Close() })
+	if _, err := storage.BeginInstall(store, 10, [16]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []control.PrimaryKind{
+		control.PrimaryKind_PRIMARY_KIND_UNSPECIFIED, control.PrimaryKind_PRIMARY_KIND_BOOTSTRAP,
+		control.PrimaryKind_PRIMARY_KIND_PROMOTION, control.PrimaryKind_PRIMARY_KIND_FORCED,
+	} {
+		h, _ := shipHost(t, 0)
+		slot := &struct {
+			shipRebaser
+			primaryEvidenceSource
+		}{primaryEvidenceSource: rv}
+		h.replicationMu.Lock()
+		h.replication = slot
+		h.replicationMu.Unlock()
+		line := primaryLine(3)
+		line.PrimaryKind = kind
+		h.applyFact(line)
+		why, _ := h.roleAdmissionFailed.Load().(string)
+		if slot.calls != 0 || !strings.Contains(why, storage.ErrBaseInstalling.Error()) {
+			t.Errorf("%v: the ship order moved %d times, refused because %q", kind, slot.calls, why)
+		}
 	}
 }

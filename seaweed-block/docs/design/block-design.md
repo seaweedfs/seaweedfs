@@ -327,6 +327,8 @@ When local recovery fails, blockvolume reports a typed reason at once instead of
 - `io_error`: an I/O error from the substrate;
 - `recovery_stalled`: anything unclassified, from the watchdog: no completed recovery work for the window.
 
+A replica that stopped in the middle of a rebuild has nothing to replay up to, but that is no failure: it starts, acknowledges nothing, and the next rebuild completes its image (`core/frontend/durable/provider.go` `RecoverVolume`).
+
 The reason is an unhealthy, not-eligible fact; blockmaster does not promote or serve from it. Recovery warnings such as `wal_hole_suspected` appear in status without changing health.
 
 | Invariant | Test |
