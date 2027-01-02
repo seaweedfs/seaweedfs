@@ -32,6 +32,18 @@ func (c *AdminFilerClient) GetLookupFileIdFunction() wdclient.LookupFileIdFuncti
 	return filer.LookupFn(c)
 }
 
+// noteListedFilers takes the filers that the admin server has from the master.
+func noteListedFilers(clusterContext *plugin_pb.ClusterContext) {
+	for _, address := range clusterContext.GetFilerAddresses() {
+		pb.NoteListedFiler(pb.ServerAddress(address))
+	}
+	for _, nodes := range clusterContext.GetFilerGroups() {
+		for _, address := range nodes.FilerAddresses {
+			pb.NoteListedFiler(pb.ServerAddress(address))
+		}
+	}
+}
+
 // ClusterFilerAddresses returns the non-empty filer addresses of the cluster context.
 func ClusterFilerAddresses(clusterContext *plugin_pb.ClusterContext) []pb.ServerAddress {
 	var filers []pb.ServerAddress

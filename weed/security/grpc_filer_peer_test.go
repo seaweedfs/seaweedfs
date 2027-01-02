@@ -22,6 +22,11 @@ func TestFilerPeerCredentialsPerCall(t *testing.T) {
 	before := time.Now()
 	peerCtx := WithFilerPeerCredentials(ctx, key)
 	md, _ := metadata.FromOutgoingContext(peerCtx)
+	if got := md.Get("authorization"); len(got) != 0 {
+		t.Fatal("the token was signed before it was known for whom")
+	}
+	ServePeerAddress("127.0.0.1:18888")
+	md, _ = metadata.FromOutgoingContext(SignForPeer(peerCtx, "127.0.0.1:18888"))
 	if got := md.Get("authorization"); len(got) != 1 {
 		t.Fatalf("authorization count=%d, want one", len(got))
 	}
@@ -44,7 +49,7 @@ func TestFilerPeerCredentialsPerCall(t *testing.T) {
 	if !ok || !deadline.Equal(wantDeadline) {
 		t.Fatal("peer metadata changed the deadline")
 	}
-	cleared, _ := metadata.FromOutgoingContext(WithFilerPeerCredentials(peerCtx, nil))
+	cleared, _ := metadata.FromOutgoingContext(SignForPeer(WithFilerPeerCredentials(peerCtx, nil), "127.0.0.1:18888"))
 	if len(cleared.Get("authorization")) != 0 || cleared.Get("trace-id")[0] != "test-trace" {
 		t.Fatal("key removal did not remove only the authorization")
 	}

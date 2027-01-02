@@ -2,7 +2,7 @@ package weed_server
 
 import (
 	"context"
-	"slices"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -46,18 +46,33 @@ func TestFilerPingForwardsCallerBearerToRequireModePeer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("target filer Ping: %v", err)
 	}
-	assertForwardedPingBearer(t, c.callsB, caller)
+	assertForwardedPingBearer(t, c, caller)
 }
 
-func assertForwardedPingBearer(t *testing.T, calls *receivedUpdates, caller string) {
+// assertForwardedPingBearer checks that B got what the caller sent to A, signed for B.
+func assertForwardedPingBearer(t *testing.T, c *twoFilers, caller string) {
 	t.Helper()
+	calls := c.callsB
 	calls.mu.Lock()
 	defer calls.mu.Unlock()
 	if len(calls.pingAuthorizations) != 1 {
 		t.Fatalf("receiving filer saw %d Ping calls, want one", len(calls.pingAuthorizations))
 	}
-	if !slices.Equal(calls.pingAuthorizations[0], []string{"Bearer " + caller}) {
-		t.Fatal("receiving filer did not get exactly the caller's bearer")
+	if len(calls.pingAuthorizations[0]) != 1 {
+		t.Fatalf("receiving filer got %d bearers, want one", len(calls.pingAuthorizations[0]))
+	}
+	want, got := &security.SeaweedFilerClaims{}, &security.SeaweedFilerClaims{}
+	for token, claims := range map[string]*security.SeaweedFilerClaims{
+		caller: want,
+		strings.TrimPrefix(calls.pingAuthorizations[0][0], security.BearerPrefix): got,
+	} {
+		if _, err := security.DecodeJwt(security.SigningKey(pingForwardingKey), security.EncodedJwt(token), claims); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want.Peer = c.addrB.ToGrpcAddress()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("receiving filer got %+v, want %+v", got, want)
 	}
 }
 
@@ -101,5 +116,5 @@ func TestFilerPingReplacesStaleOutgoingAuthorization(t *testing.T) {
 	if _, err := c.fsA.Ping(ctx, &filer_pb.PingRequest{Target: string(c.addrB), TargetType: cluster.FilerType}); err != nil {
 		t.Fatalf("target filer Ping with stale outgoing authorization: %v", err)
 	}
-	assertForwardedPingBearer(t, c.callsB, caller)
+	assertForwardedPingBearer(t, c, caller)
 }

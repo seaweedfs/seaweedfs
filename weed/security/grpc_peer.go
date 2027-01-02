@@ -131,9 +131,15 @@ func GrpcAdminPeerCredentials(signingKey SigningKey, expiresAfterSec int) metada
 }
 
 // WithFilerPeerCredentials authenticates one filer-owned RPC attempt. The caller
-// resolves the current key for each attempt; the connection carries no authority.
+// resolves the current key for each attempt; the connection carries no authority,
+// and signs the token for the filer that it leads to.
 func WithFilerPeerCredentials(ctx context.Context, signingKey SigningKey) context.Context {
-	return withFilerCredentials(ctx, GrpcAdminPeerCredentials(signingKey, 10))
+	if len(signingKey) == 0 {
+		return WithPeerTokenSigner(ctx, nil)
+	}
+	return WithPeerTokenSigner(ctx, func(address string) EncodedJwt {
+		return GenJwtForFilerPeer(signingKey, 10, address)
+	})
 }
 
 // WithFilerPingCredentials authenticates a Ping, and nothing else, whatever the
@@ -147,7 +153,13 @@ func WithFilerPingCredentials(ctx context.Context, signingKey SigningKey) contex
 }
 
 func withFilerCredentials(ctx context.Context, auth metadata.MD) context.Context {
+	if peerTokenSigner(ctx) != nil {
+		ctx = context.WithValue(ctx, peerTokenSignerKey{}, PeerTokenSigner(nil))
+	}
 	md, _ := metadata.FromOutgoingContext(ctx)
+	if auth == nil && len(md.Get("authorization")) == 0 {
+		return ctx
+	}
 	md = md.Copy()
 	md.Delete("authorization")
 	if auth != nil {

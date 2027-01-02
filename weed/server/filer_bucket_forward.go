@@ -308,12 +308,18 @@ func (fs *FilerServer) proxyToBucketOwner(w http.ResponseWriter, r *http.Request
 
 func (fs *FilerServer) proxyToFiler(w http.ResponseWriter, r *http.Request, owner pb.ServerAddress, version string) (err error) {
 	client := util_http.GetGlobalHttpClient()
+	signer := fs.reissueHTTPForPeer(security.GetJwt(r), r.Method != http.MethodGet && r.Method != http.MethodHead)
 	proxy := httputil.ReverseProxy{
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(&url.URL{Scheme: client.GetHttpScheme(), Host: owner.ToHttpAddress()})
 			p.Out.Host = r.Host
 			p.SetXForwarded()
 			p.Out.Header.Set(bucketShardVersionKey, version)
+			if basicAuth := fs.basicAuth.Load(); basicAuth != nil && basicAuth.Allows(r) && fs.basicAuthOriginAllowed(r) {
+				replaceJwt(p.Out, r.Header.Get("Authorization"))
+			} else if signer != nil {
+				replaceJwt(p.Out, security.BearerPrefix+string(signer(owner.ToGrpcAddress())))
+			}
 		},
 		Transport: client.GetClientTransport(),
 		ModifyResponse: func(resp *http.Response) error {
@@ -339,4 +345,20 @@ func (fs *FilerServer) proxyToFiler(w http.ResponseWriter, r *http.Request, owne
 	}
 	proxy.ServeHTTP(w, r)
 	return err
+}
+
+// replaceJwt makes authorization the only credential of r.
+func replaceJwt(r *http.Request, authorization string) {
+	if query := r.URL.Query(); query.Has("jwt") {
+		query.Del("jwt")
+		r.URL.RawQuery = query.Encode()
+	}
+	cookies := r.Cookies()
+	r.Header.Del("Cookie")
+	for _, cookie := range cookies {
+		if cookie.Name != "AT" {
+			r.AddCookie(cookie)
+		}
+	}
+	r.Header.Set("Authorization", authorization)
 }
