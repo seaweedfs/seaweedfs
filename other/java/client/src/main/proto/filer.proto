@@ -424,6 +424,7 @@ enum FilerError {
     TTL_NOT_ALLOWED       = 8; // require_no_ttl and the path resolves to a TTL
     LOCK_NOT_HELD         = 9; // lock_token does not hold lock_name
     STORE_NOT_SHARED      = 10; // a lock_name write while a lock ring peer may run on another store
+    BUCKET_NAME_TAKEN     = 11; // a bucket whose name another filer group has
     BUCKET_DELETED        = 12; // the bucket was deleted while the write waited
 }
 
@@ -544,6 +545,16 @@ message PosixLockRequest {
     // during a ring change, so the previous owner answers from local state
     // without itself cooling-off (no recursion).
     bool cooling_probe = 6;
+    // leased says that the session re-asserts every lock it holds, well within
+    // the lease, by KEEP_ALIVE with locks. So a key it no longer names is no longer
+    // held, even while it renews others: its release got lost, or the mount died
+    // before its first renewal. Without it, a session's lease is one for all its
+    // keys, and starts with the first renewal.
+    bool leased = 7;
+    // round names the round of renewals that a KEEP_ALIVE of a leased session belongs
+    // to, and increases from one to the next. A key's lease lasts until whole rounds
+    // left it out, however long they take.
+    int64 round = 8;
 }
 
 enum PosixLockOp {

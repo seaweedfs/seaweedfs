@@ -3,6 +3,7 @@ package shell
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,6 +31,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
@@ -887,6 +890,34 @@ func TestWhyNotPurge(t *testing.T) {
 	}
 }
 
+func TestRenamedFilerGroups(t *testing.T) {
+	former := []filer.FormerFilerGroup{{FilerGroup: "east", UntilNs: 1}, {FilerGroup: "", UntilNs: 1}}
+	west := map[string]bool{"west": true}
+	for _, tc := range []struct {
+		collection string
+		inUse      bool
+		logged     string
+		want       []string
+	}{
+		{"east_photos", false, "east", []string{"east"}},
+		{"east_photos", true, "east", []string{"east"}},
+		{"east_photos", true, "", []string{"east"}},
+		{"photos", true, "", []string{""}},
+		{"west_photos", true, "", nil},
+		{"north_photos", false, "east", nil},
+		{"east_team_photos", false, "east", nil}, // or a bucket of east_team
+		{"north_east_photos", true, "north", nil},
+	} {
+		got := renamedFilerGroups(tc.collection, tc.inUse, west, map[string]bool{tc.logged: tc.logged != ""}, former)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%+v: got %q", tc, got)
+		}
+	}
+	if len(west) != 1 {
+		t.Errorf("the groups read became %v", west)
+	}
+}
+
 func TestAdvisedCollectionFlagNamesTheCollection(t *testing.T) {
 	for collection, want := range map[string]string{
 		"logs":       "-collection=logs",
@@ -1081,6 +1112,99 @@ func TestVolumeFsckListsAnEcVolumeOnce(t *testing.T) {
 		if len(entries) != 1 || !entries[0].isEcVolume || entries[0].server != "127.0.0.1:3" ||
 			!slices.Equal(entries[0].ecHolders, []pb.ServerAddress{"127.0.0.1:1", "127.0.0.1:3", "127.0.0.1:4"}) {
 			t.Fatalf("volume 7 is listed as %+v, want one EC entry, under a server of the last encode", entries)
+		}
+	}
+}
+
+// orphansTestServer has a volume of needles that were appended at these times,
+// by their ids.
+type orphansTestServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	appendAtNs map[uint64]uint64
+	mu         sync.Mutex
+	deleted    []string
+}
+
+func (s *orphansTestServer) CopyFile(_ *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
+	var idx []byte
+	for id := range s.appendAtNs {
+		idx = append(idx, needle_map.ToBytes(types.NeedleId(id), types.ToOffset(int64(id)*8), 10)...)
+	}
+	return stream.Send(&volume_server_pb.CopyFileResponse{FileContent: idx})
+}
+
+func (s *orphansTestServer) ReadNeedleMeta(_ context.Context, req *volume_server_pb.ReadNeedleMetaRequest) (*volume_server_pb.ReadNeedleMetaResponse, error) {
+	return &volume_server_pb.ReadNeedleMetaResponse{AppendAtNs: s.appendAtNs[req.NeedleId]}, nil
+}
+
+func (s *orphansTestServer) BatchDelete(_ context.Context, req *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deleted = append(s.deleted, req.FileIds...)
+	return &volume_server_pb.BatchDeleteResponse{}, nil
+}
+
+type locatingGroupMaster struct {
+	locatingMaster
+	groups filerGroupMaster
+}
+
+func (m *locatingGroupMaster) ListClusterNodes(ctx context.Context, req *master_pb.ListClusterNodesRequest) (*master_pb.ListClusterNodesResponse, error) {
+	return m.groups.ListClusterNodes(ctx, req)
+}
+
+func (m *locatingGroupMaster) CollectionList(context.Context, *master_pb.CollectionListRequest) (*master_pb.CollectionListResponse, error) {
+	return &master_pb.CollectionListResponse{Collections: []*master_pb.Collection{{Name: "east_photos"}, {Name: "east__meta"}}}, nil
+}
+
+// The old collections of a renamed group are purged of what it wrote under the
+// old name. Those of a stopped group are left alone, also when it took the name
+// of a renamed one.
+func TestVolumeFsckPurgesTheOldCollectionsOfARenamedGroup(t *testing.T) {
+	now := time.Now()
+	ago := func(d time.Duration) uint64 { return uint64(now.Add(-d).UnixNano()) }
+	east := func(since, until uint64) filer.FormerFilerGroup {
+		return filer.FormerFilerGroup{FilerGroup: "east", SinceNs: int64(since), UntilNs: int64(until)}
+	}
+	for name, tc := range map[string]struct {
+		former []filer.FormerFilerGroup
+		want   []string
+	}{
+		"renamed":        {[]filer.FormerFilerGroup{east(0, ago(2*time.Hour))}, []string{"7,0200000000"}},
+		"renamed, later": {[]filer.FormerFilerGroup{east(ago(2*time.Hour), ago(0))}, []string{"7,0300000000"}},
+		"another name":   {[]filer.FormerFilerGroup{{FilerGroup: "north", UntilNs: int64(ago(0))}}, nil},
+		"stopped":        {nil, nil},
+	} {
+		for _, args := range [][]string{nil, {"-collection=east_photos"}} {
+			t.Run(name, func(t *testing.T) {
+				names, err := json.Marshal(filer.FilerGroupNames{Former: tc.former})
+				require.NoError(t, err)
+				west := &kvFilerServer{kv: map[string]string{filer.FilerStoreGroupNames: string(names)}, stubFilerServer: stubFilerServer{filerGroup: "west", entries: map[string]*filer_pb.Entry{
+					"/file": {Attributes: &filer_pb.FuseAttributes{}, Chunks: []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: 1}, Size: 10}}},
+				}}}
+				volumes := &orphansTestServer{appendAtNs: map[uint64]uint64{1: ago(3 * time.Hour), 2: ago(3 * time.Hour), 3: ago(time.Hour), 4: 0}}
+				node := startConfigureReplicationTestVolumeServer(t, volumes, 7, 8)
+				node.DiskInfos[""].VolumeInfos[0].Collection = "east_photos"
+				node.DiskInfos[""].VolumeInfos[1].Collection = "east__meta"
+				_, topology := configureReplicationTestEnv(node)
+				master := &locatingGroupMaster{
+					locatingMaster: locatingMaster{fsckIndexMaster{topology: topology}, []*master_pb.DataNodeInfo{node}},
+					groups:         filerGroupMaster{filers: map[string]string{"west": string(startFiler(t, west))}},
+				}
+				master.leader = startFakeDiscoveryMaster(t, master)
+				env, cancel := discoveryEnv(master.leader, 3*time.Second)
+				defer cancel()
+				env.SetNoLock(true)
+				*env.option.FilerGroup = "west"
+				require.Eventually(t, func() bool {
+					locations, _ := env.MasterClient.GetLocationsClone(7)
+					return len(locations) == 1
+				}, 3*time.Second, 10*time.Millisecond)
+
+				var output bytes.Buffer
+				require.NoError(t, (&commandVolumeFsck{}).Do(append([]string{"-reallyDeleteFromVolume", "-cutoffTimeAgo=0"}, args...), env, &output))
+				require.Equal(t, tc.want, volumes.deleted, output.String())
+			})
 		}
 	}
 }

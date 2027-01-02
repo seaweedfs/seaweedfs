@@ -4,9 +4,9 @@ go 1.27.4
 
 require (
 	cloud.google.com/go/kms v1.36.1
-	cloud.google.com/go/pubsub v1.51.1
-	cloud.google.com/go/pubsub/v2 v2.7.0
-	cloud.google.com/go/storage v1.71.1
+	cloud.google.com/go/pubsub v1.52.0
+	cloud.google.com/go/pubsub/v2 v2.10.0
+	cloud.google.com/go/storage v1.72.0
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.0
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0
 	github.com/Azure/azure-sdk-for-go/sdk/keyvault/azkeys v0.10.0
@@ -15,7 +15,7 @@ require (
 	github.com/IBM/sarama v1.62.0
 	github.com/Jille/raft-grpc-transport v1.6.1
 	github.com/KimMachineGun/automemlimit v1.0.2
-	github.com/RoaringBitmap/roaring/v2 v2.30.0
+	github.com/RoaringBitmap/roaring/v2 v2.37.0
 	github.com/ThreeDotsLabs/watermill v1.5.3
 	github.com/a-h/templ v0.3.1118
 	github.com/andybalholm/brotli v1.3.0
@@ -90,7 +90,7 @@ require (
 	github.com/seaweedfs/cockroachdb-parser v0.0.0-20260225204133-2f342c5ea564
 	github.com/seaweedfs/go-fuse/v2 v2.9.6
 	github.com/seaweedfs/raft v1.2.6
-	github.com/shirou/gopsutil/v4 v4.26.11
+	github.com/shirou/gopsutil/v4 v4.26.12
 	github.com/spf13/viper v1.21.0
 	github.com/stretchr/testify v1.12.1
 	github.com/stvp/tempredis v0.0.0-20181119212430-b82af8480203
@@ -479,7 +479,7 @@ require (
 	golang.org/x/xerrors v0.0.0-20240903120638-7835f813f4da // indirect
 	gonum.org/v1/gonum v0.17.0 // indirect
 	google.golang.org/genproto v0.0.0-20261123191846-1e707ab9fbc2 // indirect
-	google.golang.org/genproto/googleapis/api v0.0.0-20261202194610-22e8acf14972 // indirect
+	google.golang.org/genproto/googleapis/api v0.0.0-20261208174415-ec42e8b014cb // indirect
 	gopkg.in/inf.v0 v0.9.1 // indirect
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
 	gopkg.in/validator.v2 v2.0.1 // indirect

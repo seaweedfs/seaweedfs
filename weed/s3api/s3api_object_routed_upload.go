@@ -129,8 +129,8 @@ func (u uploadFilerClient) mkdir(parentDirectoryPath, dirName string, fn func(en
 	return filer_pb.Mkdir(context.Background(), u, parentDirectoryPath, dirName, fn)
 }
 
-func (u uploadFilerClient) mkFile(parentDirectoryPath, fileName string, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
-	return filer_pb.MkFile(context.Background(), u, parentDirectoryPath, fileName, chunks, fn)
+func (u uploadFilerClient) mkFile(ctx context.Context, parentDirectoryPath, fileName string, chunks []*filer_pb.FileChunk, fn func(entry *filer_pb.Entry)) error {
+	return filer_pb.MkFile(ctx, u, parentDirectoryPath, fileName, chunks, fn)
 }
 
 func (u uploadFilerClient) rm(ctx context.Context, parentDirectoryPath, entryName string, isDeleteData, isRecursive bool) error {

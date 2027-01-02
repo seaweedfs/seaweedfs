@@ -1028,7 +1028,7 @@ func TestWriteMultipartObjectLostAnswerOffTheRing(t *testing.T) {
 	}
 	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl), startFakeFiler(t, filerImpl))
 	chunks := []*filer_pb.FileChunk{{FileId: "3,00000000000000aa0000000a", Size: 5}}
-	if _, err := s3a.writeMultipartObject("", "", "/buckets/b", "o", chunks, nil, nil, nil, "", nil); err == nil {
+	if _, err := s3a.writeMultipartObject(t.Context(), "", "", "/buckets/b", "o", chunks, nil, nil, nil, "", nil); err == nil {
 		t.Error("a write whose answer was lost succeeded")
 	}
 	if filerImpl.stores != 1 || filerImpl.entries["/buckets/b/o"] != newer {

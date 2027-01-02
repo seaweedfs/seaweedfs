@@ -178,7 +178,7 @@ func TestSilentFilerKeepsAChange(t *testing.T) {
 	first, second := newHangingFiler("", 200*time.Millisecond), &waitingFiler{}
 	s3a := newFailoverTestServer(t, startFakeFiler(t, first), startFakeFiler(t, second))
 	s3a.silentFilers.times = &silenceTimes{answer: 10 * time.Millisecond, ping: 20 * time.Millisecond}
-	if err := s3a.mkFile("/buckets/b", "o", nil, nil); err != nil {
+	if err := s3a.mkFile(context.Background(), "/buckets/b", "o", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if first.calls.Load() != 1 || second.calls.Load() != 0 {

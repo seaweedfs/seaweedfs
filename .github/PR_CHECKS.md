@@ -12,7 +12,8 @@ paths it touches.
 Rust vectors, Java, EC and vacuum, and the other Go jobs: vet, the 64-bit unit tests
 with the long tests and the databases, and the builds for Windows, macOS and FreeBSD.
 The Ceph S3 tests on the SQL store, the CORS and copy tests, and the code scan with
-CodeQL belong to it too.
+CodeQL belong to it too. So do the macOS and Windows builds of the vector engine: without
+the label, a pull request that touches the engine gets one Linux build with its unit tests.
 A maintainer adds the label when the pull request is ready to merge. The label starts
 only the suites whose paths the pull request touches. While the label is on, every push
 and every other label you add runs the full set again, so add it last and leave it on

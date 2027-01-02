@@ -485,6 +485,11 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
+		if errors.Is(err, filer_pb.ErrBucketNameTaken) {
+			glog.V(1).Infof("PutBucketHandler: %v", err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrBucketAlreadyExists)
+			return
+		}
 		glog.Errorf("PutBucketHandler mkdir: %v", err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return
@@ -1112,11 +1117,11 @@ func (s3a *S3ApiServer) autoCreateBucket(r *http.Request, bucket string) error {
 
 // handleAutoCreateBucket attempts to auto-create a bucket and writes appropriate error responses
 // Returns true if the bucket was created successfully or already exists, false if an error was written
-func (s3a *S3ApiServer) handleAutoCreateBucket(w http.ResponseWriter, r *http.Request, bucket, handlerName string) bool {
+func (s3a *S3ApiServer) handleAutoCreateBucket(w http.ResponseWriter, r *http.Request, bucket, object, handlerName string) bool {
 	if err := s3a.autoCreateBucket(r, bucket); err != nil {
 		glog.Warningf("%s: %v", handlerName, err)
 		// Check for specific errors to return appropriate S3 error codes
-		if errors.Is(err, ErrAutoCreateDisabled) {
+		if errors.Is(err, ErrAutoCreateDisabled) || errors.Is(err, filer_pb.ErrBucketNameTaken) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchBucket)
 		} else if errors.Is(err, ErrInvalidBucketName) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidBucketName)
@@ -1125,6 +1130,10 @@ func (s3a *S3ApiServer) handleAutoCreateBucket(w http.ResponseWriter, r *http.Re
 		} else {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		}
+		return false
+	}
+	if code := s3a.checkNewBucket(r, object); code != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, code)
 		return false
 	}
 	return true

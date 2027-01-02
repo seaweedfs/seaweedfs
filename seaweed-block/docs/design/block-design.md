@@ -218,7 +218,9 @@ stateDiagram-v2
   Bound --> Bound: same assignment republished
   Bound --> Bound: IntentRefreshEndpoint (endpoint version + 1), only on the line it was decided against
   Bound --> Reassigned: IntentReassign (max epoch + 1), also to the same replica when its process restarted (replicated volumes)
+  Reassigned --> Reassigned: new primary not ready yet, healthy, within its boot grace (kept, not fenced)
   Reassigned --> Bound: new primary serves at the new epoch
+  Reassigned --> Reassigned: grace over, or a fault reported (replaced at the next epoch)
   Bound --> Deleting: deletion reservation (id never reused)
   Deleting --> [*]
 ```

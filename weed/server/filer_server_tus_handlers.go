@@ -19,7 +19,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
-	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // tusHandler is the main entry point for TUS protocol requests
@@ -149,13 +148,7 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				defer fs.unlockTusUpload(uploadID)
-				made, err := fs.isTusFileMade(ctx, session)
-				if err != nil {
-					glog.Errorf("Failed to look up the file of TUS session %s: %v", uploadID, err)
-					http.Error(w, "Failed to load upload state", http.StatusInternalServerError)
-					return
-				}
-				if !made && !fs.finishTusUpload(context.WithoutCancel(ctx), w, session) {
+				if !fs.finishTusUpload(context.WithoutCancel(ctx), w, session) {
 					return
 				}
 			}
@@ -544,9 +537,7 @@ func (fs *FilerServer) tusConcatFinalHandler(w http.ResponseWriter, r *http.Requ
 	// The chunks now belong to the final entry, so remove only the partials'
 	// session metadata.
 	for _, partial := range partials {
-		if err := fs.filer.DeleteEntryMetaAndData(ctx, util.FullPath(fs.tusSessionPath(partial.ID)), true, false, false, false, nil, time.Time{}); err != nil {
-			glog.V(1).Infof("Failed to cleanup TUS partial session %s: %v", partial.ID, err)
-		}
+		fs.removeFinishedTusSession(ctx, partial.ID)
 	}
 
 	w.Header().Set("Location", fs.tusUploadLocation(uploadID))
@@ -634,6 +625,19 @@ func (fs *FilerServer) tusPatchHandler(w http.ResponseWriter, r *http.Request, s
 // finishTusUpload makes the file of an upload that has all its data, or answers
 // the failure and returns false.
 func (fs *FilerServer) finishTusUpload(ctx context.Context, w http.ResponseWriter, session *TusSession) bool {
+	// The data was complete before this request, so the file can be made already.
+	if session.Offset == session.Size {
+		made, err := fs.isTusFileMade(ctx, session)
+		if err != nil {
+			glog.Errorf("Failed to look up the file of TUS session %s: %v", session.ID, err)
+			http.Error(w, "Failed to load upload state", http.StatusInternalServerError)
+			return false
+		}
+		if made {
+			return true
+		}
+	}
+
 	// Ensure the authorized session still exists, then refresh its chunks.
 	if err := fs.refreshTusSessionChunks(ctx, session); err != nil {
 		glog.Errorf("Failed to get updated TUS session: %v", err)
