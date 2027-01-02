@@ -752,6 +752,10 @@ func (f *ambiguousPutFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateE
 
 func (f *ambiguousPutFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
 	resp := &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{}}
+	if f.volume == nil {
+		// Most tests have no volume server: a stray lookup must not crash the whole package.
+		return resp, nil
+	}
 	for _, vid := range req.VolumeIds {
 		resp.LocationsMap[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{
 			Url:       f.volume.httpAddr,
