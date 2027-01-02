@@ -445,14 +445,8 @@ func (f contentTypeFS) OpenFile(ctx context.Context, name string, flag int, perm
 	}
 	served := servedFile{WebDavFile: wf, fi: toFileInfo(util.FullPath(wf.name), entry)}
 	if !served.fi.IsDir() {
-		contentType := served.fi.contentType()
-		f.header.Set("Content-Type", contentType)
-		f.header.Set("X-Content-Type-Options", "nosniff")
-		// A browser runs no script of a stored page. A PDF cannot script the
-		// page, so its viewer gets no sandbox.
-		if mediaType, _, err := mime.ParseMediaType(contentType); err != nil || mediaType != "application/pdf" {
-			f.header.Set("Content-Security-Policy", "sandbox")
-		}
+		f.header.Set("Content-Type", served.fi.contentType())
+		sandboxStoredFile(f.header)
 	}
 	return served, nil
 }
