@@ -569,10 +569,7 @@ func (ms *MasterServer) startAdminScripts() {
 	}
 	glog.V(0).Infof("adminScripts: %v", adminScripts)
 
-	sleepMinutes := v.GetFloat64("master.maintenance.sleep_minutes")
-	if sleepMinutes <= 0 {
-		sleepMinutes = float64(maintenance.DefaultMaintenanceSleepMinutes)
-	}
+	pause := adminScriptsSleep(v)
 
 	scriptLines := strings.Split(adminScripts, "\n")
 	if !strings.Contains(adminScripts, "lock") {
@@ -597,7 +594,7 @@ func (ms *MasterServer) startAdminScripts() {
 
 	go func() {
 		for {
-			time.Sleep(time.Duration(sleepMinutes) * time.Minute)
+			time.Sleep(pause)
 			if ms.Topo.IsLeader() && ms.MasterClient.GetMaster(context.Background()) != "" {
 				if ms.isAdminServerConnectedFunc() {
 					glog.V(1).Infof("Skipping master maintenance scripts because admin server is connected")
@@ -612,6 +609,16 @@ func (ms *MasterServer) startAdminScripts() {
 			}
 		}
 	}()
+}
+
+// adminScriptsSleep is the pause between two runs of the maintenance scripts.
+// sleep_minutes can be a fraction.
+func adminScriptsSleep(v *util.ViperProxy) time.Duration {
+	sleepMinutes := v.GetFloat64("master.maintenance.sleep_minutes")
+	if sleepMinutes <= 0 {
+		sleepMinutes = maintenance.DefaultMaintenanceSleepMinutes
+	}
+	return time.Duration(sleepMinutes * float64(time.Minute))
 }
 
 // adminScriptGroupEnvs returns one environment for each filer group, and gives

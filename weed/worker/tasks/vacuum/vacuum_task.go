@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -14,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/worker_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/volume_replica"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/worker/types"
 	"github.com/seaweedfs/seaweedfs/weed/worker/types/base"
 	"google.golang.org/grpc"
@@ -325,6 +327,11 @@ func (t *VacuumTask) performVacuum(ctx context.Context) error {
 		if err != nil {
 			glog.Errorf("vacuum commit on %s for volume %d: %v", server, t.volumeID, err)
 			commitErrors = append(commitErrors, fmt.Errorf("%s: %w", server, err))
+			if ctx.Err() != nil {
+				if err := t.cleanupOne(ctx, server); err != nil {
+					glog.Warningf("cleanup on %s for volume %d: %v", server, t.volumeID, err)
+				}
+			}
 			continue
 		}
 		if resp.GetIsReadOnly() {
@@ -440,15 +447,24 @@ func (t *VacuumTask) commitOne(ctx context.Context, server string) (*volume_serv
 	return resp, err
 }
 
+// compactionStopWait is how long a cleanup waits for a server to stop a
+// cancelled compaction, which it does at the next needle.
+const compactionStopWait = 10 * time.Second
+
 func (t *VacuumTask) cleanupOne(ctx context.Context, server string) error {
 	return operation.WithVolumeServerClient(false, pb.ServerAddress(server), t.grpcDialOption,
 		func(client volume_server_pb.VolumeServerClient) error {
-			cleanupCtx, cancel := context.WithTimeout(ctx, t.vacuumTimeout(time.Minute))
+			// ctx having ended may be why the compaction failed
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 			defer cancel()
-			_, err := client.VacuumVolumeCleanup(cleanupCtx, &volume_server_pb.VacuumVolumeCleanupRequest{
-				VolumeId: t.volumeID,
+			return util.RetryWithBackoff(cleanupCtx, "vacuum cleanup", compactionStopWait, func(err error) bool {
+				return strings.Contains(err.Error(), "is compacting")
+			}, func() error {
+				_, err := client.VacuumVolumeCleanup(cleanupCtx, &volume_server_pb.VacuumVolumeCleanupRequest{
+					VolumeId: t.volumeID,
+				})
+				return err
 			})
-			return err
 		})
 }
 
