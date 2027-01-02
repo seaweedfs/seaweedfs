@@ -162,6 +162,7 @@ func populateForHandover(t *testing.T, wfs *WFS) handoverFixture {
 	wfs.posixKeys.add(lockHolder{inode: fx.file, owner: 9}, "s3.fuse.lock:/unanswered", uint64(openA))
 	wfs.posixUnsettled.Store(keyOfHolder{lockHolder{inode: fx.file, owner: 9}, "s3.fuse.lock:/unanswered"}, struct{}{})
 	wfs.posixRound.Store(5555)
+	wfs.ownChangeTsNs.Store(6666)
 
 	// Overlays.
 	wfs.setAtime(fx.file, time.Unix(1700000000, 123))
@@ -343,8 +344,8 @@ func TestHandoverRoundTrip(t *testing.T) {
 	}
 
 	// Identities.
-	if dst.signature != 4242 || dst.posixSid != 777 {
-		t.Fatalf("signature %d, session %d", dst.signature, dst.posixSid)
+	if dst.signature != 4242 || dst.posixSid != 777 || dst.ownChangeTsNs.Load() != 6666 {
+		t.Fatalf("signature %d, session %d, last change %d", dst.signature, dst.posixSid, dst.ownChangeTsNs.Load())
 	}
 	if dst.handoverMetaTsNs != 98765 {
 		t.Fatalf("subscription position %d, want 98765", dst.handoverMetaTsNs)

@@ -186,6 +186,7 @@ func (wfs *WFS) ExportHandoverState(w io.Writer) (err error) {
 		PosixSid:  wfs.posixSid,
 
 		PosixRound:                 wfs.posixRound.Load(),
+		OwnChangeTsNs:              wfs.ownChangeTsNs.Load(),
 		MetaResumeTsNs:             metaResumeTsNs,
 		MetaResumeIsStreamPosition: wfs.handoverMetaTsNs == 0 || wfs.handoverMetaIsStreamPosition,
 		RoutedLocks:                wfs.lockClient != nil,
@@ -446,6 +447,7 @@ func (wfs *WFS) installHandover(imp *handoverImport) error {
 	wfs.signature = imp.identity.Signature
 	wfs.posixSid = imp.identity.PosixSid
 	wfs.posixRound.Store(imp.identity.PosixRound + int64(handoverRoundMargin))
+	wfs.ownChangeTsNs.Store(imp.identity.OwnChangeTsNs)
 	if _, ok := aclMode(imp.identity.RootAcl); ok {
 		wfs.keepRootACL(imp.identity.RootAcl)
 	}

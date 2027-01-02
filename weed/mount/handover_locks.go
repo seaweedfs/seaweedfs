@@ -39,7 +39,8 @@ import (
 //	WFS.posixKeyTurns                empty: the same.
 //	WFS.posixLostKeys                dropped: only de-duplicates a warning.
 //	WFS.posixLocksHere               rebuilt: the next lock tells.
-//	WFS.ownChangeTsNs, posixUntold   dropped: the other mounts have followed the log that far by now.
+//	WFS.ownChangeTsNs                crosses: the unlock may come with no change after the handover.
+//	WFS.posixUntold                  rebuilt: for the keys of posixUnsettled.
 //
 // Whether -dlm is in effect crosses in the identity, and the importer refuses
 // another mode.
@@ -207,6 +208,9 @@ func (wfs *WFS) importLocks(imp *handoverImport) {
 			wfs.posixKeys.add(holder, rec.Key, h.Fh, rangesOfRouted(h.Ranges)...)
 			if h.Unsettled {
 				wfs.posixUnsettled.Store(keyOfHolder{holder, rec.Key}, struct{}{})
+				if wfs.sharedFileLocks() {
+					wfs.posixUntold.Store(rec.Key, new(int64))
+				}
 			}
 		}
 	}

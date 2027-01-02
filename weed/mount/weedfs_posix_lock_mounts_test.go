@@ -1562,3 +1562,24 @@ func TestUnlockLeavesALostAppendToTheClose(t *testing.T) {
 	flush.NodeId = a.fh.inode
 	wantStatus(t, "close", a.Flush(nil, flush), fuse.EIO)
 }
+
+// The filer did not hear of an unlock, and so neither of the change, before the handover.
+func TestHandoverTakesAChangeAlongThatWasNotTold(t *testing.T) {
+	fake, a, b := openSharedLockTestFile(t)
+	wantStatus(t, "lock", a.flock(f_WRLCK, 7), fuse.OK)
+	a.ownChangeTsNs.Store(1000)
+	fake.set(func() {
+		fake.before = func(*filer_pb.PosixLockRequest) (*filer_pb.PosixLockResponse, error) {
+			return nil, status.Error(codes.Aborted, "not now")
+		}
+	})
+	wantStatus(t, "unlock", a.flock(f_UNLCK, 7), fuse.OK)
+	fake.set(func() { fake.before = nil })
+
+	handOverLocks(t, a, b)
+	b.ownChangeTsNs.Store(a.ownChangeTsNs.Load()) // crosses with the identity
+	b.settlePosixLocks()
+	if got := fake.locks.ChangedByOthers(posixLockKeyPrefix+"/tmp", posixlock.Session{Sid: a.posixSid + 1}); got != 1000 {
+		t.Errorf("the next holder is told of %d, want 1000", got)
+	}
+}
