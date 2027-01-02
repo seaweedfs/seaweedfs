@@ -423,8 +423,31 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	// itself, and that can be enough.
 	var existing *filer.Entry
 	nothingThere := false
+	// The transaction that looks here goes on to store the entry, unless volumes are read
+	// or written in between: that can take longer than a FoundationDB transaction may.
+	var begun context.Context
+	rollback := func() {
+		if begun != nil {
+			fs.filer.RollbackTransaction(begun)
+			begun = nil
+		}
+	}
+	defer func() { rollback() }()
 	if transactional && !fs.transactionSeesToIt(ctx, req, fullpath) || !transactional && (conditionIsSet(req.Condition) || scopeKeepOnly(ctx)) {
-		current, nothing, findErr := fs.filer.FindEntryForCreate(ctx, fullpath)
+		findCtx := ctx
+		if transactional && fs.storesAtOnce(ctx, req.Entry, fullpath) {
+			if begun, err = fs.filer.BeginTransaction(ctx); err != nil {
+				return &filer_pb.CreateEntryResponse{}, err
+			}
+			findCtx = begun
+		}
+		current, nothing, findErr := fs.filer.FindEntryForCreate(findCtx, fullpath)
+		if begun != nil && (errors.Is(findErr, filer.ErrTransactionConflict) || !replacedAtOnce(current)) {
+			rollback()
+			if findErr != nil {
+				current, nothing, findErr = fs.filer.FindEntryForCreate(ctx, fullpath)
+			}
+		}
 		if findErr != nil && findErr != filer_pb.ErrNotFound {
 			return &filer_pb.CreateEntryResponse{}, fmt.Errorf("CreateEntry condition check %s: %w", fullpath, findErr)
 		}
@@ -563,7 +586,9 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	ctx = withConditionKept(filer.WithTakenAwayNoted(ctx, &takenAway), req.Condition)
 	var createErr error
 	if transactional {
-		_, createErr = fs.createEntryInTransaction(ctx, req, newEntry, existing, so.MaxFileNameLength)
+		goOn := begun
+		begun = nil // createEntryInTransaction ends it
+		_, createErr = fs.createEntryInTransaction(ctx, goOn, req, newEntry, existing, so.MaxFileNameLength)
 	} else {
 		if nothingThere && len(req.Entry.GetChunks()) < filer.SmallChunkManifestBatch { // else they took a while to fold
 			ctx = filer.WithNothingAt(ctx, fullpath)
@@ -658,9 +683,14 @@ func (fs *FilerServer) lookUpDirectoryOf(ctx context.Context, path util.FullPath
 // instead of being overwritten. existing is the entry the caller checked; a
 // create that keeps its manifests or was scope-checked against it is taken
 // only over that same entry. Events and chunk deletion wait for the commit.
-// On error, uncertain is true if the commit's outcome is unknown.
-func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_pb.CreateEntryRequest, newEntry, existing *filer.Entry, maxFilenameLength uint32) (uncertain bool, err error) {
+// On error, uncertain is true if the commit's outcome is unknown. The first
+// attempt goes on with begun, unless that is nil: the transaction that the
+// caller has found existing in.
+func (fs *FilerServer) createEntryInTransaction(ctx, begun context.Context, req *filer_pb.CreateEntryRequest, newEntry, existing *filer.Entry, maxFilenameLength uint32) (uncertain bool, err error) {
 	if err := fs.filer.NoteNewBucket(ctx, newEntry); err != nil {
+		if begun != nil {
+			fs.filer.RollbackTransaction(begun)
+		}
 		return false, err
 	}
 	keepsManifests := mayReuseManifests(existing, req.Entry) && len(req.Entry.GetChunks()) >= filer.SmallChunkManifestBatch
@@ -695,12 +725,14 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 		release()
 		*newEntry = requested
 		newEntry.Extended = maps.Clone(requested.Extended)
-		current, findErr := fs.filer.FindEntryWithoutRemoteFetch(ctx, newEntry.FullPath)
-		if findErr != nil {
-			if !errors.Is(findErr, filer_pb.ErrNotFound) {
+		current := existing
+		if runs > 1 || begun == nil {
+			var findErr error
+			if current, findErr = fs.filer.FindEntryWithoutRemoteFetch(ctx, newEntry.FullPath); errors.Is(findErr, filer_pb.ErrNotFound) {
+				current = nil
+			} else if findErr != nil {
 				return fmt.Errorf("find entry %s: %w", newEntry.FullPath, findErr)
 			}
-			current = nil
 		}
 		if !req.OExcl || current == nil {
 			if observed != nil && !clauseSatisfied(observed, current) {
@@ -738,7 +770,7 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 		stamp = newEntry.CommitTsNs
 		return nil
 	}
-	uncertain, err = fs.runEntryTransaction(ctx, newEntry.FullPath, attempt)
+	uncertain, err = fs.continueEntryTransaction(ctx, begun, newEntry.FullPath, attempt)
 	var expired *filer.ExpiredEntryError
 	for expiries := 1; errors.As(err, &expired) && expiries < entryUpdateAttempts; expiries++ {
 		if _, findErr := fs.filer.FindEntry(ctx, expired.Path); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
@@ -1243,7 +1275,7 @@ func (fs *FilerServer) putInTransaction(ctx context.Context, req *filer_pb.Objec
 	}
 	// Held to the condition alone: the caller prepared the chunks, so none of
 	// the checked entry's manifests are kept.
-	uncertain, err := fs.createEntryInTransaction(ctx, create, newEntry, nil, so.MaxFileNameLength)
+	uncertain, err := fs.createEntryInTransaction(ctx, nil, create, newEntry, nil, so.MaxFileNameLength)
 	return fs.transactionAnswer(ctx, req, uncertain, err)
 }
 
@@ -2377,8 +2409,31 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 
 	// Finish the lookup (including any expiry removal) before doing volume
 	// I/O. Fetching or uploading manifests can outlast a FoundationDB transaction.
-	if _, err := fs.runEntryTransaction(ctx, lockPath, read); err != nil {
-		return &filer_pb.UpdateEntryResponse{}, err
+	// Without any, the transaction that has read the entry goes on to store it.
+	var begun context.Context
+	rollback := func() {
+		if begun != nil {
+			fs.filer.RollbackTransaction(begun)
+			begun = nil
+		}
+	}
+	defer func() { rollback() }()
+	if transactional && fs.storesAtOnce(ctx, req.Entry, lockPath) {
+		if begun, err = fs.filer.BeginTransaction(ctx); err == nil {
+			err = read(begun)
+		}
+		if err != nil && !errors.Is(err, filer.ErrTransactionConflict) {
+			return &filer_pb.UpdateEntryResponse{}, err
+		}
+		if err != nil || refusal != nil || !replacedAtOnce(entry) {
+			rollback()
+			observed = nil
+		}
+	}
+	if begun == nil {
+		if _, err := fs.runEntryTransaction(ctx, lockPath, read); err != nil {
+			return &filer_pb.UpdateEntryResponse{}, err
+		}
 	}
 	ctx = held
 	if refusal != nil {
@@ -2428,13 +2483,15 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	var stamp int64
 	var unchanged bool
 	runs := 0
-	uncertain, err := fs.runEntryTransaction(ctx, lockPath, func(ctx context.Context) error {
+	uncertain, err := fs.continueEntryTransaction(ctx, begun, lockPath, func(ctx context.Context) error {
 		if runs++; runs > 1 {
 			fs.filer.NoteLinkConflict(req.Entry.HardLinkId)
 		}
 		fs.filer.ReleaseEntryCommitTsNs(stamp)
 		stamp = 0
-		if transactional {
+		justRead := begun != nil
+		begun = nil // continueEntryTransaction ends it
+		if transactional && !justRead {
 			// A writer may have retired chunks while we prepared or retried.
 			// The prepared update and garbage list are valid only for this snapshot.
 			if err := read(ctx); err != nil || refusal != nil {
@@ -2498,6 +2555,19 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	return resp, nil
 }
 
+// storesAtOnce reports whether entry, which is to be stored at path, needs no volume to be
+// read or written first, as far as it tells itself, and no lookup but that of path.
+func (fs *FilerServer) storesAtOnce(ctx context.Context, entry *filer_pb.Entry, path util.FullPath) bool {
+	chunks := entry.GetChunks()
+	return len(chunks) < filer.SmallChunkManifestBatch && !filer.HasChunkManifest(chunks) &&
+		!entry.IsDirectory && len(entry.HardLinkId) == 0 && !isPathScoped(ctx) && !fs.filer.IsUnderRemoteMount(path)
+}
+
+// replacedAtOnce is storesAtOnce for the stored entry that is replaced, if any.
+func replacedAtOnce(stored *filer.Entry) bool {
+	return stored == nil || !filer.HasChunkManifest(stored.GetChunks()) && len(stored.HardLinkId) == 0
+}
+
 // entryUpdateAttempts bounds how often an entry update, a routed create or a
 // conditional delete runs its transaction while the store refuses the commit
 // for a concurrent write to the entry.
@@ -2507,14 +2577,22 @@ const entryUpdateAttempts = filer.ConflictAttempts
 // attempt directly elsewhere. On error, uncertain is true if writes from
 // attempt may be visible, so the caller must retain chunks they could reference.
 func (fs *FilerServer) runEntryTransaction(ctx context.Context, path util.FullPath, attempt func(context.Context) error) (uncertain bool, err error) {
+	return fs.continueEntryTransaction(ctx, nil, path, attempt)
+}
+
+// continueEntryTransaction is runEntryTransaction, but the first attempt goes on with
+// begun, a transaction begun under ctx, unless that is nil.
+func (fs *FilerServer) continueEntryTransaction(ctx, begun context.Context, path util.FullPath, attempt func(context.Context) error) (uncertain bool, err error) {
 	if !fs.filer.RefusesConflictingCommits(ctx, path) {
 		err := attempt(ctx)
 		return err != nil, err
 	}
 	for n := 1; ; n++ {
-		txCtx, err := fs.filer.BeginTransaction(ctx)
-		if err != nil {
-			return false, err
+		txCtx := begun
+		if begun = nil; txCtx == nil {
+			if txCtx, err = fs.filer.BeginTransaction(ctx); err != nil {
+				return false, err
+			}
 		}
 		committedMaybe := false
 		if err = attempt(txCtx); err == nil {
@@ -2935,7 +3013,7 @@ func (fs *FilerServer) appendToLockedEntry(ctx context.Context, req *filer_pb.Ap
 				{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: linked},
 			}},
 		}
-		_, err = fs.createEntryInTransaction(writeCtx, create, entry, filer.FromPbEntry(req.Directory, linked), fs.filer.MaxFilenameLength)
+		_, err = fs.createEntryInTransaction(writeCtx, nil, create, entry, filer.FromPbEntry(req.Directory, linked), fs.filer.MaxFilenameLength)
 		if errors.Is(err, filer_pb.ErrPreconditionFailed) {
 			return &filer_pb.AppendToEntryResponse{}, errAppendedEntryChanged
 		}

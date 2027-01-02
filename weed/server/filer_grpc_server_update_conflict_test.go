@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -41,7 +42,7 @@ func updateConflictServer(t *testing.T, meanwhile func(entries map[string]*filer
 	store.entries["/ckpt/run"] = newDirectoryEntry("/ckpt/run", 110)
 	store.entries["/ckpt/run/f"] = fileEntryWithChunk("/ckpt/run/f", 101, storedChunk)
 	store.refuse = func(commit int) error {
-		if commit != 2 {
+		if commit != 1 {
 			return nil
 		}
 		store.mu.Lock()
@@ -213,8 +214,8 @@ func TestUpdateEntryRefusesWhatWasRenamedOverTheEntry(t *testing.T) {
 		t.Fatalf("UpdateEntry: %v, want FailedPrecondition", err)
 	}
 
-	if got := store.commitCount(); got != 3 {
-		t.Fatalf("commits = %d, want a lookup and two write attempts", got)
+	if got := store.commitCount(); got != 2 {
+		t.Fatalf("commits = %d, want two attempts that look up and write", got)
 	}
 	checkChunk(t, store, "/ckpt/run/f", otherChunk)
 	checkDeletions(t, f)
@@ -229,13 +230,111 @@ func TestUpdateEntryRetriesAnUnchangedEntry(t *testing.T) {
 	if _, err := server.UpdateEntry(context.Background(), updateOfF(updatedChunk)); err != nil {
 		t.Fatalf("UpdateEntry: %v", err)
 	}
-	if got := store.commitCount(); got != 3 {
-		t.Fatalf("commits = %d, want a lookup and two write attempts", got)
+	if got := store.commitCount(); got != 2 {
+		t.Fatalf("commits = %d, want two attempts that look up and write", got)
 	}
 	checkChunk(t, store, "/ckpt/run/f", updatedChunk)
 	checkDeletions(t, f, storedChunk)
 	if got := len(queue.snapshot()); got != 1 {
 		t.Fatalf("events = %d, want the committed update only", got)
+	}
+}
+
+// countedTransactions counts the transactions, those that have not ended, and the lookups
+// of /ckpt/run/f outside of any.
+type countedTransactions struct {
+	conflictRefusingStore
+	begun, open, outside int
+}
+
+func (s *countedTransactions) BeginTransaction(ctx context.Context) (context.Context, error) {
+	s.begun++
+	s.open++
+	return s.conflictRefusingStore.BeginTransaction(ctx)
+}
+
+func (s *countedTransactions) FindEntry(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
+	if txnWrites(ctx) == nil && p == "/ckpt/run/f" {
+		s.outside++
+	}
+	return s.conflictRefusingStore.FindEntry(ctx, p)
+}
+
+func (s *countedTransactions) CommitTransaction(ctx context.Context) error {
+	s.open--
+	return s.conflictRefusingStore.CommitTransaction(ctx)
+}
+
+func (s *countedTransactions) RollbackTransaction(ctx context.Context) error {
+	s.open--
+	return s.conflictRefusingStore.RollbackTransaction(ctx)
+}
+
+// An update that needs no volume reads the entry and writes it in one transaction. With a
+// manifest it reads the entry in one of its own. None is left open, also if the update fails
+// in between.
+func TestUpdateEntryTakesOneTransactionWithoutManifests(t *testing.T) {
+	broken := errors.New("no volume answers")
+	for _, tc := range []struct {
+		name         string
+		stored, sent bool // has a manifest
+		err          error
+		commits      int
+	}{
+		{name: "no manifest", commits: 1},
+		{name: "the stored entry has one", stored: true, commits: 2},
+		{name: "the update has one", sent: true, commits: 2},
+		{name: "the preparation fails", err: broken},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, base, _ := updateConflictServer(t, nil)
+			base.refuse = nil
+			base.entries["/ckpt/run/f"].Chunks[0].IsChunkManifest = tc.stored
+			store := &countedTransactions{conflictRefusingStore: conflictRefusingStore{base}}
+			server.filer.Store = filer.NewFilerStoreWrapper(store)
+			req := updateOfF(updatedChunk)
+			req.Entry.Chunks[0].IsChunkManifest = tc.sent
+			_, err := server.updateEntry(context.Background(), req, "/ckpt/run/f", func(_ context.Context, _ string, _ *filer.Entry, update *filer_pb.Entry) (chunks, garbage []*filer_pb.FileChunk, err error) {
+				return update.Chunks, nil, tc.err
+			})
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("UpdateEntry: %v, want %v", err, tc.err)
+			}
+			if got := store.commitCount(); got != tc.commits || store.open != 0 {
+				t.Errorf("%d transactions committed, want %d, and %d left open", got, tc.commits, store.open)
+			}
+		})
+	}
+}
+
+// A write over a file, as the flush of a mount sends it, looks the file up in the
+// transaction that writes it.
+func TestWriteOverAFileLooksItUpInItsTransaction(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refused %v", refused), func(t *testing.T) {
+			server, _, base, _ := updateConflictServer(t, nil)
+			base.refuse = nil
+			store := &countedTransactions{conflictRefusingStore: conflictRefusingStore{base}}
+			server.filer.Store = filer.NewFilerStoreWrapper(store)
+			expected := base.entries["/ckpt/run/f"].ToProtoEntry()
+			want := updatedChunk
+			if refused {
+				expected.Attributes.Mtime++
+				want = storedChunk
+			}
+			update := updateOfF(updatedChunk)
+
+			resp, err := server.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: update.Directory, Entry: update.Entry,
+				Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}}}})
+
+			if err != nil || (resp.Error != "") != refused {
+				t.Fatalf("CreateEntry: %v %v", resp, err)
+			}
+			if store.begun != 1 || store.outside != 0 || store.open != 0 {
+				t.Errorf("%d transactions, %d of them left open, and %d lookups outside", store.begun, store.open, store.outside)
+			}
+			checkChunk(t, base, "/ckpt/run/f", want)
+		})
 	}
 }
 
@@ -279,7 +378,9 @@ func TestUpdateEntryPreparesManifestsBetweenTransactions(t *testing.T) {
 				manifest.IsChunkManifest = true
 				return []*filer_pb.FileChunk{manifest}, old.GetChunks(), nil
 			}
-			_, err := server.updateEntry(context.Background(), updateOfF(updatedChunk), "/ckpt/run/f", prepare)
+			req := updateOfF(updatedChunk)
+			req.Entry.Chunks[0].IsChunkManifest = true
+			_, err := server.updateEntry(context.Background(), req, "/ckpt/run/f", prepare)
 			if status.Code(err) != tc.wantCode || calls != 1 {
 				t.Fatalf("update = %v, preparations = %d, want %v and one preparation", err, calls, tc.wantCode)
 			}
@@ -304,7 +405,7 @@ func TestUpdateEntryDoesNotRestoreChunksDeletedByConcurrentWriter(t *testing.T) 
 			peer := &FilerServer{filer: f, option: &FilerOption{}, entryLockTable: util.NewLockTable[util.FullPath]()}
 			var peerEvents int
 			store.refuse = func(commit int) error {
-				if commit != 2 {
+				if commit != 1 {
 					return nil
 				}
 				var err error
@@ -365,20 +466,15 @@ func TestUpdateEntryChecksItsPreconditionAgainAfterAConflict(t *testing.T) {
 // leaves the entry as the other writers have it.
 func TestUpdateEntryGivesUpWhileTheStoreKeepsRefusing(t *testing.T) {
 	server, f, store, queue := updateConflictServer(t, func(map[string]*filer.Entry) {})
-	store.refuse = func(commit int) error {
-		if commit == 1 {
-			return nil
-		}
-		return writeConflict(commit)
-	}
+	store.refuse = writeConflict
 
 	_, err := server.UpdateEntry(context.Background(), updateOfF(updatedChunk))
 
 	if !errors.Is(err, filer.ErrTransactionConflict) {
 		t.Fatalf("UpdateEntry: %v, want the store's conflict", err)
 	}
-	if got := store.commitCount(); got != 1+entryUpdateAttempts {
-		t.Fatalf("commits = %d, want a lookup and %d write attempts", got, entryUpdateAttempts)
+	if got := store.commitCount(); got != entryUpdateAttempts {
+		t.Fatalf("commits = %d, want %d attempts", got, entryUpdateAttempts)
 	}
 	checkChunk(t, store, "/ckpt/run/f", storedChunk)
 	if events := queue.snapshot(); len(events) != 0 {
