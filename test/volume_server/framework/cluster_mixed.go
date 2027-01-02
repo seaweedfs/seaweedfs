@@ -224,7 +224,7 @@ func (c *MixedVolumeCluster) startMaster(dataDir string) error {
 		"-defaultReplication=000",
 	}
 
-	c.masterCmd = exec.Command(c.weedBinary, args...)
+	c.masterCmd = testutil.ServerCommand(c.weedBinary, args...)
 	c.masterCmd.Dir = c.baseDir
 	c.masterCmd.Stdout = logFile
 	c.masterCmd.Stderr = logFile
@@ -267,7 +267,7 @@ func (c *MixedVolumeCluster) startGoVolume(index int, dataDir string) error {
 		args = append(args, "-inflightDownloadDataTimeout="+c.profile.InflightDownloadTimeout.String())
 	}
 
-	cmd := exec.Command(c.weedBinary, args...)
+	cmd := testutil.ServerCommand(c.weedBinary, args...)
 	cmd.Dir = c.baseDir
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
@@ -297,7 +297,7 @@ func (c *MixedVolumeCluster) startRustVolume(index int, dataDir string) error {
 		dataDir,
 	)
 
-	cmd := exec.Command(c.rustVolumeBinary, args...)
+	cmd := testutil.ServerCommand(c.rustVolumeBinary, args...)
 	cmd.Dir = c.baseDir
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile

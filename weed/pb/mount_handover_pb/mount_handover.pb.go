@@ -349,7 +349,9 @@ type Identity struct {
 	MetaResumeIsStreamPosition bool `protobuf:"varint,9,opt,name=meta_resume_is_stream_position,json=metaResumeIsStreamPosition,proto3" json:"meta_resume_is_stream_position,omitempty"`
 	// the access ACL set for the mount's root, as the last chmod left it; the
 	// root's permission bits go with it. Empty if there is none.
-	RootAcl       []byte `protobuf:"bytes,10,opt,name=root_acl,json=rootAcl,proto3" json:"root_acl,omitempty"`
+	RootAcl []byte `protobuf:"bytes,10,opt,name=root_acl,json=rootAcl,proto3" json:"root_acl,omitempty"`
+	// the last round of renewals of its routed locks: the next one is later
+	PosixRound    int64 `protobuf:"varint,11,opt,name=posix_round,json=posixRound,proto3" json:"posix_round,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -452,6 +454,13 @@ func (x *Identity) GetRootAcl() []byte {
 		return x.RootAcl
 	}
 	return nil
+}
+
+func (x *Identity) GetPosixRound() int64 {
+	if x != nil {
+		return x.PosixRound
+	}
+	return 0
 }
 
 type Inode struct {
@@ -757,9 +766,11 @@ func (x *Forgotten) GetPath() string {
 }
 
 type OpenFh struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Fh            uint64                 `protobuf:"varint,1,opt,name=fh,proto3" json:"fh,omitempty"`
-	Append        bool                   `protobuf:"varint,2,opt,name=append,proto3" json:"append,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Fh     uint64                 `protobuf:"varint,1,opt,name=fh,proto3" json:"fh,omitempty"`
+	Append bool                   `protobuf:"varint,2,opt,name=append,proto3" json:"append,omitempty"`
+	// the next close or fsync is to report that an append gave bytes up
+	AppendLost    bool `protobuf:"varint,3,opt,name=append_lost,json=appendLost,proto3" json:"append_lost,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -804,6 +815,13 @@ func (x *OpenFh) GetFh() uint64 {
 func (x *OpenFh) GetAppend() bool {
 	if x != nil {
 		return x.Append
+	}
+	return false
+}
+
+func (x *OpenFh) GetAppendLost() bool {
+	if x != nil {
+		return x.AppendLost
 	}
 	return false
 }
@@ -892,7 +910,13 @@ type FileHandle struct {
 	LinkedAt string `protobuf:"bytes,23,opt,name=linked_at,json=linkedAt,proto3" json:"linked_at,omitempty"`
 	// the commit stamp of the last rename made through this mount, which the
 	// base does not have
-	RenamedTsNs   int64 `protobuf:"varint,24,opt,name=renamed_ts_ns,json=renamedTsNs,proto3" json:"renamed_ts_ns,omitempty"`
+	RenamedTsNs int64 `protobuf:"varint,24,opt,name=renamed_ts_ns,json=renamedTsNs,proto3" json:"renamed_ts_ns,omitempty"`
+	// where the program has the end of what it appended last, and whether others
+	// were found to append the same bytes, or something else. 0 where that is
+	// not known, as once another open with O_APPEND has come since
+	AppendedTo    uint64 `protobuf:"varint,25,opt,name=appended_to,json=appendedTo,proto3" json:"appended_to,omitempty"`
+	AppendedSame  bool   `protobuf:"varint,26,opt,name=appended_same,json=appendedSame,proto3" json:"appended_same,omitempty"`
+	AppendedApart bool   `protobuf:"varint,27,opt,name=appended_apart,json=appendedApart,proto3" json:"appended_apart,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1093,6 +1117,27 @@ func (x *FileHandle) GetRenamedTsNs() int64 {
 		return x.RenamedTsNs
 	}
 	return 0
+}
+
+func (x *FileHandle) GetAppendedTo() uint64 {
+	if x != nil {
+		return x.AppendedTo
+	}
+	return 0
+}
+
+func (x *FileHandle) GetAppendedSame() bool {
+	if x != nil {
+		return x.AppendedSame
+	}
+	return false
+}
+
+func (x *FileHandle) GetAppendedApart() bool {
+	if x != nil {
+		return x.AppendedApart
+	}
+	return false
 }
 
 type StreamEntry struct {
@@ -1529,9 +1574,11 @@ func (x *RoutedRange) GetPrincipal() string {
 }
 
 type RoutedKey struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Key           string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
-	Ranges        []*RoutedRange         `protobuf:"bytes,2,rep,name=ranges,proto3" json:"ranges,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Key    string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Ranges []*RoutedRange         `protobuf:"bytes,2,rep,name=ranges,proto3" json:"ranges,omitempty"`
+	// who has them, by file: empty from an earlier release
+	Holders       []*RoutedHolder `protobuf:"bytes,3,rep,name=holders,proto3" json:"holders,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1580,6 +1627,98 @@ func (x *RoutedKey) GetRanges() []*RoutedRange {
 	return nil
 }
 
+func (x *RoutedKey) GetHolders() []*RoutedHolder {
+	if x != nil {
+		return x.Holders
+	}
+	return nil
+}
+
+type RoutedHolder struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Inode   uint64                 `protobuf:"varint,1,opt,name=inode,proto3" json:"inode,omitempty"`
+	Owner   uint64                 `protobuf:"varint,2,opt,name=owner,proto3" json:"owner,omitempty"`
+	IsFlock bool                   `protobuf:"varint,3,opt,name=is_flock,json=isFlock,proto3" json:"is_flock,omitempty"`
+	Fh      uint64                 `protobuf:"varint,4,opt,name=fh,proto3" json:"fh,omitempty"`
+	Ranges  []*RoutedRange         `protobuf:"bytes,5,rep,name=ranges,proto3" json:"ranges,omitempty"`
+	// the filer did not hear of an unlock on the key
+	Unsettled     bool `protobuf:"varint,6,opt,name=unsettled,proto3" json:"unsettled,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RoutedHolder) Reset() {
+	*x = RoutedHolder{}
+	mi := &file_mount_handover_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RoutedHolder) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RoutedHolder) ProtoMessage() {}
+
+func (x *RoutedHolder) ProtoReflect() protoreflect.Message {
+	mi := &file_mount_handover_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RoutedHolder.ProtoReflect.Descriptor instead.
+func (*RoutedHolder) Descriptor() ([]byte, []int) {
+	return file_mount_handover_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *RoutedHolder) GetInode() uint64 {
+	if x != nil {
+		return x.Inode
+	}
+	return 0
+}
+
+func (x *RoutedHolder) GetOwner() uint64 {
+	if x != nil {
+		return x.Owner
+	}
+	return 0
+}
+
+func (x *RoutedHolder) GetIsFlock() bool {
+	if x != nil {
+		return x.IsFlock
+	}
+	return false
+}
+
+func (x *RoutedHolder) GetFh() uint64 {
+	if x != nil {
+		return x.Fh
+	}
+	return 0
+}
+
+func (x *RoutedHolder) GetRanges() []*RoutedRange {
+	if x != nil {
+		return x.Ranges
+	}
+	return nil
+}
+
+func (x *RoutedHolder) GetUnsettled() bool {
+	if x != nil {
+		return x.Unsettled
+	}
+	return false
+}
+
 type NfsRecord struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	Inode          uint64                 `protobuf:"varint,1,opt,name=inode,proto3" json:"inode,omitempty"`
@@ -1593,7 +1732,7 @@ type NfsRecord struct {
 
 func (x *NfsRecord) Reset() {
 	*x = NfsRecord{}
-	mi := &file_mount_handover_proto_msgTypes[17]
+	mi := &file_mount_handover_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1605,7 +1744,7 @@ func (x *NfsRecord) String() string {
 func (*NfsRecord) ProtoMessage() {}
 
 func (x *NfsRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[17]
+	mi := &file_mount_handover_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1618,7 +1757,7 @@ func (x *NfsRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NfsRecord.ProtoReflect.Descriptor instead.
 func (*NfsRecord) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{17}
+	return file_mount_handover_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *NfsRecord) GetInode() uint64 {
@@ -1666,7 +1805,7 @@ type InodeTime struct {
 
 func (x *InodeTime) Reset() {
 	*x = InodeTime{}
-	mi := &file_mount_handover_proto_msgTypes[18]
+	mi := &file_mount_handover_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1678,7 +1817,7 @@ func (x *InodeTime) String() string {
 func (*InodeTime) ProtoMessage() {}
 
 func (x *InodeTime) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[18]
+	mi := &file_mount_handover_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1691,7 +1830,7 @@ func (x *InodeTime) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InodeTime.ProtoReflect.Descriptor instead.
 func (*InodeTime) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{18}
+	return file_mount_handover_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *InodeTime) GetInode() uint64 {
@@ -1718,7 +1857,7 @@ type RemovedDir struct {
 
 func (x *RemovedDir) Reset() {
 	*x = RemovedDir{}
-	mi := &file_mount_handover_proto_msgTypes[19]
+	mi := &file_mount_handover_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1730,7 +1869,7 @@ func (x *RemovedDir) String() string {
 func (*RemovedDir) ProtoMessage() {}
 
 func (x *RemovedDir) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[19]
+	mi := &file_mount_handover_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1743,7 +1882,7 @@ func (x *RemovedDir) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemovedDir.ProtoReflect.Descriptor instead.
 func (*RemovedDir) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{19}
+	return file_mount_handover_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *RemovedDir) GetInode() uint64 {
@@ -1769,7 +1908,7 @@ type ContentError struct {
 
 func (x *ContentError) Reset() {
 	*x = ContentError{}
-	mi := &file_mount_handover_proto_msgTypes[20]
+	mi := &file_mount_handover_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1781,7 +1920,7 @@ func (x *ContentError) String() string {
 func (*ContentError) ProtoMessage() {}
 
 func (x *ContentError) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[20]
+	mi := &file_mount_handover_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1794,7 +1933,7 @@ func (x *ContentError) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ContentError.ProtoReflect.Descriptor instead.
 func (*ContentError) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{20}
+	return file_mount_handover_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *ContentError) GetInode() uint64 {
@@ -1814,7 +1953,7 @@ type End struct {
 
 func (x *End) Reset() {
 	*x = End{}
-	mi := &file_mount_handover_proto_msgTypes[21]
+	mi := &file_mount_handover_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1826,7 +1965,7 @@ func (x *End) String() string {
 func (*End) ProtoMessage() {}
 
 func (x *End) ProtoReflect() protoreflect.Message {
-	mi := &file_mount_handover_proto_msgTypes[21]
+	mi := &file_mount_handover_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1839,7 +1978,7 @@ func (x *End) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use End.ProtoReflect.Descriptor instead.
 func (*End) Descriptor() ([]byte, []int) {
-	return file_mount_handover_proto_rawDescGZIP(), []int{21}
+	return file_mount_handover_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *End) GetCrc32() uint32 {
@@ -1885,7 +2024,7 @@ const file_mount_handover_proto_rawDesc = "" +
 	"removedDir\x12F\n" +
 	"\rcontent_error\x18\x0f \x01(\v2\x1f.mount_handover_pb.ContentErrorH\x00R\fcontentError\x12*\n" +
 	"\x03end\x18d \x01(\v2\x16.mount_handover_pb.EndH\x00R\x03endB\x06\n" +
-	"\x04body\"\xeb\x02\n" +
+	"\x04body\"\x8c\x03\n" +
 	"\bIdentity\x12\x1d\n" +
 	"\n" +
 	"mount_root\x18\x01 \x01(\tR\tmountRoot\x12\x1c\n" +
@@ -1899,7 +2038,9 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\tnfs_owner\x18\b \x01(\rR\bnfsOwner\x12B\n" +
 	"\x1emeta_resume_is_stream_position\x18\t \x01(\bR\x1ametaResumeIsStreamPosition\x12\x19\n" +
 	"\broot_acl\x18\n" +
-	" \x01(\fR\arootAcl\"\xeb\x01\n" +
+	" \x01(\fR\arootAcl\x12\x1f\n" +
+	"\vposix_round\x18\v \x01(\x03R\n" +
+	"posixRound\"\xeb\x01\n" +
 	"\x05Inode\x12\x14\n" +
 	"\x05inode\x18\x01 \x01(\x04R\x05inode\x12\x18\n" +
 	"\anlookup\x18\x02 \x01(\x04R\anlookup\x12\x12\n" +
@@ -1920,13 +2061,15 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\"5\n" +
 	"\tForgotten\x12\x14\n" +
 	"\x05inode\x18\x01 \x01(\x04R\x05inode\x12\x12\n" +
-	"\x04path\x18\x02 \x01(\tR\x04path\"0\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\"Q\n" +
 	"\x06OpenFh\x12\x0e\n" +
 	"\x02fh\x18\x01 \x01(\x04R\x02fh\x12\x16\n" +
-	"\x06append\x18\x02 \x01(\bR\x06append\"G\n" +
+	"\x06append\x18\x02 \x01(\bR\x06append\x12\x1f\n" +
+	"\vappend_lost\x18\x03 \x01(\bR\n" +
+	"appendLost\"G\n" +
 	"\bBaseMark\x12!\n" +
 	"\ftruncated_to\x18\x01 \x01(\x03R\vtruncatedTo\x12\x18\n" +
-	"\arewrote\x18\x02 \x01(\bR\arewrote\"\xd8\x06\n" +
+	"\arewrote\x18\x02 \x01(\bR\arewrote\"\xc5\a\n" +
 	"\n" +
 	"FileHandle\x12\x0e\n" +
 	"\x02fh\x18\x01 \x01(\x04R\x02fh\x12\x14\n" +
@@ -1957,7 +2100,11 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\x15pending_append_offset\x18\x15 \x01(\x04R\x13pendingAppendOffset\x12!\n" +
 	"\fappends_only\x18\x16 \x01(\bR\vappendsOnly\x12\x1b\n" +
 	"\tlinked_at\x18\x17 \x01(\tR\blinkedAt\x12\"\n" +
-	"\rrenamed_ts_ns\x18\x18 \x01(\x03R\vrenamedTsNs\"F\n" +
+	"\rrenamed_ts_ns\x18\x18 \x01(\x03R\vrenamedTsNs\x12\x1f\n" +
+	"\vappended_to\x18\x19 \x01(\x04R\n" +
+	"appendedTo\x12#\n" +
+	"\rappended_same\x18\x1a \x01(\bR\fappendedSame\x12%\n" +
+	"\x0eappended_apart\x18\x1b \x01(\bR\rappendedApart\"F\n" +
 	"\vStreamEntry\x12\x10\n" +
 	"\x03dir\x18\x01 \x01(\tR\x03dir\x12%\n" +
 	"\x05entry\x18\x02 \x01(\v2\x0f.filer_pb.EntryR\x05entry\"\x8c\x02\n" +
@@ -1992,10 +2139,18 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\x05owner\x18\x05 \x01(\x04R\x05owner\x12\x10\n" +
 	"\x03pid\x18\x06 \x01(\rR\x03pid\x12\x19\n" +
 	"\bis_flock\x18\a \x01(\bR\aisFlock\x12\x1c\n" +
-	"\tprincipal\x18\b \x01(\tR\tprincipal\"U\n" +
+	"\tprincipal\x18\b \x01(\tR\tprincipal\"\x90\x01\n" +
 	"\tRoutedKey\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x126\n" +
-	"\x06ranges\x18\x02 \x03(\v2\x1e.mount_handover_pb.RoutedRangeR\x06ranges\"\x8a\x01\n" +
+	"\x06ranges\x18\x02 \x03(\v2\x1e.mount_handover_pb.RoutedRangeR\x06ranges\x129\n" +
+	"\aholders\x18\x03 \x03(\v2\x1f.mount_handover_pb.RoutedHolderR\aholders\"\xbb\x01\n" +
+	"\fRoutedHolder\x12\x14\n" +
+	"\x05inode\x18\x01 \x01(\x04R\x05inode\x12\x14\n" +
+	"\x05owner\x18\x02 \x01(\x04R\x05owner\x12\x19\n" +
+	"\bis_flock\x18\x03 \x01(\bR\aisFlock\x12\x0e\n" +
+	"\x02fh\x18\x04 \x01(\x04R\x02fh\x126\n" +
+	"\x06ranges\x18\x05 \x03(\v2\x1e.mount_handover_pb.RoutedRangeR\x06ranges\x12\x1c\n" +
+	"\tunsettled\x18\x06 \x01(\bR\tunsettled\"\x8a\x01\n" +
 	"\tNfsRecord\x12\x14\n" +
 	"\x05inode\x18\x01 \x01(\x04R\x05inode\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x14\n" +
@@ -2029,7 +2184,7 @@ func file_mount_handover_proto_rawDescGZIP() []byte {
 	return file_mount_handover_proto_rawDescData
 }
 
-var file_mount_handover_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
+var file_mount_handover_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
 var file_mount_handover_proto_goTypes = []any{
 	(*HandoverFrame)(nil),  // 0: mount_handover_pb.HandoverFrame
 	(*Identity)(nil),       // 1: mount_handover_pb.Identity
@@ -2048,12 +2203,13 @@ var file_mount_handover_proto_goTypes = []any{
 	(*LockOwners)(nil),     // 14: mount_handover_pb.LockOwners
 	(*RoutedRange)(nil),    // 15: mount_handover_pb.RoutedRange
 	(*RoutedKey)(nil),      // 16: mount_handover_pb.RoutedKey
-	(*NfsRecord)(nil),      // 17: mount_handover_pb.NfsRecord
-	(*InodeTime)(nil),      // 18: mount_handover_pb.InodeTime
-	(*RemovedDir)(nil),     // 19: mount_handover_pb.RemovedDir
-	(*ContentError)(nil),   // 20: mount_handover_pb.ContentError
-	(*End)(nil),            // 21: mount_handover_pb.End
-	(*filer_pb.Entry)(nil), // 22: filer_pb.Entry
+	(*RoutedHolder)(nil),   // 17: mount_handover_pb.RoutedHolder
+	(*NfsRecord)(nil),      // 18: mount_handover_pb.NfsRecord
+	(*InodeTime)(nil),      // 19: mount_handover_pb.InodeTime
+	(*RemovedDir)(nil),     // 20: mount_handover_pb.RemovedDir
+	(*ContentError)(nil),   // 21: mount_handover_pb.ContentError
+	(*End)(nil),            // 22: mount_handover_pb.End
+	(*filer_pb.Entry)(nil), // 23: filer_pb.Entry
 }
 var file_mount_handover_proto_depIdxs = []int32{
 	1,  // 0: mount_handover_pb.HandoverFrame.identity:type_name -> mount_handover_pb.Identity
@@ -2066,28 +2222,30 @@ var file_mount_handover_proto_depIdxs = []int32{
 	14, // 7: mount_handover_pb.HandoverFrame.fh_lock_owners:type_name -> mount_handover_pb.LockOwners
 	14, // 8: mount_handover_pb.HandoverFrame.lock_hint:type_name -> mount_handover_pb.LockOwners
 	16, // 9: mount_handover_pb.HandoverFrame.routed_key:type_name -> mount_handover_pb.RoutedKey
-	17, // 10: mount_handover_pb.HandoverFrame.nfs_record:type_name -> mount_handover_pb.NfsRecord
-	18, // 11: mount_handover_pb.HandoverFrame.atime:type_name -> mount_handover_pb.InodeTime
-	18, // 12: mount_handover_pb.HandoverFrame.dir_mtime:type_name -> mount_handover_pb.InodeTime
-	19, // 13: mount_handover_pb.HandoverFrame.removed_dir:type_name -> mount_handover_pb.RemovedDir
-	20, // 14: mount_handover_pb.HandoverFrame.content_error:type_name -> mount_handover_pb.ContentError
-	21, // 15: mount_handover_pb.HandoverFrame.end:type_name -> mount_handover_pb.End
+	18, // 10: mount_handover_pb.HandoverFrame.nfs_record:type_name -> mount_handover_pb.NfsRecord
+	19, // 11: mount_handover_pb.HandoverFrame.atime:type_name -> mount_handover_pb.InodeTime
+	19, // 12: mount_handover_pb.HandoverFrame.dir_mtime:type_name -> mount_handover_pb.InodeTime
+	20, // 13: mount_handover_pb.HandoverFrame.removed_dir:type_name -> mount_handover_pb.RemovedDir
+	21, // 14: mount_handover_pb.HandoverFrame.content_error:type_name -> mount_handover_pb.ContentError
+	22, // 15: mount_handover_pb.HandoverFrame.end:type_name -> mount_handover_pb.End
 	3,  // 16: mount_handover_pb.Inode.lost_name:type_name -> mount_handover_pb.LostName
 	4,  // 17: mount_handover_pb.LostName.told:type_name -> mount_handover_pb.LostNameUser
 	7,  // 18: mount_handover_pb.FileHandle.opens:type_name -> mount_handover_pb.OpenFh
-	22, // 19: mount_handover_pb.FileHandle.entry:type_name -> filer_pb.Entry
-	22, // 20: mount_handover_pb.FileHandle.base:type_name -> filer_pb.Entry
+	23, // 19: mount_handover_pb.FileHandle.entry:type_name -> filer_pb.Entry
+	23, // 20: mount_handover_pb.FileHandle.base:type_name -> filer_pb.Entry
 	8,  // 21: mount_handover_pb.FileHandle.mark:type_name -> mount_handover_pb.BaseMark
-	22, // 22: mount_handover_pb.StreamEntry.entry:type_name -> filer_pb.Entry
+	23, // 22: mount_handover_pb.StreamEntry.entry:type_name -> filer_pb.Entry
 	10, // 23: mount_handover_pb.DirHandle.entries:type_name -> mount_handover_pb.StreamEntry
 	12, // 24: mount_handover_pb.LockSet.locks:type_name -> mount_handover_pb.Lock
 	15, // 25: mount_handover_pb.RoutedKey.ranges:type_name -> mount_handover_pb.RoutedRange
-	22, // 26: mount_handover_pb.RemovedDir.entry:type_name -> filer_pb.Entry
-	27, // [27:27] is the sub-list for method output_type
-	27, // [27:27] is the sub-list for method input_type
-	27, // [27:27] is the sub-list for extension type_name
-	27, // [27:27] is the sub-list for extension extendee
-	0,  // [0:27] is the sub-list for field type_name
+	17, // 26: mount_handover_pb.RoutedKey.holders:type_name -> mount_handover_pb.RoutedHolder
+	15, // 27: mount_handover_pb.RoutedHolder.ranges:type_name -> mount_handover_pb.RoutedRange
+	23, // 28: mount_handover_pb.RemovedDir.entry:type_name -> filer_pb.Entry
+	29, // [29:29] is the sub-list for method output_type
+	29, // [29:29] is the sub-list for method input_type
+	29, // [29:29] is the sub-list for extension type_name
+	29, // [29:29] is the sub-list for extension extendee
+	0,  // [0:29] is the sub-list for field type_name
 }
 
 func init() { file_mount_handover_proto_init() }
@@ -2119,7 +2277,7 @@ func file_mount_handover_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_mount_handover_proto_rawDesc), len(file_mount_handover_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   22,
+			NumMessages:   23,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

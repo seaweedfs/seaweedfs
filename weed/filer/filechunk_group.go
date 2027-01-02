@@ -3,6 +3,8 @@ package filer
 import (
 	"context"
 	"io"
+	"maps"
+	"slices"
 	"sync"
 
 	"golang.org/x/sync/errgroup"
@@ -289,14 +291,18 @@ func (group *ChunkGroup) SearchChunks(ctx context.Context, offset, fileSize int6
 		return false, 0, group.resolveErr
 	}
 
-	found, out = group.doSearchChunks(ctx, offset, fileSize, whence)
-	return found, out, nil
+	return group.doSearchChunks(ctx, offset, fileSize, whence)
 }
 
-func (group *ChunkGroup) doSearchChunks(ctx context.Context, offset, fileSize int64, whence uint32) (found bool, out int64) {
+func (group *ChunkGroup) doSearchChunks(ctx context.Context, offset, fileSize int64, whence uint32) (found bool, out int64, err error) {
 
 	sectionIndex, maxSectionIndex := SectionIndex(offset/SectionSize), SectionIndex(fileSize/SectionSize)
+	var sorted []SectionIndex
+	missing := 0
 	for si := sectionIndex; si <= maxSectionIndex; si++ {
+		if err := ctx.Err(); err != nil {
+			return false, 0, err
+		}
 		sectionStart, sectionStop := sectionBounds(si, fileSize)
 		sectionStart = max(offset, sectionStart)
 		if sectionStart >= sectionStop {
@@ -306,29 +312,42 @@ func (group *ChunkGroup) doSearchChunks(ctx context.Context, offset, fileSize in
 		section, foundSection := group.sections[si]
 		if whence == SEEK_DATA {
 			if !foundSection {
+				// A sparse file can miss billions of sections in a row. Sorting
+				// those it has pays off only for more than it has.
+				if missing++; missing <= len(group.sections) {
+					continue
+				}
+				if sorted == nil {
+					sorted = slices.Sorted(maps.Keys(group.sections))
+				}
+				next, _ := slices.BinarySearch(sorted, si)
+				if next == len(sorted) {
+					break
+				}
+				si = sorted[next] - 1
 				continue
 			}
 			dataStart := section.DataStartOffset(ctx, group, sectionStart, fileSize)
 			if dataStart >= sectionStart && dataStart < sectionStop {
-				return true, dataStart
+				return true, dataStart, nil
 			}
 			continue
 		}
 
 		// whence == SEEK_HOLE
 		if !foundSection {
-			return true, sectionStart
+			return true, sectionStart, nil
 		}
 		holeStart := section.NextStopOffset(ctx, group, sectionStart, fileSize)
 		if holeStart < sectionStop {
-			return true, holeStart
+			return true, holeStart, nil
 		}
 	}
 
 	if whence == SEEK_DATA {
-		return false, 0
+		return false, 0, nil
 	}
-	return true, fileSize
+	return true, fileSize, nil
 }
 
 func (group *ChunkGroup) Close() error {

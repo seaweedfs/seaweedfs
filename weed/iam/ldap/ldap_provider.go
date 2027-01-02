@@ -411,17 +411,19 @@ func (p *LDAPProvider) Authenticate(ctx context.Context, credentials string) (*p
 		return nil, fmt.Errorf("authentication failed: invalid credentials")
 	}
 
-	// Rebind to service account before returning connection to pool
-	// This prevents pool corruption from authenticated user binds
+	// The connection is now bound as the user. It goes back to the pool only once it
+	// is bound as the service account again. Without one it is closed, as a directory
+	// can refuse an anonymous bind and still answer a connection that never bound.
 	if config.BindDN != "" {
 		if err = conn.Bind(config.BindDN, config.BindPassword); err != nil {
 			glog.V(2).Infof("LDAP rebind to service account failed: %v", err)
 			conn.Close() // Close on error, don't return to pool
 			return nil, fmt.Errorf("LDAP service account rebind failed after successful user authentication (check bindDN %q and its credentials): %w", config.BindDN, err)
 		}
+		defer p.returnConnection(conn)
+	} else {
+		defer conn.Close()
 	}
-	// Now safe to defer return to pool with clean service account binding
-	defer p.returnConnection(conn)
 
 	userID, err := entryUserID(userEntry, config.Attributes.UID)
 	if err != nil {
@@ -436,7 +438,7 @@ func (p *LDAPProvider) Authenticate(ctx context.Context, credentials string) (*p
 		DisplayName: userEntry.GetAttributeValue(config.Attributes.DisplayName),
 		Groups:      userEntry.GetAttributeValues(config.Attributes.Groups),
 		Provider:    p.name,
-		Attributes: map[string]string{
+		Attributes: map[string]interface{}{
 			"dn":  userDN,
 			"uid": userID,
 		},
@@ -585,7 +587,7 @@ func (p *LDAPProvider) GetUserInfo(ctx context.Context, userID string) (*provide
 		DisplayName: userEntry.GetAttributeValue(config.Attributes.DisplayName),
 		Groups:      userEntry.GetAttributeValues(config.Attributes.Groups),
 		Provider:    p.name,
-		Attributes: map[string]string{
+		Attributes: map[string]interface{}{
 			"dn":  userEntry.DN,
 			"uid": userID,
 		},

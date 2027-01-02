@@ -1,6 +1,7 @@
 package s3tables
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 const (
@@ -184,6 +186,13 @@ func ValidateMetadataLocation(format, metadataLocation, bucketName, namespace st
 	if err != nil {
 		return err
 	}
+	if len(tablePath) > s3_constants.MaxS3ObjectKeyLength {
+		return fmt.Errorf("metadata location must not be longer than %d bytes", s3_constants.MaxS3ObjectKeyLength)
+	}
+	return validateLocationInNamespace(format, metadataLocation, tablePath, bucketName, namespace)
+}
+
+func validateLocationInNamespace(format, metadataLocation, tablePath, bucketName, namespace string) error {
 	if !strings.HasPrefix(tablePath, namespace+"/") {
 		return fmt.Errorf("metadata location must be within namespace %s", namespace)
 	}
@@ -209,7 +218,8 @@ func validateUpdatedMetadataLocation(metadataLocation, bucketName, namespace, re
 		return nil
 	}
 	// A malformed location is refused whatever directory it cleans up to.
-	if _, shapeErr := validateMetadataLocationShape(metadataLocation, bucketName); shapeErr != nil {
+	tablePath, shapeErr := validateMetadataLocationShape(metadataLocation, bucketName)
+	if shapeErr != nil {
 		return shapeErr
 	}
 	// The directory the location itself names, with no fallback: CatalogRecordRoot
@@ -219,6 +229,10 @@ func validateUpdatedMetadataLocation(metadataLocation, bucketName, namespace, re
 	dir := TableDataDir(current.Format, metadataLocation)
 	if !strings.HasPrefix(dir, GetTableBucketPath(bucketName)+"/") || dir != current.root(bucketName, recordPath) {
 		return err
+	}
+	// A record from before the length limit keeps its directory in the namespace.
+	if validateLocationInNamespace(current.Format, metadataLocation, tablePath, bucketName, namespace) == nil {
+		return nil
 	}
 	if shared, sharedErr := rootShared(dir); sharedErr != nil {
 		return sharedErr
@@ -234,6 +248,9 @@ func validateUpdatedMetadataLocation(metadataLocation, bucketName, namespace, re
 func validateMetadataLocationShape(metadataLocation, bucketName string) (string, error) {
 	if metadataLocation == "" {
 		return "", nil
+	}
+	if utf8.RuneCountInString(metadataLocation) > maxMetadataLocationLength {
+		return "", fmt.Errorf("metadata location is longer than %d characters", maxMetadataLocationLength)
 	}
 	bucket, tablePath, err := parseS3Location(metadataLocation)
 	if err != nil {
@@ -349,12 +366,31 @@ func GetTableObjectBucketPath(bucketName string) string {
 // Metadata structures
 
 type tableBucketMetadata struct {
-	Name                    string                 `json:"name"`
-	CreatedAt               time.Time              `json:"createdAt"`
-	OwnerAccountID          string                 `json:"ownerAccountId"`
-	OwnerIdentity           string                 `json:"ownerIdentity,omitempty"` // the identity of that account that created the bucket
-	Format                  string                 `json:"format,omitempty"`
-	EncryptionConfiguration map[string]interface{} `json:"encryptionConfiguration,omitempty"`
+	Name                    string           `json:"name"`
+	CreatedAt               time.Time        `json:"createdAt"`
+	OwnerAccountID          string           `json:"ownerAccountId"`
+	OwnerIdentity           string           `json:"ownerIdentity,omitempty"` // the identity of that account that created the bucket
+	Format                  string           `json:"format,omitempty"`
+	EncryptionConfiguration storedEncryption `json:"encryptionConfiguration,omitempty"`
+}
+
+// storedEncryption is the configuration in a bucket's record. Older records can
+// hold any other fields with it, which are not decoded.
+type storedEncryption map[string]interface{}
+
+func (c *storedEncryption) UnmarshalJSON(data []byte) error {
+	var known struct {
+		SSEAlgorithm, SSEType, KMSKeyArn string
+	}
+	// data is valid JSON here: the error is for a field that is not a string.
+	_ = json.Unmarshal(data, &known)
+	*c = storedEncryption{}
+	for name, value := range map[string]string{"sseAlgorithm": known.SSEAlgorithm, "sseType": known.SSEType, "kmsKeyArn": known.KMSKeyArn} {
+		if value != "" {
+			(*c)[name] = value
+		}
+	}
+	return nil
 }
 
 // BucketOwnerIdentity returns the identity a table bucket entry records as its
@@ -390,6 +426,53 @@ type tableMetadataInternal struct {
 	// WarehouseLocation is where a table or view created without a location keeps
 	// its files. Records written before it existed keep them under their path.
 	WarehouseLocation string `json:"warehouseLocation,omitempty"`
+}
+
+// maxMetadataLocationLength is the limit of the S3 Tables API.
+const maxMetadataLocationLength = 2048
+
+// maxRecordSize bounds the stored record of a table or view: a request of the
+// largest size, and room for the fields the catalog adds.
+const maxRecordSize = MaxRequestBodySize + 1<<20
+
+// ErrRecordTooLarge is a table or view record over maxRecordSize that was not
+// written.
+var ErrRecordTooLarge = fmt.Errorf("the metadata takes more than %d bytes in the catalog", maxRecordSize)
+
+// marshalRecord encodes a table or view record that replaces stored. Characters
+// of HTML are not escaped, which takes six bytes for each. A record that is over
+// the limit already can change as long as its metadata does not grow.
+func marshalRecord(record *tableMetadataInternal, stored []byte) ([]byte, error) {
+	data, err := marshalUnescaped(record)
+	if err != nil || len(data) <= maxRecordSize {
+		return data, err
+	}
+	var current tableMetadataInternal
+	if json.Unmarshal(stored, &current) != nil {
+		return nil, ErrRecordTooLarge
+	}
+	before, err := marshalUnescaped(current.Metadata)
+	if err != nil {
+		return nil, err
+	}
+	after, err := marshalUnescaped(record.Metadata)
+	if err != nil {
+		return nil, err
+	}
+	if len(after) > len(before) {
+		return nil, ErrRecordTooLarge
+	}
+	return data, nil
+}
+
+func marshalUnescaped(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 // IsTableBucketEntry returns true when the entry is marked as a table bucket.

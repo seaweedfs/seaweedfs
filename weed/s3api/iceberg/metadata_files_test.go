@@ -1,8 +1,10 @@
 package iceberg
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"path"
 	"strings"
 	"testing"
@@ -65,6 +67,86 @@ func TestSaveMetadataFileExclusiveRefusesToOverwrite(t *testing.T) {
 	stored := string(client.entries[path.Join(metadataDirPath("bkt", "ns/tbl"), "v2.metadata.json")])
 	if stored != `{"winner":true}` {
 		t.Errorf("stored metadata = %s, want the first writer's content", stored)
+	}
+}
+
+func TestSaveMetadataFileInChunks(t *testing.T) {
+	ctx := context.Background()
+	stored := func(url, fid string) bool {
+		resp, err := http.Get("http://" + url + "/" + fid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}
+	for _, tc := range []struct{ size, chunks int }{
+		{inlineContentLimit, 0},
+		{inlineContentLimit + 1, 1},
+		{2*metadataChunkSize + 1, 3},
+		{maxMetadataFileSize, maxMetadataFileSize / metadataChunkSize},
+	} {
+		for _, cipher := range []bool{false, true} {
+			fc := newMemFiler()
+			volume, url := fc.serveVolumes(t)
+			s := &Server{filerClient: fc, cipher: cipher}
+			save := func(name string, content []byte) error {
+				return s.saveMetadataFile(ctx, "bkt", "ns/tbl", name, content, true)
+			}
+			content := bytes.Repeat([]byte("0123456789abcdef"), tc.size/16+1)[:tc.size]
+			if err := save("v1.metadata.json", content); err != nil {
+				t.Fatalf("%d bytes: %v", tc.size, err)
+			}
+			entry := fc.entries[path.Join(metadataDirPath("bkt", "ns/tbl"), "v1.metadata.json")]
+			if len(entry.Chunks) != tc.chunks || (len(entry.Content) == 0) != (tc.chunks > 0) || entry.Attributes.FileSize != uint64(tc.size) {
+				t.Errorf("%d bytes: %d chunks, %d bytes inline, file size %d", tc.size, len(entry.Chunks), len(entry.Content), entry.Attributes.FileSize)
+			}
+			for _, chunk := range entry.Chunks {
+				if (len(chunk.CipherKey) > 0) != cipher {
+					t.Errorf("%d bytes: cipher = %v, chunk has a key of %d bytes", tc.size, cipher, len(chunk.CipherKey))
+				}
+			}
+			if got, err := s.loadMetadataFile(ctx, "bkt", "ns/tbl", "v1.metadata.json"); err != nil || !bytes.Equal(got, content) {
+				t.Errorf("%d bytes: read %d bytes back, %v", tc.size, len(got), err)
+			}
+
+			// A refused entry leaves no chunks.
+			if err := save("v1.metadata.json", content); !errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+				t.Errorf("%d bytes: second write: %v", tc.size, err)
+			}
+			uploads := volume.Uploads()
+			if len(uploads) != 2*tc.chunks {
+				t.Errorf("%d bytes: %d uploads, want %d", tc.size, len(uploads), 2*tc.chunks)
+			}
+			for i, upload := range uploads {
+				if stored(url, upload.FileID) != (i < tc.chunks) {
+					t.Errorf("%d bytes: chunk %d of %d is stored: %v", tc.size, i, len(uploads), i >= tc.chunks)
+				}
+			}
+
+			// Without a reply the entry may exist, so its chunks stay.
+			fc.failFileCreate = errors.New("connection reset")
+			if err := save("v2.metadata.json", content); err == nil {
+				t.Errorf("%d bytes: no error for a lost reply", tc.size)
+			}
+			for _, upload := range volume.Uploads()[2*tc.chunks:] {
+				if !stored(url, upload.FileID) {
+					t.Errorf("%d bytes: chunk %s was deleted after a lost reply", tc.size, upload.FileID)
+				}
+			}
+		}
+	}
+}
+
+func TestSaveMetadataFileTooLarge(t *testing.T) {
+	fc := newMemFiler()
+	s := &Server{filerClient: fc}
+	err := s.saveMetadataFile(context.Background(), "bkt", "ns/tbl", "v1.metadata.json", make([]byte, maxMetadataFileSize+1), true)
+	if reqErr := saveMetadataError("metadata file", err); err == nil || reqErr.status != http.StatusBadRequest {
+		t.Errorf("err = %v", err)
+	}
+	if len(fc.entries) != 0 {
+		t.Errorf("%d entries were written", len(fc.entries))
 	}
 }
 

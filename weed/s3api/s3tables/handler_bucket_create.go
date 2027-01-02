@@ -10,6 +10,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
 )
 
 // handleCreateTableBucket creates a new table bucket
@@ -22,6 +23,11 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 
 	// Validate bucket name
 	if err := validateBucketName(req.Name); err != nil {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+		return err
+	}
+	// Not in validateBucketName, which the ARNs of existing buckets go through too.
+	if err := s3bucket.VerifyS3BucketName(req.Name); err != nil {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
 		return err
 	}
@@ -168,7 +174,7 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 		OwnerAccountID:          principal,
 		OwnerIdentity:           creatorIdentity(r),
 		Format:                  bucketFormat,
-		EncryptionConfiguration: req.EncryptionConfiguration,
+		EncryptionConfiguration: storedEncryption(req.EncryptionConfiguration),
 	}
 
 	metadataBytes, err := json.Marshal(metadata)
@@ -199,7 +205,7 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 			extended[ExtendedKeyTags] = tagsBytes
 		}
 		if err := h.createDirectoryExclusive(r.Context(), client, bucketPath, extended); err != nil {
-			if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+			if errors.Is(err, filer_pb.ErrEntryAlreadyExists) || errors.Is(err, filer_pb.ErrBucketNameTaken) {
 				taken = err // an answer, not a filer failure
 				return nil
 			}
@@ -212,7 +218,7 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 		err = taken
 	}
 
-	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) || errors.Is(err, filer_pb.ErrBucketNameTaken) {
 		h.writeError(w, http.StatusConflict, ErrCodeBucketAlreadyExists, fmt.Sprintf("table bucket %s already exists", req.Name))
 		return err
 	}

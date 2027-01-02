@@ -13,7 +13,7 @@ func TestCropping(t *testing.T) {
 
 	dat, _ := os.ReadFile(fname)
 
-	cropped, _ := Cropped(".jpg", bytes.NewReader(dat), 1072, 932, 1751, 1062)
+	cropped, _ := Cropped(t.Context(), ".jpg", bytes.NewReader(dat), 1072, 932, 1751, 1062)
 	buf := new(bytes.Buffer)
 	buf.ReadFrom(cropped)
 

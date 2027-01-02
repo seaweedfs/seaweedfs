@@ -169,9 +169,9 @@ templ PluginLane(page string, lane string) {
         }
 
         function refresh() {
-            fetchAndRender('/api/plugin/scheduler-status?lane=' + lane, 'plugin-lane-scheduler-status', renderSchedulerStatus);
-            fetchAndRender('/api/plugin/scheduler-states?lane=' + lane, 'plugin-lane-job-types', renderJobTypes);
-            fetchAndRender('/api/plugin/workers?lane=' + lane, 'plugin-lane-workers', renderWorkers);
+            fetchAndRender('/api/plugin/scheduler-status?lane=' + encodeURIComponent(lane), 'plugin-lane-scheduler-status', renderSchedulerStatus);
+            fetchAndRender('/api/plugin/scheduler-states?lane=' + encodeURIComponent(lane), 'plugin-lane-job-types', renderJobTypes);
+            fetchAndRender('/api/plugin/workers?lane=' + encodeURIComponent(lane), 'plugin-lane-workers', renderWorkers);
         }
 
         // escapeHtml comes with admin.js, which loads after this script.

@@ -38,16 +38,27 @@ func TestReadNeedleNilNeedleMap(t *testing.T) {
 	}
 	v.dataFileAccessLock.Unlock()
 
-	n := new(needle.Needle)
-	n.Id = types.Uint64ToNeedleId(1)
-
-	if _, err := v.readNeedle(n, &ReadOption{}, nil); err != ErrorNotFound {
-		t.Fatalf("readNeedle: want ErrorNotFound, got %v", err)
-	}
-
-	err = v.readNeedleDataInto(n, &ReadOption{ReadBufferSize: 1024}, &bytes.Buffer{}, 0, 0)
-	if err != ErrorNotFound {
-		t.Fatalf("readNeedleDataInto: want ErrorNotFound, got %v", err)
+	// The files are still there, unlike those of a closed volume.
+	for _, closed := range []bool{false, true} {
+		v.closed.Store(closed)
+		n := newEmptyNeedle(1)
+		errs := map[string]error{}
+		_, errs["read"] = v.readNeedle(n, &ReadOption{}, nil)
+		errs["stream"] = v.readNeedleDataInto(n, &ReadOption{ReadBufferSize: 1024}, &bytes.Buffer{}, 0, 0)
+		_, errs["header"] = v.ReadNeedleHeader(1, false)
+		_, _, errs["lookup"] = v.LookupNeedle(1)
+		_, errs["delete"] = v.deleteNeedle2(n, false)
+		for name, err := range errs {
+			if err == nil || errors.Is(err, ErrorNotFound) != closed {
+				t.Errorf("%s, closed %v: %v", name, closed, err)
+			}
+		}
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err == nil {
+			t.Errorf("write, closed %v: no error", closed)
+		}
+		if _, err := v.deleteNeedle2(n, true); err == nil {
+			t.Errorf("durable delete, closed %v: no error", closed)
+		}
 	}
 }
 

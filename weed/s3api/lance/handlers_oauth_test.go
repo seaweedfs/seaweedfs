@@ -13,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
 type mockCredentialValidator struct {
@@ -163,6 +164,33 @@ func TestHandleOAuthTokens_UnsupportedGrantType(t *testing.T) {
 	}
 }
 
+func TestErrorsRepeatLittleOfTheRequest(t *testing.T) {
+	s := newTestServerWithOAuth()
+	form := "grant_type=" + strings.Repeat("%01", 64<<10)
+	req := httptest.NewRequest(http.MethodPost, "/"+strings.Repeat("%01", 64<<10), strings.NewReader(form))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	w := httptest.NewRecorder()
+	s.handleOAuthTokens(w, req)
+	if w.Code != http.StatusBadRequest || w.Body.Len() > 200 || !strings.Contains(w.Body.String(), `"Unsupported grant_type"`) {
+		t.Errorf("status = %d with %d bytes, want 400 with a fixed message", w.Code, w.Body.Len())
+	}
+
+	for path, want := range map[string]string{"/v1/table/a$b": "/v1/table/a$b", req.URL.Path: req.URL.Path[:1100] + "..."} {
+		w = httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/", nil)
+		r.URL.Path = path
+		writeError(w, r, http.StatusUnauthorized, codeUnauthenticated, "authentication required")
+		var got errorResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Instance != want {
+			t.Errorf("the error for a path of %d bytes has %q, want %q", len(path), got.Instance, want)
+		}
+	}
+}
+
 func TestBearerTokenRoundTrip(t *testing.T) {
 	s := newTestServerWithOAuth()
 
@@ -212,8 +240,10 @@ func TestAuthBearerRunsHandler(t *testing.T) {
 	fresh := mintTestToken(t, "AKID123", "secret456", now, now.Add(time.Hour))
 
 	var gotIdentity string
+	var gotEnd int64
 	handler := s.Auth(func(w http.ResponseWriter, r *http.Request) {
 		gotIdentity = s3_constants.GetIdentityNameFromContext(r)
+		gotEnd = s3_constants.CatalogTokenExpirationFromContext(r.Context())
 		w.WriteHeader(http.StatusOK)
 	})
 
@@ -230,6 +260,9 @@ func TestAuthBearerRunsHandler(t *testing.T) {
 	}
 	if gotIdentity != "testuser" {
 		t.Fatalf("identity in context = %q, want testuser", gotIdentity)
+	}
+	if want := now.Add(time.Hour).Unix(); gotEnd != want {
+		t.Fatalf("end of the token in context = %d, want %d", gotEnd, want)
 	}
 }
 
@@ -365,5 +398,17 @@ func TestAuthNoBearerStillUsesS3Authenticator(t *testing.T) {
 	}
 	if rec.Code != http.StatusOK || !handlerCalled {
 		t.Fatalf("status = %d, handler called = %v", rec.Code, handlerCalled)
+	}
+}
+
+func TestBearerTokenLengthLimit(t *testing.T) {
+	long, err := mintToken(strings.Repeat("u", security.MaxTokenLength), "AKID123", "secret456", 3600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/v1/namespace/list", nil)
+	r.Header.Set("Authorization", "Bearer "+long)
+	if _, _, ok := newTestServerWithOAuth().authenticateBearer(r); ok {
+		t.Error("a bearer token over the limit is accepted")
 	}
 }

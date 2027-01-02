@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"maps"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/aws/credentials"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/s3"
@@ -154,6 +156,8 @@ func (s3sink *S3Sink) DeleteEntry(key string, isDirectory, deleteIncludeChunks b
 
 	if err == nil {
 		glog.V(2).Infof("[%s] delete %s: %v", s3sink.bucket, key, result)
+	} else if isKeyTooLong(err) {
+		return nil
 	} else {
 		glog.Errorf("[%s] delete %s: %v", s3sink.bucket, key, err)
 	}
@@ -260,10 +264,19 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 		if sourceErr := filer.ReaderSourceError(reader); sourceErr != nil {
 			return fmt.Errorf("read source %s: %w", key, sourceErr)
 		}
+		if isKeyTooLong(err) {
+			return fmt.Errorf("%w: %w", filer_pb.ErrEntryNameTooLong, err)
+		}
 	}
 
 	return err
 
+}
+
+// isKeyTooLong goes by the answer, since not every S3 server has the same limit.
+func isKeyTooLong(err error) bool {
+	var awsErr awserr.Error
+	return errors.As(err, &awsErr) && awsErr.Code() == "KeyTooLongError"
 }
 
 func fitPartSize(partSize, size int64, maxParts int) int64 {

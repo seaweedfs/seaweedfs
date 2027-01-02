@@ -3,14 +3,12 @@ package sftpd
 import (
 	"bytes"
 	"context"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path"
 	"testing"
 
-	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security/user"
 	"google.golang.org/grpc"
@@ -52,18 +50,8 @@ func (f *copyTestFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolu
 }
 
 func newCopyTestServer(t *testing.T, volumeUrl string, entries map[string]*filer_pb.Entry) *SftpServer {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, &copyTestFiler{entries: entries, volumeUrl: volumeUrl})
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	fs := &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, &copyTestFiler{entries: entries, volumeUrl: volumeUrl}),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user:           &user.User{Username: "alice", Uid: 1000, HomeDir: "/"},
 	}

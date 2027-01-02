@@ -243,7 +243,7 @@ func (s3a *S3ApiServer) makeDirectoryMarkerCurrentOver(bucket, object string, ve
 			}
 			continue
 		case resp.Error != "":
-			return errors.New(resp.Error)
+			return transactionError(resp)
 		}
 		return nil
 	}
@@ -270,7 +270,7 @@ func isDirectoryMarkerEntry(entry *filer_pb.Entry) bool {
 // and reports whether the object it is about is gone.
 func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object string, expiration *s3_lifecycle_pb.LifecycleDeleteRequest, check func() (gone bool, code s3err.ErrorCode)) s3err.ErrorCode {
 	governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, object)
-	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
+	objectLockEnabled, err := s3a.isObjectLockEnabledOnFiler(bucket)
 	if err != nil {
 		glog.Errorf("deleteDirectoryMarker: cannot read the object lock of %s: %v", bucket, err)
 		return s3err.ErrInternalError
@@ -389,7 +389,7 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 	}
 	if err := s3a.withWriteOwnerFilerClient(owner, deleteMarker(ownerRouteKey)); err != nil {
 		glog.Errorf("deleteDirectoryMarker: failed to delete %s/%s: %v", bucket, object, err)
-		return s3err.ErrInternalError
+		return failedChangeCode(err)
 	}
 	if refused != s3err.ErrNone {
 		return refused
@@ -404,7 +404,7 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 	}
 	if err := pb.WithGrpcFilerClient(false, 0, priorOwner, s3a.option.GrpcDialOption, security.FilerAdminToken, deleteMarker("")); err != nil {
 		glog.Errorf("deleteDirectoryMarker: failed to delete %s/%s on prior owner %s: %v", bucket, object, priorOwner, err)
-		return s3err.ErrInternalError
+		return failedChangeCode(err)
 	}
 	return refused
 }
@@ -458,7 +458,7 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 			return nil
 		}
 	case resp.Error != "":
-		return errors.New(resp.Error)
+		return transactionError(resp)
 	default:
 		return nil
 	}
@@ -480,7 +480,7 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
 		return errDirectoryMarkerChanged
 	case resp.Error != "":
-		return errors.New(resp.Error)
+		return transactionError(resp)
 	}
 	return nil
 }
@@ -551,7 +551,7 @@ func (s3a *S3ApiServer) dropDirectoryKeyHistory(r *http.Request, bucket, object 
 			}
 		}
 		glog.Errorf("deleteDirectoryMarker: failed to remove stale history of %s/%s/: %v", bucket, object, err)
-		return false, s3err.ErrInternalError
+		return false, failedChangeCode(err)
 	}
 }
 
@@ -589,11 +589,8 @@ func (s3a *S3ApiServer) removableHistory(r *http.Request, bucket, object string,
 				continue
 			}
 			if err := s3a.enforceObjectLockProtections(r, bucket, key, string(versionId), governanceBypassAllowed); err != nil {
-				if !isObjectLocked(err) {
-					return nil, false, s3err.ErrInternalError
-				}
-				glog.V(2).Infof("deleteDirectoryMarker: version %s of %s/%s is locked: %v", versionId, bucket, key, err)
-				return nil, false, s3err.ErrAccessDenied
+				glog.V(2).Infof("deleteDirectoryMarker: object lock check failed for %s/%s version %s: %v", bucket, key, versionId, err)
+				return nil, false, objectLockErrorCode(err)
 			}
 		}
 		if isLast || len(entries) == 0 {
@@ -643,7 +640,7 @@ func (s3a *S3ApiServer) removeStaleHistory(ctx context.Context, bucket, object s
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED, ownerRefusedNonEmpty(resp):
 		return errDirectoryMarkerChanged
 	case resp.Error != "":
-		return errors.New(resp.Error)
+		return transactionError(resp)
 	}
 	return nil
 }
@@ -754,7 +751,7 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 				return 0, updateErr
 			}
 		case resp.Error != "":
-			return 0, errors.New(resp.Error)
+			return 0, transactionError(resp)
 		default:
 			return resp.LogTsNs, nil
 		}

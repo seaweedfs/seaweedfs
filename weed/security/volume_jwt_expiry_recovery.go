@@ -20,7 +20,7 @@ func isExpiredVolumeJwtAt(key SigningKey, encoded EncodedJwt, expectedFid string
 	claims := &SeaweedFileIdClaims{}
 	parsed, err := decodeJwt(key, previousKeys, encoded, claims, jwt.WithTimeFunc(func() time.Time { return now }))
 	// ParseWithClaims verifies the HMAC signature before validating any claims.
-	if parsed == nil || !errors.Is(err, jwt.ErrTokenExpired) || claims.Fid != expectedFid {
+	if parsed == nil || !errors.Is(err, jwt.ErrTokenExpired) || !claims.Covers(expectedFid) {
 		return false
 	}
 	otherClaims := *claims
