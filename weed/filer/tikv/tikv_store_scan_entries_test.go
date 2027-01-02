@@ -112,6 +112,21 @@ func TestReadsOfAScanSeeItsTime(t *testing.T) {
 		if value, err := store.KvGet(ctx, key); err != nil || string(value) != "new" {
 			t.Errorf("KvGet outside of the scan = %q, %v, want the newest value", value, err)
 		}
+		txCtx, err := store.BeginTransaction(scanCtx)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer store.RollbackTransaction(txCtx)
+		if err := store.KvPut(txCtx, key, []byte("pending")); err != nil {
+			t.Error(err)
+		}
+		if value, err := store.KvGet(txCtx, key); err != nil || string(value) != "pending" {
+			t.Errorf("KvGet in a transaction = %q, %v, want what it has written", value, err)
+		}
+		if values, err := store.KvBatchGet(txCtx, [][]byte{key}); err != nil || string(values[string(key)]) != "pending" {
+			t.Errorf("KvBatchGet in a transaction = %q, %v, want what it has written", values, err)
+		}
 	})
 }
 

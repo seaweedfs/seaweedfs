@@ -191,16 +191,17 @@ func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
 		t.Run("scan", func(t *testing.T) {
 			scan := func(root string) map[string]bool {
 				var mu sync.Mutex // the store may read several directories at once
-				seen := map[string]bool{}
+				seen, twice := map[string]bool{}, []string{}
 				require.NoError(t, scanner.ScanEntries(ctx, util.FullPath(root), func(_ context.Context, e *filer.Entry) error {
 					mu.Lock()
 					defer mu.Unlock()
 					if seen[string(e.FullPath)] {
-						return fmt.Errorf("%s seen twice", e.FullPath)
+						twice = append(twice, string(e.FullPath))
 					}
 					seen[string(e.FullPath)] = true
 					return nil
 				}))
+				require.Empty(t, twice, "seen twice")
 				return seen
 			}
 			all := scan("/")
