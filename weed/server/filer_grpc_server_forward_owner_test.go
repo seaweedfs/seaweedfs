@@ -156,7 +156,7 @@ func newTwoFilers(t *testing.T, configure ...func(*FilerServer)) *twoFilers {
 		// An earlier test can have left a connection cached for this port,
 		// waiting out a reconnect backoff that fails every call.
 		pb.InvalidateGrpcConnection(host.ToGrpcAddress())
-		security.ServePeerAddress(host.ToGrpcAddress())
+		t.Cleanup(security.ServePeerAddress(host.ToGrpcAddress()))
 		f := newRenameTestFiler(t, c.store)
 		f.Dlm = lock_manager.NewDistributedLockManager(host)
 		fs := &FilerServer{

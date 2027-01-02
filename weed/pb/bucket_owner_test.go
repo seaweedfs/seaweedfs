@@ -272,7 +272,6 @@ func TestOwnerOutOfReachIsCheckedAgainOnlyAfterAnInterval(t *testing.T) {
 // one the client connected to.
 func TestTokenIsSignedForTheFilerThatGetsTheCall(t *testing.T) {
 	owner, filer := startNamingFiler(t, 1), startNamingFiler(t, 2)
-	filer.setOwner(owner, owner.signature)
 	var signedFor []string
 	ctx := security.WithPeerTokenSigner(context.Background(), func(address string) security.EncodedJwt {
 		signedFor = append(signedFor, address)
@@ -284,6 +283,7 @@ func TestTokenIsSignedForTheFilerThatGetsTheCall(t *testing.T) {
 		return err
 	}))
 	require.Equal(t, []string{filer.address.ToGrpcAddress()}, signedFor)
+	filer.setOwner(owner, owner.signature)
 	require.Eventually(t, func() bool {
 		by, err := lookupAt(filer, "/buckets/b", "f")
 		return err == nil && by == owner.signature

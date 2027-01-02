@@ -18,9 +18,11 @@ import (
 // servedPeers has the gRPC addresses that this process registered under.
 var servedPeers sync.Map
 
-// ServePeerAddress makes this process accept the tokens that name address.
-func ServePeerAddress(address string) {
+// ServePeerAddress makes this process accept the tokens that name address, until
+// stop is called.
+func ServePeerAddress(address string) (stop func()) {
 	servedPeers.Store(address, struct{}{})
+	return func() { servedPeers.Delete(address) }
 }
 
 var errTokenForAnotherServer = errors.New("token is for another server")
