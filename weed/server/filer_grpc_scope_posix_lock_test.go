@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"encoding/hex"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -102,6 +103,23 @@ func TestScopePosixLockHardLinkOperationsRequireWriteGrant(t *testing.T) {
 		})
 		return err
 	})
+}
+
+// A refusal has a mount with -dlm.locks keep the lock to itself.
+func TestScopePosixLockHardLinkThatCannotBeRead(t *testing.T) {
+	id, record := scopeLinkRecord(t)
+	h := newScopeHarness(t)
+	h.fake.putKV(id, record)
+	h.fake.setFindErr(errors.New("store is away"))
+	c := h.client(scopedToken("alice", time.Hour, []string{aliceWS}, nil))
+	_, err := c.PosixLock(scopeCtx(t), &filer_pb.PosixLockRequest{
+		Key:  scopePosixLockKeyPrefix + "hl:" + hex.EncodeToString(id),
+		Op:   filer_pb.PosixLockOp_UNLOCK,
+		Lock: &filer_pb.PosixLockRange{},
+	})
+	if status.Code(err) != codes.Unavailable || h.fake.total() != 0 {
+		t.Fatalf("got %v with %d calls let through, want Unavailable and none", err, h.fake.total())
+	}
 }
 
 func scopeLinkRecord(t *testing.T) (id, record []byte) {

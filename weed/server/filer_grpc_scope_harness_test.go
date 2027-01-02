@@ -128,6 +128,9 @@ func (f *scopeFakeFiler) scopeKvGet(_ context.Context, key []byte) ([]byte, erro
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.kvCalls++
+	if f.findErr != nil {
+		return nil, f.findErr
+	}
 	return append([]byte(nil), f.kv[string(key)]...), nil
 }
 
