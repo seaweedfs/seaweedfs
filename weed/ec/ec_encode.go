@@ -213,7 +213,7 @@ func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.Volum
 	deleted := make(map[needle.VolumeId]map[types.NeedleId]struct{})
 	if topologyInfo != nil {
 		for _, vid := range volumeIds {
-			deleted[vid] = takeEcDeletes(env, writer, topologyInfo, volumeIdToCollection[vid], vid)
+			deleted[vid] = takeEcDeletes(env, writer, topologyInfo, volumeIdToCollection[vid], vid, maxParallelization)
 		}
 	}
 	if err != nil {
@@ -261,27 +261,51 @@ func rollbackFailedEcEncode(env *Env, writer io.Writer, volumeIds []needle.Volum
 }
 
 // takeEcDeletes unmounts the shards of a volume, so that they take no more
-// deletes, and returns the needles deleted from them.
-func takeEcDeletes(env *Env, writer io.Writer, topologyInfo *master_pb.TopologyInfo, collection string, vid needle.VolumeId) map[types.NeedleId]struct{} {
+// deletes, and returns the needles deleted from them. It asks every server, as
+// clearPreexistingEcShards does: the master may not list a shard just moved.
+func takeEcDeletes(env *Env, writer io.Writer, topologyInfo *master_pb.TopologyInfo, collection string, vid needle.VolumeId, maxParallelization int) map[types.NeedleId]struct{} {
 	deleted := make(map[types.NeedleId]struct{})
 	holders, dataShards := collectEcNodeShardsInfo(topologyInfo, vid)
 	if shardId, found := missingDataShard(holders, dataShards); found && len(holders) > 0 {
 		// The master drops a server that is down, and its shards with it.
 		fmt.Fprintf(writer, "rollback: no server has ec shard %d of volume %d: files whose delete was recorded beside it may be back\n", shardId, vid)
 	}
-	for holder, si := range holders {
-		if err := UnmountEcShards(env.GrpcDialOption, vid, holder, si.Ids()); err != nil {
-			fmt.Fprintf(writer, "rollback: unmount ec shards of volume %d on %s: %v: files deleted there from now on may be back\n", vid, holder, err)
-		}
+	var servers []pb.ServerAddress
+	EachDataNode(topologyInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
+		servers = append(servers, pb.NewServerAddressFromDataNode(dn))
+	})
+	allShardIds := make([]erasure_coding.ShardId, erasure_coding.MaxShardCount)
+	for i := range allShardIds {
+		allShardIds[i] = erasure_coding.ShardId(i)
 	}
-	for holder := range holders {
-		ids, err := readEcDeletionJournal(env.GrpcDialOption, holder, collection, vid)
-		if err != nil {
-			fmt.Fprintf(writer, "rollback: files of volume %d whose delete was recorded on %s may be back: %v\n", vid, holder, err)
-			continue
-		}
-		maps.Copy(deleted, ids)
+	var mu sync.Mutex
+	ewg := util.NewErrorWaitGroup(maxParallelization)
+	for _, server := range servers {
+		ewg.Add(func() error {
+			if err := UnmountEcShards(env.GrpcDialOption, vid, server, allShardIds); err != nil {
+				mu.Lock()
+				defer mu.Unlock()
+				fmt.Fprintf(writer, "rollback: unmount ec shards of volume %d on %s: %v: files deleted there from now on may be back\n", vid, server, err)
+			}
+			return nil
+		})
 	}
+	ewg.Wait()
+	ewg.Reset()
+	for _, server := range servers {
+		ewg.Add(func() error {
+			ids, err := readEcDeletionJournal(env.GrpcDialOption, server, collection, vid)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				fmt.Fprintf(writer, "rollback: files of volume %d whose delete was recorded on %s may be back: %v\n", vid, server, err)
+				return nil
+			}
+			maps.Copy(deleted, ids)
+			return nil
+		})
+	}
+	ewg.Wait()
 	return deleted
 }
 

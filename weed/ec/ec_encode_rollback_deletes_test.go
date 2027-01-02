@@ -74,3 +74,24 @@ func TestFailedEcEncodeKeepsTheDeletesTakenByItsShards(t *testing.T) {
 		t.Errorf("nothing said of the journal that is away: %s", out.String())
 	}
 }
+
+// A shard that was just moved is mounted, but the master may not list its new
+// server yet. The cleanup takes the journal there as well.
+func TestFailedEcEncodeKeepsTheDeletesOfAnUnlistedShardServer(t *testing.T) {
+	server := &encodingVolumeServer{decodingVolumeServer: decodingVolumeServer{journal: []types.NeedleId{2}, mounted: true}}
+	env, topology := startDecodingVolumeServer(t, server)
+	node := topology.DataCenterInfos[0].RackInfos[0].DataNodeInfos[0]
+	node.DiskInfos[""] = &master_pb.DiskInfo{VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: 5}}}
+	locations := []wdclient.Location{{Url: node.Id, GrpcPort: int(node.GrpcPort)}}
+	env.FetchTopology = func(time.Duration) (*master_pb.TopologyInfo, uint64, error) { return topology, 1024, nil }
+	env.GetVolumeLocations = func(uint32) ([]wdclient.Location, bool) { return locations, true }
+
+	var out bytes.Buffer
+	rollbackFailedEcEncode(env, &out, []needle.VolumeId{5}, map[needle.VolumeId]string{5: ""}, map[needle.VolumeId][]wdclient.Location{5: locations}, nil, 1)
+
+	slices.Sort(server.deleted)
+	want := []string{needle.NewFileId(5, 2, 0).String(), needle.NewFileId(5, 3, 0).String()}
+	if got := slices.Compact(server.deleted); !slices.Equal(got, want) {
+		t.Errorf("deleted in the original: %v, want %v", got, want)
+	}
+}
